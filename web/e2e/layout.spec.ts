@@ -17,7 +17,7 @@ import { appendFileSync, mkdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { PAGES, env, pageCtx, userSession, type MobilePage, type PageCtx, type StorageState } from './mobile-pages';
 import { IDEAS_GUID, SOLUTION_GUID } from './seed';
-import { tidyRetractCard } from './seed-internal';
+import { tidyRetractCard, useRealSpace } from './seed-internal';
 import { ADMIN_STATE } from './session';
 import { touch } from './viewports';
 
@@ -62,6 +62,7 @@ function longCards() {
 }
 
 async function routeLongTidy(page: Page): Promise<void> {
+  await useRealSpace(page);
   const cards = longCards();
   await page.route(/\/api\/v1\/proposals(\?.*)?$/, (r) => {
     const u = new URL(r.request().url());

@@ -5,6 +5,7 @@
   // чанк `GraphView`; список — вид по умолчанию (и на телефоне) и вид печати. С M7.7 (спецификация
   // §13.3, решение 188) у явной связи (`origin: explicit`) — «Удалить связь» с подтверждением
   // (`DELETE /edges/{id}`); тип связи — словами («связана с», «уточняет»…), код — в подсказке.
+  // Удаление — только при праве записи (`writable` — `canWrite` владельца, M7.7 §13.6).
   import { untrack } from 'svelte';
   import CertaintyBadge from './CertaintyBadge.svelte';
   import FormDialog from './FormDialog.svelte';
@@ -33,10 +34,12 @@
     user: string;
     kind: 'node' | 'entry';
     id: string;
+    /** Право записи в пространстве записи (`canWrite`): «удалить» у явной связи. */
+    writable?: boolean;
     onexpired: () => void;
   }
 
-  let { user, kind, id, onexpired }: Props = $props();
+  let { user, kind, id, writable = false, onexpired }: Props = $props();
 
   type Item = { edge: EdgeView; other: GraphNode | null; ref: string | null };
   type View = 'list' | 'graph';
@@ -191,7 +194,7 @@
           <span class="muted">недоступно</span>
         {/if}
         <span class="muted small">{ORIGIN_TEXT[it.edge.origin] ?? it.edge.origin}</span>
-        {#if it.edge.origin === 'explicit'}
+        {#if it.edge.origin === 'explicit' && writable}
           <button type="button" class="link danger-link small" aria-label="Удалить связь «{linkTypeText(it.edge.type)}» с «{otherTitle(it)}»" onclick={() => (removing = it)}
             >удалить</button
           >

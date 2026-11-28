@@ -189,7 +189,18 @@ export const TIDY_DROP = 'i:01KQ00000000000000000E2ED1';
 export const TIDY_OLD = 'i:01KQ00000000000000000E2ER1';
 /** Новая запись `merge` после «Применить». */
 export const TIDY_NEW = 'i:01KQ00000000000000000E2EN1';
-const TIDY_SPACE = '01KQ00000000000000000E2ES1';
+/** Пространство записей подставных карточек: настоящее Knowledge сессии (`useRealSpace`) — по нему
+ * реестр прав (M7.7 §13.6) показывает действия записи; до вызова — условный id. */
+let TIDY_SPACE = '01KQ00000000000000000E2ES1';
+
+/** Записи подставных карточек — в настоящем Knowledge пользователя страницы (права записи из
+ * реестра `GET /spaces`; имя проекта карточки — из `record_facts`). */
+export async function useRealSpace(page: Page): Promise<void> {
+  const r = await page.request.get(`${envOf('E2E_BASE_URL')}api/v1/spaces`);
+  if (!r.ok()) return;
+  const k = ((await r.json()) as { spaces: { id: string; kind: string }[] }).spaces.find((x) => x.kind === 'knowledge');
+  if (k) TIDY_SPACE = k.id;
+}
 export const TIDY_KEEP_TITLE = 'Окно формы — поверх страницы';
 export const TIDY_DROP_TITLE = 'Форма на телефоне — во весь экран';
 /** Объединённый текст, предложенный исполнителем. */
@@ -339,6 +350,7 @@ export function tidyRetractCard(status: TidyStatus = 'proposed') {
  * форм его ловит подстановка 422).
  */
 export async function routeTidy(page: Page, opts: { counts?: { rules: number; tidy: number }; accept?: boolean } = {}): Promise<{ accepts: unknown[] }> {
+  await useRealSpace(page);
   const st = { merge: 'proposed' as TidyStatus, accepts: [] as unknown[] };
   const cards = () => [tidyMergeCard(st.merge), tidyRetractCard()];
   await page.route(/\/api\/v1\/proposals(\?.*)?$/, (r) => {

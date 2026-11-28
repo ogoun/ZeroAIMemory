@@ -4,7 +4,8 @@
   // «Подтвердить гипотезу» (у гипотезы, если среди связанных есть более поздняя `theorem`/`axiom`),
   // «Триггеры» (у insight) — окна общих компонентов карточки Insights. Перед окном запись
   // перечитывается (ревизия — текущая). После действия — `ondone` с итогом строкой: карточка
-  // предложения остаётся открытой и перечитывает факты.
+  // предложения остаётся открытой и перечитывает факты. Без права записи в пространстве записи
+  // (`writable` — `canWrite`, M7.7 §13.6) — только «Открыть запись».
   import EntryAppendDialog from './EntryAppendDialog.svelte';
   import EntryCertaintyDialog from './EntryCertaintyDialog.svelte';
   import EntryLinkDialog from './EntryLinkDialog.svelte';
@@ -22,11 +23,13 @@
     files?: FileFact[];
     suggestions?: LinkSuggestion[];
     proofs?: Proof[];
+    /** Право записи в пространстве записи (`canWrite`). */
+    writable?: boolean;
     ondone: (notice: string) => void;
     onexpired: () => void;
   }
 
-  let { user, record, space = '', files = [], suggestions = [], proofs = [], ondone, onexpired }: Props = $props();
+  let { user, record, space = '', files = [], suggestions = [], proofs = [], writable = false, ondone, onexpired }: Props = $props();
 
   type Mode = 'none' | 'panel' | 'append' | 'link' | 'certainty' | 'confirm' | 'triggers';
   let mode = $state<Mode>('none');
@@ -60,7 +63,7 @@
 
 <div class="row tools" role="group" aria-label="Действия с записью «{record.title}»" data-record-tools={record.ref}>
   <button type="button" onclick={() => (mode = 'panel')}>Открыть запись</button>
-  {#if live}
+  {#if live && writable}
     <button type="button" onclick={() => openMode('append')}>Дописать</button>
     <button type="button" onclick={() => openMode('link')}>Связать с…</button>
     {#if canConfirm}

@@ -46,6 +46,7 @@
     type LinkSuggestion,
   } from '../lib/recordTools';
   import { go, href } from '../lib/router';
+  import { canWrite } from '../lib/spaceAccess.svelte';
   import { spaceLabel, spaceLabelOf } from '../lib/spaceNames';
   import { localTime } from '../lib/time';
   import {
@@ -116,6 +117,9 @@
   /** Проект предложения: пространство основной записи уборки или источника кандидата в Rules. */
   const projectOf = (x: Item): string => (x.type === 'tidy' ? (x.records?.[0]?.space ?? '') : (x.source_space ?? '')) || '';
   const projectName = (id: string | null | undefined): string => spaceLabelOf(labels, id);
+  /** Право записи сессии в пространстве записи (реестр прав, M7.7 §13.6; его наполняет и чтение
+   * пространств этой страницы — `spaceLabels`): без него кнопок решения и действий записи нет. */
+  const writableIn = (space: string | null | undefined): boolean => !!space && canWrite(me.user_id, space);
 
   // ---- вкладки «Правила» и «Уборка» ----
   /** Открытые предложения по типам (кэш шапки и дерева). */
@@ -666,7 +670,7 @@
               </div>
               {#if CANDIDATE_NOTE[tidy.candidate]}<p class="muted small note">{CANDIDATE_NOTE[tidy.candidate]}</p>{/if}
             </header>
-            {#if decision.show}
+            {#if decision.show && (tidy.records ?? []).every((r) => writableIn(r.space))}
               <!-- решение — сразу под шапкой, до операции, диффа и записей (правило Г); подписи —
                    глагол операции и вид записи, под кнопкой — последствие (решение 185); сюда же —
                    «Объяснить» (задача 4 M7.7) отдельным блоком -->
@@ -766,11 +770,12 @@
                       files={f?.files ?? []}
                       suggestions={sugg}
                       proofs={proofsOf(sugg, f?.created_at ?? r.created_at)}
+                      writable={writableIn(r.space)}
                       ondone={toolDone}
                       {onexpired}
                     />
                   {/if}
-                  {#if sugg.length}
+                  {#if sugg.length && writableIn(r.space)}
                     <div class="sugg" data-testid="link-suggestions">
                       <p class="muted small">Связанные записи — связать одним щелчком:</p>
                       <ul>
@@ -820,7 +825,7 @@
                 >
               </div>
             </header>
-            {#if c.status === 'proposed'}
+            {#if c.status === 'proposed' && writableIn('rules')}
               <!-- решение — сразу под шапкой, до текста и основания (правило Г); сюда же —
                    «Объяснить» (задача 4 M7.7) отдельным блоком -->
               <div class="row actions" role="group" aria-label="Решение по кандидату">
@@ -849,7 +854,7 @@
                     <a href={noteHref(refId(o.node))}>rules:/{o.path}</a>
                     <span class="muted small">— {overlapText(o)}</span>
                     {#if o.head}<p class="muted small o-head">{o.head}</p>{/if}
-                    {#if c.status === 'proposed'}
+                    {#if c.status === 'proposed' && writableIn('rules')}
                       <span class="row quick">
                         <button type="button" onclick={() => openAccept(o)}>Дописать в «{o.path}»</button>
                         <button type="button" onclick={() => openDecline(`уже покрыто: rules:/${o.path}`)}>Не добавлять: уже покрыто</button>

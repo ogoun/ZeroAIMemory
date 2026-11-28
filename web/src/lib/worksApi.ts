@@ -13,6 +13,7 @@ import { call, getEntry, getNode, listSpaces, spaceRef, type Space, type UserSet
 import type { CheckRun, CheckStatus } from './checkVerdict';
 import { JOURNAL_OF_KIND } from './journals';
 import type { Route } from './router';
+import { spaceRights } from './spaceAccess.svelte';
 import { spaceLabelMap } from './spaceNames';
 import type { TidyFields } from './tidyCard';
 import type { JsonFault } from './worksOutcome';
@@ -23,11 +24,15 @@ import type { WorkKind, WorksMode } from './worksText';
 const spacesOf = new Map<string, Promise<Space[]>>();
 
 /** Пространства пользователя (`GET /spaces`) — один запрос на пользователя и страницу; сбой —
- * следующий вызов спросит снова. */
+ * следующий вызов спросит снова. Ответ — и в реестр прав (`spaceRights`, M7.7 §13.6): по нему
+ * «Предложения» показывают действия записи только при праве записи. */
 function userSpaces(user: string): Promise<Space[]> {
   let list = spacesOf.get(user);
   if (!list) {
-    list = listSpaces(user).then((r) => r.spaces);
+    list = listSpaces(user).then((r) => {
+      spaceRights.remember(user, r);
+      return r.spaces;
+    });
     spacesOf.set(user, list);
     list.catch(() => spacesOf.delete(user));
   }

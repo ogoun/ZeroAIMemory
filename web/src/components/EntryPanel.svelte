@@ -9,6 +9,7 @@
   import Links from './Links.svelte';
   import { ApiError, errorText, getEntry, type Certainty, type Entry } from '../lib/api';
   import { STATUS_TEXT } from '../lib/journals';
+  import { canWrite } from '../lib/spaceAccess.svelte';
   import { STALE_REASON_TEXT, fileLabel, kindNoun, type FileFact } from '../lib/recordTools';
   import { go } from '../lib/router';
   import { localTime } from '../lib/time';
@@ -109,7 +110,7 @@
       </ul>
     {/if}
     <h3>Связи</h3>
-    <Links {user} kind="entry" id={e.id} {onexpired} />
+    <Links {user} kind="entry" id={e.id} writable={canWrite(user, e.space_id)} {onexpired} />
   {:else if !error}
     <p class="muted" aria-busy="true">Загрузка…</p>
   {/if}

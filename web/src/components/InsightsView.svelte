@@ -989,7 +989,7 @@
 
       <div class="links">
         <h3>Связи</h3>
-        {#key linksKey}<Links {user} kind="entry" id={c.id} {onexpired} />{/key}
+        {#key linksKey}<Links {user} kind="entry" id={c.id} {writable} {onexpired} />{/key}
       </div>
     </article>
   {/if}
