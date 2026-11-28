@@ -23,6 +23,7 @@
     getSession,
     isAdminSession,
     listSessions,
+    listSpaces,
     sessionSnapshot,
     unattributed,
     type Me,
@@ -35,6 +36,7 @@
   import { untrack } from 'svelte';
   import { go, href } from '../lib/router';
   import { descendantsOf, groupSessions, maybePartial } from '../lib/sessionTree';
+  import { spaceLabel } from '../lib/spaceNames';
   import { localTime } from '../lib/time';
   import JournalSplit from './JournalSplit.svelte';
 
@@ -73,6 +75,20 @@
   let admin = $derived(isAdminSession(me));
   let userId = $state('');
   let who = $derived(userId || me.user_id);
+
+  /** Решения пользователя по GUID — проект сессии по имени (M7.7, решение 184). */
+  let solutions = $state<Map<string, string>>(new Map());
+  $effect(() => {
+    const u = who;
+    listSpaces(u)
+      .then((r) => {
+        if (u !== who) return;
+        solutions = new Map(r.spaces.filter((x) => x.agent_solution_id).map((x) => [x.agent_solution_id as string, spaceLabel(x)]));
+      })
+      .catch(() => {
+        // имя проекта — подсказка: без реестра строка без него
+      });
+  });
   let items = $state<SessionItem[]>([]);
   let loaded = $state(false);
   let error = $state('');
@@ -354,6 +370,7 @@
   <tr data-session={s.id} data-entry={s.id} class:sel={session === s.id} class:sub>
     <td>
       <button type="button" class="link" onclick={() => select(s.id)}>{s.id}</button>
+      {#if s.solution && solutions.get(s.solution)}<span class="muted small project" data-testid="session-project">{solutions.get(s.solution)}</span>{/if}
       {#if s.parent_id && s.parent_id !== s.id}<span class="tag" title="родитель {s.parent_id}">субагент{s.agent_type ? ` ${s.agent_type}` : ''}</span>{/if}
       {#if s.holdout}<span class="tag" title="контрольная группа A/B">holdout</span>{/if}
       {#if s.ended_at}<span class="tag">завершена</span>{/if}
@@ -616,6 +633,9 @@
   }
   .share {
     margin: 6px 0 0;
+  }
+  .project {
+    margin-left: 6px;
   }
   .small {
     font-size: 12px;

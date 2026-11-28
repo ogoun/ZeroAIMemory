@@ -24,8 +24,16 @@
   // свежей записи (`rebase`, `formDraft.ts`), расхождения помечены, окно открыто. «Новый insight» —
   // окно `InsightNew` (ленивый чанк): кандидаты-дубли сервера — ссылками, «Записать всё равно»;
   // после записи — карточка созданной. «Полезно» / «Бесполезно» и «Пересмотреть» — сразу (Д).
+  // M7.7 (спецификация §13.3, решения 188, 189): «Дописать» и «Связать с…» — окна общих
+  // компонентов (`EntryAppendDialog`, `EntryLinkDialog`), «Сменить статус надёжности» и «Триггеры» —
+  // тоже общие (`EntryCertaintyDialog`, `EntryTriggersDialog`, их же берёт рабочее место
+  // «Предложений»); во вкладке «Связи» явную связь можно удалить (с подтверждением).
   import { onMount, tick, untrack } from 'svelte';
   import CertaintyBadge from './CertaintyBadge.svelte';
+  import EntryAppendDialog from './EntryAppendDialog.svelte';
+  import EntryCertaintyDialog from './EntryCertaintyDialog.svelte';
+  import EntryLinkDialog from './EntryLinkDialog.svelte';
+  import EntryTriggersDialog from './EntryTriggersDialog.svelte';
   import FileRefs from './FileRefs.svelte';
   import FormDialog from './FormDialog.svelte';
   import JournalSplit from './JournalSplit.svelte';
@@ -47,8 +55,6 @@
     type Certainty,
     type Entry,
     type EntryStatus,
-    type NewTrigger,
-    type TriggerType,
     type UsageCounts,
   } from '../lib/api';
   import { loadRefs, staleOf, staleText, type RefsByTarget } from '../lib/fileRefs';
@@ -56,14 +62,11 @@
     ADR_TEXT,
     AUTHOR_TEXT,
     CERTAINTIES,
-    CERTAINTY_TEXT,
     DECIDED_BY_TEXT,
     INSIGHT_KINDS,
     JOURNAL_TITLE,
     STATUSES,
     STATUS_TEXT,
-    TRIGGER_TEXT,
-    TRIGGER_TYPES,
     adrIsEmpty,
     adrOf,
     adrToData,
@@ -124,7 +127,9 @@
   let chain = $state<Entry[]>([]);
   /** Цепочка оборвалась (запись недоступна или предел шагов): до и после. */
   let chainCut = $state({ before: false, after: false });
-  type Mode = 'none' | 'supersede' | 'retract' | 'certainty' | 'triggers' | 'adr';
+  /** Окно карточки: формы этого компонента (`FORMS`) и окна общих компонентов. */
+  type FormMode = 'supersede' | 'retract' | 'adr';
+  type Mode = 'none' | FormMode | 'certainty' | 'triggers' | 'append' | 'link';
   let mode = $state<Mode>('none');
   let busy = $state(false);
   let actionError = $state('');
@@ -152,15 +157,8 @@
   /** Поля ADR формы (`data.decision`); варианты — по одному в строке. */
   let adr = $state<Adr>(emptyAdr());
   let adrOptions = $state('');
-  let cTo = $state<'' | Certainty>('');
-  let cReason = $state('');
-  let evChecked = $state('');
-  let evMethod = $state('');
-  let evResult = $state('');
-  let tDraft = $state<NewTrigger[]>([]);
-  let tType = $state<TriggerType>('keyword');
-  let tPattern = $state('');
-  let tTools = $state('');
+  /** Вкладка «Связи» перечитывается после новой связи (`EntryLinkDialog`). */
+  let linksKey = $state(0);
 
   /** Поля формы окна — простые значения и структуры (сравнение `formDraft.ts`). */
   type Fields = Record<string, unknown>;
@@ -174,10 +172,6 @@
         return { adr: { ...adr }, options: adrOptions };
       case 'retract':
         return { reason: rReason };
-      case 'certainty':
-        return { to: cTo, reason: cReason, checked: evChecked, method: evMethod, result: evResult };
-      case 'triggers':
-        return { triggers: tDraft.map((t) => ({ ...t })), pattern: tPattern, tools: tTools };
       default:
         return {};
     }
@@ -192,8 +186,6 @@
   /** Поля формы `m` из записи `e`: при открытии окна и из свежей записи при 409. Новая запись
    * замены — без статуса надёжности (аксиому человек ставит явно, §7.5); причины — пустые. */
   function fieldsOf(m: Mode, e: Entry): Fields {
-    const ev = evidenceOf(e);
-    const evStr = (k: string) => (typeof ev?.[k] === 'string' ? (ev[k] as string) : '');
     switch (m) {
       case 'supersede':
         return {
@@ -208,10 +200,6 @@
         return { adr: adrForm(e.data), options: adrOf(e.data).options.join('\n') };
       case 'retract':
         return { reason: '' };
-      case 'certainty':
-        return { to: e.certainty ?? '', reason: '', checked: evStr('checked'), method: evStr('method'), result: evStr('result') };
-      case 'triggers':
-        return { triggers: (e.triggers ?? []).map((t) => ({ type: t.type, pattern: t.pattern, tools: t.tools })), pattern: '', tools: '' };
       default:
         return {};
     }
@@ -230,17 +218,6 @@
       sKind = str('kind');
       sCertainty = str('certainty') as Certainty | '';
     } else if (m === 'retract') rReason = str('reason');
-    else if (m === 'certainty') {
-      cTo = str('to') as Certainty | '';
-      cReason = str('reason');
-      evChecked = str('checked');
-      evMethod = str('method');
-      evResult = str('result');
-    } else if (m === 'triggers') {
-      tDraft = (f.triggers as NewTrigger[]).map((t) => ({ ...t }));
-      tPattern = str('pattern');
-      tTools = str('tools');
-    }
   }
 
   /** Поля формы при открытии (или из свежей записи после 409) — с ними сравнивается набранное. */
@@ -264,17 +241,33 @@
     tools: 'инструменты',
   };
 
-  /** Открыть окно формы `m`: поля — из записи карточки. */
+  /** Открыть окно формы `m`: поля — из записи карточки; у окон общих компонентов поля — их. */
   function openForm(m: Exclude<Mode, 'none'>) {
     const c = cur;
     if (!c) return;
     base = fieldsOf(m, c);
     setFields(m, base);
-    if (m === 'triggers') tType = 'keyword';
     dlgError = '';
     clash = [];
     actionError = '';
     mode = m;
+  }
+
+  /** Окно общего компонента сохранило: окно закрыто, итог строкой в карточке, таблица и карточка
+   * перечитаны (как после окна формы); после связи — ещё «Связи». */
+  async function dialogDone(done: string) {
+    const linked = mode === 'link';
+    closeForm();
+    if (linked) linksKey++;
+    notice = done;
+    busy = true;
+    try {
+      await reloadList();
+      reloadRefs();
+      await open(user, entry);
+    } finally {
+      busy = false;
+    }
   }
 
   /** В открытом окне есть несохранённое (вопрос окна и проверка ухода). */
@@ -648,52 +641,8 @@
     );
   }
 
-  function submitCertainty() {
-    const c = cur;
-    if (!c) return;
-    // человеку причина необязательна (§7.5)
-    const reason = cReason.trim();
-    const to = cTo === '' ? null : cTo;
-    // человеку доказательство для theorem необязательно (§7.5, R8): заполнено — уходит в
-    // data.evidence, пусто — не шлётся
-    let data: Record<string, unknown> | undefined;
-    if (to === 'theorem') {
-      const ev = { checked: evChecked.trim(), method: evMethod.trim(), result: evResult.trim() };
-      if (ev.checked || ev.method || ev.result) data = { ...c.data, evidence: ev };
-    }
-    return submitForm(async () => {
-      await patchEntry(user, c.id, c.rev, {
-        certainty: to,
-        ...(reason ? { reason } : {}),
-        ...(data ? { data } : {}),
-      });
-    }, 'Статус надёжности изменён.');
-  }
-
-  /** «Добавить» триггер в черновик окна (кнопка и Enter в поле шаблона — не отправка окна). */
-  function addTrigger() {
-    const pattern = tPattern.trim();
-    if (!pattern) return;
-    const tools = tTools
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean);
-    tDraft = [...tDraft, { type: tType, pattern, tools: tools.length ? tools : null }];
-    tPattern = '';
-    tTools = '';
-  }
-
-  function saveTriggers() {
-    const c = cur;
-    if (!c) return;
-    const triggers = tDraft;
-    return submitForm(async () => {
-      await patchEntry(user, c.id, c.rev, { triggers });
-    }, 'Триггеры сохранены.');
-  }
-
   /** Окна форм карточки: заголовок, пояснение, кнопка, ширина и отправка. */
-  const FORMS: Record<Exclude<Mode, 'none'>, { title: string; hint?: string; submit: string; wide?: boolean; danger?: boolean; send: () => unknown }> = {
+  const FORMS: Record<FormMode, { title: string; hint?: string; submit: string; wide?: boolean; danger?: boolean; send: () => unknown }> = {
     supersede: {
       title: 'Заменить запись',
       hint: 'Новая запись займёт место этой; прежняя останется в истории как superseded.',
@@ -715,15 +664,8 @@
       danger: true,
       send: () => submitRetract(),
     },
-    certainty: {
-      title: 'Статус надёжности',
-      hint: 'Вы действуете как человек: доступны все статусы, в том числе axiom; причина необязательна.',
-      submit: 'Сохранить',
-      send: () => submitCertainty(),
-    },
-    triggers: { title: 'Триггеры', submit: 'Сохранить триггеры', wide: true, send: () => saveTriggers() },
   };
-  let form = $derived(mode === 'none' ? null : FORMS[mode]);
+  let form = $derived(mode === 'supersede' || mode === 'retract' || mode === 'adr' ? FORMS[mode] : null);
 
   /** Итог действия в карточке (`Notice`): фокус после закрытия окна. */
   const cardNotice = () => document.querySelector<HTMLElement>('article[aria-label="Карточка insight"] .card-notice [role="status"]');
@@ -968,6 +910,8 @@
           </button>
           <button type="button" onclick={() => openForm('certainty')} disabled={busy}>Сменить статус надёжности</button>
           <button type="button" onclick={() => openForm('triggers')} disabled={busy}>Триггеры</button>
+          <button type="button" onclick={() => openForm('append')} disabled={busy}>Дописать</button>
+          <button type="button" onclick={() => openForm('link')} disabled={busy}>Связать с…</button>
           {#if dataStr(c.data, 'kind') === 'decision'}
             <button type="button" onclick={() => openForm('adr')} disabled={busy}>Править ADR</button>
           {/if}
@@ -1039,7 +983,7 @@
 
       <div class="links">
         <h3>Связи</h3>
-        <Links {user} kind="entry" id={c.id} {onexpired} />
+        {#key linksKey}<Links {user} kind="entry" id={c.id} {onexpired} />{/key}
       </div>
     </article>
   {/if}
@@ -1081,64 +1025,48 @@
     {@render adrFields()}
   {:else if mode === 'retract'}
     <label>Причина <textarea bind:value={rReason} rows="3" data-autofocus></textarea></label>
-  {:else if mode === 'certainty'}
-    <!-- главный выбор окна — статус: фокус при открытии — на выбранном -->
-    <fieldset class="row opts" class:clash={clashed('to')}>
-      <legend class="sr">Новый статус{clashed('to') ? ' — изменено и здесь, и в другом месте' : ''}</legend>
-      {#each CERTAINTIES as x (x)}
-        <label class="inline opt" title={CERTAINTY_TEXT[x]}
-          ><input type="radio" bind:group={cTo} value={x} data-autofocus={cTo === x ? '' : undefined} /> {x}</label
-        >
-      {/each}
-      <label class="inline opt"><input type="radio" bind:group={cTo} value="" data-autofocus={cTo === '' ? '' : undefined} /> без статуса</label>
-    </fieldset>
-    {#if clashed('to')}<p class="clash-note" aria-hidden="true">статус изменён и здесь, и в другом месте</p>{/if}
-    {#if cTo === 'theorem'}
-      <div class="ev">
-        <p class="muted small">Доказательство (data.evidence) <span class="muted small">(необязательно)</span>: что проверено, как и с каким результатом.</p>
-        <label class:clash={clashed('checked')}>Проверено {@render clashNote('checked')}<input bind:value={evChecked} /></label>
-        <label class:clash={clashed('method')}>Метод {@render clashNote('method')}<input bind:value={evMethod} /></label>
-        <label class:clash={clashed('result')}>Результат {@render clashNote('result')}<input bind:value={evResult} /></label>
-      </div>
-    {/if}
-    <label>Причина <span class="muted small">(необязательно)</span> <textarea bind:value={cReason} rows="2"></textarea></label>
-  {:else if mode === 'triggers'}
-    {#if tDraft.length === 0}<p class="muted">Триггеров нет.</p>{/if}
-    {#if clashed('triggers')}<p class="clash-note">триггеры изменены и здесь, и в другом месте</p>{/if}
-    {#if tDraft.length}
-    <ul class="triggers" class:clash={clashed('triggers')}>
-      {#each tDraft as t, i (i)}
-        <li>
-          <span class="chip">{TRIGGER_TEXT[t.type]}</span> <code>{t.pattern}</code>
-          {#if t.tools?.length}<span class="muted small">({t.tools.join(', ')})</span>{/if}
-          <button type="button" class="danger small-btn" aria-label="Удалить триггер {t.pattern}"
-            onclick={() => (tDraft = tDraft.filter((_, j) => j !== i))}>×</button>
-        </li>
-      {/each}
-    </ul>
-    {/if}
-    <div class="row add-trigger" role="group" aria-label="Новый триггер">
-      <select bind:value={tType} aria-label="Тип триггера">
-        {#each TRIGGER_TYPES as x (x)}<option value={x}>{TRIGGER_TEXT[x]}</option>{/each}
-      </select>
-      <input
-        bind:value={tPattern}
-        placeholder="шаблон"
-        aria-label="Шаблон триггера"
-        data-autofocus
-        onkeydown={(e) => {
-          // Enter в шаблоне — добавить триггер в черновик, а не сохранить окно
-          if (e.key === 'Enter' && !e.ctrlKey && !e.metaKey) {
-            e.preventDefault();
-            addTrigger();
-          }
-        }}
-      />
-      <input bind:value={tTools} placeholder="инструменты: Write, Bash" aria-label="Инструменты" />
-      <button type="button" onclick={addTrigger}>Добавить</button>
-    </div>
   {/if}
 </FormDialog>
+
+<!-- окна общих компонентов (M7.7): надёжность, триггеры, дописка, связь -->
+<EntryCertaintyDialog
+  {user}
+  entry={cur}
+  open={mode === 'certainty' && cur !== null}
+  refocus={cardNotice}
+  onclose={closeForm}
+  ondone={(_, msg) => dialogDone(msg)}
+  onfresh={(e) => (cur = e)}
+  {onexpired}
+/>
+<EntryTriggersDialog
+  {user}
+  entry={cur}
+  open={mode === 'triggers' && cur !== null}
+  refocus={cardNotice}
+  onclose={closeForm}
+  ondone={(_, msg) => dialogDone(msg)}
+  onfresh={(e) => (cur = e)}
+  {onexpired}
+/>
+<EntryAppendDialog
+  {user}
+  entry={cur}
+  open={mode === 'append' && cur !== null}
+  refocus={cardNotice}
+  onclose={closeForm}
+  ondone={(_, msg) => dialogDone(msg)}
+  {onexpired}
+/>
+<EntryLinkDialog
+  {user}
+  source={cur ? { ref: entryRef('insight', cur.id), title: cur.title } : null}
+  open={mode === 'link' && cur !== null}
+  refocus={cardNotice}
+  onclose={closeForm}
+  ondone={(msg) => dialogDone(msg)}
+  {onexpired}
+/>
 
 <!-- пометка поля-расхождения 409 в подписи (её читает и программа чтения с экрана) -->
 {#snippet clashNote(k: string)}
