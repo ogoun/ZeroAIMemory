@@ -44,7 +44,7 @@
       <ul class="small lines">
         {#each g.lines as l, i (i)}
           <li data-testid="work-line">
-            <span class="rec">{l.title || 'запись'}</span>{#if l.space}<span class="space"> · {l.space}</span>{/if}
+            <span class="rec">{l.title || 'запись'}</span>{#if l.space}<span class="space">{` · ${l.space}`}</span>{/if}
             — {l.text}{#if l.link}{' '}<a href={LINK[l.link].to}>→ {LINK[l.link].text}</a>{/if}
             {#if l.target}<code class="ref">{l.target}</code>{/if}
           </li>
@@ -89,8 +89,9 @@
   .rec {
     font-weight: 600;
   }
+  /* проект — рядом с заголовком записи, обычным начертанием: видно, к чему запись, и не сливается */
   .space {
-    font-weight: 600;
+    font-style: italic;
   }
   .ref {
     margin-left: 6px;
