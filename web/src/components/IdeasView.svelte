@@ -102,6 +102,7 @@
   import { guardLeave } from '../lib/leaveEdit';
   import { snippetParts } from '../lib/snippet';
   import { go, href } from '../lib/router';
+  import { canWrite } from '../lib/spaceAccess.svelte';
   import { onTabKey } from '../lib/tabs';
   import { observeWidth, revealSelected, viewport } from '../lib/viewport.svelte';
 
@@ -117,6 +118,8 @@
   }
 
   let { user, space, entry, spaces, viewer, onexpired }: Props = $props();
+  // права (M7.7 §13.6): участнику `ro` общего решения действия записи не показываются
+  let writable = $derived(canWrite(user, space));
 
   const PAGE = 50;
 
@@ -613,8 +616,8 @@
 {#snippet ideasList()}
   <!-- «Корзина» — одна кнопка в обоих видах: фокус на ней переживает переключение -->
   <div class="row bar">
-    {#if !trash}<button type="button" class="primary" onclick={() => show('create')}>Новая идея</button>{/if}
-    <button type="button" class="toggle" aria-pressed={trash} onclick={toggleTrash}>Корзина</button>
+    {#if !trash && writable}<button type="button" class="primary" onclick={() => show('create')}>Новая идея</button>{/if}
+    {#if writable || trash}<button type="button" class="toggle" aria-pressed={trash} onclick={toggleTrash}>Корзина</button>{/if}
   </div>
   {#if trash}
     <TrashPanel {user} {space} kind="idea" {onexpired} />
@@ -752,11 +755,13 @@
         {@render form('edit')}
       {:else}
         <!-- ряд решений — сразу под шапкой, до текста, разбора и истории (правило Г) -->
-        <div class="row actions" role="group" aria-label="Решение по идее">
-          {#each ideaButtons(c.status, agent, !!rel) as b (b.act)}
-            <button type="button" class={b.cls} onclick={() => press(b.act, c)} disabled={busy}>{b.title}</button>
-          {/each}
-        </div>
+        {#if writable}
+          <div class="row actions" role="group" aria-label="Решение по идее">
+            {#each ideaButtons(c.status, agent, !!rel) as b (b.act)}
+              <button type="button" class={b.cls} onclick={() => press(b.act, c)} disabled={busy}>{b.title}</button>
+            {/each}
+          </div>
+        {/if}
         <!-- итог действия: живая область есть всегда (фокус после закрытия окна — сюда) -->
         <p class="muted notice" role="status" tabindex="-1">{notice}</p>
         {#if actionError && !dialogMode}<p class="error" role="alert">{actionError}</p>{/if}
@@ -766,7 +771,7 @@
           <div class="warn ask" data-testid="review-missing">
             <p><strong>Агент просит дописать:</strong></p>
             <p class="body">{rv.missing}</p>
-            <p class="small">Допишите идею кнопкой «Изменить»: после сохранения она вернётся на разбор.</p>
+            {#if writable}<p class="small">Допишите идею кнопкой «Изменить»: после сохранения она вернётся на разбор.</p>{/if}
           </div>
         {/if}
         {#if curQuestion && (c.status === 'proposed' || rel)}

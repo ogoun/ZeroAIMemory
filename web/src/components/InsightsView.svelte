@@ -78,6 +78,7 @@
   import { isDirty, rebase, rebaseText } from '../lib/formDraft';
   import { BP_TABLET } from '../lib/layout';
   import { go, href } from '../lib/router';
+  import { canWrite } from '../lib/spaceAccess.svelte';
   import { observeWidth } from '../lib/viewport.svelte';
   import { localTime } from '../lib/time';
   import { supersedeData } from '../lib/adrData';
@@ -91,6 +92,8 @@
   }
 
   let { user, space, entry, onexpired }: Props = $props();
+  // права (M7.7 §13.6): участнику `ro` общего решения действия записи не показываются
+  let writable = $derived(canWrite(user, space));
 
   const PAGE = 100;
   /** Предел шагов цепочки замещения в каждую сторону. */
@@ -774,8 +777,8 @@
   <!-- «Новый insight» и «Корзина» — одной полосой, как у Задач и Идей; «Корзина» — одна кнопка в
        обоих видах (фокус переживает переключение); фильтры — у живой таблицы -->
   <div class="row bar">
-    {#if !trash}<button type="button" class="primary" onclick={() => (newOpen = true)}>Новый insight</button>{/if}
-    <button type="button" class="toggle" aria-pressed={trash} onclick={toggleTrash}>Корзина</button>
+    {#if !trash && writable}<button type="button" class="primary" onclick={() => (newOpen = true)}>Новый insight</button>{/if}
+    {#if writable || trash}<button type="button" class="toggle" aria-pressed={trash} onclick={toggleTrash}>Корзина</button>{/if}
   </div>
   {#if !trash}
     <form class="filters row" onsubmit={applyText} aria-label="Фильтры insights">
@@ -901,7 +904,9 @@
         {#if c.retract_reason}<p class="warn">Отозвано: {c.retract_reason}</p>{/if}
       </header>
 
-      <!-- ряд действий и оценка — сразу под шапкой, до длинных разделов (правило Г) -->
+      <!-- ряд действий и оценка — сразу под шапкой, до длинных разделов (правило Г); участнику `ro`
+           (M7.7 §13.6) ряда действий нет — оценка «Полезно / Бесполезно» остаётся (чтение) -->
+      {#if writable}
       <div class="row actions" role="group" aria-label="Действия с записью">
         {#if live(c)}
           <button type="button" onclick={() => openForm('supersede')} disabled={busy}>Заменить</button>
@@ -921,6 +926,7 @@
         {/if}
         <button type="button" class="danger" onclick={() => askDelete(c)} disabled={busy}>Удалить</button>
       </div>
+      {/if}
       <div class="row rate" role="group" aria-label="Оценка полезности">
         <span class="muted small" data-testid="usage">
           показано {c.usage?.shown ?? 0} · открыто {c.usage?.opened ?? 0} · полезно {c.usage?.useful ?? 0} · бесполезно {c.usage?.useless ?? 0}

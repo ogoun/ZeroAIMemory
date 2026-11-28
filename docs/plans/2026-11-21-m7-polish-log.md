@@ -9875,6 +9875,48 @@ npm нет; признак `/health.features` — `proposals_workbench` (в ко
 `zam-store`, `zam-server` — чисто. WebUI: `check` 0/0, `test:build` 157/157
 (`recordTools.test.ts`, `tidyCard.test.ts` — кнопки и строка статуса), `build`, `size-limit`
 (решение 199). E2E — см. ниже «Прогоны».
+### M7.7 · Задача 6 — Участник «только чтение»: не показывать недоступные действия
+
+Спецификация §13.6 (решения координатора 200–204; решение владельца 2026-11-29 «Скрывай,
+максимум удобства должно быть» на вопрос задачи памяти `k:01M83WA2NXE6RS89AXJ5GF4BG4`);
+worktree `.tmp/m77/wt-t6`, ветка `m7.7-t6` от `5633c396`; параллельно — задача 3 («Предложения»,
+«Дописать» и «Связать с…» в карточке Insights: правки `InsightsView` — две строки скрипта и
+`{#if writable}` вокруг ряда «Действия с записью» без переотступа, кнопки задачи 3 в этом ряду
+скроются сами). Rust, API, миграции, MCP и блок v8 не менялись; новых пакетов npm нет.
+
+**Находка.** Режим участника уже отдаёт `GET /spaces` (`role: member`, `access: ro|rw` у
+пространства, `access` сессии у ответа — `admin` у администратора) и `GET /solutions`: добавлять
+поле и признак `/health.features` не понадобилось. `DocView` уже прятал «Открепить» по своей
+проверке (без учёта администратора) — она заменена общей.
+
+**Сделано.**
+- **Права — одно место:** `web/src/lib/spaceAccess.ts` (чистое `spaceRight` → `owner | admin |
+  rw | ro`, `writable`, `READ_ONLY_LINE`, `readOnlyHint`) и `spaceAccess.svelte.ts` (реестр
+  `SvelteMap` ответов `GET /spaces`: `spaceRights.remember/clear`, `spaceIn`, `rightIn`,
+  `canWrite(user, space)`). Наполняют `Shell` (журналы), `Tree`, `DocView`; `Shell` очищает при
+  новом входе.
+- **Скрыто у `ro`:** `Tree` (меню узла пусто — нет «⋯» и контекстного меню; у пространства —
+  «Экспорт»), `DocView` («Править»; строка «Только чтение…»), `History` («Откатить к этой» —
+  новый `writable`), `InsightsView`, `TasksView` (шаг — текстом), `QuestionsView` (варианты —
+  строкой), `IdeasView`, `ChangelogView`, `ReleasesView`, `GlossaryView`, `VaultView`;
+  «Корзина» — `writable || trash`. «Предложения» не менялись (данные своей базы).
+- **Метка:** шапка журнала (`Shell`) — «только чтение · владелец <имя>» с `title`-подсказкой.
+- **Тесты:** `web/test/spaceAccess.test.ts`; `web/e2e/readonly.spec.ts`; `journals.spec.ts` —
+  `journal_trash_ro_member_403` → `journal_trash_ro_race_403` (у `ro` «Корзины» нет — 403
+  проверяется сменой режима при открытой странице); `documents.spec.ts` — подмена `GET /spaces`
+  с `access: rw`.
+
+- **Вёрстка метки:** в строке пути метка участника — целиком на одной строке (`.crumbs .tag`:
+  `inline-block`, `nowrap`, многоточие при нехватке ширины): на телефоне «только чтение ·
+  владелец …» переносится вся, а не по словам (снимок `questions-phone`).
+
+**Проверка.** WebUI: `check` 0/0, `test:build` 154/154 (`spaceAccess.test.ts` — 3), `build`,
+`size-limit` (чанк `QuestionsView` 5,3 → 5,4 КБ — решение 203; `entry` 71,7 → 72,2 КБ при
+пределе 103). e2e на release-сервере worktree (`target/m77-t6`, `pdfium.dll` рядом;
+`E2E_ZAM` — `zam.exe` той же сборки): `readonly.spec.ts` 3/3, полный прогон — 1277/1277
+(27,9 мин; `layout.spec.ts` зелёный). Снимки участника `ro` — `.tmp/e2e/screens/readonly/`
+(заметка, Insights, Задачи, Вопросы × телефон, планшет, компьютер — просмотрены). Rust не
+менялся (clippy и fmt не требовались).
 
 ## Уточнить у владельца
 
