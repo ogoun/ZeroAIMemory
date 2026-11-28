@@ -847,7 +847,7 @@
 {/snippet}
 
 {#snippet hit(h: SearchItem)}
-  <article class="idea" class:selected={h.entry_id === entry} data-idea={h.entry_id}>
+  <article class="idea" class:selected={h.entry_id === entry} data-idea={h.entry_id} data-entry={h.entry_id}>
     <button type="button" class="link title" onclick={() => select(h.entry_id ?? '')}>{h.title ?? ''}</button>
     {#if h.status}<span class="chip">{statusText(h.status)}</span>{/if}
     <p class="snippet small">
@@ -862,7 +862,7 @@
   {@const hz = it.status === 'deferred' && str(it.data, 'horizon')}
   {@const line = reviewLine(it)}
   {@const planLine = line.kind === 'plan' && !!task && !knowledge}
-  <article class="idea" class:selected={it.id === entry} data-idea={it.id}>
+  <article class="idea" class:selected={it.id === entry} data-idea={it.id} data-entry={it.id}>
     <button type="button" class="link title" onclick={() => select(it.id)}>{it.title}</button>
     <span class="chip prio" data-priority={priorityOf(it)}>{PRIORITY_TEXT[priorityOf(it)]}</span>
     <span class="chip" data-status={it.status}>{statusText(it.status)}</span>

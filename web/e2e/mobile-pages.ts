@@ -1,8 +1,10 @@
 // Общий список адресов обхода узких экранов (M7.2, спецификация §5.1 «Проверка», §5.2 п. 7):
 // задача, добавившая страницу или журнал, дописывает её сюда — перед последним элементом или на
 // своё место (не в хвост: параллельные задачи иначе правят одну строку).
-import { expect, type Page } from '@playwright/test';
+import { expect, type Browser, type BrowserContext, type Page } from '@playwright/test';
+import { loginChangingPassword } from './login';
 import { IDEAS_GUID, SOLUTION_GUID } from './seed';
+import { ADMIN_STATE } from './session';
 
 /** Контекст адреса: свой пользователь сессии, решение E2E и переменные `E2E_*` global-setup. */
 export interface PageCtx {
@@ -115,4 +117,37 @@ export async function pageCtx(page: Page): Promise<PageCtx> {
   expect(r.ok(), `auth/me: HTTP ${r.status()}`).toBe(true);
   const me = (await r.json()) as { user_id: string };
   return { user: me.user_id, solution: SOLUTION_GUID, env };
+}
+
+export type StorageState = Awaited<ReturnType<BrowserContext['storageState']>>;
+
+/**
+ * Сессия пользователя (не администратора) для адресов `as: 'user'`: один вход на прогон (лимит
+ * входа — 5 в минуту на IP; модуль общий у спек прогона, `workers: 1`), смена пароля при первом
+ * входе; cookie — в памяти.
+ */
+let userState: StorageState | null = null;
+export async function userSession(browser: Browser): Promise<StorageState> {
+  if (userState) return userState;
+  const base = env('E2E_BASE_URL');
+  const pass = ['e2e-mobile-pass-1', 'e2e-mobile-pass-2'];
+  const ac = await browser.newContext({ storageState: ADMIN_STATE });
+  const me = await ac.request.get(`${base}api/v1/auth/me`);
+  const { csrf } = (await me.json()) as { csrf: string };
+  const name = `e2e-mobile-${Date.now()}`;
+  const u = await ac.request.post(`${base}api/v1/admin/users`, { headers: { 'X-CSRF-Token': csrf }, data: { name } });
+  expect(u.ok(), `admin/users: HTTP ${u.status()}`).toBe(true);
+  const id = ((await u.json()) as { user: { id: string } }).user.id;
+  const set = await ac.request.post(`${base}api/v1/admin/users/${id}/password`, {
+    headers: { 'X-CSRF-Token': csrf },
+    data: { password: pass[0] },
+  });
+  expect(set.ok(), `пароль: HTTP ${set.status()}`).toBe(true);
+  await ac.close();
+  const uc = await browser.newContext({ storageState: { cookies: [], origins: [] } });
+  // лимит входа общий у спек прогона — вход с повтором при 429 (`login.ts`)
+  await loginChangingPassword(uc.request, base, name, pass[0], pass[1]);
+  userState = await uc.storageState();
+  await uc.close();
+  return userState;
 }

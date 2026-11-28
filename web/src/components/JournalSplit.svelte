@@ -17,6 +17,13 @@
   //   Esc — самому верхнему слою: выдвижная панель дерева, окна и меню берут его раньше. Фокус не
   //   уходит под фон: Tab — по кругу целей панели, фокус на списке под панелью или на элементе под
   //   фоном (после щелчка по шапке) возвращается в панель; уже SPLIT_MIN — `stack`.
+  // Закрытие — во всех раскладках (M7.7, решение 176): над карточкой `split` и `overlay` — «✕»
+  // («Закрыть», липкая строка над прокруткой карточки), в `stack` — «← <журнал>»; Esc закрывает
+  // карточку, если фокус в ней, в списке журнала или ни на чём (в `overlay` — где угодно), и
+  // верхнего слоя нет. Закрытие «✕» и Esc — как у панели: `onclose`, адрес журнала без записи
+  // «назад» истории или заменой, несохранённое — сначала вопрос; фокус — на строку записи.
+  // Колонка списка в `split` сужается (`min-width: 0`): содержимое журнала обязано переноситься в
+  // ней и не заходить под карточку (`layout.spec.ts`).
   // Фокус переходит только при открытии записи или формы (и при смене записи — `entry`): во всех
   // раскладках, включая `split` (M7.3, §6.14 п. 2, решение 86), — на первый заголовок карточки, и
   // заголовок — в видимой части окна (иначе прокрутка к карточке с поправкой на шапку); своя
@@ -38,7 +45,7 @@
     mode?: 'auto' | 'overlay';
     /** Имя панели `overlay` для чтения с экрана (по умолчанию — `back.label`). */
     label?: string;
-    /** Карточку закрыли («←» в `stack`; фон или Esc панели `overlay`). */
+    /** Карточку закрыли («←» в `stack`, «✕» или Esc в любой раскладке, фон панели `overlay`). */
     onclose?: () => void;
     /** В карточке есть несохранённое (сравнение — у журнала, с тем, что сохранено в записи):
      * закрытие панели `overlay` и «←» в `stack` сначала спрашивают. Передают все журналы с формами
@@ -89,13 +96,15 @@
   let saved: { top: number | null; focus: HTMLElement | null; entry: string | null } | null = null;
   /** Элемент списка, к которому вернуть фокус при закрытии панели. */
   let returnTo: HTMLElement | null = null;
-  /** Адрес открытой панели и как её закрыть: «назад» истории (открыта со списка — переходом,
+  /** Адрес открытой карточки и как её закрыть: «назад» истории (открыта со списка — переходом,
    * добавившим запись истории) или заменой адреса; `at` — запись истории, на которой открыта. */
   let opened: { hash: string; pops: boolean; at: string } | null = null;
   /** Последняя смена адреса-хэша (`hashchange`): откуда пришли к открытой записи. */
   let lastChange: { from: string; to: string } | null = null;
   /** Панель закрывается («назад» истории ещё не отработал): повторные закрытия не действуют. */
   let closing = false;
+  /** Вопрос «Закрыть без сохранения?» задала ссылка «←» (`stack`): «Закрыть без сохранения» — как она. */
+  let askedByLink = false;
   /** Где был фокус, когда появился вопрос «Закрыть без сохранения?» («Продолжить правку» — туда). */
   let beforeAsk: HTMLElement | null = null;
   /** Последний нажатый элемент списка: Safari не даёт кнопке фокус по нажатию. */
@@ -154,10 +163,18 @@
     const r = replaced && measured;
     const p = sheet && measured;
     untrack(() => {
-      if (o && (!wasOpen || isNewRecord(e))) fresh = true;
+      if (o && (!wasOpen || isNewRecord(e))) {
+        fresh = true;
+        // новая карточка в любой раскладке: как её закрыть «✕» и Esc
+        track();
+      }
       // вопрос «Закрыть без сохранения?» — о показанной карточке: закрыли её или открыли другую
       if (!o || isNewRecord(e)) confirming = false;
-      if (!o) fresh = false;
+      if (!o) {
+        fresh = false;
+        opened = null;
+      }
+      const closed = wasOpen && !o;
       wasOpen = o;
       lastEntry = e;
       if (p !== paneled) {
@@ -165,13 +182,11 @@
         if (p) {
           // панель поверх списка: фокус вернётся на нажатую строку
           returnTo = listFocus();
-          openSheet();
           void showSheet(fresh);
           fresh = false;
         } else {
           confirming = false;
           closing = false;
-          opened = null;
           if (!o) void closeSheet();
           // иначе область сузилась при открытой панели — карточка вместо списка (ниже)
           else returnTo = null;
@@ -179,7 +194,6 @@
       } else if (p && fresh) {
         // другая запись в панели (ссылка из карточки): фокус на её заголовке, при закрытии — на
         // её строку, а не на строку первой записи (`closeSheet`)
-        openSheet();
         void showSheet(true);
         fresh = false;
       }
@@ -200,6 +214,9 @@
         // (§6.14 п. 2); смена раскладки фокус не трогает
         if (fresh && layout === 'split') void showSplit();
         fresh = false;
+      } else if (closed && measured && layout === 'split') {
+        // карточку рядом со списком закрыли «✕» или Esc: фокус ушёл с убранной карточки
+        void closeSplit();
       }
     });
   });
@@ -258,9 +275,9 @@
     focusHeading(d);
   }
 
-  /** Новая запись в панели: как её закрыть (пришли к ней со списка переходом — «назад» истории) и
-   * поля без правок. */
-  function openSheet() {
+  /** Новая карточка (любая раскладка): как её закрыть (пришли к ней со списка переходом — «назад»
+   * истории) и поля без правок. */
+  function track() {
     const h = location.hash;
     opened = {
       hash: h,
@@ -307,6 +324,21 @@
     if (r.bottom <= 0 || r.top >= window.innerHeight) t.scrollIntoView({ block: 'nearest' });
   }
 
+  /** Карточку рядом со списком закрыли («✕», Esc): фокус ушёл вместе с ней — на строку показанной
+   * записи (её ссылку или кнопку), без строки (форма) — на последний нажатый элемент списка; фокус
+   * уже в списке (повторный щелчок по строке, Esc из списка) — не трогать. */
+  async function closeSplit() {
+    await tick();
+    const a = document.activeElement;
+    if (a && a !== document.body) return;
+    const t = rowTarget(shownEntry) ?? (activated?.isConnected && inList(activated) ? activated : null);
+    if (!t) return;
+    if (!t.matches('a[href], button, [tabindex]')) t.tabIndex = -1;
+    t.focus({ preventScroll: true });
+    const r = t.getBoundingClientRect();
+    if (r.bottom <= 0 || r.top >= window.innerHeight) t.scrollIntoView({ block: 'nearest' });
+  }
+
   /** Список снова на месте. Закрыли карточку — прежняя прокрутка и фокус на строку: нажатую,
    * иначе строку записи, иначе сам список. Раскладка сменилась при открытой карточке — фокус на
    * месте, прокрутка восстанавливается, только если фокус не в карточке. */
@@ -340,7 +372,7 @@
     }
   }
 
-  /** Закрыть панель: `onclose` (форма без записи) и адрес журнала без записи — «назад» истории,
+  /** Закрыть карточку: `onclose` (форма без записи) и адрес журнала без записи — «назад» истории,
    * если к записи пришли со списка, иначе заменой адреса: закрытие записи истории не добавляет, и
    * «назад» браузера закрытую панель снова не открывает. «Назад» асинхронный: до смены адреса
    * панель ещё видна, и повторный Esc или щелчок не уводят назад второй раз (`closing`). */
@@ -374,15 +406,16 @@
   function backClick(e: MouseEvent) {
     if (dirty?.()) {
       e.preventDefault();
-      void requestClose();
+      void requestClose(true);
       return;
     }
     onclose?.();
   }
 
-  /** «Закрыть без сохранения»: в `stack` — как ссылка «←» (новая запись истории), в панели — `close`. */
+  /** «Закрыть без сохранения»: после «←» в `stack` — как сама ссылка (новая запись истории), иначе
+   * («✕», Esc, фон панели) — `close`. */
   function discard() {
-    if (layout !== 'stack') return close();
+    if (layout !== 'stack' || !askedByLink) return close();
     confirming = false;
     onclose?.();
     go(parse(back.href));
@@ -391,9 +424,9 @@
   // переход отменила проверка ухода (несохранённая правка): адрес прежний — закрытие не идёт
   onDestroy(onCancel(() => (closing = false)));
 
-  /** Закрыть по фону, Esc или «Закрыть»: несохранённое — сначала вопрос в панели; пока он на
-   * экране, фон и «Закрыть» только возвращают к нему фокус (закрывает «Закрыть без сохранения»). */
-  async function requestClose() {
+  /** Закрыть по фону, Esc, «✕» или «←» (`link`): несохранённое — сначала вопрос в карточке; пока
+   * он на экране, фон и «✕» только возвращают к нему фокус (закрывает «Закрыть без сохранения»). */
+  async function requestClose(link = false) {
     if (closing) return;
     if (!confirming && !dirty?.()) {
       close();
@@ -402,30 +435,40 @@
     if (!confirming) {
       const a = document.activeElement;
       beforeAsk = a instanceof HTMLElement && detailEl?.contains(a) ? a : null;
+      askedByLink = link;
       confirming = true;
     }
     await tick();
     confirmEl?.querySelector<HTMLElement>('button')?.focus();
   }
 
-  /** «Продолжить правку»: вопрос скрыт, фокус — где был (поле с текстом), иначе на панели. */
+  /** «Продолжить правку»: вопрос скрыт, фокус — где был (поле с текстом), иначе на панели (рядом
+   * со списком и вместо него — на заголовке карточки). */
   async function keepEditing() {
     confirming = false;
     const back0 = beforeAsk;
     beforeAsk = null;
     await tick();
-    (back0?.isConnected ? back0 : detailEl)?.focus();
+    if (back0?.isConnected) back0.focus();
+    else if (paneled) detailEl?.focus();
+    else if (detailEl) focusHeading(detailEl);
   }
 
   // Esc — самому верхнему слою. Этот обработчик — на `window` после обработчика оболочки (она
   // смонтирована раньше): открытая выдвижная панель дерева закрывается первой и отмечает Esc
   // обработанным; окна и меню (поиск Ctrl+K, контекстное меню, меню аккаунта) — тоже их. Иначе Esc
   // закрывает панель, где бы ни был фокус (Safari и Firefox на macOS не фокусируют кнопку по
-  // щелчку); при вопросе «Закрыть без сохранения?» Esc — «Продолжить правку».
+  // щелчку); карточку рядом со списком и вместо него — если фокус в карточке, в списке журнала или
+  // ни на чём (щелчок по тексту), а не в дереве, шапке или полях страницы вне журнала (M7.7,
+  // решение 176). При вопросе «Закрыть без сохранения?» Esc — «Продолжить правку».
   function onkeydown(e: KeyboardEvent) {
-    if (!paneled || e.key !== 'Escape' || e.defaultPrevented || e.isComposing) return;
+    if (!open || width === 0 || e.key !== 'Escape' || e.defaultPrevented || e.isComposing) return;
     const other = e.target instanceof Element ? e.target.closest('[role="dialog"], [role="menu"]') : null;
     if (other && other !== detailEl) return;
+    if (!paneled) {
+      const a = document.activeElement;
+      if (a && a !== document.body && !root?.contains(a)) return;
+    }
     e.preventDefault();
     if (confirming) void keepEditing();
     else void requestClose();
@@ -505,7 +548,7 @@
       {#if sheet}
         <!-- фон панели: щелчок закрывает её (с клавиатуры — Esc) -->
         <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-        <div class="jsplit-scrim" aria-hidden="true" bind:this={scrimEl} onclick={requestClose}></div>
+        <div class="jsplit-scrim" aria-hidden="true" bind:this={scrimEl} onclick={() => requestClose()}></div>
       {/if}
       <!-- панель — окно (`role="dialog"`, `tabindex="-1"`: щелчок внутри не теряет фокус); рядом
            со списком и вместо него — обычный блок -->
@@ -522,10 +565,15 @@
       >
         {#if layout === 'stack'}
           <a class="jsplit-back" href={back.href} onclick={backClick}>← {back.label}</a>
-        {:else if sheet}
-          <div class="jsplit-bar"><button type="button" onclick={requestClose}>Закрыть</button></div>
+        {:else}
+          <!-- «✕» — над карточкой у правого края, липкий над её прокруткой (M7.7, решение 176) -->
+          <div class="jsplit-bar">
+            <button type="button" class="jsplit-x" aria-label="Закрыть" title="Закрыть (Esc)" onclick={() => requestClose()}
+              >✕</button
+            >
+          </div>
         {/if}
-        {#if confirming && (layout === 'stack' || sheet)}
+        {#if confirming}
           <div
             class="jsplit-confirm warn"
             role="alertdialog"
@@ -549,6 +597,11 @@
 <style>
   .jsplit {
     container: jsplit / inline-size;
+  }
+  /* колонка списка сужается вместе с областью: содержимое журнала переносится в ней, а не уходит
+     под карточку и за рамку панели (M7.7, решение 177) */
+  .jsplit-list {
+    min-width: 0;
   }
   .jsplit-list[hidden] {
     display: none;
@@ -595,13 +648,43 @@
   .jsplit-sheet:focus {
     outline: none;
   }
+  /* строка «✕»: липкая у верха прокрутки карточки (`split`, `overlay`); фон прозрачный — щелчок
+     мимо кнопки доходит до карточки, у кнопки свой фон и рамка поверх прокрученного текста */
   .jsplit-bar {
+    position: sticky;
+    top: 0;
+    z-index: 1;
     display: flex;
     justify-content: flex-end;
     margin-bottom: 4px;
+    pointer-events: none;
+  }
+  .jsplit-x {
+    pointer-events: auto;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 32px;
+    min-height: 32px;
+    padding: 2px 8px;
+    line-height: 1;
+    color: var(--muted);
+  }
+  .jsplit-x:hover {
+    color: var(--text);
+  }
+  @media (pointer: coarse) {
+    .jsplit-x {
+      min-width: 44px;
+      min-height: 44px;
+    }
   }
   .jsplit-confirm {
     margin-bottom: 8px;
+  }
+  /* фокус на вопросе прокручивает карточку — кнопки не под липкой строкой «✕» */
+  .jsplit-confirm button {
+    scroll-margin-top: 48px;
   }
   .jsplit-confirm p {
     margin: 0 0 8px;

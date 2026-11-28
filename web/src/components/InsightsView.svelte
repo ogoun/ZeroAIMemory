@@ -111,7 +111,10 @@
   let openedSince = $state<string | null>(null);
   let refs = $state<RefsByTarget>(new Map());
   let seq = 0;
-  /** Ширина области журнала (CSS px); уже 720 px — компактная таблица (§5.2 п. 3). */
+  /** Ширина колонки таблицы (CSS px); уже 720 px — компактная таблица (§5.2 п. 3). С M7.7 —
+   * колонка списка, а не весь журнал: рядом с карточкой (`split`) таблица тоже компактная, а не
+   * прокручивается вбок с обрезанными столбцами. Скрытый список (карточка вместо него) даёт 0 —
+   * прежняя ширина остаётся. */
   let width = $state(0);
   let compact = $derived(width > 0 && width < BP_TABLET);
 
@@ -782,7 +785,7 @@
   };
 </script>
 
-<section class="journal insights" use:observeWidth={(w) => (width = w)}>
+<section class="journal insights">
   <!-- таблица и карточка — рядом в широкой области, карточка вместо таблицы в узкой (§5.2 п. 3) -->
   <JournalSplit
     open={detailOpen}
@@ -889,7 +892,7 @@
     </p>
   {/if}
 
-  <div class="table-wrap">
+  <div class="table-wrap" use:observeWidth={(w) => w > 0 && (width = w)}>
     <table aria-label="Insights">
       <thead>
         <tr>
