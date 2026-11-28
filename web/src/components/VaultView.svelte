@@ -22,6 +22,7 @@
   } from '../lib/api';
   import { copyText } from '../lib/clipboard';
   import { fmtTime } from '../lib/journals';
+  import { canWrite } from '../lib/spaceAccess.svelte';
 
   interface Props {
     user: string;
@@ -31,6 +32,8 @@
   }
 
   let { user, space, onexpired }: Props = $props();
+  // права (M7.7 §13.6): участнику `ro` общего решения действия записи не показываются
+  let writable = $derived(canWrite(user, space));
 
   /** Сколько показывается значение. */
   const REVEAL_MS = 30_000;
@@ -202,7 +205,7 @@
       Значения скрыты. «Показать» раскрывает значение на {REVEAL_MS / 1000} с; каждое раскрытие
       записывается в аудит.
     </p>
-    <button type="button" class="primary" onclick={() => openForm(null)} disabled={locked !== null}>Новая запись</button>
+    {#if writable}<button type="button" class="primary" onclick={() => openForm(null)} disabled={locked !== null}>Новая запись</button>{/if}
   </div>
   <Notice text={notice} />
   {#if error}<p class="error" role="alert">{error}</p>{/if}
@@ -247,9 +250,11 @@
               title="Раскрытие записывается в аудит">Показать</button>
           {/if}
           <span class="grow"></span>
-          <button type="button" onclick={() => openForm(it)} disabled={locked !== null} aria-label="Изменить {it.title}">Изменить</button>
-          <button type="button" class="danger" onclick={() => ((removeError = ''), (removing = it))} disabled={locked !== null}
-            aria-label="Удалить {it.title}">Удалить</button>
+          {#if writable}
+            <button type="button" onclick={() => openForm(it)} disabled={locked !== null} aria-label="Изменить {it.title}">Изменить</button>
+            <button type="button" class="danger" onclick={() => ((removeError = ''), (removing = it))} disabled={locked !== null}
+              aria-label="Удалить {it.title}">Удалить</button>
+          {/if}
         </div>
       </li>
     {/each}

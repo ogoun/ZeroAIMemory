@@ -41,6 +41,7 @@
   import { AUTHOR_TEXT, STATUS_TEXT, entryRef, fmtTime } from '../lib/journals';
   import { guardLeave } from '../lib/leaveEdit';
   import { href } from '../lib/router';
+  import { canWrite } from '../lib/spaceAccess.svelte';
 
   interface Props {
     user: string;
@@ -52,6 +53,8 @@
   }
 
   let { user, space, entry, spaces = [], onexpired }: Props = $props();
+  // права (M7.7 §13.6): участнику `ro` общего решения действия записи не показываются
+  let writable = $derived(canWrite(user, space));
 
   const PAGE = 200;
   const CHANNEL_TEXT: Record<string, string> = { webui: 'WebUI', chat: 'чат', cli: 'CLI' };
@@ -416,7 +419,7 @@
 
 <section class="journal questions" bind:this={root}>
   <div class="row bar">
-    <button type="button" class="toggle" aria-pressed={trash} onclick={toggleTrash}>Корзина</button>
+    {#if writable || trash}<button type="button" class="toggle" aria-pressed={trash} onclick={toggleTrash}>Корзина</button>{/if}
   </div>
   <Notice text={notice} />
   {#if trash}
@@ -441,7 +444,14 @@
             <p><a href={ideaHref(ideaOf(q))} data-testid="idea-link">Идея {entryRef('idea', ideaOf(q))}</a></p>
           {/if}
 
-          {#if q.status === 'open'}
+          {#if q.status === 'open' && !writable}
+            <!-- участник `ro`: варианты — списком, без ответа (M7.7 §13.6) -->
+            {#if opts.length}
+              <p class="muted small">
+                Варианты: {opts.map((o) => (o.key === recommended(q) ? `${o.text} (рекомендуется)` : o.text)).join(' · ')}
+              </p>
+            {/if}
+          {:else if q.status === 'open'}
             {#if opts.length}
               <div class="row opts" role="group" aria-label="Варианты ответа">
                 {#each opts as o (o.key)}
@@ -488,13 +498,15 @@
           {#if errors[q.id]}<p class="error" role="alert">{errors[q.id]}</p>{/if}
           <!-- правка, «Неактуален» и корзина (§5.9 пп. 1–2); имена — с вопросом: в списке кнопок диктора
                вопросы различимы -->
-          <div class="row acts" role="group" aria-label="Действия с вопросом">
-            {#if q.status === 'open'}
-              <button type="button" class="small-btn" aria-label="Изменить «{q.title}»" onclick={() => startEdit(q)}>Изменить</button>
-              <button type="button" class="small-btn" aria-label="Неактуален «{q.title}»" onclick={() => askObsolete(q)}>Неактуален</button>
-            {/if}
-            <button type="button" class="small-btn danger" aria-label="Удалить «{q.title}»" onclick={() => askDelete(q)}>Удалить</button>
-          </div>
+          {#if writable}
+            <div class="row acts" role="group" aria-label="Действия с вопросом">
+              {#if q.status === 'open'}
+                <button type="button" class="small-btn" aria-label="Изменить «{q.title}»" onclick={() => startEdit(q)}>Изменить</button>
+                <button type="button" class="small-btn" aria-label="Неактуален «{q.title}»" onclick={() => askObsolete(q)}>Неактуален</button>
+              {/if}
+              <button type="button" class="small-btn danger" aria-label="Удалить «{q.title}»" onclick={() => askDelete(q)}>Удалить</button>
+            </div>
+          {/if}
         </article>
       {/each}
     </div>

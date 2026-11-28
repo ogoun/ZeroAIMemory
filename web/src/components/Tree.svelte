@@ -39,6 +39,7 @@
   import IndexBadge from './IndexBadge.svelte';
   import LazyFail from './LazyFail.svelte';
   import { viewport } from '../lib/viewport.svelte';
+  import { canWrite, spaceRights } from '../lib/spaceAccess.svelte';
 
   interface Props {
     /** Пользователи; свой — первым. */
@@ -116,6 +117,7 @@
     delete errs[k];
     try {
       const r = await listSpaces(uid);
+      spaceRights.remember(uid, r);
       spaces[uid] = r.spaces;
       pending[uid] = r.access_requests_pending ?? 0;
       void loadRules(uid);
@@ -246,6 +248,10 @@
 
   function itemsFor(t: Target): MenuItem[] {
     const base = t.node ? (t.node.kind === 'folder' ? t.node.path : parentPath(t.node.path)) : '';
+    // участник `ro` (M7.7 §13.6): без записи — у пространства только «Экспорт», у узла меню нет
+    if (!canWrite(t.uid, spaceRef(t.space))) {
+      return t.node ? [] : [{ label: 'Экспорт (.zip)', action: () => void exportSpace(t) }];
+    }
     const items: MenuItem[] = [
       { label: 'Новая заметка', action: () => askCreate(t, base, 'note') },
       { label: 'Новая папка', action: () => askCreate(t, base, 'folder') },
@@ -314,9 +320,12 @@
   }
 
   function menuAt(e: MouseEvent, t: Target) {
+    const items = itemsFor(t);
+    // действий нет (узел пространства участника `ro`) — меню браузера, как вне дерева
+    if (!items.length) return;
     e.preventDefault();
     e.stopPropagation();
-    menu = { x: e.clientX, y: e.clientY, items: itemsFor(t) };
+    menu = { x: e.clientX, y: e.clientY, items };
   }
 
   function menuBelow(e: MouseEvent, t: Target) {
@@ -535,7 +544,9 @@
               {@render icon('folder')}<span class="name">{n.name}</span>
             </button>
           {/if}
-          <button type="button" class="more" aria-label="Действия: {n.name}" onclick={(e) => menuBelow(e, target)}>⋯</button>
+          {#if canWrite(uid, ref)}
+            <button type="button" class="more" aria-label="Действия: {n.name}" onclick={(e) => menuBelow(e, target)}>⋯</button>
+          {/if}
         </div>
         {#if expandable && open[k]}
           {@render nodeList(uid, space, k, depth + 1)}

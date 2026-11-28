@@ -31,6 +31,7 @@
   import { focusNow, focusSoon } from '../lib/focus';
   import { CHANGELOG_KINDS, dataStr, fmtTime } from '../lib/journals';
   import { go } from '../lib/router';
+  import { canWrite } from '../lib/spaceAccess.svelte';
 
   interface Props {
     user: string;
@@ -41,6 +42,8 @@
   }
 
   let { user, space, entry, onexpired }: Props = $props();
+  // права (M7.7 §13.6): участнику `ro` общего решения действия записи не показываются
+  let writable = $derived(canWrite(user, space));
 
   const PAGE = 50;
 
@@ -245,7 +248,7 @@
 
 <section class="journal releases" bind:this={root}>
   <div class="row bar">
-    <button type="button" class="toggle" aria-pressed={trash} onclick={toggleTrash}>Корзина</button>
+    {#if writable || trash}<button type="button" class="toggle" aria-pressed={trash} onclick={toggleTrash}>Корзина</button>{/if}
   </div>
   <Notice text={notice} />
   {#if trash}
@@ -300,10 +303,12 @@
             <p class="muted small">
               Интервал: {cmp.from ? version(cmp.from) : 'начало журнала'} → {version(cmp.to)}
             </p>
-            <div class="row actions">
-              <button type="button" class="small-btn" onclick={() => ((editing = true), (actionError = ''), (notice = ''))}>Изменить</button>
-              <button type="button" class="small-btn danger" onclick={() => cmp && askDelete(cmp.to)}>Удалить</button>
-            </div>
+            {#if writable}
+              <div class="row actions">
+                <button type="button" class="small-btn" onclick={() => ((editing = true), (actionError = ''), (notice = ''))}>Изменить</button>
+                <button type="button" class="small-btn danger" onclick={() => cmp && askDelete(cmp.to)}>Удалить</button>
+              </div>
+            {/if}
             {#if actionError}<p class="error" role="alert">{actionError}</p>{/if}
           </header>
           {#if editing}

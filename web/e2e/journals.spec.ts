@@ -935,30 +935,41 @@ async function member(browser: Browser, page: Page, guid: string, access: 'ro' |
   await admin('POST', `admin/users/${u.user.id}/password`, { password: pass });
   // лимит входа общий у спек прогона — вход и смена пароля с повтором при 429 (`login.ts`)
   await loginChangingPassword(ctx.request, base(), name, pass, pass2);
-  return { ctx, id: u.user.id };
+  /** Сменить режим участника повторным одобрением (решение — администратора). */
+  const mode = (to: 'ro' | 'rw') => admin('POST', `solutions/${guid}/access/${u.user.id}/approve`, { access: to });
+  return { ctx, id: u.user.id, mode };
 }
 
-test('journal_trash_ro_member_403', async ({ page, browser }) => {
-  // участник `ro` общего решения: «Корзина» видна (кнопки не скрываются — как прочие действия
-  // журналов), сервер отвечает 403 — текст ошибки в корзине, записей нет
+test('journal_trash_ro_race_403', async ({ page, browser }) => {
+  // гонка (M7.7 §13.6): участник `rw` открыл журнал, режим сменили на `ro`, пока страница открыта, —
+  // «Корзина» ещё видна, сервер отвечает 403 прежним понятным текстом, записей нет; после
+  // перезагрузки у участника `ro` «Корзины» нет (действия записи скрыты), в шапке — «только чтение»
   const guid = await newSolution('корзина участника ro');
   const e = await agentApi<Rec>('POST', `spaces/${guid}/entries`, { kind: 'changelog', title: 'Удалённая владельцем', data: { kind: 'fix' } });
   await agentApi('DELETE', `entries/${e.id}`, undefined, { 'If-Match': `"${e.rev}"` });
-  const m = await member(browser, page, guid, 'ro');
+  const m = await member(browser, page, guid, 'rw');
   try {
     const mp = await m.ctx.newPage();
     const problems: string[] = [];
     mp.on('pageerror', (err) => problems.push(err.message));
-    const trashed = mp.waitForResponse((r) => new URL(r.url()).searchParams.get('deleted') === 'only');
     await mp.goto(`${base()}#/u/${m.id}/s/${guid}/j/changelog`);
     // живых записей нет (единственная — в корзине): лента пуста
-    await expect(mp.locator('section.journal')).toContainText('Записей нет.');
-    await mp.locator('section.journal').getByRole('button', { name: 'Корзина', exact: true }).click();
+    const journal = mp.locator('section.journal');
+    await expect(journal).toContainText('Записей нет.');
+    const toggle = journal.getByRole('button', { name: 'Корзина', exact: true });
+    await expect(toggle).toBeVisible();
+    await m.mode('ro');
+    const trashed = mp.waitForResponse((r) => new URL(r.url()).searchParams.get('deleted') === 'only');
+    await toggle.click();
     expect((await trashed).status()).toBe(403);
     const trash = mp.getByRole('region', { name: 'Корзина' });
     await expect(trash.getByRole('alert')).toHaveText('Недостаточно прав: запись запрещена: доступ участника к решению — ro');
     await expect(trash.locator('[data-trash]')).toHaveCount(0);
     await expect(trash).not.toContainText('Удалённая владельцем');
+    await mp.reload();
+    await expect(journal).toContainText('Записей нет.');
+    await expect(mp.getByTestId('read-only')).toContainText('только чтение');
+    await expect(journal.getByRole('button', { name: 'Корзина', exact: true })).toHaveCount(0);
     expect(problems, problems.join('\n')).toEqual([]);
   } finally {
     await m.ctx.close();
