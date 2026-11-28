@@ -336,6 +336,8 @@
   const noteHref = (id: string) => href({ name: 'node', user: me.user_id, space: 'rules', node: id, anchor: null });
   const refId = (r: string | null) => (r ?? '').replace(/^n:/, '');
   const statusText = (s: string) => PROPOSAL_STATUS_TEXT[s] ?? s;
+  /** Первая непустая строка текста — превью кандидата в списке. */
+  const firstLine = (t: string) => t.split('\n').find((l) => l.trim()) ?? '';
   const refocusDecided = () => document.querySelector('[data-testid="proposal-decided"]');
   /** Вид записи кандидата: «insight · gotcha», «термин». */
   const kindText = (r: { kind: string; insight_kind?: string | null }) =>
@@ -397,7 +399,7 @@
               {#if p.type === 'tidy'}
                 {@const t = tidyOf(p)}
                 <button type="button" class="title" onclick={() => select(p.id)}>{tidyTitle(t)}</button>
-                <div class="muted small preview">{opShort(t)}</div>
+                <div class="muted small preview" title={opShort(t)}>{opShort(t)}</div>
                 <div class="muted small">
                   {statusText(p.status)} · {proposalAuthorText(p.author_kind, p.author, p.session)} · {localTime(p.created_at)}
                   {#if t.stale && p.status === 'proposed'}<span class="chip changed">запись изменилась</span>{/if}
@@ -405,7 +407,7 @@
                 </div>
               {:else}
                 <button type="button" class="title" onclick={() => select(p.id)}>rules:/{p.path}</button>
-                <div class="muted small preview">{p.content.split('\n').find((l) => l.trim()) ?? ''}</div>
+                <div class="muted small preview" title={firstLine(p.content)}>{firstLine(p.content)}</div>
                 <div class="muted small">
                   {statusText(p.status)} · {proposalAuthorText(p.author_kind, p.author, p.session)} · {localTime(p.created_at)}
                   {#if p.shell}<span class="chip shell">команды shell</span>{/if}
@@ -663,11 +665,14 @@
   .filters {
     margin: 4px 0 10px;
   }
+  /* колонка — по ширине списка (`minmax(0, 1fr)`): иначе неявная колонка сетки растягивается по
+     самой длинной строке превью (`nowrap`), и список уходит под карточку и за рамку панели (M7.7) */
   .plist {
     list-style: none;
     margin: 0;
     padding: 0;
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
     gap: 2px;
   }
   .plist li {
