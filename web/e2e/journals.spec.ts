@@ -1169,3 +1169,150 @@ test('questions_keeps_filters_on_nav', async ({ page }) => {
   expect(asked.length).toBe(3);
   expect(problems, problems.join('\n')).toEqual([]);
 });
+
+// ---- закрытие карточки журнала во всех раскладках (M7.7, решение 176) ----
+
+/** Термин своего решения для сценария закрытия; возвращает адрес «Словаря» и запись. */
+async function closeTerm(page: Page, title: string): Promise<{ list: string; id: string }> {
+  const guid = await newSolution(`закрытие ${title}`);
+  const t = await agentApi<Rec>('POST', `spaces/${guid}/entries`, {
+    kind: 'term',
+    title,
+    body: '',
+    data: { definition: 'Определение для проверки закрытия карточки', aliases: [], code: [] },
+  });
+  const c = await pageCtx(page);
+  return { list: `#/u/${c.user}/s/${guid}/j/glossary`, id: t.id };
+}
+
+const escRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+test('card_close_split_button_and_esc', async ({ page }) => {
+  // рядом со списком: «✕» и Esc закрывают карточку (адрес — журнал без записи), фокус — на строку;
+  // открытая со списка — «назад» истории, по прямому адресу (обновление страницы) — заменой адреса;
+  // Esc с фокусом вне журнала (дерево) карточку не закрывает
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const problems = watch(page);
+  const title = `Закрытие ${Date.now().toString(36)}`;
+  const { list, id } = await closeTerm(page, title);
+  await page.goto(`${base()}${list}`);
+  const row = page.getByRole('list', { name: 'Термины' }).getByRole('button', { name: title, exact: true });
+  const card = page.getByRole('article', { name: 'Карточка термина' });
+  const heading = card.getByRole('heading', { name: title });
+  const x = page.locator('.jsplit-detail').getByRole('button', { name: 'Закрыть', exact: true });
+  const atList = new RegExp(`${escRe(list)}$`);
+  const len0 = await page.evaluate(() => history.length);
+
+  await row.click();
+  await expect(page.locator('.jsplit')).toHaveAttribute('data-layout', 'split');
+  await expect(heading).toBeFocused();
+  await expect(x).toBeVisible();
+  await x.click();
+  await expect(card).toHaveCount(0);
+  await expect(page).toHaveURL(atList);
+  await expect(row).toBeFocused();
+  // закрытие — «назад» истории: запись карточки осталась одна, впереди
+  expect(await page.evaluate(() => history.length)).toBe(len0 + 1);
+
+  await row.click();
+  await expect(heading).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(card).toHaveCount(0);
+  await expect(page).toHaveURL(atList);
+  await expect(row).toBeFocused();
+
+  // фокус в списке — Esc тоже закрывает
+  await row.click();
+  await expect(heading).toBeFocused();
+  await row.focus();
+  await page.keyboard.press('Escape');
+  await expect(card).toHaveCount(0);
+  await expect(row).toBeFocused();
+
+  // по прямому адресу: Esc — замена адреса, история не растёт
+  await page.goto('about:blank');
+  await page.goto(`${base()}${list}/${id}`);
+  await expect(heading).toBeFocused();
+  // фокус в дереве (вне журнала) — Esc карточку не трогает
+  await page.locator('nav[aria-label="Дерево заметок"]').getByRole('button').first().focus();
+  await page.keyboard.press('Escape');
+  await expect(card).toBeVisible();
+  await heading.click();
+  const len1 = await page.evaluate(() => history.length);
+  await page.keyboard.press('Escape');
+  await expect(card).toHaveCount(0);
+  await expect(page).toHaveURL(atList);
+  expect(await page.evaluate(() => history.length)).toBe(len1);
+  await expect(row).toBeFocused();
+  expect(problems, problems.join('\n')).toEqual([]);
+});
+
+test('card_close_split_unsaved_asks', async ({ page }) => {
+  // несохранённая правка в карточке рядом со списком: Esc и «✕» сначала спрашивают; Esc при
+  // вопросе — «Продолжить правку» (текст цел, фокус в поле); «Закрыть без сохранения» закрывает
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const problems = watch(page);
+  const title = `Правка закрытия ${Date.now().toString(36)}`;
+  const { list, id } = await closeTerm(page, title);
+  await page.goto(`${base()}${list}/${id}`);
+  const card = page.getByRole('article', { name: 'Карточка термина' });
+  await card.getByRole('button', { name: 'Править' }).click();
+  const def = page.getByRole('form', { name: 'Правка термина' }).getByLabel('Определение');
+  await def.fill('Новое определение без сохранения');
+  const ask = page.getByRole('alertdialog', { name: 'Несохранённый текст' });
+  await page.keyboard.press('Escape');
+  await expect(ask).toBeVisible();
+  await expect(ask.getByRole('button', { name: 'Продолжить правку' })).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(ask).toHaveCount(0);
+  await expect(def).toBeFocused();
+  await expect(def).toHaveValue('Новое определение без сохранения');
+  await page.locator('.jsplit-detail').getByRole('button', { name: 'Закрыть', exact: true }).click();
+  await expect(ask).toBeVisible();
+  await ask.getByRole('button', { name: 'Закрыть без сохранения' }).click();
+  await expect(card).toHaveCount(0);
+  await expect(page).toHaveURL(new RegExp(`${escRe(list)}$`));
+  await expect(page.getByRole('list', { name: 'Термины' }).getByRole('button', { name: title, exact: true })).toBeFocused();
+  expect(problems, problems.join('\n')).toEqual([]);
+});
+
+test('card_close_stack_esc', async ({ page }) => {
+  // вместо списка (узкая область): «← Словарь» как прежде, Esc закрывает так же — список на месте,
+  // фокус на строке записи
+  await page.setViewportSize({ width: 820, height: 1180 });
+  const problems = watch(page);
+  const title = `Узкое закрытие ${Date.now().toString(36)}`;
+  const { list } = await closeTerm(page, title);
+  await page.goto(`${base()}${list}`);
+  const terms = page.getByRole('list', { name: 'Термины' });
+  const row = terms.getByRole('button', { name: title, exact: true });
+  await row.click();
+  await expect(page.locator('.jsplit')).toHaveAttribute('data-layout', 'stack');
+  const card = page.getByRole('article', { name: 'Карточка термина' });
+  await expect(card.getByRole('heading', { name: title })).toBeFocused();
+  await expect(terms).toBeHidden();
+  await expect(page.getByRole('link', { name: '← Словарь' })).toBeVisible();
+  await expect(page.locator('.jsplit-detail').getByRole('button', { name: 'Закрыть', exact: true })).toHaveCount(0);
+  await page.keyboard.press('Escape');
+  await expect(card).toHaveCount(0);
+  await expect(terms).toBeVisible();
+  await expect(page).toHaveURL(new RegExp(`${escRe(list)}$`));
+  await expect(row).toBeFocused();
+  expect(problems, problems.join('\n')).toEqual([]);
+});
+
+test('changelog_focused_entry_close', async ({ page }) => {
+  // «Открытая запись» ленты Changelog закрывается «✕»: адрес — лента без записи (заменой)
+  const problems = watch(page);
+  const c = await pageCtx(page);
+  const list = `#/u/${c.user}/s/${SOLUTION_GUID}/j/changelog`;
+  await page.goto(`${base()}${list}/${env('E2E_CHANGELOG_DOCS')}`);
+  const x = page.getByRole('button', { name: 'Закрыть открытую запись' });
+  await expect(x).toBeVisible();
+  const len = await page.evaluate(() => history.length);
+  await x.click();
+  await expect(page.getByText('Открытая запись')).toHaveCount(0);
+  await expect(page).toHaveURL(new RegExp(`${escRe(list)}$`));
+  expect(await page.evaluate(() => history.length)).toBe(len);
+  expect(problems, problems.join('\n')).toEqual([]);
+});
