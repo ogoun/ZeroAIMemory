@@ -258,6 +258,9 @@
     go({ name: 'proposals', proposal: null }, { replace: true });
     await loadList();
     await tick();
+    // раскладка без карточки перестраивает колонку списка: фокус — явно, после перестройки
+    const el = refocusDecided();
+    if (el instanceof HTMLElement) focusNow(el);
   }
 
   /** Фокус после окна решения (`FormDialog.refocus`). */
@@ -753,7 +756,7 @@
                     <summary>Полный текст</summary>
                     {#if bodiesFull[r.ref]?.text !== undefined}<pre class="source">{bodiesFull[r.ref].text}</pre>
                     {:else if bodiesFull[r.ref]?.error}<p class="error small" role="alert">{bodiesFull[r.ref].error}</p>
-                    {:else}<p class="muted small">Загрузка…</p>{/if}
+                    {:else if bodiesFull[r.ref]}<p class="muted small">Загрузка…</p>{/if}
                   </details>
                   {#if f?.live !== false}
                     <RecordTools
@@ -881,7 +884,7 @@
                         </p>
                         {#if sources[s.ref]?.text !== undefined}<pre class="source">{sources[s.ref].text}</pre>
                         {:else if sources[s.ref]?.error}<p class="error small" role="alert">{sources[s.ref].error}</p>
-                        {:else}<p class="muted small">Загрузка…</p>{/if}
+                        {:else if sources[s.ref]}<p class="muted small">Загрузка…</p>{/if}
                         <button type="button" class="link small" onclick={() => openRef(s.ref)}>Открыть {s.ref}</button>
                       </details>
                     {:else}

@@ -47,6 +47,8 @@ test.use({ storageState: ADMIN_STATE });
 test.describe.configure({ mode: 'serial' });
 
 pageSnapshots('proposals-tidy', () => `#/proposals/${TIDY_MERGE}`, { prepare: (p) => routeTidy(p).then(() => undefined) });
+// M7.7: карточка «возможно устарело» — факты файлов, действия с записью, подсказки связей
+pageSnapshots('proposals-tidy-stale', () => `#/proposals/${TIDY_RETRACT}`, { prepare: (p) => routeTidy(p).then(() => undefined) });
 
 /** Ошибки JS и CSP страницы и неожиданные HTTP-ответы; `allow` — ожидаемые (409 у `stale`). */
 function watch(page: Page, allow: (path: string, status: number) => boolean = () => false): string[] {

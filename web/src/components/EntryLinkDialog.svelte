@@ -111,14 +111,13 @@
     ondone(`Связано: «${s.title}» ${linkTypeText(type)} «${target?.title ?? chosen}».`);
   }
 
-  const typeHint = $derived(LINK_TYPES.find((t) => t.type === type)?.hint ?? '');
 </script>
 
 <FormDialog
   {open}
   title="Связать с записью"
   subject={source?.title}
-  description="Явная связь видна в «Связях» обеих записей и в графе; удалить её можно там же."
+  description="Найдите запись по словам из её заголовка или текста — поиск идёт во всех ваших пространствах. Явная связь видна в «Связях» обеих записей и в графе; удалить её можно там же."
   submit="Связать"
   wide
   {refocus}
@@ -156,16 +155,13 @@
         </label>
       {/each}
     </fieldset>
-  {:else if !searchError}
-    <p class="muted small">Найдите запись по словам из её заголовка или текста — поиск идёт во всех ваших пространствах.</p>
   {/if}
   <label>
     Тип связи: эта запись …
     <select bind:value={type} aria-label="Тип связи">
-      {#each LINK_TYPES as t (t.type)}<option value={t.type}>{t.label}</option>{/each}
+      {#each LINK_TYPES as t (t.type)}<option value={t.type}>{t.label} — {t.hint}</option>{/each}
     </select>
   </label>
-  {#if typeHint}<p class="muted small">{typeHint}</p>{/if}
 </FormDialog>
 
 <style>
