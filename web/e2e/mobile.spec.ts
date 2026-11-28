@@ -6,12 +6,11 @@
 // (§5.2 пп. 4, 7). Сессия — общая администратора (у адресов `as: 'user'` — пользователя,
 // `userSession`); на телефоне «Выйти» — в меню аккаунта, поэтому сценарии ждут оболочку по кнопке
 // «Поиск» (есть на всех классах ширины). Размеры и помощники — viewports.ts, адреса — mobile-pages.ts.
-import { expect, test, type Browser, type BrowserContext, type Locator, type Page } from '@playwright/test';
+import { expect, test, type Browser, type Locator, type Page } from '@playwright/test';
 import { randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { loginChangingPassword } from './login';
-import { PAGES, env, pageCtx } from './mobile-pages';
+import { PAGES, env, pageCtx, userSession, type StorageState } from './mobile-pages';
 import { moreButton, sectionItem, sectionsNav } from './nav';
 import { IDEAS_GUID, SOLUTION_GUID } from './seed';
 import { ADMIN_STATE } from './session';
@@ -474,7 +473,8 @@ test.describe('телефон, сенсорный ввод', () => {
 
   test('insights_compact_rows_phone', async ({ page, browser }) => {
     // «Insights» на телефоне (§5.2 п. 3): та же таблица (строки считаются), «Вид», «Область»,
-    // «Показы», «Изменено» скрыты, их значения — под заголовком; условие — ширина области журнала.
+    // «Показы», «Изменено» скрыты, их значения — под заголовком; условие — ширина колонки таблицы
+    // (с M7.7 — колонка списка, а не весь журнал: рядом с карточкой таблица тоже компактная).
     // Открытие записи фильтры не сбрасывает; сбой загрузки повторяется с прежними фильтрами.
     const problems = watch(page, (path, status) => status === 500 && path.endsWith('/entries'));
     type Row = {
@@ -549,8 +549,9 @@ test.describe('телефон, сенсорный ввод', () => {
     await page.unroute(/\/entries\?.*kind=insight/);
     expect(problems, problems.join('\n')).toEqual([]);
 
-    // 1280 × 720 с открытой карточкой: колонка списка рядом с карточкой уже 720 px, но область
-    // журнала шире — таблица полная
+    // 1280 × 720 с открытой карточкой (M7.7, решение 177): колонка списка рядом с карточкой уже
+    // 720 px — таблица компактная (было: полная, с прокруткой вбок и обрезанными столбцами), без
+    // прокрутки внутри; карточку закрыли «✕» — колонка во всю ширину, таблица полная
     const ctx = await browser.newContext({ storageState: ADMIN_STATE, viewport: { width: 1280, height: 720 }, hasTouch: false, isMobile: false });
     const dp = await ctx.newPage();
     const dProblems = watch(dp);
@@ -559,6 +560,11 @@ test.describe('телефон, сенсорный ввод', () => {
     await expect(dp.getByRole('article', { name: 'Карточка insight' })).toBeVisible();
     const dt = dp.getByRole('table', { name: 'Insights' });
     expect((await dp.locator('.jsplit-list').boundingBox())!.width, 'колонка списка').toBeLessThan(720);
+    await expect(dt.getByRole('columnheader')).toHaveText(['Надёжность', 'Заголовок', 'Статус']);
+    await expect(dt.locator(`tr[data-entry="${x.id}"]`).getByTestId('row-meta')).toBeVisible();
+    expect(await dp.locator('.jsplit-list .table-wrap').evaluate((w) => w.scrollWidth <= w.clientWidth), 'таблица без прокрутки вбок').toBe(true);
+    await dp.locator('.jsplit-detail').getByRole('button', { name: 'Закрыть', exact: true }).click();
+    await expect(dp.getByRole('article', { name: 'Карточка insight' })).toHaveCount(0);
     await expect(dt.getByRole('columnheader')).toHaveText([
       'Надёжность',
       'Заголовок',
@@ -1051,8 +1057,6 @@ test.describe('настольный', () => {
   });
 });
 
-type StorageState = Awaited<ReturnType<BrowserContext['storageState']>>;
-
 /**
  * Новая вкладка на размере `v` (касание — у телефонов и планшетов); сессия — общая администратора
  * или `state` (пользователь, {@link userSession}).
@@ -1120,35 +1124,6 @@ test('journals_split_no_horizontal_scroll', async ({ browser }) => {
   }
   expect(wide, 'горизонтальная прокрутка страницы').toEqual([]);
 });
-
-/**
- * Сессия пользователя (не администратора) для адресов `as: 'user'`: один вход на прогон спецификации
- * (лимит входа — 5 в минуту на IP), смена пароля при первом входе; cookie — в памяти.
- */
-let userState: StorageState | null = null;
-async function userSession(browser: Browser): Promise<StorageState> {
-  if (userState) return userState;
-  const pass = ['e2e-mobile-pass-1', 'e2e-mobile-pass-2'];
-  const ac = await browser.newContext({ storageState: ADMIN_STATE });
-  const me = await ac.request.get(`${base()}api/v1/auth/me`);
-  const { csrf } = (await me.json()) as { csrf: string };
-  const name = `e2e-mobile-${Date.now()}`;
-  const u = await ac.request.post(`${base()}api/v1/admin/users`, { headers: { 'X-CSRF-Token': csrf }, data: { name } });
-  expect(u.ok(), `admin/users: HTTP ${u.status()}`).toBe(true);
-  const id = ((await u.json()) as { user: { id: string } }).user.id;
-  const set = await ac.request.post(`${base()}api/v1/admin/users/${id}/password`, {
-    headers: { 'X-CSRF-Token': csrf },
-    data: { password: pass[0] },
-  });
-  expect(set.ok(), `пароль: HTTP ${set.status()}`).toBe(true);
-  await ac.close();
-  const uc = await browser.newContext({ storageState: { cookies: [], origins: [] } });
-  // лимит входа общий у спек прогона — вход с повтором при 429 (`login.ts`)
-  await loginChangingPassword(uc.request, base(), name, pass[0], pass[1]);
-  userState = await uc.storageState();
-  await uc.close();
-  return userState;
-}
 
 /** Страница догрузилась: нет «Загрузка…», сеть затихла, анимации (панель дерева) закончились. */
 async function settled(page: Page): Promise<void> {
