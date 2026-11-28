@@ -413,6 +413,26 @@ export interface ProposalSource {
   title?: string;
   /** `false` — запись удалена или недоступна (как несуществующая). */
   live: boolean;
+  /** Пространство источника (M7.7, признак `proposals_workbench`): id, имя и вид. */
+  space?: string;
+  space_name?: string | null;
+  space_kind?: string | null;
+  /** У записи журнала: вид insight, надёжность, время записи. */
+  insight_kind?: string | null;
+  certainty?: string | null;
+  created_at?: string;
+}
+
+/** Правило Rules, с которым пересекается кандидат (`overlap`, M7.7): заметка, путь, ревизия,
+ * первые строки, причина (`title` — тот же заголовок, `vector` — по смыслу, `words` — общие
+ * слова) и оценка. */
+export interface RuleOverlap {
+  node: string;
+  path: string;
+  rev: number;
+  head: string;
+  reason: 'title' | 'vector' | 'words' | string;
+  score: number | null;
 }
 
 export interface Proposal {
@@ -446,6 +466,8 @@ export interface Proposal {
 export interface ProposalCard extends Proposal {
   rules_tokens?: { now: number; after: number };
   sources: ProposalSource[];
+  /** Кандидат в Rules: правила, с которыми он пересекается (M7.7). */
+  overlap?: RuleOverlap[];
 }
 
 /** Предложение уборки (M7.5 §8.7, `type: tidy`): тип кандидата, сигналы, записи (L1 и ревизия на
@@ -465,14 +487,20 @@ export const getProposal = (id: string) => call<ProposalCard & Partial<TidyField
 /** «Применить» предложение уборки — только сессия WebUI (§8.7 п. 3): `text` — правка человеком
  * текста `merge` или `append`; ревизия записи не та — 409 `code: stale`, решено раньше — 409
  * `code: not_open`. `result` — новая запись `merge`, цель операции или созданный термин. */
-export const applyTidy = (id: string, body: { text?: string }) =>
-  call<{ proposal: Proposal & Partial<TidyFields>; result: string; warnings?: string[] }>(
+export const applyTidy = (id: string, body: { text?: string; verify_refs?: boolean }) =>
+  call<{ proposal: Proposal & Partial<TidyFields>; result: string; warnings?: string[]; verified?: number }>(
     'POST',
     `proposals/${encodeURIComponent(id)}/accept`,
     body,
   );
-/** «Принять»: путь и текст можно поправить; заметку Rules создаёт тот же код, что у WebUI. */
-export const acceptProposal = (id: string, edit: { path?: string; content?: string }) =>
+/** «Принять»: путь и текст можно поправить; заметку Rules создаёт тот же код, что у WebUI.
+ * `append_to` (M7.7) — дописать текст к заметке Rules `n:<id>` вместо новой заметки. */
+export const acceptProposal = (id: string, edit: { path?: string; content?: string; append_to?: string }) =>
   call<{ proposal: Proposal; note: { id: string; path: string } }>('POST', `proposals/${encodeURIComponent(id)}/accept`, edit);
-export const declineProposal = (id: string, note?: string) =>
-  call<Proposal>('POST', `proposals/${encodeURIComponent(id)}/decline`, note ? { note } : {});
+/** «Отклонить»; `verifyRefs` (M7.7) — «Запись верна» у «возможно устарело»: ссылки записи на
+ * файлы подтверждаются (`verified` — сколько). */
+export const declineProposal = (id: string, note?: string, verifyRefs?: boolean) =>
+  call<Proposal & { verified?: number }>('POST', `proposals/${encodeURIComponent(id)}/decline`, {
+    ...(note ? { note } : {}),
+    ...(verifyRefs ? { verify_refs: true } : {}),
+  });
