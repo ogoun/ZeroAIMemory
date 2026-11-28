@@ -91,6 +91,7 @@
   import { BOARD_MIN } from '../lib/layout';
   import { TASK_FORMS } from '../lib/plural';
   import { go, href } from '../lib/router';
+  import { canWrite } from '../lib/spaceAccess.svelte';
   import { boardSummary, listStepsText, stepCounts, stepsHint, stepsName, stepsTag, type StatusCounts } from '../lib/taskBoard';
   import { progressText, progressValue, staleText, type ProgressOf } from '../lib/taskProgress';
   import { observeWidth } from '../lib/viewport.svelte';
@@ -103,6 +104,8 @@
   }
 
   let { user, space, entry, onexpired }: Props = $props();
+  // права (M7.7 §13.6): участнику `ro` общего решения действия записи не показываются
+  let writable = $derived(canWrite(user, space));
 
   /** Задач статуса на страницу (решение 19). */
   const PAGE = 50;
@@ -888,7 +891,7 @@
   <!-- «Корзина» — одна кнопка в обоих видах: фокус на ней переживает переключение -->
   <div class="row bar">
     {#if !trash}
-      <button type="button" class="primary" onclick={startCreate}>Новая задача</button>
+      {#if writable}<button type="button" class="primary" onclick={startCreate}>Новая задача</button>{/if}
       <button type="button" class="toggle" aria-pressed={fromIdea} onclick={toggleFromIdea} title="Только задачи из идей — пункты плана работ">Из идей</button>
       <!-- с «Из идей» шаги из идей и так на доске (пункты плана): переключатель нажат и неактивен
            (`aria-disabled` — остаётся в порядке Tab), причина — видимой строкой и его описанием -->
@@ -907,7 +910,7 @@
       </button>
       {#if fromIdea}<span class="muted small" id="{uid}-flat-why">с «Из идей» — все задачи из идей, и шаги тоже</span>{/if}
     {/if}
-    <button type="button" class="toggle" aria-pressed={trash} onclick={toggleTrash}>Корзина</button>
+    {#if writable || trash}<button type="button" class="toggle" aria-pressed={trash} onclick={toggleTrash}>Корзина</button>{/if}
   </div>
   {#if trash}
     <TrashPanel {user} {space} kind="task" {onexpired} />
@@ -1128,23 +1131,28 @@
         <!-- правка на месте: форма вместо вида карточки (§6.14 п. 3) -->
         <EditPanel bind:this={editor} {user} entry={c} onsaved={edited} oncancel={cancelEdit} onreread={reread} {onexpired} />
       {:else}
-        <!-- ряды действий и поле шага — сразу под шапкой, до длинных разделов (правило Г) -->
-        <div class="row actions" role="group" aria-label="Смена статуса">
-          {#each targets(c) as s (s)}
-            <button type="button" onclick={() => pressStatus(s)} disabled={busy}>
-              {c.status === 'done' || c.status === 'dropped' ? 'Переоткрыть' : `→ ${STATUS_TEXT[s]}`}
-            </button>
-          {/each}
-          {#if claim}<button type="button" class="danger" onclick={release} disabled={busy}>Снять захват</button>{/if}
-        </div>
-        <div class="row actions" role="group" aria-label="Правка задачи">
-          <button type="button" onclick={startEdit} disabled={busy}>Изменить</button>
-          <button type="button" class="danger" onclick={() => askDelete(c)} disabled={busy}>Удалить</button>
-        </div>
+        <!-- ряды действий и поле шага — сразу под шапкой, до длинных разделов (правило Г); участнику
+             `ro` (M7.7 §13.6) — без смены статуса, правки и поля шага: шаг текстом -->
+        {#if writable}
+          <div class="row actions" role="group" aria-label="Смена статуса">
+            {#each targets(c) as s (s)}
+              <button type="button" onclick={() => pressStatus(s)} disabled={busy}>
+                {c.status === 'done' || c.status === 'dropped' ? 'Переоткрыть' : `→ ${STATUS_TEXT[s]}`}
+              </button>
+            {/each}
+            {#if claim}<button type="button" class="danger" onclick={release} disabled={busy}>Снять захват</button>{/if}
+          </div>
+          <div class="row actions" role="group" aria-label="Правка задачи">
+            <button type="button" onclick={startEdit} disabled={busy}>Изменить</button>
+            <button type="button" class="danger" onclick={() => askDelete(c)} disabled={busy}>Удалить</button>
+          </div>
+        {/if}
         <div class="card-notice"><Notice text={notice} /></div>
         {#if actionError}<p class="error" role="alert">{actionError}</p>{/if}
 
-        {#if c.status !== 'done' && c.status !== 'dropped'}
+        {#if !writable && c.status !== 'done' && c.status !== 'dropped'}
+          {#if str(c.data, 'next_step')}<p class="muted">Следующий шаг: {str(c.data, 'next_step')}</p>{/if}
+        {:else if c.status !== 'done' && c.status !== 'dropped'}
           <!-- поле на виду (правило А): видимая подпись над полем, «Сохранить шаг» — рядом -->
           <form class="step" onsubmit={saveStep}>
             <label for="{uid}-step">Следующий шаг</label>

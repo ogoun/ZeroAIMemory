@@ -24,6 +24,7 @@
   import { focusNow, focusSoon } from '../lib/focus';
   import { AUTHOR_TEXT, CHANGELOG_KINDS, dataStr, fmtTime } from '../lib/journals';
   import { go } from '../lib/router';
+  import { canWrite } from '../lib/spaceAccess.svelte';
 
   interface Props {
     user: string;
@@ -34,6 +35,8 @@
   }
 
   let { user, space, entry, onexpired }: Props = $props();
+  // права (M7.7 §13.6): участнику `ro` общего решения действия записи не показываются
+  let writable = $derived(canWrite(user, space));
 
   const PAGE = 50;
 
@@ -266,10 +269,12 @@
         {#each v as x, i (i)}<code>{x}</code>{/each}
       </div>
     {/each}
-    <div class="row actions">
-      <button type="button" class="small-btn" aria-label="Изменить «{e.title}»" onclick={() => startEdit(e)}>Изменить</button>
-      <button type="button" class="small-btn danger" aria-label="Удалить «{e.title}»" onclick={() => askDelete(e)}>Удалить</button>
-    </div>
+    {#if writable}
+      <div class="row actions">
+        <button type="button" class="small-btn" aria-label="Изменить «{e.title}»" onclick={() => startEdit(e)}>Изменить</button>
+        <button type="button" class="small-btn danger" aria-label="Удалить «{e.title}»" onclick={() => askDelete(e)}>Удалить</button>
+      </div>
+    {/if}
     {#if cardError[e.id]}<p class="error" role="alert">{cardError[e.id]}</p>{/if}
   </article>
 {/snippet}
@@ -290,7 +295,7 @@
       </label>
       <button type="submit">Применить</button>
     {/if}
-    <button type="button" class="toggle" aria-pressed={trash} onclick={toggleTrash}>Корзина</button>
+    {#if writable || trash}<button type="button" class="toggle" aria-pressed={trash} onclick={toggleTrash}>Корзина</button>{/if}
   </form>
 
   <Notice text={notice} />

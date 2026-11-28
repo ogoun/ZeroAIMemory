@@ -1,7 +1,8 @@
 <script lang="ts">
   import { localTime } from '../lib/time';
   // История ревизий заметки: список (новые сверху), дифф двух выбранных ревизий,
-  // откат к выбранной (новая ревизия с её текстом, с подтверждением).
+  // откат к выбранной (новая ревизия с её текстом, с подтверждением). Участнику `ro` — только
+  // просмотр и дифф: «Откатить к этой» нет (M7.7 §13.6).
   import { untrack } from 'svelte';
   import DiffView from './DiffView.svelte';
   import Prompt, { type Ask } from './Prompt.svelte';
@@ -12,11 +13,13 @@
     node: string;
     /** Текущая ревизия заметки: смена — перечитать список. */
     rev: number;
+    /** Право записи в пространство заметки (`canWrite`): без него — без отката. */
+    writable?: boolean;
     onreverted: (n: NodeInfo) => void;
     onexpired: () => void;
   }
 
-  let { user, node, rev, onreverted, onexpired }: Props = $props();
+  let { user, node, rev, writable = true, onreverted, onexpired }: Props = $props();
 
   let revs = $state<RevisionInfo[]>([]);
   let error = $state('');
@@ -138,7 +141,7 @@
               <td class="nowrap">{fmtTime(r.ts)}</td>
               <td class="msg">{r.message ?? ''}</td>
               <td>
-                {#if r.rev !== revs[0].rev}
+                {#if r.rev !== revs[0].rev && writable}
                   <button type="button" class="small" onclick={() => revert(r)}>Откатить к этой</button>
                 {/if}
               </td>

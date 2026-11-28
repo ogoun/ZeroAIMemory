@@ -54,11 +54,16 @@
   import { JOURNAL_TITLE, journalsOf } from '../lib/journals';
   import { current, go, href, listen, routeUser, type Route } from '../lib/router';
   import { revealSelected, viewport } from '../lib/viewport.svelte';
+  // права в пространствах (M7.7 §13.6): реестр страницы и метка «только чтение» участника `ro`
+  import { readOnlyHint } from '../lib/spaceAccess';
+  import { rightIn, spaceRights } from '../lib/spaceAccess.svelte';
 
   let { me, onlogout, onexpired }: { me: Me; onlogout: () => void; onexpired: () => void } = $props();
 
   /** Сессия администратора: разделы управления сервисом и все пользователи. */
   let admin = $derived(isAdminSession(me));
+  // новый вход — права в пространствах с чистого листа (до дочерних компонентов: они его наполняют)
+  spaceRights.clear();
 
   let route = $state<Route>(current());
   let users = $state<User[]>([]);
@@ -217,7 +222,10 @@
     const u = r.user;
     journalError = '';
     listSpaces(u)
-      .then((x) => (journalSpaces = { user: u, spaces: x.spaces }))
+      .then((x) => {
+        spaceRights.remember(u, x);
+        journalSpaces = { user: u, spaces: x.spaces };
+      })
       .catch((e) => {
         if (e instanceof ApiError && e.status === 401) return onexpired();
         journalError = errorText(e);
@@ -230,6 +238,8 @@
     if (r.name !== 'journal' || journalSpaces?.user !== r.user) return null;
     return journalSpaces.spaces.find((s) => spaceMatches(s, r.space)) ?? null;
   });
+  /** Право сессии в пространстве открытого журнала (M7.7 §13.6): у `ro` — метка «только чтение». */
+  let journalRight = $derived(route.name === 'journal' && journalSpace ? rightIn(route.user, route.space) : null);
   /** Открытый журнал «пользователь | пространство | журнал» (без записи: карточка числа не меняет). */
   let journalKey = $derived(
     route.name === 'journal' && journalSpace ? `${route.user}|${spaceRef(journalSpace)}|${route.journal}` : '',
@@ -594,7 +604,12 @@
         <header class="journal-head">
           <div class="crumbs muted">
             {userName ? `${userName} / ` : ''}{journalSpace?.name ?? r.space}
-            {#if journalSpace?.role === 'member'}
+            {#if journalSpace?.role === 'member' && journalRight === 'ro'}
+              <!-- участник `ro` (M7.7 §13.6): действий записи нет, подсказка — у кого просить запись -->
+              <span class="tag ro" data-testid="read-only" title={readOnlyHint(journalSpace.owner?.name)}
+                >только чтение · владелец {journalSpace.owner?.name ?? '?'}</span
+              >
+            {:else if journalSpace?.role === 'member'}
               <span class="tag">участник {journalSpace.access} · владелец {journalSpace.owner?.name ?? '?'}</span>
             {/if}
           </div>
@@ -1117,6 +1132,18 @@
     padding: 0 6px;
     border-radius: 8px;
     background: var(--chip);
+  }
+  /* метка участника в строке пути — целиком на одной строке (на телефоне переносится вся) */
+  .crumbs .tag {
+    display: inline-block;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    vertical-align: bottom;
+  }
+  .tag.ro {
+    cursor: help;
   }
   /* полоса журналов и подменю администрирования (раскладка — `.strip`, app.css); линия под
      пунктами — тенью: при прокрутке полосы подчёркивание выбранного не обрезается */
