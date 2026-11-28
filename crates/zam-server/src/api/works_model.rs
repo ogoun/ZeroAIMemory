@@ -15,11 +15,14 @@
 //!   уже идёт обращение — 409 `code: model_busy`; нет подключения `works.model` — 422.
 //! - `GET /works/calls?days=&user=` → `{days, calls: […]}`: метаданные обращений за `days`
 //!   суток (1..=180, по умолчанию 7; не больше [`CALLS_LIMIT`] строк, новые первыми) — без
-//!   текста пакета и ответа.
+//!   текста пакета и ответа; у строки ответа, не разобранного как JSON (работа `bad_json`), —
+//!   `json_error`: причина этой попытки без текста ответа (M7.7, признак `works_result_reasons`).
 //!
 //! Пользователь запроса — как у очереди ([`super::works::works_user`]: `?user=` чужого — только
 //! администратору, без него — пользователь запроса, у администратора — `X-Zam-User` или он сам),
 //! но только человеку: по токену — 403.
+use std::collections::HashMap;
+
 use axum::Json;
 use axum::extract::rejection::QueryRejection;
 use axum::extract::{Query, State};
@@ -111,9 +114,25 @@ pub async fn test(
     }
 }
 
-/// Строка журнала в ответе: работа — `j:<id>`, время — формат хранилища.
-fn call_json(c: &CallRow) -> Value {
+/// Строка журнала в ответе: работа — `j:<id>`, время — формат хранилища; `json_error` — у ответа,
+/// не разобранного как JSON (работа `bad_json`), причина этой попытки без текста ответа (M7.7,
+/// признак `works_result_reasons`): `{attempt, kind, line, column, detail}`; иначе `null`.
+fn call_json(c: &CallRow, bad: &HashMap<Id, Value>) -> Value {
+    let ts = zam_store::time::fmt_ts(c.ts);
+    let json_error = c
+        .work_id
+        .and_then(|w| bad.get(&w))
+        .and_then(|r| r["json_errors"].as_array())
+        .and_then(|a| a.iter().find(|f| f["at"].as_str() == Some(ts.as_str())))
+        .map(|f| {
+            let mut f = f.clone();
+            if let Value::Object(o) = &mut f {
+                o.remove("at");
+            }
+            f
+        });
     json!({
+        "json_error": json_error,
         "ts": zam_store::time::fmt_ts(c.ts),
         "work": c.work_id.map(|id| format!("j:{id}")),
         "kind": c.kind,
@@ -149,8 +168,10 @@ pub async fn calls(
     let since = zam_store::time::now() - jiff::SignedDuration::from_hours(24 * i64::from(days));
     let db = st.users.get(user).await?;
     let rows = work_calls::list_calls(&db, since, CALLS_LIMIT).await?;
+    // работа закрывается позже своих строк: окно итогов — с начала окна журнала
+    let bad = zam_store::works::bad_json_results(&db, since).await?;
     Ok(Json(json!({
         "days": days,
-        "calls": rows.iter().map(call_json).collect::<Vec<_>>(),
+        "calls": rows.iter().map(|c| call_json(c, &bad)).collect::<Vec<_>>(),
     })))
 }

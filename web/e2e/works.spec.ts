@@ -341,7 +341,10 @@ test('works_send_journal_no_text', async ({ page }) => {
   await expect(d).toContainText('вне окна ночи');
   await d.getByRole('button', { name: 'Запустить', exact: true }).click();
   await expect(d).toBeHidden();
-  await expect(page.getByRole('status').filter({ hasText: /Пробы ночной проверки: запуск manual:\S+ идёт/ })).toBeVisible();
+  // итог у кнопки — когда запуск кончился (M7.7: опрос состояния запуска), а не вечное «идёт»
+  await expect(page.getByRole('status').filter({ hasText: /Пробы ночной проверки: (запуск закончен — \d+ пакет|работ нет — )/ })).toBeVisible({
+    timeout: 60_000,
+  });
   // работа модели выполняется сразу: в журнале — строка «пробы» (страница опрашивает очередь)
   type Call = { kind: string; outcome: string; items: number | null } & Record<string, unknown>;
   await expect
@@ -360,7 +363,8 @@ test('works_send_journal_no_text', async ({ page }) => {
   const calls = await human<{ calls: Call[] }>(page, 'GET', 'works/calls?days=1');
   for (const c of calls.calls) {
     expect(Object.keys(c).sort()).toEqual(
-      ['estimated', 'external', 'host', 'http_status', 'input_tokens', 'items', 'kind', 'model', 'ms', 'outcome', 'output_tokens', 'run', 'ts', 'work'].sort(),
+      // `json_error` (M7.7) — причина неразобранного ответа без его текста, у разобранного — null
+      ['estimated', 'external', 'host', 'http_status', 'input_tokens', 'items', 'json_error', 'kind', 'model', 'ms', 'outcome', 'output_tokens', 'run', 'ts', 'work'].sort(),
     );
     expect(JSON.stringify(c)).not.toContain(MOCK_REPLY_MARK);
   }
@@ -652,4 +656,146 @@ test('works_protocol_anthropic', async ({ page }) => {
   await d.getByRole('button', { name: 'Закрыть', exact: true }).first().click();
   await resetWorks(page);
   expect(problems, problems.join('\n')).toEqual([]);
+});
+
+// ---- M7.7 «Понятные итоги внутренних работ» (решения 180–184) ----
+
+/** Решение участника (своё, в его базе): имя проекта — в строке работы и у записей. */
+const MEMBER_SOLUTION = '0e2e0000-0000-4000-8000-0000000000a7';
+const MEMBER_SOLUTION_NAME = 'Проект участника E2E';
+
+/** REST по токену участника (агент участника; `extra` — заголовки). */
+async function memberApi<T = Record<string, unknown>>(method: string, path: string, body?: unknown, extra: Record<string, string> = {}): Promise<T> {
+  const r = await fetch(`${base()}api/v1/${path}`, {
+    method,
+    headers: { Authorization: `Bearer ${env('E2E_MEMBER_TOKEN')}`, ...(body === undefined ? {} : { 'Content-Type': 'application/json' }), ...extra },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  if (!r.ok) throw new Error(`${method} ${path}: HTTP ${r.status} ${await r.text()}`);
+  return (await r.json()) as T;
+}
+
+/** REST администратора от имени пользователя `user` (`X-Zam-User`, сессия страницы и CSRF). */
+async function asUser<T = Record<string, unknown>>(page: Page, user: string, method: string, path: string, body?: unknown): Promise<T> {
+  const me = await page.request.get(`${base()}api/v1/auth/me`);
+  const { csrf } = (await me.json()) as { csrf: string };
+  const r = await page.request.fetch(`${base()}api/v1/${path}`, { method, headers: { 'X-CSRF-Token': csrf, 'X-Zam-User': user }, data: body });
+  if (!r.ok()) throw new Error(`${method} ${path}: HTTP ${r.status()} ${await r.text()}`);
+  return (await r.json()) as T;
+}
+
+/** Работа участника в его решении с итогом агента: одна проба принята, одна отклонена (адрес в
+ * вопросе); ответ — ссылка работы. */
+async function memberWork(page: Page): Promise<string> {
+  const member = env('E2E_MEMBER_ID');
+  const reg = await fetch(`${base()}api/v1/solutions`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${env('E2E_MEMBER_TOKEN')}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ agent_solution_id: MEMBER_SOLUTION, name: MEMBER_SOLUTION_NAME }),
+  });
+  // 201 — новое, 200 — уже есть (повтор сценария на той же базе)
+  expect([200, 201], await reg.text()).toContain(reg.status);
+  const stamp = Date.now().toString(36);
+  for (const i of [1, 2]) {
+    await memberApi('POST', `spaces/${MEMBER_SOLUTION}/entries`, {
+      kind: 'term',
+      title: `Итоги работ ${i} ${stamp}`,
+      body: '',
+      data: { definition: `Определение номер ${i} для раскрытия работы на странице.`, aliases: [], code: [] },
+    });
+  }
+  await human(page, 'PATCH', `admin/users/${member}/settings`, { works: { kinds: { probes: 'agent' } } });
+  const run = await asUser<{ queued: string[]; packages: number }>(page, member, 'POST', 'works/run', { kind: 'probes', space: MEMBER_SOLUTION });
+  expect(run.queued.length, JSON.stringify(run)).toBe(1);
+  expect(run.packages).toBe(1);
+  const session = { 'X-Zam-Session': `e2e-outcome-${stamp}` };
+  const pkg = await memberApi<{ text: string; work: string | null }>('POST', 'recall', { event: 'work', kind: 'probes', solution: MEMBER_SOLUTION }, session);
+  expect(pkg.work).toBe(run.queued[0]);
+  const refs = [...pkg.text.matchAll(/<record n="(\d+)" ref="([a-z]:[0-9A-Z]+)"/g)].map((m) => m[2]);
+  expect(refs.length).toBeGreaterThanOrEqual(2);
+  const r = await memberApi<{ accepted: number[]; rejected: { reason: string }[] }>(
+    'POST',
+    `works/${pkg.work}/result`,
+    {
+      items: [
+        { target: refs[0], question: 'Как зовут фиолетового кенгуру, который сторожит квантовый маяк станции' },
+        { target: refs[1], question: 'Что лежит по адресу https://example.com/kangaroo на этой станции' },
+      ],
+    },
+    session,
+  );
+  expect(r.accepted.length, JSON.stringify(r)).toBe(1);
+  expect(r.rejected.length, JSON.stringify(r)).toBe(1);
+  return pkg.work!;
+}
+
+test('works_outcome_details_and_project_name', async ({ page }) => {
+  test.setTimeout(120_000);
+  const problems = watch(page);
+  const member = env('E2E_MEMBER_ID');
+  const work = await memberWork(page);
+  await page.goto(`${base()}#/works?user=${member}`);
+  const row = page.getByRole('table', { name: 'Работы' }).locator(`tr[data-work="${work}"]`);
+  // имя проекта — в строке работы (решение 184), а не только id
+  await expect(row.getByTestId('work-space')).toHaveText(MEMBER_SOLUTION_NAME);
+  await expect(row).toContainText('принято 1 · отклонено 1');
+  // раскрытие строки: принятое — что и куда, отклонённое — с причиной; у записи — проект
+  await row.getByText('Подробнее', { exact: true }).click();
+  const details = row.getByTestId('work-details');
+  await expect(details).toContainText('Принято — 1');
+  await expect(details).toContainText('проба: «Как зовут фиолетового кенгуру');
+  await expect(details.getByRole('link', { name: '→ Проверка памяти' })).toHaveAttribute('href', '#/check');
+  await expect(details).toContainText('Отклонено — 1');
+  await expect(details).toContainText('URL в вопросе');
+  await expect(details.getByTestId('work-line').first()).toContainText(MEMBER_SOLUTION_NAME);
+  await expect(details.getByTestId('work-line').first()).toContainText('Итоги работ');
+  // телефон — карточка с проектом и тем же раскрытием, без горизонтальной прокрутки
+  await page.setViewportSize({ width: 390, height: 844 });
+  const card = page.getByRole('list', { name: 'Работы' }).locator(`li[data-work="${work}"]`);
+  await expect(card.getByTestId('work-space')).toHaveText(MEMBER_SOLUTION_NAME);
+  await card.getByText('Подробнее', { exact: true }).click();
+  await expect(card.getByTestId('work-details')).toContainText('URL в вопросе');
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  // то же отдаёт сервер `zam work status --json`: причины и имя проекта — в работе
+  const list = await asUser<{ works: { id: string; space_name: string; result: { rejected: { reason: string }[] } }[] }>(page, member, 'GET', `works?limit=30&user=${member}`);
+  const w = list.works.find((x) => x.id === work)!;
+  expect(w.space_name).toBe(MEMBER_SOLUTION_NAME);
+  expect(w.result.rejected[0].reason).toContain('URL');
+  await human(page, 'PATCH', `admin/users/${member}/settings`, { works: { kinds: { probes: null } } });
+  expect(problems, problems.join('\n')).toEqual([]);
+});
+
+test('works_empty_manual_run_reason', async ({ page }) => {
+  test.setTimeout(150_000);
+  const problems = watch(page);
+  await resetWorks(page);
+  await connect(page, env('E2E_VAULT_LAN'));
+  await human(page, 'POST', 'works/model/test');
+  await open(page);
+  const runRules = async () => {
+    await page.getByRole('button', { name: 'Запустить сейчас: Кандидаты в Rules' }).click();
+    const d = dialog(page, 'Запустить «Кандидаты в Rules» сейчас?');
+    await d.getByRole('button', { name: 'Запустить', exact: true }).click();
+    await expect(d).toBeHidden();
+  };
+  const outcome = page.getByRole('status').filter({ hasText: /^Кандидаты в Rules: / });
+  // первый запуск: источники e2e (если есть) уходят модели; итог — у кнопки, когда запуск кончился
+  await runRules();
+  await expect(outcome).toHaveText(/^Кандидаты в Rules: (запуск закончен — \d+ пакет|работ нет — )/, { timeout: 60_000 });
+  // второй — пустой: причина одной строкой вместо вечного «идёт»
+  await runRules();
+  await expect(outcome).toHaveText(
+    /^Кандидаты в Rules: работ нет — (подходящие записи уже отправлены сегодня — следующие пойдут ночью|нет записей для этого вида: нет ваших решений-аксиом)/,
+    { timeout: 60_000 },
+  );
+  await resetWorks(page);
+  expect(problems, problems.join('\n')).toEqual([]);
+});
+
+// снимки «после» (M7.7): страница участника с раскрытой работой — в трёх ширинах (после
+// сценариев: работа участника уже есть)
+pageSnapshots('works-outcome', () => `#/works?user=${env('E2E_MEMBER_ID')}`, {
+  after: async (p) => {
+    await p.getByText('Подробнее', { exact: true }).first().click();
+  },
 });

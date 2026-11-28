@@ -455,12 +455,12 @@ fn json_repair_once_then_failed() {
         ChatMessage::user("элементы"),
     ];
     let r1 = model::call_chat_blocking(&conn(), &route, Some(&key()), &convo, T).unwrap();
-    let JsonStep::Retry(convo2) = exec::json_step(&convo, &r1, false) else {
+    let JsonStep::Retry(convo2, _) = exec::json_step(&convo, &r1, false) else {
         panic!("после первого сбоя — повтор");
     };
     assert_eq!(convo2.len(), 4);
     let r2 = model::call_chat_blocking(&conn(), &route, Some(&key()), &convo2, T).unwrap();
-    let JsonStep::Failed(e) = exec::json_step(&convo2, &r2, true) else {
+    let JsonStep::Failed(e, _) = exec::json_step(&convo2, &r2, true) else {
         panic!("второй сбой — отказ");
     };
     assert_eq!(e.class, CallClass::BadJson);
@@ -482,7 +482,7 @@ fn json_repair_once_then_failed() {
         "Вот:\n```json\n{\"items\": [{\"n\": 1}]}\n```",
     ));
     let r1 = model::call_chat_blocking(&conn(), &route, Some(&key()), &convo, T).unwrap();
-    let JsonStep::Retry(convo2) = exec::json_step(&convo, &r1, false) else {
+    let JsonStep::Retry(convo2, _) = exec::json_step(&convo, &r1, false) else {
         panic!("повтор");
     };
     let r2 = model::call_chat_blocking(&conn(), &route, Some(&key()), &convo2, T).unwrap();
@@ -1519,7 +1519,7 @@ fn anthropic_json_retry_conversation() {
         ChatMessage::user("элементы"),
     ];
     let r1 = model::call_chat_blocking(&aconn(), &route, Some(&key()), &convo, T).unwrap();
-    let JsonStep::Retry(convo2) = exec::json_step(&convo, &r1, false) else {
+    let JsonStep::Retry(convo2, _) = exec::json_step(&convo, &r1, false) else {
         panic!("после первого сбоя — повтор");
     };
     let r2 = model::call_chat_blocking(&aconn(), &route, Some(&key()), &convo2, T).unwrap();

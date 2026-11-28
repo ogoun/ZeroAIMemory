@@ -13,12 +13,30 @@ import { call, getEntry, getNode, listSpaces, spaceRef, type Space, type UserSet
 import type { CheckRun, CheckStatus } from './checkVerdict';
 import { JOURNAL_OF_KIND } from './journals';
 import type { Route } from './router';
+import { spaceLabelMap } from './spaceNames';
 import type { TidyFields } from './tidyCard';
+import type { JsonFault } from './worksOutcome';
 import type { WorkKind, WorksMode } from './worksText';
 
 // ---- ссылка на запись или заметку (`i:<id>`, `n:<id>`) → адрес карточки ----
 
 const spacesOf = new Map<string, Promise<Space[]>>();
+
+/** Пространства пользователя (`GET /spaces`) — один запрос на пользователя и страницу; сбой —
+ * следующий вызов спросит снова. */
+function userSpaces(user: string): Promise<Space[]> {
+  let list = spacesOf.get(user);
+  if (!list) {
+    list = listSpaces(user).then((r) => r.spaces);
+    spacesOf.set(user, list);
+    list.catch(() => spacesOf.delete(user));
+  }
+  return list;
+}
+
+/** Справочник «id пространства → имя для человека» пользователя (M7.7, решение 184): имя
+ * решения, «Knowledge», «Rules» — общий для «Внутренних работ», «Предложений», «Проверки памяти». */
+export const spaceLabels = async (user: string): Promise<Map<string, string>> => spaceLabelMap(await userSpaces(user));
 
 /**
  * Адрес записи журнала или заметки по ссылке `<буква>:<id>` (цель пробы, основание кандидата):
@@ -29,13 +47,7 @@ export async function refRoute(user: string, ref: string): Promise<Route | null>
   const m = /^([a-z]):([0-9A-Za-z]{1,64})$/.exec(ref.trim());
   if (!m) return null;
   const [, letter, id] = m;
-  let list = spacesOf.get(user);
-  if (!list) {
-    list = listSpaces(user).then((r) => r.spaces);
-    spacesOf.set(user, list);
-    list.catch(() => spacesOf.delete(user));
-  }
-  const spaces = await list;
+  const spaces = await userSpaces(user);
   const sp = (sid: string) => spaces.find((s) => s.id === sid);
   if (letter === 'n') {
     const n = (await getNode(user, id)).node;
@@ -166,6 +178,10 @@ export interface WorkItem {
   rev: number;
   kind: string;
   title: string;
+  /** Пространство записи элемента и его имя (M7.7; у кандидата в Rules запись — в решении или
+   * Knowledge, а работа — в Rules); не найдено — `null`. */
+  space?: string | null;
+  space_name?: string | null;
 }
 
 /** Работа очереди (`j:<id>`). */
@@ -173,6 +189,9 @@ export interface Work {
   id: string;
   kind: string;
   space: string;
+  /** Имя и вид пространства работы (M7.7, признак `works_result_reasons`). */
+  space_name?: string | null;
+  space_kind?: string | null;
   mode: 'agent' | 'model';
   origin: 'nightly' | 'manual';
   night: string | null;
@@ -218,8 +237,29 @@ export interface WorksRun {
   mode: 'agent' | 'model';
   run: string | null;
   queued: string[];
+  /** Агент (M7.7, признак `works_result_reasons`): поставлено работ и при нуле — причина. */
+  packages?: number;
+  empty_reason?: string | null;
+  empty_text?: string | null;
 }
 export const runWorks = (kind: WorkKind, user?: string | null) => call<WorksRun>('POST', 'works/run', { kind }, user ?? undefined);
+
+/** Состояние ручного запуска модели (`GET /works/runs/{run}`, M7.7): идёт или закончен, взятые
+ * работы и при нуле — причина одной строкой; `failed` — сбой сервера. Запуска нет (сервер
+ * перезапущен, прошли сутки) — 404. */
+export interface WorksRunState {
+  run: string;
+  kind: string;
+  state: 'running' | 'done' | 'failed';
+  started_at: string;
+  finished_at: string | null;
+  packages: number;
+  works: string[];
+  empty_reason: string | null;
+  empty_text: string | null;
+}
+export const worksRunState = (run: string, user?: string | null) =>
+  call<WorksRunState>('GET', `works/runs/${encodeURIComponent(run)}`, undefined, user ?? undefined);
 
 /** Строка журнала отправок — метаданные, без текста пакета и ответа. */
 export interface WorkCall {
@@ -239,8 +279,10 @@ export interface WorkCall {
   external: boolean;
   items: number | null;
   run: string | null;
+  /** Ответ не разобран как JSON (работа `bad_json`, M7.7): причина этой попытки без текста ответа. */
+  json_error?: JsonFault | null;
 }
-export const workCalls = (days: number, user?: string | null) =>
+export const workCalls =(days: number, user?: string | null) =>
   call<{ days: number; calls: WorkCall[] }>('GET', `works/calls?days=${days}${userQ(user, '&')}`);
 
 // ---- сводка администратора (M7.4 §7.6 п. 2, признак `admin_works`) ----
