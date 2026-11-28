@@ -11,7 +11,12 @@
 //! - **непроходящие пробы** — цель пробы не нашлась ни в бюджете, ни в глубоком поиске
 //!   [`PROBE_FAIL_RUNS`] последних законченных ночных прогона подряд (`check_results`);
 //! - **устаревшие** — insight с пометкой «возможно устарело» (ссылка на файл `stale`, ТЗ §7.10)
-//!   или в статусе `revisit` [`REVISIT_MIN_DAYS`] суток и дольше;
+//!   или в статусе `revisit` [`REVISIT_MIN_DAYS`] суток и дольше. Ссылки `stale` — **слабый**
+//!   сигнал (M7.7 §13.3, доработки владельца 6 и 9), если запись — урок о прошлом сбое
+//!   (`failure`: изменение файлов после записи обычно и есть исправление) или **все** её файлы
+//!   изменились в первые [`Collect::fresh_hours`] часов после записи (обычно — описанное записью
+//!   исправление): сам по себе он кандидата не делает, вместе с `revisit_days` — делает. В
+//!   сигналах — факты: пути, причина и время изменения каждого файла, время записи;
 //! - **почти-дубли** — пары действующих insight одного пространства, вида и области с
 //!   dense-косинусом в `[NEAR_MIN; insights.dedup_threshold)` ([`near_window`]; порог не выше
 //!   [`NEAR_MIN`] — окно пусто, WARN и пропуск); вектор — из кэша `embeddings` по ключу чанка
@@ -22,6 +27,12 @@
 //! - **шумные** — `shown ≥ 10`, `opened = 0`, `useful = 0` по показам за
 //!   [`crate::NOISY_WINDOW_DAYS`] суток (`zam_store::noisy_ids`); первые 30 суток после начала
 //!   учёта открытий (`meta.usage_opened_since`, M7.3) их нет.
+//!
+//! **Связанные записи** ([`related`], M7.7 §13.3, доработки 10 и 11): у записей кандидата —
+//! записи, связанные с ними явной связью (в любую сторону, кроме замещения), и **более поздние**
+//! записи с теми же файлами — до [`RELATED_MAX`] на кандидата, с L1 (до
+//! [`RELATED_L1_MAX_CHARS`]); их видит исполнитель (поздняя запись уточняет, опровергает или
+//! подтверждает) и человек — как готовые подсказки связей в карточке.
 //!
 //! **Отсев**: запись — не больше чем в одном кандидате за сбор (первый по порядку типов);
 //! кандидат с парой «ссылка, ревизия» из `exclude` (отправленное в этом запуске, принятое,
@@ -63,6 +74,15 @@ pub const PROBE_QUESTIONS_MAX: usize = 2;
 /// Текст записи (L1) кандидата — не длиннее, символов: две записи с сигналами помещаются в
 /// элемент пакета (1500 символов, §6.3 п. 3).
 pub const L1_MAX_CHARS: usize = 650;
+/// Связанных записей у кандидата — не больше ([`related`]).
+pub const RELATED_MAX: usize = 3;
+/// L1 связанной записи — не длиннее, символов.
+pub const RELATED_L1_MAX_CHARS: usize = 300;
+/// Файлов `stale` в сигналах кандидата — не больше (счёт — `stale_refs`).
+pub const STALE_FILES_MAX: usize = 5;
+/// Изменение файла в первые столько часов после записи — слабый сигнал «устаревшее» (по
+/// умолчанию `insights.stale_fresh_hours`).
+pub const FRESH_HOURS_DEFAULT: u32 = 24;
 
 /// Тип кандидата уборки; порядок перечисления — порядок при срезе до [`NIGHT_MAX`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -106,7 +126,7 @@ impl CandidateType {
 }
 
 /// Операция кандидата уборки (§8.7 п. 2). Удаления нет: операции замещают, отзывают, меняют
-/// статус и триггеры, дописывают, заводят термин или псевдонимы.
+/// статус и триггеры, дописывают, заводят термин или псевдонимы, подтверждают гипотезу.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Op {
@@ -116,17 +136,21 @@ pub enum Op {
     Triggers,
     Term,
     Append,
+    /// Подтвердить гипотезу (M7.7 §13.3, доработка 10): `hypothesis` → `theorem` с
+    /// доказательством-ссылкой на более позднюю связанную запись `theorem`/`axiom`.
+    Confirm,
     Keep,
 }
 
 impl Op {
-    pub const ALL: [Op; 7] = [
+    pub const ALL: [Op; 8] = [
         Op::Merge,
         Op::Retract,
         Op::Revisit,
         Op::Triggers,
         Op::Term,
         Op::Append,
+        Op::Confirm,
         Op::Keep,
     ];
 
@@ -138,6 +162,7 @@ impl Op {
             Op::Triggers => "triggers",
             Op::Term => "term",
             Op::Append => "append",
+            Op::Confirm => "confirm",
             Op::Keep => "keep",
         }
     }
@@ -171,14 +196,23 @@ pub struct TidyRecord {
     pub updated_at: Timestamp,
 }
 
-/// Кандидат уборки: тип, пространство работы, записи (первая — основная) и сигналы вида
-/// (`имя`, `значение`).
+/// Кандидат уборки: тип, пространство работы, записи (первая — основная), сигналы вида
+/// (`имя`, `значение`) и связанные записи ([`related`]; заполняет [`collect`] у отобранных).
 #[derive(Debug, Clone, PartialEq)]
 pub struct TidyCandidate {
     pub ctype: CandidateType,
     pub space: Id,
     pub records: Vec<TidyRecord>,
     pub signals: Vec<(String, String)>,
+    pub related: Vec<Related>,
+}
+
+/// Связанная запись ([`related`]): запись и почему связана — `link:<тип>` (явная связь в любую
+/// сторону) и (или) `files:<путь>` (те же файлы, запись позже).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Related {
+    pub record: TidyRecord,
+    pub why: Vec<String>,
 }
 
 impl TidyCandidate {
@@ -190,15 +224,16 @@ impl TidyCandidate {
             .collect()
     }
 
-    /// Допустимые операции кандидата (§8.7 п. 2): по типу и записям.
+    /// Допустимые операции кандидата (§8.7 п. 2): по типу, записям и связанным записям.
     pub fn ops(&self) -> Vec<Op> {
-        ops_for(self.ctype, &self.records)
+        let related: Vec<TidyRecord> = self.related.iter().map(|r| r.record.clone()).collect();
+        ops_with(self.ctype, &self.records, &related)
     }
 }
 
 /// Допустимые операции кандидата типа `t` с записями `records`: `merge` — только у двух insight,
 /// `revisit` — только у действующего (`active`) insight, `triggers` — только у insight, `term` —
-/// у непроходящей пробы и почти-дубля терминов; `keep` — всегда.
+/// у непроходящей пробы и почти-дубля терминов; `keep` — всегда. `confirm` — [`ops_with`].
 pub fn ops_for(t: CandidateType, records: &[TidyRecord]) -> Vec<Op> {
     let insights = records.iter().all(|r| r.kind == EntryKind::Insight);
     let any_active = records
@@ -223,6 +258,26 @@ pub fn ops_for(t: CandidateType, records: &[TidyRecord]) -> Vec<Op> {
         out.retain(|o| *o != Op::Triggers);
     }
     out.push(Op::Keep);
+    out
+}
+
+/// [`ops_for`] и `confirm` (перед `keep`), если гипотезу кандидата есть чем подтвердить: у
+/// устаревшего кандидата запись-гипотеза (insight с `certainty = hypothesis`) и среди связанных
+/// `related` — запись `theorem` или `axiom`, сделанная позже неё (M7.7 §13.3, доработка 10).
+pub fn ops_with(t: CandidateType, records: &[TidyRecord], related: &[TidyRecord]) -> Vec<Op> {
+    let mut out = ops_for(t, records);
+    let confirmable = t == CandidateType::Stale
+        && records.iter().any(|r| {
+            r.kind == EntryKind::Insight
+                && r.certainty == Some(Certainty::Hypothesis)
+                && related.iter().any(|e| {
+                    matches!(e.certainty, Some(Certainty::Theorem | Certainty::Axiom))
+                        && e.created_at > r.created_at
+                })
+        });
+    if confirmable {
+        out.insert(out.len() - 1, Op::Confirm);
+    }
     out
 }
 
@@ -328,6 +383,9 @@ pub struct Collect {
     pub exclude: HashSet<(String, i64)>,
     /// Ключи отклонённых человеком ([`declined_key`]).
     pub declined: HashSet<String>,
+    /// Изменение всех файлов записи в первые столько часов после записи — слабый сигнал
+    /// «устаревшее» (`insights.stale_fresh_hours`; 0 — правило выключено).
+    pub fresh_hours: u32,
 }
 
 /// Действующие записи сбора (insight `active`/`revisit`, термины `active`) пространств
@@ -463,32 +521,107 @@ fn contradictions(
             space: a.space,
             records: vec![(*a).clone(), (*b).clone()],
             signals: vec![sig("contradicts_days", days)],
+            related: Vec::new(),
         });
     }
     Ok(out)
 }
 
-/// Устаревшие: insight с ссылкой на файл `stale` или в `revisit` не меньше
-/// [`REVISIT_MIN_DAYS`] суток (с первой ревизии непрерывного хвоста `revisit`).
+/// Сколько прошло от `from` до `to` для человека и модели: «40 мин», «3 ч», «5 сут».
+fn after_text(from: Timestamp, to: Timestamp) -> String {
+    let min = to.duration_since(from).as_mins().max(0);
+    if min < 60 {
+        format!("{min} мин")
+    } else if min < 48 * 60 {
+        format!("{} ч", min / 60)
+    } else {
+        format!("{} сут", min / (24 * 60))
+    }
+}
+
+/// Слабый ли сигнал ссылок `stale` записи `r` (см. модуль): урок о прошлом сбое (`failure`) или
+/// все файлы изменились в первые `fresh_hours` часов после записи. Причина — строкой сигнала
+/// `stale_weak`; сильный сигнал — `None`.
+fn weak_stale(r: &TidyRecord, changed: &[Option<Timestamp>], fresh_hours: u32) -> Option<String> {
+    if r.insight_kind.as_deref() == Some("failure") {
+        return Some(
+            "failure — урок о прошлом сбое: изменение файлов после записи обычно и есть \
+             исправление, а не устаревание"
+                .into(),
+        );
+    }
+    let fresh = SignedDuration::from_hours(i64::from(fresh_hours));
+    let all_fresh = fresh_hours > 0
+        && !changed.is_empty()
+        && changed
+            .iter()
+            .all(|t| t.is_some_and(|t| t.duration_since(r.created_at) < fresh));
+    all_fresh.then(|| {
+        format!(
+            "файлы изменились в первые {fresh_hours} ч после записи — обычно это описанное \
+             записью исправление"
+        )
+    })
+}
+
+/// Устаревшие: insight со ссылкой на файл `stale` (сильный сигнал или слабый вместе с
+/// `revisit_days`, см. модуль) или в `revisit` не меньше [`REVISIT_MIN_DAYS`] суток (с первой
+/// ревизии непрерывного хвоста `revisit`). Сигналы ссылок — `stale_refs` (сколько), до
+/// [`STALE_FILES_MAX`] строк `stale_file` («путь · причина · когда изменён · через сколько после
+/// записи»), `recorded_at` (время записи) и у слабого — `stale_weak` (почему слабый).
 fn stale(
     c: &rusqlite::Connection,
     records: &[TidyRecord],
     at: Timestamp,
+    fresh_hours: u32,
 ) -> Result<Vec<TidyCandidate>, StoreError> {
+    type StaleRow = (String, Option<String>, Option<String>, String);
     let mut refs = c.prepare_cached(
-        "SELECT count(*) FROM file_refs
-         WHERE owner_kind = 'entry' AND owner_id = ?1 AND state = 'stale'",
+        "SELECT path, symbol, stale_at, coalesce(stale_reason, '') FROM file_refs
+         WHERE owner_kind = 'entry' AND owner_id = ?1 AND state = 'stale'
+         ORDER BY path, coalesce(symbol, '')",
     )?;
     let mut revs = c.prepare_cached(
         "SELECT status, ts FROM entry_revisions WHERE entry_id = ?1 ORDER BY rev DESC",
     )?;
     let mut out = Vec::new();
     for r in records.iter().filter(|r| r.kind == EntryKind::Insight) {
-        let n: i64 = refs.query_row([r.id], |x| x.get(0))?;
+        let files: Vec<StaleRow> = refs
+            .query_map([r.id], |x| Ok((x.get(0)?, x.get(1)?, x.get(2)?, x.get(3)?)))?
+            .collect::<Result<_, _>>()?;
         let mut signals = Vec::new();
-        if n > 0 {
-            signals.push(sig("stale_refs", n));
+        let mut weak = None;
+        if !files.is_empty() {
+            signals.push(sig("stale_refs", files.len()));
+            let changed: Vec<Option<Timestamp>> = files
+                .iter()
+                .map(|f| f.2.as_deref().and_then(|t| parse_ts(t).ok()))
+                .collect();
+            for ((path, symbol, stale_at, reason), when) in
+                files.iter().zip(&changed).take(STALE_FILES_MAX)
+            {
+                let mut v = vec![match symbol {
+                    Some(q) => format!("{path}#{q}"),
+                    None => path.clone(),
+                }];
+                if !reason.is_empty() {
+                    v.push(reason.clone());
+                }
+                if let Some(t) = stale_at {
+                    v.push(format!("изменён {t}"));
+                }
+                if let Some(t) = when {
+                    v.push(format!(
+                        "через {} после записи",
+                        after_text(r.created_at, *t)
+                    ));
+                }
+                signals.push(sig("stale_file", v.join(" · ")));
+            }
+            signals.push(sig("recorded_at", fmt_ts(r.created_at)));
+            weak = weak_stale(r, &changed, fresh_hours);
         }
+        let mut revisit = false;
         if r.status == Some(EntryStatus::Revisit) {
             let mut since: Option<Timestamp> = None;
             let rows: Vec<(Option<String>, String)> = revs
@@ -503,21 +636,136 @@ fn stale(
             let days = since.map_or(0, |s| at.duration_since(s).as_hours() / 24);
             if days >= REVISIT_MIN_DAYS {
                 signals.push(sig("revisit_days", days));
+                revisit = true;
             }
         }
-        if !signals.is_empty() {
+        // слабый сигнал ссылок сам кандидата не делает (доработки владельца 6 и 9)
+        let strong_refs = !files.is_empty() && weak.is_none();
+        if let Some(w) = weak {
+            signals.push(sig("stale_weak", w));
+        }
+        if strong_refs || revisit {
             out.push(TidyCandidate {
                 ctype: CandidateType::Stale,
                 space: r.space,
                 records: vec![r.clone()],
                 signals,
+                related: Vec::new(),
             });
         }
     }
     Ok(out)
 }
 
-/// Читает курсор почти-дублей (повреждённый — как нет курсора, WARN).
+/// Связанные записи записей `ids` владельца `owner` (см. модуль): явные связи с ними в любую
+/// сторону (кроме `supersedes`) и более поздние записи с теми же файлами (того же решения);
+/// только действующие записи сбора владельца (записи с правкой участника — нет); сами `ids` в
+/// ответ не входят. Порядок — сначала по связям, затем новые первыми; не больше `max` на запись.
+/// L1 — до [`RELATED_L1_MAX_CHARS`].
+pub async fn related(
+    db: &Db,
+    owner: Id,
+    ids: &[Id],
+    max: usize,
+) -> Result<HashMap<Id, Vec<Related>>, StoreError> {
+    if ids.is_empty() || max == 0 {
+        return Ok(HashMap::new());
+    }
+    let ids = ids.to_vec();
+    db.read(move |c| {
+        let base = load(c, owner, None, Some(&ids))?.records;
+        let created: HashMap<Id, Timestamp> = base.iter().map(|r| (r.id, r.created_at)).collect();
+        let mut links = c.prepare_cached(
+            "SELECT CASE WHEN src_id = ?1 THEN dst_id ELSE src_id END, type FROM edges
+             WHERE deleted_at IS NULL AND src_kind = 'entry' AND dst_kind = 'entry'
+               AND dst_id IS NOT NULL AND (src_id = ?1 OR dst_id = ?1)
+               AND type != 'supersedes'
+             ORDER BY created_at, id",
+        )?;
+        let mut files = c.prepare_cached(
+            "SELECT DISTINCT f2.owner_id, f2.path FROM file_refs f1
+             JOIN file_refs f2 ON f2.owner_kind = 'entry' AND f2.owner_id != f1.owner_id
+               AND f2.path = f1.path
+               AND coalesce(f2.solution_guid, '') = coalesce(f1.solution_guid, '')
+             WHERE f1.owner_kind = 'entry' AND f1.owner_id = ?1
+             ORDER BY f2.path",
+        )?;
+        // запись → [(другая, почему)] в порядке находки
+        let mut found: Vec<(Id, Vec<(Id, String)>)> = Vec::new();
+        let mut others: HashSet<Id> = HashSet::new();
+        for id in &ids {
+            let mut why: Vec<(Id, String)> = Vec::new();
+            for row in
+                links.query_map([id], |r| Ok((r.get::<_, Id>(0)?, r.get::<_, String>(1)?)))?
+            {
+                let (o, t) = row?;
+                why.push((o, format!("link:{t}")));
+            }
+            for row in
+                files.query_map([id], |r| Ok((r.get::<_, Id>(0)?, r.get::<_, String>(1)?)))?
+            {
+                let (o, path) = row?;
+                why.push((o, format!("files:{path}")));
+            }
+            why.retain(|(o, _)| !ids.contains(o));
+            others.extend(why.iter().map(|(o, _)| *o));
+            found.push((*id, why));
+        }
+        let others: Vec<Id> = others.into_iter().collect();
+        let live: HashMap<Id, TidyRecord> = load(c, owner, None, Some(&others))?
+            .records
+            .into_iter()
+            .map(|r| (r.id, r))
+            .collect();
+        let mut out: HashMap<Id, Vec<Related>> = HashMap::new();
+        for (id, why) in found {
+            let Some(at) = created.get(&id) else {
+                continue;
+            };
+            let mut list: Vec<Related> = Vec::new();
+            for (o, w) in why {
+                let Some(rec) = live.get(&o) else {
+                    continue;
+                };
+                // по файлам — только более поздние записи (уточняют или подтверждают)
+                if w.starts_with("files:") && rec.created_at <= *at {
+                    continue;
+                }
+                match list.iter_mut().find(|x| x.record.id == o) {
+                    Some(x) => {
+                        if !x.why.contains(&w) {
+                            x.why.push(w);
+                        }
+                    }
+                    None => {
+                        let mut record = rec.clone();
+                        record.l1 = cut(&record.l1, RELATED_L1_MAX_CHARS);
+                        list.push(Related {
+                            record,
+                            why: vec![w],
+                        });
+                    }
+                }
+            }
+            // сначала связанные явно, затем новые первыми
+            let linked = |x: &Related| x.why.iter().any(|w| w.starts_with("link:"));
+            list.sort_by(|a, b| {
+                linked(b)
+                    .cmp(&linked(a))
+                    .then(b.record.created_at.cmp(&a.record.created_at))
+                    .then(a.record.id.cmp(&b.record.id))
+            });
+            list.truncate(max);
+            if !list.is_empty() {
+                out.insert(id, list);
+            }
+        }
+        Ok(out)
+    })
+    .await
+}
+
+// Читает курсор почти-дублей (повреждённый — как нет курсора, WARN).
 fn read_cursor(c: &rusqlite::Connection) -> Result<Option<Cursor>, StoreError> {
     let raw: Option<String> = c
         .query_row("SELECT value FROM meta WHERE key = ?1", [CURSOR_KEY], |r| {
@@ -598,6 +846,7 @@ fn near_insights(
                     space: x.space,
                     records: vec![x.clone(), y.clone()],
                     signals: vec![sig("cosine", format!("{cos:.2}"))],
+                    related: Vec::new(),
                 });
             }
         }
@@ -632,6 +881,7 @@ fn near_terms(records: &[TidyRecord], knowledge: Option<Id>) -> Vec<TidyCandidat
                     space: a.space,
                     records: vec![(*a).clone(), (*b).clone()],
                     signals: vec![sig("same_name", n)],
+                    related: Vec::new(),
                 });
             }
         }
@@ -648,7 +898,7 @@ pub async fn collect(db: &Db, p: Collect) -> Result<Vec<TidyCandidate>, StoreErr
     }
     pr::mark_stale_tidy(db).await?;
     let at = now();
-    let (owner, spaces) = (p.owner, p.spaces.clone());
+    let (owner, spaces, fresh) = (p.owner, p.spaces.clone(), p.fresh_hours);
     let knowledge = crate::list_spaces(db)
         .await?
         .into_iter()
@@ -659,7 +909,7 @@ pub async fn collect(db: &Db, p: Collect) -> Result<Vec<TidyCandidate>, StoreErr
             let l = load(c, owner, Some(&spaces), None)?;
             let by_id: HashMap<Id, &TidyRecord> = l.records.iter().map(|r| (r.id, r)).collect();
             let mut cands = contradictions(c, &by_id, at)?;
-            cands.extend(stale(c, &l.records, at)?);
+            cands.extend(stale(c, &l.records, at, fresh)?);
             let cursor = read_cursor(c)?;
             Ok((l, cursor, cands))
         })
@@ -733,6 +983,27 @@ pub async fn collect(db: &Db, p: Collect) -> Result<Vec<TidyCandidate>, StoreErr
         used.extend(x.records.iter().map(|r| r.id));
         out.push(x);
     }
+    // связанные записи отобранных — одно чтение на сбор; без записей самого кандидата
+    let ids: Vec<Id> = out
+        .iter()
+        .flat_map(|x| x.records.iter().map(|r| r.id))
+        .collect();
+    let rel = related(db, p.owner, &ids, RELATED_MAX).await?;
+    for x in &mut out {
+        let own: HashSet<Id> = x.records.iter().map(|r| r.id).collect();
+        let mut list: Vec<Related> = Vec::new();
+        for y in x
+            .records
+            .iter()
+            .flat_map(|r| rel.get(&r.id).into_iter().flatten())
+        {
+            if !own.contains(&y.record.id) && !list.iter().any(|z| z.record.id == y.record.id) {
+                list.push(y.clone());
+            }
+        }
+        list.truncate(RELATED_MAX);
+        x.related = list;
+    }
     Ok(out)
 }
 
@@ -791,6 +1062,7 @@ async fn probe_fails(db: &Db, records: &[TidyRecord]) -> Result<Vec<TidyCandidat
                 space: r.space,
                 records: vec![r.clone()],
                 signals,
+                related: Vec::new(),
             }
         })
         .collect())
@@ -828,6 +1100,7 @@ async fn noisy(
                     sig("opened", u.opened),
                     sig("useful", u.useful),
                 ],
+                related: Vec::new(),
             }
         })
         .collect())
@@ -973,6 +1246,69 @@ mod tests {
         assert_eq!(
             ops,
             vec![Op::Merge, Op::Retract, Op::Revisit, Op::Append, Op::Keep]
+        );
+    }
+
+    /// `confirm` — только у устаревшей записи-гипотезы, когда среди связанных есть более поздняя
+    /// `theorem`/`axiom` (M7.7 §13.3), перед `keep`.
+    #[test]
+    fn confirm_only_for_stale_hypothesis_with_later_proof() {
+        let mut h = rec(EntryKind::Insight, EntryStatus::Active);
+        h.certainty = Some(Certainty::Hypothesis);
+        let mut proof = rec(EntryKind::Insight, EntryStatus::Active);
+        proof.certainty = Some(Certainty::Theorem);
+        proof.created_at = h.created_at + SignedDuration::from_hours(1);
+        let one = std::slice::from_ref(&h);
+        assert_eq!(
+            ops_with(CandidateType::Stale, one, std::slice::from_ref(&proof)),
+            vec![Op::Retract, Op::Revisit, Op::Append, Op::Confirm, Op::Keep]
+        );
+        // без доказательства, с ранним или не theorem — нет
+        assert!(!ops_with(CandidateType::Stale, one, &[]).contains(&Op::Confirm));
+        let mut early = proof.clone();
+        early.created_at = h.created_at;
+        assert!(!ops_with(CandidateType::Stale, one, &[early]).contains(&Op::Confirm));
+        let mut weak = proof.clone();
+        weak.certainty = Some(Certainty::Hypothesis);
+        assert!(!ops_with(CandidateType::Stale, one, &[weak]).contains(&Op::Confirm));
+        // не гипотеза или не «устаревшее» — нет
+        let mut t = h.clone();
+        t.certainty = Some(Certainty::Theorem);
+        let p = std::slice::from_ref(&proof);
+        assert!(!ops_with(CandidateType::Stale, &[t], p).contains(&Op::Confirm));
+        assert!(!ops_with(CandidateType::Noisy, one, p).contains(&Op::Confirm));
+        assert_eq!(
+            ops_for(CandidateType::Stale, one),
+            ops_with(CandidateType::Stale, one, &[])
+        );
+        assert_eq!(Op::parse("confirm"), Some(Op::Confirm));
+    }
+
+    /// Слабый сигнал ссылок (доработки владельца 6 и 9): `failure` — всегда; все файлы изменились
+    /// в первые `fresh_hours` часов после записи — да; хотя бы один позже или время неизвестно —
+    /// нет; `fresh_hours = 0` — правило выключено.
+    #[test]
+    fn weak_stale_failure_and_fresh_change() {
+        let t0 = Timestamp::from_second(1_700_000_000).unwrap();
+        let mut r = rec(EntryKind::Insight, EntryStatus::Active);
+        r.created_at = t0;
+        let h = |n: i64| Some(t0 + SignedDuration::from_mins(n));
+        assert!(weak_stale(&r, &[h(34)], 24).unwrap().contains("24 ч"));
+        assert!(weak_stale(&r, &[h(34), h(23 * 60)], 24).is_some());
+        assert_eq!(weak_stale(&r, &[h(34), h(25 * 60)], 24), None);
+        assert_eq!(weak_stale(&r, &[h(34), None], 24), None);
+        assert_eq!(weak_stale(&r, &[h(34)], 0), None);
+        r.insight_kind = Some("failure".into());
+        assert!(
+            weak_stale(&r, &[h(5 * 24 * 60)], 24)
+                .unwrap()
+                .starts_with("failure")
+        );
+        assert_eq!(after_text(t0, t0 + SignedDuration::from_mins(34)), "34 мин");
+        assert_eq!(after_text(t0, t0 + SignedDuration::from_hours(14)), "14 ч");
+        assert_eq!(
+            after_text(t0, t0 + SignedDuration::from_hours(24 * 5)),
+            "5 сут"
         );
     }
 

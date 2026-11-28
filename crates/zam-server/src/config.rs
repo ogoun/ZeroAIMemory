@@ -663,10 +663,26 @@ pub struct InsightsSection {
     /// «близкая» к новому решению агента (`warnings: decision_near_axiom`; M4.5, §5.1);
     /// 0..=1, по умолчанию 0,80.
     pub decision_conflict_threshold: f32,
+    /// Уборка (M7.7 §13.3): изменение всех файлов записи в первые столько часов после записи —
+    /// слабый сигнал «возможно устарело» (обычно это описанное записью исправление); сам по себе
+    /// кандидата уборки не делает. 0..=720, по умолчанию 24; 0 — правило выключено.
+    #[serde(default = "default_stale_fresh_hours")]
+    pub stale_fresh_hours: u32,
+}
+
+fn default_stale_fresh_hours() -> u32 {
+    zam_store::tidy::FRESH_HOURS_DEFAULT
 }
 
 impl InsightsSection {
     fn validate(&self) -> Result<(), ConfigError> {
+        if self.stale_fresh_hours > 720 {
+            return Err(ConfigError::Invalid {
+                key: "insights.stale_fresh_hours".into(),
+                source_name: "итог".into(),
+                message: "от 0 до 720".into(),
+            });
+        }
         for (k, v) in [
             ("dedup_threshold", self.dedup_threshold),
             (
@@ -1829,6 +1845,7 @@ impl Default for ServerConfig {
             insights: InsightsSection {
                 dedup_threshold: 0.90,
                 decision_conflict_threshold: 0.80,
+                stale_fresh_hours: zam_store::tidy::FRESH_HOURS_DEFAULT,
             },
             read: ReadSection {
                 max_items: 20,
