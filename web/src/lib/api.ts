@@ -1604,6 +1604,29 @@ export async function revealVault(user: string, id: string): Promise<string | nu
   return r.secret;
 }
 
+/** Открытые поля записи Vault (`data`): тип и поля, которые видны без значения. */
+export type VaultData = VaultItem['data'];
+
+/** Метаданные записи Vault без значения (свежая ревизия после 409). */
+export const getVault = (user: string, id: string) => call<VaultItem>('GET', `vault/${q(id)}`, undefined, user);
+
+/** Новая запись Vault в области `space` (M7.6, решение 167): `secret` обязателен, кроме типов
+ * `host` и `environment`; имя занято — 409. */
+export const createVault = (user: string, space: string, body: { title: string; data: VaultData; secret?: string }) =>
+  call<VaultItem>('POST', `spaces/${q(space)}/vault`, body, user);
+
+/** Правка записи Vault с `If-Match` ревизии: без `secret` сервер сохраняет прежнее значение
+ * (перешифровывает под новую ревизию); запись изменилась или имя занято — 409. */
+export const patchVault = async (
+  user: string,
+  id: string,
+  rev: number,
+  body: { title?: string; data?: VaultData; secret?: string },
+) => (await (await request('PATCH', `vault/${q(id)}`, { body, user, headers: ifMatch(rev) })).json()) as VaultItem;
+
+/** Удаление записи Vault (мягкое; аудит `vault.delete`). */
+export const deleteVault = (user: string, id: string) => call<void>('DELETE', `vault/${q(id)}`, undefined, user);
+
 // ---- решения и совместный доступ (§11.6) ----
 
 export interface SolutionItem {
@@ -1695,6 +1718,11 @@ export interface AgentSetupQuery {
   /** `--token '<токен>'` в `init_cmd`: заглушку подставляет браузер (`withToken`). Открытый
    * текст токена WebUI серверу в адресе не передаёт (журналы прокси). */
   tokenPlaceholder?: boolean;
+  /** Задание агенту на перенос проекта (`migration_prompt`, признак `agent_setup_migrate`). */
+  migrate?: boolean;
+  /** «Подключить локально» (признак `agent_setup_local`): флаги `zam init` без следа в
+   * репозитории, у AGENTS.md и Codex — блок без адреса. */
+  local?: boolean;
 }
 
 export interface AgentSetup {
@@ -1714,6 +1742,8 @@ export interface AgentSetup {
   codex_hooks?: unknown;
   install: { windows: string; linux: string };
   init_cmd: { linux: string; windows: string };
+  /** С `migrate=true` (M7.6 §9.1): задание агенту на перенос проекта; токена в нём нет. */
+  migration_prompt?: string;
 }
 
 /** `GET /agent-setup`; администратор — для пользователя `user` (`X-Zam-User`). */
@@ -1728,7 +1758,15 @@ export function agentSetup(f: AgentSetupQuery, user?: string) {
   if (f.name) p.set('name', f.name);
   if (f.rulesWrite !== undefined) p.set('rules_write', String(f.rulesWrite));
   if (f.tokenPlaceholder) p.set('token_placeholder', 'true');
+  if (f.migrate) p.set('migrate', 'true');
+  if (f.local) p.set('local', 'true');
   return call<AgentSetup>('GET', `agent-setup?${p}`, undefined, user);
+}
+
+/** Признак `/health.features` (без аутентификации): что умеет сервер (`docs/api-compat.md`). */
+export async function serverFeatures(): Promise<string[]> {
+  const h = await call<{ features?: string[] }>('GET', 'health');
+  return h.features ?? [];
 }
 
 /** Заглушка токена сервера в кавычках оболочки (`'<токен>'`, POSIX shell и PowerShell). */

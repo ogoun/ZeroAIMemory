@@ -72,6 +72,16 @@ pub const FEATURES: &[&str] = &[
     "sessions_opened",
     "recall_m75",
     "reject_secrets",
+    "agent_setup_migrate",
+    "snapshot_m76",
+    "agent_setup_local",
+    "idea_adopt_token",
+    "vault_agent",
+    "recall_m76",
+    "strict_list_query",
+    "mcp_error_meta",
+    "link_space_path",
+    "admin_works_settings",
 ];
 
 /// Версии компонентов, которые узнаются один раз при старте (`AppState::components`).

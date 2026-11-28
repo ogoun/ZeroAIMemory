@@ -8,7 +8,9 @@
 //!   `max(AGENT_BLOCK_VERSION, agent_setup.version)`; каждое сохранение шаблона, которое меняет
 //!   его текст, увеличивает её на 1 ([`save_templates`]). Её отдаёт `GET /agent-setup`
 //!   (`version`), с ней сравнивают `/recall(session_start)` и `zam status`.
-//! - Токен не попадает ни в блок, ни в `.mcp.json` (stdio `zam mcp` берёт его сам).
+//! - Токен не попадает ни в блок, ни в `.mcp.json` (stdio `zam mcp` берёт его сам), ни в задание
+//!   на перенос проекта ([`migrate`], M7.6 §9.1).
+pub mod migrate;
 pub mod templates;
 
 use serde_json::{Value, json};
@@ -378,6 +380,34 @@ pub struct InitCmd<'a> {
     pub hooks: bool,
     pub mcp: bool,
     pub lang: Lang,
+    /// «Подключить локально» (M7.6 §9.5 п. 3): у Claude Code — `--block-to local
+    /// --exclude-local`, у прочих — `--url-to home --exclude-local`.
+    pub local: bool,
+}
+
+/// Флаги «Подключить локально» в `zam init` агента (M7.6 §9.5 п. 3).
+fn local_flags(agent: AgentKind) -> &'static str {
+    match agent {
+        AgentKind::Claude => " --block-to local --exclude-local",
+        AgentKind::Agents | AgentKind::Codex => " --url-to home --exclude-local",
+    }
+}
+
+/// Блок без строк адреса `ZeroAIMemoryUrl=` (M7.6 §9.5 п. 3, «Подключить локально» у `agents`
+/// и `codex`: адрес — в `~/.zeroaimemory/config.toml`); строка адреса — по правилу клиента
+/// (`locate::md_setting`: пробелы, маркеры списка и обратные кавычки по краям).
+pub fn block_without_url(block: &str) -> String {
+    block
+        .split_inclusive('\n')
+        .filter(|l| {
+            let k = l
+                .trim()
+                .trim_start_matches(['-', '*', ' '])
+                .trim_matches('`');
+            !k.split_once('=')
+                .is_some_and(|(k, _)| k.trim() == "ZeroAIMemoryUrl")
+        })
+        .collect()
 }
 
 /// Однострочник `zam init …` (§15.5, п. 6) для оболочки с правилом кавычек `quote`.
@@ -407,8 +437,18 @@ fn init_line(c: &InitCmd<'_>, quote: fn(&str) -> String) -> String {
     if c.lang != Lang::Ru {
         s.push_str(&format!(" --lang {}", c.lang.as_str()));
     }
+    if c.local {
+        s.push_str(local_flags(c.agent));
+    }
     s.push_str(" --yes");
     s
+}
+
+/// Однострочник `zam init` без токена в POSIX-кавычках — для задания на перенос ([`migrate`]):
+/// `c.token` не берётся.
+pub fn init_sh(c: &InitCmd<'_>) -> String {
+    let plain = InitCmd { token: None, ..*c };
+    init_line(&plain, sh_quote)
 }
 
 /// Однострочники `zam init` для Linux (POSIX shell) и Windows (PowerShell).
@@ -488,6 +528,7 @@ mod tests {
             hooks: true,
             mcp: false,
             lang: Lang::En,
+            local: false,
         });
         assert_eq!(
             c["linux"],
@@ -508,6 +549,7 @@ mod tests {
             hooks: true,
             mcp: true,
             lang: Lang::Ru,
+            local: false,
         });
         assert!(
             c["windows"]
@@ -515,6 +557,31 @@ mod tests {
                 .unwrap()
                 .contains(" --name 'Trading X' --yes"),
             "{c}"
+        );
+    }
+
+    /// Однострочник задания на перенос — без токена, даже если он передан (§15.5).
+    #[test]
+    fn init_sh_never_has_token() {
+        let s = SolutionRef {
+            name: "Trading X".into(),
+            ..sol()
+        };
+        let c = init_sh(&InitCmd {
+            url: "http://h:1",
+            token: Some("zam_abc"),
+            agent: AgentKind::Codex,
+            solution: Some(&s),
+            registered: false,
+            hooks: true,
+            mcp: true,
+            lang: Lang::Ru,
+            local: false,
+        });
+        assert_eq!(
+            c,
+            "zam init --url 'http://h:1' --agent codex --id 0192f1c4-7a1e-7c3b-9a55-2b1f6f0d9e11 \
+             --name 'Trading X' --yes"
         );
     }
 

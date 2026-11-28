@@ -198,7 +198,7 @@ pub use sessions::{
 };
 pub use snapshots::{
     SnapTask, SnapshotRow, digest_snapshot, gc_snapshots, get_snapshot, put_snapshot,
-    snapshot_tasks, snapshot_times, writes_after,
+    session_claimed_task, snapshot_task, snapshot_tasks, snapshot_times, writes_after,
 };
 pub use solution_registry::{RegistryReport, register_user_solutions};
 pub use system::{
@@ -226,8 +226,8 @@ pub use user_db::{
 pub use vault::{
     KEY_CHECK_SETTING, VAULT_ENV_TYPES, VAULT_OPEN_FIELDS, VAULT_TITLE_MAX_CHARS, VaultMeta,
     VaultRevision, VaultScope, check_vault_title, vault_delete, vault_environment, vault_get,
-    vault_get_any, vault_list, vault_move, vault_put, vault_revision_secret, vault_revisions,
-    vault_update,
+    vault_get_any, vault_list, vault_list_titled, vault_move, vault_put, vault_revision_secret,
+    vault_revisions, vault_update,
 };
 
 /// Ошибки слоя хранения.
