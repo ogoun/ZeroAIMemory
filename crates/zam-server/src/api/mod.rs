@@ -272,6 +272,7 @@ fn service_routes(cfg: &ServerConfig) -> Router<AppState> {
         .route("/api/v1/works", get(works::list))
         .route("/api/v1/works/usage", get(works::usage))
         .route("/api/v1/works/run", post(works::run))
+        .route("/api/v1/works/runs/{run}", get(works::run_state))
         .route("/api/v1/works/{id}/result", post(works::result))
         .route("/api/v1/works/{id}/release", post(works::release))
         // кандидаты в Rules (M7.3 §6.7): предложения человеку, не память — заметку создаёт

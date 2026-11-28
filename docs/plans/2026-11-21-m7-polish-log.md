@@ -9665,6 +9665,72 @@ Kimi Code, Qwen Code, Antigravity, Cursor, GitHub Copilot, OpenCode; иссле�
 `docs/research/2026-11-28-agents-integration-matrix.md`, общая задача памяти
 `k:01M8H7M5CMEN38PX7HD0DH9HJK` (шесть шагов `part_of`).
 
+## Волна M7.7 «Доводка WebUI и внутренних работ»
+
+<!-- заголовок волны и «M7.7 · Задача 1» пишет задача 1; при слиянии координатор сводит -->
+
+### M7.7 · Задача 2 — Понятные итоги внутренних работ
+
+Спецификация §13.2 (решения координатора 180–184; живая проверка владельца 2026-11-28, задачи
+памяти `k:01M8HT8YW5E2JTJQFF9NWSCFWS`, `k:01M8HTRYD7EMJS3DR34KKFSKFY`,
+`k:01M8HVB9S3E13B6EKFH4PAXMEF`); worktree `.tmp/m77/wt-t2`, ветка `m7.7-t2` от `876a65b8`;
+параллельно — задача 1 (общие документы — своими блоками). Миграций нет, MCP (11 инструментов) и
+блок v8 не менялись, новых крейтов и пакетов npm нет; признак `/health.features` —
+`works_result_reasons` (в конец массива).
+
+**Находка.** Причины отказов у работ модели **не терялись**: `queue::accept` один у агента и
+модели и пишет `result.rejected: [{n, target, rev, reason}]` в обоих случаях (это закрепляет
+тест `reject_reasons_and_places_agent_and_model`); терялся показ — WebUI и `zam work status`
+выводили только счёт. Совместимость поля поэтому не меняется (число — длина массива, как было).
+
+**Сделано.**
+- **Причина `bad_json`** (`works/exec.rs`): `extract_json` отдаёт `JsonFault` — категория
+  (`syntax`/`eof`/`data` по `serde_json::Error::classify`, `no_object`, новое `unclosed` — `{` без
+  пары, раньше путалось с «нет объекта», `not_object`), строка и столбец, фраза из закрытого
+  набора по началу сообщения разбора; сообщение `serde_json` идёт только модели в просьбе
+  исправить. `JsonStep::Retry`/`Failed` несут причину попытки; `run_payload` ставит ей `at` —
+  время строки журнала этого ответа (`Run::last_ok`) — и кладёт обе в `CallError::json`;
+  `queue::failed_call` пишет `result.json_errors`. `GET /works/calls` — `json_error` у строки по
+  `(work_id, ts)` (`zam_store::works::bad_json_results` за окно журнала). Миграции нет:
+  JSON-поле — `works.result`.
+- **Итог ручного запуска** (`works/queue.rs`): `run_model` отдаёт взятые работы;
+  `EmptyReason` + `explain` (только у пустого ручного запуска): остановка/режим `off`, предел
+  ручных пакетов, пределы проб и уборки, открытых кандидатов в Rules, затем сборщик по
+  пространствам запуска с отсевом только прежних итогов (`kinds::settled`) — открыта прежняя
+  работа вида → `work_open`, иначе `sent_today`, ничего → `no_records`. Агент — `packages`,
+  `empty_reason`, `empty_text` в ответе `POST /works/run`; модель — `queue::manual_runs`
+  (память процесса, сутки, ≤ 256) и `GET /works/runs/{run}` (только человек своего
+  пользователя; 404 — нет/чужой/после перезапуска).
+- **Где запись** (решение 184): `api::works::Places` — пространства базы и
+  `zam_store::works::ref_spaces` записей элементов (удалённые — тоже) → `space_name`,
+  `space_kind` у работы, `space`, `space_name` у элемента (токену — с маской, как заголовки).
+- **WebUI**: `WorkDetails.svelte` — раскрытие строки работы («Подробнее», нативный `<details>`):
+  принято (что и куда, ссылка на «Проверку памяти»/«Предложения»), отклонено с причиной, отказ
+  исполнителя, без итога, не записано; у строки — заголовок записи, проект, ссылка `i:` — мелко;
+  у `bad_json` — причины попыток и подсказка рецепта «Ответ — JSON-объект» (если его нет в
+  `body_extra`, не у Anthropic). Имя проекта — в строке и карточке работы и в итоге последней
+  ночи; у строки журнала отправок — «ответ не JSON: …». Итог «Запустить сейчас» — у кнопки:
+  модель — опрос `GET /works/runs/{run}` вместе с очередью до конца запуска. Тексты —
+  `lib/worksOutcome.ts` (отдельно от общего с «Предложениями» `worksText.ts`: его чанк не
+  растёт), помощник `lib/spaceNames.ts` + `spaceLabels(user)` в `worksApi.ts` (общий кэш
+  `GET /spaces` с `refRoute`) — для задачи 3.
+- **CLI** `zam work status`: « · <проект>» у работы, у законченной — строка итога с причинами
+  (≤ 3, все — `--json`) или причины `bad_json`.
+
+**Проверка.** Сервер: новый `tests/works_outcome.rs` (4: причины и проекты у агента и модели,
+`bad_json` с позицией без текста ответа в работе и журнале, пустой запуск через REST — нет
+записей / открыта прежняя / отправлено сегодня у агента и модели, 403/404/400 состояния
+запуска, признак; пределы и остановка — `queue::explain`), модуль `exec`
+(`json_fault_position_without_reply_text`, обновлены `extract_json_cases`,
+`json_step_retry_then_fail`), покрывающие наборы — lib, `works`, `works_model`, `works_night`,
+`works_probes`, `works_admin`, `works_settings`, `proposals_rules`, `proposals_tidy`, `boot`
+(сверка `FEATURES` с `api-compat`) — зелёные; CLI — `outcome_line_reasons_and_json_errors`.
+WebUI: `check`, `test:build` (`worksOutcome.test.ts`, `spaceNames.test.ts`), `build`,
+`size-limit` (чанк `Works` 15,4 → 17,6 КБ — решение 180), e2e `works.spec.ts`
+(`works_outcome_details_and_project_name`, `works_empty_manual_run_reason`; в
+`works_send_journal_no_text` — итог у кнопки вместо «идёт» и поле `json_error`), снимки
+`works-outcome` в трёх ширинах.
+
 ## Уточнить у владельца
 
 1. **Коммит `959b1ed` «Docs» (2026-11-21 18:11) на ветке `m7.1-foundation`** — ранняя версия

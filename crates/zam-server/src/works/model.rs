@@ -290,7 +290,8 @@ pub struct Usage {
 /// Неудача вызова: класс, код HTTP (если ответ был), `retry-after` в секундах (у `rate`) и учёт
 /// токенов, если ответ их израсходовал (обрезанный пределом, отказ) — расход идёт в журнал
 /// отправок и пределы. `refusal_category` — категория отказа Anthropic (`stop_details.category`
-/// из известного набора; пояснение `explanation` не берётся — M7.6 §9.2 п. 3).
+/// из известного набора; пояснение `explanation` не берётся — M7.6 §9.2 п. 3). `json` — у
+/// `bad_json` причины разбора обеих попыток без текста ответа ([`super::exec::JsonFault`], M7.7).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CallError {
     pub class: CallClass,
@@ -298,6 +299,7 @@ pub struct CallError {
     pub retry_after: Option<u64>,
     pub usage: Option<Usage>,
     pub refusal_category: Option<super::anthropic::RefusalCategory>,
+    pub json: Vec<super::exec::JsonFault>,
 }
 
 impl CallError {
@@ -309,6 +311,7 @@ impl CallError {
             retry_after: None,
             usage: None,
             refusal_category: None,
+            json: Vec::new(),
         }
     }
 

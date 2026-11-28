@@ -889,6 +889,61 @@ pub async fn live_refs(
     .await
 }
 
+/// Пространства записей `targets` (`i:`, `c:`, … — запись журнала, `n:` — заметка; удалённые —
+/// тоже: показ итога прежней работы): ссылка → id пространства. Ссылки других видов и
+/// ненайденные — без строки (M7.7: «где запись» в итоге работы).
+pub async fn ref_spaces(db: &Db, targets: &[String]) -> Result<HashMap<String, Id>, StoreError> {
+    let targets = targets.to_vec();
+    db.read(move |c| {
+        let mut out = HashMap::new();
+        for target in targets {
+            let (letter, raw) = target.split_once(':').unwrap_or(("", ""));
+            let table = if letter == "n" {
+                "nodes"
+            } else if crate::is_entry_ref_letter(letter) {
+                "entries"
+            } else {
+                continue;
+            };
+            let Ok(id) = raw.parse::<Id>() else {
+                continue;
+            };
+            let mut st =
+                c.prepare_cached(&format!("SELECT space_id FROM {table} WHERE id = ?1"))?;
+            if let Some(space) = st.query_row([id], |r| r.get::<_, Id>(0)).optional()? {
+                out.insert(target, space);
+            }
+        }
+        Ok(out)
+    })
+    .await
+}
+
+/// Итоги работ `bad_json`, закрытых с `since` (M7.7): id работы → `result` (в нём
+/// `json_errors` — причины разбора без текста ответа); строки журнала отправок находят по ним
+/// свою причину.
+pub async fn bad_json_results(db: &Db, since: Timestamp) -> Result<HashMap<Id, Value>, StoreError> {
+    let since = fmt_ts(since);
+    db.read(move |c| {
+        let mut st = c.prepare_cached(
+            "SELECT id, result FROM works
+             WHERE error_class = 'bad_json' AND finished_at >= ?1 AND result IS NOT NULL",
+        )?;
+        let rows = st.query_map([since], |r| {
+            Ok((r.get::<_, Id>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let mut out = HashMap::new();
+        for row in rows {
+            let (id, raw) = row?;
+            if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                out.insert(id, v);
+            }
+        }
+        Ok(out)
+    })
+    .await
+}
+
 /// Возвращает работу `running` в очередь без итога (`POST /works/{id}/release`, работа модели,
 /// не дошедшая до итога). `false` — работа не `running`.
 pub async fn release(db: &Db, id: Id) -> Result<bool, StoreError> {

@@ -82,6 +82,7 @@ pub const FEATURES: &[&str] = &[
     "mcp_error_meta",
     "link_space_path",
     "admin_works_settings",
+    "works_result_reasons",
 ];
 
 /// Версии компонентов, которые узнаются один раз при старте (`AppState::components`).
