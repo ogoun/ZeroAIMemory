@@ -1,11 +1,12 @@
-//! `zam session snapshot --transcript <файл> [--format claude|codex] [--session <id>]
+//! `zam session snapshot --transcript <файл> [--format claude|codex|kimi] [--session <id>]
 //! [--tail-kb N]` (M6 §8а, задача 17b): снимок сессии из журнала агента вручную — для агентов без
 //! хуков и ручного снимка; `zam sessions show <id> [--json]` (M7.5 §8.9 п. 4) — чтение снимка.
 //!
 //! - **Формат**: `--format`, иначе по первой строке журнала (`"type":"session_meta"` — Codex,
-//!   иначе Claude Code).
+//!   `"type":"metadata"` с `protocol_version` — Kimi Code, M8; иначе Claude Code).
 //! - **Сессия** по порядку: `--session`, `ZAM_SESSION_ID`, id из самого журнала (Claude —
-//!   `sessionId` последней записи, Codex — `session_meta.payload.id`;
+//!   `sessionId` последней записи, Codex — `session_meta.payload.id`, Kimi Code — каталог сессии
+//!   пути `<сессия>/agents/main/wire.jsonl`;
 //!   [`TranscriptAdapter::session_hint`](crate::cmd::hook::snapshot::TranscriptAdapter::session_hint)),
 //!   затем — `sessionId` последней строки хвоста любого вида (M7.5 §8.9 п. 4: служебные строки
 //!   `bridge-session`, `/model` предфильтр снимка не пропускает, [`any_line_session`]). Ни одного
@@ -50,25 +51,37 @@ pub const CLI_DEADLINE: Duration = Duration::from_secs(5);
 /// Начало журнала для угадывания формата, байт.
 const SNIFF_MAX: u64 = 64 * 1024;
 
-/// Формат журнала по первой строке: `session_meta` — Codex, иначе Claude Code.
+/// Формат журнала по первой строке: `session_meta` — Codex, `metadata` с `protocol_version` —
+/// Kimi Code, иначе Claude Code.
 pub fn sniff_format(path: &Path) -> AgentKind {
     let mut head = Vec::new();
     let _ = std::fs::File::open(path).and_then(|f| f.take(SNIFF_MAX).read_to_end(&mut head));
     let first = head.split(|b| *b == b'\n').next().unwrap_or_default();
     let s = String::from_utf8_lossy(first);
-    if s.contains("\"type\":\"session_meta\"") || s.contains("\"type\": \"session_meta\"") {
+    let has_type = |t: &str| {
+        s.contains(&format!("\"type\":\"{t}\"")) || s.contains(&format!("\"type\": \"{t}\""))
+    };
+    if has_type("session_meta") {
         AgentKind::Codex
+    } else if has_type("metadata") && s.contains("\"protocol_version\"") {
+        AgentKind::Kimi
     } else {
         AgentKind::Claude
     }
 }
 
+/// Агент хука для формата журнала.
+fn hook_agent(a: AgentKind) -> hook::Agent {
+    match a {
+        AgentKind::Claude => hook::Agent::Claude,
+        AgentKind::Codex => hook::Agent::Codex,
+        AgentKind::Kimi => hook::Agent::Kimi,
+    }
+}
+
 /// Имя агента сессии для `POST /sessions` (как у хуков).
 fn agent_name(a: AgentKind) -> &'static str {
-    match a {
-        AgentKind::Claude => hook::Agent::Claude.name(),
-        AgentKind::Codex => hook::Agent::Codex.name(),
-    }
+    hook_agent(a).name()
 }
 
 /// `sessionId` последней строки хвоста журнала `path` (последние `tail_bytes` байт), в которой
@@ -104,8 +117,9 @@ pub fn run(
     tail_kb: Option<u32>,
 ) -> Result<(), CliError> {
     let agent = match format {
-        Some(f) => AgentKind::parse(f)
-            .ok_or_else(|| CliError::input(format!("--format: claude или codex, не «{f}»")))?,
+        Some(f) => AgentKind::parse(f).ok_or_else(|| {
+            CliError::input(format!("--format: claude, codex или kimi, не «{f}»"))
+        })?,
         None => sniff_format(transcript),
     };
     if !transcript.is_file() {
@@ -117,13 +131,9 @@ pub fn run(
     let explicit = hook::session_var(session.map(str::to_string))
         .or_else(|| hook::session_var(std::env::var(zam_core::MCP_SESSION_ENV).ok()));
     let cwd = std::env::current_dir().unwrap_or_default();
-    let hook_agent = match agent {
-        AgentKind::Claude => hook::Agent::Claude,
-        AgentKind::Codex => hook::Agent::Codex,
-    };
     let env = Env::new(
         Kind::Checkpoint,
-        hook_agent,
+        hook_agent(agent),
         Instant::now(),
         cwd,
         super::home_dir(),
@@ -149,8 +159,15 @@ pub fn run(
             format!("журнал агента не прочитан: {}", transcript.display()),
         )
     })?;
+    // Kimi Code: id сессии в журнале нет — каталог сессии в пути (M8)
+    let kimi_dir = || {
+        (agent == AgentKind::Kimi)
+            .then(|| hook::session_var(snapshot::kimi::session_from_path(transcript)))
+            .flatten()
+    };
     let id = explicit
         .or_else(|| hook::session_var(snap.session_hint.clone()))
+        .or_else(kimi_dir)
         .or_else(|| any_line_session(transcript, u64::from(tail_kb) * 1024));
     let d = &snap.data;
     if d.compact_summary.is_none()

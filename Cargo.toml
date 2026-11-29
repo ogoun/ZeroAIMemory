@@ -19,6 +19,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rusqlite = { version = "0.40", features = ["bundled"] }
 toml = "0.8"
+# правка `config.toml` Kimi Code с сохранением оформления (`zam init --agent kimi`, M8) — MIT OR
+# Apache-2.0, уже в дереве: на нём построен `toml` 0.8 (та же версия, новых крейтов нет)
+toml_edit = "0.22"
 ipnet = { version = "2", features = ["serde"] }
 thiserror = "2"
 tokio = { version = "1", features = ["rt", "sync"] }

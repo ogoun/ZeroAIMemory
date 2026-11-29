@@ -2,10 +2,18 @@
 //! "<событие из stdin>", "additionalContext": "<текст>"}}`, у `checkpoint` на `Stop` —
 //! `{"decision": "block", "reason": "<текст>"}`, или пусто. Имена полей у обоих агентов одни.
 //!
+//! Kimi Code (M8; код хуков 2.7.3): JSON в формате Claude он молча выбрасывает, а stdout не-JSON
+//! целиком идёт в контекст — поэтому контекст — **простой текст** с переводом строки в конце;
+//! блок `Stop` — `{"hookSpecificOutput": {"permissionDecision": "deny",
+//! "permissionDecisionReason": "<текст>"}}` с кодом 0 (код 2 со stderr Kimi тоже понимает, но
+//! хук всегда выходит с кодом 0, fail-open) **[решение исполнителя M8]**.
+//!
 //! Предел текста: Claude Code — [`CLAUDE_MAX_CHARS`] символов (запас к 10 000); Codex —
 //! около 2500 токенов (`additionalContextLimit`), поэтому [`CODEX_MAX_BYTES`] байт UTF-8: это
 //! ≈ 1900 токенов при оценке 4 байта на токен и ≈ 2500 при 3 байтах (код, пути, кириллица)
-//! **[решение исполнителя]**. Длиннее — обрезка по последней целой строке и пометка.
+//! **[решение исполнителя]**; Kimi Code — как у Codex ([`KIMI_MAX_BYTES`]: своего предела в
+//! документации нет, решение координатора M8). Длиннее — обрезка по последней целой строке и
+//! пометка.
 use serde_json::json;
 
 use super::Agent;
@@ -14,6 +22,8 @@ use super::Agent;
 pub const CLAUDE_MAX_CHARS: usize = 9000;
 /// Предел текста для Codex, байт UTF-8 (см. модуль).
 pub const CODEX_MAX_BYTES: usize = 7500;
+/// Предел текста для Kimi Code, байт UTF-8 — как у Codex (см. модуль).
+pub const KIMI_MAX_BYTES: usize = CODEX_MAX_BYTES;
 /// Пометка обрезки.
 const CUT_MARK: &str = "\n… (подсказки ZeroAIMemory обрезаны)";
 
@@ -44,10 +54,22 @@ impl Output {
         }
     }
 
-    /// JSON для stdout (с переводом строки) или пустая строка.
+    /// JSON для stdout (с переводом строки) или пустая строка; у Kimi Code контекст — простой
+    /// текст (см. модуль).
     pub fn render(&self, agent: Agent) -> String {
         let v = match self {
             Output::Empty => return String::new(),
+            Output::Context { text, .. } if agent == Agent::Kimi => {
+                let mut s = limit(text, agent);
+                s.push('\n');
+                return s;
+            }
+            Output::Block { reason } if agent == Agent::Kimi => json!({
+                "hookSpecificOutput": {
+                    "permissionDecision": "deny",
+                    "permissionDecisionReason": limit(reason, agent),
+                }
+            }),
             Output::Context { event, text } => json!({
                 "hookSpecificOutput": {
                     "hookEventName": event,
@@ -69,7 +91,7 @@ impl Output {
 fn size(s: &str, agent: Agent) -> usize {
     match agent {
         Agent::Claude => s.chars().count(),
-        Agent::Codex => s.len(),
+        Agent::Codex | Agent::Kimi => s.len(),
     }
 }
 
@@ -83,6 +105,7 @@ fn max_of(agent: Agent) -> usize {
     match agent {
         Agent::Claude => CLAUDE_MAX_CHARS,
         Agent::Codex => CODEX_MAX_BYTES,
+        Agent::Kimi => KIMI_MAX_BYTES,
     }
 }
 
@@ -109,6 +132,13 @@ pub fn with_tail(head: &str, tail: &str, agent: Agent) -> String {
 /// которую хук допишет после текста сервера ([`with_tail`]). Укладывает сервер; обрезка клиента
 /// остаётся страховкой ([`overflow`]).
 pub fn output_limit(agent: Agent, tail: &str) -> serde_json::Value {
+    output_limit_kept(agent, tail, 0)
+}
+
+/// [`output_limit`] с ещё `kept` единицами канала, оставленными другому тексту того же вывода
+/// (Kimi Code, M8: дайджест старта приходит вместе с подсказками первого `prompt`,
+/// [`super::deferred`]).
+pub fn output_limit_kept(agent: Agent, tail: &str, kept: usize) -> serde_json::Value {
     let tail = tail.trim();
     let reserve = if tail.is_empty() {
         0
@@ -117,9 +147,28 @@ pub fn output_limit(agent: Agent, tail: &str) -> serde_json::Value {
     };
     let unit = match agent {
         Agent::Claude => "chars",
-        Agent::Codex => "bytes",
+        Agent::Codex | Agent::Kimi => "bytes",
     };
-    json!({"unit": unit, "max": max_of(agent).saturating_sub(reserve).max(1)})
+    let max = max_of(agent).saturating_sub(reserve + kept).max(1);
+    json!({"unit": unit, "max": max})
+}
+
+/// Длина текста в единицах предела агента (символы у Claude Code, байты у Codex и Kimi).
+pub fn size_in(text: &str, agent: Agent) -> usize {
+    size(text, agent)
+}
+
+/// Предел канала агента в его единицах.
+pub fn channel_max(agent: Agent) -> usize {
+    max_of(agent)
+}
+
+/// Текст в `max` единиц агента: целые строки и пометка обрезки; места меньше пометки — пусто.
+pub fn limit_within(text: &str, max: usize, agent: Agent) -> String {
+    if size(text, agent) > max && max <= size(CUT_MARK, agent) {
+        return String::new();
+    }
+    limit_to(text, max, agent)
 }
 
 /// Сработает ли страховочная обрезка клиента на `text`: `Some(строка для hooks.log)` —
@@ -128,7 +177,7 @@ pub fn overflow(text: &str, agent: Agent) -> Option<String> {
     let (n, max) = (size(text.trim_end(), agent), max_of(agent));
     let unit = match agent {
         Agent::Claude => "символов",
-        Agent::Codex => "байт",
+        Agent::Codex | Agent::Kimi => "байт",
     };
     (n > max).then(|| format!("вывод хука обрезан клиентом: {n} > {max} {unit}"))
 }
@@ -145,7 +194,7 @@ fn limit_to(text: &str, max: usize, agent: Agent) -> String {
     for (i, c) in text.char_indices() {
         let w = match agent {
             Agent::Claude => 1,
-            Agent::Codex => c.len_utf8(),
+            Agent::Codex | Agent::Kimi => c.len_utf8(),
         };
         if used + w > room {
             break;
@@ -184,6 +233,39 @@ mod tests {
         // текст в пределе — `render` его не режет
         let s = Output::context("SessionStart", &fit).render(Agent::Codex);
         assert!(!s.contains("обрезаны"), "{s}");
+    }
+
+    /// M8: Kimi Code — контекст простым текстом (не JSON: формат Claude Kimi выбрасывает), блок
+    /// `Stop` — `permissionDecision: deny` с причиной; предел — байты, как у Codex.
+    #[test]
+    fn render_kimi_plain_text_and_deny() {
+        let s = Output::context("UserPromptSubmit", "ZeroAIMemory: a\nb\n").render(Agent::Kimi);
+        assert_eq!(s, "ZeroAIMemory: a\nb\n");
+        assert!(serde_json::from_str::<serde_json::Value>(&s).is_err());
+        let b = Output::Block { reason: "r".into() }.render(Agent::Kimi);
+        let v: serde_json::Value = serde_json::from_str(&b).unwrap();
+        assert_eq!(
+            v,
+            json!({"hookSpecificOutput": {"permissionDecision": "deny",
+                                          "permissionDecisionReason": "r"}})
+        );
+        let long = "я".repeat(KIMI_MAX_BYTES);
+        let s = Output::context("UserPromptSubmit", &long).render(Agent::Kimi);
+        assert!(
+            s.len() <= KIMI_MAX_BYTES + 1 && s.contains("обрезаны"),
+            "{}",
+            s.len()
+        );
+        assert_eq!(
+            output_limit(Agent::Kimi, ""),
+            json!({"unit": "bytes", "max": KIMI_MAX_BYTES})
+        );
+        assert_eq!(
+            output_limit_kept(Agent::Kimi, "", 1500),
+            json!({"unit": "bytes", "max": KIMI_MAX_BYTES - 1500})
+        );
+        assert_eq!(Output::Empty.render(Agent::Kimi), "");
+        assert_eq!(limit_within("строка\nдлинная строка", 3, Agent::Kimi), "");
     }
 
     #[test]

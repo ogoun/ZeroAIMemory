@@ -121,6 +121,10 @@ pub const AGENT_FLAG_ENV: &str = "ZAM_AGENT";
 /// `GIT_CEILING_DIRECTORIES` у git (M6.5, обкатка).
 pub const CEILING_ENV: &str = "ZAM_CEILING_DIRECTORIES";
 
+/// Корень данных Kimi Code (M8): `KIMI_CODE_HOME`, иначе `~/.kimi-code`. Там пользовательский
+/// `config.toml` с хуками (`zam init --agent kimi`) и журналы сессий (снимок сессии хуков).
+pub const KIMI_HOME_ENV: &str = "KIMI_CODE_HOME";
+
 /// Клиентские переменные `zam` (не агента): явная сессия хуков, признак агента, имя машины,
 /// сессия `zam mcp`, пределы ожидания `zam export`/`zam import`, потолки поиска. Сервер не читает их как ключи
 /// конфигурации (иначе такая переменная в окружении пользователя — неизвестный ключ, и сервер

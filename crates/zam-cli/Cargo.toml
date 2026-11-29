@@ -18,6 +18,9 @@ ureq.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
+# `zam init --agent kimi`: хуки в `config.toml` Kimi Code с сохранением оформления (M8; MIT OR
+# Apache-2.0, уже в дереве под `toml`)
+toml_edit.workspace = true
 # скрытый ввод значения `zam vault set` с терминала (Apache-2.0, уже у zam-server)
 rpassword.workspace = true
 # хуки агента (§10.3): маски file_glob и regex command/error (как проверка триггеров сервера;

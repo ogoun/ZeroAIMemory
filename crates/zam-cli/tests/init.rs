@@ -2561,3 +2561,160 @@ fn init_exclude_local_not_git() {
     assert!(out(&o).contains("не git — исключать нечего"), "{}", out(&o));
     assert!(proj.join(".mcp.json").is_file());
 }
+
+// ---- M8 (волна 1): `zam init --agent kimi` ----
+
+/// `zam init --agent kimi` с `KIMI_CODE_HOME` теста (настоящий `~/.kimi-code` не трогается).
+fn init_kimi(p: &Proj, kimi: &Path, extra: &[&str], stdin: &str) -> Output {
+    let mut c = p.cmd();
+    c.env(zam_core::KIMI_HOME_ENV, kimi)
+        .args([
+            "init", "--url", &p.url, "--token", &p.token, "--agent", "kimi",
+        ])
+        .args(extra)
+        .write_stdin(stdin.to_string());
+    c.output().unwrap()
+}
+
+/// M8: `zam init --agent kimi` — блок в AGENTS.md (тот же, что у Codex); `.kimi-code/mcp.json`:
+/// наш сервер заменён, чужой цел, BOM снят; хуки — в пользовательский `config.toml` Kimi: чужие
+/// хуки и настройки целы и на месте, наша прежняя запись заменена, только поля схемы Kimi, копия
+/// `config.toml.bak-zam`, строка «общие для всех проектов»; повтор ничего не меняет; без
+/// подтверждения и с `--no-hooks` — `config.toml` не меняется; битый `config.toml` — код 1 без
+/// записи; `--block-to local` — отказ.
+#[test]
+fn init_kimi_agents_md_mcp_and_user_hooks() {
+    let (url, tok) = start("kimi");
+    let p = Proj::new("kimi", &url, &tok);
+    let kimi = p.home.join("kimi-home");
+    std::fs::create_dir_all(&kimi).unwrap();
+    let cfg = kimi.join("config.toml");
+    let foreign = "# мои настройки\ndefault_model = \"k3\"\n\n[[hooks]]\nevent = \"PreToolUse\"\nmatcher = \"Bash\"\ncommand = \"my-guard\"\n\n[[hooks]]\nevent = \"Stop\"\ncommand = \"zam hook checkpoint --agent kimi\"\ntimeout = 9\n\n[ui]\ntheme = \"dark\"\n";
+    std::fs::write(&cfg, foreign).unwrap();
+    std::fs::create_dir_all(p.repo.join(".kimi-code")).unwrap();
+    std::fs::write(
+        p.repo.join(".kimi-code/mcp.json"),
+        "\u{feff}{\"mcpServers\": {\"other\": {\"command\": \"x\"}, \"zeroaimemory\": {\"url\": \"http://old\"}}}",
+    )
+    .unwrap();
+    let o = init_kimi(&p, &kimi, &["--yes"], "");
+    ok(&o);
+    let stdout = out(&o);
+    let md = p.read("AGENTS.md");
+    assert!(
+        md.starts_with(&format!("{}\n## Память ZeroAIMemory\n", begin())),
+        "{md}"
+    );
+    for f in ["CLAUDE.md", ".claude", ".codex", ".mcp.json"] {
+        assert!(!p.repo.join(f).exists(), "{f}");
+    }
+    let m = p.read(".kimi-code/mcp.json");
+    assert!(!m.starts_with('\u{feff}'), "UTF-8 без BOM");
+    let m: Value = serde_json::from_str(&m).unwrap();
+    assert_eq!(
+        m["mcpServers"]["zeroaimemory"],
+        json!({"command": "zam", "args": ["mcp"]})
+    );
+    assert_eq!(m["mcpServers"]["other"], json!({"command": "x"}));
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    assert!(
+        text.starts_with("# мои настройки\ndefault_model = \"k3\"\n"),
+        "{text}"
+    );
+    assert!(text.contains("command = \"my-guard\"") && text.contains("[ui]\ntheme = \"dark\"\n"));
+    assert!(
+        !text.contains("timeout = 9"),
+        "прежняя наша запись заменена: {text}"
+    );
+    let doc: toml::Table = toml::from_str(&text).unwrap();
+    let hooks = doc["hooks"].as_array().unwrap();
+    assert_eq!(hooks.len(), 11, "{text}");
+    assert_eq!(hooks[0]["command"].as_str(), Some("my-guard"));
+    let ours = hooks
+        .iter()
+        .filter(|h| {
+            h["command"]
+                .as_str()
+                .is_some_and(|c| c.starts_with("zam hook ") && c.ends_with(" --agent kimi"))
+        })
+        .count();
+    assert_eq!(ours, 10, "{text}");
+    for h in hooks {
+        for k in h.as_table().unwrap().keys() {
+            assert!(
+                ["event", "matcher", "command", "timeout"].contains(&k.as_str()),
+                "{k}: {text}"
+            );
+        }
+    }
+    let bak = kimi.join("config.toml.bak-zam");
+    assert_eq!(std::fs::read_to_string(&bak).unwrap(), foreign);
+    assert!(
+        stdout.contains(&format!(
+            "Хуки Kimi записаны в {} — они общие для всех проектов пользователя.",
+            cfg.display()
+        )),
+        "{stdout}"
+    );
+    assert!(stdout.contains("config.toml.bak-zam"), "{stdout}");
+    assert!(!stdout.contains("~/.codex/config.toml"), "{stdout}");
+    assert!(stdout.contains(".kimi-code/mcp.json"), "{stdout}");
+
+    // повтор — ничего не меняется (и копия прежняя)
+    let before = p.snapshot();
+    let o = init_kimi(&p, &kimi, &["--yes"], "");
+    ok(&o);
+    assert!(
+        out(&o).contains(&format!("Хуки Kimi в {} актуальны.", cfg.display())),
+        "{}",
+        out(&o)
+    );
+    assert_eq!(p.snapshot(), before);
+
+    // без подтверждения — config.toml и .kimi-code/mcp.json не меняются
+    std::fs::write(&cfg, foreign).unwrap();
+    std::fs::remove_file(p.repo.join(".kimi-code/mcp.json")).unwrap();
+    let o = init_kimi(&p, &kimi, &[], "n\n");
+    ok(&o);
+    assert!(out(&o).contains(&cfg.display().to_string()), "{}", out(&o));
+    assert!(
+        out(&o).contains("Хуки и .mcp.json не записаны"),
+        "{}",
+        out(&o)
+    );
+    assert_eq!(std::fs::read_to_string(&cfg).unwrap(), foreign);
+    assert!(!p.repo.join(".kimi-code/mcp.json").exists());
+
+    // --no-hooks — config.toml не трогается
+    std::fs::remove_file(&cfg).unwrap();
+    let o = init_kimi(&p, &kimi, &["--yes", "--no-hooks"], "");
+    ok(&o);
+    assert!(!cfg.exists());
+    assert!(!out(&o).contains("Хуки Kimi"), "{}", out(&o));
+
+    // нет config.toml — создаётся с одними нашими записями, без копии
+    std::fs::remove_file(&bak).unwrap();
+    let o = init_kimi(&p, &kimi, &["--yes"], "");
+    ok(&o);
+    let doc: toml::Table = toml::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+    assert_eq!(doc["hooks"].as_array().unwrap().len(), 10);
+    assert!(!bak.exists());
+
+    // битый config.toml — код 1, ничего не записано
+    std::fs::write(&cfg, "x = [").unwrap();
+    let before = p.snapshot();
+    let o = init_kimi(&p, &kimi, &["--yes"], "");
+    assert_eq!(o.status.code(), Some(1), "{}", err(&o));
+    assert!(err(&o).contains("config.toml"), "{}", err(&o));
+    assert_eq!(p.snapshot(), before);
+
+    // блок Kimi — только в AGENTS.md
+    std::fs::write(&cfg, "").unwrap();
+    let o = init_kimi(&p, &kimi, &["--yes", "--block-to", "local"], "");
+    assert_eq!(o.status.code(), Some(1), "{}", err(&o));
+    assert!(
+        err(&o).contains("Kimi Code не читает CLAUDE.local.md"),
+        "{}",
+        err(&o)
+    );
+}

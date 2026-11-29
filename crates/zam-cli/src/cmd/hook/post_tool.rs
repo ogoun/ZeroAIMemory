@@ -72,8 +72,10 @@ const REGEX_SIZE_LIMIT: usize = 1 << 20;
 /// Начало строки подсказки об ошибке (как у сервера).
 const LEAD: &str = "эта ошибка уже разбиралась: ";
 
-/// Текст ошибки из stdin (fix round 1, I-1): у Claude Code — только `PostToolUseFailure.error`
-/// (успешный Bash со stderr — успех: предупреждения компиляторов и прогресс идут в stderr); у
+/// Текст ошибки из stdin (fix round 1, I-1): у Claude Code и Kimi Code (M8: объект ошибки Kimi
+/// разобран в строку `error.message`, [`super::input::kimi_normalize`]) — только
+/// `PostToolUseFailure.error` (успешный Bash со stderr — успех: предупреждения компиляторов и
+/// прогресс идут в stderr); у
 /// Codex — непустой `PostToolUse.tool_response.stderr` (`tool_response` бывает строкой JSON — она
 /// разбирается), а если в ответе есть код выхода (`exit_code`, `exitCode`, `metadata.exit_code`),
 /// — только при ненулевом.

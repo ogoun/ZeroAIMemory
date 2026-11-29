@@ -12,7 +12,8 @@
 //! - журнал сессии родителя — `subagent {agent_type, agent_id}` (ключ `session_journal`);
 //! - вывод — `additionalContext` с `hookEventName: SubagentStart`. У Claude текст попадает в
 //!   контекст субагента (документировано); у Codex адресат не подтверждён — ⚠️ проверить на
-//!   машине владельца.
+//!   машине владельца. У Kimi Code (M8) — только журнал сессии: текст `SubagentStart` Kimi
+//!   2.7.3 до модели не доводит.
 //!
 //! Ключ `subagent_start` выключен — тишина и без сети (запись очереди берётся всё равно, чтобы
 //! не досталась следующему субагенту). Сервер недоступен, тайм-аут, нет сессии — тишина.
@@ -73,6 +74,12 @@ pub fn run(env: &Env, inp: &Input, s: &Settings) -> Output {
         if let Err(e) = journal::append(&env.root, session, &ev) {
             env.log(&format!("журнал сессии: {e}"));
         }
+    }
+    // Kimi Code (M8): текст `SubagentStart` до субагента не доходит (2.7.3 берёт текст хука только
+    // у `UserPromptSubmit`) — только журнал сессии; без пакета, сессии субагента и учёта
+    // **[решение исполнителя M8]**
+    if env.agent == super::Agent::Kimi {
+        return Output::Empty;
     }
     let spawn = cache::take_spawn(env, session, &agent_type);
     if !s.on(Kind::SubagentStart) {

@@ -53,6 +53,9 @@ pub fn zam_cmd() -> Command {
             c.env_remove(k);
         }
     }
+    // корень данных Kimi Code (M8): без него — `<домашний тестов>/.kimi-code`, а не настоящий
+    // `KIMI_CODE_HOME` разработчика (`zam init --agent kimi` пишет туда `config.toml`)
+    c.env_remove(zam_core::KIMI_HOME_ENV);
     // потолок поиска — после очистки `ZAM_*`: иначе из каталогов тестов `zam` находит
     // `CLAUDE.md` и `.zeroaimemory/` репозитория, подключённого к памяти (обкатка M6.5)
     c.env(zam_core::CEILING_ENV, ceilings());

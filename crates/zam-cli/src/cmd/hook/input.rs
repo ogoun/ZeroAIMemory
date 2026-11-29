@@ -1,4 +1,5 @@
-//! Вход хука: один JSON-объект на stdin (§10.3, контракт Claude Code и Codex).
+//! Вход хука: один JSON-объект на stdin (§10.3, контракт Claude Code и Codex; Kimi Code — тот же
+//! диалект со своими полями, [`kimi_normalize`], M8).
 //!
 //! - Читается не больше [`STDIN_MAX`] байт, остальное отбрасывается (не дочитывается).
 //! - Ввод обрезан (огромный `tool_input.content` у Write) — JSON не разобрать, поэтому из
@@ -80,6 +81,15 @@ impl Input {
         })
     }
 
+    /// Вход в общем виде для команд хука (M8): у Kimi Code — [`kimi_normalize`], у прочих —
+    /// как есть.
+    pub fn for_agent(mut self, agent: super::Agent) -> Input {
+        if agent == super::Agent::Kimi {
+            kimi_normalize(&mut self.v);
+        }
+        self
+    }
+
     /// Строковое поле верхнего уровня.
     pub fn str(&self, key: &str) -> Option<&str> {
         self.v.get(key).and_then(Value::as_str)
@@ -88,6 +98,57 @@ impl Input {
     /// Строковое поле `tool_input`.
     pub fn tool_input(&self, key: &str) -> Option<&str> {
         self.v.get("tool_input")?.get(key)?.as_str()
+    }
+}
+
+/// Инструменты Kimi Code с путём файла в `tool_input.path` (`Write`, `Edit`, `Read`; у `Glob` и
+/// `Grep` `path` — каталог поиска, не файл).
+pub const KIMI_FILE_TOOLS: [&str; 3] = ["Write", "Edit", "Read"];
+
+/// Вход Kimi Code в общем виде (M8; разведка 2.7.3, `externalHooks`: ключи snake_case, как у
+/// Claude Code):
+/// - `prompt` `UserPromptSubmit` — массив частей `[{type: "text", text}]` → строка (тексты
+///   частей через перевод строки; картинки и прочее — мимо);
+/// - путь файла `Write`/`Edit`/`Read` — `tool_input.path` → `tool_input.file_path` (если его нет);
+/// - `PostToolUseFailure.error` — объект ошибки Kimi → строка `error.message` (нет — `name`);
+///   строка остаётся строкой.
+pub fn kimi_normalize(v: &mut Value) {
+    if let Some(parts) = v.get("prompt").and_then(Value::as_array) {
+        let text: Vec<&str> = parts
+            .iter()
+            .filter(|p| p.get("type").and_then(Value::as_str) == Some("text"))
+            .filter_map(|p| p.get("text").and_then(Value::as_str))
+            .collect();
+        v["prompt"] = Value::String(text.join("\n"));
+    }
+    let file_tool = v
+        .get("tool_name")
+        .and_then(Value::as_str)
+        .is_some_and(|t| KIMI_FILE_TOOLS.contains(&t));
+    if file_tool
+        && let Some(ti) = v.get_mut("tool_input").and_then(Value::as_object_mut)
+        && !ti.contains_key("file_path")
+        && let Some(p) = ti.get("path").filter(|p| p.is_string()).cloned()
+    {
+        ti.insert("file_path".into(), p);
+    }
+    if let Some(e) = v.get("error").filter(|e| e.is_object()) {
+        let text = ["message", "name"]
+            .iter()
+            .find_map(|k| {
+                e.get(*k)
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .map(str::to_string);
+        match text {
+            Some(t) => v["error"] = Value::String(t),
+            None => {
+                if let Some(o) = v.as_object_mut() {
+                    o.remove("error");
+                }
+            }
+        }
     }
 }
 
@@ -107,7 +168,14 @@ fn salvage(text: &str) -> Value {
         }
     }
     let mut ti = serde_json::Map::new();
-    for k in ["file_path", "notebook_path", "command", "subagent_type"] {
+    // `path` — путь файла инструментов Kimi Code (M8): у него `path` идёт раньше `content`
+    for k in [
+        "file_path",
+        "notebook_path",
+        "path",
+        "command",
+        "subagent_type",
+    ] {
         if let Some(s) = first_string(text, k) {
             ti.insert(k.into(), Value::String(s));
         }
@@ -238,5 +306,78 @@ mod tests {
         assert_eq!(head(r#"{"prompt": "abд"#).as_deref(), Some("abд"));
         assert_eq!(head(r#"{"prompt": "ab\"#).as_deref(), Some("ab"));
         assert_eq!(head(r#"{"prompt": 1"#), None);
+    }
+
+    fn kimi(s: &str) -> Input {
+        Input::parse(&raw(s))
+            .unwrap()
+            .for_agent(super::super::Agent::Kimi)
+    }
+
+    /// M8: вход Kimi Code 2.7.3 по полям разведки (`externalHooks`, ключи snake_case) — общие
+    /// поля, `SessionStart`, `UserPromptSubmit` (массив частей), `PreToolUse` и `PostToolUse`
+    /// (путь — `tool_input.path`), `PostToolUseFailure` (объект ошибки), `Stop`.
+    #[test]
+    fn kimi_events_normalized() {
+        let i = kimi(
+            r#"{"hook_event_name":"SessionStart","session_id":"session_1","cwd":"/p","session_title":"t","source":"resume","model":"k3","profile":"agent"}"#,
+        );
+        assert_eq!(
+            (i.event.as_str(), i.session_id.as_deref()),
+            ("SessionStart", Some("session_1"))
+        );
+        assert_eq!(i.cwd, Some(PathBuf::from("/p")));
+        assert_eq!(i.str("source"), Some("resume"));
+        let i = kimi(
+            r#"{"hook_event_name":"UserPromptSubmit","session_id":"s","cwd":"/p","prompt":[{"type":"text","text":"Найди кэш"},{"type":"image","url":"x"},{"type":"text","text":"и почини"}],"is_steer":false}"#,
+        );
+        assert_eq!(i.str("prompt"), Some("Найди кэш\nи почини"));
+        for (tool, file) in [
+            ("Write", Some("a.sh")),
+            ("Edit", Some("a.sh")),
+            ("Read", Some("a.sh")),
+            ("Grep", None),
+        ] {
+            let i = kimi(&format!(
+                r#"{{"hook_event_name":"PreToolUse","session_id":"s","tool_name":"{tool}","tool_input":{{"path":"a.sh","content":"x"}},"tool_call_id":"tool_1"}}"#
+            ));
+            assert_eq!(i.tool_input("file_path"), file, "{tool}");
+        }
+        let i = kimi(
+            r#"{"hook_event_name":"PostToolUse","session_id":"s","tool_name":"Bash","tool_input":{"command":"ls","cwd":"/p"},"tool_call_id":"t","tool_output":"a\nb"}"#,
+        );
+        assert_eq!(i.tool_input("command"), Some("ls"));
+        let i = kimi(
+            r#"{"hook_event_name":"PostToolUseFailure","session_id":"s","tool_name":"Read","tool_input":{"path":"missing.txt"},"error":{"name":"ToolError","message":"\"missing.txt\" does not exist."}}"#,
+        );
+        assert_eq!(i.str("error"), Some("\"missing.txt\" does not exist."));
+        assert_eq!(i.tool_input("file_path"), Some("missing.txt"));
+        let i = kimi(r#"{"hook_event_name":"PostToolUseFailure","session_id":"s","error":{}}"#);
+        assert_eq!(i.v.get("error"), None, "пустой объект ошибки — не ошибка");
+        let i = kimi(
+            r#"{"hook_event_name":"Stop","session_id":"s","turn_id":"0","step":5,"first_step_of_turn":false,"finish_reason":"end_turn","usage":{},"stop_hook_active":false}"#,
+        );
+        assert_eq!(i.v["stop_hook_active"], false);
+        // путь файла Claude не трогается; вход Claude — как есть
+        let c = Input::parse(&raw(
+            r#"{"hook_event_name":"UserPromptSubmit","prompt":[{"type":"text","text":"x"}],"tool_name":"Read","tool_input":{"path":"a"}}"#,
+        ))
+        .unwrap()
+        .for_agent(super::super::Agent::Claude);
+        assert!(c.v["prompt"].is_array());
+        assert_eq!(c.tool_input("file_path"), None);
+    }
+
+    /// Обрезанный вход Kimi (огромный `content` у `Write`): путь из `tool_input.path`.
+    #[test]
+    fn kimi_truncated_write_keeps_path() {
+        let mut s = String::from(
+            r#"{"hook_event_name":"PreToolUse","session_id":"s","cwd":"/p","session_title":"t","tool_name":"Write","tool_input":{"path":"deploy.sh","content":""#,
+        );
+        s.push_str(&"x".repeat(STDIN_MAX + 10));
+        let i = Input::parse(&from_bytes(s.into_bytes()))
+            .unwrap()
+            .for_agent(super::super::Agent::Kimi);
+        assert_eq!(i.tool_input("file_path"), Some("deploy.sh"));
     }
 }

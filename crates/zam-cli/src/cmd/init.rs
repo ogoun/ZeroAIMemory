@@ -46,6 +46,12 @@
 //!   `CLAUDE.local.md`, `AGENTS.md`, хуки Codex), которые не отслеживаются git, — в
 //!   `info/exclude` (вопрос или `--yes`); отслеживаемый и изменённый — предупреждение; с
 //!   исключённым `.zeroaimemory/` — подсказка `zam init --id <guid>` для другого клона.
+//!
+//! **Kimi Code** (`--agent kimi`, M8): блок — в `AGENTS.md` (тот же, что у Codex); MCP — в
+//! `.kimi-code/mcp.json` проекта (наш сервер `zeroaimemory` заменяется, чужие остаются; UTF-8 без
+//! BOM); хуки — в пользовательский `<KIMI_CODE_HOME>/config.toml` ([`kimi`]: у Kimi хуки только
+//! там, общие для всех проектов пользователя; копия прежнего файла — `config.toml.bak-zam`).
+mod kimi;
 mod merge;
 mod ojson;
 mod url;
@@ -81,8 +87,36 @@ pub enum InitAgent {
     Claude,
     /// Codex: AGENTS.md, `.codex/hooks.json`
     Codex,
-    /// Оба
+    /// Claude Code и Codex
     Both,
+    /// Kimi Code: AGENTS.md, `.kimi-code/mcp.json`, хуки — в `~/.kimi-code/config.toml`
+    Kimi,
+}
+
+impl InitAgent {
+    /// Подключается Claude Code.
+    fn claude(self) -> bool {
+        matches!(self, InitAgent::Claude | InitAgent::Both)
+    }
+
+    /// Подключается Codex.
+    fn codex(self) -> bool {
+        matches!(self, InitAgent::Codex | InitAgent::Both)
+    }
+
+    /// Подключается Kimi Code.
+    fn kimi(self) -> bool {
+        self == InitAgent::Kimi
+    }
+
+    /// Агент блока в AGENTS.md (для предупреждений): Codex или Kimi Code; только Claude — нет.
+    fn agents_md(self) -> Option<&'static str> {
+        match self {
+            InitAgent::Claude => None,
+            InitAgent::Codex | InitAgent::Both => Some("Codex"),
+            InitAgent::Kimi => Some("Kimi Code"),
+        }
+    }
 }
 
 pub struct Opts {
@@ -169,15 +203,15 @@ fn local_items(
     for p in planned.iter().filter(|p| !p.remove) {
         push(norm(rel(root, &p.path)), true);
     }
-    let claude = o.agent != InitAgent::Codex;
-    let codex = o.agent != InitAgent::Claude;
+    let (claude, codex, kimi) = (o.agent.claude(), o.agent.codex(), o.agent.kimi());
     let known = [
         (".zeroaimemory", true),
         (".mcp.json", claude && !o.no_mcp),
         (".claude/settings.json", claude && !o.no_hooks),
         (LOCAL_MD, claude),
-        ("AGENTS.md", codex),
+        ("AGENTS.md", o.agent.agents_md().is_some()),
         (".codex/hooks.json", codex && !o.no_hooks),
+        (KIMI_MCP, kimi && !o.no_mcp),
     ];
     for (f, want) in known {
         if want && std::fs::symlink_metadata(root.join(f)).is_ok() {
@@ -388,6 +422,17 @@ fn merge_json(
     path: PathBuf,
     f: impl FnOnce(&mut J) -> Result<(), String>,
 ) -> Result<Option<Planned>, CliError> {
+    merge_json_bom(root, path, true, f)
+}
+
+/// [`merge_json`]; `keep_bom = false` — BOM файла снимается (`.kimi-code/mcp.json`, M8: UTF-8 без
+/// BOM — агенты на Windows бывают к нему нетерпимы).
+fn merge_json_bom(
+    root: &Path,
+    path: PathBuf,
+    keep_bom: bool,
+    f: impl FnOnce(&mut J) -> Result<(), String>,
+) -> Result<Option<Planned>, CliError> {
     let old = read_opt(&path)?;
     let (bom, body) = match old.as_deref() {
         Some(t) => match t.strip_prefix(merge::BOM) {
@@ -411,8 +456,39 @@ fn merge_json(
     if body.contains("\r\n") {
         text = text.replace('\n', "\r\n");
     }
-    let text = format!("{bom}{text}");
+    let text = format!("{}{text}", if keep_bom { bom } else { "" });
     Ok(Planned::new(path, old.as_deref(), text))
+}
+
+/// MCP Kimi Code в проекте (M8).
+const KIMI_MCP: &str = ".kimi-code/mcp.json";
+
+/// Правка пользовательского `config.toml` Kimi Code (M8, [`kimi`]): путь, был ли файл, новый
+/// текст и меняется ли он.
+struct KimiConfig {
+    path: PathBuf,
+    existed: bool,
+    text: String,
+    changed: bool,
+}
+
+/// План хуков Kimi Code: фрагмент сервера `kimi_config` сливается с `config.toml` в корне данных
+/// Kimi ([`hook::kimi_home`]); битый файл или фрагмент — ошибка до любой записи.
+fn kimi_config_plan(home: &Path, setup: &Value) -> Result<KimiConfig, CliError> {
+    let frag = setup["kimi_config"]
+        .as_str()
+        .ok_or_else(|| CliError::config("в ответе /agent-setup нет kimi_config"))?;
+    let ours = kimi::parse_fragment(frag).map_err(CliError::config)?;
+    let path = hook::kimi_home(home).join("config.toml");
+    let old = read_opt(&path)?;
+    let text = kimi::merge(old.as_deref(), &ours)
+        .map_err(|e| CliError::config(format!("{}: {e}", path.display())))?;
+    Ok(KimiConfig {
+        changed: old.as_deref() != Some(text.as_str()),
+        existed: old.is_some(),
+        path,
+        text,
+    })
 }
 
 /// Метка временных файлов `zam init`: `.<имя>.zam-init.<pid>.tmp`.
@@ -592,10 +668,12 @@ pub fn run(o: Opts) -> Result<(), CliError> {
             "zam init запускается в каталоге проекта, а не в домашнем",
         ));
     }
-    if o.block_to == Some(BlockTo::Local) && o.agent != InitAgent::Claude {
-        return Err(CliError::config(
-            "Codex не читает CLAUDE.local.md: блок для Codex — только в AGENTS.md",
-        ));
+    if o.block_to == Some(BlockTo::Local)
+        && let Some(a) = o.agent.agents_md()
+    {
+        return Err(CliError::config(format!(
+            "{a} не читает CLAUDE.local.md: блок для {a} — только в AGENTS.md"
+        )));
     }
     let (sol, sol_path, sol_new) = solution(&root, &o)?;
     let client = Client::new(&url.value, &token.value, Some(sol.id.clone()));
@@ -603,12 +681,12 @@ pub fn run(o: Opts) -> Result<(), CliError> {
     // режим блока (M7.6 §9.5 п. 1): флаг или прежнее подключение (блок в CLAUDE.local.md и не в
     // CLAUDE.md); у Codex блок — только в AGENTS.md
     let claude_md = root.join("CLAUDE.md");
-    let claude_old = if o.agent != InitAgent::Codex {
+    let claude_old = if o.agent.claude() {
         read_opt(&claude_md)?
     } else {
         None
     };
-    let block_local = o.agent != InitAgent::Codex
+    let block_local = o.agent.claude()
         && match o.block_to {
             Some(b) => b == BlockTo::Local,
             None => kept_block_local(&root, claude_old.as_deref())?,
@@ -620,6 +698,7 @@ pub fn run(o: Opts) -> Result<(), CliError> {
         InitAgent::Claude => vec![("claude", claude_file)],
         InitAgent::Codex => vec![("codex", "AGENTS.md")],
         InitAgent::Both => vec![("claude", claude_file), ("codex", "AGENTS.md")],
+        InitAgent::Kimi => vec![("kimi", "AGENTS.md")],
     };
     let mut setups = Vec::new();
     for (agent, file) in agents {
@@ -653,6 +732,7 @@ pub fn run(o: Opts) -> Result<(), CliError> {
         root.join(".zeroaimemory"),
         root.join(".claude"),
         root.join(".codex"),
+        root.join(".kimi-code"),
     ] {
         if std::fs::symlink_metadata(&d).is_ok_and(|m| !m.file_type().is_symlink()) {
             remove_stale_tmp(&d);
@@ -688,7 +768,7 @@ pub fn run(o: Opts) -> Result<(), CliError> {
         Some(m) => m,
         None => url::kept_url_to(&mode_olds, &urls, &root)?,
     };
-    let mut ur = url::UrlReport::new(url_to, o.agent != InitAgent::Claude);
+    let mut ur = url::UrlReport::new(url_to, o.agent.agents_md());
     ur.block_local = block_local;
     // токен прежнего блока (v1) того файла, где блок заменяется (I-6); у `both` — из любого
     // из двух, разные — предупреждение, берётся из первого (N-6)
@@ -808,6 +888,8 @@ pub fn run(o: Opts) -> Result<(), CliError> {
         }
     }
     let mut agent_plan: Vec<Planned> = Vec::new();
+    // хуки Kimi Code — в пользовательский config.toml, не в файлы проекта (M8)
+    let mut kimi_cfg: Option<KimiConfig> = None;
     if !o.no_hooks {
         for (agent, _, v) in &setups {
             let (key, path) = match *agent {
@@ -815,6 +897,10 @@ pub fn run(o: Opts) -> Result<(), CliError> {
                     "claude_settings",
                     root.join(".claude").join("settings.json"),
                 ),
+                "kimi" => {
+                    kimi_cfg = Some(kimi_config_plan(&home, v)?);
+                    continue;
+                }
                 _ => ("codex_hooks", root.join(".codex").join("hooks.json")),
             };
             let frag = J::from(&v[key]);
@@ -824,15 +910,26 @@ pub fn run(o: Opts) -> Result<(), CliError> {
             agent_plan.extend(merge_json(&root, path, |j| merge::merge_hooks(j, &frag))?);
         }
     }
-    // `.mcp.json` читает Claude Code; Codex берёт MCP из своего config.toml (M-6)
-    let claude = o.agent != InitAgent::Codex;
-    let codex = ur.codex;
+    // `.mcp.json` читает Claude Code; Codex берёт MCP из своего config.toml (M-6); Kimi Code —
+    // `.kimi-code/mcp.json` проекта (M8)
+    let claude = o.agent.claude();
+    let codex = o.agent.codex();
     if !o.no_mcp && claude {
         let frag = J::from(&setups[0].2["mcp_json"]);
         agent_plan.extend(merge_json(&root, root.join(".mcp.json"), |j| {
             merge::merge_mcp(j, &frag)
         })?);
     }
+    if !o.no_mcp && o.agent.kimi() {
+        let frag = J::from(&setups[0].2["kimi_mcp_json"]);
+        if frag == J::Null {
+            return Err(CliError::config("в ответе /agent-setup нет kimi_mcp_json"));
+        }
+        agent_plan.extend(merge_json_bom(&root, root.join(KIMI_MCP), false, |j| {
+            merge::merge_mcp(j, &frag)
+        })?);
+    }
+    let kimi_write = kimi_cfg.as_ref().filter(|k| k.changed);
     // файлы подключения в info/exclude (M7.6 §9.5 п. 2): только чтение git, до любой записи
     let local_ex = o.exclude_local.then(|| {
         let skip = (block_local || url_to == UrlTo::Local).then_some(LOCAL_MD);
@@ -919,10 +1016,16 @@ pub fn run(o: Opts) -> Result<(), CliError> {
     let pending = reg.status().as_u16() == 202;
 
     // 4. подтверждение для файлов агента
-    let agent_ok = agent_plan.is_empty() || o.yes || {
+    let agent_ok = (agent_plan.is_empty() && kimi_write.is_none()) || o.yes || {
         println!("Будут изменены файлы агента (чужие хуки и серверы сохраняются):");
         for p in &agent_plan {
             println!("  {}", rel(&root, &p.path));
+        }
+        if let Some(k) = kimi_write {
+            println!(
+                "  {} (хуки Kimi Code — общие для всех проектов пользователя)",
+                k.path.display()
+            );
         }
         ask("Записать?")
     };
@@ -991,6 +1094,11 @@ pub fn run(o: Opts) -> Result<(), CliError> {
         hook::cache::write_atomic(path, text.as_bytes())
             .map_err(|e| CliError::config(format!("{}: {e}", path.display())))?;
     }
+    // хуки Kimi Code: копия прежнего config.toml, затем запись (M8)
+    if let Some(k) = kimi_write.filter(|_| agent_ok) {
+        kimi::write(&k.path, &k.text)
+            .map_err(|e| CliError::config(format!("запись {}: {e}", k.path.display())))?;
+    }
 
     // итог
     println!("Решение: {} ({})", sol.name, sol.id);
@@ -1007,6 +1115,26 @@ pub fn run(o: Opts) -> Result<(), CliError> {
     }
     if skipped {
         println!("Хуки и .mcp.json не записаны: повторите с --yes.");
+    }
+    if let Some(k) = kimi_cfg.as_ref().filter(|_| agent_ok) {
+        if k.changed {
+            println!(
+                "Хуки Kimi записаны в {} — они общие для всех проектов пользователя.",
+                k.path.display()
+            );
+            if k.existed {
+                println!(
+                    "Копия прежнего файла — {}.",
+                    kimi::backup_path(&k.path).display()
+                );
+            }
+        } else {
+            println!("Хуки Kimi в {} актуальны.", k.path.display());
+        }
+        println!(
+            "В проектах без памяти (нет .zeroaimemory/ и solution.toml) хуки Kimi молчат. \
+             Перезапустите Kimi; проверка настроек — kimi doctor."
+        );
     }
     let key = locate::normalize_url(&url.value);
     // записанные ключи: адрес и адреса блока, где токена не было
@@ -1061,9 +1189,15 @@ pub fn run(o: Opts) -> Result<(), CliError> {
              сессию агента он берёт из привязки хука session-start. Перезапустите агента."
         );
     }
+    if !o.no_mcp && o.agent.kimi() && agent_ok {
+        println!(
+            "MCP Kimi Code (.kimi-code/mcp.json) — stdio-прокси zam mcp; Kimi берёт файл проекта \
+             после доверия проекту."
+        );
+    }
     // хуки и `zam mcp` агент запускает по имени `zam` (абсолютный путь в файлы проекта не
     // пишется: они бывают общими для машин) — без него в PATH ни то, ни другое не заработает
-    let uses_zam = agent_ok && ((!o.no_mcp && claude) || !o.no_hooks);
+    let uses_zam = agent_ok && ((!o.no_mcp && (claude || o.agent.kimi())) || !o.no_hooks);
     if uses_zam && !in_path(std::env::var_os("PATH").as_deref()) {
         eprintln!(
             "предупреждение: zam не найден в PATH — агент не запустит хуки и zam mcp \

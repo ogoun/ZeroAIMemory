@@ -239,7 +239,12 @@ fn digest_net(
                 // строка карты кода — по `[hooks] code_map` клиента (M5.6 §10)
                 "code_map": s.client.get(Flag::CodeMap) != Some(false),
                 // предел канала минус сводка журнала: весь текст укладывает сервер
-                "output_limit": output::output_limit(env.agent, &tail_pre),
+                // у Kimi Code дайджест приходит с первым `prompt`: место его подсказкам (M8)
+                "output_limit": output::output_limit_kept(
+                    env.agent,
+                    &tail_pre,
+                    super::deferred::kept(env.agent),
+                ),
             });
             // `recovery` выключен в клиенте — сервер не строит пакет (по `source` он его и
             // выбирает; иначе `source` только в журнал DEBUG)
@@ -449,13 +454,16 @@ fn set_holdout(env: &Env, client: &crate::client::Client, id: &str) -> bool {
 
 /// Версия блока инструкции (R2): маркер `<!-- zeroaimemory:begin vN -->` ближайшего
 /// CLAUDE.local.md/CLAUDE.md/AGENTS.md вверх от `cwd` до корня проекта включительно (Codex —
-/// сначала AGENTS.md, CLAUDE.local.md — нет). Нет маркера или версии — `None`.
+/// сначала AGENTS.md, CLAUDE.local.md — нет; Kimi Code — только AGENTS.md). Нет маркера или
+/// версии — `None`.
 pub fn block_version(cwd: &Path, root: &Path, agent: super::Agent) -> Option<u32> {
     // блок Claude Code бывает в CLAUDE.local.md (`zam init --block-to local`, M7.6 §9.5 п. 1) —
     // в порядке поиска адреса (§11.4 п. 3); Codex его не читает
+    // Kimi Code читает AGENTS.md (CLAUDE.md — не подтверждено, M8)
     let names: &[&str] = match agent {
         super::Agent::Claude => &["CLAUDE.local.md", "CLAUDE.md", "AGENTS.md"],
         super::Agent::Codex => &["AGENTS.md", "CLAUDE.md"],
+        super::Agent::Kimi => &["AGENTS.md"],
     };
     let stop = if cwd.starts_with(root) {
         Some(root)
