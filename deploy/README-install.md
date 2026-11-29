@@ -637,7 +637,9 @@ zam history "knowledge:Инструменты/Bash скрипты"
 zam history "knowledge:Инструменты/Bash скрипты" --diff 1..3
 zam history "knowledge:Инструменты/Bash скрипты" --revert 1
 
-# поиск: Markdown, в области — текущее решение, Knowledge и Rules; --all — все решения
+# поиск: Markdown, в области — текущее решение, Knowledge и Rules; --all — все решения;
+# термин словаря, названный в запросе (аббревиатура — заглавными), — первой карточкой, не больше
+# двух (с 0.0.20-m7.7; [search] terms_first = false — общий порядок)
 zam search "bash скрипты"
 zam search docker --all --mode notes --top-k 5
 # бюджет и фильтры (с 0.0.13-m6.6): ловушки и провалы о файле, с историей; бюджет срезал

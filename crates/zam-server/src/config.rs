@@ -500,6 +500,9 @@ impl IndexSection {
     }
 }
 
+/// Умолчание `search.terms_first` (M7.7 §13.7): выбрано правилом eval задачи 7 M7.7.
+pub const TERMS_FIRST_DEFAULT: bool = true;
+
 /// Секция `[search]` (§9.2): слияние каналов weighted RRF и поправки.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -588,6 +591,12 @@ pub struct SearchSection {
     /// ослабленный) и `alias`, как в 0.0.17; `false` — не идут, если в запросе есть другое слово
     /// (`zam_store::fts_terms`). Trigram, вектор и подсветка — без изменений. По умолчанию `true`.
     pub fts_stop_words: bool,
+    /// Термины словаря первыми при совпадении (M7.7 §13.7): имя или псевдоним действующего
+    /// термина области поиска есть в запросе — его карточка из найденных кандидатов идёт первой
+    /// (не больше двух терминов, между ними — по баллу; балл не меняется, место — в `top_k` и
+    /// `budget_tokens`). `false` — общий порядок, как в 0.0.19. Умолчание — по правилу eval
+    /// задачи 7 M7.7 (журнал этапа).
+    pub terms_first: bool,
 }
 
 impl SearchSection {
@@ -1849,6 +1858,7 @@ impl Default for ServerConfig {
                 budget_tokens: 800,
                 brief_min_rel: 0.0,
                 fts_stop_words: true,
+                terms_first: TERMS_FIRST_DEFAULT,
             },
             insights: InsightsSection {
                 dedup_threshold: 0.90,
@@ -2287,6 +2297,34 @@ mod tests {
                 assert_eq!(c.search.w_attach, v.parse::<f64>().unwrap());
             }
         }
+    }
+
+    /// M7.7 §13.7: `search.terms_first` — умолчание [`TERMS_FIRST_DEFAULT`], из файла и
+    /// `ZAM_SEARCH__TERMS_FIRST`; не логическое значение — ошибка.
+    #[test]
+    fn config_terms_first() {
+        let c = load(None, &[], &Default::default()).unwrap();
+        assert_eq!(c.search.terms_first, TERMS_FIRST_DEFAULT);
+        for v in [true, false] {
+            let c = load(
+                None,
+                &[env("ZAM_SEARCH__TERMS_FIRST", &v.to_string())],
+                &Default::default(),
+            )
+            .unwrap();
+            assert_eq!(c.search.terms_first, v);
+        }
+        let f = write_in_target("terms-first.toml", "[search]\nterms_first = false\n");
+        let c = load(Some(&f), &[], &Default::default()).unwrap();
+        assert!(!c.search.terms_first);
+        assert!(
+            load(
+                None,
+                &[env("ZAM_SEARCH__TERMS_FIRST", "sometimes")],
+                &Default::default()
+            )
+            .is_err()
+        );
     }
 
     /// M7.5 §8.1: `search.fts_stop_words` — по умолчанию `true` (служебные слова в запросе FTS,

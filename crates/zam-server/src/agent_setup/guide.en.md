@@ -143,7 +143,7 @@ A term (`term`) is the canonical name of a project or domain concept.
 - **Write with canonical terms.** An alias instead of the name in a record gives a `term_alias: "alias" → "name"` warning.
 - An alias shorter than 3 letters or digits (except an all-capitals acronym — `UI`, `DB`: it is matched case-sensitively), or a stop word, gives a `term_alias_broad: "alias" — …` warning (the term is written): such an alias fires on unrelated words — replace it with a more specific one.
 - An abbreviation (`MCP`, `ZAM`) is matched case-sensitively, other names are not: to have the term found by "mcp" as well, add a lowercase alias.
-- Search expands the query with aliases by itself (`expanded` in the response); `[[Name]]` in a note with no note of that name links to the term. The glossary — `memory_search {filters: {kinds: [term]}}`, CLI `zam glossary [<term>]`; a term met in a prompt arrives as a hint with its definition.
+- Search expands the query with aliases by itself (`expanded` in the response) and puts a term named in the query (an abbreviation — in capitals) as the first card (at most two); `[[Name]]` in a note with no note of that name links to the term. The glossary — `memory_search {filters: {kinds: [term]}}`, CLI `zam glossary [<term>]`; a term met in a prompt arrives as a hint with its definition.
 
 ## Decisions and contradictions
 
