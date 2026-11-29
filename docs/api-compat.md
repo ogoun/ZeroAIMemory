@@ -107,6 +107,7 @@
 | `link_space_path` | M7.6 §9.3 п. 7 | `[[<пространство>:<путь>]]` у `src` и `dst` `POST /edges`, в `links[].target` insight и в MCP `memory_link`: префикс по правилу CLI, заметка — в этом пространстве базы пользователя запроса (иное — 422); 422 «не найдена» — с подсказкой «укажите n:<id> или [[пространство:путь]]» (раздел «`[[пространство:путь]]` в связях» ниже). Сервер без флага такой `dst` ищет как имя в пространстве источника (422), `src` — 400. |
 | `admin_works_settings` | M7.6 §9.9 | Настройки сервера внутренних работ в WebUI: `GET/PATCH /admin/works/settings` (только сессия администратора) — все ключи `[works]` с действующим значением, значением файла и источником; значение из WebUI сильнее файла, `null` — вернуть к файлу, `rev` — 409 при чужой правке; применение без перезапуска; аудит `admin.works.settings`. `GET /admin/works` — ещё `ceiling`, `settings` и в строке `limits`, `limit`; `works.model.blocked` и причина `blocked` действующего режима — адрес подключения запрещён администратором (раздел «Настройки сервера внутренних работ» ниже). Сервер без флага на маршрут отвечает 404, полей нет. |
 | `works_result_reasons` | M7.7 §13.2 | Понятные итоги внутренних работ: у работы `GET /works` — `space_name`, `space_kind`, у элемента — `space`, `space_name` (пространство его записи); у `bad_json` — `result.json_errors: [{attempt, kind, line, column, detail, at}]` без текста ответа, у строки `GET /works/calls` — `json_error` своей попытки; ответ `POST /works/run` агента — ещё `packages`, `empty_reason`, `empty_text`; `GET /works/runs/{run}` — состояние ручного запуска модели (работы и причина пустого запуска). `result.rejected: [{n, target, rev, reason}]` — как раньше, у агента и модели (раздел «Итоги внутренних работ» ниже). Сервер без флага полей не отдаёт, на маршрут отвечает 404. |
+| `agent_kimi` | M8 §2 | Kimi Code в «Подключении агента»: `GET /agent-setup?agent=kimi` — блок `AGENTS.md` (шаблон Codex), `kimi_mcp_json` (фрагмент `.kimi-code/mcp.json` вместо `mcp_json`), `kimi_config` (текст `[[hooks]]` пользовательского `~/.kimi-code/config.toml`), `init_cmd` с `--agent kimi` (раздел «Kimi Code» ниже). Сервер без флага на `agent=kimi` отвечает 400; WebUI без флага вариант не включает. |
 
 Правило для разработки сервера: задача, которая вводит возможность или ключ конфигурации,
 добавляет строку в `FEATURES` (`crates/zam-server/src/api/health.rs`) и строку в эту таблицу;
@@ -1345,6 +1346,34 @@ next}`, новые первыми; фильтры — запросом к сер
   разрешит снова — режим модели действует без правки пользователя. Без DNS: имя — по классу,
   сохранённому при закреплении; имя, которое теперь разрешается в запрещённый адрес, —
   пауза `blocked` при обращении, как раньше.
+
+## Kimi Code (`agent_kimi`)
+
+С M8 (волна 1, спецификация `docs/specs/2026-11-29-m8-agents.md`, флаг `agent_kimi`).
+`GET /api/v1/agent-setup?agent=kimi` отвечает как для Codex, кроме фрагментов:
+
+- `block` — шаблон Codex (`agent_setup.template.codex.<lang>`): у Kimi Code и Codex общий
+  `AGENTS.md`, своего шаблона у Kimi нет (ключей `kimi.*` в `GET /admin/settings` нет,
+  `PATCH` с ними — 400);
+- `kimi_mcp_json` (при `mcp=true`, вместо `mcp_json`) — `{"mcpServers": {"zeroaimemory":
+  {"command": "zam", "args": ["mcp"]}}}` для `.kimi-code/mcp.json` проекта (форма документации
+  Kimi, без `type`);
+- `kimi_config` (при `hooks=true`) — строка TOML: записи `[[hooks]]` пользовательского
+  `~/.kimi-code/config.toml` только с полями `event`, `matcher`, `command`, `timeout` (схема Kimi
+  строгая); команды `zam hook <команда> --agent kimi`, события `SessionStart`,
+  `UserPromptSubmit`, `PreToolUse` (`^(Write|Edit|Bash)$`), `PostToolUse`
+  (`^(Read|Write|Edit|Bash|mcp__zeroaimemory__memory_log)$`), `PostToolUseFailure` (`^Bash$`),
+  `SubagentStart`, `Stop`, `PreCompact`, `PostCompact`, `SessionEnd`; тайм-ауты — как у Claude
+  Code (1 с у `pre-tool` и `post-tool` успеха, 2 с у остальных). Хуки Kimi общие для всех
+  проектов пользователя: `zam hook … --agent kimi` в проекте без памяти молчит без сети;
+- `init_cmd` — `zam init … --agent kimi`; `local=true` — как у Codex (блок без адреса,
+  `--url-to home --exclude-local`); `migrate=true` — задание на перенос с разделами про память
+  и журналы Kimi.
+
+Клиент: `zam hook <команда> --agent kimi` (вывод — простой текст; блок `Stop` —
+`{"hookSpecificOutput": {"permissionDecision": "deny", "permissionDecisionReason": "…"}}`),
+`zam init --agent kimi`, `zam session snapshot --format kimi`. Сессии хуков Kimi регистрируются
+агентом `kimi-code`, снимок — `agent: kimi`.
 
 ## Итоги внутренних работ (`works_result_reasons`)
 

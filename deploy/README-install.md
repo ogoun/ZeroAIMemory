@@ -318,7 +318,7 @@ local` его не трогает. Прежний формат (`url` и `token`
 В корне проекта:
 
 ```
-zam init --url http://<хост>:7700 --token <токен> --agent claude   # claude | codex | both
+zam init --url http://<хост>:7700 --token <токен> --agent claude   # claude | codex | both | kimi
 ```
 
 `zam init`:
@@ -345,7 +345,9 @@ zam init --url http://<хост>:7700 --token <токен> --agent claude   # cl
   нет. Другой токен под адресом блока не заменяется и с `--token` (адрес назвал сервер — он может
   вести на другой сервер): `zam init` пишет «под адресом <адрес> уже другой токен — не заменён;
   проект с блоком этого адреса пойдёт с прежним токеном» — проверьте `server.public_url`;
-- для `--agent codex` `.mcp.json` не пишет (Codex читает MCP из `config.toml`, см. ниже).
+- для `--agent codex` `.mcp.json` не пишет (Codex читает MCP из `config.toml`, см. ниже);
+- для `--agent kimi` — блок в `AGENTS.md`, MCP в `.kimi-code/mcp.json`, хуки — в
+  пользовательский `~/.kimi-code/config.toml` (см. «Kimi Code» ниже).
 
 Однострочник `zam init` из `GET /api/v1/agent-setup` (`init_cmd.linux` / `init_cmd.windows`) уже
 экранирован для своей оболочки (одинарные кавычки).
@@ -495,6 +497,43 @@ bearer_token_env_var = "ZAM_TOKEN"
 http_headers = { "X-Zam-Solution" = "<agent_solution_id из solution.toml>" }
 ```
 
+**Kimi Code (с M8; сверено с установленным Kimi Code 2.7.3).** В корне проекта:
+
+```
+zam init --url http://<хост>:7700 --token <токен> --agent kimi --yes
+```
+
+- Блок — в `AGENTS.md`, тот же, что у Codex (оба агента читают один файл; шаблон блока у Kimi —
+  шаблон Codex).
+- MCP — сервер `zeroaimemory` (`"command": "zam", "args": ["mcp"]`) в `.kimi-code/mcp.json`
+  проекта, UTF-8 без BOM; чужие серверы остаются, прежний наш заменяется. Kimi берёт этот файл
+  после доверия проекту.
+- Хуки — в **пользовательский** `~/.kimi-code/config.toml` (если задана `KIMI_CODE_HOME` — в её
+  `config.toml`): хуков уровня проекта у Kimi нет, поэтому они **общие для всех проектов
+  пользователя**. `zam init` пишет записи `[[hooks]]` с командами `zam hook <команда> --agent
+  kimi` и только полями `event`, `matcher`, `command`, `timeout` (лишнее поле Kimi не принимает,
+  и весь файл перестал бы загружаться). Свои прежние записи (команда начинается с `zam hook ` и
+  содержит `--agent kimi`) заменяются, чужие хуки и прочие настройки остаются на своих местах,
+  оформление файла сохраняется; перед записью — копия `config.toml.bak-zam`. Итог — строка
+  «Хуки Kimi записаны в <путь> — они общие для всех проектов пользователя». Битый `config.toml`
+  `zam init` не перезаписывает (код 1). Проверить файл — `kimi doctor`. `--no-hooks` — без
+  хуков.
+- В проекте без памяти (вверх от каталога нет `.zeroaimemory/` и `solution.toml`) хуки Kimi
+  молчат: ни запросов к серверу, ни файлов в проекте.
+- Текст хука Kimi передаёт модели только вместе с запросом пользователя (`UserPromptSubmit`).
+  Поэтому дайджест старта сессии (и пакет восстановления после `resume`), подсказки перед
+  правкой и командой (`PreToolUse`), подсказки к ошибке (`PostToolUseFailure`) и знание о
+  прочитанном файле приходят первым текстом **следующего** запроса — по порядку, без повторов;
+  старше суток — отбрасываются. Напоминание записать итоги на `Stop` — как у Claude Code.
+  Пакета субагенту у Kimi нет (`SubagentStart` пишет только журнал сессии), после сжатия
+  контекста пакет восстановления агент берёт сам — `memory_recall event=recovery`.
+- Снимок сессии — из журнала `~/.kimi-code/sessions/<рабочая папка>/<сессия>/agents/main/
+  wire.jsonl` (путь хуки находят по `session_index.jsonl`); вручную — `zam session snapshot
+  --transcript <wire.jsonl>` (формат и id сессии — по файлу).
+- На странице «Подключение агента» — вариант «Kimi Code (AGENTS.md и хуки Kimi)»: блок,
+  фрагменты `.kimi-code/mcp.json` и `~/.kimi-code/config.toml` и однострочник `zam init --agent
+  kimi`; «Подключить с переносом данных» — то же задание, про память и журналы Kimi.
+
 **Порядок ответов `zam mcp`.** Прокси выполняет до 16 запросов параллельно, поэтому ответы
 приходят **не в порядке запросов** — JSON-RPC это допускает, ответ сопоставляется с запросом по
 `id`. Клиент, который шлёт зависимые запросы (например, `memory_vault set`, затем `get` того же
@@ -559,7 +598,7 @@ session_snapshot = false   # журнал агента не открываетс
 (`false`; `true` — перед завершением хук называет знания, которые правка могла сделать неверными)
 и `holdout` (0; доля сессий контрольной группы замеров A/B, до 0,5). На сервере показ снимка
 выключает `recall.snapshot_tokens = 0` (снимок при этом хранится). Агент без хуков снимает снимок
-сам: `zam session snapshot --transcript <файл> [--format claude|codex] [--session <id>]`.
+сам: `zam session snapshot --transcript <файл> [--format claude|codex|kimi] [--session <id>]`.
 
 Полный протокол работы агента с памятью — `zam guide` (`GET /api/v1/agent-guide`).
 
@@ -592,8 +631,15 @@ session_snapshot = false   # журнал агента не открываетс
 вывод этих команд и версию Codex. Сам журнал Codex — только с вашего разрешения, по одному, для
 фикстуры тестов.
 
+*Kimi Code* (живая проверка — после выпуска): `zam init --agent kimi` в тестовом проекте и
+`kimi doctor` (`config.toml` — OK); в Kimi — доверие проекту и `/mcp` (сервер `zeroaimemory`).
+Короткая сессия: первая реплика — в ответе агент видит дайджест; правка файла с ловушкой — в
+следующей реплике подсказка `ZeroAIMemory: для …`; закрытие — в `hooks.log` строка снимка
+`session_end`. Пришлите `hooks.log`, вывод `zam sessions tokens --last 3` и версию Kimi.
+
 **Шаблоны блока** правит администратор: `PATCH /api/v1/admin/settings
-{"agent_setup": {"templates": {"claude.ru": "…"}}}` (ключи `<claude|agents|codex>.<ru|en>`,
+{"agent_setup": {"templates": {"claude.ru": "…"}}}` (ключи `<claude|agents|codex>.<ru|en>`;
+Kimi Code берёт шаблон Codex,
 `null` — вернуть шаблон по умолчанию; обязательна подстановка `{url}`, ещё есть `{solution}` и
 `{rules}`). Каждое сохранение увеличивает версию блока — агенты получают напоминание обновить его.
 
