@@ -7,12 +7,14 @@
 // `rw` и владелец решения те же действия видят, администратор от имени участника `ro` — тоже (ему
 // можно всё). Снимки участника `ro` — в трёх ширинах (`.tmp/e2e/screens/readonly/`). Гонка (режим
 // сменили, пока страница открыта: 403 прежним текстом) — `journal_trash_ro_race_403` в
-// journals.spec.ts.
+// journals.spec.ts. Смена режима владельцем в «Моих решениях» (M7.7, задача 6б, решения 205–208):
+// `rw → ro → rw` окном-подтверждением, участник в своей сессии после `ro` не видит действий записи,
+// после `rw` — снова видит; снимки «Моих решений» — в трёх ширинах.
 import { expect, test, type Browser, type BrowserContext, type Locator, type Page } from '@playwright/test';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { loginChangingPassword } from './login';
-import { pageCtx } from './mobile-pages';
+import { pageCtx, userSession } from './mobile-pages';
 import { TIDY_RETRACT, tidyRetractCard } from './seed-internal';
 import { ADMIN_STATE } from './session';
 import { VIEWPORTS, noHorizontalScroll, touch } from './viewports';
@@ -37,14 +39,14 @@ const T = {
   changelog: 'Запись E2E: только чтение',
   term: 'Метка только чтения',
 };
-const HINT = 'Только чтение: доступ выдан владельцем решения (admin). Чтобы писать, попросите у владельца доступ rw.';
+const HINT = 'Только чтение: доступ выдан владельцем решения (admin). Чтобы писать, попросите владельца разрешить запись.';
 
-/** Запрос агента (токен администратора): наполнение решения. */
-async function agentApi<T>(method: string, path: string, body?: unknown, extra: Record<string, string> = {}) {
+/** Запрос агента (по умолчанию — токен администратора): наполнение решения. */
+async function agentApi<T>(method: string, path: string, body?: unknown, extra: Record<string, string> = {}, token = env('E2E_ADMIN_TOKEN')) {
   const r = await fetch(`${base()}api/v1/${path}`, {
     method,
     headers: {
-      Authorization: `Bearer ${env('E2E_ADMIN_TOKEN')}`,
+      Authorization: `Bearer ${token}`,
       ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
       ...extra,
     },
@@ -64,19 +66,21 @@ interface Seed {
   term: string;
 }
 
-/** Общее решение администратора: заметка с двумя ревизиями и по записи в каждом журнале. */
-async function seedSolution(): Promise<Seed> {
+/** Общее решение `name` владельца токена `token` (по умолчанию — администратора): заметка с двумя
+ * ревизиями и по записи в каждом журнале. */
+async function seedSolution(token = env('E2E_ADMIN_TOKEN'), name = SOLUTION): Promise<Seed> {
   const guid = randomUUID();
-  await agentApi('POST', 'solutions', { agent_solution_id: guid, name: SOLUTION });
+  const api = <T>(method: string, path: string, body?: unknown, extra: Record<string, string> = {}) => agentApi<T>(method, path, body, extra, token);
+  await api('POST', 'solutions', { agent_solution_id: guid, name });
   type Rec = { id: string; rev: number };
-  const entry = (body: Record<string, unknown>) => agentApi<Rec>('POST', `spaces/${guid}/entries`, body);
-  const note = await agentApi<{ id: string; current_rev: number }>('POST', 'nodes', {
+  const entry = (body: Record<string, unknown>) => api<Rec>('POST', `spaces/${guid}/entries`, body);
+  const note = await api<{ id: string; current_rev: number }>('POST', 'nodes', {
     space: guid,
     path: `Материалы/${NOTE}`,
     kind: 'note',
     content: `# ${NOTE}\n\nПервая версия.\n`,
   });
-  await agentApi('PUT', `nodes/${note.id}`, { content: `# ${NOTE}\n\nВторая версия: участник читает.\n` }, { 'If-Match': `"${note.current_rev}"` });
+  await api('PUT', `nodes/${note.id}`, { content: `# ${NOTE}\n\nВторая версия: участник читает.\n` }, { 'If-Match': `"${note.current_rev}"` });
   const insight = await entry({ kind: 'insight', title: T.insight, body: 'Участнику ro — без действий записи.', data: { kind: 'decision' }, force: true });
   const task = await entry({ kind: 'task', title: T.task, body: 'Проверить страницы участника.', data: { next_step: 'открыть журналы' } });
   const question = await entry({
@@ -119,7 +123,7 @@ async function participant(browser: Browser, page: Page, guid: string, access: '
   await loginChangingPassword(ctx.request, base(), name, pass, pass2);
   const state = await ctx.storageState();
   await ctx.close();
-  return { id: u.user.id, state };
+  return { id: u.user.id, name, token: u.token.plaintext, state };
 }
 
 type Member = Awaited<ReturnType<typeof participant>>;
@@ -395,5 +399,180 @@ test('readonly_member_snapshots', async ({ browser }) => {
     } finally {
       await ctx.close();
     }
+  }
+});
+
+/** Владелец решения — пользователь (не администратор) со своей сессией «Моих решений». */
+async function solutionOwner(browser: Browser) {
+  const state = await userSession(browser);
+  const ctx = await browser.newContext({ storageState: state });
+  try {
+    const me = (await (await ctx.request.get(`${base()}api/v1/auth/me`)).json()) as { user_id: string; name: string; csrf: string };
+    const t = await ctx.request.post(`${base()}api/v1/auth/tokens`, {
+      headers: { 'X-CSRF-Token': me.csrf },
+      data: { name: `e2e-mode-owner-${Date.now().toString(36)}`, access: 'rw' },
+    });
+    expect(t.ok(), `auth/tokens: HTTP ${t.status()}`).toBe(true);
+    return { id: me.user_id, name: me.name, csrf: me.csrf, state, token: ((await t.json()) as { plaintext: string }).plaintext };
+  } finally {
+    await ctx.close();
+  }
+}
+
+/** Запрос доступа участника к решению `guid` его токеном: 202 — ждёт решения владельца. */
+async function requestAccess(m: Member, guid: string, name: string) {
+  const r = await fetch(`${base()}api/v1/solutions`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${m.token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ agent_solution_id: guid, name }),
+  });
+  expect(r.status, `запрос доступа ${m.name}`).toBe(202);
+}
+
+const MODE_SOLUTION = 'Смена режима E2E';
+
+test('readonly_owner_switches_member_mode', async ({ browser }) => {
+  // владелец в «Моих решениях» одобряет участника с записью и меняет режим rw → ro → rw окном
+  // (одно предложение, фокус — на «Отмена», Enter ничего не меняет); участник в своей сессии
+  // после `ro` не видит действий записи (страницы — переходом в приложении: реестр прав
+  // перечитывается при следующем открытии), после `rw` — снова видит
+  test.setTimeout(240_000);
+  const owner = await solutionOwner(browser);
+  const s = await seedSolution(owner.token, MODE_SOLUTION);
+  await requestAccess(rw, s.guid, MODE_SOLUTION);
+  const oc = await browser.newContext({ storageState: owner.state });
+  const mc = await browser.newContext({ storageState: rw.state });
+  try {
+    const op = await oc.newPage();
+    const mp = await mc.newPage();
+    const problems = [watch(op), watch(mp)];
+    const notice = op.getByTestId('solutions-notice');
+    await op.goto(`${base()}#/my/solutions`);
+    await expect(main(op).getByRole('heading', { level: 2, name: 'Мои решения' })).toBeVisible();
+    await op.locator(`tr[data-solution="${s.guid}"]`).getByRole('button', { name: 'Доступ' }).click();
+    const m = op.locator(`tr[data-member="${rw.name}"]`);
+    const mode = m.getByTestId('member-access');
+    await expect(mode).toHaveText('—');
+    await m.getByRole('button', { name: 'Одобрить с записью', exact: true }).click();
+    await expect(mode).toHaveText('запись');
+    await expect(notice).toHaveText(`Доступ пользователя «${rw.name}» к решению «${MODE_SOLUTION}» одобрен (запись).`);
+
+    const insights = CHECKS.find((c) => c.id === 'insights')!;
+    await open(mp, insights, rw.id, s);
+    for (const w of insights.writes(mp)) await expect(w.first(), 'rw до смены режима').toBeVisible();
+
+    // rw → ro: строка последствий — под кнопкой (и её описание), окно — одно предложение
+    const toRo = m.getByRole('button', { name: 'Сделать «только чтение»', exact: true });
+    await expect(toRo).toHaveAccessibleDescription('Сможет только читать и искать');
+    await expect(m.getByText('Сможет только читать и искать', { exact: true })).toBeVisible();
+    const dRo = op.getByRole('dialog', { name: 'Сделать «только чтение»?', exact: true });
+    await toRo.click();
+    await expect(dRo).toContainText(`Участник «${rw.name}» в решении «${MODE_SOLUTION}» сможет только читать.`);
+    await expect(dRo.getByRole('button', { name: 'Отмена', exact: true })).toBeFocused();
+    await op.keyboard.press('Enter');
+    await expect(dRo).toBeHidden();
+    await expect(mode).toHaveText('запись');
+    await toRo.click();
+    await dRo.getByRole('button', { name: 'Сделать «только чтение»', exact: true }).click();
+    await expect(dRo).toBeHidden();
+    await expect(mode).toHaveText('только чтение');
+    await expect(notice).toHaveText(`Участник «${rw.name}» в решении «${MODE_SOLUTION}» теперь может только читать.`);
+    await expect(notice).toBeFocused();
+    const toRw = m.getByRole('button', { name: 'Разрешить запись', exact: true });
+    await expect(toRw).toHaveAccessibleDescription('Сможет править заметки и журналы');
+
+    // участник: со следующего открытия (заметка — первой: она перечитывает пространства) — без
+    // действий записи, метка «только чтение · владелец <имя>»
+    for (const c of CHECKS) {
+      await test.step(`ro ${c.id}`, async () => {
+        await open(mp, c, rw.id, s);
+        for (const w of c.writes(mp)) await expect(w, `${c.id}: действие записи после ro`).toHaveCount(0);
+        for (const r of c.readOnly?.(mp) ?? []) await expect(r, `${c.id}: чтение после ro`).toBeVisible();
+        if (c.id === 'note') return;
+        await expect(roTag(mp)).toHaveText(`только чтение · владелец ${owner.name}`);
+        // подсказка — словами кнопки владельца (решение 207)
+        await expect(roTag(mp)).toHaveAttribute('title', `Только чтение: доступ выдан владельцем решения (${owner.name}). Чтобы писать, попросите владельца разрешить запись.`);
+      });
+    }
+
+    // ro → rw
+    const dRw = op.getByRole('dialog', { name: 'Разрешить запись?', exact: true });
+    await toRw.click();
+    await expect(dRw).toContainText(`Участник «${rw.name}» в решении «${MODE_SOLUTION}» сможет читать и править.`);
+    await expect(dRw.getByRole('button', { name: 'Отмена', exact: true })).toBeFocused();
+    await dRw.getByRole('button', { name: 'Разрешить запись', exact: true }).click();
+    await expect(dRw).toBeHidden();
+    await expect(mode).toHaveText('запись');
+    await expect(notice).toHaveText(`Участник «${rw.name}» в решении «${MODE_SOLUTION}» теперь может читать и править.`);
+    await expect(toRo).toBeVisible();
+
+    for (const c of CHECKS) {
+      await test.step(`rw ${c.id}`, async () => {
+        await open(mp, c, rw.id, s);
+        for (const w of c.writes(mp)) await expect(w.first(), `${c.id}: действие записи после rw`).toBeVisible();
+        await expect(main(mp).getByTestId('read-only')).toHaveCount(0);
+      });
+    }
+    const all = problems.flat();
+    expect(all, all.join('\n')).toEqual([]);
+  } finally {
+    await oc.close();
+    await mc.close();
+  }
+
+  // снимки «Моих решений» владельца: одобренный участник (смена режима, «Отозвать») и ожидающий
+  // запрос («Одобрить с записью», «Одобрить только чтение») — телефон (касание), планшет, компьютер
+  await requestAccess(ro, s.guid, MODE_SOLUTION);
+  const widths: { name: 'phone' | 'tablet' | 'desktop'; touch: boolean }[] = [
+    { name: 'phone', touch: true },
+    { name: 'tablet', touch: false },
+    { name: 'desktop', touch: false },
+  ];
+  for (const w of widths) {
+    const ctx = await browser.newContext({ storageState: owner.state, viewport: VIEWPORTS[w.name], ...(w.touch ? touch : {}) });
+    try {
+      const p = await ctx.newPage();
+      const problems = watch(p);
+      await p.goto(`${base()}#/my/solutions`);
+      await p.locator(`tr[data-solution="${s.guid}"]`).getByRole('button', { name: 'Доступ' }).click();
+      const toRo = p.locator(`tr[data-member="${rw.name}"]`).getByRole('button', { name: 'Сделать «только чтение»', exact: true });
+      await expect(toRo).toBeVisible();
+      await expect(p.locator(`tr[data-member="${ro.name}"]`).getByRole('button', { name: 'Одобрить только чтение', exact: true })).toBeVisible();
+      // кнопки — в одну строку (подпись не переносится внутри кнопки)
+      const box = (await toRo.boundingBox())!;
+      expect(box.height, `мои решения ${w.name}: кнопка в одну строку`).toBeLessThan(50);
+      // на телефоне таблица прокручивается в обёртке — действия участника на виду, как у человека
+      await toRo.scrollIntoViewIfNeeded();
+      expect(await noHorizontalScroll(p), `мои решения ${w.name}: прокрутка вбок`).toBe(true);
+      await p.screenshot({ path: `${screens}my-solutions-${w.name}.png`, fullPage: true });
+      expect(problems, problems.join('\n')).toEqual([]);
+    } finally {
+      await ctx.close();
+    }
+  }
+
+  // устаревшая страница (решение 206): участника отозвали в другой вкладке — смена режима не
+  // возвращает ему доступ (`approve` у отозванного одобрил бы снова), ошибка — в окне
+  const sc = await browser.newContext({ storageState: owner.state });
+  try {
+    const p = await sc.newPage();
+    const problems = watch(p);
+    await p.goto(`${base()}#/my/solutions`);
+    await p.locator(`tr[data-solution="${s.guid}"]`).getByRole('button', { name: 'Доступ' }).click();
+    const m = p.locator(`tr[data-member="${rw.name}"]`);
+    const toRo = m.getByRole('button', { name: 'Сделать «только чтение»', exact: true });
+    await expect(toRo).toBeVisible();
+    const r = await p.request.post(`${base()}api/v1/solutions/${s.guid}/access/${rw.id}/revoke`, { headers: { 'X-CSRF-Token': owner.csrf } });
+    expect(r.ok(), `revoke: HTTP ${r.status()}`).toBe(true);
+    await toRo.click();
+    const d = p.getByRole('dialog', { name: 'Сделать «только чтение»?', exact: true });
+    await d.getByRole('button', { name: 'Сделать «только чтение»', exact: true }).click();
+    await expect(d.getByRole('alert')).toContainText(`Участник «${rw.name}» уже отозван — режим не изменён.`);
+    await expect(m).toContainText('отозван');
+    const acc = (await (await p.request.get(`${base()}api/v1/solutions/${s.guid}/access`)).json()) as { members: { user_id: string; state: string }[] };
+    expect(acc.members.find((x) => x.user_id === rw.id)?.state).toBe('revoked');
+    expect(problems, problems.join('\n')).toEqual([]);
+  } finally {
+    await sc.close();
   }
 });
