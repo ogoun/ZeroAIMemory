@@ -1,6 +1,8 @@
 # Релиз по тегу v*: web -> комплекты (платформа × cpu|gpu: сборка, упаковка, smoke), архивы
 # zam-cuda обеих платформ и zam-models -> проверка состава и размеров -> черновик GitHub Release.
 # Если упала любая задача или любой smoke-тест, publish не запускается и релиз не создаётся.
+# Полный прогон тестов (`test`) — только если CI ещё не прошёл на том же дереве исходников
+# (`ci-gate`): тесты детерминированы, повтор смысла не несёт (решение владельца 2026-11-29).
 #
 # Пробный прогон без публикации — push в ветку release-dry-run или ручной запуск
 # (workflow_dispatch): всё то же с версией 0.0.0-dry, включая extras (zam-cuda, zam-models),
@@ -81,9 +83,46 @@ jobs:
           test "${tag}" = "${ws}"
           echo "version=${tag}" >> "$GITHUB_OUTPUT"
 
+  # Тесты уже прошли в CI на том же дереве исходников — повтор не нужен (решение владельца
+  # 2026-11-29: «повтор тестов не несёт смысла, если они детерминированы»). Совпадение — по SHA
+  # дерева (`HEAD^{tree}`): слияние `--no-ff` ветки выпуска без новых коммитов в main несёт то же
+  # дерево, что проверенная голова ветки. Успешного прогона CI (обе ОС) с этим деревом нет —
+  # `tested=false`, и `test` гоняет полный набор, как раньше.
+  ci-gate:
+    name: ci-gate (тесты этого дерева уже прошли в CI?)
+    runs-on: ubuntu-22.04
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      tested: ${{ steps.find.outputs.tested }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          tree=$(git rev-parse 'HEAD^{tree}')
+          tested=false
+          runs="repos/$REPO/actions/workflows/ci.yml/runs?status=success&event=push&per_page=100"
+          for sha in $(gh api "$runs" --jq '.workflow_runs[].head_sha' | sort -u); do
+            t=$(gh api "repos/$REPO/git/commits/$sha" --jq '.tree.sha' 2>/dev/null || true)
+            if [ "$t" = "$tree" ]; then
+              echo "CI прошёл на $sha с тем же деревом $tree — полный прогон тестов пропускается"
+              tested=true
+              break
+            fi
+          done
+          if [ "$tested" != true ]; then
+            echo "успешного CI с деревом $tree нет — полный прогон тестов"
+          fi
+          echo "tested=$tested" >> "$GITHUB_OUTPUT"
+
   test:
     name: test (${{ matrix.os }})
-    needs: web
+    needs: [web, ci-gate]
+    if: needs.ci-gate.outputs.tested != 'true'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -141,7 +180,12 @@ jobs:
   # Проверка состава и размеров — и на теге, и в пробном прогоне (без публикации).
   dist:
     name: dist (состав, < 2 ГиБ, SHA256SUMS)
-    needs: [package, test]
+    needs: [package, ci-gate, test]
+    # `test` пропущен (`ci-gate`: дерево уже проверено CI) — не помеха; упал или отменён — стоп;
+    # сбой самой `ci-gate` тоже стоп: иначе пропуск `test` прошёл бы без проверки
+    if: >-
+      !cancelled() && needs.package.result == 'success' && needs.ci-gate.result == 'success' &&
+      (needs.test.result == 'success' || needs.test.result == 'skipped')
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
@@ -195,7 +239,10 @@ jobs:
   publish:
     name: publish (draft)
     needs: [dist]
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    # явное условие: неявный success() учитывает и пропущенный `test` выше по цепочке
+    if: >-
+      !cancelled() && needs.dist.result == 'success' &&
+      github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-22.04
     permissions:
       contents: write
