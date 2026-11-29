@@ -33,3 +33,54 @@ pub fn rename_retry(
         }
     }
 }
+
+/// `fsync` каталога: имена новых и переименованных в нём файлов переживают сбой питания (Linux:
+/// `fsync` файла не фиксирует запись каталога о нём). На Windows каталог так не
+/// синхронизируется — NTFS журналирует метаданные сама; функция ничего не делает.
+pub fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    std::fs::File::open(dir)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
+/// `create_dir_all`, после которого запись о каждом **созданном** каталоге синхронизирована в
+/// родителе ([`sync_dir`]): каталог, в который затем переименовывается долговечный файл, тоже
+/// переживает сбой питания. Существующие каталоги не трогаются.
+pub fn create_dir_all_synced(dir: &Path) -> std::io::Result<()> {
+    if dir.is_dir() {
+        return Ok(());
+    }
+    if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+        create_dir_all_synced(parent)?;
+    }
+    match std::fs::create_dir(dir) {
+        Ok(()) => {}
+        // параллельный создатель успел раньше — он и синхронизирует
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && dir.is_dir() => return Ok(()),
+        Err(e) => return Err(e),
+    }
+    match dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+        Some(parent) => sync_dir(parent),
+        None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod durable_tests {
+    use super::*;
+
+    #[test]
+    fn create_dir_all_synced_nested_and_idempotent() {
+        let base = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp/zam-core-fsx-synced");
+        let _ = std::fs::remove_dir_all(&base);
+        let deep = base.join("a").join("b").join("c");
+        create_dir_all_synced(&deep).unwrap();
+        assert!(deep.is_dir());
+        create_dir_all_synced(&deep).unwrap();
+        sync_dir(&deep).unwrap();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}

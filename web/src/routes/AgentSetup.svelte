@@ -97,8 +97,15 @@
     code_map: 'Карта кода: строка в дайджесте, раздел «Код» брифа, фоновая синхронизация',
   };
 
+  /** Пользователь из адреса `#/agent-setup?user=<id>#rules` (ссылка «Настройки» плашки
+   * «Правил много» другого пользователя, аудит 2, B14) — только администратору. */
+  function userFromHash(): string {
+    const q = location.hash.split('?')[1]?.split('#')[0] ?? '';
+    return isAdminSession(me) ? (new URLSearchParams(q).get('user') ?? '') : '';
+  }
+
   /** Выбранный пользователь; пусто — свой. */
-  let picked = $state(handoff?.user ?? '');
+  let picked = $state(handoff?.user ?? userFromHash());
   let userId = $derived(picked || me.user_id);
   /** Токен для команд установки и `zam init` (только что выпущенный). */
   let issued = $state<IssuedToken | null>(handoff?.token ?? null);
@@ -157,8 +164,12 @@
   let rulesDirty = $derived(
     rulesCfg !== null && (warnCount !== rulesCfg.warn_count || warnTokens !== rulesCfg.warn_tokens),
   );
-  /** Переход по ссылке «Настройки» плашки (`#…#rules`) — блок прокручивается один раз. */
+  /** Переход по ссылке «Настройки» плашки (`#…#rules`) — блок прокручивается один раз, когда
+   * он уже на странице. */
   let rulesScrolled = false;
+  /** Поколение загрузки и правок настроек: ответ для прежнего пользователя (администратор
+   * сменил выбор) не попадает в форму нового (аудит 2, B13). */
+  let flagsSeq = 0;
   let copied = $state('');
   let copyHint = $state('');
 
@@ -239,26 +250,54 @@
   }
 
   async function loadFlags() {
+    const my = ++flagsSeq;
+    const uid = userId;
     flagsError = '';
     flags = null;
     ideasOn = null;
+    // пороги прежнего пользователя не остаются в форме, пока читаются новые (B13)
+    rulesCfg = null;
+    rulesError = '';
+    rulesNotice = '';
     try {
-      const s = await getUserSettings(admin ? userId : null);
+      const s = await getUserSettings(admin ? uid : null);
+      if (my !== flagsSeq) return;
       flags = s.hooks;
       ideasOn = s.ideas?.proactive ?? true;
       ideasMode = s.ideas?.mode === 'propose' ? 'propose' : 'review';
       showRules(s.rules ?? null);
     } catch (e) {
+      if (my !== flagsSeq) return;
       flagsError = fail(e);
     }
-    if (!rulesScrolled && location.hash.endsWith('#rules')) {
-      rulesScrolled = true;
-      await tick();
-      const el = document.getElementById('setup-rules');
-      el?.scrollIntoView({ block: 'start' });
-      el?.querySelector<HTMLInputElement>('input')?.focus({ preventScroll: true });
-    }
+    await scrollToRules();
   }
+
+  /** Прокрутка к блоку порогов по `#rules` — когда блок отрисован (иначе — при следующей
+   * загрузке). */
+  async function scrollToRules() {
+    if (rulesScrolled || !location.hash.endsWith('#rules')) return;
+    await tick();
+    const el = document.getElementById('setup-rules');
+    if (!el) return;
+    rulesScrolled = true;
+    el.scrollIntoView({ block: 'start' });
+    el.querySelector<HTMLInputElement>('input')?.focus({ preventScroll: true });
+  }
+
+  // повторный переход по ссылке «Настройки» на открытой странице: пользователь из адреса и
+  // новая прокрутка (компонент маршрута не пересоздаётся)
+  onMount(() => {
+    const onhash = () => {
+      if (!location.hash.startsWith('#/agent-setup')) return;
+      const u = userFromHash();
+      if (u && u !== picked) picked = u;
+      rulesScrolled = false;
+      void scrollToRules();
+    };
+    window.addEventListener('hashchange', onhash);
+    return () => window.removeEventListener('hashchange', onhash);
+  });
 
   function showRules(r: RulesSettings | null) {
     rulesCfg = r;
@@ -270,7 +309,12 @@
 
   async function saveRules(e: SubmitEvent) {
     e.preventDefault();
-    await patchRules({ warn_count: warnCount, warn_tokens: warnTokens }, 'Пороги сохранены');
+    if (!rulesCfg) return;
+    // только изменённые поля: параллельная правка другого поля не затирается (B13)
+    const r: { warn_count?: number; warn_tokens?: number } = {};
+    if (warnCount !== rulesCfg.warn_count) r.warn_count = warnCount;
+    if (warnTokens !== rulesCfg.warn_tokens) r.warn_tokens = warnTokens;
+    await patchRules(r, 'Пороги сохранены');
   }
 
   async function resetRules() {
@@ -280,14 +324,20 @@
     );
   }
 
-  async function patchRules(r: { warn_count: number; warn_tokens: number }, done: string) {
+  async function patchRules(r: { warn_count?: number; warn_tokens?: number }, done: string) {
+    // адресат — пользователь формы на момент нажатия; ответ после смены выбора — не в форму
+    const my = flagsSeq;
+    const uid = userId;
     rulesError = '';
     rulesNotice = '';
     rulesBusy = true;
     try {
-      showRules((await setUserRules(admin ? userId : null, r)).rules ?? null);
+      const s = await setUserRules(admin ? uid : null, r);
+      if (my !== flagsSeq) return;
+      showRules(s.rules ?? null);
       rulesNotice = done;
     } catch (e) {
+      if (my !== flagsSeq) return;
       rulesError = fail(e);
     } finally {
       rulesBusy = false;
@@ -738,7 +788,9 @@
       Правила приходят агенту в начале каждой сессии сверх бюджета дайджеста. Пороги задают, когда дерево
       предупреждает «Правил много». Если модель агента спокойно принимает больший объём (например, локальная
       модель с большим контекстом — 4000 токенов и больше), поднимите их. Дайджест выдаёт до
-      {rulesCfg.deliver_max} правил (не меньше 20 и не меньше порога числа), текст каждого — до 200 токенов.
+      {rulesCfg.deliver_max} правил (не меньше 20 и не меньше порога числа) и до {rulesCfg.deliver_tokens ?? 4000}
+      токенов (не меньше 4000 и не меньше порога токенов), текст каждого — до 200 токенов; лишние правила
+      с конца приоритета агент видит строкой «не показано — правил: N».
     </p>
     {#if rulesError}<p class="error" role="alert">{rulesError}</p>{/if}
     <form class="rules-form" onsubmit={saveRules}>

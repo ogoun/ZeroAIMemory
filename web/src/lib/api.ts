@@ -1895,6 +1895,8 @@ export interface RulesSettings {
   warn_count: number;
   warn_tokens: number;
   deliver_max: number;
+  /** Предел токенов раздела Rules дайджеста: `max(4000, warn_tokens)` (аудит 2, B10). */
+  deliver_tokens?: number;
 }
 
 /** Допустимые пороги Rules (как на сервере): число правил и сумма L1, токенов. */
@@ -2099,8 +2101,10 @@ export const rulesHeavyText = (r: RulesStatus): string =>
   `${r.warn_tokens ?? RULES_WARN_DEFAULT.tokens} токенов: объедините или сократите правила ` +
   'либо поднимите порог.';
 
-/** Адрес порогов Rules на странице «Подключение агента». */
-export const RULES_SETTINGS_HREF = '#/agent-setup#rules';
+/** Адрес порогов Rules на странице «Подключение агента»; `user` — чужой пользователь
+ * (администратор открывает плашку другого пользователя, аудит 2, B14), без него — свой. */
+export const rulesSettingsHref = (user?: string | null): string =>
+  `#/agent-setup${user ? `?user=${encodeURIComponent(user)}` : ''}#rules`;
 
 // ---- оценки и показы записей (§10.5) ----
 

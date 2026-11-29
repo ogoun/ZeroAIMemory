@@ -472,10 +472,20 @@ fn with_margin(n: u64) -> u64 {
 /// fsync каталога: имена новых файлов переживают сбой питания (Linux). На Windows каталог так
 /// не синхронизируется — NTFS журналирует метаданные сама.
 pub(crate) fn sync_dir(dir: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    std::fs::File::open(dir)?.sync_all()?;
-    #[cfg(not(unix))]
-    let _ = dir;
+    zam_core::fsx::sync_dir(dir)
+}
+
+/// [`sync_dir`] каждого вложенного каталога `dir` (ссылки не обходятся); сам `dir` — у
+/// вызывающего.
+fn sync_subdirs(dir: &Path) -> std::io::Result<()> {
+    for e in std::fs::read_dir(dir)? {
+        let e = e?;
+        if e.file_type()?.is_dir() {
+            let p = e.path();
+            sync_subdirs(&p)?;
+            sync_dir(&p)?;
+        }
+    }
     Ok(())
 }
 
@@ -957,6 +967,9 @@ fn finish(
     lock: StageLock,
 ) -> Result<(PathBuf, u64), BackupError> {
     let text = serde_json::to_string_pretty(&staged.manifest).map_err(std::io::Error::other)?;
+    // записи о файлах во вложенных каталогах (`users/`, `blobs/<пользователь>/<aa>/`) — на диск
+    // до описи: опись не переживёт сбой питания без файлов, которые она перечисляет (аудит 2, B04)
+    sync_subdirs(stage)?;
     {
         let mut f = std::fs::File::create(stage.join(MANIFEST_FILE))?;
         f.write_all(text.as_bytes())?;
@@ -986,8 +999,9 @@ fn finish(
     }
 }
 
-/// Оценка места копии: размеры баз (с `-wal`) и блобов, которых нет в предыдущей копии
-/// (для архива — все блобы).
+/// Оценка места копии: размеры баз (с `-wal`) и блобов, которых нет в предыдущей копии или
+/// чей размер там другой (для архива — все блобы). Файл прежней копии с порчей того же размера
+/// при сборке копируется заново — такие случаи редки и покрыты запасом 10 % (аудит 2, B03).
 fn estimate(root: &Path, prev: Option<&Path>, zip: bool) -> std::io::Result<u64> {
     // system.db снимается дважды (первый снимок удаляется после второго)
     let mut n = db_size(&root.join("system.db")).saturating_mul(2);
@@ -1008,8 +1022,15 @@ fn estimate(root: &Path, prev: Option<&Path>, zip: bool) -> std::io::Result<u64>
             let r = rel.join(e.file_name());
             if p.is_dir() {
                 walk(&p, &r, prev, n);
-            } else if prev.is_none_or(|pv| !pv.join("blobs").join(&r).is_file()) {
-                *n += e.metadata().map_or(0, |m| m.len());
+            } else {
+                let len = e.metadata().map_or(0, |m| m.len());
+                let reused = prev.is_some_and(|pv| {
+                    std::fs::metadata(pv.join("blobs").join(&r))
+                        .is_ok_and(|m| m.is_file() && m.len() == len)
+                });
+                if !reused {
+                    *n += len;
+                }
             }
         }
     }
@@ -1093,8 +1114,6 @@ fn stage_copy(
     // 3. второй снимок system.db — в копию: в нём всё, на что ссылаются снимки баз
     let sys_copy = stage.join("system.db");
     snapshot(&root.join("system.db"), &sys_copy, own_lock).map_err(e)?;
-    // базы сняты — признак больше не нужен (блобы неизменяемы)
-    drop(flag);
     // пользователь, созданный между снимками system.db, в копии system.db есть, а его данных
     // (базы, блобов) в копии нет; база без записи в копии system.db — не входит совсем
     let in_sys: BTreeSet<String> =
@@ -1217,6 +1236,9 @@ fn stage_copy(
             });
         }
     }
+    // признак — до конца чтения блобов, а не до последнего снимка: сборщик мусора сервера видит
+    // его и не удалит файл, на который ссылается снимок, пока тот копируется (аудит 2, B19)
+    drop(flag);
     let manifest = Manifest {
         format: MANIFEST_FORMAT,
         server_version: env!("CARGO_PKG_VERSION").to_string(),

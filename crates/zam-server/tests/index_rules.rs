@@ -209,7 +209,7 @@ async fn index_status_rules_heavy_shape() {
 
 /// Пороги Rules пользователя (`rules.warn_count`, `rules.warn_tokens`, признак
 /// `rules_thresholds`, аудит 0.0.21-m8): `PATCH /admin/users/{id}/settings` и `GET` настроек —
-/// `rules {warn_count, warn_tokens, deliver_max}`; `rules_heavy` статуса — по порогам
+/// `rules {warn_count, warn_tokens, deliver_max, deliver_tokens}`; `rules_heavy` статуса — по порогам
 /// пользователя, пороги — в ответе; неверные значения — 400 и 422; значение умолчания не
 /// хранится.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -248,7 +248,9 @@ async fn rules_thresholds_per_user() {
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(
         r.json()["rules"],
-        json!({"warn_count": 30, "warn_tokens": 4000, "deliver_max": 30})
+        json!({
+            "warn_count": 30, "warn_tokens": 4000, "deliver_max": 30, "deliver_tokens": 4000,
+        })
     );
     let j = only().await;
     assert_eq!(j["rules"]["warning"], Value::Null, "{j}");

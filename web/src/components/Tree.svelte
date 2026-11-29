@@ -24,7 +24,7 @@
     moveNode,
     restoreNode,
     rulesHeavyText,
-    RULES_SETTINGS_HREF,
+    rulesSettingsHref,
     onRulesSettingsChanged,
     rulesStatus,
     spaceMatches,
@@ -642,7 +642,7 @@
       {@const js = journalsOf(s.kind)}
       {#if s.kind === 'rules' && rules[uid]?.warning === 'rules_heavy'}
         <div class="tree-note heavy" role="note" style:--depth={depth + 1}>
-          {rulesHeavyText(rules[uid]!)} <a href={RULES_SETTINGS_HREF}>Настройки</a>
+          {rulesHeavyText(rules[uid]!)} <a href={rulesSettingsHref(uid === ownId ? null : uid)}>Настройки</a>
         </div>
       {/if}
       {#if js.length}

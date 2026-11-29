@@ -2553,6 +2553,79 @@ async fn rules_follow_user_count_threshold() {
     assert!(!text.contains("не показано — правил"), "{text}");
 }
 
+/// Порог числа правил не раздувает контекст без порога токенов (аудит 2, B10): раздел Rules
+/// дайджеста — не больше `max(4000, rules.warn_tokens)` токенов, лишние правила с конца
+/// приоритета — строкой «не показано — правил: N»; порог токенов выше — показаны все.
+#[tokio::test]
+async fn rules_tokens_cap_follows_user_threshold() {
+    let a = api("recall-rules-tok", roomy).await;
+    allow_rules(&a).await;
+    let long = "Длинное пояснение правила с подробностями и примерами. ".repeat(40);
+    for i in 0..30 {
+        a.note(
+            "rules",
+            &format!("правило-{i:02}"),
+            &format!(
+                "# Правило {i}
+
+{long}
+"
+            ),
+        )
+        .await;
+    }
+    let path = format!("/api/v1/admin/users/{}/settings", a.st.admin_id);
+    let r = a
+        .adm(
+            Method::PATCH,
+            &path,
+            Some(json!({"rules": {"warn_count": 30}})),
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(r.json()["rules"]["deliver_tokens"], 4000);
+    let j = ok(
+        &a,
+        &a.token,
+        Some("rk-1"),
+        json!({"event": "session_start"}),
+    )
+    .await;
+    let text = j["text"].as_str().unwrap();
+    let rules = section(text, "### Правила");
+    let hidden = rules
+        .last()
+        .and_then(|l| l.strip_prefix("ZeroAIMemory: не показано — правил: "))
+        .and_then(|l| l.split(' ').next())
+        .and_then(|n| n.parse::<usize>().ok())
+        .unwrap_or(0);
+    assert!(hidden > 0, "часть правил сверх 4000 токенов скрыта: {text}");
+    let shown = ids(&j).len();
+    assert!(
+        shown + hidden >= 30 && shown < 30,
+        "{shown} + {hidden}: {text}"
+    );
+    let r = a
+        .adm(
+            Method::PATCH,
+            &path,
+            Some(json!({"rules": {"warn_tokens": 8000}})),
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let j = ok(
+        &a,
+        &a.token,
+        Some("rk-2"),
+        json!({"event": "session_start"}),
+    )
+    .await;
+    let text = j["text"].as_str().unwrap();
+    assert!(!text.contains("не показано — правил"), "{text}");
+}
+
 /// Задача 8c (ревью, п. 10): строка правила — `<путь> n:<id>` без метки; абзац — одной строкой;
 /// `# заголовок`, повторяющий путь, опущен, не повтор — остаётся; правило из одного заголовка-
 /// повтора — с заголовком. В пакете субагенту L0 правила — та же строка без метки (п. 13).

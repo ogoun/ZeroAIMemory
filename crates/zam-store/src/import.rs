@@ -2819,16 +2819,17 @@ pub async fn apply_plan(
         return Ok(report);
     }
     let size = if opts.batch == 0 { BATCH } else { opts.batch };
-    let mut rest = items;
+    // пачки — проходом итератора: `split_off` на каждой пачке переносил весь остаток списка
+    // (квадратично от числа объектов, аудит 2, B07)
+    let mut rest = items.into_iter().peekable();
     let mut batches = 0usize;
-    while !rest.is_empty() {
+    while rest.peek().is_some() {
         if opts.stop.as_ref().is_some_and(|s| s.load(Ordering::SeqCst))
             || opts.stop_after.is_some_and(|n| batches >= n)
         {
             return Err(ImportError::Stopped);
         }
-        let tail = rest.split_off(rest.len().min(size));
-        let batch = std::mem::replace(&mut rest, tail);
+        let batch: Vec<_> = rest.by_ref().take(size).collect();
         let n = batch.len() as u64;
         let sh = shared.clone();
         let r = db
