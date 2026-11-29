@@ -40,6 +40,7 @@
   import { AUTHOR_TEXT, JOURNAL_TITLE, fmtTime } from '../lib/journals';
   import { guardLeave } from '../lib/leaveEdit';
   import { go, href } from '../lib/router';
+  import { canWrite } from '../lib/spaceAccess.svelte';
   import JournalSplit from './JournalSplit.svelte';
 
   interface Props {
@@ -50,6 +51,8 @@
   }
 
   let { user, space, entry, onexpired }: Props = $props();
+  // права (M7.7 §13.6): участнику `ro` общего решения действия записи не показываются
+  let writable = $derived(canWrite(user, space));
 
   const collator = new Intl.Collator('ru', { sensitivity: 'base' });
 
@@ -501,9 +504,9 @@
   <div class="row bar">
     {#if !trash}
       <input type="search" bind:value={search} placeholder="Поиск по имени, псевдониму, определению" aria-label="Поиск по словарю" />
-      <button type="button" class="primary" onclick={startCreate}>Новый термин</button>
+      {#if writable}<button type="button" class="primary" onclick={startCreate}>Новый термин</button>{/if}
     {/if}
-    <button type="button" class="toggle" aria-pressed={trash} onclick={toggleTrash}>Корзина</button>
+    {#if writable || trash}<button type="button" class="toggle" aria-pressed={trash} onclick={toggleTrash}>Корзина</button>{/if}
   </div>
   {#if trash}
     <TrashPanel {user} {space} kind="term" {onexpired} />
@@ -570,13 +573,15 @@
         </form>
       {:else}
         <!-- ряд действий — сразу под шапкой, до определения и псевдонимов (правило Г) -->
-        <div class="row actions" role="group" aria-label="Действия с термином">
-          {#if c.status === 'active'}
-            <button type="button" onclick={startEdit} disabled={busy}>Править</button>
-            <button type="button" class="danger" onclick={startRetract} disabled={busy}>Отозвать</button>
-          {/if}
-          <button type="button" class="danger" onclick={() => askDelete(c)} disabled={busy}>Удалить</button>
-        </div>
+        {#if writable}
+          <div class="row actions" role="group" aria-label="Действия с термином">
+            {#if c.status === 'active'}
+              <button type="button" onclick={startEdit} disabled={busy}>Править</button>
+              <button type="button" class="danger" onclick={startRetract} disabled={busy}>Отозвать</button>
+            {/if}
+            <button type="button" class="danger" onclick={() => askDelete(c)} disabled={busy}>Удалить</button>
+          </div>
+        {/if}
         <div class="card-notice"><Notice text={notice} /></div>
         {#if actionError}<p class="error" role="alert">{actionError}</p>{/if}
 

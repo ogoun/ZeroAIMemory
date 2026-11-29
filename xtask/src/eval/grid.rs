@@ -19,6 +19,10 @@
 //! поправкой Бонферрони на число сравнений с базой) и долей запросов с nDCG@10 < 1. Запросы
 //! части с `area_kind` (набор областей, M6 §11) отчитываются частями `<часть>_<вид>`
 //! (`area_same`, `area_other`, `area_none`).
+//!
+//! M7.7 §13.7: `terms = "<файл>"` — словарь решения набора (`[[term]]` в формате
+//! `eval/glossary.toml`, без `[[query]]`): термины создаются после корпуса и insight на общем
+//! индексе всех конфигураций, выдача и `expect`/`also` частей — `term:<key>`.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -54,6 +58,8 @@ struct GridFile {
     /// Дополнительные наборы запросов (части отчёта) поверх основного (`main`).
     #[serde(default)]
     part: Vec<PartFile>,
+    /// Термины словаря решения набора (M7.7 §13.7): файл `[[term]]` от корня репозитория.
+    terms: Option<String>,
     #[serde(default)]
     config: Vec<GridConfig>,
 }
@@ -224,6 +230,21 @@ fn parse_mode(s: Option<&str>) -> Result<Mode> {
         Some("hybrid+rerank") => Mode::HybridRerank,
         Some(x) => bail!("mode = \"{x}\": hybrid | hybrid+rerank"),
     })
+}
+
+/// Термины сетки (`terms`, M7.7 §13.7): только `[[term]]` формата `eval/glossary.toml`.
+fn load_terms(path: &Path) -> Result<Vec<crate::eval::glossary::Term>> {
+    let (set, _) = crate::eval::glossary::load_glossary(path)?;
+    if !set.query.is_empty() {
+        bail!(
+            "{}: в файле терминов сетки — только [[term]] (запросы — частью [[part]])",
+            path.display()
+        );
+    }
+    if set.term.is_empty() {
+        bail!("{}: нет [[term]]", path.display());
+    }
+    Ok(set.term)
 }
 
 /// Части набора: основной (`main`) и `[[part]]` сетки; id запросов уникальны во всех частях.
@@ -404,6 +425,11 @@ pub fn run(a: &EvalArgs, p: &Paths, corpus: &Corpus, queries: &[Query], file: &P
     }
     let device = parse_device(g.device.as_deref(), a.device)?;
     let mode = parse_mode(g.mode.as_deref())?;
+    let with_terms = match &g.terms {
+        Some(f) => Some(corpus.with_terms(load_terms(&p.repo.join(f))?)),
+        None => None,
+    };
+    let corpus = with_terms.as_ref().unwrap_or(corpus);
     let (all_queries, part_of) = load_parts(p, corpus, queries, &g.part)?;
     let queries = &all_queries[..];
     let mut aa: Option<AaGate> = None;
@@ -1113,6 +1139,71 @@ mod tests {
             (0, 1)
         );
         assert!((g.ndcg_max_abs["area_same"] - 0.25).abs() < 1e-12);
+    }
+
+    /// M7.7 §13.7: сетка `grid-m77-terms-first.toml` разбирается, её словарь (`terms`) проходит
+    /// проверку корпуса, запросы части `terms` ссылаются на термины (`term:<key>`), а без словаря
+    /// ссылка не находится; в файле терминов запросов быть не должно.
+    #[test]
+    fn terms_grid_is_valid() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let text = std::fs::read_to_string(repo.join("eval/grid-m77-terms-first.toml")).unwrap();
+        let g: GridFile = toml::from_str(&text).unwrap();
+        let mut corpus = Corpus::load(&repo.join("eval/corpus")).unwrap();
+        corpus.insights =
+            super::super::corpus::load_insights(&repo.join("eval/insights.toml")).unwrap();
+        let plain_fp = corpus.fingerprint();
+        let terms = load_terms(&repo.join(g.terms.as_deref().unwrap())).unwrap();
+        assert_eq!(terms.len(), 40);
+        let with = corpus.with_terms(terms);
+        assert_ne!(with.fingerprint(), plain_fp, "термины — в отпечатке");
+        let qs = super::super::corpus::load_queries(&repo.join(&g.part[0].queries)).unwrap();
+        assert!((5..=8).contains(&qs.len()), "{}", qs.len());
+        assert!(
+            qs.iter()
+                .all(|q| q.expect.iter().all(|e| e.starts_with("term:")))
+        );
+        super::super::corpus::validate(&with, &qs, false).unwrap();
+        let e = super::super::corpus::validate(&corpus, &qs, false)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("term:summary"), "{e}");
+        assert_eq!(g.config[0].set["search.terms_first"], "false");
+        // файл терминов с запросами — ошибка
+        let d = repo.join("target/test-tmp/xtask/grid-terms");
+        std::fs::create_dir_all(&d).unwrap();
+        let f = d.join("t.toml");
+        std::fs::write(
+            &f,
+            "[[term]]\nkey = \"a\"\ntitle = \"A\"\ndefinition = \"d\"\naliases = []\n\n\
+             [[query]]\nid = \"q\"\ntext = \"a\"\nlang = \"ru\"\nterm = \"a\"\nexpect = []\n",
+        )
+        .unwrap();
+        assert!(
+            load_terms(&f)
+                .unwrap_err()
+                .to_string()
+                .contains("только [[term]]")
+        );
+        // повтор имени между терминами — ошибка проверки
+        let dup = corpus.with_terms(vec![
+            crate::eval::glossary::Term {
+                key: "a".into(),
+                title: "Имя".into(),
+                definition: "d".into(),
+                aliases: vec![],
+            },
+            crate::eval::glossary::Term {
+                key: "b".into(),
+                title: "Другое".into(),
+                definition: "d".into(),
+                aliases: vec!["имя".into()],
+            },
+        ]);
+        let e = super::super::corpus::validate(&dup, &[], false)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("уже у термина a"), "{e}");
     }
 
     #[test]

@@ -13,12 +13,35 @@ import { call, getEntry, getNode, listSpaces, spaceRef, type Space, type UserSet
 import type { CheckRun, CheckStatus } from './checkVerdict';
 import { JOURNAL_OF_KIND } from './journals';
 import type { Route } from './router';
+import { spaceRights } from './spaceAccess.svelte';
+import { spaceLabelMap } from './spaceNames';
 import type { TidyFields } from './tidyCard';
+import type { JsonFault } from './worksOutcome';
 import type { WorkKind, WorksMode } from './worksText';
 
 // ---- ссылка на запись или заметку (`i:<id>`, `n:<id>`) → адрес карточки ----
 
 const spacesOf = new Map<string, Promise<Space[]>>();
+
+/** Пространства пользователя (`GET /spaces`) — один запрос на пользователя и страницу; сбой —
+ * следующий вызов спросит снова. Ответ — и в реестр прав (`spaceRights`, M7.7 §13.6): по нему
+ * «Предложения» показывают действия записи только при праве записи. */
+function userSpaces(user: string): Promise<Space[]> {
+  let list = spacesOf.get(user);
+  if (!list) {
+    list = listSpaces(user).then((r) => {
+      spaceRights.remember(user, r);
+      return r.spaces;
+    });
+    spacesOf.set(user, list);
+    list.catch(() => spacesOf.delete(user));
+  }
+  return list;
+}
+
+/** Справочник «id пространства → имя для человека» пользователя (M7.7, решение 184): имя
+ * решения, «Knowledge», «Rules» — общий для «Внутренних работ», «Предложений», «Проверки памяти». */
+export const spaceLabels = async (user: string): Promise<Map<string, string>> => spaceLabelMap(await userSpaces(user));
 
 /**
  * Адрес записи журнала или заметки по ссылке `<буква>:<id>` (цель пробы, основание кандидата):
@@ -29,13 +52,7 @@ export async function refRoute(user: string, ref: string): Promise<Route | null>
   const m = /^([a-z]):([0-9A-Za-z]{1,64})$/.exec(ref.trim());
   if (!m) return null;
   const [, letter, id] = m;
-  let list = spacesOf.get(user);
-  if (!list) {
-    list = listSpaces(user).then((r) => r.spaces);
-    spacesOf.set(user, list);
-    list.catch(() => spacesOf.delete(user));
-  }
-  const spaces = await list;
+  const spaces = await userSpaces(user);
   const sp = (sid: string) => spaces.find((s) => s.id === sid);
   if (letter === 'n') {
     const n = (await getNode(user, id)).node;
@@ -166,6 +183,10 @@ export interface WorkItem {
   rev: number;
   kind: string;
   title: string;
+  /** Пространство записи элемента и его имя (M7.7; у кандидата в Rules запись — в решении или
+   * Knowledge, а работа — в Rules); не найдено — `null`. */
+  space?: string | null;
+  space_name?: string | null;
 }
 
 /** Работа очереди (`j:<id>`). */
@@ -173,6 +194,9 @@ export interface Work {
   id: string;
   kind: string;
   space: string;
+  /** Имя и вид пространства работы (M7.7, признак `works_result_reasons`). */
+  space_name?: string | null;
+  space_kind?: string | null;
   mode: 'agent' | 'model';
   origin: 'nightly' | 'manual';
   night: string | null;
@@ -218,8 +242,29 @@ export interface WorksRun {
   mode: 'agent' | 'model';
   run: string | null;
   queued: string[];
+  /** Агент (M7.7, признак `works_result_reasons`): поставлено работ и при нуле — причина. */
+  packages?: number;
+  empty_reason?: string | null;
+  empty_text?: string | null;
 }
 export const runWorks = (kind: WorkKind, user?: string | null) => call<WorksRun>('POST', 'works/run', { kind }, user ?? undefined);
+
+/** Состояние ручного запуска модели (`GET /works/runs/{run}`, M7.7): идёт или закончен, взятые
+ * работы и при нуле — причина одной строкой; `failed` — сбой сервера. Запуска нет (сервер
+ * перезапущен, прошли сутки) — 404. */
+export interface WorksRunState {
+  run: string;
+  kind: string;
+  state: 'running' | 'done' | 'failed';
+  started_at: string;
+  finished_at: string | null;
+  packages: number;
+  works: string[];
+  empty_reason: string | null;
+  empty_text: string | null;
+}
+export const worksRunState = (run: string, user?: string | null) =>
+  call<WorksRunState>('GET', `works/runs/${encodeURIComponent(run)}`, undefined, user ?? undefined);
 
 /** Строка журнала отправок — метаданные, без текста пакета и ответа. */
 export interface WorkCall {
@@ -239,8 +284,10 @@ export interface WorkCall {
   external: boolean;
   items: number | null;
   run: string | null;
+  /** Ответ не разобран как JSON (работа `bad_json`, M7.7): причина этой попытки без текста ответа. */
+  json_error?: JsonFault | null;
 }
-export const workCalls = (days: number, user?: string | null) =>
+export const workCalls =(days: number, user?: string | null) =>
   call<{ days: number; calls: WorkCall[] }>('GET', `works/calls?days=${days}${userQ(user, '&')}`);
 
 // ---- сводка администратора (M7.4 §7.6 п. 2, признак `admin_works`) ----
@@ -371,6 +418,26 @@ export interface ProposalSource {
   title?: string;
   /** `false` — запись удалена или недоступна (как несуществующая). */
   live: boolean;
+  /** Пространство источника (M7.7, признак `proposals_workbench`): id, имя и вид. */
+  space?: string;
+  space_name?: string | null;
+  space_kind?: string | null;
+  /** У записи журнала: вид insight, надёжность, время записи. */
+  insight_kind?: string | null;
+  certainty?: string | null;
+  created_at?: string;
+}
+
+/** Правило Rules, с которым пересекается кандидат (`overlap`, M7.7): заметка, путь, ревизия,
+ * первые строки, причина (`title` — тот же заголовок, `vector` — по смыслу, `words` — общие
+ * слова) и оценка. */
+export interface RuleOverlap {
+  node: string;
+  path: string;
+  rev: number;
+  head: string;
+  reason: 'title' | 'vector' | 'words' | string;
+  score: number | null;
 }
 
 export interface Proposal {
@@ -399,11 +466,58 @@ export interface Proposal {
   result_ref: string | null;
 }
 
+/** Сохранённое объяснение предложения (`payload.explanation`, M7.7 §13.4). */
+export interface Explanation {
+  about: string;
+  why: string;
+  actions: { button: string; effect: string }[];
+  advice: string;
+  confidence: string;
+  check: string[];
+  words?: number;
+  author_kind: 'agent' | 'model';
+  /** `model:<имя>` или сессия агента. */
+  author: string;
+  model: string | null;
+  at: string;
+  work: string;
+}
+
+/** Работа объяснения (последняя у предложения). */
+export interface ExplainWork {
+  id: string;
+  state: 'queued' | 'running' | 'done' | 'failed' | 'expired' | 'cancelled';
+  mode: 'agent' | 'model';
+  error_class: string | null;
+  error: string | null;
+  json_errors: { attempt: number; kind: string; line: number | null; column: number | null; detail: string | null }[] | null;
+  skip_reason: string | null;
+  created_at: string;
+  finished_at: string | null;
+}
+
+/** «Объяснить» в карточке (`explain`, признак `proposals_explain`): кто объясняет (режим вида
+ * `explain` и причина `off`), модель и срок обращения, расход за сутки, сохранённое объяснение,
+ * последняя работа. */
+export interface ExplainState {
+  mode: 'off' | 'agent' | 'model';
+  reason: string | null;
+  model: string | null;
+  timeout_s: number;
+  daily: { used: number; limit: number };
+  explanation: Explanation | null;
+  work: ExplainWork | null;
+}
+
 /** Карточка: ещё сумма Rules в дайджесте сейчас и с кандидатом (у `rule`), источники с
  * заголовками. */
 export interface ProposalCard extends Proposal {
   rules_tokens?: { now: number; after: number };
   sources: ProposalSource[];
+  /** Кандидат в Rules: правила, с которыми он пересекается (M7.7). */
+  overlap?: RuleOverlap[];
+  /** «Объяснить» (M7.7 §13.4); у сервера без признака `proposals_explain` — нет. */
+  explain?: ExplainState;
 }
 
 /** Предложение уборки (M7.5 §8.7, `type: tidy`): тип кандидата, сигналы, записи (L1 и ревизия на
@@ -423,14 +537,28 @@ export const getProposal = (id: string) => call<ProposalCard & Partial<TidyField
 /** «Применить» предложение уборки — только сессия WebUI (§8.7 п. 3): `text` — правка человеком
  * текста `merge` или `append`; ревизия записи не та — 409 `code: stale`, решено раньше — 409
  * `code: not_open`. `result` — новая запись `merge`, цель операции или созданный термин. */
-export const applyTidy = (id: string, body: { text?: string }) =>
-  call<{ proposal: Proposal & Partial<TidyFields>; result: string; warnings?: string[] }>(
+export const applyTidy = (id: string, body: { text?: string; verify_refs?: boolean }) =>
+  call<{ proposal: Proposal & Partial<TidyFields>; result: string; warnings?: string[]; verified?: number }>(
     'POST',
     `proposals/${encodeURIComponent(id)}/accept`,
     body,
   );
-/** «Принять»: путь и текст можно поправить; заметку Rules создаёт тот же код, что у WebUI. */
-export const acceptProposal = (id: string, edit: { path?: string; content?: string }) =>
+/** «Принять»: путь и текст можно поправить; заметку Rules создаёт тот же код, что у WebUI.
+ * `append_to` (M7.7) — дописать текст к заметке Rules `n:<id>` вместо новой заметки. */
+export const acceptProposal = (id: string, edit: { path?: string; content?: string; append_to?: string }) =>
   call<{ proposal: Proposal; note: { id: string; path: string } }>('POST', `proposals/${encodeURIComponent(id)}/accept`, edit);
-export const declineProposal = (id: string, note?: string) =>
-  call<Proposal>('POST', `proposals/${encodeURIComponent(id)}/decline`, note ? { note } : {});
+/** «Объяснить» (M7.7 §13.4): `buttons` — подписи и последствия кнопок карточки, `again` —
+ * «Объяснить заново». Модель — ответ после обращения (срок — `timeout_s`), агент — 202 с работой
+ * в очереди; сохранённое — без обращения (`cached`). */
+export const explainProposal = (id: string, body: { buttons: { label: string; consequence: string }[]; again?: boolean }) =>
+  call<{ explain: ExplainState; cached: boolean }>('POST', `proposals/${encodeURIComponent(id)}/explain`, body);
+/** «Отмена» объяснения: обращение модели бросается, работа агента снимается. */
+export const cancelExplain = (id: string) =>
+  call<{ explain: ExplainState; cached: boolean }>('POST', `proposals/${encodeURIComponent(id)}/explain/cancel`);
+/** «Отклонить»; `verifyRefs` (M7.7) — «Запись верна» у «возможно устарело»: ссылки записи на
+ * файлы подтверждаются (`verified` — сколько). */
+export const declineProposal = (id: string, note?: string, verifyRefs?: boolean) =>
+  call<Proposal & { verified?: number }>('POST', `proposals/${encodeURIComponent(id)}/decline`, {
+    ...(note ? { note } : {}),
+    ...(verifyRefs ? { verify_refs: true } : {}),
+  });

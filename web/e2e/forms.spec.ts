@@ -103,6 +103,8 @@ async function seedForms(): Promise<void> {
   await patch(done, { status: 'done' });
   const insight = await decision(guid, 'Решение форм E2E: окна');
   const sup = await decision(guid, 'Решение форм E2E: замена');
+  // явная связь записи окон — для «Удалить связь» во вкладке «Связи» (M7.7)
+  await api('POST', 'edges', { src: `e:${insight.id}`, type: 'relates_to', dst: `e:${sup.id}` });
   const ideaNew = await entryOf(guid, { kind: 'idea', title: 'Идея форм: новая', body: 'Замысел для окон решений.', data: { origin: 'human' } });
   const declined = await entryOf(guid, { kind: 'idea', title: 'Идея форм: отклонённая', body: 'Замысел.', data: { origin: 'human' } });
   await api('POST', `entries/${declined.id}/review`, { outcome: 'decline', summary: reviewSummary('то, что уже отклоняли') });

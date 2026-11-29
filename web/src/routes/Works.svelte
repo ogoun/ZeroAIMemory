@@ -32,10 +32,12 @@
   import FormDialog from '../components/FormDialog.svelte';
   import Notice from '../components/Notice.svelte';
   import WorksAdmin from '../components/WorksAdmin.svelte';
+  import WorkDetails from '../components/WorkDetails.svelte';
   import WorksLimitDialog from '../components/WorksLimitDialog.svelte';
   import { ApiError, errorText, isAdminSession, listVault, type Me, type User, type VaultItem } from '../lib/api';
   import { attention } from '../lib/attention.svelte';
   import { isDirty } from '../lib/formDraft';
+  import { spaceLabel } from '../lib/spaceNames';
   import { localTime } from '../lib/time';
   import { viewport } from '../lib/viewport.svelte';
   import {
@@ -45,9 +47,11 @@
     runWorks,
     testModel,
     workCalls,
+    worksRunState,
     worksSettings,
     worksUsage,
     type ModelConn,
+    type Work,
     type WorkCall,
     type WorksList,
     type WorksLimits,
@@ -65,6 +69,7 @@
     PAUSE_TITLE,
     PROTOCOLS,
     PROTOCOL_TITLE,
+    RUN_KINDS,
     STATE_TEXT,
     WORKS_MODES,
     WORK_KINDS,
@@ -99,6 +104,7 @@
     type WorkKind,
     type WorksMode,
   } from '../lib/worksText';
+  import { badJsonHint, jsonFaultText, runOutcomeText } from '../lib/worksOutcome';
 
   let {
     me,
@@ -208,15 +214,19 @@
    * ставит учтённый запуск сервера после ответа 202). */
   const AFTER_RUN_MS = 60_000;
   let pollUntil = 0;
+  /** Ручной запуск модели, итог которого ещё не показан (M7.7). */
+  let pendingRun: { run: string; kind: WorkKind } | null = null;
   const working = () =>
-    Date.now() < pollUntil || !!list?.works.some((w) => w.state === 'running' || (w.state === 'queued' && w.mode === 'model'));
+    !!pendingRun ||
+    Date.now() < pollUntil ||
+    !!list?.works.some((w) => w.state === 'running' || (w.state === 'queued' && w.mode === 'model'));
   function plan() {
     clearTimeout(timer);
     timer = undefined;
     if (alive && working() && !document.hidden) {
       timer = setTimeout(async () => {
         try {
-          await Promise.all([loadQueue(), loadCalls()]);
+          await Promise.all([loadQueue(), loadCalls(), checkRun()]);
         } catch (e) {
           if (expired(e)) return;
         }
@@ -536,18 +546,44 @@
       throw new Error(errorText(e));
     }
     runKind = null;
-    if (r.mode === 'model') pollUntil = Date.now() + AFTER_RUN_MS;
-    runNotice =
-      r.mode === 'model'
-        ? `${KIND_TITLE[k]}: запуск ${r.run} идёт — итог появится в очереди и журнале отправок.`
-        : r.queued.length
-          ? `${KIND_TITLE[k]}: в очереди агента — ${r.queued.join(', ')}. Агент возьмёт работу memory_recall event=work.`
-          : `${KIND_TITLE[k]}: работы нет — кандидатов не нашлось.`;
+    if (r.mode === 'model') {
+      pollUntil = Date.now() + AFTER_RUN_MS;
+      // итог — у кнопки, когда запуск кончится (опрос состояния запуска вместе с очередью, M7.7)
+      if (r.run) pendingRun = { run: r.run, kind: k };
+    }
+    runNotice = runOutcomeText(KIND_TITLE[k], r.mode === 'model' ? { mode: 'model', state: 'running' } : { ...r, mode: 'agent' });
     await Promise.all([loadQueue(), loadCalls()]);
     plan();
   }
 
+  /** Состояние запуска модели: кончился — итог у кнопки вместо «идёт»; запуска нет (404: сервер
+   * перезапускался) — «итог неизвестен». */
+  async function checkRun() {
+    const p = pendingRun;
+    if (!p) return;
+    try {
+      const s = await worksRunState(p.run, target);
+      if (s.state === 'running') return;
+      pendingRun = null;
+      runNotice = runOutcomeText(KIND_TITLE[p.kind], { mode: 'model', ...s });
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 404) {
+        pendingRun = null;
+        runNotice = runOutcomeText(KIND_TITLE[p.kind], { mode: 'model', state: null });
+        return;
+      }
+      throw e;
+    }
+  }
+
   // ---- производное ----
+
+  /** Пространство работы по-человечески (решение 184): имя решения, «Knowledge», «Rules». */
+  const workSpace = (w: Work) => spaceLabel({ kind: w.space_kind, name: w.space_name });
+
+  /** Подсказка к `bad_json` на карточке работы: рецепт «Ответ — JSON-объект», если его нет. */
+  const hintOf = (w: Work) =>
+    w.error_class === 'bad_json' ? badJsonHint(protocolOf(settings?.model?.protocol), settings?.model?.body_extra) : '';
 
   // ---- «Отключить модель» (окно-подтверждение, необратимо: подключение придётся вводить заново) ----
 
@@ -753,7 +789,7 @@
       {#if lastNight.length}
         <ul class="small night-list">
           {#each lastNight as w (w.id)}
-            <li>{kindTitle(w.kind)}: {STATE_TEXT[w.state] ?? w.state}{workResultText(w.result) ? ` · ${workResultText(w.result)}` : ''}{w.error_class ? ` · ${outcomeText(w.error_class, null)}` : ''}</li>
+            <li>{kindTitle(w.kind)}{workSpace(w) ? ` · ${workSpace(w)}` : ''}: {STATE_TEXT[w.state] ?? w.state}{workResultText(w.result) ? ` · ${workResultText(w.result)}` : ''}{w.error_class ? ` · ${outcomeText(w.error_class, null)}` : ''}</li>
           {/each}
         </ul>
       {:else}
@@ -788,13 +824,13 @@
   <section class="panel block" aria-labelledby="works-queue-h">
     <h2 id="works-queue-h">Очередь работ</h2>
     <div class="row actions">
-      {#each WORK_KINDS as k (k)}
+      {#each RUN_KINDS as k (k)}
         <button type="button" disabled={modeOf(k) === 'off'} onclick={() => (runKind = k)} aria-label="Запустить сейчас: {KIND_TITLE[k]}">
           Запустить сейчас: {KIND_SHORT[k]}
         </button>
       {/each}
     </div>
-    {#each WORK_KINDS as k (k)}
+    {#each RUN_KINDS as k (k)}
       {#if modeOf(k) === 'off'}
         <p class="muted small">{KIND_TITLE[k]}: режим «выкл»{effective[k]?.reason ? ` — ${reasonText(effective[k]!.reason)}` : ''}; запуск — после выбора агента или модели.</p>
       {/if}
@@ -806,10 +842,12 @@
           {#each list.works as w (w.id)}
             <li class="card" data-work={w.id}>
               <div class="card-head"><b>{kindTitle(w.kind)}</b> <span>{STATE_TEXT[w.state] ?? w.state}</span></div>
+              {#if workSpace(w)}<div class="small work-space" data-testid="work-space">{workSpace(w)}</div>{/if}
               <div class="small">{localTime(w.created_at)} · {MODE_TITLE[w.mode]} · {ORIGIN_TEXT[w.origin] ?? w.origin}</div>
               {#if workResultText(w.result) || w.error_class}
                 <div class="small">{workResultText(w.result)}{w.error_class ? ` ${outcomeText(w.error_class, null)}` : ''}</div>
               {/if}
+              <WorkDetails work={w} hint={hintOf(w)} />
               <div class="small muted"><code>{w.id}</code> · записей {w.items.length}</div>
             </li>
           {/each}
@@ -822,11 +860,18 @@
               {#each list.works as w (w.id)}
                 <tr data-work={w.id}>
                   <td class="nowrap">{localTime(w.created_at)}<div class="muted small"><code>{w.id}</code></div></td>
-                  <td>{kindTitle(w.kind)}<div class="muted small">записей {w.items.length}</div></td>
+                  <td>
+                    {kindTitle(w.kind)}
+                    {#if workSpace(w)}<div class="work-space" data-testid="work-space">{workSpace(w)}</div>{/if}
+                    <div class="muted small">записей {w.items.length}</div>
+                  </td>
                   <td>{MODE_TITLE[w.mode]}</td>
                   <td>{ORIGIN_TEXT[w.origin] ?? w.origin}{w.night ? ` ${w.night}` : ''}</td>
                   <td>{STATE_TEXT[w.state] ?? w.state}</td>
-                  <td class="result">{workResultText(w.result)}{w.error_class ? ` ${outcomeText(w.error_class, null)}` : ''}</td>
+                  <td class="result">
+                    {workResultText(w.result)}{w.error_class ? ` ${outcomeText(w.error_class, null)}` : ''}
+                    <WorkDetails work={w} hint={hintOf(w)} />
+                  </td>
                 </tr>
               {/each}
             </tbody>
@@ -898,6 +943,7 @@
           <div class="card-head"><b>{KIND_SHORT[c.kind] ?? c.kind}</b> <span>{outcomeText(c.outcome, c.http_status)}</span></div>
           <div class="small">{localTime(c.ts)} · {c.model} · {c.host}{c.external ? ' · вне LAN' : ''}</div>
           <div class="small">токены {callTokensText(c)} · {callDurationText(c.ms)}{c.items != null ? ` · записей ${c.items}` : ''}</div>
+          {#if c.json_error}<div class="small json-error" data-testid="call-json-error">ответ не JSON: {jsonFaultText(c.json_error)}</div>{/if}
         </li>
       {/each}
     </ul>
@@ -915,7 +961,10 @@
               <td class="num">{callTokensText(c)}</td>
               <!-- длительности нет — ответа не было: «—» с подсказкой, а не «0» (финальное ревью M7.3, Minor 2) -->
               <td class="num" data-testid="call-ms" title={c.ms == null ? CALL_NO_MS_HINT : undefined}>{callMsText(c.ms)}</td>
-              <td>{outcomeText(c.outcome, c.http_status)}</td>
+              <td>
+                {outcomeText(c.outcome, c.http_status)}
+                {#if c.json_error}<div class="small json-error" data-testid="call-json-error">ответ не JSON: {jsonFaultText(c.json_error)}</div>{/if}
+              </td>
             </tr>
           {/each}
         </tbody>
@@ -1233,6 +1282,15 @@
   }
   .result {
     min-width: 160px;
+  }
+  /* пространство работы — по имени, заметно (решение 184) */
+  .work-space {
+    font-weight: 600;
+    overflow-wrap: anywhere;
+  }
+  .json-error {
+    color: var(--danger);
+    overflow-wrap: anywhere;
   }
   .tag {
     margin-left: 6px;

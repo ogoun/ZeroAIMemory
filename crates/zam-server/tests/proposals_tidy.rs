@@ -1284,3 +1284,525 @@ async fn guide_tidy_line() {
         }
     }
 }
+
+// ---------------- M7.7 §13.3: рабочее место разбора ----------------
+
+/// Решение [`G1`] теста (ссылки записей на файлы — решения).
+async fn solution(a: &Api) {
+    let r = a
+        .t(
+            Method::POST,
+            "/api/v1/solutions",
+            Some(json!({"agent_solution_id": G1, "name": "Решение уборки"})),
+        )
+        .await;
+    ok(&r, StatusCode::CREATED);
+}
+
+/// Insight решения [`G1`] со ссылкой на файл `path` (хэш `a…a`); прочие поля — `extra`.
+async fn with_file(a: &Api, title: &str, path: &str, extra: Value) -> String {
+    let mut body = json!({"kind": "insight", "title": title,
+                          "body": format!("{title}: поведение файла {path}."),
+                          "data": {"kind": "discovery"}, "force": true,
+                          "refs": {"files": [{"path": path, "hash": "a".repeat(64)}]}});
+    for (k, v) in extra.as_object().cloned().unwrap_or_default() {
+        body[k] = v;
+    }
+    let r = a
+        .t(
+            Method::POST,
+            &format!("/api/v1/spaces/{G1}/entries"),
+            Some(body),
+        )
+        .await;
+    ok(&r, StatusCode::CREATED);
+    format!("i:{}", r.json()["id"].as_str().unwrap())
+}
+
+/// Файл `path` решения [`G1`] изменился (хэш `b…b`): ссылки с прежним хэшем — `stale`.
+async fn file_changed(a: &Api, path: &str) {
+    let r = a
+        .t(
+            Method::POST,
+            "/api/v1/files/changed",
+            Some(json!({"solution": G1, "files": [{"path": path, "hash": "b".repeat(64)}]})),
+        )
+        .await;
+    ok(&r, StatusCode::OK);
+}
+
+/// Файл `path` решения [`G1`] — с хэшем из символа `c` (`c…c`).
+async fn file_hash(a: &Api, path: &str, c: char) {
+    let r = a
+        .t(
+            Method::POST,
+            "/api/v1/files/changed",
+            Some(json!({"solution": G1, "files": [{"path": path, "hash": c.to_string().repeat(64)}]})),
+        )
+        .await;
+    ok(&r, StatusCode::OK);
+}
+
+/// Состояния ссылок записи на файлы.
+async fn ref_states(a: &Api, target: &str) -> Vec<String> {
+    zam_store::entry_file_refs(&db(a).await, &[entry_id(target)])
+        .await
+        .unwrap()
+        .remove(&entry_id(target))
+        .unwrap_or_default()
+        .into_iter()
+        .map(|f| f.state.as_str().to_string())
+        .collect()
+}
+
+/// Все пакеты `tidy` сессии [`S1`] в решении [`G1`] (работы решения и Knowledge): элемент итога
+/// — `f(ссылка основной записи, n)`; итоги работ.
+async fn work_all(a: &Api, f: impl Fn(&str, u64) -> Value) -> Vec<Value> {
+    let mut out = Vec::new();
+    for _ in 0..5 {
+        let r = a
+            .tok_h(
+                &a.token,
+                Method::POST,
+                RECALL,
+                Some(json!({"event": "work", "kind": "tidy"})),
+                &[("x-zam-session", S1), ("x-zam-solution", G1)],
+            )
+            .await;
+        ok(&r, StatusCode::OK);
+        let Some(work) = r.json()["work"].as_str().map(str::to_string) else {
+            break;
+        };
+        let text = r.json()["text"].as_str().unwrap_or("").to_string();
+        let items: Vec<Value> = text
+            .split("<record n=\"")
+            .skip(1)
+            .filter_map(|c| {
+                let (n, rest) = c.split_once('"')?;
+                let target = rest.split_once("ref=\"")?.1.split_once('"')?.0;
+                Some(f(target, n.parse().ok()?))
+            })
+            .collect();
+        out.push(result(a, &work, json!(items)).await);
+    }
+    out
+}
+
+/// Значения сигнала `name` элемента.
+fn signal<'a>(it: &'a WorkItem, name: &str) -> Vec<&'a str> {
+    it.signals
+        .iter()
+        .filter(|(k, _)| k == name)
+        .map(|(_, v)| v.as_str())
+        .collect()
+}
+
+/// M7.7 §13.3 (доработки владельца 6, 9): ссылки `stale` — слабый сигнал у `failure` и при
+/// изменении всех файлов в первые 24 ч после записи: сам кандидата не делает, с `revisit_days` —
+/// делает (`stale_weak`); сильный — кандидат с фактами: файл, причина, когда изменён и через
+/// сколько после записи, время записи.
+#[tokio::test]
+async fn tidy_stale_weak_signals_and_facts() {
+    let _g = SERIAL.lock().await;
+    let a = server("weak", |_| {}).await;
+    solution(&a).await;
+    // свежая запись: файл изменился через минуты после записи — слабый
+    let fresh = with_file(&a, "Свежая находка", "src/fresh.rs", json!({})).await;
+    file_changed(&a, "src/fresh.rs").await;
+    // урок о сбое трёхдневной давности — слабый по виду
+    let fail = {
+        let _f = back(3);
+        with_file(
+            &a,
+            "Сбой сборки",
+            "src/fail.rs",
+            json!({"data": {"kind": "failure"}}),
+        )
+        .await
+    };
+    file_changed(&a, "src/fail.rs").await;
+    // давняя запись — сильный
+    let old = {
+        let _f = back(3);
+        with_file(&a, "Давняя находка", "src/old.rs", json!({})).await
+    };
+    file_changed(&a, "src/old.rs").await;
+    // слабый вместе с долгим пересмотром — кандидат
+    let slow = {
+        let _f = back(20);
+        let s = with_file(
+            &a,
+            "Долгий пересмотр",
+            "src/slow.rs",
+            json!({"status": "revisit"}),
+        )
+        .await;
+        file_changed(&a, "src/slow.rs").await;
+        s
+    };
+    night(&a, 0).await;
+    let items = last_items(&a).await;
+    assert!(find(&items, &[&fresh]).is_none(), "свежая — слабый сигнал");
+    assert!(find(&items, &[&fail]).is_none(), "failure — слабый сигнал");
+    let it = find(&items, &[&old]).expect("давняя запись — кандидат");
+    assert_eq!(signal(it, "stale_refs"), ["1"]);
+    let f = signal(it, "stale_file");
+    assert_eq!(f.len(), 1, "{:?}", it.signals);
+    assert!(
+        f[0].starts_with("src/old.rs · source_changed · изменён ")
+            && f[0].ends_with("через 3 сут после записи"),
+        "{f:?}"
+    );
+    assert_eq!(signal(it, "recorded_at").len(), 1);
+    assert!(signal(it, "stale_weak").is_empty());
+    let s = find(&items, &[&slow]).expect("слабый + revisit — кандидат");
+    assert!(signal(s, "stale_weak")[0].contains("первые 24 ч"), "{s:?}");
+    assert!(!signal(s, "revisit_days").is_empty());
+}
+
+/// M7.7 §13.3 (доработки 10, 11): у кандидата — связанные записи (явная связь и более поздняя
+/// запись с теми же файлами) в сигналах `related` пакета; `confirm` гипотезы — доказательство
+/// только из связанных, `theorem`/`axiom`, позже гипотезы; карточка — факты записи (пространство
+/// по имени, ссылки на файлы, связанные записи); «Применить» `confirm` с `verify_refs` —
+/// `theorem` с доказательством-ссылкой, ссылки записи снова `ok`.
+#[tokio::test]
+async fn tidy_related_confirm_and_card_facts() {
+    let _g = SERIAL.lock().await;
+    let a = server("confirm", |_| {}).await;
+    solution(&a).await;
+    let (hyp, linked) = {
+        let _f = back(3);
+        let k = with_file(&a, "Ранняя заметка о вызове", "src/other.rs", json!({})).await;
+        let h = with_file(
+            &a,
+            "Гипотеза о вызове",
+            "src/call.rs",
+            json!({"certainty": "hypothesis",
+                   "links": [{"type": "relates_to", "target": format!("entry:{}", entry_id(&k))}]}),
+        )
+        .await;
+        (h, k)
+    };
+    // поздняя запись с тем же файлом — theorem с доказательством
+    let later = with_file(
+        &a,
+        "Аудит до вызова подтверждён",
+        "src/call.rs",
+        json!({"certainty": "theorem",
+               "data": {"kind": "discovery",
+                        "evidence": {"checked": "вызов", "method": "тест", "result": "верно"}}}),
+    )
+    .await;
+    file_changed(&a, "src/call.rs").await;
+    // поздняя запись — свежая (слабый сигнал), кандидат — только гипотеза
+    assert_eq!(ref_states(&a, &hyp).await, ["stale"]);
+    night(&a, 0).await;
+    let items = last_items(&a).await;
+    assert!(find(&items, &[&later]).is_none());
+    let it = find(&items, &[&hyp]).expect("гипотеза — кандидат");
+    assert!(
+        it.signals.contains(&(
+            "ops".into(),
+            "retract, revisit, append, confirm, keep".into()
+        )),
+        "{:?}",
+        it.signals
+    );
+    let rel = signal(it, "related");
+    assert!(
+        rel.iter()
+            .any(|v| v.starts_with(&format!("{linked} · ")) && v.contains("связь relates_to")),
+        "{rel:?}"
+    );
+    assert!(
+        rel.iter().any(|v| v.starts_with(&format!("{later} · "))
+            && v.contains("theorem")
+            && v.contains("те же файлы: src/call.rs")),
+        "{rel:?}"
+    );
+    let confirm = |evidence: String| {
+        let hyp = hyp.clone();
+        move |t: &str, n: u64| {
+            if t == hyp {
+                json!({"n": n, "op": "confirm", "target": hyp, "evidence": evidence, "reason": REASON})
+            } else {
+                json!({"n": n, "op": "keep", "reason": REASON})
+            }
+        }
+    };
+    // доказательство не из связанных — отказ (работа закрыта, кандидат — следующей ночью)
+    let r = work_all(&a, confirm(format!("i:{}", Id::new()))).await;
+    assert_eq!(r.len(), 1, "{r:?}");
+    let why = r[0]["rejected"][0]["reason"]
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    assert!(why.contains("из связанных записей"), "{r:?}");
+    // связанная, но не theorem — отказ
+    night(&a, 1).await;
+    let r = work_all(&a, confirm(linked.clone())).await;
+    let why = r[0]["rejected"][0]["reason"]
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    assert!(why.contains("theorem или axiom"), "{r:?}");
+    // поздняя theorem — принято
+    night(&a, 2).await;
+    let r = work_all(&a, confirm(later.clone())).await;
+    assert_eq!(r[0]["rejected"], json!([]), "{r:?}");
+    // пакет: связанные записи — строками `related`
+    assert!(
+        tidy_works(&a).await[0].items[0]
+            .signals
+            .iter()
+            .any(|(k, v)| k == "related" && v.starts_with(&format!("{later} · "))),
+        "пакет со связанными"
+    );
+    // карточка: факты записи и связанные записи
+    let o = card_of(&a, &hyp).await["id"].as_str().unwrap().to_string();
+    let r = a
+        .adm(Method::GET, &format!("{PROPOSALS}/{o}"), None, None)
+        .await;
+    ok(&r, StatusCode::OK);
+    let c = r.json();
+    assert_eq!(c["op"]["evidence"], later.as_str(), "{c}");
+    assert!(
+        c["related"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x["ref"] == later.as_str())
+    );
+    let f = &c["record_facts"][0];
+    assert_eq!(f["ref"], hyp.as_str());
+    assert_eq!(f["space_name"], "Решение уборки");
+    assert_eq!(f["space_kind"], "solution");
+    assert_eq!(f["certainty"], "hypothesis");
+    assert_eq!(f["files"][0]["path"], "src/call.rs");
+    assert_eq!(f["files"][0]["state"], "stale");
+    assert_eq!(f["files"][0]["stale_reason"], "source_changed");
+    assert!(f["usage"]["shown"].is_i64());
+    let rel = f["related"].as_array().unwrap();
+    assert!(rel.iter().any(|x| x["ref"] == later.as_str()
+        && x["why"] == json!(["files:src/call.rs"])
+        && x["space_name"] == "Решение уборки"));
+    assert!(rel.iter().any(|x| x["ref"] == linked.as_str()));
+    // «Применить» с подтверждением ссылок: theorem с доказательством, ссылки — ok
+    let r = accept(&a, &o, Some(json!({"verify_refs": true}))).await;
+    ok(&r, StatusCode::OK);
+    assert_eq!(r.json()["verified"], 1, "{}", r.text());
+    let e = entry(&a, &hyp).await;
+    assert_eq!(e.certainty, Some(zam_store::Certainty::Theorem));
+    let ev = &e.data["evidence"];
+    assert!(ev["checked"].as_str().unwrap().contains(&later), "{ev}");
+    assert!(
+        ev["method"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("из предложения {o}")),
+        "{ev}"
+    );
+    assert_eq!(ev["result"], REASON);
+    assert_eq!(ref_states(&a, &hyp).await, ["ok"]);
+}
+
+/// M7.7 §13.3 (решение 185): «Запись верна» — отказ с подтверждением ссылок записи на файлы
+/// (заметка решения, `verified`); ссылки других записей на тот же путь не меняются; не у
+/// «возможно устарело» — 400; `verify_refs` у «Применить» — только `append` и `confirm`.
+#[tokio::test]
+async fn tidy_record_is_correct_verifies_refs() {
+    let _g = SERIAL.lock().await;
+    let a = server("verify", |_| {}).await;
+    solution(&a).await;
+    let (x, y) = {
+        let _f = back(3);
+        let x = with_file(&a, "Запись про кэш", "src/cache.rs", json!({})).await;
+        let y = with_file(
+            &a,
+            "Ещё про кэш",
+            "src/cache.rs",
+            json!({"data": {"kind": "gotcha"}}),
+        )
+        .await;
+        (x, y)
+    };
+    file_changed(&a, "src/cache.rs").await;
+    let (_p1, p2) = pair(&a, "vr", 0.85, json!({})).await;
+    night(&a, 0).await;
+    let r = work_all(&a, |t, n| {
+        if t == x {
+            json!({"n": n, "op": "revisit", "target": x, "reason": REASON})
+        } else if t == y {
+            json!({"n": n, "op": "retract", "target": y, "reason": REASON})
+        } else {
+            json!({"n": n, "op": "retract", "target": p2, "reason": REASON})
+        }
+    })
+    .await;
+    assert_eq!(r.len(), 2, "работы решения и Knowledge: {r:?}");
+    assert!(r.iter().all(|w| w["rejected"] == json!([])), "{r:?}");
+    let ox = card_of(&a, &x).await["id"].as_str().unwrap().to_string();
+    let oy = card_of(&a, &y).await["id"].as_str().unwrap().to_string();
+    let op = card_of(&a, &p2).await["id"].as_str().unwrap().to_string();
+    let decline = |o: String, body: Value| {
+        let a = &a;
+        async move {
+            a.adm(
+                Method::POST,
+                &format!("{PROPOSALS}/{o}/decline"),
+                Some(body),
+                None,
+            )
+            .await
+        }
+    };
+    // не у «возможно устарело» — 400; «Применить» revisit с verify_refs — 400
+    ok(
+        &decline(op.clone(), json!({"verify_refs": true})).await,
+        StatusCode::BAD_REQUEST,
+    );
+    ok(
+        &accept(&a, &ox, Some(json!({"verify_refs": true}))).await,
+        StatusCode::BAD_REQUEST,
+    );
+    let before = entry(&a, &x).await.rev;
+    let r = decline(ox.clone(), json!({"verify_refs": true})).await;
+    ok(&r, StatusCode::OK);
+    let v = r.json();
+    assert_eq!(v["status"], "declined", "{v}");
+    assert_eq!(v["verified"], 1);
+    assert_eq!(
+        v["decision_note"],
+        zam_server::api::proposals::VERIFIED_NOTE
+    );
+    assert_eq!(ref_states(&a, &x).await, ["ok"]);
+    assert_eq!(entry(&a, &x).await.rev, before, "запись не тронута");
+    // ссылка другой записи на тот же путь — по-прежнему stale
+    assert_eq!(ref_states(&a, &y).await, ["stale"]);
+    // причина человека — с пометкой о подтверждении
+    let r = decline(
+        oy,
+        json!({"note": "файл переименован", "verify_refs": true}),
+    )
+    .await;
+    ok(&r, StatusCode::OK);
+    assert_eq!(
+        r.json()["decision_note"],
+        format!(
+            "файл переименован ({})",
+            zam_server::api::proposals::VERIFIED_NOTE
+        )
+    );
+    assert_eq!(ref_states(&a, &y).await, ["ok"]);
+}
+
+/// Работы `tidy`, поставленные после первых `before` (новые первыми).
+async fn new_tidy_items(a: &Api, before: usize) -> Vec<WorkItem> {
+    let ws = tidy_works(a).await;
+    let fresh = ws.len().saturating_sub(before);
+    ws[..fresh].iter().flat_map(|w| w.items.clone()).collect()
+}
+
+/// M7.7 §13.4 (замечание задачи 3, решение координатора): «Запись верна» снимает только текущее
+/// подозрение — файл после решения не менялся (хуки прислали тот же файл) — кандидата нет;
+/// файл снова изменился — запись снова кандидат «устаревшее», и предложение записывается (в той же
+/// ревизии записи); прежний отказ остаётся в истории (`declined`, `reopened_at`). Прочий отказ
+/// («Не дописывать») — навсегда, как прежде.
+#[tokio::test]
+async fn tidy_record_ok_returns_after_new_change() {
+    let _g = SERIAL.lock().await;
+    let a = server("reopen", |_| {}).await;
+    solution(&a).await;
+    let (x, y) = {
+        let _f = back(3);
+        (
+            with_file(&a, "Запись про разбор", "src/parse.rs", json!({})).await,
+            with_file(&a, "Запись про сеть", "src/net.rs", json!({})).await,
+        )
+    };
+    file_changed(&a, "src/parse.rs").await;
+    file_changed(&a, "src/net.rs").await;
+    night(&a, 0).await;
+    let first = |x: String, y: String| {
+        move |t: &str, n: u64| {
+            if t == x {
+                json!({"n": n, "op": "revisit", "target": x, "reason": REASON})
+            } else if t == y {
+                json!({"n": n, "op": "append", "target": y, "text": "Уточнение: сеть — через прокси.",
+                       "reason": REASON})
+            } else {
+                json!({"n": n, "op": "keep", "reason": REASON})
+            }
+        }
+    };
+    let r = work_all(&a, first(x.clone(), y.clone())).await;
+    assert!(r.iter().all(|w| w["rejected"] == json!([])), "{r:?}");
+    let ox = card_of(&a, &x).await["id"].as_str().unwrap().to_string();
+    let oy = card_of(&a, &y).await["id"].as_str().unwrap().to_string();
+    let decline = |o: &str, body: Value| {
+        let a = &a;
+        let o = o.to_string();
+        async move {
+            a.adm(
+                Method::POST,
+                &format!("{PROPOSALS}/{o}/decline"),
+                Some(body),
+                None,
+            )
+            .await
+        }
+    };
+    ok(
+        &decline(&ox, json!({"verify_refs": true})).await,
+        StatusCode::OK,
+    );
+    ok(&decline(&oy, json!({})).await, StatusCode::OK);
+    assert_eq!(ref_states(&a, &x).await, ["ok"]);
+    // хуки прислали тот же файл — ориентир, ссылка ok: файл после решения не менялся
+    file_hash(&a, "src/parse.rs", 'b').await;
+    assert_eq!(ref_states(&a, &x).await, ["ok"]);
+    let before = tidy_works(&a).await.len();
+    night(&a, 1).await;
+    let items = new_tidy_items(&a, before).await;
+    assert!(
+        find(&items, &[&x]).is_none(),
+        "файл не менялся — кандидата нет"
+    );
+    assert!(find(&items, &[&y]).is_none(), "«Не дописывать» — навсегда");
+    // файл снова изменился — запись снова кандидат
+    file_hash(&a, "src/parse.rs", 'c').await;
+    file_hash(&a, "src/net.rs", 'c').await;
+    assert_eq!(ref_states(&a, &x).await, ["stale"]);
+    let before = tidy_works(&a).await.len();
+    night(&a, 2).await;
+    let items = new_tidy_items(&a, before).await;
+    assert!(
+        find(&items, &[&x]).is_some(),
+        "файл изменился — кандидат есть"
+    );
+    assert!(find(&items, &[&y]).is_none(), "прочий отказ — навсегда");
+    let r = work_all(&a, first(x.clone(), y.clone())).await;
+    assert!(r.iter().all(|w| w["rejected"] == json!([])), "{r:?}");
+    assert!(
+        r.iter().all(|w| w.get("warnings").is_none()),
+        "предложение записано: {r:?}"
+    );
+    let again = card_of(&a, &x).await["id"].as_str().unwrap().to_string();
+    assert_ne!(again, ox, "новое предложение");
+    let old = a
+        .adm(Method::GET, &format!("{PROPOSALS}/{ox}"), None, None)
+        .await;
+    ok(&old, StatusCode::OK);
+    assert_eq!(
+        old.json()["status"],
+        "declined",
+        "решение человека — в истории"
+    );
+    let p = zam_store::proposals::get(&db(&a).await, ox[2..].parse().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(p.payload["reopened_at"].is_string(), "{}", p.payload);
+    assert_eq!(p.payload["verified_refs"], true);
+    assert_eq!(p.dedup_key, None);
+}

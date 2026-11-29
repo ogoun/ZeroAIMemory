@@ -35,8 +35,9 @@ pub const TEST_TIMEOUT_MAX: Duration = Duration::from_secs(120);
 pub struct Refusal {
     pub error: CallError,
     pub detail: Option<String>,
-    /// У `vault_changed` — хосты «был → стал».
-    pub change: Option<(String, String)>,
+    /// У `vault_changed` — хосты «был → стал» (в коробке: `Result<_, Refusal>` — без
+    /// `clippy::result_large_err` после причин `bad_json` в `CallError`, M7.7).
+    pub change: Option<Box<(String, String)>>,
 }
 
 impl Refusal {
@@ -103,7 +104,7 @@ async fn refuse_paused(
     Refusal {
         error: CallError::new(class),
         detail: Some(detail),
-        change,
+        change: change.map(Box::new),
     }
 }
 
@@ -475,9 +476,11 @@ pub async fn test_connection(
     let p = match prepare(ctx, user, &works, actor, ip).await {
         Ok(p) => p,
         Err(Refusal {
-            change: Some((was, now)),
-            ..
-        }) => return Err(TestRefusal::VaultChanged { was, now }),
+            change: Some(c), ..
+        }) => {
+            let (was, now) = *c;
+            return Err(TestRefusal::VaultChanged { was, now });
+        }
         Err(r) => return Ok(TestOutcome::refused(r)),
     };
     let db = match st.users.get(user).await {

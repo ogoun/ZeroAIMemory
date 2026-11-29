@@ -399,7 +399,9 @@ impl ToolName {
                 json!({
                     "event": {"type": "string", "enum": ["session_start", "prompt", "post_tool", "recovery", "brief", "idea_review", "work"]},
                     "kind": {"type": "string",
-                        "enum": zam_store::works::WorkKind::ALL.iter().map(|k| k.as_str()).collect::<Vec<_>>(),
+                        // виды ночи: схема MCP 11 без новых значений (M7.7 §13.4 — объяснение
+                        // агент берёт пакетом без `kind`)
+                        "enum": zam_store::works::WorkKind::NIGHTLY.iter().map(|k| k.as_str()).collect::<Vec<_>>(),
                         "description": "work: вид работы (по умолчанию любой); пакет захватывает работу для сессии, токен rw"},
                     "limit": {"type": "integer", "minimum": 1,
                         "maximum": crate::api::recall::IDEA_REVIEW_LIMIT_MAX,

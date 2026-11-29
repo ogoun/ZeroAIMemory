@@ -10,6 +10,9 @@
 //! - **JSON** ([`extract_json`], [`json_step`]): первый блок кода `json` или первый
 //!   сбалансированный объект текста; не разобрался — **один** повтор той же беседы с сообщением
 //!   «ответ не JSON: <ошибка разбора>; верни только JSON по схеме», второй сбой — `bad_json`.
+//!   Причина каждой попытки — [`JsonFault`] (категория, строка и столбец разбора, время строки
+//!   журнала отправок этого ответа) **без текста ответа** (M7.7): у `bad_json` — в
+//!   `CallError::json`, затем в `result.json_errors` работы.
 //! - **Выполнение** ([`run_payload`]): окно ночи, «стоп до следующей ночи» по строкам журнала
 //!   **своего** запуска ([`RunKey`], столбец `work_calls.run`; решение координатора 77), второй
 //!   скан, подключение ([`super::conn::prepare`]), затем на **каждое** обращение: действующий
@@ -191,24 +194,163 @@ fn first_balanced_object(t: &str) -> Option<&str> {
     None
 }
 
-fn parse_object(s: &str) -> Result<Value, String> {
+/// Категория причины, по которой ответ модели не разобран как JSON-объект (M7.7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JsonFaultKind {
+    /// Синтаксис JSON (`serde_json` `Category::Syntax`, у `Value` — и `Io`).
+    Syntax,
+    /// JSON оборван: текст кончился посреди значения (`Category::Eof`).
+    Eof,
+    /// Данные не той формы (`Category::Data`; у разбора в `Value` не встречается).
+    Data,
+    /// В ответе нет ни блока ```` ```json ````, ни `{`.
+    NoObject,
+    /// Есть `{`, но объект не закрыт — ответ, похоже, оборван.
+    Unclosed,
+    /// JSON разобран, но это не объект (массив, строка, число).
+    NotObject,
+}
+
+impl JsonFaultKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            JsonFaultKind::Syntax => "syntax",
+            JsonFaultKind::Eof => "eof",
+            JsonFaultKind::Data => "data",
+            JsonFaultKind::NoObject => "no_object",
+            JsonFaultKind::Unclosed => "unclosed",
+            JsonFaultKind::NotObject => "not_object",
+        }
+    }
+}
+
+/// Причина, по которой ответ модели не разобран как JSON-объект (M7.7), — **без текста ответа**:
+/// категория, строка и столбец разбора в найденном JSON (блок ```` ```json ```` или первый объект
+/// `{…}` текста; с 1), что не так — фраза из закрытого набора ([`fault_detail`]), время строки
+/// журнала отправок этого ответа (`at`, ставит [`run_payload`]). Сообщение разбора `serde_json`
+/// идёт только модели в просьбе исправить и нигде не хранится.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JsonFault {
+    pub kind: JsonFaultKind,
+    pub line: Option<usize>,
+    pub column: Option<usize>,
+    pub detail: Option<&'static str>,
+    pub at: Option<Timestamp>,
+    message: String,
+}
+
+impl JsonFault {
+    fn of(kind: JsonFaultKind, message: &str) -> JsonFault {
+        JsonFault {
+            kind,
+            line: None,
+            column: None,
+            detail: None,
+            at: None,
+            message: message.to_string(),
+        }
+    }
+
+    fn parse(e: &serde_json::Error) -> JsonFault {
+        use serde_json::error::Category;
+        let kind = match e.classify() {
+            Category::Eof => JsonFaultKind::Eof,
+            Category::Data => JsonFaultKind::Data,
+            Category::Syntax | Category::Io => JsonFaultKind::Syntax,
+        };
+        let message = e.to_string();
+        JsonFault {
+            kind,
+            line: Some(e.line()),
+            column: Some(e.column()),
+            detail: fault_detail(&message),
+            at: None,
+            message,
+        }
+    }
+
+    /// Текст для просьбы исправить (§6.2 п. 4) — модели, не в базу.
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
+    /// Причина попытки `attempt` (с 1) в `result.json_errors` работы и в строке журнала.
+    pub fn to_json(&self, attempt: usize) -> Value {
+        json!({
+            "attempt": attempt,
+            "kind": self.kind.as_str(),
+            "line": self.line,
+            "column": self.column,
+            "detail": self.detail,
+            "at": self.at.map(zam_store::time::fmt_ts),
+        })
+    }
+}
+
+/// Что не так в синтаксисе — по началу сообщения `serde_json` (закрытый набор, текста ответа в
+/// сообщениях разбора в `Value` нет); незнакомое — `None` (остаются категория и позиция).
+fn fault_detail(message: &str) -> Option<&'static str> {
+    const KNOWN: &[(&str, &str)] = &[
+        ("trailing comma", "лишняя запятая перед } или ]"),
+        (
+            "control character",
+            "перевод строки или другой управляющий символ внутри строки без \\n",
+        ),
+        ("expected value", "ожидалось значение"),
+        (
+            "expected ident",
+            "ожидалось значение (true, false или null)",
+        ),
+        ("key must be a string", "ключ не в двойных кавычках"),
+        ("expected `:`", "нет двоеточия после ключа"),
+        ("expected `,` or `}`", "нет запятой или закрывающей }"),
+        ("expected `,` or `]`", "нет запятой или закрывающей ]"),
+        (
+            "invalid escape",
+            "неверная последовательность с \\ в строке",
+        ),
+        ("invalid number", "неверное число"),
+        ("number out of range", "число вне допустимого диапазона"),
+        ("invalid unicode code point", "неверный код символа \\u"),
+        ("lone leading surrogate", "неверный код символа \\u"),
+        ("trailing characters", "лишний текст после JSON"),
+        ("recursion limit exceeded", "слишком глубокая вложенность"),
+        ("EOF while parsing", "JSON оборван"),
+    ];
+    KNOWN
+        .iter()
+        .find(|(k, _)| message.starts_with(k))
+        .map(|(_, v)| *v)
+}
+
+fn parse_object(s: &str) -> Result<Value, JsonFault> {
     match serde_json::from_str::<Value>(s.trim()) {
         Ok(v @ Value::Object(_)) => Ok(v),
-        Ok(_) => Err("ответ — не JSON-объект".into()),
-        Err(e) => Err(e.to_string()),
+        Ok(_) => Err(JsonFault::of(
+            JsonFaultKind::NotObject,
+            "ответ — не JSON-объект",
+        )),
+        Err(e) => Err(JsonFault::parse(&e)),
     }
 }
 
 /// JSON-объект ответа (§6.2 п. 4): первый блок кода `json`, иначе первый сбалансированный объект
-/// текста; ошибка — текст для сообщения повтора.
-pub fn extract_json(text: &str) -> Result<Value, String> {
+/// текста; ошибка — причина без текста ответа ([`JsonFault`]; её сообщение — для повтора).
+pub fn extract_json(text: &str) -> Result<Value, JsonFault> {
     let t = strip_think(text);
     if let Some(block) = first_json_fence(t) {
         return parse_object(block);
     }
     match first_balanced_object(t) {
         Some(obj) => parse_object(obj),
-        None => Err("в ответе нет JSON-объекта".into()),
+        None if t.contains('{') => Err(JsonFault::of(
+            JsonFaultKind::Unclosed,
+            "JSON-объект не закрыт — ответ оборван",
+        )),
+        None => Err(JsonFault::of(
+            JsonFaultKind::NoObject,
+            "в ответе нет JSON-объекта",
+        )),
     }
 }
 
@@ -223,10 +365,11 @@ pub fn repair_prompt(err: &str) -> String {
 pub enum JsonStep {
     /// Итог разобран.
     Done(Value),
-    /// Повтор той же беседы: ответ модели и просьба вернуть JSON.
-    Retry(Vec<ChatMessage>),
-    /// Второй сбой — `bad_json` (с учётом токенов ответа).
-    Failed(CallError),
+    /// Повтор той же беседы: ответ модели и просьба вернуть JSON; причина первой попытки.
+    Retry(Vec<ChatMessage>, JsonFault),
+    /// Второй сбой — `bad_json` (с учётом токенов ответа) и причина второй попытки; причины
+    /// обеих попыток в `CallError::json` собирает [`run_payload`].
+    Failed(CallError, JsonFault),
 }
 
 /// Шаг разбора JSON с одним повтором: `convo` — отправленная беседа, `reply` — ответ на неё,
@@ -234,16 +377,19 @@ pub enum JsonStep {
 pub fn json_step(convo: &[ChatMessage], reply: &ModelReply, retried: bool) -> JsonStep {
     match extract_json(&reply.text) {
         Ok(v) => JsonStep::Done(v),
-        Err(e) if !retried => {
+        Err(f) if !retried => {
             let mut next = convo.to_vec();
             next.push(ChatMessage::assistant(reply.text.clone()));
-            next.push(ChatMessage::user(repair_prompt(&e)));
-            JsonStep::Retry(next)
+            next.push(ChatMessage::user(repair_prompt(f.message())));
+            JsonStep::Retry(next, f)
         }
-        Err(_) => JsonStep::Failed(CallError {
-            usage: Some(reply.usage()),
-            ..CallError::new(CallClass::BadJson)
-        }),
+        Err(f) => JsonStep::Failed(
+            CallError {
+                usage: Some(reply.usage()),
+                ..CallError::new(CallClass::BadJson)
+            },
+            f,
+        ),
     }
 }
 
@@ -643,6 +789,8 @@ struct Run<'a> {
     key_used: bool,
     /// Строк `unavailable` запуска.
     unavailable: usize,
+    /// Время строки журнала последнего полученного ответа (причина `bad_json` — к ней, M7.7).
+    last_ok: Option<Timestamp>,
 }
 
 impl Run<'_> {
@@ -711,9 +859,14 @@ impl Run<'_> {
                 self.key_used = true;
             }
             let called = call(self.ctx, self.p, convo, timeout).await;
-            journal(self.db, called.row(self.p, &self.meta)).await;
+            let row = called.row(self.p, &self.meta);
+            let ts = row.ts;
+            journal(self.db, row).await;
             let e = match called.result {
-                Ok(reply) => return Ok(reply),
+                Ok(reply) => {
+                    self.last_ok = Some(ts);
+                    return Ok(reply);
+                }
                 Err(e) => e,
             };
             match e.class {
@@ -852,21 +1005,35 @@ pub async fn run_payload(
             .iter()
             .filter(|r| r.outcome == CallClass::Unavailable.as_str())
             .count(),
+        last_ok: None,
     };
     let mut convo = vec![
         ChatMessage::system(payload.system()),
         ChatMessage::user(payload.user()),
     ];
     let mut retried = false;
+    // причины неразобранных ответов (M7.7): время — строки журнала этого ответа
+    let mut faults: Vec<JsonFault> = Vec::new();
     loop {
         let reply = call_run.send(&convo).await?;
         match json_step(&convo, &reply, retried) {
             JsonStep::Done(json) => return Ok(ModelOutcome { json, dropped }),
-            JsonStep::Retry(next) => {
+            JsonStep::Retry(next, f) => {
+                faults.push(JsonFault {
+                    at: call_run.last_ok,
+                    ..f
+                });
                 convo = next;
                 retried = true;
             }
-            JsonStep::Failed(e) => return Err(e),
+            JsonStep::Failed(mut e, f) => {
+                faults.push(JsonFault {
+                    at: call_run.last_ok,
+                    ..f
+                });
+                e.json = faults;
+                return Err(e);
+            }
         }
     }
 }
@@ -1027,18 +1194,37 @@ mod tests {
             json!({"ok": true})
         );
         assert!(extract_json("[1, 2]").is_err());
-        assert!(
-            extract_json("```json\n[1]\n```")
-                .unwrap_err()
-                .contains("не JSON-объект")
-        );
-        assert!(
-            extract_json("просто текст")
-                .unwrap_err()
-                .contains("нет JSON-объекта")
-        );
-        assert!(extract_json("{\"a\": ").is_err());
-        assert!(extract_json("{\"a\": 1,}").is_err());
+        let kind = |t: &str| extract_json(t).unwrap_err().kind;
+        assert_eq!(kind("```json\n[1]\n```"), JsonFaultKind::NotObject);
+        assert_eq!(kind("просто текст"), JsonFaultKind::NoObject);
+        // `{` без пары — ответ оборван, а не «нет объекта»
+        assert_eq!(kind("{\"a\": "), JsonFaultKind::Unclosed);
+        assert_eq!(kind("```json\n{\"a\": \n```"), JsonFaultKind::Eof);
+        assert_eq!(kind("{\"a\": 1,}"), JsonFaultKind::Syntax);
+    }
+
+    /// M7.7: причина разбора — категория, строка, столбец и фраза из закрытого набора; текста
+    /// ответа в ней нет (ни в JSON причины, ни во фразе).
+    #[test]
+    fn json_fault_position_without_reply_text() {
+        let secret_word = "приватное-слово-7f";
+        let f = extract_json(&format!("{{\n  \"a\": \"{secret_word}\",\n}}")).unwrap_err();
+        assert_eq!(f.kind, JsonFaultKind::Syntax);
+        assert_eq!((f.line, f.column), (Some(3), Some(1)));
+        assert_eq!(f.detail, Some("лишняя запятая перед } или ]"));
+        let v = f.to_json(2);
+        assert_eq!(v["attempt"], 2);
+        assert_eq!(v["kind"], "syntax");
+        assert_eq!(v["line"], 3);
+        assert!(!v.to_string().contains(secret_word), "{v}");
+        // перевод строки внутри строки — частая ошибка моделей
+        let f = extract_json("{\"a\": \"раз\nдва\"}").unwrap_err();
+        assert_eq!(f.kind, JsonFaultKind::Syntax);
+        assert!(f.detail.unwrap().contains("управляющий символ"), "{f:?}");
+        // у «нет объекта» позиции нет
+        let v = extract_json("текст").unwrap_err().to_json(1);
+        assert_eq!(v["kind"], "no_object");
+        assert!(v["line"].is_null() && v["column"].is_null());
     }
 
     /// Повтор — беседа плюс ответ и просьба; ошибка разбора усечена.
@@ -1052,15 +1238,17 @@ mod tests {
             estimated: false,
             reasoning: false,
         };
-        let JsonStep::Retry(next) = json_step(&convo, &reply, false) else {
+        let JsonStep::Retry(next, first) = json_step(&convo, &reply, false) else {
             panic!("повтор");
         };
+        assert_eq!(first.kind, JsonFaultKind::NoObject);
         assert_eq!(next.len(), 4);
         assert_eq!(next[2], ChatMessage::assistant("не JSON"));
         assert!(next[3].content.starts_with("ответ не JSON: "));
-        let JsonStep::Failed(e) = json_step(&next, &reply, true) else {
+        let JsonStep::Failed(e, second) = json_step(&next, &reply, true) else {
             panic!("отказ");
         };
+        assert_eq!(second.kind, JsonFaultKind::NoObject);
         assert_eq!(e.class, CallClass::BadJson);
         assert_eq!(e.usage.unwrap().output_tokens, 3);
         let long = repair_prompt(&"x".repeat(1000));

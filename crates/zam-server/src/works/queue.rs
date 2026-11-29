@@ -3,7 +3,8 @@
 //! очередь при старте, строка дайджеста.
 //!
 //! - **Ночь** ([`night`], §6.3 п. 2): после проверки всех пользователей — по пользователям и видам
-//!   в порядке [`WorkKind::ALL`] (пробы, затем кандидаты в Rules). Действующий режим вида
+//!   в порядке [`WorkKind::NIGHTLY`] (пробы, кандидаты в Rules, уборка; объяснения `explain` —
+//!   только по кнопке «Объяснить», M7.7 §13.4). Действующий режим вида
 //!   `agent` — сборщик вида ставит до [`PACKAGES_PER_RUN`] работ на пользователя за ночь, по
 //!   одной на пространство (пространства — с давно не обслуженного, `max(finished_at)` вида);
 //!   работа ждёт агента. Режим `model` — работы выполняются сразу, по одной, до конца окна или
@@ -15,6 +16,8 @@
 //! - **Ручной запуск** (`POST /works/run`): та же постановка с `origin = manual` и своим пределом
 //!   — [`PACKAGES_PER_RUN`] пакетов вида за сутки UTC; режим `model` — выполнение сразу, вне окна
 //!   ([`manual_model`], учтённым запуском раннера), с теми же пределами токенов, паузой и журналом.
+//!   **Итог** (M7.7): сколько работ поставлено и при нуле — причина одной строкой
+//!   ([`EmptyReason`], [`explain`]); у модели — в состоянии запуска ([`manual_runs`]).
 //! - **Выполнение моделью** ([`run_model`]): пакет [`super::package::render_numbered`] →
 //!   [`super::exec::run_payload`] → разбор JSON → **та же** проверка итога, что у агента
 //!   ([`accept`]) → те же записи; автор — `model:<имя модели>`. Действующий режим вида
@@ -148,7 +151,8 @@ async fn night_user(
     let db = st.users.get(user).await?;
     store::expire(&db, zam_store::time::now()).await?;
     let since = crate::schedule::slot(night, cfg.at_hm(), &cfg.time_zone());
-    for &kind in WorkKind::ALL {
+    // виды ночи: объяснения (`explain`) ставит только кнопка «Объяснить» (M7.7 §13.4)
+    for &kind in WorkKind::NIGHTLY {
         if ctx.stopping() {
             break;
         }
@@ -169,7 +173,9 @@ async fn night_user(
             WorksMode::Agent => {
                 agent_batch(ctx, &db, &plan).await?;
             }
-            WorksMode::Model => run_model(ctx, &db, &plan).await?,
+            WorksMode::Model => {
+                run_model(ctx, &db, &plan).await?;
+            }
         }
     }
     Ok(())
@@ -301,22 +307,24 @@ enum Step {
 
 /// Выполнение работ модели запуска `plan` (ночь или ручной запуск; §6.3 пп. 2, 7): по одной, до
 /// конца окна, предела пакетов или стопа. Сбой хранилища — ошибка (работа, если начата, при
-/// следующем старте снова `queued`).
-pub async fn run_model(ctx: &NightCtx, db: &Db, plan: &Plan) -> Result<(), StoreError> {
+/// следующем старте снова `queued`). Ответ — работы, взятые в этом запуске (новые и возвращённые
+/// в очередь), по порядку; пусто — причину назовёт [`explain`] (M7.7).
+pub async fn run_model(ctx: &NightCtx, db: &Db, plan: &Plan) -> Result<Vec<Id>, StoreError> {
     let st = ctx.st();
     let batch = st.works().batch_records as usize;
     let mut dropped: HashSet<Id> = HashSet::new();
+    let mut taken: Vec<Id> = Vec::new();
     // отсев — один раз на запуск вида (§8.7 п. 4); выполненные работы запуска дописывают в него
     // свои записи (как `offered_refs` по базе)
     let mut sifted: Option<kinds::Sifted> = None;
     loop {
         if ctx.stopping() || plan.until.is_some_and(|u| zam_store::time::now() >= u) {
-            return Ok(());
+            return Ok(taken);
         }
         // действующий режим — перед каждой работой (run_payload сверяет и перед обращением)
         let works = settings::load(&st.system, plan.user).await?;
         if settings::effective_mode(plan.kind, &works, &st.works()).0 != WorksMode::Model {
-            return Ok(());
+            return Ok(taken);
         }
         let spaces: Vec<Id> = kind_spaces(db, plan.kind, plan.only)
             .await?
@@ -324,18 +332,18 @@ pub async fn run_model(ctx: &NightCtx, db: &Db, plan: &Plan) -> Result<(), Store
             .filter(|s| !dropped.contains(s))
             .collect();
         let Some(&first) = spaces.first() else {
-            return Ok(());
+            return Ok(taken);
         };
         let w = match store::next_model_queued(db, plan.kind, &spaces).await? {
             Some(w) => w,
             None => {
                 if packages_left(db, plan).await? == 0 {
-                    return Ok(());
+                    return Ok(taken);
                 }
                 // предел записей вида (у `probes` — остаток пределов проб): исчерпан — запуск
                 // вида кончен, обращений к модели больше нет
                 let take = match kinds::room(plan.kind, ctx, db, plan).await? {
-                    Some(0) => return Ok(()),
+                    Some(0) => return Ok(taken),
                     Some(r) => r.min(batch),
                     None => batch,
                 };
@@ -367,6 +375,7 @@ pub async fn run_model(ctx: &NightCtx, db: &Db, plan: &Plan) -> Result<(), Store
             }
         };
         let (space, id) = (w.space_id, w.id);
+        taken.push(id);
         let step = execute(ctx, db, plan, &works, w).await?;
         // записи выполненной работы (после снятия хвоста сверх бюджета) — отправлены в этом
         // запуске: той же ночью снова не идут
@@ -380,7 +389,7 @@ pub async fn run_model(ctx: &NightCtx, db: &Db, plan: &Plan) -> Result<(), Store
             Step::DropSpace => {
                 dropped.insert(space);
             }
-            Step::Stop => return Ok(()),
+            Step::Stop => return Ok(taken),
         }
     }
 }
@@ -521,7 +530,7 @@ async fn execute(
         }
         Err(e) => {
             tracing::info!(work = %w.id, class = e.class.as_str(), "внутренние работы: обращение к модели не дало итога");
-            failed_call(st, db, plan, &w, e.class).await
+            failed_call(st, db, plan, &w, &e).await
         }
     }
 }
@@ -530,14 +539,16 @@ async fn execute(
 /// (`mode_changed`); пауза, стоп до следующей ночи, остановка и сбой хранилища (`aborted`) —
 /// снова `queued`, запуск вида закончен; находка в постоянном тексте пакета — `failed`, запуск
 /// закончен; прочие (`bad_request`, `thinking`, `max_tokens`, `refused`, `bad_response`,
-/// `bad_json`) — `failed`, запуск идёт дальше.
+/// `bad_json`) — `failed`, запуск идёт дальше. У `bad_json` в `result.json_errors` — причины
+/// разбора обеих попыток без текста ответа (M7.7, [`super::exec::JsonFault`]).
 async fn failed_call(
     st: &crate::app::AppState,
     db: &Db,
     plan: &Plan,
     w: &Work,
-    class: CallClass,
+    e: &super::model::CallError,
 ) -> Result<Step, StoreError> {
+    let class = e.class;
     match class {
         CallClass::Blocked => {
             let paused = settings::load(&st.system, plan.user).await?.pause.is_some();
@@ -579,35 +590,277 @@ async fn failed_call(
             Ok(Step::Stop)
         }
         _ => {
-            store::finish(
-                db,
-                w.id,
-                WorkState::Failed,
-                Value::Null,
-                Some(class.as_str()),
-            )
-            .await?;
+            let result = if e.json.is_empty() {
+                Value::Null
+            } else {
+                json!({"json_errors": e.json
+                    .iter()
+                    .enumerate()
+                    .map(|(i, f)| f.to_json(i + 1))
+                    .collect::<Vec<_>>()})
+            };
+            store::finish(db, w.id, WorkState::Failed, result, Some(class.as_str())).await?;
             Ok(Step::Next)
         }
     }
 }
 
-/// Ручной запуск в режиме агента: постановка сразу (работы ждут агента).
-pub async fn manual_agent(ctx: &NightCtx, plan: &Plan) -> Result<Vec<Work>, StoreError> {
+/// Почему запуск вида не поставил ни одной работы — итог ручного запуска (M7.7): ответ
+/// `POST /works/run` (агент) и состояние запуска `GET /works/runs/{run}` (модель).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmptyReason {
+    /// Подходящие записи уже были в пакетах вида сегодня (ночью или ручными запусками суток UTC):
+    /// отсев запуска ([`kinds::sifted`]) — следующие пойдут ночью.
+    Sent,
+    /// Записей для вида нет (сборщик пуст и без отсева «отправлено сегодня»).
+    NoRecords,
+    /// Прежняя работа вида в пространстве ещё не закрыта (`queued`/`running`): новая не ставится
+    /// (§6.3 п. 1).
+    Waiting,
+    /// Предел ручных запусков — [`PACKAGES_PER_RUN`] пакетов вида за сутки UTC.
+    ManualLimit,
+    /// Предел открытых кандидатов в Rules ([`zam_store::proposals::PROPOSALS_OPEN_MAX`]).
+    OpenLimit,
+    /// Пределы проб исчерпаны ([`super::probes::room`]).
+    ProbeLimit,
+    /// Предел кандидатов уборки за сутки ([`zam_store::tidy::NIGHT_MAX`]).
+    TidyLimit,
+    /// Запуск остановлен: сервер останавливается или режим вида сменился.
+    Stopped,
+}
+
+impl EmptyReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EmptyReason::Sent => "sent_today",
+            EmptyReason::NoRecords => "no_records",
+            EmptyReason::Waiting => "work_open",
+            EmptyReason::ManualLimit => "manual_limit",
+            EmptyReason::OpenLimit => "open_limit",
+            EmptyReason::ProbeLimit => "probe_limit",
+            EmptyReason::TidyLimit => "tidy_limit",
+            EmptyReason::Stopped => "stopped",
+        }
+    }
+
+    /// Причина одной строкой для человека (WebUI показывает её у кнопки запуска).
+    pub fn text(self, kind: WorkKind) -> String {
+        match self {
+            EmptyReason::Sent => {
+                "подходящие записи уже отправлены сегодня — следующие пойдут ночью".into()
+            }
+            EmptyReason::NoRecords => match kind {
+                WorkKind::Rules => "нет записей для этого вида: нет ваших решений-аксиом (и \
+                                    полезных ловушек и приёмов Knowledge) без кандидата"
+                    .into(),
+                WorkKind::Tidy => {
+                    "нет записей для этого вида: дублей, противоречий и устаревшего не найдено"
+                        .into()
+                }
+                _ => "нет записей для этого вида".into(),
+            },
+            EmptyReason::Waiting => "прежняя работа этого вида ещё в очереди или идёт — новая \
+                                     не ставится, пока она не закрыта"
+                .into(),
+            EmptyReason::ManualLimit => {
+                format!("предел ручных запусков — {PACKAGES_PER_RUN} пакета вида за сутки (UTC)")
+            }
+            EmptyReason::OpenLimit => format!(
+                "предел открытых кандидатов — {}; разберите «Предложения»",
+                zam_store::proposals::PROPOSALS_OPEN_MAX
+            ),
+            EmptyReason::ProbeLimit => "предел проб на сегодня".into(),
+            EmptyReason::TidyLimit => format!(
+                "предел уборки на сегодня — {} кандидатов за сутки",
+                zam_store::tidy::NIGHT_MAX
+            ),
+            EmptyReason::Stopped => {
+                "запуск остановлен: сервер останавливается или режим вида сменился".into()
+            }
+        }
+    }
+}
+
+/// Причина пустого запуска `plan` (M7.7) — по состоянию после него, в порядке: остановка или
+/// смена режима, предел ручных пакетов, предел записей вида (пробы, уборка), предел открытых
+/// кандидатов в Rules; затем по пространствам запуска сборщик **без** отсева «отправлено в этом
+/// запуске» ([`kinds::settled`]): нашёл кандидатов там, где открыта прежняя работа вида, —
+/// [`EmptyReason::Waiting`], где нет — [`EmptyReason::Sent`]; не нашёл нигде —
+/// [`EmptyReason::NoRecords`]. Зовётся только у ручного запуска с нулём работ.
+pub async fn explain(ctx: &NightCtx, db: &Db, plan: &Plan) -> Result<EmptyReason, StoreError> {
+    let st = ctx.st();
+    let works = settings::load(&st.system, plan.user).await?;
+    let mode = settings::effective_mode(plan.kind, &works, &st.works()).0;
+    if ctx.stopping() || mode == WorksMode::Off {
+        return Ok(EmptyReason::Stopped);
+    }
+    if packages_left(db, plan).await? == 0 {
+        return Ok(EmptyReason::ManualLimit);
+    }
+    if kinds::room(plan.kind, ctx, db, plan).await? == Some(0) {
+        return Ok(match plan.kind {
+            WorkKind::Tidy => EmptyReason::TidyLimit,
+            _ => EmptyReason::ProbeLimit,
+        });
+    }
+    if plan.kind == WorkKind::Rules
+        && zam_store::proposals::counts(db).await?.rules >= zam_store::proposals::PROPOSALS_OPEN_MAX
+    {
+        return Ok(EmptyReason::OpenLimit);
+    }
+    let mut open: HashSet<Id> = HashSet::new();
+    for state in [WorkState::Queued, WorkState::Running] {
+        let ws = store::list(db, Some(state), Some(plan.kind), LIST_OPEN_MAX).await?;
+        open.extend(ws.into_iter().map(|w| w.space_id));
+    }
+    let settled = kinds::settled(db, plan.kind).await?;
+    let mut sent = false;
+    for space in kind_spaces(db, plan.kind, plan.only).await? {
+        if kinds::collect(plan.kind, ctx, plan.user, space, 1, &settled)
+            .await?
+            .is_empty()
+        {
+            continue;
+        }
+        if open.contains(&space) {
+            return Ok(EmptyReason::Waiting);
+        }
+        sent = true;
+    }
+    Ok(if sent {
+        EmptyReason::Sent
+    } else {
+        EmptyReason::NoRecords
+    })
+}
+
+/// Открытых работ вида, просматриваемых [`explain`] (на пространство — не больше одной, §6.3 п. 1).
+const LIST_OPEN_MAX: usize = 200;
+
+/// Ручной запуск в режиме агента: постановка сразу (работы ждут агента); ни одной — причина
+/// ([`explain`], M7.7).
+pub async fn manual_agent(
+    ctx: &NightCtx,
+    plan: &Plan,
+) -> Result<(Vec<Work>, Option<EmptyReason>), StoreError> {
     let db = ctx.st().users.get(plan.user).await?;
     store::expire(&db, zam_store::time::now()).await?;
-    agent_batch(ctx, &db, plan).await
+    let queued = agent_batch(ctx, &db, plan).await?;
+    let empty = if queued.is_empty() {
+        Some(explain(ctx, &db, plan).await?)
+    } else {
+        None
+    };
+    Ok((queued, empty))
 }
 
 /// Ручной запуск в режиме модели — тело учтённого запуска раннера (`spawn_tracked`): постановка
-/// и выполнение сразу, вне окна; сбой — WARN.
+/// и выполнение сразу, вне окна; сбой — WARN. Итог — в состоянии запуска [`manual_runs`] (M7.7):
+/// взятые работы, при нуле — причина ([`explain`]), при сбое — признак `failed`.
 pub async fn manual_model(ctx: NightCtx, plan: Plan) {
     let run = async {
         let db = ctx.st().users.get(plan.user).await?;
-        run_model(&ctx, &db, &plan).await
+        let taken = run_model(&ctx, &db, &plan).await?;
+        let empty = if taken.is_empty() {
+            Some(explain(&ctx, &db, &plan).await?)
+        } else {
+            None
+        };
+        Ok::<_, StoreError>((taken, empty))
     };
-    if let Err(e) = run.await {
+    let out = run.await;
+    if let Err(e) = &out {
         tracing::warn!(user = %plan.user, kind = plan.kind.as_str(), error = %e, "внутренние работы: ручной запуск не завершился");
+    }
+    if let RunKey::Manual(id) = plan.run {
+        manual_runs::finish(id, out.ok());
+    }
+}
+
+/// Состояние ручных запусков модели (M7.7, `GET /works/runs/{run}`): в памяти процесса — запуск
+/// живёт в нём же (учтённый запуск раннера); после перезапуска сервера прежних запусков нет (404).
+/// Хранится [`manual_runs::KEEP`] и не больше [`manual_runs::MAX`] запусков.
+pub mod manual_runs {
+    use std::collections::HashMap;
+    use std::sync::{LazyLock, Mutex};
+
+    use jiff::{SignedDuration, Timestamp};
+    use zam_core::Id;
+    use zam_store::works::WorkKind;
+
+    use super::EmptyReason;
+
+    /// Сколько хранится законченный запуск.
+    pub const KEEP: SignedDuration = SignedDuration::from_hours(24);
+    /// Запусков в памяти — не больше (старые уходят первыми).
+    pub const MAX: usize = 256;
+
+    /// Ручной запуск модели: пользователь, вид, начало и конец, взятые работы, причина пустого
+    /// запуска; `failed` — запуск оборвал сбой хранилища (подробности — WARN журнала сервера).
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct ManualRun {
+        pub user: Id,
+        pub kind: WorkKind,
+        pub started_at: Timestamp,
+        pub finished_at: Option<Timestamp>,
+        pub works: Vec<Id>,
+        pub empty: Option<EmptyReason>,
+        pub failed: bool,
+    }
+
+    static RUNS: LazyLock<Mutex<HashMap<Id, ManualRun>>> = LazyLock::new(Default::default);
+
+    fn runs() -> std::sync::MutexGuard<'static, HashMap<Id, ManualRun>> {
+        RUNS.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Запуск `id` начат (до `spawn_tracked`); старые записи снимаются.
+    pub fn start(id: Id, user: Id, kind: WorkKind) {
+        let now = zam_store::time::now();
+        let mut m = runs();
+        m.retain(|_, r| r.finished_at.is_none_or(|f| now.duration_since(f) < KEEP));
+        while m.len() >= MAX {
+            let Some(oldest) = m.iter().min_by_key(|(_, r)| r.started_at).map(|(k, _)| *k) else {
+                break;
+            };
+            m.remove(&oldest);
+        }
+        m.insert(
+            id,
+            ManualRun {
+                user,
+                kind,
+                started_at: now,
+                finished_at: None,
+                works: Vec::new(),
+                empty: None,
+                failed: false,
+            },
+        );
+    }
+
+    /// Запуск `id` не начат (сервер останавливается): записи нет.
+    pub fn forget(id: Id) {
+        runs().remove(&id);
+    }
+
+    /// Запуск `id` закончен: взятые работы и причина пустого запуска; `None` — сбой.
+    pub(super) fn finish(id: Id, out: Option<(Vec<Id>, Option<EmptyReason>)>) {
+        if let Some(r) = runs().get_mut(&id) {
+            r.finished_at = Some(zam_store::time::now());
+            match out {
+                Some((works, empty)) => {
+                    r.works = works;
+                    r.empty = empty;
+                }
+                None => r.failed = true,
+            }
+        }
+    }
+
+    /// Запуск `id` (`None` — нет или уже снят).
+    pub fn get(id: Id) -> Option<ManualRun> {
+        runs().get(&id).cloned()
     }
 }
 

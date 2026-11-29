@@ -25,10 +25,15 @@
 //!   (токену — 403); `[works] enabled = false` — 409 `/problems/works-disabled` (решение 76);
 //!   действующий режим вида `off` — 409 `code: works_off` с причиной; предел ручных запусков
 //!   ([`crate::works::queue::PACKAGES_PER_RUN`] пакетов вида за сутки UTC) исчерпан — 409
-//!   `code: manual_limit`. Режим `agent` — 200 `{mode, run: null, queued: [j:…]}` (работы ждут
-//!   агента); `model` — 202 `{mode, run: "manual:<id>", queued: []}`: выполнение сразу, вне окна,
-//!   учтённым запуском ночного исполнителя (`NightRunner::spawn_tracked`; сервер
-//!   останавливается — 503).
+//!   `code: manual_limit`. Режим `agent` — 200 `{mode, run: null, queued: [j:…], packages,
+//!   empty_reason, empty_text}` (работы ждут агента; ни одной — причина, M7.7); `model` — 202
+//!   `{mode, run: "manual:<id>", queued: []}`: выполнение сразу, вне окна, учтённым запуском
+//!   ночного исполнителя (`NightRunner::spawn_tracked`; сервер останавливается — 503); итог —
+//!   `GET /works/runs/{run}` ([`run_state`]).
+//! - `GET /works/runs/{run}` (M7.7, признак `works_result_reasons`) — состояние ручного запуска
+//!   модели: идёт или закончен, взятые работы и при нуле — причина ([`queue::EmptyReason`]).
+//! - Признак `works_result_reasons` (M7.7): у работы `GET /works` — `space_name`, `space_kind`,
+//!   у элемента — `space`, `space_name` ([`Places`]); у `bad_json` — `result.json_errors`.
 //! - `POST /works/{id}/result {items?, skip?, session_id?}` (`id` — `j:<id>` или id; нужно
 //!   `items` или `skip`, прочие поля — 400) — итог работы (§6.3 п. 4): только от сессии,
 //!   захватившей её (`running`; `X-Zam-Session` или `session_id`), иначе 409
@@ -115,9 +120,54 @@ fn parse_kind(s: &str) -> Result<WorkKind, ApiError> {
     })
 }
 
+/// Где записи работ (M7.7, признак `works_result_reasons`): имя и вид пространств базы и
+/// пространство записи каждого элемента (у кандидата в Rules запись — в решении или Knowledge, а
+/// работа — в Rules).
+#[derive(Debug, Default)]
+pub struct Places {
+    spaces: HashMap<Id, (SpaceKind, String)>,
+    refs: HashMap<String, Id>,
+}
+
+impl Places {
+    /// Пространства базы `db` и записей элементов работ `works` — два чтения на ответ.
+    pub async fn of(db: &zam_store::Db, works: &[Work]) -> Result<Places, ApiError> {
+        let spaces = zam_store::list_spaces(db)
+            .await?
+            .into_iter()
+            .map(|s| (s.id, (s.kind, s.name)))
+            .collect();
+        let targets: Vec<String> = works
+            .iter()
+            .flat_map(|w| w.items.iter().map(|i| i.target.clone()))
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let refs = store::ref_spaces(db, &targets).await?;
+        Ok(Places { spaces, refs })
+    }
+
+    /// Имя пространства (агенту — с маской) и его вид.
+    fn space(&self, id: Id, mask: bool) -> (Value, Value) {
+        match self.spaces.get(&id) {
+            Some((kind, name)) => {
+                let name = if mask {
+                    agent_view::mask(name).into_owned()
+                } else {
+                    name.clone()
+                };
+                (json!(name), json!(kind.as_str()))
+            }
+            None => (Value::Null, Value::Null),
+        }
+    }
+}
+
 /// Работа как JSON: `id` — `j:<id>`; `items` — ссылки, ревизии, виды и заголовки кандидатов
-/// (без текста пакета); агенту (`mask`) — заголовки и итог с маской.
-pub fn work_json(w: &Work, mask: bool) -> Value {
+/// (без текста пакета); агенту (`mask`) — заголовки и итог с маской. С M7.7 (признак
+/// `works_result_reasons`) — имя и вид пространства работы (`space_name`, `space_kind`) и у
+/// элемента — пространство его записи (`space`, `space_name`; не найдено — `null`).
+pub fn work_json(w: &Work, mask: bool, places: &Places) -> Value {
     let items: Vec<Value> = w
         .items
         .iter()
@@ -127,9 +177,13 @@ pub fn work_json(w: &Work, mask: bool) -> Value {
             } else {
                 i.title.clone()
             };
-            json!({"n": i.n, "target": i.target, "rev": i.rev, "kind": i.kind, "title": title})
+            let space = places.refs.get(&i.target).copied();
+            let space_name = space.map_or(Value::Null, |s| places.space(s, mask).0);
+            json!({"n": i.n, "target": i.target, "rev": i.rev, "kind": i.kind, "title": title,
+                   "space": space, "space_name": space_name})
         })
         .collect();
+    let (space_name, space_kind) = places.space(w.space_id, mask);
     let mut result = w.result.clone().unwrap_or(Value::Null);
     if let Value::Object(o) = &mut result {
         // служебные поля приёма: ответ исполнителю — копия итога, отпечаток тела — сверка повтора
@@ -144,6 +198,8 @@ pub fn work_json(w: &Work, mask: bool) -> Value {
         "id": format!("j:{}", w.id),
         "kind": w.kind.as_str(),
         "space": w.space_id,
+        "space_name": space_name,
+        "space_kind": space_kind,
         "mode": w.mode.as_str(),
         "origin": w.origin.as_str(),
         "night": w.night.map(|d| d.to_string()),
@@ -260,8 +316,9 @@ pub async fn list(
     let works = store::list(&db, state, kind, limit).await?;
     let u = settings::load(&st.system, user).await?;
     let mask = agent_view::masks(&p);
+    let places = Places::of(&db, &works).await?;
     let mut out = json!({
-        "works": works.iter().map(|w| work_json(w, mask)).collect::<Vec<_>>(),
+        "works": works.iter().map(|w| work_json(w, mask, &places)).collect::<Vec<_>>(),
         "modes": modes_json(&u, &st),
     });
     if let Some(pz) = paused_json(&p, &u) {
@@ -425,6 +482,13 @@ pub async fn run(
     }
     let b: RunBody = json_body(body)?;
     let kind = parse_kind(&b.kind)?;
+    if !kind.is_nightly() {
+        // объяснение — работа на одно предложение (M7.7 §13.4), не запуск вида
+        return Err(ApiError::BadRequest(
+            "kind: explain ставит кнопка «Объяснить» в «Предложениях» (POST /proposals/{id}/explain)"
+                .into(),
+        ));
+    }
     let user = crate::auth::target_user(&st, &p, &headers).await?.id;
     let db = st.users.get(user).await?;
     let only = match b.space.as_deref() {
@@ -459,24 +523,82 @@ pub async fn run(
     }
     if mode == WorksMode::Agent {
         let ctx = NightCtx::new(st.clone());
-        let queued = queue::manual_agent(&ctx, &plan).await?;
-        return Ok((
-            StatusCode::OK,
-            Json(json!({
-                "mode": "agent",
-                "run": Value::Null,
-                "queued": queued.iter().map(|w| format!("j:{}", w.id)).collect::<Vec<_>>(),
-            })),
-        ));
+        let (queued, empty) = queue::manual_agent(&ctx, &plan).await?;
+        let mut out = json!({
+            "mode": "agent",
+            "run": Value::Null,
+            "queued": queued.iter().map(|w| format!("j:{}", w.id)).collect::<Vec<_>>(),
+            "packages": queued.len(),
+        });
+        empty_json(&mut out, kind, empty);
+        return Ok((StatusCode::OK, Json(out)));
     }
-    // модель — сразу, учтённым запуском раннера: контекст строит раннер, сюда — только данные
-    st.night
+    // модель — сразу, учтённым запуском раннера: контекст строит раннер, сюда — только данные;
+    // итог — состояние запуска (`GET /works/runs/{run}`, M7.7)
+    queue::manual_runs::start(run, user, kind);
+    if st
+        .night
         .spawn_tracked(move |ctx| queue::manual_model(ctx, plan))
-        .map_err(|_| ApiError::ShuttingDown { retry_after_s: 5 })?;
+        .is_err()
+    {
+        queue::manual_runs::forget(run);
+        return Err(ApiError::ShuttingDown { retry_after_s: 5 });
+    }
     Ok((
         StatusCode::ACCEPTED,
         Json(json!({"mode": "model", "run": format!("manual:{run}"), "queued": []})),
     ))
+}
+
+/// Причина пустого запуска (M7.7, признак `works_result_reasons`): `empty_reason` — код,
+/// `empty_text` — строка для человека; работы есть — оба `null`.
+fn empty_json(out: &mut Value, kind: WorkKind, empty: Option<queue::EmptyReason>) {
+    out["empty_reason"] = json!(empty.map(queue::EmptyReason::as_str));
+    out["empty_text"] = json!(empty.map(|e| e.text(kind)));
+}
+
+/// `GET /works/runs/{run}` (M7.7, признак `works_result_reasons`; `run` — `manual:<id>` или id
+/// из ответа `POST /works/run` режима модели) → `{run, kind, state, started_at, finished_at,
+/// packages, works, empty_reason, empty_text}`: `state` — `running` | `done` | `failed` (сбой
+/// хранилища, подробности — в журнале сервера); `works` — работы, взятые запуском (`j:…`); ни
+/// одной — причина одной строкой. Только человек своего пользователя (администратор — с
+/// `X-Zam-User`), токену — 403; чужой, неизвестный или прошедший больше суток запуск (и любой
+/// после перезапуска сервера — состояние в памяти процесса) — 404.
+pub async fn run_state(
+    State(st): State<AppState>,
+    p: Principal,
+    headers: HeaderMap,
+    Path(raw): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    if !p.is_human() {
+        return Err(ApiError::Forbidden);
+    }
+    let s = raw.trim();
+    let id: Id = s
+        .strip_prefix("manual:")
+        .unwrap_or(s)
+        .parse()
+        .map_err(|_| ApiError::BadRequest("run: manual:<id>".into()))?;
+    let user = crate::auth::target_user(&st, &p, &headers).await?.id;
+    let r = queue::manual_runs::get(id)
+        .filter(|r| r.user == user)
+        .ok_or(ApiError::NotFound)?;
+    let state = match (r.finished_at, r.failed) {
+        (None, _) => "running",
+        (Some(_), true) => "failed",
+        (Some(_), false) => "done",
+    };
+    let mut out = json!({
+        "run": format!("manual:{id}"),
+        "kind": r.kind.as_str(),
+        "state": state,
+        "started_at": zam_store::time::fmt_ts(r.started_at),
+        "finished_at": r.finished_at.map(zam_store::time::fmt_ts),
+        "packages": r.works.len(),
+        "works": r.works.iter().map(|w| format!("j:{w}")).collect::<Vec<_>>(),
+    });
+    empty_json(&mut out, r.kind, r.empty);
+    Ok(Json(out))
 }
 
 /// Сколько итог ждёт замка работы, пока принимается другой итог той же работы.

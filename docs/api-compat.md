@@ -106,6 +106,10 @@
 | `mcp_error_meta` | M7.6 §9.3 п. 5 | Результат MCP `isError: true` — `_meta: {"zeroaimemory/problem": {status, type, code?}}`: у ответа REST — его статус, `type` и `code` problem, у отказа инструмента — его статус и `about:blank`, у неверных аргументов — 400, у сбоя — 500; текст ошибки прежний (раздел «Код ошибки MCP» ниже). Сервер без флага `_meta` не пишет. |
 | `link_space_path` | M7.6 §9.3 п. 7 | `[[<пространство>:<путь>]]` у `src` и `dst` `POST /edges`, в `links[].target` insight и в MCP `memory_link`: префикс по правилу CLI, заметка — в этом пространстве базы пользователя запроса (иное — 422); 422 «не найдена» — с подсказкой «укажите n:<id> или [[пространство:путь]]» (раздел «`[[пространство:путь]]` в связях» ниже). Сервер без флага такой `dst` ищет как имя в пространстве источника (422), `src` — 400. |
 | `admin_works_settings` | M7.6 §9.9 | Настройки сервера внутренних работ в WebUI: `GET/PATCH /admin/works/settings` (только сессия администратора) — все ключи `[works]` с действующим значением, значением файла и источником; значение из WebUI сильнее файла, `null` — вернуть к файлу, `rev` — 409 при чужой правке; применение без перезапуска; аудит `admin.works.settings`. `GET /admin/works` — ещё `ceiling`, `settings` и в строке `limits`, `limit`; `works.model.blocked` и причина `blocked` действующего режима — адрес подключения запрещён администратором (раздел «Настройки сервера внутренних работ» ниже). Сервер без флага на маршрут отвечает 404, полей нет. |
+| `works_result_reasons` | M7.7 §13.2 | Понятные итоги внутренних работ: у работы `GET /works` — `space_name`, `space_kind`, у элемента — `space`, `space_name` (пространство его записи); у `bad_json` — `result.json_errors: [{attempt, kind, line, column, detail, at}]` без текста ответа, у строки `GET /works/calls` — `json_error` своей попытки; ответ `POST /works/run` агента — ещё `packages`, `empty_reason`, `empty_text`; `GET /works/runs/{run}` — состояние ручного запуска модели (работы и причина пустого запуска). `result.rejected: [{n, target, rev, reason}]` — как раньше, у агента и модели (раздел «Итоги внутренних работ» ниже). Сервер без флага полей не отдаёт, на маршрут отвечает 404. |
+| `proposals_workbench` | M7.7 §13.3 | Рабочее место разбора «Предложений»: у карточки уборки — `related` и `record_facts` (живое состояние записей, ссылки на файлы, связанные записи), операция `confirm` (гипотеза → `theorem` с доказательством-ссылкой), `verify_refs` у «Применить» (`append`, `confirm`) и «Отклонить» («Запись верна») кандидата `stale` — ответ `verified`; у кандидата в Rules — `overlap` и пространство источников, «Дописать в правило» — `accept {append_to}` (раздел «Рабочее место разбора предложений» ниже). |
+| `proposals_explain` | M7.7 §13.4 | «Объяснить» в «Предложениях»: `POST /proposals/{id}/explain {buttons?, again?}` — понятное человеку объяснение предложения подключённой моделью (сервер ждёт ответа) или агентом (работа вида `explain` в очередь), `POST /proposals/{id}/explain/cancel` — «Отмена»; у карточки `GET /proposals/{id}` — поле `explain` (режим, расход за сутки, сохранённое объяснение, последняя работа); ключ `[works] explain_daily`; «Запись верна» снимает только текущее подозрение (раздел «Объяснить и подтверждение записи» ниже). Сервер без флага на маршрут отвечает 404, поля нет. |
+| `search_terms_first` | M7.7 §13.7 | Термины словаря первыми в выдаче `POST /search` (`brief`, `notes`, `chunks`; MCP `memory_search` и `zam search` — тот же код), формат ответа прежний: имя или псевдоним действующего термина области поиска есть в запросе целым словом или фразой (аббревиатура — с учётом регистра, код и идентификаторы — не в счёт) — карточка термина из найденных кандидатов идёт первой, сразу после выжимок `kind: "cache"`; не больше двух терминов, между ними — по `score`; `score` прежний, поэтому `items` с флагом могут идти не по убыванию `score`; термин занимает место в `top_k` и `budget_tokens`. Ключ `search.terms_first` (`ZAM_SEARCH__TERMS_FIRST`; по умолчанию `true`, `false` — общий порядок). Сервер без флага порядок по терминам не меняет. |
 
 Правило для разработки сервера: задача, которая вводит возможность или ключ конфигурации,
 добавляет строку в `FEATURES` (`crates/zam-server/src/api/health.rs`) и строку в эту таблицу;
@@ -1320,7 +1324,8 @@ next}`, новые первыми; фильтры — запросом к сер
 - `GET /admin/works/settings` → `{rev, fields}`: `fields` — по ключу `[works]` (`enabled`,
   `default_mode`, `model_access`, `allow_loopback`, `max_daily_tokens`, `max_monthly_tokens`,
   `max_parallel`, `call_timeout_s`, `batch_records`, `at`, `tz`, `window_min`, `check`,
-  `check_max_min`) объект `{value, file, source, applies, options?, min?, max?}`: действующее
+  `check_max_min`; с 0.0.20-m7.7 — `explain_daily` и `stale_fresh_hours`) объект `{value, file,
+  source, applies, options?, min?, max?}`: действующее
   значение, значение конфигурации (файл, окружение), `source` — `webui` (задано в WebUI) или
   `config`, `applies` — `next_call` (со следующего обращения или запуска) или `next_night` (со
   следующего планирования ночи: `at`, `tz`, `window_min`, `check`); перезапуск не нужен ни
@@ -1344,6 +1349,133 @@ next}`, новые первыми; фильтры — запросом к сер
   разрешит снова — режим модели действует без правки пользователя. Без DNS: имя — по классу,
   сохранённому при закреплении; имя, которое теперь разрешается в запрещённый адрес, —
   пауза `blocked` при обращении, как раньше.
+
+## Итоги внутренних работ (`works_result_reasons`)
+
+С 0.0.20-m7.7 (спецификация M7 §13.2, флаг `works_result_reasons`). Поля аддитивные: клиент без
+флага их не ждёт; формат прежних полей не меняется.
+
+- **Где записи.** У работы `GET /works` — `space_name` (имя решения, `Knowledge`, `Rules`) и
+  `space_kind` (`solution` | `knowledge` | `rules`); у элемента `items[]` — `space` (id
+  пространства его записи; у кандидата в Rules запись — в решении или Knowledge, а работа — в
+  Rules) и `space_name`; не найдено — `null`. Токену имена — с маской `‹secret›`, как заголовки.
+- **Причины отказов** — `result.rejected: [{n, target, rev, reason}]` у работ агента и модели
+  (так было и раньше; число отказов — длина массива), отказы исполнителя — `result.skip: [{n,
+  target, rev, why}]`, без итога — `result.skipped: [{n, target, rev}]`; текстов записей в итоге
+  нет.
+- **Причина `bad_json`** (ответ модели не разобран как JSON-объект и после повтора; работа
+  `failed`, `error_class = bad_json`) — `result.json_errors: [{attempt, kind, line, column,
+  detail, at}]`, по попытке: `kind` — `syntax` | `eof` | `data` (категории разбора) | `no_object`
+  (нет ни блока `json`, ни `{`) | `unclosed` (`{` без пары — ответ оборван) | `not_object` (JSON
+  — не объект); `line`, `column` — позиция в найденном JSON (с 1; у `no_object`, `unclosed`,
+  `not_object` — `null`); `detail` — что не так, фраза из закрытого набора («лишняя запятая перед
+  } или ]») или `null`; `at` — время строки журнала отправок этого ответа. **Текста ответа нет.**
+  Ответ — JSON, но не по схеме итога — как раньше `result.error` (наша фраза).
+- **Журнал отправок** `GET /works/calls` — у строки `json_error`: причина попытки (`{attempt,
+  kind, line, column, detail}`) у ответа работы `bad_json`, иначе `null`.
+- **Ручной запуск.** `POST /works/run` агента (200) — ещё `packages` (поставлено работ),
+  `empty_reason` и `empty_text` (при нуле; иначе `null`). Модель (202 `{run: "manual:<id>"}`) —
+  состояние запуска `GET /works/runs/{run}` (`manual:<id>` или id; только человек своего
+  пользователя, администратор — с `X-Zam-User`; токену — 403) → `{run, kind, state: running |
+  done | failed, started_at, finished_at, packages, works: [j:…], empty_reason, empty_text}`;
+  `failed` — сбой сервера (подробности — в его журнале). Состояние — в памяти процесса, сутки:
+  после перезапуска сервера, для чужого и неизвестного запуска — 404. Коды `empty_reason`:
+  `sent_today` (подходящие записи уже были в пакетах вида сегодня — следующие пойдут ночью),
+  `no_records`, `work_open` (прежняя работа вида в пространстве ещё в очереди или идёт),
+  `manual_limit`, `open_limit` (открытых кандидатов в Rules — предел), `probe_limit`,
+  `tidy_limit`, `stopped` (сервер останавливается или режим вида сменился); `empty_text` — та же
+  причина строкой для человека.
+
+## Рабочее место разбора предложений (`proposals_workbench`)
+
+С 0.0.20-m7.7 (спецификация M7 §13.3, флаг `proposals_workbench`). Поля и тела — аддитивные:
+клиент без флага их не шлёт и не ждёт; формат прежних полей не меняется, MCP не меняется.
+
+- **Карточка уборки** `GET /proposals/{id}` (`type: tidy`) — ещё `related` (связанные записи,
+  которые видел исполнитель: `[{ref, rev, kind, insight_kind, space, title, l1, status, certainty,
+  human_decision, created_at}]`; у предложений до 0.0.20 — `null`) и `record_facts` — живое
+  состояние каждой записи предложения: `{ref, live, rev, space, space_name, space_kind, kind,
+  insight_kind, status, certainty, title, head (первые строки, до 400 символов), created_at,
+  updated_at, usage {shown, opened, useful, useless}, files: [{path, symbol, state, stale_at,
+  stale_reason, recorded_at}], related: [{ref, rev, title, kind, insight_kind, certainty, status,
+  space, space_name, space_kind, created_at, why}]}`; удалённая запись — `{ref, live: false}`.
+  `why` — почему запись связана: `link:<тип>` (явная связь в любую сторону, кроме замещения) и
+  `files:<путь>` (более поздняя запись с теми же файлами). У записей `records` — ещё
+  `created_at`. Токену — с маской `‹secret›`.
+- **Операция `confirm`** уборки (`payload.op`): `{op: "confirm", target, evidence}` — гипотеза
+  (`certainty = hypothesis`) становится `theorem`, доказательство `data.evidence {checked, method,
+  result}` ссылается на `evidence` — более позднюю связанную запись `theorem`/`axiom`.
+  Исполнитель предлагает её, только если такая запись есть среди `related` кандидата (её нет —
+  операции нет в `ops`). Клиент, не знающий операции, показывает её как неизвестную.
+- **«Применить»** `POST /proposals/{id}/accept` — ещё `verify_refs: true` у `append` и `confirm`
+  кандидата «возможно устарело» (`candidate: stale`): после операции ссылки на файлы записи
+  снова `ok` (хэш — от следующего сообщения хуков); ответ — `verified: N`. У прочих — 400.
+- **«Запись верна»** `POST /proposals/{id}/decline {note?, verify_refs: true}` — только у
+  `candidate: stale`: отказ, ссылки `stale` записей кандидата снова `ok` (ссылки других записей
+  на те же пути не меняются), `decision_note` — «запись верна — ссылки на файлы подтверждены»
+  (с причиной человека — она и эта пометка в скобках), ответ — `verified: N`; аудит
+  `proposal.decline` — с `verified`.
+- **Карточка кандидата в Rules** — ещё `overlap: [{node: "n:<id>", path, rev, head, reason,
+  score}]`: правила Rules, с которыми кандидат пересекается (`reason`: `title` — тот же
+  заголовок, `vector` — dense-косинус от 0,60, `words` — общие слова, коэффициент Дайса от 0,25;
+  до трёх, у открытого кандидата), у источников `sources[]` — ещё `space`, `space_name`,
+  `space_kind`, у записей журнала — `insight_kind`, `certainty`, `created_at`.
+- **«Дописать в «<правило>»»** — `POST /proposals/{id}/accept {append_to: "n:<id>", content?}`:
+  текст кандидата (или поправленный) дописывается к заметке Rules тем же кодом, что правка
+  заметки в WebUI (новая ревизия от имени человека, сообщение — «из предложения o:<id> (…)»);
+  предложение `accepted`, `result_ref` — эта заметка, `decision_note` — «дописано в
+  rules:/<путь>»; ответ `{proposal, note}`. Не заметка Rules или удалена — 422; с `path` — 400.
+- **Сборщик уборки** (без новых полей): ссылки `stale` у `failure` и при изменении всех файлов в
+  первые `[works] stale_fresh_hours` (24) часов после записи — слабый сигнал (сигнал элемента
+  `stale_weak`): сам кандидата не делает. В пакете вида `tidy` — сигналы `stale_file`,
+  `recorded_at`, `stale_weak`, `related`.
+
+## Объяснить и подтверждение записи (`proposals_explain`)
+
+С 0.0.20-m7.7 (спецификация M7 §13.4, флаг `proposals_explain`). Поля и маршруты — аддитивные:
+клиент без флага их не шлёт и не ждёт; MCP 11 не меняется (схема `memory_recall` — без нового
+значения `kind`: объяснение агент берёт пакетом `event=work` без `kind`).
+
+- **`POST /proposals/{id}/explain {buttons?: [{label, consequence}], again?: bool}`** — только
+  человек за себя (сессия WebUI; токену и администратору с `X-Zam-User` другого — 403:
+  объяснение тратит токены пользователя). `buttons` — подписи и последствия кнопок карточки (до
+  6, подпись до 120 символов) — их разбирает объяснение; без них — общие подписи. Сохранённое
+  объяснение без `again` — 200 `{explain, cached: true}` без обращения. Исполнитель — действующий
+  режим вида `explain` (`works.kind.explain`, иначе общий режим): модель — работа `explain`
+  (`mode = model`) выполняется сразу, сервер ждёт ответа (срок — `[works] call_timeout_s`) и
+  отвечает 200 `{explain, cached: false}` с итогом; агент — 202, работа в очереди. Отказы: решено
+  — 409 `code: not_open`; запись уборки изменилась — 409 `code: stale`; режим `off` или
+  `[works] explain_daily = 0` — 409 `code: explain_off` с `reason`; объяснение уже готовится —
+  409 `code: explain_running`; объяснений за сутки UTC `explain_daily` (поставленных работ,
+  модель и агент) — 409 `code: explain_limit`; сервер останавливается — 503. Аудит
+  `proposal.explain {id, type, mode, work, again}`.
+- **`POST /proposals/{id}/explain/cancel`** → `{explain, cached: false}`: у модели обращение
+  бросается (строка журнала отправок `aborted`), работа `cancelled` (`error_class =
+  user_cancel`), сервер ждёт закрытия до 5 с; у агента работа снимается из очереди (итог агента
+  после этого — 409 `/problems/work-not-claimed`). Нечего отменять — состояние как есть.
+- **Поле `explain` карточки** `GET /proposals/{id}`: `{mode: off | agent | model, reason, model,
+  timeout_s, daily: {used, limit}, explanation, work}`; `reason` — причина `off` действующего
+  режима (`disabled`, `model_access_off`, `no_model`, `blocked`, `paused`, `explain_off` —
+  предел 0) или `null`; `explanation` — сохранённое `{about, why, actions: [{button, effect}],
+  advice, confidence: высокая | средняя | низкая, check: [..], words, author_kind: model | agent,
+  author: model:<имя> | <сессия>, model, at, work: j:<id>}` или `null`; `work` — последняя работа
+  объяснения `{id, state, mode, error_class, error, json_errors, skip_reason, created_at,
+  finished_at}` или `null` (`bad_json` — причины обеих попыток без текста ответа или `error` —
+  ответ не по схеме; `user_cancel`, `aborted` — остановка сервера, `skip` — исполнитель
+  отказался, классы ошибок обращения — как у работ). Токену — с маской `‹secret›`.
+- **Вид работы `explain`** в `GET /works`, `GET /works/calls`, строке дайджеста («объяснения N»)
+  и `works.kind.explain` настроек; элемент — предложение `o:<id>` (`items[0].target`), у уборки
+  `refs` — его записи с ревизиями (запись изменилась — работа снимается, `stale`). Итог агента —
+  `{n, about, why, actions, advice, confidence, check}`: все поля, не больше 250 слов — иначе
+  отказ с причиной. `POST /works/run {kind: explain}` — 400 (объяснение — только кнопкой).
+  Незакрытые объяснения модели после перезапуска сервера — `cancelled` (`aborted`).
+- **«Запись верна»** (`decline {verify_refs: true}`) — отказ помечается `payload.verified_refs`
+  и относится к состоянию файлов на момент решения: если после `decided_at` ссылка записи на
+  файл снова `stale` (хуки прислали новый хэш), отсев снимается (`payload.reopened_at`,
+  `dedup_key = NULL`) — запись снова может стать кандидатом «возможно устарело», в той же
+  ревизии тоже; статус и решение остаются. Прочие отказы — навсегда, как раньше.
+- **Конфигурация** `[works]`: `explain_daily` (0..=1000, 20) и `stale_fresh_hours` (0..=720,
+  24) — оба в настройках сервера WebUI (`admin_works_settings`).
 
 ## Версии компонентов (`health_components`)
 

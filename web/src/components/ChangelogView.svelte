@@ -12,7 +12,8 @@
   // M7.3 (спецификация §6.14 п. 3, решение 85): лента без карточки — «Изменить» открывает правку в
   // широком окне формы (`EditPanel` с `dialog`): окно на виду при любой прокрутке ленты, вопрос о
   // несохранённом задаёт окно, переход по адресу — стек проверок ухода. Запись из адреса — сверху
-  // («Открытая запись»), на виду и в фокусе её заголовка (п. 2).
+  // («Открытая запись»), на виду и в фокусе её заголовка (п. 2); «✕» у неё (M7.7, решение 176) —
+  // лента без записи в адресе (заменой адреса), фокус — на заголовок записи в ленте.
   import { tick, untrack } from 'svelte';
   import EditPanel from './EditPanel.svelte';
   import Notice from './Notice.svelte';
@@ -22,6 +23,8 @@
   import { trashAsk } from '../lib/entryTrash';
   import { focusNow, focusSoon } from '../lib/focus';
   import { AUTHOR_TEXT, CHANGELOG_KINDS, dataStr, fmtTime } from '../lib/journals';
+  import { go } from '../lib/router';
+  import { canWrite } from '../lib/spaceAccess.svelte';
 
   interface Props {
     user: string;
@@ -32,6 +35,8 @@
   }
 
   let { user, space, entry, onexpired }: Props = $props();
+  // права (M7.7 §13.6): участнику `ro` общего решения действия записи не показываются
+  let writable = $derived(canWrite(user, space));
 
   const PAGE = 50;
 
@@ -96,6 +101,14 @@
       focus(u, id);
     });
   });
+
+  /** «✕» открытой записи: лента без записи в адресе (заменой — запись истории не добавляется). */
+  async function closeFocused() {
+    const id = focused?.id;
+    go({ name: 'journal', user, space, journal: 'changelog', entry: null }, { replace: true });
+    await tick();
+    if (id && !entry) focusNow(root?.querySelector(`.feed [data-entry="${CSS.escape(id)}"] h3`));
+  }
 
   async function focus(u: string, id: string | null) {
     focused = null;
@@ -256,10 +269,12 @@
         {#each v as x, i (i)}<code>{x}</code>{/each}
       </div>
     {/each}
-    <div class="row actions">
-      <button type="button" class="small-btn" aria-label="Изменить «{e.title}»" onclick={() => startEdit(e)}>Изменить</button>
-      <button type="button" class="small-btn danger" aria-label="Удалить «{e.title}»" onclick={() => askDelete(e)}>Удалить</button>
-    </div>
+    {#if writable}
+      <div class="row actions">
+        <button type="button" class="small-btn" aria-label="Изменить «{e.title}»" onclick={() => startEdit(e)}>Изменить</button>
+        <button type="button" class="small-btn danger" aria-label="Удалить «{e.title}»" onclick={() => askDelete(e)}>Удалить</button>
+      </div>
+    {/if}
     {#if cardError[e.id]}<p class="error" role="alert">{cardError[e.id]}</p>{/if}
   </article>
 {/snippet}
@@ -280,7 +295,7 @@
       </label>
       <button type="submit">Применить</button>
     {/if}
-    <button type="button" class="toggle" aria-pressed={trash} onclick={toggleTrash}>Корзина</button>
+    {#if writable || trash}<button type="button" class="toggle" aria-pressed={trash} onclick={toggleTrash}>Корзина</button>{/if}
   </form>
 
   <Notice text={notice} />
@@ -292,7 +307,10 @@
 
     {#if focused}
       <div class="focused">
-        <p class="muted small">Открытая запись</p>
+        <div class="row focused-head">
+          <p class="muted small">Открытая запись</p>
+          <button type="button" class="focused-x" aria-label="Закрыть открытую запись" title="Закрыть" onclick={closeFocused}>✕</button>
+        </div>
         {@render card(focused, true)}
       </div>
     {/if}
@@ -403,6 +421,25 @@
   .focused {
     margin-bottom: 16px;
     scroll-margin-top: calc(var(--header-h) + 8px);
+  }
+  .focused-head {
+    justify-content: space-between;
+    align-items: center;
+  }
+  .focused-head p {
+    margin: 0;
+  }
+  .focused-x {
+    padding: 2px 8px;
+    min-width: 32px;
+    min-height: 32px;
+    color: var(--muted);
+  }
+  @media (pointer: coarse) {
+    .focused-x {
+      min-width: 44px;
+      min-height: 44px;
+    }
   }
   .actions {
     margin-top: 6px;

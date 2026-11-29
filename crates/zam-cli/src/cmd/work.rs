@@ -2,7 +2,10 @@
 //! итог и возврат в очередь.
 //!
 //! - `zam work status` — режимы видов, очередь, последняя ночь, расход токенов модели (`GET
-//!   /works/usage`, `GET /works`).
+//!   /works/usage`, `GET /works`); у работы — пространство по имени (решение, Knowledge, Rules),
+//!   у законченной — итог строкой: счёт и причины отклонённых элементов, у `bad_json` — причины
+//!   разбора ответа без его текста (M7.7, признак `works_result_reasons`; старый сервер полей не
+//!   отдаёт — строка без них).
 //! - `zam work next [--kind K] [--budget N]` — пакет `POST /recall {event: "work"}`: захват
 //!   старейшей работы для сессии агента (`ZAM_SESSION` или сессия хуков); без сессии сервер
 //!   отвечает 400 — итог принимает только захватившая сессия.
@@ -79,11 +82,12 @@ pub fn status(ctx: &Ctx) -> Result<(), CliError> {
         .filter(|w| matches!(w["state"].as_str(), Some("queued" | "running")))
         .map(|w| {
             format!(
-                "{} {} [{}] {}",
+                "{} {} [{}] {}{}",
                 w["id"].as_str().unwrap_or("?"),
                 w["kind"].as_str().unwrap_or("?"),
                 w["state"].as_str().unwrap_or("?"),
                 w["mode"].as_str().unwrap_or("?"),
+                place(w),
             )
         })
         .collect();
@@ -116,7 +120,7 @@ pub fn status(ctx: &Ctx) -> Result<(), CliError> {
         .take(5)
     {
         out.push_str(&format!(
-            "  {} {} [{}] {}\n",
+            "  {} {} [{}] {}{}\n",
             w["id"].as_str().unwrap_or("?"),
             w["kind"].as_str().unwrap_or("?"),
             w["state"].as_str().unwrap_or("?"),
@@ -124,9 +128,94 @@ pub fn status(ctx: &Ctx) -> Result<(), CliError> {
                 .as_str()
                 .map(super::agent_time)
                 .unwrap_or_default(),
+            place(w),
         ));
+        if let Some(r) = outcome_line(w) {
+            out.push_str(&format!("    {r}\n"));
+        }
     }
     emit(out.as_bytes())
+}
+
+/// Пространство работы по имени (` · Проект`, ` · Knowledge`); сервер старше M7.7 имени не
+/// отдаёт — пусто.
+fn place(w: &Value) -> String {
+    w["space_name"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(|s| format!(" · {s}"))
+        .unwrap_or_default()
+}
+
+/// Причин отказа в строке итога — не больше (остальные — `--json`).
+const REASONS_SHOWN: usize = 3;
+
+/// Итог законченной работы строкой (M7.7): «принято 1, отклонено 2: <причина>; <причина>»; у
+/// `bad_json` — «ответ не JSON: 1) синтаксис, строка 2, столбец 1 — лишняя запятая; 2) нет
+/// JSON-объекта»; итога нет — `None`.
+fn outcome_line(w: &Value) -> Option<String> {
+    let r = &w["result"];
+    if let Some(errs) = r["json_errors"].as_array().filter(|a| !a.is_empty()) {
+        let parts: Vec<String> = errs
+            .iter()
+            .map(|f| format!("{}) {}", f["attempt"], json_fault_text(f)))
+            .collect();
+        return Some(format!("ответ не JSON: {}", parts.join("; ")));
+    }
+    if let Some(e) = r["error"].as_str() {
+        return Some(format!("ответ не по схеме итога: {e}"));
+    }
+    let n = |k: &str| r[k].as_array().map_or(0, Vec::len);
+    if !r.is_object() {
+        return None;
+    }
+    let mut s = format!("принято {}", n("accepted"));
+    let rejected = r["rejected"].as_array().cloned().unwrap_or_default();
+    if !rejected.is_empty() {
+        let reasons: Vec<&str> = rejected
+            .iter()
+            .take(REASONS_SHOWN)
+            .map(|x| x["reason"].as_str().unwrap_or("?"))
+            .collect();
+        let more = if rejected.len() > REASONS_SHOWN {
+            "; …"
+        } else {
+            ""
+        };
+        s.push_str(&format!(
+            ", отклонено {}: {}{more}",
+            rejected.len(),
+            reasons.join("; ")
+        ));
+    }
+    if n("skip") > 0 {
+        s.push_str(&format!(", отказ {}", n("skip")));
+    }
+    if n("skipped") > 0 {
+        s.push_str(&format!(", без итога {}", n("skipped")));
+    }
+    Some(s)
+}
+
+/// Причина неразобранного ответа (`result.json_errors[]`) без текста ответа.
+fn json_fault_text(f: &Value) -> String {
+    let what = match f["kind"].as_str() {
+        Some("syntax") => "синтаксис",
+        Some("eof") => "JSON оборван",
+        Some("data") => "данные не той формы",
+        Some("no_object") => "нет JSON-объекта",
+        Some("unclosed") => "объект не закрыт — ответ оборван",
+        Some("not_object") => "JSON — не объект",
+        _ => "не разобран",
+    };
+    let mut s = what.to_string();
+    if let (Some(l), Some(c)) = (f["line"].as_u64(), f["column"].as_u64()) {
+        s.push_str(&format!(", строка {l}, столбец {c}"));
+    }
+    if let Some(d) = f["detail"].as_str() {
+        s.push_str(&format!(" — {d}"));
+    }
+    s
 }
 
 /// `zam work next [--kind K] [--budget N]`.
@@ -260,5 +349,36 @@ mod tests {
             "{t}"
         );
         assert!(t.contains("n 2 i:x: нет"), "{t}");
+    }
+
+    /// M7.7: строка итога законченной работы — счёт и причины отказов (не больше трёх), у
+    /// `bad_json` — причины разбора; пространство — по имени.
+    #[test]
+    fn outcome_line_reasons_and_json_errors() {
+        let w = json!({"space_name": "Проект Альфа", "result": {
+            "accepted": [{"n": 1}], "skip": [], "skipped": [{"n": 6}],
+            "rejected": [
+                {"n": 2, "reason": "слов в вопросе 23 — нужно 4–20"},
+                {"n": 3, "reason": "дата в вопросе: спроси без даты"},
+                {"n": 4, "reason": "р3"}, {"n": 5, "reason": "р4"}]}});
+        assert_eq!(place(&w), " · Проект Альфа");
+        let t = outcome_line(&w).unwrap();
+        assert!(
+            t.starts_with("принято 1, отклонено 4: слов в вопросе 23 — нужно 4–20; дата"),
+            "{t}"
+        );
+        assert!(t.contains("р3; …") && !t.contains("р4"), "{t}");
+        assert!(t.ends_with(", без итога 1"), "{t}");
+        let w = json!({"result": {"json_errors": [
+            {"attempt": 1, "kind": "syntax", "line": 2, "column": 1,
+             "detail": "лишняя запятая перед } или ]"},
+            {"attempt": 2, "kind": "no_object", "line": null, "column": null, "detail": null}]}});
+        assert_eq!(place(&w), "");
+        assert_eq!(
+            outcome_line(&w).unwrap(),
+            "ответ не JSON: 1) синтаксис, строка 2, столбец 1 — лишняя запятая перед } или ]; \
+             2) нет JSON-объекта"
+        );
+        assert_eq!(outcome_line(&json!({"result": null})), None);
     }
 }

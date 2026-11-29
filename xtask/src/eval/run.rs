@@ -43,7 +43,8 @@ use serde_json::{Value, json};
 
 use super::compare::{Comparison, compare, compare_file};
 use super::corpus::{
-    Corpus, EVAL_SOLUTION, INSIGHT_REF, Kind, Lang, Note, Query, in_solution, is_long_path,
+    Corpus, EVAL_SOLUTION, INSIGHT_REF, Kind, Lang, Note, Query, TERM_REF, in_solution,
+    is_long_path,
 };
 use super::leaves::{LeafHit, SplitStats, chunk_leaves, leaf_cores, split_stats};
 use super::metrics::{
@@ -218,22 +219,28 @@ pub fn build_server(repo: &Path, server_bin: Option<&Path>) -> Result<PathBuf> {
     Ok(exe.parent().context("каталог zam-server")?.to_path_buf())
 }
 
-/// Попадания ответа поиска в порядке сервера: путь заметки или `insight:<key>` записи набора
-/// (`entry_keys`: id записи → ключ; чужая запись — `entry:<id>`). Ничьи баллов порядка не
+/// Попадания ответа поиска в порядке сервера: путь заметки, `insight:<key>` записи набора
+/// (`entry_keys`: id записи → ключ) или `term:<key>` термина корпуса (`term_keys`, M7.7 §13.7);
+/// чужая запись — `entry:<id>`. Ничьи баллов порядка не
 /// меняют (M7.5 §8.2 п. 2): порядок равных задаёт массив ответа — сервер ставит сдвинутую по
 /// `contradicts` запись перед источником и при равном балле. До M7.5 `order_ties` упорядочивал
 /// равные по пути (M6, задача 1a2: у равных порядок по случайному id записи), и гипотеза `r-08`
 /// обгоняла теорему.
-pub fn hits_of(v: &Value, entry_keys: &BTreeMap<String, String>) -> Vec<Hit> {
+pub fn hits_of(
+    v: &Value,
+    entry_keys: &BTreeMap<String, String>,
+    term_keys: &BTreeMap<String, String>,
+) -> Vec<Hit> {
     v["items"]
         .as_array()
         .map(|a| {
             a.iter()
                 .map(|i| Hit {
                     path: match i["entry_id"].as_str() {
-                        Some(id) => match entry_keys.get(id) {
-                            Some(k) => format!("{INSIGHT_REF}{k}"),
-                            None => format!("entry:{id}"),
+                        Some(id) => match (entry_keys.get(id), term_keys.get(id)) {
+                            (Some(k), _) => format!("{INSIGHT_REF}{k}"),
+                            (None, Some(k)) => format!("{TERM_REF}{k}"),
+                            (None, None) => format!("entry:{id}"),
                         },
                         None => i["path"].as_str().unwrap_or_default().to_string(),
                     },
@@ -269,6 +276,8 @@ pub struct Session {
     loaded_at: Option<Instant>,
     /// id записи журнала → ключ insight набора.
     entry_keys: BTreeMap<String, String>,
+    /// id записи-термина → ключ термина корпуса (M7.7 §13.7, [`Corpus::terms`]).
+    term_keys: BTreeMap<String, String>,
     /// id узла → путь заметки корпуса (ссылки `n:<id>` ответов `format: md`, eval M4).
     node_paths: BTreeMap<String, String>,
     /// Заметки с областью (M6 §11), которые [`Session::wait_indexed`] проверяет поиском с
@@ -374,6 +383,8 @@ const TOKEN_FILE: &str = "token.txt";
 const ENTRIES_FILE: &str = "entries.json";
 /// Соответствие id узлов и путей заметок корпуса.
 const NODES_FILE: &str = "nodes.json";
+/// Соответствие id записей-терминов и ключей терминов корпуса (M7.7 §13.7).
+const TERMS_FILE: &str = "terms.json";
 /// Бусты `certainty` выключены — второй проход `reliable_first`.
 pub const NO_CERTAINTY_BOOSTS: [(&str, &str); 3] = [
     ("search.boost_axiom", "1.0"),
@@ -506,6 +517,7 @@ impl Session {
                 .unwrap_or_default()
         };
         let entry_keys = saved_map(ENTRIES_FILE);
+        let term_keys = saved_map(TERMS_FILE);
         let node_paths = saved_map(NODES_FILE);
         Ok(Session {
             srv,
@@ -518,6 +530,7 @@ impl Session {
             server_config,
             loaded_at: None,
             entry_keys,
+            term_keys,
             node_paths,
             area_probes: Vec::new(),
             contradicts: true,
@@ -642,7 +655,8 @@ impl Session {
             }
         }
         self.save_nodes()?;
-        self.load_insights(&corpus.insights)
+        self.load_insights(&corpus.insights)?;
+        self.load_terms(&corpus.terms)
     }
 
     /// `/index/status`.
@@ -787,7 +801,7 @@ impl Session {
 
     /// Элементы выдачи в порядке сервера ([`hits_of`]).
     fn hits(&self, v: &Value) -> Vec<Hit> {
-        hits_of(v, &self.entry_keys)
+        hits_of(v, &self.entry_keys, &self.term_keys)
     }
 
     /// Выполняет запросы в режиме `mode`: основной поиск `mode = notes` и, по виду запроса,
@@ -1566,7 +1580,8 @@ mod tests {
             .into_iter()
             .map(|(a, b)| (a.to_string(), b.to_string()))
             .collect();
-        let hits = hits_of(&v, &keys);
+        let terms: BTreeMap<String, String> = [("e3".to_string(), "zam".to_string())].into();
+        let hits = hits_of(&v, &keys, &BTreeMap::new());
         let got: Vec<&str> = hits.iter().map(|h| h.path.as_str()).collect();
         assert_eq!(
             got,
@@ -1582,6 +1597,10 @@ mod tests {
         );
         assert_eq!(hits[3].sources, ["fts"]);
         assert!(hits[6].reranked && !hits[0].reranked);
+        // термин корпуса (M7.7 §13.7) — `term:<key>`
+        let hits = hits_of(&v, &keys, &terms);
+        assert_eq!(hits[6].path, "term:zam");
+        assert_eq!(hits[1].path, "insight:p08-t");
     }
 
     #[test]

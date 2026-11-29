@@ -1851,3 +1851,155 @@ async fn rules_near_duplicate_by_vector() {
     )
     .await;
 }
+
+// ---------------- M7.7 §13.3: карточка кандидата — рабочее место разбора ----------------
+
+/// M7.7 §13.3 (доработки владельца 14, 16): карточка кандидата — правила Rules, с которыми он
+/// пересекается (без модели — по словам), источники с пространством по имени, видом,
+/// надёжностью и временем записи; «Дописать в «<правило>»» — `accept {append_to}`: текст
+/// дописан к заметке Rules от имени человека с сообщением ревизии «из предложения o:<id>»,
+/// предложение `accepted` с `result_ref` этой заметки; не заметка Rules — 422.
+#[tokio::test]
+async fn rule_card_overlap_sources_and_append_to() {
+    let _g = SERIAL.lock().await;
+    let a = server("append-to", |_| {}).await;
+    let ruled = rule_note(
+        &a,
+        "process/os",
+        "# Процессы владельца\n\nПроцессы владельца (игры, редакторы) не завершай: занятый файл \
+         обходи, а не убивай процесс.",
+    )
+    .await;
+    let node = ruled["id"].as_str().unwrap().to_string();
+    let src = insight(&a, "knowledge", "decision", Some("axiom"), "Свои процессы").await;
+    let content = "Свои процессы: не завершай чужие процессы владельца; занятый файл обходи.";
+    let r = a
+        .tok_h(
+            &a.token,
+            Method::POST,
+            PROPOSALS,
+            Some(
+                json!({"type": "rule", "path": "process/own", "content": content,
+                        "reason": REASON, "basis": [src]}),
+            ),
+            &[("x-zam-session", S1)],
+        )
+        .await;
+    ok(&r, StatusCode::CREATED);
+    let o = r.json()["proposal"].as_str().unwrap().to_string();
+    let id = o.trim_start_matches("o:").to_string();
+    let r = a
+        .adm(Method::GET, &format!("{PROPOSALS}/{id}"), None, None)
+        .await;
+    ok(&r, StatusCode::OK);
+    let c = r.json();
+    let ov = c["overlap"].as_array().unwrap();
+    assert_eq!(ov.len(), 1, "{c}");
+    assert_eq!(ov[0]["node"], format!("n:{node}"));
+    assert_eq!(ov[0]["path"], "process/os");
+    assert_eq!(ov[0]["reason"], "words");
+    assert!(
+        ov[0]["head"]
+            .as_str()
+            .unwrap()
+            .contains("Процессы владельца")
+    );
+    let knowledge = space_id(&a, zam_store::SpaceKind::Knowledge)
+        .await
+        .to_string();
+    // проект источника — и в карточке, и в списке (решение 184)
+    assert_eq!(c["source_space"], knowledge.as_str(), "{c}");
+    let r = a
+        .adm(Method::GET, &format!("{PROPOSALS}?type=rule"), None, None)
+        .await;
+    let row = r.json()["proposals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["id"] == o.as_str())
+        .cloned()
+        .unwrap();
+    assert_eq!(row["source_space"], knowledge.as_str(), "{row}");
+    let s = &c["sources"][0];
+    assert_eq!(s["ref"], src.as_str());
+    assert_eq!(s["space_name"], "Knowledge");
+    assert_eq!(s["space_kind"], "knowledge");
+    assert_eq!(s["insight_kind"], "decision");
+    assert_eq!(s["certainty"], "axiom");
+    assert!(s["created_at"].is_string());
+    // не заметка Rules — 422, ничего не меняется
+    let other = a
+        .adm(
+            Method::POST,
+            "/api/v1/nodes",
+            Some(
+                json!({"space": "knowledge", "path": "notes/x", "kind": "note",
+                        "content": "заметка"}),
+            ),
+            None,
+        )
+        .await;
+    ok(&other, StatusCode::CREATED);
+    let bad = format!("n:{}", other.json()["id"].as_str().unwrap());
+    let r = a
+        .adm(
+            Method::POST,
+            &format!("{PROPOSALS}/{id}/accept"),
+            Some(json!({"append_to": bad})),
+            None,
+        )
+        .await;
+    ok(&r, StatusCode::UNPROCESSABLE_ENTITY);
+    // «Дописать в «process/os»» с правкой текста
+    let added = "Не завершай и свои долгие прогоны чужих проектов.";
+    let r = a
+        .adm(
+            Method::POST,
+            &format!("{PROPOSALS}/{id}/accept"),
+            Some(json!({"append_to": format!("n:{node}"), "content": added})),
+            None,
+        )
+        .await;
+    ok(&r, StatusCode::OK);
+    let v = r.json();
+    assert_eq!(v["proposal"]["status"], "accepted", "{v}");
+    assert_eq!(v["proposal"]["result_ref"], format!("n:{node}"));
+    assert_eq!(
+        v["proposal"]["decision_note"],
+        "дописано в rules:/process/os"
+    );
+    assert_eq!(v["note"]["id"], node.as_str());
+    let (_, text) = zam_store::node_content(&db(&a).await, node.parse().unwrap(), None)
+        .await
+        .unwrap();
+    assert!(
+        text.starts_with("# Процессы владельца") && text.trim_end().ends_with(added),
+        "{text}"
+    );
+    let r = a
+        .adm(
+            Method::GET,
+            &format!("/api/v1/nodes/{node}/revisions"),
+            None,
+            None,
+        )
+        .await;
+    let rev = r.json()[0].clone();
+    assert_eq!(rev["author_kind"], "human", "{rev}");
+    assert!(
+        rev["message"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("из предложения {o}")),
+        "{rev}"
+    );
+    // новой заметки по пути кандидата нет
+    let rules = space_id(&a, zam_store::SpaceKind::Rules).await;
+    let paths: Vec<String> = zam_store::list_children(&db(&a).await, rules, None, 16)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|n| n.path)
+        .collect();
+    assert!(!paths.iter().any(|p| p == "process/own"), "{paths:?}");
+}

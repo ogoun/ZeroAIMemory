@@ -10,6 +10,7 @@ import { seed, seedCliReport, seedCodeKnowledge, seedCodeMap, seedIdeas, seedJou
 import { seedDocs } from './seed-docs';
 import { startMockModel } from './mock-model';
 import { seedInternal } from './seed-internal';
+import { seedLayout } from './seed-layout';
 import { ADMIN_STATE } from './session';
 
 const repo = fileURLToPath(new URL('../../', import.meta.url));
@@ -82,6 +83,9 @@ export default async function globalSetup(): Promise<() => Promise<void>> {
   // и ночной прогон не меняют «последний прогон» и журнал отправок посреди сценариев (ручные
   // `POST /check/run` и `POST /works/run` от этого не зависят)
   env.ZAM_WORKS__ALLOW_LOOPBACK = 'true';
+  // Уборка (M7.7): записи сценариев свежие — изменение их файлов в первые 24 ч после записи было бы
+  // слабым сигналом и кандидата «возможно устарело» не делало; правило проверяют тесты сервера
+  env.ZAM_WORKS__STALE_FRESH_HOURS = '0';
   env.ZAM_WORKS__CHECK = 'off';
   env.ZAM_WORKS__AT = new Date(Date.now() + 12 * 3_600_000).toISOString().slice(11, 16);
   const mock = await startMockModel();
@@ -142,6 +146,8 @@ export default async function globalSetup(): Promise<() => Promise<void>> {
     const ideas = await seedIdeas(base, token, admin);
     // страницы M7.3: записи Vault подключения модели, кандидат в Rules для окон форм
     const internal = await seedInternal(base, token, mock.url);
+    // аудит вёрстки (M7.7, задача 1б): решение и пользователь с длинными неразрывными строками
+    await seedLayout(base, token, admin);
     await rc.storageState({ path: ADMIN_STATE });
     await rc.dispose();
     process.env.E2E_BASE_URL = base;

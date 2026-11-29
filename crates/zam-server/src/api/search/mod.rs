@@ -82,6 +82,15 @@
 //! ([`default_statuses`]: фильтр статусов общий для FTS и `must_not` Qdrant, поэтому согласован
 //! в обоих каналах); `include_history` снимает фильтр статусов у всех видов.
 //!
+//! **Термины первыми** (M7.7 §13.7, `search.terms_first`; [`lift_terms`]): имя или псевдоним
+//! действующего термина пространств цели есть в запросе целым словом или фразой прозы (разбор
+//! подсказок терминов к промпту, [`crate::glossary::GlossaryIndex::find_in_head`]: аббревиатура
+//! — с учётом регистра, код и идентификаторы — не проза) — элементы этого термина среди
+//! найденных кандидатов идут первыми, после выжимок шага 0. Не больше двух терминов (с лучшим
+//! баллом, между ними — по баллу); балл и формат карточки прежние, место — в `top_k` и
+//! `budget_tokens`; отозванные и замещённые термины в словаре не действуют. Лёгкий поиск
+//! подсказок-идей терминов не поднимает.
+//!
 //! **Алгоритм** (§9.2):
 //! 1. Параллельно: каналы FTS по каждой цели в пределах её пространств (базы — параллельно,
 //!    затем [`merge::merge_channels`] по сырому баллу FTS5) и — если векторный канал доступен
@@ -118,8 +127,8 @@
 //!    грузится при первом таком запросе (`spawn_blocking`). Нет модели — ответ без реранка и
 //!    `warnings: ["reranker not installed"]`; ошибка или паника загрузки и инференса — `["reranker
 //!    failed"]`, не 500.
-//! 5. `top_k` (в `notes` — узлов), `expand` (`graph` — соседи после `top_k`), упаковка в
-//!    `budget_tokens`.
+//! 5. Термины, названные в запросе, — первыми (см. выше); `top_k` (в `notes` — узлов), `expand`
+//!    (`graph` — соседи после `top_k`), упаковка в `budget_tokens`.
 //!
 //! **Папки** (§8.3, §9.2). Векторный запрос добавляет prefetch dense top-10 по точкам папок
 //! (`VectorFilter::folders`), если включён канал папок (`search.w_folder > 0`, по умолчанию
@@ -968,6 +977,8 @@ struct Item {
     in_cache: bool,
     /// Пути устаревших ссылок цели на файлы (M4.5 §6.2); пусто — поля в ответе нет.
     stale_refs: Vec<String>,
+    /// Термин словаря, названный в запросе и поднятый в начало выдачи ([`lift_terms`]).
+    term_first: bool,
 }
 
 impl Item {
@@ -1752,7 +1763,8 @@ impl ReplyPack<'_> {
 }
 
 /// Отсечка слабых карточек `brief`/`notes` (M6 §4.2, `search.brief_min_rel`): балл ниже
-/// `min_rel × лучший` — вон; соседи `expand=graph` (явный запрос) не отсекаются. Возвращает
+/// `min_rel × лучший` — вон; соседи `expand=graph` (явный запрос) и термины, поднятые
+/// [`lift_terms`] (запрос назвал их), не отсекаются. Возвращает
 /// число отсечённых (`omitted.weak` ответа, M6.6 §9).
 fn drop_weak(items: &mut Vec<Item>, mode: SearchMode, min_rel: f64) -> usize {
     if min_rel <= 0.0 || !matches!(mode, SearchMode::Brief | SearchMode::Notes) {
@@ -1763,7 +1775,7 @@ fn drop_weak(items: &mut Vec<Item>, mode: SearchMode, min_rel: f64) -> usize {
         return 0;
     }
     let before = items.len();
-    items.retain(|it| it.via.is_some() || it.score >= min_rel * best);
+    items.retain(|it| it.via.is_some() || it.term_first || it.score >= min_rel * best);
     before - items.len()
 }
 
@@ -2336,6 +2348,7 @@ fn folder_card(target: usize, f: &zam_store::FolderRow, score: f64) -> Item {
         seen_kept: false,
         in_cache: false,
         stale_refs: Vec::new(),
+        term_first: false,
     }
 }
 
@@ -2485,16 +2498,101 @@ async fn any_attachments(targets: &[SearchTarget]) -> bool {
     false
 }
 
-/// Расширения запроса словарём для цели `tg`; сбой чтения словаря поиск не валит (WARN без
-/// текста запроса, расширения нет).
-async fn alias_expansion(st: &AppState, tg: &SearchTarget, qterms: &[&str]) -> Vec<Expansion> {
+/// Что взять из словаря цели ([`glossary_for`]).
+#[derive(Clone, Copy)]
+struct GlossaryUse {
+    /// Расширения слов запроса (канал `alias`).
+    alias: bool,
+    /// Термины, названные в запросе (`search.terms_first`, M7.7 §13.7).
+    named: bool,
+}
+
+/// Словарь цели `tg` для запроса: расширения слов `qterms` (канал `alias`) и id действующих
+/// терминов, чьё имя или псевдоним есть в запросе `query` (M7.7 §13.7: тот же разбор, что у
+/// подсказок терминов к промпту, [`crate::glossary::GlossaryIndex::find_in_head`] — целые
+/// слова и фразы прозы, аббревиатура — с учётом регистра, код и идентификаторы — не проза).
+/// Сбой чтения словаря поиск не валит (WARN без текста запроса): без расширения и без подъёма
+/// терминов.
+async fn glossary_for(
+    st: &AppState,
+    tg: &SearchTarget,
+    qterms: &[&str],
+    query: &str,
+    want: GlossaryUse,
+) -> (Vec<Expansion>, Vec<Id>) {
+    if !(want.alias || want.named) {
+        return (Vec::new(), Vec::new());
+    }
     match st.glossary.index(&tg.db).await {
-        Ok(idx) => idx.expand(qterms, &tg.space_ids()),
+        Ok(idx) => {
+            let spaces = tg.space_ids();
+            let exp = if want.alias {
+                idx.expand(qterms, &spaces)
+            } else {
+                Vec::new()
+            };
+            let named = if want.named {
+                idx.find_in_head(query, &spaces, zam_store::search::QUERY_MAX_CHARS)
+                    .into_iter()
+                    .map(|t| t.id)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            (exp, named)
+        }
         Err(e) => {
             tracing::warn!(error = %e, "поиск: словарь не прочитан, запрос без расширения");
-            Vec::new()
+            (Vec::new(), Vec::new())
         }
     }
+}
+
+/// Не больше терминов первыми в выдаче (M7.7 §13.7, решение владельца 2026-11-29).
+const TERMS_FIRST_MAX: usize = 2;
+
+/// Термины словаря первыми при совпадении (M7.7 §13.7): элементы записей-терминов, названных в
+/// запросе (`named` — цель и id термина), идут в начало `items`. Терминов — не больше
+/// [`TERMS_FIRST_MAX`] с лучшим баллом элемента, между ними — по баллу (ничья — прежний
+/// порядок); фрагменты одного термина и остальные элементы — в прежнем порядке. Балл не
+/// меняется; поднятые помечаются `term_first` (их не отсекает `brief_min_rel` и не обходят
+/// карточки папок). Кандидаты — только найденные (фильтры видов, статусов, области и пути уже
+/// действуют), поэтому `top_k` и бюджет термины занимают, а не расширяют.
+fn lift_terms(items: &mut Vec<Item>, named: &HashSet<(usize, Id)>) {
+    if named.is_empty() {
+        return;
+    }
+    // (цель, запись) → (лучший балл, первая позиция)
+    let mut best: Vec<((usize, TargetRef), f64, usize)> = Vec::new();
+    for (pos, it) in items.iter().enumerate() {
+        let r = it.hit.target;
+        if r.kind != TargetKind::Entry || !named.contains(&(it.target, r.id)) {
+            continue;
+        }
+        match best.iter_mut().find(|(k, _, _)| *k == (it.target, r)) {
+            Some((_, s, _)) => *s = s.max(it.score),
+            None => best.push(((it.target, r), it.score, pos)),
+        }
+    }
+    if best.is_empty() {
+        return;
+    }
+    best.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.2.cmp(&b.2)));
+    best.truncate(TERMS_FIRST_MAX);
+    let rank = |it: &Item| {
+        best.iter()
+            .position(|(k, _, _)| *k == (it.target, it.hit.target))
+    };
+    let (mut lifted, rest): (Vec<Item>, Vec<Item>) = std::mem::take(items)
+        .into_iter()
+        .partition(|it| rank(it).is_some());
+    // устойчивая сортировка: порядок терминов по баллу, фрагменты термина — как были
+    lifted.sort_by_key(|it| rank(it));
+    for it in &mut lifted {
+        it.term_first = true;
+    }
+    lifted.extend(rest);
+    *items = lifted;
 }
 
 /// `POST /search`.
@@ -2626,15 +2724,15 @@ pub(crate) async fn search_with(
     // расширение запроса словарём (канал `alias`, M4.5): слова запроса — по именам и
     // псевдонимам терминов пространств каждой цели; `w_fts_alias = 0` выключает канал
     let qterms = zam_store::query_terms(&req.query);
-    let alias_on = st.cfg.search.w_fts_alias > 0.0 && !qterms.is_empty();
+    // термины, названные в запросе, — первыми (M7.7 §13.7); лёгкому поиску подсказок не нужно
+    let want = GlossaryUse {
+        alias: st.cfg.search.w_fts_alias > 0.0 && !qterms.is_empty(),
+        named: st.cfg.search.terms_first && light.is_none() && !qterms.is_empty(),
+    };
     let fts = async {
         let t = Instant::now();
         let runs = join_all(targets.iter().map(|tg| async {
-            let exp = if alias_on {
-                alias_expansion(&st, tg, &qterms).await
-            } else {
-                Vec::new()
-            };
+            let (exp, named) = glossary_for(&st, tg, &qterms, &req.query, want).await;
             let q = FtsQuery {
                 drop_stop_words: !st.cfg.search.fts_stop_words,
                 text: req.query.clone(),
@@ -2648,7 +2746,7 @@ pub(crate) async fn search_with(
                 Some(l) => search_fts_channels_light(&tg.db, q, l).await,
                 None => search_fts_channels(&tg.db, q).await,
             };
-            (r, exp)
+            (r, exp, named)
         }))
         .await;
         (runs, ms(t))
@@ -2721,13 +2819,16 @@ pub(crate) async fn search_with(
     // цель, чья база не прочиталась (чужое решение), исключается из выдачи целиком
     let mut per_db = Vec::with_capacity(targets.len());
     let mut expanded: Vec<Expansion> = Vec::new();
-    for (i, (r, exp)) in runs.into_iter().enumerate() {
+    // (цель, id термина), названные в запросе (M7.7 §13.7)
+    let mut named: HashSet<(usize, Id)> = HashSet::new();
+    for (i, (r, exp, terms)) in runs.into_iter().enumerate() {
         // цель уже исключена сбоем подсчёта `pending_count`
         if !health.alive[i] {
             continue;
         }
         if let Some(ch) = health.soft(i, r)? {
             per_db.push((i, ch));
+            named.extend(terms.into_iter().map(|id| (i, id)));
             for e in exp {
                 if !expanded
                     .iter()
@@ -2965,6 +3066,7 @@ pub(crate) async fn search_with(
                 seen_kept: false,
                 in_cache: false,
                 stale_refs: Vec::new(),
+                term_first: false,
             })
         })
         .collect();
@@ -3020,6 +3122,9 @@ pub(crate) async fn search_with(
         items.extend(tail);
         r?;
     }
+    // термины словаря, названные в запросе, — первыми (M7.7 §13.7): после реранка и порядка по
+    // `contradicts`, до `top_k` — места в `top_k` и бюджете они занимают
+    lift_terms(&mut items, &named);
 
     // 5. top_k, режим, expand, упаковка
     let expand_t = Instant::now();
@@ -3057,7 +3162,7 @@ pub(crate) async fn search_with(
     for card in cards {
         let pos = items
             .iter()
-            .position(|it| it.via.is_some() || it.score < card.score)
+            .position(|it| !it.term_first && (it.via.is_some() || it.score < card.score))
             .unwrap_or(items.len());
         items.insert(pos, card);
     }
@@ -3285,8 +3390,62 @@ mod tests {
                 seen_kept: false,
                 in_cache: false,
                 stale_refs: Vec::new(),
+                term_first: false,
             })
             .collect()
+    }
+
+    /// M7.7 §13.7: термины, названные в запросе, — первыми, не больше двух (с лучшим баллом,
+    /// между ними — по баллу), фрагменты одного термина и остальные элементы — в прежнем порядке,
+    /// баллы не меняются; термин другой цели (базы) с тем же id не поднимается.
+    #[test]
+    fn lift_terms_two_best_by_score_keep_order() {
+        let entry = |id: Id, chunk: &str, score: f64| {
+            let mut it = items(vec![hit(id, chunk)], false).remove(0);
+            it.hit.target.kind = TargetKind::Entry;
+            it.hit.chunk_id = chunk.into();
+            it.score = score;
+            it
+        };
+        let note = |chunk: &str, score: f64| {
+            let mut it = items(vec![hit(Id::new(), chunk)], false).remove(0);
+            it.hit.chunk_id = chunk.into();
+            it.score = score;
+            it
+        };
+        let (t1, t2, t3) = (Id::new(), Id::new(), Id::new());
+        let mut its = vec![
+            note("n1", 0.9),
+            entry(t3, "t3", 0.3),
+            note("n2", 0.8),
+            entry(t1, "t1a", 0.5),
+            entry(t2, "t2", 0.6),
+            note("n3", 0.4),
+            entry(t1, "t1b", 0.7),
+        ];
+        let named: HashSet<(usize, Id)> = [(0, t1), (0, t2), (0, t3), (1, Id::new())].into();
+        lift_terms(&mut its, &named);
+        let order: Vec<&str> = its.iter().map(|i| i.hit.chunk_id.as_str()).collect();
+        // t1 (лучший 0,7) и t2 (0,6); t3 (0,3) — на своём месте среди остальных
+        assert_eq!(order, ["t1a", "t1b", "t2", "n1", "t3", "n2", "n3"]);
+        let lifted: Vec<bool> = its.iter().map(|i| i.term_first).collect();
+        assert_eq!(lifted, [true, true, true, false, false, false, false]);
+        assert_eq!(its[0].score, 0.5);
+        // ничья баллов — прежний порядок; цель другой базы с тем же id — не термин этой
+        let (a, b) = (Id::new(), Id::new());
+        let mut its = vec![note("n1", 0.9), entry(b, "b", 0.5), entry(a, "a", 0.5)];
+        let mut other = entry(a, "a-other", 0.95);
+        other.target = 1;
+        its.push(other);
+        lift_terms(&mut its, &[(0, a), (0, b)].into());
+        let order: Vec<&str> = its.iter().map(|i| i.hit.chunk_id.as_str()).collect();
+        assert_eq!(order, ["b", "a", "n1", "a-other"]);
+        // заметка с id термина — не запись: не поднимается; пустой набор — порядок прежний
+        let mut its = vec![note("n1", 0.9), note("n2", 0.5)];
+        let id = its[1].hit.target.id;
+        lift_terms(&mut its, &[(0, id)].into());
+        assert_eq!(its[0].hit.chunk_id, "n1");
+        assert!(its.iter().all(|i| !i.term_first));
     }
 
     #[test]

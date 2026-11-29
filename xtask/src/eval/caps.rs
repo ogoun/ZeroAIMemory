@@ -17,7 +17,8 @@
 //!   `recall.post_tool_coverage.common_pct`), `memory_check` (M7.3 §6.5, ключ `works.check`:
 //!   сервер прогонов замера — без ночной проверки, [`NIGHT_CHECK_OFF`]), `search_m75` (M7.5 §8.1,
 //!   ключ `search.fts_stop_words`; §8.3 — `recall.prompt_fts_coverage.*`,
-//!   `recall.post_tool_diag_words`); `code_recv` (§12а,
+//!   `recall.post_tool_diag_words`), `search_terms_first` (M7.7 §13.7, ключ
+//!   `search.terms_first`); `code_recv` (§12а,
 //!   задача 14) — возможность без ключа конфигурации (в
 //!   [`KEYS`] её нет). Пока строки нет, ключ этой сборке не шлётся (а прогон с ним — не
 //!   сравнивается);
@@ -241,6 +242,7 @@ pub const KEYS: &[(&str, Since)] = &[
     ("recall.prompt_fts_coverage.word_match", F("search_m75")),
     ("recall.prompt_fts_coverage.common_pct", F("search_m75")),
     ("recall.post_tool_diag_words", F("search_m75")),
+    ("search.terms_first", F("search_terms_first")),
 ];
 
 /// Ночная проверка памяти сервера прогонов (M7.3, решение координатора 67): `works.check = off` —

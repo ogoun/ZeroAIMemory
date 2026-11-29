@@ -3,14 +3,19 @@
 // `merge` для `DiffView` (`keep` против `text` или `drop`), доступность «Применить» (`stale` —
 // кнопка недоступна с объяснением), поля и тело окна «Применить», текст отказа 409. Решает только
 // человек: страница ничего не применяет сама, «Применить» — его действие на текущей ревизии.
-// Модуль без DOM и без runtime-импортов, кроме `.ts`: его читает `node --test`
-// (`web/test/tidyCard.test.ts`).
+// M7.7 (§13.3, решения 185, 186): подписи кнопок решения — глагол операции и вид записи
+// («Отозвать ловушку» / «Не отзывать», «Отправить сбой на пересмотр» / «Запись верна»), строка
+// последствий под каждой кнопкой, «Запись верна» у «возможно устарело» подтверждает ссылки на
+// файлы; строка статуса после решения («Отклонено: «…»»); операция `confirm`; факты записей
+// карточки (`record_facts`). Модуль без DOM и без runtime-импортов, кроме `.ts`: его читает
+// `node --test` (`web/test/tidyCard.test.ts`).
 import { plural } from './plural.ts';
+import { kindNoun, type FileFact } from './recordTools.ts';
 
 /** Тип кандидата сборщика (`zam_store::tidy::CandidateType`). */
 export type TidyCandidate = 'contradiction' | 'probe_fail' | 'stale' | 'near_duplicate' | 'noisy';
 /** Операция кандидата (`zam_store::tidy::Op`); удаления нет. */
-export type TidyOpName = 'merge' | 'retract' | 'revisit' | 'triggers' | 'term' | 'append' | 'keep';
+export type TidyOpName = 'merge' | 'retract' | 'revisit' | 'triggers' | 'term' | 'append' | 'confirm' | 'keep';
 
 /** Запись кандидата (`payload.records`): ссылка и ревизия на момент предложения, L1. */
 export interface TidyRecord {
@@ -25,6 +30,48 @@ export interface TidyRecord {
   certainty?: string | null;
   /** `certainty = axiom` — «решение человека». */
   human_decision?: boolean;
+  /** Время записи (с M7.7). */
+  created_at?: string;
+}
+
+/** Связанная запись в фактах карточки (`record_facts[].related`, M7.7 §13.3): почему связана —
+ * `link:<тип>`, `files:<путь>`. */
+export interface RelatedFact {
+  ref: string;
+  rev?: number;
+  title: string;
+  kind?: string;
+  insight_kind?: string | null;
+  certainty?: string | null;
+  status?: string | null;
+  space?: string;
+  space_name?: string | null;
+  space_kind?: string | null;
+  created_at?: string;
+  why: string[];
+}
+
+/** Живое состояние записи предложения (`record_facts`, только карточка `GET /proposals/{id}`):
+ * пространство, вид, надёжность, ревизия, время записи и правки, первые строки, показы, ссылки на
+ * файлы, связанные записи. Удалённая — `live: false`. */
+export interface RecordFacts {
+  ref: string;
+  live: boolean;
+  rev?: number;
+  space?: string;
+  space_name?: string | null;
+  space_kind?: string | null;
+  kind?: string;
+  insight_kind?: string | null;
+  status?: string | null;
+  certainty?: string | null;
+  title?: string;
+  head?: string;
+  created_at?: string;
+  updated_at?: string;
+  usage?: { shown: number; opened: number; useful: number; useless: number };
+  files?: FileFact[];
+  related?: RelatedFact[];
 }
 
 export interface TidyTrigger {
@@ -44,6 +91,8 @@ export interface TidyOp {
   title?: string;
   definition?: string;
   aliases?: string[];
+  /** `confirm`: доказательство — более поздняя связанная запись `theorem`/`axiom`. */
+  evidence?: string;
 }
 
 export interface TidySignal {
@@ -61,6 +110,10 @@ export interface TidyFields {
   op: TidyOp | null;
   /** Запись изменилась после предложения (ревизия не та): «Применить» — 409. */
   stale: boolean;
+  /** Связанные записи, которые видел исполнитель (с M7.7; раньше — нет). */
+  related?: TidyRecord[] | null;
+  /** Факты записей — только у карточки. */
+  record_facts?: RecordFacts[] | null;
 }
 
 // ---- тип кандидата ----
@@ -110,6 +163,12 @@ export function signalText(s: TidySignal): string {
       return `Противоречие не разрешено ${days(v)}`;
     case 'stale_refs':
       return `Изменились связанные файлы: ${v}`;
+    case 'stale_file':
+      return `Файл: ${v}`;
+    case 'recorded_at':
+      return `Записано: ${v}`;
+    case 'stale_weak':
+      return `Слабый сигнал: ${v}`;
     case 'revisit_days':
       return `На пересмотре ${days(v)}`;
     case 'probe_fails':
@@ -136,15 +195,16 @@ export const OP_TITLE: Record<string, string> = {
   triggers: 'Заменить триггеры',
   term: 'Термин',
   append: 'Дописать',
+  confirm: 'Подтвердить гипотезу',
   keep: 'Оставить как есть',
 };
 
-/** Запись кандидата по ссылке; ссылки вне кандидата — `null`. */
-export const recordOf = (f: Pick<TidyFields, 'records'>, ref: string | undefined): TidyRecord | null =>
-  (ref && (f.records ?? []).find((r) => r.ref === ref)) || null;
+/** Запись кандидата по ссылке (или связанная, которую видел исполнитель); иначе — `null`. */
+export const recordOf = (f: Pick<TidyFields, 'records'> & Partial<Pick<TidyFields, 'related'>>, ref: string | undefined): TidyRecord | null =>
+  (ref && ((f.records ?? []).find((r) => r.ref === ref) ?? (f.related ?? []).find((r) => r.ref === ref))) || null;
 
 /** Подпись записи: «Заголовок» (i:…), запись вне кандидата — только ссылка. */
-export function recordLabel(f: Pick<TidyFields, 'records'>, ref: string | undefined): string {
+export function recordLabel(f: Pick<TidyFields, 'records'> & Partial<Pick<TidyFields, 'related'>>, ref: string | undefined): string {
   const r = recordOf(f, ref);
   return r ? `«${r.title}» (${r.ref})` : (ref ?? '?');
 }
@@ -152,7 +212,7 @@ export function recordLabel(f: Pick<TidyFields, 'records'>, ref: string | undefi
 const triggerText = (t: TidyTrigger): string => `${t.type} «${t.pattern}»${t.tools?.length ? ` (${t.tools.join(', ')})` : ''}`;
 
 /** Операция строкой: что произойдёт с записями, если человек её применит. */
-export function opText(f: Pick<TidyFields, 'op' | 'records'>): string {
+export function opText(f: Pick<TidyFields, 'op' | 'records'> & Partial<Pick<TidyFields, 'related'>>): string {
   const op = f.op;
   if (!op) return 'Операции нет.';
   const label = (r: string | undefined) => recordLabel(f, r);
@@ -175,6 +235,8 @@ export function opText(f: Pick<TidyFields, 'op' | 'records'>): string {
         : `Новый термин «${op.title ?? ''}»: ${op.definition ?? ''}${op.aliases?.length ? ` Псевдонимы: ${op.aliases.join(', ')}.` : ''}`;
     case 'append':
       return `Дописать к ${label(op.target)} текст ниже.`;
+    case 'confirm':
+      return `Подтвердить гипотезу ${label(op.target)}: надёжность станет theorem, доказательство — более поздняя запись ${label(op.evidence)}.`;
     case 'keep':
       return 'Оставить как есть.';
     default:
@@ -348,6 +410,7 @@ export function applyForm(f: Pick<TidyFields, 'op' | 'records'>): ApplyForm {
     case 'retract':
       return confirm(true);
     default:
+      // revisit, triggers, term, confirm — подтверждение без полей
       return confirm(false);
   }
 }
@@ -381,7 +444,9 @@ export function conflictText(code: unknown, status?: unknown): string | null {
  * предупреждения сервера (не отозван `drop`) — дописываются. */
 export function appliedText(op: TidyOp | null, withText: boolean, warnings: string[] = []): string {
   const what =
-    op?.op === 'merge'
+    op?.op === 'confirm'
+      ? 'гипотеза подтверждена (theorem)'
+      : op?.op === 'merge'
       ? op.text || withText
         ? 'записи объединены'
         : 'дубль отозван'
@@ -400,4 +465,151 @@ export function appliedText(op: TidyOp | null, withText: boolean, warnings: stri
                 : 'готово';
   const warn = warnings.length ? ` Внимание: ${warnings.join('; ')}.` : '';
   return `Применено: ${what} от вашего имени, в истории записи — «из предложения».${warn} Результат — `;
+}
+
+// ---- кнопки решения (M7.7, решение 185) ----
+
+/** Кнопка решения: подпись (глагол операции и вид записи) и строка последствий под ней. */
+export interface DecisionButton {
+  label: string;
+  consequence: string;
+}
+
+/** Кнопки решения карточки: применить операцию и отказаться; `verify` — отказ подтверждает
+ * ссылки записи на файлы («Запись верна», `decline {verify_refs}`), `applyVerify` — то же вместе с
+ * операцией (`append`, `confirm` устаревшей записи, `accept {verify_refs}`). */
+export interface TidyDecision {
+  apply: DecisionButton;
+  decline: DecisionButton & { verify: boolean };
+  applyVerify: boolean;
+}
+
+/** Последствие «Запись верна» у записи со ссылками `stale`. */
+export const VERIFY_CONSEQUENCE = 'ссылки на файлы подтверждаются — пометка «возможно устарело» снимается; предложение закрывается';
+/** Последствие отказа без подтверждения ссылок. */
+export const DECLINE_CONSEQUENCE = 'запись не меняется, предложение закрывается';
+
+/** У кандидата «возможно устарело» есть ссылки на файлы `stale`: по фактам карточки, если они
+ * есть (ссылки могли уже подтвердить), иначе по сигналу сборщика. */
+export function hasStaleRefs(f: Pick<TidyFields, 'candidate' | 'signals'> & Partial<Pick<TidyFields, 'record_facts'>>): boolean {
+  if (f.candidate !== 'stale') return false;
+  if (f.record_facts?.length) return f.record_facts.some((r) => (r.files ?? []).some((x) => x.state === 'stale'));
+  return (f.signals ?? []).some((s) => s.name === 'stale_refs' && Number(s.value) > 0);
+}
+
+/** Кнопки решения по операции (решение 185): «удалить» не пишем — удаления нет. */
+export function decisionButtons(f: Pick<TidyFields, 'op' | 'records' | 'candidate' | 'signals'> & Partial<Pick<TidyFields, 'record_facts' | 'related'>>): TidyDecision {
+  const op = f.op;
+  const stale = hasStaleRefs(f);
+  const target = recordOf(f, op?.op === 'merge' ? op.keep : op?.target) ?? (f.records ?? [])[0] ?? null;
+  const acc = kindNoun(target, 'acc');
+  const gen = kindNoun(target, 'gen');
+  const verifyTail = stale ? '; ссылки на файлы подтверждаются' : '';
+  const plainDecline = (label: string, consequence = DECLINE_CONSEQUENCE) => ({ label, consequence, verify: false });
+  const recordOk = stale
+    ? { label: 'Запись верна', consequence: VERIFY_CONSEQUENCE, verify: true }
+    : plainDecline('Запись верна');
+  switch (op?.op) {
+    case 'retract':
+      return {
+        apply: { label: `Отозвать ${acc}`, consequence: 'агент её больше не увидит; в истории запись остаётся' },
+        decline: stale ? recordOk : plainDecline('Не отзывать'),
+        applyVerify: false,
+      };
+    case 'revisit':
+      return {
+        apply: { label: `Отправить ${acc} на пересмотр`, consequence: 'статус «на пересмотре» — агент увидит пометку и проверит запись' },
+        decline: recordOk,
+        applyVerify: false,
+      };
+    case 'merge': {
+      const keep = recordOf(f, op.keep);
+      const drop = recordOf(f, op.drop);
+      const k = keep ? `«${keep.title}»` : (op.keep ?? '');
+      const d = drop ? `«${drop.title}»` : (op.drop ?? '');
+      return {
+        apply: {
+          label: 'Объединить в одну',
+          consequence: op.text ? `${k} заменится объединённой записью, ${d} отзывается как дубль` : `${d} отзывается как дубль ${k}`,
+        },
+        decline: plainDecline('Это разные записи', 'записи не меняются; как дубли их больше не предложат'),
+        applyVerify: false,
+      };
+    }
+    case 'append':
+      return {
+        apply: { label: `Дописать в ${acc}`, consequence: `текст допишется в конец новой ревизией${verifyTail}` },
+        decline: plainDecline('Не дописывать'),
+        applyVerify: stale,
+      };
+    case 'triggers':
+      return {
+        apply: { label: `Заменить триггеры ${gen}`, consequence: 'набор триггеров подсказки заменится целиком' },
+        decline: plainDecline('Оставить прежние'),
+        applyVerify: false,
+      };
+    case 'term':
+      return op.target
+        ? {
+            apply: { label: 'Добавить псевдонимы', consequence: 'псевдонимы добавятся к термину' },
+            decline: plainDecline('Не добавлять'),
+            applyVerify: false,
+          }
+        : {
+            apply: { label: 'Добавить термин', consequence: 'в словаре появится новый термин' },
+            decline: plainDecline('Не добавлять'),
+            applyVerify: false,
+          };
+    case 'confirm': {
+      const ev = recordOf(f, op.evidence);
+      return {
+        apply: {
+          label: 'Подтвердить гипотезу',
+          consequence: `надёжность станет theorem, доказательство — ${ev ? `«${ev.title}»` : (op.evidence ?? '')}${verifyTail}`,
+        },
+        decline: plainDecline('Не подтверждать'),
+        applyVerify: stale,
+      };
+    }
+    default:
+      return { apply: { label: 'Применить', consequence: '' }, decline: plainDecline('Отклонить'), applyVerify: false };
+  }
+}
+
+/** Строка статуса над списком после решения (решение 186): что сделано и с какой записью. */
+export function decidedLine(f: Pick<TidyFields, 'op' | 'records'>, how: 'apply' | 'decline', verify = false): string {
+  const op = f.op;
+  const t = recordOf(f, op?.op === 'merge' ? op.keep : op?.target) ?? (f.records ?? [])[0] ?? null;
+  const title = t ? `«${t.title}»` : '';
+  if (how === 'decline') return verify ? `Запись верна: ${title} — ссылки на файлы подтверждены.` : `Отклонено: ${title}.`;
+  switch (op?.op) {
+    case 'retract':
+      return `Отозвано: ${title}.`;
+    case 'revisit':
+      return `На пересмотре: ${title}.`;
+    case 'merge': {
+      const d = recordOf(f, op.drop);
+      return `Объединено: ${title}${d ? ` и «${d.title}»` : ''}.`;
+    }
+    case 'append':
+      return `Дописано: ${title}.`;
+    case 'triggers':
+      return `Триггеры заменены: ${title}.`;
+    case 'term':
+      return op.target ? `Псевдонимы добавлены: ${title}.` : `Термин добавлен: «${op.title ?? ''}».`;
+    case 'confirm':
+      return `Гипотеза подтверждена: ${title}.`;
+    default:
+      return `Применено: ${title}.`;
+  }
+}
+
+/** Кандидат в Rules (решение 185): подписи и последствия кнопок; `tokens` — прирост Rules в
+ * дайджесте каждой сессии (`rules_tokens.after − now`). */
+export function ruleButtons(tokens: number | null): { add: DecisionButton; decline: DecisionButton } {
+  const n = tokens !== null && tokens > 0 ? `: ~${tokens} ${plural(tokens, 'токен', 'токена', 'токенов')}` : '';
+  return {
+    add: { label: 'Добавить в Rules', consequence: `правило будет в каждой сессии всех ваших проектов${n}` },
+    decline: { label: 'Не добавлять', consequence: 'Rules не меняются; источник больше не предлагается' },
+  };
 }

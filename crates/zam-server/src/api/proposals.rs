@@ -43,6 +43,31 @@
 //! предложения o:<id> (model:<имя> | сессия <id>)» ([`accept_tidy`]). Удаления нет. «Отклонить» —
 //! `declined`: тот же кандидат по ссылкам больше не предлагается ни в какой ревизии.
 //!
+//! **Рабочее место разбора** (M7.7 §13.3, признак `proposals_workbench`): карточка `GET
+//! /proposals/{id}` уборки — ещё `related` (связанные записи, которые видел исполнитель) и
+//! `record_facts` (живое состояние каждой записи: пространство по имени, вид, надёжность,
+//! ревизия, время записи и правки, первые строки, показы, ссылки на файлы с состоянием и
+//! связанные записи — готовые подсказки связей, [`record_facts`]); кандидата в Rules — `overlap`
+//! (правила Rules, с которыми он пересекается: заголовок, векторы или слова) и у источников —
+//! пространство, вид, надёжность и время записи. «Применить» уборки — ещё операция `confirm`
+//! (гипотеза → `theorem` с доказательством-ссылкой) и `verify_refs: true` у `append` и `confirm`
+//! устаревшей записи (ссылки на файлы этой записи подтверждаются); «Отклонить» —
+//! `{note?, verify_refs?}`: «Запись верна» — отказ с подтверждением ссылок записи
+//! ([`zam_store::entry_refs_verified`]); ответ — `verified: N`. «Принять» кандидата в Rules —
+//! ещё `{append_to: "n:<id>", content?}`: текст дописывается к заметке Rules тем же кодом, что
+//! правка заметки в WebUI (`PUT /nodes/{id}`), от имени человека с сообщением ревизии «из
+//! предложения o:<id> (…)»; предложение `accepted`, `result_ref` — эта заметка.
+//!
+//! **«Объяснить»** (M7.7 §13.4, признак `proposals_explain`): `POST /proposals/{id}/explain
+//! {buttons?, again?}` — понятное человеку объяснение предложения ([`explain_post`]; вид работы
+//! `explain`, [`crate::works::explain`]): у модели — сразу, сервер ждёт её ответа; у агента —
+//! работа в очередь; `POST /proposals/{id}/explain/cancel` — «Отмена» ([`explain_cancel`]).
+//! Только человек за себя (объяснение тратит его токены). Карточка `GET /proposals/{id}` — поле
+//! `explain`: режим и причина `off`, модель, срок обращения, расход за сутки, сохранённое
+//! объяснение (`payload.explanation`) и последняя работа объяснения. «Запись верна»
+//! (`decline {verify_refs}`) помечает отказ `payload.verified_refs`: новое изменение файла записи
+//! после решения снова делает её кандидатом (`zam_store::proposals::reopen_verified_tidy`).
+//!
 //! Ответы токену — с маской `‹secret›` (вид агента); человеку — исходник. Предложения —
 //! служебные данные (ссылка `o:`): `memory_read` их не читает, в экспорт и архив пространства не
 //! входят; маршруты — вне `memory_routes` (предложение само ничего не меняет в памяти).
@@ -70,7 +95,9 @@ use super::sessions::{McpOrigin, request_session};
 use super::{json_body, query};
 use crate::app::AppState;
 use crate::auth::{Client, Principal};
+use crate::config::WorksMode;
 use crate::error::ApiError;
+use crate::works::explain;
 use crate::works::package::{MASK_LITERAL_REASON, check_mask_literal};
 use crate::works::rules::{self, RuleError};
 
@@ -133,7 +160,7 @@ pub fn proposal_json(p: &Principal, x: &Proposal) -> Value {
         "result_ref": x.result_ref,
     });
     if x.ptype == ProposalType::Tidy {
-        for k in ["candidate", "signals", "records", "ops", "op"] {
+        for k in ["candidate", "signals", "records", "related", "ops", "op"] {
             v[k] = x.payload.get(k).cloned().unwrap_or(Value::Null);
         }
         v["stale"] = json!(x.status == ProposalStatus::Stale);
@@ -167,6 +194,43 @@ async fn mark_live(
                 .iter()
                 .all(|t| live.contains(&(t.target.clone(), t.rev)));
             v["stale"] = json!(!ok);
+        }
+    }
+    Ok(())
+}
+
+/// Пространство источника кандидата в Rules (M7.7, решение 184: проект рядом с записью в списке и
+/// карточке): первая ссылка `targets`, иначе первая ссылка основания на запись журнала или заметку —
+/// `source_space` (id; имя по реестру пространств — у клиента), не найдено — `null`. Одно чтение
+/// на выборку.
+async fn mark_sources(
+    db: &zam_store::Db,
+    items: &[Proposal],
+    cards: &mut [Value],
+) -> Result<(), ApiError> {
+    let first = |x: &Proposal| -> Option<String> {
+        x.targets.first().map(|t| t.target.clone()).or_else(|| {
+            x.basis
+                .iter()
+                .find(|b| {
+                    b.split_once(':')
+                        .is_some_and(|(l, _)| l.len() == 1 && l != "o")
+                })
+                .cloned()
+        })
+    };
+    let refs: Vec<String> = items
+        .iter()
+        .filter(|x| x.ptype == ProposalType::Rule)
+        .filter_map(first)
+        .collect();
+    if refs.is_empty() {
+        return Ok(());
+    }
+    let spaces = zam_store::works::ref_spaces(db, &refs).await?;
+    for (x, v) in items.iter().zip(cards.iter_mut()) {
+        if x.ptype == ProposalType::Rule {
+            v["source_space"] = json!(first(x).and_then(|r| spaces.get(&r).copied()));
         }
     }
     Ok(())
@@ -374,6 +438,7 @@ pub async fn list(
     .await?;
     let mut cards: Vec<Value> = items.iter().map(|x| proposal_json(&p, x)).collect();
     mark_live(&db, &items, &mut cards).await?;
+    mark_sources(&db, &items, &mut cards).await?;
     Ok(Json(json!({ "proposals": cards })))
 }
 
@@ -420,7 +485,7 @@ async fn sources(p: &Principal, db: &zam_store::Db, x: &Proposal) -> Result<Vec<
         let found = match (letter, id) {
             ("n", Some(id)) => match zam_store::get_node(db, id).await {
                 Ok(n) if n.deleted_at.is_none() && readable(n.space_id) => {
-                    Some((n.path, n.current_rev, "note".into()))
+                    Some((n.path, n.current_rev, "note".into(), n.space_id, json!({})))
                 }
                 Ok(_) | Err(zam_store::StoreError::NotFound) => None,
                 Err(e) => return Err(e.into()),
@@ -432,7 +497,16 @@ async fn sources(p: &Principal, db: &zam_store::Db, x: &Proposal) -> Result<Vec<
                             && readable(e.space_id)
                             && !super::scope::hidden_entry(p, &e) =>
                     {
-                        Some((e.title, e.rev, e.kind.as_str().to_string()))
+                        let extra = json!({"insight_kind": e.data["kind"].as_str(),
+                            "certainty": e.certainty.map(zam_store::Certainty::as_str),
+                            "created_at": zam_store::time::fmt_ts(e.created_at)});
+                        Some((
+                            e.title,
+                            e.rev,
+                            e.kind.as_str().to_string(),
+                            e.space_id,
+                            extra,
+                        ))
                     }
                     Ok(_) | Err(zam_store::StoreError::NotFound) => None,
                     Err(e) => return Err(e.into()),
@@ -441,12 +515,114 @@ async fn sources(p: &Principal, db: &zam_store::Db, x: &Proposal) -> Result<Vec<
             _ => None,
         };
         out.push(match found {
-            Some((title, cur, kind)) => {
-                json!({"ref": r, "rev": rev, "current_rev": cur, "kind": kind, "title": title,
-                       "live": true})
+            Some((title, cur, kind, space, extra)) => {
+                // пространство по-человечески (M7.7, решение 184): имя решения, Knowledge, Rules
+                let (name, skind) = spaces.get(&space).map_or((Value::Null, Value::Null), |s| {
+                    (json!(s.name), json!(s.kind.as_str()))
+                });
+                let mut v = json!({"ref": r, "rev": rev, "current_rev": cur, "kind": kind,
+                       "title": title, "live": true, "space": space, "space_name": name,
+                       "space_kind": skind});
+                for (k, x) in extra.as_object().into_iter().flatten() {
+                    v[k] = x.clone();
+                }
+                v
             }
             None => json!({"ref": r, "rev": rev, "live": false}),
         });
+    }
+    Ok(out)
+}
+
+/// Связанных записей у каждой записи карточки уборки — не больше.
+const CARD_RELATED_MAX: usize = 5;
+/// Первые строки текста записи в карточке уборки — не длиннее, символов.
+const CARD_HEAD_CHARS: usize = 400;
+
+/// Первые непустые строки текста (до [`CARD_HEAD_CHARS`] символов, обрезка — с «…»).
+fn head_of(body: &str) -> String {
+    let lines: Vec<&str> = body
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .take(4)
+        .collect();
+    let text = lines.join("\n");
+    match text.char_indices().nth(CARD_HEAD_CHARS) {
+        Some((i, _)) => format!("{}…", &text[..i]),
+        None => text,
+    }
+}
+
+/// Факты записей карточки уборки (M7.7 §13.3, доработки владельца 1, 2, 8, 16): по ссылкам
+/// предложения — живое состояние записи (пространство по имени и виду, вид, надёжность, статус,
+/// ревизия, время записи и правки, первые строки, показы), ссылки на файлы с состоянием, временем
+/// и причиной устарелости, связанные записи (явные связи и более поздние записи с теми же
+/// файлами, до [`CARD_RELATED_MAX`]) — подсказки «Связать с…». Удалённая запись — `{ref, live:
+/// false}`.
+async fn record_facts(db: &zam_store::Db, user: Id, x: &Proposal) -> Result<Vec<Value>, ApiError> {
+    use zam_core::TargetKind;
+    let spaces: std::collections::HashMap<Id, zam_store::Space> = zam_store::list_spaces(db)
+        .await?
+        .into_iter()
+        .map(|s| (s.id, s))
+        .collect();
+    let place = |id: Id| {
+        spaces.get(&id).map_or((Value::Null, Value::Null), |s| {
+            (json!(s.name), json!(s.kind.as_str()))
+        })
+    };
+    let ids: Vec<(String, Id)> = x
+        .targets
+        .iter()
+        .filter_map(|t| {
+            let id = t.target.split_once(':')?.1.parse().ok()?;
+            Some((t.target.clone(), id))
+        })
+        .collect();
+    let plain: Vec<Id> = ids.iter().map(|(_, id)| *id).collect();
+    let usage = zam_store::usage_counts_many(db, TargetKind::Entry, &plain).await?;
+    let files = zam_store::entry_file_refs(db, &plain).await?;
+    let related = zam_store::tidy::related(db, user, &plain, CARD_RELATED_MAX).await?;
+    let ts = zam_store::time::fmt_ts;
+    let mut out = Vec::with_capacity(ids.len());
+    for (r, id) in ids {
+        let e = match zam_store::get_entry(db, id).await {
+            Ok(e) if e.deleted_at.is_none() => e,
+            Ok(_) | Err(zam_store::StoreError::NotFound) => {
+                out.push(json!({"ref": r, "live": false}));
+                continue;
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let (name, kind) = place(e.space_id);
+        let u = usage.get(&id).cloned().unwrap_or_default();
+        let rel: Vec<Value> = related
+            .get(&id)
+            .into_iter()
+            .flatten()
+            .map(|y| {
+                let (n, k) = place(y.record.space);
+                json!({"ref": y.record.target, "rev": y.record.rev, "title": y.record.title,
+                       "kind": y.record.kind.as_str(), "insight_kind": y.record.insight_kind,
+                       "certainty": y.record.certainty.map(zam_store::Certainty::as_str),
+                       "status": y.record.status.map(zam_store::EntryStatus::as_str),
+                       "space": y.record.space, "space_name": n, "space_kind": k,
+                       "created_at": ts(y.record.created_at), "why": y.why})
+            })
+            .collect();
+        out.push(json!({
+            "ref": r, "live": true, "rev": e.rev, "space": e.space_id, "space_name": name,
+            "space_kind": kind, "kind": e.kind.as_str(), "insight_kind": e.data["kind"].as_str(),
+            "status": e.status.map(zam_store::EntryStatus::as_str),
+            "certainty": e.certainty.map(zam_store::Certainty::as_str), "title": e.title,
+            "head": head_of(&e.body), "created_at": ts(e.created_at),
+            "updated_at": ts(e.updated_at),
+            "usage": {"shown": u.shown, "opened": u.opened, "useful": u.useful,
+                      "useless": u.useless},
+            "files": files.get(&id).cloned().unwrap_or_default(),
+            "related": rel,
+        }));
     }
     Ok(out)
 }
@@ -458,7 +634,7 @@ pub async fn get(
     headers: HeaderMap,
     Path(raw): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let (_, db) = user_db(&st, &p, &headers).await?;
+    let (user, db) = user_db(&st, &p, &headers).await?;
     let x = load(&db, &raw).await?;
     let mut v = proposal_json(&p, &x);
     if x.ptype == ProposalType::Rule {
@@ -467,14 +643,45 @@ pub async fn get(
         let add = (x.status == ProposalStatus::Proposed).then(|| (x.path(), x.content()));
         let (now, after) = rules::rules_tokens(&db, space, add).await?;
         v["rules_tokens"] = json!({"now": now, "after": after});
+        mark_sources(&db, std::slice::from_ref(&x), std::slice::from_mut(&mut v)).await?;
+        // правила, с которыми кандидат пересекается (M7.7 §13.3), — у открытого
+        let overlap = if x.status == ProposalStatus::Proposed {
+            rules::overlapping_rules(&st, &db, user, space, x.path(), x.content()).await?
+        } else {
+            Vec::new()
+        };
+        let mut o = Value::from(
+            overlap
+                .iter()
+                .map(|o| {
+                    json!({"node": format!("n:{}", o.node), "path": o.path, "rev": o.rev,
+                           "head": o.head, "reason": o.reason, "score": o.score})
+                })
+                .collect::<Vec<_>>(),
+        );
+        if agent_view::masks(&p) {
+            agent_view::mask_value(&mut o);
+        }
+        v["overlap"] = o;
     } else {
         mark_live(&db, std::slice::from_ref(&x), std::slice::from_mut(&mut v)).await?;
+        let mut f = Value::from(record_facts(&db, user, &x).await?);
+        if agent_view::masks(&p) {
+            agent_view::mask_value(&mut f);
+        }
+        v["record_facts"] = f;
     }
     let mut src = Value::from(sources(&p, &db, &x).await?);
     if agent_view::masks(&p) {
         agent_view::mask_value(&mut src);
     }
     v["sources"] = src;
+    // «Объяснить» (M7.7 §13.4): режим, расход за сутки, сохранённое объяснение, последняя работа
+    let mut ex = explain::state(&st, user, &db, &x).await?;
+    if agent_view::masks(&p) {
+        agent_view::mask_value(&mut ex);
+    }
+    v["explain"] = ex;
     Ok(Json(v))
 }
 
@@ -487,6 +694,11 @@ pub struct AcceptBody {
     content: Option<String>,
     /// Кандидат уборки: текст `merge` или `append`, поправленный человеком.
     text: Option<String>,
+    /// Кандидат уборки «возможно устарело» с `append` или `confirm`: после операции ссылки на
+    /// файлы записи подтверждаются (M7.7 §13.3).
+    verify_refs: Option<bool>,
+    /// Кандидат в Rules: дописать текст к заметке Rules `n:<id>`, а не создавать новую.
+    append_to: Option<String>,
 }
 
 /// Тело или пусто (`{}` по умолчанию).
@@ -539,17 +751,30 @@ pub async fn accept(
         return Err(not_open(&x));
     }
     if x.ptype == ProposalType::Tidy {
-        if b.path.is_some() || b.content.is_some() {
+        if b.path.is_some() || b.content.is_some() || b.append_to.is_some() {
             return Err(ApiError::BadRequest(
-                "path и content — у кандидата в Rules; у уборки — text (merge, append)".into(),
+                "path, content и append_to — у кандидата в Rules; у уборки — text (merge, \
+                 append) и verify_refs"
+                    .into(),
             ));
         }
-        return accept_tidy(&st, client, &p, &headers, user, &db, x, b.text).await;
+        let verify = b.verify_refs == Some(true);
+        return accept_tidy(&st, client, &p, &headers, user, &db, x, b.text, verify).await;
     }
-    if b.text.is_some() {
+    if b.text.is_some() || b.verify_refs.is_some() {
         return Err(ApiError::BadRequest(
-            "text — у кандидата уборки; у кандидата в Rules — path и content".into(),
+            "text и verify_refs — у кандидата уборки; у кандидата в Rules — path, content и \
+             append_to"
+                .into(),
         ));
+    }
+    if let Some(to) = b.append_to.as_deref() {
+        if b.path.is_some() {
+            return Err(ApiError::BadRequest(
+                "append_to — дописать к заметке Rules: path не нужен".into(),
+            ));
+        }
+        return accept_rule_append(&st, client, &p, &headers, user, &db, x, to, b.content).await;
     }
     let path = rules::rule_path(b.path.as_deref().unwrap_or(x.path()))?;
     let content = b
@@ -595,6 +820,7 @@ pub async fn accept(
         by: p.actor(),
         note: None,
         result_ref: Some(result.clone()),
+        verified: false,
     };
     let x = match pr::decide(&db, x.id, d).await? {
         Decided::Done(x) => x,
@@ -613,6 +839,117 @@ pub async fn accept(
     Ok(Json(
         json!({"proposal": proposal_json(&p, &x), "note": note_json}),
     ))
+}
+
+/// «Дописать в «<правило>»» кандидата в Rules `x` (M7.7 §13.3, доработка 14): текст кандидата
+/// (или поправленный `content`) дописывается к действующей заметке Rules `to` (`n:<id>`) тем же
+/// кодом, что правка заметки в WebUI (`PUT /nodes/{id}` с текущей ревизией), от имени человека с
+/// сообщением ревизии «из предложения o:<id> (…)»; предложение `accepted`, `result_ref` — заметка,
+/// заметка решения — «дописано в rules:/<путь>». Не та заметка — 422; маска секрета — 422.
+#[allow(clippy::too_many_arguments)]
+async fn accept_rule_append(
+    st: &AppState,
+    client: Client,
+    p: &Principal,
+    headers: &HeaderMap,
+    user: Id,
+    db: &zam_store::Db,
+    x: Proposal,
+    to: &str,
+    content: Option<String>,
+) -> Result<Json<Value>, ApiError> {
+    let raw = to.trim();
+    let id: Id = raw
+        .strip_prefix("n:")
+        .unwrap_or(raw)
+        .parse()
+        .map_err(|_| ApiError::BadRequest("append_to: n:<id> заметки Rules".into()))?;
+    let space = rules::rules_space(db).await?;
+    let node = match zam_store::get_node(db, id).await {
+        Ok(n)
+            if n.deleted_at.is_none()
+                && n.space_id == space
+                && n.kind == zam_store::NodeKind::Note =>
+        {
+            n
+        }
+        Ok(_) | Err(zam_store::StoreError::NotFound) => {
+            return Err(ApiError::Unprocessable(
+                "append_to: такой заметки Rules нет — выберите действующую заметку Rules".into(),
+            ));
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let add = content
+        .unwrap_or_else(|| x.content().to_string())
+        .trim()
+        .to_string();
+    if add.is_empty() {
+        return Err(ApiError::Unprocessable(
+            "content: пустой текст правила".into(),
+        ));
+    }
+    if check_mask_literal(&add).is_err() {
+        return Err(ApiError::Unprocessable(MASK_LITERAL_REASON.into()));
+    }
+    let (_, text) = zam_store::node_content(db, node.id, Some(node.current_rev)).await?;
+    let body = json!({
+        "content": format!("{}\n\n{add}\n", text.trim_end()),
+        "message": rules::origin_message(&x),
+    });
+    let Json(note_json) = super::nodes::write::replace(
+        State(st.clone()),
+        p.clone(),
+        op_headers(headers, node.current_rev),
+        Path(node.id.to_string()),
+        op_body(body),
+    )
+    .await?;
+    let result = format!("n:{}", node.id);
+    let d = Decision {
+        to: DecisionKind::Accepted,
+        by: p.actor(),
+        note: Some(format!("дописано в rules:/{}", node.path)),
+        result_ref: Some(result.clone()),
+        verified: false,
+    };
+    let x = match pr::decide(db, x.id, d).await? {
+        Decided::Done(x) => x,
+        Decided::NotOpen(x) => return Err(not_open(&x)),
+    };
+    st.system
+        .audit(
+            &p.actor(),
+            Some(user),
+            "proposal.accept",
+            Some(&format!("o:{}", x.id)),
+            Some(&client.ip.to_string()),
+            json!({"id": format!("o:{}", x.id), "type": x.ptype.as_str(), "result": result,
+                   "append": true}),
+        )
+        .await?;
+    Ok(Json(
+        json!({"proposal": proposal_json(p, &x), "note": note_json}),
+    ))
+}
+
+/// Ссылки на файлы записей предложения `x` — «запись верна» (M7.7 §13.3): ссылки `stale` каждой
+/// записи кандидата снова `ok` ([`zam_store::entry_refs_verified`]); сколько подтверждено.
+async fn verify_refs_of(db: &zam_store::Db, x: &Proposal) -> Result<u32, ApiError> {
+    let now = zam_store::time::now();
+    let mut n = 0;
+    for t in &x.targets {
+        if let Some(id) = t.target.split_once(':').and_then(|(_, id)| id.parse().ok()) {
+            n += zam_store::entry_refs_verified(db, id, now).await?;
+        }
+    }
+    Ok(n)
+}
+
+/// Кандидат уборки «возможно устарело» (подтверждение ссылок — только у него).
+fn is_stale_candidate(x: &Proposal) -> bool {
+    x.ptype == ProposalType::Tidy
+        && x.payload["candidate"].as_str() == Some(zam_store::tidy::CandidateType::Stale.as_str())
 }
 
 /// 409 «цель изменилась после предложения» (`code: stale`; кандидат вернётся следующей ночью).
@@ -751,7 +1088,8 @@ impl OpCtx<'_> {
 /// сверка ревизий **всех** записей до первой операции (не та — `stale`, 409), операция тем же
 /// кодом, что у человека в WebUI, от его имени с сообщением ревизии «из предложения o:<id> (…)»;
 /// предложение `accepted` с `result_ref`, аудит `proposal.accept`. `text` — правка человеком
-/// текста `merge` или `append`. Удаления нет.
+/// текста `merge` или `append`; `verify` — у `append` и `confirm` устаревшей записи после
+/// операции ссылки на файлы записи подтверждаются (M7.7 §13.3). Удаления нет.
 #[allow(clippy::too_many_arguments)]
 async fn accept_tidy(
     st: &AppState,
@@ -762,6 +1100,7 @@ async fn accept_tidy(
     db: &zam_store::Db,
     x: Proposal,
     text: Option<String>,
+    verify: bool,
 ) -> Result<Json<Value>, ApiError> {
     use zam_store::tidy::Op;
     let refs: Vec<(String, i64)> = x
@@ -776,6 +1115,7 @@ async fn accept_tidy(
             by: p.actor(),
             note: Some("цель изменилась после предложения".into()),
             result_ref: None,
+            verified: false,
         };
         Ok(match pr::decide(db, x.id, d).await? {
             Decided::Done(x) | Decided::NotOpen(x) => stale_conflict(&x),
@@ -789,6 +1129,14 @@ async fn accept_tidy(
     let field = |k: &str| op[k].as_str().unwrap_or("").to_string();
     let kind = Op::parse(op["op"].as_str().unwrap_or(""))
         .ok_or_else(|| ApiError::Internal(format!("предложение o:{}: операции нет", x.id)))?;
+    if verify && !(is_stale_candidate(&x) && matches!(kind, Op::Append | Op::Confirm)) {
+        return Err(ApiError::BadRequest(
+            "verify_refs — у предложения «возможно устарело» с append или confirm (ссылки на \
+             файлы подтверждаются вместе с операцией); «Запись верна» без операции — POST \
+             /proposals/{id}/decline {verify_refs: true}"
+                .into(),
+        ));
+    }
     let text = text.map(|t| t.trim().to_string());
     if text.is_some() && !matches!(kind, Op::Merge | Op::Append) {
         return Err(ApiError::BadRequest(
@@ -893,6 +1241,55 @@ async fn accept_tidy(
                 o.patch(&target, rev(&target)?, &reason, fields).await?;
                 target
             }
+            Op::Confirm => {
+                let ev = field("evidence");
+                let id_of = |r: &str| -> Result<Id, ApiError> {
+                    ref_id(r)?.parse().map_err(|_| {
+                        ApiError::Internal(format!("предложение o:{}: ссылка {r}", x.id))
+                    })
+                };
+                let t = zam_store::get_entry(db, id_of(&target)?).await?;
+                let gone = || {
+                    ApiError::Unprocessable(format!(
+                        "доказательство {ev} больше не действует или не theorem/axiom — \
+                         гипотезу им не подтвердить; отклоните предложение"
+                    ))
+                };
+                let e = match zam_store::get_entry(db, id_of(&ev)?).await {
+                    Ok(e) => e,
+                    Err(zam_store::StoreError::NotFound) => return Err(gone()),
+                    Err(e) => return Err(e.into()),
+                };
+                let live = e.deleted_at.is_none()
+                    && matches!(
+                        e.status,
+                        Some(zam_store::EntryStatus::Active | zam_store::EntryStatus::Revisit)
+                    );
+                let strong = matches!(
+                    e.certainty,
+                    Some(zam_store::Certainty::Theorem | zam_store::Certainty::Axiom)
+                );
+                if !live || !strong {
+                    return Err(gone());
+                }
+                let mut data = t.data.clone();
+                data["evidence"] = json!({
+                    "checked": format!("гипотеза «{}» против более поздней записи {ev} «{}»",
+                                       t.title, e.title),
+                    "method": format!("сверка с записью {ev} ({}; {})",
+                                      e.certainty.map_or("", zam_store::Certainty::as_str),
+                                      o.message),
+                    "result": reason.trim(),
+                });
+                o.patch(
+                    &target,
+                    rev(&target)?,
+                    &reason,
+                    json!({"certainty": "theorem", "data": data}),
+                )
+                .await?;
+                target
+            }
             Op::Term if !target.is_empty() => {
                 let t = zam_store::get_entry(db, ref_id(&target)?.parse().map_err(|_| {
                     ApiError::Internal(format!("предложение o:{}: {target}", x.id))
@@ -944,11 +1341,22 @@ async fn accept_tidy(
         by: p.actor(),
         note: None,
         result_ref: Some(result.clone()),
+        verified: false,
     };
     let x = match pr::decide(db, x.id, d).await? {
         Decided::Done(x) => x,
         Decided::NotOpen(x) => return Err(not_open(&x)),
     };
+    let verified = if verify {
+        Some(verify_refs_of(db, &x).await?)
+    } else {
+        None
+    };
+    let mut audit =
+        json!({"id": format!("o:{}", x.id), "type": x.ptype.as_str(), "result": result});
+    if let Some(n) = verified {
+        audit["verified"] = json!(n);
+    }
     st.system
         .audit(
             &p.actor(),
@@ -956,12 +1364,15 @@ async fn accept_tidy(
             "proposal.accept",
             Some(&format!("o:{}", x.id)),
             Some(&client.ip.to_string()),
-            json!({"id": format!("o:{}", x.id), "type": x.ptype.as_str(), "result": result}),
+            audit,
         )
         .await?;
     let mut out = json!({"proposal": proposal_json(p, &x), "result": result});
     if !warnings.is_empty() {
         out["warnings"] = json!(warnings);
+    }
+    if let Some(n) = verified {
+        out["verified"] = json!(n);
     }
     Ok(Json(out))
 }
@@ -970,12 +1381,19 @@ async fn accept_tidy(
 #[serde(deny_unknown_fields)]
 pub struct DeclineBody {
     note: Option<String>,
+    /// «Запись верна» (уборка «возможно устарело»): ссылки на файлы записей кандидата
+    /// подтверждаются (M7.7 §13.3).
+    verify_refs: Option<bool>,
 }
 
 /// Заметка решения — не длиннее.
 const NOTE_MAX_CHARS: usize = 2000;
 
-/// `POST /proposals/{id}/decline {note?}` → карточка.
+/// Заметка решения «Запись верна» (M7.7 §13.3): отказ с подтверждением ссылок на файлы.
+pub const VERIFIED_NOTE: &str = "запись верна — ссылки на файлы подтверждены";
+
+/// `POST /proposals/{id}/decline {note?, verify_refs?}` → карточка (с `verify_refs` — ещё
+/// `verified: N`).
 pub async fn decline(
     State(st): State<AppState>,
     client: Client,
@@ -988,6 +1406,7 @@ pub async fn decline(
         return Err(ApiError::Denied(HUMAN_ONLY_DETAIL.into()));
     }
     let b: DeclineBody = body_or_default(body)?;
+    let verify = b.verify_refs == Some(true);
     let note = b
         .note
         .map(|n| n.trim().to_string())
@@ -1003,16 +1422,37 @@ pub async fn decline(
     let (user, db) = user_db(&st, &p, &headers).await?;
     let _one = DECIDING.lock().await;
     let x = load(&db, &raw).await?;
+    if verify && !is_stale_candidate(&x) {
+        return Err(ApiError::BadRequest(
+            "verify_refs — «Запись верна» у предложения уборки «возможно устарело»".into(),
+        ));
+    }
+    // «Запись верна»: в заметке решения — что ссылки подтверждены
+    let note = match (verify, note) {
+        (true, Some(n)) => Some(format!("{n} ({VERIFIED_NOTE})")),
+        (true, None) => Some(VERIFIED_NOTE.to_string()),
+        (false, n) => n,
+    };
     let d = Decision {
         to: DecisionKind::Declined,
         by: p.actor(),
         note,
         result_ref: None,
+        verified: verify,
     };
     let x = match pr::decide(&db, x.id, d).await? {
         Decided::Done(x) => x,
         Decided::NotOpen(x) => return Err(not_open(&x)),
     };
+    let verified = if verify {
+        Some(verify_refs_of(&db, &x).await?)
+    } else {
+        None
+    };
+    let mut audit = json!({"id": format!("o:{}", x.id), "type": x.ptype.as_str()});
+    if let Some(n) = verified {
+        audit["verified"] = json!(n);
+    }
     st.system
         .audit(
             &p.actor(),
@@ -1020,10 +1460,252 @@ pub async fn decline(
             "proposal.decline",
             Some(&format!("o:{}", x.id)),
             Some(&client.ip.to_string()),
-            json!({"id": format!("o:{}", x.id), "type": x.ptype.as_str()}),
+            audit,
         )
         .await?;
-    Ok(Json(proposal_json(&p, &x)))
+    let mut v = proposal_json(&p, &x);
+    if let Some(n) = verified {
+        v["verified"] = json!(n);
+    }
+    Ok(Json(v))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct ExplainBody {
+    /// Кнопки карточки (подписи и последствия WebUI, решение 185): их и разбирает объяснение.
+    #[serde(default)]
+    buttons: Vec<explain::Button>,
+    /// «Объяснить заново»: новое обращение и при сохранённом объяснении.
+    #[serde(default)]
+    again: bool,
+}
+
+/// `detail` ответа 403 на «Объяснить» токену и администратору от имени другого пользователя.
+pub const EXPLAIN_OWN_DETAIL: &str = "«Объяснить» — только человек в своей сессии WebUI: \
+     объяснение тратит токены модели или агента пользователя";
+
+/// Сколько «Отмена» ждёт, пока запуск модели закроет работу объяснения.
+const EXPLAIN_CANCEL_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Постановки объяснений — по одной: предел суток и «одна работа на предложение» сверяются и
+/// ставятся без гонки двух нажатий.
+static EXPLAINING: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(Default::default);
+
+/// База пользователя «Объяснить»: только человек и только за себя — у администратора свой
+/// пользователь, `X-Zam-User` другого — 403 (объяснение тратит токены пользователя, M7.7 §13.4).
+async fn own_db(
+    st: &AppState,
+    p: &Principal,
+    headers: &HeaderMap,
+) -> Result<(Id, zam_store::Db), ApiError> {
+    if !p.is_human() {
+        return Err(ApiError::Denied(EXPLAIN_OWN_DETAIL.into()));
+    }
+    let (user, db) = user_db(st, p, headers).await?;
+    if user != p.bound_user().unwrap_or(st.admin_id) {
+        return Err(ApiError::Denied(EXPLAIN_OWN_DETAIL.into()));
+    }
+    Ok((user, db))
+}
+
+/// Ответ «Объяснить»: `{explain, cached}`.
+async fn explained(
+    st: &AppState,
+    user: Id,
+    db: &zam_store::Db,
+    raw: &str,
+    cached: bool,
+) -> Result<Value, ApiError> {
+    let x = load(db, raw).await?;
+    Ok(json!({"explain": explain::state(st, user, db, &x).await?, "cached": cached}))
+}
+
+/// `POST /proposals/{id}/explain {buttons?, again?}` (M7.7 §13.4) → `{explain, cached}`: 200 —
+/// сохранённое объяснение без обращения (`cached: true`) или итог модели (сервер ждёт её ответа:
+/// срок обращения и «Отмена» — [`explain_cancel`]); 202 — работа агенту в очередь. Отказы: токену
+/// и администратору от имени другого — 403; предложение решено — 409 `not_open`, запись изменилась
+/// — 409 `stale`; режим вида `explain` — `off` — 409 `explain_off` с `reason`; объяснение уже
+/// готовится — 409 `explain_running`; предел `[works] explain_daily` за сутки UTC — 409
+/// `explain_limit`; сервер останавливается — 503.
+pub async fn explain_post(
+    State(st): State<AppState>,
+    client: Client,
+    p: Principal,
+    headers: HeaderMap,
+    Path(raw): Path<String>,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    use zam_store::works::{self as wstore, NewWork, Origin, WorkKind, WorkMode};
+    let b: ExplainBody = body_or_default(body)?;
+    let buttons = explain::check_buttons(b.buttons).map_err(ApiError::BadRequest)?;
+    let (user, db) = own_db(&st, &p, &headers).await?;
+    let x = load(&db, &raw).await?;
+    if !b.again && !x.payload["explanation"].is_null() {
+        return Ok((
+            StatusCode::OK,
+            Json(explained(&st, user, &db, &raw, true).await?),
+        ));
+    }
+    if x.status != ProposalStatus::Proposed {
+        return Err(not_open(&x));
+    }
+    if x.ptype == ProposalType::Tidy {
+        let refs: Vec<(String, i64)> = x
+            .targets
+            .iter()
+            .map(|t| (t.target.clone(), t.rev))
+            .collect();
+        let live = zam_store::works::live_refs(&db, &refs).await?;
+        if refs.iter().any(|r| !live.contains(r)) {
+            return Err(stale_conflict(&x));
+        }
+    }
+    let works = crate::works::settings::load(&st.system, user).await?;
+    let cfg = st.works();
+    let (mode, why) = explain::mode(&works, &cfg);
+    if mode == WorksMode::Off {
+        return Err(ApiError::conflict_code(
+            "explain_off",
+            format!(
+                "«Объяснить» выключено ({}): во «Внутренних работах» выберите исполнителя — \
+                 подключённую модель или агента",
+                why.unwrap_or("режим off")
+            ),
+            &[("reason", json!(why))],
+        ));
+    }
+    let target = format!("o:{}", x.id);
+    let running = || {
+        ApiError::conflict_code(
+            "explain_running",
+            format!("объяснение предложения {target} уже готовится — дождитесь его"),
+            &[],
+        )
+    };
+    let w = {
+        let _one = EXPLAINING.lock().await;
+        if wstore::explain_of(&db, &target)
+            .await?
+            .is_some_and(|w| w.state.is_open())
+        {
+            return Err(running());
+        }
+        let used = explain::used_today(&db).await?;
+        if used >= cfg.explain_daily {
+            return Err(ApiError::conflict_code(
+                "explain_limit",
+                format!(
+                    "объяснений за сутки (UTC) — не больше {}: предел администратора",
+                    cfg.explain_daily
+                ),
+                &[("limit", json!(cfg.explain_daily))],
+            ));
+        }
+        let item = explain::item(&st, &db, user, &x, &buttons).await?;
+        wstore::enqueue(
+            &db,
+            NewWork {
+                kind: WorkKind::Explain,
+                space: x.space_id,
+                mode: if mode == WorksMode::Model {
+                    WorkMode::Model
+                } else {
+                    WorkMode::Agent
+                },
+                origin: Origin::Manual,
+                night: None,
+                items: vec![item],
+            },
+        )
+        .await?
+        .ok_or_else(running)?
+    };
+    st.system
+        .audit(
+            &p.actor(),
+            Some(user),
+            "proposal.explain",
+            Some(&target),
+            Some(&client.ip.to_string()),
+            json!({"id": target, "type": x.ptype.as_str(), "mode": mode.as_str(),
+                   "work": format!("j:{}", w.id), "again": b.again}),
+        )
+        .await?;
+    if mode == WorksMode::Agent {
+        return Ok((
+            StatusCode::ACCEPTED,
+            Json(explained(&st, user, &db, &raw, false).await?),
+        ));
+    }
+    // модель — учтённым запуском раннера: человек ждёт ответа здесь; ушёл — запуск доработает и
+    // запишет объяснение (повторный показ — без обращения)
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let wid = w.id;
+    if st
+        .night
+        .spawn_tracked(move |ctx| explain::run_model(ctx, user, wid, tx))
+        .is_err()
+    {
+        wstore::finish(
+            &db,
+            wid,
+            zam_store::works::WorkState::Cancelled,
+            Value::Null,
+            Some(wstore::ABORTED),
+        )
+        .await?;
+        return Err(ApiError::ShuttingDown { retry_after_s: 5 });
+    }
+    let _ = rx.await;
+    Ok((
+        StatusCode::OK,
+        Json(explained(&st, user, &db, &raw, false).await?),
+    ))
+}
+
+/// `POST /proposals/{id}/explain/cancel` (M7.7 §13.4) → `{explain, cached: false}`: «Отмена»
+/// незакрытого объяснения — у модели обращение бросается (`aborted` в журнале отправок), работа
+/// — `cancelled` (`user_cancel`), сервер ждёт закрытия не дольше 5 с; у агента работа снимается
+/// из очереди (итог агента после этого не принимается). Нечего отменять — состояние как есть.
+pub async fn explain_cancel(
+    State(st): State<AppState>,
+    p: Principal,
+    headers: HeaderMap,
+    Path(raw): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    use zam_store::works::{self as wstore, WorkMode, WorkState};
+    let (user, db) = own_db(&st, &p, &headers).await?;
+    let x = load(&db, &raw).await?;
+    let target = format!("o:{}", x.id);
+    if let Some(w) = wstore::explain_of(&db, &target).await?
+        && w.state.is_open()
+    {
+        match w.mode {
+            WorkMode::Model => {
+                explain::runs::cancel(w.id);
+                let until = std::time::Instant::now() + EXPLAIN_CANCEL_WAIT;
+                while std::time::Instant::now() < until
+                    && wstore::get(&db, w.id)
+                        .await?
+                        .is_some_and(|w| w.state.is_open())
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            }
+            WorkMode::Agent => {
+                wstore::finish(
+                    &db,
+                    w.id,
+                    WorkState::Cancelled,
+                    Value::Null,
+                    Some(wstore::USER_CANCEL),
+                )
+                .await?;
+            }
+        }
+    }
+    Ok(Json(explained(&st, user, &db, &raw, false).await?))
 }
 
 /// `POST /proposals/{id}/withdraw` → карточка.
@@ -1052,6 +1734,7 @@ pub async fn withdraw(
         by: p.actor(),
         note: None,
         result_ref: None,
+        verified: false,
     };
     match pr::decide(&db, x.id, d).await? {
         Decided::Done(x) => Ok(Json(proposal_json(&p, &x))),

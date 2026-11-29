@@ -78,9 +78,10 @@ test('Решения: одобрение ro, метки в дереве, отз�
   const m = page.locator(`tr[data-member="${MEMBER_NAME}"]`);
   await expect(m).toContainText('ждёт решения');
   await page.screenshot({ path: `${screens}solutions-pending.png`, fullPage: true });
-  await m.getByRole('button', { name: 'Одобрить ro' }).click();
+  // режим — простыми словами (M7.7, решение 207)
+  await m.getByRole('button', { name: 'Одобрить только чтение' }).click();
   await expect(m).toContainText('одобрен');
-  await expect(m.locator('td').nth(2)).toHaveText('ro');
+  await expect(m.locator('td').nth(2)).toHaveText('только чтение');
 
   // ro: чтение — да, запись — 403 (сразу, без кэша)
   r = await member.get(entries);

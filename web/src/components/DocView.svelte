@@ -36,6 +36,8 @@
   import { anchorId, go, href, parse } from '../lib/router';
   import { onTabKey } from '../lib/tabs';
   import { revealSelected } from '../lib/viewport.svelte';
+  import { READ_ONLY_LINE, readOnlyHint } from '../lib/spaceAccess';
+  import { canWrite, rightIn, spaceIn, spaceRights } from '../lib/spaceAccess.svelte';
 
   interface Props {
     user: string;
@@ -71,8 +73,10 @@
   let editing = $state(false);
   /** Вложения заметки (M5); `null` — не загружены. */
   let attachments = $state<Attachment[] | null>(null);
-  /** Право записи в пространство: у участника решения в режиме `ro` — нет (открепление скрыто). */
-  let writable = $state(false);
+  /** Право записи в пространство (реестр прав, M7.7 §13.6): у участника решения в режиме `ro` —
+   * нет: «Править», «Откатить к этой» и «Открепить» скрыты, вместо них — строка «Только чтение». */
+  let writable = $derived(canWrite(user, space));
+  let readOnly = $derived(rightIn(user, space) === 'ro');
 
   let seq = 0;
   /** Загруженный документ и ключ перезагрузки: смена одного якоря не перечитывает документ. */
@@ -119,7 +123,7 @@
       const found = sp.value.spaces.find((x) => spaceMatches(x, s));
       spaceName = found?.name ?? s;
       solutionGuid = found?.kind === 'solution' ? spaceRef(found) : '';
-      writable = sp.value.access !== 'ro' && !(found?.role === 'member' && found.access === 'ro');
+      spaceRights.remember(u, sp.value);
     }
     if (j.status === 'rejected') return failed(j.reason);
     info = j.value.node;
@@ -296,6 +300,9 @@
           · <span class="istate" title={stateText(info.index_state)}><IndexBadge state={info.index_state} decorative />{stateShort(info.index_state)}</span>
         {/if}
       </div>
+      {#if readOnly}
+        <p class="muted read-only" data-testid="read-only" title={readOnlyHint(spaceIn(user, space)?.owner?.name)}>{READ_ONLY_LINE}</p>
+      {/if}
       {#if stalePaths.length}
         <p class="warn" role="status" data-testid="stale-note">{staleText(stalePaths)}</p>
       {/if}
@@ -328,7 +335,7 @@
           >
         {/each}
       </div>
-      {#if info?.kind === 'note' && !editing}
+      {#if info?.kind === 'note' && !editing && writable}
         <button
           type="button"
           class="edit"
@@ -396,12 +403,12 @@
   </div>
   <div role="tabpanel" id={`${uid}-history`} aria-labelledby={`${uid}-tab-history`} hidden={tab !== 'history'}>
     {#if tab === 'history' && info?.kind === 'note'}
-      <History {user} {node} rev={info.current_rev} onreverted={() => reload()} {onexpired} />
+      <History {user} {node} rev={info.current_rev} {writable} onreverted={() => reload()} {onexpired} />
     {/if}
   </div>
   <div role="tabpanel" id={`${uid}-links`} aria-labelledby={`${uid}-tab-links`} hidden={tab !== 'links'}>
     {#if tab === 'links' && info}
-      <Links {user} kind="node" id={info.id} {onexpired} />
+      <Links {user} kind="node" id={info.id} {writable} {onexpired} />
     {/if}
   </div>
   <div role="tabpanel" id={`${uid}-attachments`} aria-labelledby={`${uid}-tab-attachments`} hidden={tab !== 'attachments'}>
@@ -464,6 +471,11 @@
   .meta {
     margin-top: 2px;
     font-size: 12px;
+  }
+  .read-only {
+    margin: 2px 0 0;
+    font-size: 12px;
+    cursor: help;
   }
   .istate {
     white-space: nowrap;

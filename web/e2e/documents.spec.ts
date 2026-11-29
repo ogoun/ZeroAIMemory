@@ -319,10 +319,12 @@ test('attachments_list_detach', async ({ page }) => {
   const left = (await (await page.request.get(`${base()}api/v1/nodes/${note}/attachments`)).json()) as { filename: string }[];
   expect(left.map((a) => a.filename)).not.toContain(FILES.extra);
 
-  // участник с правом чтения: кнопки открепления нет
+  // участник с правом чтения: кнопки открепления нет (сессия пользователя, не администратора: тот
+  // пишет и в чужом решении пользователя — M7.7 §13.6)
   await page.route('**/api/v1/spaces', async (route) => {
     const r = await route.fetch();
     const body = await r.json();
+    body.access = 'rw';
     for (const s of body.spaces) if (s.kind === 'knowledge') Object.assign(s, { role: 'member', access: 'ro' });
     await route.fulfill({ response: r, json: body });
   });

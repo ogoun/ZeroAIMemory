@@ -14,7 +14,8 @@
 // Vault («Новая запись», «Изменить», «Удалить» страницы Vault; то же окно поверх окна подключения
 // модели — сценарии `works.spec.ts`: строки перечня рассчитаны на одно окно над страницей); M7.6
 // задачи 6 — форма «Настройки сервера» на странице «Администрирование → Внутренние работы» и окно
-// «Предел токенов» (своя страница и таблица администратора).
+// «Предел токенов» (своя страница и таблица администратора); M7.7 задачи 6б — окно смены режима
+// участника решения (строка — рядом с прочими окнами доступа).
 // Задачи дописывают
 // свои строки — перед последним элементом массива (не в хвост: параллельные задачи иначе правят
 // одну строку). Данные строк — `E2E_FORMS_*` (наполнение — `seedForms` в `forms.spec.ts`) и `E2E_*`
@@ -122,6 +123,18 @@ const REINDEX = { method: 'POST', url: /\/api\/v1\/admin\/reindex$/ };
 const TERM = 'Карточка термина';
 /** Карточка предложения уборки (M7.5). */
 const TIDY = 'Карточка предложения уборки';
+/** Правило Rules, с которым пересекается кандидат форм (подстановка `overlap`, M7.7). */
+const OVERLAP_PATH = 'e2e/окна-форм';
+/** Ответ карточки кандидата — с `overlap` (правило [`OVERLAP_PATH`]): прочее — настоящий ответ. */
+async function routeOverlap(p: Page): Promise<void> {
+  await p.route(/\/api\/v1\/proposals\/(?!counts)[^/?]+$/, async (route) => {
+    if (route.request().method() !== 'GET') return route.fallback();
+    const resp = await route.fetch();
+    const body = (await resp.json()) as Record<string, unknown>;
+    const overlap = [{ node: 'n:01KQ00000000000000000E2EO1', path: OVERLAP_PATH, rev: 1, head: 'Окно формы проверяй на телефоне.', reason: 'words', score: 0.41 }];
+    return route.fulfill({ response: resp, json: { ...body, overlap } });
+  });
+}
 /** Вопрос ленты по id из `E2E_*`. */
 const question = (p: Page, k: string) => p.locator(`[data-question="${process.env[k]}"]`);
 /** Запись ленты Changelog из адреса (открытая сверху — первая). */
@@ -315,6 +328,51 @@ export const FORM_CASES: FormCase[] = [
     route: PATCH_ENTRY,
     after: 'notice',
     legacy: 'Триггеры',
+  },
+  // M7.7 (решения 188, 189): «Дописать», «Связать с записью», «Удалить связь» карточки insight
+  {
+    id: 'insight-append',
+    name: 'Дописать',
+    dialog: 'Дописать в решение',
+    page: (c) => journal(c, 'insights', c.env('E2E_FORMS_INSIGHT')),
+    open: (p) => pressIn(p, INSIGHT, 'Дописать'),
+    first: 'Текст дописки',
+    fill: (p) => type(p, 'Дописать в решение', 'Текст дописки', 'Уточнение из окна E2E: проверено на телефоне.'),
+    route: PATCH_ENTRY,
+    after: 'notice',
+    added: true,
+  },
+  {
+    id: 'insight-link',
+    name: 'Связать с записью',
+    page: (c) => journal(c, 'insights', c.env('E2E_FORMS_INSIGHT')),
+    open: (p) => pressIn(p, INSIGHT, 'Связать с…'),
+    first: 'Найти запись',
+    fill: async (p) => {
+      const d = dialogOf(p, 'Связать с записью');
+      await d.getByLabel('Найти запись').fill('Решение форм');
+      await d.getByRole('button', { name: 'Найти', exact: true }).click();
+      await d.getByRole('radio').first().check();
+    },
+    route: { method: 'POST', url: /\/api\/v1\/edges$/ },
+    after: 'notice',
+    added: true,
+  },
+  {
+    id: 'links-delete',
+    name: 'Удалить связь',
+    dialog: 'Удалить связь?',
+    page: (c) => journal(c, 'insights', c.env('E2E_FORMS_INSIGHT')),
+    open: async (p) => {
+      const c = card(p, INSIGHT);
+      await expect(c).toBeVisible();
+      await c.getByRole('button', { name: /^Удалить связь/ }).first().click();
+    },
+    route: { method: 'DELETE', url: /\/api\/v1\/edges\/[^/?]+$/ },
+    after: 'notice',
+    confirm: true,
+    danger: true,
+    added: true,
   },
   {
     id: 'insight-delete',
@@ -554,23 +612,38 @@ export const FORM_CASES: FormCase[] = [
   },
   {
     id: 'proposal-accept',
-    name: 'Принять кандидата',
+    name: 'Добавить правило',
     page: (c) => `#/proposals/${c.env('E2E_PROPOSAL_FORMS')}`,
-    open: (p) => pressIn(p, 'Карточка кандидата', 'Принять'),
+    open: (p) => pressIn(p, 'Карточка кандидата', 'Добавить в Rules'),
     first: 'Путь в Rules',
-    fill: (p) => type(p, 'Принять кандидата', 'Текст правила', `Перед правкой окна формы проверяй его на телефоне и планшете ${stamp()}.`),
+    fill: (p) => type(p, 'Добавить правило', 'Текст правила', `Перед правкой окна формы проверяй его на телефоне и планшете ${stamp()}.`),
     route: { method: 'POST', url: /\/api\/v1\/proposals\/[^/?]+\/accept$/ },
     after: 'notice',
     added: true,
   },
   {
     id: 'proposal-decline',
-    name: 'Отклонить кандидата',
+    name: 'Не добавлять в Rules',
     page: (c) => `#/proposals/${c.env('E2E_PROPOSAL_FORMS')}`,
-    open: (p) => pressIn(p, 'Карточка кандидата', 'Отклонить'),
+    open: (p) => pressIn(p, 'Карточка кандидата', 'Не добавлять'),
     first: 'Причина',
-    fill: (p) => type(p, 'Отклонить кандидата', 'Причина', 'правило уже есть в другом виде'),
+    fill: (p) => type(p, 'Не добавлять в Rules', 'Причина', 'правило уже есть в другом виде'),
     route: { method: 'POST', url: /\/api\/v1\/proposals\/[^/?]+\/decline$/ },
+    after: 'notice',
+    added: true,
+  },
+  // «Дописать в «<правило>»» (M7.7, доработка 14): правило, с которым пересекается кандидат, —
+  // подстановкой `overlap` в ответ карточки (на сервере e2e пересечение зависит от чужих правил)
+  {
+    id: 'proposal-append-to',
+    name: 'Дописать в правило',
+    dialog: `Дописать в «${OVERLAP_PATH}»`,
+    page: (c) => `#/proposals/${c.env('E2E_PROPOSAL_FORMS')}`,
+    prepare: (p) => routeOverlap(p),
+    open: (p) => pressIn(p, 'Карточка кандидата', `Дописать в «${OVERLAP_PATH}»`),
+    first: 'Что дописать',
+    fill: (p) => type(p, `Дописать в «${OVERLAP_PATH}»`, 'Что дописать', `Окно формы проверяй и на планшете ${stamp()}.`),
+    route: { method: 'POST', url: /\/api\/v1\/proposals\/[^/?]+\/accept$/ },
     after: 'notice',
     added: true,
   },
@@ -926,6 +999,29 @@ export const FORM_CASES: FormCase[] = [
     after: 'notice',
   },
   {
+    // M7.7 задача 6б (решения 205–206): смена режима одобренного участника — подтверждение
+    // `cautious` (обратимо, но права другого человека: фокус — на «Отмена»); участник форм одобрен
+    // «только чтение» — кнопка «Разрешить запись»
+    id: 'access-mode',
+    name: 'Сменить режим участника',
+    dialog: 'Разрешить запись?',
+    page: () => '#/admin/solutions',
+    open: async (p) => {
+      await accessOf(p, 'E2E_FORMS_USER');
+      await p.locator(`tr[data-member="${process.env.E2E_FORMS_USER}"]`).getByRole('button', { name: 'Разрешить запись' }).click();
+    },
+    route: { method: 'POST', url: /\/api\/v1\/solutions\/[^/?]+\/access\/[^/?]+\/approve$/ },
+    after: 'notice',
+    confirm: true,
+    danger: true,
+    added: true,
+    kept: async (p) => {
+      const r = await sessionGet<{ members: { user_name: string; state: string; access: string }[] }>(p, `solutions/${process.env.E2E_FORMS_ACCESS_SOL}/access`);
+      const m = r.members.find((x) => x.user_name === process.env.E2E_FORMS_USER);
+      expect([m?.state, m?.access]).toEqual(['approved', 'ro']);
+    },
+  },
+  {
     id: 'template-reset',
     name: 'Сбросить шаблон к умолчанию',
     dialog: 'Сбросить шаблон к умолчанию?',
@@ -1023,25 +1119,25 @@ export const FORM_CASES: FormCase[] = [
   },
   // ---- «Предложения» → «Уборка» (M7.5 задача 5, §8.8 п. 1): карточки — подстановкой ответов
   // (`routeTidy`: кандидата `merge` на release-сборке не подготовить), отправка — подстановка 422 ----
+  // M7.7 (решение 185): подписи кнопок и окон — глагол операции и вид записи
   {
     id: 'tidy-apply',
-    name: 'Применить предложение',
+    name: 'Объединить в одну',
     page: () => `#/proposals/${TIDY_MERGE}`,
     prepare: (p) => routeTidy(p).then(() => undefined),
-    open: (p) => pressIn(p, TIDY, 'Применить'),
+    open: (p) => pressIn(p, TIDY, 'Объединить в одну'),
     first: 'Текст объединённой записи',
-    fill: (p) => type(p, 'Применить предложение', 'Текст объединённой записи', `Окно формы — поверх страницы, на телефоне во весь экран ${stamp()}.`),
+    fill: (p) => type(p, 'Объединить в одну', 'Текст объединённой записи', `Окно формы — поверх страницы, на телефоне во весь экран ${stamp()}.`),
     route: { method: 'POST', url: /\/api\/v1\/proposals\/[^/?]+\/accept$/ },
     after: 'notice',
     added: true,
   },
   {
     id: 'tidy-apply-retract',
-    name: 'Применить предложение (отзыв)',
-    dialog: 'Применить предложение',
+    name: 'Отозвать приём',
     page: () => `#/proposals/${TIDY_RETRACT}`,
     prepare: (p) => routeTidy(p).then(() => undefined),
-    open: (p) => pressIn(p, TIDY, 'Применить'),
+    open: (p) => pressIn(p, TIDY, 'Отозвать приём'),
     route: { method: 'POST', url: /\/api\/v1\/proposals\/[^/?]+\/accept$/ },
     after: 'notice',
     confirm: true,
@@ -1053,14 +1149,40 @@ export const FORM_CASES: FormCase[] = [
   },
   {
     id: 'tidy-decline',
-    name: 'Отклонить предложение',
+    name: 'Это разные записи',
     page: () => `#/proposals/${TIDY_MERGE}`,
     prepare: (p) => routeTidy(p).then(() => undefined),
-    open: (p) => pressIn(p, TIDY, 'Отклонить'),
+    open: (p) => pressIn(p, TIDY, 'Это разные записи'),
     first: 'Причина',
-    fill: (p) => type(p, 'Отклонить предложение', 'Причина', 'это разные окна: формы и подтверждения'),
+    fill: (p) => type(p, 'Это разные записи', 'Причина', 'это разные окна: формы и подтверждения'),
     route: { method: 'POST', url: /\/api\/v1\/proposals\/[^/?]+\/decline$/ },
     after: 'notice',
+    added: true,
+  },
+  // «Запись верна» (M7.7, решение 185): отказ «возможно устарело» с подтверждением ссылок на файлы
+  {
+    id: 'tidy-record-ok',
+    name: 'Запись верна',
+    page: () => `#/proposals/${TIDY_RETRACT}`,
+    prepare: (p) => routeTidy(p).then(() => undefined),
+    open: (p) => pressIn(p, TIDY, 'Запись верна'),
+    first: 'Причина',
+    fill: (p) => type(p, 'Запись верна', 'Причина', 'файл переписан, но запись о другом'),
+    route: { method: 'POST', url: /\/api\/v1\/proposals\/[^/?]+\/decline$/ },
+    after: 'notice',
+    added: true,
+  },
+  // «Объяснить заново» (M7.7 §13.4): подтверждение — прежнее объяснение заменится, снова расход
+  // токенов; после подтверждения окно закрывается, ход и ошибки — в блоке объяснения карточки
+  // (поэтому без `route`: ошибки сервера окно не показывает)
+  {
+    id: 'tidy-explain-again',
+    name: 'Объяснить заново',
+    page: () => `#/proposals/${TIDY_RETRACT}`,
+    prepare: (p) => routeTidy(p, { explained: true }).then(() => undefined),
+    open: (p) => pressIn(p, TIDY, 'Объяснить заново'),
+    after: 'notice',
+    confirm: true,
     added: true,
   },
   // M7.6 (решение координатора 142): «Отозвать этот токен» на «Подключении агента» — токен
