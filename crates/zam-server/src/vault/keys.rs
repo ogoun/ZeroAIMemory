@@ -142,13 +142,7 @@ fn link_unsupported(e: &std::io::Error) -> bool {
 /// fsync каталога: запись имени нового файла переживает сбой питания (Linux). На Windows
 /// каталог так не синхронизируется — NTFS журналирует метаданные сама.
 fn sync_dir(dir: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        std::fs::File::open(dir)?.sync_all()?;
-    }
-    #[cfg(not(unix))]
-    let _ = dir;
-    Ok(())
+    zam_core::fsx::sync_dir(dir)
 }
 
 /// Атомарная публикация нового файла ключа **без перезаписи**: `<имя>.tmp` (на Linux сразу

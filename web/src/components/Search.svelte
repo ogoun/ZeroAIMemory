@@ -63,7 +63,12 @@
         schedule(0);
       });
     } else {
-      untrack(() => ctl?.abort());
+      // закрытие: и назначенный (debounce), и идущий поиск устарели (аудит 2, B15)
+      untrack(() => {
+        clearTimeout(timer);
+        pending = false;
+        invalidate();
+      });
     }
   });
 
@@ -74,7 +79,17 @@
   function schedule(delay: number) {
     clearTimeout(timer);
     pending = true;
+    // новый ввод сразу делает прежний поиск устаревшим: его ответ не станет текущим и не
+    // пройдёт проверку Enter, пока идёт debounce (аудит 2, B15)
+    invalidate();
     timer = setTimeout(start, delay);
+  }
+
+  /** Прежний поиск устарел: новое поколение, его запрос отменяется. */
+  function invalidate() {
+    seq++;
+    ctl?.abort();
+    ctl = null;
   }
 
   function start() {
@@ -110,10 +125,12 @@
     busy = true;
     const c = (ctl = new AbortController());
     try {
-      let ids = spaces?.user === user ? spaces.ids : null;
+      // пользователь — на момент запроса: ответ помечается тем, для кого он запрошен (B15)
+      const who = user;
+      let ids = spaces?.user === who ? spaces.ids : null;
       if (!ids) {
-        ids = (await listSpaces(user)).spaces.map((x) => x.id);
-        spaces = { user, ids };
+        ids = (await listSpaces(who)).spaces.map((x) => x.id);
+        spaces = { user: who, ids };
       }
       if (my !== seq) return;
       const r = await search(user, qtext, ids, c.signal);

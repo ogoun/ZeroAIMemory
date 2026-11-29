@@ -90,7 +90,10 @@ impl BlobStore {
         limit: u64,
     ) -> Result<(String, u64), StoreError> {
         let incoming = self.root.join(INCOMING);
-        tokio::fs::create_dir_all(&incoming).await?;
+        let mk = incoming.clone();
+        tokio::task::spawn_blocking(move || zam_core::fsx::create_dir_all_synced(&mk))
+            .await
+            .map_err(|e| std::io::Error::other(e.to_string()))??;
         let part = incoming.join(format!("{}.part", Id::new()));
         match self.write_part(r, limit, &part).await {
             Ok((sha, size)) => match self.commit(&part, &sha).await {
@@ -117,7 +120,7 @@ impl BlobStore {
     ) -> Result<(String, u64), StoreError> {
         use std::io::Write as _;
         let incoming = self.root.join(INCOMING);
-        std::fs::create_dir_all(&incoming)?;
+        zam_core::fsx::create_dir_all_synced(&incoming)?;
         let part = incoming.join(format!("{}.part", Id::new()));
         let res = (|| -> Result<(String, u64), StoreError> {
             let mut f = std::fs::File::create(&part)?;
@@ -139,21 +142,7 @@ impl BlobStore {
             f.sync_all()?;
             drop(f);
             let sha = hex(&hasher.finalize());
-            let target = self.path_of(&sha);
-            if let Some(dir) = target.parent() {
-                std::fs::create_dir_all(dir)?;
-            }
-            if target.exists() {
-                std::fs::remove_file(&part)?;
-                touch_logged(&target);
-                return Ok((sha, size));
-            }
-            match std::fs::rename(&part, &target) {
-                Ok(()) => {}
-                Err(_) if target.exists() => std::fs::remove_file(&part)?,
-                Err(e) => return Err(e.into()),
-            }
-            touch_logged(&target);
+            publish(&part, &self.path_of(&sha), &sha)?;
             Ok((sha, size))
         })();
         if res.is_err() {
@@ -190,28 +179,13 @@ impl BlobStore {
         Ok((hex(&hasher.finalize()), size))
     }
 
-    /// Временный файл → `<root>/<aa>/<sha256>`; уже есть — временный удаляется. Файл на месте
-    /// получает `mtime` «сейчас» ([`touch`]).
+    /// Временный файл → `<root>/<aa>/<sha256>` ([`publish`], в блокирующем пуле: сверка
+    /// существующего файла читает его целиком).
     async fn commit(&self, part: &Path, sha: &str) -> Result<(), StoreError> {
-        let target = self.path_of(sha);
-        if let Some(dir) = target.parent() {
-            tokio::fs::create_dir_all(dir).await?;
-        }
-        if tokio::fs::try_exists(&target).await? {
-            tokio::fs::remove_file(part).await?;
-        } else {
-            match tokio::fs::rename(part, &target).await {
-                Ok(()) => {}
-                // параллельная загрузка того же содержимого успела раньше (Windows не
-                // перезаписывает существующий файл при rename)
-                Err(_) if tokio::fs::try_exists(&target).await.unwrap_or(false) => {
-                    tokio::fs::remove_file(part).await?;
-                }
-                Err(e) => return Err(e.into()),
-            }
-        }
-        touch_logged(&target);
-        Ok(())
+        let (part, target, sha) = (part.to_path_buf(), self.path_of(sha), sha.to_string());
+        tokio::task::spawn_blocking(move || publish(&part, &target, &sha))
+            .await
+            .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?
     }
 }
 
@@ -236,6 +210,68 @@ pub(crate) fn touch(path: &Path) -> std::io::Result<()> {
 
 /// [`touch`] с WARN вместо ошибки: запись блоба от неё не зависит (её защищает замок блобов), а
 /// не обновлённое время лишь раньше отдаёт непривязанный файл сборщику.
+/// Проверенный временный файл `part` (sha256 `sha`, уже `fsync`) → `target`
+/// (`<root>/<aa>/<sha256>`); файл на месте получает `mtime` «сейчас» ([`touch`]).
+///
+/// - **Долговечность** (аудит 2, B01): созданный каталог шарда и переименование файла
+///   синхронизируются в своих каталогах ([`zam_core::fsx`]) до возврата — строка блоба в SQLite
+///   (`synchronous=FULL`, `server.durable_commits`) не переживёт сам файл после сбоя питания.
+/// - **Сверка существующего** (аудит 2, B02): файл с этим именем уже есть — его sha256
+///   пересчитывается; совпал — временный удаляется (дедупликация), не совпал или не читается —
+///   испорченный файл заменяется проверенной загрузкой (WARN): повторная загрузка исходного файла
+///   чинит порчу на диске, а не привязывается к неверным байтам. Читатели с открытым файлом
+///   дочитывают прежний (Linux); на Windows занятый файл не заменяется — ошибка, повтор позже.
+/// - Параллельная загрузка того же содержимого успела раньше (`rename` не удался, на месте —
+///   верный файл) — временный удаляется.
+fn publish(part: &Path, target: &Path, sha: &str) -> Result<(), StoreError> {
+    let dir = target
+        .parent()
+        .ok_or_else(|| StoreError::BadInput("путь блоба без каталога".into()))?;
+    zam_core::fsx::create_dir_all_synced(dir)?;
+    if target.exists() {
+        match file_sha256(target) {
+            Ok(h) if h == sha => {
+                std::fs::remove_file(part)?;
+                touch_logged(target);
+                return Ok(());
+            }
+            Ok(_) => tracing::warn!(
+                path = %target.display(),
+                "блоб на диске не совпадает со своим sha256 — заменяется проверенной загрузкой"
+            ),
+            Err(e) => tracing::warn!(
+                path = %target.display(),
+                error = %e,
+                "блоб на диске не прочитан — заменяется проверенной загрузкой"
+            ),
+        }
+    }
+    match std::fs::rename(part, target) {
+        Ok(()) => {}
+        Err(_) if file_sha256(target).is_ok_and(|h| h == sha) => std::fs::remove_file(part)?,
+        Err(e) => return Err(e.into()),
+    }
+    zam_core::fsx::sync_dir(dir)?;
+    touch_logged(target);
+    Ok(())
+}
+
+/// sha256 файла (hex).
+fn file_sha256(path: &Path) -> std::io::Result<String> {
+    use std::io::Read as _;
+    let mut f = std::fs::File::open(path)?;
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; BUF];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(hex(&h.finalize()))
+}
+
 pub(crate) fn touch_logged(path: &Path) {
     if let Err(e) = touch(path) {
         tracing::warn!(path = %path.display(), error = %e, "mtime блоба не обновлён");

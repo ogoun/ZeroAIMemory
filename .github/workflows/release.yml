@@ -1,6 +1,8 @@
 # Релиз по тегу v*: web -> комплекты (платформа × cpu|gpu: сборка, упаковка, smoke), архивы
 # zam-cuda обеих платформ и zam-models -> проверка состава и размеров -> черновик GitHub Release.
 # Если упала любая задача или любой smoke-тест, publish не запускается и релиз не создаётся.
+# Полный прогон тестов (`test`) — только если CI ещё не прошёл на том же дереве исходников
+# (`ci-gate`): тесты детерминированы, повтор смысла не несёт (решение владельца 2026-11-29).
 #
 # Пробный прогон без публикации — push в ветку release-dry-run или ручной запуск
 # (workflow_dispatch): всё то же с версией 0.0.0-dry, включая extras (zam-cuda, zam-models),
@@ -23,6 +25,9 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # то же зерно proptest, что в ci.yml: полный прогон выпуска (без совпавшего CI) идёт в той же
+  # среде, что и CI, чей итог `ci-gate` принимает вместо него (аудит 2, B16)
+  PROPTEST_RNG_SEED: "20261018"
 
 jobs:
   web:
@@ -32,8 +37,8 @@ jobs:
       run:
         working-directory: web
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020  # v4
         with:
           node-version: 22
           cache: npm
@@ -48,7 +53,7 @@ jobs:
         run: npm run build
       - name: size-limit
         run: npx size-limit
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
         with:
           name: web-dist
           path: web/dist
@@ -62,7 +67,7 @@ jobs:
     outputs:
       version: ${{ steps.v.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
       - name: версия
         id: v
         env:
@@ -81,9 +86,48 @@ jobs:
           test "${tag}" = "${ws}"
           echo "version=${tag}" >> "$GITHUB_OUTPUT"
 
+  # Тесты уже прошли в CI на том же дереве исходников — повтор не нужен (решение владельца
+  # 2026-11-29: «повтор тестов не несёт смысла, если они детерминированы»). Совпадение — по SHA
+  # дерева (`HEAD^{tree}`): слияние `--no-ff` ветки выпуска без новых коммитов в main несёт то же
+  # дерево, что проверенная голова ветки. Успешного прогона CI (обе ОС) с этим деревом нет —
+  # `tested=false`, и `test` гоняет полный набор, как раньше.
+  ci-gate:
+    name: ci-gate (тесты этого дерева уже прошли в CI?)
+    runs-on: ubuntu-22.04
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      tested: ${{ steps.find.outputs.tested }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+      - id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          tree=$(git rev-parse 'HEAD^{tree}')
+          tested=false
+          runs="repos/$REPO/actions/workflows/ci.yml/runs?status=success&event=push&per_page=100"
+          # прогон с тем же деревом: SHA коммита и адрес прогона — в журнал выпуска
+          gh api "$runs" --jq '.workflow_runs[] | "\(.head_sha) \(.html_url)"' > ci-runs.txt || true
+          while read -r sha url; do
+            t=$(gh api "repos/$REPO/git/commits/$sha" --jq '.tree.sha' 2>/dev/null || true)
+            if [ "$t" = "$tree" ]; then
+              echo "CI прошёл на $sha ($url) с тем же деревом $tree — полный прогон тестов пропускается"
+              tested=true
+              break
+            fi
+          done < ci-runs.txt
+          if [ "$tested" != true ]; then
+            echo "успешного CI с деревом $tree нет — полный прогон тестов"
+          fi
+          echo "tested=$tested" >> "$GITHUB_OUTPUT"
+
   test:
     name: test (${{ matrix.os }})
-    needs: web
+    needs: [web, ci-gate]
+    if: needs.ci-gate.outputs.tested != 'true'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -94,8 +138,8 @@ jobs:
           - os: ubuntu-22.04
             platform: linux-x64
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4
         with:
           name: web-dist
           path: web/dist
@@ -110,7 +154,7 @@ jobs:
       # несовпавшее.
       # Шаг идёт после rust-cache: его post-шаг сохраняет кэш раньше, чем rust-cache чистит target/.
       - name: кэш зависимостей и моделей
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4
         with:
           path: |
             target/deps
@@ -127,7 +171,7 @@ jobs:
         # тесты zam-ml без ORT или MiniLM падают, а не пропускаются
         env:
           ZAM_REQUIRE_ML: "1"
-        run: cargo test --workspace --no-fail-fast
+        run: cargo test --locked --workspace --no-fail-fast
 
   package:
     name: package
@@ -141,11 +185,16 @@ jobs:
   # Проверка состава и размеров — и на теге, и в пробном прогоне (без публикации).
   dist:
     name: dist (состав, < 2 ГиБ, SHA256SUMS)
-    needs: [package, test]
+    needs: [package, ci-gate, test]
+    # `test` пропущен (`ci-gate`: дерево уже проверено CI) — не помеха; упал или отменён — стоп;
+    # сбой самой `ci-gate` тоже стоп: иначе пропуск `test` прошёл бы без проверки
+    if: >-
+      !cancelled() && needs.package.result == 'success' && needs.ci-gate.result == 'success' &&
+      (needs.test.result == 'success' || needs.test.result == 'skipped')
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4
         with:
           pattern: dist-*
           merge-multiple: true
@@ -185,7 +234,7 @@ jobs:
           set -euo pipefail
           sha256sum zam-*.zip zam-*.tar.gz > SHA256SUMS
           cat SHA256SUMS
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
         with:
           name: sha256sums
           path: dist/SHA256SUMS
@@ -195,18 +244,21 @@ jobs:
   publish:
     name: publish (draft)
     needs: [dist]
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    # явное условие: неявный success() учитывает и пропущенный `test` выше по цепочке
+    if: >-
+      !cancelled() && needs.dist.result == 'success' &&
+      github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-22.04
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4
         with:
           pattern: dist-*
           merge-multiple: true
           path: dist
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4
         with:
           name: sha256sums
           path: dist

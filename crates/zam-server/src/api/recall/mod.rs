@@ -1496,6 +1496,7 @@ async fn digest(
     code_on: bool,
     plan: bool,
     rules_max: usize,
+    rules_tokens: usize,
     health: &mut Health<'_>,
     deadline: &mut Deadline,
 ) -> Result<Digest, ApiError> {
@@ -1639,6 +1640,7 @@ async fn digest(
                 // с «…» и строкой [`RULES_SHORT_NOTE`]; секреты маскируются, как в чанках и L0;
                 // абзац — одной строкой, заголовок `# `, повторяющий путь, опущен (задача 8c)
                 let (summary, cut) = rule_l1(&text, &n.path);
+                let l1_tokens = zam_store::count_tokens(&summary).min(RULE_L1_TOKENS);
                 for line in summary.lines().filter(|l| !l.trim().is_empty()) {
                     block.push_str("\n  ");
                     block.push_str(line.trim_end());
@@ -1654,6 +1656,7 @@ async fn digest(
                         l0: rule_l0_block(&n),
                         bare: rule_bare_block(&n),
                         cut,
+                        l1_tokens,
                     },
                 );
                 rules.push(Cand {
@@ -1671,6 +1674,30 @@ async fn digest(
                     block,
                     age_days: age_of(n.updated_at, n.verified_at.as_deref()),
                 });
+            }
+            // предел токенов раздела (аудит 2, B10): сумма L1 правил (мера статуса и порога
+            // `rules.warn_tokens`, каждое — не больше `RULE_L1_TOKENS`) — не больше `rules_tokens`
+            // = `max(RULES_MAX × RULE_L1_TOKENS, rules.warn_tokens)`
+            // ([`UserFlags::rules_tokens_max`]): 20 правил по умолчанию помещаются всегда, сверх
+            // предела снимаются правила с конца приоритета и считаются в «не показано — правил:
+            // N» — порог числа не раздувает контекст агента без порога токенов
+            let mut total: usize = rules
+                .iter()
+                .map(|c| rules_short.get(&c.tref).map_or(0, |s| s.l1_tokens))
+                .sum();
+            while total > rules_tokens {
+                let Some(k) = rules
+                    .iter()
+                    .enumerate()
+                    .max_by_key(|(_, c)| rules_short.get(&c.tref).map_or(0, |s| s.rank))
+                    .map(|(k, _)| k)
+                else {
+                    break;
+                };
+                let c = rules.remove(k);
+                let l1 = rules_short.remove(&c.tref).map_or(0, |s| s.l1_tokens);
+                total = total.saturating_sub(l1);
+                rules_hidden += 1;
             }
         }
     }
@@ -1932,10 +1959,16 @@ async fn rules_l0(
     let Some(r) = deadline.step(list_children(&db, space, None, 16)).await else {
         return Ok(Vec::new());
     };
-    Ok(r?
+    // отбор — по тому же приоритету, что в дайджесте ([`rule_order`], аудит 2, B11): при
+    // переполнении бриф не теряет правило, которое дайджест показывает
+    let mut notes: Vec<zam_store::Node> = r?
         .into_iter()
         .filter(|n| n.kind == NodeKind::Note)
-        .take(rules_max)
+        .collect();
+    notes.sort_by(rule_order);
+    notes.truncate(rules_max);
+    Ok(notes
+        .into_iter()
         .map(|n| {
             let mut title = n.path.clone();
             if let Some(l0) = n.l0.as_deref().map(one_line).filter(|s| !s.is_empty()) {
@@ -2465,6 +2498,9 @@ struct RuleShort {
     /// Строка пути без фразы `<путь> … n:<id>` (шаг (1″) [`pack_limited`]).
     bare: String,
     cut: bool,
+    /// Токены L1 текста правила (не больше [`RULE_L1_TOKENS`]) — мера предела раздела Rules,
+    /// та же, что у суммы `l1_tokens` статуса и порога `rules.warn_tokens` (аудит 2, B10).
+    l1_tokens: usize,
 }
 
 /// Текст правила для раздела Rules — тело заметки без frontmatter.
@@ -4134,8 +4170,10 @@ pub(crate) async fn recall_with(
         }
     };
     let hooks = flags.hooks;
-    // правил в дайджесте и пакетах — не меньше порога числа пользователя (`rules.warn_count`)
+    // правил в дайджесте и пакетах — не меньше порога числа пользователя (`rules.warn_count`),
+    // токенов раздела Rules дайджеста — не больше `max(4000, rules.warn_tokens)`
     let rules_max = flags.rules_max();
+    let rules_tokens = flags.rules_tokens_max();
     // N4: тип выключен на сервере — пустой `text`, показ не учитывается (сессия касается)
     let enabled = req.event.hook_kind().is_none_or(|k| hooks.enabled(k));
     // пакет восстановления (§9.2): `event: recovery` (без гейта) или `session_start` после
@@ -4257,6 +4295,7 @@ pub(crate) async fn recall_with(
                 code_on,
                 plan_on && review,
                 rules_max,
+                rules_tokens,
                 &mut health,
                 &mut deadline,
             )

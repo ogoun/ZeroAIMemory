@@ -56,7 +56,8 @@ test('start_lines_match_current_dist', (t) => {
   // dist старше исходников или строк size-limit — сборка прошлых версий, не текущих шаблонов:
   // итог теста не должен зависеть от истории сборок (аудит A39)
   const built = statSync(html).mtimeMs;
-  if (newest(web, ['.size-limit.json', 'vite.config.ts', 'index.html', 'src', 'build']) > built) {
+  const inputs = ['.size-limit.json', 'vite.config.ts', 'index.html', 'viewer-pdf.html', 'package.json', 'package-lock.json', 'src', 'build'];
+  if (newest(web, inputs) > built) {
     t.skip('dist/index.html старше исходников — сверку сделает сборка');
     return;
   }

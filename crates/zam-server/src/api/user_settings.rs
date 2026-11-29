@@ -81,7 +81,7 @@ use crate::works::settings::{
 use zam_store::works::WorkKind;
 
 use super::index::{RULES_HEAVY_COUNT, RULES_HEAVY_L1_TOKENS};
-use super::recall::RULES_MAX;
+use super::recall::{RULE_L1_TOKENS, RULES_MAX};
 use super::{parse_body, parse_id};
 
 /// Типы подсказок хуков (порядок — порядок в ответе; M4.5 §9.6 добавил четыре после
@@ -178,6 +178,13 @@ impl UserFlags {
     /// порог (разрешённые пользователем правила не скрываются строкой «не показано»).
     pub fn rules_max(&self) -> usize {
         RULES_MAX.max(self.rules_warn_count)
+    }
+
+    /// Предел токенов раздела Rules дайджеста (аудит 2, B10): `RULES_MAX × RULE_L1_TOKENS`
+    /// (4000 — прежний наибольший объём), а если порог токенов выше — порог. Порог числа
+    /// правил сам по себе объём контекста агента не увеличивает.
+    pub fn rules_tokens_max(&self) -> usize {
+        (RULES_MAX * RULE_L1_TOKENS).max(self.rules_warn_tokens)
     }
 }
 
@@ -355,6 +362,7 @@ impl UserFlags {
                 "warn_count": self.rules_warn_count,
                 "warn_tokens": self.rules_warn_tokens,
                 "deliver_max": self.rules_max(),
+                "deliver_tokens": self.rules_tokens_max(),
             },
         })
     }

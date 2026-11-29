@@ -166,6 +166,30 @@ async fn same_content_is_one_file_and_refcount_counts_new_pairs_only() {
     assert_eq!(refcount(&db, &sha).await, 3);
 }
 
+/// Файл блоба испорчен на диске (тот же размер) — повторная загрузка исходного содержимого
+/// заменяет его проверенным, а не привязывается к неверным байтам (аудит 2, B02); то же у
+/// синхронной записи импорта (`put_blocking`).
+#[tokio::test]
+async fn reupload_repairs_corrupted_blob() {
+    let (_dd, _db, bs, _, _) = setup("repair").await;
+    let data = b"good bytes of an attachment".to_vec();
+    let (sha, _) = bs.put(&data[..], 1000).await.unwrap();
+    let p = bs.path_of(&sha);
+    let mut bad = data.clone();
+    bad[0] ^= 0xff;
+    std::fs::write(&p, &bad).unwrap();
+    let (sha2, _) = bs.put(&data[..], 1000).await.unwrap();
+    assert_eq!(sha2, sha);
+    assert_eq!(std::fs::read(&p).unwrap(), data, "испорченный файл заменён");
+    assert!(incoming_is_empty(&bs));
+    // синхронная ветка
+    std::fs::write(&p, &bad).unwrap();
+    let (sha3, _) = bs.put_blocking(&data[..], 1000).unwrap();
+    assert_eq!(sha3, sha);
+    assert_eq!(std::fs::read(&p).unwrap(), data);
+    assert!(incoming_is_empty(&bs));
+}
+
 #[tokio::test]
 async fn over_limit_fails_and_leaves_no_part_file() {
     let (_dd, _db, bs, _, _) = setup("limit").await;
