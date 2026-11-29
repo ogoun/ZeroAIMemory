@@ -1,10 +1,11 @@
 //! Подключение агента (§14, §15.5; задача 11 M4).
 //!
 //! ```text
-//! GET /agent-setup?agent=claude|agents|codex&solution=<guid|new|auto>&name=&mcp=&hooks=
+//! GET /agent-setup?agent=claude|agents|codex|kimi&solution=<guid|new|auto>&name=&mcp=&hooks=
 //!                  &rules_write=&lang=ru|en&token=&token_placeholder=&migrate=&local=
 //!   → 200 {version, agent, lang, url, block, tokens, tokens_exact, warnings, template_custom,
 //!          solution_toml?, solution?, mcp_json?, claude_settings?, codex_hooks?,
+//!          kimi_mcp_json?, kimi_config?,
 //!          install: {windows, linux}, init_cmd: {linux, windows}, migration_prompt?}
 //! GET /agent-guide?lang=ru|en → 200 text/markdown (полный протокол §9.3, §14)
 //! POST /admin/agent-setup/preview {agent, lang, template}
@@ -29,6 +30,10 @@
 //!   администратору), иначе `Solution`.
 //! - `mcp`, `hooks` — по умолчанию `true`; `rules_write` — по умолчанию настройка сервера
 //!   `rules.agent_write`. Хуков у `agents` нет (AGENTS.md без хуков Codex).
+//! - `agent=kimi` (M8, признак `agent_kimi`): блок — шаблон Codex (общий `AGENTS.md`); вместо
+//!   `mcp_json` — `kimi_mcp_json` (`.kimi-code/mcp.json` проекта), хуки — `kimi_config` (текст
+//!   `[[hooks]]` пользовательского `~/.kimi-code/config.toml`: хуки Kimi общие для всех проектов
+//!   пользователя); `init_cmd` — `zam init --agent kimi`.
 //! - `version` — текущая версия блока сервера ([`agent_setup::current_version`]).
 //! - `migrate=true` (M7.6 §9.1, признак `agent_setup_migrate`) — ещё `migration_prompt`: задание
 //!   агенту на перенос проекта в память ([`agent_setup::migrate`]) для того же агента, решения и
@@ -87,7 +92,7 @@ fn parse_agent(raw: Option<&str>) -> Result<AgentKind, ApiError> {
     match raw {
         None => Ok(AgentKind::Claude),
         Some(s) => AgentKind::parse(s)
-            .ok_or_else(|| ApiError::BadRequest("agent: claude, agents или codex".into())),
+            .ok_or_else(|| ApiError::BadRequest("agent: claude, agents, codex или kimi".into())),
     }
 }
 
@@ -296,12 +301,17 @@ pub async fn setup(
         out["solution_toml"] = json!(agent_setup::solution_toml(s));
     }
     if mcp {
-        out["mcp_json"] = agent_setup::mcp_json();
+        // Kimi Code — свой файл проекта `.kimi-code/mcp.json` (M8)
+        match agent {
+            AgentKind::Kimi => out["kimi_mcp_json"] = agent_setup::kimi_mcp_json(),
+            _ => out["mcp_json"] = agent_setup::mcp_json(),
+        }
     }
     if hooks {
         match agent {
             AgentKind::Claude => out["claude_settings"] = agent_setup::claude_settings(),
             AgentKind::Codex => out["codex_hooks"] = agent_setup::codex_hooks(),
+            AgentKind::Kimi => out["kimi_config"] = json!(agent_setup::kimi_config()),
             AgentKind::Agents => {}
         }
     }

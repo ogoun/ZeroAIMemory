@@ -7,10 +7,11 @@ Move everything accumulated for the project into memory: the agent's memory, ses
 - First — `zam guide`: the protocol (record kinds, fields, errors); this task relies on it.
 - `zam status` from the project root shows the solution and the block — the project is connected, go to step 2. Otherwise — `{init}`. `zam` takes the address and token from `~/.zeroaimemory/config.toml`; this task has no token: if none is found, ask the owner to run `zam init` from the "Agent setup" page or to set `ZAM_TOKEN`.
 {?claude}- An existing `CLAUDE.md` is kept. No trace in the repository: if `CLAUDE.md` is tracked by git (`git ls-files --error-unmatch CLAUDE.md` exits 0) — the command with `--block-to local --exclude-local` (the block and the address go to `CLAUDE.local.md`, `CLAUDE.md` is not changed), otherwise — with `--url-to local --exclude-local` (the address goes to `CLAUDE.local.md`). `--exclude-local` adds the untracked connection files to `.git/info/exclude`.
-{?codex,agents}- An existing `AGENTS.md` is kept: `zam init` adds only the block. The server address must not get into git — the command with `--url-to home --exclude-local` (the address goes to `~/.zeroaimemory/config.toml`, the untracked connection files — to `.git/info/exclude`).
+{?codex,agents,kimi}- An existing `AGENTS.md` is kept: `zam init` adds only the block. The server address must not get into git — the command with `--url-to home --exclude-local` (the address goes to `~/.zeroaimemory/config.toml`, the untracked connection files — to `.git/info/exclude`).
 {?claude}- Do not commit a tracked file changed by `zam init` (`--exclude-local` warns about it) — a question for the owner.
 {?codex}- Do not commit a tracked file changed by `zam init` (`AGENTS.md`, `.codex/hooks.json`) — a question for the owner. Codex MCP lives in `~/.codex/config.toml`, `zam init` prints a sample.
 {?agents}- Do not commit a tracked `AGENTS.md` changed by `zam init` — a question for the owner. Connect your agent's MCP per `zam guide` ("Connection").
+{?kimi}- Do not commit a tracked file changed by `zam init` (`AGENTS.md`, `.kimi-code/mcp.json`) — a question for the owner. `zam init` writes the Kimi hooks to `~/.kimi-code/config.toml` — they are shared by all the user's projects (a copy of the previous file is `config.toml.bak-zam`); Kimi picks up the MCP from `.kimi-code/mcp.json` after the project is trusted.
 - MCP tools `memory_*` appear when a session starts. If there are none — the `zam` CLI (`zam <command> --help`) or a batch through stdio `zam mcp` from the root: JSON-RPC lines `initialize` (`protocolVersion` `2025-03-26`), `notifications/initialized`, then `tools/call` `{name, arguments}`, one line per call; the answer is a line with the same `id`. Calls of a batch run in parallel: dependent ones (links to new records) go in the next batch. Give every record an `idempotency_key` (CLI `--key`) like `migrate-<kind>-<label>`: a retry after a failure creates no duplicates.
 
 ## 2. Inventory of sources
@@ -20,8 +21,10 @@ First an inventory without writing: source, number of files, size, period.
 {?claude}- **Session logs** — `*.jsonl` in the same folder, one file per session.
 {?codex}- **Codex memory** — the project's `AGENTS.md` and nested ones, `~/.codex/AGENTS.md` (the owner's general instructions — Rules candidates), notes and plans in the repository.
 {?codex}- **Session logs** — `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` whose `session_meta.payload.cwd` (the first line) is inside the project.
+{?kimi}- **Kimi Code memory** — the project's `AGENTS.md`, `.kimi-code/AGENTS.md`, `~/.kimi-code/AGENTS.md` and `~/.agents/AGENTS.md` (the owner's general instructions — Rules candidates), notes and plans in the repository.
+{?kimi}- **Session logs** — `~/.kimi-code/sessions/<workspace>/<session>/agents/main/wire.jsonl` (the root is `KIMI_CODE_HOME` when set); the project's sessions are the `session_index.jsonl` lines whose `workDir` is inside the project (`sessionDir` is the session folder).
 {?agents}- **Agent memory** — `AGENTS.md` (and nested ones), the agent's rules and notes in the repository (`.cursor/rules/`, `.github/copilot-instructions.md`, `GEMINI.md`, `.clinerules` etc.), plans.
-{?agents}- **Session logs** — if the agent keeps them as files; `zam sessions snapshot` reads only Claude Code and Codex, others — by script (step 4).
+{?agents}- **Session logs** — if the agent keeps them as files; `zam sessions snapshot` reads Claude Code, Codex and Kimi Code, others — by script (step 4).
 - **Documentation** — README, `docs/`, ADRs, CHANGELOG, plans, research and audit reports; **git** — `git log` by milestones (tags, merges).
 - **Already in memory** — `zam tree`, `memory_search` on key topics: if present — do not duplicate, extend.
 
@@ -43,6 +46,7 @@ One piece of knowledge — one record: merge duplicates; on a contradiction the 
 - History — by script, line by line, writing to a file in the temporary directory, not into the context: dates, the owner's requests, edited files, number of commands; mask secrets and addresses right away.
 {?claude}  A request is a `type: "user"` line with text in `message.content`, without `isMeta`, `isSidechain`, `tool_result` and `<command-…>`/`<system-reminder>`; time — `timestamp`; edits — `tool_use` `Edit`/`Write` with `input.file_path`.
 {?codex}  A request is `event_msg` with `payload.type: "user_message"` (`payload.message`); time — `timestamp`; edits — `apply_patch`, commands — `function_call`.
+{?kimi}  A request is a `turn.prompt` record with `origin.kind: "user"` (`input` — `text` parts, without `<system-reminder>`); time — `time` (Unix ms); edits — `tool.call` `Write`/`Edit` with `args.path`, commands — `tool.call` `Bash` (`args.command`).
 - From the extract — notes `work-history/YYYY-MM` (per day: what the owner asked for, what was done, the outcome) and `work-history/overview`; whatever the agent's memory lacks — into decisions, gotchas, tasks (step 3).
 
 ## 5. Code map

@@ -520,7 +520,8 @@ async fn settings_json(st: &AppState) -> Result<Value, ApiError> {
         .await?
         .unwrap_or(false);
     let mut templates = serde_json::Map::new();
-    for agent in AgentKind::ALL {
+    // Kimi Code своего шаблона не имеет — берёт шаблон Codex (M8)
+    for agent in AgentKind::TEMPLATED {
         for lang in Lang::ALL {
             let (text, custom) = agent_setup::template(&st.system, agent, lang).await?;
             templates.insert(
@@ -571,9 +572,10 @@ struct SettingsPatch {
 fn template_edits(p: &AgentSetupPatch) -> Result<Vec<(AgentKind, Lang, Option<String>)>, ApiError> {
     let mut out = Vec::new();
     for (k, v) in &p.templates {
-        let parsed = k
-            .split_once('.')
-            .and_then(|(a, l)| Some((AgentKind::parse(a)?, Lang::parse(l)?)));
+        let parsed = k.split_once('.').and_then(|(a, l)| {
+            let agent = AgentKind::parse(a).filter(|a| AgentKind::TEMPLATED.contains(a))?;
+            Some((agent, Lang::parse(l)?))
+        });
         let Some((agent, lang)) = parsed else {
             return Err(ApiError::BadRequest(format!(
                 "agent_setup.templates: ключ «{k}» — <claude|agents|codex>.<ru|en>"
