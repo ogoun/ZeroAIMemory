@@ -1495,6 +1495,7 @@ async fn digest(
     recovery: bool,
     code_on: bool,
     plan: bool,
+    rules_max: usize,
     health: &mut Health<'_>,
     deadline: &mut Deadline,
 ) -> Result<Digest, ApiError> {
@@ -1587,7 +1588,8 @@ async fn digest(
     )
     .await;
 
-    // Rules — текст каждой заметки (до `RULE_L1_TOKENS`); больше `RULES_MAX` — первые по
+    // Rules — текст каждой заметки (до `RULE_L1_TOKENS`); больше `rules_max` (`RULES_MAX` или
+    // порог числа правил пользователя, [`UserFlags::rules_max`]) — первые по
     // приоритету ([`rule_order`]), остальные — строкой «не показано — правил: N»; вывод — по пути
     let mut rules: Vec<Cand> = Vec::new();
     let mut rules_short: HashMap<TargetRef, RuleShort> = HashMap::new();
@@ -1601,8 +1603,8 @@ async fn digest(
                 .filter(|n| n.kind == NodeKind::Note)
                 .collect();
             notes.sort_by(rule_order);
-            rules_hidden = notes.len().saturating_sub(RULES_MAX);
-            notes.truncate(RULES_MAX);
+            rules_hidden = notes.len().saturating_sub(rules_max);
+            notes.truncate(rules_max);
             // место в приоритете — для урезания под предел вывода (сначала — последние)
             let rank: HashMap<Id, usize> =
                 notes.iter().enumerate().map(|(k, n)| (n.id, k)).collect();
@@ -1917,7 +1919,11 @@ async fn trap_cands(
 
 /// L0 заметок Rules (пакет под задачу): `<путь> — <L0> [надёжность] n:<id>` — под заголовком
 /// `### Правила` без метки подсказки и слова «правило», как в дайджесте (ревью 8c, п. 13).
-async fn rules_l0(health: &mut Health<'_>, deadline: &mut Deadline) -> Result<Vec<Cand>, ApiError> {
+async fn rules_l0(
+    health: &mut Health<'_>,
+    deadline: &mut Deadline,
+    rules_max: usize,
+) -> Result<Vec<Cand>, ApiError> {
     let targets = health.targets();
     let Some((i, space)) = personal_space(targets, SpaceKind::Rules) else {
         return Ok(Vec::new());
@@ -1929,7 +1935,7 @@ async fn rules_l0(health: &mut Health<'_>, deadline: &mut Deadline) -> Result<Ve
     Ok(r?
         .into_iter()
         .filter(|n| n.kind == NodeKind::Note)
-        .take(RULES_MAX)
+        .take(rules_max)
         .map(|n| {
             let mut title = n.path.clone();
             if let Some(l0) = n.l0.as_deref().map(one_line).filter(|s| !s.is_empty()) {
@@ -1970,6 +1976,7 @@ async fn brief(
     req: &RecallReq,
     task: Option<&str>,
     code_on: bool,
+    rules_max: usize,
     health: &mut Health<'_>,
     deadline: &mut Deadline,
 ) -> Result<(Vec<(Option<&'static str>, Vec<Cand>)>, Vec<String>), ApiError> {
@@ -1979,7 +1986,10 @@ async fn brief(
     let mut insight_spaces: Vec<(usize, Id)> = sol.into_iter().collect();
     insight_spaces.extend(personal_space(targets, SpaceKind::Knowledge));
     let mut sections: Vec<(Option<&'static str>, Vec<Cand>)> = Vec::new();
-    sections.push((Some(SECTION_RULES), rules_l0(health, deadline).await?));
+    sections.push((
+        Some(SECTION_RULES),
+        rules_l0(health, deadline, rules_max).await?,
+    ));
     let Some(task) = task else {
         // ловушки мини-дайджеста — то же правило под его [`BRIEF_ENTRIES_MAX`] мест
         let traps = trap_cands(health, deadline, &insight_spaces, sol, BRIEF_ENTRIES_MAX).await?;
@@ -3528,10 +3538,11 @@ fn section_limit(
     limit: usize,
     ideas_max: usize,
     entries: usize,
+    rules_max: usize,
 ) -> usize {
     if event == Event::Brief {
         return match title {
-            Some(SECTION_RULES) => RULES_MAX,
+            Some(SECTION_RULES) => rules_max,
             Some(SECTION_TERMS) => BRIEF_TERMS_MAX,
             _ => BRIEF_ENTRIES_MAX,
         };
@@ -3541,7 +3552,7 @@ fn section_limit(
         return usize::MAX;
     }
     match title {
-        Some(SECTION_RULES) => RULES_MAX,
+        Some(SECTION_RULES) => rules_max,
         Some(SECTION_ENVIRONMENT) => ENVIRONMENT_MAX,
         Some(SECTION_SOLUTION) => SOLUTION_ROOT_MAX,
         Some(_) => entries,
@@ -4123,6 +4134,8 @@ pub(crate) async fn recall_with(
         }
     };
     let hooks = flags.hooks;
+    // правил в дайджесте и пакетах — не меньше порога числа пользователя (`rules.warn_count`)
+    let rules_max = flags.rules_max();
     // N4: тип выключен на сервере — пустой `text`, показ не учитывается (сессия касается)
     let enabled = req.event.hook_kind().is_none_or(|k| hooks.enabled(k));
     // пакет восстановления (§9.2): `event: recovery` (без гейта) или `session_start` после
@@ -4243,6 +4256,7 @@ pub(crate) async fn recall_with(
                 recovery,
                 code_on,
                 plan_on && review,
+                rules_max,
                 &mut health,
                 &mut deadline,
             )
@@ -4286,8 +4300,18 @@ pub(crate) async fn recall_with(
         // у субагента свой контекст: пакет повторяется (показ отмечается)
         Event::Brief => {
             let t = task.as_deref();
-            let (s, code) =
-                brief(&st, &p, &sh, &req, t, code_on, &mut health, &mut deadline).await?;
+            let (s, code) = brief(
+                &st,
+                &p,
+                &sh,
+                &req,
+                t,
+                code_on,
+                rules_max,
+                &mut health,
+                &mut deadline,
+            )
+            .await?;
             code_section = code;
             (Lines::default(), s, true)
         }
@@ -4328,7 +4352,9 @@ pub(crate) async fn recall_with(
     let mut chosen: Vec<(Option<&'static str>, Vec<&Cand>)> = sections
         .iter()
         .map(|(title, cands)| {
-            let per = section_limit(req.event, *title, cands, limit, ideas_max, entries);
+            let per = section_limit(
+                req.event, *title, cands, limit, ideas_max, entries, rules_max,
+            );
             let chosen: Vec<&Cand> = cands
                 .iter()
                 .filter(|c| health.alive[c.target])

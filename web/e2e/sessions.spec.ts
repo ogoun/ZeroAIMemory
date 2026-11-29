@@ -406,7 +406,10 @@ test('rules heavy banner', async ({ page, playwright }) => {
     const rules = page.getByRole('button', { name: /^Rules/ }).first();
     await expect(rules.locator('.tag.heavy')).toHaveText('много правил');
     await rules.click();
-    await expect(page.getByRole('note').filter({ hasText: 'Правил много' })).toContainText('объедините или сократите');
+    const heavyNote = page.getByRole('note').filter({ hasText: 'Правил много' });
+    await expect(heavyNote).toContainText('объедините или сократите');
+    // ссылка «Настройки» — к порогам Rules на «Подключении агента» (признак `rules_thresholds`)
+    await expect(heavyNote.getByRole('link', { name: 'Настройки' })).toHaveAttribute('href', '#/agent-setup#rules');
     await page.screenshot({ path: `${screens}rules-heavy-tree.png` });
     // «Индекс»: плашка по базе пользователя
     await page.getByRole('link', { name: 'Индекс' }).click();
