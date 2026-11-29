@@ -500,6 +500,9 @@ impl IndexSection {
     }
 }
 
+/// Умолчание `search.terms_first` (M7.7 §13.7): выбрано правилом eval задачи 7 M7.7.
+pub const TERMS_FIRST_DEFAULT: bool = true;
+
 /// Секция `[search]` (§9.2): слияние каналов weighted RRF и поправки.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -588,6 +591,12 @@ pub struct SearchSection {
     /// ослабленный) и `alias`, как в 0.0.17; `false` — не идут, если в запросе есть другое слово
     /// (`zam_store::fts_terms`). Trigram, вектор и подсветка — без изменений. По умолчанию `true`.
     pub fts_stop_words: bool,
+    /// Термины словаря первыми при совпадении (M7.7 §13.7): имя или псевдоним действующего
+    /// термина области поиска есть в запросе — его карточка из найденных кандидатов идёт первой
+    /// (не больше двух терминов, между ними — по баллу; балл не меняется, место — в `top_k` и
+    /// `budget_tokens`). `false` — общий порядок, как в 0.0.19. Умолчание — по правилу eval
+    /// задачи 7 M7.7 (журнал этапа).
+    pub terms_first: bool,
 }
 
 impl SearchSection {
@@ -1554,6 +1563,24 @@ pub struct WorksSection {
     pub call_timeout_s: u32,
     /// Записей (кандидатов) в одном пакете работы (1..=50, 10).
     pub batch_records: u32,
+    /// «Объяснить» в «Предложениях» (M7.7 §13.4): объяснений на пользователя в сутки UTC — не
+    /// больше (0..=1000, 20; 0 — кнопка выключена). Считается каждая поставленная работа
+    /// `explain` (модель и агент), повторный показ сохранённого — нет.
+    #[serde(default = "default_explain_daily")]
+    pub explain_daily: u32,
+    /// Уборка (M7.7 §13.3, решение 191): изменение всех файлов записи в первые столько часов после
+    /// записи — слабый сигнал «возможно устарело» (обычно это описанное записью исправление); сам
+    /// по себе кандидата уборки не делает. 0..=720, 24; 0 — правило выключено.
+    #[serde(default = "default_stale_fresh_hours")]
+    pub stale_fresh_hours: u32,
+}
+
+fn default_explain_daily() -> u32 {
+    20
+}
+
+fn default_stale_fresh_hours() -> u32 {
+    zam_store::tidy::FRESH_HOURS_DEFAULT
 }
 
 impl Default for WorksSection {
@@ -1573,6 +1600,8 @@ impl Default for WorksSection {
             max_parallel: 1,
             call_timeout_s: 300,
             batch_records: 10,
+            explain_daily: default_explain_daily(),
+            stale_fresh_hours: default_stale_fresh_hours(),
         }
     }
 }
@@ -1620,6 +1649,8 @@ impl WorksSection {
             "max_parallel" => u64::from(self.max_parallel),
             "call_timeout_s" => u64::from(self.call_timeout_s),
             "batch_records" => u64::from(self.batch_records),
+            "explain_daily" => u64::from(self.explain_daily),
+            "stale_fresh_hours" => u64::from(self.stale_fresh_hours),
             _ => return None,
         })
     }
@@ -1635,6 +1666,8 @@ pub const WORKS_RANGES: &[(&str, u64, u64)] = &[
     ("max_parallel", 1, 4),
     ("call_timeout_s", 10, 3600),
     ("batch_records", 1, 50),
+    ("explain_daily", 0, 1000),
+    ("stale_fresh_hours", 0, 720),
 ];
 
 /// Секция `[export]` (M6 §12б.5): экспорт пространства `GET /spaces/{space}/export`.
@@ -1825,6 +1858,7 @@ impl Default for ServerConfig {
                 budget_tokens: 800,
                 brief_min_rel: 0.0,
                 fts_stop_words: true,
+                terms_first: TERMS_FIRST_DEFAULT,
             },
             insights: InsightsSection {
                 dedup_threshold: 0.90,
@@ -2263,6 +2297,34 @@ mod tests {
                 assert_eq!(c.search.w_attach, v.parse::<f64>().unwrap());
             }
         }
+    }
+
+    /// M7.7 §13.7: `search.terms_first` — умолчание [`TERMS_FIRST_DEFAULT`], из файла и
+    /// `ZAM_SEARCH__TERMS_FIRST`; не логическое значение — ошибка.
+    #[test]
+    fn config_terms_first() {
+        let c = load(None, &[], &Default::default()).unwrap();
+        assert_eq!(c.search.terms_first, TERMS_FIRST_DEFAULT);
+        for v in [true, false] {
+            let c = load(
+                None,
+                &[env("ZAM_SEARCH__TERMS_FIRST", &v.to_string())],
+                &Default::default(),
+            )
+            .unwrap();
+            assert_eq!(c.search.terms_first, v);
+        }
+        let f = write_in_target("terms-first.toml", "[search]\nterms_first = false\n");
+        let c = load(Some(&f), &[], &Default::default()).unwrap();
+        assert!(!c.search.terms_first);
+        assert!(
+            load(
+                None,
+                &[env("ZAM_SEARCH__TERMS_FIRST", "sometimes")],
+                &Default::default()
+            )
+            .is_err()
+        );
     }
 
     /// M7.5 §8.1: `search.fts_stop_words` — по умолчанию `true` (служебные слова в запросе FTS,

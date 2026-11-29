@@ -1191,6 +1191,8 @@ export const getEntry = (user: string, id: string) =>
 export interface EntryPatch {
   title?: string;
   body?: string;
+  /** Дописать в конец тела (новая ревизия; M7.7 — «Дописать» карточки записи). */
+  append_body?: string;
   data?: Record<string, unknown>;
   tags?: string[];
   /** Область; `null` — снять. */
@@ -1538,6 +1540,35 @@ export const entryLinks = (user: string, id: string) =>
   call<EdgeList>('GET', `entries/${q(id)}/links`, undefined, user);
 export const entryBacklinks = (user: string, id: string) =>
   call<EdgeList>('GET', `entries/${q(id)}/backlinks`, undefined, user);
+
+/** Явная связь `src —type→ dst` (`POST /edges`; узлы — `n:<id>`, `e:<id>`) — 201 ребро (M7.7,
+ * «Связать с записью…»). */
+export const createEdge = (user: string, src: string, type: string, dst: string) =>
+  call<EdgeView>('POST', 'edges', { src, type, dst }, user);
+/** Удалить явную связь (204); связь из текста или замещения — 422. */
+export const deleteEdge = (user: string, id: string) => call<void>('DELETE', `edges/${q(id)}`, undefined, user);
+
+/** Записи журнала по заголовку и тексту во всех пространствах `spaces` (окно «Связать с
+ * записью…», M7.7): `POST /search` — insight и термины, по одному разу на запись в порядке
+ * выдачи; у каждой — её пространство (`space`). */
+export const searchRecords = async (user: string, query: string, spaces: string[]): Promise<SearchItem[]> => {
+  const r = await call<SearchResult>(
+    'POST',
+    'search',
+    {
+      query,
+      scope: { spaces, include_human: true },
+      filters: { kinds: ['insight', 'term'], status: ['active', 'revisit'] },
+      mode: 'brief',
+      top_k: 30,
+      budget_tokens: 6000,
+      format: 'json',
+    },
+    user,
+  );
+  const seen = new Set<string>();
+  return r.items.filter((x) => !!x.entry_id && !seen.has(x.entry_id) && !!seen.add(x.entry_id));
+};
 
 /** Подграф вокруг узла или записи (M7.2, локальный граф §5.10): узлы — ближние к началу первыми. */
 export interface Graph {

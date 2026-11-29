@@ -1,0 +1,334 @@
+# Словарь решения ZeroAIMemory для eval (M7.7 §13.7, задача 7): термины решения проекта
+# (выгрузка `zam glossary --json` 2026-11-29, все 40, без отбора), формат `[[term]]`
+# `eval/glossary.toml`. Сетка с `terms = "eval/terms-zam.toml"` создаёт их в пространстве
+# решения набора после корпуса и insight (`kind: term`); выдача — `term:<key>`, запросы с
+# целью-термином — `eval/term-queries.toml`. Определения — как в словаре решения.
+
+[[term]]
+key = "aa-gate"
+title = "A/A-гейт"
+definition = """
+Проверка шума замера: одна точка (обычно база) снимается дважды или K раз; эффект ниже порога \
+шума (p95 |Δ| между повторами) решением не считается."""
+aliases = ["A/A"]
+
+[[term]]
+key = "b4"
+title = "B4"
+definition = """
+База сравнения ТС-1: выдача бинарника тега v0.0.5-m4, переснятая методикой MCP (бинарники — \
+target/tags/)."""
+aliases = ["база B4"]
+
+[[term]]
+key = "b5-6"
+title = "B5.6"
+definition = """
+База сравнения ТС-2: бинарник тега v0.0.9-m5.6; цель M6 — R полный ≤ 1,15 (решение владельца \
+2026-11-08)."""
+aliases = ["база B5.6"]
+
+[[term]]
+key = "b5-7"
+title = "B5.7"
+definition = "База сравнения ТС-2 без раздела Rules: бинарник тега v0.0.10-m5.7; цель — R ≤ 1,00."
+aliases = ["база B5.7"]
+
+[[term]]
+key = "brief"
+title = "brief"
+definition = """
+Пакет памяти под задачу субагента: memory_recall event=brief (хук SubagentStart): правила, \
+решения axiom/theorem, термины, ловушки и знания о файлах задания."""
+aliases = ["пакет субагенту"]
+
+[[term]]
+key = "certainty"
+title = "certainty"
+definition = """
+Эпистемический статус записи: axiom — установлено человеком (или агентом по его прямой \
+диктовке), theorem — проверено, есть доказательство, hypothesis — предположение."""
+aliases = ["эпистемический статус", "достоверность", "надёжность"]
+
+[[term]]
+key = "fail-open"
+title = "fail-open"
+definition = """
+Поведение хуков: не уложился в бюджет (session-start 300 мс, prompt 250, pre-tool 50, \
+checkpoint 100) — молчит, агент не ждёт; причина — строкой в .zeroaimemory/logs/hooks.log."""
+aliases = ["тишина хука"]
+
+[[term]]
+key = "holdout"
+title = "holdout"
+definition = """
+Отложенная треть сценариев ТС-1/ТС-2 (разбиение dev ⅔ / holdout ⅓): сетки подбираются на dev, \
+приёмка этапа — только на holdout."""
+aliases = ["dev/holdout", "отложенная часть"]
+
+[[term]]
+key = "human"
+title = "Human"
+definition = """
+Пространство заметок человека: агенту по токену недоступно ни в каком виде (нет в поиске, \
+дереве, выдаче)."""
+aliases = ["пространство Human"]
+
+[[term]]
+key = "insight"
+title = "insight"
+definition = """
+Запись журнала решения или Knowledge об открытии: gotcha (ловушка), failure (провал), \
+experiment, discovery, decision (решение, ADR-поля в data.decision), pattern; с триггерами и \
+certainty."""
+aliases = ["инсайт"]
+
+[[term]]
+key = "knowledge"
+title = "Knowledge"
+definition = """
+Пространство общих знаний пользователя для всех проектов: заметки и insight со scope=global \
+(ловушки инструментов, ОС, языков)."""
+aliases = ["общие знания", "пространство Knowledge"]
+
+[[term]]
+key = "levels"
+title = "L0/L1/L2"
+definition = """
+Уровни детализации узла: L0 — абстракт до 50 токенов (сводка, поле l0), L1 — обзор/оглавление \
+до 300 токенов, L2 — полный текст."""
+aliases = ["L0", "L1", "L2", "уровни детализации"]
+
+[[term]]
+key = "token-ratio"
+title = "R"
+definition = """
+Отношение токенов: R = токены M6 / токены базы сравнения на тех же сценариях; R < 1 — экономия \
+(цель ТС-1 — 0,70); оценивается парным бутстрепом с интервалом."""
+aliases = ["отношение токенов", "token ratio"]
+
+[[term]]
+key = "reliable-first"
+title = "reliable_first"
+definition = """
+Метрика eval: доля запросов certainty, где надёжная запись (axiom/theorem) стоит выше \
+противоречащей ей гипотезы."""
+aliases = ["rf"]
+
+[[term]]
+key = "rules"
+title = "Rules"
+definition = """
+Пространство правил пользователя: заметки читаются в начале каждой сессии агента (дайджест, \
+всегда L1 сверх бюджета); агент пишет туда только при включённом rules.agent_write."""
+aliases = ["пространство Rules"]
+
+[[term]]
+key = "sdd"
+title = "SDD"
+definition = """
+Subagent-driven development — процесс разработки проекта: контроллер раздаёт задачи плана \
+исполнителям-субагентам, ревьюер проверяет, контроллер коммитит; ход — в журнале этапа и \
+ledger .superpowers/sdd/."""
+aliases = ["subagent-driven development", "контроллер-исполнитель-ревьюер"]
+
+[[term]]
+key = "vault"
+title = "Vault"
+definition = """
+Хранилище секретов и окружения: значения зашифрованы, раскрытие пишется в аудит; записи \
+host/environment — открытые поля purpose, address, limits, notes видны в дайджесте \
+«Окружение»."""
+aliases = ["хранилище секретов", "memory_vault"]
+
+[[term]]
+key = "zero-agent"
+title = "zero-agent"
+definition = """
+Собственный агент владельца на Rust (репозиторий ZeroAgent): нативный HTTP-клиент ZAM с явной \
+сессией X-Zam-Session и роем субагентов; второй потребитель API помимо хуков и MCP."""
+aliases = ["ZeroAgent"]
+
+[[term]]
+key = "zeroaimemory"
+title = "ZeroAIMemory"
+definition = """
+Продукт этого репозитория: самодостаточный сервер памяти AI-агентов в локальной сети \
+(zam-server), клиент zam и WebUI; знания — дерево Markdown-заметок и журналы."""
+aliases = ["ZAM", "Zero AI Memory"]
+
+[[term]]
+key = "instruction-block"
+title = "блок инструкции"
+definition = """
+Блок <!-- zeroaimemory:begin vN --> в CLAUDE.md/AGENTS.md: адрес сервера, решение и краткие \
+правила работы с памятью; ставит и обновляет zam init; в 0.0.11-m6 — v7 (≤ 500 токенов)."""
+aliases = ["блок агента", "agent block"]
+
+[[term]]
+key = "summary"
+title = "выжимка"
+definition = """
+Сводка агента по найденному (Markdown до 600 токенов) с источниками; хранится в кэше выжимок \
+(memory_cache_put), сервер инвалидирует её при изменении источников; в поиске — строка \
+[cache]."""
+aliases = ["summary", "кэш выжимок"]
+
+[[term]]
+key = "digest"
+title = "дайджест"
+definition = """
+Пакет памяти, который сервер отдаёт агенту на старте сессии (memory_recall session_start, хук \
+SessionStart): Rules, задачи, ответы человека, окружение, идеи, строка карты кода, снимок \
+оборванной сессии."""
+aliases = ["дайджест старта", "startup digest"]
+
+[[term]]
+key = "stage-log"
+title = "журнал этапа"
+definition = """
+Файл docs/plans/<дата>-<этап>-log.md: решения исполнителей и составителя плана, ревью, \
+прогоны, «Итог», «Ответы владельца», «Уточнить у владельца», «Передать в M…»."""
+aliases = ["log этапа"]
+
+[[term]]
+key = "code-map"
+title = "карта кода"
+definition = """
+Файлы и символы решения (функции, методы, типы) с сигнатурами, ранжированные PageRank по \
+ссылкам; строит клиент zam tree-sitter'ом, на сервер — только метаданные; zam code, \
+memory_code."""
+aliases = ["code map", "zam code"]
+
+[[term]]
+key = "search-card"
+title = "карточка поиска"
+definition = """
+Строка выдачи memory_search в режиме brief: id, путь › секция и хвост [балл] r<ревизия> · \
+надёжность · дата UTC · размер Nt, под ней фрагмент. С M6 — формат v2 (сжат только хвост, id \
+полные)."""
+aliases = ["карточка v2", "card"]
+
+[[term]]
+key = "micro-recall"
+title = "микро-полнота"
+definition = """
+Микро-усреднённая полнота ТС-1: Σ найденных нагетов / Σ нагетов по всем сценариям; допуск \
+неинфериорности δ = 0,02 к базе."""
+aliases = ["micro recall", "микро-усреднённая полнота"]
+
+[[term]]
+key = "nugget"
+title = "нагет"
+definition = """
+Дословный фрагмент источника (20–200 символов), без которого ответа на вопрос сценария нет; \
+нагет найден, если целиком есть в выданном агенту тексте. Метрика — микро-полнота."""
+aliases = ["nugget", "нагеты"]
+
+[[term]]
+key = "recovery-pack"
+title = "пакет восстановления"
+definition = """
+Ответ memory_recall event=recovery (или SessionStart compact/resume): задачи с next_step, \
+ответы человека, решения за 7 дней, снимок, затем дайджест; начинает новую эпоху сессии."""
+aliases = ["recovery"]
+
+[[term]]
+key = "preregistration"
+title = "предрегистрация"
+definition = """
+Правило выбора умолчаний и условия приёмки, записанные в журнал этапа до прогона сетки; \
+результат прогона правило не меняет, отступления записываются отдельно."""
+aliases = ["pre-registration", "правило до прогона"]
+
+[[term]]
+key = "solution"
+title = "решение"
+definition = """
+Пространство проекта в базе пользователя-владельца, идентифицируется agent_solution_id (GUID) \
+из .zeroaimemory/solution.toml; все клоны с этим GUID делят одну память; может быть общим для \
+участников."""
+aliases = ["solution", "решение проекта"]
+
+[[term]]
+key = "session-snapshot"
+title = "снимок сессии"
+definition = """
+Извлечение хуками zam без LLM из журнала агента (transcript_path): хвост конспекта сжатия, \
+запросы человека, изменённые файлы, первая строка команд; секреты маскируются; показ \
+«Последнее известное состояние» после обрыва."""
+aliases = ["session snapshot", "последнее известное состояние"]
+
+[[term]]
+key = "test-stand"
+title = "тестовый стенд"
+definition = """
+Выделенная под проект машина Debian 13 (2 CPU, 2 ГБ, без GPU) в LAN для проверки \
+работоспособности под Linux; не для таймингов; адрес и доступ — Vault test-stand-linux."""
+aliases = ["стенд", "стенд Linux"]
+
+[[term]]
+key = "trigger"
+title = "триггер"
+definition = """
+Детерминированное условие показа insight хуком: file_glob (маска файла), command_regex, \
+error_regex, keyword; срабатывает и без сети по локальному кэшу триггеров."""
+aliases = ["trigger"]
+
+[[term]]
+key = "ts-1"
+title = "ТС-1"
+definition = """
+Типовой сценарий M6 «первое обращение»: через MCP memory_search → memory_read выбранных → \
+дочитывание → memory_cache_put; считаются токены и полнота по нагетам; сравнение с B4."""
+aliases = ["TS-1", "первое обращение"]
+
+[[term]]
+key = "ts-2"
+title = "ТС-2"
+definition = """
+Типовой сценарий M6 «сессия»: расход токенов целой сессии хуков (дайджест, подсказки, правила, \
+идеи) в профилях standard и heavy; сравнение с B5.6, без раздела Rules — с B5.7."""
+aliases = ["TS-2", "сессия (замер)"]
+
+[[term]]
+key = "already-given"
+title = "уже выдавалось"
+definition = """
+Пометка выдачи (MCP): цель в этой ревизии уже была в сессии; повтор отдаётся полностью \
+(решение владельца M6), (seen) — то же без фрагмента в REST/CLI."""
+aliases = ["(выдавалось)", "(seen)"]
+
+[[term]]
+key = "focused-read"
+title = "фокусное чтение"
+definition = """
+memory_read с focus: оглавление и лучшие по запросу листы записи, пропуски с адресом \
+range:r<rev>:S-E для дочитывания; только по явному запросу агента, по умолчанию L2 целиком."""
+aliases = ["focused read", "tier=focus"]
+
+[[term]]
+key = "hooks"
+title = "хуки"
+definition = """
+Команды zam hook …, которые агент (Claude Code, Codex) вызывает на событиях SessionStart, \
+UserPromptSubmit, PreToolUse, PostToolUse, Stop, PreCompact, SubagentStart: подсказки памяти, \
+снимок, очередь файлов."""
+aliases = ["хуки агента", "agent hooks"]
+
+[[term]]
+key = "honest-budget"
+title = "честный бюджет"
+definition = """
+Правило M6: в budget_tokens ответа поиска входит вся строка карточки (номер, id, путь, хвост, \
+фрагмент) и строка ~N tok, по счётчику сервера; первая карточка — всегда. Умолчание \
+search.budget_tokens = 800."""
+aliases = ["honest budget"]
+
+[[term]]
+key = "session-epoch"
+title = "эпоха сессии"
+definition = """
+Номер эпохи session_seen: сжатие контекста (recovery, compact) начинает новую эпоху, и \
+выданное до неё снова приходит без пометки «уже выдавалось» — агент мог потерять текст."""
+aliases = ["session epoch", "эпоха session_seen"]

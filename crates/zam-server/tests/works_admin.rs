@@ -232,7 +232,10 @@ async fn admin_works_settings_override_and_reset() {
     );
     assert_eq!(f["model_access"]["options"], json!(["any", "lan", "off"]));
     assert_eq!(f["at"]["applies"], "next_night");
-    assert_eq!(f.as_object().unwrap().len(), 14, "{f}");
+    // M7.7: ещё `explain_daily` (§13.4) и `stale_fresh_hours` (§13.3)
+    assert_eq!(f.as_object().unwrap().len(), 16, "{f}");
+    assert_eq!(f["explain_daily"]["max"], 1000);
+    assert_eq!(f["stale_fresh_hours"]["value"], 24);
 
     let r = put(
         &a,

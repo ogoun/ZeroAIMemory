@@ -1,11 +1,14 @@
 <script lang="ts">
   // Администрирование → «Решения» (§11.6): реестр решений с владельцами, участники и запросы
-  // доступа — одобрить (rw или ro), отклонить с причиной, отозвать. Решения о доступе
-  // действуют на следующем же запросе участника (кэша нет). `mine` — «Мои решения»
-  // пользователя (§15.1): только свои решения, те же REST, что у CLI. M7.3 (§6.14, правило Д):
-  // «Одобрить ro/rw» — сразу; «Отклонить запрос» — окно `Prompt` с причиной на общем каркасе;
-  // «Отозвать» доступ участника необратим (участник сразу теряет доступ, вернуть — только новым
-  // запросом) — окно-подтверждение `danger`, фокус на «Отмена».
+  // доступа — одобрить (с записью или только чтение), отклонить с причиной, сменить режим, отозвать.
+  // Решения о доступе действуют на следующем же запросе участника (кэша нет). `mine` — «Мои
+  // решения» пользователя (§15.1): только свои решения, те же REST, что у CLI. M7.3 (§6.14,
+  // правило Д): «Одобрить …» — сразу; «Отклонить запрос» — окно `Prompt` с причиной на общем
+  // каркасе; «Отозвать» доступ участника необратим (участник сразу теряет доступ, вернуть — только
+  // новым запросом) — окно-подтверждение `danger`, фокус на «Отмена». M7.7 (задача 6б, решения
+  // 205–207): режим — простыми словами («запись» / «только чтение»); у одобренного — смена режима
+  // («Сделать «только чтение»» / «Разрешить запись» со строкой последствий) окном-подтверждением
+  // `cautious` (обратимо, но права другого человека — фокус на «Отмена»).
   import Prompt, { type Ask } from '../components/Prompt.svelte';
   import {
     ApiError,
@@ -29,6 +32,14 @@
     approved: 'одобрен',
     rejected: 'отклонён',
     revoked: 'отозван',
+  };
+  /** Режим участника простыми словами (решение 207): столбец «Режим», итоги и окна. */
+  const ACCESS_TEXT: Record<Access, string> = { rw: 'запись', ro: 'только чтение' };
+  /** Смена режима к `to` (решения 205–206): кнопка, строка последствий под ней, что сможет
+   * участник (окно и итог). */
+  const MODE: Record<Access, { button: string; effect: string; can: string }> = {
+    ro: { button: 'Сделать «только чтение»', effect: 'Сможет только читать и искать', can: 'только читать' },
+    rw: { button: 'Разрешить запись', effect: 'Сможет править заметки и журналы', can: 'читать и править' },
   };
 
   let solutions = $state<SolutionItem[]>([]);
@@ -100,14 +111,51 @@
   }
 
   const approve = (s: SolutionItem, m: AccessEntry, access: Access) =>
-    run(s.agent_solution_id, () => approveAccess(s.agent_solution_id, m.user_id, access), `Доступ пользователя «${m.user_name}» к решению «${s.name}» одобрен (${access}).`);
+    run(s.agent_solution_id, () => approveAccess(s.agent_solution_id, m.user_id, access), `Доступ пользователя «${m.user_name}» к решению «${s.name}» одобрен (${ACCESS_TEXT[access]}).`);
+
+  /** Смена режима одобренного участника — подтверждение `cautious`; ошибка — в окне, окно открыто.
+   * Перед отправкой — свежее состояние участника: `approve` у отозванного (страница устарела, его
+   * отозвали в другой вкладке) вернул бы ему доступ, а не сменил режим (решение 206). */
+  function changeMode(s: SolutionItem, m: AccessEntry, to: Access) {
+    const guid = s.agent_solution_id;
+    notice = '';
+    ask = {
+      title: `${MODE[to].button}?`,
+      message: `Участник «${m.user_name}» в решении «${s.name}» сможет ${MODE[to].can}.`,
+      confirm: MODE[to].button,
+      cautious: true,
+      run: async () => {
+        delete rowErrors[guid];
+        try {
+          const list = (await solutionAccess(guid)).members;
+          members[guid] = list;
+          const now = list.find((x) => x.user_id === m.user_id);
+          if (now?.state !== 'approved') {
+            const st = now ? `уже ${STATE_TEXT[now.state] ?? now.state}` : 'больше нет в решении';
+            throw new Error(`Участник «${m.user_name}» ${st} — режим не изменён.`);
+          }
+          if (now.access !== to) {
+            await approveAccess(guid, m.user_id, to);
+            await refresh(guid);
+          }
+        } catch (e) {
+          if (e instanceof ApiError && e.status === 401) return onexpired();
+          throw new Error(errorText(e));
+        }
+        notice = `Участник «${m.user_name}» в решении «${s.name}» теперь может ${MODE[to].can}.`;
+      },
+      // кнопка смены режима сменила подпись вместе с режимом — фокус на итог
+      refocus: noticeEl,
+    };
+  }
+
   /** «Отозвать» доступ — подтверждение; ошибка — в окне, окно открыто. */
   function revoke(s: SolutionItem, m: AccessEntry) {
     const guid = s.agent_solution_id;
     notice = '';
     ask = {
       title: 'Отозвать доступ?',
-      message: `Пользователь «${m.user_name}» сразу потеряет доступ к решению «${s.name}» (${m.access}): следующий же его запрос получит отказ. Вернуть доступ — только новым запросом участника и одобрением.`,
+      message: `Пользователь «${m.user_name}» сразу потеряет доступ к решению «${s.name}» (сейчас — ${ACCESS_TEXT[m.access]}): следующий же его запрос получит отказ. Вернуть доступ — только новым запросом участника и одобрением.`,
       confirm: 'Отозвать',
       danger: true,
       run: async () => {
@@ -209,15 +257,21 @@
                         <tr data-member={m.user_name}>
                           <td>{m.user_name}</td>
                           <td class="state-{m.state}">{STATE_TEXT[m.state] ?? m.state}</td>
-                          <td>{m.state === 'approved' ? m.access : '—'}</td>
+                          <td data-testid="member-access">{m.state === 'approved' ? (ACCESS_TEXT[m.access] ?? m.access) : '—'}</td>
                           <td class="muted">{fmtTime(m.requested_at)}</td>
                           <td class="muted">{fmtTime(m.decided_at)}{#if m.decided_by} · {m.decided_by === 'admin' ? 'администратор' : 'владелец'}{/if}</td>
                           <td class="row acts">
                             {#if m.state === 'pending'}
-                              <button type="button" class="primary" onclick={() => approve(s, m, 'rw')}>Одобрить rw</button>
-                              <button type="button" onclick={() => approve(s, m, 'ro')}>Одобрить ro</button>
+                              <button type="button" class="primary" onclick={() => approve(s, m, 'rw')}>Одобрить с записью</button>
+                              <button type="button" onclick={() => approve(s, m, 'ro')}>Одобрить только чтение</button>
                               <button type="button" class="danger" onclick={() => reject(s, m)}>Отклонить</button>
                             {:else if m.state === 'approved'}
+                              {@const to = m.access === 'rw' ? 'ro' : 'rw'}
+                              {@const effect = `mode-effect-${guid}-${m.user_id}`}
+                              <span class="mode">
+                                <button type="button" aria-describedby={effect} onclick={() => changeMode(s, m, to)}>{MODE[to].button}</button>
+                                <span class="muted small" id={effect}>{MODE[to].effect}</span>
+                              </span>
                               <button type="button" class="danger" onclick={() => revoke(s, m)}>Отозвать</button>
                             {/if}
                           </td>
@@ -257,8 +311,20 @@
   .acts {
     gap: 4px;
   }
+  /* подпись кнопки — одной строкой («Сделать «только чтение»», «Одобрить только чтение»): узкая
+     ширина — прокрутка таблицы в обёртке, а не кнопка в две строки */
   .acts button {
     padding: 2px 10px;
+    white-space: nowrap;
+  }
+  /* смена режима: кнопка и строка последствий под ней; «Отозвать» — рядом, по верху кнопки */
+  .acts:has(.mode) {
+    align-items: flex-start;
+  }
+  .mode {
+    display: inline-flex;
+    flex-direction: column;
+    gap: 2px;
   }
   /* при касании — зазор между кнопками ряда (`--touch-gap`, app.css) */
   @media (pointer: coarse) {

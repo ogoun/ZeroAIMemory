@@ -1,0 +1,25 @@
+# Сетка M7.7 §13.7 (задача 7): термины словаря первыми при совпадении (`search.terms_first`).
+#   cargo xtask eval --grid eval/grid-m77-terms-first.toml
+# Гибрид CPU int8, как в M7.5 (решение координатора 114). Корпус eval и insight набора M3 плюс
+# словарь решения ZeroAIMemory (`terms`, 40 терминов в пространстве решения набора) — на одном
+# индексе для обеих конфигураций. Части: main — eval/queries.toml (326 запросов, термины
+# в выдаче — нерелевантны), terms — запросы с целью-термином eval/term-queries.toml. Первая
+# конфигурация — база (общий порядок, как 0.0.19), снимается дважды (A/A-гейт). Правило выбора
+# умолчания — журнал этапа, «M7.7 · Задача 7» (записано до прогона).
+model = "bge-m3-int8"
+device = "cpu"
+mode = "hybrid"
+aa = true
+terms = "eval/terms-zam.toml"
+
+[[part]]
+name = "terms"
+queries = "eval/term-queries.toml"
+
+[[config]]
+name = "base"
+set = { "search.terms_first" = "false" }
+
+[[config]]
+name = "terms-first"
+set = { "search.terms_first" = "true" }

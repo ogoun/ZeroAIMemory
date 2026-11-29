@@ -417,6 +417,16 @@ async fn check_deep_search_only_outside_budget() {
         .filter_map(|f| f["advice"].as_str())
         .collect();
     assert!(advice.contains(&"term") && advice.iter().any(|a| *a == "ranking" || *a == "neighbor"));
+    // M7.7 (решение 184): у провала статуса — проект цели (`target_space`)
+    let s = a.t(Method::GET, "/api/v1/check/status", None).await.json();
+    let lost_row = s["failing"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["target"] == format!("n:{lost}"))
+        .cloned()
+        .unwrap_or_else(|| panic!("{s}"));
+    assert_eq!(lost_row["target_space"], kn.to_string(), "{lost_row}");
 }
 
 /// §6.5 п. 5 на сервере: пять ночей — `baseline` N/5, шестая без изменений — `ok` (база 5/5);

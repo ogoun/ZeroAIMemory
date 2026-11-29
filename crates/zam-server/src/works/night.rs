@@ -91,6 +91,20 @@ impl NightCtx {
     pub async fn stopped(&self) {
         self.stop.cancelled().await;
     }
+
+    /// Контекст с собственной отменой (кнопка «Отмена» у «Объяснить», M7.7 §13.4): признак
+    /// остановки контекста — остановка сервера **или** отмена возвращённым токеном; отмена
+    /// токена не задевает ни сервер, ни прочие запуски.
+    pub fn child(&self) -> (NightCtx, CancellationToken) {
+        let token = self.stop.child_token();
+        (
+            NightCtx {
+                st: self.st.clone(),
+                stop: token.clone(),
+            },
+            token,
+        )
+    }
 }
 
 /// Учтённый запуск не принят: сервер останавливается, раннер не запущен или это отвязанный

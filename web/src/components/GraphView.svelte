@@ -11,8 +11,9 @@
   // на месте; перестройка (глубина, тип) — 0,3 с из прежних мест, при `prefers-reduced-motion` —
   // без анимации. Печать — список (`Links.svelte`).
   import { onDestroy, untrack } from 'svelte';
-  import { ApiError, errorText, graph, type Graph, type GraphNode } from '../lib/api';
+  import { ApiError, errorText, graph, listSpaces, type Graph, type GraphNode } from '../lib/api';
   import { layout, nearest, reach, type Point, type Reached } from '../lib/graphLayout';
+  import { spaceLabelMap } from '../lib/spaceNames';
 
   interface Props {
     user: string;
@@ -59,6 +60,21 @@
   let depth = $state(1);
   let type = $state('');
   let data = $state.raw<Graph | null>(null);
+  /** Пространства по-человечески (M7.7, решение 184): у узла другого проекта — его имя в подсказке. */
+  let labels = $state.raw<Map<string, string>>(new Map());
+  $effect(() => {
+    const u = user;
+    listSpaces(u)
+      .then((r) => {
+        if (u === user) labels = spaceLabelMap(r.spaces);
+      })
+      .catch(() => {
+        // имя проекта — подсказка: без реестра — без него
+      });
+  });
+  /** Пространство текущего узла: узлы того же проекта подписи проекта не получают. */
+  let home = $derived(data?.nodes.find((n) => n.ref === `${kind === 'node' ? 'n' : 'e'}:${id}`)?.space_id ?? '');
+  const projectOf = (n: GraphNode): string => (n.space_id && n.space_id !== home ? (labels.get(n.space_id) ?? '') : '');
   let loading = $state(false);
   let error = $state('');
   let seq = 0;
@@ -408,7 +424,7 @@
                 onpointerleave={() => (hot = '')}
               >
                 {@render body(o.n, R)}
-                <title>{o.n.path ?? o.n.title}</title>
+                <title>{o.n.path ?? o.n.title}{projectOf(o.n) ? ` — ${projectOf(o.n)}` : ''}</title>
               </a>
             </g>
           {/if}

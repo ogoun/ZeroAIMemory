@@ -1,0 +1,69 @@
+# Запросы с целью-термином (M7.7 §13.7, задача 7): запрос называет термин словаря решения
+# ZeroAIMemory (`eval/terms-zam.toml`) именем, псевдонимом или аббревиатурой заглавными; ответ —
+# карточка термина `term:<key>` (определение), без дополнительно релевантных заметок. Часть сетки
+# `eval/grid-m77-terms-first.toml`; формат — eval/queries.toml. Три запроса называют два термина
+# (порядок между ними — по баллу: проверка, что второй названный не обходит цель).
+
+[[query]]
+id = "tq-01"
+text = "что такое выжимка и когда сервер её инвалидирует"
+lang = "ru"
+expect = ["term:summary"]
+kind = "exact"
+# имя термина «выжимка»
+
+[[query]]
+id = "tq-02"
+text = "what does fail-open mean for agent hooks"
+lang = "en"
+expect = ["term:fail-open"]
+kind = "exact"
+# два термина: имя «fail-open» и псевдоним «agent hooks» термина «хуки» — цель первый
+
+[[query]]
+id = "tq-03"
+text = "чем L0 отличается от L1 у заметки"
+lang = "ru"
+expect = ["term:levels"]
+kind = "exact"
+# псевдонимы «L0» и «L1» одного термина «L0/L1/L2»
+
+[[query]]
+id = "tq-04"
+text = "кому видно пространство Human"
+lang = "ru"
+expect = ["term:human"]
+kind = "exact"
+# псевдоним «пространство Human» (и имя «Human»)
+
+[[query]]
+id = "tq-05"
+text = "what does a session snapshot contain after a broken session"
+lang = "en"
+expect = ["term:session-snapshot"]
+kind = "exact"
+# английский псевдоним «session snapshot» русского термина «снимок сессии»
+
+[[query]]
+id = "tq-06"
+text = "что такое решение в ZeroAIMemory и кто делит его память"
+lang = "ru"
+expect = ["term:solution"]
+kind = "exact"
+# два термина: имя «решение» (общее слово) и «ZeroAIMemory» — цель первый
+
+[[query]]
+id = "tq-07"
+text = "что такое эпистемический статус записи и какие у него значения"
+lang = "ru"
+expect = ["term:certainty"]
+kind = "exact"
+# псевдоним «эпистемический статус» термина «certainty»
+
+[[query]]
+id = "tq-08"
+text = "в ZAM что означает пометка уже выдавалось в выдаче поиска"
+lang = "ru"
+expect = ["term:already-given"]
+kind = "exact"
+# два термина: аббревиатура «ZAM» (ZeroAIMemory) и имя «уже выдавалось» — цель второй

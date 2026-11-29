@@ -10,6 +10,7 @@
   import { Dialog } from 'bits-ui';
   import { untrack } from 'svelte';
   import CertaintyBadge from './CertaintyBadge.svelte';
+  import { spaceLabel } from '../lib/spaceNames';
   import { ApiError, getOutline, listSpaces, search, spaceRef, type SearchItem } from '../lib/api';
   import { reasonText, warningText } from '../lib/indexing';
   import { JOURNAL_OF_KIND, entryStatusText } from '../lib/journals';
@@ -241,7 +242,7 @@
               {#if it.entry_id}
                 <div class="where entry-card">
                   <span class="ekind">{it.kind === 'report' ? 'отчёт' : it.kind === 'idea' ? 'идея' : it.kind}{it.insight_kind ? `/${it.insight_kind}` : ''}</span>
-                  <span class="space">{it.space?.name ?? '?'}</span>
+                  <span class="space">{spaceLabel(it.space) || '?'}</span>
                   <span class="etitle">{it.title ?? ''}</span>
                   {#if it.status}<span class="estatus">{entryStatusText(it.kind, it.status)}</span>{/if}
                   <CertaintyBadge value={it.certainty} />
@@ -253,13 +254,13 @@
                   <span class="ekind">файл</span>
                   <span class="etitle">{it.file ?? ''}</span>
                   {#if it.locator_text}<span class="loc">{it.locator_text}</span>{/if}
-                  <span>в <span class="space">{it.space?.name ?? '?'}</span>{` / ${it.path}`}</span>
+                  <span>в <span class="space">{spaceLabel(it.space) || '?'}</span>{` / ${it.path}`}</span>
                   {#if it.heading_path}<span class="section">{`› ${it.heading_path}`}</span>{/if}
                   {#each it.sources ?? [] as src (src)}<span class="src" title={SOURCE_TITLE[src] ?? src}>{src}</span>{/each}
                 </div>
               {:else}
                 <div class="where">
-                  <span class="space">{it.space?.name ?? '?'}</span>{` / ${it.path}`}{#if it.heading_path}<span class="section">{` › ${it.heading_path}`}</span>{/if}
+                  <span class="space">{spaceLabel(it.space) || '?'}</span>{` / ${it.path}`}{#if it.heading_path}<span class="section">{` › ${it.heading_path}`}</span>{/if}
                   <CertaintyBadge value={it.certainty} />
                   {#if it.stale_refs?.length}<span class="stale" title={staleText(it.stale_refs)}>{staleText(it.stale_refs)}</span>{/if}
                   {#each it.sources ?? [] as src (src)}<span class="src" title={SOURCE_TITLE[src] ?? src}>{src}</span>{/each}

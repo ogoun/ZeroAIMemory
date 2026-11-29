@@ -2,12 +2,17 @@
   // Вкладка «Связи» (§8.5): исходящие связи узла или записи (с неразрешёнными ссылками) и
   // обратные ссылки — списком; переход к заметке или записи журнала. С M7.2 (спецификация §5.10)
   // — переключатель «Список / Граф» (ARIA `tablist`, клавиатура — `lib/tabs.ts`): граф — ленивый
-  // чанк `GraphView`; список — вид по умолчанию (и на телефоне) и вид печати.
+  // чанк `GraphView`; список — вид по умолчанию (и на телефоне) и вид печати. С M7.7 (спецификация
+  // §13.3, решение 188) у явной связи (`origin: explicit`) — «Удалить связь» с подтверждением
+  // (`DELETE /edges/{id}`); тип связи — словами («связана с», «уточняет»…), код — в подсказке.
+  // Удаление — только при праве записи (`writable` — `canWrite` владельца, M7.7 §13.6).
   import { untrack } from 'svelte';
   import CertaintyBadge from './CertaintyBadge.svelte';
+  import FormDialog from './FormDialog.svelte';
   import LazyFail from './LazyFail.svelte';
   import {
     ApiError,
+    deleteEdge,
     entryBacklinks,
     entryLinks,
     errorText,
@@ -21,6 +26,7 @@
     type Space,
   } from '../lib/api';
   import { JOURNAL_OF_KIND } from '../lib/entryRefs';
+  import { linkTypeText } from '../lib/recordTools';
   import { go, href } from '../lib/router';
   import { onTabKey } from '../lib/tabs';
 
@@ -28,10 +34,12 @@
     user: string;
     kind: 'node' | 'entry';
     id: string;
+    /** Право записи в пространстве записи (`canWrite`): «удалить» у явной связи. */
+    writable?: boolean;
     onexpired: () => void;
   }
 
-  let { user, kind, id, onexpired }: Props = $props();
+  let { user, kind, id, writable = false, onexpired }: Props = $props();
 
   type Item = { edge: EdgeView; other: GraphNode | null; ref: string | null };
   type View = 'list' | 'graph';
@@ -140,6 +148,28 @@
     view = v;
     if (v === 'graph') graphSeen = true;
   }
+
+  // ---- «Удалить связь» (явная, с подтверждением) ----
+  let removing = $state<Item | null>(null);
+  let notice = $state('');
+  const otherTitle = (it: Item) => it.other?.path ?? it.other?.title ?? it.edge.dst_raw ?? '?';
+
+  async function remove() {
+    const it = removing;
+    if (!it) return;
+    try {
+      await deleteEdge(user, it.edge.id);
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 401) {
+        onexpired();
+        return;
+      }
+      throw new Error(errorText(e));
+    }
+    removing = null;
+    notice = `Связь «${linkTypeText(it.edge.type)}» с «${otherTitle(it)}» удалена.`;
+    await load(user, kind, id);
+  }
   const select = (j: number) => choose(VIEWS[j][0]);
 </script>
 
@@ -149,7 +179,7 @@
   <ul class="links-list">
     {#each rows as it (it.edge.id)}
       <li>
-        <span class="type" title="Тип связи">{it.edge.type}</span>
+        <span class="type" title="Тип связи: {it.edge.type}">{linkTypeText(it.edge.type)}</span>
         {#if it.other}
           {@const other = it.other}
           <button type="button" class="link" onclick={() => open(other)} disabled={other.deleted}>
@@ -164,6 +194,11 @@
           <span class="muted">недоступно</span>
         {/if}
         <span class="muted small">{ORIGIN_TEXT[it.edge.origin] ?? it.edge.origin}</span>
+        {#if it.edge.origin === 'explicit' && writable}
+          <button type="button" class="link danger-link small" aria-label="Удалить связь «{linkTypeText(it.edge.type)}» с «{otherTitle(it)}»" onclick={() => (removing = it)}
+            >удалить</button
+          >
+        {/if}
       </li>
     {/each}
   </ul>
@@ -186,6 +221,7 @@
     {/each}
   </div>
   {#if error}<p class="error" role="alert">{error}</p>{/if}
+  <p class="muted small notice" role="status">{notice}</p>
   <!-- список — и вид печати: при «Графе» скрыт только на экране, на бумаге — он, а не граф -->
   <div role="tabpanel" id={`${uid}-list`} aria-labelledby={`${uid}-tab-list`} class:off={view !== 'list'}>
     {#if loading && !outgoing.length && !incoming.length}<p class="muted">Загрузка…</p>{/if}
@@ -210,7 +246,25 @@
   </div>
 </div>
 
+<FormDialog
+  open={removing !== null}
+  title="Удалить связь?"
+  subject={removing ? `${linkTypeText(removing.edge.type)} «${otherTitle(removing)}»` : undefined}
+  description="Явная связь убирается из «Связей» обеих записей и из графа; сами записи не меняются."
+  submit="Удалить связь"
+  confirm
+  danger
+  onsubmit={remove}
+  onclose={() => (removing = null)}
+/>
+
 <style>
+  .notice:empty {
+    display: none;
+  }
+  .danger-link {
+    color: var(--danger);
+  }
   .views {
     display: flex;
     gap: 4px;

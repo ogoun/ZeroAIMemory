@@ -69,6 +69,7 @@
     PAUSE_TITLE,
     PROTOCOLS,
     PROTOCOL_TITLE,
+    RUN_KINDS,
     STATE_TEXT,
     WORKS_MODES,
     WORK_KINDS,
@@ -823,13 +824,13 @@
   <section class="panel block" aria-labelledby="works-queue-h">
     <h2 id="works-queue-h">Очередь работ</h2>
     <div class="row actions">
-      {#each WORK_KINDS as k (k)}
+      {#each RUN_KINDS as k (k)}
         <button type="button" disabled={modeOf(k) === 'off'} onclick={() => (runKind = k)} aria-label="Запустить сейчас: {KIND_TITLE[k]}">
           Запустить сейчас: {KIND_SHORT[k]}
         </button>
       {/each}
     </div>
-    {#each WORK_KINDS as k (k)}
+    {#each RUN_KINDS as k (k)}
       {#if modeOf(k) === 'off'}
         <p class="muted small">{KIND_TITLE[k]}: режим «выкл»{effective[k]?.reason ? ` — ${reasonText(effective[k]!.reason)}` : ''}; запуск — после выбора агента или модели.</p>
       {/if}

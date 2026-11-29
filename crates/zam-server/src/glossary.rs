@@ -4,7 +4,8 @@
 //! - [`GlossaryIndex`] — все действующие термины базы; слова имён и псевдонимов (нижний регистр)
 //!   индексированы по первому слову. Область запроса (пространства цели) отбирается при чтении.
 //!   Потребители: канал `alias` поиска ([`GlossaryIndex::expand`]), подсказки терминов к
-//!   промпту ([`GlossaryIndex::find_in_text`]), предупреждения `term_alias`
+//!   промпту ([`GlossaryIndex::find_in_text`]) и термины первыми в выдаче поиска (M7.7 §13.7,
+//!   [`GlossaryIndex::find_in_head`] по тексту запроса), предупреждения `term_alias`
 //!   ([`GlossaryIndex::terms_in`]), строка словаря в дайджесте ([`GlossaryIndex::count_in`]).
 //!   Подсказки и `term_alias` сравнивают одной функцией [`zam_store::ProseText::spans`] (M6.6
 //!   §6: код и идентификаторы не проза, аббревиатуры — с учётом регистра); расширение запроса
@@ -540,6 +541,37 @@ mod tests {
         // написания, отличные регистром: явный «Zam» снимает учёт регистра
         let idx = GlossaryIndex::build(vec![entry(sp, "ZAM", &["Zam"])]);
         assert_eq!(idx.find_in_text("zam тут", &[sp]).len(), 1);
+    }
+
+    /// M7.7 §13.7: термины, названные в запросе поиска (тот же разбор, что у подсказок): имя
+    /// через дефис, псевдоним из двух слов, буква с цифрой, аббревиатура только заглавными;
+    /// форма слова, отличная от имени («хуков»), термин не называет.
+    #[test]
+    fn find_in_head_search_query_forms() {
+        let sp = Id::new();
+        let idx = GlossaryIndex::build(vec![
+            entry(sp, "fail-open", &["тишина хука"]),
+            entry(sp, "хуки", &["agent hooks"]),
+            entry(sp, "L0/L1/L2", &["L0", "L1", "L2"]),
+            entry(sp, "ZeroAIMemory", &["ZAM"]),
+            entry(sp, "уже выдавалось", &["(seen)"]),
+        ]);
+        let titles = |t: &str| -> Vec<String> {
+            idx.find_in_head(t, &[sp], zam_store::search::QUERY_MAX_CHARS)
+                .iter()
+                .map(|t| t.title.clone())
+                .collect()
+        };
+        assert_eq!(
+            titles("what does fail-open mean for agent hooks"),
+            ["fail-open", "хуки"]
+        );
+        assert_eq!(titles("чем L0 отличается от L1 у заметки"), ["L0/L1/L2"]);
+        assert_eq!(
+            titles("в ZAM что означает пометка уже выдавалось"),
+            ["ZeroAIMemory", "уже выдавалось"]
+        );
+        assert!(titles("что значит fail-close у хуков zam").is_empty());
     }
 
     /// Ревью задачи 5, M1: код, открытый на краю головы (`chars`), — код, а не проза.

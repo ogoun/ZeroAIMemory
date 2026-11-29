@@ -1152,6 +1152,86 @@ pub async fn verified_notes(
     .await
 }
 
+/// Ссылка записи журнала на файл для карточки уборки и пакета вида `tidy` (M7.7 §13.3): путь,
+/// символ, состояние, когда и почему устарела, когда записана или подтверждена.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EntryFileRef {
+    pub path: String,
+    pub symbol: Option<String>,
+    pub state: RefState,
+    pub stale_at: Option<String>,
+    pub stale_reason: Option<String>,
+    pub recorded_at: Option<String>,
+}
+
+impl EntryFileRef {
+    /// `путь` или `путь#qual`.
+    pub fn display(&self) -> String {
+        match &self.symbol {
+            Some(q) => format!("{}#{q}", self.path),
+            None => self.path.clone(),
+        }
+    }
+}
+
+/// Ссылки записей `ids` на файлы (по алфавиту пути, файловая — перед символьными); записи без
+/// ссылок в ответ не входят.
+pub async fn entry_file_refs(
+    db: &Db,
+    ids: &[Id],
+) -> Result<HashMap<Id, Vec<EntryFileRef>>, StoreError> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let list = ids_json(ids);
+    db.read(move |c| {
+        let mut st = c.prepare_cached(
+            "SELECT owner_id, path, symbol, state, stale_at, stale_reason, recorded_at
+             FROM file_refs
+             WHERE owner_kind = 'entry' AND owner_id IN (SELECT value FROM json_each(?1))
+             ORDER BY owner_id, path, symbol IS NOT NULL, coalesce(symbol, '')",
+        )?;
+        let rows = st.query_map([list], |r| {
+            Ok((
+                r.get::<_, Id>(0)?,
+                EntryFileRef {
+                    path: r.get(1)?,
+                    symbol: r.get(2)?,
+                    state: r.get(3)?,
+                    stale_at: r.get(4)?,
+                    stale_reason: r.get(5)?,
+                    recorded_at: r.get(6)?,
+                },
+            ))
+        })?;
+        let mut out: HashMap<Id, Vec<EntryFileRef>> = HashMap::new();
+        for row in rows {
+            let (id, f) = row?;
+            out.entry(id).or_default().push(f);
+        }
+        Ok(out)
+    })
+    .await
+}
+
+/// «Запись верна» человеком (M7.7 §13.3, карточка уборки): ссылки `stale` **этой записи** — `ok`,
+/// `recorded_at` — сейчас, хэш файла и тела символа — NULL (ориентиром станет хэш следующего
+/// сообщения хуков или карты, как у `POST /files/verified` без хэша). Ссылки других записей на
+/// те же пути не меняются: человек подтвердил одну запись, а не файл. Возвращает, сколько ссылок
+/// подтверждено.
+pub async fn entry_refs_verified(db: &Db, entry: Id, now: Timestamp) -> Result<u32, StoreError> {
+    db.write(move |tx| {
+        let n = tx.execute(
+            "UPDATE file_refs SET state = 'ok', stale_at = NULL, stale_reason = NULL,
+                    recorded_at = ?2, content_hash = NULL, symbol_hash = NULL
+             WHERE owner_kind = 'entry' AND owner_id = ?1 AND state = 'stale'",
+            params![entry, fmt_ts(now)],
+        )?;
+        Ok(u32::try_from(n).unwrap_or(u32::MAX))
+    })
+    .await
+}
+
 /// Ссылки `stale` у владельцев `owners` строками `путь` или `путь#qual` (по алфавиту);
 /// владельцы без них в ответ не входят.
 pub async fn stale_refs_of(

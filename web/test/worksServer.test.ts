@@ -24,6 +24,9 @@ const KEYS = [
   'window_min',
   'check',
   'check_max_min',
+  // M7.7: «Объяснить» (§13.4) и слабый сигнал уборки (§13.3)
+  'explain_daily',
+  'stale_fresh_hours',
 ];
 
 test('у каждого ключа [works] — подпись и одна строка пояснения', () => {

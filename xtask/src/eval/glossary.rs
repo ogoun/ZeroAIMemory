@@ -46,8 +46,8 @@ pub const ALIAS_WEIGHTS: [f64; 4] = [0.0, 0.25, 0.75, DEFAULT_ALIAS_WEIGHT];
 pub const DEFAULT_ALIAS_WEIGHT: f64 = 0.5;
 /// Ключ веса канала.
 const ALIAS_KEY: &str = "search.w_fts_alias";
-/// Ссылка на карточку термина в выдаче.
-pub const TERM_REF: &str = "term:";
+/// Ссылка на карточку термина в выдаче (общая с корпусом сетки, M7.7 §13.7).
+pub use super::corpus::TERM_REF;
 /// Требования к полному набору (спецификация §13, бриф задачи 15).
 const MIN_TERMS: usize = 15;
 const MIN_QUERIES: usize = 20;

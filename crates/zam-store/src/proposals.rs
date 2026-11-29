@@ -16,7 +16,13 @@
 //! пути и тексту (тот же путь и текст — прежнее предложение, [`InsertOutcome::Existing`]). Строка
 //! с ключом — повтор в любом статусе, **кроме `withdrawn`**: отзыв автором — не отказ человека
 //! (решение 64 «навсегда» — только у человека; ревью r1 задачи 7, Minor 5), отозванный источник
-//! снова кандидат, тот же текст — новое предложение.
+//! снова кандидат, тот же текст — новое предложение. Исключение «навсегда» (M7.7 §13.4): «Запись
+//! верна» у уборки «возможно устарело» снимает только текущее подозрение — новое изменение файла
+//! записи после решения снова делает её кандидатом ([`reopen_verified_tidy`]).
+//!
+//! **Объяснение** (M7.7 §13.4, кнопка «Объяснить»): `payload.explanation` — ответ модели или
+//! агента с автором и временем; пишет его закрытие работы вида `explain`
+//! (`crate::works::ItemWrite::Explain`), а не решение человека.
 //!
 //! Статусы: `proposed → accepted | declined | withdrawn | stale` ([`decide`]); `skipped` —
 //! исполнитель решил «правила здесь нет» (у уборки — операция `keep` или отказ `{n, skip}`),
@@ -418,12 +424,16 @@ impl DecisionKind {
 }
 
 /// Решение: что, кто (`decided_by` — актор: `admin`, `user`, id токена), заметка решения и итог.
+/// `verified` — «Запись верна» у уборки «возможно устарело» (M7.7 §13.4): отказ относится к
+/// состоянию файлов на момент решения — `payload.verified_refs = true`, и новое изменение файла
+/// записи после решения снимает отсев ([`reopen_verified_tidy`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Decision {
     pub to: DecisionKind,
     pub by: String,
     pub note: Option<String>,
     pub result_ref: Option<String>,
+    pub verified: bool,
 }
 
 /// Исход [`decide`].
@@ -445,7 +455,9 @@ pub async fn decide(db: &Db, id: Id, d: Decision) -> Result<Decided, StoreError>
         }
         t.execute(
             "UPDATE proposals SET status = ?2, decided_at = ?3, decided_by = ?4,
-                    decision_note = ?5, result_ref = ?6
+                    decision_note = ?5, result_ref = ?6,
+                    payload = CASE WHEN ?7 THEN json_set(payload, '$.verified_refs', json('true'))
+                                   ELSE payload END
              WHERE id = ?1 AND status = 'proposed'",
             params![
                 id,
@@ -453,7 +465,8 @@ pub async fn decide(db: &Db, id: Id, d: Decision) -> Result<Decided, StoreError>
                 fmt_ts(now()),
                 d.by,
                 d.note,
-                d.result_ref
+                d.result_ref,
+                d.verified
             ],
         )?;
         Ok(Decided::Done(get_tx(t, id)?.ok_or(StoreError::NotFound)?))
@@ -482,12 +495,80 @@ pub async fn counts(db: &Db) -> Result<ProposalCounts, StoreError> {
     .await
 }
 
+/// «Запись верна», снятая новым изменением файла (M7.7 §13.4, решение координатора по замечанию
+/// задачи 3): отказ уборки с подтверждением ссылок (`payload.verified_refs`, [`Decision::verified`])
+/// относится к состоянию файлов на момент решения — если после `decided_at` любая ссылка записи
+/// предложения на файл снова `stale` (хуки прислали новый хэш, `stale_at > decided_at`), отсев
+/// снимается: `dedup_key` — NULL (тот же кандидат в той же ревизии снова записывается),
+/// `payload.reopened_at` — когда снят (отсев «отклонено человеком» [`declined_tidy_keys`] такую
+/// строку не берёт). Статус и решение человека остаются в истории. Прочие отказы — навсегда, как
+/// прежде. Сколько снято.
+pub async fn reopen_verified_tidy(db: &Db) -> Result<u64, StoreError> {
+    db.write(|t| {
+        let rows: Vec<(Id, String, String)> = {
+            let mut st = t.prepare_cached(
+                "SELECT id, targets, decided_at FROM proposals
+                 WHERE type = ?1 AND status = 'declined' AND decided_at IS NOT NULL
+                   AND json_extract(payload, '$.verified_refs') = 1
+                   AND json_extract(payload, '$.reopened_at') IS NULL",
+            )?;
+            let rows = st.query_map([ProposalType::Tidy.as_str()], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?;
+            rows.collect::<Result<_, _>>()?
+        };
+        let mut later = t.prepare_cached(
+            "SELECT 1 FROM file_refs
+             WHERE owner_kind = 'entry' AND owner_id = ?1 AND state = 'stale'
+               AND stale_at IS NOT NULL AND stale_at > ?2
+             LIMIT 1",
+        )?;
+        let at = fmt_ts(now());
+        let mut n = 0u64;
+        for (id, targets, decided) in rows {
+            let targets: Vec<SourceRef> = serde_json::from_str(&targets).unwrap_or_default();
+            let mut changed = false;
+            for x in &targets {
+                let Some(eid) = x
+                    .target
+                    .split_once(':')
+                    .and_then(|(_, r)| r.parse::<Id>().ok())
+                else {
+                    continue;
+                };
+                // время — одним форматом `fmt_ts`: строки сравнимы
+                if later
+                    .query_row(params![eid, decided], |_| Ok(()))
+                    .optional()?
+                    .is_some()
+                {
+                    changed = true;
+                    break;
+                }
+            }
+            if changed {
+                n += t.execute(
+                    "UPDATE proposals SET dedup_key = NULL,
+                            payload = json_set(payload, '$.reopened_at', ?2)
+                     WHERE id = ?1",
+                    params![id, at],
+                )? as u64;
+            }
+        }
+        Ok(n)
+    })
+    .await
+}
+
 /// Ключи «отклонено человеком» ([`key_refs`]) предложений уборки `declined` — отсев сборщика по
-/// ссылкам в любой ревизии (M7.5 §8.7 пп. 1, 4). Тип кандидата — `payload.candidate`.
+/// ссылкам в любой ревизии (M7.5 §8.7 пп. 1, 4). Тип кандидата — `payload.candidate`. «Запись
+/// верна», снятая новым изменением файла ([`reopen_verified_tidy`], `payload.reopened_at`), — не
+/// отсев.
 pub async fn declined_tidy_keys(db: &Db) -> Result<HashSet<String>, StoreError> {
     db.read(|c| {
         let mut st = c.prepare_cached(
-            "SELECT targets, payload FROM proposals WHERE type = ?1 AND status = 'declined'",
+            "SELECT targets, payload FROM proposals WHERE type = ?1 AND status = 'declined'
+               AND json_extract(payload, '$.reopened_at') IS NULL",
         )?;
         let rows = st.query_map([ProposalType::Tidy.as_str()], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
