@@ -115,9 +115,16 @@ async fn terms_first_name_alias_acronym() {
                     .unwrap()
                     .iter()
                     .find(|i| i["title"] == t.trim_start_matches("e:"))
-                    .map(|i| i["score"].clone())
+                    .and_then(|i| i["score"].as_f64())
             };
-            assert_eq!(score(&a), score(&b), "{mode} {q}: балл прежний");
+            // баллы двух независимых серверов: округление до 4 знаков на границе (0,96875) даёт
+            // разницу в последний знак от порядка сложения с плавающей точкой (CI Windows,
+            // 0,9687 и 0,9688) — сравнение с допуском в этот знак
+            let (sa, sb) = (score(&a), score(&b));
+            assert!(
+                matches!((sa, sb), (Some(x), Some(y)) if (x - y).abs() <= 1.5e-4),
+                "{mode} {q}: балл прежний: {sa:?} и {sb:?}"
+            );
             assert_eq!(b["expanded"], a["expanded"], "{mode} {q}");
         }
     }
