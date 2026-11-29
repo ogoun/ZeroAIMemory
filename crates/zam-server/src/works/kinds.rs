@@ -13,6 +13,9 @@
 //!   [`zam_store::tidy`] (почти-дубли, противоречия, устаревшие, шумные, непроходящие пробы),
 //!   инструкция, схема, проверка операции; итог — предложения человеку, отказ и `keep` — строки
 //!   `skipped`;
+//! - `explain` (M7.7 §13.4) — объяснение предложения человеку ([`super::explain`]): сборщика нет
+//!   (работу ставит кнопка «Объяснить», элемент — само предложение `o:<id>`), инструкция, схема,
+//!   проверка ответа (поля, длина); итог — `payload.explanation` предложения;
 //! - `echo` (только фича `test-hooks`, решение 73) — тестовый вид: кандидаты — записи журнала
 //!   пространства, итог элемента — `{n, target?, text}` без записи в память (тесты очереди,
 //!   пакета, итога и режима модели).
@@ -125,6 +128,8 @@ pub async fn settled(db: &Db, kind: WorkKind) -> Result<Sifted, StoreError> {
     let mut s = Sifted::of(zam_store::works::excluded_refs(db, kind).await?);
     match kind {
         WorkKind::Tidy => {
+            // «Запись верна», чьи файлы снова изменились после решения, — не отсев (M7.7 §13.4)
+            zam_store::proposals::reopen_verified_tidy(db).await?;
             s.declined = zam_store::proposals::declined_tidy_keys(db).await?;
         }
         #[cfg(feature = "test-hooks")]
@@ -132,7 +137,7 @@ pub async fn settled(db: &Db, kind: WorkKind) -> Result<Sifted, StoreError> {
             s.pairs
                 .extend(zam_store::works::accepted_refs(db, kind).await?);
         }
-        WorkKind::Probes | WorkKind::Rules => {}
+        WorkKind::Probes | WorkKind::Rules | WorkKind::Explain => {}
     }
     Ok(s)
 }
@@ -214,6 +219,8 @@ pub fn space_kinds(kind: WorkKind) -> &'static [SpaceKind] {
         WorkKind::Probes => &[SpaceKind::Solution, SpaceKind::Knowledge, SpaceKind::Rules],
         WorkKind::Rules => &[SpaceKind::Rules],
         WorkKind::Tidy => &[SpaceKind::Solution, SpaceKind::Knowledge],
+        // пространство предложения: уборки — решение или Knowledge, кандидата в Rules — Rules
+        WorkKind::Explain => &[SpaceKind::Solution, SpaceKind::Knowledge, SpaceKind::Rules],
         #[cfg(feature = "test-hooks")]
         WorkKind::Echo => &[SpaceKind::Solution, SpaceKind::Knowledge],
     }
@@ -228,6 +235,8 @@ pub fn label(kind: WorkKind, lang: Lang) -> &'static str {
         (WorkKind::Rules, Lang::En) => "rules",
         (WorkKind::Tidy, Lang::Ru) => "уборка",
         (WorkKind::Tidy, Lang::En) => "tidy",
+        (WorkKind::Explain, Lang::Ru) => "объяснения",
+        (WorkKind::Explain, Lang::En) => "explanations",
         #[cfg(feature = "test-hooks")]
         (WorkKind::Echo, _) => "echo",
     }
@@ -251,6 +260,8 @@ pub async fn collect(
         WorkKind::Probes => super::probes::collect(ctx, user, space, limit, exclude).await,
         WorkKind::Rules => super::rules::collect(ctx, user, space, limit, exclude).await,
         WorkKind::Tidy => super::tidy::collect(ctx, user, space, limit, sifted).await,
+        // сборщика нет: работу ставит кнопка «Объяснить» (M7.7 §13.4)
+        WorkKind::Explain => Ok(Vec::new()),
         #[cfg(feature = "test-hooks")]
         WorkKind::Echo => echo::collect(ctx, user, space, limit, exclude).await,
     }
@@ -264,6 +275,7 @@ pub fn instruction(kind: WorkKind, lang: Lang) -> &'static str {
         (WorkKind::Probes, Lang::En) => super::probes::INSTRUCTION_EN,
         (WorkKind::Rules, lang) => super::rules::instruction(lang),
         (WorkKind::Tidy, lang) => super::tidy::instruction(lang),
+        (WorkKind::Explain, lang) => super::explain::instruction(lang),
         #[cfg(feature = "test-hooks")]
         (WorkKind::Echo, Lang::Ru) => {
             "Тестовый вид echo: для каждой записи верни элемент {n, text} — text: заголовок \
@@ -284,6 +296,7 @@ pub fn schema(kind: WorkKind) -> &'static str {
         WorkKind::Probes => super::probes::SCHEMA,
         WorkKind::Rules => super::rules::SCHEMA,
         WorkKind::Tidy => super::tidy::SCHEMA,
+        WorkKind::Explain => super::explain::SCHEMA,
         #[cfg(feature = "test-hooks")]
         WorkKind::Echo => r#"{"items": [{"n": 1, "text": "…"}], "skip": "<причина>"?}"#,
     }
@@ -307,6 +320,7 @@ pub async fn accept_item(
         WorkKind::Probes => super::probes::accept(ctx, n, item, prior).await,
         WorkKind::Rules => super::rules::accept(ctx, n, item, prior).await,
         WorkKind::Tidy => super::tidy::accept(ctx, n, item).await,
+        WorkKind::Explain => super::explain::accept(ctx, n, item),
         #[cfg(feature = "test-hooks")]
         WorkKind::Echo => echo::accept(ctx, n, item).await,
     }
@@ -330,6 +344,9 @@ pub fn kept_item(rows: &[ItemWrite]) -> Value {
         Some(ItemWrite::Tidy {
             payload, reason, ..
         }) => serde_json::json!({"op": payload["op"], "reason": reason}),
+        Some(ItemWrite::Explain { explanation, .. }) => {
+            serde_json::json!({"explanation": explanation})
+        }
         #[cfg(feature = "test-hooks")]
         Some(ItemWrite::Echo { text, .. }) => serde_json::json!({"text": text}),
         Some(ItemWrite::RuleSkip { .. }) | None => serde_json::json!({}),
@@ -349,7 +366,7 @@ pub fn skip_writes(
     match kind {
         WorkKind::Rules => super::rules::skip(ctx, item, why),
         WorkKind::Tidy => super::tidy::skip(ctx, item, why),
-        WorkKind::Probes => Vec::new(),
+        WorkKind::Probes | WorkKind::Explain => Vec::new(),
         #[cfg(feature = "test-hooks")]
         WorkKind::Echo => Vec::new(),
     }
@@ -366,7 +383,7 @@ pub async fn context(
 ) -> Result<Option<Candidate>, StoreError> {
     match kind {
         WorkKind::Rules => super::rules::context(db, space, budget).await,
-        WorkKind::Probes | WorkKind::Tidy => Ok(None),
+        WorkKind::Probes | WorkKind::Tidy | WorkKind::Explain => Ok(None),
         #[cfg(feature = "test-hooks")]
         WorkKind::Echo => Ok(None),
     }
@@ -401,7 +418,7 @@ pub async fn room(
             .await
             .map(Some),
         WorkKind::Tidy => super::tidy::room(db, plan).await.map(Some),
-        WorkKind::Rules => Ok(None),
+        WorkKind::Rules | WorkKind::Explain => Ok(None),
         #[cfg(feature = "test-hooks")]
         WorkKind::Echo => Ok(None),
     }

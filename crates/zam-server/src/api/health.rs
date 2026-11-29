@@ -84,6 +84,7 @@ pub const FEATURES: &[&str] = &[
     "admin_works_settings",
     "works_result_reasons",
     "proposals_workbench",
+    "proposals_explain",
 ];
 
 /// Версии компонентов, которые узнаются один раз при старте (`AppState::components`).

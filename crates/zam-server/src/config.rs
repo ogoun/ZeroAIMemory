@@ -663,26 +663,10 @@ pub struct InsightsSection {
     /// «близкая» к новому решению агента (`warnings: decision_near_axiom`; M4.5, §5.1);
     /// 0..=1, по умолчанию 0,80.
     pub decision_conflict_threshold: f32,
-    /// Уборка (M7.7 §13.3): изменение всех файлов записи в первые столько часов после записи —
-    /// слабый сигнал «возможно устарело» (обычно это описанное записью исправление); сам по себе
-    /// кандидата уборки не делает. 0..=720, по умолчанию 24; 0 — правило выключено.
-    #[serde(default = "default_stale_fresh_hours")]
-    pub stale_fresh_hours: u32,
-}
-
-fn default_stale_fresh_hours() -> u32 {
-    zam_store::tidy::FRESH_HOURS_DEFAULT
 }
 
 impl InsightsSection {
     fn validate(&self) -> Result<(), ConfigError> {
-        if self.stale_fresh_hours > 720 {
-            return Err(ConfigError::Invalid {
-                key: "insights.stale_fresh_hours".into(),
-                source_name: "итог".into(),
-                message: "от 0 до 720".into(),
-            });
-        }
         for (k, v) in [
             ("dedup_threshold", self.dedup_threshold),
             (
@@ -1570,6 +1554,24 @@ pub struct WorksSection {
     pub call_timeout_s: u32,
     /// Записей (кандидатов) в одном пакете работы (1..=50, 10).
     pub batch_records: u32,
+    /// «Объяснить» в «Предложениях» (M7.7 §13.4): объяснений на пользователя в сутки UTC — не
+    /// больше (0..=1000, 20; 0 — кнопка выключена). Считается каждая поставленная работа
+    /// `explain` (модель и агент), повторный показ сохранённого — нет.
+    #[serde(default = "default_explain_daily")]
+    pub explain_daily: u32,
+    /// Уборка (M7.7 §13.3, решение 191): изменение всех файлов записи в первые столько часов после
+    /// записи — слабый сигнал «возможно устарело» (обычно это описанное записью исправление); сам
+    /// по себе кандидата уборки не делает. 0..=720, 24; 0 — правило выключено.
+    #[serde(default = "default_stale_fresh_hours")]
+    pub stale_fresh_hours: u32,
+}
+
+fn default_explain_daily() -> u32 {
+    20
+}
+
+fn default_stale_fresh_hours() -> u32 {
+    zam_store::tidy::FRESH_HOURS_DEFAULT
 }
 
 impl Default for WorksSection {
@@ -1589,6 +1591,8 @@ impl Default for WorksSection {
             max_parallel: 1,
             call_timeout_s: 300,
             batch_records: 10,
+            explain_daily: default_explain_daily(),
+            stale_fresh_hours: default_stale_fresh_hours(),
         }
     }
 }
@@ -1636,6 +1640,8 @@ impl WorksSection {
             "max_parallel" => u64::from(self.max_parallel),
             "call_timeout_s" => u64::from(self.call_timeout_s),
             "batch_records" => u64::from(self.batch_records),
+            "explain_daily" => u64::from(self.explain_daily),
+            "stale_fresh_hours" => u64::from(self.stale_fresh_hours),
             _ => return None,
         })
     }
@@ -1651,6 +1657,8 @@ pub const WORKS_RANGES: &[(&str, u64, u64)] = &[
     ("max_parallel", 1, 4),
     ("call_timeout_s", 10, 3600),
     ("batch_records", 1, 50),
+    ("explain_daily", 0, 1000),
+    ("stale_fresh_hours", 0, 720),
 ];
 
 /// Секция `[export]` (M6 §12б.5): экспорт пространства `GET /spaces/{space}/export`.
@@ -1845,7 +1853,6 @@ impl Default for ServerConfig {
             insights: InsightsSection {
                 dedup_threshold: 0.90,
                 decision_conflict_threshold: 0.80,
-                stale_fresh_hours: zam_store::tidy::FRESH_HOURS_DEFAULT,
             },
             read: ReadSection {
                 max_items: 20,

@@ -109,8 +109,8 @@ pub async fn room(db: &Db, plan: &Plan) -> Result<usize, StoreError> {
     Ok(tstore::NIGHT_MAX.saturating_sub(made))
 }
 
-/// Название типа кандидата для заголовка элемента пакета.
-fn type_title(t: CandidateType) -> &'static str {
+/// Название типа кандидата для заголовка элемента пакета (и пакета объяснения, M7.7 §13.4).
+pub(crate) fn type_title(t: CandidateType) -> &'static str {
     match t {
         CandidateType::Contradiction => "Неразрешённое противоречие",
         CandidateType::ProbeFail => "Непроходящая проба: запись не находится",
@@ -245,7 +245,8 @@ pub async fn collect(
                     limit: sifted.tidy_room.unwrap_or(tstore::NIGHT_MAX),
                     exclude: sifted.pairs.clone(),
                     declined: sifted.declined.clone(),
-                    fresh_hours: st.cfg.insights.stale_fresh_hours,
+                    // действующая секция `[works]` (WebUI администратора поверх файла, M7.7)
+                    fresh_hours: st.works().stale_fresh_hours,
                 },
             )
             .await

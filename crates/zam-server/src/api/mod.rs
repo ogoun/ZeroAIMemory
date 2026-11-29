@@ -286,6 +286,15 @@ fn service_routes(cfg: &ServerConfig) -> Router<AppState> {
         .route("/api/v1/proposals/{id}/accept", post(proposals::accept))
         .route("/api/v1/proposals/{id}/decline", post(proposals::decline))
         .route("/api/v1/proposals/{id}/withdraw", post(proposals::withdraw))
+        // «Объяснить» (M7.7 §13.4): объяснение предложения моделью или агентом, «Отмена»
+        .route(
+            "/api/v1/proposals/{id}/explain",
+            post(proposals::explain_post),
+        )
+        .route(
+            "/api/v1/proposals/{id}/explain/cancel",
+            post(proposals::explain_cancel),
+        )
         .route("/api/v1/spaces", get(spaces::list))
         .route("/api/v1/spaces/{space}/tree", get(spaces::tree))
         // число записей разделов (M7 §5.3): чтение, не запись памяти
