@@ -108,6 +108,7 @@
 | `admin_works_settings` | M7.6 §9.9 | Настройки сервера внутренних работ в WebUI: `GET/PATCH /admin/works/settings` (только сессия администратора) — все ключи `[works]` с действующим значением, значением файла и источником; значение из WebUI сильнее файла, `null` — вернуть к файлу, `rev` — 409 при чужой правке; применение без перезапуска; аудит `admin.works.settings`. `GET /admin/works` — ещё `ceiling`, `settings` и в строке `limits`, `limit`; `works.model.blocked` и причина `blocked` действующего режима — адрес подключения запрещён администратором (раздел «Настройки сервера внутренних работ» ниже). Сервер без флага на маршрут отвечает 404, полей нет. |
 | `proposals_workbench` | M7.7 §13.3 | Рабочее место разбора «Предложений»: у карточки уборки — `related` и `record_facts` (живое состояние записей, ссылки на файлы, связанные записи), операция `confirm` (гипотеза → `theorem` с доказательством-ссылкой), `verify_refs` у «Применить» (`append`, `confirm`) и «Отклонить» («Запись верна») кандидата `stale` — ответ `verified`; у кандидата в Rules — `overlap` и пространство источников, «Дописать в правило» — `accept {append_to}` (раздел «Рабочее место разбора предложений» ниже). |
 | `works_result_reasons` | M7.7 §13.2 | Понятные итоги внутренних работ: у работы `GET /works` — `space_name`, `space_kind`, у элемента — `space`, `space_name` (пространство его записи); у `bad_json` — `result.json_errors: [{attempt, kind, line, column, detail, at}]` без текста ответа, у строки `GET /works/calls` — `json_error` своей попытки; ответ `POST /works/run` агента — ещё `packages`, `empty_reason`, `empty_text`; `GET /works/runs/{run}` — состояние ручного запуска модели (работы и причина пустого запуска). `result.rejected: [{n, target, rev, reason}]` — как раньше, у агента и модели (раздел «Итоги внутренних работ» ниже). Сервер без флага полей не отдаёт, на маршрут отвечает 404. |
+| `proposals_explain` | M7.7 §13.4 | «Объяснить» в «Предложениях»: `POST /proposals/{id}/explain {buttons?, again?}` — понятное человеку объяснение предложения подключённой моделью (сервер ждёт ответа) или агентом (работа вида `explain` в очередь), `POST /proposals/{id}/explain/cancel` — «Отмена»; у карточки `GET /proposals/{id}` — поле `explain` (режим, расход за сутки, сохранённое объяснение, последняя работа); ключ `[works] explain_daily`; «Запись верна» снимает только текущее подозрение (раздел «Объяснить и подтверждение записи» ниже). Сервер без флага на маршрут отвечает 404, поля нет. |
 
 Правило для разработки сервера: задача, которая вводит возможность или ключ конфигурации,
 добавляет строку в `FEATURES` (`crates/zam-server/src/api/health.rs`) и строку в эту таблицу;
@@ -1322,7 +1323,8 @@ next}`, новые первыми; фильтры — запросом к сер
 - `GET /admin/works/settings` → `{rev, fields}`: `fields` — по ключу `[works]` (`enabled`,
   `default_mode`, `model_access`, `allow_loopback`, `max_daily_tokens`, `max_monthly_tokens`,
   `max_parallel`, `call_timeout_s`, `batch_records`, `at`, `tz`, `window_min`, `check`,
-  `check_max_min`) объект `{value, file, source, applies, options?, min?, max?}`: действующее
+  `check_max_min`; с 0.0.20-m7.7 — `explain_daily` и `stale_fresh_hours`) объект `{value, file,
+  source, applies, options?, min?, max?}`: действующее
   значение, значение конфигурации (файл, окружение), `source` — `webui` (задано в WebUI) или
   `config`, `applies` — `next_call` (со следующего обращения или запуска) или `next_night` (со
   следующего планирования ночи: `at`, `tz`, `window_min`, `check`); перезапуск не нужен ни
@@ -1423,9 +1425,56 @@ next}`, новые первыми; фильтры — запросом к сер
   предложение `accepted`, `result_ref` — эта заметка, `decision_note` — «дописано в
   rules:/<путь>»; ответ `{proposal, note}`. Не заметка Rules или удалена — 422; с `path` — 400.
 - **Сборщик уборки** (без новых полей): ссылки `stale` у `failure` и при изменении всех файлов в
-  первые `insights.stale_fresh_hours` (24) часов после записи — слабый сигнал (сигнал элемента
+  первые `[works] stale_fresh_hours` (24) часов после записи — слабый сигнал (сигнал элемента
   `stale_weak`): сам кандидата не делает. В пакете вида `tidy` — сигналы `stale_file`,
   `recorded_at`, `stale_weak`, `related`.
+
+## Объяснить и подтверждение записи (`proposals_explain`)
+
+С 0.0.20-m7.7 (спецификация M7 §13.4, флаг `proposals_explain`). Поля и маршруты — аддитивные:
+клиент без флага их не шлёт и не ждёт; MCP 11 не меняется (схема `memory_recall` — без нового
+значения `kind`: объяснение агент берёт пакетом `event=work` без `kind`).
+
+- **`POST /proposals/{id}/explain {buttons?: [{label, consequence}], again?: bool}`** — только
+  человек за себя (сессия WebUI; токену и администратору с `X-Zam-User` другого — 403:
+  объяснение тратит токены пользователя). `buttons` — подписи и последствия кнопок карточки (до
+  6, подпись до 120 символов) — их разбирает объяснение; без них — общие подписи. Сохранённое
+  объяснение без `again` — 200 `{explain, cached: true}` без обращения. Исполнитель — действующий
+  режим вида `explain` (`works.kind.explain`, иначе общий режим): модель — работа `explain`
+  (`mode = model`) выполняется сразу, сервер ждёт ответа (срок — `[works] call_timeout_s`) и
+  отвечает 200 `{explain, cached: false}` с итогом; агент — 202, работа в очереди. Отказы: решено
+  — 409 `code: not_open`; запись уборки изменилась — 409 `code: stale`; режим `off` или
+  `[works] explain_daily = 0` — 409 `code: explain_off` с `reason`; объяснение уже готовится —
+  409 `code: explain_running`; объяснений за сутки UTC `explain_daily` (поставленных работ,
+  модель и агент) — 409 `code: explain_limit`; сервер останавливается — 503. Аудит
+  `proposal.explain {id, type, mode, work, again}`.
+- **`POST /proposals/{id}/explain/cancel`** → `{explain, cached: false}`: у модели обращение
+  бросается (строка журнала отправок `aborted`), работа `cancelled` (`error_class =
+  user_cancel`), сервер ждёт закрытия до 5 с; у агента работа снимается из очереди (итог агента
+  после этого — 409 `/problems/work-not-claimed`). Нечего отменять — состояние как есть.
+- **Поле `explain` карточки** `GET /proposals/{id}`: `{mode: off | agent | model, reason, model,
+  timeout_s, daily: {used, limit}, explanation, work}`; `reason` — причина `off` действующего
+  режима (`disabled`, `model_access_off`, `no_model`, `blocked`, `paused`, `explain_off` —
+  предел 0) или `null`; `explanation` — сохранённое `{about, why, actions: [{button, effect}],
+  advice, confidence: высокая | средняя | низкая, check: [..], words, author_kind: model | agent,
+  author: model:<имя> | <сессия>, model, at, work: j:<id>}` или `null`; `work` — последняя работа
+  объяснения `{id, state, mode, error_class, error, json_errors, skip_reason, created_at,
+  finished_at}` или `null` (`bad_json` — причины обеих попыток без текста ответа или `error` —
+  ответ не по схеме; `user_cancel`, `aborted` — остановка сервера, `skip` — исполнитель
+  отказался, классы ошибок обращения — как у работ). Токену — с маской `‹secret›`.
+- **Вид работы `explain`** в `GET /works`, `GET /works/calls`, строке дайджеста («объяснения N»)
+  и `works.kind.explain` настроек; элемент — предложение `o:<id>` (`items[0].target`), у уборки
+  `refs` — его записи с ревизиями (запись изменилась — работа снимается, `stale`). Итог агента —
+  `{n, about, why, actions, advice, confidence, check}`: все поля, не больше 250 слов — иначе
+  отказ с причиной. `POST /works/run {kind: explain}` — 400 (объяснение — только кнопкой).
+  Незакрытые объяснения модели после перезапуска сервера — `cancelled` (`aborted`).
+- **«Запись верна»** (`decline {verify_refs: true}`) — отказ помечается `payload.verified_refs`
+  и относится к состоянию файлов на момент решения: если после `decided_at` ссылка записи на
+  файл снова `stale` (хуки прислали новый хэш), отсев снимается (`payload.reopened_at`,
+  `dedup_key = NULL`) — запись снова может стать кандидатом «возможно устарело», в той же
+  ревизии тоже; статус и решение остаются. Прочие отказы — навсегда, как раньше.
+- **Конфигурация** `[works]`: `explain_daily` (0..=1000, 20) и `stale_fresh_hours` (0..=720,
+  24) — оба в настройках сервера WebUI (`admin_works_settings`).
 
 ## Версии компонентов (`health_components`)
 
