@@ -58,6 +58,8 @@ interface Req {
   body?: unknown;
   user?: string;
   headers?: Record<string, string>;
+  /** Отмена запроса (устаревший поиск WebUI, аудит A31). */
+  signal?: AbortSignal;
 }
 
 // ---- устаревание чисел разделов (M7.2, спецификация §5.3 п. 3) ----
@@ -101,6 +103,7 @@ async function request(method: string, path: string, r: Req = {}): Promise<Respo
     headers,
     credentials: 'same-origin',
     body,
+    signal: r.signal,
   });
   if (!resp.ok) {
     let text = '';
@@ -117,8 +120,14 @@ async function request(method: string, path: string, r: Req = {}): Promise<Respo
 
 /** JSON-запрос к API (`request` + разбор тела; 204 — `undefined`). Экспорт — для модулей
  * разделов в своих файлах (`code.ts`, M5.6): один источник CSRF и разбора problem+json. */
-export async function call<T>(method: string, path: string, body?: unknown, user?: string): Promise<T> {
-  const resp = await request(method, path, { body, user });
+export async function call<T>(
+  method: string,
+  path: string,
+  body?: unknown,
+  user?: string,
+  signal?: AbortSignal,
+): Promise<T> {
+  const resp = await request(method, path, { body, user, signal });
   if (resp.status === 204) return undefined as T;
   return (await resp.json()) as T;
 }
@@ -721,8 +730,9 @@ export interface SearchResult {
   warnings: string[];
 }
 
-/** Гибридный поиск по пространствам пользователя (Human — только сессии WebUI, своей базы). */
-export const search = (user: string, query: string, spaces: string[]) =>
+/** Гибридный поиск по пространствам пользователя (Human — только сессии WebUI, своей базы).
+ * `signal` отменяет устаревший запрос (новый ввод, закрытие окна). */
+export const search = (user: string, query: string, spaces: string[], signal?: AbortSignal) =>
   call<SearchResult>(
     'POST',
     'search',
@@ -737,6 +747,7 @@ export const search = (user: string, query: string, spaces: string[]) =>
       format: 'json',
     },
     user,
+    signal,
   );
 
 // ---- векторный индекс (администратор) ----

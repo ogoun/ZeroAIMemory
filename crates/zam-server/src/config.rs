@@ -75,6 +75,10 @@ pub struct ServerSection {
     /// Каталог клиентов `zam` для `GET /downloads/zam/{os}-{arch}` (§15.5): `zam[.exe]` и
     /// `downloads/<платформа>/zam[.exe]`; по умолчанию — каталог исполняемого файла сервера.
     pub downloads_dir: Option<PathBuf>,
+    /// `synchronous=FULL` у писателей SQLite: подтверждённая запись переживает обесточивание
+    /// ценой `fsync` на каждую фиксацию; `false` — `NORMAL` (окно потери — до контрольной точки,
+    /// около секунды; аудит A04).
+    pub durable_commits: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1778,6 +1782,7 @@ impl Default for ServerConfig {
                 base_path: String::new(),
                 trusted_proxies: Vec::new(),
                 downloads_dir: None,
+                durable_commits: false,
             },
             admin: AdminSection {
                 login: "admin".into(),

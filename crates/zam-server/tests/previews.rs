@@ -94,7 +94,7 @@ fn check_headers(r: &Resp, ctype: &str) {
     assert!(r.header("content-type").starts_with(ctype), "{ctype}");
     assert_eq!(r.header("x-content-type-options"), "nosniff");
     let cc = r.header("cache-control");
-    assert!(cc.starts_with("private") && cc.contains("max-age="), "{cc}");
+    assert_eq!(cc, "private, no-cache", "{cc}");
     let csp = r.header("content-security-policy");
     assert!(
         csp.contains("sandbox") && csp.contains("default-src 'none'"),

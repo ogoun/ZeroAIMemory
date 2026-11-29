@@ -106,6 +106,13 @@ pub struct RestoreReport {
 /// Предупреждение о ключе Vault (§12б.3) — дословно: ключ есть, но не подходит.
 pub const VAULT_WARNING: &str = crate::vault::keys::KEY_MISMATCH_WARNING;
 
+/// Строка итога каждого восстановления (аудит A03): `system.db` возвращает токены, отключения
+/// пользователей и права на решения на момент копии — отзыв после неё откатывается.
+pub const ACCESS_ROLLBACK_NOTE: &str = "доступ — на момент копии: токены, отключения \
+     пользователей и права на решения, отозванные после неё, снова действуют — повторите \
+     отзыв до ввода сервера в работу (WebUI: «Пользователи» — токены и отключение, \
+     «Решения» — доступ)";
+
 /// Строка итога `--replace --no-reindex` с управляемым Qdrant (M7.4 §7.3 п. 2) — дословно.
 pub const QDRANT_KEPT_NOTE: &str =
     "хранилище Qdrant прежних данных остаётся: zam-server qdrant reset --yes или reindex";
@@ -477,7 +484,7 @@ pub async fn restore(
         .filter(|k| !matches!(k, Kind::Blob { .. }))
         .count();
     let blobs = kinds.len() - dbs;
-    let mut notes = Vec::new();
+    let mut notes = vec![format!("{ACCESS_ROLLBACK_NOTE} (копия {})", m.created_at)];
     if moved_to.is_some() && cfg.qdrant.mode == crate::config::QdrantMode::External {
         // внешний Qdrant restore не трогает (соединения нет): точки прежних пространств
         // остаются, но поиск их не видит — фильтр по пространствам восстановленных баз

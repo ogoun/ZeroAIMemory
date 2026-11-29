@@ -398,6 +398,8 @@ pub(crate) async fn finish(p: Prepared) -> anyhow::Result<(Router, AppState, Boo
     ml::setup_chunker(&cfg, ml.embedder.as_deref());
     // срок годности признака копии `.zam-backup` для потоков контрольных точек баз (§12б.2)
     zam_store::set_backup_flag_max_age(cfg.backup.flag_max_age());
+    // долговечность фиксаций SQLite (`server.durable_commits`, аудит A04) — до открытия баз
+    zam_store::set_durable_commits(cfg.server.durable_commits);
     let system = open_system(&data_dir)?;
     let initial_token = bootstrap::ensure_admin_user(&system, &cfg.admin.login).await?;
     bootstrap::warn_legacy_human_tokens(&system).await;

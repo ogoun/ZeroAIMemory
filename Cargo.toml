@@ -17,7 +17,7 @@ rand = "0.9"
 sha2 = "0.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-rusqlite = { version = "0.40", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 toml = "0.8"
 # правка `config.toml` Kimi Code с сохранением оформления (`zam init --agent kimi`, M8) — MIT OR
 # Apache-2.0, уже в дереве: на нём построен `toml` 0.8 (та же версия, новых крейтов нет)
@@ -127,7 +127,7 @@ windows-service = "=0.8.1"
 # M4, задача 9: MCP-сервер `/mcp` (§13.1) — официальный Rust SDK MCP, Apache-2.0; streamable
 # HTTP без сессий (MCP 2026-07-28, SEP-2567) поверх axum через `nest_service`; только серверная
 # часть: без макросов, клиента, OAuth и reqwest (аудит — журнал M4, задача 9)
-rmcp = { version = "=3.5.1", default-features = false, features = ["server", "transport-streamable-http-server"] }
+rmcp = { version = "=3.6.0", default-features = false, features = ["server", "transport-streamable-http-server"] }
 
 # M5.6: экстрактор карты кода (zam-code, фича `parse`; включает только клиент `zam`). Все — MIT,
 # репозитории организации tree-sitter; build.rs грамматик — только `cc` (C11), без сети; аудит —

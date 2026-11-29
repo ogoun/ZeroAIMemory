@@ -99,10 +99,10 @@ jobs:
         with:
           name: web-dist
           path: web/dist
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc  # master, 2026-11-29
         with:
           toolchain: 1.99.1
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2
       # Тот же кэш, что в ci.yml (ключ deps-models-v3 — хэш только манифестов зависимостей и
       # моделей, без deploy/config.example.toml; v3 — с токенизатором bge-m3, задача 11 M4): тег
       # видит кэш ветки по умолчанию. restore-keys: при новом хэше берётся последний кэш
@@ -213,13 +213,13 @@ jobs:
       - name: SHA256SUMS совпадает с архивами
         working-directory: dist
         run: sha256sum -c SHA256SUMS
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc  # master, 2026-11-29
         with:
           toolchain: 1.99.1
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2
       - name: текст релиза из CHANGELOG.md
         run: cargo xtask changelog-section "${GITHUB_REF_NAME}" > release-notes.md
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65  # v2
         with:
           draft: true
           prerelease: ${{ contains(github.ref_name, '-') }}

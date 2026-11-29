@@ -1,11 +1,11 @@
 import { defineConfig } from 'vite';
 import { svelte } from '@sveltejs/vite-plugin-svelte';
 import license, { type Dependency } from 'rollup-plugin-license';
-import { allowed, licenseOf } from './build/license-policy';
+import { allowed, licenseOf } from './build/license-policy.ts';
 import { embeddedDeps } from './build/embedded-notices.mjs';
 import { pdfjsAssets } from './build/pdfjs-plugin.mjs';
 import { startBudget } from './build/start-budget-plugin.mjs';
-import { PDFJS_DIR, PDFJS_VERSION, pdfjsFiles } from './src/viewer-pdf/assets';
+import { PDFJS_DIR, PDFJS_VERSION, pdfjsFiles } from './src/viewer-pdf/assets.ts';
 
 // Путь от каталога web/ (npm запускает vite из него).
 // Лицензии бандла проверяет build/license-policy.ts (EPL-2.0 — только elkjs).

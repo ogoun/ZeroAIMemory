@@ -44,8 +44,9 @@
 //! содержимым» токену не отвечается.
 //!
 //! **Ответ:** `ETag` — sha, ключ кэша (параметры, версии, отпечаток лимитов), у листа — и
-//! отпечаток номеров `ref_no`; `If-None-Match` → 304. `Cache-Control: private,
-//! max-age=3600`, `X-Content-Type-Options: nosniff`, CSP `sandbox; default-src 'none'`.
+//! отпечаток номеров `ref_no`; `If-None-Match` → 304. `Cache-Control: private, no-cache`
+//! (сверка по `ETag` с проверкой прав, аудит A08), `X-Content-Type-Options: nosniff`, CSP
+//! `sandbox; default-src 'none'`.
 //! Ошибки построения (файл не того вида, повреждён, лист не найден, сбой или срок рабочего
 //! процесса) — 422 с кодом в `detail`; pdfium недоступен — 503.
 
@@ -79,8 +80,9 @@ use crate::error::ApiError;
 
 /// CSP ответа превью: ни скриптов, ни загрузок, песочница.
 pub const PREVIEW_CSP: &str = "sandbox; default-src 'none'";
-/// Кэширование в браузере: ответ по ключу неизменен, права перепроверяются через час.
-const PREVIEW_CACHE: &str = "private, max-age=3600";
+/// Кэширование в браузере: ответ по ключу неизменен, но каждый показ — со сверкой по `ETag`
+/// и проверкой прав (отзыв доступа действует сразу, аудит A08).
+const PREVIEW_CACHE: &str = "private, no-cache";
 /// Строк в окне листа по умолчанию и наибольшее.
 const ROWS_DEFAULT: u32 = 200;
 const ROWS_MAX: u32 = 1000;

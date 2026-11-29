@@ -1,7 +1,7 @@
 // Запуск: npm run test:build (node --test, встроенная поддержка TypeScript).
 // Сверка строк стартовой загрузки size-limit с dist/index.html (M7.3, ревью r2 задачи 10a, N1).
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, readdirSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { test } from 'node:test';
 import { checkStart, globRe, staticAssets, type LimitLine } from './start-budget.ts';
 
@@ -53,7 +53,30 @@ test('start_lines_match_current_dist', (t) => {
     t.skip('нет dist/index.html — сверку сделает сборка');
     return;
   }
+  // dist старше исходников или строк size-limit — сборка прошлых версий, не текущих шаблонов:
+  // итог теста не должен зависеть от истории сборок (аудит A39)
+  const built = statSync(html).mtimeMs;
+  if (newest(web, ['.size-limit.json', 'vite.config.ts', 'index.html', 'src', 'build']) > built) {
+    t.skip('dist/index.html старше исходников — сверку сделает сборка');
+    return;
+  }
   const files = readdirSync(new URL('dist/assets/', web)).map((f) => `dist/assets/${f}`);
   const config = JSON.parse(readFileSync(new URL('.size-limit.json', web), 'utf8')) as LimitLine[];
   assert.deepEqual(checkStart(readFileSync(html, 'utf8'), config, files), []);
 });
+
+/** Новейшее время изменения среди путей `rel` каталога `base` (каталоги — рекурсивно). */
+function newest(base: URL, rel: string[]): number {
+  let max = 0;
+  const walk = (u: URL): void => {
+    if (!existsSync(u)) return;
+    const st = statSync(u);
+    if (!st.isDirectory()) {
+      max = Math.max(max, st.mtimeMs);
+      return;
+    }
+    for (const f of readdirSync(u)) walk(new URL(f, u.href.endsWith('/') ? u : `${u.href}/`));
+  };
+  for (const r of rel) walk(new URL(r, base));
+  return max;
+}

@@ -803,6 +803,34 @@ async fn backup_blob_fallback_copy() {
     stop(a).await;
 }
 
+/// Блоб прежней копии испорчен при том же размере — ссылка на него не создаётся, файл
+/// копируется из хранилища: порча не переходит в новое поколение (аудит A02).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn backup_corrupt_prev_blob_copied_not_linked() {
+    let _g = CHUNKER.read().await;
+    let (a, shas) = seeded("bk-rot").await;
+    let cfg = cfg_of(&a);
+    let r1 = run_backup(&cfg, BackupOpts::default()).await.unwrap();
+    let user = uid(&a);
+    let rel = |root: &Path| {
+        root.join("blobs")
+            .join(user.to_string())
+            .join(&shas[0][..2])
+            .join(&shas[0])
+    };
+    let old = rel(&r1.path);
+    let mut bytes = std::fs::read(&old).unwrap();
+    bytes[0] ^= 0xff;
+    std::fs::write(&old, &bytes).unwrap();
+    let r2 = run_backup(&cfg, BackupOpts::default()).await.unwrap();
+    assert_eq!((r2.linked, r2.copied), (shas.len() - 1, 1));
+    assert_eq!(
+        std::fs::read(rel(&r2.path)).unwrap(),
+        std::fs::read(rel(&cfg.data_dir)).unwrap()
+    );
+    stop(a).await;
+}
+
 /// Файла блоба нет — копия не проходит, отсутствующие перечислены в описи `.failed`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn backup_missing_blob_fails_listed() {

@@ -61,8 +61,9 @@ use crate::error::ApiError;
 /// CSP ответа с блобом: документ (HTML, SVG) открывается в песочнице без скриптов.
 pub const BLOB_CSP: &str =
     "sandbox; default-src 'none'; img-src 'self'; media-src 'self'; style-src 'unsafe-inline'";
-/// Кэширование блоба: содержимое по адресу неизменно.
-const BLOB_CACHE: &str = "private, max-age=31536000, immutable";
+/// Кэширование блоба: копия в браузере — только со сверкой (`no-cache`): каждый показ проходит
+/// проверку прав (отзыв доступа, выход), неизменный файл — дешёвым 304 по `ETag` (аудит A08).
+const BLOB_CACHE: &str = "private, no-cache";
 /// Предел длины значения поля `node`, байт (id — 26 символов).
 const NODE_FIELD_MAX: usize = 128;
 

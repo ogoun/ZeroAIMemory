@@ -103,7 +103,7 @@ pub use datadir::{
     RESTORE_MARK_FILE, check_data_dir_len, lock_mark, restore_incomplete, rollback_incomplete,
     try_lock_dir,
 };
-pub use db::{Db, DbOptions, LongReader};
+pub use db::{Db, DbOptions, LongReader, set_durable_commits};
 pub use embeddings::{
     Embedding, adopt_owned_embeddings, adopt_owned_embeddings_batch, embed_input_of, embed_key_of,
     gc_embeddings, get_embeddings, prune_owned_embeddings, put_embeddings, put_owned_embeddings,
