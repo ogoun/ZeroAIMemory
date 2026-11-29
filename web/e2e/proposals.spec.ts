@@ -224,6 +224,8 @@ test('proposals_rule_explain_model', async ({ page }) => {
     expect(await mockExplains()).toBe(before + 1);
     expect(problems, problems.join('\n')).toEqual([]);
   } finally {
+    // кандидат закрыть: открытых после сценария нет (числа шапки и дерева сверяют другие спеки)
+    await human(page, 'POST', `proposals/${id}/decline`, {}).catch(() => undefined);
     await resetWorks(page);
   }
 });

@@ -475,6 +475,9 @@ test('tidy_explain_model_cached_and_again', async ({ page, browser }) => {
     expect(p.explain.explanation.author).toBe('model:e2e-mock');
     expect(problems, problems.join('\n')).toEqual([]);
   } finally {
+    // предложение закрыть: открытых уборок после сценария нет (число «Предложения N» шапки —
+    // сумма с кандидатами в Rules, его сверяет proposals.spec), объяснение остаётся
+    await human(page, 'POST', `proposals/${s.proposal}/decline`, {}).catch(() => undefined);
     await resetWorks(page);
   }
 });
