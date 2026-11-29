@@ -20,11 +20,13 @@
   //   / опровергает»; после действия — строка статуса в карточке, предложение остаётся открытым;
   // - кандидат в Rules: источник (проект, вид, дата, цитата), правила, с которыми он пересекается
   //   («Дописать в «<правило>»» / «Не добавлять: уже покрыто»), «~N токенов в каждой сессии».
-  // - место для «Объяснить» (задача 4 M7.7) — ряд решения карточки, отдельной кнопкой.
+  // - «Объяснить» (§13.4, решение 187) — отдельный блок под рядом решения (`ExplainBlock`):
+  //   объяснение карточки моделью или агентом, сохранённое — без обращения, «Объяснить заново».
   // Числа «Предложения N» шапки и «кандидаты: N» дерева перечитываются сами (`changesCounts`).
   import { tick } from 'svelte';
   import CertaintyBadge from '../components/CertaintyBadge.svelte';
   import DiffView from '../components/DiffView.svelte';
+  import ExplainBlock from '../components/ExplainBlock.svelte';
   import FormDialog from '../components/FormDialog.svelte';
   import JournalSplit from '../components/JournalSplit.svelte';
   import RecordTools from '../components/RecordTools.svelte';
@@ -419,6 +421,23 @@
     await Promise.all([loadCard(c.id, true), loadList()]);
   }
 
+  // ---- «Объяснить» (§13.4): новое состояние — в карточку, статус агента — перечитать ----
+  function explainChanged(id: string, s: NonNullable<Card['explain']>) {
+    if (card && card.id === id) card.explain = s;
+  }
+  const reloadCard = () => {
+    if (card) void loadCard(card.id, true);
+  };
+  /** Кнопки кандидата в Rules для объяснения: решение и «Дописать в» / «уже покрыто». */
+  const ruleExplainButtons = (c: Card) => [
+    rule?.add,
+    rule?.decline,
+    ...(c.overlap ?? []).flatMap((o) => [
+      { label: `Дописать в «${o.path}»`, consequence: `текст кандидата допишется в конец правила rules:/${o.path}` },
+      { label: 'Не добавлять: уже покрыто', consequence: 'Rules не меняются; источник больше не предлагается' },
+    ]),
+  ];
+
   // ---- кандидат в Rules: «Добавить в Rules» и «Дописать в «<правило>»» (окно формы) ----
   let acceptOpen = $state(false);
   /** `null` — новая заметка; иначе — дописать к правилу. */
@@ -672,8 +691,8 @@
             </header>
             {#if decision.show && (tidy.records ?? []).every((r) => writableIn(r.space))}
               <!-- решение — сразу под шапкой, до операции, диффа и записей (правило Г); подписи —
-                   глагол операции и вид записи, под кнопкой — последствие (решение 185); сюда же —
-                   «Объяснить» (задача 4 M7.7) отдельным блоком -->
+                   глагол операции и вид записи, под кнопкой — последствие (решение 185); под рядом —
+                   «Объяснить» отдельным блоком (§13.4) -->
               <div class="row actions" role="group" aria-label="Решение по предложению">
                 <div class="act">
                   <button
@@ -696,6 +715,16 @@
             {#if decision.why}
               <p class="warn small" id="tidy-stale-why" role="note" tabindex="-1" data-testid="tidy-stale">{decision.why}</p>
             {/if}
+            <ExplainBlock
+              proposal={c.id}
+              explain={c.explain}
+              open={c.status === 'proposed' && !tidy.stale}
+              writable={(tidy.records ?? []).every((r) => writableIn(r.space))}
+              buttons={() => [buttons.apply, buttons.decline]}
+              onchange={(s) => explainChanged(c.id, s)}
+              onreload={reloadCard}
+              {onexpired}
+            />
             <p class="muted small decided" role="status" tabindex="-1" data-testid="proposal-decided">
               {#if decided}{decided.text}{#if decided.ref}<button type="button" class="link" onclick={() => openRef(decided!.ref!)}
                     >{decided.ref}</button
@@ -826,8 +855,8 @@
               </div>
             </header>
             {#if c.status === 'proposed' && writableIn('rules')}
-              <!-- решение — сразу под шапкой, до текста и основания (правило Г); сюда же —
-                   «Объяснить» (задача 4 M7.7) отдельным блоком -->
+              <!-- решение — сразу под шапкой, до текста и основания (правило Г); под рядом —
+                   «Объяснить» отдельным блоком (§13.4) -->
               <div class="row actions" role="group" aria-label="Решение по кандидату">
                 <div class="act">
                   <button type="button" class="primary" aria-describedby="rule-add-what" onclick={() => openAccept()}>{rule.add.label}</button>
@@ -839,6 +868,16 @@
                 </div>
               </div>
             {/if}
+            <ExplainBlock
+              proposal={c.id}
+              explain={c.explain}
+              open={c.status === 'proposed'}
+              writable={writableIn('rules')}
+              buttons={() => ruleExplainButtons(c)}
+              onchange={(s) => explainChanged(c.id, s)}
+              onreload={reloadCard}
+              {onexpired}
+            />
             <p class="muted small decided" role="status" tabindex="-1" data-testid="proposal-decided">
               {#if decided}{decided.text}{#if decided.note}<a href={noteHref(decided.note.id)}>rules:/{decided.note.path}</a>.{/if}{/if}
             </p>

@@ -61,7 +61,10 @@ const question = (n: number) =>
 async function agentProbes(page: Page): Promise<{ question: string; target: string }[]> {
   await resetWorks(page);
   await human(page, 'PATCH', 'auth/settings', { works: { kinds: { probes: 'agent' } } });
-  const run = await human<{ mode: string; queued: string[] }>(page, 'POST', 'works/run', { kind: 'probes' });
+  // один пакет — в Knowledge (его берёт сессия без решения): без `space` запуск ставит по пакету на
+  // каждое пространство с кандидатами (до 4 за сутки) и исчерпывал бы предел ручных запусков проб,
+  // нужный works.spec («Запустить сейчас», M7.7: с решением «Вёрстка E2E» пространств стало больше)
+  const run = await human<{ mode: string; queued: string[] }>(page, 'POST', 'works/run', { kind: 'probes', space: 'knowledge' });
   expect(run.mode).toBe('agent');
   expect(run.queued.length).toBeGreaterThan(0);
   const session = { 'X-Zam-Session': `e2e-check-${Date.now().toString(36)}` };

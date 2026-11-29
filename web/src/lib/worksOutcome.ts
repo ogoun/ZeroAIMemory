@@ -103,6 +103,7 @@ function acceptedText(kind: string, item: Record<string, unknown>): { text: stri
     const op = str(rec(item.op).op);
     return { text: `предложение уборки: ${OP_SHORT[op] ?? (op || 'операция')}`, link: 'proposals' };
   }
+  if (kind === 'explain') return { text: 'объяснение — в карточке предложения', link: 'proposals' };
   return { text: 'принято', link: null };
 }
 

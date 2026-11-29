@@ -466,6 +466,49 @@ export interface Proposal {
   result_ref: string | null;
 }
 
+/** Сохранённое объяснение предложения (`payload.explanation`, M7.7 §13.4). */
+export interface Explanation {
+  about: string;
+  why: string;
+  actions: { button: string; effect: string }[];
+  advice: string;
+  confidence: string;
+  check: string[];
+  words?: number;
+  author_kind: 'agent' | 'model';
+  /** `model:<имя>` или сессия агента. */
+  author: string;
+  model: string | null;
+  at: string;
+  work: string;
+}
+
+/** Работа объяснения (последняя у предложения). */
+export interface ExplainWork {
+  id: string;
+  state: 'queued' | 'running' | 'done' | 'failed' | 'expired' | 'cancelled';
+  mode: 'agent' | 'model';
+  error_class: string | null;
+  error: string | null;
+  json_errors: { attempt: number; kind: string; line: number | null; column: number | null; detail: string | null }[] | null;
+  skip_reason: string | null;
+  created_at: string;
+  finished_at: string | null;
+}
+
+/** «Объяснить» в карточке (`explain`, признак `proposals_explain`): кто объясняет (режим вида
+ * `explain` и причина `off`), модель и срок обращения, расход за сутки, сохранённое объяснение,
+ * последняя работа. */
+export interface ExplainState {
+  mode: 'off' | 'agent' | 'model';
+  reason: string | null;
+  model: string | null;
+  timeout_s: number;
+  daily: { used: number; limit: number };
+  explanation: Explanation | null;
+  work: ExplainWork | null;
+}
+
 /** Карточка: ещё сумма Rules в дайджесте сейчас и с кандидатом (у `rule`), источники с
  * заголовками. */
 export interface ProposalCard extends Proposal {
@@ -473,6 +516,8 @@ export interface ProposalCard extends Proposal {
   sources: ProposalSource[];
   /** Кандидат в Rules: правила, с которыми он пересекается (M7.7). */
   overlap?: RuleOverlap[];
+  /** «Объяснить» (M7.7 §13.4); у сервера без признака `proposals_explain` — нет. */
+  explain?: ExplainState;
 }
 
 /** Предложение уборки (M7.5 §8.7, `type: tidy`): тип кандидата, сигналы, записи (L1 и ревизия на
@@ -502,6 +547,14 @@ export const applyTidy = (id: string, body: { text?: string; verify_refs?: boole
  * `append_to` (M7.7) — дописать текст к заметке Rules `n:<id>` вместо новой заметки. */
 export const acceptProposal = (id: string, edit: { path?: string; content?: string; append_to?: string }) =>
   call<{ proposal: Proposal; note: { id: string; path: string } }>('POST', `proposals/${encodeURIComponent(id)}/accept`, edit);
+/** «Объяснить» (M7.7 §13.4): `buttons` — подписи и последствия кнопок карточки, `again` —
+ * «Объяснить заново». Модель — ответ после обращения (срок — `timeout_s`), агент — 202 с работой
+ * в очереди; сохранённое — без обращения (`cached`). */
+export const explainProposal = (id: string, body: { buttons: { label: string; consequence: string }[]; again?: boolean }) =>
+  call<{ explain: ExplainState; cached: boolean }>('POST', `proposals/${encodeURIComponent(id)}/explain`, body);
+/** «Отмена» объяснения: обращение модели бросается, работа агента снимается. */
+export const cancelExplain = (id: string) =>
+  call<{ explain: ExplainState; cached: boolean }>('POST', `proposals/${encodeURIComponent(id)}/explain/cancel`);
 /** «Отклонить»; `verifyRefs` (M7.7) — «Запись верна» у «возможно устарело»: ссылки записи на
  * файлы подтверждаются (`verified` — сколько). */
 export const declineProposal = (id: string, note?: string, verifyRefs?: boolean) =>

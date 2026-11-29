@@ -1331,6 +1331,18 @@ async fn file_changed(a: &Api, path: &str) {
     ok(&r, StatusCode::OK);
 }
 
+/// Файл `path` решения [`G1`] — с хэшем из символа `c` (`c…c`).
+async fn file_hash(a: &Api, path: &str, c: char) {
+    let r = a
+        .t(
+            Method::POST,
+            "/api/v1/files/changed",
+            Some(json!({"solution": G1, "files": [{"path": path, "hash": c.to_string().repeat(64)}]})),
+        )
+        .await;
+    ok(&r, StatusCode::OK);
+}
+
 /// Состояния ссылок записи на файлы.
 async fn ref_states(a: &Api, target: &str) -> Vec<String> {
     zam_store::entry_file_refs(&db(a).await, &[entry_id(target)])
@@ -1682,4 +1694,115 @@ async fn tidy_record_is_correct_verifies_refs() {
         )
     );
     assert_eq!(ref_states(&a, &y).await, ["ok"]);
+}
+
+/// Работы `tidy`, поставленные после первых `before` (новые первыми).
+async fn new_tidy_items(a: &Api, before: usize) -> Vec<WorkItem> {
+    let ws = tidy_works(a).await;
+    let fresh = ws.len().saturating_sub(before);
+    ws[..fresh].iter().flat_map(|w| w.items.clone()).collect()
+}
+
+/// M7.7 §13.4 (замечание задачи 3, решение координатора): «Запись верна» снимает только текущее
+/// подозрение — файл после решения не менялся (хуки прислали тот же файл) — кандидата нет;
+/// файл снова изменился — запись снова кандидат «устаревшее», и предложение записывается (в той же
+/// ревизии записи); прежний отказ остаётся в истории (`declined`, `reopened_at`). Прочий отказ
+/// («Не дописывать») — навсегда, как прежде.
+#[tokio::test]
+async fn tidy_record_ok_returns_after_new_change() {
+    let _g = SERIAL.lock().await;
+    let a = server("reopen", |_| {}).await;
+    solution(&a).await;
+    let (x, y) = {
+        let _f = back(3);
+        (
+            with_file(&a, "Запись про разбор", "src/parse.rs", json!({})).await,
+            with_file(&a, "Запись про сеть", "src/net.rs", json!({})).await,
+        )
+    };
+    file_changed(&a, "src/parse.rs").await;
+    file_changed(&a, "src/net.rs").await;
+    night(&a, 0).await;
+    let first = |x: String, y: String| {
+        move |t: &str, n: u64| {
+            if t == x {
+                json!({"n": n, "op": "revisit", "target": x, "reason": REASON})
+            } else if t == y {
+                json!({"n": n, "op": "append", "target": y, "text": "Уточнение: сеть — через прокси.",
+                       "reason": REASON})
+            } else {
+                json!({"n": n, "op": "keep", "reason": REASON})
+            }
+        }
+    };
+    let r = work_all(&a, first(x.clone(), y.clone())).await;
+    assert!(r.iter().all(|w| w["rejected"] == json!([])), "{r:?}");
+    let ox = card_of(&a, &x).await["id"].as_str().unwrap().to_string();
+    let oy = card_of(&a, &y).await["id"].as_str().unwrap().to_string();
+    let decline = |o: &str, body: Value| {
+        let a = &a;
+        let o = o.to_string();
+        async move {
+            a.adm(
+                Method::POST,
+                &format!("{PROPOSALS}/{o}/decline"),
+                Some(body),
+                None,
+            )
+            .await
+        }
+    };
+    ok(
+        &decline(&ox, json!({"verify_refs": true})).await,
+        StatusCode::OK,
+    );
+    ok(&decline(&oy, json!({})).await, StatusCode::OK);
+    assert_eq!(ref_states(&a, &x).await, ["ok"]);
+    // хуки прислали тот же файл — ориентир, ссылка ok: файл после решения не менялся
+    file_hash(&a, "src/parse.rs", 'b').await;
+    assert_eq!(ref_states(&a, &x).await, ["ok"]);
+    let before = tidy_works(&a).await.len();
+    night(&a, 1).await;
+    let items = new_tidy_items(&a, before).await;
+    assert!(
+        find(&items, &[&x]).is_none(),
+        "файл не менялся — кандидата нет"
+    );
+    assert!(find(&items, &[&y]).is_none(), "«Не дописывать» — навсегда");
+    // файл снова изменился — запись снова кандидат
+    file_hash(&a, "src/parse.rs", 'c').await;
+    file_hash(&a, "src/net.rs", 'c').await;
+    assert_eq!(ref_states(&a, &x).await, ["stale"]);
+    let before = tidy_works(&a).await.len();
+    night(&a, 2).await;
+    let items = new_tidy_items(&a, before).await;
+    assert!(
+        find(&items, &[&x]).is_some(),
+        "файл изменился — кандидат есть"
+    );
+    assert!(find(&items, &[&y]).is_none(), "прочий отказ — навсегда");
+    let r = work_all(&a, first(x.clone(), y.clone())).await;
+    assert!(r.iter().all(|w| w["rejected"] == json!([])), "{r:?}");
+    assert!(
+        r.iter().all(|w| w.get("warnings").is_none()),
+        "предложение записано: {r:?}"
+    );
+    let again = card_of(&a, &x).await["id"].as_str().unwrap().to_string();
+    assert_ne!(again, ox, "новое предложение");
+    let old = a
+        .adm(Method::GET, &format!("{PROPOSALS}/{ox}"), None, None)
+        .await;
+    ok(&old, StatusCode::OK);
+    assert_eq!(
+        old.json()["status"],
+        "declined",
+        "решение человека — в истории"
+    );
+    let p = zam_store::proposals::get(&db(&a).await, ox[2..].parse().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(p.payload["reopened_at"].is_string(), "{}", p.payload);
+    assert_eq!(p.payload["verified_refs"], true);
+    assert_eq!(p.dedup_key, None);
 }

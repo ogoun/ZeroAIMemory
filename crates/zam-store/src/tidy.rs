@@ -81,7 +81,7 @@ pub const RELATED_L1_MAX_CHARS: usize = 300;
 /// Файлов `stale` в сигналах кандидата — не больше (счёт — `stale_refs`).
 pub const STALE_FILES_MAX: usize = 5;
 /// Изменение файла в первые столько часов после записи — слабый сигнал «устаревшее» (по
-/// умолчанию `insights.stale_fresh_hours`).
+/// умолчанию `[works] stale_fresh_hours`).
 pub const FRESH_HOURS_DEFAULT: u32 = 24;
 
 /// Тип кандидата уборки; порядок перечисления — порядок при срезе до [`NIGHT_MAX`].
@@ -384,7 +384,7 @@ pub struct Collect {
     /// Ключи отклонённых человеком ([`declined_key`]).
     pub declined: HashSet<String>,
     /// Изменение всех файлов записи в первые столько часов после записи — слабый сигнал
-    /// «устаревшее» (`insights.stale_fresh_hours`; 0 — правило выключено).
+    /// «устаревшее» (`[works] stale_fresh_hours`; 0 — правило выключено).
     pub fresh_hours: u32,
 }
 

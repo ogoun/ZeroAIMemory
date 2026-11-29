@@ -3,17 +3,18 @@
 //!
 //! В схеме у `works.kind` и `proposals.type` CHECK нет: допустимые значения — эти перечисления.
 //! Строку неизвестного значения читатель пропускает с WARN ([`WorkKind::parse`] — `None`): так
-//! вид уборки `tidy` и тип предложения `tidy` M7.5 (§8.7) добавлены без миграции. Тестовый вид `echo` есть только с фичей
-//! `test-hooks` (решение координатора 73): `test` занят видом строки журнала отправок проверки
-//! подключения (§6.2 п. 9).
+//! вид уборки `tidy` и тип предложения `tidy` M7.5 (§8.7) добавлены без миграции, так же — вид
+//! объяснения `explain` M7.7 (§13.4: работа на одно предложение по кнопке «Объяснить», не ночью).
+//! Тестовый вид `echo` есть только с фичей `test-hooks` (решение координатора 73): `test` занят
+//! видом строки журнала отправок проверки подключения (§6.2 п. 9).
 //!
 //! **Очередь работ** (§6.3 п. 1, задача 3 плана): работа `j:<id>` — строка `works`
 //! ([`Work`]). Состояния `queued → running → done | failed`; `expired` — работа агента без итога
 //! [`AGENT_TTL_DAYS`] суток; `cancelled` — снял человек, сменился режим вида или исполнитель
 //! отказался (`skip`). Захват агентом ([`claim_next`]) — аренда (2 ч у сервера): истекла
 //! ([`expire`]) — снова `queued`, `attempts + 1`, после [`LEASE_ATTEMPTS`]-й — `failed`
-//! (`lease_expired`). Незакрытой работы вида на пространство — не больше одной
-//! ([`enqueue`] — `None`): долг не копится. `items` — кандидаты пакета ([`WorkItem`]: ссылка и
+//! (`lease_expired`). Незакрытой работы вида на пространство — не больше одной (у `explain` — на
+//! предложение; [`enqueue`] — `None`): долг не копится. `items` — кандидаты пакета ([`WorkItem`]: ссылка и
 //! ревизия, вид, заголовок, текст вида агента, сигналы); `result` — итог (принято, отклонено с
 //! причинами, явные `skip` исполнителя, пропущено); `result_key` — `Idempotency-Key` принятого
 //! итога. Время — `crate::time::now()` (в тестах — замороженные часы). Закрытые работы хранятся
@@ -41,18 +42,40 @@ pub enum WorkKind {
     /// Уборка памяти: почти-дубли, противоречия, устаревшее, шумное, непроходящие пробы —
     /// предложения человеку (M7.5 §8.7 п. 2).
     Tidy,
+    /// Объяснение предложения человеку — кнопка «Объяснить» в «Предложениях» (M7.7 §13.4): одна
+    /// работа на предложение, только по запросу человека — ни ночи, ни ручного запуска вида.
+    Explain,
     /// Тестовый вид: пакет и итог без смысла вида (только `test-hooks`).
     #[cfg(feature = "test-hooks")]
     Echo,
 }
 
 impl WorkKind {
-    /// Все виды в порядке ночи (пробы, кандидаты в Rules, уборка; §6.3 п. 2).
+    /// Все виды: виды ночи (пробы, кандидаты в Rules, уборка; §6.3 п. 2) и объяснения.
     #[cfg(not(feature = "test-hooks"))]
-    pub const ALL: &'static [WorkKind] = &[WorkKind::Probes, WorkKind::Rules, WorkKind::Tidy];
-    /// Все виды в порядке ночи (пробы, кандидаты в Rules, уборка; §6.3 п. 2) и тестовый `echo`.
+    pub const ALL: &'static [WorkKind] = &[
+        WorkKind::Probes,
+        WorkKind::Rules,
+        WorkKind::Tidy,
+        WorkKind::Explain,
+    ];
+    /// Все виды: виды ночи (пробы, кандидаты в Rules, уборка; §6.3 п. 2), объяснения и тестовый
+    /// `echo`.
     #[cfg(feature = "test-hooks")]
     pub const ALL: &'static [WorkKind] = &[
+        WorkKind::Probes,
+        WorkKind::Rules,
+        WorkKind::Tidy,
+        WorkKind::Explain,
+        WorkKind::Echo,
+    ];
+    /// Виды ночи и ручного запуска (`POST /works/run`) — в порядке ночи; без объяснений (их ставит
+    /// только кнопка «Объяснить»).
+    #[cfg(not(feature = "test-hooks"))]
+    pub const NIGHTLY: &'static [WorkKind] = &[WorkKind::Probes, WorkKind::Rules, WorkKind::Tidy];
+    /// Виды ночи и ручного запуска и тестовый `echo`.
+    #[cfg(feature = "test-hooks")]
+    pub const NIGHTLY: &'static [WorkKind] = &[
         WorkKind::Probes,
         WorkKind::Rules,
         WorkKind::Tidy,
@@ -64,9 +87,15 @@ impl WorkKind {
             WorkKind::Probes => "probes",
             WorkKind::Rules => "rules",
             WorkKind::Tidy => "tidy",
+            WorkKind::Explain => "explain",
             #[cfg(feature = "test-hooks")]
             WorkKind::Echo => "echo",
         }
+    }
+
+    /// Вид ночи и ручного запуска ([`WorkKind::NIGHTLY`]).
+    pub fn is_nightly(self) -> bool {
+        WorkKind::NIGHTLY.contains(&self)
     }
 
     /// Вид по строке; неизвестная строка (в том числе тип предложения `rule`) — `None`.
@@ -121,6 +150,10 @@ pub const SKIPPED: &str = "skip";
 pub const SECRET_IN_PAYLOAD: &str = "secret_in_payload";
 /// `error_class` работы, все кандидаты которой к выдаче удалены или исправлены ([`live_refs`]).
 pub const STALE: &str = "stale";
+/// `error_class` объяснения, которое человек отменил кнопкой «Отмена» (M7.7 §13.4).
+pub const USER_CANCEL: &str = "user_cancel";
+/// `error_class` объяснения модели, оборванного остановкой сервера (M7.7 §13.4).
+pub const ABORTED: &str = "aborted";
 /// Сколько суток назад итоги работ ещё отсеивают кандидатов ([`excluded_refs`],
 /// [`accepted_refs`]): чтение итогов не растёт без предела; отсев старше — снова отбирается и, если
 /// повод остался, отсеивается заново.
@@ -355,17 +388,33 @@ pub async fn get(db: &Db, id: Id) -> Result<Option<Work>, StoreError> {
 }
 
 /// Ставит работу в очередь (`queued`); у вида в пространстве уже есть незакрытая работа — `None`
-/// (§6.3 п. 1: долг не копится).
+/// (§6.3 п. 1: долг не копится). У объяснения ([`WorkKind::Explain`]) — по предложению, а не по
+/// пространству: незакрытая работа с той же ссылкой первого элемента (`o:<id>`).
 pub async fn enqueue(db: &Db, w: NewWork) -> Result<Option<Work>, StoreError> {
     let items =
         serde_json::to_string(&w.items).map_err(|e| StoreError::BadInput(format!("items: {e}")))?;
+    let first = w
+        .items
+        .first()
+        .map(|i| i.target.clone())
+        .unwrap_or_default();
     db.write(move |t| {
-        let open: i64 = t.query_row(
-            "SELECT count(*) FROM works
-             WHERE space_id = ?1 AND kind = ?2 AND state IN ('queued', 'running')",
-            params![w.space, w.kind.as_str()],
-            |r| r.get(0),
-        )?;
+        let open: i64 = if w.kind == WorkKind::Explain {
+            t.query_row(
+                "SELECT count(*) FROM works
+                 WHERE kind = ?1 AND state IN ('queued', 'running')
+                   AND json_extract(items, '$[0].target') = ?2",
+                params![w.kind.as_str(), first],
+                |r| r.get(0),
+            )?
+        } else {
+            t.query_row(
+                "SELECT count(*) FROM works
+                 WHERE space_id = ?1 AND kind = ?2 AND state IN ('queued', 'running')",
+                params![w.space, w.kind.as_str()],
+                |r| r.get(0),
+            )?
+        };
         if open > 0 {
             return Ok(None);
         }
@@ -565,6 +614,10 @@ pub enum ItemWrite {
         author: String,
         session: Option<String>,
     },
+    /// Объяснение предложения — элемент работы вида `explain` (M7.7 §13.4): поле
+    /// `payload.explanation` предложения `proposal` (прежнее заменяется; предложение в любом
+    /// статусе). Предложения нет — строки нет (предупреждение итога).
+    Explain { proposal: Id, explanation: Value },
 }
 
 /// `proposals.type` записей тестового вида `echo`.
@@ -770,6 +823,23 @@ fn apply_write(
                     ))
                 }
             })
+        }
+        ItemWrite::Explain {
+            proposal,
+            ref explanation,
+        } => {
+            let n = t.execute(
+                "UPDATE proposals SET payload = json_set(payload, '$.explanation', json(?2))
+                 WHERE id = ?1",
+                params![proposal, explanation.to_string()],
+            )?;
+            if n == 0 {
+                tracing::warn!(work = %w.id, %proposal, "объяснение: предложения нет — не записано");
+                return Ok(Some(format!(
+                    "o:{proposal}: предложения нет — объяснение не записано"
+                )));
+            }
+            Ok(None)
         }
     }
 }
@@ -1000,15 +1070,36 @@ pub async fn cancel_kind(
 }
 
 /// Работы модели `running` (оборванные остановкой сервера) — снова `queued` (§6.1 п. 5); число
-/// возвращённых.
+/// возвращённых. Незакрытые объяснения модели ([`WorkKind::Explain`]: их ждал человек у кнопки,
+/// ночь их не выполняет) — `cancelled` с классом [`ABORTED`]: «Объяснить» нажмут снова.
 pub async fn requeue_model_running(db: &Db) -> Result<u64, StoreError> {
     db.write(|t| {
+        t.execute(
+            "UPDATE works SET state = 'cancelled', error_class = ?1, finished_at = ?2
+             WHERE mode = 'model' AND kind = 'explain' AND state IN ('queued', 'running')",
+            params![ABORTED, fmt_ts(now())],
+        )?;
         let n = t.execute(
             "UPDATE works SET state = 'queued', claimed_session = NULL, claimed_until = NULL
              WHERE mode = 'model' AND state = 'running'",
             [],
         )?;
         Ok(n as u64)
+    })
+    .await
+}
+
+/// Последняя работа вида `explain` предложения `target` (`o:<id>` — ссылка первого элемента), в
+/// любом состоянии; нет — `None` (M7.7 §13.4: статус «Объяснить» в карточке).
+pub async fn explain_of(db: &Db, target: &str) -> Result<Option<Work>, StoreError> {
+    let target = target.to_string();
+    db.read(move |c| {
+        let mut st = c.prepare_cached(&format!(
+            "SELECT {COLS} FROM works
+             WHERE kind = 'explain' AND json_extract(items, '$[0].target') = ?1
+             ORDER BY created_at DESC, id DESC LIMIT 1"
+        ))?;
+        Ok(st.query_row([target], row).optional()?.flatten())
     })
     .await
 }
@@ -1510,6 +1601,10 @@ mod tests {
         assert_eq!(WorkKind::parse("probes"), Some(WorkKind::Probes));
         assert_eq!(WorkKind::parse("rules"), Some(WorkKind::Rules));
         assert_eq!(WorkKind::parse("tidy"), Some(WorkKind::Tidy));
+        // объяснение — вид очереди, но не ночи и не ручного запуска (M7.7 §13.4)
+        assert_eq!(WorkKind::parse("explain"), Some(WorkKind::Explain));
+        assert!(!WorkKind::Explain.is_nightly());
+        assert!(WorkKind::NIGHTLY.iter().all(|k| WorkKind::ALL.contains(k)));
         for bad in ["rule", "test", "", "Probes", " probes"] {
             assert_eq!(WorkKind::parse(bad), None, "{bad}");
         }

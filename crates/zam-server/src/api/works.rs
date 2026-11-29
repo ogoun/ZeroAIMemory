@@ -482,6 +482,13 @@ pub async fn run(
     }
     let b: RunBody = json_body(body)?;
     let kind = parse_kind(&b.kind)?;
+    if !kind.is_nightly() {
+        // объяснение — работа на одно предложение (M7.7 §13.4), не запуск вида
+        return Err(ApiError::BadRequest(
+            "kind: explain ставит кнопка «Объяснить» в «Предложениях» (POST /proposals/{id}/explain)"
+                .into(),
+        ));
+    }
     let user = crate::auth::target_user(&st, &p, &headers).await?.id;
     let db = st.users.get(user).await?;
     let only = match b.space.as_deref() {

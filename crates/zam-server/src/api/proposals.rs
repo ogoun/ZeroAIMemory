@@ -58,6 +58,16 @@
 //! правка заметки в WebUI (`PUT /nodes/{id}`), от имени человека с сообщением ревизии «из
 //! предложения o:<id> (…)»; предложение `accepted`, `result_ref` — эта заметка.
 //!
+//! **«Объяснить»** (M7.7 §13.4, признак `proposals_explain`): `POST /proposals/{id}/explain
+//! {buttons?, again?}` — понятное человеку объяснение предложения ([`explain_post`]; вид работы
+//! `explain`, [`crate::works::explain`]): у модели — сразу, сервер ждёт её ответа; у агента —
+//! работа в очередь; `POST /proposals/{id}/explain/cancel` — «Отмена» ([`explain_cancel`]).
+//! Только человек за себя (объяснение тратит его токены). Карточка `GET /proposals/{id}` — поле
+//! `explain`: режим и причина `off`, модель, срок обращения, расход за сутки, сохранённое
+//! объяснение (`payload.explanation`) и последняя работа объяснения. «Запись верна»
+//! (`decline {verify_refs}`) помечает отказ `payload.verified_refs`: новое изменение файла записи
+//! после решения снова делает её кандидатом (`zam_store::proposals::reopen_verified_tidy`).
+//!
 //! Ответы токену — с маской `‹secret›` (вид агента); человеку — исходник. Предложения —
 //! служебные данные (ссылка `o:`): `memory_read` их не читает, в экспорт и архив пространства не
 //! входят; маршруты — вне `memory_routes` (предложение само ничего не меняет в памяти).
@@ -85,7 +95,9 @@ use super::sessions::{McpOrigin, request_session};
 use super::{json_body, query};
 use crate::app::AppState;
 use crate::auth::{Client, Principal};
+use crate::config::WorksMode;
 use crate::error::ApiError;
+use crate::works::explain;
 use crate::works::package::{MASK_LITERAL_REASON, check_mask_literal};
 use crate::works::rules::{self, RuleError};
 
@@ -664,6 +676,12 @@ pub async fn get(
         agent_view::mask_value(&mut src);
     }
     v["sources"] = src;
+    // «Объяснить» (M7.7 §13.4): режим, расход за сутки, сохранённое объяснение, последняя работа
+    let mut ex = explain::state(&st, user, &db, &x).await?;
+    if agent_view::masks(&p) {
+        agent_view::mask_value(&mut ex);
+    }
+    v["explain"] = ex;
     Ok(Json(v))
 }
 
@@ -802,6 +820,7 @@ pub async fn accept(
         by: p.actor(),
         note: None,
         result_ref: Some(result.clone()),
+        verified: false,
     };
     let x = match pr::decide(&db, x.id, d).await? {
         Decided::Done(x) => x,
@@ -892,6 +911,7 @@ async fn accept_rule_append(
         by: p.actor(),
         note: Some(format!("дописано в rules:/{}", node.path)),
         result_ref: Some(result.clone()),
+        verified: false,
     };
     let x = match pr::decide(db, x.id, d).await? {
         Decided::Done(x) => x,
@@ -1095,6 +1115,7 @@ async fn accept_tidy(
             by: p.actor(),
             note: Some("цель изменилась после предложения".into()),
             result_ref: None,
+            verified: false,
         };
         Ok(match pr::decide(db, x.id, d).await? {
             Decided::Done(x) | Decided::NotOpen(x) => stale_conflict(&x),
@@ -1320,6 +1341,7 @@ async fn accept_tidy(
         by: p.actor(),
         note: None,
         result_ref: Some(result.clone()),
+        verified: false,
     };
     let x = match pr::decide(db, x.id, d).await? {
         Decided::Done(x) => x,
@@ -1416,6 +1438,7 @@ pub async fn decline(
         by: p.actor(),
         note,
         result_ref: None,
+        verified: verify,
     };
     let x = match pr::decide(&db, x.id, d).await? {
         Decided::Done(x) => x,
@@ -1447,6 +1470,244 @@ pub async fn decline(
     Ok(Json(v))
 }
 
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct ExplainBody {
+    /// Кнопки карточки (подписи и последствия WebUI, решение 185): их и разбирает объяснение.
+    #[serde(default)]
+    buttons: Vec<explain::Button>,
+    /// «Объяснить заново»: новое обращение и при сохранённом объяснении.
+    #[serde(default)]
+    again: bool,
+}
+
+/// `detail` ответа 403 на «Объяснить» токену и администратору от имени другого пользователя.
+pub const EXPLAIN_OWN_DETAIL: &str = "«Объяснить» — только человек в своей сессии WebUI: \
+     объяснение тратит токены модели или агента пользователя";
+
+/// Сколько «Отмена» ждёт, пока запуск модели закроет работу объяснения.
+const EXPLAIN_CANCEL_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Постановки объяснений — по одной: предел суток и «одна работа на предложение» сверяются и
+/// ставятся без гонки двух нажатий.
+static EXPLAINING: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(Default::default);
+
+/// База пользователя «Объяснить»: только человек и только за себя — у администратора свой
+/// пользователь, `X-Zam-User` другого — 403 (объяснение тратит токены пользователя, M7.7 §13.4).
+async fn own_db(
+    st: &AppState,
+    p: &Principal,
+    headers: &HeaderMap,
+) -> Result<(Id, zam_store::Db), ApiError> {
+    if !p.is_human() {
+        return Err(ApiError::Denied(EXPLAIN_OWN_DETAIL.into()));
+    }
+    let (user, db) = user_db(st, p, headers).await?;
+    if user != p.bound_user().unwrap_or(st.admin_id) {
+        return Err(ApiError::Denied(EXPLAIN_OWN_DETAIL.into()));
+    }
+    Ok((user, db))
+}
+
+/// Ответ «Объяснить»: `{explain, cached}`.
+async fn explained(
+    st: &AppState,
+    user: Id,
+    db: &zam_store::Db,
+    raw: &str,
+    cached: bool,
+) -> Result<Value, ApiError> {
+    let x = load(db, raw).await?;
+    Ok(json!({"explain": explain::state(st, user, db, &x).await?, "cached": cached}))
+}
+
+/// `POST /proposals/{id}/explain {buttons?, again?}` (M7.7 §13.4) → `{explain, cached}`: 200 —
+/// сохранённое объяснение без обращения (`cached: true`) или итог модели (сервер ждёт её ответа:
+/// срок обращения и «Отмена» — [`explain_cancel`]); 202 — работа агенту в очередь. Отказы: токену
+/// и администратору от имени другого — 403; предложение решено — 409 `not_open`, запись изменилась
+/// — 409 `stale`; режим вида `explain` — `off` — 409 `explain_off` с `reason`; объяснение уже
+/// готовится — 409 `explain_running`; предел `[works] explain_daily` за сутки UTC — 409
+/// `explain_limit`; сервер останавливается — 503.
+pub async fn explain_post(
+    State(st): State<AppState>,
+    client: Client,
+    p: Principal,
+    headers: HeaderMap,
+    Path(raw): Path<String>,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    use zam_store::works::{self as wstore, NewWork, Origin, WorkKind, WorkMode};
+    let b: ExplainBody = body_or_default(body)?;
+    let buttons = explain::check_buttons(b.buttons).map_err(ApiError::BadRequest)?;
+    let (user, db) = own_db(&st, &p, &headers).await?;
+    let x = load(&db, &raw).await?;
+    if !b.again && !x.payload["explanation"].is_null() {
+        return Ok((
+            StatusCode::OK,
+            Json(explained(&st, user, &db, &raw, true).await?),
+        ));
+    }
+    if x.status != ProposalStatus::Proposed {
+        return Err(not_open(&x));
+    }
+    if x.ptype == ProposalType::Tidy {
+        let refs: Vec<(String, i64)> = x
+            .targets
+            .iter()
+            .map(|t| (t.target.clone(), t.rev))
+            .collect();
+        let live = zam_store::works::live_refs(&db, &refs).await?;
+        if refs.iter().any(|r| !live.contains(r)) {
+            return Err(stale_conflict(&x));
+        }
+    }
+    let works = crate::works::settings::load(&st.system, user).await?;
+    let cfg = st.works();
+    let (mode, why) = explain::mode(&works, &cfg);
+    if mode == WorksMode::Off {
+        return Err(ApiError::conflict_code(
+            "explain_off",
+            format!(
+                "«Объяснить» выключено ({}): во «Внутренних работах» выберите исполнителя — \
+                 подключённую модель или агента",
+                why.unwrap_or("режим off")
+            ),
+            &[("reason", json!(why))],
+        ));
+    }
+    let target = format!("o:{}", x.id);
+    let running = || {
+        ApiError::conflict_code(
+            "explain_running",
+            format!("объяснение предложения {target} уже готовится — дождитесь его"),
+            &[],
+        )
+    };
+    let w = {
+        let _one = EXPLAINING.lock().await;
+        if wstore::explain_of(&db, &target)
+            .await?
+            .is_some_and(|w| w.state.is_open())
+        {
+            return Err(running());
+        }
+        let used = explain::used_today(&db).await?;
+        if used >= cfg.explain_daily {
+            return Err(ApiError::conflict_code(
+                "explain_limit",
+                format!(
+                    "объяснений за сутки (UTC) — не больше {}: предел администратора",
+                    cfg.explain_daily
+                ),
+                &[("limit", json!(cfg.explain_daily))],
+            ));
+        }
+        let item = explain::item(&st, &db, user, &x, &buttons).await?;
+        wstore::enqueue(
+            &db,
+            NewWork {
+                kind: WorkKind::Explain,
+                space: x.space_id,
+                mode: if mode == WorksMode::Model {
+                    WorkMode::Model
+                } else {
+                    WorkMode::Agent
+                },
+                origin: Origin::Manual,
+                night: None,
+                items: vec![item],
+            },
+        )
+        .await?
+        .ok_or_else(running)?
+    };
+    st.system
+        .audit(
+            &p.actor(),
+            Some(user),
+            "proposal.explain",
+            Some(&target),
+            Some(&client.ip.to_string()),
+            json!({"id": target, "type": x.ptype.as_str(), "mode": mode.as_str(),
+                   "work": format!("j:{}", w.id), "again": b.again}),
+        )
+        .await?;
+    if mode == WorksMode::Agent {
+        return Ok((
+            StatusCode::ACCEPTED,
+            Json(explained(&st, user, &db, &raw, false).await?),
+        ));
+    }
+    // модель — учтённым запуском раннера: человек ждёт ответа здесь; ушёл — запуск доработает и
+    // запишет объяснение (повторный показ — без обращения)
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let wid = w.id;
+    if st
+        .night
+        .spawn_tracked(move |ctx| explain::run_model(ctx, user, wid, tx))
+        .is_err()
+    {
+        wstore::finish(
+            &db,
+            wid,
+            zam_store::works::WorkState::Cancelled,
+            Value::Null,
+            Some(wstore::ABORTED),
+        )
+        .await?;
+        return Err(ApiError::ShuttingDown { retry_after_s: 5 });
+    }
+    let _ = rx.await;
+    Ok((
+        StatusCode::OK,
+        Json(explained(&st, user, &db, &raw, false).await?),
+    ))
+}
+
+/// `POST /proposals/{id}/explain/cancel` (M7.7 §13.4) → `{explain, cached: false}`: «Отмена»
+/// незакрытого объяснения — у модели обращение бросается (`aborted` в журнале отправок), работа
+/// — `cancelled` (`user_cancel`), сервер ждёт закрытия не дольше 5 с; у агента работа снимается
+/// из очереди (итог агента после этого не принимается). Нечего отменять — состояние как есть.
+pub async fn explain_cancel(
+    State(st): State<AppState>,
+    p: Principal,
+    headers: HeaderMap,
+    Path(raw): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    use zam_store::works::{self as wstore, WorkMode, WorkState};
+    let (user, db) = own_db(&st, &p, &headers).await?;
+    let x = load(&db, &raw).await?;
+    let target = format!("o:{}", x.id);
+    if let Some(w) = wstore::explain_of(&db, &target).await?
+        && w.state.is_open()
+    {
+        match w.mode {
+            WorkMode::Model => {
+                explain::runs::cancel(w.id);
+                let until = std::time::Instant::now() + EXPLAIN_CANCEL_WAIT;
+                while std::time::Instant::now() < until
+                    && wstore::get(&db, w.id)
+                        .await?
+                        .is_some_and(|w| w.state.is_open())
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            }
+            WorkMode::Agent => {
+                wstore::finish(
+                    &db,
+                    w.id,
+                    WorkState::Cancelled,
+                    Value::Null,
+                    Some(wstore::USER_CANCEL),
+                )
+                .await?;
+            }
+        }
+    }
+    Ok(Json(explained(&st, user, &db, &raw, false).await?))
+}
+
 /// `POST /proposals/{id}/withdraw` → карточка.
 pub async fn withdraw(
     State(st): State<AppState>,
@@ -1473,6 +1734,7 @@ pub async fn withdraw(
         by: p.actor(),
         note: None,
         result_ref: None,
+        verified: false,
     };
     match pr::decide(&db, x.id, d).await? {
         Decided::Done(x) => Ok(Json(proposal_json(&p, &x))),
