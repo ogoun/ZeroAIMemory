@@ -11,9 +11,11 @@
 //! - **Порог читается без разрешения:** первые байты до порога (в памяти не больше обычного
 //!   тела) позволяют отказать 413 раньше ожидания разрешения (`early_reject`, например не-отчёт
 //!   с `kind` в начале тела).
-//! - **Срок чтения:** с разрешением тело дочитывается не дольше [`BIG_BODY_READ_TIMEOUT`] (для
-//!   тестов — [`BigBodies::set_read_timeout`]); дольше — 408 `/problems/timeout`, разрешение
-//!   освобождается: медленный клиент не держит его бесконечно.
+//! - **Срок чтения:** префикс до порога читается не дольше [`BIG_BODY_READ_TIMEOUT`] от начала
+//!   чтения, с разрешением тело дочитывается не дольше того же срока (для тестов —
+//!   [`BigBodies::set_read_timeout`]); дольше — 408 `/problems/timeout`, разрешение
+//!   освобождается: медленный клиент не держит ни поток, ни разрешение, ни штатную остановку
+//!   бесконечно (аудит A13).
 //! - **Внутренние вызовы:** инструменты MCP зовут REST через внутренний роутер (`oneshot`) с
 //!   расширением [`InnerCall`]. Если тело внешнего `/mcp` заняло разрешение ([`limit_mcp`]
 //!   ставит [`OuterPermit`]), `InnerCall { outer_permit: true }` — второе не берётся (иначе два
@@ -128,19 +130,18 @@ impl BigBodies {
         let mut s = body.into_data_stream();
         let mut buf = Vec::new();
         let mut permit = None;
-        let mut deadline: Option<tokio::time::Instant> = None;
+        // срок префикса — с начала чтения; большого тела — заново после разрешения (аудит A13)
+        let mut deadline = tokio::time::Instant::now() + self.read_timeout();
+        let mut big = false;
         loop {
-            let next = match deadline {
-                Some(d) => match tokio::time::timeout_at(d, s.next()).await {
-                    Ok(n) => n,
-                    Err(_) => {
-                        return Err(ApiError::RequestTimeout(format!(
-                            "большое тело запроса не получено за {} с: {CLI_HINT}",
-                            self.read_timeout().as_secs_f32()
-                        )));
-                    }
-                },
-                None => s.next().await,
+            let next = match tokio::time::timeout_at(deadline, s.next()).await {
+                Ok(n) => n,
+                Err(_) => {
+                    return Err(ApiError::RequestTimeout(format!(
+                        "тело запроса не получено за {} с: {CLI_HINT}",
+                        self.read_timeout().as_secs_f32()
+                    )));
+                }
             };
             let Some(chunk) = next else {
                 break;
@@ -151,14 +152,15 @@ impl BigBodies {
                 return Err(too_large());
             }
             buf.extend_from_slice(&chunk);
-            if deadline.is_none() && buf.len() > self.threshold {
+            if !big && buf.len() > self.threshold {
+                big = true;
                 if early_reject(&buf[..self.threshold]) {
                     return Err(too_large());
                 }
                 if !held {
                     permit = Some(self.admit().await?);
                 }
-                deadline = Some(tokio::time::Instant::now() + self.read_timeout());
+                deadline = tokio::time::Instant::now() + self.read_timeout();
             }
         }
         Ok((Bytes::from(buf), permit))
@@ -390,6 +392,21 @@ mod tests {
             "{e:?}"
         );
         // разрешение свободно
+        let _p = b.admit().await.unwrap();
+    }
+
+    /// Медленный префикс (до порога, без разрешения) тоже ограничен сроком (аудит A13).
+    #[tokio::test]
+    async fn slow_prefix_times_out_without_permit() {
+        let b = BigBodies::new(1, 10);
+        b.set_read_timeout(Duration::from_millis(100));
+        let first: Result<Bytes, std::io::Error> = Ok(Bytes::from("x".repeat(5)));
+        let slow = futures_util::stream::iter([first]).chain(futures_util::stream::pending());
+        let e = b
+            .read(Body::from_stream(slow), 100, None, false, |_| false)
+            .await
+            .unwrap_err();
+        assert!(matches!(&e, ApiError::RequestTimeout(_)), "{e:?}");
         let _p = b.admit().await.unwrap();
     }
 

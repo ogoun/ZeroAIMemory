@@ -54,6 +54,7 @@ use crate::error::ApiError;
 
 use super::json_body;
 use super::scope::{SpaceRef, find_space};
+use super::user_settings::cached_user_flags;
 
 /// Неудавшихся заданий в ответе статуса.
 const FAILED_ITEMS: usize = 20;
@@ -148,9 +149,11 @@ fn reindex_json(o: &ReindexOutcome) -> Value {
     v
 }
 
-/// Rules больше этого числа — предупреждение `rules_heavy` (M6 §8).
+/// Rules больше этого числа — предупреждение `rules_heavy` (M6 §8); умолчание настройки
+/// пользователя `rules.warn_count` (аудит 0.0.21-m8).
 pub const RULES_HEAVY_COUNT: usize = 10;
-/// L1 Rules в сумме больше этого числа токенов — предупреждение `rules_heavy` (M6 §8).
+/// L1 Rules в сумме больше этого числа токенов — предупреждение `rules_heavy` (M6 §8);
+/// умолчание настройки пользователя `rules.warn_tokens`.
 pub const RULES_HEAVY_L1_TOKENS: usize = 1500;
 
 /// L1 правил пространства Rules по снимку `(заметка, ревизия)`: полный `/index/status` WebUI
@@ -167,10 +170,15 @@ static RULES_L1_CACHE: std::sync::LazyLock<
 
 /// Rules базы `db` (M6 §8): число заметок пространства Rules и сумма их L1 так, как их выдаёт
 /// дайджест (текст правила до `RULE_L1_TOKENS`, [`super::recall::rule_l1`]), и предупреждение
-/// `rules_heavy` при больше [`RULES_HEAVY_COUNT`] правил или L1 в сумме больше
-/// [`RULES_HEAVY_L1_TOKENS`]. Нет пространства Rules — нули. Сумма L1 — из [`RULES_L1_CACHE`],
-/// пока снимок ревизий тот же.
-async fn rules_of(db: &Db, solution: Option<&str>) -> Result<Value, zam_store::StoreError> {
+/// `rules_heavy` при числе правил больше `warn.0` или L1 в сумме больше `warn.1` (пороги
+/// пользователя `rules.warn_count` и `rules.warn_tokens`, умолчания — [`RULES_HEAVY_COUNT`] и
+/// [`RULES_HEAVY_L1_TOKENS`]); пороги — в ответе (`warn_count`, `warn_tokens`). Нет
+/// пространства Rules — нули. Сумма L1 — из [`RULES_L1_CACHE`], пока снимок ревизий тот же.
+async fn rules_of(
+    db: &Db,
+    solution: Option<&str>,
+    warn: (usize, usize),
+) -> Result<Value, zam_store::StoreError> {
     let mut count = 0usize;
     let mut l1_tokens = 0usize;
     if let Some(space) = list_spaces(db)
@@ -224,11 +232,13 @@ async fn rules_of(db: &Db, solution: Option<&str>) -> Result<Value, zam_store::S
             }
         };
     }
-    let heavy = count > RULES_HEAVY_COUNT || l1_tokens > RULES_HEAVY_L1_TOKENS;
+    let heavy = count > warn.0 || l1_tokens > warn.1;
     Ok(json!({
         "solution": solution,
         "count": count,
         "l1_tokens": l1_tokens,
+        "warn_count": warn.0,
+        "warn_tokens": warn.1,
         "warning": heavy.then_some("rules_heavy"),
     }))
 }
@@ -264,9 +274,17 @@ pub fn rules_l1_cache_poison(space: Id, tokenizer: &str, sum: usize) {
     }
 }
 
-/// Rules базы для ответа: сбой чтения — `null` (WARN без текста).
-async fn rules_json(db: &Db, solution: Option<&str>) -> Value {
-    match rules_of(db, solution).await {
+/// Rules базы пользователя `user` для ответа (его пороги — [`cached_user_flags`], сбой чтения
+/// настроек — умолчания): сбой чтения — `null` (WARN без текста).
+async fn rules_json(st: &AppState, user: Id, db: &Db, solution: Option<&str>) -> Value {
+    let warn = match cached_user_flags(st, user).await {
+        Ok(f) => (f.rules_warn_count, f.rules_warn_tokens),
+        Err(e) => {
+            tracing::warn!(error = %e, "статус: пороги Rules пользователя не прочитаны");
+            (RULES_HEAVY_COUNT, RULES_HEAVY_L1_TOKENS)
+        }
+    };
+    match rules_of(db, solution, warn).await {
         Ok(v) => v,
         Err(e) => {
             tracing::warn!(error = %e, "статус: Rules базы не прочитаны");
@@ -321,7 +339,7 @@ pub async fn status(
             let rules = match (all, users.first()) {
                 (false, Some(u)) => {
                     let db = st.users.get(*u).await?;
-                    rules_json(&db, header_solution(&headers).as_deref()).await
+                    rules_json(&st, *u, &db, header_solution(&headers).as_deref()).await
                 }
                 _ => Value::Null,
             };
@@ -366,7 +384,7 @@ pub async fn status(
             user_id: *u,
             space_ids: sp,
         });
-        let rules = rules_json(&db, None).await;
+        let rules = rules_json(&st, *u, &db, None).await;
         if !all {
             own_rules = rules.clone();
             if let Some(o) = own_rules.as_object_mut() {

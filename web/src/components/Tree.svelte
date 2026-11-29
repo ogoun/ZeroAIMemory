@@ -24,6 +24,8 @@
     moveNode,
     restoreNode,
     rulesHeavyText,
+    RULES_SETTINGS_HREF,
+    onRulesSettingsChanged,
     rulesStatus,
     spaceMatches,
     spaceRef,
@@ -202,6 +204,13 @@
     if (open[kTrash(uid)]) await loadTrash(uid);
     else delete trash[uid];
   }
+
+  // Пороги Rules сменили («Подключение агента») — плашки перечитываются.
+  $effect(() =>
+    onRulesSettingsChanged(() => {
+      for (const uid of Object.keys(rules)) void loadRules(uid);
+    }),
+  );
 
   // Свой пользователь раскрыт сразу.
   $effect(() => {
@@ -632,7 +641,9 @@
     {#if open[k]}
       {@const js = journalsOf(s.kind)}
       {#if s.kind === 'rules' && rules[uid]?.warning === 'rules_heavy'}
-        <div class="tree-note heavy" role="note" style:--depth={depth + 1}>{rulesHeavyText(rules[uid]!)}</div>
+        <div class="tree-note heavy" role="note" style:--depth={depth + 1}>
+          {rulesHeavyText(rules[uid]!)} <a href={RULES_SETTINGS_HREF}>Настройки</a>
+        </div>
       {/if}
       {#if js.length}
         <ul class="journals" aria-label="Журналы: {s.name}">

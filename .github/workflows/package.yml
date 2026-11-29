@@ -64,11 +64,11 @@ jobs:
       - name: musl-tools
         if: matrix.platform == 'linux-x64'
         run: sudo apt-get update && sudo apt-get install -y musl-tools
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc  # master, 2026-11-29
         with:
           toolchain: 1.99.1
           targets: x86_64-unknown-linux-musl
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2
         with:
           key: cli
       - name: build
@@ -146,12 +146,12 @@ jobs:
         if: matrix.platform == 'linux-x64'
         run: sudo apt-get update && sudo apt-get install -y musl-tools
       # Версия совпадает с rust-toolchain.toml.
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc  # master, 2026-11-29
         with:
           toolchain: 1.99.1
           targets: x86_64-unknown-linux-musl
-      - uses: Swatinem/rust-cache@v2
-      - uses: taiki-e/install-action@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83  # v2
         with:
           tool: cargo-about@0.9.2
       # Архивы зависимостей, тестовая модель smoke и tokenizer.json bge-m3 (входит в комплект,
@@ -278,10 +278,10 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc  # master, 2026-11-29
         with:
           toolchain: 1.99.1
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2
       - name: fetch-models (комплект zam-models)
         run: cargo xtask fetch-models
       - name: package --with-models

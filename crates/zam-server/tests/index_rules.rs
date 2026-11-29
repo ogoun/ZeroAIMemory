@@ -61,7 +61,10 @@ async fn index_status_rules_heavy_shape() {
     // правил нет
     assert_eq!(
         only(None).await,
-        json!({"rules": {"solution": null, "count": 0, "l1_tokens": 0, "warning": null}})
+        json!({"rules": {
+            "solution": null, "count": 0, "l1_tokens": 0,
+            "warn_count": 10, "warn_tokens": 1500, "warning": null,
+        }})
     );
     // 10 коротких — ещё не много
     for i in 0..10 {
@@ -202,4 +205,107 @@ async fn index_status_rules_heavy_shape() {
     // неизвестный `only` — 400
     let r = b.t(Method::GET, "/api/v1/index/status?only=zz", None).await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
+}
+
+/// Пороги Rules пользователя (`rules.warn_count`, `rules.warn_tokens`, признак
+/// `rules_thresholds`, аудит 0.0.21-m8): `PATCH /admin/users/{id}/settings` и `GET` настроек —
+/// `rules {warn_count, warn_tokens, deliver_max}`; `rules_heavy` статуса — по порогам
+/// пользователя, пороги — в ответе; неверные значения — 400 и 422; значение умолчания не
+/// хранится.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rules_thresholds_per_user() {
+    let a = api("ia-rules-thr", |_| {}).await;
+    let r = a
+        .adm(
+            Method::PATCH,
+            "/api/v1/admin/settings",
+            Some(json!({"rules": {"agent_write": true}})),
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    for i in 0..12 {
+        a.note(
+            "rules",
+            &format!("п{i}"),
+            &format!("# П{i}\n\nПравило {i}.\n"),
+        )
+        .await;
+    }
+    let only = async || {
+        let r = a
+            .t(Method::GET, "/api/v1/index/status?only=rules", None)
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+        r.json()
+    };
+    let j = only().await;
+    assert_eq!(j["rules"]["warning"], "rules_heavy", "{j}");
+    assert_eq!(j["rules"]["warn_count"], 10, "{j}");
+    let path = format!("/api/v1/admin/users/{}/settings", uid(&a));
+    let patch = async |body: Value| a.adm(Method::PATCH, &path, Some(body), None).await;
+    let r = patch(json!({"rules": {"warn_count": 30, "warn_tokens": 4000}})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(
+        r.json()["rules"],
+        json!({"warn_count": 30, "warn_tokens": 4000, "deliver_max": 30})
+    );
+    let j = only().await;
+    assert_eq!(j["rules"]["warning"], Value::Null, "{j}");
+    assert_eq!(
+        (&j["rules"]["warn_count"], &j["rules"]["warn_tokens"]),
+        (&json!(30), &json!(4000)),
+        "{j}"
+    );
+    // GET настроек — те же значения
+    let r = a.adm(Method::GET, &path, None, None).await;
+    assert_eq!(r.json()["rules"]["warn_tokens"], 4000, "{}", r.text());
+    // неверные значения: не целое — 400, вне диапазона — 422, неизвестное поле — 400
+    for (body, code) in [
+        (
+            json!({"rules": {"warn_count": "x"}}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({"rules": {"warn_count": 1.5}}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({"rules": {"warn_count": null}}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (json!({"rules": {"zz": 1}}), StatusCode::BAD_REQUEST),
+        (
+            json!({"rules": {"warn_count": 0}}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            json!({"rules": {"warn_count": 101}}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            json!({"rules": {"warn_tokens": 99}}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            json!({"rules": {"warn_tokens": 50_001}}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+    ] {
+        let r = patch(body.clone()).await;
+        assert_eq!(r.status, code, "{body}: {}", r.text());
+    }
+    // порог числа ниже числа правил — снова rules_heavy (пороги токенов прежние)
+    let r = patch(json!({"rules": {"warn_count": 11}})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(only().await["rules"]["warning"], "rules_heavy");
+    // умолчания — строки настроек снимаются
+    let r = patch(json!({"rules": {"warn_count": 10, "warn_tokens": 1500}})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let stored = a.st.system.user_settings(uid(&a)).await.unwrap();
+    assert!(
+        !stored.iter().any(|(k, _)| k.starts_with("rules.")),
+        "{stored:?}"
+    );
+    assert_eq!(only().await["rules"]["warning"], "rules_heavy");
 }

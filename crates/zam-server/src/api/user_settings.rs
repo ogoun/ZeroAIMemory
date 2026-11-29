@@ -1,7 +1,9 @@
 //! Настройки пользователя на сервере (§10.3 «Настройки», решение контроллера R5, задача 13 M4):
 //! переключатели типов подсказок хуков `hooks.<тип>`, с M5.7 (§8) выключатель проактивности
 //! идей `ideas.proactive`, с M6.5 (§7) режим идей `ideas.mode`, с M7.3 (§6.1 п. 2) настройки
-//! исполнителя внутренних работ `works.*` ([`crate::works::settings`]).
+//! исполнителя внутренних работ `works.*` ([`crate::works::settings`]), после аудита 0.0.21-m8 —
+//! пороги Rules `rules.warn_count` и `rules.warn_tokens` (предупреждение `rules_heavy`; число
+//! правил дайджеста — не меньше порога числа, [`UserFlags::rules_max`]).
 //!
 //! - Хранение — `system.db`, таблица `user_settings` (миграция 0007): настройка — часть учётной
 //!   записи, как пароль и токены, а не память; читается без открытия базы пользователя
@@ -11,11 +13,14 @@
 //!   hooks.session_journal | hooks.recovery`, с M5.6 (§10) `hooks.code_map`, значение — `bool`;
 //!   нет строки — `true` (новые ключи у старых пользователей включены); `ideas.proactive` —
 //!   `bool`, нет строки — `true`, действует вместе с `[ideas] proactive` сервера;
-//!   `ideas.mode` — строка `review | propose`, нет строки — `[ideas] default_mode` сервера.
+//!   `ideas.mode` — строка `review | propose`, нет строки — `[ideas] default_mode` сервера;
+//!   `rules.warn_count` — целое [`RULES_COUNT_RANGE`], нет строки — 10, `rules.warn_tokens` —
+//!   целое [`RULES_TOKENS_RANGE`], нет строки — 1500 (значение умолчания не хранится).
 //! - `GET/PATCH /auth/settings` — свои (сессия пользователя; администратор — своего
 //!   пользователя); по токену — 403: агент свои подсказки не выключает.
 //!   `GET/PATCH /admin/users/{id}/settings` — администратор, любой пользователь.
 //! - `PATCH {hooks?: {<тип>: bool, …}, ideas?: {proactive?: bool, mode?: "review"|"propose"},
+//!   rules?: {warn_count?: int, warn_tokens?: int} (не целое — 400, вне диапазона — 422),
 //!   works?: {mode?, kinds?: {<вид>: режим | null}, model?: {…} | null, limits?: {…} | null,
 //!   check?: "on"|"off"}}`: неизвестный тип или поле, значение не того типа (в том числе `null`
 //!   там, где снимать нечего) и пустая правка — 400; строка `ideas.mode` не из `review |
@@ -75,6 +80,8 @@ use crate::works::settings::{
 };
 use zam_store::works::WorkKind;
 
+use super::index::{RULES_HEAVY_COUNT, RULES_HEAVY_L1_TOKENS};
+use super::recall::RULES_MAX;
 use super::{parse_body, parse_id};
 
 /// Типы подсказок хуков (порядок — порядок в ответе; M4.5 §9.6 добавил четыре после
@@ -99,6 +106,14 @@ const HOOKS_PREFIX: &str = "hooks.";
 pub const IDEAS_PROACTIVE: &str = "ideas.proactive";
 /// Ключ режима идей (M6.5 §7): `review | propose`.
 pub const IDEAS_MODE: &str = "ideas.mode";
+/// Ключ порога числа правил Rules: больше — предупреждение `rules_heavy` (аудит 0.0.21-m8).
+pub const RULES_WARN_COUNT: &str = "rules.warn_count";
+/// Ключ порога суммы L1 правил Rules, токенов: больше — предупреждение `rules_heavy`.
+pub const RULES_WARN_TOKENS: &str = "rules.warn_tokens";
+/// Допустимый порог числа правил.
+pub const RULES_COUNT_RANGE: std::ops::RangeInclusive<u64> = 1..=100;
+/// Допустимый порог суммы L1 правил, токенов.
+pub const RULES_TOKENS_RANGE: std::ops::RangeInclusive<u64> = 100..=50_000;
 
 /// Переключатели типов подсказок пользователя (по умолчанию все включены).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -140,16 +155,29 @@ pub struct UserFlags {
     /// Режим идей `ideas.mode` этого пользователя (нет строки — `[ideas] default_mode` сервера).
     /// Для идей чужой (общей) базы действует режим её владельца — [`ideas_mode`]`(st, owner)`.
     pub ideas_mode: IdeasMode,
+    /// Порог числа правил Rules `rules.warn_count` (нет строки — [`RULES_HEAVY_COUNT`]).
+    pub rules_warn_count: usize,
+    /// Порог суммы L1 правил `rules.warn_tokens` (нет строки — [`RULES_HEAVY_L1_TOKENS`]).
+    pub rules_warn_tokens: usize,
 }
 
 impl UserFlags {
-    /// Настройки без строк `user_settings`: всё включено, режим идей — `default_mode` сервера.
+    /// Настройки без строк `user_settings`: всё включено, режим идей — `default_mode` сервера,
+    /// пороги Rules — умолчания M6 §8.
     pub fn defaults(default_mode: IdeasMode) -> UserFlags {
         UserFlags {
             hooks: HookFlags::default(),
             ideas_proactive: true,
             ideas_mode: default_mode,
+            rules_warn_count: RULES_HEAVY_COUNT,
+            rules_warn_tokens: RULES_HEAVY_L1_TOKENS,
         }
+    }
+
+    /// Сколько правил дайджест и пакеты выдают агенту: [`RULES_MAX`], а если порог числа выше —
+    /// порог (разрешённые пользователем правила не скрываются строкой «не показано»).
+    pub fn rules_max(&self) -> usize {
+        RULES_MAX.max(self.rules_warn_count)
     }
 }
 
@@ -165,6 +193,17 @@ pub async fn user_flags(
         if key == IDEAS_MODE {
             if let Some(m) = value.as_str().and_then(IdeasMode::parse) {
                 f.ideas_mode = m;
+            }
+            continue;
+        }
+        if key == RULES_WARN_COUNT || key == RULES_WARN_TOKENS {
+            let (range, slot) = if key == RULES_WARN_COUNT {
+                (RULES_COUNT_RANGE, &mut f.rules_warn_count)
+            } else {
+                (RULES_TOKENS_RANGE, &mut f.rules_warn_tokens)
+            };
+            if let Some(n) = value.as_u64().filter(|n| range.contains(n)) {
+                *slot = n as usize;
             }
             continue;
         }
@@ -299,6 +338,8 @@ impl UserFlags {
         match key {
             IDEAS_PROACTIVE => Value::Bool(self.ideas_proactive),
             IDEAS_MODE => json!(self.ideas_mode.as_str()),
+            RULES_WARN_COUNT => json!(self.rules_warn_count),
+            RULES_WARN_TOKENS => json!(self.rules_warn_tokens),
             _ => Value::Bool(
                 self.hooks
                     .enabled(key.strip_prefix(HOOKS_PREFIX).unwrap_or(key)),
@@ -310,6 +351,11 @@ impl UserFlags {
         json!({
             "hooks": self.hooks.to_json(),
             "ideas": {"proactive": self.ideas_proactive, "mode": self.ideas_mode.as_str()},
+            "rules": {
+                "warn_count": self.rules_warn_count,
+                "warn_tokens": self.rules_warn_tokens,
+                "deliver_max": self.rules_max(),
+            },
         })
     }
 }
@@ -319,6 +365,7 @@ impl UserFlags {
 struct SettingsPatch {
     hooks: Option<Map<String, Value>>,
     ideas: Option<Map<String, Value>>,
+    rules: Option<Map<String, Value>>,
     works: Option<Map<String, Value>>,
 }
 
@@ -329,15 +376,17 @@ fn parse_patch(body: &Bytes) -> Result<Vec<(String, Value)>, ApiError> {
     let hooks = req.hooks.unwrap_or_default();
     let ideas = req.ideas.unwrap_or_default();
     let works = req.works.unwrap_or_default();
-    if hooks.is_empty() && ideas.is_empty() && works.is_empty() {
+    let rules = req.rules.unwrap_or_default();
+    if hooks.is_empty() && ideas.is_empty() && works.is_empty() && rules.is_empty() {
         return Err(ApiError::BadRequest(format!(
-            "нужно поле hooks: {{{}: bool}}, ideas: {{proactive: bool, mode: review|propose}} или \
-             works: {{mode, kinds, model, limits, check}}",
+            "нужно поле hooks: {{{}: bool}}, ideas: {{proactive: bool, mode: review|propose}}, \
+             rules: {{warn_count, warn_tokens}} или works: {{mode, kinds, model, limits, check}}",
             HOOK_KINDS.join("|")
         )));
     }
-    let mut out = Vec::with_capacity(hooks.len() + ideas.len() + works.len());
+    let mut out = Vec::with_capacity(hooks.len() + ideas.len() + works.len() + rules.len());
     parse_works(works, &mut out)?;
+    parse_rules(rules, &mut out)?;
     for (k, v) in ideas {
         match k.as_str() {
             "proactive" => {
@@ -386,6 +435,36 @@ fn parse_patch(body: &Bytes) -> Result<Vec<(String, Value)>, ApiError> {
         out.push((format!("{HOOKS_PREFIX}{k}"), Value::Bool(b)));
     }
     Ok(out)
+}
+
+/// Правки порогов Rules `rules.warn_count` и `rules.warn_tokens` — в `out` ключами
+/// `user_settings`: неизвестное поле и не целое (в том числе `null`) — 400, вне диапазона — 422.
+fn parse_rules(rules: Map<String, Value>, out: &mut Vec<(String, Value)>) -> Result<(), ApiError> {
+    for (k, v) in rules {
+        let (key, range, what) = match k.as_str() {
+            "warn_count" => (RULES_WARN_COUNT, RULES_COUNT_RANGE, "правил"),
+            "warn_tokens" => (RULES_WARN_TOKENS, RULES_TOKENS_RANGE, "токенов"),
+            _ => {
+                return Err(ApiError::BadRequest(format!(
+                    "rules: неизвестное поле «{k}» — warn_count или warn_tokens"
+                )));
+            }
+        };
+        let Some(n) = v.as_u64() else {
+            return Err(ApiError::BadRequest(format!(
+                "rules.{k}: целое число {what}"
+            )));
+        };
+        if !range.contains(&n) {
+            return Err(ApiError::Unprocessable(format!(
+                "rules.{k}: от {} до {} {what}",
+                range.start(),
+                range.end()
+            )));
+        }
+        out.push((key.to_string(), json!(n)));
+    }
+    Ok(())
 }
 
 /// Имена видов работ для текстов ошибок: `probes | rules`.
@@ -868,7 +947,9 @@ async fn apply(
             .map(|(k, v)| {
                 let is_default = (k == IDEAS_MODE && *v == ideas_default)
                     || (k == WORKS_MODE && *v == works_default)
-                    || (k == WORKS_CHECK && v.as_str() == Some("on"));
+                    || (k == WORKS_CHECK && v.as_str() == Some("on"))
+                    || (k == RULES_WARN_COUNT && *v == json!(RULES_HEAVY_COUNT))
+                    || (k == RULES_WARN_TOKENS && *v == json!(RULES_HEAVY_L1_TOKENS));
                 let v = if is_default { Value::Null } else { v.clone() };
                 (k.clone(), v)
             })

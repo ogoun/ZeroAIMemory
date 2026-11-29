@@ -1172,9 +1172,23 @@ fn stage_copy(
             let dst = manifest::local(stage, &brel);
             let prev_file = prev.map(|pv| manifest::local(pv, &brel));
             let mut done = false;
+            // Ссылка на файл прежней копии — только после сверки его SHA-256 с базой: размер не
+            // ловит порчу того же размера, а она иначе перешла бы во все следующие поколения
+            // (аудит A02). Чтение прежнего файла дешевле копии: запись и место не тратятся.
             if let Some(pf) =
                 prev_file.filter(|pf| std::fs::metadata(pf).is_ok_and(|m| m.len() == size))
                 && !no_link
+                && match manifest::sha256_file(&pf) {
+                    Ok((got, _)) if got == sha => true,
+                    Ok(_) => {
+                        tracing::warn!(path = %brel, "блоб прежней копии испорчен — копия из хранилища");
+                        false
+                    }
+                    Err(err) => {
+                        tracing::debug!(error = %err, "блоб прежней копии не прочитан — копия");
+                        false
+                    }
+                }
             {
                 if let Some(d) = dst.parent() {
                     std::fs::create_dir_all(d).map_err(|x| e(x.into()))?;

@@ -264,7 +264,7 @@ pub(crate) fn statement_cache_override() -> Option<usize> {
 
 /// Учёт текстов SQL соединения `conn` базы `path` (зовёт [`crate::Db`] при открытии соединения),
 /// если включён [`sql_trace_on`].
-pub(crate) fn trace_statements(conn: &rusqlite::Connection, path: &Path) {
+pub(crate) fn trace_statements(conn: &mut rusqlite::Connection, path: &Path) {
     if !SQL_TRACE.load(Ordering::Relaxed) {
         return;
     }
@@ -273,7 +273,8 @@ pub(crate) fn trace_statements(conn: &rusqlite::Connection, path: &Path) {
     conn.trace_v2(
         rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT,
         Some(SQL_SLOT_FNS[i]),
-    );
+    )
+    .expect("учёт SQL: trace_v2");
 }
 
 /// Начать учёт разных текстов SQL по соединениям (прежний учёт сбрасывается). Учёт общий для

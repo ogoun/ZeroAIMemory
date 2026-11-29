@@ -2503,6 +2503,56 @@ async fn rules_reserved_never_cut() {
     assert!(j["tokens"].as_u64().unwrap() <= 100, "{j}");
 }
 
+/// Порог числа правил пользователя выше `RULES_MAX` (`rules.warn_count`, аудит 0.0.21-m8):
+/// дайджест выдаёт все разрешённые правила, без строки «не показано — правил».
+#[tokio::test]
+async fn rules_follow_user_count_threshold() {
+    let a = api("recall-rules-thr", roomy).await;
+    allow_rules(&a).await;
+    let mut rules = Vec::new();
+    for i in 0..21 {
+        let n = a
+            .note(
+                "rules",
+                &format!("правило-{i:02}"),
+                &format!("# Правило {i}\n\nКоротко про {i}.\n"),
+            )
+            .await;
+        rules.push(format!("n:{}", n["id"].as_str().unwrap()));
+    }
+    let j = ok(
+        &a,
+        &a.token,
+        Some("rt-1"),
+        json!({"event": "session_start"}),
+    )
+    .await;
+    assert!(!ids(&j).contains(&rules[20]), "{}", j["text"]);
+    let r = a
+        .adm(
+            Method::PATCH,
+            &format!("/api/v1/admin/users/{}/settings", a.st.admin_id),
+            Some(json!({"rules": {"warn_count": 25}})),
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(r.json()["rules"]["deliver_max"], 25);
+    let j = ok(
+        &a,
+        &a.token,
+        Some("rt-2"),
+        json!({"event": "session_start"}),
+    )
+    .await;
+    let got = ids(&j);
+    for r in &rules {
+        assert!(got.contains(r), "{r}: {}", j["text"]);
+    }
+    let text = j["text"].as_str().unwrap();
+    assert!(!text.contains("не показано — правил"), "{text}");
+}
+
 /// Задача 8c (ревью, п. 10): строка правила — `<путь> n:<id>` без метки; абзац — одной строкой;
 /// `# заголовок`, повторяющий путь, опущен, не повтор — остаётся; правило из одного заголовка-
 /// повтора — с заголовком. В пакете субагенту L0 правила — та же строка без метки (п. 13).

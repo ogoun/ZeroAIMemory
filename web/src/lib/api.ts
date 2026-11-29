@@ -58,6 +58,8 @@ interface Req {
   body?: unknown;
   user?: string;
   headers?: Record<string, string>;
+  /** Отмена запроса (устаревший поиск WebUI, аудит A31). */
+  signal?: AbortSignal;
 }
 
 // ---- устаревание чисел разделов (M7.2, спецификация §5.3 п. 3) ----
@@ -101,6 +103,7 @@ async function request(method: string, path: string, r: Req = {}): Promise<Respo
     headers,
     credentials: 'same-origin',
     body,
+    signal: r.signal,
   });
   if (!resp.ok) {
     let text = '';
@@ -117,8 +120,14 @@ async function request(method: string, path: string, r: Req = {}): Promise<Respo
 
 /** JSON-запрос к API (`request` + разбор тела; 204 — `undefined`). Экспорт — для модулей
  * разделов в своих файлах (`code.ts`, M5.6): один источник CSRF и разбора problem+json. */
-export async function call<T>(method: string, path: string, body?: unknown, user?: string): Promise<T> {
-  const resp = await request(method, path, { body, user });
+export async function call<T>(
+  method: string,
+  path: string,
+  body?: unknown,
+  user?: string,
+  signal?: AbortSignal,
+): Promise<T> {
+  const resp = await request(method, path, { body, user, signal });
   if (resp.status === 204) return undefined as T;
   return (await resp.json()) as T;
 }
@@ -721,8 +730,9 @@ export interface SearchResult {
   warnings: string[];
 }
 
-/** Гибридный поиск по пространствам пользователя (Human — только сессии WebUI, своей базы). */
-export const search = (user: string, query: string, spaces: string[]) =>
+/** Гибридный поиск по пространствам пользователя (Human — только сессии WebUI, своей базы).
+ * `signal` отменяет устаревший запрос (новый ввод, закрытие окна). */
+export const search = (user: string, query: string, spaces: string[], signal?: AbortSignal) =>
   call<SearchResult>(
     'POST',
     'search',
@@ -737,6 +747,7 @@ export const search = (user: string, query: string, spaces: string[]) =>
       format: 'json',
     },
     user,
+    signal,
   );
 
 // ---- векторный индекс (администратор) ----
@@ -1861,6 +1872,10 @@ export type IdeasMode = 'review' | 'propose';
 export interface UserSettings {
   hooks: HookFlags;
   ideas: { proactive: boolean; mode?: IdeasMode };
+  /** Пороги Rules (признак `rules_thresholds`): предупреждение `rules_heavy` при числе правил
+   * больше `warn_count` или их L1 больше `warn_tokens`; дайджест выдаёт до `deliver_max` правил
+   * (`max(20, warn_count)`). Старый сервер поля не шлёт. */
+  rules?: RulesSettings;
   /** Исполнитель внутренних работ (M7.3 §6.1 п. 2; страница «Внутренние работы», `worksApi.ts`). */
   works?: WorksSettings;
 }
@@ -1875,6 +1890,34 @@ export const setUserHooks = (userId: string | null, hooks: Partial<HookFlags>) =
 /** Настройки идей: меняются только переданные поля (`proactive`, `mode`). */
 export const setUserIdeas = (userId: string | null, ideas: { proactive?: boolean; mode?: IdeasMode }) =>
   call<UserSettings>('PATCH', settingsPath(userId), { ideas });
+
+export interface RulesSettings {
+  warn_count: number;
+  warn_tokens: number;
+  deliver_max: number;
+}
+
+/** Допустимые пороги Rules (как на сервере): число правил и сумма L1, токенов. */
+export const RULES_WARN_RANGE = { count: [1, 100], tokens: [100, 50000] } as const;
+
+const rulesChanged = new Set<() => void>();
+
+/** Подписка на смену порогов Rules (плашка «Правил много» в дереве). Возвращает отписку. */
+export function onRulesSettingsChanged(cb: () => void): () => void {
+  rulesChanged.add(cb);
+  return () => rulesChanged.delete(cb);
+}
+
+/** Пороги Rules: меняются только переданные поля; успех — подписчикам
+ * [`onRulesSettingsChanged`]. */
+export async function setUserRules(
+  userId: string | null,
+  rules: { warn_count?: number; warn_tokens?: number },
+): Promise<UserSettings> {
+  const r = await call<UserSettings>('PATCH', settingsPath(userId), { rules });
+  for (const cb of rulesChanged) cb();
+  return r;
+}
 
 // ---- кэш выжимок (§9.4, §15.4) ----
 
@@ -2032,21 +2075,32 @@ export const unattributed = (days: number, user?: string) =>
   call<{ items: UnattributedRow[] }>('GET', `sessions/unattributed?days=${days}`, undefined, user);
 
 /** Rules пользователя (`GET /index/status?only=rules`, M6 §8): `warning` — `rules_heavy` при
- * больше 10 правил или L1 в сумме больше 1500 токенов. */
+ * числе правил больше `warn_count` или L1 в сумме больше `warn_tokens` (пороги пользователя,
+ * признак `rules_thresholds`; старый сервер полей не шлёт — пороги 10 и 1500). */
 export interface RulesStatus {
   solution: string | null;
   count: number;
   l1_tokens: number;
+  warn_count?: number;
+  warn_tokens?: number;
   warning: 'rules_heavy' | null;
 }
+
+/** Пороги Rules по умолчанию (M6 §8): настройка без сохранённого значения. */
+export const RULES_WARN_DEFAULT = { count: 10, tokens: 1500 } as const;
 
 export const rulesStatus = (user?: string) =>
   call<{ rules: RulesStatus | null }>('GET', 'index/status?only=rules', undefined, user);
 
-/** Текст плашки `rules_heavy`. */
+/** Текст плашки `rules_heavy` (ссылка «Настройки» на пороги — рядом, в разметке). */
 export const rulesHeavyText = (r: RulesStatus): string =>
   `Правил много: ${r.count}, L1 в сумме ≈ ${r.l1_tokens} токенов — дайджест каждой сессии ` +
-  'выдаёт их сверх бюджета. Порог — 10 правил или 1500 токенов: объедините или сократите правила.';
+  `выдаёт их сверх бюджета. Порог — ${r.warn_count ?? RULES_WARN_DEFAULT.count} правил или ` +
+  `${r.warn_tokens ?? RULES_WARN_DEFAULT.tokens} токенов: объедините или сократите правила ` +
+  'либо поднимите порог.';
+
+/** Адрес порогов Rules на странице «Подключение агента». */
+export const RULES_SETTINGS_HREF = '#/agent-setup#rules';
 
 // ---- оценки и показы записей (§10.5) ----
 

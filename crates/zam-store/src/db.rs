@@ -84,13 +84,14 @@ struct PooledConn {
 }
 
 fn open_reader(path: &Path) -> Result<Connection, StoreError> {
-    let r = Connection::open_with_flags(
+    #[cfg_attr(not(feature = "test-hooks"), allow(unused_mut))]
+    let mut r = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     set_common_pragmas(&r)?;
     #[cfg(feature = "test-hooks")]
-    crate::test_hooks::trace_statements(&r, path);
+    crate::test_hooks::trace_statements(&mut r, path);
     Ok(r)
 }
 
@@ -184,6 +185,19 @@ impl Drop for Inner {
             join_unless_current(h);
         }
     }
+}
+
+/// Долговечность подтверждённых записей процесса ([`set_durable_commits`]).
+static DURABLE_COMMITS: AtomicBool = AtomicBool::new(false);
+
+/// Режим `synchronous` писателей баз, открытых после вызова (`server.durable_commits`
+/// конфигурации; до первого открытия баз): `true` — `FULL`, каждая фиксация WAL ждёт `fsync`, и
+/// подтверждённая запись переживает обесточивание; `false` (умолчание) — `NORMAL`: WAL
+/// синхронизируется на контрольных точках (фоновая — раз в `checkpoint_interval`, 1 с), после
+/// сбоя питания могут пропасть фиксации последнего интервала, целостность базы сохраняется
+/// (аудит A04).
+pub fn set_durable_commits(on: bool) {
+    DURABLE_COMMITS.store(on, Ordering::Relaxed);
 }
 
 /// Параметры открытия [`Db`]. Умолчания — для работы; тесты меняют пороги.
@@ -411,7 +425,7 @@ impl Db {
         let mut conn = Connection::open(path)?;
         set_common_pragmas(&conn)?;
         #[cfg(feature = "test-hooks")]
-        crate::test_hooks::trace_statements(&conn, path);
+        crate::test_hooks::trace_statements(&mut conn, path);
         conn.busy_timeout(WRITER_BUSY_TIMEOUT)?;
         let mode: String = conn.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
         if !mode.eq_ignore_ascii_case("wal") {
@@ -419,7 +433,12 @@ impl Db {
                 "не удалось включить journal_mode=WAL (получено: {mode})"
             )));
         }
-        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        let sync = if DURABLE_COMMITS.load(Ordering::Relaxed) {
+            "FULL"
+        } else {
+            "NORMAL"
+        };
+        conn.pragma_update(None, "synchronous", sync)?;
         let before: u32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         // суммы миграций (M7.4 §7.1 п. 3) — до досборки 0025 и миграций: база с изменённой
         // выпущенной миграцией не меняется вовсе

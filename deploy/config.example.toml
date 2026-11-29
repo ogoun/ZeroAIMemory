@@ -17,6 +17,10 @@ trusted_proxies = []
 # Каталог клиентов zam для GET /downloads/zam/{windows-x64|linux-x64}: zam[.exe] своей ОС и
 # downloads/<платформа>/zam[.exe] другой; по умолчанию — каталог исполняемого файла zam-server.
 # downloads_dir = "/opt/zam-server"
+# Долговечность записей SQLite: true — synchronous=FULL, подтверждённая запись переживает
+# внезапное обесточивание (fsync на каждую фиксацию, на HDD медленнее); false — NORMAL: после
+# сбоя питания могут пропасть фиксации последней секунды (до контрольной точки), база цела.
+durable_commits = false
 
 [admin]
 # Логин администратора WebUI.

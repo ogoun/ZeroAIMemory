@@ -18,7 +18,10 @@
   // Kimi Code (M8, признак `agent_kimi`): блок — в AGENTS.md (шаблон Codex), MCP — в
   // `.kimi-code/mcp.json`, хуки — в пользовательский `~/.kimi-code/config.toml`: они общие для всех
   // проектов пользователя — об этом предупреждение рядом с выбором агента и у фрагмента хуков.
-  import { onMount } from 'svelte';
+  // Пороги Rules (признак `rules_thresholds`, после аудита 0.0.21-m8): блок «Правила (Rules)»
+  // (`#/agent-setup#rules` — сюда ведёт ссылка «Настройки» плашки «Правил много»): число правил и
+  // сумма их L1, при которых дерево предупреждает; дайджест выдаёт до `max(20, порог числа)`.
+  import { onMount, tick } from 'svelte';
   import Prompt, { type Ask } from '../components/Prompt.svelte';
   import TokenNameField from '../components/TokenNameField.svelte';
   import TokenShown from '../components/TokenShown.svelte';
@@ -38,6 +41,10 @@
     serverFeatures,
     setUserHooks,
     setUserIdeas,
+    setUserRules,
+    RULES_WARN_DEFAULT,
+    RULES_WARN_RANGE,
+    type RulesSettings,
     type Access,
     type AgentKind,
     type AgentSetup,
@@ -140,6 +147,18 @@
   /** `ideas.mode` пользователя: `review` — разбирать сам, `propose` — предлагать мне. */
   let ideasMode = $state<IdeasMode>('review');
   let flagsError = $state('');
+  /** Пороги Rules пользователя (`null` — не прочитаны или сервер без `rules_thresholds`). */
+  let rulesCfg = $state<RulesSettings | null>(null);
+  let warnCount = $state<number>(RULES_WARN_DEFAULT.count);
+  let warnTokens = $state<number>(RULES_WARN_DEFAULT.tokens);
+  let rulesError = $state('');
+  let rulesNotice = $state('');
+  let rulesBusy = $state(false);
+  let rulesDirty = $derived(
+    rulesCfg !== null && (warnCount !== rulesCfg.warn_count || warnTokens !== rulesCfg.warn_tokens),
+  );
+  /** Переход по ссылке «Настройки» плашки (`#…#rules`) — блок прокручивается один раз. */
+  let rulesScrolled = false;
   let copied = $state('');
   let copyHint = $state('');
 
@@ -228,8 +247,50 @@
       flags = s.hooks;
       ideasOn = s.ideas?.proactive ?? true;
       ideasMode = s.ideas?.mode === 'propose' ? 'propose' : 'review';
+      showRules(s.rules ?? null);
     } catch (e) {
       flagsError = fail(e);
+    }
+    if (!rulesScrolled && location.hash.endsWith('#rules')) {
+      rulesScrolled = true;
+      await tick();
+      const el = document.getElementById('setup-rules');
+      el?.scrollIntoView({ block: 'start' });
+      el?.querySelector<HTMLInputElement>('input')?.focus({ preventScroll: true });
+    }
+  }
+
+  function showRules(r: RulesSettings | null) {
+    rulesCfg = r;
+    if (r) {
+      warnCount = r.warn_count;
+      warnTokens = r.warn_tokens;
+    }
+  }
+
+  async function saveRules(e: SubmitEvent) {
+    e.preventDefault();
+    await patchRules({ warn_count: warnCount, warn_tokens: warnTokens }, 'Пороги сохранены');
+  }
+
+  async function resetRules() {
+    await patchRules(
+      { warn_count: RULES_WARN_DEFAULT.count, warn_tokens: RULES_WARN_DEFAULT.tokens },
+      'Пороги — по умолчанию',
+    );
+  }
+
+  async function patchRules(r: { warn_count: number; warn_tokens: number }, done: string) {
+    rulesError = '';
+    rulesNotice = '';
+    rulesBusy = true;
+    try {
+      showRules((await setUserRules(admin ? userId : null, r)).rules ?? null);
+      rulesNotice = done;
+    } catch (e) {
+      rulesError = fail(e);
+    } finally {
+      rulesBusy = false;
     }
   }
 
@@ -669,6 +730,58 @@
   </section>
 </section>
 
+<!-- пороги Rules (признак `rules_thresholds`): сюда ведёт «Настройки» плашки «Правил много» -->
+{#if rulesCfg}
+  <section class="panel" style="margin-top: 16px;" id="setup-rules" aria-labelledby="setup-rules-h">
+    <h2 id="setup-rules-h">Правила (Rules){admin && !self ? ` — ${userName}` : ''}</h2>
+    <p class="muted small">
+      Правила приходят агенту в начале каждой сессии сверх бюджета дайджеста. Пороги задают, когда дерево
+      предупреждает «Правил много». Если модель агента спокойно принимает больший объём (например, локальная
+      модель с большим контекстом — 4000 токенов и больше), поднимите их. Дайджест выдаёт до
+      {rulesCfg.deliver_max} правил (не меньше 20 и не меньше порога числа), текст каждого — до 200 токенов.
+    </p>
+    {#if rulesError}<p class="error" role="alert">{rulesError}</p>{/if}
+    <form class="rules-form" onsubmit={saveRules}>
+      <label>
+        Предупреждать, если правил больше
+        <input
+          type="number"
+          min={RULES_WARN_RANGE.count[0]}
+          max={RULES_WARN_RANGE.count[1]}
+          step="1"
+          required
+          bind:value={warnCount}
+        />
+        <code class="muted small">rules.warn_count</code>
+      </label>
+      <label>
+        или их текст в сумме больше, токенов
+        <input
+          type="number"
+          min={RULES_WARN_RANGE.tokens[0]}
+          max={RULES_WARN_RANGE.tokens[1]}
+          step="1"
+          required
+          bind:value={warnTokens}
+        />
+        <code class="muted small">rules.warn_tokens</code>
+      </label>
+      <div class="rules-actions">
+        <button type="submit" disabled={rulesBusy || !rulesDirty}>Сохранить</button>
+        <button
+          type="button"
+          disabled={rulesBusy ||
+            (rulesCfg.warn_count === RULES_WARN_DEFAULT.count && rulesCfg.warn_tokens === RULES_WARN_DEFAULT.tokens)}
+          onclick={resetRules}
+        >
+          По умолчанию ({RULES_WARN_DEFAULT.count} и {RULES_WARN_DEFAULT.tokens})
+        </button>
+        <span class="small notice" role="status">{rulesNotice}</span>
+      </div>
+    </form>
+  </section>
+{/if}
+
 <!-- M7.3 (§6.9 п. 1): ссылка на исполнителя внутренних работ -->
 <section class="panel" style="margin-top: 16px;" aria-labelledby="setup-works-h">
   <h2 id="setup-works-h">Внутренние работы</h2>
@@ -792,6 +905,20 @@
   .flags {
     display: grid;
     gap: 6px;
+  }
+  .rules-form {
+    display: grid;
+    gap: 8px;
+    margin-top: 8px;
+  }
+  .rules-form input[type='number'] {
+    width: 8em;
+  }
+  .rules-actions {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+    flex-wrap: wrap;
   }
   .small {
     font-size: 12px;

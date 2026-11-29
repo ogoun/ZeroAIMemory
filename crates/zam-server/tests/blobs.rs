@@ -98,10 +98,7 @@ async fn upload_png_and_mp4_then_download_with_range() {
     assert_eq!(r.header("content-type"), "image/png");
     assert_eq!(r.header("content-disposition"), "inline");
     assert_eq!(r.header("x-content-type-options"), "nosniff");
-    assert_eq!(
-        r.header("cache-control"),
-        "private, max-age=31536000, immutable"
-    );
+    assert_eq!(r.header("cache-control"), "private, no-cache");
     let etag = r.header("etag").to_string();
     assert_eq!(etag, format!("\"{sha}\""));
 

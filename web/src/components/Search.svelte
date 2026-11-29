@@ -48,12 +48,23 @@
   let pending = false;
   /** Последний запущенный поиск. */
   let inflight: Promise<void> = Promise.resolve();
-  /** Пространства пользователя (id): читаются при первом поиске для этого пользователя. */
+  /** Пространства пользователя (id): читаются при первом поиске после открытия окна — новый
+   * доступ или проект попадает в область со следующего открытия (аудит A31). */
   let spaces: { user: string; ids: string[] } | null = null;
+  /** Отмена запроса прежнего поиска: сервер не считает устаревшую выдачу (аудит A31). */
+  let ctl: AbortController | null = null;
 
-  // Новое открытие — свежая выдача по прежнему запросу.
+  // Новое открытие — свежая выдача по прежнему запросу и свежий список пространств;
+  // закрытие — отмена запроса в пути.
   $effect(() => {
-    if (open) untrack(() => schedule(0));
+    if (open) {
+      untrack(() => {
+        spaces = null;
+        schedule(0);
+      });
+    } else {
+      untrack(() => ctl?.abort());
+    }
   });
 
   function oninput() {
@@ -85,6 +96,8 @@
   async function run() {
     const my = ++seq;
     const qtext = query.trim();
+    ctl?.abort();
+    ctl = null;
     error = '';
     if (!qtext) {
       items = [];
@@ -95,13 +108,15 @@
       return;
     }
     busy = true;
+    const c = (ctl = new AbortController());
     try {
       let ids = spaces?.user === user ? spaces.ids : null;
       if (!ids) {
         ids = (await listSpaces(user)).spaces.map((x) => x.id);
         spaces = { user, ids };
       }
-      const r = await search(user, qtext, ids);
+      if (my !== seq) return;
+      const r = await search(user, qtext, ids, c.signal);
       if (my !== seq) return;
       items = r.items;
       degraded = r.degraded ? reasonText(r.degraded_reason, r.degraded_text) : null;
@@ -114,6 +129,10 @@
         open = false;
         return onexpired();
       }
+      // прежняя выдача к новому запросу не относится: Enter не откроет чужую карточку (аудит A30)
+      items = [];
+      searched = false;
+      if (c.signal.aborted) return;
       error = e instanceof Error ? e.message : 'Ошибка';
     } finally {
       if (my === seq) busy = false;
