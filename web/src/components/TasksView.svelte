@@ -989,7 +989,8 @@
           из идеи {entryRef('idea', t.idea.id)} «{t.idea.title}»{#if (t.ideas?.length ?? 1) > 1}&nbsp;и ещё {(t.ideas?.length ?? 1) - 1}{/if}
         </a>
       {/if}
-      {#if str(t.data, 'next_step')}<div class="small">Дальше: {str(t.data, 'next_step')}</div>{/if}
+      <!-- «Дальше» на доске — до 4 строк с многоточием; полностью — в подсказке и карточке задачи -->
+      {#if str(t.data, 'next_step')}<div class="small next" title={str(t.data, 'next_step')}>Дальше: {str(t.data, 'next_step')}</div>{/if}
       {#if t.status === 'blocked' && str(t.data, 'blocked_by')}
         <div class="small blocked">Блокер: {str(t.data, 'blocked_by')}</div>
       {/if}
@@ -1393,8 +1394,12 @@
     margin: 0 0 6px;
     overflow-wrap: anywhere;
   }
+  /* колонка — по ширине карточки (`minmax(0, 1fr)`): неявная колонка сетки бралась по самому
+     длинному неразрывному слову («Дальше:» с путём, ссылки) и выводила текст и ряд «Подзадачи ▸»
+     за край карточки (снимок владельца 2026-11-28, M7.7) */
   .task {
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
     gap: 2px;
     margin-bottom: 6px;
     padding: 6px 8px;
@@ -1403,6 +1408,13 @@
   }
   .task.selected {
     background: var(--selected);
+  }
+  .task .next {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 4;
+    line-clamp: 4;
+    overflow: hidden;
   }
   .more {
     margin-top: 2px;
