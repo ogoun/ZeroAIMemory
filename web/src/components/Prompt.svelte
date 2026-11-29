@@ -12,6 +12,9 @@
     secret?: boolean;
     confirm: string;
     danger?: boolean;
+    /** Подтверждение рискованного, но не разрушительного (`cautious` каркаса): фокус — на «Отмена»,
+     * основная кнопка — обычная (смена режима участника решения, M7.7). */
+    cautious?: boolean;
     /** Действие; исключение показывается в окне, окно остаётся открытым. */
     run: (value: string) => Promise<void> | void;
     /** После удавшегося `run`: куда перевести фокус при закрытии окна (кнопка, открывшая окно,
@@ -25,7 +28,7 @@
   // обёртка над окном формы `FormDialog` (M7.3, §6.14 п. 1): интерфейс `Ask` прежний, каркас общий —
   // шапка, порядок кнопок, телефон (окно с полем — во весь экран, подтверждение — нет), вопрос о
   // несохранённом (набранное в поле против начального значения), фокус: поле с выделенным текстом;
-  // у подтверждения `danger` — «Отмена».
+  // у подтверждения `danger` и `cautious` — «Отмена».
   import FormDialog from './FormDialog.svelte';
 
   let { ask = $bindable() }: { ask: Ask | null } = $props();
@@ -66,6 +69,7 @@
   description={ask?.message}
   submit={ask?.confirm ?? ''}
   danger={ask?.danger}
+  cautious={ask?.cautious}
   confirm={!ask?.label}
   dirty={() => !!ask?.label && value !== (ask.value ?? '')}
   refocus={() => {

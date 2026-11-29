@@ -14,7 +14,8 @@
 // Vault («Новая запись», «Изменить», «Удалить» страницы Vault; то же окно поверх окна подключения
 // модели — сценарии `works.spec.ts`: строки перечня рассчитаны на одно окно над страницей); M7.6
 // задачи 6 — форма «Настройки сервера» на странице «Администрирование → Внутренние работы» и окно
-// «Предел токенов» (своя страница и таблица администратора).
+// «Предел токенов» (своя страница и таблица администратора); M7.7 задачи 6б — окно смены режима
+// участника решения (строка — рядом с прочими окнами доступа).
 // Задачи дописывают
 // свои строки — перед последним элементом массива (не в хвост: параллельные задачи иначе правят
 // одну строку). Данные строк — `E2E_FORMS_*` (наполнение — `seedForms` в `forms.spec.ts`) и `E2E_*`
@@ -924,6 +925,29 @@ export const FORM_CASES: FormCase[] = [
     fill: (p) => type(p, 'Отклонить запрос?', 'Причина', 'решение закрытое'),
     route: { method: 'POST', url: /\/api\/v1\/solutions\/[^/?]+\/access\/[^/?]+\/reject$/ },
     after: 'notice',
+  },
+  {
+    // M7.7 задача 6б (решения 205–206): смена режима одобренного участника — подтверждение
+    // `cautious` (обратимо, но права другого человека: фокус — на «Отмена»); участник форм одобрен
+    // «только чтение» — кнопка «Разрешить запись»
+    id: 'access-mode',
+    name: 'Сменить режим участника',
+    dialog: 'Разрешить запись?',
+    page: () => '#/admin/solutions',
+    open: async (p) => {
+      await accessOf(p, 'E2E_FORMS_USER');
+      await p.locator(`tr[data-member="${process.env.E2E_FORMS_USER}"]`).getByRole('button', { name: 'Разрешить запись' }).click();
+    },
+    route: { method: 'POST', url: /\/api\/v1\/solutions\/[^/?]+\/access\/[^/?]+\/approve$/ },
+    after: 'notice',
+    confirm: true,
+    danger: true,
+    added: true,
+    kept: async (p) => {
+      const r = await sessionGet<{ members: { user_name: string; state: string; access: string }[] }>(p, `solutions/${process.env.E2E_FORMS_ACCESS_SOL}/access`);
+      const m = r.members.find((x) => x.user_name === process.env.E2E_FORMS_USER);
+      expect([m?.state, m?.access]).toEqual(['approved', 'ro']);
+    },
   },
   {
     id: 'template-reset',
