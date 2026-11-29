@@ -176,6 +176,7 @@ pub(super) async fn expand_graph(
                 seen_kept: false,
                 in_cache: false,
                 stale_refs: Vec::new(),
+                term_first: false,
             }
         })
         .collect())

@@ -83,6 +83,7 @@ pub const FEATURES: &[&str] = &[
     "link_space_path",
     "admin_works_settings",
     "works_result_reasons",
+    "search_terms_first",
 ];
 
 /// Версии компонентов, которые узнаются один раз при старте (`AppState::components`).

@@ -23,6 +23,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 
+use super::glossary::Term;
 use super::insights::validate_insights;
 pub use super::insights::{Insight, load_insights};
 use serde::{Deserialize, Serialize};
@@ -157,6 +158,9 @@ pub const EVAL_SOLUTION: &str = "5e7a1e00-2026-4e3a-9a11-000000000e01";
 
 /// Префикс ссылки на insight в `expect`, `forbid`, `weaker`: `insight:<key>`.
 pub const INSIGHT_REF: &str = "insight:";
+/// Префикс ссылки на термин словаря в `expect` и `also`: `term:<key>` (M7.7 §13.7; термины — у
+/// сетки с `terms`, [`Corpus::terms`]).
+pub const TERM_REF: &str = "term:";
 
 /// Корпус: заметки по пути (порядок путей стабилен — загрузка детерминирована) и insight
 /// набора M3 в порядке файла (замещаемая запись определена раньше замещающей).
@@ -168,6 +172,10 @@ pub struct Corpus {
     /// [`AREAS_FILE`] корпуса; загрузчик шлёт её заголовком `X-Zam-Area` при `POST /nodes`.
     /// Область insight — его поле `area`.
     pub areas: BTreeMap<String, String>,
+    /// Термины словаря решения набора (M7.7 §13.7): загрузчик создаёт их после insight
+    /// (`kind: term`), выдача — `term:<key>`. Корпус каталога их не несёт — их добавляет сетка
+    /// с `terms` ([`Corpus::with_terms`]); без терминов отпечаток прежний.
+    pub terms: Vec<Term>,
 }
 
 /// Файл областей заметок в корне каталога корпуса (M6 §11).
@@ -810,8 +818,23 @@ impl Corpus {
                         .flat_map(|(p, a)| [b"area\0", p.as_bytes(), b"\0", a.as_bytes(), b"\0"])
                         .flatten()
                         .copied(),
-                ),
+                )
+                // термины сетки (M7.7): без них отпечаток прежний
+                .chain(self.terms.iter().flat_map(|t| {
+                    let mut v = b"term\0".to_vec();
+                    v.extend(serde_json::to_vec(t).expect("термин сериализуется"));
+                    v.push(0);
+                    v
+                })),
         )
+    }
+
+    /// Корпус с терминами словаря `terms` (сетка с `terms`, M7.7 §13.7).
+    pub fn with_terms(&self, terms: Vec<Term>) -> Corpus {
+        Corpus {
+            terms,
+            ..self.clone()
+        }
     }
 }
 
@@ -946,17 +969,20 @@ pub fn squash_ws(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Цель запроса: заметка корпуса или insight.
+/// Цель запроса: заметка корпуса, insight или термин словаря.
 enum Target<'a> {
     Note(&'a Note),
     Insight(&'a Insight),
+    Term(&'a Term),
 }
 
 impl Target<'_> {
-    fn lang(&self) -> Lang {
+    /// Язык цели; у термина языка нет (имя и псевдонимы — на любом).
+    fn lang(&self) -> Option<Lang> {
         match self {
-            Target::Note(n) => n.lang,
-            Target::Insight(i) => i.lang,
+            Target::Note(n) => Some(n.lang),
+            Target::Insight(i) => Some(i.lang),
+            Target::Term(_) => None,
         }
     }
 
@@ -964,22 +990,49 @@ impl Target<'_> {
         match self {
             Target::Note(n) => n.path.clone(),
             Target::Insight(i) => format!("{INSIGHT_REF}{}", i.key),
+            Target::Term(t) => format!("{TERM_REF}{}", t.key),
         }
     }
 
-    /// Область цели: заметки — по [`AREAS_FILE`], insight — поле `area`.
+    /// Область цели: заметки — по [`AREAS_FILE`], insight — поле `area`; у термина области нет.
     fn area<'c>(&'c self, corpus: &'c Corpus) -> Option<&'c str> {
         match self {
             Target::Note(n) => corpus.areas.get(&n.path).map(String::as_str),
             Target::Insight(i) => i.area.as_deref(),
+            Target::Term(_) => None,
         }
     }
 }
 
 fn resolve<'a>(corpus: &'a Corpus, r: &str) -> Option<Target<'a>> {
+    if let Some(k) = r.strip_prefix(TERM_REF) {
+        return corpus.terms.iter().find(|t| t.key == k).map(Target::Term);
+    }
     match r.strip_prefix(INSIGHT_REF) {
         Some(k) => corpus.insight(k).map(Target::Insight),
         None => corpus.get(r).map(Target::Note),
+    }
+}
+
+/// Термины корпуса (M7.7 §13.7): ключ `[a-z0-9-]` и уникален, имя и определение не пусты,
+/// имена и псевдонимы не повторяются между терминами (сервер не создал бы такой словарь).
+fn validate_terms(terms: &[Term], errs: &mut Vec<String>) {
+    let mut keys: BTreeSet<&str> = BTreeSet::new();
+    let mut names: BTreeMap<String, &str> = BTreeMap::new();
+    for t in terms {
+        if !valid_key(&t.key) || !keys.insert(&t.key) {
+            errs.push(format!("термин {}: ключ — [a-z0-9-], уникальный", t.key));
+        }
+        if t.title.trim().is_empty() || t.definition.trim().is_empty() {
+            errs.push(format!("термин {}: пустое имя или определение", t.key));
+        }
+        for n in std::iter::once(&t.title).chain(&t.aliases) {
+            if let Some(other) = names.insert(n.to_lowercase(), &t.key)
+                && other != t.key
+            {
+                errs.push(format!("термин {}: имя «{n}» уже у термина {other}", t.key));
+            }
+        }
     }
 }
 
@@ -1027,6 +1080,7 @@ pub fn validate(corpus: &Corpus, queries: &[Query], full: bool) -> Result<Summar
         }
     }
     validate_insights(corpus, &mut errs);
+    validate_terms(&corpus.terms, &mut errs);
     let mut areas: BTreeMap<String, usize> = BTreeMap::new();
     for (p, a) in &corpus.areas {
         if !corpus.notes.contains_key(p) {
@@ -1145,7 +1199,7 @@ pub fn validate(corpus: &Corpus, queries: &[Query], full: bool) -> Result<Summar
             .iter()
             .filter_map(|t| match t {
                 Target::Note(n) => Some(*n),
-                Target::Insight(_) => None,
+                Target::Insight(_) | Target::Term(_) => None,
             })
             .collect();
         *s.by_kind.entry(q.kind.as_str().to_string()).or_default() += 1;
@@ -1191,7 +1245,7 @@ pub fn validate(corpus: &Corpus, queries: &[Query], full: bool) -> Result<Summar
         }
         match q.kind {
             Kind::CrossLang => {
-                if let Some(t) = targets.iter().find(|t| t.lang() == q.lang) {
+                if let Some(t) = targets.iter().find(|t| t.lang() == Some(q.lang)) {
                     bad(format!(
                         "cross-lang, но заметка {} на языке запроса",
                         t.name()
@@ -1214,6 +1268,10 @@ pub fn validate(corpus: &Corpus, queries: &[Query], full: bool) -> Result<Summar
                     let low = match t {
                         Target::Note(n) => n.text.to_lowercase(),
                         Target::Insight(i) => format!("{} {}", i.title, i.body).to_lowercase(),
+                        Target::Term(t) => {
+                            format!("{} {} {}", t.title, t.aliases.join(" "), t.definition)
+                                .to_lowercase()
+                        }
                     };
                     if !toks.iter().any(|x| low.contains(&x.to_lowercase())) {
                         bad(format!(
@@ -1363,11 +1421,14 @@ pub fn validate(corpus: &Corpus, queries: &[Query], full: bool) -> Result<Summar
         // broad может собирать тему на обоих языках
         // фрагмент (набор областей M6 §11): цели на двух языках — вид по формулировке, если хотя
         // бы одна цель на языке запроса (cross-lang такому запросу не подходит, иначе — ни один)
-        let mixed_ok = !full && q.area_kind.is_some() && targets.iter().any(|t| t.lang() == q.lang);
+        let mixed_ok =
+            !full && q.area_kind.is_some() && targets.iter().any(|t| t.lang() == Some(q.lang));
         if !matches!(q.kind, Kind::CrossLang | Kind::Broad)
             && (full || q.kind != Kind::Certainty)
             && !mixed_ok
-            && let Some(t) = targets.iter().find(|t| t.lang() != q.lang)
+            && let Some(t) = targets
+                .iter()
+                .find(|t| t.lang().is_some_and(|l| l != q.lang))
         {
             bad(format!(
                 "язык запроса не совпадает с {} — это cross-lang",

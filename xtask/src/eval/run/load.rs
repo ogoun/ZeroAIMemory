@@ -7,8 +7,9 @@ use std::fs;
 use anyhow::{Context, Result, bail};
 use serde_json::json;
 
-use super::{ENTRIES_FILE, Session};
+use super::{ENTRIES_FILE, Session, TERMS_FILE};
 use crate::eval::corpus::{EVAL_SOLUTION, Insight};
+use crate::eval::glossary::Term;
 use crate::smoke::api;
 
 impl Session {
@@ -115,6 +116,39 @@ impl Session {
         fs::write(
             dir.join(ENTRIES_FILE),
             serde_json::to_string(&self.entry_keys)?,
+        )?;
+        Ok(())
+    }
+
+    /// Создаёт термины корпуса в пространстве решения набора (`kind: term`, M7.7 §13.7) и
+    /// запоминает id → ключ ([`super::hits_of`] отдаёт их как `term:<key>`).
+    pub(crate) fn load_terms(&mut self, terms: &[Term]) -> Result<()> {
+        if terms.is_empty() {
+            return Ok(());
+        }
+        for t in terms {
+            let body = json!({
+                "kind": "term",
+                "title": t.title,
+                "body": "",
+                "data": {"definition": t.definition, "aliases": t.aliases},
+            });
+            let (st, v) = self.api(
+                &format!("/api/v1/spaces/{EVAL_SOLUTION}/entries"),
+                Some(&body),
+            )?;
+            if st != 201 {
+                bail!("термин {}: HTTP {st}: {v}", t.key);
+            }
+            let id = v["id"]
+                .as_str()
+                .with_context(|| format!("термин {}: нет id в ответе {v}", t.key))?;
+            self.term_keys.insert(id.to_string(), t.key.clone());
+        }
+        let dir = self.data.parent().context("каталог прогона")?;
+        fs::write(
+            dir.join(TERMS_FILE),
+            serde_json::to_string(&self.term_keys)?,
         )?;
         Ok(())
     }
