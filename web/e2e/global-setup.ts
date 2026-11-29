@@ -10,6 +10,7 @@ import { seed, seedCliReport, seedCodeKnowledge, seedCodeMap, seedIdeas, seedJou
 import { seedDocs } from './seed-docs';
 import { startMockModel } from './mock-model';
 import { seedInternal } from './seed-internal';
+import { seedLayout } from './seed-layout';
 import { ADMIN_STATE } from './session';
 
 const repo = fileURLToPath(new URL('../../', import.meta.url));
@@ -142,6 +143,8 @@ export default async function globalSetup(): Promise<() => Promise<void>> {
     const ideas = await seedIdeas(base, token, admin);
     // страницы M7.3: записи Vault подключения модели, кандидат в Rules для окон форм
     const internal = await seedInternal(base, token, mock.url);
+    // аудит вёрстки (M7.7, задача 1б): решение и пользователь с длинными неразрывными строками
+    await seedLayout(base, token, admin);
     await rc.storageState({ path: ADMIN_STATE });
     await rc.dispose();
     process.env.E2E_BASE_URL = base;

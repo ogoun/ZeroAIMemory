@@ -8,7 +8,14 @@
 //     контейнеров с собственной прокруткой или обрезкой (`overflow-x` не `visible`: `.table-wrap`,
 //     `pre`, редактор, превью с многоточием); у карточки, окна и `main` со своей прокруткой — ещё и
 //     без горизонтальной прокрутки внутри;
-// (в) в раскладке `split` (`JournalSplit`) колонки списка и карточки не пересекаются.
+// (в) в раскладке `split` (`JournalSplit`) колонки списка и карточки не пересекаются;
+// (г) M7.7 задача 1б (решение 222): граница элемента — ближайшая «рамка», а не только панель:
+//     `FRAME` — карточка доски и строка списка (`article`, `li`, `[data-entry]`), карточка журнала
+//     (`.card`), колонка доски (`.col`), чип (`.chip`, `.badge`), кнопка, панель и окно; текст и
+//     элементы не выходят за свою рамку, рамки — за свою. Данные e2e с длинными неразрывными
+//     строками (путь 60+ символов, ULID-ссылки, длинный URL — `seed-layout.ts`: решение «Вёрстка
+//     E2E» с задачами, insight, changelog, идеей, вопросом; пользователь с длинным именем; уборка
+//     с длинными заголовками ниже) — на страницах обхода во всех ширинах.
 // Нарушение — строкой «имя · ширина: селектор — на N px»; снимки каждой страницы во всех ширинах —
 // `.tmp/e2e/screens/layout/<имя>-<ширина>.png`, нарушения — там же в `issues.tsv` (для ревью глазами).
 // Тест на ширину — один обход всех адресов (сессия администратора, затем пользователя, затем вход).
@@ -18,6 +25,7 @@ import { fileURLToPath } from 'node:url';
 import { PAGES, env, pageCtx, userSession, type MobilePage, type PageCtx, type StorageState } from './mobile-pages';
 import { IDEAS_GUID, SOLUTION_GUID } from './seed';
 import { tidyRetractCard } from './seed-internal';
+import { LAYOUT_GUID, LONG_PATH, LONG_REF_K, LONG_URL } from './seed-layout';
 import { ADMIN_STATE } from './session';
 import { touch } from './viewports';
 
@@ -49,6 +57,8 @@ const LONG_TITLES = [
   'Hosts команд: getopt OpenSSH не переставляет опции, git `<транспорт>::<адрес>` разбирается отдельно',
   'ZAM /recall: Rules идут сверх budget_tokens у session_start и recovery (резерв ~1310 токенов) — к пределу хука 7500 байт',
   'Чекпоинты R1-C1 копировали .env и другие секретные файлы, не исключённые .gitignore — исправлено в D103 в R1-C2',
+  // неразрывные слова (задача 1б): путь, ULID-ссылка, URL
+  `Исследование ${LONG_PATH} (${LONG_REF_K}), источник ${LONG_URL}`,
 ];
 const longId = (i: number) => `o:01KQ00000000000000000E2EL${i}`;
 
@@ -117,11 +127,42 @@ async function cardPages(): Promise<LayoutPage[]> {
   for (const j of KNOWLEDGE_CARDS) await add('knowledge', 'knowledge', j);
   // решение «Идеи E2E» (`seedIdeas`): идеи и вопросы по ним
   for (const j of ['ideas', 'questions']) await add('идеи', IDEAS_GUID, j);
+  // решение «Вёрстка E2E» (`seed-layout.ts`): длинные неразрывные строки
+  for (const j of LAYOUT_JOURNALS) await add('вёрстка', LAYOUT_GUID, j);
   return out;
 }
 
-/** Адреса сверх общего обхода: «Предложения» (обе вкладки, карточка уборки), сессия, карта кода. */
+/** Доска на узкой области — вкладки статусов (по умолчанию «В работе»): общая задача — в «Открыт». */
+async function openTab(p: Page): Promise<void> {
+  const tab = p.getByRole('tab', { name: /^Открыт/ });
+  if (await tab.isVisible()) await tab.click();
+}
+
+/** Журналы решения «Вёрстка E2E» с записями (`seed-layout.ts`). */
+const LAYOUT_JOURNALS = ['tasks', 'insights', 'changelog', 'ideas', 'questions'];
+
+/** Адреса сверх общего обхода: «Предложения» (обе вкладки, карточка уборки), сессия, карта кода,
+ * журналы «Вёрстки E2E» (доска — и с раскрытыми подзадачами общей задачи). */
 const EXTRA: LayoutPage[] = [
+  ...LAYOUT_JOURNALS.map((j) => ({ name: `вёрстка-${j}`, path: (c: PageCtx) => `#/u/${c.user}/s/${LAYOUT_GUID}/j/${j}` })),
+  {
+    name: 'вёрстка-подзадачи',
+    path: (c) => `#/u/${c.user}/s/${LAYOUT_GUID}/j/tasks`,
+    open: async (p) => {
+      await openTab(p);
+      await p.getByRole('button', { name: /^Подзадачи: M8/ }).first().click();
+      await expect(p.locator('.subtasks li').first()).toBeVisible();
+    },
+  },
+  {
+    name: 'вёрстка-общая-задача',
+    path: (c) => `#/u/${c.user}/s/${LAYOUT_GUID}/j/tasks`,
+    open: async (p) => {
+      await openTab(p);
+      await p.locator('[data-task] button.title', { hasText: /^M8 «Другие агенты»/ }).first().click();
+      await expect(p.getByRole('article', { name: 'Карточка задачи' })).toBeVisible();
+    },
+  },
   { name: 'предложения', path: () => '#/proposals' },
   { name: 'предложения-уборка', path: () => `#/proposals/${longId(0)}`, prepare: routeLongTidy },
   { name: 'предложения-уборка-список', path: () => '#/proposals', prepare: routeLongTidy, tabs: ['Уборка'] },
@@ -157,7 +198,9 @@ function auditLayout(): string[] {
   if (de.scrollWidth > vw + 0.5) out.push(`документ: горизонтальная прокрутка на ${Math.round(de.scrollWidth - vw)} px`);
   // панели со своей прокруткой по вертикали: граница содержимого, а не «своя прокрутка»
   const CARD = 'main, .jsplit-detail, [role="dialog"], [role="alertdialog"]';
-  const PANEL = `.panel, .jsplit-list, ${CARD}`;
+  // (г) рамки: карточки и строки списков, колонки доски, чипы, кнопки — ближайшая из них граница
+  const FRAME = 'article, li, [data-entry], .card, .col, .chip, .badge, button';
+  const PANEL = `.panel, .jsplit-list, ${FRAME}, ${CARD}`;
   const styles = new Map<Element, CSSStyleDeclaration>();
   const cs = (e: Element) => {
     let s = styles.get(e);
@@ -187,7 +230,10 @@ function auditLayout(): string[] {
     }
     return null;
   };
-  const visible = (e: Element) => cs(e).visibility !== 'hidden' && !e.closest('[inert]');
+  // видим: не `visibility: hidden`, не в закрытом `<details>` (содержимое — `content-visibility:
+  // hidden`, рамки у него прежние, а на экране его нет) и не под `inert`
+  const visible = (e: Element) =>
+    e.checkVisibility({ visibilityProperty: true, contentVisibilityAuto: true }) && !e.closest('[inert]');
   /** Граница панели: рамка (`border-box`); у `main` рамки нет — граница его содержимого (без
    * отступов): вылезшее в отступ `main` на телефоне упирается в край экрана. */
   const over = (r: { left: number; right: number }, b: Element | null): number => {
@@ -207,7 +253,7 @@ function auditLayout(): string[] {
     if (d > 1) {
       bad.add(e);
       if (!(e.parentElement && bad.has(e.parentElement)))
-        out.push(`${where(e)} — за ${pan ? name(pan) : 'окно'} на ${Math.round(d)} px`);
+        out.push(`${where(e)} — за рамку ${pan ? name(pan) : 'окна'} на ${Math.round(d)} px`);
     }
   }
   // строки текста: блок шире нельзя увидеть по рамке элемента (слово без переносов вылезает из неё)
@@ -225,7 +271,7 @@ function auditLayout(): string[] {
       const d = over(r, pan);
       if (d > 1) {
         bad.add(p);
-        out.push(`${where(p)} «${n.textContent.trim().slice(0, 40)}» — текст за ${pan ? name(pan) : 'окно'} на ${Math.round(d)} px`);
+        out.push(`${where(p)} «${n.textContent.trim().slice(0, 40)}» — текст за рамку ${pan ? name(pan) : 'окна'} на ${Math.round(d)} px`);
         break;
       }
     }
@@ -334,6 +380,36 @@ test('tidy_split_owner_case_1280', async ({ browser }) => {
   await expect(page).toHaveURL(/#\/proposals$/);
   expect(await page.evaluate(() => history.length)).toBe(len);
   await expect(page.locator(`[data-proposal="${longId(1)}"] button.title`)).toBeFocused();
+  await ctx.close();
+});
+
+test('board_long_words_owner_case_1140', async ({ browser }) => {
+  // снимок владельца 2026-11-28 (задача 1б): доска «Задачи» ~1140 px, в «Дальше:» и заголовках —
+  // пути, ULID-ссылки, URL; ряд «1/3 [полоса] Подзадачи ▸» — внутри карточки, «Дальше» — до 4
+  // строк с многоточием и полным текстом в подсказке
+  const ctx = await browser.newContext({ storageState: ADMIN_STATE, viewport: { width: 1140, height: 900 }, hasTouch: false, isMobile: false });
+  const page = await ctx.newPage();
+  const c = await pageCtx(page);
+  await page.goto(`${base()}#/u/${c.user}/s/${LAYOUT_GUID}/j/tasks`);
+  await expect(page.getByRole('button', { name: 'Поиск', exact: true })).toBeVisible();
+  await settled(page);
+  await openTab(page);
+  const card = page.locator('article.task', { hasText: /^M8 «Другие агенты»/ }).first();
+  await expect(card).toBeVisible();
+  const cb = (await card.boundingBox())!;
+  for (const part of [card.locator('.subs-bar'), card.locator('.next'), card.locator('button.title')]) {
+    const b = (await part.boundingBox())!;
+    expect(b.x + b.width, `${part} — в карточке`).toBeLessThanOrEqual(cb.x + cb.width + 0.5);
+  }
+  const fold = card.getByRole('button', { name: /^Подзадачи: M8/ });
+  const fb = (await fold.boundingBox())!;
+  expect(fb.x + fb.width, '«Подзадачи ▸» — в карточке').toBeLessThanOrEqual(cb.x + cb.width + 0.5);
+  const next = card.locator('.next');
+  expect(await next.getAttribute('title'), 'полный текст — в подсказке').toContain(LONG_URL);
+  const lines = await next.evaluate((e) => e.getBoundingClientRect().height / parseFloat(getComputedStyle(e).lineHeight));
+  expect(lines, '«Дальше» — не больше 4 строк').toBeLessThanOrEqual(4.05);
+  expect(await page.evaluate(auditLayout)).toEqual([]);
+  await page.screenshot({ path: `${screens}owner-board-1140.png`, fullPage: true });
   await ctx.close();
 });
 
