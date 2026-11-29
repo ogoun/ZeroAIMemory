@@ -8,7 +8,7 @@
 // метка дерева «кандидаты: N» у Rules и «Кандидаты N» в шапке — одно число, после решения — новое.
 import { expect, test, type Page } from '@playwright/test';
 import { pageSnapshots } from './page-snaps';
-import { agent, human } from './seed-internal';
+import { agent, explainByModel, human, mockExplains, resetWorks } from './seed-internal';
 import { ADMIN_STATE } from './session';
 
 const env = (k: string) => {
@@ -199,4 +199,31 @@ test('proposals_rule_overlap_append_to', async ({ page }) => {
   const n = await agent<{ content: string }>('GET', `nodes/by-path?space=rules&path=${encodeURIComponent(rulePath)}&format=json`);
   expect(n.content.trim().endsWith('Свои долгие прогоны чужих проектов тоже не завершай.')).toBe(true);
   expect(problems, problems.join('\n')).toEqual([]);
+});
+
+// M7.7 (§13.4, решение 187): «Объяснить» кандидата в Rules подставной моделью — объяснение в
+// карточке с подписью модели; повторное открытие карточки — сохранённое, без обращения.
+test('proposals_rule_explain_model', async ({ page }) => {
+  const problems = watch(page);
+  const id = await candidate(`e2e/объяснить-${stamp()}`, 'Прежде чем менять общий код, найди все места, где он вызывается.');
+  await explainByModel(page);
+  try {
+    await page.goto(`${base()}#/proposals/${id}`);
+    const block = card(page).getByTestId('explain');
+    await expect(block.getByTestId('explain-hint')).toHaveText('Объяснит модель e2e-mock.');
+    const before = await mockExplains();
+    await block.getByRole('button', { name: 'Объяснить', exact: true }).click();
+    await expect(block.getByTestId('explain-caption')).toContainText('Объяснение модели e2e-mock — проверьте');
+    expect(await mockExplains()).toBe(before + 1);
+    await expect(block.getByTestId('explain-text')).toContainText('Совет');
+    await expect(block.getByRole('button', { name: 'Объяснить заново', exact: true })).toBeVisible();
+    // карточка открыта заново — сохранённое объяснение, обращения нет
+    await page.goto(`${base()}#/proposals`);
+    await page.goto(`${base()}#/proposals/${id}`);
+    await expect(card(page).getByTestId('explain-caption')).toContainText('Объяснение модели e2e-mock — проверьте');
+    expect(await mockExplains()).toBe(before + 1);
+    expect(problems, problems.join('\n')).toEqual([]);
+  } finally {
+    await resetWorks(page);
+  }
 });

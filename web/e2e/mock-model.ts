@@ -10,11 +10,27 @@
 // отправок сервера его не хранит.
 // M7.6 (§9.2; решение 169): `POST …/v1/messages` — Anthropic Messages (ключ — `x-api-key`), `GET
 // …/models` — список моделей; модель `e2e-401` — ответ 401 (ключ не подошёл), `e2e-missing` — 404
-// «модели нет» (список моделей при этом отдаётся).
+// «модели нет» (список моделей при этом отдаётся). M7.7 (§13.4): «Объяснить» — ответ по схеме вида
+// `explain` (`mockExplanation`, номер ответа — в `about`).
 import { createServer, type IncomingMessage, type Server } from 'node:http';
 
 /** Метка ответа модели: её не должно быть ни на странице, ни в журнале отправок. */
 export const MOCK_REPLY_MARK = 'e2e-ответ-модели-7d3f';
+/** Объяснение предложения (M7.7 §13.4, «Объяснить»): его показывает карточка; `about` — с
+ * номером ответа (`{n}`), чтобы «Объяснить заново» было видно на странице. */
+export const MOCK_EXPLAIN_ABOUT = 'E2E-объяснение: запись о том, где лежит сборка WebUI (ответ {n}).';
+export const mockExplanation = (n: number) => ({
+  n: 1,
+  about: MOCK_EXPLAIN_ABOUT.replace('{n}', String(n)),
+  why: 'Файл, на который ссылается запись, изменился после записи.',
+  actions: [
+    { button: 'первая кнопка карточки', effect: 'выполнит операцию предложения' },
+    { button: 'вторая кнопка карточки', effect: 'оставит запись как есть' },
+  ],
+  advice: 'Сверьте файл с текстом записи и решите.',
+  confidence: 'средняя',
+  check: ['Совпадает ли путь в записи с файлом сейчас'],
+});
 /** Модели подставного сервера (`GET …/models`). */
 export const MOCK_MODELS = ['e2e-mock', 'e2e-other'];
 
@@ -25,7 +41,8 @@ export interface MockRequest {
   auth: boolean;
   /** Протокол запроса: Chat Completions или Anthropic Messages. */
   protocol: 'openai' | 'anthropic';
-  kind: 'test' | 'work';
+  /** `explain` — «Объяснить» (системное сообщение — инструкция вида `explain`). */
+  kind: 'test' | 'work' | 'explain';
   at: string;
 }
 
@@ -67,7 +84,11 @@ export async function startMockModel(): Promise<MockModel> {
       if (!anthropic && !chat) return send(404, { error: 'not found' });
       const j = JSON.parse(await body(req)) as { model?: string; system?: string; messages?: { role: string; content: string }[] };
       const system = anthropic ? (j.system ?? '') : (j.messages?.find((m) => m.role === 'system')?.content ?? '');
-      const kind: MockRequest['kind'] = system.includes('проверка подключения') ? 'test' : 'work';
+      const kind: MockRequest['kind'] = system.includes('проверка подключения')
+        ? 'test'
+        : system.includes('Объясни человеку предложение памяти')
+          ? 'explain'
+          : 'work';
       const auth = anthropic ? !!req.headers['x-api-key'] : !!req.headers.authorization;
       seen.push({ path, model: j.model ?? '', auth, protocol: anthropic ? 'anthropic' : 'openai', kind, at: new Date().toISOString() });
       if (j.model === 'e2e-401') {
@@ -80,7 +101,13 @@ export async function startMockModel(): Promise<MockModel> {
           ? send(404, { type: 'error', error: { type: 'not_found_error', message: 'model: e2e-missing' } })
           : send(404, { error: { message: 'The model does not exist', code: 'model_not_found' } });
       }
-      const content = kind === 'test' ? JSON.stringify({ ok: true, note: MOCK_REPLY_MARK }) : JSON.stringify({ items: [] });
+      const explains = seen.filter((r) => r.kind === 'explain').length;
+      const content =
+        kind === 'test'
+          ? JSON.stringify({ ok: true, note: MOCK_REPLY_MARK })
+          : kind === 'explain'
+            ? JSON.stringify({ items: [mockExplanation(explains)] })
+            : JSON.stringify({ items: [] });
       if (anthropic) {
         return send(200, {
           id: `msg_e2e_${seen.length}`,

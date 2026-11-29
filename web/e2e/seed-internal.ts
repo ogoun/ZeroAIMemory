@@ -6,6 +6,7 @@
 // администратора (агент): человек кандидатов не предлагает.
 
 import type { Page } from '@playwright/test';
+import { mockExplanation } from './mock-model';
 
 // ---- REST сценариев M7.3: агент (токен администратора) и человек (сессия страницы) ----
 
@@ -51,6 +52,23 @@ export async function resetWorks(page: Page): Promise<void> {
   if (s.works.model) w.model = null;
   if (s.works.check !== 'on') w.check = 'on';
   if (Object.keys(w).length) await human(page, 'PATCH', 'auth/settings', { works: w });
+}
+
+/** «Объяснить» (M7.7 §13.4) подставной моделью: подключение к записи Vault «модель в LAN» и режим
+ * «модель» только у вида `explain` (ночь и прочие виды — выкл). Вернуть — `resetWorks`. */
+export async function explainByModel(page: Page): Promise<void> {
+  await human(page, 'PATCH', 'auth/settings', {
+    works: {
+      model: { protocol: 'openai', vault: `v:${envOf('E2E_VAULT_LAN')}`, model: 'e2e-mock', auth: 'key', max_tokens: 4000 },
+      kinds: { explain: 'model' },
+    },
+  });
+}
+
+/** Запросы «Объяснить» к подставной модели (сколько было). */
+export async function mockExplains(): Promise<number> {
+  const r = await fetch(`${envOf('E2E_MOCK_MODEL')}/__requests`);
+  return ((await r.json()) as { kind: string }[]).filter((x) => x.kind === 'explain').length;
 }
 
 /** Ключ подставной модели — склейкой (push protection: фиктивные ключи в коде не целиком). */
@@ -343,15 +361,49 @@ export function tidyRetractCard(status: TidyStatus = 'proposed') {
   };
 }
 
+/** Поле `explain` подставной карточки (M7.7 §13.4): подключённая модель; `explained` — с
+ * сохранённым объяснением модели. */
+export function explainFixture(explained: boolean) {
+  const { n: _n, ...answer } = mockExplanation(1);
+  return {
+    mode: 'model',
+    reason: null,
+    model: 'e2e-mock',
+    timeout_s: 300,
+    daily: { used: explained ? 1 : 0, limit: 20 },
+    explanation: explained
+      ? { ...answer, author_kind: 'model', author: 'model:e2e-mock', model: 'e2e-mock', at: '2026-11-28T09:00:00.000000Z', work: 'j:01KQ00000000000000000E2EX1' }
+      : null,
+    work: explained
+      ? {
+          id: 'j:01KQ00000000000000000E2EX1',
+          state: 'done',
+          mode: 'model',
+          error_class: null,
+          error: null,
+          json_errors: null,
+          skip_reason: null,
+          created_at: '2026-11-28T08:59:00.000000Z',
+          finished_at: '2026-11-28T09:00:00.000000Z',
+        }
+      : null,
+  };
+}
+
 /**
  * Подстановка предложений уборки (см. выше): список и карточки `merge` и `retract`, тела записей
  * диффа; `counts` — ответ `GET /proposals/counts`; `accept` — «Применить» `merge` отвечает
  * `accepted` (тела запросов — в `accepts`), иначе запрос уходит дальше (`route.fallback`, у строк
- * форм его ловит подстановка 422).
+ * форм его ловит подстановка 422); `explained` (M7.7 §13.4) — у карточки `retract` сохранённое
+ * объяснение модели («Объяснить заново»).
  */
-export async function routeTidy(page: Page, opts: { counts?: { rules: number; tidy: number }; accept?: boolean } = {}): Promise<{ accepts: unknown[] }> {
+export async function routeTidy(
+  page: Page,
+  opts: { counts?: { rules: number; tidy: number }; accept?: boolean; explained?: boolean } = {},
+): Promise<{ accepts: unknown[] }> {
   await useRealSpace(page);
   const st = { merge: 'proposed' as TidyStatus, accepts: [] as unknown[] };
+  const retract = () => (opts.explained ? { ...tidyRetractCard(), explain: explainFixture(true) } : tidyRetractCard());
   const cards = () => [tidyMergeCard(st.merge), tidyRetractCard()];
   await page.route(/\/api\/v1\/proposals(\?.*)?$/, (r) => {
     const u = new URL(r.request().url());
@@ -365,7 +417,7 @@ export async function routeTidy(page: Page, opts: { counts?: { rules: number; ti
   await page.route(/\/api\/v1\/proposals\/(?:o%3A|o:)?01KQ00000000000000000E2ET([12])(\/accept)?$/, (r) => {
     const m = /E2ET([12])(\/accept)?$/.exec(new URL(r.request().url()).pathname)!;
     const merge = m[1] === '1';
-    if (!m[2] && r.request().method() === 'GET') return r.fulfill({ json: merge ? tidyMergeCard(st.merge) : tidyRetractCard() });
+    if (!m[2] && r.request().method() === 'GET') return r.fulfill({ json: merge ? tidyMergeCard(st.merge) : retract() });
     if (m[2] && merge && opts.accept && r.request().method() === 'POST') {
       st.accepts.push(r.request().postDataJSON());
       st.merge = 'accepted';

@@ -28,10 +28,13 @@ import {
   TIDY_NEW,
   TIDY_RETRACT,
   agent,
+  explainByModel,
   human,
+  mockExplains,
   resetWorks,
   routeTidy,
 } from './seed-internal';
+import { MOCK_EXPLAIN_ABOUT } from './mock-model';
 import { ADMIN_STATE } from './session';
 import { VIEWPORTS, noHorizontalScroll, touch } from './viewports';
 
@@ -49,6 +52,8 @@ test.describe.configure({ mode: 'serial' });
 pageSnapshots('proposals-tidy', () => `#/proposals/${TIDY_MERGE}`, { prepare: (p) => routeTidy(p).then(() => undefined) });
 // M7.7: карточка «возможно устарело» — факты файлов, действия с записью, подсказки связей
 pageSnapshots('proposals-tidy-stale', () => `#/proposals/${TIDY_RETRACT}`, { prepare: (p) => routeTidy(p).then(() => undefined) });
+// M7.7 (§13.4): карточка с сохранённым объяснением модели и кнопкой «Объяснить заново»
+pageSnapshots('proposals-tidy-explain', () => `#/proposals/${TIDY_RETRACT}`, { prepare: (p) => routeTidy(p, { explained: true }).then(() => undefined) });
 
 /** Ошибки JS и CSP страницы и неожиданные HTTP-ответы; `allow` — ожидаемые (409 у `stale`). */
 function watch(page: Page, allow: (path: string, status: number) => boolean = () => false): string[] {
@@ -74,7 +79,7 @@ const getEntry = (ref: string) => agent<Entry>('GET', `entries/${ref.replace(/^i
 
 /** Кандидаты сценариев настоящего сервера: предложение и запись-цель; у `workbench` — ещё поздняя
  * запись с тем же файлом (`later`). */
-type Seeded = Record<'apply' | 'decline' | 'conflict' | 'changed' | 'workbench', { proposal: string; target: string; title: string }> & {
+type Seeded = Record<'apply' | 'decline' | 'conflict' | 'changed' | 'workbench' | 'explain', { proposal: string; target: string; title: string }> & {
   later: { target: string; title: string };
   solution: string;
   name: string;
@@ -100,7 +105,7 @@ async function seedTidy(browser: Browser): Promise<Seeded> {
     await agent('POST', 'solutions', { agent_solution_id: guid, name });
     const hex = (c: string) => c.repeat(64);
     const made: Partial<Seeded> = { solution: guid, name };
-    for (const key of ['apply', 'decline', 'conflict', 'changed', 'workbench'] as const) {
+    for (const key of ['apply', 'decline', 'conflict', 'changed', 'workbench', 'explain'] as const) {
       const path = `src/tidy_${key}_${run}.rs`;
       const title = `Уборка E2E ${key} ${run}`;
       const e = await agent<{ id: string }>('POST', `spaces/${guid}/entries`, {
@@ -132,7 +137,9 @@ async function seedTidy(browser: Browser): Promise<Seeded> {
     }
     const mine = made as Seeded;
     const opOf = (target: string, n: number) => {
-      if (target === mine.apply.target || target === mine.workbench.target) return { n, op: 'revisit', target, reason: REASON };
+      if (target === mine.apply.target || target === mine.workbench.target || target === mine.explain.target) {
+        return { n, op: 'revisit', target, reason: REASON };
+      }
       if (target === mine.conflict.target) return { n, op: 'append', target, text: APPEND, reason: REASON };
       if (target === mine.decline.target || target === mine.changed.target) return { n, op: 'retract', target, reason: REASON };
       return { n, op: 'keep', reason: 'Кандидат не из сценария e2e уборки — оставить как есть.' };
@@ -159,7 +166,7 @@ async function seedTidy(browser: Browser): Promise<Seeded> {
     }
     await resetWorks(page);
     const list = await agent<{ proposals: { id: string; records: { ref: string }[] }[] }>('GET', 'proposals?type=tidy&status=proposed&limit=200');
-    for (const k of ['apply', 'decline', 'conflict', 'changed', 'workbench'] as const) {
+    for (const k of ['apply', 'decline', 'conflict', 'changed', 'workbench', 'explain'] as const) {
       const p = list.proposals.find((x) => x.records?.[0]?.ref === mine[k].target);
       expect(p, `предложение уборки для ${k}: ${JSON.stringify(list)}; работа: ${JSON.stringify(trace)}`).toBeTruthy();
       mine[k].proposal = p!.id;
@@ -431,6 +438,45 @@ test('tidy_workbench_whole_review_in_ui', async ({ page, browser }) => {
   // без перехода на другие страницы: адрес — только «Предложения»
   expect(urls.every((u) => /#\/proposals(\/|$)/.test(u)), urls.join('\n')).toBe(true);
   expect(problems, problems.join('\n')).toEqual([]);
+});
+
+// M7.7 (§13.4, решение 187): «Объяснить» на настоящем сервере с подставной моделью — объяснение в
+// карточке с подписью модели, повторный показ (перезагрузка) — без обращения, «Объяснить заново» —
+// после подтверждения новое обращение; в пакете модели — подписи кнопок карточки.
+test('tidy_explain_model_cached_and_again', async ({ page, browser }) => {
+  test.setTimeout(120_000);
+  const s = (await seedTidy(browser)).explain;
+  const problems = watch(page);
+  await explainByModel(page);
+  try {
+    await page.goto(`${base()}#/proposals/${s.proposal}`);
+    const c = card(page);
+    const block = c.getByTestId('explain');
+    await expect(block.getByTestId('explain-hint')).toHaveText('Объяснит модель e2e-mock.');
+    const before = await mockExplains();
+    await block.getByRole('button', { name: 'Объяснить', exact: true }).click();
+    await expect(block.getByTestId('explain-caption')).toContainText('Объяснение модели e2e-mock — проверьте');
+    const first = await mockExplains();
+    expect(first).toBe(before + 1);
+    await expect(block.getByTestId('explain-text')).toContainText(MOCK_EXPLAIN_ABOUT.replace('{n}', String(first)));
+    await expect(block.getByTestId('explain-text')).toContainText('Что сделают кнопки');
+    // повтор — без обращения: перезагрузка показывает сохранённое
+    await page.reload();
+    await expect(card(page).getByTestId('explain-text')).toContainText(MOCK_EXPLAIN_ABOUT.replace('{n}', String(first)));
+    expect(await mockExplains()).toBe(first);
+    // «Объяснить заново» — подтверждение и новое обращение
+    await card(page).getByTestId('explain').getByRole('button', { name: 'Объяснить заново', exact: true }).click();
+    const d = dialog(page, 'Объяснить заново');
+    await d.getByRole('button', { name: 'Объяснить заново', exact: true }).click();
+    await expect(d).toBeHidden();
+    await expect(card(page).getByTestId('explain-text')).toContainText(MOCK_EXPLAIN_ABOUT.replace('{n}', String(first + 1)));
+    expect(await mockExplains()).toBe(first + 1);
+    const p = await agent<{ explain: { daily: { used: number }; explanation: { author: string } } }>('GET', `proposals/${s.proposal}`);
+    expect(p.explain.explanation.author).toBe('model:e2e-mock');
+    expect(problems, problems.join('\n')).toEqual([]);
+  } finally {
+    await resetWorks(page);
+  }
 });
 
 test.describe('узкий экран', () => {
