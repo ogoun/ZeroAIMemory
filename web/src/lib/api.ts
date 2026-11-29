@@ -1702,10 +1702,15 @@ export const revokeAccess = (guid: string, user: string) =>
 
 // ---- настройки сервера (администратор) ----
 
-/** Агент блока инструкции (§15.5): Claude Code, AGENTS.md (Codex, Cursor и др.), Codex с хуками. */
-export type AgentKind = 'claude' | 'agents' | 'codex';
+/** Агент со своим шаблоном блока (§15.5): Claude Code, AGENTS.md (Codex, Cursor и др.), Codex с хуками. */
+export type TemplateAgent = 'claude' | 'agents' | 'codex';
+/** Агент «Подключения агента»: шаблонные и Kimi Code (M8: блок — шаблон Codex, хуки Kimi). */
+export type AgentKind = TemplateAgent | 'kimi';
 export type Lang = 'ru' | 'en';
-export const AGENT_KINDS: AgentKind[] = ['claude', 'agents', 'codex'];
+/** Агенты шаблонов блока («Настройки → Шаблон инструкции»). */
+export const AGENT_KINDS: TemplateAgent[] = ['claude', 'agents', 'codex'];
+/** Агенты страницы «Подключение агента»: Kimi Code — с признаком сервера `agent_kimi`. */
+export const SETUP_AGENT_KINDS: AgentKind[] = ['claude', 'agents', 'codex', 'kimi'];
 export const LANGS: Lang[] = ['ru', 'en'];
 
 export interface Settings {
@@ -1731,7 +1736,7 @@ export interface TemplatePreview {
 }
 
 /** Предпросмотр несохранённого шаблона (с примером решения). */
-export const previewTemplate = (agent: AgentKind, lang: Lang, template: string) =>
+export const previewTemplate = (agent: TemplateAgent, lang: Lang, template: string) =>
   call<TemplatePreview>('POST', 'admin/agent-setup/preview', { agent, lang, template });
 
 // ---- подключение агента (§15.5) ----
@@ -1771,6 +1776,10 @@ export interface AgentSetup {
   mcp_json?: unknown;
   claude_settings?: unknown;
   codex_hooks?: unknown;
+  /** Kimi Code (M8): фрагмент `.kimi-code/mcp.json` проекта. */
+  kimi_mcp_json?: unknown;
+  /** Kimi Code (M8): `[[hooks]]` пользовательского `~/.kimi-code/config.toml` (текст TOML). */
+  kimi_config?: string;
   install: { windows: string; linux: string };
   init_cmd: { linux: string; windows: string };
   /** С `migrate=true` (M7.6 §9.1): задание агенту на перенос проекта; токена в нём нет. */

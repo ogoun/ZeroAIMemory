@@ -322,6 +322,83 @@ test('Сервер без признака agent_setup_local — галочка 
   expect(problems, problems.join('\n')).toEqual([]);
 });
 
+// M8 (волна 1): Kimi Code — блок в AGENTS.md, MCP в .kimi-code/mcp.json, хуки — в
+// пользовательский ~/.kimi-code/config.toml с предупреждением, что они общие для всех проектов
+test('Подключение агента: Kimi Code — что и куда пишется, хуки общие для всех проектов, три ширины', async ({ page }) => {
+  const problems = watch(page);
+  await page.goto(`${base()}#/agent-setup`);
+  const kimi = page.getByLabel('Kimi Code (AGENTS.md и хуки Kimi)');
+  await expect(kimi).toBeEnabled();
+  await expect(page.getByTestId('kimi-note')).toHaveCount(0);
+  await kimi.check();
+  const note = page.getByTestId('kimi-note');
+  await expect(note).toContainText('блок — в AGENTS.md');
+  await expect(note).toContainText('.kimi-code/mcp.json');
+  await expect(note).toContainText('хуки — в ~/.kimi-code/config.toml: они общие для всех проектов пользователя');
+  await expect(frag(page, 'Текст для AGENTS.md')).toContainText('<!-- zeroaimemory:begin v');
+  const mcp = frag(page, 'Фрагмент .kimi-code/mcp.json');
+  await expect(mcp).toContainText('"command": "zam"');
+  await expect(mcp).toContainText('.kimi-code/mcp.json');
+  await expect(mcp).not.toContainText('"type"');
+  await expect(frag(page, 'Фрагмент .mcp.json')).toHaveCount(0);
+  const hooks = frag(page, 'Хуки Kimi Code');
+  await expect(hooks).toContainText('~/.kimi-code/config.toml');
+  await expect(hooks.locator('pre')).toContainText('[[hooks]]');
+  await expect(hooks.locator('pre')).toContainText('command = "zam hook prompt --agent kimi"');
+  await expect(hooks.locator('pre')).toContainText('matcher = "^(Write|Edit|Bash)$"');
+  await expect(hooks.getByRole('note')).toContainText('общие для всех проектов пользователя');
+  await expect(hooks.getByRole('note')).toContainText('config.toml.bak-zam');
+  await expect(frag(page, 'Хуки Codex')).toHaveCount(0);
+  await expect(frag(page, 'Хуки Claude Code')).toHaveCount(0);
+  await expect(frag(page, 'zam init — Linux, macOS (sh)')).toContainText('--agent kimi');
+
+  // MCP и хуки выключаются — фрагментов нет, в команде — флаги
+  await page.getByLabel('MCP (.kimi-code/mcp.json)').uncheck();
+  await expect(mcp).toHaveCount(0);
+  await page.getByLabel('MCP (.kimi-code/mcp.json)').check();
+  await expect(mcp).toBeVisible();
+  await page.getByLabel('Хуки', { exact: true }).uncheck();
+  await expect(hooks).toHaveCount(0);
+  await expect(frag(page, 'zam init — Linux, macOS (sh)')).toContainText('--no-hooks');
+  await page.getByLabel('Хуки', { exact: true }).check();
+  await expect(hooks).toBeVisible();
+
+  // «Подключить с переносом данных» — то же задание, про Kimi Code
+  await page.getByLabel('Подключить с переносом данных').check();
+  const text = frag(page, 'Задание агенту на перенос').getByLabel('Текст задания на перенос');
+  await expect(text).toHaveValue(/~\/\.kimi-code\/sessions\//);
+  await expect(text).toHaveValue(/zam init .*--agent kimi/);
+  await expect(text).not.toHaveValue(/~\/\.codex\/sessions\//);
+
+  for (const w of ['phone', 'tablet', 'desktop'] as const) {
+    await page.setViewportSize(VIEWPORTS[w]);
+    await expect(hooks).toBeVisible();
+    expect(await noHorizontalScroll(page), w).toBe(true);
+    await page.screenshot({ path: `${screens}agent-setup-kimi-${w}.png`, fullPage: true });
+    await hooks.evaluate((e) => e.scrollIntoView({ block: 'start' }));
+    await page.screenshot({ path: `${screens}agent-setup-kimi-${w}-view.png` });
+  }
+  await page.getByLabel('Подключить с переносом данных').uncheck();
+  await page.getByLabel('Claude Code (CLAUDE.md)').check();
+  await expect(page.getByTestId('kimi-note')).toHaveCount(0);
+  expect(problems, problems.join('\n')).toEqual([]);
+});
+
+test('Сервер без признака agent_kimi — вариант Kimi Code выключен с пояснением', async ({ page }) => {
+  const problems = watch(page);
+  await page.route('**/api/v1/health', async (route) => {
+    const r = await route.fetch();
+    const j = await r.json();
+    j.features = (j.features ?? []).filter((f: string) => f !== 'agent_kimi');
+    await route.fulfill({ response: r, json: j });
+  });
+  await page.goto(`${base()}#/agent-setup`);
+  await expect(page.getByLabel('Kimi Code (AGENTS.md и хуки Kimi)')).toBeDisabled();
+  await expect(page.getByText('— сервер без Kimi Code: обновите сервер')).toBeVisible();
+  await expect(frag(page, 'Текст для CLAUDE.md')).toBeVisible();
+  expect(problems, problems.join('\n')).toEqual([]);
+});
+
 // M7.6 (решения координатора 141–143): «Название токена» — подпись и пояснение; пустое на
 // «Аккаунте» — ошибка под полем; на «Подключении агента» — название по умолчанию, «Отозвать этот
 // токен» возвращает заглушку, отозванный — в «Отозванные (N)»

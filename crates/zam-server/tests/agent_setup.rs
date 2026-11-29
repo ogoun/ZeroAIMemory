@@ -2056,7 +2056,7 @@ async fn migration_prompt_token_budget() {
         .take(128)
         .collect();
     for lang in ["ru", "en"] {
-        for agent in ["claude", "agents", "codex"] {
+        for agent in ["claude", "agents", "codex", "kimi"] {
             let j = setup(
                 &a,
                 &a.token,
@@ -2166,7 +2166,7 @@ async fn agent_setup_local_codex_block_without_url() {
 #[tokio::test]
 async fn agent_setup_without_local_unchanged() {
     let a = api("agent-setup-local-off", |_| {}).await;
-    for agent in ["claude", "agents", "codex"] {
+    for agent in ["claude", "agents", "codex", "kimi"] {
         let q = format!("agent={agent}&solution={MIGRATE_GUID}&name=Proj&migrate=true");
         let base = setup(&a, &a.token, &q).await;
         assert_eq!(
@@ -2185,4 +2185,160 @@ async fn agent_setup_without_local_unchanged() {
             "{agent}: {c}"
         );
     }
+}
+
+// ---- M8 (волна 1): Kimi Code (`agent=kimi`, признак `agent_kimi`) ----
+
+/// `agent=kimi`: блок — тот же, что у Codex (общий `AGENTS.md`); MCP — `kimi_mcp_json`
+/// (`.kimi-code/mcp.json` в форме документации Kimi, без `type`), не `mcp_json`; хуки —
+/// `kimi_config`: `[[hooks]]` пользовательского `config.toml` ровно с полями схемы Kimi, свои
+/// команды `zam hook … --agent kimi`, тайм-ауты как у Claude Code; `hooks=false`/`mcp=false` —
+/// без фрагментов; «Подключить локально» и задание на перенос — для Kimi; признак `agent_kimi`;
+/// своего шаблона у Kimi нет (настройки администратора — без `kimi.*`).
+#[tokio::test]
+async fn agent_setup_kimi_fragments() {
+    let a = api("agent-setup-kimi", |_| {}).await;
+    for lang in ["ru", "en"] {
+        let q =
+            |agent: &str| format!("agent={agent}&lang={lang}&solution={MIGRATE_GUID}&name=Proj");
+        let codex = setup(&a, &a.token, &q("codex")).await;
+        let j = setup(&a, &a.token, &q("kimi")).await;
+        assert_eq!(j["agent"], "kimi");
+        assert_eq!(
+            j["block"], codex["block"],
+            "{lang}: блок AGENTS.md — как у Codex"
+        );
+        assert_eq!(
+            j["kimi_mcp_json"],
+            json!({"mcpServers": {"zeroaimemory": {"command": "zam", "args": ["mcp"]}}})
+        );
+        for k in ["mcp_json", "claude_settings", "codex_hooks"] {
+            assert!(j.get(k).is_none(), "{k}: {j}");
+        }
+        for os in ["linux", "windows"] {
+            let c = j["init_cmd"][os].as_str().unwrap();
+            assert!(
+                c.contains(" --agent kimi ") && !c.contains("--no-hooks"),
+                "{c}"
+            );
+        }
+    }
+    let j = setup(&a, &a.token, "agent=kimi").await;
+    let text = j["kimi_config"].as_str().unwrap();
+    let doc: toml::Table = toml::from_str(text).unwrap();
+    let hooks = doc["hooks"].as_array().unwrap();
+    let mut events: Vec<(String, String)> = Vec::new();
+    for h in hooks {
+        let t = h.as_table().unwrap();
+        for k in t.keys() {
+            assert!(
+                ["event", "matcher", "command", "timeout"].contains(&k.as_str()),
+                "поле {k} Kimi не принимает: {text}"
+            );
+        }
+        let cmd = t["command"].as_str().unwrap();
+        assert!(
+            cmd.starts_with("zam hook ") && cmd.ends_with(" --agent kimi"),
+            "{cmd}"
+        );
+        let timeout = t["timeout"].as_integer().unwrap();
+        assert!((1..=600).contains(&timeout), "{t:?}");
+        events.push((t["event"].as_str().unwrap().into(), cmd.into()));
+    }
+    let ev = |e: &str| {
+        events
+            .iter()
+            .find(|(x, _)| x == e)
+            .map(|(_, c)| c.as_str())
+            .unwrap_or_else(|| panic!("нет {e}: {text}"))
+    };
+    assert_eq!(ev("SessionStart"), "zam hook session-start --agent kimi");
+    assert_eq!(ev("UserPromptSubmit"), "zam hook prompt --agent kimi");
+    assert_eq!(ev("PreToolUse"), "zam hook pre-tool --agent kimi");
+    assert_eq!(ev("PostToolUse"), "zam hook post-tool --agent kimi");
+    assert_eq!(ev("PostToolUseFailure"), "zam hook post-tool --agent kimi");
+    assert_eq!(ev("SubagentStart"), "zam hook subagent-start --agent kimi");
+    for e in ["Stop", "PreCompact", "PostCompact", "SessionEnd"] {
+        assert_eq!(ev(e), "zam hook checkpoint --agent kimi", "{e}");
+    }
+    assert_eq!(hooks.len(), 10, "{text}");
+    let matcher = |e: &str| {
+        hooks
+            .iter()
+            .find(|h| h["event"].as_str() == Some(e))
+            .and_then(|h| h.get("matcher"))
+            .and_then(|m| m.as_str())
+    };
+    assert_eq!(matcher("PreToolUse"), Some("^(Write|Edit|Bash)$"));
+    assert_eq!(
+        matcher("PostToolUse"),
+        Some("^(Read|Write|Edit|Bash|mcp__zeroaimemory__memory_log)$")
+    );
+    assert_eq!(matcher("PostToolUseFailure"), Some("^Bash$"));
+    assert_eq!(matcher("SessionStart"), None);
+    let off = setup(&a, &a.token, "agent=kimi&hooks=false&mcp=false").await;
+    assert!(
+        off.get("kimi_config").is_none() && off.get("kimi_mcp_json").is_none(),
+        "{off}"
+    );
+    assert!(
+        off["init_cmd"]["linux"]
+            .as_str()
+            .unwrap()
+            .ends_with("--agent kimi --no-hooks --no-mcp --yes"),
+        "{off}"
+    );
+    // «Подключить локально» — как у AGENTS.md: блок без адреса, адрес — в домашнем конфиге
+    let q = format!("agent=kimi&solution={MIGRATE_GUID}&name=Proj");
+    let local = setup(&a, &a.token, &format!("{q}&local=true&migrate=true")).await;
+    assert!(!local["block"].as_str().unwrap().contains("ZeroAIMemoryUrl"));
+    let c = local["init_cmd"]["linux"].as_str().unwrap();
+    assert!(c.ends_with(" --url-to home --exclude-local --yes"), "{c}");
+    // задание на перенос — про Kimi: его память, журналы и файлы подключения
+    let p = local["migration_prompt"].as_str().unwrap();
+    for want in [
+        "~/.kimi-code/sessions/",
+        "session_index.jsonl",
+        ".kimi-code/mcp.json",
+        "`AGENTS.md`",
+        c,
+    ] {
+        assert!(p.contains(want), "нет «{want}»: {p}");
+    }
+    assert!(
+        !p.contains("~/.codex/") && !p.contains("~/.claude/projects/"),
+        "{p}"
+    );
+    // признак и шаблоны администратора: у Kimi своего шаблона нет
+    let r = a.tok(&a.token, Method::GET, "/api/v1/health", None).await;
+    let f = r.json()["features"].clone();
+    assert!(
+        f.as_array().unwrap().iter().any(|x| x == "agent_kimi"),
+        "{f}"
+    );
+    let r = a
+        .adm(Method::GET, "/api/v1/admin/settings", None, None)
+        .await;
+    let t = r.json()["agent_setup"]["templates"].clone();
+    assert!(
+        t.get("kimi.ru").is_none() && t.get("codex.ru").is_some(),
+        "{t}"
+    );
+    let (st, body) = admin_settings(
+        &a,
+        json!({"agent_setup": {"templates": {"kimi.ru": "x {url}"}}}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+    let r = a
+        .tok_h(
+            &a.token,
+            Method::GET,
+            "/api/v1/agent-setup?agent=gemini",
+            None,
+            &[HOST],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert!(r.text().contains("kimi"), "{}", r.text());
 }

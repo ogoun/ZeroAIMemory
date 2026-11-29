@@ -19,7 +19,7 @@
     previewTemplate,
     saveTemplate,
     setAgentWrite,
-    type AgentKind,
+    type TemplateAgent,
     type Lang,
     type Settings,
     type TemplatePreview,
@@ -65,8 +65,8 @@
 
   // ---- шаблон инструкции ----
 
-  const AGENT_TITLE: Record<AgentKind, string> = { claude: 'Claude Code', agents: 'AGENTS.md', codex: 'Codex' };
-  let tplAgent = $state<AgentKind>('claude');
+  const AGENT_TITLE: Record<TemplateAgent, string> = { claude: 'Claude Code', agents: 'AGENTS.md', codex: 'Codex' };
+  let tplAgent = $state<TemplateAgent>('claude');
   let tplLang = $state<Lang>('ru');
   let tplKey = $derived(`${tplAgent}.${tplLang}`);
   let draft = $state('');
@@ -216,7 +216,8 @@
       Блок для CLAUDE.md / AGENTS.md (§14.2). Подстановки: <code>{'{url}'}</code> — адрес сервера (обязательна),
       <code>{'{solution}'}</code> — решение, <code>{'{rules}'}</code> — можно ли агенту писать в Rules. Маркеры
       <code>&lt;!-- zeroaimemory:… --&gt;</code> добавляет сервер. Версия блока одна на сервер и растёт при каждом
-      сохранении, которое меняет текст; агенты с устаревшим блоком получают напоминание.
+      сохранении, которое меняет текст; агенты с устаревшим блоком получают напоминание. Kimi Code берёт шаблон
+      Codex: у них общий AGENTS.md.
     </p>
     <div class="row">
       <span>Версия блока: <b data-testid="tpl-version">v{settings.agent_setup.version}</b></span>

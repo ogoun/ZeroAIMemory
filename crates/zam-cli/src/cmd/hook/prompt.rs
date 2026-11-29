@@ -18,9 +18,14 @@
 //! сервером условным `GET /triggers` (`If-None-Match`; обычно 304) — параллельно `/recall` и
 //! очередям, в том же сроке хука; не успел или сбой — кэш прежний, строка в журнал. Только при
 //! включённом `pre_tool` (кэш нужен ему); сверка идёт и у пересланного сообщения, как очереди.
+//!
+//! M8 (Kimi Code): вывод прочих хуков сессии, который Kimi до модели не доводит, — первым
+//! текстом вывода ([`deferred::take`]: дайджест старта, подсказки `pre-tool` и `post-tool`), без
+//! сети и при выключенных подсказках запроса; `/recall(prompt)` получает остаток канала.
 use serde_json::json;
 
 use super::cache;
+use super::deferred;
 use super::input::Input;
 use super::journal::{self, Ev};
 use super::output::Output;
@@ -43,6 +48,18 @@ pub fn run(env: &Env, inp: &Input, s: &Settings) -> Output {
         }
     }
     let prompt = Some(raw.trim()).filter(|p| !p.is_empty() && !relayed && s.on(Kind::Prompt));
+    // Kimi Code (M8): отложенный вывод сессии (дайджест старта, подсказки инструментов) — первым
+    // текстом, без сети; подсказкам запроса — остаток канала. До проверки очереди учёта: учёт
+    // выданного уходит этим же вызовом
+    let pending = deferred::take(env, session, deferred::budget(env.agent, prompt.is_some()));
+    let out = fetch(env, inp, s, prompt, &pending);
+    deferred::join(&inp.event, &pending, out)
+}
+
+/// Сетевая часть: `/recall(prompt)`, очереди и сверка кэша триггеров (см. модуль); `pending` —
+/// отложенный текст, который пойдёт в вывод перед подсказками (его место вычитается из канала).
+fn fetch(env: &Env, inp: &Input, s: &Settings, prompt: Option<&str>, pending: &str) -> Output {
+    let session = inp.session_id.as_deref();
     let queued =
         env.solution.is_some() && session.is_some_and(|id| cache::changed_path(env, id).is_file());
     let tokens = cache::tokens_queued(env, session);
@@ -63,7 +80,7 @@ pub fn run(env: &Env, inp: &Input, s: &Settings) -> Output {
         let flush_tokens = session
             .filter(|_| tokens)
             .map(|id| sc.spawn(|| cache::flush_tokens(env, &client, id)));
-        let out = prompt.map_or(Output::Empty, |p| recall(env, inp, &client, p));
+        let out = prompt.map_or(Output::Empty, |p| recall(env, inp, &client, p, pending));
         if let Some(h) = flush
             && h.join().is_err()
         {
@@ -88,14 +105,20 @@ pub fn run(env: &Env, inp: &Input, s: &Settings) -> Output {
     })
 }
 
-fn recall(env: &Env, inp: &Input, client: &crate::client::Client, prompt: &str) -> Output {
+fn recall(
+    env: &Env,
+    inp: &Input,
+    client: &crate::client::Client,
+    prompt: &str,
+    pending: &str,
+) -> Output {
     let body = json!({
         "event": "prompt",
         "session_id": inp.session_id,
         "solution": env.solution.as_ref().map(|x| x.id.clone()),
         "prompt": head_bytes(prompt, PROMPT_SEND_MAX),
-        // предел канала агента (ревью 8a M6, C1)
-        "output_limit": super::output::output_limit(env.agent, ""),
+        // предел канала агента (ревью 8a M6, C1) без отложенного текста Kimi Code (M8)
+        "output_limit": super::output::output_limit(env.agent, pending),
     });
     match client.post_json("/recall", &body).and_then(read_json) {
         Ok(v) => {

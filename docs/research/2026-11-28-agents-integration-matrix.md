@@ -17,6 +17,15 @@
 
 ## 2. Kimi Code CLI (Moonshot)
 
+> **Уточнено разведкой установленного Kimi Code 2.7.3 (2026-11-29, M8 волна 1,
+> `docs/specs/2026-11-29-m8-agents.md` §2.1)** — она сильнее документации 2.8.1 ниже: вход хука —
+> `prompt` массивом частей, путь файла — `tool_input.path`, ошибка — объект; **`transcript_path`
+> во входе нет** (журнал — по `session_index.jsonl`); текст в контекст — только `message` или
+> stdout не-JSON (`additionalContext` формата Claude выбрасывается) и **только у
+> `UserPromptSubmit`** — ответ `SessionStart` не читается, `PreToolUse` — только блок,
+> `PostToolUse*` — без ожидания ответа. Хуки сделаны записями `[[hooks]]` в `config.toml`
+> (проверено `kimi doctor`), не плагином.
+
 Источники: репозиторий <https://github.com/MoonshotAI/kimi-code> (лицензия MIT), документация <https://moonshotai.github.io/kimi-code/en/>, журнал изменений <https://moonshotai.github.io/kimi-code/en/release-notes/changelog.html> (последняя версия 2.8.1 от 2026-11-26). Kimi Code пришёл на смену старому `kimi-cli` (`~/.kimi`), миграция описана в <https://moonshotai.github.io/kimi-code/en/guides/migration.html>. Старые справочные страницы kimi.com с путями `~/.kimi/…` устарели.
 
 1. **Инструкции.** <https://moonshotai.github.io/kimi-code/en/customization/agents.html>

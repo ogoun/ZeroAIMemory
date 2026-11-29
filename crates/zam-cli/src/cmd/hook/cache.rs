@@ -1011,7 +1011,9 @@ pub fn estimate_tokens(text: &str) -> u64 {
 }
 
 /// Отмечает локальный вывод хука в очереди учёта (пустой текст — ничего): одна строка одним
-/// `write` с append, без замка (параллельные хуки строк не смешивают).
+/// `write` с append, без замка (параллельные хуки строк не смешивают). Вывод, который уйдёт в
+/// очередь отложенного вывода Kimi Code ([`super::Agent::defers`], M8), учитывается не здесь, а
+/// при выдаче с `prompt` ([`super::deferred`]): строка придерживается до записи в очередь.
 pub fn note_tokens(env: &Env, session: &str, event: &str, text: &str) {
     // контрольная группа (M6 §12): вывода агенту нет — нет и учёта
     if text.trim().is_empty() || is_holdout(env, session) {
@@ -1021,8 +1023,25 @@ pub fn note_tokens(env: &Env, session: &str, event: &str, text: &str) {
         e: event.to_string(),
         t: estimate_tokens(text.trim_end()),
     };
-    let mut buf = serde_json::to_vec(&line).unwrap_or_default();
-    buf.push(b'\n');
+    if env.agent.defers(env.kind) {
+        super::deferred::hold_tokens(line);
+        return;
+    }
+    queue_token_lines(env, session, std::slice::from_ref(&line));
+}
+
+/// Дописывает строки учёта в очередь `tokens-<сессия>.jsonl` одним `write` (жёсткий предел —
+/// [`TOKENS_QUEUE_MAX`]).
+pub fn queue_token_lines(env: &Env, session: &str, lines: &[TokenLine]) {
+    if lines.is_empty() {
+        return;
+    }
+    let event = lines[0].e.clone();
+    let mut buf = Vec::new();
+    for line in lines {
+        buf.extend(serde_json::to_vec(line).unwrap_or_default());
+        buf.push(b'\n');
+    }
     let path = tokens_path(env, session);
     // жёсткий предел очереди: сервер долго недоступен — учёт теряется, а не растёт файл
     let len = std::fs::metadata(&path).map_or(0, |m| m.len());
@@ -1426,6 +1445,9 @@ fn gc_ttl(n: &str) -> Option<Duration> {
         || (n.starts_with(super::binding::BINDING_PREFIX) && n.ends_with(".json"));
     if session_file {
         Some(SHOWN_TTL)
+    } else if n.starts_with(super::deferred::PREFIX) && n.ends_with(".json") {
+        // отложенный вывод Kimi Code (M8): записи старше суток не выдаются
+        Some(super::deferred::DEFER_TTL)
     } else if n.starts_with("spawn-") && n.ends_with(".json") {
         Some(SPAWN_FILE_TTL)
     } else if n.starts_with('.')

@@ -1,7 +1,12 @@
 //! Хуки агента `zam hook …` (§10.3; задача 10 M4) и локальный кэш триггеров.
 //!
-//! - **Вход** — JSON на stdin ([`input`], не больше 1 МБ); флаг `--agent claude|codex` задаёт
-//!   формат вывода и предел текста ([`output`]).
+//! - **Вход** — JSON на stdin ([`input`], не больше 1 МБ); флаг `--agent claude|codex|kimi`
+//!   задаёт разбор входа, формат вывода и предел текста ([`output`]).
+//! - **Kimi Code** (M8, [`Agent::Kimi`]): хуки у Kimi только пользовательские (общие для всех
+//!   проектов), поэтому в проекте без памяти ([`has_memory`]) хук молчит без сети и без файлов;
+//!   текст хука Kimi доводит до модели только на `UserPromptSubmit` — вывод `session-start`,
+//!   `pre-tool` и `post-tool` уходит в очередь сессии и приходит со следующим `prompt`
+//!   ([`deferred`]); `subagent-start` у Kimi — только журнал сессии.
 //! - **Fail-open:** любая ошибка, паника, тайм-аут, выключенный сервер, пустой или битый
 //!   stdin, чужое событие — пустой вывод и код 0. Ошибки — строкой в
 //!   `.zeroaimemory/logs/hooks.log` ([`log_line`]) без текста промптов, команд и содержимого файлов.
@@ -43,6 +48,8 @@
 pub mod binding;
 pub mod cache;
 pub mod checkpoint;
+// отложенный вывод Kimi Code: очередь сессии до следующего `prompt` (M8)
+pub mod deferred;
 pub mod input;
 pub mod journal;
 pub mod output;
@@ -76,11 +83,14 @@ pub const LOG_MAX: u64 = 1024 * 1024;
 /// Предел файла настроек `config.toml`, байт (как у поиска настроек подключения).
 const CONFIG_MAX: u64 = 1024 * 1024;
 
-/// Агент: формат вывода и предел текста.
+/// Агент: разбор входа, формат вывода и предел текста.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum Agent {
     Claude,
     Codex,
+    /// Kimi Code (M8; разведка установленного 2.7.3): вход — диалект Claude с полями Kimi
+    /// ([`input::Input::for_agent`]), вывод — простой текст ([`output`]).
+    Kimi,
 }
 
 impl Agent {
@@ -89,8 +99,31 @@ impl Agent {
         match self {
             Agent::Claude => "claude-code",
             Agent::Codex => "codex",
+            Agent::Kimi => "kimi-code",
         }
     }
+
+    /// Хуки агента общие для всех проектов пользователя (Kimi Code: `[[hooks]]` только в
+    /// `~/.kimi-code/config.toml`): в проекте без памяти хук молчит ([`has_memory`]).
+    pub fn global_hooks(self) -> bool {
+        self == Agent::Kimi
+    }
+
+    /// Вывод команды `kind` агент до модели не доводит, и он уходит в очередь сессии до
+    /// следующего `prompt` ([`deferred`]): у Kimi Code 2.7.3 текст хука берёт только
+    /// `UserPromptSubmit` (ответ `SessionStart` не читается, `PreToolUse` — только блок,
+    /// `PostToolUse*` запускаются без ожидания ответа).
+    pub fn defers(self, kind: Kind) -> bool {
+        self == Agent::Kimi && matches!(kind, Kind::SessionStart | Kind::PreTool | Kind::PostTool)
+    }
+}
+
+/// Корень данных Kimi Code: `KIMI_CODE_HOME` (непустая), иначе `<home>/.kimi-code`.
+pub fn kimi_home(home: &Path) -> PathBuf {
+    std::env::var_os(zam_core::KIMI_HOME_ENV)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".kimi-code"))
 }
 
 /// Команда хука.
@@ -617,11 +650,26 @@ pub fn log_line(path: &Path, source: &str, msg: &str) {
 /// `solution.toml` (как [`locate::find_solution`], решение в подкаталоге монорепо), иначе корень
 /// git (каталог с `.git` — каталогом или файлом у worktree), иначе сам `cwd`.
 pub fn project_root(cwd: &Path, home: &Path) -> PathBuf {
-    let marked = crate::locate::ancestors(cwd).find(|d| {
-        (*d != home && d.join(".zeroaimemory").is_dir()) || d.join("solution.toml").is_file()
-    });
     let git = || crate::locate::ancestors(cwd).find(|d| d.join(".git").exists());
-    marked.or_else(git).unwrap_or(cwd).to_path_buf()
+    marked_root(cwd, home)
+        .or_else(git)
+        .unwrap_or(cwd)
+        .to_path_buf()
+}
+
+/// Ближайший вверх от `cwd` каталог с `.zeroaimemory/` (кроме домашнего) или `solution.toml`.
+fn marked_root<'a>(cwd: &'a Path, home: &Path) -> Option<&'a Path> {
+    crate::locate::ancestors(cwd).find(|d| {
+        (*d != home && d.join(".zeroaimemory").is_dir()) || d.join("solution.toml").is_file()
+    })
+}
+
+/// Проект подключён к памяти (M8): вверх от `cwd` есть `.zeroaimemory/` (не домашний — там
+/// настройки пользователя) или `solution.toml`. Хуки, общие для всех проектов пользователя
+/// ([`Agent::global_hooks`], Kimi Code), в проекте без памяти молчат: без сети, без кэша и
+/// журнала (иначе каждый проект пользователя получил бы `.zeroaimemory/` и сессию на сервере).
+pub fn has_memory(cwd: &Path, home: &Path) -> bool {
+    marked_root(cwd, home).is_some()
 }
 
 /// Запуск хука: всегда код 0 (fail-open); паника перехватывается и пишется в журнал.
@@ -675,7 +723,7 @@ fn test_timing(kind: Kind, started: Instant) {
 }
 
 fn handle(kind: Kind, agent: Agent, started: Instant, raw: &input::Raw) -> Output {
-    let Some(inp) = Input::parse(raw) else {
+    let Some(inp) = Input::parse(raw).map(|i| i.for_agent(agent)) else {
         return Output::Empty;
     };
     if !kind.accepts(&inp.event) {
@@ -687,7 +735,13 @@ fn handle(kind: Kind, agent: Agent, started: Instant, raw: &input::Raw) -> Outpu
         .filter(|p| p.is_dir())
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_default();
-    let env = Env::new(kind, agent, started, cwd, super::home_dir());
+    let home = super::home_dir();
+    // хуки, общие для всех проектов пользователя (Kimi Code): проект без памяти — тишина без
+    // сети, кэша и журнала (M8)
+    if agent.global_hooks() && !has_memory(&cwd, &home) {
+        return Output::Empty;
+    }
+    let env = Env::new(kind, agent, started, cwd, home);
     let settings = env.settings();
     let out = match kind {
         Kind::SessionStart => session_start::run(&env, &inp, &settings),
@@ -704,6 +758,11 @@ fn handle(kind: Kind, agent: Agent, started: Instant, raw: &input::Raw) -> Outpu
         .as_deref()
         .is_some_and(|id| cache::is_holdout(&env, id))
     {
+        return Output::Empty;
+    }
+    // Kimi Code: вывод, который агент не берёт, — в очередь сессии до следующего `prompt` (M8)
+    if agent.defers(kind) {
+        deferred::push(&env, inp.session_id.as_deref(), &out);
         return Output::Empty;
     }
     out
@@ -960,6 +1019,44 @@ mod tests {
             ),
             None
         );
+    }
+
+    /// M8: Kimi Code — имя сессии, общие хуки, отложенный вывод `session-start`, `pre-tool` и
+    /// `post-tool` (не `prompt` и не `checkpoint`); у Claude и Codex — ничего из этого.
+    #[test]
+    fn kimi_agent_traits() {
+        assert_eq!(Agent::Kimi.name(), "kimi-code");
+        assert!(Agent::Kimi.global_hooks());
+        assert!(!Agent::Claude.global_hooks() && !Agent::Codex.global_hooks());
+        for k in [Kind::SessionStart, Kind::PreTool, Kind::PostTool] {
+            assert!(Agent::Kimi.defers(k), "{k:?}");
+            assert!(!Agent::Claude.defers(k) && !Agent::Codex.defers(k), "{k:?}");
+        }
+        for k in [Kind::Prompt, Kind::Checkpoint, Kind::SubagentStart] {
+            assert!(!Agent::Kimi.defers(k), "{k:?}");
+        }
+    }
+
+    /// M8: проект с памятью — `.zeroaimemory/` (не домашний) или `solution.toml` вверх от `cwd`.
+    #[test]
+    fn has_memory_markers() {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-tmp/zam-cli-mem");
+        let _ = std::fs::remove_dir_all(&base);
+        let home = base.join("home");
+        let repo = home.join("repo");
+        let sub = repo.join("a");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(home.join(".zeroaimemory")).unwrap();
+        std::fs::write(repo.join(".git"), "gitdir: x").unwrap();
+        assert!(
+            !has_memory(&sub, &home),
+            "домашний .zeroaimemory и git — не память"
+        );
+        std::fs::write(sub.join("solution.toml"), "").unwrap();
+        assert!(has_memory(&sub, &home));
+        std::fs::remove_file(sub.join("solution.toml")).unwrap();
+        std::fs::create_dir_all(repo.join(".zeroaimemory")).unwrap();
+        assert!(has_memory(&sub, &home));
     }
 
     #[test]

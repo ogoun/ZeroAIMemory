@@ -281,8 +281,9 @@ pub struct UrlReport {
     pub exclude_ok: bool,
     /// Проверка git после записи исключения: `Some(true)` — `CLAUDE.local.md` исключён.
     pub excluded: Option<bool>,
-    /// Подключается Codex (`--agent codex|both`).
-    pub codex: bool,
+    /// Агент блока в AGENTS.md (`--agent codex|both` — Codex, `kimi` — Kimi Code, M8); у
+    /// `claude` — нет.
+    pub agents_md: Option<&'static str>,
     /// Блок Claude Code — в `CLAUDE.local.md` (`--block-to local`, M7.6 §9.5 п. 1).
     pub block_local: bool,
     /// Блок перенесён из `CLAUDE.md` в `CLAUDE.local.md`.
@@ -290,7 +291,7 @@ pub struct UrlReport {
 }
 
 impl UrlReport {
-    pub fn new(mode: UrlTo, codex: bool) -> UrlReport {
+    pub fn new(mode: UrlTo, agents_md: Option<&'static str>) -> UrlReport {
         UrlReport {
             mode,
             tracked: Vec::new(),
@@ -300,7 +301,7 @@ impl UrlReport {
             exclude: Exclude::Done,
             exclude_ok: false,
             excluded: None,
-            codex,
+            agents_md,
             block_local: false,
             moved: false,
         }
@@ -338,11 +339,11 @@ impl UrlReport {
                     println!("Адрес сервера — в {LOCAL_MD}, в блоке его нет (--url-to local).");
                     self.print_exclude(root);
                 }
-                if self.codex {
+                if let Some(agent) = self.agents_md {
                     // `locate::resolve` от агента не зависит: хуки Codex и `zam mcp` читают
                     // CLAUDE.local.md; не видит адреса только сам агент (финальное ревью M6.6, M2)
                     eprintln!(
-                        "предупреждение: {LOCAL_MD} агент Codex не читает и адреса сервера в \
+                        "предупреждение: {LOCAL_MD} агент {agent} не читает и адреса сервера в \
                          контексте не увидит (как и при --url-to home); zam, хуки и zam mcp адрес \
                          находят — поиск адреса от агента не зависит"
                     );
@@ -538,7 +539,7 @@ mod tests {
     #[test]
     fn exclude_message_after_write() {
         let root = Path::new("/p");
-        let mut r = UrlReport::new(UrlTo::Local, false);
+        let mut r = UrlReport::new(UrlTo::Local, None);
         r.exclude = Exclude::Add {
             path: root.join(".git/info/exclude"),
             text: String::new(),

@@ -3,7 +3,8 @@
 //! Журнал агента (`transcript_path` во входе хука) читается без LLM: с конца, блоками по
 //! [`BLOCK`] байт, не больше `tail_kb` КиБ; первая, обрезанная строка отбрасывается. Строки
 //! проходят предфильтр по подстроке ([`AgentKind::prefilter`]) и только потом разбираются
-//! адаптером формата ([`claude`], [`codex`]). Адаптер берёт **белый список**: конспект сжатия,
+//! адаптером формата ([`claude`], [`codex`], [`kimi`] — Kimi Code, M8: `transcript_path` во
+//! входе хука Kimi 2.7.3 нет, журнал находит [`kimi::find_wire`]). Адаптер берёт **белый список**: конспект сжатия,
 //! запросы человека, изменённые файлы (относительно корня решения), команды (первая строка, исход).
 //!
 //! Всё — в отдельном потоке с жёстким сроком ([`take`]): открытие, чтение, разбор, маскировка.
@@ -27,6 +28,7 @@
 
 mod claude;
 mod codex;
+pub mod kimi;
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -39,6 +41,7 @@ use zam_core::snapshot::{SnapCommand, SnapStatus, SnapTrigger, SnapshotData};
 
 pub use claude::ClaudeAdapter;
 pub use codex::CodexAdapter;
+pub use kimi::KimiAdapter;
 
 /// Блок чтения с конца файла.
 pub const BLOCK: usize = 64 * 1024;
@@ -76,6 +79,8 @@ pub const ENVELOPE_RESERVE: usize = 256;
 pub enum AgentKind {
     Claude,
     Codex,
+    /// Kimi Code (`wire.jsonl`, M8).
+    Kimi,
 }
 
 impl AgentKind {
@@ -83,11 +88,12 @@ impl AgentKind {
         match self {
             AgentKind::Claude => "claude",
             AgentKind::Codex => "codex",
+            AgentKind::Kimi => "kimi",
         }
     }
 
     pub fn parse(s: &str) -> Option<Self> {
-        [AgentKind::Claude, AgentKind::Codex]
+        [AgentKind::Claude, AgentKind::Codex, AgentKind::Kimi]
             .into_iter()
             .find(|a| a.as_str() == s)
     }
@@ -99,13 +105,15 @@ impl AgentKind {
         match self {
             AgentKind::Claude => &claude::PREFILTER,
             AgentKind::Codex => &codex::PREFILTER,
+            AgentKind::Kimi => &kimi::PREFILTER,
         }
     }
 
-    /// Нужна ли первая строка файла вне окна: у Codex там `session_meta` (id и `cwd` сессии);
-    /// у Claude первая строка — обычная старая запись, вне окна она не берётся.
+    /// Нужна ли первая строка файла вне окна: у Codex там `session_meta` (id и `cwd` сессии), у
+    /// Kimi — `metadata` (версия формата); у Claude первая строка — обычная старая запись, вне
+    /// окна она не берётся.
     fn reads_head(self) -> bool {
-        matches!(self, AgentKind::Codex)
+        matches!(self, AgentKind::Codex | AgentKind::Kimi)
     }
 
     /// Строка для адаптера из первой строки файла (`cut` — прочитано только начало): у Codex —
@@ -114,6 +122,16 @@ impl AgentKind {
         match self {
             AgentKind::Claude => None,
             AgentKind::Codex => codex::head_line(head, cut),
+            AgentKind::Kimi => kimi::head_line(head, cut),
+        }
+    }
+
+    /// Время строки журнала: `timestamp` (RFC 3339) у Claude Code и Codex, `time` (мс Unix) у
+    /// Kimi Code.
+    fn line_time(self, line: &str) -> Option<String> {
+        match self {
+            AgentKind::Claude | AgentKind::Codex => line_time(line),
+            AgentKind::Kimi => kimi::line_time(line),
         }
     }
 
@@ -121,6 +139,7 @@ impl AgentKind {
         match self {
             AgentKind::Claude => Box::new(ClaudeAdapter::new(root, session)),
             AgentKind::Codex => Box::new(CodexAdapter::new(root)),
+            AgentKind::Kimi => Box::new(KimiAdapter::new(root, session)),
         }
     }
 }
@@ -139,6 +158,10 @@ pub struct Snapshot {
     /// Скан секретов упёрся в `FIXPOINT_MAX` хотя бы в одном поле (`secrets_scan_depth`, без текста).
     #[serde(skip)]
     pub scan_depth_capped: bool,
+    /// Версия формата журнала, если агент её пишет (Kimi Code — `metadata.protocol_version`):
+    /// для строки журнала хуков о неразобранных строках.
+    #[serde(skip)]
+    pub format_version: Option<String>,
     pub data: SnapshotData,
 }
 
@@ -148,6 +171,10 @@ pub trait TranscriptAdapter: Send {
     /// Строк, прошедших предфильтр, но не разобранных (битый JSON, не тот тип поля).
     fn skipped(&self) -> u32;
     fn session_hint(&self) -> Option<String>;
+    /// Версия формата журнала (Kimi Code — `protocol_version` первой строки); нет — `None`.
+    fn format_version(&self) -> Option<String> {
+        None
+    }
     fn finish(self: Box<Self>) -> SnapshotData;
 }
 
@@ -251,7 +278,7 @@ fn build(path: &Path, o: &TakeOpts, start: Instant) -> Taken {
     let len = meta.as_ref().map_or(0, |m| m.len());
     let tail = meta
         .as_ref()
-        .and_then(|_| read_tail(path, o.tail_kb as usize * 1024, soft, o.agent.reads_head()));
+        .and_then(|_| read_tail(path, o.tail_kb as usize * 1024, soft, o.agent));
     let Some(tail) = tail else {
         // журнала нет — снимок из конспекта входа хука, если он есть
         let Some(summary) = summary else {
@@ -268,6 +295,7 @@ fn build(path: &Path, o: &TakeOpts, start: Instant) -> Taken {
             skipped: 0,
             session_hint: None,
             scan_depth_capped: false,
+            format_version: None,
             data: SnapshotData {
                 compact_summary: Some(summary.to_string()),
                 ..SnapshotData::default()
@@ -319,14 +347,17 @@ fn build(path: &Path, o: &TakeOpts, start: Instant) -> Taken {
     }
     let skipped = skipped + adapter.skipped();
     let session_hint = adapter.session_hint();
+    let format_version = adapter.format_version();
     let mut data = adapter.finish();
     if let Some(t) = summary {
         data.compact_summary = Some(t.to_string());
     }
     // даты сессии (M7.6 §9.4 п. 5): первая строка журнала со временем — из головы, последняя —
     // из хвоста; хвост прочитан с начала файла — голова в нём же
-    data.started_at = tail.started.or_else(|| first_time(&tail.buf, false));
-    data.ended_at = first_time(&tail.buf, true);
+    data.started_at = tail
+        .started
+        .or_else(|| first_time(&tail.buf, false, o.agent));
+    data.ended_at = first_time(&tail.buf, true, o.agent);
     let snap = Snapshot {
         trigger: o.trigger,
         agent: o.agent,
@@ -338,6 +369,7 @@ fn build(path: &Path, o: &TakeOpts, start: Instant) -> Taken {
         skipped,
         session_hint,
         scan_depth_capped: false,
+        format_version,
         data,
     };
     Taken::Snap(Box::new(mask_and_limit(snap, o.max_bytes)), len)
@@ -372,9 +404,13 @@ pub fn line_time(line: &str) -> Option<String> {
 }
 
 /// Время первой (`last = false`) или последней (`true`) строки `buf` со временем
-/// ([`line_time`]); недописанная или обрезанная строка не разбирается и пропускается.
-fn first_time(buf: &[u8], last: bool) -> Option<String> {
-    let time = |raw: &[u8]| std::str::from_utf8(raw).ok().and_then(line_time);
+/// ([`AgentKind::line_time`]); недописанная или обрезанная строка не разбирается и пропускается.
+fn first_time(buf: &[u8], last: bool, agent: AgentKind) -> Option<String> {
+    let time = |raw: &[u8]| {
+        std::str::from_utf8(raw)
+            .ok()
+            .and_then(|l| agent.line_time(l))
+    };
     let mut lines = buf.split(|&b| b == b'\n');
     if last {
         lines.rev().find_map(time)
@@ -386,7 +422,8 @@ fn first_time(buf: &[u8], last: bool) -> Option<String> {
 /// Хвост файла не больше `max` байт, начиная с целой строки; чтение с конца блоками по
 /// [`BLOCK`]. Срок `soft` вышел — отдаётся уже прочитанное (новейшее) и признак опоздания.
 /// Окно не с начала файла — первая строка читается отдельно, одним коротким чтением с нуля.
-fn read_tail(path: &Path, max: usize, soft: Instant, want_head: bool) -> Option<Tail> {
+fn read_tail(path: &Path, max: usize, soft: Instant, agent: AgentKind) -> Option<Tail> {
+    let want_head = agent.reads_head();
     let mut f = File::open(path).ok()?;
     let meta = f.metadata().ok()?;
     if !meta.is_file() {
@@ -424,7 +461,7 @@ fn read_tail(path: &Path, max: usize, soft: Instant, want_head: bool) -> Option<
         }
         // голова журнала — одно короткое чтение с нуля: первая строка (Codex) и начало сессии
         if !late && let Some(raw) = read_head_bytes(&mut f, pos) {
-            started = first_time(&raw, false);
+            started = first_time(&raw, false, agent);
             if want_head {
                 head = head_line(raw);
             }

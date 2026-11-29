@@ -374,7 +374,8 @@ enum Cmd {
         /// Токен (сохраняется в ~/.zeroaimemory/config.toml по адресу сервера, не в файлы проекта)
         #[arg(long)]
         token: Option<String>,
-        /// Агент: claude (CLAUDE.md), codex (AGENTS.md), both
+        /// Агент: claude (CLAUDE.md), codex (AGENTS.md), both, kimi (AGENTS.md, хуки — в
+        /// ~/.kimi-code/config.toml)
         #[arg(long, value_enum, default_value = "claude")]
         agent: cmd::init::InitAgent,
         /// Не ставить хуки
@@ -1560,10 +1561,11 @@ enum SessionsCmd {
     /// Снимок сессии из журнала агента (запросы, файлы, команды, хвост конспекта — после
     /// маскировки секретов): для агентов без хуков и ручного снимка
     Snapshot {
-        /// Журнал агента (Claude Code — ~/.claude/projects/…/<uuid>.jsonl, Codex — rollout-*.jsonl)
+        /// Журнал агента (Claude Code — ~/.claude/projects/…/<uuid>.jsonl, Codex — rollout-*.jsonl,
+        /// Kimi Code — ~/.kimi-code/sessions/…/agents/main/wire.jsonl)
         #[arg(long)]
         transcript: PathBuf,
-        /// Формат журнала: claude | codex (иначе — по первой строке)
+        /// Формат журнала: claude | codex | kimi (иначе — по первой строке)
         #[arg(long)]
         format: Option<String>,
         /// Id сессии (иначе ZAM_SESSION_ID, иначе id из журнала)

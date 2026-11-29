@@ -6888,7 +6888,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.0.20-m7.7"
+version = "0.0.21-m8"
 dependencies = [
  "anyhow",
  "blake3",
@@ -6947,7 +6947,7 @@ dependencies = [
 
 [[package]]
 name = "zam-cli"
-version = "0.0.20-m7.7"
+version = "0.0.21-m8"
 dependencies = [
  "assert_cmd",
  "axum",
@@ -6962,6 +6962,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "toml",
+ "toml_edit 0.22.27",
  "ureq",
  "windows",
  "zam-code",
@@ -6976,7 +6977,7 @@ dependencies = [
 
 [[package]]
 name = "zam-code"
-version = "0.0.20-m7.7"
+version = "0.0.21-m8"
 dependencies = [
  "blake3",
  "proptest",
@@ -6996,7 +6997,7 @@ dependencies = [
 
 [[package]]
 name = "zam-core"
-version = "0.0.20-m7.7"
+version = "0.0.21-m8"
 dependencies = [
  "rand 0.9.5",
  "rusqlite",
@@ -7008,7 +7009,7 @@ dependencies = [
 
 [[package]]
 name = "zam-docs"
-version = "0.0.20-m7.7"
+version = "0.0.21-m8"
 dependencies = [
  "encoding_rs",
  "fast_image_resize",
@@ -7024,7 +7025,7 @@ dependencies = [
 
 [[package]]
 name = "zam-fetch"
-version = "0.0.20-m7.7"
+version = "0.0.21-m8"
 dependencies = [
  "flate2",
  "lzma-rust2",
@@ -7039,7 +7040,7 @@ dependencies = [
 
 [[package]]
 name = "zam-index"
-version = "0.0.20-m7.7"
+version = "0.0.21-m8"
 dependencies = [
  "blake3",
  "fs4",
@@ -7069,7 +7070,7 @@ dependencies = [
 
 [[package]]
 name = "zam-markdown"
-version = "0.0.20-m7.7"
+version = "0.0.21-m8"
 dependencies = [
  "ammonia",
  "comrak",
@@ -7088,7 +7089,7 @@ dependencies = [
 
 [[package]]
 name = "zam-ml"
-version = "0.0.20-m7.7"
+version = "0.0.21-m8"
 dependencies = [
  "half 2.7.1",
  "lru",
@@ -7107,7 +7108,7 @@ dependencies = [
 
 [[package]]
 name = "zam-search"
-version = "0.0.20-m7.7"
+version = "0.0.21-m8"
 dependencies = [
  "blake3",
  "globset",
@@ -7120,7 +7121,7 @@ dependencies = [
 
 [[package]]
 name = "zam-secrets"
-version = "0.0.20-m7.7"
+version = "0.0.21-m8"
 dependencies = [
  "comrak",
  "proptest",
@@ -7130,7 +7131,7 @@ dependencies = [
 
 [[package]]
 name = "zam-server"
-version = "0.0.20-m7.7"
+version = "0.0.21-m8"
 dependencies = [
  "anyhow",
  "argon2",
@@ -7190,7 +7191,7 @@ dependencies = [
 
 [[package]]
 name = "zam-store"
-version = "0.0.20-m7.7"
+version = "0.0.21-m8"
 dependencies = [
  "base64 0.22.1",
  "blake3",

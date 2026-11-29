@@ -110,6 +110,7 @@
 | `proposals_workbench` | M7.7 §13.3 | Рабочее место разбора «Предложений»: у карточки уборки — `related` и `record_facts` (живое состояние записей, ссылки на файлы, связанные записи), операция `confirm` (гипотеза → `theorem` с доказательством-ссылкой), `verify_refs` у «Применить» (`append`, `confirm`) и «Отклонить» («Запись верна») кандидата `stale` — ответ `verified`; у кандидата в Rules — `overlap` и пространство источников, «Дописать в правило» — `accept {append_to}` (раздел «Рабочее место разбора предложений» ниже). |
 | `proposals_explain` | M7.7 §13.4 | «Объяснить» в «Предложениях»: `POST /proposals/{id}/explain {buttons?, again?}` — понятное человеку объяснение предложения подключённой моделью (сервер ждёт ответа) или агентом (работа вида `explain` в очередь), `POST /proposals/{id}/explain/cancel` — «Отмена»; у карточки `GET /proposals/{id}` — поле `explain` (режим, расход за сутки, сохранённое объяснение, последняя работа); ключ `[works] explain_daily`; «Запись верна» снимает только текущее подозрение (раздел «Объяснить и подтверждение записи» ниже). Сервер без флага на маршрут отвечает 404, поля нет. |
 | `search_terms_first` | M7.7 §13.7 | Термины словаря первыми в выдаче `POST /search` (`brief`, `notes`, `chunks`; MCP `memory_search` и `zam search` — тот же код), формат ответа прежний: имя или псевдоним действующего термина области поиска есть в запросе целым словом или фразой (аббревиатура — с учётом регистра, код и идентификаторы — не в счёт) — карточка термина из найденных кандидатов идёт первой, сразу после выжимок `kind: "cache"`; не больше двух терминов, между ними — по `score`; `score` прежний, поэтому `items` с флагом могут идти не по убыванию `score`; термин занимает место в `top_k` и `budget_tokens`. Ключ `search.terms_first` (`ZAM_SEARCH__TERMS_FIRST`; по умолчанию `true`, `false` — общий порядок). Сервер без флага порядок по терминам не меняет. |
+| `agent_kimi` | M8 §2 | Kimi Code в «Подключении агента»: `GET /agent-setup?agent=kimi` — блок `AGENTS.md` (шаблон Codex), `kimi_mcp_json` (фрагмент `.kimi-code/mcp.json` вместо `mcp_json`), `kimi_config` (текст `[[hooks]]` пользовательского `~/.kimi-code/config.toml`), `init_cmd` с `--agent kimi` (раздел «Kimi Code» ниже). Сервер без флага на `agent=kimi` отвечает 400; WebUI без флага вариант не включает. |
 
 Правило для разработки сервера: задача, которая вводит возможность или ключ конфигурации,
 добавляет строку в `FEATURES` (`crates/zam-server/src/api/health.rs`) и строку в эту таблицу;
@@ -1349,6 +1350,34 @@ next}`, новые первыми; фильтры — запросом к сер
   разрешит снова — режим модели действует без правки пользователя. Без DNS: имя — по классу,
   сохранённому при закреплении; имя, которое теперь разрешается в запрещённый адрес, —
   пауза `blocked` при обращении, как раньше.
+
+## Kimi Code (`agent_kimi`)
+
+С M8 (волна 1, спецификация `docs/specs/2026-11-29-m8-agents.md`, флаг `agent_kimi`).
+`GET /api/v1/agent-setup?agent=kimi` отвечает как для Codex, кроме фрагментов:
+
+- `block` — шаблон Codex (`agent_setup.template.codex.<lang>`): у Kimi Code и Codex общий
+  `AGENTS.md`, своего шаблона у Kimi нет (ключей `kimi.*` в `GET /admin/settings` нет,
+  `PATCH` с ними — 400);
+- `kimi_mcp_json` (при `mcp=true`, вместо `mcp_json`) — `{"mcpServers": {"zeroaimemory":
+  {"command": "zam", "args": ["mcp"]}}}` для `.kimi-code/mcp.json` проекта (форма документации
+  Kimi, без `type`);
+- `kimi_config` (при `hooks=true`) — строка TOML: записи `[[hooks]]` пользовательского
+  `~/.kimi-code/config.toml` только с полями `event`, `matcher`, `command`, `timeout` (схема Kimi
+  строгая); команды `zam hook <команда> --agent kimi`, события `SessionStart`,
+  `UserPromptSubmit`, `PreToolUse` (`^(Write|Edit|Bash)$`), `PostToolUse`
+  (`^(Read|Write|Edit|Bash|mcp__zeroaimemory__memory_log)$`), `PostToolUseFailure` (`^Bash$`),
+  `SubagentStart`, `Stop`, `PreCompact`, `PostCompact`, `SessionEnd`; тайм-ауты — как у Claude
+  Code (1 с у `pre-tool` и `post-tool` успеха, 2 с у остальных). Хуки Kimi общие для всех
+  проектов пользователя: `zam hook … --agent kimi` в проекте без памяти молчит без сети;
+- `init_cmd` — `zam init … --agent kimi`; `local=true` — как у Codex (блок без адреса,
+  `--url-to home --exclude-local`); `migrate=true` — задание на перенос с разделами про память
+  и журналы Kimi.
+
+Клиент: `zam hook <команда> --agent kimi` (вывод — простой текст; блок `Stop` —
+`{"hookSpecificOutput": {"permissionDecision": "deny", "permissionDecisionReason": "…"}}`),
+`zam init --agent kimi`, `zam session snapshot --format kimi`. Сессии хуков Kimi регистрируются
+агентом `kimi-code`, снимок — `agent: kimi`.
 
 ## Итоги внутренних работ (`works_result_reasons`)
 

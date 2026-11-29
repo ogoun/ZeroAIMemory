@@ -86,6 +86,7 @@ pub const FEATURES: &[&str] = &[
     "proposals_workbench",
     "proposals_explain",
     "search_terms_first",
+    "agent_kimi",
 ];
 
 /// Версии компонентов, которые узнаются один раз при старте (`AppState::components`).

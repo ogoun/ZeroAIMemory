@@ -18,8 +18,8 @@ pub struct Proc {
 }
 
 /// Имена процессов агента (без расширения, нижний регистр): Codex, Claude Code (родной
-/// бинарник и Node.js).
-pub const AGENT_PROC_NAMES: [&str; 3] = ["codex", "claude", "node"];
+/// бинарник и Node.js), Kimi Code (`kimi.exe` 2.7.3 — родной бинарник, M8).
+pub const AGENT_PROC_NAMES: [&str; 4] = ["codex", "claude", "node", "kimi"];
 
 /// Процесс агента по имени ([`AGENT_PROC_NAMES`]): точное имя или имя с суффиксом через `-`
 /// (`codex-x86_64-pc-windows-msvc`, `claude-2.1`) — сборки агентов называют бинарник по-разному.

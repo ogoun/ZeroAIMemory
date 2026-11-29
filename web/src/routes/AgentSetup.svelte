@@ -15,13 +15,16 @@
   // возвращаются к заглушке. Галочка «Подключить локально» (M7.6 §9.5 п. 3, признак
   // `agent_setup_local`) — подключение без следа в репозитории: у Claude Code блок и адрес — в
   // CLAUDE.local.md, у прочих — блок без адреса; файлы подключения — в .git/info/exclude.
+  // Kimi Code (M8, признак `agent_kimi`): блок — в AGENTS.md (шаблон Codex), MCP — в
+  // `.kimi-code/mcp.json`, хуки — в пользовательский `~/.kimi-code/config.toml`: они общие для всех
+  // проектов пользователя — об этом предупреждение рядом с выбором агента и у фрагмента хуков.
   import { onMount } from 'svelte';
   import Prompt, { type Ask } from '../components/Prompt.svelte';
   import TokenNameField from '../components/TokenNameField.svelte';
   import TokenShown from '../components/TokenShown.svelte';
   import {
-    AGENT_KINDS,
     ApiError,
+    SETUP_AGENT_KINDS,
     HOOK_KINDS,
     agentSetup,
     errorText,
@@ -62,9 +65,18 @@
     claude: 'Claude Code (CLAUDE.md)',
     agents: 'AGENTS.md (Codex, Cursor и др.)',
     codex: 'Codex (AGENTS.md и хуки Codex)',
+    kimi: 'Kimi Code (AGENTS.md и хуки Kimi)',
   };
   /** Агент в названии токена по умолчанию. */
-  const AGENT_SHORT: Record<AgentKind, string> = { claude: 'Claude Code', agents: 'AGENTS.md', codex: 'Codex' };
+  const AGENT_SHORT: Record<AgentKind, string> = {
+    claude: 'Claude Code',
+    agents: 'AGENTS.md',
+    codex: 'Codex',
+    kimi: 'Kimi Code',
+  };
+  /** Предупреждение у фрагмента хуков Kimi Code (M8). */
+  const KIMI_HOOKS_NOTE =
+    'Хуки Kimi Code — только пользовательские: zam init пишет их в ~/.kimi-code/config.toml (копия прежнего файла — config.toml.bak-zam), и они общие для всех проектов пользователя. В проекте без памяти (нет .zeroaimemory/ и solution.toml) хуки молчат.';
   const HOOK_TITLE: Record<HookKind, string> = {
     session_start: 'Дайджест при старте сессии (SessionStart)',
     prompt: 'Подсказки к запросу пользователя (UserPromptSubmit)',
@@ -106,6 +118,8 @@
   let localOk = $state<boolean | null>(null);
   /** Ответ на экране получен с `local=true` (подпись блока — по нему, а не по галочке). */
   let shownLocal = $state(false);
+  /** Сервер умеет Kimi Code (`agent_kimi`); `null` — ещё не узнали. */
+  let kimiOk = $state<boolean | null>(null);
 
   let setup = $state<AgentSetup | null>(null);
   let error = $state('');
@@ -335,7 +349,7 @@
     const s = setup && issued ? withToken(setup, issued.plaintext) : setup;
     if (!s) return [];
     const blockFile = s.agent === 'claude' ? (shownLocal ? 'CLAUDE.local.md' : 'CLAUDE.md') : 'AGENTS.md';
-    const out: { key: string; title: string; file?: string; text: string }[] = [
+    const out: { key: string; title: string; file?: string; text: string; note?: string }[] = [
       { key: 'block', title: 'Текст для ' + blockFile, file: blockFile, text: s.block },
     ];
     if (s.solution_toml)
@@ -345,6 +359,16 @@
       out.push({ key: 'hooks', title: 'Хуки Claude Code', file: '.claude/settings.json', text: json(s.claude_settings) });
     if (s.codex_hooks)
       out.push({ key: 'hooks', title: 'Хуки Codex', file: '.codex/hooks.json', text: json(s.codex_hooks) });
+    if (s.kimi_mcp_json)
+      out.push({ key: 'mcp', title: 'Фрагмент .kimi-code/mcp.json', file: '.kimi-code/mcp.json', text: json(s.kimi_mcp_json) });
+    if (s.kimi_config)
+      out.push({
+        key: 'hooks',
+        title: 'Хуки Kimi Code',
+        file: '~/.kimi-code/config.toml',
+        text: s.kimi_config,
+        note: KIMI_HOOKS_NOTE,
+      });
     out.push(
       { key: 'install-win', title: 'Установка zam — Windows (PowerShell)', text: s.install.windows },
       { key: 'install-linux', title: 'Установка zam — Linux', text: s.install.linux },
@@ -363,10 +387,12 @@
       .then((f) => {
         migrateOk = f.includes('agent_setup_migrate');
         localOk = f.includes('agent_setup_local');
+        kimiOk = f.includes('agent_kimi');
       })
       .catch(() => {
         migrateOk = false;
         localOk = false;
+        kimiOk = false;
       });
   });
 </script>
@@ -397,9 +423,20 @@
 
     <fieldset>
       <legend>Агент</legend>
-      {#each AGENT_KINDS as a (a)}
-        <label class="opt"><input type="radio" name="agent" value={a} bind:group={agent} /> {AGENT_TITLE[a]}</label>
+      {#each SETUP_AGENT_KINDS as a (a)}
+        <label class="opt">
+          <input type="radio" name="agent" value={a} bind:group={agent} disabled={a === 'kimi' && kimiOk === false} />
+          {AGENT_TITLE[a]}
+          {#if a === 'kimi' && kimiOk === false}<span class="muted small">— сервер без Kimi Code: обновите сервер</span>{/if}
+        </label>
       {/each}
+      {#if agent === 'kimi'}
+        <p class="warn small" role="note" data-testid="kimi-note">
+          Kimi Code: блок — в AGENTS.md (тот же, что у Codex), MCP — в .kimi-code/mcp.json проекта (Kimi берёт его
+          после доверия проекту), хуки — в ~/.kimi-code/config.toml: они общие для всех проектов пользователя.
+          Подсказки хуков Kimi показывает со следующим запросом пользователя.
+        </p>
+      {/if}
     </fieldset>
 
     <fieldset>
@@ -454,7 +491,9 @@
 
     <fieldset>
       <legend>Опции</legend>
-      <label class="opt"><input type="checkbox" bind:checked={mcp} /> MCP (<code>.mcp.json</code>)</label>
+      <label class="opt">
+        <input type="checkbox" bind:checked={mcp} /> MCP (<code>{agent === 'kimi' ? '.kimi-code/mcp.json' : '.mcp.json'}</code>)
+      </label>
       <label class="opt">
         <input type="checkbox" bind:checked={hooks} disabled={agent === 'agents'} /> Хуки
         {#if agent === 'agents'}<span class="muted small">— у AGENTS.md без Codex хуков нет</span>{/if}
@@ -536,6 +575,7 @@
           {#if b.file}<code class="muted small">{b.file}</code>{/if}
           <button type="button" class="copy" onclick={() => copy(b.key, b.text)}>{copied === b.key ? 'Скопировано' : 'Копировать'}</button>
         </header>
+        {#if b.note}<p class="warn small" role="note">{b.note}</p>{/if}
         <pre>{b.text}</pre>
         {#if copied === b.key}<p class="muted small" role="status">Скопировано в буфер обмена.</p>{/if}
         {#if copyHint === b.key}<p class="error small" role="alert">Не удалось скопировать автоматически: выделите текст и нажмите Ctrl+C.</p>{/if}

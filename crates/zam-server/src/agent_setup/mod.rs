@@ -1,5 +1,9 @@
 //! Подключение агента (§14, §15.5): блок инструкции для CLAUDE.md / AGENTS.md, фрагменты
-//! `.mcp.json`, `.claude/settings.json`, `.codex/hooks.json`, команды установки `zam`.
+//! `.mcp.json`, `.claude/settings.json`, `.codex/hooks.json`, `.kimi-code/mcp.json` и `[[hooks]]`
+//! пользовательского `~/.kimi-code/config.toml` (Kimi Code, M8), команды установки `zam`.
+//!
+//! - **Kimi Code** (`kimi`, M8): блок — шаблон Codex ([`AgentKind::template_agent`]: тот же
+//!   `AGENTS.md`, иначе два агента спорили бы о блоке одного файла); своего шаблона у Kimi нет.
 //!
 //! - **Шаблоны** хранятся в `settings` (`agent_setup.template.<agent>.<lang>`, строка; `null` или
 //!   нет ключа — шаблон по умолчанию из [`templates`]); их правит администратор
@@ -29,28 +33,46 @@ pub const TEMPLATE_MAX_BYTES: usize = 16 * 1024;
 pub const BEGIN: &str = "<!-- zeroaimemory:begin";
 pub const END: &str = "<!-- zeroaimemory:end -->";
 
-/// Для кого блок: Claude Code (CLAUDE.md), AGENTS.md (Codex, Cursor и др.) или Codex
-/// (AGENTS.md и хуки Codex).
+/// Для кого блок: Claude Code (CLAUDE.md), AGENTS.md (Codex, Cursor и др.), Codex (AGENTS.md и
+/// хуки Codex) или Kimi Code (AGENTS.md, `.kimi-code/mcp.json` и хуки Kimi, M8).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentKind {
     Claude,
     Agents,
     Codex,
+    Kimi,
 }
 
 impl AgentKind {
-    pub const ALL: [AgentKind; 3] = [AgentKind::Claude, AgentKind::Agents, AgentKind::Codex];
+    pub const ALL: [AgentKind; 4] = [
+        AgentKind::Claude,
+        AgentKind::Agents,
+        AgentKind::Codex,
+        AgentKind::Kimi,
+    ];
+    /// Агенты со своим шаблоном блока (`agent_setup.template.<agent>.<lang>`, «Настройки →
+    /// Шаблон инструкции»): Kimi Code берёт шаблон Codex.
+    pub const TEMPLATED: [AgentKind; 3] = [AgentKind::Claude, AgentKind::Agents, AgentKind::Codex];
 
     pub fn as_str(self) -> &'static str {
         match self {
             AgentKind::Claude => "claude",
             AgentKind::Agents => "agents",
             AgentKind::Codex => "codex",
+            AgentKind::Kimi => "kimi",
         }
     }
 
     pub fn parse(s: &str) -> Option<AgentKind> {
         AgentKind::ALL.into_iter().find(|a| a.as_str() == s)
+    }
+
+    /// Чей шаблон блока берёт агент: у Kimi Code — Codex (общий `AGENTS.md`, M8).
+    pub fn template_agent(self) -> AgentKind {
+        match self {
+            AgentKind::Kimi => AgentKind::Codex,
+            a => a,
+        }
     }
 }
 
@@ -76,9 +98,13 @@ impl Lang {
     }
 }
 
-/// Ключ шаблона в `settings`.
+/// Ключ шаблона в `settings` (Kimi Code — ключ Codex, [`AgentKind::template_agent`]).
 pub fn template_key(agent: AgentKind, lang: Lang) -> String {
-    format!("{TEMPLATE_PREFIX}{}.{}", agent.as_str(), lang.as_str())
+    format!(
+        "{TEMPLATE_PREFIX}{}.{}",
+        agent.template_agent().as_str(),
+        lang.as_str()
+    )
 }
 
 /// Шаблон по умолчанию.
@@ -229,6 +255,15 @@ pub const CLAUDE_POST_TOOL: &str =
     "Read|Write|Edit|MultiEdit|NotebookEdit|Bash|mcp__zeroaimemory__memory_log";
 /// Matcher `PreToolUse` и `PostToolUse` Codex: команды и правки (`apply_patch`).
 pub const CODEX_TOOLS: &str = "Bash|apply_patch";
+/// Matcher `PreToolUse` Kimi Code (M8; regex без якорей у Kimi — якоря в шаблоне): правки и
+/// команды, как у Claude Code; запуска субагента нет — пакет `SubagentStart` до субагента Kimi не
+/// доходит.
+pub const KIMI_PRE_TOOL: &str = "^(Write|Edit|Bash)$";
+/// Matcher `PostToolUse` Kimi Code: чтение и правки файлов, команды и запись в память через MCP
+/// (имена MCP у Kimi — `mcp__<сервер>__<инструмент>`, как у Claude Code).
+pub const KIMI_POST_TOOL: &str = "^(Read|Write|Edit|Bash|mcp__zeroaimemory__memory_log)$";
+/// Matcher `PostToolUseFailure` Kimi Code — как у Claude Code: ошибки команд.
+pub const KIMI_POST_TOOL_FAILURE: &str = "^Bash$";
 
 /// Фрагмент `.claude/settings.json` (§15.5, M4.5 §11): exec form, `timeout` в секундах — 1 у
 /// `pre-tool` и `post-tool` успеха (бюджет 50 мс, без сети), 2 у остальных. Ошибка инструмента
@@ -268,6 +303,55 @@ pub fn codex_hooks() -> Value {
         "PreCompact": group(None, h("checkpoint", 2)),
         "SessionEnd": group(None, h("checkpoint", 2)),
     }})
+}
+
+/// Записи `[[hooks]]` Kimi Code (M8): событие, matcher, команда `zam hook <kind> --agent kimi` и
+/// тайм-аут, с — как у Claude Code (1 у `pre-tool` и `post-tool` успеха, 2 у остальных).
+pub fn kimi_hooks() -> Vec<(&'static str, Option<&'static str>, &'static str, u32)> {
+    vec![
+        ("SessionStart", None, "session-start", 2),
+        ("UserPromptSubmit", None, "prompt", 2),
+        ("PreToolUse", Some(KIMI_PRE_TOOL), "pre-tool", 1),
+        ("PostToolUse", Some(KIMI_POST_TOOL), "post-tool", 1),
+        (
+            "PostToolUseFailure",
+            Some(KIMI_POST_TOOL_FAILURE),
+            "post-tool",
+            2,
+        ),
+        ("SubagentStart", None, "subagent-start", 2),
+        ("Stop", None, "checkpoint", 2),
+        ("PreCompact", None, "checkpoint", 2),
+        ("PostCompact", None, "checkpoint", 2),
+        ("SessionEnd", None, "checkpoint", 2),
+    ]
+}
+
+/// Фрагмент пользовательского `~/.kimi-code/config.toml` (M8): `[[hooks]]` только с полями,
+/// которые принимает Kimi (`event`, `matcher`, `command`, `timeout`; схема строгая — лишнее поле
+/// ломает загрузку файла). Хуки Kimi общие для всех проектов пользователя: в проекте без памяти
+/// `zam hook` молчит. Его сливает с файлом `zam init --agent kimi`.
+pub fn kimi_config() -> String {
+    let mut s = String::new();
+    for (i, (event, matcher, kind, timeout)) in kimi_hooks().into_iter().enumerate() {
+        if i > 0 {
+            s.push('\n');
+        }
+        s.push_str(&format!("[[hooks]]\nevent = \"{event}\"\n"));
+        if let Some(m) = matcher {
+            s.push_str(&format!("matcher = \"{m}\"\n"));
+        }
+        s.push_str(&format!(
+            "command = \"zam hook {kind} --agent kimi\"\ntimeout = {timeout}\n"
+        ));
+    }
+    s
+}
+
+/// Фрагмент `.kimi-code/mcp.json` проекта (M8): stdio-сервер `zam mcp` в форме документации Kimi
+/// (`command`, `args`, без `type`). Kimi читает файл проекта после доверия проекту.
+pub fn kimi_mcp_json() -> Value {
+    json!({"mcpServers": {"zeroaimemory": {"command": "zam", "args": ["mcp"]}}})
 }
 
 /// Фрагмент `.mcp.json` (Claude Code): stdio-сервер `zam mcp` (M6 §7.1, ревью задачи 3, I4).
@@ -389,7 +473,7 @@ pub struct InitCmd<'a> {
 fn local_flags(agent: AgentKind) -> &'static str {
     match agent {
         AgentKind::Claude => " --block-to local --exclude-local",
-        AgentKind::Agents | AgentKind::Codex => " --url-to home --exclude-local",
+        AgentKind::Agents | AgentKind::Codex | AgentKind::Kimi => " --url-to home --exclude-local",
     }
 }
 
@@ -420,6 +504,7 @@ fn init_line(c: &InitCmd<'_>, quote: fn(&str) -> String) -> String {
     let agent = match c.agent {
         AgentKind::Claude => "claude",
         AgentKind::Agents | AgentKind::Codex => "codex",
+        AgentKind::Kimi => "kimi",
     };
     s.push_str(&format!(" --agent {agent}"));
     if let Some(sol) = c.solution {
@@ -631,6 +716,45 @@ mod tests {
             assert!(o.status.success(), "{v}");
             assert_eq!(String::from_utf8(o.stdout).unwrap(), v);
         }
+    }
+
+    /// M8: Kimi Code берёт шаблон Codex; фрагмент `config.toml` — TOML с одними полями схемы Kimi.
+    #[test]
+    fn kimi_template_and_config() {
+        for lang in Lang::ALL {
+            assert_eq!(
+                template_key(AgentKind::Kimi, lang),
+                template_key(AgentKind::Codex, lang)
+            );
+        }
+        assert_eq!(AgentKind::parse("kimi"), Some(AgentKind::Kimi));
+        assert!(!AgentKind::TEMPLATED.contains(&AgentKind::Kimi));
+        let doc: toml::Table = toml::from_str(&kimi_config()).unwrap();
+        let hooks = doc["hooks"].as_array().unwrap();
+        assert_eq!(hooks.len(), kimi_hooks().len());
+        for h in hooks {
+            let keys: Vec<&str> = h.as_table().unwrap().keys().map(String::as_str).collect();
+            assert!(
+                keys.iter()
+                    .all(|k| ["event", "matcher", "command", "timeout"].contains(k)),
+                "{keys:?}"
+            );
+        }
+        let c = init_cmd(&InitCmd {
+            url: "http://h:1",
+            token: None,
+            agent: AgentKind::Kimi,
+            solution: None,
+            registered: false,
+            hooks: true,
+            mcp: true,
+            lang: Lang::Ru,
+            local: true,
+        });
+        assert_eq!(
+            c["linux"],
+            "zam init --url 'http://h:1' --agent kimi --url-to home --exclude-local --yes"
+        );
     }
 
     #[test]

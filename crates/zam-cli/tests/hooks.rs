@@ -8259,3 +8259,336 @@ fn insight_with_triggers_marks_cache_stale() {
     ));
     assert_eq!(fetched_at(&p), "1970-01-01T00:00:00Z");
 }
+
+// ---- M8 (волна 1): Kimi Code (`--agent kimi`) ----
+
+/// Хук Kimi Code со щедрым бюджетом и сроком снимка; `kimi_home` — `KIMI_CODE_HOME` (тестовый
+/// каталог, не настоящий `~/.kimi-code`).
+fn hook_kimi(p: &Proj, kind: &str, ev: &Value, kimi_home: &std::path::Path) -> Output {
+    p.cmd(&p.url)
+        .env("ZAM_TEST_HOOK_BUDGET_MS", ROOMY_BUDGET_MS)
+        .env("ZAM_TEST_SNAPSHOT_MS", "5000")
+        .env("ZAM_TEST_SNAPSHOT_PUT_MS", "10000")
+        .env(zam_core::KIMI_HOME_ENV, kimi_home)
+        .args(["hook", kind, "--agent", "kimi"])
+        .write_stdin(ev.to_string().into_bytes())
+        .output()
+        .unwrap()
+}
+
+/// Вход хука Kimi Code 2.7.3: общие поля (`session_title`, без `transcript_path`) и поля события.
+fn kimi_ev(cwd: &std::path::Path, event: &str, session: &str, extra: Value) -> Value {
+    let mut v = json!({
+        "hook_event_name": event,
+        "session_id": session,
+        "cwd": cwd,
+        "session_title": "Проба",
+    });
+    for (k, x) in extra.as_object().unwrap() {
+        v[k] = x.clone();
+    }
+    v
+}
+
+/// Статус `GET /sessions/{id}`.
+fn session_status(p: &Proj, id: &str) -> u16 {
+    http()
+        .get(&format!("{}/api/v1/sessions/{id}", p.url))
+        .header("Authorization", format!("Bearer {}", p.token))
+        .call()
+        .unwrap()
+        .status()
+        .as_u16()
+}
+
+/// M8: хуки Kimi общие для всех проектов пользователя — в проекте без памяти (нет
+/// `.zeroaimemory/` и `solution.toml` вверх от `cwd`) каждый хук молчит с кодом 0, без сети
+/// (сессии на сервере нет) и без файлов в проекте; тот же `session-start` в проекте с памятью
+/// регистрирует сессию агента `kimi-code`.
+#[test]
+fn kimi_hooks_silent_in_project_without_memory() {
+    let _g = serial();
+    let (url, tok) = start("kimi-bare");
+    let p = Proj::new("kimi-bare", &url, &tok);
+    let base = p.repo.parent().unwrap().to_path_buf();
+    let bare = base.join("bare");
+    std::fs::create_dir_all(&bare).unwrap();
+    std::fs::write(bare.join(".git"), "gitdir: ./none\n").unwrap();
+    let kimi = base.join("kimi");
+    let s = "session_bare";
+    let ev = |e: &str, extra: Value| kimi_ev(&bare, e, s, extra);
+    let cases = [
+        (
+            "session-start",
+            ev("SessionStart", json!({"source": "startup", "model": "k3"})),
+        ),
+        (
+            "prompt",
+            ev(
+                "UserPromptSubmit",
+                json!({"prompt": [{"type": "text", "text": "Почини деплой"}], "is_steer": false}),
+            ),
+        ),
+        (
+            "pre-tool",
+            ev(
+                "PreToolUse",
+                json!({"tool_name": "Write", "tool_input": {"path": "deploy.sh", "content": "x"},
+                       "tool_call_id": "t1"}),
+            ),
+        ),
+        (
+            "post-tool",
+            ev(
+                "PostToolUse",
+                json!({"tool_name": "Read", "tool_input": {"path": "deploy.sh"},
+                       "tool_call_id": "t2", "tool_output": "x"}),
+            ),
+        ),
+        (
+            "post-tool",
+            ev(
+                "PostToolUseFailure",
+                json!({"tool_name": "Bash", "tool_input": {"command": "./deploy.sh"},
+                       "error": {"message": "bad interpreter"}}),
+            ),
+        ),
+        (
+            "subagent-start",
+            ev(
+                "SubagentStart",
+                json!({"agent_id": "agent-1", "agent_type": "coder"}),
+            ),
+        ),
+        (
+            "checkpoint",
+            ev(
+                "Stop",
+                json!({"turn_id": "0", "step": 1, "stop_hook_active": false}),
+            ),
+        ),
+        ("checkpoint", ev("SessionEnd", json!({"reason": "exit"}))),
+    ];
+    for (kind, e) in &cases {
+        let o = hook_kimi(&p, kind, e, &kimi);
+        assert_eq!(o.status.code(), Some(0), "{kind}");
+        assert!(o.stdout.is_empty(), "{kind}: {}", out(&o));
+    }
+    let names: Vec<String> = std::fs::read_dir(&bare)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, [".git"], "в проекте без памяти хук ничего не пишет");
+    assert_eq!(
+        session_status(&p, s),
+        404,
+        "без сети: сессии на сервере нет"
+    );
+    assert!(!kimi.exists());
+    // проект с памятью — сессия зарегистрирована агентом kimi-code
+    let o = hook_kimi(
+        &p,
+        "session-start",
+        &kimi_ev(&p.repo, "SessionStart", s, json!({"source": "startup"})),
+        &kimi,
+    );
+    assert_eq!(
+        ok(&o),
+        "",
+        "у Kimi ответ SessionStart не читается — вывод ушёл в очередь"
+    );
+    assert_eq!(p.session(s)["agent"], "kimi-code");
+}
+
+/// M8: у Kimi текст хука доходит до модели только на `UserPromptSubmit`: дайджест старта,
+/// подсказка `pre-tool` (триггер `file_glob`, путь — `tool_input.path`) и подсказка к ошибке
+/// (`PostToolUseFailure` с объектом ошибки Kimi) — не на stdout своих хуков, а первым текстом
+/// следующего `prompt` (простой текст, не JSON; дайджест — первым), без повтора во втором;
+/// учёт локального вывода `pre-tool` — при выдаче; напоминание `Stop` — блок Kimi
+/// (`permissionDecision: deny`).
+#[test]
+fn kimi_deferred_output_comes_with_next_prompt() {
+    let _g = serial();
+    let (url, tok) = start("kimi-defer");
+    let p = Proj::new("kimi-defer", &url, &tok);
+    let kimi = p.repo.parent().unwrap().join("kimi");
+    let lf = p.insight(
+        "Скрипты — только LF",
+        "gotcha",
+        "solution",
+        &["file_glob:**/*.sh"],
+    );
+    let crlf = p.insight(
+        "CRLF в shebang",
+        "failure",
+        "global",
+        &["error_regex:bad interpreter"],
+    );
+    let s = "session_kd";
+    let ev = |e: &str, extra: Value| kimi_ev(&p.repo, e, s, extra);
+    let defer = || p.session_file("defer", s, ".json");
+    let start_ev = ev(
+        "SessionStart",
+        json!({"source": "startup", "model": "k3", "profile": "agent"}),
+    );
+    let o = until_hook_done(
+        &p,
+        "kimi: session-start",
+        &[TRIGGERS_NET, TRIGGERS_DEADLINE],
+        || hook_kimi(&p, "session-start", &start_ev, &kimi),
+        || defer().is_some() && p.cache().join("triggers.json").is_file(),
+    );
+    assert_eq!(ok(&o), "", "вывод SessionStart — в очереди сессии");
+    let o = hook_kimi(
+        &p,
+        "pre-tool",
+        &ev(
+            "PreToolUse",
+            json!({"tool_name": "Write", "tool_call_id": "t1",
+                   "tool_input": {"path": "deploy.sh", "content": "#!/bin/sh\n"}}),
+        ),
+        &kimi,
+    );
+    assert_eq!(ok(&o), "", "PreToolUse Kimi берёт только блок");
+    assert!(
+        p.session_file("tokens", s, ".jsonl").is_none(),
+        "учёт pre-tool — при выдаче, не при записи в очередь"
+    );
+    let o = hook_kimi(
+        &p,
+        "post-tool",
+        &ev(
+            "PostToolUseFailure",
+            json!({"tool_name": "Bash", "tool_call_id": "t2",
+                   "tool_input": {"command": "./deploy.sh"},
+                   "error": {"name": "ToolError", "message": "/bin/sh^M: bad interpreter"}}),
+        ),
+        &kimi,
+    );
+    assert_eq!(ok(&o), "", "PostToolUse* у Kimi — без ответа");
+    let prompt = |text: &str| {
+        ev(
+            "UserPromptSubmit",
+            json!({"prompt": [{"type": "text", "text": text}], "is_steer": false}),
+        )
+    };
+    let o = hook_kimi(&p, "prompt", &prompt("Почини деплой"), &kimi);
+    let text = ok(&o);
+    assert!(
+        serde_json::from_str::<Value>(text.trim()).is_err(),
+        "простой текст: {text}"
+    );
+    let at = |needle: &str| {
+        text.find(needle)
+            .unwrap_or_else(|| panic!("нет «{needle}»: {text}"))
+    };
+    let digest = at(&format!("Скрипты — только LF [gotcha·hyp] i:{lf}"));
+    let pre = at("для **/*.sh:");
+    let err = at(&format!(
+        "эта ошибка уже разбиралась: CRLF в shebang [failure·hyp] i:{crlf}"
+    ));
+    assert!(
+        digest < pre && pre < err,
+        "порядок: дайджест, pre-tool, ошибка: {text}"
+    );
+    assert!(defer().is_none(), "выданное снято с очереди");
+    let t = p.session(s)["tokens"].clone();
+    assert_eq!(t["pre_tool"]["calls"], 1, "учёт pre-tool — по выдаче: {t}");
+    let o = hook_kimi(&p, "prompt", &prompt("Ещё раз"), &kimi);
+    let again = ok(&o);
+    assert!(
+        !again.contains("для **/*.sh:") && !again.contains(&format!("[gotcha·hyp] i:{lf}")),
+        "без повтора: {again}"
+    );
+    // Stop: правки были, в память не писали — блок Kimi с причиной
+    let o = hook_kimi(
+        &p,
+        "checkpoint",
+        &ev(
+            "Stop",
+            json!({"turn_id": "1", "step": 3, "first_step_of_turn": false,
+                   "finish_reason": "end_turn", "usage": {}, "stop_hook_active": false}),
+        ),
+        &kimi,
+    );
+    let v: Value = serde_json::from_str(ok(&o).trim()).unwrap();
+    assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "deny", "{v}");
+    assert!(
+        v["hookSpecificOutput"]["permissionDecisionReason"]
+            .as_str()
+            .unwrap()
+            .contains("в этой сессии были правки"),
+        "{v}"
+    );
+}
+
+/// M8: снимок сессии Kimi — `transcript_path` во входе нет: журнал по индексу
+/// `session_index.jsonl` в `KIMI_CODE_HOME`; `SessionEnd` кладёт на сервер снимок `agent: kimi`
+/// с запросом, файлом и командой пробной сессии.
+#[test]
+fn kimi_snapshot_from_wire_by_session_index() {
+    let _g = serial();
+    let (url, tok) = start("kimi-snap");
+    let p = Proj::new("kimi-snap", &url, &tok);
+    let kimi = p.repo.parent().unwrap().join("kimi");
+    let s = "session_ks";
+    let dir = kimi.join("sessions/wd_proj_000000000000").join(s);
+    std::fs::create_dir_all(dir.join("agents/main")).unwrap();
+    let root = serde_json::to_string(&p.repo.to_string_lossy()).unwrap();
+    let fixture = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/transcripts/kimi-2.7.3-session.jsonl"),
+    )
+    .unwrap()
+    .replace("@ROOT@", &root[1..root.len() - 1]);
+    std::fs::write(dir.join("agents/main/wire.jsonl"), fixture).unwrap();
+    let index = [
+        json!({"sessionId": "session_other", "sessionDir": kimi.join("sessions/wd_x/session_other"),
+               "workDir": "/x"}),
+        json!({"sessionId": s, "sessionDir": dir, "workDir": p.repo}),
+    ]
+    .map(|v| format!("{v}\n"))
+    .concat();
+    std::fs::write(kimi.join("session_index.jsonl"), index).unwrap();
+    let ev = |e: &str, extra: Value| kimi_ev(&p.repo, e, s, extra);
+    until_hook_done(
+        &p,
+        "kimi: session-start",
+        &[TRIGGERS_NET, TRIGGERS_DEADLINE],
+        || {
+            hook_kimi(
+                &p,
+                "session-start",
+                &ev("SessionStart", json!({"source": "startup"})),
+                &kimi,
+            )
+        },
+        || session_status(&p, s) == 200,
+    );
+    let o = hook_kimi(
+        &p,
+        "checkpoint",
+        &ev("SessionEnd", json!({"reason": "exit"})),
+        &kimi,
+    );
+    assert_eq!(ok(&o), "");
+    let r = http()
+        .get(&format!("{}/api/v1/sessions/{s}/snapshot", p.url))
+        .header("Authorization", format!("Bearer {}", p.token))
+        .call()
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 200, "hooks.log: {}", p.log());
+    let v: Value = serde_json::from_str(&r.into_body().read_to_string().unwrap()).unwrap();
+    assert_eq!(v["agent"], "kimi", "{v}");
+    assert_eq!(v["trigger"], "session_end", "{v}");
+    assert!(
+        v["data"]["prompts"][0]
+            .as_str()
+            .unwrap()
+            .starts_with("Работай только в текущем каталоге."),
+        "{v}"
+    );
+    assert_eq!(v["data"]["files"], json!(["hello.txt"]), "{v}");
+    assert_eq!(v["data"]["commands"][0]["cmd"], "ls -la", "{v}");
+}

@@ -183,6 +183,7 @@ pub fn agent_kind(a: Agent) -> AgentKind {
     match a {
         Agent::Claude => AgentKind::Claude,
         Agent::Codex => AgentKind::Codex,
+        Agent::Kimi => AgentKind::Kimi,
     }
 }
 
@@ -192,6 +193,26 @@ fn transcript_of(inp: &Input) -> Option<PathBuf> {
         .map(str::trim)
         .filter(|p| !p.is_empty())
         .map(PathBuf::from)
+}
+
+/// Журнал агента сессии: `transcript_path` входа хука; у Kimi Code (M8: во входе 2.7.3 его нет)
+/// — журнал прежнего снимка этой сессии (`snapst-*`), иначе поиск по индексу сессий Kimi
+/// ([`super::snapshot::kimi::find_wire`]). Вызывается только в потоке снимка `checkpoint`
+/// ([`spawn_checkpoint`]): чтение индекса — не на пути сетевой части хука.
+fn transcript_for(env: &Env, inp: &Input) -> Option<PathBuf> {
+    if let Some(t) = transcript_of(inp) {
+        return Some(t);
+    }
+    if env.agent != Agent::Kimi {
+        return None;
+    }
+    let id = inp.session_id.as_deref()?;
+    let known = read_state(&state_path(env, id))
+        .filter(|st| {
+            st.agent == AgentKind::Kimi.as_str() && !st.transcript_path.as_os_str().is_empty()
+        })
+        .map(|st| st.transcript_path);
+    known.or_else(|| snapshot::kimi::find_wire(&super::kimi_home(&env.home), id))
 }
 
 /// Снимок для события `checkpoint` (`Stop`, `PreCompact`, `PostCompact`, `SessionEnd`) или
@@ -206,7 +227,7 @@ pub fn job_for_checkpoint(env: &Env, inp: &Input, s: &Settings) -> Option<Job> {
         return None;
     }
     let session = inp.session_id.clone()?;
-    let transcript = transcript_of(inp);
+    let transcript = transcript_for(env, inp);
     let mut min_len = None;
     let (trigger, summary) = match inp.event.as_str() {
         "Stop" => {
@@ -442,6 +463,16 @@ fn run_noted(env: &Env, s: &Settings, job: Job, send: bool, note: Option<&SendNo
     };
     if snap.scan_depth_capped {
         env.log("snapshot: secrets_scan_depth");
+    }
+    // формат журнала не документирован (Kimi Code, M8): неразобранные строки и версия формата
+    if snap.skipped > 0
+        && let Some(v) = snap.format_version.as_deref()
+    {
+        env.log(&format!(
+            "snapshot: строк журнала {} не разобрано: {} (protocol_version {v})",
+            job.agent.as_str(),
+            snap.skipped
+        ));
     }
     let taken_at = cache::now_rfc3339();
     let body = body_bytes(&snap, &taken_at);

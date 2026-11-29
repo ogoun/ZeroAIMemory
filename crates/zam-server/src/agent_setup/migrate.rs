@@ -87,7 +87,7 @@ pub fn render(c: &MigrateCtx<'_>) -> String {
     };
     let agent_file = match c.agent {
         AgentKind::Claude => "CLAUDE.md",
-        AgentKind::Agents | AgentKind::Codex => "AGENTS.md",
+        AgentKind::Agents | AgentKind::Codex | AgentKind::Kimi => "AGENTS.md",
     };
     let vals = [
         ("solution", solution.as_str()),
@@ -227,12 +227,14 @@ mod tests {
                 let claude = t.contains("~/.claude/projects/");
                 let codex = t.contains("~/.codex/sessions/");
                 let cursor = t.contains(".cursor/rules/");
+                let kimi = t.contains("~/.kimi-code/sessions/");
                 assert_eq!(
-                    (claude, codex, cursor),
+                    (claude, codex, cursor, kimi),
                     (
                         agent == AgentKind::Claude,
                         agent == AgentKind::Codex,
-                        agent == AgentKind::Agents
+                        agent == AgentKind::Agents,
+                        agent == AgentKind::Kimi
                     ),
                     "{agent:?}"
                 );

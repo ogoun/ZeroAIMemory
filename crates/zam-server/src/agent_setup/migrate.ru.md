@@ -7,10 +7,11 @@
 - Сначала — `zam guide`: протокол (виды записей, поля, ошибки); задание на него опирается.
 - `zam status` из корня проекта показывает решение и блок — проект подключён, переходи к п. 2. Иначе — `{init}`. Адрес и токен `zam` берёт из `~/.zeroaimemory/config.toml`; в задании токена нет: не найден — попроси владельца выполнить `zam init` со страницы «Подключение агента» или задать `ZAM_TOKEN`.
 {?claude}- Существующий `CLAUDE.md` сохраняется. Без следа в репозитории: `CLAUDE.md` отслеживается git (`git ls-files --error-unmatch CLAUDE.md` — код 0) — команда с `--block-to local --exclude-local` (блок и адрес — в `CLAUDE.local.md`, `CLAUDE.md` не меняется), иначе — с `--url-to local --exclude-local` (адрес — в `CLAUDE.local.md`). `--exclude-local` вносит неотслеживаемые файлы подключения в `.git/info/exclude`.
-{?codex,agents}- Существующий `AGENTS.md` сохраняется: `zam init` добавляет только блок. Адрес сервера не должен попасть в git — команда с `--url-to home --exclude-local` (адрес — в `~/.zeroaimemory/config.toml`, неотслеживаемые файлы подключения — в `.git/info/exclude`).
+{?codex,agents,kimi}- Существующий `AGENTS.md` сохраняется: `zam init` добавляет только блок. Адрес сервера не должен попасть в git — команда с `--url-to home --exclude-local` (адрес — в `~/.zeroaimemory/config.toml`, неотслеживаемые файлы подключения — в `.git/info/exclude`).
 {?claude}- Отслеживаемый файл, изменённый `zam init` (о нём предупредит `--exclude-local`), не коммить — вопрос владельцу.
 {?codex}- Отслеживаемый файл, изменённый `zam init` (`AGENTS.md`, `.codex/hooks.json`), не коммить — вопрос владельцу. MCP Codex — в `~/.codex/config.toml`, образец печатает `zam init`.
 {?agents}- Изменённый `zam init` отслеживаемый `AGENTS.md` не коммить — вопрос владельцу. MCP своего агента подключи по `zam guide` («Подключение»).
+{?kimi}- Отслеживаемый файл, изменённый `zam init` (`AGENTS.md`, `.kimi-code/mcp.json`), не коммить — вопрос владельцу. Хуки Kimi `zam init` пишет в `~/.kimi-code/config.toml` — они общие для всех проектов пользователя (копия прежнего файла — `config.toml.bak-zam`); MCP из `.kimi-code/mcp.json` Kimi берёт после доверия проекту.
 - Инструменты MCP `memory_*` появляются при старте сессии. Нет их — CLI `zam` (`zam <команда> --help`) или пачка через stdio `zam mcp` из корня: строки JSON-RPC `initialize` (`protocolVersion` `2025-03-26`), `notifications/initialized`, затем `tools/call` `{name, arguments}` по строке на вызов; ответ — строка с тем же `id`. Вызовы пачки идут параллельно: зависимые (связи с новыми записями) — следующей пачкой. Каждой записи — `idempotency_key` (CLI `--key`) вида `migrate-<вид>-<метка>`: повтор после сбоя не создаст дублей.
 
 ## 2. Опись источников
@@ -20,8 +21,10 @@
 {?claude}- **Журналы сессий** — `*.jsonl` в той же папке, файл — сессия.
 {?codex}- **Память Codex** — `AGENTS.md` проекта и вложенные, `~/.codex/AGENTS.md` (общие указания владельца — кандидаты в Rules), заметки и планы в репозитории.
 {?codex}- **Журналы сессий** — `~/.codex/sessions/ГГГГ/ММ/ДД/rollout-*.jsonl`, у которых `session_meta.payload.cwd` (первая строка) — внутри проекта.
+{?kimi}- **Память Kimi Code** — `AGENTS.md` проекта, `.kimi-code/AGENTS.md`, `~/.kimi-code/AGENTS.md` и `~/.agents/AGENTS.md` (общие указания владельца — кандидаты в Rules), заметки и планы в репозитории.
+{?kimi}- **Журналы сессий** — `~/.kimi-code/sessions/<рабочая папка>/<сессия>/agents/main/wire.jsonl` (корень — `KIMI_CODE_HOME`, если задан); сессии проекта — строки `session_index.jsonl` с `workDir` внутри проекта (`sessionDir` — каталог сессии).
 {?agents}- **Память агента** — `AGENTS.md` (и вложенные), правила и заметки агента в репозитории (`.cursor/rules/`, `.github/copilot-instructions.md`, `GEMINI.md`, `.clinerules` и т. п.), планы.
-{?agents}- **Журналы сессий** — если агент хранит их файлами; `zam sessions snapshot` читает только Claude Code и Codex, прочие — скриптом (п. 4).
+{?agents}- **Журналы сессий** — если агент хранит их файлами; `zam sessions snapshot` читает Claude Code, Codex и Kimi Code, прочие — скриптом (п. 4).
 - **Документация** — README, `docs/`, ADR, CHANGELOG, планы, отчёты исследований и аудитов; **git** — `git log` по вехам (теги, слияния).
 - **Уже в памяти** — `zam tree`, `memory_search` по ключевым темам: есть — не дублируй, дополняй.
 
@@ -43,6 +46,7 @@
 - История — скриптом, построчно, с выводом в файл временного каталога, не в контекст: даты, запросы владельца, файлы правок, число команд; секреты и адреса маскируй сразу.
 {?claude}  Запрос — строка `type: "user"` с текстом `message.content`, без `isMeta`, `isSidechain`, `tool_result` и `<command-…>`/`<system-reminder>`; время — `timestamp`; правки — `tool_use` `Edit`/`Write` с `input.file_path`.
 {?codex}  Запрос — `event_msg` с `payload.type: "user_message"` (`payload.message`); время — `timestamp`; правки — `apply_patch`, команды — `function_call`.
+{?kimi}  Запрос — запись `turn.prompt` с `origin.kind: "user"` (`input` — части `text`, без `<system-reminder>`); время — `time` (мс Unix); правки — `tool.call` `Write`/`Edit` с `args.path`, команды — `tool.call` `Bash` (`args.command`).
 - По выписке — заметки `история-работ/ГГГГ-ММ` (по дням: о чём просил владелец, что сделано, итог) и `история-работ/обзор`; чего нет в памяти агента — в решения, ловушки, задачи (п. 3).
 
 ## 5. Карта кода

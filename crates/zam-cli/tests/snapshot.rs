@@ -5,7 +5,10 @@
 //! Фикстуры — `tests/fixtures/transcripts/<агент>-<версия>-<случай>.jsonl`:
 //! - `claude-2.1.314-*` — структура записей живого журнала Claude Code 2.1.314 (обезличена:
 //!   все строки — заглушки, id фиктивные; задача 17a, шаг 0, ответ владельца А);
-//! - `claude-doc-*`, `codex-doc-*` — по документации (журнала Codex на машине владельца нет).
+//! - `claude-doc-*`, `codex-doc-*` — по документации (журнала Codex на машине владельца нет);
+//! - `kimi-2.7.3-session.jsonl` — журнал `wire.jsonl` пробной сессии Kimi Code 2.7.3 (M8, разведка
+//!   координатора): пути — `@ROOT@`, мысли модели урезаны, системный промпт и описания
+//!   инструментов опущены.
 //!
 //! Заглушки `@ROOT@`, `@OUTSIDE@`, `@TRANSCRIPT@` подставляет [`fixture`]. Приманки-секреты
 //! собираются конкатенацией — целого ключа в одной строке исходника нет (push protection).
@@ -681,6 +684,7 @@ fn secrets_masked_in_prompts_and_flags() {
         skipped: 0,
         session_hint: None,
         scan_depth_capped: false,
+        format_version: None,
         data: SnapshotData {
             compact_summary: Some(format!("Работа. Токен {gh} в конфиге.")),
             prompts: vec![
@@ -765,6 +769,7 @@ fn flags_do_not_touch_prose_and_uid() {
         skipped: 0,
         session_hint: None,
         scan_depth_capped: false,
+        format_version: None,
         data: SnapshotData {
             compact_summary: Some(format!("{prose}. Basic setup done.")),
             prompts: vec![
@@ -835,6 +840,7 @@ fn authorization_value_not_a_reference_masked() {
         skipped: 0,
         session_hint: None,
         scan_depth_capped: false,
+        format_version: None,
         data: SnapshotData {
             commands: vec![
                 mk(format!("curl -H \"Authorization: Bearer {enc}\" https://h")),
@@ -867,6 +873,7 @@ fn command_first_line_after_mask() {
         skipped: 0,
         session_hint: None,
         scan_depth_capped: false,
+        format_version: None,
         data: SnapshotData {
             commands: vec![
                 SnapCommand {
@@ -912,6 +919,7 @@ fn limit_order_commands_prompts_summary() {
         skipped: 0,
         session_hint: None,
         scan_depth_capped: false,
+        format_version: None,
         data: SnapshotData {
             compact_summary: (summary > 0).then(|| format!("НАЧАЛО {} КОНЕЦ", "к".repeat(summary))),
             prompts: (0..8).map(|i| sized(600, &format!("p{i}"))).collect(),
@@ -990,6 +998,7 @@ fn summary_keeps_tail_sections() {
         skipped: 0,
         session_hint: None,
         scan_depth_capped: false,
+        format_version: None,
         data: SnapshotData {
             compact_summary: Some(text),
             ..SnapshotData::default()
@@ -1092,6 +1101,7 @@ fn summary_cut_keeps_mark_whole() {
             skipped: 0,
             session_hint: None,
             scan_depth_capped: false,
+            format_version: None,
             data: SnapshotData {
                 compact_summary: Some(text.clone()),
                 ..SnapshotData::default()
@@ -1628,5 +1638,202 @@ fn sessions_show_prints_dates() {
     assert!(
         text.contains(" байт\nсессия: 2026-11-28 08:00:00 — ? UTC\nзапросы (1):"),
         "{text}"
+    );
+}
+
+// ------------------------------------------------- Kimi Code (M8)
+
+/// Журнал Kimi Code из фикстуры и добавочных строк — в
+/// `<каталог теста>/kimi/sessions/wd_proj_000000000000/<сессия>/agents/main/wire.jsonl`.
+fn kimi_wire(c: &Case, session: &str, extra: &[String]) -> PathBuf {
+    let dir = c
+        .dir
+        .join("kimi/sessions/wd_proj_000000000000")
+        .join(session)
+        .join("agents/main");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut text = fixture("kimi-2.7.3-session.jsonl", &c.root, &c.outside);
+    for l in extra {
+        text.push_str(l);
+        text.push('\n');
+    }
+    let p = dir.join("wire.jsonl");
+    std::fs::write(&p, text).unwrap();
+    p
+}
+
+/// M8: `wire.jsonl` Kimi Code — запрос человека из `turn.prompt` (`origin.kind: user`, вставки
+/// `<system-reminder>` вырезаны; запрос субагента и системный — мимо), файлы `Write`/`Edit`
+/// (`display.path`, без повторов), команда `Bash` с исходом `tool.result`; мысли модели, ответ и
+/// служебные `context.append_message` в снимок не попадают; неизвестная запись — пропуск, битая —
+/// `skipped` и `partial`; версия формата — из `metadata`; даты — из `time`.
+#[test]
+fn kimi_wire_prompts_files_commands() {
+    let c = Case::new("kimi-wire");
+    let extra = [
+        r#"{"type":"turn.prompt","agentId":"agent-1","input":[{"type":"text","text":"задача субагента"}],"origin":{"kind":"user"},"time":1795912752000}"#,
+        r#"{"type":"turn.prompt","agentId":"main","input":[{"type":"text","text":"продолжи"}],"origin":{"kind":"system_trigger"},"time":1795912752100}"#,
+        r#"{"type":"turn.prompt","agentId":"main","input":[{"type":"text","text":"<system-reminder>\nслужебное\n</system-reminder>\nвторой запрос"}],"origin":{"kind":"user"},"time":1795912752200}"#,
+        r#"{"type":"turn.prompt","agentId":"main","input":"#,
+        r#"{"type":"future.record","agentId":"main","time":1795912752300}"#,
+    ]
+    .map(String::from);
+    let p = kimi_wire(&c, "session_x", &extra);
+    let s = c.take(AgentKind::Kimi, "session_x", &p);
+    assert_eq!(s.data.prompts.len(), 2, "{:?}", s.data.prompts);
+    assert!(
+        s.data.prompts[0].starts_with("Работай только в текущем каталоге. 1) Создай файл"),
+        "{:?}",
+        s.data.prompts
+    );
+    assert_eq!(s.data.prompts[1], "второй запрос");
+    assert_eq!(s.data.files, vec!["hello.txt".to_string()]);
+    assert_eq!(
+        s.data.commands,
+        vec![SnapCommand {
+            cmd: "ls -la".into(),
+            failed: Some(false)
+        }]
+    );
+    assert_eq!((s.skipped, s.status), (1, SnapStatus::Partial));
+    assert_eq!(s.agent, AgentKind::Kimi);
+    assert_eq!(s.format_version.as_deref(), Some("1.5"));
+    assert_eq!(s.session_hint.as_deref(), Some("session_x"));
+    assert_eq!(s.data.started_at.as_deref(), Some("2026-11-29T00:38:50Z"));
+    assert_eq!(s.data.ended_at.as_deref(), Some("2026-11-29T00:39:12Z"));
+    let json = serde_json::to_string(&s).unwrap();
+    for no in [
+        "I need perform",
+        "Respond with one",
+        "system-reminder",
+        "Auto permission mode",
+        "задача субагента",
+        "продолжи",
+        "Создан `hello.txt`",
+    ] {
+        assert!(!json.contains(no), "«{no}» в снимке: {json}");
+    }
+    // без битой строки — снимок полный
+    let p = kimi_wire(&c, "session_y", &[]);
+    let s = c.take(AgentKind::Kimi, "session_y", &p);
+    assert_eq!((s.skipped, s.status), (0, SnapStatus::Complete));
+}
+
+/// M8: длинный журнал — `metadata` вне окна хвоста читает голова журнала (версия формата и
+/// начало сессии), записи хвоста — по окну.
+#[test]
+fn kimi_head_metadata_outside_window() {
+    let c = Case::new("kimi-head");
+    let filler: Vec<String> = (0..400u64)
+        .map(|i| {
+            format!(
+                r#"{{"type":"usage.record","agentId":"main","pad":"{}","time":{}}}"#,
+                "x".repeat(200),
+                1_795_912_760_000 + i
+            )
+        })
+        .collect();
+    let p = kimi_wire(&c, "session_h", &filler);
+    let mut o = c.opts(AgentKind::Kimi, "session_h");
+    o.tail_kb = 64;
+    let s = snapshot::take(&p, &o).expect("снимок");
+    assert_eq!(s.format_version.as_deref(), Some("1.5"));
+    assert!(s.data.prompts.is_empty(), "{:?}", s.data.prompts);
+    assert_eq!(s.data.started_at.as_deref(), Some("2026-11-29T00:38:50Z"));
+}
+
+/// M8: журнал сессии Kimi по `KIMI_CODE_HOME`: индекс `session_index.jsonl` (последняя строка с
+/// id, `sessionDir` абсолютный и относительный), иначе каталог рабочей папки; id не из
+/// `[A-Za-z0-9_.-]` или с `..` — `None`; id сессии из пути журнала.
+#[test]
+fn kimi_find_wire_by_index_and_dirs() {
+    let c = Case::new("kimi-find");
+    let p = kimi_wire(&c, "session_a", &[]);
+    let home = c.dir.join("kimi");
+    assert_eq!(
+        snapshot::kimi::find_wire(&home, "session_a"),
+        Some(p.clone())
+    );
+    let mk = |rel: &str| {
+        let d = home.join(rel);
+        std::fs::create_dir_all(d.join("agents/main")).unwrap();
+        std::fs::write(d.join("agents/main/wire.jsonl"), "{}\n").unwrap();
+        d
+    };
+    let abs = mk("elsewhere/session_b");
+    mk("rel/session_c");
+    let index = [
+        serde_json::json!({"sessionId": "session_b", "sessionDir": "gone/session_b"}),
+        serde_json::json!({"sessionId": "session_b", "sessionDir": abs, "workDir": "/p"}),
+        serde_json::json!({"sessionId": "session_c", "sessionDir": "rel/session_c"}),
+    ]
+    .map(|v| format!("{v}\n"))
+    .concat();
+    std::fs::write(home.join("session_index.jsonl"), index).unwrap();
+    assert_eq!(
+        snapshot::kimi::find_wire(&home, "session_b"),
+        Some(abs.join("agents/main/wire.jsonl"))
+    );
+    assert_eq!(
+        snapshot::kimi::find_wire(&home, "session_c"),
+        Some(home.join("rel/session_c/agents/main/wire.jsonl"))
+    );
+    assert_eq!(snapshot::kimi::find_wire(&home, "session_none"), None);
+    for bad in ["../session_a", "a/b", "", "a\\b", ".."] {
+        assert_eq!(snapshot::kimi::find_wire(&home, bad), None, "{bad}");
+    }
+    assert_eq!(
+        snapshot::kimi::session_from_path(&p).as_deref(),
+        Some("session_a")
+    );
+    assert_eq!(
+        snapshot::kimi::session_from_path(Path::new("/x/wire.jsonl")),
+        None
+    );
+}
+
+/// M8: `zam session snapshot --transcript <wire.jsonl>` без `--format` и `--session`: формат Kimi
+/// — по первой строке (`metadata` с `protocol_version`), id сессии — каталог сессии в пути;
+/// регистрация — агент `kimi-code`, снимок — `agent: kimi`.
+#[test]
+fn cli_snapshot_kimi_wire() {
+    let c = Case::new("cli-kimi");
+    let p = kimi_wire(&c, "session_cli", &[]);
+    let t = p.to_string_lossy().into_owned();
+    let (url, seen) = cli_stub(404);
+    let o = cli(&c, &url, &["--transcript", &t, "--json"], &[]);
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(v["session"], "session_cli");
+    let reqs = seen_of(&seen);
+    let post = reqs
+        .iter()
+        .find(|(m, _, _)| m == "POST")
+        .expect("POST /sessions");
+    assert_eq!(post.2["agent"], "kimi-code");
+    let put = reqs
+        .iter()
+        .find(|(m, _, _)| m == "PUT")
+        .expect("PUT снимка");
+    assert_eq!(put.1, "/api/v1/sessions/session_cli/snapshot");
+    assert_eq!(put.2["agent"], "kimi");
+    // корень — каталог с `.git` над каталогом теста: путь файла относительно него
+    let files = put.2["data"]["files"].as_array().unwrap();
+    assert!(
+        files.len() == 1 && files[0].as_str().unwrap().ends_with("proj/hello.txt"),
+        "{files:?}"
+    );
+    // неизвестный формат — подсказка с kimi
+    let o = cli(&c, &url, &["--transcript", &t, "--format", "gemini"], &[]);
+    assert_ne!(o.status.code(), Some(0));
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("kimi"),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
     );
 }
