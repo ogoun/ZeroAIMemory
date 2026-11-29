@@ -1000,7 +1000,17 @@ mod tests {
         let a = SyncLock::acquire(&r).unwrap().expect("первый");
         assert!(SyncLock::acquire(&r).unwrap().is_none(), "занят");
         drop(a);
-        assert!(SyncLock::acquire(&r).unwrap().is_some(), "снят при Drop");
+        // снят при Drop. Замок `flock` принадлежит открытому файлу: дочерний процесс
+        // параллельного теста между fork и exec держит копию дескриптора, и замок
+        // освобождается на миллисекунды позже (CI Ubuntu) — ждём, а не требуем сразу
+        let t = std::time::Instant::now();
+        while SyncLock::acquire(&r).unwrap().is_none() {
+            assert!(
+                t.elapsed() < std::time::Duration::from_secs(5),
+                "снят при Drop"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
     }
 
     #[test]
