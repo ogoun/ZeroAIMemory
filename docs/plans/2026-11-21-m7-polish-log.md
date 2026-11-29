@@ -9984,10 +9984,31 @@ git).
 - Подсказки `/recall` (решение 215): переносить нечего — у подсказки термина к промпту уже свой
   раздел над подсказками insight (не больше двух, раз за сессию), в пакете `brief` термины идут
   своим разделом до ловушек.
-- Замер шёл медленно: фоновые процессы агента на машине владельца временами получали ~0,1 ядра
-  (сборка `zam_server` release — 17 мин); `SetProcessInformation` (выключить EcoQoS) и приоритет
-  `AboveNormal` для своих процессов `wt-t7` не дали устойчивого эффекта — вероятная причина —
-  общая загрузка параллельных сборок волны (гипотеза, не проверялась).
+- Замер и тесты шли медленно: фоновые процессы агента на машине владельца временами получали
+  ~0,1 ядра (сборка `zam_server` release — 17 мин); `SetProcessInformation` (выключить EcoQoS) и
+  приоритет `AboveNormal` для своих процессов `wt-t7` не дали устойчивого эффекта — вероятная
+  причина — общая загрузка параллельных сборок волны (гипотеза, не проверялась).
+
+#### Проверка
+
+Сервер: `--test search_terms_first` 4/4, юнит `lift_terms_*`, `find_in_head_search_query_forms`,
+`config_terms_first` и `glossary::` 13/13; затронутые наборы `search` 24, `glossary_search` 10,
+`glossary` 12, `search_multi` 12, `search_rerank_boosts` 8, `boot` 16, `decisions` 10, `recall`
+65, `mcp` 89 — зелёные; xtask 250 + 6 + 5; `clippy -D warnings` и `fmt --check` по `zam-server` и
+`xtask` — чисто. Полный `cargo test --workspace` (дважды: первый остановился на `zam-index
+--test qdrant` — `create_field_index: Timeout expired` при параллельных сборках волны; второй —
+`--no-fail-fast`, `ZAM_TEST_QDRANT_MAX=1`): `zam-index --test qdrant` зелёный, падают только
+тесты со сроками — 18 в 9 целях: `zam-cli` (`code_sync_hostile_fixtures_reasons` — разбор
+файлов по таймеру, `hooks`, `m4_acceptance`, `m56_acceptance`, `m6_acceptance` — бюджеты хуков:
+запуск процесса 250–500 мс при бюджете 50–300), `zam-index` (`supervisor`
+`shutdown_waits_for_flush_bounded`, `worker` `reindex_recreates_foreign_model_collection` —
+ожидания по сроку), `zam-server` (`ideas_review_recall` `pack_partial_on_timeout` — у обеих идей
+вышел срок сбора, `sessions` `holdout_empty_text_and_inherited`). Код задачи их путей не
+касается (лёгкий поиск подсказок-идей термины не поднимает, хуки и Qdrant не менялись);
+отдельно повторены и зелёные: `holdout_empty_text_and_inherited`, `pack_partial_on_timeout`,
+`code_sync_hostile_fixtures_reasons`, `shutdown_waits_for_flush_bounded`,
+`reindex_recreates_foreign_model_collection`; бюджеты хуков `zam-cli` не повторялись (под той же
+нагрузкой упали бы так же).
 
 ## Уточнить у владельца
 
