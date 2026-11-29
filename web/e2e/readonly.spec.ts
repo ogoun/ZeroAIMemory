@@ -13,6 +13,7 @@ import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { loginChangingPassword } from './login';
 import { pageCtx } from './mobile-pages';
+import { TIDY_RETRACT, tidyRetractCard } from './seed-internal';
 import { ADMIN_STATE } from './session';
 import { VIEWPORTS, noHorizontalScroll, touch } from './viewports';
 
@@ -87,6 +88,8 @@ async function seedSolution(): Promise<Seed> {
   const idea = await entry({ kind: 'idea', title: T.idea, body: 'Замысел участника.', data: { origin: 'human' } });
   await entry({ kind: 'changelog', title: T.changelog, body: 'Метка «только чтение».', data: { kind: 'feat' } });
   const term = await entry({ kind: 'term', title: T.term, data: { definition: 'Ненавязчивая метка участника ro в шапке журнала.' } });
+  // явная связь insight → термин: «удалить» во «Связях» — действие записи (M7.7)
+  await agentApi('POST', 'edges', { src: `e:${insight.id}`, type: 'relates_to', dst: `e:${term.id}` });
   await entry({ kind: 'release', title: 'Релиз 0.0.1', body: 'Первый.', data: { version: '0.0.1' } });
   return { guid, note: note.id, insight: insight.id, task: task.id, question: question.id, idea: idea.id, term: term.id };
 }
@@ -171,6 +174,10 @@ const CHECKS: Check[] = [
       btn(p, 'Пересмотреть'),
       btn(p, 'Сменить статус надёжности'),
       btn(p, 'Триггеры'),
+      // M7.7 (§13.3): «Дописать», «Связать с…», «удалить» у явной связи
+      btn(p, 'Дописать'),
+      btn(p, 'Связать с…'),
+      main(p).getByRole('button', { name: /^Удалить связь/ }),
       btn(p, 'Править ADR'),
       btn(p, 'Отозвать'),
       btn(p, 'Удалить'),
@@ -296,6 +303,29 @@ test('readonly_member_sees_no_write_actions', async ({ browser }) => {
     await p.goto(`${base()}#/proposals`);
     await expect(main(p).getByRole('heading', { name: 'Предложения', exact: true })).toBeVisible();
     for (const name of ['Принять', 'Применить', 'Отклонить']) await expect(btn(p, name)).toHaveCount(0);
+    // M7.7 (§13.3): карточка уборки о записи пространства «только чтение» (подстановка: настоящих
+    // предложений по чужому решению у участника нет) — без кнопок решения и действий записи
+    const mine = (await (await p.request.get(`${base()}api/v1/spaces`)).json()) as { spaces: { id: string; agent_solution_id: string | null }[] };
+    const shared = mine.spaces.find((x) => x.agent_solution_id === seed.guid)!.id;
+    const c0 = tidyRetractCard();
+    const roCard = {
+      ...c0,
+      records: c0.records.map((r) => ({ ...r, space: shared })),
+      record_facts: c0.record_facts.map((f) => ({ ...f, space: shared })),
+    };
+    await p.route(/\/api\/v1\/proposals(\?.*)?$/, (r) =>
+      r.request().method() === 'GET' ? r.fulfill({ json: { proposals: [roCard] } }) : r.fallback(),
+    );
+    await p.route(/\/api\/v1\/proposals\/(?:o%3A|o:)?01KQ00000000000000000E2ET2$/, (r) =>
+      r.request().method() === 'GET' ? r.fulfill({ json: roCard }) : r.fallback(),
+    );
+    await p.goto(`${base()}#/proposals/${TIDY_RETRACT}`);
+    const tidyCard = main(p).getByRole('article', { name: 'Карточка предложения уборки' });
+    await expect(tidyCard.getByRole('button', { name: 'Открыть запись', exact: true })).toBeVisible();
+    for (const name of ['Отозвать приём', 'Запись верна', 'Дописать', 'Связать с…', 'Сменить надёжность', 'Триггеры', 'уточняет']) {
+      await expect(tidyCard.getByRole('button', { name, exact: true }), `«Предложения»: ${name} у ro`).toHaveCount(0);
+    }
+    await expect(tidyCard.getByRole('group', { name: 'Решение по предложению' })).toHaveCount(0);
     expect(problems, problems.join('\n')).toEqual([]);
   } finally {
     await ctx.close();

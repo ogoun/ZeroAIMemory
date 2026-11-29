@@ -8,11 +8,15 @@
 //!   всем решениям и Knowledge пользователя ([`room`]); каждое пространство получает свои, без пар
 //!   отсева. Элемент пакета — кандидат: `kind` — тип кандидата, заголовок — что за кандидат,
 //!   текст — записи кандидата (ссылка, вид, ревизия, «решение человека» у `axiom`, заголовок, L1)
-//!   в виде агента (маска до обрезки), сигналы — сигналы сборщика и допустимые операции `ops`;
+//!   в виде агента (маска до обрезки), сигналы — сигналы сборщика (у устаревшей — файлы, время
+//!   записи и изменения, причина, слабый ли сигнал), связанные записи `related` (ссылка, вид,
+//!   надёжность, дата, почему связана, заголовок и L1 — M7.7 §13.3) и допустимые операции `ops`;
 //!   остальные записи — `refs` элемента.
 //! - **Итог** — одна операция на кандидата с доводом ([`SCHEMA`]): `merge {keep, drop, text?}`,
 //!   `retract {target}`, `revisit {target}`, `triggers {target, triggers}`, `term {target?, title,
-//!   definition, aliases}`, `append {target, text}`, `keep`; удаления нет. Проверка ([`accept`]):
+//!   definition, aliases}`, `append {target, text}`, `confirm {target, evidence}` (гипотеза →
+//!   `theorem`, доказательство — связанная запись `theorem`/`axiom` позже цели, M7.7), `keep`;
+//!   удаления нет. Проверка ([`accept`]):
 //!   операция — из допустимых кандидата, ссылки — только из кандидата, `reason` —
 //!   [`REASON_CHARS`] символов, тексты — до `limits.note_max_bytes` (маска секрета — общая
 //!   проверка итога), триггеры — по правилам триггеров insight, термин — по правилам словаря;
@@ -44,33 +48,39 @@ use crate::app::AppState;
 /// Довод операции, символов (§8.7 п. 2).
 pub const REASON_CHARS: RangeInclusive<usize> = 20..=2000;
 
-/// Инструкция вида (ru), ≤ 300 токенов.
+/// Инструкция вида (ru), ≤ 300 токенов (M7.7 §13.3: конкретный довод, слабые сигналы, поздние
+/// записи, `confirm`).
 pub const INSTRUCTION_RU: &str = "Каждая запись пакета — кандидат уборки памяти: kind — тип \
-     (contradiction, probe_fail, stale, near_duplicate, noisy), в тексте — записи кандидата \
-     ([ссылка · вид · ревизия] заголовок и текст), сигналы и допустимые операции ops. Для \
-     каждого кандидата выбери одну операцию из ops и дай довод reason (20–2000 символов): merge \
-     {keep, drop, text?} — drop отзывается как дубль keep, text — объединённый текст вместо keep; \
-     retract {target} — отозвать; revisit {target} — на пересмотр; triggers {target, triggers} — \
-     новый набор триггеров; term {target?, title, definition, aliases} — новый термин или \
-     псевдонимы к t:<id>; append {target, text} — дописать; keep — оставить как есть. Ссылки — \
-     только из записей кандидата; удаления нет. Запись «решение человека» меняй только при явной \
-     ошибке. Итог не меняет память: операцию применяет человек.";
+     (contradiction, probe_fail, stale, near_duplicate, noisy), в тексте — записи кандидата, \
+     сигналы (у stale — файлы, время записи и изменения), related — связанные записи и ops. \
+     Выбери одну операцию из ops и довод reason (20–2000 символов) — конкретный: что изменилось \
+     и что проверить, без «могло измениться». merge {keep, drop, text?}; retract {target}; \
+     revisit {target}; triggers {target, triggers}; term {target?, title, definition, aliases}; \
+     append {target, text} — готовое уточнение; confirm {target, evidence} — гипотезу \
+     подтверждает поздняя related theorem/axiom; keep. У failure и при stale_weak изменение \
+     файлов обычно — исправление: чаще keep. Поздняя запись уточняет или опровергает деталь — \
+     append со ссылкой на неё. Ссылки — только из кандидата и related; удаления нет; «решение \
+     человека» — только при явной ошибке. Применяет человек.";
 /// Инструкция вида (en), ≤ 300 токенов.
 pub const INSTRUCTION_EN: &str = "Each package record is a memory tidy candidate: kind is its \
-     type (contradiction, probe_fail, stale, near_duplicate, noisy), the text holds the \
-     candidate's records ([reference · kind · revision] title and text), then signals and the \
-     allowed operations ops. For each candidate pick one operation from ops and give a reason \
-     (20–2000 characters): merge {keep, drop, text?} — drop is retracted as a duplicate of keep, \
-     text is the merged text replacing keep; retract {target}; revisit {target} — to review; \
-     triggers {target, triggers} — a new trigger set; term {target?, title, definition, aliases} \
-     — a new term or aliases for t:<id>; append {target, text}; keep — leave as is. References \
-     only from the candidate's records; there is no delete. Change a “human decision” record only \
-     for a clear error. The result does not change memory: a human applies the operation.";
-/// Схема итога вида.
-pub const SCHEMA: &str = r#"{"items": [{"n": 1, "op": "merge|retract|revisit|triggers|term|append|keep", "keep": "i:…", "drop": "i:…", "target": "i:…", "text": "…", "triggers": [{"type": "keyword", "pattern": "…"}], "title": "…", "definition": "…", "aliases": ["…"], "reason": "…"}], "skip": "<причина>"?}"#;
+     type (contradiction, probe_fail, stale, near_duplicate, noisy), the text holds its records, \
+     signals (for stale — files, record and change times), related records and ops. Pick one \
+     operation from ops with a concrete reason (20–2000 characters): what changed and what to \
+     check, not “may have changed”. merge {keep, drop, text?}; retract {target}; revisit \
+     {target}; triggers {target, triggers}; term {target?, title, definition, aliases}; append \
+     {target, text} — a ready clarification; confirm {target, evidence} — a later related \
+     theorem/axiom confirms the hypothesis; keep. For failure and stale_weak a file change is \
+     usually the fix: prefer keep. A later record refines or refutes a detail — append citing \
+     it. References only from the candidate and related; there is no delete; change a “human \
+     decision” only for a clear error. A human applies it.";
+// Схема итога вида.
+pub const SCHEMA: &str = r#"{"items": [{"n": 1, "op": "merge|retract|revisit|triggers|term|append|confirm|keep", "keep": "i:…", "drop": "i:…", "target": "i:…", "text": "…", "evidence": "i:…", "triggers": [{"type": "keyword", "pattern": "…"}], "title": "…", "definition": "…", "aliases": ["…"], "reason": "…"}], "skip": "<причина>"?}"#;
 
 /// Сигнал элемента пакета: допустимые операции кандидата.
 pub const SIGNAL_OPS: &str = "ops";
+/// Сигнал элемента пакета: связанная запись — `<ссылка> · <вид> · <надёжность> · <дата> ·
+/// <почему> · «заголовок»: L1` (ссылка — до первого ` · `; доказательство `confirm` — из них).
+pub const SIGNAL_RELATED: &str = "related";
 
 /// Инструкция вида на языке `lang`.
 pub fn instruction(lang: Lang) -> &'static str {
@@ -133,6 +143,52 @@ fn record_text(r: &TidyRecord) -> String {
     )
 }
 
+/// Почему запись связана — для человека и модели: «связь relates_to», «те же файлы: a.rs».
+fn why_text(why: &[String]) -> String {
+    why.iter()
+        .map(|w| match w.split_once(':') {
+            Some(("link", t)) => format!("связь {t}"),
+            Some(("files", p)) => format!("те же файлы: {p}"),
+            _ => w.clone(),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Сигнал [`SIGNAL_RELATED`] связанной записи.
+fn related_signal(r: &tstore::Related) -> (String, String) {
+    let x = &r.record;
+    let mut head = vec![x.target.clone(), x.kind.as_str().to_string()];
+    if let Some(k) = &x.insight_kind {
+        head.push(k.clone());
+    }
+    head.push(
+        x.certainty
+            .map_or("без статуса", Certainty::as_str)
+            .to_string(),
+    );
+    head.push(zam_store::time::fmt_ts(x.created_at));
+    head.push(why_text(&r.why));
+    (
+        SIGNAL_RELATED.to_string(),
+        format!(
+            "{} · «{}»: {}",
+            head.join(" · "),
+            x.title.trim(),
+            x.l1.split_whitespace().collect::<Vec<_>>().join(" ")
+        ),
+    )
+}
+
+/// Ссылки связанных записей из сигналов элемента.
+fn related_refs(it: &WorkItem) -> Vec<String> {
+    it.signals
+        .iter()
+        .filter(|(k, _)| k == SIGNAL_RELATED)
+        .filter_map(|(_, v)| v.split(" · ").next().map(str::to_string))
+        .collect()
+}
+
 /// Элемент пакета из кандидата (см. модуль).
 fn to_candidate(c: &TidyCandidate) -> Candidate {
     let first = &c.records[0];
@@ -143,6 +199,7 @@ fn to_candidate(c: &TidyCandidate) -> Candidate {
         .collect::<Vec<_>>()
         .join("\n\n");
     let mut signals = c.signals.clone();
+    signals.extend(c.related.iter().map(related_signal));
     let ops: Vec<&str> = c.ops().iter().map(|o| o.as_str()).collect();
     signals.push((SIGNAL_OPS.to_string(), ops.join(", ")));
     Candidate {
@@ -188,6 +245,7 @@ pub async fn collect(
                     limit: sifted.tidy_room.unwrap_or(tstore::NIGHT_MAX),
                     exclude: sifted.pairs.clone(),
                     declined: sifted.declined.clone(),
+                    fresh_hours: st.cfg.insights.stale_fresh_hours,
                 },
             )
             .await
@@ -270,15 +328,17 @@ pub struct CheckedOp {
     pub reason: String,
 }
 
-/// Проверка операции элемента `item` кандидата типа `t` с записями `records` (§8.7 п. 2, см.
-/// модуль). Ничего не пишет.
+/// Проверка операции элемента `item` кандидата типа `t` с записями `records` и живыми
+/// связанными записями `related` (доказательство `confirm`) (§8.7 п. 2, см. модуль). Ничего не
+/// пишет.
 pub fn check_op(
     st: &AppState,
     t: CandidateType,
     records: &[TidyRecord],
+    related: &[TidyRecord],
     item: &Value,
 ) -> Result<CheckedOp, Reject> {
-    let ops = tstore::ops_for(t, records);
+    let ops = tstore::ops_with(t, records, related);
     let names = ops
         .iter()
         .map(|o| o.as_str())
@@ -409,6 +469,41 @@ pub fn check_op(
             json!({"op": "append", "target": r.target,
                    "text": check_text(st, "text", item.get("text"))?})
         }
+        Op::Confirm => {
+            let r = rec("target")?;
+            if r.kind != EntryKind::Insight || r.certainty != Some(Certainty::Hypothesis) {
+                return Err(Reject::new(
+                    "confirm: target — гипотеза кандидата (insight с certainty hypothesis)",
+                ));
+            }
+            let ev = item
+                .get("evidence")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let list = related
+                .iter()
+                .map(|x| x.target.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let e = related.iter().find(|x| x.target == ev).ok_or_else(|| {
+                Reject::new(format!(
+                    "evidence: ссылка — из связанных записей кандидата (related: {})",
+                    if list.is_empty() { "нет" } else { &list }
+                ))
+            })?;
+            if !matches!(e.certainty, Some(Certainty::Theorem | Certainty::Axiom)) {
+                return Err(Reject::new(
+                    "evidence: гипотезу подтверждает запись theorem или axiom",
+                ));
+            }
+            if e.created_at <= r.created_at {
+                return Err(Reject::new(
+                    "evidence: подтверждающая запись — позже гипотезы",
+                ));
+            }
+            json!({"op": "confirm", "target": r.target, "evidence": e.target})
+        }
         Op::Keep => json!({"op": "keep"}),
     };
     Ok(CheckedOp { op, json, reason })
@@ -427,6 +522,20 @@ pub fn record_json(r: &TidyRecord) -> Value {
         "status": r.status.map(EntryStatus::as_str),
         "certainty": r.certainty.map(Certainty::as_str),
         "human_decision": r.certainty == Some(Certainty::Axiom),
+        "created_at": zam_store::time::fmt_ts(r.created_at),
+    })
+}
+
+/// Живые связанные записи элемента `it` (ссылки — из сигналов [`SIGNAL_RELATED`]); сбой чтения —
+/// отказ «повторите позже».
+async fn item_related(ctx: &ItemCtx<'_>, it: &WorkItem) -> Result<Vec<TidyRecord>, Reject> {
+    let ids: Vec<Id> = related_refs(it)
+        .iter()
+        .filter_map(|r| r.split_once(':').and_then(|(_, id)| id.parse().ok()))
+        .collect();
+    tstore::records(ctx.db, ctx.user, &ids).await.map_err(|e| {
+        tracing::warn!(error = %e, "уборка: связанные записи не дочитаны");
+        Reject::new(super::probes::REASON_STORE)
     })
 }
 
@@ -452,15 +561,16 @@ pub async fn accept(ctx: &ItemCtx<'_>, n: usize, item: &Value) -> Result<Vec<Ite
     };
     let t = ctype_of(it)?;
     let records = item_records(ctx, it).await?;
-    let c = check_op(ctx.st, t, &records, item)?;
+    let related = item_related(ctx, it).await?;
+    let c = check_op(ctx.st, t, &records, &related, item)?;
     let refs = it.all_refs();
     let signals: Vec<Value> = it
         .signals
         .iter()
-        .filter(|(k, _)| k != SIGNAL_OPS)
+        .filter(|(k, _)| k != SIGNAL_OPS && k != SIGNAL_RELATED)
         .map(|(k, v)| json!({"name": k, "value": v}))
         .collect();
-    let ops: Vec<&str> = tstore::ops_for(t, &records)
+    let ops: Vec<&str> = tstore::ops_with(t, &records, &related)
         .iter()
         .map(|o| o.as_str())
         .collect();
@@ -468,6 +578,8 @@ pub async fn accept(ctx: &ItemCtx<'_>, n: usize, item: &Value) -> Result<Vec<Ite
         "candidate": t.as_str(),
         "signals": signals,
         "records": records.iter().map(record_json).collect::<Vec<_>>(),
+        // связанные записи, которые видел исполнитель (карточка — подсказки связей)
+        "related": related.iter().map(record_json).collect::<Vec<_>>(),
         "ops": ops,
         "op": c.json,
     });
@@ -537,6 +649,10 @@ mod tests {
         assert!(INSTRUCTION_RU.contains("удаления нет"));
         assert!(INSTRUCTION_EN.contains("no delete"));
         assert!(!SCHEMA.contains("delete"));
+        // M7.7 §13.3: конкретный довод, слабый сигнал, поздняя запись, доказательство
+        assert!(INSTRUCTION_RU.contains("что проверить") && INSTRUCTION_RU.contains("stale_weak"));
+        assert!(INSTRUCTION_EN.contains("what to check") && INSTRUCTION_EN.contains("stale_weak"));
+        assert!(SCHEMA.contains("evidence") && SCHEMA.contains("confirm"));
     }
 }
 

@@ -112,6 +112,8 @@ export interface FailingProbe {
   split: string;
   /** Ожидаемая цель (`i:<id>`, `n:<id>`, `t:<id>`); у посторонних вопросов нет. */
   target?: string | null;
+  /** Пространство цели (M7.7, решение 184: проект рядом с записью); нет — `null`. */
+  target_space?: string | null;
   /** Место в глубоком поиске (`null` — не нашлась и там). */
   rank?: number | null;
   /** Посторонний вопрос: показано подсказок. */

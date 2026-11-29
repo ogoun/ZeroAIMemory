@@ -127,9 +127,10 @@ pub use export::{
     under_prefix,
 };
 pub use file_refs::{
-    ChangedFile, FileRef, PathError, PathRefs, RefItem, RefState, VerifiedNote, check_commit,
-    check_hash, files_changed, files_verified, normalize_ref_path, path_owners, refs_index,
-    refs_to_path, shown_ref, stale_refs_of, symbols_uploaded, verified_notes,
+    ChangedFile, EntryFileRef, FileRef, PathError, PathRefs, RefItem, RefState, VerifiedNote,
+    check_commit, check_hash, entry_file_refs, entry_refs_verified, files_changed, files_verified,
+    normalize_ref_path, path_owners, refs_index, refs_to_path, shown_ref, stale_refs_of,
+    symbols_uploaded, verified_notes,
 };
 pub use glossary::{
     ALIAS_USES_MAX, BroadAlias, GlossaryEntry, ProseText, TERM_TITLE_MAX_CHARS, TermConflict,

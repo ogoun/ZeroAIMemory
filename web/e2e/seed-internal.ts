@@ -189,7 +189,18 @@ export const TIDY_DROP = 'i:01KQ00000000000000000E2ED1';
 export const TIDY_OLD = 'i:01KQ00000000000000000E2ER1';
 /** Новая запись `merge` после «Применить». */
 export const TIDY_NEW = 'i:01KQ00000000000000000E2EN1';
-const TIDY_SPACE = '01KQ00000000000000000E2ES1';
+/** Пространство записей подставных карточек: настоящее Knowledge сессии (`useRealSpace`) — по нему
+ * реестр прав (M7.7 §13.6) показывает действия записи; до вызова — условный id. */
+let TIDY_SPACE = '01KQ00000000000000000E2ES1';
+
+/** Записи подставных карточек — в настоящем Knowledge пользователя страницы (права записи из
+ * реестра `GET /spaces`; имя проекта карточки — из `record_facts`). */
+export async function useRealSpace(page: Page): Promise<void> {
+  const r = await page.request.get(`${envOf('E2E_BASE_URL')}api/v1/spaces`);
+  if (!r.ok()) return;
+  const k = ((await r.json()) as { spaces: { id: string; kind: string }[] }).spaces.find((x) => x.kind === 'knowledge');
+  if (k) TIDY_SPACE = k.id;
+}
 export const TIDY_KEEP_TITLE = 'Окно формы — поверх страницы';
 export const TIDY_DROP_TITLE = 'Форма на телефоне — во весь экран';
 /** Объединённый текст, предложенный исполнителем. */
@@ -239,6 +250,31 @@ const record = (ref: string, rev: number, title: string, l1: string, certainty: 
   human_decision: certainty === 'axiom',
 });
 
+/** Факты записи карточки (M7.7, `record_facts`): проект, время записи, показы, ссылки на файлы,
+ * связанные записи. */
+function facts(ref: string, rev: number, title: string, head: string, certainty: string | null, extra: Record<string, unknown> = {}) {
+  return {
+    ref,
+    live: true,
+    rev,
+    space: TIDY_SPACE,
+    space_name: 'Решение уборки E2E',
+    space_kind: 'solution',
+    kind: 'insight',
+    insight_kind: 'pattern',
+    status: 'active',
+    certainty,
+    title,
+    head,
+    created_at: '2026-11-16T06:05:00.000000Z',
+    updated_at: '2026-11-16T06:05:00.000000Z',
+    usage: { shown: 4, opened: 1, useful: 0, useless: 0 },
+    files: [],
+    related: [],
+    ...extra,
+  };
+}
+
 /** Карточка `merge` почти-дублей (`keep` — theorem, `drop` — решение человека, axiom). */
 export function tidyMergeCard(status: TidyStatus = 'proposed') {
   return {
@@ -256,6 +292,10 @@ export function tidyMergeCard(status: TidyStatus = 'proposed') {
     ],
     ops: ['merge', 'retract', 'keep'],
     op: { op: 'merge', keep: TIDY_KEEP, drop: TIDY_DROP, text: TIDY_MERGE_TEXT },
+    record_facts: [
+      facts(TIDY_KEEP, 3, TIDY_KEEP_TITLE, 'Окно формы открывается поверх страницы.', 'theorem'),
+      facts(TIDY_DROP, 1, TIDY_DROP_TITLE, DROP_BODY, 'axiom'),
+    ],
   };
 }
 
@@ -270,6 +310,36 @@ export function tidyRetractCard(status: TidyStatus = 'proposed') {
     records: [record(TIDY_OLD, 2, 'Сборка WebUI — старый путь', 'Сборка WebUI лежит в web/build.', null)],
     ops: ['retract', 'revisit', 'append', 'keep'],
     op: { op: 'retract', target: TIDY_OLD },
+    record_facts: [
+      facts(TIDY_OLD, 2, 'Сборка WebUI — старый путь', 'Сборка WebUI лежит в web/build.', null, {
+        files: [
+          {
+            path: 'web/build/index.ts',
+            symbol: null,
+            state: 'stale',
+            stale_at: '2026-11-16T07:35:00.000000Z',
+            stale_reason: 'source_changed',
+            recorded_at: '2026-11-16T06:05:00.000000Z',
+          },
+        ],
+        related: [
+          {
+            ref: TIDY_NEW,
+            rev: 1,
+            title: 'Сборка WebUI — каталог web/dist',
+            kind: 'insight',
+            insight_kind: 'discovery',
+            certainty: 'theorem',
+            status: 'active',
+            space: TIDY_SPACE,
+            space_name: 'Решение уборки E2E',
+            space_kind: 'solution',
+            created_at: '2026-11-20T10:00:00.000000Z',
+            why: ['files:web/build/index.ts'],
+          },
+        ],
+      }),
+    ],
   };
 }
 
@@ -280,6 +350,7 @@ export function tidyRetractCard(status: TidyStatus = 'proposed') {
  * форм его ловит подстановка 422).
  */
 export async function routeTidy(page: Page, opts: { counts?: { rules: number; tidy: number }; accept?: boolean } = {}): Promise<{ accepts: unknown[] }> {
+  await useRealSpace(page);
   const st = { merge: 'proposed' as TidyStatus, accepts: [] as unknown[] };
   const cards = () => [tidyMergeCard(st.merge), tidyRetractCard()];
   await page.route(/\/api\/v1\/proposals(\?.*)?$/, (r) => {

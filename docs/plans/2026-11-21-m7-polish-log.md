@@ -9821,6 +9821,77 @@ WebUI: `check`, `test:build` (`worksOutcome.test.ts`, `spaceNames.test.ts`), `bu
 `works_send_journal_no_text` — итог у кнопки вместо «идёт» и поле `json_error`), снимки
 `works-outcome` в трёх ширинах.
 
+### M7.7 · Задача 3 — «Предложения» — рабочее место разбора
+
+Спецификация §13.3 (решения координатора 185–189 по разбору владельцем карточек 2026-11-28,
+исполнителя — 190–199); бриф `.tmp/m77/t3-proposals-brief.md`, заметки владельца
+`.tmp/m77/t3-owner-notes.md`; worktree `.tmp/m77/wt-t3`, ветка `m7.7-t3` от `5633c396` (задачи 1
+и 2 уже в базе). Миграций нет, MCP (11 инструментов) и блок v8 не менялись, новых крейтов и пакетов
+npm нет; признак `/health.features` — `proposals_workbench` (в конец массива); настройка
+`insights.stale_fresh_hours` (24).
+
+**Сделано.**
+- **Сборщик уборки** (`zam_store::tidy`): `stale()` — факты ссылок (`stale_file`: путь, причина,
+  когда изменён, через сколько после записи; `recorded_at`) и слабый сигнал `stale_weak`
+  (`weak_stale`: `failure` или все файлы изменились в первые `fresh_hours`) — сам кандидата не
+  делает, с `revisit_days` — делает; `related()` — явные связи (кроме замещения) и более поздние
+  записи с теми же файлами того же решения, только записи владельца без правок участников;
+  `collect` кладёт до 3 в `TidyCandidate.related`. Операция `Op::Confirm`, допустимая —
+  `ops_with` (устаревшая гипотеза и среди связанных поздняя `theorem`/`axiom`).
+  `zam_store::file_refs`: `entry_file_refs`, `entry_refs_verified` (ссылки одной записи → `ok`,
+  хэш NULL).
+- **Вид `tidy`** (`works/tidy.rs`): сигналы `related` пакета, проверка `confirm` (доказательство
+  — из связанных, `theorem`/`axiom`, позже гипотезы), `payload.related`, `created_at` у записей;
+  инструкция ru/en — конкретный довод, слабый сигнал, поздняя запись → `append`, `confirm` (в
+  пределе 300 токенов); `zam guide` ru/en — строка `tidy`. **Вид `rules`**: инструкция — решение
+  о продукте и специфичное проекту не кандидаты (пример ZeroAgent), покрытое — `skip` с путём;
+  `overlapping_rules` (заголовок, вектор от 0,60, слова — коэффициент Дайса основ от 0,25; общий
+  с `similar_rules` расчёт векторов `rule_vector_scores`).
+- **API** (`api/proposals.rs`): карточка уборки — `record_facts` (`record_facts()`), `related`;
+  кандидата в Rules — `overlap`, источники с пространством, `source_space` (и в списке,
+  `mark_sources`); `accept {verify_refs}` у `append`/`confirm` «возможно устарело», `accept
+  {append_to}` — дописка к заметке Rules через `nodes::write::replace` (тот же код, что `PUT
+  /nodes/{id}` WebUI); `decline {verify_refs}` — «Запись верна» (`VERIFIED_NOTE`, `verified`,
+  аудит). `GET /check/status` — `target_space` у провала.
+- **WebUI**: `routes/Proposals.svelte` — проект в строке и карточке, фильтр «Проект», кнопки
+  `decisionButtons`/`ruleButtons` с последствиями, закрытие после решения и строка статуса
+  (`afterDecision`, `refocusDecided`), факты записей, полный текст по раскрытию, подсказки связей
+  одним щелчком, место «Объяснить»; кандидат в Rules — источник, пересечения, «Дописать в
+  «<правило>»», «Не добавлять: уже покрыто», токены под кнопкой. Новые компоненты:
+  `RecordTools` (действия с записью), `EntryPanel` (панель «Открыть запись»),
+  `EntryAppendDialog`, `EntryLinkDialog` (поиск `searchRecords` по всем пространствам),
+  `EntryCertaintyDialog` (и «Подтвердить гипотезу»), `EntryTriggersDialog` — последние два
+  вынесены из `InsightsView` (там же — «Дописать» и «Связать с…»); `Links.svelte` — тип связи
+  словами, «удалить» у явной с подтверждением; `Check.svelte` — проект цели; `SessionsView` —
+  решение сессии; `GraphView` — проект узла другого проекта в подсказке; `Search` — общий
+  помощник имени. Тексты: `lib/recordTools.ts` (вид в падежах, типы связи, «почему связана»,
+  факты файлов), `lib/tidyCard.ts` (кнопки, строка статуса, `confirm`).
+
+**Проверка.** Сервер: `proposals_tidy` 20/20 (новые `tidy_stale_weak_signals_and_facts`,
+`tidy_related_confirm_and_card_facts`, `tidy_record_is_correct_verifies_refs`), `proposals_rules`
+27/27 (новый `rule_card_overlap_sources_and_append_to`), `check_run` (`target_space`), `boot`
+(сверка `FEATURES` с `api-compat`), `agent_setup`, модульные `zam-store` `tidy` 8/8 и
+`zam-server` `works::tidy`, `works::rules` — зелёные; `clippy -D warnings` и `fmt` по
+`zam-store`, `zam-server` — чисто. WebUI: `check` 0/0, `test:build` 157/157
+(`recordTools.test.ts`, `tidyCard.test.ts` — кнопки и строка статуса), `build`, `size-limit`
+(решение 199).
+
+**Слияние задачи 6** (по просьбе координатора, `m7.7-polish` `57411435` → `m7.7-t3`, merge):
+конфликты — только добавления (решения 185–199 и 200–204, §13.3 и §13.6, журнал, список модульных
+тестов). Новые действия записи — по `canWrite` задачи 6: кнопки решения «Предложений» (запись
+кандидата — в пространстве записи, кандидат в Rules — в Rules), `RecordTools` (`writable`),
+подсказки связей одним щелчком, «удалить» явной связи (`Links` — `writable` страницы); реестр прав
+наполняет и `userSpaces` (`worksApi.ts`) — чтение пространств самой страницы. `readonly.spec.ts` —
+у участника `ro` нет «Дописать», «Связать с…», «удалить» связи в карточке Insights и кнопок решения
+и действий записи в карточке уборки о записи пространства «только чтение» (подстановка карточки);
+у `rw` и владельца — есть. Подставные карточки уборки e2e — в настоящем Knowledge
+(`useRealSpace`).
+
+**Прогоны** (release-сборка worktree, `E2E_SERVER` — копия `e2e-bin2`): после правок по первому
+прогону затронутых спек (фокус на следующей строке после перестройки колонки списка, плотные
+поля окна «Связать с записью», «Загрузка…» полного текста — только по раскрытию) — **полный e2e
+1350/1350** (32,3 мин). Снимки «после» в трёх ширинах (`.tmp/e2e/screens/forms/after/`,
+`page-proposals-tidy`, `page-proposals-tidy-stale`, `page-proposals`), телефон просмотрен.
 ### M7.7 · Задача 6 — Участник «только чтение»: не показывать недоступные действия
 
 Спецификация §13.6 (решения координатора 200–204; решение владельца 2026-11-29 «Скрывай,

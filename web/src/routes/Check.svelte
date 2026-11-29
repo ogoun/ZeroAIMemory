@@ -50,11 +50,26 @@
     refRoute,
     retireProbe,
     runCheck,
+    spaceLabels,
     type Probe,
     type ProbeFilter,
   } from '../lib/worksApi';
+  import { spaceLabelOf } from '../lib/spaceNames';
 
   let { me, onexpired }: { me: Me; onexpired: () => void } = $props();
+
+  /** Пространства по-человечески (M7.7, решение 184): проект цели пробы рядом со ссылкой. */
+  let labels = $state<Map<string, string>>(new Map());
+  $effect(() => {
+    const u = me.user_id;
+    spaceLabels(u)
+      .then((m) => {
+        if (u === me.user_id) labels = m;
+      })
+      .catch(() => {
+        // имя проекта — подсказка: без реестра — только ссылка
+      });
+  });
 
   let st = $state<CheckStatus | null>(null);
   /** Последний законченный ночной прогон: открыта ли регрессия и что можно принять. */
@@ -373,8 +388,9 @@
 </section>
 
 <!-- цель пробы: ссылка короткой (буква и края id), полная — в имени кнопки и подсказке -->
-{#snippet refLink(ref: string)}
-  <button type="button" class="link ref" title={ref} aria-label="Открыть {ref}" onclick={() => openRef(ref)}>{shortRef(ref)}</button>
+{#snippet refLink(ref: string, space: string | null = null)}
+  <button type="button" class="link ref" title={ref} aria-label="Открыть {ref}" onclick={() => openRef(ref)}>{shortRef(ref)}</button
+  >{#if spaceLabelOf(labels, space)}<span class="muted small project" data-testid="target-project"> · {spaceLabelOf(labels, space)}</span>{/if}
 {/snippet}
 
 {#if st && last}
@@ -494,7 +510,7 @@
           <li class="card" data-probe={f.probe}>
             <div class="question">{f.question}</div>
             {#if f.target}
-              <div class="small">Цель: {@render refLink(f.target)}</div>
+              <div class="small">Цель: {@render refLink(f.target, f.target_space ?? null)}</div>
             {/if}
             <div class="small">{foundText(f)}</div>
             <div class="small muted">Совет: {f.advice_text ?? f.advice}</div>
@@ -510,7 +526,7 @@
               <tr data-probe={f.probe}>
                 <td class="question">{f.question}<div class="muted small">{PROBE_KIND_TEXT[f.kind] ?? f.kind} · {f.split}</div></td>
                 <td>
-                  {#if f.target}{@render refLink(f.target)}{:else}—{/if}
+                  {#if f.target}{@render refLink(f.target, f.target_space ?? null)}{:else}—{/if}
                 </td>
                 <td>{foundText(f)}</td>
                 <td>{f.advice_text ?? f.advice}</td>
@@ -571,7 +587,7 @@
             <div class="question">{p.question}</div>
             <div class="small muted">{PROBE_KIND_TEXT[p.kind] ?? p.kind} · {p.split} · {authorText(p)} · {localTime(p.created_at)}</div>
             {#if p.targets.length}
-              <div class="small">Цели: {#each p.targets as t, i (t.ref)}{i ? ', ' : ''}{@render refLink(t.ref)}{/each}</div>
+              <div class="small">Цели: {#each p.targets as t, i (t.ref)}{i ? ', ' : ''}{@render refLink(t.ref, p.space)}{/each}</div>
             {/if}
             {#if p.status === 'retired'}
               <div class="small">Снята {p.retired_at ? localTime(p.retired_at) : ''}{p.retired_reason ? `: ${p.retired_reason}` : ''}</div>
@@ -591,7 +607,7 @@
               <tr data-probe-set={p.id}>
                 <td class="question">{p.question}<div class="muted small">{PROBE_KIND_TEXT[p.kind] ?? p.kind} · {p.split} · <code>{p.id}</code></div></td>
                 <td>
-                  {#each p.targets as t (t.ref)}<div>{@render refLink(t.ref)}</div>{:else}—{/each}
+                  {#each p.targets as t (t.ref)}<div>{@render refLink(t.ref, p.space)}</div>{:else}—{/each}
                 </td>
                 <td>{authorText(p)}<div class="muted small nowrap">{localTime(p.created_at)}</div></td>
                 <td>

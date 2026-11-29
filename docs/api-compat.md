@@ -106,6 +106,7 @@
 | `mcp_error_meta` | M7.6 §9.3 п. 5 | Результат MCP `isError: true` — `_meta: {"zeroaimemory/problem": {status, type, code?}}`: у ответа REST — его статус, `type` и `code` problem, у отказа инструмента — его статус и `about:blank`, у неверных аргументов — 400, у сбоя — 500; текст ошибки прежний (раздел «Код ошибки MCP» ниже). Сервер без флага `_meta` не пишет. |
 | `link_space_path` | M7.6 §9.3 п. 7 | `[[<пространство>:<путь>]]` у `src` и `dst` `POST /edges`, в `links[].target` insight и в MCP `memory_link`: префикс по правилу CLI, заметка — в этом пространстве базы пользователя запроса (иное — 422); 422 «не найдена» — с подсказкой «укажите n:<id> или [[пространство:путь]]» (раздел «`[[пространство:путь]]` в связях» ниже). Сервер без флага такой `dst` ищет как имя в пространстве источника (422), `src` — 400. |
 | `admin_works_settings` | M7.6 §9.9 | Настройки сервера внутренних работ в WebUI: `GET/PATCH /admin/works/settings` (только сессия администратора) — все ключи `[works]` с действующим значением, значением файла и источником; значение из WebUI сильнее файла, `null` — вернуть к файлу, `rev` — 409 при чужой правке; применение без перезапуска; аудит `admin.works.settings`. `GET /admin/works` — ещё `ceiling`, `settings` и в строке `limits`, `limit`; `works.model.blocked` и причина `blocked` действующего режима — адрес подключения запрещён администратором (раздел «Настройки сервера внутренних работ» ниже). Сервер без флага на маршрут отвечает 404, полей нет. |
+| `proposals_workbench` | M7.7 §13.3 | Рабочее место разбора «Предложений»: у карточки уборки — `related` и `record_facts` (живое состояние записей, ссылки на файлы, связанные записи), операция `confirm` (гипотеза → `theorem` с доказательством-ссылкой), `verify_refs` у «Применить» (`append`, `confirm`) и «Отклонить» («Запись верна») кандидата `stale` — ответ `verified`; у кандидата в Rules — `overlap` и пространство источников, «Дописать в правило» — `accept {append_to}` (раздел «Рабочее место разбора предложений» ниже). |
 | `works_result_reasons` | M7.7 §13.2 | Понятные итоги внутренних работ: у работы `GET /works` — `space_name`, `space_kind`, у элемента — `space`, `space_name` (пространство его записи); у `bad_json` — `result.json_errors: [{attempt, kind, line, column, detail, at}]` без текста ответа, у строки `GET /works/calls` — `json_error` своей попытки; ответ `POST /works/run` агента — ещё `packages`, `empty_reason`, `empty_text`; `GET /works/runs/{run}` — состояние ручного запуска модели (работы и причина пустого запуска). `result.rejected: [{n, target, rev, reason}]` — как раньше, у агента и модели (раздел «Итоги внутренних работ» ниже). Сервер без флага полей не отдаёт, на маршрут отвечает 404. |
 
 Правило для разработки сервера: задача, которая вводит возможность или ключ конфигурации,
@@ -1381,6 +1382,50 @@ next}`, новые первыми; фильтры — запросом к сер
   `manual_limit`, `open_limit` (открытых кандидатов в Rules — предел), `probe_limit`,
   `tidy_limit`, `stopped` (сервер останавливается или режим вида сменился); `empty_text` — та же
   причина строкой для человека.
+
+## Рабочее место разбора предложений (`proposals_workbench`)
+
+С 0.0.20-m7.7 (спецификация M7 §13.3, флаг `proposals_workbench`). Поля и тела — аддитивные:
+клиент без флага их не шлёт и не ждёт; формат прежних полей не меняется, MCP не меняется.
+
+- **Карточка уборки** `GET /proposals/{id}` (`type: tidy`) — ещё `related` (связанные записи,
+  которые видел исполнитель: `[{ref, rev, kind, insight_kind, space, title, l1, status, certainty,
+  human_decision, created_at}]`; у предложений до 0.0.20 — `null`) и `record_facts` — живое
+  состояние каждой записи предложения: `{ref, live, rev, space, space_name, space_kind, kind,
+  insight_kind, status, certainty, title, head (первые строки, до 400 символов), created_at,
+  updated_at, usage {shown, opened, useful, useless}, files: [{path, symbol, state, stale_at,
+  stale_reason, recorded_at}], related: [{ref, rev, title, kind, insight_kind, certainty, status,
+  space, space_name, space_kind, created_at, why}]}`; удалённая запись — `{ref, live: false}`.
+  `why` — почему запись связана: `link:<тип>` (явная связь в любую сторону, кроме замещения) и
+  `files:<путь>` (более поздняя запись с теми же файлами). У записей `records` — ещё
+  `created_at`. Токену — с маской `‹secret›`.
+- **Операция `confirm`** уборки (`payload.op`): `{op: "confirm", target, evidence}` — гипотеза
+  (`certainty = hypothesis`) становится `theorem`, доказательство `data.evidence {checked, method,
+  result}` ссылается на `evidence` — более позднюю связанную запись `theorem`/`axiom`.
+  Исполнитель предлагает её, только если такая запись есть среди `related` кандидата (её нет —
+  операции нет в `ops`). Клиент, не знающий операции, показывает её как неизвестную.
+- **«Применить»** `POST /proposals/{id}/accept` — ещё `verify_refs: true` у `append` и `confirm`
+  кандидата «возможно устарело» (`candidate: stale`): после операции ссылки на файлы записи
+  снова `ok` (хэш — от следующего сообщения хуков); ответ — `verified: N`. У прочих — 400.
+- **«Запись верна»** `POST /proposals/{id}/decline {note?, verify_refs: true}` — только у
+  `candidate: stale`: отказ, ссылки `stale` записей кандидата снова `ok` (ссылки других записей
+  на те же пути не меняются), `decision_note` — «запись верна — ссылки на файлы подтверждены»
+  (с причиной человека — она и эта пометка в скобках), ответ — `verified: N`; аудит
+  `proposal.decline` — с `verified`.
+- **Карточка кандидата в Rules** — ещё `overlap: [{node: "n:<id>", path, rev, head, reason,
+  score}]`: правила Rules, с которыми кандидат пересекается (`reason`: `title` — тот же
+  заголовок, `vector` — dense-косинус от 0,60, `words` — общие слова, коэффициент Дайса от 0,25;
+  до трёх, у открытого кандидата), у источников `sources[]` — ещё `space`, `space_name`,
+  `space_kind`, у записей журнала — `insight_kind`, `certainty`, `created_at`.
+- **«Дописать в «<правило>»»** — `POST /proposals/{id}/accept {append_to: "n:<id>", content?}`:
+  текст кандидата (или поправленный) дописывается к заметке Rules тем же кодом, что правка
+  заметки в WebUI (новая ревизия от имени человека, сообщение — «из предложения o:<id> (…)»);
+  предложение `accepted`, `result_ref` — эта заметка, `decision_note` — «дописано в
+  rules:/<путь>»; ответ `{proposal, note}`. Не заметка Rules или удалена — 422; с `path` — 400.
+- **Сборщик уборки** (без новых полей): ссылки `stale` у `failure` и при изменении всех файлов в
+  первые `insights.stale_fresh_hours` (24) часов после записи — слабый сигнал (сигнал элемента
+  `stale_weak`): сам кандидата не делает. В пакете вида `tidy` — сигналы `stale_file`,
+  `recorded_at`, `stale_weak`, `related`.
 
 ## Версии компонентов (`health_components`)
 

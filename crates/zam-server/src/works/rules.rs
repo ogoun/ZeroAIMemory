@@ -409,6 +409,72 @@ async fn rule_notes(db: &Db, rules: Id) -> Result<Vec<(zam_store::Node, String)>
     Ok(out)
 }
 
+/// Наибольший dense-косинус каждой живой заметки Rules `notes` к тексту `content` (с заголовком
+/// `title`) — векторы Rules владельца `owner`; векторного канала нет или он сбоит — `None` (WARN).
+async fn rule_vector_scores(
+    st: &AppState,
+    owner: Id,
+    rules: Id,
+    notes: &[(zam_store::Node, String)],
+    title: Option<&str>,
+    content: &str,
+) -> Option<HashMap<Id, f32>> {
+    let (Ok(()), Some(emb), Some(vector)) = (
+        st.index.vector_available(),
+        st.index.embedder.clone(),
+        st.index.vector.clone(),
+    ) else {
+        return None;
+    };
+    // как у дедупликации insight — заголовок и текст
+    let text = match title {
+        Some(t) => format!("{}\n{content}", t.trim()),
+        None => content.to_string(),
+    };
+    let e = match tokio::task::spawn_blocking(move || emb.embed_query(&text)).await {
+        Ok(Ok(e)) => e,
+        Ok(Err(e)) => {
+            tracing::warn!(error = %e, "эмбеддинг кандидата в Rules не удался: только заголовок");
+            return None;
+        }
+        Err(j) => {
+            tracing::error!(
+                panic = j.is_panic(),
+                "эмбеддинг кандидата в Rules аварийно завершился"
+            );
+            return None;
+        }
+    };
+    let filter = VectorFilter {
+        scopes: vec![VectorScope {
+            user_id: owner,
+            space_ids: vec![rules],
+        }],
+        kinds: vec!["note".into()],
+        ..VectorFilter::default()
+    };
+    let hits = match vector
+        .nearest_dense(&e.dense, &filter, SIMILAR_NEAREST)
+        .await
+    {
+        Ok(h) => h,
+        Err(err) => {
+            tracing::warn!(error = %err, "векторный поиск дублей правила не удался: только заголовок");
+            return None;
+        }
+    };
+    // источник истины — SQLite: точка могла пережить удаление или перенос
+    let live: HashSet<Id> = notes.iter().map(|(n, _)| n.id).collect();
+    let mut best: HashMap<Id, f32> = HashMap::new();
+    for h in hits.iter().filter(|h| {
+        h.user_id == owner && h.target.kind == TargetKind::Node && live.contains(&h.target.id)
+    }) {
+        let s = best.entry(h.target.id).or_insert(h.score);
+        *s = s.max(h.score);
+    }
+    Some(best)
+}
+
 /// Почти-дубли кандидата `path`/`content` среди заметок Rules владельца `owner`: тот же
 /// нормализованный заголовок; при доступном векторном канале — ещё dense-косинус не ниже
 /// `insights.dedup_threshold` (сбой канала — WARN, только заголовок).
@@ -437,65 +503,16 @@ pub async fn similar_rules(
             score: None,
         })
         .collect();
-    let (Ok(()), Some(emb), Some(vector)) = (
-        st.index.vector_available(),
-        st.index.embedder.clone(),
-        st.index.vector.clone(),
-    ) else {
+    let Some(best) = rule_vector_scores(st, owner, rules, &notes, title.as_deref(), content).await
+    else {
         return Ok(out);
     };
-    // как у дедупликации insight — заголовок и текст
-    let text = match &title {
-        Some(t) => format!("{}\n{content}", t.trim()),
-        None => content.to_string(),
-    };
-    let e = match tokio::task::spawn_blocking(move || emb.embed_query(&text)).await {
-        Ok(Ok(e)) => e,
-        Ok(Err(e)) => {
-            tracing::warn!(error = %e, "эмбеддинг кандидата в Rules не удался: только заголовок");
-            return Ok(out);
-        }
-        Err(j) => {
-            tracing::error!(
-                panic = j.is_panic(),
-                "эмбеддинг кандидата в Rules аварийно завершился"
-            );
-            return Ok(out);
-        }
-    };
-    let filter = VectorFilter {
-        scopes: vec![VectorScope {
-            user_id: owner,
-            space_ids: vec![rules],
-        }],
-        kinds: vec!["note".into()],
-        ..VectorFilter::default()
-    };
-    let hits = match vector
-        .nearest_dense(&e.dense, &filter, SIMILAR_NEAREST)
-        .await
-    {
-        Ok(h) => h,
-        Err(err) => {
-            tracing::warn!(error = %err, "векторный поиск дублей правила не удался: только заголовок");
-            return Ok(out);
-        }
-    };
     let threshold = st.cfg.insights.dedup_threshold;
-    let live: HashMap<Id, &str> = notes.iter().map(|(n, _)| (n.id, n.path.as_str())).collect();
-    let mut best: HashMap<Id, f32> = HashMap::new();
-    for h in hits
-        .iter()
-        .filter(|h| h.user_id == owner && h.target.kind == TargetKind::Node && h.score >= threshold)
-    {
-        let s = best.entry(h.target.id).or_insert(h.score);
-        *s = s.max(h.score);
-    }
-    let mut ranked: Vec<(Id, f32)> = best.into_iter().collect();
+    let paths: HashMap<Id, &str> = notes.iter().map(|(n, _)| (n.id, n.path.as_str())).collect();
+    let mut ranked: Vec<(Id, f32)> = best.into_iter().filter(|(_, s)| *s >= threshold).collect();
     ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
     for (id, score) in ranked {
-        // источник истины — SQLite: точка могла пережить удаление или перенос
-        let Some(&p) = live.get(&id) else {
+        let Some(&p) = paths.get(&id) else {
             continue;
         };
         if p == path {
@@ -514,7 +531,119 @@ pub async fn similar_rules(
     Ok(out)
 }
 
-/// Проверенный кандидат: путь Rules, текст и довод.
+/// Пересечение с правилом для показа человеку (M7.7 §13.3, доработка 14): dense-косинус не ниже.
+pub const OVERLAP_VECTOR_MIN: f32 = 0.60;
+/// То же без модели: коэффициент Дайса значимых слов (основы до [`STEM_CHARS`] букв) не ниже.
+pub const OVERLAP_WORDS_MIN: f32 = 0.25;
+/// Пересекающихся правил в карточке — не больше.
+pub const OVERLAP_MAX: usize = 3;
+/// Основа значимого слова — первые столько букв (грубая основа для русского и английского).
+const STEM_CHARS: usize = 6;
+/// Значимое слово — от стольких букв.
+const WORD_MIN_CHARS: usize = 4;
+
+/// Основы значимых слов текста (нижний регистр, буквы и цифры, от [`WORD_MIN_CHARS`]).
+fn stems(text: &str) -> HashSet<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.chars().count() >= WORD_MIN_CHARS)
+        .map(|w| w.to_lowercase().chars().take(STEM_CHARS).collect())
+        .collect()
+}
+
+/// Коэффициент Дайса двух наборов основ (`2|A∩B| / (|A| + |B|)`; пусто — 0).
+pub fn words_overlap(a: &str, b: &str) -> f32 {
+    let (x, y) = (stems(a), stems(b));
+    if x.is_empty() || y.is_empty() {
+        return 0.0;
+    }
+    let common = x.intersection(&y).count() as f32;
+    2.0 * common / (x.len() + y.len()) as f32
+}
+
+/// Правило Rules, с которым пересекается кандидат: заметка, путь, ревизия, первые строки,
+/// причина (`title` | `vector` | `words`) и оценка.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Overlap {
+    pub node: Id,
+    pub path: String,
+    pub rev: i64,
+    pub head: String,
+    pub reason: &'static str,
+    pub score: Option<f32>,
+}
+
+/// Символов первых строк пересекающегося правила в карточке — не больше.
+const OVERLAP_HEAD_CHARS: usize = 240;
+
+/// Правила Rules владельца, с которыми пересекается кандидат `path`/`content` (карточка
+/// кандидата, M7.7 §13.3): тот же заголовок, dense-косинус от [`OVERLAP_VECTOR_MIN`] (канал
+/// есть) или общие слова от [`OVERLAP_WORDS_MIN`]; тот же заголовок, затем сильнейшие, до
+/// [`OVERLAP_MAX`]. Ничего не пишет; сбой векторного канала — только заголовок и слова.
+pub async fn overlapping_rules(
+    st: &AppState,
+    db: &Db,
+    owner: Id,
+    rules: Id,
+    path: &str,
+    content: &str,
+) -> Result<Vec<Overlap>, StoreError> {
+    let title = rule_title(content);
+    let norm = title.as_deref().map(zam_store::normalize_title);
+    let notes: Vec<(zam_store::Node, String)> = rule_notes(db, rules)
+        .await?
+        .into_iter()
+        .filter(|(n, _)| n.path != path)
+        .collect();
+    let vectors = rule_vector_scores(st, owner, rules, &notes, title.as_deref(), content)
+        .await
+        .unwrap_or_default();
+    let mut out: Vec<Overlap> = Vec::new();
+    for (n, text) in &notes {
+        let same_title =
+            norm.is_some() && rule_title(text).map(|t| zam_store::normalize_title(&t)) == norm;
+        let v = vectors
+            .get(&n.id)
+            .copied()
+            .filter(|s| *s >= OVERLAP_VECTOR_MIN);
+        let w = Some(words_overlap(content, text)).filter(|s| *s >= OVERLAP_WORDS_MIN);
+        let (reason, score) = if same_title {
+            ("title", v.or(w))
+        } else if let Some(s) = v {
+            ("vector", Some(s))
+        } else if let Some(s) = w {
+            ("words", Some(s))
+        } else {
+            continue;
+        };
+        let head: String = text
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .take(3)
+            .collect::<Vec<_>>()
+            .join(" ");
+        out.push(Overlap {
+            node: n.id,
+            path: n.path.clone(),
+            rev: n.current_rev,
+            head: head.chars().take(OVERLAP_HEAD_CHARS).collect(),
+            reason,
+            score,
+        });
+    }
+    let rank = |o: &Overlap| (o.reason == "title", o.score.unwrap_or(0.0));
+    out.sort_by(|a, b| {
+        let (ta, sa) = rank(a);
+        let (tb, sb) = rank(b);
+        tb.cmp(&ta)
+            .then(sb.total_cmp(&sa))
+            .then(a.path.cmp(&b.path))
+    });
+    out.truncate(OVERLAP_MAX);
+    Ok(out)
+}
+
+// Проверенный кандидат: путь Rules, текст и довод.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Checked {
     pub path: NodePath,
@@ -587,24 +716,32 @@ pub fn origin_message(p: &pr::Proposal) -> String {
 
 // ---------- вид работы `rules` ----------
 
-/// Инструкция вида (ru), ≤ 300 токенов.
-pub const INSTRUCTION_RU: &str = "Для каждой записи реши, есть ли в ней правило для всех \
-     проектов агента — поведение, а не факт одного проекта. Да — элемент {n, rule: {path, title, \
-     content}, reason}: path — свободный путь заметки Rules (сегменты через «/»), title — короткое \
-     имя правила, content — повелительно, до 200 токенов, без путей проекта, URL и блоков кода, \
-     без противоречия заметкам Rules; reason — почему это правило для всех проектов (20–2000 \
-     символов). Нет — {n, skip: \"почему\"}. Запись n=\"0\" — действующие заметки Rules: не \
-     повторяй их, итога для неё нет. Итог не меняет память: кандидата принимает человек.";
+/// Инструкция вида (ru), ≤ 300 токенов. M7.7 §13.3 (доработки владельца 13 и 17): решение о
+/// поведении разрабатываемого продукта и специфичное одному проекту — не кандидаты; правило,
+/// уже покрытое заметкой Rules, — отказ с её путём, пересечение — в доводе.
+pub const INSTRUCTION_RU: &str = "Для каждой записи реши, есть ли в ней правило работы агента, \
+     верное в любом проекте, — поведение агента, а не факт одного проекта. Решение о поведении \
+     разрабатываемого продукта и специфичное одному проекту — не кандидаты: {n, skip}. Пример: \
+     «программа берёт ключи из Vault и при его недоступности ждёт» — решение продукта; «секреты \
+     не ищи в обход хранилища» — правило агента. Да — {n, rule: {path, title, content}, reason}: \
+     path — свободный путь заметки Rules (сегменты через «/»), title — короткое имя правила, \
+     content — повелительно, до 200 токенов, без путей проекта, URL и блоков кода; reason — почему \
+     это правило для всех проектов (20–2000 символов). Запись n=\"0\" — действующие заметки Rules \
+     (путь и L0), итога для неё нет: правило уже покрыто — skip с путём заметки, пересекается — \
+     назови её в reason. Итог не меняет память: кандидата принимает человек.";
 /// Инструкция вида (en), ≤ 300 токенов.
-pub const INSTRUCTION_EN: &str = "For each record decide whether it holds a rule for all of the \
-     agent's projects — a behaviour, not a fact of one project. Yes — an item {n, rule: {path, \
-     title, content}, reason}: path — a free Rules note path (segments joined by “/”), title — a \
-     short rule name, content — imperative, up to 200 tokens, without project paths, URLs and code \
-     blocks, not contradicting Rules notes; reason — why it is a rule for all projects (20–2000 \
-     characters). No — {n, skip: \"why\"}. Record n=\"0\" lists the current Rules notes: do not \
-     repeat them, it takes no result. The result does not change memory: a human accepts the \
-     candidate.";
-/// Схема итога вида.
+pub const INSTRUCTION_EN: &str = "For each record decide whether it holds an agent working rule \
+     true in any project — the agent's behaviour, not a fact of one project. A decision about the \
+     behaviour of the product being built and anything specific to one project are not \
+     candidates: {n, skip}. Example: “the program reads keys from Vault and waits when it is \
+     down” is a product decision; “do not look for secrets around the vault” is an agent rule. \
+     Yes — {n, rule: {path, title, content}, reason}: path — a free Rules note path (segments \
+     joined by “/”), title — a short rule name, content — imperative, up to 200 tokens, without \
+     project paths, URLs and code blocks; reason — why it is a rule for all projects (20–2000 \
+     characters). Record n=\"0\" lists the current Rules notes (path and L0) and takes no result: \
+     already covered — skip naming that note, overlapping — name it in reason. The result does \
+     not change memory: a human accepts the candidate.";
+// Схема итога вида.
 pub const SCHEMA: &str = r#"{"items": [{"n": 1, "rule": {"path": "…", "title": "…", "content": "…"}, "reason": "…"}], "skip": "<причина>"?}"#;
 
 /// Инструкция вида на языке `lang`.
@@ -1103,6 +1240,29 @@ mod tests {
         let e = RuleError::from(StoreError::Conflict("x".into()));
         assert!(e.reason().contains("повторите позже"), "{}", e.reason());
         assert!(matches!(ApiError::from(e), ApiError::Internal(_)));
+    }
+
+    /// Пересечение по словам (без модели, M7.7 §13.3): общие основы — да, разные темы — нет;
+    /// в инструкции — «решение о продукте не кандидат» и пересечение с Rules.
+    #[test]
+    fn words_overlap_and_instruction_m77() {
+        let a = "Процессы владельца (игры, редакторы) не завершай: занятый файл — обходи";
+        let b = "Свои процессы: не завершай чужие процессы владельца, занятый файл обходи";
+        assert!(
+            words_overlap(a, b) >= OVERLAP_WORDS_MIN,
+            "{}",
+            words_overlap(a, b)
+        );
+        let c = "Секреты бери только из Vault; при недоступности сообщи";
+        assert!(
+            words_overlap(a, c) < OVERLAP_WORDS_MIN,
+            "{}",
+            words_overlap(a, c)
+        );
+        assert_eq!(words_overlap("", a), 0.0);
+        assert!(INSTRUCTION_RU.contains("разрабатываемого продукта"));
+        assert!(INSTRUCTION_RU.contains("уже покрыто"));
+        assert!(INSTRUCTION_EN.contains("product being built"));
     }
 
     /// Инструкции вида — в пределе 300 токенов.

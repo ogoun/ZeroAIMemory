@@ -408,7 +408,7 @@
   </div>
   <div role="tabpanel" id={`${uid}-links`} aria-labelledby={`${uid}-tab-links`} hidden={tab !== 'links'}>
     {#if tab === 'links' && info}
-      <Links {user} kind="node" id={info.id} {onexpired} />
+      <Links {user} kind="node" id={info.id} {writable} {onexpired} />
     {/if}
   </div>
   <div role="tabpanel" id={`${uid}-attachments`} aria-labelledby={`${uid}-tab-attachments`} hidden={tab !== 'attachments'}>

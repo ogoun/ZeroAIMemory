@@ -4,29 +4,50 @@
   // каждой — кэш `proposals/counts`; вкладка по умолчанию — «Правила», если там есть открытые или в
   // уборке их нет). Список и карточка — `JournalSplit` (§5.1 п. 5): рядом в широкой области,
   // карточка вместо списка в узкой; ряд решения — под шапкой (правило Г §6.14).
-  // - «Правила» (M7.3, §6.9 п. 3, §6.7 п. 4) — кандидаты в Rules: путь, текст, пометка команд shell,
-  //   довод, основание с исходными текстами (раскрываются по запросу), автор; «Принять» — окно
-  //   (`FormDialog`, правило Б) с правкой пути и текста, суммой Rules в дайджесте и приростом, после —
-  //   строка со ссылкой на созданную заметку (§6.14 п. 6); «Отклонить» — окно с причиной по желанию.
-  // - «Уборка» (M7.5, §8.7–§8.8) — кандидаты уборки: тип кандидата, сигналы, тексты записей (L1),
-  //   операция и довод (`lib/tidyCard.ts`); у `merge` — дифф (`DiffView`: `keep` против `text` или
-  //   `drop`, полные тела записей); «решение человека» у `axiom`; «Применить» — окно (поле текста у
-  //   `merge` и `append`, у прочих — подтверждение; отзыв — `danger`): операция выполняется от имени
-  //   человека на текущей ревизии записи. Запись изменилась после предложения (`stale`) — кнопка
-  //   недоступна с объяснением; 409 при отправке — объяснение в окне, набранное цело, кнопка окна
-  //   выключена, после закрытия карточка перечитывается. «Отклонить» — окно с причиной по желанию.
+  // M7.7 (§13.3, решения 184–189) — рабочее место разбора:
+  // - проект рядом с записью (имя решения, Knowledge — `spaceLabels`) в строке списка и карточке,
+  //   фильтр «Проект» у каждой вкладки;
+  // - кнопки решения — глагол операции и вид записи («Отозвать ловушку» / «Не отзывать»,
+  //   «Отправить сбой на пересмотр» / «Запись верна»), под каждой — строка последствий; «Запись
+  //   верна» у «возможно устарело» подтверждает ссылки на файлы; окна — тем же языком
+  //   (`decisionButtons`, `ruleButtons` — `lib/tidyCard.ts`);
+  // - после решения в «ждут решения» карточка закрывается, фокус — на следующую строку, вверху
+  //   списка — строка статуса «Отклонено: «…»»; в других фильтрах — карточка с новым статусом;
+  // - карточка уборки: почему отобрано (файлы, когда записано и изменено, причина, показы), суть
+  //   каждой записи (проект, вид, надёжность, первые строки, полный текст по раскрытию) и действия
+  //   с ней (`RecordTools`: «Открыть запись», «Дописать», «Связать с…», «Сменить надёжность» /
+  //   «Подтвердить гипотезу», «Триггеры»), связанные записи — одним щелчком «уточняет / связана с
+  //   / опровергает»; после действия — строка статуса в карточке, предложение остаётся открытым;
+  // - кандидат в Rules: источник (проект, вид, дата, цитата), правила, с которыми он пересекается
+  //   («Дописать в «<правило>»» / «Не добавлять: уже покрыто»), «~N токенов в каждой сессии».
+  // - место для «Объяснить» (задача 4 M7.7) — ряд решения карточки, отдельной кнопкой.
   // Числа «Предложения N» шапки и «кандидаты: N» дерева перечитываются сами (`changesCounts`).
   import { tick } from 'svelte';
   import CertaintyBadge from '../components/CertaintyBadge.svelte';
   import DiffView from '../components/DiffView.svelte';
   import FormDialog from '../components/FormDialog.svelte';
   import JournalSplit from '../components/JournalSplit.svelte';
+  import RecordTools from '../components/RecordTools.svelte';
   import StatusTabs from '../components/StatusTabs.svelte';
-  import { ApiError, errorText, getEntry, getNode, type Certainty, type Me } from '../lib/api';
+  import { ApiError, createEdge, errorText, getEntry, getNode, type Certainty, type Me } from '../lib/api';
   import { proposalCounts } from '../lib/counts.svelte';
   import { focusNow } from '../lib/focus';
   import { isDirty } from '../lib/formDraft';
+  import { STATUS_TEXT } from '../lib/journals';
+  import {
+    edgeRef,
+    fileLabel,
+    kindNoun,
+    linkTypeText,
+    mergeSuggestions,
+    proofsOf,
+    staleFact,
+    whyText,
+    type LinkSuggestion,
+  } from '../lib/recordTools';
   import { go, href } from '../lib/router';
+  import { canWrite } from '../lib/spaceAccess.svelte';
+  import { spaceLabel, spaceLabelOf } from '../lib/spaceNames';
   import { localTime } from '../lib/time';
   import {
     CANDIDATE_NOTE,
@@ -35,13 +56,18 @@
     appliedText,
     conflictText,
     decideState,
+    decidedLine,
+    decisionButtons,
     humanDecisionText,
     mergeDiff,
     opShort,
     opText,
+    ruleButtons,
     signalText,
     tidyTitle,
+    type RecordFacts,
     type TidyFields,
+    type TidyRecord,
   } from '../lib/tidyCard';
   import {
     acceptProposal,
@@ -50,16 +76,18 @@
     getProposal,
     listProposals,
     refRoute,
+    spaceLabels,
     type Proposal,
     type ProposalCard,
+    type RuleOverlap,
   } from '../lib/worksApi';
   import { PROPOSAL_STATUS_TEXT, proposalAuthorText, rulesTokensText } from '../lib/worksText';
 
   let { me, proposal, onexpired }: { me: Me; proposal: string | null; onexpired: () => void } = $props();
 
   type Tab = Proposal['type'];
-  type Item = Proposal & Partial<TidyFields>;
-  type Card = ProposalCard & Partial<TidyFields>;
+  type Item = Proposal & Partial<TidyFields> & { source_space?: string | null };
+  type Card = ProposalCard & Partial<TidyFields> & { source_space?: string | null };
 
   /** Поля уборки карточки или строки (у `tidy` сервер отдаёт их всегда). */
   const tidyOf = (x: Item): TidyFields => ({
@@ -70,7 +98,28 @@
     ops: x.ops ?? [],
     op: x.op ?? null,
     stale: x.stale ?? false,
+    related: x.related ?? [],
+    record_facts: x.record_facts ?? null,
   });
+
+  // ---- пространства по-человечески (решение 184) ----
+  let labels = $state<Map<string, string>>(new Map());
+  $effect(() => {
+    const u = me.user_id;
+    spaceLabels(u)
+      .then((m) => {
+        if (u === me.user_id) labels = m;
+      })
+      .catch(() => {
+        // имя проекта — подсказка: без реестра строка показывает ссылку
+      });
+  });
+  /** Проект предложения: пространство основной записи уборки или источника кандидата в Rules. */
+  const projectOf = (x: Item): string => (x.type === 'tidy' ? (x.records?.[0]?.space ?? '') : (x.source_space ?? '')) || '';
+  const projectName = (id: string | null | undefined): string => spaceLabelOf(labels, id);
+  /** Право записи сессии в пространстве записи (реестр прав, M7.7 §13.6; его наполняет и чтение
+   * пространств этой страницы — `spaceLabels`): без него кнопок решения и действий записи нет. */
+  const writableIn = (space: string | null | undefined): boolean => !!space && canWrite(me.user_id, space);
 
   // ---- вкладки «Правила» и «Уборка» ----
   /** Открытые предложения по типам (кэш шапки и дерева). */
@@ -87,6 +136,7 @@
 
   function selectTab(t: Tab) {
     picked = t;
+    listStatus = '';
     // карточка другого типа закрывается: список и карточка — одной вкладки
     if (card && card.type !== t) go({ name: 'proposals', proposal: null });
   }
@@ -95,12 +145,25 @@
   let loaded = $state(false);
   let error = $state('');
   let filters = $state<Record<Tab, '' | Proposal['status']>>({ rule: 'proposed', tidy: 'proposed' });
+  /** Фильтр «Проект» вкладки: id пространства, '' — все. */
+  let projects = $state<Record<Tab, string>>({ rule: '', tidy: '' });
   let card = $state<Card | null>(null);
   let cardError = $state('');
-  /** Итог решения в карточке; у принятия кандидата в Rules — ссылка на созданную заметку, у уборки —
-   * ссылка на результат операции. */
+  /** Итог решения в карточке (в фильтрах, кроме «ждут решения»); у принятия кандидата в Rules —
+   * ссылка на заметку, у уборки — ссылка на результат операции. */
   let decided = $state<{ text: string; note?: { id: string; path: string }; ref?: string } | null>(null);
   let actionError = $state('');
+  /** Строка статуса над списком после решения (решение 186). */
+  let listStatus = $state('');
+  /** Итог действия с записью на рабочем месте (решение 189): предложение остаётся открытым. */
+  let toolNotice = $state('');
+
+  /** Варианты фильтра «Проект»: пространства загруженных предложений, по имени. */
+  let projectOptions = $derived.by(() => {
+    const ids = [...new Set(items.map(projectOf).filter(Boolean))];
+    return ids.map((id) => ({ id, name: projectName(id) || id })).sort((a, b) => a.name.localeCompare(b.name, 'ru'));
+  });
+  let visible = $derived(items.filter((x) => !projects[tab] || projectOf(x) === projects[tab]));
 
   function expired(e: unknown): boolean {
     if (e instanceof ApiError && e.status === 401) {
@@ -139,8 +202,12 @@
     const my = ++cseq;
     cardError = '';
     actionError = '';
-    if (!keepNote) decided = null;
+    if (!keepNote) {
+      decided = null;
+      toolNotice = '';
+    }
     sources = {};
+    bodiesFull = {};
     if (!id) {
       card = null;
       return;
@@ -165,9 +232,52 @@
     void loadCard(id);
   });
 
-  const select = (id: string) => go({ name: 'proposals', proposal: proposal === id ? null : id });
+  const select = (id: string) => {
+    listStatus = '';
+    go({ name: 'proposals', proposal: proposal === id ? null : id });
+  };
 
-  // ---- основание кандидата в Rules: исходные тексты по запросу ----
+  // ---- после решения (решение 186) ----
+  /** Куда фокус после окна решения: строка списка (`row:<id>`), строка статуса списка или итог в
+   * карточке. */
+  let focusAfter: string = 'card';
+
+  /** Решение принято: в «ждут решения» карточка закрывается, фокус — на следующую строку (нет —
+   * на предыдущую, нет — на строку статуса), вверху списка — `line`; в других фильтрах — карточка
+   * с новым статусом и итогом `inCard`. */
+  async function afterDecision(id: string, line: string, inCard: typeof decided) {
+    if (filters[tab] !== 'proposed') {
+      focusAfter = 'card';
+      decided = inCard;
+      await Promise.all([loadCard(id, true), loadList()]);
+      return;
+    }
+    const vis = visible;
+    const i = vis.findIndex((x) => x.id === id);
+    const near = vis[i + 1]?.id ?? vis[i - 1]?.id ?? null;
+    listStatus = line;
+    focusAfter = near ? `row:${near}` : 'status';
+    card = null;
+    cardError = '';
+    go({ name: 'proposals', proposal: null }, { replace: true });
+    await loadList();
+    await tick();
+    // раскладка без карточки перестраивает колонку списка: фокус — явно, после перестройки
+    const el = refocusDecided();
+    if (el instanceof HTMLElement) focusNow(el);
+  }
+
+  /** Фокус после окна решения (`FormDialog.refocus`). */
+  function refocusDecided(): Element | null {
+    if (focusAfter.startsWith('row:')) {
+      const id = focusAfter.slice(4);
+      return document.querySelector(`li[data-proposal="${CSS.escape(id)}"] button.title`) ?? document.querySelector('[data-testid="proposals-status"]');
+    }
+    if (focusAfter === 'status') return document.querySelector('[data-testid="proposals-status"]');
+    return document.querySelector('[data-testid="proposal-decided"]');
+  }
+
+  // ---- основание кандидата в Rules и полные тексты записей уборки: по запросу ----
   let sources = $state<Record<string, { text?: string; error?: string }>>({});
   async function loadSource(ref: string) {
     if (sources[ref]) return;
@@ -179,6 +289,17 @@
     } catch (e) {
       if (expired(e)) return;
       sources[ref] = { error: errorText(e) };
+    }
+  }
+  let bodiesFull = $state<Record<string, { text?: string; error?: string }>>({});
+  async function loadFull(ref: string) {
+    if (bodiesFull[ref]) return;
+    bodiesFull[ref] = {};
+    try {
+      bodiesFull[ref] = { text: (await getEntry(me.user_id, ref.replace(/^[a-z]:/, ''))).body || '(текста нет)' };
+    } catch (e) {
+      if (expired(e)) return;
+      bodiesFull[ref] = { error: errorText(e) };
     }
   }
 
@@ -216,19 +337,102 @@
 
   let tidy = $derived(card?.type === 'tidy' ? tidyOf(card) : null);
   let decision = $derived(tidy ? decideState(tidy) : null);
+  let buttons = $derived(tidy ? decisionButtons(tidy) : null);
   let human = $derived(tidy ? humanDecisionText(tidy) : '');
   let diff = $derived(tidy ? mergeDiff(tidy, bodies) : null);
 
-  // ---- «Принять» кандидата в Rules (окно формы с правкой пути и текста) ----
+  /** Факты записи карточки по ссылке. */
+  const factsOf = (ref: string): RecordFacts | null => tidy?.record_facts?.find((f) => f.ref === ref) ?? null;
+  /** Проект записи: из фактов (имя и вид), иначе по реестру. */
+  function recordProject(r: TidyRecord): string {
+    const f = factsOf(r.ref);
+    if (f?.space_kind) return spaceLabel({ id: f.space, kind: f.space_kind, name: f.space_name });
+    return projectName(r.space);
+  }
+
+  /** Подсказки связей записи `r` (решение 189): связанные по связям и тем же файлам (живые факты),
+   * которые видел исполнитель, и вторая запись кандидата. */
+  function suggestionsOf(r: TidyRecord): LinkSuggestion[] {
+    const t = tidy;
+    if (!t) return [];
+    const live: LinkSuggestion[] = (factsOf(r.ref)?.related ?? []).map((x) => ({
+      ref: x.ref,
+      title: x.title,
+      space: spaceLabel({ id: x.space, kind: x.space_kind, name: x.space_name }),
+      kind: x.kind,
+      insight_kind: x.insight_kind,
+      certainty: x.certainty,
+      created_at: x.created_at,
+      why: x.why,
+    }));
+    const named: LinkSuggestion[] = (t.related ?? []).map((x) => ({
+      ref: x.ref,
+      title: x.title,
+      space: projectName(x.space),
+      kind: x.kind,
+      insight_kind: x.insight_kind,
+      certainty: x.certainty,
+      created_at: x.created_at,
+      why: ['named'],
+    }));
+    const pair: LinkSuggestion[] = (t.records ?? []).map((x) => ({
+      ref: x.ref,
+      title: x.title,
+      space: projectName(x.space),
+      kind: x.kind,
+      insight_kind: x.insight_kind,
+      certainty: x.certainty,
+      created_at: x.created_at,
+      why: ['pair'],
+    }));
+    return mergeSuggestions(r.ref, [live, named, pair]);
+  }
+
+  /** Связь из подсказки одним щелчком (решение 189): «S уточняет R», «R связана с S», «S опровергает
+   * R» — от имени человека; итог — строкой в карточке, предложение остаётся открытым. */
+  const QUICK: { type: string; text: string }[] = [
+    { type: 'derived_from', text: 'уточняет' },
+    { type: 'relates_to', text: 'связана с' },
+    { type: 'contradicts', text: 'опровергает' },
+  ];
+  async function quickLink(r: TidyRecord, s: LinkSuggestion, type: string) {
+    actionError = '';
+    // «уточняет» и «опровергает» — связанная запись о записи кандидата; «связана с» — наоборот
+    const [src, dst] = type === 'relates_to' ? [r.ref, s.ref] : [s.ref, r.ref];
+    try {
+      await createEdge(me.user_id, edgeRef(src), type, edgeRef(dst));
+    } catch (e) {
+      if (expired(e)) return;
+      actionError = `Связь не создана: ${errorText(e)}`;
+      return;
+    }
+    const [a, b] = type === 'relates_to' ? [r.title, s.title] : [s.title, r.title];
+    await toolDone(`Связано: «${a}» ${linkTypeText(type)} «${b}».`);
+  }
+
+  /** Действие с записью на рабочем месте сделано: итог строкой, карточка и список перечитаны,
+   * предложение остаётся открытым (решение 189). */
+  async function toolDone(msg: string) {
+    const c = card;
+    toolNotice = msg;
+    if (!c) return;
+    await Promise.all([loadCard(c.id, true), loadList()]);
+  }
+
+  // ---- кандидат в Rules: «Добавить в Rules» и «Дописать в «<правило>»» (окно формы) ----
   let acceptOpen = $state(false);
+  /** `null` — новая заметка; иначе — дописать к правилу. */
+  let appendTo = $state<RuleOverlap | null>(null);
   let aPath = $state('');
   let aContent = $state('');
   let aBase: Record<string, unknown> = {};
   const aDirty = () => acceptOpen && isDirty({ path: aPath, content: aContent }, aBase);
+  let rule = $derived(card && card.type === 'rule' ? ruleButtons(card.rules_tokens ? card.rules_tokens.after - card.rules_tokens.now : null) : null);
 
-  function openAccept() {
+  function openAccept(to: RuleOverlap | null = null) {
     const c = card;
     if (!c) return;
+    appendTo = to;
     aPath = c.path;
     aContent = c.content;
     aBase = { path: aPath, content: aContent };
@@ -238,12 +442,14 @@
   async function accept() {
     const c = card;
     if (!c) return;
+    const to = appendTo;
     const path = aPath.trim().replace(/^rules:\/*/, '');
     const content = aContent.trim();
-    if (!path) throw new Error('Укажите путь заметки в Rules.');
+    if (!to && !path) throw new Error('Укажите путь заметки в Rules.');
     if (!content) throw new Error('Текст правила пуст.');
-    const edit: { path?: string; content?: string } = {};
-    if (path !== c.path) edit.path = path;
+    const edit: { path?: string; content?: string; append_to?: string } = {};
+    if (to) edit.append_to = to.node;
+    else if (path !== c.path) edit.path = path;
     if (content !== c.content.trim()) edit.content = content;
     let r;
     try {
@@ -253,8 +459,12 @@
       throw new Error(errorText(e));
     }
     acceptOpen = false;
-    decided = { text: 'Принято: заметка Rules создана — ', note: { id: r.note.id, path: r.note.path ?? path } };
-    await Promise.all([loadCard(c.id, true), loadList()]);
+    const notePath = r.note.path ?? (to ? to.path : path);
+    await afterDecision(
+      c.id,
+      to ? `Дописано в правило rules:/${notePath}.` : `Добавлено в Rules: rules:/${notePath}.`,
+      { text: to ? 'Дописано в правило — ' : 'Добавлено в Rules: заметка создана — ', note: { id: r.note.id, path: notePath } },
+    );
   }
 
   // ---- «Применить» предложение уборки ----
@@ -275,8 +485,8 @@
 
   async function apply() {
     const c = card;
-    if (!c || !form || !tidy) return;
-    const body = applyBody(form, tText);
+    if (!c || !form || !tidy || !buttons) return;
+    const body = { ...applyBody(form, tText), ...(buttons.applyVerify ? { verify_refs: true } : {}) };
     let r;
     try {
       r = await applyTidy(c.id, body);
@@ -292,8 +502,11 @@
       throw new Error(errorText(e));
     }
     applyOpen = false;
-    decided = { text: appliedText(tidy.op, body.text !== undefined, r.warnings ?? []), ref: r.result };
-    await Promise.all([loadCard(c.id, true), loadList()]);
+    const t = tidy;
+    await afterDecision(c.id, decidedLine(t, 'apply'), {
+      text: appliedText(t.op, body.text !== undefined, r.warnings ?? []),
+      ref: r.result,
+    });
   }
 
   async function closeApply() {
@@ -307,29 +520,37 @@
     if (why) focusNow(why);
   }
 
-  // ---- «Отклонить» (окно с причиной по желанию) ----
+  // ---- отказ: «Не отзывать», «Запись верна», «Не добавлять» (окно с причиной по желанию) ----
   let declineOpen = $state(false);
   let dNote = $state('');
+  let dInitial = '';
 
-  function openDecline() {
-    dNote = '';
+  function openDecline(note = '') {
+    dNote = note;
+    dInitial = note;
     declineOpen = true;
   }
 
   async function decline() {
     const c = card;
     if (!c) return;
+    const verify = c.type === 'tidy' && !!buttons?.decline.verify;
     try {
-      await declineProposal(c.id, dNote.trim() || undefined);
+      await declineProposal(c.id, dNote.trim() || undefined, verify);
     } catch (e) {
       if (expired(e)) return;
       throw new Error(errorText(e));
     }
     declineOpen = false;
-    decided = {
-      text: c.type === 'tidy' ? 'Предложение отклонено: кандидат по этим записям больше не предлагается.' : 'Кандидат отклонён: его источник больше не предлагается.',
-    };
-    await Promise.all([loadCard(c.id, true), loadList()]);
+    const line = c.type === 'tidy' && tidy ? decidedLine(tidy, 'decline', verify) : `Не добавлено: rules:/${c.path}.`;
+    await afterDecision(c.id, line, {
+      text:
+        c.type === 'tidy'
+          ? verify
+            ? 'Запись верна: ссылки на файлы подтверждены, предложение закрыто.'
+            : 'Предложение отклонено: кандидат по этим записям больше не предлагается.'
+          : 'Кандидат отклонён: его источник больше не предлагается.',
+    });
   }
 
   let contentEdited = $derived(!!card && aContent.trim() !== card.content.trim());
@@ -338,11 +559,13 @@
   const statusText = (s: string) => PROPOSAL_STATUS_TEXT[s] ?? s;
   /** Первая непустая строка текста — превью кандидата в списке. */
   const firstLine = (t: string) => t.split('\n').find((l) => l.trim()) ?? '';
-  const refocusDecided = () => document.querySelector('[data-testid="proposal-decided"]');
-  /** Вид записи кандидата: «insight · gotcha», «термин». */
-  const kindText = (r: { kind: string; insight_kind?: string | null }) =>
-    r.kind === 'term' ? 'термин' : r.insight_kind ? `${r.kind} · ${r.insight_kind}` : r.kind;
+  /** Вид записи кандидата по-человечески: «ловушка», «термин». */
+  const kindText = (r: { kind?: string; insight_kind?: string | null }) => kindNoun(r);
   const RECORD_STATUS: Record<string, string> = { revisit: 'на пересмотре', superseded: 'замещена', retracted: 'отозвана' };
+  /** Сигналы карточки: факты файлов и время записи показаны в записях — здесь без них. */
+  const SIGNALS_IN_RECORDS = new Set(['stale_file', 'recorded_at', 'stale_refs']);
+  const OVERLAP_REASON: Record<string, string> = { title: 'тот же заголовок', vector: 'похоже по смыслу', words: 'общие слова' };
+  const overlapText = (o: RuleOverlap) => `${OVERLAP_REASON[o.reason] ?? o.reason}${o.score != null ? ` (${o.score.toFixed(2).replace('.', ',')})` : ''}`;
 </script>
 
 <section class="panel proposals-page" aria-labelledby="proposals-h">
@@ -358,7 +581,7 @@
       <p class="muted small intro">
         Уборка памяти: ночью сервер находит в ваших решениях и Knowledge почти-дубли, противоречия, устаревшие и шумные записи
         и записи, которых не находят пробы, а агент или подключённая модель предлагает для каждой одну операцию. Само ничего не
-        меняется: «Применить» выполняет операцию от вашего имени на текущей ревизии записи, история остаётся, удаления нет.
+        меняется: операцию выполняете вы — от вашего имени на текущей ревизии записи, история остаётся, удаления нет.
       </p>
     {/if}
     {#if error}<p class="error" role="alert">Не удалось получить предложения: {error}</p>{/if}
@@ -384,8 +607,18 @@
               <option value="">все</option>
             </select>
           </label>
+          {#if projectOptions.length > 1 || projects[tab]}
+            <label class="row">
+              Проект
+              <select bind:value={projects[tab]} aria-label="Проект">
+                <option value="">все</option>
+                {#each projectOptions as o (o.id)}<option value={o.id}>{o.name}</option>{/each}
+              </select>
+            </label>
+          {/if}
         </div>
-        {#if loaded && !items.length}
+        <p class="status-line" role="status" tabindex="-1" data-testid="proposals-status">{listStatus}</p>
+        {#if loaded && !visible.length}
           <p class="muted">
             {#if tab === 'rule'}{filters.rule === 'proposed' ? 'Кандидатов, ждущих решения, нет.' : 'Кандидатов нет.'}
             {:else}{filters.tidy === 'proposed' ? 'Предложений уборки, ждущих решения, нет.' : 'Предложений уборки нет.'}{/if}
@@ -394,13 +627,15 @@
           <p class="muted">Загрузка…</p>
         {/if}
         <ul class="plist" aria-label={tab === 'rule' ? 'Кандидаты' : 'Предложения уборки'}>
-          {#each items as p (p.id)}
+          {#each visible as p (p.id)}
+            {@const project = projectName(projectOf(p))}
             <li class:selected={p.id === proposal} data-entry={p.id} data-proposal={p.id}>
               {#if p.type === 'tidy'}
                 {@const t = tidyOf(p)}
                 <button type="button" class="title" onclick={() => select(p.id)}>{tidyTitle(t)}</button>
                 <div class="muted small preview" title={opShort(t)}>{opShort(t)}</div>
                 <div class="muted small">
+                  {#if project}<span class="project" data-testid="row-project">{project}</span> ·{/if}
                   {statusText(p.status)} · {proposalAuthorText(p.author_kind, p.author, p.session)} · {localTime(p.created_at)}
                   {#if t.stale && p.status === 'proposed'}<span class="chip changed">запись изменилась</span>{/if}
                   {#if (t.records ?? []).some((r) => r.human_decision)}<span class="chip human">решение человека</span>{/if}
@@ -409,6 +644,7 @@
                 <button type="button" class="title" onclick={() => select(p.id)}>rules:/{p.path}</button>
                 <div class="muted small preview" title={firstLine(p.content)}>{firstLine(p.content)}</div>
                 <div class="muted small">
+                  {#if project}<span class="project" data-testid="row-project">из {project}</span> ·{/if}
                   {statusText(p.status)} · {proposalAuthorText(p.author_kind, p.author, p.session)} · {localTime(p.created_at)}
                   {#if p.shell}<span class="chip shell">команды shell</span>{/if}
                 </div>
@@ -419,30 +655,42 @@
       {/snippet}
       {#snippet detail()}
         {#if cardError}<p class="error" role="alert">{cardError}</p>{/if}
-        {#if card && tidy && decision}
+        {#if card && tidy && decision && buttons}
           {@const c = card}
+          {@const main = (tidy.records ?? [])[0]}
           <article class="card panel" aria-label="Карточка предложения уборки">
             <header>
               <h2>{tidyTitle(tidy)}</h2>
               <div class="row meta">
                 <span class="chip status" data-testid="proposal-status">{statusText(c.status)}</span>
+                {#if main && recordProject(main)}<span class="chip project" data-testid="card-project">{recordProject(main)}</span>{/if}
                 <span class="muted small" title={c.work ? `внутренняя работа ${c.work}` : undefined}
                   >{proposalAuthorText(c.author_kind, c.author, c.session)} · {localTime(c.created_at)}{c.work ? ' · из внутренней работы' : ''}</span
                 >
               </div>
               {#if CANDIDATE_NOTE[tidy.candidate]}<p class="muted small note">{CANDIDATE_NOTE[tidy.candidate]}</p>{/if}
             </header>
-            {#if decision.show}
-              <!-- решение — сразу под шапкой, до операции, диффа и записей (правило Г) -->
+            {#if decision.show && (tidy.records ?? []).every((r) => writableIn(r.space))}
+              <!-- решение — сразу под шапкой, до операции, диффа и записей (правило Г); подписи —
+                   глагол операции и вид записи, под кнопкой — последствие (решение 185); сюда же —
+                   «Объяснить» (задача 4 M7.7) отдельным блоком -->
               <div class="row actions" role="group" aria-label="Решение по предложению">
-                <button
-                  type="button"
-                  class="primary"
-                  disabled={!decision.apply}
-                  aria-describedby={decision.apply ? undefined : 'tidy-stale-why'}
-                  onclick={openApply}>Применить</button
-                >
-                <button type="button" class="danger" onclick={openDecline}>Отклонить</button>
+                <div class="act">
+                  <button
+                    type="button"
+                    class="primary"
+                    disabled={!decision.apply}
+                    aria-describedby={decision.apply ? 'tidy-apply-what' : 'tidy-stale-why'}
+                    onclick={openApply}>{buttons.apply.label}</button
+                  >
+                  <span class="muted small what" id="tidy-apply-what" data-testid="apply-consequence">{buttons.apply.consequence}</span>
+                </div>
+                <div class="act">
+                  <button type="button" class:danger={!buttons.decline.verify} aria-describedby="tidy-decline-what" onclick={() => openDecline()}
+                    >{buttons.decline.label}</button
+                  >
+                  <span class="muted small what" id="tidy-decline-what" data-testid="decline-consequence">{buttons.decline.consequence}</span>
+                </div>
               </div>
             {/if}
             {#if decision.why}
@@ -453,6 +701,7 @@
                     >{decided.ref}</button
                   >.{/if}{/if}
             </p>
+            <p class="small tool-notice" role="status" data-testid="workbench-status">{toolNotice}</p>
             {#if actionError}<p class="error" role="alert">{actionError}</p>{/if}
             {#if human}<p class="warn small" role="note" data-testid="tidy-human">{human}</p>{/if}
             <h3>Операция</h3>
@@ -467,24 +716,88 @@
               <h3>Довод</h3>
               <p class="reason">{c.reason}</p>
             {/if}
-            {#if tidy.signals?.length}
+            {#if (tidy.signals ?? []).some((s) => !SIGNALS_IN_RECORDS.has(s.name))}
               <h3>Сигналы</h3>
               <ul class="signals" data-testid="tidy-signals">
-                {#each tidy.signals as s, i (i)}<li>{signalText(s)}</li>{/each}
+                {#each (tidy.signals ?? []).filter((s) => !SIGNALS_IN_RECORDS.has(s.name)) as s, i (i)}<li>{signalText(s)}</li>{/each}
               </ul>
             {/if}
             <h3>Записи</h3>
             <ul class="records">
               {#each tidy.records ?? [] as r (r.ref)}
+                {@const f = factsOf(r.ref)}
+                {@const sugg = suggestionsOf(r)}
                 <li data-record={r.ref}>
                   <div class="row rec-head">
                     <b>{r.title}</b>
-                    <button type="button" class="link small" onclick={() => openRef(r.ref)} aria-label="Открыть {r.ref} «{r.title}»">{r.ref}</button>
+                    {#if recordProject(r)}<span class="chip project" data-testid="record-project">{recordProject(r)}</span>{/if}
                     <span class="muted small">{kindText(r)} · ревизия {r.rev}{r.status && RECORD_STATUS[r.status] ? ` · ${RECORD_STATUS[r.status]}` : ''}</span>
-                    <CertaintyBadge value={(r.certainty ?? null) as Certainty | null} />
+                    <CertaintyBadge value={((f?.certainty ?? r.certainty) ?? null) as Certainty | null} />
                     {#if r.human_decision}<span class="chip human">решение человека</span>{/if}
+                    <button type="button" class="link small" onclick={() => openRef(r.ref)} aria-label="Открыть {r.ref} «{r.title}» в журнале">{r.ref}</button>
                   </div>
-                  <pre class="source">{r.l1}</pre>
+                  {#if f?.live === false}
+                    <p class="warn small">Запись удалена или больше не действует.</p>
+                  {:else if f}
+                    <p class="muted small facts" data-testid="record-facts">
+                      записано {f.created_at ? localTime(f.created_at) : '—'}{f.updated_at && f.updated_at !== f.created_at ? ` · изменено ${localTime(f.updated_at)}` : ''}{f.rev !== undefined && f.rev !== r.rev ? ` · сейчас ревизия ${f.rev}` : ''}{f.status && f.status !== 'active' ? ` · ${STATUS_TEXT[f.status as keyof typeof STATUS_TEXT] ?? f.status}` : ''}
+                      {#if f.usage} · показано подсказкой {f.usage.shown}, открыто агентом {f.usage.opened}{/if}
+                    </p>
+                    {#if f.files?.length}
+                      <ul class="files" data-testid="record-files">
+                        {#each f.files as x (fileLabel(x))}
+                          <li class:stale={x.state === 'stale'}>
+                            <code>{fileLabel(x)}</code> — {staleFact(x, f.created_at)}{#if x.state === 'stale' && x.stale_at}<span class="muted"
+                                >{` (${localTime(x.stale_at)})`}</span
+                              >{/if}
+                          </li>
+                        {/each}
+                      </ul>
+                    {/if}
+                  {/if}
+                  <p class="head" data-testid="record-head">{f?.head || r.l1}</p>
+                  <details ontoggle={(e) => (e.currentTarget as HTMLDetailsElement).open && loadFull(r.ref)}>
+                    <summary>Полный текст</summary>
+                    {#if bodiesFull[r.ref]?.text !== undefined}<pre class="source">{bodiesFull[r.ref].text}</pre>
+                    {:else if bodiesFull[r.ref]?.error}<p class="error small" role="alert">{bodiesFull[r.ref].error}</p>
+                    {:else if bodiesFull[r.ref]}<p class="muted small">Загрузка…</p>{/if}
+                  </details>
+                  {#if f?.live !== false}
+                    <RecordTools
+                      user={me.user_id}
+                      record={{ ref: r.ref, title: r.title, kind: r.kind, insight_kind: r.insight_kind, certainty: f?.certainty ?? r.certainty, status: f?.status ?? r.status }}
+                      space={recordProject(r)}
+                      files={f?.files ?? []}
+                      suggestions={sugg}
+                      proofs={proofsOf(sugg, f?.created_at ?? r.created_at)}
+                      writable={writableIn(r.space)}
+                      ondone={toolDone}
+                      {onexpired}
+                    />
+                  {/if}
+                  {#if sugg.length && writableIn(r.space)}
+                    <div class="sugg" data-testid="link-suggestions">
+                      <p class="muted small">Связанные записи — связать одним щелчком:</p>
+                      <ul>
+                        {#each sugg as s (s.ref)}
+                          <li data-suggestion={s.ref}>
+                            <span class="s-title">«{s.title}»</span>
+                            <span class="muted small">{[s.space, kindNoun(s), s.certainty ?? '', whyText(s.why)].filter(Boolean).join(' · ')}</span>
+                            <span class="row quick">
+                              {#each QUICK as q (q.type)}
+                                <button
+                                  type="button"
+                                  class="small-btn"
+                                  aria-label={q.type === 'relates_to' ? `Связать: «${r.title}» связана с «${s.title}»` : `Связать: «${s.title}» ${q.text} «${r.title}»`}
+                                  onclick={() => quickLink(r, s, q.type)}>{q.text}</button
+                                >
+                              {/each}
+                            </span>
+                          </li>
+                        {/each}
+                      </ul>
+                    </div>
+                  {/if}
                 </li>
               {/each}
             </ul>
@@ -498,23 +811,32 @@
               </p>
             {/if}
           </article>
-        {:else if card}
+        {:else if card && rule}
           {@const c = card}
+          {@const srcProject = projectName(c.source_space)}
           <article class="card panel" aria-label="Карточка кандидата">
             <header>
               <h2>rules:/{c.path}</h2>
               <div class="row meta">
                 <span class="chip status" data-testid="proposal-status">{statusText(c.status)}</span>
+                {#if srcProject}<span class="chip project" data-testid="card-project">из {srcProject}</span>{/if}
                 <span class="muted small" title={c.work ? `внутренняя работа ${c.work}` : undefined}
                   >{proposalAuthorText(c.author_kind, c.author, c.session)} · {localTime(c.created_at)}{c.work ? ' · из внутренней работы' : ''}</span
                 >
               </div>
             </header>
-            {#if c.status === 'proposed'}
-              <!-- решение — сразу под шапкой, до текста и основания (правило Г) -->
+            {#if c.status === 'proposed' && writableIn('rules')}
+              <!-- решение — сразу под шапкой, до текста и основания (правило Г); сюда же —
+                   «Объяснить» (задача 4 M7.7) отдельным блоком -->
               <div class="row actions" role="group" aria-label="Решение по кандидату">
-                <button type="button" class="primary" onclick={openAccept}>Принять</button>
-                <button type="button" class="danger" onclick={openDecline}>Отклонить</button>
+                <div class="act">
+                  <button type="button" class="primary" aria-describedby="rule-add-what" onclick={() => openAccept()}>{rule.add.label}</button>
+                  <span class="muted small what" id="rule-add-what" data-testid="rule-add-consequence">{rule.add.consequence}</span>
+                </div>
+                <div class="act">
+                  <button type="button" class="danger" aria-describedby="rule-decline-what" onclick={() => openDecline()}>{rule.decline.label}</button>
+                  <span class="muted small what" id="rule-decline-what">{rule.decline.consequence}</span>
+                </div>
               </div>
             {/if}
             <p class="muted small decided" role="status" tabindex="-1" data-testid="proposal-decided">
@@ -524,6 +846,24 @@
             {#if c.shell}
               <p class="warn small" role="note">В тексте есть команды shell — проверьте их, прежде чем принять: правило агент читает в каждой сессии.</p>
             {/if}
+            {#if c.overlap?.length}
+              <h3>Пересекается с правилами</h3>
+              <ul class="overlap" data-testid="rule-overlap">
+                {#each c.overlap as o (o.node)}
+                  <li data-overlap={o.node}>
+                    <a href={noteHref(refId(o.node))}>rules:/{o.path}</a>
+                    <span class="muted small">— {overlapText(o)}</span>
+                    {#if o.head}<p class="muted small o-head">{o.head}</p>{/if}
+                    {#if c.status === 'proposed' && writableIn('rules')}
+                      <span class="row quick">
+                        <button type="button" onclick={() => openAccept(o)}>Дописать в «{o.path}»</button>
+                        <button type="button" onclick={() => openDecline(`уже покрыто: rules:/${o.path}`)}>Не добавлять: уже покрыто</button>
+                      </span>
+                    {/if}
+                  </li>
+                {/each}
+              </ul>
+            {/if}
             <h3>Текст правила</h3>
             <pre class="rule" data-testid="proposal-content">{c.content}</pre>
             {#if c.status === 'proposed'}<p class="muted small">{rulesTokensText(c.rules_tokens)}</p>{/if}
@@ -532,16 +872,24 @@
               <p class="reason">{c.reason}</p>
             {/if}
             {#if c.sources.length}
-              <h3>Основание</h3>
+              <h3>Источник</h3>
               <ul class="sources">
                 {#each c.sources as s (s.ref)}
                   <li>
                     {#if s.live}
+                      {@const sp = s.space_kind ? spaceLabel({ id: s.space, kind: s.space_kind, name: s.space_name }) : projectName(s.space)}
                       <details ontoggle={(e) => (e.currentTarget as HTMLDetailsElement).open && loadSource(s.ref)}>
-                        <summary>{s.title} <code class="muted">{s.ref}</code>{#if s.rev != null && s.current_rev != null && s.rev !== s.current_rev}<span class="muted small">{` — изменилось с ревизии ${s.rev}`}</span>{/if}</summary>
+                        <summary
+                          >{s.title} <code class="muted">{s.ref}</code>{#if s.rev != null && s.current_rev != null && s.rev !== s.current_rev}<span class="muted small"
+                              >{` — изменилось с ревизии ${s.rev}`}</span
+                            >{/if}</summary
+                        >
+                        <p class="muted small" data-testid="source-meta">
+                          {[sp, s.kind === 'note' ? 'заметка' : kindNoun({ kind: s.kind, insight_kind: s.insight_kind }), s.certainty ?? '', s.created_at ? localTime(s.created_at) : ''].filter(Boolean).join(' · ')}
+                        </p>
                         {#if sources[s.ref]?.text !== undefined}<pre class="source">{sources[s.ref].text}</pre>
                         {:else if sources[s.ref]?.error}<p class="error small" role="alert">{sources[s.ref].error}</p>
-                        {:else}<p class="muted small">Загрузка…</p>{/if}
+                        {:else if sources[s.ref]}<p class="muted small">Загрузка…</p>{/if}
                         <button type="button" class="link small" onclick={() => openRef(s.ref)}>Открыть {s.ref}</button>
                       </details>
                     {:else}
@@ -566,29 +914,35 @@
 
 <FormDialog
   open={acceptOpen}
-  title="Принять кандидата"
+  title={appendTo ? `Дописать в «${appendTo.path}»` : 'Добавить правило'}
   subject={card ? `rules:/${card.path}` : undefined}
-  description="Заметка Rules создаётся от вашего имени, в её истории — «из предложения». Путь и текст можно поправить."
-  submit="Принять"
+  description={appendTo
+    ? `Текст кандидата допишется в конец правила rules:/${appendTo.path} от вашего имени, в истории правила — «из предложения». Текст можно поправить.`
+    : 'Заметка Rules создаётся от вашего имени, в её истории — «из предложения». Путь и текст можно поправить.'}
+  submit={appendTo ? 'Дописать в правило' : 'Добавить в Rules'}
   wide
   refocus={refocusDecided}
   dirty={aDirty}
   onsubmit={accept}
   onclose={() => (acceptOpen = false)}
 >
+  {#if !appendTo}
+    <label>
+      Путь в Rules
+      <!-- префикс пространства — видимый, как в заголовке карточки («rules:/…»); в поле — путь -->
+      <span class="row path-row"><span class="prefix" aria-hidden="true">rules:/</span><input
+          bind:value={aPath}
+          required
+          data-autofocus
+          spellcheck="false"
+        /></span>
+    </label>
+  {:else if appendTo.head}
+    <p class="muted small">Сейчас в правиле: {appendTo.head}</p>
+  {/if}
   <label>
-    Путь в Rules
-    <!-- префикс пространства — видимый, как в заголовке карточки («rules:/…»); в поле — путь -->
-    <span class="row path-row"><span class="prefix" aria-hidden="true">rules:/</span><input
-        bind:value={aPath}
-        required
-        data-autofocus
-        spellcheck="false"
-      /></span>
-  </label>
-  <label>
-    Текст правила
-    <textarea rows="8" bind:value={aContent} required></textarea>
+    {appendTo ? 'Что дописать' : 'Текст правила'}
+    <textarea rows="8" bind:value={aContent} required data-autofocus={appendTo ? '' : undefined}></textarea>
   </label>
   {#if card}
     <p class="muted small" data-testid="proposal-tokens">
@@ -600,10 +954,10 @@
 
 <FormDialog
   open={applyOpen}
-  title="Применить предложение"
+  title={buttons?.apply.label ?? 'Применить'}
   subject={tidy ? tidyTitle(tidy) : undefined}
   description={tidy ? opText(tidy) : undefined}
-  submit="Применить"
+  submit={buttons?.apply.label ?? 'Применить'}
   wide={form?.kind === 'text'}
   confirm={form?.kind === 'confirm'}
   danger={form?.danger}
@@ -626,21 +980,22 @@
       <DiffView diff={dialogDiff.diff} />
     {/if}
   {:else}
-    <p class="small">Операция выполнится от вашего имени на текущей ревизии записи; в истории записи — «из предложения». Удаления нет.</p>
+    <p class="small">Последствие: {buttons?.apply.consequence}. Операция выполнится от вашего имени на текущей ревизии записи; в истории записи — «из предложения». Удаления нет.</p>
   {/if}
+  {#if buttons?.applyVerify}<p class="muted small">Ссылки записи на файлы подтвердятся — пометка «возможно устарело» снимется.</p>{/if}
 </FormDialog>
 
 <FormDialog
   open={declineOpen}
-  title={card?.type === 'tidy' ? 'Отклонить предложение' : 'Отклонить кандидата'}
+  title={card?.type === 'tidy' ? (buttons?.decline.label ?? 'Отклонить') : 'Не добавлять в Rules'}
   subject={card ? (tidy ? tidyTitle(tidy) : `rules:/${card.path}`) : undefined}
   description={card?.type === 'tidy'
-    ? 'Предложение уходит в «отклонённые», записи не меняются; кандидат по этим записям больше не предлагается ни в какой ревизии.'
-    : 'Отклонённый кандидат остаётся в списке «отклонённые»; источник внутренней работы больше не предлагается ни в какой ревизии.'}
-  submit="Отклонить"
-  danger
+    ? `${buttons?.decline.consequence ?? ''}. Кандидат по этим записям больше не предлагается ни в какой ревизии.`
+    : 'Rules не меняются; кандидат остаётся в списке «отклонённые», источник больше не предлагается ни в какой ревизии.'}
+  submit={card?.type === 'tidy' ? (buttons?.decline.label ?? 'Отклонить') : 'Не добавлять'}
+  danger={!(card?.type === 'tidy' && buttons?.decline.verify)}
   refocus={refocusDecided}
-  dirty={() => declineOpen && dNote.trim() !== ''}
+  dirty={() => declineOpen && dNote.trim() !== dInitial.trim()}
   onsubmit={decline}
   onclose={() => (declineOpen = false)}
 >
@@ -664,6 +1019,15 @@
   }
   .filters {
     margin: 4px 0 10px;
+    flex-wrap: wrap;
+    gap: 6px 14px;
+  }
+  .status-line {
+    margin: 0 0 6px;
+    font-size: 13px;
+  }
+  .status-line:empty {
+    display: none;
   }
   /* колонка — по ширине списка (`minmax(0, 1fr)`): иначе неявная колонка сетки растягивается по
      самой длинной строке превью (`nowrap`), и список уходит под карточку и за рамку панели (M7.7) */
@@ -696,6 +1060,10 @@
     text-overflow: ellipsis;
     white-space: nowrap;
   }
+  .project {
+    font-weight: 500;
+    color: var(--text);
+  }
   .chip {
     display: inline-block;
     margin-left: 4px;
@@ -703,6 +1071,10 @@
     border-radius: 8px;
     background: var(--chip);
     font-size: 12px;
+  }
+  .chip.project {
+    margin-left: 0;
+    overflow-wrap: anywhere;
   }
   .chip.shell,
   .chip.changed {
@@ -720,15 +1092,35 @@
   }
   .meta {
     gap: 6px 10px;
+    flex-wrap: wrap;
   }
   .note {
     margin: 6px 0 0;
   }
   .actions {
     margin: 10px 0 4px;
+    align-items: flex-start;
+    flex-wrap: wrap;
+    gap: 8px 14px;
   }
-  .decided:empty {
+  .act {
+    display: grid;
+    gap: 2px;
+    max-width: 22rem;
+    min-width: 0;
+  }
+  .act button {
+    justify-self: start;
+  }
+  .what {
+    overflow-wrap: anywhere;
+  }
+  .decided:empty,
+  .tool-notice:empty {
     margin: 0;
+  }
+  .tool-notice {
+    margin: 4px 0;
   }
   .op {
     margin: 0;
@@ -761,27 +1153,80 @@
     overflow-wrap: anywhere;
   }
   .sources,
-  .signals {
+  .signals,
+  .overlap {
     margin: 0;
     padding-left: 18px;
     display: grid;
     gap: 6px;
+  }
+  .o-head {
+    margin: 2px 0;
+    overflow-wrap: anywhere;
   }
   .records {
     list-style: none;
     margin: 0;
     padding: 0;
     display: grid;
-    gap: 10px;
+    gap: 14px;
+  }
+  .records > li {
+    min-width: 0;
+    padding-bottom: 10px;
+    border-bottom: 1px solid var(--border);
   }
   .rec-head {
     flex-wrap: wrap;
     gap: 4px 8px;
     overflow-wrap: anywhere;
   }
-  .sources summary {
+  .facts {
+    margin: 4px 0 0;
+    overflow-wrap: anywhere;
+  }
+  .files {
+    margin: 4px 0;
+    padding-left: 18px;
+    font-size: 13px;
+    overflow-wrap: anywhere;
+  }
+  .files li.stale {
+    color: var(--warn-text);
+  }
+  .head {
+    margin: 6px 0 4px;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+  details summary {
     cursor: pointer;
     overflow-wrap: anywhere;
+  }
+  .sugg {
+    margin-top: 8px;
+    min-width: 0;
+  }
+  .sugg p {
+    margin: 0 0 4px;
+  }
+  .sugg ul {
+    margin: 0;
+    padding-left: 18px;
+    display: grid;
+    gap: 6px;
+  }
+  .sugg li {
+    overflow-wrap: anywhere;
+  }
+  .s-title {
+    font-weight: 500;
+  }
+  .quick {
+    display: inline-flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    margin-left: 4px;
   }
   .link {
     padding: 0;

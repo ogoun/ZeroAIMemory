@@ -205,6 +205,17 @@ pub async fn status(
     let advice: Vec<Value> = last
         .map(|r| check_run::run_advice(r.verdict.as_ref(), r.metrics.as_ref()))
         .unwrap_or_default();
+    // проект цели провала (M7.7, решение 184): `target_space` — пространство записи цели
+    let mut failing = failing_view(&p, last.and_then(|r| r.metrics.as_ref()));
+    let targets: Vec<String> = failing
+        .iter()
+        .filter_map(|f| f["target"].as_str().map(str::to_string))
+        .collect();
+    let spaces = zam_store::works::ref_spaces(&db, &targets).await?;
+    for f in &mut failing {
+        let s = f["target"].as_str().and_then(|t| spaces.get(t).copied());
+        f["target_space"] = json!(s);
+    }
     Ok(Json(json!({
         "last": last_json,
         "running": running.map(|r| json!({"run": r.to_string()})),
@@ -214,7 +225,7 @@ pub async fn status(
             .take(TREND_MAX)
             .map(trend_json)
             .collect::<Vec<_>>(),
-        "failing": failing_view(&p, last.and_then(|r| r.metrics.as_ref())),
+        "failing": failing,
         "advice": advice,
         "probes": {
             "active": counts.active,

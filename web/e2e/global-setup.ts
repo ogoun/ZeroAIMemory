@@ -83,6 +83,9 @@ export default async function globalSetup(): Promise<() => Promise<void>> {
   // и ночной прогон не меняют «последний прогон» и журнал отправок посреди сценариев (ручные
   // `POST /check/run` и `POST /works/run` от этого не зависят)
   env.ZAM_WORKS__ALLOW_LOOPBACK = 'true';
+  // Уборка (M7.7): записи сценариев свежие — изменение их файлов в первые 24 ч после записи было бы
+  // слабым сигналом и кандидата «возможно устарело» не делало; правило проверяют тесты сервера
+  env.ZAM_INSIGHTS__STALE_FRESH_HOURS = '0';
   env.ZAM_WORKS__CHECK = 'off';
   env.ZAM_WORKS__AT = new Date(Date.now() + 12 * 3_600_000).toISOString().slice(11, 16);
   const mock = await startMockModel();
