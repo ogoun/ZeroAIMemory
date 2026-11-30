@@ -1,6 +1,6 @@
 //! Справка препроцессинга агенту (M8.4 §4 пп. 4–6): сервер собирает её из **дословного** текста
 //! выбранных моделью единиц; связка `note` модели проверяется ([`check_note`]); размер — не
-//! больше бюджета счётчиком токенов выдачи ([`assemble`]).
+//! больше бюджета счётчиком токенов выдачи и места в канале агента ([`Room`], [`assemble`]).
 //!
 //! ```text
 //! ZeroAIMemory: к запросу — локальный препроцессинг (2 шага, 9 источников, выбрано 3).
@@ -12,7 +12,9 @@
 //! ```
 //!
 //! Единицы одной выдержки — через пробел, если все однострочные и короткие, иначе каждая с новой
-//! строки (отступ — перед единицей, внутри неё ничего не меняется). Не влезает в бюджет —
+//! строки (отступ — перед единицей, внутри неё ничего не меняется). Не влезает в бюджет или в
+//! место канала агента (`output_limit` запроса хука: канал минус отложенный вывод — справку
+//! не обрезает клиент посреди выдержки) —
 //! снимаются единицы с конца приоритета модели (у каждой выдержки остаётся первая), затем
 //! выдержки целиком с конца — их ссылки уходят в строку «ещё не читано»: у каждой выдержки
 //! остаётся ссылка на источник.
@@ -53,6 +55,24 @@ pub struct Input {
     pub code: Vec<String>,
     /// Найденное, но не выбранное и ещё не выданное сессии: ссылки.
     pub unread: Vec<String>,
+}
+
+/// Место справки в канале агента (M8.4: поле `output_limit` запроса хука — канал агента минус
+/// отложенный вывод того же ответа): символы (Claude Code) или байты UTF-8 (Codex, Kimi Code).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Room {
+    Chars(usize),
+    Bytes(usize),
+}
+
+impl Room {
+    /// Текст помещается (перевод строки в конце справки — тоже в счёт).
+    pub fn fits(self, text: &str) -> bool {
+        match self {
+            Room::Chars(n) => text.chars().count() <= n,
+            Room::Bytes(n) => text.len() <= n,
+        }
+    }
 }
 
 /// Собранная справка: текст и индексы выдержек, вошедших в неё (по порядку входа).
@@ -110,9 +130,10 @@ fn render(input: &Input, excerpts: &[(usize, Excerpt)], unread: &[String]) -> St
     out
 }
 
-/// Справка в пределах `budget` токенов (см. модуль). Выдержек нет (или ни одна не влезла) —
-/// пустой текст: тишина, как у обычного `prompt`.
-pub fn assemble(input: &Input, budget: usize) -> Brief {
+/// Справка в пределах `budget` токенов и места `room` канала агента (нет — без предела места;
+/// см. модуль). Выдержек нет (или ни одна не влезла) — пустой текст: тишина, как у обычного
+/// `prompt`.
+pub fn assemble(input: &Input, budget: usize, room: Option<Room>) -> Brief {
     let mut ex: Vec<(usize, Excerpt)> = input
         .excerpts
         .iter()
@@ -122,7 +143,8 @@ pub fn assemble(input: &Input, budget: usize) -> Brief {
         .collect();
     let mut unread = input.unread.clone();
     let fits = |ex: &[(usize, Excerpt)], unread: &[String]| {
-        count_tokens(&render(input, ex, unread)) <= budget
+        let text = render(input, ex, unread);
+        room.is_none_or(|r| r.fits(&text)) && count_tokens(&text) <= budget
     };
     // 1) единицы с конца приоритета: последняя выдержка, у которой их больше одной
     while !ex.is_empty() && !fits(&ex, &unread) {
@@ -301,7 +323,7 @@ mod tests {
             code: vec!["crates/a/src/b.rs#Foo::bar".into()],
             unread: vec!["i:C".into()],
         };
-        let b = assemble(&input, 4000);
+        let b = assemble(&input, 4000, None);
         assert_eq!(b.included, vec![0, 1]);
         let t = &b.text;
         assert!(
@@ -320,7 +342,7 @@ mod tests {
         assert!(t.contains(code), "{t}");
         assert!(t.contains("Код: crates/a/src/b.rs#Foo::bar (карта кода).\n"));
         assert!(t.ends_with("Подробнее — memory_read по id; ещё не читано: i:C.\n"));
-        assert_eq!(assemble(&Input::default(), 4000).text, "");
+        assert_eq!(assemble(&Input::default(), 4000, None).text, "");
     }
 
     /// Бюджет: сначала единицы с конца приоритета (первая у выдержки остаётся), затем выдержки
@@ -337,8 +359,8 @@ mod tests {
             ],
             ..Input::default()
         };
-        let full = count_tokens(&assemble(&input, 100_000).text);
-        let b = assemble(&input, full - 10);
+        let full = count_tokens(&assemble(&input, 100_000, None).text);
+        let b = assemble(&input, full - 10, None);
         assert_eq!(b.included, vec![0, 1]);
         assert!(
             !b.text.contains("дельта") && b.text.contains("бета"),
@@ -350,12 +372,63 @@ mod tests {
             unread: vec!["i:B".into()],
             ..input.clone()
         };
-        let need = count_tokens(&assemble(&only_a, 100_000).text);
-        let b = assemble(&input, need);
+        let need = count_tokens(&assemble(&only_a, 100_000, None).text);
+        let b = assemble(&input, need, None);
         assert_eq!(b.included, vec![0], "{}", b.text);
         assert!(b.text.contains("ещё не читано: i:B"), "{}", b.text);
         assert!(count_tokens(&b.text) <= need);
-        assert_eq!(assemble(&input, 10).text, "");
+        assert_eq!(assemble(&input, 10, None).text, "");
+    }
+
+    /// Место канала агента (M8.4, `output_limit`): справка укладывается в него тем же порядком,
+    /// что в бюджет токенов, — единицы с конца приоритета, затем выдержки целиком; байты
+    /// (Codex, Kimi) у кириллицы строже символов (Claude Code); бюджет токенов действует и с
+    /// местом; не влезает ничего — пусто.
+    #[test]
+    fn assemble_room() {
+        let long = |w: &str| format!("{} конец.", w.repeat(60));
+        let input = Input {
+            steps: 1,
+            sources: 3,
+            excerpts: vec![
+                ex("i:A", &[&long("альфа "), &long("бета ")]),
+                ex("i:B", &[&long("гамма "), &long("дельта ")]),
+            ],
+            ..Input::default()
+        };
+        let full = assemble(&input, 100_000, None).text;
+        assert_eq!(
+            assemble(&input, 100_000, Some(Room::Bytes(full.len()))).text,
+            full
+        );
+        let n = full.chars().count();
+        assert_eq!(assemble(&input, 100_000, Some(Room::Chars(n))).text, full);
+        // байтов меньше — без последней единицы, обе выдержки на месте
+        let b = assemble(&input, 100_000, Some(Room::Bytes(full.len() - 1)));
+        assert_eq!(b.included, vec![0, 1]);
+        assert!(
+            b.text.len() < full.len() && !b.text.contains("дельта"),
+            "{}",
+            b.text
+        );
+        // символов столько же, сколько байтов, — у кириллицы вдвое свободнее: всё влезает
+        let b = assemble(&input, 100_000, Some(Room::Chars(full.len() - 1)));
+        assert_eq!(b.text, full);
+        // места на одну выдержку — вторая уходит в «ещё не читано»
+        let only_a = Input {
+            excerpts: vec![ex("i:A", &[&long("альфа ")])],
+            unread: vec!["i:B".into()],
+            ..input.clone()
+        };
+        let need = assemble(&only_a, 100_000, None).text.len();
+        let b = assemble(&input, 100_000, Some(Room::Bytes(need)));
+        assert_eq!(b.included, vec![0], "{}", b.text);
+        assert!(b.text.len() <= need && b.text.contains("ещё не читано: i:B"));
+        // бюджет токенов строже места — действует он
+        let tokens = count_tokens(&assemble(&only_a, 100_000, None).text);
+        let b = assemble(&input, tokens, Some(Room::Bytes(full.len())));
+        assert_eq!(b.included, vec![0], "{}", b.text);
+        assert_eq!(assemble(&input, 100_000, Some(Room::Bytes(40))).text, "");
     }
 
     /// Связка: числа, пути, идентификаторы и слова в кавычках — только из источников или

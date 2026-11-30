@@ -399,6 +399,56 @@ async fn deep_three_steps_verbatim() {
     assert!(c["run"].is_null(), "{c}");
 }
 
+/// M8.4: справка укладывается в место канала агента — `output_limit` запроса хука (канал минус
+/// отложенный вывод): на байт меньше полной — вторая выдержка уходит в «ещё не читано», обе
+/// справки — целыми строками; места нет и на одну выдержку — итог `empty`, а обычные подсказки —
+/// в том же пределе.
+#[tokio::test]
+async fn deep_brief_fits_output_limit() {
+    let a = server("room").await;
+    let m = MockModel::start();
+    connect(&a, &m, json!({})).await;
+    let (_, insight) = memory(&a).await;
+    three_steps(&m);
+    let full = recall(&a, "s-full", deep(PROMPT)).await["text"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(full.contains(UNIT_INSIGHT), "{full}");
+    three_steps(&m);
+    let mut body = deep(PROMPT);
+    body["output_limit"] = json!({"unit": "bytes", "max": full.len() - 1});
+    let j = recall(&a, "s-room", body).await;
+    assert_eq!(j["preprocess"]["outcome"], "ok", "{j}");
+    assert_eq!(j["preprocess"]["selected"], 1, "{j}");
+    let text = j["text"].as_str().unwrap();
+    assert!(text.len() < full.len(), "{text}");
+    assert!(
+        text.contains(UNIT_NOTE) && !text.contains(UNIT_INSIGHT),
+        "{text}"
+    );
+    assert!(
+        text.ends_with(&format!("ещё не читано: i:{insight}.\n")),
+        "{text}"
+    );
+    // символы (Claude Code): на символ меньше полной — так же без второй выдержки
+    three_steps(&m);
+    let mut body = deep(PROMPT);
+    let chars = full.chars().count() - 1;
+    body["output_limit"] = json!({"unit": "chars", "max": chars});
+    let j = recall(&a, "s-chars", body).await;
+    let text = j["text"].as_str().unwrap();
+    assert!(text.chars().count() <= chars, "{text}");
+    assert_eq!(j["preprocess"]["selected"], 1, "{j}");
+    // места нет и на одну выдержку — `empty`, обычные подсказки в том же пределе
+    three_steps(&m);
+    let mut body = deep(PROMPT);
+    body["output_limit"] = json!({"unit": "bytes", "max": 60});
+    let j = recall(&a, "s-tiny", body).await;
+    assert_eq!(j["preprocess"]["outcome"], "empty", "{j}");
+    assert!(j["text"].as_str().unwrap().len() <= 60, "{j}");
+}
+
 /// Контрольная группа A/B (M6 §12): цикл идёт, выдача пустая.
 #[tokio::test]
 async fn deep_holdout_empty() {

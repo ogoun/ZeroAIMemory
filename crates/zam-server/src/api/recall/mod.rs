@@ -267,9 +267,10 @@
 //!   — справка из дословных выдержек вместо подсказок, поле ответа `preprocess {outcome, steps,
 //!   sources, selected, model_ms, model_tokens}` (`outcome`: `ok | timeout | model_error | empty
 //!   | off | skipped`), срок — `preprocess.budget_ms` (не `recall.max_timeout_ms`), промпт — до
-//!   16 КиБ; не действует — обычный `prompt` и `warnings: ["preprocess off: <причина>"]`; модель
-//!   не ответила — обычные подсказки и раз за сессию строка «препроцессинг недоступен». Ответ
-//!   `session_start` — `hooks.preprocess: {on, budget_ms}`.
+//!   16 КиБ, справка — и в пределе `output_limit` (канал агента минус отложенный вывод хука,
+//!   как у подсказок); не действует — обычный `prompt` и `warnings: ["preprocess off:
+//!   <причина>"]`; модель не ответила — обычные подсказки и раз за сессию строка «препроцессинг
+//!   недоступен». Ответ `session_start` — `hooks.preprocess: {on, budget_ms}`.
 //!
 //! Маршрут — служебный, рядом с `/search` и `/read`: `/recall` пишет только `usage` и
 //! `session_seen`, а не память, поэтому `memory_writes` не растёт (решение контроллера R12).

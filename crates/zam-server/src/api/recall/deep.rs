@@ -10,7 +10,9 @@
 //! - Цикл: срок — `preprocess.budget_ms` от начала запроса минус резерв на сборку и учёт
 //!   ([`RESERVE_MS`]); затравка — не дольше [`SEED_MS`]; справка — в `text` вместо обычных
 //!   подсказок, выданные выдержки — `items` с `reason: preprocess` и отметки показа
-//!   (`session_seen`, `usage`), как у подсказок.
+//!   (`session_seen`, `usage`), как у подсказок. Размер справки — не больше `preprocess.out_tokens`
+//!   и места канала агента `output_limit` запроса хука ([`room`]): не влезает — единицы с конца
+//!   приоритета, затем выдержки целиком ([`brief::assemble`]); ничего не влезло — `empty`.
 //! - Модель не ответила, срок, отказ подключения — обычные подсказки и раз за сессию строка
 //!   [`DOWN_LINE`] (`session_seen`, часть [`DOWN_PART`]); строка журнала работ — всегда, когда
 //!   цикл начинался.
@@ -24,7 +26,7 @@ use tokio::time::Instant;
 use zam_core::{Id, TargetKind, TargetRef};
 use zam_store::{SeenItem, SeenKey, SeenTarget, SpaceKind};
 
-use super::{Cand, RecallReq};
+use super::{Cand, LimitUnit, OutputLimit, RecallReq};
 use crate::api::search::targets::SearchTarget;
 use crate::api::sessions::RequestSession;
 use crate::api::user_settings::UserFlags;
@@ -120,6 +122,17 @@ fn down_reason(outcome: Outcome, class: Option<CallClass>) -> &'static str {
     }
 }
 
+/// Место справки в канале агента из `output_limit` запроса хука (M8.4): весь `text` ответа —
+/// в его пределе, как у обычных подсказок; справка заменяет их целиком **[решение исполнителя
+/// M8.4]**: поле уже несёт канал агента минус отложенный вывод (Kimi Code) и разделитель —
+/// отдельное поле места дублировало бы его.
+fn room(l: OutputLimit) -> brief::Room {
+    match l.unit {
+        LimitUnit::Chars => brief::Room::Chars(l.max),
+        LimitUnit::Bytes => brief::Room::Bytes(l.max),
+    }
+}
+
 /// `hooks.preprocess` ответа `session_start` (§3): `{on, budget_ms}` — действует ли препроцессинг
 /// пользователя и его срок.
 pub(super) async fn hooks_json(st: &AppState, user: Id, flags: &UserFlags) -> Value {
@@ -209,7 +222,12 @@ fn head(e: &Evidence) -> String {
 /// Справка и выданные улики из итога цикла (§4 пп. 4–6): выдержки — дословные единицы выбора,
 /// символы карты — строкой «Код», «ещё не читано» — найденное, не выбранное, не отброшенное и не
 /// выданное сессии. Второе — индексы улик вошедших выдержек, третье — связка отброшена.
-fn build(out: &Output, prompt: &str, budget: usize) -> (brief::Brief, Vec<usize>, bool) {
+fn build(
+    out: &Output,
+    prompt: &str,
+    budget: usize,
+    room: Option<brief::Room>,
+) -> (brief::Brief, Vec<usize>, bool) {
     let mut excerpts: Vec<Excerpt> = Vec::new();
     let mut sources: Vec<usize> = Vec::new();
     let mut code: Vec<String> = Vec::new();
@@ -293,7 +311,7 @@ fn build(out: &Output, prompt: &str, budget: usize) -> (brief::Brief, Vec<usize>
         code,
         unread,
     };
-    let b = brief::assemble(&input, budget);
+    let b = brief::assemble(&input, budget, room);
     let included = b.included.iter().map(|i| sources[*i]).collect();
     (b, included, note_dropped)
 }
@@ -444,7 +462,13 @@ pub(super) async fn run(
     let (mut text, mut cands, mut selected) = (None, Vec::new(), 0);
     let mut note_dropped = false;
     if outcome == Outcome::Ok {
-        let (b, included, dropped) = build(&out, prompt, u.out_tokens as usize);
+        // место канала агента — `output_limit` запроса хука (канал минус отложенный вывод)
+        let (b, included, dropped) = build(
+            &out,
+            prompt,
+            u.out_tokens as usize,
+            req.output_limit.map(room),
+        );
         note_dropped = dropped;
         if b.text.is_empty() {
             outcome = Outcome::Empty;
@@ -557,7 +581,7 @@ mod tests {
             keep: vec![1, 2],
             drop: [3].into_iter().collect::<HashSet<usize>>(),
         };
-        let (b, included, dropped) = build(&out, "как собрать", 4000);
+        let (b, included, dropped) = build(&out, "как собрать", 4000, None);
         assert!(dropped);
         assert_eq!(included, vec![0]);
         for u in ["Чистить раз в сутки.", "Сборка идёт в target/m84."] {
