@@ -114,7 +114,7 @@
 | `rules_thresholds` | 0.0.22-m8.1 (аудит 1) | Пороги Rules пользователя: `GET/PATCH /auth/settings` и `/admin/users/{id}/settings` — `rules: {warn_count, warn_tokens, deliver_max, deliver_tokens}` (правка — `rules: {warn_count?, warn_tokens?}`: целые 1–100 и 100–50 000, не целое — 400, вне диапазона — 422; значение умолчания 10 и 1500 не хранится); `GET /index/status` — `rules.warn_count`, `rules.warn_tokens`, по ним `warning: "rules_heavy"`; дайджест и `brief` выдают до `max(20, warn_count)` правил по одному приоритету (`rule_order`), раздел Rules дайджеста — до `deliver_tokens = max(4000, warn_tokens)` токенов (после второго аудита; лишние — строкой «не показано — правил: N»). Сервер без флага `rules` в настройках отвечает 400; WebUI без флага блок порогов не показывает. |
 | `token_scope` | 0.0.23-m8.2 (M8.2 §1) | Токены по проектам: `POST /auth/tokens` и `POST /admin/users/{id}/tokens` принимают необязательное `scope: {solutions: [guid], knowledge: bool}` (нет поля — токен на всё); `GET` списков токенов и ответ выпуска — `scope: null | {solutions: [{guid, name}], knowledge}`; ограниченный токен вне своей области получает 403 `/problems/token-scope` (раздел «Токены по проектам» ниже). Сервер без флага поле `scope` выпуска молча пропускает и выпускает токен на всё — WebUI без флага блок «Доступ» не показывает. |
 | `purge` | 0.0.23-m8.2 (M8.2 §2) | Очистка истории в администрировании, только сессия администратора (токену и пользователю — 403): `POST /admin/purge {user, kinds, before? \| keep_last?, dry_run}` — виды `revisions`, `entry_revisions`, `vault_revisions`, `trash`, `audit`, `usage`, одно условие; `dry_run: true` → 200 с числами по видам и пользователям без изменений, `dry_run: false` → 202, очистка заданием в процессе сервера (занято — 409 `/problems/purge-running`); `GET /admin/purge` — идущая очистка и последний итог; аудит `admin.purge` (раздел «Очистка истории» ниже). Сервер без флага на маршрут отвечает 404. |
-| `mcp_tool_hints` | M8.3 | Подсказки инструментов MCP (`tools/list`, `annotations`): у всех `openWorldHint: false` (мир инструмента — только своя память), у пишущих — `destructiveHint`: `false` у `memory_log` и `memory_cache_put` (только добавляют), `true` у `memory_write`, `memory_update_entry`, `memory_link`, `memory_vault`; `readOnlyHint` — как раньше. Клиент, который спрашивает подтверждение по подсказкам (Codex), запись журнала и выжимку выполняет без вопроса (раздел «Подсказки инструментов MCP» ниже). Сервер без флага отдаёт только `readOnlyHint`. |
+| `mcp_tool_hints` | M8.3 | Подсказки инструментов MCP (`tools/list`, `annotations`): у всех `openWorldHint: false` (мир инструмента — только своя память), у пишущих — `destructiveHint`: `true` только у `memory_vault` (значение секрета заменяется и удаляется безвозвратно), `false` у `memory_log`, `memory_cache_put`, `memory_write`, `memory_update_entry`, `memory_link` (ревизии, корзина, замещение вместо удаления); `readOnlyHint` — как раньше. Клиент, который спрашивает подтверждение по подсказкам (Codex), всё, кроме Vault, выполняет без вопроса (раздел «Подсказки инструментов MCP» ниже). Сервер без флага отдаёт только `readOnlyHint`. |
 
 Правило для разработки сервера: задача, которая вводит возможность или ключ конфигурации,
 добавляет строку в `FEATURES` (`crates/zam-server/src/api/health.rs`) и строку в эту таблицу;
@@ -704,21 +704,24 @@ WebUI — как раньше (тело не нужно, `by: human`, `channel: 
 |---|---|---|---|
 | `memory_search`, `memory_read`, `memory_tree` | `true` | `false` | `false` |
 | `memory_recall`, `memory_code` | `true` | `false` | `false` |
-| `memory_log`, `memory_cache_put` | `false` | `false` | `false` |
-| `memory_write`, `memory_update_entry`, `memory_link`, `memory_vault` | `false` | `true` | `false` |
+| `memory_log`, `memory_cache_put`, `memory_write` | `false` | `false` | `false` |
+| `memory_update_entry`, `memory_link` | `false` | `false` | `false` |
+| `memory_vault` | `false` | `true` | `false` |
 
 - `openWorldHint: false` — инструменты работают только со своей памятью, без внешних систем.
-- `destructiveHint: false` — инструмент только добавляет: `memory_log` — новая запись журнала,
-  `memory_cache_put` — выжимка в кэш запросов (`promote` — новая заметка или insight).
-- `destructiveHint: true` — инструмент может заменить или убрать записанное: текст заметки,
-  статус и замещение записи, связь, значение Vault.
+- `destructiveHint: false` — записанное не теряется: `memory_log` и `memory_cache_put` только
+  добавляют, у заметки (`memory_write`) — ревизии, откат и корзина, записи журналов
+  (`memory_update_entry`) замещаются, отзываются и меняют статус с ревизией, связь
+  (`memory_link`) создаётся заново.
+- `destructiveHint: true` — только `memory_vault`: `set` заменяет значение секрета, `delete`
+  удаляет его безвозвратно.
 
-Клиенты, которые решают о подтверждении по подсказкам, вызывают `memory_log` и
-`memory_cache_put` без вопроса. Так делает Codex (сверено с 0.171.0): в режиме
+Клиенты, которые решают о подтверждении по подсказкам, вызывают без вопроса всё, кроме
+`memory_vault`. Так делает Codex (сверено с 0.171.0): в режиме
 `default_tools_approval_mode = "auto"` (по умолчанию) он спрашивает подтверждение у
 инструмента без `readOnlyHint`, если `destructiveHint` или `openWorldHint` не `false`, а в
 `codex exec` с `approval_policy = "never"` такой вызов сразу отклоняется («MCP tool call requires
-approval, but approval policy is never»). Остальные пишущие инструменты Codex без вопроса
+approval, but approval policy is never»). `memory_vault` Codex без вопроса
 вызывает, только если это разрешено в его `config.toml`: `default_tools_approval_mode =
 "approve"` в `[mcp_servers.zeroaimemory]` или `approval_mode = "approve"` в
 `[mcp_servers.zeroaimemory.tools.<инструмент>]`. Сервер без флага отдаёт только `readOnlyHint`.

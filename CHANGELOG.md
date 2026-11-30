@@ -39,11 +39,12 @@
   `openWorldHint` не `false` (по умолчанию оба `true`), а в `codex exec` с
   `approval_policy = "never"` отклоняет вызов («MCP tool call requires approval…»). Агент
   повторял `memory_log` и `zam log` (в песочнице без сети — `os error 10013`), напоминание
-  `checkpoint` приходило по делу. Теперь у инструментов MCP `openWorldHint: false`, у
-  `memory_log` и `memory_cache_put` — `destructiveHint: false` (только добавляют), у остальных
-  пишущих — `true`: changelog и insight Codex пишет без вопроса. Признак `/health.features`
-  `mcp_tool_hints`; руководство — как разрешить остальные инструменты
-  (`default_tools_approval_mode = "approve"`) и сеть `zam` в песочнице Codex.
+  `checkpoint` приходило по делу. Теперь у инструментов MCP `openWorldHint: false`, а
+  `destructiveHint: true` — только у `memory_vault` (значение секрета заменяется безвозвратно);
+  остальные пишущие — `false`: у заметок ревизии и корзина, записи журналов замещаются, а не
+  удаляются. Codex пишет в память без вопроса. Признак `/health.features` `mcp_tool_hints`;
+  руководство — как разрешить Vault (`default_tools_approval_mode = "approve"`) и сеть `zam` в
+  песочнице Codex.
 
 ## [0.0.23-m8.2] - 2026-11-30
 
