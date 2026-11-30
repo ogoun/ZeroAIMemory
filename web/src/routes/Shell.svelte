@@ -41,6 +41,7 @@
     isAdminSession,
     listSpaces,
     listUsers,
+    serverVersion,
     spaceMatches,
     spaceRef,
     type Me,
@@ -122,7 +123,11 @@
     return true;
   }
 
+  /** Версия сервера под названием в шапке; не пришла — подписи нет. */
+  let version = $state('');
+
   onMount(() => {
+    serverVersion().then((v) => (version = v), () => {});
     // пустой адрес заменяется адресом своего пользователя; маршрут — всегда по итогу
     normalize(current());
     route = current();
@@ -511,7 +516,10 @@
     >
       <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 5h14M3 10h14M3 15h14" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" /></svg>
     </button>
-    <a class="brand" href={href({ name: 'home', user: me.user_id })}>ZeroAIMemory</a>
+    <a class="brand" href={href({ name: 'home', user: me.user_id })}>
+      <span class="brand-name">ZeroAIMemory</span>
+      {#if version}<span class="brand-version" title="Версия сервера">{version}</span>{/if}
+    </a>
     {#if phone}
       <span class="section-title">{sectionTitle}</span>
     {:else}
@@ -906,9 +914,18 @@
   }
   .brand {
     flex: none;
+    display: flex;
+    flex-direction: column;
+    line-height: 1.15;
     font-weight: 650;
     color: var(--text);
     text-decoration: none;
+  }
+  .brand-version {
+    font-size: 11px;
+    font-weight: 400;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
   }
   .section-title {
     flex: 1;
