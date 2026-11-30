@@ -81,7 +81,9 @@ pub struct DiffQuery {
 }
 
 /// `GET /nodes/{id}/diff?from=&to=` → унифицированный дифф (`text/plain`).
-/// По умолчанию `to` — текущая ревизия, `from` — предыдущая перед `to`.
+/// По умолчанию `to` — текущая ревизия, `from` — предыдущая сохранённая перед `to` (после очистки
+/// истории, M8.2, номера идут с пропусками; нет такой — дифф от пустого текста). Явная ревизия,
+/// которой нет, — 404.
 pub async fn diff(
     State(st): State<AppState>,
     p: Principal,
@@ -92,7 +94,16 @@ pub async fn diff(
     let q = query(q)?;
     let sc = node_scope(&st, &p, &headers, &id, Mode::Read).await?;
     let to = q.to.unwrap_or(sc.node.current_rev);
-    let from = q.from.unwrap_or(to - 1);
+    let from = match q.from {
+        Some(f) => f,
+        None => list_revisions(&sc.db, sc.node.id)
+            .await?
+            .iter()
+            .map(|r| r.rev)
+            .filter(|&r| r < to)
+            .max()
+            .unwrap_or(0),
+    };
     let (_, new) = node_content(&sc.db, sc.node.id, Some(to)).await?;
     // ревизии 0 нет: дифф от пустого текста
     let old = if from == 0 {
