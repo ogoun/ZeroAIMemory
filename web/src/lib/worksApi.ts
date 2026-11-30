@@ -17,6 +17,7 @@ import { spaceRights } from './spaceAccess.svelte';
 import { spaceLabelMap } from './spaceNames';
 import type { TidyFields } from './tidyCard';
 import type { JsonFault } from './worksOutcome';
+import type { PreprocessPatch, PreprocessSummary } from './preprocess';
 import type { WorkKind, WorksMode } from './worksText';
 
 // ---- ссылка на запись или заметку (`i:<id>`, `n:<id>`) → адрес карточки ----
@@ -95,6 +96,10 @@ export interface ModelConn extends ModelConnInput {
   blocked?: string | null;
 }
 
+/** Подключение в `PATCH` (`works.model`, `preprocess.model`): вход и подтверждение нового адреса
+ * записи Vault (`confirm_url` = «стал»). */
+export type ModelConnBody = ModelConnInput & { confirm_url?: string };
+
 /** Вход для `PATCH` из подключения ответа — только поля входа. */
 export const connInput = (m: ModelConnInput): ModelConnInput => ({
   protocol: m.protocol,
@@ -132,7 +137,7 @@ export interface WorksSettings {
 export interface WorksPatch {
   mode?: WorksMode;
   kinds?: Partial<Record<WorkKind, WorksMode | null>>;
-  model?: (ModelConnInput & { confirm_url?: string }) | null;
+  model?: ModelConnBody | null;
   check?: 'on' | 'off';
   /** Личный предел токенов (не больше потолков сервера); `null` — снять (M7.6 §9.9). */
   limits?: WorksLimits | null;
@@ -174,6 +179,20 @@ export interface ModelTest {
   models?: string[];
 }
 export const testModel = (user?: string | null) => call<ModelTest>('POST', `works/model/test${userQ(user, '?')}`);
+
+// ---- локальный препроцессинг запроса (M8.4 §11; блок «Подключения агента») ----
+
+/** Правка `preprocess` (`PATCH /auth/settings {preprocess}`; `user` — чужой пользователь
+ * администратора): не того типа — 400, вне диапазонов и `enabled: true` без подключения — 422 с
+ * полем в `detail` (`preprocess.<поле>: …`); `model: null` — подключение внутренних работ; вне LAN
+ * — `warnings: ["preprocess_model_external: <хост>"]`. */
+export const patchPreprocess = (preprocess: PreprocessPatch<ModelConnBody>, user?: string | null) =>
+  call<SettingsSaved>('PATCH', settingsPath(user), { preprocess });
+
+/** Проверка подключения препроцессинга (своё `preprocess.model`, без него — подключение внутренних
+ * работ): ответы и отказы — как у `testModel`. */
+export const testPreprocessModel = (user?: string | null) =>
+  call<ModelTest>('POST', `preprocess/model/test${userQ(user, '?')}`);
 
 // ---- очередь, токены, журнал (§6.2 пп. 7–8, §6.3) ----
 
@@ -286,8 +305,10 @@ export interface WorkCall {
   run: string | null;
   /** Ответ не разобран как JSON (работа `bad_json`, M7.7): причина этой попытки без текста ответа. */
   json_error?: JsonFault | null;
+  /** Строка `kind: "preprocess"` (M8.4): сводка запуска препроцессинга; у прочих — `null`. */
+  preprocess?: PreprocessSummary | null;
 }
-export const workCalls =(days: number, user?: string | null) =>
+export const workCalls = (days: number, user?: string | null) =>
   call<{ days: number; calls: WorkCall[] }>('GET', `works/calls?days=${days}${userQ(user, '&')}`);
 
 // ---- сводка администратора (M7.4 §7.6 п. 2, признак `admin_works`) ----
