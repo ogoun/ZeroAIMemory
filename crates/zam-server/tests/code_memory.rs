@@ -677,13 +677,16 @@ async fn hook_kinds_include_code_map_default_true() {
     ok(&r, StatusCode::OK, "recall");
     let hooks = r.json()["hooks"].clone();
     assert_eq!(hooks["code_map"], true, "{hooks}");
+    // виды хуков — булевы ключи; `preprocess` (M8.4) — объект {on, budget_ms}, не вид хука
     let keys: Vec<&str> = hooks
         .as_object()
         .unwrap()
         .keys()
         .map(String::as_str)
+        .filter(|k| *k != "preprocess")
         .collect();
     assert_eq!(keys.len(), 10, "{hooks}");
+    assert!(hooks["preprocess"].is_object(), "{hooks}");
     let uri = format!("/api/v1/admin/users/{}/settings", a.admin_id());
     let r = a
         .adm(
