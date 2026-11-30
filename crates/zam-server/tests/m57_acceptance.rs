@@ -1327,7 +1327,7 @@ async fn acceptance_block_v6_and_mcp() {
     let cases = [
         (
             "ru",
-            "- Идея → `idea`; новые идеи человека разбирай сам (action=review) после текущего \
+            "- Идея → `idea`; идеи человека разбирай сам (action=review) после текущего \
              шага; режим `propose` — предлагай, решает человек.\n",
             [
                 "(409 — перечитай)",
@@ -1340,7 +1340,7 @@ async fn acceptance_block_v6_and_mcp() {
         ),
         (
             "en",
-            "- Idea → `idea`; review new human ideas yourself (action=review) after the current \
+            "- Idea → `idea`; review human ideas yourself (action=review) after the current \
              step; in `propose` mode — propose, the human decides.\n",
             [
                 "(409 — reread)",

@@ -27,11 +27,12 @@ pub use token::{NewToken, generate_token, hash_token, looks_like_token, mask_tok
 /// строка идей — новые идеи человека агент разбирает сам (action=review), «без ответа «начать»
 /// не начинай» — в протокол, для режима `propose`); v9 — M8.3: облегчённый протокол (опора на
 /// подсказки хуков, поиск по нужде, запись в конце задачи и только суть, без `memory_cache_put` в
-/// блоке): маркер `<!-- zeroaimemory:begin vN -->`.
+/// блоке); v10 — M8.5: буфер изменений (изменение — `changelog` в память, CHANGELOG.md и
+/// документы — в ключевых точках, `zam changes flush`): маркер `<!-- zeroaimemory:begin vN -->`.
 /// Нижняя граница версии сервера: действующая версия — `max(AGENT_BLOCK_VERSION, версия шаблонов в
 /// settings)` (`zam_server::agent_setup`), с ней сравнивают `/recall(session_start)` и
 /// `zam status`, её пишет в маркер `GET /agent-setup`.
-pub const AGENT_BLOCK_VERSION: u32 = 9;
+pub const AGENT_BLOCK_VERSION: u32 = 10;
 
 /// Предел длины имени решения, символов (§11.6): регистрация (`POST /solutions`), переименование
 /// (`PATCH /solutions/{guid}`), `GET /agent-setup?name=`, однострочник `zam init` и `zam init
