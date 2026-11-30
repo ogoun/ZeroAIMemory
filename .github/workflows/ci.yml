@@ -149,10 +149,12 @@ jobs:
           cargo audit --color never > audit.txt 2>&1
           code=$?
           cat audit.txt
-          vulns=$(grep -c '^ID:' audit.txt)
+          # итог cargo audit: «error: N vulnerabilities found!» и «warning: M allowed warnings found»
+          # (строки `ID:` есть и у предупреждений — по ним уязвимости не считать)
+          vulns=$(grep -oE '[0-9]+ vulnerabilit' audit.txt | grep -oE '^[0-9]+' | head -n 1)
           warns=$(grep -c '^Warning:' audit.txt)
           if [ "$code" -ne 0 ]; then
-            echo "::warning title=cargo audit::уязвимости или сбой проверки (код $code, записей: $vulns) — см. журнал шага"
+            echo "::warning title=cargo audit::уязвимостей: ${vulns:-?} (код $code) — см. журнал шага"
           elif [ "$warns" -gt 0 ]; then
             echo "::notice title=cargo audit::уязвимостей нет; предупреждений (без сопровождения, unsound, yanked): $warns"
           fi
