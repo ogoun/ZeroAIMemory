@@ -1490,6 +1490,29 @@ fn cli_session_only_when_launched_by_agent() {
     assert_eq!(writes("hs-1"), w3);
 }
 
+/// Токен отклонён (401: отозван, неверный, пользователь отключён): `session-start` говорит агенту
+/// заменить токен, а не повторить позже; текст ответа сервера агенту не уходит (решение владельца
+/// 2026-11-30).
+#[test]
+fn session_start_rejected_token_note() {
+    let _g = serial();
+    let (url, _seen) = common::stub(
+        401,
+        r#"{"title":"Unauthorized","status":401,"detail":"token revoked"}"#,
+        Duration::ZERO,
+    );
+    let p = Proj::new("token-401", &url, "zam_x");
+    let ev = p.ev("SessionStart", "t401", json!({"source": "startup"}));
+    let (o, _) = p.hook_at(&url, "session-start", "claude", ev.to_string().as_bytes());
+    unavailable_only(&o);
+    let c = context(&o, "SessionStart");
+    assert!(
+        c.contains("отклонил токен") && c.contains("zam init --token"),
+        "{c}"
+    );
+    assert!(!c.contains("token revoked"), "{c}");
+}
+
 /// Сервер выключен: код 0, строка в `hooks.log`, время в пределе; вывод пуст, кроме
 /// `session-start` — у него строка о несостоявшемся дайджесте (аудит 3, A19).
 #[test]
