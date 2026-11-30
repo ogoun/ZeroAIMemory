@@ -7,15 +7,26 @@
 //! - Короткий запрос (короче `preprocess.min_prompt_chars` символов), пересланное сообщение
 //!   ([`zam_core::text::is_relayed_message`]) или выключенный тип подсказок `prompt` — без цикла:
 //!   `outcome = skipped`, обычные подсказки.
-//! - Цикл: срок — `preprocess.budget_ms` от начала запроса минус резерв на сборку и учёт
-//!   ([`RESERVE_MS`]); затравка — не дольше [`SEED_MS`]; справка — в `text` вместо обычных
-//!   подсказок, выданные выдержки — `items` с `reason: preprocess` и отметки показа
-//!   (`session_seen`, `usage`), как у подсказок. Размер справки — не больше `preprocess.out_tokens`
-//!   и места канала агента `output_limit` запроса хука ([`room`]): не влезает — единицы с конца
-//!   приоритета, затем выдержки целиком ([`brief::assemble`]); ничего не влезло — `empty`.
-//! - Модель не ответила, срок, отказ подключения — обычные подсказки и раз за сессию строка
-//!   [`DOWN_LINE`] (`session_seen`, часть [`DOWN_PART`]); строка журнала работ — всегда, когда
-//!   цикл начинался.
+//! - Срок — `preprocess.budget_ms` от начала запроса минус резерв на сборку и учёт
+//!   ([`RESERVE_MS`]); затравка — не дольше [`SEED_MS`] (поиск с реранком — не дольше
+//!   [`RERANK_MS`]), подключение к модели готовится одновременно с ней.
+//! - Отбор (модуль [`crate::preprocess`]): ключи и подзапросы затравки, выданное сессии — мимо,
+//!   взвешенный RRF, выдержки и счёт ([`rank`]); порог не пройден — обычные подсказки без
+//!   обращения к модели (`empty`); иначе вердикт модели по первым [`engine::SHOWN_MAX`]
+//!   выдержкам и слияние ([`engine::merge`]): сильные выдержки ([`rank::strong`], уверенный
+//!   первый — среди них) модель не снимает — они первыми по счёту, добавленные моделью — за ними;
+//!   модель ничего не выбрала, не ответила или не уложилась — сильные выдержки,
+//!   справка-страховка `fallback` (причина — в её первой строке и в журнале работ).
+//! - Справка — в `text` вместо обычных подсказок, выданные фрагменты — `items` с `reason:
+//!   preprocess` и отметки показа (`session_seen`: подсказка и листы фрагмента, `usage`). Размер
+//!   — не больше `preprocess.out_tokens` и места канала агента `output_limit` запроса хука
+//!   ([`room`], [`brief::assemble`]); ничего не влезло — `empty`. Справки нет, модель не
+//!   ответила — обычные подсказки и раз за сессию строка [`DOWN_LINE`] (`session_seen`, часть
+//!   [`DOWN_PART`]). Строка журнала работ — всегда, когда препроцессинг начинался.
+//! - `trace: true` — поле `preprocess.trace` ([`trace`]): ключи, кандидаты с текстом, списки
+//!   подзапросов, RRF, выдержки, порог, показанное модели, вердикт и выбор — для офлайн-проверки
+//!   потерь по стадиям (тексты — те же, что этот токен получает поиском) **[решение исполнителя
+//!   M8.4]**.
 //! - Контрольная группа A/B: цикл идёт (сбор сравним), выдача — пустая (общее правило `/recall`).
 
 use std::time::Duration;
@@ -24,7 +35,7 @@ use axum::http::HeaderMap;
 use serde_json::{Value, json};
 use tokio::time::Instant;
 use zam_core::{Id, TargetKind, TargetRef};
-use zam_store::{SeenItem, SeenKey, SeenTarget, SpaceKind};
+use zam_store::{SeenItem, SeenKey, SeenTarget};
 
 use super::{Cand, LimitUnit, OutputLimit, RecallReq};
 use crate::api::search::targets::SearchTarget;
@@ -33,18 +44,24 @@ use crate::api::user_settings::UserFlags;
 use crate::app::AppState;
 use crate::auth::Principal;
 use crate::preprocess::brief::{self, Excerpt};
-use crate::preprocess::client::{self, JournalRow, RunSummary, Stats, WorksModel};
-use crate::preprocess::engine::{self, Output};
+use crate::preprocess::client::{self, JournalRow, RunSummary, WorksModel};
+use crate::preprocess::engine::{self, Verdict};
+use crate::preprocess::rank::{self, Ranked};
 use crate::preprocess::settings as pre;
-use crate::preprocess::tools::{ApiTools, SessionLite, TargetLite};
-use crate::preprocess::units::split;
-use crate::preprocess::{CONTEXT_TOKENS, Evidence, Outcome, idents, prompt_head};
+use crate::preprocess::tools::{ApiTools, Seed, SessionLite, TargetLite};
+use crate::preprocess::{Evidence, Outcome, idents, prompt_head};
 use crate::works::model::CallClass;
 
 /// Резерв срока на сборку справки и учёт показа, мс (не больше 1/10 срока).
 pub const RESERVE_MS: u64 = 1000;
-/// Затравка без модели — не дольше, мс (и не дольше 1/5 срока).
-pub const SEED_MS: u64 = 2000;
+/// Затравка без модели — не дольше, мс (и не дольше 1/3 срока).
+pub const SEED_MS: u64 = 3000;
+/// Поиск затравки с реранком — не дольше, мс (и не дольше 1/5 срока): реранкер на CPU — 1,5–10 с
+/// на 20 фрагментов по замеру стенда; не успел — порядок без него, детерминированная часть
+/// остаётся в 1–2 с **[решение исполнителя M8.4]**.
+pub const RERANK_MS: u64 = 1500;
+/// Символов карты кода в строке «Код» — не больше.
+pub const CODE_MAX: usize = 3;
 /// `reason` выдержки справки в `items`.
 pub const REASON_PREPROCESS: &str = "preprocess";
 /// Строка «препроцессинг недоступен» (раз за сессию); `{}` — причина.
@@ -62,15 +79,21 @@ pub(super) struct Deep {
     pub selected: usize,
     pub model_ms: u64,
     pub model_tokens: u64,
-    /// Справка (`ok`).
+    /// Затравка и отбор без модели, мс.
+    pub seed_ms: u64,
+    /// Справка (`ok`, `fallback`).
     pub text: Option<String>,
-    /// Выданные выдержки — учёт показа.
+    /// Выданные фрагменты — учёт показа.
     pub cands: Vec<Cand>,
+    /// Листы выданных фрагментов — отметки `session_seen` (`part = chunk_id`).
+    pub seen: Vec<SeenItem>,
     pub warning: Option<String>,
     /// Причина строки «недоступен» (`model_error`, `timeout`).
     pub down: Option<&'static str>,
     /// Срок препроцессинга, мс (у `off`/`skipped` — `None`: срок запроса прежний).
     pub budget_ms: Option<u64>,
+    /// Трасса отбора (`trace: true`).
+    pub trace: Option<Value>,
 }
 
 impl Deep {
@@ -82,24 +105,32 @@ impl Deep {
             selected: 0,
             model_ms: 0,
             model_tokens: 0,
+            seed_ms: 0,
             text: None,
             cands: Vec::new(),
+            seen: Vec::new(),
             warning,
             down: None,
             budget_ms: None,
+            trace: None,
         }
     }
 
     /// Поле `preprocess` ответа.
     pub fn to_json(&self) -> Value {
-        json!({
+        let mut v = json!({
             "outcome": self.outcome.as_str(),
             "steps": self.steps,
             "sources": self.sources,
             "selected": self.selected,
             "model_ms": self.model_ms,
             "model_tokens": self.model_tokens,
-        })
+            "seed_ms": self.seed_ms,
+        });
+        if let Some(t) = &self.trace {
+            v["trace"] = t.clone();
+        }
+        v
     }
 }
 
@@ -219,101 +250,146 @@ fn head(e: &Evidence) -> String {
     }
 }
 
-/// Справка и выданные улики из итога цикла (§4 пп. 4–6): выдержки — дословные единицы выбора,
-/// символы карты — строкой «Код», «ещё не читано» — найденное, не выбранное, не отброшенное и не
-/// выданное сессии. Второе — индексы улик вошедших выдержек, третье — связка отброшена.
+/// Почему справка — страховка (первая строка справки): по итогу вердикта.
+fn fallback_why(v: Verdict) -> &'static str {
+    match v {
+        Verdict::NoneSelected | Verdict::Selected => "модель не выбрала выдержки",
+        Verdict::TimedOut => "модель не уложилась в срок",
+        Verdict::NotAsked => "без модели",
+        Verdict::Failed(c) => down_reason(Outcome::ModelError, Some(c)),
+    }
+}
+
+/// Итог вердикта строкой (журнал работ, трасса): `none_selected`, `timeout`, класс ошибки.
+fn verdict_reason(v: Verdict) -> Option<String> {
+    match v {
+        Verdict::Selected => None,
+        Verdict::NoneSelected => Some("none_selected".into()),
+        Verdict::TimedOut => Some("timeout".into()),
+        Verdict::NotAsked => Some("not_asked".into()),
+        Verdict::Failed(c) => Some(c.as_str().to_string()),
+    }
+}
+
+/// Класс ошибки вердикта.
+fn verdict_class(v: Verdict) -> Option<CallClass> {
+    match v {
+        Verdict::Failed(c) => Some(c),
+        _ => None,
+    }
+}
+
+/// Собранная справка: текст, номера вошедших кандидатов.
+struct Built {
+    brief: brief::Brief,
+    included: Vec<usize>,
+}
+
+/// Справка (см. модуль [`crate::preprocess`]): выдержки отобранных `order` (номера в `ranked`)
+/// дословно, символы карты — строкой «Код», «ещё найдено» — прочие отобранные и кандидаты по
+/// порядку RRF.
+#[allow(clippy::too_many_arguments)]
 fn build(
-    out: &Output,
-    prompt: &str,
+    seed: &Seed,
+    ranked: &[Ranked],
+    rrf: &[(usize, f64)],
+    order: &[usize],
+    source: brief::Source,
     budget: usize,
     room: Option<brief::Room>,
-) -> (brief::Brief, Vec<usize>, bool) {
+) -> Built {
     let mut excerpts: Vec<Excerpt> = Vec::new();
     let mut sources: Vec<usize> = Vec::new();
-    let mut code: Vec<String> = Vec::new();
-    let mut allowed: Vec<String> = vec![prompt.to_string()];
-    for f in &out.facts {
-        let Some(i) = out.evidence.iter().position(|e| e.label == f.src) else {
+    for &i in order {
+        let Some(r) = ranked.get(i) else {
             continue;
         };
-        let e = &out.evidence[i];
-        if e.is_code() {
-            if !code.contains(&e.id) {
-                code.push(e.id.clone());
-            }
-            continue;
-        }
+        let e = &seed.cands[r.cand];
         let Some(text) = e.text.as_deref() else {
             continue;
         };
-        let units = split(text);
-        let picked: Vec<String> = f
-            .units
-            .iter()
-            .filter_map(|n| units.get(n - 1))
-            .map(|u| u.text(text).to_string())
-            .collect();
-        if picked.is_empty() {
-            continue;
-        }
-        allowed.extend(picked.iter().cloned());
         excerpts.push(Excerpt {
             id: e.id.clone(),
             head: head(e),
             tags: tags(e),
-            units: picked,
+            text: r.text(text),
         });
-        sources.push(i);
-    }
-    // оставленные символы карты — строкой «Код» и без выбора единиц
-    for l in &out.keep {
-        if let Some(e) = out.evidence.iter().find(|e| e.label == *l)
-            && e.is_code()
-            && !out.drop.contains(l)
-            && !code.contains(&e.id)
-        {
-            code.push(e.id.clone());
-        }
+        sources.push(r.cand);
     }
     let chosen: Vec<&str> = excerpts.iter().map(|x| x.id.as_str()).collect();
     let mut unread: Vec<String> = Vec::new();
-    let order = out
-        .keep
+    let rest = ranked
         .iter()
-        .filter_map(|l| out.evidence.iter().find(|e| e.label == *l))
-        .chain(out.evidence.iter());
-    for e in order {
-        if e.is_memory()
-            && !e.seen
-            && !out.drop.contains(&e.label)
-            && !chosen.contains(&e.id.as_str())
-            && !unread.contains(&e.id)
-        {
+        .map(|r| r.cand)
+        .chain(rrf.iter().map(|(c, _)| *c));
+    for c in rest {
+        let e = &seed.cands[c];
+        if e.is_memory() && !chosen.contains(&e.id.as_str()) && !unread.contains(&e.id) {
             unread.push(e.id.clone());
         }
     }
-    let allowed_refs: Vec<&str> = allowed.iter().map(String::as_str).collect();
-    let (note, note_dropped) = match out.note.as_deref() {
-        Some(n) if !n.trim().is_empty() => match brief::check_note(n, &allowed_refs) {
-            Ok(n) => (Some(n), false),
-            Err(missing) => {
-                tracing::debug!(count = missing.len(), "препроцессинг: связка отброшена");
-                (None, true)
-            }
-        },
-        _ => (None, false),
+    let code: Vec<String> = if excerpts.is_empty() {
+        Vec::new()
+    } else {
+        seed.code
+            .iter()
+            .take(CODE_MAX)
+            .map(|e| e.id.clone())
+            .collect()
     };
     let input = brief::Input {
-        steps: out.calls,
-        sources: out.evidence.len(),
+        source,
+        sources: seed.cands.len(),
         excerpts,
-        note,
+        note: None,
         code,
         unread,
     };
     let b = brief::assemble(&input, budget, room);
     let included = b.included.iter().map(|i| sources[*i]).collect();
-    (b, included, note_dropped)
+    Built { brief: b, included }
+}
+
+/// Трасса отбора (поле `preprocess.trace` при `trace: true`, офлайн-проверка потерь по стадиям):
+/// ключи, кандидаты с текстом, списки подзапросов, RRF, отобранные с выдержками, порог,
+/// показанное модели, вердикт и выбор — номера кандидатов с 1.
+#[allow(clippy::too_many_arguments)]
+fn trace(
+    seed: &Seed,
+    rrf: &[(usize, f64)],
+    ranked: &[Ranked],
+    gate: bool,
+    protected: bool,
+    shown: usize,
+    out: &engine::Output,
+    chosen: &[usize],
+) -> Value {
+    let n = |c: usize| c + 1;
+    json!({
+        "keys": seed.keys.iter().map(|k| json!({
+            "text": k.text, "kind": format!("{:?}", k.kind).to_lowercase(),
+            "weight": (k.weight * 1000.0).round() / 1000.0, "must": k.must,
+        })).collect::<Vec<_>>(),
+        "candidates": seed.cands.iter().enumerate().map(|(i, e)| json!({
+            "n": n(i), "id": e.id, "title": e.title, "seen": e.seen,
+            "text": e.text.as_deref().unwrap_or_default(),
+        })).collect::<Vec<_>>(),
+        "lists": seed.lists.iter().map(|(name, w, l)| json!({
+            "name": name, "weight": w, "ranks": l.iter().map(|c| n(*c)).collect::<Vec<_>>(),
+        })).collect::<Vec<_>>(),
+        "rrf": rrf.iter().map(|(c, _)| n(*c)).collect::<Vec<_>>(),
+        "ranked": ranked.iter().map(|r| json!({
+            "n": n(r.cand), "score": (r.score * 1000.0).round() / 1000.0,
+            "coverage": (r.coverage * 1000.0).round() / 1000.0, "must": !r.musts.is_empty(),
+            "excerpt": r.text(seed.cands[r.cand].text.as_deref().unwrap_or_default()),
+        })).collect::<Vec<_>>(),
+        "gate": gate,
+        "confident": protected,
+        "shown": ranked.iter().take(shown).map(|r| n(r.cand)).collect::<Vec<_>>(),
+        "verdict": verdict_reason(out.verdict).unwrap_or_else(|| "selected".into()),
+        "model_chosen": out.chosen,
+        "chosen": chosen.iter().map(|c| n(*c)).collect::<Vec<_>>(),
+    })
 }
 
 /// Препроцессинг запроса `req` (см. модуль). `t0` — начало запроса `/recall`; `prompt_on` —
@@ -373,49 +449,8 @@ pub(super) async fn run(
             return Deep::quiet(Outcome::Off, Some(format!("{WARN_OFF}: storage")));
         }
     };
-    let ctx = crate::works::NightCtx::new(st.clone());
-    let model = match WorksModel::open(&ctx, user, &conn, source, w.clone(), db.clone()).await {
-        Ok(m) => m,
-        Err(r) => {
-            // отказ до отправки: запроса к модели нет, строка журнала — с причиной
-            let class = r.error.class;
-            summary.reason = Some(class.as_str().to_string());
-            summary.total_ms = started.elapsed().as_millis() as u64;
-            let host = conn
-                .pinned
-                .as_ref()
-                .map(crate::works::egress::host_label)
-                .unwrap_or_default();
-            let external = conn
-                .pinned
-                .as_ref()
-                .is_none_or(|b| crate::works::egress::assumed_external(&b.host));
-            client::journal(
-                &db,
-                JournalRow {
-                    host,
-                    model: conn.model.clone(),
-                    external,
-                    stats: &Stats::default(),
-                    outcome: Outcome::ModelError,
-                    summary: &summary,
-                },
-            )
-            .await;
-            let mut d = Deep::quiet(Outcome::ModelError, None);
-            d.down = Some(down_reason(Outcome::ModelError, Some(class)));
-            d.budget_ms = Some(u.budget_ms);
-            return d;
-        }
-    };
     let mut h = headers.clone();
     h.remove(crate::attrib::SESSION_HEADER);
-    let solution_space = targets.iter().enumerate().find_map(|(i, t)| {
-        t.spaces
-            .iter()
-            .find(|s| s.kind == SpaceKind::Solution)
-            .map(|s| (i, s.id))
-    });
     let tools = ApiTools {
         st: st.clone(),
         p: p.clone(),
@@ -430,194 +465,288 @@ pub(super) async fn run(
             })
             .collect(),
         code,
-        solution_space,
         session: session.map(|s| SessionLite {
             db: s.db.clone(),
             id: s.touch.id.clone(),
             epoch: s.touch.epoch,
         }),
     };
-    let seed_until =
-        (Instant::now() + Duration::from_millis(SEED_MS.min(u.budget_ms / 5))).min(deadline);
+    let ctx = crate::works::NightCtx::new(st.clone());
+    // подключение к модели готовится вместе с затравкой
+    let now = Instant::now();
+    let seed_until = (now + Duration::from_millis(SEED_MS.min(u.budget_ms / 3))).min(deadline);
+    let rerank_until =
+        (now + Duration::from_millis(RERANK_MS.min(u.budget_ms / 5))).min(seed_until);
     let found = idents::extract(prompt);
-    let (seed, roots) = tokio::join!(
-        tools.seed(prompt, &found, seed_until),
-        tools.roots(seed_until)
+    let (opened, mut seed) = tokio::join!(
+        WorksModel::open(&ctx, user, &conn, source, w.clone(), db.clone()),
+        tools.seed(prompt, &found, seed_until, rerank_until)
     );
-    let out = engine::run(
-        &model,
-        &tools,
-        engine::Input {
-            task: prompt.to_string(),
-            seed,
-            roots,
-            max_calls: usize::try_from(u.max_steps).unwrap_or(1),
-            deadline,
-            context: CONTEXT_TOKENS,
+    // выданное сессии — у агента уже есть: в отбор не идёт
+    tools.mark_seen(&mut seed.cands).await;
+    let lists: Vec<(f64, Vec<usize>)> = seed
+        .lists
+        .iter()
+        .map(|(_, w, l)| {
+            let l = l.iter().copied().filter(|c| !seed.cands[*c].seen).collect();
+            (*w, l)
+        })
+        .collect();
+    let rrf = rank::weighted_rrf(&lists);
+    let ranked = rank::rank(&seed.cands, &rrf, &seed.keys);
+    let gate = rank::passes(&ranked);
+    let protected = gate && rank::confident(&ranked, &seed.keys);
+    let shown: Vec<(String, String)> = ranked
+        .iter()
+        .take(engine::SHOWN_MAX)
+        .map(|r| {
+            let e = &seed.cands[r.cand];
+            let text = r.text(e.text.as_deref().unwrap_or_default());
+            (head(e), rank::highlight(&seed.keys, &text))
+        })
+        .collect();
+    let seed_ms = started.elapsed().as_millis() as u64;
+    let (model, open_error) = match opened {
+        Ok(m) => (Some(m), None),
+        Err(r) => (None, Some(r.error.class)),
+    };
+    // вердикт — только если порог пройден: иначе обычные подсказки без обращения к модели
+    let out = match (&model, gate) {
+        (_, false) => engine::Output {
+            verdict: Verdict::NotAsked,
+            chosen: Vec::new(),
+            calls: 0,
         },
-    )
-    .await;
-    let stats = model.stats();
-    let mut outcome = out.outcome;
-    let (mut text, mut cands, mut selected) = (None, Vec::new(), 0);
-    let mut note_dropped = false;
-    if outcome == Outcome::Ok {
-        // место канала агента — `output_limit` запроса хука (канал минус отложенный вывод)
-        let (b, included, dropped) = build(
+        (Some(m), true) => engine::verdict(m, prompt, &shown, deadline).await,
+        (None, true) => engine::Output {
+            verdict: Verdict::Failed(open_error.unwrap_or(CallClass::Aborted)),
+            chosen: Vec::new(),
+            calls: 0,
+        },
+    };
+    let stats = model.as_ref().map(WorksModel::stats).unwrap_or_default();
+    let (order, fallback) = if gate {
+        engine::merge(&out, shown.len(), protected, &rank::strong(&ranked))
+    } else {
+        (Vec::new(), false)
+    };
+    let source_line = if fallback {
+        brief::Source::Fallback {
+            why: fallback_why(out.verdict),
+        }
+    } else {
+        brief::Source::Model { calls: out.calls }
+    };
+    let built = build(
+        &seed,
+        &ranked,
+        &rrf,
+        &order,
+        source_line,
+        u.out_tokens as usize,
+        req.output_limit.map(room),
+    );
+    let chosen: Vec<usize> = order
+        .iter()
+        .filter_map(|i| ranked.get(*i).map(|r| r.cand))
+        .collect();
+    let trace_v = (req.trace == Some(true)).then(|| {
+        trace(
+            &seed,
+            &rrf,
+            &ranked,
+            gate,
+            protected,
+            shown.len(),
             &out,
-            prompt,
-            u.out_tokens as usize,
-            req.output_limit.map(room),
-        );
-        note_dropped = dropped;
-        if b.text.is_empty() {
-            outcome = Outcome::Empty;
-        } else {
-            selected = b.included.len();
-            for i in included {
-                let e = &out.evidence[i];
-                let Some(loc) = e.loc else {
-                    continue;
-                };
-                cands.push(Cand {
-                    target: loc.target,
-                    tref: loc.tref,
+            &chosen,
+        )
+    });
+    let (mut text, mut cands, mut seen, mut selected) = (None, Vec::new(), Vec::new(), 0);
+    let outcome = if built.brief.text.is_empty() {
+        match out.verdict {
+            Verdict::Failed(_) => Outcome::ModelError,
+            Verdict::TimedOut => Outcome::Timeout,
+            _ => Outcome::Empty,
+        }
+    } else {
+        selected = built.included.len();
+        for c in &built.included {
+            let e = &seed.cands[*c];
+            let Some(loc) = e.loc else {
+                continue;
+            };
+            cands.push(Cand {
+                target: loc.target,
+                tref: loc.tref,
+                rev: loc.rev,
+                reference: e.id.clone(),
+                kind: cand_kind(&e.kind),
+                title: e.title.clone(),
+                certainty: e.cert.clone(),
+                reason: REASON_PREPROCESS,
+                block: String::new(),
+                age_days: None,
+            });
+            // листы фрагмента — выданы сессии (как у поиска `mode=chunks`)
+            let owner = tools.targets[loc.target].owner;
+            for ch in &e.chunk_ids {
+                seen.push(SeenItem {
+                    key: SeenKey {
+                        owner_id: owner,
+                        target: SeenTarget::Ref(loc.tref),
+                        part: ch.clone(),
+                    },
                     rev: loc.rev,
-                    reference: e.id.clone(),
-                    kind: cand_kind(&e.kind),
-                    title: e.title.clone(),
-                    certainty: e.cert.clone(),
-                    reason: REASON_PREPROCESS,
-                    block: String::new(),
-                    age_days: None,
                 });
             }
-            text = Some(b.text);
         }
-    }
+        text = Some(built.brief.text);
+        if fallback {
+            Outcome::Fallback
+        } else {
+            Outcome::Ok
+        }
+    };
     summary.steps = out.calls;
-    summary.sources = out.evidence.len();
+    summary.sources = seed.cands.len();
     summary.selected = selected;
-    summary.reason = out.error.map(|c| c.as_str().to_string());
-    summary.note_dropped = note_dropped;
+    summary.reason = if gate {
+        verdict_reason(out.verdict)
+    } else {
+        Some("below_threshold".into())
+    };
     summary.total_ms = started.elapsed().as_millis() as u64;
+    let (host, model_name, external) = match &model {
+        Some(m) => (m.host().to_string(), m.model().to_string(), m.external()),
+        None => (
+            conn.pinned
+                .as_ref()
+                .map(crate::works::egress::host_label)
+                .unwrap_or_default(),
+            conn.model.clone(),
+            conn.pinned
+                .as_ref()
+                .is_none_or(|b| crate::works::egress::assumed_external(&b.host)),
+        ),
+    };
     client::journal(
         &db,
         JournalRow {
-            host: model.host().to_string(),
-            model: model.model().to_string(),
-            external: model.external(),
+            host,
+            model: model_name,
+            external,
             stats: &stats,
             outcome,
             summary: &summary,
         },
     )
     .await;
+    // строка «недоступен» — только когда справки нет, а модель не ответила
     let down = matches!(outcome, Outcome::ModelError | Outcome::Timeout)
-        .then(|| down_reason(outcome, out.error));
+        .then(|| down_reason(outcome, verdict_class(out.verdict)));
     Deep {
         outcome,
         steps: out.calls,
-        sources: out.evidence.len(),
+        sources: seed.cands.len(),
         selected,
         model_ms: stats.ms,
         model_tokens: stats.tokens(),
+        seed_ms,
         text,
         cands,
+        seen,
         warning: None,
         down,
         budget_ms: Some(u.budget_ms),
+        trace: trace_v,
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
-
     use super::*;
-    use crate::preprocess::plan::Fact;
+    use crate::preprocess::keys::{Key, KeyKind};
 
-    fn ev(label: usize, id: &str, text: Option<&str>) -> Evidence {
-        let mut e = Evidence::new(id, "insight/gotcha", format!("Улика {label}"));
-        e.label = label;
+    fn ev(id: &str, text: &str) -> Evidence {
+        let mut e = Evidence::new(id, "insight/gotcha", format!("Фрагмент {id}"));
         e.cert = Some("th".into());
-        e.text = text.map(str::to_string);
+        e.text = Some(text.to_string());
         e
     }
 
-    /// Справка дословна: каждая выдержка — подстрока источника и справки; символ карты — в
-    /// строке «Код»; связка с чужим числом отброшена; «ещё не читано» — без выбранных, отброшенных
-    /// и выданных.
-    #[test]
-    fn build_verbatim() {
-        let src = "Сборка идёт в target/m84. Кэш растёт до 100 ГБ. Чистить раз в сутки.";
-        let mut seen = ev(4, "i:SEEN", None);
-        seen.seen = true;
-        let mut code = Evidence::new("crates/a.rs#Foo::bar", "code", "crates/a.rs:3 Foo::bar");
-        code.label = 5;
-        code.text = Some("crates/a.rs:3 fn bar()".into());
-        let out = Output {
-            outcome: Outcome::Ok,
-            error: None,
-            calls: 2,
-            evidence: vec![
-                ev(1, "i:ONE", Some(src)),
-                ev(2, "i:TWO", None),
-                ev(3, "i:DROP", None),
-                seen,
-                code,
-            ],
-            facts: vec![
-                Fact {
-                    src: 1,
-                    units: vec![3, 1],
-                },
-                Fact {
-                    src: 5,
-                    units: vec![1],
-                },
-            ],
-            note: Some("Сборка займёт 45 минут.".into()),
-            keep: vec![1, 2],
-            drop: [3].into_iter().collect::<HashSet<usize>>(),
+    fn seed() -> Seed {
+        let mut s = Seed {
+            keys: vec![Key {
+                text: "порт".into(),
+                stems: vec!["порт".into()],
+                kind: KeyKind::Word,
+                weight: 2.0,
+                must: false,
+            }],
+            ..Seed::default()
         };
-        let (b, included, dropped) = build(&out, "как собрать", 4000, None);
-        assert!(dropped);
-        assert_eq!(included, vec![0]);
-        for u in ["Чистить раз в сутки.", "Сборка идёт в target/m84."] {
-            assert!(src.contains(u) && b.text.contains(u), "{}", b.text);
-        }
-        assert!(
-            b.text
-                .contains("- i:ONE «Улика 1» [gotcha·th]: Чистить раз в сутки. Сборка идёт"),
-            "{}",
-            b.text
+        s.add_list(
+            "prompt",
+            1.0,
+            vec![
+                ev(
+                    "i:ONE",
+                    "Порт сервера 7700. Прочее предложение без ключа тут.",
+                ),
+                ev("i:TWO", "Другой порт — 8080, только для тестов."),
+                ev("n:THREE", "Совсем другое."),
+            ],
         );
-        assert!(!b.text.contains("45"), "{}", b.text);
-        assert!(
-            b.text.contains("Код: crates/a.rs#Foo::bar (карта кода)."),
-            "{}",
-            b.text
+        s
+    }
+
+    /// Справка — выдержки отобранных дословно в порядке выбора; «ещё найдено» — прочие.
+    #[test]
+    fn build_order_verbatim() {
+        let s = seed();
+        let rrf = rank::weighted_rrf(&[(1.0, vec![0, 1, 2])]);
+        let ranked = rank::rank(&s.cands, &rrf, &s.keys);
+        let b = build(
+            &s,
+            &ranked,
+            &rrf,
+            &[1, 0],
+            brief::Source::Model { calls: 1 },
+            4000,
+            None,
         );
-        assert!(b.text.contains("ещё не читано: i:TWO."), "{}", b.text);
+        let t = &b.brief.text;
+        assert!(t.starts_with("ZeroAIMemory: к запросу — локальный препроцессинг (1 вызов модели"));
         assert!(
-            b.text
-                .starts_with("ZeroAIMemory: к запросу — локальный препроцессинг (2 шага")
+            t.find("Другой порт").unwrap() < t.find("Порт сервера 7700.").unwrap(),
+            "{t}"
         );
+        assert!(t.contains("ещё найдено: n:THREE."), "{t}");
+        assert_eq!(b.included.len(), 2);
+        assert!(rank::passes(&ranked));
+        assert_eq!(rank::strong(&ranked)[0], 0);
     }
 
     #[test]
-    fn down_reasons() {
+    fn reasons() {
         assert_eq!(down_reason(Outcome::Timeout, None), "не уложился в срок");
         assert_eq!(
             down_reason(Outcome::ModelError, Some(CallClass::Unavailable)),
             "модель не отвечает"
         );
         assert_eq!(
-            DOWN_LINE.replace("{}", "x"),
-            "ZeroAIMemory: препроцессинг недоступен (x) — обычные подсказки"
+            fallback_why(Verdict::TimedOut),
+            "модель не уложилась в срок"
+        );
+        assert_eq!(
+            fallback_why(Verdict::Failed(CallClass::Unavailable)),
+            "модель не отвечает"
         );
         assert_eq!(cand_kind("insight/gotcha"), "insight");
-        assert_eq!(cand_kind("note"), "note");
+        assert_eq!(
+            verdict_reason(Verdict::NoneSelected).as_deref(),
+            Some("none_selected")
+        );
     }
 }

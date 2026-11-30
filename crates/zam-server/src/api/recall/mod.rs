@@ -264,13 +264,16 @@
 //!
 //! - **локальный препроцессинг** (M8.4, признак `preprocess`; подмодуль `deep`) — `deep: true`
 //!   у `prompt` (у прочих событий — 400): при действующей настройке пользователя `preprocess.*`
-//!   — справка из дословных выдержек вместо подсказок, поле ответа `preprocess {outcome, steps,
-//!   sources, selected, model_ms, model_tokens}` (`outcome`: `ok | timeout | model_error | empty
-//!   | off | skipped`), срок — `preprocess.budget_ms` (не `recall.max_timeout_ms`), промпт — до
-//!   16 КиБ, справка — и в пределе `output_limit` (канал агента минус отложенный вывод хука,
-//!   как у подсказок); не действует — обычный `prompt` и `warnings: ["preprocess off:
-//!   <причина>"]`; модель не ответила — обычные подсказки и раз за сессию строка «препроцессинг
-//!   недоступен». Ответ `session_start` — `hooks.preprocess: {on, budget_ms}`.
+//!   — справка из дословных выдержек вместо подсказок (отбор без модели и вердикт локальной
+//!   модели; не ответила или не уложилась — детерминированный выбор; порог не пройден — обычные
+//!   подсказки), поле ответа `preprocess {outcome, steps, sources, selected, model_ms,
+//!   model_tokens, seed_ms, trace?}` (`outcome`: `ok | fallback | timeout | model_error | empty |
+//!   off | skipped`; `trace` — при `trace: true`, только вместе с `deep`, иначе 400), срок —
+//!   `preprocess.budget_ms` (не `recall.max_timeout_ms`), промпт — до 16 КиБ, справка — и в
+//!   пределе `output_limit` (канал агента минус отложенный вывод хука, как у подсказок); не
+//!   действует — обычный `prompt` и `warnings: ["preprocess off: <причина>"]`; справки нет, а
+//!   модель не ответила — обычные подсказки и раз за сессию строка «препроцессинг недоступен».
+//!   Ответ `session_start` — `hooks.preprocess: {on, budget_ms}`.
 //!
 //! Маршрут — служебный, рядом с `/search` и `/read`: `/recall` пишет только `usage` и
 //! `session_seen`, а не память, поэтому `memory_writes` не растёт (решение контроллера R12).
@@ -593,6 +596,9 @@ pub struct RecallReq {
     /// Локальный препроцессинг запроса (M8.4, подмодуль `deep`): только `prompt` (`true` у прочих
     /// — 400).
     deep: Option<bool>,
+    /// Трасса отбора препроцессинга `preprocess.trace` (M8.4, офлайн-проверка потерь по
+    /// стадиям): только вместе с `deep` (иначе — 400).
+    trace: Option<bool>,
 }
 
 /// Единица предела вывода: символы (Claude Code) или байты UTF-8 (Codex).
@@ -4068,6 +4074,9 @@ pub(crate) async fn recall_with(
     if req.deep == Some(true) && req.event != Event::Prompt {
         return Err(ApiError::BadRequest("deep: только у event prompt".into()));
     }
+    if req.trace == Some(true) && req.deep != Some(true) {
+        return Err(ApiError::BadRequest("trace: только вместе с deep".into()));
+    }
     if req.event == Event::IdeaReview
         && req
             .limit
@@ -4555,7 +4564,8 @@ pub(crate) async fn recall_with(
             text = next;
         }
     }
-    // справка препроцессинга — вместо подсказок; неудача — подсказки и строка «недоступен»
+    // справка препроцессинга (выбор модели или страховка поиском) — вместо подсказок; справки
+    // нет, модель не ответила — подсказки и строка «недоступен»
     let mut shown_now = shown_now;
     let mut rules_tokens = rules_tokens;
     if let Some(brief) = deep_out.as_ref().and_then(|d| d.text.as_ref()) {
@@ -4640,6 +4650,13 @@ pub(crate) async fn recall_with(
             && text.contains(line.as_str())
         {
             seen.push(deep::down_seen(user));
+        }
+        // справка выдана — и листы её фрагментов (как у поиска `mode=chunks`)
+        if let Some(d) = &deep_out
+            && d.text.is_some()
+            && !holdout
+        {
+            seen.extend(d.seen.iter().cloned());
         }
         record(
             session.as_ref(),
