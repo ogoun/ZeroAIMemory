@@ -681,3 +681,50 @@ async fn whole_db_lists_filtered() {
         .await;
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
 }
+
+/// Дайджест (`brief` без задачи — мини-дайджест: правила, ловушки решения и Knowledge): у токена
+/// без глобальной области ловушки Knowledge нет, ловушка проекта и Rules — есть; у токена «всё» —
+/// и ловушка Knowledge.
+#[tokio::test]
+async fn digest_excludes_outside_scope() {
+    let (w, _) = world("digest").await;
+    let lx = w
+        .scoped(json!({"solutions": [GX], "knowledge": false}))
+        .await;
+    let gotcha = |space: &str, title: &str| {
+        let uri = format!("/api/v1/spaces/{space}/entries");
+        let body = json!({"kind": "insight", "title": title, "body": "ловушка",
+                          "data": {"kind": "gotcha"}});
+        let w = &w;
+        async move { sid(&w.req(&w.a_tok, Method::POST, &uri, Some(body)).await) }
+    };
+    let gx = gotcha(GX, "Ловушка проекта Икс").await;
+    let gk = gotcha("knowledge", "Ловушка общая").await;
+    let gy = gotcha(GY, "Ловушка проекта Игрек").await;
+    let brief = |tok: String| {
+        let w = &w;
+        async move {
+            let r = w
+                .req(
+                    &tok,
+                    Method::POST,
+                    "/api/v1/recall",
+                    Some(json!({"event": "brief", "solution": GX, "record": false})),
+                )
+                .await;
+            assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+            r.json()["text"].as_str().unwrap_or_default().to_string()
+        }
+    };
+    let t = brief(lx.clone()).await;
+    assert!(t.contains("### Правила"), "{t}");
+    assert!(t.contains(&format!("i:{gx}")), "{t}");
+    for id in [&gk, &gy] {
+        assert!(!t.contains(id.as_str()), "{t}");
+    }
+    let t = brief(w.a_tok.clone()).await;
+    assert!(
+        t.contains(&format!("i:{gx}")) && t.contains(&format!("i:{gk}")),
+        "{t}"
+    );
+}
