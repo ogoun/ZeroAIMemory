@@ -92,6 +92,7 @@ pub const FEATURES: &[&str] = &[
     "token_scope",
     "mcp_tool_hints",
     "preprocess",
+    "fresh_context",
 ];
 
 /// Версии компонентов, которые узнаются один раз при старте (`AppState::components`).

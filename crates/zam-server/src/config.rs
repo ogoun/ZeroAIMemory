@@ -874,6 +874,16 @@ pub struct RecallSection {
     pub snapshot_stale_min: u32,
     /// Окно дайджеста для снимков других сессий, суток UTC от начала текущих (1..=30, 2).
     pub snapshot_digest_days: u32,
+    /// Раздел «Прошлая работа» (передача дел, M8.5 §3 п. 1) в дайджесте новой сессии (`startup`,
+    /// `clear`) и пакете восстановления после сжатия, токенов (0..=2000, 400), внутри
+    /// `digest_tokens`/`recovery_tokens`; 0 — не показывать. 400 **[решение исполнителя
+    /// M8.5]**: как у снимка сессии — 3 сессии по 2–4 строки укладываются, а дайджест (1500) не
+    /// теряет разделов.
+    pub handoff_tokens: usize,
+    /// Окно раздела «Прошлая работа»: сессии решения, обращавшиеся не раньше стольких часов
+    /// назад (1..=168, 24). Сутки **[решение исполнителя M8.5]**: «вчерашняя» работа ещё
+    /// передаётся, более давняя — уже в задачах и записях памяти.
+    pub handoff_hours: u32,
 }
 
 impl RecallSection {
@@ -939,6 +949,12 @@ impl RecallSection {
         }
         if !(1..=30).contains(&self.snapshot_digest_days) {
             return Err(bad("snapshot_digest_days", "от 1 до 30"));
+        }
+        if self.handoff_tokens > 2000 {
+            return Err(bad("handoff_tokens", "от 0 до 2000"));
+        }
+        if !(1..=168).contains(&self.handoff_hours) {
+            return Err(bad("handoff_hours", "от 1 до 168"));
         }
         Ok(())
     }
@@ -1902,6 +1918,8 @@ impl Default for ServerConfig {
                 snapshot_tokens: 400,
                 snapshot_stale_min: 30,
                 snapshot_digest_days: 2,
+                handoff_tokens: 400,
+                handoff_hours: 24,
             },
             limits: LimitsSection {
                 note_max_bytes: 5_242_880,
@@ -3594,6 +3612,37 @@ master_key = \"x\"
                 "{k}={v}"
             );
         }
+    }
+
+    /// M8.5 §3 п. 1: ключи раздела «Прошлая работа» — умолчания и пределы.
+    #[test]
+    fn handoff_keys_defaults_and_ranges() {
+        let c = load(None, &[], &Default::default()).unwrap();
+        assert_eq!((c.recall.handoff_tokens, c.recall.handoff_hours), (400, 24));
+        for (k, v) in [
+            ("ZAM_RECALL__HANDOFF_TOKENS", "2001"),
+            ("ZAM_RECALL__HANDOFF_HOURS", "0"),
+            ("ZAM_RECALL__HANDOFF_HOURS", "169"),
+        ] {
+            let e = load(None, &[env(k, v)], &Default::default())
+                .unwrap_err()
+                .to_string();
+            let key = k
+                .trim_start_matches("ZAM_")
+                .replace("__", ".")
+                .to_lowercase();
+            assert!(e.contains(&key), "{k}={v}: {e}");
+        }
+        let c = load(
+            None,
+            &[
+                env("ZAM_RECALL__HANDOFF_TOKENS", "0"),
+                env("ZAM_RECALL__HANDOFF_HOURS", "168"),
+            ],
+            &Default::default(),
+        )
+        .unwrap();
+        assert_eq!((c.recall.handoff_tokens, c.recall.handoff_hours), (0, 168));
     }
 
     /// M6 §8а: ключи снимка — умолчания и пределы.

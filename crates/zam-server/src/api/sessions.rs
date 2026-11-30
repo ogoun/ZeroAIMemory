@@ -37,8 +37,10 @@
 //!   снимает регистрация `POST /sessions` — см. выше);
 //! - `GET /sessions/{id}` → `{id, agent, solution, area, machine, parent_id, agent_type,
 //!   started_at, last_seen_at, ended_at, memory_writes, seen_epoch, claimed_tasks: [{id, title,
-//!   status}], holdout, tokens: {<событие>: {calls, tokens, reread_calls?}}}` (решение контроллера R6,
-//!   читает хук `checkpoint`; `claimed_tasks` — задачи журнала, захваченные сессией, M4.5;
+//!   status, next_step?}], holdout, tokens: {<событие>: {calls, tokens, reread_calls?}}}` (решение
+//!   контроллера R6, читает хук `checkpoint`; `claimed_tasks` — задачи журнала, захваченные
+//!   сессией, M4.5; `next_step` — с M8.5, для инструкции сводки `PreCompact`, маска секретов — как у
+//!   `title`;
 //!   `tokens` — выданное сессии по событию, §9.5; `reread_calls` — повторные выдачи `/read`,
 //!   есть только ненулевое, M6 §7.3; `seen_epoch` — эпоха `session_seen`, M6 §7.2; `holdout` —
 //!   контрольная группа A/B, M6 §12). События учёта (M6 §8): `/recall` — `session_start`,
@@ -458,7 +460,7 @@ pub async fn get(
     // заголовки задач — в напоминание `Stop` агенту: по токену с маской секретов (задача 5 M7.1;
     // клиент маскирует ещё раз — для старого сервера)
     let mut tasks = json!(tasks);
-    super::agent_view::view_json(&p, &mut tasks, &["title"]);
+    super::agent_view::view_json(&p, &mut tasks, &["title", "next_step"]);
     v["claimed_tasks"] = tasks;
     v["tokens"] = json!(tokens);
     let (shown, opened) = hints.get(&s.id).copied().unwrap_or_default();

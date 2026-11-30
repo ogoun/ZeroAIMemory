@@ -12,6 +12,8 @@
 //!   [`snapshot_task`]); моменты снимков списка сессий — [`snapshot_times`].
 //! - Задача снимка `task_id` (M7.6 §9.4) — захваченная сессией задача `in_progress`/`blocked`,
 //!   свежая по ревизии ([`session_claimed_task`]): её пишет сервер при `PUT`.
+//! - Передача дел (M8.5 §3 п. 1, раздел «Прошлая работа» дайджеста): недавние сессии решения со
+//!   снимками ([`handoff_sessions`]) и записи, которые они писали ([`session_records`]).
 use std::collections::HashMap;
 
 use jiff::Timestamp;
@@ -45,20 +47,27 @@ fn corrupt(i: usize, what: String) -> rusqlite::Error {
 }
 
 fn snapshot_row(r: &rusqlite::Row) -> rusqlite::Result<SnapshotRow> {
-    let trigger: String = r.get(2)?;
-    let status: String = r.get(4)?;
-    let data: String = r.get(7)?;
+    snapshot_row_at(r, 0)
+}
+
+/// Строка снимка из столбцов `o..o + 8` (`session_id, taken_at, trigger_kind, agent, status,
+/// skipped, bytes, data`).
+fn snapshot_row_at(r: &rusqlite::Row, o: usize) -> rusqlite::Result<SnapshotRow> {
+    let trigger: String = r.get(o + 2)?;
+    let status: String = r.get(o + 4)?;
+    let data: String = r.get(o + 7)?;
     Ok(SnapshotRow {
-        session_id: r.get(0)?,
-        taken_at: ts_at(r, 1)?,
+        session_id: r.get(o)?,
+        taken_at: ts_at(r, o + 1)?,
         trigger: SnapTrigger::parse(&trigger)
-            .ok_or_else(|| corrupt(2, format!("повод снимка «{trigger}»")))?,
-        agent: r.get(3)?,
+            .ok_or_else(|| corrupt(o + 2, format!("повод снимка «{trigger}»")))?,
+        agent: r.get(o + 3)?,
         status: SnapStatus::parse(&status)
-            .ok_or_else(|| corrupt(4, format!("полнота снимка «{status}»")))?,
-        skipped: r.get(5)?,
-        bytes: r.get(6)?,
-        data: serde_json::from_str(&data).map_err(|e| corrupt(7, format!("данные снимка: {e}")))?,
+            .ok_or_else(|| corrupt(o + 4, format!("полнота снимка «{status}»")))?,
+        skipped: r.get(o + 5)?,
+        bytes: r.get(o + 6)?,
+        data: serde_json::from_str(&data)
+            .map_err(|e| corrupt(o + 7, format!("данные снимка: {e}")))?,
     })
 }
 
@@ -328,6 +337,146 @@ pub async fn session_claimed_task(
             Ok((r.get(0)?, ts_opt(r, 1)?))
         })
         .optional()?)
+    })
+    .await
+}
+
+/// Сессия передачи дел (M8.5 §3 п. 1, раздел «Прошлая работа» дайджеста): сессия решения
+/// (не субагент) и её снимок, если он есть.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HandoffSession {
+    pub id: String,
+    pub agent: Option<String>,
+    pub started_at: Timestamp,
+    pub last_seen_at: Timestamp,
+    pub ended_at: Option<Timestamp>,
+    pub snapshot: Option<SnapshotRow>,
+}
+
+/// Сессии решения `solution` базы пользователя, обращавшиеся не раньше `since`, — без сессий
+/// субагентов (их работа — часть работы родителя): свежие первыми (`last_seen_at`, затем id —
+/// порядок однозначен), до `limit`, каждая со своим снимком (M8.5 §3 п. 1).
+pub async fn handoff_sessions(
+    db: &Db,
+    solution: &str,
+    since: Timestamp,
+    limit: usize,
+) -> Result<Vec<HandoffSession>, StoreError> {
+    let (solution, since, limit) = (solution.to_string(), fmt_ts(since), limit as i64);
+    db.read(move |c| {
+        let mut st = c.prepare(
+            "SELECT s.id, s.agent, s.started_at, s.last_seen_at, s.ended_at,
+                    p.session_id, p.taken_at, p.trigger_kind, p.agent, p.status, p.skipped,
+                    p.bytes, p.data
+             FROM sessions s LEFT JOIN session_snapshots p ON p.session_id = s.id
+             WHERE s.solution_guid = ?1 AND s.parent_id IS NULL AND s.last_seen_at >= ?2
+             ORDER BY s.last_seen_at DESC, s.id DESC
+             LIMIT ?3",
+        )?;
+        let rows = st.query_map(params![solution, since, limit], |r| {
+            let has_snap = r.get::<_, Option<String>>(5)?.is_some();
+            Ok(HandoffSession {
+                id: r.get(0)?,
+                agent: r.get(1)?,
+                started_at: ts_at(r, 2)?,
+                last_seen_at: ts_at(r, 3)?,
+                ended_at: ts_opt(r, 4)?,
+                snapshot: if has_snap {
+                    Some(snapshot_row_at(r, 5)?)
+                } else {
+                    None
+                },
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    })
+    .await
+}
+
+/// Запись памяти, которую писала сессия передачи дел (M8.5 §3 п. 1): `changelog`, `insight` или
+/// `task` с ревизией этой сессии.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionRecord {
+    pub id: Id,
+    /// Вид записи (`changelog`, `insight`, `task`).
+    pub kind: String,
+    pub title: String,
+    /// Статус записи (у задачи — ход работы, у insight — жизненный цикл).
+    pub status: Option<String>,
+    /// `data.kind` (у insight — `gotcha`, `failure`, `decision`, …).
+    pub data_kind: Option<String>,
+    /// Сессия ревизий.
+    pub session: String,
+    /// Запись создана этой сессией (её первая ревизия), а не только правилась.
+    pub created: bool,
+    /// Последняя ревизия этой сессии.
+    pub at: Timestamp,
+}
+
+/// Виды записей «итога» сессии в разделе «Прошлая работа».
+pub const SESSION_RECORD_KINDS: [&str; 3] = ["changelog", "insight", "task"];
+
+/// Записи пространств `spaces` видов [`SESSION_RECORD_KINDS`], у которых есть ревизии сессий
+/// `sessions` не раньше `since`: по паре (запись, сессия) — последняя ревизия, создана ли запись
+/// этой сессией; свежие первыми, до `limit`. Отбор по индексу `entries_feed` и
+/// `updated_at >= since` (запись, правленная в окне, правлена позже `since`).
+pub async fn session_records(
+    db: &Db,
+    spaces: &[Id],
+    sessions: &[String],
+    since: Timestamp,
+    limit: usize,
+) -> Result<Vec<SessionRecord>, StoreError> {
+    if spaces.is_empty() || sessions.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (n, m) = (spaces.len(), sessions.len());
+    let mut args: Vec<String> = spaces.iter().map(ToString::to_string).collect();
+    args.extend(sessions.iter().cloned());
+    let since = fmt_ts(since);
+    args.push(since);
+    args.push(limit.to_string());
+    let kinds = SESSION_RECORD_KINDS
+        .iter()
+        .map(|k| format!("'{k}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let list = |from: usize, len: usize| {
+        (from..from + len)
+            .map(|i| format!("?{i}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let sql = format!(
+        "SELECT e.id, e.kind, e.title, e.status, json_extract(e.data, '$.kind'), r.session_id,
+                min(r.rev) = 1, max(r.ts) AS at
+         FROM entries e INDEXED BY entries_feed
+              JOIN entry_revisions r ON r.entry_id = e.id
+         WHERE e.space_id IN ({spaces}) AND e.kind IN ({kinds}) AND e.deleted_at IS NULL
+           AND e.updated_at >= ?{since} AND r.session_id IN ({sessions}) AND r.ts >= ?{since}
+         GROUP BY e.id, r.session_id
+         ORDER BY at DESC, e.id DESC
+         LIMIT ?{limit}",
+        spaces = list(1, n),
+        sessions = list(n + 1, m),
+        since = n + m + 1,
+        limit = n + m + 2,
+    );
+    db.read(move |c| {
+        let mut st = c.prepare(&sql)?;
+        let rows = st.query_map(params_from_iter(args), |r| {
+            Ok(SessionRecord {
+                id: r.get(0)?,
+                kind: r.get(1)?,
+                title: r.get(2)?,
+                status: r.get(3)?,
+                data_kind: r.get(4)?,
+                session: r.get(5)?,
+                created: r.get::<_, Option<bool>>(6)?.unwrap_or(false),
+                at: ts_at(r, 7)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
     })
     .await
 }

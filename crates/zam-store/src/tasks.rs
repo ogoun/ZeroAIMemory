@@ -445,6 +445,9 @@ pub struct ClaimedTask {
     pub id: Id,
     pub title: String,
     pub status: EntryStatus,
+    /// `data.next_step` задачи (M8.5 §3 п. 3: инструкция сводки `PreCompact`); нет — поля нет.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_step: Option<String>,
 }
 
 /// Живые задачи (`open`, `in_progress`, `blocked`) пространств `spaces` с действующим захватом
@@ -472,6 +475,9 @@ pub async fn claimed_tasks(
                 id: r.get(0)?,
                 title: r.get(1)?,
                 status: r.get(2)?,
+                next_step: r
+                    .get::<_, Option<String>>(3)?
+                    .filter(|s| !s.trim().is_empty()),
             })
         })?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
@@ -570,7 +576,8 @@ pub async fn open_tasks(
 /// SQL [`claimed_tasks`] для `n` пространств: `?1..?n` — пространства, затем сессия и момент.
 fn claimed_sql(n: usize) -> String {
     format!(
-        "SELECT id, title, status FROM entries INDEXED BY entries_feed
+        "SELECT id, title, status, json_extract(data, '$.next_step')
+         FROM entries INDEXED BY entries_feed
          WHERE space_id IN ({}) AND kind = 'task' AND deleted_at IS NULL
            AND status IN ('open', 'in_progress', 'blocked')
            AND json_extract(data, '$.claimed_by.session') = ?{}
