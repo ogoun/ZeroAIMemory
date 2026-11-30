@@ -3,8 +3,9 @@
 //! - `triggers.json` — `{etag, fetched_at, server, solution, triggers}` из `GET /triggers`
 //!   (`If-None-Match` → 304 — кэш остаётся, обновляется `fetched_at`); кэш другого сервера или
 //!   решения не используется; битый — игнорируется и переписывается при следующем обновлении;
-//! - `hooks.json` — `{fetched_at, server, hooks}`: настройки типов подсказок с сервера из
-//!   ответа `/recall(session_start)` (R5);
+//! - `hooks.json` — `{fetched_at, server, hooks, preprocess?}`: настройки типов подсказок с
+//!   сервера из ответа `/recall(session_start)` (R5) и его `hooks.preprocess` (M8.4 §3,
+//!   [`PreprocessHook`]);
 //! - `shown-<сессия>.json` — `{shown, reminded}`: записи, уже показанные `pre-tool` в этой
 //!   сессии, и признак напоминания `checkpoint`;
 //! - `edits-<сессия>` — маркер правок Write/Edit/`apply_patch` (для `checkpoint`, R1): файл есть —
@@ -33,9 +34,11 @@
 //!   [`super::snapshot_queue`]);
 //! - `endq-<сессия>.json` — метка отложенного конца сессии (M7.6 §9.4 п. 2,
 //!   [`super::snapshot_queue::end_session`]);
+//! - `hookto-<сессия>.json` — `{agent, timeout_ms}`: срок хука запроса у агента на старте
+//!   сессии (M8.4 §3, [`super::agent_timeout`]);
 //! - `<сессия>` в именах — очищенный id, `-` и 8 hex blake3 исходного id (fix round 1, m-9);
 //!   `shown-*`/`edits-*`/`holdout-*`/`events-*`/`changed-*`/`tokens-*`/`snapst-*`/`snapq-*`/
-//!   `endq-*`/`agent-*` старше [`SHOWN_TTL`] и `.*.tmp` старше [`TMP_TTL`] удаляет
+//!   `endq-*`/`hookto-*`/`agent-*` старше [`SHOWN_TTL`] и `.*.tmp` старше [`TMP_TTL`] удаляет
 //!   `session-start` ([`gc_cache`]) — порцией с курсором `.gc-cursor` (M7.6 §9.4 п. 3);
 //! - `session.json` — `{id, agent}`: текущая сессия агента в проекте; команды `zam` берут из
 //!   него `X-Zam-Session` (не старше [`SESSION_TTL`]), чтобы запись в память через CLI попала
@@ -122,6 +125,21 @@ struct HooksCache {
     fetched_at: String,
     server: String,
     hooks: HookFlags,
+    /// `hooks.preprocess` ответа (M8.4 §3); нет (старый сервер или кэш) — препроцессинга нет.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    preprocess: Option<PreprocessHook>,
+}
+
+/// Локальный препроцессинг запроса пользователя для хука `prompt` (M8.4 §3, §11): `hooks.preprocess
+/// {on, budget_ms}` ответа `/recall(session_start)`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreprocessHook {
+    /// Препроцессинг действует (настройка включена, подключение есть).
+    #[serde(default)]
+    pub on: bool,
+    /// Срок препроцессинга на сервере, мс.
+    #[serde(default)]
+    pub budget_ms: u64,
 }
 
 /// `shown-<сессия>.json`.
@@ -1143,20 +1161,28 @@ fn hooks_path(env: &Env) -> PathBuf {
     env.cache_dir().join("hooks.json")
 }
 
-/// Настройки сервера из `hooks.json` (битый или нет — `None`).
-pub fn read_server_hooks(env: &Env) -> Option<HookFlags> {
+/// Настройки сервера из `hooks.json`: типы подсказок и препроцессинг запроса (M8.4); битый или
+/// нет — `None`.
+pub fn read_server_hooks(env: &Env) -> Option<(HookFlags, Option<PreprocessHook>)> {
     read_json_file::<HooksCache>(&hooks_path(env))
         .ok()
         .flatten()
-        .map(|c| c.hooks)
+        .map(|c| (c.hooks, c.preprocess))
 }
 
-/// Запоминает настройки сервера из ответа `/recall(session_start)`.
-pub fn write_server_hooks(env: &Env, server: &str, hooks: HookFlags) {
+/// Запоминает настройки сервера из ответа `/recall(session_start)`: `hooks` и
+/// `hooks.preprocess` (M8.4; нет — `None`).
+pub fn write_server_hooks(
+    env: &Env,
+    server: &str,
+    hooks: HookFlags,
+    preprocess: Option<PreprocessHook>,
+) {
     let c = HooksCache {
         fetched_at: now_rfc3339(),
         server: server.to_string(),
         hooks,
+        preprocess,
     };
     if let Err(e) = write_json_file(&hooks_path(env), &c) {
         env.log(&format!("запись hooks.json: {e}"));
@@ -1441,6 +1467,8 @@ fn gc_ttl(n: &str) -> Option<Duration> {
         || (n.starts_with("snapst-") && n.ends_with(".json"))
         || (n.starts_with("snapq-") && n.ends_with(".json"))
         || (n.starts_with(super::snapshot_queue::END_MARK_PREFIX) && n.ends_with(".json"))
+        // срок хука запроса у агента, закреплённый за сессией (M8.4 §3)
+        || (n.starts_with(super::agent_timeout::PIN_PREFIX) && n.ends_with(".json"))
         // привязка `zam mcp` к сессии (M6 §7.1): pid агента, перезаписывается каждым стартом
         || (n.starts_with(super::binding::BINDING_PREFIX) && n.ends_with(".json"));
     if session_file {
@@ -1461,7 +1489,8 @@ fn gc_ttl(n: &str) -> Option<Duration> {
 
 /// Удаляет файлы сессий (`shown-*.json`, `edits-*`, `events-*.jsonl`, `changed-*.jsonl`,
 /// `tokens-*.jsonl`, снимок сессии `snapst-*.json` и `snapq-*.json`, метки отложенного конца
-/// `endq-*.json`) и привязки `agent-*.json` (M6 §7.1) старше [`SHOWN_TTL`], очереди `spawn-*.json`
+/// `endq-*.json`, срок хука запроса `hookto-*.json`) и привязки `agent-*.json` (M6 §7.1) старше
+/// [`SHOWN_TTL`], очереди `spawn-*.json`
 /// старше [`SPAWN_FILE_TTL`] и временные `.*.tmp` и замки старше [`TMP_TTL`].
 ///
 /// **Порцией** (M7.6 §9.4 п. 3, решение координатора): имена каталога (без `metadata`)

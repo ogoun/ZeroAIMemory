@@ -20,6 +20,7 @@ pub mod maintenance;
 pub mod mcp;
 pub mod ml;
 pub mod models;
+pub mod preprocess;
 pub mod purge;
 pub mod qdrant;
 pub mod reindex;

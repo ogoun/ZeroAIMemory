@@ -4,7 +4,8 @@ import { changesCounts } from './counts';
 import type { TokenScopeInfo, TokenScopeReq } from './tokenScope';
 export type { TokenScopeInfo, TokenScopeReq } from './tokenScope';
 // только тип: REST страниц M7.3 — ленивый модуль `worksApi.ts`, в стартовую загрузку он не идёт
-import type { WorksSettings } from './worksApi';
+import type { ModelConn, WorksSettings } from './worksApi';
+import type { PreprocessSettings } from './preprocess';
 
 export interface User {
   id: string;
@@ -1870,6 +1871,13 @@ export function agentSetup(f: AgentSetupQuery, user?: string) {
   return call<AgentSetup>('GET', `agent-setup?${p}`, undefined, user);
 }
 
+/** Версия работающего сервера из `/health` (без аутентификации) — подпись под названием в шапке
+ * (просьба владельца 2026-11-30); пусто — если сервер её не отдал. */
+export async function serverVersion(): Promise<string> {
+  const h = await call<{ version?: string }>('GET', 'health');
+  return typeof h.version === 'string' ? h.version : '';
+}
+
 /** Признак `/health.features` (без аутентификации): что умеет сервер (`docs/api-compat.md`). */
 export async function serverFeatures(): Promise<string[]> {
   const h = await call<{ features?: string[] }>('GET', 'health');
@@ -1934,6 +1942,9 @@ export interface UserSettings {
   rules?: RulesSettings;
   /** Исполнитель внутренних работ (M7.3 §6.1 п. 2; страница «Внутренние работы», `worksApi.ts`). */
   works?: WorksSettings;
+  /** Локальный препроцессинг запроса (M8.4 §11; блок «Подключения агента», разбор — `preprocess.ts`).
+   * Сервер старше 0.0.25-m8.4 поля не шлёт. */
+  preprocess?: PreprocessSettings<ModelConn>;
 }
 
 /** Свои настройки (`own`) или пользователя `userId` (администратор). */

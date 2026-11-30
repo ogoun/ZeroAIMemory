@@ -21,7 +21,15 @@
   // Пороги Rules (признак `rules_thresholds`, после аудита 0.0.21-m8): блок «Правила (Rules)»
   // (`#/agent-setup#rules` — сюда ведёт ссылка «Настройки» плашки «Правил много»): число правил и
   // сумма их L1, при которых дерево предупреждает; дайджест выдаёт до `max(20, порог числа)`.
+  // Локальный препроцессинг запроса (M8.4 §2, поле `preprocess` настроек — сервер 0.0.25-m8.4 и
+  // новее; у старого блока нет): выключатель, подключение — «как у внутренних работ» (`model: null`)
+  // или своё (окно `ModelConnDialog`, то же, что у «Внутренних работ»), «Проверить подключение»,
+  // бюджет времени (секунды; в API — мс), шагов, размер справки, порог длины запроса; что делает и
+  // чем платит — словами, состояние `effective` — словами, облачный адрес — предупреждением; отказ
+  // сервера 400/422 — у своего поля (`lib/preprocess.ts`).
   import { onMount, tick } from 'svelte';
+  import FormDialog from '../components/FormDialog.svelte';
+  import ModelConnDialog from '../components/ModelConnDialog.svelte';
   import Prompt, { type Ask } from '../components/Prompt.svelte';
   import TokenNameField from '../components/TokenNameField.svelte';
   import TokenScopeField from '../components/TokenScopeField.svelte';
@@ -37,6 +45,7 @@
     issueOwnToken,
     issueToken,
     listSolutions,
+    listVault,
     revokeOwnToken,
     revokeToken,
     serverFeatures,
@@ -58,12 +67,35 @@
     type SolutionItem,
     type TokenScopeReq,
     type User,
+    type UserSettings,
+    type VaultItem,
     withToken,
   } from '../lib/api';
   import { takeIssued } from '../lib/agentSetup';
   import { copyText } from '../lib/clipboard';
   import { href } from '../lib/router';
   import { defaultTokenName } from '../lib/tokenName';
+  import {
+    BUDGET_S_RANGE,
+    PRE_DEFAULTS,
+    PRE_RANGES,
+    connSummary,
+    defaultsText,
+    effectiveText,
+    externalHost,
+    fieldError,
+    formOf,
+    msToSeconds,
+    numbersPatch,
+    parsePreprocess,
+    warningHost,
+    type PreprocessField,
+    type PreprocessForm,
+    type PreprocessNumber,
+    type PreprocessSettings,
+  } from '../lib/preprocess';
+  import { connInput, patchPreprocess, testPreprocessModel, type ModelConn, type ModelConnBody } from '../lib/worksApi';
+  import { blockedText, testFailText } from '../lib/worksText';
 
   let { me, users, onexpired }: { me: Me; users: User[]; onexpired: () => void } = $props();
 
@@ -264,6 +296,7 @@
     rulesCfg = null;
     rulesError = '';
     rulesNotice = '';
+    resetPre();
     try {
       const s = await getUserSettings(admin ? uid : null);
       if (my !== flagsSeq) return;
@@ -271,6 +304,7 @@
       ideasOn = s.ideas?.proactive ?? true;
       ideasMode = s.ideas?.mode === 'propose' ? 'propose' : 'review';
       showRules(s.rules ?? null);
+      showPre(s);
     } catch (e) {
       if (my !== flagsSeq) return;
       flagsError = fail(e);
@@ -347,6 +381,311 @@
     } finally {
       rulesBusy = false;
     }
+  }
+
+  // ---- локальный препроцессинг запроса (M8.4 §2) ----
+
+  /** Настройки препроцессинга (`null` — не прочитаны или сервер без `preprocess`). */
+  let pre = $state<PreprocessSettings<ModelConn> | null>(null);
+  /** Подключение внутренних работ пользователя — вариант «как у внутренних работ». */
+  let worksModel = $state<ModelConn | null>(null);
+  /** Поля пределов (бюджет — в секундах). */
+  let preForm = $state<PreprocessForm>(formOf(PRE_DEFAULTS));
+  /** Ошибки по полям (проверка до отправки, 400/422 сервера). */
+  let preErrors = $state<Partial<Record<PreprocessField, string>>>({});
+  /** Ошибка блока не про поле и итог действия. */
+  let preError = $state('');
+  let preNotice = $state('');
+  let preBusy = $state(false);
+  /** Итог «Проверить подключение»: удача — строкой статуса, неудача — ошибкой. */
+  let preTestOk = $state('');
+  let preTestError = $state('');
+  let preTesting = $state(false);
+  /** «Своё подключение» выбрано, но ещё не сохранено (пока действует подключение внутренних работ). */
+  let ownPick = $state(false);
+  /** Адрес записи Vault своего подключения изменён после сохранения (409 `vault_changed`). */
+  let preChange = $state<{ was: string; now: string } | null>(null);
+  /** Записи личного Vault пользователя для окна подключения (читаются при первом открытии). */
+  let preVault = $state<VaultItem[]>([]);
+  let preVaultLocked = $state('');
+  let preVaultUser = '';
+  let preConnDlg = $state<ModelConnDialog>();
+  /** Окна-подтверждения: «как у внутренних работ» (своё подключение удалится) и новый адрес. */
+  let preDropOpen = $state(false);
+  let preConfirmOpen = $state(false);
+
+  /** Пределы набраны иначе, чем сохранены (или с ошибкой). */
+  let preDirty = $derived.by(() => {
+    if (!pre) return false;
+    const r = numbersPatch(preForm, pre);
+    return 'errors' in r || Object.keys(r.patch).length > 0;
+  });
+  /** Сохранённые пределы — умолчания сервера. */
+  let preIsDefault = $derived(!!pre && (Object.keys(PRE_DEFAULTS) as PreprocessNumber[]).every((k) => pre![k] === PRE_DEFAULTS[k]));
+
+  /** `?user=` проверки — только чужому пользователю администратора (как у «Внутренних работ»). */
+  const preTarget = () => (admin && !self ? userId : null);
+
+  function resetPre() {
+    pre = null;
+    worksModel = null;
+    preErrors = {};
+    preError = '';
+    preNotice = '';
+    preTestOk = '';
+    preTestError = '';
+    ownPick = false;
+    preChange = null;
+    preVault = [];
+    preVaultLocked = '';
+    preVaultUser = '';
+  }
+
+  /** Настройки из ответа: `keepForm` — набранные, но не сохранённые пределы не сбрасываются
+   * (выключатель и подключение пределов не трогают). */
+  function showPre(s: UserSettings, keepForm = false) {
+    const keep = keepForm && preDirty;
+    pre = parsePreprocess<ModelConn>(s.preprocess);
+    worksModel = s.works?.model ?? null;
+    if (pre && !keep) preForm = formOf(pre);
+    if (pre?.model) ownPick = false;
+  }
+
+  /** Отказ сервера → у поля (`preprocess.<поле>: …`, 400/422), иначе — ошибкой блока. */
+  function preFail(e: unknown) {
+    if (e instanceof ApiError && e.status === 401) {
+      onexpired();
+      return;
+    }
+    const f = e instanceof ApiError && (e.status === 400 || e.status === 422) ? fieldError(e.message) : null;
+    // ошибки подключения (`preprocess.model.…`) показывает его окно; здесь — выключатель и пределы
+    if (f && f.field !== 'model') preErrors = { ...preErrors, [f.field]: f.text };
+    else preError = errorText(e);
+  }
+
+  /** 409 «адрес изменён»: был → стал. */
+  function changeOf(e: unknown): { was: string; now: string } | null {
+    if (!(e instanceof ApiError) || e.status !== 409 || e.problem?.code !== 'vault_changed') return null;
+    return { was: String(e.problem.was ?? '?'), now: String(e.problem.now ?? '?') };
+  }
+
+  function clearPreMessages() {
+    preError = '';
+    preNotice = '';
+    preTestOk = '';
+    preTestError = '';
+  }
+
+  /** Ошибку поля снимает правка поля. */
+  function clearPreError(k: PreprocessField) {
+    if (preErrors[k]) preErrors = { ...preErrors, [k]: undefined };
+  }
+
+  async function setPreEnabled(on: boolean) {
+    const my = flagsSeq;
+    const uid = userId;
+    clearPreMessages();
+    clearPreError('enabled');
+    preBusy = true;
+    try {
+      const r = await patchPreprocess({ enabled: on }, admin ? uid : null);
+      if (my !== flagsSeq) return;
+      showPre(r, true);
+      preNotice = on ? 'Препроцессинг запроса включён.' : 'Препроцессинг запроса выключен.';
+    } catch (e) {
+      if (my !== flagsSeq) return;
+      preFail(e);
+      // выбор не принят: выключатель — снова по сохранённой настройке
+      if (pre) pre = { ...pre };
+    } finally {
+      preBusy = false;
+    }
+  }
+
+  async function savePreNumbers(e: SubmitEvent) {
+    e.preventDefault();
+    if (!pre) return;
+    const r = numbersPatch(preForm, pre);
+    if ('errors' in r) {
+      preErrors = { ...preErrors, ...r.errors };
+      await tick();
+      document.querySelector<HTMLInputElement>('#setup-preprocess .pre-form [aria-invalid="true"]')?.focus();
+      return;
+    }
+    if (Object.keys(r.patch).length) await patchPreNumbers(r.patch, 'Пределы сохранены.');
+  }
+
+  async function resetPreNumbers() {
+    await patchPreNumbers({ ...PRE_DEFAULTS }, 'Пределы — по умолчанию.');
+  }
+
+  /** Правка пределов: только переданные поля; ошибки — у полей. */
+  async function patchPreNumbers(patch: Partial<Record<PreprocessNumber, number>>, done: string) {
+    const my = flagsSeq;
+    const uid = userId;
+    clearPreMessages();
+    preErrors = { ...preErrors, budget_ms: undefined, max_steps: undefined, out_tokens: undefined, min_prompt_chars: undefined };
+    preBusy = true;
+    try {
+      const r = await patchPreprocess(patch, admin ? uid : null);
+      if (my !== flagsSeq) return;
+      showPre(r);
+      preNotice = done;
+    } catch (e) {
+      if (my !== flagsSeq) return;
+      preFail(e);
+    } finally {
+      preBusy = false;
+    }
+  }
+
+  /** Записи Vault пользователя для окна подключения (как у «Внутренних работ»). */
+  async function loadPreVault() {
+    const uid = userId;
+    try {
+      const v = await listVault(uid, 'knowledge');
+      if (uid !== userId) return;
+      preVault = v.items;
+      preVaultLocked = v.locked ? (v.reason ?? 'Vault заблокирован') : '';
+      preVaultUser = uid;
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 401) onexpired();
+      preVault = [];
+    }
+  }
+
+  async function openPreConn() {
+    if (preVaultUser !== userId) await loadPreVault();
+    preConnDlg?.show();
+  }
+
+  function pickOwnConn() {
+    ownPick = true;
+    clearPreMessages();
+    void openPreConn();
+  }
+
+  /** «Как у внутренних работ»: сохранённое своё подключение удаляется — после подтверждения. */
+  function pickWorksConn() {
+    clearPreMessages();
+    if (pre?.model) preDropOpen = true;
+    else ownPick = false;
+  }
+
+  async function dropOwnConn() {
+    const uid = userId;
+    try {
+      const r = await patchPreprocess({ model: null }, admin ? uid : null);
+      showPre(r, true);
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 401) return onexpired();
+      const f = e instanceof ApiError && e.status === 422 ? fieldError(e.message) : null;
+      throw new Error(
+        f?.field === 'enabled'
+          ? 'Нельзя: препроцессинг включён, а у внутренних работ подключения нет — сначала выключите препроцессинг или подключите модель на странице «Внутренние работы».'
+          : errorText(e),
+      );
+    }
+    preDropOpen = false;
+    preChange = null;
+    preNotice = 'Своё подключение удалено: препроцессинг берёт подключение внутренних работ.';
+  }
+
+  /** Своё подключение из окна: итог — текстом, отказ — исключением (текст — в окне). */
+  async function savePreModel(body: ModelConnBody): Promise<string | null> {
+    const uid = userId;
+    try {
+      const r = await patchPreprocess({ model: body }, admin ? uid : null);
+      showPre(r, true);
+      preChange = null;
+      // подключение есть — прежний отказ включения «нет подключения» больше не про него
+      clearPreError('enabled');
+      const host = warningHost(r.warnings);
+      return `Своё подключение сохранено.${host ? ` Адрес вне локальной сети (${host}): текст памяти будет уходить этому поставщику.` : ''}`;
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 401) {
+        onexpired();
+        return null;
+      }
+      const ch = changeOf(e);
+      if (ch) {
+        preChange = ch;
+        throw new Error(
+          `Адрес записи изменён после сохранения: был ${ch.was} → стал ${ch.now}. Подтвердите новый адрес («Подтвердить адрес» в блоке) или верните прежний в записи Vault.`,
+        );
+      }
+      throw new Error(errorText(e));
+    }
+  }
+
+  /** Проверка подключения препроцессинга (своего, без него — внутренних работ); после неё —
+   * настройки заново: проверка могла снять паузу подключения внутренних работ. */
+  async function runPreTest(): Promise<{ text: string; ok: boolean }> {
+    const my = flagsSeq;
+    const uid = userId;
+    try {
+      const r = await testPreprocessModel(preTarget());
+      const name = pre?.model?.model ?? worksModel?.model ?? '';
+      try {
+        const s = await getUserSettings(admin ? uid : null);
+        if (my === flagsSeq) showPre(s, true);
+      } catch {
+        /* состояние обновится при следующей загрузке */
+      }
+      return { text: r.ok ? `Подключение работает: ответ за ${r.ms ?? '?'} мс.` : testFailText(r, name), ok: r.ok };
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 401) {
+        onexpired();
+        return { text: '', ok: false };
+      }
+      const ch = changeOf(e);
+      if (ch && pre?.model) {
+        preChange = ch;
+        return {
+          text: `Адрес своего подключения изменён: был ${ch.was} → стал ${ch.now}. Если меняли вы — «Подтвердить адрес»; если нет — верните прежний адрес в записи Vault.`,
+          ok: false,
+        };
+      }
+      if (ch) {
+        return {
+          text: `Адрес подключения внутренних работ изменён: был ${ch.was} → стал ${ch.now} — подтвердите его на странице «Внутренние работы».`,
+          ok: false,
+        };
+      }
+      return { text: errorText(e), ok: false };
+    }
+  }
+
+  async function testPre() {
+    clearPreMessages();
+    preTesting = true;
+    const r = await runPreTest();
+    preTesting = false;
+    if (r.ok) preTestOk = r.text;
+    else preTestError = r.text;
+  }
+
+  /** «Подтвердить адрес» своего подключения: `confirm_url` = «стал». */
+  async function confirmPreAddress() {
+    const m = pre?.model;
+    const ch = preChange;
+    if (!m || !ch) throw new Error('Своего подключения нет: сохраните его заново.');
+    try {
+      // только поля входа: `pinned`, `host`, `external` ответа сервер в `PATCH` не принимает
+      const r = await patchPreprocess({ model: { ...connInput(m), confirm_url: ch.now } }, admin ? userId : null);
+      showPre(r, true);
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 401) return onexpired();
+      const again = changeOf(e);
+      if (again) {
+        preChange = again;
+        throw new Error(`Адрес снова изменился: был ${again.was} → стал ${again.now}. Проверьте новый адрес и подтвердите ещё раз.`);
+      }
+      throw new Error(errorText(e));
+    }
+    preConfirmOpen = false;
+    preChange = null;
+    preNotice = `Адрес подтверждён: ${ch.now}.`;
   }
 
   $effect(() => {
@@ -788,6 +1127,261 @@
   </section>
 </section>
 
+<!-- локальный препроцессинг запроса (M8.4 §2): поле `preprocess` настроек — у сервера 0.0.25-m8.4 и новее -->
+{#if pre}
+  {@const p = pre}
+  {@const own = !!p.model || ownPick}
+  {@const ext = externalHost(p, worksModel)}
+  {@const noConn = !p.model && !worksModel}
+  <section class="panel" style="margin-top: 16px;" id="setup-preprocess" aria-labelledby="setup-pre-h">
+    <h2 id="setup-pre-h">Локальный препроцессинг запроса{admin && !self ? ` — ${userName}` : ''}</h2>
+    <p class="muted small">
+      До того как запрос уйдёт агенту, локальная модель сама ищет в памяти нужное — несколько шагов «где искать → поиск →
+      чтение» — и кладёт в начало его хода короткую справку из дословных выдержек записей. Агент сразу видит нужные факты и
+      тратит меньше своих ходов и платных токенов на поиск по памяти.
+    </p>
+    <p class="muted small">
+      Цена — задержка: агент начинает отвечать позже, но не дольше бюджета времени ниже. Модель недоступна или не уложилась
+      — агент получает обычные подсказки к запросу, работа не страдает. Токены модели считаются в пределах внутренних работ.
+    </p>
+    <p class="muted small">
+      Нужен клиент <code>zam</code> 0.0.25 или новее: после включения выполните <code>zam init</code> в проектах заново — он
+      продлит срок хука запроса (UserPromptSubmit) до 130 с. Со старым сроком агент перестанет ждать справку раньше бюджета.
+    </p>
+
+    <p class="pre-state" class:on={p.effective.on} role="status" data-testid="pre-effective">
+      {effectiveText(p, flags?.prompt ?? true)}
+    </p>
+    {#if ext}
+      <div class="warn small pre-ext" role="note" data-testid="pre-external">
+        <b>Подключение вне локальной сети: {ext}.</b> Текст вашей памяти — запрос агенту и найденные записи — уходит этому
+        поставщику при каждом обработанном запросе.
+      </div>
+    {/if}
+
+    <div class="pre-field">
+      <label class="opt">
+        <input
+          type="checkbox"
+          checked={p.enabled}
+          disabled={preBusy || (!p.enabled && noConn)}
+          aria-invalid={preErrors.enabled ? 'true' : undefined}
+          aria-describedby={preErrors.enabled ? 'pre-enabled-err' : noConn && !p.enabled ? 'pre-enabled-note' : undefined}
+          onchange={(e) => setPreEnabled(e.currentTarget.checked)}
+        />
+        <span>Включить локальный препроцессинг запроса <code class="muted small">preprocess.enabled</code></span>
+      </label>
+      {#if noConn && !p.enabled}
+        <p class="muted small" id="pre-enabled-note">
+          Сначала нужно подключение модели — своё (ниже) или на странице <a href={'#/works'}>Внутренние работы</a>.
+        </p>
+      {/if}
+      {#if preErrors.enabled}<p class="error field-error" id="pre-enabled-err" role="alert">{preErrors.enabled}</p>{/if}
+    </div>
+
+    <fieldset class="pre-conn">
+      <legend>Подключение модели</legend>
+      <label class="opt">
+        <input
+          type="radio"
+          name="pre-conn"
+          checked={!own}
+          disabled={preBusy || (p.enabled && !!p.model && !worksModel)}
+          onchange={pickWorksConn}
+        />
+        <span>
+          Как у внутренних работ
+          <span class="muted small" data-testid="pre-works-conn">— {worksModel ? connSummary(worksModel) : 'у внутренних работ подключения нет'}</span>
+        </span>
+      </label>
+      <label class="opt">
+        <input type="radio" name="pre-conn" checked={own} disabled={preBusy} onchange={pickOwnConn} />
+        <span>Своё подключение <span class="muted small">— только для препроцессинга, например быстрая локальная модель</span></span>
+      </label>
+      {#if own}
+        <div class="pre-own">
+          {#if p.model}
+            <p class="small" data-testid="pre-own-conn">{connSummary(p.model)}</p>
+            {#if p.model.blocked}
+              <p class="warn small" role="note">Администратор запретил отправку на этот адрес: {blockedText(p.model.blocked)}</p>
+            {/if}
+          {:else}
+            <p class="muted small">Своё подключение ещё не сохранено — пока действует подключение внутренних работ.</p>
+          {/if}
+          <div class="row">
+            <button type="button" class={p.model ? '' : 'primary'} disabled={preBusy} onclick={openPreConn}>
+              {p.model ? 'Изменить подключение' : 'Подключить модель'}
+            </button>
+          </div>
+        </div>
+      {/if}
+      {#if preChange && p.model}
+        <div class="warn small row pre-change" role="note" data-testid="pre-change">
+          <span>Адрес записи Vault своего подключения изменён: был <code>{preChange.was}</code> → стал <code>{preChange.now}</code>.</span>
+          <button type="button" class="small-btn" onclick={() => (preConfirmOpen = true)}>Подтвердить адрес</button>
+        </div>
+      {/if}
+      <div class="row">
+        <button type="button" disabled={preBusy || preTesting || noConn} aria-busy={preTesting || undefined} onclick={testPre}>
+          {preTesting ? 'Проверка…' : 'Проверить подключение'}
+        </button>
+        <span class="small notice" role="status">{preTestOk}</span>
+      </div>
+      {#if preTestError}<p class="error" role="alert">{preTestError}</p>{/if}
+    </fieldset>
+
+    <form class="pre-form" onsubmit={savePreNumbers} novalidate aria-label="Пределы препроцессинга">
+      <div class="pre-field">
+        <label>
+          Бюджет времени, секунд
+          <input
+            id="pre-budget"
+            type="number"
+            min={BUDGET_S_RANGE[0]}
+            max={BUDGET_S_RANGE[1]}
+            step="any"
+            inputmode="decimal"
+            bind:value={preForm.budget_s}
+            aria-invalid={preErrors.budget_ms ? 'true' : undefined}
+            aria-describedby={preErrors.budget_ms ? 'pre-budget-err pre-budget-hint' : 'pre-budget-hint'}
+            oninput={() => clearPreError('budget_ms')}
+          />
+          <code class="muted small">preprocess.budget_ms</code>
+        </label>
+        {#if preErrors.budget_ms}<p class="error field-error" id="pre-budget-err" role="alert">{preErrors.budget_ms}</p>{/if}
+        <p class="muted small" id="pre-budget-hint">
+          {BUDGET_S_RANGE[0]}–{BUDGET_S_RANGE[1]} с, по умолчанию {msToSeconds(PRE_DEFAULTS.budget_ms)}: дольше агент справку не
+          ждёт — не уложилась модель, и агент получает обычные подсказки.
+        </p>
+      </div>
+      <div class="pre-field">
+        <label>
+          Шагов поиска
+          <input
+            id="pre-steps"
+            type="number"
+            min={PRE_RANGES.max_steps[0]}
+            max={PRE_RANGES.max_steps[1]}
+            step="1"
+            bind:value={preForm.max_steps}
+            aria-invalid={preErrors.max_steps ? 'true' : undefined}
+            aria-describedby={preErrors.max_steps ? 'pre-steps-err pre-steps-hint' : 'pre-steps-hint'}
+            oninput={() => clearPreError('max_steps')}
+          />
+          <code class="muted small">preprocess.max_steps</code>
+        </label>
+        {#if preErrors.max_steps}<p class="error field-error" id="pre-steps-err" role="alert">{preErrors.max_steps}</p>{/if}
+        <p class="muted small" id="pre-steps-hint">
+          {PRE_RANGES.max_steps[0]}–{PRE_RANGES.max_steps[1]}, по умолчанию {PRE_DEFAULTS.max_steps}: обращений к модели на
+          запрос, последнее — выбор выдержек. Больше шагов — точнее, но дольше.
+        </p>
+      </div>
+      <div class="pre-field">
+        <label>
+          Размер справки, токенов
+          <input
+            id="pre-tokens"
+            type="number"
+            min={PRE_RANGES.out_tokens[0]}
+            max={PRE_RANGES.out_tokens[1]}
+            step="1"
+            bind:value={preForm.out_tokens}
+            aria-invalid={preErrors.out_tokens ? 'true' : undefined}
+            aria-describedby={preErrors.out_tokens ? 'pre-tokens-err pre-tokens-hint' : 'pre-tokens-hint'}
+            oninput={() => clearPreError('out_tokens')}
+          />
+          <code class="muted small">preprocess.out_tokens</code>
+        </label>
+        {#if preErrors.out_tokens}<p class="error field-error" id="pre-tokens-err" role="alert">{preErrors.out_tokens}</p>{/if}
+        <p class="muted small" id="pre-tokens-hint">
+          {PRE_RANGES.out_tokens[0]}–{PRE_RANGES.out_tokens[1]}, по умолчанию {PRE_DEFAULTS.out_tokens}: сколько выдержек
+          помещается в начало хода агента.
+        </p>
+      </div>
+      <div class="pre-field">
+        <label>
+          Не обрабатывать запросы короче, символов
+          <input
+            id="pre-chars"
+            type="number"
+            min={PRE_RANGES.min_prompt_chars[0]}
+            max={PRE_RANGES.min_prompt_chars[1]}
+            step="1"
+            bind:value={preForm.min_prompt_chars}
+            aria-invalid={preErrors.min_prompt_chars ? 'true' : undefined}
+            aria-describedby={preErrors.min_prompt_chars ? 'pre-chars-err pre-chars-hint' : 'pre-chars-hint'}
+            oninput={() => clearPreError('min_prompt_chars')}
+          />
+          <code class="muted small">preprocess.min_prompt_chars</code>
+        </label>
+        {#if preErrors.min_prompt_chars}<p class="error field-error" id="pre-chars-err" role="alert">{preErrors.min_prompt_chars}</p>{/if}
+        <p class="muted small" id="pre-chars-hint">
+          {PRE_RANGES.min_prompt_chars[0]}–{PRE_RANGES.min_prompt_chars[1]}, по умолчанию {PRE_DEFAULTS.min_prompt_chars}:
+          «да», «продолжай» и другие короткие ответы уходят агенту сразу; 0 — обрабатывать все.
+        </p>
+      </div>
+      <div class="rules-actions">
+        <button type="submit" disabled={preBusy || !preDirty}>Сохранить</button>
+        <button type="button" disabled={preBusy || preIsDefault} onclick={resetPreNumbers}>По умолчанию ({defaultsText()})</button>
+      </div>
+    </form>
+    <p class="small notice" role="status" data-testid="pre-notice">{preNotice}</p>
+    {#if preError}<p class="error" role="alert">{preError}</p>{/if}
+  </section>
+
+  <ModelConnDialog
+    bind:this={preConnDlg}
+    title="Своё подключение препроцессинга"
+    idPrefix="pre"
+    current={p.model}
+    vault={preVault}
+    vaultLocked={preVaultLocked}
+    user={userId}
+    whose={admin && !self ? `личного Vault пользователя ${userName}` : 'вашего личного Vault'}
+    save={savePreModel}
+    test={runPreTest}
+    reloadVault={loadPreVault}
+    onsaved={(t) => (preNotice = t)}
+    {onexpired}
+  />
+  <FormDialog
+    open={preDropOpen}
+    confirm
+    title="Брать подключение внутренних работ?"
+    description="Своё подключение препроцессинга удалится, запросы пойдут модели внутренних работ{worksModel
+      ? ` (${connSummary(worksModel)})`
+      : ''}. Запись Vault останется; своё подключение можно сохранить заново."
+    submit="Брать подключение внутренних работ"
+    refocus={() => document.querySelector('[data-testid="pre-notice"]')}
+    onsubmit={dropOwnConn}
+    onclose={() => {
+      preDropOpen = false;
+      // выбор не подтверждён: переключатель — снова по сохранённой настройке
+      if (pre) pre = { ...pre };
+    }}
+  />
+  <FormDialog
+    open={preConfirmOpen}
+    confirm
+    cautious
+    title="Подтвердить новый адрес подключения?"
+    description="После подтверждения препроцессинг будет отправлять запросы, найденные записи и ключ на новый адрес. Если адрес меняли не вы — отмените и верните прежний адрес в записи Vault."
+    submit="Подтвердить адрес"
+    refocus={() => document.querySelector('[data-testid="pre-notice"]')}
+    onsubmit={confirmPreAddress}
+    onclose={() => (preConfirmOpen = false)}
+  >
+    {#if preChange}
+      <dl class="addr-change" data-testid="pre-confirm-change">
+        <dt>Был</dt>
+        <dd><code>{preChange.was}</code></dd>
+        <dt>Стал</dt>
+        <dd><code>{preChange.now}</code></dd>
+      </dl>
+    {/if}
+  </FormDialog>
+{/if}
+
 <!-- пороги Rules (признак `rules_thresholds`): сюда ведёт «Настройки» плашки «Правил много» -->
 {#if rulesCfg}
   <section class="panel" style="margin-top: 16px;" id="setup-rules" aria-labelledby="setup-rules-h">
@@ -979,6 +1573,92 @@
     gap: 8px;
     align-items: center;
     flex-wrap: wrap;
+  }
+  /* локальный препроцессинг запроса (M8.4): поля — как у порогов Rules, подсказка — под полем */
+  .pre-state {
+    margin: 12px 0 8px;
+    padding: 6px 10px;
+    border-left: 4px solid var(--border);
+    border-radius: 4px;
+    background: var(--hover);
+    overflow-wrap: anywhere;
+  }
+  .pre-state.on {
+    border-left-color: var(--accent);
+  }
+  .pre-ext {
+    margin: 0 0 8px;
+    overflow-wrap: anywhere;
+  }
+  .pre-field {
+    display: grid;
+    gap: 2px;
+    min-width: 0;
+  }
+  .pre-field p {
+    margin: 0;
+  }
+  /* подпись выключателя переносится рядом с ним, а не под него (телефон) */
+  .pre-field > .opt {
+    flex-wrap: nowrap;
+    align-items: flex-start;
+  }
+  .pre-field > .opt input {
+    margin-top: 3px;
+    flex: none;
+  }
+  .pre-conn {
+    margin: 12px 0;
+  }
+  /* подпись варианта переносится рядом с переключателем, а не под него (телефон) */
+  .pre-conn .opt {
+    flex-wrap: nowrap;
+    align-items: flex-start;
+  }
+  .pre-conn .opt input {
+    margin-top: 3px;
+    flex: none;
+  }
+  .pre-conn .opt > span {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .pre-own {
+    display: grid;
+    gap: 6px;
+    margin-left: 24px;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .pre-own p,
+  .pre-change {
+    margin: 0;
+  }
+  .pre-change {
+    overflow-wrap: anywhere;
+  }
+  .pre-form {
+    display: grid;
+    gap: 10px;
+  }
+  .pre-form input[type='number'] {
+    width: 8em;
+  }
+  .field-error {
+    margin: 0;
+  }
+  .addr-change {
+    display: grid;
+    grid-template-columns: auto 1fr;
+    gap: 4px 12px;
+    margin: 0;
+  }
+  .addr-change dt {
+    color: var(--muted);
+  }
+  .addr-change dd {
+    margin: 0;
+    overflow-wrap: anywhere;
   }
   .small {
     font-size: 12px;

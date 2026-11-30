@@ -136,9 +136,9 @@ impl ToolName {
                  возражает axiom/theorem dst; remove: <edge_id> — удалить связь."
             }
             ToolName::Recall => {
-                "Подсказки памяти к событию: session_start — дайджест, prompt — к запросу, \
-                 post_tool — к ошибке (error, tool); повторы в сессии отсекаются. Пакеты: \
-                 recovery — после сжатия, brief — под задачу task, idea_review — идеи на разбор \
+                "Подсказки памяти: session_start — дайджест, prompt — к запросу (deep — \
+                 препроцессинг), post_tool — к ошибке (error, tool); повторы отсекаются. Пакеты: \
+                 recovery — после сжатия, brief — под задачу task, idea_review — разбор идей \
                  (limit), work — внутренняя работа (kind; итог — memory_log kind=work)."
             }
             ToolName::Vault => {
@@ -435,6 +435,8 @@ impl ToolName {
                         "версия блока инструкции агента; старее сервера — напоминание в дайджесте"},
                     "timeout_ms": {"type": "integer", "minimum": 1, "description":
                         "срок сбора, мс (до recall.max_timeout_ms; по умолчанию: хук — recall.timeout_ms, явный вызов — recall.max_timeout_ms)"},
+                    "deep": {"type": "boolean", "description":
+                        "prompt: справка локального препроцессинга (точные выдержки), если он включён у пользователя"},
                     "format": fmt,
                 }),
                 &["event"],
@@ -2084,6 +2086,7 @@ async fn recall(rest: &Rest, args: &JsonObject) -> Res {
             "timeout_ms",
             "limit",
             "kind",
+            "deep",
         ],
     );
     let r = call_rest(

@@ -262,6 +262,19 @@
 //!   подсказок, A/B и показов в `usage`; учёт — событие `work`. Строка работ дайджеста
 //!   ([`works_line`]) — на первом `session_start` сессии, после строки идей.
 //!
+//! - **локальный препроцессинг** (M8.4, признак `preprocess`; подмодуль `deep`) — `deep: true`
+//!   у `prompt` (у прочих событий — 400): при действующей настройке пользователя `preprocess.*`
+//!   — справка из дословных выдержек вместо подсказок (отбор без модели и вердикт локальной
+//!   модели; не ответила или не уложилась — детерминированный выбор; порог не пройден — обычные
+//!   подсказки), поле ответа `preprocess {outcome, steps, sources, selected, model_ms,
+//!   model_tokens, seed_ms, trace?}` (`outcome`: `ok | fallback | timeout | model_error | empty |
+//!   off | skipped`; `trace` — при `trace: true`, только вместе с `deep`, иначе 400), срок —
+//!   `preprocess.budget_ms` (не `recall.max_timeout_ms`), промпт — до 16 КиБ, справка — и в
+//!   пределе `output_limit` (канал агента минус отложенный вывод хука, как у подсказок); не
+//!   действует — обычный `prompt` и `warnings: ["preprocess off: <причина>"]`; справки нет, а
+//!   модель не ответила — обычные подсказки и раз за сессию строка «препроцессинг недоступен».
+//!   Ответ `session_start` — `hooks.preprocess: {on, budget_ms}`.
+//!
 //! Маршрут — служебный, рядом с `/search` и `/read`: `/recall` пишет только `usage` и
 //! `session_seen`, а не память, поэтому `memory_writes` не растёт (решение контроллера R12).
 //!
@@ -272,6 +285,7 @@
 //! [`knowledge_ideas_related`]: ideas::knowledge_ideas_related
 //! [`idea_light_search`]: ideas::idea_light_search
 //! [`prompt_ideas`]: ideas::prompt_ideas
+mod deep;
 mod ideas;
 mod prompt;
 
@@ -579,6 +593,12 @@ pub struct RecallReq {
     /// Rules — в бюджете и пределе вывода, а не резервом сверх них (M7.6 §9.3 п. 2, CR-22):
     /// только `session_start` и `recovery` (`true` у прочих — 400); нет или `false` — резерв.
     rules_in_budget: Option<bool>,
+    /// Локальный препроцессинг запроса (M8.4, подмодуль `deep`): только `prompt` (`true` у прочих
+    /// — 400).
+    deep: Option<bool>,
+    /// Трасса отбора препроцессинга `preprocess.trace` (M8.4, офлайн-проверка потерь по
+    /// стадиям): только вместе с `deep` (иначе — 400).
+    trace: Option<bool>,
 }
 
 /// Единица предела вывода: символы (Claude Code) или байты UTF-8 (Codex).
@@ -4051,6 +4071,12 @@ pub(crate) async fn recall_with(
             "rules_in_budget: только у session_start и recovery".into(),
         ));
     }
+    if req.deep == Some(true) && req.event != Event::Prompt {
+        return Err(ApiError::BadRequest("deep: только у event prompt".into()));
+    }
+    if req.trace == Some(true) && req.deep != Some(true) {
+        return Err(ApiError::BadRequest("trace: только вместе с deep".into()));
+    }
     if req.event == Event::IdeaReview
         && req
             .limit
@@ -4257,7 +4283,7 @@ pub(crate) async fn recall_with(
         origin.is_some(),
         &st.cfg.recall,
     );
-    let total_deadline = t0 + Duration::from_millis(timeout);
+    let mut total_deadline = t0 + Duration::from_millis(timeout);
     let mut deadline = Deadline {
         at: t0 + Duration::from_millis(timeout - ACCOUNTING_RESERVE_MS.min(timeout / 2)),
         expired: false,
@@ -4377,6 +4403,38 @@ pub(crate) async fn recall_with(
         }
         // пакет работы отдан выше ([`super::works::package`])
         Event::Work => (Lines::default(), Vec::new(), true),
+    };
+    // локальный препроцессинг (M8.4): после обычных подсказок — они ответ при неудаче; срок
+    // запроса — срок препроцессинга
+    let deep_out = if req.event == Event::Prompt && req.deep == Some(true) {
+        let code = code_target(health.targets(), &req, &sh).map(|(i, g)| {
+            let db = health.targets()[i].db.clone();
+            (db, g.as_str().to_string())
+        });
+        let d = deep::run(
+            &st,
+            &p,
+            &sh,
+            &req,
+            session.as_ref(),
+            health.targets(),
+            code,
+            user,
+            &flags,
+            enabled,
+            t0,
+        )
+        .await;
+        if let Some(ms) = d.budget_ms {
+            total_deadline = total_deadline.max(t0 + Duration::from_millis(ms));
+        }
+        Some(d)
+    } else {
+        None
+    };
+    let down_line = match &deep_out {
+        Some(d) if !holdout => deep::down_line(session.as_ref(), user, d).await,
+        _ => None,
     };
     // без повторов: показанное сессии, повторы между разделами, исключённые цели; ответ на
     // вопрос показывается сессии один раз и в повторяемом дайджесте, а в пакете восстановления —
@@ -4506,6 +4564,23 @@ pub(crate) async fn recall_with(
             text = next;
         }
     }
+    // справка препроцессинга (выбор модели или страховка поиском) — вместо подсказок; справки
+    // нет, модель не ответила — подсказки и строка «недоступен»
+    let mut shown_now = shown_now;
+    let mut rules_tokens = rules_tokens;
+    if let Some(brief) = deep_out.as_ref().and_then(|d| d.text.as_ref()) {
+        text = brief.clone();
+        shown_now = deep_out.iter().flat_map(|d| d.cands.iter()).collect();
+        rules_tokens = 0;
+        // срок обычного сбора к справке не относится
+        deadline.expired = false;
+    } else if let Some(line) = &down_line {
+        text = if text.is_empty() {
+            format!("{line}\n")
+        } else {
+            format!("{line}\n{text}")
+        };
+    }
     // контрольная группа (M6 §12): ничего не выдано — ни текста, ни отметок показа
     let (text, rules_tokens, shown_now) = if holdout {
         (String::new(), 0, Vec::new())
@@ -4570,6 +4645,19 @@ pub(crate) async fn recall_with(
                 rev: 1,
             });
         }
+        // строка «препроцессинг недоступен» показана — раз за сессию (M8.4 §6)
+        if let Some(line) = &down_line
+            && text.contains(line.as_str())
+        {
+            seen.push(deep::down_seen(user));
+        }
+        // справка выдана — и листы её фрагментов (как у поиска `mode=chunks`)
+        if let Some(d) = &deep_out
+            && d.text.is_some()
+            && !holdout
+        {
+            seen.extend(d.seen.iter().cloned());
+        }
         record(
             session.as_ref(),
             &targets,
@@ -4589,6 +4677,9 @@ pub(crate) async fn recall_with(
     let mut warnings = std::mem::take(&mut health.warnings);
     if deadline.expired {
         warnings.push(WARN_RECALL_TIMEOUT.into());
+    }
+    if let Some(w) = deep_out.as_ref().and_then(|d| d.warning.clone()) {
+        warnings.push(w);
     }
     dedup_keep_order(&mut warnings);
     let items: Vec<Value> = shown_now
@@ -4619,9 +4710,14 @@ pub(crate) async fn recall_with(
         },
         "warnings": warnings,
     });
+    if let Some(d) = &deep_out {
+        out["preprocess"] = d.to_json();
+    }
     if req.event == Event::SessionStart {
         // R5: настройки типов подсказок пользователя (`hooks.<тип>`, задача 13)
         out["hooks"] = hooks.to_json();
+        // M8.4 §3: препроцессинг пользователя для хука `prompt` (кэш `hooks.json`)
+        out["hooks"]["preprocess"] = deep::hooks_json(&st, user, &flags).await;
         // режим идей владельца базы решения (M7.6 §9.3 п. 6): уже прочитан — тот же, иначе
         // одним чтением (своё решение — без чтения)
         let mode = if ideas_on || plan_on {

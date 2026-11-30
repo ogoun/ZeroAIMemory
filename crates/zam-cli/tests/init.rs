@@ -239,15 +239,16 @@ fn init_creates_solution_block_hooks_mcp() {
         s["hooks"]["PreToolUse"][0]["hooks"][0],
         json!({"type": "command", "command": "zam", "args": ["hook", "pre-tool"], "timeout": 1})
     );
-    for ev in [
-        "SessionStart",
-        "UserPromptSubmit",
-        "PostToolUseFailure",
-        "Stop",
-        "PreCompact",
+    for (ev, timeout) in [
+        ("SessionStart", 2),
+        // M8.4 §3: хук запроса ждёт справку препроцессинга — срок 130 с
+        ("UserPromptSubmit", 130),
+        ("PostToolUseFailure", 2),
+        ("Stop", 2),
+        ("PreCompact", 2),
     ] {
         assert_eq!(s["hooks"][ev][0]["hooks"][0]["command"], "zam", "{ev}");
-        assert_eq!(s["hooks"][ev][0]["hooks"][0]["timeout"], 2, "{ev}");
+        assert_eq!(s["hooks"][ev][0]["hooks"][0]["timeout"], timeout, "{ev}");
     }
     // .mcp.json — stdio `zam mcp` (M6 §7.1): без токена и адреса, решение — из solution.toml
     let m = p.json(".mcp.json");
@@ -455,6 +456,13 @@ fn init_codex_writes_codex_hooks() {
     assert_eq!(cmd("PreToolUse"), "zam hook pre-tool --agent codex");
     assert_eq!(cmd("PostToolUse"), "zam hook post-tool --agent codex");
     assert_eq!(cmd("Stop"), "zam hook checkpoint --agent codex");
+    assert_eq!(cmd("UserPromptSubmit"), "zam hook prompt --agent codex");
+    // M8.4 §3: срок хука запроса — 130 с, прочие — прежние
+    assert_eq!(
+        h["hooks"]["UserPromptSubmit"][0]["hooks"][0]["timeout"],
+        130
+    );
+    assert_eq!(h["hooks"]["SessionStart"][0]["hooks"][0]["timeout"], 2);
     assert_eq!(h["hooks"]["PreToolUse"][0]["matcher"], "Bash|apply_patch");
     assert!(h["hooks"].get("PostToolUseFailure").is_none(), "{h}");
     assert!(
@@ -2639,6 +2647,19 @@ fn init_kimi_agents_md_mcp_and_user_hooks() {
         })
         .count();
     assert_eq!(ours, 10, "{text}");
+    // M8.4 §3: срок хука запроса — 130 с, прочие наши — прежние 1–2 с
+    for h in hooks.iter().filter(|h| {
+        h["command"]
+            .as_str()
+            .is_some_and(|c| c.starts_with("zam hook "))
+    }) {
+        let t = h["timeout"].as_integer().unwrap();
+        if h["event"].as_str() == Some("UserPromptSubmit") {
+            assert_eq!(t, 130, "{text}");
+        } else {
+            assert!((1..=2).contains(&t), "{text}");
+        }
+    }
     for h in hooks {
         for k in h.as_table().unwrap().keys() {
             assert!(

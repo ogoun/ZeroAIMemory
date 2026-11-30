@@ -134,6 +134,13 @@ pub const CEILING_ENV: &str = "ZAM_CEILING_DIRECTORIES";
 /// `config.toml` с хуками (`zam init --agent kimi`) и журналы сессий (снимок сессии хуков).
 pub const KIMI_HOME_ENV: &str = "KIMI_CODE_HOME";
 
+/// Каталоги настроек агентов, где хук `zam hook prompt` находит срок своего `UserPromptSubmit`
+/// (M8.4 §3): проект Claude Code (`CLAUDE_PROJECT_DIR` — его ставит Claude Code хукам), каталог
+/// пользователя Claude Code (`CLAUDE_CONFIG_DIR`, иначе `~/.claude`) и Codex (`CODEX_HOME`, иначе
+/// `~/.codex`); Kimi Code — [`KIMI_HOME_ENV`]. Тесты убирают их из окружения дочернего `zam`, как
+/// [`AGENT_ENV_VARS`]: иначе настройки агента разработчика утекают в проверку.
+pub const AGENT_DIR_ENV_VARS: [&str; 3] = ["CLAUDE_PROJECT_DIR", "CLAUDE_CONFIG_DIR", "CODEX_HOME"];
+
 /// Клиентские переменные `zam` (не агента): явная сессия хуков, признак агента, имя машины,
 /// сессия `zam mcp`, пределы ожидания `zam export`/`zam import`, потолки поиска. Сервер не читает их как ключи
 /// конфигурации (иначе такая переменная в окружении пользователя — неизвестный ключ, и сервер

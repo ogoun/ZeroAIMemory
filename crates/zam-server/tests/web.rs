@@ -119,13 +119,33 @@ async fn missing_file_paths_are_not_found() {
     let app = app("web-files", "/memory").await;
     for uri in [
         "/memory/assets/nope.js",
-        "/memory/favicon.ico",
+        "/memory/nope.ico",
         "/memory/a.b/c.css",
     ] {
         let (st, h, _) = get(&app, uri).await;
         assert_eq!(st, StatusCode::NOT_FOUND, "{uri}");
         assert_eq!(ctype(&h), "application/problem+json", "{uri}");
     }
+}
+
+/// Иконки WebUI (`web/public`, M8.4) — в корне `dist`: отдаются под `base_path` своим типом
+/// (если WebUI собран; без `web/dist` ассетов нет — проверка пропускается).
+#[tokio::test]
+async fn favicon_and_manifest_are_served() {
+    let app = app("web-icons", "/memory").await;
+    let (st, h, _) = get(&app, "/memory/favicon.ico").await;
+    if st == StatusCode::NOT_FOUND {
+        return;
+    }
+    assert_eq!(st, StatusCode::OK);
+    assert!(ctype(&h).starts_with("image/"), "{}", ctype(&h));
+    let (st, h, _) = get(&app, "/memory/site.webmanifest").await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        ctype(&h).contains("manifest") || ctype(&h).contains("json"),
+        "{}",
+        ctype(&h)
+    );
 }
 
 /// `Access-Control-Allow-Origin: *` — только у публичной статики (`/assets/`, `/pdfjs/`), которую

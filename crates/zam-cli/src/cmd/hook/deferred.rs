@@ -12,9 +12,11 @@
 //! - **Без повторов**: запись с тем же текстом той же команды не добавляется; строка, уже
 //!   выданная в этой выдаче более ранней записью, не повторяется.
 //! - **Бюджет**: канал `prompt` ([`super::output::channel_max`]); подсказкам самого запроса
-//!   оставлено [`PROMPT_ROOM`] байт, если запрос будет (дайджест старта сервер укладывает в
-//!   канал без этого места, [`kept`]). Не влезшее ждёт следующего `prompt`; первая запись больше
-//!   всего бюджета (старый сервер) — обрезается по целым строкам.
+//!   оставлено [`PROMPT_ROOM`] байт, если запрос будет, справке препроцессинга (M8.4, `deep`)
+//!   — [`DEEP_ROOM`] ([`room`]); дайджест старта сервер укладывает в канал без этого места
+//!   ([`kept`]). Остаток канала после выданного — место ответа запроса (`output_limit` запроса,
+//!   его соблюдает и справка). Не влезшее ждёт следующего `prompt`; первая запись больше всего
+//!   бюджета (старый сервер, препроцессинг включили после старта) — обрезается по целым строкам.
 //! - **Срок**: записи старше [`DEFER_TTL`] (сутки) отбрасываются; файл без изменений дольше
 //!   суток убирает уборка кэша.
 //! - **Учёт выданного** (M4.5 §9.5) — по фактической выдаче: локальный вывод (`pre_tool`,
@@ -41,6 +43,15 @@ pub const PREFIX: &str = "defer-";
 pub const DEFER_TTL: Duration = Duration::from_secs(24 * 3600);
 /// Место подсказок самого запроса в выводе `prompt`, байт (0–3 подсказки по 1–2 строки).
 pub const PROMPT_ROOM: usize = 1500;
+/// Место справки препроцессинга в выводе `prompt` (M8.4), байт **[решение исполнителя M8.4]**:
+/// канал Kimi — 7500 байт, справка по умолчанию — 1200 токенов (по-русски 7–9 КБ: целиком не
+/// войдёт ни при каком делении). 4500 байт — около 2500 символов кириллицы, 600–700 токенов:
+/// первая строка, связка (до 400 символов), 3–4 выдержки по 1–2 предложения и строка ссылок —
+/// ядро справки к этому запросу, остальное агент читает по id. Дайджесту старта остаётся
+/// 3000 байт: сервер укладывает его в них сам (Rules — первыми, хвост — строками L0), если
+/// старт сессии уже знал о препроцессинге ([`kept`]). В `kimi -p` (одна задача — один запрос)
+/// дайджест и справка приходят одним выводом — справка о самой задаче важнее хвоста дайджеста.
+pub const DEEP_ROOM: usize = 4500;
 /// Записей в очереди: больше — отбрасываются старейшие подсказки (дайджест старта остаётся).
 pub const DEFER_MAX: usize = 32;
 /// Ожидание замка очереди при записи (бюджет `pre-tool` — 50 мс).
@@ -71,12 +82,23 @@ fn take_held() -> Vec<TokenLine> {
     std::mem::take(&mut *HELD.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
-/// Место, оставленное в канале подсказкам первого `prompt` (дайджест старта Kimi Code).
-pub fn kept(agent: Agent) -> usize {
+/// Место, оставленное в канале ответу первого `prompt` (дайджест старта Kimi Code): справке
+/// препроцессинга (`deep`, M8.4) — [`DEEP_ROOM`], подсказкам — [`PROMPT_ROOM`].
+pub fn kept(agent: Agent, deep: bool) -> usize {
     if agent.defers(Kind::SessionStart) {
-        PROMPT_ROOM
+        room(true, deep)
     } else {
         0
+    }
+}
+
+/// Место ответа самого запроса в выводе `prompt`: справка препроцессинга (`deep`, M8.4) —
+/// [`DEEP_ROOM`], подсказки — [`PROMPT_ROOM`], запроса не будет — 0.
+pub fn room(prompt: bool, deep: bool) -> usize {
+    match (prompt, deep) {
+        (false, _) => 0,
+        (true, true) => DEEP_ROOM,
+        (true, false) => PROMPT_ROOM,
     }
 }
 
@@ -169,14 +191,10 @@ pub fn push(env: &Env, session: Option<&str>, out: &Output) {
     });
 }
 
-/// Бюджет отложенного вывода в `prompt`: канал агента без [`PROMPT_ROOM`], если запрос будет.
-pub fn budget(agent: Agent, prompt: bool) -> usize {
-    let max = output::channel_max(agent);
-    if prompt {
-        max.saturating_sub(PROMPT_ROOM)
-    } else {
-        max
-    }
+/// Бюджет отложенного вывода в `prompt`: канал агента без места ответа запроса `room`
+/// ([`room`]).
+pub fn budget(agent: Agent, room: usize) -> usize {
+    output::channel_max(agent).saturating_sub(room)
 }
 
 /// Выдача очереди сессии для `prompt` в `budget` единиц агента (см. модуль): текст выданных
@@ -403,10 +421,17 @@ mod tests {
         assert_eq!(o, Output::context("UserPromptSubmit", "отложенное"));
         assert_eq!(join("E", " ", Output::Empty), Output::Empty);
         assert_eq!(
-            budget(Agent::Kimi, true),
+            budget(Agent::Kimi, room(true, false)),
             output::KIMI_MAX_BYTES - PROMPT_ROOM
         );
-        assert_eq!(kept(Agent::Claude), 0);
-        assert_eq!(kept(Agent::Kimi), PROMPT_ROOM);
+        assert_eq!(
+            budget(Agent::Kimi, room(false, true)),
+            output::KIMI_MAX_BYTES
+        );
+        // M8.4: справке препроцессинга — 4500 байт, отложенному — 3000
+        assert_eq!(budget(Agent::Kimi, room(true, true)), 3000);
+        assert_eq!(kept(Agent::Claude, true), 0);
+        assert_eq!(kept(Agent::Kimi, false), PROMPT_ROOM);
+        assert_eq!(kept(Agent::Kimi, true), DEEP_ROOM);
     }
 }

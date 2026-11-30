@@ -3,7 +3,8 @@
 //! идей `ideas.proactive`, с M6.5 (§7) режим идей `ideas.mode`, с M7.3 (§6.1 п. 2) настройки
 //! исполнителя внутренних работ `works.*` ([`crate::works::settings`]), после аудита 0.0.21-m8 —
 //! пороги Rules `rules.warn_count` и `rules.warn_tokens` (предупреждение `rules_heavy`; число
-//! правил дайджеста — не меньше порога числа, [`UserFlags::rules_max`]).
+//! правил дайджеста — не меньше порога числа, [`UserFlags::rules_max`]), с M8.4 (§2, §11) —
+//! локальный препроцессинг запроса `preprocess.*` ([`crate::preprocess::settings`]).
 //!
 //! - Хранение — `system.db`, таблица `user_settings` (миграция 0007): настройка — часть учётной
 //!   записи, как пароль и токены, а не память; читается без открытия базы пользователя
@@ -36,6 +37,15 @@
 //!   `user.settings.update {key, from, to}` на каждое изменение (у `works.model` — без
 //!   `body_extra`). `PATCH`, сменивший действующий режим вида, зовёт снятие его открытых работ
 //!   ([`crate::works::queue::on_mode_change`]).
+//! - `PATCH {preprocess?: {enabled?, model?, budget_ms?, max_steps?, out_tokens?,
+//!   min_prompt_chars?}}` (M8.4 §11): неизвестное поле и значение не того типа — 400, число вне
+//!   диапазона — 422; `model` — объект подключения с теми же проверками, что `works.model` (поле
+//!   ошибки — `preprocess.model.…`; изменённый адрес той же записи — 409 без паузы исполнителя,
+//!   вне LAN — `warnings: ["preprocess_model_external: <хост>"]` и аудит
+//!   `preprocess.model.external`), `null` — снять (подключение внутренних работ); `enabled: true`
+//!   без подключения (своего и `works.model`) или при `[works] model_access = "off"` — 422.
+//!   Значение, равное умолчанию, не хранится. Ответ — поле `preprocess` (значения, подключение
+//!   для показа, `effective {on, reason, conn}`).
 //! - Выбор, совпавший с действующим умолчанием, не сохраняется: такой пользователь пойдёт за
 //!   новым `[ideas] default_mode`, если администратор его сменит (как `hooks` — за `true`).
 //!   Переключение `ideas.mode` обратно на умолчание сервера удаляет сохранённую строку
@@ -83,6 +93,7 @@ use zam_store::works::WorkKind;
 use super::index::{RULES_HEAVY_COUNT, RULES_HEAVY_L1_TOKENS};
 use super::recall::{RULE_L1_TOKENS, RULES_MAX};
 use super::{parse_body, parse_id};
+use crate::preprocess::settings::{self as pre, UserPreprocess};
 
 /// Типы подсказок хуков (порядок — порядок в ответе; M4.5 §9.6 добавил четыре после
 /// `checkpoint`, M5.6 §10 — `code_map`: строка карты в дайджесте, раздел `### Код` пакета под
@@ -159,6 +170,9 @@ pub struct UserFlags {
     pub rules_warn_count: usize,
     /// Порог суммы L1 правил `rules.warn_tokens` (нет строки — [`RULES_HEAVY_L1_TOKENS`]).
     pub rules_warn_tokens: usize,
+    /// Выключатель препроцессинга `preprocess.enabled` (M8.4; нет строки — `false`): `/recall`
+    /// читает полные настройки ([`crate::preprocess::settings::load`]) только при `true`.
+    pub preprocess: bool,
 }
 
 impl UserFlags {
@@ -171,6 +185,7 @@ impl UserFlags {
             ideas_mode: default_mode,
             rules_warn_count: RULES_HEAVY_COUNT,
             rules_warn_tokens: RULES_HEAVY_L1_TOKENS,
+            preprocess: false,
         }
     }
 
@@ -219,6 +234,8 @@ pub async fn user_flags(
         };
         if key == IDEAS_PROACTIVE {
             f.ideas_proactive = b;
+        } else if key == pre::PRE_ENABLED {
+            f.preprocess = b;
         } else if let Some(i) = key
             .strip_prefix(HOOKS_PREFIX)
             .and_then(|kind| HOOK_KINDS.iter().position(|k| *k == kind))
@@ -375,6 +392,7 @@ struct SettingsPatch {
     ideas: Option<Map<String, Value>>,
     rules: Option<Map<String, Value>>,
     works: Option<Map<String, Value>>,
+    preprocess: Option<Map<String, Value>>,
 }
 
 /// Правки из тела `PATCH`: `(ключ, значение)`. У `works.model` — вход как в теле (запись Vault по
@@ -385,16 +403,25 @@ fn parse_patch(body: &Bytes) -> Result<Vec<(String, Value)>, ApiError> {
     let ideas = req.ideas.unwrap_or_default();
     let works = req.works.unwrap_or_default();
     let rules = req.rules.unwrap_or_default();
-    if hooks.is_empty() && ideas.is_empty() && works.is_empty() && rules.is_empty() {
+    let preprocess = req.preprocess.unwrap_or_default();
+    if hooks.is_empty()
+        && ideas.is_empty()
+        && works.is_empty()
+        && rules.is_empty()
+        && preprocess.is_empty()
+    {
         return Err(ApiError::BadRequest(format!(
             "нужно поле hooks: {{{}: bool}}, ideas: {{proactive: bool, mode: review|propose}}, \
-             rules: {{warn_count, warn_tokens}} или works: {{mode, kinds, model, limits, check}}",
+             rules: {{warn_count, warn_tokens}}, works: {{mode, kinds, model, limits, check}} \
+             или preprocess: {{enabled, model, budget_ms, max_steps, out_tokens, \
+             min_prompt_chars}}",
             HOOK_KINDS.join("|")
         )));
     }
     let mut out = Vec::with_capacity(hooks.len() + ideas.len() + works.len() + rules.len());
     parse_works(works, &mut out)?;
     parse_rules(rules, &mut out)?;
+    parse_preprocess(preprocess, &mut out)?;
     for (k, v) in ideas {
         match k.as_str() {
             "proactive" => {
@@ -471,6 +498,62 @@ fn parse_rules(rules: Map<String, Value>, out: &mut Vec<(String, Value)>) -> Res
             )));
         }
         out.push((key.to_string(), json!(n)));
+    }
+    Ok(())
+}
+
+/// Правки препроцессинга `preprocess.*` (M8.4 §11) — в `out` ключами `user_settings`:
+/// неизвестное поле, `enabled` не `bool`, `model` не объект и не `null`, число не целое (в том
+/// числе `null`) — 400, число вне диапазона — 422. Значение `preprocess.model` — вход без
+/// проверки (её делает [`resolve_model`]).
+fn parse_preprocess(
+    pre_edits: Map<String, Value>,
+    out: &mut Vec<(String, Value)>,
+) -> Result<(), ApiError> {
+    for (k, v) in pre_edits {
+        match k.as_str() {
+            "enabled" => {
+                let Value::Bool(b) = v else {
+                    return Err(ApiError::BadRequest(
+                        "preprocess.enabled: true или false".into(),
+                    ));
+                };
+                out.push((pre::PRE_ENABLED.to_string(), Value::Bool(b)));
+            }
+            "model" => match v {
+                Value::Null | Value::Object(_) => out.push((pre::PRE_MODEL.to_string(), v)),
+                _ => {
+                    return Err(ApiError::BadRequest(
+                        "preprocess.model: объект подключения {protocol, vault, model, …} или \
+                         null (подключение внутренних работ)"
+                            .into(),
+                    ));
+                }
+            },
+            _ => {
+                let Some((key, field, range, _)) =
+                    pre::NUMBERS.iter().find(|(_, f, ..)| *f == k.as_str())
+                else {
+                    return Err(ApiError::BadRequest(format!(
+                        "preprocess: неизвестное поле «{k}» — enabled, model, budget_ms, \
+                         max_steps, out_tokens или min_prompt_chars"
+                    )));
+                };
+                let Some(n) = v.as_u64() else {
+                    return Err(ApiError::BadRequest(format!(
+                        "preprocess.{field}: целое число"
+                    )));
+                };
+                if !range.contains(&n) {
+                    return Err(ApiError::Unprocessable(format!(
+                        "preprocess.{field}: от {} до {}",
+                        range.start(),
+                        range.end()
+                    )));
+                }
+                out.push(((*key).to_string(), json!(n)));
+            }
+        }
     }
     Ok(())
 }
@@ -650,28 +733,32 @@ fn max_tokens_default() -> u32 {
 /// нормализованная база). «Был → стал» — полные адреса; устаревшее «стал» паузы обновляется.
 /// Нет подтверждения или оно устарело — 409 `{code: vault_changed, was, now}`, ничего не
 /// записано, пауза `vault_changed` ставится (если её не было) и остаётся.
+///
+/// С M8.4 — и подключение препроцессинга `preprocess.model` ([`ConnSlot`]): те же проверки,
+/// поле ошибок — `preprocess.model.…`, изменённый адрес — 409 без паузы исполнителя.
 async fn resolve_model(
     st: &AppState,
     user: Id,
     raw: Value,
-    current: &UserWorks,
+    slot: ConnSlot<'_>,
     who: (&str, &str),
 ) -> Result<(Value, Option<String>), ApiError> {
-    let input: ModelInput = serde_json::from_value(raw)
-        .map_err(|e| ApiError::BadRequest(format!("works.model: {e}")))?;
+    let field = slot.field;
+    let input: ModelInput =
+        serde_json::from_value(raw).map_err(|e| ApiError::BadRequest(format!("{field}: {e}")))?;
     let proto = crate::works::model::check_protocol(input.protocol.trim())
-        .map_err(|e| ApiError::Unprocessable(format!("works.model.protocol: {e}")))?;
+        .map_err(|e| ApiError::Unprocessable(format!("{field}.protocol: {e}")))?;
     crate::works::model::check_token_field(proto, input.token_field)
-        .map_err(|e| ApiError::Unprocessable(format!("works.model.token_field: {e}")))?;
+        .map_err(|e| ApiError::Unprocessable(format!("{field}.token_field: {e}")))?;
     let model = input.model.trim().to_string();
     if model.is_empty() || model.chars().count() > MODEL_NAME_MAX {
         return Err(ApiError::Unprocessable(format!(
-            "works.model.model: имя модели у поставщика, 1..={MODEL_NAME_MAX} символов"
+            "{field}.model: имя модели у поставщика, 1..={MODEL_NAME_MAX} символов"
         )));
     }
     if !MAX_TOKENS_RANGE.contains(&input.max_tokens) {
         return Err(ApiError::Unprocessable(format!(
-            "works.model.max_tokens: от {} до {}",
+            "{field}.max_tokens: от {} до {}",
             MAX_TOKENS_RANGE.start(),
             MAX_TOKENS_RANGE.end()
         )));
@@ -680,15 +767,15 @@ async fn resolve_model(
         None | Some(Value::Null) => Map::new(),
         Some(Value::Object(m)) => m,
         Some(_) => {
-            return Err(ApiError::Unprocessable(
-                "works.model.body_extra: JSON-объект, сливается в тело запроса".into(),
-            ));
+            return Err(ApiError::Unprocessable(format!(
+                "{field}.body_extra: JSON-объект, сливается в тело запроса"
+            )));
         }
     };
     // размер (до 4 КиБ) и ключи сервера протокола — одна проверка клиента модели
     proto
         .check_body_extra(&body_extra)
-        .map_err(|e| ApiError::Unprocessable(format!("works.model.body_extra: {e}")))?;
+        .map_err(|e| ApiError::Unprocessable(format!("{field}.body_extra: {e}")))?;
     let wanted = input.vault.trim();
     let by_id = wanted.strip_prefix("v:").and_then(|s| s.parse::<Id>().ok());
     let db = st.users.get(user).await?;
@@ -698,14 +785,14 @@ async fn resolve_model(
         .find(|m| by_id.map_or(m.title == wanted, |id| m.id == id))
     else {
         return Err(ApiError::Unprocessable(format!(
-            "works.model.vault: в личном Vault нет записи «{wanted}» — имя записи или v:<id>"
+            "{field}.vault: в личном Vault нет записи «{wanted}» — имя записи или v:<id>"
         )));
     };
-    let (base, external) = check_model_address(st, item).await?;
+    let (base, external) = check_model_address(st, item, field).await?;
     confirm_address(
         st,
         user,
-        current,
+        slot,
         item.id,
         &base,
         input.confirm_url.as_deref(),
@@ -727,24 +814,54 @@ async fn resolve_model(
     Ok((json!(conn), external))
 }
 
+/// Сохраняемое подключение (M8.4): поле настроек для текстов ошибок, текущее подключение этого
+/// поля и пауза исполнителя (только у `works.model`: её ставит неподтверждённый адрес).
+#[derive(Clone, Copy)]
+struct ConnSlot<'a> {
+    field: &'static str,
+    current: Option<&'a ModelConn>,
+    pause: Option<&'a works_settings::Pause>,
+    sets_pause: bool,
+}
+
+impl<'a> ConnSlot<'a> {
+    fn works(w: &'a UserWorks) -> ConnSlot<'a> {
+        ConnSlot {
+            field: "works.model",
+            current: w.model.as_ref(),
+            pause: w.pause.as_ref(),
+            sets_pause: true,
+        }
+    }
+
+    fn preprocess(u: &'a UserPreprocess) -> ConnSlot<'a> {
+        ConnSlot {
+            field: "preprocess.model",
+            current: u.model.as_ref(),
+            pause: None,
+            sets_pause: false,
+        }
+    }
+}
+
 /// Подтверждение изменённого адреса (см. [`resolve_model`]): нужно, если сохраняется та же
 /// запись Vault, что у подключения, а её адрес `base` не совпал с закреплённым или исполнитель
 /// на паузе `vault_changed`. Новая запись Vault — новое подключение: подтверждение не нужно.
+/// Пауза `vault_changed` ставится только у `works.model` (`slot.sets_pause`).
 async fn confirm_address(
     st: &AppState,
     user: Id,
-    current: &UserWorks,
+    slot: ConnSlot<'_>,
     vault: Id,
     base: &BaseUrl,
     confirm: Option<&str>,
     who: (&str, &str),
 ) -> Result<(), ApiError> {
-    let Some(old) = current.model.as_ref().filter(|m| m.vault == vault) else {
+    let Some(old) = slot.current.filter(|m| m.vault == vault) else {
         return Ok(());
     };
-    let paused = current
+    let paused = slot
         .pause
-        .as_ref()
         .filter(|p| p.class == CallClass::VaultChanged.as_str());
     if paused.is_none() && old.pinned.as_ref() == Some(base) {
         return Ok(());
@@ -762,7 +879,7 @@ async fn confirm_address(
         .as_ref()
         .map_or_else(|| "не закреплён".to_string(), egress::address_label);
     // паузы не было или в ней устаревшее «стал» — пауза с актуальным (ревью r2 Minor 1)
-    if paused.and_then(|p| p.to.as_deref()) != Some(now.as_str()) {
+    if slot.sets_pause && paused.and_then(|p| p.to.as_deref()) != Some(now.as_str()) {
         crate::works::pause::set_paused(
             st,
             user,
@@ -792,17 +909,17 @@ async fn confirm_address(
 async fn check_model_address(
     st: &AppState,
     item: &zam_store::VaultMeta,
+    field: &str,
 ) -> Result<(BaseUrl, Option<String>), ApiError> {
     let addr = egress::vault_address(&item.data).ok_or_else(|| {
         ApiError::Unprocessable(format!(
-            "works.model.vault: у записи «{}» нет адреса — data.url (с /v1, как у поставщика) \
+            "{field}.vault: у записи «{}» нет адреса — data.url (с /v1, как у поставщика) \
              или data.address",
             item.title
         ))
     })?;
-    let base = egress::parse_base_url(addr).map_err(|e| {
-        ApiError::Unprocessable(format!("works.model.vault: data.url записи — {e}"))
-    })?;
+    let base = egress::parse_base_url(addr)
+        .map_err(|e| ApiError::Unprocessable(format!("{field}.vault: data.url записи — {e}")))?;
     let mut policy = egress::Policy::of(&st.works());
     if policy.access == ModelAccess::Off {
         policy.access = ModelAccess::Any;
@@ -813,11 +930,11 @@ async fn check_model_address(
         .map_err(|e| ApiError::aborted("проверка адреса подключения", &e))?
         .map_err(|e| match e {
             egress::RouteError::Unresolved => ApiError::Unprocessable(format!(
-                "works.model.vault: имя {} не разрешается — проверьте data.url записи",
+                "{field}.vault: имя {} не разрешается — проверьте data.url записи",
                 base.host
             )),
             egress::RouteError::Blocked(r) => {
-                ApiError::Unprocessable(format!("works.model.vault: {}", r.message()))
+                ApiError::Unprocessable(format!("{field}.vault: {}", r.message()))
             }
         })?;
     let external = route.external.then(|| egress::host_label(&base));
@@ -879,10 +996,44 @@ fn check_model_mode(
     Ok(())
 }
 
-/// Значение для аудита: у `works.model` — без `body_extra` (§6.1 п. 2: там особенности
-/// поставщика, им не место в журнале аудита).
+/// Правка препроцессинга (M8.4 §11): после правки `preprocess.enabled = true` — нужны подключение
+/// (своё `preprocess.model` или `works.model`) и `[works] model_access` не `off`, иначе 422.
+/// Проверяется только у `PATCH` с ключами `preprocess.*`: правка `works.*` препроцессинг не
+/// блокирует (без подключения он просто не действует — `effective.reason`).
+fn check_preprocess(
+    edits: &[(String, Value)],
+    pre_cur: &UserPreprocess,
+    works_cur: &UserWorks,
+    s: &WorksSection,
+) -> Result<(), ApiError> {
+    if !edits.iter().any(|(k, _)| k.starts_with(pre::PRE_PREFIX)) {
+        return Ok(());
+    }
+    let after = pre_cur.with_edits(edits);
+    if !after.enabled {
+        return Ok(());
+    }
+    if s.model_access == ModelAccess::Off {
+        return Err(ApiError::Unprocessable(
+            "preprocess.enabled: обращения к модели выключены на сервере ([works] model_access = \
+             \"off\")"
+                .into(),
+        ));
+    }
+    if after.model.is_none() && works_cur.with_edits(edits).model.is_none() {
+        return Err(ApiError::Unprocessable(
+            "preprocess.enabled: нужно подключение модели — preprocess.model или подключение \
+             внутренних работ works.model (запись личного Vault и модель)"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Значение для аудита: у `works.model` и `preprocess.model` — без `body_extra` (§6.1 п. 2: там
+/// особенности поставщика, им не место в журнале аудита).
 fn audit_value(key: &str, mut v: Value) -> Value {
-    if key == WORKS_MODEL
+    if (key == WORKS_MODEL || key == pre::PRE_MODEL)
         && let Some(o) = v.as_object_mut()
     {
         o.remove("body_extra");
@@ -894,9 +1045,10 @@ async fn settings_json(st: &AppState, user: Id) -> Result<Value, ApiError> {
     let mut v = user_flags(&st.system, user, st.cfg.ideas.default_mode)
         .await?
         .to_json();
-    v["works"] = works_settings::load(&st.system, user)
-        .await?
-        .to_json(&st.works());
+    let (pre_u, works) = pre::load(&st.system, user).await?;
+    let cfg = st.works();
+    v["works"] = works.to_json(&cfg);
+    v["preprocess"] = pre_u.to_json(&works, &cfg);
     Ok(v)
 }
 
@@ -916,24 +1068,33 @@ async fn apply(
 ) -> Result<Json<Value>, ApiError> {
     let mut edits = parse_patch(body)?;
     let current = user_flags(&st.system, user, st.cfg.ideas.default_mode).await?;
-    let works_cur = works_settings::load(&st.system, user).await?;
+    let (pre_cur, works_cur) = pre::load(&st.system, user).await?;
     let works_cfg = &st.works();
     // сохранение подключения снимает паузу любого класса (§6.2 п. 5); вне LAN — предупреждение
-    let (mut saved_model, mut external) = (false, None);
+    let (mut saved_model, mut external, mut pre_external) = (false, None, None);
     for (k, v) in edits.iter_mut() {
         if k == WORKS_MODEL && !v.is_null() {
-            let (conn, ext) =
-                resolve_model(st, user, std::mem::take(v), &works_cur, (actor, ip)).await?;
+            let slot = ConnSlot::works(&works_cur);
+            let (conn, ext) = resolve_model(st, user, std::mem::take(v), slot, (actor, ip)).await?;
             *v = conn;
             saved_model = true;
             external = ext;
+        } else if k == pre::PRE_MODEL && !v.is_null() {
+            // своё подключение препроцессинга (M8.4): паузы исполнителя не трогает
+            let slot = ConnSlot::preprocess(&pre_cur);
+            let (conn, ext) = resolve_model(st, user, std::mem::take(v), slot, (actor, ip)).await?;
+            *v = conn;
+            pre_external = ext;
         }
     }
     check_limits(&edits, works_cfg)?;
     check_model_mode(&edits, &works_cur, works_cfg)?;
+    check_preprocess(&edits, &pre_cur, &works_cur, works_cfg)?;
     let value_of = |key: &str| {
         if key.starts_with("works.") {
             works_cur.value(key, works_cfg)
+        } else if key.starts_with(pre::PRE_PREFIX) {
+            pre_cur.value(key)
         } else {
             current.value(key)
         }
@@ -957,7 +1118,8 @@ async fn apply(
                     || (k == WORKS_MODE && *v == works_default)
                     || (k == WORKS_CHECK && v.as_str() == Some("on"))
                     || (k == RULES_WARN_COUNT && *v == json!(RULES_HEAVY_COUNT))
-                    || (k == RULES_WARN_TOKENS && *v == json!(RULES_HEAVY_L1_TOKENS));
+                    || (k == RULES_WARN_TOKENS && *v == json!(RULES_HEAVY_L1_TOKENS))
+                    || UserPreprocess::is_default(k, v);
                 let v = if is_default { Value::Null } else { v.clone() };
                 (k.clone(), v)
             })
@@ -986,14 +1148,19 @@ async fn apply(
                 )
                 .await?;
             // подключение вне LAN (§6.2 п. 6): данные памяти уйдут за пределы локальной сети
-            if key == WORKS_MODEL
-                && let Some(host) = &external
-            {
+            let ext_audit = match key.as_str() {
+                WORKS_MODEL => external.as_ref().map(|h| ("works.model.external", h)),
+                pre::PRE_MODEL => pre_external
+                    .as_ref()
+                    .map(|h| ("preprocess.model.external", h)),
+                _ => None,
+            };
+            if let Some((action, host)) = ext_audit {
                 st.system
                     .audit(
                         actor,
                         Some(user),
-                        "works.model.external",
+                        action,
                         Some(&user.to_string()),
                         Some(ip),
                         json!({ "host": host }),
@@ -1024,8 +1191,15 @@ async fn apply(
         crate::works::pause::clear_pause(st, user, &works_cur, "save", actor, Some(ip)).await;
     }
     let mut out = settings_json(st, user).await?;
+    let mut warnings: Vec<String> = Vec::new();
     if let Some(host) = external {
-        out["warnings"] = json!([format!("works_model_external: {host}")]);
+        warnings.push(format!("works_model_external: {host}"));
+    }
+    if let Some(host) = pre_external {
+        warnings.push(format!("preprocess_model_external: {host}"));
+    }
+    if !warnings.is_empty() {
+        out["warnings"] = json!(warnings);
     }
     Ok(Json(out))
 }

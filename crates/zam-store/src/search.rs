@@ -1091,6 +1091,63 @@ pub struct FtsChannels {
     pub relaxed: bool,
 }
 
+/// Термин счёта документов (M8.4, вес ключей запроса препроцессинга по IDF, [`term_doc_freq`]):
+/// основа слова — префиксом (`"осн"*`), пара основ подряд — рядом (`NEAR("a"* "b"*, 1)`),
+/// идентификатор — фразой его слов (`"crates src lib rs"`). Слова — в нижнем регистре.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DfTerm {
+    Prefix(String),
+    Pair(String, String),
+    Phrase(Vec<String>),
+}
+
+/// Строка FTS5 в кавычках (кавычка внутри — удвоенная).
+fn fts_quoted(s: &str) -> String {
+    format!("\"{}\"", s.replace('"', "\"\""))
+}
+
+impl DfTerm {
+    /// Выражение `MATCH`; пустой термин — `None`.
+    fn expr(&self) -> Option<String> {
+        let ok = |s: &String| !s.trim().is_empty();
+        match self {
+            DfTerm::Prefix(s) if ok(s) => Some(format!("{}*", fts_quoted(s))),
+            DfTerm::Pair(a, b) if ok(a) && ok(b) => {
+                Some(format!("NEAR({}* {}*, 1)", fts_quoted(a), fts_quoted(b)))
+            }
+            DfTerm::Phrase(ws) if ws.iter().any(ok) => {
+                let ws: Vec<&str> = ws
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|w| !w.is_empty())
+                    .collect();
+                Some(fts_quoted(&ws.join(" ")))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Число листов базы и число листов с каждым термином `terms` (FTS5 `chunks_fts`, без области:
+/// частота слова в памяти пользователя). Термин, который FTS не разобрал, — 0.
+pub async fn term_doc_freq(db: &Db, terms: Vec<DfTerm>) -> Result<(u64, Vec<u64>), StoreError> {
+    db.read(move |c| {
+        let n: i64 = c.query_row("SELECT count(*) FROM chunks", [], |r| r.get(0))?;
+        let mut st =
+            c.prepare_cached("SELECT count(*) FROM chunks_fts WHERE chunks_fts MATCH ?1")?;
+        let out = terms
+            .iter()
+            .map(|t| {
+                t.expr()
+                    .and_then(|e| st.query_row([e], |r| r.get::<_, i64>(0)).ok())
+                    .map_or(0, |n| u64::try_from(n).unwrap_or(0))
+            })
+            .collect();
+        Ok((u64::try_from(n).unwrap_or(0), out))
+    })
+    .await
+}
+
 /// Кандидаты каналов `bm25` и `trigram` без слияния (гибридный поиск): та же область и
 /// те же правила запроса, что у [`search_fts`], но без лимита на узел, без `top_k` и без
 /// правила для L1 заметки — их применяет `zam-search`. Чанк, найденный обоими каналами,
@@ -2216,6 +2273,25 @@ pub async fn pending_count(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Термины счёта документов (M8.4): основа — префиксом, пара — рядом, идентификатор —
+    /// фразой; кавычка экранируется удвоением, пустой термин — без выражения.
+    #[test]
+    fn df_term_expr() {
+        assert_eq!(DfTerm::Prefix("осн".into()).expr().unwrap(), "\"осн\"*");
+        assert_eq!(
+            DfTerm::Pair("a".into(), "b\"c".into()).expr().unwrap(),
+            "NEAR(\"a\"* \"b\"\"c\"*, 1)"
+        );
+        assert_eq!(
+            DfTerm::Phrase(vec!["crates".into(), "".into(), "lib".into()])
+                .expr()
+                .unwrap(),
+            "\"crates lib\""
+        );
+        assert!(DfTerm::Prefix(" ".into()).expr().is_none());
+        assert!(DfTerm::Phrase(Vec::new()).expr().is_none());
+    }
 
     /// `pending_count` идёт по частичному индексу `nodes_pending`, а не обходом узлов области.
     #[test]

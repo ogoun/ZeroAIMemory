@@ -91,6 +91,7 @@ pub const FEATURES: &[&str] = &[
     "purge",
     "token_scope",
     "mcp_tool_hints",
+    "preprocess",
 ];
 
 /// Версии компонентов, которые узнаются один раз при старте (`AppState::components`).

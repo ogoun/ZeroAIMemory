@@ -28,15 +28,18 @@
   // M7.6 (§9.9, решения 172–173): «Токены модели» — свой предел (окно «Предел токенов», не больше
   // потолка сервера); адрес подключения, запрещённый администратором (`works.model.blocked`), —
   // плашка «Администратор запретил отправку на этот адрес»: подключение на месте, данные не уходят.
+  // M8.4: окно подключения — общий компонент `ModelConnDialog` (им же правится своё подключение
+  // препроцессинга запроса на «Подключении агента»); строки препроцессинга в журнале отправок —
+  // начало запроса, шаги, найдено и выбрано, время и итог (`lib/preprocess.ts`).
   import { onMount } from 'svelte';
   import FormDialog from '../components/FormDialog.svelte';
+  import ModelConnDialog from '../components/ModelConnDialog.svelte';
   import Notice from '../components/Notice.svelte';
   import WorksAdmin from '../components/WorksAdmin.svelte';
   import WorkDetails from '../components/WorkDetails.svelte';
   import WorksLimitDialog from '../components/WorksLimitDialog.svelte';
   import { ApiError, errorText, isAdminSession, listVault, type Me, type User, type VaultItem } from '../lib/api';
   import { attention } from '../lib/attention.svelte';
-  import { isDirty } from '../lib/formDraft';
   import { spaceLabel } from '../lib/spaceNames';
   import { localTime } from '../lib/time';
   import { viewport } from '../lib/viewport.svelte';
@@ -50,7 +53,7 @@
     worksRunState,
     worksSettings,
     worksUsage,
-    type ModelConn,
+    type ModelConnBody,
     type Work,
     type WorkCall,
     type WorksList,
@@ -67,15 +70,12 @@
     MODE_TITLE,
     ORIGIN_TEXT,
     PAUSE_TITLE,
-    PROTOCOLS,
     PROTOCOL_TITLE,
     RUN_KINDS,
     STATE_TEXT,
     WORKS_MODES,
     WORK_KINDS,
-    addressView,
     blockedText,
-    bodyExtraText,
     callDurationText,
     callMsText,
     callTokensText,
@@ -83,28 +83,19 @@
     nightText,
     num,
     outcomeText,
-    parseBodyExtra,
-    isModelUrl,
     limitsText,
-    pathWarning,
     pauseHint,
     pinnedUrl,
     protocolOf,
-    reachText,
     reasonText,
-    recipesOf,
-    requestUrlOf,
     testFailText,
     usageText,
-    vaultAddress,
-    vaultChoiceLabel,
-    withRecipe,
     workResultText,
-    type Protocol,
     type WorkKind,
     type WorksMode,
   } from '../lib/worksText';
   import { badJsonHint, jsonFaultText, runOutcomeText } from '../lib/worksOutcome';
+  import { PREPROCESS_KIND, preprocessOutcomeText, preprocessSummaryText } from '../lib/preprocess';
 
   let {
     me,
@@ -313,72 +304,9 @@
     }
   }
 
-  // ---- подключение модели (окно формы, правило Б) ----
+  // ---- подключение модели (окно формы `ModelConnDialog`, правило Б) ----
 
-  let connOpen = $state(false);
-  let fProto = $state<Protocol>('openai');
-  let fVault = $state('');
-  let fModel = $state('');
-  let fAuth = $state<ModelConn['auth']>('key');
-  let fMax = $state(4000);
-  let fField = $state<ModelConn['token_field']>('auto');
-  let fExtra = $state('');
-  /** Адрес записи подключения, который человек сам поменял в окне записи Vault: при сохранении
-   * подключения он подтверждается (`confirm_url`) — иначе пауза «адрес изменён» на свою же правку. */
-  let fConfirm = $state('');
-  let dlgNotice = $state('');
-  let dlgError = $state('');
-  type Fields = Record<string, unknown>;
-  /** Поля при открытии окна (или после сохранения в окне) — с ними сравнивается набранное. */
-  let base = $state.raw<Fields>({});
-  const fieldsNow = (): Fields => ({ proto: fProto, vault: fVault, model: fModel, auth: fAuth, max: fMax, field: fField, extra: fExtra, confirm: fConfirm });
-  const connDirty = () => connOpen && isDirty(fieldsNow(), base);
-
-  /** Записи личного Vault с адресом API (`http(s)://…`) — выбор подключения (§6.9 п. 1; решение
-   * 166: описания хостов вроде «192.0.2.10 (SSH…)» не показываются). */
-  let choices = $derived(vault.filter((v) => isModelUrl(vaultAddress(v.data))));
-  let chosen = $derived(vault.find((v) => v.id === fVault) ?? null);
-  let chosenAddr = $derived(chosen ? vaultAddress(chosen.data) : '');
-  let view = $derived(addressView(chosenAddr));
-  /** Куда уйдёт запрос и замечание о пути адреса (решение 168). */
-  let reqUrl = $derived(isModelUrl(chosenAddr) ? requestUrlOf(fProto, chosenAddr) : '');
-  let pathWarn = $derived(pathWarning(fProto, chosenAddr));
-  let extraCheck = $derived(parseBodyExtra(fExtra, fProto));
-  let extraError = $derived('error' in extraCheck ? extraCheck.error : '');
-
-  function openConn() {
-    const m = settings?.model;
-    const id = m?.vault.replace(/^v:/, '') ?? '';
-    fProto = protocolOf(m?.protocol);
-    fVault = id || choices[0]?.id || '';
-    fModel = m?.model ?? '';
-    fAuth = m?.auth ?? 'key';
-    fMax = m?.max_tokens ?? 4000;
-    fField = m?.token_field ?? 'auto';
-    fExtra = bodyExtraText(m?.body_extra);
-    fConfirm = '';
-    base = fieldsNow();
-    dlgNotice = '';
-    dlgError = '';
-    connOpen = true;
-  }
-
-  /** Проверка полей окна; ошибка — исключением (текст — в окне). */
-  function connBody(): NonNullable<WorksPatch['model']> {
-    if (!fVault) throw new Error('Выберите запись личного Vault с адресом модели.');
-    const model = fModel.trim();
-    if (!model || model.length > 200) throw new Error('Модель — имя у поставщика, от 1 до 200 символов.');
-    const max = Number(fMax);
-    if (!Number.isInteger(max) || max < 256 || max > 32000) throw new Error('Предел ответа — от 256 до 32 000 токенов.');
-    const extra = parseBodyExtra(fExtra, fProto);
-    if ('error' in extra) throw new Error(`body_extra: ${extra.error}`);
-    // запись — по id (`v:<id>`), а не по имени: переименованная запись не подменится другой с тем же
-    // именем (контракт задачи 2 после ревью r1–r2); у Anthropic предел — всегда max_tokens
-    const token_field = fProto === 'anthropic' ? 'auto' : fField;
-    // свой новый адрес записи подключения — подтверждён тем, кто его ввёл (решение 167)
-    const confirm = fConfirm && fConfirm === chosenAddr ? { confirm_url: fConfirm } : {};
-    return { protocol: fProto, vault: `v:${fVault}`, model, auth: fAuth, max_tokens: max, token_field, body_extra: extra.value, ...confirm };
-  }
+  let connDlg = $state<ModelConnDialog>();
 
   /** 409 `vault_changed` при сохранении: адрес записи изменили после закрепления. */
   function changedText(e: unknown): string | null {
@@ -386,67 +314,25 @@
     return `Адрес записи изменён после сохранения: был ${String(e.problem.was ?? '?')} → стал ${String(e.problem.now ?? '?')}. Подтвердите новый адрес на странице («Подтвердить адрес») или верните прежний в записи Vault.`;
   }
 
-  /** Сохранить подключение; `close` — закрыть окно после удачи. */
-  async function saveConn(close: boolean): Promise<boolean> {
-    dlgError = '';
-    dlgNotice = '';
+  /** Сохранить подключение из окна: итог — текстом; 409 «адрес изменён» — пауза на странице. */
+  async function saveModel(body: ModelConnBody): Promise<string | null> {
     const had = settings?.pause;
     try {
-      await save({ model: connBody() });
+      await save({ model: body });
     } catch (e) {
-      if (expired(e)) return false;
+      if (expired(e)) return null;
       const changed = changedText(e);
       if (changed) void loadSettings();
-      if (close) throw new Error(changed ?? errorText(e));
-      dlgError = changed ?? errorText(e);
-      return false;
+      throw new Error(changed ?? errorText(e));
     }
-    fConfirm = '';
-    base = fieldsNow();
-    const text = `Подключение сохранено${had ? ', пауза снята' : ''}.`;
-    if (close) {
-      connNotice = text;
-      connOpen = false;
-    } else dlgNotice = text;
-    return true;
-  }
-
-  function addRecipe(v: Record<string, unknown>) {
-    const t = withRecipe(fExtra, v);
-    if (t !== null) fExtra = t;
+    return `Подключение сохранено${had ? ', пауза снята' : ''}.`;
   }
 
   /** Итог проверки подключения — строкой; неудача — понятная причина и полный адрес запроса
    * (решение 169). */
   function testText(r: Awaited<ReturnType<typeof testModel>>): string {
     if (r.ok) return `Подключение работает: ответ за ${r.ms ?? '?'} мс.`;
-    return testFailText(r, settings?.model?.model ?? fModel.trim());
-  }
-
-  // ---- запись Vault из окна подключения (решение 167): поверх окна подключения ----
-
-  /** Окно записи Vault: создание (`item: null`) или правка; `url` — исправленный адрес. */
-  let vform = $state<{ item: VaultItem | null; url?: string } | null>(null);
-
-  /** «Исправить адрес» (решение 168): окно записи с исправленным адресом, значение не трогается. */
-  function fixAddress() {
-    const w = pathWarn;
-    if (chosen && w) vform = { item: chosen, url: w.fixed };
-  }
-
-  /** Запись сохранена: список — заново, запись выбрана; без ключа — «без ключа». */
-  async function vaultSaved(it: VaultItem, keyless: boolean) {
-    const was = vform?.item ? vaultAddress(vform.item.data) : null;
-    vform = null;
-    await loadVault();
-    fVault = it.id;
-    if (keyless) fAuth = 'none';
-    dlgError = '';
-    const now = vaultAddress(it.data);
-    const own = settings?.model?.vault === `v:${it.id}`;
-    // адрес записи сохранённого подключения поменял сам человек: подтвердится при сохранении
-    if (own && was !== null && was !== now) fConfirm = now;
-    dlgNotice = `Запись «${it.title}» сохранена и выбрана.${fConfirm ? ' Новый адрес подключения подтвердится при сохранении.' : ''}`;
+    return testFailText(r, settings?.model?.model ?? '');
   }
 
   /** «Проверить подключение»: на паузе `vault_changed` — 409 без обращения (сервер), страница
@@ -475,22 +361,6 @@
     busy = false;
     if (r.ok) connNotice = r.text;
     else connError = r.text;
-  }
-
-  let dlgTesting = $state(false);
-  /** «Проверить подключение» в окне: набранное сначала сохраняется (проверяется сохранённое). */
-  async function testInDialog() {
-    dlgTesting = true;
-    try {
-      // набранное не сохранено или подключения ещё нет — сначала сохранить (сервер проверяет сохранённое)
-      if ((!settings?.model || isDirty(fieldsNow(), base)) && !(await saveConn(false))) return;
-      dlgError = '';
-      const r = await runTest();
-      if (r.ok) dlgNotice = `${dlgNotice ? `${dlgNotice} ` : ''}${r.text}`;
-      else dlgError = r.text;
-    } finally {
-      dlgTesting = false;
-    }
   }
 
   // ---- «Подтвердить адрес» (окно-подтверждение, `confirm_url` = «стал») ----
@@ -636,6 +506,10 @@
     return list.works.filter((w) => w.origin === 'nightly' && w.night === n);
   });
   const kindTitle = (k: string) => (KIND_TITLE as Record<string, string>)[k] ?? k;
+  /** Итог строки журнала отправок: у препроцессинга запроса (M8.4) — его итоги (справка выдана, не
+   * уложилась в срок, ошибка модели с классом, ничего не нашлось). */
+  const callOutcome = (c: WorkCall) =>
+    c.kind === PREPROCESS_KIND ? preprocessOutcomeText(c.outcome, c.preprocess?.reason, c.http_status) : outcomeText(c.outcome, c.http_status);
 </script>
 
 <section class="panel works-page" aria-labelledby="works-h">
@@ -768,7 +642,7 @@
       </p>
     {/if}
     <div class="row actions">
-      <button type="button" class="primary" onclick={openConn}>{s.model ? 'Изменить подключение' : 'Подключить модель'}</button>
+      <button type="button" class="primary" onclick={() => connDlg?.show()}>{s.model ? 'Изменить подключение' : 'Подключить модель'}</button>
       {#if s.model}
         <button type="button" disabled={busy} onclick={testFromPage}>Проверить подключение</button>
         <button type="button" class="danger" disabled={busy} onclick={() => (disconnectOpen = true)}>Отключить модель</button>
@@ -923,7 +797,11 @@
 
 <section class="panel block" aria-labelledby="works-calls-h">
   <h2 id="works-calls-h">Журнал отправок</h2>
-  <p class="muted small">Обращения к модели — время, вид, модель, токены, итог; текста пакета и ответа в журнале нет. Хранится 180 суток.</p>
+  <p class="muted small">
+    Обращения к модели — время, вид, модель, токены, итог; текста пакета и ответа в журнале нет. У препроцессинга запроса —
+    начало запроса (80 символов), шаги поиска, найдено и выбрано источников, время; не уложилась в срок или ошибка модели —
+    агент получил обычные подсказки. Хранится 180 суток.
+  </p>
   <label class="row">
     За
     <select bind:value={days} onchange={loadCalls} aria-label="Период журнала">
@@ -940,9 +818,10 @@
     <ul class="cards" aria-label="Журнал отправок">
       {#each calls as c, i (i)}
         <li class="card" data-call={c.kind}>
-          <div class="card-head"><b>{KIND_SHORT[c.kind] ?? c.kind}</b> <span>{outcomeText(c.outcome, c.http_status)}</span></div>
+          <div class="card-head"><b>{KIND_SHORT[c.kind] ?? c.kind}</b> <span>{callOutcome(c)}</span></div>
+          {#if c.preprocess}<div class="small pre-sum" data-testid="call-preprocess">{preprocessSummaryText(c.preprocess)}</div>{/if}
           <div class="small">{localTime(c.ts)} · {c.model} · {c.host}{c.external ? ' · вне LAN' : ''}</div>
-          <div class="small">токены {callTokensText(c)} · {callDurationText(c.ms)}{c.items != null ? ` · записей ${c.items}` : ''}</div>
+          <div class="small">токены {callTokensText(c)} · {callDurationText(c.ms)}{c.items != null && !c.preprocess ? ` · записей ${c.items}` : ''}</div>
           {#if c.json_error}<div class="small json-error" data-testid="call-json-error">ответ не JSON: {jsonFaultText(c.json_error)}</div>{/if}
         </li>
       {/each}
@@ -955,14 +834,18 @@
           {#each calls as c, i (i)}
             <tr data-call={c.kind}>
               <td class="nowrap">{localTime(c.ts)}</td>
-              <td>{KIND_SHORT[c.kind] ?? c.kind}{c.items != null ? ` · ${c.items}` : ''}</td>
+              <td>
+                {KIND_SHORT[c.kind] ?? c.kind}{c.items != null && !c.preprocess ? ` · ${c.items}` : ''}
+                <!-- препроцессинг запроса (M8.4): сводка запуска — под видом -->
+                {#if c.preprocess}<div class="small muted pre-sum" data-testid="call-preprocess">{preprocessSummaryText(c.preprocess)}</div>{/if}
+              </td>
               <td>{c.model}</td>
               <td>{c.host}{#if c.external}<span class="tag ext-tag">вне LAN</span>{/if}</td>
               <td class="num">{callTokensText(c)}</td>
               <!-- длительности нет — ответа не было: «—» с подсказкой, а не «0» (финальное ревью M7.3, Minor 2) -->
               <td class="num" data-testid="call-ms" title={c.ms == null ? CALL_NO_MS_HINT : undefined}>{callMsText(c.ms)}</td>
               <td>
-                {outcomeText(c.outcome, c.http_status)}
+                {callOutcome(c)}
                 {#if c.json_error}<div class="small json-error" data-testid="call-json-error">ответ не JSON: {jsonFaultText(c.json_error)}</div>{/if}
               </td>
             </tr>
@@ -973,134 +856,19 @@
   {/if}
 </section>
 
-<FormDialog
-  open={connOpen}
-  title="Подключение модели"
-  description="Адрес API модели и ключ доступа — запись {target
-    ? `личного Vault пользователя ${targetName}`
-    : 'вашего личного Vault'}; ключ в окне не показывается."
-  submit="Сохранить"
-  wide
-  busy={dlgTesting}
-  error={dlgError}
-  notice={dlgNotice}
-  dirty={connDirty}
-  onsubmit={async () => {
-    await saveConn(true);
-  }}
-  onclose={() => (connOpen = false)}
->
-  <label>
-    Протокол
-    <select bind:value={fProto}>
-      {#each PROTOCOLS as p (p)}<option value={p}>{PROTOCOL_TITLE[p]}</option>{/each}
-    </select>
-  </label>
-  {#if choices.length}
-    <!-- что выбирать — строкой над выбором (решение 166); адрес выбранной записи, его класс и куда
-         уйдёт запрос — подписью (видно до сохранения; описание поля для чтения с экрана —
-         `aria-describedby`, в имя поля не входит): поля окна идут плотно -->
-    <label>
-      Запись Vault
-      <span class="field-note muted" id="works-vault-note" aria-hidden="true">
-        Запись вашего Vault, где хранятся адрес API модели и ключ доступа. Выберите сервер модели или создайте запись
-      </span>
-      <span class="field-note" aria-hidden="true" id="works-addr" data-testid="works-address">
-        адрес: <code class="path">{chosenAddr || 'нет адреса'}</code>{#if view}<span class="muted">{` — ${reachText(view.reach)}`}</span>{/if}
-        {#if view?.problem}<span class="error-text">{view.problem}</span>{/if}
-        {#if view?.reach === 'external' && !view.problem}<span class="warn note-ext">Данные памяти уйдут за пределы локальной сети: {view.host}</span>{/if}
-        {#if reqUrl}<span class="muted req-url" data-testid="works-request-url">запрос уйдёт на <code class="path">{reqUrl}</code></span>{/if}
-      </span>
-      <select bind:value={fVault} data-autofocus aria-describedby="works-vault-note works-addr">
-        {#each choices as v (v.id)}<option value={v.id}>{vaultChoiceLabel(v.title, vaultAddress(v.data))}</option>{/each}
-      </select>
-    </label>
-  {:else}
-    <p class="warn small" role="note">
-      {vaultLocked ? `${vaultLocked}. ` : ''}В вашем Vault пока нет записи с адресом API модели. Создайте её здесь: название, адрес
-      API и ключ доступа.
-    </p>
-  {/if}
-  <!-- действия с записью — группой под выбором: предупреждение о пути адреса и кнопки окна записи
-       Vault (поля окна идут плотно — группа считается полем) -->
-  <fieldset class="vault-actions" aria-label="Создать или изменить запись">
-    {#if choices.length && pathWarn}
-      <div class="warn small row path-warn" role="note" data-testid="works-path-warning">
-        <span>{pathWarn.text}</span>
-        <button type="button" class="small-btn" onclick={() => fixAddress()}>Исправить адрес</button>
-      </div>
-    {/if}
-    <div class="row">
-      <button type="button" class="small-btn" onclick={() => (vform = { item: null })} disabled={!!vaultLocked}>Новая запись…</button>
-      {#if chosen}
-        <button type="button" class="small-btn" onclick={() => (vform = { item: chosen })} disabled={!!vaultLocked}>Изменить запись</button>
-      {/if}
-    </div>
-  </fieldset>
-  <!-- «Имя модели», а не «Модель»: имена записей Vault в выборе выше часто содержат «модель» -->
-  <label>
-    Имя модели
-    <input bind:value={fModel} required maxlength="200" placeholder="как у поставщика, например qwen3-30b-a3b" />
-  </label>
-  <label>
-    Ключ
-    <select bind:value={fAuth}>
-      <option value="key">значение записи Vault</option>
-      <option value="none">без ключа (локальный сервер)</option>
-    </select>
-  </label>
-  <label>
-    Предел ответа, токенов
-    <input type="number" min="256" max="32000" step="1" bind:value={fMax} />
-  </label>
-  <!-- у Anthropic Messages предел — всегда max_tokens: поля нет (§9.2 п. 6) -->
-  {#if fProto === 'openai'}
-    <label>
-      Поле предела
-      <!-- пояснение — только описание поля (`aria-describedby`), не часть его имени (ревью r2, N2) -->
-      <span class="field-note muted" id="works-field-note" aria-hidden="true">авто — max_completion_tokens у api.openai.com, max_tokens у прочих</span>
-      <select bind:value={fField} aria-describedby="works-field-note">
-        <option value="auto">авто</option>
-        <option value="max_tokens">max_tokens</option>
-        <option value="max_completion_tokens">max_completion_tokens</option>
-      </select>
-    </label>
-  {/if}
-  <label>
-    body_extra (JSON, необязательно)
-    <textarea rows="4" bind:value={fExtra} aria-invalid={!!extraError} spellcheck="false"
-      placeholder={fProto === 'anthropic' ? '{"output_config": {"effort": "low"}}' : '{"chat_template_kwargs": {"enable_thinking": false}}'}></textarea>
-  </label>
-  {#if extraError}<p class="error small" role="alert">{extraError}</p>{/if}
-  <div class="row recipes" role="group" aria-label="Рецепты body_extra">
-    {#each recipesOf(fProto) as r (r.name)}<button type="button" class="small-btn" onclick={() => addRecipe(r.value)}>{r.title}</button>{/each}
-  </div>
-  {#snippet extra()}
-    <!-- без сохранённого подключения проверять нечего: сначала сохранить (сервер проверяет сохранённое) -->
-    <button type="button" disabled={dlgTesting || !choices.length} onclick={testInDialog}>
-      {connOpen && (!settings?.model || isDirty(fieldsNow(), base)) ? 'Сохранить и проверить' : 'Проверить подключение'}
-    </button>
-  {/snippet}
-</FormDialog>
-
-{#if vform}
-  <!-- окно записи Vault поверх окна подключения (решение 167): создать, изменить, исправить адрес -->
-  {#await import('../components/VaultForm.svelte') then m}
-    <m.default
-      open
-      user={target ?? me.user_id}
-      space="knowledge"
-      item={vform.item}
-      model={fProto}
-      url={vform.url}
-      onsaved={vaultSaved}
-      onclose={() => (vform = null)}
-      onexpired={() => expired(new ApiError(401, 'сессия истекла'))}
-    />
-  {:catch}
-    <p class="error" role="alert">Форма записи не загрузилась — обновите страницу.</p>
-  {/await}
-{/if}
+<ModelConnDialog
+  bind:this={connDlg}
+  current={settings?.model ?? null}
+  {vault}
+  {vaultLocked}
+  user={target ?? me.user_id}
+  whose={target ? `личного Vault пользователя ${targetName}` : 'вашего личного Vault'}
+  save={saveModel}
+  test={runTest}
+  reloadVault={loadVault}
+  onsaved={(t) => (connNotice = t)}
+  {onexpired}
+/>
 
 <!-- фокус по умолчанию — на «Отмена» (`cautious`, как у опасных подтверждений, APG alertdialog):
      Enter не отправляет ключ и пакеты на новый адрес без сверки «был / стал» (финальное ревью M7.3,
@@ -1130,7 +898,7 @@
   confirm
   danger
   title="Отключить модель?"
-  description="Подключение удалится: модель больше не получит данных памяти, режим «модель» перестанет действовать. Запись Vault останется; подключить можно заново."
+  description="Подключение удалится: модель больше не получит данных памяти, режим «модель» перестанет действовать — и препроцессинг запроса, если он берёт это подключение. Запись Vault останется; подключить можно заново."
   submit="Отключить"
   refocus={() => connBox?.querySelector('[role="status"]')}
   onsubmit={disconnect}
@@ -1292,6 +1060,16 @@
     color: var(--danger);
     overflow-wrap: anywhere;
   }
+  /* сводка препроцессинга: начало запроса до 80 символов — переносится, столбец не раздувает */
+  .pre-sum {
+    min-width: 200px;
+    max-width: 420px;
+    overflow-wrap: anywhere;
+  }
+  .card .pre-sum {
+    min-width: 0;
+    max-width: none;
+  }
   .tag {
     margin-left: 6px;
     font-size: 11px;
@@ -1302,32 +1080,6 @@
   .ext-tag {
     background: var(--warn-bg);
     color: var(--warn-text);
-  }
-  .field-note {
-    display: block;
-    margin-top: 2px;
-    font-size: 13px;
-    overflow-wrap: anywhere;
-  }
-  .field-note > span {
-    display: block;
-  }
-  .field-note .muted {
-    display: inline;
-  }
-  /* куда уйдёт запрос — своей строкой под адресом и его классом */
-  .field-note .req-url {
-    display: block;
-  }
-  .error-text {
-    color: var(--danger);
-  }
-  .note-ext {
-    margin-top: 4px;
-    padding: 4px 8px;
-  }
-  .recipes {
-    gap: 6px;
   }
   .cards {
     list-style: none;
@@ -1346,18 +1098,15 @@
   }
   .card-head {
     display: flex;
+    flex-wrap: wrap;
     justify-content: space-between;
-    gap: 8px;
+    gap: 0 8px;
+  }
+  /* вид и итог переносятся по словам, а не посреди слова (длинный итог препроцессинга, M8.4) */
+  .card-head > * {
+    overflow-wrap: break-word;
   }
   td {
     vertical-align: top;
-  }
-  .vault-actions {
-    display: grid;
-    gap: 8px;
-    margin: 0;
-    padding: 0;
-    border: 0;
-    min-width: 0;
   }
 </style>
