@@ -5,7 +5,7 @@ members = ["crates/*", "xtask"]
 exclude = ["crates/zam-markdown/fuzz", "crates/zam-code/fuzz"]
 
 [workspace.package]
-version = "0.0.22-m8.1"
+version = "0.0.23-m8.2"
 edition = "2024"
 license = "MIT"
 rust-version = "1.92"
