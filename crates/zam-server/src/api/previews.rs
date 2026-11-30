@@ -71,7 +71,9 @@ use super::agent_view;
 use super::blobs::NoCompress;
 use super::doc_locator::Sheets;
 use super::query;
-use super::scope::{foreign_solutions, owner_db, skip_foreign, user_db};
+use super::scope::{
+    ScopeFilter, foreign_solutions, owner_db, scope_allows_solution, skip_foreign, user_db,
+};
 use crate::app::AppState;
 use crate::auth::{Principal, USER_HEADER};
 use crate::docs::protocol::{WireHtml, WireSheetPage};
@@ -171,7 +173,20 @@ async fn locate(
     let (user, db) = user_db(st, p, headers).await?;
     // отчёт — только человеку (как `reports::view::attachment`)
     let reports = p.is_human();
-    let mut found = blob_meta_by_sha(&db, sha, p.is_human()).await?;
+    // ограниченный токен (M8.2 §1.2) — только пространства его области, вне неё — как отсутствие
+    let mut found = match ScopeFilter::of(p, &db).await?.ids() {
+        None => blob_meta_by_sha(&db, sha, p.is_human()).await?,
+        Some(ids) => {
+            let mut hit = None;
+            for space in ids {
+                hit = blob_meta_by_sha_in_space(&db, sha, space).await?;
+                if hit.is_some() {
+                    break;
+                }
+            }
+            hit
+        }
+    };
     if found.is_none() && reports {
         found = report_blob_meta_by_sha(&db, sha, None).await?;
     }
@@ -184,8 +199,9 @@ async fn locate(
         });
     }
     for (info, role) in foreign_solutions(st, p, &user).await? {
-        // неодобренный или отозванный доступ — как отсутствие (без 403 solution-access)
-        if role.is_err() {
+        // неодобренный или отозванный доступ — как отсутствие (без 403 solution-access); решение
+        // вне области токена (M8.2 §1.2) — тоже
+        if role.is_err() || !scope_allows_solution(p, info.guid.as_str()) {
             continue;
         }
         let Some(odb) = owner_db(st, &info).await else {

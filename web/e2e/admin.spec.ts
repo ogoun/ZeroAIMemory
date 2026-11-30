@@ -80,7 +80,7 @@ test('администратор: вход, пользователь, токен
   const row = page.getByRole('row').filter({ hasText: user });
   await row.getByRole('button', { name: 'Токены' }).click();
   await page.getByLabel('Название токена').fill('e2e-ro');
-  await page.getByLabel('Доступ').selectOption('ro');
+  await page.getByLabel('Режим доступа').selectOption('ro');
   await page.getByRole('button', { name: 'Выпустить токен' }).click();
   await expect(dialog).toBeVisible();
   await expect(page).toHaveURL(/#\/agent-setup$/);

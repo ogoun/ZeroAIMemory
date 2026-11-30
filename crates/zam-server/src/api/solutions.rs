@@ -10,7 +10,9 @@
 //!   - отклонено или отозвано → 403 `/problems/solution-access`.
 //!
 //!   Гонка двух первых регистраций разрешается реестром: проигравший получает 202.
-//!   Регистрирует токен `rw` или администратор.
+//!   Регистрирует токен `rw` или администратор. Ограниченный токен (M8.2 §1.2) новых проектов
+//!   не подключает: регистрация и запрос доступа — 403 `/problems/token-scope`; повтор
+//!   регистрации решения из его области — как раньше.
 //! - `GET /solutions` — доступные решения с ролью (администратору — все);
 //! - `GET /solutions/{guid}` — пространство решения, `owner`, `role`, `access`;
 //! - `PATCH /solutions/{guid} {name}` — переименование (M4): `rw`-токен владельца или
@@ -37,7 +39,7 @@ use zam_store::{
     create_solution_with_id, get_solution, get_space, rename_solution_space,
 };
 
-use super::scope::{Mode, Role, require_rw, solution_space, space_scope};
+use super::scope::{Mode, Role, TOKEN_SCOPE_NEW_SOLUTION, require_rw, solution_space, space_scope};
 use super::{json_body, parse_id};
 use crate::app::AppState;
 use crate::auth::{Principal, target_user};
@@ -113,6 +115,7 @@ pub async fn register(
     let guid = parse_guid(&req.agent_solution_id)?;
     let name = valid_name(&req.name)?;
     let user = target_user(&st, &p, &headers).await?;
+    limited_register(&st, &p, &user, &guid).await?;
     let info = match st.system.get_solution(&guid).await? {
         Some(i) => i,
         None => {
@@ -179,6 +182,45 @@ pub async fn register(
         r => r,
     };
     member_reply(&st, &info, role).await
+}
+
+/// `POST /solutions` ограниченным токеном (M8.2 §1.2) **[решение исполнителя M8.2]**: повтор
+/// регистрации решения из области токена (владелец или одобренный участник; клиент шлёт его
+/// перед записью и `code sync`) — как раньше; решение вне области — 403 `token-scope` с именем
+/// проекта; регистрация нового решения и запрос доступа к чужому — 403
+/// [`TOKEN_SCOPE_NEW_SOLUTION`]. Токен «всё» и сессии — без проверки.
+async fn limited_register(
+    st: &AppState,
+    p: &Principal,
+    user: &zam_store::User,
+    guid: &SolutionGuid,
+) -> Result<(), ApiError> {
+    if super::scope::token_scope(p).is_none() {
+        return Ok(());
+    }
+    let new = || ApiError::TokenScope {
+        detail: TOKEN_SCOPE_NEW_SOLUTION.into(),
+        guid: Some(guid.clone()),
+    };
+    let Some(info) = st.system.get_solution(guid).await? else {
+        return Err(new());
+    };
+    match st.system.solution_role(guid, user.id).await? {
+        Some(SolutionRole::Owner | SolutionRole::Member(_)) => {
+            if super::scope::scope_allows_solution(p, guid.as_str()) {
+                Ok(())
+            } else {
+                Err(super::scope::token_scope_solution_denied(
+                    Some(&info.name),
+                    guid.as_str(),
+                ))
+            }
+        }
+        // нет запроса или ожидание — `POST` создал бы или повторил запрос доступа
+        None | Some(SolutionRole::Pending) => Err(new()),
+        // отклонено или отозвано — прежний ответ (запроса `POST` не создаёт)
+        Some(SolutionRole::Rejected | SolutionRole::Revoked) => Ok(()),
+    }
 }
 
 /// Ответ `POST /solutions` для чужого решения по роли пользователя.
@@ -296,6 +338,10 @@ pub async fn list(
         }
     } else {
         for (info, role) in st.system.accessible_solutions(user.id).await? {
+            // ограниченный токен (M8.2 §1.2) — решения его области
+            if !super::scope::scope_allows_solution(&p, info.guid.as_str()) {
+                continue;
+            }
             let role = match role {
                 SolutionRole::Member(a) => Role::Member(a),
                 _ => Role::Owner,
@@ -325,6 +371,15 @@ async fn managed(
     let Some(user) = p.bound_user() else {
         return Ok(info);
     };
+    // решение вне области токена (M8.2 §1.2) — 403 `token-scope`
+    if !super::scope::scope_allows_solution(p, info.guid.as_str())
+        && st.system.solution_role(&info.guid, user).await?.is_some()
+    {
+        return Err(super::scope::token_scope_solution_denied(
+            Some(&info.name),
+            info.guid.as_str(),
+        ));
+    }
     if user == info.owner_id {
         if write {
             require_rw(p)?;

@@ -209,8 +209,8 @@ pub use snapshots::{
 };
 pub use solution_registry::{RegistryReport, register_user_solutions};
 pub use system::{
-    Access, AuditRow, AuthToken, SYSTEM_MIGRATIONS, SkippedIndex, SystemStore, TokenInfo, User,
-    WebSession,
+    Access, AuditRow, AuthToken, SYSTEM_MIGRATIONS, SkippedIndex, SystemStore, TokenInfo,
+    TokenScope, User, WebSession,
 };
 pub use tasks::{
     CLAIM_TTL_DEFAULT_MIN, CLAIM_TTL_MAX_MIN, Claim, ClaimedTask, OpenTask, Owner, SubtaskSummary,

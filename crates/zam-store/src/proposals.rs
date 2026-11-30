@@ -370,12 +370,32 @@ pub struct ListFilter {
 
 /// Предложения по фильтру `f` (тип — в SQL; строки с неизвестным статусом или автором — WARN).
 pub async fn list(db: &Db, f: ListFilter) -> Result<Vec<Proposal>, StoreError> {
+    list_in(db, f, None).await
+}
+
+/// JSON-массив id пространств для условия `space_id IN (SELECT value FROM json_each(?))`;
+/// `None` — без условия.
+fn spaces_param(spaces: Option<&[Id]>) -> Option<String> {
+    spaces.map(|v| {
+        serde_json::Value::from(v.iter().map(Id::to_string).collect::<Vec<_>>()).to_string()
+    })
+}
+
+/// [`list`] только в пространствах `spaces` (`None` — во всех): область ограниченного токена
+/// (M8.2 §1.2) — предел `limit` действует после отбора.
+pub async fn list_in(
+    db: &Db,
+    f: ListFilter,
+    spaces: Option<Vec<Id>>,
+) -> Result<Vec<Proposal>, StoreError> {
+    let spaces = spaces_param(spaces.as_deref());
     db.read(move |c| {
         let mut st = c.prepare_cached(&format!(
             "SELECT {COLS} FROM proposals
              WHERE type = ?1
                AND (CASE WHEN ?2 IS NULL THEN status != 'skipped' ELSE status = ?2 END)
                AND (?3 IS NULL OR author_kind = ?3)
+               AND (?5 IS NULL OR space_id IN (SELECT value FROM json_each(?5)))
              ORDER BY created_at DESC, id DESC LIMIT ?4"
         ))?;
         let limit = i64::try_from(f.limit.min(LIST_MAX)).unwrap_or(0);
@@ -384,7 +404,8 @@ pub async fn list(db: &Db, f: ListFilter) -> Result<Vec<Proposal>, StoreError> {
                 f.ptype.as_str(),
                 f.status.map(ProposalStatus::as_str),
                 f.author_kind.map(ProposalAuthor::as_str),
-                limit
+                limit,
+                spaces
             ],
             row,
         )?;
@@ -490,6 +511,30 @@ pub async fn counts(db: &Db) -> Result<ProposalCounts, StoreError> {
         Ok(ProposalCounts {
             rules: open_count(c, ProposalType::Rule)?,
             tidy: open_count(c, ProposalType::Tidy)?,
+        })
+    })
+    .await
+}
+
+/// [`counts`] только в пространствах `spaces` (`None` — во всех; область ограниченного токена,
+/// M8.2 §1.2).
+pub async fn counts_in(db: &Db, spaces: Option<Vec<Id>>) -> Result<ProposalCounts, StoreError> {
+    let Some(spaces) = spaces_param(spaces.as_deref()) else {
+        return counts(db).await;
+    };
+    db.read(move |c| {
+        let n = |ptype: ProposalType| -> Result<u32, StoreError> {
+            let n: i64 = c.query_row(
+                "SELECT count(*) FROM proposals WHERE type = ?1 AND status = 'proposed'
+                   AND space_id IN (SELECT value FROM json_each(?2))",
+                params![ptype.as_str(), spaces],
+                |r| r.get(0),
+            )?;
+            Ok(u32::try_from(n).unwrap_or(u32::MAX))
+        };
+        Ok(ProposalCounts {
+            rules: n(ProposalType::Rule)?,
+            tidy: n(ProposalType::Tidy)?,
         })
     })
     .await

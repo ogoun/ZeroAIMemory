@@ -31,6 +31,14 @@ pub enum ApiError {
         /// `pending` | `rejected` | `revoked`.
         state: &'static str,
     },
+    /// 403 `/problems/token-scope` (M8.2 §1.2): ограниченная область токена не даёт доступа к
+    /// проекту (`guid` — его GUID, в теле — `agent_solution_id`), к глобальной области Knowledge
+    /// или к подключению новых проектов. `detail` называет, какой токен нужен.
+    #[error("{detail}")]
+    TokenScope {
+        detail: String,
+        guid: Option<SolutionGuid>,
+    },
     #[error("ресурс не найден")]
     NotFound,
     /// 400 `/problems/session-required` (M6 §8а): запись снимка сессии без явной сессии —
@@ -265,6 +273,9 @@ impl ApiError {
                 "/problems/solution-access",
                 "Forbidden",
             ),
+            ApiError::TokenScope { .. } => {
+                (StatusCode::FORBIDDEN, "/problems/token-scope", "Forbidden")
+            }
             ApiError::NotFound => (StatusCode::NOT_FOUND, "about:blank", "Not Found"),
             ApiError::SessionRequired(_) => (
                 StatusCode::BAD_REQUEST,
@@ -579,6 +590,15 @@ impl IntoResponse for ApiError {
         }
         if let (ApiError::SolutionAccess { guid, state }, Value::Object(o)) = (&self, &mut body) {
             o.insert("state".into(), json!(state));
+            o.insert("agent_solution_id".into(), json!(guid));
+        }
+        if let (
+            ApiError::TokenScope {
+                guid: Some(guid), ..
+            },
+            Value::Object(o),
+        ) = (&self, &mut body)
+        {
             o.insert("agent_solution_id".into(), json!(guid));
         }
         let mut resp = (status, Json(body)).into_response();

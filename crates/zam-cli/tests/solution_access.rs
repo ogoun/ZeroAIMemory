@@ -17,6 +17,11 @@ fn tmp(name: &str) -> PathBuf {
 
 /// Сервер в фоновом потоке с пользователями «Анна» и «Борис»: адрес и их токены `rw`.
 fn start(name: &str) -> (String, String, String) {
+    start_scoped(name, None)
+}
+
+/// [`start`], токен «Анны» — с областью `scope` (M8.2; `None` — «всё»).
+fn start_scoped(name: &str, scope: Option<zam_store::TokenScope>) -> (String, String, String) {
     let data = tmp(&format!("{name}-data"));
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -31,9 +36,14 @@ fn start(name: &str) -> (String, String, String) {
             };
             let (app, st, _) = build(cfg, Some("pw".into())).await.unwrap();
             let mut tokens = Vec::new();
-            for n in ["Анна", "Борис"] {
+            for (i, n) in ["Анна", "Борис"].into_iter().enumerate() {
                 let u = st.system.create_user(n, false).await.unwrap();
-                let (_, t) = st.system.issue_token(u.id, "t", Access::Rw).await.unwrap();
+                let sc = if i == 0 { scope.clone() } else { None };
+                let (_, t) = st
+                    .system
+                    .issue_token_scoped(u.id, "t", Access::Rw, sc)
+                    .await
+                    .unwrap();
                 tokens.push(t);
             }
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -254,4 +264,37 @@ fn solution_rename_owner_only() {
     // пустое имя — ошибка ввода (6)
     let o = zam(&url, &a, &r, &["solution", "rename", "  "], b"");
     assert_eq!(o.status.code(), Some(6), "{}", err(&o));
+}
+
+/// Ограниченный токен (M8.2 §1.4): запись в проект, которого нет в области, — понятный отказ
+/// с советом `zam init --token`, код выхода «токен».
+#[test]
+fn token_scope_refusal_is_explained() {
+    let scope = zam_store::TokenScope {
+        solutions: vec![],
+        knowledge: true,
+    };
+    let (url, a, _) = start_scoped("token-scope", Some(scope));
+    let root = tmp("token-scope-cwd");
+    let r = repo(
+        &root,
+        &format!("agent_solution_id = \"{G}\"\nname = \"Новое\"\n"),
+    );
+    let o = zam(&url, &a, &r, &["write", "план"], "# План\n".as_bytes());
+    assert_ne!(o.status.code(), Some(0), "{}", out(&o));
+    let e = err(&o);
+    assert!(
+        e.contains("ограниченный токен не подключает новые проекты")
+            && e.contains("zam init --token <токен>")
+            && e.contains("HTTP 403"),
+        "{e}"
+    );
+    // Knowledge в области — запись проходит
+    ok(&zam(
+        &url,
+        &a,
+        &r,
+        &["write", "knowledge:заметка"],
+        "# x\n".as_bytes(),
+    ));
 }

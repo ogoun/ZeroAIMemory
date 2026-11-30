@@ -24,6 +24,7 @@
   import { onMount, tick } from 'svelte';
   import Prompt, { type Ask } from '../components/Prompt.svelte';
   import TokenNameField from '../components/TokenNameField.svelte';
+  import TokenScopeField from '../components/TokenScopeField.svelte';
   import TokenShown from '../components/TokenShown.svelte';
   import {
     ApiError,
@@ -55,6 +56,7 @@
     type Lang,
     type Me,
     type SolutionItem,
+    type TokenScopeReq,
     type User,
     withToken,
   } from '../lib/api';
@@ -144,6 +146,9 @@
   let nameError = $state('');
   let nameInput = $state<HTMLInputElement>();
   let tokenAccess = $state<Access>('rw');
+  /** Блок «Доступ» (M8.2 §1.5): область выпускаемого токена, `null` — «всё». */
+  let tokenScope = $state<TokenScopeReq | null>(null);
+  let scopeField = $state<TokenScopeField>();
   let tokError = $state('');
   /** Итог отзыва выпущенного здесь токена. */
   let tokNotice = $state('');
@@ -400,11 +405,13 @@
       nameInput?.focus();
       return;
     }
+    if (scopeField && !scopeField.check()) return;
     try {
       const t =
         admin && !self
-          ? await issueToken(userId, tokenName, tokenAccess)
-          : await issueOwnToken(tokenName, tokenAccess);
+          ? await issueToken(userId, tokenName, tokenAccess, tokenScope)
+          : await issueOwnToken(tokenName, tokenAccess, tokenScope);
+      scopeField?.reset();
       nameEdited = false;
       tokenName = tokenDefault;
       issued = t;
@@ -653,8 +660,9 @@
             nameError = '';
           }}
         />
+        <TokenScopeField bind:this={scopeField} bind:scope={tokenScope} user={admin && !self ? userId : ''} />
         <div class="row">
-          <select bind:value={tokenAccess} aria-label="Доступ">
+          <select bind:value={tokenAccess} aria-label="Режим доступа">
             <option value="rw">rw (чтение и запись)</option>
             <option value="ro">ro (только чтение)</option>
           </select>

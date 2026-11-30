@@ -246,6 +246,18 @@ async fn user_db(
     Ok((user, st.users.get(user).await?))
 }
 
+/// Предложение `x` в области ограниченного токена (M8.2 §1.2): пространство вне области — 403
+/// `/problems/token-scope` (кандидаты в Rules — в Rules, они видны любому токену).
+async fn in_token_scope(p: &Principal, db: &zam_store::Db, x: &Proposal) -> Result<(), ApiError> {
+    if super::scope::token_scope(p).is_none() {
+        return Ok(());
+    }
+    match zam_store::get_space(db, x.space_id).await? {
+        Some(space) => super::scope::check_access(p, &space, Mode::Read, false),
+        None => Ok(()),
+    }
+}
+
 /// Предложение `raw` базы `db`; нет или неизвестного типа — 404.
 async fn load(db: &zam_store::Db, raw: &str) -> Result<Proposal, ApiError> {
     pr::get(db, proposal_id(raw)?)
@@ -426,7 +438,9 @@ pub async fn list(
         )));
     }
     let (_, db) = user_db(&st, &p, &headers).await?;
-    let items = pr::list(
+    // ограниченный токен (M8.2 §1.2) — предложения пространств его области
+    let spaces = super::scope::ScopeFilter::of(&p, &db).await?.ids();
+    let items = pr::list_in(
         &db,
         ListFilter {
             ptype,
@@ -434,6 +448,7 @@ pub async fn list(
             author_kind,
             limit,
         },
+        spaces,
     )
     .await?;
     let mut cards: Vec<Value> = items.iter().map(|x| proposal_json(&p, x)).collect();
@@ -449,7 +464,8 @@ pub async fn counts(
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
     let (_, db) = user_db(&st, &p, &headers).await?;
-    let c = pr::counts(&db).await?;
+    let spaces = super::scope::ScopeFilter::of(&p, &db).await?.ids();
+    let c = pr::counts_in(&db, spaces).await?;
     Ok(Json(json!({"rules": c.rules, "tidy": c.tidy})))
 }
 
@@ -636,6 +652,7 @@ pub async fn get(
 ) -> Result<Json<Value>, ApiError> {
     let (user, db) = user_db(&st, &p, &headers).await?;
     let x = load(&db, &raw).await?;
+    in_token_scope(&p, &db, &x).await?;
     let mut v = proposal_json(&p, &x);
     if x.ptype == ProposalType::Rule {
         let space = rules::rules_space(&db).await?;
@@ -1724,6 +1741,7 @@ pub async fn withdraw(
     let (_, db) = user_db(&st, &p, &headers).await?;
     let _one = DECIDING.lock().await;
     let x = load(&db, &raw).await?;
+    in_token_scope(&p, &db, &x).await?;
     if x.author_kind != ProposalAuthor::Agent {
         return Err(ApiError::Denied(
             "отозвать можно только своё предложение: автор этого — подключённая модель".into(),

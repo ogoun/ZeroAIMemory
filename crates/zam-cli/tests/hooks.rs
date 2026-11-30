@@ -1513,6 +1513,40 @@ fn session_start_rejected_token_note() {
     assert!(!c.contains("token revoked"), "{c}");
 }
 
+/// Токен без этого проекта в области (403 `/problems/token-scope`, M8.2 §1.4): `session-start`
+/// говорит агенту, что нужен токен с этим проектом, — своя строка, не «повторите позже»; текст
+/// ответа сервера агенту не уходит.
+#[test]
+fn session_start_token_scope_note() {
+    let _g = serial();
+    let (url, _seen) = common::stub(
+        403,
+        r#"{"type":"/problems/token-scope","title":"Forbidden","status":403,"detail":"scope-detail-marker"}"#,
+        Duration::ZERO,
+    );
+    let p = Proj::new("token-scope-403", &url, "zam_x");
+    let ev = p.ev("SessionStart", "t403", json!({"source": "startup"}));
+    let (o, _) = p.hook_at(&url, "session-start", "claude", ev.to_string().as_bytes());
+    let c = context(&o, "SessionStart");
+    assert!(
+        c.starts_with("ZeroAIMemory: токен не даёт доступа к этому проекту — дайджест и Rules не получены; нужен токен с этим проектом (`zam init --token <токен>`)")
+            && !c.contains('\n'),
+        "{c}"
+    );
+    assert!(!c.contains("scope-detail-marker"), "{c}");
+    // прочий 403 — обычная строка «ответил ошибкой»
+    let (url, _seen) = common::stub(
+        403,
+        r#"{"type":"about:blank","title":"Forbidden","status":403,"detail":"x"}"#,
+        Duration::ZERO,
+    );
+    let p = Proj::new("token-403-other", &url, "zam_x");
+    let ev = p.ev("SessionStart", "t403b", json!({"source": "startup"}));
+    let (o, _) = p.hook_at(&url, "session-start", "claude", ev.to_string().as_bytes());
+    unavailable_only(&o);
+    assert!(context(&o, "SessionStart").contains("HTTP 403"));
+}
+
 /// Сервер выключен: код 0, строка в `hooks.log`, время в пределе; вывод пуст, кроме
 /// `session-start` — у него строка о несостоявшемся дайджесте (аудит 3, A19).
 #[test]

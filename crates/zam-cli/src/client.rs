@@ -19,6 +19,12 @@ pub const EXIT_INPUT: u8 = 6;
 /// Предел чтения тела ответа в память (JSON заметки до 5 МБ с экранированием, дифф).
 const BODY_MAX: u64 = 64 * 1024 * 1024;
 
+/// Тип problem отказа области токена (M8.2 §1.2, сервер с признаком `token_scope`).
+pub const TOKEN_SCOPE_PROBLEM: &str = "/problems/token-scope";
+
+/// Совет на отказ области токена (M8.2 §1.4): подключить токен с нужным проектом.
+pub const TOKEN_SCOPE_ADVICE: &str = "подключите токен с этим проектом: zam init --token <токен>";
+
 /// Ошибка команды: текст для stderr и код выхода; `problem` — тело problem+json сервера.
 #[derive(Debug)]
 pub struct CliError {
@@ -69,6 +75,18 @@ impl CliError {
 
     pub fn input(msg: impl Into<String>) -> CliError {
         CliError::new(EXIT_INPUT, msg)
+    }
+
+    /// Отказ области токена (M8.2 §1.2): 403 с типом [`TOKEN_SCOPE_PROBLEM`] — токен не даёт
+    /// доступа к проекту, к Knowledge или к подключению новых проектов.
+    pub fn is_token_scope(&self) -> bool {
+        self.http_status() == Some(403)
+            && self
+                .problem
+                .as_ref()
+                .and_then(|p| p.get("type"))
+                .and_then(Value::as_str)
+                == Some(TOKEN_SCOPE_PROBLEM)
     }
 
     /// HTTP-статус ответа сервера с ошибкой (`problem.status`); сеть, разбор — `None`.
@@ -661,8 +679,15 @@ fn problem(mut resp: Response<Body>) -> CliError {
         400 | 413 | 415 | 422 => EXIT_INPUT,
         _ => EXIT_UNREACHABLE,
     };
+    let scope = status == 403
+        && v.as_ref()
+            .and_then(|v| v.get("type"))
+            .and_then(Value::as_str)
+            == Some(TOKEN_SCOPE_PROBLEM);
     let msg = match status {
         401 => "токен отклонён сервером".to_string(),
+        // область токена (M8.2 §1.4): что не так — `detail` сервера, что делать — совет
+        403 if scope => format!("{detail}; {TOKEN_SCOPE_ADVICE} (HTTP 403)"),
         _ => format!("{detail} (HTTP {status}{retry})"),
     };
     // статус — всегда в `problem` ([`CliError::http_status`]): у тела не problem+json тоже

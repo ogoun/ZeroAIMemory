@@ -89,6 +89,7 @@ pub const FEATURES: &[&str] = &[
     "agent_kimi",
     "rules_thresholds",
     "purge",
+    "token_scope",
 ];
 
 /// Версии компонентов, которые узнаются один раз при старте (`AppState::components`).

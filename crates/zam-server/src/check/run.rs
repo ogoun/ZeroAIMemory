@@ -130,6 +130,7 @@ fn agent(user: Id) -> Principal {
         token_id: Id::new(),
         user_id: user,
         access: Access::Ro,
+        scope: None,
     })
 }
 
