@@ -456,6 +456,13 @@ async fn user_session_admin_routes_403() {
             "/api/v1/admin/reindex".to_string(),
             Some(json!({})),
         ),
+        // очистка истории (M8.2 §2.4): ни предпросмотра, ни задания
+        (
+            Method::POST,
+            "/api/v1/admin/purge".to_string(),
+            Some(json!({"kinds": ["trash"], "keep_last": 0, "dry_run": true})),
+        ),
+        (Method::GET, "/api/v1/admin/purge".to_string(), None),
     ] {
         let r = web(&a, &w, m.clone(), &uri, body).await;
         ok(&r, StatusCode::FORBIDDEN);

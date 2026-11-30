@@ -118,6 +118,10 @@ pub enum ApiError {
     /// «Копии» или по расписанию (один замок); тело несёт `running {started_at, by}`.
     #[error("копия уже идёт ({}): дождитесь её конца", backup_by_text(.0.by))]
     BackupRunning(crate::backup::runner::Running),
+    /// 409 `/problems/purge-running` (M8.2 §2.4): очистка истории уже идёт; тело несёт `running
+    /// {started_at, request, done}`.
+    #[error("очистка истории уже идёт: дождитесь её конца")]
+    PurgeRunning(Value),
     /// 409 `/problems/check-running` (M7.3 §6.5 п. 1): у пользователя уже идёт прогон проверки
     /// памяти; тело несёт `run` — идущий прогон.
     #[error("прогон проверки памяти уже идёт — дождитесь его конца")]
@@ -344,6 +348,9 @@ impl ApiError {
             ApiError::BackupRunning(_) => {
                 (StatusCode::CONFLICT, "/problems/backup-running", "Conflict")
             }
+            ApiError::PurgeRunning(_) => {
+                (StatusCode::CONFLICT, "/problems/purge-running", "Conflict")
+            }
             ApiError::CheckRunning { .. } => {
                 (StatusCode::CONFLICT, "/problems/check-running", "Conflict")
             }
@@ -550,6 +557,9 @@ impl IntoResponse for ApiError {
         }
         if let (ApiError::BackupRunning(r), Value::Object(o)) = (&self, &mut body) {
             o.insert("running".into(), json!(r));
+        }
+        if let (ApiError::PurgeRunning(r), Value::Object(o)) = (&self, &mut body) {
+            o.insert("running".into(), r.clone());
         }
         if let (ApiError::Certainty(c), Value::Object(o)) = (&self, &mut body) {
             o.insert("code".into(), json!(c.code()));

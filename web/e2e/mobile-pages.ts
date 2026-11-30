@@ -89,6 +89,8 @@ export const PAGES: MobilePage[] = [
   // копий и событий — карточками на телефоне
   { name: 'копии', path: () => '#/admin/backups' },
   { name: 'аудит', path: () => '#/admin/audit' },
+  // M8.2 §2.4: «Очистка» — форма видов и условия, пояснение о копиях
+  { name: 'очистка', path: () => '#/admin/purge' },
   { name: 'индекс', path: () => '#/admin/index' },
   { name: 'подключение-агента', path: () => '#/agent-setup' },
   { name: 'кэш', path: () => '#/cache' },

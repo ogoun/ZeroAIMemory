@@ -88,6 +88,7 @@ pub const FEATURES: &[&str] = &[
     "search_terms_first",
     "agent_kimi",
     "rules_thresholds",
+    "purge",
 ];
 
 /// Версии компонентов, которые узнаются один раз при старте (`AppState::components`).

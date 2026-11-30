@@ -196,11 +196,21 @@ pub async fn entry_by_idempotency_key(
 /// расходится) **[решение исполнителя]**; расхождение → `IdempotencyMismatch`, удалённая
 /// запись → `Conflict`.
 pub(super) fn same_request(c: &Connection, ex: Entry, e: &NewEntry) -> Result<Entry, StoreError> {
-    let (title, body, data): (String, String, String) = c
+    let first: Option<(String, String, String)> = c
         .prepare_cached(
             "SELECT title, body, data FROM entry_revisions WHERE entry_id = ?1 AND rev = 1",
         )?
-        .query_row([ex.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        .query_row([ex.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .optional()?;
+    // первая ревизия снята очисткой истории (M8.2 §2.3): сверить повтор не с чем — как другой
+    // запрос, а не сбой **[решение исполнителя M8.2]**
+    let Some((title, body, data)) = first else {
+        return Err(StoreError::IdempotencyMismatch(
+            "Idempotency-Key уже использован, а первая ревизия записи очищена \
+             администратором: повтор не сверить — используйте новый ключ"
+                .into(),
+        ));
+    };
     let data: serde_json::Value =
         serde_json::from_str(&data).map_err(|e| StoreError::Corrupt(e.to_string()))?;
     // `data` идеи хранится нормализованной (`priority`, `origin` — всегда): запрос сравнивается

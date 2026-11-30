@@ -907,6 +907,55 @@ export const listBackups = () => call<Backups>('GET', 'admin/backups');
 export const startBackup = () => call<{ started_at: string }>('POST', 'admin/backups');
 /** Удаление готовой копии по имени: 204; не копия каталога копий — 404. */
 export const deleteBackup = (name: string) => call<void>('DELETE', `admin/backups/${q(name)}`);
+/** Вид очистки истории (M8.2 §2): версии заметок, записей журналов и Vault, счётчики показов,
+ * корзина, журнал аудита (вся системная база). */
+export type PurgeKind = 'revisions' | 'entry_revisions' | 'vault_revisions' | 'usage' | 'trash' | 'audit';
+
+/** Что очищать: пользователь (`null` — все), виды и одно условие — `before` (RFC 3339) или
+ * `keep_last`. */
+export interface PurgeRequest {
+  user: string | null;
+  kinds: PurgeKind[];
+  before?: string;
+  keep_last?: number;
+}
+
+/** Числа очистки базы пользователя по таблицам (`trash_*` — объекты, прочие — строки). */
+export interface PurgeDetail {
+  revisions: number;
+  entry_revisions: number;
+  vault_revisions: number;
+  usage: number;
+  usage_opened: number;
+  trash_nodes: number;
+  trash_entries: number;
+  trash_vault: number;
+}
+
+/** Предпросмотр (`dry_run: true`) или итог очистки: `totals` и `users[].counts` — по выбранным
+ * видам; `system` — журнал аудита (нет вида — `null`). */
+export interface PurgeResult {
+  dry_run: boolean;
+  user: string | null;
+  kinds: PurgeKind[];
+  before: string | null;
+  keep_last: number | null;
+  totals: Partial<Record<PurgeKind, number>>;
+  users: { user: string; login: string; counts: Partial<Record<PurgeKind, number>>; detail: PurgeDetail; error: string | null }[];
+  system: { audit: number | null; error: string | null } | null;
+}
+
+/** `GET /admin/purge`: идущая очистка (`done` — удалено к этому моменту) и последний итог. */
+export interface PurgeState {
+  running: { started_at: string; request: PurgeRequest; done: number } | null;
+  last_run: { started_at: string; finished_at: string; ok: boolean; error: string | null; ms: number; result: PurgeResult } | null;
+}
+
+/** Предпросмотр очистки: числа без изменений. */
+export const purgePreview = (r: PurgeRequest) => call<PurgeResult>('POST', 'admin/purge', { ...r, dry_run: true });
+/** Очистка заданием сервера: 202 `{started_at}`; идёт другая — 409 `/problems/purge-running`. */
+export const startPurge = (r: PurgeRequest) => call<{ started_at: string }>('POST', 'admin/purge', { ...r, dry_run: false });
+export const purgeState = () => call<PurgeState>('GET', 'admin/purge');
 /** Лёгкий статус копий для плашки `no_recent_backup` (только `{backup}`). */
 export const backupStatus = () => call<{ backup: BackupStatus }>('GET', 'index/status?only=backup');
 

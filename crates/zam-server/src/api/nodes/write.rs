@@ -516,8 +516,18 @@ async fn patch_by_view(
         let base = if req.base_rev == cur_rev {
             None
         } else {
-            let (_, b) = node_content(&sc.db, id, Some(req.base_rev)).await?;
-            Some(b)
+            match node_content(&sc.db, id, Some(req.base_rev)).await {
+                Ok((_, b)) => Some(b),
+                // база снята очисткой истории (M8.2 §2.3) — обычный конфликт ревизии (409)
+                Err(zam_store::StoreError::NotFound) if req.base_rev >= 1 => {
+                    let e = zam_store::WriteError::RevMismatch {
+                        current_rev: cur_rev,
+                        current,
+                    };
+                    return Err(write_error(p, &sc.db, id, req.base_rev, e).await);
+                }
+                Err(e) => return Err(e.into()),
+            }
         };
         // маски ревизий по T меток операций (§4.3.2 пп. 2–3): база, текущая и любая прежняя
         let edited: Vec<&str> = req

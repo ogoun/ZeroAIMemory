@@ -23,6 +23,7 @@ pub mod nodes;
 pub mod opened;
 pub mod previews;
 pub mod proposals;
+pub mod purge;
 pub mod questions;
 pub mod read;
 pub mod read_focus;
@@ -450,6 +451,8 @@ fn service_routes(cfg: &ServerConfig) -> Router<AppState> {
             get(backups::list).post(backups::start),
         )
         .route("/api/v1/admin/backups/{name}", delete(backups::remove))
+        // очистка истории из WebUI (M8.2 §2.4): предпросмотр, задание и его итог
+        .route("/api/v1/admin/purge", get(purge::status).post(purge::start))
         .route(
             "/api/v1/admin/settings",
             get(admin::get_settings).patch(admin::patch_settings),
