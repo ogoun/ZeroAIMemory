@@ -30,7 +30,7 @@
 //! о решениях, причинах, сбоях, незнакомом коде; запись — в конце задачи и только суть (ловушка,
 //! сбой, выбор, заметное изменение), без `changelog` на каждое изменение; без `memory_cache_put` и
 //! `focus` в блоке (остались в протоколе); `task` — для многошаговой задачи; `zam guide` — если
-//! неясно; без хуков `memory_recall` — и в начале работы. Строка кода сжата до перечня команд.
+//! неясно; Строка кода сжата до перечня команд.
 //! Худший случай теста — не больше v8 (ru −2, en 0 токенов к v8 на одной подстановке).
 //!
 //! Шаблон — текст между маркерами `<!-- zeroaimemory:begin vN -->` и `<!-- zeroaimemory:end -->`
@@ -58,7 +58,7 @@ ZeroAIMemoryUrl={url}
 - Код — `refs.files`, `zam code map`, `zam code sym`; новое понятие → `term`.
 - `axiom` — только по прямому указанию пользователя; несогласен — `hypothesis`/`theorem` с `contradicts` и скажи ему.
 - Секреты, хосты → `memory_vault`. {rules}
-- Без хуков `memory_recall`: начало работы, новый тип файла, ошибка; после сжатия — `recovery`; субагенту — `brief`.
+- Без хуков `memory_recall`: новый тип файла, ошибка; после сжатия — `recovery`; субагенту — `brief`.
 ";
 
 /// Шаблон по умолчанию, английский.
@@ -77,7 +77,7 @@ No MCP — `zam`; unclear — protocol `zam guide`.
 - Code — `refs.files`, `zam code map`, `zam code sym`; new concept → `term`.
 - `axiom` — only on the user's direct instruction; if you disagree — `hypothesis`/`theorem` with `contradicts` and tell the user.
 - Secrets, hosts → `memory_vault`. {rules}
-- Without hooks `memory_recall`: task start, new file type, error; after compaction — `recovery`; for a subagent — `brief`.
+- Without hooks `memory_recall`: new file type, error; after compaction — `recovery`; for a subagent — `brief`.
 ";
 
 /// `{solution}` без выбранного решения.

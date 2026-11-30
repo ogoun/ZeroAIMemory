@@ -236,7 +236,7 @@ async fn agent_setup_contains_axiom_rule_and_rev_rule() {
          триггерами; выбор → decision; заметное изменение → `changelog`.\n",
         "неясно — протокол `zam guide`.",
         "`memory_vault`",
-        "`memory_recall`: начало работы, новый тип файла, ошибка",
+        "`memory_recall`: новый тип файла, ошибка",
         // правила v3 (M4.5 §11), строки задач и вопросов слиты в v6 (M5.7); многошаговая — v9
         "- Многошаговая задача → `task` (`status` с `next_step`); вопрос человеку → \
          `question`, его ответ → `answer`.\n",
