@@ -96,7 +96,7 @@ test('numbers_patch', () => {
   assert.deepEqual(bad, {
     errors: {
       budget_ms: 'Бюджет времени — от 5 до 120 с.',
-      max_steps: 'Обращений к модели — целое число, от 1 до 12.',
+      max_steps: 'Обращений к модели (пока всегда 1) — целое число, от 1 до 12.',
       out_tokens: `Размер справки — целое число, от 300 до ${num(4000)} токенов.`,
       min_prompt_chars: `Порог длины запроса — от 0 до ${num(2000)} символов.`,
     },
@@ -109,7 +109,7 @@ test('numbers_patch', () => {
 test('server_field_error', () => {
   // 422 вне диапазона — у поля, бюджет — в секундах
   assert.deepEqual(fieldError('preprocess.budget_ms: от 5000 до 120000'), { field: 'budget_ms', text: 'Бюджет времени — от 5 до 120 с.' });
-  assert.deepEqual(fieldError('preprocess.max_steps: от 1 до 12'), { field: 'max_steps', text: 'Обращений к модели — от 1 до 12.' });
+  assert.deepEqual(fieldError('preprocess.max_steps: от 1 до 12'), { field: 'max_steps', text: 'Обращений к модели (пока всегда 1) — от 1 до 12.' });
   // 400 не того типа
   assert.deepEqual(fieldError('preprocess.out_tokens: целое число'), {
     field: 'out_tokens',
@@ -182,10 +182,10 @@ test('journal_row', () => {
     total_ms: 4_240,
     conn: 'own',
   };
-  assert.equal(preprocessSummaryText(sum), '«почему падает сборка web» · шагов 2 · найдено 9, выбрано 3 · 4,2 с · своё подключение');
+  assert.equal(preprocessSummaryText(sum), '«почему падает сборка web» · обращений к модели 2 · найдено 9, выбрано 3 · 4,2 с · своё подключение');
   assert.equal(
     preprocessSummaryText({ ...sum, prompt: '', conn: 'works', note_dropped: true, total_ms: 900 }),
-    'шагов 2 · найдено 9, выбрано 3 · 900 мс · подключение внутренних работ · пояснение модели отброшено проверкой',
+    'обращений к модели 2 · найдено 9, выбрано 3 · 900 мс · подключение внутренних работ · пояснение модели отброшено проверкой',
   );
   assert.equal(preprocessSummaryText(null), '');
   assert.equal(preprocessOutcomeText('ok'), 'справка выдана');

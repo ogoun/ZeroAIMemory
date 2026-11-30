@@ -1871,6 +1871,13 @@ export function agentSetup(f: AgentSetupQuery, user?: string) {
   return call<AgentSetup>('GET', `agent-setup?${p}`, undefined, user);
 }
 
+/** Версия работающего сервера из `/health` (без аутентификации) — подпись под названием в шапке
+ * (просьба владельца 2026-11-30); пусто — если сервер её не отдал. */
+export async function serverVersion(): Promise<string> {
+  const h = await call<{ version?: string }>('GET', 'health');
+  return typeof h.version === 'string' ? h.version : '';
+}
+
 /** Признак `/health.features` (без аутентификации): что умеет сервер (`docs/api-compat.md`). */
 export async function serverFeatures(): Promise<string[]> {
   const h = await call<{ features?: string[] }>('GET', 'health');
