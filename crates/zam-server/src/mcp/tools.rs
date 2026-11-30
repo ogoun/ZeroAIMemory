@@ -315,7 +315,7 @@ impl ToolName {
                             "required": ["name", "data"]}},
                     "tags": {"type": "array", "items": {"type": "string"}},
                     "certainty": {"type": "string", "enum": ["axiom", "theorem", "hypothesis"]},
-                    "triggers": {"type": "array", "items": {"type": "object"}},
+                    "triggers": {"type": "array", "items": trigger_schema()},
                     "links": {"type": "array", "items": {"type": "object"}},
                     "refs": {"type": "object", "description": "ссылки на файлы {files: [{path, hash?, commit?}]}, path от корня решения"},
                     "scope": {"type": "string", "enum": ["solution", "global"]},
@@ -386,7 +386,7 @@ impl ToolName {
                     "body": {"type": "string", "description": "supersede — тело; append — дописать; review — в task.body"},
                     "data": {"type": "object"},
                     "tags": {"type": "array", "items": {"type": "string"}},
-                    "triggers": {"type": "array", "items": {"type": "object"}, "description":
+                    "triggers": {"type": "array", "items": trigger_schema(), "description":
                         "supersede и triggers: набор целиком [{type: file_glob|command_regex|error_regex|keyword, pattern, tools?}]; [] — снять все"},
                     "links": {"type": "array", "items": {"type": "object"}},
                     "refs": {"type": "object", "description": "supersede и append: новый набор ссылок на файлы {files: [...]}"},
@@ -549,6 +549,17 @@ fn log_data_schema() -> Value {
 }
 
 /// Схема аргумента `session_id` ([`SESSION_ARG_TOOLS`]).
+/// Элемент `triggers` (M8.3): схема полей, а не «объект» — без неё модели угадывали поля
+/// (`{error: …}`) и получали 422, лишний ход (замер M8.3, Claude, задача Z2).
+fn trigger_schema() -> Value {
+    json!({"type": "object",
+           "properties": {
+               "type": {"type": "string", "enum": ["file_glob", "command_regex", "error_regex", "keyword"]},
+               "pattern": {"type": "string"},
+               "tools": {"type": "array", "items": {"type": "string"}}},
+           "required": ["type", "pattern"]})
+}
+
 fn session_id() -> Value {
     json!({"type": "string", "description":
         "явная сессия учёта и отметок; по умолчанию — X-Zam-Session, с ним не расходится (иначе 400)"})
