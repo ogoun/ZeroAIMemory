@@ -4,11 +4,13 @@
 //!
 //! - настройки `preprocess.*`: `GET/PATCH /auth/settings` (типы, диапазоны, 403 по токену, 422
 //!   без подключения, умолчание не хранится), `POST /preprocess/model/test`;
-//! - `POST /recall {event: "prompt", deep: true}`: цикл из трёх шагов (поиск → чтение → выбор) —
-//!   справка дословна, поле `preprocess`, `items`, `session_seen`, журнал работ (`GET
-//!   /works/calls`), тело запроса к модели (`response_format`, выключение размышлений);
-//!   holdout — пустая справка, цикл идёт; модель упала или медленная — обычные подсказки в срок
-//!   и строка «недоступен» раз за сессию; `off`, `skipped`, `deep` у другого события — 400;
+//! - `POST /recall {event: "prompt", deep: true}`: ключи и подзапросы без модели, выдержки,
+//!   вердикт модели — справка дословна, поле `preprocess`, `items`, `session_seen`, журнал работ
+//!   (`GET /works/calls`), тело запроса к модели (`response_format`, выключение размышлений,
+//!   подсветка ключей); трасса `trace`; страховка `fallback` (модель не по схеме, упала, медленная
+//!   — детерминированный выбор в срок); уверенный первый не снимается; ничего не найдено —
+//!   модель не спрашивается; `output_limit`; holdout — пустая справка, отбор идёт; `off`,
+//!   `skipped`, `deep` у другого события — 400;
 //! - `hooks.preprocess` в ответе `session_start`; MCP `memory_recall deep`.
 mod common;
 
@@ -29,7 +31,9 @@ const PROMPT: &str = "квазарус сборкарус кэшрус ката�
 const NOTE: &str = "# Квазарус\n\nСборкарус квазарус идёт в каталоге target/q1. Кэшрус квазарус \
                     чистить раз в сутки.\n";
 const UNIT_NOTE: &str = "Сборкарус квазарус идёт в каталоге target/q1.";
-const UNIT_INSIGHT: &str = "Пульсарус слушает порт 7700.";
+const INSIGHT_BODY: &str = "Пульсарус слушает порт 7700 рядом с квазарус. Порт пульсарус не \
+                            менять без перезапуска.";
+const UNIT_INSIGHT: &str = "Пульсарус слушает порт 7700 рядом с квазарус.";
 
 async fn server(name: &str) -> Api {
     api(&format!("preprocess-{name}"), |c| {
@@ -89,10 +93,10 @@ async fn memory(a: &Api) -> (String, String) {
         .t(
             Method::POST,
             "/api/v1/spaces/knowledge/entries",
-            Some(json!({"kind": "insight", "title": "Пульсарус порт",
-                        "body": "Пульсарус слушает порт 7700. Порт пульсарус не менять без \
-                                 перезапуска.",
-                        "data": {"kind": "gotcha"}})),
+            Some(
+                json!({"kind": "insight", "title": "Пульсарус порт", "body": INSIGHT_BODY,
+                        "data": {"kind": "gotcha"}}),
+            ),
         )
         .await;
     ok(&r, StatusCode::CREATED);
@@ -121,23 +125,9 @@ fn step(v: Value) -> MockReply {
     MockReply::chat(&v.to_string())
 }
 
-/// Ответы модели: поиск → чтение E2 → выбор (E1 — заметка затравки, E2 — найденная ловушка).
-fn three_steps(m: &MockModel) {
-    m.push(step(json!({
-        "hypothesis": "сборка в заметке, порт — в ловушках",
-        "actions": [{"search": {"query": "пульсарус", "kinds": ["insight"]}}],
-        "keep": ["E1"], "drop": [], "done": false, "facts": [], "note": ""
-    })));
-    m.push(step(json!({
-        "hypothesis": "ловушка E2",
-        "actions": [{"read": {"id": "E2", "focus": "порт"}}],
-        "keep": ["E1", "E2"], "drop": [], "done": false, "facts": [], "note": ""
-    })));
-    m.push(step(json!({
-        "hypothesis": "", "actions": [], "keep": ["E1", "E2"], "drop": [], "done": true,
-        "facts": [{"src": "E1", "units": [1]}, {"src": "E2", "units": [1]}],
-        "note": "Сборка и порт — в заметке и ловушке."
-    })));
+/// Вердикт модели: обе выдержки, заметка первой.
+fn verdict_reply(m: &MockModel) {
+    m.push(step(json!({"relevant": [1, 2]})))
 }
 
 async fn admin_db(a: &Api) -> zam_store::Db {
@@ -165,8 +155,8 @@ async fn settings_and_model_test() {
         ),
         (
             &json!(false),
-            &json!(30000),
-            &json!(3),
+            &json!(12000),
+            &json!(1),
             &json!(1200),
             &json!(24),
             &Value::Null
@@ -236,7 +226,7 @@ async fn settings_and_model_test() {
     ok(&r, StatusCode::OK);
     let r = patch(
         &a,
-        json!({"preprocess": {"enabled": true, "max_steps": 5, "budget_ms": 30000}}),
+        json!({"preprocess": {"enabled": true, "max_steps": 5, "budget_ms": 12000}}),
     )
     .await;
     ok(&r, StatusCode::OK);
@@ -285,36 +275,42 @@ async fn settings_and_model_test() {
     assert!(r.text().contains("preprocess.model.vault"), "{}", r.text());
 }
 
-/// §9 п. 2: цикл из трёх шагов — справка из дословных единиц, поле `preprocess`, `items`,
-/// отметка показа в `session_seen`, строка журнала работ, тело запроса к модели.
+/// §9 п. 2: ключи и подзапросы без модели находят оба фрагмента, вердикт модели выбирает;
+/// справка из дословных выдержек, поле `preprocess`, `items`, отметка показа в `session_seen`
+/// (повторный запрос сессии выданные фрагменты не предлагает и модель не спрашивает), журнал
+/// работ, тело запроса к модели.
 #[tokio::test]
-async fn deep_three_steps_verbatim() {
+async fn deep_select_verbatim() {
     let a = server("loop").await;
     let m = MockModel::start();
     connect(&a, &m, json!({})).await;
     let (note, insight) = memory(&a).await;
-    three_steps(&m);
+    verdict_reply(&m);
     let j = recall(&a, "s-deep", deep(PROMPT)).await;
     let pre = &j["preprocess"];
     assert_eq!(pre["outcome"], "ok", "{j}");
     assert_eq!(
-        (pre["steps"].as_u64(), pre["selected"].as_u64()),
-        (Some(3), Some(2)),
+        (
+            pre["steps"].as_u64(),
+            pre["selected"].as_u64(),
+            pre["sources"].as_u64()
+        ),
+        (Some(1), Some(2), Some(2)),
         "{j}"
     );
-    assert_eq!(pre["model_tokens"], 54, "три вызова по 11 + 7: {j}");
+    assert_eq!(pre["model_tokens"], 18, "один вызов 11 + 7: {j}");
     let text = j["text"].as_str().unwrap();
     assert!(
         text.starts_with(
-            "ZeroAIMemory: к запросу — локальный препроцессинг (3 шага, 2 источника, \
-                          выбрано 2).\nСборка и порт — в заметке и ловушке.\n"
+            "ZeroAIMemory: к запросу — локальный препроцессинг (1 вызов модели, 2 фрагмента, \
+             выбрано 2).\n"
         ),
         "{text}"
     );
     for u in [UNIT_NOTE, UNIT_INSIGHT] {
         assert!(text.contains(u), "дословно «{u}»: {text}");
     }
-    assert!(NOTE.contains(UNIT_NOTE));
+    assert!(NOTE.contains(UNIT_NOTE) && INSIGHT_BODY.contains(UNIT_INSIGHT));
     assert!(
         text.contains(&format!("- n:{note} сборка/квазарус")),
         "{text}"
@@ -356,9 +352,9 @@ async fn deep_three_steps_verbatim() {
         .await
         .unwrap();
     assert_eq!(seen.len(), 2, "{seen:?}");
-    // запросы к модели: схема ответа, выключенные размышления, контекст третьего — единицы
+    // запрос к модели: схема ответа, выключенные размышления, выдержки с подсветкой ключей
     let reqs = m.requests();
-    assert_eq!(reqs.len(), 3);
+    assert_eq!(reqs.len(), 1);
     let b = reqs[0].json();
     assert_eq!(b["response_format"]["type"], "json_schema", "{b}");
     assert_eq!(b["chat_template_kwargs"], json!({"enable_thinking": false}));
@@ -366,14 +362,11 @@ async fn deep_three_steps_verbatim() {
         b["messages"][0]["content"]
             .as_str()
             .unwrap()
-            .starts_with("You prepare memory context")
+            .starts_with("You check which memory excerpts")
     );
-    let last = reqs[2].json()["messages"][1]["content"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    assert!(last.contains(&format!(" [1] {UNIT_INSIGHT}")), "{last}");
-    assert!(last.contains("LAST CALL"), "{last}");
+    let msg = b["messages"][1]["content"].as_str().unwrap().to_string();
+    assert!(msg.contains("EXCERPTS:\n[1] сборка/квазарус"), "{msg}");
+    assert!(msg.contains("**квазарус**"), "{msg}");
     // журнал работ: одна строка `preprocess` со сводкой
     let calls = zam_store::work_calls::list_calls(&db, jiff::Timestamp::UNIX_EPOCH, 100)
         .await
@@ -383,7 +376,7 @@ async fn deep_three_steps_verbatim() {
         .find(|c| c.kind == "preprocess")
         .expect("строка журнала");
     assert_eq!((row.outcome.as_str(), row.items), ("ok", Some(2)));
-    assert_eq!((row.input_tokens, row.output_tokens), (33, 21));
+    assert_eq!((row.input_tokens, row.output_tokens), (11, 7));
     let r = a.adm(Method::GET, "/api/v1/works/calls", None, None).await;
     ok(&r, StatusCode::OK);
     let c = r.json()["calls"]
@@ -393,29 +386,117 @@ async fn deep_three_steps_verbatim() {
         .find(|c| c["kind"] == "preprocess")
         .cloned()
         .unwrap();
-    assert_eq!(c["preprocess"]["steps"], 3, "{c}");
+    assert_eq!(c["preprocess"]["steps"], 1, "{c}");
     assert_eq!(c["preprocess"]["prompt"], PROMPT, "{c}");
     assert_eq!(c["preprocess"]["conn"], "own", "{c}");
     assert!(c["run"].is_null(), "{c}");
+    // та же сессия: выданные фрагменты не предлагаются — порог не пройден, модель не спрошена
+    let j = recall(&a, "s-deep", deep(PROMPT)).await;
+    assert_eq!(j["preprocess"]["outcome"], "empty", "{j}");
+    assert_eq!(m.count(), 1);
+}
+
+/// Трасса отбора (`trace: true`): ключи, кандидаты, списки подзапросов, выдержки, порог,
+/// вердикт; без `deep` — 400.
+#[tokio::test]
+async fn deep_trace() {
+    let a = server("trace").await;
+    let m = MockModel::start();
+    connect(&a, &m, json!({})).await;
+    memory(&a).await;
+    verdict_reply(&m);
+    let mut body = deep(PROMPT);
+    body["trace"] = json!(true);
+    let j = recall(&a, "s-trace", body).await;
+    let t = &j["preprocess"]["trace"];
+    assert!(
+        t["keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|k| k["text"] == "кваза"),
+        "{t}"
+    );
+    assert_eq!(t["candidates"].as_array().unwrap().len(), 2, "{t}");
+    assert!(
+        t["lists"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l["name"] == "prompt"),
+        "{t}"
+    );
+    assert_eq!(t["gate"], true);
+    assert_eq!(t["verdict"], "selected");
+    assert!(
+        t["ranked"][0]["excerpt"]
+            .as_str()
+            .unwrap()
+            .contains(UNIT_NOTE),
+        "{t}"
+    );
+    let r = a
+        .tok(
+            &a.token,
+            Method::POST,
+            RECALL,
+            Some(json!({"event": "prompt", "prompt": PROMPT, "trace": true})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
+}
+
+/// Слияние вердикта: модель ответила не по схеме — детерминированный выбор, итог `fallback`
+/// (причина — в первой строке и в журнале); модель сняла всё — уверенный первый остаётся.
+#[tokio::test]
+async fn deep_fallback_and_protected() {
+    let a = server("fallback").await;
+    let m = MockModel::start();
+    connect(&a, &m, json!({})).await;
+    let (note, _) = memory(&a).await;
+    m.push(MockReply::chat("не JSON"));
+    m.push(MockReply::chat("снова не JSON"));
+    let j = recall(&a, "s-fb", deep(PROMPT)).await;
+    assert_eq!(j["preprocess"]["outcome"], "fallback", "{j}");
+    let text = j["text"].as_str().unwrap();
+    assert!(
+        text.starts_with(
+            "ZeroAIMemory: к запросу — лучшие совпадения поиска (ответ модели не по схеме; 2 \
+             фрагмента, показано"
+        ),
+        "{text}"
+    );
+    assert!(text.contains(UNIT_NOTE), "{text}");
+    assert_eq!(j["items"][0]["id"], format!("n:{note}"));
+    let r = a.adm(Method::GET, "/api/v1/works/calls", None, None).await;
+    let c = r.json()["calls"][0].clone();
+    assert_eq!(c["outcome"], "fallback", "{c}");
+    assert_eq!(c["preprocess"]["reason"], "bad_json", "{c}");
+    // модель сняла всё: первый — уверенный (покрытие и отрыв), он остаётся, итог `ok`
+    m.push(step(json!({"relevant": []})));
+    let j = recall(&a, "s-prot", deep(PROMPT)).await;
+    assert_eq!(j["preprocess"]["outcome"], "ok", "{j}");
+    assert!(j["preprocess"]["selected"].as_u64().unwrap() >= 1, "{j}");
+    assert!(j["text"].as_str().unwrap().contains(UNIT_NOTE), "{j}");
 }
 
 /// M8.4: справка укладывается в место канала агента — `output_limit` запроса хука (канал минус
-/// отложенный вывод): на байт меньше полной — вторая выдержка уходит в «ещё не читано», обе
-/// справки — целыми строками; места нет и на одну выдержку — итог `empty`, а обычные подсказки —
-/// в том же пределе.
+/// отложенный вывод): на байт меньше полной — второй фрагмент уходит в «ещё найдено», справка —
+/// целыми строками; места нет и на один фрагмент — итог `empty`, а обычные подсказки — в том же
+/// пределе.
 #[tokio::test]
 async fn deep_brief_fits_output_limit() {
     let a = server("room").await;
     let m = MockModel::start();
     connect(&a, &m, json!({})).await;
     let (_, insight) = memory(&a).await;
-    three_steps(&m);
+    verdict_reply(&m);
     let full = recall(&a, "s-full", deep(PROMPT)).await["text"]
         .as_str()
         .unwrap()
         .to_string();
     assert!(full.contains(UNIT_INSIGHT), "{full}");
-    three_steps(&m);
+    verdict_reply(&m);
     let mut body = deep(PROMPT);
     body["output_limit"] = json!({"unit": "bytes", "max": full.len() - 1});
     let j = recall(&a, "s-room", body).await;
@@ -428,11 +509,11 @@ async fn deep_brief_fits_output_limit() {
         "{text}"
     );
     assert!(
-        text.ends_with(&format!("ещё не читано: i:{insight}.\n")),
+        text.ends_with(&format!("ещё найдено: i:{insight}.\n")),
         "{text}"
     );
-    // символы (Claude Code): на символ меньше полной — так же без второй выдержки
-    three_steps(&m);
+    // символы (Claude Code): на символ меньше полной — так же без второго фрагмента
+    verdict_reply(&m);
     let mut body = deep(PROMPT);
     let chars = full.chars().count() - 1;
     body["output_limit"] = json!({"unit": "chars", "max": chars});
@@ -440,16 +521,16 @@ async fn deep_brief_fits_output_limit() {
     let text = j["text"].as_str().unwrap();
     assert!(text.chars().count() <= chars, "{text}");
     assert_eq!(j["preprocess"]["selected"], 1, "{j}");
-    // места нет и на одну выдержку — `empty`, обычные подсказки в том же пределе
-    three_steps(&m);
+    // места нет и на один фрагмент — `empty`, обычные подсказки в том же пределе
+    verdict_reply(&m);
     let mut body = deep(PROMPT);
-    body["output_limit"] = json!({"unit": "bytes", "max": 60});
+    body["output_limit"] = json!({"unit": "bytes", "max": 100});
     let j = recall(&a, "s-tiny", body).await;
     assert_eq!(j["preprocess"]["outcome"], "empty", "{j}");
-    assert!(j["text"].as_str().unwrap().len() <= 60, "{j}");
+    assert!(j["text"].as_str().unwrap().len() <= 100, "{j}");
 }
 
-/// Контрольная группа A/B (M6 §12): цикл идёт, выдача пустая.
+/// Контрольная группа A/B (M6 §12): отбор и вердикт идут, выдача пустая.
 #[tokio::test]
 async fn deep_holdout_empty() {
     let a = server("holdout").await;
@@ -461,17 +542,17 @@ async fn deep_holdout_empty() {
     zam_store::set_holdout(&admin_db(&a).await, "s-hold", true)
         .await
         .unwrap();
-    three_steps(&m);
+    verdict_reply(&m);
     let j = recall(&a, "s-hold", deep(PROMPT)).await;
     assert_eq!(j["holdout"], true, "{j}");
     assert_eq!(j["text"], "", "{j}");
     assert!(j["items"].as_array().unwrap().is_empty());
     assert_eq!(j["preprocess"]["outcome"], "ok", "{j}");
-    assert_eq!(m.count(), 3);
+    assert_eq!(m.count(), 1);
 }
 
-/// §6: модель упала — обычные подсказки и строка «недоступен» раз за сессию; медленная —
-/// ответ в срок `budget_ms`, итог `timeout`.
+/// §6: модель упала или медленная — справка-страховка из детерминированного отбора в срок
+/// (причина — в первой строке); ничего не найдено — обычные подсказки без обращения к модели.
 #[tokio::test]
 async fn deep_model_down_and_slow() {
     let a = server("down").await;
@@ -480,33 +561,30 @@ async fn deep_model_down_and_slow() {
     memory(&a).await;
     m.set_default(MockReply::raw(500, "{}"));
     let j = recall(&a, "s-down", deep(PROMPT)).await;
-    assert_eq!(j["preprocess"]["outcome"], "model_error", "{j}");
+    assert_eq!(j["preprocess"]["outcome"], "fallback", "{j}");
     let text = j["text"].as_str().unwrap();
     assert!(
-        text.starts_with(
-            "ZeroAIMemory: препроцессинг недоступен (модель не отвечает) — обычные \
-                          подсказки"
-        ),
+        text.starts_with("ZeroAIMemory: к запросу — лучшие совпадения поиска (модель не отвечает;"),
         "{text}"
     );
-    let j = recall(&a, "s-down", deep(PROMPT)).await;
-    assert_eq!(j["preprocess"]["outcome"], "model_error", "{j}");
-    assert!(
-        !j["text"].as_str().unwrap().contains("недоступен"),
-        "раз за сессию: {j}"
-    );
-    // медленная модель: срок жёсткий
+    assert!(text.contains(UNIT_NOTE), "{text}");
+    // ничего не найдено — порог не пройден, модель не спрашивается
+    let before = m.count();
+    let j = recall(&a, "s-down", deep("зюзябрус фрымбрус глокрус куздрус")).await;
+    assert_eq!(j["preprocess"]["outcome"], "empty", "{j}");
+    assert_eq!(m.count(), before);
+    // медленная модель: срок жёсткий, справка-страховка
     m.set_default(MockReply::chat("{}").delay(Duration::from_secs(9)));
     let started = Instant::now();
     let j = recall(&a, "s-slow", deep(PROMPT)).await;
     let took = started.elapsed();
-    assert_eq!(j["preprocess"]["outcome"], "timeout", "{j}");
+    assert_eq!(j["preprocess"]["outcome"], "fallback", "{j}");
     assert!(took < Duration::from_millis(7000), "{took:?}");
     assert!(
         j["text"]
             .as_str()
             .unwrap()
-            .starts_with("ZeroAIMemory: препроцессинг недоступен (не уложился в срок)"),
+            .contains("(модель не уложилась в срок;"),
         "{j}"
     );
     let db = admin_db(&a).await;
@@ -519,7 +597,7 @@ async fn deep_model_down_and_slow() {
         .map(|c| c.outcome.as_str())
         .collect();
     assert_eq!(outcomes.len(), 3, "{outcomes:?}");
-    assert!(outcomes.contains(&"timeout") && outcomes.contains(&"model_error"));
+    assert!(outcomes.contains(&"fallback") && outcomes.contains(&"empty"));
 }
 
 /// `off` (настройка выключена) — обычный `prompt` с предупреждением; короткий запрос и
@@ -541,7 +619,7 @@ async fn deep_off_skipped_and_hooks() {
     let j = recall(&a, "s-off", json!({"event": "session_start"})).await;
     assert_eq!(
         j["hooks"]["preprocess"],
-        json!({"on": false, "budget_ms": 30000}),
+        json!({"on": false, "budget_ms": 12000}),
         "{j}"
     );
     connect(&a, &m, json!({"budget_ms": 45000})).await;
@@ -581,7 +659,7 @@ async fn mcp_recall_deep() {
     let m = MockModel::start();
     connect(&a, &m, json!({})).await;
     memory(&a).await;
-    three_steps(&m);
+    verdict_reply(&m);
     let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
         "name": "memory_recall",
         "arguments": {"event": "prompt", "deep": true, "prompt": PROMPT}}});
@@ -612,5 +690,5 @@ async fn mcp_recall_deep() {
         text.contains(UNIT_NOTE) && text.contains(UNIT_INSIGHT),
         "{text}"
     );
-    assert_eq!(m.count(), 3);
+    assert_eq!(m.count(), 1);
 }
