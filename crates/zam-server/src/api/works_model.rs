@@ -18,6 +18,15 @@
 //!   текста пакета и ответа; у строки ответа, не разобранного как JSON (работа `bad_json`), —
 //!   `json_error`: причина этой попытки без текста ответа (M7.7, признак `works_result_reasons`).
 //!
+//! - С M8.4 (локальный препроцессинг запроса): `POST /preprocess/model/test[?user=]` — та же
+//!   проверка подключения препроцессинга ([`preprocess_test`]): своё `preprocess.model` — без
+//!   паузы исполнителя ([`crate::works::conn::test_with`]), без своего — подключение внутренних
+//!   работ (как `POST /works/model/test`); ответы и отказы — те же (нет ни своего, ни
+//!   `works.model` — 422). Строки журнала `kind = preprocess` в `GET /works/calls` несут поле
+//!   `preprocess` — сводку запуска ([`crate::preprocess::client::RunSummary`]: `prompt` — первые
+//!   80 символов запроса, `steps`, `sources`, `selected`, `reason?`, `note_dropped`, `total_ms`,
+//!   `conn`), `run` у них — `null`.
+//!
 //! Пользователь запроса — как у очереди ([`super::works::works_user`]: `?user=` чужого — только
 //! администратору, без него — пользователь запроса, у администратора — `X-Zam-User` или он сам),
 //! но только человеку: по токену — 403.
@@ -36,6 +45,7 @@ use super::query;
 use crate::app::AppState;
 use crate::auth::{Client, Principal};
 use crate::error::ApiError;
+use crate::preprocess::client::RunSummary;
 use crate::works::NightCtx;
 use crate::works::conn::{self, TestRefusal};
 
@@ -88,7 +98,33 @@ pub async fn test(
     }
     let ctx = NightCtx::new(st.clone());
     let ip = client.ip.to_string();
-    match conn::test_connection(&ctx, user, &p.actor(), Some(&ip)).await {
+    refusal(conn::test_connection(&ctx, user, &p.actor(), Some(&ip)).await)
+}
+
+/// `POST /preprocess/model/test[?user=]` → как `POST /works/model/test` (см. модуль).
+pub async fn preprocess_test(
+    State(st): State<AppState>,
+    client: Client,
+    p: Principal,
+    headers: HeaderMap,
+    q: Result<Query<UserQuery>, QueryRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let q = query(q)?;
+    let user = target_user(&st, &p, &headers, q.user.as_deref()).await?;
+    if !st.works().enabled {
+        return Err(ApiError::WorksDisabled(
+            crate::api::works::WORKS_DISABLED_DETAIL.into(),
+        ));
+    }
+    let (pre, _) = crate::preprocess::settings::load(&st.system, user).await?;
+    let ctx = NightCtx::new(st.clone());
+    let ip = client.ip.to_string();
+    refusal(conn::test_with(&ctx, user, pre.model, &p.actor(), Some(&ip)).await)
+}
+
+/// Ответ проверки подключения: итог — 200, отказ — код по виду отказа.
+fn refusal(r: Result<conn::TestOutcome, TestRefusal>) -> Result<Json<Value>, ApiError> {
+    match r {
         Ok(out) => Ok(Json(out.to_json())),
         // `model_access = "off"` — тот же вид, что `enabled = false` (финальное ревью M7.3,
         // Minor 5): клиент разбирает один тип проблемы, причина — в `detail`
@@ -131,8 +167,18 @@ fn call_json(c: &CallRow, bad: &HashMap<Id, Value>) -> Value {
             }
             f
         });
+    // строка препроцессинга (M8.4): сводка запуска — полем `preprocess`, `run` — `null`
+    let summary = (c.kind == crate::preprocess::JOURNAL_KIND)
+        .then(|| c.run.as_deref().and_then(RunSummary::parse))
+        .flatten();
+    let run = if summary.is_some() {
+        None
+    } else {
+        c.run.clone()
+    };
     json!({
         "json_error": json_error,
+        "preprocess": summary,
         "ts": zam_store::time::fmt_ts(c.ts),
         "work": c.work_id.map(|id| format!("j:{id}")),
         "kind": c.kind,
@@ -146,7 +192,7 @@ fn call_json(c: &CallRow, bad: &HashMap<Id, Value>) -> Value {
         "http_status": c.http_status,
         "external": c.external,
         "items": c.items,
-        "run": c.run,
+        "run": run,
     })
 }
 

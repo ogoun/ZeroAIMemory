@@ -267,6 +267,10 @@ fn service_routes(cfg: &ServerConfig) -> Router<AppState> {
         )
         // подключённая модель исполнителя (M7.3 §6.2 пп. 8, 9): только человек, токену — 403
         .route("/api/v1/works/model/test", post(works_model::test))
+        .route(
+            "/api/v1/preprocess/model/test",
+            post(works_model::preprocess_test),
+        )
         .route("/api/v1/works/calls", get(works_model::calls))
         // очередь внутренних работ (M7.3 §6.3): итог — пробы и предложения, не знания (вне
         // `memory_routes`); ручной запуск — только человек
