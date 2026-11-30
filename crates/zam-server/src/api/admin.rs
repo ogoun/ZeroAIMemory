@@ -7,10 +7,12 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use zam_core::{Id, mask_token};
+use std::collections::{HashMap, HashSet};
+
+use zam_core::{Id, SolutionGuid, mask_token};
 use zam_store::system::{AuditAction, AuditFilter};
 use zam_store::time::fmt_ts;
-use zam_store::{Access, AuditRow, TokenInfo, User};
+use zam_store::{Access, AuditRow, TokenInfo, TokenScope, User};
 
 use crate::agent_setup::{self, AgentKind, Lang};
 use crate::app::AppState;
@@ -41,7 +43,36 @@ fn user_json(u: &User, tokens: usize) -> Value {
 }
 
 /// Без секрета: только префикс.
-pub(crate) fn token_json(t: &TokenInfo) -> Value {
+/// Имена решений реестра по GUID — для `scope` списков токенов (одно чтение на ответ).
+pub(crate) async fn solution_names(
+    st: &AppState,
+) -> Result<HashMap<SolutionGuid, String>, ApiError> {
+    Ok(st
+        .system
+        .list_solutions()
+        .await?
+        .into_iter()
+        .map(|i| (i.guid, i.name))
+        .collect())
+}
+
+/// `scope` токена в ответе (M8.2 §1.3): `null` — «всё», иначе `{solutions: [{guid, name}],
+/// knowledge}`; имя решения, которого уже нет в реестре, — `null`.
+fn scope_json(scope: Option<&TokenScope>, names: &HashMap<SolutionGuid, String>) -> Value {
+    match scope {
+        None => Value::Null,
+        Some(sc) => json!({
+            "solutions": sc
+                .solutions
+                .iter()
+                .map(|g| json!({"guid": g, "name": names.get(g)}))
+                .collect::<Vec<_>>(),
+            "knowledge": sc.knowledge,
+        }),
+    }
+}
+
+pub(crate) fn token_json(t: &TokenInfo, names: &HashMap<SolutionGuid, String>) -> Value {
     json!({
         "id": t.id,
         "user_id": t.user_id,
@@ -52,7 +83,38 @@ pub(crate) fn token_json(t: &TokenInfo) -> Value {
         "last_used_at": t.last_used_at.map(fmt_ts),
         "last_ip": t.last_ip,
         "revoked_at": t.revoked_at.map(fmt_ts),
+        "scope": scope_json(t.scope.as_ref(), names),
     })
+}
+
+/// Имена решений — только если у какого-то токена есть область.
+async fn names_for(
+    st: &AppState,
+    tokens: &[&TokenInfo],
+) -> Result<HashMap<SolutionGuid, String>, ApiError> {
+    if tokens.iter().any(|t| t.scope.is_some()) {
+        solution_names(st).await
+    } else {
+        Ok(HashMap::new())
+    }
+}
+
+/// Список токенов в ответе (`GET /auth/tokens`, `GET /admin/users/{id}/tokens`).
+pub(crate) async fn tokens_json(st: &AppState, tokens: &[TokenInfo]) -> Result<Value, ApiError> {
+    let names = names_for(st, &tokens.iter().collect::<Vec<_>>()).await?;
+    Ok(Value::Array(
+        tokens.iter().map(|t| token_json(t, &names)).collect(),
+    ))
+}
+
+/// Выпущенный токен в ответе `{info, plaintext}`.
+pub(crate) async fn issued_json(
+    st: &AppState,
+    info: &TokenInfo,
+    plain: &str,
+) -> Result<Value, ApiError> {
+    let names = names_for(st, &[info]).await?;
+    Ok(json!({ "info": token_json(info, &names), "plaintext": plain }))
 }
 
 fn audit_json(r: &AuditRow) -> Value {
@@ -140,7 +202,7 @@ pub async fn create_user(
         StatusCode::CREATED,
         Json(json!({
             "user": user_json(&user, 1),
-            "token": { "info": token_json(&info), "plaintext": plain },
+            "token": issued_json(&st, &info, &plain).await?,
         })),
     ))
 }
@@ -250,6 +312,8 @@ pub(crate) async fn audit_token_issue(
                 "token": mask_token(plain),
                 "name": info.name,
                 "access": info.access.as_str(),
+                // область (M8.2 §1.1): GUID решений и признак Knowledge, не секрет
+                "scope": info.scope,
             }),
         )
         .await?;
@@ -264,7 +328,7 @@ pub async fn list_tokens(
     let id = parse_id(&id)?;
     require_user(&st, id).await?;
     let tokens = st.system.list_tokens(id).await?;
-    Ok(Json(Value::Array(tokens.iter().map(token_json).collect())))
+    Ok(Json(tokens_json(&st, &tokens).await?))
 }
 
 #[derive(Deserialize)]
@@ -275,14 +339,39 @@ struct IssueToken {
     /// для совместимости старых клиентов.
     #[serde(default)]
     human: bool,
+    /// Область токена (M8.2 §1.3); нет поля или `null` — «всё».
+    #[serde(default)]
+    scope: Option<IssueScope>,
+}
+
+/// Поле `scope` выпуска: `{solutions: [guid], knowledge: bool}` (нет поля — пусто и `false`).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct IssueScope {
+    #[serde(default)]
+    solutions: Vec<String>,
+    #[serde(default)]
+    knowledge: bool,
+}
+
+/// Разобранное тело выпуска токена.
+pub(crate) struct Issue {
+    pub name: String,
+    pub access: Access,
+    pub scope: Option<IssueScope>,
 }
 
 /// Отказ в выпуске человеческого токена (§11.4).
 pub(crate) const HUMAN_TOKEN_REMOVED: &str =
     "человеческие токены упразднены (решение владельца 2026-10-26): подтверждайте в WebUI";
 
-/// Тело выпуска токена `{name, access?}` → имя и режим (`human: true` — 400, §11.4).
-pub(crate) fn parse_issue(body: &Bytes) -> Result<(String, Access), ApiError> {
+/// 400 выпуска токена «ни к чему» (M8.2 §1.3).
+pub(crate) const TOKEN_SCOPE_EMPTY: &str = "scope: токен ни к чему — выберите проекты или \
+     глобальную область (Knowledge); без поля scope — токен на всё";
+
+/// Тело выпуска токена `{name, access?, scope?}` (`human: true` — 400, §11.4). Область
+/// проверяется отдельно ([`check_scope`]): ей нужен пользователь токена.
+pub(crate) fn parse_issue(body: &Bytes) -> Result<Issue, ApiError> {
     let req: IssueToken = parse_body(body)?;
     if req.human {
         return Err(ApiError::BadRequest(HUMAN_TOKEN_REMOVED.into()));
@@ -293,7 +382,63 @@ pub(crate) fn parse_issue(body: &Bytes) -> Result<(String, Access), ApiError> {
         Some("ro") => Access::Ro,
         Some(_) => return Err(ApiError::BadRequest("access: допустимо rw или ro".into())),
     };
-    Ok((name, access))
+    Ok(Issue {
+        name,
+        access,
+        scope: req.scope,
+    })
+}
+
+/// Область выпуска для пользователя `user` (M8.2 §1.3): `None` — «всё»; не GUID — 400;
+/// пустой список решений без Knowledge — 400 [`TOKEN_SCOPE_EMPTY`]; неизвестное решение или
+/// решение без доступа пользователя (не владелец и не одобренный участник) — 400 с перечнем.
+/// Повторы GUID убираются, порядок — как в запросе.
+pub(crate) async fn check_scope(
+    st: &AppState,
+    user: Id,
+    raw: Option<IssueScope>,
+) -> Result<Option<TokenScope>, ApiError> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let mut solutions: Vec<SolutionGuid> = Vec::with_capacity(raw.solutions.len());
+    for g in &raw.solutions {
+        let guid: SolutionGuid = g.trim().parse().map_err(|_| {
+            ApiError::BadRequest(format!(
+                "scope.solutions: «{g}» — не GUID решения (UUID с дефисами)"
+            ))
+        })?;
+        if !solutions.contains(&guid) {
+            solutions.push(guid);
+        }
+    }
+    let scope = TokenScope {
+        solutions,
+        knowledge: raw.knowledge,
+    };
+    if scope.is_empty() {
+        return Err(ApiError::BadRequest(TOKEN_SCOPE_EMPTY.into()));
+    }
+    let own: HashSet<SolutionGuid> = st
+        .system
+        .accessible_solutions(user)
+        .await?
+        .into_iter()
+        .map(|(i, _)| i.guid)
+        .collect();
+    let bad: Vec<String> = scope
+        .solutions
+        .iter()
+        .filter(|g| !own.contains(*g))
+        .map(|g| g.to_string())
+        .collect();
+    if !bad.is_empty() {
+        return Err(ApiError::BadRequest(format!(
+            "scope.solutions: нет решения или доступа пользователя к нему: {}",
+            bad.join(", ")
+        )));
+    }
+    Ok(Some(scope))
 }
 
 pub async fn issue_token(
@@ -304,18 +449,22 @@ pub async fn issue_token(
     body: Bytes,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     let id = parse_id(&id)?;
-    let (name, access) = parse_issue(&body)?;
+    let req = parse_issue(&body)?;
     let user = require_user(&st, id).await?;
     if user.disabled_at.is_some() {
         return Err(ApiError::conflict(
             "пользователь отключён: токен выпустить нельзя",
         ));
     }
-    let (info, plain) = st.system.issue_token(id, &name, access).await?;
+    let scope = check_scope(&st, id, req.scope).await?;
+    let (info, plain) = st
+        .system
+        .issue_token_scoped(id, &req.name, req.access, scope)
+        .await?;
     audit_token_issue(&st, ACTOR, &info, &plain, &client.ip.to_string()).await?;
     Ok((
         StatusCode::CREATED,
-        Json(json!({ "info": token_json(&info), "plaintext": plain })),
+        Json(issued_json(&st, &info, &plain).await?),
     ))
 }
 

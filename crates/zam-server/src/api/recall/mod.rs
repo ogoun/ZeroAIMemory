@@ -185,6 +185,9 @@
 //!   и чужой Knowledge не подмешиваются никогда; решение без доступа исключается с
 //!   `warnings: ["solution access pending|rejected|revoked"]`, недоступная база владельца —
 //!   `solution unavailable`. Решение — `solution` тела (не GUID — 400) или `X-Zam-Solution`;
+//!   решение вне области ограниченного токена — 403 `/problems/token-scope` (M8.2 §1.4: хук
+//!   `session-start` называет агенту нужный токен; любое событие — проект сессии один)
+//!   **[решение исполнителя M8.2]**, Knowledge и чужие решения вне области — молча без них;
 //! - **срок сбора**: у хука — бюджет сервера `recall.timeout_ms` (200), у явного вызова —
 //!   `max(recall.max_timeout_ms, recall.timeout_ms)` (по умолчанию 2000; `collect_timeout`,
 //!   M6.6 §5.1). Хук — запрос без происхождения MCP с событием `session_start | prompt |
@@ -1463,8 +1466,15 @@ async fn environment_cands(
     let Some(items) = health.soft(i, r)? else {
         return Ok(Vec::new());
     };
+    // личный Vault (`scope = 'knowledge'`) — по признаку Knowledge области токена (M8.2 §1.2):
+    // Knowledge нет в личной цели — только у токена без глобальной области
+    let knowledge = health.targets()[i]
+        .spaces
+        .iter()
+        .any(|s| s.kind == SpaceKind::Knowledge);
     Ok(items
         .iter()
+        .filter(|m| knowledge || m.scope != zam_store::VaultScope::Knowledge)
         .map(|m| Cand {
             target: i,
             tref: TargetRef {
@@ -4217,6 +4227,12 @@ pub(crate) async fn recall_with(
     if req.solution.is_some() {
         // решение тела сильнее заголовка
         sh.remove(SOLUTION_HEADER);
+    }
+    // проект запроса вне области токена (M8.2 §1.4): 403 `/problems/token-scope` — хук
+    // `session-start` называет агенту, какой токен нужен; прочие пространства вне области
+    // `resolve_targets` исключает молча
+    if let Some(g) = super::search::targets::request_solution(req.solution.as_deref(), &sh)? {
+        super::scope::require_solution_in_scope(&st, &p, g.as_str()).await?;
     }
     let scope = ScopeReq {
         solution: req.solution.clone(),

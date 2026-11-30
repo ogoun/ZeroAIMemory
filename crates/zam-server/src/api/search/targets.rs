@@ -19,6 +19,10 @@
 //! - Недоступная база владельца (не открылась, пространство решения не читается) — решение
 //!   пропускается с WARN в журнал и `warnings: ["solution unavailable"]`
 //!   **[решение исполнителя]**; поиск по остальным базам продолжается.
+//! - **Область токена** (M8.2 §1.2): решения и Knowledge вне области ограниченного токена молча
+//!   исключаются (без 403); решение запроса (`scope.solution`, `X-Zam-Solution`) вне области —
+//!   ещё `warnings: ["solution outside token scope"]` **[решение исполнителя M8.2]**. `/recall`
+//!   с таким решением отвечает 403 `/problems/token-scope` раньше (спецификация §1.4).
 use axum::http::HeaderMap;
 use serde::Deserialize;
 use zam_core::{Id, SolutionGuid};
@@ -27,7 +31,7 @@ use zam_store::{
 };
 
 use super::super::scope::{
-    Role, SpaceRef, find_space, skip_foreign, solution_space, token_can_read,
+    Role, SpaceRef, find_space, scope_allows_solution, skip_foreign, solution_space, token_can_read,
 };
 use super::SOLUTION_HEADER;
 use crate::app::AppState;
@@ -36,6 +40,9 @@ use crate::error::ApiError;
 
 /// Предупреждение: база владельца решения недоступна, решение пропущено.
 pub const WARN_SOLUTION_UNAVAILABLE: &str = "solution unavailable";
+
+/// Предупреждение (M8.2 §1.2): решение запроса вне области токена — исключено молча, без 403.
+pub const WARN_TOKEN_SCOPE: &str = "solution outside token scope";
 
 /// `scope` запроса поиска.
 #[derive(Deserialize, Default)]
@@ -123,6 +130,7 @@ pub async fn resolve_targets(
     let human_ok = p.is_human() && sc.include_human;
     let mut personal: Vec<Space> = Vec::new();
     let mut foreign: Vec<Foreign> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
     if let Some(list) = &sc.spaces {
         for raw in list {
             // неизвестная форма или пространство — просто не добавляется
@@ -151,7 +159,14 @@ pub async fn resolve_targets(
             }
         }
     } else {
-        if let Some(g) = request_solution(sc.solution.as_deref(), h)? {
+        let explicit = request_solution(sc.solution.as_deref(), h)?;
+        // решение запроса вне области токена (M8.2 §1.2): исключается с предупреждением
+        if let Some(g) = explicit.as_ref()
+            && !scope_allows_solution(p, g.as_str())
+        {
+            warnings.push(WARN_TOKEN_SCOPE.into());
+        }
+        if let Some(g) = explicit {
             match get_solution(&db, g.as_str()).await? {
                 Some(s) => personal.push(s),
                 None => foreign.push(Foreign::Guid(g)),
@@ -176,12 +191,13 @@ pub async fn resolve_targets(
             }
         }
     }
+    // область токена (M8.2 §1.2) — тем же `token_can_read`: решения и Knowledge вне неё молча
+    // исключаются
     personal.retain(|s| token_can_read(p, s) && (s.kind != SpaceKind::Human || human_ok));
     personal.sort_by_key(|s| s.id);
     personal.dedup_by_key(|s| s.id);
 
     let mut targets: Vec<SearchTarget> = Vec::new();
-    let mut warnings: Vec<String> = Vec::new();
     if !personal.is_empty() {
         targets.push(SearchTarget {
             owner: user.id,
@@ -203,8 +219,10 @@ pub async fn resolve_targets(
                 None => continue,
             },
         };
-        // своё решение не нашлось в личной базе (пространство пропало) или уже добавлено
+        // своё решение не нашлось в личной базе (пространство пропало) или уже добавлено; чужое
+        // вне области токена (M8.2 §1.2) — молча не ищется
         if info.owner_id == user.id
+            || !scope_allows_solution(p, info.guid.as_str())
             || targets
                 .iter()
                 .any(|t| t.solution.as_ref().is_some_and(|s| s.guid == info.guid))

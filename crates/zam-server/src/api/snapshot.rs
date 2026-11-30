@@ -430,6 +430,10 @@ pub async fn put(
     let (masked, depth_capped) = remask_data(&mut data);
     cap_lengths(&mut data);
     let db = requester_db(&st, &p, &headers).await?;
+    // снимок сессии проекта вне области токена (M8.2 §1.2) — 403 `token-scope`
+    if let Some(s) = get_session(&db, &id).await? {
+        super::sessions::session_in_scope(&st, &p, &s).await?;
+    }
     data.task_id = claimed_task(&st, &p, &headers, &db, &id).await;
     let mut row = SnapshotRow {
         session_id: id,
@@ -493,6 +497,10 @@ pub async fn get(
 ) -> Result<Json<SnapshotRow>, ApiError> {
     let db = requester_db(&st, &p, &headers).await?;
     let mut row = get_snapshot(&db, &id).await?.ok_or(ApiError::NotFound)?;
+    // снимок сессии проекта вне области токена (M8.2 §1.2) — 403 `token-scope`
+    if let Some(s) = get_session(&db, &id).await? {
+        super::sessions::session_in_scope(&st, &p, &s).await?;
+    }
     // перемаскировка при выдаче (финальное ревью M7.1, M-2): снимок, загруженный прежними
     // правилами сканера, — по нынешним (исходника на сервере нет: маска и человеку)
     remask_data(&mut row.data);

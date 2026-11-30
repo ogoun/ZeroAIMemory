@@ -313,7 +313,17 @@ pub async fn list(
     let user = works_user(&st, &p, &headers, q.user.as_deref()).await?;
     let db = st.users.get(user).await?;
     store::expire(&db, zam_store::time::now()).await?;
-    let works = store::list(&db, state, kind, limit).await?;
+    // ограниченный токен (M8.2 §1.2) — работы пространств его области: отбор после чтения с
+    // наибольшим пределом, затем `limit`
+    let filter = super::scope::ScopeFilter::of(&p, &db).await?;
+    let works = if filter.is_limited() {
+        let mut all = store::list(&db, state, kind, LIST_LIMIT_MAX).await?;
+        all.retain(|w| filter.allows(w.space_id));
+        all.truncate(limit);
+        all
+    } else {
+        store::list(&db, state, kind, limit).await?
+    };
     let u = settings::load(&st.system, user).await?;
     let mask = agent_view::masks(&p);
     let places = Places::of(&db, &works).await?;

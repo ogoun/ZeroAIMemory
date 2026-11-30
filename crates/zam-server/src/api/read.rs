@@ -44,8 +44,10 @@
 //!   `total_tokens` — оценка выданного;
 //! - ошибка по элементу лежит в самом элементе, ответ остаётся 200: `error` —
 //!   `not_found` (нет, удалён, Human по токену, Vault, чужая база вне решения, неизвестная
-//!   секция), `forbidden`, `solution_access` (+ `state`, `agent_solution_id`), `invalid`
-//!   (папка без текста, неоднозначная секция, некорректный путь). Сбой хранилища — 500;
+//!   секция), `forbidden`, `solution_access` (+ `state`, `agent_solution_id`), `token_scope`
+//!   (M8.2 §1.2: проект или Knowledge вне области токена; `detail` — какой токен нужен, у
+//!   проекта — `agent_solution_id`), `invalid` (папка без текста, неоднозначная секция,
+//!   некорректный путь). Сбой хранилища — 500;
 //! - **`session_seen`** (§6.3, решение контроллера R10/R11): сессия — `session_id` из тела
 //!   или `X-Zam-Session`, лежит в базе пользователя запроса. Цель отмечается целиком
 //!   (`part = WHOLE_TARGET`, ревизия выданного текста) только когда отдан **полный текст L2
@@ -211,6 +213,15 @@ impl From<ApiError> for Failure {
                 code: "solution_access",
                 detail: None,
                 extra: vec![("state", json!(state)), ("agent_solution_id", json!(guid))],
+            }),
+            // область токена (M8.2 §1.2): элемент вне проектов токена — ошибка элемента с
+            // пояснением, какой токен нужен, а не сбой всего чтения
+            ApiError::TokenScope { detail, guid } => Failure::Item(Fail {
+                code: "token_scope",
+                detail: Some(detail),
+                extra: guid
+                    .map(|g| vec![("agent_solution_id", json!(g))])
+                    .unwrap_or_default(),
             }),
             ApiError::BadRequest(m) | ApiError::Unprocessable(m) => {
                 Failure::Item(Fail::new("invalid", Some(m)))

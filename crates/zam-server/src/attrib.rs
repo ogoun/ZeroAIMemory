@@ -165,6 +165,7 @@ mod tests {
             token_id: zam_core::Id::new(),
             user_id: zam_core::Id::new(),
             access: zam_store::Access::Rw,
+            scope: None,
         });
         let a = attribution(&tok, &HeaderMap::new(), None).unwrap();
         assert_eq!(a.author_kind, AuthorKind::Agent);

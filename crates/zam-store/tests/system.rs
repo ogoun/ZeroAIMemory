@@ -471,3 +471,123 @@ async fn user_settings_roundtrip() {
         .unwrap_err();
     assert!(matches!(err, StoreError::NotFound), "{err:?}");
 }
+
+/// Область токена (M8.2 §1.1): выпуск с областью хранит JSON `tokens.scope` и отдаёт её в
+/// списке и при проверке; выпуск без области — `NULL` («всё»).
+#[tokio::test]
+async fn token_scope_round_trip() {
+    use zam_core::SolutionGuid;
+    use zam_store::TokenScope;
+    let (dd, s) = store("token-scope").await;
+    let u = s.create_user("ivan", false).await.unwrap();
+    let g = SolutionGuid::new_v7();
+    let scope = TokenScope {
+        solutions: vec![g.clone()],
+        knowledge: false,
+    };
+    let (info, plain) = s
+        .issue_token_scoped(u.id, "scoped", Access::Rw, Some(scope.clone()))
+        .await
+        .unwrap();
+    assert_eq!(info.scope.as_ref(), Some(&scope));
+    let a = s.verify_token(&plain, None).await.unwrap().unwrap();
+    assert_eq!(a.scope.as_deref(), Some(&scope));
+    assert!(a.scope.as_ref().unwrap().allows_solution(g.as_str()));
+    assert!(!scope.allows_solution(SolutionGuid::new_v7().as_str()));
+    assert!(!scope.allows_solution("не-guid"));
+    let (_, all) = s.issue_token(u.id, "all", Access::Rw).await.unwrap();
+    assert!(
+        s.verify_token(&all, None)
+            .await
+            .unwrap()
+            .unwrap()
+            .scope
+            .is_none()
+    );
+    let list = s.list_tokens(u.id).await.unwrap();
+    assert_eq!(list[0].scope.as_ref(), Some(&scope));
+    assert!(list[1].scope.is_none());
+    let stored: Option<String> = raw(&dd)
+        .query_row(
+            "SELECT scope FROM tokens WHERE id = ?1",
+            [info.id.to_string()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_str(&stored.unwrap()).unwrap();
+    assert_eq!(
+        v,
+        serde_json::json!({"solutions": [g.as_str()], "knowledge": false})
+    );
+    // колонка принимает только JSON
+    let bad = raw(&dd).execute(
+        "UPDATE tokens SET scope = 'не json' WHERE id = ?1",
+        [info.id.to_string()],
+    );
+    assert!(bad.is_err());
+    assert!(
+        TokenScope {
+            solutions: vec![],
+            knowledge: false
+        }
+        .is_empty()
+    );
+}
+
+/// Миграция 0008 (M8.2): токены базы прежней схемы (версия 7) — «всё», проверка и список
+/// работают как раньше; новые токены с областью выпускаются в той же базе.
+#[tokio::test]
+async fn token_scope_migration_keeps_old_tokens() {
+    use zam_store::{Db, SYSTEM_MIGRATIONS};
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("system-token-scope-mig");
+    let _ = std::fs::remove_dir_all(&dir);
+    let dd = DataDir::open(&dir).unwrap();
+    let user = Id::new();
+    let nt = zam_core::generate_token();
+    let plain = nt.plaintext.clone();
+    {
+        let db = Db::open(&dd.system_db(), &SYSTEM_MIGRATIONS[..7]).unwrap();
+        db.write(move |tx| {
+            tx.execute(
+                "INSERT INTO users (id, name, created_at) VALUES (?1, 'ivan', ?2)",
+                rusqlite::params![user, "2026-11-01T00:00:00.000000Z"],
+            )?;
+            tx.execute(
+                "INSERT INTO tokens (id, user_id, name, prefix, secret_hash, access, created_at)
+                 VALUES (?1, ?2, 'old', ?3, ?4, 'ro', ?5)",
+                rusqlite::params![
+                    Id::new(),
+                    user,
+                    nt.prefix,
+                    nt.secret_hash,
+                    "2026-11-01T00:00:00.000000Z"
+                ],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+    let s = SystemStore::open(&dd).unwrap();
+    let ver: u32 = raw(&dd)
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(ver, SYSTEM_MIGRATIONS.len() as u32);
+    let a = s.verify_token(&plain, None).await.unwrap().unwrap();
+    assert_eq!((a.user_id, a.access, a.scope), (user, Access::Ro, None));
+    let list = s.list_tokens(user).await.unwrap();
+    assert_eq!(list.len(), 1);
+    assert!(list[0].scope.is_none());
+    let scope = zam_store::TokenScope {
+        solutions: vec![],
+        knowledge: true,
+    };
+    let (info, _) = s
+        .issue_token_scoped(user, "k", Access::Rw, Some(scope.clone()))
+        .await
+        .unwrap();
+    assert_eq!(
+        s.get_token(info.id).await.unwrap().unwrap().scope,
+        Some(scope)
+    );
+}

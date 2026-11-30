@@ -349,6 +349,10 @@ pub async fn create(
                 .map_err(|_| ApiError::BadRequest("solution: GUID решения".into()))
         })
         .transpose()?;
+    // проект сессии вне области токена (M8.2 §1.2) — 403 `token-scope`, как его чтение
+    if let Some(g) = &solution_guid {
+        super::scope::require_solution_in_scope(&st, &p, g.as_str()).await?;
+    }
     let tokens = req.tokens.as_ref().map(local_tokens).transpose()?;
     let blank = |v: Option<String>| v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     let new_epoch = req.new_epoch == Some(true);
@@ -446,6 +450,7 @@ pub async fn get(
 ) -> Result<Json<Value>, ApiError> {
     let (user, db) = requester(&st, &p, &headers).await?;
     let s = get_session(&db, &id).await?.ok_or(ApiError::NotFound)?;
+    session_in_scope(&st, &p, &s).await?;
     let tasks = claimed_tasks_of(&st, &p, &headers, &db, &s).await;
     let tokens = session_tokens(&db, &s.id).await?;
     let hints = hints_of(&st, user, &db, std::slice::from_ref(&s.id)).await?;
@@ -460,6 +465,20 @@ pub async fn get(
     v["hints_shown"] = json!(shown);
     v["hints_opened"] = json!(opened);
     Ok(Json(v))
+}
+
+/// Сессия `s` — в области токена запроса (M8.2 §1.2): сессия проекта вне области — 403
+/// `/problems/token-scope` (её задачи, учёт и снимок — содержимое этого проекта); сессия без
+/// проекта — всем.
+pub(crate) async fn session_in_scope(
+    st: &AppState,
+    p: &Principal,
+    s: &zam_store::Session,
+) -> Result<(), ApiError> {
+    match s.solution_guid.as_deref() {
+        Some(g) => super::scope::require_solution_in_scope(st, p, g).await,
+        None => Ok(()),
+    }
 }
 
 /// Задачи, захваченные сессией `s`, в области пользователя запроса: личная база — Knowledge и
@@ -481,6 +500,8 @@ async fn claimed_tasks_of(
             spaces
                 .iter()
                 .filter(|sp| matches!(sp.kind, SpaceKind::Knowledge | SpaceKind::Solution))
+                // область токена (M8.2 §1.2): решения и Knowledge вне неё — без задач
+                .filter(|sp| super::scope::token_can_read(p, sp))
                 .map(|sp| sp.id)
                 .collect(),
         )),
@@ -557,7 +578,21 @@ pub async fn list(
         solution: solution.as_ref(),
         parent,
     };
-    let items = list_sessions(&db, filter, limit).await?;
+    // ограниченный токен (M8.2 §1.2) — сессии без проекта и проектов его области: отбор после
+    // чтения с наибольшим пределом, затем `limit`
+    let items = match super::scope::token_scope(&p) {
+        None => list_sessions(&db, filter, limit).await?,
+        Some(sc) => {
+            let mut all = list_sessions(&db, filter, LIST_MAX).await?;
+            all.retain(|s| {
+                s.solution_guid
+                    .as_deref()
+                    .is_none_or(|g| sc.allows_solution(g))
+            });
+            all.truncate(limit);
+            all
+        }
+    };
     let ids: Vec<String> = items.iter().map(|s| s.id.clone()).collect();
     let snaps = snapshot_times(&db, &ids).await?;
     // учёт выданного и доля открытых подсказок (M7.5 §8.8 п. 2) — только с `tokens=true`

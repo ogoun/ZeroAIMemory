@@ -10,7 +10,7 @@ use rusqlite::types::{FromSql, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use zam_core::{Id, generate_token, hash_token};
+use zam_core::{Id, SolutionGuid, generate_token, hash_token};
 
 use crate::time::{conv_err, fmt_ts, ts_at, ts_opt};
 use crate::{DataDir, Db, Migration, StoreError};
@@ -50,6 +50,11 @@ pub static SYSTEM_MIGRATIONS: &[Migration] = &[
     Migration {
         version: 7,
         sql: include_str!("../migrations/system/0007_user_settings.sql"),
+        rebuild: false,
+    },
+    Migration {
+        version: 8,
+        sql: include_str!("../migrations/system/0008_token_scope.sql"),
         rebuild: false,
     },
 ];
@@ -117,6 +122,44 @@ impl FromSql for Access {
     }
 }
 
+/// Ограниченная область токена (M8.2 §1.1, колонка `tokens.scope`): решения по
+/// `agent_solution_id` и признак глобальной области Knowledge. Rules и права записи решает
+/// политика сервера; токен без области (`None`) — «всё», в том числе проекты, созданные после
+/// выпуска. Задаётся только при выпуске (изменить — выпустить новый токен и отозвать старый).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TokenScope {
+    /// Решения (свои и общие), к которым токен даёт доступ; без повторов.
+    pub solutions: Vec<SolutionGuid>,
+    /// Глобальная область Knowledge (и записи личного Vault, `scope = 'knowledge'`).
+    pub knowledge: bool,
+}
+
+impl TokenScope {
+    /// Решение `guid` (строка пространства или реестра) — в области; не GUID — нет.
+    pub fn allows_solution(&self, guid: &str) -> bool {
+        guid.parse::<SolutionGuid>()
+            .is_ok_and(|g| self.solutions.contains(&g))
+    }
+
+    /// Область «ни к чему»: без решений и без Knowledge (такой выпуск — 400 у сервера).
+    pub fn is_empty(&self) -> bool {
+        self.solutions.is_empty() && !self.knowledge
+    }
+
+    /// JSON колонки `tokens.scope`.
+    fn to_column(&self) -> Result<String, StoreError> {
+        serde_json::to_string(self).map_err(json_err)
+    }
+
+    /// Разбор колонки `tokens.scope` (столбец `idx`); повреждённый JSON — ошибка чтения
+    /// (fail-closed: токен с нечитаемой областью не получает «всё»).
+    fn from_column(raw: Option<String>, idx: usize) -> rusqlite::Result<Option<TokenScope>> {
+        raw.map(|s| serde_json::from_str::<TokenScope>(&s).map_err(|e| conv_err(idx, e)))
+            .transpose()
+    }
+}
+
 /// Описание токена (без секрета).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TokenInfo {
@@ -129,14 +172,18 @@ pub struct TokenInfo {
     pub last_used_at: Option<Timestamp>,
     pub last_ip: Option<String>,
     pub revoked_at: Option<Timestamp>,
+    /// Область токена (M8.2 §1.1); `None` — «всё».
+    pub scope: Option<TokenScope>,
 }
 
-/// Результат успешной проверки токена.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Результат успешной проверки токена. `scope` — область токена (M8.2 §1.1; `None` — «всё»),
+/// в `Arc`: принципал запроса клонируется дёшево.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthToken {
     pub token_id: Id,
     pub user_id: Id,
     pub access: Access,
+    pub scope: Option<std::sync::Arc<TokenScope>>,
 }
 
 /// Веб-сессия WebUI (идентификатор сессии в ответ не входит).
@@ -214,11 +261,12 @@ fn token_row(r: &Row) -> rusqlite::Result<TokenInfo> {
         last_used_at: ts_opt(r, 6)?,
         last_ip: r.get(7)?,
         revoked_at: ts_opt(r, 8)?,
+        scope: TokenScope::from_column(r.get(9)?, 9)?,
     })
 }
 
 const TOKEN_COLS: &str =
-    "id, user_id, name, prefix, access, created_at, last_used_at, last_ip, revoked_at";
+    "id, user_id, name, prefix, access, created_at, last_used_at, last_ip, revoked_at, scope";
 
 pub(crate) fn is_unique_violation(e: &rusqlite::Error) -> bool {
     matches!(e, rusqlite::Error::SqliteFailure(f, _)
@@ -496,16 +544,29 @@ impl SystemStore {
 
     // ---- токены ----
 
-    /// Выпускает токен; открытый текст возвращается один раз, в БД — только sha256.
-    /// Любой токен — агентский (§11.4): колонка `tokens.human` (M3) получает значение по
-    /// умолчанию 0 и не читается.
+    /// Выпускает токен на всё ([`Self::issue_token_scoped`] без области).
     pub async fn issue_token(
         &self,
         user: Id,
         name: &str,
         access: Access,
     ) -> Result<(TokenInfo, String), StoreError> {
+        self.issue_token_scoped(user, name, access, None).await
+    }
+
+    /// Выпускает токен с областью `scope` (`None` — «всё», M8.2 §1.1); открытый текст
+    /// возвращается один раз, в БД — только sha256. Область проверяет вызывающий (решения
+    /// доступны пользователю, область не пуста). Любой токен — агентский (§11.4): колонка
+    /// `tokens.human` (M3) получает значение по умолчанию 0 и не читается.
+    pub async fn issue_token_scoped(
+        &self,
+        user: Id,
+        name: &str,
+        access: Access,
+        scope: Option<TokenScope>,
+    ) -> Result<(TokenInfo, String), StoreError> {
         let name = name.to_string();
+        let scope_col = scope.as_ref().map(TokenScope::to_column).transpose()?;
         let nt = generate_token();
         let plain = nt.plaintext.clone();
         let info = self
@@ -528,10 +589,12 @@ impl SystemStore {
                     last_used_at: None,
                     last_ip: None,
                     revoked_at: None,
+                    scope,
                 };
                 tx.execute(
-                    "INSERT INTO tokens (id, user_id, name, prefix, secret_hash, access, created_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    "INSERT INTO tokens (id, user_id, name, prefix, secret_hash, access, created_at,
+                                         scope)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                     params![
                         info.id,
                         info.user_id,
@@ -539,7 +602,8 @@ impl SystemStore {
                         info.prefix,
                         nt.secret_hash,
                         info.access,
-                        fmt_ts(info.created_at)
+                        fmt_ts(info.created_at),
+                        scope_col
                     ],
                 )?;
                 Ok(info)
@@ -614,7 +678,8 @@ impl SystemStore {
             .db
             .read(move |c| {
                 Ok(c.query_row(
-                    "SELECT t.id, t.user_id, t.access, t.revoked_at, t.last_used_at, u.disabled_at
+                    "SELECT t.id, t.user_id, t.access, t.revoked_at, t.last_used_at, u.disabled_at,
+                            t.scope
                      FROM tokens t JOIN users u ON u.id = t.user_id
                      WHERE t.secret_hash = ?1",
                     [&hash],
@@ -623,6 +688,7 @@ impl SystemStore {
                             token_id: r.get(0)?,
                             user_id: r.get(1)?,
                             access: r.get(2)?,
+                            scope: TokenScope::from_column(r.get(6)?, 6)?.map(std::sync::Arc::new),
                         };
                         let revoked = r.get::<_, Option<String>>(3)?.is_some();
                         let last_used = ts_opt(r, 4).unwrap_or(None);

@@ -53,7 +53,10 @@ use zam_store::{
 };
 
 use super::query;
-use super::scope::{Mode, foreign_solutions, live, node_scope, owner_db, skip_foreign, user_db};
+use super::scope::{
+    Mode, ScopeFilter, foreign_solutions, live, node_scope, owner_db, scope_allows_solution,
+    skip_foreign, user_db,
+};
 use crate::app::AppState;
 use crate::auth::{Principal, USER_HEADER};
 use crate::error::ApiError;
@@ -453,14 +456,27 @@ async fn locate_blob(
     // Human своей базы — человеку (сессия WebUI), токену — нет
     let human = p.is_human();
     let (user, db) = user_db(st, p, headers).await?;
-    if let Some((mime, _)) = blob_meta(&db, sha, filename, human).await? {
-        return Ok((user.id, mime));
+    // ограниченный токен (M8.2 §1.2) — только пространства его области, вне неё — как отсутствие
+    let filter = ScopeFilter::of(p, &db).await?;
+    match filter.ids() {
+        None => {
+            if let Some((mime, _)) = blob_meta(&db, sha, filename, human).await? {
+                return Ok((user.id, mime));
+            }
+        }
+        Some(ids) => {
+            for space in ids {
+                if let Some((mime, _)) = blob_meta_in_space(&db, sha, filename, space).await? {
+                    return Ok((user.id, mime));
+                }
+            }
+        }
     }
     for (info, role) in foreign_solutions(st, p, &user).await? {
         // неодобренный или отозванный доступ — как отсутствие: тот же 404, без 403
         // `solution-access`, иначе ответ подтверждает существование пары sha–имя (ревью задачи 8
-        // M5, M-6; так же, как у превью)
-        if role.is_err() {
+        // M5, M-6; так же, как у превью); решение вне области токена — тоже
+        if role.is_err() || !scope_allows_solution(p, info.guid.as_str()) {
             continue;
         }
         let Some(odb) = owner_db(st, &info).await else {

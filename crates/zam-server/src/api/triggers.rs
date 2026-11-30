@@ -11,7 +11,8 @@
 //!   доступа — `solution unknown` (существование чужого решения не раскрывается); база
 //!   владельца не читается — `solution unavailable`. Остаётся Knowledge пользователя.
 //!   Параметр `solution` не GUID — 400; некорректный заголовок игнорируется. Решения о
-//!   доступе не кэшируются.
+//!   доступе не кэшируются. Область токена (M8.2 §1.2): решение вне неё — `solution outside
+//!   token scope`, Knowledge — только с признаком `knowledge` области.
 //! - Ответ `{etag, triggers: [{id, entry_id, type, pattern, tools, title, insight_kind,
 //!   certainty, space}], warnings}`; `space` — GUID решения или `knowledge`. Порядок: решение, затем
 //!   Knowledge; внутри — по записи и порядку добавления.
@@ -30,9 +31,11 @@ use zam_store::{
 };
 
 use super::query;
-use super::scope::{skip_foreign, solution_space, user_db};
+use super::scope::{
+    scope_allows_knowledge, scope_allows_solution, skip_foreign, solution_space, user_db,
+};
 use super::search::SOLUTION_HEADER;
-use super::search::targets::WARN_SOLUTION_UNAVAILABLE;
+use super::search::targets::{WARN_SOLUTION_UNAVAILABLE, WARN_TOKEN_SCOPE};
 use crate::app::AppState;
 use crate::auth::Principal;
 use crate::error::ApiError;
@@ -94,6 +97,10 @@ async fn solution_group(
     user: &User,
     guid: &SolutionGuid,
 ) -> Result<Result<(Db, Space), &'static str>, ApiError> {
+    // решение вне области токена (M8.2 §1.2) — исключается с предупреждением, как в поиске
+    if !scope_allows_solution(p, guid.as_str()) {
+        return Ok(Err(WARN_TOKEN_SCOPE));
+    }
     let Some(info) = st.system.get_solution(guid).await? else {
         return Ok(Err(WARN_UNKNOWN));
     };
@@ -152,8 +159,11 @@ pub async fn list(
             Err(w) => warnings.push(w.into()),
         }
     }
-    let k = space_of_kind(&db, SpaceKind::Knowledge).await?;
-    groups.push((active_triggers(&db, &[k.id]).await?, "knowledge".into()));
+    // Knowledge — по признаку области токена (M8.2 §1.2): без него триггеров Knowledge нет
+    if scope_allows_knowledge(&p) {
+        let k = space_of_kind(&db, SpaceKind::Knowledge).await?;
+        groups.push((active_triggers(&db, &[k.id]).await?, "knowledge".into()));
+    }
     // заголовок insight хук показывает агенту подсказкой: по токену — с маской секретов (задача 5
     // M7.1); шаблон — как есть (это сопоставитель). ETag — по выданному
     for t in groups.iter_mut().flat_map(|(rows, _)| rows.iter_mut()) {

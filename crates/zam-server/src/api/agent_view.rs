@@ -677,6 +677,7 @@ mod tests {
             token_id: zam_core::Id::new(),
             user_id: zam_core::Id::new(),
             access: zam_store::Access::Rw,
+            scope: None,
         });
         let human = Principal::Admin {
             session_id: "s".into(),
@@ -713,6 +714,7 @@ mod tests {
             token_id: zam_core::Id::new(),
             user_id: zam_core::Id::new(),
             access: zam_store::Access::Rw,
+            scope: None,
         });
         let human = Principal::Admin {
             session_id: "s".into(),
