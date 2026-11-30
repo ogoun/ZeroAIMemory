@@ -778,10 +778,14 @@ fn codex_runtime_var(name: &str) -> bool {
 
 /// Команду запустил агент (fix round 1, I-1): `CLAUDECODE=1` (Claude Code ставит её в
 /// подпроцессах инструментов Bash/PowerShell и хуков — документировано), переменные Codex
-/// ([`codex_runtime_var`]) или явный `ZAM_AGENT=1`.
+/// ([`codex_runtime_var`]), id сессии Kimi Code в окружении его `Bash`
+/// ([`zam_core::KIMI_SESSION_ENV`], M8.3) или явный `ZAM_AGENT=1`.
 pub fn launched_by_agent(get: &impl Fn(&str) -> Option<String>, names: &[String]) -> bool {
     let one = |k: &str| get(k).is_some_and(|v| v.trim() == "1");
-    one("CLAUDECODE") || one(zam_core::AGENT_FLAG_ENV) || names.iter().any(|n| codex_runtime_var(n))
+    one("CLAUDECODE")
+        || one(zam_core::AGENT_FLAG_ENV)
+        || names.iter().any(|n| codex_runtime_var(n))
+        || session_var(get(zam_core::KIMI_SESSION_ENV)).is_some()
 }
 
 /// Id сессии из переменной: непустой, до 128 печатных символов.
@@ -791,9 +795,12 @@ pub(crate) fn session_var(v: Option<String>) -> Option<String> {
 }
 
 /// Сессия для `X-Zam-Session` команд `zam` (см. `cmd::connect`): `ZAM_SESSION` (`-` — без
-/// сессии), иначе при запуске агентом — `current` (свежий `session.json` сессии хуков, ≤ 12 ч)
-/// и запасной `CLAUDE_CODE_SESSION_ID` (⚠️ переменная из журнала изменений Claude Code 2.1.132,
-/// в справочнике не описана; fix round 2); человек — без сессии.
+/// сессии), иначе при запуске агентом — `KIMI_CODE_SESSION_ID` (M8.3: id сессии самого агента
+/// Kimi Code, точнее общего для агентов проекта `session.json`; без неё запись `zam log` из
+/// `Bash` Kimi шла без сессии, `memory_writes` сессии хуков не рос и `checkpoint` напоминал
+/// зря), затем `current` (свежий `session.json` сессии хуков, ≤ 12 ч) и запасной
+/// `CLAUDE_CODE_SESSION_ID` (⚠️ переменная из журнала изменений Claude Code 2.1.132, в
+/// справочнике не описана; fix round 2); человек — без сессии.
 pub fn agent_session_from(
     get: impl Fn(&str) -> Option<String>,
     names: &[String],
@@ -810,7 +817,9 @@ pub fn agent_session_from(
     if !launched_by_agent(&get, names) {
         return None;
     }
-    current().or_else(|| session_var(get("CLAUDE_CODE_SESSION_ID")))
+    session_var(get(zam_core::KIMI_SESSION_ENV))
+        .or_else(current)
+        .or_else(|| session_var(get("CLAUDE_CODE_SESSION_ID")))
 }
 
 /// Процентное кодирование сегмента пути URL (id сессии в `/sessions/{id}`).
@@ -1003,6 +1012,30 @@ mod tests {
         assert_eq!(
             agent_session_from(env(&[("ZAM_AGENT", "1")]), &names(p), cur).as_deref(),
             Some("hook-s")
+        );
+        // M8.3: Kimi Code — признак и сессия из `KIMI_CODE_SESSION_ID` окружения его `Bash`;
+        // свой id агента сильнее общего `session.json`, пустой — не признак
+        let kimi: &[(&str, &str)] = &[("KIMI_CODE_SESSION_ID", "session_k1")];
+        assert!(launched_by_agent(&env(kimi), &names(kimi)));
+        assert_eq!(
+            agent_session_from(env(kimi), &names(kimi), cur).as_deref(),
+            Some("session_k1")
+        );
+        assert_eq!(
+            agent_session_from(env(kimi), &names(kimi), || None).as_deref(),
+            Some("session_k1")
+        );
+        let blank: &[(&str, &str)] = &[("KIMI_CODE_SESSION_ID", " ")];
+        assert!(!launched_by_agent(&env(blank), &names(blank)));
+        assert_eq!(agent_session_from(env(blank), &names(blank), cur), None);
+        // рабочая область Kimi без id сессии — не признак
+        let ws: &[(&str, &str)] = &[("KIMI_CODE_WORKSPACE_ID", "wd_x")];
+        assert_eq!(agent_session_from(env(ws), &names(ws), cur), None);
+        // явный ZAM_SESSION сильнее и у Kimi
+        let p: &[(&str, &str)] = &[("KIMI_CODE_SESSION_ID", "session_k1"), ("ZAM_SESSION", "z")];
+        assert_eq!(
+            agent_session_from(env(p), &names(p), cur).as_deref(),
+            Some("z")
         );
         // явный ZAM_SESSION сильнее; «-» — без сессии
         let p: &[(&str, &str)] = &[("ZAM_SESSION", "mine")];

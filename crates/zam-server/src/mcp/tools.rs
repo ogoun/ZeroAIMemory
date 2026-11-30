@@ -166,6 +166,21 @@ impl ToolName {
         )
     }
 
+    /// Пишущий инструмент может безвозвратно менять или удалять записанное (`destructiveHint`
+    /// MCP; у читающих смысла не имеет — `false`). В памяти почти ничего не теряется: у заметки
+    /// `memory_write` — ревизии, откат и корзина; записи журналов `memory_update_entry`
+    /// замещаются, отзываются и меняют статус с ревизией, а не удаляются; `memory_log` и
+    /// `memory_cache_put` только добавляют; связь `memory_link` (`remove`) создаётся заново.
+    /// Безвозвратен только `memory_vault`: `set` заменяет значение секрета, `delete` удаляет его
+    /// (M8.3, признак `mcp_tool_hints`; **[решение координатора M8.3]** — замер: `codex exec` с
+    /// `approval_policy = "never"` отклонял статус задачи через `memory_update_entry`, лишний ход).
+    /// Codex без явной настройки спрашивает подтверждение у пишущего инструмента, если он
+    /// `destructiveHint` или `openWorldHint` (по умолчанию в MCP оба `true`); у `codex exec` это
+    /// отказ «MCP tool call requires approval» — записи через MCP не доходили до сервера.
+    fn destructive(self) -> bool {
+        matches!(self, ToolName::Vault)
+    }
+
     fn schema(self) -> Value {
         let fmt = json!({"type": "string", "enum": ["md", "json"],
                          "description": "md (по умолчанию) или json"});
@@ -300,7 +315,7 @@ impl ToolName {
                             "required": ["name", "data"]}},
                     "tags": {"type": "array", "items": {"type": "string"}},
                     "certainty": {"type": "string", "enum": ["axiom", "theorem", "hypothesis"]},
-                    "triggers": {"type": "array", "items": {"type": "object"}},
+                    "triggers": {"type": "array", "items": trigger_schema()},
                     "links": {"type": "array", "items": {"type": "object"}},
                     "refs": {"type": "object", "description": "ссылки на файлы {files: [{path, hash?, commit?}]}, path от корня решения"},
                     "scope": {"type": "string", "enum": ["solution", "global"]},
@@ -371,7 +386,7 @@ impl ToolName {
                     "body": {"type": "string", "description": "supersede — тело; append — дописать; review — в task.body"},
                     "data": {"type": "object"},
                     "tags": {"type": "array", "items": {"type": "string"}},
-                    "triggers": {"type": "array", "items": {"type": "object"}, "description":
+                    "triggers": {"type": "array", "items": trigger_schema(), "description":
                         "supersede и triggers: набор целиком [{type: file_glob|command_regex|error_regex|keyword, pattern, tools?}]; [] — снять все"},
                     "links": {"type": "array", "items": {"type": "object"}},
                     "refs": {"type": "object", "description": "supersede и append: новый набор ссылок на файлы {files: [...]}"},
@@ -494,7 +509,7 @@ fn log_data_schema() -> Value {
      release: version, date, git_tag, commits",
     "properties": {
         "kind": {"type": "string", "description":
-            "insight: gotcha|failure|experiment|discovery|decision. Отверг подход после проверки — kind: decision, поля решения — в data.decision: {options: [отвергнутое], chosen: выбранное, rationale: «отвергнуто, потому что…»} (на верхнем уровне data — 422, и рядом с data.decision); или failure с результатом"},
+            "changelog: feat|fix|refactor|docs|research|ops|other (нет — other); insight: gotcha|failure|experiment|discovery|decision. Отверг подход — kind: decision, в data.decision: {options: [отвергнутое], chosen, rationale: «отвергнуто, потому что…»} (не на верхнем уровне data); или failure с результатом"},
         "version": {"type": "string", "minLength": 1, "maxLength": VERSION_MAX_CHARS,
             "description": format!("release: версия, обязательна (1–{VERSION_MAX_CHARS} символа)")},
         "date": {"type": "string", "description": "release: YYYY-MM-DD (по умолчанию сегодня, UTC)"},
@@ -532,6 +547,17 @@ fn log_data_schema() -> Value {
 }
 
 /// Схема аргумента `session_id` ([`SESSION_ARG_TOOLS`]).
+/// Элемент `triggers` (M8.3): схема полей, а не «объект» — без неё модели угадывали поля
+/// (`{error: …}`) и получали 422, лишний ход (замер M8.3, Claude, задача Z2).
+fn trigger_schema() -> Value {
+    json!({"type": "object",
+           "properties": {
+               "type": {"type": "string", "enum": ["file_glob", "command_regex", "error_regex", "keyword"]},
+               "pattern": {"type": "string"},
+               "tools": {"type": "array", "items": {"type": "string"}}},
+           "required": ["type", "pattern"]})
+}
+
 fn session_id() -> Value {
     json!({"type": "string", "description":
         "явная сессия учёта и отметок; по умолчанию — X-Zam-Session, с ним не расходится (иначе 400)"})
@@ -546,8 +572,14 @@ pub fn definitions() -> &'static [Tool] {
                 let Value::Object(schema) = t.schema() else {
                     unreachable!("схема инструмента — объект");
                 };
-                Tool::new(t.as_str(), t.description(), Arc::new(schema))
-                    .with_annotations(ToolAnnotations::new().read_only(t.read_only()))
+                // мир инструментов закрыт (`openWorldHint: false`): только своя память, без
+                // внешних систем (M8.3, признак `mcp_tool_hints`)
+                Tool::new(t.as_str(), t.description(), Arc::new(schema)).with_annotations(
+                    ToolAnnotations::new()
+                        .read_only(t.read_only())
+                        .destructive(t.destructive())
+                        .open_world(false),
+                )
             })
             .collect()
     });

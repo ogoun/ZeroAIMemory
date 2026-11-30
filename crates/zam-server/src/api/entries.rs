@@ -145,6 +145,18 @@ pub(crate) fn string_array(
     Ok(())
 }
 
+/// `data` changelog без `kind` — `kind: other` (M8.3, облегчённый протокол): в журналах замера
+/// каждый агент первой записью changelog получал 422 за пропущенный `data.kind` и тратил на
+/// повтор целый ход модели — дороже, чем грубая метка `other` **[решение координатора M8.3]**.
+/// `kind` не из [`CHANGELOG_KINDS`] — по-прежнему 422.
+fn changelog_default_kind(data: &Value) -> Value {
+    let mut d = data.clone();
+    if let Some(o) = d.as_object_mut() {
+        o.entry("kind").or_insert_with(|| Value::from("other"));
+    }
+    d
+}
+
 /// `data` changelog: `kind` из [`CHANGELOG_KINDS`], `refs {commits, files, notes, issues}`.
 fn check_changelog(data: &Value) -> Result<(), ApiError> {
     let kind = data.get("kind").and_then(Value::as_str);
@@ -246,7 +258,10 @@ fn check_data(kind: EntryKind, data: &Value) -> Result<Value, ApiError> {
         return Err(unprocessable("data должно быть JSON-объектом"));
     }
     match kind {
-        EntryKind::Changelog => check_changelog(data).map(|()| data.clone()),
+        EntryKind::Changelog => {
+            let d = changelog_default_kind(data);
+            check_changelog(&d).map(|()| d)
+        }
         EntryKind::Release => check_release(data),
         EntryKind::Insight => Err(unprocessable(
             "insight создаётся отдельным API инсайтов, а не через /entries",
@@ -1522,6 +1537,14 @@ mod tests {
     fn changelog_data_rules() {
         assert!(check_changelog(&json!({"kind": "feat"})).is_ok());
         assert!(check_changelog(&json!({"kind": "feat", "refs": {"commits": ["abc"]}})).is_ok());
+        // без kind — other (M8.3); иной kind — ошибка
+        assert_eq!(changelog_default_kind(&json!({}))["kind"], "other");
+        assert_eq!(
+            changelog_default_kind(&json!({"kind": "fix"}))["kind"],
+            "fix"
+        );
+        assert!(check_data(EntryKind::Changelog, &json!({"refs": {"files": ["a"]}})).is_ok());
+        assert!(check_data(EntryKind::Changelog, &json!({"kind": "oops"})).is_err());
         for bad in [
             json!({}),
             json!({"kind": "oops"}),

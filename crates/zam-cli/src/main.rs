@@ -29,6 +29,9 @@ struct Cli {
 // командной строки, а не ссылки rustdoc; текст справки не меняется ради rustdoc.
 #[allow(rustdoc::broken_intra_doc_links)]
 #[derive(Subcommand)]
+// Скрытые синонимы `memory_*` (M8.3): агент без MCP (Kimi Code в Bash) переносит имена
+// инструментов MCP из блока в команду — `zam memory_log --help`; без синонима — ошибка, чтение
+// `zam guide` и поиск по нему, три-четыре лишних хода модели (замер M8.3, задача K4).
 enum Cmd {
     /// Проверить подключение: сервер, токен, пользователь, solution.toml
     Status {
@@ -99,6 +102,7 @@ enum Cmd {
         common: Common,
     },
     /// Дерево пространства с L0: [space:]path (без префикса — решение или knowledge)
+    #[command(alias = "memory_tree")]
     Tree {
         target: Option<String>,
         /// Глубина (1–5)
@@ -108,6 +112,7 @@ enum Cmd {
         common: Common,
     },
     /// Прочитать заметки: [space:]path или id; Markdown в stdout как сохранён; вложения — a:|b:|d:
+    #[command(alias = "memory_read")]
     Read {
         #[arg(required = true)]
         targets: Vec<String>,
@@ -150,6 +155,7 @@ enum Cmd {
         common: Common,
     },
     /// Записать заметку из --file или stdin (новая — создаётся, есть — заменяется)
+    #[command(alias = "memory_write")]
     Write {
         target: String,
         /// Файл с текстом (иначе stdin)
@@ -188,6 +194,7 @@ enum Cmd {
         common: Common,
     },
     /// Поиск: Markdown по умолчанию
+    #[command(alias = "memory_search")]
     Search {
         query: String,
         /// Во всех решениях
@@ -266,6 +273,7 @@ enum Cmd {
         common: Common,
     },
     /// Журналы решения: запись в Changelog, Insights или словарь (term)
+    #[command(alias = "memory_log")]
     Log {
         #[command(subcommand)]
         cmd: LogCmd,
@@ -333,6 +341,7 @@ enum Cmd {
         cmd: SessionsCmd,
     },
     /// Vault: секреты (значение — только из stdin или скрытого ввода)
+    #[command(alias = "memory_vault")]
     Vault {
         #[command(subcommand)]
         cmd: VaultCmd,
@@ -345,6 +354,7 @@ enum Cmd {
     /// Связь графа: `SRC TYPE DST` — создать (TYPE: links_to, relates_to, depends_on,
     /// part_of, caused_by, fixes, derived_from, mentions, contradicts; DST — ещё и [[Имя]]);
     /// `rm EDGE-ID` — удалить явную связь
+    #[command(alias = "memory_link")]
     Link {
         /// SRC TYPE DST или rm EDGE-ID; SRC и DST — n:<id>, e:<id> (i:/c:/r:/t:/k:/q:)
         /// или [space:]path
@@ -478,8 +488,8 @@ enum TriggersCmd {
 enum LogCmd {
     /// Запись об изменении (текст — из --body-file или stdin)
     Changelog {
-        /// Вид: feat, fix, refactor, docs, research, ops, other
-        #[arg(long, value_parser = ["feat", "fix", "refactor", "docs", "research", "ops", "other"])]
+        /// Вид: feat, fix, refactor, docs, research, ops, other (по умолчанию other, M8.3)
+        #[arg(long, default_value = "other", value_parser = ["feat", "fix", "refactor", "docs", "research", "ops", "other"])]
         kind: String,
         #[arg(long)]
         title: String,
