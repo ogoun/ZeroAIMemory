@@ -2764,7 +2764,10 @@ fn init_compact_claude_and_codex() {
     .unwrap();
     // без флага — ни порога Claude, ни config.toml Codex
     ok(&p.init(&["--agent", "both", "--yes"], ""));
-    assert_eq!(p.json(".claude/settings.json")["autoCompactWindow"], 900_000);
+    assert_eq!(
+        p.json(".claude/settings.json")["autoCompactWindow"],
+        900_000
+    );
     assert!(!p.read(".codex/config.toml").contains("compact"));
     let o = p.init(&["--agent", "both", "--compact", "auto", "--yes"], "");
     ok(&o);
@@ -2778,7 +2781,10 @@ fn init_compact_claude_and_codex() {
         "{cfg}"
     );
     let doc: toml::Table = toml::from_str(&cfg).unwrap();
-    assert_eq!(doc["model_auto_compact_token_limit"].as_integer(), Some(150_000));
+    assert_eq!(
+        doc["model_auto_compact_token_limit"].as_integer(),
+        Some(150_000)
+    );
     assert_eq!(
         doc["model_post_turn_compact_threshold_percent"].as_integer(),
         Some(30)
@@ -2803,7 +2809,10 @@ fn init_compact_claude_and_codex() {
     assert_eq!(p.snapshot(), before);
     // число токенов
     ok(&p.init(&["--agent", "claude", "--compact", "120k", "--yes"], ""));
-    assert_eq!(p.json(".claude/settings.json")["autoCompactWindow"], 120_000);
+    assert_eq!(
+        p.json(".claude/settings.json")["autoCompactWindow"],
+        120_000
+    );
     // вне диапазона — ошибка разбора флага, файлы не меняются
     let before = p.snapshot();
     let o = p.init(&["--compact", "50000", "--yes"], "");
@@ -2824,7 +2833,8 @@ fn init_compact_kimi_needs_consent() {
     std::fs::create_dir_all(&kimi).unwrap();
     let cfg = kimi.join("config.toml");
     let bak = kimi.join("config.toml.bak-zam");
-    let user = "default_model = \"k3\"\n\n[models.\"k3\"]\nprovider = \"moonshot\"\nmodel = \"kimi-k3\"\n";
+    let user =
+        "default_model = \"k3\"\n\n[models.\"k3\"]\nprovider = \"moonshot\"\nmodel = \"kimi-k3\"\n";
     std::fs::write(&cfg, user).unwrap();
     let max = |t: &str| -> Option<i64> {
         let doc: toml::Table = toml::from_str(t).unwrap();

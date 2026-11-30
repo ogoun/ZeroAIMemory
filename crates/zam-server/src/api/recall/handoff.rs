@@ -210,7 +210,7 @@ pub(super) fn render(
         if lines.is_empty() {
             continue;
         }
-        let reserve = if lines.from_snapshot() && !from_snapshot {
+        let reserve = if lines.has_snapshot_lines() && !from_snapshot {
             note_cost
         } else {
             0
@@ -345,7 +345,7 @@ impl Lines {
     }
 
     /// Есть строки из журнала агента (снимка).
-    fn from_snapshot(&self) -> bool {
+    fn has_snapshot_lines(&self) -> bool {
         !(self.prompts.is_empty() && self.failed.is_empty() && self.files.is_empty())
     }
 
