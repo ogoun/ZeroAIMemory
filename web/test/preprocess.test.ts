@@ -1,0 +1,197 @@
+// Запуск: npm run test:build (node --test, встроенная поддержка TypeScript).
+// Локальный препроцессинг запроса (M8.4 §2, §11): разбор поля `preprocess` настроек, секунды
+// бюджета ↔ мс API, проверка полей и отказ сервера по полю, состояние `effective` словами, облачный
+// адрес, строки `kind: "preprocess"` журнала отправок.
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import {
+  PRE_DEFAULTS,
+  connSummary,
+  durationText,
+  effectiveText,
+  externalHost,
+  fieldError,
+  formOf,
+  msToSeconds,
+  numbersPatch,
+  offReasonText,
+  parsePreprocess,
+  preprocessOutcomeText,
+  preprocessSummaryText,
+  secondsToMs,
+  warningHost,
+} from '../src/lib/preprocess.ts';
+import { KIND_SHORT, num } from '../src/lib/worksText.ts';
+
+const conn = { protocol: 'openai', vault: 'v:01', model: 'qwen', host: '192.168.0.117:8000', external: false, blocked: null };
+
+test('parse_settings', () => {
+  // старый сервер — поля нет: блока нет
+  assert.equal(parsePreprocess(undefined), null);
+  assert.equal(parsePreprocess(null), null);
+  assert.equal(parsePreprocess([1]), null);
+  const s = parsePreprocess({
+    enabled: true,
+    model: conn,
+    budget_ms: 9500,
+    max_steps: 6,
+    out_tokens: 2000,
+    min_prompt_chars: 0,
+    effective: { on: true, reason: null, conn: 'own' },
+  });
+  assert.deepEqual(s, {
+    enabled: true,
+    model: conn,
+    budget_ms: 9500,
+    max_steps: 6,
+    out_tokens: 2000,
+    min_prompt_chars: 0,
+    effective: { on: true, reason: null, conn: 'own' },
+  });
+  // мусор и вне диапазона — умолчания; `model` не объект — подключение внутренних работ; нет
+  // `effective` — по выключателю
+  const d = parsePreprocess({ enabled: 'да', model: 'qwen', budget_ms: 1000, max_steps: 2.5, out_tokens: '1200' });
+  assert.deepEqual(d, {
+    enabled: false,
+    model: null,
+    ...PRE_DEFAULTS,
+    effective: { on: false, reason: 'off', conn: null },
+  });
+  assert.deepEqual(parsePreprocess({ enabled: true })?.effective, { on: false, reason: null, conn: null });
+  assert.equal(parsePreprocess({ effective: { on: true, conn: 'чужое' } })?.effective.conn, null);
+});
+
+test('budget_seconds', () => {
+  assert.equal(msToSeconds(30_000), 30);
+  assert.equal(msToSeconds(9_500), 9.5);
+  assert.equal(msToSeconds(5_049), 5);
+  assert.equal(secondsToMs(30), 30_000);
+  assert.equal(secondsToMs(9.5), 9_500);
+  assert.equal(secondsToMs(msToSeconds(120_000)), 120_000);
+  assert.deepEqual(formOf({ budget_ms: 20_000, max_steps: 3, out_tokens: 1200, min_prompt_chars: 24 }), {
+    budget_s: 20,
+    max_steps: 3,
+    out_tokens: 1200,
+    min_prompt_chars: 24,
+  });
+  assert.equal(durationText(850), '850 мс');
+  assert.equal(durationText(4_240), '4,2 с');
+  assert.equal(durationText(65_000), '1 мин 5 с');
+  assert.equal(durationText(120_000), '2 мин');
+  assert.equal(durationText(null), '—');
+});
+
+test('numbers_patch', () => {
+  const saved = { budget_ms: 30_000, max_steps: 3, out_tokens: 1200, min_prompt_chars: 24 };
+  // без изменений — пустая правка; только изменённые поля, бюджет — в мс
+  assert.deepEqual(numbersPatch(formOf(saved), saved), { patch: {} });
+  assert.deepEqual(numbersPatch({ budget_s: 20, max_steps: 3, out_tokens: '1 500', min_prompt_chars: 24 }, saved), {
+    patch: { budget_ms: 20_000, out_tokens: 1500 },
+  });
+  assert.deepEqual(numbersPatch({ budget_s: '7,5', max_steps: 3, out_tokens: 1200, min_prompt_chars: 0 }, saved), {
+    patch: { budget_ms: 7_500, min_prompt_chars: 0 },
+  });
+  // ошибки — по полям, правки нет
+  const bad = numbersPatch({ budget_s: 4, max_steps: 2.5, out_tokens: null, min_prompt_chars: 2001 }, saved);
+  assert.deepEqual(bad, {
+    errors: {
+      budget_ms: 'Бюджет времени — от 5 до 120 с.',
+      max_steps: 'Шагов поиска — целое число, от 1 до 12.',
+      out_tokens: `Размер справки — целое число, от 300 до ${num(4000)} токенов.`,
+      min_prompt_chars: `Порог длины запроса — от 0 до ${num(2000)} символов.`,
+    },
+  });
+  assert.deepEqual(numbersPatch({ budget_s: '', max_steps: 3, out_tokens: 1200, min_prompt_chars: 24 }, saved), {
+    errors: { budget_ms: 'Бюджет времени — число секунд, от 5 до 120 с.' },
+  });
+});
+
+test('server_field_error', () => {
+  // 422 вне диапазона — у поля, бюджет — в секундах
+  assert.deepEqual(fieldError('preprocess.budget_ms: от 5000 до 120000'), { field: 'budget_ms', text: 'Бюджет времени — от 5 до 120 с.' });
+  assert.deepEqual(fieldError('preprocess.max_steps: от 1 до 12'), { field: 'max_steps', text: 'Шагов поиска — от 1 до 12.' });
+  // 400 не того типа
+  assert.deepEqual(fieldError('preprocess.out_tokens: целое число'), {
+    field: 'out_tokens',
+    text: `Размер справки — целое число, от 300 до ${num(4000)} токенов.`,
+  });
+  // 422 включения
+  assert.equal(
+    fieldError('preprocess.enabled: нужно подключение модели — preprocess.model или подключение внутренних работ')?.text,
+    'Включить нельзя: нет подключения модели — укажите своё подключение ниже или подключите модель на странице «Внутренние работы».',
+  );
+  assert.equal(
+    fieldError('preprocess.enabled: обращения к модели выключены на сервере ([works] model_access = "off")')?.text,
+    'Включить нельзя: обращения к модели выключены на сервере (настройка администратора).',
+  );
+  // ошибки подключения — поле `model`, текст сервера
+  assert.deepEqual(fieldError('preprocess.model.vault: в личном Vault нет записи «x» — имя записи или v:<id>'), {
+    field: 'model',
+    text: 'preprocess.model.vault: в личном Vault нет записи «x» — имя записи или v:<id>',
+  });
+  // не про поле препроцессинга
+  assert.equal(fieldError('preprocess: неизвестное поле «x» — enabled, model, budget_ms, max_steps, out_tokens или min_prompt_chars'), null);
+  assert.equal(fieldError('works.mode: off, agent или model'), null);
+});
+
+test('effective_text', () => {
+  const on = (conn: 'own' | 'works') => ({ enabled: true, effective: { on: true, reason: null, conn } });
+  assert.equal(effectiveText(on('own')), 'Работает: своё подключение.');
+  assert.equal(effectiveText(on('works')), 'Работает: подключение внутренних работ.');
+  assert.match(effectiveText(on('works'), false), /подсказки к запросу выключены выше/);
+  assert.equal(
+    effectiveText({ enabled: false, effective: { on: false, reason: 'off', conn: null } }),
+    'Выключен: запрос уходит агенту сразу, с обычными подсказками.',
+  );
+  const off = (reason: string) => effectiveText({ enabled: true, effective: { on: false, reason, conn: null } });
+  assert.equal(off('disabled'), 'Включён, но не действует: внутренние работы выключены на сервере (настройка администратора).');
+  assert.equal(off('model_access_off'), 'Включён, но не действует: обращения к модели выключены на сервере (настройка администратора).');
+  assert.match(off('no_model'), /нет подключения модели/);
+  assert.match(off('blocked'), /администратор запретил отправку/);
+  assert.match(off('paused'), /на паузе/);
+  // каждая причина сервера — своими словами, не ключом
+  for (const r of ['disabled', 'model_access_off', 'no_model', 'blocked', 'paused']) assert.notEqual(offReasonText(r), r);
+  assert.equal(offReasonText('новая'), 'новая');
+});
+
+test('external_host', () => {
+  const cloud = { ...conn, host: 'api.example.com', external: true };
+  assert.equal(externalHost({ model: cloud }, null), 'api.example.com');
+  assert.equal(externalHost({ model: conn }, cloud), null);
+  // «как у внутренних работ» — по их подключению
+  assert.equal(externalHost({ model: null }, cloud), 'api.example.com');
+  assert.equal(externalHost({ model: null }, { external: true, host: null }), 'адрес подключения');
+  assert.equal(externalHost({ model: null }, null), null);
+  assert.equal(warningHost(['works_model_external: a.example', 'preprocess_model_external: b.example:8443']), 'b.example:8443');
+  assert.equal(warningHost(undefined), null);
+  assert.equal(
+    connSummary({ ...conn, pinned: { scheme: 'http', host: '192.168.0.117', port: 8000, path: '/v1' } }),
+    'OpenAI-совместимый (Chat Completions) · http://192.168.0.117:8000/v1 · модель qwen',
+  );
+  assert.equal(connSummary({ ...conn, protocol: 'anthropic', host: null }), 'Anthropic Messages · адрес не закреплён · модель qwen');
+});
+
+test('journal_row', () => {
+  assert.equal(KIND_SHORT.preprocess, 'препроцессинг запроса');
+  const sum = {
+    prompt: 'почему падает сборка web',
+    steps: 2,
+    sources: 9,
+    selected: 3,
+    note_dropped: false,
+    total_ms: 4_240,
+    conn: 'own',
+  };
+  assert.equal(preprocessSummaryText(sum), '«почему падает сборка web» · шагов 2 · найдено 9, выбрано 3 · 4,2 с · своё подключение');
+  assert.equal(
+    preprocessSummaryText({ ...sum, prompt: '', conn: 'works', note_dropped: true, total_ms: 900 }),
+    'шагов 2 · найдено 9, выбрано 3 · 900 мс · подключение внутренних работ · пояснение модели отброшено проверкой',
+  );
+  assert.equal(preprocessSummaryText(null), '');
+  assert.equal(preprocessOutcomeText('ok'), 'справка выдана');
+  assert.equal(preprocessOutcomeText('timeout'), 'не уложилась в срок');
+  assert.equal(preprocessOutcomeText('empty'), 'ничего нужного не нашлось');
+  assert.equal(preprocessOutcomeText('model_error', 'auth', 401), 'ошибка модели: ключ не принят (auth, HTTP 401)');
+  assert.equal(preprocessOutcomeText('model_error', null), 'ошибка модели');
+  assert.equal(preprocessOutcomeText('model_error', 'unavailable'), 'ошибка модели: модель недоступна (unavailable)');
+});
