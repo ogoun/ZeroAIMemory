@@ -35,12 +35,18 @@
 //! соберёт (срок у него — не меньше 5 с), а ожидание её до срока агента оставило бы агента и без
 //! обычных подсказок **[решение исполнителя M8.4]**; агенту об этом говорит дайджест старта.
 //! Пересланное сообщение — без `/recall` вовсе; старый сервер `hooks.preprocess` не шлёт.
+//!
+//! M8.5 §3 п. 4 («Чистый контекст»): большой контекст сессии — строка «контекст ~N тыс. токенов —
+//! новую задачу начните с `/clear`» последней в выводе, не чаще раза в N запросов
+//! ([`context_hint`]; оценка — без сети, своим сроком, до запросов); её место вычитается из
+//! `output_limit` вместе с отложенным выводом Kimi.
 use std::time::Duration;
 
 use serde_json::json;
 
 use super::agent_timeout;
 use super::cache;
+use super::context_hint;
 use super::deferred;
 use super::input::Input;
 use super::journal::{self, Ev};
@@ -68,14 +74,38 @@ pub fn run(env: &Env, inp: &Input, s: &Settings) -> Output {
     let prompt = Some(raw.trim()).filter(|p| !p.is_empty() && !relayed && s.on(Kind::Prompt));
     // препроцессинг (M8.4 §3): ожидание справки, если срок хука у агента его вмещает
     let deep = prompt.and_then(|_| deep_wait(env, session, s));
+    // подсказка о большом контексте (M8.5 §3 п. 4): без сети, своим сроком — до запросов
+    let hint = context_hint::line(env, inp, s, relayed || raw.trim().is_empty());
     // Kimi Code (M8): отложенный вывод сессии (дайджест старта, подсказки инструментов) — первым
     // текстом, без сети; подсказкам запроса — остаток канала, не меньше `PROMPT_ROOM`, справке
     // препроцессинга — не меньше `DEEP_ROOM` (M8.4). До проверки очереди учёта: учёт
     // выданного уходит этим же вызовом
     let room = deferred::room(prompt.is_some(), deep.is_some());
     let pending = deferred::take(env, session, deferred::budget(env.agent, room));
-    let out = fetch(env, inp, s, prompt, deep, &pending);
-    deferred::join(&inp.event, &pending, out)
+    // место строки о контексте — тоже вне ответа сервера
+    let kept = match &hint {
+        Some(h) => format!("{pending}\n\n{h}"),
+        None => pending.clone(),
+    };
+    let out = fetch(env, inp, s, prompt, deep, &kept);
+    with_hint(&inp.event, deferred::join(&inp.event, &pending, out), hint)
+}
+
+/// Вывод `prompt` со строкой о контексте последней (M8.5 §3 п. 4): у Claude Code — ещё и
+/// человеку ([`Output::ContextNote`]).
+fn with_hint(event: &str, out: Output, hint: Option<String>) -> Output {
+    let Some(h) = hint else {
+        return out;
+    };
+    let text = match out.context_text() {
+        Some(t) if !t.trim().is_empty() => format!("{}\n\n{h}", t.trim_end()),
+        _ => h.clone(),
+    };
+    Output::ContextNote {
+        event: event.to_string(),
+        text,
+        note: h,
+    }
 }
 
 /// Ожидание справки препроцессинга от старта хука, мс (M8.4 §3): препроцессинг включён (кэш

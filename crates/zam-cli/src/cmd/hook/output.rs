@@ -8,6 +8,10 @@
 //! "permissionDecisionReason": "<текст>"}}` с кодом 0 (код 2 со stderr Kimi тоже понимает, но
 //! хук всегда выходит с кодом 0, fail-open) **[решение исполнителя M8]**.
 //!
+//! M8.5 («Чистый контекст»): [`Output::Plain`] — простой текст в stdout (`PreCompact` Claude Code
+//! берёт его как инструкцию сводки сжатия), [`Output::ContextNote`] — контекст и строка человеку
+//! (`systemMessage` Claude Code; у Codex и Kimi — только контекст).
+//!
 //! Предел текста: Claude Code — [`CLAUDE_MAX_CHARS`] символов (запас к 10 000); Codex —
 //! около 2500 токенов (`additionalContextLimit`), поэтому [`CODEX_MAX_BYTES`] байт UTF-8: это
 //! ≈ 1900 токенов при оценке 4 байта на токен и ≈ 2500 при 3 байтах (код, пути, кириллица)
@@ -40,6 +44,19 @@ pub enum Output {
     Block {
         reason: String,
     },
+    /// Контекст агенту и строка человеку (M8.5 §3 п. 4, подсказка о контексте): у Claude Code —
+    /// `systemMessage` рядом с `additionalContext`, у прочих — как [`Output::Context`] (строка уже
+    /// в `text`).
+    ContextNote {
+        event: String,
+        text: String,
+        note: String,
+    },
+    /// Простой текст в stdout (M8.5 §3 п. 3): `PreCompact` Claude Code берёт его как
+    /// инструкцию для сводки сжатия (JSON там не читается).
+    Plain {
+        text: String,
+    },
 }
 
 impl Output {
@@ -54,16 +71,54 @@ impl Output {
         }
     }
 
+    /// Простой текст или тишина, если текст пуст.
+    pub fn plain(text: &str) -> Output {
+        if text.trim().is_empty() {
+            return Output::Empty;
+        }
+        Output::Plain {
+            text: text.trim_end().to_string(),
+        }
+    }
+
+    /// Текст контекста (у [`Output::Context`] и [`Output::ContextNote`]).
+    pub fn context_text(&self) -> Option<&str> {
+        match self {
+            Output::Context { text, .. } | Output::ContextNote { text, .. } => Some(text),
+            _ => None,
+        }
+    }
+
     /// JSON для stdout (с переводом строки) или пустая строка; у Kimi Code контекст — простой
     /// текст (см. модуль).
     pub fn render(&self, agent: Agent) -> String {
         let v = match self {
             Output::Empty => return String::new(),
-            Output::Context { text, .. } if agent == Agent::Kimi => {
+            Output::Plain { text } => {
                 let mut s = limit(text, agent);
                 s.push('\n');
                 return s;
             }
+            Output::Context { text, .. } | Output::ContextNote { text, .. }
+                if agent == Agent::Kimi =>
+            {
+                let mut s = limit(text, agent);
+                s.push('\n');
+                return s;
+            }
+            Output::ContextNote { event, text, note } if agent == Agent::Claude => json!({
+                "systemMessage": note,
+                "hookSpecificOutput": {
+                    "hookEventName": event,
+                    "additionalContext": limit(text, agent),
+                }
+            }),
+            Output::ContextNote { event, text, .. } => json!({
+                "hookSpecificOutput": {
+                    "hookEventName": event,
+                    "additionalContext": limit(text, agent),
+                }
+            }),
             Output::Block { reason } if agent == Agent::Kimi => json!({
                 "hookSpecificOutput": {
                     "permissionDecision": "deny",
@@ -266,6 +321,31 @@ mod tests {
         );
         assert_eq!(Output::Empty.render(Agent::Kimi), "");
         assert_eq!(limit_within("строка\nдлинная строка", 3, Agent::Kimi), "");
+    }
+
+    /// M8.5: инструкция сводки `PreCompact` — простой текст (не JSON); строка человеку — у Claude
+    /// Code `systemMessage` рядом с контекстом, у Codex и Kimi — только контекст.
+    #[test]
+    fn render_plain_and_note() {
+        let p = Output::plain("Сводка короткая.\n");
+        assert_eq!(p.render(Agent::Claude), "Сводка короткая.\n");
+        assert!(serde_json::from_str::<serde_json::Value>(&p.render(Agent::Claude)).is_err());
+        assert_eq!(Output::plain("  "), Output::Empty);
+        let n = Output::ContextNote {
+            event: "UserPromptSubmit".into(),
+            text: "подсказка\nZeroAIMemory: контекст".into(),
+            note: "ZeroAIMemory: контекст".into(),
+        };
+        let v: serde_json::Value = serde_json::from_str(&n.render(Agent::Claude)).unwrap();
+        assert_eq!(v["systemMessage"], "ZeroAIMemory: контекст");
+        assert_eq!(
+            v["hookSpecificOutput"]["additionalContext"],
+            "подсказка\nZeroAIMemory: контекст"
+        );
+        let v: serde_json::Value = serde_json::from_str(&n.render(Agent::Codex)).unwrap();
+        assert!(v.get("systemMessage").is_none(), "{v}");
+        assert_eq!(n.render(Agent::Kimi), "подсказка\nZeroAIMemory: контекст\n");
+        assert_eq!(n.context_text(), Some("подсказка\nZeroAIMemory: контекст"));
     }
 
     #[test]
