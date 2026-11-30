@@ -20,7 +20,7 @@
 //!   исполнителя, как у работ.
 //! - **Журнал работ** ([`journal`]) — одна строка `work_calls` на запуск: `kind = preprocess`,
 //!   токены всех вызовов (расход — в пределах `works.limits`), `ms` — время модели, `outcome` —
-//!   итог `ok | timeout | model_error | empty`, `items` — выбрано выдержек, `run` —
+//!   итог `ok | fallback | timeout | model_error | empty`, `items` — выдано фрагментов, `run` —
 //!   `preprocess:` и JSON сводки [`RunSummary`] (без текста памяти: запрос — первые 80 символов с
 //!   маской секретов). Миграций нет (§8): столбец `run` у строк `preprocess` несёт сводку,
 //!   `GET /works/calls` отдаёт её полем `preprocess` **[решение исполнителя M8.4]**.

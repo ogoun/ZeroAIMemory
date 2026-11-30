@@ -1,7 +1,8 @@
-//! Разрезка текста источника на пронумерованные единицы (M8.4 §4 п. 4): предложение, пункт
+//! Разрезка текста фрагмента на пронумерованные единицы (M8.4 §4 п. 4): предложение, пункт
 //! списка, строка таблицы, блок кода целиком; заголовки — не единицы, а путь (`A › B`) у единиц
-//! под ними. Единица — **байтовый диапазон** текста ([`Unit::range`]): справка собирается из
-//! `&text[range]` и поэтому дословна (проверка строкой). Строки пропусков фокуса чтения
+//! под ними. Единица — **байтовый диапазон** текста ([`Unit::range`]): фрагмент длиннее предела
+//! справки обрезается по концу единицы ([`super::brief`]) — дословное начало (проверка
+//! строкой), а не середина предложения или блока кода. Строки пропусков фокуса чтения
 //! (`[пропущено: …]`) и разделители таблиц единицами не бывают.
 
 use std::ops::Range;
@@ -276,17 +277,6 @@ pub fn split(text: &str) -> Vec<Unit> {
     out
 }
 
-/// Начало текста единицы для показа модели: не длиннее `max_tokens` (счётчик выдачи), длиннее —
-/// с «…» (в справку идёт единица целиком).
-pub fn preview(text: &str, max_tokens: usize) -> String {
-    let one = text.replace('\n', " ⏎ ");
-    if zam_store::count_tokens(&one) <= max_tokens {
-        return one;
-    }
-    let cut = zam_search::truncate_to_tokens(&one, max_tokens, &zam_store::count_tokens);
-    format!("{}…", cut.trim_end())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -345,13 +335,5 @@ mod tests {
         assert_eq!(u[2].1, "Второе\nпредложение тут.");
         assert!(split("").is_empty());
         assert!(split("\n\n  \n").is_empty());
-    }
-
-    #[test]
-    fn preview_cuts_long_units() {
-        let long = "слово ".repeat(400);
-        let p = preview(&long, 20);
-        assert!(p.ends_with('…') && zam_store::count_tokens(&p) <= 25, "{p}");
-        assert_eq!(preview("a\nb", 20), "a ⏎ b");
     }
 }

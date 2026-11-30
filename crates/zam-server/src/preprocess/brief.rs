@@ -1,59 +1,84 @@
 //! Справка препроцессинга агенту (M8.4 §4 пп. 4–6): сервер собирает её из **дословного** текста
-//! выбранных моделью единиц; связка `note` модели проверяется ([`check_note`]); размер — не
-//! больше бюджета счётчиком токенов выдачи и места в канале агента ([`Room`], [`assemble`]).
+//! фрагментов — выбранных моделью или, если модель не выбрала, первых фрагментов поиска
+//! (страховка полноты, модуль [`super`]); связка `note` модели проверяется ([`check_note`]);
+//! размер — не больше бюджета счётчиком токенов выдачи и места в канале агента ([`Room`],
+//! [`assemble`]).
 //!
 //! ```text
-//! ZeroAIMemory: к запросу — локальный препроцессинг (2 шага, 9 источников, выбрано 3).
+//! ZeroAIMemory: к запросу — локальный препроцессинг (1 вызов модели, 20 фрагментов, выбрано 2).
 //! <note>
-//! - i:01M8… «Заголовок» [gotcha·th]: <дословные единицы>
-//! - n:01M7… docs/x.md › Раздел: <дословные единицы>
+//! - n:01M7… docs/x.md › Раздел [th]:
+//!   <дословный текст фрагмента>
+//! - i:01M8… «Заголовок» [gotcha·hyp]: <короткий фрагмент в строку>
 //! Код: crates/a/src/b.rs#Тип::метод (карта кода).
-//! Подробнее — memory_read по id; ещё не читано: n:…, i:….
+//! Подробнее — memory_read по id; ещё найдено: n:…, i:….
 //! ```
 //!
-//! Единицы одной выдержки — через пробел, если все однострочные и короткие, иначе каждая с новой
-//! строки (отступ — перед единицей, внутри неё ничего не меняется). Не влезает в бюджет или в
-//! место канала агента (`output_limit` запроса хука: канал минус отложенный вывод — справку
-//! не обрезает клиент посреди выдержки) —
-//! снимаются единицы с конца приоритета модели (у каждой выдержки остаётся первая), затем
-//! выдержки целиком с конца — их ссылки уходят в строку «ещё не читано»: у каждой выдержки
-//! остаётся ссылка на источник.
+//! Страховка — та же форма с первой строкой «лучшие совпадения поиска (<почему>; N фрагментов,
+//! показано K)» и без связки. Фрагмент длиннее [`FRAGMENT_TOKENS_MAX`] — его дословное начало по
+//! границе единиц ([`super::units`]) и « …». Фрагменты идут по приоритету (выбор модели или
+//! порядок поиска); не влезающий в бюджет или в место канала агента (`output_limit` запроса
+//! хука: канал минус отложенный вывод) пропускается — следующие ещё пробуются, ссылка
+//! пропущенного уходит в «ещё найдено»; первый, не влезающий целиком, — его начало по границе
+//! единиц. Ни один не влез — пустая справка.
 
 use zam_core::text::plural_ru;
 use zam_store::count_tokens;
 
-/// Первая строка справки.
+use super::units::split;
+
+/// Первая строка справки из выбора модели.
 pub const HEAD: &str = "ZeroAIMemory: к запросу — локальный препроцессинг";
+/// Первая строка справки-страховки.
+pub const HEAD_FALLBACK: &str = "ZeroAIMemory: к запросу — лучшие совпадения поиска";
 /// Связка: предложений — не больше.
 pub const NOTE_SENTENCES_MAX: usize = 3;
 /// Связка: символов — не больше.
 pub const NOTE_CHARS_MAX: usize = 400;
-/// Ссылок в строке «ещё не читано» — не больше.
+/// Ссылок в строке «ещё найдено» — не больше.
 pub const UNREAD_MAX: usize = 5;
-/// Единицы выдержки в одну строку — если все однострочные и вместе не длиннее, символов.
-const INLINE_MAX_CHARS: usize = 300;
+/// Фрагмент в справке — не длиннее, токенов (длиннее — дословное начало).
+pub const FRAGMENT_TOKENS_MAX: usize = 700;
+/// Фрагмент в строку после заголовка — если однострочный и не длиннее, символов.
+const INLINE_MAX_CHARS: usize = 200;
+/// Пометка обрезанного фрагмента (после дословного начала).
+const CUT_MARK: &str = " …";
 
-/// Выбранная выдержка: ссылка, заголовок для строки, метки (`gotcha·th`) и дословные единицы
-/// по приоритету модели.
+/// Фрагмент справки: ссылка, заголовок для строки, метки (`gotcha·th`) и дословный текст.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Excerpt {
     pub id: String,
     pub head: String,
     pub tags: String,
-    pub units: Vec<String>,
+    pub text: String,
+}
+
+/// Откуда справка: выбор модели (обращений) или страховка (почему).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Source {
+    Model { calls: usize },
+    Fallback { why: &'static str },
+}
+
+impl Default for Source {
+    fn default() -> Self {
+        Source::Model { calls: 1 }
+    }
 }
 
 /// Вход сборки справки.
 #[derive(Debug, Clone, Default)]
 pub struct Input {
-    pub steps: usize,
+    pub source: Source,
+    /// Найдено фрагментов.
     pub sources: usize,
+    /// Фрагменты по приоритету.
     pub excerpts: Vec<Excerpt>,
     /// Проверенная связка (или `None`).
     pub note: Option<String>,
     /// Символы карты кода: `путь#qual`.
     pub code: Vec<String>,
-    /// Найденное, но не выбранное и ещё не выданное сессии: ссылки.
+    /// Найденное, но не вошедшее и ещё не выданное сессии: ссылки.
     pub unread: Vec<String>,
 }
 
@@ -75,44 +100,59 @@ impl Room {
     }
 }
 
-/// Собранная справка: текст и индексы выдержек, вошедших в неё (по порядку входа).
+/// Собранная справка: текст и индексы фрагментов, вошедших в неё (по порядку входа).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Brief {
     pub text: String,
     pub included: Vec<usize>,
 }
 
-fn excerpt_block(e: &Excerpt) -> String {
+/// Фрагмент в справке: текст (возможно, дословное начало) и обрезан ли он.
+#[derive(Debug, Clone)]
+struct Shown {
+    i: usize,
+    e: Excerpt,
+    cut: bool,
+}
+
+fn excerpt_block(s: &Shown) -> String {
+    let e = &s.e;
     let tags = if e.tags.is_empty() {
         String::new()
     } else {
         format!(" [{}]", e.tags)
     };
-    let mut s = format!("- {} {}{tags}:", e.id, e.head);
-    let inline = e.units.iter().all(|u| !u.contains('\n'))
-        && e.units.iter().map(|u| u.chars().count() + 1).sum::<usize>() <= INLINE_MAX_CHARS;
-    for u in &e.units {
-        s.push_str(if inline { " " } else { "\n  " });
-        s.push_str(u);
+    let mark = if s.cut { CUT_MARK } else { "" };
+    let text = e.text.trim();
+    if !text.contains('\n') && text.chars().count() <= INLINE_MAX_CHARS {
+        format!("- {} {}{tags}: {text}{mark}", e.id, e.head)
+    } else {
+        format!("- {} {}{tags}:\n  {text}{mark}", e.id, e.head)
     }
-    s
 }
 
-fn render(input: &Input, excerpts: &[(usize, Excerpt)], unread: &[String]) -> String {
-    let n = excerpts.len() as u64;
-    let steps = input.steps as u64;
-    let sources = input.sources as u64;
-    let mut out = format!(
-        "{HEAD} ({steps} {}, {sources} {}, выбрано {n}).\n",
-        plural_ru(steps, "шаг", "шага", "шагов"),
-        plural_ru(sources, "источник", "источника", "источников"),
-    );
+fn render(input: &Input, shown: &[Shown], unread: &[String]) -> String {
+    let k = shown.len() as u64;
+    let n = input.sources as u64;
+    let frags = plural_ru(n, "фрагмент", "фрагмента", "фрагментов");
+    let mut out = match &input.source {
+        Source::Model { calls } => {
+            let c = *calls as u64;
+            format!(
+                "{HEAD} ({c} {} модели, {n} {frags}, выбрано {k}).\n",
+                plural_ru(c, "вызов", "вызова", "вызовов")
+            )
+        }
+        Source::Fallback { why } => {
+            format!("{HEAD_FALLBACK} ({why}; {n} {frags}, показано {k}).\n")
+        }
+    };
     if let Some(note) = input.note.as_deref().filter(|s| !s.is_empty()) {
         out.push_str(note);
         out.push('\n');
     }
-    for (_, e) in excerpts {
-        out.push_str(&excerpt_block(e));
+    for s in shown {
+        out.push_str(&excerpt_block(s));
         out.push('\n');
     }
     if !input.code.is_empty() {
@@ -123,52 +163,107 @@ fn render(input: &Input, excerpts: &[(usize, Excerpt)], unread: &[String]) -> St
         out.push_str("Подробнее — memory_read по id.\n");
     } else {
         out.push_str(&format!(
-            "Подробнее — memory_read по id; ещё не читано: {}.\n",
+            "Подробнее — memory_read по id; ещё найдено: {}.\n",
             unread.join(", ")
         ));
     }
     out
 }
 
-/// Справка в пределах `budget` токенов и места `room` канала агента (нет — без предела места;
-/// см. модуль). Выдержек нет (или ни одна не влезла) — пустой текст: тишина, как у обычного
-/// `prompt`.
-pub fn assemble(input: &Input, budget: usize, room: Option<Room>) -> Brief {
-    let mut ex: Vec<(usize, Excerpt)> = input
-        .excerpts
-        .iter()
-        .cloned()
-        .enumerate()
-        .filter(|(_, e)| !e.units.is_empty())
-        .collect();
-    let mut unread = input.unread.clone();
-    let fits = |ex: &[(usize, Excerpt)], unread: &[String]| {
-        let text = render(input, ex, unread);
-        room.is_none_or(|r| r.fits(&text)) && count_tokens(&text) <= budget
-    };
-    // 1) единицы с конца приоритета: последняя выдержка, у которой их больше одной
-    while !ex.is_empty() && !fits(&ex, &unread) {
-        let Some(last) = ex.iter_mut().rev().find(|(_, e)| e.units.len() > 1) else {
-            break;
-        };
-        last.1.units.pop();
+/// Дословные начала текста по границам единиц, от длинного к короткому (концы в байтах).
+fn cut_points(text: &str) -> Vec<usize> {
+    let mut ends: Vec<usize> = split(text).iter().map(|u| u.range.end).collect();
+    ends.retain(|e| *e < text.len());
+    ends.reverse();
+    ends
+}
+
+/// Фрагмент не длиннее `max` токенов: целиком или дословное начало по границе единиц (нет
+/// подходящей — начало по символам).
+fn capped(e: &Excerpt, max: usize) -> (Excerpt, bool) {
+    if count_tokens(&e.text) <= max {
+        return (e.clone(), false);
     }
-    // 2) выдержки целиком с конца — ссылка остаётся в «ещё не читано»
-    while !ex.is_empty() && !fits(&ex, &unread) {
-        if let Some((_, e)) = ex.pop() {
-            unread.retain(|u| *u != e.id);
-            unread.insert(0, e.id);
+    let end = cut_points(&e.text)
+        .into_iter()
+        .find(|end| count_tokens(&e.text[..*end]) <= max)
+        .unwrap_or_else(|| {
+            zam_search::truncate_to_tokens(&e.text, max, &count_tokens)
+                .trim_end()
+                .len()
+        });
+    let mut c = e.clone();
+    c.text = e.text[..end].trim_end().to_string();
+    (c, true)
+}
+
+/// Ссылки «ещё найдено»: пропущенные бюджетом, затем найденные — без вошедших и повторов.
+fn unread_of(skipped: &[String], input: &Input, shown: &[Shown]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for id in skipped.iter().chain(&input.unread) {
+        if !shown.iter().any(|s| s.e.id == *id) && !out.contains(id) {
+            out.push(id.clone());
         }
     }
-    if ex.is_empty() {
+    out
+}
+
+/// Справка в пределах `budget` токенов и места `room` канала агента (нет — без предела места;
+/// см. модуль). Фрагментов нет (или ни один не влез) — пустой текст.
+pub fn assemble(input: &Input, budget: usize, room: Option<Room>) -> Brief {
+    let fits = |shown: &[Shown], unread: &[String]| {
+        let text = render(input, shown, unread);
+        room.is_none_or(|r| r.fits(&text)) && count_tokens(&text) <= budget
+    };
+    let mut shown: Vec<Shown> = Vec::new();
+    let mut skipped: Vec<String> = Vec::new();
+    for (i, e) in input.excerpts.iter().enumerate() {
+        if e.text.trim().is_empty() {
+            continue;
+        }
+        let (c, cut) = capped(e, FRAGMENT_TOKENS_MAX);
+        let mut next = shown.clone();
+        next.push(Shown {
+            i,
+            e: c.clone(),
+            cut,
+        });
+        if fits(&next, &unread_of(&skipped, input, &next)) {
+            shown = next;
+            continue;
+        }
+        // первый не влезает — его дословное начало по границе единиц
+        if shown.is_empty() {
+            let fitted = cut_points(&c.text).into_iter().find_map(|end| {
+                let mut p = c.clone();
+                p.text = c.text[..end].trim_end().to_string();
+                let try_ = vec![Shown { i, e: p, cut: true }];
+                fits(&try_, &unread_of(&skipped, input, &try_)).then_some(try_)
+            });
+            if let Some(f) = fitted {
+                shown = f;
+                continue;
+            }
+        }
+        skipped.push(e.id.clone());
+    }
+    // «ещё найдено» выросло — снять с конца, пока не влезет
+    let mut unread = unread_of(&skipped, input, &shown);
+    while !shown.is_empty() && !fits(&shown, &unread) {
+        if let Some(s) = shown.pop() {
+            skipped.insert(0, s.e.id);
+        }
+        unread = unread_of(&skipped, input, &shown);
+    }
+    if shown.is_empty() {
         return Brief {
             text: String::new(),
             included: Vec::new(),
         };
     }
     Brief {
-        text: render(input, &ex, &unread),
-        included: ex.iter().map(|(i, _)| *i).collect(),
+        text: render(input, &shown, &unread),
+        included: shown.iter().map(|s| s.i).collect(),
     }
 }
 
@@ -295,41 +390,42 @@ pub fn check_note(note: &str, allowed: &[&str]) -> Result<String, Vec<String>> {
 mod tests {
     use super::*;
 
-    fn ex(id: &str, units: &[&str]) -> Excerpt {
+    fn ex(id: &str, text: &str) -> Excerpt {
         Excerpt {
             id: id.into(),
             head: format!("«{id}»"),
             tags: "gotcha·th".into(),
-            units: units.iter().map(|s| s.to_string()).collect(),
+            text: text.into(),
         }
     }
 
-    /// Справка — дословные единицы, ссылки, «ещё не читано»; многострочная единица — с новой
-    /// строки без правок внутри.
+    fn long(w: &str) -> String {
+        format!("{} конец. Ещё {w} тут.", w.repeat(60))
+    }
+
+    /// Справка — дословные фрагменты: короткий — в строку, многострочный — с новой строки без
+    /// правок внутри; первая строка — по источнику; «ещё найдено», «Код».
     #[test]
     fn assemble_verbatim() {
-        let code = "```sh\ncargo build --locked\n```";
+        let code = "## Сборка\n\n```sh\ncargo build --locked\n```";
         let input = Input {
-            steps: 2,
+            source: Source::Model { calls: 2 },
             sources: 9,
             excerpts: vec![
-                ex(
-                    "i:A",
-                    &["Сборка идёт в target/m84.", "Кэш растёт до 100 ГБ."],
-                ),
-                ex("n:B", &[code]),
+                ex("i:A", "Сборка идёт в target/m84. Кэш растёт до 100 ГБ."),
+                ex("n:B", code),
             ],
             note: Some("Ловушка сборки и команда.".into()),
             code: vec!["crates/a/src/b.rs#Foo::bar".into()],
-            unread: vec!["i:C".into()],
+            unread: vec!["i:C".into(), "i:A".into()],
         };
         let b = assemble(&input, 4000, None);
         assert_eq!(b.included, vec![0, 1]);
         let t = &b.text;
         assert!(
             t.starts_with(
-                "ZeroAIMemory: к запросу — локальный препроцессинг (2 шага, 9 источников, \
-                 выбрано 2).\nЛовушка сборки и команда.\n"
+                "ZeroAIMemory: к запросу — локальный препроцессинг (2 вызова модели, 9 \
+                 фрагментов, выбрано 2).\nЛовушка сборки и команда.\n"
             ),
             "{t}"
         );
@@ -339,61 +435,101 @@ mod tests {
             ),
             "{t}"
         );
-        assert!(t.contains(code), "{t}");
+        assert!(
+            t.contains(&format!("- n:B «n:B» [gotcha·th]:\n  {code}\n")),
+            "{t}"
+        );
         assert!(t.contains("Код: crates/a/src/b.rs#Foo::bar (карта кода).\n"));
-        assert!(t.ends_with("Подробнее — memory_read по id; ещё не читано: i:C.\n"));
+        assert!(
+            t.ends_with("Подробнее — memory_read по id; ещё найдено: i:C.\n"),
+            "{t}"
+        );
+        let fb = Input {
+            source: Source::Fallback {
+                why: "локальная модель не ответила",
+            },
+            note: None,
+            ..input
+        };
+        assert!(assemble(&fb, 4000, None).text.starts_with(
+            "ZeroAIMemory: к запросу — лучшие совпадения поиска (локальная модель не \
+                 ответила; 9 фрагментов, показано 2).\n- i:A"
+        ));
         assert_eq!(assemble(&Input::default(), 4000, None).text, "");
     }
 
-    /// Бюджет: сначала единицы с конца приоритета (первая у выдержки остаётся), затем выдержки
-    /// целиком с конца — их ссылки в «ещё не читано».
+    /// Бюджет: не влезающий фрагмент пропускается, следующие пробуются; пропущенный — в «ещё
+    /// найдено»; первый не влезающий — дословное начало по границе единиц.
     #[test]
-    fn assemble_budget() {
-        let long = |w: &str| format!("{} конец.", w.repeat(60));
+    fn assemble_budget_greedy() {
+        let big = format!(
+            "{} конец. {}",
+            "альфа ".repeat(60),
+            "Ещё одно длинное предложение хвоста тут. ".repeat(5)
+        );
         let input = Input {
-            steps: 1,
             sources: 3,
             excerpts: vec![
-                ex("i:A", &[&long("альфа "), &long("бета ")]),
-                ex("i:B", &[&long("гамма "), &long("дельта ")]),
+                ex("i:A", "Коротко о главном."),
+                ex("i:B", &big),
+                ex("i:C", "Ещё коротко."),
             ],
             ..Input::default()
         };
+        // приоритет: длинный второй входит, третий — нет
         let full = count_tokens(&assemble(&input, 100_000, None).text);
-        let b = assemble(&input, full - 10, None);
-        assert_eq!(b.included, vec![0, 1]);
-        assert!(
-            !b.text.contains("дельта") && b.text.contains("бета"),
-            "{}",
-            b.text
-        );
-        let only_a = Input {
-            excerpts: vec![ex("i:A", &[&long("альфа ")])],
+        let b = assemble(&input, full - 5, None);
+        assert_eq!(b.included, vec![0, 1], "{}", b.text);
+        assert!(b.text.contains("ещё найдено: i:C"), "{}", b.text);
+        // места на первый и третий — второй пропущен, третий пробуется
+        let a_c = Input {
+            excerpts: vec![ex("i:A", "Коротко о главном."), ex("i:C", "Ещё коротко.")],
             unread: vec!["i:B".into()],
             ..input.clone()
         };
-        let need = count_tokens(&assemble(&only_a, 100_000, None).text);
+        let need = count_tokens(&assemble(&a_c, 100_000, None).text);
         let b = assemble(&input, need, None);
-        assert_eq!(b.included, vec![0], "{}", b.text);
-        assert!(b.text.contains("ещё не читано: i:B"), "{}", b.text);
-        assert!(count_tokens(&b.text) <= need);
+        assert_eq!(b.included, vec![0, 2], "{}", b.text);
+        assert!(b.text.contains("ещё найдено: i:B"), "{}", b.text);
+        // первый длинный не влезает — его начало
+        let only = Input {
+            excerpts: vec![ex("i:B", &big)],
+            ..input.clone()
+        };
+        let whole = count_tokens(&assemble(&only, 100_000, None).text);
+        let b = assemble(&only, whole - 3, None);
+        assert_eq!(b.included, vec![0]);
+        assert!(b.text.contains(" …\n"), "{}", b.text);
+        let head = b
+            .text
+            .split(":\n  ")
+            .nth(1)
+            .unwrap()
+            .split(" …")
+            .next()
+            .unwrap();
+        assert!(big.starts_with(head), "дословное начало");
         assert_eq!(assemble(&input, 10, None).text, "");
     }
 
-    /// Место канала агента (M8.4, `output_limit`): справка укладывается в него тем же порядком,
-    /// что в бюджет токенов, — единицы с конца приоритета, затем выдержки целиком; байты
-    /// (Codex, Kimi) у кириллицы строже символов (Claude Code); бюджет токенов действует и с
-    /// местом; не влезает ничего — пусто.
+    /// Предел фрагмента — дословное начало по границе единиц.
+    #[test]
+    fn fragment_cap() {
+        let text = "Первое предложение. ".repeat(200);
+        let (c, cut) = capped(&ex("n:A", &text), 50);
+        assert!(cut && text.starts_with(&c.text) && c.text.ends_with('.'));
+        assert!(count_tokens(&c.text) <= 50);
+        let (c, cut) = capped(&ex("n:A", "Коротко."), 50);
+        assert!(!cut && c.text == "Коротко.");
+    }
+
+    /// Место канала агента (`output_limit`): байты у кириллицы строже символов; бюджет токенов
+    /// действует и с местом; не влезает ничего — пусто.
     #[test]
     fn assemble_room() {
-        let long = |w: &str| format!("{} конец.", w.repeat(60));
         let input = Input {
-            steps: 1,
-            sources: 3,
-            excerpts: vec![
-                ex("i:A", &[&long("альфа "), &long("бета ")]),
-                ex("i:B", &[&long("гамма "), &long("дельта ")]),
-            ],
+            sources: 2,
+            excerpts: vec![ex("i:A", &long("альфа ")), ex("i:B", &long("гамма "))],
             ..Input::default()
         };
         let full = assemble(&input, 100_000, None).text;
@@ -403,31 +539,13 @@ mod tests {
         );
         let n = full.chars().count();
         assert_eq!(assemble(&input, 100_000, Some(Room::Chars(n))).text, full);
-        // байтов меньше — без последней единицы, обе выдержки на месте
+        // места на один фрагмент — второй уходит в «ещё найдено»
         let b = assemble(&input, 100_000, Some(Room::Bytes(full.len() - 1)));
-        assert_eq!(b.included, vec![0, 1]);
-        assert!(
-            b.text.len() < full.len() && !b.text.contains("дельта"),
-            "{}",
-            b.text
-        );
+        assert_eq!(b.included, vec![0], "{}", b.text);
+        assert!(b.text.contains("ещё найдено: i:B"));
         // символов столько же, сколько байтов, — у кириллицы вдвое свободнее: всё влезает
         let b = assemble(&input, 100_000, Some(Room::Chars(full.len() - 1)));
         assert_eq!(b.text, full);
-        // места на одну выдержку — вторая уходит в «ещё не читано»
-        let only_a = Input {
-            excerpts: vec![ex("i:A", &[&long("альфа ")])],
-            unread: vec!["i:B".into()],
-            ..input.clone()
-        };
-        let need = assemble(&only_a, 100_000, None).text.len();
-        let b = assemble(&input, 100_000, Some(Room::Bytes(need)));
-        assert_eq!(b.included, vec![0], "{}", b.text);
-        assert!(b.text.len() <= need && b.text.contains("ещё не читано: i:B"));
-        // бюджет токенов строже места — действует он
-        let tokens = count_tokens(&assemble(&only_a, 100_000, None).text);
-        let b = assemble(&input, tokens, Some(Room::Bytes(full.len())));
-        assert_eq!(b.included, vec![0], "{}", b.text);
         assert_eq!(assemble(&input, 100_000, Some(Room::Bytes(40))).text, "");
     }
 

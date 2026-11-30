@@ -7,9 +7,9 @@
 //! - [`PRE_MODEL`] — своё подключение [`ModelConn`] (тот же тип и проверки, что `works.model`:
 //!   запись личного Vault, закрепление адреса, политика `[works]`) или нет строки — подключение
 //!   внутренних работ `works.model`;
-//! - [`PRE_BUDGET_MS`] — срок препроцессинга, мс ([`BUDGET_MS_RANGE`], по умолчанию 30 000);
-//! - [`PRE_MAX_STEPS`] — обращений к модели за запрос, последнее — выбор выдержек
-//!   ([`MAX_STEPS_RANGE`], по умолчанию 3);
+//! - [`PRE_BUDGET_MS`] — срок препроцессинга, мс ([`BUDGET_MS_RANGE`], по умолчанию 12 000);
+//! - [`PRE_MAX_STEPS`] — обращений к модели за запрос ([`MAX_STEPS_RANGE`], по умолчанию 1;
+//!   действует не больше [`super::CALLS_MAX`] — один вердикт по выдержкам);
 //! - [`PRE_OUT_TOKENS`] — предел справки, токенов выдачи ([`OUT_TOKENS_RANGE`], по умолчанию 1200);
 //! - [`PRE_MIN_PROMPT_CHARS`] — короче скольких символов запрос не обрабатывается
 //!   ([`MIN_PROMPT_CHARS_RANGE`], по умолчанию 24).
@@ -33,7 +33,7 @@ pub const PRE_ENABLED: &str = "preprocess.enabled";
 pub const PRE_MODEL: &str = "preprocess.model";
 /// Срок, мс.
 pub const PRE_BUDGET_MS: &str = "preprocess.budget_ms";
-/// Шагов поиска модели.
+/// Обращений к модели за запрос (действует не больше [`super::CALLS_MAX`]).
 pub const PRE_MAX_STEPS: &str = "preprocess.max_steps";
 /// Предел справки, токенов выдачи.
 pub const PRE_OUT_TOKENS: &str = "preprocess.out_tokens";
@@ -42,13 +42,14 @@ pub const PRE_MIN_PROMPT_CHARS: &str = "preprocess.min_prompt_chars";
 /// Префикс ключей.
 pub const PRE_PREFIX: &str = "preprocess.";
 
-/// Умолчания срока и шагов — по замеру локальной модели владельца (llama.cpp, Qwen MoE на
-/// RTX 3090: чтение входа ≈ 700 ток/с без префиксного кэша, генерация 40–50 ток/с — шаг с
-/// контекстом 3 тыс. токенов ≈ 7–8 с): 30 с и 3 обращения вместо 20 с и 6 из спецификации §2
-/// **[решение исполнителя M8.4, по данным координатора 2026-11-30]**.
-pub const BUDGET_MS_DEFAULT: u64 = 30_000;
+/// Умолчания срока и обращений — по замеру локальной модели владельца (llama.cpp, Qwen MoE на
+/// RTX 3090: чтение входа ≈ 700 ток/с без префиксного кэша, генерация 40–50 ток/с) и цели
+/// координатора «справка не дольше 10 с»: детерминированный отбор ≈ 1–2 с, вердикт на 500–800
+/// токенах входа ≈ 1–3 с; срок 12 с — с запасом на медленный CPU поиска, 1 обращение
+/// **[решение исполнителя M8.4]**.
+pub const BUDGET_MS_DEFAULT: u64 = 12_000;
 pub const BUDGET_MS_RANGE: std::ops::RangeInclusive<u64> = 5_000..=120_000;
-pub const MAX_STEPS_DEFAULT: u64 = 3;
+pub const MAX_STEPS_DEFAULT: u64 = 1;
 pub const MAX_STEPS_RANGE: std::ops::RangeInclusive<u64> = 1..=12;
 pub const OUT_TOKENS_DEFAULT: u64 = 1200;
 pub const OUT_TOKENS_RANGE: std::ops::RangeInclusive<u64> = 300..=4000;
@@ -333,10 +334,10 @@ mod tests {
         assert!(u.enabled);
         assert_eq!(
             (u.budget_ms, u.max_steps, u.out_tokens, u.min_prompt_chars),
-            (9000, 3, 1200, 0)
+            (9000, 1, 1200, 0)
         );
         assert_eq!(u.value(PRE_MODEL), Value::Null);
-        assert!(UserPreprocess::is_default(PRE_MAX_STEPS, &json!(3)));
+        assert!(UserPreprocess::is_default(PRE_MAX_STEPS, &json!(1)));
         assert!(UserPreprocess::is_default(PRE_ENABLED, &json!(false)));
         assert!(!UserPreprocess::is_default(PRE_BUDGET_MS, &json!(9000)));
         let v = u.with_edits(&[(PRE_ENABLED.into(), Value::Null)]);

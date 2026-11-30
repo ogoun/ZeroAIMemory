@@ -1,71 +1,65 @@
-//! Действия препроцессинга над памятью от имени запроса (M8.4 §4 пп. 1–2, §7): затравка без
-//! модели ([`ApiTools::seed`]) и действия модели (`search | read | symbol | links`,
-//! [`super::engine::Tools`]).
+//! Поиск и чтение препроцессинга от имени запроса (M8.4 §4 п. 1, §7): затравка без модели
+//! ([`ApiTools::seed`]) и учёт выданного сессии ([`ApiTools::mark_seen`]).
 //!
-//! - Поиск и чтение — внутренние вызовы `POST /search` и `POST /read` **с принципалом запроса**:
-//!   область токена (M8.2), доступ к решениям, Human по токену — как у агента. Без сессии
-//!   (`X-Zam-Session` снят): показ отмечает только итог `/recall` — выданные выдержки.
-//! - Связи — `GET /nodes|entries/{id}/links` и `…/backlinks` тем же путём; символы — карта кода
-//!   решения запроса (`zam_store::code::code_symbols_named`).
+//! - Поиск и чтение — внутренние вызовы `POST /search` (`mode=chunks`: дословный текст листа с
+//!   id источника и путём секции) и `POST /read` **с принципалом запроса**: область токена
+//!   (M8.2), доступ к решениям, Human по токену — как у агента. Без сессии (`X-Zam-Session`
+//!   снят): показ отмечает только итог `/recall` — выданные фрагменты.
+//! - **Затравка** ([`ApiTools::seed`]; приёмы карты поискового движка владельца, задание
+//!   координатора 2026-11-30): ключи запроса без модели ([`super::keys`]: IDF по словарю FTS5,
+//!   MUST) и подзапросы — промпт целиком (гибрид, до 512 символов; он же с реранком, если ответ
+//!   успевает к своему сроку — реранкер на CPU 1,5–10 с на 20 фрагментов по замеру стенда),
+//!   первые [`super::keys::TOP_KEYS`] ключей текстом (гибрид: FTS и вектор), каждый MUST
+//!   отдельно (FTS точно и trigram), чтение по id из запроса; списки подзапросов сливает
+//!   взвешенный RRF ([`super::rank`], веса [`W_PROMPT`] … [`W_IDS`]) **[решение исполнителя
+//!   M8.4]**. Символы карты кода решения — отдельно (строка «Код» справки).
+//! - Вложения в кандидаты не входят (вид поиска — заметки и записи) **[решение исполнителя
+//!   M8.4]**.
 //! - **Маска секретов** — у всего, что уходит модели и агенту (заголовок, фрагмент, текст):
 //!   [`crate::api::agent_view::mask`] для любого принципала (как подсказки `/recall`), метки вида
 //!   правки `‹secret-T-N›` — общей `‹secret›` (справка — не текст для правки).
-//! - Затравка (§4 п. 1): гибридный поиск по началу запроса (до 20 карточек), точные
-//!   идентификаторы ([`super::idents`]) — чтение по id, поиск по пути, `qual`, коду ошибки и
-//!   слову в кавычках, символы карты; затем чтение с фокусом первых улик (их единицы модель видит
-//!   сразу — шаг «прочитать» не нужен) **[решение исполнителя M8.4]**.
+//! - **Выданное сессии** ([`ApiTools::mark_seen`]) — лист фрагмента (`part =
+//!   chunk_id`, как отмечает поиск) или цель целиком (`part = ''`, полный `/read`).
 
-use std::collections::HashMap;
+use std::collections::HashSet;
 
 use axum::body::Bytes;
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use serde_json::{Value, json};
 use tokio::time::Instant;
 use zam_core::{Id, TargetKind, TargetRef};
-use zam_store::{Db, EntryKind, RECALL_PART, SeenKey, SeenTarget, WHOLE_TARGET};
+use zam_store::{Db, EntryKind, SeenKey, SeenTarget, WHOLE_TARGET};
 
-use super::engine::Tools;
 use super::idents::Idents;
-use super::plan::Action;
+use super::keys::{self, Key};
 use super::{Evidence, Loc, Origin, cert_short};
 use crate::app::AppState;
 use crate::auth::Principal;
 use crate::check::Accounting;
 
-/// Карточек поиска затравки.
+/// Фрагментов поиска затравки.
 pub const SEED_TOP_K: usize = 20;
-/// Карточек поиска действия модели.
-pub const ACTION_TOP_K: usize = 8;
-/// Карточек поиска по точному идентификатору.
-pub const IDENT_TOP_K: usize = 5;
-/// Запросов поиска по точным идентификаторам в затравке.
-pub const IDENT_QUERIES: usize = 2;
-/// Улик затравки, читаемых сразу (с фокусом по запросу).
-pub const SEED_READ: usize = 3;
-/// Токенов текста одной прочитанной улики — не больше.
-pub const READ_TOKENS: usize = 900;
-/// Символов фокуса чтения из запроса.
-pub const FOCUS_CHARS: usize = 300;
+/// Фрагментов подзапроса MUST.
+pub const MUST_TOP_K: usize = 6;
+/// Подзапросов MUST — не больше.
+pub const MUST_QUERIES: usize = 3;
+/// Веса списков подзапросов во взвешенном RRF: промпт целиком, первые ключи, каждый MUST, промпт
+/// с реранком, чтение по id из запроса (MUST и id — точные совпадения, весомее).
+pub const W_PROMPT: f64 = 1.0;
+pub const W_KEYS: f64 = 1.0;
+pub const W_MUST: f64 = 1.5;
+pub const W_RERANK: f64 = 1.0;
+pub const W_IDS: f64 = 2.0;
+/// Токенов текста записи, прочитанной по id из запроса, — не больше.
+pub const READ_TOKENS: usize = 700;
 /// Символов карты на имя.
 pub const SYMBOLS_MAX: usize = 5;
-/// Связей одной улики.
-pub const LINKS_MAX: usize = 8;
-/// Корней решения в контексте модели.
-pub const ROOTS_MAX: usize = 8;
-/// Виды целей поиска модели (`filters.kinds`).
-pub const SEARCH_KINDS: [&str; 7] = [
-    "note",
-    "insight",
-    "changelog",
-    "release",
-    "term",
-    "task",
-    "question",
-];
-/// Виды затравки.
-const SEED_KINDS: [&str; 5] = ["note", "insight", "changelog", "term", "task"];
+/// Бюджет текста ответа поиска фрагментов, токенов (20 листов до ~600 токенов без усечения).
+const SEARCH_BUDGET: usize = 16_000;
+/// Виды целей поиска (заметки и записи; без вложений и папок).
+pub const SEARCH_KINDS: [&str; 5] = ["note", "insight", "changelog", "term", "task"];
 
 /// Цель области запроса: владелец базы, база, пространства.
 #[derive(Clone)]
@@ -83,7 +77,7 @@ pub struct SessionLite {
     pub epoch: u32,
 }
 
-/// Действия от имени запроса (см. модуль).
+/// Поиск и чтение от имени запроса (см. модуль).
 pub struct ApiTools {
     pub st: AppState,
     pub p: Principal,
@@ -93,8 +87,6 @@ pub struct ApiTools {
     pub targets: Vec<TargetLite>,
     /// Карта кода решения запроса: база владельца и GUID.
     pub code: Option<(Db, String)>,
-    /// Пространство решения: цель и id (корни решения).
-    pub solution_space: Option<(usize, Id)>,
     pub session: Option<SessionLite>,
 }
 
@@ -154,7 +146,8 @@ impl ApiTools {
         self.targets.iter().position(|t| t.spaces.contains(&space))
     }
 
-    /// Улика из карточки поиска (`format: json`); вложения, папки и отчёты — мимо.
+    /// Фрагмент из элемента поиска `mode=chunks` (`format: json`); вложения, папки и отчёты —
+    /// мимо.
     fn card(&self, it: &Value, origin: Origin) -> Option<Evidence> {
         let kind = it["kind"].as_str().unwrap_or_default();
         let (id, tref, title) = match (it["entry_id"].as_str(), it["node_id"].as_str(), kind) {
@@ -200,7 +193,17 @@ impl ApiTools {
             .or_else(|| it["l0"].as_str())
             .unwrap_or_default();
         e.snippet = masked(&one_line(snip));
+        e.text = it["text"]
+            .as_str()
+            .map(masked)
+            .filter(|t| !t.trim().is_empty());
         e.tokens = it["tokens"].as_u64().unwrap_or(0) as usize;
+        e.chunk_ids = it["chunk_ids"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|c| c.as_str().map(str::to_string))
+            .collect();
         e.origin = origin;
         e.loc = it["space"]["id"]
             .as_str()
@@ -214,36 +217,31 @@ impl ApiTools {
         Some(e)
     }
 
-    /// Внутренний `POST /search` (см. модуль) — улики карточек.
-    pub async fn search(
+    /// Внутренний `POST /search {mode: chunks}` — фрагменты с текстом и признак «реранк
+    /// сработал» (у элементов есть `rerank_score`).
+    pub async fn search_chunks(
         &self,
         query: &str,
-        kinds: &[&str],
-        insight_kinds: &[String],
+        rerank: bool,
         top_k: usize,
         origin: Origin,
         until: Instant,
-    ) -> Vec<Evidence> {
+    ) -> (Vec<Evidence>, bool) {
         let query: String = query
             .chars()
             .take(zam_store::search::QUERY_MAX_CHARS)
             .collect();
         if query.trim().is_empty() {
-            return Vec::new();
-        }
-        let mut filters = json!({"kinds": kinds});
-        if !insight_kinds.is_empty() {
-            filters["insight_kinds"] = json!(insight_kinds);
+            return (Vec::new(), false);
         }
         let body = json!({
             "query": query,
             "scope": {"solution": self.solution, "include_knowledge": true, "include_rules": true},
-            "filters": filters,
-            "mode": "brief",
+            "filters": {"kinds": SEARCH_KINDS},
+            "mode": "chunks",
             "top_k": top_k,
-            "budget_tokens": 4000,
-            "brief_min_rel": 0.0,
-            "rerank": "off",
+            "budget_tokens": SEARCH_BUDGET,
+            "rerank": if rerank { "on" } else { "off" },
             "skip_seen": false,
             "no_cache": true,
             "format": "json",
@@ -258,17 +256,18 @@ impl ApiTools {
             Accounting::Normal,
         );
         let Ok(r) = tokio::time::timeout_at(until, fut).await else {
-            return Vec::new();
+            return (Vec::new(), false);
         };
         let Some(v) = json_of(r).await else {
-            return Vec::new();
+            return (Vec::new(), false);
         };
-        v["items"]
-            .as_array()
-            .into_iter()
-            .flatten()
+        let items = v["items"].as_array().cloned().unwrap_or_default();
+        let reranked = items.iter().any(|it| it.get("rerank_score").is_some());
+        let evs = items
+            .iter()
             .filter_map(|it| self.card(it, origin))
-            .collect()
+            .collect();
+        (evs, reranked)
     }
 
     /// Где лежит запись или узел `tref`: цель области и ревизия.
@@ -294,23 +293,19 @@ impl ApiTools {
         None
     }
 
-    /// Внутренний `POST /read`: `(id, фокус)` → элементы ответа по порядку (ошибка элемента —
-    /// без текста).
-    async fn read_items(&self, items: &[(String, Option<String>)], until: Instant) -> Vec<Value> {
-        if items.is_empty() {
+    /// Записи и заметки по ссылкам из запроса (`POST /read`, текст до [`READ_TOKENS`]).
+    async fn read_ids(&self, ids: &[String], until: Instant) -> Vec<Evidence> {
+        if ids.is_empty() {
             return Vec::new();
         }
-        let list: Vec<Value> = items
+        let list: Vec<Value> = ids
             .iter()
-            .map(|(id, focus)| match focus {
-                Some(f) => json!({"id": id, "focus": f, "max_tokens": READ_TOKENS}),
-                None => json!({"id": id, "max_tokens": READ_TOKENS}),
-            })
+            .map(|id| json!({"id": id, "max_tokens": READ_TOKENS}))
             .collect();
         let body = json!({
             "items": list,
             "format": "json",
-            "budget_tokens": READ_TOKENS * items.len(),
+            "budget_tokens": READ_TOKENS * ids.len(),
         });
         let fut = crate::api::read::read(
             State(self.st.clone()),
@@ -325,18 +320,17 @@ impl ApiTools {
         let Some(v) = json_of(r).await else {
             return Vec::new();
         };
-        v["items"].as_array().cloned().unwrap_or_default()
+        let mut out = Vec::new();
+        for it in v["items"].as_array().into_iter().flatten() {
+            if let Some(e) = self.read_evidence(it).await {
+                out.push(e);
+            }
+        }
+        out
     }
 
-    /// Текст элемента чтения (`text` или `content`), с маской.
-    fn item_text(it: &Value) -> Option<String> {
-        let t = it["text"].as_str().or_else(|| it["content"].as_str())?;
-        let t = masked(t);
-        (!t.trim().is_empty()).then_some(t)
-    }
-
-    /// Улика из элемента чтения по id (затравка и `read` по ссылке): заголовок, вид, место.
-    async fn read_evidence(&self, it: &Value, origin: Origin) -> Option<Evidence> {
+    /// Фрагмент из элемента чтения (текст целиком): заголовок, вид, место.
+    async fn read_evidence(&self, it: &Value) -> Option<Evidence> {
         if it.get("error").is_some() {
             return None;
         }
@@ -344,10 +338,7 @@ impl ApiTools {
         let kind = it["kind"].as_str().unwrap_or("note");
         let title = match (it["title"].as_str(), it["path"].as_str()) {
             (Some(t), _) => t.to_string(),
-            (None, Some(p)) => match it["section"].as_str() {
-                Some(s) => format!("{p} › {s}"),
-                None => p.to_string(),
-            },
+            (None, Some(p)) => p.to_string(),
             _ => reference.to_string(),
         };
         let (letter, raw) = reference.split_once(':')?;
@@ -360,6 +351,7 @@ impl ApiTools {
             },
             id,
         };
+        let text = it["text"].as_str().or_else(|| it["content"].as_str())?;
         let mut e = Evidence::new(
             reference,
             if kind == "node" { "note" } else { kind },
@@ -367,21 +359,16 @@ impl ApiTools {
         );
         e.cert = it["certainty"].as_str().and_then(cert_short);
         e.tokens = it["tokens"].as_u64().unwrap_or(0) as usize;
-        e.text = Self::item_text(it);
-        e.snippet = e
-            .text
-            .as_deref()
-            .map(|t| one_line(t).chars().take(160).collect())
-            .unwrap_or_default();
-        e.origin = origin;
+        e.text = Some(masked(text)).filter(|t| !t.trim().is_empty());
+        e.origin = Origin::Exact;
         e.loc = self
             .locate(tref)
             .await
             .map(|(target, rev)| Loc { target, tref, rev });
-        Some(e)
+        e.text.is_some().then_some(e)
     }
 
-    /// Символы карты кода по именам и путям — улики `code` (текст — строка карты).
+    /// Символы карты кода по именам и путям — фрагменты `code` (текст — строка карты).
     async fn symbols(&self, names: &[String], paths: &[String], until: Instant) -> Vec<Evidence> {
         let Some((db, guid)) = &self.code else {
             return Vec::new();
@@ -414,323 +401,130 @@ impl ApiTools {
             .collect()
     }
 
-    /// Связи улики (исходящие и обратные) — улики без текста.
-    async fn links(&self, target: &Evidence, until: Instant) -> Vec<Evidence> {
-        let Some(loc) = target.loc else {
+    /// Ключи запроса с весами (модуль [`super::keys`]): IDF — по словарю FTS5 всех баз области
+    /// (числа листов складываются), усиление — термин словаря в запросе или символ карты.
+    pub async fn keys(
+        &self,
+        prompt: &str,
+        idents: &Idents,
+        symbols: &[String],
+        until: Instant,
+    ) -> Vec<Key> {
+        let cands = keys::candidates(prompt, idents);
+        if cands.is_empty() {
             return Vec::new();
-        };
-        let id = loc.tref.id.to_string();
-        let (st, p, h) = (&self.st, &self.p, &self.headers);
-        let calls = async {
-            match loc.tref.kind {
-                TargetKind::Node => {
-                    let a = crate::api::graph::node_links(
-                        State(st.clone()),
-                        p.clone(),
-                        h.clone(),
-                        Path(id.clone()),
-                    )
-                    .await;
-                    let b = crate::api::graph::node_backlinks(
-                        State(st.clone()),
-                        p.clone(),
-                        h.clone(),
-                        Path(id.clone()),
-                    )
-                    .await;
-                    vec![a, b]
-                }
-                TargetKind::Entry => {
-                    let a = crate::api::graph::entry_links(
-                        State(st.clone()),
-                        p.clone(),
-                        h.clone(),
-                        Path(id.clone()),
-                    )
-                    .await;
-                    let b = crate::api::graph::entry_backlinks(
-                        State(st.clone()),
-                        p.clone(),
-                        h.clone(),
-                        Path(id.clone()),
-                    )
-                    .await;
-                    vec![a, b]
-                }
-                TargetKind::Attachment => Vec::new(),
+        }
+        let terms: Vec<zam_store::search::DfTerm> = cands.iter().map(Key::df_term).collect();
+        let mut n = 0u64;
+        let mut df = vec![0u64; cands.len()];
+        let mut glossary: HashSet<String> = HashSet::new();
+        for t in &self.targets {
+            let stats = zam_store::search::term_doc_freq(&t.db, terms.clone());
+            let Ok(Ok((tn, tdf))) = tokio::time::timeout_at(until, stats).await else {
+                continue;
+            };
+            n += tn;
+            for (d, x) in df.iter_mut().zip(tdf) {
+                *d += x;
             }
-        };
-        let Ok(results) = tokio::time::timeout_at(until, calls).await else {
-            return Vec::new();
-        };
-        let mut out: Vec<Evidence> = Vec::new();
-        for r in results.into_iter().flatten() {
-            for n in r.0["nodes"].as_array().into_iter().flatten() {
-                if out.len() >= LINKS_MAX || n["deleted"].as_bool() == Some(true) {
-                    continue;
-                }
-                let Some(tref) = n["ref"].as_str().and_then(|s| s.parse::<TargetRef>().ok()) else {
-                    continue;
-                };
-                let space = n["space_id"].as_str().and_then(|s| s.parse::<Id>().ok());
-                let target_i = space.and_then(|s| self.target_of_space(s));
-                let (id, kind) = match tref.kind {
-                    TargetKind::Node => (format!("n:{}", tref.id), "note".to_string()),
-                    TargetKind::Entry => {
-                        let k = match target_i {
-                            Some(i) => zam_store::get_entry(&self.targets[i].db, tref.id)
-                                .await
-                                .ok()
-                                .map(|e| e.kind.as_str().to_string()),
-                            None => None,
+            if let Ok(Ok(idx)) = tokio::time::timeout_at(until, self.st.glossary.index(&t.db)).await
+            {
+                for g in idx.find_in_text(prompt, &t.spaces) {
+                    for name in std::iter::once(&g.title).chain(&g.aliases) {
+                        for w in name.split(|c: char| !c.is_alphanumeric()) {
+                            let w = zam_search::recall::norm_word(w);
+                            if w.chars().count() >= 3 {
+                                glossary.insert(zam_search::recall::stem(&w));
+                            }
                         }
-                        .unwrap_or_else(|| "insight".into());
-                        (entry_ref(&k, &tref.id.to_string()), k)
                     }
-                    TargetKind::Attachment => continue,
-                };
-                if out.iter().any(|e| e.id == id) || id == target.id {
-                    continue;
                 }
-                let title = n["path"]
-                    .as_str()
-                    .or_else(|| n["title"].as_str())
-                    .unwrap_or_default();
-                let mut e = Evidence::new(id, kind, masked(title));
-                e.cert = n["certainty"].as_str().and_then(cert_short);
-                e.snippet = format!("linked to E{}", target.label);
-                e.origin = Origin::Links;
-                e.loc = target_i.map(|t| Loc {
-                    target: t,
-                    tref,
-                    rev: 0,
-                });
-                out.push(e);
             }
         }
-        out
+        let symbols: Vec<String> = symbols.iter().map(|s| s.to_lowercase()).collect();
+        keys::weigh(cands, n, &df, |k| {
+            k.stems.iter().any(|s| glossary.contains(s))
+                || symbols.iter().any(|s| s.ends_with(&k.text.to_lowercase()))
+        })
     }
 
-    /// Корни решения запроса строками `путь — L0` (до [`ROOTS_MAX`]).
-    pub async fn roots(&self, until: Instant) -> Vec<String> {
-        let Some((i, space)) = self.solution_space else {
-            return Vec::new();
-        };
-        let fut = zam_store::list_children(&self.targets[i].db, space, None, 1);
-        let Ok(Ok(nodes)) = tokio::time::timeout_at(until, fut).await else {
-            return Vec::new();
-        };
-        nodes
-            .into_iter()
-            .take(ROOTS_MAX)
-            .map(|n| {
-                let folder = n.kind == zam_store::NodeKind::Folder;
-                let mut s = n.path.clone();
-                if folder {
-                    s.push('/');
-                }
-                if let Some(l0) = n.l0.as_deref().map(one_line).filter(|s| !s.is_empty()) {
-                    let l0: String = l0.chars().take(80).collect();
-                    s.push_str(" — ");
-                    s.push_str(&l0);
-                }
-                masked(&s)
-            })
-            .collect()
-    }
-
-    /// Затравка без модели (см. модуль); `until` — её срок.
-    pub async fn seed(&self, prompt: &str, idents: &Idents, until: Instant) -> Vec<Evidence> {
+    /// Затравка без модели (см. модуль): ключи, подзапросы и кандидаты. `until` — её срок,
+    /// `rerank_until` — срок поиска с реранком (не позже `until`).
+    pub async fn seed(
+        &self,
+        prompt: &str,
+        idents: &Idents,
+        until: Instant,
+        rerank_until: Instant,
+    ) -> Seed {
         let head: String = prompt
             .chars()
             .take(zam_store::search::QUERY_MAX_CHARS)
             .collect();
-        let main = self.search(&head, &SEED_KINDS, &[], SEED_TOP_K, Origin::Seed, until);
-        let queries = idents.queries(IDENT_QUERIES);
-        let exact = futures_util::future::join_all(
-            queries
-                .iter()
-                .map(|q| self.search(q, &SEED_KINDS, &[], IDENT_TOP_K, Origin::Seed, until)),
-        );
-        let by_id = async {
-            let items: Vec<(String, Option<String>)> =
-                idents.ids.iter().map(|id| (id.clone(), None)).collect();
-            let mut out = Vec::new();
-            for it in self.read_items(&items, until).await {
-                if let Some(e) = self.read_evidence(&it, Origin::Seed).await {
-                    out.push(e);
-                }
-            }
-            out
+        // 1) запрос целиком (гибрид), он же с реранком, чтения по id, символы карты — сразу
+        let plain = self.search_chunks(&head, false, SEED_TOP_K, Origin::Search, until);
+        let ranked = async {
+            let s = self.search_chunks(&head, true, SEED_TOP_K, Origin::Search, until);
+            tokio::time::timeout_at(rerank_until.min(until), s)
+                .await
+                .ok()
+                .filter(|(_, reranked)| *reranked)
+                .map(|(evs, _)| evs)
         };
+        let by_id = self.read_ids(&idents.ids, until);
         let names = idents.symbol_names(prompt);
         let code = self.symbols(&names, &idents.paths, until);
-        let (main, exact, by_id, code) = tokio::join!(main, exact, by_id, code);
-        // порядок: прочитанные по id, затем точные совпадения, затем гибридный поиск, символы
-        let mut out: Vec<Evidence> = Vec::new();
-        for e in by_id
-            .into_iter()
-            .chain(exact.into_iter().flatten())
-            .chain(main)
-            .chain(code)
-        {
-            if !out.iter().any(|x| x.id == e.id) {
-                out.push(e);
-            }
-        }
-        // первые улики — сразу с текстом (фокус по запросу)
-        let first: Vec<Evidence> = out
-            .iter()
-            .filter(|e| e.is_memory() && e.text.is_none())
-            .take(SEED_READ)
-            .cloned()
-            .collect();
-        let read = self.fetch_text(first, prompt, until).await;
-        for r in read {
-            if let Some(e) = out.iter_mut().find(|x| x.id == r.id) {
-                e.text = r.text;
-            }
-        }
-        out
-    }
-
-    /// Текст улик `evs` чтением с фокусом `focus` (первые [`FOCUS_CHARS`] символов).
-    async fn fetch_text(&self, evs: Vec<Evidence>, focus: &str, until: Instant) -> Vec<Evidence> {
-        let focus: String = focus
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .chars()
-            .take(FOCUS_CHARS)
-            .collect();
-        let focus = (!focus.is_empty()).then_some(focus);
-        let items: Vec<(String, Option<String>)> = evs
-            .iter()
-            .filter(|e| e.is_memory())
-            .map(|e| (e.id.clone(), focus.clone()))
-            .collect();
-        let got = self.read_items(&items, until).await;
-        let by_id: HashMap<String, &Value> = got
-            .iter()
-            .filter_map(|it| Some((it["id"].as_str()?.to_string(), it)))
-            .collect();
-        evs.into_iter()
-            .map(|mut e| {
-                if let Some(it) = by_id.get(&e.id) {
-                    e.text = Self::item_text(it);
-                    if let Some(t) = it["tokens"].as_u64().filter(|t| *t > 0) {
-                        e.tokens = t as usize;
-                    }
-                }
-                e
-            })
-            .collect()
-    }
-}
-
-/// Ссылка памяти `<буква>:<id>` (не метка).
-fn memory_ref(s: &str) -> Option<String> {
-    let (l, id) = s.trim().split_once(':')?;
-    (l.len() == 1 && id.parse::<Id>().is_ok()).then(|| s.trim().to_string())
-}
-
-impl Tools for ApiTools {
-    async fn act(
-        &self,
-        a: Action,
-        target: Option<Evidence>,
-        task: String,
-        until: Instant,
-    ) -> Vec<Evidence> {
-        match a {
-            Action::Search {
-                query,
-                kinds,
-                insight_kinds,
-            } => {
-                let kinds: Vec<&str> = SEARCH_KINDS
-                    .iter()
-                    .copied()
-                    .filter(|k| kinds.iter().any(|x| x == k))
-                    .collect();
-                let kinds: Vec<&str> = if kinds.is_empty() {
-                    SEED_KINDS.to_vec()
-                } else {
-                    kinds
-                };
-                let ik: Vec<String> = insight_kinds
-                    .into_iter()
-                    .filter(|k| crate::api::insights::INSIGHT_KINDS.contains(&k.as_str()))
-                    .collect();
-                self.search(&query, &kinds, &ik, ACTION_TOP_K, Origin::Search, until)
-                    .await
-            }
-            Action::Read { id, focus, .. } => {
-                let focus = focus.unwrap_or(task);
-                match target {
-                    Some(e) => {
-                        let mut got = self.fetch_text(vec![e], &focus, until).await;
-                        for e in &mut got {
-                            e.origin = Origin::Read;
-                        }
-                        got.retain(|e| e.text.is_some());
-                        got
-                    }
-                    None => {
-                        let Some(r) = memory_ref(&id) else {
-                            return Vec::new();
-                        };
-                        let f: String = focus.chars().take(FOCUS_CHARS).collect();
-                        let items = self.read_items(&[(r, Some(f))], until).await;
-                        let mut out = Vec::new();
-                        for it in items {
-                            if let Some(e) = self.read_evidence(&it, Origin::Read).await {
-                                out.push(e);
-                            }
-                        }
-                        out
-                    }
-                }
-            }
-            Action::Symbol { name } => {
-                let path_like = super::idents::extract(&name);
-                let names = if name.contains('/') || name.contains('\\') {
+        // 2) ключи (IDF по словарю FTS) — для подзапросов ключей и MUST
+        let keyed = async {
+            let code = code.await;
+            let symbols: Vec<String> = code.iter().map(|e| e.id.clone()).collect();
+            let keys = self.keys(prompt, idents, &symbols, until).await;
+            let top = keys::top_query(&keys);
+            let top_search = async {
+                if top.trim().is_empty() || top == head {
                     Vec::new()
                 } else {
-                    vec![name.trim().to_string()]
-                };
-                self.symbols(&names, &path_like.paths, until).await
-            }
-            Action::Links { id } => match target {
-                Some(e) => self.links(&e, until).await,
-                None => {
-                    let Some(r) = memory_ref(&id) else {
-                        return Vec::new();
-                    };
-                    // ссылка без улики: сначала узнать, где она
-                    let items = self.read_items(&[(r, None)], until).await;
-                    let mut out = Vec::new();
-                    for it in items {
-                        if let Some(e) = self.read_evidence(&it, Origin::Read).await {
-                            out.extend(self.links(&e, until).await);
-                            out.push(e);
-                        }
-                    }
-                    out
+                    self.search_chunks(&top, false, SEED_TOP_K, Origin::Search, until)
+                        .await
+                        .0
                 }
-            },
+            };
+            let musts: Vec<String> = keys
+                .iter()
+                .filter(|k| k.must)
+                .take(MUST_QUERIES)
+                .map(|k| k.text.clone())
+                .collect();
+            let must_search = futures_util::future::join_all(
+                musts
+                    .iter()
+                    .map(|q| self.search_chunks(q, false, MUST_TOP_K, Origin::Exact, until)),
+            );
+            let (top_list, must_lists) = tokio::join!(top_search, must_search);
+            (keys, code, top_list, must_lists)
+        };
+        let ((plain, _), ranked, by_id, (keys, code, top_list, must_lists)) =
+            tokio::join!(plain, ranked, by_id, keyed);
+        let mut seed = Seed {
+            keys,
+            code,
+            ..Seed::default()
+        };
+        seed.add_list("ids", W_IDS, by_id);
+        seed.add_list("prompt", W_PROMPT, plain);
+        seed.add_list("keys", W_KEYS, top_list);
+        for (evs, _) in must_lists {
+            seed.add_list("must", W_MUST, evs);
         }
+        if let Some(r) = ranked {
+            seed.add_list("rerank", W_RERANK, r);
+        }
+        seed
     }
 
-    async fn fetch(&self, evs: Vec<Evidence>, focus: String, until: Instant) -> Vec<Evidence> {
-        self.fetch_text(evs, &focus, until)
-            .await
-            .into_iter()
-            .filter(|e| e.text.is_some())
-            .collect()
-    }
-
-    async fn mark_seen(&self, evs: &mut [Evidence]) {
+    /// Отметка «уже выдано этой сессии» (`seen`): лист фрагмента (`part = chunk_id`) или цель
+    /// целиком (`part = ''`).
+    pub async fn mark_seen(&self, evs: &mut [Evidence]) {
         let Some(s) = &self.session else {
             return;
         };
@@ -740,13 +534,15 @@ impl Tools for ApiTools {
                 continue;
             };
             let owner = self.targets[loc.target].owner;
-            for part in [RECALL_PART, WHOLE_TARGET] {
+            let parts =
+                std::iter::once(WHOLE_TARGET.to_string()).chain(e.chunk_ids.iter().cloned());
+            for part in parts {
                 keys.push((
                     i,
                     SeenKey {
                         owner_id: owner,
                         target: SeenTarget::Ref(loc.tref),
-                        part: part.to_string(),
+                        part,
                     },
                 ));
             }
@@ -768,6 +564,39 @@ impl Tools for ApiTools {
     }
 }
 
+/// Итог затравки: кандидаты без повторов, списки подзапросов (имя, вес, номера кандидатов по
+/// рангу), ключи запроса, символы карты кода.
+#[derive(Debug, Clone, Default)]
+pub struct Seed {
+    pub cands: Vec<Evidence>,
+    pub lists: Vec<(&'static str, f64, Vec<usize>)>,
+    pub keys: Vec<Key>,
+    pub code: Vec<Evidence>,
+}
+
+impl Seed {
+    /// Список подзапроса: фрагменты — в кандидаты (повтор — тот же номер), номера — в список.
+    pub fn add_list(&mut self, name: &'static str, weight: f64, evs: Vec<Evidence>) {
+        let mut ranks: Vec<usize> = Vec::new();
+        for e in evs {
+            let k = e.key();
+            let i = match self.cands.iter().position(|c| c.key() == k) {
+                Some(i) => i,
+                None => {
+                    self.cands.push(e);
+                    self.cands.len() - 1
+                }
+            };
+            if !ranks.contains(&i) {
+                ranks.push(i);
+            }
+        }
+        if !ranks.is_empty() {
+            self.lists.push((name, weight, ranks));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -778,9 +607,6 @@ mod tests {
             plain_marks("ключ ‹secret-n1r2-3› и ‹secret› и ‹secret-x"),
             "ключ ‹secret› и ‹secret› и ‹secret-x"
         );
-        let id = Id::new();
-        assert_eq!(memory_ref(&format!(" i:{id} ")), Some(format!("i:{id}")));
-        assert_eq!(memory_ref("E3"), None);
         assert_eq!(entry_ref("insight", "X"), "i:X");
         assert_eq!(entry_ref("bogus", "X"), "e:X");
     }
