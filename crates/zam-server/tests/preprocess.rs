@@ -1,0 +1,566 @@
+//! Локальный препроцессинг запроса (M8.4, спецификация
+//! `docs/specs/2026-11-30-m8.4-prompt-preprocess.md` §9 п. 2): подставная OpenAI-совместимая
+//! модель (`common::mock_model`, `127.0.0.1`, `[works] allow_loopback = true`), поиск FTS-only.
+//!
+//! - настройки `preprocess.*`: `GET/PATCH /auth/settings` (типы, диапазоны, 403 по токену, 422
+//!   без подключения, умолчание не хранится), `POST /preprocess/model/test`;
+//! - `POST /recall {event: "prompt", deep: true}`: цикл из трёх шагов (поиск → чтение → выбор) —
+//!   справка дословна, поле `preprocess`, `items`, `session_seen`, журнал работ (`GET
+//!   /works/calls`), тело запроса к модели (`response_format`, выключение размышлений);
+//!   holdout — пустая справка, цикл идёт; модель упала или медленная — обычные подсказки в срок
+//!   и строка «недоступен» раз за сессию; `off`, `skipped`, `deep` у другого события — 400;
+//! - `hooks.preprocess` в ответе `session_start`; MCP `memory_recall deep`.
+mod common;
+
+use std::time::{Duration, Instant};
+
+use axum::body::Body;
+use axum::http::{Method, Request, StatusCode, header};
+use common::api::{Api, Resp, api, ok};
+use common::mock_model::{MockModel, MockReply};
+use serde_json::{Value, json};
+use zam_core::{Id, TargetKind, TargetRef};
+use zam_store::{RECALL_PART, SeenKey, SeenTarget};
+
+const SETTINGS: &str = "/api/v1/auth/settings";
+const RECALL: &str = "/api/v1/recall";
+const TEST: &str = "/api/v1/preprocess/model/test";
+const PROMPT: &str = "квазарус сборкарус кэшрус каталогус";
+const NOTE: &str = "# Квазарус\n\nСборкарус квазарус идёт в каталоге target/q1. Кэшрус квазарус \
+                    чистить раз в сутки.\n";
+const UNIT_NOTE: &str = "Сборкарус квазарус идёт в каталоге target/q1.";
+const UNIT_INSIGHT: &str = "Пульсарус слушает порт 7700.";
+
+async fn server(name: &str) -> Api {
+    api(&format!("preprocess-{name}"), |c| {
+        c.works.allow_loopback = true;
+        c.recall.timeout_ms = 30_000;
+    })
+    .await
+}
+
+/// Фиктивный ключ поставщика — склейкой (push protection).
+fn key() -> String {
+    format!("{}{}", "sk-", "mockKeyNotReal0123456789")
+}
+
+async fn vault_item(a: &Api, title: &str, url: &str) {
+    let r = a
+        .t(
+            Method::POST,
+            "/api/v1/spaces/knowledge/vault",
+            Some(json!({"title": title, "data": {"type": "token", "url": url}, "secret": key()})),
+        )
+        .await;
+    ok(&r, StatusCode::CREATED);
+}
+
+async fn patch(a: &Api, body: Value) -> Resp {
+    a.adm(Method::PATCH, SETTINGS, Some(body), None).await
+}
+
+/// Своё подключение препроцессинга к подставной модели и выключатель.
+async fn connect(a: &Api, m: &MockModel, extra: Value) {
+    vault_item(a, "llm-pre", &m.base_url()).await;
+    let mut pre = json!({
+        "enabled": true,
+        "model": {"protocol": "openai", "vault": "llm-pre", "model": "mock-model"},
+    });
+    if let (Some(p), Some(e)) = (pre.as_object_mut(), extra.as_object()) {
+        p.extend(e.clone());
+    }
+    let r = patch(a, json!({ "preprocess": pre })).await;
+    ok(&r, StatusCode::OK);
+    assert_eq!(
+        r.json()["preprocess"]["effective"]["on"],
+        true,
+        "{}",
+        r.text()
+    );
+}
+
+/// Память теста: заметка Knowledge (находит затравка) и ловушка (находит поиск модели).
+async fn memory(a: &Api) -> (String, String) {
+    let note = a.note("knowledge", "сборка/квазарус", NOTE).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let r = a
+        .t(
+            Method::POST,
+            "/api/v1/spaces/knowledge/entries",
+            Some(json!({"kind": "insight", "title": "Пульсарус порт",
+                        "body": "Пульсарус слушает порт 7700. Порт пульсарус не менять без \
+                                 перезапуска.",
+                        "data": {"kind": "gotcha"}})),
+        )
+        .await;
+    ok(&r, StatusCode::CREATED);
+    (note, r.json()["id"].as_str().unwrap().to_string())
+}
+
+async fn recall(a: &Api, session: &str, body: Value) -> Value {
+    let r = a
+        .tok_h(
+            &a.token,
+            Method::POST,
+            RECALL,
+            Some(body),
+            &[("x-zam-session", session)],
+        )
+        .await;
+    ok(&r, StatusCode::OK);
+    r.json()
+}
+
+fn deep(prompt: &str) -> Value {
+    json!({"event": "prompt", "deep": true, "prompt": prompt})
+}
+
+fn step(v: Value) -> MockReply {
+    MockReply::chat(&v.to_string())
+}
+
+/// Ответы модели: поиск → чтение E2 → выбор (E1 — заметка затравки, E2 — найденная ловушка).
+fn three_steps(m: &MockModel) {
+    m.push(step(json!({
+        "hypothesis": "сборка в заметке, порт — в ловушках",
+        "actions": [{"search": {"query": "пульсарус", "kinds": ["insight"]}}],
+        "keep": ["E1"], "drop": [], "done": false, "facts": [], "note": ""
+    })));
+    m.push(step(json!({
+        "hypothesis": "ловушка E2",
+        "actions": [{"read": {"id": "E2", "focus": "порт"}}],
+        "keep": ["E1", "E2"], "drop": [], "done": false, "facts": [], "note": ""
+    })));
+    m.push(step(json!({
+        "hypothesis": "", "actions": [], "keep": ["E1", "E2"], "drop": [], "done": true,
+        "facts": [{"src": "E1", "units": [1]}, {"src": "E2", "units": [1]}],
+        "note": "Сборка и порт — в заметке и ловушке."
+    })));
+}
+
+async fn admin_db(a: &Api) -> zam_store::Db {
+    a.st.users.get(a.st.admin_id).await.unwrap()
+}
+
+/// §11: `GET` — умолчания; `PATCH` — типы (400), диапазоны (422), неизвестное поле (400), по
+/// токену — 403, `enabled: true` без подключения — 422; с подключением внутренних работ
+/// (`model: null`) — действует, `conn: works`; умолчание не хранится; проверка подключения.
+#[tokio::test]
+async fn settings_and_model_test() {
+    let a = server("settings").await;
+    let m = MockModel::start();
+    let r = a.adm(Method::GET, SETTINGS, None, None).await;
+    ok(&r, StatusCode::OK);
+    let p = &r.json()["preprocess"];
+    assert_eq!(
+        (
+            &p["enabled"],
+            &p["budget_ms"],
+            &p["max_steps"],
+            &p["out_tokens"],
+            &p["min_prompt_chars"],
+            &p["model"]
+        ),
+        (
+            &json!(false),
+            &json!(30000),
+            &json!(3),
+            &json!(1200),
+            &json!(24),
+            &Value::Null
+        ),
+        "{p}"
+    );
+    assert_eq!(
+        p["effective"],
+        json!({"on": false, "reason": "off", "conn": null})
+    );
+    for (body, status) in [
+        (
+            json!({"preprocess": {"budget_ms": "x"}}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({"preprocess": {"enabled": 1}}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (json!({"preprocess": {"bogus": 1}}), StatusCode::BAD_REQUEST),
+        (json!({"preprocess": {"model": 5}}), StatusCode::BAD_REQUEST),
+        (
+            json!({"preprocess": {"budget_ms": 4999}}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            json!({"preprocess": {"max_steps": 13}}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            json!({"preprocess": {"out_tokens": 299}}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            json!({"preprocess": {"min_prompt_chars": 2001}}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            json!({"preprocess": {"enabled": true}}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+    ] {
+        let r = patch(&a, body.clone()).await;
+        assert_eq!(r.status, status, "{body}: {}", r.text());
+    }
+    // по токену — 403 (агент настройки не правит и не читает)
+    let r = a
+        .t(
+            Method::PATCH,
+            SETTINGS,
+            Some(json!({"preprocess": {"max_steps": 2}})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    let r = a.t(Method::POST, TEST, None).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    // без подключения — 422
+    let r = a.adm(Method::POST, TEST, None, None).await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.text());
+    // подключение внутренних работ — препроцессинг действует через него
+    vault_item(&a, "llm", &m.base_url()).await;
+    let r = patch(
+        &a,
+        json!({"works": {"model": {"protocol": "openai", "vault": "llm", "model": "mock-model"}}}),
+    )
+    .await;
+    ok(&r, StatusCode::OK);
+    let r = patch(
+        &a,
+        json!({"preprocess": {"enabled": true, "max_steps": 5, "budget_ms": 30000}}),
+    )
+    .await;
+    ok(&r, StatusCode::OK);
+    let p = &r.json()["preprocess"];
+    assert_eq!(
+        p["effective"],
+        json!({"on": true, "reason": null, "conn": "works"}),
+        "{p}"
+    );
+    assert_eq!(p["max_steps"], 5);
+    let rows = a.st.system.user_settings(a.st.admin_id).await.unwrap();
+    let keys: Vec<&str> = rows.iter().map(|(k, _)| k.as_str()).collect();
+    assert!(keys.contains(&"preprocess.max_steps"), "{keys:?}");
+    assert!(
+        !keys.contains(&"preprocess.budget_ms"),
+        "умолчание не хранится: {keys:?}"
+    );
+    // аудит правки
+    let audit = a.st.system.list_audit(100, None).await.unwrap();
+    assert!(
+        audit
+            .iter()
+            .any(|r| r.action == "user.settings.update" && r.details["key"] == "preprocess.enabled"),
+        "аудит"
+    );
+    // своё подключение: проверка — запрос к модели, строка журнала `test`
+    connect(&a, &m, json!({})).await;
+    let r = a.adm(Method::GET, SETTINGS, None, None).await;
+    let p = &r.json()["preprocess"];
+    assert_eq!(p["effective"]["conn"], "own", "{p}");
+    assert!(
+        p["model"]["host"].is_string() && p["model"].get("body_extra").is_some(),
+        "{p}"
+    );
+    let r = a.adm(Method::POST, TEST, None, None).await;
+    ok(&r, StatusCode::OK);
+    assert_eq!(r.json()["ok"], true, "{}", r.text());
+    assert_eq!(m.count(), 1);
+    // своё подключение без модели: неверное имя записи — 422 с полем preprocess.model
+    let r = patch(
+        &a,
+        json!({"preprocess": {"model": {"protocol": "openai", "vault": "нет", "model": "x"}}}),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(r.text().contains("preprocess.model.vault"), "{}", r.text());
+}
+
+/// §9 п. 2: цикл из трёх шагов — справка из дословных единиц, поле `preprocess`, `items`,
+/// отметка показа в `session_seen`, строка журнала работ, тело запроса к модели.
+#[tokio::test]
+async fn deep_three_steps_verbatim() {
+    let a = server("loop").await;
+    let m = MockModel::start();
+    connect(&a, &m, json!({})).await;
+    let (note, insight) = memory(&a).await;
+    three_steps(&m);
+    let j = recall(&a, "s-deep", deep(PROMPT)).await;
+    let pre = &j["preprocess"];
+    assert_eq!(pre["outcome"], "ok", "{j}");
+    assert_eq!(
+        (pre["steps"].as_u64(), pre["selected"].as_u64()),
+        (Some(3), Some(2)),
+        "{j}"
+    );
+    assert_eq!(pre["model_tokens"], 54, "три вызова по 11 + 7: {j}");
+    let text = j["text"].as_str().unwrap();
+    assert!(
+        text.starts_with(
+            "ZeroAIMemory: к запросу — локальный препроцессинг (3 шага, 2 источника, \
+                          выбрано 2).\nСборка и порт — в заметке и ловушке.\n"
+        ),
+        "{text}"
+    );
+    for u in [UNIT_NOTE, UNIT_INSIGHT] {
+        assert!(text.contains(u), "дословно «{u}»: {text}");
+    }
+    assert!(NOTE.contains(UNIT_NOTE));
+    assert!(
+        text.contains(&format!("- n:{note} сборка/квазарус")),
+        "{text}"
+    );
+    // у insight без явной достоверности — hypothesis
+    assert!(
+        text.contains(&format!("- i:{insight} «Пульсарус порт» [gotcha·hyp]")),
+        "{text}"
+    );
+    let items: Vec<(&str, &str)> = j["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| (i["id"].as_str().unwrap(), i["reason"].as_str().unwrap()))
+        .collect();
+    let (n_ref, i_ref) = (format!("n:{note}"), format!("i:{insight}"));
+    assert_eq!(
+        items,
+        vec![
+            (n_ref.as_str(), "preprocess"),
+            (i_ref.as_str(), "preprocess")
+        ]
+    );
+    // показ отмечен в сессии
+    let db = admin_db(&a).await;
+    let key = |kind, id: &str| SeenKey {
+        owner_id: a.st.admin_id,
+        target: SeenTarget::Ref(TargetRef {
+            kind,
+            id: id.parse::<Id>().unwrap(),
+        }),
+        part: RECALL_PART.to_string(),
+    };
+    let keys = [
+        key(TargetKind::Node, &note),
+        key(TargetKind::Entry, &insight),
+    ];
+    let seen = zam_store::seen_revs_any_epoch(&db, "s-deep", &keys)
+        .await
+        .unwrap();
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    // запросы к модели: схема ответа, выключенные размышления, контекст третьего — единицы
+    let reqs = m.requests();
+    assert_eq!(reqs.len(), 3);
+    let b = reqs[0].json();
+    assert_eq!(b["response_format"]["type"], "json_schema", "{b}");
+    assert_eq!(b["chat_template_kwargs"], json!({"enable_thinking": false}));
+    assert!(
+        b["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .starts_with("You prepare memory context")
+    );
+    let last = reqs[2].json()["messages"][1]["content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(last.contains(&format!(" [1] {UNIT_INSIGHT}")), "{last}");
+    assert!(last.contains("LAST CALL"), "{last}");
+    // журнал работ: одна строка `preprocess` со сводкой
+    let calls = zam_store::work_calls::list_calls(&db, jiff::Timestamp::UNIX_EPOCH, 100)
+        .await
+        .unwrap();
+    let row = calls
+        .iter()
+        .find(|c| c.kind == "preprocess")
+        .expect("строка журнала");
+    assert_eq!((row.outcome.as_str(), row.items), ("ok", Some(2)));
+    assert_eq!((row.input_tokens, row.output_tokens), (33, 21));
+    let r = a.adm(Method::GET, "/api/v1/works/calls", None, None).await;
+    ok(&r, StatusCode::OK);
+    let c = r.json()["calls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["kind"] == "preprocess")
+        .cloned()
+        .unwrap();
+    assert_eq!(c["preprocess"]["steps"], 3, "{c}");
+    assert_eq!(c["preprocess"]["prompt"], PROMPT, "{c}");
+    assert_eq!(c["preprocess"]["conn"], "own", "{c}");
+    assert!(c["run"].is_null(), "{c}");
+}
+
+/// Контрольная группа A/B (M6 §12): цикл идёт, выдача пустая.
+#[tokio::test]
+async fn deep_holdout_empty() {
+    let a = server("holdout").await;
+    let m = MockModel::start();
+    connect(&a, &m, json!({})).await;
+    memory(&a).await;
+    // сессия создаётся первым вызовом
+    recall(&a, "s-hold", json!({"event": "prompt", "prompt": "привет"})).await;
+    zam_store::set_holdout(&admin_db(&a).await, "s-hold", true)
+        .await
+        .unwrap();
+    three_steps(&m);
+    let j = recall(&a, "s-hold", deep(PROMPT)).await;
+    assert_eq!(j["holdout"], true, "{j}");
+    assert_eq!(j["text"], "", "{j}");
+    assert!(j["items"].as_array().unwrap().is_empty());
+    assert_eq!(j["preprocess"]["outcome"], "ok", "{j}");
+    assert_eq!(m.count(), 3);
+}
+
+/// §6: модель упала — обычные подсказки и строка «недоступен» раз за сессию; медленная —
+/// ответ в срок `budget_ms`, итог `timeout`.
+#[tokio::test]
+async fn deep_model_down_and_slow() {
+    let a = server("down").await;
+    let m = MockModel::start();
+    connect(&a, &m, json!({"budget_ms": 5000})).await;
+    memory(&a).await;
+    m.set_default(MockReply::raw(500, "{}"));
+    let j = recall(&a, "s-down", deep(PROMPT)).await;
+    assert_eq!(j["preprocess"]["outcome"], "model_error", "{j}");
+    let text = j["text"].as_str().unwrap();
+    assert!(
+        text.starts_with(
+            "ZeroAIMemory: препроцессинг недоступен (модель не отвечает) — обычные \
+                          подсказки"
+        ),
+        "{text}"
+    );
+    let j = recall(&a, "s-down", deep(PROMPT)).await;
+    assert_eq!(j["preprocess"]["outcome"], "model_error", "{j}");
+    assert!(
+        !j["text"].as_str().unwrap().contains("недоступен"),
+        "раз за сессию: {j}"
+    );
+    // медленная модель: срок жёсткий
+    m.set_default(MockReply::chat("{}").delay(Duration::from_secs(9)));
+    let started = Instant::now();
+    let j = recall(&a, "s-slow", deep(PROMPT)).await;
+    let took = started.elapsed();
+    assert_eq!(j["preprocess"]["outcome"], "timeout", "{j}");
+    assert!(took < Duration::from_millis(7000), "{took:?}");
+    assert!(
+        j["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("ZeroAIMemory: препроцессинг недоступен (не уложился в срок)"),
+        "{j}"
+    );
+    let db = admin_db(&a).await;
+    let calls = zam_store::work_calls::list_calls(&db, jiff::Timestamp::UNIX_EPOCH, 100)
+        .await
+        .unwrap();
+    let outcomes: Vec<&str> = calls
+        .iter()
+        .filter(|c| c.kind == "preprocess")
+        .map(|c| c.outcome.as_str())
+        .collect();
+    assert_eq!(outcomes.len(), 3, "{outcomes:?}");
+    assert!(outcomes.contains(&"timeout") && outcomes.contains(&"model_error"));
+}
+
+/// `off` (настройка выключена) — обычный `prompt` с предупреждением; короткий запрос и
+/// пересланное сообщение — `skipped` без обращения к модели; `deep` у другого события — 400;
+/// `hooks.preprocess` в ответе `session_start`.
+#[tokio::test]
+async fn deep_off_skipped_and_hooks() {
+    let a = server("off").await;
+    let m = MockModel::start();
+    let j = recall(&a, "s-off", deep(PROMPT)).await;
+    assert_eq!(j["preprocess"]["outcome"], "off", "{j}");
+    assert!(
+        j["warnings"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("preprocess off: off")),
+        "{j}"
+    );
+    let j = recall(&a, "s-off", json!({"event": "session_start"})).await;
+    assert_eq!(
+        j["hooks"]["preprocess"],
+        json!({"on": false, "budget_ms": 30000}),
+        "{j}"
+    );
+    connect(&a, &m, json!({"budget_ms": 45000})).await;
+    let j = recall(&a, "s-off", json!({"event": "session_start"})).await;
+    assert_eq!(
+        j["hooks"]["preprocess"],
+        json!({"on": true, "budget_ms": 45000}),
+        "{j}"
+    );
+    assert_eq!(j["hooks"]["prompt"], true, "прежние ключи на месте: {j}");
+    for p in [
+        "да, продолжай",
+        "<task-notification> отчёт субагента о сборке квазарус",
+    ] {
+        let j = recall(&a, "s-off", deep(p)).await;
+        assert_eq!(j["preprocess"]["outcome"], "skipped", "{p}: {j}");
+    }
+    assert_eq!(m.count(), 0);
+    let r = a
+        .tok(
+            &a.token,
+            Method::POST,
+            RECALL,
+            Some(json!({"event": "post_tool", "deep": true, "error": "x"})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
+    // без `deep` — прежний ответ без поля
+    let j = recall(&a, "s-off", json!({"event": "prompt", "prompt": PROMPT})).await;
+    assert!(j.get("preprocess").is_none(), "{j}");
+}
+
+/// MCP `memory_recall {event: "prompt", deep: true}` — справка тем же кодом.
+#[tokio::test]
+async fn mcp_recall_deep() {
+    let a = server("mcp").await;
+    let m = MockModel::start();
+    connect(&a, &m, json!({})).await;
+    memory(&a).await;
+    three_steps(&m);
+    let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+        "name": "memory_recall",
+        "arguments": {"event": "prompt", "deep": true, "prompt": PROMPT}}});
+    let r = a
+        .send(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/mcp")
+                .header(header::HOST, "memory.lan:7700")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::ACCEPT, "application/json, text/event-stream")
+                .header(header::AUTHORIZATION, format!("Bearer {}", a.token))
+                .header("x-zam-session", "s-mcp")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await;
+    ok(&r, StatusCode::OK);
+    let j = r.json();
+    let text = j["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        text.starts_with("ZeroAIMemory: к запросу — локальный препроцессинг"),
+        "{j}"
+    );
+    assert!(
+        text.contains(UNIT_NOTE) && text.contains(UNIT_INSIGHT),
+        "{text}"
+    );
+    assert_eq!(m.count(), 3);
+}
