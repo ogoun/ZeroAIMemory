@@ -226,7 +226,7 @@ pub fn resolve_by(by: Option<&str>, agent: bool) -> Result<&str, CliError> {
 }
 
 /// Команду запустил агент (переменные окружения процесса, [`super::hook::launched_by_agent`]:
-/// `CLAUDECODE`, переменные Codex, `ZAM_AGENT`).
+/// `CLAUDECODE`, переменные Codex, `KIMI_CODE_SESSION_ID` Kimi Code, `ZAM_AGENT`).
 pub fn agent_env() -> bool {
     let names: Vec<String> = std::env::vars_os()
         .filter_map(|(k, _)| k.into_string().ok())

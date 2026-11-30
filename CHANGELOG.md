@@ -66,6 +66,24 @@
   администратора — сценарий `readonly_owner_switches_member_mode` снова проходит.
 - Комментарий модуля `backup` (аудит 3, A30) описывает сверку SHA-256 перед жёсткой ссылкой на
   блоб прежней копии.
+- Лишнее напоминание `checkpoint` у Kimi Code (M8.3, пилот исследования эффекта памяти
+  2026-11-30): `zam log` из инструмента `Bash` Kimi шёл без сессии — Kimi не ставит ни
+  `CLAUDECODE`, ни переменных Codex, — `memory_writes` сессии хуков не рос, и на `Stop` агент
+  получал «в память ничего не записано» после уже сделанной записи (лишний ход, дубли
+  changelog). Kimi Code 2.8.1 ставит командам `Bash` `KIMI_CODE_SESSION_ID` с id своей сессии:
+  теперь это признак запуска агентом, и `zam` пишет в эту сессию (точнее общего
+  `session.json`). Под Kimi `zam question answer` и др. теперь, как у других агентов, требуют
+  `--by`.
+- Записи Codex через MCP не доходили до сервера (M8.3, тот же пилот): Codex 0.171.0 спрашивает
+  подтверждение у инструмента MCP без `readOnlyHint`, если `destructiveHint` или
+  `openWorldHint` не `false` (по умолчанию оба `true`), а в `codex exec` с
+  `approval_policy = "never"` отклоняет вызов («MCP tool call requires approval…»). Агент
+  повторял `memory_log` и `zam log` (в песочнице без сети — `os error 10013`), напоминание
+  `checkpoint` приходило по делу. Теперь у инструментов MCP `openWorldHint: false`, у
+  `memory_log` и `memory_cache_put` — `destructiveHint: false` (только добавляют), у остальных
+  пишущих — `true`: changelog и insight Codex пишет без вопроса. Признак `/health.features`
+  `mcp_tool_hints`; руководство — как разрешить остальные инструменты
+  (`default_tools_approval_mode = "approve"`) и сеть `zam` в песочнице Codex.
 
 ### Changed
 

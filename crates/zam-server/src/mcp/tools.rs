@@ -166,6 +166,20 @@ impl ToolName {
         )
     }
 
+    /// Пишущий инструмент может менять или удалять уже записанное (`destructiveHint` MCP; у
+    /// читающих смысла не имеет — `false`). Только добавляют (M8.3, признак `mcp_tool_hints`):
+    /// `memory_log` — новая запись журнала (повтор с тем же `idempotency_key` — та же запись)
+    /// и `memory_cache_put` — выжимка в кэш запросов (производные данные; `promote` создаёт новую
+    /// заметку или insight). Меняют: `memory_write` (замена текста), `memory_update_entry`
+    /// (supersede, retract, статус…), `memory_link` (`remove`), `memory_vault` (`set`, `delete`).
+    /// Codex без явной настройки спрашивает подтверждение у пишущего инструмента, если он
+    /// `destructiveHint` или `openWorldHint` (по умолчанию в MCP оба `true`); у `codex exec`
+    /// (`approval_policy = "never"`) это отказ «MCP tool call requires approval» — записи
+    /// changelog и insight через MCP не доходили до сервера.
+    fn destructive(self) -> bool {
+        !self.read_only() && !matches!(self, ToolName::Log | ToolName::CachePut)
+    }
+
     fn schema(self) -> Value {
         let fmt = json!({"type": "string", "enum": ["md", "json"],
                          "description": "md (по умолчанию) или json"});
@@ -546,8 +560,14 @@ pub fn definitions() -> &'static [Tool] {
                 let Value::Object(schema) = t.schema() else {
                     unreachable!("схема инструмента — объект");
                 };
-                Tool::new(t.as_str(), t.description(), Arc::new(schema))
-                    .with_annotations(ToolAnnotations::new().read_only(t.read_only()))
+                // мир инструментов закрыт (`openWorldHint: false`): только своя память, без
+                // внешних систем (M8.3, признак `mcp_tool_hints`)
+                Tool::new(t.as_str(), t.description(), Arc::new(schema)).with_annotations(
+                    ToolAnnotations::new()
+                        .read_only(t.read_only())
+                        .destructive(t.destructive())
+                        .open_world(false),
+                )
             })
             .collect()
     });

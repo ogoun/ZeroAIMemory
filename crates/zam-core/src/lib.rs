@@ -68,20 +68,27 @@ pub fn valid_machine(v: String) -> Option<String> {
         .then_some(v)
 }
 
-/// Переменные окружения, которые ставит агент (Claude Code, Codex) своим подпроцессам и по
-/// которым `zam` понимает, что его запустил агент, и берёт сессию хуков (§10.3, задача 10 M4).
-/// Тесты и smoke, запускающие `zam` изнутри сессии агента, убирают их из окружения дочернего
+/// Id сессии Kimi Code в окружении команд его инструмента `Bash` (M8.3): Kimi Code 2.8.1 ставит
+/// `KIMI_CODE_SESSION_ID` (тот же id, что `session_id` во входе его хуков) и
+/// `KIMI_CODE_WORKSPACE_ID` подпроцессам `Bash`, но не хукам (сверено на живом агенте). Для `zam`
+/// — признак запуска агентом Kimi Code и сессия записи (`zam-cli`, `agent_session_from`).
+pub const KIMI_SESSION_ENV: &str = "KIMI_CODE_SESSION_ID";
+
+/// Переменные окружения, которые ставит агент (Claude Code, Codex, Kimi Code) своим подпроцессам
+/// и по которым `zam` понимает, что его запустил агент, и берёт сессию хуков (§10.3, задача 10
+/// M4). Тесты и smoke, запускающие `zam` изнутри сессии агента, убирают их из окружения дочернего
 /// процесса — иначе окружение самого разработчика утекает в проверку (задача 16 M4, M-5).
 ///
 /// Переменные Codex (префикс `CODEX_`) здесь же — признак запуска `zam` агентом Codex
-/// (`zam-cli`, `launched_by_agent`), список один.
-pub const AGENT_ENV_VARS: [&str; 6] = [
+/// (`zam-cli`, `launched_by_agent`), список один; Kimi Code — [`KIMI_SESSION_ENV`].
+pub const AGENT_ENV_VARS: [&str; 7] = [
     "CLAUDECODE",
     "CLAUDE_CODE_SESSION_ID",
     "CLAUDE_CODE_CHILD_SESSION",
     "CODEX_SANDBOX",
     "CODEX_SANDBOX_NETWORK_DISABLED",
     "CODEX_THREAD_ID",
+    KIMI_SESSION_ENV,
 ];
 
 /// Заголовок ответа Markdown `POST /search` с числами усечения выдачи `budget=N; weak=M` (M6.6
