@@ -510,6 +510,20 @@ fn empty(o: &Output) {
     assert_eq!(ok(o).trim(), "", "ожидалась тишина");
 }
 
+/// Начало строки агенту, когда `/recall` старта не удался (аудит 3, A19).
+const UNAVAILABLE: &str = "ZeroAIMemory: сервер памяти ";
+
+/// `session-start` без дайджеста: одна строка о сбое `/recall` (без сводки журнала).
+fn unavailable_only(o: &Output) {
+    let c = context(o, "SessionStart");
+    assert!(
+        c.starts_with(UNAVAILABLE)
+            && c.contains("Rules этой сессии не получены")
+            && !c.contains('\n'),
+        "{c}"
+    );
+}
+
 fn p95(mut v: Vec<Duration>) -> Duration {
     v.sort();
     v[(v.len() * 95).div_ceil(100) - 1]
@@ -1476,7 +1490,8 @@ fn cli_session_only_when_launched_by_agent() {
     assert_eq!(writes("hs-1"), w3);
 }
 
-/// Сервер выключен: пустой вывод, код 0, строка в `hooks.log`, время в пределе.
+/// Сервер выключен: код 0, строка в `hooks.log`, время в пределе; вывод пуст, кроме
+/// `session-start` — у него строка о несостоявшемся дайджесте (аудит 3, A19).
 #[test]
 fn fail_open_server_down_empty_exit_0() {
     let _g = serial();
@@ -1509,7 +1524,14 @@ fn fail_open_server_down_empty_exit_0() {
     ];
     for (k, v) in &cases {
         let (o, d) = p.hook_best(DEAD, k, "claude", v.to_string().as_bytes());
-        empty(&o);
+        if *k == "session-start" {
+            // дайджеста нет — агенту одна строка, иначе сбой не отличить от тишины (аудит 3, A19);
+            // причина — «недоступен» или «не ответил за срок»: на Windows отказ закрытого порта
+            // приходит позже срока
+            unavailable_only(&o);
+        } else {
+            empty(&o);
+        }
         assert!(d <= max_inner(k), "{k}: {d:?}");
     }
     let log = p.log();
@@ -2780,7 +2802,8 @@ fn session_start_slow_server_one_deadline_for_all_requests() {
             json!({"source": "startup"}),
         );
         let (o, t) = p.hook_times(&slow, "session-start", "claude", ss.to_string().as_bytes());
-        empty(&o);
+        // `/recall` не уложился в срок — строка о сбое (аудит 3, A19)
+        unavailable_only(&o);
         times.push(t);
     }
     eprintln!("ZAM_TIMING session-start, медленный сервер: {times:?}");
@@ -2974,7 +2997,7 @@ fn session_start_compact_appends_summary() {
         "SessionStart",
     );
     assert!(!c.contains("До сжатия"), "{c}");
-    // сервер недоступен — только сводка
+    // сервер недоступен — строка о сбое и сводка (аудит 3, A19)
     let (o, _) = p.hook_at(
         DEAD,
         "session-start",
@@ -2982,8 +3005,11 @@ fn session_start_compact_appends_summary() {
         ss("cs", "compact").to_string().as_bytes(),
     );
     let c = context(&o, "SessionStart");
+    let at = c
+        .find("\n\nZeroAIMemory: До сжатия в этой сессии")
+        .unwrap_or_else(|| panic!("нет сводки: {c}"));
     assert!(
-        c.starts_with("ZeroAIMemory: До сжатия в этой сессии"),
+        c[..at].starts_with(UNAVAILABLE) && !c[..at].contains('\n'),
         "{c}"
     );
     // журнала нет — только сервер
@@ -4448,7 +4474,8 @@ fn unsent_changed_queue_returns_untouched() {
         ev.to_string().as_bytes(),
         &[("ZAM_TEST_HOOK_BUDGET_MS", "1500")],
     );
-    empty(&o);
+    // `/recall` снят сроком — строка о сбое (аудит 3, A19)
+    unavailable_only(&o);
     let log = p.log();
     assert!(
         log.contains("files/changed:") && !log.contains("очередь не отправлена"),

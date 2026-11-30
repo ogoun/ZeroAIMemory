@@ -93,7 +93,8 @@ async function seedSolution(token = env('E2E_ADMIN_TOKEN'), name = SOLUTION): Pr
   await entry({ kind: 'changelog', title: T.changelog, body: 'Метка «только чтение».', data: { kind: 'feat' } });
   const term = await entry({ kind: 'term', title: T.term, data: { definition: 'Ненавязчивая метка участника ro в шапке журнала.' } });
   // явная связь insight → термин: «удалить» во «Связях» — действие записи (M7.7)
-  await agentApi('POST', 'edges', { src: `e:${insight.id}`, type: 'relates_to', dst: `e:${term.id}` });
+  // токеном владельца, как и остальные записи (аудит 3: токен администратора чужих записей не видит)
+  await api('POST', 'edges', { src: `e:${insight.id}`, type: 'relates_to', dst: `e:${term.id}` });
   await entry({ kind: 'release', title: 'Релиз 0.0.1', body: 'Первый.', data: { version: '0.0.1' } });
   return { guid, note: note.id, insight: insight.id, task: task.id, question: question.id, idea: idea.id, term: term.id };
 }

@@ -612,6 +612,21 @@ fn empty(o: &Output) {
     assert_eq!(ok(o).trim(), "", "ожидалась тишина");
 }
 
+/// Вывод хука, запросы которого не состоялись: тишина, у `session-start` — одна строка о
+/// несостоявшемся дайджесте (аудит 3, A19), иначе агент не отличит недоступную память от пустой.
+fn quiet(o: &Output, kind: &str) {
+    if kind != "session-start" {
+        return empty(o);
+    }
+    let c = context(o, "SessionStart");
+    assert!(
+        c.starts_with("ZeroAIMemory: сервер памяти ")
+            && c.contains("Rules этой сессии не получены")
+            && !c.contains('\n'),
+        "{c}"
+    );
+}
+
 /// Строка `hooks.log` о хуке, замолчавшем по сроку: внутренний тайм-аут HTTP или
 /// `recall timeout` сервера.
 fn is_timeout(line: &str) -> bool {
@@ -1518,7 +1533,7 @@ fn hook_budgets_unanswered() {
             let empty_call = p.idle(kind);
             let before = p.log().lines().count();
             let (o, t) = p.hook_times(&hang, kind, &ev);
-            empty(&o);
+            quiet(&o, kind);
             if i < WARM {
                 continue;
             }
@@ -1586,7 +1601,7 @@ fn hook_budgets_unanswered() {
             }
             let ev = p.start_ev(&format!("un-many-{k}-s{i}"));
             let (o, t) = p.hook_times(&hang, "session-start", &ev);
-            empty(&o);
+            quiet(&o, "session-start");
             if i >= WARM {
                 times.push(t);
             }
@@ -2147,7 +2162,9 @@ fn hanging_server() -> String {
 
 /// Критерий M4 «fail-open хуков»: все пять хуков при выключенном (соединение отвергнуто) и
 /// зависшем (соединение есть, ответа нет) сервере — пустой вывод, код 0, время в пределе;
-/// агент никогда не блокируется. Кэш триггеров при этом не портится.
+/// агент никогда не блокируется. Кэш триггеров при этом не портится. Исключение (аудит 3,
+/// A19) — `session-start`: вместо дайджеста одна строка о сбое, иначе агент не отличит
+/// недоступную память от пустой.
 ///
 /// Время (задача 17d, пункт i) — внутри процесса, лучший из трёх вызовов не больше полутора
 /// бюджетов ([`fail_open_max`]): остановка диска повтором снимается, хук, ждущий мёртвый сервер
@@ -2189,7 +2206,7 @@ fn fail_open_when_server_down() {
         ];
         for (kind, ev) in &cases {
             let (o, d) = p.hook_best(url, kind, ev, fail_open_max(kind));
-            empty(&o);
+            quiet(&o, kind);
             assert!(
                 d <= fail_open_max(kind),
                 "{label} {kind}: {d:?} внутри процесса (лучший из трёх); hooks.log:
