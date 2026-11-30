@@ -11,6 +11,10 @@
 //!   протоколом подключения (M7.6 §9.2 п. 5), строка журнала `kind = test`, размышления
 //!   распознаются (подсказка — по протоколу), успешная проверка снимает паузу (кроме
 //!   `vault_changed`).
+//! - С M8.4 (локальный препроцессинг запроса, `crate::preprocess`) — своё подключение
+//!   `preprocess.model`: [`prepare_conn`] и [`test_with`] без паузы исполнителя — отказ до
+//!   отправки (запись Vault, адрес изменён, запрет политикой) запрос не отправляет, но
+//!   `works.pause` не ставит: подключение не исполнителя **[решение исполнителя M8.4]**.
 
 use std::time::Duration;
 
@@ -80,6 +84,17 @@ impl Prepared {
     pub(crate) fn key_clone(&self) -> Option<Zeroizing<String>> {
         self.key.clone()
     }
+
+    /// То же подключение (маршрут, ключ) с другими полями вызова `conn` — препроцессинг (M8.4)
+    /// добавляет в `body_extra` схему ответа и выключение размышлений.
+    pub(crate) fn with_conn(&self, conn: ModelConn) -> Prepared {
+        Prepared {
+            conn,
+            route: self.route.clone(),
+            host: self.host.clone(),
+            key: self.key.clone(),
+        }
+    }
 }
 
 impl std::fmt::Debug for Prepared {
@@ -92,15 +107,19 @@ impl std::fmt::Debug for Prepared {
     }
 }
 
+/// Отказ до отправки; `who` — кто действует (аудит паузы): есть — пауза исполнителя ставится,
+/// `None` — своё подключение препроцессинга (M8.4): только отказ.
 async fn refuse_paused(
     ctx: &NightCtx,
     user: Id,
     class: CallClass,
     detail: String,
     change: Option<(String, String)>,
-    who: (&str, Option<&str>),
+    who: Option<(&str, Option<&str>)>,
 ) -> Refusal {
-    pause::set_paused(ctx.st(), user, class, change.clone(), who.0, who.1).await;
+    if let Some((actor, ip)) = who {
+        pause::set_paused(ctx.st(), user, class, change.clone(), actor, ip).await;
+    }
     Refusal {
         error: CallError::new(class),
         detail: Some(detail),
@@ -129,14 +148,25 @@ pub async fn prepare(
     actor: &str,
     ip: Option<&str>,
 ) -> Result<Prepared, Refusal> {
-    let st = ctx.st();
-    let who = (actor, ip);
-    let Some(conn) = works.model.clone() else {
+    let Some(conn) = works.model.as_ref() else {
         return Err(Refusal::new(
             CallClass::Blocked,
             "нет подключения works.model",
         ));
     };
+    prepare_conn(ctx, user, conn, Some((actor, ip))).await
+}
+
+/// [`prepare`] подключения `conn`: `who` есть — отказ ставит паузу исполнителя (`works.model`),
+/// `None` — своё подключение препроцессинга (M8.4): отказ без паузы.
+pub async fn prepare_conn(
+    ctx: &NightCtx,
+    user: Id,
+    conn: &ModelConn,
+    who: Option<(&str, Option<&str>)>,
+) -> Result<Prepared, Refusal> {
+    let st = ctx.st();
+    let conn = conn.clone();
     let db = st
         .users
         .get(user)
@@ -418,8 +448,24 @@ pub async fn test_connection(
     actor: &str,
     ip: Option<&str>,
 ) -> Result<TestOutcome, TestRefusal> {
+    test_with(ctx, user, None, actor, ip).await
+}
+
+/// Проверка подключения: `own = None` — `works.model` исполнителя ([`test_connection`]: пауза
+/// читается, ставится и снимается); `Some(conn)` — своё подключение препроцессинга (M8.4,
+/// `POST /preprocess/model/test`): те же отказы, пределы, слот, аудит `key_use` и строка журнала
+/// `kind = test`, но пауза исполнителя не читается и не трогается, изменённый адрес — 409 «был →
+/// стал» без паузы.
+pub async fn test_with(
+    ctx: &NightCtx,
+    user: Id,
+    own: Option<ModelConn>,
+    actor: &str,
+    ip: Option<&str>,
+) -> Result<TestOutcome, TestRefusal> {
     let st = ctx.st();
     let cfg = &st.works();
+    let paused_mode = own.is_none();
     if !cfg.enabled {
         return Err(TestRefusal::Disabled(
             "внутренние работы выключены ([works] enabled = false)",
@@ -438,13 +484,13 @@ pub async fn test_connection(
         Ok(w) => w,
         Err(e) => return Ok(TestOutcome::refused(internal("настройки исполнителя", e))),
     };
-    if works.model.is_none() {
+    let Some(conn) = own.or_else(|| works.model.clone()) else {
         return Err(TestRefusal::NoConnection);
-    }
+    };
     if let Some(p) = works
         .pause
         .as_ref()
-        .filter(|p| p.class == CallClass::VaultChanged.as_str())
+        .filter(|p| paused_mode && p.class == CallClass::VaultChanged.as_str())
     {
         // «стал» — актуальный: адрес сменили ещё раз — пауза обновляется (ревью r2 Minor 1)
         let observed = match &works.model {
@@ -473,7 +519,8 @@ pub async fn test_connection(
         };
         return Err(TestRefusal::VaultChanged { was, now });
     }
-    let p = match prepare(ctx, user, &works, actor, ip).await {
+    let who = paused_mode.then_some((actor, ip));
+    let p = match prepare_conn(ctx, user, &conn, who).await {
         Ok(p) => p,
         Err(Refusal {
             change: Some(c), ..
@@ -551,7 +598,9 @@ pub async fn test_connection(
             let parsed = extract_json(&reply.text);
             match parsed {
                 Ok(_) => {
-                    pause::clear_pause(st, user, &works, "test", actor, ip).await;
+                    if paused_mode {
+                        pause::clear_pause(st, user, &works, "test", actor, ip).await;
+                    }
                     TestOutcome {
                         ok: true,
                         ms,
@@ -574,7 +623,7 @@ pub async fn test_connection(
             }
         }
         Err(e) => {
-            if matches!(e.class, CallClass::Auth | CallClass::NotFound) {
+            if paused_mode && matches!(e.class, CallClass::Auth | CallClass::NotFound) {
                 pause::set_paused(st, user, e.class, None, actor, ip).await;
             }
             // модель или адрес не найдены: список моделей сервера отличает «нет API по адресу» от
