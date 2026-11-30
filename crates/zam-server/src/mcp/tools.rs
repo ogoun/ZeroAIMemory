@@ -166,18 +166,19 @@ impl ToolName {
         )
     }
 
-    /// Пишущий инструмент может менять или удалять уже записанное (`destructiveHint` MCP; у
-    /// читающих смысла не имеет — `false`). Только добавляют (M8.3, признак `mcp_tool_hints`):
-    /// `memory_log` — новая запись журнала (повтор с тем же `idempotency_key` — та же запись)
-    /// и `memory_cache_put` — выжимка в кэш запросов (производные данные; `promote` создаёт новую
-    /// заметку или insight). Меняют: `memory_write` (замена текста), `memory_update_entry`
-    /// (supersede, retract, статус…), `memory_link` (`remove`), `memory_vault` (`set`, `delete`).
+    /// Пишущий инструмент может безвозвратно менять или удалять записанное (`destructiveHint`
+    /// MCP; у читающих смысла не имеет — `false`). В памяти почти ничего не теряется: у заметки
+    /// `memory_write` — ревизии, откат и корзина; записи журналов `memory_update_entry`
+    /// замещаются, отзываются и меняют статус с ревизией, а не удаляются; `memory_log` и
+    /// `memory_cache_put` только добавляют; связь `memory_link` (`remove`) создаётся заново.
+    /// Безвозвратен только `memory_vault`: `set` заменяет значение секрета, `delete` удаляет его
+    /// (M8.3, признак `mcp_tool_hints`; **[решение координатора M8.3]** — замер: `codex exec` с
+    /// `approval_policy = "never"` отклонял статус задачи через `memory_update_entry`, лишний ход).
     /// Codex без явной настройки спрашивает подтверждение у пишущего инструмента, если он
-    /// `destructiveHint` или `openWorldHint` (по умолчанию в MCP оба `true`); у `codex exec`
-    /// (`approval_policy = "never"`) это отказ «MCP tool call requires approval» — записи
-    /// changelog и insight через MCP не доходили до сервера.
+    /// `destructiveHint` или `openWorldHint` (по умолчанию в MCP оба `true`); у `codex exec` это
+    /// отказ «MCP tool call requires approval» — записи через MCP не доходили до сервера.
     fn destructive(self) -> bool {
-        !self.read_only() && !matches!(self, ToolName::Log | ToolName::CachePut)
+        matches!(self, ToolName::Vault)
     }
 
     fn schema(self) -> Value {

@@ -516,13 +516,13 @@ args = ["mcp"]
 ```
 
 Подтверждение вызовов MCP (сверено с Codex 0.171.0). Codex спрашивает подтверждение перед
-вызовом инструмента, который может изменить данные. Читающие он вызывает без вопроса, а с
-сервером M8.3 и новее (признак `mcp_tool_hints`) — ещё `memory_log` (changelog, insight,
-задачи…) и `memory_cache_put`: они только добавляют записи. Про `memory_write`,
-`memory_update_entry` (статус задачи, замещение), `memory_link` и `memory_vault` Codex
-спрашивает, а в `codex exec` с `approval_policy = "never"` сразу отклоняет вызов («MCP tool call
-requires approval, but approval policy is never»). Разрешить им работу без вопроса — все сразу
-или по одному:
+вызовом инструмента, который может безвозвратно изменить данные. С сервером M8.3 и новее
+(признак `mcp_tool_hints`) это только `memory_vault`: значение секрета заменяется и удаляется без
+истории. Остальные инструменты памяти он вызывает без вопроса — у заметок ревизии и корзина,
+записи журналов замещаются, а не удаляются. Про `memory_vault` Codex спрашивает, а в
+`codex exec` с `approval_policy = "never"` сразу отклоняет вызов («MCP tool call requires
+approval, but approval policy is never»). Разрешить без вопроса — все инструменты сразу или по
+одному:
 
 ```toml
 [mcp_servers.zeroaimemory]
@@ -531,7 +531,7 @@ args = ["mcp"]
 default_tools_approval_mode = "approve"   # все инструменты без вопроса
 
 # или только нужные (тогда строки default_tools_approval_mode нет)
-[mcp_servers.zeroaimemory.tools.memory_update_entry]
+[mcp_servers.zeroaimemory.tools.memory_vault]
 approval_mode = "approve"
 ```
 

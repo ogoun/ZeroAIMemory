@@ -1334,7 +1334,14 @@ async fn mcp_tool_hints() {
         "memory_recall",
         "memory_code",
     ];
-    let additive = ["memory_log", "memory_cache_put"];
+    // безвозвратен только Vault (M8.3): заметки с ревизиями, записи журналов замещаются
+    let additive = [
+        "memory_log",
+        "memory_cache_put",
+        "memory_write",
+        "memory_update_entry",
+        "memory_link",
+    ];
     for t in tools {
         let name = t["name"].as_str().unwrap();
         let h = &t["annotations"];

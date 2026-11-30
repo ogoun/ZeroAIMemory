@@ -505,3 +505,32 @@ fn init_block_to_and_idea_reopen_adopt_flags() {
 fn cli_debug_assert() {
     big_stack(|| Cli::command().debug_assert());
 }
+
+/// Синонимы по именам инструментов MCP (M8.3): `zam memory_log changelog …` — то же, что `zam log
+/// changelog …`; `--kind` у changelog необязателен (по умолчанию `other`); прочие `memory_*` —
+/// свои команды; в общей справке синонимов нет.
+#[test]
+fn memory_tool_aliases() {
+    for args in [
+        &["memory_log", "changelog", "--title", "t"][..],
+        &["memory_search", "кэш"],
+        &["memory_read", "n:01M7"],
+        &["memory_tree"],
+        &["memory_vault", "list"],
+    ] {
+        if let Err(e) = parse(args) {
+            panic!("{args:?}: {e}");
+        }
+    }
+    let Cmd::Log {
+        cmd: LogCmd::Changelog { kind, .. },
+    } = parse(&["memory_log", "changelog", "--title", "t"])
+        .unwrap()
+        .cmd
+    else {
+        panic!("memory_log — не log changelog");
+    };
+    assert_eq!(kind, "other");
+    let help = big_stack(|| Cli::command().render_help().to_string());
+    assert!(!help.contains("memory_log"), "{help}");
+}
