@@ -3746,7 +3746,7 @@ eval/                      # корпус ТС-1 (corpus/), запросы, resu
                            #   idea-hints.toml, kind-queries*.toml, area-queries.toml (+ README), grid-m6-*.toml, ab/ (задачи и прогоны агентного A/B), tools/ (estimate_fit.py, estimate_coef.json);
                            #   дополнены: scenarios.toml (ТС-1), hints.toml, insights.toml, corpus/
 deploy/                    # манифесты зависимостей (qdrant/onnxruntime/onnxruntime-gpu/pdfium/cuda.toml: версии и SHA-256; models.toml: модели, ревизии и SHA-256), пример конфига, systemd, лицензии (M6: BGE-M3-TOKENIZER-LICENSE-MIT.txt, тексты LICENSE tree-sitter для упаковки без сети), README-install.md
-.github/workflows/         # ci.yml (Windows + Linux), package.yml (комплекты + smoke; из ci и release), release.yml (тег → черновик релиза), cuda.yml (архив zam-cuda при изменении манифеста), edge.yml (недельный clippy feature edge)
+.github/workflows/         # ci.yml (Windows + Linux; задача cargo-audit — бюллетени RustSec только предупреждением, решение владельца 2026-11-30), package.yml (комплекты + smoke; из ci и release), release.yml (тег → черновик релиза), cuda.yml (архив zam-cuda при изменении манифеста), edge.yml (недельный clippy feature edge)
 xtask/                     # cargo xtask: fetch-deps, fetch-models, package, smoke, smoke-cuda, changelog, eval (в том числе --docs), docs-corpus, bench, code-bench (M5.6);
                            #   M6: eval --tokens --via mcp (ТС-1), --sessions (ТС-2), --hints --grid, --idea-hints, --split dev|holdout; ab (агентный A/B); transfer-check (seed, verify, bindings — проверка переезда)
 scripts/                   # окружение разработки (dev-env.ps1 | dev-env.sh)

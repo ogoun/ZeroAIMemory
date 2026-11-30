@@ -131,6 +131,33 @@ jobs:
             exit 1
           fi
 
+  # Бюллетени RustSec по Cargo.lock (аудит 3, A21) — только предупреждение (решение владельца
+  # 2026-11-30): новая запись в любой зависимости, даже неприменимая к серверу, не должна
+  # останавливать работу и выпуск. Находки — аннотацией в сводке прогона, задача зелёная.
+  audit:
+    name: cargo-audit (предупреждение)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83  # v2
+        with:
+          tool: cargo-audit@0.23.0
+      - name: cargo audit
+        shell: bash
+        run: |
+          set +e
+          cargo audit --color never > audit.txt 2>&1
+          code=$?
+          cat audit.txt
+          vulns=$(grep -c '^ID:' audit.txt)
+          warns=$(grep -c '^Warning:' audit.txt)
+          if [ "$code" -ne 0 ]; then
+            echo "::warning title=cargo audit::уязвимости или сбой проверки (код $code, записей: $vulns) — см. журнал шага"
+          elif [ "$warns" -gt 0 ]; then
+            echo "::notice title=cargo audit::уязвимостей нет; предупреждений (без сопровождения, unsound, yanked): $warns"
+          fi
+          exit 0
+
   # Комплекты платформа × cpu|gpu, smoke с векторным поиском на тестовой модели (без
   # zam-cuda и zam-models: их собирает релиз, zam-cuda при изменении манифеста — cuda.yml).
   package-smoke:
