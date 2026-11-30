@@ -410,6 +410,12 @@ enum Cmd {
         /// Внести файлы подключения, не отслеживаемые git, в .git/info/exclude
         #[arg(long)]
         exclude_local: bool,
+        /// Порог сжатия контекста агента: auto (150000) или число токенов (100000–1000000; 150k).
+        /// Claude — autoCompactWindow в .claude/settings.json, Codex — .codex/config.toml, Kimi —
+        /// max_input_size в ~/.kimi-code/config.toml (общий для всех проектов — с согласием).
+        /// Без флага пороги не меняются
+        #[arg(long, value_parser = cmd::init::compact::parse)]
+        compact: Option<cmd::init::compact::Compact>,
     },
     /// Полный протокол работы агента с памятью (Markdown)
     Guide {
@@ -2372,6 +2378,7 @@ fn dispatch(c: Cmd) -> Result<(), CliError> {
             url_to,
             block_to,
             exclude_local,
+            compact,
         } => cmd::init::run(cmd::init::Opts {
             name,
             id,
@@ -2385,6 +2392,7 @@ fn dispatch(c: Cmd) -> Result<(), CliError> {
             url_to,
             block_to,
             exclude_local,
+            compact,
         }),
         Cmd::Guide { lang, common } => cmd::guide::run(&cmd::connect(&common)?, &lang),
         Cmd::Mcp { common } => cmd::mcp::run(cmd::connect(&common)?),

@@ -2739,3 +2739,135 @@ fn init_kimi_agents_md_mcp_and_user_hooks() {
         err(&o)
     );
 }
+
+// ---- M8.5: `zam init --compact` ----
+
+/// M8.5 §3 п. 2: без флага пороги не трогаются; `--compact auto` у Claude Code —
+/// `autoCompactWindow = 150000` в `.claude/settings.json` рядом с хуками (чужие ключи на месте),
+/// у Codex — ключи порога и `compact_prompt` в проектном `.codex/config.toml` (чужие настройки
+/// целы), повтор ничего не меняет; число токенов — своё значение; неверное — ошибка разбора флага.
+#[test]
+fn init_compact_claude_and_codex() {
+    let (url, tok) = start("compact");
+    let p = Proj::new("compact", &url, &tok);
+    std::fs::create_dir_all(p.repo.join(".claude")).unwrap();
+    std::fs::write(
+        p.repo.join(".claude/settings.json"),
+        "{\"model\": \"opus\", \"autoCompactWindow\": 900000}",
+    )
+    .unwrap();
+    std::fs::create_dir_all(p.repo.join(".codex")).unwrap();
+    std::fs::write(
+        p.repo.join(".codex/config.toml"),
+        "# мой конфиг\nmodel = \"gpt-6.2-sol\"\n\n[mcp_servers.x]\ncommand = \"y\"\n",
+    )
+    .unwrap();
+    // без флага — ни порога Claude, ни config.toml Codex
+    ok(&p.init(&["--agent", "both", "--yes"], ""));
+    assert_eq!(p.json(".claude/settings.json")["autoCompactWindow"], 900_000);
+    assert!(!p.read(".codex/config.toml").contains("compact"));
+    let o = p.init(&["--agent", "both", "--compact", "auto", "--yes"], "");
+    ok(&o);
+    let s = p.json(".claude/settings.json");
+    assert_eq!(s["autoCompactWindow"], 150_000, "{s}");
+    assert_eq!(s["model"], "opus", "{s}");
+    assert!(s["hooks"]["SessionStart"].is_array(), "{s}");
+    let cfg = p.read(".codex/config.toml");
+    assert!(
+        cfg.starts_with("# мой конфиг\nmodel = \"gpt-6.2-sol\"\n"),
+        "{cfg}"
+    );
+    let doc: toml::Table = toml::from_str(&cfg).unwrap();
+    assert_eq!(doc["model_auto_compact_token_limit"].as_integer(), Some(150_000));
+    assert_eq!(
+        doc["model_post_turn_compact_threshold_percent"].as_integer(),
+        Some(30)
+    );
+    assert!(
+        doc["compact_prompt"]
+            .as_str()
+            .unwrap()
+            .contains("ZeroAIMemory"),
+        "{cfg}"
+    );
+    assert_eq!(doc["mcp_servers"]["x"]["command"].as_str(), Some("y"));
+    let stdout = out(&o);
+    assert!(
+        stdout.contains("Порог сжатия Claude Code: autoCompactWindow = 150000"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("Порог сжатия Codex:"), "{stdout}");
+    // повтор — без изменений
+    let before = p.snapshot();
+    ok(&p.init(&["--agent", "both", "--compact", "auto", "--yes"], ""));
+    assert_eq!(p.snapshot(), before);
+    // число токенов
+    ok(&p.init(&["--agent", "claude", "--compact", "120k", "--yes"], ""));
+    assert_eq!(p.json(".claude/settings.json")["autoCompactWindow"], 120_000);
+    // вне диапазона — ошибка разбора флага, файлы не меняются
+    let before = p.snapshot();
+    let o = p.init(&["--compact", "50000", "--yes"], "");
+    assert_ne!(o.status.code(), Some(0), "{}", err(&o));
+    assert!(err(&o).contains("порог сжатия"), "{}", err(&o));
+    assert_eq!(p.snapshot(), before);
+}
+
+/// M8.5 §3 п. 2: Kimi Code — `max_input_size` модели `default_model` в пользовательском
+/// `config.toml` только с явным согласием: без `--yes` — отдельный вопрос (хуки записаны, порог —
+/// нет при отказе; при согласии — записан), с копией `config.toml.bak-zam`; нет `default_model` —
+/// ошибка без записи.
+#[test]
+fn init_compact_kimi_needs_consent() {
+    let (url, tok) = start("compact-kimi");
+    let p = Proj::new("compact-kimi", &url, &tok);
+    let kimi = p.home.join("kimi-home");
+    std::fs::create_dir_all(&kimi).unwrap();
+    let cfg = kimi.join("config.toml");
+    let bak = kimi.join("config.toml.bak-zam");
+    let user = "default_model = \"k3\"\n\n[models.\"k3\"]\nprovider = \"moonshot\"\nmodel = \"kimi-k3\"\n";
+    std::fs::write(&cfg, user).unwrap();
+    let max = |t: &str| -> Option<i64> {
+        let doc: toml::Table = toml::from_str(t).unwrap();
+        doc["models"]["k3"]
+            .get("overrides")
+            .and_then(|o| o.get("max_input_size"))
+            .and_then(toml::Value::as_integer)
+    };
+    // хуки — да, порог — нет
+    let o = init_kimi(&p, &kimi, &["--compact", "auto"], "y\nn\n");
+    ok(&o);
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    assert_eq!(max(&text), None, "без согласия порога нет: {text}");
+    assert!(text.contains("zam hook prompt --agent kimi"), "{text}");
+    assert!(
+        out(&o).contains("Порог сжатия Kimi Code не записан"),
+        "{}",
+        out(&o)
+    );
+    assert!(out(&o).contains("общий для всех проектов"), "{}", out(&o));
+    // согласие на вопрос — порог записан, копия прежнего файла
+    let o = init_kimi(&p, &kimi, &["--compact", "auto"], "y\ny\n");
+    ok(&o);
+    let after = std::fs::read_to_string(&cfg).unwrap();
+    assert_eq!(max(&after), Some(150_000), "{after}");
+    assert_eq!(std::fs::read_to_string(&bak).unwrap(), text);
+    assert!(
+        out(&o).contains("Порог сжатия Kimi Code: max_input_size = 150000 у модели k3"),
+        "{}",
+        out(&o)
+    );
+    // `--yes` — согласие; повтор — без изменений
+    ok(&init_kimi(&p, &kimi, &["--compact", "auto", "--yes"], ""));
+    assert_eq!(std::fs::read_to_string(&cfg).unwrap(), after);
+    // нет default_model — код 1, ничего не записано
+    std::fs::write(&cfg, "[ui]\ntheme = \"dark\"\n").unwrap();
+    let before = p.snapshot();
+    let o = init_kimi(&p, &kimi, &["--compact", "auto", "--yes"], "");
+    assert_eq!(o.status.code(), Some(1), "{}", err(&o));
+    assert!(err(&o).contains("default_model"), "{}", err(&o));
+    assert_eq!(p.snapshot(), before);
+    assert_eq!(
+        std::fs::read_to_string(&cfg).unwrap(),
+        "[ui]\ntheme = \"dark\"\n"
+    );
+}
