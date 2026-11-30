@@ -26,6 +26,11 @@
 //!   отдаёт (`session_seen` нужен сразу: подсказки следующего `prompt` не повторяют дайджест).
 //! - Правка очереди — под замком файла (как очередь запусков субагентов): `pre-tool` ждёт его не
 //!   дольше [`PUSH_WAIT`], `prompt` — [`TAKE_WAIT`]; не взят — работа без замка (fail-open).
+//! - **Сжатие посреди хода** (M8.5): `SessionStart compact` у Kimi нет — `checkpoint` на
+//!   `PreCompact`/`PostCompact` ставит метку `cache/kcompact-<сессия>.json` ([`mark_compacted`]),
+//!   и следующий `prompt` получает пакет восстановления (`/recall event=recovery`: задачи с
+//!   `next_step`, «Прошлая работа», решения) первым текстом — на месте отложенного вывода
+//!   ([`super::prompt`]); очередь ждёт следующего запроса. Метка снимается, когда сервер ответил.
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -265,6 +270,41 @@ pub fn take(env: &Env, session: Option<&str>, budget: usize) -> String {
         cache::queue_token_lines(env, id, &tokens);
     }
     text
+}
+
+/// Префикс метки сжатия контекста сессии Kimi Code (M8.5): `cache/kcompact-<сессия>.json`.
+pub const COMPACT_PREFIX: &str = "kcompact-";
+
+/// Файл метки сжатия сессии.
+pub fn compact_mark_path(env: &Env, session: &str) -> PathBuf {
+    env.cache_dir().join(format!(
+        "{COMPACT_PREFIX}{}.json",
+        session_file_part(session)
+    ))
+}
+
+/// Метка «контекст Kimi Code сжат» (M8.5, `PreCompact`/`PostCompact` хука `checkpoint`): у Kimi
+/// нет `SessionStart compact`, пакет восстановления приходит со следующим `prompt`
+/// ([`compacted`]). Не Kimi — ничего; сбой записи — строка в журнал.
+pub fn mark_compacted(env: &Env, session: &str) {
+    if env.agent != Agent::Kimi {
+        return;
+    }
+    let _ = std::fs::create_dir_all(env.cache_dir());
+    let body = format!("{{\"at\":{}}}", Timestamp::now().0);
+    if let Err(e) = cache::write_atomic(&compact_mark_path(env, session), body.as_bytes()) {
+        env.log(&format!("метка сжатия Kimi: {e}"));
+    }
+}
+
+/// Сессия Kimi Code сжата и пакет восстановления ещё не выдан.
+pub fn compacted(env: &Env, session: Option<&str>) -> bool {
+    env.agent == Agent::Kimi && session.is_some_and(|id| compact_mark_path(env, id).is_file())
+}
+
+/// Пакет восстановления выдан — метка снимается.
+pub fn clear_compacted(env: &Env, session: &str) {
+    let _ = std::fs::remove_file(compact_mark_path(env, session));
 }
 
 /// Вывод `prompt` с отложенным текстом `pending` первым (через пустую строку); предел канала

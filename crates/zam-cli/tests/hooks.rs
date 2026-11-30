@@ -9361,3 +9361,165 @@ fn prompt_context_hint_cadence() {
         "{text}"
     );
 }
+
+/// M8.5 (Kimi Code, сжатие посреди хода): `PostCompact` ставит метку сессии, следующий `prompt`
+/// первым текстом несёт пакет восстановления — задачу сессии с `next_step` и «Прошлую работу»
+/// этой сессии; метка снята, ещё один запрос пакета не несёт; отложенная подсказка, ждавшая в
+/// очереди, приходит со следующим запросом.
+#[test]
+fn kimi_recovery_after_compaction_with_next_prompt() {
+    let _g = serial();
+    let (url, tok) = start("kimi-compact");
+    let p = Proj::new("kimi-compact", &url, &tok);
+    register_solution(&p);
+    let kimi = p.repo.parent().unwrap().join("kimi");
+    let s = "session_kc";
+    let ev = |e: &str, extra: Value| kimi_ev(&p.repo, e, s, extra);
+    let start_ev = ev("SessionStart", json!({"source": "startup"}));
+    until_hook_done(
+        &p,
+        "kimi: session-start",
+        &[TRIGGERS_NET, TRIGGERS_DEADLINE],
+        || hook_kimi(&p, "session-start", &start_ev, &kimi),
+        || session_status(&p, s) == 200,
+    );
+    let prompt = |text: &str| {
+        ev(
+            "UserPromptSubmit",
+            json!({"prompt": [{"type": "text", "text": text}], "is_steer": false}),
+        )
+    };
+    ok(&hook_kimi(&p, "prompt", &prompt("Начни вход"), &kimi));
+    // работа сессии: задача в работе с next_step, захвачена сессией; запись changelog
+    let (st, v) = api_call(
+        &p,
+        "POST",
+        &format!("/spaces/{G}/entries"),
+        json!({"kind": "task", "title": "Вход по токену", "data": {"next_step": "тест входа"}}),
+        Some(s),
+    );
+    assert_eq!(st, 201, "{v}");
+    let k = v["id"].as_str().unwrap().to_string();
+    let r = http()
+        .patch(&format!("{}/api/v1/entries/{k}", p.url))
+        .header("Authorization", format!("Bearer {}", p.token))
+        .header("X-Zam-Session", s)
+        .header("If-Match", "1")
+        .content_type("application/json")
+        .send(json!({"status": "in_progress"}).to_string())
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    let (st, v) = api_call(
+        &p,
+        "POST",
+        &format!("/entries/{k}/claim"),
+        json!({}),
+        Some(s),
+    );
+    assert!(st < 300, "{st}: {v}");
+    let (st, v) = api_call(
+        &p,
+        "POST",
+        &format!("/spaces/{G}/entries"),
+        json!({"kind": "changelog", "title": "Форма входа", "data": {"kind": "feat"}}),
+        Some(s),
+    );
+    assert_eq!(st, 201, "{v}");
+    // сжатие посреди хода: вывода нет, метка сессии есть
+    let o = hook_kimi(
+        &p,
+        "checkpoint",
+        &ev("PostCompact", json!({"trigger": "auto"})),
+        &kimi,
+    );
+    assert_eq!(ok(&o), "");
+    assert!(
+        p.session_file("kcompact", s, ".json").is_some(),
+        "метки нет"
+    );
+    let text = ok(&hook_kimi(&p, "prompt", &prompt("Продолжай"), &kimi));
+    assert!(
+        text.contains(&format!("k:{k}")) && text.contains("тест входа"),
+        "задача с next_step: {text}"
+    );
+    assert!(text.contains("### Прошлая работа"), "{text}");
+    assert!(text.contains("(kimi-code, эта сессия):"), "{text}");
+    assert!(text.contains("«Форма входа»"), "{text}");
+    assert!(text.len() <= 7501, "{}", text.len());
+    assert!(
+        p.session_file("kcompact", s, ".json").is_none(),
+        "метка снята"
+    );
+    let again = ok(&hook_kimi(&p, "prompt", &prompt("Ещё"), &kimi));
+    assert!(!again.contains("### Прошлая работа"), "{again}");
+}
+
+/// M8.5: пакет восстановления Kimi после сжатия — на месте отложенного вывода: при препроцессинге
+/// справке запроса остаётся 4500 байт (`output_limit` запроса), пакету — 3000 без разделителя;
+/// пакет — первым текстом, справка — за ним; отложенный вывод ждёт следующего запроса.
+#[test]
+fn kimi_recovery_room_next_to_deep_brief() {
+    let _g = serial();
+    let (url, seen) = preprocess_stub_digest(true, 5000, Duration::ZERO, "Дайджест.".into());
+    let k = Proj::new("kimi-rec-room", &url, "zam_x");
+    let kimi = k.repo.parent().unwrap().join("kimi-home");
+    std::fs::create_dir_all(&kimi).unwrap();
+    std::fs::write(
+        kimi.join("config.toml"),
+        "[[hooks]]\nevent = \"UserPromptSubmit\"\ncommand = \"zam hook prompt --agent kimi\"\n\
+         timeout = 130\n",
+    )
+    .unwrap();
+    write_preprocess(&k, &url, Some((true, 5000)));
+    let ev = |e: &str, extra: Value| kimi_ev(&k.repo, e, "rr-k", extra);
+    assert_eq!(
+        ok(&hook_kimi(
+            &k,
+            "session-start",
+            &ev("SessionStart", json!({"source": "startup"})),
+            &kimi
+        )),
+        ""
+    );
+    assert_eq!(
+        ok(&hook_kimi(
+            &k,
+            "checkpoint",
+            &ev("PreCompact", json!({"trigger": "auto"})),
+            &kimi
+        )),
+        ""
+    );
+    let text = json!([{"type": "text", "text": "почему квазар светит так ярко"}]);
+    let o = ok(&hook_kimi(
+        &k,
+        "prompt",
+        &ev("UserPromptSubmit", json!({ "prompt": text })),
+        &kimi,
+    ));
+    let rec = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|(m, p, b)| m == "POST" && p == "/api/v1/recall" && b["event"] == "recovery")
+        .map(|(_, _, b)| b.clone())
+        .expect("нет /recall(recovery)");
+    assert_eq!(rec["session_id"], "rr-k", "{rec}");
+    let max = rec["output_limit"]["max"].as_u64().unwrap();
+    assert!(max <= 3000 - 4, "{rec}");
+    let b = last_prompt(&seen);
+    assert_eq!(b["deep"], true, "{b}");
+    assert_eq!(b["output_limit"], json!({"unit": "bytes", "max": 4500}));
+    // пакет (заглушка отвечает подсказкой) — первым, справка — за ним; дайджест старта — в очереди
+    let (first, brief) = (o.find(HINT).unwrap(), o.find(BRIEF).unwrap());
+    assert!(first < brief, "{o}");
+    assert!(!o.contains("Дайджест."), "{o}");
+    let o = ok(&hook_kimi(
+        &k,
+        "prompt",
+        &ev("UserPromptSubmit", json!({ "prompt": text })),
+        &kimi,
+    ));
+    assert!(o.starts_with("Дайджест."), "{o}");
+}

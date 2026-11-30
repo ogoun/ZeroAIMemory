@@ -167,6 +167,12 @@ pub fn run(env: &Env, inp: &Input, s: &Settings) -> Output {
 /// Журнал, очереди и напоминание (см. модуль).
 fn checkpoint(env: &Env, inp: &Input, s: &Settings) -> Output {
     let session = inp.session_id.as_deref();
+    // Kimi Code (M8.5): сжатие посреди хода — пакет восстановления со следующим `prompt`
+    if matches!(inp.event.as_str(), "PreCompact" | "PostCompact")
+        && let Some(id) = session
+    {
+        super::deferred::mark_compacted(env, id);
+    }
     if inp.event == "PreCompact"
         && let Some(id) = session
         && s.flag_on(Flag::SessionJournal)
