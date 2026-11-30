@@ -1,0 +1,627 @@
+//! Буфер изменений (M8.5 §3 п. 6, просьба владельца 2026-11-30): по ходу работы агент пишет в
+//! память запись `changelog` (вид, что и зачем, `refs.files`) и не открывает CHANGELOG.md и
+//! документы; в ключевой точке (выпуск, слияние ветки, конец этапа, просьба человека) одна
+//! команда собирает раздел журнала изменений из записей памяти и выдаёт долг документации. Образцы
+//! — Changesets (`changeset version`), towncrier (news fragments), git-cliff.
+//!
+//! `zam changes flush [--since <выпуск|тег|дата|all>] [--write [ФАЙЛ]] [--all-entries]
+//! [--no-docs | --all-docs] [--solution GUID] [--json]`:
+//! - **Буфер** — живые записи `changelog` решения с точки `--since` ([`resolve_since`]): по
+//!   умолчанию — с последнего релиза решения (запись `release` с самым поздним временем создания,
+//!   граница — как у `zam release compare`: записи строго после неё), релизов нет — весь журнал;
+//!   `--since` — версия релиза (`data.version`), его `git_tag` или id, git-тег проекта (дата
+//!   создания тега), дата `YYYY-MM-DD` / момент RFC 3339 (включительно) или `all`. Записи, метка
+//!   которых уже есть в журнале изменений ([`render::written_ids`]), в раздел не идут
+//!   (`--all-entries` — показать и их; `--write` их всё равно не дублирует).
+//! - **Раздел** ([`render`]) — Keep a Changelog, текст записей дословно, без модели; без
+//!   `--write` — Markdown в stdout, с `--write` — вставка в `## [Unreleased]` файла (по умолчанию
+//!   `CHANGELOG.md` в корне проекта; путь — от текущего каталога), в stdout — итог одной строкой.
+//!   Журнал изменений и без `--write` — `CHANGELOG.md` корня (сверка меток).
+//! - **Долг документации** ([`docs`]) — раздел «Документы к пересмотру» (`--no-docs` — без него,
+//!   `--all-docs` — и по документам-записям: планам, журналам этапов, ADR).
+//!
+//! Сервер не меняется: хватает ленты записей `GET /spaces/{guid}/entries` (`kind`, `since`) и
+//! индекса ссылок `GET /file-refs`; признака `/health.features` нет **[решение исполнителя
+//! M8.5]**. Имя команды — `zam changes flush` (как в спецификации) **[решение исполнителя M8.5]**.
+//!
+//! Напоминание у ключевой точки в дайджесте старта сессии — [`note`].
+pub mod docs;
+pub mod note;
+pub mod render;
+
+use std::path::{Path, PathBuf};
+
+use serde_json::{Value, json};
+
+use super::{Ctx, agent_time, emit, emit_json, home_dir, hook, list_entries, solution_guid};
+use crate::client::{CliError, Client, read_json};
+use render::{Item, Section};
+
+/// Имя журнала изменений в корне проекта.
+pub const CHANGELOG_FILE: &str = "CHANGELOG.md";
+/// Предел журнала изменений при сверке меток, байт.
+pub const CHANGELOG_MAX: u64 = 32 * 1024 * 1024;
+/// Документов в тексте долга документации; остальные — числом (`--json` — все).
+const DOCS_SHOWN: usize = 60;
+/// Причин у документа в тексте.
+const REASONS_SHOWN: usize = 4;
+/// Записей у причины в тексте.
+const ENTRIES_SHOWN: usize = 3;
+
+/// Параметры `zam changes flush`.
+pub struct Flush<'a> {
+    pub since: Option<&'a str>,
+    /// `Some(None)` — `--write` без пути (журнал в корне проекта).
+    pub write: Option<Option<&'a Path>>,
+    pub all_entries: bool,
+    pub no_docs: bool,
+    /// Долг документации — и по документам-записям ([`docs::is_record`]).
+    pub all_docs: bool,
+    pub solution: Option<&'a str>,
+}
+
+/// Точка отсчёта буфера.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Since {
+    /// `release` | `tag` | `date` | `all`.
+    pub by: &'static str,
+    /// Версия, тег или дата как задана; у `all` — пусто.
+    pub label: String,
+    /// Момент RFC 3339 или `None` — с начала журнала.
+    pub at: Option<String>,
+    /// Только записи строго позже `at` (граница — запись релиза).
+    pub strict: bool,
+}
+
+impl Since {
+    pub fn all() -> Since {
+        Since {
+            by: "all",
+            label: String::new(),
+            at: None,
+            strict: false,
+        }
+    }
+
+    /// Точка — релиз `e` (запись журнала `release`).
+    pub fn of_release(e: &Value) -> Since {
+        Since {
+            by: "release",
+            label: e["data"]["version"].as_str().unwrap_or("?").to_string(),
+            at: e["created_at"].as_str().map(str::to_string),
+            strict: true,
+        }
+    }
+
+    /// «с выпуска X (время)», «с тега T (время)», «с D», «с начала журнала».
+    pub fn text(&self) -> String {
+        let at = self.at.as_deref().map(agent_time).unwrap_or_default();
+        match self.by {
+            "release" => format!("с выпуска {} ({at})", self.label),
+            "tag" => format!("с тега {} ({at})", self.label),
+            "date" => format!("с {}", self.label),
+            _ => "с начала журнала".to_string(),
+        }
+    }
+
+    fn json(&self) -> Value {
+        json!({"by": self.by, "label": self.label, "at": self.at})
+    }
+}
+
+/// Дата `YYYY-MM-DD` или момент RFC 3339.
+fn is_date(s: &str) -> bool {
+    let b = s.as_bytes();
+    let day = b.len() == 10
+        && b.iter().enumerate().all(|(i, c)| {
+            if i == 4 || i == 7 {
+                *c == b'-'
+            } else {
+                c.is_ascii_digit()
+            }
+        });
+    day || zam_core::time::unix_secs(s).is_some()
+}
+
+/// Последний релиз решения по времени создания (`GET …/entries?kind=release&limit=1`: лента —
+/// новые созданные первыми).
+pub fn latest_release(client: &Client, guid: &str) -> Result<Option<Value>, CliError> {
+    let v = read_json(client.get(
+        &format!("/spaces/{guid}/entries"),
+        &[("kind", "release"), ("limit", "1")],
+    )?)?;
+    Ok(v["items"].as_array().and_then(|a| a.first()).cloned())
+}
+
+/// Время создания git-тега `tag` проекта `root` (аннотированного — дата тега, лёгкого — коммита),
+/// RFC 3339 UTC; нет тега или git — `None`.
+fn git_tag_time(root: &Path, tag: &str) -> Option<String> {
+    let out = super::code::scan::git_run(
+        root,
+        &[
+            "for-each-ref",
+            "--format=%(creatordate:unix)",
+            &format!("refs/tags/{tag}"),
+        ],
+    )
+    .ok()?;
+    let secs: i64 = String::from_utf8_lossy(&out)
+        .lines()
+        .next()?
+        .trim()
+        .parse()
+        .ok()?;
+    Some(zam_core::time::rfc3339_from_secs(secs))
+}
+
+/// Точка `--since` (см. модуль).
+pub fn resolve_since(
+    ctx: &Ctx,
+    guid: &str,
+    root: &Path,
+    raw: Option<&str>,
+) -> Result<Since, CliError> {
+    let raw = raw.map(str::trim).filter(|s| !s.is_empty());
+    let Some(raw) = raw else {
+        return Ok(
+            latest_release(&ctx.client, guid)?.map_or_else(Since::all, |e| Since::of_release(&e))
+        );
+    };
+    if raw.eq_ignore_ascii_case("all") {
+        return Ok(Since::all());
+    }
+    if is_date(raw) {
+        return Ok(Since {
+            by: "date",
+            label: raw.to_string(),
+            at: Some(raw.to_string()),
+            strict: false,
+        });
+    }
+    let releases = list_entries(ctx, guid, &[("kind", "release")], None, true)?;
+    let found = releases["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|e| e["data"]["version"] == raw || e["data"]["git_tag"] == raw || e["id"] == raw);
+    if let Some(e) = found {
+        return Ok(Since::of_release(e));
+    }
+    if !raw.starts_with('-')
+        && let Some(at) = git_tag_time(root, raw)
+    {
+        return Ok(Since {
+            by: "tag",
+            label: raw.to_string(),
+            at: Some(at),
+            strict: false,
+        });
+    }
+    Err(CliError::input(format!(
+        "--since «{raw}»: не версия релиза решения, не git-тег и не дата (YYYY-MM-DD, RFC 3339); \
+         с начала журнала — --since all"
+    )))
+}
+
+/// Живые записи буфера по возрастанию времени: строго после точки у релиза, без замещённых и
+/// отозванных.
+pub fn live_after(items: &[Value], since: &Since) -> Vec<Value> {
+    let mut out: Vec<Value> = items
+        .iter()
+        .filter(|e| !matches!(e["status"].as_str(), Some("superseded" | "retracted")))
+        .filter(|e| e["deleted_at"].is_null())
+        .filter(|e| match (&since.at, since.strict) {
+            (Some(at), true) => e["created_at"].as_str().is_some_and(|c| c > at.as_str()),
+            _ => true,
+        })
+        .cloned()
+        .collect();
+    out.sort_by(|a, b| {
+        (a["created_at"].as_str(), a["id"].as_str())
+            .cmp(&(b["created_at"].as_str(), b["id"].as_str()))
+    });
+    out
+}
+
+/// Строка раздела записи `e`.
+pub fn item_of(e: &Value) -> Item {
+    let id = e["id"].as_str().unwrap_or("?");
+    Item {
+        id: id.to_string(),
+        section: Section::of_kind(e["data"]["kind"].as_str().unwrap_or("other")),
+        line: render::item_line(
+            e["title"].as_str().unwrap_or(""),
+            e["body"].as_str().unwrap_or(""),
+            id,
+        ),
+    }
+}
+
+/// Текст журнала изменений `path` (нет файла — `None`; больше [`CHANGELOG_MAX`] — ошибка).
+fn read_changelog(path: &Path) -> Result<Option<String>, CliError> {
+    match std::fs::metadata(path) {
+        Ok(m) if m.len() > CHANGELOG_MAX => {
+            return Err(CliError::config(format!(
+                "{}: больше {} МиБ",
+                path.display(),
+                CHANGELOG_MAX / 1024 / 1024
+            )));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(CliError::config(format!("{}: {e}", path.display()))),
+    }
+    let bytes = std::fs::read(path)
+        .map_err(|e| CliError::config(format!("чтение {}: {e}", path.display())))?;
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|_| CliError::input(format!("{}: не UTF-8", path.display())))
+}
+
+/// Путь `p` от корня проекта `/` (вне корня — как есть); файла может ещё не быть.
+fn rel_to(root: &Path, p: &Path) -> String {
+    let abs = |x: &Path| {
+        std::fs::canonicalize(x)
+            .ok()
+            .or_else(|| {
+                Some(
+                    std::fs::canonicalize(x.parent()?)
+                        .ok()?
+                        .join(x.file_name()?),
+                )
+            })
+            .unwrap_or_else(|| x.to_path_buf())
+    };
+    let (r, f) = (abs(root), abs(p));
+    match f.strip_prefix(&r) {
+        Ok(rel) => rel.to_string_lossy().replace('\\', "/"),
+        Err(_) => p.display().to_string(),
+    }
+}
+
+/// `zam changes flush` (см. модуль).
+pub fn flush(ctx: &Ctx, o: &Flush) -> Result<(), CliError> {
+    let guid = solution_guid(ctx, o.solution)?;
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let root = hook::project_root(&cwd, &home_dir());
+    let since = resolve_since(ctx, &guid, &root, o.since)?;
+    let mut q: Vec<(&str, &str)> = vec![("kind", "changelog")];
+    if let Some(at) = &since.at {
+        q.push(("since", at));
+    }
+    let v = list_entries(ctx, &guid, &q, None, true)?;
+    let entries = live_after(v["items"].as_array().map_or(&[][..], Vec::as_slice), &since);
+    let file: PathBuf = match o.write {
+        Some(Some(p)) => cwd.join(p),
+        _ => root.join(CHANGELOG_FILE),
+    };
+    let file_rel = rel_to(&root, &file);
+    let existing = read_changelog(&file)?;
+    let have = existing
+        .as_deref()
+        .map(render::written_ids)
+        .unwrap_or_default();
+    let pending: Vec<&Value> = entries
+        .iter()
+        .filter(|e| !e["id"].as_str().is_some_and(|id| have.contains(id)))
+        .collect();
+    let shown: Vec<&Value> = if o.all_entries {
+        entries.iter().collect()
+    } else {
+        pending.clone()
+    };
+    let items: Vec<Item> = shown.iter().map(|e| item_of(e)).collect();
+    let mut written: Option<Value> = None;
+    if o.write.is_some() {
+        let pend: Vec<Item> = pending.iter().map(|e| item_of(e)).collect();
+        let r = render::insert(existing.as_deref(), &pend);
+        if !r.added.is_empty() {
+            write_file(&file, r.text.as_bytes())?;
+        }
+        written = Some(json!({"path": file_rel, "added": r.added.len()}));
+    }
+    let doc_entries: Vec<Value> = shown.iter().map(|e| (*e).clone()).collect();
+    let debt =
+        (!o.no_docs).then(|| doc_debt(ctx, &guid, &root, &doc_entries, &file_rel, o.all_docs));
+    let already = entries.len() - pending.len();
+    if ctx.json {
+        let list: Vec<Value> = shown
+            .iter()
+            .zip(&items)
+            .map(|(e, it)| {
+                json!({
+                    "id": it.id,
+                    "ref": format!("c:{}", it.id),
+                    "kind": e["data"]["kind"].as_str().unwrap_or("other"),
+                    "section": it.section.title(),
+                    "title": e["title"],
+                    "line": it.line,
+                    "created_at": e["created_at"],
+                    "files": e["data"]["refs"]["files"].as_array().cloned().unwrap_or_default(),
+                    "in_file": have.contains(&it.id),
+                })
+            })
+            .collect();
+        return emit_json(&json!({
+            "since": since.json(),
+            "file": file_rel,
+            "entries": list,
+            "pending": pending.len(),
+            "already": already,
+            "markdown": (!items.is_empty()).then(|| render::render_section(&items)),
+            "written": written,
+            "docs": debt.as_ref().map(Debt::json),
+        }));
+    }
+    let mut s = format!(
+        "Буфер изменений {}: записей {}, уже в {file_rel} — {already}, к внесению — {}.\n",
+        since.text(),
+        entries.len(),
+        pending.len()
+    );
+    match &written {
+        Some(w) => {
+            let n = w["added"].as_u64().unwrap_or(0);
+            if n > 0 {
+                s.push_str(&format!(
+                    "{file_rel}: в [Unreleased] внесено {n} {}.\n",
+                    zam_core::text::plural_ru(n, "запись", "записи", "записей")
+                ));
+            } else {
+                s.push_str(&format!("{file_rel}: вносить нечего, файл не изменён.\n"));
+            }
+        }
+        None if !items.is_empty() => {
+            s.push('\n');
+            s.push_str(&render::render_section(&items));
+        }
+        None => {}
+    }
+    if let Some(d) = &debt {
+        s.push('\n');
+        s.push_str(&d.render());
+    }
+    emit(s.as_bytes())
+}
+
+/// Запись журнала изменений: существующий путь — через `canonicalize` (символическая ссылка
+/// остаётся ссылкой), атомарно, как файлы проекта у `zam init`.
+fn write_file(path: &Path, bytes: &[u8]) -> Result<(), CliError> {
+    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    super::init::write_project_file(&target, bytes)
+}
+
+/// Долг документации: документы проекта и записи памяти.
+pub struct Debt {
+    files: Vec<docs::DocHit>,
+    memory: Vec<docs::MemHit>,
+    /// Записей буфера без `refs.files`.
+    bare: usize,
+    /// Изменённых путей и символов.
+    changed: usize,
+    /// Индекс ссылок не получен (ни сервер, ни кэш хуков).
+    no_index: bool,
+}
+
+/// Долг документации по записям `entries` (см. [`docs`]); `changelog` — путь журнала изменений от
+/// корня (сам он — не долг); `records` — и документы-записи.
+fn doc_debt(
+    ctx: &Ctx,
+    guid: &str,
+    root: &Path,
+    entries: &[Value],
+    changelog: &str,
+    records: bool,
+) -> Debt {
+    let (changed, bare) = docs::changed_refs(entries);
+    if changed.is_empty() {
+        return Debt {
+            files: Vec::new(),
+            memory: docs::memory_hits(None, &changed, entries),
+            bare,
+            changed: 0,
+            no_index: false,
+        };
+    }
+    let files = docs::doc_files(root, records);
+    let hits = docs::scan_docs(root, &files, &changed, entries, &[changelog.to_string()]);
+    let index = super::refs::refs_index(ctx, guid, root);
+    Debt {
+        files: hits,
+        memory: docs::memory_hits(index.as_ref(), &changed, entries),
+        bare,
+        changed: changed.len(),
+        no_index: index.is_none(),
+    }
+}
+
+/// `c:E1, c:E2 +N`.
+fn entry_list(ids: &[String]) -> String {
+    let mut s = ids
+        .iter()
+        .take(ENTRIES_SHOWN)
+        .map(|i| format!("c:{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if ids.len() > ENTRIES_SHOWN {
+        s.push_str(&format!(" +{}", ids.len() - ENTRIES_SHOWN));
+    }
+    s
+}
+
+/// Причины строки: `` `изменённое` (как `форма`; c:…) ``; длинный список — с «ещё N».
+fn reasons_text(rs: &[docs::Reason]) -> String {
+    let mut parts: Vec<String> = rs
+        .iter()
+        .take(REASONS_SHOWN)
+        .map(|r| {
+            let what = if r.changed == "refs.notes" {
+                "указана в refs.notes".to_string()
+            } else {
+                format!("`{}`", r.changed)
+            };
+            match &r.form {
+                Some(f) => format!("{what} (как `{f}`; {})", entry_list(&r.entries)),
+                None => format!("{what} ({})", entry_list(&r.entries)),
+            }
+        })
+        .collect();
+    if rs.len() > REASONS_SHOWN {
+        parts.push(format!("ещё {}", rs.len() - REASONS_SHOWN));
+    }
+    parts.join("; ")
+}
+
+impl Debt {
+    /// Раздел «Документы к пересмотру» (Markdown).
+    pub fn render(&self) -> String {
+        let mut s = String::from("## Документы к пересмотру\n\n");
+        if self.changed == 0 && self.memory.is_empty() {
+            s.push_str(
+                "Не найти: у записей буфера нет `refs.files` — документы, упоминающие изменённое, \
+                 ищите сами.\n",
+            );
+            return s;
+        }
+        if self.files.is_empty() && self.memory.is_empty() {
+            s.push_str("Нет: изменённые файлы и символы документы не упоминают.\n");
+        }
+        for h in self.files.iter().take(DOCS_SHOWN) {
+            s.push_str(&format!(
+                "- `{}` — упоминает {}\n",
+                h.path,
+                reasons_text(&h.reasons)
+            ));
+        }
+        if self.files.len() > DOCS_SHOWN {
+            s.push_str(&format!(
+                "- … ещё документов: {} (все — --json)\n",
+                self.files.len() - DOCS_SHOWN
+            ));
+        }
+        for m in &self.memory {
+            let title = if m.title.is_empty() {
+                String::new()
+            } else {
+                format!(" «{}»", m.title)
+            };
+            let lead = if m.reasons.iter().all(|r| r.changed == "refs.notes") {
+                ""
+            } else {
+                "ссылается на "
+            };
+            s.push_str(&format!(
+                "- {}{title} ({}) — {lead}{}\n",
+                m.id,
+                m.kind,
+                reasons_text(&m.reasons)
+            ));
+        }
+        if self.bare > 0 {
+            s.push_str(&format!(
+                "\nЗаписей без `refs.files`: {} — их документы по ссылкам не найти.\n",
+                self.bare
+            ));
+        }
+        if self.no_index {
+            s.push_str(
+                "Индекс ссылок памяти (`GET /file-refs`) не получен — записи памяти не сверены.\n",
+            );
+        }
+        s
+    }
+
+    pub fn json(&self) -> Value {
+        json!({
+            "files": self.files.iter().map(|h| json!({
+                "path": h.path,
+                "reasons": h.reasons.iter().map(docs::Reason::json).collect::<Vec<_>>(),
+            })).collect::<Vec<_>>(),
+            "memory": self.memory.iter().map(|m| json!({
+                "id": m.id,
+                "kind": m.kind,
+                "title": m.title,
+                "reasons": m.reasons.iter().map(docs::Reason::json).collect::<Vec<_>>(),
+            })).collect::<Vec<_>>(),
+            "entries_without_files": self.bare,
+            "index": !self.no_index,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dates_recognized() {
+        assert!(is_date("2026-11-30"));
+        assert!(is_date("2026-11-30T10:00:00Z"));
+        assert!(is_date("2026-11-30T10:00:00.5+03:00"));
+        assert!(!is_date("0.0.24-m8.3"));
+        assert!(!is_date("v2026-11-30"));
+    }
+
+    #[test]
+    fn live_after_strict_and_sorted() {
+        let items = [
+            json!({"id": "B", "created_at": "2026-11-30T10:00:02.000000Z", "deleted_at": null}),
+            json!({"id": "A", "created_at": "2026-11-30T10:00:01.000000Z", "deleted_at": null}),
+            json!({"id": "R", "created_at": "2026-11-30T10:00:00.000000Z", "deleted_at": null}),
+            json!({"id": "X", "created_at": "2026-11-30T10:00:03.000000Z", "deleted_at": null,
+                   "status": "retracted"}),
+        ];
+        let rel = json!({"data": {"version": "1.0"}, "created_at": "2026-11-30T10:00:00.000000Z"});
+        let ids = |v: Vec<Value>| -> Vec<String> {
+            v.iter()
+                .map(|e| e["id"].as_str().unwrap().to_string())
+                .collect()
+        };
+        assert_eq!(
+            ids(live_after(&items, &Since::of_release(&rel))),
+            ["A", "B"]
+        );
+        assert_eq!(ids(live_after(&items, &Since::all())), ["R", "A", "B"]);
+        assert_eq!(
+            Since::of_release(&rel).text(),
+            "с выпуска 1.0 (2026-11-30 10:00:00)"
+        );
+    }
+
+    #[test]
+    fn debt_render_forms() {
+        let d = Debt {
+            files: vec![docs::DocHit {
+                path: "docs/a.md".into(),
+                reasons: vec![docs::Reason {
+                    changed: "src/x.rs".into(),
+                    form: Some("x.rs".into()),
+                    entries: vec!["E1".into(), "E2".into(), "E3".into(), "E4".into()],
+                }],
+            }],
+            memory: vec![docs::MemHit {
+                id: "n:N1".into(),
+                kind: "note".into(),
+                title: "Сборка".into(),
+                reasons: vec![docs::Reason {
+                    changed: "src/x.rs".into(),
+                    form: None,
+                    entries: vec!["E1".into()],
+                }],
+            }],
+            bare: 2,
+            changed: 1,
+            no_index: false,
+        };
+        let r = d.render();
+        assert!(
+            r.contains("- `docs/a.md` — упоминает `src/x.rs` (как `x.rs`; c:E1, c:E2, c:E3 +1)\n"),
+            "{r}"
+        );
+        assert!(
+            r.contains("- n:N1 «Сборка» (note) — ссылается на `src/x.rs` (c:E1)\n"),
+            "{r}"
+        );
+        assert!(r.contains("Записей без `refs.files`: 2"), "{r}");
+    }
+}
