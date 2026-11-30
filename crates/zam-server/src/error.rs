@@ -31,6 +31,14 @@ pub enum ApiError {
         /// `pending` | `rejected` | `revoked`.
         state: &'static str,
     },
+    /// 403 `/problems/token-scope` (M8.2 §1.2): ограниченная область токена не даёт доступа к
+    /// проекту (`guid` — его GUID, в теле — `agent_solution_id`), к глобальной области Knowledge
+    /// или к подключению новых проектов. `detail` называет, какой токен нужен.
+    #[error("{detail}")]
+    TokenScope {
+        detail: String,
+        guid: Option<SolutionGuid>,
+    },
     #[error("ресурс не найден")]
     NotFound,
     /// 400 `/problems/session-required` (M6 §8а): запись снимка сессии без явной сессии —
@@ -118,6 +126,10 @@ pub enum ApiError {
     /// «Копии» или по расписанию (один замок); тело несёт `running {started_at, by}`.
     #[error("копия уже идёт ({}): дождитесь её конца", backup_by_text(.0.by))]
     BackupRunning(crate::backup::runner::Running),
+    /// 409 `/problems/purge-running` (M8.2 §2.4): очистка истории уже идёт; тело несёт `running
+    /// {started_at, request, done}`.
+    #[error("очистка истории уже идёт: дождитесь её конца")]
+    PurgeRunning(Value),
     /// 409 `/problems/check-running` (M7.3 §6.5 п. 1): у пользователя уже идёт прогон проверки
     /// памяти; тело несёт `run` — идущий прогон.
     #[error("прогон проверки памяти уже идёт — дождитесь его конца")]
@@ -261,6 +273,9 @@ impl ApiError {
                 "/problems/solution-access",
                 "Forbidden",
             ),
+            ApiError::TokenScope { .. } => {
+                (StatusCode::FORBIDDEN, "/problems/token-scope", "Forbidden")
+            }
             ApiError::NotFound => (StatusCode::NOT_FOUND, "about:blank", "Not Found"),
             ApiError::SessionRequired(_) => (
                 StatusCode::BAD_REQUEST,
@@ -343,6 +358,9 @@ impl ApiError {
             }
             ApiError::BackupRunning(_) => {
                 (StatusCode::CONFLICT, "/problems/backup-running", "Conflict")
+            }
+            ApiError::PurgeRunning(_) => {
+                (StatusCode::CONFLICT, "/problems/purge-running", "Conflict")
             }
             ApiError::CheckRunning { .. } => {
                 (StatusCode::CONFLICT, "/problems/check-running", "Conflict")
@@ -551,6 +569,9 @@ impl IntoResponse for ApiError {
         if let (ApiError::BackupRunning(r), Value::Object(o)) = (&self, &mut body) {
             o.insert("running".into(), json!(r));
         }
+        if let (ApiError::PurgeRunning(r), Value::Object(o)) = (&self, &mut body) {
+            o.insert("running".into(), r.clone());
+        }
         if let (ApiError::Certainty(c), Value::Object(o)) = (&self, &mut body) {
             o.insert("code".into(), json!(c.code()));
         }
@@ -569,6 +590,15 @@ impl IntoResponse for ApiError {
         }
         if let (ApiError::SolutionAccess { guid, state }, Value::Object(o)) = (&self, &mut body) {
             o.insert("state".into(), json!(state));
+            o.insert("agent_solution_id".into(), json!(guid));
+        }
+        if let (
+            ApiError::TokenScope {
+                guid: Some(guid), ..
+            },
+            Value::Object(o),
+        ) = (&self, &mut body)
+        {
             o.insert("agent_solution_id".into(), json!(guid));
         }
         let mut resp = (status, Json(body)).into_response();

@@ -180,6 +180,21 @@ fn digest_net(
         }
         Output::context(&inp.event, &summary(st))
     };
+    // `/recall` не удался — строка агенту перед сводкой (аудит 3, A19): иначе тишина хука не
+    // отличается от «памяти нечего сказать», а дайджеста и Rules у сессии нет
+    let failed = |st: &Settings, e: &crate::client::CliError| -> Output {
+        if !st.on(Kind::SessionStart) {
+            return Output::Empty;
+        }
+        let note = unavailable_note(e);
+        let tail = summary(st);
+        let text = if tail.trim().is_empty() {
+            note
+        } else {
+            format!("{note}\n\n{}", tail.trim())
+        };
+        Output::context(&inp.event, &text)
+    };
     // снимок сессии (M6 §8а): до `/recall`; без сервера — только в очередь
     let job = snapshot_queue::job_for_session_start(env, inp, s);
     let compact = source == Some("compact") && s.session_snapshot();
@@ -346,7 +361,8 @@ fn digest_net(
                 cache::mark_holdout(env, id, true);
             }
             env.log(&format!("recall(session_start): {e}"));
-            return local(s);
+            // контрольная группа — тишина и без строки о сбое
+            return if held { local(s) } else { failed(s, &e) };
         }
         Err(_) => {
             env.log("recall(session_start): паника");
@@ -396,6 +412,42 @@ fn digest_net(
 
 /// Срок `POST /sessions {id, holdout: true}` внутри бюджета `session-start`, мс.
 pub const HOLDOUT_MS: u64 = 100;
+
+/// Строка агенту о несостоявшемся дайджесте (аудит 3, A19): причина — классом (срок, сеть, код
+/// ответа), без текста ответа сервера (§10.7); что сделать — запросить память позже, а при
+/// отклонённом токене (401: отозван, неверный, пользователь отключён) — заменить токен: повтор
+/// с тем же токеном не поможет (решение владельца 2026-11-30). Токен без этого проекта в
+/// области (403 `/problems/token-scope`, M8.2 §1.4) — своя строка: нужен токен с проектом.
+fn unavailable_note(e: &crate::client::CliError) -> String {
+    // токен не даёт доступа к проекту (M8.2 §1.4, 403 `/problems/token-scope`): повтор не
+    // поможет — нужен токен с этим проектом
+    if e.is_token_scope() {
+        return "ZeroAIMemory: токен не даёт доступа к этому проекту — дайджест и Rules не \
+                получены; нужен токен с этим проектом (`zam init --token <токен>`). Выпуск — \
+                WebUI, «Аккаунт» → «Мои токены»."
+            .to_string();
+    }
+    if e.http_status() == Some(401) {
+        return "ZeroAIMemory: сервер памяти отклонил токен (отозван или неверный) — дайджест и \
+                Rules этой сессии не получены, запросы к памяти не пройдут; нужен действующий \
+                токен: `zam init --token <токен>` (выпуск — WebUI, «Аккаунт» → «Мои токены»)."
+            .to_string();
+    }
+    let why = if e.is_unsent() || e.is_timeout() {
+        "не ответил за срок хука".to_string()
+    } else if e.is_network() {
+        "недоступен".to_string()
+    } else {
+        match e.http_status() {
+            Some(code) => format!("ответил ошибкой HTTP {code}"),
+            None => "ответил неразборчиво".to_string(),
+        }
+    };
+    format!(
+        "ZeroAIMemory: сервер памяти {why} — дайджест и Rules этой сессии не получены; \
+         запросите память позже (`memory_recall`, без MCP — `zam search`)."
+    )
+}
 
 /// Срок метки контрольной группы, мс: [`HOLDOUT_MS`]; отладочная сборка или фича `test-hooks` —
 /// `ZAM_TEST_HOOK_HOLDOUT_MS` (тесты содержимого под нагрузкой, как `ZAM_TEST_HOOK_IMPACT_MS`).

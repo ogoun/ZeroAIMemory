@@ -17,7 +17,7 @@ use zam_store::{CACHE_LOOKUP_MAX, CacheHit, CacheQuery, Space, TargetFilter, cac
 use super::targets::{ScopeReq, request_solution};
 use super::{md_inline, scope_key};
 use crate::api::cache::{cache_ref, cache_space};
-use crate::api::scope::{Mode, Role};
+use crate::api::scope::Mode;
 use crate::app::AppState;
 use crate::auth::Principal;
 use crate::check::Accounting;
@@ -95,7 +95,15 @@ pub(super) async fn lookup(
         cross_session: st.cfg.cache.cross_session,
         semantic_threshold: st.cfg.cache.semantic_threshold,
         limit: CACHE_LOOKUP_MAX,
-        visible_spaces: matches!(sc.role, Role::Member(_)).then(|| vec![sc.space.id]),
+        // участнику — только решение, ограниченному токену — его область (M8.2 §1.2)
+        visible_spaces: match crate::api::cache::cache_visible(p, &sc.db, sc.role, &sc.space).await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!(error = %e, "поиск: пространства кэша выжимок не прочитаны");
+                return Vec::new();
+            }
+        },
     };
     let hits = match cache_lookup_with(&sc.db, &q, acc.records()).await {
         Ok(h) => h,

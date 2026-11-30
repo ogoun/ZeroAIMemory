@@ -403,7 +403,14 @@ pub async fn status(
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
-        failed.extend(f.into_iter().map(|f| (*u, f)));
+        // ограниченный токен (M8.2 §1.2) — сбои заданий пространств его области (путь узла —
+        // содержимое проекта)
+        let filter = crate::api::scope::ScopeFilter::of(&p, &db).await?;
+        failed.extend(
+            f.into_iter()
+                .filter(|f| filter.allows_opt(f.space_id))
+                .map(|f| (*u, f)),
+        );
     }
     failed.sort_by_key(|(_, f)| std::cmp::Reverse(f.updated_at));
     failed.truncate(FAILED_ITEMS);

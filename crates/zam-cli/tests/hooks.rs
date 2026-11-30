@@ -510,6 +510,20 @@ fn empty(o: &Output) {
     assert_eq!(ok(o).trim(), "", "ожидалась тишина");
 }
 
+/// Начало строки агенту, когда `/recall` старта не удался (аудит 3, A19).
+const UNAVAILABLE: &str = "ZeroAIMemory: сервер памяти ";
+
+/// `session-start` без дайджеста: одна строка о сбое `/recall` (без сводки журнала).
+fn unavailable_only(o: &Output) {
+    let c = context(o, "SessionStart");
+    assert!(
+        c.starts_with(UNAVAILABLE)
+            && c.contains("Rules этой сессии не получены")
+            && !c.contains('\n'),
+        "{c}"
+    );
+}
+
 fn p95(mut v: Vec<Duration>) -> Duration {
     v.sort();
     v[(v.len() * 95).div_ceil(100) - 1]
@@ -1476,7 +1490,65 @@ fn cli_session_only_when_launched_by_agent() {
     assert_eq!(writes("hs-1"), w3);
 }
 
-/// Сервер выключен: пустой вывод, код 0, строка в `hooks.log`, время в пределе.
+/// Токен отклонён (401: отозван, неверный, пользователь отключён): `session-start` говорит агенту
+/// заменить токен, а не повторить позже; текст ответа сервера агенту не уходит (решение владельца
+/// 2026-11-30).
+#[test]
+fn session_start_rejected_token_note() {
+    let _g = serial();
+    let (url, _seen) = common::stub(
+        401,
+        r#"{"title":"Unauthorized","status":401,"detail":"token revoked"}"#,
+        Duration::ZERO,
+    );
+    let p = Proj::new("token-401", &url, "zam_x");
+    let ev = p.ev("SessionStart", "t401", json!({"source": "startup"}));
+    let (o, _) = p.hook_at(&url, "session-start", "claude", ev.to_string().as_bytes());
+    unavailable_only(&o);
+    let c = context(&o, "SessionStart");
+    assert!(
+        c.contains("отклонил токен") && c.contains("zam init --token"),
+        "{c}"
+    );
+    assert!(!c.contains("token revoked"), "{c}");
+}
+
+/// Токен без этого проекта в области (403 `/problems/token-scope`, M8.2 §1.4): `session-start`
+/// говорит агенту, что нужен токен с этим проектом, — своя строка, не «повторите позже»; текст
+/// ответа сервера агенту не уходит.
+#[test]
+fn session_start_token_scope_note() {
+    let _g = serial();
+    let (url, _seen) = common::stub(
+        403,
+        r#"{"type":"/problems/token-scope","title":"Forbidden","status":403,"detail":"scope-detail-marker"}"#,
+        Duration::ZERO,
+    );
+    let p = Proj::new("token-scope-403", &url, "zam_x");
+    let ev = p.ev("SessionStart", "t403", json!({"source": "startup"}));
+    let (o, _) = p.hook_at(&url, "session-start", "claude", ev.to_string().as_bytes());
+    let c = context(&o, "SessionStart");
+    assert!(
+        c.starts_with("ZeroAIMemory: токен не даёт доступа к этому проекту — дайджест и Rules не получены; нужен токен с этим проектом (`zam init --token <токен>`)")
+            && !c.contains('\n'),
+        "{c}"
+    );
+    assert!(!c.contains("scope-detail-marker"), "{c}");
+    // прочий 403 — обычная строка «ответил ошибкой»
+    let (url, _seen) = common::stub(
+        403,
+        r#"{"type":"about:blank","title":"Forbidden","status":403,"detail":"x"}"#,
+        Duration::ZERO,
+    );
+    let p = Proj::new("token-403-other", &url, "zam_x");
+    let ev = p.ev("SessionStart", "t403b", json!({"source": "startup"}));
+    let (o, _) = p.hook_at(&url, "session-start", "claude", ev.to_string().as_bytes());
+    unavailable_only(&o);
+    assert!(context(&o, "SessionStart").contains("HTTP 403"));
+}
+
+/// Сервер выключен: код 0, строка в `hooks.log`, время в пределе; вывод пуст, кроме
+/// `session-start` — у него строка о несостоявшемся дайджесте (аудит 3, A19).
 #[test]
 fn fail_open_server_down_empty_exit_0() {
     let _g = serial();
@@ -1509,7 +1581,14 @@ fn fail_open_server_down_empty_exit_0() {
     ];
     for (k, v) in &cases {
         let (o, d) = p.hook_best(DEAD, k, "claude", v.to_string().as_bytes());
-        empty(&o);
+        if *k == "session-start" {
+            // дайджеста нет — агенту одна строка, иначе сбой не отличить от тишины (аудит 3, A19);
+            // причина — «недоступен» или «не ответил за срок»: на Windows отказ закрытого порта
+            // приходит позже срока
+            unavailable_only(&o);
+        } else {
+            empty(&o);
+        }
         assert!(d <= max_inner(k), "{k}: {d:?}");
     }
     let log = p.log();
@@ -2780,7 +2859,8 @@ fn session_start_slow_server_one_deadline_for_all_requests() {
             json!({"source": "startup"}),
         );
         let (o, t) = p.hook_times(&slow, "session-start", "claude", ss.to_string().as_bytes());
-        empty(&o);
+        // `/recall` не уложился в срок — строка о сбое (аудит 3, A19)
+        unavailable_only(&o);
         times.push(t);
     }
     eprintln!("ZAM_TIMING session-start, медленный сервер: {times:?}");
@@ -2974,7 +3054,7 @@ fn session_start_compact_appends_summary() {
         "SessionStart",
     );
     assert!(!c.contains("До сжатия"), "{c}");
-    // сервер недоступен — только сводка
+    // сервер недоступен — строка о сбое и сводка (аудит 3, A19)
     let (o, _) = p.hook_at(
         DEAD,
         "session-start",
@@ -2982,8 +3062,11 @@ fn session_start_compact_appends_summary() {
         ss("cs", "compact").to_string().as_bytes(),
     );
     let c = context(&o, "SessionStart");
+    let at = c
+        .find("\n\nZeroAIMemory: До сжатия в этой сессии")
+        .unwrap_or_else(|| panic!("нет сводки: {c}"));
     assert!(
-        c.starts_with("ZeroAIMemory: До сжатия в этой сессии"),
+        c[..at].starts_with(UNAVAILABLE) && !c[..at].contains('\n'),
         "{c}"
     );
     // журнала нет — только сервер
@@ -4448,7 +4531,8 @@ fn unsent_changed_queue_returns_untouched() {
         ev.to_string().as_bytes(),
         &[("ZAM_TEST_HOOK_BUDGET_MS", "1500")],
     );
-    empty(&o);
+    // `/recall` снят сроком — строка о сбое (аудит 3, A19)
+    unavailable_only(&o);
     let log = p.log();
     assert!(
         log.contains("files/changed:") && !log.contains("очередь не отправлена"),

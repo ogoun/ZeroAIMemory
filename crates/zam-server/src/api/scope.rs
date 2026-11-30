@@ -26,6 +26,16 @@
 //! - участник: доступ только при одобренном запросе (`pending`/`rejected`/`revoked` → 403
 //!   `/problems/solution-access`), запись — при режиме участника `rw` и токене `rw`;
 //! - администратор может всё;
+//! - **область токена** (M8.2 §1.2): токен с ограниченной областью ([`zam_store::TokenScope`]:
+//!   список решений и признак Knowledge; `tokens.scope = NULL` — «всё», как раньше) к
+//!   пространству решения вне списка — 403 `/problems/token-scope` с именем проекта и советом
+//!   ([`token_scope_solution_denied`]), к Knowledge без признака — 403
+//!   [`TOKEN_SCOPE_KNOWLEDGE`]; не 404: проекты свои, скрывать их от владельца токена незачем.
+//!   Rules — любому токену (запись — как раньше, по `rules.agent_write`), Human — 404, как
+//!   раньше. Отказ — в [`check_access`], поэтому его дают все маршруты по адресу (пространство,
+//!   узел, запись, ребро, выжимка, Vault), а сводные списки, отбирающие пространства
+//!   [`token_can_read`] (поиск, `/recall`, граф, `GET /spaces`, …), молча их исключают; списки,
+//!   читающие базу целиком, отбирают строки [`ScopeFilter`]. Веб-сессии не ограничиваются;
 //! - отчёт (M5.5 §4, §7): токену не существует — 404 на любом маршруте записи по id раньше
 //!   прав и режима ([`hidden_entry`] в [`entry_scope`]); сессии WebUI изменяющий маршрут — 409
 //!   `/problems/report-immutable` ([`deny_report_mutation`]); удаление и восстановление — только
@@ -34,12 +44,14 @@
 //!
 //! Настройка `rules.agent_write` и роль в решении читаются из `system.db` на каждом запросе
 //! (решения о доступе не кэшируются): отзыв действует со следующего запроса.
+use std::collections::HashSet;
+
 use axum::http::HeaderMap;
 use zam_core::{Id, SolutionGuid};
 use zam_store::{
     Access, Db, EdgeView, Entry, EntryKind, Node, SolutionInfo, SolutionRole, Space, SpaceKind,
-    StoreError, User, get_edge, get_entry, get_node, get_solution, get_space, list_spaces,
-    space_of_kind,
+    StoreError, TokenScope, User, get_edge, get_entry, get_node, get_solution, get_space,
+    list_spaces, space_of_kind,
 };
 
 use crate::app::AppState;
@@ -132,6 +144,132 @@ pub const RULES_WRITE_DENIED: &str = "запись в Rules агенту зак�
      false): предложите правило: memory_write {path: \"rules:/<путь>\", content, candidate: \
      {reason}} (REST — POST /proposals, CLI — zam rules candidate); решает человек";
 
+/// `detail` 403 `/problems/token-scope` у Knowledge вне области токена (M8.2 §1.2).
+pub const TOKEN_SCOPE_KNOWLEDGE: &str = "токен без глобальной области: нужен токен с глобальной \
+     областью Knowledge (WebUI, «Аккаунт» → «Мои токены»)";
+
+/// `detail` 403 `/problems/token-scope` у `POST /solutions` ограниченным токеном (M8.2 §1.2):
+/// регистрация нового решения или запрос доступа к чужому.
+pub const TOKEN_SCOPE_NEW_SOLUTION: &str =
+    "ограниченный токен не подключает новые проекты: нужен токен на все проекты";
+
+/// Ограниченная область токена запроса (M8.2 §1.1); токен «всё» и сессии WebUI — `None`.
+pub fn token_scope(p: &Principal) -> Option<&TokenScope> {
+    match p {
+        Principal::Token(t) => t.scope.as_deref(),
+        Principal::Admin { .. } | Principal::User { .. } => None,
+    }
+}
+
+/// 403 `/problems/token-scope` проекта вне области токена: имя проекта (`name`, если известно)
+/// или GUID и совет, где выпустить нужный токен (M8.2 §1.2).
+pub fn token_scope_solution_denied(name: Option<&str>, guid: &str) -> ApiError {
+    let who = match name.map(str::trim).filter(|n| !n.is_empty()) {
+        Some(n) => format!("«{n}»"),
+        None => guid.to_string(),
+    };
+    ApiError::TokenScope {
+        detail: format!(
+            "токен не даёт доступа к проекту {who}: нужен токен с этим проектом (WebUI, \
+             «Аккаунт» → «Мои токены»)"
+        ),
+        guid: guid.parse().ok(),
+    }
+}
+
+/// Отказ области `sc` в пространстве `space`: решение вне списка, Knowledge без признака. Rules и
+/// Human область не решает (Rules — любому токену, Human — 404 раньше).
+fn scope_denial(sc: &TokenScope, space: &Space) -> Option<ApiError> {
+    match space.kind {
+        SpaceKind::Solution => {
+            let guid = space.solution_guid.as_deref().unwrap_or_default();
+            (!sc.allows_solution(guid))
+                .then(|| token_scope_solution_denied(Some(&space.name), guid))
+        }
+        SpaceKind::Knowledge => (!sc.knowledge).then(|| ApiError::TokenScope {
+            detail: TOKEN_SCOPE_KNOWLEDGE.into(),
+            guid: None,
+        }),
+        SpaceKind::Rules | SpaceKind::Human => None,
+    }
+}
+
+/// Решение `guid` — в области токена запроса (токен «всё» и сессии WebUI — всегда).
+pub fn scope_allows_solution(p: &Principal, guid: &str) -> bool {
+    token_scope(p).is_none_or(|s| s.allows_solution(guid))
+}
+
+/// Глобальная область Knowledge — в области токена запроса (токен «всё» и сессии — всегда).
+pub fn scope_allows_knowledge(p: &Principal) -> bool {
+    token_scope(p).is_none_or(|s| s.knowledge)
+}
+
+/// 403 `/problems/token-scope`, если решение `guid` вне области токена запроса (маршруты, где
+/// решение названо явно до пространства: `/recall`, сессии); имя проекта — из реестра.
+pub async fn require_solution_in_scope(
+    st: &AppState,
+    p: &Principal,
+    guid: &str,
+) -> Result<(), ApiError> {
+    if scope_allows_solution(p, guid) {
+        return Ok(());
+    }
+    let name = match guid.parse::<SolutionGuid>() {
+        Ok(g) => st.system.get_solution(&g).await?.map(|i| i.name),
+        Err(_) => None,
+    };
+    Err(token_scope_solution_denied(name.as_deref(), guid))
+}
+
+/// Пространства одной базы, видимые ограниченному токену (M8.2 §1.2), — фильтр сводных
+/// списков, которые читают базу целиком, а не по пространствам (корзина, кэш, пробы и прогоны
+/// проверки, работы, предложения, вложения, сбои индекса). `None` внутри — фильтра нет: сессии
+/// WebUI и токен «всё» видят то же, что до M8.2.
+pub struct ScopeFilter(Option<HashSet<Id>>);
+
+impl ScopeFilter {
+    /// Фильтр принципала `p` для базы `db`: у ограниченного токена — пространства, которые он
+    /// читает ([`token_can_read`]: без Human, решения и Knowledge — по области).
+    pub async fn of(p: &Principal, db: &Db) -> Result<ScopeFilter, ApiError> {
+        if token_scope(p).is_none() {
+            return Ok(ScopeFilter(None));
+        }
+        Ok(ScopeFilter(Some(
+            list_spaces(db)
+                .await?
+                .into_iter()
+                .filter(|s| token_can_read(p, s))
+                .map(|s| s.id)
+                .collect(),
+        )))
+    }
+
+    /// Ограниченный токен (фильтр действует).
+    pub fn is_limited(&self) -> bool {
+        self.0.is_some()
+    }
+
+    /// Пространство `space` видно.
+    pub fn allows(&self, space: Id) -> bool {
+        self.0.as_ref().is_none_or(|s| s.contains(&space))
+    }
+
+    /// Пространство `space` (необязательное: `None` — объект без пространства) видно; объект
+    /// без пространства фильтр не скрывает.
+    pub fn allows_opt(&self, space: Option<Id>) -> bool {
+        space.is_none_or(|s| self.allows(s))
+    }
+
+    /// Видимые пространства по возрастанию id; без фильтра — `None`.
+    pub fn ids(&self) -> Option<Vec<Id>> {
+        self.0.as_ref().map(|s| {
+            let mut v: Vec<Id> = s.iter().copied().collect();
+            v.sort_unstable();
+            v
+        })
+    }
+}
+
 /// Чистая политика доступа к пространству (см. модуль); роль участника — в
 /// [`effective_write`].
 pub fn check_access(
@@ -145,6 +283,10 @@ pub fn check_access(
     };
     if space.kind == SpaceKind::Human {
         return Err(ApiError::NotFound);
+    }
+    // область токена (M8.2 §1.2) — раньше режима: ответ называет, какой токен нужен
+    if let Some(e) = t.scope.as_deref().and_then(|sc| scope_denial(sc, space)) {
+        return Err(e);
     }
     if mode == Mode::Write {
         if t.access == Access::Ro {
@@ -425,7 +567,9 @@ pub async fn space_scope(
 
 /// Чужие решения, в базах владельцев которых ищется узел или вложение: токену — решения с
 /// его запросом доступа в любом состоянии (отказ — ошибкой роли), администратору — все
-/// решения других владельцев.
+/// решения других владельцев. Область токена (M8.2) здесь не отбирается: найденный по id объект
+/// решения вне области получает 403 `token-scope` в [`authorize_role`]; списки, которые идут по
+/// этим решениям, отбирают их сами ([`scope_allows_solution`]).
 pub async fn foreign_solutions(
     st: &AppState,
     p: &Principal,
@@ -707,6 +851,10 @@ pub async fn readable_areas(
         let SolutionRole::Member(a) = role else {
             continue;
         };
+        // чужое решение вне области токена (M8.2 §1.2) — молча не читается
+        if !scope_allows_solution(p, info.guid.as_str()) {
+            continue;
+        }
         match solution_space(st, &info).await {
             Ok((db, space)) => out.push(Readable {
                 owner: info.owner_id,
@@ -906,7 +1054,99 @@ mod tests {
             token_id: Id::new(),
             user_id: Id::new(),
             access,
+            scope: None,
         })
+    }
+
+    /// Токен `rw` с ограниченной областью (M8.2).
+    fn scoped(solutions: Vec<SolutionGuid>, knowledge: bool) -> Principal {
+        Principal::Token(AuthToken {
+            token_id: Id::new(),
+            user_id: Id::new(),
+            access: Access::Rw,
+            scope: Some(std::sync::Arc::new(TokenScope {
+                solutions,
+                knowledge,
+            })),
+        })
+    }
+
+    fn solution(guid: &SolutionGuid, name: &str) -> Space {
+        Space {
+            id: Id::new(),
+            kind: SpaceKind::Solution,
+            solution_guid: Some(guid.as_str().to_string()),
+            name: name.into(),
+        }
+    }
+
+    /// Область токена (M8.2 §1.2): решение вне списка и Knowledge без признака — 403
+    /// `token-scope` с именем проекта; Rules — любому токену; Human — 404, как раньше; запись
+    /// `ro` и Rules без `rules.agent_write` в своём решении — прежние ответы.
+    #[test]
+    fn token_scope_policy() {
+        let (a, b) = (SolutionGuid::new_v7(), SolutionGuid::new_v7());
+        let (sa, sb) = (solution(&a, "Альфа"), solution(&b, "Бета"));
+        let (k, r, h) = (
+            space(SpaceKind::Knowledge),
+            space(SpaceKind::Rules),
+            space(SpaceKind::Human),
+        );
+        let only_a = scoped(vec![a.clone()], false);
+        let scope_err = |res: Result<(), ApiError>| match res {
+            Err(ApiError::TokenScope { detail, guid }) => Some((detail, guid)),
+            _ => None,
+        };
+        for m in [Mode::Read, Mode::Write] {
+            assert!(check_access(&only_a, &sa, m, false).is_ok(), "{m:?}");
+            let (detail, guid) = scope_err(check_access(&only_a, &sb, m, true)).unwrap();
+            assert_eq!(guid.as_ref(), Some(&b));
+            assert!(
+                detail.starts_with("токен не даёт доступа к проекту «Бета»: нужен токен с этим")
+                    && detail.contains("«Аккаунт» → «Мои токены»"),
+                "{detail}"
+            );
+            let (detail, guid) = scope_err(check_access(&only_a, &k, m, true)).unwrap();
+            assert_eq!(detail, TOKEN_SCOPE_KNOWLEDGE);
+            assert!(guid.is_none());
+            assert!(matches!(
+                check_access(&only_a, &h, m, true),
+                Err(ApiError::NotFound)
+            ));
+        }
+        // Rules — любому токену; запись — по `rules.agent_write`, как раньше
+        assert!(check_access(&only_a, &r, Mode::Read, false).is_ok());
+        assert!(matches!(
+            check_access(&only_a, &r, Mode::Write, false),
+            Err(ApiError::Denied(_))
+        ));
+        assert!(check_access(&only_a, &r, Mode::Write, true).is_ok());
+        // Knowledge по признаку
+        let with_k = scoped(vec![], true);
+        assert!(check_access(&with_k, &k, Mode::Write, false).is_ok());
+        assert!(scope_err(check_access(&with_k, &sa, Mode::Read, false)).is_some());
+        // фильтры списков
+        assert!(token_can_read(&only_a, &sa) && !token_can_read(&only_a, &sb));
+        assert!(!token_can_read(&only_a, &k) && token_can_read(&only_a, &r));
+        assert!(scope_allows_solution(&only_a, a.as_str()));
+        assert!(!scope_allows_solution(&only_a, b.as_str()));
+        assert!(!scope_allows_knowledge(&only_a) && scope_allows_knowledge(&with_k));
+        // токен «всё» и сессии — без ограничений
+        let all = token(Access::Rw);
+        let user = Principal::User {
+            session_id: "s".into(),
+            user_id: Id::new(),
+        };
+        for p in [&all, &user] {
+            assert!(token_can_read(p, &sb) && token_can_read(p, &k));
+            assert!(scope_allows_solution(p, b.as_str()) && scope_allows_knowledge(p));
+        }
+        // имя неизвестно — GUID
+        let ApiError::TokenScope { detail, .. } = token_scope_solution_denied(None, b.as_str())
+        else {
+            panic!("ожидалась TokenScope");
+        };
+        assert!(detail.contains(b.as_str()), "{detail}");
     }
 
     #[test]

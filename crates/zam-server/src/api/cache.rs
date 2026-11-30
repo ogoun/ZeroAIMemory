@@ -176,7 +176,8 @@ fn not_found(raw: &str) -> ApiError {
 /// Цель по сырой ссылке в базе `db` (в том числе Human, удалённая): узел, запись, отчёт или
 /// Vault.
 enum Raw {
-    Target(TargetRef, SpaceKind),
+    /// Цель и её пространство.
+    Target(TargetRef, Space),
     /// Запись вида `report` (M5.5 §7): источником выжимки не бывает — выжимки читает агент.
     Report,
     Vault,
@@ -184,11 +185,8 @@ enum Raw {
 }
 
 async fn raw_lookup(db: &Db, prefix: Option<&str>, id: Id) -> Result<Raw, ApiError> {
-    let space_kind = async |space: Id| -> Result<SpaceKind, ApiError> {
-        get_space(db, space)
-            .await?
-            .map(|s| s.kind)
-            .ok_or(ApiError::NotFound)
+    let space_kind = async |space: Id| -> Result<Space, ApiError> {
+        get_space(db, space).await?.ok_or(ApiError::NotFound)
     };
     if matches!(prefix, None | Some("n")) {
         match get_node(db, id).await {
@@ -297,8 +295,14 @@ async fn resolve_source(
             // токену отчёт не существует: дальше — как отсутствующий (`not_found`)
             Raw::Report if !p.is_human() => {}
             Raw::Report => return Err(forbidden_source(raw)),
-            Raw::Target(_, SpaceKind::Human) => return Err(forbidden_source(raw)),
-            Raw::Target(t, _) if *owner == sc.owner && !member => return Ok(t),
+            Raw::Target(_, sp) if sp.kind == SpaceKind::Human => {
+                return Err(forbidden_source(raw));
+            }
+            Raw::Target(t, sp) if *owner == sc.owner && !member => {
+                // источник вне области токена (M8.2 §1.2) — 403 `token-scope`, как его чтение
+                super::scope::check_access(p, &sp, Mode::Read, false)?;
+                return Ok(t);
+            }
             Raw::Target(..) => return Err(cross_db(raw)),
             Raw::Missing => {}
         }
@@ -389,6 +393,21 @@ pub(crate) async fn cache_space(
 /// Пространства, видимые запросу в базе кэша: участнику — только решение.
 fn visible_spaces(sc_role: Role, space: &Space) -> Option<Vec<Id>> {
     matches!(sc_role, Role::Member(_)).then(|| vec![space.id])
+}
+
+/// Пространства, видимые запросу `p` в базе кэша `db` с источниками выжимок: участнику — только
+/// решение; ограниченному токену (M8.2 §1.2) — пространства его области в этой базе (выжимка с
+/// источником вне области не выдаётся); иначе — без ограничения.
+pub(crate) async fn cache_visible(
+    p: &Principal,
+    db: &Db,
+    sc_role: Role,
+    space: &Space,
+) -> Result<Option<Vec<Id>>, ApiError> {
+    if let Some(v) = visible_spaces(sc_role, space) {
+        return Ok(Some(v));
+    }
+    Ok(super::scope::ScopeFilter::of(p, db).await?.ids())
 }
 
 /// JSON выжимки: поля записи, итог проверки источников, автор и пространство. Агенту `p` по
@@ -711,12 +730,18 @@ pub async fn list(
         Some(g) => {
             let sc = space_scope(&st, &p, &headers, g.as_str(), Mode::Read).await?;
             f.space_ids = Some(vec![sc.space.id]);
-            f.visible_spaces = visible_spaces(sc.role, &sc.space);
+            f.visible_spaces = cache_visible(&p, &sc.db, sc.role, &sc.space).await?;
             (sc.db, vec![sc.space])
         }
         None => {
             let (_, db) = user_db(&st, &p, &headers).await?;
             let spaces = zam_store::list_spaces(&db).await?;
+            // ограниченный токен (M8.2 §1.2): выжимки и их источники — только в его области
+            let ids = super::scope::ScopeFilter::of(&p, &db).await?.ids();
+            if ids.is_some() {
+                f.space_ids.clone_from(&ids);
+                f.visible_spaces = ids;
+            }
             (db, spaces)
         }
     };
@@ -742,6 +767,12 @@ async fn locate(
     let (user, db) = user_db(st, p, headers).await?;
     if let Some(h) = cache_get(&db, id).await? {
         let sc = space_scope(st, p, headers, &h.entry.space_id.to_string(), mode).await?;
+        // источник вне области ограниченного токена (M8.2 §1.2) — выжимки ему нет
+        if let Some(v) = cache_visible(p, &sc.db, sc.role, &sc.space).await?
+            && !h.source_spaces.iter().all(|s| v.contains(s))
+        {
+            return Err(ApiError::NotFound);
+        }
         return Ok((sc, h));
     }
     for (info, _) in foreign_solutions(st, p, &user).await? {

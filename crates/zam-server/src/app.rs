@@ -68,6 +68,8 @@ pub struct AppState {
     /// (`POST /admin/backups`) и автокопии воркера обслуживания (клон — в `Maintenance::start`),
     /// идущая копия, последний итог и кэш сводок описей.
     pub backups: Arc<crate::backup::runner::BackupRunner>,
+    /// Очистка истории из WebUI (M8.2 §2.4): замок одной очистки, идущая и последний итог.
+    pub purge: Arc<crate::purge::PurgeRunner>,
     /// Кэш словаря доменных терминов по базам (M4.5, [`crate::glossary`]).
     pub glossary: Arc<crate::glossary::GlossaryCache>,
     /// Кэш настроек пользователей (M6.6 §5.3, [`api::user_settings::UserFlagsCache`]): `/recall`
@@ -464,6 +466,7 @@ pub(crate) async fn finish(p: Prepared) -> anyhow::Result<(Router, AppState, Boo
         )),
         works_cfg,
         backups,
+        purge: Arc::default(),
         glossary: Arc::default(),
         user_flags: Arc::default(),
         code: Arc::default(),

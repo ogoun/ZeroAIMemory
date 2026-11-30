@@ -58,6 +58,7 @@ use zam_store::probes::{
     InsertOutcome, NewProbe, PROBES_MAX, Probe, ProbeAuthor, ProbeFilter, ProbeKind, Split,
 };
 
+use super::scope::ScopeFilter;
 use super::{json_body, parse_id, query};
 use crate::app::AppState;
 use crate::auth::{Client, Principal};
@@ -216,6 +217,12 @@ pub async fn status(
         let s = f["target"].as_str().and_then(|t| spaces.get(t).copied());
         f["target_space"] = json!(s);
     }
+    // ограниченный токен (M8.2 §1.2) — провалы с целью в его области
+    let filter = ScopeFilter::of(&p, &db).await?;
+    failing.retain(|f| {
+        let s = f["target"].as_str().and_then(|t| spaces.get(t).copied());
+        filter.allows_opt(s)
+    });
     Ok(Json(json!({
         "last": last_json,
         "running": running.map(|r| json!({"run": r.to_string()})),
@@ -344,8 +351,11 @@ pub async fn run(
         .into_iter()
         .map(|p| (p.id, p))
         .collect();
+    // ограниченный токен (M8.2 §1.2) — итоги проб пространств его области
+    let filter = ScopeFilter::of(&p, &db).await?;
     let results: Vec<Value> = rows
         .into_iter()
+        .filter(|x| filter.allows_opt(x.space))
         .map(|x| {
             let pr = probes.get(&x.probe_id);
             json!({
@@ -365,6 +375,19 @@ pub async fn run(
         })
         .collect();
     let mut o = run_json(&p, &r, true);
+    if filter.is_limited()
+        && let Some(f) = o["metrics"]["failing"].as_array_mut()
+    {
+        let targets: Vec<String> = f
+            .iter()
+            .filter_map(|x| x["target"].as_str().map(str::to_string))
+            .collect();
+        let spaces = zam_store::works::ref_spaces(&db, &targets).await?;
+        f.retain(|x| {
+            let s = x["target"].as_str().and_then(|t| spaces.get(t).copied());
+            filter.allows_opt(s)
+        });
+    }
     o["results"] = json!(results);
     Ok(Json(o))
 }
@@ -500,7 +523,7 @@ pub async fn probes(
     }
     let user = user_of(&st, &p, &headers).await?;
     let db = db_of(&st, user).await?;
-    let items = zam_store::probes::list_probes(
+    let mut items = zam_store::probes::list_probes(
         &db,
         &ProbeFilter {
             kind,
@@ -510,6 +533,10 @@ pub async fn probes(
         },
     )
     .await?;
+    // ограниченный токен (M8.2 §1.2) — пробы пространств его области (посторонние вопросы без
+    // пространства — общие)
+    let filter = ScopeFilter::of(&p, &db).await?;
+    items.retain(|pr| filter.allows_opt(pr.space));
     Ok(Json(json!({
         "items": items.iter().map(|pr| probe_json(&p, pr)).collect::<Vec<_>>(),
     })))
@@ -616,15 +643,21 @@ pub async fn create_probe(
         targets.push(t);
     }
     let space = space.ok_or_else(|| ApiError::Internal("проба без пространства".into()))?;
-    let kind = zam_store::list_spaces(&db)
+    let found = zam_store::list_spaces(&db)
         .await?
         .into_iter()
-        .find(|x| x.id == space)
-        .map(|x| x.kind);
-    if !kind.is_some_and(|k| PROBE_SPACES.contains(&k)) {
+        .find(|x| x.id == space);
+    if !found
+        .as_ref()
+        .is_some_and(|x| PROBE_SPACES.contains(&x.kind))
+    {
         return Err(ApiError::Unprocessable(
             "цели в Human: агент Human не видит — проба ничего не мерила бы".into(),
         ));
+    }
+    // пространство пробы вне области токена (M8.2 §1.2) — 403 `token-scope`
+    if let Some(x) = &found {
+        crate::api::scope::check_access(&p, x, crate::api::scope::Mode::Read, false)?;
     }
     let probe = NewProbe {
         space: Some(space),

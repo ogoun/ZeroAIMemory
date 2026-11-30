@@ -5,10 +5,13 @@
   // «Подключение агента» (§15.5) с окном токена. «Отозвать» свой токен необратим (агенты и CLI с
   // ним сразу теряют доступ) — окно-подтверждение `danger`, фокус на «Отмена» (M7.3, §6.14 Д).
   // M7.6 §9.1 (решения координатора 141, 143): поле «Название токена» с пояснением, пустое — ошибка
-  // под полем и фокус на нём; отозванные токены свёрнуты под «Отозванные (N)».
+  // под полем и фокус на нём; отозванные токены свёрнуты под «Отозванные (N)». M8.2 §1.5: блок
+  // «Доступ» — все проекты и глобальная область или выбранные; в списке — колонка «Доступ».
   import { onMount } from 'svelte';
   import Prompt, { type Ask } from '../components/Prompt.svelte';
   import TokenNameField from '../components/TokenNameField.svelte';
+  import LazyFail from '../components/LazyFail.svelte';
+  import type ScopeField from '../components/TokenScopeField.svelte';
   import TokenTable from '../components/TokenTable.svelte';
   import {
     ApiError,
@@ -20,6 +23,7 @@
     type Access,
     type Me,
     type TokenInfo,
+    type TokenScopeReq,
   } from '../lib/api';
   import { openAgentSetup } from '../lib/agentSetup';
   import { fmtTime } from '../lib/journals';
@@ -48,6 +52,9 @@
   /** Ошибка поля «Название токена» (пустое). */
   let nameError = $state('');
   let nameInput = $state<HTMLInputElement>();
+  /** Блок «Доступ» (M8.2 §1.5): область выпускаемого токена, `null` — «всё». */
+  let tokenScope = $state<TokenScopeReq | null>(null);
+  let scopeField = $state<ScopeField>();
 
   /** Ошибка до отправки: короткий пароль, повтор не совпал, тот же пароль. */
   let pwProblem = $derived(
@@ -97,9 +104,11 @@
       nameInput?.focus();
       return;
     }
+    if (scopeField && !scopeField.check()) return;
     try {
-      const t = await issueOwnToken(tokenName, tokenAccess);
+      const t = await issueOwnToken(tokenName, tokenAccess, tokenScope);
       tokenName = '';
+      scopeField?.reset();
       openAgentSetup(me.user_id, t);
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) return onexpired();
@@ -200,8 +209,14 @@
     <TokenTable {tokens} label="Мои токены" time={fmtTime} ip onrevoke={revoke} />
     <form class="token-form" onsubmit={addToken} novalidate aria-label="Выпуск токена">
       <TokenNameField bind:value={tokenName} bind:input={nameInput} error={nameError} oninput={() => (nameError = '')} />
+      <!-- блок «Доступ» — ленивым чанком: страница в стартовой загрузке, блок — нет -->
+      {#await import('../components/TokenScopeField.svelte') then { default: TokenScopeField }}
+        <TokenScopeField bind:this={scopeField} bind:scope={tokenScope} />
+      {:catch e}
+        <LazyFail error={e} label="Блок «Доступ» не загрузился" />
+      {/await}
       <div class="row">
-        <select bind:value={tokenAccess} aria-label="Доступ">
+        <select bind:value={tokenAccess} aria-label="Режим доступа">
           <option value="rw">rw (чтение и запись)</option>
           <option value="ro">ro (только чтение)</option>
         </select>

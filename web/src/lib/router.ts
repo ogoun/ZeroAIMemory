@@ -5,6 +5,7 @@
 // - `#/admin/index` — состояние векторного индекса и переиндексация;
 // - `#/admin/solutions` — реестр решений и запросы доступа; `#/admin/settings` — настройки;
 // - `#/admin/backups` — копии сервера, `#/admin/audit` — журнал аудита (M7.2, §5.6);
+// - `#/admin/purge` — очистка истории: версии, корзина, аудит, счётчики показов (M8.2 §2);
 // - `#/admin/works` — «Внутренние работы» сервера: настройки и пределы пользователей (M7.6 §9.9);
 // - `#/account` — свой аккаунт (смена пароля, свои токены); `#/my/solutions` — «Мои решения»:
 //   доступ к своим решениям (у пользователя, не администратора, §15.1);
@@ -61,6 +62,7 @@ export type Route =
   | { name: 'settings' }
   | { name: 'backups' }
   | { name: 'audit' }
+  | { name: 'purge' }
   | { name: 'adminworks' }
   | { name: 'account' }
   | { name: 'mysolutions' }
@@ -130,6 +132,7 @@ export function parse(hash: string): Route {
     if (parts[1] === 'settings') return { name: 'settings' };
     if (parts[1] === 'backups') return { name: 'backups' };
     if (parts[1] === 'audit') return { name: 'audit' };
+    if (parts[1] === 'purge') return { name: 'purge' };
     if (parts[1] === 'works') return { name: 'adminworks' };
   }
   if (parts[0] === 'u' && parts[1]) {
@@ -179,6 +182,8 @@ export function href(r: Route): string {
       return '#/admin/backups';
     case 'audit':
       return '#/admin/audit';
+    case 'purge':
+      return '#/admin/purge';
     case 'adminworks':
       return '#/admin/works';
     case 'account':

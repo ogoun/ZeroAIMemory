@@ -24,7 +24,7 @@ use zam_store::User;
 
 use super::rate::retry_after_secs;
 use super::{Client, Principal, Session};
-use crate::api::admin::{audit_token_issue, parse_issue, token_json};
+use crate::api::admin::{audit_token_issue, check_scope, issued_json, parse_issue, tokens_json};
 use crate::api::{json_body, parse_id};
 use crate::app::AppState;
 use crate::error::ApiError;
@@ -232,10 +232,11 @@ pub async fn list_tokens(
 ) -> Result<Json<Value>, ApiError> {
     let user = own_user(&st, &p)?;
     let tokens = st.system.list_tokens(user).await?;
-    Ok(Json(Value::Array(tokens.iter().map(token_json).collect())))
+    Ok(Json(tokens_json(&st, &tokens).await?))
 }
 
-/// `POST /auth/tokens {name, access?}` → 201 `{info, plaintext}`: свой `rw`/`ro`-токен.
+/// `POST /auth/tokens {name, access?, scope?}` → 201 `{info, plaintext}`: свой `rw`/`ro`-токен;
+/// `scope` (M8.2 §1.3) — проекты и признак Knowledge, без поля — «всё».
 pub async fn issue_token(
     State(st): State<AppState>,
     client: Client,
@@ -243,12 +244,16 @@ pub async fn issue_token(
     body: Bytes,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     let user = own_user(&st, &p)?;
-    let (name, access) = parse_issue(&body)?;
-    let (info, plain) = st.system.issue_token(user, &name, access).await?;
+    let req = parse_issue(&body)?;
+    let scope = check_scope(&st, user, req.scope).await?;
+    let (info, plain) = st
+        .system
+        .issue_token_scoped(user, &req.name, req.access, scope)
+        .await?;
     audit_token_issue(&st, &p.actor(), &info, &plain, &client.ip.to_string()).await?;
     Ok((
         StatusCode::CREATED,
-        Json(json!({ "info": token_json(&info), "plaintext": plain })),
+        Json(issued_json(&st, &info, &plain).await?),
     ))
 }
 

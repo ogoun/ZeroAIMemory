@@ -28,7 +28,9 @@
 //! администратора с `X-Zam-User`; `rules`, `human`, id пространства → 404. Доступ к решению
 //! проверяется на каждом запросе (в том числе по id записи): ожидание, отклонение, отзыв —
 //! 403 `/problems/solution-access`. Запись — токен `rw` и режим участника `rw`
-//! ([`super::scope::effective_write`]).
+//! ([`super::scope::effective_write`]). Область токена (M8.2 §1.2): записи `scope = 'knowledge'`
+//! — по признаку `knowledge`, `scope = 'solution'` — по списку решений; вне области — 403
+//! `/problems/token-scope` (в том числе по id записи).
 //!
 //! **Блокировка** (решение владельца 2026-10-26; в M3 — 503 на всех эндпоинтах). Без
 //! действующего мастер-ключа метаданные отвечают 200 с полем верхнего уровня `locked`
@@ -209,13 +211,30 @@ async fn scope_role(
     scope: &VaultScope,
 ) -> Result<Role, ApiError> {
     match scope {
-        VaultScope::Knowledge => Ok(match p {
-            Principal::Admin { .. } => Role::Admin,
-            Principal::Token(_) | Principal::User { .. } => Role::Personal,
-        }),
+        VaultScope::Knowledge => {
+            // личный Vault — по признаку Knowledge области токена (M8.2 §1.2)
+            if !super::scope::scope_allows_knowledge(p) {
+                return Err(ApiError::TokenScope {
+                    detail: super::scope::TOKEN_SCOPE_KNOWLEDGE.into(),
+                    guid: None,
+                });
+            }
+            Ok(match p {
+                Principal::Admin { .. } => Role::Admin,
+                Principal::Token(_) | Principal::User { .. } => Role::Personal,
+            })
+        }
         VaultScope::Solution(g) => {
             let info = st.system.get_solution(g).await?.ok_or(ApiError::NotFound)?;
-            solution_role(st, p, user, &info).await
+            let role = solution_role(st, p, user, &info).await?;
+            // Vault решения — по списку решений области токена (M8.2 §1.2)
+            if !super::scope::scope_allows_solution(p, g.as_str()) {
+                return Err(super::scope::token_scope_solution_denied(
+                    Some(&info.name),
+                    g.as_str(),
+                ));
+            }
+            Ok(role)
         }
     }
 }

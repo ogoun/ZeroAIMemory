@@ -345,7 +345,8 @@ pub(crate) async fn report_dbs(
 ) -> Result<Vec<(Db, Vec<Id>)>, ApiError> {
     let spaces = graph_spaces(p, &sc.db, &sc.space, sc.role).await?;
     let mut dbs = vec![(sc.db.clone(), spaces)];
-    if sc.owner != sc.user.id {
+    // Knowledge участника — по признаку области токена (M8.2 §1.2)
+    if sc.owner != sc.user.id && super::scope::scope_allows_knowledge(p) {
         let own = st.users.get(sc.user.id).await?;
         let k = space_of_kind(&own, SpaceKind::Knowledge).await?;
         dbs.push((own, vec![k.id]));
@@ -488,7 +489,8 @@ pub async fn index(
     let sc = space_scope(&st, &p, &headers, guid.as_str(), Mode::Read).await?;
     let spaces = graph_spaces(&p, &sc.db, &sc.space, sc.role).await?;
     let mut parts = vec![refs_index(&sc.db, guid.as_str(), &spaces).await?];
-    if sc.owner != sc.user.id {
+    // Knowledge участника — по признаку области токена (M8.2 §1.2)
+    if sc.owner != sc.user.id && super::scope::scope_allows_knowledge(&p) {
         // участник: его Knowledge со ссылками на это решение
         let own = st.users.get(sc.user.id).await?;
         let k = space_of_kind(&own, SpaceKind::Knowledge).await?;
