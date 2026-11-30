@@ -23,6 +23,12 @@
 - `data.kind` у `changelog` необязателен — без него `other` (иное значение — по-прежнему 422),
   `zam log changelog --kind` по умолчанию `other`, описание схемы `memory_log` перечисляет
   виды changelog: в прогонах каждый агент терял ход модели на 422 за пропущенный вид.
+- Скрытые синонимы команд `zam` по именам инструментов MCP: `zam memory_log` = `zam log`,
+  а также `memory_search`, `memory_read`, `memory_write`, `memory_tree`, `memory_vault`,
+  `memory_link`: Kimi Code без MCP переносил имя инструмента в команду и тратил 3–4 хода на
+  ошибку и чтение `zam guide`.
+- Схема элемента `triggers` у `memory_log` и `memory_update_entry` в MCP — поля `type`,
+  `pattern`, `tools` (раньше — «объект»): модели угадывали поля и получали 422.
 
 ### Fixed
 
