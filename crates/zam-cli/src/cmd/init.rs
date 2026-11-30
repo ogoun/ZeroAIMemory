@@ -587,8 +587,9 @@ fn drop_local_url(
 /// Запись файла проекта (fix round 1, M-5; fix round 3, N-3): `target` — уже разрешённый
 /// [`resolve_in_root`] путь, так что ссылка остаётся ссылкой; временный файл в
 /// каталоге цели с правами прежнего и rename (3 попытки через 50 мс: на Windows файл бывает
-/// занят антивирусом или редактором); не удалось — запись поверх файла.
-fn write_project_file(target: &Path, bytes: &[u8]) -> Result<(), CliError> {
+/// занят антивирусом или редактором); не удалось — запись поверх файла. Ею же пишет журнал
+/// изменений `zam changes flush --write` (M8.5).
+pub(crate) fn write_project_file(target: &Path, bytes: &[u8]) -> Result<(), CliError> {
     let fail = |e: std::io::Error| CliError::config(format!("запись {}: {e}", target.display()));
     let dir = target.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir).map_err(fail)?;
