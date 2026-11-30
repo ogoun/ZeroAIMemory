@@ -24,6 +24,15 @@
 //! строке-указании дайджеста, и «после текущего шага» — 500 ru и 497 en **[решение координатора,
 //! ruling 11]**.
 //!
+//! Блок v9 (M8.3, облегчённый протокол; пилот исследования эффекта памяти 2026-11-30: протокол v8
+//! удваивал расход токенов на коротких задачах, 37 % вызовов — операции памяти): без
+//! обязательного поиска перед задачей — опора на подсказки хуков, поиск — когда в них нет нужного
+//! о решениях, причинах, сбоях, незнакомом коде; запись — в конце задачи и только суть (ловушка,
+//! сбой, выбор, заметное изменение), без `changelog` на каждое изменение; без `memory_cache_put` и
+//! `focus` в блоке (остались в протоколе); `task` — для многошаговой задачи; `zam guide` — если
+//! неясно; без хуков `memory_recall` — и в начале работы. Строка кода сжата до перечня команд.
+//! Худший случай теста — не больше v8 (ru −2, en 0 токенов к v8 на одной подстановке).
+//!
 //! Шаблон — текст между маркерами `<!-- zeroaimemory:begin vN -->` и `<!-- zeroaimemory:end -->`
 //! (маркеры добавляет [`super::render_block`]). Подстановки:
 //! - `{url}` — внешний адрес сервера (`server.public_url` или адрес запроса);
@@ -38,18 +47,18 @@ pub const BLOCK_RU: &str = "\
 ## Память ZeroAIMemory
 ZeroAIMemoryUrl={url}
 Решение: {solution}.
-Без MCP — `zam`; протокол — `zam guide`.
+Без MCP — `zam`; неясно — протокол `zam guide`.
 
-- Перед задачей — `memory_search` → `[cache]` или `memory_read` пачкой (длинное и дорогая модель — один `focus`) → сводку в `memory_cache_put`.
-- `memory_log <kind>` пишет, `memory_update_entry` с `rev` правит.
-- Ловушка, сбой → `insight` gotcha|failure с триггерами; изменение → `changelog`; устарело → supersede/retract.
-- Итог исследования, эксперимента, сравнения — пользователю `zam report`, себе — `insight`.
-- Задача → `task` (claim, `status` с `next_step`); вопрос человеку → `question`, его ответ → `answer`.
+- Подсказки хуков — опора; `memory_search` → `memory_read` — если в них нет нужного: решения, причины, сбои, незнакомый код.
+- Пиши в конце задачи, только суть: ловушка, сбой → `insight` gotcha|failure с триггерами; выбор → decision; заметное изменение → `changelog`.
+- `memory_log <kind>` пишет, `memory_update_entry` с `rev` правит; устарело → supersede/retract.
+- Итог исследования — пользователю `zam report`, себе — `insight`.
+- Многошаговая задача → `task` (`status` с `next_step`); вопрос человеку → `question`, его ответ → `answer`.
 - Идея → `idea`; новые идеи человека разбирай сам (action=review) после текущего шага; режим `propose` — предлагай, решает человек.
-- Код — `refs.files`; карта — `zam code map`, символ — `zam code sym`; новое понятие → `term`.
+- Код — `refs.files`, `zam code map`, `zam code sym`; новое понятие → `term`.
 - `axiom` — только по прямому указанию пользователя; несогласен — `hypothesis`/`theorem` с `contradicts` и скажи ему.
 - Секреты, хосты → `memory_vault`. {rules}
-- Без хуков `memory_recall`: новый тип файла, ошибка; после сжатия — `recovery`; субагенту — `brief`.
+- Без хуков `memory_recall`: начало работы, новый тип файла, ошибка; после сжатия — `recovery`; субагенту — `brief`.
 ";
 
 /// Шаблон по умолчанию, английский.
@@ -57,18 +66,18 @@ pub const BLOCK_EN: &str = "\
 ## ZeroAIMemory memory
 ZeroAIMemoryUrl={url}
 Solution: {solution}.
-No MCP — `zam`; protocol — `zam guide`.
+No MCP — `zam`; unclear — protocol `zam guide`.
 
-- Before a task — `memory_search` → `[cache]` or `memory_read` in one call (long text and an expensive model — one `focus`) → summary into `memory_cache_put`.
-- `memory_log <kind>` writes, `memory_update_entry` with `rev` edits.
-- Gotcha, failure → `insight` gotcha|failure with triggers; change → `changelog`; outdated → supersede/retract.
-- Outcome of research, an experiment, a comparison — for the user `zam report`, for yourself — `insight`.
-- Task → `task` (claim, `status` with `next_step`); question for the human → `question`, their answer → `answer`.
+- Hook hints come first; `memory_search` → `memory_read` — if they lack what you need on decisions, reasons, failures, unfamiliar code.
+- Write when the task is done, only the essence: gotcha, failure → `insight` gotcha|failure with triggers; a choice → decision; a notable change → `changelog`.
+- `memory_log <kind>` writes, `memory_update_entry` with `rev` edits; outdated → supersede/retract.
+- Research outcome — for the user `zam report`, for yourself — `insight`.
+- Multi-step task → `task` (`status` with `next_step`); question for the human → `question`, their answer → `answer`.
 - Idea → `idea`; review new human ideas yourself (action=review) after the current step; in `propose` mode — propose, the human decides.
-- Code — `refs.files`; map — `zam code map`, symbol — `zam code sym`; new concept → `term`.
+- Code — `refs.files`, `zam code map`, `zam code sym`; new concept → `term`.
 - `axiom` — only on the user's direct instruction; if you disagree — `hypothesis`/`theorem` with `contradicts` and tell the user.
 - Secrets, hosts → `memory_vault`. {rules}
-- Without hooks `memory_recall`: new file type, error; after compaction — `recovery`; for a subagent — `brief`.
+- Without hooks `memory_recall`: task start, new file type, error; after compaction — `recovery`; for a subagent — `brief`.
 ";
 
 /// `{solution}` без выбранного решения.
