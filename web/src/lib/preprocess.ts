@@ -146,7 +146,7 @@ export type PreprocessField = PreprocessNumber | 'enabled' | 'model';
 /** Название поля в тексте ошибки. */
 export const PRE_FIELD_TITLE: Record<PreprocessNumber, string> = {
   budget_ms: 'Бюджет времени',
-  max_steps: 'Обращений к модели',
+  max_steps: 'Обращений к модели (пока всегда 1)',
   out_tokens: 'Размер справки',
   min_prompt_chars: 'Порог длины запроса',
 };
@@ -347,7 +347,7 @@ export function preprocessOutcomeText(outcome: string, reason?: string | null, h
     case 'ok':
       return 'справка выдана';
     case 'fallback':
-      return 'справка без модели (модель не ответила в срок)';
+      return 'справка без вердикта модели (лучшие совпадения поиска)';
     case 'timeout':
       return 'не уложилась в срок';
     case 'empty':
@@ -366,7 +366,7 @@ export function preprocessSummaryText(s: PreprocessSummary | null | undefined): 
   if (!s) return '';
   const parts: string[] = [];
   if (s.prompt) parts.push(`«${s.prompt}»`);
-  parts.push(`шагов ${num(s.steps)}`);
+  parts.push(`обращений к модели ${num(s.steps)}`);
   parts.push(`найдено ${num(s.sources)}, выбрано ${num(s.selected)}`);
   parts.push(durationText(s.total_ms));
   if (s.conn === 'own') parts.push('своё подключение');
