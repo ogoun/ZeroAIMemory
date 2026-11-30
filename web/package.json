@@ -1,7 +1,7 @@
 {
   "name": "zam-web",
   "private": true,
-  "version": "0.0.24-m8.3",
+  "version": "0.0.25-m8.4",
   "type": "module",
   "engines": {
     "node": ">=22.13"
