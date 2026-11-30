@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! GET /agent-setup?agent=claude|agents|codex|kimi&solution=<guid|new|auto>&name=&mcp=&hooks=
-//!                  &rules_write=&lang=ru|en&token=&token_placeholder=&migrate=&local=
+//!                  &rules_write=&lang=ru|en&token=&token_placeholder=&migrate=&local=&compact=
 //!   → 200 {version, agent, lang, url, block, tokens, tokens_exact, warnings, template_custom,
 //!          solution_toml?, solution?, mcp_json?, claude_settings?, codex_hooks?,
 //!          kimi_mcp_json?, kimi_config?,
@@ -43,6 +43,10 @@
 //!   в исключённый из git `CLAUDE.local.md`), у `agents`/`codex` — блок без строки
 //!   `ZeroAIMemoryUrl=` и `init_cmd` с `--url-to home --exclude-local`; задание на перенос — с
 //!   тем же однострочником. Без параметра или с `false` ответ прежний байт в байт.
+//! - `compact=auto|<токенов>` (M8.5 §3 п. 2, признак `fresh_context`): `init_cmd` (и
+//!   однострочник задания на перенос) — с `--compact <значение>` перед `--yes` (у `agents` — без
+//!   флага: хуков и порога у AGENTS.md нет); значение — как у `zam init --compact` (`auto`,
+//!   100000–1000000, `150k`), иное — 400. Без параметра ответ прежний.
 use axum::Json;
 use axum::extract::rejection::QueryRejection;
 use axum::extract::{Query, State};
@@ -86,6 +90,9 @@ pub struct SetupQuery {
     /// «Подключить локально»: флаги `zam init` без следа в репозитории, блок без адреса у
     /// `agents`/`codex`.
     local: Option<bool>,
+    /// Порог сжатия контекста агента (M8.5 §3 п. 2): `auto` или число токенов — `--compact` в
+    /// `init_cmd` (иное — 400).
+    compact: Option<String>,
 }
 
 fn parse_agent(raw: Option<&str>) -> Result<AgentKind, ApiError> {
@@ -223,6 +230,13 @@ pub async fn setup(
     let version = agent_setup::current_version(&st.system).await?;
     let (template, custom) = agent_setup::template(&st.system, agent, lang).await?;
     let local = q.local.unwrap_or(false);
+    // порог сжатия (M8.5): то же значение, что принимает `zam init --compact`
+    let compact = match q.compact.as_deref().filter(|c| !c.trim().is_empty()) {
+        None => None,
+        Some(c) => Some(agent_setup::compact_value(c).ok_or_else(|| {
+            ApiError::BadRequest("compact: auto или число токенов 100000–1000000".into())
+        })?),
+    };
     let block = agent_setup::render_block(
         &template,
         version,
@@ -273,6 +287,7 @@ pub async fn setup(
             mcp,
             lang,
             local,
+            compact: compact.as_deref(),
         }),
     });
     if q.migrate.unwrap_or(false) {
@@ -287,6 +302,7 @@ pub async fn setup(
             mcp,
             lang,
             local,
+            compact: compact.as_deref(),
         });
         out["migration_prompt"] = json!(agent_setup::migrate::render(&MigrateCtx {
             url: &url,
