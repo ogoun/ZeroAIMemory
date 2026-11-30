@@ -8698,13 +8698,24 @@ const STALE: &str = "ZeroAIMemory: препроцессинг включён, н
 /// `hooks.preprocess {on, budget_ms}`; `/recall(prompt)` через `delay` — справка [`BRIEF`] (с
 /// `deep`) или обычная подсказка [`HINT`]; прочее — `{}`.
 fn preprocess_stub(on: bool, budget_ms: u64, delay: Duration) -> (String, common::Seen) {
+    preprocess_stub_digest(on, budget_ms, delay, "Дайджест.".into())
+}
+
+/// [`preprocess_stub`] с дайджестом старта `digest` (сервер его не укладывает в
+/// `output_limit`).
+fn preprocess_stub_digest(
+    on: bool,
+    budget_ms: u64,
+    delay: Duration,
+    digest: String,
+) -> (String, common::Seen) {
     common::stub_body(std::sync::Arc::new(
         move |_: &str, p: &str, _: usize, b: &Value| {
             if p != "/api/v1/recall" {
                 return (200, "{}".to_string(), Duration::ZERO);
             }
             if b["event"] == "session_start" {
-                let v = json!({"text": "Дайджест.", "items": [],
+                let v = json!({"text": digest, "items": [],
                     "hooks": {"preprocess": {"on": on, "budget_ms": budget_ms}}});
                 return (200, v.to_string(), Duration::ZERO);
             }
@@ -8973,4 +8984,76 @@ fn prompt_old_agent_timeout_no_deep_and_digest_line() {
     let (o, b) = kimi_round("pk-2");
     assert!(!o.contains(STALE) && o.contains(BRIEF), "{o}");
     assert_eq!(b["deep"], true, "{b}");
+}
+
+/// M8.4: место справки — `output_limit` запроса `deep` (сервер укладывает справку в него): у
+/// Claude Code — весь канал (9000 символов); у Kimi Code — канал без отложенного вывода и
+/// разделителя, отложенному (дайджест старта) — не больше 7500 − 4500 байт, а старт сессии с
+/// препроцессингом в кэше просит сервер уложить дайджест в 3000 байт.
+#[test]
+fn prompt_deep_room_in_output_limit() {
+    let _g = serial();
+    // дайджест, который сервер не уложил (≈ 5,3 КБ): у Kimi он больше места отложенного
+    let digest: String = (1..=60)
+        .map(|i| format!("- правило {i:02}: соблюдать порядок сборки и проверок\n"))
+        .collect();
+    assert!((3000..6000).contains(&digest.len()), "{}", digest.len());
+    let (url, seen) = preprocess_stub_digest(true, 5000, Duration::ZERO, digest);
+    let ask = json!({"prompt": "почему квазар светит так ярко"});
+    // Claude Code: отложенного вывода нет — весь канал
+    let p = Proj::new("pre-room", &url, "zam_x");
+    claude_prompt_timeout(&p, Some(130));
+    write_preprocess(&p, &url, Some((true, 5000)));
+    let pr = p.ev("UserPromptSubmit", "pr-1", ask.clone());
+    let o = p
+        .hook_content(&url, "prompt", "claude", pr.to_string().as_bytes())
+        .0;
+    assert_eq!(context(&o, "UserPromptSubmit"), BRIEF);
+    let b = last_prompt(&seen);
+    assert_eq!(b["deep"], true, "{b}");
+    assert_eq!(b["output_limit"], json!({"unit": "chars", "max": 9000}));
+    // Kimi Code: препроцессинг в кэше прошлого старта, срок хука 130 с
+    let k = Proj::new("pre-room-kimi", &url, "zam_x");
+    let kimi = k.repo.parent().unwrap().join("kimi-home");
+    std::fs::create_dir_all(&kimi).unwrap();
+    std::fs::write(
+        kimi.join("config.toml"),
+        "[[hooks]]\nevent = \"UserPromptSubmit\"\ncommand = \"zam hook prompt --agent kimi\"\n\
+         timeout = 130\n",
+    )
+    .unwrap();
+    write_preprocess(&k, &url, Some((true, 5000)));
+    let ev = |e: &str, extra: Value| kimi_ev(&k.repo, e, "pr-k", extra);
+    let st = ev("SessionStart", json!({"source": "startup"}));
+    assert_eq!(ok(&hook_kimi(&k, "session-start", &st, &kimi)), "");
+    let start = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|(m, p, b)| m == "POST" && p == "/api/v1/recall" && b["event"] == "session_start")
+        .map(|(_, _, b)| b.clone())
+        .unwrap();
+    assert_eq!(
+        start["output_limit"],
+        json!({"unit": "bytes", "max": 7500 - 4500})
+    );
+    let text = json!([{"type": "text", "text": "почему квазар светит так ярко"}]);
+    let pr = ev("UserPromptSubmit", json!({ "prompt": text }));
+    let o = ok(&hook_kimi(&k, "prompt", &pr, &kimi));
+    let b = last_prompt(&seen);
+    assert_eq!(b["deep"], true, "{b}");
+    let at = o
+        .find(&format!("\n\n{BRIEF}"))
+        .unwrap_or_else(|| panic!("{o}"));
+    let pending = &o[..at];
+    assert!(
+        pending.starts_with("- правило 01") && pending.len() <= 3000,
+        "{} байт: {pending}",
+        pending.len()
+    );
+    assert_eq!(
+        b["output_limit"],
+        json!({"unit": "bytes", "max": 7500 - pending.len() - 2})
+    );
 }

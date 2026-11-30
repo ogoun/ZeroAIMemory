@@ -231,6 +231,17 @@ fn digest_net(
         .collect();
     // сводка журнала — заранее: её место вычитается из предела канала (ревью 8a M6, C1)
     let tail_pre = summary(s);
+    // Kimi Code: дайджест приходит с первым запросом — справке препроцессинга того запроса
+    // место `DEEP_ROOM` (M8.4), если препроцессинг включён (кэш прошлого старта) и срок хука
+    // запроса у агента его вмещает
+    let deep_next = env.agent.defers(Kind::SessionStart)
+        && s.preprocess.is_some_and(|p| {
+            p.on && s.on(Kind::Prompt)
+                && agent_timeout::fits(
+                    agent_timeout::for_session(env, session),
+                    agent_timeout::deep_wait_ms(p.budget_ms),
+                )
+        });
     let solution = env.solution.as_ref().map(|x| x.id.clone());
     // `recovery` выключен в клиенте: `source` к серверу не уходит — эпоху начинает хук сам
     let epoch_source = matches!(source, Some("compact" | "resume" | "clear"))
@@ -263,7 +274,7 @@ fn digest_net(
                 "output_limit": output::output_limit_kept(
                     env.agent,
                     &tail_pre,
-                    super::deferred::kept(env.agent),
+                    super::deferred::kept(env.agent, deep_next),
                 ),
             });
             // `recovery` выключен в клиенте — сервер не строит пакет (по `source` он его и
