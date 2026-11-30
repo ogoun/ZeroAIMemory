@@ -478,8 +478,8 @@ enum TriggersCmd {
 enum LogCmd {
     /// Запись об изменении (текст — из --body-file или stdin)
     Changelog {
-        /// Вид: feat, fix, refactor, docs, research, ops, other
-        #[arg(long, value_parser = ["feat", "fix", "refactor", "docs", "research", "ops", "other"])]
+        /// Вид: feat, fix, refactor, docs, research, ops, other (по умолчанию other, M8.3)
+        #[arg(long, default_value = "other", value_parser = ["feat", "fix", "refactor", "docs", "research", "ops", "other"])]
         kind: String,
         #[arg(long)]
         title: String,

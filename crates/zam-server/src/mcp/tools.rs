@@ -508,7 +508,7 @@ fn log_data_schema() -> Value {
      release: version, date, git_tag, commits",
     "properties": {
         "kind": {"type": "string", "description":
-            "insight: gotcha|failure|experiment|discovery|decision. Отверг подход после проверки — kind: decision, поля решения — в data.decision: {options: [отвергнутое], chosen: выбранное, rationale: «отвергнуто, потому что…»} (на верхнем уровне data — 422, и рядом с data.decision); или failure с результатом"},
+            "changelog: feat|fix|refactor|docs|research|ops|other (нет — other); insight: gotcha|failure|experiment|discovery|decision. Отверг подход — kind: decision, в data.decision: {options: [отвергнутое], chosen, rationale: «отвергнуто, потому что…»} (не на верхнем уровне data); или failure с результатом"},
         "version": {"type": "string", "minLength": 1, "maxLength": VERSION_MAX_CHARS,
             "description": format!("release: версия, обязательна (1–{VERSION_MAX_CHARS} символа)")},
         "date": {"type": "string", "description": "release: YYYY-MM-DD (по умолчанию сегодня, UTC)"},
