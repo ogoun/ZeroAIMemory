@@ -1317,6 +1317,44 @@ async fn mcp_tool_count_11() {
     }
 }
 
+/// M8.3 (`mcp_tool_hints`): подсказки инструментов — у всех `openWorldHint: false`; читающие —
+/// `readOnlyHint: true`; `memory_log` и `memory_cache_put` только добавляют
+/// (`destructiveHint: false`: Codex в режиме `auto` вызывает их без подтверждения, а в
+/// `codex exec` без них запись отклонялась), прочие пишущие — `destructiveHint: true`.
+#[tokio::test]
+async fn mcp_tool_hints() {
+    let a = api("mcp-hints-m83", |_| {}).await;
+    let list = rpc(&a, &a.token, &[], "tools/list", json!({})).await;
+    let tools = list["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 11, "{list}");
+    let reading = [
+        "memory_search",
+        "memory_read",
+        "memory_tree",
+        "memory_recall",
+        "memory_code",
+    ];
+    let additive = ["memory_log", "memory_cache_put"];
+    for t in tools {
+        let name = t["name"].as_str().unwrap();
+        let h = &t["annotations"];
+        assert_eq!(h["openWorldHint"], false, "{name}: {h}");
+        let read = reading.contains(&name);
+        assert_eq!(h["readOnlyHint"], read, "{name}: {h}");
+        let destructive = !read && !additive.contains(&name);
+        assert_eq!(h["destructiveHint"], destructive, "{name}: {h}");
+    }
+    let health = a.t(Method::GET, "/api/v1/health", None).await;
+    assert!(
+        health.json()["features"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("mcp_tool_hints")),
+        "{}",
+        health.text()
+    );
+}
+
 /// M7.4 §7.6 п. 5: `include_history` — в схемах `memory_search` и `memory_cache_put` (булево с
 /// описанием до 300 символов); инструментов по-прежнему 11.
 #[tokio::test]

@@ -310,8 +310,17 @@ async fn feed_filters_by_data_kind_across_pages() {
 #[tokio::test]
 async fn changelog_kind_validated_422() {
     let w = world("kind", None).await;
+    // без data.kind — kind other (M8.3: лишний ход агента на 422 дороже грубой метки)
+    let r = w
+        .post(
+            &w.a_tok,
+            json!({"kind": "changelog", "title": "без вида", "data": {}}),
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    assert_eq!(r.json()["data"]["kind"], "other", "{}", r.text());
     for data in [
-        json!({}),
         json!({"kind": "oops"}),
         json!({"kind": "feat", "refs": {"commits": "abc"}}),
         json!({"kind": "feat", "refs": {"issues": vec!["x"; 201]}}),

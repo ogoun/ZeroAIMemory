@@ -514,6 +514,31 @@ command = "zam"
 args = ["mcp"]
 ```
 
+Подтверждение вызовов MCP (сверено с Codex 0.171.0). Codex спрашивает подтверждение перед
+вызовом инструмента, который может изменить данные. Читающие он вызывает без вопроса, а с
+сервером M8.3 и новее (признак `mcp_tool_hints`) — ещё `memory_log` (changelog, insight,
+задачи…) и `memory_cache_put`: они только добавляют записи. Про `memory_write`,
+`memory_update_entry` (статус задачи, замещение), `memory_link` и `memory_vault` Codex
+спрашивает, а в `codex exec` с `approval_policy = "never"` сразу отклоняет вызов («MCP tool call
+requires approval, but approval policy is never»). Разрешить им работу без вопроса — все сразу
+или по одному:
+
+```toml
+[mcp_servers.zeroaimemory]
+command = "zam"
+args = ["mcp"]
+default_tools_approval_mode = "approve"   # все инструменты без вопроса
+
+# или только нужные (тогда строки default_tools_approval_mode нет)
+[mcp_servers.zeroaimemory.tools.memory_update_entry]
+approval_mode = "approve"
+```
+
+Команда `zam` из песочницы Codex (`--sandbox workspace-write`) по умолчанию без сети: в окружении
+команды `CODEX_SANDBOX_NETWORK_DISABLED=1`, на Windows — `os error 10013`, и запись `zam log` до
+сервера не доходит. Пишите через MCP или откройте сеть песочнице:
+`[sandbox_workspace_write] network_access = true` в `config.toml` Codex.
+
 HTTP-транспорт тоже работает, но без сессии (без пометок «уже выдавалось» и учёта по сессии):
 
 ```toml
@@ -534,6 +559,10 @@ zam init --url http://<хост>:7700 --token <токен> --agent kimi --yes
 - MCP — сервер `zeroaimemory` (`"command": "zam", "args": ["mcp"]`) в `.kimi-code/mcp.json`
   проекта, UTF-8 без BOM; чужие серверы остаются, прежний наш заменяется. Kimi берёт этот файл
   после доверия проекту.
+- `zam` в команде инструмента `Bash` Kimi Code пишет в сессию агента: Kimi Code (сверено с 2.8.1)
+  ставит командам `Bash` переменную `KIMI_CODE_SESSION_ID` с id своей сессии — по ней `zam`
+  понимает, что его запустил агент, и засчитывает запись (`zam log changelog` и др.) этой сессии,
+  так что напоминание на `Stop` после записи не приходит.
 - Хуки — в **пользовательский** `~/.kimi-code/config.toml` (если задана `KIMI_CODE_HOME` — в её
   `config.toml`): хуков уровня проекта у Kimi нет, поэтому они **общие для всех проектов
   пользователя**. `zam init` пишет записи `[[hooks]]` с командами `zam hook <команда> --agent
@@ -1231,10 +1260,11 @@ zam idea adopt w:<id> [--by human] [--channel chat|cli]   # идею агент�
   append w:<id> --by human` (REST — `PATCH` с `by: human`): она тоже снова уходит на разбор;
   дописка самого агента статус не меняет.
 
-- Под агентом (`CLAUDECODE`, переменные Codex, `ZAM_AGENT=1`) `--origin` у `new` и `--by` у
-  решений обязательны (код 6): идея со слов человека — `--origin human`, своя — `--origin agent`
-  (такую не предлагают, пока человек не примет её как свою в WebUI); решение человека из чата —
-  `--by human --channel chat`. Коды: 403 — 3, повторный `accept` — 4 (с задачей), 422 — 6.
+- Под агентом (`CLAUDECODE`, переменные Codex, `KIMI_CODE_SESSION_ID` Kimi Code, `ZAM_AGENT=1`)
+  `--origin` у `new` и `--by` у решений обязательны (код 6): идея со слов человека —
+  `--origin human`, своя — `--origin agent` (такую не предлагают, пока человек не примет её как
+  свою в WebUI); решение человека из чата — `--by human --channel chat`. Коды: 403 — 3,
+  повторный `accept` — 4 (с задачей), 422 — 6.
 - «Вернуть на разбор» и «Принять как свою» есть и в CLI (с 0.0.19): `zam idea reopen w:<id>
   --reason …` и `zam idea adopt w:<id>` — агент выполняет их только по вашим словам (`--by human
   --channel chat`); от своего имени (`--by agent`) сервер «принять как свою» не даёт (403). Сервер
@@ -2427,11 +2457,11 @@ zam-server doctor && echo "можно обновлять"
   отправлена — …`: запрос не начат, данные остались в очереди и уйдут следующим хуком.
 - Показы подсказок `pre-tool` (локально, без сети) сервер не видит — в счётчиках показов insight
   их нет. Напоминание записать итоги — только на `Stop`, на `PreCompact` хук молчит.
-- Codex: хуки строкой `zam hook … --agent codex` и `apply_patch` проверены тестами по
-  документации Codex, но не на живом агенте; признаки запуска `zam` агентом Codex
-  (`CODEX_SANDBOX`, `CODEX_THREAD_ID`) не подтверждены документацией — при их отсутствии запись
-  через `zam` не засчитывается сессии хуков (задайте `ZAM_AGENT=1`). Что проверить и прислать —
-  «Проверка подключения агента» → Codex.
+- Codex: хуки строкой `zam hook … --agent codex` и признаки запуска `zam` агентом Codex
+  проверены на живом Codex 0.171.0 (Windows, `codex exec`): в окружении команды агента —
+  `CODEX_THREAD_ID` (id сессии хуков) и `CODEX_SANDBOX_NETWORK_DISABLED=1`. В другой версии без
+  этих переменных запись через `zam` не засчитывается сессии хуков (задайте `ZAM_AGENT=1`). Что
+  проверить и прислать — «Проверка подключения агента» → Codex.
 - При `rerank: on` надёжная запись (`axiom`, `theorem`) стоит выше противоречащей ей гипотезы,
   только если гипотеза связана с ней связью `contradicts` (с 0.0.6-m4.5; правило блока инструкции
   v3, `[search] contradicts_order = true`): без связи реранкер иногда оценивает гипотезу на порядок

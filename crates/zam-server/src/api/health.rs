@@ -90,6 +90,7 @@ pub const FEATURES: &[&str] = &[
     "rules_thresholds",
     "purge",
     "token_scope",
+    "mcp_tool_hints",
     "preprocess",
 ];
 

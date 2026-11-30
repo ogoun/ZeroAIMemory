@@ -1442,8 +1442,9 @@ fn stop_reminder_title_masked() {
 }
 
 /// I-1: `zam` подставляет сессию хуков, только если его запустил агент (`CLAUDECODE=1`,
-/// переменные Codex, `ZAM_AGENT=1`); явный `ZAM_SESSION` сильнее файла, `ZAM_SESSION=-` — без
-/// сессии; человек в терминале — без сессии.
+/// переменные Codex, `ZAM_AGENT=1`; Kimi Code — своя сессия из `KIMI_CODE_SESSION_ID`, M8.3);
+/// явный `ZAM_SESSION` сильнее файла, `ZAM_SESSION=-` — без сессии; человек в терминале — без
+/// сессии.
 #[test]
 fn cli_session_only_when_launched_by_agent() {
     let _g = serial();
@@ -1479,6 +1480,11 @@ fn cli_session_only_when_launched_by_agent() {
     log(&[("ZAM_AGENT", "1")], "явно");
     let w3 = writes("hs-1");
     assert!(w3 > w2, "{w3}");
+    // M8.3: Kimi Code — `KIMI_CODE_SESSION_ID` из окружения его `Bash`: запись идёт в сессию
+    // самого агента, а не в сессию свежего `session.json` (там hs-1)
+    log(&[("KIMI_CODE_SESSION_ID", "session_k-1")], "kimi");
+    assert!(writes("session_k-1") >= 1);
+    assert_eq!(writes("hs-1"), w3);
     // ZAM_SESSION сильнее файла; «-» — без сессии
     log(
         &[("CLAUDECODE", "1"), ("ZAM_SESSION", "explicit-1")],
