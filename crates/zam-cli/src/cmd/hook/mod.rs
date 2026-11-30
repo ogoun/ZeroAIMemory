@@ -45,6 +45,12 @@
 //!   хвост журнала агента ([`snapshot`]) в отдельном потоке со сроком `hooks.snapshot_ms`, кладут
 //!   снимок в очередь `cache/snapq-<сессия>.json` и отправляют `PUT /sessions/{id}/snapshot`.
 //!   Ключи клиента — `hooks.session_snapshot`, `snapshot_tail_kb`, `snapshot_ms` ([`ClientKeys`]).
+//! - **Локальный препроцессинг запроса** (M8.4 §3): `hooks.preprocess {on, budget_ms}` ответа
+//!   `session-start` (кэш `hooks.json`, [`Settings::preprocess`]) — `prompt` шлёт `deep: true` и
+//!   ждёт справку `budget_ms + 1500` мс своим сроком ([`Env::client_until`]), если срок хука
+//!   запроса у агента это вмещает ([`agent_timeout`]); иначе — прежний бюджет и строка дайджеста.
+// срок хука запроса у агента (M8.4 §3)
+pub mod agent_timeout;
 pub mod binding;
 pub mod cache;
 pub mod checkpoint;
@@ -326,12 +332,15 @@ struct ConfigFile {
     hooks: HooksSection,
 }
 
-/// Настройки типов подсказок: клиент (проект сильнее домашнего) и кэш сервера; ключи клиента.
+/// Настройки типов подсказок: клиент (проект сильнее домашнего) и кэш сервера; ключи клиента;
+/// препроцессинг запроса из кэша сервера (M8.4 §3).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Settings {
     pub client: HookFlags,
     pub server: HookFlags,
     pub keys: ClientKeys,
+    /// `hooks.preprocess` ответа `session-start` (кэш `hooks.json`); нет — препроцессинга нет.
+    pub preprocess: Option<cache::PreprocessHook>,
 }
 
 impl Settings {
@@ -496,10 +505,12 @@ impl Env {
                 "hooks.snapshot_ms = {v} вне 5..=50: {SNAPSHOT_MS}"
             ));
         }
+        let (server, preprocess) = cache::read_server_hooks(self).unwrap_or_default();
         Settings {
             client: project.flags.over(home.flags),
-            server: cache::read_server_hooks(self).unwrap_or_default(),
+            server,
             keys,
+            preprocess,
         }
     }
 
@@ -566,6 +577,29 @@ impl Env {
     /// позже чем через `cap` от его создания и не позже [`Env::http_deadline`] (`POST
     /// /code/impact` у `checkpoint`, метка контрольной группы, `PUT` снимка).
     pub fn client_within(&self, cap: Duration) -> Option<Client> {
+        self.client_at(|| {
+            self.http_left()?;
+            let hook = self.http_deadline();
+            Some(
+                Instant::now()
+                    .checked_add(cap)
+                    .map_or(hook, |own| own.min(hook)),
+            )
+        })
+    }
+
+    /// Клиент API с абсолютным сроком `at` **вне** бюджета хука (M8.4 §3: справку
+    /// препроцессинга `prompt` ждёт `budget_ms + 1500` мс — дольше своего бюджета; очереди и
+    /// сверка кэша того же вызова идут клиентом [`Env::client`] в прежнем бюджете). Срок уже
+    /// вышел, нет адреса или токена — `None` (причина — в журнал).
+    pub fn client_until(&self, at: Instant) -> Option<Client> {
+        self.client_at(|| at.checked_duration_since(Instant::now()).map(|_| at))
+    }
+
+    /// Клиент API со сроком `at()` (вычисляется после поиска настроек подключения: срок
+    /// отсчитывается от создания клиента); `None` из `at` — срок вышел (строка
+    /// [`zam_core::HOOK_BUDGET_SPENT`] в журнал).
+    fn client_at(&self, at: impl FnOnce() -> Option<Instant>) -> Option<Client> {
         let r = match locate::resolve(&Flags::default(), &super::zam_env(), &self.cwd, &self.home) {
             Ok(r) => r,
             Err(e) => {
@@ -586,7 +620,7 @@ impl Env {
             self.log(&e);
             return None;
         }
-        if self.http_left().is_none() {
+        let Some(at) = at() else {
             // сколько прошло от старта процесса — для разбора промаха (журнал задачи 5 M6)
             self.log(&format!(
                 "{} (прошло {} мс)",
@@ -594,11 +628,7 @@ impl Env {
                 self.started.elapsed().as_millis()
             ));
             return None;
-        }
-        let hook = self.http_deadline();
-        let at = Instant::now()
-            .checked_add(cap)
-            .map_or(hook, |own| own.min(hook));
+        };
         Some(Client::with_timeouts(
             &url.value,
             &token.value,
@@ -876,6 +906,7 @@ mod tests {
                 ..HookFlags::default()
             },
             keys: ClientKeys::default(),
+            preprocess: None,
         };
         assert!(s.on(Kind::Prompt));
         assert!(!s.on(Kind::PreTool));
@@ -895,6 +926,7 @@ mod tests {
             client: project.flags.over(home.flags),
             server: HookFlags::default(),
             keys: project.keys.over(home.keys),
+            preprocess: None,
         };
         assert!(!s.on(Kind::Prompt));
         assert!(s.checkpoint_impact());

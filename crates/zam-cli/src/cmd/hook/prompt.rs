@@ -22,18 +22,34 @@
 //! M8 (Kimi Code): вывод прочих хуков сессии, который Kimi до модели не доводит, — первым
 //! текстом вывода ([`deferred::take`]: дайджест старта, подсказки `pre-tool` и `post-tool`), без
 //! сети и при выключенных подсказках запроса; `/recall(prompt)` получает остаток канала.
+//!
+//! M8.4 §3 (локальный препроцессинг запроса): `hooks.preprocess.on` в кэше `hooks.json`
+//! ([`super::Settings::preprocess`]) — `/recall` с `deep: true`, промпт до [`PROMPT_DEEP_MAX`]
+//! байт, ответ ждётся `budget_ms + 1500` мс от старта хука своим клиентом
+//! ([`super::Env::client_until`]); очереди, сверка кэша триггеров и отложенный вывод Kimi —
+//! прежние, в бюджете хука. Только если срок хука запроса у агента вмещает это ожидание
+//! ([`agent_timeout`]): старый срок (2 с, хуки до `zam init` 0.0.25) или неизвестный — `deep` не
+//! уходит, запрос прежний (250 мс) и строка в журнал: справку препроцессинга за 1,5 с сервер не
+//! соберёт (срок у него — не меньше 5 с), а ожидание её до срока агента оставило бы агента и без
+//! обычных подсказок **[решение исполнителя M8.4]**; агенту об этом говорит дайджест старта.
+//! Пересланное сообщение — без `/recall` вовсе; старый сервер `hooks.preprocess` не шлёт.
+use std::time::Duration;
+
 use serde_json::json;
 
+use super::agent_timeout;
 use super::cache;
 use super::deferred;
 use super::input::Input;
 use super::journal::{self, Ev};
 use super::output::Output;
-use super::{Env, Flag, Kind, Settings, head_bytes};
-use crate::client::read_json;
+use super::{Env, Flag, HTTP_RESERVE_MS, Kind, Settings, head_bytes};
+use crate::client::{Client, read_json};
 
 /// Предел промпта в запросе, байт (512 символов — не больше 2 КиБ UTF-8).
 pub const PROMPT_SEND_MAX: usize = 2048;
+/// Предел промпта в запросе с препроцессингом, байт (M8.4 §3: модель видит запрос целиком).
+pub const PROMPT_DEEP_MAX: usize = 16 * 1024;
 
 pub fn run(env: &Env, inp: &Input, s: &Settings) -> Output {
     let session = inp.session_id.as_deref();
@@ -52,13 +68,42 @@ pub fn run(env: &Env, inp: &Input, s: &Settings) -> Output {
     // текстом, без сети; подсказкам запроса — остаток канала. До проверки очереди учёта: учёт
     // выданного уходит этим же вызовом
     let pending = deferred::take(env, session, deferred::budget(env.agent, prompt.is_some()));
-    let out = fetch(env, inp, s, prompt, &pending);
+    // препроцессинг (M8.4 §3): ожидание справки, если срок хука у агента его вмещает
+    let deep = prompt.and_then(|_| deep_wait(env, session, s));
+    let out = fetch(env, inp, s, prompt, deep, &pending);
     deferred::join(&inp.event, &pending, out)
 }
 
-/// Сетевая часть: `/recall(prompt)`, очереди и сверка кэша триггеров (см. модуль); `pending` —
-/// отложенный текст, который пойдёт в вывод перед подсказками (его место вычитается из канала).
-fn fetch(env: &Env, inp: &Input, s: &Settings, prompt: Option<&str>, pending: &str) -> Output {
+/// Ожидание справки препроцессинга от старта хука, мс (M8.4 §3): препроцессинг включён (кэш
+/// `hooks.json`) и срок хука запроса у агента вмещает `budget_ms + 1500` мс с запасом; иначе
+/// `None` — прежний запрос в бюджете хука и строка в журнал.
+fn deep_wait(env: &Env, session: Option<&str>, s: &Settings) -> Option<u64> {
+    let p = s.preprocess.filter(|p| p.on)?;
+    let wait = agent_timeout::deep_wait_ms(p.budget_ms);
+    let agent = agent_timeout::for_session(env, session);
+    if agent_timeout::fits(agent, wait) {
+        return Some(wait);
+    }
+    let have = agent.map_or_else(|| "неизвестен".to_string(), |ms| format!("{ms} мс"));
+    env.log(&format!(
+        "препроцессинг: срок хука запроса у агента {have}, нужно не меньше {} мс — обычные \
+         подсказки (zam init, новая сессия агента)",
+        wait + agent_timeout::AGENT_RESERVE_MS
+    ));
+    None
+}
+
+/// Сетевая часть: `/recall(prompt)`, очереди и сверка кэша триггеров (см. модуль); `deep` —
+/// ожидание справки препроцессинга, мс; `pending` — отложенный текст, который пойдёт в вывод
+/// перед подсказками (его место вычитается из канала).
+fn fetch(
+    env: &Env,
+    inp: &Input,
+    s: &Settings,
+    prompt: Option<&str>,
+    deep: Option<u64>,
+    pending: &str,
+) -> Output {
     let session = inp.session_id.as_deref();
     let queued =
         env.solution.is_some() && session.is_some_and(|id| cache::changed_path(env, id).is_file());
@@ -68,19 +113,43 @@ fn fetch(env: &Env, inp: &Input, s: &Settings, prompt: Option<&str>, pending: &s
     if prompt.is_none() && !queued && !tokens && !(pre_on && cache::triggers_stale(env, None)) {
         return Output::Empty;
     }
-    let Some(client) = env.client() else {
+    // справка препроцессинга (M8.4 §3) — своим сроком от старта хука; без адреса или токена
+    // клиента не будет и в бюджете хука
+    let deep_client = match deep.filter(|_| prompt.is_some()) {
+        Some(ms) => {
+            let at = env.started + Duration::from_millis(ms.saturating_sub(HTTP_RESERVE_MS));
+            let Some(c) = env.client_until(at) else {
+                return Output::Empty;
+            };
+            Some(c)
+        }
+        None => None,
+    };
+    // очереди, сверка триггеров и обычный `/recall` — в бюджете хука
+    let client = env.client();
+    let Some(base) = client.as_ref().or(deep_client.as_ref()).map(Client::base) else {
         return Output::Empty;
     };
-    let refresh = pre_on && cache::triggers_stale(env, Some(client.base()));
+    let refresh = pre_on && cache::triggers_stale(env, Some(base));
     std::thread::scope(|sc| {
+        let c = client.as_ref();
         // сверка кэша триггеров — параллельно `/recall`, в общем сроке хука
-        let trig = refresh.then(|| sc.spawn(|| cache::refresh_triggers(env, &client, false)));
-        let flush = queued.then(|| sc.spawn(|| cache::flush_changed(env, &client, session)));
+        let trig = c
+            .filter(|_| refresh)
+            .map(|c| sc.spawn(move || cache::refresh_triggers(env, c, false)));
+        let flush = c
+            .filter(|_| queued)
+            .map(|c| sc.spawn(move || cache::flush_changed(env, c, session)));
         // очередь учёта локального вывода (M4.5 §9.5) — тем же сетевым вызовом хука
-        let flush_tokens = session
+        let flush_tokens = c
+            .zip(session)
             .filter(|_| tokens)
-            .map(|id| sc.spawn(|| cache::flush_tokens(env, &client, id)));
-        let out = prompt.map_or(Output::Empty, |p| recall(env, inp, &client, p, pending));
+            .map(|(c, id)| sc.spawn(move || cache::flush_tokens(env, c, id)));
+        let out = match (prompt, &deep_client, c) {
+            (Some(p), Some(dc), _) => recall(env, inp, dc, p, true, pending),
+            (Some(p), None, Some(c)) => recall(env, inp, c, p, false, pending),
+            _ => Output::Empty,
+        };
         if let Some(h) = flush
             && h.join().is_err()
         {
@@ -105,25 +174,43 @@ fn fetch(env: &Env, inp: &Input, s: &Settings, prompt: Option<&str>, pending: &s
     })
 }
 
+/// `/recall(prompt)`; `deep` — с препроцессингом (M8.4 §3): `deep: true` и промпт до
+/// [`PROMPT_DEEP_MAX`] байт.
 fn recall(
     env: &Env,
     inp: &Input,
-    client: &crate::client::Client,
+    client: &Client,
     prompt: &str,
+    deep: bool,
     pending: &str,
 ) -> Output {
-    let body = json!({
+    let max = if deep {
+        PROMPT_DEEP_MAX
+    } else {
+        PROMPT_SEND_MAX
+    };
+    let mut body = json!({
         "event": "prompt",
         "session_id": inp.session_id,
         "solution": env.solution.as_ref().map(|x| x.id.clone()),
-        "prompt": head_bytes(prompt, PROMPT_SEND_MAX),
+        "prompt": head_bytes(prompt, max),
         // предел канала агента (ревью 8a M6, C1) без отложенного текста Kimi Code (M8)
         "output_limit": super::output::output_limit(env.agent, pending),
     });
+    if deep {
+        body["deep"] = json!(true);
+    }
     match client.post_json("/recall", &body).and_then(read_json) {
         Ok(v) => {
             for w in cache::strings(&v["warnings"]) {
                 env.log(&format!("recall(prompt): предупреждение сервера: {w}"));
+            }
+            // итог препроцессинга, кроме справки и тишины, — в журнал (без текста запроса)
+            if let Some(o) = v["preprocess"]["outcome"]
+                .as_str()
+                .filter(|o| !matches!(*o, "ok" | "empty" | "skipped"))
+            {
+                env.log(&format!("препроцессинг: итог {o}"));
             }
             // контрольная группа A/B (M6 §12): маркер сессии
             cache::note_holdout(env, inp.session_id.as_deref(), &v);

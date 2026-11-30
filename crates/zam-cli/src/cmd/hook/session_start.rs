@@ -56,11 +56,16 @@
 //! остаётся в очереди. M7.6 §9.4 п. 2: тем же проходом каталога кэша уходят метки отложенного
 //! конца сессий (`endq-*`: `PATCH {ended: true}` у `SessionEnd` не удался) — до трёх за старт в
 //! сроке `SNAPSHOT_PUT_MS`, и при выключенном снимке; своя метка (сессия снова идёт) снимается.
+//! M8.4 §3: `hooks.preprocess {on, budget_ms}` ответа — в `hooks.json` рядом с `hooks`; при
+//! включённом препроцессинге (и подсказках запроса) хук находит срок своего `UserPromptSubmit`
+//! у агента, закрепляет его за сессией ([`agent_timeout::start`]) и, если срок не вмещает ожидание
+//! справки, ставит первой строкой дайджеста [`agent_timeout::STALE_LINE`] («обновите хуки»).
 use std::path::Path;
 use std::time::Duration;
 
 use serde_json::{Value, json};
 
+use super::agent_timeout;
 use super::binding;
 use super::cache;
 use super::input::Input;
@@ -374,18 +379,26 @@ fn digest_net(
             "recall(session_start): предупреждение сервера: {w}"
         ));
     }
-    let mut server = s.server;
+    let (mut server, mut preprocess) = (s.server, s.preprocess);
     if let Ok(h) = serde_json::from_value::<HookFlags>(v["hooks"].clone())
         && v["hooks"].is_object()
     {
-        cache::write_server_hooks(env, client.base(), h);
+        // препроцессинг запроса (M8.4 §3); старый сервер поля не шлёт — выключен
+        let pre =
+            serde_json::from_value::<cache::PreprocessHook>(v["hooks"]["preprocess"].clone()).ok();
+        cache::write_server_hooks(env, client.base(), h, pre);
         server = h;
+        preprocess = pre;
     }
     let now = Settings {
         client: s.client,
         server,
         keys: s.keys,
+        preprocess,
     };
+    // срок хука запроса у агента — и при выключенном дайджесте и в контрольной группе: `prompt`
+    // сессии берёт закреплённый срок (M8.4 §3)
+    let stale = stale_prompt_hook(env, session, source, &now);
     // контрольная группа A/B (M6 §12): ни дайджеста, ни сводки журнала
     if !now.on(Kind::SessionStart) || v["holdout"].as_bool() == Some(true) {
         return Output::Empty;
@@ -397,7 +410,14 @@ fn digest_net(
     } else {
         summary(&now)
     };
-    let head = v["text"].as_str().unwrap_or_default();
+    let text = v["text"].as_str().unwrap_or_default();
+    // строка о старом сроке хука запроса — первой: обрезка канала её не снимет
+    let head = match stale {
+        Some(line) if text.trim().is_empty() => line.to_string(),
+        Some(line) => format!("{line}\n{text}"),
+        None => text.to_string(),
+    };
+    let head = head.as_str();
     let joined = if tail.trim().is_empty() {
         head.to_string()
     } else {
@@ -408,6 +428,27 @@ fn digest_net(
     }
     let text = output::with_tail(head, &tail, env.agent);
     Output::context(&inp.event, &text)
+}
+
+/// Препроцессинг запроса включён (M8.4 §3) и подсказки запроса тоже: срок хука запроса у агента
+/// закрепляется за сессией ([`agent_timeout::start`]); не вмещает ожидание справки (старый —
+/// 2 с — или неизвестен) — строка дайджеста [`agent_timeout::STALE_LINE`].
+fn stale_prompt_hook(
+    env: &Env,
+    session: Option<&str>,
+    source: Option<&str>,
+    st: &Settings,
+) -> Option<&'static str> {
+    let p = st.preprocess.filter(|p| p.on && st.on(Kind::Prompt))?;
+    let ms = agent_timeout::start(env, session, source);
+    if agent_timeout::fits(ms, agent_timeout::deep_wait_ms(p.budget_ms)) {
+        return None;
+    }
+    env.log(
+        "препроцессинг: срок хука запроса у агента не вмещает ожидание справки — строка \
+             «обновите хуки» в дайджесте",
+    );
+    Some(agent_timeout::STALE_LINE)
 }
 
 /// Срок `POST /sessions {id, holdout: true}` внутри бюджета `session-start`, мс.

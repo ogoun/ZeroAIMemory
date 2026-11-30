@@ -8682,3 +8682,295 @@ fn kimi_snapshot_from_wire_by_session_index() {
     assert_eq!(v["data"]["files"], json!(["hello.txt"]), "{v}");
     assert_eq!(v["data"]["commands"][0]["cmd"], "ls -la", "{v}");
 }
+
+// M8.4 §3: локальный препроцессинг запроса — `deep`, промпт до 16 КиБ, ожидание по `budget_ms`,
+// срок хука запроса у агента.
+
+/// Справка препроцессинга заглушки ([`preprocess_stub`]).
+const BRIEF: &str =
+    "ZeroAIMemory: к запросу — локальный препроцессинг (1 шаг, 1 источник, выбрано 1).";
+/// Обычная подсказка заглушки к запросу без `deep`.
+const HINT: &str = "ZeroAIMemory: подсказка.";
+/// Начало строки дайджеста «срок хука запроса у агента старый» (`agent_timeout::STALE_LINE`).
+const STALE: &str = "ZeroAIMemory: препроцессинг включён, но срок хука запроса у агента старый";
+
+/// Заглушка сервера с препроцессингом: `/recall(session_start)` — дайджест «Дайджест.» и
+/// `hooks.preprocess {on, budget_ms}`; `/recall(prompt)` через `delay` — справка [`BRIEF`] (с
+/// `deep`) или обычная подсказка [`HINT`]; прочее — `{}`.
+fn preprocess_stub(on: bool, budget_ms: u64, delay: Duration) -> (String, common::Seen) {
+    common::stub_body(std::sync::Arc::new(
+        move |_: &str, p: &str, _: usize, b: &Value| {
+            if p != "/api/v1/recall" {
+                return (200, "{}".to_string(), Duration::ZERO);
+            }
+            if b["event"] == "session_start" {
+                let v = json!({"text": "Дайджест.", "items": [],
+                    "hooks": {"preprocess": {"on": on, "budget_ms": budget_ms}}});
+                return (200, v.to_string(), Duration::ZERO);
+            }
+            let v = if b["deep"] == true {
+                json!({"text": BRIEF, "items": [], "preprocess": {"outcome": "ok", "steps": 1,
+                    "sources": 1, "selected": 1, "model_ms": 10, "model_tokens": 100}})
+            } else {
+                json!({"text": HINT, "items": []})
+            };
+            (200, v.to_string(), delay)
+        },
+    ))
+}
+
+/// Хук запроса Claude Code в `.claude/settings.json` проекта со сроком `timeout` с (как пишет
+/// `zam init`); `None` — без срока.
+fn claude_prompt_timeout(p: &Proj, timeout: Option<u32>) {
+    let mut h = json!({"type": "command", "command": "zam", "args": ["hook", "prompt"]});
+    if let Some(t) = timeout {
+        h["timeout"] = json!(t);
+    }
+    let s = json!({"hooks": {"UserPromptSubmit": [{"hooks": [h]}]}});
+    std::fs::create_dir_all(p.repo.join(".claude")).unwrap();
+    std::fs::write(p.repo.join(".claude/settings.json"), s.to_string()).unwrap();
+}
+
+/// `hooks.json` с `hooks.preprocess {on, budget_ms}`, как после `session-start`; `None` — без поля
+/// (кэш старого сервера).
+fn write_preprocess(p: &Proj, server: &str, pre: Option<(bool, u64)>) {
+    let mut c = json!({"fetched_at": now_rfc(), "server": server, "hooks": {}});
+    if let Some((on, budget_ms)) = pre {
+        c["preprocess"] = json!({"on": on, "budget_ms": budget_ms});
+    }
+    std::fs::create_dir_all(p.cache()).unwrap();
+    std::fs::write(p.cache().join("hooks.json"), c.to_string()).unwrap();
+}
+
+/// Тела `POST /recall {event: "prompt"}`, принятые заглушкой, по порядку.
+fn prompt_bodies(seen: &common::Seen) -> Vec<Value> {
+    seen.lock()
+        .unwrap()
+        .iter()
+        .filter(|(m, p, b)| m == "POST" && p == "/api/v1/recall" && b["event"] == "prompt")
+        .map(|(_, _, b)| b.clone())
+        .collect()
+}
+
+/// Последнее тело `POST /recall {event: "prompt"}`.
+fn last_prompt(seen: &common::Seen) -> Value {
+    prompt_bodies(seen).pop().expect("нет /recall(prompt)")
+}
+
+/// M8.4 §3: `deep: true` и промпт до 16 КиБ — только при `hooks.preprocess.on` (кэш `hooks.json`)
+/// и сроке хука запроса у агента 130 с; препроцессинг выключен или кэш старого сервера без поля —
+/// прежний запрос (без `deep`, промпт до 2 КиБ); пересланное сообщение — без `/recall`.
+#[test]
+fn prompt_deep_only_with_preprocess_on() {
+    let _g = serial();
+    let (url, seen) = preprocess_stub(true, 5000, Duration::ZERO);
+    let p = Proj::new("pre-deep", &url, "zam_x");
+    claude_prompt_timeout(&p, Some(130));
+    // ≈ 44 КиБ UTF-8
+    let long = "почему квазар светит так ярко? ".repeat(800);
+    let pr = p.ev("UserPromptSubmit", "pd-1", json!({"prompt": long}));
+    let run = |ev: &Value| {
+        p.hook_content(&url, "prompt", "claude", ev.to_string().as_bytes())
+            .0
+    };
+    write_preprocess(&p, &url, Some((true, 5000)));
+    assert_eq!(context(&run(&pr), "UserPromptSubmit"), BRIEF);
+    let b = last_prompt(&seen);
+    assert_eq!(b["deep"], true, "{b}");
+    let sent = b["prompt"].as_str().unwrap();
+    assert!(
+        (16 * 1024 - 4..=16 * 1024).contains(&sent.len()),
+        "{}",
+        sent.len()
+    );
+    assert!(long.trim().starts_with(sent));
+    // выключен; кэш старого сервера без `hooks.preprocess` — прежний запрос
+    for pre in [Some((false, 5000)), None] {
+        write_preprocess(&p, &url, pre);
+        assert_eq!(context(&run(&pr), "UserPromptSubmit"), HINT, "{pre:?}");
+        let b = last_prompt(&seen);
+        assert!(b.get("deep").is_none(), "{pre:?}: {b}");
+        assert!(b["prompt"].as_str().unwrap().len() <= 2048, "{pre:?}");
+    }
+    // пересланное сообщение (отчёт субагента) — без `/recall` и при включённом препроцессинге
+    write_preprocess(&p, &url, Some((true, 5000)));
+    let n = prompt_bodies(&seen).len();
+    let relayed = p.ev(
+        "UserPromptSubmit",
+        "pd-1",
+        json!({"prompt": "[Subagent hand-back] готово: квазар светит"}),
+    );
+    empty(&run(&relayed));
+    assert_eq!(prompt_bodies(&seen).len(), n);
+}
+
+/// M8.4 §3: с препроцессингом хук ждёт ответ `budget_ms + 1500` мс от своего старта — справка
+/// через 1,2 с приходит при бюджете хука 250 мс; сервер не уложился и в этот срок — тишина, хук
+/// выходит по сроку; без препроцессинга тот же медленный сервер — тишина в прежнем бюджете.
+#[test]
+fn prompt_deep_waits_budget() {
+    let _g = serial();
+    let (url, _) = preprocess_stub(true, 1000, Duration::from_millis(1200));
+    let p = Proj::new("pre-wait", &url, "zam_x");
+    claude_prompt_timeout(&p, Some(130));
+    write_preprocess(&p, &url, Some((true, 1000)));
+    let pr = p.ev(
+        "UserPromptSubmit",
+        "pw-1",
+        json!({"prompt": "почему квазар светит так ярко"}),
+    );
+    // бюджет продукта (без `ZAM_TEST_HOOK_BUDGET_MS`): ожидание справки — 2,5 с
+    let (o, d) = p.hook_at(&url, "prompt", "claude", pr.to_string().as_bytes());
+    assert_eq!(
+        context(&o, "UserPromptSubmit"),
+        BRIEF,
+        "hooks.log: {}",
+        p.log()
+    );
+    assert!(
+        d >= Duration::from_millis(1200) && d < Duration::from_millis(3500),
+        "{d:?}"
+    );
+    // ответ через 3,5 с — позже срока 2,5 с: тишина, выход по сроку
+    let (slow, _) = preprocess_stub(true, 1000, Duration::from_millis(3500));
+    let q = Proj::new("pre-wait-slow", &slow, "zam_x");
+    claude_prompt_timeout(&q, Some(130));
+    write_preprocess(&q, &slow, Some((true, 1000)));
+    let qr = q.ev(
+        "UserPromptSubmit",
+        "pw-2",
+        json!({"prompt": "почему квазар светит так ярко"}),
+    );
+    let (o, d) = q.hook_at(&slow, "prompt", "claude", qr.to_string().as_bytes());
+    empty(&o);
+    assert!(
+        d >= Duration::from_millis(2400) && d < Duration::from_millis(3470),
+        "{d:?}"
+    );
+    assert!(q.log().contains("recall(prompt):"), "{}", q.log());
+    // без препроцессинга — прежний бюджет хука
+    write_preprocess(&q, &slow, Some((false, 1000)));
+    let (o, d) = q.hook_best(&slow, "prompt", "claude", qr.to_string().as_bytes());
+    empty(&o);
+    assert!(d <= max_inner("prompt"), "{d:?}");
+}
+
+/// M8.4 §3: срок хука запроса у агента 2 с (хуки до `zam init` 0.0.25) или без срока при
+/// включённом препроцессинге — `deep` не уходит (прежний запрос), а дайджест старта начинается
+/// строкой «обновите хуки»; срок закреплён за сессией на её старте: `zam init` посреди сессии не
+/// меняет её запросов, новая сессия — с `deep`, без строки; сессия без закрепления — срок из
+/// файлов сейчас. Codex и Kimi Code — срок из своих файлов (Kimi: строка — с первым запросом).
+#[test]
+fn prompt_old_agent_timeout_no_deep_and_digest_line() {
+    let _g = serial();
+    let (url, seen) = preprocess_stub(true, 5000, Duration::ZERO);
+    let p = Proj::new("pre-old", &url, "zam_x");
+    claude_prompt_timeout(&p, Some(2));
+    let start = |agent: &str, q: &Proj, s: &str| {
+        let ev = q.ev("SessionStart", s, json!({"source": "startup"}));
+        q.hook_content(&url, "session-start", agent, ev.to_string().as_bytes())
+            .0
+    };
+    let ask = |agent: &str, q: &Proj, s: &str| {
+        let ev = q.ev(
+            "UserPromptSubmit",
+            s,
+            json!({"prompt": "почему квазар светит так ярко"}),
+        );
+        let o = q
+            .hook_content(&url, "prompt", agent, ev.to_string().as_bytes())
+            .0;
+        (context(&o, "UserPromptSubmit"), last_prompt(&seen))
+    };
+    let c = context(&start("claude", &p, "po-1"), "SessionStart");
+    assert!(
+        c.starts_with(STALE) && c.contains("`zam init`") && c.ends_with("\nДайджест."),
+        "{c}"
+    );
+    let pin: Value = serde_json::from_str(
+        &std::fs::read_to_string(p.session_file("hookto", "po-1", ".json").unwrap()).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(pin, json!({"agent": "claude-code", "timeout_ms": 2000}));
+    let (o, b) = ask("claude", &p, "po-1");
+    assert_eq!(o, HINT);
+    assert!(b.get("deep").is_none(), "{b}");
+    assert!(b["prompt"].as_str().unwrap().len() <= 2048);
+    assert!(
+        p.log()
+            .contains("препроцессинг: срок хука запроса у агента 2000 мс"),
+        "{}",
+        p.log()
+    );
+    // `zam init` посреди сессии: агент держит срок с её старта — запросы сессии без `deep`, и
+    // после сжатия контекста (тот же процесс агента) тоже
+    claude_prompt_timeout(&p, Some(130));
+    assert!(ask("claude", &p, "po-1").1.get("deep").is_none());
+    let ev = p.ev("SessionStart", "po-1", json!({"source": "compact"}));
+    let o = p
+        .hook_content(&url, "session-start", "claude", ev.to_string().as_bytes())
+        .0;
+    assert!(context(&o, "SessionStart").starts_with(STALE));
+    assert!(ask("claude", &p, "po-1").1.get("deep").is_none());
+    // новая сессия — новый срок: без строки, с `deep`
+    let c = context(&start("claude", &p, "po-2"), "SessionStart");
+    assert_eq!(c, "Дайджест.");
+    let (o, b) = ask("claude", &p, "po-2");
+    assert_eq!(o, BRIEF);
+    assert_eq!(b["deep"], true, "{b}");
+    // сессия без закрепления (началась до обновления `zam`) — срок из файлов сейчас
+    assert_eq!(ask("claude", &p, "po-3").1["deep"], true);
+    // хук запроса без срока — срок неизвестен: строка и без `deep`
+    claude_prompt_timeout(&p, None);
+    assert!(context(&start("claude", &p, "po-4"), "SessionStart").starts_with(STALE));
+    assert!(ask("claude", &p, "po-4").1.get("deep").is_none());
+    // Codex: `.codex/hooks.json` корня проекта
+    let q = Proj::new("pre-old-codex", &url, "zam_x");
+    let codex = |t: u32| {
+        let h = json!({"hooks": {"UserPromptSubmit": [{"hooks": [{"type": "command",
+            "command": "zam hook prompt --agent codex", "timeout": t}]}]}});
+        std::fs::create_dir_all(q.repo.join(".codex")).unwrap();
+        std::fs::write(q.repo.join(".codex/hooks.json"), h.to_string()).unwrap();
+    };
+    codex(2);
+    assert!(context(&start("codex", &q, "pc-1"), "SessionStart").starts_with(STALE));
+    assert!(ask("codex", &q, "pc-1").1.get("deep").is_none());
+    codex(130);
+    assert_eq!(
+        context(&start("codex", &q, "pc-2"), "SessionStart"),
+        "Дайджест."
+    );
+    assert_eq!(ask("codex", &q, "pc-2").1["deep"], true);
+    // Kimi Code: `[[hooks]]` пользовательского `config.toml`; дайджест — с первым запросом
+    let k = Proj::new("pre-old-kimi", &url, "zam_x");
+    let kimi = k.repo.parent().unwrap().join("kimi-home");
+    std::fs::create_dir_all(&kimi).unwrap();
+    let kimi_cfg = |t: u32| {
+        let text = format!(
+            "[[hooks]]\nevent = \"UserPromptSubmit\"\ncommand = \"zam hook prompt --agent kimi\"\n\
+             timeout = {t}\n"
+        );
+        std::fs::write(kimi.join("config.toml"), text).unwrap();
+    };
+    let kimi_round = |s: &str| {
+        let ev = |e: &str, extra: Value| kimi_ev(&k.repo, e, s, extra);
+        let st = ev("SessionStart", json!({"source": "startup"}));
+        assert_eq!(ok(&hook_kimi(&k, "session-start", &st, &kimi)), "");
+        let pr = ev(
+            "UserPromptSubmit",
+            json!({"prompt": [{"type": "text", "text": "почему квазар светит так ярко"}]}),
+        );
+        (ok(&hook_kimi(&k, "prompt", &pr, &kimi)), last_prompt(&seen))
+    };
+    kimi_cfg(2);
+    let (o, b) = kimi_round("pk-1");
+    assert!(
+        o.starts_with(STALE) && o.contains("Дайджест.") && o.contains(HINT),
+        "{o}"
+    );
+    assert!(b.get("deep").is_none(), "{b}");
+    kimi_cfg(130);
+    let (o, b) = kimi_round("pk-2");
+    assert!(!o.contains(STALE) && o.contains(BRIEF), "{o}");
+    assert_eq!(b["deep"], true, "{b}");
+}
