@@ -90,6 +90,7 @@ pub const FEATURES: &[&str] = &[
     "rules_thresholds",
     "purge",
     "token_scope",
+    "preprocess",
 ];
 
 /// Версии компонентов, которые узнаются один раз при старте (`AppState::components`).
