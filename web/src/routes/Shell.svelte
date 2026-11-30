@@ -199,14 +199,15 @@
   }
 
   /** Разделы администрирования (подменю «Пользователи», «Решения», «Настройки», «Внутренние работы»,
-   * «Копии», «Аудит»). */
+   * «Копии», «Аудит», «Очистка»). */
   const isAdmin = (r: Route) =>
     r.name === 'admin' ||
     r.name === 'solutions' ||
     r.name === 'settings' ||
     r.name === 'adminworks' ||
     r.name === 'backups' ||
-    r.name === 'audit';
+    r.name === 'audit' ||
+    r.name === 'purge';
 
   // Пространство открытого журнала: имя и вид — для заголовка и вкладок журналов.
   let journalSpaces = $state<{ user: string; spaces: Space[] } | null>(null);
@@ -562,6 +563,7 @@
           <a href={href({ name: 'adminworks' })} aria-current={route.name === 'adminworks' ? 'page' : undefined}>Внутренние работы</a>
           <a href={href({ name: 'backups' })} aria-current={route.name === 'backups' ? 'page' : undefined}>Копии</a>
           <a href={href({ name: 'audit' })} aria-current={route.name === 'audit' ? 'page' : undefined}>Аудит</a>
+          <a href={href({ name: 'purge' })} aria-current={route.name === 'purge' ? 'page' : undefined}>Очистка</a>
         </nav>
         <!-- плашка `no_recent_backup` (§5.6 п. 3): на «Копиях» то же — текстом страницы -->
         {#if route.name !== 'backups'}<BackupBanner key={nav} {onexpired} />{/if}
@@ -591,6 +593,15 @@
             <p class="muted">Загрузка…</p>
           {:then { default: Audit }}
             <Audit {users} {onexpired} />
+          {:catch e}
+            <LazyFail error={e} />
+          {/await}
+        {:else if route.name === 'purge'}
+          <!-- очистка истории (M8.2 §2.4) — ленивый чанк -->
+          {#await import('./Purge.svelte')}
+            <p class="muted">Загрузка…</p>
+          {:then { default: Purge }}
+            <Purge {users} {onexpired} />
           {:catch e}
             <LazyFail error={e} />
           {/await}
