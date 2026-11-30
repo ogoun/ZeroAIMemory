@@ -277,6 +277,38 @@ mod tests {
         }
     }
 
+    /// M8.4 §3: хук запроса со сроком 130 с (в пределах схемы Kimi 1–600) заменяет прежнюю нашу
+    /// запись со сроком 2 с; чужой хук того же события остаётся.
+    #[test]
+    fn prompt_hook_timeout_upgraded() {
+        let ours = parse_fragment(
+            "[[hooks]]\nevent = \"UserPromptSubmit\"\ncommand = \"zam hook prompt --agent kimi\"\n\
+             timeout = 130\n",
+        )
+        .unwrap();
+        assert_eq!(ours[0].timeout, Some(130));
+        let old = "[[hooks]]\nevent = \"UserPromptSubmit\"\ncommand = \"my-guard\"\ntimeout = 5\n\n\
+                   [[hooks]]\nevent = \"UserPromptSubmit\"\ncommand = \"zam hook prompt --agent kimi\"\n\
+                   timeout = 2\n";
+        let new = merge(Some(old), &ours).unwrap();
+        let doc: toml::Table = toml::from_str(&new).unwrap();
+        let hooks = doc["hooks"].as_array().unwrap();
+        let t: Vec<(&str, i64)> = hooks
+            .iter()
+            .map(|h| {
+                (
+                    h["command"].as_str().unwrap(),
+                    h["timeout"].as_integer().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            t,
+            [("my-guard", 5), ("zam hook prompt --agent kimi", 130)],
+            "{new}"
+        );
+    }
+
     /// Чужие записи и настройки целы и на своих местах, наши — заменены; повтор — без изменений.
     #[test]
     fn merge_keeps_foreign_and_is_idempotent() {

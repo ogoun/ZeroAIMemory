@@ -265,8 +265,16 @@ pub const KIMI_POST_TOOL: &str = "^(Read|Write|Edit|Bash|mcp__zeroaimemory__memo
 /// Matcher `PostToolUseFailure` Kimi Code — как у Claude Code: ошибки команд.
 pub const KIMI_POST_TOOL_FAILURE: &str = "^Bash$";
 
+/// Срок хука запроса `UserPromptSubmit` у агента, с (M8.4 §3): хук с локальным препроцессингом
+/// ждёт справку `budget_ms + 1500` мс (`budget_ms` — до 120 с), агент — не дольше, чем хук сам
+/// себя ограничивает; без препроцессинга хук укладывается в прежние 250 мс, и агент ждёт
+/// столько, сколько хук работает. До M8.4 — 2 с: такой срок хук находит в файле агента и
+/// препроцессинг не запрашивает (`zam-cli`, `hook::agent_timeout`).
+pub const PROMPT_HOOK_TIMEOUT_S: u32 = 130;
+
 /// Фрагмент `.claude/settings.json` (§15.5, M4.5 §11): exec form, `timeout` в секундах — 1 у
-/// `pre-tool` и `post-tool` успеха (бюджет 50 мс, без сети), 2 у остальных. Ошибка инструмента
+/// `pre-tool` и `post-tool` успеха (бюджет 50 мс, без сети), [`PROMPT_HOOK_TIMEOUT_S`] у
+/// `prompt` (M8.4 §3), 2 у остальных. Ошибка инструмента
 /// — `PostToolUseFailure`, успех — `PostToolUse`; обе — одна команда `post-tool`. Снимок сессии
 /// (M6 §8а): `PostCompact` (конспект сжатия) и `SessionEnd` (снимок и `ended_at`) — тоже
 /// `checkpoint`, без вывода.
@@ -274,7 +282,7 @@ pub fn claude_settings() -> Value {
     let h = claude_hook;
     json!({"hooks": {
         "SessionStart": group(None, h("session-start", 2)),
-        "UserPromptSubmit": group(None, h("prompt", 2)),
+        "UserPromptSubmit": group(None, h("prompt", PROMPT_HOOK_TIMEOUT_S)),
         "PreToolUse": group(Some(CLAUDE_PRE_TOOL), h("pre-tool", 1)),
         "PostToolUse": group(Some(CLAUDE_POST_TOOL), h("post-tool", 1)),
         "PostToolUseFailure": group(Some("Bash"), h("post-tool", 2)),
@@ -286,7 +294,7 @@ pub fn claude_settings() -> Value {
     }})
 }
 
-/// Фрагмент `.codex/hooks.json`: тот же состав с `--agent codex`; `post-tool` — на
+/// Фрагмент `.codex/hooks.json`: тот же состав и сроки с `--agent codex`; `post-tool` — на
 /// `PostToolUse` (у Codex нет `PostToolUseFailure`: ошибка и успех различаются по
 /// `tool_response`), правки файлов Codex — инструмент `apply_patch` (matcher — regex)
 /// **[решение контроллера T11-b]**; `SubagentStart` — пакет под задачу (M4.5 §9.4); `SessionEnd`
@@ -295,7 +303,7 @@ pub fn codex_hooks() -> Value {
     let h = codex_hook;
     json!({"hooks": {
         "SessionStart": group(None, h("session-start", 2)),
-        "UserPromptSubmit": group(None, h("prompt", 2)),
+        "UserPromptSubmit": group(None, h("prompt", PROMPT_HOOK_TIMEOUT_S)),
         "PreToolUse": group(Some(CODEX_TOOLS), h("pre-tool", 1)),
         "PostToolUse": group(Some(CODEX_TOOLS), h("post-tool", 2)),
         "SubagentStart": group(None, h("subagent-start", 2)),
@@ -306,11 +314,12 @@ pub fn codex_hooks() -> Value {
 }
 
 /// Записи `[[hooks]]` Kimi Code (M8): событие, matcher, команда `zam hook <kind> --agent kimi` и
-/// тайм-аут, с — как у Claude Code (1 у `pre-tool` и `post-tool` успеха, 2 у остальных).
+/// тайм-аут, с — как у Claude Code (1 у `pre-tool` и `post-tool` успеха,
+/// [`PROMPT_HOOK_TIMEOUT_S`] у `prompt`, 2 у остальных).
 pub fn kimi_hooks() -> Vec<(&'static str, Option<&'static str>, &'static str, u32)> {
     vec![
         ("SessionStart", None, "session-start", 2),
-        ("UserPromptSubmit", None, "prompt", 2),
+        ("UserPromptSubmit", None, "prompt", PROMPT_HOOK_TIMEOUT_S),
         ("PreToolUse", Some(KIMI_PRE_TOOL), "pre-tool", 1),
         ("PostToolUse", Some(KIMI_POST_TOOL), "post-tool", 1),
         (
