@@ -57,8 +57,8 @@ export interface PreprocessPatch<C = unknown> {
 
 /** Умолчания сервера (значение, равное умолчанию, сервер не хранит). */
 export const PRE_DEFAULTS: Record<PreprocessNumber, number> = {
-  budget_ms: 30_000,
-  max_steps: 3,
+  budget_ms: 12_000,
+  max_steps: 1,
   out_tokens: 1200,
   min_prompt_chars: 24,
 };
@@ -146,7 +146,7 @@ export type PreprocessField = PreprocessNumber | 'enabled' | 'model';
 /** Название поля в тексте ошибки. */
 export const PRE_FIELD_TITLE: Record<PreprocessNumber, string> = {
   budget_ms: 'Бюджет времени',
-  max_steps: 'Шагов поиска',
+  max_steps: 'Обращений к модели',
   out_tokens: 'Размер справки',
   min_prompt_chars: 'Порог длины запроса',
 };
@@ -166,12 +166,12 @@ export function rangeText(k: PreprocessNumber): string {
   }
 }
 
-/** Умолчания строкой — подпись кнопки «По умолчанию»: «30 с, 3 шага, 1 200 токенов, 24 символа». */
+/** Умолчания строкой — подпись кнопки «По умолчанию»: «12 с, 1 обращение, 1 200 токенов, 24 символа». */
 export function defaultsText(): string {
   const d = PRE_DEFAULTS;
   return [
     `${num(msToSeconds(d.budget_ms))} с`,
-    `${num(d.max_steps)} ${plural(d.max_steps, 'шаг', 'шага', 'шагов')}`,
+    `${num(d.max_steps)} ${plural(d.max_steps, 'обращение', 'обращения', 'обращений')}`,
     `${num(d.out_tokens)} ${plural(d.out_tokens, 'токен', 'токена', 'токенов')}`,
     `${num(d.min_prompt_chars)} ${plural(d.min_prompt_chars, 'символ', 'символа', 'символов')}`,
   ].join(', ');
@@ -339,13 +339,15 @@ export interface PreprocessSummary {
 /** Вид строки журнала. */
 export const PREPROCESS_KIND = 'preprocess';
 
-/** Итог строки препроцессинга: справка выдана, не уложилась в срок, ошибка модели (с классом),
- * ничего не нашлось. При сроке и ошибке агент получил обычные подсказки — это сказано в пояснении
+/** Итог строки препроцессинга: справка выдана, справка без вердикта модели (`fallback`), не
+ * уложилась в срок, ошибка модели (с классом), ничего не нашлось. При сроке и ошибке агент получил обычные подсказки — это сказано в пояснении
  * журнала, не в каждой строке. */
 export function preprocessOutcomeText(outcome: string, reason?: string | null, http?: number | null): string {
   switch (outcome) {
     case 'ok':
       return 'справка выдана';
+    case 'fallback':
+      return 'справка без модели (модель не ответила в срок)';
     case 'timeout':
       return 'не уложилась в срок';
     case 'empty':

@@ -96,7 +96,7 @@ test('numbers_patch', () => {
   assert.deepEqual(bad, {
     errors: {
       budget_ms: 'Бюджет времени — от 5 до 120 с.',
-      max_steps: 'Шагов поиска — целое число, от 1 до 12.',
+      max_steps: 'Обращений к модели — целое число, от 1 до 12.',
       out_tokens: `Размер справки — целое число, от 300 до ${num(4000)} токенов.`,
       min_prompt_chars: `Порог длины запроса — от 0 до ${num(2000)} символов.`,
     },
@@ -109,7 +109,7 @@ test('numbers_patch', () => {
 test('server_field_error', () => {
   // 422 вне диапазона — у поля, бюджет — в секундах
   assert.deepEqual(fieldError('preprocess.budget_ms: от 5000 до 120000'), { field: 'budget_ms', text: 'Бюджет времени — от 5 до 120 с.' });
-  assert.deepEqual(fieldError('preprocess.max_steps: от 1 до 12'), { field: 'max_steps', text: 'Шагов поиска — от 1 до 12.' });
+  assert.deepEqual(fieldError('preprocess.max_steps: от 1 до 12'), { field: 'max_steps', text: 'Обращений к модели — от 1 до 12.' });
   // 400 не того типа
   assert.deepEqual(fieldError('preprocess.out_tokens: целое число'), {
     field: 'out_tokens',
