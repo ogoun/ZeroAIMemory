@@ -592,7 +592,7 @@ fn doc_in_human(c: &Connection, id: Id) -> Result<bool, StoreError> {
 
 /// Документ скрыт или откреплён: точки убираются (`delete`). Human-документу `delete` нужен,
 /// только если у него есть активное задание (снять незавершённое извлечение).
-fn enqueue_doc_delete(c: &Connection, id: Id, now: &str) -> Result<(), StoreError> {
+pub(crate) fn enqueue_doc_delete(c: &Connection, id: Id, now: &str) -> Result<(), StoreError> {
     if !doc_in_human(c, id)? || has_active_target(c, att_ref(id))? {
         enqueue_doc(c, id, JobOp::Delete, now)?;
     }

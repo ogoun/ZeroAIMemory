@@ -13,7 +13,8 @@
 //! ночной проверки памяти, её прогоны и результаты (`probes`, `check_runs`, `check_results`; M7.3),
 //! предложения человеку — кандидаты в Rules (`proposals`; M7.3), контрольные суммы миграций
 //! (`zam_migrations`), открытие без изменений и сверка схемы с эталоном ([`inspect`]; M7.4),
-//! сборщик мусора блобов и замок блобов пользователя ([`blob_gc`]; M7.4).
+//! сборщик мусора блобов и замок блобов пользователя ([`blob_gc`]; M7.4), очистка истории
+//! администратором ([`purge`]; M8.2).
 
 pub mod access;
 pub mod archive;
@@ -44,6 +45,7 @@ pub mod nodes;
 pub mod paths;
 pub mod probes;
 pub mod proposals;
+pub mod purge;
 pub mod questions;
 mod schema_repair;
 pub mod search;
@@ -174,6 +176,10 @@ pub use nodes::{
 };
 pub use nodes::{apply_ops, apply_ops_tracking, patch_note_prepared, patch_replayed};
 pub use paths::{NodePath, path_ancestors};
+pub use purge::{
+    PURGE_AUDIT_ACTION, PURGE_BATCH_ROWS, PurgeCond, PurgeCounts, PurgeKind, purge, purge_audit,
+    purge_audit_preview, purge_preview,
+};
 pub use questions::{
     ANSWER_TEXT_MAX_CHARS, Answer, AnswerBy, Answered, Channel, NewAnswer, OPTION_KEY_MAX_CHARS,
     OPTION_TEXT_MAX_CHARS, OPTIONS_MAX, QOption, QUESTION_DUPLICATES_MAX, QuestionCandidate,

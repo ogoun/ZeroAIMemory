@@ -136,8 +136,9 @@ pub async fn update_note_keyed(
 /// Для операции с секцией сравниваются байты секции в `base_rev` и в текущей
 /// ревизии (до применения всей цепочки): различаются (или секция есть только в
 /// одной из них) → `SectionChanged`. При `base_rev == current_rev` проверка не
-/// нужна; `Append` и `Prepend` применяются всегда. `base_rev` новее текущей →
-/// `RevMismatch`, такой ревизии нет → `NotFound`. Любая ошибка — ничего не записано.
+/// нужна; `Append` и `Prepend` применяются всегда. `base_rev` новее текущей или снята очисткой
+/// истории (M8.2) → `RevMismatch`, номер меньше 1 → `NotFound`. Любая ошибка — ничего не
+/// записано.
 pub async fn patch_note(
     db: &Db,
     id: Id,
@@ -360,7 +361,13 @@ fn patch_tx(
     let base = if base_rev == cur_rev {
         None
     } else {
-        Some(revision_text(tx, id, base_rev)?)
+        match revision_text(tx, id, base_rev) {
+            Ok(t) => Some(t),
+            // база снята очисткой истории (M8.2 §2.3) — обычный конфликт ревизии с текущим
+            // текстом, а не «не найдено» **[решение исполнителя M8.2]**
+            Err(StoreError::NotFound) if base_rev >= 1 => return Err(rev_mismatch(tx, &node)?),
+            Err(e) => return Err(e.into()),
+        }
     };
     let text = apply_ops(base.as_deref(), &current, cur_rev, ops)?;
     if text.len() > max_bytes {
