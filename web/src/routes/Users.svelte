@@ -4,10 +4,13 @@
   // Новый пользователь или токен — сразу «Подключение агента» (§15.5) с окном токена. Новый
   // пользователь и выдача токена — формы на виду (M7.3, §6.14 правило А); «Пароль пользователя» и
   // «Закрыть вход» — окна `Prompt` на общем каркасе `FormDialog`; «Отозвать» токен необратим —
-  // окно-подтверждение `danger`, фокус на «Отмена» (правило Д).
+  // окно-подтверждение `danger`, фокус на «Отмена» (правило Д). M8.2 §1.5: у выдачи токена — блок
+  // «Доступ» (проекты пользователя и глобальная область), в списке токенов — колонка «Доступ».
   import { onMount } from 'svelte';
   import Prompt, { type Ask } from '../components/Prompt.svelte';
   import TokenNameField from '../components/TokenNameField.svelte';
+  import LazyFail from '../components/LazyFail.svelte';
+  import type ScopeField from '../components/TokenScopeField.svelte';
   import TokenTable from '../components/TokenTable.svelte';
   import {
     ApiError,
@@ -20,6 +23,7 @@
     setUserPassword,
     type Access,
     type TokenInfo,
+    type TokenScopeReq,
     type User,
   } from '../lib/api';
   import { openAgentSetup } from '../lib/agentSetup';
@@ -37,6 +41,9 @@
   /** Ошибка поля «Название токена» (пустое; M7.6 §9.1, решение координатора 141). */
   let nameError = $state('');
   let nameInput = $state<HTMLInputElement>();
+  /** Блок «Доступ» (M8.2 §1.5): область выпускаемого токена, `null` — «всё». */
+  let tokenScope = $state<TokenScopeReq | null>(null);
+  let scopeField = $state<ScopeField>();
   let error = $state('');
   let notice = $state('');
   let ask = $state<Ask | null>(null);
@@ -80,9 +87,11 @@
       nameInput?.focus();
       return;
     }
+    if (scopeField && !scopeField.check()) return;
     return guard(async () => {
-      const t = await issueToken(userId, tokenName, tokenAccess);
+      const t = await issueToken(userId, tokenName, tokenAccess, tokenScope);
       tokenName = '';
+      scopeField?.reset();
       openAgentSetup(userId, t);
     });
   }
@@ -213,8 +222,14 @@
                 {#if !u.disabled_at}
                   <form class="token-form" onsubmit={(e) => addToken(e, u.id)} novalidate aria-label="Выпуск токена">
                     <TokenNameField bind:value={tokenName} bind:input={nameInput} error={nameError} oninput={() => (nameError = '')} />
+                    <!-- блок «Доступ» — ленивым чанком: страница в стартовой загрузке, блок — нет -->
+                    {#await import('../components/TokenScopeField.svelte') then { default: TokenScopeField }}
+                      <TokenScopeField bind:this={scopeField} bind:scope={tokenScope} user={u.id} />
+                    {:catch e}
+                      <LazyFail error={e} label="Блок «Доступ» не загрузился" />
+                    {/await}
                     <div class="row">
-                      <select bind:value={tokenAccess} aria-label="Доступ">
+                      <select bind:value={tokenAccess} aria-label="Режим доступа">
                         <option value="rw">rw (чтение и запись)</option>
                         <option value="ro">ro (только чтение)</option>
                       </select>

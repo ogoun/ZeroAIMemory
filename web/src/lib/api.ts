@@ -1,6 +1,8 @@
 // Клиент REST API. Пути относительные: разрешаются от <base href>, который подставляет сервер.
 import { ApiError, apiError } from './apiError';
 import { changesCounts } from './counts';
+import type { TokenScopeInfo, TokenScopeReq } from './tokenScope';
+export type { TokenScopeInfo, TokenScopeReq } from './tokenScope';
 // только тип: REST страниц M7.3 — ленивый модуль `worksApi.ts`, в стартовую загрузку он не идёт
 import type { WorksSettings } from './worksApi';
 
@@ -29,6 +31,9 @@ export interface TokenInfo {
   last_used_at: string | null;
   last_ip: string | null;
   revoked_at: string | null;
+  /** Область токена (M8.2 §1.3, признак `token_scope`): `null` (и у старого сервера — нет поля) —
+   * «всё»; иначе проекты с именами и признак глобальной области Knowledge. */
+  scope?: TokenScopeInfo | null;
 }
 
 export interface IssuedToken {
@@ -179,8 +184,9 @@ export const listTokens = (userId: string) =>
   call<TokenInfo[]>('GET', `admin/users/${userId}/tokens`);
 export const createUser = (name: string) =>
   call<{ user: User; token: IssuedToken }>('POST', 'admin/users', { name });
-export const issueToken = (userId: string, name: string, access: Access) =>
-  call<IssuedToken>('POST', `admin/users/${userId}/tokens`, { name, access });
+/** Выпуск токена пользователю `userId`; `scope` — область (M8.2), `null` — «всё» (поле не уходит). */
+export const issueToken = (userId: string, name: string, access: Access, scope: TokenScopeReq | null = null) =>
+  call<IssuedToken>('POST', `admin/users/${userId}/tokens`, scope ? { name, access, scope } : { name, access });
 export const revokeToken = (id: string) => call<void>('DELETE', `admin/tokens/${id}`);
 /** Администратор задаёт пароль входа в WebUI (≥ 10 символов, смена при первом входе). */
 export const setUserPassword = (userId: string, password: string) =>
@@ -195,8 +201,9 @@ export const clearUserPassword = (userId: string) =>
 export const changePassword = (old: string, next: string) =>
   call<void>('POST', 'auth/password', { old, new: next });
 export const listOwnTokens = () => call<TokenInfo[]>('GET', 'auth/tokens');
-export const issueOwnToken = (name: string, access: Access) =>
-  call<IssuedToken>('POST', 'auth/tokens', { name, access });
+/** Выпуск своего токена; `scope` — область (M8.2), `null` — «всё» (поле не уходит). */
+export const issueOwnToken = (name: string, access: Access, scope: TokenScopeReq | null = null) =>
+  call<IssuedToken>('POST', 'auth/tokens', scope ? { name, access, scope } : { name, access });
 export const revokeOwnToken = (id: string) => call<void>('DELETE', `auth/tokens/${q(id)}`);
 
 // ---- пространства и узлы (администратор — от имени пользователя `user`) ----
