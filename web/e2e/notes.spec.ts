@@ -250,7 +250,9 @@ test('doc_tabs_keyboard', async ({ page }) => {
   await expect(page.locator('.doc')).toBeVisible();
   await press('ArrowLeft', att);
   await press('Home', doc);
-  // Tab из вкладок — дальше по странице (на «Править»), а не по остальным вкладкам
+  // Tab из вкладок — дальше по странице (на «Экспорт…», затем «Править»; M8.6), а не по остальным вкладкам
+  await page.keyboard.press('Tab');
+  await expect(page.getByRole('button', { name: 'Экспорт…', exact: true })).toBeFocused();
   await page.keyboard.press('Tab');
   await expect(page.getByRole('button', { name: 'Править', exact: true })).toBeFocused();
 

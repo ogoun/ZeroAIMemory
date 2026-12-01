@@ -363,8 +363,9 @@ test('works_send_journal_no_text', async ({ page }) => {
   const calls = await human<{ calls: Call[] }>(page, 'GET', 'works/calls?days=1');
   for (const c of calls.calls) {
     expect(Object.keys(c).sort()).toEqual(
-      // `json_error` (M7.7) — причина неразобранного ответа без его текста, у разобранного — null
-      ['estimated', 'external', 'host', 'http_status', 'input_tokens', 'items', 'json_error', 'kind', 'model', 'ms', 'outcome', 'output_tokens', 'run', 'ts', 'work'].sort(),
+      // `json_error` (M7.7) — причина неразобранного ответа без его текста, у разобранного — null;
+      // `preprocess` (M8.4) — сводка запуска препроцессинга, у строк работ — null
+      ['estimated', 'external', 'host', 'http_status', 'input_tokens', 'items', 'json_error', 'kind', 'model', 'ms', 'outcome', 'output_tokens', 'preprocess', 'run', 'ts', 'work'].sort(),
     );
     expect(JSON.stringify(c)).not.toContain(MOCK_REPLY_MARK);
   }
