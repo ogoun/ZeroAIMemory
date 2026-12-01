@@ -1,4 +1,4 @@
-// Импорт архива пространства из WebUI (M7.2, спецификация M7 §5.7): пункт «Импорт (.zip)…» меню
+// Импорт архива пространства из WebUI (M7.2, спецификация M7 §5.7): пункт «Импорт архива (.zip)…» меню
 // пространства — у своих пространств и у администратора в пространства любого пользователя, у
 // участника решения его нет; диалог — файл, флаги, «Проверить без записи» и «Импортировать», ход
 // задания (опрос раз в секунду) и итог; отказы приёма — понятным текстом по коду ответа; после
@@ -102,7 +102,9 @@ async function closeMenu(page: Page) {
   await expect(page.getByRole('menu')).toHaveCount(0);
 }
 
-const IMPORT_ITEM = 'Импорт (.zip)…';
+const IMPORT_ITEM = 'Импорт архива (.zip)…';
+/** Импорт документов в заметки (M8.6) — у корня пространства перед «Экспорт (.zip)». */
+const DOCS_ITEM = 'Импорт…';
 
 /** Ответ на опрос задания `/imports/*` подставляет сценарий (`route`). */
 const isPoll = (u: URL) => /\/api\/v1\/spaces\/[^/]+\/imports\/[^/]+$/.test(u.pathname);
@@ -147,7 +149,7 @@ test('import_dialog_dry_run_then_import', async ({ page }) => {
 
   // администратор — в Knowledge другого пользователя
   const items = await menuOf(page, item, 'Knowledge');
-  await expect(items).toHaveText(['Новая заметка', 'Новая папка', 'Экспорт (.zip)', IMPORT_ITEM]);
+  await expect(items).toHaveText(['Новая заметка', 'Новая папка', DOCS_ITEM, 'Экспорт (.zip)', IMPORT_ITEM]);
   await page.getByRole('menuitem', { name: IMPORT_ITEM }).click();
   const dlg = page.getByRole('dialog', { name: 'Импорт архива' });
   await expect(dlg).toContainText(`«Knowledge» пользователя ${name}`);
@@ -282,11 +284,12 @@ test('import_menu_hidden_for_member', async ({ page, browser }) => {
   const uproblems = watch(up);
   await open(up);
   const t = tree(up);
-  await expect(await menuOf(up, t, 'Knowledge')).toHaveText(['Новая заметка', 'Новая папка', 'Экспорт (.zip)', IMPORT_ITEM]);
+  await expect(await menuOf(up, t, 'Knowledge')).toHaveText(['Новая заметка', 'Новая папка', DOCS_ITEM, 'Экспорт (.zip)', IMPORT_ITEM]);
   await closeMenu(up);
   await t.getByRole('button', { name: /^Solutions/ }).click();
   await expect(t.getByRole('button', { name: new RegExp(`^${sol}`) })).toContainText('участник rw');
-  await expect(await menuOf(up, t, sol)).toHaveText(['Новая заметка', 'Новая папка', 'Экспорт (.zip)']);
+  // импорт документов — запись заметок (как «Новая заметка»): участнику `rw` — есть
+  await expect(await menuOf(up, t, sol)).toHaveText(['Новая заметка', 'Новая папка', DOCS_ITEM, 'Экспорт (.zip)']);
   await closeMenu(up);
   await uc.close();
   expect(uproblems, uproblems.join('\n')).toEqual([]);
@@ -299,12 +302,12 @@ test('import_menu_hidden_for_member', async ({ page, browser }) => {
   await expect(await menuOf(page, m, 'Knowledge')).toContainText([IMPORT_ITEM]);
   await closeMenu(page);
   await m.getByRole('button', { name: /^Solutions/ }).click();
-  await expect(await menuOf(page, m, sol)).toHaveText(['Новая заметка', 'Новая папка', 'Экспорт (.zip)']);
+  await expect(await menuOf(page, m, sol)).toHaveText(['Новая заметка', 'Новая папка', DOCS_ITEM, 'Экспорт (.zip)']);
   await closeMenu(page);
   const o = userItem(page, ownerName);
   await o.getByRole('button', { name: `Развернуть ${ownerName}` }).click();
   await o.getByRole('button', { name: /^Solutions/ }).click();
-  await expect(await menuOf(page, o, sol)).toHaveText(['Новая заметка', 'Новая папка', 'Экспорт (.zip)', IMPORT_ITEM]);
+  await expect(await menuOf(page, o, sol)).toHaveText(['Новая заметка', 'Новая папка', DOCS_ITEM, 'Экспорт (.zip)', IMPORT_ITEM]);
   await closeMenu(page);
   expect(problems, problems.join('\n')).toEqual([]);
 });

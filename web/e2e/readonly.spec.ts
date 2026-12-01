@@ -164,8 +164,9 @@ const CHECKS: Check[] = [
     id: 'note',
     path: (u, s) => `#/u/${u}/s/${s.guid}/n/${s.note}`,
     ready: (p) => main(p).locator('.doc'),
-    writes: (p) => [btn(p, 'Править'), tree(p).getByRole('button', { name: `Действия: ${NOTE}`, exact: true })],
-    readOnly: (p) => [main(p).getByTestId('read-only')],
+    writes: (p) => [btn(p, 'Править')],
+    // «Экспорт…» заметки (M8.6) — чтение: и у `ro`
+    readOnly: (p) => [main(p).getByTestId('read-only'), btn(p, 'Экспорт…')],
   },
   {
     id: 'insights',
@@ -288,10 +289,14 @@ test('readonly_member_sees_no_write_actions', async ({ browser }) => {
           // строка заметки и подсказка — у кого просить запись
           await expect(main(p).getByTestId('read-only')).toHaveText('Только чтение: доступ выдан владельцем решения');
           await expect(main(p).getByTestId('read-only')).toHaveAttribute('title', HINT);
-          // дерево: у узлов меню нет, у пространства — только «Экспорт (.zip)»
+          // дерево: у пространства — только «Экспорт (.zip)», у заметки — только «Экспорт…» (M8.6)
           await expect(tree(p).getByRole('link', { name: NOTE })).toBeVisible();
           await tree(p).getByRole('button', { name: `Действия: ${SOLUTION}`, exact: true }).click();
           await expect(p.getByRole('menu').getByRole('menuitem')).toHaveText(['Экспорт (.zip)']);
+          await p.keyboard.press('Escape');
+          await expect(p.getByRole('menu')).toHaveCount(0);
+          await tree(p).getByRole('button', { name: `Действия: ${NOTE}`, exact: true }).click();
+          await expect(p.getByRole('menu').getByRole('menuitem')).toHaveText(['Экспорт…']);
           await p.keyboard.press('Escape');
           await expect(p.getByRole('menu')).toHaveCount(0);
           // история — просмотр без отката

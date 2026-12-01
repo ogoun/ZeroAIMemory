@@ -90,6 +90,8 @@ test('changes_counts_rule', () => {
     // решение по кандидату в Rules (M7.3 §6.7 пп. 4–5): «кандидаты: N» и заметки Rules
     ['POST', 'proposals/o:01ABC/accept'],
     ['POST', 'proposals/01ABC/decline'],
+    // импорт документов в заметки (M8.6): commit создаёт заметки
+    ['POST', 'spaces/knowledge/docs/import/commit'],
   ];
   for (const [m, p] of yes) assert.equal(changesCounts(m, p), true, `${m} ${p}`);
   const no: [string, string][] = [
@@ -108,6 +110,8 @@ test('changes_counts_rule', () => {
     ['POST', 'render'],
     ['GET', 'proposals/counts'],
     ['POST', 'proposals/o:01ABC/withdraw'],
+    // анализ документов ничего не пишет (M8.6)
+    ['POST', 'spaces/knowledge/docs/import/preview'],
   ];
   for (const [m, p] of no) assert.equal(changesCounts(m, p), false, `${m} ${p}`);
 });
