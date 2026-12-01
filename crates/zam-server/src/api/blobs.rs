@@ -377,8 +377,8 @@ fn served_mime(mime: &str) -> &str {
     }
 }
 
-/// RFC 5987 `attr-char`; остальное — `%XX` от байтов UTF-8.
-fn rfc5987(name: &str) -> String {
+/// RFC 5987 `attr-char`; остальное — `%XX` от байтов UTF-8 (и имя файла экспорта заметки, M8.6).
+pub(crate) fn rfc5987(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
     for b in name.bytes() {
         if b.is_ascii_alphanumeric() || b"!#$&+-.^_`|~".contains(&b) {

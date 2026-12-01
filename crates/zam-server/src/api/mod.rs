@@ -339,6 +339,11 @@ fn service_routes(cfg: &ServerConfig) -> Router<AppState> {
             post(solutions::revoke),
         )
         .route("/api/v1/nodes/by-path", get(nodes::read::by_path))
+        // экспорт заметки в .md и .pdf (M8.6 §4): чтение, не запись памяти; `/notes/{id}/export` —
+        // синоним пути из контракта спецификации
+        .route("/api/v1/nodes/by-path/export", get(nodes::export::by_path))
+        .route("/api/v1/nodes/{id}/export", get(nodes::export::by_id))
+        .route("/api/v1/notes/{id}/export", get(nodes::export::by_id))
         .route("/api/v1/nodes/{id}/outline", get(nodes::read::outline))
         .route(
             "/api/v1/nodes/{id}/revisions",

@@ -192,6 +192,10 @@ pub enum ApiError {
     /// ([`crate::api::transfer::export`], M6 §12б.5).
     #[error("уже идут другие экспорты пространств — повторите позже")]
     ExportBusy { retry_after_s: u64 },
+    /// 503 `/problems/busy` с `Retry-After`: занят слот сборки PDF заметки
+    /// ([`crate::api::nodes::export`], M8.6).
+    #[error("уже собирается другой PDF — повторите позже")]
+    PdfBusy { retry_after_s: u64 },
     /// 503 `/problems/busy` с `Retry-After`: сервер останавливается (экспорт не начинается).
     #[error("сервер останавливается — повторите позже")]
     ShuttingDown { retry_after_s: u64 },
@@ -436,13 +440,14 @@ impl ApiError {
                 "/problems/rate-limited",
                 "Too Many Requests",
             ),
-            ApiError::Busy { .. } | ApiError::ExportBusy { .. } | ApiError::ShuttingDown { .. } => {
-                (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "/problems/busy",
-                    "Service Unavailable",
-                )
-            }
+            ApiError::Busy { .. }
+            | ApiError::ExportBusy { .. }
+            | ApiError::PdfBusy { .. }
+            | ApiError::ShuttingDown { .. } => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "/problems/busy",
+                "Service Unavailable",
+            ),
             ApiError::RequestTimeout(_) => (
                 StatusCode::REQUEST_TIMEOUT,
                 "/problems/timeout",
@@ -611,6 +616,7 @@ impl IntoResponse for ApiError {
             ApiError::RateLimited { retry_after_s }
             | ApiError::Busy { retry_after_s }
             | ApiError::ExportBusy { retry_after_s }
+            | ApiError::PdfBusy { retry_after_s }
             | ApiError::ShuttingDown { retry_after_s } => {
                 h.insert(header::RETRY_AFTER, HeaderValue::from(retry_after_s));
             }
