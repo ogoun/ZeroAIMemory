@@ -13,10 +13,20 @@
 //! - **Корень** — [`project_root`]: каталог с `.zeroaimemory/` вверх от `cwd` из stdin, иначе
 //!   корень git, иначе `cwd`; там `.zeroaimemory/cache/` ([`cache`]) и `.zeroaimemory/logs/`.
 //!   Решение — ближайший `solution.toml` вверх от `cwd`.
-//! - **Бюджеты** (§10.3): срок HTTP — абсолютный момент [`Env::http_deadline`]: старт процесса +
-//!   бюджет − [`HTTP_RESERVE_MS`]. Он один на все запросы хука: срок каждого запроса — остаток
-//!   до этого момента при отправке, последовательные запросы и параллельные потоки его делят;
-//!   без остатка запрос не начинается (одна строка `… бюджет исчерпан до запроса к серверу`).
+//! - **Бюджеты** (§10.3; M8.7 §2.1–§2.2): бюджет — по таблице [`Kind::budget_ms`] (у
+//!   `session-start` — по `source`, у `checkpoint` — по событию), ограниченный сроком хука в файле
+//!   настроек агента ([`agent_timeout::resolve`]: срок минус 300 мс, неизвестен — 1700 мс);
+//!   считается один раз на входе ([`Env::budget`]). Срок HTTP — абсолютный момент
+//!   [`Env::http_deadline`]: старт процесса + бюджет − [`HTTP_RESERVE_MS`]. Он один на все запросы
+//!   хука: срок каждого запроса — остаток до этого момента при отправке, последовательные запросы
+//!   и параллельные потоки его делят; без остатка запрос не начинается (одна строка `… бюджет
+//!   исчерпан до запроса к серверу`). `POST /recall` несёт `timeout_ms` по остатку срока
+//!   ([`post_recall`], M8.7 §2.3).
+//! - **Доставка с опозданием** (M8.7 §2.4, [`late`]): дайджест старта и пакет восстановления, не
+//!   успевшие к сроку, повторяет отсоединённый процесс `zam hook late`; ближайший хук сессии
+//!   (`pre-tool`, `post-tool`, `prompt`, `Stop`) выводит их один раз перед своим текстом.
+//! - **Счётчик срывов** (M8.7 §2.6, [`stat`]): сетевые вызовы хуков и срывы по сроку за сутки —
+//!   `cache/hookstat-<YYYYMMDD>.jsonl` (строка на вызов), строка в `zam status`.
 //! - **Переключатели** (решение контроллера R5, [`Settings`]): `[hooks]` в
 //!   `~/.zeroaimemory/config.toml` и `<корень>/.zeroaimemory/config.toml` (проект сильнее
 //!   домашнего), затем настройка сервера из ответа `/recall(session_start)` (кэш
@@ -25,9 +35,9 @@
 //!   (знание о файле), `session_journal` (журнал сессии [`journal`]) и `recovery`; с M5.6 —
 //!   десятый `code_map` (автосинхронизация карты кода, [`crate::cmd::code::auto`]); нет ключа
 //!   — `true` (старый `hooks.json` и старый сервер новое не выключают).
-//! - **`post-tool`** — два режима: ошибка (как M4: `/recall(post_tool)`, бюджет 250 мс) и
+//! - **`post-tool`** — два режима: ошибка (как M4: `/recall(post_tool)`, бюджет 2000 мс) и
 //!   успех (M4.5: журнал, знание о файле, очередь изменённых — без сети, 50 мс).
-//! - **`subagent-start`** (M4.5 §9.4, событие `SubagentStart` Claude и Codex, 300 мс) —
+//! - **`subagent-start`** (M4.5 §9.4, событие `SubagentStart` Claude и Codex, 3000 мс) —
 //!   сессия субагента и пакет под задачу ([`subagent_start`]).
 //! - **Контрольная группа A/B** (M6 §12, `hooks.holdout`): у сессии с маркером
 //!   `cache/holdout-<сессия>` ([`cache::mark_holdout`]; ставят `session-start` и ответы сервера с
@@ -65,6 +75,8 @@ pub mod context_hint;
 pub mod deferred;
 pub mod input;
 pub mod journal;
+// доставка с опозданием: `zam hook late` и вывод следующим хуком (M8.7 §2.4)
+pub mod late;
 pub mod output;
 pub mod post_tool;
 pub mod pre_tool;
@@ -75,15 +87,20 @@ pub mod session_start;
 pub mod snapshot;
 // снимок в хуках: состояние `snapst-*`, очередь `snapq-*`, `PUT /sessions/{id}/snapshot` (17b)
 pub mod snapshot_queue;
+// суточный счётчик сетевых вызовов хуков и срывов по сроку (M8.7 §2.6)
+pub mod stat;
 pub mod subagent_start;
+// задачи сессии из `GET /sessions/{id}` и их кэш `sessinfo-*` (M8.7 §4)
+pub mod tasks;
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
+use serde_json::Value;
 
-use crate::client::{Client, Timeouts};
+use crate::client::{CliError, Client, Timeouts, read_json};
 use crate::locate::{self, Flags};
 use crate::target::{self, Solution};
 use input::Input;
@@ -91,6 +108,11 @@ use output::Output;
 
 /// Резерв бюджета хука на запуск процесса и вывод: тайм-аут HTTP — бюджет минус он (§10.3).
 pub const HTTP_RESERVE_MS: u64 = 30;
+/// Бюджет хуков без сети — `pre-tool` и `post-tool` успеха, мс (M4.5 §9.1; M8.7 §2.1).
+pub const LOCAL_BUDGET_MS: u64 = 50;
+/// Запас `timeout_ms` тела `POST /recall` до срока клиента, мс (M8.7 §2.3): сервер отдаёт
+/// собранное раньше, чем хук перестанет ждать ответ.
+pub const RECALL_SLACK_MS: u64 = 100;
 /// Предел журнала хуков: больше — переименование в `hooks.log.1` (§10.3).
 pub const LOG_MAX: u64 = 1024 * 1024;
 /// Предел файла настроек `config.toml`, байт (как у поиска настроек подключения).
@@ -113,6 +135,15 @@ impl Agent {
             Agent::Claude => "claude-code",
             Agent::Codex => "codex",
             Agent::Kimi => "kimi-code",
+        }
+    }
+
+    /// Значение флага `--agent` команды `zam hook` (процесс `late`, M8.7 §2.4).
+    pub fn arg(self) -> &'static str {
+        match self {
+            Agent::Claude => "claude",
+            Agent::Codex => "codex",
+            Agent::Kimi => "kimi",
         }
     }
 
@@ -148,6 +179,9 @@ pub enum Kind {
     PostTool,
     Checkpoint,
     SubagentStart,
+    /// Доставка с опозданием (M8.7 §2.4, [`late`]): служебная команда — отсоединённый процесс,
+    /// который запускает сам хук; агент её не вызывает.
+    Late,
 }
 
 impl Kind {
@@ -159,17 +193,59 @@ impl Kind {
             Kind::PostTool => "post-tool",
             Kind::Checkpoint => "checkpoint",
             Kind::SubagentStart => "subagent-start",
+            Kind::Late => "late",
         }
     }
 
-    /// Бюджет команды (§10.3), мс; у `post-tool` — режима ошибки (успех — без сети, 50 мс
-    /// на весь процесс, M4.5 §9.1).
-    pub fn budget_ms(self) -> u64 {
+    /// Бюджет команды по таблице M8.7 §2.1, мс (до ограничения сроком агента,
+    /// [`agent_timeout::effective`]); `case` — `source` у `session-start` и событие у
+    /// `checkpoint` ([`Kind::case_of`]). У `post-tool` — режима ошибки (успех — без сети,
+    /// [`LOCAL_BUDGET_MS`] на весь процесс, M4.5 §9.1).
+    ///
+    /// | Хук / случай | мс |
+    /// |---|---|
+    /// | `session-start`: `startup`, `clear` (и прочие) | 3000 |
+    /// | `session-start`: `compact`, `resume` | 8000 |
+    /// | `subagent-start` | 3000 |
+    /// | `prompt` (без препроцессинга) | 2000 |
+    /// | `post-tool`, ошибка | 2000 |
+    /// | `checkpoint`: `Stop`, `PostCompact`, `SessionEnd` | 2000 |
+    /// | `checkpoint`: `PreCompact` | 3000 |
+    /// | `pre-tool` и `post-tool` успеха | 50 |
+    /// | `late` (процесс доставки с опозданием) | 60 000 |
+    pub fn budget_ms(self, case: Option<&str>) -> u64 {
         match self {
-            Kind::SessionStart | Kind::SubagentStart => 300,
-            Kind::Prompt | Kind::PostTool => 250,
-            Kind::PreTool => 50,
-            Kind::Checkpoint => 100,
+            Kind::SessionStart => match case {
+                Some("compact" | "resume") => 8000,
+                _ => 3000,
+            },
+            Kind::SubagentStart => 3000,
+            Kind::Prompt | Kind::PostTool => 2000,
+            Kind::Checkpoint => match case {
+                Some("PreCompact") => 3000,
+                _ => 2000,
+            },
+            Kind::PreTool => LOCAL_BUDGET_MS,
+            Kind::Late => late::LATE_MS,
+        }
+    }
+
+    /// Случай таблицы бюджетов на входе `inp`: `source` у `session-start`, событие у
+    /// `checkpoint`; у прочих — нет.
+    pub fn case_of(self, inp: &Input) -> Option<String> {
+        match self {
+            Kind::SessionStart => inp.str("source").map(str::to_string),
+            Kind::Checkpoint => Some(inp.event.clone()),
+            _ => None,
+        }
+    }
+
+    /// Бюджет до разбора входа (без случая и срока агента): таблица, не больше
+    /// [`agent_timeout::UNKNOWN_CAP_MS`]; у `late` — свои 60 с.
+    pub fn default_budget_ms(self) -> u64 {
+        match self {
+            Kind::Late => self.budget_ms(None),
+            _ => agent_timeout::effective(self.budget_ms(None), None),
         }
     }
 
@@ -184,15 +260,16 @@ impl Kind {
                 matches!(event, "Stop" | "PreCompact" | "PostCompact" | "SessionEnd")
             }
             Kind::SubagentStart => event == "SubagentStart",
+            Kind::Late => event == late::EVENT,
         }
     }
 }
 
 impl Kind {
-    /// Ключ настройки типа подсказок команды.
+    /// Ключ настройки типа подсказок команды (`late` доставляет дайджест старта).
     pub fn flag(self) -> Flag {
         match self {
-            Kind::SessionStart => Flag::SessionStart,
+            Kind::SessionStart | Kind::Late => Flag::SessionStart,
             Kind::Prompt => Flag::Prompt,
             Kind::PreTool => Flag::PreTool,
             Kind::PostTool => Flag::PostTool,
@@ -308,6 +385,14 @@ pub struct ClientKeys {
     /// Запросов между подсказками о контексте ([`context_hint::HINT_EVERY`], 1..=1000).
     #[serde(default)]
     pub context_hint_every: Option<u32>,
+    /// Доставка с опозданием (M8.7 §2.4, [`late`]), по умолчанию `true`; `false` — дайджест, не
+    /// успевший к сроку хука, не повторяется.
+    #[serde(default)]
+    pub late_delivery: Option<bool>,
+    /// Охлаждение повторяемого напоминания `Stop` одного вида, мин (M8.7 §4.2,
+    /// [`checkpoint::REMIND_COOLDOWN_MIN`], 1..=1440).
+    #[serde(default)]
+    pub remind_cooldown_min: Option<u64>,
 }
 
 /// Предел `hooks.holdout`: контрольная группа — не больше половины сессий (M6 §12).
@@ -318,6 +403,8 @@ pub const SNAPSHOT_TAIL_KB_RANGE: std::ops::RangeInclusive<u32> = 64..=16384;
 /// Умолчание и диапазон `hooks.snapshot_ms` (M6 §8а, §14).
 pub const SNAPSHOT_MS: u64 = 25;
 pub const SNAPSHOT_MS_RANGE: std::ops::RangeInclusive<u64> = 5..=50;
+/// Диапазон `hooks.remind_cooldown_min` (M8.7 §4.2).
+pub const REMIND_COOLDOWN_RANGE: std::ops::RangeInclusive<u64> = 1..=1440;
 
 impl ClientKeys {
     fn over(self, base: ClientKeys) -> ClientKeys {
@@ -329,6 +416,8 @@ impl ClientKeys {
             snapshot_ms: self.snapshot_ms.or(base.snapshot_ms),
             context_hint_tokens: self.context_hint_tokens.or(base.context_hint_tokens),
             context_hint_every: self.context_hint_every.or(base.context_hint_every),
+            late_delivery: self.late_delivery.or(base.late_delivery),
+            remind_cooldown_min: self.remind_cooldown_min.or(base.remind_cooldown_min),
         }
     }
 }
@@ -430,6 +519,26 @@ impl Settings {
             .unwrap_or(context_hint::HINT_EVERY)
     }
 
+    /// `hooks.late_delivery` клиента (M8.7 §2.4; по умолчанию включена). Отладочная сборка или
+    /// фича `test-hooks`: `ZAM_TEST_LATE=0` — выключена (тесты `zam-cli` ставят её по умолчанию:
+    /// отсоединённый процесс иначе держал бы exe и слал лишние запросы заглушкам).
+    pub fn late_delivery(&self) -> bool {
+        #[cfg(any(feature = "test-hooks", debug_assertions))]
+        if std::env::var("ZAM_TEST_LATE").is_ok_and(|v| v.trim() == "0") {
+            return false;
+        }
+        self.keys.late_delivery != Some(false)
+    }
+
+    /// `hooks.remind_cooldown_min` в [`REMIND_COOLDOWN_RANGE`], вне диапазона —
+    /// [`checkpoint::REMIND_COOLDOWN_MIN`] (60).
+    pub fn remind_cooldown_min(&self) -> u64 {
+        self.keys
+            .remind_cooldown_min
+            .filter(|v| REMIND_COOLDOWN_RANGE.contains(v))
+            .unwrap_or(checkpoint::REMIND_COOLDOWN_MIN)
+    }
+
     /// Жёсткий срок снимка в хуке — [`Settings::snapshot_ms`]; отладочная сборка или фича
     /// `test-hooks` — `ZAM_TEST_SNAPSHOT_MS` (тесты содержимого под нагрузкой, как
     /// `ZAM_TEST_HOOK_BUDGET_MS`).
@@ -479,6 +588,12 @@ pub struct Env {
     pub root: PathBuf,
     pub solution: Option<Solution>,
     pub home: PathBuf,
+    /// Действующий бюджет хука, мс (M8.7 §2.2): до разбора входа —
+    /// [`Kind::default_budget_ms`], после — [`agent_timeout::resolve`] (таблица и срок агента).
+    pub budget: u64,
+    /// Срок этого хука у агента, мс (M8.7 §2.2); неизвестен или не нужен (хук без сети) —
+    /// `None`.
+    pub agent_ms: Option<u64>,
 }
 
 impl Env {
@@ -493,6 +608,8 @@ impl Env {
             root,
             solution: None,
             home,
+            budget: kind.default_budget_ms(),
+            agent_ms: None,
         };
         if let Some(p) = sol_file {
             match target::load_solution(&p) {
@@ -549,11 +666,11 @@ impl Env {
         }
     }
 
-    /// Бюджет хука, мс (§10.3); отладочная сборка или фича `test-hooks` —
-    /// `ZAM_TEST_HOOK_BUDGET_MS`.
+    /// Бюджет хука, мс ([`Env::budget`]: таблица M8.7 §2.1 и срок агента §2.2); отладочная сборка
+    /// или фича `test-hooks` — `ZAM_TEST_HOOK_BUDGET_MS` (сильнее и срока агента).
     pub fn budget_ms(&self) -> u64 {
         #[allow(unused_mut)]
-        let mut budget = self.kind.budget_ms();
+        let mut budget = self.budget;
         // щедрый бюджет для тестов содержимого (отладочная сборка под нагрузкой; повторное
         // ревью 8a M6, п. 3) — отладочная сборка или фича `test-hooks`
         #[cfg(any(feature = "test-hooks", debug_assertions))]
@@ -743,7 +860,7 @@ pub fn run(kind: Kind, agent: Agent, started: Instant) -> u8 {
     std::panic::set_hook(Box::new(|_| {}));
     let raw = input::read_stdin();
     let res = std::panic::catch_unwind(|| handle(kind, agent, started, &raw));
-    let out = match res {
+    let (out, env) = match res {
         Ok(o) => o,
         Err(p) => {
             let msg = p
@@ -756,7 +873,7 @@ pub fn run(kind: Kind, agent: Agent, started: Instant) -> u8 {
                 "паника: {}",
                 msg.chars().take(200).collect::<String>()
             ));
-            Output::Empty
+            (Output::Empty, None)
         }
     };
     let text = out.render(agent);
@@ -764,8 +881,40 @@ pub fn run(kind: Kind, agent: Agent, started: Instant) -> u8 {
         let mut so = std::io::stdout().lock();
         let _ = so.write_all(text.as_bytes()).and_then(|_| so.flush());
     }
+    // счётчик сетевых вызовов и срывов (M8.7 §2.6) — после вывода: агенту ответ не задерживает
+    if let Some(env) = env.filter(|e| e.kind != Kind::Late) {
+        stat::record(&env, &crate::client::take_deadline_log());
+    }
     test_timing(kind, started);
     0
+}
+
+/// `POST /recall` хука (M8.7 §2.3): в теле — `timeout_ms`, остаток срока клиента минус
+/// [`RECALL_SLACK_MS`] (сервер ограничивает его своим `recall.max_timeout_ms`): ответ не будет
+/// частичным только из-за серверного срока `recall.timeout_ms` (200 мс). Клиент без срока —
+/// тело как есть. Сервер старше M8.7 с пределом поля меньше остатка отвечает 400 про
+/// `timeout_ms` — повтор без поля (сервер соберёт в свой срок, как раньше) и строка в журнал.
+pub fn post_recall(env: &Env, client: &Client, body: &Value) -> Result<Value, CliError> {
+    let Some(left) = client.deadline_left() else {
+        return client.post_json("/recall", body).and_then(read_json);
+    };
+    let left = left.as_millis() as u64;
+    let mut timed = body.clone();
+    timed["timeout_ms"] =
+        serde_json::json!(left.saturating_sub(RECALL_SLACK_MS).max(left / 2).max(1));
+    match client.post_json("/recall", &timed).and_then(read_json) {
+        Err(e)
+            if e.http_status() == Some(400)
+                && e.problem
+                    .as_ref()
+                    .and_then(|p| p["detail"].as_str())
+                    .is_some_and(|d| d.contains("timeout_ms")) =>
+        {
+            env.log("recall: сервер не принял timeout_ms — повтор без поля");
+            client.post_json("/recall", body).and_then(read_json)
+        }
+        r => r,
+    }
 }
 
 /// Тестовый канал времени (только отладочная сборка и фича `test-hooks`, как
@@ -787,12 +936,13 @@ fn test_timing(kind: Kind, started: Instant) {
     let _ = (kind, started);
 }
 
-fn handle(kind: Kind, agent: Agent, started: Instant, raw: &input::Raw) -> Output {
+/// Хук целиком: вывод и окружение (для счётчика вызовов после вывода; входа нет — `None`).
+fn handle(kind: Kind, agent: Agent, started: Instant, raw: &input::Raw) -> (Output, Option<Env>) {
     let Some(inp) = Input::parse(raw).map(|i| i.for_agent(agent)) else {
-        return Output::Empty;
+        return (Output::Empty, None);
     };
     if !kind.accepts(&inp.event) {
-        return Output::Empty;
+        return (Output::Empty, None);
     }
     let cwd = inp
         .cwd
@@ -804,9 +954,14 @@ fn handle(kind: Kind, agent: Agent, started: Instant, raw: &input::Raw) -> Outpu
     // хуки, общие для всех проектов пользователя (Kimi Code): проект без памяти — тишина без
     // сети, кэша и журнала (M8)
     if agent.global_hooks() && !has_memory(&cwd, &home) {
-        return Output::Empty;
+        return (Output::Empty, None);
     }
-    let env = Env::new(kind, agent, started, cwd, home);
+    let mut env = Env::new(kind, agent, started, cwd, home);
+    // действующий бюджет (M8.7 §2.2): таблица и срок хука у агента; `session-start` закрепляет
+    // сроки за сессией
+    let t = agent_timeout::resolve(&env, &inp);
+    env.budget = t.budget_ms;
+    env.agent_ms = t.agent_ms;
     let settings = env.settings();
     let out = match kind {
         Kind::SessionStart => session_start::run(&env, &inp, &settings),
@@ -815,7 +970,11 @@ fn handle(kind: Kind, agent: Agent, started: Instant, raw: &input::Raw) -> Outpu
         Kind::PostTool => post_tool::run(&env, &inp, &settings),
         Kind::Checkpoint => checkpoint::run(&env, &inp, &settings),
         Kind::SubagentStart => subagent_start::run(&env, &inp, &settings),
+        Kind::Late => late::run(&env, &inp),
     };
+    // доставка с опозданием (M8.7 §2.4): `pre-tool`, `post-tool` и `Stop` — перед своим текстом
+    // (`prompt` берёт её сам: её место вычитается из канала ответа сервера)
+    let out = late::merge(&env, &inp, out);
     // контрольная группа A/B (M6 §12): сессия с маркером — тишина у всех хуков (служебная
     // работа выше уже сделана)
     if inp
@@ -823,14 +982,14 @@ fn handle(kind: Kind, agent: Agent, started: Instant, raw: &input::Raw) -> Outpu
         .as_deref()
         .is_some_and(|id| cache::is_holdout(&env, id))
     {
-        return Output::Empty;
+        return (Output::Empty, Some(env));
     }
     // Kimi Code: вывод, который агент не берёт, — в очередь сессии до следующего `prompt` (M8)
     if agent.defers(kind) {
         deferred::push(&env, inp.session_id.as_deref(), &out);
-        return Output::Empty;
+        return (Output::Empty, Some(env));
     }
-    out
+    (out, Some(env))
 }
 
 /// Переменная, по которой видно, что `zam` запустил Codex (не настройка пользователя вроде
@@ -992,6 +1151,20 @@ mod tests {
             ..Settings::default()
         };
         assert_eq!((bad.snapshot_tail_kb(), bad.snapshot_ms()), (2048, 25));
+        // M8.7: доставка с опозданием и охлаждение напоминания `Stop`
+        let d = Settings::default();
+        assert_eq!(d.remind_cooldown_min(), 60);
+        let k = Settings {
+            keys: parse("[hooks]\nlate_delivery = false\nremind_cooldown_min = 15\n").keys,
+            ..Settings::default()
+        };
+        assert!(!k.late_delivery());
+        assert_eq!(k.remind_cooldown_min(), 15);
+        let bad = Settings {
+            keys: parse("[hooks]\nremind_cooldown_min = 0\n").keys,
+            ..Settings::default()
+        };
+        assert_eq!(bad.remind_cooldown_min(), 60);
     }
 
     #[test]
@@ -1168,10 +1341,35 @@ mod tests {
         // снимок сессии (M6 §8а): новые события `checkpoint`, без вывода
         assert!(Kind::Checkpoint.accepts("PostCompact"));
         assert!(Kind::Checkpoint.accepts("SessionEnd"));
-        assert_eq!(Kind::Checkpoint.budget_ms(), 100);
         assert!(!Kind::Checkpoint.accepts("SubagentStop"));
         assert!(Kind::SubagentStart.accepts("SubagentStart"));
         assert!(!Kind::SubagentStart.accepts("SubagentStop"));
-        assert_eq!(Kind::SubagentStart.budget_ms(), 300);
+        // служебная команда доставки с опозданием (M8.7 §2.4) — только своё событие
+        assert!(Kind::Late.accepts(late::EVENT));
+        assert!(!Kind::Late.accepts("SessionStart"));
+    }
+
+    /// M8.7 §2.1: таблица бюджетов — `session-start` по `source`, `checkpoint` по событию;
+    /// до разбора входа — не больше 1700 мс (срок агента неизвестен), у хуков без сети — 50 мс.
+    #[test]
+    fn budget_table_m87() {
+        let s = Kind::SessionStart;
+        assert_eq!(s.budget_ms(Some("startup")), 3000);
+        assert_eq!(s.budget_ms(Some("clear")), 3000);
+        assert_eq!(s.budget_ms(Some("compact")), 8000);
+        assert_eq!(s.budget_ms(Some("resume")), 8000);
+        assert_eq!(s.budget_ms(None), 3000);
+        assert_eq!(Kind::SubagentStart.budget_ms(None), 3000);
+        assert_eq!(Kind::Prompt.budget_ms(None), 2000);
+        assert_eq!(Kind::PostTool.budget_ms(None), 2000);
+        for e in ["Stop", "PostCompact", "SessionEnd"] {
+            assert_eq!(Kind::Checkpoint.budget_ms(Some(e)), 2000, "{e}");
+        }
+        assert_eq!(Kind::Checkpoint.budget_ms(Some("PreCompact")), 3000);
+        assert_eq!(Kind::PreTool.budget_ms(None), LOCAL_BUDGET_MS);
+        assert_eq!(Kind::Late.budget_ms(None), 60_000);
+        assert_eq!(Kind::SessionStart.default_budget_ms(), 1700);
+        assert_eq!(Kind::PreTool.default_budget_ms(), 50);
+        assert_eq!(Kind::Late.default_budget_ms(), 60_000);
     }
 }

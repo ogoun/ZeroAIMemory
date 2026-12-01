@@ -1,4 +1,5 @@
-//! `zam hook session-start` (`SessionStart`, бюджет 300 мс; §10.3).
+//! `zam hook session-start` (`SessionStart`; бюджет M8.7 §2.1 — 3000 мс на `startup`/`clear`,
+//! 8000 мс на `compact`/`resume`, не больше срока хука у агента минус 300 мс, §2.2).
 //!
 //! Параллельно (бюджет общий): `POST /sessions {id, agent, solution}`, `/recall(session_start)`
 //! с `source` из stdin и `agent_block_version` (R2), `GET /triggers` с `If-None-Match` (кэш
@@ -57,9 +58,22 @@
 //! конца сессий (`endq-*`: `PATCH {ended: true}` у `SessionEnd` не удался) — до трёх за старт в
 //! сроке `SNAPSHOT_PUT_MS`, и при выключенном снимке; своя метка (сессия снова идёт) снимается.
 //! M8.4 §3: `hooks.preprocess {on, budget_ms}` ответа — в `hooks.json` рядом с `hooks`; при
-//! включённом препроцессинге (и подсказках запроса) хук находит срок своего `UserPromptSubmit`
-//! у агента, закрепляет его за сессией ([`agent_timeout::start`]) и, если срок не вмещает ожидание
-//! справки, ставит первой строкой дайджеста [`agent_timeout::STALE_LINE`] («обновите хуки»).
+//! включённом препроцессинге (и подсказках запроса) хук сверяет срок своего `UserPromptSubmit`
+//! у агента, закреплённый за сессией, и, если срок не вмещает ожидание справки, ставит первой
+//! строкой дайджеста [`agent_timeout::STALE_LINE`] («обновите хуки»).
+//! M8.7 §2.2: сроки всех хуков `zam` у агента читаются до запросов ([`agent_timeout::resolve`]:
+//! бюджет старта) и закрепляются за сессией в потоке обязательной записи ([`critical`]);
+//! известный срок самого `session-start` меньше 10 с — первой строкой дайджеста
+//! [`agent_timeout::hooks_stale_line`].
+//! M8.7 §2.3–§2.4: `/recall` несёт `timeout_ms` по остатку срока ([`super::post_recall`]); не
+//! уложился в срок или сервер недоступен — отсоединённый процесс `zam hook late` повторит запрос
+//! ([`late`]), а строка агенту говорит, что дайджест придёт с опозданием. Новый старт убирает
+//! недоставленный дайджест прошлого старта.
+//! M8.7 §4.4: на `compact`/`resume` — `GET /sessions/{id}` параллельно `/recall`, ответ — в кэш
+//! задач сессии ([`tasks::save`]; совет `/clear` хука `prompt`).
+//! M8.7 §4.5: у Claude Code — `systemMessage` человеку «обновите подключение — zam init (блок vN
+//! → vM, сроки хуков)», если ответ несёт `agent_block {current, outdated: true}` или срок
+//! `session-start` у агента старый ([`human_note`]); у Codex и Kimi — только строки дайджеста.
 use std::path::Path;
 use std::time::Duration;
 
@@ -70,9 +84,11 @@ use super::binding;
 use super::cache;
 use super::input::Input;
 use super::journal;
+use super::late;
 use super::output::{self, Output};
 use super::snapshot_queue;
-use super::{Env, Flag, HookFlags, Kind, Settings};
+use super::tasks;
+use super::{Agent, Env, Flag, HookFlags, Kind, Settings, encode_segment};
 use crate::client::read_json;
 
 /// Предел файла инструкции при поиске маркера блока, байт.
@@ -92,7 +108,8 @@ pub fn run(env: &Env, inp: &Input, s: &Settings) -> Output {
 pub const CRITICAL_WAIT_MAX: Duration = Duration::from_millis(1500);
 
 /// Обязательная запись старта (без сети): текущая сессия (`session.json`), привязка `zam mcp`
-/// (§7.1) и сброс показанного после `compact`/`clear`. Хук ждёт её до [`CRITICAL_WAIT_MAX`].
+/// (§7.1), сроки хуков агента за сессией (M8.7 §2.2, [`agent_timeout::pin_start`]) и сброс
+/// показанного после `compact`/`clear`. Хук ждёт её до [`CRITICAL_WAIT_MAX`].
 fn critical(env: &Env, session: Option<&str>, source: Option<&str>) {
     let Some(id) = session else {
         return;
@@ -102,10 +119,13 @@ fn critical(env: &Env, session: Option<&str>, source: Option<&str>) {
     if let Err(e) = binding::write_binding(&env.root, id) {
         env.log(&format!("привязка MCP к сессии: {e}"));
     }
+    // сроки хуков у агента — за сессией (M8.7 §2.2): прочие хуки сессии берут их отсюда
+    agent_timeout::pin_start(env, id, source);
     if matches!(source, Some("compact" | "clear")) {
         let mut sh = cache::read_shown(env, id);
-        if !sh.shown.is_empty() {
+        if !sh.shown.is_empty() || !sh.pre_at.is_empty() {
             sh.shown.clear();
+            sh.pre_at.clear();
             cache::write_shown(env, id, &sh);
         }
     }
@@ -129,6 +149,10 @@ fn best_effort(env: &Env, session: Option<&str>) {
 fn digest(env: &Env, inp: &Input, s: &Settings) -> Output {
     let session = inp.session_id.as_deref();
     let source = inp.str("source");
+    // недоставленный дайджест прошлого старта сессии — уже не нужен (M8.7 §2.4)
+    if let Some(id) = session {
+        late::clear(env, id);
+    }
     // локальная запись — в своём потоке, параллельно запросам (M6, задача 5, A): снимок
     // процессов и запись файлов на занятом HDD съедали бюджет до запроса («бюджет исчерпан»,
     // пакет восстановления без сервера). Сначала — обязательное, затем уборка.
@@ -185,20 +209,26 @@ fn digest_net(
         }
         Output::context(&inp.event, &summary(st))
     };
+    // срок `session-start` у агента старый (M8.7 §2.2): строка дайджеста и сообщение человеку
+    let hooks_old = agent_timeout::start_stale(env.agent_ms);
     // `/recall` не удался — строка агенту перед сводкой (аудит 3, A19): иначе тишина хука не
-    // отличается от «памяти нечего сказать», а дайджеста и Rules у сессии нет
-    let failed = |st: &Settings, e: &crate::client::CliError| -> Output {
+    // отличается от «памяти нечего сказать», а дайджеста и Rules у сессии нет; `late` — дайджест
+    // придёт с опозданием (M8.7 §2.4)
+    let failed = |st: &Settings, e: &crate::client::CliError, late: bool| -> Output {
         if !st.on(Kind::SessionStart) {
             return Output::Empty;
         }
-        let note = unavailable_note(e);
+        let note = unavailable_note(e, late);
         let tail = summary(st);
-        let text = if tail.trim().is_empty() {
+        let mut text = if tail.trim().is_empty() {
             note
         } else {
             format!("{note}\n\n{}", tail.trim())
         };
-        Output::context(&inp.event, &text)
+        if hooks_old {
+            text = format!("{}\n{text}", agent_timeout::hooks_stale_line());
+        }
+        with_note(env.agent, &inp.event, text, human_note(None, hooks_old))
     };
     // снимок сессии (M6 §8а): до `/recall`; без сервера — только в очередь
     let job = snapshot_queue::job_for_session_start(env, inp, s);
@@ -238,7 +268,7 @@ fn digest_net(
         && s.preprocess.is_some_and(|p| {
             p.on && s.on(Kind::Prompt)
                 && agent_timeout::fits(
-                    agent_timeout::for_session(env, session),
+                    agent_timeout::start_prompt(env, session, source),
                     agent_timeout::deep_wait_ms(p.budget_ms),
                 )
         });
@@ -248,7 +278,53 @@ fn digest_net(
     // `recovery` выключен в клиенте: `source` к серверу не уходит — эпоху начинает хук сам
     let epoch_source = matches!(source, Some("compact" | "resume" | "clear"))
         && s.client.get(Flag::Recovery) == Some(false);
+    // версия блока инструкции в файле агента (R2; M8.7 §4.5 — и для сообщения человеку)
+    let local_block = block_version(&env.cwd, &env.root, env.agent);
+    // тело `/recall` — и для доставки с опозданием (M8.7 §2.4)
+    let recall_body = {
+        let mut body = json!({
+            "event": "session_start",
+            "session_id": session,
+            "solution": solution,
+            "source": source,
+            // строка карты кода — по `[hooks] code_map` клиента (M5.6 §10)
+            "code_map": s.client.get(Flag::CodeMap) != Some(false),
+            // предел канала минус сводка журнала: весь текст укладывает сервер
+            // у Kimi Code дайджест приходит с первым `prompt`: место его подсказкам (M8)
+            "output_limit": output::output_limit_kept(
+                env.agent,
+                &tail_pre,
+                super::deferred::kept(env.agent, deep_next),
+            ),
+        });
+        // `recovery` выключен в клиенте — сервер не строит пакет (по `source` он его и
+        // выбирает; иначе `source` только в журнал DEBUG)
+        if s.client.get(Flag::Recovery) == Some(false) {
+            body["source"] = Value::Null;
+        }
+        if !s.client_on(Kind::SessionStart) {
+            body["record"] = json!(false);
+        }
+        if let Some(v) = local_block {
+            body["agent_block_version"] = json!(v);
+        }
+        body
+    };
     let (reg, recall, trig) = std::thread::scope(|sc| {
+        // задачи сессии после сжатия и `resume` — в кэш (совет `/clear`, M8.7 §4.4)
+        let sessinfo = session
+            .filter(|_| matches!(source, Some("compact" | "resume")))
+            .map(|id| {
+                let c = &client;
+                sc.spawn(move || {
+                    if let Ok(v) = c
+                        .get(&format!("/sessions/{}", encode_segment(id)), &[])
+                        .and_then(read_json)
+                    {
+                        tasks::save(env, id, &v);
+                    }
+                })
+            });
         let bump = session
             .filter(|_| epoch_source)
             .map(|id| sc.spawn(|| super::checkpoint::new_epoch(env, &client, id)));
@@ -264,32 +340,7 @@ fn digest_net(
         let first = matches!(source, Some("startup" | "clear"));
         let hold = session.filter(|id| first && holdout_pick(id, s.holdout()));
         let recall = {
-            let mut body = json!({
-                "event": "session_start",
-                "session_id": session,
-                "solution": solution,
-                "source": source,
-                // строка карты кода — по `[hooks] code_map` клиента (M5.6 §10)
-                "code_map": s.client.get(Flag::CodeMap) != Some(false),
-                // предел канала минус сводка журнала: весь текст укладывает сервер
-                // у Kimi Code дайджест приходит с первым `prompt`: место его подсказкам (M8)
-                "output_limit": output::output_limit_kept(
-                    env.agent,
-                    &tail_pre,
-                    super::deferred::kept(env.agent, deep_next),
-                ),
-            });
-            // `recovery` выключен в клиенте — сервер не строит пакет (по `source` он его и
-            // выбирает; иначе `source` только в журнал DEBUG)
-            if s.client.get(Flag::Recovery) == Some(false) {
-                body["source"] = Value::Null;
-            }
-            if !s.client_on(Kind::SessionStart) {
-                body["record"] = json!(false);
-            }
-            if let Some(v) = block_version(&env.cwd, &env.root, env.agent) {
-                body["agent_block_version"] = json!(v);
-            }
+            let body = &recall_body;
             let c = &client;
             sc.spawn(move || {
                 // снимок сессии — до `/recall` (`recovery` и дайджест видят свежий снимок)
@@ -302,14 +353,14 @@ fn digest_net(
                     }
                 }
                 let Some(id) = hold else {
-                    return (c.post_json("/recall", &body).and_then(read_json), false);
+                    return (super::post_recall(env, c, body), false);
                 };
                 // метка — со своим сроком; `/recall` — общим клиентом: его срок абсолютный
                 // (остаток бюджета хука), вышел — запрос не начнётся
                 let held = env
                     .client_within(Duration::from_millis(holdout_ms()))
                     .is_some_and(|h| set_holdout(env, &h, id));
-                (c.post_json("/recall", &body).and_then(read_json), held)
+                (super::post_recall(env, c, body), held)
             })
         };
         let trig = sc.spawn(|| cache::refresh_triggers(env, &client, false));
@@ -350,6 +401,11 @@ fn digest_net(
         if snapq.join().is_err() {
             env.log("snapshot(очереди): паника");
         }
+        if let Some(h) = sessinfo
+            && h.join().is_err()
+        {
+            env.log("sessions(задачи): паника");
+        }
         (reg.map(|h| h.join()), recall.join(), trig.join())
     });
     match reg {
@@ -380,7 +436,16 @@ fn digest_net(
             }
             env.log(&format!("recall(session_start): {e}"));
             // контрольная группа — тишина и без строки о сбое
-            return if held { local(s) } else { failed(s, &e) };
+            if held {
+                return local(s);
+            }
+            // не успел к сроку или сервер недоступен — доставка с опозданием (M8.7 §2.4)
+            let late = s.on(Kind::SessionStart)
+                && s.late_delivery()
+                && late::retriable(&e)
+                && session
+                    .is_some_and(|id| late::spawn(env, id, late::EV_START, source, &recall_body));
+            return failed(s, &e, late);
         }
         Err(_) => {
             env.log("recall(session_start): паника");
@@ -393,13 +458,7 @@ fn digest_net(
         ));
     }
     let (mut server, mut preprocess) = (s.server, s.preprocess);
-    if let Ok(h) = serde_json::from_value::<HookFlags>(v["hooks"].clone())
-        && v["hooks"].is_object()
-    {
-        // препроцессинг запроса (M8.4 §3); старый сервер поля не шлёт — выключен
-        let pre =
-            serde_json::from_value::<cache::PreprocessHook>(v["hooks"]["preprocess"].clone()).ok();
-        cache::write_server_hooks(env, client.base(), h, pre);
+    if let Some((h, pre)) = remember_server_hooks(env, client.base(), &v) {
         server = h;
         preprocess = pre;
     }
@@ -409,13 +468,19 @@ fn digest_net(
         keys: s.keys,
         preprocess,
     };
-    // срок хука запроса у агента — и при выключенном дайджесте и в контрольной группе: `prompt`
-    // сессии берёт закреплённый срок (M8.4 §3)
+    // срок хука запроса у агента (закреплён за сессией до запросов, M8.4 §3, M8.7 §2.2)
     let stale = stale_prompt_hook(env, session, source, &now);
     // контрольная группа A/B (M6 §12): ни дайджеста, ни сводки журнала
     if !now.on(Kind::SessionStart) || v["holdout"].as_bool() == Some(true) {
         return Output::Empty;
     }
+    // блок инструкции устарел (ответ сервера M8.7 `agent_block {current, outdated}`; старый
+    // сервер поля не шлёт — сообщение человеку только по сроку хуков, M8.7 §4.5)
+    let block = v["agent_block"]["outdated"]
+        .as_bool()
+        .filter(|o| *o)
+        .and_then(|_| v["agent_block"]["current"].as_u64())
+        .map(|cur| (local_block, cur as u32));
     // сводка — та же, если флаги сервера её не изменили (журнал читается один раз)
     let same = |f: Flag| now.flag_on(f) == s.flag_on(f);
     let tail = if same(Flag::Recovery) && same(Flag::SessionJournal) {
@@ -427,11 +492,17 @@ fn digest_net(
     // M8.5 §3 п. 6: строка о буфере изменений — перед дайджестом сервера
     let text = crate::cmd::changes::note::with_note(changes_note, env, text);
     let text = text.as_str();
-    // строка о старом сроке хука запроса — первой: обрезка канала её не снимет
-    let head = match stale {
-        Some(line) if text.trim().is_empty() => line.to_string(),
-        Some(line) => format!("{line}\n{text}"),
-        None => text.to_string(),
+    // строки о старых сроках хуков (M8.7 §2.2; препроцессинг — M8.4 §3) — первыми: обрезка
+    // канала их не снимет
+    let lines: Vec<&str> = hooks_old
+        .then(agent_timeout::hooks_stale_line)
+        .into_iter()
+        .chain(stale)
+        .collect();
+    let head = match lines.join("\n") {
+        l if l.is_empty() => text.to_string(),
+        l if text.trim().is_empty() => l,
+        l => format!("{l}\n{text}"),
     };
     let head = head.as_str();
     let joined = if tail.trim().is_empty() {
@@ -443,12 +514,67 @@ fn digest_net(
         env.log(&format!("session-start: {m}"));
     }
     let text = output::with_tail(head, &tail, env.agent);
-    Output::context(&inp.event, &text)
+    with_note(env.agent, &inp.event, text, human_note(block, hooks_old))
+}
+
+/// Запоминает настройки сервера из ответа `/recall(session_start)` (R5; M8.4 §3 —
+/// `hooks.preprocess`, старый сервер поля не шлёт — препроцессинга нет): кэш `hooks.json`. Нет
+/// объекта `hooks` — `None`. Пишут `session-start` и процесс доставки с опозданием (M8.7 §2.4).
+pub(super) fn remember_server_hooks(
+    env: &Env,
+    base: &str,
+    v: &Value,
+) -> Option<(HookFlags, Option<cache::PreprocessHook>)> {
+    if !v["hooks"].is_object() {
+        return None;
+    }
+    let h = serde_json::from_value::<HookFlags>(v["hooks"].clone()).ok()?;
+    let pre =
+        serde_json::from_value::<cache::PreprocessHook>(v["hooks"]["preprocess"].clone()).ok();
+    cache::write_server_hooks(env, base, h, pre);
+    Some((h, pre))
+}
+
+/// Сообщение человеку (M8.7 §4.5): «ZeroAIMemory: обновите подключение — zam init (блок vN →
+/// vM, сроки хуков)» — блок инструкции устарел (`block`: версия в файле и действующая) и/или
+/// срок хуков у агента старый (`hooks_old`); ни того ни другого — `None`.
+pub fn human_note(block: Option<(Option<u32>, u32)>, hooks_old: bool) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some((local, current)) = block {
+        parts.push(match local {
+            Some(l) => format!("блок v{l} → v{current}"),
+            None => format!("блок → v{current}"),
+        });
+    }
+    if hooks_old {
+        parts.push("сроки хуков".to_string());
+    }
+    (!parts.is_empty()).then(|| {
+        format!(
+            "ZeroAIMemory: обновите подключение — zam init ({})",
+            parts.join(", ")
+        )
+    })
+}
+
+/// Вывод старта с сообщением человеку `note`: у Claude Code — `systemMessage` рядом с
+/// контекстом ([`Output::ContextNote`]; контекст может быть пуст), у Codex и Kimi Code — только
+/// контекст (поддержка `systemMessage` у них не подтверждена; строка — в дайджесте).
+fn with_note(agent: Agent, event: &str, text: String, note: Option<String>) -> Output {
+    match note {
+        Some(note) if agent == Agent::Claude => Output::ContextNote {
+            event: event.to_string(),
+            text: text.trim_end().to_string(),
+            note,
+        },
+        _ => Output::context(event, &text),
+    }
 }
 
 /// Препроцессинг запроса включён (M8.4 §3) и подсказки запроса тоже: срок хука запроса у агента
-/// закрепляется за сессией ([`agent_timeout::start`]); не вмещает ожидание справки (старый —
-/// 2 с — или неизвестен) — строка дайджеста [`agent_timeout::STALE_LINE`].
+/// на этом старте сессии (тот, что закрепляется за ней, [`agent_timeout::start_prompt`]) не
+/// вмещает ожидание справки (старый — 2 с — или неизвестен) — строка дайджеста
+/// [`agent_timeout::STALE_LINE`].
 fn stale_prompt_hook(
     env: &Env,
     session: Option<&str>,
@@ -456,7 +582,7 @@ fn stale_prompt_hook(
     st: &Settings,
 ) -> Option<&'static str> {
     let p = st.preprocess.filter(|p| p.on && st.on(Kind::Prompt))?;
-    let ms = agent_timeout::start(env, session, source);
+    let ms = agent_timeout::start_prompt(env, session, source);
     if agent_timeout::fits(ms, agent_timeout::deep_wait_ms(p.budget_ms)) {
         return None;
     }
@@ -475,7 +601,8 @@ pub const HOLDOUT_MS: u64 = 100;
 /// отклонённом токене (401: отозван, неверный, пользователь отключён) — заменить токен: повтор
 /// с тем же токеном не поможет (решение владельца 2026-11-30). Токен без этого проекта в
 /// области (403 `/problems/token-scope`, M8.2 §1.4) — своя строка: нужен токен с проектом.
-fn unavailable_note(e: &crate::client::CliError) -> String {
+/// `late` — запущена доставка с опозданием (M8.7 §2.4): дайджест придёт со следующим хуком.
+fn unavailable_note(e: &crate::client::CliError, late: bool) -> String {
     // токен не даёт доступа к проекту (M8.2 §1.4, 403 `/problems/token-scope`): повтор не
     // поможет — нужен токен с этим проектом
     if e.is_token_scope() {
@@ -500,6 +627,12 @@ fn unavailable_note(e: &crate::client::CliError) -> String {
             None => "ответил неразборчиво".to_string(),
         }
     };
+    if late {
+        return format!(
+            "ZeroAIMemory: сервер памяти {why} — дайджест и Rules этой сессии придут с опозданием, \
+             со следующей подсказкой хука; нужны раньше — `memory_recall` (без MCP — `zam search`)."
+        );
+    }
     format!(
         "ZeroAIMemory: сервер памяти {why} — дайджест и Rules этой сессии не получены; \
          запросите память позже (`memory_recall`, без MCP — `zam search`)."
@@ -645,6 +778,53 @@ mod tests {
             .map(|i| holdout_pick(&format!("pin-{i}"), 0.5))
             .collect();
         assert_eq!(pinned, PINNED_HOLDOUT, "{pinned:?}");
+    }
+
+    /// M8.7 §4.5: сообщение человеку — блок устарел и/или сроки хуков старые; у Claude Code —
+    /// `systemMessage`, у Codex и Kimi — только контекст.
+    #[test]
+    fn human_note_and_render() {
+        assert_eq!(human_note(None, false), None);
+        assert_eq!(
+            human_note(Some((Some(8), 11)), true).as_deref(),
+            Some("ZeroAIMemory: обновите подключение — zam init (блок v8 → v11, сроки хуков)")
+        );
+        assert_eq!(
+            human_note(Some((None, 11)), false).as_deref(),
+            Some("ZeroAIMemory: обновите подключение — zam init (блок → v11)")
+        );
+        assert_eq!(
+            human_note(None, true).as_deref(),
+            Some("ZeroAIMemory: обновите подключение — zam init (сроки хуков)")
+        );
+        let note = human_note(None, true);
+        let c = with_note(
+            Agent::Claude,
+            "SessionStart",
+            "Дайджест.".into(),
+            note.clone(),
+        );
+        let v: Value = serde_json::from_str(&c.render(Agent::Claude)).unwrap();
+        assert_eq!(
+            v["systemMessage"],
+            "ZeroAIMemory: обновите подключение — zam init (сроки хуков)"
+        );
+        assert_eq!(v["hookSpecificOutput"]["additionalContext"], "Дайджест.");
+        let x = with_note(
+            Agent::Codex,
+            "SessionStart",
+            "Дайджест.".into(),
+            note.clone(),
+        );
+        assert_eq!(x, Output::context("SessionStart", "Дайджест."));
+        // пустой дайджест — у Claude Code сообщение всё равно уходит человеку
+        let e = with_note(Agent::Claude, "SessionStart", String::new(), note);
+        let v: Value = serde_json::from_str(&e.render(Agent::Claude)).unwrap();
+        assert!(v["systemMessage"].is_string(), "{v}");
+        assert_eq!(
+            with_note(Agent::Kimi, "SessionStart", String::new(), None),
+            Output::Empty
+        );
     }
 
     /// `holdout_pick("pin-0".."pin-7", 0.5)`.

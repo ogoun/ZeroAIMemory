@@ -1,4 +1,5 @@
-//! `zam hook subagent-start` (`SubagentStart` Claude Code и Codex, бюджет 300 мс; M4.5 §9.4).
+//! `zam hook subagent-start` (`SubagentStart` Claude Code и Codex; бюджет M8.7 §2.1 — 3000 мс, не
+//! больше срока хука у агента минус 300 мс; M4.5 §9.4).
 //!
 //! - stdin: `session_id` (сессия родителя), `agent_id`, `agent_type`;
 //! - задача — старейшая запись очереди `spawn-<сессия>.json` с тем же `agent_type` (её пишет
@@ -24,7 +25,6 @@ use super::input::Input;
 use super::journal::{self, Ev};
 use super::output::Output;
 use super::{Env, Flag, Kind, Settings};
-use crate::client::read_json;
 
 /// Предел id сессии на сервере, символов.
 const SESSION_ID_MAX: usize = 128;
@@ -114,7 +114,8 @@ pub fn run(env: &Env, inp: &Input, s: &Settings) -> Output {
             "output_limit": super::output::output_limit(env.agent, ""),
         });
         let c = &client;
-        let recall = sc.spawn(move || c.post_json("/recall", &body).and_then(read_json));
+        // `timeout_ms` по остатку срока хука (M8.7 §2.3)
+        let recall = sc.spawn(move || super::post_recall(env, c, &body));
         // очередь учёта локального вывода сессии родителя (M4.5 §9.5)
         if cache::tokens_queued(env, Some(session)) {
             let flushed = sc.spawn(|| cache::flush_tokens(env, &client, session));

@@ -11,14 +11,10 @@
 //!   `zam code sync`, содержимое файла не читается — на Windows занятый файл не читается).
 //! - **Без процесса `git`:** `HEAD` читается из файлов `.git` ([`git_head_fast`]: `.git/HEAD`,
 //!   файл ветки или `packed-refs`; `.git`-файл worktree — `gitdir:` и `commondir`).
-//! - **Запуск** — `current_exe() code sync --background`, stdio — null. Windows —
-//!   `CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP` **[решение исполнителя]**: своя консоль без
-//!   окна, которую наследуют дочерние `git.exe` (с `DETACHED_PROCESS` консоли нет, флаг
-//!   `CREATE_NO_WINDOW` по документации `CreateProcess` тогда игнорируется, и каждый `git.exe`
-//!   открыл бы своё окно); Ctrl+C консоли агента до процесса не доходит. Стандартные
-//!   дескрипторы хука перед запуском становятся ненаследуемыми (иначе фоновый процесс держал бы
-//!   канал вывода хука, и агент ждал бы его конца). Unix — своя группа процессов
-//!   (`process_group(0)`). Бюджет — ≤ 10 мс к хуку (§10); время запуска — в строке `hooks.log`.
+//! - **Запуск** — `current_exe() code sync --background`, stdio — null, отсоединённым процессом
+//!   ([`crate::cmd::hook::procs::detach`]: Windows — `CREATE_NO_WINDOW |
+//!   CREATE_NEW_PROCESS_GROUP` и ненаследуемые стандартные дескрипторы хука, unix — своя группа
+//!   процессов). Бюджет — ≤ 10 мс к хуку (§10); время запуска — в строке `hooks.log`.
 //! - **Fail-open:** любая ошибка — строка в `hooks.log`, хук продолжает работу.
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -251,7 +247,8 @@ pub fn maybe_spawn_sync(env: &Env, s: &Settings) -> bool {
     true
 }
 
-/// `current_exe() code sync --background` в каталоге `cwd`, без окна консоли и без ожидания.
+/// `current_exe() code sync --background` в каталоге `cwd`, без окна консоли и без ожидания
+/// (отсоединённый процесс — [`crate::cmd::hook::procs::detach`]).
 fn spawn(cwd: &Path) -> std::io::Result<()> {
     let mut c = Command::new(std::env::current_exe()?);
     c.args(["code", "sync", "--background"])
@@ -259,49 +256,9 @@ fn spawn(cwd: &Path) -> std::io::Result<()> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        c.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
-        std_handles_not_inherited();
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        c.process_group(0);
-    }
+    crate::cmd::hook::procs::detach(&mut c);
     // процесс не ждётся: `Child` без `wait` (unix — после выхода хука его подберёт init)
     c.spawn().map(drop)
-}
-
-/// Стандартные дескрипторы хука — ненаследуемые: `CreateProcess` с `bInheritHandles` передал
-/// бы фоновому процессу канал вывода хука, и агент ждал бы конца синхронизации.
-#[cfg(windows)]
-fn std_handles_not_inherited() {
-    use std::ffi::c_void;
-    use std::os::windows::io::AsRawHandle;
-    const HANDLE_FLAG_INHERIT: u32 = 0x0000_0001;
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn SetHandleInformation(h: *mut c_void, mask: u32, flags: u32) -> i32;
-    }
-    let handles = [
-        std::io::stdin().as_raw_handle(),
-        std::io::stdout().as_raw_handle(),
-        std::io::stderr().as_raw_handle(),
-    ];
-    for h in handles {
-        if h.is_null() {
-            continue;
-        }
-        // SAFETY: дескрипторы стандартных потоков процесса живут до его конца; функция только
-        // меняет флаг наследования, результат не важен (fail-open).
-        unsafe {
-            SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0);
-        }
-    }
 }
 
 #[cfg(test)]

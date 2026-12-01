@@ -2,7 +2,9 @@
 //! при переименовании — M6.6 §9, замечание 23), роль в решении, число ожидающих запросов доступа
 //! к решениям пользователя (M0, холодный старт ≤ 20 мс) и версия блока инструкции в
 //! CLAUDE.md/AGENTS.md против версии сервера (`GET /agent-setup`, §15.5): устарел — одно
-//! напоминание.
+//! напоминание. M8.7 §2.6: строка «Хуки за 24 ч: вызовов N, срывов по сроку M (x %)» с самыми
+//! частыми видами срывов — по счётчику хуков проекта (`cache/hookstat-<YYYYMMDD>.jsonl`,
+//! [`crate::cmd::hook::stat`]; без сети, счётчика нет — строки нет).
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
@@ -100,6 +102,7 @@ pub fn run(flags: Flags, as_json: bool) -> u8 {
         field("version"),
         field("git"),
     );
+    rep.hooks = hook_stat(&cwd);
 
     // 2. токен: /spaces
     let Some(token) = r.token else {
@@ -218,6 +221,14 @@ fn str_of(v: &Value) -> String {
     v.as_str().unwrap_or("?").to_string()
 }
 
+/// Счётчик хуков проекта за последние 24 ч (M8.7 §2.6): кэш корня проекта, как у хуков; нет
+/// файлов — `None`.
+fn hook_stat(cwd: &Path) -> Option<super::hook::stat::Summary> {
+    let root = super::hook::project_root(cwd, &home_dir());
+    let cache = root.join(".zeroaimemory").join("cache");
+    super::hook::stat::last_24h(&cache, super::hook::tasks::now_secs())
+}
+
 struct Report {
     url: Found,
     version: String,
@@ -236,6 +247,8 @@ struct Report {
     pending: Option<u64>,
     /// Версия блока инструкции: (в файле, на сервере).
     block: Option<(Option<u32>, u32)>,
+    /// Хуки за последние 24 ч (M8.7 §2.6).
+    hooks: Option<super::hook::stat::Summary>,
 }
 
 impl Report {
@@ -261,6 +274,7 @@ impl Report {
             role: None,
             pending: None,
             block: None,
+            hooks: None,
         }
     }
 
@@ -293,6 +307,12 @@ impl Report {
                     "version": local,
                     "current": server,
                     "outdated": local.is_some_and(|l| l < server),
+                })),
+                "hooks_24h": self.hooks.as_ref().map(|h| json!({
+                    "calls": h.calls,
+                    "timeouts": h.timeouts,
+                    "timeout_share": h.share(),
+                    "top": h.top.iter().map(|(k, n)| json!({"kind": k, "count": n})).collect::<Vec<_>>(),
                 })),
                 "error": problem,
             });
@@ -347,6 +367,9 @@ impl Report {
             Some((Some(l), _)) => println!("Блок инструкции: v{l} (актуален)"),
             Some((None, _)) => println!("Блок инструкции: не найден (zam init)"),
             None => {}
+        }
+        if let Some(h) = &self.hooks {
+            println!("{}", h.line());
         }
         if let Some(p) = problem {
             eprintln!("{p}");

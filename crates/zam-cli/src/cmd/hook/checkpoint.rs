@@ -1,25 +1,42 @@
-//! `zam hook checkpoint` (`Stop`, `PreCompact`, `PostCompact`, `SessionEnd`; бюджет 100 мс; §10.3,
-//! R1; M6 §8а): одно напоминание
-//! за сессию «запиши итоги в changelog/insights» — только на `Stop`, если в сессии были правки
-//! (маркер `edits-<сессия>`, пишет `pre-tool`) и `GET /sessions/{id}` даёт `memory_writes == 0`.
+//! `zam hook checkpoint` (`Stop`, `PreCompact`, `PostCompact`, `SessionEnd`; бюджет M8.7 §2.1 —
+//! 2000 мс, у `PreCompact` 3000 мс, не больше срока хука у агента минус 300 мс; R1; M6 §8а).
+//!
+//! **Напоминания `Stop`** (R1, M4.5 §3, §9.3; M8.7 §4.2 — повторяемые, с охлаждением): вид
+//! напоминания решается по локальным данным ([`plan`]: маркер правок, журнал сессии, `shown`), и
+//! только если какой-то вид возможен, хук спрашивает `GET /sessions/{id}` (его ответ — и в кэш
+//! задач сессии [`tasks::save`]). Виды:
+//! 1. **Задача устарела** ([`R_TASK`]): задача сессии (`session_tasks`, у старого сервера —
+//!    `claimed_tasks` с `updated_at`) в `in_progress`, шаг старше [`TASK_REMIND_MIN`] мин, и в
+//!    журнале после `max(updated_at, прошлое напоминание)` не меньше [`TASK_REMIND_EVENTS`] событий
+//!    работы (`Read`, `Edit`, `Cmd`, ошибка, субагент) — строка [`task_stale_line`], до двух задач.
+//!    Охлаждение — [`REMIND_COOLDOWN_MIN`] мин от прошлого напоминания этого вида (ключ клиента
+//!    `[hooks] remind_cooldown_min`, 1..=1440; время — в `Shown::remind`); правка задачи в журнале (`Ev::MemoryWrite {kind: task}`, MCP или `zam`)
+//!    моложе [`TASK_REMIND_MIN`] мин — напоминания нет и запроса нет.
+//! 2. **Работа без задачи** ([`R_NO_TASK`]): сервер прислал `session_tasks` (M8.7), задач сессии в
+//!    работе нет, работа идёт не меньше [`NO_TASK_MIN`] мин и в журнале не меньше
+//!    [`NO_TASK_EVENTS`] событий работы — [`NO_TASK_LINE`], один раз за сессию (старый сервер
+//!    знает только захваченные задачи — без этого вида).
+//! 3. **Прежние**: [`REMINDER`] — в сессии были правки (маркер `edits-<сессия>`, пишет
+//!    `pre-tool`), а `memory_writes == 0`, один раз за сессию (`Shown::reminded`); сервер без
+//!    `updated_at` у задач (до M8.7) — и прежняя строка «обнови next_step задачи k:<id>»
+//!    ([`task_line`], захваченная `in_progress`, тоже один раз); пара «ошибка → исправление» без
+//!    записи insight после неё (M4.5 §9.3, ключ `session_journal`) — [`fix_line`], один раз на пару
+//!    (M8.7 §4.3: оба триггера — `error_regex` и `command_regex` на команду).
+//!
 //! Сервер недоступен (сеть, тайм-аут) — не напоминать (R1). Сессии на сервере нет (404), а
 //! маркер правок есть — напоминать: ложное напоминание раз за сессию дешевле пропущенного (fix
-//! round 2; отменяет m-4 round 1).
-//! Задачи журнала (M4.5 §3): `GET /sessions/{id}` несёт `claimed_tasks`; есть задача `in_progress`,
-//! захваченная сессией, и маркер правок — единственное напоминание содержит «обнови next_step
-//! задачи k:<id>» и приходит, даже если в память уже писали (сам захват — запись в память).
-//! Заголовки задач и знаний в напоминании — с маской секретов `zam-secrets` до обрезки (задача 5
-//! M7.1, [`shown_title`]).
-//! Пары «ошибка → исправление» (M4.5 §9.3, ключ `session_journal`): в журнале сессии есть пара
-//! ([`journal::fixes_at`]), а после последней не было записи insight — то же напоминание
-//! содержит «запиши gotcha/failure с error_regex: <ошибка> (правки: <файлы>)» ([`fix_line`]) и
-//! приходит, даже если в память уже писали другое.
-//! `stop_hook_active == true` — ничего. Вывод — `{"decision": "block", "reason": …}`.
+//! round 2; отменяет m-4 round 1). Заголовки задач и знаний в напоминании — с маской секретов
+//! `zam-secrets` до обрезки (задача 5 M7.1, [`shown_title`]). `stop_hook_active == true` —
+//! ничего. Вывод — `{"decision": "block", "reason": …}`: все строки одним блоком.
+//!
 //! На `PreCompact` у Claude Code (M8.5 §3 п. 3, «сжатие с опорой на память») — простой текст
 //! [`compact_instruction`]: Claude Code берёт stdout `PreCompact` как инструкцию для сводки
 //! сжатия (сверено с документацией хуков Claude Code 2.1). Сводка короткая — цель, решения,
-//! открытые вопросы; состояние работы передаст память; захваченные задачи с `next_step` —
-//! строками (из `GET /sessions/{id}` параллельно очередям и эпохе; сервер не ответил — без них).
+//! открытые вопросы; состояние работы передаст память; задачи сессии в работе — строками (из
+//! `GET /sessions/{id}` параллельно очередям и эпохе; сервер не ответил — без них). M8.7 §4.1:
+//! свежий шаг — с временем («next_step (от HH:MM UTC)»), устаревший (старше `task_stale_min`) —
+//! просьба описать фактическое состояние работы, а не этот шаг, и первым делом после сжатия
+//! обновить задачу; старый сервер без `updated_at` — прежний текст.
 //! У Codex и Kimi Code на `PreCompact` — пусто (Codex берёт инструкцию из `compact_prompt`
 //! проектного `.codex/config.toml`, его пишет `zam init --compact`).
 //! M4.5: `PreCompact` пишет в журнал сессии `Ev::Compact {trigger}` (ключ `session_journal`);
@@ -53,14 +70,37 @@ use serde_json::{Value, json};
 
 use super::cache;
 use super::input::Input;
-use super::journal::{self, Ev};
+use super::journal::{self, Ev, Timestamp};
 use super::output::Output;
 use super::snapshot_queue;
+use super::tasks::{self, Task};
 use super::{Env, Flag, Kind, Settings, encode_segment, shown_title};
 use crate::client::{Client, EXIT_NOT_FOUND, read_json};
 
-/// Срок `POST /code/impact` внутри бюджета `checkpoint` (100 мс), мс (M6 §12).
+/// Срок `POST /code/impact` внутри бюджета `checkpoint`, мс (M6 §12).
 pub const IMPACT_MS: u64 = 60;
+/// Охлаждение повторяемого напоминания `Stop` одного вида, мин (M8.7 §4.2,
+/// `remind_cooldown_min`).
+pub const REMIND_COOLDOWN_MIN: u64 = 60;
+/// Шаг задачи старше — повод напомнить на `Stop`, мин (M8.7 §4.2).
+pub const TASK_REMIND_MIN: u64 = 60;
+/// Событий работы в журнале после шага задачи и прошлого напоминания — не меньше (M8.7 §4.2).
+pub const TASK_REMIND_EVENTS: usize = 20;
+/// Работа без задачи: не меньше минут (M8.7 §4.2).
+pub const NO_TASK_MIN: u64 = 60;
+/// Работа без задачи: не меньше событий работы в журнале (M8.7 §4.2).
+pub const NO_TASK_EVENTS: usize = 50;
+/// Задач в напоминании о застое.
+const TASK_REMIND_MAX: usize = 2;
+/// Ключ вида «задача устарела» в `Shown::remind`.
+pub const R_TASK: &str = "task_stale";
+/// Ключ вида «работа без задачи» в `Shown::remind`.
+pub const R_NO_TASK: &str = "no_task";
+/// Ключ напоминания о паре «ошибка → исправление» в `Shown::remind` (момент пары).
+pub const R_FIX: &str = "fix";
+/// Строка вида «работа без задачи» (M8.7 §4.2).
+pub const NO_TASK_LINE: &str = "ZeroAIMemory: долгая многошаговая работа без задачи памяти — заведи \
+task (memory_log kind=task) с next_step и веди статус на вехах.";
 /// Файлов во входе влияния.
 pub const IMPACT_FILES_MAX: usize = 20;
 /// Строк влияния в напоминании.
@@ -96,51 +136,78 @@ pub const COMPACT_INSTRUCTION: &str = "Сводка — короткая: цел
 /// Задач в инструкции сводки.
 const COMPACT_TASKS_MAX: usize = 2;
 
-/// Инструкция сводки сжатия: [`COMPACT_INSTRUCTION`] и строки захваченных сессией задач
-/// `in_progress`/`blocked` из ответа `GET /sessions/{id}` (`claimed_tasks`, с `next_step` — сервер
-/// M8.5); заголовки и шаги — с маской секретов.
-pub fn compact_instruction(v: &Value) -> String {
-    let tasks: Vec<String> = v["claimed_tasks"]
-        .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or(&[])
+/// Инструкция сводки сжатия: [`COMPACT_INSTRUCTION`] и строки задач сессии `in_progress`/`blocked`
+/// из ответа `GET /sessions/{id}` ([`tasks::parse`]: `session_tasks`, у старого сервера —
+/// `claimed_tasks`) на момент `now` (секунды Unix): свежий шаг — с временем, устаревший — просьба
+/// описать фактическое состояние (M8.7 §4.1, [`compact_task_line`]); заголовки и шаги — с маской
+/// секретов.
+pub fn compact_instruction(v: &Value, now: u64) -> String {
+    let info = tasks::parse(v);
+    let lines = info
+        .tasks
         .iter()
-        .filter(|t| matches!(t["status"].as_str(), Some("in_progress" | "blocked")))
-        .filter_map(|t| {
-            let id = t["id"].as_str()?;
-            let one = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
-            let title = shown_title(&one(t["title"].as_str().unwrap_or("")), 60);
-            Some(
-                match t["next_step"].as_str().filter(|s| !s.trim().is_empty()) {
-                    Some(n) => format!(
-                        "Задача в работе — k:{id} «{title}», next_step: «{}».",
-                        shown_title(&one(n), 160)
-                    ),
-                    None => format!(
-                        "Задача в работе — k:{id} «{title}»: в сводке назови её следующий шаг."
-                    ),
-                },
-            )
-        })
-        .take(COMPACT_TASKS_MAX)
-        .collect();
+        .filter(|t| t.active())
+        .map(|t| compact_task_line(t, now, info.stale_min))
+        .take(COMPACT_TASKS_MAX);
     std::iter::once(COMPACT_INSTRUCTION.to_string())
-        .chain(tasks)
+        .chain(lines)
         .collect::<Vec<_>>()
         .join("\n")
 }
 
-/// Строка про next_step захваченных задач `in_progress` (до 3); пусто — таких нет.
-pub fn task_line(v: &serde_json::Value) -> Option<String> {
-    let items: Vec<String> = v["claimed_tasks"]
-        .as_array()?
+/// Строка задачи в инструкции сводки (M8.7 §4.1): шаг старше `stale_min` минут
+/// ([`Task::stale`]) — «её next_step от <YYYY-MM-DD HH:MM> UTC устарел — … опиши фактическое
+/// состояние работы … после сжатия первым делом обнови задачу»; свежий — «next_step (от HH:MM
+/// UTC): «…»»; без `updated_at` (старый сервер) — прежний текст; без шага — просьба назвать его.
+pub fn compact_task_line(t: &Task, now: u64, stale_min: u64) -> String {
+    let (id, title) = (&t.id, shown_title(&t.title, 60));
+    if let Some(at) = t.updated_at.filter(|_| t.stale(now, stale_min)) {
+        let (what, not_it) = match t.next_step {
+            Some(_) => ("её next_step", ", а не этот next_step,"),
+            None => ("её шаг", ""),
+        };
+        return format!(
+            "Задача в работе — k:{id} «{title}»: {what} от {} UTC устарел — сессия работала \
+             после. В сводке опиши фактическое состояние работы (что сделано, что идёт сейчас, что \
+             дальше){not_it} и отметь: после сжатия первым делом обнови задачу.",
+            tasks::ymd_hm(at)
+        );
+    }
+    match (&t.next_step, t.updated_at) {
+        (Some(n), Some(at)) => format!(
+            "Задача в работе — k:{id} «{title}», next_step (от {} UTC): «{}».",
+            tasks::hh_mm(at),
+            shown_title(n, 160)
+        ),
+        (Some(n), None) => format!(
+            "Задача в работе — k:{id} «{title}», next_step: «{}».",
+            shown_title(n, 160)
+        ),
+        (None, _) => {
+            format!("Задача в работе — k:{id} «{title}»: в сводке назови её следующий шаг.")
+        }
+    }
+}
+
+/// Строка напоминания «задача устарела» (M8.7 §4.2): шаг от `at` (секунды Unix), `n` событий
+/// работы после.
+pub fn task_stale_line(id: &str, at: u64, n: usize) -> String {
+    format!(
+        "ZeroAIMemory: задача k:{id} — шаг не обновлялся с {} UTC ({n} событий работы после) — \
+         обнови status и next_step; веха (этап сделан, прогон запущен или завершён) — повод \
+         записать итог (insight experiment).",
+        tasks::hh_mm(at)
+    )
+}
+
+/// Прежняя строка про next_step захваченных задач `in_progress` (до 3) — сервер без
+/// `updated_at` у задач (до M8.7); пусто — таких нет.
+pub fn task_line(info: &tasks::Info) -> Option<String> {
+    let items: Vec<String> = info
+        .tasks
         .iter()
-        .filter(|t| t["status"] == "in_progress")
-        .filter_map(|t| {
-            let id = t["id"].as_str()?;
-            let title = t["title"].as_str().unwrap_or("");
-            Some(format!("k:{id} («{}»)", shown_title(title, 60)))
-        })
+        .filter(|t| t.claimed && t.status == "in_progress" && t.updated_at.is_none())
+        .map(|t| format!("k:{} («{}»)", t.id, shown_title(&t.title, 60)))
         .take(3)
         .collect();
     (!items.is_empty()).then(|| {
@@ -188,11 +255,11 @@ fn checkpoint(env: &Env, inp: &Input, s: &Settings) -> Output {
     let queued =
         env.solution.is_some() && session.is_some_and(|id| cache::changed_path(env, id).is_file());
     let tokens = cache::tokens_queued(env, session);
-    let remind = needs_reminder(env, inp, s);
+    let remind = plan(env, inp, s);
     // влияние диффа (M6 §12): только к напоминанию и не в контрольной группе (её вывод пуст)
     let impact_in = match (remind.as_ref(), env.solution.as_ref()) {
-        (Some((id, _)), Some(sol)) if s.checkpoint_impact() && !cache::is_holdout(env, id) => {
-            Some((sol.id.clone(), *id))
+        (Some(p), Some(sol)) if s.checkpoint_impact() && !cache::is_holdout(env, p.session) => {
+            Some((sol.id.clone(), p.session))
         }
         _ => None,
     };
@@ -230,7 +297,7 @@ fn checkpoint_net(
     env: &Env,
     inp: &Input,
     s: &Settings,
-    remind: Option<(&str, cache::Shown)>,
+    remind: Option<Plan<'_>>,
     impact_in: Option<(String, &str)>,
     queued: bool,
     tokens: bool,
@@ -244,7 +311,7 @@ fn checkpoint_net(
     }
     let Some(client) = env.client() else {
         return if precompact {
-            Output::plain(&compact_instruction(&Value::Null))
+            Output::plain(&compact_instruction(&Value::Null, tasks::now_secs()))
         } else {
             Output::Empty
         };
@@ -288,11 +355,7 @@ fn checkpoint_net(
             .map(|id| sc.spawn(|| cache::flush_tokens(env, &client, id)));
         let bump = epoch.map(|id| sc.spawn(|| new_epoch(env, &client, id)));
         let out = match remind {
-            Some((id, sh)) => {
-                let fix = s
-                    .flag_on(Flag::SessionJournal)
-                    .then(|| fix_line(&journal::read(&env.root, id)))
-                    .flatten();
+            Some(p) => {
                 let lines = || match impact {
                     Some(h) => h.join().unwrap_or_else(|_| {
                         env.log("code/impact: паника");
@@ -300,7 +363,7 @@ fn checkpoint_net(
                     }),
                     None => Vec::new(),
                 };
-                reminder(env, &client, id, sh, fix, lines)
+                reminder(env, &client, p, lines)
             }
             // `GET /sessions/{id}` — параллельно очередям и эпохе, в том же бюджете; сервер не
             // ответил — инструкция без строки задачи и без строки в `hooks.log`: запрос
@@ -315,11 +378,15 @@ fn checkpoint_net(
                             .ok()
                     })
                     .unwrap_or(Value::Null);
-                // контрольная группа A/B (M6 §12): маркер — только по ответу сервера
+                // контрольная группа A/B (M6 §12): маркер — только по ответу сервера; задачи
+                // сессии — в кэш (совет `/clear`, M8.7 §4.4)
                 if v.is_object() {
                     cache::note_holdout(env, session, &v);
+                    if let Some(id) = session {
+                        tasks::save(env, id, &v);
+                    }
                 }
-                Output::plain(&compact_instruction(&v))
+                Output::plain(&compact_instruction(&v, tasks::now_secs()))
             }
             None => Output::Empty,
         };
@@ -372,9 +439,50 @@ fn old_server_epoch(e: &crate::client::CliError) -> bool {
             .is_some_and(|d| d.contains("new_epoch"))
 }
 
-/// Напоминание возможно (`Stop`, включено, правки были, ещё не напоминали): сессия и
-/// `shown`-файл; иначе `None`.
-fn needs_reminder<'a>(env: &Env, inp: &'a Input, s: &Settings) -> Option<(&'a str, cache::Shown)> {
+/// Возможные напоминания `Stop` по локальным данным (см. модуль): решение о запросе
+/// `GET /sessions/{id}` без сети.
+pub struct Plan<'a> {
+    pub session: &'a str,
+    /// `shown`-файл сессии (охлаждение и однократность видов).
+    pub sh: cache::Shown,
+    /// Журнал сессии (пустой при выключенном `session_journal`).
+    pub events: Vec<(Timestamp, Ev)>,
+    /// Были правки, а [`REMINDER`] ещё не было (вид 3).
+    pub edits: bool,
+    /// Пара «ошибка → исправление» без записи insight после неё, ещё не напоминали: момент пары
+    /// (мс Unix) и строка (вид 3).
+    pub fix: Option<(u64, String)>,
+    /// Вид 1 возможен: охлаждение прошло, событий работы хватает, свежей правки задачи нет.
+    pub task: bool,
+    /// Вид 2 возможен: работа долгая, событий много, ещё не напоминали.
+    pub no_task: bool,
+}
+
+/// Событие работы для напоминаний `Stop` (M8.7 §4.2): чтение, правка, команда, ошибка
+/// инструмента, субагент.
+fn is_work(e: &Ev) -> bool {
+    matches!(
+        e,
+        Ev::Read { .. } | Ev::Edit { .. } | Ev::Cmd { .. } | Ev::Error { .. } | Ev::Subagent { .. }
+    )
+}
+
+/// Событий работы в журнале позже момента `after` (мс Unix).
+fn work_after(events: &[(Timestamp, Ev)], after: u64) -> usize {
+    events
+        .iter()
+        .filter(|(t, e)| t.0 > after && is_work(e))
+        .count()
+}
+
+/// Минуты → миллисекунды.
+fn min_ms(m: u64) -> u64 {
+    m.saturating_mul(60_000)
+}
+
+/// Напоминания `Stop` по локальным данным (см. модуль; `Stop`, `checkpoint` включён, нет
+/// `stop_hook_active`, есть сессия); ни одного возможного — `None` (и запроса нет).
+pub fn plan<'a>(env: &Env, inp: &'a Input, s: &Settings) -> Option<Plan<'a>> {
     if inp.event != "Stop"
         || !s.on(Kind::Checkpoint)
         || inp.v["stop_hook_active"].as_bool() == Some(true)
@@ -382,16 +490,64 @@ fn needs_reminder<'a>(env: &Env, inp: &'a Input, s: &Settings) -> Option<(&'a st
         return None;
     }
     let session = inp.session_id.as_deref()?;
-    if !cache::had_edits(env, session) {
-        return None;
-    }
     let sh = cache::read_shown(env, session);
-    (!sh.reminded).then_some((session, sh))
+    let events = if s.flag_on(Flag::SessionJournal) {
+        journal::read(&env.root, session)
+    } else {
+        Vec::new()
+    };
+    plan_at(
+        session,
+        sh,
+        events,
+        cache::had_edits(env, session),
+        Timestamp::now().0,
+        s.remind_cooldown_min(),
+    )
 }
 
-/// Строка о последней паре «ошибка → исправление» (§9.3), если после неё в сессии не было
-/// записи insight (`Ev::MemoryWrite {kind: insight}`); пусто — пар нет или уже записано.
-pub fn fix_line(events: &[(journal::Timestamp, Ev)]) -> Option<String> {
+/// [`plan`] на момент `now` (мс Unix) по `shown`-файлу, журналу и маркеру правок с охлаждением
+/// вида 1 `cooldown_min` минут (`[hooks] remind_cooldown_min`, по умолчанию
+/// [`REMIND_COOLDOWN_MIN`]); тесты задают своё время.
+pub fn plan_at(
+    session: &str,
+    sh: cache::Shown,
+    events: Vec<(Timestamp, Ev)>,
+    had_edits: bool,
+    now: u64,
+    cooldown_min: u64,
+) -> Option<Plan<'_>> {
+    let edits = had_edits && !sh.reminded;
+    let fix = fix_pair(&events).filter(|(at, _)| sh.remind.get(R_FIX).is_none_or(|l| at > l));
+    // правка задачи в журнале (MCP `memory_update_entry action=status|claim`, `zam task status`)
+    let task_write = events
+        .iter()
+        .filter(|(_, e)| matches!(e, Ev::MemoryWrite { kind } if kind == "task"))
+        .map(|(t, _)| t.0)
+        .max();
+    let last = sh.remind.get(R_TASK).copied();
+    let cooled = last.is_none_or(|t| now.saturating_sub(t) >= min_ms(cooldown_min));
+    let fresh_write = task_write.is_some_and(|t| now.saturating_sub(t) < min_ms(TASK_REMIND_MIN));
+    let since = last.max(task_write).unwrap_or(0);
+    let task = cooled && !fresh_write && work_after(&events, since) >= TASK_REMIND_EVENTS;
+    let first = events.iter().find(|(_, e)| is_work(e)).map(|(t, _)| t.0);
+    let no_task = !sh.remind.contains_key(R_NO_TASK)
+        && first.is_some_and(|f| now.saturating_sub(f) >= min_ms(NO_TASK_MIN))
+        && work_after(&events, 0) >= NO_TASK_EVENTS;
+    (edits || fix.is_some() || task || no_task).then_some(Plan {
+        session,
+        sh,
+        events,
+        edits,
+        fix,
+        task,
+        no_task,
+    })
+}
+
+/// Последняя пара «ошибка → исправление» (§9.3), если после неё в сессии не было записи insight
+/// (`Ev::MemoryWrite {kind: insight}`): момент пары (мс Unix) и строка [`fix_line`].
+fn fix_pair(events: &[(Timestamp, Ev)]) -> Option<(u64, String)> {
     let last_write = events
         .iter()
         .filter(|(_, e)| matches!(e, Ev::MemoryWrite { kind } if kind == "insight"))
@@ -401,62 +557,135 @@ pub fn fix_line(events: &[(journal::Timestamp, Ev)]) -> Option<String> {
     if last_write.is_some_and(|w| w >= at) {
         return None;
     }
-    Some(format!(
-        "ZeroAIMemory: запиши gotcha/failure с error_regex: {} (правки: {}) — `zam log insight` \
-         (MCP: memory_log).",
-        journal::fix_error(&fix),
-        fix.files.join(", ")
-    ))
+    Some((at.0, fix_text(&fix)))
 }
 
-/// `GET /sessions/{id}` и решение о напоминании (R1, M4.5 §3, §9.3); `impact` — строки влияния
-/// диффа (M6 §12, ожидание параллельного запроса): идут только внутрь напоминания, которое и
-/// без них состоялось, и не в контрольной группе (`holdout`).
+/// Строка о последней паре «ошибка → исправление» (§9.3), если после неё в сессии не было
+/// записи insight; пусто — пар нет или уже записано.
+#[cfg(test)]
+fn fix_line(events: &[(Timestamp, Ev)]) -> Option<String> {
+    fix_pair(events).map(|(_, l)| l)
+}
+
+/// Текст напоминания о паре (M8.7 §4.3): оба триггера — `error_regex` на текст ошибки
+/// (подскажет после неё) и `command_regex` на команду, которая к ней привела (предупредит до
+/// команды).
+fn fix_text(fix: &journal::Fix) -> String {
+    format!(
+        "ZeroAIMemory: запиши gotcha/failure с триггерами: error_regex — после ошибки «{}», \
+         command_regex на `{}` — предупредит до команды (правки: {}) — `zam log insight` (MCP: \
+         memory_log).",
+        journal::fix_error(fix),
+        fix.exe,
+        fix.files.join(", ")
+    )
+}
+
+/// `GET /sessions/{id}` и решение о напоминании (R1, M4.5 §3, §9.3; M8.7 §4.2, см. модуль);
+/// `impact` — строки влияния диффа (M6 §12, ожидание параллельного запроса): идут только внутрь
+/// напоминания, которое и без них состоялось, и не в контрольной группе (`holdout`).
 fn reminder(
     env: &Env,
     client: &Client,
-    session: &str,
-    mut sh: cache::Shown,
-    fix: Option<String>,
+    p: Plan<'_>,
     impact: impl FnOnce() -> Vec<String>,
 ) -> Output {
+    let session = p.session;
     let got = client
         .get(&format!("/sessions/{}", encode_segment(session)), &[])
         .and_then(read_json);
     // запрос влияния — дождаться всегда (свой срок; строки нужны не всегда)
     let impact = impact();
-    let (writes, tasks, holdout) = match got {
+    let v = match got {
         Ok(v) => {
             // контрольная группа A/B (M6 §12): маркер сессии — тишина всех хуков
             cache::note_holdout(env, Some(session), &v);
-            (
-                v["memory_writes"].as_i64(),
-                task_line(&v),
-                v["holdout"].as_bool() == Some(true),
-            )
+            // задачи сессии — в кэш (совет `/clear`, M8.7 §4.4)
+            tasks::save(env, session, &v);
+            v
         }
-        Err(e) if e.code == EXIT_NOT_FOUND => (Some(0), None, false),
+        Err(e) if e.code == EXIT_NOT_FOUND => json!({"memory_writes": 0}),
         Err(e) => {
             env.log(&format!("сессия: {e}"));
             return Output::Empty;
         }
     };
-    let mut lines: Vec<String> = (writes == Some(0))
-        .then(|| REMINDER.to_string())
-        .into_iter()
-        .chain(tasks)
-        .chain(fix)
-        .collect();
+    let holdout = v["holdout"].as_bool() == Some(true);
+    let before = p.sh.clone();
+    let (lines, sh) = reminder_lines(&v, p, Timestamp::now().0);
+    if sh != before {
+        cache::write_shown(env, session, &sh);
+    }
     if lines.is_empty() {
         return Output::Empty;
     }
+    let mut lines = lines;
     if !holdout {
         lines.extend(impact);
     }
-    let reason = lines.join("\n");
-    sh.reminded = true;
-    cache::write_shown(env, session, &sh);
-    Output::Block { reason }
+    Output::Block {
+        reason: lines.join("\n"),
+    }
+}
+
+/// Строки напоминания `Stop` по ответу `GET /sessions/{id}` `v` и плану `p` на момент `now` (мс
+/// Unix) и `shown` с отметками показа (см. модуль).
+pub fn reminder_lines(v: &Value, p: Plan<'_>, now: u64) -> (Vec<String>, cache::Shown) {
+    let Plan {
+        mut sh,
+        events,
+        edits,
+        fix,
+        task,
+        no_task,
+        ..
+    } = p;
+    let info = tasks::parse(v);
+    let mut lines: Vec<String> = Vec::new();
+    // вид 3: «в память ничего не записано» и прежняя строка задачи — раз за сессию
+    if edits {
+        let old = [
+            (v["memory_writes"].as_i64() == Some(0)).then(|| REMINDER.to_string()),
+            task_line(&info),
+        ];
+        for l in old.into_iter().flatten() {
+            lines.push(l);
+            sh.reminded = true;
+        }
+    }
+    // вид 1: задача устарела — с охлаждением
+    if task {
+        let last = sh.remind.get(R_TASK).copied().unwrap_or(0);
+        let stale: Vec<String> = info
+            .tasks
+            .iter()
+            .filter(|t| t.status == "in_progress")
+            .filter_map(|t| {
+                let at = t.updated_at?;
+                if (now / 1000).saturating_sub(at) < TASK_REMIND_MIN * 60 {
+                    return None;
+                }
+                let n = work_after(&events, at.saturating_mul(1000).max(last));
+                (n >= TASK_REMIND_EVENTS).then(|| task_stale_line(&t.id, at, n))
+            })
+            .take(TASK_REMIND_MAX)
+            .collect();
+        if !stale.is_empty() {
+            sh.remind.insert(R_TASK.to_string(), now);
+            lines.extend(stale);
+        }
+    }
+    // вид 2: работа без задачи — сервер знает задачи сессии (M8.7), раз за сессию
+    if no_task && info.session_tasks && !info.tasks.iter().any(Task::active) {
+        sh.remind.insert(R_NO_TASK.to_string(), now);
+        lines.push(NO_TASK_LINE.to_string());
+    }
+    // вид 3: пара «ошибка → исправление» — раз на пару
+    if let Some((at, line)) = fix {
+        sh.remind.insert(R_FIX.to_string(), at);
+        lines.push(line);
+    }
+    (lines, sh)
 }
 
 /// Вход `POST /code/impact` (M6 §12): пути правок сессии — из журнала (`Ev::Edit`, новые
@@ -647,7 +876,7 @@ mod tests {
     /// назвать); открытые и закрытые — мимо; сервер не ответил — только основа.
     #[test]
     fn compact_instruction_lines() {
-        assert_eq!(compact_instruction(&Value::Null), COMPACT_INSTRUCTION);
+        assert_eq!(compact_instruction(&Value::Null, 0), COMPACT_INSTRUCTION);
         let v = json!({"claimed_tasks": [
             {"id": "01A", "title": "Вход\nпо токену", "status": "in_progress",
              "next_step": "дописать  тест"},
@@ -655,7 +884,7 @@ mod tests {
             {"id": "01C", "title": "Блокер", "status": "blocked"},
             {"id": "01D", "title": "Третья", "status": "in_progress"},
         ]});
-        let t = compact_instruction(&v);
+        let t = compact_instruction(&v, tasks::now_secs());
         let lines: Vec<&str> = t.lines().collect();
         assert_eq!(lines.len(), 3, "{t}");
         assert_eq!(lines[0], COMPACT_INSTRUCTION);
@@ -668,6 +897,261 @@ mod tests {
             "{t}"
         );
         assert!(!t.contains("01B") && !t.contains("01D"), "{t}");
+    }
+
+    /// M8.7 §4.1: свежий шаг — с временем HH:MM, устаревший (старше `task_stale_min`) — просьба
+    /// описать фактическое состояние; без `updated_at` — прежний текст; `session_tasks` важнее
+    /// `claimed_tasks`; порог — из ответа, по умолчанию 30 мин.
+    #[test]
+    fn compact_instruction_fresh_and_stale_step() {
+        let t0 = zam_core::time::unix_secs("2026-12-01T08:00:00Z").unwrap() as u64;
+        let v = json!({
+            "session_tasks": [
+                {"id": "01A", "title": "Прогон L7", "status": "in_progress",
+                 "next_step": "ждать команды", "updated_at": "2026-12-01T08:00:00Z", "claimed": false},
+                {"id": "01B", "title": "Без шага", "status": "in_progress",
+                 "updated_at": "2026-12-01T08:00:00Z", "claimed": true},
+            ],
+            "claimed_tasks": [],
+        });
+        // 20 мин спустя — свежий (порог 30)
+        let t = compact_instruction(&v, t0 + 20 * 60);
+        assert!(
+            t.contains("k:01A «Прогон L7», next_step (от 08:00 UTC): «ждать команды».")
+                && t.contains("k:01B «Без шага»: в сводке назови её следующий шаг."),
+            "{t}"
+        );
+        // 10,5 ч спустя — устарел
+        let t = compact_instruction(&v, t0 + 630 * 60);
+        assert!(
+            t.contains(
+                "Задача в работе — k:01A «Прогон L7»: её next_step от 2026-12-01 08:00 UTC устарел \
+                 — сессия работала после. В сводке опиши фактическое состояние работы (что сделано, \
+                 что идёт сейчас, что дальше), а не этот next_step, и отметь: после сжатия первым \
+                 делом обнови задачу."
+            ),
+            "{t}"
+        );
+        let b = t.lines().find(|l| l.contains("k:01B")).unwrap();
+        assert!(
+            b.contains("k:01B «Без шага»: её шаг от 2026-12-01 08:00 UTC устарел")
+                && b.contains("(что сделано, что идёт сейчас, что дальше) и отметь")
+                && !b.contains("а не этот next_step"),
+            "{b}"
+        );
+        // порог из ответа: 15 мин — уже устарел через 20
+        let mut v15 = v.clone();
+        v15["task_stale_min"] = json!(15);
+        assert!(compact_instruction(&v15, t0 + 20 * 60).contains("устарел"));
+        // старый сервер: `claimed_tasks` без `updated_at` — прежний текст
+        let old = json!({"claimed_tasks": [{"id": "01C", "title": "Старый", "status": "in_progress",
+                                            "next_step": "шаг"}]});
+        assert!(
+            compact_instruction(&old, t0 + 10_000 * 60)
+                .contains("k:01C «Старый», next_step: «шаг»."),
+        );
+    }
+
+    fn work(n: usize, from: u64, step: u64) -> Vec<(Timestamp, Ev)> {
+        (0..n)
+            .map(|i| {
+                (
+                    Timestamp(from + i as u64 * step),
+                    Ev::Cmd {
+                        exe: "cargo".into(),
+                        ok: true,
+                        err_fp: None,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    /// [`plan_at`] с охлаждением по умолчанию (60 мин).
+    fn plan_t(
+        session: &str,
+        sh: cache::Shown,
+        events: Vec<(Timestamp, Ev)>,
+        had_edits: bool,
+        now: u64,
+    ) -> Option<Plan<'_>> {
+        plan_at(session, sh, events, had_edits, now, REMIND_COOLDOWN_MIN)
+    }
+
+    /// `[hooks] remind_cooldown_min`: короче — повтор раньше (10 мин вместо 60).
+    #[test]
+    fn stop_cooldown_from_client_key() {
+        let t0 = 1_790_000_000_000u64;
+        let mut sh = cache::Shown::default();
+        sh.remind.insert(R_TASK.into(), t0);
+        let events = work(25, t0 + 1000, 1000);
+        let at = t0 + 15 * 60_000;
+        assert!(plan_at("s", sh.clone(), events.clone(), false, at, 60).is_none());
+        assert!(plan_at("s", sh, events, false, at, 10).is_some_and(|p| p.task));
+    }
+
+    /// M8.7 §4.2, вид 1: задача устарела — строка с числом событий после шага; охлаждение 60 мин;
+    /// меньше 20 событий после шага — нет; свежая правка задачи в журнале — нет и без запроса.
+    #[test]
+    fn stop_task_stale_cooldown_and_events() {
+        let h = 3_600_000u64;
+        let t0 = 1_790_000_000_000u64; // мс
+        let step = t0 / 1000; // шаг задачи — в момент t0
+        let v = json!({"memory_writes": 3, "session_tasks": [
+            {"id": "01A", "title": "Т", "status": "in_progress", "updated_at": step, "claimed": false}]});
+        // 25 событий через 2 ч после шага
+        let events = work(25, t0 + 1000, 60_000);
+        let now = t0 + 2 * h;
+        let p = plan_t("s", cache::Shown::default(), events.clone(), false, now).unwrap();
+        assert!(p.task && !p.edits && !p.no_task);
+        let (lines, sh) = reminder_lines(&v, p, now);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0], task_stale_line("01A", step, 25),);
+        assert!(lines[0].starts_with("ZeroAIMemory: задача k:01A — шаг не обновлялся с "));
+        assert!(lines[0].contains("(25 событий работы после) — обнови status и next_step"));
+        assert_eq!(sh.remind[R_TASK], now);
+        // охлаждение: через 30 мин — нет; через 61 мин и 20 новых событий — снова
+        let more = [events.clone(), work(20, now + 1000, 60_000)].concat();
+        assert!(plan_t("s", sh.clone(), more.clone(), false, now + h / 2).is_none());
+        let later = now + h + 60_000;
+        let p = plan_t("s", sh.clone(), more.clone(), false, later).unwrap();
+        let (lines, _) = reminder_lines(&v, p, later);
+        assert!(lines[0].contains("(20 событий работы после)"), "{lines:?}");
+        // мало событий после прошлого напоминания — нет
+        let few = [events.clone(), work(5, now + 1000, 60_000)].concat();
+        assert!(plan_t("s", sh.clone(), few, false, later).is_none());
+        // шаг моложе часа — без строки (запрос мог быть по другим видам)
+        let fresh = json!({"session_tasks": [{"id": "01A", "title": "Т", "status": "in_progress",
+                           "updated_at": (now / 1000) - 600}]});
+        let p = plan_t("s", cache::Shown::default(), events.clone(), false, now).unwrap();
+        assert!(reminder_lines(&fresh, p, now).0.is_empty());
+        // свежая правка задачи в журнале (MCP или `zam task status`) — ни строки, ни запроса
+        let mut written = events.clone();
+        written.push((
+            Timestamp(now - 60_000),
+            Ev::MemoryWrite {
+                kind: "task".into(),
+            },
+        ));
+        assert!(plan_t("s", cache::Shown::default(), written, false, now).is_none());
+        // меньше 20 событий вообще — нет
+        assert!(plan_t("s", cache::Shown::default(), work(19, t0, 1000), false, now).is_none());
+    }
+
+    /// M8.7 §4.2, вид 2: работа без задачи — час и 50 событий, один раз за сессию; старый сервер
+    /// (без `session_tasks`) — без этого вида; задача в работе — нет.
+    #[test]
+    fn stop_work_without_task_once() {
+        let h = 3_600_000u64;
+        let t0 = 1_790_000_000_000u64;
+        let events = work(50, t0, 60_000);
+        let now = t0 + h + 1;
+        let none = json!({"memory_writes": 2, "session_tasks": []});
+        let p = plan_t("s", cache::Shown::default(), events.clone(), false, now).unwrap();
+        assert!(p.no_task);
+        let (lines, sh) = reminder_lines(&none, p, now);
+        assert_eq!(lines, [NO_TASK_LINE]);
+        assert!(sh.remind.contains_key(R_NO_TASK));
+        // один раз за сессию
+        let p = plan_t("s", sh, events.clone(), false, now + 5 * h);
+        assert!(p.is_none_or(|p| !p.no_task));
+        // старый сервер — без вида 2
+        let old = json!({"memory_writes": 2, "claimed_tasks": []});
+        let p = plan_t("s", cache::Shown::default(), events.clone(), false, now).unwrap();
+        assert!(reminder_lines(&old, p, now).0.is_empty());
+        // задача в работе есть — нет
+        let busy = json!({"session_tasks": [{"id": "01A", "title": "Т", "status": "blocked",
+                          "updated_at": now / 1000}]});
+        let p = plan_t("s", cache::Shown::default(), events.clone(), false, now).unwrap();
+        assert!(reminder_lines(&busy, p, now).0.is_empty());
+        // меньше часа или меньше 50 событий — без вида 2
+        assert!(
+            plan_t(
+                "s",
+                cache::Shown::default(),
+                work(50, t0, 1000),
+                false,
+                t0 + h / 2
+            )
+            .is_none_or(|p| !p.no_task)
+        );
+        assert!(
+            plan_t("s", cache::Shown::default(), work(49, t0, 1000), false, now)
+                .is_none_or(|p| !p.no_task)
+        );
+    }
+
+    /// Вид 3: `REMINDER` — один раз за сессию при правках и `memory_writes == 0`; старый сервер
+    /// (задача без `updated_at`) — прежняя строка задачи; пара «ошибка → исправление» — один раз
+    /// на пару, с обоими триггерами.
+    #[test]
+    fn stop_old_reminders_once() {
+        let now = 1_790_000_000_000u64;
+        let v = json!({"memory_writes": 0, "claimed_tasks": [
+            {"id": "01C", "title": "Старая", "status": "in_progress"}]});
+        let p = plan_t("s", cache::Shown::default(), Vec::new(), true, now).unwrap();
+        let (lines, sh) = reminder_lines(&v, p, now);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(lines[0], REMINDER);
+        assert!(lines[1].contains("обнови next_step задачи k:01C («Старая»)"));
+        assert!(sh.reminded);
+        assert!(plan_t("s", sh, Vec::new(), true, now).is_none());
+        // пара «ошибка → исправление»
+        let mut ev = vec![
+            (
+                Timestamp(1),
+                Ev::Error {
+                    tool: "Bash".into(),
+                    err_fp: "f".into(),
+                    text: "bad interpreter".into(),
+                },
+            ),
+            (
+                Timestamp(2),
+                Ev::Cmd {
+                    exe: "python".into(),
+                    ok: false,
+                    err_fp: Some("f".into()),
+                },
+            ),
+            (
+                Timestamp(3),
+                Ev::Edit {
+                    path: "a.sh".into(),
+                },
+            ),
+            (
+                Timestamp(4),
+                Ev::Cmd {
+                    exe: "python".into(),
+                    ok: true,
+                    err_fp: None,
+                },
+            ),
+        ];
+        let line = fix_line(&ev).unwrap();
+        assert_eq!(
+            line,
+            "ZeroAIMemory: запиши gotcha/failure с триггерами: error_regex — после ошибки «bad \
+             interpreter», command_regex на `python` — предупредит до команды (правки: a.sh) — \
+             `zam log insight` (MCP: memory_log)."
+        );
+        let p = plan_t("s", cache::Shown::default(), ev.clone(), false, now).unwrap();
+        let (lines, sh) = reminder_lines(&json!({"memory_writes": 5}), p, now);
+        assert_eq!(lines, [line]);
+        assert_eq!(sh.remind[R_FIX], 4);
+        assert!(
+            plan_t("s", sh, ev.clone(), false, now).is_none(),
+            "раз на пару"
+        );
+        // запись insight после пары — без строки
+        ev.push((
+            Timestamp(5),
+            Ev::MemoryWrite {
+                kind: "insight".into(),
+            },
+        ));
+        assert!(fix_line(&ev).is_none());
     }
 
     /// Строки влияния: символ — `путь#символ`, заголовок — до 60 символов в одну строку, не

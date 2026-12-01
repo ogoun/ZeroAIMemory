@@ -6,8 +6,17 @@
 //! - `hooks.json` — `{fetched_at, server, hooks, preprocess?}`: настройки типов подсказок с
 //!   сервера из ответа `/recall(session_start)` (R5) и его `hooks.preprocess` (M8.4 §3,
 //!   [`PreprocessHook`]);
-//! - `shown-<сессия>.json` — `{shown, reminded}`: записи, уже показанные `pre-tool` в этой
-//!   сессии, и признак напоминания `checkpoint`;
+//! - `shown-<сессия>.json` — `{shown, reminded, pre_calls?, pre_at?, remind?}`: записи, уже
+//!   показанные `pre-tool` в этой сессии, признак напоминания `checkpoint`, счётчик вызовов
+//!   `pre-tool` и номер вызова показа записи (повтор через 30 вызовов, M8.7 §4.3) и время
+//!   последнего напоминания `Stop` по виду (охлаждение, M8.7 §4.2) ([`Shown`]);
+//! - `late-<сессия>.json` — `{event, source, text, fetched_at}`: дайджест или пакет
+//!   восстановления, полученные с опозданием процессом `zam hook late` (M8.7 §2.4,
+//!   [`super::late`]); выводится один раз ближайшим хуком сессии, старше 2 ч — не выводится;
+//! - `sessinfo-<сессия>.json` — задачи сессии из последнего `GET /sessions/{id}` (M8.7 §4.4,
+//!   [`super::tasks`]);
+//! - `hookstat-<YYYYMMDD>.jsonl` — суточный счётчик сетевых вызовов хуков и срывов по сроку
+//!   (M8.7 §2.6, [`super::stat`]);
 //! - `edits-<сессия>` — маркер правок Write/Edit/`apply_patch` (для `checkpoint`, R1): файл есть —
 //!   правки были; создаётся без чтения и перезаписи (fix round 1, m-2);
 //! - `holdout-<сессия>` — маркер контрольной группы агентного A/B (M6 §12, [`mark_holdout`]):
@@ -46,6 +55,7 @@
 //!
 //! Запись — временный файл в том же каталоге и rename (атомарно); на unix файлы кэша — с правами
 //! 0600 (fix round 1, m-8).
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -146,10 +156,28 @@ pub struct PreprocessHook {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct Shown {
-    /// Id записей, показанных `pre-tool` в этой сессии.
+    /// Id записей, показанных `pre-tool` в этой сессии (и ключи прочих однократных строк:
+    /// `file:<путь>`, `loop:<отпечаток>`, `dont_repeat:<класс>:<отпечаток>`).
     pub shown: Vec<String>,
-    /// `checkpoint` уже напомнил.
+    /// `checkpoint` уже напомнил «в память ничего не записано» (`REMINDER`, один раз за
+    /// сессию; M8.7 §4.2).
     pub reminded: bool,
+    /// Вызовов `pre-tool` в сессии (M8.7 §4.3): с прошлого показа подсказки к записи —
+    /// [`super::pre_tool::REPEAT_AFTER`] вызовов, и она показывается снова.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub pre_calls: u64,
+    /// Номер вызова `pre-tool` последнего показа подсказки к записи: id записи → номер (нет —
+    /// показана до M8.7, как с номером 0).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub pre_at: BTreeMap<String, u64>,
+    /// Последнее напоминание `Stop` по виду (M8.7 §4.2: `task_stale`, `no_task`, `fix`):
+    /// миллисекунды Unix (у `fix` — момент закрытой пары «ошибка → исправление»).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub remind: BTreeMap<String, u64>,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 /// `session.json`.
@@ -1297,8 +1325,8 @@ pub const SPAWN_TTL: Duration = Duration::from_secs(10 * 60);
 pub const SPAWN_MAX: usize = 8;
 /// Замок очереди запусков старше этого — брошен (процесс хука живёт ≤ 300 мс).
 const SPAWN_LOCK_TTL: Duration = Duration::from_secs(5);
-/// Ожидание замка очереди запусков у `subagent-start` (бюджет 300 мс): дольше — работа без
-/// замка (fail-open).
+/// Ожидание замка очереди запусков у `subagent-start` (до запросов к серверу): дольше — работа
+/// без замка (fail-open).
 const SPAWN_LOCK_WAIT: Duration = Duration::from_millis(20);
 /// Ожидание замка очереди запусков у `pre-tool` (бюджет 50 мс).
 const SPAWN_PUSH_WAIT: Duration = Duration::from_millis(5);
@@ -1473,7 +1501,11 @@ fn gc_ttl(n: &str) -> Option<Duration> {
         || (n.starts_with(super::context_hint::PREFIX) && n.ends_with(".json"))
         || (n.starts_with(super::deferred::COMPACT_PREFIX) && n.ends_with(".json"))
         // привязка `zam mcp` к сессии (M6 §7.1): pid агента, перезаписывается каждым стартом
-        || (n.starts_with(super::binding::BINDING_PREFIX) && n.ends_with(".json"));
+        || (n.starts_with(super::binding::BINDING_PREFIX) && n.ends_with(".json"))
+        // M8.7: доставка с опозданием (выводится не старше 2 ч), задачи сессии, счётчик хуков
+        || (n.starts_with(super::late::PREFIX) && n.ends_with(".json"))
+        || (n.starts_with(super::tasks::PREFIX) && n.ends_with(".json"))
+        || (n.starts_with(super::stat::PREFIX) && n.ends_with(super::stat::EXT));
     if session_file {
         Some(SHOWN_TTL)
     } else if n.starts_with(super::deferred::PREFIX) && n.ends_with(".json") {
@@ -1493,8 +1525,9 @@ fn gc_ttl(n: &str) -> Option<Duration> {
 /// Удаляет файлы сессий (`shown-*.json`, `edits-*`, `events-*.jsonl`, `changed-*.jsonl`,
 /// `tokens-*.jsonl`, снимок сессии `snapst-*.json` и `snapq-*.json`, метки отложенного конца
 /// `endq-*.json`, срок хука запроса `hookto-*.json`, счётчик подсказки о контексте
-/// `ctxhint-*.json`, метка сжатия Kimi `kcompact-*.json`) и привязки `agent-*.json` (M6 §7.1) старше
-/// [`SHOWN_TTL`], очереди `spawn-*.json`
+/// `ctxhint-*.json`, метка сжатия Kimi `kcompact-*.json`, доставка с опозданием `late-*.json`,
+/// задачи сессии `sessinfo-*.json`, счётчик хуков `hookstat-*.jsonl` — M8.7) и привязки
+/// `agent-*.json` (M6 §7.1) старше [`SHOWN_TTL`], очереди `spawn-*.json`
 /// старше [`SPAWN_FILE_TTL`] и временные `.*.tmp` и замки старше [`TMP_TTL`].
 ///
 /// **Порцией** (M7.6 §9.4 п. 3, решение координатора): имена каталога (без `metadata`)
