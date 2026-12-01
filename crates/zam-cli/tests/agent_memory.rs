@@ -27,6 +27,11 @@ fn tmp(name: &str) -> PathBuf {
 /// Сервер в фоновом потоке: адрес и токен `rw`; `note_max` — предел тела записи (`None` —
 /// умолчание).
 fn start(name: &str, note_max: Option<usize>) -> (String, String) {
+    start_with(name, note_max, false)
+}
+
+/// [`start`]; `rules_write` — агенту открыта запись в Rules (`rules.agent_write`).
+fn start_with(name: &str, note_max: Option<usize>, rules_write: bool) -> (String, String) {
     let data = tmp(&format!("{name}-data"));
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -43,6 +48,12 @@ fn start(name: &str, note_max: Option<usize>) -> (String, String) {
                 cfg.limits.note_max_bytes = n;
             }
             let (app, st, _) = build(cfg, Some("pw".into())).await.unwrap();
+            if rules_write {
+                st.system
+                    .set_setting("rules.agent_write", &true)
+                    .await
+                    .unwrap();
+            }
             let u = st.system.create_user("Анна", false).await.unwrap();
             let (_, t) = st.system.issue_token(u.id, "t", Access::Rw).await.unwrap();
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -221,7 +232,7 @@ fn import_dry_run_registry_and_status() {
     assert!(o.status.success(), "{}", err(&o));
     let s = out(&o);
     assert!(
-        s.contains("будет перенесено 3, дублей 0, пропущено 1, ошибок 0"),
+        s.contains("будет перенесено 3, возможных дублей 0, дублей 0, пропущено 1, ошибок 0"),
         "{s}"
     );
     assert!(
@@ -240,7 +251,7 @@ fn import_dry_run_registry_and_status() {
     assert!(o.status.success(), "{}", err(&o));
     let s = out(&o);
     assert!(
-        s.contains("перенесено 3, дублей 0, ошибок 0, пропущено 1"),
+        s.contains("перенесено 3, возможных дублей 0, дублей 0, пропущено 1, ошибок 0"),
         "{s}"
     );
     let sol = p.insights(false);
@@ -289,7 +300,10 @@ fn import_dry_run_registry_and_status() {
     let o = p.zam(&["agent-memory", "import"]);
     assert!(o.status.success(), "{}", err(&o));
     let s = out(&o);
-    assert!(s.contains("перенесено 0, дублей 3, ошибок 0"), "{s}");
+    assert!(
+        s.contains("перенесено 0, возможных дублей 0, дублей 3, пропущено 1, ошибок 0"),
+        "{s}"
+    );
     assert!(s.contains(&format!("уже перенесено: i:{id}")), "{s}");
     assert_eq!(p.insights(false).len(), 2);
     // файлы агента не меняются и не удаляются
@@ -356,7 +370,10 @@ fn server_duplicate_is_linked() {
     let o = p.zam(&["agent-memory", "import", "--agent", "claude"]);
     assert!(o.status.success(), "{}", err(&o));
     let s = out(&o);
-    assert!(s.contains("перенесено 0, дублей 1, ошибок 0"), "{s}");
+    assert!(
+        s.contains("перенесено 0, возможных дублей 0, дублей 1, пропущено 0, ошибок 0"),
+        "{s}"
+    );
     assert!(
         s.contains(&format!("похожая запись уже есть: i:{existing}")),
         "{s}"
@@ -408,12 +425,12 @@ fn init_imports_then_disables() {
     assert!(s.contains("Встроенная память агентов:"), "{s}");
     assert!(
         s.contains("Встроенная память Claude Code (~/.claude/projects/")
-            && s.contains("перенесено 3, дублей 0, ошибок 0, пропущено 1"),
+            && s.contains("перенесено 3, возможных дублей 0, дублей 0, пропущено 1, ошибок 0"),
         "{s}"
     );
     assert!(
         s.contains("Встроенная память Qwen Code (~/.qwen/projects/")
-            && s.contains("перенесено 1, дублей 0, ошибок 0"),
+            && s.contains("перенесено 1, возможных дублей 0, дублей 0, пропущено 0, ошибок 0"),
         "{s}"
     );
     assert!(
@@ -461,7 +478,10 @@ fn init_imports_then_disables() {
     assert!(o.status.success(), "{}", err(&o));
     let s = out(&o);
     assert!(s.contains("Файлы проекта актуальны."), "{s}");
-    assert!(s.contains("перенесено 0, дублей 3, ошибок 0"), "{s}");
+    assert!(
+        s.contains("перенесено 0, возможных дублей 0, дублей 3, пропущено 1, ошибок 0"),
+        "{s}"
+    );
     assert!(
         s.contains("Claude Code: встроенная память выключена (.claude/settings.local.json)."),
         "{s}"
@@ -504,7 +524,10 @@ fn init_error_keeps_memory_on() {
     let o = p.init(&["--yes"], "");
     assert!(o.status.success(), "{}", err(&o));
     let s = out(&o);
-    assert!(s.contains("перенесено 0, дублей 0, ошибок 1"), "{s}");
+    assert!(
+        s.contains("перенесено 0, возможных дублей 0, дублей 0, пропущено 0, ошибок 1"),
+        "{s}"
+    );
     assert!(s.contains("ошибка: ~/.claude/projects/"), "{s}");
     assert!(s.contains("HTTP 413"), "{s}");
     assert!(
@@ -534,7 +557,10 @@ fn init_error_keeps_memory_on() {
     let o = p.init(&["--yes"], "");
     assert!(o.status.success(), "{}", err(&o));
     let s = out(&o);
-    assert!(s.contains("перенесено 1, дублей 0, ошибок 0"), "{s}");
+    assert!(
+        s.contains("перенесено 1, возможных дублей 0, дублей 0, пропущено 0, ошибок 0"),
+        "{s}"
+    );
     assert_eq!(
         p.read(".claude/settings.local.json"),
         "{\n  \"autoMemoryEnabled\": false\n}\n"
@@ -613,4 +639,227 @@ fn init_advice_and_unparsable_settings() {
     );
     assert_eq!(p.read("opencode.jsonc"), jsonc);
     assert!(!p.repo.join("opencode.json").exists());
+}
+
+/// Память Claude Code для проверки похожих: правило Rules, решение в Knowledge и новая запись.
+fn similar_memory(p: &Proj) {
+    let m = p.claude_mem();
+    std::fs::write(
+        m.join("feedback_git.md"),
+        "---\nname: feedback_git\ndescription: Коммить только явные пути\ntype: feedback\n---\nНикогда git commit -a: в дереве работает другой исполнитель.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        m.join("feedback_autonomy.md"),
+        "---\nname: feedback_autonomy\ndescription: Работать без остановок\ntype: feedback\n---\nВопросы — списком в конце.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        m.join("project_goal.md"),
+        "---\nname: project_goal\ndescription: Новая цель — выпуск к пятнице\ntype: project\n---\nПотом заморозка.\n",
+    )
+    .unwrap();
+}
+
+/// M8.7, задача 6: проверка похожих на сервере — и в `--dry-run`. Сервер тестов без модели:
+/// похожие — по заголовкам (правило Rules с тем же первым заголовком, решение в Knowledge),
+/// строка о проверке по заголовкам. Возможный дубль не пишется и не вносится в реестр, повтор
+/// показывает его снова; `--include-similar` пишет с пометкой; `--json` — кандидаты.
+#[test]
+fn import_possible_duplicates_shown_not_written() {
+    let (url, tok) = start_with("similar", None, true);
+    let p = Proj::new("similar", &url, &tok);
+    p.solution();
+    let mut c = p.cmd();
+    let o = c
+        .args(["write", "rules:git", "--url", &p.url, "--token", &p.token])
+        .write_stdin("# Коммить только явные пути\n\nБез git commit -a и add -A.\n")
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", err(&o));
+    let mut c = p.cmd();
+    let o = c
+        .args([
+            "log",
+            "insight",
+            "--kind",
+            "decision",
+            "--scope",
+            "global",
+            "--title",
+            "Работать без остановок",
+            "--url",
+            &p.url,
+            "--token",
+            &p.token,
+        ])
+        .write_stdin("Вопросы копить и отдавать списком в конце.")
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", err(&o));
+    let decision = out(&o).trim().split('@').next().unwrap().to_string();
+    similar_memory(&p);
+
+    // план: решения ещё нет на сервере — похожие ищутся в Knowledge и Rules
+    let o = p.zam(&["agent-memory", "import", "--dry-run"]);
+    assert!(o.status.success(), "{}", err(&o));
+    let s = out(&o);
+    assert!(
+        s.contains("будет перенесено 1, возможных дублей 2, дублей 0, пропущено 0, ошибок 0"),
+        "{s}"
+    );
+    assert!(
+        s.contains("  + «Новая цель — выпуск к пятнице» → insight decision, решение"),
+        "{s}"
+    );
+    assert!(
+        s.contains("  возможный дубль: «Коммить только явные пути» ← ~/.claude/projects/"),
+        "{s}"
+    );
+    assert!(
+        s.contains("правило Rules/git «Коммить только явные пути» — тот же заголовок (n:"),
+        "{s}"
+    );
+    assert!(
+        s.contains(&format!(
+            "решение в Knowledge «Работать без остановок» — тот же заголовок (i:{decision})"
+        )),
+        "{s}"
+    );
+    assert!(
+        s.contains("Возможные дубли не перенесены — сравните их с найденным; перенести всё равно: zam agent-memory import --include-similar"),
+        "{s}"
+    );
+    assert!(
+        s.contains("Похожие проверены только по заголовкам: на сервере нет модели"),
+        "{s}"
+    );
+    assert!(!p.repo.join(".zeroaimemory/agent-memory.json").exists());
+    assert!(p.insights(false).is_empty());
+
+    // --json: кандидаты как их прислал сервер
+    let o = p.zam(&["agent-memory", "import", "--dry-run", "--json"]);
+    assert!(o.status.success(), "{}", err(&o));
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(v["similar_check"], "degraded", "{v}");
+    let sim = v["agents"][0]["similar"].as_array().unwrap();
+    assert_eq!(sim.len(), 2, "{v}");
+    let git = sim
+        .iter()
+        .find(|x| x["title"] == "Коммить только явные пути")
+        .unwrap();
+    assert_eq!(git["candidates"][0]["kind"], "rule", "{v}");
+    assert_eq!(git["candidates"][0]["path"], "git", "{v}");
+    assert!(
+        git["candidates"][0]["ref"]
+            .as_str()
+            .unwrap()
+            .starts_with("n:")
+    );
+    assert_eq!(v["agents"][0]["planned"].as_array().unwrap().len(), 1);
+
+    // перенос: возможные дубли не пишутся и не вносятся в реестр
+    let o = p.zam(&["agent-memory", "import"]);
+    assert!(o.status.success(), "{}", err(&o));
+    let s = out(&o);
+    assert!(
+        s.contains("перенесено 1, возможных дублей 2, дублей 0, пропущено 0, ошибок 0"),
+        "{s}"
+    );
+    assert_eq!(p.insights(false).len(), 1);
+    let reg: Value = serde_json::from_str(&p.read(".zeroaimemory/agent-memory.json")).unwrap();
+    assert_eq!(reg["entries"].as_object().unwrap().len(), 1);
+    // повтор: перенесённое — дубль по реестру, возможные дубли — снова человеку
+    let o = p.zam(&["agent-memory", "import"]);
+    let s = out(&o);
+    assert!(
+        s.contains("перенесено 0, возможных дублей 2, дублей 1, пропущено 0, ошибок 0"),
+        "{s}"
+    );
+
+    // --include-similar: пишет всё равно, кандидаты — под записью
+    let o = p.zam(&["agent-memory", "import", "--include-similar"]);
+    assert!(o.status.success(), "{}", err(&o));
+    let s = out(&o);
+    assert!(
+        s.contains("перенесено 2, возможных дублей 0, дублей 1, пропущено 0, ошибок 0"),
+        "{s}"
+    );
+    assert!(
+        s.contains("похожее (1), переносится по --include-similar:"),
+        "{s}"
+    );
+    assert_eq!(p.insights(false).len(), 3);
+    let reg: Value = serde_json::from_str(&p.read(".zeroaimemory/agent-memory.json")).unwrap();
+    assert_eq!(reg["entries"].as_object().unwrap().len(), 3);
+
+    // порог вне пределов — ошибка ввода до сервера
+    let o = p.zam(&["agent-memory", "import", "--dry-run", "--min-score", "0.2"]);
+    assert!(!o.status.success(), "{}", err(&o));
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("--min-score: от 0.5 до 1"),
+        "{}",
+        err(&o)
+    );
+}
+
+/// M8.7, задача 6: сервер старше 0.0.28 (нет `entries_similar`, 404 на проверку похожих) —
+/// прежнее поведение и одна строка «обновите»; проверка не повторяется на каждой записи.
+#[test]
+fn import_old_server_without_similar_check() {
+    let (url, seen) = common::stub_body(std::sync::Arc::new(
+        |m: &str, path: &str, _: usize, _: &Value| {
+            let z = std::time::Duration::ZERO;
+            match (m, path) {
+                ("GET", "/api/v1/health") => (
+                    200,
+                    r#"{"status":"ok","version":"0.0.27-m8.6","features":["m6"]}"#.to_string(),
+                    z,
+                ),
+                (_, p) if p.ends_with("/entries/similar") => (
+                    404,
+                    r#"{"type":"about:blank","title":"Not Found","status":404}"#.to_string(),
+                    z,
+                ),
+                ("POST", p) if p.ends_with("/entries") => (
+                    201,
+                    r#"{"id":"01M8OLDSERVER0000000000000","kind":"insight"}"#.to_string(),
+                    z,
+                ),
+                _ => (201, "{}".to_string(), z),
+            }
+        },
+    ));
+    let p = Proj::new("oldsrv", &url, "zam_test");
+    p.solution();
+    similar_memory(&p);
+    let o = p.zam(&["agent-memory", "import", "--dry-run"]);
+    assert!(o.status.success(), "{}", err(&o));
+    let s = out(&o);
+    assert!(
+        s.contains("будет перенесено 3, возможных дублей 0, дублей 0, пропущено 0, ошибок 0"),
+        "{s}"
+    );
+    assert!(
+        s.contains("Сервер без проверки похожих — обновите zam-server до 0.0.28"),
+        "{s}"
+    );
+    let asked = |seen: &common::Seen| {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, p, _)| p.ends_with("/entries/similar"))
+            .count()
+    };
+    assert_eq!(asked(&seen), 1);
+    // перенос — как раньше: запись без проверки похожих
+    let o = p.zam(&["agent-memory", "import"]);
+    assert!(o.status.success(), "{}", err(&o));
+    let s = out(&o);
+    assert!(
+        s.contains("перенесено 3, возможных дублей 0, дублей 0, пропущено 0, ошибок 0"),
+        "{s}"
+    );
+    assert!(s.contains("обновите zam-server до 0.0.28"), "{s}");
+    assert_eq!(asked(&seen), 2);
 }
