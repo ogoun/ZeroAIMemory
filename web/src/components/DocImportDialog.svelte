@@ -113,8 +113,8 @@
   let ready = $derived(readyItems(items).length);
   let analyzing = $derived(items.some((x) => x.state === 'wait' || x.state === 'send'));
   let bad = $derived(titleErrors(items));
-  /** Всё импортировано: основная кнопка — «Готово». */
-  let finished = $derived(items.length === 0 && created.length > 0);
+  /** Всё, что можно, импортировано (в списке остались только отказы): основная кнопка — «Готово». */
+  let finished = $derived(created.length > 0 && items.every((x) => x.state === 'refused'));
   let status = $derived(
     committing ? `Импорт: ${formatCount(doneN)} из ${formatCount(totalN)}` : analysisText(items) || summary,
   );
