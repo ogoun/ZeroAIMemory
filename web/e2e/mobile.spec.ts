@@ -423,7 +423,8 @@ test.describe('телефон, сенсорный ввод', () => {
       deferred: 'Отложена',
       proposed: 'Предложена',
     };
-    const counts = await api<Record<string, number>>('GET', `spaces/${IDEAS_GUID}/entries/counts?kind=idea&origin=human`);
+    // вкладка по умолчанию — «Все» (M8.7): числа — без `origin`
+    const counts = await api<Record<string, number>>('GET', `spaces/${IDEAS_GUID}/entries/counts?kind=idea`);
     const c = await pageCtx(page);
     await open(page, `#/u/${c.user}/s/${IDEAS_GUID}/j/ideas`);
     await expect(page.getByRole('feed', { name: 'Лента идей' })).toBeVisible();

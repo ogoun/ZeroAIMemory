@@ -399,7 +399,7 @@ function forms(n: number, one: string, few: string, many: string) {
 }
 const description = (key: string, n: number, open: number) =>
   `${fmt(n)} ${key === 'code' ? forms(n, 'файл', 'файла', 'файлов') : forms(n, 'запись', 'записи', 'записей')}` +
-  (open > 0 ? `, открыто ${fmt(open)}` : '');
+  (open > 0 ? `, без ответа ${fmt(open)}` : '');
 
 /** Числа решения E2E у сессии администратора (с отчётами — как у дерева). */
 async function solutionCounts(page: Page): Promise<SpaceCounts> {
@@ -425,7 +425,7 @@ async function agentApi<T>(method: string, path: string, body?: unknown, extra: 
 
 test('tree_and_tabs_show_counts', async ({ page }) => {
   const problems = watch(page);
-  // открытый вопрос решения — для «открыто N» у «Вопросов» (убирается в конце)
+  // открытый вопрос решения — для «без ответа N» у «Вопросов» (убирается в конце)
   const q = await agentApi<{ id: string; rev: number }>('POST', `spaces/${SOLUTION_GUID}/entries`, {
     kind: 'question',
     title: 'Вопрос E2E: числа разделов',
@@ -455,7 +455,7 @@ test('tree_and_tabs_show_counts', async ({ page }) => {
     }
     // «Вопросы» с открытым — акцентная метка; у пространства — число заметок (описание кнопки)
     const qRow = journals.getByRole('listitem').filter({ has: page.getByRole('link', { name: 'Вопросы', exact: true }) });
-    await expect(qRow.getByText(`открыто ${fmt(c.open.questions)}`, { exact: true })).toBeVisible();
+    await expect(qRow.getByText(`без ответа ${fmt(c.open.questions)}`, { exact: true })).toBeVisible();
     const solLabel = page.getByRole('button', { name: new RegExp(`^${SOLUTION_NAME}`) });
     const notes = t.locator('.tree-row.space').filter({ has: solLabel }).locator('[data-count="notes"]');
     await expect(notes).toHaveText(fmt(c.notes));
@@ -474,15 +474,15 @@ test('tree_and_tabs_show_counts', async ({ page }) => {
         description(key, c.journals[key], open),
       );
     }
-    await expect(strip.getByText(`открыто ${fmt(c.open.questions)}`, { exact: true })).toBeVisible();
-    // число и «открыто N» — поверх правого поля ссылки: внутри её рамки, перенос строки их не
+    await expect(strip.getByText(`без ответа ${fmt(c.open.questions)}`, { exact: true })).toBeVisible();
+    // число и «без ответа N» — поверх правого поля ссылки: внутри её рамки, перенос строки их не
     // разделяет (ревью r1, M3)
     const inside = async (title: string, part: Locator) => {
       const [lb, nb] = await Promise.all([strip.getByRole('link', { name: title, exact: true }).boundingBox(), part.boundingBox()]);
       return !!lb && !!nb && nb.x >= lb.x - 0.5 && nb.x + nb.width <= lb.x + lb.width + 0.5 && nb.y >= lb.y - 0.5;
     };
     expect(await inside('Идеи', stripNum('ideas')), 'число внутри ссылки').toBe(true);
-    expect(await inside('Вопросы', strip.getByText(`открыто ${fmt(c.open.questions)}`, { exact: true })), 'метка внутри ссылки').toBe(true);
+    expect(await inside('Вопросы', strip.getByText(`без ответа ${fmt(c.open.questions)}`, { exact: true })), 'метка внутри ссылки').toBe(true);
     // ноль — цветом `--muted` без прозрачности (контраст WCAG AA, ревью r1 M2); в дереве — кроме
     // выбранной строки «Идеи» под указателем: там все числа цветом текста
     for (const [key] of JOURNALS.filter(([k]) => c.journals[k] === 0)) {
