@@ -318,11 +318,7 @@ async fn resolve_attachments(
     refs.sort();
     refs.dedup();
     refs.truncate(WIKI_TARGETS_MAX);
-    let scope = AttachScope {
-        prefer_space: Some(ctx.space),
-        allow_human: !matches!(ctx.viewer, Viewer::Token | Viewer::Member),
-        only_space: ctx.viewer == Viewer::Member,
-    };
+    let scope = attach_scope(ctx);
     let mut out = HashMap::new();
     for (sha16, name) in refs {
         if let Some((sha, _mime)) = resolve_attachment(db, &sha16, &name, scope).await? {
@@ -334,6 +330,17 @@ async fn resolve_attachments(
         }
     }
     Ok(out)
+}
+
+/// Где искать вложения ссылок документа зрителя `ctx`: сначала пространство заметки; токен не
+/// видит вложений Human, участник решения — вложений вне пространства решения (§11.6). Общее у
+/// HTML-рендера и PDF заметки (M8.6).
+pub(crate) fn attach_scope(ctx: RenderCtx) -> AttachScope {
+    AttachScope {
+        prefer_space: Some(ctx.space),
+        allow_human: !matches!(ctx.viewer, Viewer::Token | Viewer::Member),
+        only_space: ctx.viewer == Viewer::Member,
+    }
 }
 
 /// Percent-encoding сегмента пути: всё, кроме `A–Z a–z 0–9 - . _ ~`, — `%XX` байтов UTF-8.

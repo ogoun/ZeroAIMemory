@@ -94,6 +94,7 @@ pub const FEATURES: &[&str] = &[
     "preprocess",
     "fresh_context",
     "doc_import",
+    "note_export",
 ];
 
 /// Версии компонентов, которые узнаются один раз при старте (`AppState::components`).

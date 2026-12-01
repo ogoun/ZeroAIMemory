@@ -86,6 +86,9 @@ pub struct AppState {
     /// Слоты экспорта пространства (M6 §12б.5): не больше
     /// [`api::transfer::export::EXPORT_SLOTS`] одновременно, занято — 503 с `Retry-After`.
     pub export_slots: Arc<tokio::sync::Semaphore>,
+    /// Слоты сборки PDF заметки (M8.6, [`crate::api::nodes::export::PDF_SLOTS`]): память сборки —
+    /// сотни МБ; занято — 503 с `Retry-After`.
+    pub pdf_slots: Arc<tokio::sync::Semaphore>,
     /// Пользователи с идущим экспортом: не больше одного экспорта на пользователя.
     pub export_users: Arc<std::sync::Mutex<std::collections::HashSet<Id>>>,
     /// Сервер останавливается ([`AppState::begin_stop`]): долгие потоки ответа (экспорт)
@@ -475,6 +478,7 @@ pub(crate) async fn finish(p: Prepared) -> anyhow::Result<(Router, AppState, Boo
         export_slots: Arc::new(tokio::sync::Semaphore::new(
             api::transfer::export::EXPORT_SLOTS,
         )),
+        pdf_slots: Arc::new(tokio::sync::Semaphore::new(api::nodes::export::PDF_SLOTS)),
         export_users: Arc::default(),
         stopping: Arc::default(),
         export_tasks: Arc::default(),

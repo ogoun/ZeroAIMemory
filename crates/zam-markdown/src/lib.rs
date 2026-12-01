@@ -1,7 +1,7 @@
 //! Разбор Markdown ZeroAIMemory на comrak: байтовые позиции, заголовки,
 //! секции, ссылки, frontmatter, санитизированный HTML, а также чанкер §8.2,
 //! сегментация на предложения и уровни L1 (§8.3), маска прозы без кода
-//! ([`prose_mask`], M6.6 §6.1).
+//! ([`prose_mask`], M6.6 §6.1), разметка Typst для PDF заметки ([`to_typst`], M8.6 §5).
 //!
 //! Единственное место в проекте, которое разбирает Markdown (ТЗ §5.3).
 //! Все диапазоны — байтовые оффсеты в исходной строке; исходник никогда
@@ -20,6 +20,7 @@ mod pos;
 mod render;
 mod sanitize;
 mod sentences;
+mod typst;
 
 pub use chunk::{
     ApproxCounter, ChunkDraft, ChunkLevel, ChunkParams, ESTIMATE_C, ESTIMATE_M, EstimateCounter,
@@ -47,6 +48,7 @@ pub use render::{
 };
 pub use sanitize::{sanitize_html, sanitize_report_html};
 pub use sentences::split_sentences;
+pub use typst::{NoImages, TYPST_MAX_DEPTH, TypstImages, TypstMarkup, to_typst, typst_string};
 pub use zam_core::text::is_stop_word;
 /// Сканер секретов §7.6 — крейт `zam-secrets` (задача 15b M6); прежние имена — реэкспортом.
 pub use zam_secrets as secrets;
