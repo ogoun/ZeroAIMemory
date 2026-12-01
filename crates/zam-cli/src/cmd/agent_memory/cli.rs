@@ -1,8 +1,11 @@
 //! Команды `zam agent-memory` (M8.7 §7.2):
-//! - `import [--agent <a>] [--dry-run] [--json]` — перенос записей встроенной памяти агентов
-//!   проекта в решение (тип `user` — в Knowledge) с проверкой дублей ([`super::import`]); память
-//!   агентов не выключается (это делает `zam init`). Ошибки записи — в итоге с причиной и код
-//!   выхода первой из них (как у `zam log insight`); `--dry-run` — план без записи.
+//! - `import [--agent <a>] [--dry-run] [--include-similar] [--min-score <порог>] [--json]` —
+//!   перенос записей встроенной памяти агентов проекта в решение (тип `user` — в Knowledge) с
+//!   проверкой дублей и похожих на сервере ([`super::import`]); память агентов не выключается
+//!   (это делает `zam init`). Возможные дубли не пишутся — человек видит кандидатов
+//!   (`--include-similar` — писать всё равно); это не ошибка. Ошибки записи — в итоге с причиной
+//!   и код выхода первой из них (как у `zam log insight`); `--dry-run` — план без записи (сервер
+//!   проверяет похожие и в нём).
 //! - `status [--agent <a>] [--json]` — без сервера: у каждого используемого в проекте агента
 //!   каталог памяти, число записей и перенесённых (по реестру), состояние (выключена, включена с
 //!   ключом выключения, нельзя выключить по проекту — совет).
@@ -23,7 +26,13 @@ pub fn env_here() -> Env {
 }
 
 /// `zam agent-memory import`.
-pub fn import(ctx: &Ctx, agent: Option<&str>, dry_run: bool) -> Result<(), CliError> {
+pub fn import(ctx: &Ctx, agent: Option<&str>, opts: import::Options) -> Result<(), CliError> {
+    if let Some(s) = opts.min_score
+        && !(s.is_finite() && (0.5..=1.0).contains(&s))
+    {
+        return Err(CliError::input("--min-score: от 0.5 до 1"));
+    }
+    let dry_run = opts.dry_run;
     let guid = solution_guid(ctx, None)?;
     let env = env_here();
     let found = survey(&env, &[], agent);
@@ -36,10 +45,12 @@ pub fn import(ctx: &Ctx, agent: Option<&str>, dry_run: bool) -> Result<(), CliEr
             own_solution: own,
         })?;
     }
-    let res = import::run(&env, &found, ctx, &guid, dry_run).map_err(CliError::config)?;
+    let run = import::run(&env, &found, ctx, &guid, opts).map_err(CliError::config)?;
+    let res = &run.agents;
     if ctx.json {
         emit_json(&json!({
             "dry_run": dry_run,
+            "similar_check": run.check.as_str(),
             "agents": res.iter().map(import::json_of).collect::<Vec<_>>(),
         }))?;
     } else if res.is_empty() {
@@ -48,10 +59,13 @@ pub fn import(ctx: &Ctx, agent: Option<&str>, dry_run: bool) -> Result<(), CliEr
             .map_or("агентов".to_string(), |a| a.title().to_string());
         println!("Встроенная память {who} для этого проекта не найдена.");
     } else {
-        for r in &res {
+        for r in res {
             for l in import::lines(r, dry_run) {
                 println!("{l}");
             }
+        }
+        if let Some(l) = run.check.line() {
+            println!("{l}");
         }
     }
     let errors: Vec<&(String, String, u8)> = res.iter().flat_map(|r| &r.errors).collect();

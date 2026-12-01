@@ -1540,14 +1540,21 @@ enum CacheCmd {
 #[derive(Subcommand)]
 enum AgentMemoryCmd {
     /// Перенести записи встроенной памяти агентов проекта в решение (тип user — в Knowledge) с
-    /// проверкой дублей; файлы агента не меняются, память не выключается (это делает zam init)
+    /// проверкой дублей и похожих: возможные дубли не переносятся, а показываются с найденным;
+    /// файлы агента не меняются, память не выключается (это делает zam init)
     Import {
         /// Только этот агент
         #[arg(long, value_parser = cmd::agent_memory::agent_parser())]
         agent: Option<String>,
-        /// Показать, что будет перенесено, без записи
+        /// Показать, что будет перенесено, возможные дубли и дубли, без записи
         #[arg(long)]
         dry_run: bool,
+        /// Перенести и записи с похожими в памяти (возможные дубли)
+        #[arg(long)]
+        include_similar: bool,
+        /// Порог сходства для «возможного дубля», 0.5–1 (по умолчанию — порог сервера)
+        #[arg(long, value_name = "ПОРОГ")]
+        min_score: Option<f32>,
         #[command(flatten)]
         common: Common,
     },
@@ -2513,8 +2520,18 @@ fn dispatch(c: Cmd) -> Result<(), CliError> {
             AgentMemoryCmd::Import {
                 agent,
                 dry_run,
+                include_similar,
+                min_score,
                 common,
-            } => cmd::agent_memory::cli::import(&cmd::connect(&common)?, agent.as_deref(), dry_run),
+            } => cmd::agent_memory::cli::import(
+                &cmd::connect(&common)?,
+                agent.as_deref(),
+                cmd::agent_memory::import::Options {
+                    dry_run,
+                    include_similar,
+                    min_score,
+                },
+            ),
             AgentMemoryCmd::Status { agent, json } => {
                 cmd::agent_memory::cli::status(agent.as_deref(), json)
             }
