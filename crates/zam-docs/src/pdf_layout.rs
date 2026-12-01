@@ -26,7 +26,8 @@ pub(crate) const EDGE_ZONE: f32 = 0.08;
 /// Доля страниц, на которых строка-колонтитул должна повториться.
 pub(crate) const REPEAT_SHARE: f64 = 0.6;
 
-/// Символ страницы с прямоугольником (`x0 < x1`, `y0 < y1`; у пробелов может быть пустым).
+/// Символ страницы с прямоугольником (`x0 < x1`, `y0 < y1`; у пробелов может быть пустым) и
+/// кеглем (`size`, пункты; 0 — не читался: извлечение для индексации кегль не использует).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Glyph {
     pub c: char,
@@ -34,14 +35,17 @@ pub(crate) struct Glyph {
     pub y0: f32,
     pub x1: f32,
     pub y1: f32,
+    pub size: f32,
 }
 
-/// Строка в порядке чтения: текст и вертикальные границы.
+/// Строка в порядке чтения: текст, вертикальные границы и средний кегль символов (импорт в
+/// Markdown, M8.6: заголовки по кеглю).
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Row {
     pub text: String,
     pub y0: f32,
     pub y1: f32,
+    pub size: f32,
 }
 
 /// Срок по весу работы: время сверяется, когда накоплено 1024 единицы (символ, фрагмент
@@ -88,6 +92,9 @@ struct Frag {
     y0: f32,
     x1: f32,
     y1: f32,
+    /// Сумма кеглей и число символов фрагмента (средний кегль строки).
+    size_sum: f32,
+    glyphs: u32,
 }
 
 impl Frag {
@@ -142,6 +149,8 @@ fn fragments(glyphs: &[Glyph], clock: &mut Clock) -> Vec<Frag> {
                     f.text.push(' ');
                 }
                 f.text.push(g.c);
+                f.size_sum += g.size;
+                f.glyphs += 1;
                 f.x0 = f.x0.min(x0);
                 f.x1 = f.x1.max(x1);
                 f.y0 = f.y0.min(y0);
@@ -158,6 +167,8 @@ fn fragments(glyphs: &[Glyph], clock: &mut Clock) -> Vec<Frag> {
             y0,
             x1,
             y1,
+            size_sum: g.size,
+            glyphs: 1,
         });
     }
     out.extend(cur);
@@ -312,6 +323,7 @@ pub(crate) fn page_rows(glyphs: &[Glyph], clock: &mut Clock) -> Vec<Row> {
     for row in order {
         let mut text = String::new();
         let (mut y0, mut y1) = (f32::INFINITY, f32::NEG_INFINITY);
+        let (mut size_sum, mut glyphs) = (0f32, 0u32);
         for i in row {
             let f = &frags[i];
             if !text.is_empty() {
@@ -320,14 +332,21 @@ pub(crate) fn page_rows(glyphs: &[Glyph], clock: &mut Clock) -> Vec<Row> {
             text.push_str(&f.text);
             y0 = y0.min(f.y0);
             y1 = y1.max(f.y1);
+            size_sum += f.size_sum;
+            glyphs += f.glyphs;
         }
-        out.push(Row { text, y0, y1 });
+        let size = if glyphs > 0 {
+            size_sum / glyphs as f32
+        } else {
+            0.0
+        };
+        out.push(Row { text, y0, y1, size });
     }
     out
 }
 
 /// Ключ строки для поиска колонтитулов: пробелы схлопнуты, цифры не различаются.
-fn edge_key(text: &str) -> String {
+pub(crate) fn edge_key(text: &str) -> String {
     let mut s = String::with_capacity(text.len());
     for w in text.split_whitespace() {
         if !s.is_empty() {
@@ -339,7 +358,7 @@ fn edge_key(text: &str) -> String {
 }
 
 /// Строка целиком в верхней или нижней зоне страницы высотой `[bottom, top]`.
-fn in_edge(row: &Row, bottom: f32, top: f32) -> bool {
+pub(crate) fn in_edge(row: &Row, bottom: f32, top: f32) -> bool {
     let zone = (top - bottom) * EDGE_ZONE;
     row.y0 >= top - zone || row.y1 <= bottom + zone
 }
@@ -469,6 +488,7 @@ mod tests {
                 y0: y,
                 x1: x0 + 5.0,
                 y1: y + 10.0,
+                size: 10.0,
             });
         }
     }
@@ -491,6 +511,7 @@ mod tests {
             y0: 0.0,
             x1: 0.0,
             y1: 0.0,
+            size: 10.0,
         });
         word(&mut g, "cd", 15.0, 100.0);
         g.push(Glyph {
@@ -499,6 +520,7 @@ mod tests {
             y0: 0.0,
             x1: 0.0,
             y1: 0.0,
+            size: 10.0,
         });
         word(&mut g, "ef", 0.0, 80.0);
         let rows = page_rows(&g, &mut clock());
@@ -539,16 +561,19 @@ mod tests {
                     text: "Report 2026".into(),
                     y0: 780.0,
                     y1: 790.0,
+                    size: 10.0,
                 },
                 Row {
                     text: format!("body {n}"),
                     y0: 400.0,
                     y1: 410.0,
+                    size: 10.0,
                 },
                 Row {
                     text: format!("Page {n}"),
                     y0: 10.0,
                     y1: 20.0,
+                    size: 10.0,
                 },
             ];
             join_rows(&rows, 0.0, 800.0)
@@ -591,6 +616,7 @@ mod tests {
                     y0: y,
                     x1: x + dx + 0.5,
                     y1: y + 1.0,
+                    size: 10.0,
                 });
                 g.push(Glyph {
                     c: '\n',
@@ -598,6 +624,7 @@ mod tests {
                     y0: 0.0,
                     x1: 0.0,
                     y1: 0.0,
+                    size: 10.0,
                 });
             }
         }

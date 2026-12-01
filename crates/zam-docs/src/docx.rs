@@ -123,7 +123,11 @@ fn push_grouped(
 }
 
 /// Уровни заголовков стилей абзаца: `styleId` → 0 (`Title`) или 1..=6.
-fn styles(pkg: &mut Package, name: &str, ctx: &mut Ctx) -> Result<HashMap<String, u8>, DocError> {
+pub(crate) fn styles(
+    pkg: &mut Package,
+    name: &str,
+    ctx: &mut Ctx,
+) -> Result<HashMap<String, u8>, DocError> {
     struct Style {
         name: Option<String>,
         based_on: Option<String>,
@@ -213,7 +217,7 @@ fn styles(pkg: &mut Package, name: &str, ctx: &mut Ctx) -> Result<HashMap<String
 }
 
 /// `w:outlineLvl` 0..=5 → уровень заголовка 1..=6 (9 — основной текст).
-fn outline_level(v: Option<u8>) -> Option<u8> {
+pub(crate) fn outline_level(v: Option<u8>) -> Option<u8> {
     v.filter(|v| usize::from(*v) < HEADINGS).map(|v| v + 1)
 }
 
@@ -428,7 +432,7 @@ impl<'s> Body<'s> {
 
 /// Текст частей сносок и колонтитулов: (id контейнера, текст абзацев через `\n`).
 /// `boxes` пуст — вся часть одним контейнером без id.
-fn containers(
+pub(crate) fn containers(
     pkg: &mut Package,
     name: &str,
     boxes: &[&str],
