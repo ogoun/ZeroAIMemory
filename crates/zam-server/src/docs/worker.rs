@@ -22,8 +22,8 @@ use zam_docs::pdf::Pdfium;
 use zam_docs::{DocError, DocKind, Limits};
 
 use super::protocol::{
-    Request, Response, WireError, WireExtracted, WireHtml, WireSheetPage, parse_kind, read_frame,
-    write_frame,
+    Request, Response, WireError, WireExtracted, WireHtml, WireMarkdown, WireSheetPage, parse_kind,
+    read_frame, write_frame,
 };
 
 /// Бюджет подсветки превью, байт: дальше — экранированный текст (ревью задачи 8, I-1).
@@ -174,6 +174,39 @@ fn handle(body: &[u8], st: &mut State) -> Reply {
     Reply::One(respond(body, st))
 }
 
+/// Импорт документа (M8.6): вид, затем Markdown; отказ — ответ с кодом причины. PDF без pdfium —
+/// отказ `pdf_unavailable` (вид поддерживается, недоступна библиотека).
+fn markdown(
+    st: &mut State,
+    name: &str,
+    bytes: &[u8],
+    max_md_bytes: u64,
+    limits: &Limits,
+    deadline: Instant,
+) -> WireMarkdown {
+    use zam_docs::{ImportKind, MdOptions, Refusal};
+    let kind = match zam_docs::import_kind(bytes, name) {
+        Ok(k) => k,
+        Err(r) => return WireMarkdown::refused(r.kind_label().unwrap_or("unknown"), r),
+    };
+    let opts = MdOptions {
+        max_bytes: usize::try_from(max_md_bytes).unwrap_or(usize::MAX),
+        ..MdOptions::default()
+    };
+    let r = if kind == ImportKind::Pdf {
+        match st.pdfium() {
+            Ok(lib) => zam_docs::pdf::pdf_markdown(lib, bytes, name, &opts, limits, deadline),
+            Err(_) => Err(Refusal::PdfUnavailable),
+        }
+    } else {
+        zam_docs::to_markdown(kind, bytes, name, &opts, limits, deadline)
+    };
+    match r {
+        Ok(c) => WireMarkdown::from(c),
+        Err(r) => WireMarkdown::refused(kind.as_str(), r),
+    }
+}
+
 fn respond(body: &[u8], st: &mut State) -> Response {
     let req: Request<'_> = match serde_json::from_slice(body) {
         Ok(r) => r,
@@ -220,6 +253,21 @@ fn respond(body: &[u8], st: &mut State) -> Response {
                 Ok(x) => Response::Extracted(WireExtracted::from(x)),
                 Err(e) => error(e),
             }
+        }
+        Request::Markdown {
+            name,
+            max_md_bytes,
+            limits,
+            soft_ms,
+            bytes,
+        } => {
+            let limits = Limits::from(&limits);
+            let bytes = match decode(&bytes) {
+                Ok(b) => b,
+                Err(e) => return error(e),
+            };
+            let deadline = Instant::now() + Duration::from_millis(soft_ms);
+            Response::Markdown(markdown(st, &name, &bytes, max_md_bytes, &limits, deadline))
         }
         Request::Thumb {
             page,

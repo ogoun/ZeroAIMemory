@@ -11,6 +11,10 @@
 //! `image` — миниатюра изображения ([`zam_docs::thumb::image_thumb`]), `highlight` — HTML
 //! syntect исходного текста ([`zam_markdown::highlight_source`]); миниатюра PDF — `thumb`.
 //!
+//! Импорт документа (M8.6): `markdown` — вид файла по содержимому и имени и Markdown заметки
+//! ([`zam_docs::import_kind`], [`zam_docs::to_markdown`], PDF — [`zam_docs::pdf::pdf_markdown`]);
+//! отказ по виду или содержимому — ответ `markdown` с кодом причины, а не ошибка.
+//!
 //! Тестовые запросы (`Crash`, `Sleep`, `Alloc`, `Spam`, `LongError`) и поле `stall_ms` запроса
 //! `extract` есть только в сборке с фичей `test-hooks`.
 
@@ -189,6 +193,16 @@ pub enum Request<'a> {
         #[serde(borrow)]
         bytes: Cow<'a, str>,
     },
+    /// Markdown заметки из файла `name` (импорт документа, M8.6): `max_md_bytes` — предел
+    /// Markdown, `soft_ms` — срок разбора.
+    Markdown {
+        name: String,
+        max_md_bytes: u64,
+        limits: WireLimits,
+        soft_ms: u64,
+        #[serde(borrow)]
+        bytes: Cow<'a, str>,
+    },
     /// Проверка: процесс жив; загружен ли pdfium.
     Ping,
     /// Тест: аварийное завершение процесса.
@@ -356,6 +370,51 @@ impl From<SourceHtml> for WireHtml {
     }
 }
 
+/// Итог импорта документа в ответе: Markdown с заголовком или код отказа (`refusal`,
+/// [`zam_docs::Refusal::code`]). `kind` — вид файла ([`zam_docs::ImportKind::as_str`] или вид
+/// отказа по виду: `image`, `archive` …).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WireMarkdown {
+    pub kind: String,
+    #[serde(default)]
+    pub refusal: Option<String>,
+    #[serde(default)]
+    pub markdown: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub title_source: String,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+impl WireMarkdown {
+    /// Отказ `r` для файла вида `kind`.
+    pub fn refused(kind: &str, r: zam_docs::Refusal) -> Self {
+        WireMarkdown {
+            kind: kind.to_string(),
+            refusal: Some(r.code().to_string()),
+            markdown: String::new(),
+            title: String::new(),
+            title_source: String::new(),
+            warnings: Vec::new(),
+        }
+    }
+}
+
+impl From<zam_docs::Converted> for WireMarkdown {
+    fn from(c: zam_docs::Converted) -> Self {
+        WireMarkdown {
+            kind: c.kind.as_str().to_string(),
+            refusal: None,
+            markdown: c.markdown,
+            title: c.title,
+            title_source: c.title_source.as_str().to_string(),
+            warnings: c.warnings,
+        }
+    }
+}
+
 /// Вид документа по `DocKind::as_str`.
 pub fn parse_kind(s: &str) -> Option<DocKind> {
     [
@@ -389,6 +448,8 @@ pub enum Response {
     },
     /// HTML syntect.
     Html(WireHtml),
+    /// Импорт документа: Markdown или отказ.
+    Markdown(WireMarkdown),
     /// `pdfium` — `None`, если библиотека загружена, иначе причина.
     Pong {
         pdfium: Option<String>,

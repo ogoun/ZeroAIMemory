@@ -42,7 +42,7 @@ use base64::Engine as _;
 use zam_docs::{DocError, DocKind, Extracted, Limits};
 
 use super::protocol::{
-    Request, Response, WireHtml, WireLimits, WireSheetPage, read_frame, request_body,
+    Request, Response, WireHtml, WireLimits, WireMarkdown, WireSheetPage, read_frame, request_body,
     request_frame_max, response_frame_max, write_frame,
 };
 use crate::config::DocsSection;
@@ -128,6 +128,11 @@ enum Op {
         name: String,
         truncated: bool,
     },
+    Markdown {
+        bytes: Bytes,
+        name: String,
+        max_md_bytes: u64,
+    },
     Ping,
     #[cfg(feature = "test-hooks")]
     Test(TestOp),
@@ -140,6 +145,7 @@ enum Outcome {
     Sheet(WireSheetPage),
     Image(Vec<u8>),
     Html(WireHtml),
+    Markdown(WireMarkdown),
     Pong(Option<String>),
     #[cfg(feature = "test-hooks")]
     Done,
@@ -362,6 +368,29 @@ impl DocPool {
         }
     }
 
+    /// Markdown заметки из файла `name` (импорт документа, M8.6): вид, преобразование, отказ с
+    /// кодом причины. Ответ процесса проверяется ([`check_markdown`]): известные вид и причина,
+    /// Markdown не больше `max_md_bytes` с запасом на заголовок, заголовок и предупреждения
+    /// обрезаны.
+    pub async fn markdown(
+        &self,
+        bytes: Bytes,
+        name: String,
+        max_md_bytes: u64,
+    ) -> Result<WireMarkdown, ParseFailure> {
+        match self
+            .submit(Op::Markdown {
+                bytes,
+                name,
+                max_md_bytes,
+            })
+            .await?
+        {
+            Outcome::Markdown(m) => check_markdown(m, max_md_bytes),
+            _ => Err(unexpected()),
+        }
+    }
+
     /// Проверка процесса и pdfium: `Ok(None)` — pdfium загружен, `Ok(Some(причина))` — нет.
     pub async fn ping(&self) -> Result<Option<String>, ParseFailure> {
         match self.submit(Op::Ping).await? {
@@ -425,6 +454,41 @@ fn extracted_of(kind: DocKind, out: Outcome) -> Result<Extracted, ParseFailure> 
         Outcome::Extracted(x) if x.kind == kind => Ok(x),
         _ => Err(unexpected()),
     }
+}
+
+/// Запас Markdown сверх предела: строка `# заголовок`, которую добавляет преобразование.
+const MARKDOWN_SLACK: u64 = 4 * 1024;
+/// Предел заголовка и предупреждения из ответа процесса, символов; предупреждений — штук.
+const MARKDOWN_TEXT_MAX: usize = 300;
+const MARKDOWN_WARNINGS_MAX: usize = 16;
+
+/// Ответ процесса на `markdown` — недоверенный: вид и причина — из известных, Markdown — в
+/// пределе, тексты обрезаны. Нарушение — неверный ответ (как неверный кадр).
+fn check_markdown(mut m: WireMarkdown, max_md_bytes: u64) -> Result<WireMarkdown, ParseFailure> {
+    let known_kind = zam_docs::ImportKind::parse(&m.kind).is_some()
+        || matches!(
+            m.kind.as_str(),
+            "image" | "audio" | "video" | "archive" | "executable" | "unsupported" | "unknown"
+        );
+    let known_refusal = m
+        .refusal
+        .as_deref()
+        .is_none_or(|r| zam_docs::Refusal::from_code(r).is_some());
+    let fits = m.markdown.len() as u64 <= max_md_bytes.saturating_add(MARKDOWN_SLACK);
+    let source_ok =
+        m.refusal.is_some() || matches!(m.title_source.as_str(), "document" | "filename");
+    if !(known_kind && known_refusal && fits && source_ok) {
+        return Err(unexpected());
+    }
+    let cut = |s: &mut String| {
+        if let Some((i, _)) = s.char_indices().nth(MARKDOWN_TEXT_MAX) {
+            s.truncate(i);
+        }
+    };
+    cut(&mut m.title);
+    m.warnings.truncate(MARKDOWN_WARNINGS_MAX);
+    m.warnings.iter_mut().for_each(cut);
+    Ok(m)
 }
 
 fn unexpected() -> ParseFailure {
@@ -529,6 +593,20 @@ fn body_of(op: &Op, s: &Settings, shared: &Shared) -> Vec<u8> {
             },
             Some(bytes),
         ),
+        Op::Markdown {
+            bytes,
+            name,
+            max_md_bytes,
+        } => request_body(
+            &Request::Markdown {
+                name: name.clone(),
+                max_md_bytes: *max_md_bytes,
+                limits: WireLimits::from(&s.limits),
+                soft_ms,
+                bytes: Cow::Borrowed(""),
+            },
+            Some(bytes),
+        ),
         Op::Ping => request_body(&Request::Ping, None),
         #[cfg(feature = "test-hooks")]
         Op::Test(t) => request_body(
@@ -560,7 +638,8 @@ fn run_job(
     | Op::Thumb { bytes, .. }
     | Op::Sheet { bytes, .. }
     | Op::Image { bytes, .. }
-    | Op::Highlight { bytes, .. } = &op
+    | Op::Highlight { bytes, .. }
+    | Op::Markdown { bytes, .. } = &op
         && bytes.len() as u64 > s.limits.max_bytes
     {
         return Err(ParseFailure::Doc(DocError::TooLarge));
@@ -683,6 +762,12 @@ fn outcome(resp: Response, shared: &Shared) -> Result<Outcome, ParseFailure> {
             .map(Outcome::Image)
             .map_err(|e| ParseFailure::Doc(DocError::Internal(format!("base64: {e}")))),
         Response::Html(h) => Ok(Outcome::Html(h)),
+        Response::Markdown(m) => {
+            if m.kind == "pdf" && m.refusal.is_none() {
+                *lock(&shared.pdfium_error) = None;
+            }
+            Ok(Outcome::Markdown(m))
+        }
         Response::Pong { pdfium } => {
             let pdfium = pdfium.map(cap_reason);
             lock(&shared.pdfium_error).clone_from(&pdfium);
@@ -1163,6 +1248,46 @@ impl Drop for Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Ответ `markdown` процесса — недоверенный (M8.6): неизвестные вид и причина, Markdown сверх
+    /// предела — неверный ответ; длинные заголовок и предупреждения обрезаются.
+    #[test]
+    fn markdown_reply_is_checked() {
+        let ok = WireMarkdown {
+            kind: "docx".into(),
+            refusal: None,
+            markdown: "# T\n".into(),
+            title: "Т".repeat(1000),
+            title_source: "document".into(),
+            warnings: vec!["w".repeat(1000); 40],
+        };
+        let m = check_markdown(ok.clone(), 100).unwrap();
+        assert_eq!(m.title.chars().count(), MARKDOWN_TEXT_MAX);
+        assert_eq!(m.warnings.len(), MARKDOWN_WARNINGS_MAX);
+        assert!(m.warnings.iter().all(|w| w.len() == MARKDOWN_TEXT_MAX));
+        let refused = WireMarkdown::refused("image", zam_docs::Refusal::Image);
+        assert!(check_markdown(refused, 100).is_ok());
+        for bad in [
+            WireMarkdown {
+                kind: "exe".into(),
+                ..ok.clone()
+            },
+            WireMarkdown {
+                refusal: Some("nope".into()),
+                ..ok.clone()
+            },
+            WireMarkdown {
+                markdown: "x".repeat(100 + MARKDOWN_SLACK as usize + 1),
+                ..ok.clone()
+            },
+            WireMarkdown {
+                title_source: "guess".into(),
+                ..ok.clone()
+            },
+        ] {
+            assert!(check_markdown(bad, 100).is_err());
+        }
+    }
 
     #[test]
     fn extracted_kind_must_match_request() {

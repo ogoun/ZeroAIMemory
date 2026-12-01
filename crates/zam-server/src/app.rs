@@ -350,6 +350,8 @@ pub(crate) fn prepare(cfg: ServerConfig, env_password: Option<&str>) -> anyhow::
     let data_dir = Arc::new(DataDir::open(&cfg.data_dir)?);
     // тела импорта прерванного процесса (M6 §12б.5)
     api::transfer::import::clean_incoming(data_dir.root());
+    // истёкшие анализы импорта документов (M8.6)
+    crate::docs::import::sweep_sync(&crate::docs::import::root(data_dir.root()), None);
     Ok(Prepared {
         cfg,
         admin_hash,

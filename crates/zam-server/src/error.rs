@@ -49,6 +49,10 @@ pub enum ApiError {
     /// отличие от 404 старого сервера без маршрута (`about:blank`).
     #[error("сессия не найдена: зарегистрируйте её (POST /sessions)")]
     SessionNotFound,
+    /// 404 `/problems/import-expired` (M8.6 §4): анализ импорта документов неизвестен, истёк, уже
+    /// записан или принадлежит другому пользователю или пространству.
+    #[error("анализ устарел — добавьте файлы снова")]
+    ImportExpired,
     /// 404 [`CODE_SYMBOL_NOT_FOUND`] (M5.6 §9): символа нет в карте решения — в отличие от
     /// выключенной карты и неизвестного решения (`about:blank`).
     #[error("{0}")]
@@ -281,6 +285,11 @@ impl ApiError {
                 StatusCode::BAD_REQUEST,
                 "/problems/session-required",
                 "Bad Request",
+            ),
+            ApiError::ImportExpired => (
+                StatusCode::NOT_FOUND,
+                "/problems/import-expired",
+                "Not Found",
             ),
             ApiError::SessionNotFound => (
                 StatusCode::NOT_FOUND,
