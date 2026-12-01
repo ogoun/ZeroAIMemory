@@ -727,9 +727,10 @@ pub struct InsightsSection {
     /// 0..=1, по умолчанию 0,80.
     pub decision_conflict_threshold: f32,
     /// Порог просмотра проверки похожих без записи (`POST /spaces/{space}/entries/similar`, M8.7):
-    /// insight, заметка или правило Rules с dense-косинусом не ниже — «возможный дубль», его
-    /// показывают человеку (перенос встроенной памяти агентов). Ниже `dedup_threshold`; 0,5..=1,
-    /// по умолчанию 0,70 (калибровка на bge-m3 — `deploy/config.example.toml`).
+    /// insight, заметка или правило Rules с dense-косинусом целиком не ниже — «возможный дубль»,
+    /// его показывают человеку (перенос встроенной памяти агентов); порог лучшего пункта правила
+    /// или заметки — на 0,02 ниже (`api::similar`). Ниже `dedup_threshold`; 0,5..=1, по умолчанию
+    /// 0,70 (калибровка каскада на bge-m3 — `deploy/config.example.toml`).
     pub similar_threshold: f32,
 }
 

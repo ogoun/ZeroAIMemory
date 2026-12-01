@@ -5,9 +5,10 @@
 //!
 //! - **Тело** ([`SimilarReq`]): `title`, `body` (как у записи insight), `area` (без неё — заголовок
 //!   `X-Zam-Area`), `scope: solution | global`, `min_score` (порог просмотра dense, по умолчанию
-//!   `insights.similar_threshold`; от [`MIN_SCORE_FLOOR`] до 1; порог единиц сдвигается на ту же
-//!   разницу), `limit` (по умолчанию [`LIMIT_DEFAULT`], до [`LIMIT_MAX`]), `rerank` (кросс-энкодер,
-//!   по умолчанию да), `trace` (и кандидаты без вердикта — разбор и калибровка). Лишнее поле — 400.
+//!   `insights.similar_threshold`; от [`MIN_SCORE_FLOOR`] до 1; порог единиц — на
+//!   [`features::UNIT_OFFSET`] ниже), `limit` (по умолчанию [`LIMIT_DEFAULT`], до [`LIMIT_MAX`]),
+//!   `rerank` (кросс-энкодер, по умолчанию нет), `trace` (и кандидаты без вердикта — разбор и
+//!   калибровка). Лишнее поле — 400.
 //! - **Доступ** — как у записи insight ([`super::insights::target_scope`]): пространство пути на
 //!   запись (решение или Knowledge), `scope: global` — Knowledge пользователя запроса; Rules и
 //!   Human — 422, чужое — 403/404. Ничего не пишет и записью в память не считается.
@@ -20,21 +21,23 @@
 //!      с IDF по словарю FTS5, частые — 0, идентификаторы — MUST), до [`LEX_TOP`] на пространство;
 //!      тот же нормализованный заголовок; **все** правила Rules пользователя
 //!      ([`crate::works::rules::rules_all`]: их мало, их читает каждый дайджест).
-//!   2. Признаки ([`features::Features`]): dense целиком; лучший dense по единицам кандидата
-//!      (заголовок, предложения, пункты, строки — [`features::units`]; вектор единицы —
+//!   2. Признаки ([`features::Features`]): dense целиком; у правил и заметок — лучший dense по
+//!      единицам (заголовок, предложения, пункты, строки — [`features::units`]; вектор единицы —
 //!      `embed_query`, LRU-кэш эмбеддера: правила повторяются от записи к записи); покрытие веса
 //!      ключей записи кандидатом и наоборот, MUST ([`crate::preprocess::rank::coverage`]); Jaccard
 //!      3-шинглов ([`crate::preprocess::rank::jaccard`]).
-//!   3. Кросс-энкодер реранкера (`rerank`, модель — как у поиска с `rerank: on`) — по
-//!      [`RERANK_TOP`] сильнейшим кандидатам в пределах [`RERANK_MS`]; нет модели, сбой или срок —
-//!      без него (поле `rerank` ответа).
+//!   3. Кросс-энкодер реранкера — только по запросу (`rerank: true`; модель — как у поиска с
+//!      `rerank: on`), по [`RERANK_TOP`] сильнейшим кандидатам в пределах [`RERANK_MS`]; балл —
+//!      признак для человека, в вердикт не входит (калибровка — [`features`]); нет модели, сбой или
+//!      срок — без него (поле `rerank` ответа).
 //!   4. Вердикт ([`features::verdict`]): `duplicate` | `possible` | без вердикта.
-//! - **Ответ** 200 `{dedup: full | degraded, checks: [...], rerank: used | off | not_installed |
+//! - **Ответ** 200 `{dedup: full | degraded, checks: [...], rerank: off | used | not_installed |
 //!   failed | timeout, min_score, dedup_threshold, candidates: [{id, ref, kind: insight | note |
 //!   rule, space: solution | knowledge | rules, title, path, status, certainty, insight_kind,
-//!   verdict, reason: title | jaccard | vector | unit | rerank, score, features: {dense, unit,
-//!   unit_text, cover, cover_back, must, must_total, jaccard, rerank}}]}` — дубли первыми, затем по
-//!   силе причины, не больше `limit`. Без модели — `degraded`: заголовки и лексика.
+//!   verdict, reason: title | jaccard | vector | unit | words, score, features: {title, dense,
+//!   unit, unit_text, cover, cover_keys, cover_back, must, must_total, jaccard, rerank}, from}]}`
+//!   — дубли первыми, затем по силе причины, не больше `limit`. Без модели — `degraded`: заголовки
+//!   и слова.
 //!   Заголовки и единицы агенту — с маской секретов.
 mod features;
 
@@ -88,10 +91,6 @@ pub const FEATURES_MAX: usize = 40;
 pub const RERANK_TOP: usize = 8;
 /// Срок кросс-энкодера, мс (как у препроцессинга, `api::recall::deep::RERANK_MS`).
 pub const RERANK_MS: u64 = crate::api::recall::deep::RERANK_MS;
-/// Порог единиц выше порога dense целиком на столько (калибровка; `min_score` двигает оба).
-pub const UNIT_OFFSET: f32 = 0.0;
-/// Порог кросс-энкодера «возможный дубль».
-pub const RERANK_MIN: f32 = 0.5;
 /// Символов текста кандидата для ключей и Jaccard — не больше (длинная заметка — начало).
 const TEXT_MAX_CHARS: usize = 8000;
 
@@ -107,7 +106,7 @@ pub struct SimilarReq {
     scope: Option<String>,
     min_score: Option<f32>,
     limit: Option<usize>,
-    /// Кросс-энкодер (по умолчанию да).
+    /// Кросс-энкодер (по умолчанию нет): балл — признак для человека, не вердикт.
     rerank: Option<bool>,
     /// И кандидаты без вердикта (разбор, калибровка).
     #[serde(default)]
@@ -145,7 +144,12 @@ impl Cand {
         if self.f.title {
             return 2.0;
         }
-        self.f.dense.unwrap_or(0.0) + if self.from.contains(&"words") { 0.05 } else { 0.0 }
+        self.f.dense.unwrap_or(0.0)
+            + if self.from.contains(&"words") {
+                0.05
+            } else {
+                0.0
+            }
     }
 
     /// Предварительный балл для отбора кросс-энкодера.
@@ -176,6 +180,7 @@ impl Cand {
                 "unit": f.unit,
                 "unit_text": f.unit_text,
                 "cover": f.cover,
+                "cover_keys": f.cover_keys,
                 "cover_back": f.cover_back,
                 "must": f.must.0,
                 "must_total": f.must.1,
@@ -252,7 +257,11 @@ fn cut(s: &str) -> String {
 }
 
 /// Живой insight `id` пространства `pl` области `area` со статусом `active`/`revisit`.
-async fn live_insight(pl: &Place, id: Id, area: &Option<String>) -> Result<Option<Entry>, ApiError> {
+async fn live_insight(
+    pl: &Place,
+    id: Id,
+    area: &Option<String>,
+) -> Result<Option<Entry>, ApiError> {
     let e = match get_entry(&pl.db, id).await {
         Ok(e) => e,
         Err(zam_store::StoreError::NotFound) => return Ok(None),
@@ -287,11 +296,10 @@ async fn live_note(pl: &Place, id: Id) -> Result<Option<(zam_store::Node, String
 
 /// Кандидат-заметка.
 fn note_cand(n: zam_store::Node, text: String, label: &'static str) -> Cand {
-    let title = n
-        .l0
-        .clone()
-        .filter(|t| !t.trim().is_empty())
-        .unwrap_or_else(|| n.name.clone());
+    let title =
+        n.l0.clone()
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(|| n.name.clone());
     Cand {
         id: n.id,
         kind: "note",
@@ -450,7 +458,9 @@ pub async fn similar(
             label: label(o.space.kind),
         });
     }
-    let rules = space_scope(&st, &p, &headers, "rules", Mode::Read).await.ok();
+    let rules = space_scope(&st, &p, &headers, "rules", Mode::Read)
+        .await
+        .ok();
 
     // ключи записи: IDF по словарям всех баз области (база — одна на владельца)
     let mut owners: Vec<Id> = Vec::new();
@@ -492,7 +502,11 @@ pub async fn similar(
             let Some(e) = live_insight(pl, c.id, &area).await? else {
                 continue;
             };
-            let from = if c.reason == "title" { "title" } else { "vector" };
+            let from = if c.reason == "title" {
+                "title"
+            } else {
+                "vector"
+            };
             let x = pool.upsert(e.id, from, || insight_cand(&e, pl, target));
             if c.reason == "title" {
                 x.f.title = true;
@@ -529,7 +543,10 @@ pub async fn similar(
             keys::top_query(&rkeys)
         };
         let q = FtsQuery {
-            text: query.chars().take(zam_store::search::QUERY_MAX_CHARS).collect(),
+            text: query
+                .chars()
+                .take(zam_store::search::QUERY_MAX_CHARS)
+                .collect(),
             space_ids: vec![pl.space],
             path_prefix: None,
             top_k: LEX_TOP * 3,
@@ -582,8 +599,11 @@ pub async fn similar(
         }
     }
     // сильнейшие по генерации — до предела; правила добавляются все
-    pool.items
-        .sort_by(|a, b| b.gen_strength().total_cmp(&a.gen_strength()).then(a.id.cmp(&b.id)));
+    pool.items.sort_by(|a, b| {
+        b.gen_strength()
+            .total_cmp(&a.gen_strength())
+            .then(a.id.cmp(&b.id))
+    });
     pool.items.truncate(FEATURES_MAX);
     pool.at = pool
         .items
@@ -592,8 +612,15 @@ pub async fn similar(
         .map(|(i, c)| (c.id, i))
         .collect();
     if let Some(r) = &rules {
-        let (all, vector) =
-            rules_all(&st, &r.db, r.owner, r.space.id, &req.title, dense.as_deref()).await?;
+        let (all, vector) = rules_all(
+            &st,
+            &r.db,
+            r.owner,
+            r.space.id,
+            &req.title,
+            dense.as_deref(),
+        )
+        .await?;
         vector_ok &= vector || dense.is_none();
         for x in all {
             let text = cut(&features::note_text(&x.text, x.node.l0.as_deref()));
@@ -626,18 +653,23 @@ pub async fn similar(
     let ckeys = weigh_all(&dbs, &cand_texts).await;
     let must_total = rkeys.iter().filter(|k| k.must).count();
     for (c, ck) in pool.items.iter_mut().zip(&ckeys) {
-        let (cover, musts) = rank::coverage(&rkeys, &c.text);
+        let (cover, hits, musts) = rank::coverage(&rkeys, &c.text);
         c.f.cover = cover;
+        c.f.cover_keys = hits;
         c.f.must = (musts.len(), must_total);
         c.f.cover_back = rank::coverage(ck, &record).0;
         c.f.jaccard = rank::jaccard(&record, &c.text);
     }
-    // единицы: лучший dense по заголовку и единицам кандидата
+    // единицы: лучший dense по заголовку и единицам правила или заметки (многопунктовые тексты;
+    // у insight — одна мысль, его сходство целиком не ниже лучшего по единицам — калибровка)
     if let Some(d) = &dense {
         let per: Vec<Vec<String>> = pool
             .items
             .iter()
-            .map(|c| features::units(&c.title, &c.text))
+            .map(|c| match c.kind {
+                "insight" => Vec::new(),
+                _ => features::units(&c.title, &c.text),
+            })
             .collect();
         let mut uniq: Vec<String> = Vec::new();
         for u in per.iter().flatten() {
@@ -666,9 +698,16 @@ pub async fn similar(
         checks.insert(1, "vector");
     }
 
-    // 3. кросс-энкодер по сильнейшим
-    let mut rerank_state = "off";
-    if req.rerank.unwrap_or(true) && !pool.items.is_empty() {
+    // 3. кросс-энкодер по сильнейшим — только по запросу: в вердикт не входит (калибровка), а на
+    // CPU пара идёт около секунды, и брошенный по сроку инференс досчитывается, тормозя
+    // следующие записи
+    let device = st.index.device.as_ref().map(|d| d.device);
+    let mut rerank_state = if req.rerank.unwrap_or(false) {
+        "on"
+    } else {
+        "off"
+    };
+    if rerank_state == "on" && !pool.items.is_empty() {
         let mut order: Vec<usize> = (0..pool.items.len()).collect();
         order.sort_by(|a, b| pool.items[*b].prelim().total_cmp(&pool.items[*a].prelim()));
         let top = if req.trace {
@@ -677,7 +716,6 @@ pub async fn similar(
             RERANK_TOP.min(order.len())
         };
         order.truncate(top);
-        let device = st.index.device.as_ref().map(|d| d.device);
         let until = Instant::now() + Duration::from_millis(RERANK_MS);
         // калибровка (`trace`) ждёт загрузку и кросс-энкодер без срока
         let loaded = if req.trace {
@@ -690,7 +728,8 @@ pub async fn similar(
             Ok(Err(w)) if w == crate::rerank::WARN_NOT_INSTALLED => "not_installed",
             Ok(Err(_)) => "failed",
             Ok(Ok(r)) => {
-                let texts: Vec<String> = order.iter().map(|i| pool.items[*i].text.clone()).collect();
+                let texts: Vec<String> =
+                    order.iter().map(|i| pool.items[*i].text.clone()).collect();
                 let run = crate::rerank::score(r, record.clone(), texts, st.cfg.ml.rerank_tokens);
                 let res = if req.trace {
                     Ok(run.await)
@@ -711,14 +750,13 @@ pub async fn similar(
             }
         };
     }
+    if rerank_state == "on" {
+        // кандидатов нет — нечего оценивать
+        rerank_state = "off";
+    }
 
     // 4. вердикт
-    let th = Thresholds {
-        dedup: st.cfg.insights.dedup_threshold,
-        dense: min_score,
-        unit: (min_score + UNIT_OFFSET).min(1.0),
-        rerank: RERANK_MIN,
-    };
+    let th = Thresholds::new(st.cfg.insights.dedup_threshold, min_score);
     for c in &mut pool.items {
         let (v, reason, score) = features::verdict(&c.f, &th, c.blocks);
         c.verdict = v;

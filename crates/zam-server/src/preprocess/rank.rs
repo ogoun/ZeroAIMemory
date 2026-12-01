@@ -334,15 +334,20 @@ pub fn rank(cands: &[Evidence], rrf: &[(usize, f64)], keys: &[Key]) -> Vec<Ranke
     kept
 }
 
-/// Покрытие ключей `keys` текстом `text` — доля их веса, совпавшая где-либо в тексте (как
-/// покрытие фрагмента в [`rank`]), и номера совпавших ключей MUST. Нет ключей — `0`.
-pub fn coverage(keys: &[Key], text: &str) -> (f64, Vec<usize>) {
+/// Покрытие ключей `keys` текстом `text`: доля их веса, совпавшая где-либо в тексте (как
+/// покрытие фрагмента в [`rank`]; нет ключей — `0`), число совпавших ключей и номера совпавших
+/// ключей MUST.
+pub fn coverage(keys: &[Key], text: &str) -> (f64, usize, Vec<usize>) {
     let total: f64 = keys.iter().map(|k| k.weight).sum();
     let m = matches(keys, text);
     let covered: f64 = m.iter().map(|(k, _)| keys[*k].weight).sum();
-    let musts = m.iter().map(|(k, _)| *k).filter(|k| keys[*k].must).collect();
+    let musts = m
+        .iter()
+        .map(|(k, _)| *k)
+        .filter(|k| keys[*k].must)
+        .collect();
     let share = if total > 0.0 { covered / total } else { 0.0 };
-    (share, musts)
+    (share, m.len(), musts)
 }
 
 /// Порог выдачи (см. модуль): покрытие первого не меньше [`TAU`].
