@@ -3,7 +3,9 @@
 //! 1. [`Plan::new`] — до записи файлов: какие агенты используются в проекте ([`survey`]: их
 //!    подключает этот запуск, есть их каталог настроек или их память проекта) и какие файлы
 //!    проекта изменит выключение — они идут в общий вопрос о файлах агента.
-//! 2. [`Plan::run`] — после записи хуков: перенос записей ([`import::run`]), затем выключение по
+//! 2. [`Plan::run`] — после записи хуков: перенос записей ([`import::run`]; возможные дубли не
+//!    переносятся — человек видит кандидатов и переносит их `zam agent-memory import
+//!    --include-similar`; это не ошибка переноса), затем выключение по
 //!    проекту — только у агентов, чей перенос прошёл без ошибок, и только с согласием на файлы
 //!    агента (`--yes` или ответ). При ошибке память агента остаётся включённой, итог говорит, что
 //!    повторить. Глобальные файлы пользователя не меняются: где по проекту нельзя — совет с ключом.
@@ -102,7 +104,12 @@ impl Plan {
             warnings: Vec::new(),
         };
         let used: Vec<Found> = self.found.into_iter().filter(|f| f.used).collect();
-        let imported = import::run(&self.env, &used, ctx, guid, false);
+        let mut check = import::Check::None;
+        let imported =
+            import::run(&self.env, &used, ctx, guid, import::Options::default()).map(|r| {
+                check = r.check;
+                r.agents
+            });
         let results = match &imported {
             Ok(r) => r.as_slice(),
             Err(e) => {
@@ -116,6 +123,7 @@ impl Plan {
         for r in results {
             out.lines.extend(import::lines(r, false));
         }
+        out.lines.extend(check.line().map(str::to_string));
         for f in &used {
             let a = f.adapter;
             let failed = match &imported {

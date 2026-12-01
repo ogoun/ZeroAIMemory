@@ -1,5 +1,6 @@
 //! Перенос записей встроенной памяти агентов в ZeroAIMemory (M8.7 §7.2): `zam agent-memory
-//! import [--agent <a>] [--dry-run]` и шаг `zam init`. Файлы агента не удаляются и не меняются.
+//! import [--agent <a>] [--dry-run] [--include-similar] [--min-score <порог>]` и шаг `zam init`.
+//! Файлы агента не удаляются и не меняются.
 //!
 //! - **Сопоставление типов** ([`target`]): `feedback`, `project` → insight `data.kind =
 //!   decision`; `reference` и неизвестный (или нет типа) → `discovery`; всё — в решение проекта,
@@ -7,23 +8,31 @@
 //! - **Поля** ([`request`]): `title` — `description` записи, иначе `name` (одной строкой, до
 //!   [`TITLE_MAX`] символов); `body` — тело записи и строка `Источник: встроенная память <агент>,
 //!   <файл>` (путь в домашнем каталоге — с `~`); `tags` — `agent-memory`, имя агента, тип записи.
-//! - **Дубли в два слоя**: локальный реестр [`REGISTRY`] (хэш BLAKE3 исходного текста записи — у
-//!   файла с одной записью это весь файл — → id записи; повтор не пишет) и 409
-//!   `/problems/possible-duplicate` сервера (без `force`) — дубль со ссылкой на кандидата, хэш
-//!   тоже вносится в реестр. Запрос несёт `Idempotency-Key` от его содержимого: обрыв между
-//!   записью и реестром — повтор вернёт ту же запись (200), она считается дублем.
-//! - **Ошибки** записи (сеть, 403, 413, 422 …) — в итог с причиной; реестр сохраняется с тем, что
-//!   записано. Запись — тем же клиентским путём, что `zam log insight` ([`insight::post`]).
-//! - `--dry-run` — без записи на сервер и в реестр: что было бы перенесено, дубли по реестру.
+//! - **Дубли в три слоя**: локальный реестр [`REGISTRY`] (хэш BLAKE3 исходного текста записи — у
+//!   файла с одной записью это весь файл — → id записи; повтор не пишет); **проверка похожих**
+//!   сервера ([`Checker`], `POST /spaces/{space}/entries/similar`, задача 6 M8.7 — и в
+//!   `--dry-run`): insight, заметки и правила Rules с dense-косинусом не ниже порога просмотра;
+//!   кандидат-insight пространства записи с тем же заголовком или оценкой не ниже порога отказа
+//!   сервера (`dedup_threshold`) — **дубль** (запись не пошла бы: 409), прочие кандидаты —
+//!   **возможный дубль**: запись не пишется и не вносится в реестр, человек видит кандидатов и
+//!   решает (`--include-similar` — писать всё равно); и 409 `/problems/possible-duplicate` при
+//!   записи (без `force`) — дубль со ссылкой на кандидата, хэш тоже вносится в реестр. Запрос несёт
+//!   `Idempotency-Key` от его содержимого: обрыв между записью и реестром — повтор вернёт ту же
+//!   запись (200), она считается дублем.
+//! - **Сервер без проверки похожих** (404/405 и нет признака `entries_similar` в
+//!   `/health.features`) — прежнее поведение и одна строка [`OLD_SERVER`]. Решения ещё нет на
+//!   сервере (404 в `--dry-run` до первого переноса) — похожие ищутся в Knowledge и Rules.
+//! - **Ошибки** записи и проверки (сеть, 403, 413, 422 …) — в итог с причиной; реестр сохраняется
+//!   с тем, что записано. Запись — тем же клиентским путём, что `zam log insight` ([`insight::post`]).
+//! - `--dry-run` — без записи на сервер и в реестр: что было бы перенесено, возможные дубли и дубли.
 use std::path::Path;
 
 use serde_json::{Value, json};
 
-use super::super::Ctx;
 use super::super::init::{read_opt, write_project_file};
-use super::super::insight;
+use super::super::{Ctx, has_feature, insight};
 use super::{Env, Found, Item, Skipped};
-use crate::client::CliError;
+use crate::client::{CliError, read_json};
 
 /// Реестр переноса от корня проекта.
 pub const REGISTRY: &str = ".zeroaimemory/agent-memory.json";
@@ -33,6 +42,17 @@ const REGISTRY_VERSION: u64 = 1;
 pub const TITLE_MAX: usize = 200;
 /// Тег перенесённых записей.
 pub const TAG: &str = "agent-memory";
+/// Признак проверки похожих сервера (`/health.features`).
+pub const FEATURE_SIMILAR: &str = "entries_similar";
+/// Строка итога для сервера без проверки похожих.
+pub const OLD_SERVER: &str = "Сервер без проверки похожих — обновите zam-server до 0.0.28: дубли \
+     проверены только по реестру переноса и при записи.";
+/// Строка итога, когда сервер сравнивал только заголовки.
+pub const DEGRADED: &str = "Похожие проверены только по заголовкам: на сервере нет модели \
+     эмбеддингов (векторный поиск недоступен).";
+/// Подсказка после возможных дублей.
+pub const HINT: &str = "Возможные дубли не перенесены — сравните их с найденным; перенести всё \
+     равно: zam agent-memory import --include-similar";
 
 /// Куда переносится запись: вид insight и Knowledge ли.
 pub fn target(kind: Option<&str>) -> (&'static str, bool) {
@@ -160,17 +180,19 @@ impl Registry {
 pub enum DupBy {
     /// Локальный реестр.
     Registry,
-    /// 409 сервера (или повтор по `Idempotency-Key`).
+    /// Сервер: проверка похожих (запись не пошла бы), 409 или повтор по `Idempotency-Key`.
     Server,
 }
 
-/// Запись итога: заголовок, файл (для вывода), id в ZeroAIMemory.
+/// Запись итога: заголовок, файл (для вывода), id в ZeroAIMemory, Knowledge ли, кандидаты
+/// проверки похожих (ответ сервера; у перенесённого — только с `--include-similar`).
 #[derive(Debug, Clone)]
 pub struct Done {
     pub title: String,
     pub source: String,
     pub id: String,
     pub global: bool,
+    pub similar: Vec<Value>,
 }
 
 /// Итог переноса памяти одного агента.
@@ -182,11 +204,153 @@ pub struct AgentResult {
     pub dir: String,
     pub moved: Vec<Done>,
     pub dups: Vec<(Done, DupBy)>,
+    /// Возможные дубли: не перенесены, кандидаты — в [`Done::similar`].
+    pub similar: Vec<Done>,
     /// Ошибки: файл (или `-`), причина и код выхода `zam` (как у `zam log insight`).
     pub errors: Vec<(String, String, u8)>,
     pub skipped: Vec<(String, String)>,
-    /// `--dry-run`: что было бы перенесено (заголовок, файл, вид, Knowledge ли).
-    pub planned: Vec<(String, String, &'static str, bool)>,
+    /// `--dry-run`: что было бы перенесено (запись без id и вид insight).
+    pub planned: Vec<(Done, &'static str)>,
+}
+
+/// Параметры переноса.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Options {
+    pub dry_run: bool,
+    /// Писать записи с возможными дублями всё равно.
+    pub include_similar: bool,
+    /// Порог просмотра проверки похожих; `None` — порог сервера (`insights.similar_threshold`).
+    pub min_score: Option<f32>,
+}
+
+/// Как прошла проверка похожих за весь перенос.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Check {
+    /// Не спрашивали: нечего было проверять.
+    None,
+    /// Векторная проверка.
+    Full,
+    /// Хотя бы один ответ — только по заголовкам (нет модели).
+    Degraded,
+    /// Сервер без проверки похожих — прежнее поведение.
+    Unsupported,
+}
+
+impl Check {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Check::None => "none",
+            Check::Full => "full",
+            Check::Degraded => "degraded",
+            Check::Unsupported => "unsupported",
+        }
+    }
+
+    /// Строка итога о проверке (одна на перенос).
+    pub fn line(self) -> Option<&'static str> {
+        match self {
+            Check::Unsupported => Some(OLD_SERVER),
+            Check::Degraded => Some(DEGRADED),
+            _ => None,
+        }
+    }
+}
+
+/// Итог переноса: агенты и проверка похожих.
+#[derive(Debug, Clone)]
+pub struct Run {
+    pub agents: Vec<AgentResult>,
+    pub check: Check,
+}
+
+/// Ответ проверки похожих: кандидаты (как прислал сервер) и порог отказа записи сервера.
+pub struct Near {
+    pub candidates: Vec<Value>,
+    pub dedup_threshold: f64,
+}
+
+/// Проверка похожих на сервере (`POST /spaces/{space}/entries/similar`).
+pub struct Checker<'a> {
+    ctx: &'a Ctx,
+    guid: &'a str,
+    min_score: Option<f32>,
+    /// Решения ещё нет на сервере (404 до первого переноса): похожие — в Knowledge и Rules.
+    no_solution: bool,
+    pub check: Check,
+}
+
+impl<'a> Checker<'a> {
+    pub fn new(ctx: &'a Ctx, guid: &'a str, min_score: Option<f32>) -> Checker<'a> {
+        Checker {
+            ctx,
+            guid,
+            min_score,
+            no_solution: false,
+            check: Check::None,
+        }
+    }
+
+    /// Похожие на запись `req` (тело записи insight; `global` — Knowledge); `None` — сервер без
+    /// проверки похожих.
+    pub fn similar(&mut self, req: &Value, global: bool) -> Result<Option<Near>, CliError> {
+        if self.check == Check::Unsupported {
+            return Ok(None);
+        }
+        let mut body = json!({ "title": req["title"], "body": req["body"] });
+        if global {
+            body["scope"] = json!("global");
+        }
+        if let Some(s) = self.min_score {
+            body["min_score"] = json!(s);
+        }
+        let space = if global || self.no_solution {
+            "knowledge"
+        } else {
+            self.guid
+        };
+        let path = format!("/spaces/{space}/entries/similar");
+        match self.ctx.client.post_json(&path, &body).and_then(read_json) {
+            Ok(v) => {
+                if v["dedup"] == "degraded" {
+                    self.check = Check::Degraded;
+                } else if self.check == Check::None {
+                    self.check = Check::Full;
+                }
+                Ok(Some(Near {
+                    candidates: v["candidates"].as_array().cloned().unwrap_or_default(),
+                    dedup_threshold: v["dedup_threshold"].as_f64().unwrap_or(f64::INFINITY),
+                }))
+            }
+            Err(e) if matches!(e.http_status(), Some(404 | 405)) => {
+                // старый сервер — нет признака; иначе 404 — решения ещё нет на сервере
+                match self.ctx.client.get("/health", &[]).and_then(read_json) {
+                    Ok(h) if !has_feature(&h, FEATURE_SIMILAR) => {
+                        self.check = Check::Unsupported;
+                        Ok(None)
+                    }
+                    Ok(_) if !global && !self.no_solution && e.http_status() == Some(404) => {
+                        self.no_solution = true;
+                        self.similar(req, global)
+                    }
+                    _ => Err(e),
+                }
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// Кандидат, из-за которого сервер не пропустил бы запись (409 `possible-duplicate`): insight
+/// пространства записи (`global` — Knowledge) с тем же заголовком или оценкой не ниже
+/// `dedup_threshold`.
+fn blocking(n: &Near, global: bool) -> Option<&Value> {
+    let space = if global { "knowledge" } else { "solution" };
+    n.candidates.iter().find(|c| {
+        c["kind"] == "insight"
+            && c["space"] == space
+            && (c["reason"] == "title"
+                || c["score"].as_f64().is_some_and(|s| s >= n.dedup_threshold))
+    })
 }
 
 /// Причина ошибки записи для итога: статус HTTP и текст.
@@ -199,15 +363,17 @@ fn reason(e: &CliError) -> String {
 }
 
 /// Перенос памяти найденных агентов (`found` с памятью). `ctx` и `guid` (решение проекта) — для
-/// записи; при `dry_run` сервер не спрашивается. Реестр не читается — ошибка до любой записи.
+/// проверки похожих и записи; при `opts.dry_run` ничего не пишется. Реестр не читается — ошибка
+/// до любой записи.
 pub fn run(
     env: &Env,
     found: &[Found],
     ctx: &Ctx,
     guid: &str,
-    dry_run: bool,
-) -> Result<Vec<AgentResult>, String> {
+    opts: Options,
+) -> Result<Run, String> {
     let mut reg = Registry::load(&env.root)?;
+    let mut checker = Checker::new(ctx, guid, opts.min_score);
     let mut out = Vec::new();
     for f in found {
         let Some(store) = &f.store else { continue };
@@ -219,6 +385,7 @@ pub fn run(
             dir: env.show(&store.dir),
             moved: Vec::new(),
             dups: Vec::new(),
+            similar: Vec::new(),
             errors: read
                 .errors
                 .iter()
@@ -234,23 +401,43 @@ pub fn run(
         for item in &read.items {
             let h = hash(&item.raw);
             let (req, global) = request(env, (a.id(), a.title()), item);
-            let done = |id: &str| Done {
+            let source = env.show(&item.source);
+            let done = |id: &str, similar: Vec<Value>| Done {
                 title: req["title"].as_str().unwrap_or("").to_string(),
-                source: env.show(&item.source),
+                source: source.clone(),
                 id: id.to_string(),
                 global,
+                similar,
             };
             if let Some(id) = reg.get(&h) {
-                r.dups.push((done(id), DupBy::Registry));
+                r.dups.push((done(id, Vec::new()), DupBy::Registry));
                 continue;
             }
-            if dry_run {
-                r.planned.push((
-                    done("").title,
-                    env.show(&item.source),
-                    target(item.kind.as_deref()).0,
-                    global,
-                ));
+            let near = match checker.similar(&req, global) {
+                Ok(n) => n,
+                Err(e) => {
+                    r.errors.push((source.clone(), reason(&e), e.code));
+                    continue;
+                }
+            };
+            let mut similar = Vec::new();
+            if let Some(n) = near {
+                if let Some(id) = blocking(&n, global).and_then(|c| c["id"].as_str()) {
+                    if !opts.dry_run {
+                        reg.put(h, id, a.id(), &source);
+                    }
+                    r.dups.push((done(id, Vec::new()), DupBy::Server));
+                    continue;
+                }
+                if !n.candidates.is_empty() && !opts.include_similar {
+                    r.similar.push(done("", n.candidates));
+                    continue;
+                }
+                similar = n.candidates;
+            }
+            if opts.dry_run {
+                r.planned
+                    .push((done("", similar), target(item.kind.as_deref()).0));
                 continue;
             }
             let space = if global { "knowledge" } else { guid };
@@ -258,28 +445,31 @@ pub fn run(
             match insight::post(ctx, space, &req, &[("Idempotency-Key", key.as_str())]) {
                 Ok((e, created)) => {
                     let id = e["id"].as_str().unwrap_or("?").to_string();
-                    reg.put(h, &id, a.id(), &env.show(&item.source));
+                    reg.put(h, &id, a.id(), &source);
                     if created {
-                        r.moved.push(done(&id));
+                        r.moved.push(done(&id, similar));
                     } else {
-                        r.dups.push((done(&id), DupBy::Server));
+                        r.dups.push((done(&id, Vec::new()), DupBy::Server));
                     }
                 }
                 Err(e) => match insight::duplicate_of(&e) {
                     Some(id) => {
-                        reg.put(h, &id, a.id(), &env.show(&item.source));
-                        r.dups.push((done(&id), DupBy::Server));
+                        reg.put(h, &id, a.id(), &source);
+                        r.dups.push((done(&id, Vec::new()), DupBy::Server));
                     }
-                    None => r.errors.push((env.show(&item.source), reason(&e), e.code)),
+                    None => r.errors.push((source.clone(), reason(&e), e.code)),
                 },
             }
         }
         out.push(r);
     }
-    if !dry_run {
+    if !opts.dry_run {
         reg.save(&env.root)?;
     }
-    Ok(out)
+    Ok(Run {
+        agents: out,
+        check: checker.check,
+    })
 }
 
 /// Ссылка на запись в выводе: `i:<id>`.
@@ -287,41 +477,91 @@ fn link(id: &str) -> String {
     format!("i:{id}")
 }
 
+/// Вид insight для человека.
+fn insight_word(kind: Option<&str>) -> &'static str {
+    match kind {
+        Some("decision") => "решение",
+        Some("gotcha") => "ловушка",
+        Some("discovery") => "находка",
+        Some("experiment") => "эксперимент",
+        Some("failure") => "неудача",
+        Some("pattern") => "приём",
+        _ => "запись",
+    }
+}
+
+/// Сходство кандидата для человека: `сходство 0,83` или `тот же заголовок`.
+fn score_text(c: &Value) -> String {
+    match c["score"].as_f64() {
+        Some(s) => format!("сходство {}", format!("{s:.2}").replace('.', ",")),
+        None => "тот же заголовок".into(),
+    }
+}
+
+/// Кандидат проверки похожих одной строкой: что это и где, заголовок, сходство, ссылка.
+pub fn candidate_line(c: &Value) -> String {
+    let place = match c["space"].as_str() {
+        Some("knowledge") => "в Knowledge",
+        _ => "в решении",
+    };
+    let title = c["title"].as_str().unwrap_or("");
+    let path = c["path"].as_str().unwrap_or("");
+    let what = match c["kind"].as_str() {
+        Some("rule") => format!("правило Rules/{path}"),
+        Some("note") => format!("заметка {path} {place}"),
+        _ => format!("{} {place}", insight_word(c["insight_kind"].as_str())),
+    };
+    let r = c["ref"].as_str().unwrap_or("");
+    format!("{what} «{title}» — {} ({r})", score_text(c))
+}
+
+/// Кандидаты записи `d`, перенесённой по `--include-similar`, — строками под ней.
+fn written_anyway(out: &mut Vec<String>, d: &Done) {
+    if d.similar.is_empty() {
+        return;
+    }
+    out.push(format!(
+        "      похожее ({}), переносится по --include-similar:",
+        d.similar.len()
+    ));
+    out.extend(
+        d.similar
+            .iter()
+            .map(|c| format!("        {}", candidate_line(c))),
+    );
+}
+
 /// Итог переноса одного агента (строки для stdout); `dry_run` — план.
 pub fn lines(r: &AgentResult, dry_run: bool) -> Vec<String> {
-    let mut out = Vec::new();
+    let (verb, n) = if dry_run {
+        ("будет перенесено", r.planned.len())
+    } else {
+        ("перенесено", r.moved.len())
+    };
+    let mut out = vec![format!(
+        "Встроенная память {} ({}): {verb} {n}, возможных дублей {}, дублей {}, пропущено {}, \
+         ошибок {}.",
+        r.title,
+        r.dir,
+        r.similar.len(),
+        r.dups.len(),
+        r.skipped.len(),
+        r.errors.len()
+    )];
     if dry_run {
-        out.push(format!(
-            "Встроенная память {} ({}): будет перенесено {}, дублей {}, пропущено {}, ошибок {}.",
-            r.title,
-            r.dir,
-            r.planned.len(),
-            r.dups.len(),
-            r.skipped.len(),
-            r.errors.len()
-        ));
-        for (t, src, kind, global) in &r.planned {
-            let place = if *global {
+        for (d, kind) in &r.planned {
+            let place = if d.global {
                 "Knowledge"
             } else {
                 "решение"
             };
-            out.push(format!("  + «{t}» → insight {kind}, {place} ← {src}"));
+            out.push(format!(
+                "  + «{}» → insight {kind}, {place} ← {}",
+                d.title, d.source
+            ));
+            written_anyway(&mut out, d);
         }
     } else {
-        out.push(format!(
-            "Встроенная память {} ({}): перенесено {}, дублей {}, ошибок {}{}.",
-            r.title,
-            r.dir,
-            r.moved.len(),
-            r.dups.len(),
-            r.errors.len(),
-            if r.skipped.is_empty() {
-                String::new()
-            } else {
-                format!(", пропущено {}", r.skipped.len())
-            }
-        ));
         for d in &r.moved {
             let place = if d.global { ", Knowledge" } else { "" };
             out.push(format!(
@@ -330,7 +570,19 @@ pub fn lines(r: &AgentResult, dry_run: bool) -> Vec<String> {
                 d.title,
                 d.source
             ));
+            written_anyway(&mut out, d);
         }
+    }
+    for d in &r.similar {
+        out.push(format!(
+            "  возможный дубль: «{}» ← {} — похоже на:",
+            d.title, d.source
+        ));
+        out.extend(
+            d.similar
+                .iter()
+                .map(|c| format!("      {}", candidate_line(c))),
+        );
     }
     for (d, by) in &r.dups {
         let by = match by {
@@ -350,25 +602,42 @@ pub fn lines(r: &AgentResult, dry_run: bool) -> Vec<String> {
     for (src, why, _) in &r.errors {
         out.push(format!("  ошибка: {src} — {why}"));
     }
+    if !r.similar.is_empty() {
+        out.push(format!("  {HINT}"));
+    }
     out
 }
 
-/// Итог в JSON (`--json`).
+/// Итог в JSON (`--json`): у возможных дублей и перенесённого по `--include-similar` —
+/// `candidates` (как их прислал сервер).
 pub fn json_of(r: &AgentResult) -> Value {
-    let done =
-        |d: &Done| json!({"id": d.id, "title": d.title, "source": d.source, "global": d.global});
+    let done = |d: &Done, with_id: bool| {
+        let mut v = json!({"title": d.title, "source": d.source, "global": d.global});
+        if with_id {
+            v["id"] = json!(d.id);
+        }
+        if !d.similar.is_empty() {
+            v["candidates"] = json!(d.similar);
+        }
+        v
+    };
     json!({
         "agent": r.id,
         "dir": r.dir,
-        "moved": r.moved.iter().map(done).collect::<Vec<_>>(),
+        "moved": r.moved.iter().map(|d| done(d, true)).collect::<Vec<_>>(),
+        "similar": r.similar.iter().map(|d| done(d, false)).collect::<Vec<_>>(),
         "duplicates": r.dups.iter().map(|(d, by)| {
-            let mut v = done(d);
+            let mut v = done(d, true);
             v["by"] = json!(match by { DupBy::Registry => "registry", DupBy::Server => "server" });
             v
         }).collect::<Vec<_>>(),
         "errors": r.errors.iter().map(|(s, w, _)| json!({"source": s, "reason": w})).collect::<Vec<_>>(),
         "skipped": r.skipped.iter().map(|(s, w)| json!({"source": s, "reason": w})).collect::<Vec<_>>(),
-        "planned": r.planned.iter().map(|(t, s, k, g)| json!({"title": t, "source": s, "kind": k, "global": g})).collect::<Vec<_>>(),
+        "planned": r.planned.iter().map(|(d, k)| {
+            let mut v = done(d, false);
+            v["kind"] = json!(k);
+            v
+        }).collect::<Vec<_>>(),
     })
 }
 
