@@ -641,8 +641,7 @@ fn compact_recovers_task_and_journal() {
     ));
     // строка задачи сессии в пакете восстановления — с временем шага (M8.7 §3.3): «(шаг от
     // <YYYY-MM-DD HH:MM> UTC)» перед ссылкой
-    let task_line =
-        "ZeroAIMemory: [in_progress] Перенести кэш выжимок в SQLite — далее: дописать миграцию 0019 \
+    let task_line = "ZeroAIMemory: [in_progress] Перенести кэш выжимок в SQLite — далее: дописать миграцию 0019 \
          (шаг от ";
     let task_tail = format!(" UTC) — {k}");
     let c = p.session_start_until("claude", S, "compact", |c| c.contains("До сжатия"));
@@ -656,7 +655,10 @@ fn compact_recovers_task_and_journal() {
         .find(task_line)
         .unwrap_or_else(|| panic!("нет задачи: {c}"));
     assert!(
-        c[t..].lines().next().is_some_and(|l| l.ends_with(&task_tail)),
+        c[t..]
+            .lines()
+            .next()
+            .is_some_and(|l| l.ends_with(&task_tail)),
         "{c}"
     );
     assert!(t < at, "сервер — первым, сводка — в конце: {c}");
