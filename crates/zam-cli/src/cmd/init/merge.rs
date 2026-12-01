@@ -275,9 +275,72 @@ pub fn merge_mcp(root: &mut J, fragment: &J) -> Result<(), String> {
     Ok(())
 }
 
-/// `.zeroaimemory/.gitignore`: дописывает недостающие `cache/` и `logs/`.
+/// `.zeroaimemory/.gitignore`: дописывает недостающие `cache/`, `logs/` и реестр переноса
+/// встроенной памяти агентов `agent-memory.json` (M8.7 §7.2: хэши файлов из домашнего каталога
+/// этой машины — личное, как кэш **[решение исполнителя M8.7]**).
 pub fn gitignore(existing: Option<&str>) -> String {
-    append_lines(existing, &["cache/", "logs/"])
+    append_lines(existing, &["cache/", "logs/", "agent-memory.json"])
+}
+
+/// Ошибка слияния файла настроек: текст не разбирается (файл не трогается) или правка не
+/// применима к его содержимому.
+#[derive(Debug, PartialEq)]
+pub enum MergeError {
+    Parse(String),
+    Apply(String),
+}
+
+/// Новый текст JSON-файла настроек после правки `f` (порядок и прочие ключи — на месте, отступ
+/// 2 пробела): пустой файл или его нет — объект; BOM сохраняется при `keep_bom`, CRLF — всегда
+/// (fix round 1, I-1). Общий для хуков `zam init` и выключения встроенной памяти агентов (M8.7).
+pub fn json_text(
+    old: Option<&str>,
+    keep_bom: bool,
+    f: impl FnOnce(&mut J) -> Result<(), String>,
+) -> Result<String, MergeError> {
+    let (bom, body) = match old {
+        Some(t) => match t.strip_prefix(BOM) {
+            Some(rest) => (BOM, rest),
+            None => ("", t),
+        },
+        None => ("", ""),
+    };
+    let mut j = if body.trim().is_empty() {
+        J::Obj(Vec::new())
+    } else {
+        J::parse(body).map_err(MergeError::Parse)?
+    };
+    f(&mut j).map_err(MergeError::Apply)?;
+    let mut text = j.pretty();
+    if body.contains("\r\n") {
+        text = text.replace('\n', "\r\n");
+    }
+    Ok(format!("{}{text}", if keep_bom { bom } else { "" }))
+}
+
+/// BOM, тело и признак CRLF текста TOML-файла.
+pub fn toml_split(old: &str) -> (&'static str, &str, bool) {
+    let (bom, body) = match old.strip_prefix(BOM) {
+        Some(rest) => (BOM, rest),
+        None => ("", old),
+    };
+    (bom, body, body.contains("\r\n"))
+}
+
+/// Текст документа TOML с BOM и переводами строк прежнего файла.
+pub fn toml_join(bom: &str, doc: &toml_edit::DocumentMut, crlf: bool) -> String {
+    let mut text = doc.to_string();
+    if crlf {
+        text = text.replace("\r\n", "\n").replace('\n', "\r\n");
+    }
+    format!("{bom}{text}")
+}
+
+/// Разбор TOML файла: ошибка — без записи.
+pub fn toml_parse(body: &str) -> Result<toml_edit::DocumentMut, String> {
+    body.parse().map_err(|e| {
+        format!("некорректный TOML ({e}) — исправьте файл, zam init его не перезаписывает")
+    })
 }
 
 /// Дописывает в конец файла правил git (`.gitignore`, `info/exclude`) недостающие строки
@@ -358,7 +421,7 @@ mod tests {
         );
         assert_eq!(
             gitignore(Some("\u{feff}cache/\n")),
-            "\u{feff}cache/\nlogs/\n"
+            "\u{feff}cache/\nlogs/\nagent-memory.json\n"
         );
     }
 
@@ -448,9 +511,19 @@ mod tests {
 
     #[test]
     fn gitignore_lines() {
-        assert_eq!(gitignore(None), "cache/\nlogs/\n");
-        assert_eq!(gitignore(Some("x")), "x\ncache/\nlogs/\n");
-        assert_eq!(gitignore(Some("logs/\ncache/\n")), "logs/\ncache/\n");
+        assert_eq!(gitignore(None), "cache/\nlogs/\nagent-memory.json\n");
+        assert_eq!(
+            gitignore(Some("x")),
+            "x\ncache/\nlogs/\nagent-memory.json\n"
+        );
+        assert_eq!(
+            gitignore(Some("logs/\ncache/\n")),
+            "logs/\ncache/\nagent-memory.json\n"
+        );
+        assert_eq!(
+            gitignore(Some("logs/\nagent-memory.json\ncache/\n")),
+            "logs/\nagent-memory.json\ncache/\n"
+        );
         assert_eq!(
             append_lines(Some("# свои\n"), &["/CLAUDE.local.md"]),
             "# свои\n/CLAUDE.local.md\n"

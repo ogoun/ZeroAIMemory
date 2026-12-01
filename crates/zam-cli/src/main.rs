@@ -433,6 +433,15 @@ enum Cmd {
         /// Без флага пороги не меняются
         #[arg(long, value_parser = cmd::init::compact::parse)]
         compact: Option<cmd::init::compact::Compact>,
+        /// Не переносить записи встроенной памяти агентов (Claude Code, Codex, Qwen Code, Gemini
+        /// CLI, OpenCode) и не выключать её в проекте
+        #[arg(long)]
+        keep_agent_memory: bool,
+    },
+    /// Встроенная память агентов проекта: перенос записей в ZeroAIMemory, состояние
+    AgentMemory {
+        #[command(subcommand)]
+        cmd: AgentMemoryCmd,
     },
     /// Полный протокол работы агента с памятью (Markdown)
     Guide {
@@ -1529,6 +1538,32 @@ enum CacheCmd {
 }
 
 #[derive(Subcommand)]
+enum AgentMemoryCmd {
+    /// Перенести записи встроенной памяти агентов проекта в решение (тип user — в Knowledge) с
+    /// проверкой дублей; файлы агента не меняются, память не выключается (это делает zam init)
+    Import {
+        /// Только этот агент
+        #[arg(long, value_parser = cmd::agent_memory::agent_parser())]
+        agent: Option<String>,
+        /// Показать, что будет перенесено, без записи
+        #[arg(long)]
+        dry_run: bool,
+        #[command(flatten)]
+        common: Common,
+    },
+    /// Встроенная память агентов проекта: где лежит, сколько перенесено, выключена ли (без
+    /// сервера)
+    Status {
+        /// Только этот агент
+        #[arg(long, value_parser = cmd::agent_memory::agent_parser())]
+        agent: Option<String>,
+        /// Вывод в JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum CheckCmd {
     /// Последний прогон и вердикт, пробы, выключатели ночной проверки
     Status {
@@ -2457,6 +2492,7 @@ fn dispatch(c: Cmd) -> Result<(), CliError> {
             block_to,
             exclude_local,
             compact,
+            keep_agent_memory,
         } => cmd::init::run(cmd::init::Opts {
             name,
             id,
@@ -2471,7 +2507,18 @@ fn dispatch(c: Cmd) -> Result<(), CliError> {
             block_to,
             exclude_local,
             compact,
+            keep_agent_memory,
         }),
+        Cmd::AgentMemory { cmd } => match cmd {
+            AgentMemoryCmd::Import {
+                agent,
+                dry_run,
+                common,
+            } => cmd::agent_memory::cli::import(&cmd::connect(&common)?, agent.as_deref(), dry_run),
+            AgentMemoryCmd::Status { agent, json } => {
+                cmd::agent_memory::cli::status(agent.as_deref(), json)
+            }
+        },
         Cmd::Guide { lang, common } => cmd::guide::run(&cmd::connect(&common)?, &lang),
         Cmd::Mcp { common } => cmd::mcp::run(cmd::connect(&common)?),
         Cmd::Export {
