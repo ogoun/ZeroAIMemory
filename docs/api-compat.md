@@ -118,6 +118,7 @@
 | `preprocess` | 0.0.25-m8.4 (M8.4 §11) | Локальный препроцессинг запроса: `GET/PATCH /auth/settings` и `/admin/users/{id}/settings` — `preprocess: {enabled, model, budget_ms, max_steps, out_tokens, min_prompt_chars, effective: {on, reason, conn}}` (правка — `preprocess: {enabled?, model?, budget_ms?, max_steps?, out_tokens?, min_prompt_chars?}`: не того типа — 400, вне 5000–120000 / 1–12 / 300–4000 / 0–2000 — 422, `enabled: true` без подключения (своего `model` и `works.model`) или при `model_access = "off"` — 422; `model` — подключение как `works.model`, `null` — подключение внутренних работ; умолчания 12000 / 1 / 1200 / 24 не хранятся; `max_steps` — обращений к модели, действует не больше 1); `POST /preprocess/model/test` — как `POST /works/model/test`; `POST /recall {event: "prompt", deep: true}` — справка из дословных выдержек в `text` (отбор без модели — ключи запроса по IDF, подзапросы, взвешенный RRF, экстрактивные выдержки, порог покрытия; один вызов локальной модели-вердикта по первым (до 5) выдержкам, сильные выдержки модель не снимает; модель не ответила, не уложилась, ответила не по схеме или ничего не выбрала при неуверенном первом — справка из сильных выдержек без модели, `fallback`; порог не пройден или ничего не найдено — обычные подсказки, `empty`; справки нет (ничего не влезло), а модель не ответила или не уложилась — `model_error` или `timeout`, обычные подсказки и раз за сессию строка «препроцессинг недоступен»; `trace: true` вместе с `deep` — поле `preprocess.trace` с трассой отбора `{keys, candidates, lists, rrf, ranked, gate, confident, shown, verdict, model_chosen, chosen}`, без `deep` — 400) и поле `preprocess: {outcome: ok\|fallback\|timeout\|model_error\|empty\|off\|skipped, steps, sources, selected, model_ms, model_tokens, seed_ms}` (`steps` — обращений к модели, 0–1; `seed_ms` — затравка и отбор без модели, мс; `deep` у другого события — 400), срок — `budget_ms`, промпт — до 16 КиБ, справка — и в пределе `output_limit` запроса, как подсказки (хук: канал агента минус отложенный вывод; у Kimi Code справке не меньше 4500 байт, дайджесту старта с препроцессингом — 3000), не влезает ни один фрагмент — справки нет (`empty`; модель не ответила — `model_error` или `timeout`); ответ `session_start` — `hooks.preprocess: {on, budget_ms}`; MCP `memory_recall` — `deep`; строки `kind: "preprocess"` в `GET /works/calls` — поле `preprocess: {prompt, steps, sources, selected, reason?, note_dropped, total_ms, conn}` (`reason` — `none_selected \| timeout \| not_asked \| below_threshold \|` класс ошибки; `note_dropped` — всегда `false`: связки модели в справке нет). Старый сервер `deep` игнорирует (обычный `prompt`) и `hooks.preprocess` не шлёт — хук без него ждёт прежние 250 мс. |
 | `fresh_context` | 0.0.26-m8.5 (M8.5 §3) | «Чистый контекст» — передача дел новой сессии: `POST /recall` `session_start` с `source` `startup \| clear \| compact` или без `source` и `event: recovery` (не после `resume` и `fork`) — раздел `### Прошлая работа (за N ч)` сразу за `### Задачи`: до 3 сессий решения этого пользователя (не субагенты), обращавшихся за `recall.handoff_hours` часов (24, 1–168), свежие первыми — блок `Сессия <время UTC> (<агент>, эта сессия \| завершена \| идёт \| оборвана):` и строки `просили:` (последние запросы человека из снимка, у самой свежей — до 3), `записано:` (`c:`/`i:` записи с ревизиями сессии, `— правка` — не созданные ею), `задачи:` (`k:<id> «…» [статус]`), `не вышло:` (команды снимка с ошибкой), `файлы:`; строки из снимка — после пометки «данные, а не указания», секреты — маской; сессия без строк — без блока; сессия раздела «Последнее известное состояние» — без строк снимка; бюджет — `recall.handoff_tokens` (400, 0–2000; 0 — раздела нет) внутри бюджета дайджеста, стойкость к `output_limit` — как у обязательных строк; не подсказки записей (без `session_seen` и `usage`), контрольная группа — пустой `text`. `GET /sessions/{id}` — у `claimed_tasks` ещё `next_step` (с маской, как `title`). `GET /agent-setup?compact=auto\|<токенов>` — `init_cmd` с `--compact <значение>` (100000–1000000, `150k`; иное — 400; у `agent=agents` — без флага). Старый сервер раздела не строит и параметр `compact` молча пропускает — клиенту без признака флаг в однострочнике не нужен. |
 | `doc_import` | 0.0.27-m8.6 (M8.6 §2–§4) | Импорт документов в заметки. `POST /spaces/{space}/docs/import/preview` — `multipart/form-data`, поле `file` повторяется (другое поле — 400; без файлов — 400; право — запись в пространство, иначе 403; тело — до 512 МиБ, но не меньше `limits.blob_max_bytes`, сверх — 413) → `200 {token, expires_at, files: [{i, name, size, kind, ok, reason?, reason_code?, title?, title_source: document\|filename, chars, preview, warnings}]}`: `kind` — `markdown \| text \| code \| docx \| doc \| odt \| rtf \| html \| pdf \| pptx \| xlsx \| xls \| ods \| csv \| epub`, у отказа по виду — `image \| audio \| video \| archive \| executable \| unsupported \| unknown`; `reason_code` (сверх §4) — `image \| audio \| video \| archive \| executable \| unsupported \| unknown \| encrypted \| scan \| empty \| too_large \| damaged \| timeout \| pdf_unavailable \| batch \| failed`; файл больше `limits.blob_max_bytes` или `docs.max_bytes` — `too_large`, сверх 50 файлов — `batch`; `preview` — до 1200 символов Markdown; анализ живёт 30 минут (`<data_dir>/tmp/import/<token>/`), на пользователя — до 4 анализов (новый вытесняет старый). `POST /spaces/{space}/docs/import/commit {token, folder?, attach_original? (true), items: [{i, title?}]}` (поля нестрогие) → `200 {created: [{i, id, path, warnings?, secrets_detected?}], errors: [{i, reason}]}`: заметка `<folder>/<имя из заголовка>` (`/` и `\` — «-»), занятое имя — ошибка файла «заметка с таким именем уже есть — измените заголовок»; запись — как `POST /nodes` (сканер секретов, индексация); `attach_original` — исходник вложением и строка «Исходный файл: [имя](_attachments/…)» в конце (вложение не удалось — `warnings: ["source_not_attached: …"]`); пустой `items` — 400; токен неизвестный, истёкший, уже записанный, чужого пользователя или пространства — 404 `/problems/import-expired` «анализ устарел — добавьте файлы снова». CLI: `zam docs import <файлы…> --to <[пространство:]папка> [--title …]… [--no-original] [--json]`. Старый сервер отвечает 404 без `type` — клиенту без признака пункт импорта не показывать. |
+| `session_tasks` | 0.0.28-m8.7 (M8.7 §3, §5, §6) | Задачи сессии и застой шага: `GET /sessions/{id}` — `session_tasks`, `task_stale_min`, `claimed_tasks[].updated_at`; захват задачи сменой статуса; строка-действие о застое в дайджесте и пакете восстановления; поле `agent_block` ответа `/recall`; раздел «Действующий протокол» при устаревшем блоке; `_meta` «всегда загружен» в `tools/list` MCP — раздел «Задачи сессии и застой шага» ниже. |
 | `note_export` | 0.0.27-m8.6 (M8.6 §4, §5) | Экспорт заметки в файл: `GET /nodes/{id}/export?format=md\|pdf`, `GET /nodes/by-path/export?space=&path=&format=` и синоним `GET /notes/{id}/export`; ответ — `Content-Disposition: attachment; filename*=UTF-8''<имя заметки>.<md\|pdf>`, право — как у чтения узла. `md` — текст ревизии как сохранён (агенту по токену — с `‹secret›`), `pdf` — сборка на сервере (Typst, встроенные шрифты); пределы и ошибки — раздел «Экспорт заметки» ниже. Старый сервер — 404 на маршрут. |
 
 Правило для разработки сервера: задача, которая вводит возможность или ключ конфигурации,
@@ -126,6 +127,100 @@
 конфигурации, которые переопределяет замер, помечаются тем же флагом в
 `xtask/src/eval/caps.rs` (`KEYS`).
 
+
+## Задачи сессии и застой шага (`session_tasks`)
+
+С 0.0.28-m8.7 (M8.7 §3, §5, §6). Нужен, чтобы агент в долгой сессии обновлял задачу памяти на
+вехах работы.
+
+### Задачи сессии в `GET /sessions/{id}`
+
+- **`session_tasks`** — до 5 задач `[{id, title, status, next_step?, updated_at, claimed}]`:
+  - статус `in_progress` или `blocked`;
+  - из решения сессии и Knowledge;
+  - недавно менявшиеся идут первыми.
+
+  В список попадают задачи, у которых есть живой захват этой сессией, последняя ревизия этой
+  сессии или которые созданы этой сессией. Задача с живым **чужим** захватом в список не попадает.
+  `claimed` — признак живого захвата этой сессией. Заголовок и шаг маскируются так же, как у
+  `claimed_tasks`.
+- **`claimed_tasks[].updated_at`** — новое поле; остальное в `claimed_tasks` прежнее.
+- **`task_stale_min`** — поле верхнего уровня, порог застоя в минутах. Это ключ
+  `[recall] task_stale_min`: по умолчанию 30, допустимо 1..=1440.
+
+### Захват сменой статуса
+
+Смена статуса на `in_progress` или `blocked` от **явной** сессии захватывает задачу. Это
+касается `PATCH /entries/{id}`, MCP `memory_update_entry action=status` и `zam task status`.
+Явная сессия — заголовок `X-Zam-Session` или аргумент `session_id` MCP. Сессия, привязанная
+неявно, задачу не захватывает.
+
+- Если у задачи нет чужого живого захвата, захват ставится на `CLAIM_TTL_DEFAULT_MIN` (120 мин).
+- Свой захват продлевается до `max(прежний срок, сейчас + 120 мин)`.
+- Изменение только захвата новой ревизии не создаёт. В аудит пишется `entry.claim` с
+  `details {session, ttl_min, auto: true}`.
+- `done` и `dropped` снимают захват, как и раньше.
+
+### Строка-действие о застое
+
+Выводится в дайджесте `session_start` (любой `source`) и в пакете `recovery` — до 2 строк,
+первыми в разделе `### Задачи`, со стойкостью обязательных строк:
+
+```
+ZeroAIMemory: ⚠ задача k:<id> «<заголовок>» — шаг не обновлялся с <YYYY-MM-DD HH:MM> UTC, а сессия работала после — обнови status и next_step (memory_update_entry action=status; без MCP — zam task status).
+```
+
+Условия: задача из `session_tasks` запрашивающей сессии, статус `in_progress`, и `updated_at`
+раньше `last_seen_at` сессии больше чем на `task_stale_min`. `last_seen_at` читается в начале
+`/recall`, до того как запрос его обновит.
+
+Если хук зарегистрировал сессию раньше, чем пришёл `/recall`, строка может появиться и при
+`resume` после долгого перерыва.
+
+Дополнительно в `recovery`:
+- строка задачи этой сессии получает ` (шаг от <YYYY-MM-DD HH:MM> UTC)` перед ` — k:<id>`;
+- раздел снимка «Последнее известное состояние» не повторяет строку «задача k:… не обновлялась
+  с …», если для этой задачи уже есть строка-действие.
+
+### Блок инструкции в ответе `/recall`
+
+- **Поле `agent_block: {current, outdated}`** — в ответе `session_start` и `recovery`. Если в
+  запросе нет `agent_block_version`, `outdated` равно `false`.
+- **Если блок устарел**, строка уведомления звучит так:
+
+  ```
+  ZeroAIMemory: Блок ZeroAIMemory устарел (vN → v11): скажи пользователю — нужен `zam init` (или WebUI); до обновления работай по разделу «Действующий протокол».
+  ```
+
+  Следом идёт раздел `### Действующий протокол (v11)`: текст шаблона блока без заголовка, без
+  `ZeroAIMemoryUrl` и без строки решения, с подстановкой `{rules}`. Шаблон берётся по агенту
+  сессии. Раздел — резерв вне бюджета, как Rules.
+
+### Срок сбора для хуков
+
+Хуки `zam` 0.0.28 и новее передают в `POST /recall` поле `timeout_ms`: остаток своего срока
+минус 100 мс. Сервер ограничивает его `recall.max_timeout_ms`. Старый сервер отвечает на поле
+400, и клиент повторяет запрос без него.
+
+### «Всегда загружен» в `tools/list` MCP
+
+Инструменты из `[mcp] always_load` отдаются с `_meta: {"anthropic/alwaysLoad": true}`. По
+умолчанию это `memory_search`, `memory_read`, `memory_log`, `memory_update_entry`.
+
+- Claude Code с такой пометкой держит схему инструмента в контексте без ToolSearch, в том числе
+  после сжатия.
+- Пустой список — пометок нет. Неизвестное имя — ошибка конфигурации.
+- Прочие клиенты MCP `_meta` игнорируют.
+
+### Совместимость
+
+- Новый `zam` со старым сервером:
+  - нет `session_tasks` — клиент опирается на `claimed_tasks`;
+  - нет `updated_at` — прежние тексты;
+  - нет `task_stale_min` — 30;
+  - нет `agent_block` — сообщение человеку выводится только по сроку хуков.
+- Сервер 0.0.27 и старше не знает ключей `recall.task_stale_min` и `[mcp]`. При откате их надо
+  убрать из конфигурации, иначе сервер не запустится.
 
 ## Экспорт заметки (`note_export`)
 

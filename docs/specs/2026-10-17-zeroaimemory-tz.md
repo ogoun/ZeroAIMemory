@@ -1602,7 +1602,7 @@ Stop / PreCompact ────────────────▶ hook check
 | `UserPromptSubmit` | `zam hook prompt` | `/recall(prompt)`: 0–3 инсайта или правила с баллом ≥ `recall.prompt_min_score` (0,6; поиск только FTS — `recall.prompt_min_score_fts`, M6), без реранка; пусто — тишина; с M8.4 при `hooks.preprocess.on` — `deep: true`, справка локального препроцессинга (§10.10) | ≤ 2 с (M8.7; до M8.7 — 250 мс), иначе тишина; с препроцессингом — до `budget_ms` + 1,5 с (срок хука у агента — 130 с, §10.10) |
 | `PreToolUse` (matcher `Write\|Edit\|Bash`) | `zam hook pre-tool` | **Только локально, без сети**: `file_glob` по `tool_input.file_path` относительно корня решения, `command_regex` по `tool_input.command`; запись показывается не больше раза за сессию (`.zeroaimemory/cache/shown-<session>.json`, туда же — факт правок Write/Edit) | ≤ 5 мс на сопоставление, ≤ 50 мс весь процесс |
 | `PostToolUseFailure` (Claude Code, matcher `Bash`) / `PostToolUse` с непустым `tool_response.stderr` (Codex, `Bash`) | `zam hook post-tool` | Локальный `error_regex`, затем `/recall(post_tool)`: ошибка нормализуется (пути, числа, хэши, UUID, длинные hex; ≤ 512 символов) и ищется FTS по insight. С M7.1: код 1 простых `grep`, `rg`, `diff`, `cmp`, `test`, `[`, `git diff --quiet` без stderr — успех команды без сети; строка класса «не повторяй» — локально, после подсказок сервера («Подсказки к ошибкам команд M7.1» ниже) | ≤ 2 с (M8.7; до M8.7 — 250 мс) |
-| `PostToolUse` (Claude Code: `Read\|Write\|Edit\|MultiEdit\|NotebookEdit\|Bash\|mcp__zeroaimemory__memory_log`; Codex: `Bash\|apply_patch`), успех — M4.5 | `zam hook post-tool` | **Без сети**: журнал сессии, знание о файле при чтении, очередь изменённых файлов, строка о повторе ошибки (§10.7) | ≤ 50 мс весь процесс |
+| `PostToolUse` (Claude Code: `Read\|Write\|Edit\|MultiEdit\|NotebookEdit\|Bash\|mcp__zeroaimemory__memory_log\|mcp__zeroaimemory__memory_update_entry\|mcp__zeroaimemory__memory_write` — две последние с M8.7; Codex: `Bash\|apply_patch`), успех — M4.5 | `zam hook post-tool` | **Без сети**: журнал сессии, знание о файле при чтении, очередь изменённых файлов, строка о повторе ошибки (§10.7) | ≤ 50 мс весь процесс |
 | `SubagentStart` (Claude Code и Codex) — M4.5 | `zam hook subagent-start` | Пакет под задачу субагента `/recall(brief)` и сессия субагента (§10.7) | ≤ 3 с (M8.7; до M8.7 — 300 мс) |
 | `Stop`, `PreCompact` | `zam hook checkpoint` | Одно напоминание «запиши итоги в changelog/insights» — только если в сессии были Write/Edit (по `shown-<session>.json`) и `memory_writes == 0` (`GET /sessions/{id}`) **[решение контроллера, план M4]**; при `stop_hook_active == true` — ничего; на `Stop` — `{"decision": "block", "reason": …}` один раз за сессию (напоминание — только на `Stop`); с M8.5 на `PreCompact` у Claude Code — простой текст: инструкция для сводки сжатия (§10.11) | ≤ 2 с, `PreCompact` — ≤ 3 с (M8.7; до M8.7 — 100 мс) |
 | `PostCompact` (Claude Code), `SessionEnd` (Claude Code и Codex) — M6 | `zam hook checkpoint` | Без вывода: снимок сессии (§10.9); `SessionEnd` ещё ставит сессии `ended_at` (`PATCH /sessions/{id} {ended: true}`). Регистрируются `zam init` и `GET /agent-setup` (§14.1) | ≤ 2 с (M8.7; до M8.7 — 100 мс) |
@@ -1615,6 +1615,7 @@ Stop / PreCompact ────────────────▶ hook check
 
 **Доставка и дисциплина памяти (M8.7, спецификация `docs/specs/2026-12-01-m8.7-memory-discipline.md`; разбор — `docs/research/2026-12-01-memory-discipline-long-session.md`).** Хуки с сервером в локальной сети при бюджетах 250–300 мс срывались по сроку (`timeout: global`) и молча теряли дайджест, пакет восстановления и подсказки; задача сессии в многочасовой работе не обновлялась.
 
+- **Задачи сессии и застой (сервер)**: `GET /sessions/{id}` — `session_tasks` (до 5 задач `in_progress`/`blocked` решения сессии и Knowledge: живой захват этой сессией, её последняя ревизия или создана ею; с чужим живым захватом — нет; `{id, title, status, next_step?, updated_at, claimed}`), `claimed_tasks[].updated_at`, `task_stale_min` (`[recall] task_stale_min`, 30, 1..=1440); смена статуса на `in_progress`/`blocked` явной сессией захватывает задачу на 120 мин или продлевает свой захват до `max(прежний, сейчас + 120)` — изменение только захвата ревизии не создаёт, аудит `entry.claim` с `auto: true` (агент AIIndicators задачу не захватил — и напоминание `Stop` о ней не приходило); строка-действие о застое — первыми в `### Задачи` дайджеста и пакета восстановления (до 2): «ZeroAIMemory: ⚠ задача k:<id> «…» — шаг не обновлялся с <YYYY-MM-DD HH:MM> UTC, а сессия работала после — обнови status и next_step (memory_update_entry action=status; без MCP — zam task status).» — при `updated_at` раньше `last_seen_at` сессии (до касания запросом) больше чем на `task_stale_min`; в пакете восстановления строка задачи сессии — с « (шаг от <YYYY-MM-DD HH:MM> UTC)», раздел снимка не повторяет строку «не обновлялась»; ответ `/recall` — `agent_block: {current, outdated}`. Контракт — `docs/api-compat.md`, признак `session_tasks`.
 - **Бюджеты** — таблица выше, `Kind::budget_ms`: `session-start` 3000 мс (`startup`, `clear`) и 8000 (`compact`, `resume`), `subagent-start` 3000, `prompt` и `post-tool` ошибки 2000, `checkpoint` 2000 (`PreCompact` — 3000), `pre-tool` и `post-tool` успеха — 50 (без сети). Быстрый путь не замедляется: бюджет — предел ожидания медленного сервера, а не время работы.
 - **Срок агента ограничивает бюджет** (`hook::agent_timeout`, обобщён с `prompt` на все хуки, ключ — «событие:команда»): действующий бюджет — меньшее из таблицы и срока хука в файле настроек агента минус 300 мс; срок неизвестен — 1700 мс (старые шаблоны — 2 с). Сроки закрепляются за сессией в `cache/hookto-<сессия>.json` `{agent, timeout_ms, hooks{…}}` (`timeout_ms` — для прежнего клиента). Срок `session-start` у агента известен и меньше 10 с — первая строка дайджеста «ZeroAIMemory: сроки хуков ZeroAIMemory у агента старые — дайджест и подсказки могут не доходить; скажи пользователю: нужен `zam init` (действует с новой сессии агента).»
 - **`timeout_ms` в `POST /recall`** — остаток срока хука минус 100 мс (сервер ограничивает `recall.max_timeout_ms`): без него сервер собирал ответ хука за `recall.timeout_ms` (200 мс) при любом бюджете. Старый сервер отвечает 400 на поле — хук повторяет запрос без него; у запроса с препроцессингом поле не шлётся.
@@ -2678,6 +2679,8 @@ M5.7 (§7.13): **11 инструментов**, описания ≤ 300 сим�
 `[[пространство:путь]]` (флаг `link_space_path`, §12); ответ называет найденную заметку у обоих
 концов `[[…]]` (`<конец> (n:<id>)`); описание — 220 символов.
 
+**M8.7: «всегда загружен»** (спецификация M8.7 §6). `tools/list` отдаёт `_meta: {"anthropic/alwaysLoad": true}` у инструментов из `[mcp] always_load` (по умолчанию `memory_search`, `memory_read`, `memory_log`, `memory_update_entry`; пустой список — без пометки; неизвестное имя — ошибка конфигурации): Claude Code (≥ 2.1.121) держит их схемы в контексте без ToolSearch, в том числе после сжатия (без пометки схемы после сжатия пропадают, и запись в память стоит лишнего шага). Цена — около 4–5 тыс. токенов схем в контексте Claude Code (кэш промпта); прочие клиенты `_meta` игнорируют.
+
 ### 13.2. CLI `zam`
 Один статический бинарник, без ONNX, tokio и SQLite. Холодный старт ≤ 20 мс. Сервер раздаёт его по `GET /downloads/zam/{os}-{arch}` (§15.5).
 
@@ -2996,53 +2999,55 @@ text, data}], errors, warnings}`: `data_dir` (лок — `info` с pid; приз
   .claude/settings.json.», у Codex — ключи и доля, у Kimi — модель и файл); не подтверждено —
   «… не записан: повторите с --yes».
 
-### 14.2. Блок инструкции v10
+### 14.2. Блок инструкции v11
 
 Блок генерируется сервером (§15.5) и вставляется пользователем вручную или через `zam init`. Он намеренно короткий (≤ 500 токенов по счётчику модели с подставленными URL, GUID и именем решения, проверяется тестом для ru и en **[решение контроллера T11-c]**), потому что CLAUDE.md загружается в каждую сессию: шаблон по умолчанию ниже с адресом `http://192.168.100.200:7700` и именем решения из 33 символов — 455–466 токенов bge-m3 по-русски и 431–442 по-английски, с адресом из 78 символов (`https://…:17700/memory`) и кириллическим именем из 128 символов — до 478 и 454 (fix round 1; имя в блоке обрезается до 40 символов) (блок v1 был 584 токена — превышал предел). Токена в блоке нет **[решение контроллера, задача 11 M4]**: блок попадает в репозиторий, `zam` и хуки берут токен из `ZAM_TOKEN` или `~/.zeroaimemory/config.toml`, MCP по HTTP — из `ZAM_TOKEN`, stdio `zam mcp` (с M6 — `.mcp.json` Claude Code) — так же, как `zam` (§14.1). Подробности протокола агент получает из описаний MCP-инструментов и по запросу `GET /api/v1/agent-guide` (или `zam guide`). Версия v2 (M4) добавила к v1 правила владельца 2026-10-26: аксиомы — только по прямому указанию пользователя, правка записей — с ревизией. Версия v3 (M4.5, `AGENT_BLOCK_VERSION = 3`, спецификация §11) добавляет правила одной строкой каждое: задачи (`task`, захват перед работой, `status` с `next_step`), вопросы человеку (`question`, его ответ в чате → `answer`), словарь (`term`, канонические термины), знание о коде — с `refs.files`, несогласие с аксиомой — `hypothesis`/`theorem` с `contradicts`, без хуков — `memory_recall` (`recovery` после сжатия, `brief` субагенту), `memory_vault` — и хосты. Чтобы уложиться в 500 токенов, прежний текст сжат: нумерованный «Поиск» и «Перед задачей» слиты в одну строку, общая строка «`memory_log <kind>` пишет, `memory_update_entry` с `rev` правит» вместо видов в каждой строке; пояснения («`stale` — перечитай изменившееся», «эксперимент — с результатом», «ZeroAIMemory: — накопленные знания», «не в этом файле» у токена, полное правило `by: human` — «только если человек действительно ответил», `by: agent` для своего выбора) ушли в протокол `zam guide` **[решение исполнителя, задача 13 M4.5]**; правило владельца об аксиоме и `reason` сохранено. Худший случай теста `agent_setup_block_v3_under_500_tokens_ru_en` (адрес 78 символов, имя 128 → 40, Rules открыты) — **489 токенов bge-m3 ru, 482 en** (v2 — 492), при адресе по IP — 475/468. Шаблон по умолчанию ниже (русский; английский — `BLOCK_EN` того же файла); администратор правит шаблоны в WebUI (§15.5), номер версии растёт при каждом сохранении.
 
 ```markdown
-<!-- zeroaimemory:begin v10 -->
+<!-- zeroaimemory:begin v11 -->
 ## Память ZeroAIMemory
 ZeroAIMemoryUrl=http://memory.lan:7700
 Решение: «TradingPlatform» (`0192f1c4-7a1e-7c3b-9a55-2b1f6f0d9e11`).
 Без MCP — `zam`; неясно — протокол `zam guide`.
 
-- Опора — подсказки хуков; мало — `memory_search` → `memory_read`: решения, причины, сбои, незнакомый код.
-- В конце задачи — суть: ловушка, сбой → `insight` gotcha|failure с триггерами; выбор → decision; изменение → `changelog`; CHANGELOG.md и документы — в ключевых точках (`zam changes flush`).
+- Опора — подсказки хуков; мало — `memory_search` → `memory_read`.
+- Многошаговая работа → `task`; веха (этап сделан, прогон начат или завершён, ждёшь человека) → сразу `status` и `next_step`.
+- Замер → `insight` experiment; ловушка, сбой → gotcha|failure, триггер `command_regex` — до команды, `error_regex` — после.
+- Выбор → decision; изменение → `changelog`; CHANGELOG.md и документы — в ключевых точках (`zam changes flush`).
 - `memory_log <kind>` пишет, `memory_update_entry` с `rev` правит; устарело → supersede/retract.
-- Итог исследования → `insight`, пользователю — `zam report`.
-- Многошаговая задача → `task` (`status` с `next_step`); вопрос человеку → `question`, ответ → `answer`.
-- Идея → `idea`; идеи человека разбирай сам (action=review) после текущего шага; режим `propose` — предлагай, решает человек.
-- Код — `refs.files`, `zam code map`, `zam code sym`; новое понятие → `term`.
-- `axiom` — только по слову пользователя; несогласен — `hypothesis`/`theorem` с `contradicts` и скажи ему.
-- Секреты, хосты → `memory_vault`.
-- Без хуков `memory_recall`: новый тип файла, ошибка; сжатие — `recovery`; субагенту — `brief`.
+- Вопрос человеку → `question`, ответ → `answer`; идея → `idea`, идеи человека разбирай сам (action=review) после текущего шага.
+- Код — `refs.files`, `zam code map|sym`; новое понятие → `term`.
+- `axiom` — только по слову пользователя; несогласен — `contradicts` и скажи ему.
+- Секреты, хосты → `memory_vault`; задачи, итоги, ловушки — только здесь, не во встроенной памяти агента.
+- Нет строк `ZeroAIMemory:` — сам `memory_recall` (session_start, recovery, post_tool, brief).
 <!-- zeroaimemory:end -->
 ```
 
 Английский шаблон (`BLOCK_EN`), тот же пример подстановок:
 
 ```markdown
-<!-- zeroaimemory:begin v10 -->
+<!-- zeroaimemory:begin v11 -->
 ## ZeroAIMemory memory
 ZeroAIMemoryUrl=http://memory.lan:7700
 Solution: «TradingPlatform» (`0192f1c4-7a1e-7c3b-9a55-2b1f6f0d9e11`).
 No MCP — `zam`; unclear — protocol `zam guide`.
 
-- Hook hints first; if they lack decisions, reasons, failures, unfamiliar code — `memory_search` → `memory_read`.
-- At task end, the essence: gotcha, failure → `insight` gotcha|failure with triggers; choice → decision; change → `changelog`; CHANGELOG.md and docs — at key points (`zam changes flush`).
+- Hook hints first; if not enough — `memory_search` → `memory_read`.
+- Multi-step work → `task`; milestone (stage done, run started or finished, waiting for the human) → `status` and `next_step` at once.
+- Measurement → `insight` experiment; gotcha, failure → gotcha|failure, trigger `command_regex` — before the command, `error_regex` — after.
+- Choice → decision; change → `changelog`; CHANGELOG.md and docs — at key points (`zam changes flush`).
 - `memory_log <kind>` writes, `memory_update_entry` with `rev` edits; outdated → supersede/retract.
-- Research outcome — `zam report` for the user, `insight` for yourself.
-- Multi-step task → `task` (`status` with `next_step`); question for the human → `question`, answer → `answer`.
-- Idea → `idea`; review human ideas yourself (action=review) after the current step; in `propose` mode — propose, the human decides.
-- Code — `refs.files`, `zam code map`, `zam code sym`; new concept → `term`.
-- `axiom` — only on the user's word; if you disagree — `hypothesis`/`theorem` with `contradicts` and tell the user.
-- Secrets, hosts → `memory_vault`.
-- Without hooks `memory_recall`: new file type, error; after compaction — `recovery`; for a subagent — `brief`.
+- Question for the human → `question`, answer → `answer`; idea → `idea`, review human ideas yourself (action=review) after the current step.
+- Code — `refs.files`, `zam code map|sym`; new concept → `term`.
+- `axiom` — only on the user's word; if you disagree — `contradicts` and tell the user.
+- Secrets, hosts → `memory_vault`; tasks, outcomes, gotchas — only here, not in the agent's built-in memory.
+- No `ZeroAIMemory:` lines — call `memory_recall` (session_start, recovery, post_tool, brief).
 <!-- zeroaimemory:end -->
 ```
 
-Выше — текст v10 (`crates/zam-server/src/agent_setup/templates.rs`, `BLOCK_RU`/`BLOCK_EN`; в примере Rules закрыты — `{rules}` пуст, при разрешённой записи строка Vault кончается «Общие правила — в Rules.» / «Shared rules go to Rules.»). Тексты прежних версий — в истории документа (v6 — ТЗ v1.23, v9 — ТЗ v1.39); «ru выше» и «текст выше» в абзацах v4–v6 ниже — строки своей версии; что из них убрал v7 — абзац «Блок v7».
+Выше — текст v11 (`crates/zam-server/src/agent_setup/templates.rs`, `BLOCK_RU`/`BLOCK_EN`; в примере Rules закрыты — `{rules}` пуст, при разрешённой записи строка Vault кончается «Общие правила — в Rules.» / «Shared rules go to Rules.»). Тексты прежних версий — в истории документа (v6 — ТЗ v1.23, v9 — ТЗ v1.39, v10 — ТЗ v1.41); «ru выше» и «текст выше» в абзацах v4–v6 ниже — строки своей версии; что из них убрал v7 — абзац «Блок v7».
+
+**Блок v11 (M8.7, `AGENT_BLOCK_VERSION = 11`; спецификация `docs/specs/2026-12-01-m8.7-memory-discipline.md` §5; разбор — `docs/research/2026-12-01-memory-discipline-long-session.md`)** — строки «событие → действие» вместо «В конце задачи — суть»: в многочасовой задаче конца нет, и агент не обновлял задачу на вехах (сессия AIIndicators 30.11–01.12: шаг задачи не менялся 10,5 ч при двух вехах). Новые строки: «Многошаговая работа → `task`; веха (этап сделан, прогон начат или завершён, ждёшь человека) → сразу `status` и `next_step`»; «Замер → `insight` experiment; ловушка, сбой → gotcha|failure, триггер `command_regex` — до команды, `error_regex` — после»; «задачи, итоги, ловушки — только здесь, не во встроенной памяти агента» (встроенную память `zam init` выключает, §14.1); строка без хуков — однозначно: «Нет строк `ZeroAIMemory:` — сам `memory_recall` (session_start, recovery, post_tool, brief)». Ради них в протокол `zam guide` (раздел «Вехи и задача») ушли перечень поводов поиска, «Итог исследования → `zam report`», режим `propose`, `hypothesis`/`theorem` и `file_glob`; строки вопроса и идеи, секретов и одной памяти слиты **[решение исполнителя M8.7]** (текст-ориентир спецификации давал 604 токена ru и 598 en). Худший случай теста — 497 токенов bge-m3 ru, 495 en. Устаревший блок у клиента — в дайджесте и пакете восстановления раздел `### Действующий протокол (v11)` (текст шаблона без заголовка, адреса и решения; резерв вне бюджета, как Rules), строка уведомления — «скажи пользователю — нужен `zam init`» вместо «обнови через `zam init`» (правка файлов владельца без его просьбы запрещена), у Claude Code ещё `systemMessage` человеку (§10.3).
 
 **Блок v10 (M8.5, `AGENT_BLOCK_VERSION = 10`; буфер изменений, спецификация `docs/specs/2026-11-30-m8.5-fresh-context.md` §3 пп. 5–6)** — строка записи кончается «изменение → `changelog`; CHANGELOG.md и документы — в ключевых точках (`zam changes flush`)» (en — «change → `changelog`; CHANGELOG.md and docs — at key points (`zam changes flush`)»): правило владельца «веди всю историю изменений, актуализируй документацию» заставляло агента читать и править CHANGELOG.md и документы на каждой задаче (замер M8.4: лишние ходы, а прочитанное остаётся в контексте до конца сессии), а протокол `zam guide` в облегчённом режиме агент не читает — поэтому строка в блоке: изменение — запись `changelog` в память, сброс в файлы — в ключевых точках (§10.11, §13.2). Ради неё сжаты другие строки: поиск («Опора — подсказки хуков; мало — …»), запись («В конце задачи — суть», «изменение» вместо «заметное изменение»), отчёт («Итог исследования → `insight`, пользователю — `zam report`»), «ответ → `answer`», «идеи человека», `axiom` «по слову пользователя», «сжатие — `recovery`» (ru). Строки о передаче дел и чистом контексте в блоке нет — передача дел идёт хуками (у агента без хуков — прежняя строка «Без хуков `memory_recall`»), текст — в протоколе («Подключение», «После сжатия и для субагентов») **[решение исполнителя M8.5]**. Худший случай теста `agent_setup_block_v10_under_500_tokens_ru_en` — как у v8: 500 токенов bge-m3 ru, 497 en (на одной подстановке: ru 443 против 441 у v9, en 440 против 440). Напоминание v9 → v10 — одно (`block_version_reminder_v9_to_v10`).
 
