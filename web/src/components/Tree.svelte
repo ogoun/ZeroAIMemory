@@ -9,7 +9,7 @@
 </script>
 
 <script lang="ts">
-  import { tick, untrack } from 'svelte';
+  import { tick, untrack, type Component } from 'svelte';
   import ContextMenu, { type MenuItem } from './ContextMenu.svelte';
   import Prompt, { type Ask } from './Prompt.svelte';
   import {
@@ -42,6 +42,7 @@
   import LazyFail from './LazyFail.svelte';
   import { viewport } from '../lib/viewport.svelte';
   import { canWrite, spaceRights } from '../lib/spaceAccess.svelte';
+  import { hasFeature } from '../lib/features.svelte';
 
   interface Props {
     /** Пользователи; свой — первым. */
@@ -255,51 +256,105 @@
 
   type Target = { uid: string; space: Space; node: NodeInfo | null };
 
+  // признаки сервера (M8.6): пункты «Импорт…» и «Экспорт…» — только у сервера, который их умеет;
+  // `/health` — при показе дерева, к первому меню ответ уже есть
+  void hasFeature('doc_import');
+
   function itemsFor(t: Target): MenuItem[] {
     const base = t.node ? (t.node.kind === 'folder' ? t.node.path : parentPath(t.node.path)) : '';
-    // участник `ro` (M7.7 §13.6): без записи — у пространства только «Экспорт», у узла меню нет
+    const node = t.node;
+    // экспорт заметки (M8.6) — чтение: есть и у участника `ro`
+    const exp: MenuItem[] =
+      node?.kind === 'note' && hasFeature('note_export')
+        ? [{ label: 'Экспорт…', action: () => void openDialog(t, () => import('./NoteExportDialog.svelte'), { node: node.id, path: node.path }) }]
+        : [];
+    // участник `ro` (M7.7 §13.6): без записи — у пространства только «Экспорт (.zip)», у заметки —
+    // «Экспорт…», у папки меню нет
     if (!canWrite(t.uid, spaceRef(t.space))) {
-      return t.node ? [] : [{ label: 'Экспорт (.zip)', action: () => void exportSpace(t) }];
+      return node ? exp : [{ label: 'Экспорт (.zip)', action: () => void exportSpace(t) }];
     }
     const items: MenuItem[] = [
       { label: 'Новая заметка', action: () => askCreate(t, base, 'note') },
       { label: 'Новая папка', action: () => askCreate(t, base, 'folder') },
     ];
-    const node = t.node;
+    // импорт документов (M8.6 §1): у папки — в неё, у заметки — в её папку, у корня — в корень;
+    // право — как у «Новая заметка»
+    const imp: MenuItem[] = hasFeature('doc_import') ? [{ label: 'Импорт…', action: () => openDocImport(t, base) }] : [];
     if (node) {
       items.push(
         { label: 'Переименовать/переместить', action: () => askMove(t, node) },
+        ...imp,
+        ...exp,
         { label: 'Удалить', danger: true, action: () => askDelete(t, node) },
       );
     } else {
-      items.push({ label: 'Экспорт (.zip)', action: () => void exportSpace(t) });
-      // импорт (§5.7 п. 1): свои пространства, у администратора — любого пользователя; в решение
-      // у участника — нет (сервер ответил бы 403: импорт пишет от имени владельца базы)
-      if (t.space.role !== 'member') items.push({ label: 'Импорт (.zip)…', action: () => void openImport(t) });
+      items.push(...imp, { label: 'Экспорт (.zip)', action: () => void exportSpace(t) });
+      // импорт архива (§5.7 п. 1): свои пространства, у администратора — любого пользователя; в
+      // решение у участника — нет (сервер ответил бы 403: импорт пишет от имени владельца базы)
+      if (t.space.role !== 'member') items.push({ label: 'Импорт архива (.zip)…', action: () => openImport(t) });
     }
     return items;
   }
 
-  // ---- импорт архива (M7.2, §5.7): диалог — ленивый чанк `ImportDialog` ----
+  // ---- окна пунктов меню — ленивые чанки: импорт архива `ImportDialog` (M7.2, §5.7), импорт
+  // документов `DocImportDialog` и экспорт заметки `NoteExportDialog` (M8.6) ----
 
-  type ImportDialogType = typeof import('./ImportDialog.svelte').default;
-  let importDialog = $state.raw<ImportDialogType | null>(null);
-  let importing = $state.raw<Target | null>(null);
-  /** Чанк диалога не загрузился: текст под строкой пространства (`LazyFail`, §5.1 п. 9). */
+  /** Открытое окно: компонент и его свойства. */
+  let dialog = $state.raw<{ c: Component<any>; props: Record<string, unknown> } | null>(null);
+  /** Чанк окна не загрузился: текст под строкой пространства (`LazyFail`, §5.1 п. 9). */
   let importFail = $state<{ key: string; error: unknown } | null>(null);
   /** Итог закрытого окна (отправка прервана) — строкой под пространством до следующего импорта. */
   let importNote = $state<{ key: string; text: string } | null>(null);
   const kImport = (u: string, ref: string) => `i|${u}|${ref}`;
 
-  async function openImport(t: Target) {
+  /** Окно `load` для пространства цели; общие свойства — пользователь, пространство, закрытие. */
+  async function openDialog(t: Target, load: () => Promise<{ default: Component<any> }>, props: Record<string, unknown>) {
+    const ref = spaceRef(t.space);
     importFail = null;
     importNote = null;
     try {
-      importDialog ??= (await import('./ImportDialog.svelte')).default;
-      importing = t;
+      const c = (await load()).default;
+      dialog = {
+        c,
+        props: {
+          user: t.uid,
+          space: ref,
+          spaceName: t.space.name,
+          userName: t.uid === ownId ? '' : (users.find((u) => u.id === t.uid)?.name ?? t.uid),
+          onclose: () => (dialog = null),
+          onexpired,
+          ...props,
+        },
+      };
     } catch (e) {
-      importFail = { key: kImport(t.uid, spaceRef(t.space)), error: e };
+      importFail = { key: kImport(t.uid, ref), error: e };
     }
+  }
+
+  function openImport(t: Target) {
+    const ref = spaceRef(t.space);
+    // итог без `dry_run`: заметки и вложенные уровни пространства перечитываются; числа разделов
+    // помечает устаревшими `importJob` (api.ts)
+    void openDialog(t, () => import('./ImportDialog.svelte'), {
+      onclose: (note?: string) => {
+        if (note) importNote = { key: kImport(t.uid, ref), text: note };
+        dialog = null;
+      },
+      ondone: () => void refreshSpace(t.uid, ref),
+    });
+  }
+
+  /** Импорт документов в папку `folder`: заметки созданы — папка раскрыта, уровни перечитаны. */
+  function openDocImport(t: Target, folder: string) {
+    const ref = spaceRef(t.space);
+    void openDialog(t, () => import('./DocImportDialog.svelte'), {
+      folder,
+      ondone: () => {
+        open[kSpace(t.uid, ref)] = true;
+        for (let p = folder; p; p = parentPath(p)) open[kNode(t.uid, ref, p)] = true;
+        void refreshSpace(t.uid, ref);
+      },
+    });
   }
 
   const kExport = (u: string, ref: string) => `x|${u}|${ref}`;
@@ -553,7 +608,7 @@
               {@render icon('folder')}<span class="name">{n.name}</span>
             </button>
           {/if}
-          {#if canWrite(uid, ref)}
+          {#if canWrite(uid, ref) || (n.kind === 'note' && hasFeature('note_export'))}
             <button type="button" class="more" aria-label="Действия: {n.name}" onclick={(e) => menuBelow(e, target)}>⋯</button>
           {/if}
         </div>
@@ -633,7 +688,7 @@
     {/if}
     {#if importFail?.key === kImport(uid, ref)}
       <div class="tree-note" style:--depth={depth}>
-        <LazyFail error={importFail.error} label="Окно импорта не загрузилось">
+        <LazyFail error={importFail.error} label="Окно не загрузилось">
           <button type="button" onclick={() => (importFail = null)}>Закрыть</button>
         </LazyFail>
       </div>
@@ -787,25 +842,9 @@
   <ContextMenu x={menu.x} y={menu.y} items={menu.items} onclose={() => (menu = null)} />
 {/if}
 <Prompt bind:ask />
-{#if importing && importDialog}
-  {@const ImportDialog = importDialog}
-  {@const t = importing}
-  {@const ref = spaceRef(t.space)}
-  <!-- итог без `dry_run`: заметки и вложенные уровни пространства перечитываются; числа разделов
-       помечает устаревшими `importJob` (api.ts) -->
-  <ImportDialog
-    user={t.uid}
-    space={ref}
-    spaceName={t.space.name}
-    userName={t.uid === ownId ? '' : (users.find((u) => u.id === t.uid)?.name ?? t.uid)}
-    onclose={(note) => {
-      // до `importing = null`: `t` и `ref` — производные от него
-      if (note) importNote = { key: kImport(t.uid, ref), text: note };
-      importing = null;
-    }}
-    ondone={() => void refreshSpace(t.uid, ref)}
-    {onexpired}
-  />
+{#if dialog}
+  {@const Dialog = dialog.c}
+  <Dialog {...dialog.props} />
 {/if}
 
 <style>

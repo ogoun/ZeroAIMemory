@@ -91,8 +91,10 @@ function notifyEntriesChanged(user: string | undefined): void {
 }
 
 /** Запрос к API: CSRF для изменяющих методов, выбор пользователя, разбор problem+json; успешный
- * запрос, меняющий числа разделов (`changesCounts`, `counts.ts`), помечает их устаревшими. */
-async function request(method: string, path: string, r: Req = {}): Promise<Response> {
+ * запрос, меняющий числа разделов (`changesCounts`, `counts.ts`), помечает их устаревшими. Экспорт —
+ * для ленивых модулей, которым нужен сам ответ (файл экспорта заметки и его `Content-Disposition`,
+ * M8.6). */
+export async function request(method: string, path: string, r: Req = {}): Promise<Response> {
   const headers: Record<string, string> = { ...r.headers };
   let body: BodyInit | undefined;
   if (r.body instanceof FormData) {
@@ -589,6 +591,13 @@ export function importArchive(
     x.send(file);
   });
 }
+
+/** Заголовки CSRF и выбора пользователя — как у `request` — для `XMLHttpRequest` ленивых окон с
+ * ходом отправки (анализ документов импорта, M8.6). */
+export const xhrHeaders = (user: string): Record<string, string> => ({
+  ...(csrf && { 'X-CSRF-Token': csrf }),
+  ...(user && { [USER_HEADER]: user }),
+});
 
 /** Отправку прервали (`importArchive` с `signal`). */
 export const isImportAborted = (e: unknown): boolean => e instanceof DOMException && e.name === 'AbortError';

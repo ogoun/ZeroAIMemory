@@ -1059,7 +1059,7 @@ export const FORM_CASES: FormCase[] = [
     id: 'import',
     name: 'Импорт архива',
     page: (c) => `#/u/${c.user}`,
-    open: (p) => treeMenu(p, 'Knowledge', 'Импорт (.zip)…'),
+    open: (p) => treeMenu(p, 'Knowledge', 'Импорт архива (.zip)…'),
     first: 'Архив (.zip)',
     // выбранный архив — несохранённое окна (ревью r1 задачи 10b, ⚠️ 2); отказ приёма — в окне
     fill: (p) => dialogOf(p, 'Импорт архива').getByLabel('Архив (.zip)').setInputFiles(emptyZip()),
