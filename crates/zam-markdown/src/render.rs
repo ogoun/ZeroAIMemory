@@ -129,7 +129,7 @@ fn render(src: &str, resolver: &dyn Resolver, report: bool) -> Rendered {
 
 /// Сворачивание callout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Fold {
+pub(crate) enum Fold {
     None,
     Open,
     Closed,
@@ -184,7 +184,7 @@ struct State {
     report: bool,
 }
 
-fn key(node: &AstNode<'_>) -> usize {
+pub(crate) fn key(node: &AstNode<'_>) -> usize {
     std::ptr::from_ref(node) as usize
 }
 
@@ -381,7 +381,7 @@ pub(crate) fn is_callout<'a>(bq: &'a AstNode<'a>) -> bool {
 
 /// Превращает цитату `> [!тип]± заголовок` в callout: удаляет маркер, отделяет
 /// первую строку абзаца как заголовок. Возвращает `(тип, fold, абзац-заголовок)`.
-fn make_callout<'a>(
+pub(crate) fn make_callout<'a>(
     arena: &'a Arena<'a>,
     bq: &'a AstNode<'a>,
 ) -> Option<(String, Fold, &'a AstNode<'a>)> {
