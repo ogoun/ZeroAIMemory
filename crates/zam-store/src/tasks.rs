@@ -13,7 +13,12 @@
 //!   `claimed_by`; ревизию записи не создаёт (меняется только `entries.data`), аудит ведёт
 //!   вызывающий (сервер: `entry.claim`, `entry.release` в `system.db`);
 //! - [`claimed_tasks`] — задачи, захваченные сессией (для `GET /sessions/{id}` и хука
-//!   `checkpoint`);
+//!   `checkpoint`); [`session_tasks`] — задачи сессии в работе (M8.7 §3.1: захвачены ею, её
+//!   последняя ревизия или созданы ею) для `GET /sessions/{id}`, строки-действия о застое
+//!   дайджеста и пакета восстановления;
+//! - захват без отдельного шага ([`AutoClaim`], [`TaskData::autoclaim`], M8.7 §3.2): смена
+//!   статуса на `in_progress`/`blocked` явной сессией захватывает свободную задачу или продлевает
+//!   свой захват — в той же транзакции, что правка;
 //! - [`open_tasks`] — число открытых задач и заголовки незахваченных для строки дайджеста
 //!   «Открыто задач: N — …» (M6.6 §4.2);
 //! - [`task_tree`] — дерево подзадач `part_of` пространства (M7 §5.4 п. 1, задача 5 M7.2):
@@ -245,6 +250,38 @@ impl TaskData {
         Value::Object(o)
     }
 
+    /// Захват без отдельного шага (M8.7 §3.2): переход в `to` = `in_progress` или `blocked`
+    /// захватывает задачу сессией `ac.session` на `ac.ttl_min` минут, если у неё нет **чужого**
+    /// живого захвата; свой захват (живой или истёкший) продлевается и не укорачивается — срок
+    /// `max(прежний, now + ttl)` **[решение исполнителя M8.7]**: захват на 600 мин статус с
+    /// умолчанием 120 мин не сокращает; агент прежнего своего захвата сохраняется. Прочие статусы
+    /// и чужой живой захват — без изменений (правка статуса проходит, как прежде). `true` —
+    /// захват поставлен или продлён.
+    pub fn autoclaim(&mut self, to: EntryStatus, ac: &AutoClaim, now: Timestamp) -> bool {
+        if !matches!(to, EntryStatus::InProgress | EntryStatus::Blocked) {
+            return false;
+        }
+        let until = now + SignedDuration::from_mins(i64::from(ac.ttl_min));
+        let claim = match self.claimed_by.take() {
+            Some(c) if c.live(now) && c.session != ac.session => {
+                self.claimed_by = Some(c);
+                return false;
+            }
+            Some(c) if c.session == ac.session => Claim {
+                session: c.session,
+                agent: c.agent,
+                until: c.until.max(until),
+            },
+            _ => Claim {
+                session: ac.session.clone(),
+                agent: None,
+                until,
+            },
+        };
+        self.claimed_by = Some(claim);
+        true
+    }
+
     /// Длительность `done_at − started_at`, целых минут (не меньше 0); нет любой метки — `None`.
     pub fn duration_min(&self) -> Option<i64> {
         let d = self.done_at?.duration_since(self.started_at?);
@@ -439,6 +476,14 @@ pub async fn release_task(
     .await?
 }
 
+/// Захват при смене статуса (M8.7 §3.2, [`TaskData::autoclaim`]): сессия правки — только явная
+/// (её решает вызывающий: заголовок или аргумент, а не неявная сессия MCP) и срок, минут.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutoClaim {
+    pub session: String,
+    pub ttl_min: u32,
+}
+
 /// Задача, захваченная сессией.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ClaimedTask {
@@ -448,6 +493,90 @@ pub struct ClaimedTask {
     /// `data.next_step` задачи (M8.5 §3 п. 3: инструкция сводки `PreCompact`); нет — поля нет.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_step: Option<String>,
+    /// Момент последней ревизии задачи (M8.7 §3.1: свежесть шага для инструкции сжатия; захват
+    /// ревизии не создаёт и его не меняет).
+    #[serde(serialize_with = "ser_ts")]
+    pub updated_at: Timestamp,
+}
+
+/// Задача сессии в работе (M8.7 §3.1, [`session_tasks`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SessionTask {
+    pub id: Id,
+    pub title: String,
+    /// `in_progress` или `blocked`.
+    pub status: EntryStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_step: Option<String>,
+    /// Момент последней ревизии — «шаг от …» (захват ревизии не создаёт).
+    #[serde(serialize_with = "ser_ts")]
+    pub updated_at: Timestamp,
+    /// Живой захват этой сессией.
+    pub claimed: bool,
+}
+
+/// Предел [`session_tasks`] по умолчанию (M8.7 §3.1): до 5 задач.
+pub const SESSION_TASKS_MAX: usize = 5;
+
+/// Задачи сессии `session` в работе (M8.7 §3.1): живые задачи `in_progress`/`blocked`
+/// пространств `spaces`, недавно менявшиеся первыми (`updated_at`, затем id), до `limit`, которые
+/// подходят хотя бы под одно условие: живой захват этой сессией; последняя ревизия сделана этой
+/// сессией (сессия ревизии — как у `snapshot_tasks`); созданы этой сессией (ревизия 1). Задача с
+/// **чужим** живым захватом не берётся **[решение исполнителя M8.7]**: её ведёт другая сессия, и
+/// строка-действие о застое или напоминание `Stop` звали бы обновлять чужую работу. Пространства —
+/// область пользователя запроса, как у [`claimed_tasks`]; пустой список — пусто без запроса.
+pub async fn session_tasks(
+    db: &Db,
+    spaces: &[Id],
+    session: &str,
+    now: Timestamp,
+    limit: usize,
+) -> Result<Vec<SessionTask>, StoreError> {
+    if spaces.is_empty() || limit == 0 {
+        return Ok(Vec::new());
+    }
+    let n = spaces.len();
+    let mut args: Vec<String> = spaces.iter().map(ToString::to_string).collect();
+    args.push(session.to_string());
+    args.push(fmt_ts(now));
+    let sql = format!(
+        "SELECT e.id, e.title, e.status, json_extract(e.data, '$.next_step'), e.updated_at,
+                coalesce(json_extract(e.data, '$.claimed_by.session') = ?{s}
+                         AND json_extract(e.data, '$.claimed_by.until') > ?{now}, 0)
+         FROM entries e INDEXED BY entries_feed
+         WHERE e.space_id IN ({list}) AND e.kind = 'task' AND e.deleted_at IS NULL
+           AND e.status IN ('in_progress', 'blocked')
+           AND NOT coalesce(json_extract(e.data, '$.claimed_by.session') <> ?{s}
+                            AND json_extract(e.data, '$.claimed_by.until') > ?{now}, 0)
+           AND (coalesce(json_extract(e.data, '$.claimed_by.session') = ?{s}
+                         AND json_extract(e.data, '$.claimed_by.until') > ?{now}, 0)
+                OR (SELECT r.session_id FROM entry_revisions r WHERE r.entry_id = e.id
+                    ORDER BY r.rev DESC LIMIT 1) = ?{s}
+                OR EXISTS (SELECT 1 FROM entry_revisions r
+                           WHERE r.entry_id = e.id AND r.rev = 1 AND r.session_id = ?{s}))
+         ORDER BY e.updated_at DESC, e.id DESC
+         LIMIT {limit}",
+        list = crate::questions::in_list(n),
+        s = n + 1,
+        now = n + 2,
+    );
+    db.read(move |c| {
+        let mut st = c.prepare(&sql)?;
+        let rows = st.query_map(params_from_iter(args), |r| {
+            Ok(SessionTask {
+                id: r.get(0)?,
+                title: r.get(1)?,
+                status: r.get(2)?,
+                next_step: r
+                    .get::<_, Option<String>>(3)?
+                    .filter(|s| !s.trim().is_empty()),
+                updated_at: crate::time::ts_at(r, 4)?,
+                claimed: r.get::<_, Option<bool>>(5)?.unwrap_or(false),
+            })
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    })
+    .await
 }
 
 /// Живые задачи (`open`, `in_progress`, `blocked`) пространств `spaces` с действующим захватом
@@ -478,6 +607,7 @@ pub async fn claimed_tasks(
                 next_step: r
                     .get::<_, Option<String>>(3)?
                     .filter(|s| !s.trim().is_empty()),
+                updated_at: crate::time::ts_at(r, 4)?,
             })
         })?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
@@ -576,7 +706,7 @@ pub async fn open_tasks(
 /// SQL [`claimed_tasks`] для `n` пространств: `?1..?n` — пространства, затем сессия и момент.
 fn claimed_sql(n: usize) -> String {
     format!(
-        "SELECT id, title, status, json_extract(data, '$.next_step')
+        "SELECT id, title, status, json_extract(data, '$.next_step'), updated_at
          FROM entries INDEXED BY entries_feed
          WHERE space_id IN ({}) AND kind = 'task' AND deleted_at IS NULL
            AND status IN ('open', 'in_progress', 'blocked')
@@ -1117,6 +1247,72 @@ mod tests {
         };
         t.on_transition(Some(Blocked), InProgress, t0);
         assert_eq!(t.blocked_by, None);
+    }
+
+    /// M8.7 §3.2: захват без отдельного шага — свободную задачу и истёкший чужой захват
+    /// захватывает, свой продлевает и не укорачивает (агент сохраняется), чужой живой не трогает;
+    /// статусы кроме `in_progress` и `blocked` — без захвата.
+    #[test]
+    fn autoclaim_rules() {
+        let now: Timestamp = "2026-12-01T10:00:00Z".parse().unwrap();
+        let mins = |m: i64| now + SignedDuration::from_mins(m);
+        let ac = AutoClaim {
+            session: "s".into(),
+            ttl_min: 120,
+        };
+        let claim = |session: &str, until: Timestamp| Claim {
+            session: session.into(),
+            agent: Some("claude".into()),
+            until,
+        };
+        // свободная
+        let mut t = TaskData::default();
+        assert!(t.autoclaim(InProgress, &ac, now));
+        assert_eq!(
+            t.claimed_by,
+            Some(Claim {
+                session: "s".into(),
+                agent: None,
+                until: mins(120)
+            })
+        );
+        // свой короткий — продлевается, длинный — не укорачивается; агент тот же
+        for (was, want) in [(mins(5), mins(120)), (mins(600), mins(600))] {
+            let mut t = TaskData {
+                claimed_by: Some(claim("s", was)),
+                ..TaskData::default()
+            };
+            assert!(t.autoclaim(Blocked, &ac, now));
+            assert_eq!(t.claimed_by, Some(claim("s", want)));
+        }
+        // свой истёкший — снова свой
+        let mut t = TaskData {
+            claimed_by: Some(claim("s", mins(-5))),
+            ..TaskData::default()
+        };
+        assert!(t.autoclaim(InProgress, &ac, now));
+        assert_eq!(t.claimed_by, Some(claim("s", mins(120))));
+        // чужой истёкший — захват этой сессией
+        let mut t = TaskData {
+            claimed_by: Some(claim("other", mins(-1))),
+            ..TaskData::default()
+        };
+        assert!(t.autoclaim(InProgress, &ac, now));
+        assert_eq!(t.claimed_by.as_ref().map(|c| c.session.as_str()), Some("s"));
+        // чужой живой — без изменений
+        let foreign = claim("other", mins(30));
+        let mut t = TaskData {
+            claimed_by: Some(foreign.clone()),
+            ..TaskData::default()
+        };
+        assert!(!t.autoclaim(InProgress, &ac, now));
+        assert_eq!(t.claimed_by, Some(foreign));
+        // прочие статусы
+        for s in [Open, Done, Dropped] {
+            let mut t = TaskData::default();
+            assert!(!t.autoclaim(s, &ac, now), "{s:?}");
+            assert_eq!(t.claimed_by, None);
+        }
     }
 
     /// M6.6, замечание 35: закрытие (`done`/`dropped`) снимает «следующий шаг» и блокер из

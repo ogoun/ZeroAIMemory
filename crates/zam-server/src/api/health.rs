@@ -95,6 +95,9 @@ pub const FEATURES: &[&str] = &[
     "fresh_context",
     "doc_import",
     "note_export",
+    // M8.7 §3.1: `GET /sessions/{id}` — `session_tasks`, `task_stale_min`, `updated_at` у
+    // `claimed_tasks`
+    "session_tasks",
 ];
 
 /// Версии компонентов, которые узнаются один раз при старте (`AppState::components`).

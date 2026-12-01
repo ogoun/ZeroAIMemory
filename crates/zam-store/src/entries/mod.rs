@@ -395,6 +395,10 @@ pub struct EntryPatch {
     /// правка заголовка или тела (в том числе `append_body`) идеи `returned` переводит её в
     /// `new`.
     pub human_edit: bool,
+    /// Захват задачи явной сессией правки при смене статуса на `in_progress`/`blocked` (M8.7
+    /// §3.2, [`crate::TaskData::autoclaim`]): в той же транзакции, без ревизии, если меняется
+    /// только захват. У прочих видов и статусов не действует.
+    pub autoclaim: Option<crate::tasks::AutoClaim>,
 }
 
 /// Фильтр ленты записей пространства. Сборка — `EntryFilter { space_id, limit, …,

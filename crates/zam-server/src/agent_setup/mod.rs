@@ -228,6 +228,58 @@ pub fn render_block(template: &str, version: u32, c: &BlockCtx<'_>) -> String {
     format!("{BEGIN} v{version} -->\n{}\n{END}\n", body.join("\n"))
 }
 
+/// Агент сессии по её полю `agent` (хук `session-start` пишет `claude-code`, `codex`,
+/// `kimi-code`): шаблон действующего протокола дайджеста ([`protocol_text`], M8.7 §5.2).
+/// Неизвестный или пустой — Claude Code (шаблон по умолчанию у всех один).
+pub fn agent_of_session(agent: Option<&str>) -> AgentKind {
+    let a = agent.unwrap_or_default().to_ascii_lowercase();
+    if a.contains("codex") {
+        AgentKind::Codex
+    } else if a.contains("kimi") {
+        AgentKind::Kimi
+    } else {
+        AgentKind::Claude
+    }
+}
+
+/// Текст действующего блока без заголовка, адреса и решения (M8.7 §5.2, раздел дайджеста
+/// `### Действующий протокол (vN)`): строки шаблона `template` — без заголовков Markdown (`#…`) и
+/// без строк с подстановками `{url}` и `{solution}` (у своего шаблона администратора — так же);
+/// `{rules}` — как в [`render_block`]; пробелы в конце строк и пустые строки сняты: пустая строка
+/// в дайджесте разделяет разделы.
+pub fn protocol_body(template: &str, rules_write: bool, lang: Lang) -> String {
+    let rules = match (rules_write, lang) {
+        (true, Lang::Ru) => templates::RULES_WRITE_RU,
+        (false, Lang::Ru) => templates::RULES_READONLY_RU,
+        (true, Lang::En) => templates::RULES_WRITE_EN,
+        (false, Lang::En) => templates::RULES_READONLY_EN,
+    };
+    template
+        .lines()
+        .filter(|l| {
+            !(l.trim_start().starts_with('#') || l.contains("{url}") || l.contains("{solution}"))
+        })
+        .map(|l| l.replace("{rules}", rules).trim_end().to_string())
+        .filter(|l| !l.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Действующий протокол для дайджеста (M8.7 §5.2): шаблон агента `agent` языка `lang` (свой —
+/// администратора, иначе по умолчанию) и право агента писать в Rules — как у `GET /agent-setup`.
+pub async fn protocol_text(
+    system: &SystemStore,
+    agent: AgentKind,
+    lang: Lang,
+) -> Result<String, ApiError> {
+    let (t, _) = template(system, agent, lang).await?;
+    let rules_write = system
+        .get_setting::<bool>(crate::api::scope::RULES_AGENT_WRITE)
+        .await?
+        .unwrap_or(false);
+    Ok(protocol_body(&t, rules_write, lang))
+}
+
 /// Обработчик хука в exec form Claude Code: `command: "zam"` + `args` (без shell).
 fn claude_hook(kind: &str, timeout: u32) -> Value {
     json!({"type": "command", "command": "zam", "args": ["hook", kind], "timeout": timeout})
@@ -250,9 +302,13 @@ fn group(matcher: Option<&str>, hook: Value) -> Value {
 /// субагента `Agent`/`Task` (очередь заданий для `subagent-start`, M4.5 §9.4).
 pub const CLAUDE_PRE_TOOL: &str = "Write|Edit|MultiEdit|NotebookEdit|Bash|Agent|Task";
 /// Matcher `PostToolUse` Claude Code (режим успеха `post-tool`, M4.5 §9.1, §6.3): чтение и
-/// правки файлов, команды и запись в память через MCP (`memory_write` журнала сессии).
-pub const CLAUDE_POST_TOOL: &str =
-    "Read|Write|Edit|MultiEdit|NotebookEdit|Bash|mcp__zeroaimemory__memory_log";
+/// правки файлов, команды и запись в память через MCP (`memory_write` журнала сессии); с M8.7
+/// (§4.2) — и правка задачи (`memory_update_entry`) и заметки (`memory_write`): журнал клиента
+/// видит обновление задачи (`Ev::MemoryWrite{kind}`), и напоминание `Stop` о застое шага считает
+/// работу после него.
+pub const CLAUDE_POST_TOOL: &str = "Read|Write|Edit|MultiEdit|NotebookEdit|Bash|\
+mcp__zeroaimemory__memory_log|mcp__zeroaimemory__memory_update_entry|\
+mcp__zeroaimemory__memory_write";
 /// Matcher `PreToolUse` и `PostToolUse` Codex: команды и правки (`apply_patch`).
 pub const CODEX_TOOLS: &str = "Bash|apply_patch";
 /// Matcher `PreToolUse` Kimi Code (M8; regex без якорей у Kimi — якоря в шаблоне): правки и
@@ -260,8 +316,10 @@ pub const CODEX_TOOLS: &str = "Bash|apply_patch";
 /// доходит.
 pub const KIMI_PRE_TOOL: &str = "^(Write|Edit|Bash)$";
 /// Matcher `PostToolUse` Kimi Code: чтение и правки файлов, команды и запись в память через MCP
-/// (имена MCP у Kimi — `mcp__<сервер>__<инструмент>`, как у Claude Code).
-pub const KIMI_POST_TOOL: &str = "^(Read|Write|Edit|Bash|mcp__zeroaimemory__memory_log)$";
+/// (имена MCP у Kimi — `mcp__<сервер>__<инструмент>`, как у Claude Code); с M8.7 (§4.2) — и
+/// `memory_update_entry`, `memory_write`, как у Claude Code.
+pub const KIMI_POST_TOOL: &str = "^(Read|Write|Edit|Bash|mcp__zeroaimemory__memory_log|\
+mcp__zeroaimemory__memory_update_entry|mcp__zeroaimemory__memory_write)$";
 /// Matcher `PostToolUseFailure` Kimi Code — как у Claude Code: ошибки команд.
 pub const KIMI_POST_TOOL_FAILURE: &str = "^Bash$";
 
@@ -272,25 +330,41 @@ pub const KIMI_POST_TOOL_FAILURE: &str = "^Bash$";
 /// препроцессинг не запрашивает (`zam-cli`, `hook::agent_timeout`).
 pub const PROMPT_HOOK_TIMEOUT_S: u32 = 130;
 
-/// Фрагмент `.claude/settings.json` (§15.5, M4.5 §11): exec form, `timeout` в секундах — 1 у
-/// `pre-tool` и `post-tool` успеха (бюджет 50 мс, без сети), [`PROMPT_HOOK_TIMEOUT_S`] у
-/// `prompt` (M8.4 §3), 2 у остальных. Ошибка инструмента
-/// — `PostToolUseFailure`, успех — `PostToolUse`; обе — одна команда `post-tool`. Снимок сессии
-/// (M6 §8а): `PostCompact` (конспект сжатия) и `SessionEnd` (снимок и `ended_at`) — тоже
-/// `checkpoint`, без вывода.
+/// Сроки хуков у агента, с (M8.7 §2.1; одинаковы для Claude Code, Codex и Kimi Code): хук сам
+/// ограничивает свой бюджет сроком агента минус 300 мс (§2.2), поэтому срок у агента — запас, а
+/// не ожидание. `session-start` — 15 (бюджет до 3 с, после `compact`/`resume` — до 8 с),
+/// `subagent-start` — 10 (3 с), ошибка `post-tool` — 5 (2 с), `checkpoint` — 10 (2–3 с); до M8.7 —
+/// по 2 с, и хуки с сервером в LAN теряли подсказки по сроку.
+pub const SESSION_START_HOOK_TIMEOUT_S: u32 = 15;
+pub const SUBAGENT_START_HOOK_TIMEOUT_S: u32 = 10;
+pub const POST_TOOL_FAILURE_HOOK_TIMEOUT_S: u32 = 5;
+pub const CHECKPOINT_HOOK_TIMEOUT_S: u32 = 10;
+/// `pre-tool` и `post-tool` успеха — локально, без сети (бюджет 50 мс), как было.
+pub const LOCAL_HOOK_TIMEOUT_S: u32 = 1;
+
+/// Фрагмент `.claude/settings.json` (§15.5, M4.5 §11): exec form, `timeout` в секундах — по
+/// таблице M8.7 §2.1: [`LOCAL_HOOK_TIMEOUT_S`] у `pre-tool` и `post-tool` успеха (бюджет 50 мс,
+/// без сети), [`PROMPT_HOOK_TIMEOUT_S`] у `prompt` (M8.4 §3), [`SESSION_START_HOOK_TIMEOUT_S`],
+/// [`SUBAGENT_START_HOOK_TIMEOUT_S`], [`POST_TOOL_FAILURE_HOOK_TIMEOUT_S`] у ошибки `post-tool`,
+/// [`CHECKPOINT_HOOK_TIMEOUT_S`] у `checkpoint`. Ошибка инструмента — `PostToolUseFailure`,
+/// успех — `PostToolUse`; обе — одна команда `post-tool`. Снимок сессии (M6 §8а): `PostCompact`
+/// (конспект сжатия) и `SessionEnd` (снимок и `ended_at`) — тоже `checkpoint`, без вывода.
 pub fn claude_settings() -> Value {
     let h = claude_hook;
     json!({"hooks": {
-        "SessionStart": group(None, h("session-start", 2)),
+        "SessionStart": group(None, h("session-start", SESSION_START_HOOK_TIMEOUT_S)),
         "UserPromptSubmit": group(None, h("prompt", PROMPT_HOOK_TIMEOUT_S)),
-        "PreToolUse": group(Some(CLAUDE_PRE_TOOL), h("pre-tool", 1)),
-        "PostToolUse": group(Some(CLAUDE_POST_TOOL), h("post-tool", 1)),
-        "PostToolUseFailure": group(Some("Bash"), h("post-tool", 2)),
-        "SubagentStart": group(None, h("subagent-start", 2)),
-        "Stop": group(None, h("checkpoint", 2)),
-        "PreCompact": group(None, h("checkpoint", 2)),
-        "PostCompact": group(None, h("checkpoint", 2)),
-        "SessionEnd": group(None, h("checkpoint", 2)),
+        "PreToolUse": group(Some(CLAUDE_PRE_TOOL), h("pre-tool", LOCAL_HOOK_TIMEOUT_S)),
+        "PostToolUse": group(Some(CLAUDE_POST_TOOL), h("post-tool", LOCAL_HOOK_TIMEOUT_S)),
+        "PostToolUseFailure": group(
+            Some("Bash"),
+            h("post-tool", POST_TOOL_FAILURE_HOOK_TIMEOUT_S)
+        ),
+        "SubagentStart": group(None, h("subagent-start", SUBAGENT_START_HOOK_TIMEOUT_S)),
+        "Stop": group(None, h("checkpoint", CHECKPOINT_HOOK_TIMEOUT_S)),
+        "PreCompact": group(None, h("checkpoint", CHECKPOINT_HOOK_TIMEOUT_S)),
+        "PostCompact": group(None, h("checkpoint", CHECKPOINT_HOOK_TIMEOUT_S)),
+        "SessionEnd": group(None, h("checkpoint", CHECKPOINT_HOOK_TIMEOUT_S)),
     }})
 }
 
@@ -298,41 +372,66 @@ pub fn claude_settings() -> Value {
 /// `PostToolUse` (у Codex нет `PostToolUseFailure`: ошибка и успех различаются по
 /// `tool_response`), правки файлов Codex — инструмент `apply_patch` (matcher — regex)
 /// **[решение контроллера T11-b]**; `SubagentStart` — пакет под задачу (M4.5 §9.4); `SessionEnd`
-/// — снимок сессии и `ended_at` (M6 §8а; `PostCompact` у Codex конспекта не несёт).
+/// — снимок сессии и `ended_at` (M6 §8а; `PostCompact` у Codex конспекта не несёт). Срок
+/// `PostToolUse` — как у ошибки, [`POST_TOOL_FAILURE_HOOK_TIMEOUT_S`]: тот же обработчик
+/// принимает и ошибку (сетевой вызов) **[решение исполнителя M8.7]**.
 pub fn codex_hooks() -> Value {
     let h = codex_hook;
     json!({"hooks": {
-        "SessionStart": group(None, h("session-start", 2)),
+        "SessionStart": group(None, h("session-start", SESSION_START_HOOK_TIMEOUT_S)),
         "UserPromptSubmit": group(None, h("prompt", PROMPT_HOOK_TIMEOUT_S)),
-        "PreToolUse": group(Some(CODEX_TOOLS), h("pre-tool", 1)),
-        "PostToolUse": group(Some(CODEX_TOOLS), h("post-tool", 2)),
-        "SubagentStart": group(None, h("subagent-start", 2)),
-        "Stop": group(None, h("checkpoint", 2)),
-        "PreCompact": group(None, h("checkpoint", 2)),
-        "SessionEnd": group(None, h("checkpoint", 2)),
+        "PreToolUse": group(Some(CODEX_TOOLS), h("pre-tool", LOCAL_HOOK_TIMEOUT_S)),
+        "PostToolUse": group(
+            Some(CODEX_TOOLS),
+            h("post-tool", POST_TOOL_FAILURE_HOOK_TIMEOUT_S)
+        ),
+        "SubagentStart": group(None, h("subagent-start", SUBAGENT_START_HOOK_TIMEOUT_S)),
+        "Stop": group(None, h("checkpoint", CHECKPOINT_HOOK_TIMEOUT_S)),
+        "PreCompact": group(None, h("checkpoint", CHECKPOINT_HOOK_TIMEOUT_S)),
+        "SessionEnd": group(None, h("checkpoint", CHECKPOINT_HOOK_TIMEOUT_S)),
     }})
 }
 
 /// Записи `[[hooks]]` Kimi Code (M8): событие, matcher, команда `zam hook <kind> --agent kimi` и
-/// тайм-аут, с — как у Claude Code (1 у `pre-tool` и `post-tool` успеха,
-/// [`PROMPT_HOOK_TIMEOUT_S`] у `prompt`, 2 у остальных).
+/// тайм-аут, с — как у Claude Code (M8.7 §2.1: [`LOCAL_HOOK_TIMEOUT_S`] у `pre-tool` и
+/// `post-tool` успеха, [`PROMPT_HOOK_TIMEOUT_S`] у `prompt`, прочие — константы сроков выше).
 pub fn kimi_hooks() -> Vec<(&'static str, Option<&'static str>, &'static str, u32)> {
     vec![
-        ("SessionStart", None, "session-start", 2),
+        (
+            "SessionStart",
+            None,
+            "session-start",
+            SESSION_START_HOOK_TIMEOUT_S,
+        ),
         ("UserPromptSubmit", None, "prompt", PROMPT_HOOK_TIMEOUT_S),
-        ("PreToolUse", Some(KIMI_PRE_TOOL), "pre-tool", 1),
-        ("PostToolUse", Some(KIMI_POST_TOOL), "post-tool", 1),
+        (
+            "PreToolUse",
+            Some(KIMI_PRE_TOOL),
+            "pre-tool",
+            LOCAL_HOOK_TIMEOUT_S,
+        ),
+        (
+            "PostToolUse",
+            Some(KIMI_POST_TOOL),
+            "post-tool",
+            LOCAL_HOOK_TIMEOUT_S,
+        ),
         (
             "PostToolUseFailure",
             Some(KIMI_POST_TOOL_FAILURE),
             "post-tool",
-            2,
+            POST_TOOL_FAILURE_HOOK_TIMEOUT_S,
         ),
-        ("SubagentStart", None, "subagent-start", 2),
-        ("Stop", None, "checkpoint", 2),
-        ("PreCompact", None, "checkpoint", 2),
-        ("PostCompact", None, "checkpoint", 2),
-        ("SessionEnd", None, "checkpoint", 2),
+        (
+            "SubagentStart",
+            None,
+            "subagent-start",
+            SUBAGENT_START_HOOK_TIMEOUT_S,
+        ),
+        ("Stop", None, "checkpoint", CHECKPOINT_HOOK_TIMEOUT_S),
+        ("PreCompact", None, "checkpoint", CHECKPOINT_HOOK_TIMEOUT_S),
+        ("PostCompact", None, "checkpoint", CHECKPOINT_HOOK_TIMEOUT_S),
+        ("SessionEnd", None, "checkpoint", CHECKPOINT_HOOK_TIMEOUT_S),
     ]
 }
 
