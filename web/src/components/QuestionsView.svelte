@@ -480,7 +480,7 @@
   {#if trash}
     <TrashPanel {user} {space} kind="question" {onexpired} />
   {:else}
-    <StatusChips label="Статус вопросов" chips={chipsOf(QUESTION_CHIPS, counts)} selected={chip} onselect={pickChip} />
+    <div class="chips-bar"><StatusChips label="Статус вопросов" chips={chipsOf(QUESTION_CHIPS, counts)} selected={chip} onselect={pickChip} /></div>
     {#if error}<p class="error" role="alert">{error}</p>{/if}
     {#if loading && items.length === 0}<p class="muted">Загрузка…</p>{/if}
     {#if !loading && items.length === 0 && !error}<p class="muted">{chipEmpty(QUESTION_CHIPS, chip)}</p>{/if}
@@ -675,5 +675,9 @@
   }
   .acts {
     margin-top: 8px;
+  }
+  /* чипы статусов — отступ до списка (как у вкладок статусов доски задач) */
+  .chips-bar {
+    margin-bottom: 10px;
   }
 </style>

@@ -559,7 +559,7 @@
   <div bind:this={listEl}><Notice text={listNotice} /></div>
 
   <!-- фильтр статуса — на клиенте: список загружен целиком, числа — сервера -->
-  <StatusChips label="Статус терминов" chips={chipsOf(TERM_CHIPS, counts)} selected={chip} onselect={(id) => (chip = id)} />
+  <div class="chips-bar"><StatusChips label="Статус терминов" chips={chipsOf(TERM_CHIPS, counts)} selected={chip} onselect={(id) => (chip = id)} /></div>
 
   {#if groups.length > 1}
     <!-- указатель букв — полоса (§5.2 п. 4): одна строка с прокруткой на телефоне и планшете -->
@@ -822,5 +822,9 @@
   }
   .small {
     font-size: 12px;
+  }
+  /* чипы статусов — отступ до списка (как у вкладок статусов доски задач) */
+  .chips-bar {
+    margin-bottom: 10px;
   }
 </style>
