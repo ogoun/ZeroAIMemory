@@ -61,7 +61,7 @@ pub const DEEP_ROOM: usize = 4500;
 pub const DEFER_MAX: usize = 32;
 /// Ожидание замка очереди при записи (бюджет `pre-tool` — 50 мс).
 const PUSH_WAIT: Duration = Duration::from_millis(5);
-/// Ожидание замка очереди у `prompt` (бюджет 250 мс).
+/// Ожидание замка очереди у `prompt` (до запросов к серверу).
 const TAKE_WAIT: Duration = Duration::from_millis(20);
 
 /// Запись очереди: команда, момент, текст и придержанный учёт локального вывода.
@@ -345,6 +345,8 @@ mod tests {
             root: root.clone(),
             solution: None,
             home: root.join("home"),
+            budget: kind.default_budget_ms(),
+            agent_ms: None,
         }
     }
 

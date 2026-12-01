@@ -50,6 +50,58 @@ pub fn set_fake_ancestors(v: Vec<Proc>) {
     FAKE.with(|f| *f.borrow_mut() = Some(v));
 }
 
+/// Готовит команду к запуску **отсоединённым** процессом, которого хук не ждёт (M5.6 §5 —
+/// фоновая `zam code sync`; M8.7 §2.4 — `zam hook late`). Windows — `CREATE_NO_WINDOW |
+/// CREATE_NEW_PROCESS_GROUP` **[решение исполнителя M5.6]**: своя консоль без окна, которую
+/// наследуют дочерние `git.exe` (с `DETACHED_PROCESS` консоли нет, флаг `CREATE_NO_WINDOW` по
+/// документации `CreateProcess` тогда игнорируется, и каждый `git.exe` открыл бы своё окно);
+/// Ctrl+C консоли агента до процесса не доходит. Стандартные дескрипторы хука перед запуском
+/// становятся ненаследуемыми (иначе процесс держал бы канал вывода хука, и агент ждал бы его
+/// конца). Unix — своя группа процессов (`process_group(0)`).
+pub fn detach(c: &mut std::process::Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        c.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+        std_handles_not_inherited();
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        c.process_group(0);
+    }
+}
+
+/// Стандартные дескрипторы хука — ненаследуемые: `CreateProcess` с `bInheritHandles` передал
+/// бы отсоединённому процессу канал вывода хука, и агент ждал бы его конца.
+#[cfg(windows)]
+fn std_handles_not_inherited() {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+    const HANDLE_FLAG_INHERIT: u32 = 0x0000_0001;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetHandleInformation(h: *mut c_void, mask: u32, flags: u32) -> i32;
+    }
+    let handles = [
+        std::io::stdin().as_raw_handle(),
+        std::io::stdout().as_raw_handle(),
+        std::io::stderr().as_raw_handle(),
+    ];
+    for h in handles {
+        if h.is_null() {
+            continue;
+        }
+        // SAFETY: дескрипторы стандартных потоков процесса живут до его конца; функция только
+        // меняет флаг наследования, результат не важен (fail-open).
+        unsafe {
+            SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0);
+        }
+    }
+}
+
 /// Предки текущего процесса, от родителя вверх, не больше `max`; сбой — пустой список.
 pub fn ancestors(max: usize) -> Vec<Proc> {
     #[cfg(any(test, feature = "test-hooks"))]

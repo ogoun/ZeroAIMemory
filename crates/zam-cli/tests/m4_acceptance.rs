@@ -57,7 +57,9 @@ fn serial() -> std::sync::MutexGuard<'static, ()> {
     LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Бюджет хука по ТЗ §10.3, мс.
+/// Бюджет хука в замерах, мс: прежний бюджет §10.3 (до M8.7). С M8.7 бюджет продукта — таблица
+/// §2.1, ограниченная сроком хука у агента (§2.2); замеры идут со сроками агента
+/// `common::legacy_hook_env` ([`Proj::hook_times`]), при которых действующий бюджет равен этому.
 fn budget_ms(kind: &str) -> u64 {
     match kind {
         "session-start" | "subagent-start" | "session-start-holdout" | "session-start-catchup" => {
@@ -437,10 +439,13 @@ impl Proj {
     }
 
     /// `zam hook <kind>` (Claude Code) по адресу `url` с бюджетом продукта: вывод и времена
-    /// вызова ([`common::HookTimes`]: процесс целиком и, где есть канал, внутри процесса).
+    /// вызова ([`common::HookTimes`]: процесс целиком и, где есть канал, внутри процесса). Сроки
+    /// хуков у агента — `common::legacy_hook_env` (M8.7 §2.2): действующий бюджет равен прежнему
+    /// [`budget_ms`].
     fn hook_times(&self, url: &str, kind: &str, v: &Value) -> (Output, common::HookTimes) {
         let mut c = self.cmd(url);
-        c.args(["hook", kind])
+        c.envs(common::legacy_hook_env())
+            .args(["hook", kind])
             .write_stdin(v.to_string().into_bytes());
         common::hook_timed(c, kind)
     }
@@ -619,6 +624,8 @@ fn quiet(o: &Output, kind: &str) {
         return empty(o);
     }
     let c = context(o, "SessionStart");
+    // замер со сроками агента `common::legacy_hook_env` — первой строкой «сроки хуков старые»
+    let c = common::without_hooks_stale(&c);
     assert!(
         c.starts_with("ZeroAIMemory: сервер памяти ")
             && c.contains("Rules этой сессии не получены")

@@ -449,7 +449,8 @@ enum Cmd {
     },
     /// Хук агента (§10.3): JSON события на stdin, подсказки — JSON в stdout; всегда код 0
     Hook {
-        /// session-start, subagent-start, prompt, pre-tool, post-tool, checkpoint
+        /// session-start, subagent-start, prompt, pre-tool, post-tool, checkpoint; late —
+        /// служебная: доставка дайджеста с опозданием (запускает сам хук)
         #[arg(value_enum)]
         kind: cmd::hook::Kind,
         /// Формат вывода и предел текста

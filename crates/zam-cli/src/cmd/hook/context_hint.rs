@@ -25,6 +25,12 @@
 //! - **Кому**: строка идёт модели последней строкой вывода `prompt`; у Claude Code — ещё и
 //!   человеку (`systemMessage`): очистить контекст может только он **[решение исполнителя
 //!   M8.5]**. Контрольная группа A/B — тишина, как у всего вывода хука.
+//! - **Задача с устаревшим шагом** (M8.7 §4.4): по кэшу задач сессии (`sessinfo-<сессия>.json`
+//!   последнего `checkpoint` или `session-start`, без лишнего запроса, [`super::tasks::load`])
+//!   есть задача `in_progress` со шагом старше `task_stale_min` и после получения кэша в журнале
+//!   сессии нет правки задачи — строка [`line_text_task`]: «сначала обнови задачу k:<id> (шаг от
+//!   HH:MM UTC), затем новую задачу начните с `/clear`»: `/clear` с устаревшей задачей потерял бы
+//!   состояние работы.
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -50,7 +56,7 @@ pub const HINT_EVERY_RANGE: std::ops::RangeInclusive<u32> = 1..=1000;
 /// Хвост журнала для оценки, байт: строка результата инструмента бывает в сотни КиБ, ответ с
 /// `usage` — перед ней.
 pub const TAIL: u64 = 1024 * 1024;
-/// Срок оценки, мс (бюджет `prompt` — 250 мс, запрос к серверу идёт после).
+/// Срок оценки, мс (запрос к серверу идёт после, в бюджете `prompt`).
 pub const ESTIMATE_MS: u64 = 40;
 /// Префикс файла счётчика в кэше проекта.
 pub const PREFIX: &str = "ctxhint-";
@@ -115,6 +121,34 @@ pub fn line_text(agent: Agent, tokens: u64) -> String {
     )
 }
 
+/// Строка подсказки при задаче сессии с устаревшим шагом (M8.7 §4.4): `id` задачи, шаг от `at`
+/// (секунды Unix).
+pub fn line_text_task(agent: Agent, tokens: u64, id: &str, at: u64) -> String {
+    format!(
+        "ZeroAIMemory: контекст ~{} тыс. токенов — сначала обнови задачу k:{id} (шаг от {} UTC), \
+         затем новую задачу начните с `{}`.",
+        tokens / 1000,
+        super::tasks::hh_mm(at),
+        clear_cmd(agent)
+    )
+}
+
+/// Задача сессии с устаревшим шагом по кэшу задач (см. модуль): id и момент шага (секунды
+/// Unix); кэша нет, все свежие или после кэша в журнале есть правка задачи — `None`.
+fn stale_task(env: &Env, session: &str) -> Option<(String, u64)> {
+    let (info, fetched) = super::tasks::load(env, session)?;
+    let now = super::tasks::now_secs();
+    let t = info.tasks.iter().find(|t| t.stale(now, info.stale_min))?;
+    let fetched_ms = fetched.saturating_mul(1000);
+    let updated = super::journal::read(&env.root, session)
+        .iter()
+        .any(|(ts, e)| {
+            ts.0 > fetched_ms
+                && matches!(e, super::journal::Ev::MemoryWrite { kind } if kind == "task")
+        });
+    (!updated).then(|| (t.id.clone(), t.updated_at.unwrap_or(0)))
+}
+
 /// Строка подсказки для этого запроса или `None` (см. модуль); счётчик сессии обновляется.
 pub fn line(env: &Env, inp: &Input, s: &Settings, relayed: bool) -> Option<String> {
     let threshold = s.context_hint_tokens();
@@ -141,7 +175,10 @@ pub fn line(env: &Env, inp: &Input, s: &Settings, relayed: bool) -> Option<Strin
     if let Err(e) = write_json_file(&file, &next) {
         env.log(&format!("запись счётчика подсказки о контексте: {e}"));
     }
-    shown.map(|t| line_text(env.agent, t))
+    shown.map(|t| match stale_task(env, session) {
+        Some((id, at)) => line_text_task(env.agent, t, &id, at),
+        None => line_text(env.agent, t),
+    })
 }
 
 /// Срок оценки: [`ESTIMATE_MS`]; отладочная сборка или фича `test-hooks` —
@@ -329,5 +366,47 @@ mod tests {
                 && line_text(Agent::Kimi, 1).contains("`/new`")
         );
         assert!(line_text(Agent::Claude, 1).contains("`/clear`"));
+    }
+
+    /// M8.7 §4.4: задача сессии с устаревшим шагом в кэше — «сначала обнови задачу»; правка
+    /// задачи в журнале после кэша — прежняя строка; кэша нет — прежняя.
+    #[test]
+    fn clear_hint_with_stale_task() {
+        let at = zam_core::time::unix_secs("2026-12-01T08:05:00Z").unwrap() as u64;
+        assert_eq!(
+            line_text_task(Agent::Claude, 812_345, "01A", at),
+            "ZeroAIMemory: контекст ~812 тыс. токенов — сначала обнови задачу k:01A (шаг от 08:05 \
+             UTC), затем новую задачу начните с `/clear`."
+        );
+        assert!(line_text_task(Agent::Codex, 1, "01A", at).ends_with("начните с `/new`."));
+        let root =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-tmp/zam-cli-ctx-task");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".zeroaimemory")).unwrap();
+        let env = Env::new(
+            Kind::Prompt,
+            Agent::Claude,
+            std::time::Instant::now(),
+            root.clone(),
+            root.join("home"),
+        );
+        assert_eq!(stale_task(&env, "s"), None);
+        let old = super::super::tasks::now_secs() - 3 * 3600;
+        super::super::tasks::save(
+            &env,
+            "s",
+            &serde_json::json!({"session_tasks": [{"id": "01A", "title": "Т", "status": "in_progress",
+                                "updated_at": old}], "task_stale_min": 30}),
+        );
+        assert_eq!(stale_task(&env, "s"), Some(("01A".to_string(), old)));
+        // правка задачи после кэша — шаг, возможно, уже свежий
+        super::super::journal::note(
+            &env,
+            "s",
+            &super::super::journal::Ev::MemoryWrite {
+                kind: "task".into(),
+            },
+        );
+        assert_eq!(stale_task(&env, "s"), None);
     }
 }

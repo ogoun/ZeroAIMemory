@@ -1,11 +1,21 @@
-//! `zam hook prompt` (`UserPromptSubmit`, бюджет 250 мс; §10.3): `/recall(prompt)` — 0–3
-//! подсказки или тишина. Серверу уходят первые [`PROMPT_SEND_MAX`] байт промпта (сервер ищет
-//! по первым 512 символам). Каждый промпт освежает `session.json` (текущая сессия для CLI).
+//! `zam hook prompt` (`UserPromptSubmit`; бюджет M8.7 §2.1 — 2000 мс, не больше срока хука у
+//! агента минус 300 мс): `/recall(prompt)` — 0–3 подсказки или тишина. Серверу уходят первые
+//! [`PROMPT_SEND_MAX`] байт промпта (сервер ищет по первым 512 символам) и `timeout_ms` по остатку
+//! срока ([`super::post_recall`], M8.7 §2.3). Каждый промпт освежает `session.json` (текущая
+//! сессия для CLI).
 //!
 //! M4.5: в журнал сессии (ключ `session_journal`) — `Ev::Prompt {len}` (только длина, §9.1);
-//! очередь изменённых файлов сессии уходит `POST /files/changed` параллельно с `/recall` в
-//! том же бюджете ([`cache::flush_changed`]), очередь учёта выданных токенов — так же
-//! ([`cache::flush_tokens`], §9.5).
+//! очередь изменённых файлов сессии уходит `POST /files/changed` ([`cache::flush_changed`]),
+//! очередь учёта выданных токенов — параллельно с `/recall` в том же бюджете
+//! ([`cache::flush_tokens`], §9.5). M8.7 §2.5: очередь изменённых — **после** ответа
+//! `/recall(prompt)`, в остаток срока (поток ждёт ответа): раньше она шла первой и съедала срок
+//! подсказок (83 срыва `files/changed` в журнале хуков); не успела — ждёт следующего хука. У
+//! запроса с препроцессингом (свой срок вне бюджета хука) очередь идёт параллельно, как раньше.
+//!
+//! M8.7 §2.4: дайджест старта или пакет восстановления, полученные с опозданием процессом
+//! `zam hook late` ([`late::take`]), — первым текстом вывода (их место вычитается из канала
+//! ответа сервера); пакет восстановления Kimi Code, не полученный за срок, тоже уходит процессу
+//! `late`.
 //!
 //! M6.6 §3.3 (замечание 22): пересланное сообщение — отчёт субагента, сообщение агента,
 //! уведомление фоновой задачи ([`zam_core::text::is_relayed_message`]) — не слова человека: без
@@ -57,6 +67,7 @@ use super::context_hint;
 use super::deferred;
 use super::input::Input;
 use super::journal::{self, Ev};
+use super::late;
 use super::output::Output;
 use super::{Env, Flag, HTTP_RESERVE_MS, Kind, Settings, head_bytes};
 use crate::client::{Client, read_json};
@@ -88,28 +99,48 @@ pub fn run(env: &Env, inp: &Input, s: &Settings) -> Output {
     // препроцессинга — не меньше `DEEP_ROOM` (M8.4). До проверки очереди учёта: учёт
     // выданного уходит этим же вызовом
     let room = deferred::room(prompt.is_some(), deep.is_some());
-    let budget = deferred::budget(env.agent, room);
+    // дайджест или пакет восстановления с опозданием (M8.7 §2.4) — первым; пакет снимает метку
+    // сжатия Kimi (второй раз его не запросить)
+    let late = late::take(env, session)
+        .map(|t| super::output::limit_within(&t, deferred::budget(env.agent, room), env.agent));
+    let late_size = late
+        .as_deref()
+        .map_or(0, |t| super::output::size_in(t, env.agent) + RECOVERY_SEP);
+    let budget = deferred::budget(env.agent, room).saturating_sub(late_size);
     // Kimi Code (M8.5): контекст сжат посреди хода — пакет восстановления на месте отложенного
     // вывода (очередь ждёт следующего запроса)
     let recover = (deferred::compacted(env, session) && s.flag_on(Flag::Recovery))
         .then(|| budget.saturating_sub(RECOVERY_SEP));
-    let pending = if recover.is_some() {
+    let queued = if recover.is_some() {
         String::new()
     } else {
         deferred::take(env, session, budget)
     };
+    let pending = join_parts(late.as_deref().unwrap_or(""), &queued);
     // место строки о контексте — тоже вне ответа сервера
     let kept = match &hint {
         Some(h) => format!("{pending}\n\n{h}"),
         None => pending.clone(),
     };
     let (out, recovered) = fetch(env, inp, s, prompt, deep, &kept, recover);
-    let first = recovered.unwrap_or(pending);
+    let first = match recovered {
+        Some(r) => join_parts(late.as_deref().unwrap_or(""), &r),
+        None => pending,
+    };
     with_hint(&inp.event, deferred::join(&inp.event, &first, out), hint)
 }
 
 /// Запас на разделитель между пакетом восстановления и подсказками запроса, байт.
 const RECOVERY_SEP: usize = 4;
+
+/// Части вывода через пустую строку (пустые — мимо).
+fn join_parts(a: &str, b: &str) -> String {
+    match (a.trim().is_empty(), b.trim().is_empty()) {
+        (true, _) => b.to_string(),
+        (false, true) => a.to_string(),
+        (false, false) => format!("{}\n\n{}", a.trim_end(), b.trim()),
+    }
+}
 
 /// Вывод `prompt` со строкой о контексте последней (M8.5 §3 п. 4): у Claude Code — ещё и
 /// человеку ([`Output::ContextNote`]).
@@ -195,15 +226,25 @@ fn fetch(
     // место пакета восстановления — вне ответа запроса
     let kept = recover.map_or(0, |m| m + RECOVERY_SEP);
     let refresh = pre_on && cache::triggers_stale(env, Some(base));
+    // очередь изменённых — после ответа `/recall(prompt)` в бюджете хука (M8.7 §2.5)
+    let after_recall = prompt.is_some() && deep_client.is_none() && client.is_some();
+    let (recalled_tx, recalled_rx) = std::sync::mpsc::channel::<()>();
     std::thread::scope(|sc| {
         let c = client.as_ref();
         // сверка кэша триггеров — параллельно `/recall`, в общем сроке хука
         let trig = c
             .filter(|_| refresh)
             .map(|c| sc.spawn(move || cache::refresh_triggers(env, c, false)));
-        let flush = c
-            .filter(|_| queued)
-            .map(|c| sc.spawn(move || cache::flush_changed(env, c, session)));
+        let flush = c.filter(|_| queued).map(|c| {
+            sc.spawn(move || {
+                if after_recall {
+                    // ответ `/recall` (или его конец по сроку): канал закрывается после запроса
+                    let wait = env.http_left().unwrap_or_default();
+                    let _ = recalled_rx.recv_timeout(wait);
+                }
+                cache::flush_changed(env, c, session)
+            })
+        });
         // очередь учёта локального вывода (M4.5 §9.5) — тем же сетевым вызовом хука
         let flush_tokens = c
             .zip(session)
@@ -219,6 +260,7 @@ fn fetch(
             (Some(p), None, Some(c)) => recall(env, inp, c, p, false, pending, kept),
             _ => Output::Empty,
         };
+        drop(recalled_tx);
         let recovered = match rec.map(|h| h.join()) {
             None => None,
             Some(Ok(v)) => v,
@@ -256,7 +298,8 @@ fn fetch(
 /// `session_seen`) в пределе `max` байт, за ним — сводка журнала сессии (как у `SessionStart
 /// compact` Claude Code и Codex, ключ `session_journal`). Сервер ответил — метка сжатия снимается
 /// (и при пустом тексте: контрольная группа, нечего сказать); не ответил — `None`, метка остаётся
-/// до следующего запроса.
+/// до следующего запроса; не уложился в срок или сервер недоступен — запрос повторит процесс
+/// доставки с опозданием (M8.7 §2.4, [`late`]): метка остаётся, пока пакет не выдан.
 fn recovery(env: &Env, client: &Client, s: &Settings, session: &str, max: usize) -> Option<String> {
     let tail = if s.flag_on(Flag::SessionJournal) {
         journal::render_summary(&journal::summarize(&journal::read(&env.root, session)))
@@ -275,7 +318,7 @@ fn recovery(env: &Env, client: &Client, s: &Settings, session: &str, max: usize)
             super::output::channel_max(env.agent).saturating_sub(max),
         ),
     });
-    match client.post_json("/recall", &body).and_then(read_json) {
+    match super::post_recall(env, client, &body) {
         Ok(v) => {
             for w in cache::strings(&v["warnings"]) {
                 env.log(&format!("recall(recovery): предупреждение сервера: {w}"));
@@ -291,6 +334,9 @@ fn recovery(env: &Env, client: &Client, s: &Settings, session: &str, max: usize)
         }
         Err(e) => {
             env.log(&format!("recall(recovery): {e}"));
+            if s.late_delivery() && late::retriable(&e) {
+                late::spawn(env, session, late::EV_RECOVERY, None, &body);
+            }
             None
         }
     }
@@ -321,10 +367,15 @@ fn recall(
         // места пакета восстановления после сжатия (M8.5)
         "output_limit": super::output::output_limit_kept(env.agent, pending, kept),
     });
-    if deep {
+    // с препроцессингом — как раньше (M8.4: свой срок, `timeout_ms` не шлётся); без него —
+    // `timeout_ms` по остатку срока хука (M8.7 §2.3)
+    let got = if deep {
         body["deep"] = json!(true);
-    }
-    match client.post_json("/recall", &body).and_then(read_json) {
+        client.post_json("/recall", &body).and_then(read_json)
+    } else {
+        super::post_recall(env, client, &body)
+    };
+    match got {
         Ok(v) => {
             for w in cache::strings(&v["warnings"]) {
                 env.log(&format!("recall(prompt): предупреждение сервера: {w}"));

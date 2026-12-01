@@ -1,6 +1,7 @@
 //! `zam hook post-tool` — два режима.
 //!
-//! **Ошибка** (бюджет 250 мс; §10.3): `PostToolUseFailure.error` (Claude Code) или непустой
+//! **Ошибка** (бюджет M8.7 §2.1 — 2000 мс, не больше срока хука у агента минус 300 мс;
+//! `timeout_ms` по остатку срока, §2.3): `PostToolUseFailure.error` (Claude Code) или непустой
 //! `PostToolUse.tool_response.stderr` (Codex, Bash). Сначала локальный `error_regex` по кэшу
 //! триггеров (первые [`ERROR_SCAN_MAX`] байт), затем `/recall(post_tool)`. Сервер сам
 //! проверяет `error_regex`, поэтому при ответе сервера локальные подсказки добавляются только
@@ -37,7 +38,10 @@
 //!   разбор неполный или файл больше — строка без `symbols` (сервер судит по хэшу файла);
 //! - `Bash` — `Ev::Cmd {exe, ok: true}` (первое слово команды);
 //! - MCP [`MCP_MEMORY_LOG`] — `Ev::MemoryWrite {kind}` из `tool_input.kind` (§9.3: запись
-//!   insight через MCP гасит напоминание о паре «ошибка → исправление»).
+//!   insight через MCP гасит напоминание о паре «ошибка → исправление»); M8.7 §4.2:
+//!   [`MCP_UPDATE_ENTRY`] — `Ev::MemoryWrite {kind: task}` при `action` `status` или `claim`
+//!   (правка задачи гасит напоминание `Stop` о застое), иначе `{kind: update}`;
+//!   [`MCP_MEMORY_WRITE`] — `{kind: note}` ([`mcp_write_kind`]).
 //!
 //! Путь — относительно корня проекта по правилам ссылок ([`crate::cmd::refs::ref_path`]);
 //! файл вне корня в журнал и очередь не попадает.
@@ -52,7 +56,6 @@ use super::journal::{self, Ev};
 use super::output::Output;
 use super::pre_tool::{is_edit_tool, patch_files};
 use super::{Agent, Env, Flag, Kind, Settings, head_bytes, shown_title};
-use crate::client::read_json;
 use crate::cmd::refs::{self, MISSING_HASH};
 
 /// Предел файла, который `post-tool` хэширует в бюджете 50 мс, байт.
@@ -514,7 +517,8 @@ fn failure(env: &Env, inp: &Input, s: &Settings, error: &str) -> Output {
             let flush = session
                 .filter(|_| cache::tokens_queued(env, session))
                 .map(|id| sc.spawn(|| cache::flush_tokens(env, &client, id)));
-            let r = match client.post_json("/recall", &body).and_then(read_json) {
+            // `timeout_ms` по остатку срока хука (M8.7 §2.3)
+            let r = match super::post_recall(env, &client, &body) {
                 Ok(v) => Some(v),
                 Err(e) => {
                     env.log(&format!("recall(post_tool): {e}"));
@@ -604,12 +608,42 @@ fn repeat_hint(env: &Env, session: &str, fp: &str) -> Option<String> {
     ))
 }
 
-/// Имя MCP-инструмента записи в память (Claude Code: `mcp__<сервер>__<инструмент>`).
+/// Имя MCP-инструмента записи в журнал памяти (Claude Code и Kimi Code:
+/// `mcp__<сервер>__<инструмент>`).
 pub const MCP_MEMORY_LOG: &str = "mcp__zeroaimemory__memory_log";
+/// MCP-инструмент правки записи (M8.7 §4.2): статус и шаг задачи, захват, правка записей.
+pub const MCP_UPDATE_ENTRY: &str = "mcp__zeroaimemory__memory_update_entry";
+/// MCP-инструмент записи заметки (M8.7 §4.2).
+pub const MCP_MEMORY_WRITE: &str = "mcp__zeroaimemory__memory_write";
 
-/// Успешный ответ MCP `memory_log` (§9.1): `Ev::MemoryWrite {kind}` из `tool_input.kind`
-/// (до 32 символов; нет — `entry`). Ответ с `isError: true` — не запись.
-fn mcp_memory_write(env: &Env, inp: &Input, session: &str) {
+/// Вид записи в память для журнала сессии по MCP-инструменту `tool` (без учёта регистра ASCII)
+/// и его входу: `memory_log` — `tool_input.kind` (до 32 символов; нет — `entry`);
+/// `memory_update_entry` — `task` при `action` `status` или `claim` (M8.7 §4.2), иначе `update`;
+/// `memory_write` — `note`. Другой инструмент — `None`.
+pub fn mcp_write_kind(tool: &str, inp: &Input) -> Option<String> {
+    let is = |name: &str| tool.eq_ignore_ascii_case(name);
+    if is(MCP_MEMORY_LOG) {
+        return Some(
+            inp.tool_input("kind")
+                .map(str::trim)
+                .filter(|k| !k.is_empty())
+                .unwrap_or("entry")
+                .chars()
+                .take(32)
+                .collect(),
+        );
+    }
+    if is(MCP_UPDATE_ENTRY) {
+        let action = inp.tool_input("action").map(str::trim).unwrap_or("");
+        let task = matches!(action, "status" | "claim");
+        return Some(if task { "task" } else { "update" }.to_string());
+    }
+    is(MCP_MEMORY_WRITE).then(|| "note".to_string())
+}
+
+/// Успешный ответ MCP-инструмента записи в память (§9.1; M8.7 §4.2): `Ev::MemoryWrite {kind}`
+/// ([`mcp_write_kind`]). Ответ с `isError: true` — не запись.
+fn mcp_memory_write(env: &Env, inp: &Input, session: &str, kind: String) {
     let failed = inp
         .v
         .get("tool_response")
@@ -619,14 +653,6 @@ fn mcp_memory_write(env: &Env, inp: &Input, session: &str) {
     if failed {
         return;
     }
-    let kind: String = inp
-        .tool_input("kind")
-        .map(str::trim)
-        .filter(|k| !k.is_empty())
-        .unwrap_or("entry")
-        .chars()
-        .take(32)
-        .collect();
     journal::note(env, session, &Ev::MemoryWrite { kind });
 }
 
@@ -698,13 +724,12 @@ fn success(env: &Env, inp: &Input, s: &Settings) -> Output {
             }
             Output::Empty
         }
-        t if t.eq_ignore_ascii_case(MCP_MEMORY_LOG) => {
-            if let (Some(id), true) = (session, journal_on) {
-                mcp_memory_write(env, inp, id);
+        t => {
+            if let (Some(id), true, Some(kind)) = (session, journal_on, mcp_write_kind(t, inp)) {
+                mcp_memory_write(env, inp, id, kind);
             }
             Output::Empty
         }
-        _ => Output::Empty,
     }
 }
 
@@ -919,6 +944,54 @@ mod tests {
 
     fn inp(s: &str) -> Input {
         Input::parse(&from_bytes(s.as_bytes().to_vec())).unwrap()
+    }
+
+    /// M8.7 §4.2: вид записи в журнал по MCP-инструменту: `memory_update_entry` со статусом или
+    /// захватом — `task`, прочее — `update`; `memory_write` — `note`; `memory_log` — свой `kind`.
+    #[test]
+    fn mcp_write_kinds() {
+        let ev = |tool: &str, input: &str| {
+            inp(&format!(
+                r#"{{"hook_event_name": "PostToolUse", "tool_name": "{tool}", "tool_input": {input}}}"#
+            ))
+        };
+        let kind = |tool: &str, input: &str| mcp_write_kind(tool, &ev(tool, input));
+        assert_eq!(
+            kind(
+                MCP_UPDATE_ENTRY,
+                r#"{"id": "k:1", "action": "status", "rev": 2}"#
+            )
+            .as_deref(),
+            Some("task")
+        );
+        assert_eq!(
+            kind(MCP_UPDATE_ENTRY, r#"{"id": "k:1", "action": "claim"}"#).as_deref(),
+            Some("task")
+        );
+        assert_eq!(
+            kind(MCP_UPDATE_ENTRY, r#"{"id": "i:1", "action": "supersede"}"#).as_deref(),
+            Some("update")
+        );
+        assert_eq!(kind(MCP_UPDATE_ENTRY, "{}").as_deref(), Some("update"));
+        assert_eq!(
+            kind(MCP_MEMORY_WRITE, r#"{"path": "a/b"}"#).as_deref(),
+            Some("note")
+        );
+        assert_eq!(
+            kind(MCP_MEMORY_LOG, r#"{"kind": "insight"}"#).as_deref(),
+            Some("insight")
+        );
+        assert_eq!(kind(MCP_MEMORY_LOG, "{}").as_deref(), Some("entry"));
+        assert_eq!(
+            kind(
+                "MCP__ZEROAIMEMORY__MEMORY_UPDATE_ENTRY",
+                r#"{"action": "status"}"#
+            )
+            .as_deref(),
+            Some("task")
+        );
+        assert_eq!(kind("mcp__zeroaimemory__memory_search", "{}"), None);
+        assert_eq!(kind("Read", "{}"), None);
     }
 
     #[test]
