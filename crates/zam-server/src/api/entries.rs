@@ -1221,10 +1221,19 @@ pub(crate) fn optional_if_match(headers: &HeaderMap) -> Result<Option<i64>, ApiE
 
 /// `PATCH /entries/{id}` с `If-Match: <rev>` → 200 `Entry`; без заголовка — 428; устаревшая
 /// ревизия — 409 с `rev` текущей; 413 / 422.
+///
+/// Захват без отдельного шага (M8.7 §3.2): смена статуса задачи на `in_progress` или `blocked`
+/// **явной** сессией (`X-Zam-Session` запроса или аргумент MCP, не неявная сессия R13) захватывает
+/// задачу этой сессией на [`zam_store::CLAIM_TTL_DEFAULT_MIN`], если у неё нет чужого живого
+/// захвата, свой — продлевает ([`zam_store::TaskData::autoclaim`]); так же `zam task status` и
+/// MCP `memory_update_entry action=status` — они идут этим маршрутом. Поставленный или продлённый
+/// захват пишется в аудит `entry.claim` с `auto: true`.
 pub async fn patch(
     State(st): State<AppState>,
     p: Principal,
     headers: HeaderMap,
+    client: Client,
+    origin: Option<Extension<McpOrigin>>,
     Path(id): Path<String>,
     body: Result<Bytes, BytesRejection>,
 ) -> Result<Json<Value>, ApiError> {
@@ -1352,6 +1361,20 @@ pub async fn patch(
     // псевдонимы термина приходят только с `data`: правка без неё о них не предупреждает
     let term_data = sc.entry.kind == EntryKind::Term && data.is_some();
     let attrib = attribution(&p, &headers, req.message)?;
+    // захват без отдельного шага (M8.7 §3.2) — только явная сессия: неявную подставил MCP (R13)
+    let autoclaim = match (&attrib.session_id, req.status) {
+        (Some(s), Some(EntryStatus::InProgress | EntryStatus::Blocked))
+            if sc.entry.kind == EntryKind::Task
+                && !origin.as_deref().is_some_and(|o| o.implicit) =>
+        {
+            Some(zam_store::AutoClaim {
+                session: s.clone(),
+                ttl_min: zam_store::CLAIM_TTL_DEFAULT_MIN,
+            })
+        }
+        _ => None,
+    };
+    let claim_before = zam_store::TaskData::from_stored(&sc.entry.data).claimed_by;
     let patch = EntryPatch {
         title: req.title,
         body: req.body,
@@ -1365,6 +1388,7 @@ pub async fn patch(
         triggers,
         refs,
         human_edit,
+        autoclaim: autoclaim.clone(),
     };
     let before = sc.entry.rev;
     let e = update_entry(&sc.db, sc.entry.id, rev, patch, &attrib)
@@ -1372,6 +1396,31 @@ pub async fn patch(
         .map_err(|e| agent_view::view_error(&p, e.into()))?;
     if e.rev != before {
         st.index.notify();
+    }
+    // захват поставлен или продлён правкой статуса — аудит, как у `POST …/claim`
+    if let Some(ac) = &autoclaim {
+        let after = zam_store::TaskData::from_stored(&e.data).claimed_by;
+        if after.as_ref().is_some_and(|c| c.session == ac.session) && after != claim_before {
+            let mut details = audit_details(sc.space.id, EntryKind::Task);
+            details["session"] = json!(ac.session);
+            details["ttl_min"] = json!(ac.ttl_min);
+            details["auto"] = json!(true);
+            // правка уже записана: сбой аудита её не отменяет и ответ не портит (WARN без id)
+            if let Err(err) = audit_node(
+                &st,
+                &p,
+                &client,
+                sc.user.id,
+                sc.owner,
+                "entry.claim",
+                sc.entry.id,
+                details,
+            )
+            .await
+            {
+                tracing::warn!(error = %err, "аудит захвата задачи при смене статуса не записан");
+            }
+        }
     }
     let mut v = entry_json(&p, &sc.db, &e, sc.role).await?;
     // находки — у агента только новые: восстановленные и прежние значения ему не новость (M4)

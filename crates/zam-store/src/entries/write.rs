@@ -694,6 +694,7 @@ pub async fn update_entry(
         check_rev(&cur, if_rev)?;
         ensure_may_modify(&cur, a.author_kind)?;
         let reason = check_reason(p.reason)?;
+        let autoclaim = p.autoclaim;
         let content = p.title.is_some()
             || p.body.is_some()
             || p.append_body.is_some()
@@ -838,6 +839,10 @@ pub async fn update_entry(
             if let Some(d) = &task_patch {
                 t.apply_patch(d).map_err(bad)?;
             }
+            // захват без отдельного шага (M8.7 §3.2): статус `in_progress`/`blocked` явной сессией
+            if let (Some(s), Some(ac)) = (task_status, &autoclaim) {
+                t.autoclaim(s, ac, now_ts);
+            }
             f.data = t.to_value();
         }
         if let (Some(mut qd), Some(d)) = (question, &question_patch) {
@@ -902,6 +907,14 @@ pub async fn update_entry(
         now_f.data = content_data(cur.kind, &now_f.data);
         was_f.data = content_data(cur.kind, &was_f.data);
         if now_f == was_f {
+            // изменился только захват (M8.7 §3.2) — без ревизии, как `claim_task`
+            if autoclaim.is_some() && f.data != cur.data {
+                tx.execute(
+                    "UPDATE entries SET data = ?2 WHERE id = ?1",
+                    params![id, f.data.to_string()],
+                )?;
+                return load_entry(tx, id);
+            }
             return Ok(cur);
         }
         // theorem агента — с полным доказательством и после правки

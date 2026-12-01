@@ -192,6 +192,56 @@ async fn mcp_requires_bearer_401() {
     rpc(&a, &a.token, &[], "tools/list", list).await;
 }
 
+/// M8.7 §6: `tools/list` — `_meta: {"anthropic/alwaysLoad": true}` у инструментов `[mcp]
+/// always_load` (по умолчанию `memory_search`, `memory_read`, `memory_log`, `memory_update_entry`),
+/// у прочих `_meta` нет; пустой список — `_meta` нет ни у кого; свой список — только у него.
+#[tokio::test]
+async fn tools_list_always_load_meta() {
+    let metas = |list: &Value| -> Vec<(String, Option<Value>)> {
+        list["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| {
+                (
+                    t["name"].as_str().unwrap().to_string(),
+                    t.get("_meta").cloned(),
+                )
+            })
+            .collect()
+    };
+    let a = api("mcp-always-load", |_| {}).await;
+    let list = rpc(&a, &a.token, &[], "tools/list", json!({})).await;
+    let want = [
+        "memory_search",
+        "memory_read",
+        "memory_log",
+        "memory_update_entry",
+    ];
+    for (name, meta) in metas(&list) {
+        if want.contains(&name.as_str()) {
+            assert_eq!(meta, Some(json!({"anthropic/alwaysLoad": true})), "{name}");
+        } else {
+            assert_eq!(meta, None, "{name}");
+        }
+    }
+    let a = api("mcp-always-load-off", |c| c.mcp.always_load = Vec::new()).await;
+    let list = rpc(&a, &a.token, &[], "tools/list", json!({})).await;
+    assert_eq!(metas(&list).len(), TOOLS.len());
+    assert!(metas(&list).iter().all(|(_, m)| m.is_none()), "{list}");
+    let a = api("mcp-always-load-own", |c| {
+        c.mcp.always_load = vec!["memory_recall".to_string()];
+    })
+    .await;
+    let list = rpc(&a, &a.token, &[], "tools/list", json!({})).await;
+    let on: Vec<String> = metas(&list)
+        .into_iter()
+        .filter(|(_, m)| m.is_some())
+        .map(|(n, _)| n)
+        .collect();
+    assert_eq!(on, ["memory_recall"], "{list}");
+}
+
 #[tokio::test]
 async fn mcp_search_returns_md_cards() {
     let a = api("mcp-search", |_| {}).await;

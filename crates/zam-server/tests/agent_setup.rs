@@ -42,8 +42,25 @@ async fn setup(a: &Api, tok: &str, q: &str) -> Value {
 const WORST_GUID: &str = "d6c5a5d9-c4c7-7f6b-a8b6-d8fd4c9fb6f6";
 
 /// v7 (M6 §13) — «; `certainty` меняй с `reason`» и «функция — `путь#Тип::метод`» (в протоколе:
-/// «Достоверность … Меняется с `reason`», «Ссылка на символ — `путь#Тип::метод`»).
-const MOVED_TO_GUIDE: [&str; 22] = [
+/// «Достоверность … Меняется с `reason`», «Ссылка на символ — `путь#Тип::метод`»). v11 (M8.7 §5.1)
+/// — перечень поиска «решения, причины, сбои, незнакомый код», режим `propose` в строке идей,
+/// «Итог исследования → `insight`, пользователю — `zam report`», `hypothesis`/`theorem` в строке
+/// `axiom`, «новый тип файла» у `memory_recall`, «В конце задачи — суть» (протокол: разделы
+/// «Поиск», «Идеи», «Отчёты», «Решения и противоречия», «После сжатия…», «Вехи и задача»).
+const MOVED_TO_GUIDE: [&str; 34] = [
+    // v11 (M8.7)
+    "решения, причины, сбои, незнакомый код",
+    "they lack decisions, reasons, failures, unfamiliar code",
+    "режим `propose` — предлагай",
+    "in `propose` mode — propose",
+    "Итог исследования → `insight`",
+    "Research outcome — `zam report`",
+    "`hypothesis`/`theorem`",
+    "новый тип файла",
+    "new file type",
+    "В конце задачи",
+    "At task end",
+    "`zam code sym`",
     // v9 (M8.3): выжимка и фокус — только в протоколе
     "memory_cache_put",
     "`focus`",
@@ -69,14 +86,47 @@ const MOVED_TO_GUIDE: [&str; 22] = [
     "in chat",
 ];
 
-/// Строка идей блока v8 (M6.5 §8; с v10 — «идеи человека»): идеи человека агент разбирает сам
-/// (action=review) после текущего шага; в режиме `propose` — предлагает, решает человек. `action=review` — без обратных
-/// кавычек, как в строке-указании дайджеста: с ними и «когда закончишь текущий шаг» худший случай
-/// теста — 505 токенов ru (501 en) > 500.
-const IDEA_LINE_RU: &str = "- Идея → `idea`; идеи человека разбирай сам (action=review) \
-     после текущего шага; режим `propose` — предлагай, решает человек.\n";
-const IDEA_LINE_EN: &str = "- Idea → `idea`; review human ideas yourself (action=review) \
-     after the current step; in `propose` mode — propose, the human decides.\n";
+/// Строки блока v11 (M8.7 §5.1, «событие → действие»): ru и en синхронны. Строка идей (v8: идеи
+/// человека агент разбирает сам, `action=review` без обратных кавычек — как в строке-указании
+/// дайджеста) с v11 слита со строкой вопроса; режим `propose` — в протоколе.
+const V11_LINES_RU: [&str; 10] = [
+    "- Опора — подсказки хуков; мало — `memory_search` → `memory_read`.\n",
+    "- Многошаговая работа → `task`; веха (этап сделан, прогон начат или завершён, ждёшь \
+     человека) → сразу `status` и `next_step`.\n",
+    "- Замер → `insight` experiment; ловушка, сбой → gotcha|failure, триггер `command_regex` — \
+     до команды, `error_regex` — после.\n",
+    "- Выбор → decision; изменение → `changelog`; CHANGELOG.md и документы — в ключевых точках \
+     (`zam changes flush`).\n",
+    "- `memory_log <kind>` пишет, `memory_update_entry` с `rev` правит; устарело → \
+     supersede/retract.\n",
+    "- Вопрос человеку → `question`, ответ → `answer`; идея → `idea`, идеи человека разбирай сам \
+     (action=review) после текущего шага.\n",
+    "- Код — `refs.files`, `zam code map|sym`; новое понятие → `term`.\n",
+    "- `axiom` — только по слову пользователя; несогласен — `contradicts` и скажи ему.\n",
+    "- Секреты, хосты → `memory_vault`; задачи, итоги, ловушки — только здесь, не во встроенной \
+     памяти агента.",
+    "- Нет строк `ZeroAIMemory:` — сам `memory_recall` (session_start, recovery, post_tool, \
+     brief).\n",
+];
+const V11_LINES_EN: [&str; 10] = [
+    "- Hook hints first; if not enough — `memory_search` → `memory_read`.\n",
+    "- Multi-step work → `task`; milestone (stage done, run started or finished, waiting for the \
+     human) → `status` and `next_step` at once.\n",
+    "- Measurement → `insight` experiment; gotcha, failure → gotcha|failure, trigger \
+     `command_regex` — before the command, `error_regex` — after.\n",
+    "- Choice → decision; change → `changelog`; CHANGELOG.md and docs — at key points \
+     (`zam changes flush`).\n",
+    "- `memory_log <kind>` writes, `memory_update_entry` with `rev` edits; outdated → \
+     supersede/retract.\n",
+    "- Question for the human → `question`, answer → `answer`; idea → `idea`, review human ideas \
+     yourself (action=review) after the current step.\n",
+    "- Code — `refs.files`, `zam code map|sym`; new concept → `term`.\n",
+    "- `axiom` — only on the user's word; if you disagree — `contradicts` and tell the user.\n",
+    "- Secrets, hosts → `memory_vault`; tasks, outcomes, gotchas — only here, not in the agent's \
+     built-in memory.",
+    "- No `ZeroAIMemory:` lines — call `memory_recall` (session_start, recovery, post_tool, \
+     brief).\n",
+];
 /// Строка идей блоков v6–v7 (M5.7): с v8 её нет — правило «без ответа «начать» не начинай»
 /// осталось в протоколе для режима `propose` (раздел «Идеи»).
 const IDEA_LINE_V7: [&str; 2] = [
@@ -84,12 +134,13 @@ const IDEA_LINE_V7: [&str; 2] = [
     "start it only after the human answers “start”",
 ];
 
-/// Блок v10 (M8.5, буфер изменений: CHANGELOG.md и документы — в ключевых точках) в худшем
-/// случае теста — не больше 500 токенов bge-m3 (ru и en): строка кода — перечень команд, строка
-/// `axiom` без «`certainty` меняй …», строка идей — разбор агентом (v8); строки поиска с `focus`
-/// и `memory_cache_put` (v7) нет.
+/// Блок v11 (M8.7 §5.1, «событие → действие»: веха → `status` и `next_step`, замер →
+/// experiment, ловушка → `command_regex`/`error_regex`, одна память, без хуков — `memory_recall`)
+/// в худшем случае теста — не больше 500 токенов bge-m3 (ru и en; при выпуске — 497 и 495); строки
+/// v10 — CHANGELOG.md и документы в ключевых точках, перечень команд кода, `axiom` без «`certainty`
+/// меняй …», разбор идей агентом — на месте; строки поиска с `focus` и `memory_cache_put` (v7) нет.
 #[tokio::test]
-async fn agent_setup_block_v10_under_500_tokens_ru_en() {
+async fn agent_setup_block_v11_under_500_tokens_ru_en() {
     let Some(counter) = common::ml::bge_counter() else {
         return;
     };
@@ -129,30 +180,22 @@ async fn agent_setup_block_v10_under_500_tokens_ru_en() {
                     .await;
                     let block = j["block"].as_str().unwrap();
                     assert!(
-                        block.starts_with("<!-- zeroaimemory:begin v10 -->\n"),
+                        block.starts_with("<!-- zeroaimemory:begin v11 -->\n"),
                         "{block}"
                     );
-                    // строка v9 (M8.3; с v10 — короче): опора на подсказки хуков, поиск — по
-                    // нужде
-                    let search = if lang == "ru" {
-                        "- Опора — подсказки хуков; мало — `memory_search` → `memory_read`: \
-                         решения, причины, сбои, незнакомый код.\n"
+                    // строки v11 (M8.7 §5.1) — все, в порядке шаблона
+                    let lines = if lang == "ru" {
+                        V11_LINES_RU
                     } else {
-                        "- Hook hints first; if they lack decisions, reasons, failures, \
-                         unfamiliar code — `memory_search` → `memory_read`.\n"
+                        V11_LINES_EN
                     };
-                    assert!(block.contains(search), "{block}");
-                    // строка v10 (M8.5): запись — в конце задачи, изменение — `changelog` в
-                    // память, CHANGELOG.md и документы — только в ключевых точках
-                    let changes = if lang == "ru" {
-                        "изменение → `changelog`; CHANGELOG.md и документы — в ключевых точках \
-                         (`zam changes flush`).\n"
-                    } else {
-                        "change → `changelog`; CHANGELOG.md and docs — at key points \
-                         (`zam changes flush`).\n"
-                    };
-                    assert!(block.contains(changes), "{block}");
-                    assert!(block.contains(search), "{block}");
+                    let mut at = 0;
+                    for l in lines {
+                        let p = block[at..]
+                            .find(l)
+                            .unwrap_or_else(|| panic!("{lang}: нет «{l}» после {at}: {block}"));
+                        at += p + l.len();
+                    }
                     // подставлены реальные адрес, GUID и имя решения (решение контроллера T11-c)
                     assert!(
                         block.contains(&format!(
@@ -164,45 +207,12 @@ async fn agent_setup_block_v10_under_500_tokens_ru_en() {
                     let guid = j["solution"]["agent_solution_id"].as_str().unwrap();
                     assert!(block.contains(guid), "{block}");
                     assert!(block.contains(shown.as_str()), "{block}");
-                    // строка v4 (M5.5): итог для пользователя — отчёт, выводы для себя — insight;
-                    // ru и en синхронны (финальное ревью M5.5: en без `<file.md>`)
-                    let report = if lang == "ru" {
-                        "- Итог исследования → `insight`, пользователю — `zam report`."
-                    } else {
-                        "- Research outcome — `zam report` for the user, `insight` for \
-                         yourself."
-                    };
-                    assert!(block.contains(report), "{block}");
-                    // строка v5 (M5.6) — карта и карточка символа; адрес символа
-                    // `путь#Тип::метод` с v7 — в протоколе (раздел «Карта кода»); v9 — перечень
-                    let code = if lang == "ru" {
-                        "- Код — `refs.files`, `zam code map`, `zam code sym`; новое понятие → \
-                         `term`.\n"
-                    } else {
-                        "- Code — `refs.files`, `zam code map`, `zam code sym`; new concept → \
-                         `term`.\n"
-                    };
-                    assert!(block.contains(code), "{block}");
-                    // строка v8 (M6.5 §8): новые идеи человека агент разбирает сам; строки v6–v7
-                    // «начинать — только после «начать»» нет (правило — в протоколе, `propose`)
-                    let idea = if lang == "ru" {
-                        IDEA_LINE_RU
-                    } else {
-                        IDEA_LINE_EN
-                    };
-                    assert!(block.contains(idea), "{block}");
+                    // строки v6–v7 «начинать — только после «начать»» нет (правило — в
+                    // протоколе, режим `propose`)
                     for old in IDEA_LINE_V7 {
                         assert!(!block.contains(old), "{old}: {block}");
                     }
-                    // строка `axiom` (v7): без «`certainty` меняй с `reason`» — она в протоколе
-                    let axiom = if lang == "ru" {
-                        "несогласен — `hypothesis`/`theorem` с `contradicts` и скажи ему.\n"
-                    } else {
-                        "if you disagree — `hypothesis`/`theorem` with `contradicts` and tell \
-                         the user.\n"
-                    };
-                    assert!(block.contains(axiom), "{block}");
-                    // перенесены в протокол (M5.6, M5.7, M6): их в блоке нет
+                    // перенесены в протокол (M5.6, M5.7, M6, M8.7): их в блоке нет
                     for moved in MOVED_TO_GUIDE {
                         assert!(!block.contains(moved), "{moved}: {block}");
                     }
@@ -229,10 +239,10 @@ async fn agent_setup_block_v10_under_500_tokens_ru_en() {
 async fn agent_setup_contains_axiom_rule_and_rev_rule() {
     let a = api("agent-setup-rules", |_| {}).await;
     let ru = setup(&a, &a.token, "agent=claude").await;
-    assert_eq!(ru["version"], 10);
+    assert_eq!(ru["version"], 11);
     assert_eq!(ru["lang"], "ru");
     let b = ru["block"].as_str().unwrap();
-    assert!(b.starts_with("<!-- zeroaimemory:begin v10 -->\n"), "{b}");
+    assert!(b.starts_with("<!-- zeroaimemory:begin v11 -->\n"), "{b}");
     assert!(b.ends_with("<!-- zeroaimemory:end -->\n"), "{b}");
     assert!(
         b.contains("ZeroAIMemoryUrl=http://memory.lan:7700\n"),
@@ -240,53 +250,29 @@ async fn agent_setup_contains_axiom_rule_and_rev_rule() {
     );
     for want in [
         "`axiom` — только по слову пользователя",
-        "`hypothesis`/`theorem` с `contradicts`",
+        "несогласен — `contradicts` и скажи ему",
         "`memory_update_entry` с `rev` правит; устарело → supersede/retract.\n",
-        // облегчённый протокол v9 (M8.3): опора на подсказки хуков, поиск — по нужде, запись —
-        // в конце задачи и только суть; v10 (M8.5): CHANGELOG.md и документы — в ключевых точках
-        "- Опора — подсказки хуков; мало — `memory_search` → `memory_read`",
-        "- В конце задачи — суть: ловушка, сбой → `insight` gotcha|failure с триггерами; \
-         выбор → decision; изменение → `changelog`; CHANGELOG.md и документы — в ключевых \
-         точках (`zam changes flush`).\n",
         "неясно — протокол `zam guide`.",
-        "`memory_vault`",
-        "`memory_recall`: новый тип файла, ошибка",
-        // правила v3 (M4.5 §11), строки задач и вопросов слиты в v6 (M5.7); многошаговая — v9
-        "- Многошаговая задача → `task` (`status` с `next_step`); вопрос человеку → \
-         `question`, ответ → `answer`.\n",
-        // правило v8 (M6.5 §8): идеи человека разбирает агент
-        IDEA_LINE_RU,
-        "новое понятие → `term`.",
-        // правило v5 (M5.6): карта и карточка символа (адрес символа с v7 — в протоколе)
-        "Код — `refs.files`, `zam code map`, `zam code sym`",
-        "сжатие — `recovery`; субагенту — `brief`",
         // без решения — его создаст `zam init`; Rules — по настройке сервера (закрыты)
         "(создаёт `zam init`)",
-        "- Секреты, хосты → `memory_vault`.\n",
+        "не во встроенной памяти агента.\n",
     ] {
+        assert!(b.contains(want), "{want}: {b}");
+    }
+    for want in V11_LINES_RU {
         assert!(b.contains(want), "{want}: {b}");
     }
     let en = setup(&a, &a.token, "agent=codex&lang=en&rules_write=true").await;
     let b = en["block"].as_str().unwrap();
     for want in [
-        "<!-- zeroaimemory:begin v10 -->",
+        "<!-- zeroaimemory:begin v11 -->",
         "`axiom` — only on the user's word",
-        "`hypothesis`/`theorem` with `contradicts`",
-        "- Hook hints first; if they lack decisions, reasons, failures, unfamiliar code",
-        "- At task end, the essence: gotcha, failure → `insight` gotcha|failure with \
-         triggers; choice → decision; change → `changelog`; CHANGELOG.md and docs — at key \
-         points (`zam changes flush`).\n",
         "unclear — protocol `zam guide`.",
-        "`memory_update_entry` with `rev` edits; outdated → supersede/retract.\n",
-        "- Multi-step task → `task` (`status` with `next_step`); question for the human → \
-         `question`, answer → `answer`.\n",
-        IDEA_LINE_EN,
-        "- Secrets, hosts → `memory_vault`. Shared rules go to Rules.\n",
-        "new concept → `term`",
-        "Code — `refs.files`, `zam code map`, `zam code sym`",
-        "after compaction — `recovery`; for a subagent — `brief`",
-        "Shared rules go to Rules.",
+        "not in the agent's built-in memory. Shared rules go to Rules.\n",
     ] {
+        assert!(b.contains(want), "{want}: {b}");
+    }
+    for want in V11_LINES_EN {
         assert!(b.contains(want), "{want}: {b}");
     }
     // токена нет нигде в ответе
@@ -376,18 +362,20 @@ async fn agent_setup_hooks_exec_form() {
     )
     .await;
     let cmd = |kind: &str, t: u32| json!([{"hooks": [{"type": "command", "command": "zam", "args": ["hook", kind], "timeout": t}]}]);
+    // сроки у агента — M8.7 §2.1 (до M8.7 — по 2 с); `PostToolUse` видит и правку задачи и
+    // заметки через MCP (§4.2)
     let want = json!({"hooks": {
-        "SessionStart": cmd("session-start", 2),
+        "SessionStart": cmd("session-start", 15),
         // срок хука запроса — 130 с (M8.4 §3: справка препроцессинга)
         "UserPromptSubmit": cmd("prompt", 130),
         "PreToolUse": [{"matcher": "Write|Edit|MultiEdit|NotebookEdit|Bash|Agent|Task", "hooks": [{"type": "command", "command": "zam", "args": ["hook", "pre-tool"], "timeout": 1}]}],
-        "PostToolUse": [{"matcher": "Read|Write|Edit|MultiEdit|NotebookEdit|Bash|mcp__zeroaimemory__memory_log", "hooks": [{"type": "command", "command": "zam", "args": ["hook", "post-tool"], "timeout": 1}]}],
-        "PostToolUseFailure": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "zam", "args": ["hook", "post-tool"], "timeout": 2}]}],
-        "SubagentStart": cmd("subagent-start", 2),
-        "Stop": cmd("checkpoint", 2),
-        "PreCompact": cmd("checkpoint", 2),
-        "PostCompact": cmd("checkpoint", 2),
-        "SessionEnd": cmd("checkpoint", 2),
+        "PostToolUse": [{"matcher": "Read|Write|Edit|MultiEdit|NotebookEdit|Bash|mcp__zeroaimemory__memory_log|mcp__zeroaimemory__memory_update_entry|mcp__zeroaimemory__memory_write", "hooks": [{"type": "command", "command": "zam", "args": ["hook", "post-tool"], "timeout": 1}]}],
+        "PostToolUseFailure": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "zam", "args": ["hook", "post-tool"], "timeout": 5}]}],
+        "SubagentStart": cmd("subagent-start", 10),
+        "Stop": cmd("checkpoint", 10),
+        "PreCompact": cmd("checkpoint", 10),
+        "PostCompact": cmd("checkpoint", 10),
+        "SessionEnd": cmd("checkpoint", 10),
     }});
     assert_eq!(j["claude_settings"], want);
     assert!(j.get("codex_hooks").is_none(), "{j}");
@@ -499,7 +487,11 @@ async fn agent_setup_hooks_exec_form() {
     assert_eq!(h["PreToolUse"][0]["matcher"], "Bash|apply_patch");
     assert_eq!(h["PostToolUse"][0]["matcher"], "Bash|apply_patch");
     assert_eq!(h["PreToolUse"][0]["hooks"][0]["timeout"], 1);
-    assert_eq!(h["Stop"][0]["hooks"][0]["timeout"], 2);
+    // M8.7 §2.1: сроки как у Claude Code; `PostToolUse` Codex принимает и ошибку — 5 с
+    assert_eq!(h["Stop"][0]["hooks"][0]["timeout"], 10);
+    assert_eq!(h["SessionStart"][0]["hooks"][0]["timeout"], 15);
+    assert_eq!(h["SubagentStart"][0]["hooks"][0]["timeout"], 10);
+    assert_eq!(h["PostToolUse"][0]["hooks"][0]["timeout"], 5);
     // M8.4 §3: срок хука запроса — 130 с
     assert_eq!(h["UserPromptSubmit"][0]["hooks"][0]["timeout"], 130);
     assert!(h.get("PostToolUseFailure").is_none(), "{h}");
@@ -590,7 +582,7 @@ async fn template_edit_bumps_version() {
         .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let s = r.json();
-    assert_eq!(s["agent_setup"]["version"], 10);
+    assert_eq!(s["agent_setup"]["version"], 11);
     assert_eq!(s["agent_setup"]["templates"]["claude.ru"]["custom"], false);
     assert!(
         s["agent_setup"]["templates"]["codex.en"]["text"]
@@ -598,9 +590,9 @@ async fn template_edit_bumps_version() {
             .unwrap()
             .contains("{url}")
     );
-    assert!(!reminder(&a, 10).await.contains("устарел"));
+    assert!(!reminder(&a, 11).await.contains("устарел"));
 
-    // свой шаблон: версия 11, блок — свой текст с маркером v11
+    // свой шаблон: версия 12, блок — свой текст с маркером v12
     let tpl = "## Память\nZeroAIMemoryUrl={url}\nРешение: {solution}. {rules}\r\n";
     let (st, s) = admin_settings(
         &a,
@@ -608,29 +600,34 @@ async fn template_edit_bumps_version() {
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{s}");
-    assert_eq!(s["agent_setup"]["version"], 11);
+    assert_eq!(s["agent_setup"]["version"], 12);
     assert_eq!(s["agent_setup"]["templates"]["claude.ru"]["custom"], true);
     let j = setup(&a, &a.token, "agent=claude").await;
-    assert_eq!(j["version"], 11);
+    assert_eq!(j["version"], 12);
     assert_eq!(j["template_custom"], true);
     assert_eq!(
         j["block"],
-        "<!-- zeroaimemory:begin v11 -->\n## Память\nZeroAIMemoryUrl=http://memory.lan:7700\n\
+        "<!-- zeroaimemory:begin v12 -->\n## Память\nZeroAIMemoryUrl=http://memory.lan:7700\n\
          Решение: `.zeroaimemory/solution.toml` (создаёт `zam init`).\n\
          <!-- zeroaimemory:end -->\n"
     );
     // версия одна на сервер: и у других агентов и языков
     assert_eq!(
         setup(&a, &a.token, "agent=codex&lang=en").await["version"],
-        11
+        12
     );
     // /recall(session_start) сравнивает с той же версией
-    let t = reminder(&a, 10).await;
+    let t = reminder(&a, 11).await;
+    // M8.7 §5.2: «скажи пользователю»; свой шаблон без строк правил — без раздела протокола
     assert!(
-        t.contains("Блок ZeroAIMemory устарел (v10 → v11): обнови через `zam init` или WebUI"),
+        t.contains(
+            "Блок ZeroAIMemory устарел (v11 → v12): скажи пользователю — нужен `zam init` (или \
+             WebUI)."
+        ),
         "{t}"
     );
-    assert!(!reminder(&a, 11).await.contains("устарел"));
+    assert!(!t.contains("Действующий протокол"), "{t}");
+    assert!(!reminder(&a, 12).await.contains("устарел"));
 
     // тот же текст повторно — версия не меняется; другой — растёт; сброс — тоже растёт
     let (_, s) = admin_settings(
@@ -638,26 +635,26 @@ async fn template_edit_bumps_version() {
         json!({"agent_setup": {"templates": {"claude.ru": tpl}}}),
     )
     .await;
-    assert_eq!(s["agent_setup"]["version"], 11);
+    assert_eq!(s["agent_setup"]["version"], 12);
     let (_, s) = admin_settings(
         &a,
         json!({"agent_setup": {"templates": {"claude.ru": "{url} шаблон-v4-маркер", "agents.en": "{url} en"}}}),
     )
     .await;
-    assert_eq!(s["agent_setup"]["version"], 12, "один запрос — одна версия");
+    assert_eq!(s["agent_setup"]["version"], 13, "один запрос — одна версия");
     let (_, s) = admin_settings(
         &a,
         json!({"agent_setup": {"templates": {"claude.ru": null}}}),
     )
     .await;
-    assert_eq!(s["agent_setup"]["version"], 13);
+    assert_eq!(s["agent_setup"]["version"], 14);
     assert_eq!(s["agent_setup"]["templates"]["claude.ru"]["custom"], false);
     let j = setup(&a, &a.token, "agent=claude").await;
     assert!(
         j["block"]
             .as_str()
             .unwrap()
-            .starts_with("<!-- zeroaimemory:begin v13 -->\n## Память ZeroAIMemory\n")
+            .starts_with("<!-- zeroaimemory:begin v14 -->\n## Память ZeroAIMemory\n")
     );
     // сброс шаблона по умолчанию — без изменения версии
     let (_, s) = admin_settings(
@@ -665,7 +662,7 @@ async fn template_edit_bumps_version() {
         json!({"agent_setup": {"templates": {"codex.ru": null}}}),
     )
     .await;
-    assert_eq!(s["agent_setup"]["version"], 13);
+    assert_eq!(s["agent_setup"]["version"], 14);
     // сохранение текста, совпадающего с действующим (здесь — по умолчанию), версию не меняет
     // (fix round 1, M-4)
     let default_en = s["agent_setup"]["templates"]["codex.en"]["text"].clone();
@@ -674,7 +671,7 @@ async fn template_edit_bumps_version() {
         json!({"agent_setup": {"templates": {"codex.en": default_en}}}),
     )
     .await;
-    assert_eq!(s["agent_setup"]["version"], 13);
+    assert_eq!(s["agent_setup"]["version"], 14);
     assert_eq!(s["agent_setup"]["templates"]["codex.en"]["custom"], false);
 
     // неверные шаблоны и ключи — 400, токен — 403
@@ -711,7 +708,7 @@ async fn template_edit_bumps_version() {
         "текст шаблона в аудите"
     );
     assert_eq!(e[0]["details"]["reset"], true);
-    assert_eq!(e[0]["details"]["version"], 13);
+    assert_eq!(e[0]["details"]["version"], 14);
 }
 
 #[tokio::test]
@@ -778,11 +775,11 @@ async fn template_preview_renders_unsaved() {
     .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let j = r.json();
-    assert_eq!(j["version"], 10);
-    assert_eq!(j["version_next"], 11);
+    assert_eq!(j["version"], 11);
+    assert_eq!(j["version_next"], 12);
     assert_eq!(
         j["block"],
-        "<!-- zeroaimemory:begin v11 -->\nПамять: http://memory.lan:7700\n\
+        "<!-- zeroaimemory:begin v12 -->\nПамять: http://memory.lan:7700\n\
          Решение: «Пример» (`00000000-0000-0000-0000-000000000000`).\n\
          <!-- zeroaimemory:end -->\n"
     );
@@ -794,7 +791,7 @@ async fn template_preview_renders_unsaved() {
         .json();
     let def = s["agent_setup"]["templates"]["claude.ru"]["text"].clone();
     let r = preview(json!({"agent": "claude", "lang": "ru", "template": def})).await;
-    assert_eq!(r.json()["version_next"], 10, "{}", r.text());
+    assert_eq!(r.json()["version_next"], 11, "{}", r.text());
     // проверка — как у сохранения; версия не меняется
     let r = preview(json!({"agent": "claude", "lang": "ru", "template": "без адреса"})).await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
@@ -804,7 +801,7 @@ async fn template_preview_renders_unsaved() {
         .adm(Method::GET, "/api/v1/admin/settings", None, None)
         .await
         .json();
-    assert_eq!(s["agent_setup"]["version"], 10);
+    assert_eq!(s["agent_setup"]["version"], 11);
     // токен — 403
     let r = a
         .tok_h(
@@ -877,6 +874,9 @@ async fn agent_setup_claude_settings_new_events() {
         "NotebookEdit",
         "Bash",
         "mcp__zeroaimemory__memory_log",
+        // M8.7 §4.2: журнал видит правку задачи и заметки через MCP
+        "mcp__zeroaimemory__memory_update_entry",
+        "mcp__zeroaimemory__memory_write",
     ] {
         assert!(m.split('|').any(|x| x == tool), "{tool}: {m}");
     }
@@ -885,16 +885,16 @@ async fn agent_setup_claude_settings_new_events() {
     let sub = one("SubagentStart");
     assert!(sub.get("matcher").is_none(), "{sub}");
     assert_eq!(sub["hooks"][0]["args"], json!(["hook", "subagent-start"]));
-    assert_eq!(sub["hooks"][0]["timeout"], 2);
-    // прежние события — без изменений
+    assert_eq!(sub["hooks"][0]["timeout"], 10);
+    // сроки у агента — M8.7 §2.1
     assert_eq!(one("PostToolUseFailure")["matcher"], "Bash");
     for (ev, kind, timeout) in [
-        ("SessionStart", "session-start", 2),
+        ("SessionStart", "session-start", 15),
         // M8.4 §3: хук запроса ждёт справку препроцессинга — срок 130 с
         ("UserPromptSubmit", "prompt", 130),
-        ("PostToolUseFailure", "post-tool", 2),
-        ("Stop", "checkpoint", 2),
-        ("PreCompact", "checkpoint", 2),
+        ("PostToolUseFailure", "post-tool", 5),
+        ("Stop", "checkpoint", 10),
+        ("PreCompact", "checkpoint", 10),
     ] {
         let g = one(ev);
         assert_eq!(g["hooks"][0]["args"], json!(["hook", kind]), "{ev}");
@@ -919,7 +919,7 @@ async fn agent_setup_codex_hooks_new_events() {
         h["SubagentStart"][0]["hooks"][0]["command"],
         "zam hook subagent-start --agent codex"
     );
-    assert_eq!(h["SubagentStart"][0]["hooks"][0]["timeout"], 2);
+    assert_eq!(h["SubagentStart"][0]["hooks"][0]["timeout"], 10);
     assert!(h["SubagentStart"][0].get("matcher").is_none(), "{h}");
     assert_eq!(h["PreToolUse"][0]["matcher"], "Bash|apply_patch");
     assert!(h.get("PostToolUseFailure").is_none(), "{h}");
@@ -927,8 +927,8 @@ async fn agent_setup_codex_hooks_new_events() {
 }
 
 /// Снимок сессии (M6 §8а, задача 17b): Claude Code — `PostCompact` (конспект сжатия) и
-/// `SessionEnd` на `zam hook checkpoint` без matcher, `timeout` 2; Codex — `SessionEnd`
-/// (`PostCompact` у Codex без конспекта — не подключается).
+/// `SessionEnd` на `zam hook checkpoint` без matcher, `timeout` 10 (M8.7 §2.1; до M8.7 — 2); Codex
+/// — `SessionEnd` (`PostCompact` у Codex без конспекта — не подключается).
 #[tokio::test]
 async fn agent_setup_fragments_have_session_end() {
     let a = api("agent-setup-session-end", |_| {}).await;
@@ -937,7 +937,7 @@ async fn agent_setup_fragments_have_session_end() {
     for ev in ["PostCompact", "SessionEnd"] {
         assert_eq!(
             h[ev],
-            json!([{"hooks": [{"type": "command", "command": "zam", "args": ["hook", "checkpoint"], "timeout": 2}]}]),
+            json!([{"hooks": [{"type": "command", "command": "zam", "args": ["hook", "checkpoint"], "timeout": 10}]}]),
             "{ev}: {h}"
         );
     }
@@ -945,28 +945,37 @@ async fn agent_setup_fragments_have_session_end() {
     let h = &j["codex_hooks"]["hooks"];
     assert_eq!(
         h["SessionEnd"],
-        json!([{"hooks": [{"type": "command", "command": "zam hook checkpoint --agent codex", "timeout": 2}]}]),
+        json!([{"hooks": [{"type": "command", "command": "zam hook checkpoint --agent codex", "timeout": 10}]}]),
         "{h}"
     );
     assert!(h.get("PostCompact").is_none(), "{h}");
 }
 
-/// Блок v9 из M8.3 устарел (M8.5 — буфер изменений): `/recall(session_start)` напоминает обновить
-/// его до v10 — одним уведомлением; более старые блоки (v8, v7) — тоже одним, с номером текущей
-/// версии; v10 — без напоминания.
+/// Блок v10 из M8.5 устарел (M8.7 — «событие → действие»): `/recall(session_start)` напоминает
+/// одним уведомлением «скажи пользователю — нужен `zam init`» (§5.2: файлы владельца агент без
+/// просьбы не правит) и несёт раздел действующего протокола; более старые блоки (v9, v8) — тоже,
+/// с номером текущей версии; v11 — без напоминания.
 #[tokio::test]
-async fn block_version_reminder_v9_to_v10() {
-    let a = api("agent-setup-v9-v10", |_| {}).await;
-    for old in [9, 8, 7] {
+async fn block_version_reminder_v10_to_v11() {
+    let a = api("agent-setup-v10-v11", |_| {}).await;
+    for old in [10, 9, 8] {
         let t = reminder(&a, old).await;
-        let want =
-            format!("Блок ZeroAIMemory устарел (v{old} → v10): обнови через `zam init` или WebUI");
+        let want = format!(
+            "Блок ZeroAIMemory устарел (v{old} → v11): скажи пользователю — нужен `zam init` (или \
+             WebUI); до обновления работай по разделу «Действующий протокол»."
+        );
         assert_eq!(t.matches(want.as_str()).count(), 1, "{t}");
-        assert_eq!(t.matches("устарел").count(), 1, "{t}");
+        assert_eq!(t.matches("Блок ZeroAIMemory устарел").count(), 1, "{t}");
+        assert_eq!(
+            t.matches("### Действующий протокол (v11)\n").count(),
+            1,
+            "{t}"
+        );
+        assert!(!t.contains("обнови через `zam init`"), "{t}");
     }
-    assert!(!reminder(&a, 10).await.contains("устарел"));
-    assert_eq!(zam_core::AGENT_BLOCK_VERSION, 10);
-    assert_eq!(setup(&a, &a.token, "agent=claude").await["version"], 10);
+    assert!(!reminder(&a, 11).await.contains("устарел"));
+    assert_eq!(zam_core::AGENT_BLOCK_VERSION, 11);
+    assert_eq!(setup(&a, &a.token, "agent=claude").await["version"], 11);
 }
 
 /// Протокол v7 (M6 §13, задача 13a): раздел «Фокусное чтение», правило отвергнутых подходов в
@@ -2283,12 +2292,14 @@ async fn agent_setup_kimi_fragments() {
     };
     assert_eq!(ev("SessionStart"), "zam hook session-start --agent kimi");
     assert_eq!(ev("UserPromptSubmit"), "zam hook prompt --agent kimi");
-    // M8.4 §3: срок хука запроса — 130 с, у прочих — прежние 1–2 с
+    // сроки — как у Claude Code: M8.4 §3 (запрос — 130 с) и M8.7 §2.1
     for h in hooks {
-        let want = if h["event"].as_str() == Some("UserPromptSubmit") {
-            130
-        } else {
-            h["timeout"].as_integer().unwrap().min(2)
+        let want = match h["event"].as_str().unwrap() {
+            "UserPromptSubmit" => 130,
+            "SessionStart" => 15,
+            "SubagentStart" | "Stop" | "PreCompact" | "PostCompact" | "SessionEnd" => 10,
+            "PostToolUseFailure" => 5,
+            _ => 1,
         };
         assert_eq!(h["timeout"].as_integer(), Some(want), "{h:?}");
     }
@@ -2308,9 +2319,13 @@ async fn agent_setup_kimi_fragments() {
             .and_then(|m| m.as_str())
     };
     assert_eq!(matcher("PreToolUse"), Some("^(Write|Edit|Bash)$"));
+    // M8.7 §4.2: и правка задачи и заметки через MCP
     assert_eq!(
         matcher("PostToolUse"),
-        Some("^(Read|Write|Edit|Bash|mcp__zeroaimemory__memory_log)$")
+        Some(
+            "^(Read|Write|Edit|Bash|mcp__zeroaimemory__memory_log|\
+             mcp__zeroaimemory__memory_update_entry|mcp__zeroaimemory__memory_write)$"
+        )
     );
     assert_eq!(matcher("PostToolUseFailure"), Some("^Bash$"));
     assert_eq!(matcher("SessionStart"), None);

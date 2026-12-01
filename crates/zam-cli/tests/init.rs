@@ -239,13 +239,14 @@ fn init_creates_solution_block_hooks_mcp() {
         s["hooks"]["PreToolUse"][0]["hooks"][0],
         json!({"type": "command", "command": "zam", "args": ["hook", "pre-tool"], "timeout": 1})
     );
+    // сроки у агента — шаблон сервера (M8.7 §2.1)
     for (ev, timeout) in [
-        ("SessionStart", 2),
+        ("SessionStart", 15),
         // M8.4 §3: хук запроса ждёт справку препроцессинга — срок 130 с
         ("UserPromptSubmit", 130),
-        ("PostToolUseFailure", 2),
-        ("Stop", 2),
-        ("PreCompact", 2),
+        ("PostToolUseFailure", 5),
+        ("Stop", 10),
+        ("PreCompact", 10),
     ] {
         assert_eq!(s["hooks"][ev][0]["hooks"][0]["command"], "zam", "{ev}");
         assert_eq!(s["hooks"][ev][0]["hooks"][0]["timeout"], timeout, "{ev}");
@@ -386,7 +387,7 @@ fn init_is_idempotent_and_preserves_foreign_text_and_hooks() {
         1,
         "наш прежний хук заменён, а не продублирован: {s}"
     );
-    assert_eq!(stop[0]["hooks"][0]["timeout"], 2);
+    assert_eq!(stop[0]["hooks"][0]["timeout"], 10);
     assert_eq!(s["permissions"], settings["permissions"]);
     assert_eq!(s["model"], "opus");
     let text = p.read(".claude/settings.json");
@@ -462,7 +463,7 @@ fn init_codex_writes_codex_hooks() {
         h["hooks"]["UserPromptSubmit"][0]["hooks"][0]["timeout"],
         130
     );
-    assert_eq!(h["hooks"]["SessionStart"][0]["hooks"][0]["timeout"], 2);
+    assert_eq!(h["hooks"]["SessionStart"][0]["hooks"][0]["timeout"], 15);
     assert_eq!(h["hooks"]["PreToolUse"][0]["matcher"], "Bash|apply_patch");
     assert!(h["hooks"].get("PostToolUseFailure").is_none(), "{h}");
     assert!(
@@ -1043,7 +1044,9 @@ fn init_merges_new_events_idempotent() {
     assert_eq!(
         ours_in(&s, "PostToolUse"),
         [(
-            "Read|Write|Edit|MultiEdit|NotebookEdit|Bash|mcp__zeroaimemory__memory_log".to_string(),
+            "Read|Write|Edit|MultiEdit|NotebookEdit|Bash|mcp__zeroaimemory__memory_log|\
+             mcp__zeroaimemory__memory_update_entry|mcp__zeroaimemory__memory_write"
+                .to_string(),
             "post-tool".to_string()
         )]
     );
@@ -1172,7 +1175,8 @@ fn init_replaces_v2_handlers() {
         (
             "PostToolUse",
             vec![(
-                "Read|Write|Edit|MultiEdit|NotebookEdit|Bash|mcp__zeroaimemory__memory_log"
+                "Read|Write|Edit|MultiEdit|NotebookEdit|Bash|mcp__zeroaimemory__memory_log|\
+                 mcp__zeroaimemory__memory_update_entry|mcp__zeroaimemory__memory_write"
                     .to_string(),
                 "post-tool",
             )],
@@ -2647,7 +2651,7 @@ fn init_kimi_agents_md_mcp_and_user_hooks() {
         })
         .count();
     assert_eq!(ours, 10, "{text}");
-    // M8.4 §3: срок хука запроса — 130 с, прочие наши — прежние 1–2 с
+    // M8.4 §3: срок хука запроса — 130 с; прочие наши — по таблице M8.7 §2.1 (1–15 с)
     for h in hooks.iter().filter(|h| {
         h["command"]
             .as_str()
@@ -2657,7 +2661,7 @@ fn init_kimi_agents_md_mcp_and_user_hooks() {
         if h["event"].as_str() == Some("UserPromptSubmit") {
             assert_eq!(t, 130, "{text}");
         } else {
-            assert!((1..=2).contains(&t), "{text}");
+            assert!((1..=15).contains(&t), "{text}");
         }
     }
     for h in hooks {

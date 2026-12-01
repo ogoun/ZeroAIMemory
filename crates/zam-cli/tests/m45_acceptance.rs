@@ -639,9 +639,12 @@ fn compact_recovers_task_and_journal() {
         "checkpoint",
         &p.ev("PreCompact", S, json!({"trigger": "auto"})),
     ));
-    let task_line = format!(
-        "ZeroAIMemory: [in_progress] Перенести кэш выжимок в SQLite — далее: дописать миграцию 0019 — {k}"
-    );
+    // строка задачи сессии в пакете восстановления — с временем шага (M8.7 §3.3): «(шаг от
+    // <YYYY-MM-DD HH:MM> UTC)» перед ссылкой
+    let task_line =
+        "ZeroAIMemory: [in_progress] Перенести кэш выжимок в SQLite — далее: дописать миграцию 0019 \
+         (шаг от ";
+    let task_tail = format!(" UTC) — {k}");
     let c = p.session_start_until("claude", S, "compact", |c| c.contains("До сжатия"));
     let at = c
         .find(
@@ -650,8 +653,12 @@ fn compact_recovers_task_and_journal() {
         .unwrap_or_else(|| panic!("нет сводки журнала: {c}"));
     assert!(c.contains("### Задачи"), "{c}");
     let t = c
-        .find(&task_line)
+        .find(task_line)
         .unwrap_or_else(|| panic!("нет задачи: {c}"));
+    assert!(
+        c[t..].lines().next().is_some_and(|l| l.ends_with(&task_tail)),
+        "{c}"
+    );
     assert!(t < at, "сервер — первым, сводка — в конце: {c}");
     assert!(
         c[at..].contains("cannot find value") && c[at..].contains("исправлены: "),
@@ -691,7 +698,11 @@ fn compact_recovers_task_and_journal() {
         ok(&p.hook_as("codex", "post-tool", &v));
     }
     let c = p.session_start_until("codex", X, "compact", |c| c.contains("До сжатия"));
-    assert!(c.contains(&task_line), "{c}");
+    // задача не этой сессии — строка без времени шага
+    let other_line = format!(
+        "ZeroAIMemory: [in_progress] Перенести кэш выжимок в SQLite — далее: дописать миграцию 0019 — {k}"
+    );
+    assert!(c.contains(&other_line), "{c}");
     let at = c
         .find("ZeroAIMemory: До сжатия в этой сессии: правились src/cache.rs; ошибки: 1")
         .unwrap_or_else(|| panic!("нет сводки Codex: {c}"));

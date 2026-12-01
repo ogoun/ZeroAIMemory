@@ -5,8 +5,20 @@
 //! POST /recall {event, session_id?, solution?, area?, prompt?, error?, tool?, budget_tokens?,
 //!               agent_block_version?, task?, parent_id?, timeout_ms?, limit?, rules_in_budget?}
 //!   → 200 {text, items: [{id, kind, title, certainty, reason, age_days?}], tokens,
-//!          rules_tokens, timings, warnings, hooks?, ideas?, holdout?}
+//!          rules_tokens, timings, warnings, hooks?, ideas?, holdout?, agent_block?}
 //! ```
+//!
+//! - **дисциплина задачи и протокол** (M8.7 §3.3, §5.2): у `session_start` (любой `source`) и
+//!   `recovery` — первыми в `### Задачи` до [`STALE_TASK_LINES_MAX`] строк-действий
+//!   [`stale_task_line`] о задачах сессии ([`zam_store::session_tasks`]) `in_progress`, чей
+//!   `updated_at` раньше последнего обращения сессии до запроса больше чем на
+//!   `recall.task_stale_min` (стойкость обязательных строк; раздел снимка строку такой задачи не
+//!   повторяет); в пакете восстановления строка задачи сессии — с `(шаг от <YYYY-MM-DD HH:MM>
+//!   UTC)`. Блок клиента устарел — напоминание [`block_outdated_line`] («скажи пользователю —
+//!   нужен `zam init`») и раздел `### Действующий протокол (vN)` — текст действующего блока без
+//!   заголовка, адреса и решения (резерв сверх бюджета, как Rules). Ответ `session_start` и
+//!   `recovery` несёт `agent_block: {current, outdated}` — версию блока сервера и признак
+//!   устаревшего блока клиента (для `systemMessage` хука, §4.5);
 //!
 //! - `text` — готовый Markdown для `additionalContext`; пусто — тишина. Каждая подсказка — строка
 //!   `ZeroAIMemory: <заголовок> [<вид>·<cert>] i:<id>` (M6 §4.3; у заметки — `n:<id>`, у
@@ -51,7 +63,8 @@
 //!   других сессий, окна — от начала суток UTC, в тексте нет возраста): напоминание об
 //!   устаревшем блоке инструкции
 //!   (`agent_block_version` меньше версии сервера [`crate::agent_setup::current_version`] —
-//!   `max(AGENT_BLOCK_VERSION, версия шаблонов)`), ожидающие запросы доступа к решениям
+//!   `max(AGENT_BLOCK_VERSION, версия шаблонов)`; с M8.7 — и раздел действующего протокола,
+//!   см. выше), ожидающие запросы доступа к решениям
 //!   пользователя (`access_requests_pending`), `### Задачи` (M4.5 §3: задачи `in_progress` и
 //!   `blocked` решения и Knowledge и `open` с живым захватом `claim` (задача 8a), до
 //!   `recall.digest_entries` (5), захваченные сессией запроса — первыми, затем `in_progress` и
@@ -678,14 +691,14 @@ struct RulesFit<'c> {
 }
 
 impl<'c> RulesFit<'c> {
-    /// Раздел-резерв упаковки; нет — `None`.
+    /// Раздел-резерв Rules упаковки ([`rules_reserved_at`]); нет — `None`.
     fn of(
         packed: &[Section],
         picked: &[Vec<&'c Cand>],
         short: &HashMap<TargetRef, RuleShort>,
         hidden: usize,
     ) -> Option<Self> {
-        let ri = packed.iter().position(|s| s.reserved)?;
+        let ri = rules_reserved_at(packed)?;
         Some(Self::at(ri, packed, picked, short, hidden))
     }
 
@@ -786,6 +799,15 @@ impl<'c> RulesFit<'c> {
         self.hidden += 1;
         true
     }
+}
+
+/// Раздел-резерв Rules упаковки: резерв с заголовком [`SECTION_RULES`]. Резерв не один: строка
+/// карты кода и с M8.7 — раздел действующего протокола ([`SECTION_PROTOCOL`], §5.2) тоже вне
+/// бюджета, поэтому «первый резерв» Rules уже не означает.
+fn rules_reserved_at(packed: &[Section]) -> Option<usize> {
+    packed
+        .iter()
+        .position(|s| s.reserved && s.title.as_deref() == Some(SECTION_RULES))
 }
 
 /// Текст L1 блока правила — строки под строкой правила.
@@ -1226,8 +1248,9 @@ fn masked_clip(s: &str, max: usize) -> String {
 /// свободный текст до 1000 символов (туда попадают команды с ключами): секреты маскируются, как
 /// в L1 правил и ответах (финальное ревью M4.5, M-2); заголовок — тоже, и до
 /// [`TASK_TITLE_CHARS`] символов, как в строке открытых задач (финальное ревью M6.6, Minor 3).
-/// `claim` — пометка захвата у `open`: `[open · <пометка>]`.
-fn task_block(e: &Entry, claim: Option<&str>) -> String {
+/// `claim` — пометка захвата у `open`: `[open · <пометка>]`. `step` — задача этой сессии в пакете
+/// восстановления (M8.7 §3.3): перед ссылкой — `(шаг от <YYYY-MM-DD HH:MM> UTC)` по `updated_at`.
+fn task_block(e: &Entry, claim: Option<&str>, step: bool) -> String {
     let t = zam_store::TaskData::from_stored(&e.data);
     let status = e.status.map_or("open", EntryStatus::as_str);
     let status = match claim {
@@ -1239,6 +1262,9 @@ fn task_block(e: &Entry, claim: Option<&str>) -> String {
     if let Some(n) = &t.next_step {
         let n = masked_clip(n, TASK_LINE_TEXT_CHARS);
         s.push_str(&format!(" — далее: {n}"));
+    }
+    if step {
+        s.push_str(&format!(" (шаг от {} UTC)", utc_minutes(e.updated_at)));
     }
     s.push_str(&format!(" — {}", entry_ref(e)));
     if e.status == Some(EntryStatus::Blocked)
@@ -1263,13 +1289,15 @@ const CLAIMED_PARENT: &str = "захвачена родительской сес
 /// (`claim` статус не меняет — без них захваченная задача не видна): захваченные сессией
 /// запроса — первыми, затем `in_progress`/`blocked`, затем `open`, захваченные другими; внутри —
 /// недавно менявшиеся первыми. У `open` в строке — пометка захвата ([`CLAIMED_MINE`],
-/// [`CLAIMED_OTHER`]).
+/// [`CLAIMED_OTHER`]); у задач `step` (задачи сессии в пакете восстановления, M8.7 §3.3) — время
+/// шага ([`task_block`]).
 async fn task_cands(
     health: &mut Health<'_>,
     deadline: &mut Deadline,
     spaces: &[(usize, Id)],
     session: Option<&str>,
     mine_mark: &'static str,
+    step: &HashSet<Id>,
 ) -> Result<Vec<Cand>, ApiError> {
     let now = zam_store::time::now();
     let claimed = |e: &Entry| {
@@ -1306,10 +1334,99 @@ async fn task_cands(
                 Some(_) => CLAIMED_OTHER,
                 None => CLAIMED_ANY,
             });
-            c.block = task_block(e, mark);
+            c.block = task_block(e, mark, step.contains(&e.id));
             c
         })
         .collect())
+}
+
+/// Время в строках о шаге задачи (M8.7 §3.3): `YYYY-MM-DD HH:MM` UTC — абсолютное, дайджест
+/// остаётся детерминирован по состоянию базы.
+fn utc_minutes(t: jiff::Timestamp) -> String {
+    t.to_zoned(jiff::tz::TimeZone::UTC)
+        .strftime("%Y-%m-%d %H:%M")
+        .to_string()
+}
+
+/// Строк-действий о застое задачи сессии в разделе `### Задачи` (M8.7 §3.3).
+pub const STALE_TASK_LINES_MAX: usize = 2;
+
+/// Строка-действие о застое задачи сессии (M8.7 §3.3): заголовок — без секретов и до
+/// [`TASK_TITLE_CHARS`] символов, время шага — [`utc_minutes`].
+pub fn stale_task_line(id: Id, title: &str, step_at: jiff::Timestamp) -> String {
+    format!(
+        "ZeroAIMemory: ⚠ задача k:{id} «{}» — шаг не обновлялся с {} UTC, а сессия работала \
+         после — обнови status и next_step (memory_update_entry action=status; без MCP — zam \
+         task status).",
+        masked_clip(title, TASK_TITLE_CHARS),
+        utc_minutes(step_at)
+    )
+}
+
+/// Задачи сессии запроса в дайджесте и пакете восстановления (M8.7 §3.3).
+#[derive(Default)]
+struct OwnTasks {
+    /// Строки-действия о застое — первыми в разделе `### Задачи`.
+    stale_lines: Vec<String>,
+    /// Задачи этих строк: раздел снимка их строку `задача k:… не обновлялась` не повторяет.
+    stale_ids: HashSet<Id>,
+    /// Задачи сессии (`session_tasks`): в пакете восстановления их строки — с временем шага.
+    ids: HashSet<Id>,
+}
+
+/// Задачи сессии `session` ([`zam_store::session_tasks`], пространства `spaces` — решение и
+/// Knowledge запроса) и строки-действия о застое (M8.7 §3.3): задача `in_progress`, чей
+/// `updated_at` раньше последнего обращения сессии до этого запроса (`last_seen` — строка сессии,
+/// прочитанная до касания) больше чем на `recall.task_stale_min`; до [`STALE_TASK_LINES_MAX`]
+/// строк в порядке задач сессии (недавно менявшиеся первыми). Без сессии или её строки — пусто.
+async fn own_tasks(
+    st: &AppState,
+    health: &mut Health<'_>,
+    deadline: &mut Deadline,
+    spaces: &[(usize, Id)],
+    session: Option<&str>,
+    last_seen: Option<jiff::Timestamp>,
+) -> Result<OwnTasks, ApiError> {
+    let mut out = OwnTasks::default();
+    let Some(sid) = session else {
+        return Ok(out);
+    };
+    let now = zam_store::time::now();
+    let mut tasks: Vec<zam_store::SessionTask> = Vec::new();
+    for (i, db, ids) in live_targets(health, |i, _| spaces_of(spaces, i)) {
+        let Some(r) = deadline
+            .step(zam_store::session_tasks(
+                &db,
+                &ids,
+                sid,
+                now,
+                zam_store::SESSION_TASKS_MAX,
+            ))
+            .await
+        else {
+            break;
+        };
+        if let Some(rows) = health.soft(i, r)? {
+            tasks.extend(rows);
+        }
+    }
+    tasks.sort_by_key(|t| std::cmp::Reverse((t.updated_at, t.id)));
+    tasks.truncate(zam_store::SESSION_TASKS_MAX);
+    out.ids = tasks.iter().map(|t| t.id).collect();
+    let Some(seen) = last_seen else {
+        return Ok(out);
+    };
+    let stale = jiff::SignedDuration::from_mins(i64::from(st.cfg.recall.task_stale_min));
+    for t in tasks
+        .iter()
+        .filter(|t| t.status == EntryStatus::InProgress && t.updated_at + stale < seen)
+        .take(STALE_TASK_LINES_MAX)
+    {
+        out.stale_lines
+            .push(stale_task_line(t.id, &t.title, t.updated_at));
+        out.stale_ids.insert(t.id);
+    }
+    Ok(out)
 }
 
 /// Строка ответа на вопрос: `ZeroAIMemory: ответ на «<вопрос>»: <ответ> — q:<id> → i:<решение>`.
@@ -1522,9 +1639,96 @@ async fn environment_cands(
         .collect())
 }
 
+/// Версия блока инструкции у клиента и на сервере (`session_start`, `recovery`): напоминание и
+/// раздел действующего протокола дайджеста (M8.7 §5.2), поле ответа `agent_block`.
+#[derive(Debug, Clone, Copy)]
+struct BlockState {
+    /// Версия сервера: `max(AGENT_BLOCK_VERSION, версия шаблонов)` (та же, что `GET /agent-setup`).
+    current: u32,
+    /// `agent_block_version` запроса.
+    client: Option<u32>,
+}
+
+impl BlockState {
+    /// Блок клиента старее сервера (без версии в запросе — нет).
+    fn outdated(&self) -> bool {
+        self.client.is_some_and(|v| v < self.current)
+    }
+
+    /// Поле ответа `agent_block: {current, outdated}` (M8.7 §4.5: клиент выводит человеку
+    /// `systemMessage` «обновите подключение»).
+    fn to_json(self) -> Value {
+        json!({"current": self.current, "outdated": self.outdated()})
+    }
+}
+
+/// Версия блока сервера для `session_start` и `recovery` (решение контроллера T11-a); сбой чтения
+/// настроек ответ не валит — версия сборки.
+async fn block_state(st: &AppState, req: &RecallReq) -> Option<BlockState> {
+    if !matches!(req.event, Event::SessionStart | Event::Recovery) {
+        return None;
+    }
+    let current = match crate::agent_setup::current_version(&st.system).await {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!(error = %e, "версия блока инструкции не прочитана");
+            AGENT_BLOCK_VERSION
+        }
+    };
+    Some(BlockState {
+        current,
+        client: req.agent_block_version,
+    })
+}
+
+/// Напоминание об устаревшем блоке (M8.7 §5.2): агент не правит файлы владельца без его просьбы —
+/// он говорит пользователю, что нужен `zam init`, а до обновления работает по разделу
+/// [`SECTION_PROTOCOL`] (`protocol` — раздел есть: у своего шаблона администратора без строк,
+/// кроме заголовка, адреса и решения, его нет).
+pub fn block_outdated_line(client: u32, current: u32, protocol: bool) -> String {
+    let tail = if protocol {
+        "; до обновления работай по разделу «Действующий протокол»"
+    } else {
+        ""
+    };
+    format!(
+        "ZeroAIMemory: Блок ZeroAIMemory устарел (v{client} → v{current}): скажи пользователю — \
+         нужен `zam init` (или WebUI){tail}."
+    )
+}
+
+/// Заголовок раздела действующего протокола (M8.7 §5.2) — с номером версии: `### Действующий
+/// протокол (v11)`.
+pub const SECTION_PROTOCOL: &str = "### Действующий протокол";
+
+/// Раздел действующего протокола (M8.7 §5.2): заголовок с версией и текст блока без заголовка,
+/// адреса и решения ([`crate::agent_setup::protocol_text`]) — шаблон агента сессии
+/// ([`crate::agent_setup::agent_of_session`]), русский **[решение исполнителя M8.7]**: служебные
+/// строки дайджеста — по-русски, язык блока клиента серверу не известен. Сбой чтения шаблона —
+/// шаблон по умолчанию (WARN): агент без протокола хуже. Пустой текст (свой шаблон без правил) —
+/// раздела нет.
+async fn protocol_part(
+    st: &AppState,
+    agent: Option<&str>,
+    current: u32,
+) -> Option<(String, String)> {
+    use crate::agent_setup::{self, Lang};
+    let kind = agent_setup::agent_of_session(agent);
+    let text = match agent_setup::protocol_text(&st.system, kind, Lang::Ru).await {
+        Ok(t) => t,
+        Err(e) => {
+            tracing::warn!(error = %e, "recall: шаблон блока не прочитан, протокол по умолчанию");
+            agent_setup::protocol_body(agent_setup::default_template(Lang::Ru), false, Lang::Ru)
+        }
+    };
+    (!text.trim().is_empty()).then(|| (format!("{SECTION_PROTOCOL} (v{current})"), text))
+}
+
 /// Разделы дайджеста `session_start` (см. модуль); каждый — кандидаты по приоритету.
 /// `recovery` — пакет восстановления: после ответов — раздел решений ([`decision_cands`]).
-/// `plan` — строка плана из идей ([`plan_line`]; режим `review`, идеи включены).
+/// `plan` — строка плана из идей ([`plan_line`]; режим `review`, идеи включены). `block` —
+/// версии блока ([`BlockState`]), `prior` — строка сессии запроса до касания этим запросом
+/// (M8.7: последнее обращение — строки-действия о застое, агент — шаблон протокола).
 #[allow(clippy::too_many_arguments)]
 async fn digest(
     st: &AppState,
@@ -1536,27 +1740,22 @@ async fn digest(
     plan: bool,
     rules_max: usize,
     rules_tokens: usize,
+    block: Option<BlockState>,
+    prior: Option<&zam_store::Session>,
     health: &mut Health<'_>,
     deadline: &mut Deadline,
 ) -> Result<Digest, ApiError> {
     let targets = health.targets();
     let mut notices: Vec<String> = Vec::new();
-    if let Some(v) = req.agent_block_version {
-        // версия сервера — та же, что отдаёт `GET /agent-setup` (решение контроллера T11-a);
-        // сбой чтения настроек подсказку не валит — сравнение с версией сборки
-        let current = match crate::agent_setup::current_version(&st.system).await {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::warn!(error = %e, "версия блока инструкции не прочитана");
-                AGENT_BLOCK_VERSION
-            }
-        };
-        if v < current {
-            notices.push(format!(
-                "ZeroAIMemory: Блок ZeroAIMemory устарел (v{v} → v{current}): обнови \
-                 через `zam init` или WebUI"
-            ));
-        }
+    // устаревший блок (M8.7 §5.2): напоминание и раздел действующего протокола — агент работает по
+    // нему ещё до обновления файла
+    let mut protocol = None;
+    if let Some(b) = block
+        && let Some(v) = b.client
+        && b.outdated()
+    {
+        protocol = protocol_part(st, prior.and_then(|s| s.agent.as_deref()), b.current).await;
+        notices.push(block_outdated_line(v, b.current, protocol.is_some()));
     }
     let user = target_user_id(st, p, headers)?;
     if let Some(r) = deadline
@@ -1582,12 +1781,26 @@ async fn digest(
             .ok()
             .flatten()
     });
+    // задачи сессии и строки-действия о застое (M8.7 §3.3) — до задач: строки задач сессии в
+    // пакете восстановления несут время шага
+    let own = own_tasks(
+        st,
+        health,
+        deadline,
+        &insight_spaces,
+        session.as_deref(),
+        prior.map(|s| s.last_seen_at),
+    )
+    .await?;
+    let no_step = HashSet::new();
+    let step = if recovery { &own.ids } else { &no_step };
     let tasks = task_cands(
         health,
         deadline,
         &insight_spaces,
         session.as_deref(),
         CLAIMED_MINE,
+        step,
     )
     .await?;
     sections.push((Some(SECTION_TASKS), tasks));
@@ -1624,6 +1837,7 @@ async fn digest(
         session.as_deref(),
         recovery,
         user,
+        &own.stale_ids,
         deadline,
     )
     .await;
@@ -1864,6 +2078,8 @@ async fn digest(
     }
     let lines = Lines {
         notices,
+        protocol,
+        stale_lines: own.stale_lines,
         open_line,
         open_tasks,
         plan_line,
@@ -1899,6 +2115,7 @@ async fn snapshot_part(
     session: Option<&str>,
     recovery: bool,
     user: Id,
+    skip_task_line: &HashSet<Id>,
     deadline: &mut Deadline,
 ) -> Option<super::snapshot::Shown> {
     if st.cfg.recall.snapshot_tokens == 0 {
@@ -1933,6 +2150,7 @@ async fn snapshot_part(
         recovery,
         now: zam_store::time::now(),
         cfg: &st.cfg.recall,
+        skip_task_line,
     };
     match deadline.step(super::snapshot::last_state(q)).await? {
         Ok(v) => v,
@@ -2138,7 +2356,15 @@ async fn brief(
         } else {
             CLAIMED_MINE
         };
-        let tasks = task_cands(health, deadline, &insight_spaces, session.as_deref(), mark).await?;
+        let tasks = task_cands(
+            health,
+            deadline,
+            &insight_spaces,
+            session.as_deref(),
+            mark,
+            &HashSet::new(),
+        )
+        .await?;
         sections.push((Some(SECTION_TASKS), tasks));
         return Ok((sections, Vec::new()));
     };
@@ -2553,6 +2779,12 @@ async fn decision_cands(
 #[derive(Default)]
 struct Lines {
     notices: Vec<String>,
+    /// Раздел действующего протокола `(заголовок, текст)` при устаревшем блоке (M8.7 §5.2): сразу
+    /// за уведомлениями, резерв сверх бюджета, как Rules.
+    protocol: Option<(String, String)>,
+    /// Строки-действия о застое задач сессии (M8.7 §3.3): первыми в разделе `### Задачи`, со
+    /// стойкостью обязательных строк.
+    stale_lines: Vec<String>,
     open_line: Option<String>,
     /// Строка открытых задач ([`open_tasks_line`]): в разделе задач, до строки плана.
     open_tasks: Option<String>,
@@ -3725,6 +3957,8 @@ fn arrange<'c>(
 ) -> (Vec<Section>, Vec<Vec<&'c Cand>>) {
     let Lines {
         notices,
+        protocol,
+        stale_lines,
         mut open_line,
         open_tasks,
         plan_line,
@@ -3746,8 +3980,12 @@ fn arrange<'c>(
     let mut out = Arranged::default();
     let mut ideas = ideas;
     let mut notices = Some(notices);
+    // действующий протокол (M8.7 §5.2) — сразу за уведомлениями, резерв вне бюджета
+    let mut protocol = protocol;
+    let mut stale_lines = Some(stale_lines).filter(|l| !l.is_empty());
     if !recovery {
         out.line(None, notices.take().unwrap_or_default(), KEEP_MANDATORY);
+        out.protocol(&mut protocol);
     }
     for (title, cands) in chosen {
         if recovery
@@ -3757,7 +3995,15 @@ fn arrange<'c>(
                 Some(SECTION_TASKS | SECTION_ANSWERS | SECTION_DECISIONS)
             )
         {
-            out.notices(&mut notices, &mut open_line);
+            out.notices(&mut notices, &mut protocol, &mut open_line);
+        }
+        // строки-действия о застое задач сессии (M8.7 §3.3) — первыми в разделе задач, с его
+        // заголовком (упаковка его не повторяет) и стойкостью обязательных строк
+        if title == Some(SECTION_TASKS)
+            && let Some(l) = stale_lines.take()
+        {
+            out.line(Some(SECTION_TASKS), l, KEEP_MANDATORY);
+            out.omit_last(OMIT_STALE_TASKS);
         }
         // пакет разбора идей: строка шагов — под заголовком, выводится вместе с ним
         let head = match title {
@@ -3856,7 +4102,7 @@ fn arrange<'c>(
             || (title == Some(SECTION_DECISIONS) && recovery)
         {
             if recovery {
-                out.notices(&mut notices, &mut open_line);
+                out.notices(&mut notices, &mut protocol, &mut open_line);
             }
             if let Some(sn) = snapshot.take() {
                 out.line(Some(&sn.title), sn.blocks, 0);
@@ -3882,9 +4128,12 @@ fn arrange<'c>(
         }
     }
     // пакет восстановления без раздела после трёх первых: уведомления и вопросы не теряются
-    out.notices(&mut notices, &mut open_line);
+    out.notices(&mut notices, &mut protocol, &mut open_line);
     (out.packed, out.picked)
 }
+
+/// Адрес снятых строк-действий о застое задач сессии (M8.7 §3.3).
+const OMIT_STALE_TASKS: Omit = ("строк о застое задач", "memory_search kinds=[task]");
 
 /// Стойкость к пределу вывода (ревью 8a, C1; [`Section::keep`]): обязательные строки ТС-2 —
 /// уведомления, задачи, ответы, идеи.
@@ -4057,11 +4306,30 @@ impl Arranged<'_> {
         }
     }
 
-    /// Уведомления и строка открытых вопросов, если ещё не выведены.
-    fn notices(&mut self, notices: &mut Option<Vec<String>>, open_line: &mut Option<String>) {
+    /// Раздел действующего протокола (M8.7 §5.2), если ещё не выведен: резерв сверх бюджета, как
+    /// Rules, — предел канала его не снимает (снимаются правила, [`pack_limited`]).
+    fn protocol(&mut self, protocol: &mut Option<(String, String)>) {
+        if let Some((title, text)) = protocol.take() {
+            let mut sec = Section::new(Some(title), vec![text]);
+            sec.reserved = true;
+            sec.keep = KEEP_MANDATORY;
+            self.packed.push(sec);
+            self.picked.push(Vec::new());
+        }
+    }
+
+    /// Уведомления (за ними — раздел действующего протокола) и строка открытых вопросов, если ещё
+    /// не выведены.
+    fn notices(
+        &mut self,
+        notices: &mut Option<Vec<String>>,
+        protocol: &mut Option<(String, String)>,
+        open_line: &mut Option<String>,
+    ) {
         if let Some(n) = notices.take() {
             self.line(None, n, KEEP_MANDATORY);
         }
+        self.protocol(protocol);
         if let Some(l) = open_line.take() {
             self.line(Some(SECTION_OPEN_QUESTIONS), vec![l], KEEP_POINTERS);
             self.omit_last(OMIT_OPEN_QUESTIONS);
@@ -4205,6 +4473,23 @@ pub(crate) async fn recall_with(
     if !acc.records() {
         session = None;
     }
+    // строка сессии до касания этим запросом (M8.7 §3.3, §5.2) — до новой эпохи и учёта: её
+    // `last_seen_at` — последнее обращение сессии, `agent` — шаблон действующего протокола. Хук
+    // регистрирует сессию параллельно с `/recall`, так что изредка это уже момент регистрации —
+    // строка-действие тогда опирается на «сейчас» (решение исполнителя M8.7: отдельной метки
+    // работы у сессии нет). Сбой чтения — без строк о застое (WARN)
+    let prior = match (&session, req.event) {
+        (Some(s), Event::SessionStart | Event::Recovery) => {
+            zam_store::get_session(&s.db, &s.touch.id)
+                .await
+                .unwrap_or_else(|e| {
+                    tracing::warn!(error = %e, "recall: строка сессии не прочитана");
+                    None
+                })
+        }
+        _ => None,
+    };
+    let block = block_state(&st, &req).await;
     // новая эпоха не записалась (M6 §7.2): ответ без фильтра повторов текущей эпохи
     let mut epoch_failed = false;
     if let Some(s) = &mut session {
@@ -4420,6 +4705,8 @@ pub(crate) async fn recall_with(
                 plan_on && review,
                 rules_max,
                 rules_tokens,
+                block,
+                prior.as_ref(),
                 &mut health,
                 &mut deadline,
             )
@@ -4619,7 +4906,7 @@ pub(crate) async fn recall_with(
         zam_store::budget_cap(budget),
         limit,
     );
-    let rules_tokens = packed.iter().position(|s| s.reserved).map_or(0, |ri| {
+    let rules_tokens = rules_reserved_at(&packed).map_or(0, |ri| {
         count_tokens(&reserved_text(std::slice::from_ref(&packed[ri])))
     });
     let shown_now: Vec<&Cand> = taken
@@ -4794,6 +5081,10 @@ pub(crate) async fn recall_with(
     });
     if let Some(d) = &deep_out {
         out["preprocess"] = d.to_json();
+    }
+    // версии блока инструкции (M8.7 §4.5): `session_start` и `recovery`
+    if let Some(b) = block {
+        out["agent_block"] = b.to_json();
     }
     if req.event == Event::SessionStart {
         // R5: настройки типов подсказок пользователя (`hooks.<тип>`, задача 13)
