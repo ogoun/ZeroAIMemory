@@ -48,6 +48,7 @@ use super::kinds::{Author, Candidate, ItemCtx, Reject};
 use super::night::NightCtx;
 use super::package::{agent_text, check_mask_literal};
 use crate::agent_setup::Lang;
+use crate::api::insights::{best_dense, dense_of};
 use crate::app::AppState;
 use crate::error::ApiError;
 
@@ -63,8 +64,6 @@ pub const RULES_TITLES_MAX: usize = 50;
 pub const USEFUL_MIN: i64 = 2;
 /// Открытий подсказки у ловушки или приёма — источник от стольких (§6.7 п. 3).
 pub const OPENED_MIN: i64 = 3;
-/// Ближайших точек на запрос проверки почти-дубля (у заметки несколько чанков).
-const SIMILAR_NEAREST: usize = 20;
 /// Ссылка записи контекста пакета (`<record n="0" ref="rules" …>`).
 pub const CONTEXT_REF: &str = "rules";
 
@@ -419,32 +418,24 @@ async fn rule_vector_scores(
     title: Option<&str>,
     content: &str,
 ) -> Option<HashMap<Id, f32>> {
-    let (Ok(()), Some(emb), Some(vector)) = (
-        st.index.vector_available(),
-        st.index.embedder.clone(),
-        st.index.vector.clone(),
-    ) else {
-        return None;
-    };
     // как у дедупликации insight — заголовок и текст
     let text = match title {
         Some(t) => format!("{}\n{content}", t.trim()),
         None => content.to_string(),
     };
-    let e = match tokio::task::spawn_blocking(move || emb.embed_query(&text)).await {
-        Ok(Ok(e)) => e,
-        Ok(Err(e)) => {
-            tracing::warn!(error = %e, "эмбеддинг кандидата в Rules не удался: только заголовок");
-            return None;
-        }
-        Err(j) => {
-            tracing::error!(
-                panic = j.is_panic(),
-                "эмбеддинг кандидата в Rules аварийно завершился"
-            );
-            return None;
-        }
-    };
+    let dense = dense_of(st, text).await?;
+    rule_scores(st, owner, rules, notes, &dense).await
+}
+
+/// Наибольший dense-косинус каждой живой заметки Rules `notes` к вектору `dense` (векторы Rules
+/// владельца `owner`); поиск не удался — `None` (WARN).
+async fn rule_scores(
+    st: &AppState,
+    owner: Id,
+    rules: Id,
+    notes: &[(zam_store::Node, String)],
+    dense: &[f32],
+) -> Option<HashMap<Id, f32>> {
     let filter = VectorFilter {
         scopes: vec![VectorScope {
             user_id: owner,
@@ -453,26 +444,88 @@ async fn rule_vector_scores(
         kinds: vec!["note".into()],
         ..VectorFilter::default()
     };
-    let hits = match vector
-        .nearest_dense(&e.dense, &filter, SIMILAR_NEAREST)
-        .await
-    {
-        Ok(h) => h,
-        Err(err) => {
-            tracing::warn!(error = %err, "векторный поиск дублей правила не удался: только заголовок");
-            return None;
-        }
-    };
+    let mut best = best_dense(st, dense, &filter, TargetKind::Node).await?;
     // источник истины — SQLite: точка могла пережить удаление или перенос
     let live: HashSet<Id> = notes.iter().map(|(n, _)| n.id).collect();
-    let mut best: HashMap<Id, f32> = HashMap::new();
-    for h in hits.iter().filter(|h| {
-        h.user_id == owner && h.target.kind == TargetKind::Node && live.contains(&h.target.id)
-    }) {
-        let s = best.entry(h.target.id).or_insert(h.score);
-        *s = s.max(h.score);
-    }
+    best.retain(|id, _| live.contains(id));
     Some(best)
+}
+
+/// Заметка Rules, похожая на запись (проверка похожих без записи, `api::similar`): узел, что
+/// показать человеку (первый заголовок Markdown, иначе L0 заметки, иначе имя), причина (`title` |
+/// `vector`) и оценка.
+#[derive(Debug, Clone)]
+pub struct RuleNear {
+    pub node: zam_store::Node,
+    pub title: String,
+    pub reason: &'static str,
+    pub score: Option<f32>,
+}
+
+/// Заметки Rules владельца `owner` (пространство `rules` базы `db`), похожие на запись с
+/// заголовком `title`: тот же нормализованный заголовок, что у правила (его первый заголовок
+/// Markdown — как у почти-дублей кандидата, [`similar_rules`]), и — при векторе `dense` —
+/// dense-косинус не ниже `threshold`. Сильнейшие первыми (совпадение заголовка без оценки —
+/// впереди). Второе значение — векторная проверка выполнена (`dense` есть и поиск удался).
+/// Ничего не пишет.
+pub async fn rules_near(
+    st: &AppState,
+    db: &Db,
+    owner: Id,
+    rules: Id,
+    title: &str,
+    dense: Option<&[f32]>,
+    threshold: f32,
+) -> Result<(Vec<RuleNear>, bool), StoreError> {
+    let norm = zam_store::normalize_title(title);
+    let notes = rule_notes(db, rules).await?;
+    let shown = |n: &zam_store::Node, text: &str| {
+        rule_title(text)
+            .or_else(|| n.l0.clone().filter(|t| !t.trim().is_empty()))
+            .unwrap_or_else(|| n.name.clone())
+    };
+    let mut out: Vec<RuleNear> = notes
+        .iter()
+        .filter(|(_, text)| {
+            !norm.is_empty()
+                && rule_title(text).is_some_and(|t| zam_store::normalize_title(&t) == norm)
+        })
+        .map(|(n, text)| RuleNear {
+            node: n.clone(),
+            title: shown(n, text),
+            reason: "title",
+            score: None,
+        })
+        .collect();
+    let scores = match dense {
+        Some(d) => rule_scores(st, owner, rules, &notes, d).await,
+        None => None,
+    };
+    let vector = scores.is_some();
+    for (id, score) in scores.unwrap_or_default() {
+        if score < threshold {
+            continue;
+        }
+        if let Some(x) = out.iter_mut().find(|x| x.node.id == id) {
+            x.score = Some(score);
+            continue;
+        }
+        if let Some((n, text)) = notes.iter().find(|(n, _)| n.id == id) {
+            out.push(RuleNear {
+                node: n.clone(),
+                title: shown(n, text),
+                reason: "vector",
+                score: Some(score),
+            });
+        }
+    }
+    out.sort_by(|a, b| {
+        b.score
+            .unwrap_or(f32::INFINITY)
+            .total_cmp(&a.score.unwrap_or(f32::INFINITY))
+            .then(a.node.path.cmp(&b.node.path))
+    });
+    Ok((out, vector))
 }
 
 /// Почти-дубли кандидата `path`/`content` среди заметок Rules владельца `owner`: тот же

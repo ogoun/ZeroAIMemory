@@ -726,6 +726,11 @@ pub struct InsightsSection {
     /// «близкая» к новому решению агента (`warnings: decision_near_axiom`; M4.5, §5.1);
     /// 0..=1, по умолчанию 0,80.
     pub decision_conflict_threshold: f32,
+    /// Порог просмотра проверки похожих без записи (`POST /spaces/{space}/entries/similar`, M8.7):
+    /// insight, заметка или правило Rules с dense-косинусом не ниже — «возможный дубль», его
+    /// показывают человеку (перенос встроенной памяти агентов). Ниже `dedup_threshold`; 0,5..=1,
+    /// по умолчанию 0,70 (калибровка на bge-m3 — `deploy/config.example.toml`).
+    pub similar_threshold: f32,
 }
 
 impl InsightsSection {
@@ -744,6 +749,14 @@ impl InsightsSection {
                     message: "должно быть в 0..=1".into(),
                 });
             }
+        }
+        let s = self.similar_threshold;
+        if !(s.is_finite() && (0.5..=1.0).contains(&s)) || s > self.dedup_threshold {
+            return Err(ConfigError::Invalid {
+                key: "insights.similar_threshold".into(),
+                source_name: "итог".into(),
+                message: "должно быть в 0,5..=1 и не выше insights.dedup_threshold".into(),
+            });
         }
         Ok(())
     }
@@ -1942,6 +1955,7 @@ impl Default for ServerConfig {
             insights: InsightsSection {
                 dedup_threshold: 0.90,
                 decision_conflict_threshold: 0.80,
+                similar_threshold: 0.70,
             },
             read: ReadSection {
                 max_items: 20,
@@ -2333,6 +2347,8 @@ mod tests {
         assert_eq!(c.insights.dedup_threshold, 0.90);
         // M4.5: близкие аксиомы решений и порядок по `contradicts`
         assert_eq!(c.insights.decision_conflict_threshold, 0.80);
+        // M8.7, задача 6: порог просмотра проверки похожих (калибровка на bge-m3)
+        assert_eq!(c.insights.similar_threshold, 0.70);
         assert!(c.search.contradicts_order);
         assert_eq!(c.search.kind_boost_mode, KindBoostMode::Always);
     }
@@ -2443,10 +2459,12 @@ mod tests {
             env("ZAM_SEARCH__BOOST_AREA", "1.3"),
             env("ZAM_INSIGHTS__DEDUP_THRESHOLD", "0.85"),
             env("ZAM_INSIGHTS__DECISION_CONFLICT_THRESHOLD", "0.7"),
+            env("ZAM_INSIGHTS__SIMILAR_THRESHOLD", "0.8"),
             env("ZAM_SEARCH__CONTRADICTS_ORDER", "false"),
         ];
         let c = load(None, &ok, &Default::default()).unwrap();
         assert_eq!(c.insights.decision_conflict_threshold, 0.7);
+        assert_eq!(c.insights.similar_threshold, 0.8);
         assert!(!c.search.contradicts_order);
         assert_eq!(
             (c.search.boost_area, c.insights.dedup_threshold),
@@ -2461,6 +2479,8 @@ mod tests {
             ("ZAM_SEARCH__GRAPH_WEIGHT", "1.5"),
             ("ZAM_INSIGHTS__DEDUP_THRESHOLD", "1.5"),
             ("ZAM_INSIGHTS__DECISION_CONFLICT_THRESHOLD", "-0.1"),
+            ("ZAM_INSIGHTS__SIMILAR_THRESHOLD", "0.4"),
+            ("ZAM_INSIGHTS__SIMILAR_THRESHOLD", "0.95"),
         ] {
             let e = load(None, &[env(k, v)], &Default::default());
             assert!(e.is_err(), "{k}={v}");

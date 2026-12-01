@@ -37,6 +37,7 @@ pub mod search;
 pub mod secret_restore;
 pub mod secrets;
 pub mod sessions;
+pub mod similar;
 pub mod snapshot;
 pub mod solutions;
 pub mod spaces;
@@ -318,6 +319,11 @@ fn service_routes(cfg: &ServerConfig) -> Router<AppState> {
         )
         // число записей разделов (M7 §5.3): чтение, не запись памяти
         .route("/api/v1/spaces/{space}/counts", get(spaces::counts))
+        // проверка похожих на будущий insight (M8.7, задача 6): ничего не пишет
+        .route(
+            "/api/v1/spaces/{space}/entries/similar",
+            post(similar::similar).layer(note_body_limit(&cfg.limits)),
+        )
         // экспорт пространства (M6 §12б.5): чтение, не запись памяти
         .route(
             "/api/v1/spaces/{space}/export",
