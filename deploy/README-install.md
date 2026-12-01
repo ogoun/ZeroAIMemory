@@ -360,7 +360,7 @@ zam init --url http://<хост>:7700 --token <токен> --agent claude   # cl
   `PostCompact`. `SessionEnd` и `PostCompact` — с M6: снимок сессии (см. «Снимок сессии» ниже)
   и отметка конца сессии; без вывода агенту. Срок хука (`timeout`) — 1–2 с, у `UserPromptSubmit`
   с 0.0.25 — 130 с (см. «Локальный препроцессинг запроса»);
-- пишет `.zeroaimemory/.gitignore` (`cache/`, `logs/`);
+- пишет `.zeroaimemory/.gitignore` (`cache/`, `logs/`, `agent-memory.json`);
 - сохраняет токен в `~/.zeroaimemory/config.toml` ключом адреса сервера `[servers."<адрес>"]`
   (не в файлы проекта; с 0.0.14-m7.1): из `--token` или из прежнего блока v1 (тогда советует
   выпустить новый токен — старый лежал в файле проекта); другой токен того же адреса заменяет
@@ -374,7 +374,47 @@ zam init --url http://<хост>:7700 --token <токен> --agent claude   # cl
   проект с блоком этого адреса пойдёт с прежним токеном» — проверьте `server.public_url`;
 - для `--agent codex` `.mcp.json` не пишет (Codex читает MCP из `config.toml`, см. ниже);
 - для `--agent kimi` — блок в `AGENTS.md`, MCP в `.kimi-code/mcp.json`, хуки — в
-  пользовательский `~/.kimi-code/config.toml` (см. «Kimi Code» ниже).
+  пользовательский `~/.kimi-code/config.toml` (см. «Kimi Code» ниже);
+- после хуков переносит записи встроенной памяти агентов проекта в ZeroAIMemory и выключает её по
+  проекту (см. «Встроенная память агентов» ниже); `--keep-agent-memory` — ни того, ни другого.
+
+**Встроенная память агентов.** В проекте, подключённом к памяти, встроенная память агентов
+кодирования не нужна: `zam init` переносит её записи в решение и выключает её настройкой проекта.
+Агент считается используемым в проекте, если `zam init` его подключает (`--agent`), в корне есть
+его каталог или файл настроек (`.claude/`, `.codex/`, `.qwen/`, `.gemini/`, `opencode.json`) или
+у агента есть память этого проекта; чужим агентам файлы не создаются.
+
+| Агент | Откуда переносится | Выключение по проекту |
+|---|---|---|
+| Claude Code | `~/.claude/projects/<slug>/memory/*.md` кроме `MEMORY.md` (`CLAUDE_CONFIG_DIR`, `CLAUDE_CODE_PROJECT_DIR_NAME`, `autoMemoryDirectory`; slug — путь репозитория, символы вне `[A-Za-z0-9]` → `-`) | `"autoMemoryEnabled": false` в `.claude/settings.local.json` (личный файл; тот же ключ в `.claude/settings.json` тоже выключает) |
+| Codex | `$CODEX_HOME/memories/` и `memories_v2/` (иначе `~/.codex/…`): файлы и разделы `## Thread` со строкой `cwd:` внутри проекта | `[features] memories = false`, `[memories] generate_memories = false`, `use_memories = false` в `.codex/config.toml` — Codex читает его только в доверенном проекте |
+| Qwen Code | `~/.qwen/projects/<путь проекта>/memory/` с `pinned/` и подкаталогами, кроме `MEMORY.md` (`QWEN_CODE_MEMORY_BASE_DIR`, `QWEN_RUNTIME_DIR`, `QWEN_HOME`; `QWEN_CODE_MEMORY_LOCAL=1` — `.qwen/memory` проекта) | `memory.enableManagedAutoMemory` и `memory.enableManagedAutoDream` = `false` в `.qwen/settings.json` |
+| Gemini CLI | `~/.gemini/tmp/<slug>/memory/*.md` (slug — из `~/.gemini/projects.json`; `GEMINI_CLI_HOME`) | `experimental.autoMemory = false` в `.gemini/settings.json`; запись модели в приватный `MEMORY.md` ключом не выключается — новое переносит повтор `zam agent-memory import` |
+| OpenCode | `<XDG_DATA_HOME или ~/.local/share>/opencode/files/memory/projects/<имя проекта>/` | `experimental.home_memory = false` в `opencode.json` (или уже существующем `opencode.jsonc`) |
+| GitHub Copilot | — (память в облаке GitHub) | только совет: Repository Settings → Copilot → Memory; Copilot CLI — `"memory": false` в `~/.copilot/settings.json` |
+| Kimi Code, Cursor, Antigravity | — (памяти нет или формат не подтверждён) | — |
+
+- **Перенос** (тот же, что `zam agent-memory import`): `feedback` и `project` → insight
+  `decision`, `reference` и записи без известного типа → `discovery` в решении, `user` →
+  `discovery` в Knowledge; заголовок — `description` записи (иначе `name`), тело — текст записи и
+  строка `Источник: встроенная память <агент>, <файл>`, теги `agent-memory`, `<агент>`, `<тип>`;
+  `certainty` не ставится. Файл не того формата (у Claude Code и Qwen Code — без frontmatter)
+  пропускается с причиной. Файлы агента не меняются и не удаляются.
+- **Дубли**: реестр `.zeroaimemory/agent-memory.json` (хэш записи → id; личный, вне git) и 409
+  сервера «похожий insight уже есть» — дубль со ссылкой на запись. Повторный `zam init` новых
+  записей не создаёт.
+- **Выключение** — после переноса и только если он прошёл без ошибок; файлы настроек — под общим
+  вопросом о файлах агента (или `--yes`), слиянием: прочие ключи, порядок, комментарии TOML, BOM и
+  CRLF сохраняются. Файл, который не разбирается (например JSONC с комментариями), не трогается —
+  вывод называет ключ. Глобальные файлы пользователя не меняются никогда.
+- **Вывод**: «Встроенная память <агент> (<каталог>): перенесено N, дублей M, ошибок K» со
+  ссылками `i:<id>` и причинами, затем по агенту — что выключено и где, советы. При ошибке
+  переноса: «<агент>: встроенная память не выключена — при переносе ошибок K; исправьте причину и
+  повторите zam init» (код выхода `zam init` — 0).
+- `zam agent-memory import [--agent <a>] [--dry-run]` — перенос без выключения (`--dry-run` —
+  план без записи; ошибка записи — ненулевой код выхода); `zam agent-memory status` и строка
+  `zam status` «Встроенная память <агент>: выключена (<файл>) | включена — выключить: …» —
+  состояние без сервера.
 
 Однострочник `zam init` из `GET /api/v1/agent-setup` (`init_cmd.linux` / `init_cmd.windows`) уже
 экранирован для своей оболочки (одинарные кавычки).
