@@ -93,6 +93,8 @@ pub const FEATURES: &[&str] = &[
     "mcp_tool_hints",
     "preprocess",
     "fresh_context",
+    "doc_import",
+    "note_export",
 ];
 
 /// Версии компонентов, которые узнаются один раз при старте (`AppState::components`).

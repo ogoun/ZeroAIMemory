@@ -1,0 +1,24 @@
+[package]
+name = "zam-pdf"
+description = "PDF заметки ZeroAIMemory: разметка Typst → PDF библиотекой Typst, встроенные шрифты"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+# Typst как библиотека (M8.6 §5): компилятор, раскладка (`PagedDocument`), вывод PDF
+typst.workspace = true
+typst-layout.workspace = true
+typst-pdf.workspace = true
+# сброс кэша мемоизации Typst после сборки
+comemo.workspace = true
+# свой пул сборки (2 потока) вместо глобального пула rayon на все ядра
+rayon.workspace = true
+# размеры картинки по заголовку (предел пикселей до декодирования)
+imagesize.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+# сквозная проверка: Markdown → разметка (`zam_markdown::to_typst`) → PDF
+zam-markdown = { path = "../zam-markdown" }

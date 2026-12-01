@@ -128,7 +128,12 @@ pub(crate) fn extract(kind: DocKind, bytes: &[u8], ctx: &mut Ctx) -> Result<Vec<
     Ok(blocks.units.finish(ctx))
 }
 
-fn feed<S: Sink>(kind: DocKind, bytes: &[u8], sink: &mut S, ctx: &mut Ctx) -> Result<(), DocError> {
+pub(crate) fn feed<S: Sink>(
+    kind: DocKind,
+    bytes: &[u8],
+    sink: &mut S,
+    ctx: &mut Ctx,
+) -> Result<(), DocError> {
     let mut feed = Feed::new(sink);
     match kind {
         DocKind::Xlsx => crate::xlsx::read(bytes, &mut feed, ctx),

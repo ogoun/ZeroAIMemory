@@ -11,7 +11,7 @@ use crate::{DocError, Locator, Unit};
 pub(crate) const NOTES: &str = "Заметки докладчика";
 
 /// Заполнители заметок, не несущие текста заметки (миниатюра слайда, номер, колонтитулы).
-const NOTES_SKIP: &[&str] = &["sldImg", "sldNum", "hdr", "ftr", "dt"];
+pub(crate) const NOTES_SKIP: &[&str] = &["sldImg", "sldNum", "hdr", "ftr", "dt"];
 
 pub(crate) fn extract(bytes: &[u8], ctx: &mut Ctx) -> Result<Vec<Unit>, DocError> {
     let Some(mut pkg) = Package::open(bytes, ctx)? else {
@@ -37,8 +37,9 @@ pub(crate) fn extract(bytes: &[u8], ctx: &mut Ctx) -> Result<Vec<Unit>, DocError
         let Some(text) = shapes(&mut pkg, slide, &[], ctx)? else {
             continue;
         };
+        let body = text.body();
         let title: Vec<String> = text.title.into_iter().collect();
-        units.push(Locator::Slide(n), title.clone(), text.body, ctx);
+        units.push(Locator::Slide(n), title.clone(), body, ctx);
         let notes = pkg
             .rels(slide, ctx)?
             .into_iter()
@@ -49,14 +50,18 @@ pub(crate) fn extract(bytes: &[u8], ctx: &mut Ctx) -> Result<Vec<Unit>, DocError
         {
             let mut path = title;
             path.push(NOTES.to_string());
-            units.push(Locator::Slide(n), path, t.body, ctx);
+            units.push(Locator::Slide(n), path, t.body(), ctx);
         }
     }
     Ok(units.finish(ctx))
 }
 
 /// Части слайдов в порядке показа; без `presentation.xml` — `ppt/slides/slideN.xml` по N.
-fn slide_order(pkg: &mut Package, main: &str, ctx: &mut Ctx) -> Result<Vec<String>, DocError> {
+pub(crate) fn slide_order(
+    pkg: &mut Package,
+    main: &str,
+    ctx: &mut Ctx,
+) -> Result<Vec<String>, DocError> {
     let rels = pkg.rels(main, ctx)?;
     let slides: HashMap<&str, &str> = rels
         .iter()
@@ -102,13 +107,37 @@ fn slide_number(name: &str) -> u32 {
 }
 
 /// Текст слайда: заголовок (заполнитель `title`/`ctrTitle`) и строки всех фигур по порядку.
-struct SlideText {
-    title: Option<String>,
-    body: String,
+pub(crate) struct SlideText {
+    pub title: Option<String>,
+    /// Куски текста по порядку: строки фигур и таблицы (Markdown `| a | b |`).
+    pub pieces: Vec<(String, Piece)>,
+}
+
+/// Вид куска текста слайда.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Piece {
+    Line,
+    /// Строка фигуры-заголовка слайда.
+    Title,
+    Table,
+}
+
+impl SlideText {
+    /// Текст слайда одной строкой: куски через `\n` (единица индексации).
+    fn body(&self) -> String {
+        let mut body = String::new();
+        for (t, _) in &self.pieces {
+            if !body.is_empty() {
+                body.push('\n');
+            }
+            body.push_str(t);
+        }
+        body
+    }
 }
 
 /// Текст фигур части слайда или заметок; `skip` — типы заполнителей, которые пропускаются.
-fn shapes(
+pub(crate) fn shapes(
     pkg: &mut Package,
     name: &str,
     skip: &[&str],
@@ -118,13 +147,10 @@ fn shapes(
         return Ok(None);
     };
     let mut xml = Xml::new(&part, ctx);
-    // текст слайда собирается сразу в одну строку (без промежуточного списка и `join`)
-    let mut body = String::new();
-    let add = |body: &mut String, line: &str| {
-        if !body.is_empty() {
-            body.push('\n');
-        }
-        body.push_str(line);
+    // куски текста слайда по порядку; строка индексации склеивается из них (`SlideText::body`)
+    let mut body: Vec<(String, Piece)> = Vec::new();
+    let add = |body: &mut Vec<(String, Piece)>, line: &str, kind: Piece| {
+        body.push((line.to_string(), kind));
     };
     let mut title: Option<String> = None;
     // текущая фигура: строки, заголовок ли, пропускается ли
@@ -169,7 +195,7 @@ fn shapes(
                     } else if let Some((sl, _, _)) = &mut shape {
                         sl.push(line);
                     } else {
-                        add(&mut body, &line);
+                        add(&mut body, &line, Piece::Line);
                     }
                 }
                 "tc" if tbl_depth == 1 => table.end_cell(),
@@ -179,7 +205,7 @@ fn shapes(
                     if tbl_depth == 0 {
                         let t = std::mem::take(&mut table).render();
                         if !t.is_empty() {
-                            add(&mut body, &t);
+                            add(&mut body, &t, Piece::Table);
                         }
                     }
                 }
@@ -191,8 +217,9 @@ fn shapes(
                         if is_title && title.is_none() {
                             title = Some(path_label(sl.iter().map(String::as_str)));
                         }
+                        let kind = if is_title { Piece::Title } else { Piece::Line };
                         for l in sl {
-                            add(&mut body, &l);
+                            add(&mut body, &l, kind);
                         }
                     }
                 }
@@ -217,19 +244,23 @@ fn shapes(
         }
         let t = table.render_partial();
         if !t.is_empty() {
-            add(&mut body, &t);
+            add(&mut body, &t, Piece::Table);
         }
-    } else if let Some((sl, _, false)) = shape.take() {
+    } else if let Some((sl, is_title, false)) = shape.take() {
+        let kind = if is_title { Piece::Title } else { Piece::Line };
         for l in sl {
-            add(&mut body, &l);
+            add(&mut body, &l, kind);
         }
         if in_p && !para.is_empty() {
-            add(&mut body, &para);
+            add(&mut body, &para, kind);
         }
     } else if in_p && !para.is_empty() {
-        add(&mut body, &para);
+        add(&mut body, &para, Piece::Line);
     }
-    Ok(Some(SlideText { title, body }))
+    Ok(Some(SlideText {
+        title,
+        pieces: body,
+    }))
 }
 
 /// Заполнитель фигуры: заголовок слайда или пропускаемый тип.

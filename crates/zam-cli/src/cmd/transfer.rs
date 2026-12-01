@@ -92,7 +92,7 @@ fn joined(flag: &str, items: &[String]) -> Result<String, CliError> {
 
 /// Временный файл загрузки рядом с целью: `<имя>.<pid>[-N].part`, создаётся заново
 /// (`create_new`) — чужой файл с таким именем не перезаписывается и не удаляется.
-fn create_part(out: &Path) -> std::io::Result<(PathBuf, File)> {
+pub(super) fn create_part(out: &Path) -> std::io::Result<(PathBuf, File)> {
     let name = out
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())

@@ -5,7 +5,7 @@ members = ["crates/*", "xtask"]
 exclude = ["crates/zam-markdown/fuzz", "crates/zam-code/fuzz"]
 
 [workspace.package]
-version = "0.0.26-m8.5"
+version = "0.0.27-m8.6"
 edition = "2024"
 license = "MIT"
 rust-version = "1.92"
@@ -128,6 +128,22 @@ windows-service = "=0.8.1"
 # HTTP без сессий (MCP 2026-07-28, SEP-2567) поверх axum через `nest_service`; только серверная
 # часть: без макросов, клиента, OAuth и reqwest (аудит — журнал M4, задача 9)
 rmcp = { version = "=3.9.0", default-features = false, features = ["server", "transport-streamable-http-server"] }
+
+# M8.6: экспорт заметки в PDF (crates/zam-pdf, только сервер) — Typst как библиотека: компилятор
+# разметки и вывод PDF, Apache-2.0, 0.15.1 выпущена 2026-07-17; `typst-layout` — тип
+# `PagedDocument`; `comemo` (MIT OR Apache-2.0, 0.5.1 — версия графа typst 0.15.1) — сброс кэша
+# мемоизации после каждой сборки (иначе память процесса растёт с каждым документом). Новых
+# крейтов в графе сервера — 121, лицензии — из `about.toml accepted` (сравнение вариантов и цифры —
+# модульный комментарий `zam-pdf`)
+typst = "=0.15.1"
+typst-pdf = "=0.15.1"
+typst-layout = "=0.15.1"
+comemo = "=0.5.1"
+# пул сборки PDF на 2 потока (Typst распараллеливает раскладку через rayon) — MIT OR Apache-2.0,
+# уже в дереве
+rayon = "1"
+# размеры картинки по заголовку до декодирования (zam-pdf) — MIT, 0.14.0, уже в графе Typst
+imagesize = "=0.14.0"
 
 # M5.6: экстрактор карты кода (zam-code, фича `parse`; включает только клиент `zam`). Все — MIT,
 # репозитории организации tree-sitter; build.rs грамматик — только `cc` (C11), без сети; аудит —

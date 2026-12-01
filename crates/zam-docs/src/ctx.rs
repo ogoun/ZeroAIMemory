@@ -130,6 +130,11 @@ impl<'l> Ctx<'l> {
     pub fn into_warnings(self) -> Vec<String> {
         self.warnings
     }
+
+    /// Предупреждения, записанные к этому моменту.
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
+    }
 }
 
 /// Предел текста заголовка в `heading_path`, символов: длинный заголовок копировался бы в путь

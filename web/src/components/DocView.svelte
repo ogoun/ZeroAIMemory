@@ -15,6 +15,7 @@
   import { loadRefs, staleOf, staleText, type RefState } from '../lib/fileRefs';
   import { stateShort, stateText } from '../lib/indexing';
   import Lightbox from './Lightbox.svelte';
+  import Lazy from './Lazy.svelte';
   import {
     ApiError,
     HIGHLIGHT_CSS,
@@ -38,6 +39,7 @@
   import { revealSelected } from '../lib/viewport.svelte';
   import { READ_ONLY_LINE, readOnlyHint } from '../lib/spaceAccess';
   import { canWrite, rightIn, spaceIn, spaceRights } from '../lib/spaceAccess.svelte';
+  import { hasFeature } from '../lib/features.svelte';
 
   interface Props {
     user: string;
@@ -71,6 +73,8 @@
   let lightbox = $state<{ src: string; alt: string } | null>(null);
   /** Открыт редактор (вкладка «Документ»). */
   let editing = $state(false);
+  /** Открыто окно «Экспорт заметки» (M8.6; ленивый чанк `NoteExportDialog`). */
+  let exporting = $state(false);
   /** Вложения заметки (M5); `null` — не загружены. */
   let attachments = $state<Attachment[] | null>(null);
   /** Право записи в пространство (реестр прав, M7.7 §13.6): у участника решения в режиме `ro` —
@@ -335,17 +339,32 @@
           >
         {/each}
       </div>
-      {#if info?.kind === 'note' && !editing && writable}
-        <button
-          type="button"
-          class="edit"
-          onclick={() => {
-            tab = 'doc';
-            editing = true;
-          }}>Править</button
-        >
+      {#if info?.kind === 'note' && !editing}
+        <!-- «Экспорт…» (M8.6) — чтение: и у участника `ro`; без признака сервера — нет -->
+        {#if hasFeature('note_export')}
+          <button type="button" class="edit" onclick={() => (exporting = true)}>Экспорт…</button>
+        {/if}
+        {#if writable}
+          <button
+            type="button"
+            class="edit"
+            onclick={() => {
+              tab = 'doc';
+              editing = true;
+            }}>Править</button
+          >
+        {/if}
       {/if}
     </div>
+    {#if exporting && info}
+      <!-- окно — поверх страницы (портал bits-ui); здесь — только «Загрузка…» и сбой чанка -->
+      <Lazy
+        what="Форма экспорта"
+        load={() => import('./NoteExportDialog.svelte')}
+        props={{ user, node: info.id, path: info.path, onclose: () => (exporting = false), onexpired }}
+        oncancel={() => (exporting = false)}
+      />
+    {/if}
   </header>
 
   {#if error}
@@ -442,10 +461,10 @@
   .docview.editing {
     max-width: 1600px;
   }
-  /* «Править» — справа в ряду вкладок, вне tablist (в нём — только вкладки) */
+  /* «Экспорт…» и «Править» — справа в ряду вкладок, вне tablist (в нём — только вкладки) */
   .tabs-row .edit {
     flex: none;
-    margin: 0 0 4px auto;
+    margin: 0 0 4px;
     padding: 3px 12px;
     border: 1px solid var(--border);
     border-radius: 6px;
@@ -499,6 +518,20 @@
     border-radius: 10px;
     background: var(--chip);
     color: var(--muted);
+  }
+  .tabs-row .tabs + .edit {
+    margin-left: auto;
+  }
+  /* телефон: две кнопки («Экспорт…» и «Править») — строкой над вкладками, вкладкам — вся ширина
+     (иначе на 360 px видна одна вкладка); ширина — BP_TABLET (layout.ts) */
+  @media (max-width: 719px) {
+    .tabs-row:has(.edit + .edit) {
+      flex-wrap: wrap;
+    }
+    .tabs-row:has(.edit + .edit) .tabs {
+      order: 1;
+      flex: 1 1 100%;
+    }
   }
   .tabs-row {
     display: flex;

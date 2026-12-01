@@ -49,6 +49,10 @@ pub enum ApiError {
     /// отличие от 404 старого сервера без маршрута (`about:blank`).
     #[error("сессия не найдена: зарегистрируйте её (POST /sessions)")]
     SessionNotFound,
+    /// 404 `/problems/import-expired` (M8.6 §4): анализ импорта документов неизвестен, истёк, уже
+    /// записан или принадлежит другому пользователю или пространству.
+    #[error("анализ устарел — добавьте файлы снова")]
+    ImportExpired,
     /// 404 [`CODE_SYMBOL_NOT_FOUND`] (M5.6 §9): символа нет в карте решения — в отличие от
     /// выключенной карты и неизвестного решения (`about:blank`).
     #[error("{0}")]
@@ -192,6 +196,10 @@ pub enum ApiError {
     /// ([`crate::api::transfer::export`], M6 §12б.5).
     #[error("уже идут другие экспорты пространств — повторите позже")]
     ExportBusy { retry_after_s: u64 },
+    /// 503 `/problems/busy` с `Retry-After`: занят слот сборки PDF заметки
+    /// ([`crate::api::nodes::export`], M8.6).
+    #[error("уже собирается другой PDF — повторите позже")]
+    PdfBusy { retry_after_s: u64 },
     /// 503 `/problems/busy` с `Retry-After`: сервер останавливается (экспорт не начинается).
     #[error("сервер останавливается — повторите позже")]
     ShuttingDown { retry_after_s: u64 },
@@ -281,6 +289,11 @@ impl ApiError {
                 StatusCode::BAD_REQUEST,
                 "/problems/session-required",
                 "Bad Request",
+            ),
+            ApiError::ImportExpired => (
+                StatusCode::NOT_FOUND,
+                "/problems/import-expired",
+                "Not Found",
             ),
             ApiError::SessionNotFound => (
                 StatusCode::NOT_FOUND,
@@ -436,13 +449,14 @@ impl ApiError {
                 "/problems/rate-limited",
                 "Too Many Requests",
             ),
-            ApiError::Busy { .. } | ApiError::ExportBusy { .. } | ApiError::ShuttingDown { .. } => {
-                (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "/problems/busy",
-                    "Service Unavailable",
-                )
-            }
+            ApiError::Busy { .. }
+            | ApiError::ExportBusy { .. }
+            | ApiError::PdfBusy { .. }
+            | ApiError::ShuttingDown { .. } => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "/problems/busy",
+                "Service Unavailable",
+            ),
             ApiError::RequestTimeout(_) => (
                 StatusCode::REQUEST_TIMEOUT,
                 "/problems/timeout",
@@ -611,6 +625,7 @@ impl IntoResponse for ApiError {
             ApiError::RateLimited { retry_after_s }
             | ApiError::Busy { retry_after_s }
             | ApiError::ExportBusy { retry_after_s }
+            | ApiError::PdfBusy { retry_after_s }
             | ApiError::ShuttingDown { retry_after_s } => {
                 h.insert(header::RETRY_AFTER, HeaderValue::from(retry_after_s));
             }

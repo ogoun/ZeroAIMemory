@@ -274,6 +274,16 @@ impl<'a> Package<'a> {
 
     /// Отношения части `part` (`<dir>/_rels/<file>.rels`); цели — полные имена частей.
     pub fn rels(&mut self, part: &str, ctx: &mut Ctx) -> Result<Vec<Rel>, DocError> {
+        self.rels_of(part, false, ctx)
+    }
+
+    /// Внешние отношения части `part` (`TargetMode="External"`: гиперссылки) — цель как есть,
+    /// без разрешения пути (импорт в Markdown, M8.6). Их не больше `max_entries`.
+    pub fn external_rels(&mut self, part: &str, ctx: &mut Ctx) -> Result<Vec<Rel>, DocError> {
+        self.rels_of(part, true, ctx)
+    }
+
+    fn rels_of(&mut self, part: &str, external: bool, ctx: &mut Ctx) -> Result<Vec<Rel>, DocError> {
         let (dir, file) = part.rsplit_once('/').unwrap_or(("", part));
         let rels_name = if dir.is_empty() {
             format!("_rels/{file}.rels")
@@ -289,7 +299,9 @@ impl<'a> Package<'a> {
             if let Ev::Start(e) | Ev::Empty(e) = ev
                 && local(&e) == "Relationship"
             {
-                if attr(&e, "TargetMode").is_some_and(|m| m.eq_ignore_ascii_case("External")) {
+                let is_external =
+                    attr(&e, "TargetMode").is_some_and(|m| m.eq_ignore_ascii_case("External"));
+                if is_external != external {
                     continue;
                 }
                 let (Some(id), Some(ty), Some(target)) =
@@ -301,8 +313,8 @@ impl<'a> Package<'a> {
                     continue;
                 }
                 // отношений к частям не больше записей архива: больше частей не бывает;
-                // внешние (гиперссылки) пропущены выше и в потолок не входят — их бывает
-                // больше `max_entries`, а память держит обрезка атрибутов `REL_ATTR_MAX`
+                // внешние (гиперссылки) идут отдельным чтением (`external_rels`) со своим
+                // потолком того же размера, а память держит обрезка атрибутов `REL_ATTR_MAX`
                 if out.len() as u64 >= u64::from(ctx.limits.max_entries) {
                     ctx.truncated("max_entries");
                     break;
@@ -310,7 +322,11 @@ impl<'a> Package<'a> {
                 out.push(Rel {
                     id,
                     kind: ty.rsplit('/').next().unwrap_or_default().to_string(),
-                    target: resolve(dir, &target),
+                    target: if external {
+                        target
+                    } else {
+                        resolve(dir, &target)
+                    },
                 });
             }
         }

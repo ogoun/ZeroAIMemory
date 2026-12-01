@@ -8,6 +8,7 @@ pub mod blobs;
 pub mod cache;
 pub mod check;
 pub mod code;
+pub mod doc_import;
 pub mod doc_locator;
 pub mod downloads;
 pub mod entries;
@@ -210,6 +211,11 @@ fn memory_routes(cfg: &ServerConfig) -> Router<AppState> {
         .route("/api/v1/cache", post(cache::put))
         .route("/api/v1/cache/{id}", delete(cache::remove))
         .route("/api/v1/cache/{id}/promote", post(cache::promote))
+        // импорт документов (M8.6 §4): запись выбранных файлов анализа заметками
+        .route(
+            "/api/v1/spaces/{space}/docs/import/commit",
+            post(doc_import::commit),
+        )
 }
 
 /// Предел тела `PUT /code/files`, `POST /code/impact` — `code.max_request_bytes`; у
@@ -302,6 +308,14 @@ fn service_routes(cfg: &ServerConfig) -> Router<AppState> {
         )
         .route("/api/v1/spaces", get(spaces::list))
         .route("/api/v1/spaces/{space}/tree", get(spaces::tree))
+        // анализ импорта документов (M8.6 §4): не запись памяти — файлы во временный каталог;
+        // тело — пакет до 50 файлов (`doc_import::body_max`)
+        .route(
+            "/api/v1/spaces/{space}/docs/import/preview",
+            post(doc_import::preview).layer(DefaultBodyLimit::max(doc_import::body_max(
+                cfg.limits.blob_max_bytes,
+            ))),
+        )
         // число записей разделов (M7 §5.3): чтение, не запись памяти
         .route("/api/v1/spaces/{space}/counts", get(spaces::counts))
         // экспорт пространства (M6 §12б.5): чтение, не запись памяти
@@ -339,6 +353,11 @@ fn service_routes(cfg: &ServerConfig) -> Router<AppState> {
             post(solutions::revoke),
         )
         .route("/api/v1/nodes/by-path", get(nodes::read::by_path))
+        // экспорт заметки в .md и .pdf (M8.6 §4): чтение, не запись памяти; `/notes/{id}/export` —
+        // синоним пути из контракта спецификации
+        .route("/api/v1/nodes/by-path/export", get(nodes::export::by_path))
+        .route("/api/v1/nodes/{id}/export", get(nodes::export::by_id))
+        .route("/api/v1/notes/{id}/export", get(nodes::export::by_id))
         .route("/api/v1/nodes/{id}/outline", get(nodes::read::outline))
         .route(
             "/api/v1/nodes/{id}/revisions",

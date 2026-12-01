@@ -17,11 +17,16 @@
 use std::path::Path;
 use std::time::Instant;
 
-use pdfium_render::prelude::{PdfPage, PdfPageObject, PdfPageObjectsCommon, PdfRenderConfig};
+use pdfium_render::prelude::{
+    PdfDocumentMetadataTagType, PdfPage, PdfPageObject, PdfPageObjectsCommon, PdfRenderConfig,
+    PdfiumError, PdfiumInternalError,
+};
 
 pub use pdfium_render::prelude::Pdfium;
 
 use crate::ctx::{Ctx, Units};
+use crate::markdown::pdf::PageRows;
+use crate::markdown::{Converted, ImportKind, Md, MdOptions, Refusal, Warnings};
 use crate::pdf_layout::{self, Clock, Glyph, PageText};
 use crate::{DocError, DocKind, Extracted, Limits, Locator};
 
@@ -88,7 +93,7 @@ pub fn extract_pdf(
             .unwrap_or(usize::MAX)
             .saturating_add(1)
             .min(PAGE_GLYPHS_MAX);
-        let glyphs = page_glyphs(&page, cap, &mut ctx, &mut clock);
+        let glyphs = page_glyphs(&page, cap, false, &mut ctx, &mut clock);
         if glyphs.len() >= PAGE_GLYPHS_MAX {
             ctx.truncated("page_chars");
         }
@@ -154,8 +159,118 @@ pub fn extract_pdf(
     })
 }
 
-/// Символы страницы в порядке потока, не больше `cap`.
-fn page_glyphs(page: &PdfPage<'_>, cap: usize, ctx: &mut Ctx, clock: &mut Clock) -> Vec<Glyph> {
+/// PDF → Markdown заметки (импорт документов, M8.6 §2): строки страниц в порядке чтения с
+/// кеглем — абзацы и, если надёжно, заголовки ([`crate::markdown::pdf`]). Защищённый паролем —
+/// [`Refusal::Encrypted`]; ни одной страницы с текстом — [`Refusal::Scan`] (есть страницы с
+/// изображением) или [`Refusal::Empty`]; страницы-сканы среди текстовых — предупреждение.
+/// Заголовок — Title метаданных, иначе первая крупная строка первой страницы. Текста страниц
+/// читается не больше `max_chars` и предела заметки `opts.max_bytes`.
+pub fn pdf_markdown(
+    lib: &Pdfium,
+    bytes: &[u8],
+    name: &str,
+    opts: &MdOptions,
+    limits: &Limits,
+    deadline: Instant,
+) -> Result<Converted, Refusal> {
+    if bytes.len() as u64 > limits.max_bytes {
+        return Err(Refusal::TooLarge);
+    }
+    let doc = match lib.load_pdf_from_byte_slice(bytes, None) {
+        Ok(d) => d,
+        Err(PdfiumError::PdfiumLibraryInternalError(PdfiumInternalError::PasswordError)) => {
+            return Err(Refusal::Encrypted);
+        }
+        Err(_) => return Err(Refusal::Damaged),
+    };
+    let meta_title = doc
+        .metadata()
+        .get(PdfDocumentMetadataTagType::Title)
+        .map(|t| t.value().to_string());
+    let mut ctx = Ctx::new(limits, deadline);
+    let mut clock = Clock::new(deadline);
+    let pages = doc.pages();
+    let total = u32::try_from(pages.len()).unwrap_or(0);
+    let take = total.min(limits.max_pages);
+    if total > limits.max_pages {
+        ctx.truncated("max_pages");
+    }
+    let max_chars = limits.max_chars.min(opts.max_bytes as u64);
+    let mut chars = 0u64;
+    let mut collected: Vec<PageRows> = Vec::new();
+    let mut scans = 0u32;
+    for i in 0..take {
+        if clock.expired() {
+            ctx.stop("timeout_ms");
+            break;
+        }
+        let Ok(page) = pages.get(i as i32) else {
+            continue;
+        };
+        let left = max_chars.saturating_sub(chars);
+        let cap = usize::try_from(left)
+            .unwrap_or(usize::MAX)
+            .saturating_add(1)
+            .min(PAGE_GLYPHS_MAX);
+        let glyphs = page_glyphs(&page, cap, true, &mut ctx, &mut clock);
+        let visible = glyphs
+            .iter()
+            .any(|g| !g.c.is_whitespace() && !g.c.is_control());
+        if !visible {
+            if has_image(&page, &mut clock) {
+                scans += 1;
+            }
+            continue;
+        }
+        let (bottom, top) = page_span(&page);
+        let rows = pdf_layout::page_rows(&glyphs, &mut clock);
+        drop(glyphs);
+        chars += rows
+            .iter()
+            .map(|r| r.text.chars().count() as u64)
+            .sum::<u64>();
+        collected.push(PageRows {
+            no: i + 1,
+            rows,
+            bottom,
+            top,
+        });
+        if chars > max_chars {
+            ctx.truncated("max_chars");
+            break;
+        }
+    }
+    if collected.is_empty() {
+        return Err(if scans > 0 {
+            Refusal::Scan
+        } else {
+            Refusal::Empty
+        });
+    }
+    crate::markdown::pdf::strip_repeated(&mut collected, take as usize);
+    let mut md = Md::new(opts.max_bytes);
+    let first_big = crate::markdown::pdf::render(&collected, &mut md);
+    let mut w = Warnings::default();
+    if scans > 0 {
+        w.push(format!(
+            "страниц без текстового слоя (сканы) пропущено: {scans} — распознавание текста              (OCR) пока не поддерживается"
+        ));
+    }
+    let title = meta_title
+        .filter(|t| crate::markdown::clean_title(t).is_some())
+        .or(first_big);
+    crate::markdown::finish(ImportKind::Pdf, md, title, name, w, ctx.into_warnings())
+}
+
+/// Символы страницы в порядке потока, не больше `cap`; `with_size` — читать кегль символа
+/// (импорт в Markdown: заголовки по кеглю; индексации он не нужен — лишний вызов pdfium).
+fn page_glyphs(
+    page: &PdfPage<'_>,
+    cap: usize,
+    with_size: bool,
+    ctx: &mut Ctx,
+    clock: &mut Clock,
+) -> Vec<Glyph> {
     let Ok(text) = page.text() else {
         return Vec::new();
     };
@@ -187,7 +302,18 @@ fn page_glyphs(page: &PdfPage<'_>, cap: usize, ctx: &mut Ctx, clock: &mut Clock)
             ),
             Err(_) => (0.0, 0.0, 0.0, 0.0),
         };
-        out.push(Glyph { c, x0, y0, x1, y1 });
+        out.push(Glyph {
+            c,
+            x0,
+            y0,
+            x1,
+            y1,
+            size: if with_size {
+                ch.scaled_font_size().value
+            } else {
+                0.0
+            },
+        });
     }
     out
 }

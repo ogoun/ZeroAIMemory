@@ -509,7 +509,7 @@ fn read_sst<'a>(
 }
 
 /// Кодовая страница BIFF5 → кодировка; неизвестная — Windows-1252.
-fn codepage(cp: u16) -> &'static Encoding {
+pub(crate) fn codepage(cp: u16) -> &'static Encoding {
     use encoding_rs as e;
     match cp {
         866 => e::IBM866,

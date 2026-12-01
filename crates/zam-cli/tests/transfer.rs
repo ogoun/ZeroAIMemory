@@ -900,3 +900,80 @@ fn cli_import_two_folders_distinct_ids() {
     assert_eq!(again["skipped"], 1, "{again}");
     assert_eq!(again["id_remapped"], 0, "{again}");
 }
+
+/// `zam export <заметка>` (M8.6): Markdown как сохранён и PDF в файл через `.part`; формат — флагом
+/// или по расширению `-o`; `--json`; нет заметки — код 5; флаги архива с заметкой — ошибка ввода.
+#[test]
+fn cli_export_note_md_and_pdf() {
+    let (url, tok) = start("note");
+    let r = tmp("note-repo");
+    let o = zam(
+        &url,
+        &tok,
+        &r,
+        &["export", "knowledge:docs/a", "-o", "a.md"],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    assert_eq!(std::fs::read(r.join("a.md")).unwrap(), b"EXPORT-DOC-A");
+    let o = zam(
+        &url,
+        &tok,
+        &r,
+        &["export", "knowledge:docs/a", "-o", "a.pdf"],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let pdf = std::fs::read(r.join("a.pdf")).unwrap();
+    assert!(pdf.starts_with(b"%PDF-"), "{:?}", &pdf[..pdf.len().min(16)]);
+    let o = zam(
+        &url,
+        &tok,
+        &r,
+        &[
+            "export",
+            "knowledge:docs/a",
+            "--format",
+            "pdf",
+            "-o",
+            "x.bin",
+            "--json",
+        ],
+    );
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(v["format"], "pdf");
+    let b = std::fs::read(r.join("x.bin")).unwrap();
+    assert_eq!(v["bytes"], b.len());
+    assert!(b.starts_with(b"%PDF-"));
+    assert!(parts(&r).is_empty(), "{:?}", parts(&r));
+    let o = zam(
+        &url,
+        &tok,
+        &r,
+        &["export", "knowledge:нет/такой", "-o", "n.md"],
+    );
+    assert_eq!(o.status.code(), Some(5), "{}", stderr(&o));
+    assert!(!r.join("n.md").exists());
+    assert!(parts(&r).is_empty(), "{:?}", parts(&r));
+    for args in [
+        &[
+            "export",
+            "knowledge:docs/a",
+            "--space",
+            "knowledge",
+            "-o",
+            "y.md",
+        ][..],
+        &["export", "--format", "pdf", "-o", "y.pdf"][..],
+        &[
+            "export",
+            "knowledge:docs/a",
+            "--format",
+            "docx",
+            "-o",
+            "y.docx",
+        ][..],
+    ] {
+        let o = zam(&url, &tok, &r, args);
+        assert_ne!(o.status.code(), Some(0), "{args:?}");
+    }
+}

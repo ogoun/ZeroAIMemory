@@ -38,23 +38,29 @@ enum Cmd {
         #[command(flatten)]
         common: Common,
     },
-    /// Экспорт пространства в архив .zip (заметки .md, вложения, журналы, связи, история)
+    /// Экспорт пространства в архив .zip (заметки .md, вложения, журналы, связи, история) или
+    /// одной заметки в .md/.pdf: zam export <[space:]path | n:id> --format md|pdf -o <файл>
     Export {
+        /// Заметка: [space:]path или n:<id> — выгрузить её одну (без неё — архив пространства)
+        note: Option<String>,
+        /// Формат заметки: md (текст как сохранён) или pdf; без флага — по расширению -o
+        #[arg(long, value_parser = ["md", "pdf"], requires = "note")]
+        format: Option<String>,
         /// Пространство: rules | human | knowledge | solution | GUID | id (иначе решение или knowledge)
-        #[arg(long)]
+        #[arg(long, conflicts_with = "note")]
         space: Option<String>,
         /// Только заметки под префиксом пути (можно повторять)
-        #[arg(long = "path")]
+        #[arg(long = "path", conflicts_with = "note")]
         paths: Vec<String>,
         /// Только записи журнала этого вида (можно повторять)
-        #[arg(long = "kind")]
+        #[arg(long = "kind", conflicts_with = "note")]
         kinds: Vec<String>,
         /// Без истории ревизий
-        #[arg(long)]
+        #[arg(long, conflicts_with = "note")]
         no_history: bool,
-        /// Файл архива; загрузка идёт в `<файл>.<pid>.part` рядом и при сбое удаляется (после
-        /// убитого процесса `.part` остаётся — удалите вручную); сервер молчит дольше
-        /// ZAM_EXPORT_IDLE_SECS (300 с) — выход с кодом 2
+        /// Файл архива (или заметки); загрузка идёт в `<файл>.<pid>.part` рядом и при сбое
+        /// удаляется (после убитого процесса `.part` остаётся — удалите вручную); архив: сервер
+        /// молчит дольше ZAM_EXPORT_IDLE_SECS (300 с) — выход с кодом 2
         #[arg(short = 'o', long = "out", required = true)]
         out: PathBuf,
         #[command(flatten)]
@@ -245,6 +251,12 @@ enum Cmd {
         file: PathBuf,
         #[command(flatten)]
         common: Common,
+    },
+    /// Документы: импорт файлов (pdf, docx, doc, odt, rtf, txt, md, html, epub, pptx, таблицы) в
+    /// заметки Markdown
+    Docs {
+        #[command(subcommand)]
+        cmd: DocsCmd,
     },
     /// Отчёт для пользователя: Markdown-файл с картинками и файлами по относительным ссылкам
     /// (журнал «Отчёты» в WebUI); неизменяем — повтор = новый отчёт; печатает ссылку
@@ -458,6 +470,31 @@ enum Cmd {
     Code {
         #[command(subcommand)]
         cmd: cmd::code::CodeCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum DocsCmd {
+    /// Импорт документов в заметки: сервер разбирает файлы (вид, Markdown, заголовок из
+    /// документа или имени файла), затем пишет заметки «<папка>/<заголовок>»; занятое имя — отказ
+    /// этого файла без перезаписи. Печатает созданные заметки и отказы с причинами
+    /// (сервер 0.0.27-m8.6+, признак doc_import)
+    Import {
+        /// Файлы (до 50)
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+        /// Папка назначения: [пространство:]путь (без префикса — решение или knowledge;
+        /// `knowledge:` — корень)
+        #[arg(long)]
+        to: String,
+        /// Заголовок заметки для файла по порядку (можно повторять; остальным — из документа)
+        #[arg(long = "title")]
+        titles: Vec<String>,
+        /// Не прикреплять исходный файл вложением заметки
+        #[arg(long)]
+        no_original: bool,
+        #[command(flatten)]
+        common: Common,
     },
 }
 
@@ -2437,12 +2474,21 @@ fn dispatch(c: Cmd) -> Result<(), CliError> {
         Cmd::Guide { lang, common } => cmd::guide::run(&cmd::connect(&common)?, &lang),
         Cmd::Mcp { common } => cmd::mcp::run(cmd::connect(&common)?),
         Cmd::Export {
+            note: Some(note),
+            format,
+            out,
+            common,
+            ..
+        } => cmd::note_export::run(&mut cmd::connect(&common)?, &note, format.as_deref(), &out),
+        Cmd::Export {
+            note: None,
             space,
             paths,
             kinds,
             no_history,
             out,
             common,
+            ..
         } => cmd::transfer::export(
             &mut cmd::connect(&common)?,
             &cmd::transfer::ExportArgs {
@@ -2579,6 +2625,24 @@ fn dispatch(c: Cmd) -> Result<(), CliError> {
             file,
             common,
         } => cmd::attach::run(&cmd::connect(&common)?, &target, &file),
+        Cmd::Docs {
+            cmd:
+                DocsCmd::Import {
+                    files,
+                    to,
+                    titles,
+                    no_original,
+                    common,
+                },
+        } => cmd::docs::import(
+            &cmd::connect(&common)?,
+            &cmd::docs::ImportArgs {
+                files: &files,
+                to: &to,
+                titles: &titles,
+                no_original,
+            },
+        ),
         Cmd::Report {
             file,
             title,

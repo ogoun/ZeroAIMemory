@@ -8,13 +8,15 @@
 //! с лимитами; `docx`, `pptx` — форматы Office Open XML; `text` — простой текст; `sheet` —
 //! таблицы (`xlsx`, `ods` на `ooxml`, `xls` на `cfb`, `csv`) и превью листа [`sheet_page`];
 //! `pdf` (фича `pdfium`) — PDF и миниатюры страниц, только в рабочем процессе `doc-worker`;
-//! `thumb` (фича `images`) — миниатюры изображений для превью, там же.
+//! `thumb` (фича `images`) — миниатюры изображений для превью, там же; [`markdown`] — импорт
+//! документа в заметку Markdown (M8.6: вид, преобразование по видам, заголовок, отказы).
 
 mod cfb;
 mod csv;
 mod ctx;
 mod docx;
 mod locator;
+pub mod markdown;
 mod numfmt;
 mod ods;
 mod ooxml;
@@ -40,6 +42,10 @@ use std::time::Instant;
 
 pub use ctx::HEADING_PATH_MAX_CHARS;
 pub use locator::Locator;
+pub use markdown::{
+    Converted, ImportKind, MdOptions, Refusal, TitleSource, convert as to_markdown,
+    detect as import_kind,
+};
 pub use sheet::{SheetPage, sheet_page, sheet_page_no};
 pub use sniff::{ImageKind, is_text, sniff, sniff_file, sniff_image};
 
