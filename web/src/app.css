@@ -132,6 +132,12 @@ button:disabled { opacity: 0.5; cursor: default; }
 .error { color: var(--danger); margin: 8px 0 0; }
 .muted { color: var(--muted); }
 .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+/* действия строки таблицы (M8.7): ячейка остаётся ячейкой — flex на самом `td` ломает раскладку
+   столбцов (кнопки разной ширины одна под другой, подпись — в две строки), поэтому ряд кнопок —
+   `<td><div class="cell-acts">…</div></td>`; кнопки — одной высоты и кегля, подпись не переносится */
+.cell-acts { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+.cell-acts > button { padding: 3px 10px; font-size: 13px; line-height: 1.4; white-space: nowrap; }
+.nowrap { white-space: nowrap; }
 .overlay { position: fixed; inset: 0; z-index: 50; background: rgb(0 0 0 / 0.5); }
 /* ширина окна — `--dialog-w` (у диалога побольше — своя переменная, не своя ширина) */
 .dialog {
@@ -236,6 +242,9 @@ code { font-family: ui-monospace, Consolas, monospace; }
   button { min-width: 44px; }
   input:not([type='checkbox'], [type='radio'], [type='range'], [type='file']) { min-height: 44px; }
   input, select, textarea { font-size: 16px !important; }
+  .cell-acts {
+    gap: var(--touch-gap);
+  }
   .strip {
     gap: var(--touch-gap);
     scrollbar-width: none;
