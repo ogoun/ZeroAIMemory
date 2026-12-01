@@ -17,7 +17,7 @@ pub struct Multipart {
 }
 
 /// Имя файла для заголовка части: кавычки, `\` и управляющие символы недопустимы.
-fn check_name(name: &str) -> Result<(), CliError> {
+pub(crate) fn check_name(name: &str) -> Result<(), CliError> {
     if name.is_empty()
         || name
             .chars()

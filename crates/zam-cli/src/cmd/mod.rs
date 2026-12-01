@@ -4,6 +4,7 @@ pub mod cache;
 pub mod changes;
 pub mod check;
 pub mod code;
+pub mod docs;
 pub mod glossary;
 pub mod guide;
 pub mod history;

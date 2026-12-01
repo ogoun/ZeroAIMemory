@@ -246,6 +246,12 @@ enum Cmd {
         #[command(flatten)]
         common: Common,
     },
+    /// Документы: импорт файлов (pdf, docx, doc, odt, rtf, txt, md, html, epub, pptx, таблицы) в
+    /// заметки Markdown
+    Docs {
+        #[command(subcommand)]
+        cmd: DocsCmd,
+    },
     /// Отчёт для пользователя: Markdown-файл с картинками и файлами по относительным ссылкам
     /// (журнал «Отчёты» в WebUI); неизменяем — повтор = новый отчёт; печатает ссылку
     Report {
@@ -458,6 +464,31 @@ enum Cmd {
     Code {
         #[command(subcommand)]
         cmd: cmd::code::CodeCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum DocsCmd {
+    /// Импорт документов в заметки: сервер разбирает файлы (вид, Markdown, заголовок из
+    /// документа или имени файла), затем пишет заметки «<папка>/<заголовок>»; занятое имя — отказ
+    /// этого файла без перезаписи. Печатает созданные заметки и отказы с причинами
+    /// (сервер 0.0.27-m8.6+, признак doc_import)
+    Import {
+        /// Файлы (до 50)
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+        /// Папка назначения: [пространство:]путь (без префикса — решение или knowledge;
+        /// `knowledge:` — корень)
+        #[arg(long)]
+        to: String,
+        /// Заголовок заметки для файла по порядку (можно повторять; остальным — из документа)
+        #[arg(long = "title")]
+        titles: Vec<String>,
+        /// Не прикреплять исходный файл вложением заметки
+        #[arg(long)]
+        no_original: bool,
+        #[command(flatten)]
+        common: Common,
     },
 }
 
@@ -2579,6 +2610,24 @@ fn dispatch(c: Cmd) -> Result<(), CliError> {
             file,
             common,
         } => cmd::attach::run(&cmd::connect(&common)?, &target, &file),
+        Cmd::Docs {
+            cmd:
+                DocsCmd::Import {
+                    files,
+                    to,
+                    titles,
+                    no_original,
+                    common,
+                },
+        } => cmd::docs::import(
+            &cmd::connect(&common)?,
+            &cmd::docs::ImportArgs {
+                files: &files,
+                to: &to,
+                titles: &titles,
+                no_original,
+            },
+        ),
         Cmd::Report {
             file,
             title,
