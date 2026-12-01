@@ -20,8 +20,11 @@
 //!   файла). Модели `alias` в файле нет — отказ без записи: таблица модели без провайдера сломала
 //!   бы строгую схему Kimi **[решение исполнителя M8.5]**. Запись — только с явным согласием
 //!   (`--yes` или ответ на вопрос) и с копией `config.toml.bak-zam` (её делает запись хуков Kimi).
-use toml_edit::{DocumentMut, InlineTable, Item, Table, Value};
+use toml_edit::{InlineTable, Item, Table, Value};
 
+// разбор и сборка TOML с BOM и CRLF прежнего файла — общие с выключением встроенной памяти
+// агентов (M8.7 §7)
+use super::merge::{toml_join as join, toml_parse as parse_doc, toml_split as split};
 use super::ojson::J;
 
 /// `--compact auto`, токенов **[решение исполнителя M8.5]**: цель — средний контекст в разы
@@ -119,31 +122,6 @@ pub fn codex_prompt(lang: &str) -> &'static str {
          после сжатия передаст его сама. Ссылки на записи памяти (k:…, i:…, c:…, n:…), пути \
          файлов и точные команды сохрани дословно."
     }
-}
-
-/// BOM, тело и признак CRLF текста файла.
-fn split(old: &str) -> (&'static str, &str, bool) {
-    let (bom, body) = match old.strip_prefix(super::merge::BOM) {
-        Some(rest) => (super::merge::BOM, rest),
-        None => ("", old),
-    };
-    (bom, body, body.contains("\r\n"))
-}
-
-/// Текст документа с BOM и переводами строк прежнего файла.
-fn join(bom: &str, doc: &DocumentMut, crlf: bool) -> String {
-    let mut text = doc.to_string();
-    if crlf {
-        text = text.replace("\r\n", "\n").replace('\n', "\r\n");
-    }
-    format!("{bom}{text}")
-}
-
-/// Разбор TOML файла: ошибка — без записи.
-fn parse_doc(body: &str) -> Result<DocumentMut, String> {
-    body.parse().map_err(|e| {
-        format!("некорректный TOML ({e}) — исправьте файл, zam init его не перезаписывает")
-    })
 }
 
 /// Проектный `.codex/config.toml` с порогом `tokens` и инструкцией сводки `prompt` (см. модуль);

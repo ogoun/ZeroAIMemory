@@ -61,6 +61,11 @@ pub fn zam_cmd() -> Command {
     for k in zam_core::AGENT_DIR_ENV_VARS {
         c.env_remove(k);
     }
+    // корни встроенной памяти агентов (M8.7 §7): перенос `zam init` и `zam agent-memory` читает
+    // только «домашний» каталог теста
+    for k in zam_core::AGENT_MEMORY_ENV_VARS {
+        c.env_remove(k);
+    }
     // потолок поиска — после очистки `ZAM_*`: иначе из каталогов тестов `zam` находит
     // `CLAUDE.md` и `.zeroaimemory/` репозитория, подключённого к памяти (обкатка M6.5)
     c.env(zam_core::CEILING_ENV, ceilings());

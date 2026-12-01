@@ -59,11 +59,22 @@
 //! `default_model` в пользовательском `config.toml`: он общий для всех проектов, поэтому —
 //! отдельным вопросом (или `--yes`) и с копией `config.toml.bak-zam`; отказ — без записи порога.
 //! Файлы проекта — как прочие файлы агента (подтверждение, атомарная запись, симлинки).
+//!
+//! **Встроенная память агентов** (M8.7 §7, [`memory`]; без `--keep-agent-memory`): после хуков —
+//! перенос записей памяти агентов, используемых в проекте ([`super::agent_memory`]), затем
+//! выключение её настройкой проекта (`.claude/settings.local.json`, `.codex/config.toml`,
+//! `.qwen/settings.json`, `.gemini/settings.json`, `opencode.json`) — только у агентов, чей
+//! перенос прошёл без ошибок, и под общим подтверждением файлов агента. Глобальные файлы
+//! пользователя не меняются.
 // порог сжатия контекста агента (`--compact`, M8.5 §3 п. 2)
 pub mod compact;
 mod kimi;
-mod merge;
-mod ojson;
+// слияние JSON/TOML и JSON с порядком ключей — ещё и выключение встроенной памяти агентов
+// (M8.7 §7, [`super::agent_memory`])
+pub(crate) mod merge;
+// встроенная память агентов: перенос и выключение после хуков (M8.7 §7.2)
+mod memory;
+pub(crate) mod ojson;
 mod url;
 
 use std::io::{BufRead, Write};
@@ -147,6 +158,21 @@ pub struct Opts {
     pub exclude_local: bool,
     /// Порог сжатия контекста агента (M8.5 §3 п. 2, [`compact`]); `None` — не трогать.
     pub compact: Option<compact::Compact>,
+    /// Не переносить и не выключать встроенную память агентов (M8.7 §7.2).
+    pub keep_agent_memory: bool,
+}
+
+impl InitAgent {
+    /// Имена адаптеров встроенной памяти подключаемых агентов (M8.7 §7.1: агент используется,
+    /// если `zam init` его подключает).
+    fn memory_ids(self) -> &'static [&'static str] {
+        match self {
+            InitAgent::Claude => &["claude"],
+            InitAgent::Codex => &["codex"],
+            InitAgent::Both => &["claude", "codex"],
+            InitAgent::Kimi => &["kimi"],
+        }
+    }
 }
 
 /// Без `--block-to`: блок в `CLAUDE.local.md` и не в `CLAUDE.md` — режим `local` (M7.6 §9.5 п. 1).
@@ -192,6 +218,7 @@ fn moved_block_plan(path: PathBuf, old: &str) -> Result<Option<Planned>, CliErro
 fn local_items(
     root: &Path,
     planned: &[&Planned],
+    extra: &[&str],
     o: &Opts,
     skip: Option<&str>,
 ) -> Vec<url::LocalItem> {
@@ -215,11 +242,16 @@ fn local_items(
     for p in planned.iter().filter(|p| !p.remove) {
         push(norm(rel(root, &p.path)), true);
     }
+    // личные настройки, которые запишет выключение встроенной памяти (M8.7 §7.1)
+    for e in extra {
+        push(e.to_string(), true);
+    }
     let (claude, codex, kimi) = (o.agent.claude(), o.agent.codex(), o.agent.kimi());
     let known = [
         (".zeroaimemory", true),
         (".mcp.json", claude && !o.no_mcp),
         (".claude/settings.json", claude && !o.no_hooks),
+        (CLAUDE_LOCAL_SETTINGS, claude && !o.keep_agent_memory),
         (LOCAL_MD, claude),
         ("AGENTS.md", o.agent.agents_md().is_some()),
         (".codex/hooks.json", codex && !o.no_hooks),
@@ -318,7 +350,7 @@ impl Planned {
 /// Предел размера читаемых файлов проекта, байт.
 const FILE_MAX: u64 = 4 * 1024 * 1024;
 
-fn read_opt(path: &Path) -> Result<Option<String>, CliError> {
+pub(crate) fn read_opt(path: &Path) -> Result<Option<String>, CliError> {
     match std::fs::metadata(path) {
         Ok(m) if !m.is_file() => Err(CliError::config(format!("{}: не файл", path.display()))),
         Ok(m) if m.len() > FILE_MAX => Err(CliError::config(format!(
@@ -334,7 +366,7 @@ fn read_opt(path: &Path) -> Result<Option<String>, CliError> {
 }
 
 /// Путь относительно корня для вывода.
-fn rel(root: &Path, p: &Path) -> String {
+pub(crate) fn rel(root: &Path, p: &Path) -> String {
     p.strip_prefix(root)
         .unwrap_or(p)
         .display()
@@ -447,34 +479,20 @@ fn merge_json_bom(
     f: impl FnOnce(&mut J) -> Result<(), String>,
 ) -> Result<Option<Planned>, CliError> {
     let old = read_opt(&path)?;
-    let (bom, body) = match old.as_deref() {
-        Some(t) => match t.strip_prefix(merge::BOM) {
-            Some(rest) => (merge::BOM, rest),
-            None => ("", t),
-        },
-        None => ("", ""),
-    };
-    let mut j = if body.trim().is_empty() {
-        J::Obj(Vec::new())
-    } else {
-        J::parse(body).map_err(|e| {
-            CliError::config(format!(
-                "{}: некорректный JSON ({e}) — исправьте файл, zam init его не перезаписывает",
-                rel(root, &path)
-            ))
-        })?
-    };
-    f(&mut j).map_err(|e| CliError::config(format!("{}: {e}", rel(root, &path))))?;
-    let mut text = j.pretty();
-    if body.contains("\r\n") {
-        text = text.replace('\n', "\r\n");
-    }
-    let text = format!("{}{text}", if keep_bom { bom } else { "" });
+    let text = merge::json_text(old.as_deref(), keep_bom, f).map_err(|e| match e {
+        merge::MergeError::Parse(e) => CliError::config(format!(
+            "{}: некорректный JSON ({e}) — исправьте файл, zam init его не перезаписывает",
+            rel(root, &path)
+        )),
+        merge::MergeError::Apply(e) => CliError::config(format!("{}: {e}", rel(root, &path))),
+    })?;
     Ok(Planned::new(path, old.as_deref(), text))
 }
 
 /// MCP Kimi Code в проекте (M8).
 const KIMI_MCP: &str = ".kimi-code/mcp.json";
+/// Личные настройки Claude Code в проекте: выключение встроенной памяти (M8.7 §7.1).
+const CLAUDE_LOCAL_SETTINGS: &str = ".claude/settings.local.json";
 
 /// Правка пользовательского `config.toml` Kimi Code (M8, [`kimi`]): путь, прежний текст, наши
 /// записи хуков (`--no-hooks` — нет) и порог сжатия (M8.5, `--compact`; нет — не трогать) с
@@ -568,7 +586,7 @@ const TMP_MARK: &str = ".zam-init.";
 /// блок в `~/.bashrc`; `--yes` это не подтверждает. Висячий симлинк (`canonicalize` не
 /// срабатывает) — тоже отказ, а не замена ссылки обычным файлом. Ссылки внутри проекта
 /// (`AGENTS.md → CLAUDE.md`) пишут свою цель.
-fn resolve_in_root(root: &Path, path: &Path) -> Result<PathBuf, CliError> {
+pub(crate) fn resolve_in_root(root: &Path, path: &Path) -> Result<PathBuf, CliError> {
     let name = rel(root, path);
     let croot = std::fs::canonicalize(root)
         .map_err(|e| CliError::config(format!("корень проекта {}: {e}", root.display())))?;
@@ -1030,11 +1048,16 @@ pub fn run(o: Opts) -> Result<(), CliError> {
     }
     // хуки Kimi — под общим подтверждением файлов агента, порог Kimi — своим (M8.5)
     let kimi_write = kimi_cfg.as_ref().filter(|k| k.changes(true, false));
+    // встроенная память агентов (M8.7 §7): какие файлы проекта изменит выключение — под общим
+    // подтверждением файлов агента; сами перенос и выключение — после записи хуков
+    let memory = (!o.keep_agent_memory).then(|| memory::Plan::new(&root, &home, o.agent));
+    let memory_files: Vec<&str> = memory.as_ref().map_or(Vec::new(), |m| m.files());
     // файлы подключения в info/exclude (M7.6 §9.5 п. 2): только чтение git, до любой записи
     let local_ex = o.exclude_local.then(|| {
         let skip = (block_local || url_to == UrlTo::Local).then_some(LOCAL_MD);
         let planned: Vec<&Planned> = plan.iter().chain(agent_plan.iter()).collect();
-        url::plan_local_exclude(&root, &local_items(&root, &planned, &o, skip))
+        let personal = memory.as_ref().map_or(Vec::new(), |m| m.personal_files());
+        url::plan_local_exclude(&root, &local_items(&root, &planned, &personal, &o, skip))
     });
     // `url` верхнего уровня (адрес для каталогов без своего): block — если его нет, home — этот,
     // local — не трогается
@@ -1116,19 +1139,25 @@ pub fn run(o: Opts) -> Result<(), CliError> {
     let pending = reg.status().as_u16() == 202;
 
     // 4. подтверждение для файлов агента
-    let agent_ok = (agent_plan.is_empty() && kimi_write.is_none()) || o.yes || {
-        println!("Будут изменены файлы агента (чужие хуки и серверы сохраняются):");
-        for p in &agent_plan {
-            println!("  {}", rel(&root, &p.path));
-        }
-        if let Some(k) = kimi_write {
-            println!(
-                "  {} (хуки Kimi Code — общие для всех проектов пользователя)",
-                k.path.display()
-            );
-        }
-        ask("Записать?")
-    };
+    let agent_ok =
+        (agent_plan.is_empty() && kimi_write.is_none() && memory_files.is_empty()) || o.yes || {
+            println!("Будут изменены файлы агента (чужие хуки и серверы сохраняются):");
+            for p in &agent_plan {
+                println!("  {}", rel(&root, &p.path));
+            }
+            if let Some(k) = kimi_write {
+                println!(
+                    "  {} (хуки Kimi Code — общие для всех проектов пользователя)",
+                    k.path.display()
+                );
+            }
+            if let Some(m) = &memory {
+                for l in m.ask_lines() {
+                    println!("  {l}");
+                }
+            }
+            ask("Записать?")
+        };
     // порог сжатия Kimi Code (M8.5): пользовательский config.toml общий для всех проектов —
     // только с явным согласием (`--yes` или ответ на вопрос)
     let kimi_compact = kimi_cfg.as_ref().filter(|k| {
@@ -1223,6 +1252,14 @@ pub fn run(o: Opts) -> Result<(), CliError> {
         kimi::write(&k.path, &text)
             .map_err(|e| CliError::config(format!("запись {}: {e}", k.path.display())))?;
         kimi_written = true;
+    }
+    // встроенная память агентов (M8.7 §7.2): после хуков — перенос, затем выключение
+    let memory_out = memory.map(|m| {
+        let ctx = super::ctx_for(client, Some(sol.clone()), false);
+        m.run(&ctx, &sol.id, agent_ok)
+    });
+    if let Some(m) = &memory_out {
+        report.extend(m.files.iter().cloned());
     }
 
     // итог
@@ -1346,6 +1383,18 @@ pub fn run(o: Opts) -> Result<(), CliError> {
              ~/.codex/config.toml — пример в \
              deploy/README-install.md («Подключение агента»)."
         );
+    }
+    // встроенная память агентов (M8.7 §7.2): перенос, выключение, советы
+    if let Some(m) = &memory_out {
+        if !m.lines.is_empty() {
+            println!("Встроенная память агентов:");
+            for l in &m.lines {
+                println!("  {l}");
+            }
+        }
+        for w in &m.warnings {
+            eprintln!("предупреждение: {w}");
+        }
     }
     Ok(())
 }

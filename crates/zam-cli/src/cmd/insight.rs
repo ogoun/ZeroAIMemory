@@ -331,6 +331,39 @@ fn emit_entry(ctx: &Ctx, e: &Value, created: bool) -> Result<(), CliError> {
     emit(format!("{}@{}\n", e["id"].as_str().unwrap_or("?"), e["rev"]).as_bytes())
 }
 
+/// Новая запись insight в пространство `space` (GUID решения или `knowledge`; решение
+/// регистрирует вызывающий): `POST /spaces/{space}/entries`, 409 дубля — [`explain_duplicate`]
+/// (проблема с кандидатами остаётся в ошибке), созданная — `Ev::MemoryWrite` в журнал сессии.
+/// Ответ — запись и признак «создана» (201; повтор по `Idempotency-Key` — 200). Общий путь
+/// `zam log insight` и переноса встроенной памяти агентов (M8.7 §7.2).
+pub fn post(
+    ctx: &Ctx,
+    space: &str,
+    body: &Value,
+    headers: &[(&str, &str)],
+) -> Result<(Value, bool), CliError> {
+    let r = ctx
+        .client
+        .post_json_with(&format!("/spaces/{space}/entries"), body, headers)
+        .map_err(explain_duplicate)?;
+    let created = r.status().as_u16() == 201;
+    if created {
+        ctx.note_write("insight");
+    }
+    Ok((read_json(r)?, created))
+}
+
+/// Кандидат 409 `/problems/possible-duplicate` ([`post`]): id первой похожей записи.
+pub fn duplicate_of(e: &CliError) -> Option<String> {
+    let p = e
+        .problem
+        .as_ref()
+        .filter(|p| p["type"] == "/problems/possible-duplicate")?;
+    p["candidates"].as_array()?.first()?["id"]
+        .as_str()
+        .map(str::to_string)
+}
+
 /// `zam log insight`.
 pub fn log(ctx: &Ctx, o: &Log) -> Result<(), CliError> {
     let kind = o
@@ -361,19 +394,7 @@ pub fn log(ctx: &Ctx, o: &Log) -> Result<(), CliError> {
     if let Some(r) = o.supersedes_rev {
         body["supersedes_rev"] = json!(r);
     }
-    let r = ctx
-        .client
-        .post_json_with(
-            &format!("/spaces/{space}/entries"),
-            &body,
-            &write_headers(&o.fields),
-        )
-        .map_err(explain_duplicate)?;
-    let created = r.status().as_u16() == 201;
-    if created {
-        ctx.note_write("insight");
-    }
-    let e = read_json(r)?;
+    let (e, created) = post(ctx, &space, &body, &write_headers(&o.fields))?;
     // триггеры новой записи или снятые с замещённой — хукам (M7.5 §8.9 п. 3)
     if !o.fields.triggers.is_empty() || o.supersedes.is_some() {
         triggers_changed();

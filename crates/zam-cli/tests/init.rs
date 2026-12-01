@@ -260,7 +260,10 @@ fn init_creates_solution_block_hooks_mcp() {
     );
     assert!(!p.read(".mcp.json").contains(&tok));
     assert!(!p.read(".claude/settings.json").contains(&tok));
-    assert_eq!(p.read(".zeroaimemory/.gitignore"), "cache/\nlogs/\n");
+    assert_eq!(
+        p.read(".zeroaimemory/.gitignore"),
+        "cache/\nlogs/\nagent-memory.json\n"
+    );
     // токен — в домашнем конфиге ключом своего адреса (M7 §4.4), адрес машины — `url` (новая
     // машина, режим block: его не было); zam mcp берёт токен оттуда же — подсказки про ZAM_TOKEN нет
     let home: toml::Table =
@@ -2480,9 +2483,11 @@ fn init_exclude_local_untracked_files() {
     git_init(&p);
     let o = p.init(&["--exclude-local", "--yes"], "");
     ok(&o);
+    // `.claude/settings.local.json` — личная настройка выключения встроенной памяти (M8.7 §7.1)
     for f in [
         ".mcp.json",
         ".claude/settings.json",
+        ".claude/settings.local.json",
         ".zeroaimemory/",
         "CLAUDE.md",
     ] {

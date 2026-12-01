@@ -142,6 +142,20 @@ pub const KIMI_HOME_ENV: &str = "KIMI_CODE_HOME";
 /// [`AGENT_ENV_VARS`]: иначе настройки агента разработчика утекают в проверку.
 pub const AGENT_DIR_ENV_VARS: [&str; 3] = ["CLAUDE_PROJECT_DIR", "CLAUDE_CONFIG_DIR", "CODEX_HOME"];
 
+/// Переменные, по которым `zam` находит встроенную память агентов (M8.7 §7, `zam agent-memory`,
+/// `zam init`) — кроме [`AGENT_DIR_ENV_VARS`]: имя каталога проекта Claude Code, корни Qwen Code и
+/// режим памяти в проекте, домашний каталог Gemini CLI, данные XDG (OpenCode). Тесты убирают их
+/// из окружения дочернего `zam`: иначе перенос читал бы память агентов разработчика.
+pub const AGENT_MEMORY_ENV_VARS: [&str; 7] = [
+    "CLAUDE_CODE_PROJECT_DIR_NAME",
+    "QWEN_CODE_MEMORY_BASE_DIR",
+    "QWEN_CODE_MEMORY_LOCAL",
+    "QWEN_RUNTIME_DIR",
+    "QWEN_HOME",
+    "GEMINI_CLI_HOME",
+    "XDG_DATA_HOME",
+];
+
 /// Клиентские переменные `zam` (не агента): явная сессия хуков, признак агента, имя машины,
 /// сессия `zam mcp`, пределы ожидания `zam export`/`zam import`, потолки поиска. Сервер не читает их как ключи
 /// конфигурации (иначе такая переменная в окружении пользователя — неизвестный ключ, и сервер

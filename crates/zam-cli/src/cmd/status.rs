@@ -4,7 +4,10 @@
 //! CLAUDE.md/AGENTS.md против версии сервера (`GET /agent-setup`, §15.5): устарел — одно
 //! напоминание. M8.7 §2.6: строка «Хуки за 24 ч: вызовов N, срывов по сроку M (x %)» с самыми
 //! частыми видами срывов — по счётчику хуков проекта (`cache/hookstat-<YYYYMMDD>.jsonl`,
-//! [`crate::cmd::hook::stat`]; без сети, счётчика нет — строки нет).
+//! [`crate::cmd::hook::stat`]; без сети, счётчика нет — строки нет). M8.7 §7.1: строка
+//! «Встроенная память <агент>: …» у каждого используемого в проекте агента — выключена (файл),
+//! включена (ключ выключения), по проекту не выключается (совет); без сети
+//! ([`super::agent_memory::cli::project_states`]).
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
@@ -103,6 +106,8 @@ pub fn run(flags: Flags, as_json: bool) -> u8 {
         field("git"),
     );
     rep.hooks = hook_stat(&cwd);
+    rep.agent_memory =
+        super::agent_memory::cli::project_states(&super::agent_memory::cli::env_here());
 
     // 2. токен: /spaces
     let Some(token) = r.token else {
@@ -249,6 +254,8 @@ struct Report {
     block: Option<(Option<u32>, u32)>,
     /// Хуки за последние 24 ч (M8.7 §2.6).
     hooks: Option<super::hook::stat::Summary>,
+    /// Встроенная память используемых в проекте агентов (M8.7 §7.1): название и состояние.
+    agent_memory: Vec<(&'static str, super::agent_memory::State)>,
 }
 
 impl Report {
@@ -275,6 +282,7 @@ impl Report {
             pending: None,
             block: None,
             hooks: None,
+            agent_memory: Vec::new(),
         }
     }
 
@@ -314,6 +322,11 @@ impl Report {
                     "timeout_share": h.share(),
                     "top": h.top.iter().map(|(k, n)| json!({"kind": k, "count": n})).collect::<Vec<_>>(),
                 })),
+                "agent_memory": self.agent_memory.iter().map(|(a, s)| json!({
+                    "agent": a,
+                    "state": s.code(),
+                    "text": s.line(),
+                })).collect::<Vec<_>>(),
                 "error": problem,
             });
             println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
@@ -370,6 +383,9 @@ impl Report {
         }
         if let Some(h) = &self.hooks {
             println!("{}", h.line());
+        }
+        for (a, s) in &self.agent_memory {
+            println!("Встроенная память {a}: {}", s.line());
         }
         if let Some(p) = problem {
             eprintln!("{p}");
