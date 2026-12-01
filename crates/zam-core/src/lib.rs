@@ -1,5 +1,6 @@
 //! Ядро ZeroAIMemory: общие типы и логика.
 
+pub mod agent_hooks;
 pub mod fsx;
 pub mod id;
 pub mod link;

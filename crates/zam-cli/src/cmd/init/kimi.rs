@@ -7,6 +7,8 @@
 //! загрузку всего файла — поэтому:
 //! - фрагмент сервера (`kimi_config` ответа `GET /agent-setup`) проверяется до записи
 //!   ([`parse_fragment`]): только четыре поля, свои команды `zam hook … --agent kimi`;
+//! - сроки записей фрагмента — не ниже таблицы клиента и прежнего срока нашей записи
+//!   ([`floor_timeouts`], M8.7): старый сервер не опускает их ниже того, что нужно хукам клиента;
 //! - правка — `toml_edit` с сохранением оформления ([`merge`]): наши записи (команда начинается с
 //!   `zam hook ` и содержит `--agent kimi`, [`is_ours`]) заменяются, чужие записи и прочие
 //!   настройки остаются на своих местах и байт в байт; наши записи уже совпадают с фрагментом —
@@ -16,6 +18,7 @@
 use std::path::{Path, PathBuf};
 
 use toml_edit::{ArrayOfTables, DocumentMut, InlineTable, Item, Table, Value};
+use zam_core::agent_hooks::HookAgent;
 
 /// Поля записи `[[hooks]]`, которые Kimi Code принимает (схема `.strict()`).
 pub const FIELDS: [&str; 4] = ["event", "matcher", "command", "timeout"];
@@ -147,21 +150,7 @@ pub fn merge(existing: Option<&str>, ours: &[Hook]) -> Result<String, String> {
     let mut doc: DocumentMut = body.parse().map_err(|e| {
         format!("некорректный TOML ({e}) — исправьте файл, zam init его не перезаписывает")
     })?;
-    let have: Vec<Hook> = match doc.get("hooks") {
-        None => Vec::new(),
-        Some(Item::ArrayOfTables(a)) => a
-            .iter()
-            .filter_map(|t| Hook::from_table(t).ok())
-            .filter(|h| is_ours(&h.command))
-            .collect(),
-        Some(Item::Value(Value::Array(a))) => a
-            .iter()
-            .filter_map(|v| v.as_inline_table())
-            .filter_map(|t| Hook::from_inline(t).ok())
-            .filter(|h| is_ours(&h.command))
-            .collect(),
-        Some(_) => return Err("поле hooks — не массив таблиц".into()),
-    };
+    let have = ours_in(&doc)?;
     if have == ours {
         return Ok(old.to_string());
     }
@@ -204,6 +193,58 @@ pub fn merge(existing: Option<&str>, ours: &[Hook]) -> Result<String, String> {
         text = text.replace("\r\n", "\n").replace('\n', "\r\n");
     }
     Ok(format!("{bom}{text}"))
+}
+
+/// Наши записи `hooks` документа (обычные или встроенные таблицы; неразборные пропускаются);
+/// `hooks` не массив таблиц — ошибка.
+fn ours_in(doc: &DocumentMut) -> Result<Vec<Hook>, String> {
+    Ok(match doc.get("hooks") {
+        None => Vec::new(),
+        Some(Item::ArrayOfTables(a)) => a
+            .iter()
+            .filter_map(|t| Hook::from_table(t).ok())
+            .filter(|h| is_ours(&h.command))
+            .collect(),
+        Some(Item::Value(Value::Array(a))) => a
+            .iter()
+            .filter_map(|v| v.as_inline_table())
+            .filter_map(|t| Hook::from_inline(t).ok())
+            .filter(|h| is_ours(&h.command))
+            .collect(),
+        Some(_) => return Err("поле hooks — не массив таблиц".into()),
+    })
+}
+
+/// Команда записи `zam hook <вид> …`: третье слово команды.
+fn kind_of(h: &Hook) -> Option<&str> {
+    h.command.split_whitespace().nth(2)
+}
+
+/// Пол сроков наших записей (M8.7, `zam init`; как `merge::floor_timeouts` у Claude Code и
+/// Codex): срок каждой записи фрагмента `ours` поднимается до большего из срока таблицы клиента
+/// ([`HookAgent::timeout_s`]) и срока нашей записи того же события и команды в прежнем тексте
+/// `existing` — только вверх, в пределах схемы Kimi ([`TIMEOUT_RANGE`]); больший срок фрагмента
+/// не трогается. Прежний текст битый — пол только по таблице (ошибку скажет [`merge`]).
+pub fn floor_timeouts(ours: &mut [Hook], existing: Option<&str>) {
+    let kept = existing
+        .map(|t| t.strip_prefix(BOM).unwrap_or(t))
+        .and_then(|t| t.parse::<DocumentMut>().ok())
+        .and_then(|doc| ours_in(&doc).ok())
+        .unwrap_or_default();
+    for h in ours.iter_mut() {
+        let Some(kind) = kind_of(h) else { continue };
+        let table = HookAgent::Kimi.timeout_s(&h.event, kind).map(i64::from);
+        let user = kept
+            .iter()
+            .filter(|k| k.event == h.event && kind_of(k) == Some(kind))
+            .filter_map(|k| k.timeout)
+            .max();
+        if let Some(f) = table.max(user)
+            && h.timeout.is_none_or(|t| f > t)
+        {
+            h.timeout = Some(f.clamp(*TIMEOUT_RANGE.start(), *TIMEOUT_RANGE.end()));
+        }
+    }
 }
 
 /// Таблица с пустой строкой перед заголовком (как записи `[[hooks]]` в примерах Kimi).
@@ -385,6 +426,61 @@ mod tests {
                 "x = 1\n\n[[hooks]]\nevent = \"Stop\"\ncommand = \"my\"\n\n{ours_text}\n[ui]\nt = 1\n"
             )
         );
+    }
+
+    /// M8.7: фрагмент старого сервера (старт 2 с, `pre-tool` 1 с) — сроки таблицы клиента (15 и
+    /// 1); больший срок нашей записи в файле (пользователя) сохраняется, меньший — поднимается;
+    /// чужая запись того же события не влияет и не меняется; больший срок фрагмента не трогается;
+    /// повтор ничего не меняет.
+    #[test]
+    fn floor_raises_old_fragment_keeps_user_and_foreign() {
+        let old_server = "[[hooks]]\nevent = \"SessionStart\"\ncommand = \"zam hook session-start --agent kimi\"\ntimeout = 2\n\n\
+                          [[hooks]]\nevent = \"PreToolUse\"\nmatcher = \"^(Write|Edit|Bash)$\"\ncommand = \"zam hook pre-tool --agent kimi\"\ntimeout = 1\n\n\
+                          [[hooks]]\nevent = \"Stop\"\ncommand = \"zam hook checkpoint --agent kimi\"\ntimeout = 2\n\n\
+                          [[hooks]]\nevent = \"PostToolUseFailure\"\nmatcher = \"^Bash$\"\ncommand = \"zam hook post-tool --agent kimi\"\ntimeout = 2\n";
+        let timeouts = |hooks: &[Hook]| -> Vec<(String, Option<i64>)> {
+            hooks.iter().map(|h| (h.event.clone(), h.timeout)).collect()
+        };
+        // нет файла — таблица
+        let mut ours = parse_fragment(old_server).unwrap();
+        floor_timeouts(&mut ours, None);
+        assert_eq!(
+            timeouts(&ours),
+            [
+                ("SessionStart".to_string(), Some(15)),
+                ("PreToolUse".to_string(), Some(1)),
+                ("Stop".to_string(), Some(10)),
+                ("PostToolUseFailure".to_string(), Some(5)),
+            ]
+        );
+        // файл: наш старт 40 (пользователь), наш Stop 3, чужой Stop 300
+        let file = "default_model = \"k3\"\n\n[[hooks]]\nevent = \"SessionStart\"\ncommand = \"zam hook session-start --agent kimi\"\ntimeout = 40\n\n\
+                    [[hooks]]\nevent = \"Stop\"\ncommand = \"zam hook checkpoint --agent kimi\"\ntimeout = 3\n\n\
+                    [[hooks]]\nevent = \"Stop\"\ncommand = \"notify\"\ntimeout = 300\n";
+        let mut ours = parse_fragment(old_server).unwrap();
+        floor_timeouts(&mut ours, Some(file));
+        assert_eq!(ours[0].timeout, Some(40), "больший срок пользователя");
+        assert_eq!(ours[2].timeout, Some(10), "меньший — до таблицы");
+        let new = merge(Some(file), &ours).unwrap();
+        let doc: toml::Table = toml::from_str(&new).unwrap();
+        let hooks = doc["hooks"].as_array().unwrap();
+        let notify = hooks
+            .iter()
+            .find(|h| h["command"].as_str() == Some("notify"))
+            .unwrap();
+        assert_eq!(notify["timeout"].as_integer(), Some(300), "{new}");
+        // повтор: пол по записанному файлу — те же сроки, файл не меняется
+        let mut again = parse_fragment(old_server).unwrap();
+        floor_timeouts(&mut again, Some(&new));
+        assert_eq!(again, ours);
+        assert_eq!(merge(Some(&new), &again).unwrap(), new);
+        // больший срок фрагмента (новый сервер) — как есть; битый файл — пол по таблице
+        let mut newer = parse_fragment(
+            "[[hooks]]\nevent = \"SessionStart\"\ncommand = \"zam hook session-start --agent kimi\"\ntimeout = 60\n",
+        )
+        .unwrap();
+        floor_timeouts(&mut newer, Some("x = ["));
+        assert_eq!(newer[0].timeout, Some(60));
     }
 
     #[test]

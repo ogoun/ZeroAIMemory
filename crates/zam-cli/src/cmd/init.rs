@@ -8,7 +8,10 @@
 //! 3. После подтверждения (или `--yes`) сливает хуки в `.claude/settings.json` /
 //!    `.codex/hooks.json` (наши заменяются, чужие остаются) и сервер в `.mcp.json`
 //!    (`--no-hooks`, `--no-mcp` — пропуск). Состав событий задаёт сервер (с блока v3, M4.5 §11:
-//!    `PostToolUse` успеха и `SubagentStart`); прежние обработчики `zam hook` заменяются.
+//!    `PostToolUse` успеха и `SubagentStart`); прежние обработчики `zam hook` заменяются. Сроки
+//!    наших хуков — не ниже таблицы клиента `zam_core::agent_hooks` и прежнего срока того же хука
+//!    в файле (пол M8.7, [`merge::floor_timeouts`], [`kimi::floor_timeouts`]): старый сервер не
+//!    пишет агенту сроки, которых не дождутся хуки нового клиента.
 //! 4. Пишет `.zeroaimemory/.gitignore` (`cache/`, `logs/`).
 //!
 //! Корень проекта — [`hook::project_root`]. Все файлы сначала разбираются и собираются в
@@ -84,6 +87,7 @@ use url::LOCAL_MD;
 pub use url::UrlTo;
 
 use serde_json::Value;
+use zam_core::agent_hooks::HookAgent;
 
 use super::hook;
 use super::{home_dir, missing_token, unbound_token_note, zam_env};
@@ -545,17 +549,20 @@ fn kimi_config_plan(
     if setup.is_none() && compact.is_none() {
         return Ok(None);
     }
+    let path = hook::kimi_home(home).join("config.toml");
+    let old = read_opt(&path)?;
     let hooks = match setup {
         Some(v) => {
             let frag = v["kimi_config"]
                 .as_str()
                 .ok_or_else(|| CliError::config("в ответе /agent-setup нет kimi_config"))?;
-            Some(kimi::parse_fragment(frag).map_err(CliError::config)?)
+            let mut hooks = kimi::parse_fragment(frag).map_err(CliError::config)?;
+            // сроки — не ниже таблицы клиента (M8.7: старый сервер)
+            kimi::floor_timeouts(&mut hooks, old.as_deref());
+            Some(hooks)
         }
         None => None,
     };
-    let path = hook::kimi_home(home).join("config.toml");
-    let old = read_opt(&path)?;
     let alias = match compact {
         Some(n) => Some(
             compact::kimi_merge(old.as_deref(), n)
@@ -999,7 +1006,8 @@ pub fn run(o: Opts) -> Result<(), CliError> {
                 let path = root.join(".claude").join("settings.json");
                 agent_plan.extend(merge_json(&root, path, |j| {
                     if let Some(f) = &hooks {
-                        merge::merge_hooks(j, f)?;
+                        let f = merge::floor_timeouts(f, j, HookAgent::Claude);
+                        merge::merge_hooks(j, &f)?;
                     }
                     if let Some(n) = compact_tokens {
                         compact::set_claude(j, n)?;
@@ -1014,7 +1022,10 @@ pub fn run(o: Opts) -> Result<(), CliError> {
             _ => {
                 if let Some(f) = frag("codex_hooks")? {
                     let path = root.join(".codex").join("hooks.json");
-                    agent_plan.extend(merge_json(&root, path, |j| merge::merge_hooks(j, &f))?);
+                    agent_plan.extend(merge_json(&root, path, |j| {
+                        let f = merge::floor_timeouts(&f, j, HookAgent::Codex);
+                        merge::merge_hooks(j, &f)
+                    })?);
                 }
                 if let Some(n) = compact_tokens {
                     let path = root.join(".codex").join("config.toml");

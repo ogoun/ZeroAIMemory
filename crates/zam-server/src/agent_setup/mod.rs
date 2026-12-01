@@ -19,6 +19,7 @@ pub mod templates;
 
 use serde_json::{Value, json};
 use zam_core::AGENT_BLOCK_VERSION;
+use zam_core::agent_hooks::HookAgent;
 use zam_store::SystemStore;
 
 use crate::error::ApiError;
@@ -323,116 +324,79 @@ mcp__zeroaimemory__memory_update_entry|mcp__zeroaimemory__memory_write)$";
 /// Matcher `PostToolUseFailure` Kimi Code — как у Claude Code: ошибки команд.
 pub const KIMI_POST_TOOL_FAILURE: &str = "^Bash$";
 
-/// Срок хука запроса `UserPromptSubmit` у агента, с (M8.4 §3): хук с локальным препроцессингом
-/// ждёт справку `budget_ms + 1500` мс (`budget_ms` — до 120 с), агент — не дольше, чем хук сам
-/// себя ограничивает; без препроцессинга хук укладывается в прежние 250 мс, и агент ждёт
-/// столько, сколько хук работает. До M8.4 — 2 с: такой срок хук находит в файле агента и
-/// препроцессинг не запрашивает (`zam-cli`, `hook::agent_timeout`).
-pub const PROMPT_HOOK_TIMEOUT_S: u32 = 130;
+/// Matcher `PostToolUseFailure` Claude Code: ошибки команд.
+pub const CLAUDE_POST_TOOL_FAILURE: &str = "Bash";
 
-/// Сроки хуков у агента, с (M8.7 §2.1; одинаковы для Claude Code, Codex и Kimi Code): хук сам
-/// ограничивает свой бюджет сроком агента минус 300 мс (§2.2), поэтому срок у агента — запас, а
-/// не ожидание. `session-start` — 15 (бюджет до 3 с, после `compact`/`resume` — до 8 с),
-/// `subagent-start` — 10 (3 с), ошибка `post-tool` — 5 (2 с), `checkpoint` — 10 (2–3 с); до M8.7 —
-/// по 2 с, и хуки с сервером в LAN теряли подсказки по сроку.
-pub const SESSION_START_HOOK_TIMEOUT_S: u32 = 15;
-pub const SUBAGENT_START_HOOK_TIMEOUT_S: u32 = 10;
-pub const POST_TOOL_FAILURE_HOOK_TIMEOUT_S: u32 = 5;
-pub const CHECKPOINT_HOOK_TIMEOUT_S: u32 = 10;
-/// `pre-tool` и `post-tool` успеха — локально, без сети (бюджет 50 мс), как было.
-pub const LOCAL_HOOK_TIMEOUT_S: u32 = 1;
-
-/// Фрагмент `.claude/settings.json` (§15.5, M4.5 §11): exec form, `timeout` в секундах — по
-/// таблице M8.7 §2.1: [`LOCAL_HOOK_TIMEOUT_S`] у `pre-tool` и `post-tool` успеха (бюджет 50 мс,
-/// без сети), [`PROMPT_HOOK_TIMEOUT_S`] у `prompt` (M8.4 §3), [`SESSION_START_HOOK_TIMEOUT_S`],
-/// [`SUBAGENT_START_HOOK_TIMEOUT_S`], [`POST_TOOL_FAILURE_HOOK_TIMEOUT_S`] у ошибки `post-tool`,
-/// [`CHECKPOINT_HOOK_TIMEOUT_S`] у `checkpoint`. Ошибка инструмента — `PostToolUseFailure`,
-/// успех — `PostToolUse`; обе — одна команда `post-tool`. Снимок сессии (M6 §8а): `PostCompact`
-/// (конспект сжатия) и `SessionEnd` (снимок и `ended_at`) — тоже `checkpoint`, без вывода.
-pub fn claude_settings() -> Value {
-    let h = claude_hook;
-    json!({"hooks": {
-        "SessionStart": group(None, h("session-start", SESSION_START_HOOK_TIMEOUT_S)),
-        "UserPromptSubmit": group(None, h("prompt", PROMPT_HOOK_TIMEOUT_S)),
-        "PreToolUse": group(Some(CLAUDE_PRE_TOOL), h("pre-tool", LOCAL_HOOK_TIMEOUT_S)),
-        "PostToolUse": group(Some(CLAUDE_POST_TOOL), h("post-tool", LOCAL_HOOK_TIMEOUT_S)),
-        "PostToolUseFailure": group(
-            Some("Bash"),
-            h("post-tool", POST_TOOL_FAILURE_HOOK_TIMEOUT_S)
-        ),
-        "SubagentStart": group(None, h("subagent-start", SUBAGENT_START_HOOK_TIMEOUT_S)),
-        "Stop": group(None, h("checkpoint", CHECKPOINT_HOOK_TIMEOUT_S)),
-        "PreCompact": group(None, h("checkpoint", CHECKPOINT_HOOK_TIMEOUT_S)),
-        "PostCompact": group(None, h("checkpoint", CHECKPOINT_HOOK_TIMEOUT_S)),
-        "SessionEnd": group(None, h("checkpoint", CHECKPOINT_HOOK_TIMEOUT_S)),
-    }})
+/// Matcher события агента: у событий инструментов — свой, у прочих — нет.
+fn claude_matcher(event: &str) -> Option<&'static str> {
+    match event {
+        "PreToolUse" => Some(CLAUDE_PRE_TOOL),
+        "PostToolUse" => Some(CLAUDE_POST_TOOL),
+        "PostToolUseFailure" => Some(CLAUDE_POST_TOOL_FAILURE),
+        _ => None,
+    }
 }
 
-/// Фрагмент `.codex/hooks.json`: тот же состав и сроки с `--agent codex`; `post-tool` — на
-/// `PostToolUse` (у Codex нет `PostToolUseFailure`: ошибка и успех различаются по
-/// `tool_response`), правки файлов Codex — инструмент `apply_patch` (matcher — regex)
-/// **[решение контроллера T11-b]**; `SubagentStart` — пакет под задачу (M4.5 §9.4); `SessionEnd`
-/// — снимок сессии и `ended_at` (M6 §8а; `PostCompact` у Codex конспекта не несёт). Срок
-/// `PostToolUse` — как у ошибки, [`POST_TOOL_FAILURE_HOOK_TIMEOUT_S`]: тот же обработчик
-/// принимает и ошибку (сетевой вызов) **[решение исполнителя M8.7]**.
+fn codex_matcher(event: &str) -> Option<&'static str> {
+    matches!(event, "PreToolUse" | "PostToolUse").then_some(CODEX_TOOLS)
+}
+
+fn kimi_matcher(event: &str) -> Option<&'static str> {
+    match event {
+        "PreToolUse" => Some(KIMI_PRE_TOOL),
+        "PostToolUse" => Some(KIMI_POST_TOOL),
+        "PostToolUseFailure" => Some(KIMI_POST_TOOL_FAILURE),
+        _ => None,
+    }
+}
+
+/// Фрагмент хуков JSON (`{"hooks": {событие: [группа]}}`) по таблице агента `agent`: на событие —
+/// одна группа с matcher `matcher(событие)` и обработчиком `handler(команда, срок)`.
+fn json_hooks(
+    agent: HookAgent,
+    matcher: fn(&str) -> Option<&'static str>,
+    handler: fn(&str, u32) -> Value,
+) -> Value {
+    let events: serde_json::Map<String, Value> = agent
+        .hooks()
+        .iter()
+        .map(|h| {
+            (
+                h.event.to_string(),
+                group(matcher(h.event), handler(h.kind, h.timeout_s)),
+            )
+        })
+        .collect();
+    json!({ "hooks": events })
+}
+
+/// Фрагмент `.claude/settings.json` (§15.5, M4.5 §11): exec form, состав и `timeout` в секундах —
+/// по таблице [`zam_core::agent_hooks::CLAUDE_HOOKS`] (M8.7 §2.1; ей же `zam init` поднимает
+/// сроки из ответа старого сервера). Ошибка инструмента — `PostToolUseFailure`, успех —
+/// `PostToolUse`; обе — одна команда `post-tool`. Снимок сессии (M6 §8а): `PostCompact`
+/// (конспект сжатия) и `SessionEnd` (снимок и `ended_at`) — тоже `checkpoint`, без вывода.
+pub fn claude_settings() -> Value {
+    json_hooks(HookAgent::Claude, claude_matcher, claude_hook)
+}
+
+/// Фрагмент `.codex/hooks.json` по таблице [`zam_core::agent_hooks::CODEX_HOOKS`]: команды с
+/// `--agent codex`; `post-tool` — на `PostToolUse` (у Codex нет `PostToolUseFailure`: ошибка и
+/// успех различаются по `tool_response`; срок — как у ошибки), правки файлов Codex — инструмент
+/// `apply_patch` (matcher — regex) **[решение контроллера T11-b]**; `SubagentStart` — пакет под
+/// задачу (M4.5 §9.4); `SessionEnd` — снимок сессии и `ended_at` (M6 §8а; `PostCompact` у Codex
+/// конспекта не несёт).
 pub fn codex_hooks() -> Value {
-    let h = codex_hook;
-    json!({"hooks": {
-        "SessionStart": group(None, h("session-start", SESSION_START_HOOK_TIMEOUT_S)),
-        "UserPromptSubmit": group(None, h("prompt", PROMPT_HOOK_TIMEOUT_S)),
-        "PreToolUse": group(Some(CODEX_TOOLS), h("pre-tool", LOCAL_HOOK_TIMEOUT_S)),
-        "PostToolUse": group(
-            Some(CODEX_TOOLS),
-            h("post-tool", POST_TOOL_FAILURE_HOOK_TIMEOUT_S)
-        ),
-        "SubagentStart": group(None, h("subagent-start", SUBAGENT_START_HOOK_TIMEOUT_S)),
-        "Stop": group(None, h("checkpoint", CHECKPOINT_HOOK_TIMEOUT_S)),
-        "PreCompact": group(None, h("checkpoint", CHECKPOINT_HOOK_TIMEOUT_S)),
-        "SessionEnd": group(None, h("checkpoint", CHECKPOINT_HOOK_TIMEOUT_S)),
-    }})
+    json_hooks(HookAgent::Codex, codex_matcher, codex_hook)
 }
 
 /// Записи `[[hooks]]` Kimi Code (M8): событие, matcher, команда `zam hook <kind> --agent kimi` и
-/// тайм-аут, с — как у Claude Code (M8.7 §2.1: [`LOCAL_HOOK_TIMEOUT_S`] у `pre-tool` и
-/// `post-tool` успеха, [`PROMPT_HOOK_TIMEOUT_S`] у `prompt`, прочие — константы сроков выше).
+/// тайм-аут, с — по таблице [`zam_core::agent_hooks::KIMI_HOOKS`] (как у Claude Code).
 pub fn kimi_hooks() -> Vec<(&'static str, Option<&'static str>, &'static str, u32)> {
-    vec![
-        (
-            "SessionStart",
-            None,
-            "session-start",
-            SESSION_START_HOOK_TIMEOUT_S,
-        ),
-        ("UserPromptSubmit", None, "prompt", PROMPT_HOOK_TIMEOUT_S),
-        (
-            "PreToolUse",
-            Some(KIMI_PRE_TOOL),
-            "pre-tool",
-            LOCAL_HOOK_TIMEOUT_S,
-        ),
-        (
-            "PostToolUse",
-            Some(KIMI_POST_TOOL),
-            "post-tool",
-            LOCAL_HOOK_TIMEOUT_S,
-        ),
-        (
-            "PostToolUseFailure",
-            Some(KIMI_POST_TOOL_FAILURE),
-            "post-tool",
-            POST_TOOL_FAILURE_HOOK_TIMEOUT_S,
-        ),
-        (
-            "SubagentStart",
-            None,
-            "subagent-start",
-            SUBAGENT_START_HOOK_TIMEOUT_S,
-        ),
-        ("Stop", None, "checkpoint", CHECKPOINT_HOOK_TIMEOUT_S),
-        ("PreCompact", None, "checkpoint", CHECKPOINT_HOOK_TIMEOUT_S),
-        ("PostCompact", None, "checkpoint", CHECKPOINT_HOOK_TIMEOUT_S),
-        ("SessionEnd", None, "checkpoint", CHECKPOINT_HOOK_TIMEOUT_S),
-    ]
+    HookAgent::Kimi
+        .hooks()
+        .iter()
+        .map(|h| (h.event, kimi_matcher(h.event), h.kind, h.timeout_s))
+        .collect()
 }
 
 /// Фрагмент пользовательского `~/.kimi-code/config.toml` (M8): `[[hooks]]` только с полями,
