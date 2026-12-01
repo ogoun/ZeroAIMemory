@@ -35,7 +35,7 @@
 //! **Закрепление на сессию.** Агент читает хуки при запуске сессии (Claude Code держит снимок
 //! хуков с запуска; правка файла действует после проверки в `/hooks` или с новой сессией),
 //! поэтому `session-start` закрепляет сроки **всех** хуков `zam` за сессией —
-//! `cache/hookto-<сессия>.json` ([`start`]), а прочие хуки берут свой срок оттуда ([`for_hook`]):
+//! `cache/hookto-<сессия>.json` ([`pin_start`]), а прочие хуки берут свой срок оттуда ([`for_hook`]):
 //! `zam init` посреди сессии не заставит хук ждать дольше, чем ждёт агент этой сессии. Повторный
 //! старт той же сессии в том же процессе агента (`compact`, `clear`) закрепление не меняет, новый
 //! процесс (`startup`, `resume`) — читает файлы заново. Закрепления нет (сессия началась до
@@ -129,9 +129,9 @@ pub fn networked(env: &Env, inp: &Input) -> bool {
     }
 }
 
-/// Действующий бюджет хука `env.kind` на входе `inp` (см. модуль); у `session-start` — ещё и
-/// закрепление сроков хуков за сессией ([`start`]). Хук без сети ([`networked`]) и `late` файлов
-/// агента не читают.
+/// Действующий бюджет хука `env.kind` на входе `inp` (см. модуль); у `session-start` — сроки
+/// его старта ([`start`]; закрепляет их за сессией сам `session-start`, [`pin_start`]). Хук без
+/// сети ([`networked`]) и `late` файлов агента не читают.
 pub fn resolve(env: &Env, inp: &Input) -> HookTime {
     let case = env.kind.case_of(inp);
     let table = env.kind.budget_ms(case.as_deref());
@@ -216,9 +216,9 @@ pub fn for_session(env: &Env, session: Option<&str>) -> Option<u64> {
     for_hook(env, session, PROMPT_EVENT, Kind::Prompt)
 }
 
-/// Сроки хуков на старте сессии `session-start` (`source` из его входа) и их закрепление за
-/// сессией: новый процесс агента (`startup`, `resume`, иное) — сроки из файлов сейчас; `compact`
-/// и `clear` — тот же процесс с прежним снимком хуков: закреплённые, если они есть.
+/// Сроки хуков на старте сессии `session-start` (`source` из его входа), без записи: новый
+/// процесс агента (`startup`, `resume`, иное) — сроки из файлов сейчас; `compact` и `clear` — тот
+/// же процесс с прежним снимком хуков: закреплённые, если они есть.
 pub fn start(
     env: &Env,
     session: Option<&str>,
@@ -228,11 +228,24 @@ pub fn start(
         .filter(|_| matches!(source, Some("compact" | "clear")))
         .and_then(|id| pinned(env, id))
         .and_then(|p| p.hooks);
-    let hooks = kept.unwrap_or_else(|| scan(env));
-    if let Some(id) = session {
-        pin(env, id, &hooks);
-    }
-    hooks
+    kept.unwrap_or_else(|| scan(env))
+}
+
+/// Срок хука запроса на старте сессии ([`start`]): до закрепления — тот же, что закрепится.
+pub fn start_prompt(env: &Env, session: Option<&str>, source: Option<&str>) -> Option<u64> {
+    start(env, session, source)
+        .get(&key(PROMPT_EVENT, Kind::Prompt.as_str()))
+        .copied()
+        .flatten()
+}
+
+/// Закрепление сроков [`start`] за сессией (`hookto-<сессия>.json`). Пишет `session-start` в
+/// своём потоке обязательной записи — параллельно запросам, а не на их пути **[решение
+/// исполнителя M8.7]**: создание файла на занятом диске (антивирус, HDD) бывало дольше бюджета
+/// до первого запроса; хук ждёт этот поток перед выходом, как привязку `zam mcp`.
+pub fn pin_start(env: &Env, session: &str, source: Option<&str>) {
+    let hooks = start(env, Some(session), source);
+    pin(env, session, &hooks);
 }
 
 /// Закрепление сессии этого агента; нет — `None`.
@@ -582,6 +595,8 @@ mod tests {
         settings(2, 2);
         let m = start(&env, Some("s1"), Some("startup"));
         assert_eq!(m.get("SessionStart:session-start"), Some(&Some(2_000)));
+        assert!(!pin_path(&env, "s1").exists(), "start — без записи");
+        pin_start(&env, "s1", Some("startup"));
         let raw: Value =
             serde_json::from_str(&std::fs::read_to_string(pin_path(&env, "s1")).unwrap()).unwrap();
         assert_eq!(raw["timeout_ms"], 2000);
@@ -600,6 +615,11 @@ mod tests {
         // новый процесс агента — заново
         let m = start(&env, Some("s1"), Some("resume"));
         assert_eq!(m.get("SessionStart:session-start"), Some(&Some(15_000)));
+        pin_start(&env, "s1", Some("resume"));
+        assert_eq!(
+            for_hook(&env, Some("s1"), "SessionStart", Kind::SessionStart),
+            Some(15_000)
+        );
         // закрепление прежнего клиента: хук запроса — его срок, прочие — файлы сейчас
         std::fs::write(
             pin_path(&env, "s2"),

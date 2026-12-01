@@ -832,11 +832,13 @@ fn crlf_scenario() {
     // сеть пропала: сервер остановлен после sync
     srv.stop();
     // время — внутри процесса, лучший из повторов (вывод — первого вызова: подсказка — раз за
-    // сессию)
+    // сессию). Сессия — новая: сроки хуков закрепляются за сессией на её старте (M8.7 §2.2), а
+    // `crlf-b-1` начата щедрым бюджетом без сроков агента — у неё бюджет 1700 мс, и отказ
+    // соединения с остановленным сервером (на Windows — около 2 с) вышел бы за предел замера
     let (o, d) = b.hook_best(
         &b.url,
         "pre-tool",
-        &b.write_ev("crlf-b-1", "deploy.sh"),
+        &b.write_ev("crlf-b-2", "deploy.sh"),
         fail_open_max("pre-tool"),
     );
     let c = context(&o, "PreToolUse");
@@ -850,7 +852,7 @@ fn crlf_scenario() {
         &b.url,
         "post-tool",
         &b.fail_ev(
-            "crlf-b-1",
+            "crlf-b-2",
             "Exit code 126\n/bin/bash^M: bad interpreter: No such file or directory",
         ),
         fail_open_max("post-tool"),

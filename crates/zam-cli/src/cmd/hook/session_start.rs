@@ -61,9 +61,10 @@
 //! включённом препроцессинге (и подсказках запроса) хук сверяет срок своего `UserPromptSubmit`
 //! у агента, закреплённый за сессией, и, если срок не вмещает ожидание справки, ставит первой
 //! строкой дайджеста [`agent_timeout::STALE_LINE`] («обновите хуки»).
-//! M8.7 §2.2: сроки всех хуков `zam` у агента закрепляются за сессией до запросов
-//! ([`agent_timeout::resolve`]); известный срок самого `session-start` меньше 10 с — первой строкой
-//! дайджеста [`agent_timeout::hooks_stale_line`].
+//! M8.7 §2.2: сроки всех хуков `zam` у агента читаются до запросов ([`agent_timeout::resolve`]:
+//! бюджет старта) и закрепляются за сессией в потоке обязательной записи ([`critical`]);
+//! известный срок самого `session-start` меньше 10 с — первой строкой дайджеста
+//! [`agent_timeout::hooks_stale_line`].
 //! M8.7 §2.3–§2.4: `/recall` несёт `timeout_ms` по остатку срока ([`super::post_recall`]); не
 //! уложился в срок или сервер недоступен — отсоединённый процесс `zam hook late` повторит запрос
 //! ([`late`]), а строка агенту говорит, что дайджест придёт с опозданием. Новый старт убирает
@@ -107,7 +108,8 @@ pub fn run(env: &Env, inp: &Input, s: &Settings) -> Output {
 pub const CRITICAL_WAIT_MAX: Duration = Duration::from_millis(1500);
 
 /// Обязательная запись старта (без сети): текущая сессия (`session.json`), привязка `zam mcp`
-/// (§7.1) и сброс показанного после `compact`/`clear`. Хук ждёт её до [`CRITICAL_WAIT_MAX`].
+/// (§7.1), сроки хуков агента за сессией (M8.7 §2.2, [`agent_timeout::pin_start`]) и сброс
+/// показанного после `compact`/`clear`. Хук ждёт её до [`CRITICAL_WAIT_MAX`].
 fn critical(env: &Env, session: Option<&str>, source: Option<&str>) {
     let Some(id) = session else {
         return;
@@ -117,6 +119,8 @@ fn critical(env: &Env, session: Option<&str>, source: Option<&str>) {
     if let Err(e) = binding::write_binding(&env.root, id) {
         env.log(&format!("привязка MCP к сессии: {e}"));
     }
+    // сроки хуков у агента — за сессией (M8.7 §2.2): прочие хуки сессии берут их отсюда
+    agent_timeout::pin_start(env, id, source);
     if matches!(source, Some("compact" | "clear")) {
         let mut sh = cache::read_shown(env, id);
         if !sh.shown.is_empty() || !sh.pre_at.is_empty() {
@@ -264,7 +268,7 @@ fn digest_net(
         && s.preprocess.is_some_and(|p| {
             p.on && s.on(Kind::Prompt)
                 && agent_timeout::fits(
-                    agent_timeout::for_session(env, session),
+                    agent_timeout::start_prompt(env, session, source),
                     agent_timeout::deep_wait_ms(p.budget_ms),
                 )
         });
@@ -465,7 +469,7 @@ fn digest_net(
         preprocess,
     };
     // срок хука запроса у агента (закреплён за сессией до запросов, M8.4 §3, M8.7 §2.2)
-    let stale = stale_prompt_hook(env, session, &now);
+    let stale = stale_prompt_hook(env, session, source, &now);
     // контрольная группа A/B (M6 §12): ни дайджеста, ни сводки журнала
     if !now.on(Kind::SessionStart) || v["holdout"].as_bool() == Some(true) {
         return Output::Empty;
@@ -567,12 +571,18 @@ fn with_note(agent: Agent, event: &str, text: String, note: Option<String>) -> O
     }
 }
 
-/// Препроцессинг запроса включён (M8.4 §3) и подсказки запроса тоже: срок хука запроса у агента,
-/// закреплённый за сессией на этом старте ([`agent_timeout::for_session`]), не вмещает ожидание
-/// справки (старый — 2 с — или неизвестен) — строка дайджеста [`agent_timeout::STALE_LINE`].
-fn stale_prompt_hook(env: &Env, session: Option<&str>, st: &Settings) -> Option<&'static str> {
+/// Препроцессинг запроса включён (M8.4 §3) и подсказки запроса тоже: срок хука запроса у агента
+/// на этом старте сессии (тот, что закрепляется за ней, [`agent_timeout::start_prompt`]) не
+/// вмещает ожидание справки (старый — 2 с — или неизвестен) — строка дайджеста
+/// [`agent_timeout::STALE_LINE`].
+fn stale_prompt_hook(
+    env: &Env,
+    session: Option<&str>,
+    source: Option<&str>,
+    st: &Settings,
+) -> Option<&'static str> {
     let p = st.preprocess.filter(|p| p.on && st.on(Kind::Prompt))?;
-    let ms = agent_timeout::for_session(env, session);
+    let ms = agent_timeout::start_prompt(env, session, source);
     if agent_timeout::fits(ms, agent_timeout::deep_wait_ms(p.budget_ms)) {
         return None;
     }

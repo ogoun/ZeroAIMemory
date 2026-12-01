@@ -15,7 +15,7 @@
 //!   [`super::late`]); выводится один раз ближайшим хуком сессии, старше 2 ч — не выводится;
 //! - `sessinfo-<сессия>.json` — задачи сессии из последнего `GET /sessions/{id}` (M8.7 §4.4,
 //!   [`super::tasks`]);
-//! - `hookstat-<YYYYMMDD>.json` — суточный счётчик сетевых вызовов хуков и срывов по сроку
+//! - `hookstat-<YYYYMMDD>.jsonl` — суточный счётчик сетевых вызовов хуков и срывов по сроку
 //!   (M8.7 §2.6, [`super::stat`]);
 //! - `edits-<сессия>` — маркер правок Write/Edit/`apply_patch` (для `checkpoint`, R1): файл есть —
 //!   правки были; создаётся без чтения и перезаписи (fix round 1, m-2);
@@ -1505,7 +1505,7 @@ fn gc_ttl(n: &str) -> Option<Duration> {
         // M8.7: доставка с опозданием (выводится не старше 2 ч), задачи сессии, счётчик хуков
         || (n.starts_with(super::late::PREFIX) && n.ends_with(".json"))
         || (n.starts_with(super::tasks::PREFIX) && n.ends_with(".json"))
-        || (n.starts_with(super::stat::PREFIX) && n.ends_with(".json"));
+        || (n.starts_with(super::stat::PREFIX) && n.ends_with(super::stat::EXT));
     if session_file {
         Some(SHOWN_TTL)
     } else if n.starts_with(super::deferred::PREFIX) && n.ends_with(".json") {
@@ -1526,7 +1526,7 @@ fn gc_ttl(n: &str) -> Option<Duration> {
 /// `tokens-*.jsonl`, снимок сессии `snapst-*.json` и `snapq-*.json`, метки отложенного конца
 /// `endq-*.json`, срок хука запроса `hookto-*.json`, счётчик подсказки о контексте
 /// `ctxhint-*.json`, метка сжатия Kimi `kcompact-*.json`, доставка с опозданием `late-*.json`,
-/// задачи сессии `sessinfo-*.json`, счётчик хуков `hookstat-*.json` — M8.7) и привязки
+/// задачи сессии `sessinfo-*.json`, счётчик хуков `hookstat-*.jsonl` — M8.7) и привязки
 /// `agent-*.json` (M6 §7.1) старше [`SHOWN_TTL`], очереди `spawn-*.json`
 /// старше [`SPAWN_FILE_TTL`] и временные `.*.tmp` и замки старше [`TMP_TTL`].
 ///

@@ -422,8 +422,8 @@ fn prompt_recall_before_files_changed() {
     );
 }
 
-/// §2.6: сетевой вызов хука и срыв по сроку — в `hookstat-<YYYYMMDD>.json`; `zam status` — строка
-/// «Хуки за 24 ч: вызовов N, срывов по сроку M (x %)» и самые частые виды срывов.
+/// §2.6: сетевой вызов хука и срыв по сроку — строкой в `hookstat-<YYYYMMDD>.jsonl`; `zam status`
+/// — строка «Хуки за 24 ч: вызовов N, срывов по сроку M (x %)» и самые частые виды срывов.
 #[test]
 fn hookstat_and_status_line() {
     let _g = serial();
@@ -446,27 +446,43 @@ fn hookstat_and_status_line() {
     let file = std::fs::read_dir(p.cache())
         .unwrap()
         .flatten()
-        .find(|e| e.file_name().to_string_lossy().starts_with("hookstat-"))
+        .find(|e| {
+            let n = e.file_name().to_string_lossy().into_owned();
+            n.starts_with("hookstat-") && n.ends_with(".jsonl")
+        })
         .unwrap()
         .path();
-    let day: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
-    assert_eq!(day["session-start"]["calls"], 1, "{day}");
-    assert_eq!(day["session-start"]["timeouts"], 1, "{day}");
-    assert!(day.get("pre-tool").is_none(), "{day}");
+    let lines = || -> Vec<Value> {
+        std::fs::read_to_string(&file)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    };
+    let day = lines();
+    assert_eq!(day.len(), 1, "pre-tool без сети не считается: {day:?}");
+    assert_eq!(day[0]["h"], "session-start");
+    assert_eq!(day[0]["to"], 1);
+    assert!(
+        day[0]["by"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("recall(session_start)")),
+        "{day:?}"
+    );
+    assert!(day[0]["t"].as_u64().unwrap() > 1_700_000_000);
     // ответ без срыва — вызов без срыва
     reset_counts();
     let (fast, _seen) = stub(|_, _, _| (200, json!({"text": "Дайджест."}), Duration::ZERO));
     let ev = p.ev("SessionStart", "hs-2", json!({"source": "startup"}));
     p.hook(&fast, "session-start", "claude", &ev, &[]);
-    let day: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    let day = lines();
+    assert_eq!(day.len(), 2, "{day:?}");
     assert_eq!(
-        (
-            &day["session-start"]["calls"],
-            &day["session-start"]["timeouts"]
-        ),
-        (&json!(2), &json!(1)),
-        "{day}"
+        (&day[1]["h"], &day[1]["to"]),
+        (&json!("session-start"), &json!(0))
     );
+    assert!(day[1].get("by").is_none(), "{day:?}");
     // `zam status` (заглушка отвечает и `/health`, и `/spaces`)
     let (st, _) = common::stub_body(Arc::new(|_: &str, _: &str, _: usize, _: &Value| {
         (

@@ -26,7 +26,7 @@
 //!   успевшие к сроку, повторяет отсоединённый процесс `zam hook late`; ближайший хук сессии
 //!   (`pre-tool`, `post-tool`, `prompt`, `Stop`) выводит их один раз перед своим текстом.
 //! - **Счётчик срывов** (M8.7 §2.6, [`stat`]): сетевые вызовы хуков и срывы по сроку за сутки —
-//!   `cache/hookstat-<YYYYMMDD>.json`, строка в `zam status`.
+//!   `cache/hookstat-<YYYYMMDD>.jsonl` (строка на вызов), строка в `zam status`.
 //! - **Переключатели** (решение контроллера R5, [`Settings`]): `[hooks]` в
 //!   `~/.zeroaimemory/config.toml` и `<корень>/.zeroaimemory/config.toml` (проект сильнее
 //!   домашнего), затем настройка сервера из ответа `/recall(session_start)` (кэш
