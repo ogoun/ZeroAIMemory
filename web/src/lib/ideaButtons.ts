@@ -22,11 +22,12 @@ export interface IdeaButton {
   cls: '' | 'primary' | 'danger';
 }
 
-/** «Активные» идеи — фильтр журнала по умолчанию (§10; M6.5 §4 — и «На доработку»); им же
- * доступны «начать», «отложить» и «отказаться». */
+/** «Активные» идеи (§10; M6.5 §4 — и «На доработку»): чип ленты; им же доступны «начать»,
+ * «отложить» и «отказаться». До M8.7 — фильтр по умолчанию; с M8.7 (правило счётчиков, ТЗ §15.1)
+ * лента открывается на «Все»: число журнала «Идеи» — все живые идеи. */
 export const IDEA_ACTIVE: EntryStatus[] = ['new', 'returned', 'proposed', 'deferred'];
 
-/** Чип статусов ленты (M6.5 §9): «Активные» (по умолчанию), статусы идеи по порядку, «Все». */
+/** Чип статусов ленты (M6.5 §9): «Активные», статусы идеи по порядку, «Все» (по умолчанию, M8.7). */
 export type IdeaChip = 'active' | IdeaStatus | 'all';
 export const IDEA_CHIPS: { id: IdeaChip; statuses: EntryStatus[] }[] = [
   { id: 'active', statuses: IDEA_ACTIVE },
@@ -62,6 +63,21 @@ export const IDEA_TABS: { id: IdeaTab; title: string }[] = [
   { id: 'agent', title: 'От агента' },
   { id: 'all', title: 'Все' },
 ];
+
+/** Вкладка и чип, с которыми открывается журнал (правило счётчиков, ТЗ §15.1, M8.7): «Все» и «Все» —
+ * лента показывает все живые идеи, столько же, сколько число журнала «Идеи» в полосе и дереве. */
+export const IDEA_DEFAULT_TAB: IdeaTab = 'all';
+export const IDEA_DEFAULT_CHIP: IdeaChip = 'all';
+
+/** Число идей по статусам (`entries/counts?kind=idea`) для каждой вкладки происхождения: `all` —
+ * без `origin`, `human` и `agent` — с ним; прочие фильтры ленты (приоритет, тег) — те же. */
+export type OriginCounts = Record<IdeaTab, Partial<Record<EntryStatus, number>>>;
+
+/** Число вкладки происхождения `tab` при выбранном чипе `chip`: сколько идей покажет лента, если
+ * открыть эту вкладку (правило счётчиков: число переключателя — его лента при прочих фильтрах).
+ * Нет чисел — `undefined`. */
+export const tabCount = (tab: IdeaTab, chip: IdeaChip, c: OriginCounts | null): number | undefined =>
+  c ? chipCount(chip, c[tab]) : undefined;
 
 const str = (d: Record<string, unknown>, k: string): string => (typeof d[k] === 'string' ? (d[k] as string) : '');
 

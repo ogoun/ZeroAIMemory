@@ -18,21 +18,31 @@
   // предложения — окно с датой, «начать» в общем решении — окно-подтверждение с предупреждением
   // (правило Б); вариант без полей — сразу (Д); ответ текстом — поле на виду (А), набранное — в
   // стеке проверок ухода (п. 4). Вопрос из адреса — на виду и в фокусе его заголовка (п. 2).
+  //
+  // Чипы статусов (M8.7, задача владельца «нужно добавить фильтр для тех вопросов, у которых нет
+  // ответа»; правило счётчиков, ТЗ §15.1): «Без ответа · Отвеченные · Неактуальные · Все» с числами
+  // `GET …/entries/counts?kind=question` (`StatusChips`, наборы — `statusChips.ts`); фильтр — на
+  // сервере (`status=`); по умолчанию «Все» — лента равна числу журнала «Вопросы», число «Без
+  // ответа» — метке «без ответа N» журнала в полосе и дереве. Переход к вопросу, которого нет в
+  // ленте выбранного чипа, возвращает «Все».
   import { onMount, tick, untrack } from 'svelte';
   import EditPanel from './EditPanel.svelte';
   import FormDialog from './FormDialog.svelte';
   import Notice from './Notice.svelte';
   import Prompt, { type Ask } from './Prompt.svelte';
+  import StatusChips from './StatusChips.svelte';
   import TrashPanel from './TrashPanel.svelte';
   import {
     ApiError,
     answerQuestion,
     answeredDecision,
+    entryCounts,
     errorText,
     isStaleEntry,
     listEntries,
     patchEntry,
     type Entry,
+    type EntryStatus,
     type Space,
   } from '../lib/api';
   import { trashAsk } from '../lib/entryTrash';
@@ -42,6 +52,7 @@
   import { guardLeave } from '../lib/leaveEdit';
   import { href } from '../lib/router';
   import { canWrite } from '../lib/spaceAccess.svelte';
+  import { ALL_CHIP, QUESTION_CHIPS, chipEmpty, chipHas, chipStatuses, chipsOf } from '../lib/statusChips';
 
   interface Props {
     user: string;
@@ -91,6 +102,11 @@
   let ask = $state<Ask | null>(null);
   /** Вопрос из адреса, заголовок которого получит фокус после загрузки ленты (п. 2). */
   let revealFor = '';
+  /** Чип статуса ленты (по умолчанию «Все»). */
+  let chip = $state(ALL_CHIP);
+  /** Число вопросов по статусам (`entries/counts`); `null` — ещё не пришло или не удалось. */
+  let counts = $state<Partial<Record<EntryStatus, number>> | null>(null);
+  let cseq = 0;
 
   function fail(e: unknown, set: (m: string) => void) {
     if (e instanceof ApiError && e.status === 401) return onexpired();
@@ -123,6 +139,8 @@
         scopeOf = `${u}|${s}`;
         trash = false;
         notice = '';
+        chip = ALL_CHIP;
+        counts = null;
         reload = true;
       }
       // переход: окна закрываются (уход с несохранённым спросил окно и стек проверок ухода), к
@@ -135,7 +153,11 @@
         notice = '';
       }
       revealFor = id ?? '';
-      if (!reload && id && !loading && !items.some((q) => q.id === id)) reload = true;
+      if (!reload && id && !loading && !items.some((q) => q.id === id)) {
+        // вопроса нет в ленте выбранного чипа — к «Все»: в ней он есть
+        chip = ALL_CHIP;
+        reload = true;
+      }
       if (reload) load(u, s, true);
       // вопрос из загруженной ленты — на виду и в фокусе после перерисовки (корзина могла быть
       // открыта); идущая загрузка покажет его сама
@@ -143,12 +165,29 @@
     });
   });
 
-  async function load(u: string, s: string, reset: boolean) {
+  /** Числа чипов: вопросы по статусам (`entries/counts?kind=question`). */
+  async function loadCounts(u: string, s: string) {
+    const my = ++cseq;
+    try {
+      const c = await entryCounts(u, s, { kind: 'question' });
+      if (my === cseq) counts = c;
+    } catch (e) {
+      // без чисел чипы работают; 401 — сессия кончилась
+      if (my === cseq) counts = null;
+      if (e instanceof ApiError && e.status === 401) onexpired();
+    }
+  }
+
+  /** Лента выбранного чипа (`reset` — с первой страницы и с числами чипов; `withCounts: false` —
+   * числа не перечитываются, если они уже есть: смена чипа их не меняет). */
+  async function load(u: string, s: string, reset: boolean, withCounts = true) {
     const my = ++seq;
     loading = true;
     error = '';
+    if (reset && (withCounts || !counts)) loadCounts(u, s);
+    const status = chipStatuses(QUESTION_CHIPS, chip);
     try {
-      const r = await listEntries(u, s, { kind: 'question', cursor: reset ? null : next, limit: PAGE });
+      const r = await listEntries(u, s, { kind: 'question', status: status.length ? status : undefined, cursor: reset ? null : next, limit: PAGE });
       if (my !== seq) return;
       items = reset ? r.items : [...items, ...r.items];
       next = r.next_cursor;
@@ -377,18 +416,25 @@
       placeholder: 'например, решили без вопроса',
       confirm: 'Неактуален',
       run: async (reason) => {
+        let fresh: Entry;
         try {
-          replace(await patchEntry(user, q.id, q.rev, { status: 'obsolete', reason }));
+          fresh = await patchEntry(user, q.id, q.rev, { status: 'obsolete', reason });
         } catch (e) {
           if (e instanceof ApiError && e.status === 401) return onexpired();
           if (isStaleEntry(e)) return stale(q.id, errorText(e));
           throw new Error(errorText(e));
         }
         if (editing === q.id) editing = '';
+        // числа чипов — заново; в ленте «Без ответа» вопрос больше не виден — лента перечитана
+        if (chipHas(QUESTION_CHIPS, chip, fresh.status)) {
+          replace(fresh);
+          loadCounts(user, space);
+        } else await load(user, space, true);
         notice = `Вопрос «${q.title}» отмечен неактуальным.`;
       },
-      // «Неактуален» ушла вместе с вариантами ответа — фокус на «Удалить» вопроса
-      refocus: () => action(q.id, 'Удалить'),
+      // «Неактуален» ушла вместе с вариантами ответа — фокус на «Удалить» вопроса; вопрос ушёл из
+      // ленты выбранного чипа («Без ответа») — на строку итога
+      refocus: () => action(q.id, 'Удалить') ?? root?.querySelector(':scope > [role="status"]'),
     };
   }
 
@@ -399,6 +445,7 @@
       deleted: (msg) => {
         if (editing === q.id) editing = '';
         items = items.filter((x) => x.id !== q.id);
+        loadCounts(user, space);
         notice = msg;
       },
       stale: (msg) => stale(q.id, msg),
@@ -410,8 +457,16 @@
   function toggleTrash() {
     trash = !trash;
     notice = '';
-    // назад к списку: восстановленные из корзины — в нём
+    // назад к списку: восстановленные из корзины — в нём (и в числах чипов)
     if (!trash) load(user, space, true);
+  }
+
+  /** Выбор чипа статуса: лента — заново, числа те же. */
+  function pickChip(id: string) {
+    if (chip === id) return;
+    chip = id;
+    notice = '';
+    load(user, space, true, false);
   }
 </script>
 
@@ -425,9 +480,10 @@
   {#if trash}
     <TrashPanel {user} {space} kind="question" {onexpired} />
   {:else}
+    <div class="chips-bar"><StatusChips label="Статус вопросов" chips={chipsOf(QUESTION_CHIPS, counts)} selected={chip} onselect={pickChip} /></div>
     {#if error}<p class="error" role="alert">{error}</p>{/if}
     {#if loading && items.length === 0}<p class="muted">Загрузка…</p>{/if}
-    {#if !loading && items.length === 0 && !error}<p class="muted">Вопросов нет.</p>{/if}
+    {#if !loading && items.length === 0 && !error}<p class="muted">{chipEmpty(QUESTION_CHIPS, chip)}</p>{/if}
 
     <div class="list" role="feed" aria-label="Вопросы">
       {#each ordered as q (q.id)}
@@ -619,5 +675,9 @@
   }
   .acts {
     margin-top: 8px;
+  }
+  /* чипы статусов — отступ до списка (как у вкладок статусов доски задач) */
+  .chips-bar {
+    margin-bottom: 10px;
   }
 </style>

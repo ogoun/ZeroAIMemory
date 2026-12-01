@@ -136,6 +136,8 @@ const feed = (page: Page) => page.getByRole('feed', { name: 'Лента идей
 const chips = (page: Page) => page.getByRole('group', { name: 'Статус идей' });
 const chip = (page: Page, title: string) => chips(page).getByRole('button', { name: new RegExp(`^${title}( \\d+)?$`) });
 const tree = (page: Page) => page.locator('nav[aria-label="Дерево заметок"]');
+/** Вкладка происхождения: имя — «<подпись>» или с числом «<подпись>, N идей» (M8.7). */
+const tab = (page: Page, title: string) => page.getByRole('tab', { name: new RegExp(`^${title}(,|$)`) });
 
 test('ideas_create_and_list', async ({ page }) => {
   const problems = watch(page);
@@ -152,10 +154,11 @@ test('ideas_create_and_list', async ({ page }) => {
   await journals.getByRole('link', { name: 'Идеи', exact: true }).click();
   await expect(page).toHaveURL(new RegExp(`/s/${IDEAS_GUID}/j/ideas$`));
 
-  // «Мои» по умолчанию: идеи человека, без идеи агента
-  await expect(page.getByRole('tab', { name: 'Мои' })).toHaveAttribute('aria-selected', 'true');
+  // «Все» и «Все» по умолчанию (правило счётчиков, M8.7): идеи человека и агента, всех статусов
+  await expect(tab(page, 'Все')).toHaveAttribute('aria-selected', 'true');
+  await expect(chip(page, 'Все')).toHaveAttribute('aria-pressed', 'true');
   await expect(feed(page)).toContainText(IDEA_HUMAN_TITLE);
-  await expect(feed(page)).not.toContainText(IDEA_AGENT_TITLE);
+  await expect(feed(page)).toContainText(IDEA_AGENT_TITLE);
   const row = feed(page).locator(`[data-idea="${env('E2E_IDEA_HUMAN')}"]`);
   await expect(row).toContainText('высокий');
   await expect(row).toContainText('Непросмотрено');
@@ -319,7 +322,9 @@ test('ideas_defer_with_date_and_decline', async ({ page }) => {
   await dec.getByLabel('Причина (необязательно)').fill('уже не нужно');
   await dec.getByRole('button', { name: 'Отказаться' }).click();
   await expect(card(page).locator('[data-status]')).toHaveText('Отклонена');
-  // «Активные» отклонённую не показывают
+  // «Все» (по умолчанию) показывает и отклонённую, «Активные» — нет
+  await expect(feed(page).locator(`[data-idea="${idea.id}"]`)).toContainText('Отклонена');
+  await chip(page, 'Активные').click();
   await expect(feed(page)).not.toContainText('Идея E2E: отложить и отказаться');
   const e = await api('GET', `entries/${idea.id}`);
   expect(e.status).toBe('declined');
@@ -630,7 +635,9 @@ test('agent_setup_ideas_toggle_persists', async ({ page }) => {
 test('ideas_tabs_keyboard', async ({ page }) => {
   const problems = watch(page);
   await openIdeas(page);
-  const tab = (name: string) => page.getByRole('tab', { name, exact: true });
+  const tab = (name: string) => page.getByRole('tab', { name: new RegExp(`^${name}(,|$)`) });
+  // по умолчанию — «Все» (M8.7)
+  await expect(tab('Все')).toHaveAttribute('aria-selected', 'true');
   await tab('Мои').focus();
   let req = page.waitForRequest((r) => r.url().includes('kind=idea') && r.url().includes('origin=agent'));
   await page.keyboard.press('ArrowRight');
@@ -728,8 +735,9 @@ test('ideas_review_chips_and_grouping', async ({ page }) => {
   const own = await returnedIdea('Идея E2E: чип «На доработку»');
   await openIdeas(page);
   const group = chips(page);
-  // чипы со счётчиками: «Активные», статусы по порядку, «Все»; числа — как у сервера (вкладка «Мои»)
-  const c = await api<Record<string, number>>('GET', `${SP}/entries/counts?kind=idea&origin=human`);
+  // чипы со счётчиками: «Активные», статусы по порядку, «Все»; числа — как у сервера (вкладка «Все»
+  // по умолчанию — без `origin`, M8.7)
+  const c = await api<Record<string, number>>('GET', `${SP}/entries/counts?kind=idea`);
   const active = c.new + c.returned + c.proposed + c.deferred;
   const all = STATUSES.reduce((n, s) => n + c[s], 0);
   await expect(group.getByRole('button')).toHaveText([
@@ -737,7 +745,7 @@ test('ideas_review_chips_and_grouping', async ({ page }) => {
     ...STATUSES.map((s, i) => `${LABELS[i]} ${c[s]}`),
     `Все ${all}`,
   ]);
-  await expect(chip(page, 'Активные')).toHaveAttribute('aria-pressed', 'true');
+  await expect(chip(page, 'Все')).toHaveAttribute('aria-pressed', 'true');
   expect(c.returned).toBeGreaterThanOrEqual(2);
 
   // щелчок по «На доработку» — на сервере: в ленте только возвращённые, сколько в чипе
@@ -1017,7 +1025,9 @@ test('ideas_retry_after_error_keeps_filters', async ({ page }) => {
   const high = await api<{ items: { id: string }[] }>('GET', `${SP}/entries?kind=idea&origin=human&priority=high&limit=50`);
   expect(high.items.length).toBeGreaterThan(0);
   await openIdeas(page);
-  await chip(page, 'Все').click();
+  // не по умолчанию — вкладка «Мои» (чип «Все» — умолчание, M8.7): переход её не сбрасывает
+  await tab(page, 'Мои').click();
+  await expect(tab(page, 'Мои')).toHaveAttribute('aria-selected', 'true');
   await expect(chip(page, 'Все')).toHaveAttribute('aria-pressed', 'true');
   let fail = true;
   await page.route(/\/entries\?.*kind=idea.*priority=high/, async (route) => {
@@ -1040,6 +1050,7 @@ test('ideas_retry_after_error_keeps_filters', async ({ page }) => {
   await expect(feed(page).locator('article.idea')).toHaveCount(high.items.length);
   await expect(page.getByLabel('Приоритет идей')).toHaveValue('high');
   await expect(chip(page, 'Все')).toHaveAttribute('aria-pressed', 'true');
+  await expect(tab(page, 'Мои')).toHaveAttribute('aria-selected', 'true');
   await expect(alert).toHaveCount(0);
   expect(problems, problems.join('\n')).toEqual([]);
 });

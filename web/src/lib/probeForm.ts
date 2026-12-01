@@ -51,3 +51,35 @@ export function reasonError(r: string): string {
   if (n > RETIRE_REASON_MAX) return `Причина — не длиннее ${RETIRE_REASON_MAX} символов (сейчас ${n}).`;
   return '';
 }
+
+/** Фильтр списка проб для `probesShown` (как `ProbeFilter` страницы: пусто — «все»). */
+export interface ProbesShownFilter {
+  kind: string;
+  status: string;
+  split: string;
+}
+
+/** Сводка активных проб (`GET /check/status` → `probes`). */
+export interface ProbesSummary {
+  active: number;
+  by_kind: Record<string, number>;
+  by_split: Record<string, number>;
+}
+
+/**
+ * Строка над списком проб (M8.7, правило счётчиков ТЗ §15.1): список — последние `page` проб по
+ * фильтру, а «Активных проб: N» — все активные; когда список короче числа — «Показаны 200 последних
+ * проб из 340 — уточните фильтры». Сколько всего по фильтру, известно из сводки для активных без
+ * фильтра, с видом или с частью; прочие сочетания — «Показаны 200 последних проб — уточните
+ * фильтры», только если страница заполнена (как до M8.7). Список полный — пусто.
+ */
+export function probesShown(shown: number, f: ProbesShownFilter, sum: ProbesSummary | null, page: number): string {
+  let total: number | null = null;
+  if (sum && f.status === 'active') {
+    if (!f.kind && !f.split) total = sum.active;
+    else if (f.kind && !f.split) total = sum.by_kind[f.kind] ?? 0;
+    else if (!f.kind && f.split) total = sum.by_split[f.split] ?? 0;
+  }
+  if (total !== null) return total > shown ? `Показаны ${shown} последних проб из ${total} — уточните фильтры.` : '';
+  return shown >= page ? `Показаны ${shown} последних проб — уточните фильтры.` : '';
+}
