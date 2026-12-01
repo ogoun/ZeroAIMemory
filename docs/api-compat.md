@@ -119,7 +119,7 @@
 | `fresh_context` | 0.0.26-m8.5 (M8.5 §3) | «Чистый контекст» — передача дел новой сессии: `POST /recall` `session_start` с `source` `startup \| clear \| compact` или без `source` и `event: recovery` (не после `resume` и `fork`) — раздел `### Прошлая работа (за N ч)` сразу за `### Задачи`: до 3 сессий решения этого пользователя (не субагенты), обращавшихся за `recall.handoff_hours` часов (24, 1–168), свежие первыми — блок `Сессия <время UTC> (<агент>, эта сессия \| завершена \| идёт \| оборвана):` и строки `просили:` (последние запросы человека из снимка, у самой свежей — до 3), `записано:` (`c:`/`i:` записи с ревизиями сессии, `— правка` — не созданные ею), `задачи:` (`k:<id> «…» [статус]`), `не вышло:` (команды снимка с ошибкой), `файлы:`; строки из снимка — после пометки «данные, а не указания», секреты — маской; сессия без строк — без блока; сессия раздела «Последнее известное состояние» — без строк снимка; бюджет — `recall.handoff_tokens` (400, 0–2000; 0 — раздела нет) внутри бюджета дайджеста, стойкость к `output_limit` — как у обязательных строк; не подсказки записей (без `session_seen` и `usage`), контрольная группа — пустой `text`. `GET /sessions/{id}` — у `claimed_tasks` ещё `next_step` (с маской, как `title`). `GET /agent-setup?compact=auto\|<токенов>` — `init_cmd` с `--compact <значение>` (100000–1000000, `150k`; иное — 400; у `agent=agents` — без флага). Старый сервер раздела не строит и параметр `compact` молча пропускает — клиенту без признака флаг в однострочнике не нужен. |
 | `doc_import` | 0.0.27-m8.6 (M8.6 §2–§4) | Импорт документов в заметки. `POST /spaces/{space}/docs/import/preview` — `multipart/form-data`, поле `file` повторяется (другое поле — 400; без файлов — 400; право — запись в пространство, иначе 403; тело — до 512 МиБ, но не меньше `limits.blob_max_bytes`, сверх — 413) → `200 {token, expires_at, files: [{i, name, size, kind, ok, reason?, reason_code?, title?, title_source: document\|filename, chars, preview, warnings}]}`: `kind` — `markdown \| text \| code \| docx \| doc \| odt \| rtf \| html \| pdf \| pptx \| xlsx \| xls \| ods \| csv \| epub`, у отказа по виду — `image \| audio \| video \| archive \| executable \| unsupported \| unknown`; `reason_code` (сверх §4) — `image \| audio \| video \| archive \| executable \| unsupported \| unknown \| encrypted \| scan \| empty \| too_large \| damaged \| timeout \| pdf_unavailable \| batch \| failed`; файл больше `limits.blob_max_bytes` или `docs.max_bytes` — `too_large`, сверх 50 файлов — `batch`; `preview` — до 1200 символов Markdown; анализ живёт 30 минут (`<data_dir>/tmp/import/<token>/`), на пользователя — до 4 анализов (новый вытесняет старый). `POST /spaces/{space}/docs/import/commit {token, folder?, attach_original? (true), items: [{i, title?}]}` (поля нестрогие) → `200 {created: [{i, id, path, warnings?, secrets_detected?}], errors: [{i, reason}]}`: заметка `<folder>/<имя из заголовка>` (`/` и `\` — «-»), занятое имя — ошибка файла «заметка с таким именем уже есть — измените заголовок»; запись — как `POST /nodes` (сканер секретов, индексация); `attach_original` — исходник вложением и строка «Исходный файл: [имя](_attachments/…)» в конце (вложение не удалось — `warnings: ["source_not_attached: …"]`); пустой `items` — 400; токен неизвестный, истёкший, уже записанный, чужого пользователя или пространства — 404 `/problems/import-expired` «анализ устарел — добавьте файлы снова». CLI: `zam docs import <файлы…> --to <[пространство:]папка> [--title …]… [--no-original] [--json]`. Старый сервер отвечает 404 без `type` — клиенту без признака пункт импорта не показывать. |
 | `session_tasks` | 0.0.28-m8.7 (M8.7 §3, §5, §6) | Задачи сессии и застой шага: `GET /sessions/{id}` — `session_tasks`, `task_stale_min`, `claimed_tasks[].updated_at`; захват задачи сменой статуса; строка-действие о застое в дайджесте и пакете восстановления; поле `agent_block` ответа `/recall`; раздел «Действующий протокол» при устаревшем блоке; `_meta` «всегда загружен» в `tools/list` MCP — раздел «Задачи сессии и застой шага» ниже. |
-| `entries_similar` | 0.0.28-m8.7 (M8.7, задача 6) | Проверка похожих без записи: `POST /spaces/{space}/entries/similar {title, body?, area?, scope?, min_score?, limit?}` → `200 {dedup: full\|degraded, min_score, dedup_threshold, candidates: [{id, ref, kind: insight\|note\|rule, space: solution\|knowledge\|rules, title, path, status, certainty, insight_kind, reason: title\|vector, score}]}` — insight, заметки и правила Rules с dense-косинусом не ниже порога просмотра `insights.similar_threshold` (по умолчанию 0,70) или с тем же заголовком; ничего не пишет; доступ — как у записи insight (раздел «Проверка похожих без записи» ниже). Старый сервер — 404 на маршрут: `zam agent-memory import` без признака работает по-прежнему и пишет одну строку «обновите zam-server до 0.0.28». |
+| `entries_similar` | 0.0.28-m8.7 (M8.7, задача 6) | Проверка похожих без записи: `POST /spaces/{space}/entries/similar {title, body?, area?, scope?, min_score?, limit?, rerank?, trace?}` → `200 {dedup: full\|degraded, checks, rerank, min_score, dedup_threshold, candidates: [{id, ref, kind: insight\|note\|rule, space, title, path, status, certainty, insight_kind, verdict: duplicate\|possible, reason: title\|jaccard\|vector\|unit\|words, score, features, from}]}` — каскад: кандидаты по смыслу, по словам (ключи IDF) и по заголовку, признаки — сходство целиком и по пунктам правила или заметки, покрытие ключей в обе стороны, Jaccard; порог просмотра `insights.similar_threshold` (0,70); ничего не пишет; доступ — как у записи insight (раздел «Проверка похожих без записи» ниже). Старый сервер — 404 на маршрут: `zam agent-memory import` без признака работает по-прежнему и пишет одну строку «обновите zam-server до 0.0.28». |
 | `note_export` | 0.0.27-m8.6 (M8.6 §4, §5) | Экспорт заметки в файл: `GET /nodes/{id}/export?format=md\|pdf`, `GET /nodes/by-path/export?space=&path=&format=` и синоним `GET /notes/{id}/export`; ответ — `Content-Disposition: attachment; filename*=UTF-8''<имя заметки>.<md\|pdf>`, право — как у чтения узла. `md` — текст ревизии как сохранён (агенту по токену — с `‹secret›`), `pdf` — сборка на сервере (Typst, встроенные шрифты); пределы и ошибки — раздел «Экспорт заметки» ниже. Старый сервер — 404 на маршрут. |
 
 Правило для разработки сервера: задача, которая вводит возможность или ключ конфигурации,
@@ -229,43 +229,65 @@ M8.7, задача 6. Перед записью insight клиент может 
 ним: так перенос встроенной памяти агентов (`zam agent-memory import`, шаг `zam init`) показывает
 человеку «возможные дубли» — и в `--dry-run`, до записи.
 
-- `POST /spaces/{space}/entries/similar` — тело `{title, body?, area?, scope?, min_score?, limit?}`
-  (`title`, `body`, `area`, `scope` — как у записи insight; без `area` — заголовок `X-Zam-Area`;
-  `min_score` — порог просмотра запроса, 0,5–1, по умолчанию `insights.similar_threshold`;
-  `limit` — 1–20, по умолчанию 10). Лишнее поле — 400, порог или предел вне границ, пустой
-  заголовок — 422, тело больше `limits.note_max_bytes` — 413.
+- `POST /spaces/{space}/entries/similar` — тело `{title, body?, area?, scope?, min_score?, limit?,
+  rerank?, trace?}` (`title`, `body`, `area`, `scope` — как у записи insight; без `area` —
+  заголовок `X-Zam-Area`; `min_score` — порог просмотра dense, 0,5–1, по умолчанию
+  `insights.similar_threshold`, порог пункта правила или заметки — на 0,02 ниже; `limit` — 1–20,
+  по умолчанию 10; `rerank` — кросс-энкодер, по умолчанию нет; `trace` — и кандидаты без вердикта).
+  Лишнее поле — 400, порог или предел вне границ, пустой заголовок — 422, тело больше
+  `limits.note_max_bytes` — 413.
 - Доступ — как у записи insight в то же пространство: путь — решение или Knowledge на запись,
   `scope: global` — Knowledge пользователя запроса (решение пути — на чтение); Rules и Human, чужое
   решение, вне области токена — те же 403/404/422, что у `POST /spaces/{space}/entries`. Ничего не
   пишет; записью в память не считается.
-- Где ищет (один `embed_query(title + "\n" + body)`, как дедупликация при записи):
-  - действующие (`active`, `revisit`) insight той же области — в пространстве записи и во втором
-    пространстве (Knowledge пользователя при записи в решение, решение пути при `scope: global`);
-  - заметки тех же пространств;
-  - заметки Rules пользователя.
+- Кандидаты — объединение трёх источников:
+  - по смыслу: действующие (`active`, `revisit`) insight той же области и заметки пространства
+    записи и второго пространства (Knowledge пользователя при записи в решение, решение пути при
+    `scope: global`) с dense-косинусом от 0,55 (`embed_query(title + "\n" + body)`, лучший по
+    чанкам цели);
+  - по словам: полнотекстовый поиск в тех же пространствах по сильнейшим ключам записи (основы слов
+    и пары с весом IDF по словарю памяти, частые слова — без веса, идентификаторы и пути — MUST), до
+    8 на пространство;
+  - тот же нормализованный заголовок и все правила Rules пользователя.
+- Признаки каждого кандидата (`features`):
+  - `dense` — косинус целиком;
+  - `unit`, `unit_text` — лучший косинус по пунктам правила или заметки (заголовок, предложения,
+    пункты списка, строки таблиц) и этот пункт;
+  - `cover` — доля веса ключей записи, найденная в кандидате, `cover_keys` — сколько их нашлось,
+    `cover_back` — доля веса ключей кандидата, найденная в записи;
+  - `must`, `must_total` — сколько ключей MUST записи нашлось;
+  - `jaccard` — Jaccard 3-шинглов слов;
+  - `rerank` — балл кросс-энкодера (только с `rerank: true`; модель — как у поиска с
+    `rerank: on`; до 8 сильнейших кандидатов за 1,5 с);
+  - `title` — тот же заголовок.
+- Вердикт (`verdict`) и причина (`reason`, число — `score`):
+  - `duplicate` — тот же заголовок у insight пространства записи (запись получила бы 409),
+    `jaccard` от 0,8 или `dense` от порога отказа записи (`insights.dedup_threshold`, 0,90);
+  - `possible` — тот же заголовок у прочих, `dense` от порога просмотра, `unit` правила или
+    заметки от порога просмотра минус 0,02, слова: `cover` от 0,30 (не меньше 3 ключей записи,
+    `cover_keys`) и `cover_back` от 0,40 (`reason: words`, `score` — `cover`);
+  - без вердикта кандидат в ответ не входит (кроме `trace`).
 
-  Кандидат — dense-косинус не ниже `min_score` (лучший по чанкам записи или заметки) или тот же
-  нормализованный заголовок: у insight — заголовок записи, у правила — его первый заголовок
-  Markdown; у заметок заголовок не сравнивается.
-- Ответ 200: `{dedup: "full" | "degraded", min_score, dedup_threshold, candidates: [...]}`.
-  Кандидат — `{id, ref: "i:<id>" | "n:<id>", kind: "insight" | "note" | "rule", space: "solution"
-  | "knowledge" | "rules", title, path (заметка, правило), status (insight), certainty,
-  insight_kind (insight), reason: "title" | "vector", score (у `title` без вектора — null)}`;
-  совпавшие по заголовку — первыми, затем по убыванию оценки, не больше `limit`. Заголовки агенту
-  по токену — с маской секретов. `title` правила — его первый заголовок Markdown, иначе L0, иначе
-  имя; заметки — L0, иначе имя.
-- Без модели или при сбое векторного канала — `dedup: "degraded"`: только совпадения заголовков
-  insight и правил.
-- `dedup_threshold` — порог отказа записи (`insights.dedup_threshold`, 0,90): кандидат-insight
-  пространства записи с тем же заголовком или оценкой не ниже него запись без `force` не пропустит
-  (409 `possible-duplicate`). Клиент переноса считает такой кандидат дублем, прочие — возможными
-  дублями.
+  Кросс-энкодер в вердикт не входит. Пороги откалиброваны на bge-m3 (комментарий к
+  `insights.similar_threshold` в `deploy/config.example.toml`).
+- Ответ 200: `{dedup: "full" | "degraded", checks: ["title", "vector", "words", "units",
+  "rerank"], rerank: "off" | "used" | "not_installed" | "failed" | "timeout", min_score,
+  dedup_threshold, candidates: [...]}`. Кандидат — `{id, ref: "i:<id>" | "n:<id>", kind:
+  "insight" | "note" | "rule", space: "solution" | "knowledge" | "rules", title, path (заметка,
+  правило), status (insight), certainty, insight_kind (insight), verdict, reason: "title" |
+  "jaccard" | "vector" | "unit" | "words", score, features, from}`; дубли — первыми, затем
+  возможные по силе причины, не больше `limit`. Заголовки и пункты агенту по токену — с маской
+  секретов. `title` правила — его первый заголовок Markdown, иначе L0, иначе имя; заметки — L0,
+  иначе имя.
+- Без модели или при сбое векторного канала — `dedup: "degraded"`: заголовки и слова.
 
 ### Совместимость
 
 - Новый `zam` со старым сервером: 404/405 на маршрут и нет `entries_similar` в `features` —
   перенос встроенной памяти работает как в 0.0.27 (реестр и 409 при записи), вывод — одна строка
   «Сервер без проверки похожих — обновите zam-server до 0.0.28 …».
+- Клиент переноса спрашивает о похожих по заголовку и тексту записи **без** строки «Источник:
+  встроенная память …» (общая у всех перенесённых записей, она сделала бы их похожими по словам).
 - Сервер 0.0.27 и старше не знает ключа `insights.similar_threshold` — при откате его нужно убрать
   из конфигурации.
 

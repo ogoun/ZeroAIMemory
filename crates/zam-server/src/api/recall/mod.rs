@@ -305,7 +305,7 @@
 //! [`knowledge_ideas_related`]: ideas::knowledge_ideas_related
 //! [`idea_light_search`]: ideas::idea_light_search
 //! [`prompt_ideas`]: ideas::prompt_ideas
-mod deep;
+pub(crate) mod deep;
 // передача дел: раздел «Прошлая работа» (M8.5 §3 п. 1)
 mod handoff;
 mod ideas;

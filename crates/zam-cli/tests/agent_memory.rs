@@ -731,7 +731,7 @@ fn import_possible_duplicates_shown_not_written() {
         "{s}"
     );
     assert!(
-        s.contains("Похожие проверены только по заголовкам: на сервере нет модели"),
+        s.contains("Похожие проверены без модели эмбеддингов — по заголовкам и словам"),
         "{s}"
     );
     assert!(!p.repo.join(".zeroaimemory/agent-memory.json").exists());

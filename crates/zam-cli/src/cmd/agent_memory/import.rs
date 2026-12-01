@@ -11,11 +11,11 @@
 //! - **Дубли в три слоя**: локальный реестр [`REGISTRY`] (хэш BLAKE3 исходного текста записи — у
 //!   файла с одной записью это весь файл — → id записи; повтор не пишет); **проверка похожих**
 //!   сервера ([`Checker`], `POST /spaces/{space}/entries/similar`, задача 6 M8.7 — и в
-//!   `--dry-run`): insight, заметки и правила Rules с dense-косинусом не ниже порога просмотра;
-//!   кандидат-insight пространства записи с тем же заголовком или оценкой не ниже порога отказа
-//!   сервера (`dedup_threshold`) — **дубль** (запись не пошла бы: 409), прочие кандидаты —
-//!   **возможный дубль**: запись не пишется и не вносится в реестр, человек видит кандидатов и
-//!   решает (`--include-similar` — писать всё равно); и 409 `/problems/possible-duplicate` при
+//!   `--dry-run`): каскад сервера (вектор целиком и по пунктам, слова, кросс-энкодер) даёт
+//!   кандидатам вердикт: `duplicate` — **дубль** (почти дословно или запись не пошла бы: 409),
+//!   ссылка кандидата — в реестр; `possible` — **возможный дубль**: запись не пишется и не
+//!   вносится в реестр, человек видит кандидатов с причиной и числом и решает
+//!   (`--include-similar` — писать всё равно); и 409 `/problems/possible-duplicate` при
 //!   записи (без `force`) — дубль со ссылкой на кандидата, хэш тоже вносится в реестр. Запрос несёт
 //!   `Idempotency-Key` от его содержимого: обрыв между записью и реестром — повтор вернёт ту же
 //!   запись (200), она считается дублем.
@@ -47,9 +47,11 @@ pub const FEATURE_SIMILAR: &str = "entries_similar";
 /// Строка итога для сервера без проверки похожих.
 pub const OLD_SERVER: &str = "Сервер без проверки похожих — обновите zam-server до 0.0.28: дубли \
      проверены только по реестру переноса и при записи.";
-/// Строка итога, когда сервер сравнивал только заголовки.
-pub const DEGRADED: &str = "Похожие проверены только по заголовкам: на сервере нет модели \
-     эмбеддингов (векторный поиск недоступен).";
+/// Строка итога, когда сервер сравнивал без модели эмбеддингов.
+pub const DEGRADED: &str = "Похожие проверены без модели эмбеддингов — по заголовкам и словам: \
+     пересказ другими словами так не найти.";
+/// Символов единицы кандидата в строке вывода — не больше.
+const UNIT_SHOWN: usize = 80;
 /// Подсказка после возможных дублей.
 pub const HINT: &str = "Возможные дубли не перенесены — сравните их с найденным; перенести всё \
      равно: zam agent-memory import --include-similar";
@@ -87,6 +89,21 @@ fn kind_tag(k: &str) -> Option<String> {
     (!k.is_empty() && k.chars().count() <= 64 && !k.chars().any(char::is_control)).then_some(k)
 }
 
+/// Текст записи: тело, иначе описание.
+fn item_text(i: &Item) -> String {
+    if i.body.trim().is_empty() {
+        i.description.clone().unwrap_or_default()
+    } else {
+        i.body.trim().to_string()
+    }
+}
+
+/// Тело запроса проверки похожих для `i`: заголовок и текст записи **без** строки «Источник»
+/// (общая у всех перенесённых записей, она сделала бы их похожими друг на друга по словам).
+fn similar_request(req: &Value, i: &Item) -> Value {
+    json!({ "title": req["title"], "body": item_text(i) })
+}
+
 /// Тело запроса записи insight для `i` агента `agent` (`title` — название агента в строке
 /// «Источник») и признак Knowledge.
 pub fn request(env: &Env, agent: (&str, &str), i: &Item) -> (Value, bool) {
@@ -96,11 +113,7 @@ pub fn request(env: &Env, agent: (&str, &str), i: &Item) -> (Value, bool) {
         agent.1,
         env.show(&i.source)
     );
-    let text = if i.body.trim().is_empty() {
-        i.description.clone().unwrap_or_default()
-    } else {
-        i.body.trim().to_string()
-    };
+    let text = item_text(i);
     let body = if text.is_empty() {
         src
     } else {
@@ -263,10 +276,12 @@ pub struct Run {
     pub check: Check,
 }
 
-/// Ответ проверки похожих: кандидаты (как прислал сервер) и порог отказа записи сервера.
+/// Ответ проверки похожих: кандидаты с вердиктом (как прислал сервер).
 pub struct Near {
     pub candidates: Vec<Value>,
-    pub dedup_threshold: f64,
+    /// Спрошено пространство записи: тот же заголовок insight-кандидата там — дубль (409 при
+    /// записи). `false` — решения ещё нет на сервере и спрошен Knowledge вместо него.
+    pub same_target: bool,
 }
 
 /// Проверка похожих на сервере (`POST /spaces/{space}/entries/similar`).
@@ -290,13 +305,13 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// Похожие на запись `req` (тело записи insight; `global` — Knowledge); `None` — сервер без
-    /// проверки похожих.
+    /// Похожие на запись `req` (`{title, body}` — [`similar_request`]; `global` — Knowledge);
+    /// `None` — сервер без проверки похожих.
     pub fn similar(&mut self, req: &Value, global: bool) -> Result<Option<Near>, CliError> {
         if self.check == Check::Unsupported {
             return Ok(None);
         }
-        let mut body = json!({ "title": req["title"], "body": req["body"] });
+        let mut body = req.clone();
         if global {
             body["scope"] = json!("global");
         }
@@ -318,7 +333,7 @@ impl<'a> Checker<'a> {
                 }
                 Ok(Some(Near {
                     candidates: v["candidates"].as_array().cloned().unwrap_or_default(),
-                    dedup_threshold: v["dedup_threshold"].as_f64().unwrap_or(f64::INFINITY),
+                    same_target: global || !self.no_solution,
                 }))
             }
             Err(e) if matches!(e.http_status(), Some(404 | 405)) => {
@@ -340,17 +355,17 @@ impl<'a> Checker<'a> {
     }
 }
 
-/// Кандидат, из-за которого сервер не пропустил бы запись (409 `possible-duplicate`): insight
-/// пространства записи (`global` — Knowledge) с тем же заголовком или оценкой не ниже
-/// `dedup_threshold`.
-fn blocking(n: &Near, global: bool) -> Option<&Value> {
-    let space = if global { "knowledge" } else { "solution" };
-    n.candidates.iter().find(|c| {
-        c["kind"] == "insight"
-            && c["space"] == space
-            && (c["reason"] == "title"
-                || c["score"].as_f64().is_some_and(|s| s >= n.dedup_threshold))
-    })
+/// Кандидат с вердиктом сервера «дубль» (почти дословно или запись не пошла бы: 409) — для
+/// реестра и вывода: у insight — id (как у записей переноса), у правила и заметки — ссылка
+/// `n:<id>` ([`link`]).
+fn duplicate(n: &Near) -> Option<String> {
+    // спрошен Knowledge вместо решения: тот же заголовок там запись в решение не остановит
+    let c = n
+        .candidates
+        .iter()
+        .find(|c| c["verdict"] == "duplicate" && (n.same_target || c["reason"] != "title"))?;
+    let key = if c["kind"] == "insight" { "id" } else { "ref" };
+    c[key].as_str().map(str::to_string)
 }
 
 /// Причина ошибки записи для итога: статус HTTP и текст.
@@ -413,7 +428,7 @@ pub fn run(
                 r.dups.push((done(id, Vec::new()), DupBy::Registry));
                 continue;
             }
-            let near = match checker.similar(&req, global) {
+            let near = match checker.similar(&similar_request(&req, item), global) {
                 Ok(n) => n,
                 Err(e) => {
                     r.errors.push((source.clone(), reason(&e), e.code));
@@ -422,11 +437,11 @@ pub fn run(
             };
             let mut similar = Vec::new();
             if let Some(n) = near {
-                if let Some(id) = blocking(&n, global).and_then(|c| c["id"].as_str()) {
+                if let Some(rf) = duplicate(&n) {
                     if !opts.dry_run {
-                        reg.put(h, id, a.id(), &source);
+                        reg.put(h, &rf, a.id(), &source);
                     }
-                    r.dups.push((done(id, Vec::new()), DupBy::Server));
+                    r.dups.push((done(&rf, Vec::new()), DupBy::Server));
                     continue;
                 }
                 if !n.candidates.is_empty() && !opts.include_similar {
@@ -472,9 +487,14 @@ pub fn run(
     })
 }
 
-/// Ссылка на запись в выводе: `i:<id>`.
+/// Ссылка в выводе: id записи — `i:<id>`; готовая ссылка (`n:<id>` правила или заметки из
+/// проверки похожих) — как есть.
 fn link(id: &str) -> String {
-    format!("i:{id}")
+    if id.contains(':') {
+        id.to_string()
+    } else {
+        format!("i:{id}")
+    }
 }
 
 /// Вид insight для человека.
@@ -490,11 +510,25 @@ fn insight_word(kind: Option<&str>) -> &'static str {
     }
 }
 
-/// Сходство кандидата для человека: `сходство 0,83` или `тот же заголовок`.
+/// Число с запятой: `0,83`.
+fn num(s: f64) -> String {
+    format!("{s:.2}").replace('.', ",")
+}
+
+/// Почему кандидат похож — по признаку-причине сервера (`reason`) и его числу.
 fn score_text(c: &Value) -> String {
-    match c["score"].as_f64() {
-        Some(s) => format!("сходство {}", format!("{s:.2}").replace('.', ",")),
-        None => "тот же заголовок".into(),
+    let s = c["score"].as_f64();
+    let unit = c["features"]["unit_text"].as_str().unwrap_or("");
+    match (c["reason"].as_str(), s) {
+        (Some("title"), _) | (_, None) => "тот же заголовок".into(),
+        (Some("unit"), Some(s)) => {
+            let u = super::files::cut(unit, UNIT_SHOWN);
+            format!("сходство с пунктом «{u}» {}", num(s))
+        }
+        (Some("jaccard"), Some(s)) => format!("почти дословно, общих фраз {:.0} %", s * 100.0),
+        (Some("rerank"), Some(s)) => format!("оценка кросс-энкодера {}", num(s)),
+        (Some("words"), Some(s)) => format!("общие ключевые слова {:.0} %", s * 100.0),
+        (_, Some(s)) => format!("сходство {}", num(s)),
     }
 }
 

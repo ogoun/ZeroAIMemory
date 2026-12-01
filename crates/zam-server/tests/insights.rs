@@ -1287,6 +1287,32 @@ async fn similar(a: &Api, tok: &str, space: &str, body: Value) -> Resp {
     .await
 }
 
+/// Правило Rules из трёх несвязанных пунктов (администратор — в свои Rules); проиндексировано.
+async fn rule_note_multi(a: &Api) -> Id {
+    let r = a
+        .adm(
+            Method::POST,
+            "/api/v1/nodes",
+            Some(json!({"space": "rules", "path": "team", "kind": "note",
+                "content": "# Team rules\n\n- Commit only explicit paths, never git commit -a.\n\
+                    - Answer the owner in Russian, one question at a time.\n\
+                    - Keep temporary files and run logs inside the project directory.\n"})),
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    let id: Id = id_of(&r.json()).parse().unwrap();
+    let db = a.st.users.get(a.st.admin_id).await.unwrap();
+    a.st.index.worker.notify();
+    until(
+        "правило из пунктов проиндексировано",
+        INDEXED,
+        async || zam_store::get_node(&db, id).await.unwrap().index_state == "indexed",
+    )
+    .await;
+    id
+}
+
 /// Кандидат с `ref` в ответе проверки похожих.
 fn cand<'v>(v: &'v Value, r: &str) -> Option<&'v Value> {
     v["candidates"]
@@ -1343,6 +1369,8 @@ async fn similar_degraded_titles_and_access() {
     assert_eq!(c["reason"], "title");
     assert_eq!(c["status"], "active");
     assert_eq!(c["insight_kind"], "gotcha");
+    // тот же заголовок insight пространства записи — запись не пошла бы (409): дубль
+    assert_eq!(c["verdict"], "duplicate", "{c}");
     assert!(c["score"].is_null(), "{c}");
     // запись в Knowledge из решения (`scope: global`) видит и решение пути
     let r = similar(
@@ -1353,11 +1381,10 @@ async fn similar_degraded_titles_and_access() {
     )
     .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
-    assert!(
-        cand(&r.json(), &format!("i:{fid}")).is_some(),
-        "{}",
-        r.text()
-    );
+    let v = r.json();
+    let c = cand(&v, &format!("i:{fid}")).unwrap_or_else(|| panic!("{v}"));
+    // insight другого пространства запись в Knowledge не остановил бы: возможный дубль
+    assert_eq!(c["verdict"], "possible", "{c}");
     // первый заголовок правила Rules пользователя
     let r = similar(
         &w.a,
@@ -1479,7 +1506,8 @@ async fn similar_finds_paraphrase_of_rule_and_insight() {
     )
     .await;
     let ask = async |title: &str, body: &str, min: Option<f64>| {
-        let mut b = json!({"title": title, "body": body});
+        // кросс-энкодер выключен: реранкер из target/models грузился бы в тесте секундами
+        let mut b = json!({"title": title, "body": body, "rerank": false});
         if let Some(m) = min {
             b["min_score"] = json!(m);
         }
@@ -1524,6 +1552,29 @@ async fn similar_finds_paraphrase_of_rule_and_insight() {
         (Some("active"), Some("vector"))
     );
     eprintln!("пересказ insight: dense-косинус {}", c["score"]);
+    // пересказ одного пункта многопунктового правила: целиком правило похоже слабо, пункт — сильно
+    let multi = rule_note_multi(&a).await;
+    let v = ask(
+        "Never use git commit -a",
+        "Another executor may be working in the same tree: commit only the listed paths.",
+        None,
+    )
+    .await;
+    let c = cand(&v, &format!("n:{multi}")).unwrap_or_else(|| panic!("{v}"));
+    let f = &c["features"];
+    eprintln!(
+        "пункт правила: целиком {}, лучший пункт {} «{}»",
+        f["dense"], f["unit"], f["unit_text"]
+    );
+    assert_eq!(c["reason"], "unit", "{c}");
+    assert!(
+        f["unit_text"]
+            .as_str()
+            .unwrap()
+            .starts_with("Commit only explicit paths"),
+        "{c}"
+    );
+    assert!(f["unit"].as_f64() > f["dense"].as_f64(), "{c}");
     // несвязанное — без кандидатов
     let v = ask(
         "Release notes are written in Russian",

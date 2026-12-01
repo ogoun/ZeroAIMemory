@@ -451,80 +451,61 @@ async fn rule_scores(
     Some(best)
 }
 
-/// Заметка Rules, похожая на запись (проверка похожих без записи, `api::similar`): узел, что
-/// показать человеку (первый заголовок Markdown, иначе L0 заметки, иначе имя), причина (`title` |
-/// `vector`) и оценка.
+/// Правило Rules для проверки похожих без записи (`api::similar`): узел, его текст, что
+/// показать человеку (первый заголовок Markdown, иначе L0 заметки, иначе имя), совпал ли
+/// нормализованный заголовок с заголовком записи и dense-косинус всей заметки (лучший по её
+/// точкам; `None` — точки нет среди ближайших или векторного канала нет).
 #[derive(Debug, Clone)]
 pub struct RuleNear {
     pub node: zam_store::Node,
+    pub text: String,
     pub title: String,
-    pub reason: &'static str,
+    pub same_title: bool,
     pub score: Option<f32>,
 }
 
-/// Заметки Rules владельца `owner` (пространство `rules` базы `db`), похожие на запись с
-/// заголовком `title`: тот же нормализованный заголовок, что у правила (его первый заголовок
-/// Markdown — как у почти-дублей кандидата, [`similar_rules`]), и — при векторе `dense` —
-/// dense-косинус не ниже `threshold`. Сильнейшие первыми (совпадение заголовка без оценки —
-/// впереди). Второе значение — векторная проверка выполнена (`dense` есть и поиск удался).
-/// Ничего не пишет.
-pub async fn rules_near(
+/// Все живые правила Rules владельца `owner` (пространство `rules` базы `db`) для сравнения с
+/// записью с заголовком `title` (правил мало — до [`RULES_TITLES_MAX`] в контексте пакета, их
+/// читает каждый дайджест, поэтому с записью сравнивается каждое, а не только ближайшие по
+/// вектору): совпадение заголовка — как у почти-дублей кандидата ([`similar_rules`]); при векторе
+/// `dense` — dense-косинус заметки. Второе значение — векторный поиск выполнен (`dense` есть и
+/// поиск удался). Ничего не пишет.
+pub async fn rules_all(
     st: &AppState,
     db: &Db,
     owner: Id,
     rules: Id,
     title: &str,
     dense: Option<&[f32]>,
-    threshold: f32,
 ) -> Result<(Vec<RuleNear>, bool), StoreError> {
     let norm = zam_store::normalize_title(title);
     let notes = rule_notes(db, rules).await?;
-    let shown = |n: &zam_store::Node, text: &str| {
-        rule_title(text)
-            .or_else(|| n.l0.clone().filter(|t| !t.trim().is_empty()))
-            .unwrap_or_else(|| n.name.clone())
-    };
-    let mut out: Vec<RuleNear> = notes
-        .iter()
-        .filter(|(_, text)| {
-            !norm.is_empty()
-                && rule_title(text).is_some_and(|t| zam_store::normalize_title(&t) == norm)
-        })
-        .map(|(n, text)| RuleNear {
-            node: n.clone(),
-            title: shown(n, text),
-            reason: "title",
-            score: None,
-        })
-        .collect();
     let scores = match dense {
         Some(d) => rule_scores(st, owner, rules, &notes, d).await,
         None => None,
     };
     let vector = scores.is_some();
-    for (id, score) in scores.unwrap_or_default() {
-        if score < threshold {
-            continue;
-        }
-        if let Some(x) = out.iter_mut().find(|x| x.node.id == id) {
-            x.score = Some(score);
-            continue;
-        }
-        if let Some((n, text)) = notes.iter().find(|(n, _)| n.id == id) {
-            out.push(RuleNear {
-                node: n.clone(),
-                title: shown(n, text),
-                reason: "vector",
-                score: Some(score),
-            });
-        }
-    }
-    out.sort_by(|a, b| {
-        b.score
-            .unwrap_or(f32::INFINITY)
-            .total_cmp(&a.score.unwrap_or(f32::INFINITY))
-            .then(a.node.path.cmp(&b.node.path))
-    });
+    let scores = scores.unwrap_or_default();
+    let out = notes
+        .into_iter()
+        .map(|(n, text)| {
+            let heading = rule_title(&text);
+            let same_title = !norm.is_empty()
+                && heading
+                    .as_deref()
+                    .is_some_and(|t| zam_store::normalize_title(t) == norm);
+            let title = heading
+                .or_else(|| n.l0.clone().filter(|t| !t.trim().is_empty()))
+                .unwrap_or_else(|| n.name.clone());
+            RuleNear {
+                score: scores.get(&n.id).copied(),
+                node: n,
+                text,
+                title,
+                same_title,
+            }
+        })
+        .collect();
     Ok((out, vector))
 }
 
