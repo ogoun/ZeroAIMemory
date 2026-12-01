@@ -361,7 +361,7 @@ fn text_fields(d: &mut SnapshotData) -> impl Iterator<Item = &mut String> {
 
 /// Повторная маскировка всех текстовых полей снимка: число полей с находками и признак упора
 /// сканера в предел повторов.
-fn remask_data(d: &mut SnapshotData) -> (usize, bool) {
+pub(crate) fn remask_data(d: &mut SnapshotData) -> (usize, bool) {
     let (mut n, mut capped) = (0, false);
     for t in text_fields(d) {
         let scan = zam_markdown::scan_secrets_ext(t);
@@ -531,6 +531,8 @@ pub(crate) struct ShowReq<'a> {
 pub(crate) struct Shown {
     pub title: String,
     pub blocks: Vec<String>,
+    /// Сессия снимка: раздел «Прошлая работа» (M8.5) не повторяет её запросы, файлы и команды.
+    pub session: String,
 }
 
 /// Раздел «Последнее известное состояние» или `None` (см. модуль).
@@ -631,12 +633,12 @@ pub(crate) async fn last_state(q: ShowReq<'_>) -> Result<Option<Shown>, StoreErr
 }
 
 /// Время в тексте агенту (M6 §4.4): `yyyy-MM-dd HH:mm:ss` UTC.
-fn agent_time(t: Timestamp) -> String {
+pub(crate) fn agent_time(t: Timestamp) -> String {
     zam_core::time::agent_ts(&zam_store::time::fmt_ts(t)).unwrap_or_default()
 }
 
 /// Стоимость блока в упаковке разделов (`zam_search::recall::pack_sections`).
-fn block_cost(b: &str) -> usize {
+pub(crate) fn block_cost(b: &str) -> usize {
     count_tokens(&format!("{b}\n"))
 }
 
@@ -680,7 +682,7 @@ fn defuse_line(line: &str) -> String {
 /// Поле снимка одной строкой: без невидимых символов ([`strip_hidden`]) и того, что опасно в
 /// середине строки ([`defuse_inline`]); ведущий `#` пути или запроса не трогается — поле не
 /// начинает строку раздела.
-fn field(s: &str) -> String {
+pub(crate) fn field(s: &str) -> String {
     defuse_inline(&one_line(&strip_hidden(s)))
 }
 
@@ -742,11 +744,15 @@ pub(crate) fn render(
         .into_iter()
         .flatten()
         .collect();
-    Some(Shown { title, blocks })
+    Some(Shown {
+        title,
+        blocks,
+        session: snap.session_id.clone(),
+    })
 }
 
 /// Блок `line`, если он влезает в остаток `cap − used` (его стоимость прибавляется к `used`).
-fn take(used: &mut usize, cap: usize, line: Option<String>) -> Option<String> {
+pub(crate) fn take(used: &mut usize, cap: usize, line: Option<String>) -> Option<String> {
     let line = line?;
     let c = block_cost(&line);
     (*used + c <= cap).then(|| {
@@ -756,7 +762,7 @@ fn take(used: &mut usize, cap: usize, line: Option<String>) -> Option<String> {
 }
 
 /// Команда строки: `` `cmd` ``, с ошибкой — ещё ` (ошибка)`.
-fn command_text(c: &SnapCommand) -> String {
+pub(crate) fn command_text(c: &SnapCommand) -> String {
     let cmd = clip(&field(&c.cmd).replace('`', "'"), PROMPT_CHARS);
     match c.failed {
         Some(true) => format!("`{cmd}` (ошибка)"),
@@ -765,7 +771,7 @@ fn command_text(c: &SnapCommand) -> String {
 }
 
 /// Строка до `max` символов (длиннее — с «…»).
-fn clip(s: &str, max: usize) -> String {
+pub(crate) fn clip(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
         return s.to_string();
     }
@@ -775,7 +781,7 @@ fn clip(s: &str, max: usize) -> String {
 
 /// Строка списка `<имя>: a<sep>b (+N)` из последних элементов `items` (старые — первыми), чья
 /// стоимость блока не больше `cap`; не влез ни один целиком — последний, обрезанный с «…».
-fn list_line(name: &str, items: &[String], sep: &str, cap: usize) -> Option<String> {
+pub(crate) fn list_line(name: &str, items: &[String], sep: &str, cap: usize) -> Option<String> {
     list_line_by(name, items, sep, cap, &mut |s| block_cost(s))
 }
 

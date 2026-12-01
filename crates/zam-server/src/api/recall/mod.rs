@@ -274,6 +274,13 @@
 //!   действует — обычный `prompt` и `warnings: ["preprocess off: <причина>"]`; справки нет, а
 //!   модель не ответила — обычные подсказки и раз за сессию строка «препроцессинг недоступен».
 //!   Ответ `session_start` — `hooks.preprocess: {on, budget_ms}`.
+//! - **передача дел** (M8.5 §3 п. 1, признак `fresh_context`; подмодуль `handoff`) — раздел
+//!   `### Прошлая работа (за N ч)` сразу за задачами у `session_start` с `source` `startup |
+//!   clear | compact` или без `source` и у `recovery` (не после `resume` и `fork`): недавние
+//!   сессии решения этого пользователя — запросы человека, команды с ошибкой и изменённые файлы
+//!   из снимка, записи `changelog`/`insight` и задачи с ревизиями сессии; бюджет
+//!   `recall.handoff_tokens` (400) внутри дайджеста, окно `recall.handoff_hours` (24), стойкость к
+//!   пределу канала — как у обязательных строк; без учёта показа.
 //!
 //! Маршрут — служебный, рядом с `/search` и `/read`: `/recall` пишет только `usage` и
 //! `session_seen`, а не память, поэтому `memory_writes` не растёт (решение контроллера R12).
@@ -286,6 +293,8 @@
 //! [`idea_light_search`]: ideas::idea_light_search
 //! [`prompt_ideas`]: ideas::prompt_ideas
 mod deep;
+// передача дел: раздел «Прошлая работа» (M8.5 §3 п. 1)
+mod handoff;
 mod ideas;
 mod prompt;
 
@@ -1618,6 +1627,24 @@ async fn digest(
         deadline,
     )
     .await;
+    // передача дел (M8.5 §3 п. 1): раздел «Прошлая работа» — после задач ([`arrange`]); сессия
+    // раздела снимка не повторяется
+    let handoff = if handoff::wanted(req) {
+        handoff_part(
+            st,
+            req,
+            headers,
+            targets,
+            &insight_spaces,
+            session.as_deref(),
+            snapshot.as_ref().map(|s| s.session.as_str()),
+            user,
+            deadline,
+        )
+        .await
+    } else {
+        None
+    };
 
     // Rules — текст каждой заметки (до `RULE_L1_TOKENS`); больше `rules_max` (`RULES_MAX` или
     // порог числа правил пользователя, [`UserFlags::rules_max`]) — первые по
@@ -1849,6 +1876,7 @@ async fn digest(
         rules_hidden,
         rules_cut,
         snapshot,
+        handoff,
         roots_more,
         // строку внутренних работ ставит [`recall`] — только первому `session_start` сессии
         works_line: None,
@@ -1913,6 +1941,44 @@ async fn snapshot_part(
             None
         }
     }
+}
+
+/// Раздел «Прошлая работа» (M8.5 §3 п. 1, [`handoff::part`]): только в решении запроса; база
+/// сессий недоступна — WARN и без раздела.
+#[allow(clippy::too_many_arguments)]
+async fn handoff_part(
+    st: &AppState,
+    req: &RecallReq,
+    headers: &HeaderMap,
+    targets: &[SearchTarget],
+    spaces: &[(usize, Id)],
+    session: Option<&str>,
+    shown_snapshot: Option<&str>,
+    user: Id,
+    deadline: &mut Deadline,
+) -> Option<handoff::Handoff> {
+    if st.cfg.recall.handoff_tokens == 0 {
+        return None;
+    }
+    let guid = scoped_solution(targets, req, headers)?;
+    let own = match st.users.get(user).await {
+        Ok(db) => db,
+        Err(e) => {
+            tracing::warn!(error = %e, "recall: база сессий для передачи дел недоступна");
+            return None;
+        }
+    };
+    handoff::part(
+        st,
+        &own,
+        guid.as_str(),
+        targets,
+        spaces,
+        session,
+        shown_snapshot,
+        deadline,
+    )
+    .await
 }
 
 /// Мест ловушек Knowledge среди первых `entries` мест раздела ловушек (M6.6 §4.1, решение
@@ -2509,6 +2575,8 @@ struct Lines {
     rules_cut: bool,
     /// «Последнее известное состояние» — снимок сессии (M6 §8а, [`super::snapshot`]).
     snapshot: Option<super::snapshot::Shown>,
+    /// «Прошлая работа» — передача дел (M8.5 §3 п. 1, [`handoff`]): сразу за задачами.
+    handoff: Option<handoff::Handoff>,
     /// Корней решения сверх [`SOLUTION_ROOT_MAX`] (M7.5 §8.9 п. 1): строка
     /// [`solution_roots_more`] последней в разделе `### Решение`; 0 — строки нет.
     roots_more: usize,
@@ -3667,12 +3735,14 @@ fn arrange<'c>(
         rules_hidden,
         rules_cut,
         snapshot,
+        handoff,
         roots_more,
         mut works_line,
         check_line,
         ..
     } = lines;
     let mut snapshot = snapshot;
+    let mut handoff = handoff;
     let mut out = Arranged::default();
     let mut ideas = ideas;
     let mut notices = Some(notices);
@@ -3734,6 +3804,15 @@ fn arrange<'c>(
         {
             out.line(None, vec![l.clone()], KEEP_POINTERS);
             out.omit_last(OMIT_PLAN);
+        }
+        // передача дел (M8.5 §3 п. 1) — сразу за задачами, со стойкостью обязательных строк
+        // ([`handoff`]): в пределе канала её блоки (старые сессии — первыми) снимаются после
+        // указателей и индексов
+        if title == Some(SECTION_TASKS)
+            && let Some(h) = handoff.take()
+        {
+            out.line(Some(&h.title), h.blocks, KEEP_MANDATORY);
+            out.omit_last(OMIT_HANDOFF);
         }
         if title == Some(SECTION_ANSWERS)
             && !recovery
@@ -3829,6 +3908,9 @@ fn keep_of(title: Option<&str>) -> u8 {
 
 /// Адрес снятой строки снимка сессии: сам снимок — на странице сессии WebUI.
 const OMIT_SNAPSHOT: Omit = ("строк снимка сессии", "WebUI «Сессии»");
+
+/// Адрес снятых блоков «Прошлой работы» (M8.5): сессии и их снимки — WebUI и `zam sessions`.
+const OMIT_HANDOFF: Omit = ("строк прошлой работы", "WebUI «Сессии»");
 
 /// Адрес снятой строки регрессии ночной проверки памяти (M7.3 §6.5 п. 7).
 const OMIT_CHECK: Omit = ("строк проверки памяти", "zam check report");

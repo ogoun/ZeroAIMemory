@@ -115,6 +115,11 @@
     codex: 'Codex',
     kimi: 'Kimi Code',
   };
+  /** Пояснение к команде с порогом сжатия (M8.5, «Чистый контекст»). */
+  const COMPACT_NOTE =
+    'Агент сжимает историю у 150 тыс. токенов, а не у края окна: средний контекст шага — в разы меньше, состояние работы после сжатия передаёт память. Первая строка — sh, вторая — PowerShell.';
+  const COMPACT_KIMI_NOTE =
+    'У Kimi Code порог (max_input_size модели default_model) пишется в ~/.kimi-code/config.toml — он общий для всех проектов пользователя; копия прежнего файла — config.toml.bak-zam.';
   /** Предупреждение у фрагмента хуков Kimi Code (M8). */
   const KIMI_HOOKS_NOTE =
     'Хуки Kimi Code — только пользовательские: zam init пишет их в ~/.kimi-code/config.toml (копия прежнего файла — config.toml.bak-zam), и они общие для всех проектов пользователя. В проекте без памяти (нет .zeroaimemory/ и solution.toml) хуки молчат.';
@@ -168,6 +173,8 @@
   let shownLocal = $state(false);
   /** Сервер умеет Kimi Code (`agent_kimi`); `null` — ещё не узнали. */
   let kimiOk = $state<boolean | null>(null);
+  /** Сервер с «Чистым контекстом» (`fresh_context`, M8.5): команда с порогом сжатия. */
+  let freshOk = $state(false);
 
   let setup = $state<AgentSetup | null>(null);
   let error = $state('');
@@ -832,8 +839,22 @@
       { key: 'init-linux', title: 'zam init — Linux, macOS (sh)', text: s.init_cmd.linux },
       { key: 'init-win', title: 'zam init — Windows (PowerShell)', text: s.init_cmd.windows },
     );
+    // M8.5: порог сжатия контекста — та же команда с `--compact auto` (по желанию; без флага
+    // `zam init` пороги агента не трогает). У AGENTS.md без хуков порога нет.
+    if (s.agent !== 'agents' && freshOk)
+      out.push({
+        key: 'init-compact',
+        title: 'zam init с порогом сжатия контекста (по желанию)',
+        text: withCompact(s.init_cmd.linux) + '\n\n' + withCompact(s.init_cmd.windows),
+        note: s.agent === 'kimi' ? COMPACT_NOTE + ' ' + COMPACT_KIMI_NOTE : COMPACT_NOTE,
+      });
     return out;
   });
+
+  /** Однострочник `zam init` с `--compact auto` перед завершающим `--yes` (M8.5). */
+  function withCompact(cmd: string): string {
+    return cmd.endsWith(' --yes') ? cmd.slice(0, -' --yes'.length) + ' --compact auto --yes' : cmd + ' --compact auto';
+  }
 
   /** Текст задания на перенос (только при выбранной галочке и ответе сервера с полем). */
   let migration = $derived(migrate && migrateOk ? (setup?.migration_prompt ?? '') : '');
@@ -845,11 +866,13 @@
         migrateOk = f.includes('agent_setup_migrate');
         localOk = f.includes('agent_setup_local');
         kimiOk = f.includes('agent_kimi');
+        freshOk = f.includes('fresh_context');
       })
       .catch(() => {
         migrateOk = false;
         localOk = false;
         kimiOk = false;
+        freshOk = false;
       });
   });
 </script>

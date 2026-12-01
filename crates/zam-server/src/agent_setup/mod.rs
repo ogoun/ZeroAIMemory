@@ -476,6 +476,24 @@ pub struct InitCmd<'a> {
     /// «Подключить локально» (M7.6 §9.5 п. 3): у Claude Code — `--block-to local
     /// --exclude-local`, у прочих — `--url-to home --exclude-local`.
     pub local: bool,
+    /// Порог сжатия контекста агента (M8.5 §3 п. 2): `--compact <значение>` (`auto` или число
+    /// токенов, проверено [`compact_value`]); `None` — без флага (пороги не трогаются).
+    pub compact: Option<&'a str>,
+}
+
+/// Значение `compact=` «Подключения агента» (M8.5 §3 п. 2) — то же, что принимает
+/// `zam init --compact`: `auto` или число токенов 100000–1000000 (с `k` — тысячи); иное — `None`.
+pub fn compact_value(raw: &str) -> Option<String> {
+    let t = raw.trim().to_ascii_lowercase();
+    if t == "auto" {
+        return Some(t);
+    }
+    let (digits, mul) = match t.strip_suffix('k') {
+        Some(d) => (d, 1000u64),
+        None => (t.as_str(), 1),
+    };
+    let n = digits.parse::<u64>().ok()?.checked_mul(mul)?;
+    (100_000..=1_000_000).contains(&n).then(|| n.to_string())
 }
 
 /// Флаги «Подключить локально» в `zam init` агента (M7.6 §9.5 п. 3).
@@ -533,6 +551,10 @@ fn init_line(c: &InitCmd<'_>, quote: fn(&str) -> String) -> String {
     }
     if c.local {
         s.push_str(local_flags(c.agent));
+    }
+    // порог сжатия (M8.5): у AGENTS.md без хуков агента нет — флаг ни к чему
+    if let Some(v) = c.compact.filter(|_| c.agent != AgentKind::Agents) {
+        s.push_str(&format!(" --compact {v}"));
     }
     s.push_str(" --yes");
     s
@@ -623,6 +645,7 @@ mod tests {
             mcp: false,
             lang: Lang::En,
             local: false,
+            compact: None,
         });
         assert_eq!(
             c["linux"],
@@ -644,6 +667,7 @@ mod tests {
             mcp: true,
             lang: Lang::Ru,
             local: false,
+            compact: None,
         });
         assert!(
             c["windows"]
@@ -671,6 +695,7 @@ mod tests {
             mcp: true,
             lang: Lang::Ru,
             local: false,
+            compact: None,
         });
         assert_eq!(
             c,
@@ -759,11 +784,50 @@ mod tests {
             mcp: true,
             lang: Lang::Ru,
             local: true,
+            compact: None,
         });
         assert_eq!(
             c["linux"],
             "zam init --url 'http://h:1' --agent kimi --url-to home --exclude-local --yes"
         );
+    }
+
+    /// M8.5: порог сжатия в однострочнике — `--compact <значение>` перед `--yes`; у AGENTS.md без
+    /// хуков — нет; значение — как у `zam init --compact`.
+    #[test]
+    fn init_cmd_compact_flag() {
+        let base = InitCmd {
+            url: "http://h:1",
+            token: None,
+            agent: AgentKind::Codex,
+            solution: None,
+            registered: false,
+            hooks: true,
+            mcp: true,
+            lang: Lang::Ru,
+            local: false,
+            compact: Some("auto"),
+        };
+        assert_eq!(
+            init_cmd(&base)["linux"],
+            "zam init --url 'http://h:1' --agent codex --compact auto --yes"
+        );
+        let agents = InitCmd {
+            agent: AgentKind::Agents,
+            ..base
+        };
+        assert!(
+            !init_cmd(&agents)["linux"]
+                .as_str()
+                .unwrap()
+                .contains("--compact")
+        );
+        assert_eq!(compact_value(" AUTO ").as_deref(), Some("auto"));
+        assert_eq!(compact_value("150k").as_deref(), Some("150000"));
+        assert_eq!(compact_value("200000").as_deref(), Some("200000"));
+        for bad in ["", "99999", "x", "1000001", "auto; rm -rf ~"] {
+            assert_eq!(compact_value(bad), None, "{bad}");
+        }
     }
 
     #[test]

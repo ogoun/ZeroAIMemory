@@ -51,6 +51,16 @@
 //! `.kimi-code/mcp.json` проекта (наш сервер `zeroaimemory` заменяется, чужие остаются; UTF-8 без
 //! BOM); хуки — в пользовательский `<KIMI_CODE_HOME>/config.toml` ([`kimi`]: у Kimi хуки только
 //! там, общие для всех проектов пользователя; копия прежнего файла — `config.toml.bak-zam`).
+//!
+//! **Порог сжатия** (`--compact auto|<токенов>`, M8.5 §3 п. 2, [`compact`]; без флага пороги не
+//! трогаются): Claude Code — `autoCompactWindow` в `.claude/settings.json` (в том же слиянии, что
+//! хуки), Codex — `model_auto_compact_token_limit`, `model_post_turn_compact_threshold_percent`
+//! и `compact_prompt` в проектном `.codex/config.toml`, Kimi Code — `max_input_size` модели
+//! `default_model` в пользовательском `config.toml`: он общий для всех проектов, поэтому —
+//! отдельным вопросом (или `--yes`) и с копией `config.toml.bak-zam`; отказ — без записи порога.
+//! Файлы проекта — как прочие файлы агента (подтверждение, атомарная запись, симлинки).
+// порог сжатия контекста агента (`--compact`, M8.5 §3 п. 2)
+pub mod compact;
 mod kimi;
 mod merge;
 mod ojson;
@@ -135,6 +145,8 @@ pub struct Opts {
     pub block_to: Option<BlockTo>,
     /// Файлы подключения, не отслеживаемые git, — в `info/exclude` (M7.6 §9.5 п. 2).
     pub exclude_local: bool,
+    /// Порог сжатия контекста агента (M8.5 §3 п. 2, [`compact`]); `None` — не трогать.
+    pub compact: Option<compact::Compact>,
 }
 
 /// Без `--block-to`: блок в `CLAUDE.local.md` и не в `CLAUDE.md` — режим `local` (M7.6 §9.5 п. 1).
@@ -211,6 +223,7 @@ fn local_items(
         (LOCAL_MD, claude),
         ("AGENTS.md", o.agent.agents_md().is_some()),
         (".codex/hooks.json", codex && !o.no_hooks),
+        (".codex/config.toml", codex && o.compact.is_some()),
         (KIMI_MCP, kimi && !o.no_mcp),
     ];
     for (f, want) in known {
@@ -463,32 +476,86 @@ fn merge_json_bom(
 /// MCP Kimi Code в проекте (M8).
 const KIMI_MCP: &str = ".kimi-code/mcp.json";
 
-/// Правка пользовательского `config.toml` Kimi Code (M8, [`kimi`]): путь, был ли файл, новый
-/// текст и меняется ли он.
+/// Правка пользовательского `config.toml` Kimi Code (M8, [`kimi`]): путь, прежний текст, наши
+/// записи хуков (`--no-hooks` — нет) и порог сжатия (M8.5, `--compact`; нет — не трогать) с
+/// моделью `default_model`. Хуки и порог подтверждаются отдельно ([`KimiConfig::text`]).
 struct KimiConfig {
     path: PathBuf,
-    existed: bool,
-    text: String,
-    changed: bool,
+    old: Option<String>,
+    hooks: Option<Vec<kimi::Hook>>,
+    compact: Option<u64>,
+    alias: Option<String>,
 }
 
-/// План хуков Kimi Code: фрагмент сервера `kimi_config` сливается с `config.toml` в корне данных
-/// Kimi ([`hook::kimi_home`]); битый файл или фрагмент — ошибка до любой записи.
-fn kimi_config_plan(home: &Path, setup: &Value) -> Result<KimiConfig, CliError> {
-    let frag = setup["kimi_config"]
-        .as_str()
-        .ok_or_else(|| CliError::config("в ответе /agent-setup нет kimi_config"))?;
-    let ours = kimi::parse_fragment(frag).map_err(CliError::config)?;
+impl KimiConfig {
+    /// Новый текст файла: хуки — при `hooks`, порог — при `compact` (что не подтверждено — как
+    /// было).
+    fn text(&self, hooks: bool, compact: bool) -> Result<String, CliError> {
+        let fail = |e: String| CliError::config(format!("{}: {e}", self.path.display()));
+        let mut text = self.old.clone().unwrap_or_default();
+        if let Some(h) = self.hooks.as_ref().filter(|_| hooks) {
+            text = kimi::merge(self.old.as_deref(), h).map_err(fail)?;
+        }
+        if let Some(n) = self.compact.filter(|_| compact) {
+            let base = (self.old.is_some() || !text.is_empty()).then_some(text.as_str());
+            text = compact::kimi_merge(base, n).map_err(fail)?.0;
+        }
+        Ok(text)
+    }
+
+    /// Меняет ли файл подтверждённое.
+    fn changes(&self, hooks: bool, compact: bool) -> bool {
+        self.text(hooks, compact).is_ok_and(|t| {
+            self.old.as_deref() != Some(t.as_str()) && !(self.old.is_none() && t.is_empty())
+        })
+    }
+
+    fn existed(&self) -> bool {
+        self.old.is_some()
+    }
+}
+
+/// План пользовательского `config.toml` Kimi Code: фрагмент сервера `kimi_config` (хуки; `None`
+/// — `--no-hooks`) и порог сжатия `compact` (M8.5) в корне данных Kimi ([`hook::kimi_home`]);
+/// нечего менять — `None`. Битый файл, фрагмент или нет модели `default_model` — ошибка до любой
+/// записи.
+fn kimi_config_plan(
+    home: &Path,
+    setup: Option<&Value>,
+    compact: Option<u64>,
+) -> Result<Option<KimiConfig>, CliError> {
+    if setup.is_none() && compact.is_none() {
+        return Ok(None);
+    }
+    let hooks = match setup {
+        Some(v) => {
+            let frag = v["kimi_config"]
+                .as_str()
+                .ok_or_else(|| CliError::config("в ответе /agent-setup нет kimi_config"))?;
+            Some(kimi::parse_fragment(frag).map_err(CliError::config)?)
+        }
+        None => None,
+    };
     let path = hook::kimi_home(home).join("config.toml");
     let old = read_opt(&path)?;
-    let text = kimi::merge(old.as_deref(), &ours)
-        .map_err(|e| CliError::config(format!("{}: {e}", path.display())))?;
-    Ok(KimiConfig {
-        changed: old.as_deref() != Some(text.as_str()),
-        existed: old.is_some(),
+    let alias = match compact {
+        Some(n) => Some(
+            compact::kimi_merge(old.as_deref(), n)
+                .map_err(|e| CliError::config(format!("{}: {e}", path.display())))?
+                .1,
+        ),
+        None => None,
+    };
+    let cfg = KimiConfig {
         path,
-        text,
-    })
+        old,
+        hooks,
+        compact,
+        alias,
+    };
+    // всё разбирается до записи: ошибка слияния — сейчас, а не после регистрации
+    cfg.text(true, true)?;
+    Ok(Some(cfg))
 }
 
 /// Метка временных файлов `zam init`: `.<имя>.zam-init.<pid>.tmp`.
@@ -587,8 +654,9 @@ fn drop_local_url(
 /// Запись файла проекта (fix round 1, M-5; fix round 3, N-3): `target` — уже разрешённый
 /// [`resolve_in_root`] путь, так что ссылка остаётся ссылкой; временный файл в
 /// каталоге цели с правами прежнего и rename (3 попытки через 50 мс: на Windows файл бывает
-/// занят антивирусом или редактором); не удалось — запись поверх файла.
-fn write_project_file(target: &Path, bytes: &[u8]) -> Result<(), CliError> {
+/// занят антивирусом или редактором); не удалось — запись поверх файла. Ею же пишет журнал
+/// изменений `zam changes flush --write` (M8.5).
+pub(crate) fn write_project_file(target: &Path, bytes: &[u8]) -> Result<(), CliError> {
     let fail = |e: std::io::Error| CliError::config(format!("запись {}: {e}", target.display()));
     let dir = target.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir).map_err(fail)?;
@@ -888,26 +956,57 @@ pub fn run(o: Opts) -> Result<(), CliError> {
         }
     }
     let mut agent_plan: Vec<Planned> = Vec::new();
-    // хуки Kimi Code — в пользовательский config.toml, не в файлы проекта (M8)
+    // хуки Kimi Code — в пользовательский config.toml, не в файлы проекта (M8); порог сжатия
+    // Kimi — туда же (M8.5)
     let mut kimi_cfg: Option<KimiConfig> = None;
-    if !o.no_hooks {
-        for (agent, _, v) in &setups {
-            let (key, path) = match *agent {
-                "claude" => (
-                    "claude_settings",
-                    root.join(".claude").join("settings.json"),
-                ),
-                "kimi" => {
-                    kimi_cfg = Some(kimi_config_plan(&home, v)?);
-                    continue;
-                }
-                _ => ("codex_hooks", root.join(".codex").join("hooks.json")),
-            };
-            let frag = J::from(&v[key]);
-            if frag == J::Null {
+    // порог сжатия (M8.5 §3 п. 2): без флага — не трогать
+    let compact_tokens = o.compact.map(compact::Compact::tokens);
+    for (agent, _, v) in &setups {
+        let frag = |key: &str| -> Result<Option<J>, CliError> {
+            if o.no_hooks {
+                return Ok(None);
+            }
+            let f = J::from(&v[key]);
+            if f == J::Null {
                 return Err(CliError::config(format!("в ответе /agent-setup нет {key}")));
             }
-            agent_plan.extend(merge_json(&root, path, |j| merge::merge_hooks(j, &frag))?);
+            Ok(Some(f))
+        };
+        match *agent {
+            "claude" => {
+                let hooks = frag("claude_settings")?;
+                if hooks.is_none() && compact_tokens.is_none() {
+                    continue;
+                }
+                let path = root.join(".claude").join("settings.json");
+                agent_plan.extend(merge_json(&root, path, |j| {
+                    if let Some(f) = &hooks {
+                        merge::merge_hooks(j, f)?;
+                    }
+                    if let Some(n) = compact_tokens {
+                        compact::set_claude(j, n)?;
+                    }
+                    Ok(())
+                })?);
+            }
+            "kimi" => {
+                let setup = (!o.no_hooks).then_some(v);
+                kimi_cfg = kimi_config_plan(&home, setup, compact_tokens)?;
+            }
+            _ => {
+                if let Some(f) = frag("codex_hooks")? {
+                    let path = root.join(".codex").join("hooks.json");
+                    agent_plan.extend(merge_json(&root, path, |j| merge::merge_hooks(j, &f))?);
+                }
+                if let Some(n) = compact_tokens {
+                    let path = root.join(".codex").join("config.toml");
+                    let old = read_opt(&path)?;
+                    let text =
+                        compact::codex_merge(old.as_deref(), n, compact::codex_prompt(&o.lang))
+                            .map_err(|e| CliError::config(format!("{}: {e}", rel(&root, &path))))?;
+                    agent_plan.extend(Planned::new(path, old.as_deref(), text));
+                }
+            }
         }
     }
     // `.mcp.json` читает Claude Code; Codex берёт MCP из своего config.toml (M-6); Kimi Code —
@@ -929,7 +1028,8 @@ pub fn run(o: Opts) -> Result<(), CliError> {
             merge::merge_mcp(j, &frag)
         })?);
     }
-    let kimi_write = kimi_cfg.as_ref().filter(|k| k.changed);
+    // хуки Kimi — под общим подтверждением файлов агента, порог Kimi — своим (M8.5)
+    let kimi_write = kimi_cfg.as_ref().filter(|k| k.changes(true, false));
     // файлы подключения в info/exclude (M7.6 §9.5 п. 2): только чтение git, до любой записи
     let local_ex = o.exclude_local.then(|| {
         let skip = (block_local || url_to == UrlTo::Local).then_some(LOCAL_MD);
@@ -1029,6 +1129,25 @@ pub fn run(o: Opts) -> Result<(), CliError> {
         }
         ask("Записать?")
     };
+    // порог сжатия Kimi Code (M8.5): пользовательский config.toml общий для всех проектов —
+    // только с явным согласием (`--yes` или ответ на вопрос)
+    let kimi_compact = kimi_cfg.as_ref().filter(|k| {
+        k.compact.is_some() && k.text(agent_ok, true).ok() != k.text(agent_ok, false).ok()
+    });
+    let kimi_compact_ok = match kimi_compact {
+        Some(k) => {
+            o.yes
+                || ask(&format!(
+                    "Порог сжатия Kimi Code — {} = {} у модели {} в {} (файл общий для всех \
+                     проектов пользователя, копия — config.toml.bak-zam). Записать?",
+                    compact::KIMI_KEY,
+                    k.compact.unwrap_or_default(),
+                    k.alias.as_deref().unwrap_or("?"),
+                    k.path.display()
+                ))
+        }
+        None => false,
+    };
     // исключение CLAUDE.local.md из git — тоже с подтверждением (или `--yes`); уже дописанная
     // строка, которую перекрывает правило `!` (`Ineffective`), — без вопроса и записи, итог
     // предупредит; файл в индексе git сюда не доходит — `plan_exclude` отказывает раньше
@@ -1094,10 +1213,16 @@ pub fn run(o: Opts) -> Result<(), CliError> {
         hook::cache::write_atomic(path, text.as_bytes())
             .map_err(|e| CliError::config(format!("{}: {e}", path.display())))?;
     }
-    // хуки Kimi Code: копия прежнего config.toml, затем запись (M8)
-    if let Some(k) = kimi_write.filter(|_| agent_ok) {
-        kimi::write(&k.path, &k.text)
+    // хуки Kimi Code и порог сжатия: копия прежнего config.toml, затем запись (M8, M8.5)
+    let mut kimi_written = false;
+    if let Some(k) = kimi_cfg
+        .as_ref()
+        .filter(|k| k.changes(agent_ok, kimi_compact_ok))
+    {
+        let text = k.text(agent_ok, kimi_compact_ok)?;
+        kimi::write(&k.path, &text)
             .map_err(|e| CliError::config(format!("запись {}: {e}", k.path.display())))?;
+        kimi_written = true;
     }
 
     // итог
@@ -1116,24 +1241,35 @@ pub fn run(o: Opts) -> Result<(), CliError> {
     if skipped {
         println!("Хуки и .mcp.json не записаны: повторите с --yes.");
     }
-    if let Some(k) = kimi_cfg.as_ref().filter(|_| agent_ok) {
-        if k.changed {
+    if let Some(k) = kimi_cfg.as_ref().filter(|k| agent_ok && k.hooks.is_some()) {
+        if k.changes(true, false) {
             println!(
                 "Хуки Kimi записаны в {} — они общие для всех проектов пользователя.",
                 k.path.display()
             );
-            if k.existed {
-                println!(
-                    "Копия прежнего файла — {}.",
-                    kimi::backup_path(&k.path).display()
-                );
-            }
         } else {
             println!("Хуки Kimi в {} актуальны.", k.path.display());
         }
         println!(
             "В проектах без памяти (нет .zeroaimemory/ и solution.toml) хуки Kimi молчат. \
              Перезапустите Kimi; проверка настроек — kimi doctor."
+        );
+    }
+    // порог сжатия (M8.5 §3 п. 2)
+    if let Some(n) = compact_tokens {
+        print_compact(
+            &o,
+            n,
+            agent_ok,
+            &kimi_cfg,
+            kimi_compact.is_some(),
+            kimi_compact_ok,
+        );
+    }
+    if let Some(k) = kimi_cfg.as_ref().filter(|k| kimi_written && k.existed()) {
+        println!(
+            "Копия прежнего файла — {}.",
+            kimi::backup_path(&k.path).display()
         );
     }
     let key = locate::normalize_url(&url.value);
@@ -1212,6 +1348,61 @@ pub fn run(o: Opts) -> Result<(), CliError> {
         );
     }
     Ok(())
+}
+
+/// Итог `--compact` (M8.5 §3 п. 2): что выставлено у каждого агента запуска и что — нет.
+fn print_compact(
+    o: &Opts,
+    n: u64,
+    agent_ok: bool,
+    kimi_cfg: &Option<KimiConfig>,
+    kimi_asked: bool,
+    kimi_ok: bool,
+) {
+    if o.agent.claude() {
+        if agent_ok {
+            println!(
+                "Порог сжатия Claude Code: {} = {n} в .claude/settings.json.",
+                compact::CLAUDE_KEY
+            );
+        } else {
+            println!("Порог сжатия Claude Code не записан: повторите с --yes.");
+        }
+    }
+    if o.agent.codex() {
+        if agent_ok {
+            println!(
+                "Порог сжатия Codex: {} = {n}, {} = {} %, {} — в .codex/config.toml (Codex читает \
+                 его в доверенном проекте).",
+                compact::CODEX_LIMIT_KEY,
+                compact::CODEX_PERCENT_KEY,
+                compact::codex_percent(n),
+                compact::CODEX_PROMPT_KEY
+            );
+        } else {
+            println!("Порог сжатия Codex не записан: повторите с --yes.");
+        }
+    }
+    if let Some(k) = kimi_cfg.as_ref().filter(|k| k.compact.is_some()) {
+        let alias = k.alias.as_deref().unwrap_or("?");
+        match (kimi_asked, kimi_ok) {
+            (false, _) => println!(
+                "Порог сжатия Kimi Code ({} = {n}, модель {alias}) в {} актуален.",
+                compact::KIMI_KEY,
+                k.path.display()
+            ),
+            (true, true) => println!(
+                "Порог сжатия Kimi Code: {} = {n} у модели {alias} в {} — общий для всех \
+                 проектов пользователя.",
+                compact::KIMI_KEY,
+                k.path.display()
+            ),
+            (true, false) => println!(
+                "Порог сжатия Kimi Code не записан (нужно согласие: файл общий для всех проектов) \
+                 — повторите с --yes."
+            ),
+        }
+    }
 }
 
 /// Строка TOML в кавычках.

@@ -49,11 +49,18 @@
 //!   `session-start` (кэш `hooks.json`, [`Settings::preprocess`]) — `prompt` шлёт `deep: true` и
 //!   ждёт справку `budget_ms + 1500` мс своим сроком ([`Env::client_until`]), если срок хука
 //!   запроса у агента это вмещает ([`agent_timeout`]); иначе — прежний бюджет и строка дайджеста.
+//! - **Чистый контекст** (M8.5): передачу дел — раздел «Прошлая работа» — строит сервер в ответе
+//!   `session-start` (`startup`, `clear`, `compact`; у Kimi Code — с первым `prompt` через
+//!   [`deferred`]); `checkpoint` на `PreCompact` Claude Code — инструкция сводки
+//!   ([`checkpoint::compact_instruction`]); `prompt` — строка о большом контексте сессии
+//!   ([`context_hint`], ключи клиента `hooks.context_hint_tokens`, `context_hint_every`).
 // срок хука запроса у агента (M8.4 §3)
 pub mod agent_timeout;
 pub mod binding;
 pub mod cache;
 pub mod checkpoint;
+// подсказка о большом контексте сессии (M8.5 §3 п. 4)
+pub mod context_hint;
 // отложенный вывод Kimi Code: очередь сессии до следующего `prompt` (M8)
 pub mod deferred;
 pub mod input;
@@ -294,6 +301,13 @@ pub struct ClientKeys {
     /// Жёсткий срок снимка (весь ввод-вывод), мс, [`SNAPSHOT_MS`] (диапазон 5..=50).
     #[serde(default)]
     pub snapshot_ms: Option<u64>,
+    /// Порог подсказки о большом контексте сессии, токенов (M8.5 §3 п. 4,
+    /// [`context_hint::HINT_TOKENS`]; 0 — выключено).
+    #[serde(default)]
+    pub context_hint_tokens: Option<u64>,
+    /// Запросов между подсказками о контексте ([`context_hint::HINT_EVERY`], 1..=1000).
+    #[serde(default)]
+    pub context_hint_every: Option<u32>,
 }
 
 /// Предел `hooks.holdout`: контрольная группа — не больше половины сессий (M6 §12).
@@ -313,6 +327,8 @@ impl ClientKeys {
             session_snapshot: self.session_snapshot.or(base.session_snapshot),
             snapshot_tail_kb: self.snapshot_tail_kb.or(base.snapshot_tail_kb),
             snapshot_ms: self.snapshot_ms.or(base.snapshot_ms),
+            context_hint_tokens: self.context_hint_tokens.or(base.context_hint_tokens),
+            context_hint_every: self.context_hint_every.or(base.context_hint_every),
         }
     }
 }
@@ -393,6 +409,25 @@ impl Settings {
             .snapshot_ms
             .filter(|v| SNAPSHOT_MS_RANGE.contains(v))
             .unwrap_or(SNAPSHOT_MS)
+    }
+
+    /// `hooks.context_hint_tokens` (M8.5 §3 п. 4): порог подсказки о контексте, не больше
+    /// [`context_hint::HINT_TOKENS_MAX`]; нет ключа или вне предела — [`context_hint::HINT_TOKENS`];
+    /// 0 — подсказки нет.
+    pub fn context_hint_tokens(&self) -> u64 {
+        self.keys
+            .context_hint_tokens
+            .filter(|v| *v <= context_hint::HINT_TOKENS_MAX)
+            .unwrap_or(context_hint::HINT_TOKENS)
+    }
+
+    /// `hooks.context_hint_every` в [`context_hint::HINT_EVERY_RANGE`], вне диапазона —
+    /// [`context_hint::HINT_EVERY`].
+    pub fn context_hint_every(&self) -> u32 {
+        self.keys
+            .context_hint_every
+            .filter(|v| context_hint::HINT_EVERY_RANGE.contains(v))
+            .unwrap_or(context_hint::HINT_EVERY)
     }
 
     /// Жёсткий срок снимка в хуке — [`Settings::snapshot_ms`]; отладочная сборка или фича

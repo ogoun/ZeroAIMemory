@@ -198,8 +198,9 @@ fn transcript_of(inp: &Input) -> Option<PathBuf> {
 /// Журнал агента сессии: `transcript_path` входа хука; у Kimi Code (M8: во входе 2.7.3 его нет)
 /// — журнал прежнего снимка этой сессии (`snapst-*`), иначе поиск по индексу сессий Kimi
 /// ([`super::snapshot::kimi::find_wire`]). Вызывается только в потоке снимка `checkpoint`
-/// ([`spawn_checkpoint`]): чтение индекса — не на пути сетевой части хука.
-fn transcript_for(env: &Env, inp: &Input) -> Option<PathBuf> {
+/// ([`spawn_checkpoint`]) и в потоке оценки контекста `prompt` ([`super::context_hint`], M8.5):
+/// чтение индекса — не на пути сетевой части хука.
+pub(super) fn transcript_for(env: &Env, inp: &Input) -> Option<PathBuf> {
     if let Some(t) = transcript_of(inp) {
         return Some(t);
     }

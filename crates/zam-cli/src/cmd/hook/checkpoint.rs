@@ -15,8 +15,13 @@
 //! содержит «запиши gotcha/failure с error_regex: <ошибка> (правки: <файлы>)» ([`fix_line`]) и
 //! приходит, даже если в память уже писали другое.
 //! `stop_hook_active == true` — ничего. Вывод — `{"decision": "block", "reason": …}`.
-//! На `PreCompact` — пусто (fix round 1, m-3: ⚠️ поддержку контекста на `PreCompact` у агентов
-//! проверить на машине владельца).
+//! На `PreCompact` у Claude Code (M8.5 §3 п. 3, «сжатие с опорой на память») — простой текст
+//! [`compact_instruction`]: Claude Code берёт stdout `PreCompact` как инструкцию для сводки
+//! сжатия (сверено с документацией хуков Claude Code 2.1). Сводка короткая — цель, решения,
+//! открытые вопросы; состояние работы передаст память; захваченные задачи с `next_step` —
+//! строками (из `GET /sessions/{id}` параллельно очередям и эпохе; сервер не ответил — без них).
+//! У Codex и Kimi Code на `PreCompact` — пусто (Codex берёт инструкцию из `compact_prompt`
+//! проектного `.codex/config.toml`, его пишет `zam init --compact`).
 //! M4.5: `PreCompact` пишет в журнал сессии `Ev::Compact {trigger}` (ключ `session_journal`);
 //! на `Stop` и `PreCompact` очередь изменённых файлов сессии уходит `POST /files/changed`
 //! параллельно с `GET /sessions/{id}` в том же бюджете ([`cache::flush_changed`]).
@@ -73,6 +78,58 @@ pub const REMINDER: &str = "ZeroAIMemory: в этой сессии были пр
 (MCP: memory_log), открытие, ловушку или провал — `zam log insight`. Если записывать нечего — \
 просто заверши работу.";
 
+/// Инструкция сводки сжатия (M8.5 §3 п. 3) — только `PreCompact` Claude Code (его простой
+/// stdout — инструкция для сводки; Codex берёт свою из `compact_prompt`, `zam init --compact`;
+/// Kimi Code вывода `PreCompact` не читает) при включённом `checkpoint`.
+fn compact_instruction_wanted(env: &Env, inp: &Input, s: &Settings) -> bool {
+    inp.event == "PreCompact" && env.agent == super::Agent::Claude && s.on(Kind::Checkpoint)
+}
+
+/// Основа инструкции сводки сжатия (M8.5 §3 п. 3) **[решение исполнителя M8.5]**: сводка —
+/// цель, решения, открытые вопросы и следующий шаг; подробности не пересказываются — состояние
+/// работы передаст память (пакет восстановления после сжатия); ссылки на записи — дословно.
+pub const COMPACT_INSTRUCTION: &str = "Сводка — короткая: цель пользователя, принятые решения и \
+ограничения, открытые вопросы, следующий шаг. Ход работы подробно не пересказывай: состояние \
+работы хранит память ZeroAIMemory и после сжатия передаст его сама (задачи с next_step, решения, \
+итог прошлой работы). Ссылки на записи памяти (k:…, i:…, c:…, n:…) сохрани дословно.";
+
+/// Задач в инструкции сводки.
+const COMPACT_TASKS_MAX: usize = 2;
+
+/// Инструкция сводки сжатия: [`COMPACT_INSTRUCTION`] и строки захваченных сессией задач
+/// `in_progress`/`blocked` из ответа `GET /sessions/{id}` (`claimed_tasks`, с `next_step` — сервер
+/// M8.5); заголовки и шаги — с маской секретов.
+pub fn compact_instruction(v: &Value) -> String {
+    let tasks: Vec<String> = v["claimed_tasks"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+        .iter()
+        .filter(|t| matches!(t["status"].as_str(), Some("in_progress" | "blocked")))
+        .filter_map(|t| {
+            let id = t["id"].as_str()?;
+            let one = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+            let title = shown_title(&one(t["title"].as_str().unwrap_or("")), 60);
+            Some(
+                match t["next_step"].as_str().filter(|s| !s.trim().is_empty()) {
+                    Some(n) => format!(
+                        "Задача в работе — k:{id} «{title}», next_step: «{}».",
+                        shown_title(&one(n), 160)
+                    ),
+                    None => format!(
+                        "Задача в работе — k:{id} «{title}»: в сводке назови её следующий шаг."
+                    ),
+                },
+            )
+        })
+        .take(COMPACT_TASKS_MAX)
+        .collect();
+    std::iter::once(COMPACT_INSTRUCTION.to_string())
+        .chain(tasks)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// Строка про next_step захваченных задач `in_progress` (до 3); пусто — таких нет.
 pub fn task_line(v: &serde_json::Value) -> Option<String> {
     let items: Vec<String> = v["claimed_tasks"]
@@ -110,6 +167,12 @@ pub fn run(env: &Env, inp: &Input, s: &Settings) -> Output {
 /// Журнал, очереди и напоминание (см. модуль).
 fn checkpoint(env: &Env, inp: &Input, s: &Settings) -> Output {
     let session = inp.session_id.as_deref();
+    // Kimi Code (M8.5): сжатие посреди хода — пакет восстановления со следующим `prompt`
+    if matches!(inp.event.as_str(), "PreCompact" | "PostCompact")
+        && let Some(id) = session
+    {
+        super::deferred::mark_compacted(env, id);
+    }
     if inp.event == "PreCompact"
         && let Some(id) = session
         && s.flag_on(Flag::SessionJournal)
@@ -174,11 +237,17 @@ fn checkpoint_net(
     epoch: Option<&str>,
 ) -> Output {
     let session = inp.session_id.as_deref();
-    if remind.is_none() && !queued && !tokens && epoch.is_none() {
+    // инструкция сводки сжатия (M8.5 §3 п. 3): `PreCompact` Claude Code
+    let precompact = compact_instruction_wanted(env, inp, s);
+    if remind.is_none() && !queued && !tokens && epoch.is_none() && !precompact {
         return Output::Empty;
     }
     let Some(client) = env.client() else {
-        return Output::Empty;
+        return if precompact {
+            Output::plain(&compact_instruction(&Value::Null))
+        } else {
+            Output::Empty
+        };
     };
     std::thread::scope(|sc| {
         // влияние диффа — в своём потоке параллельно с `GET /sessions/{id}`, со своим сроком;
@@ -232,6 +301,25 @@ fn checkpoint_net(
                     None => Vec::new(),
                 };
                 reminder(env, &client, id, sh, fix, lines)
+            }
+            // `GET /sessions/{id}` — параллельно очередям и эпохе, в том же бюджете; сервер не
+            // ответил — инструкция без строки задачи и без строки в `hooks.log`: запрос
+            // необязательный, а сбой сети и эпохи журнал уже называет **[решение исполнителя
+            // M8.5]**
+            None if precompact => {
+                let v = session
+                    .and_then(|id| {
+                        client
+                            .get(&format!("/sessions/{}", encode_segment(id)), &[])
+                            .and_then(read_json)
+                            .ok()
+                    })
+                    .unwrap_or(Value::Null);
+                // контрольная группа A/B (M6 §12): маркер — только по ответу сервера
+                if v.is_object() {
+                    cache::note_holdout(env, session, &v);
+                }
+                Output::plain(&compact_instruction(&v))
             }
             None => Output::Empty,
         };
@@ -553,6 +641,33 @@ mod tests {
         assert_eq!(f.len(), IMPACT_FILES_MAX);
         assert_eq!(f[0]["path"], "f29.rs");
         assert!(impact_files(&[], &[]).is_empty());
+    }
+
+    /// M8.5: инструкция сводки — основа и до двух задач в работе (с `next_step` или просьбой его
+    /// назвать); открытые и закрытые — мимо; сервер не ответил — только основа.
+    #[test]
+    fn compact_instruction_lines() {
+        assert_eq!(compact_instruction(&Value::Null), COMPACT_INSTRUCTION);
+        let v = json!({"claimed_tasks": [
+            {"id": "01A", "title": "Вход\nпо токену", "status": "in_progress",
+             "next_step": "дописать  тест"},
+            {"id": "01B", "title": "Открытая", "status": "open"},
+            {"id": "01C", "title": "Блокер", "status": "blocked"},
+            {"id": "01D", "title": "Третья", "status": "in_progress"},
+        ]});
+        let t = compact_instruction(&v);
+        let lines: Vec<&str> = t.lines().collect();
+        assert_eq!(lines.len(), 3, "{t}");
+        assert_eq!(lines[0], COMPACT_INSTRUCTION);
+        assert!(
+            lines[1].contains("k:01A") && lines[1].contains("next_step: «дописать тест»"),
+            "{t}"
+        );
+        assert!(
+            lines[2].contains("k:01C") && lines[2].contains("следующий шаг"),
+            "{t}"
+        );
+        assert!(!t.contains("01B") && !t.contains("01D"), "{t}");
     }
 
     /// Строки влияния: символ — `путь#символ`, заголовок — до 60 символов в одну строку, не

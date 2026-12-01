@@ -243,6 +243,8 @@ fn digest_net(
                 )
         });
     let solution = env.solution.as_ref().map(|x| x.id.clone());
+    // напоминание о буфере изменений у ключевой точки (M8.5 §3 п. 6) — свой поток
+    let changes_note = crate::cmd::changes::note::spawn(env, source);
     // `recovery` выключен в клиенте: `source` к серверу не уходит — эпоху начинает хук сам
     let epoch_source = matches!(source, Some("compact" | "resume" | "clear"))
         && s.client.get(Flag::Recovery) == Some(false);
@@ -422,6 +424,9 @@ fn digest_net(
         summary(&now)
     };
     let text = v["text"].as_str().unwrap_or_default();
+    // M8.5 §3 п. 6: строка о буфере изменений — перед дайджестом сервера
+    let text = crate::cmd::changes::note::with_note(changes_note, env, text);
+    let text = text.as_str();
     // строка о старом сроке хука запроса — первой: обрезка канала её не снимет
     let head = match stale {
         Some(line) if text.trim().is_empty() => line.to_string(),

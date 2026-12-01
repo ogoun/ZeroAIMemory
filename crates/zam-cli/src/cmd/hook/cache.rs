@@ -1469,6 +1469,9 @@ fn gc_ttl(n: &str) -> Option<Duration> {
         || (n.starts_with(super::snapshot_queue::END_MARK_PREFIX) && n.ends_with(".json"))
         // срок хука запроса у агента, закреплённый за сессией (M8.4 §3)
         || (n.starts_with(super::agent_timeout::PIN_PREFIX) && n.ends_with(".json"))
+        // счётчик подсказки о большом контексте (M8.5 §3 п. 4) и метка сжатия Kimi (M8.5)
+        || (n.starts_with(super::context_hint::PREFIX) && n.ends_with(".json"))
+        || (n.starts_with(super::deferred::COMPACT_PREFIX) && n.ends_with(".json"))
         // привязка `zam mcp` к сессии (M6 §7.1): pid агента, перезаписывается каждым стартом
         || (n.starts_with(super::binding::BINDING_PREFIX) && n.ends_with(".json"));
     if session_file {
@@ -1489,7 +1492,8 @@ fn gc_ttl(n: &str) -> Option<Duration> {
 
 /// Удаляет файлы сессий (`shown-*.json`, `edits-*`, `events-*.jsonl`, `changed-*.jsonl`,
 /// `tokens-*.jsonl`, снимок сессии `snapst-*.json` и `snapq-*.json`, метки отложенного конца
-/// `endq-*.json`, срок хука запроса `hookto-*.json`) и привязки `agent-*.json` (M6 §7.1) старше
+/// `endq-*.json`, срок хука запроса `hookto-*.json`, счётчик подсказки о контексте
+/// `ctxhint-*.json`, метка сжатия Kimi `kcompact-*.json`) и привязки `agent-*.json` (M6 §7.1) старше
 /// [`SHOWN_TTL`], очереди `spawn-*.json`
 /// старше [`SPAWN_FILE_TTL`] и временные `.*.tmp` и замки старше [`TMP_TTL`].
 ///

@@ -324,6 +324,11 @@ enum Cmd {
         #[command(subcommand)]
         cmd: ReleaseCmd,
     },
+    /// Буфер изменений: записи changelog с выпуска — в раздел CHANGELOG.md и долг документации
+    Changes {
+        #[command(subcommand)]
+        cmd: ChangesCmd,
+    },
     /// Кэш выжимок: сохранить выжимку с источниками, список, карточка, удаление
     Cache {
         #[command(subcommand)]
@@ -410,6 +415,12 @@ enum Cmd {
         /// Внести файлы подключения, не отслеживаемые git, в .git/info/exclude
         #[arg(long)]
         exclude_local: bool,
+        /// Порог сжатия контекста агента: auto (150000) или число токенов (100000–1000000; 150k).
+        /// Claude — autoCompactWindow в .claude/settings.json, Codex — .codex/config.toml, Kimi —
+        /// max_input_size в ~/.kimi-code/config.toml (общий для всех проектов — с согласием).
+        /// Без флага пороги не меняются
+        #[arg(long, value_parser = cmd::init::compact::parse)]
+        compact: Option<cmd::init::compact::Compact>,
     },
     /// Полный протокол работы агента с памятью (Markdown)
     Guide {
@@ -1362,6 +1373,41 @@ enum ReleaseCmd {
         solution: Option<String>,
         #[command(flatten)]
         page: cmd::Paging,
+        #[command(flatten)]
+        common: Common,
+    },
+}
+
+#[derive(Subcommand)]
+enum ChangesCmd {
+    /// Сбросить буфер: записи changelog с выпуска — раздел [Unreleased] (Keep a Changelog) и
+    /// документы к пересмотру
+    ///
+    /// В ключевой точке (выпуск, слияние ветки, конец этапа, просьба человека): текст записей
+    /// дословно, без модели. Без --write — Markdown в stdout; с --write — вставка в
+    /// `## [Unreleased]` журнала (повторный запуск записи не дублирует: метка
+    /// `<!-- zam:c:<id> -->`).
+    Flush {
+        /// С какой точки: версия релиза решения, git-тег, дата YYYY-MM-DD или RFC 3339, all (по
+        /// умолчанию — последний релиз решения, релизов нет — весь журнал)
+        #[arg(long)]
+        since: Option<String>,
+        /// Внести раздел в журнал изменений (без пути — CHANGELOG.md в корне проекта)
+        #[arg(long, value_name = "ФАЙЛ", num_args = 0..=1, default_missing_value = "")]
+        write: Option<String>,
+        /// Показать и записи, уже внесённые в журнал (их долг документации — снова)
+        #[arg(long)]
+        all_entries: bool,
+        /// Без раздела «Документы к пересмотру»
+        #[arg(long)]
+        no_docs: bool,
+        /// Документы к пересмотру — и записи своего времени (имя с даты или номера NNNN-,
+        /// CHANGELOG, HISTORY, NEWS, RELEASES)
+        #[arg(long, conflicts_with = "no_docs")]
+        all_docs: bool,
+        /// GUID решения (иначе agent_solution_id из solution.toml)
+        #[arg(long)]
+        solution: Option<String>,
         #[command(flatten)]
         common: Common,
     },
@@ -2372,6 +2418,7 @@ fn dispatch(c: Cmd) -> Result<(), CliError> {
             url_to,
             block_to,
             exclude_local,
+            compact,
         } => cmd::init::run(cmd::init::Opts {
             name,
             id,
@@ -2385,6 +2432,7 @@ fn dispatch(c: Cmd) -> Result<(), CliError> {
             url_to,
             block_to,
             exclude_local,
+            compact,
         }),
         Cmd::Guide { lang, common } => cmd::guide::run(&cmd::connect(&common)?, &lang),
         Cmd::Mcp { common } => cmd::mcp::run(cmd::connect(&common)?),
@@ -2692,6 +2740,30 @@ fn dispatch(c: Cmd) -> Result<(), CliError> {
                     common,
                 },
         } => cmd::release::list(&cmd::connect(&common)?, solution.as_deref(), page),
+        Cmd::Changes {
+            cmd:
+                ChangesCmd::Flush {
+                    since,
+                    write,
+                    all_entries,
+                    no_docs,
+                    all_docs,
+                    solution,
+                    common,
+                },
+        } => {
+            let o = cmd::changes::Flush {
+                since: since.as_deref(),
+                write: write
+                    .as_deref()
+                    .map(|p| (!p.is_empty()).then_some(std::path::Path::new(p))),
+                all_entries,
+                no_docs,
+                all_docs,
+                solution: solution.as_deref(),
+            };
+            cmd::changes::flush(&cmd::connect(&common)?, &o)
+        }
         Cmd::Link { args, common } => match args.as_slice() {
             [rm, id] if rm == "rm" => cmd::link::remove(&cmd::connect(&common)?, id),
             [src, kind, dst] => cmd::link::create(&cmd::connect(&common)?, src, kind, dst),

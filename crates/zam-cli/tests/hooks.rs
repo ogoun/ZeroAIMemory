@@ -510,6 +510,17 @@ fn empty(o: &Output) {
     assert_eq!(ok(o).trim(), "", "ожидалась тишина");
 }
 
+/// Вывод `checkpoint` на `PreCompact` Claude Code (M8.5 §3 п. 3): тишина или инструкция сводки
+/// сжатия — простой текст, не JSON (прочие проверки тишины этих тестов — о снимке и эпохе).
+fn compact_quiet(o: &Output) {
+    let out = ok(o);
+    let t = out.trim();
+    assert!(
+        t.is_empty() || (t.starts_with("Сводка — короткая:") && !t.starts_with('{')),
+        "ожидалась тишина или инструкция сводки: {t}"
+    );
+}
+
 /// Начало строки агенту, когда `/recall` старта не удался (аудит 3, A19).
 const UNAVAILABLE: &str = "ZeroAIMemory: сервер памяти ";
 
@@ -1278,7 +1289,8 @@ fn checkpoint_reminds_once_and_respects_stop_hook_active() {
         "{v}"
     );
     empty(&stop("cp-1", false));
-    // PreCompact — всегда тишина (m-3); сервер выключен — тишина
+    // PreCompact — без напоминания (m-3; с M8.5 у Claude Code — инструкция сводки); сервер
+    // выключен — тишина
     start_s("cp-2");
     p.hook("pre-tool", &write_ev(&p, "cp-2", "a.txt"));
     let pc = p.ev(
@@ -1286,7 +1298,7 @@ fn checkpoint_reminds_once_and_respects_stop_hook_active() {
         "cp-2",
         json!({"trigger": "auto", "custom_instructions": ""}),
     );
-    empty(&p.hook("checkpoint", &pc));
+    compact_quiet(&p.hook("checkpoint", &pc));
     let st = p.ev("Stop", "cp-2", json!({"stop_hook_active": false}));
     empty(
         &p.hook_at(DEAD, "checkpoint", "claude", st.to_string().as_bytes())
@@ -4742,7 +4754,7 @@ fn checkpoint_precompact_new_epoch_in_hook_budget() {
     for i in 0..3 {
         let ev = pc(&q, &format!("ps-{}", i + 1));
         let (o, d) = q.hook_at(&slow, "checkpoint", "claude", ev.as_bytes());
-        empty(&o);
+        compact_quiet(&o);
         slow_times.push(d);
     }
     let best = *slow_times.iter().min().unwrap();
@@ -4780,7 +4792,7 @@ fn checkpoint_precompact_new_epoch_in_hook_budget() {
         let mut calls = 0;
         loop {
             let (o, d) = p.hook_at(&url, "checkpoint", "claude", pc(&p, s).as_bytes());
-            empty(&o);
+            compact_quiet(&o);
             assert!(d <= max_for("checkpoint"), "checkpoint {d:?}");
             calls += 1;
             let m = EpochMisses::of(&p.log()).since(before);
@@ -4824,7 +4836,7 @@ fn checkpoint_precompact_new_epoch_in_hook_budget() {
     let before = EpochMisses::of(&p.log());
     for n in 1..=2 {
         let ev: Value = serde_json::from_str(&pc(&p, "pe-2")).unwrap();
-        empty(&p.hook("checkpoint", &ev));
+        compact_quiet(&p.hook("checkpoint", &ev));
         assert_eq!(p.session("pe-2")["seen_epoch"], n, "{}", p.log());
     }
     let st = p.ev("Stop", "pe-2", json!({"stop_hook_active": false}));
@@ -4858,7 +4870,7 @@ fn old_server_new_epoch_400_silent() {
     // содержимое (ответ 400 разобран молча) — со щедрым бюджетом: с бюджетом продукта занятая
     // машина давала вместо ответа срок запроса; заглушка отвечает сразу — время то же
     let (o, d) = p.hook_content(&url, "checkpoint", "claude", pc.to_string().as_bytes());
-    empty(&o);
+    compact_quiet(&o);
     assert!(d <= max_for("checkpoint"), "checkpoint {d:?}");
     let sent = seen.lock().unwrap().clone();
     let posts: Vec<&Value> = sent
@@ -4892,7 +4904,7 @@ fn old_server_new_epoch_400_silent() {
         json!({"trigger": "manual", "custom_instructions": ""}),
     );
     let (o, _) = p.hook_content(&url, "checkpoint", "claude", pc.to_string().as_bytes());
-    empty(&o);
+    compact_quiet(&o);
     let log = p.log();
     assert!(
         log.contains("sessions(new_epoch): HTTP 400") || log.contains(zam_core::HOOK_BUDGET_SPENT),
@@ -4994,7 +5006,7 @@ fn compact_resets_seen() {
     );
     // промахи считаются только у двух вызовов ниже (не у `startup` до чтения)
     let log_before = p.log();
-    empty(&p.hook("checkpoint", &pc));
+    compact_quiet(&p.hook("checkpoint", &pc));
     p.hook(
         "session-start",
         &p.ev("SessionStart", s, json!({"source": "compact"})),
@@ -6085,7 +6097,7 @@ fn snapshot_bad_path_is_silent() {
             ("PreCompact", json!({"trigger": "auto"})),
             ("SessionEnd", json!({"reason": "exit"})),
         ] {
-            empty(&hook_snap(
+            compact_quiet(&hook_snap(
                 &p,
                 "checkpoint",
                 &snap_ev(&p, event, &s, t, extra),
@@ -6108,7 +6120,7 @@ fn snapshot_bad_path_is_silent() {
         &junk,
         json!({"trigger": "auto"}),
     );
-    empty(&hook_snap(&p, "checkpoint", &pc));
+    compact_quiet(&hook_snap(&p, "checkpoint", &pc));
     assert!(snap_file(&p, "snapq", "bp-junk").is_none());
     assert!(puts(&seen).is_empty());
     let log = p.log();
@@ -6514,7 +6526,7 @@ fn old_server_three_attempts_then_queue() {
     for i in 0..5 {
         append_lines(&t, &[cl_user(s, &format!("запрос {}", i + 1))]);
         let pc = snap_ev(&p, "PreCompact", s, &t, json!({"trigger": "auto"}));
-        empty(&hook_snap(&p, "checkpoint", &pc));
+        compact_quiet(&hook_snap(&p, "checkpoint", &pc));
     }
     assert_eq!(puts(&seen).len(), 3, "{}", p.log());
     let q = snap_file(&p, "snapq", s).expect("снимок в очереди");
@@ -6546,7 +6558,7 @@ fn snapshot_missing_session_attempts_limit() {
     for i in 0..12 {
         append_lines(&t, &[cl_user(s, &format!("запрос {}", i + 1))]);
         let pc = snap_ev(&p, "PreCompact", s, &t, json!({"trigger": "auto"}));
-        empty(&hook_snap(&p, "checkpoint", &pc));
+        compact_quiet(&hook_snap(&p, "checkpoint", &pc));
     }
     assert_eq!(puts(&seen).len(), 10, "{}", p.log());
     let q = snap_file(&p, "snapq", s).expect("снимок в очереди");
@@ -6592,7 +6604,7 @@ fn snapshot_old_server_counter_kept() {
     write_lines(&t, &[cl_user(s, "запрос 0")]);
     // очередь прежнего клиента: без поля `missing`, две попытки старому серверу
     let pc = snap_ev(&p, "PreCompact", s, &t, json!({"trigger": "auto"}));
-    empty(&hook_snap(&p, "checkpoint", &pc));
+    compact_quiet(&hook_snap(&p, "checkpoint", &pc));
     let f = p.session_file("snapq", s, ".json").expect("очередь");
     let mut q: Value = serde_json::from_slice(&std::fs::read(&f).unwrap()).unwrap();
     q.as_object_mut().unwrap().remove("missing");
@@ -6602,7 +6614,7 @@ fn snapshot_old_server_counter_kept() {
     for i in 0..3 {
         append_lines(&t, &[cl_user(s, &format!("запрос {}", i + 1))]);
         let pc = snap_ev(&p, "PreCompact", s, &t, json!({"trigger": "auto"}));
-        empty(&hook_snap(&p, "checkpoint", &pc));
+        compact_quiet(&hook_snap(&p, "checkpoint", &pc));
     }
     assert_eq!(puts(&seen).len(), before + 1, "{}", p.log());
     let q = snap_file(&p, "snapq", s).expect("очередь");
@@ -6768,7 +6780,7 @@ fn switch_off_never_opens_transcript() {
     std::fs::write(format!("{}.stall-ms", t.display()), "4000").unwrap();
     let pc = snap_ev(&p, "PreCompact", "off-on", &t, json!({"trigger": "auto"}));
     let t0 = Instant::now();
-    empty(&hook_snap(&p, "checkpoint", &pc));
+    compact_quiet(&hook_snap(&p, "checkpoint", &pc));
     assert!(
         t0.elapsed() >= Duration::from_millis(3900),
         "подмена не сработала: {:?}",
@@ -6798,7 +6810,7 @@ fn switch_off_never_opens_transcript() {
     ] {
         let t0 = Instant::now();
         let o = hook_snap(&p, "checkpoint", &snap_ev(&p, event, s, &t, extra));
-        empty(&quick(o, t0, event));
+        compact_quiet(&quick(o, t0, event));
     }
     for src in ["compact", "startup"] {
         let ss = snap_ev(&p, "SessionStart", "off-2", &t, json!({"source": src}));
@@ -6833,7 +6845,7 @@ fn queue_file_mode_0600() {
     let t = transcript_path(&p, s);
     write_lines(&t, &[cl_user(s, "запрос")]);
     let pc = snap_ev(&p, "PreCompact", s, &t, json!({"trigger": "auto"}));
-    empty(&hook_snap(&p, "checkpoint", &pc));
+    compact_quiet(&hook_snap(&p, "checkpoint", &pc));
     for prefix in ["snapq", "snapst"] {
         let f = p.session_file(prefix, s, ".json").expect(prefix);
         let mode = std::fs::metadata(&f).unwrap().permissions().mode() & 0o777;
@@ -6929,7 +6941,7 @@ fn ev_snapshot_metadata_only() {
         ],
     );
     let pc = snap_ev(&p, "PreCompact", s, &t, json!({"trigger": "auto"}));
-    empty(&hook_snap(&p, "checkpoint", &pc));
+    compact_quiet(&hook_snap(&p, "checkpoint", &pc));
     let evs: Vec<Value> = events(&p, s)
         .into_iter()
         .filter(|e| e["ev"] == "snapshot")
@@ -7101,11 +7113,11 @@ fn rejected_snapshot_dropped_next_sent() {
     let t = transcript_path(&p, s);
     write_lines(&t, &[cl_user(s, "запрос 1")]);
     let pc = snap_ev(&p, "PreCompact", s, &t, json!({"trigger": "auto"}));
-    empty(&hook_snap(&p, "checkpoint", &pc));
+    compact_quiet(&hook_snap(&p, "checkpoint", &pc));
     assert!(snap_file(&p, "snapq", s).is_none(), "{}", p.log());
     assert!(p.log().contains("отброшен: HTTP 413"), "{}", p.log());
     append_lines(&t, &[cl_user(s, "запрос 2")]);
-    empty(&hook_snap(&p, "checkpoint", &pc));
+    compact_quiet(&hook_snap(&p, "checkpoint", &pc));
     let got = puts(&seen);
     assert_eq!(got.len(), 2, "{}", p.log());
     assert_eq!(prompts_of(&got[1].1), ["запрос 1", "запрос 2"]);
@@ -7135,7 +7147,7 @@ fn queued_snapshot_sent_without_new_one() {
             .write_stdin(ev.to_string().into_bytes())
             .output()
             .unwrap();
-        empty(&o);
+        compact_quiet(&o);
     };
     // `Stop` раньше 60 с — задания снимка нет, очередь уходит сама
     at(&up, &stop);
@@ -7198,7 +7210,7 @@ fn queue_lock_and_size_limit() {
         .write_stdin(pc.to_string().into_bytes())
         .output()
         .unwrap();
-    empty(&o);
+    compact_quiet(&o);
     let q = p.session_file("snapq", s, ".json").expect("очередь");
     let name = q.file_name().unwrap().to_str().unwrap().to_string();
     let lock = q.with_file_name(format!(".{name}.lock"));
@@ -7402,7 +7414,7 @@ fn late_post_compact_not_counted() {
     write_lines(&t, &[cl_user(s, "запрос перед сжатием")]);
     // удавшийся снимок до сжатия (`ok_at` свежий): опоздавшая попытка не должна менять повод
     let pre = snap_ev(&p, "PreCompact", s, &t, json!({"trigger": "auto"}));
-    empty(&hook_snap(&p, "checkpoint", &pre));
+    compact_quiet(&hook_snap(&p, "checkpoint", &pre));
     assert_eq!(puts(&seen).len(), 1, "{}", p.log());
     let stall = format!("{}.stall-ms", t.display());
     std::fs::write(&stall, STALL_MS).unwrap();
@@ -7461,7 +7473,7 @@ fn put_limit_case(name: &str, put_delay: Duration, put_stall: bool) -> (String, 
     let t0 = Instant::now();
     let o = c.output().unwrap();
     let d = t0.elapsed();
-    empty(&o);
+    compact_quiet(&o);
     (p.log(), d, snap_file(&p, "snapq", s).is_some())
 }
 
@@ -7528,7 +7540,7 @@ fn slow_log_case(name: &str, until_ms: &str) -> (Proj, String, Duration, bool) {
             ("ZAM_TEST_SNAPSHOT_PUT_MS", "10000"),
         ],
     );
-    empty(&o);
+    compact_quiet(&o);
     let (log, queued) = (p.log(), snap_file(&p, "snapq", s).is_some());
     (p, log, times.inner, queued)
 }
@@ -7609,7 +7621,7 @@ fn snapshot_unreadable_transcript_is_logged() {
         .open(&t)
         .unwrap();
     let pc = snap_ev(&p, "PreCompact", s, &t, json!({"trigger": "auto"}));
-    empty(&hook_snap(&p, "checkpoint", &pc));
+    compact_quiet(&hook_snap(&p, "checkpoint", &pc));
     drop(held);
     let log = p.log();
     assert_eq!(
@@ -7808,7 +7820,7 @@ fn snapshot_queue_written_before_state() {
     let t0 = Instant::now();
     let o = c.output().unwrap();
     let d = t0.elapsed();
-    empty(&o);
+    compact_quiet(&o);
     // третье ревью 599c933: хук выходит по своему пределу (срок снимка 500 мс + срок `PUT` 60 мс
     // + запас 50 мс от запуска потока), а не досиживает бюджет 30 с вслед за потоком. Время —
     // первым: проснувшийся поток дописал бы `snapst-*`, и проверка ниже упала бы на артефакте
@@ -9056,4 +9068,458 @@ fn prompt_deep_room_in_output_limit() {
         b["output_limit"],
         json!({"unit": "bytes", "max": 7500 - pending.len() - 2})
     );
+}
+
+// ---- M8.5: «Чистый контекст» ----
+
+/// Запрос к API тестового сервера (`session` — `X-Zam-Session`): статус и тело.
+fn api_call(
+    p: &Proj,
+    method: &str,
+    path: &str,
+    body: Value,
+    session: Option<&str>,
+) -> (u16, Value) {
+    let url = format!("{}/api/v1{path}", p.url);
+    let auth = format!("Bearer {}", p.token);
+    let a = http();
+    let rq = match method {
+        "PUT" => a.put(&url),
+        "PATCH" => a.patch(&url),
+        _ => a.post(&url),
+    };
+    let mut rq = rq.header("Authorization", &auth);
+    if let Some(s) = session {
+        rq = rq.header("X-Zam-Session", s);
+    }
+    let r = rq
+        .content_type("application/json")
+        .send(body.to_string())
+        .unwrap();
+    let status = r.status().as_u16();
+    let text = r.into_body().read_to_string().unwrap_or_default();
+    (status, serde_json::from_str(&text).unwrap_or(Value::Null))
+}
+
+/// Решение `G` в реестре сервера (как после `zam init`).
+fn register_solution(p: &Proj) {
+    let (st, v) = api_call(
+        p,
+        "POST",
+        "/solutions",
+        json!({"agent_solution_id": G, "name": "Хуки"}),
+        None,
+    );
+    assert!(st < 300, "{st}: {v}");
+}
+
+/// Прошлая сессия `old` решения: запись changelog её ревизией, снимок с запросом и файлом,
+/// отметка конца (как после `/clear`); id записи.
+fn past_session(p: &Proj) -> String {
+    register_solution(p);
+    let (st, v) = api_call(
+        p,
+        "POST",
+        "/sessions",
+        json!({"id": "old", "agent": "claude-code", "solution": G}),
+        None,
+    );
+    assert!(st < 300, "{st}: {v}");
+    let (st, v) = api_call(
+        p,
+        "POST",
+        &format!("/spaces/{G}/entries"),
+        json!({"kind": "changelog", "title": "Вход по токену", "data": {"kind": "feat"}}),
+        Some("old"),
+    );
+    assert_eq!(st, 201, "{v}");
+    let id = v["id"].as_str().unwrap().to_string();
+    let now = jiff::Timestamp::now().to_string();
+    let (st, v) = api_call(
+        p,
+        "PUT",
+        "/sessions/old/snapshot",
+        json!({"taken_at": now, "trigger": "session_end", "agent": "claude",
+               "status": "complete", "skipped": 0,
+               "data": {"prompts": ["сделай вход по токену"], "files": ["src/auth.rs"]}}),
+        Some("old"),
+    );
+    assert!(st < 300, "{st}: {v}");
+    let (st, v) = api_call(p, "PATCH", "/sessions/old", json!({"ended": true}), None);
+    assert!(st < 300, "{st}: {v}");
+    id
+}
+
+/// M8.5 §3 п. 1: `SessionStart` новой сессии после `/clear` (Claude Code) и после сжатия
+/// (`compact`, Codex) — раздел «Прошлая работа» в выводе хука: запрос прошлой сессии, её запись
+/// и файл; после `resume` — без раздела.
+#[test]
+fn session_start_clear_and_compact_bring_past_work() {
+    let _g = serial();
+    let (url, tok) = start("fresh-start");
+    let p = Proj::new("fresh-start", &url, &tok);
+    let c = past_session(&p);
+    for (agent, session, source) in [("claude", "new-c", "clear"), ("codex", "new-x", "compact")] {
+        let (o, _) = p.hook_roomy(
+            &p.url,
+            "session-start",
+            agent,
+            &p.ev("SessionStart", session, json!({"source": source})),
+        );
+        let text = context(&o, "SessionStart");
+        assert!(text.contains("### Прошлая работа"), "{agent}: {text}");
+        assert!(
+            text.contains("просили: «сделай вход по токену»"),
+            "{agent}: {text}"
+        );
+        assert!(
+            text.contains(&format!("c:{c} «Вход по токену»")),
+            "{agent}: {text}"
+        );
+        assert!(text.contains("файлы: src/auth.rs"), "{agent}: {text}");
+    }
+    let (o, _) = p.hook_roomy(
+        &p.url,
+        "session-start",
+        "claude",
+        &p.ev("SessionStart", "new-c", json!({"source": "resume"})),
+    );
+    let out = ok(&o);
+    assert!(!out.contains("Прошлая работа"), "{out}");
+}
+
+/// M8.5 §3 п. 1 (Kimi Code): `SessionStart` Kimi до модели не доходит — «Прошлая работа» приходит
+/// первым текстом первого `prompt` новой сессии (отложенный вывод), а не на stdout старта.
+#[test]
+fn kimi_past_work_with_first_prompt() {
+    let _g = serial();
+    let (url, tok) = start("fresh-kimi");
+    let p = Proj::new("fresh-kimi", &url, &tok);
+    let c = past_session(&p);
+    let kimi = p.repo.parent().unwrap().join("kimi");
+    let s = "session_fresh";
+    let defer = || p.session_file("defer", s, ".json");
+    let start_ev = kimi_ev(&p.repo, "SessionStart", s, json!({"source": "startup"}));
+    let o = until_hook_done(
+        &p,
+        "kimi: session-start",
+        &[TRIGGERS_NET, TRIGGERS_DEADLINE],
+        || hook_kimi(&p, "session-start", &start_ev, &kimi),
+        || defer().is_some(),
+    );
+    assert_eq!(ok(&o), "", "вывод SessionStart — в очереди сессии");
+    let o = hook_kimi(
+        &p,
+        "prompt",
+        &kimi_ev(
+            &p.repo,
+            "UserPromptSubmit",
+            s,
+            json!({"prompt": [{"type": "text", "text": "Продолжай вход"}], "is_steer": false}),
+        ),
+        &kimi,
+    );
+    let text = ok(&o);
+    assert!(text.contains("### Прошлая работа"), "{text}");
+    assert!(text.contains(&format!("c:{c} «Вход по токену»")), "{text}");
+    assert!(text.len() <= 7501, "{}", text.len());
+}
+
+/// M8.5 §3 п. 3: `PreCompact` Claude Code — простой текст (не JSON) — инструкция сводки:
+/// основа и захваченная задача в работе с `next_step`; у Codex — пусто.
+#[test]
+fn precompact_instruction_for_claude_only() {
+    let _g = serial();
+    let (url, tok) = start("precompact");
+    let p = Proj::new("precompact", &url, &tok);
+    register_solution(&p);
+    let s = "pc-1";
+    let (st, v) = api_call(
+        &p,
+        "POST",
+        "/sessions",
+        json!({"id": s, "agent": "claude-code", "solution": G}),
+        None,
+    );
+    assert!(st < 300, "{st}: {v}");
+    let (st, v) = api_call(
+        &p,
+        "POST",
+        &format!("/spaces/{G}/entries"),
+        json!({"kind": "task", "title": "Сделать вход", "data": {"next_step": "дописать тест входа"}}),
+        Some(s),
+    );
+    assert_eq!(st, 201, "{v}");
+    let k = v["id"].as_str().unwrap().to_string();
+    // в работу — правкой с `If-Match` ревизии 1
+    let r = http()
+        .patch(&format!("{}/api/v1/entries/{k}", p.url))
+        .header("Authorization", format!("Bearer {}", p.token))
+        .header("X-Zam-Session", s)
+        .header("If-Match", "1")
+        .content_type("application/json")
+        .send(json!({"status": "in_progress"}).to_string())
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    let (st, v) = api_call(
+        &p,
+        "POST",
+        &format!("/entries/{k}/claim"),
+        json!({}),
+        Some(s),
+    );
+    assert!(st < 300, "{st}: {v}");
+    let ev = p.ev(
+        "PreCompact",
+        s,
+        json!({"trigger": "auto", "custom_instructions": null}),
+    );
+    let (o, _) = p.hook_roomy(&p.url, "checkpoint", "claude", &ev);
+    let text = ok(&o);
+    assert!(
+        serde_json::from_str::<Value>(text.trim()).is_err(),
+        "простой текст: {text}"
+    );
+    assert!(text.starts_with("Сводка — короткая:"), "{text}");
+    assert!(
+        text.contains(&format!(
+            "k:{k} «Сделать вход», next_step: «дописать тест входа»"
+        )),
+        "{text}"
+    );
+    let (o, _) = p.hook_roomy(&p.url, "checkpoint", "codex", &ev);
+    assert_eq!(ok(&o), "", "Codex берёт инструкцию из compact_prompt");
+}
+
+/// Журнал Claude Code с последним `usage` ответа на `tokens` токенов контекста.
+fn claude_transcript(p: &Proj, tokens: u64) {
+    let line = json!({"type": "assistant", "message": {"usage": {
+        "input_tokens": 10, "cache_creation_input_tokens": 0,
+        "cache_read_input_tokens": tokens - 10, "output_tokens": 0}}});
+    std::fs::write(p.repo.join("t.jsonl"), format!("{line}\n")).unwrap();
+}
+
+/// M8.5 §3 п. 4: большой контекст (по `usage` журнала) — строка «контекст ~N тыс. токенов —
+/// `/clear`» последней в выводе `prompt` и `systemMessage` человеку (Claude Code); не чаще раза в
+/// `hooks.context_hint_every` запросов; ниже порога и у пересланного сообщения — нет; Codex —
+/// `/new`, без `systemMessage`.
+#[test]
+fn prompt_context_hint_cadence() {
+    let _g = serial();
+    let (url, tok) = start("ctx-hint");
+    let p = Proj::new("ctx-hint", &url, &tok);
+    std::fs::write(
+        p.home.join(".zeroaimemory/config.toml"),
+        "[code]\nauto = false\n\n[hooks]\ncontext_hint_every = 2\n",
+    )
+    .unwrap();
+    let prompt = |s: &str, text: &str| p.ev("UserPromptSubmit", s, json!({"prompt": text}));
+    let hint = |o: &Output| -> Option<String> {
+        let out = ok(o);
+        if out.trim().is_empty() {
+            return None;
+        }
+        hook_json(o)["systemMessage"].as_str().map(str::to_string)
+    };
+    claude_transcript(&p, 120_000);
+    let (o, _) = p.hook_roomy(&p.url, "prompt", "claude", &prompt("c1", "добавь вход"));
+    assert!(
+        !ok(&o).contains("контекст сессии"),
+        "ниже порога: {}",
+        ok(&o)
+    );
+    claude_transcript(&p, 210_500);
+    let (o, _) = p.hook_roomy(&p.url, "prompt", "claude", &prompt("c1", "добавь выход"));
+    let note = hint(&o).unwrap_or_else(|| panic!("нет systemMessage: {}", ok(&o)));
+    assert!(note.contains("контекст сессии ~210 тыс. токенов"), "{note}");
+    assert!(note.contains("`/clear`"), "{note}");
+    let text = context(&o, "UserPromptSubmit");
+    assert!(
+        text.trim_end().ends_with(note.as_str()),
+        "строка — последней: {text}"
+    );
+    // следующий запрос — без строки (раз в 2 запроса), через один — снова
+    let (o, _) = p.hook_roomy(&p.url, "prompt", "claude", &prompt("c1", "ещё"));
+    assert!(!ok(&o).contains("контекст сессии"), "{}", ok(&o));
+    let (o, _) = p.hook_roomy(&p.url, "prompt", "claude", &prompt("c1", "и ещё"));
+    assert!(hint(&o).is_some(), "{}", ok(&o));
+    // пересланное сообщение (уведомление фоновой задачи) — не запрос человека
+    let relayed = "<task-notification>\n<task-id>x</task-id>\n</task-notification>";
+    let (o, _) = p.hook_roomy(&p.url, "prompt", "claude", &prompt("c2", relayed));
+    assert!(!ok(&o).contains("контекст сессии"), "{}", ok(&o));
+    // Codex: журнал `token_count`, команда `/new`, без systemMessage
+    let line = json!({"type": "event_msg", "payload": {"type": "token_count", "info": {
+        "last_token_usage": {"input_tokens": 300_000, "output_tokens": 1000,
+                             "total_tokens": 301_000}}}});
+    std::fs::write(p.repo.join("t.jsonl"), format!("{line}\n")).unwrap();
+    let (o, _) = p.hook_roomy(&p.url, "prompt", "codex", &prompt("x1", "добавь вход"));
+    let v = hook_json(&o);
+    assert!(v.get("systemMessage").is_none(), "{v}");
+    let text = context(&o, "UserPromptSubmit");
+    assert!(
+        text.contains("~301 тыс. токенов") && text.contains("`/new`"),
+        "{text}"
+    );
+}
+
+/// M8.5 (Kimi Code, сжатие посреди хода): `PostCompact` ставит метку сессии, следующий `prompt`
+/// первым текстом несёт пакет восстановления — задачу сессии с `next_step` и «Прошлую работу»
+/// этой сессии; метка снята, ещё один запрос пакета не несёт; отложенная подсказка, ждавшая в
+/// очереди, приходит со следующим запросом.
+#[test]
+fn kimi_recovery_after_compaction_with_next_prompt() {
+    let _g = serial();
+    let (url, tok) = start("kimi-compact");
+    let p = Proj::new("kimi-compact", &url, &tok);
+    register_solution(&p);
+    let kimi = p.repo.parent().unwrap().join("kimi");
+    let s = "session_kc";
+    let ev = |e: &str, extra: Value| kimi_ev(&p.repo, e, s, extra);
+    let start_ev = ev("SessionStart", json!({"source": "startup"}));
+    until_hook_done(
+        &p,
+        "kimi: session-start",
+        &[TRIGGERS_NET, TRIGGERS_DEADLINE],
+        || hook_kimi(&p, "session-start", &start_ev, &kimi),
+        || session_status(&p, s) == 200,
+    );
+    let prompt = |text: &str| {
+        ev(
+            "UserPromptSubmit",
+            json!({"prompt": [{"type": "text", "text": text}], "is_steer": false}),
+        )
+    };
+    ok(&hook_kimi(&p, "prompt", &prompt("Начни вход"), &kimi));
+    // работа сессии: задача в работе с next_step, захвачена сессией; запись changelog
+    let (st, v) = api_call(
+        &p,
+        "POST",
+        &format!("/spaces/{G}/entries"),
+        json!({"kind": "task", "title": "Вход по токену", "data": {"next_step": "тест входа"}}),
+        Some(s),
+    );
+    assert_eq!(st, 201, "{v}");
+    let k = v["id"].as_str().unwrap().to_string();
+    let r = http()
+        .patch(&format!("{}/api/v1/entries/{k}", p.url))
+        .header("Authorization", format!("Bearer {}", p.token))
+        .header("X-Zam-Session", s)
+        .header("If-Match", "1")
+        .content_type("application/json")
+        .send(json!({"status": "in_progress"}).to_string())
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    let (st, v) = api_call(
+        &p,
+        "POST",
+        &format!("/entries/{k}/claim"),
+        json!({}),
+        Some(s),
+    );
+    assert!(st < 300, "{st}: {v}");
+    let (st, v) = api_call(
+        &p,
+        "POST",
+        &format!("/spaces/{G}/entries"),
+        json!({"kind": "changelog", "title": "Форма входа", "data": {"kind": "feat"}}),
+        Some(s),
+    );
+    assert_eq!(st, 201, "{v}");
+    // сжатие посреди хода: вывода нет, метка сессии есть
+    let o = hook_kimi(
+        &p,
+        "checkpoint",
+        &ev("PostCompact", json!({"trigger": "auto"})),
+        &kimi,
+    );
+    assert_eq!(ok(&o), "");
+    assert!(
+        p.session_file("kcompact", s, ".json").is_some(),
+        "метки нет"
+    );
+    let text = ok(&hook_kimi(&p, "prompt", &prompt("Продолжай"), &kimi));
+    assert!(
+        text.contains(&format!("k:{k}")) && text.contains("тест входа"),
+        "задача с next_step: {text}"
+    );
+    assert!(text.contains("### Прошлая работа"), "{text}");
+    assert!(text.contains("(kimi-code, эта сессия):"), "{text}");
+    assert!(text.contains("«Форма входа»"), "{text}");
+    assert!(text.len() <= 7501, "{}", text.len());
+    assert!(
+        p.session_file("kcompact", s, ".json").is_none(),
+        "метка снята"
+    );
+    let again = ok(&hook_kimi(&p, "prompt", &prompt("Ещё"), &kimi));
+    assert!(!again.contains("### Прошлая работа"), "{again}");
+}
+
+/// M8.5: пакет восстановления Kimi после сжатия — на месте отложенного вывода: при препроцессинге
+/// справке запроса остаётся 4500 байт (`output_limit` запроса), пакету — 3000 без разделителя;
+/// пакет — первым текстом, справка — за ним; отложенный вывод ждёт следующего запроса.
+#[test]
+fn kimi_recovery_room_next_to_deep_brief() {
+    let _g = serial();
+    let (url, seen) = preprocess_stub_digest(true, 5000, Duration::ZERO, "Дайджест.".into());
+    let k = Proj::new("kimi-rec-room", &url, "zam_x");
+    let kimi = k.repo.parent().unwrap().join("kimi-home");
+    std::fs::create_dir_all(&kimi).unwrap();
+    std::fs::write(
+        kimi.join("config.toml"),
+        "[[hooks]]\nevent = \"UserPromptSubmit\"\ncommand = \"zam hook prompt --agent kimi\"\n\
+         timeout = 130\n",
+    )
+    .unwrap();
+    write_preprocess(&k, &url, Some((true, 5000)));
+    let ev = |e: &str, extra: Value| kimi_ev(&k.repo, e, "rr-k", extra);
+    assert_eq!(
+        ok(&hook_kimi(
+            &k,
+            "session-start",
+            &ev("SessionStart", json!({"source": "startup"})),
+            &kimi
+        )),
+        ""
+    );
+    assert_eq!(
+        ok(&hook_kimi(
+            &k,
+            "checkpoint",
+            &ev("PreCompact", json!({"trigger": "auto"})),
+            &kimi
+        )),
+        ""
+    );
+    let text = json!([{"type": "text", "text": "почему квазар светит так ярко"}]);
+    let o = ok(&hook_kimi(
+        &k,
+        "prompt",
+        &ev("UserPromptSubmit", json!({ "prompt": text })),
+        &kimi,
+    ));
+    let rec = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|(m, p, b)| m == "POST" && p == "/api/v1/recall" && b["event"] == "recovery")
+        .map(|(_, _, b)| b.clone())
+        .expect("нет /recall(recovery)");
+    assert_eq!(rec["session_id"], "rr-k", "{rec}");
+    let max = rec["output_limit"]["max"].as_u64().unwrap();
+    assert!(max <= 3000 - 4, "{rec}");
+    let b = last_prompt(&seen);
+    assert_eq!(b["deep"], true, "{b}");
+    assert_eq!(b["output_limit"], json!({"unit": "bytes", "max": 4500}));
+    // пакет (заглушка отвечает подсказкой) — первым, справка — за ним; дайджест старта — в очереди
+    let (first, brief) = (o.find(HINT).unwrap(), o.find(BRIEF).unwrap());
+    assert!(first < brief, "{o}");
+    assert!(!o.contains("Дайджест."), "{o}");
+    let o = ok(&hook_kimi(
+        &k,
+        "prompt",
+        &ev("UserPromptSubmit", json!({ "prompt": text })),
+        &kimi,
+    ));
+    assert!(o.starts_with("Дайджест."), "{o}");
 }
