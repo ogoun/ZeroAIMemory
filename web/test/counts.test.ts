@@ -40,9 +40,10 @@ test('count_label_ru', () => {
   // «Код» — файлы карты кода, пространство — заметки
   assert.deepEqual([1, 3, 5].map((n) => countLabel('code', n)), ['1 файл', '3 файла', '5 файлов']);
   assert.deepEqual([1, 4, 11].map(notesLabel), ['1 заметка', '4 заметки', '11 заметок']);
-  // «Вопросы» с открытыми — «открыто N» в описании; без открытых — только число
-  assert.equal(openLabel(2), 'открыто 2');
-  assert.equal(countDescription('questions', 3, 1), '3 записи, открыто 1');
+  // «Вопросы» с открытыми — «без ответа N» в описании (слова чипа «Без ответа», M8.7); без открытых —
+  // только число
+  assert.equal(openLabel(2), 'без ответа 2');
+  assert.equal(countDescription('questions', 3, 1), '3 записи, без ответа 1');
   assert.equal(countDescription('questions', 3, 0), '3 записи');
   assert.equal(countDescription('ideas', 122), '122 записи');
 });

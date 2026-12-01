@@ -16,23 +16,35 @@
   // адресу — один вопрос стека проверок ухода (`guardLeave`); окна спрашивают о своём сами, журнал
   // сам не спрашивает (п. 4). 409 правки и отзыва — термин перечитан, набранное остаётся, нетронутое
   // поле — из свежего термина (`rebase`), поля-расхождения помечены, форма открыта (п. 5).
+  //
+  // Чипы статусов (M8.7, правило счётчиков WebUI — ТЗ §15.1): «Действующие · Заменённые · Отозванные
+  // · Все» с числами `GET …/entries/counts?kind=term` (`StatusChips`, набор — `statusChips.ts`); по
+  // умолчанию «Все»: число журнала «Словарь» — все живые термины, столько и в списке (до M8.7 список
+  // показывал только действующие, и число расходилось с ним). Действующие — из
+  // `GET …/glossary` (словарь агента), заменённые и отозванные — лентой
+  // `GET …/entries?kind=term&status=superseded,retracted` (страницы по 200 до конца); в списке они
+  // приглушены и помечены статусом.
   import { onMount, tick, untrack } from 'svelte';
   import FormDialog from './FormDialog.svelte';
   import Notice from './Notice.svelte';
   import Prompt, { type Ask } from './Prompt.svelte';
+  import StatusChips from './StatusChips.svelte';
   import TrashPanel from './TrashPanel.svelte';
   import { trashAsk } from '../lib/entryTrash';
   import {
     ApiError,
     createEntry,
+    entryCounts,
     errorText,
     getEntry,
     getGlossary,
     isStaleEntry,
+    listEntries,
     patchEntry,
     retractEntry,
     termConflicts,
     type Entry,
+    type EntryStatus,
     type GlossaryItem,
   } from '../lib/api';
   import { focusSoon, revealTop } from '../lib/focus';
@@ -41,6 +53,7 @@
   import { guardLeave } from '../lib/leaveEdit';
   import { go, href } from '../lib/router';
   import { canWrite } from '../lib/spaceAccess.svelte';
+  import { ALL_CHIP, TERM_CHIPS, chipEmpty, chipHas, chipsOf } from '../lib/statusChips';
   import JournalSplit from './JournalSplit.svelte';
 
   interface Props {
@@ -56,11 +69,19 @@
 
   const collator = new Intl.Collator('ru', { sensitivity: 'base' });
 
-  let items = $state<GlossaryItem[]>([]);
+  /** Термин списка: действующий из словаря (`status` нет) или заменённый и отозванный из ленты. */
+  type Term = GlossaryItem & { status?: EntryStatus | null };
+  let items = $state<Term[]>([]);
   let loading = $state(false);
   let error = $state('');
   let search = $state('');
   let seq = 0;
+  /** Чип статуса списка (по умолчанию «Все»). */
+  let chip = $state(ALL_CHIP);
+  /** Число терминов по статусам (`entries/counts?kind=term`); `null` — ещё не пришло или не удалось. */
+  let counts = $state<Partial<Record<EntryStatus, number>> | null>(null);
+  /** Страница ленты заменённых и отозванных (предел сервера). */
+  const PAGE = 200;
 
   let cur = $state<Entry | null>(null);
   let curError = $state('');
@@ -149,6 +170,7 @@
       search = '';
       trash = false;
       listNotice = '';
+      chip = ALL_CHIP;
       load(u, s);
     });
   });
@@ -159,17 +181,34 @@
     untrack(() => open(u, id));
   });
 
+  /** Заменённые и отозванные термины — лента по страницам до конца (их обычно немного). */
+  async function inactiveTerms(u: string, s: string): Promise<Term[]> {
+    const out: Term[] = [];
+    let cursor: string | null = null;
+    do {
+      const r = await listEntries(u, s, { kind: 'term', status: ['superseded', 'retracted'], cursor, limit: PAGE });
+      for (const e of r.items) {
+        out.push({ id: e.id, title: e.title, aliases: strs(e.data.aliases), definition: typeof e.data.definition === 'string' ? e.data.definition : '', status: e.status });
+      }
+      cursor = r.next_cursor;
+    } while (cursor);
+    return out;
+  }
+
+  /** Список (действующие и прочие) и числа чипов — одним заходом. */
   async function load(u: string, s: string) {
     const my = ++seq;
     loading = true;
     error = '';
     try {
-      const r = await getGlossary(u, s);
+      const [r, rest, c] = await Promise.all([getGlossary(u, s), inactiveTerms(u, s), entryCounts(u, s, { kind: 'term' }).catch(() => null)]);
       if (my !== seq) return;
-      items = r.items;
+      items = [...r.items, ...rest];
+      counts = c;
     } catch (e) {
       if (my !== seq) return;
       items = [];
+      counts = null;
       // неудача — следующий переход в журнал загрузит список снова
       listOf = '';
       fail(e, (m) => (error = m));
@@ -208,20 +247,21 @@
 
   let shown = $derived.by(() => {
     const q = search.trim().toLowerCase();
+    const inChip = items.filter((t) => chipHas(TERM_CHIPS, chip, t.status ?? 'active'));
     const list = q
-      ? items.filter(
+      ? inChip.filter(
           (t) =>
             t.title.toLowerCase().includes(q) ||
             t.definition.toLowerCase().includes(q) ||
             t.aliases.some((a) => a.toLowerCase().includes(q)),
         )
-      : items;
+      : inChip;
     return [...list].sort((a, b) => collator.compare(a.title, b.title));
   });
 
   /** Термины по первой букве (алфавитный указатель). */
   let groups = $derived.by(() => {
-    const m = new Map<string, GlossaryItem[]>();
+    const m = new Map<string, Term[]>();
     for (const t of shown) {
       const k = (t.title.trim()[0] ?? '#').toUpperCase();
       m.set(k, [...(m.get(k) ?? []), t]);
@@ -518,6 +558,9 @@
 {#snippet liveList()}
   <div bind:this={listEl}><Notice text={listNotice} /></div>
 
+  <!-- фильтр статуса — на клиенте: список загружен целиком, числа — сервера -->
+  <StatusChips label="Статус терминов" chips={chipsOf(TERM_CHIPS, counts)} selected={chip} onselect={(id) => (chip = id)} />
+
   {#if groups.length > 1}
     <!-- указатель букв — полоса (§5.2 п. 4): одна строка с прокруткой на телефоне и планшете -->
     <nav class="alpha strip" aria-label="Алфавитный указатель">
@@ -529,15 +572,16 @@
 
   {#if error}<p class="error" role="alert">{error}</p>{/if}
   {#if loading}<p class="muted">Загрузка…</p>{/if}
-  {#if !loading && items.length === 0 && !error}<p class="muted">Терминов нет.</p>{/if}
-  {#if !loading && items.length > 0 && shown.length === 0}<p class="muted">Ничего не найдено.</p>{/if}
+  {#if !loading && !error && !search.trim() && shown.length === 0}<p class="muted">{chipEmpty(TERM_CHIPS, chip)}</p>{/if}
+  {#if !loading && search.trim() && shown.length === 0}<p class="muted">Ничего не найдено.</p>{/if}
 
   <div class="list" role="list" aria-label="Термины">
     {#each groups as [letter, terms] (letter)}
       <h2 id="gl-{letter}" class="letter">{letter}</h2>
       {#each terms as t (t.id)}
-        <div role="listitem" class="term" class:selected={t.id === entry} data-term={t.id} data-entry={t.id}>
+        <div role="listitem" class="term" class:selected={t.id === entry} class:past={!!t.status && t.status !== 'active'} data-term={t.id} data-entry={t.id}>
           <button type="button" class="link name" onclick={() => select(t.id)}>{t.title}</button>
+          {#if t.status && t.status !== 'active'}<span class="chip status" data-status={t.status}>{t.status === 'retracted' ? 'отозван' : 'заменён'}</span>{/if}
           {#each t.aliases as a (a)}<span class="chip">{a}</span>{/each}
           <div class="muted def">{t.definition}</div>
         </div>
@@ -712,6 +756,11 @@
   }
   .term.selected {
     background: var(--selected);
+  }
+  /* заменённый и отозванный — история: приглушены, как в таблице Insights */
+  .term.past .name,
+  .term.past .def {
+    color: var(--muted);
   }
   .name {
     font-weight: 500;

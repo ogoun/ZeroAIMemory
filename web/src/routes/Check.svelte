@@ -35,7 +35,7 @@
     type CheckStatus,
   } from '../lib/checkVerdict';
   import { focusNow } from '../lib/focus';
-  import { PROBE_AUTHOR_TEXT, PROBE_QUESTION_MAX, RETIRE_REASON_MAX, parseProbeTargets, questionError, reasonError } from '../lib/probeForm';
+  import { PROBE_AUTHOR_TEXT, PROBE_QUESTION_MAX, RETIRE_REASON_MAX, parseProbeTargets, probesShown, questionError, reasonError } from '../lib/probeForm';
   import { go } from '../lib/router';
   import { localTime } from '../lib/time';
   import { TREND_TITLE, segmentPath, trendChart, trendSummary, trendText, type TrendBox, type TrendChart, type TrendKey } from '../lib/trend';
@@ -629,8 +629,10 @@
         </table>
       </div>
     {/if}
-    {#if probes && probes.length >= PROBES_PAGE}
-      <p class="muted small">Показаны {PROBES_PAGE} последних проб — уточните фильтры.</p>
+    <!-- список — последние PROBES_PAGE по фильтру: короче числа «Активных проб» — сказать, сколько
+         показано из скольких (правило счётчиков, ТЗ §15.1) -->
+    {#if probes && probesShown(probes.length, pFilter, st.probes, PROBES_PAGE)}
+      <p class="muted small" data-testid="check-probes-shown">{probesShown(probes.length, pFilter, st.probes, PROBES_PAGE)}</p>
     {/if}
   </section>
 {/if}

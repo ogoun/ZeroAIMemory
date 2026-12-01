@@ -1,7 +1,10 @@
 <script lang="ts">
   // «Идеи» (M5.7 §10; M6.5 §9): замыслы человека и агента. Вкладки по происхождению («Мои», «От
-  // агента», «Все» — шаблон ARIA tabs, как у «Кода»), чипы статусов со счётчиками (`entries/counts`
-  // с фильтрами ленты; по умолчанию «Активные»), «Группировать по статусу» — разделы в порядке
+  // агента», «Все» — шаблон ARIA tabs, как у «Кода») и чипы статусов (`StatusChips`) — с числами
+  // (`entries/counts` с фильтрами ленты: у вкладки — при выбранном чипе, у чипа — при выбранной
+  // вкладке); по умолчанию — «Все» и «Все» (правило счётчиков WebUI, ТЗ §15.1, M8.7: число журнала
+  // «Идеи» — все живые идеи, столько и в открывшейся ленте; до M8.7 — «Мои» и «Активные», и число
+  // журнала расходилось с лентой); «Группировать по статусу» — разделы в порядке
   // чипов, фильтры приоритета и тега — на сервере, курсор по 50; поиск по заголовку и тексту —
   // `POST /search kinds=[idea]`. Строка ленты — заголовок, приоритет, статус, дата и строка
   // решения разбора агента («В план → k:…», «Не хватает: …», «Отклонена: …», «Сделано: …»).
@@ -35,6 +38,7 @@
   import JournalSplit from './JournalSplit.svelte';
   import LazyFail from './LazyFail.svelte';
   import Prompt, { type Ask } from './Prompt.svelte';
+  import StatusChips from './StatusChips.svelte';
   import TrashPanel from './TrashPanel.svelte';
   import {
     ApiError,
@@ -59,6 +63,8 @@
   import { copyText } from '../lib/clipboard';
   import {
     IDEA_CHIPS,
+    IDEA_DEFAULT_CHIP,
+    IDEA_DEFAULT_TAB,
     IDEA_FORMS,
     IDEA_TABS as TABS,
     REVIEW_OUTCOME_TEXT,
@@ -77,11 +83,13 @@
     reviewNote,
     reviewOf,
     reviewerLabel,
+    tabCount,
     type DecisionOpts,
     type IdeaAction,
     type IdeaChip,
     type IdeaSubmit,
     type IdeaTab as Tab,
+    type OriginCounts,
   } from '../lib/ideaButtons';
   import type { IdeaForm } from '../lib/ideaForms';
   import {
@@ -100,11 +108,12 @@
   import { rebaseText } from '../lib/formDraft';
   import { SPLIT_MIN } from '../lib/layout';
   import { guardLeave } from '../lib/leaveEdit';
+  import { IDEA_NOUN_FORMS, countText } from '../lib/plural';
   import { snippetParts } from '../lib/snippet';
   import { go, href } from '../lib/router';
   import { canWrite } from '../lib/spaceAccess.svelte';
   import { onTabKey } from '../lib/tabs';
-  import { observeWidth, revealSelected, viewport } from '../lib/viewport.svelte';
+  import { observeWidth, viewport } from '../lib/viewport.svelte';
 
   interface Props {
     user: string;
@@ -130,9 +139,9 @@
   const chipTitle = (c: IdeaChip) => (c === 'active' ? 'Активные' : c === 'all' ? 'Все' : IDEA_STATUS_TEXT[c]);
   const chipStatuses = (c: IdeaChip) => IDEA_CHIPS.find((x) => x.id === c)?.statuses ?? [];
 
-  let tab = $state<Tab>('human');
+  let tab = $state<Tab>(IDEA_DEFAULT_TAB);
   let tabEls = $state<HTMLButtonElement[]>([]);
-  let chip = $state<IdeaChip>('active');
+  let chip = $state<IdeaChip>(IDEA_DEFAULT_CHIP);
   /** Разделы по статусу в порядке чипов. */
   let grouped = $state(false);
   let priority = $state<'' | IdeaPriority>('');
@@ -158,8 +167,11 @@
   let filtersOpen = $state(false);
   /** Заданных фильтров (приоритет, тег, поиск) — число на кнопке «Фильтры». */
   let activeFilters = $derived([priority, applied.tag, applied.query].filter(Boolean).length);
-  /** Число идей по статусам (`entries/counts`) с фильтрами ленты; `null` — ещё не пришло. */
-  let counts = $state<Partial<Record<EntryStatus, number>> | null>(null);
+  /** Число идей по статусам (`entries/counts`) с фильтрами ленты — у каждой вкладки происхождения;
+   * `null` — ещё не пришло. */
+  let byOrigin = $state<OriginCounts | null>(null);
+  /** Числа выбранной вкладки — счётчики чипов и разделов «Группировать по статусу». */
+  let counts = $derived(byOrigin?.[tab] ?? null);
   let cseq = 0;
 
   let cur = $state<Entry | null>(null);
@@ -209,9 +221,9 @@
       items = [];
       hits = null;
       next = null;
-      counts = null;
-      tab = 'human';
-      chip = 'active';
+      byOrigin = null;
+      tab = IDEA_DEFAULT_TAB;
+      chip = IDEA_DEFAULT_CHIP;
       priority = '';
       trash = false;
       reset();
@@ -229,31 +241,35 @@
   /** Решения той же базы, куда можно поставить задачу идеи Knowledge (свои, не чужие). */
   let targets = $derived(spaces.filter((s) => s.kind === 'solution' && s.role !== 'member'));
 
-  /** Счётчики чипов — с фильтрами ленты (вкладка, приоритет, тег), без статуса. */
+  /** Счётчики вкладок и чипов — с фильтрами ленты (приоритет, тег), без статуса и происхождения:
+   * три чтения `entries/counts` — без `origin` и с каждым его значением. Число вкладки — сумма
+   * статусов выбранного чипа (`tabCount`), чипа — числа выбранной вкладки (`chipCount`). */
   async function loadCounts(u: string, s: string) {
     const my = ++cseq;
+    const f = { kind: 'idea' as const, priority: priority || undefined, tag: applied.tag || undefined };
     try {
-      const c = await entryCounts(u, s, {
-        kind: 'idea',
-        origin: tab === 'all' ? undefined : tab,
-        priority: priority || undefined,
-        tag: applied.tag || undefined,
-      });
-      if (my === cseq) counts = c;
+      const [all, human, agent] = await Promise.all([
+        entryCounts(u, s, f),
+        entryCounts(u, s, { ...f, origin: 'human' }),
+        entryCounts(u, s, { ...f, origin: 'agent' }),
+      ]);
+      if (my === cseq) byOrigin = { all, human, agent };
     } catch (e) {
-      // без счётчиков чипы работают; 401 — сессия кончилась
-      if (my === cseq) counts = null;
+      // без счётчиков вкладки и чипы работают; 401 — сессия кончилась
+      if (my === cseq) byOrigin = null;
       if (e instanceof ApiError && e.status === 401) onexpired();
     }
   }
 
-  async function load(u: string, s: string, reset: boolean) {
+  /** Лента (`reset` — с первой страницы и со счётчиками). `withCounts: false` — счётчики не
+   * перечитываются (смена вкладки или чипа: числа считаются без них), если они уже есть. */
+  async function load(u: string, s: string, reset: boolean, withCounts = true) {
     const my = ++seq;
     loading = true;
     error = '';
     if (reset) {
       failed = false;
-      loadCounts(u, s);
+      if (withCounts || !byOrigin) loadCounts(u, s);
     }
     const statuses = chipStatuses(chip);
     try {
@@ -360,13 +376,13 @@
   function selectTab(t: Tab) {
     if (tab === t) return;
     tab = t;
-    load(user, space, true);
+    load(user, space, true, false);
   }
 
   function pickChip(c: IdeaChip) {
     if (chip === c) return;
     chip = c;
-    load(user, space, true);
+    load(user, space, true, false);
   }
 
   /** Клавиатура tablist (`lib/tabs.ts`): ←/→ по кругу, Home, End; выбор следует за фокусом. */
@@ -584,7 +600,9 @@
 
   const taskHref = (id: string, sp = taskSpace ?? space) => href({ name: 'journal', user, space: sp, journal: 'tasks', entry: id });
   const questionHref = (id: string) => href({ name: 'journal', user, space, journal: 'questions', entry: id });
-  let filtered = $derived(!!(applied.tag || applied.query || chip !== 'active'));
+  let filtered = $derived(!!(applied.tag || applied.query || priority || chip !== IDEA_DEFAULT_CHIP || tab !== IDEA_DEFAULT_TAB));
+  /** Число вкладки происхождения (при поиске — нет: выдача поиска вкладку не учитывает). */
+  const tabNum = (t: Tab): number | undefined => (applied.query ? undefined : tabCount(t, chip, byOrigin));
   /** Число раздела: «показано из» счётчика сервера, если загружены не все. */
   const shownOf = (shown: number, total: number | undefined) =>
     total !== undefined && total !== shown ? `${shown} из ${total}` : String(shown);
@@ -638,8 +656,11 @@
         aria-selected={tab === t.id}
         aria-controls={`${uid}-panel`}
         tabindex={tab === t.id ? 0 : -1}
+        aria-label={tabNum(t.id) === undefined ? undefined : `${t.title}, ${countText(tabNum(t.id) ?? 0, IDEA_NOUN_FORMS)}`}
+        data-tab={t.id}
         onclick={() => selectTab(t.id)}
-        onkeydown={(e) => ontabkey(e, i)}>{t.title}</button
+        onkeydown={(e) => ontabkey(e, i)}
+        >{t.title}{#if tabNum(t.id) !== undefined}{' '}<span class="count">{tabNum(t.id)}</span>{/if}</button
       >
     {/each}
   </div>
@@ -647,13 +668,12 @@
   <div role="tabpanel" id={`${uid}-panel`} aria-labelledby={`${uid}-tab-${tab}`}>
     <div class="chips">
       <!-- чипы — полоса: одна строка с прокруткой на телефоне и планшете (§5.1 п. 4) -->
-      <div class="strip status-chips" role="group" aria-label="Статус идей" use:revealSelected={chip}>
-        {#each IDEA_CHIPS as ch (ch.id)}
-          <button type="button" class="schip" aria-pressed={chip === ch.id} data-chip={ch.id} onclick={() => pickChip(ch.id)}>
-            {chipTitle(ch.id)}{#if counts && !applied.query}{' '}<span class="count">{chipCount(ch.id, counts)}</span>{/if}
-          </button>
-        {/each}
-      </div>
+      <StatusChips
+        label="Статус идей"
+        chips={IDEA_CHIPS.map((ch) => ({ id: ch.id, title: chipTitle(ch.id), count: counts && !applied.query ? chipCount(ch.id, counts) : undefined }))}
+        selected={chip}
+        onselect={(id) => pickChip(id as IdeaChip)}
+      />
       <div class="row">
         <label class="row small"><input type="checkbox" bind:checked={grouped} /> Группировать по статусу</label>
         {#if phone}
@@ -989,17 +1009,6 @@
     gap: 8px;
     margin-bottom: 8px;
   }
-  .status-chips {
-    min-width: 0;
-    max-width: 100%;
-    gap: 6px;
-  }
-  /* при касании — зазор между чипами полосы (`--touch-gap`, app.css) */
-  @media (pointer: coarse) {
-    .status-chips {
-      gap: var(--touch-gap);
-    }
-  }
   .filters[hidden] {
     display: none;
   }
@@ -1036,19 +1045,14 @@
       min-height: 44px;
     }
   }
-  .schip {
-    padding: 2px 10px;
-    border-radius: 12px;
-  }
-  .schip[aria-pressed='true'] {
-    border-color: var(--accent);
-    color: var(--accent);
-    background: var(--selected);
-  }
   .count {
     margin-left: 2px;
     color: var(--muted);
     font-size: 12px;
+    font-variant-numeric: tabular-nums;
+  }
+  .tabs [aria-selected='true'] .count {
+    color: inherit;
   }
   .filters {
     margin-bottom: 10px;
