@@ -220,6 +220,7 @@ const KIND_LABEL: Record<string, string> = {
   csv: 'Таблица CSV',
   sheet: 'Таблица',
   epub: 'Электронная книга',
+  code: 'Код или настройки',
   image: 'Изображение',
   audio: 'Аудио',
   video: 'Видео',
@@ -231,9 +232,11 @@ const KIND_LABEL: Record<string, string> = {
 /** Вид для человека: `kind` сервера (или по расширению); незнакомый вид — как пришёл. */
 export function kindLabel(kind: string, name: string): string {
   const k = kind.toLowerCase();
+  const e = extOf(name);
+  // «unknown» сервер ставит и файлам, отклонённым до разбора (размер, пакет), — тогда вид по расширению.
+  if (k === 'unknown' && EXT_KIND[e]) return KIND_LABEL[EXT_KIND[e]];
   if (KIND_LABEL[k]) return KIND_LABEL[k];
   if (k) return kind;
-  const e = extOf(name);
   return KIND_LABEL[EXT_KIND[e] ?? ''] ?? (e ? e.toUpperCase() : 'Без расширения');
 }
 

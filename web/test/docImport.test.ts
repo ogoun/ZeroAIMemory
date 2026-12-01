@@ -244,6 +244,10 @@ test('doc_import_kind_labels', () => {
   assert.equal(kindLabel('', 'Makefile'), 'Без расширения');
   // незнакомый вид сервера — как пришёл
   assert.equal(kindLabel('djvu', 'x.djvu'), 'djvu');
+  // отказ до разбора (размер, пакет): сервер шлёт unknown — вид по расширению
+  assert.equal(kindLabel('unknown', 'отчёт.docx'), 'Word');
+  assert.equal(kindLabel('unknown', 'x.bin'), 'Не распознан');
+  assert.equal(kindLabel('code', 'main.rs'), 'Код или настройки');
   assert.equal(extOf('a.b.TXT'), 'txt');
   assert.equal(extOf('.bashrc'), '');
   assert.equal(baseTitle('Годовой отчёт.final.docx'), 'Годовой отчёт.final');
