@@ -345,7 +345,7 @@ test('Подключение агента: Kimi Code — что и куда пи
   await expect(hooks).toContainText('~/.kimi-code/config.toml');
   await expect(hooks.locator('pre')).toContainText('[[hooks]]');
   await expect(hooks.locator('pre')).toContainText('command = "zam hook prompt --agent kimi"');
-  await expect(hooks.locator('pre')).toContainText('matcher = "^(Write|Edit|Bash)$"');
+  await expect(hooks.locator('pre')).toContainText('matcher = "^(Write|Edit|Bash|Agent|Task)$"');
   await expect(hooks.getByRole('note')).toContainText('общие для всех проектов пользователя');
   await expect(hooks.getByRole('note')).toContainText('config.toml.bak-zam');
   await expect(frag(page, 'Хуки Codex')).toHaveCount(0);
