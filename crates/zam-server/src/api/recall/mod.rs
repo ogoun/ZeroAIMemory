@@ -211,7 +211,7 @@
 //!   только до полного срока: вышел — собранное отдаётся без `session_seen` и `usage`
 //!   (`timings.record_ms: null`) и с тем же предупреждением. Поле тела `timeout_ms` (M6 §16 п. 19,
 //!   CR-7) задаёт срок этого запроса вместо умолчания: 1..=`max(recall.max_timeout_ms,
-//!   recall.timeout_ms)`, иначе 400. Сбой внутреннего поиска `prompt` — тишина и
+//!   recall.timeout_ms)`, больше — урезается (M8.8.1), 0 — 400. Сбой внутреннего поиска `prompt` — тишина и
 //!   `warnings: ["recall search failed"]`;
 //! - `record: false` (по умолчанию `true`) — ответ без учёта: ни `session_seen`, ни `usage`,
 //!   `timings.record_ms: null` (хук `session-start` с выключенным в клиенте дайджестом берёт
@@ -604,7 +604,7 @@ pub struct RecallReq {
     /// клиент режет только страховочно. Нет у хука (старый клиент) — [`HOOK_OUTPUT_LIMIT`].
     output_limit: Option<OutputLimit>,
     /// Срок сбора этого запроса, мс (M6 §16 п. 19, CR-7): 1..=`max(recall.max_timeout_ms,
-    /// recall.timeout_ms)`, иначе 400; нет — у хука `recall.timeout_ms`, у явного вызова (MCP;
+    /// recall.timeout_ms)`, больше — урезается, 0 — 400; нет — у хука `recall.timeout_ms`, у явного вызова (MCP;
     /// `recovery`, `brief`, `idea_review` без `code_map`) — верхний предел ([`collect_timeout`],
     /// M6.6 §5.1).
     timeout_ms: Option<u64>,
@@ -4395,7 +4395,7 @@ pub(crate) async fn recall_with(
     acc: Accounting,
 ) -> Result<Json<Value>, ApiError> {
     let t0 = Instant::now();
-    let req: RecallReq = json_body(body)?;
+    let mut req: RecallReq = json_body(body)?;
     if req
         .budget_tokens
         .is_some_and(|b| !(1..=BUDGET_MAX).contains(&b))
@@ -4412,15 +4412,17 @@ pub(crate) async fn recall_with(
             "output_limit.max: от 1 до {OUTPUT_LIMIT_MAX}"
         )));
     }
-    let max_timeout = timeout_field_max(&st.cfg.recall);
-    if req
-        .timeout_ms
-        .is_some_and(|t| !(1..=max_timeout).contains(&t))
-    {
-        return Err(ApiError::BadRequest(format!(
-            "timeout_ms: от 1 до {max_timeout} (max(recall.max_timeout_ms, recall.timeout_ms))"
-        )));
+    // больше предела — урезается до него (M8.7 §2.3: хук шлёт остаток своего срока, до 10 с, и
+    // 400 сводил его сбор к `recall.timeout_ms`); 0 — 400
+    if req.timeout_ms == Some(0) {
+        return Err(ApiError::BadRequest(
+            "timeout_ms: от 1 (больше max(recall.max_timeout_ms, recall.timeout_ms) — урезается)"
+                .into(),
+        ));
     }
+    req.timeout_ms = req
+        .timeout_ms
+        .map(|t| t.min(timeout_field_max(&st.cfg.recall)));
     if req.rules_in_budget == Some(true)
         && !matches!(req.event, Event::SessionStart | Event::Recovery)
     {
