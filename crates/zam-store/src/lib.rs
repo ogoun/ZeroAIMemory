@@ -214,9 +214,10 @@ pub use system::{
     TokenScope, User, WebSession,
 };
 pub use tasks::{
-    CLAIM_TTL_DEFAULT_MIN, CLAIM_TTL_MAX_MIN, Claim, ClaimedTask, OpenTask, Owner, SubtaskSummary,
-    TaskData, TaskError, TaskNode, TaskTree, check_task, check_task_transition, claim_task,
-    claimed_tasks, open_tasks, release_task, task_tree,
+    AutoClaim, CLAIM_TTL_DEFAULT_MIN, CLAIM_TTL_MAX_MIN, Claim, ClaimedTask, OpenTask, Owner,
+    SESSION_TASKS_MAX, SessionTask, SubtaskSummary, TaskData, TaskError, TaskNode, TaskTree,
+    check_task, check_task_transition, claim_task, claimed_tasks, open_tasks, release_task,
+    session_tasks, task_tree,
 };
 pub use usage::{NOISY_MIN_SHOWN, NOISY_WINDOW_DAYS, noisy_ids, open_source};
 pub use usage::{

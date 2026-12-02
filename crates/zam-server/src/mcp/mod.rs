@@ -22,6 +22,11 @@
 //! - **Host** не проверяется (`disable_allowed_hosts`) **[решение исполнителя]**: сервер
 //!   слушает LAN под своим именем (`memory.lan`), а защита от DNS rebinding не нужна —
 //!   без bearer-токена, который браузер сам не подставит, `/mcp` отвечает 401.
+//! - **Список инструментов** (`tools/list`) — у инструментов настройки `[mcp] always_load` (по
+//!   умолчанию `memory_search`, `memory_read`, `memory_log`, `memory_update_entry`) поле
+//!   `_meta: {"anthropic/alwaysLoad": true}` (M8.7 §6): Claude Code держит их схемы загруженными
+//!   без ToolSearch, в том числе после сжатия; прочие клиенты `_meta` не читают; пустой список —
+//!   без `_meta`.
 //! - **Логи** — имя инструмента, признак ошибки и длительность (DEBUG); аргументы и ответы
 //!   (тексты заметок, значения Vault, промпты) в журнал не попадают; сам `rmcp` пишет JSON-RPC
 //!   на debug/trace — его уровень ограничен `warn` в [`crate::logging`].
@@ -120,6 +125,7 @@ pub fn router(state: &AppState) -> Router<AppState> {
     let server = McpServer {
         rest: crate::api::router(state).with_state(state.clone()),
         state: state.clone(),
+        tools: Arc::new(tools::definitions_for(&state.cfg.mcp.always_load)),
     };
     let cfg = StreamableHttpServerConfig::default()
         .with_legacy_session_mode(false)
@@ -213,6 +219,9 @@ async fn require_bearer(State(st): State<AppState>, req: Request, next: Next) ->
 pub struct McpServer {
     rest: Router,
     state: AppState,
+    /// Список `tools/list` — один на сервер: `_meta` `anthropic/alwaysLoad` по `[mcp] always_load`
+    /// ([`tools::definitions_for`], M8.7 §6).
+    tools: Arc<Vec<Tool>>,
 }
 
 impl ServerHandler for McpServer {
@@ -230,16 +239,11 @@ impl ServerHandler for McpServer {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
-        Ok(ListToolsResult::with_all_items(
-            tools::definitions().to_vec(),
-        ))
+        Ok(ListToolsResult::with_all_items(self.tools.to_vec()))
     }
 
     fn get_tool(&self, name: &str) -> Option<Tool> {
-        tools::definitions()
-            .iter()
-            .find(|t| t.name == name)
-            .cloned()
+        self.tools.iter().find(|t| t.name == name).cloned()
     }
 
     async fn call_tool(

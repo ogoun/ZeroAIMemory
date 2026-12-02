@@ -370,8 +370,10 @@ async fn digest_includes_rules_gotchas_revisit_changelog() {
         "{text}"
     );
     // номер текущего блока — из `AGENT_BLOCK_VERSION`: тест не правится при каждом новом блоке
+    // M8.7 §5.2: «скажи пользователю — нужен `zam init`» и раздел действующего протокола
     let outdated = format!(
-        "ZeroAIMemory: Блок ZeroAIMemory устарел (v1 → v{}): обнови через `zam init` или WebUI",
+        "ZeroAIMemory: Блок ZeroAIMemory устарел (v1 → v{}): скажи пользователю — нужен `zam \
+         init` (или WebUI); до обновления работай по разделу «Действующий протокол».",
         zam_core::AGENT_BLOCK_VERSION
     );
     assert!(text.contains(&outdated), "{text}");

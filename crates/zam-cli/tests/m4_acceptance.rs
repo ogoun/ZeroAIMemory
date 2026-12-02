@@ -57,7 +57,9 @@ fn serial() -> std::sync::MutexGuard<'static, ()> {
     LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Бюджет хука по ТЗ §10.3, мс.
+/// Бюджет хука в замерах, мс: прежний бюджет §10.3 (до M8.7). С M8.7 бюджет продукта — таблица
+/// §2.1, ограниченная сроком хука у агента (§2.2); замеры идут со сроками агента
+/// `common::legacy_hook_env` ([`Proj::hook_times`]), при которых действующий бюджет равен этому.
 fn budget_ms(kind: &str) -> u64 {
     match kind {
         "session-start" | "subagent-start" | "session-start-holdout" | "session-start-catchup" => {
@@ -437,10 +439,13 @@ impl Proj {
     }
 
     /// `zam hook <kind>` (Claude Code) по адресу `url` с бюджетом продукта: вывод и времена
-    /// вызова ([`common::HookTimes`]: процесс целиком и, где есть канал, внутри процесса).
+    /// вызова ([`common::HookTimes`]: процесс целиком и, где есть канал, внутри процесса). Сроки
+    /// хуков у агента — `common::legacy_hook_env` (M8.7 §2.2): действующий бюджет равен прежнему
+    /// [`budget_ms`].
     fn hook_times(&self, url: &str, kind: &str, v: &Value) -> (Output, common::HookTimes) {
         let mut c = self.cmd(url);
-        c.args(["hook", kind])
+        c.envs(common::legacy_hook_env())
+            .args(["hook", kind])
             .write_stdin(v.to_string().into_bytes());
         common::hook_timed(c, kind)
     }
@@ -619,6 +624,8 @@ fn quiet(o: &Output, kind: &str) {
         return empty(o);
     }
     let c = context(o, "SessionStart");
+    // замер со сроками агента `common::legacy_hook_env` — первой строкой «сроки хуков старые»
+    let c = common::without_hooks_stale(&c);
     assert!(
         c.starts_with("ZeroAIMemory: сервер памяти ")
             && c.contains("Rules этой сессии не получены")
@@ -825,11 +832,13 @@ fn crlf_scenario() {
     // сеть пропала: сервер остановлен после sync
     srv.stop();
     // время — внутри процесса, лучший из повторов (вывод — первого вызова: подсказка — раз за
-    // сессию)
+    // сессию). Сессия — новая: сроки хуков закрепляются за сессией на её старте (M8.7 §2.2), а
+    // `crlf-b-1` начата щедрым бюджетом без сроков агента — у неё бюджет 1700 мс, и отказ
+    // соединения с остановленным сервером (на Windows — около 2 с) вышел бы за предел замера
     let (o, d) = b.hook_best(
         &b.url,
         "pre-tool",
-        &b.write_ev("crlf-b-1", "deploy.sh"),
+        &b.write_ev("crlf-b-2", "deploy.sh"),
         fail_open_max("pre-tool"),
     );
     let c = context(&o, "PreToolUse");
@@ -843,7 +852,7 @@ fn crlf_scenario() {
         &b.url,
         "post-tool",
         &b.fail_ev(
-            "crlf-b-1",
+            "crlf-b-2",
             "Exit code 126\n/bin/bash^M: bad interpreter: No such file or directory",
         ),
         fail_open_max("post-tool"),

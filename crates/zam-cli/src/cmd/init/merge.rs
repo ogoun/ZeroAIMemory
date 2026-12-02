@@ -3,6 +3,8 @@
 //! `.zeroaimemory/.gitignore` и `info/exclude`, строка адреса сервера (вырезать из блока,
 //! записать в `CLAUDE.local.md` — M6.6 §10.1). Всё чистые функции над текстом: повторный запуск
 //! даёт тот же результат (идемпотентность), чужое содержимое не меняется.
+use zam_core::agent_hooks::HookAgent;
+
 use super::ojson::J;
 use crate::locate::{URL_KEY, md_setting};
 
@@ -190,21 +192,115 @@ pub fn set_url_line(existing: Option<&str>, url: &str) -> String {
     format!("{bom}{out}")
 }
 
+/// Исполняемый файл — `zam` (`zam.exe`, путь к нему — тоже).
+fn is_zam(s: &str) -> bool {
+    let base = s.rsplit(['/', '\\']).next().unwrap_or(s);
+    base == "zam" || base.eq_ignore_ascii_case("zam.exe")
+}
+
 /// Обработчик хука — наш: exec form `command == "zam"` и `args[0] == "hook"` (Claude Code)
 /// или строка `zam hook …` (Codex; `zam.exe` и путь к `zam` — тоже).
 pub fn is_ours(handler: &J) -> bool {
     let Some(cmd) = handler.get("command").and_then(J::as_str) else {
         return false;
     };
-    let is_zam = |s: &str| {
-        let base = s.rsplit(['/', '\\']).next().unwrap_or(s);
-        base == "zam" || base.eq_ignore_ascii_case("zam.exe")
-    };
     if is_zam(cmd.trim()) {
         return matches!(handler.get("args"), Some(J::Arr(a)) if a.first().and_then(J::as_str) == Some("hook"));
     }
     let mut words = cmd.split_whitespace();
     matches!((words.next(), words.next()), (Some(w), Some("hook")) if is_zam(w.trim_matches('"')))
+}
+
+/// Команда нашего обработчика (`zam hook <вид> …`): `args[1]` exec form или третье слово строки
+/// команды; чужой обработчик или команда без вида — `None`.
+pub fn our_kind(handler: &J) -> Option<&str> {
+    if !is_ours(handler) {
+        return None;
+    }
+    let cmd = handler.get("command")?.as_str()?;
+    match handler.get("args") {
+        Some(J::Arr(a)) if is_zam(cmd.trim()) => a.get(1)?.as_str(),
+        _ => cmd.split_whitespace().nth(2),
+    }
+}
+
+/// Срок обработчика, с: положительное конечное число `timeout`; иначе `None`.
+fn timeout_secs(handler: &J) -> Option<f64> {
+    match handler.get("timeout") {
+        Some(J::Num(n)) => n.as_f64().filter(|s| s.is_finite() && *s > 0.0),
+        _ => None,
+    }
+}
+
+/// Наши обработчики настроек `root` со сроком: `(событие, команда, срок)`.
+fn our_timeouts(root: &J) -> Vec<(String, String, J)> {
+    let mut out = Vec::new();
+    let Some(J::Obj(events)) = root.get("hooks") else {
+        return out;
+    };
+    for (event, groups) in events {
+        let J::Arr(groups) = groups else { continue };
+        for g in groups {
+            let Some(J::Arr(hs)) = g.get("hooks") else {
+                continue;
+            };
+            for h in hs {
+                if let (Some(kind), Some(_), Some(t)) =
+                    (our_kind(h), timeout_secs(h), h.get("timeout"))
+                {
+                    out.push((event.clone(), kind.to_string(), t.clone()));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Пол сроков наших хуков (M8.7, `zam init`): фрагмент сервера `ours`, у каждого нашего
+/// обработчика которого (событие, команда `zam hook <вид>`) срок поднят до большего из срока
+/// таблицы клиента ([`HookAgent::timeout_s`]) и срока нашего обработчика того же события и
+/// команды в настройках `root` до слияния. Только вверх: больший срок фрагмента (новый сервер)
+/// и больший срок пользователя в файле сохраняются **[решение исполнителя M8.7]**; чужие
+/// обработчики и пары вне таблицы без прежнего срока — как во фрагменте. Повод: клиент новее
+/// сервера (бюджет старта 3 с) со старым сервером писал агенту срок 2 с, и хук упирался в него.
+pub fn floor_timeouts(ours: &J, root: &J, agent: HookAgent) -> J {
+    let kept = our_timeouts(root);
+    let num = |v: &J| match v {
+        J::Num(n) => n.as_f64().unwrap_or(0.0),
+        _ => 0.0,
+    };
+    let mut out = ours.clone();
+    let Some(J::Obj(events)) = out.get_mut("hooks") else {
+        return out;
+    };
+    for (event, groups) in events.iter_mut() {
+        let J::Arr(groups) = groups else { continue };
+        for g in groups.iter_mut() {
+            let Some(J::Arr(hs)) = g.get_mut("hooks") else {
+                continue;
+            };
+            for h in hs.iter_mut() {
+                let Some(kind) = our_kind(h).map(str::to_string) else {
+                    continue;
+                };
+                let table = agent.timeout_s(event, &kind).map(|t| J::Num(t.into()));
+                let user = kept
+                    .iter()
+                    .filter(|(e, k, _)| e == event && *k == kind)
+                    .map(|(_, _, t)| t.clone());
+                let floor = table
+                    .into_iter()
+                    .chain(user)
+                    .max_by(|a, b| num(a).total_cmp(&num(b)));
+                if let Some(f) = floor
+                    && timeout_secs(h).is_none_or(|cur| num(&f) > cur)
+                {
+                    h.set("timeout", f);
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Сливает хуки `ours` (`{"hooks": {событие: [группы]}}`) в настройки агента `root`: наши
@@ -275,9 +371,72 @@ pub fn merge_mcp(root: &mut J, fragment: &J) -> Result<(), String> {
     Ok(())
 }
 
-/// `.zeroaimemory/.gitignore`: дописывает недостающие `cache/` и `logs/`.
+/// `.zeroaimemory/.gitignore`: дописывает недостающие `cache/`, `logs/` и реестр переноса
+/// встроенной памяти агентов `agent-memory.json` (M8.7 §7.2: хэши файлов из домашнего каталога
+/// этой машины — личное, как кэш **[решение исполнителя M8.7]**).
 pub fn gitignore(existing: Option<&str>) -> String {
-    append_lines(existing, &["cache/", "logs/"])
+    append_lines(existing, &["cache/", "logs/", "agent-memory.json"])
+}
+
+/// Ошибка слияния файла настроек: текст не разбирается (файл не трогается) или правка не
+/// применима к его содержимому.
+#[derive(Debug, PartialEq)]
+pub enum MergeError {
+    Parse(String),
+    Apply(String),
+}
+
+/// Новый текст JSON-файла настроек после правки `f` (порядок и прочие ключи — на месте, отступ
+/// 2 пробела): пустой файл или его нет — объект; BOM сохраняется при `keep_bom`, CRLF — всегда
+/// (fix round 1, I-1). Общий для хуков `zam init` и выключения встроенной памяти агентов (M8.7).
+pub fn json_text(
+    old: Option<&str>,
+    keep_bom: bool,
+    f: impl FnOnce(&mut J) -> Result<(), String>,
+) -> Result<String, MergeError> {
+    let (bom, body) = match old {
+        Some(t) => match t.strip_prefix(BOM) {
+            Some(rest) => (BOM, rest),
+            None => ("", t),
+        },
+        None => ("", ""),
+    };
+    let mut j = if body.trim().is_empty() {
+        J::Obj(Vec::new())
+    } else {
+        J::parse(body).map_err(MergeError::Parse)?
+    };
+    f(&mut j).map_err(MergeError::Apply)?;
+    let mut text = j.pretty();
+    if body.contains("\r\n") {
+        text = text.replace('\n', "\r\n");
+    }
+    Ok(format!("{}{text}", if keep_bom { bom } else { "" }))
+}
+
+/// BOM, тело и признак CRLF текста TOML-файла.
+pub fn toml_split(old: &str) -> (&'static str, &str, bool) {
+    let (bom, body) = match old.strip_prefix(BOM) {
+        Some(rest) => (BOM, rest),
+        None => ("", old),
+    };
+    (bom, body, body.contains("\r\n"))
+}
+
+/// Текст документа TOML с BOM и переводами строк прежнего файла.
+pub fn toml_join(bom: &str, doc: &toml_edit::DocumentMut, crlf: bool) -> String {
+    let mut text = doc.to_string();
+    if crlf {
+        text = text.replace("\r\n", "\n").replace('\n', "\r\n");
+    }
+    format!("{bom}{text}")
+}
+
+/// Разбор TOML файла: ошибка — без записи.
+pub fn toml_parse(body: &str) -> Result<toml_edit::DocumentMut, String> {
+    body.parse().map_err(|e| {
+        format!("некорректный TOML ({e}) — исправьте файл, zam init его не перезаписывает")
+    })
 }
 
 /// Дописывает в конец файла правил git (`.gitignore`, `info/exclude`) недостающие строки
@@ -358,7 +517,7 @@ mod tests {
         );
         assert_eq!(
             gitignore(Some("\u{feff}cache/\n")),
-            "\u{feff}cache/\nlogs/\n"
+            "\u{feff}cache/\nlogs/\nagent-memory.json\n"
         );
     }
 
@@ -415,6 +574,149 @@ mod tests {
         assert_eq!(keys, ["permissions", "hooks", "model"]);
     }
 
+    /// Фрагмент «старого сервера» (0.0.27: сетевые хуки — 2 с, без сети — 1 с) в виде `agent`.
+    fn old_fragment(agent: HookAgent) -> J {
+        let handler = |kind: &str, t: u32| match agent {
+            HookAgent::Codex => {
+                format!(
+                    r#"{{"type": "command", "command": "zam hook {kind} --agent codex", "timeout": {t}}}"#
+                )
+            }
+            _ => format!(
+                r#"{{"type": "command", "command": "zam", "args": ["hook", "{kind}"], "timeout": {t}}}"#
+            ),
+        };
+        let events: Vec<String> = agent
+            .hooks()
+            .iter()
+            .map(|h| {
+                let t = if h.timeout_s == 1 { 1 } else { 2 };
+                format!(r#""{}": [{{"hooks": [{}]}}]"#, h.event, handler(h.kind, t))
+            })
+            .collect();
+        J::parse(&format!(r#"{{"hooks": {{{}}}}}"#, events.join(", "))).unwrap()
+    }
+
+    /// Сроки наших обработчиков: событие → срок.
+    fn timeouts(root: &J) -> Vec<(String, f64)> {
+        our_timeouts(root)
+            .into_iter()
+            .map(|(e, _, t)| match t {
+                J::Num(n) => (e, n.as_f64().unwrap()),
+                _ => unreachable!(),
+            })
+            .collect()
+    }
+
+    /// M8.7: фрагмент старого сервера (2/1 с) после пола — сроки таблицы клиента у Claude Code и
+    /// Codex (у Codex `PostToolUse` — 5 с: принимает и ошибку); больший срок фрагмента (новый
+    /// сервер) не трогается; повтор с тем же файлом — те же сроки.
+    #[test]
+    fn floor_raises_old_server_fragment_to_table() {
+        for agent in [HookAgent::Claude, HookAgent::Codex] {
+            let mut root = J::Obj(Vec::new());
+            let f = floor_timeouts(&old_fragment(agent), &root, agent);
+            merge_hooks(&mut root, &f).unwrap();
+            let got = timeouts(&root);
+            assert_eq!(
+                got.len(),
+                agent.hooks().len(),
+                "{agent:?}: {}",
+                root.pretty()
+            );
+            for h in agent.hooks() {
+                let t = got.iter().find(|(e, _)| e == h.event).unwrap().1;
+                assert_eq!(t, f64::from(h.timeout_s), "{agent:?} {}", h.event);
+            }
+            if agent == HookAgent::Codex {
+                assert!(got.contains(&("PostToolUse".to_string(), 5.0)), "{got:?}");
+            }
+            // повтор: пол по уже поднятому файлу ничего не меняет
+            let once = root.pretty();
+            let f = floor_timeouts(&old_fragment(agent), &root, agent);
+            merge_hooks(&mut root, &f).unwrap();
+            assert_eq!(root.pretty(), once);
+        }
+        // новый сервер со сроком больше таблицы — его срок
+        let newer = J::parse(
+            r#"{"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "zam", "args": ["hook", "session-start"], "timeout": 30}]}]}}"#,
+        )
+        .unwrap();
+        let f = floor_timeouts(&newer, &J::Obj(Vec::new()), HookAgent::Claude);
+        assert_eq!(f, newer);
+    }
+
+    /// Больший срок пользователя у нашего хука того же события сохраняется (и дробный — как
+    /// записан); меньший — поднимается до таблицы; чужие обработчики (и во фрагменте) не меняются;
+    /// пара вне таблицы и без прежнего срока — как во фрагменте; без `timeout` — срок таблицы.
+    #[test]
+    fn floor_keeps_greater_user_timeout_and_foreign() {
+        let root = J::parse(
+            r#"{"hooks": {
+                "SessionStart": [{"hooks": [{"type": "command", "command": "zam", "args": ["hook", "session-start"], "timeout": 45.5}]}],
+                "Stop": [{"hooks": [{"type": "command", "command": "zam", "args": ["hook", "checkpoint"], "timeout": 3}]}],
+                "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "my-guard", "timeout": 300}]}]
+            }}"#,
+        )
+        .unwrap();
+        let frag = J::parse(
+            r#"{"hooks": {
+                "SessionStart": [{"hooks": [{"type": "command", "command": "zam", "args": ["hook", "session-start"], "timeout": 2}]}],
+                "Stop": [{"hooks": [{"type": "command", "command": "zam", "args": ["hook", "checkpoint"], "timeout": 2}]}],
+                "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "zam", "args": ["hook", "prompt"]},
+                                                {"type": "command", "command": "lint", "timeout": 1}]}],
+                "Notification": [{"hooks": [{"type": "command", "command": "zam", "args": ["hook", "notify"], "timeout": 2}]}]
+            }}"#,
+        )
+        .unwrap();
+        let mut merged = root.clone();
+        let f = floor_timeouts(&frag, &root, HookAgent::Claude);
+        merge_hooks(&mut merged, &f).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&merged.pretty()).unwrap();
+        let ours = |ev: &str| {
+            v["hooks"][ev]
+                .as_array()
+                .unwrap()
+                .iter()
+                .flat_map(|g| g["hooks"].as_array().unwrap().clone())
+                .find(|h| h["command"] == "zam")
+                .unwrap()
+        };
+        assert_eq!(ours("SessionStart")["timeout"], 45.5, "{v}");
+        assert_eq!(ours("Stop")["timeout"], 10, "{v}");
+        assert_eq!(ours("UserPromptSubmit")["timeout"], 130, "{v}");
+        assert_eq!(ours("Notification")["timeout"], 2, "{v}");
+        // чужие: в файле и во фрагменте — как были
+        let prompt = v["hooks"]["UserPromptSubmit"].as_array().unwrap();
+        assert_eq!(prompt[0]["hooks"][0]["command"], "my-guard");
+        assert_eq!(prompt[0]["hooks"][0]["timeout"], 300);
+        let lint = prompt
+            .iter()
+            .flat_map(|g| g["hooks"].as_array().unwrap().clone())
+            .find(|h| h["command"] == "lint")
+            .unwrap();
+        assert_eq!(lint["timeout"], 1, "{v}");
+    }
+
+    #[test]
+    fn our_kind_forms() {
+        for (s, want) in [
+            (
+                r#"{"command": "zam", "args": ["hook", "prompt"]}"#,
+                Some("prompt"),
+            ),
+            (r#"{"command": "C:\\bin\\zam.exe", "args": ["hook"]}"#, None),
+            (
+                r#"{"command": "zam hook pre-tool --agent codex"}"#,
+                Some("pre-tool"),
+            ),
+            (r#"{"command": "zam", "args": ["status", "x"]}"#, None),
+            (r#"{"command": "echo zam hook prompt"}"#, None),
+        ] {
+            assert_eq!(our_kind(&J::parse(s).unwrap()), want, "{s}");
+        }
+    }
+
     #[test]
     fn ours_detection() {
         for (s, want) in [
@@ -448,9 +750,19 @@ mod tests {
 
     #[test]
     fn gitignore_lines() {
-        assert_eq!(gitignore(None), "cache/\nlogs/\n");
-        assert_eq!(gitignore(Some("x")), "x\ncache/\nlogs/\n");
-        assert_eq!(gitignore(Some("logs/\ncache/\n")), "logs/\ncache/\n");
+        assert_eq!(gitignore(None), "cache/\nlogs/\nagent-memory.json\n");
+        assert_eq!(
+            gitignore(Some("x")),
+            "x\ncache/\nlogs/\nagent-memory.json\n"
+        );
+        assert_eq!(
+            gitignore(Some("logs/\ncache/\n")),
+            "logs/\ncache/\nagent-memory.json\n"
+        );
+        assert_eq!(
+            gitignore(Some("logs/\nagent-memory.json\ncache/\n")),
+            "logs/\nagent-memory.json\ncache/\n"
+        );
         assert_eq!(
             append_lines(Some("# свои\n"), &["/CLAUDE.local.md"]),
             "# свои\n/CLAUDE.local.md\n"

@@ -38,6 +38,15 @@ fn start(name: &str) -> (String, String) {
 
 /// [`start`] с `n` токенами `rw` пользователя «Анна».
 fn start_n(name: &str, n: usize) -> (String, Vec<String>) {
+    start_layered(name, n, |app| app)
+}
+
+/// [`start_n`] с обёрткой маршрутизатора сервера `wrap` (подмена ответов — «старый сервер»).
+fn start_layered(
+    name: &str,
+    n: usize,
+    wrap: fn(axum::Router) -> axum::Router,
+) -> (String, Vec<String>) {
     let data = tmp(&format!("{name}-data"));
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -51,6 +60,7 @@ fn start_n(name: &str, n: usize) -> (String, Vec<String>) {
                 ..common::server_defaults()
             };
             let (app, st, _) = build(cfg, Some("pw".into())).await.unwrap();
+            let app = wrap(app);
             let u = st.system.create_user("Анна", false).await.unwrap();
             let mut tokens = Vec::with_capacity(n);
             for i in 0..n {
@@ -239,13 +249,14 @@ fn init_creates_solution_block_hooks_mcp() {
         s["hooks"]["PreToolUse"][0]["hooks"][0],
         json!({"type": "command", "command": "zam", "args": ["hook", "pre-tool"], "timeout": 1})
     );
+    // сроки у агента — шаблон сервера (M8.7 §2.1)
     for (ev, timeout) in [
-        ("SessionStart", 2),
+        ("SessionStart", 15),
         // M8.4 §3: хук запроса ждёт справку препроцессинга — срок 130 с
         ("UserPromptSubmit", 130),
-        ("PostToolUseFailure", 2),
-        ("Stop", 2),
-        ("PreCompact", 2),
+        ("PostToolUseFailure", 5),
+        ("Stop", 10),
+        ("PreCompact", 10),
     ] {
         assert_eq!(s["hooks"][ev][0]["hooks"][0]["command"], "zam", "{ev}");
         assert_eq!(s["hooks"][ev][0]["hooks"][0]["timeout"], timeout, "{ev}");
@@ -260,7 +271,10 @@ fn init_creates_solution_block_hooks_mcp() {
     );
     assert!(!p.read(".mcp.json").contains(&tok));
     assert!(!p.read(".claude/settings.json").contains(&tok));
-    assert_eq!(p.read(".zeroaimemory/.gitignore"), "cache/\nlogs/\n");
+    assert_eq!(
+        p.read(".zeroaimemory/.gitignore"),
+        "cache/\nlogs/\nagent-memory.json\n"
+    );
     // токен — в домашнем конфиге ключом своего адреса (M7 §4.4), адрес машины — `url` (новая
     // машина, режим block: его не было); zam mcp берёт токен оттуда же — подсказки про ZAM_TOKEN нет
     let home: toml::Table =
@@ -386,7 +400,7 @@ fn init_is_idempotent_and_preserves_foreign_text_and_hooks() {
         1,
         "наш прежний хук заменён, а не продублирован: {s}"
     );
-    assert_eq!(stop[0]["hooks"][0]["timeout"], 2);
+    assert_eq!(stop[0]["hooks"][0]["timeout"], 10);
     assert_eq!(s["permissions"], settings["permissions"]);
     assert_eq!(s["model"], "opus");
     let text = p.read(".claude/settings.json");
@@ -462,7 +476,7 @@ fn init_codex_writes_codex_hooks() {
         h["hooks"]["UserPromptSubmit"][0]["hooks"][0]["timeout"],
         130
     );
-    assert_eq!(h["hooks"]["SessionStart"][0]["hooks"][0]["timeout"], 2);
+    assert_eq!(h["hooks"]["SessionStart"][0]["hooks"][0]["timeout"], 15);
     assert_eq!(h["hooks"]["PreToolUse"][0]["matcher"], "Bash|apply_patch");
     assert!(h["hooks"].get("PostToolUseFailure").is_none(), "{h}");
     assert!(
@@ -1043,7 +1057,9 @@ fn init_merges_new_events_idempotent() {
     assert_eq!(
         ours_in(&s, "PostToolUse"),
         [(
-            "Read|Write|Edit|MultiEdit|NotebookEdit|Bash|mcp__zeroaimemory__memory_log".to_string(),
+            "Read|Write|Edit|MultiEdit|NotebookEdit|Bash|mcp__zeroaimemory__memory_log|\
+             mcp__zeroaimemory__memory_update_entry|mcp__zeroaimemory__memory_write"
+                .to_string(),
             "post-tool".to_string()
         )]
     );
@@ -1172,7 +1188,8 @@ fn init_replaces_v2_handlers() {
         (
             "PostToolUse",
             vec![(
-                "Read|Write|Edit|MultiEdit|NotebookEdit|Bash|mcp__zeroaimemory__memory_log"
+                "Read|Write|Edit|MultiEdit|NotebookEdit|Bash|mcp__zeroaimemory__memory_log|\
+                 mcp__zeroaimemory__memory_update_entry|mcp__zeroaimemory__memory_write"
                     .to_string(),
                 "post-tool",
             )],
@@ -2480,9 +2497,11 @@ fn init_exclude_local_untracked_files() {
     git_init(&p);
     let o = p.init(&["--exclude-local", "--yes"], "");
     ok(&o);
+    // `.claude/settings.local.json` — личная настройка выключения встроенной памяти (M8.7 §7.1)
     for f in [
         ".mcp.json",
         ".claude/settings.json",
+        ".claude/settings.local.json",
         ".zeroaimemory/",
         "CLAUDE.md",
     ] {
@@ -2647,7 +2666,7 @@ fn init_kimi_agents_md_mcp_and_user_hooks() {
         })
         .count();
     assert_eq!(ours, 10, "{text}");
-    // M8.4 §3: срок хука запроса — 130 с, прочие наши — прежние 1–2 с
+    // M8.4 §3: срок хука запроса — 130 с; прочие наши — по таблице M8.7 §2.1 (1–15 с)
     for h in hooks.iter().filter(|h| {
         h["command"]
             .as_str()
@@ -2657,7 +2676,7 @@ fn init_kimi_agents_md_mcp_and_user_hooks() {
         if h["event"].as_str() == Some("UserPromptSubmit") {
             assert_eq!(t, 130, "{text}");
         } else {
-            assert!((1..=2).contains(&t), "{text}");
+            assert!((1..=15).contains(&t), "{text}");
         }
     }
     for h in hooks {
@@ -2880,4 +2899,245 @@ fn init_compact_kimi_needs_consent() {
         std::fs::read_to_string(&cfg).unwrap(),
         "[ui]\ntheme = \"dark\"\n"
     );
+}
+
+// ---- M8.7: сроки хуков не ниже таблицы клиента (новый клиент со старым сервером) ----
+
+/// Сроки сервера 0.0.27 во фрагментах `GET /agent-setup`: у сетевых хуков (кроме хука запроса,
+/// 130 с с M8.4) — 2 с, без сети — 1 с.
+fn old_server_timeout(t: i64) -> i64 {
+    if t == 1 || t == 130 { t } else { 2 }
+}
+
+/// Ответ `GET /agent-setup` «старого сервера»: сроки хуков фрагментов `claude_settings`,
+/// `codex_hooks` и `kimi_config` — как у 0.0.27 ([`old_server_timeout`]).
+async fn old_agent_setup(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let setup = req.uri().path().ends_with("/agent-setup");
+    let res = next.run(req).await;
+    if !setup || !res.status().is_success() {
+        return res;
+    }
+    let (mut parts, body) = res.into_parts();
+    let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+    let mut v: Value = serde_json::from_slice(&bytes).unwrap();
+    for key in ["claude_settings", "codex_hooks"] {
+        // `get_mut`, а не индекс: индекс вставил бы в ответ отсутствующий ключ
+        let Some(events) = v
+            .get_mut(key)
+            .and_then(|f| f.get_mut("hooks"))
+            .and_then(Value::as_object_mut)
+        else {
+            continue;
+        };
+        for g in events.values_mut().flat_map(|g| g.as_array_mut().unwrap()) {
+            for h in g["hooks"].as_array_mut().unwrap() {
+                let t = h["timeout"].as_i64().unwrap();
+                h["timeout"] = json!(old_server_timeout(t));
+            }
+        }
+    }
+    if let Some(text) = v["kimi_config"].as_str() {
+        let old: Vec<String> = text
+            .lines()
+            .map(|l| match l.strip_prefix("timeout = ") {
+                Some(t) => format!("timeout = {}", old_server_timeout(t.parse().unwrap())),
+                None => l.to_string(),
+            })
+            .collect();
+        v["kimi_config"] = json!(format!("{}\n", old.join("\n")));
+    }
+    parts.headers.remove(axum::http::header::CONTENT_LENGTH);
+    axum::response::Response::from_parts(parts, axum::body::Body::from(v.to_string()))
+}
+
+/// Сервер со сроками хуков 0.0.27 во фрагментах `GET /agent-setup`.
+fn start_old(name: &str) -> (String, String) {
+    let (url, mut t) = start_layered(name, 1, |app| {
+        app.layer(axum::middleware::from_fn(old_agent_setup))
+    });
+    (url, t.remove(0))
+}
+
+/// Сроки наших обработчиков события `ev` в JSON настроек агента (Claude Code, Codex).
+fn our_timeouts(s: &Value, ev: &str) -> Vec<Value> {
+    s["hooks"][ev]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|g| g["hooks"].as_array().cloned().unwrap_or_default())
+        .filter(|h| {
+            h["command"] == "zam"
+                || h["command"]
+                    .as_str()
+                    .is_some_and(|c| c.starts_with("zam hook "))
+        })
+        .map(|h| h["timeout"].clone())
+        .collect()
+}
+
+/// M8.7 (найдено 2026-12-02: клиент 0.0.28 с сервером 0.0.27 записал старт 2 с): `zam init` со
+/// «старым сервером» (сроки 2 с) пишет сроки таблицы клиента `zam_core::agent_hooks` — Claude
+/// Code (`.claude/settings.json`) и Codex (`.codex/hooks.json`, `PostToolUse` — 5 с); больший
+/// срок пользователя у нашего хука сохраняется, меньший поднимается; чужие хуки не меняются;
+/// повтор ничего не меняет.
+#[test]
+fn init_old_server_timeouts_raised_claude_codex() {
+    use zam_core::agent_hooks::HookAgent;
+    let (url, tok) = start_old("old-srv");
+    let p = Proj::new("old-srv", &url, &tok);
+    // сервер и правда «старый»
+    let (code, body) = api_get(&p, "/agent-setup?agent=claude");
+    assert_eq!(code, 200, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        v["claude_settings"]["hooks"]["SessionStart"][0]["hooks"][0]["timeout"],
+        2
+    );
+    let z = |kind: &str, t: f64| json!({"type": "command", "command": "zam", "args": ["hook", kind], "timeout": t});
+    std::fs::create_dir_all(p.repo.join(".claude")).unwrap();
+    std::fs::write(
+        p.repo.join(".claude/settings.json"),
+        json!({"hooks": {
+            "SessionStart": [{"hooks": [z("session-start", 40.0)]}],
+            "Stop": [
+                {"hooks": [{"type": "command", "command": "notify", "timeout": 300}]},
+                {"hooks": [z("checkpoint", 3.0)]}
+            ],
+            "PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "my-lint", "timeout": 2}]}]
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::create_dir_all(p.repo.join(".codex")).unwrap();
+    std::fs::write(
+        p.repo.join(".codex/hooks.json"),
+        json!({"hooks": {
+            "SessionStart": [{"hooks": [{"type": "command", "command": "zam hook session-start --agent codex", "timeout": 25}]}],
+            "PostToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "my-fmt", "timeout": 2}]}]
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    ok(&p.init(&["--agent", "both", "--yes"], ""));
+
+    let s = p.json(".claude/settings.json");
+    for h in HookAgent::Claude.hooks() {
+        let want = if h.event == "SessionStart" {
+            json!(40.0)
+        } else {
+            json!(h.timeout_s)
+        };
+        assert_eq!(our_timeouts(&s, h.event), [want], "{}: {s}", h.event);
+    }
+    assert_eq!(
+        s["hooks"]["Stop"][0]["hooks"][0]["command"], "notify",
+        "{s}"
+    );
+    assert_eq!(s["hooks"]["Stop"][0]["hooks"][0]["timeout"], 300, "{s}");
+    assert_eq!(
+        s["hooks"]["PreToolUse"][0]["hooks"][0]["command"],
+        "my-lint"
+    );
+    assert_eq!(s["hooks"]["PreToolUse"][0]["hooks"][0]["timeout"], 2);
+    let h = p.json(".codex/hooks.json");
+    for hk in HookAgent::Codex.hooks() {
+        let want = if hk.event == "SessionStart" {
+            25
+        } else {
+            hk.timeout_s
+        };
+        assert_eq!(
+            our_timeouts(&h, hk.event),
+            [json!(want)],
+            "{}: {h}",
+            hk.event
+        );
+    }
+    assert_eq!(our_timeouts(&h, "PostToolUse"), [json!(5)], "{h}");
+    assert_eq!(
+        h["hooks"]["PostToolUse"][0]["hooks"][0]["command"],
+        "my-fmt"
+    );
+    assert_eq!(h["hooks"]["PostToolUse"][0]["hooks"][0]["timeout"], 2);
+
+    // повтор — те же файлы байт в байт
+    let before = p.snapshot();
+    let o = p.init(&["--agent", "both", "--yes"], "");
+    ok(&o);
+    assert!(out(&o).contains("Файлы проекта актуальны"), "{}", out(&o));
+    assert_eq!(p.snapshot(), before);
+}
+
+/// M8.7: то же для Kimi Code — `[[hooks]]` пользовательского `config.toml`: сроки таблицы
+/// клиента (в схеме Kimi — целые), больший срок пользователя у нашей записи сохраняется, чужая
+/// запись не меняется; повтор ничего не меняет.
+#[test]
+fn init_old_server_timeouts_raised_kimi() {
+    use zam_core::agent_hooks::HookAgent;
+    let (url, tok) = start_old("old-srv-kimi");
+    let p = Proj::new("old-srv-kimi", &url, &tok);
+    let (code, body) = api_get(&p, "/agent-setup?agent=kimi");
+    assert_eq!(code, 200, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert!(
+        v["kimi_config"]
+            .as_str()
+            .unwrap()
+            .contains("event = \"SessionStart\"\ncommand = \"zam hook session-start --agent kimi\"\ntimeout = 2\n"),
+        "{v}"
+    );
+    let kimi = p.home.join("kimi-home");
+    std::fs::create_dir_all(&kimi).unwrap();
+    let cfg = kimi.join("config.toml");
+    std::fs::write(
+        &cfg,
+        "default_model = \"k3\"\n\n[[hooks]]\nevent = \"Stop\"\ncommand = \"zam hook checkpoint --agent kimi\"\ntimeout = 45\n\n\
+         [[hooks]]\nevent = \"Stop\"\ncommand = \"notify\"\ntimeout = 2\n",
+    )
+    .unwrap();
+    ok(&init_kimi(&p, &kimi, &["--yes"], ""));
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    let doc: toml::Table = toml::from_str(&text).unwrap();
+    let hooks = doc["hooks"].as_array().unwrap();
+    let ours: Vec<(&str, i64)> = hooks
+        .iter()
+        .filter(|h| {
+            h["command"]
+                .as_str()
+                .is_some_and(|c| c.starts_with("zam hook "))
+        })
+        .map(|h| {
+            (
+                h["event"].as_str().unwrap(),
+                h["timeout"].as_integer().unwrap(),
+            )
+        })
+        .collect();
+    let want: Vec<(&str, i64)> = HookAgent::Kimi
+        .hooks()
+        .iter()
+        .map(|h| {
+            let t = if h.event == "Stop" { 45 } else { h.timeout_s };
+            (h.event, i64::from(t))
+        })
+        .collect();
+    assert_eq!(ours, want, "{text}");
+    let notify = hooks
+        .iter()
+        .find(|h| h["command"].as_str() == Some("notify"))
+        .unwrap();
+    assert_eq!(notify["timeout"].as_integer(), Some(2), "{text}");
+    // повтор — ничего не меняется
+    let before = p.snapshot();
+    let o = init_kimi(&p, &kimi, &["--yes"], "");
+    ok(&o);
+    assert!(
+        out(&o).contains(&format!("Хуки Kimi в {} актуальны.", cfg.display())),
+        "{}",
+        out(&o)
+    );
+    assert_eq!(p.snapshot(), before);
 }

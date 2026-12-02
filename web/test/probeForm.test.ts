@@ -3,7 +3,7 @@
 // `<буква>:<id>`, вопрос и причина снятия — в пределах сервера.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { parseProbeTargets, questionError, reasonError } from '../src/lib/probeForm.ts';
+import { parseProbeTargets, probesShown, questionError, reasonError } from '../src/lib/probeForm.ts';
 
 const id = (n: number) => `01KQ0000000000000000000E${String(n).padStart(2, '0')}`;
 
@@ -26,4 +26,18 @@ test('probe_question_and_reason_limits', () => {
   assert.equal(reasonError(' аб '), 'Причина — от 3 символов: что в пробе неверно.');
   assert.equal(reasonError('цель замещена'), '');
   assert.equal(reasonError('я'.repeat(501)), 'Причина — не длиннее 500 символов (сейчас 501).');
+});
+
+test('probes_shown_vs_active_count', () => {
+  // правило счётчиков (M8.7): список проб — последние 200 по фильтру; короче числа — «из N»
+  const sum = { active: 340, by_kind: { probe: 300, cache: 40 }, by_split: { dev: 250, test: 90 } };
+  const f = (kind = '', status = 'active', split = '') => ({ kind, status, split });
+  assert.equal(probesShown(200, f(), sum, 200), 'Показаны 200 последних проб из 340 — уточните фильтры.');
+  assert.equal(probesShown(40, f('cache'), sum, 200), '');
+  assert.equal(probesShown(200, f('probe'), sum, 200), 'Показаны 200 последних проб из 300 — уточните фильтры.');
+  assert.equal(probesShown(90, f('', 'active', 'test'), sum, 200), '');
+  // сочетание без числа в сводке — только при полной странице
+  assert.equal(probesShown(120, f('probe', 'active', 'dev'), sum, 200), '');
+  assert.equal(probesShown(200, f('', ''), sum, 200), 'Показаны 200 последних проб — уточните фильтры.');
+  assert.equal(probesShown(3, f(), null, 200), '');
 });

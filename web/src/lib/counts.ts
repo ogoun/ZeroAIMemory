@@ -24,8 +24,9 @@ const label = (n: number, f: Forms): string => `${formatCount(n)} ${plural(n, f[
 export const countLabel = (journal: Journal, n: number): string =>
   label(n, journal === 'code' ? FILE_FORMS : RECORD_FORMS);
 
-/** Метка открытых вопросов: «открыто 2». */
-export const openLabel = (n: number): string => `открыто ${formatCount(n)}`;
+/** Метка открытых вопросов: «без ответа 2» — те же слова и число, что у чипа «Без ответа» журнала
+ * «Вопросы» (M8.7, правило счётчиков ТЗ §15.1; до M8.7 — «открыто 2»). */
+export const openLabel = (n: number): string => `без ответа ${formatCount(n)}`;
 
 /** Число «Задач» с шагами планов (M7.3, спецификация §6.14 п. 10, задача 10c): «109 записей: 37
  * задач и 72 шага планов» — число журнала считает все записи, доска по умолчанию — задачи без
@@ -33,7 +34,7 @@ export const openLabel = (n: number): string => `открыто ${formatCount(n)
 export const tasksSplit = (n: number, steps: number): string | null =>
   steps > 0 ? `${countLabel('tasks', n)}: ${label(Math.max(0, n - steps), TASK_FORMS)} и ${label(steps, PLAN_STEP_FORMS)}` : null;
 
-/** Описание журнала целиком: «3 записи», у «Вопросов» с открытыми — «3 записи, открыто 1», у
+/** Описание журнала целиком: «3 записи», у «Вопросов» с открытыми — «3 записи, без ответа 1», у
  * «Задач» с шагами планов (`steps`) — «109 записей: 37 задач и 72 шага планов». */
 export const countDescription = (journal: Journal, n: number, open = 0, steps = 0): string => {
   const split = journal === 'tasks' ? tasksSplit(n, steps) : null;

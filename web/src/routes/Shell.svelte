@@ -259,7 +259,7 @@
   let journalCounts = $derived(
     route.name === 'journal' && journalSpace ? counts.get(route.user, spaceRef(journalSpace)) : null,
   );
-  /** Измеренная рамка числа (и «открыто N») каждого журнала полосы: ссылка оставляет под неё поле. */
+  /** Измеренная рамка числа (и «без ответа N») каждого журнала полосы: ссылка оставляет под неё поле. */
   let stripOver = $state<Record<string, DOMRectReadOnly | undefined>>({});
 
   /** Пользователь, в заметках которого ищет Ctrl+K: открытый, иначе свой. */
@@ -645,7 +645,7 @@
               {@const steps = j === 'tasks' ? (journalCounts?.task_steps ?? 0) : 0}
               {@const ow = stripOver[j]?.width}
               {@const w = n === undefined ? undefined : ow ? `${ow}px` : `${formatCount(n).length}ch`}
-              <!-- число и «открыто N» — отдельный элемент поверх правого поля ссылки (вне её имени и
+              <!-- число и «без ответа N» — отдельный элемент поверх правого поля ссылки (вне её имени и
                    текста, N3): место под него ссылка оставляет полем по его измеренной ширине, перенос
                    строки их не разделяет -->
               <a

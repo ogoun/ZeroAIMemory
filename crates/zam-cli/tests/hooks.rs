@@ -30,21 +30,19 @@ const G: &str = "0192f1c4-7a1e-7c3b-9a55-2b1f6f0d9e61";
 /// Адрес, где заведомо никто не слушает (порт discard).
 const DEAD: &str = "http://127.0.0.1:9";
 /// Предел одиночного замера и p95 серии времени хука внутри процесса по команде (R3, fix round
-/// 1, m-1): ×4 от бюджета §10.3 — `pre-tool` 200 мс, `checkpoint` 400 мс, `session-start` 1200 мс,
-/// `prompt` и `post-tool` 1000 мс. Запас — на остановки диска отладочной сборки (запись строки
-/// `hooks.log`, возврат очереди: на занятом HDD одна операция с файлом — до сотен мс); сам бюджет
-/// сверяют медиана серии ([`assert_series`]) и лучший из повторов ([`max_inner`]).
+/// 1, m-1): ×4 от бюджета замера — `pre-tool` 200 мс, `checkpoint` 400 мс, `session-start`
+/// 1200 мс, `prompt` и `post-tool` 1000 мс. Запас — на остановки диска отладочной сборки (запись
+/// строки `hooks.log`, возврат очереди: на занятом HDD одна операция с файлом — до сотен мс); сам
+/// бюджет сверяют медиана серии ([`assert_series`]) и лучший из повторов ([`max_inner`]).
 fn max_for(kind: &str) -> Duration {
     Duration::from_millis(4 * budget_ms(kind))
 }
-/// Бюджет команды хука §10.3, мс (`Kind::budget_ms`; у `post-tool` — режима ошибки).
+/// Бюджет хука в замерах, мс: прежний бюджет §10.3 (`common::legacy_budget_ms`). С M8.7 бюджет
+/// продукта — таблица §2.1, ограниченная сроком хука у агента (§2.2); замеры идут со сроками
+/// агента `common::legacy_hook_env` ([`Proj::hook_at`]), при которых действующий бюджет равен
+/// этому: быстрый путь с отвечающим сервером обязан укладываться в прежние сотни мс.
 fn budget_ms(kind: &str) -> u64 {
-    match kind {
-        "checkpoint" => 100,
-        "session-start" | "subagent-start" => 300,
-        "pre-tool" => 50,
-        _ => 250,
-    }
+    common::legacy_budget_ms(kind)
 }
 /// Предел времени хука внутри процесса ([`Times::inner`]) у лучшего из повторов с медленным
 /// сервером: полтора бюджета §10.3 (`session-start` 450 мс, `checkpoint` 150 мс). Срок HTTP —
@@ -354,6 +352,15 @@ impl Proj {
             .unwrap()
             .join(format!("hook-timing-{n}.txt"));
         let mut c = self.cmd(url);
+        // замер с бюджетом продукта — со сроками хуков агента, при которых он равен прежнему
+        // (M8.7 §2.2, `common::legacy_budget_ms`); щедрый бюджет содержимого — без них (строки
+        // «сроки хуков старые» в дайджесте нет); тест задал сроки агента в проекте сам — его
+        // сроки
+        let own = self.repo.join(".claude/settings.json").exists()
+            || self.repo.join(".codex/hooks.json").exists();
+        if !own && !envs.iter().any(|(k, _)| *k == "ZAM_TEST_HOOK_BUDGET_MS") {
+            c.envs(common::legacy_hook_env());
+        }
         c.env("ZAM_TEST_HOOK_TIMING", &file)
             .envs(envs.iter().copied())
             .args(["hook", kind, "--agent", agent])
@@ -524,9 +531,12 @@ fn compact_quiet(o: &Output) {
 /// Начало строки агенту, когда `/recall` старта не удался (аудит 3, A19).
 const UNAVAILABLE: &str = "ZeroAIMemory: сервер памяти ";
 
-/// `session-start` без дайджеста: одна строка о сбое `/recall` (без сводки журнала).
+/// `session-start` без дайджеста: одна строка о сбое `/recall` (без сводки журнала); у замера
+/// со сроками агента `common::legacy_hook_env` перед ней — строка «сроки хуков старые» (M8.7
+/// §2.2).
 fn unavailable_only(o: &Output) {
     let c = context(o, "SessionStart");
+    let c = common::without_hooks_stale(&c);
     assert!(
         c.starts_with(UNAVAILABLE)
             && c.contains("Rules этой сессии не получены")
@@ -1201,8 +1211,12 @@ fn post_tool_failure_error_regex_hint() {
     );
     let c = context(&p.hook("post-tool", &ev), "PostToolUseFailure");
     assert_eq!(c.matches(&format!("i:{id}")).count(), 1, "без дублей: {c}");
-    // сервер выключен: кэш того же адреса — локальная подсказка
+    // сервер выключен: кэш того же адреса — локальная подсказка. Замер — в новой сессии: сроки
+    // хуков закреплены за сессией на её старте (M8.7 §2.2), а `pf-1` начата без сроков агента
+    // (бюджет 1700 мс; отказ соединения с закрытым портом на Windows — около 2 с)
     write_cache(&p, DEAD);
+    let mut ev = ev.clone();
+    ev["session_id"] = json!("pf-2");
     let (o, d) = p.hook_best(DEAD, "post-tool", "claude", ev.to_string().as_bytes());
     let c = context(&o, "PostToolUseFailure");
     assert!(
@@ -1382,20 +1396,24 @@ fn checkpoint_reminds_next_step_for_claimed_task() {
     let j = p.session("cp-t1");
     assert_eq!(j["claimed_tasks"][0]["id"], t1.as_str(), "{j}");
     assert!(j["memory_writes"].as_i64().unwrap() >= 2, "{j}");
-    // без правок — тишина; с правками — напоминание о next_step, один раз
+    // без правок — тишина; с правками — напоминание о next_step, один раз (сервер до M8.7: у
+    // задачи нет `updated_at`); сервер M8.7 (`updated_at` есть, шаг только что обновлён) —
+    // тишина: о шаге напоминает застой (M8.7 §4.2), а не правка файла
     empty(&stop("cp-t1"));
     p.hook("pre-tool", &write_ev(&p, "cp-t1", "a.txt"));
-    let v = hook_json(&stop("cp-t1"));
-    assert_eq!(v["decision"], "block", "{v}");
-    let reason = v["reason"].as_str().unwrap();
-    assert!(
-        reason.contains(&format!("обнови next_step задачи {k1} («Рефакторинг»)")),
-        "{reason}"
-    );
-    assert!(
-        !reason.contains("zam log changelog"),
-        "в память уже писали: {reason}"
-    );
+    if j["claimed_tasks"][0]["updated_at"].is_null() {
+        let v = hook_json(&stop("cp-t1"));
+        assert_eq!(v["decision"], "block", "{v}");
+        let reason = v["reason"].as_str().unwrap();
+        assert!(
+            reason.contains(&format!("обнови next_step задачи {k1} («Рефакторинг»)")),
+            "{reason}"
+        );
+        assert!(
+            !reason.contains("zam log changelog"),
+            "в память уже писали: {reason}"
+        );
+    }
     empty(&stop("cp-t1"));
     // захваченная, но не in_progress — напоминания нет
     start_s("cp-t2");
@@ -1546,6 +1564,8 @@ fn session_start_token_scope_note() {
     let ev = p.ev("SessionStart", "t403", json!({"source": "startup"}));
     let (o, _) = p.hook_at(&url, "session-start", "claude", ev.to_string().as_bytes());
     let c = context(&o, "SessionStart");
+    // замер со сроками агента — первой строкой «сроки хуков старые» (M8.7 §2.2)
+    let c = common::without_hooks_stale(&c);
     assert!(
         c.starts_with("ZeroAIMemory: токен не даёт доступа к этому проекту — дайджест и Rules не получены; нужен токен с этим проектом (`zam init --token <токен>`)")
             && !c.contains('\n'),
@@ -2938,7 +2958,7 @@ fn changed_queue_dropped_on_permanent_4xx() {
     let p = Proj::new("flush-422", &url, "zam_x");
     put_queue(&p, "d1", &[("src/a.rs".into(), 'a')]);
     let pr = p.ev("UserPromptSubmit", "d1", json!({"prompt": "x"}));
-    let _ = p.hook_at(&url, "prompt", "claude", pr.to_string().as_bytes());
+    let _ = p.hook_content(&url, "prompt", "claude", pr.to_string().as_bytes());
     assert!(queue(&p, "d1").is_empty());
     assert!(p.log().contains("отброшена"), "{}", p.log());
     let (url, _) = common::stub(
@@ -2949,7 +2969,7 @@ fn changed_queue_dropped_on_permanent_4xx() {
     let p = Proj::new("flush-429", &url, "zam_x");
     put_queue(&p, "d2", &[("src/a.rs".into(), 'a')]);
     let pr = p.ev("UserPromptSubmit", "d2", json!({"prompt": "x"}));
-    let _ = p.hook_at(&url, "prompt", "claude", pr.to_string().as_bytes());
+    let _ = p.hook_content(&url, "prompt", "claude", pr.to_string().as_bytes());
     assert_eq!(queue(&p, "d2").len(), 1, "429 — повтор позже");
     // задача 9: 403, 404, 410 бывают временными (доступ не одобрен, старый сервер) — очередь
     // остаётся; 400 и 413 — отбрасывается
@@ -2968,7 +2988,9 @@ fn changed_queue_dropped_on_permanent_4xx() {
         let p = Proj::new(&format!("flush-{code}"), &url, "zam_x");
         put_queue(&p, "d3", &[("src/a.rs".into(), 'a')]);
         let pr = p.ev("UserPromptSubmit", "d3", json!({"prompt": "x"}));
-        let _ = p.hook_at(&url, "prompt", "claude", pr.to_string().as_bytes());
+        // содержимое (судьба очереди), не время: очередь уходит после `/recall(prompt)` в
+        // остаток срока (M8.7 §2.5) — со щедрым бюджетом
+        let _ = p.hook_content(&url, "prompt", "claude", pr.to_string().as_bytes());
         assert_eq!(queue(&p, "d3").len(), usize::from(keep), "{code}");
     }
 }
@@ -3151,7 +3173,8 @@ fn session_start_flushes_before_file_refs() {
 }
 
 /// §9.3: пара «ошибка → исправление» и правки — единственное напоминание `Stop` содержит
-/// «запиши gotcha/failure с error_regex: …», второго нет.
+/// «запиши gotcha/failure с триггерами: error_regex — после ошибки «…», command_regex на `<exe>`
+/// — предупредит до команды» (M8.7 §4.3), второго на ту же пару нет.
 #[test]
 fn checkpoint_reminds_fix_once() {
     let _g = serial();
@@ -3169,10 +3192,16 @@ fn checkpoint_reminds_fix_once() {
     assert!(r.contains("zam log changelog"), "{r}");
     let line = r
         .lines()
-        .find(|l| l.starts_with("ZeroAIMemory: запиши gotcha/failure с error_regex: "))
+        .find(|l| {
+            l.starts_with(
+                "ZeroAIMemory: запиши gotcha/failure с триггерами: error_regex — после ошибки «",
+            )
+        })
         .unwrap_or_else(|| panic!("нет строки пары: {r}"));
     assert!(
-        line.contains("cannot find value") && line.contains("(правки: src/a.rs)"),
+        line.contains("cannot find value")
+            && line.contains("command_regex на `cargo` — предупредит до команды")
+            && line.contains("(правки: src/a.rs)"),
         "{line}"
     );
     empty(&p.hook("checkpoint", &stop));
@@ -7048,6 +7077,8 @@ fn slow_snapshot_put_keeps_digest() {
                     .map(str::to_string)
             })
             .unwrap_or_default();
+        // замер со сроками агента — с первой строкой «сроки хуков старые» (M8.7 §2.2)
+        let c = common::without_hooks_stale(&c).to_string();
         let good = c.starts_with('D') && d <= max_for("session-start");
         tries.push((c, d));
         if good {
@@ -8871,11 +8902,15 @@ fn prompt_deep_waits_budget() {
         "{d:?}"
     );
     assert!(q.log().contains("recall(prompt):"), "{}", q.log());
-    // без препроцессинга — прежний бюджет хука
+    // без препроцессинга — бюджет хука по таблице M8.7 §2.1 (2000 мс: срок агента 130 с его не
+    // ограничивает)
     write_preprocess(&q, &slow, Some((false, 1000)));
-    let (o, d) = q.hook_best(&slow, "prompt", "claude", qr.to_string().as_bytes());
+    let (o, d) = q.hook_at(&slow, "prompt", "claude", qr.to_string().as_bytes());
     empty(&o);
-    assert!(d <= max_inner("prompt"), "{d:?}");
+    assert!(
+        d >= Duration::from_millis(1800) && d < Duration::from_millis(3000),
+        "{d:?}"
+    );
 }
 
 /// M8.4 §3: срок хука запроса у агента 2 с (хуки до `zam init` 0.0.25) или без срока при
@@ -8914,7 +8949,13 @@ fn prompt_old_agent_timeout_no_deep_and_digest_line() {
         &std::fs::read_to_string(p.session_file("hookto", "po-1", ".json").unwrap()).unwrap(),
     )
     .unwrap();
-    assert_eq!(pin, json!({"agent": "claude-code", "timeout_ms": 2000}));
+    // M8.7 §2.2: закреплены сроки всех хуков `zam` (здесь — только хук запроса), `timeout_ms` —
+    // для прежнего клиента
+    assert_eq!(
+        pin,
+        json!({"agent": "claude-code", "timeout_ms": 2000,
+               "hooks": {"UserPromptSubmit:prompt": 2000}})
+    );
     let (o, b) = ask("claude", &p, "po-1");
     assert_eq!(o, HINT);
     assert!(b.get("deep").is_none(), "{b}");
@@ -9281,11 +9322,17 @@ fn precompact_instruction_for_claude_only() {
         "простой текст: {text}"
     );
     assert!(text.starts_with("Сводка — короткая:"), "{text}");
+    // сервер до M8.7 — `next_step: «…»`, с `updated_at` (M8.7 §4.1) — свежий шаг с временем
+    // `next_step (от HH:MM UTC): «…»`
+    let task = text
+        .lines()
+        .find(|l| l.contains(&format!("k:{k} «Сделать вход», next_step")))
+        .unwrap_or_else(|| panic!("нет строки задачи: {text}"));
     assert!(
-        text.contains(&format!(
-            "k:{k} «Сделать вход», next_step: «дописать тест входа»"
-        )),
-        "{text}"
+        task.ends_with(", next_step: «дописать тест входа».")
+            || (task.contains(", next_step (от ")
+                && task.ends_with(" UTC): «дописать тест входа».")),
+        "{task}"
     );
     let (o, _) = p.hook_roomy(&p.url, "checkpoint", "codex", &ev);
     assert_eq!(ok(&o), "", "Codex берёт инструкцию из compact_prompt");

@@ -2,7 +2,12 @@
 //! при переименовании — M6.6 §9, замечание 23), роль в решении, число ожидающих запросов доступа
 //! к решениям пользователя (M0, холодный старт ≤ 20 мс) и версия блока инструкции в
 //! CLAUDE.md/AGENTS.md против версии сервера (`GET /agent-setup`, §15.5): устарел — одно
-//! напоминание.
+//! напоминание. M8.7 §2.6: строка «Хуки за 24 ч: вызовов N, срывов по сроку M (x %)» с самыми
+//! частыми видами срывов — по счётчику хуков проекта (`cache/hookstat-<YYYYMMDD>.jsonl`,
+//! [`crate::cmd::hook::stat`]; без сети, счётчика нет — строки нет). M8.7 §7.1: строка
+//! «Встроенная память <агент>: …» у каждого используемого в проекте агента — выключена (файл),
+//! включена (ключ выключения), по проекту не выключается (совет); без сети
+//! ([`super::agent_memory::cli::project_states`]).
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
@@ -100,6 +105,9 @@ pub fn run(flags: Flags, as_json: bool) -> u8 {
         field("version"),
         field("git"),
     );
+    rep.hooks = hook_stat(&cwd);
+    rep.agent_memory =
+        super::agent_memory::cli::project_states(&super::agent_memory::cli::env_here());
 
     // 2. токен: /spaces
     let Some(token) = r.token else {
@@ -218,6 +226,14 @@ fn str_of(v: &Value) -> String {
     v.as_str().unwrap_or("?").to_string()
 }
 
+/// Счётчик хуков проекта за последние 24 ч (M8.7 §2.6): кэш корня проекта, как у хуков; нет
+/// файлов — `None`.
+fn hook_stat(cwd: &Path) -> Option<super::hook::stat::Summary> {
+    let root = super::hook::project_root(cwd, &home_dir());
+    let cache = root.join(".zeroaimemory").join("cache");
+    super::hook::stat::last_24h(&cache, super::hook::tasks::now_secs())
+}
+
 struct Report {
     url: Found,
     version: String,
@@ -236,6 +252,10 @@ struct Report {
     pending: Option<u64>,
     /// Версия блока инструкции: (в файле, на сервере).
     block: Option<(Option<u32>, u32)>,
+    /// Хуки за последние 24 ч (M8.7 §2.6).
+    hooks: Option<super::hook::stat::Summary>,
+    /// Встроенная память используемых в проекте агентов (M8.7 §7.1): название и состояние.
+    agent_memory: Vec<(&'static str, super::agent_memory::State)>,
 }
 
 impl Report {
@@ -261,6 +281,8 @@ impl Report {
             role: None,
             pending: None,
             block: None,
+            hooks: None,
+            agent_memory: Vec::new(),
         }
     }
 
@@ -294,6 +316,17 @@ impl Report {
                     "current": server,
                     "outdated": local.is_some_and(|l| l < server),
                 })),
+                "hooks_24h": self.hooks.as_ref().map(|h| json!({
+                    "calls": h.calls,
+                    "timeouts": h.timeouts,
+                    "timeout_share": h.share(),
+                    "top": h.top.iter().map(|(k, n)| json!({"kind": k, "count": n})).collect::<Vec<_>>(),
+                })),
+                "agent_memory": self.agent_memory.iter().map(|(a, s)| json!({
+                    "agent": a,
+                    "state": s.code(),
+                    "text": s.line(),
+                })).collect::<Vec<_>>(),
                 "error": problem,
             });
             println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
@@ -347,6 +380,12 @@ impl Report {
             Some((Some(l), _)) => println!("Блок инструкции: v{l} (актуален)"),
             Some((None, _)) => println!("Блок инструкции: не найден (zam init)"),
             None => {}
+        }
+        if let Some(h) = &self.hooks {
+            println!("{}", h.line());
+        }
+        for (a, s) in &self.agent_memory {
+            println!("Встроенная память {a}: {}", s.line());
         }
         if let Some(p) = problem {
             eprintln!("{p}");

@@ -12,7 +12,11 @@
 //!   входа на живом Codex не проверен);
 //! - знание о файле (M4.5 §6.3, ключ `file_context`) у правки — первыми строками, до
 //!   триггеров `file_glob`: те же строки, что у `post-tool` на `Read`, раз за сессию на файл;
-//! - запись показывается не больше раза за сессию (`shown-<сессия>.json`); правка
+//! - подсказка к записи по триггеру — раз за эпоху сессии (`shown-<сессия>.json`) и снова, если
+//!   с её прошлого показа прошло не меньше [`REPEAT_AFTER`] вызовов `pre-tool` (M8.7 §4.3: опасная
+//!   команда в той же эпохе раньше проходила без предупреждения; счётчик вызовов —
+//!   `Shown::pre_calls`, номер показа записи — `Shown::pre_at`); знание о файле — раз за эпоху на
+//!   файл, как раньше; правка
 //!   Write/Edit/MultiEdit/NotebookEdit/`apply_patch` — маркер `edits-<сессия>` для `checkpoint`
 //!   (R1). Маркер пишется и при выключенном `pre_tool`, если включён `checkpoint`
 //!   **[решение исполнителя]**.
@@ -36,6 +40,9 @@ use super::{Env, Flag, Kind, Settings};
 
 /// Предел размера скомпилированного regex — как у проверки триггеров на сервере.
 const REGEX_SIZE_LIMIT: usize = 1 << 20;
+/// Вызовов `pre-tool` с прошлого показа подсказки к записи, после которых она показывается
+/// снова (M8.7 §4.3).
+pub const REPEAT_AFTER: u64 = 30;
 /// Предел команды для сопоставления, байт.
 const COMMAND_SCAN_MAX: usize = 64 * 1024;
 
@@ -110,7 +117,11 @@ pub fn run(env: &Env, inp: &Input, s: &Settings) -> Output {
         (f.map(str::to_string).into_iter().collect(), command)
     };
     let mut shown = session.map(|id| cache::read_shown(env, id));
-    let mut dirty = false;
+    // счётчик вызовов сессии — повтор подсказок через [`REPEAT_AFTER`] вызовов (M8.7 §4.3)
+    if let Some(sh) = shown.as_mut() {
+        sh.pre_calls += 1;
+    }
+    let mut dirty = shown.is_some();
     let mut lines: Vec<String> = Vec::new();
     // знание о файле (M4.5 §6.3) — перед триггерами `file_glob`, в общем пределе текста
     if is_edit_tool(tool) && s.flag_on(Flag::FileContext) {
@@ -135,12 +146,10 @@ pub fn run(env: &Env, inp: &Input, s: &Settings) -> Output {
                 continue;
             }
             taken.push(&t.entry_id);
-            if let Some(sh) = shown.as_mut() {
-                if sh.shown.contains(&t.entry_id) {
-                    continue;
-                }
-                sh.shown.push(t.entry_id.clone());
-                dirty = true;
+            if let Some(sh) = shown.as_mut()
+                && !due(sh, &t.entry_id)
+            {
+                continue;
             }
             lines.push(t.hint(&lead));
         }
@@ -154,6 +163,23 @@ pub fn run(env: &Env, inp: &Input, s: &Settings) -> Output {
         cache::note_tokens(env, id, cache::TOKENS_PRE_TOOL, &text);
     }
     Output::context(&inp.event, &text)
+}
+
+/// Подсказку к записи `id` пора показать (M8.7 §4.3): в эпохе сессии её не было или с прошлого
+/// показа прошло не меньше [`REPEAT_AFTER`] вызовов `pre-tool`; показ отмечается (`shown`,
+/// номер вызова — `pre_at`).
+pub fn due(sh: &mut cache::Shown, id: &str) -> bool {
+    let now = sh.pre_calls;
+    if sh.shown.iter().any(|x| x == id) {
+        let last = sh.pre_at.get(id).copied().unwrap_or(0);
+        if now.saturating_sub(last) < REPEAT_AFTER {
+            return false;
+        }
+    } else {
+        sh.shown.push(id.to_string());
+    }
+    sh.pre_at.insert(id.to_string(), now);
+    true
 }
 
 /// `tool_input.command`: строка или массив аргументов (через пробел).
@@ -234,6 +260,41 @@ mod tests {
         }
     }
 
+    /// M8.7 §4.3: подсказка к записи — при первом совпадении и снова через 30 вызовов `pre-tool`
+    /// с прошлого показа; запись, показанная до M8.7 (без номера), — как показанная на вызове 0.
+    #[test]
+    fn hint_repeats_after_30_calls() {
+        let mut sh = cache::Shown::default();
+        let call = |sh: &mut cache::Shown| sh.pre_calls += 1;
+        call(&mut sh);
+        assert!(due(&mut sh, "E1"), "первый показ");
+        for _ in 0..29 {
+            call(&mut sh);
+            assert!(!due(&mut sh, "E1"));
+        }
+        call(&mut sh);
+        assert_eq!(sh.pre_calls, 31);
+        assert!(due(&mut sh, "E1"), "30 вызовов спустя — снова");
+        assert!(!due(&mut sh, "E1"));
+        assert_eq!(sh.pre_at["E1"], 31);
+        assert_eq!(sh.shown, ["E1"]);
+        // показ до M8.7: в `shown` без номера
+        let mut old = cache::Shown {
+            shown: vec!["E2".into()],
+            pre_calls: 29,
+            ..cache::Shown::default()
+        };
+        assert!(!due(&mut old, "E2"));
+        old.pre_calls = 30;
+        assert!(due(&mut old, "E2"));
+        // формат файла: новые поля — только когда есть
+        let v = serde_json::to_value(cache::Shown::default()).unwrap();
+        assert_eq!(v, serde_json::json!({"shown": [], "reminded": false}));
+        let back: cache::Shown =
+            serde_json::from_value(serde_json::json!({"shown": ["x"], "reminded": true})).unwrap();
+        assert_eq!(back.pre_calls, 0);
+    }
+
     /// M7.5 §8.9 п. 2: `pre_tool::matches` на общем модуле даёт то же, что прежнее сопоставление —
     /// маски с `**`, `{a,b}`, классами, регистром ОС, путями вне корня и с `..`, неверная маска
     /// (пропуск и строка журнала), `tools`, `command_regex` рядом.
@@ -251,6 +312,8 @@ mod tests {
             root: root.clone(),
             solution: None,
             home: PathBuf::from("."),
+            budget: Kind::PreTool.default_budget_ms(),
+            agent_ms: None,
         };
         let patterns = [
             "**/*.sh",

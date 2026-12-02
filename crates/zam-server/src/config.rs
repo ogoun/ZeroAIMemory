@@ -61,6 +61,56 @@ pub struct ServerConfig {
     pub import: ImportSection,
     pub snapshot: SnapshotSection,
     pub works: WorksSection,
+    pub mcp: McpSection,
+}
+
+/// Секция `[mcp]` (M8.7 §6): MCP-сервер `/mcp`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpSection {
+    /// Инструменты, которые `tools/list` отдаёт с `_meta: {"anthropic/alwaysLoad": true}`
+    /// (Claude Code грузит их схемы сразу, без ToolSearch; прочие клиенты `_meta` не читают). По
+    /// умолчанию — `memory_search`, `memory_read`, `memory_log`, `memory_update_entry` (около 4–5
+    /// тыс. токенов схем в контексте Claude Code — их покрывает кэш промпта; «качество важнее
+    /// экономии»); пусто — признак не отдаётся. Неизвестное имя — ошибка конфигурации.
+    pub always_load: Vec<String>,
+}
+
+impl Default for McpSection {
+    fn default() -> Self {
+        Self {
+            always_load: [
+                "memory_search",
+                "memory_read",
+                "memory_log",
+                "memory_update_entry",
+            ]
+            .map(String::from)
+            .to_vec(),
+        }
+    }
+}
+
+impl McpSection {
+    fn validate(&self) -> Result<(), ConfigError> {
+        for name in &self.always_load {
+            if crate::mcp::tools::ToolName::parse(name).is_none() {
+                let known: Vec<&str> = crate::mcp::tools::ToolName::ALL
+                    .iter()
+                    .map(|t| t.as_str())
+                    .collect();
+                return Err(ConfigError::Invalid {
+                    key: "mcp.always_load".into(),
+                    source_name: "итог".into(),
+                    message: format!(
+                        "неизвестный инструмент «{name}» (известны: {})",
+                        known.join(", ")
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -676,6 +726,12 @@ pub struct InsightsSection {
     /// «близкая» к новому решению агента (`warnings: decision_near_axiom`; M4.5, §5.1);
     /// 0..=1, по умолчанию 0,80.
     pub decision_conflict_threshold: f32,
+    /// Порог просмотра проверки похожих без записи (`POST /spaces/{space}/entries/similar`, M8.7):
+    /// insight, заметка или правило Rules с dense-косинусом целиком не ниже — «возможный дубль»,
+    /// его показывают человеку (перенос встроенной памяти агентов); порог лучшего пункта правила
+    /// или заметки — на 0,02 ниже (`api::similar`). Ниже `dedup_threshold`; 0,5..=1, по умолчанию
+    /// 0,70 (калибровка каскада на bge-m3 — `deploy/config.example.toml`).
+    pub similar_threshold: f32,
 }
 
 impl InsightsSection {
@@ -694,6 +750,14 @@ impl InsightsSection {
                     message: "должно быть в 0..=1".into(),
                 });
             }
+        }
+        let s = self.similar_threshold;
+        if !(s.is_finite() && (0.5..=1.0).contains(&s)) || s > self.dedup_threshold {
+            return Err(ConfigError::Invalid {
+                key: "insights.similar_threshold".into(),
+                source_name: "итог".into(),
+                message: "должно быть в 0,5..=1 и не выше insights.dedup_threshold".into(),
+            });
         }
         Ok(())
     }
@@ -884,6 +948,11 @@ pub struct RecallSection {
     /// назад (1..=168, 24). Сутки **[решение исполнителя M8.5]**: «вчерашняя» работа ещё
     /// передаётся, более давняя — уже в задачах и записях памяти.
     pub handoff_hours: u32,
+    /// Порог застоя шага задачи сессии, минут (1..=1440, 30; M8.7 §3.3, §4.1): задача сессии
+    /// `in_progress`, чей `updated_at` раньше последнего обращения сессии больше чем на столько
+    /// минут, даёт строку-действие в дайджесте и пакете восстановления; клиенту — поле
+    /// `task_stale_min` ответа `GET /sessions/{id}` (инструкция сводки сжатия).
+    pub task_stale_min: u32,
 }
 
 impl RecallSection {
@@ -955,6 +1024,9 @@ impl RecallSection {
         }
         if !(1..=168).contains(&self.handoff_hours) {
             return Err(bad("handoff_hours", "от 1 до 168"));
+        }
+        if !(1..=1440).contains(&self.task_stale_min) {
+            return Err(bad("task_stale_min", "от 1 до 1440"));
         }
         Ok(())
     }
@@ -1884,6 +1956,7 @@ impl Default for ServerConfig {
             insights: InsightsSection {
                 dedup_threshold: 0.90,
                 decision_conflict_threshold: 0.80,
+                similar_threshold: 0.70,
             },
             read: ReadSection {
                 max_items: 20,
@@ -1920,6 +1993,7 @@ impl Default for ServerConfig {
                 snapshot_digest_days: 2,
                 handoff_tokens: 400,
                 handoff_hours: 24,
+                task_stale_min: 30,
             },
             limits: LimitsSection {
                 note_max_bytes: 5_242_880,
@@ -1937,6 +2011,7 @@ impl Default for ServerConfig {
             import: ImportSection::default(),
             snapshot: SnapshotSection::default(),
             works: WorksSection::default(),
+            mcp: McpSection::default(),
         }
     }
 }
@@ -2118,6 +2193,7 @@ pub fn load(
     cfg.import.validate()?;
     cfg.snapshot.validate()?;
     cfg.works.validate()?;
+    cfg.mcp.validate()?;
     Ok(cfg)
 }
 
@@ -2272,6 +2348,8 @@ mod tests {
         assert_eq!(c.insights.dedup_threshold, 0.90);
         // M4.5: близкие аксиомы решений и порядок по `contradicts`
         assert_eq!(c.insights.decision_conflict_threshold, 0.80);
+        // M8.7, задача 6: порог просмотра проверки похожих (калибровка на bge-m3)
+        assert_eq!(c.insights.similar_threshold, 0.70);
         assert!(c.search.contradicts_order);
         assert_eq!(c.search.kind_boost_mode, KindBoostMode::Always);
     }
@@ -2382,10 +2460,12 @@ mod tests {
             env("ZAM_SEARCH__BOOST_AREA", "1.3"),
             env("ZAM_INSIGHTS__DEDUP_THRESHOLD", "0.85"),
             env("ZAM_INSIGHTS__DECISION_CONFLICT_THRESHOLD", "0.7"),
+            env("ZAM_INSIGHTS__SIMILAR_THRESHOLD", "0.8"),
             env("ZAM_SEARCH__CONTRADICTS_ORDER", "false"),
         ];
         let c = load(None, &ok, &Default::default()).unwrap();
         assert_eq!(c.insights.decision_conflict_threshold, 0.7);
+        assert_eq!(c.insights.similar_threshold, 0.8);
         assert!(!c.search.contradicts_order);
         assert_eq!(
             (c.search.boost_area, c.insights.dedup_threshold),
@@ -2400,6 +2480,8 @@ mod tests {
             ("ZAM_SEARCH__GRAPH_WEIGHT", "1.5"),
             ("ZAM_INSIGHTS__DEDUP_THRESHOLD", "1.5"),
             ("ZAM_INSIGHTS__DECISION_CONFLICT_THRESHOLD", "-0.1"),
+            ("ZAM_INSIGHTS__SIMILAR_THRESHOLD", "0.4"),
+            ("ZAM_INSIGHTS__SIMILAR_THRESHOLD", "0.95"),
         ] {
             let e = load(None, &[env(k, v)], &Default::default());
             assert!(e.is_err(), "{k}={v}");
@@ -3643,6 +3725,73 @@ master_key = \"x\"
         )
         .unwrap();
         assert_eq!((c.recall.handoff_tokens, c.recall.handoff_hours), (0, 168));
+    }
+
+    /// M8.7 §3.3: порог застоя шага задачи сессии — умолчание 30, пределы 1..=1440.
+    #[test]
+    fn task_stale_min_default_and_range() {
+        let c = load(None, &[], &Default::default()).unwrap();
+        assert_eq!(c.recall.task_stale_min, 30);
+        for v in ["0", "1441"] {
+            let e = load(
+                None,
+                &[env("ZAM_RECALL__TASK_STALE_MIN", v)],
+                &Default::default(),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(e.contains("recall.task_stale_min"), "{v}: {e}");
+        }
+        for v in [1, 1440] {
+            let c = load(
+                None,
+                &[env("ZAM_RECALL__TASK_STALE_MIN", &v.to_string())],
+                &Default::default(),
+            )
+            .unwrap();
+            assert_eq!(c.recall.task_stale_min, v);
+        }
+    }
+
+    /// M8.7 §6: `[mcp] always_load` — четыре инструмента по умолчанию, пустой список допустим,
+    /// неизвестное имя — ошибка с ключом.
+    #[test]
+    fn mcp_always_load_default_and_validation() {
+        let c = load(None, &[], &Default::default()).unwrap();
+        assert_eq!(
+            c.mcp.always_load,
+            [
+                "memory_search",
+                "memory_read",
+                "memory_log",
+                "memory_update_entry"
+            ]
+        );
+        let c = load(
+            None,
+            &[env("ZAM_MCP__ALWAYS_LOAD", "[]")],
+            &Default::default(),
+        )
+        .unwrap();
+        assert!(c.mcp.always_load.is_empty());
+        let c = load(
+            None,
+            &[env("ZAM_MCP__ALWAYS_LOAD", "[\"memory_recall\"]")],
+            &Default::default(),
+        )
+        .unwrap();
+        assert_eq!(c.mcp.always_load, ["memory_recall"]);
+        let e = load(
+            None,
+            &[env("ZAM_MCP__ALWAYS_LOAD", "[\"memory_nope\"]")],
+            &Default::default(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            e.contains("mcp.always_load") && e.contains("memory_nope"),
+            "{e}"
+        );
     }
 
     /// M6 §8а: ключи снимка — умолчания и пределы.

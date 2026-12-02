@@ -378,89 +378,151 @@ pub async fn dedup(
 ) -> Result<(Vec<DedupCandidate>, DedupMode, Option<Vec<f32>>), ApiError> {
     let area = normalize_area(area);
     let mut out = title_duplicates(db, space, title, area.as_deref()).await?;
-    let (Ok(()), Some(emb), Some(vector)) = (
-        st.index.vector_available(),
-        st.index.embedder.clone(),
-        st.index.vector.clone(),
-    ) else {
+    let Some(dense) = dedup_dense(st, title, body).await else {
         return Ok((out, DedupMode::Degraded, None));
     };
-    let text = format!("{}\n{body}", title.trim());
-    let e = match tokio::task::spawn_blocking(move || emb.embed_query(&text)).await {
-        Ok(Ok(e)) => e,
+    let near = InsightNear {
+        db,
+        owner,
+        space,
+        area: &area,
+    };
+    let threshold = st.cfg.insights.dedup_threshold;
+    if !near
+        .candidates(st, &dense, threshold, DEDUP_CANDIDATES_MAX, &mut out)
+        .await?
+    {
+        return Ok((out, DedupMode::Degraded, None));
+    }
+    out.truncate(DEDUP_CANDIDATES_MAX);
+    Ok((out, DedupMode::Full, Some(dense)))
+}
+
+/// Dense-вектор текста проверки дублей — `title + "\n" + body`, как у записи insight
+/// ([`dedup`]; проверка похожих [`super::similar`], почти-дубли Rules). `None` — векторного
+/// канала нет или эмбеддинг не удался (WARN без текста записи): проверка — только по заголовку.
+pub(crate) async fn dedup_dense(st: &AppState, title: &str, body: &str) -> Option<Vec<f32>> {
+    dense_of(st, format!("{}\n{body}", title.trim())).await
+}
+
+/// Dense-вектор запроса `text` для проверки дублей; `None` — как у [`dedup_dense`].
+pub(crate) async fn dense_of(st: &AppState, text: String) -> Option<Vec<f32>> {
+    st.index.vector_available().ok()?;
+    st.index.vector.as_ref()?;
+    let emb = st.index.embedder.clone()?;
+    match tokio::task::spawn_blocking(move || emb.embed_query(&text)).await {
+        Ok(Ok(e)) => Some(e.dense),
         Ok(Err(e)) => {
-            tracing::warn!(error = %e, "эмбеддинг insight для дедупликации не удался: только заголовок");
-            return Ok((out, DedupMode::Degraded, None));
+            tracing::warn!(error = %e, "эмбеддинг для проверки дублей не удался: только заголовок");
+            None
         }
         Err(j) => {
             tracing::error!(
                 panic = j.is_panic(),
-                "эмбеддинг insight для дедупликации аварийно завершился"
+                "эмбеддинг для проверки дублей аварийно завершился"
             );
-            return Ok((out, DedupMode::Degraded, None));
+            None
         }
-    };
-    let filter = VectorFilter {
-        scopes: vec![VectorScope {
-            user_id: owner,
-            space_ids: vec![space],
-        }],
-        kinds: vec!["insight".into()],
-        exclude_statuses: vec!["superseded".into(), "retracted".into()],
-        area: area.clone(),
-        ..VectorFilter::default()
-    };
-    let hits = match vector.nearest_dense(&e.dense, &filter, DEDUP_NEAREST).await {
+    }
+}
+
+/// Лучший dense-косинус каждой цели вида `kind` среди [`DEDUP_NEAREST`] ближайших к `dense`
+/// точек фильтра `filter` (у записи и заметки несколько чанков); точки чужих баз (не из
+/// `filter.scopes`) не берутся. `None` — векторного канала нет или поиск не удался (WARN).
+pub(crate) async fn best_dense(
+    st: &AppState,
+    dense: &[f32],
+    filter: &VectorFilter,
+    kind: TargetKind,
+) -> Option<HashMap<Id, f32>> {
+    let vector = st.index.vector.clone()?;
+    let hits = match vector.nearest_dense(dense, filter, DEDUP_NEAREST).await {
         Ok(h) => h,
         Err(err) => {
-            tracing::warn!(error = %err, "векторный поиск дублей insight не удался: только заголовок");
-            return Ok((out, DedupMode::Degraded, None));
+            tracing::warn!(error = %err, "векторный поиск дублей не удался: только заголовок");
+            return None;
         }
     };
-    let threshold = st.cfg.insights.dedup_threshold;
-    // лучшая оценка на запись (у записи несколько чанков), по убыванию
     let mut best: HashMap<Id, f32> = HashMap::new();
-    for h in hits.iter().filter(|h| {
-        h.user_id == owner && h.target.kind == TargetKind::Entry && h.score >= threshold
-    }) {
+    for h in hits
+        .iter()
+        .filter(|h| h.target.kind == kind && filter.scopes.iter().any(|s| s.user_id == h.user_id))
+    {
         let s = best.entry(h.target.id).or_insert(h.score);
         *s = s.max(h.score);
     }
-    let mut ranked: Vec<(Id, f32)> = best.into_iter().collect();
-    ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-    for (id, score) in ranked {
-        if let Some(c) = out.iter_mut().find(|c| c.id == id) {
-            c.score = Some(score);
-            continue;
-        }
-        if out.len() >= DEDUP_CANDIDATES_MAX {
-            break;
-        }
-        // источник истины — SQLite: точка могла пережить правку или удаление
-        let e = match get_entry(db, id).await {
-            Ok(e) => e,
-            Err(zam_store::StoreError::NotFound) => continue,
-            Err(e) => return Err(e.into()),
+    Some(best)
+}
+
+/// Где искать похожие insight: пространство `space` базы `db` владельца `owner`, область `area`
+/// (нормализованная; `None` — записи без области).
+pub(crate) struct InsightNear<'a> {
+    pub db: &'a Db,
+    pub owner: Id,
+    pub space: Id,
+    pub area: &'a Option<String>,
+}
+
+impl InsightNear<'_> {
+    /// Дописывает к `out` действующие (`active`, `revisit`) insight области с dense-косинусом к
+    /// `dense` не ниже `threshold`, сильнейшие первыми, пока в `out` меньше `max`; уже найденные
+    /// по заголовку получают оценку. Источник истины — SQLite: точка могла пережить правку или
+    /// удаление. `false` — векторный поиск не удался (`out` не тронут).
+    pub async fn candidates(
+        &self,
+        st: &AppState,
+        dense: &[f32],
+        threshold: f32,
+        max: usize,
+        out: &mut Vec<DedupCandidate>,
+    ) -> Result<bool, ApiError> {
+        let filter = VectorFilter {
+            scopes: vec![VectorScope {
+                user_id: self.owner,
+                space_ids: vec![self.space],
+            }],
+            kinds: vec!["insight".into()],
+            exclude_statuses: vec!["superseded".into(), "retracted".into()],
+            area: self.area.clone(),
+            ..VectorFilter::default()
         };
-        let live = e.deleted_at.is_none()
-            && e.kind == EntryKind::Insight
-            && e.space_id == space
-            && e.area == area;
-        let status = match e.status {
-            Some(s @ (EntryStatus::Active | EntryStatus::Revisit)) if live => s,
-            _ => continue,
+        let Some(best) = best_dense(st, dense, &filter, TargetKind::Entry).await else {
+            return Ok(false);
         };
-        out.push(DedupCandidate {
-            id: e.id,
-            title: e.title,
-            status,
-            certainty: e.certainty,
-            reason: "vector",
-            score: Some(score),
-        });
+        let mut ranked: Vec<(Id, f32)> = best.into_iter().filter(|h| h.1 >= threshold).collect();
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        for (id, score) in ranked {
+            if let Some(c) = out.iter_mut().find(|c| c.id == id) {
+                c.score = Some(score);
+                continue;
+            }
+            if out.len() >= max {
+                break;
+            }
+            let e = match get_entry(self.db, id).await {
+                Ok(e) => e,
+                Err(zam_store::StoreError::NotFound) => continue,
+                Err(e) => return Err(e.into()),
+            };
+            let live = e.deleted_at.is_none()
+                && e.kind == EntryKind::Insight
+                && e.space_id == self.space
+                && &e.area == self.area;
+            let status = match e.status {
+                Some(s @ (EntryStatus::Active | EntryStatus::Revisit)) if live => s,
+                _ => continue,
+            };
+            out.push(DedupCandidate {
+                id: e.id,
+                title: e.title,
+                status,
+                certainty: e.certainty,
+                reason: "vector",
+                score: Some(score),
+            });
+        }
+        Ok(true)
     }
-    out.truncate(DEDUP_CANDIDATES_MAX);
-    Ok((out, DedupMode::Full, Some(e.dense)))
 }
 
 /// База, пространство и владелец, где ищутся близкие аксиомы.
@@ -624,27 +686,10 @@ async fn decision_vector(
     dense: Option<Vec<f32>>,
 ) -> Option<Vec<(Id, f32)>> {
     st.index.vector_available().ok()?;
-    let (emb, vector) = (st.index.embedder.clone()?, st.index.vector.clone()?);
     // вектор дедупликации (тот же текст) берётся повторно: один `embed_query` на запись
     let dense = match dense {
         Some(d) => d,
-        None => {
-            let text = format!("{}\n{body}", title.trim());
-            match tokio::task::spawn_blocking(move || emb.embed_query(&text)).await {
-                Ok(Ok(e)) => e.dense,
-                Ok(Err(e)) => {
-                    tracing::warn!(error = %e, "эмбеддинг решения для проверки аксиом не удался");
-                    return None;
-                }
-                Err(j) => {
-                    tracing::error!(
-                        panic = j.is_panic(),
-                        "эмбеддинг решения для проверки аксиом аварийно завершился"
-                    );
-                    return None;
-                }
-            }
-        }
+        None => dedup_dense(st, title, body).await?,
     };
     let filter = VectorFilter {
         scopes: scopes
@@ -661,18 +706,9 @@ async fn decision_vector(
         area: area.map(str::to_string),
         ..VectorFilter::default()
     };
-    match vector.nearest_dense(&dense, &filter, DEDUP_NEAREST).await {
-        Ok(hits) => Some(
-            hits.into_iter()
-                .filter(|h| h.target.kind == TargetKind::Entry)
-                .map(|h| (h.target.id, h.score))
-                .collect(),
-        ),
-        Err(err) => {
-            tracing::warn!(error = %err, "векторный поиск близких аксиом не удался");
-            None
-        }
-    }
+    best_dense(st, &dense, &filter, TargetKind::Entry)
+        .await
+        .map(|b| b.into_iter().collect())
 }
 
 /// Запись как JSON: у insight — её триггеры (`triggers` — массив, у не-insight — нет поля), у
@@ -726,7 +762,7 @@ async fn entry_json_raw(db: &Db, e: &Entry, role: Role, items: bool) -> Result<V
 
 /// Область записи: `global` — Knowledge пользователя запроса (пространство пути проверено
 /// на чтение), иначе пространство пути (решение или Knowledge).
-async fn target_scope(
+pub(crate) async fn target_scope(
     st: &AppState,
     p: &Principal,
     headers: &HeaderMap,

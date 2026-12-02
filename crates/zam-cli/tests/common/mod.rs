@@ -61,10 +61,117 @@ pub fn zam_cmd() -> Command {
     for k in zam_core::AGENT_DIR_ENV_VARS {
         c.env_remove(k);
     }
+    // корни встроенной памяти агентов (M8.7 §7): перенос `zam init` и `zam agent-memory` читает
+    // только «домашний» каталог теста
+    for k in zam_core::AGENT_MEMORY_ENV_VARS {
+        c.env_remove(k);
+    }
     // потолок поиска — после очистки `ZAM_*`: иначе из каталогов тестов `zam` находит
     // `CLAUDE.md` и `.zeroaimemory/` репозитория, подключённого к памяти (обкатка M6.5)
     c.env(zam_core::CEILING_ENV, ceilings());
+    // доставка с опозданием (M8.7 §2.4) — выключена: отсоединённый `zam hook late` держал бы exe
+    // сборки до 60 с и слал бы заглушкам лишние `/recall`; её тесты включают её сами
+    // ([`LATE_ON`])
+    c.env("ZAM_TEST_LATE", "0");
     c
+}
+
+/// Переменная, с которой тест включает доставку с опозданием (снимает `ZAM_TEST_LATE=0` из
+/// [`zam_cmd`]).
+pub const LATE_ON: (&str, &str) = ("ZAM_TEST_LATE", "1");
+
+/// Прежние бюджеты хуков §10.3 (до M8.7), мс: `session-start`, `subagent-start` — 300, `prompt`
+/// и `post-tool` ошибки — 250, `checkpoint` — 100, `pre-tool` и `post-tool` успеха — 50.
+///
+/// С M8.7 бюджет хука — таблица §2.1 (2–8 с), ограниченная сроком хука у агента минус 300 мс
+/// (§2.2; срок неизвестен — 1700 мс). Замеры времени тестов идут **со сроками агента**
+/// [`legacy_hook_env`] — срок = прежний бюджет + 300 мс, и действующий бюджет хука равен
+/// прежнему: механизм срока проверяется тем же путём, что в продукте (и в release без
+/// `test-hooks`), быстрый путь с отвечающим сервером по-прежнему обязан уложиться в прежние
+/// сотни мс, а серия с зависшим сервером идёт по 0,3 с, а не по 1,7–8 с.
+pub fn legacy_budget_ms(kind: &str) -> u64 {
+    match kind {
+        "session-start" | "subagent-start" => 300,
+        "checkpoint" => 100,
+        "pre-tool" => 50,
+        _ => 250,
+    }
+}
+
+/// Каталог сроков хуков агента для замеров ([`legacy_budget_ms`]): `.claude/settings.json`
+/// (каталог проекта Claude Code — `CLAUDE_PROJECT_DIR`) и `hooks.json` Codex (`CODEX_HOME`) со
+/// сроками = прежний бюджет + 300 мс. Свой на процесс тестов; пишется один раз.
+pub fn legacy_hook_dir() -> &'static PathBuf {
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let d = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("hook-legacy-timeouts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join(".claude")).unwrap();
+        let s = |kind: &str| (legacy_budget_ms(kind) + 300) as f64 / 1000.0;
+        let events: [(&str, &str, f64); 10] = [
+            ("SessionStart", "session-start", s("session-start")),
+            ("SubagentStart", "subagent-start", s("subagent-start")),
+            ("UserPromptSubmit", "prompt", s("prompt")),
+            ("PreToolUse", "pre-tool", 1.0),
+            ("PostToolUse", "post-tool", 1.0),
+            ("PostToolUseFailure", "post-tool", s("post-tool")),
+            ("Stop", "checkpoint", s("checkpoint")),
+            ("PreCompact", "checkpoint", s("checkpoint")),
+            ("PostCompact", "checkpoint", s("checkpoint")),
+            ("SessionEnd", "checkpoint", s("checkpoint")),
+        ];
+        let mut claude = serde_json::Map::new();
+        let mut codex = serde_json::Map::new();
+        for (event, kind, t) in events {
+            claude.insert(
+                event.into(),
+                serde_json::json!([{"hooks": [{"type": "command", "command": "zam",
+                    "args": ["hook", kind], "timeout": t}]}]),
+            );
+            // у Codex `PostToolUse` — и ошибка, и успех: срок ошибки
+            let t = if event == "PostToolUse" {
+                s("post-tool")
+            } else {
+                t
+            };
+            codex.insert(
+                event.into(),
+                serde_json::json!([{"hooks": [{"type": "command",
+                    "command": format!("zam hook {kind} --agent codex"), "timeout": t}]}]),
+            );
+        }
+        std::fs::write(
+            d.join(".claude/settings.json"),
+            serde_json::json!({"hooks": claude}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            d.join("hooks.json"),
+            serde_json::json!({"hooks": codex}).to_string(),
+        )
+        .unwrap();
+        d
+    })
+}
+
+/// Переменные окружения хука для замеров времени ([`legacy_budget_ms`]): `CLAUDE_PROJECT_DIR`
+/// и `CODEX_HOME` → [`legacy_hook_dir`].
+pub fn legacy_hook_env() -> [(&'static str, &'static PathBuf); 2] {
+    let d = legacy_hook_dir();
+    [("CLAUDE_PROJECT_DIR", d), ("CODEX_HOME", d)]
+}
+
+/// Начало строки дайджеста «сроки хуков у агента старые» (M8.7 §2.2): её даёт `session-start`
+/// со сроками [`legacy_hook_env`] (меньше 10 с).
+pub const HOOKS_STALE: &str = "ZeroAIMemory: сроки хуков ZeroAIMemory у агента старые";
+
+/// Текст дайджеста без первой строки [`HOOKS_STALE`] (замеры со сроками [`legacy_hook_env`]).
+pub fn without_hooks_stale(text: &str) -> &str {
+    match text.strip_prefix(HOOKS_STALE) {
+        Some(rest) => rest.split_once('\n').map_or("", |(_, r)| r),
+        None => text,
+    }
 }
 
 /// Потолки поиска файлов проекта для дочернего `zam`: `target/` репозитория и

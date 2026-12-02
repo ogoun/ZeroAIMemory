@@ -1,5 +1,6 @@
 //! Ядро ZeroAIMemory: общие типы и логика.
 
+pub mod agent_hooks;
 pub mod fsx;
 pub mod id;
 pub mod link;
@@ -28,11 +29,13 @@ pub use token::{NewToken, generate_token, hash_token, looks_like_token, mask_tok
 /// не начинай» — в протокол, для режима `propose`); v9 — M8.3: облегчённый протокол (опора на
 /// подсказки хуков, поиск по нужде, запись в конце задачи и только суть, без `memory_cache_put` в
 /// блоке); v10 — M8.5: буфер изменений (изменение — `changelog` в память, CHANGELOG.md и
-/// документы — в ключевых точках, `zam changes flush`): маркер `<!-- zeroaimemory:begin vN -->`.
+/// документы — в ключевых точках, `zam changes flush`); v11 — M8.7: строки «событие → действие»
+/// (веха → сразу `status` и `next_step`, замер → `insight` experiment, ловушка → `command_regex`
+/// до команды, одна память, без хуков — `memory_recall`): маркер `<!-- zeroaimemory:begin vN -->`.
 /// Нижняя граница версии сервера: действующая версия — `max(AGENT_BLOCK_VERSION, версия шаблонов в
 /// settings)` (`zam_server::agent_setup`), с ней сравнивают `/recall(session_start)` и
 /// `zam status`, её пишет в маркер `GET /agent-setup`.
-pub const AGENT_BLOCK_VERSION: u32 = 10;
+pub const AGENT_BLOCK_VERSION: u32 = 11;
 
 /// Предел длины имени решения, символов (§11.6): регистрация (`POST /solutions`), переименование
 /// (`PATCH /solutions/{guid}`), `GET /agent-setup?name=`, однострочник `zam init` и `zam init
@@ -141,6 +144,20 @@ pub const KIMI_HOME_ENV: &str = "KIMI_CODE_HOME";
 /// `~/.codex`); Kimi Code — [`KIMI_HOME_ENV`]. Тесты убирают их из окружения дочернего `zam`, как
 /// [`AGENT_ENV_VARS`]: иначе настройки агента разработчика утекают в проверку.
 pub const AGENT_DIR_ENV_VARS: [&str; 3] = ["CLAUDE_PROJECT_DIR", "CLAUDE_CONFIG_DIR", "CODEX_HOME"];
+
+/// Переменные, по которым `zam` находит встроенную память агентов (M8.7 §7, `zam agent-memory`,
+/// `zam init`) — кроме [`AGENT_DIR_ENV_VARS`]: имя каталога проекта Claude Code, корни Qwen Code и
+/// режим памяти в проекте, домашний каталог Gemini CLI, данные XDG (OpenCode). Тесты убирают их
+/// из окружения дочернего `zam`: иначе перенос читал бы память агентов разработчика.
+pub const AGENT_MEMORY_ENV_VARS: [&str; 7] = [
+    "CLAUDE_CODE_PROJECT_DIR_NAME",
+    "QWEN_CODE_MEMORY_BASE_DIR",
+    "QWEN_CODE_MEMORY_LOCAL",
+    "QWEN_RUNTIME_DIR",
+    "QWEN_HOME",
+    "GEMINI_CLI_HOME",
+    "XDG_DATA_HOME",
+];
 
 /// Клиентские переменные `zam` (не агента): явная сессия хуков, признак агента, имя машины,
 /// сессия `zam mcp`, пределы ожидания `zam export`/`zam import`, потолки поиска. Сервер не читает их как ключи

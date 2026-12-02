@@ -37,10 +37,14 @@
 //!   снимает регистрация `POST /sessions` — см. выше);
 //! - `GET /sessions/{id}` → `{id, agent, solution, area, machine, parent_id, agent_type,
 //!   started_at, last_seen_at, ended_at, memory_writes, seen_epoch, claimed_tasks: [{id, title,
-//!   status, next_step?}], holdout, tokens: {<событие>: {calls, tokens, reread_calls?}}}` (решение
-//!   контроллера R6, читает хук `checkpoint`; `claimed_tasks` — задачи журнала, захваченные
-//!   сессией, M4.5; `next_step` — с M8.5, для инструкции сводки `PreCompact`, маска секретов — как у
-//!   `title`;
+//!   status, next_step?, updated_at}], session_tasks: [{id, title, status, next_step?,
+//!   updated_at, claimed}], task_stale_min, holdout, tokens: {<событие>: {calls, tokens,
+//!   reread_calls?}}}` (решение контроллера R6, читает хук `checkpoint`; `claimed_tasks` — задачи
+//!   журнала, захваченные сессией, M4.5; `next_step` — с M8.5, для инструкции сводки
+//!   `PreCompact`, маска секретов — как у `title`; `updated_at` — с M8.7; `session_tasks` — задачи
+//!   сессии `in_progress`/`blocked` (M8.7 §3.1, признак `session_tasks`: захвачены ею, её последняя
+//!   ревизия или созданы ею; до 5, недавно менявшиеся первыми; маска — как у `claimed_tasks`);
+//!   `task_stale_min` — `recall.task_stale_min`, порог «шаг устарел» для клиента, M8.7 §4.1;
 //!   `tokens` — выданное сессии по событию, §9.5; `reread_calls` — повторные выдачи `/read`,
 //!   есть только ненулевое, M6 §7.3; `seen_epoch` — эпоха `session_seen`, M6 §7.2; `holdout` —
 //!   контрольная группа A/B, M6 §12). События учёта (M6 §8): `/recall` — `session_start`,
@@ -441,9 +445,13 @@ pub async fn patch(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// `GET /sessions/{id}` — сессия и `claimed_tasks: [{id, title, status}]` (задачи, захваченные
-/// сессией: в её базе и в пространстве решения сессии, M4.5 §3). Сбой чтения задач — пустой список
-/// (WARN без текста): сессию он не портит.
+/// `GET /sessions/{id}` — сессия, `claimed_tasks: [{id, title, status, next_step?, updated_at}]`
+/// (задачи, захваченные сессией: в её базе и в пространстве решения сессии, M4.5 §3;
+/// `updated_at` — M8.7 §3.1), `session_tasks: [{id, title, status, next_step?, updated_at,
+/// claimed}]` (задачи сессии в работе, M8.7 §3.1, [`zam_store::session_tasks`]) и
+/// `task_stale_min` — порог застоя шага `recall.task_stale_min` (M8.7 §4.1: по нему клиент
+/// отличает свежий шаг от устаревшего). Сбой чтения задач — пустые списки (WARN без текста):
+/// сессию он не портит.
 pub async fn get(
     State(st): State<AppState>,
     p: Principal,
@@ -453,15 +461,19 @@ pub async fn get(
     let (user, db) = requester(&st, &p, &headers).await?;
     let s = get_session(&db, &id).await?.ok_or(ApiError::NotFound)?;
     session_in_scope(&st, &p, &s).await?;
-    let tasks = claimed_tasks_of(&st, &p, &headers, &db, &s).await;
+    let lists = tasks_of(&st, &p, &headers, &db, &s).await;
     let tokens = session_tokens(&db, &s.id).await?;
     let hints = hints_of(&st, user, &db, std::slice::from_ref(&s.id)).await?;
     let mut v = serde_json::to_value(&s).map_err(|e| ApiError::Internal(e.to_string()))?;
     // заголовки задач — в напоминание `Stop` агенту: по токену с маской секретов (задача 5 M7.1;
     // клиент маскирует ещё раз — для старого сервера)
-    let mut tasks = json!(tasks);
+    let mut tasks = json!(lists.claimed);
     super::agent_view::view_json(&p, &mut tasks, &["title", "next_step"]);
     v["claimed_tasks"] = tasks;
+    let mut tasks = json!(lists.session);
+    super::agent_view::view_json(&p, &mut tasks, &["title", "next_step"]);
+    v["session_tasks"] = tasks;
+    v["task_stale_min"] = json!(st.cfg.recall.task_stale_min);
     v["tokens"] = json!(tokens);
     let (shown, opened) = hints.get(&s.id).copied().unwrap_or_default();
     v["hints_shown"] = json!(shown);
@@ -483,18 +495,57 @@ pub(crate) async fn session_in_scope(
     }
 }
 
-/// Задачи, захваченные сессией `s`, в области пользователя запроса: личная база — Knowledge и
-/// свои решения; база владельца решения сессии (если доступ действует) — только пространство
-/// этого решения (финальное ревью M4.5, M-1: Knowledge владельца участнику не виден, даже если
-/// id сессий совпали).
-async fn claimed_tasks_of(
+/// Задачи сессии `s` в области пользователя запроса (`claimed_tasks` и `session_tasks`, M8.7
+/// §3.1) — сбой чтения задач даёт пустые списки (WARN без текста): сессию он не портит.
+struct SessionTaskLists {
+    claimed: Vec<zam_store::ClaimedTask>,
+    session: Vec<zam_store::SessionTask>,
+}
+
+/// Задачи, захваченные сессией `s`, и задачи сессии в работе ([`zam_store::session_tasks`]: до
+/// [`zam_store::SESSION_TASKS_MAX`] по всем базам, недавно менявшиеся первыми) в области
+/// пользователя запроса ([`task_dbs`]).
+async fn tasks_of(
     st: &AppState,
     p: &Principal,
     headers: &HeaderMap,
     own: &Db,
     s: &zam_store::Session,
-) -> Vec<zam_store::ClaimedTask> {
+) -> SessionTaskLists {
     let now = zam_store::time::now();
+    let dbs = task_dbs(st, p, headers, own, s).await;
+    let mut out = SessionTaskLists {
+        claimed: Vec::new(),
+        session: Vec::new(),
+    };
+    for (db, spaces) in &dbs {
+        match claimed_tasks(db, spaces, &s.id, now).await {
+            Ok(v) => out.claimed.extend(v),
+            Err(e) => tracing::warn!(error = %e, "сессия: захваченные задачи не прочитаны"),
+        }
+        match zam_store::session_tasks(db, spaces, &s.id, now, zam_store::SESSION_TASKS_MAX).await {
+            Ok(v) => out.session.extend(v),
+            Err(e) => tracing::warn!(error = %e, "сессия: задачи сессии не прочитаны"),
+        }
+    }
+    // несколько баз — общий порядок и предел
+    out.session
+        .sort_by_key(|t| std::cmp::Reverse((t.updated_at, t.id)));
+    out.session.truncate(zam_store::SESSION_TASKS_MAX);
+    out
+}
+
+/// Базы и пространства задач сессии `s` в области пользователя запроса: личная база — Knowledge и
+/// свои решения; база владельца решения сессии (если доступ действует) — только пространство
+/// этого решения (финальное ревью M4.5, M-1: Knowledge владельца участнику не виден, даже если
+/// id сессий совпали).
+async fn task_dbs(
+    st: &AppState,
+    p: &Principal,
+    headers: &HeaderMap,
+    own: &Db,
+    s: &zam_store::Session,
+) -> Vec<(Db, Vec<Id>)> {
     let mut dbs: Vec<(Db, Vec<Id>)> = Vec::new();
     match list_spaces(own).await {
         Ok(spaces) => dbs.push((
@@ -526,14 +577,7 @@ async fn claimed_tasks_of(
             Err(e) => tracing::warn!(error = %e, "сессия: база решения для задач недоступна"),
         }
     }
-    let mut out = Vec::new();
-    for (db, spaces) in &dbs {
-        match claimed_tasks(db, spaces, &s.id, now).await {
-            Ok(v) => out.extend(v),
-            Err(e) => tracing::warn!(error = %e, "сессия: захваченные задачи не прочитаны"),
-        }
-    }
-    out
+    dbs
 }
 
 #[derive(Deserialize)]

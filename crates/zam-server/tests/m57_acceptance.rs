@@ -1322,13 +1322,13 @@ async fn acceptance_block_v6_and_mcp() {
     use zam_markdown::TokenCounter as _;
     let a = world("block", |_| {}).await;
     let counter = common::ml::bge_counter();
-    // строка идей — блока v8 (M6.5 §8: разбор агентом); правило «без ответа «начать» не начинай»
-    // осталось в протоколе для режима `propose`
+    // строка идей — блока v8 (M6.5 §8: разбор агентом), с v11 (M8.7) слита со строкой вопроса, а
+    // режим `propose` — в протоколе; правило «без ответа «начать» не начинай» осталось в протоколе
+    // для режима `propose`
     let cases = [
         (
             "ru",
-            "- Идея → `idea`; идеи человека разбирай сам (action=review) после текущего \
-             шага; режим `propose` — предлагай, решает человек.\n",
+            "идея → `idea`, идеи человека разбирай сам (action=review) после текущего шага.\n",
             [
                 "(409 — перечитай)",
                 "заметке — `l0`",
@@ -1340,8 +1340,7 @@ async fn acceptance_block_v6_and_mcp() {
         ),
         (
             "en",
-            "- Idea → `idea`; review human ideas yourself (action=review) after the current \
-             step; in `propose` mode — propose, the human decides.\n",
+            "idea → `idea`, review human ideas yourself (action=review) after the current step.\n",
             [
                 "(409 — reread)",
                 "give notes an `l0`",
@@ -1407,7 +1406,8 @@ async fn acceptance_block_v6_and_mcp() {
     let t = r.json()["text"].as_str().unwrap_or_default().to_string();
     let want = format!("устарел (v5 → v{})", zam_core::AGENT_BLOCK_VERSION);
     assert_eq!(t.matches(want.as_str()).count(), 1, "{t}");
-    assert_eq!(t.matches("устарел").count(), 1, "{t}");
+    // одно напоминание (раздел действующего протокола M8.7 несёт «устарело → supersede/retract»)
+    assert_eq!(t.matches("Блок ZeroAIMemory устарел").count(), 1, "{t}");
     let list = rpc(&a, &a.token, "b1", "tools/list", json!({})).await;
     let tools = list["tools"].as_array().unwrap();
     assert_eq!(tools.len(), 11, "{list}");

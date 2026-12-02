@@ -48,7 +48,7 @@ fn ceilings() -> &'static [Vec<String>] {
 
 /// Путь для сравнения: компоненты после лексической нормализации (`.` и `..`), префикс диска
 /// без `\\?\`; на Windows — без учёта регистра.
-fn path_key(p: &Path) -> Vec<String> {
+pub(crate) fn path_key(p: &Path) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     // префикс диска и корень `..` не снимает
     let mut base = 0;

@@ -242,9 +242,10 @@
                 decoding="async"
                 onerror={(e) => thumbFailed(e.currentTarget as HTMLImageElement, it.first_image!.url)}
               />
-            {:else}
-              <div class="thumb empty" aria-hidden="true"></div>
             {/if}
+            <!-- без картинки — карточка без места под миниатюру (M8.7: пустая серая плашка читалась как
+                 незагруженная картинка) -->
+
             <div class="text">
               <h3>
                 {#if trash}{it.title}{:else}<a href={open(it.id)}>{it.title}</a>{/if}

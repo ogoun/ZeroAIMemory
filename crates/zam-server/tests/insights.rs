@@ -1273,3 +1273,332 @@ async fn search_boosts_gotcha_above_equal_note() {
         "{ratio}: {j}"
     );
 }
+
+// ---------------- M8.7, задача 6: проверка похожих без записи ----------------
+
+/// `POST /spaces/{space}/entries/similar` токеном `tok`.
+async fn similar(a: &Api, tok: &str, space: &str, body: Value) -> Resp {
+    a.tok(
+        tok,
+        Method::POST,
+        &format!("/api/v1/spaces/{space}/entries/similar"),
+        Some(body),
+    )
+    .await
+}
+
+/// Правило Rules из трёх несвязанных пунктов (администратор — в свои Rules); проиндексировано.
+async fn rule_note_multi(a: &Api) -> Id {
+    let r = a
+        .adm(
+            Method::POST,
+            "/api/v1/nodes",
+            Some(json!({"space": "rules", "path": "team", "kind": "note",
+                "content": "# Team rules\n\n- Commit only explicit paths, never git commit -a.\n\
+                    - Answer the owner in Russian, one question at a time.\n\
+                    - Keep temporary files and run logs inside the project directory.\n"})),
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    let id: Id = id_of(&r.json()).parse().unwrap();
+    let db = a.st.users.get(a.st.admin_id).await.unwrap();
+    a.st.index.worker.notify();
+    until(
+        "правило из пунктов проиндексировано",
+        INDEXED,
+        async || zam_store::get_node(&db, id).await.unwrap().index_state == "indexed",
+    )
+    .await;
+    id
+}
+
+/// Кандидат с `ref` в ответе проверки похожих.
+fn cand<'v>(v: &'v Value, r: &str) -> Option<&'v Value> {
+    v["candidates"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{v}"))
+        .iter()
+        .find(|c| c["ref"] == r)
+}
+
+/// Без модели: `degraded`, кандидаты — тот же заголовок insight (пространство записи и второе —
+/// решение пути при `scope: global`) и первый заголовок правила Rules; ничего не пишется; доступ —
+/// как у записи insight; проверка тела и порога.
+#[tokio::test]
+async fn similar_degraded_titles_and_access() {
+    let w = world("similar-degraded", false).await;
+    let first = w
+        .created(insight(
+            "Bash-скрипты должны иметь LF",
+            "CRLF ломает shebang.",
+        ))
+        .await;
+    let fid = id_of(&first);
+    let r =
+        w.a.adm(
+            Method::POST,
+            "/api/v1/nodes",
+            Some(json!({"space": "rules", "path": "git", "kind": "note",
+                "content": "# Коммить только явные пути\n\nБез git commit -a."})),
+            Some(&w.a_id),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    let rule = id_of(&r.json());
+    let before = w.search(json!({"query": "LF", "top_k": 50})).await;
+
+    // тот же заголовок insight решения — кандидат `title` без оценки
+    let r = similar(
+        &w.a,
+        &w.a_tok,
+        G,
+        json!({"title": "  bash скрипты должны иметь LF!", "body": "другое тело"}),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let v = r.json();
+    assert_eq!(v["dedup"], "degraded", "{v}");
+    assert_eq!(
+        v["dedup_threshold"].as_f64(),
+        Some(f64::from(w.a.st.cfg.insights.dedup_threshold))
+    );
+    let c = cand(&v, &format!("i:{fid}")).unwrap_or_else(|| panic!("{v}"));
+    assert_eq!(c["kind"], "insight");
+    assert_eq!(c["space"], "solution");
+    assert_eq!(c["reason"], "title");
+    assert_eq!(c["status"], "active");
+    assert_eq!(c["insight_kind"], "gotcha");
+    // тот же заголовок insight пространства записи — запись не пошла бы (409): дубль
+    assert_eq!(c["verdict"], "duplicate", "{c}");
+    assert!(c["score"].is_null(), "{c}");
+    // запись в Knowledge из решения (`scope: global`) видит и решение пути
+    let r = similar(
+        &w.a,
+        &w.a_tok,
+        G,
+        json!({"title": "Bash-скрипты должны иметь LF", "scope": "global"}),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let v = r.json();
+    let c = cand(&v, &format!("i:{fid}")).unwrap_or_else(|| panic!("{v}"));
+    // insight другого пространства запись в Knowledge не остановил бы: возможный дубль
+    assert_eq!(c["verdict"], "possible", "{c}");
+    // первый заголовок правила Rules пользователя
+    let r = similar(
+        &w.a,
+        &w.a_tok,
+        G,
+        json!({"title": "Коммить только ЯВНЫЕ пути", "body": "x"}),
+    )
+    .await;
+    let v = r.json();
+    let c = cand(&v, &format!("n:{rule}")).unwrap_or_else(|| panic!("{v}"));
+    assert_eq!(
+        (c["kind"].as_str(), c["space"].as_str()),
+        (Some("rule"), Some("rules"))
+    );
+    assert_eq!(
+        (c["path"].as_str(), c["reason"].as_str()),
+        (Some("git"), Some("title"))
+    );
+    // без похожего — пусто
+    let r = similar(&w.a, &w.a_tok, G, json!({"title": "Совсем другое"})).await;
+    assert_eq!(r.json()["candidates"], json!([]), "{}", r.text());
+    // ничего не записано
+    assert_eq!(
+        w.search(json!({"query": "LF", "top_k": 50})).await["items"],
+        before["items"]
+    );
+    // доступ — как у записи insight: чужое решение — тот же ответ, что у создания
+    let create = w.post_in(&w.b_tok, G, insight("x", "y"), &[]).await;
+    let r = similar(&w.a, &w.b_tok, G, json!({"title": "x"})).await;
+    assert!(create.status.is_client_error(), "{}", create.text());
+    assert_eq!(r.status, create.status, "{}", r.text());
+    // Rules — как у записи insight (токену без `rules.agent_write` — отказ доступа)
+    let create = w.post_in(&w.a_tok, "rules", insight("x", "y"), &[]).await;
+    let r = similar(&w.a, &w.a_tok, "rules", json!({"title": "x"})).await;
+    assert!(create.status.is_client_error(), "{}", create.text());
+    assert_eq!(r.status, create.status, "{}", r.text());
+    // проверки тела
+    for (body, status) in [
+        (
+            json!({"title": "x", "min_score": 0.3}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            json!({"title": "x", "min_score": 1.5}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            json!({"title": "x", "limit": 0}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            json!({"title": "x", "limit": 21}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (json!({"title": " "}), StatusCode::UNPROCESSABLE_ENTITY),
+        (
+            json!({"title": "x", "force": true}),
+            StatusCode::BAD_REQUEST,
+        ),
+    ] {
+        let r = similar(&w.a, &w.a_tok, G, body.clone()).await;
+        assert_eq!(r.status, status, "{body}: {}", r.text());
+    }
+}
+
+/// С моделью (MiniLM; порог просмотра теста 0,60 — модель тестов англоязычная, умолчание
+/// откалибровано на bge-m3): пересказ правила Rules и пересказ insight находятся с оценкой,
+/// несвязанное — нет; высокий `min_score` запроса отсекает пересказ; ничего не пишется.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn similar_finds_paraphrase_of_rule_and_insight() {
+    if !have(MINILM) {
+        return;
+    }
+    let q = TestQdrant::start("ins-similar");
+    let a = api("ins-similar", |c| {
+        ml(c, MINILM);
+        external(c, &q);
+        c.insights.similar_threshold = 0.6;
+    })
+    .await;
+    vector_ready(&a).await;
+    let db = a.st.users.get(a.st.admin_id).await.unwrap();
+    let r = a
+        .adm(
+            Method::POST,
+            "/api/v1/nodes",
+            Some(
+                json!({"space": "rules", "path": "shell/line-endings", "kind": "note",
+                "content": "# Shell scripts need LF line endings\n\nA shell script saved with \
+                    Windows CRLF line endings fails on Linux with a bad interpreter error. \
+                    Convert the file to LF line endings before running it."}),
+            ),
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    let nid: Id = id_of(&r.json()).parse().unwrap();
+    let r = a
+        .t(
+            Method::POST,
+            "/api/v1/spaces/knowledge/entries",
+            Some(insight(
+                "Integration tests must hit a real database",
+                "Mocked tests passed while the production migration failed. Integration tests \
+                 run against a real database, not mocks.",
+            )),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    let iid: Id = id_of(&r.json()).parse().unwrap();
+    a.st.index.worker.notify();
+    until(
+        "правило и insight проиндексированы",
+        INDEXED,
+        async || {
+            zam_store::get_node(&db, nid).await.unwrap().index_state == "indexed"
+                && get_entry(&db, iid).await.unwrap().index_state == IndexState::Indexed
+        },
+    )
+    .await;
+    let ask = async |title: &str, body: &str, min: Option<f64>| {
+        // кросс-энкодер выключен: реранкер из target/models грузился бы в тесте секундами
+        let mut b = json!({"title": title, "body": body, "rerank": false});
+        if let Some(m) = min {
+            b["min_score"] = json!(m);
+        }
+        let r = similar(&a, &a.token, "knowledge", b).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+        let v = r.json();
+        assert_eq!(v["dedup"], "full", "{v}");
+        v
+    };
+    // пересказ правила другими словами
+    let rule_par = (
+        "Use Unix newlines in shell scripts",
+        "Scripts written on Windows keep carriage-return newlines and then break on Linux with an \
+         interpreter error; save them with plain LF newlines before you run them.",
+    );
+    let v = ask(rule_par.0, rule_par.1, None).await;
+    let c = cand(&v, &format!("n:{nid}")).unwrap_or_else(|| panic!("{v}"));
+    assert_eq!(
+        (c["kind"].as_str(), c["space"].as_str()),
+        (Some("rule"), Some("rules"))
+    );
+    assert_eq!(c["path"], "shell/line-endings");
+    assert_eq!(c["reason"], "vector");
+    let rule_score = c["score"].as_f64().unwrap();
+    eprintln!("пересказ правила: dense-косинус {rule_score:.3}");
+    assert!((0.6..0.9).contains(&rule_score), "{c}");
+    // пересказ insight
+    let v = ask(
+        "Do not mock the database in integration tests",
+        "We got burned when mocked tests passed but the real migration broke in production; \
+         always run integration tests against a real database.",
+        None,
+    )
+    .await;
+    let c = cand(&v, &format!("i:{iid}")).unwrap_or_else(|| panic!("{v}"));
+    assert_eq!(
+        (c["kind"].as_str(), c["space"].as_str()),
+        (Some("insight"), Some("knowledge"))
+    );
+    assert_eq!(
+        (c["status"].as_str(), c["reason"].as_str()),
+        (Some("active"), Some("vector"))
+    );
+    eprintln!("пересказ insight: dense-косинус {}", c["score"]);
+    // пересказ одного пункта многопунктового правила: целиком правило похоже слабо, пункт — сильно
+    let multi = rule_note_multi(&a).await;
+    let v = ask(
+        "Never use git commit -a",
+        "Another executor may be working in the same tree: commit only the listed paths.",
+        None,
+    )
+    .await;
+    let c = cand(&v, &format!("n:{multi}")).unwrap_or_else(|| panic!("{v}"));
+    let f = &c["features"];
+    eprintln!(
+        "пункт правила: целиком {}, лучший пункт {} «{}»",
+        f["dense"], f["unit"], f["unit_text"]
+    );
+    assert_eq!(c["reason"], "unit", "{c}");
+    assert!(
+        f["unit_text"]
+            .as_str()
+            .unwrap()
+            .starts_with("Commit only explicit paths"),
+        "{c}"
+    );
+    assert!(f["unit"].as_f64() > f["dense"].as_f64(), "{c}");
+    // несвязанное — без кандидатов
+    let v = ask(
+        "Release notes are written in Russian",
+        "The changelog of every release is kept in Russian and lists user-visible changes only.",
+        None,
+    )
+    .await;
+    assert_eq!(v["candidates"], json!([]), "{v}");
+    // порог запроса выше оценки пересказа — кандидата нет
+    let v = ask(rule_par.0, rule_par.1, Some(0.95)).await;
+    assert!(cand(&v, &format!("n:{nid}")).is_none(), "{v}");
+    // ничего не записано: в Knowledge — один insight
+    let r = a
+        .t(
+            Method::GET,
+            "/api/v1/spaces/knowledge/entries?kind=insight",
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(
+        r.json()["items"].as_array().map(Vec::len),
+        Some(1),
+        "{}",
+        r.text()
+    );
+}

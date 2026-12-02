@@ -1,4 +1,5 @@
 //! Команды `zam`. Общее: флаги подключения, разрешение цели, вывод в stdout.
+pub mod agent_memory;
 pub mod attach;
 pub mod cache;
 pub mod changes;
@@ -246,19 +247,26 @@ pub fn connect(c: &Common) -> Result<Ctx, CliError> {
         Some(p) => Some(target::load_solution(&p)?),
         None => None,
     };
-    let mut client = Client::new(
+    let client = Client::new(
         &url.value,
         &token.value,
         solution.as_ref().map(|s| s.id.clone()),
     );
+    Ok(ctx_for(client, solution, c.json))
+}
+
+/// Подключение для клиента `client` и решения `solution` с сессией агента текущего каталога
+/// ([`agent_session`]): [`connect`] и перенос встроенной памяти агентов в `zam init` (M8.7 §7.2).
+pub fn ctx_for(mut client: Client, solution: Option<Solution>, json: bool) -> Ctx {
+    let cwd = std::env::current_dir().unwrap_or_default();
     let session = agent_session(&cwd);
     client.set_session(session.clone());
-    Ok(Ctx {
+    Ctx {
         client,
         solution,
-        json: c.json,
+        json,
         session,
-    })
+    }
 }
 
 /// Сессия агента для `X-Zam-Session` (fix round 1, I-1): `ZAM_SESSION` (`-` — без сессии)

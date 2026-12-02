@@ -214,11 +214,15 @@
               <td><span class="st st-{it.state}">{it.state}</span></td>
               <td>{it.author ?? '—'}</td>
               <td>{it.hits}</td>
-              <td class="muted">{fmtTime(it.last_used_at)}</td>
-              <td class="row acts">
-                <button type="button" onclick={() => promote(it)} disabled={!!it.promoted_to}
-                  title={it.promoted_to ? `уже превращена в ${it.promoted_to}` : undefined}>Превратить в заметку</button>
-                <button type="button" class="danger" onclick={() => remove(it)}>Удалить</button>
+              <td class="muted nowrap">{fmtTime(it.last_used_at)}</td>
+              <td>
+                <div class="cell-acts">
+                  <!-- подпись короткая, доступное имя — полное (видимый текст входит в имя, WCAG 2.5.3) -->
+                  <button type="button" onclick={() => promote(it)} disabled={!!it.promoted_to}
+                    aria-label="Превратить в заметку"
+                    title={it.promoted_to ? `уже превращена в ${it.promoted_to}` : 'Превратить выжимку в заметку'}>В заметку</button>
+                  <button type="button" class="danger" onclick={() => remove(it)}>Удалить</button>
+                </div>
               </td>
             </tr>
           {/each}
@@ -295,18 +299,6 @@
   .st-stale {
     background: var(--warn-bg);
     color: var(--warn-text);
-  }
-  .acts {
-    gap: 4px;
-  }
-  .acts button {
-    padding: 2px 8px;
-  }
-  /* при касании — зазор между кнопками ряда (`--touch-gap`, app.css) */
-  @media (pointer: coarse) {
-    .acts {
-      gap: var(--touch-gap);
-    }
   }
   .detail h2 {
     margin: 0;

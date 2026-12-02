@@ -95,6 +95,12 @@ pub const FEATURES: &[&str] = &[
     "fresh_context",
     "doc_import",
     "note_export",
+    // M8.7 §3.1: `GET /sessions/{id}` — `session_tasks`, `task_stale_min`, `updated_at` у
+    // `claimed_tasks`
+    "session_tasks",
+    // M8.7, задача 6: `POST /spaces/{space}/entries/similar` — проверка похожих без записи
+    // (insight, заметки, Rules), `insights.similar_threshold`
+    "entries_similar",
 ];
 
 /// Версии компонентов, которые узнаются один раз при старте (`AppState::components`).

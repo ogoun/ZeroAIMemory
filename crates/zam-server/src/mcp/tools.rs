@@ -588,6 +588,28 @@ pub fn definitions() -> &'static [Tool] {
     &DEFS
 }
 
+/// Ключ `_meta` инструмента в `tools/list`: Claude Code грузит схему сразу, без ToolSearch (M8.7
+/// §6, `[mcp] always_load`).
+pub const ALWAYS_LOAD_META: &str = "anthropic/alwaysLoad";
+
+/// Инструменты `tools/list` для настройки `[mcp] always_load` (M8.7 §6): у названных —
+/// `_meta: {"anthropic/alwaysLoad": true}`, у прочих (и при пустом списке) — без `_meta`, как
+/// [`definitions`]. Имена проверены конфигурацией; неизвестное здесь просто не совпадёт.
+pub fn definitions_for(always_load: &[String]) -> Vec<Tool> {
+    definitions()
+        .iter()
+        .map(|t| {
+            if always_load.iter().any(|n| n == t.name.as_ref()) {
+                let mut meta = serde_json::Map::new();
+                meta.insert(ALWAYS_LOAD_META.into(), Value::Bool(true));
+                t.clone().with_meta(rmcp::model::MetaObject(meta))
+            } else {
+                t.clone()
+            }
+        })
+        .collect()
+}
+
 /// Итог вызова инструмента.
 pub struct Output {
     pub text: String,

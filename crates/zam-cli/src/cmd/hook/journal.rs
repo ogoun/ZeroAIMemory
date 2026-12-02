@@ -313,6 +313,9 @@ pub struct Fix {
     pub error: String,
     /// Правленые файлы (до [`FIX_FILES_MAX`], по порядку первой правки).
     pub files: Vec<String>,
+    /// Команда, которая падала и затем прошла: первое слово без пути (M8.7 §4.3 — шаблон
+    /// `command_regex` предупреждения до команды).
+    pub exe: String,
 }
 
 /// Сводка журнала сессии для пакета восстановления (§9.2).
@@ -403,10 +406,10 @@ pub fn fixes_at(events: &[(Timestamp, Ev)]) -> Vec<(Timestamp, Fix)> {
             }
             Ev::Cmd { exe, ok: true, .. } => {
                 if let Some(i) = open.iter().position(|(x, _, _)| x == exe) {
-                    let (_, error, files) = open.remove(i);
+                    let (exe, error, files) = open.remove(i);
                     // успех без правок — не исправление (ошибка была временной)
                     if !files.is_empty() && !error.is_empty() {
-                        out.push((*ts, Fix { error, files }));
+                        out.push((*ts, Fix { error, files, exe }));
                     }
                 }
             }
@@ -1024,7 +1027,8 @@ mod tests {
             s.fixes,
             [Fix {
                 error: "error E0425 first".into(),
-                files: vec!["a.rs".into()]
+                files: vec!["a.rs".into()],
+                exe: "cargo".into(),
             }]
         );
         let t = render_summary(&s);
@@ -1065,7 +1069,8 @@ mod tests {
             f,
             [Fix {
                 error: "error[E0425]: cannot find value".into(),
-                files: vec!["a.rs".into(), "b.rs".into()]
+                files: vec!["a.rs".into(), "b.rs".into()],
+                exe: "cargo".into(),
             }]
         );
         let at = fixes_at(&evs(l));

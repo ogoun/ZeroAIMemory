@@ -7,6 +7,8 @@ import type { Entry, EntryStatus } from '../src/lib/api.ts';
 import {
   IDEA_ACTIVE,
   IDEA_CHIPS,
+  IDEA_DEFAULT_CHIP,
+  IDEA_DEFAULT_TAB,
   IDEA_FORMS,
   IDEA_TABS,
   REVIEW_OUTCOME_TEXT,
@@ -27,6 +29,7 @@ import {
   reviewNote,
   reviewOf,
   reviewerLabel,
+  tabCount,
   tagsOf,
 } from '../src/lib/ideaButtons.ts';
 import { IDEA_STATUSES, IDEA_STATUS_TEXT } from '../src/lib/ideaStatus.ts';
@@ -186,6 +189,33 @@ test('статусы идеи: подписи и порядок чипов (M6.5
   assert.equal(chipCount('active', counts), 4 + 1 + 1 + 3);
   assert.equal(chipCount('all', counts), 12);
   assert.equal(chipCount('done', {}), 0);
+});
+
+test('ideas_counts_rule: журнал открывается на «Все»/«Все», числа вкладок и чипов согласованы', () => {
+  // правило счётчиков (ТЗ §15.1, M8.7): лента по умолчанию — все живые идеи, как число журнала
+  assert.equal(IDEA_DEFAULT_TAB, 'all');
+  assert.equal(IDEA_DEFAULT_CHIP, 'all');
+  const human = { new: 2, returned: 1, accepted: 0, declined: 1, done: 1, deferred: 0, proposed: 1 };
+  const agent = { new: 3, returned: 0, accepted: 1, declined: 0, done: 0, deferred: 1, proposed: 0 };
+  const all = Object.fromEntries(IDEA_STATUSES.map((s) => [s, human[s] + agent[s]]));
+  const c = { all, human, agent };
+  // число вкладки — её лента при выбранном чипе: «Мои» + «От агента» = «Все»
+  for (const chip of IDEA_CHIPS.map((x) => x.id)) {
+    assert.equal(tabCount('human', chip, c)! + tabCount('agent', chip, c)!, tabCount('all', chip, c), chip);
+  }
+  assert.equal(tabCount('all', 'all', c), 11);
+  assert.equal(tabCount('human', 'active', c), 2 + 1 + 1 + 0);
+  assert.equal(tabCount('agent', 'done', c), 0);
+  // сумма чипов статусов вкладки = её «Все»
+  for (const t of IDEA_TABS.map((x) => x.id)) {
+    assert.equal(
+      IDEA_STATUSES.reduce((n, s) => n + chipCount(s, c[t]), 0),
+      chipCount('all', c[t]),
+      t,
+    );
+  }
+  // чисел ещё нет — у вкладок их нет
+  assert.equal(tabCount('all', 'all', null), undefined);
 });
 
 test('groupByStatus: разделы в порядке чипов, пустых нет', () => {

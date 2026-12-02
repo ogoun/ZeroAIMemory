@@ -200,14 +200,16 @@
             <td>{u.tokens}</td>
             <td>{u.disabled_at ? 'отключён' : 'активен'}</td>
             <td class="muted">{passwordText(u)}</td>
-            <td class="row acts">
-              <button onclick={() => toggle(u.id)}>{open === u.id ? 'Скрыть' : 'Токены'}</button>
-              {#if !u.is_admin}
-                <button onclick={() => setPassword(u)}>{u.has_password ? 'Сменить пароль' : 'Задать пароль'}</button>
-                {#if u.has_password}
-                  <button class="danger" onclick={() => clearPassword(u)}>Закрыть вход</button>
+            <td>
+              <div class="cell-acts">
+                <button onclick={() => toggle(u.id)}>{open === u.id ? 'Скрыть' : 'Токены'}</button>
+                {#if !u.is_admin}
+                  <button onclick={() => setPassword(u)}>{u.has_password ? 'Сменить пароль' : 'Задать пароль'}</button>
+                  {#if u.has_password}
+                    <button class="danger" onclick={() => clearPassword(u)}>Закрыть вход</button>
+                  {/if}
                 {/if}
-              {/if}
+              </div>
             </td>
           </tr>
           {#if open === u.id}
@@ -251,17 +253,5 @@
 <style>
   .notice:empty {
     margin: 0;
-  }
-  .acts {
-    gap: 4px;
-  }
-  .acts button {
-    padding: 2px 10px;
-  }
-  /* при касании — зазор между кнопками ряда (`--touch-gap`, app.css) */
-  @media (pointer: coarse) {
-    .acts {
-      gap: var(--touch-gap);
-    }
   }
 </style>

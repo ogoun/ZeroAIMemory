@@ -264,6 +264,37 @@ pub const AWAIT_100: Duration = Duration::from_secs(30);
 /// `POST /files/changed`, снятого сроком, — лишний запрос к серверу и ещё шаг таймера к выходу).
 pub const DEADLINE_MIN: Duration = Duration::from_millis(16);
 
+/// Учёт запросов со сроком ([`Timeouts::Deadline`], M8.7 §2.6): метка запроса
+/// ([`request_label`]) и исход «сорван по сроку» (сервер не ответил за срок или запрос не начат
+/// за сроком). Один процесс `zam hook` — один хук; счётчик ведёт `cmd::hook::stat`.
+static DEADLINE_LOG: std::sync::Mutex<Vec<(String, bool)>> = std::sync::Mutex::new(Vec::new());
+
+/// Забирает учёт запросов со сроком этого процесса ([`DEADLINE_LOG`]).
+pub fn take_deadline_log() -> Vec<(String, bool)> {
+    std::mem::take(&mut *DEADLINE_LOG.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// Метка запроса для учёта срывов (M8.7 §2.6): путь без `/api/v1`, параметров и id сессии
+/// (`sessions/{id}`, `sessions/{id}/snapshot`); у `/recall` — событие тела (`recall(prompt)`).
+pub fn request_label(path: &str, body: Option<&Value>) -> String {
+    let path = path
+        .split('?')
+        .next()
+        .unwrap_or(path)
+        .trim_start_matches('/');
+    if path == "recall"
+        && let Some(ev) = body.and_then(|b| b["event"].as_str())
+    {
+        return format!("recall({ev})");
+    }
+    let segs: Vec<&str> = path.split('/').collect();
+    match segs.as_slice() {
+        ["sessions", _] => "sessions/{id}".to_string(),
+        ["sessions", _, rest @ ..] => format!("sessions/{{id}}/{}", rest.join("/")),
+        _ => path.to_string(),
+    }
+}
+
 /// Абсолютный срок профиля ([`Timeouts::Deadline`]); у прочих профилей его нет.
 fn deadline_of(t: Timeouts) -> Option<Instant> {
     match t {
@@ -444,13 +475,33 @@ impl Client {
         Ok(rb)
     }
 
+    /// Учёт запроса клиента со сроком (M8.7 §2.6, [`DEADLINE_LOG`]); прочие профили — ничего.
+    fn observe(
+        &self,
+        path: &str,
+        body: Option<&Value>,
+        r: Result<Response<Body>, CliError>,
+    ) -> Result<Response<Body>, CliError> {
+        if self.deadline.is_some() {
+            let missed = matches!(&r, Err(e) if e.is_timeout() || e.is_unsent());
+            DEADLINE_LOG
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((request_label(path, body), missed));
+        }
+        r
+    }
+
     /// GET `/api/v1{path}` с параметрами запроса (кодируются ureq).
     pub fn get(&self, path: &str, query: &[(&str, &str)]) -> Result<Response<Body>, CliError> {
-        let mut rb = self.prepare(self.agent.get(&self.url(path)))?;
-        for (k, v) in query {
-            rb = rb.query(*k, *v);
-        }
-        self.check(rb.call())
+        let r = (|| {
+            let mut rb = self.prepare(self.agent.get(&self.url(path)))?;
+            for (k, v) in query {
+                rb = rb.query(*k, *v);
+            }
+            self.check(rb.call())
+        })();
+        self.observe(path, None, r)
     }
 
     /// GET с дополнительными заголовками (`If-None-Match`): 304 — тоже ответ, а не ошибка.
@@ -460,22 +511,28 @@ impl Client {
         query: &[(&str, &str)],
         headers: &[(&str, &str)],
     ) -> Result<Response<Body>, CliError> {
-        let mut rb = self.prepare(self.agent.get(&self.url(path)))?;
-        for (k, v) in query {
-            rb = rb.query(*k, *v);
-        }
-        for (k, v) in headers {
-            rb = rb.header(*k, *v);
-        }
-        self.check(rb.call())
+        let r = (|| {
+            let mut rb = self.prepare(self.agent.get(&self.url(path)))?;
+            for (k, v) in query {
+                rb = rb.query(*k, *v);
+            }
+            for (k, v) in headers {
+                rb = rb.header(*k, *v);
+            }
+            self.check(rb.call())
+        })();
+        self.observe(path, None, r)
     }
 
     pub fn post_json(&self, path: &str, body: &Value) -> Result<Response<Body>, CliError> {
-        let rb = self.prepare(self.agent.post(&self.url(path)))?;
-        self.check(
-            rb.content_type("application/json")
-                .send(body.to_string().as_bytes()),
-        )
+        let r = (|| {
+            let rb = self.prepare(self.agent.post(&self.url(path)))?;
+            self.check(
+                rb.content_type("application/json")
+                    .send(body.to_string().as_bytes()),
+            )
+        })();
+        self.observe(path, Some(body), r)
     }
 
     /// POST JSON с дополнительными заголовками (`Idempotency-Key`, `X-Zam-Area`).
@@ -485,19 +542,23 @@ impl Client {
         body: &Value,
         headers: &[(&str, &str)],
     ) -> Result<Response<Body>, CliError> {
-        let mut rb = self.prepare(self.agent.post(&self.url(path)))?;
-        for (k, v) in headers {
-            rb = rb.header(*k, *v);
-        }
-        self.check(
-            rb.content_type("application/json")
-                .send(body.to_string().as_bytes()),
-        )
+        let r = (|| {
+            let mut rb = self.prepare(self.agent.post(&self.url(path)))?;
+            for (k, v) in headers {
+                rb = rb.header(*k, *v);
+            }
+            self.check(
+                rb.content_type("application/json")
+                    .send(body.to_string().as_bytes()),
+            )
+        })();
+        self.observe(path, Some(body), r)
     }
 
     /// DELETE `/api/v1{path}`.
     pub fn delete(&self, path: &str) -> Result<Response<Body>, CliError> {
-        self.check(self.prepare(self.agent.delete(&self.url(path)))?.call())
+        let r = (|| self.check(self.prepare(self.agent.delete(&self.url(path)))?.call()))();
+        self.observe(path, None, r)
     }
 
     /// DELETE `/api/v1{path}` с телом JSON (причина снятия пробы `DELETE /check/probes/{id}
@@ -513,11 +574,14 @@ impl Client {
 
     /// PATCH JSON без `If-Match`.
     pub fn patch_json(&self, path: &str, body: &Value) -> Result<Response<Body>, CliError> {
-        let rb = self.prepare(self.agent.patch(&self.url(path)))?;
-        self.check(
-            rb.content_type("application/json")
-                .send(body.to_string().as_bytes()),
-        )
+        let r = (|| {
+            let rb = self.prepare(self.agent.patch(&self.url(path)))?;
+            self.check(
+                rb.content_type("application/json")
+                    .send(body.to_string().as_bytes()),
+            )
+        })();
+        self.observe(path, Some(body), r)
     }
 
     /// PATCH JSON с `If-Match: "<rev>"`.
@@ -554,8 +618,11 @@ impl Client {
 
     /// PUT JSON без `If-Match` (готовое тело: размер пачки считает вызывающий).
     pub fn put_json_body(&self, path: &str, body: Vec<u8>) -> Result<Response<Body>, CliError> {
-        let rb = self.prepare(self.agent.put(&self.url(path)))?;
-        self.check(rb.content_type("application/json").send(&body[..]))
+        let r = (|| {
+            let rb = self.prepare(self.agent.put(&self.url(path)))?;
+            self.check(rb.content_type("application/json").send(&body[..]))
+        })();
+        self.observe(path, None, r)
     }
 
     /// POST тела потоком известной длины (`Content-Length`, без chunked).
@@ -767,6 +834,43 @@ pub fn into_reader(resp: Response<Body>) -> impl Read {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// M8.7 §2.6: метка запроса — путь без id сессии и параметров, у `/recall` — событие; учёт
+    /// — только у клиента со сроком; запрос, не начатый за сроком, — срыв.
+    #[test]
+    fn deadline_requests_labeled_and_logged() {
+        use serde_json::json;
+        assert_eq!(
+            request_label("/recall", Some(&json!({"event": "prompt"}))),
+            "recall(prompt)"
+        );
+        assert_eq!(request_label("/recall", None), "recall");
+        assert_eq!(request_label("/sessions/abc-1", None), "sessions/{id}");
+        assert_eq!(
+            request_label("/sessions/abc-1/snapshot", None),
+            "sessions/{id}/snapshot"
+        );
+        assert_eq!(request_label("/files/changed", None), "files/changed");
+        assert_eq!(request_label("/triggers?x=1", None), "triggers");
+        let _ = take_deadline_log();
+        let past = Instant::now().checked_sub(Duration::from_secs(1)).unwrap();
+        let c = Client::with_timeouts("http://127.0.0.1:9", "t", None, Timeouts::Deadline(past));
+        let _ = c.post_json("/recall", &json!({"event": "session_start"}));
+        let log = take_deadline_log();
+        assert!(
+            log.contains(&("recall(session_start)".to_string(), true)),
+            "{log:?}"
+        );
+        // клиент без срока — без учёта
+        let c = Client::new("http://127.0.0.1:9", "t", None);
+        let _ = c.get("/no-deadline-probe", &[]);
+        assert!(
+            !take_deadline_log()
+                .iter()
+                .any(|(l, _)| l == "no-deadline-probe"),
+            "учёт — только клиента со сроком"
+        );
+    }
 
     /// m1: `zam mcp` ждёт ответа инструмента до 10 мин, команды заметок — по-прежнему 60 с.
     #[test]

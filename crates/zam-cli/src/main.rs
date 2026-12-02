@@ -433,6 +433,15 @@ enum Cmd {
         /// Без флага пороги не меняются
         #[arg(long, value_parser = cmd::init::compact::parse)]
         compact: Option<cmd::init::compact::Compact>,
+        /// Не переносить записи встроенной памяти агентов (Claude Code, Codex, Qwen Code, Gemini
+        /// CLI, OpenCode) и не выключать её в проекте
+        #[arg(long)]
+        keep_agent_memory: bool,
+    },
+    /// Встроенная память агентов проекта: перенос записей в ZeroAIMemory, состояние
+    AgentMemory {
+        #[command(subcommand)]
+        cmd: AgentMemoryCmd,
     },
     /// Полный протокол работы агента с памятью (Markdown)
     Guide {
@@ -449,7 +458,8 @@ enum Cmd {
     },
     /// Хук агента (§10.3): JSON события на stdin, подсказки — JSON в stdout; всегда код 0
     Hook {
-        /// session-start, subagent-start, prompt, pre-tool, post-tool, checkpoint
+        /// session-start, subagent-start, prompt, pre-tool, post-tool, checkpoint; late —
+        /// служебная: доставка дайджеста с опозданием (запускает сам хук)
         #[arg(value_enum)]
         kind: cmd::hook::Kind,
         /// Формат вывода и предел текста
@@ -1528,6 +1538,39 @@ enum CacheCmd {
 }
 
 #[derive(Subcommand)]
+enum AgentMemoryCmd {
+    /// Перенести записи встроенной памяти агентов проекта в решение (тип user — в Knowledge) с
+    /// проверкой дублей и похожих: возможные дубли не переносятся, а показываются с найденным;
+    /// файлы агента не меняются, память не выключается (это делает zam init)
+    Import {
+        /// Только этот агент
+        #[arg(long, value_parser = cmd::agent_memory::agent_parser())]
+        agent: Option<String>,
+        /// Показать, что будет перенесено, возможные дубли и дубли, без записи
+        #[arg(long)]
+        dry_run: bool,
+        /// Перенести и записи с похожими в памяти (возможные дубли)
+        #[arg(long)]
+        include_similar: bool,
+        /// Порог сходства для «возможного дубля», 0.5–1 (по умолчанию — порог сервера)
+        #[arg(long, value_name = "ПОРОГ")]
+        min_score: Option<f32>,
+        #[command(flatten)]
+        common: Common,
+    },
+    /// Встроенная память агентов проекта: где лежит, сколько перенесено, выключена ли (без
+    /// сервера)
+    Status {
+        /// Только этот агент
+        #[arg(long, value_parser = cmd::agent_memory::agent_parser())]
+        agent: Option<String>,
+        /// Вывод в JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum CheckCmd {
     /// Последний прогон и вердикт, пробы, выключатели ночной проверки
     Status {
@@ -2456,6 +2499,7 @@ fn dispatch(c: Cmd) -> Result<(), CliError> {
             block_to,
             exclude_local,
             compact,
+            keep_agent_memory,
         } => cmd::init::run(cmd::init::Opts {
             name,
             id,
@@ -2470,7 +2514,28 @@ fn dispatch(c: Cmd) -> Result<(), CliError> {
             block_to,
             exclude_local,
             compact,
+            keep_agent_memory,
         }),
+        Cmd::AgentMemory { cmd } => match cmd {
+            AgentMemoryCmd::Import {
+                agent,
+                dry_run,
+                include_similar,
+                min_score,
+                common,
+            } => cmd::agent_memory::cli::import(
+                &cmd::connect(&common)?,
+                agent.as_deref(),
+                cmd::agent_memory::import::Options {
+                    dry_run,
+                    include_similar,
+                    min_score,
+                },
+            ),
+            AgentMemoryCmd::Status { agent, json } => {
+                cmd::agent_memory::cli::status(agent.as_deref(), json)
+            }
+        },
         Cmd::Guide { lang, common } => cmd::guide::run(&cmd::connect(&common)?, &lang),
         Cmd::Mcp { common } => cmd::mcp::run(cmd::connect(&common)?),
         Cmd::Export {

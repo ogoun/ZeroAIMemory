@@ -19,6 +19,7 @@ pub mod templates;
 
 use serde_json::{Value, json};
 use zam_core::AGENT_BLOCK_VERSION;
+use zam_core::agent_hooks::HookAgent;
 use zam_store::SystemStore;
 
 use crate::error::ApiError;
@@ -228,6 +229,58 @@ pub fn render_block(template: &str, version: u32, c: &BlockCtx<'_>) -> String {
     format!("{BEGIN} v{version} -->\n{}\n{END}\n", body.join("\n"))
 }
 
+/// Агент сессии по её полю `agent` (хук `session-start` пишет `claude-code`, `codex`,
+/// `kimi-code`): шаблон действующего протокола дайджеста ([`protocol_text`], M8.7 §5.2).
+/// Неизвестный или пустой — Claude Code (шаблон по умолчанию у всех один).
+pub fn agent_of_session(agent: Option<&str>) -> AgentKind {
+    let a = agent.unwrap_or_default().to_ascii_lowercase();
+    if a.contains("codex") {
+        AgentKind::Codex
+    } else if a.contains("kimi") {
+        AgentKind::Kimi
+    } else {
+        AgentKind::Claude
+    }
+}
+
+/// Текст действующего блока без заголовка, адреса и решения (M8.7 §5.2, раздел дайджеста
+/// `### Действующий протокол (vN)`): строки шаблона `template` — без заголовков Markdown (`#…`) и
+/// без строк с подстановками `{url}` и `{solution}` (у своего шаблона администратора — так же);
+/// `{rules}` — как в [`render_block`]; пробелы в конце строк и пустые строки сняты: пустая строка
+/// в дайджесте разделяет разделы.
+pub fn protocol_body(template: &str, rules_write: bool, lang: Lang) -> String {
+    let rules = match (rules_write, lang) {
+        (true, Lang::Ru) => templates::RULES_WRITE_RU,
+        (false, Lang::Ru) => templates::RULES_READONLY_RU,
+        (true, Lang::En) => templates::RULES_WRITE_EN,
+        (false, Lang::En) => templates::RULES_READONLY_EN,
+    };
+    template
+        .lines()
+        .filter(|l| {
+            !(l.trim_start().starts_with('#') || l.contains("{url}") || l.contains("{solution}"))
+        })
+        .map(|l| l.replace("{rules}", rules).trim_end().to_string())
+        .filter(|l| !l.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Действующий протокол для дайджеста (M8.7 §5.2): шаблон агента `agent` языка `lang` (свой —
+/// администратора, иначе по умолчанию) и право агента писать в Rules — как у `GET /agent-setup`.
+pub async fn protocol_text(
+    system: &SystemStore,
+    agent: AgentKind,
+    lang: Lang,
+) -> Result<String, ApiError> {
+    let (t, _) = template(system, agent, lang).await?;
+    let rules_write = system
+        .get_setting::<bool>(crate::api::scope::RULES_AGENT_WRITE)
+        .await?
+        .unwrap_or(false);
+    Ok(protocol_body(&t, rules_write, lang))
+}
+
 /// Обработчик хука в exec form Claude Code: `command: "zam"` + `args` (без shell).
 fn claude_hook(kind: &str, timeout: u32) -> Value {
     json!({"type": "command", "command": "zam", "args": ["hook", kind], "timeout": timeout})
@@ -250,9 +303,13 @@ fn group(matcher: Option<&str>, hook: Value) -> Value {
 /// субагента `Agent`/`Task` (очередь заданий для `subagent-start`, M4.5 §9.4).
 pub const CLAUDE_PRE_TOOL: &str = "Write|Edit|MultiEdit|NotebookEdit|Bash|Agent|Task";
 /// Matcher `PostToolUse` Claude Code (режим успеха `post-tool`, M4.5 §9.1, §6.3): чтение и
-/// правки файлов, команды и запись в память через MCP (`memory_write` журнала сессии).
-pub const CLAUDE_POST_TOOL: &str =
-    "Read|Write|Edit|MultiEdit|NotebookEdit|Bash|mcp__zeroaimemory__memory_log";
+/// правки файлов, команды и запись в память через MCP (`memory_write` журнала сессии); с M8.7
+/// (§4.2) — и правка задачи (`memory_update_entry`) и заметки (`memory_write`): журнал клиента
+/// видит обновление задачи (`Ev::MemoryWrite{kind}`), и напоминание `Stop` о застое шага считает
+/// работу после него.
+pub const CLAUDE_POST_TOOL: &str = "Read|Write|Edit|MultiEdit|NotebookEdit|Bash|\
+mcp__zeroaimemory__memory_log|mcp__zeroaimemory__memory_update_entry|\
+mcp__zeroaimemory__memory_write";
 /// Matcher `PreToolUse` и `PostToolUse` Codex: команды и правки (`apply_patch`).
 pub const CODEX_TOOLS: &str = "Bash|apply_patch";
 /// Matcher `PreToolUse` Kimi Code (M8; regex без якорей у Kimi — якоря в шаблоне): правки и
@@ -260,80 +317,86 @@ pub const CODEX_TOOLS: &str = "Bash|apply_patch";
 /// доходит.
 pub const KIMI_PRE_TOOL: &str = "^(Write|Edit|Bash)$";
 /// Matcher `PostToolUse` Kimi Code: чтение и правки файлов, команды и запись в память через MCP
-/// (имена MCP у Kimi — `mcp__<сервер>__<инструмент>`, как у Claude Code).
-pub const KIMI_POST_TOOL: &str = "^(Read|Write|Edit|Bash|mcp__zeroaimemory__memory_log)$";
+/// (имена MCP у Kimi — `mcp__<сервер>__<инструмент>`, как у Claude Code); с M8.7 (§4.2) — и
+/// `memory_update_entry`, `memory_write`, как у Claude Code.
+pub const KIMI_POST_TOOL: &str = "^(Read|Write|Edit|Bash|mcp__zeroaimemory__memory_log|\
+mcp__zeroaimemory__memory_update_entry|mcp__zeroaimemory__memory_write)$";
 /// Matcher `PostToolUseFailure` Kimi Code — как у Claude Code: ошибки команд.
 pub const KIMI_POST_TOOL_FAILURE: &str = "^Bash$";
 
-/// Срок хука запроса `UserPromptSubmit` у агента, с (M8.4 §3): хук с локальным препроцессингом
-/// ждёт справку `budget_ms + 1500` мс (`budget_ms` — до 120 с), агент — не дольше, чем хук сам
-/// себя ограничивает; без препроцессинга хук укладывается в прежние 250 мс, и агент ждёт
-/// столько, сколько хук работает. До M8.4 — 2 с: такой срок хук находит в файле агента и
-/// препроцессинг не запрашивает (`zam-cli`, `hook::agent_timeout`).
-pub const PROMPT_HOOK_TIMEOUT_S: u32 = 130;
+/// Matcher `PostToolUseFailure` Claude Code: ошибки команд.
+pub const CLAUDE_POST_TOOL_FAILURE: &str = "Bash";
 
-/// Фрагмент `.claude/settings.json` (§15.5, M4.5 §11): exec form, `timeout` в секундах — 1 у
-/// `pre-tool` и `post-tool` успеха (бюджет 50 мс, без сети), [`PROMPT_HOOK_TIMEOUT_S`] у
-/// `prompt` (M8.4 §3), 2 у остальных. Ошибка инструмента
-/// — `PostToolUseFailure`, успех — `PostToolUse`; обе — одна команда `post-tool`. Снимок сессии
-/// (M6 §8а): `PostCompact` (конспект сжатия) и `SessionEnd` (снимок и `ended_at`) — тоже
-/// `checkpoint`, без вывода.
-pub fn claude_settings() -> Value {
-    let h = claude_hook;
-    json!({"hooks": {
-        "SessionStart": group(None, h("session-start", 2)),
-        "UserPromptSubmit": group(None, h("prompt", PROMPT_HOOK_TIMEOUT_S)),
-        "PreToolUse": group(Some(CLAUDE_PRE_TOOL), h("pre-tool", 1)),
-        "PostToolUse": group(Some(CLAUDE_POST_TOOL), h("post-tool", 1)),
-        "PostToolUseFailure": group(Some("Bash"), h("post-tool", 2)),
-        "SubagentStart": group(None, h("subagent-start", 2)),
-        "Stop": group(None, h("checkpoint", 2)),
-        "PreCompact": group(None, h("checkpoint", 2)),
-        "PostCompact": group(None, h("checkpoint", 2)),
-        "SessionEnd": group(None, h("checkpoint", 2)),
-    }})
+/// Matcher события агента: у событий инструментов — свой, у прочих — нет.
+fn claude_matcher(event: &str) -> Option<&'static str> {
+    match event {
+        "PreToolUse" => Some(CLAUDE_PRE_TOOL),
+        "PostToolUse" => Some(CLAUDE_POST_TOOL),
+        "PostToolUseFailure" => Some(CLAUDE_POST_TOOL_FAILURE),
+        _ => None,
+    }
 }
 
-/// Фрагмент `.codex/hooks.json`: тот же состав и сроки с `--agent codex`; `post-tool` — на
-/// `PostToolUse` (у Codex нет `PostToolUseFailure`: ошибка и успех различаются по
-/// `tool_response`), правки файлов Codex — инструмент `apply_patch` (matcher — regex)
-/// **[решение контроллера T11-b]**; `SubagentStart` — пакет под задачу (M4.5 §9.4); `SessionEnd`
-/// — снимок сессии и `ended_at` (M6 §8а; `PostCompact` у Codex конспекта не несёт).
+fn codex_matcher(event: &str) -> Option<&'static str> {
+    matches!(event, "PreToolUse" | "PostToolUse").then_some(CODEX_TOOLS)
+}
+
+fn kimi_matcher(event: &str) -> Option<&'static str> {
+    match event {
+        "PreToolUse" => Some(KIMI_PRE_TOOL),
+        "PostToolUse" => Some(KIMI_POST_TOOL),
+        "PostToolUseFailure" => Some(KIMI_POST_TOOL_FAILURE),
+        _ => None,
+    }
+}
+
+/// Фрагмент хуков JSON (`{"hooks": {событие: [группа]}}`) по таблице агента `agent`: на событие —
+/// одна группа с matcher `matcher(событие)` и обработчиком `handler(команда, срок)`.
+fn json_hooks(
+    agent: HookAgent,
+    matcher: fn(&str) -> Option<&'static str>,
+    handler: fn(&str, u32) -> Value,
+) -> Value {
+    let events: serde_json::Map<String, Value> = agent
+        .hooks()
+        .iter()
+        .map(|h| {
+            (
+                h.event.to_string(),
+                group(matcher(h.event), handler(h.kind, h.timeout_s)),
+            )
+        })
+        .collect();
+    json!({ "hooks": events })
+}
+
+/// Фрагмент `.claude/settings.json` (§15.5, M4.5 §11): exec form, состав и `timeout` в секундах —
+/// по таблице [`zam_core::agent_hooks::CLAUDE_HOOKS`] (M8.7 §2.1; ей же `zam init` поднимает
+/// сроки из ответа старого сервера). Ошибка инструмента — `PostToolUseFailure`, успех —
+/// `PostToolUse`; обе — одна команда `post-tool`. Снимок сессии (M6 §8а): `PostCompact`
+/// (конспект сжатия) и `SessionEnd` (снимок и `ended_at`) — тоже `checkpoint`, без вывода.
+pub fn claude_settings() -> Value {
+    json_hooks(HookAgent::Claude, claude_matcher, claude_hook)
+}
+
+/// Фрагмент `.codex/hooks.json` по таблице [`zam_core::agent_hooks::CODEX_HOOKS`]: команды с
+/// `--agent codex`; `post-tool` — на `PostToolUse` (у Codex нет `PostToolUseFailure`: ошибка и
+/// успех различаются по `tool_response`; срок — как у ошибки), правки файлов Codex — инструмент
+/// `apply_patch` (matcher — regex) **[решение контроллера T11-b]**; `SubagentStart` — пакет под
+/// задачу (M4.5 §9.4); `SessionEnd` — снимок сессии и `ended_at` (M6 §8а; `PostCompact` у Codex
+/// конспекта не несёт).
 pub fn codex_hooks() -> Value {
-    let h = codex_hook;
-    json!({"hooks": {
-        "SessionStart": group(None, h("session-start", 2)),
-        "UserPromptSubmit": group(None, h("prompt", PROMPT_HOOK_TIMEOUT_S)),
-        "PreToolUse": group(Some(CODEX_TOOLS), h("pre-tool", 1)),
-        "PostToolUse": group(Some(CODEX_TOOLS), h("post-tool", 2)),
-        "SubagentStart": group(None, h("subagent-start", 2)),
-        "Stop": group(None, h("checkpoint", 2)),
-        "PreCompact": group(None, h("checkpoint", 2)),
-        "SessionEnd": group(None, h("checkpoint", 2)),
-    }})
+    json_hooks(HookAgent::Codex, codex_matcher, codex_hook)
 }
 
 /// Записи `[[hooks]]` Kimi Code (M8): событие, matcher, команда `zam hook <kind> --agent kimi` и
-/// тайм-аут, с — как у Claude Code (1 у `pre-tool` и `post-tool` успеха,
-/// [`PROMPT_HOOK_TIMEOUT_S`] у `prompt`, 2 у остальных).
+/// тайм-аут, с — по таблице [`zam_core::agent_hooks::KIMI_HOOKS`] (как у Claude Code).
 pub fn kimi_hooks() -> Vec<(&'static str, Option<&'static str>, &'static str, u32)> {
-    vec![
-        ("SessionStart", None, "session-start", 2),
-        ("UserPromptSubmit", None, "prompt", PROMPT_HOOK_TIMEOUT_S),
-        ("PreToolUse", Some(KIMI_PRE_TOOL), "pre-tool", 1),
-        ("PostToolUse", Some(KIMI_POST_TOOL), "post-tool", 1),
-        (
-            "PostToolUseFailure",
-            Some(KIMI_POST_TOOL_FAILURE),
-            "post-tool",
-            2,
-        ),
-        ("SubagentStart", None, "subagent-start", 2),
-        ("Stop", None, "checkpoint", 2),
-        ("PreCompact", None, "checkpoint", 2),
-        ("PostCompact", None, "checkpoint", 2),
-        ("SessionEnd", None, "checkpoint", 2),
-    ]
+    HookAgent::Kimi
+        .hooks()
+        .iter()
+        .map(|h| (h.event, kimi_matcher(h.event), h.kind, h.timeout_s))
+        .collect()
 }
 
 /// Фрагмент пользовательского `~/.kimi-code/config.toml` (M8): `[[hooks]]` только с полями,
