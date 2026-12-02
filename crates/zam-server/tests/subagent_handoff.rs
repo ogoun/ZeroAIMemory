@@ -426,6 +426,82 @@ async fn handoff_shows_subagent_lines() {
     assert_eq!(sec.matches("Сессия ").count(), 1, "{sec}");
 }
 
+/// M8.8.2: снимок запасного пути (`source: post_tool`, Kimi Code присылает его почти
+/// одновременно с `SubagentStop`) не заменяет снимок `SubagentStop` той же сессии и более новым —
+/// `200 {warnings: [stale_ignored]}`; длинный итог в «Прошлой работе» — со ссылкой `s:` на полный.
+#[tokio::test]
+async fn post_tool_keeps_subagent_stop_and_link_to_full_result() {
+    let a = world("source", |_| {}).await;
+    let long = format!(
+        "Нашёл 15 вызовов: {}",
+        "src/mod.rs:557 — ZAM_TEST_LATE; ".repeat(10)
+    );
+    {
+        let _c = at("09:00");
+        register(&a, "k", G, None).await;
+        register(&a, "k:agent-0", G, Some(("k", "explore"))).await;
+        let mut full = full_subagent(&format!("i:{}", Id::new()));
+        full["subagent"]["result"] = json!(long);
+        put_ok(&a, "k:agent-0", "09:00", full).await;
+        let mut part = json!({"subagent": {"agent_type": "explore", "task": "найди env::var",
+                                           "result": "agent_id: agent-0 …", "source": "post_tool"}});
+        part["files"] = json!([]);
+        let r = put_ok(&a, "k:agent-0", "09:01", part).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+        assert_eq!(
+            r.json()["warnings"],
+            json!(["stale_ignored"]),
+            "{}",
+            r.text()
+        );
+        let s = snapshot(&a, "k:agent-0").await;
+        assert_eq!(s["data"]["subagent"]["source"], "subagent_stop", "{s}");
+        assert!(
+            s["data"]["subagent"]["result"]
+                .as_str()
+                .unwrap()
+                .starts_with("Нашёл 15 вызовов"),
+            "{s}"
+        );
+        let r = a
+            .t(
+                Method::PATCH,
+                "/api/v1/sessions/k",
+                Some(json!({"ended": true})),
+            )
+            .await;
+        assert!(r.status.is_success(), "{}", r.text());
+    }
+    let _c = at("10:00");
+    register(&a, "new", G, None).await;
+    let j = a
+        .tok_h(
+            &a.token,
+            Method::POST,
+            RECALL,
+            Some(json!({"event": "session_start", "solution": G, "source": "clear"})),
+            &[("x-zam-session", "new")],
+        )
+        .await;
+    assert_eq!(j.status, StatusCode::OK, "{}", j.text());
+    let text = j.json()["text"].as_str().unwrap().to_string();
+    let line = text
+        .lines()
+        .find(|l| l.trim_start().starts_with("субагент Explore:"))
+        .unwrap_or_else(|| panic!("{text}"));
+    assert!(line.contains("→ Нашёл 15 вызовов"), "{line}");
+    assert!(line.contains('…'), "{line}");
+    assert!(
+        line.trim_end().ends_with("весь итог: s:k:agent-0"),
+        "{line}"
+    );
+    // снимок сессии субагента — не «последнее известное состояние» оборванной работы
+    assert!(
+        !text.contains("### Последнее известное состояние"),
+        "{text}"
+    );
+}
+
 /// `memory_read s:<сессия>`: элемент `session` без ревизии; у родителя — список субагентов с
 /// итогом (и внуков), у субагента — итог целиком; права и неприменимые поля.
 #[tokio::test]

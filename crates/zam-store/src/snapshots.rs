@@ -15,7 +15,8 @@
 //! - Передача дел (M8.5 §3 п. 1, раздел «Прошлая работа» дайджеста): недавние сессии решения со
 //!   снимками ([`handoff_sessions`]) и записи, которые они писали ([`session_records`]).
 //! - Итог субагента (M8.8 §2.3): снимок дочерней сессии `<родитель>:<agent_id>` с полем
-//!   `data.subagent` (JSON-объект). Свежие итоги прямых субагентов нескольких сессий — по квоте на
+//!   `data.subagent` (JSON-объект); итог запасного пути (`source: post_tool`) итог `SubagentStop`
+//!   не заменяет ([`put_snapshot`]). Свежие итоги прямых субагентов нескольких сессий — по квоте на
 //!   родителя ([`subagent_handoff`], раздел «Прошлая работа»); итоги всех потомков одной сессии —
 //!   [`subagent_snapshots`] (страница сессии WebUI, цель `s:` у `memory_read`).
 use std::collections::HashMap;
@@ -77,8 +78,10 @@ fn snapshot_row_at(r: &rusqlite::Row, o: usize) -> rusqlite::Result<SnapshotRow>
 }
 
 /// Записывает снимок сессии, заменяя прежний, если тот не новее (`taken_at`): опоздавший старый
-/// снимок (очередь клиента) новый не затирает — тогда `false`. Сессии нет —
-/// [`StoreError::NotFound`].
+/// снимок (очередь клиента) новый не затирает — тогда `false`. Итог субагента запасного пути
+/// (`data.subagent.source = post_tool`, только ответ инструмента делегирования) не заменяет итог
+/// `SubagentStop` (журнал субагента; M8.8) и более новым — тоже `false`: у Kimi Code оба приходят
+/// почти одновременно. Сессии нет — [`StoreError::NotFound`].
 pub async fn put_snapshot(db: &Db, row: &SnapshotRow) -> Result<bool, StoreError> {
     let data = serde_json::to_string(&row.data)
         .map_err(|e| StoreError::BadInput(format!("данные снимка: {e}")))?;
@@ -103,7 +106,10 @@ pub async fn put_snapshot(db: &Db, row: &SnapshotRow) -> Result<bool, StoreError
                taken_at = excluded.taken_at, trigger_kind = excluded.trigger_kind,
                agent = excluded.agent, status = excluded.status, skipped = excluded.skipped,
                bytes = excluded.bytes, data = excluded.data
-             WHERE excluded.taken_at >= session_snapshots.taken_at",
+             WHERE excluded.taken_at >= session_snapshots.taken_at
+               AND NOT (json_extract(excluded.data, '$.subagent.source') IS 'post_tool'
+                        AND json_extract(session_snapshots.data, '$.subagent.source')
+                            IS 'subagent_stop')",
             params![
                 row.session_id,
                 fmt_ts(row.taken_at),
@@ -155,7 +161,9 @@ pub async fn gc_snapshots(db: &Db, cutoff: Timestamp) -> Result<u64, StoreError>
 /// выбирается вовсе, поэтому её снимок не заслоняет более ранний снимок оборванной. Завершена —
 /// значит есть `ended_at` **или** последний снимок снят на `SessionEnd` (`session_end`): агент
 /// сообщил о конце сессии, даже если отметка `ended_at` до сервера не дошла (сервер был
-/// недоступен, снимок пришёл позже из очереди клиента).
+/// недоступен, снимок пришёл позже из очереди клиента). Сессии субагентов (`parent_id`) не
+/// выбираются: их снимок — итог субагента (M8.8), отметки конца у них нет, и без отбора он
+/// выходил «последним известным состоянием» оборванной работы человека.
 pub async fn digest_snapshot(
     db: &Db,
     solution: &str,
@@ -173,7 +181,7 @@ pub async fn digest_snapshot(
                     p.bytes, p.data
              FROM session_snapshots p JOIN sessions s ON s.id = p.session_id
              WHERE s.solution_guid = ?1 AND p.session_id <> ?2 AND p.taken_at >= ?3
-               AND s.ended_at IS NULL AND p.trigger_kind <> ?4
+               AND s.ended_at IS NULL AND p.trigger_kind <> ?4 AND s.parent_id IS NULL
              ORDER BY p.taken_at DESC, p.session_id DESC LIMIT 1",
             params![solution, except, since, SnapTrigger::SessionEnd.as_str()],
             snapshot_row,
