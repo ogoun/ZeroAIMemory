@@ -349,6 +349,18 @@ pub fn session_from_path(path: &Path) -> Option<String> {
     (!s.is_empty()).then(|| s.to_string())
 }
 
+/// Id субагента по пути его журнала `…/<сессия>/agents/<id>/wire.jsonl` (`agent-0`; Kimi 2.8
+/// пишет его и в ответ инструмента `Agent` — `agent_id: agent-0`); журнал главного агента
+/// (`main`), иной путь или небезопасный id — `None`.
+pub fn agent_of_wire(path: &Path) -> Option<String> {
+    let agent = path.parent()?;
+    if agent.parent()?.file_name()? != "agents" {
+        return None;
+    }
+    let id = agent.file_name()?.to_str()?;
+    (id != MAIN_AGENT && safe_id(id)).then(|| id.to_string())
+}
+
 /// Предел чтения индекса сессий с конца, байт: новые сессии — в конце файла.
 pub const INDEX_TAIL: u64 = 256 * 1024;
 /// Каталогов рабочих папок, которые проверяет поиск журнала без индекса.

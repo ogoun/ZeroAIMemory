@@ -1,7 +1,8 @@
 //! `zam hook subagent-start` (`SubagentStart` Claude Code и Codex; бюджет M8.7 §2.1 — 3000 мс, не
 //! больше срока хука у агента минус 300 мс; M4.5 §9.4).
 //!
-//! - stdin: `session_id` (сессия родителя), `agent_id`, `agent_type`;
+//! - stdin: `session_id` (сессия родителя), `agent_id`, `agent_type` (поля — как у
+//!   `subagent-stop`: у Kimi Code тип — `agent_name`);
 //! - задача — старейшая запись очереди `spawn-<сессия>.json` с тем же `agent_type` (её пишет
 //!   `pre-tool` на `Agent`/`Task`, [`cache::take_spawn`]); нет — пакет без `task`
 //!   (мини-дайджест сервера);
@@ -52,24 +53,14 @@ fn anon_agent_id() -> String {
     format!("anon-{ns:x}{:x}", std::process::id())
 }
 
-/// Строковое поле stdin без пробелов по краям, до 128 символов без управляющих; пусто — `None`.
-fn field(inp: &Input, key: &str) -> Option<String> {
-    let v: String = inp
-        .str(key)?
-        .trim()
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(SESSION_ID_MAX)
-        .collect();
-    (!v.is_empty()).then_some(v)
-}
-
 pub fn run(env: &Env, inp: &Input, s: &Settings) -> Output {
     let Some(session) = inp.session_id.as_deref() else {
         return Output::Empty;
     };
-    let agent_type = field(inp, "agent_type").unwrap_or_default();
-    let agent_id = field(inp, "agent_id");
+    // те же поля, что у `subagent-stop` (Kimi Code присылает тип в `agent_name`)
+    let agent_type = super::subagent_stop::field(inp, &super::subagent_stop::AGENT_TYPE_KEYS)
+        .unwrap_or_default();
+    let agent_id = super::subagent_stop::field(inp, &super::subagent_stop::AGENT_ID_KEYS);
     if s.flag_on(Flag::SessionJournal) {
         let ev = Ev::Subagent {
             agent_type: agent_type.clone(),

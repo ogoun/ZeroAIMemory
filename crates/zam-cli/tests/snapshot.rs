@@ -1817,6 +1817,17 @@ fn kimi_find_wire_by_index_and_dirs() {
         snapshot::kimi::session_from_path(Path::new("/x/wire.jsonl")),
         None
     );
+    // id субагента — каталог его журнала (M8.8); журнал главного агента и чужой путь — нет
+    assert_eq!(
+        snapshot::kimi::agent_of_wire(Path::new("/s/session_a/agents/agent-0/wire.jsonl"))
+            .as_deref(),
+        Some("agent-0")
+    );
+    assert_eq!(snapshot::kimi::agent_of_wire(&p), None);
+    assert_eq!(
+        snapshot::kimi::agent_of_wire(Path::new("/s/agent-0/wire.jsonl")),
+        None
+    );
 }
 
 /// M8: `zam session snapshot --transcript <wire.jsonl>` без `--format` и `--session`: формат Kimi

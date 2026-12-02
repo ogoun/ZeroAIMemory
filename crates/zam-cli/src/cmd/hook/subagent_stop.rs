@@ -3,11 +3,13 @@
 //!
 //! **Хук** ([`run`], ключ `[hooks] subagent_handoff`, по умолчанию включён; выключен — только
 //! уборка `subtask-*`):
-//! 1. Вход: `session_id` — сессия родителя; `agent_id`, `agent_type` (у Kimi Code поля не
-//!    документированы — пробуются и `agentId`, `subagent_id`, `subagent_type`, `agent_name`),
-//!    `agent_transcript_path` — журнал субагента (у Kimi Code — `agents/<id>/wire.jsonl` сессии
-//!    родителя, [`super::snapshot::kimi::find_agent_wire`]), `last_assistant_message`,
-//!    `stop_hook_active`.
+//! 1. Вход: `session_id` — сессия родителя; `agent_id`, `agent_type` (пробуются и `agentId`,
+//!    `subagent_id`, `subagent_type`, `agent_name`), `agent_transcript_path` — журнал субагента,
+//!    `last_assistant_message`, `stop_hook_active`. Kimi Code 2.8 присылает `agent_name` и
+//!    `response` (итог), без id и журнала: журнал — свежий `agents/<id>/wire.jsonl` сессии
+//!    родителя ([`super::snapshot::kimi::find_agent_wire`]), id — каталог журнала
+//!    ([`super::snapshot::kimi::agent_of_wire`], `agent-0`): тот же id Kimi пишет в ответ `Agent`
+//!    родителю, и ключ итога у `post-tool` и здесь общий.
 //! 2. Задача — `subtask-<сессия субагента>.json` (пишет `subagent-start`, [`save_task`]), иначе
 //!    очередь запусков `spawn-*` ([`cache::take_spawn`]), иначе первый запрос журнала субагента.
 //!    Claude Code: без `agent_type` и без `subtask-*` — служебный агент (сжатие контекста,
@@ -26,19 +28,26 @@
 //!    регистрацией сессии (`POST /sessions` с `parent_id`; [`super::snapshot_queue::store_subagent`])
 //!    в сроке [`PUT_MS`]; очередь учёта вывода сессии субагента (подсказки его хуков) — тем же
 //!    клиентом; строки итога ([`handoff_lines`]) — в очередь `subdone-<родитель>.json` ([`Done`],
-//!    ключ — `agent_id`, без него — хэш задачи и итога; повтор ключа не пишется). У Kimi Code
-//!    строки сразу уходят в отложенный вывод родителя ([`super::deferred`]: текст хука Kimi
-//!    доходит до модели только с запросом) и помечаются выданными.
+//!    ключ — `agent_id`, без него — хэш задачи и итога; повтор ключа не пишется, кроме записи
+//!    запасного пути — её итог `SubagentStop` заменяет, [`push_done`]).
 //!
 //! **Родителю** ([`deliver`], `post-tool` родителя — вход без `agent_id`, в режиме успеха):
 //! невыданные записи `subdone-*` (сначала — субагент этого инструмента делегирования по `agentId`
-//! ответа) — строки итога, запись помечается выданной; у Kimi Code вывод `post-tool` и так
-//! отложен до запроса. Записи нет, а инструмент — делегирование (`Agent`/`Task`) с завершённым
-//! ответом — **запасной путь** ([`fallback`]): итог из `tool_response` (`source: post_tool`),
-//! файлы, ошибки и записи — из журнала событий сессии субагента (его хуки инструментов пишут туда,
-//! [`super::journal_session`]); снимок ставится в очередь без отправки (хук без сети; уйдёт с
-//! ближайшим `checkpoint` родителя — [`super::snapshot_queue::flush_children`], иначе со стартом
-//! следующей сессии) и строки — без ссылки `s:` (снимка на сервере ещё нет).
+//! ответа; у Kimi Code — строка `agent_id:` ответа-строки, [`headed_text`]) — строки итога,
+//! запись помечается выданной. Записи нет, а инструмент — делегирование (`Agent`/`Task`) с
+//! завершённым ответом — **запасной путь** ([`fallback`]): итог из `tool_response` (`source:
+//! post_tool`), файлы, ошибки и записи — из журнала событий сессии субагента (его хуки
+//! инструментов пишут туда, [`super::journal_session`]); сначала — запись `subdone-*` с признаком
+//! `fallback` (ключ занят итогом `SubagentStop` — больше ничего), затем снимок в очередь без
+//! отправки, если снимка `SubagentStop` этого субагента нет ни в очереди, ни отправленного (хук
+//! без сети; уйдёт с ближайшим `checkpoint` родителя — [`super::snapshot_queue::flush_children`],
+//! иначе со стартом следующей сессии; сервер снимком запасного пути снимок `SubagentStop` не
+//! заменяет), и строки — без ссылки `s:` (снимка на сервере ещё нет).
+//!
+//! **Kimi Code** (текст хука до модели — только с запросом человека; `SubagentStop` Kimi не ждёт,
+//! и он идёт одновременно с `post-tool` родителя): строки выдаёт не `post-tool`, а `prompt`
+//! ([`take_lines`], своим местом в канале) — к запросу `SubagentStop` давно закончен, и запись
+//! запасного пути, если `post-tool` успел первым, уже заменена его итогом.
 //!
 //! Записи `subdone-*` старше [`DONE_TTL`] отбрасываются, файл без изменений — убирает уборка кэша;
 //! `subtask-*` удаляет сам хук, брошенные — уборка через [`TASK_TTL`].
@@ -90,10 +99,11 @@ const DELIVER_MAX: usize = 2;
 const DONE_LOCK_WAIT: Duration = Duration::from_millis(10);
 /// Метка возврата субагента к записи в `shown-*` его сессии (возврат — один раз).
 const BLOCK_MARK: &str = "subagent:block";
-/// Поля входа с id субагента (Claude Code и Codex — `agent_id`; Kimi Code — не документировано).
-const AGENT_ID_KEYS: [&str; 4] = ["agent_id", "agentId", "subagent_id", "subagentId"];
-/// Поля входа с типом субагента.
-const AGENT_TYPE_KEYS: [&str; 5] = [
+/// Поля входа с id субагента (Claude Code и Codex — `agent_id`; у Kimi Code 2.8 во входе id нет —
+/// он берётся из пути журнала субагента, [`snapshot::kimi::agent_of_wire`]).
+pub(super) const AGENT_ID_KEYS: [&str; 4] = ["agent_id", "agentId", "subagent_id", "subagentId"];
+/// Поля входа с типом субагента (Kimi Code — `agent_name`).
+pub(super) const AGENT_TYPE_KEYS: [&str; 5] = [
     "agent_type",
     "subagent_type",
     "agentType",
@@ -113,10 +123,15 @@ pub struct Done {
     /// Сессия субагента.
     pub child: String,
     pub at: Timestamp,
-    /// Строки итога родителю.
+    /// Строки итога родителю (пусто — выдавать нечего: строка запасного пути без новых
+    /// сведений).
     pub lines: String,
     #[serde(default)]
     pub delivered: bool,
+    /// Запись запасного пути (`post-tool` родителя): итог `SubagentStop` того же субагента её
+    /// заменяет ([`push_done`]).
+    #[serde(default)]
+    pub fallback: bool,
     #[serde(default)]
     pub actions: u32,
     #[serde(default)]
@@ -176,7 +191,7 @@ fn take_task(env: &Env, child: &str) -> Option<SubTask> {
 
 /// Строковое поле входа по первому из ключей `keys`: без краевых пробелов и управляющих
 /// символов, до 128 символов; пусто — `None`.
-fn field(inp: &Input, keys: &[&str]) -> Option<String> {
+pub(super) fn field(inp: &Input, keys: &[&str]) -> Option<String> {
     keys.iter().find_map(|k| {
         let v: String = inp
             .str(k)?
@@ -229,12 +244,19 @@ pub fn run(env: &Env, inp: &Input, s: &Settings) -> Output {
     let Some(parent) = inp.session_id.as_deref() else {
         return Output::Empty;
     };
-    let agent_id = field(inp, &AGENT_ID_KEYS);
+    // Kimi Code 2.8: id субагента во входе нет — он из пути журнала субагента
+    // (`agents/<id>/wire.jsonl`); тот же id Kimi пишет в ответ `Agent` родителю, поэтому ключ
+    // итога у `post-tool` и здесь общий (иначе — два ребёнка у одного субагента)
+    let kimi_wire = (env.agent == Agent::Kimi && field(inp, &AGENT_ID_KEYS).is_none())
+        .then(|| transcript_of(env, inp, parent, None))
+        .flatten();
+    let agent_id = field(inp, &AGENT_ID_KEYS)
+        .or_else(|| kimi_wire.as_deref().and_then(snapshot::kimi::agent_of_wire));
     let agent_type = field(inp, &AGENT_TYPE_KEYS);
-    let last = inp
-        .str("last_assistant_message")
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
+    // Kimi Code: итог — поле `response` (`result.summary`), последнего сообщения во входе нет
+    let last = ["last_assistant_message", "response"]
+        .iter()
+        .find_map(|k| inp.str(k).map(str::trim).filter(|t| !t.is_empty()))
         .map(str::to_string);
     let stop_active = inp.v["stop_hook_active"].as_bool() == Some(true);
     let child_by_id = agent_id
@@ -260,7 +282,9 @@ pub fn run(env: &Env, inp: &Input, s: &Settings) -> Output {
         cache::take_spawn(env, parent, agent_type.as_deref().unwrap_or_default()).map(|x| x.task)
     });
     let transcript = if s.session_snapshot() {
-        transcript_of(env, inp, parent, agent_id.as_deref())
+        kimi_wire
+            .clone()
+            .or_else(|| transcript_of(env, inp, parent, agent_id.as_deref()))
     } else {
         None
     };
@@ -336,12 +360,12 @@ pub fn run(env: &Env, inp: &Input, s: &Settings) -> Output {
         delivered: false,
         actions,
         writes,
+        fallback: false,
     };
-    // Kimi Code: текст до модели — только с запросом человека (отложенный вывод родителя)
-    let defer = env.agent == Agent::Kimi;
-    if push_done(env, parent, done.clone(), defer) && defer {
-        super::deferred::push(env, Some(parent), &Output::context(&inp.event, &done.lines));
-    }
+    // строки выдаёт `post-tool` родителя, у Kimi Code — `prompt` (текст хука Kimi доходит до
+    // модели только с запросом человека; к нему `SubagentStop`, который Kimi не ждёт, давно
+    // закончен — запись запасного пути уже заменена этой)
+    push_done(env, parent, done, false);
     Output::Empty
 }
 
@@ -539,14 +563,21 @@ fn with_done<T>(env: &Env, parent: &str, wait: Duration, f: impl FnOnce(&mut Vec
     out
 }
 
-/// Итог в очередь `subdone-<родитель>` (`delivered` — уже выдан, у Kimi Code — отложенным
-/// выводом). `false` — запись с этим ключом уже есть (повтор: `SubagentStop` после запасного
-/// пути или дважды).
+/// Итог в очередь `subdone-<родитель>` (`delivered` — уже выдан). Запись с этим ключом уже есть
+/// — `false` (повтор `SubagentStop`; запасной путь после `SubagentStop`), кроме записи запасного
+/// пути под итогом `SubagentStop`: тот её заменяет (полнее — журнал субагента и ссылка `s:`;
+/// у Kimi Code `SubagentStop` и `post-tool` родителя идут одновременно, и запасной путь обычно
+/// успевает первым) с её отметкой выдачи.
 pub fn push_done(env: &Env, parent: &str, mut d: Done, delivered: bool) -> bool {
     d.delivered = delivered;
     with_done(env, parent, DONE_LOCK_WAIT * 2, |q| {
-        if q.iter().any(|x| x.key == d.key) {
-            return false;
+        if let Some(old) = q.iter_mut().find(|x| x.key == d.key) {
+            if !old.fallback || d.fallback {
+                return false;
+            }
+            d.delivered = old.delivered;
+            *old = d;
+            return true;
         }
         q.push(d);
         let extra = q.len().saturating_sub(DONE_MAX);
@@ -562,7 +593,7 @@ pub fn is_handoff_tool(name: &str) -> bool {
 }
 
 /// Ответ инструмента: `tool_response` (Claude Code, Codex) или `tool_output` (Kimi Code); строка
-/// с JSON — разбирается.
+/// с JSON — разбирается, строка с заголовком (Kimi Code 2.8) — [`headed_text`].
 fn response(inp: &Input) -> Option<Value> {
     let r = inp
         .v
@@ -572,9 +603,34 @@ fn response(inp: &Input) -> Option<Value> {
         Value::String(s) => serde_json::from_str::<Value>(s)
             .ok()
             .filter(Value::is_object)
+            .or_else(|| headed_text(s))
             .unwrap_or_else(|| r.clone()),
         v => v.clone(),
     })
+}
+
+/// Ответ `Agent` Kimi Code 2.8 строкой: заголовок `ключ: значение` до пустой строки
+/// (`agent_id`, `actual_subagent_type`, `status`, `stop_reason`), затем `[summary]` с итогом и
+/// подсказка продолжения `resume_hint: …`. Объект — поля заголовка и `content` (итог без
+/// подсказки); заголовка с `agent_id` нет — `None`.
+fn headed_text(s: &str) -> Option<Value> {
+    let s = s.replace("\r\n", "\n");
+    let (head, rest) = s.split_once("\n\n")?;
+    let mut m = serde_json::Map::new();
+    for l in head.lines() {
+        let (k, v) = l.split_once(':')?;
+        let k = k.trim();
+        if k.is_empty() || !k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return None;
+        }
+        m.insert(k.to_string(), Value::String(v.trim().to_string()));
+    }
+    m.get("agent_id")?;
+    let body = rest.trim_start();
+    let body = body.strip_prefix("[summary]").unwrap_or(body);
+    let body = body.rfind("\n\nresume_hint:").map_or(body, |i| &body[..i]);
+    m.insert("content".into(), Value::String(body.trim().to_string()));
+    Some(Value::Object(m))
 }
 
 /// Число из ответа по первому из ключей.
@@ -595,8 +651,9 @@ fn string(v: &Value, keys: &[&str]) -> Option<String> {
 
 /// Строки итогов субагентов для `post-tool` родителя (вход без `agent_id`, режим успеха; см.
 /// модуль): невыданные записи `subdone-*` — сначала субагент этого инструмента делегирования; нет
-/// записи у завершённого делегирования — [`fallback`]. Ключ `subagent_handoff` выключен, нет
-/// сессии — `None` без чтения файлов (кроме одного `stat`).
+/// записи у завершённого делегирования — [`fallback`]. У агента с отложенным выводом (Kimi Code)
+/// строки выдаёт `prompt` ([`take_lines`]), здесь — только запасной путь. Ключ
+/// `subagent_handoff` выключен, нет сессии — `None` без чтения файлов (кроме одного `stat`).
 pub fn deliver(env: &Env, inp: &Input, s: &Settings, tool: &str) -> Option<String> {
     let parent = inp.session_id.as_deref()?;
     if inp.v.get("agent_id").is_some() || !s.flag_on(Flag::SubagentHandoff) {
@@ -607,6 +664,7 @@ pub fn deliver(env: &Env, inp: &Input, s: &Settings, tool: &str) -> Option<Strin
     if !handoff && !has_queue {
         return None;
     }
+    let defer = env.agent.defers(Kind::PostTool);
     let resp = if handoff { response(inp) } else { None };
     let want = resp
         .as_ref()
@@ -620,10 +678,13 @@ pub fn deliver(env: &Env, inp: &Input, s: &Settings, tool: &str) -> Option<Strin
                 .and_then(|w| q.iter().position(|d| d.agent_id.as_deref() == Some(w)));
             if let Some(i) = mine {
                 found = true;
-                if !q[i].delivered {
+                if !q[i].delivered && !defer {
                     q[i].delivered = true;
-                    out.push(q[i].lines.clone());
+                    out.extend(Some(q[i].lines.clone()).filter(|l| !l.is_empty()));
                 }
+            }
+            if defer {
+                return out;
             }
             for d in q.iter_mut().filter(|d| !d.delivered) {
                 if out.len() >= DELIVER_MAX {
@@ -631,7 +692,9 @@ pub fn deliver(env: &Env, inp: &Input, s: &Settings, tool: &str) -> Option<Strin
                 }
                 d.delivered = true;
                 found |= handoff && want.is_none();
-                out.push(d.lines.clone());
+                if !d.lines.is_empty() {
+                    out.push(d.lines.clone());
+                }
             }
             out
         })
@@ -648,10 +711,13 @@ pub fn deliver(env: &Env, inp: &Input, s: &Settings, tool: &str) -> Option<Strin
     fallback(env, inp, s, parent, resp.as_ref()?, want)
 }
 
-/// Запасной путь (M8.8 §2.2): итог из ответа инструмента делегирования `r` — снимок сессии
-/// субагента в очередь (без отправки), запись `subdone-*` выданной и строки без ссылки `s:`.
-/// Фоновый запуск (`run_in_background`) или ответ не завершённого субагента (`status` не
-/// `completed`) — `None`.
+/// Запасной путь (M8.8 §2.2): итог из ответа инструмента делегирования `r` — запись `subdone-*`
+/// с признаком `fallback` (сначала она: ключ уже занят итогом `SubagentStop` — ни записи, ни
+/// снимка), снимок сессии субагента в очередь без отправки (если снимка `SubagentStop` нет ни в
+/// очереди, ни отправленного — полный снимок не заменяется частичным), строки без ссылки `s:`
+/// (у Kimi Code — `None`: строки выдаёт `prompt`, к нему итог `SubagentStop` эту запись уже
+/// заменит). Фоновый запуск (`run_in_background`) или ответ не завершённого субагента (`status`
+/// не `completed`) — `None`.
 fn fallback(
     env: &Env,
     inp: &Input,
@@ -734,28 +800,65 @@ fn fallback(
         "agent": env.agent.name(),
         "solution": env.solution.as_ref().map(|x| x.id.clone()),
     });
-    snapshot_queue::queue_subagent(env, s, &job, &snap, register);
     let lines = handoff_lines(&snap.data, &child, s.subagent_min_actions(), writes, false);
-    let done = Done {
-        key,
-        agent_id,
-        agent_type,
-        child,
-        at: Timestamp::now(),
-        lines: lines.clone(),
-        delivered: true,
-        actions,
-        writes,
-    };
-    if !push_done(env, parent, done, true) {
-        return None;
-    }
     // строка без новых сведений (ни файлов, ни ошибок, ни записей) — тишина: итог агент видит
     let informative = !snap.data.files.is_empty()
         || !snap.data.commands.is_empty()
         || lines.contains('\n')
         || writes > 0;
-    informative.then_some(lines)
+    let defer = env.agent.defers(Kind::PostTool);
+    let done = Done {
+        key,
+        agent_id,
+        agent_type,
+        child: child.clone(),
+        at: Timestamp::now(),
+        lines: if informative {
+            lines.clone()
+        } else {
+            String::new()
+        },
+        delivered: !defer,
+        actions,
+        writes,
+        fallback: true,
+    };
+    if !push_done(env, parent, done, !defer) {
+        return None;
+    }
+    if !snapshot_queue::queued(env, &child) && !snapshot_queue::ended(env, &child) {
+        snapshot_queue::queue_subagent(env, s, &job, &snap, register);
+    }
+    (informative && !defer).then_some(lines)
+}
+
+/// Строки итогов субагентов для `prompt` родителя у агента с отложенным выводом (Kimi Code):
+/// невыданные записи `subdone-*` по порядку в `budget` единиц агента — выданы; пустые (запасной
+/// путь без новых сведений) — выданы без текста; не влезшие ждут следующего запроса. Очереди нет
+/// — пусто без чтения файлов (кроме одного `stat`).
+pub fn take_lines(env: &Env, parent: &str, budget: usize) -> String {
+    if !done_path(env, parent).is_file() {
+        return String::new();
+    }
+    let agent = env.agent;
+    with_done(env, parent, DONE_LOCK_WAIT * 2, |q| {
+        let mut out: Vec<String> = Vec::new();
+        let mut used = 0usize;
+        for d in q.iter_mut().filter(|d| !d.delivered) {
+            if d.lines.trim().is_empty() {
+                d.delivered = true;
+                continue;
+            }
+            let size = super::output::size_in(&d.lines, agent) + usize::from(!out.is_empty());
+            if used + size > budget {
+                break;
+            }
+            used += size;
+            d.delivered = true;
+            out.push(d.lines.clone());
+        }
+        out.join("\n")
+    })
 }
 
 /// Изменённые файлы, неудачные команды и число записей в память по журналу событий сессии
@@ -855,6 +958,23 @@ mod tests {
         let l = handoff_lines(&d, &"x".repeat(100), 20, 0, true);
         assert!(approx_tokens(&l) <= LINE_TOKENS + 40, "{l}");
         assert!(l.contains("не записал находки"), "{l}");
+    }
+
+    /// Ответ `Agent` Kimi Code 2.8 строкой: поля заголовка и итог без `[summary]` и подсказки
+    /// продолжения; без заголовка с `agent_id` — не он.
+    #[test]
+    fn kimi_headed_response() {
+        let s = "agent_id: agent-0\r\nactual_subagent_type: explore\nstatus: completed\n\
+                 stop_reason: completed\n\n[summary]\n```text\nsrc/a.rs:1 — X\n```\n\n\
+                 resume_hint: Continue with Agent(resume=\"agent-0\", prompt=\"...\").";
+        let v = headed_text(s).unwrap();
+        assert_eq!(v["agent_id"], "agent-0");
+        assert_eq!(v["actual_subagent_type"], "explore");
+        assert_eq!(v["status"], "completed");
+        assert_eq!(v["content"], "```text\nsrc/a.rs:1 — X\n```");
+        assert!(headed_text("просто текст\n\nещё").is_none());
+        assert!(headed_text("status: completed\n\nитог").is_none());
+        assert!(headed_text("agent_id: a1").is_none());
     }
 
     #[test]
