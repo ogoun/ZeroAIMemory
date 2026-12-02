@@ -8,9 +8,9 @@
 //! 3. После подтверждения (или `--yes`) сливает хуки в `.claude/settings.json` /
 //!    `.codex/hooks.json` (наши заменяются, чужие остаются) и сервер в `.mcp.json`
 //!    (`--no-hooks`, `--no-mcp` — пропуск). Состав событий задаёт сервер (с блока v3, M4.5 §11:
-//!    `PostToolUse` успеха и `SubagentStart`); прежние обработчики `zam hook` заменяются. Сроки
-//!    наших хуков — не ниже таблицы клиента `zam_core::agent_hooks` и прежнего срока того же хука
-//!    в файле (пол M8.7, [`merge::floor_timeouts`], [`kimi::floor_timeouts`]): старый сервер не
+//!    `PostToolUse` успеха и `SubagentStart`; M8.8 — `SubagentStop`); прежние обработчики `zam
+//!    hook` заменяются. Сроки наших хуков — не ниже таблицы клиента `zam_core::agent_hooks` и
+//!    прежнего срока того же хука в файле (пол M8.7, [`merge::floor_timeouts`], [`kimi::floor_timeouts`]): старый сервер не
 //!    пишет агенту сроки, которых не дождутся хуки нового клиента.
 //! 4. Пишет `.zeroaimemory/.gitignore` (`cache/`, `logs/`).
 //!

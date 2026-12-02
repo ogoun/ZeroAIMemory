@@ -33,12 +33,19 @@
 //!   `cache/hooks.json`): тип выключен, если выключен в клиенте или на сервере. С M4.5 (§9.6)
 //!   ключей девять ([`Flag`]): к типам команд добавлены `subagent_start`, `file_context`
 //!   (знание о файле), `session_journal` (журнал сессии [`journal`]) и `recovery`; с M5.6 —
-//!   десятый `code_map` (автосинхронизация карты кода, [`crate::cmd::code::auto`]); нет ключа
-//!   — `true` (старый `hooks.json` и старый сервер новое не выключают).
+//!   десятый `code_map` (автосинхронизация карты кода, [`crate::cmd::code::auto`]), с M8.8 —
+//!   `subagent_handoff` (итог субагента родителю); нет ключа — `true` (старый `hooks.json` и
+//!   старый сервер новое не выключают).
 //! - **`post-tool`** — два режима: ошибка (как M4: `/recall(post_tool)`, бюджет 2000 мс) и
 //!   успех (M4.5: журнал, знание о файле, очередь изменённых — без сети, 50 мс).
 //! - **`subagent-start`** (M4.5 §9.4, событие `SubagentStart` Claude и Codex, 3000 мс) —
 //!   сессия субагента и пакет под задачу ([`subagent_start`]).
+//! - **`subagent-stop`** (M8.8, событие `SubagentStop` Claude, Codex и Kimi, 3000 мс) — итог
+//!   субагента: снимок его сессии `<родитель>:<agent_id>` из журнала субагента, строки итога
+//!   родителю (`post-tool` инструмента делегирования, у Kimi — со следующим запросом), у Claude —
+//!   один возврат к записи находок ([`subagent_stop`]). События хуков с `agent_id` (хуки
+//!   инструментов внутри субагента Claude) пишутся в журнал сессии субагента
+//!   ([`journal_session`]).
 //! - **Контрольная группа A/B** (M6 §12, `hooks.holdout`): у сессии с маркером
 //!   `cache/holdout-<сессия>` ([`cache::mark_holdout`]; ставят `session-start` и ответы сервера с
 //!   `holdout: true`) вывод любого хука — пустой, включая локальный (знание о файле, триггеры,
@@ -90,6 +97,8 @@ pub mod snapshot_queue;
 // суточный счётчик сетевых вызовов хуков и срывов по сроку (M8.7 §2.6)
 pub mod stat;
 pub mod subagent_start;
+// итог субагента родителю: `subagent-stop`, очередь `subdone-*`, строки итога (M8.8)
+pub mod subagent_stop;
 // задачи сессии из `GET /sessions/{id}` и их кэш `sessinfo-*` (M8.7 §4)
 pub mod tasks;
 
@@ -179,6 +188,8 @@ pub enum Kind {
     PostTool,
     Checkpoint,
     SubagentStart,
+    /// Итог субагента (M8.8, [`subagent_stop`]): снимок дочерней сессии и строки родителю.
+    SubagentStop,
     /// Доставка с опозданием (M8.7 §2.4, [`late`]): служебная команда — отсоединённый процесс,
     /// который запускает сам хук; агент её не вызывает.
     Late,
@@ -193,6 +204,7 @@ impl Kind {
             Kind::PostTool => "post-tool",
             Kind::Checkpoint => "checkpoint",
             Kind::SubagentStart => "subagent-start",
+            Kind::SubagentStop => "subagent-stop",
             Kind::Late => "late",
         }
     }
@@ -206,7 +218,7 @@ impl Kind {
     /// |---|---|
     /// | `session-start`: `startup`, `clear` (и прочие) | 3000 |
     /// | `session-start`: `compact`, `resume` | 8000 |
-    /// | `subagent-start` | 3000 |
+    /// | `subagent-start`, `subagent-stop` (M8.8) | 3000 |
     /// | `prompt` (без препроцессинга) | 2000 |
     /// | `post-tool`, ошибка | 2000 |
     /// | `checkpoint`: `Stop`, `PostCompact`, `SessionEnd` | 2000 |
@@ -219,7 +231,7 @@ impl Kind {
                 Some("compact" | "resume") => 8000,
                 _ => 3000,
             },
-            Kind::SubagentStart => 3000,
+            Kind::SubagentStart | Kind::SubagentStop => 3000,
             Kind::Prompt | Kind::PostTool => 2000,
             Kind::Checkpoint => match case {
                 Some("PreCompact") => 3000,
@@ -260,6 +272,7 @@ impl Kind {
                 matches!(event, "Stop" | "PreCompact" | "PostCompact" | "SessionEnd")
             }
             Kind::SubagentStart => event == "SubagentStart",
+            Kind::SubagentStop => event == "SubagentStop",
             Kind::Late => event == late::EVENT,
         }
     }
@@ -275,6 +288,7 @@ impl Kind {
             Kind::PostTool => Flag::PostTool,
             Kind::Checkpoint => Flag::Checkpoint,
             Kind::SubagentStart => Flag::SubagentStart,
+            Kind::SubagentStop => Flag::SubagentHandoff,
         }
     }
 }
@@ -297,6 +311,9 @@ pub enum Flag {
     /// Карта кода (M5.6 §10): строка дайджеста, раздел `### Код` пакета под задачу и
     /// автосинхронизация из `session-start`/`checkpoint`.
     CodeMap,
+    /// Итог субагента родителю (M8.8): хук `subagent-stop`, строки итога у `post-tool` родителя
+    /// и запасной путь после инструмента делегирования.
+    SubagentHandoff,
 }
 
 /// Включённость типов подсказок (R5): именованные ключи, нет ключа — `None` (включён).
@@ -323,6 +340,8 @@ pub struct HookFlags {
     pub recovery: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code_map: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_handoff: Option<bool>,
 }
 
 impl HookFlags {
@@ -338,6 +357,7 @@ impl HookFlags {
             Flag::SessionJournal => self.session_journal,
             Flag::Recovery => self.recovery,
             Flag::CodeMap => self.code_map,
+            Flag::SubagentHandoff => self.subagent_handoff,
         }
     }
 
@@ -354,6 +374,7 @@ impl HookFlags {
             session_journal: self.session_journal.or(base.session_journal),
             recovery: self.recovery.or(base.recovery),
             code_map: self.code_map.or(base.code_map),
+            subagent_handoff: self.subagent_handoff.or(base.subagent_handoff),
         }
     }
 }
@@ -393,6 +414,11 @@ pub struct ClientKeys {
     /// [`checkpoint::REMIND_COOLDOWN_MIN`], 1..=1440).
     #[serde(default)]
     pub remind_cooldown_min: Option<u64>,
+    /// Действий субагента, начиная с которых он без записей в память не отпускается
+    /// (`SubagentStop` Claude Code — `decision: block` один раз) и родитель получает строку «не
+    /// записал находки» (M8.8 §3, §5; [`SUBAGENT_MIN_ACTIONS`], 1..=10000).
+    #[serde(default)]
+    pub subagent_min_actions: Option<u32>,
 }
 
 /// Предел `hooks.holdout`: контрольная группа — не больше половины сессий (M6 §12).
@@ -405,6 +431,9 @@ pub const SNAPSHOT_MS: u64 = 25;
 pub const SNAPSHOT_MS_RANGE: std::ops::RangeInclusive<u64> = 5..=50;
 /// Диапазон `hooks.remind_cooldown_min` (M8.7 §4.2).
 pub const REMIND_COOLDOWN_RANGE: std::ops::RangeInclusive<u64> = 1..=1440;
+/// Умолчание и диапазон `hooks.subagent_min_actions` (M8.8 §3).
+pub const SUBAGENT_MIN_ACTIONS: u32 = 20;
+pub const SUBAGENT_MIN_ACTIONS_RANGE: std::ops::RangeInclusive<u32> = 1..=10_000;
 
 impl ClientKeys {
     fn over(self, base: ClientKeys) -> ClientKeys {
@@ -418,6 +447,7 @@ impl ClientKeys {
             context_hint_every: self.context_hint_every.or(base.context_hint_every),
             late_delivery: self.late_delivery.or(base.late_delivery),
             remind_cooldown_min: self.remind_cooldown_min.or(base.remind_cooldown_min),
+            subagent_min_actions: self.subagent_min_actions.or(base.subagent_min_actions),
         }
     }
 }
@@ -539,6 +569,15 @@ impl Settings {
             .unwrap_or(checkpoint::REMIND_COOLDOWN_MIN)
     }
 
+    /// `hooks.subagent_min_actions` в [`SUBAGENT_MIN_ACTIONS_RANGE`], вне диапазона —
+    /// [`SUBAGENT_MIN_ACTIONS`] (M8.8 §3).
+    pub fn subagent_min_actions(&self) -> u32 {
+        self.keys
+            .subagent_min_actions
+            .filter(|v| SUBAGENT_MIN_ACTIONS_RANGE.contains(v))
+            .unwrap_or(SUBAGENT_MIN_ACTIONS)
+    }
+
     /// Жёсткий срок снимка в хуке — [`Settings::snapshot_ms`]; отладочная сборка или фича
     /// `test-hooks` — `ZAM_TEST_SNAPSHOT_MS` (тесты содержимого под нагрузкой, как
     /// `ZAM_TEST_HOOK_BUDGET_MS`).
@@ -655,6 +694,13 @@ impl Env {
         {
             self.log(&format!(
                 "hooks.snapshot_ms = {v} вне 5..=50: {SNAPSHOT_MS}"
+            ));
+        }
+        if let Some(v) = keys.subagent_min_actions
+            && !SUBAGENT_MIN_ACTIONS_RANGE.contains(&v)
+        {
+            self.log(&format!(
+                "hooks.subagent_min_actions = {v} вне 1..=10000: {SUBAGENT_MIN_ACTIONS}"
             ));
         }
         let (server, preprocess) = cache::read_server_hooks(self).unwrap_or_default();
@@ -854,6 +900,27 @@ pub fn has_memory(cwd: &Path, home: &Path) -> bool {
     marked_root(cwd, home).is_some()
 }
 
+/// Сессия журнала событий и показов хука инструмента (M8.8): вход с `agent_id` — хук внутри
+/// субагента (Claude Code передаёт `agent_id` хукам инструментов субагента) — сессия субагента
+/// `<session_id>:<agent_id>` ([`subagent_start::subagent_session_id`]); иначе — `session_id`.
+/// Маркер правок, очередь изменённых файлов и очередь запусков субагентов остаются у родителя.
+pub fn journal_session(inp: &Input) -> Option<String> {
+    let parent = inp.session_id.as_deref()?;
+    let agent: String = inp
+        .str("agent_id")
+        .unwrap_or_default()
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(128)
+        .collect();
+    Some(if agent.is_empty() {
+        parent.to_string()
+    } else {
+        subagent_start::subagent_session_id(parent, &agent)
+    })
+}
+
 /// Запуск хука: всегда код 0 (fail-open); паника перехватывается и пишется в журнал.
 pub fn run(kind: Kind, agent: Agent, started: Instant) -> u8 {
     // сообщение паники не должно уходить агенту в stderr
@@ -970,6 +1037,7 @@ fn handle(kind: Kind, agent: Agent, started: Instant, raw: &input::Raw) -> (Outp
         Kind::PostTool => post_tool::run(&env, &inp, &settings),
         Kind::Checkpoint => checkpoint::run(&env, &inp, &settings),
         Kind::SubagentStart => subagent_start::run(&env, &inp, &settings),
+        Kind::SubagentStop => subagent_stop::run(&env, &inp, &settings),
         Kind::Late => late::run(&env, &inp),
     };
     // доставка с опозданием (M8.7 §2.4): `pre-tool`, `post-tool` и `Stop` — перед своим текстом
@@ -1332,6 +1400,29 @@ mod tests {
         assert!(has_memory(&sub, &home));
     }
 
+    /// M8.8: хук внутри субагента (`agent_id` во входе) пишет журнал и показы в сессию
+    /// субагента; без `agent_id` (или пустой) — в свою; без `session_id` — `None`.
+    #[test]
+    fn journal_session_by_agent_id() {
+        let parse = |extra: &str| {
+            let s = format!(r#"{{"hook_event_name":"PostToolUse"{extra}}}"#);
+            Input::parse(&input::from_bytes(s.into_bytes())).unwrap()
+        };
+        assert_eq!(
+            journal_session(&parse(r#","session_id":"p1","agent_id":"a7""#)).as_deref(),
+            Some("p1:a7")
+        );
+        assert_eq!(
+            journal_session(&parse(r#","session_id":"p1","agent_id":"  ""#)).as_deref(),
+            Some("p1")
+        );
+        assert_eq!(
+            journal_session(&parse(r#","session_id":"p1""#)).as_deref(),
+            Some("p1")
+        );
+        assert_eq!(journal_session(&parse(r#","agent_id":"a7""#)), None);
+    }
+
     #[test]
     fn events_per_command() {
         assert!(Kind::PostTool.accepts("PostToolUseFailure"));
@@ -1344,6 +1435,9 @@ mod tests {
         assert!(!Kind::Checkpoint.accepts("SubagentStop"));
         assert!(Kind::SubagentStart.accepts("SubagentStart"));
         assert!(!Kind::SubagentStart.accepts("SubagentStop"));
+        // итог субагента (M8.8)
+        assert!(Kind::SubagentStop.accepts("SubagentStop"));
+        assert!(!Kind::SubagentStop.accepts("Stop"));
         // служебная команда доставки с опозданием (M8.7 §2.4) — только своё событие
         assert!(Kind::Late.accepts(late::EVENT));
         assert!(!Kind::Late.accepts("SessionStart"));
@@ -1360,6 +1454,7 @@ mod tests {
         assert_eq!(s.budget_ms(Some("resume")), 8000);
         assert_eq!(s.budget_ms(None), 3000);
         assert_eq!(Kind::SubagentStart.budget_ms(None), 3000);
+        assert_eq!(Kind::SubagentStop.budget_ms(None), 3000);
         assert_eq!(Kind::Prompt.budget_ms(None), 2000);
         assert_eq!(Kind::PostTool.budget_ms(None), 2000);
         for e in ["Stop", "PostCompact", "SessionEnd"] {

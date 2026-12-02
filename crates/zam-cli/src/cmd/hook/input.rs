@@ -8,7 +8,9 @@
 //!   `content`, и первое вхождение ключа — настоящее поле **[решение исполнителя]**. С M4.5
 //!   (§9.4) спасаются и `agent_id`, `agent_type` (`SubagentStart`), `tool_input.subagent_type`
 //!   и `tool_input.prompt` (`PreToolUse` инструмента `Agent`/`Task`); `prompt`, оборванный
-//!   обрезкой, берётся началом — до [`PROMPT_SALVAGE_CHARS`] символов.
+//!   обрезкой, берётся началом — до [`PROMPT_SALVAGE_CHARS`] символов. M8.8 (`SubagentStop`):
+//!   `agent_transcript_path` и начало `last_assistant_message` (так же, до
+//!   [`PROMPT_SALVAGE_CHARS`] символов).
 //! - Пустой ввод, не-JSON, не объект — `None` (тишина).
 use std::io::Read;
 use std::path::PathBuf;
@@ -162,10 +164,19 @@ fn salvage(text: &str) -> Value {
         "tool_name",
         "agent_id",
         "agent_type",
+        // `SubagentStop` (M8.8): журнал субагента
+        "agent_transcript_path",
     ] {
         if let Some(s) = first_string(text, k) {
             top.insert(k.into(), Value::String(s));
         }
+    }
+    // итог субагента (`SubagentStop`, M8.8): целиком или начало оборванного
+    if let Some(s) = first_string(text, "last_assistant_message")
+        .or_else(|| first_string_head(text, "last_assistant_message"))
+    {
+        let head: String = s.chars().take(PROMPT_SALVAGE_CHARS).collect();
+        top.insert("last_assistant_message".into(), Value::String(head));
     }
     let mut ti = serde_json::Map::new();
     // `path` — путь файла инструментов Kimi Code (M8): у него `path` идёт раньше `content`
@@ -306,6 +317,28 @@ mod tests {
         assert_eq!(head(r#"{"prompt": "abд"#).as_deref(), Some("abд"));
         assert_eq!(head(r#"{"prompt": "ab\"#).as_deref(), Some("ab"));
         assert_eq!(head(r#"{"prompt": 1"#), None);
+    }
+
+    /// M8.8: оборванный вход `SubagentStop` — `agent_transcript_path` и начало
+    /// `last_assistant_message`.
+    #[test]
+    fn salvages_subagent_stop_fields() {
+        let mut s = String::from(
+            r#"{"session_id":"s1","hook_event_name":"SubagentStop","agent_id":"a7","agent_type":"Explore","agent_transcript_path":"C:\\h\\agent-a7.jsonl","last_assistant_message":"Итог: \"src/a.rs\" "#,
+        );
+        s.push_str(&"я".repeat(STDIN_MAX));
+        let r = from_bytes(s.into_bytes());
+        assert!(r.truncated);
+        let i = Input::parse(&r).unwrap();
+        assert_eq!(i.event, "SubagentStop");
+        assert_eq!(i.str("agent_id"), Some("a7"));
+        assert_eq!(
+            i.str("agent_transcript_path"),
+            Some("C:\\h\\agent-a7.jsonl")
+        );
+        let m = i.str("last_assistant_message").unwrap();
+        assert!(m.starts_with("Итог: \"src/a.rs\" я"), "{m}");
+        assert_eq!(m.chars().count(), PROMPT_SALVAGE_CHARS);
     }
 
     fn kimi(s: &str) -> Input {

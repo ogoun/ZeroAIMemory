@@ -27,6 +27,12 @@
 //! (`L2` — тело), с `--json` — элемент ответа сервера **[решение исполнителя]**. `--rev` к записи
 //! неприменим.
 //!
+//! **Снимок сессии** (M8.8): `s:<сессия>` (в том числе сессии субагента `<сессия>:<agent_id>`, на
+//! неё ссылаются строки итога субагента) — без пачки `GET /sessions/{id}/snapshot` и текст, как у
+//! `zam sessions show` ([`super::session_snapshot::show_text`]), с `--json` — ответ сервера; в
+//! пачке — элемент `/read` как есть (сервер 0.0.29+). `--rev`, `--tier`, `--section` к снимку
+//! неприменимы.
+//!
 //! Нет секции `--section` — код 5 с подсказкой: путь секции — заголовки от верхнего или
 //! однозначный хвост пути.
 //!
@@ -51,7 +57,7 @@ use crate::client::{
     CliError, EXIT_INPUT, EXIT_NOT_FOUND, EXIT_TOKEN, EXIT_UNREACHABLE, into_reader, read_json,
     read_text,
 };
-use crate::target::{Loc, doc_ref, entry_ref};
+use crate::target::{Loc, doc_ref, entry_ref, session_ref};
 
 /// Параметры чтения.
 pub struct Opts<'a> {
@@ -140,6 +146,9 @@ fn one(ctx: &Ctx, raw: &str, o: &Opts) -> Result<Out, CliError> {
     if entry_ref(raw).is_some() {
         return one_entry(ctx, raw, o);
     }
+    if let Some(id) = session_ref(raw) {
+        return one_session(ctx, id, o);
+    }
     one_node(ctx, raw, o).map_err(|e| match o.section {
         Some(s) if e.code == EXIT_NOT_FOUND => e.context(format!(
             "нет заметки или секции «{s}» (секция — путь заголовков от верхнего «A > B» или его однозначный хвост)"
@@ -179,6 +188,37 @@ fn one_entry(ctx: &Ctx, raw: &str, o: &Opts) -> Result<Out, CliError> {
     if matches!(tier.as_deref(), Some("L0" | "L1")) && !text.ends_with('\n') {
         text.push('\n');
     }
+    emit(text.as_bytes())?;
+    Ok(Out::Printed {
+        ends_with_newline: text.is_empty() || text.ends_with('\n'),
+    })
+}
+
+/// Снимок сессии `s:<сессия>` (M8.8): `GET /sessions/{id}/snapshot`.
+fn one_session(ctx: &Ctx, id: &str, o: &Opts) -> Result<Out, CliError> {
+    if o.rev.is_some() || o.tier.is_some() || o.section.is_some() {
+        return Err(CliError::input(
+            "--rev, --tier и --section неприменимы к снимку сессии s:<сессия>",
+        ));
+    }
+    let v = ctx
+        .client
+        .get(
+            &format!("/sessions/{}/snapshot", super::hook::encode_segment(id)),
+            &[],
+        )
+        .and_then(read_json)
+        .map_err(|e| {
+            if e.code == EXIT_NOT_FOUND {
+                CliError::new(EXIT_NOT_FOUND, format!("снимка сессии {id} нет на сервере"))
+            } else {
+                e.context("снимок сессии")
+            }
+        })?;
+    if ctx.json {
+        return Ok(Out::Json(v));
+    }
+    let text = super::session_snapshot::show_text(id, &v);
     emit(text.as_bytes())?;
     Ok(Out::Printed {
         ends_with_newline: text.is_empty() || text.ends_with('\n'),
@@ -266,7 +306,7 @@ fn error_exit(code: &str) -> u8 {
 /// `a:|b:|d:` как есть, id
 /// узла — голый (сервер ищет узел, затем запись), путь — `<пространство>:/<путь>`.
 fn item_id(ctx: &Ctx, raw: &str) -> Result<String, CliError> {
-    if entry_ref(raw).is_some() || doc_ref(raw) {
+    if entry_ref(raw).is_some() || doc_ref(raw) || session_ref(raw).is_some() {
         return Ok(raw.to_string());
     }
     Ok(match ctx.locate(raw)? {

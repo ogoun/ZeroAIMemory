@@ -117,7 +117,8 @@ enum Cmd {
         #[command(flatten)]
         common: Common,
     },
-    /// Прочитать заметки: [space:]path или id; Markdown в stdout как сохранён; вложения — a:|b:|d:
+    /// Прочитать заметки: [space:]path или id; Markdown в stdout как сохранён; вложения — a:|b:|d:;
+    /// снимок сессии (в том числе субагента) — s:<сессия>
     #[command(alias = "memory_read")]
     Read {
         #[arg(required = true)]
@@ -458,8 +459,8 @@ enum Cmd {
     },
     /// Хук агента (§10.3): JSON события на stdin, подсказки — JSON в stdout; всегда код 0
     Hook {
-        /// session-start, subagent-start, prompt, pre-tool, post-tool, checkpoint; late —
-        /// служебная: доставка дайджеста с опозданием (запускает сам хук)
+        /// session-start, subagent-start, subagent-stop, prompt, pre-tool, post-tool,
+        /// checkpoint; late — служебная: доставка дайджеста с опозданием (запускает сам хук)
         #[arg(value_enum)]
         kind: cmd::hook::Kind,
         /// Формат вывода и предел текста
@@ -1714,10 +1715,10 @@ enum SessionsCmd {
         #[command(flatten)]
         common: Common,
     },
-    /// Снимок сессии с сервера: время, повод, конспект, запросы, файлы и команды (после
-    /// маскировки секретов); --json — ответ как есть
+    /// Снимок сессии с сервера: время, повод, итог субагента (у его сессии), конспект, запросы,
+    /// файлы и команды (после маскировки секретов); --json — ответ как есть
     Show {
-        /// Id сессии
+        /// Id сессии (сессия субагента — <сессия>:<agent_id>)
         id: String,
         #[command(flatten)]
         common: Common,

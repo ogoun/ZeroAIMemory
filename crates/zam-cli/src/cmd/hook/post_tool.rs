@@ -45,6 +45,16 @@
 //!
 //! Путь — относительно корня проекта по правилам ссылок ([`crate::cmd::refs::ref_path`]);
 //! файл вне корня в журнал и очередь не попадает.
+//!
+//! M8.8:
+//! - **Хук внутри субагента** (во входе `agent_id`, Claude Code): события журнала, строка петли и
+//!   показы (`shown-*`, учёт вывода) — в сессии субагента ([`super::journal_session`]); маркер
+//!   правок и очередь изменённых файлов — у родителя (`session_id`).
+//! - **Тривиальная ошибка** ([`trivial_error`]: чтение несуществующего файла, поиск без
+//!   совпадений) — `Ev::Cmd {ok: false, trivial: true}` без `Ev::Error`: ни строки петли, ни пары
+//!   «ошибка → исправление» с советом записать ловушку; подсказки памяти — как у любой ошибки.
+//! - **Итог субагента родителю** — в режиме успеха строки невыданных итогов `subdone-*` и
+//!   запасной путь после инструмента делегирования ([`super::subagent_stop::deliver`]).
 use std::time::{Duration, Instant};
 
 use regex::RegexBuilder;
@@ -158,6 +168,79 @@ pub fn expected_exit(cmd: &str, error: &str) -> bool {
         p => EXIT_1_PROGRAMS.contains(&p),
     };
     listed && !has_diagnostics(body, &prog)
+}
+
+/// Программы, которые только читают или проверяют файл (M8.8, [`trivial_error`]); `cd`, `echo`,
+/// `pwd` — связки вокруг них.
+const READ_ONLY_PROGRAMS: [&str; 22] = [
+    "ls",
+    "dir",
+    "cat",
+    "type",
+    "stat",
+    "test",
+    "[",
+    "head",
+    "tail",
+    "wc",
+    "file",
+    "less",
+    "more",
+    "get-item",
+    "get-childitem",
+    "get-content",
+    "gc",
+    "gci",
+    "test-path",
+    "cd",
+    "echo",
+    "pwd",
+];
+/// Признаки «файла нет» в тексте ошибки (POSIX, PowerShell, cmd; русская локаль Windows).
+const MISSING_FILE_MARKS: [&str; 8] = [
+    "no such file or directory",
+    "cannot access",
+    "cannot find path",
+    "cannot find the path",
+    "the system cannot find the file",
+    "не удается найти",
+    "не удаётся найти",
+    "does not exist",
+];
+/// Программы поиска, у которых код 1 без вывода — «совпадений нет».
+const SEARCH_PROGRAMS: [&str; 5] = ["grep", "rg", "findstr", "select-string", "sls"];
+
+/// Тривиальная ошибка (M8.8): не повод записывать ловушку —
+/// 1. все простые команды строки — чтение или проверка файла ([`READ_ONLY_PROGRAMS`]: `ls`,
+///    `cat`, `stat`, `test`, `[ -f`, `head`, `Get-Content`, `Test-Path`…), а в ошибке —
+///    признак «файла нет» ([`MISSING_FILE_MARKS`]);
+/// 2. последняя простая команда — поиск ([`SEARCH_PROGRAMS`]: `grep`, `rg`, `findstr`,
+///    `Select-String`), первая строка ошибки — `Exit code 1`, дальше пусто (совпадений нет; у
+///    конвейера код — последней команды).
+pub fn trivial_error(cmd: &str, error: &str) -> bool {
+    let segs = zam_core::shell::segments(cmd);
+    let progs: Vec<String> = segs.iter().filter_map(|c| program_name(c)).collect();
+    if progs.is_empty() || progs.len() != segs.len() {
+        return false;
+    }
+    let low = error.to_lowercase();
+    if progs
+        .iter()
+        .all(|p| READ_ONLY_PROGRAMS.contains(&p.as_str()))
+        && MISSING_FILE_MARKS.iter().any(|m| low.contains(m))
+    {
+        return true;
+    }
+    let (head, body) = error.split_once('\n').unwrap_or((error, ""));
+    // служебная строка Claude Code о сброшенном каталоге — не вывод команды
+    let output = body
+        .lines()
+        .any(|l| !l.trim().is_empty() && !l.starts_with("Shell cwd was reset"));
+    progs
+        .last()
+        .is_some_and(|p| SEARCH_PROGRAMS.contains(&p.as_str()))
+        && head.trim().eq_ignore_ascii_case("exit code 1")
+        && !output
 }
 
 /// Программа команды или слова: [`journal::exe_of`] (первое слово без присваиваний и пути) без
@@ -445,27 +528,33 @@ fn command_of(inp: &Input) -> Option<String> {
 fn failure(env: &Env, inp: &Input, s: &Settings, error: &str) -> Output {
     let error = head_bytes(error, ERROR_SCAN_MAX);
     let tool = inp.str("tool_name").filter(|t| !t.is_empty());
+    let jsession = super::journal_session(inp);
     if let (Some(t), Some(id)) = (tool, inp.session_id.as_deref())
         && is_edit_tool(t)
     {
-        record_edits(env, s, inp, t, id, false);
+        record_edits(env, s, inp, t, id, jsession.as_deref(), false);
     }
     let norm = journal::mask_secrets(&journal::normalize_error(error));
     let fp = journal::err_fingerprint(&norm);
+    // тривиальная ошибка (M8.8): не повод для ловушки — без `Ev::Error` и строки петли
+    let trivial =
+        tool != Some("apply_patch") && command_of(inp).is_some_and(|c| trivial_error(&c, error));
     let mut loop_line = None;
-    if let Some(session) = inp.session_id.as_deref()
+    if let Some(session) = jsession.as_deref()
         && s.flag_on(Flag::SessionJournal)
     {
-        journal::note(
-            env,
-            session,
-            &Ev::Error {
-                tool: tool.unwrap_or("").to_string(),
-                err_fp: fp.clone(),
-                text: journal::error_text(&norm),
-            },
-        );
-        loop_line = repeat_hint(env, session, &fp);
+        if !trivial {
+            journal::note(
+                env,
+                session,
+                &Ev::Error {
+                    tool: tool.unwrap_or("").to_string(),
+                    err_fp: fp.clone(),
+                    text: journal::error_text(&norm),
+                },
+            );
+            loop_line = repeat_hint(env, session, &fp);
+        }
         if tool != Some("apply_patch")
             && let Some(exe) = command_of(inp).as_deref().and_then(journal::exe_of)
         {
@@ -476,6 +565,7 @@ fn failure(env: &Env, inp: &Input, s: &Settings, error: &str) -> Output {
                     exe,
                     ok: false,
                     err_fp: Some(fp.clone()),
+                    trivial,
                 },
             );
         }
@@ -571,9 +661,9 @@ fn failure(env: &Env, inp: &Input, s: &Settings, error: &str) -> Output {
     let runner = command_of(inp).is_some_and(|c| is_test_runner(&c));
     if !runner
         && let Some(class) = dont_repeat_class(error)
-        && let Some(line) = dont_repeat_line(env, inp.session_id.as_deref(), class, &fp, error)
+        && let Some(line) = dont_repeat_line(env, jsession.as_deref(), class, &fp, error)
     {
-        if let Some(id) = inp.session_id.as_deref() {
+        if let Some(id) = jsession.as_deref() {
             cache::note_tokens(env, id, cache::TOKENS_POST_TOOL_LOCAL, &line);
         }
         lines.push(line);
@@ -671,7 +761,27 @@ pub fn tool_files(inp: &Input, tool: &str) -> Vec<String> {
 /// Режим успеха: журнал, знание о файле, очередь изменённых (без сети).
 fn success(env: &Env, inp: &Input, s: &Settings) -> Output {
     let tool = inp.str("tool_name").unwrap_or_default();
-    let session = inp.session_id.as_deref();
+    // итог субагента родителю (M8.8) — к выводу любого режима успеха
+    let handoff = super::subagent_stop::deliver(env, inp, s, tool);
+    let out = success_own(env, inp, s, tool);
+    let Some(h) = handoff else {
+        return out;
+    };
+    if let Some(id) = inp.session_id.as_deref() {
+        cache::note_tokens(env, id, cache::TOKENS_POST_TOOL_LOCAL, &h);
+    }
+    match out {
+        Output::Context { event, text } => Output::context(&event, &format!("{text}\n{h}")),
+        _ => Output::context(&inp.event, &h),
+    }
+}
+
+/// Режим успеха без итогов субагентов.
+fn success_own(env: &Env, inp: &Input, s: &Settings, tool: &str) -> Output {
+    let parent = inp.session_id.as_deref();
+    // хук внутри субагента (M8.8): журнал и показы — в его сессии
+    let jsession = super::journal_session(inp);
+    let session = jsession.as_deref();
     let journal_on = s.flag_on(Flag::SessionJournal);
     let rels = || -> Vec<String> {
         tool_files(inp, tool)
@@ -703,8 +813,8 @@ fn success(env: &Env, inp: &Input, s: &Settings) -> Output {
             Output::context(&inp.event, &text)
         }
         t if is_edit_tool(t) => {
-            if let Some(id) = session {
-                record_edits(env, s, inp, tool, id, journal_on);
+            if let Some(id) = parent {
+                record_edits(env, s, inp, tool, id, session, journal_on);
             }
             Output::Empty
         }
@@ -719,6 +829,7 @@ fn success(env: &Env, inp: &Input, s: &Settings) -> Output {
                         exe,
                         ok: true,
                         err_fp: None,
+                        trivial: false,
                     },
                 );
             }
@@ -726,6 +837,12 @@ fn success(env: &Env, inp: &Input, s: &Settings) -> Output {
         }
         t => {
             if let (Some(id), true, Some(kind)) = (session, journal_on, mcp_write_kind(t, inp)) {
+                // правка задачи субагентом — и в журнал родителя: задача у них общая, иначе
+                // напоминание «задача устарела» у родителя её не увидит **[решение координатора
+                // M8.8]**
+                if let Some(p) = parent.filter(|p| kind == "task" && *p != id) {
+                    mcp_memory_write(env, inp, p, kind.clone());
+                }
                 mcp_memory_write(env, inp, id, kind);
             }
             Output::Empty
@@ -733,10 +850,19 @@ fn success(env: &Env, inp: &Input, s: &Settings) -> Output {
     }
 }
 
-/// Правка файлов инструментом `tool`: маркер правок, `Ev::Edit` по каждому пути (`journal_on`)
-/// и очередь `{path, hash, symbols?}` (при решении). Вызывается и на отказ правки (fix round 1,
-/// M-8): патч мог примениться частично.
-fn record_edits(env: &Env, s: &Settings, inp: &Input, tool: &str, id: &str, journal_on: bool) {
+/// Правка файлов инструментом `tool`: маркер правок и очередь `{path, hash, symbols?}` (при
+/// решении) — сессии `id` (родителя), `Ev::Edit` по каждому пути (`journal_on`) — в журнал
+/// `jsession` (M8.8: у хука внутри субагента — его сессия). Вызывается и на отказ правки (fix
+/// round 1, M-8): патч мог примениться частично.
+fn record_edits(
+    env: &Env,
+    s: &Settings,
+    inp: &Input,
+    tool: &str,
+    id: &str,
+    jsession: Option<&str>,
+    journal_on: bool,
+) {
     if s.on(Kind::Checkpoint) {
         cache::mark_edits(env, id);
     }
@@ -754,7 +880,7 @@ fn record_edits(env: &Env, s: &Settings, inp: &Input, tool: &str, id: &str, jour
     let mut queue = Vec::new();
     for p in &rels {
         if journal_on {
-            journal::note(env, id, &Ev::Edit { path: p.clone() });
+            journal::note(env, jsession.unwrap_or(id), &Ev::Edit { path: p.clone() });
         }
         if env.solution.is_none() {
             continue;
@@ -1267,6 +1393,68 @@ mod tests {
             "echo cargo test",
         ] {
             assert!(!is_test_runner(cmd), "{cmd}");
+        }
+    }
+
+    /// M8.8: тривиальная ошибка — чтение или проверка несуществующего файла, поиск без совпадений
+    /// (код 1 без вывода, и в составной команде); иное — обычная ошибка.
+    #[test]
+    fn trivial_errors() {
+        let missing = "Exit code 2\nls: cannot access 'x.rs': No such file or directory";
+        for (cmd, err) in [
+            ("ls x.rs", missing),
+            (
+                "cat src/x.rs",
+                "Exit code 1\ncat: src/x.rs: No such file or directory",
+            ),
+            ("cd crates && ls -la x", missing),
+            (
+                "stat a.toml",
+                "Exit code 1\nstat: cannot stat 'a.toml': No such file or directory",
+            ),
+            (
+                "head -n 5 a.md; tail a.md",
+                "Exit code 1\nhead: cannot open 'a.md' for reading: No such file or directory",
+            ),
+            (
+                "Get-Content .\\a.txt",
+                "Get-Content : Cannot find path 'C:\\w\\a.txt' because it does not exist.",
+            ),
+            (
+                "Test-Path x; gc x",
+                "Cannot find path 'x' because it does not exist.",
+            ),
+            ("type a.txt", "The system cannot find the file specified."),
+            ("cat a.txt | grep foo", "Exit code 1"),
+            ("cd a && rg foo", "Exit code 1\nShell cwd was reset to /w"),
+            ("findstr /s foo *.rs", "Exit code 1"),
+            (
+                "Get-ChildItem -Recurse | Select-String foo",
+                "Exit code 1\n",
+            ),
+        ] {
+            assert!(trivial_error(cmd, err), "{cmd} / {err:?}");
+        }
+        for (cmd, err) in [
+            // сборка, тесты, запись — не чтение
+            (
+                "cargo build",
+                "Exit code 101\nerror: No such file or directory",
+            ),
+            ("rm x.rs", missing),
+            ("ls x && cargo test", missing),
+            // чтение с другой ошибкой
+            ("cat a.rs", "Exit code 1\ncat: a.rs: Permission denied"),
+            // поиск с выводом или другим кодом
+            (
+                "grep -rn foo src | head",
+                "Exit code 2\ngrep: src: No such directory",
+            ),
+            ("cat a | grep x", "Exit code 1\ngrep: invalid option"),
+            ("grep x f | wc -l", "Exit code 1"),
+            ("", "Exit code 1"),
+        ] {
+            assert!(!trivial_error(cmd, err), "{cmd} / {err:?}");
         }
     }
 }

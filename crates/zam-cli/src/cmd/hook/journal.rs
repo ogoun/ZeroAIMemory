@@ -59,12 +59,16 @@ pub enum Ev {
     Read { path: String },
     /// Правка файла (путь относительно корня).
     Edit { path: String },
-    /// Команда: первое слово без пути; `err_fp` — отпечаток ошибки.
+    /// Команда: первое слово без пути; `err_fp` — отпечаток ошибки; `trivial` — тривиальная
+    /// ошибка (M8.8: чтение несуществующего файла, поиск без совпадений; `post_tool::trivial_error`)
+    /// — пару «ошибка → исправление» не открывает, `Ev::Error` к ней не пишется.
     Cmd {
         exe: String,
         ok: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         err_fp: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        trivial: bool,
     },
     /// Ошибка инструмента: нормализованный текст до [`ERROR_TEXT_MAX`] символов.
     Error {
@@ -384,6 +388,7 @@ pub fn fixes_at(events: &[(Timestamp, Ev)]) -> Vec<(Timestamp, Fix)> {
                 exe,
                 ok: false,
                 err_fp,
+                trivial: false,
             } => {
                 let fp = err_fp.clone().unwrap_or_default();
                 let error = texts
@@ -701,11 +706,13 @@ mod tests {
                 exe: "cargo".into(),
                 ok: true,
                 err_fp: None,
+                trivial: false,
             },
             Ev::Cmd {
                 exe: "git".into(),
                 ok: false,
                 err_fp: Some("0123456789abcdef".into()),
+                trivial: false,
             },
             Ev::Error {
                 tool: "Bash".into(),
@@ -910,6 +917,7 @@ mod tests {
                 exe: exe_of("curl -H 'Authorization: Bearer sk-123' https://x").unwrap(),
                 ok: true,
                 err_fp: None,
+                trivial: false,
             },
         )
         .unwrap();
@@ -979,6 +987,7 @@ mod tests {
                 exe: exe.into(),
                 ok: false,
                 err_fp: Some(fp.into()),
+                trivial: false,
             },
         ]
     }
@@ -988,6 +997,7 @@ mod tests {
             exe: exe.into(),
             ok: true,
             err_fp: None,
+            trivial: false,
         }
     }
 
