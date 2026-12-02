@@ -8,8 +8,9 @@
 //!   ([`super::TranscriptAdapter::format_version`]);
 //! - запрос человека — `turn.prompt` с `origin.kind: "user"` (`input` — части `{type: "text",
 //!   text}`); `context.append_message` не берутся: там тот же запрос ещё раз и служебные вставки
-//!   `<system-reminder>` (`origin.kind: "injection"`); вставки `<system-reminder>` и `<system>` в
-//!   тексте запроса вырезаются;
+//!   `<system-reminder>` (`origin.kind: "injection"`); вставки `<system-reminder>`, `<system>` и
+//!   вывод хука `<hook_result hook_event="UserPromptSubmit">` (Kimi 2.8 — первой частью `input`)
+//!   в тексте запроса вырезаются;
 //! - команда — `context.append_loop_event` с `event.type: "tool.call"` инструмента `Bash`
 //!   (`args.command`); исход — `tool.result` с тем же `toolCallId` (`result.isError`, нет поля —
 //!   успех);
@@ -53,8 +54,9 @@ pub const PREFILTER_SUB: [&str; 5] = [
     "\"content.part\"",
 ];
 
-/// Служебные вставки Kimi в тексте запроса — не слова человека.
-const INSERT_TAGS: [&str; 2] = ["system-reminder", "system"];
+/// Служебные вставки Kimi в тексте запроса — не слова человека (`hook_result` — вывод хука
+/// `UserPromptSubmit`, Kimi 2.8: первой частью `turn.prompt`, с атрибутом `hook_event`).
+const INSERT_TAGS: [&str; 3] = ["system-reminder", "system", "hook_result"];
 
 /// Агент журнала главной сессии.
 const MAIN_AGENT: &str = "main";
