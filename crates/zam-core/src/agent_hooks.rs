@@ -10,7 +10,8 @@
 //!
 //! Хук сам ограничивает свой бюджет сроком агента минус 300 мс (§2.2), поэтому срок у агента —
 //! запас, а не ожидание: `session-start` — 15 (бюджет до 3 с, после `compact`/`resume` — до 8 с),
-//! `subagent-start` — 10 (3 с), ошибка `post-tool` — 5 (2 с), `checkpoint` — 10 (2–3 с), `prompt` —
+//! `subagent-start` и `subagent-stop` (M8.8) — 10 (3 с), ошибка `post-tool` — 5 (2 с),
+//! `checkpoint` — 10 (2–3 с), `prompt` —
 //! 130 (справка препроцессинга, M8.4 §3), `pre-tool` и `post-tool` успеха — 1 (без сети, 50 мс).
 //! До M8.7 — по 2 с, и хуки с сервером в LAN теряли подсказки по сроку.
 
@@ -24,6 +25,8 @@ pub const PROMPT_HOOK_TIMEOUT_S: u32 = 130;
 pub const SESSION_START_HOOK_TIMEOUT_S: u32 = 15;
 /// Срок `subagent-start`, с (бюджет 3 с).
 pub const SUBAGENT_START_HOOK_TIMEOUT_S: u32 = 10;
+/// Срок `subagent-stop`, с (бюджет 3 с: разбор журнала субагента и снимок его сессии, M8.8 §2.3).
+pub const SUBAGENT_STOP_HOOK_TIMEOUT_S: u32 = 10;
 /// Срок `post-tool` с ошибкой инструмента, с (бюджет 2 с); у Codex — и `PostToolUse`: тот же
 /// обработчик принимает и ошибку (сетевой вызов).
 pub const POST_TOOL_FAILURE_HOOK_TIMEOUT_S: u32 = 5;
@@ -50,8 +53,9 @@ const fn hook(event: &'static str, kind: &'static str, timeout_s: u32) -> AgentH
 
 /// Хуки Claude Code (`.claude/settings.json`): ошибка инструмента — `PostToolUseFailure`, успех —
 /// `PostToolUse`, обе — одна команда `post-tool`; снимок сессии (M6 §8а) — `checkpoint` и на
-/// `PostCompact` (конспект сжатия) и `SessionEnd`.
-pub const CLAUDE_HOOKS: [AgentHook; 10] = [
+/// `PostCompact` (конспект сжатия) и `SessionEnd`; итог субагента (M8.8) — `subagent-stop` на
+/// `SubagentStop`.
+pub const CLAUDE_HOOKS: [AgentHook; 11] = [
     hook(
         "SessionStart",
         "session-start",
@@ -70,6 +74,11 @@ pub const CLAUDE_HOOKS: [AgentHook; 10] = [
         "subagent-start",
         SUBAGENT_START_HOOK_TIMEOUT_S,
     ),
+    hook(
+        "SubagentStop",
+        "subagent-stop",
+        SUBAGENT_STOP_HOOK_TIMEOUT_S,
+    ),
     hook("Stop", "checkpoint", CHECKPOINT_HOOK_TIMEOUT_S),
     hook("PreCompact", "checkpoint", CHECKPOINT_HOOK_TIMEOUT_S),
     hook("PostCompact", "checkpoint", CHECKPOINT_HOOK_TIMEOUT_S),
@@ -80,7 +89,7 @@ pub const CLAUDE_HOOKS: [AgentHook; 10] = [
 /// `PostToolUse` принимает и ошибку (различается по `tool_response`), поэтому его срок — как у
 /// ошибки, [`POST_TOOL_FAILURE_HOOK_TIMEOUT_S`] **[решение исполнителя M8.7]**; `PostCompact` у
 /// Codex конспекта не несёт — не подключается.
-pub const CODEX_HOOKS: [AgentHook; 8] = [
+pub const CODEX_HOOKS: [AgentHook; 9] = [
     hook(
         "SessionStart",
         "session-start",
@@ -94,6 +103,11 @@ pub const CODEX_HOOKS: [AgentHook; 8] = [
         "subagent-start",
         SUBAGENT_START_HOOK_TIMEOUT_S,
     ),
+    hook(
+        "SubagentStop",
+        "subagent-stop",
+        SUBAGENT_STOP_HOOK_TIMEOUT_S,
+    ),
     hook("Stop", "checkpoint", CHECKPOINT_HOOK_TIMEOUT_S),
     hook("PreCompact", "checkpoint", CHECKPOINT_HOOK_TIMEOUT_S),
     hook("SessionEnd", "checkpoint", CHECKPOINT_HOOK_TIMEOUT_S),
@@ -101,7 +115,7 @@ pub const CODEX_HOOKS: [AgentHook; 8] = [
 
 /// Хуки Kimi Code (`[[hooks]]` пользовательского `config.toml`, M8) — как у Claude Code; срок —
 /// целое 1–600 по схеме Kimi.
-pub const KIMI_HOOKS: [AgentHook; 10] = CLAUDE_HOOKS;
+pub const KIMI_HOOKS: [AgentHook; 11] = CLAUDE_HOOKS;
 
 /// Агент с хуками `zam`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,7 +172,7 @@ mod tests {
                 let budget_ms = match h.kind {
                     _ if local => 0,
                     "session-start" => 8000,
-                    "subagent-start" | "checkpoint" => 3000,
+                    "subagent-start" | "subagent-stop" | "checkpoint" => 3000,
                     _ => 2000,
                 };
                 if local {
@@ -200,6 +214,13 @@ mod tests {
             HookAgent::Kimi.timeout_s("SubagentStart", "subagent-start"),
             Some(10)
         );
+        for a in HookAgent::ALL {
+            assert_eq!(
+                a.timeout_s("SubagentStop", "subagent-stop"),
+                Some(10),
+                "{a:?}"
+            );
+        }
         assert_eq!(c.timeout_s("SessionStart", "prompt"), None);
         assert_eq!(c.timeout_s("Notification", "checkpoint"), None);
     }
