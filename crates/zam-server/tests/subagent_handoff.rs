@@ -223,12 +223,14 @@ async fn put_caps_masks_and_entries() {
     let last_c = entries.last().unwrap().as_str().unwrap().to_string();
     let head = "НАЧАЛО".to_string();
     let tail = "КОНЕЦ".to_string();
-    let result = format!("{head} {key} {} {tail}", "середина ".repeat(400));
+    // длиннее предела итога (8000 символов, M8.8.3)
+    let result = format!("{head} {key} {} {tail}", "середина ".repeat(1000));
     let data = json!({
         "files": ["src/changed.rs"],
         "subagent": {
             "agent_type": format!("Exp\nlore{}", "т".repeat(100)),
             "task": format!("строка 1\nстрока 2\t{}", "з".repeat(600)),
+            "title": format!("заголовок\nвторой {key} {}", "г".repeat(200)),
             "result": result,
             "files_read": (0..40).map(|i| format!("src/f{i}.rs")).collect::<Vec<_>>(),
             "entries": entries,
@@ -257,6 +259,10 @@ async fn put_caps_masks_and_entries() {
     assert!(task.starts_with("строка 1 строка 2 ззз"), "{task}");
     assert!(!task.contains('\n') && !task.contains('\t'), "{task}");
     assert_eq!(task.chars().count(), limits::TASK_CHARS);
+    // заголовок задачи (M8.8.3): одной строкой, начало, маска секрета
+    let title = s["title"].as_str().unwrap();
+    assert!(title.starts_with("заголовок второй "), "{title}");
+    assert_eq!(title.chars().count(), limits::TITLE_CHARS, "{title}");
     let res = s["result"].as_str().unwrap();
     assert!(res.starts_with(&head) && res.ends_with(&tail), "{res}");
     assert!(res.contains('…'), "{res}");
@@ -373,6 +379,50 @@ async fn put_fits_size_limit_or_413() {
     assert!(b.to_string().len() <= MAX);
     let r = put(&a, "p:a1", b).await;
     assert_eq!(r.status, StatusCode::PAYLOAD_TOO_LARGE, "{}", r.text());
+}
+
+/// M8.8.3: длинный итог (кириллица, почти весь предел тела) при упоре в `snapshot.max_bytes`
+/// сокращается на избыток — начало и конец на месте, итог не вдвое; прочитанные файлы остаются.
+#[tokio::test]
+async fn put_long_result_trimmed_by_excess() {
+    const MAX: usize = 16_384;
+    let a = world("long", |c| c.snapshot.max_bytes = MAX).await;
+    let _c = at("08:00");
+    register(&a, "p", G, None).await;
+    register(&a, "p:a1", G, Some(("p", "Explore"))).await;
+    let read: Vec<String> = (0..30)
+        .map(|i| format!("src/module_{i:02}/file_{i:02}.rs"))
+        .collect();
+    let mk = |pad: usize| {
+        body(
+            "07:59",
+            json!({"subagent": {"title": "Разбор", "result":
+                format!("НАЧАЛО {} КОНЕЦ", "и".repeat(pad)), "files_read": read}}),
+        )
+    };
+    let base = mk(0).to_string().len();
+    // «и» — 2 байта: тело у самого предела
+    let pad = (MAX - base - 4) / 2;
+    let b = mk(pad);
+    assert!(b.to_string().len() <= MAX && b.to_string().len() > MAX - 8);
+    let r = put(&a, "p:a1", b).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text());
+    let g = snapshot(&a, "p:a1").await;
+    let s = &g["data"]["subagent"];
+    let res = s["result"].as_str().unwrap();
+    assert!(
+        res.starts_with("НАЧАЛО") && res.ends_with("КОНЕЦ"),
+        "{}",
+        res.len()
+    );
+    let n = res.chars().count();
+    assert!(
+        n > pad * 9 / 10 && n <= limits::RESULT_CHARS,
+        "{n} из {pad}"
+    );
+    assert_eq!(s["files_read"].as_array().unwrap().len(), 30);
+    assert_eq!(s["title"], "Разбор");
+    assert!(g.to_string().len() <= MAX + 200, "{}", g.to_string().len());
 }
 
 /// «Прошлая работа» новой сессии: строка субагента родителя (тип, задача, итог, файлы, записи),
@@ -492,7 +542,7 @@ async fn post_tool_keeps_subagent_stop_and_link_to_full_result() {
     assert!(line.contains("→ Нашёл 15 вызовов"), "{line}");
     assert!(line.contains('…'), "{line}");
     assert!(
-        line.trim_end().ends_with("весь итог: s:k:agent-0"),
+        line.trim_end().ends_with("весь итог: zam read s:k:agent-0"),
         "{line}"
     );
     // снимок сессии субагента — не «последнее известное состояние» оборванной работы

@@ -56,10 +56,13 @@
 //! - **Общий предел размера** `snapshot.max_bytes` (тело после маскировки и `task_id` сервера):
 //!   снимок с итогом субагента, переросший предел (пустые поля по умолчанию, которых клиент не
 //!   прислал, `task_id`, маска длиннее секрета), сокращается
-//!   в однозначном порядке ([`fit_subagent`]) — факты итога (старые первыми), прочитанные файлы
-//!   (старые первыми), затем итог (начало и конец) вдвое, не короче [`RESULT_MIN_CHARS`]; не влез
-//!   и так — 413 **[решение исполнителя M8.8]**: итог субагента — дополнение к снимку, его части
-//!   уходят раньше, чем снимок целиком. Снимок без итога — как прежде (413).
+//!   в однозначном порядке ([`fit_subagent`]) — факты итога (старые первыми), итог (начало и
+//!   конец) на избыток, не короче 2000 символов (`limits::RESULT_KEEP_CHARS`), прочитанные файлы
+//!   (старые первыми), итог дальше, не короче [`RESULT_MIN_CHARS`] (M8.8.3: итог до 8000 символов
+//!   — главное в снимке субагента, срез на избыток, а не вдвое); не
+//!   влез и так — 413 **[решение исполнителя M8.8]**: итог субагента — дополнение к снимку, его
+//!   части уходят раньше, чем снимок целиком. Снимок без итога — как прежде (413). Заголовок задачи
+//!   (`title`, M8.8.3) — одной строкой, до `limits::TITLE_CHARS`, маскируется как задача.
 //! - **Не обращение сессии**: маршрут — вне `memory_routes` и без `touch_from_request`, поэтому
 //!   `PUT` не меняет ни `last_seen_at`, ни `memory_writes` (снимок `SessionEnd` и догоняющий
 //!   снимок не делают сессию живой). Работа до ответа — разбор, скан и одна запись SQLite.
@@ -433,6 +436,7 @@ fn cap_counts(d: &mut SnapshotData) {
     if let Some(s) = d.subagent.as_mut() {
         one_line_opt(&mut s.agent_type);
         one_line_opt(&mut s.task);
+        one_line_opt(&mut s.title);
     }
 }
 
@@ -459,6 +463,9 @@ fn cap_lengths(d: &mut SnapshotData) {
         if let Some(t) = s.task.as_mut() {
             head_chars(t, limits::TASK_CHARS);
         }
+        if let Some(t) = s.title.as_mut() {
+            head_chars(t, limits::TITLE_CHARS);
+        }
         if let Some(r) = s.result.as_mut() {
             head_tail_chars(r, limits::RESULT_CHARS);
         }
@@ -476,6 +483,7 @@ fn subagent_text(s: &mut SubagentData) -> impl Iterator<Item = &mut String> {
     s.agent_type
         .iter_mut()
         .chain(s.task.iter_mut())
+        .chain(s.title.iter_mut())
         .chain(s.result.iter_mut())
         .chain(s.files_read.iter_mut())
         .chain(s.facts.iter_mut())
@@ -506,8 +514,10 @@ fn stored_bytes(row: &SnapshotRow) -> Result<usize, ApiError> {
 }
 
 /// Снимок в пределе `max` байт (M8.8, см. модуль): у итога субагента по порядку — факты (старые
-/// первыми), прочитанные файлы (старые первыми), итог вдвое (начало и конец, не короче
-/// [`RESULT_MIN_CHARS`]); размер после сокращения. Без итога и при переросте после всех шагов —
+/// первыми), итог на избыток с запасом (начало и конец, не короче `limits::RESULT_KEEP_CHARS`;
+/// M8.8.3 — раньше прочитанных файлов и не вдвое: итог — главное, что передаёт субагент),
+/// прочитанные файлы (старые первыми), итог дальше (не короче [`RESULT_MIN_CHARS`]); размер после
+/// сокращения. Без итога и при переросте после всех шагов —
 /// размер как есть (вызывающий отвечает 413).
 fn fit_subagent(row: &mut SnapshotRow, max: usize) -> Result<usize, ApiError> {
     loop {
@@ -518,12 +528,22 @@ fn fit_subagent(row: &mut SnapshotRow, max: usize) -> Result<usize, ApiError> {
         let result_len = s.result.as_deref().map_or(0, |r| r.chars().count());
         if !s.facts.is_empty() {
             s.facts.remove(0);
+        } else if result_len > limits::RESULT_KEEP_CHARS
+            && let Some(r) = s.result.as_mut()
+        {
+            head_tail_chars(
+                r,
+                limits::result_fit_chars(r, bytes - max).max(limits::RESULT_KEEP_CHARS),
+            );
         } else if !s.files_read.is_empty() {
             s.files_read.remove(0);
         } else if result_len > RESULT_MIN_CHARS
             && let Some(r) = s.result.as_mut()
         {
-            head_tail_chars(r, (result_len / 2).max(RESULT_MIN_CHARS));
+            head_tail_chars(
+                r,
+                limits::result_fit_chars(r, bytes - max).max(RESULT_MIN_CHARS),
+            );
         } else {
             return Ok(bytes);
         }
@@ -855,6 +875,47 @@ pub(crate) fn field(s: &str) -> String {
     defuse_inline(&one_line(&strip_hidden(s)))
 }
 
+/// Текст без оформления Markdown для выдержки одной строкой (M8.8.3: заголовок «## Итог …» и
+/// «**1. …**» съедали начало выдержки итога субагента): у каждой строки — без маркера заголовка
+/// (`#`…`######` с пробелом), цитаты (`>`), выделения `**` и пункта списка (`-`, `*`, `+`, `1.`,
+/// `1)`); строки-разделители (таблица, линия) и пустые — прочь; строки — через пробел. Код в
+/// обратных кавычках остаётся: он помечает имена.
+pub(crate) fn plain_md(s: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    for line in s.lines() {
+        let mut l = line.trim();
+        let hashes = l.bytes().take_while(|b| *b == b'#').count();
+        if (1..=6).contains(&hashes) && l[hashes..].starts_with(' ') {
+            l = l[hashes..].trim_start();
+        }
+        while let Some(r) = l.strip_prefix('>') {
+            l = r.trim_start();
+        }
+        if !l.is_empty()
+            && l.chars()
+                .all(|c| matches!(c, '|' | '-' | ':' | ' ' | '=' | '*' | '_'))
+        {
+            continue;
+        }
+        let l = l.replace("**", "");
+        let mut l = l.trim();
+        if let Some(r) = ["- ", "* ", "+ "].iter().find_map(|m| l.strip_prefix(m)) {
+            l = r.trim_start();
+        } else {
+            let d = l.bytes().take_while(u8::is_ascii_digit).count();
+            if (1..=3).contains(&d)
+                && let Some(r) = [". ", ") "].iter().find_map(|m| l[d..].strip_prefix(m))
+            {
+                l = r.trim_start();
+            }
+        }
+        if !l.is_empty() {
+            out.push(l.to_string());
+        }
+    }
+    out.join(" ")
+}
+
 /// Раздел снимка в пределе `tokens`: заголовок (момент состояния `at`), пометка [`NOTE`] и строка
 /// задачи — первыми, затем квоты файлов, команд и запросов, конспект (`summary`) — в остатке;
 /// вывод — пометка, задача, конспект, запросы, файлы, команды. Пометка не влезла — `None`: текст
@@ -1026,6 +1087,22 @@ fn summary_block(text: &str, cap: usize) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Выдержка без оформления Markdown (M8.8.3): заголовки, цитаты, `**`, пункты (`-`, `*`, `+`,
+    /// `1.`, `2)`), разделители и пустые строки — прочь; код в обратных кавычках и `#` без
+    /// пробела (`#3`) — на месте; строки — через пробел.
+    #[test]
+    fn plain_md_strips_markup() {
+        let md = "## Итог\n\n> **Главное:** `3` с, а не 20\n\n| a | b |\n|---|---|\n\
+                  1. первое\n2) второе\n- третье\n* четвёртое\n+ пятое\n---\n#3 и ####### семь";
+        assert_eq!(
+            plain_md(md),
+            "Итог Главное: `3` с, а не 20 | a | b | первое второе третье четвёртое пятое \
+             #3 и ####### семь"
+        );
+        assert_eq!(plain_md(""), "");
+        assert_eq!(plain_md("2026. год"), "2026. год");
+    }
 
     /// Список снимка — свой (он оставляет ZWJ/ZWNJ и селекторы эмодзи: текст снимка читает
     /// человек), но не шире общего `zam_core::text::INVISIBLE_RANGES`: всё невидимое, что

@@ -78,7 +78,7 @@ pub fn run(env: &Env, inp: &Input, s: &Settings) -> Output {
             && let Some(sp) = cache::take_spawn(env, session, &agent_type)
         {
             let sub = subagent_session_id(session, id);
-            super::subagent_stop::save_task(env, &sub, &agent_type, &sp.task);
+            super::subagent_stop::save_task(env, &sub, &agent_type, &sp.task, sp.title.as_deref());
         }
         return Output::Empty;
     }
@@ -90,6 +90,7 @@ pub fn run(env: &Env, inp: &Input, s: &Settings) -> Output {
             &subagent_session_id(session, id),
             &agent_type,
             &sp.task,
+            sp.title.as_deref(),
         );
     }
     if !s.on(Kind::SubagentStart) {

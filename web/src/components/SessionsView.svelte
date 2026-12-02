@@ -543,7 +543,11 @@
 
 {#snippet subResult(d: SubagentData, data: SessionSnapshot['data'] | null)}
   {@const failed = data ? data.commands.filter((c) => c.failed) : []}
-  {#if d.task}
+  {#if d.title}
+    <h5>Задача</h5>
+    <p class="sub-title" data-part="title">{d.title}</p>
+    {#if d.task}<pre class="text" data-part="task">{d.task}</pre>{/if}
+  {:else if d.task}
     <h5>Задача</h5>
     <pre class="text" data-part="task">{d.task}</pre>
   {/if}
@@ -829,6 +833,11 @@
     margin-left: 6px;
     font-size: 11px;
     color: var(--muted);
+  }
+  .sub-title {
+    margin: 0 0 4px;
+    font-weight: 600;
+    overflow-wrap: anywhere;
   }
   .sub-card h5,
   .sub-own h5 {

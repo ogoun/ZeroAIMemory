@@ -1338,12 +1338,15 @@ const SPAWN_PUSH_WAIT: Duration = Duration::from_millis(5);
 pub const SPAWN_FILE_TTL: Duration = Duration::from_secs(3600);
 
 /// Запуск субагента, замеченный `pre-tool` (Claude: инструмент `Agent`/`Task`): тип и начало
-/// задачи (`tool_input.prompt`, до 2000 символов); `at` — миллисекунды Unix.
+/// задачи (`tool_input.prompt`, до 2000 символов), её заголовок (`tool_input.description`, M8.8.3;
+/// очередь прежнего клиента — без него); `at` — миллисекунды Unix.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Spawn {
     pub at: super::journal::Timestamp,
     pub agent_type: String,
     pub task: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
 }
 
 pub fn spawn_path(env: &Env, session: &str) -> PathBuf {

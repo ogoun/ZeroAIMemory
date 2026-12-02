@@ -262,13 +262,14 @@ fn stop_ev(p: &Proj, parent: &str, agent_id: &str, transcript: &PathBuf, active:
     )
 }
 
-/// `PostToolUse` инструмента `Agent` у родителя (ответ — завершённый субагент `agent_id`).
+/// `PostToolUse` инструмента `Agent` у родителя (ответ — завершённый субагент `agent_id`);
+/// заголовок задачи (`description`) — сама задача.
 fn agent_done(p: &Proj, parent: &str, agent_id: &str, prompt: &str, text: &str) -> Value {
     p.ev(
         "PostToolUse",
         parent,
         json!({"tool_name": "Agent", "tool_use_id": "u7",
-               "tool_input": {"description": "d", "subagent_type": "Plan", "prompt": prompt},
+               "tool_input": {"description": prompt, "subagent_type": "Plan", "prompt": prompt},
                "tool_response": {"status": "completed", "agentId": agent_id, "prompt": prompt,
                                  "content": [{"type": "text", "text": text}],
                                  "totalToolUseCount": 3, "totalDurationMs": 1000}}),
@@ -302,7 +303,8 @@ fn subagent_stop_snapshot_and_handoff() {
         "PreToolUse",
         "p1",
         json!({"tool_name": "Agent", "tool_use_id": "u1",
-               "tool_input": {"description": "d", "subagent_type": "Explore",
+               "tool_input": {"description": "Чтение журнала\nвторая строка",
+                              "subagent_type": "Explore",
                               "prompt": "Найди чтение журнала сессии"}}),
     );
     p.hook(DEAD, "pre-tool", "claude", &pre, &[]);
@@ -342,6 +344,8 @@ fn subagent_stop_snapshot_and_handoff() {
     assert_eq!(snap["trigger"], "stop");
     let sub = &snap["data"]["subagent"];
     assert_eq!(sub["task"], "Найди чтение журнала сессии", "{snap}");
+    // заголовок задачи — первая строка `description` (M8.8.3)
+    assert_eq!(sub["title"], "Чтение журнала", "{snap}");
     assert_eq!(sub["agent_type"], "Explore");
     assert_eq!(sub["result"], "Итог: журнал читает src/a.rs:12.");
     assert_eq!(sub["entries"], json!([format!("i:{REF}")]));
@@ -356,7 +360,7 @@ fn subagent_stop_snapshot_and_handoff() {
     let ev = agent_done(&p, "p1", "a7", "Найди чтение журнала сессии", "Итог.");
     let c = context(&p.hook(DEAD, "post-tool", "claude", &ev, &[]));
     assert!(
-        c.starts_with("ZeroAIMemory: итог субагента Explore («Найди чтение журнала сессии»)"),
+        c.starts_with("ZeroAIMemory: итог субагента Explore («Чтение журнала»)"),
         "{c}"
     );
     for part in [
@@ -773,6 +777,15 @@ fn kimi_subagent_stop_deferred() {
     let kimi = p.home.join("kimi-home");
     kimi_sub_wire(&kimi, "pk1", "agent-1");
     let kimi_env = [("KIMI_CODE_HOME", kimi.to_str().unwrap())];
+    // `pre-tool` родителя на `Agent`: задача и её заголовок (`description`, M8.8.3) — в очередь
+    let pre = p.ev(
+        "PreToolUse",
+        "pk1",
+        json!({"tool_name": "Agent", "tool_call_id": "t9",
+               "tool_input": {"description": "Поиск конфига", "subagent_type": "explore",
+                              "prompt": "Найди конфиг"}}),
+    );
+    p.hook(DEAD, "pre-tool", "kimi", &pre, &kimi_env);
     let stop = p.ev(
         "SubagentStop",
         "pk1",
@@ -794,6 +807,7 @@ fn kimi_subagent_stop_deferred() {
         put.2
     );
     assert_eq!(put.2["data"]["subagent"]["result"], "Конфиг — src/c.rs:7.");
+    assert_eq!(put.2["data"]["subagent"]["title"], "Поиск конфига");
     assert_eq!(put.2["data"]["subagent"]["files_read"], json!(["src/c.rs"]));
     assert_eq!(put.2["data"]["subagent"]["agent_type"], "explore");
     assert!(p.session_file("defer", "pk1", ".json").is_none());
@@ -824,12 +838,13 @@ fn kimi_subagent_stop_deferred() {
     );
     let text = String::from_utf8_lossy(&o.stdout).into_owned();
     assert_eq!(
-        text.matches("итог субагента explore («Найди конфиг»)")
+        text.matches("итог субагента explore («Поиск конфига»)")
             .count(),
         1,
         "{text}"
     );
-    assert!(text.contains("memory_read s:pk1:agent-1"), "{text}");
+    // Kimi Code — без MCP: готовая команда `zam read` (M8.8.3)
+    assert!(text.contains("zam read s:pk1:agent-1"), "{text}");
     assert_eq!(p.done("pk1")[0]["delivered"], true);
     let o = p.hook(
         DEAD,
@@ -909,5 +924,5 @@ fn kimi_fallback_first_then_subagent_stop() {
     );
     let text = String::from_utf8_lossy(&o.stdout).into_owned();
     assert_eq!(text.matches("итог субагента").count(), 1, "{text}");
-    assert!(text.contains("memory_read s:pk2:agent-1"), "{text}");
+    assert!(text.contains("zam read s:pk2:agent-1"), "{text}");
 }

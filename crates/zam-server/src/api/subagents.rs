@@ -44,7 +44,7 @@ use zam_store::{SubagentSnapshot, get_session, get_snapshot, subagent_snapshots}
 use super::query;
 use super::sessions::{requester_db, session_in_scope};
 use super::snapshot::{
-    NOTE, agent_time, clip, command_text, defuse_line, field, remask_data, strip_hidden,
+    NOTE, agent_time, clip, command_text, defuse_line, field, plain_md, remask_data, strip_hidden,
 };
 use crate::app::AppState;
 use crate::auth::Principal;
@@ -140,13 +140,14 @@ pub(crate) fn kind_of(s: &SubagentSnapshot) -> Option<String> {
         .filter(|k| !k.is_empty())
 }
 
-/// Начало строки субагента: `<тип> «<задача>» → <итог>` (части, которых нет, опускаются; задача и
-/// итог — одной строкой, обрезаны до `task_chars` и `result_chars`).
+/// Начало строки субагента: `<тип> «<задача>» → <итог>` (части, которых нет, опускаются; задача —
+/// её заголовок, если есть (M8.8.3); задача и итог — одной строкой, итог без оформления Markdown,
+/// обрезаны до `task_chars` и `result_chars`).
 pub(crate) fn summary(s: &SubagentSnapshot, task_chars: usize, result_chars: usize) -> String {
     let sub = s.snapshot.data.subagent.as_ref();
     let mut out = kind_of(s).unwrap_or_default();
     if let Some(t) = sub
-        .and_then(|d| d.task.as_deref())
+        .and_then(|d| d.title.as_deref().or(d.task.as_deref()))
         .map(field)
         .filter(|t| !t.is_empty())
     {
@@ -157,7 +158,7 @@ pub(crate) fn summary(s: &SubagentSnapshot, task_chars: usize, result_chars: usi
     }
     if let Some(r) = sub
         .and_then(|d| d.result.as_deref())
-        .map(field)
+        .map(|r| field(&plain_md(r)))
         .filter(|r| !r.is_empty())
     {
         if !out.is_empty() {
@@ -323,6 +324,9 @@ fn render_snapshot(d: &zam_core::snapshot::SnapshotData, out: &mut Vec<String>) 
         }
         head.push_str("):");
         out.push(head);
+        if let Some(t) = sub.title.as_deref().map(field).filter(|t| !t.is_empty()) {
+            out.push(format!("Заголовок: «{t}»"));
+        }
         if let Some(t) = sub.task.as_deref().map(field).filter(|t| !t.is_empty()) {
             out.push(format!("Задача: «{t}»"));
         }

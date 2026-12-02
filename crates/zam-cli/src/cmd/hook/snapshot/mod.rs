@@ -568,13 +568,15 @@ fn head_line(mut b: Vec<u8>) -> Option<(String, bool)> {
 /// (запросы 5 × 500 символов, файлы 20, команды 10 × 200 символов первой строки, конспект
 /// ≤ 8 КиБ — [`summary_tail`]); если сериализованный снимок с запасом [`ENVELOPE_RESERVE`] всё
 /// ещё больше `max_bytes`, сокращаются по шагам: команды (с самых старых), запросы (с самых
-/// старых), конспект (с начала), факты итога субагента (с конца), прочитанные им файлы (с самых
-/// старых), его итог (вдвое, начало и конец), файлы (с самых старых, сверх §8а — иначе предел
-/// недостижим). Сокращение второго шага — статус `partial`.
+/// старых), конспект (с начала), факты итога субагента (с конца), его итог (на избыток с запасом,
+/// начало и конец, не короче `limits::RESULT_KEEP_CHARS`; M8.8.3 — раньше прочитанных файлов и не
+/// вдвое), прочитанные им файлы (с самых старых), итог дальше (на избыток), файлы (с самых старых,
+/// сверх §8а — иначе предел недостижим). Сокращение второго шага — статус `partial`.
 ///
-/// Итог субагента (M8.8, [`limits`]): тип — 64 символа, задача — 500, итог — 2000 (начало и
-/// конец, [`subagent::head_tail`]), прочитанные файлы — 30 последних без повторов, записи — 20
-/// первых по 64 символа, факты — 24 по 200; маскируется каждое поле.
+/// Итог субагента (M8.8, [`limits`]): тип — 64 символа, задача — 500, заголовок задачи — 120 (одна
+/// строка), итог — 8000 (начало и конец, [`subagent::head_tail`]; M8.8.3 — было 2000), прочитанные
+/// файлы — 30 последних без повторов, записи — 20 первых по 64 символа, факты — 24 по 200;
+/// маскируется каждое поле.
 pub fn mask_and_limit(mut s: Snapshot, max_bytes: usize) -> Snapshot {
     let mut capped = s.scan_depth_capped;
     let mut mask = |t: &str| -> String {
@@ -648,6 +650,11 @@ pub fn mask_and_limit(mut s: Snapshot, max_bytes: usize) -> Snapshot {
                 )
             })
             .filter(|t| !t.is_empty());
+        sub.title = sub
+            .title
+            .as_deref()
+            .map(|t| one(t, limits::TITLE_CHARS, &mut mask))
+            .filter(|t| !t.is_empty());
         sub.result = sub
             .result
             .as_deref()
@@ -707,14 +714,24 @@ pub fn mask_and_limit(mut s: Snapshot, max_bytes: usize) -> Snapshot {
             }
         } else if let Some(sub) = d.subagent.as_mut().filter(|x| !x.facts.is_empty()) {
             sub.facts.pop();
+        } else if let Some(sub) = d.subagent.as_mut().filter(|x| {
+            x.result
+                .as_deref()
+                .is_some_and(|r| r.chars().count() > limits::RESULT_KEEP_CHARS)
+        }) {
+            // итог длиннее прежнего предела — на избыток, но не короче него: итог — главное в
+            // снимке субагента (M8.8.3)
+            let r = sub.result.take().unwrap_or_default();
+            let keep = limits::result_fit_chars(&r, n - budget).max(limits::RESULT_KEEP_CHARS);
+            sub.result = Some(subagent::head_tail(&r, keep));
         } else if let Some(sub) = d.subagent.as_mut().filter(|x| !x.files_read.is_empty()) {
             sub.files_read.remove(0);
         } else if let Some(sub) = d.subagent.as_mut().filter(|x| x.result.is_some()) {
-            // итог — вдвое, с началом и концом; совсем короткий — без итога
+            // и дальше — на избыток; совсем короткий — без итога
             let r = sub.result.take().unwrap_or_default();
-            let n = r.chars().count() / 2;
-            if n >= 16 {
-                sub.result = Some(subagent::head_tail(&r, n));
+            let keep = limits::result_fit_chars(&r, n - budget);
+            if keep >= 16 {
+                sub.result = Some(subagent::head_tail(&r, keep));
             }
         } else if !d.files.is_empty() {
             d.files.remove(0);
