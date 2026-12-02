@@ -97,10 +97,10 @@ impl ToolName {
                  attachment), file, decided_by. Далее memory_read, длинное — focus."
             }
             ToolName::Read => {
-                "Чтение до 20 целей: n:|i:|c:|r:|t:|k:|q:|w:<id>, <пространство>:/<путь>; вложение \
-                 a:<id>|b:<sha256> с locator page:N|sheet:Лист!A1:F40. tier, section, max_tokens, \
-                 if_rev, since_rev (дифф). Длинное — focus, один на пачку; [пропущено: адрес] — \
-                 дочитать range. «уже выдавалось» — текст у тебя есть."
+                "Чтение до 20 целей: n:|i:|c:|r:|t:|k:|q:|w:<id>, <пространство>:/<путь>, \
+                 s:<сессия>; вложение a:<id>|b:<sha256> с locator page:N|sheet:Лист!A1:F40. tier, \
+                 section, max_tokens, if_rev, since_rev. Длинное — focus, один на пачку; \
+                 [пропущено: адрес] — дочитать range. «уже выдавалось» — текст у тебя."
             }
             ToolName::CachePut => {
                 "Сохранить выжимку ответа на запрос (до 600 токенов) с источниками [{id, rev?, \
@@ -210,7 +210,8 @@ impl ToolName {
                     "items": {"type": "array", "minItems": 1, "maxItems": 20, "items": {
                         "type": "object",
                         "properties": {
-                            "id": {"type": "string"},
+                            "id": {"type": "string", "description":
+                                "s:<сессия> — снимок сессии и итоги её субагентов (без rev и section)"},
                             "tier": {"type": "string", "enum": ["L0", "L1", "L2", "focus"]},
                             "focus": {"type": "string", "description":
                                 "запрос, один и тот же текст на пачку: оглавление, ближайшие листы, [пропущено: адрес · ~N t]"},

@@ -41,6 +41,7 @@ pub mod similar;
 pub mod snapshot;
 pub mod solutions;
 pub mod spaces;
+pub mod subagents;
 pub mod tasks;
 pub mod transfer;
 pub mod triggers;
@@ -435,6 +436,8 @@ fn service_routes(cfg: &ServerConfig) -> Router<AppState> {
                 .put(snapshot::put)
                 .layer(DefaultBodyLimit::max(cfg.snapshot.max_bytes)),
         )
+        // итоги субагентов сессии (M8.8 §6): снимки потомков с `data.subagent`, только чтение
+        .route("/api/v1/sessions/{id}/subagents", get(subagents::list))
         .route("/api/v1/agent-setup", get(agent_setup::setup))
         .route("/api/v1/agent-guide", get(agent_setup::guide))
         .route(
