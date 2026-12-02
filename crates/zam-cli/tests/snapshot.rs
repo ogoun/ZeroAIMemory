@@ -187,6 +187,27 @@ fn claude_compact_after_boundary() {
     assert_eq!(s.data.compact_summary, None);
     // и конспект не стал запросом человека
     assert_eq!(s.data.prompts.len(), 2, "{:?}", s.data.prompts);
+
+    // вставка харнесса перед конспектом (Claude Code 2.1.3xx, живая проверка M8.8) — снимается
+    let head = r#""content":"This session is being continued"#;
+    assert!(text.contains(head), "фикстура");
+    let with_reminder = text.replacen(
+        head,
+        r#""content":"<system-reminder>\n<tools-used-before-summary>Agent, Bash</tools-used-before-summary>\n</system-reminder>\nThis session is being continued"#,
+        1,
+    );
+    let p = c.journal(
+        &[],
+        &with_reminder
+            .lines()
+            .map(str::to_string)
+            .collect::<Vec<_>>(),
+    );
+    let s = c.take(AgentKind::Claude, SESSION, &p);
+    let sum = s.data.compact_summary.expect("конспект");
+    assert!(!sum.contains("system-reminder"), "{sum}");
+    assert!(!sum.contains("tools-used-before-summary"), "{sum}");
+    assert!(sum.contains("8. Current Work:"), "{sum}");
 }
 
 /// Белый список запросов: вставки, мета-записи, уведомления задач, субагенты, картинки,
@@ -2243,10 +2264,68 @@ fn sessions_show_and_read_subagent_snapshot() {
         "{}",
         String::from_utf8_lossy(&o.stderr)
     );
+    // сервер без цели `s:` у `/read` (стаб отвечает 404) — прежний путь через снимок
     assert!(
         seen_of(&seen)
             .iter()
-            .all(|(m, p, _)| m == "GET" && p.ends_with("/snapshot")),
+            .all(|(m, p, _)| (m == "GET" && p.ends_with("/snapshot"))
+                || (m == "POST" && p == "/api/v1/read")),
+        "{:?}",
+        seen_of(&seen)
+    );
+}
+
+/// M8.8.1: `zam read s:<сессия>` у сервера с целью `s:` — текст `POST /read` (снимок и список
+/// субагентов сессии, как у `memory_read`), `--json` — элемент ответа; снимок не запрашивается.
+#[test]
+fn read_session_via_read_endpoint() {
+    let c = Case::new("cli-read-s");
+    let item = serde_json::json!({
+        "id": "s:p1",
+        "kind": "session",
+        "text": "Агент claude-code · начало …\n\nСубагенты с итогом: 1\n- s:p1:a7 Explore «Найди» → Нашёл 2 места.",
+    });
+    let reply = serde_json::json!({ "items": [item] }).to_string();
+    let (url, seen) = common::stub_body(std::sync::Arc::new(
+        move |_: &str, p: &str, _: usize, body: &serde_json::Value| {
+            if p == "/api/v1/read" && body["items"][0]["id"] == "s:p1" {
+                (200, reply.clone(), Duration::ZERO)
+            } else {
+                (404, r#"{"status":404}"#.to_string(), Duration::ZERO)
+            }
+        },
+    ));
+    let zam = |args: &[&str]| {
+        let home = c.dir.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        common::zam_cmd()
+            .env("ZAM_URL", &url)
+            .env("ZAM_TOKEN", "zam_x")
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .current_dir(&c.root)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let o = zam(&["read", "s:p1"]);
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(out.contains("- s:p1:a7 Explore"), "{out}");
+    assert!(out.ends_with('\n'), "{out}");
+    let o = zam(&["read", "s:p1", "--json"]);
+    assert_eq!(o.status.code(), Some(0));
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(v["kind"], "session");
+    assert!(
+        seen_of(&seen)
+            .iter()
+            .all(|(m, p, _)| m == "POST" && p == "/api/v1/read"),
         "{:?}",
         seen_of(&seen)
     );

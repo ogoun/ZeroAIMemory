@@ -194,12 +194,34 @@ fn one_entry(ctx: &Ctx, raw: &str, o: &Opts) -> Result<Out, CliError> {
     })
 }
 
-/// Снимок сессии `s:<сессия>` (M8.8): `GET /sessions/{id}/snapshot`.
+/// Сессия `s:<сессия>` (M8.8): `POST /read` — снимок, итог субагента и итоги её субагентов, как
+/// у `memory_read`; сервер без цели `s:` (старше 0.0.29) — `GET /sessions/{id}/snapshot`.
 fn one_session(ctx: &Ctx, id: &str, o: &Opts) -> Result<Out, CliError> {
     if o.rev.is_some() || o.tier.is_some() || o.section.is_some() {
         return Err(CliError::input(
             "--rev, --tier и --section неприменимы к снимку сессии s:<сессия>",
         ));
+    }
+    let body = json!({
+        "items": [{ "id": format!("s:{id}") }],
+        "format": "json",
+        "budget_tokens": u32::MAX,
+    });
+    if let Ok(v) = ctx.client.post_json("/read", &body).and_then(read_json) {
+        let item = v["items"][0].clone();
+        if item["kind"].as_str() == Some("session") && item["error"].is_null() {
+            if ctx.json {
+                return Ok(Out::Json(item));
+            }
+            let mut text = item["text"].as_str().unwrap_or("").to_string();
+            if !text.ends_with('\n') {
+                text.push('\n');
+            }
+            emit(text.as_bytes())?;
+            return Ok(Out::Printed {
+                ends_with_newline: true,
+            });
+        }
     }
     let v = ctx
         .client

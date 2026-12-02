@@ -435,11 +435,22 @@ fn text_of(c: &Content) -> String {
 }
 
 /// Конспект без обёртки Claude Code: первая строка «This session is being continued…»,
-/// строка «Summary:» и хвостовые указания (ссылка на полный журнал, «Continue…»).
+/// строка «Summary:», хвостовые указания (ссылка на полный журнал, «Continue…») и вставки
+/// харнесса `<system-reminder>…</system-reminder>` (с Claude Code 2.1.3xx — перед конспектом:
+/// список инструментов до сжатия; живая проверка M8.8).
 fn unwrap_summary(t: &str) -> String {
+    let mut inside = false;
     t.lines()
         .filter(|l| {
             let l = l.trim();
+            if inside {
+                inside = !l.ends_with("</system-reminder>");
+                return false;
+            }
+            if l.starts_with("<system-reminder>") {
+                inside = !l.ends_with("</system-reminder>");
+                return false;
+            }
             !(l.starts_with(WRAP_HEAD)
                 || l == "Summary:"
                 || WRAP_TAIL.iter().any(|w| l.starts_with(w)))
