@@ -651,7 +651,7 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
 name = "zam-code"
-version = "0.0.30-m8.8.1"
+version = "0.0.31-m8.8.2"
 dependencies = [
  "blake3",
  "serde",
@@ -677,7 +677,7 @@ dependencies = [
 
 [[package]]
 name = "zam-core"
-version = "0.0.30-m8.8.1"
+version = "0.0.31-m8.8.2"
 dependencies = [
  "rand",
  "serde",
