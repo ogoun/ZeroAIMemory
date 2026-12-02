@@ -2116,12 +2116,41 @@ export interface SessionSnapshot {
     prompts: string[];
     files: string[];
     commands: { cmd: string; failed?: boolean }[];
+    /** Итог субагента (M8.8) — только у снимка сессии субагента. */
+    subagent?: SubagentData;
   };
+}
+
+/** Итог субагента в снимке его сессии (M8.8 §2.3, признак `subagent_handoff`): тип, задача,
+ * последнее сообщение (длинное — начало и конец), прочитанные файлы, записи памяти (`i:`/`c:`/…),
+ * точные факты; изменённые файлы и команды — в общих полях снимка. Текст — из журнала агента:
+ * выводится только как текст. */
+export interface SubagentData {
+  agent_type?: string;
+  task?: string;
+  result?: string;
+  files_read: string[];
+  entries: string[];
+  facts: string[];
+  /** Вызовов инструментов субагента по журналу. */
+  actions?: number;
+  /** Откуда итог: хук `SubagentStop` или результат инструмента делегирования у родителя. */
+  source: string;
 }
 
 /** Снимок сессии `id`; администратор — пользователя `user`. */
 export const sessionSnapshot = (id: string, user?: string) =>
   call<SessionSnapshot>('GET', `sessions/${encodeURIComponent(id)}/snapshot`, undefined, user);
+
+/** Сессия-потомок с итогом субагента (`GET /sessions/{id}/subagents`, M8.8 §6). */
+export interface SubagentItem extends SessionItem {
+  snapshot: SessionSnapshot;
+}
+
+/** Итоги субагентов сессии `id` — её потомки (и их субагенты) со снимком итога, свежие первыми,
+ * до `limit` (1–500); администратор — пользователя `user`. */
+export const sessionSubagents = (id: string, limit: number, user?: string) =>
+  call<{ items: SubagentItem[] }>('GET', `sessions/${encodeURIComponent(id)}/subagents?limit=${limit}`, undefined, user);
 
 /** Сессия `id` с выданным по событию (`GET /sessions/{id}`; `snapshot_at` в ответе нет);
  * администратор — пользователя `user`. */

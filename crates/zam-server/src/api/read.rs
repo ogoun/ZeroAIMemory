@@ -10,6 +10,12 @@
 //!   иначе запись) или путь `<пространство>:/<путь>` (`knowledge:/Инструменты/Bash`). Не больше
 //!   `read.max_items` (20) элементов, пусто или больше — 422. Некорректный `tier`, нулевые
 //!   `max_tokens` и `budget_tokens` — 400. Всё это проверяется до чтения;
+//! - **сессия** (M8.8 §3, признак `subagent_handoff`): `s:<id>` — снимок сессии и итог
+//!   субагента, итоги её субагентов ([`super::subagents`]; `s:/…` — по-прежнему путь в
+//!   пространстве `s`). Элемент `kind: "session"` без `rev`, заголовок md — без ревизии; права —
+//!   как у `GET /sessions/{id}/snapshot` (нет или чужая — `not_found`, проект вне области токена
+//!   — `token_scope`); `section`, `since_rev`, `if_rev`, `range`, `focus` — `invalid`; выданным
+//!   сессии не отмечается;
 //! - **вложения** (M5 §4, задача 7): `a:<chunk_id>` — фрагмент из выдачи поиска (его документ,
 //!   `locator` по умолчанию — `locator` чанка), `b:<sha256>` — вложение блоба (несколько заметок с
 //!   тем же файлом — первое по дате привязки и `warnings`), `d:<id>` — документ (`attachment_id`
@@ -148,6 +154,7 @@ use super::scope::{
 };
 use super::search::md_inline;
 use super::sessions::{McpOrigin, RequestSession, explicit_only, seen_session};
+use super::subagents::{SESSION_KIND, SESSION_REF_LETTER};
 use crate::app::AppState;
 use crate::auth::Principal;
 use crate::error::ApiError;
@@ -384,6 +391,8 @@ enum Located {
     Entry(EntryScope),
     /// Документ вложения и каноническая ссылка (`a:<chunk>`, `b:<sha256>`, `d:<id>`).
     Attachment(Box<AttachmentScope>, String),
+    /// Сессия `s:<id>` (M8.8 §3, [`super::subagents::read_session`]): права проверяет чтение.
+    Session(String),
 }
 
 fn miss() -> Failure {
@@ -400,11 +409,21 @@ fn is_doc_letter(k: &str) -> bool {
     k == CHUNK_REF_LETTER || k == BLOB_REF_LETTER || k == DOC_REF_LETTER
 }
 
-/// Префикс ссылки элемента: `n` (узел), буква записи (`i|c|r|t|k|q|p|w|e`) или вложения (`a|b|d`) и
-/// остаток; без известного префикса — `(None, raw)`.
+/// Ссылка на сессию `s:<id>` (M8.8): `s:/…` — путь в пространстве `s`, не сессия.
+fn is_session_ref(k: &str, rest: &str) -> bool {
+    k == SESSION_REF_LETTER && !rest.starts_with('/')
+}
+
+/// Префикс ссылки элемента: `n` (узел), буква записи (`i|c|r|t|k|q|p|w|e`), вложения (`a|b|d`) или
+/// сессии (`s`, M8.8) и остаток; без известного префикса — `(None, raw)`.
 fn split_ref(raw: &str) -> (Option<&str>, &str) {
     match raw.split_once(':') {
-        Some((k, rest)) if k == "n" || zam_store::is_entry_ref_letter(k) || is_doc_letter(k) => {
+        Some((k, rest))
+            if k == "n"
+                || zam_store::is_entry_ref_letter(k)
+                || is_doc_letter(k)
+                || is_session_ref(k, rest) =>
+        {
             (Some(k), rest)
         }
         _ => (None, raw),
@@ -487,6 +506,9 @@ async fn resolve(
     let (prefix, rest) = split_ref(raw);
     if let Some(k) = prefix.filter(|k| is_doc_letter(k)) {
         return resolve_doc(st, p, headers, k, rest).await;
+    }
+    if prefix == Some(SESSION_REF_LETTER) {
+        return Ok(Located::Session(rest.to_string()));
     }
     rest.parse::<Id>().map_err(|_| miss())?;
     match prefix {
@@ -1383,7 +1405,62 @@ async fn fetch(
             let l = if focus.is_some() { focus_limit } else { limit };
             fetch_attachment(*sc, reference, it, tier, locator, l, fx, focus).await
         }
+        Located::Session(id) => fetch_session(st, p, headers, it, tier, focus.is_some(), &id).await,
     }
+}
+
+/// Пояснение ошибки `invalid` у сессии с `section`, `since_rev`, `if_rev`, `range` или `focus`.
+const SESSION_PARTS_INVALID: &str =
+    "у сессии нет ревизий и частей: section, since_rev, if_rev, range и focus неприменимы";
+
+/// Сессия `s:<id>` (M8.8 §3, [`super::subagents`]): текст без ревизий и частей — `section`,
+/// `since_rev`, `if_rev`, `range` и `focus` к ней неприменимы (`invalid`); уровень вывод не
+/// меняет; выданным сессии и открытием подсказки не отмечается.
+async fn fetch_session(
+    st: &AppState,
+    p: &Principal,
+    headers: &HeaderMap,
+    it: &ReadItem,
+    tier: Tier,
+    focus: bool,
+    id: &str,
+) -> Result<Fetched, Failure> {
+    let section = it.section.as_deref().is_some_and(|s| !s.trim().is_empty());
+    if section || it.since_rev.is_some() || it.if_rev.is_some() || it.range.is_some() || focus {
+        return Err(Failure::Item(Fail::new(
+            "invalid",
+            Some(SESSION_PARTS_INVALID.into()),
+        )));
+    }
+    let doc = super::subagents::read_session(st, p, headers, id).await?;
+    Ok(Fetched {
+        raw: it.id.clone(),
+        reference: doc.reference,
+        kind: SESSION_KIND,
+        head: doc.head,
+        space: doc.space,
+        path: None,
+        title: None,
+        status: None,
+        certainty: None,
+        section: None,
+        tier,
+        rev: 0,
+        max_tokens: it.max_tokens,
+        seen: Vec::new(),
+        content: Content::plain(doc.text, false),
+        omitted: 0,
+        stale_refs: Vec::new(),
+        target_key: None,
+        att: None,
+        warnings: Vec::new(),
+        reread: false,
+        focus: false,
+        focus_parts: Vec::new(),
+        range: None,
+        parts_seen: false,
+        tokens_hint: None,
+    })
 }
 
 /// Заголовок элемента md: `### <начало>[ › секция]  [статус · ]rev<N> · <хвост>`.
@@ -1412,7 +1489,8 @@ fn header(f: &Fetched, tail: &str) -> String {
         .flatten()
         .cloned()
         .collect();
-    if f.att.is_none() {
+    // у сессии (M8.8) ревизий нет
+    if f.att.is_none() && f.kind != SESSION_KIND {
         parts.push(format!("rev{}", f.rev));
         if f.focus {
             parts.push(FOCUS_MARK.to_string());
@@ -1620,7 +1698,9 @@ fn item_json(piece: &Piece) -> Value {
             let p: Vec<Value> = f.focus_parts.iter().map(FocusPart::json).collect();
             o.insert("focus_parts".into(), Value::Array(p));
         }
-        o.insert("rev".into(), json!(f.rev));
+        if f.kind != SESSION_KIND {
+            o.insert("rev".into(), json!(f.rev));
+        }
         if !f.stale_refs.is_empty() {
             o.insert("stale_refs".into(), json!(f.stale_refs));
         }
@@ -2043,6 +2123,10 @@ mod tests {
         assert!(!is_doc_ref("n:01ABC") && !is_doc_ref("knowledge:/a"));
         assert_eq!(split_ref("x:01ABC"), (None, "x:01ABC"));
         assert_eq!(split_ref("01ABC"), (None, "01ABC"));
+        // сессия (M8.8): `s:<id>`; `s:/…` — путь в пространстве `s`
+        assert_eq!(split_ref("s:abc:1"), (Some("s"), "abc:1"));
+        assert_eq!(split_ref("s:/a/b"), (None, "s:/a/b"));
+        assert!(!is_doc_ref("s:abc") && !focus_possible("s:abc"));
         for k in EntryKind::ALL {
             assert!(zam_store::is_entry_ref_letter(k.ref_letter()));
             assert_eq!(EntryKind::from_ref_letter(k.ref_letter()), Some(k));

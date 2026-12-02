@@ -204,9 +204,10 @@ pub use sessions::{
     session_holdout, session_tokens, sessions_tokens, set_holdout, touch_session,
 };
 pub use snapshots::{
-    HandoffSession, SESSION_RECORD_KINDS, SessionRecord, SnapTask, SnapshotRow, digest_snapshot,
-    gc_snapshots, get_snapshot, handoff_sessions, put_snapshot, session_claimed_task,
-    session_records, snapshot_task, snapshot_tasks, snapshot_times, writes_after,
+    HandoffSession, SESSION_RECORD_KINDS, SessionRecord, SnapTask, SnapshotRow, SubagentSnapshot,
+    digest_snapshot, gc_snapshots, get_snapshot, handoff_sessions, put_snapshot,
+    session_claimed_task, session_records, snapshot_task, snapshot_tasks, snapshot_times,
+    subagent_handoff, subagent_snapshots, writes_after,
 };
 pub use solution_registry::{RegistryReport, register_user_solutions};
 pub use system::{
