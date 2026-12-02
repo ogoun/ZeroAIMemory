@@ -26,8 +26,10 @@
 //! - **Чтение** (`show`) — `GET /sessions/{id}/snapshot` (сервер маскирует поля заново):
 //!   строка `снимок сессии <id> · <taken_at> UTC · <повод> · <полнота> · N байт`, с M7.6 (§9.4,
 //!   сервер с `snapshot_m76`) — строки `сессия: <начало> — <конец> UTC` (даты из журнала агента,
-//!   нет одной — «?») и `задача: k:<id>`, затем конспект, запросы, файлы и команды; время —
-//!   `agent_ts`. Снимка нет — код 5; `--json` — ответ как есть.
+//!   нет одной — «?») и `задача: k:<id>`, у снимка сессии субагента (M8.8) — его итог коротко
+//!   ([`subagent_text`]: тип, действия, задача, итог до 8 строк, прочитанные файлы, записи,
+//!   факты), затем конспект, запросы, файлы и команды; время — `agent_ts`. Снимка нет — код 5;
+//!   `--json` — ответ как есть. Тот же текст — у `zam read s:<сессия>`.
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -152,6 +154,7 @@ pub fn run(
         max_bytes: MAX_BYTES,
         summary: None,
         min_len: None,
+        subagent: None,
     };
     let snap = snapshot::take(transcript, &opts).ok_or_else(|| {
         CliError::new(
@@ -247,6 +250,77 @@ pub fn show(common: &Common, id: &str) -> Result<(), CliError> {
     emit(show_text(id, &v).as_bytes())
 }
 
+/// Строк итога субагента в коротком показе.
+const SUB_RESULT_LINES: usize = 8;
+/// Прочитанных файлов в коротком показе.
+const SUB_FILES_SHOWN: usize = 10;
+
+/// Итог субагента снимка (M8.8, поле `data.subagent`) коротко: строка «субагент <тип> · N
+/// действий · <источник>», задача (первая строка), итог (до [`SUB_RESULT_LINES`] строк с
+/// отступом), прочитанные файлы (до [`SUB_FILES_SHOWN`]), записи памяти, факты.
+pub fn subagent_text(sub: &Value) -> String {
+    let mut out = format!(
+        "субагент {}",
+        sub["agent_type"].as_str().unwrap_or("(тип неизвестен)")
+    );
+    if let Some(n) = sub["actions"].as_u64() {
+        out.push_str(&format!(" · действий {n}"));
+    }
+    if let Some(src) = sub["source"].as_str() {
+        out.push_str(&format!(" · {src}"));
+    }
+    out.push('\n');
+    if let Some(t) = sub["task"].as_str().and_then(|t| t.lines().next()) {
+        out.push_str(&format!("задача субагента: {t}\n"));
+    }
+    if let Some(r) = sub["result"].as_str().filter(|r| !r.trim().is_empty()) {
+        let lines: Vec<&str> = r.lines().collect();
+        out.push_str("итог:\n");
+        for l in lines.iter().take(SUB_RESULT_LINES) {
+            out.push_str(&format!("  {l}\n"));
+        }
+        if lines.len() > SUB_RESULT_LINES {
+            out.push_str(&format!(
+                "  … ещё строк: {} (--json — целиком)\n",
+                lines.len() - SUB_RESULT_LINES
+            ));
+        }
+    }
+    let strs = |k: &str| -> Vec<String> {
+        sub[k]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let read = strs("files_read");
+    if !read.is_empty() {
+        let mut l = read
+            .iter()
+            .take(SUB_FILES_SHOWN)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
+        if read.len() > SUB_FILES_SHOWN {
+            l.push_str(&format!(" (+{})", read.len() - SUB_FILES_SHOWN));
+        }
+        out.push_str(&format!("прочитано ({}): {l}\n", read.len()));
+    }
+    let entries = strs("entries");
+    if !entries.is_empty() {
+        out.push_str(&format!("записи: {}\n", entries.join(", ")));
+    }
+    let facts = strs("facts");
+    if !facts.is_empty() {
+        out.push_str(&format!("факты: {}\n", facts.join("; ")));
+    }
+    out
+}
+
 /// Снимок текстом: строка «снимок сессии <id> · <время> UTC · <повод> · <полнота> · N байт»
 /// (время — `agent_ts`), даты сессии и задача снимка (если есть), затем непустые части —
 /// конспект (с отступом), запросы, файлы и команды (у неудачной — пометка «ошибка»).
@@ -283,6 +357,9 @@ pub fn show_text(id: &str, v: &Value) -> String {
             .collect::<Vec<_>>()
             .concat()
     };
+    if d["subagent"].is_object() {
+        out.push_str(&subagent_text(&d["subagent"]));
+    }
     if let Some(sum) = d["compact_summary"]
         .as_str()
         .filter(|t| !t.trim().is_empty())

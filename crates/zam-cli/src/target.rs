@@ -99,6 +99,18 @@ pub fn doc_ref(raw: &str) -> bool {
     }
 }
 
+/// Ссылка на снимок сессии (M8.8): `s:<сессия>` — id сессии агента или его субагента
+/// (`<сессия>:<agent_id>`, `sub-<hex>`): 1–200 символов `[A-Za-z0-9_.:-]`. Иное (`s:/путь`,
+/// `s:заметка`) — не ссылка (остаётся путём).
+pub fn session_ref(raw: &str) -> Option<&str> {
+    let id = raw.strip_prefix("s:")?;
+    let ok = (1..=200).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-'));
+    ok.then_some(id)
+}
+
 /// Разобранная цель.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
@@ -219,6 +231,19 @@ mod tests {
     #[test]
     fn entry_ref_letters_match_store() {
         assert_eq!(ENTRY_REF_LETTERS, zam_store::ENTRY_REF_LETTERS);
+    }
+
+    /// M8.8: `s:<сессия>` — снимок сессии; путь с `/` или не-ASCII — не ссылка.
+    #[test]
+    fn session_refs() {
+        let u = "0b6c5f1e-2a3b-4c5d-8e9f-0a1b2c3d4e5f";
+        assert_eq!(session_ref(&format!("s:{u}")), Some(u));
+        let child = format!("{u}:a7f3");
+        assert_eq!(session_ref(&format!("s:{child}")), Some(child.as_str()));
+        for bad in ["s:", "s:/a/b", "s:заметка", "s:a b", "x:abc", "abc"] {
+            assert_eq!(session_ref(bad), None, "{bad}");
+        }
+        assert_eq!(session_ref(&format!("s:{}", "a".repeat(201))), None);
     }
 
     #[test]
