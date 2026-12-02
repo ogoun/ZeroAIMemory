@@ -479,7 +479,10 @@ fn init_codex_writes_codex_hooks() {
         130
     );
     assert_eq!(h["hooks"]["SessionStart"][0]["hooks"][0]["timeout"], 15);
-    assert_eq!(h["hooks"]["PreToolUse"][0]["matcher"], "Bash|apply_patch");
+    assert_eq!(
+        h["hooks"]["PreToolUse"][0]["matcher"],
+        "Bash|apply_patch|spawn_agent|wait_agent|wait"
+    );
     assert!(h["hooks"].get("PostToolUseFailure").is_none(), "{h}");
     assert!(
         !out(&o).contains("SetEnvironmentVariable"),
@@ -1060,7 +1063,7 @@ fn init_merges_new_events_idempotent() {
         ours_in(&s, "PostToolUse"),
         [(
             "Read|Write|Edit|MultiEdit|NotebookEdit|Bash|mcp__zeroaimemory__memory_log|\
-             mcp__zeroaimemory__memory_update_entry|mcp__zeroaimemory__memory_write"
+             mcp__zeroaimemory__memory_update_entry|mcp__zeroaimemory__memory_write|Agent|Task"
                 .to_string(),
             "post-tool".to_string()
         )]
@@ -1089,7 +1092,10 @@ fn init_merges_new_events_idempotent() {
     let h = p.json(".codex/hooks.json");
     assert_eq!(
         ours_in(&h, "PostToolUse"),
-        [("Bash|apply_patch".to_string(), "post-tool".to_string())]
+        [(
+            "Bash|apply_patch|spawn_agent|wait_agent|wait".to_string(),
+            "post-tool".to_string()
+        )]
     );
     assert_eq!(
         ours_in(&h, "SubagentStart"),
@@ -1201,7 +1207,7 @@ fn init_replaces_v2_handlers() {
             "PostToolUse",
             vec![(
                 "Read|Write|Edit|MultiEdit|NotebookEdit|Bash|mcp__zeroaimemory__memory_log|\
-                 mcp__zeroaimemory__memory_update_entry|mcp__zeroaimemory__memory_write"
+                 mcp__zeroaimemory__memory_update_entry|mcp__zeroaimemory__memory_write|Agent|Task"
                     .to_string(),
                 "post-tool",
             )],
@@ -1229,7 +1235,10 @@ fn init_replaces_v2_handlers() {
     let h = p.json(".codex/hooks.json");
     assert_eq!(
         ours_in(&h, "PostToolUse"),
-        [("Bash|apply_patch".to_string(), "post-tool".to_string())]
+        [(
+            "Bash|apply_patch|spawn_agent|wait_agent|wait".to_string(),
+            "post-tool".to_string()
+        )]
     );
     assert_eq!(h["hooks"]["Stop"].as_array().unwrap().len(), 1, "{h}");
     assert_eq!(

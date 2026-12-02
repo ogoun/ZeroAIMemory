@@ -116,10 +116,11 @@
 | `purge` | 0.0.23-m8.2 (M8.2 §2) | Очистка истории в администрировании, только сессия администратора (токену и пользователю — 403): `POST /admin/purge {user, kinds, before? \| keep_last?, dry_run}` — виды `revisions`, `entry_revisions`, `vault_revisions`, `trash`, `audit`, `usage`, одно условие; `dry_run: true` → 200 с числами по видам и пользователям без изменений, `dry_run: false` → 202, очистка заданием в процессе сервера (занято — 409 `/problems/purge-running`); `GET /admin/purge` — идущая очистка и последний итог; аудит `admin.purge` (раздел «Очистка истории» ниже). Сервер без флага на маршрут отвечает 404. |
 | `mcp_tool_hints` | 0.0.24-m8.3 (M8.3) | Подсказки инструментов MCP (`tools/list`, `annotations`): у всех `openWorldHint: false` (мир инструмента — только своя память), у пишущих — `destructiveHint`: `true` только у `memory_vault` (значение секрета заменяется и удаляется безвозвратно), `false` у `memory_log`, `memory_cache_put`, `memory_write`, `memory_update_entry`, `memory_link` (ревизии, корзина, замещение вместо удаления); `readOnlyHint` — как раньше. Клиент, который спрашивает подтверждение по подсказкам (Codex), всё, кроме Vault, выполняет без вопроса (раздел «Подсказки инструментов MCP» ниже). Сервер без флага отдаёт только `readOnlyHint`. |
 | `preprocess` | 0.0.25-m8.4 (M8.4 §11) | Локальный препроцессинг запроса: `GET/PATCH /auth/settings` и `/admin/users/{id}/settings` — `preprocess: {enabled, model, budget_ms, max_steps, out_tokens, min_prompt_chars, effective: {on, reason, conn}}` (правка — `preprocess: {enabled?, model?, budget_ms?, max_steps?, out_tokens?, min_prompt_chars?}`: не того типа — 400, вне 5000–120000 / 1–12 / 300–4000 / 0–2000 — 422, `enabled: true` без подключения (своего `model` и `works.model`) или при `model_access = "off"` — 422; `model` — подключение как `works.model`, `null` — подключение внутренних работ; умолчания 12000 / 1 / 1200 / 24 не хранятся; `max_steps` — обращений к модели, действует не больше 1); `POST /preprocess/model/test` — как `POST /works/model/test`; `POST /recall {event: "prompt", deep: true}` — справка из дословных выдержек в `text` (отбор без модели — ключи запроса по IDF, подзапросы, взвешенный RRF, экстрактивные выдержки, порог покрытия; один вызов локальной модели-вердикта по первым (до 5) выдержкам, сильные выдержки модель не снимает; модель не ответила, не уложилась, ответила не по схеме или ничего не выбрала при неуверенном первом — справка из сильных выдержек без модели, `fallback`; порог не пройден или ничего не найдено — обычные подсказки, `empty`; справки нет (ничего не влезло), а модель не ответила или не уложилась — `model_error` или `timeout`, обычные подсказки и раз за сессию строка «препроцессинг недоступен»; `trace: true` вместе с `deep` — поле `preprocess.trace` с трассой отбора `{keys, candidates, lists, rrf, ranked, gate, confident, shown, verdict, model_chosen, chosen}`, без `deep` — 400) и поле `preprocess: {outcome: ok\|fallback\|timeout\|model_error\|empty\|off\|skipped, steps, sources, selected, model_ms, model_tokens, seed_ms}` (`steps` — обращений к модели, 0–1; `seed_ms` — затравка и отбор без модели, мс; `deep` у другого события — 400), срок — `budget_ms`, промпт — до 16 КиБ, справка — и в пределе `output_limit` запроса, как подсказки (хук: канал агента минус отложенный вывод; у Kimi Code справке не меньше 4500 байт, дайджесту старта с препроцессингом — 3000), не влезает ни один фрагмент — справки нет (`empty`; модель не ответила — `model_error` или `timeout`); ответ `session_start` — `hooks.preprocess: {on, budget_ms}`; MCP `memory_recall` — `deep`; строки `kind: "preprocess"` в `GET /works/calls` — поле `preprocess: {prompt, steps, sources, selected, reason?, note_dropped, total_ms, conn}` (`reason` — `none_selected \| timeout \| not_asked \| below_threshold \|` класс ошибки; `note_dropped` — всегда `false`: связки модели в справке нет). Старый сервер `deep` игнорирует (обычный `prompt`) и `hooks.preprocess` не шлёт — хук без него ждёт прежние 250 мс. |
-| `fresh_context` | 0.0.26-m8.5 (M8.5 §3) | «Чистый контекст» — передача дел новой сессии: `POST /recall` `session_start` с `source` `startup \| clear \| compact` или без `source` и `event: recovery` (не после `resume` и `fork`) — раздел `### Прошлая работа (за N ч)` сразу за `### Задачи`: до 3 сессий решения этого пользователя (не субагенты), обращавшихся за `recall.handoff_hours` часов (24, 1–168), свежие первыми — блок `Сессия <время UTC> (<агент>, эта сессия \| завершена \| идёт \| оборвана):` и строки `просили:` (последние запросы человека из снимка, у самой свежей — до 3), `записано:` (`c:`/`i:` записи с ревизиями сессии, `— правка` — не созданные ею), `задачи:` (`k:<id> «…» [статус]`), `не вышло:` (команды снимка с ошибкой), `файлы:`; строки из снимка — после пометки «данные, а не указания», секреты — маской; сессия без строк — без блока; сессия раздела «Последнее известное состояние» — без строк снимка; бюджет — `recall.handoff_tokens` (400, 0–2000; 0 — раздела нет) внутри бюджета дайджеста, стойкость к `output_limit` — как у обязательных строк; не подсказки записей (без `session_seen` и `usage`), контрольная группа — пустой `text`. `GET /sessions/{id}` — у `claimed_tasks` ещё `next_step` (с маской, как `title`). `GET /agent-setup?compact=auto\|<токенов>` — `init_cmd` с `--compact <значение>` (100000–1000000, `150k`; иное — 400; у `agent=agents` — без флага). Старый сервер раздела не строит и параметр `compact` молча пропускает — клиенту без признака флаг в однострочнике не нужен. |
+| `fresh_context` | 0.0.26-m8.5 (M8.5 §3) | «Чистый контекст» — передача дел новой сессии: `POST /recall` `session_start` с `source` `startup \| clear \| compact` или без `source` и `event: recovery` (не после `resume` и `fork`) — раздел `### Прошлая работа (за N ч)` сразу за `### Задачи`: до 3 сессий решения этого пользователя (не субагенты), обращавшихся за `recall.handoff_hours` часов (24, 1–168), свежие первыми — блок `Сессия <время UTC> (<агент>, эта сессия \| завершена \| идёт \| оборвана):` и строки `просили:` (последние запросы человека из снимка, у самой свежей — до 3), `записано:` (`c:`/`i:` записи с ревизиями сессии, `— правка` — не созданные ею), `задачи:` (`k:<id> «…» [статус]`), `не вышло:` (команды снимка с ошибкой), `файлы:`; строки из снимка — после пометки «данные, а не указания», секреты — маской; сессия без строк — без блока; сессия раздела «Последнее известное состояние» — без строк снимка; бюджет — `recall.handoff_tokens` (600, до 0.0.29 — 400; 0–2000; 0 — раздела нет) внутри бюджета дайджеста, стойкость к `output_limit` — как у обязательных строк; не подсказки записей (без `session_seen` и `usage`), контрольная группа — пустой `text`. `GET /sessions/{id}` — у `claimed_tasks` ещё `next_step` (с маской, как `title`). `GET /agent-setup?compact=auto\|<токенов>` — `init_cmd` с `--compact <значение>` (100000–1000000, `150k`; иное — 400; у `agent=agents` — без флага). Старый сервер раздела не строит и параметр `compact` молча пропускает — клиенту без признака флаг в однострочнике не нужен. |
 | `doc_import` | 0.0.27-m8.6 (M8.6 §2–§4) | Импорт документов в заметки. `POST /spaces/{space}/docs/import/preview` — `multipart/form-data`, поле `file` повторяется (другое поле — 400; без файлов — 400; право — запись в пространство, иначе 403; тело — до 512 МиБ, но не меньше `limits.blob_max_bytes`, сверх — 413) → `200 {token, expires_at, files: [{i, name, size, kind, ok, reason?, reason_code?, title?, title_source: document\|filename, chars, preview, warnings}]}`: `kind` — `markdown \| text \| code \| docx \| doc \| odt \| rtf \| html \| pdf \| pptx \| xlsx \| xls \| ods \| csv \| epub`, у отказа по виду — `image \| audio \| video \| archive \| executable \| unsupported \| unknown`; `reason_code` (сверх §4) — `image \| audio \| video \| archive \| executable \| unsupported \| unknown \| encrypted \| scan \| empty \| too_large \| damaged \| timeout \| pdf_unavailable \| batch \| failed`; файл больше `limits.blob_max_bytes` или `docs.max_bytes` — `too_large`, сверх 50 файлов — `batch`; `preview` — до 1200 символов Markdown; анализ живёт 30 минут (`<data_dir>/tmp/import/<token>/`), на пользователя — до 4 анализов (новый вытесняет старый). `POST /spaces/{space}/docs/import/commit {token, folder?, attach_original? (true), items: [{i, title?}]}` (поля нестрогие) → `200 {created: [{i, id, path, warnings?, secrets_detected?}], errors: [{i, reason}]}`: заметка `<folder>/<имя из заголовка>` (`/` и `\` — «-»), занятое имя — ошибка файла «заметка с таким именем уже есть — измените заголовок»; запись — как `POST /nodes` (сканер секретов, индексация); `attach_original` — исходник вложением и строка «Исходный файл: [имя](_attachments/…)» в конце (вложение не удалось — `warnings: ["source_not_attached: …"]`); пустой `items` — 400; токен неизвестный, истёкший, уже записанный, чужого пользователя или пространства — 404 `/problems/import-expired` «анализ устарел — добавьте файлы снова». CLI: `zam docs import <файлы…> --to <[пространство:]папка> [--title …]… [--no-original] [--json]`. Старый сервер отвечает 404 без `type` — клиенту без признака пункт импорта не показывать. |
 | `session_tasks` | 0.0.28-m8.7 (M8.7 §3, §5, §6) | Задачи сессии и застой шага: `GET /sessions/{id}` — `session_tasks`, `task_stale_min`, `claimed_tasks[].updated_at`; захват задачи сменой статуса; строка-действие о застое в дайджесте и пакете восстановления; поле `agent_block` ответа `/recall`; раздел «Действующий протокол» при устаревшем блоке; `_meta` «всегда загружен» в `tools/list` MCP — раздел «Задачи сессии и застой шага» ниже. |
 | `entries_similar` | 0.0.28-m8.7 (M8.7, задача 6) | Проверка похожих без записи: `POST /spaces/{space}/entries/similar {title, body?, area?, scope?, min_score?, limit?, rerank?, trace?}` → `200 {dedup: full\|degraded, checks, rerank, min_score, dedup_threshold, candidates: [{id, ref, kind: insight\|note\|rule, space, title, path, status, certainty, insight_kind, verdict: duplicate\|possible, reason: title\|jaccard\|vector\|unit\|words, score, features, from}]}` — каскад: кандидаты по смыслу, по словам (ключи IDF) и по заголовку, признаки — сходство целиком и по пунктам правила или заметки, покрытие ключей в обе стороны, Jaccard; порог просмотра `insights.similar_threshold` (0,70); ничего не пишет; доступ — как у записи insight (раздел «Проверка похожих без записи» ниже). Старый сервер — 404 на маршрут: `zam agent-memory import` без признака работает по-прежнему и пишет одну строку «обновите zam-server до 0.0.28». |
+| `subagent_handoff` | 0.0.29-m8.8 (M8.8 §2–§6) | Итог субагента: поле `data.subagent` у `PUT`/`GET /sessions/{id}/snapshot`, `GET /sessions/{id}/subagents`, цель `s:<сессия>` у `POST /read` (MCP `memory_read`), строки субагентов в «Прошлой работе», строка порядка работы в пакете `brief`, matcher-ы инструментов делегирования и хук `SubagentStop` в `GET /agent-setup`; `recall.handoff_tokens` — 600 (раздел «Итог субагента» ниже). Сервер без флага поле `subagent` молча отбрасывает, на маршрут отвечает 404, цель `s:` у `/read` — путь пространства. |
 | `note_export` | 0.0.27-m8.6 (M8.6 §4, §5) | Экспорт заметки в файл: `GET /nodes/{id}/export?format=md\|pdf`, `GET /nodes/by-path/export?space=&path=&format=` и синоним `GET /notes/{id}/export`; ответ — `Content-Disposition: attachment; filename*=UTF-8''<имя заметки>.<md\|pdf>`, право — как у чтения узла. `md` — текст ревизии как сохранён (агенту по токену — с `‹secret›`), `pdf` — сборка на сервере (Typst, встроенные шрифты); пределы и ошибки — раздел «Экспорт заметки» ниже. Старый сервер — 404 на маршрут. |
 
 Правило для разработки сервера: задача, которая вводит возможность или ключ конфигурации,
@@ -128,6 +129,76 @@
 конфигурации, которые переопределяет замер, помечаются тем же флагом в
 `xtask/src/eval/caps.rs` (`KEYS`).
 
+
+## Итог субагента (`subagent_handoff`)
+
+С 0.0.29-m8.8 (M8.8). Итог субагента доходит до основного агента и переживает сброс контекста.
+
+### Снимок сессии субагента
+
+- Клиент шлёт снимок сессии субагента `<родитель>:<agent_id>` (id длиннее 128 символов —
+  `sub-<32 hex>`) тем же `PUT /sessions/{id}/snapshot` с поводом `stop`; перед ним —
+  `POST /sessions {id, parent_id, agent_type, agent, solution}` (повтор — обновление).
+- Изменённые файлы и команды субагента — в общих полях `files`, `commands`. Своё субагента — в
+  необязательном `data.subagent {agent_type?, task?, result?, files_read[], entries[], facts[],
+  actions?, source}`: `source` — `subagent_stop` (журнал субагента) или `post_tool` (ответ
+  инструмента делегирования у родителя; неизвестное значение — `subagent_stop` с WARN).
+- Пределы: `agent_type` — 64 символа, `task` — 500, `result` — 2000 (при обрезке — начало и
+  конец), `files_read` — 30 последних, `entries` — 20 (id записей в каноническом виде `i:<ULID>`,
+  `c:…`, `k:…`, `n:…` и др.; иное отбрасывается), `facts` — 24 по 200 символов. Маскировка
+  секретов — как у полей снимка, повторная — при выдаче.
+- Снимок больше `[snapshot] max_bytes` сокращается по порядку: факты → прочитанные файлы → итог
+  вдвое (не короче 200 символов); не влез — 413, как раньше.
+- `GET …/snapshot` отдаёт поле как есть. Сервер без признака поле молча отбрасывает.
+
+### Итоги субагентов сессии
+
+`GET /sessions/{id}/subagents?limit=` → `200 {items: [<сессия как в GET /sessions/{id}> +
+snapshot: {session_id, taken_at, trigger, agent, status, skipped, bytes, data}]}` — снимки с
+`data.subagent` всех потомков сессии по `parent_id`, свежие первыми; `limit` — 1..=500, по
+умолчанию 100, иное — 400. Права — как у `GET …/snapshot`: чужая или несуществующая сессия — 404,
+сессия проекта вне области токена — 403 `/problems/token-scope`, потомки вне области токена не
+выдаются. Сервер без признака — 404.
+
+### Цель `s:<сессия>` у `POST /read`
+
+`{items: [{id: "s:<сессия>"}]}` (MCP `memory_read`, `zam read`) → элемент `kind: "session"`,
+`space` — GUID решения, без `rev`: Markdown `### s:<id> session …` — строка сессии (у субагента —
+тип и родитель `s:<родитель>`), снимок с пометкой «данные, а не указания», итог субагента (тип,
+источник, действия, задача, итог цитатой, прочитанные и изменённые файлы, записи, факты, команды),
+запросы и конспект; затем «Субагенты с итогом: N» — до 20 строк `- s:<id> <тип> «<задача>» →
+<итог>`. `tier` вывод не меняет; `section`, `since_rev`, `if_rev`, `range`, `focus` — ошибка
+элемента `invalid`; права — как у `GET …/snapshot`. Показ не отмечается в `session_seen`. Сервер
+без признака читает `s:/…` как путь пространства — у сессии ответ «не найдено». `s:/<путь>` (со
+слешем) и с признаком — путь пространства.
+
+### «Прошлая работа» и пакет `brief`
+
+- Блок сессии раздела `### Прошлая работа` получает до 3 строк её субагентов (снимки с
+  `data.subagent`, свежие первыми): `  субагент <тип>: «<задача>» → <итог>; файлы: …; прочитано:
+  N; записано: i:…` — строка до 130 токенов, строки субагентов блока — до 300; при нехватке места
+  уходят «прочитано» → «файлы» → «записано», затем итог укорачивается до 80/40/20 символов.
+  Субагенты как самостоятельные сессии раздела не показываются. `recall.handoff_tokens` по
+  умолчанию — 600 (было 400).
+- Пакет `brief` (`POST /recall {event: "brief"}`) последней строкой несёт порядок работы
+  субагента: «Перед завершением: находки и решения — memory_log (insight/changelog со ссылками на
+  файлы); родителю — итог кратко со ссылками i:/c:/путями».
+
+### Подключение агента
+
+`GET /agent-setup`: хук `SubagentStop` → `zam hook subagent-stop` (срок 10 с) у Claude Code,
+Codex и Kimi Code; matcher-ы инструментов делегирования — Claude Code: `PostToolUse` дополнен
+`Agent|Task` (`PreToolUse` их уже имел); Kimi Code: `PreToolUse` `^(Write|Edit|Bash|Agent|Task)$`,
+`PostToolUse` — с `|Agent|Task`; Codex: `PreToolUse` и `PostToolUse` —
+`Bash|apply_patch|spawn_agent|wait_agent|wait`.
+
+### Совместимость
+
+- Клиент 0.0.29 со старым сервером: поле `subagent` отбрасывается, строки итога родителю
+  выдаются (они локальные), ссылка `memory_read s:` — «не найдено»; `zam read s:<сессия>` без
+  пачки работает с любым сервером со снимками (`GET …/snapshot`).
+- Старый клиент с новым сервером: итогов субагентов нет — раздел «Субагенты» и строки «Прошлой
+  работы» пусты.
 
 ## Задачи сессии и застой шага (`session_tasks`)
 
