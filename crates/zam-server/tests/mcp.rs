@@ -5075,7 +5075,16 @@ async fn mcp_recall_schema_has_source_block_timeout() {
             "{d}"
         );
     }
-    // timeout_ms доходит до REST: больше предела — 400
+    // timeout_ms доходит до REST: 0 — 400, больше предела — урезается (M8.8.1)
+    let o = tool(
+        &a,
+        &a.token,
+        &sess(),
+        "memory_recall",
+        json!({"event": "session_start", "timeout_ms": 0}),
+    )
+    .await;
+    assert!(o.is_error && o.text.contains("Ошибка 400"), "{}", o.text);
     let o = tool(
         &a,
         &a.token,
@@ -5084,7 +5093,7 @@ async fn mcp_recall_schema_has_source_block_timeout() {
         json!({"event": "session_start", "timeout_ms": 2001}),
     )
     .await;
-    assert!(o.is_error && o.text.contains("Ошибка 400"), "{}", o.text);
+    assert!(!o.is_error, "{}", o.text);
     ok(
         &a,
         &a.token,

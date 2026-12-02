@@ -3986,15 +3986,16 @@ async fn recall_explicit_brief_waits_max_timeout() {
     assert!(has_timeout_warning(&j), "brief хука — срок 200 мс: {j}");
 }
 
-/// CR-7: `timeout_ms` — 1..=`recall.max_timeout_ms` (по умолчанию 2000), иначе 400; верхний
-/// предел берётся из конфигурации.
+/// CR-7, M8.8.1: `timeout_ms` — от 1; больше `max(recall.max_timeout_ms, recall.timeout_ms)` (по
+/// умолчанию 2000) — урезается до него (M8.7 §2.3: хук шлёт остаток своего срока, до 10 с), 0 и
+/// не число — 400; предел берётся из конфигурации.
 #[tokio::test]
-async fn recall_timeout_ms_over_max_400() {
+async fn recall_timeout_ms_over_max_clamped() {
     let a = api("recall-timeout-max", |c| {
         assert_eq!(c.recall.max_timeout_ms, 2000, "умолчание");
     })
     .await;
-    for bad in [json!(0), json!(2001), json!(-1), json!("x")] {
+    for bad in [json!(0), json!(-1), json!("x")] {
         let r = recall(
             &a,
             &a.token,
@@ -4004,7 +4005,7 @@ async fn recall_timeout_ms_over_max_400() {
         .await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "{bad}: {}", r.text());
     }
-    for good in [1, 2000] {
+    for good in [1, 2000, 2001, 9_900] {
         let r = recall(
             &a,
             &a.token,
@@ -4014,35 +4015,28 @@ async fn recall_timeout_ms_over_max_400() {
         .await;
         assert_eq!(r.status, StatusCode::OK, "{good}: {}", r.text());
     }
-    let a = api("recall-timeout-max-5000", |c| {
-        c.recall.max_timeout_ms = 5000
-    })
-    .await;
-    let r = recall(
-        &a,
-        &a.token,
-        None,
-        json!({"event": "session_start", "timeout_ms": 5000}),
-    )
-    .await;
-    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
-    let r = recall(
-        &a,
-        &a.token,
-        None,
-        json!({"event": "session_start", "timeout_ms": 5001}),
-    )
-    .await;
-    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
+    // урезание, а не принятие: шаг сбора задержан на 2,5 с при пределе 2 с — ответ раньше
+    // задержки и с `recall timeout`
+    {
+        const DELAY_MS: u64 = 2500;
+        let _d = RecallDelay::set(&a, DELAY_MS);
+        let t = Instant::now();
+        let j = ok(
+            &a,
+            &a.token,
+            Some("tc1"),
+            json!({"event": "session_start", "timeout_ms": 9_900}),
+        )
+        .await;
+        let waited = t.elapsed();
+        assert!(waited.as_millis() < u128::from(DELAY_MS), "{waited:?}");
+        assert!(has_timeout_warning(&j), "срок урезан до 2000 мс: {j}");
+    }
     // срок сервера больше предела поля (сетки замера: 60000 при 2000) — предел поля равен
     // сроку сервера: его можно попросить явно (ревью задачи 19, M-3)
     let a = api("recall-timeout-max-60000", |c| c.recall.timeout_ms = 60_000).await;
     assert_eq!(a.st.cfg.recall.max_timeout_ms, 2000);
-    for (t, want) in [
-        (60_000, StatusCode::OK),
-        (2001, StatusCode::OK),
-        (60_001, StatusCode::BAD_REQUEST),
-    ] {
+    for t in [60_000, 2001, 60_001] {
         let r = recall(
             &a,
             &a.token,
@@ -4050,7 +4044,7 @@ async fn recall_timeout_ms_over_max_400() {
             json!({"event": "session_start", "timeout_ms": t}),
         )
         .await;
-        assert_eq!(r.status, want, "{t}: {}", r.text());
+        assert_eq!(r.status, StatusCode::OK, "{t}: {}", r.text());
     }
 }
 

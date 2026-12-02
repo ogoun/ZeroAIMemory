@@ -380,6 +380,37 @@ fn subagent_stop_snapshot_and_handoff() {
     assert_eq!(p.done("p1").len(), 1);
 }
 
+/// Служебный агент Claude Code (здесь — сжатие контекста): `SubagentStop` без `agent_type` и без
+/// `SubagentStart`, журнала на диске нет, итог — конспект сжатия — ни снимка, ни регистрации,
+/// ни строки родителю; запись в журнале хуков.
+#[test]
+fn subagent_stop_skips_compaction_agent() {
+    let _g = serial();
+    let p = Proj::new("compact");
+    let (url, seen_req) = stub();
+    let stop = p.ev(
+        "SubagentStop",
+        "p1",
+        json!({"agent_id": "a0c", "agent_transcript_path": p.repo.join("agent-a0c.jsonl"),
+               "last_assistant_message": "<analysis>\nсводка\n</analysis>\n<summary>\n1. Цель\n</summary>",
+               "stop_hook_active": false}),
+    );
+    let o = p.hook(&url, "subagent-stop", "claude", &stop, &[]);
+    assert!(
+        String::from_utf8_lossy(&o.stdout).trim().is_empty(),
+        "{o:?}"
+    );
+    let reqs = seen(&seen_req);
+    assert!(
+        !reqs
+            .iter()
+            .any(|(_, path, _)| path.starts_with("/api/v1/sessions")),
+        "{reqs:?}"
+    );
+    assert!(p.done("p1").is_empty());
+    assert!(p.log().contains("служебный агент без типа"), "{}", p.log());
+}
+
 /// Возврат к записи (M8.8 §5): Claude Code, действий не меньше `subagent_min_actions`, записей
 /// нет — `decision: block` и ничего не отправлено; второй `SubagentStop` (`stop_hook_active`) —
 /// снимок и строка «не записал находки»; возврат — один раз и на субагента. Codex — без
