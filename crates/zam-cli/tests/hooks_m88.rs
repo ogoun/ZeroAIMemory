@@ -528,6 +528,33 @@ fn fallback_from_agent_response() {
         p.session_file("changed", "p5", ".jsonl").is_some(),
         "очередь изменённых файлов — у родителя"
     );
+    // правка задачи субагентом — в журнал субагента и родителя (задача общая; иначе родителю —
+    // ложное «задача устарела»); прочие записи памяти субагента — только в его журнал
+    for (action, tid) in [("status", "u3"), ("append", "u4")] {
+        let mut upd = p.ev(
+            "PostToolUse",
+            "p5",
+            json!({"tool_name": "mcp__zeroaimemory__memory_update_entry", "tool_use_id": tid,
+                   "tool_input": {"id": "k:01M8", "action": action, "rev": 1},
+                   "tool_response": [{"type": "text", "text": "Обновлено k:01M8"}]}),
+        );
+        upd["agent_id"] = json!("a9");
+        p.hook(DEAD, "post-tool", "claude", &upd, &[]);
+    }
+    let writes = |s: &str| -> Vec<String> {
+        p.events(s)
+            .iter()
+            .filter(|e| e["ev"] == "memory_write")
+            .map(|e| e["kind"].as_str().unwrap_or_default().to_string())
+            .collect()
+    };
+    assert_eq!(writes("p5"), ["task"], "{:?}", p.events("p5"));
+    assert_eq!(
+        writes("p5_a9"),
+        ["task", "update"],
+        "{:?}",
+        p.events("p5_a9")
+    );
     // родитель: `Agent` завершился, итога `SubagentStop` нет
     let ev = agent_done(&p, "p5", "a9", "Почини сборку", "Сборка починена.");
     let c = context(&p.hook(DEAD, "post-tool", "claude", &ev, &[]));

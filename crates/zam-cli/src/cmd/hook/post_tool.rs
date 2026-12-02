@@ -837,6 +837,12 @@ fn success_own(env: &Env, inp: &Input, s: &Settings, tool: &str) -> Output {
         }
         t => {
             if let (Some(id), true, Some(kind)) = (session, journal_on, mcp_write_kind(t, inp)) {
+                // правка задачи субагентом — и в журнал родителя: задача у них общая, иначе
+                // напоминание «задача устарела» у родителя её не увидит **[решение координатора
+                // M8.8]**
+                if let Some(p) = parent.filter(|p| kind == "task" && *p != id) {
+                    mcp_memory_write(env, inp, p, kind.clone());
+                }
                 mcp_memory_write(env, inp, id, kind);
             }
             Output::Empty
