@@ -321,11 +321,12 @@ pub async fn end_session(db: &Db, id: &str, ended: bool) -> Result<bool, StoreEr
     .await
 }
 
-const SESSION_COLS: &str = "id, token_id, solution_guid, area, machine, agent, started_at, \
-                            last_seen_at, ended_at, memory_writes, parent_id, agent_type, \
-                            seen_epoch, holdout";
+pub(crate) const SESSION_COLS: &str = "id, token_id, solution_guid, area, machine, agent, \
+                                       started_at, last_seen_at, ended_at, memory_writes, \
+                                       parent_id, agent_type, seen_epoch, holdout";
 
-fn session_row(r: &rusqlite::Row) -> rusqlite::Result<Session> {
+/// Строка [`Session`] из столбцов [`SESSION_COLS`] (с нулевого).
+pub(crate) fn session_row(r: &rusqlite::Row) -> rusqlite::Result<Session> {
     Ok(Session {
         id: r.get(0)?,
         token_id: r.get(1)?,

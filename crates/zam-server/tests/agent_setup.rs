@@ -369,9 +369,11 @@ async fn agent_setup_hooks_exec_form() {
         // срок хука запроса — 130 с (M8.4 §3: справка препроцессинга)
         "UserPromptSubmit": cmd("prompt", 130),
         "PreToolUse": [{"matcher": "Write|Edit|MultiEdit|NotebookEdit|Bash|Agent|Task", "hooks": [{"type": "command", "command": "zam", "args": ["hook", "pre-tool"], "timeout": 1}]}],
-        "PostToolUse": [{"matcher": "Read|Write|Edit|MultiEdit|NotebookEdit|Bash|mcp__zeroaimemory__memory_log|mcp__zeroaimemory__memory_update_entry|mcp__zeroaimemory__memory_write", "hooks": [{"type": "command", "command": "zam", "args": ["hook", "post-tool"], "timeout": 1}]}],
+        "PostToolUse": [{"matcher": "Read|Write|Edit|MultiEdit|NotebookEdit|Bash|mcp__zeroaimemory__memory_log|mcp__zeroaimemory__memory_update_entry|mcp__zeroaimemory__memory_write|Agent|Task", "hooks": [{"type": "command", "command": "zam", "args": ["hook", "post-tool"], "timeout": 1}]}],
         "PostToolUseFailure": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "zam", "args": ["hook", "post-tool"], "timeout": 5}]}],
         "SubagentStart": cmd("subagent-start", 10),
+        // итог субагента (M8.8 §2.3)
+        "SubagentStop": cmd("subagent-stop", 10),
         "Stop": cmd("checkpoint", 10),
         "PreCompact": cmd("checkpoint", 10),
         "PostCompact": cmd("checkpoint", 10),
@@ -484,8 +486,14 @@ async fn agent_setup_hooks_exec_form() {
     assert_eq!(line("PostToolUse"), "zam hook post-tool --agent codex");
     assert_eq!(line("Stop"), "zam hook checkpoint --agent codex");
     assert_eq!(line("PreCompact"), "zam hook checkpoint --agent codex");
-    assert_eq!(h["PreToolUse"][0]["matcher"], "Bash|apply_patch");
-    assert_eq!(h["PostToolUse"][0]["matcher"], "Bash|apply_patch");
+    assert_eq!(
+        h["PreToolUse"][0]["matcher"],
+        "Bash|apply_patch|spawn_agent|wait_agent|wait"
+    );
+    assert_eq!(
+        h["PostToolUse"][0]["matcher"],
+        "Bash|apply_patch|spawn_agent|wait_agent|wait"
+    );
     assert_eq!(h["PreToolUse"][0]["hooks"][0]["timeout"], 1);
     // M8.7 §2.1: сроки как у Claude Code; `PostToolUse` Codex принимает и ошибку — 5 с
     assert_eq!(h["Stop"][0]["hooks"][0]["timeout"], 10);
@@ -877,6 +885,9 @@ async fn agent_setup_claude_settings_new_events() {
         // M8.7 §4.2: журнал видит правку задачи и заметки через MCP
         "mcp__zeroaimemory__memory_update_entry",
         "mcp__zeroaimemory__memory_write",
+        // M8.8: делегирование — строка итога субагента родителю
+        "Agent",
+        "Task",
     ] {
         assert!(m.split('|').any(|x| x == tool), "{tool}: {m}");
     }
@@ -890,6 +901,8 @@ async fn agent_setup_claude_settings_new_events() {
     assert_eq!(one("PostToolUseFailure")["matcher"], "Bash");
     for (ev, kind, timeout) in [
         ("SessionStart", "session-start", 15),
+        // M8.8 §2.3: итог субагента — снимок его сессии
+        ("SubagentStop", "subagent-stop", 10),
         // M8.4 §3: хук запроса ждёт справку препроцессинга — срок 130 с
         ("UserPromptSubmit", "prompt", 130),
         ("PostToolUseFailure", "post-tool", 5),
@@ -900,7 +913,7 @@ async fn agent_setup_claude_settings_new_events() {
         assert_eq!(g["hooks"][0]["args"], json!(["hook", kind]), "{ev}");
         assert_eq!(g["hooks"][0]["timeout"], timeout, "{ev}");
     }
-    assert_eq!(h.as_object().unwrap().len(), 10, "{h}");
+    assert_eq!(h.as_object().unwrap().len(), 11, "{h}");
 }
 
 /// Codex (M4.5 §11): `PostToolUse` на `Bash|apply_patch` (ошибка и успех — одна команда),
@@ -910,7 +923,10 @@ async fn agent_setup_codex_hooks_new_events() {
     let a = api("agent-setup-codex-events", |_| {}).await;
     let j = setup(&a, &a.token, "agent=codex").await;
     let h = &j["codex_hooks"]["hooks"];
-    assert_eq!(h["PostToolUse"][0]["matcher"], "Bash|apply_patch");
+    assert_eq!(
+        h["PostToolUse"][0]["matcher"],
+        "Bash|apply_patch|spawn_agent|wait_agent|wait"
+    );
     assert_eq!(
         h["PostToolUse"][0]["hooks"][0]["command"],
         "zam hook post-tool --agent codex"
@@ -921,9 +937,18 @@ async fn agent_setup_codex_hooks_new_events() {
     );
     assert_eq!(h["SubagentStart"][0]["hooks"][0]["timeout"], 10);
     assert!(h["SubagentStart"][0].get("matcher").is_none(), "{h}");
-    assert_eq!(h["PreToolUse"][0]["matcher"], "Bash|apply_patch");
+    // M8.8 §2.3: итог субагента
+    assert_eq!(
+        h["SubagentStop"][0]["hooks"][0]["command"],
+        "zam hook subagent-stop --agent codex"
+    );
+    assert_eq!(h["SubagentStop"][0]["hooks"][0]["timeout"], 10);
+    assert_eq!(
+        h["PreToolUse"][0]["matcher"],
+        "Bash|apply_patch|spawn_agent|wait_agent|wait"
+    );
     assert!(h.get("PostToolUseFailure").is_none(), "{h}");
-    assert_eq!(h.as_object().unwrap().len(), 8, "{h}");
+    assert_eq!(h.as_object().unwrap().len(), 9, "{h}");
 }
 
 /// Снимок сессии (M6 §8а, задача 17b): Claude Code — `PostCompact` (конспект сжатия) и
@@ -2297,7 +2322,8 @@ async fn agent_setup_kimi_fragments() {
         let want = match h["event"].as_str().unwrap() {
             "UserPromptSubmit" => 130,
             "SessionStart" => 15,
-            "SubagentStart" | "Stop" | "PreCompact" | "PostCompact" | "SessionEnd" => 10,
+            "SubagentStart" | "SubagentStop" | "Stop" | "PreCompact" | "PostCompact"
+            | "SessionEnd" => 10,
             "PostToolUseFailure" => 5,
             _ => 1,
         };
@@ -2307,10 +2333,11 @@ async fn agent_setup_kimi_fragments() {
     assert_eq!(ev("PostToolUse"), "zam hook post-tool --agent kimi");
     assert_eq!(ev("PostToolUseFailure"), "zam hook post-tool --agent kimi");
     assert_eq!(ev("SubagentStart"), "zam hook subagent-start --agent kimi");
+    assert_eq!(ev("SubagentStop"), "zam hook subagent-stop --agent kimi");
     for e in ["Stop", "PreCompact", "PostCompact", "SessionEnd"] {
         assert_eq!(ev(e), "zam hook checkpoint --agent kimi", "{e}");
     }
-    assert_eq!(hooks.len(), 10, "{text}");
+    assert_eq!(hooks.len(), 11, "{text}");
     let matcher = |e: &str| {
         hooks
             .iter()
@@ -2318,13 +2345,16 @@ async fn agent_setup_kimi_fragments() {
             .and_then(|h| h.get("matcher"))
             .and_then(|m| m.as_str())
     };
-    assert_eq!(matcher("PreToolUse"), Some("^(Write|Edit|Bash)$"));
+    assert_eq!(
+        matcher("PreToolUse"),
+        Some("^(Write|Edit|Bash|Agent|Task)$")
+    );
     // M8.7 §4.2: и правка задачи и заметки через MCP
     assert_eq!(
         matcher("PostToolUse"),
         Some(
             "^(Read|Write|Edit|Bash|mcp__zeroaimemory__memory_log|\
-             mcp__zeroaimemory__memory_update_entry|mcp__zeroaimemory__memory_write)$"
+             mcp__zeroaimemory__memory_update_entry|mcp__zeroaimemory__memory_write|Agent|Task)$"
         )
     );
     assert_eq!(matcher("PostToolUseFailure"), Some("^Bash$"));

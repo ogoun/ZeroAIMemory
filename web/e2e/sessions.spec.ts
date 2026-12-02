@@ -3,6 +3,8 @@
 // в дереве и на странице «Индекс». Данные создаёт агент (токен администратора) через REST.
 // M7.2 (задача 9, §5.8 п. 3): блок «Без сессии» (выдача MCP без сессии агента), субагенты под
 // родителем, на телефоне — карточка вместо списка.
+// M8.8 §6: раздел «Субагенты (N)» карточки сессии — итоги субагентов (задача, итог, файлы,
+// команды, записи — переходом), «итога нет» у субагента без итога; итог в снимке самого субагента.
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
 import { fileURLToPath } from 'node:url';
 import { ADMIN_STATE } from './session';
@@ -330,10 +332,139 @@ test('sessions_unattributed_and_subagents_folded', async ({ page, playwright }) 
   expect(rest, rest.join('\n')).toEqual([]);
 });
 
+/** Сессия `parent` с субагентами (M8.8): `a1` (Explore) — снимок с итогом и запись `n:<заметка>`,
+ * `a2` (Plan) — без снимка (итога нет), внук `a1:b1` — с итогом. Id заметки. */
+async function seedSubagentResults(rc: APIRequestContext, parent: string, script: string): Promise<string> {
+  const a = agent(rc);
+  let r = await a.post('nodes', {
+    space: 'knowledge',
+    path: `E2E/Сессии/Итог ${parent}`,
+    kind: 'note',
+    content: '# Итог субагента\n\nНаходка субагента.\n',
+  });
+  expect(r.status(), await r.text()).toBe(201);
+  const note = ((await r.json()) as { id: string }).id;
+  const bodies = [
+    { id: parent, agent: 'claude-code' },
+    { id: `${parent}:a1`, parent_id: parent, agent_type: 'Explore' },
+    { id: `${parent}:a2`, parent_id: parent, agent_type: 'Plan' },
+    { id: `${parent}:a1:b1`, parent_id: `${parent}:a1`, agent_type: 'general-purpose' },
+  ];
+  for (const b of bodies) {
+    r = await a.post('sessions', b);
+    expect(r.status(), await r.text()).toBe(201);
+  }
+  const put = async (id: string, data: unknown) => {
+    const res = await rc.put(`api/v1/sessions/${encodeURIComponent(id)}/snapshot`, {
+      headers: { Authorization: `Bearer ${env('E2E_ADMIN_TOKEN')}`, 'X-Zam-Session': id },
+      failOnStatusCode: false,
+      data: { taken_at: new Date().toISOString(), trigger: 'stop', agent: 'claude', status: 'complete', skipped: 0, data },
+    });
+    expect(res.status(), await res.text()).toBe(204);
+  };
+  await put(`${parent}:a1`, {
+    files: ['src/found.rs'],
+    commands: [
+      { cmd: 'cargo test -p needle', failed: true },
+      { cmd: 'rg needle', failed: false },
+    ],
+    subagent: {
+      agent_type: 'Explore',
+      task: 'найди все вызовы needle',
+      result: `Нашёл 3 места ${script}: src/a.rs:10, src/b.rs:20.`,
+      files_read: ['src/a.rs', 'src/b.rs'],
+      entries: [`n:${note}`],
+      facts: ['src/a.rs:10'],
+      actions: 12,
+      source: 'subagent_stop',
+    },
+  });
+  await put(`${parent}:a1:b1`, { subagent: { task: 'вложенная задача', result: 'вложенный итог' } });
+  return note;
+}
+
+// M8.8 §6: у родителя — раздел «Субагенты (3)» (все потомки — как строка «Субагенты: 3»), карточка
+// на каждого: тип, задача, итог (текст журнала — как текст), изменённые и прочитанные файлы,
+// неудачные команды, источник, запись — кнопкой с переходом; у субагента без итога — «итога нет»;
+// у внука — родитель; у самого субагента итог — в блоке «Снимок сессии».
+test('session_subagent_results', async ({ page, playwright }) => {
+  const problems = watch(page);
+  page.on('dialog', (d) => {
+    problems.push(`dialog: ${d.message()}`);
+    void d.dismiss();
+  });
+  const rc = await playwright.request.newContext({ baseURL: base() });
+  const parent = 'e2e-sub-results-88';
+  const script = '<script>window.__zamXss = 3</script>';
+  const note = await seedSubagentResults(rc, parent, script);
+
+  await page.goto(`${base()}#/sessions/${encodeURIComponent(parent)}`);
+  const card = page.getByRole('region', { name: `Сессия ${parent}` });
+  await expect(card.locator('[data-card-subagents]')).toContainText('Субагенты: 3');
+  const subs = card.getByRole('region', { name: 'Субагенты' });
+  await expect(subs.getByRole('heading', { name: 'Субагенты (3)' })).toBeVisible();
+  await expect(subs.locator('[data-subagent]')).toHaveCount(3);
+  const a1 = subs.locator(`[data-subagent="${parent}:a1"]`);
+  await expect(a1.locator('h4')).toContainText('Explore');
+  await expect(a1.locator('[data-part="task"]')).toHaveText('найди все вызовы needle');
+  await expect(a1.locator('[data-part="result"]')).toHaveText(`Нашёл 3 места ${script}: src/a.rs:10, src/b.rs:20.`);
+  await expect(a1.locator('[data-part="source"]')).toContainText('итог при завершении субагента · действий 12');
+  await expect(a1.locator('[data-part="files"]')).toHaveText('src/found.rs');
+  await expect(a1.locator('[data-part="read"] li')).toHaveCount(2);
+  await expect(a1.locator('[data-part="failed"]')).toHaveText('cargo test -p needle');
+  await expect(a1.locator('[data-part="facts"]')).toHaveText('src/a.rs:10');
+  await expect(a1.getByRole('heading', { name: 'Прочитанные файлы (2)' })).toBeVisible();
+  await expect(subs.locator(`[data-subagent="${parent}:a2"] [data-no-result]`)).toHaveText('итога нет');
+  const b1 = subs.locator(`[data-subagent="${parent}:a1:b1"]`);
+  await expect(b1).toContainText(`субагент сессии ${parent}:a1`);
+  await expect(b1.locator('[data-part="result"]')).toHaveText('вложенный итог');
+  await expect(subs.locator('script')).toHaveCount(0);
+  expect(await page.evaluate(() => (window as unknown as { __zamXss?: number }).__zamXss)).toBeUndefined();
+  await page.screenshot({ path: `${screens}sessions-subagent-results.png`, fullPage: true });
+
+  // запись итога — переход к ней
+  await a1.getByRole('button', { name: `Открыть запись n:${note}` }).click();
+  await expect(page).toHaveURL(new RegExp(`#/u/[^/]+/s/[^/]+/n/${note}$`));
+  await expect(page.getByRole('heading', { name: 'Итог субагента' }).first()).toBeVisible();
+
+  // карточка самого субагента: итог — в блоке снимка
+  await page.goto(`${base()}#/sessions/${encodeURIComponent(`${parent}:a1`)}`);
+  const own = page.getByRole('region', { name: 'Снимок сессии' }).getByRole('region', { name: 'Итог субагента' });
+  await expect(own.getByRole('heading', { name: 'Итог субагента Explore' })).toBeVisible();
+  await expect(own.locator('[data-part="task"]')).toHaveText('найди все вызовы needle');
+  await expect(own.locator('[data-part="read"] li')).toHaveCount(2);
+  // у субагента — свой субагент: раздел из одной карточки
+  const ownSubs = page.getByRole('region', { name: `Сессия ${parent}:a1` }).getByRole('region', { name: 'Субагенты' });
+  await expect(ownSubs.getByRole('heading', { name: 'Субагенты (1)' })).toBeVisible();
+  await rc.dispose();
+  expect(problems, problems.join('\n')).toEqual([]);
+});
+
 // §5.1 на телефоне: таблицы — в `.table-wrap` (страница вбок не прокручивается), карточка сессии —
 // вместо списка, «← Сессии» и «назад» браузера возвращают список; цели касания — 44 px.
 test.describe('телефон', () => {
   test.use({ viewport: VIEWPORTS.phone, ...touch });
+
+  // M8.8 §6 на телефоне: карточки субагентов — одна под другой, страница вбок не прокручивается,
+  // кнопка записи — цель касания 44 px.
+  test('session_subagent_results_phone', async ({ page, playwright }) => {
+    const problems = watch(page);
+    const rc = await playwright.request.newContext({ baseURL: base() });
+    const parent = 'e2e-sub-results-88-phone';
+    const note = await seedSubagentResults(rc, parent, 'итог');
+    await page.goto(`${base()}#/sessions/${encodeURIComponent(parent)}`);
+    const subs = page.getByRole('region', { name: `Сессия ${parent}` }).getByRole('region', { name: 'Субагенты' });
+    await expect(subs.getByRole('heading', { name: 'Субагенты (3)' })).toBeVisible();
+    const cards = subs.locator('[data-subagent]');
+    await expect(cards).toHaveCount(3);
+    const [first, second] = [await cards.nth(0).boundingBox(), await cards.nth(1).boundingBox()];
+    expect(first && second && second.y >= first.y + first.height - 1, 'карточки одна под другой').toBe(true);
+    expect(await noHorizontalScroll(page), 'горизонтальная прокрутка карточек субагентов').toBe(true);
+    await minTarget(subs.getByRole('button', { name: `Открыть запись n:${note}` }));
+    await page.screenshot({ path: `${screens}sessions-subagent-results-phone.png`, fullPage: true });
+    await rc.dispose();
+    expect(problems, problems.join('\n')).toEqual([]);
+  });
 
   test('sessions_phone_card_replaces_list', async ({ page, playwright }) => {
     const problems = watch(page);

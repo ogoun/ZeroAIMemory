@@ -257,7 +257,10 @@
 //!   Поиск — `mode=brief`, балл ≥ `recall.prompt_min_score`. Повторы не отсекаются (у субагента
 //!   свой контекст); показ учитывается (`usage.source = brief`), кроме записей раздела
 //!   «Файлы» (ревизия неизвестна — `session_seen` не отмечается). От настроек подсказок хуков
-//!   не зависит: хук `subagent-start` гейтится на клиенте;
+//!   не зависит: хук `subagent-start` гейтится на клиенте. Последней строкой (после пустой) —
+//!   порядок работы субагента [`BRIEF_HANDOFF_LINE`] (M8.8 §5, признак `subagent_handoff`): место
+//!   под неё вычитается из бюджета и предела канала до упаковки, если она не дороже половины
+//!   каждого; иначе она выводится, только если влезает (бюджет и предел важнее строки);
 //! - неизвестные поля тела игнорируются (клиент хуков может быть новее); прочие `source` хука
 //!   (`startup | clear | fork`) — обычный дайджест, `source` пишется в журнал DEBUG;
 //! - `output_limit {unit: chars|bytes, max}` (ревью 8a M6, C1) — предел канала хука: весь
@@ -292,7 +295,7 @@
 //!   clear | compact` или без `source` и у `recovery` (не после `resume` и `fork`): недавние
 //!   сессии решения этого пользователя — запросы человека, команды с ошибкой и изменённые файлы
 //!   из снимка, записи `changelog`/`insight` и задачи с ревизиями сессии; бюджет
-//!   `recall.handoff_tokens` (400) внутри дайджеста, окно `recall.handoff_hours` (24), стойкость к
+//!   `recall.handoff_tokens` (600) внутри дайджеста, окно `recall.handoff_hours` (24), стойкость к
 //!   пределу канала — как у обязательных строк; без учёта показа.
 //!
 //! Маршрут — служебный, рядом с `/search` и `/read`: `/recall` пишет только `usage` и
@@ -540,6 +543,10 @@ pub const WARN_TASK_TRUNCATED: &str = "task truncated";
 pub const BRIEF_ENTRIES_MAX: usize = 3;
 /// Терминов в пакете под задачу.
 pub const BRIEF_TERMS_MAX: usize = 5;
+/// Строка порядка работы субагента — последней в пакете `brief` (M8.8 §5): что записать в память
+/// и что вернуть родителю.
+pub const BRIEF_HANDOFF_LINE: &str = "Перед завершением: находки и решения — memory_log \
+     (insight/changelog со ссылками на файлы); родителю — итог кратко со ссылками i:/c:/путями.";
 /// Кандидатов поиска пакета под задачу до отбора видов и балла.
 const BRIEF_SEARCH_TOP_K: usize = 30;
 /// Путей из `task`, проверяемых по индексу ссылок.
@@ -4898,14 +4905,43 @@ pub(crate) async fn recall_with(
     } else {
         pack_limited
     };
+    let cap = zam_store::budget_cap(budget);
+    // пакет субагенту (M8.8 §5): строка порядка работы — последней; место под неё — из бюджета и
+    // предела канала заранее, если она не дороже половины каждого (иначе — только если влезет)
+    let brief_tail = (req.event == Event::Brief).then(|| format!("\n{BRIEF_HANDOFF_LINE}\n"));
+    let (pack_cap, pack_limit) = match &brief_tail {
+        Some(t) if count_tokens(t) * 2 <= cap && limit.is_none_or(|l| l.size(t) * 2 <= l.max) => (
+            cap - count_tokens(t),
+            limit.map(|l| OutputLimit {
+                unit: l.unit,
+                max: l.max - l.size(t),
+            }),
+        ),
+        _ => (cap, limit),
+    };
     let (text, taken) = pack(
         &mut packed,
         &mut picked,
         &rules_short,
         rules_hidden,
-        zam_store::budget_cap(budget),
-        limit,
+        pack_cap,
+        pack_limit,
     );
+    let text = match &brief_tail {
+        Some(t) => {
+            let next = if text.is_empty() {
+                t.trim_start().to_string()
+            } else {
+                format!("{}\n{t}", text.trim_end_matches('\n'))
+            };
+            if count_tokens(&next) <= cap && limit.is_none_or(|l| l.fits(&next)) {
+                next
+            } else {
+                text
+            }
+        }
+        None => text,
+    };
     let rules_tokens = rules_reserved_at(&packed).map_or(0, |ri| {
         count_tokens(&reserved_text(std::slice::from_ref(&packed[ri])))
     });

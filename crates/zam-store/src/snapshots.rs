@@ -14,6 +14,10 @@
 //!   свежая по ревизии ([`session_claimed_task`]): её пишет сервер при `PUT`.
 //! - Передача дел (M8.5 §3 п. 1, раздел «Прошлая работа» дайджеста): недавние сессии решения со
 //!   снимками ([`handoff_sessions`]) и записи, которые они писали ([`session_records`]).
+//! - Итог субагента (M8.8 §2.3): снимок дочерней сессии `<родитель>:<agent_id>` с полем
+//!   `data.subagent` (JSON-объект). Свежие итоги прямых субагентов нескольких сессий — по квоте на
+//!   родителя ([`subagent_handoff`], раздел «Прошлая работа»); итоги всех потомков одной сессии —
+//!   [`subagent_snapshots`] (страница сессии WebUI, цель `s:` у `memory_read`).
 use std::collections::HashMap;
 
 use jiff::Timestamp;
@@ -22,6 +26,7 @@ use serde::Serialize;
 use zam_core::Id;
 use zam_core::snapshot::{SnapStatus, SnapTrigger, SnapshotData};
 
+use crate::sessions::{SESSION_COLS, Session, session_row};
 use crate::time::{conv_err, fmt_ts, ser_ts, ts_at, ts_opt};
 use crate::{Db, StoreError};
 
@@ -476,6 +481,111 @@ pub async fn session_records(
                 at: ts_at(r, 7)?,
             })
         })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    })
+    .await
+}
+
+/// Итог субагента (M8.8 §2.3): сессия субагента и её снимок, в `data` которого есть `subagent`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubagentSnapshot {
+    /// Сессия субагента (`parent_id` — сессия-родитель).
+    pub session: Session,
+    pub snapshot: SnapshotRow,
+}
+
+/// Столбцы [`SESSION_COLS`] с префиксом таблицы `p` (в соединении со снимками совпадают имена
+/// `agent`).
+fn session_cols_of(p: &str) -> String {
+    SESSION_COLS
+        .split(',')
+        .map(|c| format!("{p}.{}", c.trim()))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Столбцы снимка в порядке [`snapshot_row_at`].
+const SNAPSHOT_COLS: &str =
+    "p.session_id, p.taken_at, p.trigger_kind, p.agent, p.status, p.skipped, p.bytes, p.data";
+
+/// Снимок с итогом субагента: `data.subagent` — объект.
+const HAS_SUBAGENT: &str = "json_type(p.data, '$.subagent') = 'object'";
+
+/// Строка [`SubagentSnapshot`]: столбцы сессии ([`session_cols_of`]), затем снимка.
+fn subagent_row(r: &rusqlite::Row) -> rusqlite::Result<SubagentSnapshot> {
+    let n = SESSION_COLS.split(',').count();
+    Ok(SubagentSnapshot {
+        session: session_row(r)?,
+        snapshot: snapshot_row_at(r, n)?,
+    })
+}
+
+/// Итоги прямых субагентов сессий `parents` (дочерние сессии по `parent_id`, без самоссылки) —
+/// снимки с `data.subagent`; на каждого родителя — до `per_parent` свежих (по `taken_at`, затем по
+/// id — порядок однозначен). Порядок ответа — по родителю, внутри — свежие первыми (M8.8 §4).
+pub async fn subagent_handoff(
+    db: &Db,
+    parents: &[String],
+    per_parent: usize,
+) -> Result<Vec<SubagentSnapshot>, StoreError> {
+    if parents.is_empty() || per_parent == 0 {
+        return Ok(Vec::new());
+    }
+    let args: Vec<String> = parents.to_vec();
+    // квота — числом в тексте запроса: параметр-строка сравнивался бы с рангом как TEXT (в SQLite
+    // целое всегда меньше текста)
+    let per_parent = i64::try_from(per_parent).unwrap_or(i64::MAX);
+    // ранг — оконной функцией по родителю: квота каждого родителя одним запросом (частичный
+    // индекс `sessions_parent` берёт `parent_id IN (…)`)
+    let sql = format!(
+        "WITH ranked AS (
+           SELECT s.id AS sid,
+                  row_number() OVER (PARTITION BY s.parent_id
+                                     ORDER BY p.taken_at DESC, p.session_id DESC) AS rn
+           FROM sessions s JOIN session_snapshots p ON p.session_id = s.id
+           WHERE s.parent_id IN ({list}) AND s.id <> s.parent_id AND {HAS_SUBAGENT}
+         )
+         SELECT {cols}, {SNAPSHOT_COLS}
+         FROM ranked r JOIN sessions s ON s.id = r.sid
+              JOIN session_snapshots p ON p.session_id = s.id
+         WHERE r.rn <= {per_parent}
+         ORDER BY s.parent_id, p.taken_at DESC, p.session_id DESC",
+        list = crate::questions::in_list(args.len()),
+        cols = session_cols_of("s"),
+    );
+    db.read(move |c| {
+        let mut st = c.prepare(&sql)?;
+        let rows = st.query_map(params_from_iter(args), subagent_row)?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    })
+    .await
+}
+
+/// Итоги субагентов сессии `root` — всех её потомков по `parent_id` (субагенты и их субагенты, как
+/// `GET /sessions?parent=`; без самой сессии, самоссылка и цикл не зацикливают), только снимки с
+/// `data.subagent`; свежие первыми (по `taken_at`, затем по id), до `limit` (M8.8 §6, цель `s:`).
+pub async fn subagent_snapshots(
+    db: &Db,
+    root: &str,
+    limit: usize,
+) -> Result<Vec<SubagentSnapshot>, StoreError> {
+    let (root, limit) = (root.to_string(), i64::try_from(limit).unwrap_or(i64::MAX));
+    let sql = format!(
+        "WITH RECURSIVE sub(id) AS (
+           SELECT id FROM sessions WHERE parent_id = ?1
+           UNION
+           SELECT s.id FROM sessions s JOIN sub ON s.parent_id = sub.id
+         )
+         SELECT {cols}, {SNAPSHOT_COLS}
+         FROM sessions s JOIN session_snapshots p ON p.session_id = s.id
+         WHERE s.id IN (SELECT id FROM sub) AND s.id <> ?1 AND {HAS_SUBAGENT}
+         ORDER BY p.taken_at DESC, p.session_id DESC
+         LIMIT ?2",
+        cols = session_cols_of("s"),
+    );
+    db.read(move |c| {
+        let mut st = c.prepare(&sql)?;
+        let rows = st.query_map(params![root, limit], subagent_row)?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     })
     .await

@@ -90,6 +90,7 @@ impl Case {
             max_bytes: MAX,
             summary: None,
             min_len: None,
+            subagent: None,
         }
     }
 
@@ -1835,5 +1836,418 @@ fn cli_snapshot_kimi_wire() {
         String::from_utf8_lossy(&o.stderr).contains("kimi"),
         "{}",
         String::from_utf8_lossy(&o.stderr)
+    );
+}
+
+// ------------------------------------------- M8.8: журнал субагента (итог в снимке)
+
+/// Ссылка записи памяти в ответах инструментов записи.
+const REF: &str = "01M8T77K1GEW5V1KD0WC0XGFB0";
+
+/// Параметры снимка в режиме субагента (тип — `Explore`, источник — `SubagentStop`).
+fn sub_opts(c: &Case, agent: AgentKind, last: Option<&str>) -> TakeOpts {
+    let mut o = c.opts(agent, &format!("{SESSION}:a7f3"));
+    o.trigger = SnapTrigger::Stop;
+    o.subagent = Some(snapshot::subagent::SubOpts {
+        agent_id: Some("a7f3".into()),
+        agent_type: Some("Explore".into()),
+        last_message: last.map(str::to_string),
+        ..Default::default()
+    });
+    o
+}
+
+/// Запись журнала субагента Claude Code (`subagents/agent-<id>.jsonl`): `isSidechain: true`,
+/// `sessionId` родителя, `agentId` субагента.
+fn claude_sub(c: &Case, kind: &str, content: serde_json::Value) -> String {
+    let role = if kind == "user" { "user" } else { "assistant" };
+    let mut v = serde_json::json!({
+        "parentUuid": null,
+        "isSidechain": true,
+        "agentId": "a7f3",
+        "type": kind,
+        "message": {"role": role, "content": content},
+        "uuid": "00000000-0000-4000-9000-0000000000f1",
+        "timestamp": "2026-01-01T00:00:00.000Z",
+        "cwd": c.root,
+        "sessionId": SESSION,
+        "version": "2.1.314",
+    });
+    let results = v["message"]["content"]
+        .as_array()
+        .is_some_and(|a| a.iter().any(|b| b["type"] == "tool_result"));
+    if results {
+        v["toolUseResult"] = serde_json::json!({});
+    }
+    v.to_string()
+}
+
+fn tool_use(id: &str, name: &str, input: serde_json::Value) -> serde_json::Value {
+    serde_json::json!([{"type": "tool_use", "id": id, "name": name, "input": input}])
+}
+
+fn tool_result(id: &str, text: &str) -> serde_json::Value {
+    serde_json::json!([{"type": "tool_result", "tool_use_id": id,
+                        "content": [{"type": "text", "text": text}]}])
+}
+
+/// M8.8: журнал субагента Claude Code (`isSidechain: true`, `sessionId` родителя) — в режиме
+/// субагента берётся целиком: задача — первый запрос, действия — вызовы инструментов
+/// (`SubagentHandback` — не действие), прочитанные файлы — `Read` и `sed -n`, запись — ссылка из
+/// ответа `memory_log`, итог — отчёт `SubagentHandback` (сильнее `last_assistant_message`), факты
+/// итога. Обычный снимок тот же файл пропускает (записи субагента).
+#[test]
+fn claude_subagent_journal_result() {
+    let c = Case::new("sub-claude");
+    let a = c.root.join("src/a.rs").to_string_lossy().into_owned();
+    let handback = format!("Итог: журнал читают src/a.rs:12 и src/b.rs; записал i:{REF}.");
+    let lines = [
+        claude_sub(&c, "user", "Найди, где читается журнал сессии".into()),
+        claude_sub(
+            &c,
+            "assistant",
+            serde_json::json!([{"type": "text", "text": "Начинаю."},
+                               {"type": "tool_use", "id": "t1", "name": "Read",
+                                "input": {"file_path": a}}]),
+        ),
+        claude_sub(&c, "user", tool_result("t1", "fn a() {}")),
+        claude_sub(
+            &c,
+            "assistant",
+            tool_use(
+                "t2",
+                "Bash",
+                serde_json::json!({"command": "sed -n '1,40p' src/b.rs"}),
+            ),
+        ),
+        claude_sub(&c, "user", tool_result("t2", "fn b() {}")),
+        claude_sub(
+            &c,
+            "assistant",
+            tool_use(
+                "t3",
+                "mcp__zeroaimemory__memory_log",
+                serde_json::json!({"kind": "insight", "title": "x"}),
+            ),
+        ),
+        claude_sub(
+            &c,
+            "user",
+            tool_result(
+                "t3",
+                &format!("Записано i:{REF} insight/discovery «x» rev1"),
+            ),
+        ),
+        claude_sub(
+            &c,
+            "assistant",
+            tool_use(
+                "t4",
+                "SubagentHandback",
+                serde_json::json!({"message": handback}),
+            ),
+        ),
+        claude_sub(
+            &c,
+            "assistant",
+            serde_json::json!([{"type": "text", "text": "Готово."}]),
+        ),
+    ];
+    let p = c.journal(&[], &lines);
+    let s = snapshot::take(&p, &sub_opts(&c, AgentKind::Claude, Some("Готово."))).expect("снимок");
+    let sub = s.data.subagent.as_ref().expect("subagent");
+    assert_eq!(sub.agent_type.as_deref(), Some("Explore"));
+    assert_eq!(
+        sub.task.as_deref(),
+        Some("Найди, где читается журнал сессии")
+    );
+    assert_eq!(sub.actions, Some(3));
+    assert_eq!(sub.files_read, ["src/a.rs", "src/b.rs"]);
+    assert_eq!(sub.entries, [format!("i:{REF}")]);
+    assert_eq!(sub.result.as_deref(), Some(handback.as_str()));
+    assert!(
+        sub.facts.contains(&"src/a.rs:12".to_string()),
+        "{:?}",
+        sub.facts
+    );
+    assert_eq!(s.data.commands.len(), 1, "{:?}", s.data.commands);
+    // обычный снимок сессии: записи субагента (`isSidechain`) — мимо
+    let s = c.take(AgentKind::Claude, SESSION, &p);
+    assert!(s.data.subagent.is_none());
+    assert!(s.data.prompts.is_empty() && s.data.commands.is_empty());
+}
+
+/// Запись журнала Codex `{timestamp, type, payload}`.
+fn codex_rec(kind: &str, payload: serde_json::Value) -> String {
+    serde_json::json!({"timestamp": "2026-01-01T00:00:00.000Z", "type": kind,
+                       "payload": payload})
+    .to_string()
+}
+
+/// Вызов инструмента Codex (`function_call`, аргументы — строкой JSON).
+fn codex_call(id: &str, name: &str, args: serde_json::Value) -> String {
+    codex_rec(
+        "response_item",
+        serde_json::json!({"type": "function_call", "name": name,
+                           "arguments": args.to_string(), "call_id": id}),
+    )
+}
+
+/// M8.8: журнал субагента Codex (свой `rollout-*.jsonl`): файлы — командой чтения оболочки,
+/// запись — ответ MCP `mcp_tool_call_end` (ответ с ошибкой — не запись), итог — последний
+/// `agent_message`.
+#[test]
+fn codex_subagent_journal_result() {
+    let c = Case::new("sub-codex");
+    let ok_text = format!("Записано i:{REF} insight/gotcha «a»");
+    let err_text = format!("Записано i:{SESSION}");
+    let last = format!("Модуль a исправен; записал i:{REF}.");
+    let lines = [
+        codex_rec(
+            "session_meta",
+            serde_json::json!({"id": "00000000-0000-4000-8000-0000000000c2",
+                               "cwd": c.root, "originator": "codex_cli_rs"}),
+        ),
+        codex_rec(
+            "event_msg",
+            serde_json::json!({"type": "user_message", "message": "Проверь модуль a"}),
+        ),
+        codex_call(
+            "c1",
+            "exec_command",
+            serde_json::json!({"cmd": "cat src/a.rs"}),
+        ),
+        codex_rec(
+            "response_item",
+            serde_json::json!({"type": "function_call_output", "call_id": "c1",
+                               "output": "Exit code: 0\nOutput:\nfn a() {}"}),
+        ),
+        codex_call(
+            "c2",
+            "mcp__zeroaimemory__memory_log",
+            serde_json::json!({"kind": "insight"}),
+        ),
+        codex_rec(
+            "event_msg",
+            serde_json::json!({"type": "mcp_tool_call_end", "call_id": "c2",
+                               "result": {"Ok": {"content": [{"type": "text", "text": ok_text}],
+                                                 "isError": false}}}),
+        ),
+        codex_call(
+            "c3",
+            "mcp__zeroaimemory__memory_log",
+            serde_json::json!({"kind": "insight"}),
+        ),
+        codex_rec(
+            "event_msg",
+            serde_json::json!({"type": "mcp_tool_call_end", "call_id": "c3",
+                               "result": {"Err": err_text}}),
+        ),
+        codex_rec(
+            "event_msg",
+            serde_json::json!({"type": "agent_message", "message": "Промежуточный ответ."}),
+        ),
+        codex_rec(
+            "event_msg",
+            serde_json::json!({"type": "agent_message", "message": last}),
+        ),
+    ];
+    let p = c.journal(&[], &lines);
+    let s = snapshot::take(&p, &sub_opts(&c, AgentKind::Codex, None)).expect("снимок");
+    let sub = s.data.subagent.as_ref().expect("subagent");
+    assert_eq!(sub.task.as_deref(), Some("Проверь модуль a"));
+    assert_eq!(sub.actions, Some(3));
+    assert_eq!(sub.files_read, ["src/a.rs"]);
+    assert_eq!(sub.entries, [format!("i:{REF}")]);
+    assert_eq!(sub.result.as_deref(), Some(last.as_str()));
+}
+
+/// Событие цикла субагента Kimi Code `agent-1`.
+fn kimi_sub_ev(event: serde_json::Value) -> String {
+    serde_json::json!({"type": "context.append_loop_event", "agentId": "agent-1",
+                       "event": event, "time": 1_795_912_760_000u64})
+    .to_string()
+}
+
+/// M8.8: журнал субагента Kimi Code — `agents/<id>/wire.jsonl` сессии родителя
+/// ([`snapshot::kimi::find_agent_wire`]: по id; без id — свежий журнал агента, не `main`);
+/// строки `agentId: main` — мимо; `Read` и `head` — прочитанные файлы; части ответа одного шага
+/// (`content.part`, один `stepUuid`) — один итог.
+#[test]
+fn kimi_subagent_wire_result() {
+    let c = Case::new("sub-kimi");
+    let main = kimi_wire(&c, "session_s", &[]);
+    let dir = main.parent().unwrap().parent().unwrap().join("agent-1");
+    std::fs::create_dir_all(&dir).unwrap();
+    let shown = c.root.join("src/c.rs").to_string_lossy().into_owned();
+    let lines = [
+        r#"{"type":"metadata","protocol_version":"1.5"}"#.to_string(),
+        r#"{"type":"turn.prompt","agentId":"agent-1","input":[{"type":"text","text":"Найди конфиг"}],"origin":{"kind":"system_trigger"},"time":1795912760000}"#.to_string(),
+        r#"{"type":"turn.prompt","agentId":"main","input":[{"type":"text","text":"чужой запрос"}],"origin":{"kind":"user"},"time":1795912760001}"#.to_string(),
+        kimi_sub_ev(serde_json::json!({"type": "tool.call", "toolCallId": "k1", "name": "Read",
+                                       "args": {"path": "src/c.rs"},
+                                       "display": {"path": shown}})),
+        kimi_sub_ev(serde_json::json!({"type": "tool.call", "toolCallId": "k2", "name": "Bash",
+                                       "args": {"command": "head -n 5 src/d.rs"}})),
+        kimi_sub_ev(serde_json::json!({"type": "tool.result", "toolCallId": "k2",
+                                       "result": {"output": "x"}})),
+        kimi_sub_ev(serde_json::json!({"type": "content.part", "stepUuid": "s3",
+                                       "part": {"type": "text", "text": "Конфиг — src/c.rs:7"}})),
+        kimi_sub_ev(serde_json::json!({"type": "content.part", "stepUuid": "s3",
+                                       "part": {"type": "text", "text": "и src/d.rs."}})),
+    ];
+    let wire = dir.join("wire.jsonl");
+    std::fs::write(&wire, lines.join("\n") + "\n").unwrap();
+    let home = c.dir.join("kimi");
+    assert_eq!(
+        snapshot::kimi::find_agent_wire(&home, "session_s", Some("agent-1")),
+        Some(wire.clone())
+    );
+    assert_eq!(
+        snapshot::kimi::find_agent_wire(&home, "session_s", None),
+        Some(wire.clone())
+    );
+    assert_eq!(
+        snapshot::kimi::find_agent_wire(&home, "session_s", Some("../main")),
+        None
+    );
+    let s = snapshot::take(&wire, &sub_opts(&c, AgentKind::Kimi, None)).expect("снимок");
+    assert_eq!(s.data.prompts, ["Найди конфиг"]);
+    let sub = s.data.subagent.as_ref().expect("subagent");
+    assert_eq!(sub.task.as_deref(), Some("Найди конфиг"));
+    assert_eq!(sub.actions, Some(2));
+    assert_eq!(sub.files_read, ["src/c.rs", "src/d.rs"]);
+    assert_eq!(
+        sub.result.as_deref(),
+        Some("Конфиг — src/c.rs:7\nи src/d.rs.")
+    );
+    assert_eq!(s.data.commands.len(), 1, "{:?}", s.data.commands);
+}
+
+/// M8.8: снимок субагента в пределе — поле `subagent` маскируется (секрет в итоге) и
+/// сокращается (итог — вдвое, списки), снимок укладывается в предел.
+#[test]
+fn subagent_masked_and_limited() {
+    let key = ["sk-", "ant-", "api03-", &"A".repeat(40)].concat();
+    let data = SnapshotData {
+        files: vec!["src/a.rs".into()],
+        subagent: Some(zam_core::snapshot::SubagentData {
+            result: Some(format!("ключ {key} и {}", "итог ".repeat(4000))),
+            files_read: (0..200).map(|i| format!("src/f{i}.rs")).collect(),
+            ..Default::default()
+        }),
+        ..SnapshotData::default()
+    };
+    let snap = Snapshot {
+        trigger: SnapTrigger::Stop,
+        agent: AgentKind::Claude,
+        status: SnapStatus::Complete,
+        skipped: 0,
+        session_hint: None,
+        scan_depth_capped: false,
+        format_version: None,
+        data,
+    };
+    let s = snapshot::mask_and_limit(snap, 4096);
+    let json = serde_json::to_string(&s.data).unwrap();
+    assert!(json.len() <= 4096, "{}", json.len());
+    assert!(!json.contains(&key), "секрет в снимке");
+    let sub = s.data.subagent.as_ref().unwrap();
+    assert!(sub.result.as_deref().is_some_and(|r| !r.is_empty()));
+    assert_eq!(s.data.files, ["src/a.rs"]);
+}
+
+/// Снимок сессии субагента в ответе сервера (M8.8, поле `data.subagent`).
+const SUB_REPLY: &str = r#"{"session_id":"p1:a7","taken_at":"2026-12-02T10:00:00Z",
+"trigger":"stop","agent":"claude","status":"complete","skipped":0,"bytes":512,
+"data":{"files":["src/a.rs"],"commands":[{"cmd":"cargo test","failed":true}],
+"subagent":{"agent_type":"Explore","task":"Найди чтение журнала\nвторая строка задачи",
+"result":"Нашёл 2 места.\nsrc/a.rs:12\nsrc/b.rs:40","files_read":["src/a.rs","src/b.rs"],
+"entries":["i:01M8T77K1GEW5V1KD0WC0XGFB0"],"facts":["src/a.rs:12","src/b.rs:40"],
+"actions":14,"source":"subagent_stop"}}}"#;
+
+/// M8.8: `zam sessions show <сессия субагента>` — итог субагента коротко (тип, действия,
+/// источник, задача первой строкой, итог, прочитанные файлы, записи, факты); `zam read
+/// s:<сессия>` — тот же текст (`GET /sessions/{id}/snapshot`, id в пути закодирован), `--json` —
+/// ответ как есть; `--rev` к снимку — код 6; снимка нет — код 5.
+#[test]
+fn sessions_show_and_read_subagent_snapshot() {
+    let c = Case::new("cli-sub-show");
+    let (url, seen) = common::stub_body(std::sync::Arc::new(
+        |_: &str, p: &str, _: usize, _: &serde_json::Value| {
+            if p == "/api/v1/sessions/p1%3Aa7/snapshot" {
+                (200, SUB_REPLY.to_string(), Duration::ZERO)
+            } else {
+                (
+                    404,
+                    r#"{"status":404,"detail":"нет снимка"}"#.to_string(),
+                    Duration::ZERO,
+                )
+            }
+        },
+    ));
+    let zam = |args: &[&str]| {
+        let home = c.dir.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        common::zam_cmd()
+            .env("ZAM_URL", &url)
+            .env("ZAM_TOKEN", "zam_x")
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .current_dir(&c.root)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let o = zam(&["sessions", "show", "p1:a7"]);
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let shown = String::from_utf8_lossy(&o.stdout).into_owned();
+    let want = "снимок сессии p1:a7 · 2026-12-02 10:00:00 UTC · stop · complete · 512 байт\n\
+                субагент Explore · действий 14 · subagent_stop\n\
+                задача субагента: Найди чтение журнала\n\
+                итог:\n  Нашёл 2 места.\n  src/a.rs:12\n  src/b.rs:40\n\
+                прочитано (2): src/a.rs, src/b.rs\n\
+                записи: i:01M8T77K1GEW5V1KD0WC0XGFB0\n\
+                факты: src/a.rs:12; src/b.rs:40\n\
+                файлы (1):\n  - src/a.rs\n\
+                команды (1):\n  - [ошибка] cargo test\n";
+    assert_eq!(shown, want);
+    let o = zam(&["read", "s:p1:a7"]);
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&o.stdout), shown);
+    let o = zam(&["read", "s:p1:a7", "--json"]);
+    assert_eq!(o.status.code(), Some(0));
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(v["data"]["subagent"]["actions"], 14);
+    let o = zam(&["read", "s:p1:a7", "--rev", "2"]);
+    assert_eq!(
+        o.status.code(),
+        Some(6),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let o = zam(&["read", "s:p1:none"]);
+    assert_eq!(o.status.code(), Some(5));
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("снимка сессии p1:none нет"),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert!(
+        seen_of(&seen)
+            .iter()
+            .all(|(m, p, _)| m == "GET" && p.ends_with("/snapshot")),
+        "{:?}",
+        seen_of(&seen)
     );
 }

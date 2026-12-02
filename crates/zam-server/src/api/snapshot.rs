@@ -40,6 +40,24 @@
 //!   находке маскирует сам, отвечает `warnings: ["secrets_masked"]` и пишет WARN без текста и без
 //!   id сессии; упор сканера в предел повторов — ещё `secrets_scan_depth`. Правила флагов команд
 //!   (`zam_secrets::mask_flags`) здесь не применяются — их находки уже замаскированы клиентом.
+//! - **Итог субагента** (M8.8 §2.3, признак `subagent_handoff`; снимок дочерней сессии
+//!   `<родитель>:<agent_id>`, поле `data.subagent` — [`zam_core::snapshot::SubagentData`]): те же
+//!   пределы ([`limits`]), усечение, невидимые символы и повторная маскировка, что у полей снимка —
+//!   числом остаются последние прочитанные файлы, записи и факты; длиной — начало типа и задачи,
+//!   начало **и конец** итога (середина — «…»), хвост пути, начало факта. Тип и задача — одной
+//!   строкой (переводы строк и управляющие символы — пробелом и прочь), пустые — поля нет.
+//!   `entries` — только ссылки на записи и заметки (`i|c|r|t|k|q|p|w|e|n:<id>` с корректным id;
+//!   id — в каноническом виде, повторы — один раз), иное отбрасывается (DEBUG без значения).
+//!   Неизвестный `source` (клиент новее сервера) — по умолчанию (`subagent_stop`) с WARN, а не 400
+//!   **[решение исполнителя M8.8]**. Изменённые файлы и команды субагента — в общих полях
+//!   `files`, `commands`.
+//! - **Общий предел размера** `snapshot.max_bytes` (тело после маскировки и `task_id` сервера):
+//!   снимок с итогом субагента, переросший предел (пустые поля по умолчанию, которых клиент не
+//!   прислал, `task_id`, маска длиннее секрета), сокращается
+//!   в однозначном порядке ([`fit_subagent`]) — факты итога (старые первыми), прочитанные файлы
+//!   (старые первыми), затем итог (начало и конец) вдвое, не короче [`RESULT_MIN_CHARS`]; не влез
+//!   и так — 413 **[решение исполнителя M8.8]**: итог субагента — дополнение к снимку, его части
+//!   уходят раньше, чем снимок целиком. Снимок без итога — как прежде (413).
 //! - **Не обращение сессии**: маршрут — вне `memory_routes` и без `touch_from_request`, поэтому
 //!   `PUT` не меняет ни `last_seen_at`, ни `memory_writes` (снимок `SessionEnd` и догоняющий
 //!   снимок не делают сессию живой). Работа до ответа — разбор, скан и одна запись SQLite.
@@ -99,7 +117,9 @@ use jiff::{SignedDuration, Timestamp};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use zam_core::Id;
-use zam_core::snapshot::{SnapCommand, SnapStatus, SnapTrigger, SnapshotData, limits};
+use zam_core::snapshot::{
+    SnapCommand, SnapStatus, SnapTrigger, SnapshotData, SubagentData, SubagentSource, limits,
+};
 use zam_search::recall::{HINT_PREFIX, one_line};
 use zam_search::truncate_marked;
 use zam_store::{
@@ -143,6 +163,9 @@ const PROMPT_CHARS: usize = 300;
 /// Строка списка набирается из стольких последних элементов (пределы §8а — до 20; больше квота
 /// строки не вместит).
 const LIST_SCAN: usize = 32;
+/// Итог субагента при сокращении под предел размера снимка ([`fit_subagent`]) — не короче,
+/// символов.
+pub const RESULT_MIN_CHARS: usize = 200;
 
 /// Тело `PUT` (тело клиента `PutBody`, задача 17b). `data` — сырой JSON: даты и `task_id`
 /// разбираются отдельно ([`client_data`]), чтобы неверное поле не стоило снимка целиком.
@@ -177,6 +200,15 @@ fn client_data(raw: Value) -> Result<SnapshotData, ApiError> {
         }
     };
     m.remove("task_id");
+    // итог субагента (M8.8): неизвестный источник (клиент новее сервера) — по умолчанию, а не 400
+    if let Some(Value::Object(sub)) = m.get_mut("subagent")
+        && sub.get("source").is_some_and(|v| {
+            !v.is_null() && serde_json::from_value::<SubagentSource>(v.clone()).is_err()
+        })
+    {
+        sub.remove("source");
+        tracing::warn!("снимок сессии: неизвестный источник итога субагента — по умолчанию");
+    }
     let mut dates: [Option<String>; 2] = [None, None];
     for (slot, key) in dates.iter_mut().zip(DATE_FIELDS) {
         let Some(v) = m.remove(key).filter(|v| !v.is_null()) else {
@@ -281,7 +313,7 @@ fn is_hidden(c: char) -> bool {
 
 /// Текст без управляющих и невидимых символов ([`is_hidden`]); разделители строк и абзацев
 /// Юникода — обычным переводом строки.
-fn strip_hidden(s: &str) -> String {
+pub(crate) fn strip_hidden(s: &str) -> String {
     s.chars()
         .filter(|c| !is_hidden(*c))
         .map(|c| match c {
@@ -318,6 +350,21 @@ fn tail_bytes(s: &mut String, max: usize) {
     }
 }
 
+/// Начало и конец текста не длиннее `max` символов: середина — «…» (итог субагента, M8.8 §2.3:
+/// вывод обычно в конце, а постановка — в начале).
+pub(crate) fn head_tail_chars(s: &mut String, max: usize) {
+    let n = s.chars().count();
+    if n <= max {
+        return;
+    }
+    let keep = max.saturating_sub(1);
+    let tail = keep / 2;
+    let head = keep - tail;
+    let h: String = s.chars().take(head).collect();
+    let t: String = s.chars().skip(n - tail).collect();
+    *s = format!("{h}…{t}");
+}
+
 /// Последние `max` элементов.
 fn keep_last<T>(v: &mut Vec<T>, max: usize) {
     if v.len() > max {
@@ -325,18 +372,71 @@ fn keep_last<T>(v: &mut Vec<T>, max: usize) {
     }
 }
 
+/// Ссылка на запись или заметку итога субагента (M8.8 §2.3) в каноническом виде: буква записи
+/// журнала (`i|c|r|t|k|q|p|w|e`) или `n` и корректный id; иное — `None`.
+pub(crate) fn entry_ref(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.chars().count() > limits::ENTRY_CHARS {
+        return None;
+    }
+    let (k, id) = raw.split_once(':')?;
+    if k != "n" && !zam_store::is_entry_ref_letter(k) {
+        return None;
+    }
+    let id: Id = id.trim().parse().ok()?;
+    Some(format!("{k}:{id}"))
+}
+
+/// Записи итога субагента: только корректные ссылки ([`entry_ref`]) без повторов, порядок клиента
+/// (свежие последними); отброшенные — DEBUG без значений.
+fn valid_entries(raw: Vec<String>) -> Vec<String> {
+    let total = raw.len();
+    let mut out: Vec<String> = Vec::with_capacity(total);
+    for r in raw {
+        if let Some(e) = entry_ref(&r)
+            && !out.contains(&e)
+        {
+            out.push(e);
+        }
+    }
+    if out.len() < total {
+        tracing::debug!(
+            dropped = total - out.len(),
+            "снимок сессии: неверные ссылки и повторы записей субагента отброшены"
+        );
+    }
+    out
+}
+
+/// Тип и задача субагента — одной строкой; пустое — поля нет.
+fn one_line_opt(v: &mut Option<String>) {
+    *v = v.as_deref().map(one_line).filter(|s| !s.is_empty());
+}
+
 /// Число элементов — в пределах §8а (последние); невидимые символы убраны. До скана секретов.
+/// Итог субагента (M8.8): записи — только корректные ссылки, тип и задача — одной строкой.
 fn cap_counts(d: &mut SnapshotData) {
     keep_last(&mut d.prompts, limits::PROMPTS_MAX);
     keep_last(&mut d.files, limits::FILES_MAX);
     keep_last(&mut d.commands, limits::COMMANDS_MAX);
+    if let Some(s) = d.subagent.as_mut() {
+        s.entries = valid_entries(std::mem::take(&mut s.entries));
+        keep_last(&mut s.entries, limits::ENTRIES_MAX);
+        keep_last(&mut s.files_read, limits::FILES_READ_MAX);
+        keep_last(&mut s.facts, limits::FACTS_MAX);
+    }
     for t in text_fields(d) {
         *t = strip_hidden(t);
     }
+    if let Some(s) = d.subagent.as_mut() {
+        one_line_opt(&mut s.agent_type);
+        one_line_opt(&mut s.task);
+    }
 }
 
-/// Длина элементов — в пределах §8а (начало запроса и команды, хвост конспекта и пути). После
-/// скана секретов.
+/// Длина элементов — в пределах §8а (начало запроса и команды, хвост конспекта и пути); у итога
+/// субагента (M8.8) — начало типа, задачи и факта, начало и конец итога, хвост пути. После скана
+/// секретов.
 fn cap_lengths(d: &mut SnapshotData) {
     if let Some(s) = d.compact_summary.as_mut() {
         tail_bytes(s, limits::SUMMARY_BYTES);
@@ -350,15 +450,82 @@ fn cap_lengths(d: &mut SnapshotData) {
     for c in &mut d.commands {
         head_chars(&mut c.cmd, limits::COMMAND_CHARS);
     }
+    if let Some(s) = d.subagent.as_mut() {
+        if let Some(t) = s.agent_type.as_mut() {
+            head_chars(t, limits::AGENT_TYPE_CHARS);
+        }
+        if let Some(t) = s.task.as_mut() {
+            head_chars(t, limits::TASK_CHARS);
+        }
+        if let Some(r) = s.result.as_mut() {
+            head_tail_chars(r, limits::RESULT_CHARS);
+        }
+        for f in &mut s.files_read {
+            tail_chars_marked(f, limits::FILE_CHARS);
+        }
+        for f in &mut s.facts {
+            head_chars(f, limits::FACT_CHARS);
+        }
+    }
 }
 
-/// Все текстовые поля снимка.
+/// Текстовые поля итога субагента (записи — проверенные ссылки, в маске не нуждаются).
+fn subagent_text(s: &mut SubagentData) -> impl Iterator<Item = &mut String> {
+    s.agent_type
+        .iter_mut()
+        .chain(s.task.iter_mut())
+        .chain(s.result.iter_mut())
+        .chain(s.files_read.iter_mut())
+        .chain(s.facts.iter_mut())
+}
+
+/// Все текстовые поля снимка (с M8.8 — и итога субагента).
 fn text_fields(d: &mut SnapshotData) -> impl Iterator<Item = &mut String> {
     d.compact_summary
         .iter_mut()
         .chain(d.prompts.iter_mut())
         .chain(d.files.iter_mut())
         .chain(d.commands.iter_mut().map(|c| &mut c.cmd))
+        .chain(d.subagent.iter_mut().flat_map(subagent_text))
+}
+
+/// Размер записи снимка — всё тело в том виде, как его хранит сервер (после маскировки), байт.
+fn stored_bytes(row: &SnapshotRow) -> Result<usize, ApiError> {
+    Ok(serde_json::to_vec(&json!({
+        "taken_at": zam_store::time::fmt_ts(row.taken_at),
+        "trigger": row.trigger,
+        "agent": row.agent,
+        "status": row.status,
+        "skipped": row.skipped,
+        "data": row.data,
+    }))
+    .map_err(|e| ApiError::Internal(e.to_string()))?
+    .len())
+}
+
+/// Снимок в пределе `max` байт (M8.8, см. модуль): у итога субагента по порядку — факты (старые
+/// первыми), прочитанные файлы (старые первыми), итог вдвое (начало и конец, не короче
+/// [`RESULT_MIN_CHARS`]); размер после сокращения. Без итога и при переросте после всех шагов —
+/// размер как есть (вызывающий отвечает 413).
+fn fit_subagent(row: &mut SnapshotRow, max: usize) -> Result<usize, ApiError> {
+    loop {
+        let bytes = stored_bytes(row)?;
+        let Some(s) = row.data.subagent.as_mut().filter(|_| bytes > max) else {
+            return Ok(bytes);
+        };
+        let result_len = s.result.as_deref().map_or(0, |r| r.chars().count());
+        if !s.facts.is_empty() {
+            s.facts.remove(0);
+        } else if !s.files_read.is_empty() {
+            s.files_read.remove(0);
+        } else if result_len > RESULT_MIN_CHARS
+            && let Some(r) = s.result.as_mut()
+        {
+            head_tail_chars(r, (result_len / 2).max(RESULT_MIN_CHARS));
+        } else {
+            return Ok(bytes);
+        }
+    }
 }
 
 /// Повторная маскировка всех текстовых полей снимка: число полей с находками и признак упора
@@ -447,17 +614,9 @@ pub async fn put(
         bytes: 0,
         data,
     };
-    // размер записи — всё тело в том виде, как его хранит сервер (после маскировки)
-    let bytes = serde_json::to_vec(&json!({
-        "taken_at": zam_store::time::fmt_ts(row.taken_at),
-        "trigger": row.trigger,
-        "agent": row.agent,
-        "status": row.status,
-        "skipped": row.skipped,
-        "data": row.data,
-    }))
-    .map_err(|e| ApiError::Internal(e.to_string()))?
-    .len();
+    // размер записи — всё тело в том виде, как его хранит сервер (после маскировки); итог
+    // субагента сверх предела сокращается (M8.8, [`fit_subagent`])
+    let bytes = fit_subagent(&mut row, max)?;
     if bytes > max {
         return Err(too_large());
     }
@@ -676,7 +835,7 @@ fn defuse_inline(s: &str) -> String {
 
 /// Строка конспекта: [`defuse_inline`] и ведущие `#` (заголовок — и внутри цитаты) и ограждение
 /// кода — обратной чертой.
-fn defuse_line(line: &str) -> String {
+pub(crate) fn defuse_line(line: &str) -> String {
     let body = line.trim_start();
     let indent = &line[..line.len() - body.len()];
     let esc = if body.starts_with('#') || body.starts_with("```") || body.starts_with("~~~") {

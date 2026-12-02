@@ -742,7 +742,10 @@ fn code_section(t: &str) -> Option<String> {
     let start = t.find("### Код\n")?;
     let rest = &t[start..];
     let end = rest[1..].find("\n### ").map_or(rest.len(), |i| i + 1);
-    Some(rest[..end].trim_end().to_string())
+    // раздел кончается и пустой строкой: за ней — строка порядка работы субагента (M8.8 §5)
+    let sec = &rest[..end];
+    let sec = sec.find("\n\n").map_or(sec, |i| &sec[..i]);
+    Some(sec.trim_end().to_string())
 }
 
 #[tokio::test]

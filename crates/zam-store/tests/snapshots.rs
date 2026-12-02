@@ -225,3 +225,93 @@ async fn digest_snapshot_skips_ended_sessions() {
         .unwrap();
     assert_eq!(pick(Some("C")).await.as_deref(), Some("D"));
 }
+
+/// Сессия субагента `id` родителя `parent`.
+async fn child(db: &Db, id: &str, parent: &str) {
+    let s = SessionTouch {
+        id: id.into(),
+        parent_id: Some(parent.into()),
+        agent_type: Some("Explore".into()),
+        ..SessionTouch::default()
+    };
+    touch_session(db, &s).await.unwrap();
+}
+
+/// Снимок сессии `id` в `at`; `result` — итог субагента (`None` — снимок без итога).
+async fn sub_snap(db: &Db, id: &str, at: &str, result: Option<&str>) {
+    let mut r = row(id, at, SnapTrigger::Stop);
+    r.data.subagent = result.map(|t| zam_core::snapshot::SubagentData {
+        result: Some(t.into()),
+        ..Default::default()
+    });
+    put_snapshot(db, &r).await.unwrap();
+}
+
+/// Итоги субагентов (M8.8): прямые дети нескольких родителей — по квоте на родителя, свежие
+/// первыми, только снимки с `subagent`; все потомки одной сессии — с внуками, без самой сессии и
+/// без зацикливания; предел.
+#[tokio::test]
+async fn subagent_snapshots_by_parent_and_tree() {
+    use zam_store::{subagent_handoff, subagent_snapshots};
+    let (_dd, db) = db("subagents").await;
+    for p in ["p1", "p2", "p3"] {
+        session(&db, p).await;
+    }
+    for (id, parent, at, res) in [
+        ("p1:a", "p1", "2026-11-05T10:00:00Z", Some("a")),
+        ("p1:b", "p1", "2026-11-05T10:02:00Z", Some("b")),
+        ("p1:c", "p1", "2026-11-05T10:01:00Z", Some("c")),
+        ("p1:d", "p1", "2026-11-05T10:03:00Z", None),
+        ("p2:a", "p2", "2026-11-05T09:00:00Z", Some("p2a")),
+        ("p1:b:x", "p1:b", "2026-11-05T10:05:00Z", Some("внук")),
+    ] {
+        child(&db, id, parent).await;
+        sub_snap(&db, id, at, res).await;
+    }
+    child(&db, "p1:e", "p1").await; // без снимка
+    let got = subagent_handoff(&db, &["p1".into(), "p2".into(), "p3".into()], 2)
+        .await
+        .unwrap();
+    let ids: Vec<&str> = got.iter().map(|s| s.session.id.as_str()).collect();
+    assert_eq!(ids, ["p1:b", "p1:c", "p2:a"]);
+    assert_eq!(got[0].session.parent_id.as_deref(), Some("p1"));
+    assert_eq!(got[0].session.agent_type.as_deref(), Some("Explore"));
+    let res = got[0]
+        .snapshot
+        .data
+        .subagent
+        .as_ref()
+        .unwrap()
+        .result
+        .as_deref();
+    assert_eq!(res, Some("b"));
+    assert!(subagent_handoff(&db, &[], 2).await.unwrap().is_empty());
+    assert!(
+        subagent_handoff(&db, &["p1".into()], 0)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let tree = subagent_snapshots(&db, "p1", 10).await.unwrap();
+    let ids: Vec<&str> = tree.iter().map(|s| s.session.id.as_str()).collect();
+    assert_eq!(ids, ["p1:b:x", "p1:b", "p1:c", "p1:a"]);
+    let ids: Vec<String> = subagent_snapshots(&db, "p1", 2)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|s| s.session.id)
+        .collect();
+    assert_eq!(ids, ["p1:b:x", "p1:b"]);
+    // цикл родителей не зацикливает обход; сама сессия — не свой потомок
+    child(&db, "c1", "c2").await;
+    child(&db, "c2", "c1").await;
+    sub_snap(&db, "c1", "2026-11-05T11:00:00Z", Some("c1")).await;
+    sub_snap(&db, "c2", "2026-11-05T11:01:00Z", Some("c2")).await;
+    let ids: Vec<String> = subagent_snapshots(&db, "c1", 10)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|s| s.session.id)
+        .collect();
+    assert_eq!(ids, ["c2"]);
+}

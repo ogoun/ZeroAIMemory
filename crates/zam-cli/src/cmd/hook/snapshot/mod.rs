@@ -22,6 +22,14 @@
 //! журнала, первые [`HEAD_LINE_MAX`] байт, тем же чтением, что первая строка Codex), `ended_at` —
 //! последней строки хвоста ([`line_time`]); обе — в потоке снимка и в его сроке.
 //!
+//! **Режим субагента** (M8.8 §2.3, [`TakeOpts::subagent`]): журнал субагента (`agent_transcript_path`
+//! входа `SubagentStop`, у Kimi Code — `agents/<id>/wire.jsonl`, [`kimi::find_agent_wire`]) тем же
+//! адаптером, но без отсечки записей субагента (`isSidechain` Claude, `agentId` Kimi) и без
+//! фильтра сессии; адаптер дополнительно ведёт сборщик итога ([`subagent::Collector`]: действия,
+//! прочитанные файлы, записи памяти, последний ответ), и в снимок идёт поле `subagent`
+//! ([`subagent::complete`]: тип, задача, итог, факты). Журнала нет — снимок из одних сведений входа
+//! хука. Предфильтр режима шире ([`AgentKind::prefilter_sub`]): ответы модели.
+//!
 //! Форматы агентов знают только адаптеры; ядро (`zam_core::snapshot`) — нейтральный снимок.
 //! Модуль не зависит от остального клиента (`crate::…`): его исходник подключают и тесты
 //! (`tests/snapshot.rs`).
@@ -29,6 +37,7 @@
 mod claude;
 mod codex;
 pub mod kimi;
+pub mod subagent;
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -37,7 +46,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
-use zam_core::snapshot::{SnapCommand, SnapStatus, SnapTrigger, SnapshotData};
+use zam_core::snapshot::{SnapCommand, SnapStatus, SnapTrigger, SnapshotData, limits};
 
 pub use claude::ClaudeAdapter;
 pub use codex::CodexAdapter;
@@ -135,11 +144,26 @@ impl AgentKind {
         }
     }
 
-    fn adapter(self, root: &Path, session: &str) -> Box<dyn TranscriptAdapter> {
+    /// Предфильтр режима субагента: и ответы модели (итог без отчёта), и результаты инструментов
+    /// (записи памяти).
+    pub fn prefilter_sub(self) -> &'static [&'static str] {
         match self {
-            AgentKind::Claude => Box::new(ClaudeAdapter::new(root, session)),
-            AgentKind::Codex => Box::new(CodexAdapter::new(root)),
-            AgentKind::Kimi => Box::new(KimiAdapter::new(root, session)),
+            AgentKind::Claude => &claude::PREFILTER_SUB,
+            AgentKind::Codex => &codex::PREFILTER_SUB,
+            AgentKind::Kimi => &kimi::PREFILTER_SUB,
+        }
+    }
+
+    fn adapter(
+        self,
+        root: &Path,
+        session: &str,
+        sub: Option<&subagent::SubOpts>,
+    ) -> Box<dyn TranscriptAdapter> {
+        match self {
+            AgentKind::Claude => Box::new(ClaudeAdapter::new(root, session).subagent(sub)),
+            AgentKind::Codex => Box::new(CodexAdapter::new(root).subagent(sub)),
+            AgentKind::Kimi => Box::new(KimiAdapter::new(root, session).subagent(sub)),
         }
     }
 }
@@ -199,6 +223,9 @@ pub struct TakeOpts {
     /// Журнал короче — снимок не нужен ([`Taken::Skipped`]): `Stop` без роста, догоняющий снимок
     /// без новых записей. Проверка — в потоке, в сроке (§8а: весь ввод-вывод в срок).
     pub min_len: Option<u64>,
+    /// Режим субагента (M8.8, см. модуль): журнал — субагента, в снимок идёт поле `subagent`;
+    /// журнала нет — снимок из одних этих сведений.
+    pub subagent: Option<subagent::SubOpts>,
 }
 
 /// Итог [`take_ext`].
@@ -280,6 +307,26 @@ fn build(path: &Path, o: &TakeOpts, start: Instant) -> Taken {
         .as_ref()
         .and_then(|_| read_tail(path, o.tail_kb as usize * 1024, soft, o.agent));
     let Some(tail) = tail else {
+        // субагент без журнала (запасной путь, журнал не найден) — снимок из сведений входа
+        if let Some(sub) = &o.subagent {
+            let mut data = SnapshotData::default();
+            subagent::complete(&mut data, sub);
+            let snap = Snapshot {
+                trigger: o.trigger,
+                agent: o.agent,
+                status: if meta.is_some() {
+                    SnapStatus::Partial
+                } else {
+                    SnapStatus::Complete
+                },
+                skipped: 0,
+                session_hint: None,
+                scan_depth_capped: false,
+                format_version: None,
+                data,
+            };
+            return Taken::Snap(Box::new(mask_and_limit(snap, o.max_bytes)), len);
+        }
         // журнала нет — снимок из конспекта входа хука, если он есть
         let Some(summary) = summary else {
             return if meta.is_some() {
@@ -304,8 +351,12 @@ fn build(path: &Path, o: &TakeOpts, start: Instant) -> Taken {
         return Taken::Snap(Box::new(mask_and_limit(snap, o.max_bytes)), 0);
     };
     let mut late = tail.late;
-    let mut adapter = o.agent.adapter(&o.root, &o.session);
-    let filters = o.agent.prefilter();
+    let mut adapter = o.agent.adapter(&o.root, &o.session, o.subagent.as_ref());
+    let filters = if o.subagent.is_some() {
+        o.agent.prefilter_sub()
+    } else {
+        o.agent.prefilter()
+    };
     let passes = |s: &str| filters.iter().any(|f| s.contains(f));
     let mut skipped = 0u32;
     // первая строка файла (`session_meta` Codex) вне окна — до хвоста; адаптер решает, его ли она
@@ -351,6 +402,9 @@ fn build(path: &Path, o: &TakeOpts, start: Instant) -> Taken {
     let mut data = adapter.finish();
     if let Some(t) = summary {
         data.compact_summary = Some(t.to_string());
+    }
+    if let Some(sub) = &o.subagent {
+        subagent::complete(&mut data, sub);
     }
     // даты сессии (M7.6 §9.4 п. 5): первая строка журнала со временем — из головы, последняя —
     // из хвоста; хвост прочитан с начала файла — голова в нём же
@@ -514,8 +568,13 @@ fn head_line(mut b: Vec<u8>) -> Option<(String, bool)> {
 /// (запросы 5 × 500 символов, файлы 20, команды 10 × 200 символов первой строки, конспект
 /// ≤ 8 КиБ — [`summary_tail`]); если сериализованный снимок с запасом [`ENVELOPE_RESERVE`] всё
 /// ещё больше `max_bytes`, сокращаются по шагам: команды (с самых старых), запросы (с самых
-/// старых), конспект (с начала), файлы (с самых старых, сверх §8а — иначе предел недостижим).
-/// Сокращение второго шага — статус `partial`.
+/// старых), конспект (с начала), факты итога субагента (с конца), прочитанные им файлы (с самых
+/// старых), его итог (вдвое, начало и конец), файлы (с самых старых, сверх §8а — иначе предел
+/// недостижим). Сокращение второго шага — статус `partial`.
+///
+/// Итог субагента (M8.8, [`limits`]): тип — 64 символа, задача — 500, итог — 2000 (начало и
+/// конец, [`subagent::head_tail`]), прочитанные файлы — 30 последних без повторов, записи — 20
+/// первых по 64 символа, факты — 24 по 200; маскируется каждое поле.
 pub fn mask_and_limit(mut s: Snapshot, max_bytes: usize) -> Snapshot {
     let mut capped = s.scan_depth_capped;
     let mut mask = |t: &str| -> String {
@@ -570,6 +629,60 @@ pub fn mask_and_limit(mut s: Snapshot, max_bytes: usize) -> Snapshot {
         .as_deref()
         .map(|t| summary_tail(&mask(tail_bytes(t, SUMMARY_WINDOW)), SUMMARY_BYTES))
         .filter(|t| !t.is_empty());
+    if let Some(sub) = d.subagent.as_mut() {
+        let one = |t: &str, n: usize, m: &mut dyn FnMut(&str) -> String| {
+            trunc_chars(first_line(&m(head_chars(t, n + MASK_MARGIN))), n)
+        };
+        sub.agent_type = sub
+            .agent_type
+            .as_deref()
+            .map(|t| one(t, limits::AGENT_TYPE_CHARS, &mut mask))
+            .filter(|t| !t.is_empty());
+        sub.task = sub
+            .task
+            .as_deref()
+            .map(|t| {
+                trunc_chars(
+                    mask(head_chars(t, limits::TASK_CHARS + MASK_MARGIN)).trim(),
+                    limits::TASK_CHARS,
+                )
+            })
+            .filter(|t| !t.is_empty());
+        sub.result = sub
+            .result
+            .as_deref()
+            .map(|t| subagent::head_tail(mask(t).trim(), limits::RESULT_CHARS))
+            .filter(|t| !t.is_empty());
+        let mut read: Vec<String> = Vec::new();
+        for f in sub.files_read.drain(..) {
+            read.retain(|x| x != &f);
+            read.push(f);
+        }
+        keep_last(&mut read, limits::FILES_READ_MAX);
+        sub.files_read = read
+            .iter()
+            .map(|f| {
+                trunc_chars(
+                    &mask(head_chars(f, PROMPT_CHARS + MASK_MARGIN)),
+                    limits::FILE_CHARS,
+                )
+            })
+            .collect();
+        sub.entries.truncate(limits::ENTRIES_MAX);
+        sub.entries = sub
+            .entries
+            .iter()
+            .map(|e| one(e, limits::ENTRY_CHARS, &mut mask))
+            .filter(|e| !e.is_empty())
+            .collect();
+        sub.facts.truncate(limits::FACTS_MAX);
+        sub.facts = sub
+            .facts
+            .iter()
+            .map(|f| one(f, limits::FACT_CHARS, &mut mask))
+            .filter(|f| !f.is_empty())
+            .collect();
+    }
     s.scan_depth_capped = capped;
 
     let budget = max_bytes.saturating_sub(ENVELOPE_RESERVE);
@@ -591,6 +704,17 @@ pub fn mask_and_limit(mut s: Snapshot, max_bytes: usize) -> Snapshot {
             let rest = tail_bytes(&t, keep);
             if !rest.is_empty() {
                 d.compact_summary = Some(rest.to_string());
+            }
+        } else if let Some(sub) = d.subagent.as_mut().filter(|x| !x.facts.is_empty()) {
+            sub.facts.pop();
+        } else if let Some(sub) = d.subagent.as_mut().filter(|x| !x.files_read.is_empty()) {
+            sub.files_read.remove(0);
+        } else if let Some(sub) = d.subagent.as_mut().filter(|x| x.result.is_some()) {
+            // итог — вдвое, с началом и концом; совсем короткий — без итога
+            let r = sub.result.take().unwrap_or_default();
+            let n = r.chars().count() / 2;
+            if n >= 16 {
+                sub.result = Some(subagent::head_tail(&r, n));
             }
         } else if !d.files.is_empty() {
             d.files.remove(0);

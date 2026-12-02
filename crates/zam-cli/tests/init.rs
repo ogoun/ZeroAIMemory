@@ -255,6 +255,8 @@ fn init_creates_solution_block_hooks_mcp() {
         // M8.4 §3: хук запроса ждёт справку препроцессинга — срок 130 с
         ("UserPromptSubmit", 130),
         ("PostToolUseFailure", 5),
+        // M8.8: итог субагента
+        ("SubagentStop", 10),
         ("Stop", 10),
         ("PreCompact", 10),
     ] {
@@ -477,7 +479,10 @@ fn init_codex_writes_codex_hooks() {
         130
     );
     assert_eq!(h["hooks"]["SessionStart"][0]["hooks"][0]["timeout"], 15);
-    assert_eq!(h["hooks"]["PreToolUse"][0]["matcher"], "Bash|apply_patch");
+    assert_eq!(
+        h["hooks"]["PreToolUse"][0]["matcher"],
+        "Bash|apply_patch|spawn_agent|wait_agent|wait"
+    );
     assert!(h["hooks"].get("PostToolUseFailure").is_none(), "{h}");
     assert!(
         !out(&o).contains("SetEnvironmentVariable"),
@@ -1045,8 +1050,8 @@ fn ours_in(s: &Value, ev: &str) -> Vec<(String, String)> {
 }
 
 /// M4.5 §11: `zam init` пишет новые события (Claude — `PostToolUse` успеха, `SubagentStart`,
-/// `pre-tool` на `Agent|Task`; Codex — `PostToolUse` `Bash|apply_patch`, `SubagentStart`);
-/// повторный запуск ничего не меняет.
+/// `pre-tool` на `Agent|Task`; Codex — `PostToolUse` `Bash|apply_patch`, `SubagentStart`; M8.8 —
+/// `SubagentStop` у обоих); повторный запуск ничего не меняет.
 #[test]
 fn init_merges_new_events_idempotent() {
     let (url, tok) = start("m45-events");
@@ -1058,7 +1063,7 @@ fn init_merges_new_events_idempotent() {
         ours_in(&s, "PostToolUse"),
         [(
             "Read|Write|Edit|MultiEdit|NotebookEdit|Bash|mcp__zeroaimemory__memory_log|\
-             mcp__zeroaimemory__memory_update_entry|mcp__zeroaimemory__memory_write"
+             mcp__zeroaimemory__memory_update_entry|mcp__zeroaimemory__memory_write|Agent|Task"
                 .to_string(),
             "post-tool".to_string()
         )]
@@ -1068,6 +1073,11 @@ fn init_merges_new_events_idempotent() {
         ours_in(&s, "SubagentStart"),
         [(String::new(), "subagent-start".to_string())]
     );
+    assert_eq!(
+        ours_in(&s, "SubagentStop"),
+        [(String::new(), "subagent-stop".to_string())]
+    );
+    assert_eq!(s["hooks"]["SubagentStop"][0]["hooks"][0]["timeout"], 10);
     assert_eq!(
         ours_in(&s, "PreToolUse"),
         [(
@@ -1082,7 +1092,10 @@ fn init_merges_new_events_idempotent() {
     let h = p.json(".codex/hooks.json");
     assert_eq!(
         ours_in(&h, "PostToolUse"),
-        [("Bash|apply_patch".to_string(), "post-tool".to_string())]
+        [(
+            "Bash|apply_patch|spawn_agent|wait_agent|wait".to_string(),
+            "post-tool".to_string()
+        )]
     );
     assert_eq!(
         ours_in(&h, "SubagentStart"),
@@ -1092,6 +1105,11 @@ fn init_merges_new_events_idempotent() {
         h["hooks"]["SubagentStart"][0]["hooks"][0]["command"],
         "zam hook subagent-start --agent codex"
     );
+    assert_eq!(
+        h["hooks"]["SubagentStop"][0]["hooks"][0]["command"],
+        "zam hook subagent-stop --agent codex"
+    );
+    assert_eq!(h["hooks"]["SubagentStop"][0]["hooks"][0]["timeout"], 10);
     // повторный запуск — те же файлы байт в байт
     let before = p.snapshot();
     let o = p.init(&["--agent", "both", "--yes"], "");
@@ -1189,7 +1207,7 @@ fn init_replaces_v2_handlers() {
             "PostToolUse",
             vec![(
                 "Read|Write|Edit|MultiEdit|NotebookEdit|Bash|mcp__zeroaimemory__memory_log|\
-                 mcp__zeroaimemory__memory_update_entry|mcp__zeroaimemory__memory_write"
+                 mcp__zeroaimemory__memory_update_entry|mcp__zeroaimemory__memory_write|Agent|Task"
                     .to_string(),
                 "post-tool",
             )],
@@ -1199,6 +1217,7 @@ fn init_replaces_v2_handlers() {
             vec![("Bash".to_string(), "post-tool")],
         ),
         ("SubagentStart", vec![(String::new(), "subagent-start")]),
+        ("SubagentStop", vec![(String::new(), "subagent-stop")]),
         ("Stop", vec![(String::new(), "checkpoint")]),
         ("PreCompact", vec![(String::new(), "checkpoint")]),
     ] {
@@ -1216,7 +1235,10 @@ fn init_replaces_v2_handlers() {
     let h = p.json(".codex/hooks.json");
     assert_eq!(
         ours_in(&h, "PostToolUse"),
-        [("Bash|apply_patch".to_string(), "post-tool".to_string())]
+        [(
+            "Bash|apply_patch|spawn_agent|wait_agent|wait".to_string(),
+            "post-tool".to_string()
+        )]
     );
     assert_eq!(h["hooks"]["Stop"].as_array().unwrap().len(), 1, "{h}");
     assert_eq!(
@@ -2655,7 +2677,8 @@ fn init_kimi_agents_md_mcp_and_user_hooks() {
     );
     let doc: toml::Table = toml::from_str(&text).unwrap();
     let hooks = doc["hooks"].as_array().unwrap();
-    assert_eq!(hooks.len(), 11, "{text}");
+    // наши — по таблице Kimi (11, M8.8 — с `SubagentStop`) и чужой `my-guard`
+    assert_eq!(hooks.len(), 12, "{text}");
     assert_eq!(hooks[0]["command"].as_str(), Some("my-guard"));
     let ours = hooks
         .iter()
@@ -2665,7 +2688,7 @@ fn init_kimi_agents_md_mcp_and_user_hooks() {
                 .is_some_and(|c| c.starts_with("zam hook ") && c.ends_with(" --agent kimi"))
         })
         .count();
-    assert_eq!(ours, 10, "{text}");
+    assert_eq!(ours, 11, "{text}");
     // M8.4 §3: срок хука запроса — 130 с; прочие наши — по таблице M8.7 §2.1 (1–15 с)
     for h in hooks.iter().filter(|h| {
         h["command"]
@@ -2737,7 +2760,7 @@ fn init_kimi_agents_md_mcp_and_user_hooks() {
     let o = init_kimi(&p, &kimi, &["--yes"], "");
     ok(&o);
     let doc: toml::Table = toml::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
-    assert_eq!(doc["hooks"].as_array().unwrap().len(), 10);
+    assert_eq!(doc["hooks"].as_array().unwrap().len(), 11);
     assert!(!bak.exists());
 
     // битый config.toml — код 1, ничего не записано

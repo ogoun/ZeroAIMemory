@@ -3365,8 +3365,8 @@ fn pre_dead(p: &Proj, ev: &Value) -> Output {
 }
 
 /// `pre-tool` на `Agent`/`Task` пишет запуск в очередь: тип (нет — `general-purpose`) и первые
-/// 2000 символов задачи; вывода нет. Выключенный `pre_tool` очередь не гасит, выключенный
-/// `subagent_start` — гасит.
+/// 2000 символов задачи; вывода нет. Выключенный `pre_tool` очередь не гасит; гасят выключенные
+/// вместе `subagent_start` и `subagent_handoff` (M8.8: задачу берёт и `subagent-stop`).
 #[test]
 fn pre_tool_agent_queues_spawn() {
     let _g = serial();
@@ -3395,7 +3395,14 @@ fn pre_tool_agent_queues_spawn() {
     assert_eq!(spawns(&p, "sq").len(), 3);
     std::fs::write(&cfg, "[hooks]\nsubagent_start = false\n").unwrap();
     pre_dead(&p, &spawn_ev(&p, "sq", "Agent", Some("Plan"), "четвёртая"));
-    assert_eq!(spawns(&p, "sq").len(), 3);
+    assert_eq!(spawns(&p, "sq").len(), 4);
+    std::fs::write(
+        &cfg,
+        "[hooks]\nsubagent_start = false\nsubagent_handoff = false\n",
+    )
+    .unwrap();
+    pre_dead(&p, &spawn_ev(&p, "sq", "Agent", Some("Plan"), "пятая"));
+    assert_eq!(spawns(&p, "sq").len(), 4);
 }
 
 /// До 8 записей (старейшие отбрасываются); запись старше 10 минут не выдаётся и удаляется;

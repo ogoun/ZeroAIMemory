@@ -18,6 +18,10 @@
 //!
 //! Ключ `subagent_start` выключен — тишина и без сети (запись очереди берётся всё равно, чтобы
 //! не досталась следующему субагенту). Сервер недоступен, тайм-аут, нет сессии — тишина.
+//!
+//! M8.8: взятая задача — и в `subtask-<сессия субагента>.json` для `subagent-stop` (итог
+//! субагента с его задачей, [`super::subagent_stop::save_task`]); у Kimi Code — тоже, если во
+//! входе есть `agent_id` (без него задачу возьмёт из очереди сам `subagent-stop`).
 use serde_json::{Value, json};
 
 use super::cache;
@@ -79,9 +83,24 @@ pub fn run(env: &Env, inp: &Input, s: &Settings) -> Output {
     // у `UserPromptSubmit`) — только журнал сессии; без пакета, сессии субагента и учёта
     // **[решение исполнителя M8]**
     if env.agent == super::Agent::Kimi {
+        if let Some(id) = agent_id.as_deref()
+            && let Some(sp) = cache::take_spawn(env, session, &agent_type)
+        {
+            let sub = subagent_session_id(session, id);
+            super::subagent_stop::save_task(env, &sub, &agent_type, &sp.task);
+        }
         return Output::Empty;
     }
     let spawn = cache::take_spawn(env, session, &agent_type);
+    // задача — и для `subagent-stop` (M8.8): итог субагента с его задачей
+    if let (Some(id), Some(sp)) = (agent_id.as_deref(), spawn.as_ref()) {
+        super::subagent_stop::save_task(
+            env,
+            &subagent_session_id(session, id),
+            &agent_type,
+            &sp.task,
+        );
+    }
     if !s.on(Kind::SubagentStart) {
         return Output::Empty;
     }

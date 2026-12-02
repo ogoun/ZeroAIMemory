@@ -18,12 +18,23 @@
 //!   (задачи с её ревизиями — со статусом), «не вышло» (команды снимка с ошибкой), «файлы»
 //!   (изменённые файлы снимка). Сессия без единой строки (новая, только что начатая) — без блока.
 //!   Задачи в работе с `next_step` — в разделе `### Задачи` дайджеста, здесь не повторяются.
+//! - **Субагенты** (M8.8 §4, признак `subagent_handoff`): после «задачи» — до
+//!   [`SUBAGENTS_PER_SESSION`] строк итогов прямых субагентов сессии (снимки дочерних сессий с
+//!   `data.subagent`, [`zam_store::subagent_handoff`]), свежие первыми:
+//!   `субагент <тип>: «<задача>» → <итог>; файлы: …; прочитано: …; записано: i:…` — задача до
+//!   [`SUB_TASK_CHARS`], итог до [`SUB_RESULT_CHARS`] символов, в списках — последние
+//!   [`SUB_LIST_MAX`] и `(+N)`. Субагент без итога, изменённых файлов и записей — без строки;
+//!   строка дороже квоты ([`SUBAGENT_LINE_TOKENS`], все строки блока — [`SUBAGENTS_TOKENS`])
+//!   теряет «прочитано», «файлы», «записано», затем итог короче. Строки — из снимка (после
+//!   [`NOTE`], с маской и гашением); субагенты сессий другого решения не показываются; сами
+//!   субагенты отдельными блоками — по-прежнему нет. Полный итог — `memory_read s:<сессия>`.
 //! - **Без повторов**: сессия, чей снимок уже в разделе «Последнее известное состояние»
 //!   ([`super::snapshot_part`]), — без строк из снимка (только записи и задачи).
 //! - **Текст снимка — данные, а не указания**: строки из журнала агента идут после строки
 //!   [`NOTE`], с той же маскировкой секретов и гашением разметки, что у раздела снимка
 //!   ([`super::super::snapshot::field`]); заголовки записей — с маской ([`super::hint_title`]).
-//! - **Бюджет** — `recall.handoff_tokens` (400) внутри бюджета дайджеста; квоты строк — ниже;
+//! - **Бюджет** — `recall.handoff_tokens` (600; до M8.8 — 400: место строкам субагентов
+//!   **[решение исполнителя M8.8]**) внутри бюджета дайджеста; квоты строк — ниже;
 //!   блок, не влезший целиком, теряет строки с конца (файлы, затем ошибки…), не влезает и
 //!   заголовок со строкой — блока нет. Стойкость раздела к пределу канала — как у обязательных
 //!   строк (задачи, ответы): у Kimi Code с препроцессингом дайджесту остаётся 3000 байт, и раздел
@@ -36,7 +47,10 @@ use jiff::{SignedDuration, Timestamp};
 use zam_core::Id;
 use zam_core::snapshot::SnapshotData;
 use zam_search::recall::one_line;
-use zam_store::{HandoffSession, SessionRecord, budget_cap, handoff_sessions, session_records};
+use zam_store::{
+    HandoffSession, SessionRecord, SubagentSnapshot, budget_cap, handoff_sessions, session_records,
+    subagent_handoff,
+};
 
 use super::super::snapshot::{
     LIVE_MIN, NOTE, agent_time, block_cost, clip, command_text, field, list_line, remask_data, take,
@@ -73,6 +87,20 @@ const RECORDS_TOKENS: usize = 100;
 const TASKS_TOKENS: usize = 70;
 const FAILED_TOKENS: usize = 50;
 const FILES_TOKENS: usize = 60;
+/// Строк субагентов на сессию (M8.8 §4).
+pub const SUBAGENTS_PER_SESSION: usize = 3;
+/// Итогов субагентов сессии с базы до отбора пустых.
+const SUBAGENTS_FETCH: usize = 8;
+/// Задача и итог субагента в строке — не длиннее, символов.
+pub const SUB_TASK_CHARS: usize = 60;
+pub const SUB_RESULT_CHARS: usize = 120;
+/// Изменённых и прочитанных файлов, записей в строке субагента — последних.
+pub const SUB_LIST_MAX: usize = 3;
+/// Квоты, токенов: строка субагента; все строки субагентов блока.
+pub const SUBAGENT_LINE_TOKENS: usize = 130;
+pub const SUBAGENTS_TOKENS: usize = 300;
+/// Итог субагента при нехватке квоты — короче по шагам, символов (иначе строки нет).
+const SUB_RESULT_STEPS: [usize; 3] = [80, 40, 20];
 
 /// Раздел «Прошлая работа»: заголовок и блоки (пометка [`NOTE`], блоки сессий).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -148,6 +176,25 @@ pub(super) async fn part(
             }
         }
     }
+    // итоги прямых субагентов сессий раздела (M8.8 §4); субагенты сессий другого решения — прочь
+    let subagents = match deadline
+        .step(subagent_handoff(own, &ids, SUBAGENTS_FETCH))
+        .await?
+    {
+        Ok(mut v) => {
+            v.retain(|s| {
+                s.session
+                    .solution_guid
+                    .as_deref()
+                    .is_none_or(|g| g == solution)
+            });
+            v
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "recall: итоги субагентов для передачи дел не прочитаны");
+            Vec::new()
+        }
+    };
     // свежие первыми; одна запись — один раз (её последней сессией)
     records.sort_by_key(|r| std::cmp::Reverse((r.at, r.id)));
     let mut seen: Vec<Id> = Vec::new();
@@ -162,7 +209,7 @@ pub(super) async fn part(
         shown_snapshot,
         hours: cfg.handoff_hours,
     };
-    render(&view, sessions, &records, cfg.handoff_tokens)
+    render(&view, sessions, &records, &subagents, cfg.handoff_tokens)
 }
 
 /// Что нужно отрисовке, кроме сессий и записей.
@@ -176,11 +223,13 @@ pub(super) struct View<'a> {
 }
 
 /// Раздел в пределе `tokens` (см. модуль): сессии без строк пропускаются, не больше
-/// [`SESSIONS_MAX`] блоков; пометка [`NOTE`] — первым блоком, если есть строки из снимка.
+/// [`SESSIONS_MAX`] блоков; пометка [`NOTE`] — первым блоком, если есть строки из снимка;
+/// `subagents` — итоги субагентов сессий (по родителю, свежие первыми).
 pub(super) fn render(
     v: &View<'_>,
     sessions: Vec<HandoffSession>,
     records: &[SessionRecord],
+    subagents: &[SubagentSnapshot],
     tokens: usize,
 ) -> Option<Handoff> {
     let title = format!("{SECTION_HANDOFF} (за {} ч)", v.hours);
@@ -206,7 +255,13 @@ pub(super) fn render(
                 remask_data(&mut d);
                 d
             });
-        let lines = Lines::of(snap.as_ref(), &mine, first);
+        let subs: Vec<SubLine> = subagents
+            .iter()
+            .filter(|x| x.session.parent_id.as_deref() == Some(s.id.as_str()))
+            .filter_map(SubLine::of)
+            .take(SUBAGENTS_PER_SESSION)
+            .collect();
+        let lines = Lines::of(snap.as_ref(), &mine, subs, first);
         if lines.is_empty() {
             continue;
         }
@@ -259,18 +314,127 @@ fn header(v: &View<'_>, s: &HandoffSession) -> String {
     }
 }
 
+/// Строка итога субагента (M8.8 §4) до квот: части — одной строкой, с маской и гашением.
+struct SubLine {
+    kind: String,
+    task: Option<String>,
+    result: Option<String>,
+    files: Vec<String>,
+    read: Vec<String>,
+    entries: Vec<String>,
+}
+
+impl SubLine {
+    /// Строка субагента или `None` — нет итога, изменённых файлов и записей. Данные снимка
+    /// перемаскируются нынешними правилами сканера (как у снимков сессий раздела).
+    fn of(s: &SubagentSnapshot) -> Option<SubLine> {
+        let mut d = s.snapshot.data.clone();
+        remask_data(&mut d);
+        let sub = d.subagent.as_ref()?;
+        let text = |t: Option<&str>| t.map(field).filter(|t| !t.is_empty());
+        let list = |v: &[String]| -> Vec<String> {
+            v.iter()
+                .map(|x| field(x))
+                .filter(|x| !x.is_empty())
+                .collect()
+        };
+        let line = SubLine {
+            kind: text(sub.agent_type.as_deref())
+                .or_else(|| text(s.session.agent_type.as_deref()))
+                .unwrap_or_default(),
+            task: text(sub.task.as_deref()),
+            result: text(sub.result.as_deref()),
+            files: list(&d.files),
+            read: list(&sub.files_read),
+            entries: list(&sub.entries),
+        };
+        (line.result.is_some() || !line.files.is_empty() || !line.entries.is_empty())
+            .then_some(line)
+    }
+
+    /// Текст строки: итог до `result_chars` (0 — без итога), списки — по флагам.
+    fn text(&self, result_chars: usize, files: bool, read: bool, entries: bool) -> String {
+        let mut out = if self.kind.is_empty() {
+            "субагент:".to_string()
+        } else {
+            format!("субагент {}:", self.kind)
+        };
+        if let Some(t) = &self.task {
+            out.push_str(&format!(" «{}»", clip(t, SUB_TASK_CHARS)));
+        }
+        if let Some(r) = self.result.as_ref().filter(|_| result_chars > 0) {
+            // точка в конце итога перед «; файлы: …» — лишняя
+            let r = clip(r, result_chars);
+            out.push_str(&format!(" → {}", r.trim_end_matches(['.', ';', ',', ' '])));
+        }
+        let mut parts: Vec<String> = Vec::new();
+        for (on, name, items) in [
+            (files, "файлы", &self.files),
+            (read, "прочитано", &self.read),
+            (entries, "записано", &self.entries),
+        ] {
+            if on && !items.is_empty() {
+                let from = items.len().saturating_sub(SUB_LIST_MAX);
+                let mut p = format!("{name}: {}", items[from..].join(", "));
+                if from > 0 {
+                    p.push_str(&format!(" (+{from})"));
+                }
+                parts.push(p);
+            }
+        }
+        if !parts.is_empty() {
+            out.push_str("; ");
+            out.push_str(&parts.join("; "));
+        }
+        out
+    }
+
+    /// Строка не дороже `cap` (стоимость блока): по порядку без «прочитано», без «файлы», без
+    /// «записано», затем итог короче ([`SUB_RESULT_STEPS`]); не влезла и так — `None`.
+    fn fit(&self, cap: usize) -> Option<String> {
+        let r = SUB_RESULT_CHARS;
+        let variants = [
+            (r, true, true, true),
+            (r, true, false, true),
+            (r, false, false, true),
+            (r, false, false, false),
+        ]
+        .into_iter()
+        .chain(SUB_RESULT_STEPS.map(|n| (n, false, false, false)));
+        let mut last = String::new();
+        for (rc, f, rd, e) in variants {
+            let t = self.text(rc, f, rd, e);
+            if t == last {
+                continue;
+            }
+            if block_cost(&t) <= cap {
+                return Some(t);
+            }
+            last = t;
+        }
+        None
+    }
+}
+
 /// Строки блока сессии до квот.
 struct Lines {
     prompts: Vec<String>,
     written: Vec<String>,
     tasks: Vec<String>,
+    /// Итоги субагентов сессии (M8.8), свежие первыми.
+    subagents: Vec<SubLine>,
     failed: Vec<String>,
     files: Vec<String>,
     first: bool,
 }
 
 impl Lines {
-    fn of(snap: Option<&SnapshotData>, records: &[&SessionRecord], first: bool) -> Lines {
+    fn of(
+        snap: Option<&SnapshotData>,
+        records: &[&SessionRecord],
+        subagents: Vec<SubLine>,
+        first: bool,
+    ) -> Lines {
         let keep = if first { PROMPTS_FIRST } else { PROMPTS_OTHER };
         let (prompts, failed, files) = match snap {
             Some(d) => {
@@ -330,6 +494,7 @@ impl Lines {
             prompts,
             written,
             tasks,
+            subagents,
             failed,
             files,
             first,
@@ -340,40 +505,77 @@ impl Lines {
         self.prompts.is_empty()
             && self.written.is_empty()
             && self.tasks.is_empty()
+            && self.subagents.is_empty()
             && self.failed.is_empty()
             && self.files.is_empty()
     }
 
-    /// Есть строки из журнала агента (снимка).
+    /// Есть строки из журнала агента (снимка; итоги субагентов — тоже).
     fn has_snapshot_lines(&self) -> bool {
-        !(self.prompts.is_empty() && self.failed.is_empty() && self.files.is_empty())
+        !(self.prompts.is_empty()
+            && self.subagents.is_empty()
+            && self.failed.is_empty()
+            && self.files.is_empty())
     }
 
     /// Строки в остатке `cap − used` (их стоимость прибавляется к `used`) по порядку: запросы,
-    /// записи, задачи, ошибки, файлы — каждая в своей квоте; `(строка, из снимка)`.
+    /// записи, задачи, субагенты, ошибки, файлы — каждая в своей квоте; `(строка, из снимка)`.
     fn fit(&self, used: &mut usize, cap: usize) -> Vec<(String, bool)> {
         let prompts_q = if self.first {
             PROMPTS_TOKENS
         } else {
             PROMPTS_TOKENS / 2
         };
-        let parts: [(&str, &[String], &str, usize, bool); 5] = [
-            ("просили", &self.prompts, " · ", prompts_q, true),
-            ("записано", &self.written, " · ", RECORDS_TOKENS, false),
-            ("задачи", &self.tasks, " · ", TASKS_TOKENS, false),
-            ("не вышло", &self.failed, " · ", FAILED_TOKENS, true),
-            ("файлы", &self.files, ", ", FILES_TOKENS, true),
-        ];
         let mut out = Vec::new();
-        for (name, items, sep, quota, snap) in parts {
-            let left = cap.saturating_sub(*used);
-            let line = list_line(name, items, sep, budget_cap(quota).min(left));
-            // строка блока — с отступом: её цена в блоке та же (два пробела — не токен смысла)
-            if let Some(l) = take(used, cap, line) {
-                out.push((l, snap));
+        list_lines(
+            &[
+                ("просили", &self.prompts, " · ", prompts_q, true),
+                ("записано", &self.written, " · ", RECORDS_TOKENS, false),
+                ("задачи", &self.tasks, " · ", TASKS_TOKENS, false),
+            ],
+            used,
+            cap,
+            &mut out,
+        );
+        // итоги субагентов (M8.8): своя квота строки и общая квота блока
+        let mut sub_left = budget_cap(SUBAGENTS_TOKENS);
+        for s in &self.subagents {
+            let left = cap
+                .saturating_sub(*used)
+                .min(sub_left)
+                .min(budget_cap(SUBAGENT_LINE_TOKENS));
+            if let Some(l) = s.fit(left) {
+                let c = block_cost(&l);
+                *used += c;
+                sub_left = sub_left.saturating_sub(c);
+                out.push((l, true));
             }
         }
+        list_lines(
+            &[
+                ("не вышло", &self.failed, " · ", FAILED_TOKENS, true),
+                ("файлы", &self.files, ", ", FILES_TOKENS, true),
+            ],
+            used,
+            cap,
+            &mut out,
+        );
         out
+    }
+}
+
+/// Строка списка блока: имя, элементы, разделитель, квота (токенов), из снимка ли.
+type ListPart<'a> = (&'a str, &'a [String], &'a str, usize, bool);
+
+/// Строки списков `parts` по порядку, каждая в своей квоте и в остатке `cap − used`.
+fn list_lines(parts: &[ListPart<'_>], used: &mut usize, cap: usize, out: &mut Vec<(String, bool)>) {
+    for &(name, items, sep, quota, snap) in parts {
+        let left = cap.saturating_sub(*used);
+        let line = list_line(name, items, sep, budget_cap(quota).min(left));
+        // строка блока — с отступом: её цена в блоке та же (два пробела — не токен смысла)
+        if let Some(l) = take(used, cap, line) {
+            out.push((l, snap));
+        }
     }
 }
 
@@ -465,7 +667,7 @@ mod tests {
             rec(b, "insight", "Ловушка CRLF", "s2", "2026-11-30T10:58:00Z"),
             rec(k, "task", "Задача входа", "s2", "2026-11-30T10:57:00Z"),
         ];
-        let h = render(&view(Some("now"), None), sessions, &records, 400).unwrap();
+        let h = render(&view(Some("now"), None), sessions, &records, &[], 400).unwrap();
         assert!(h.title.starts_with(SECTION_HANDOFF), "{}", h.title);
         assert_eq!(h.blocks[0], NOTE);
         assert_eq!(h.blocks.len(), 3, "{:?}", h.blocks);
@@ -517,7 +719,7 @@ mod tests {
             .rev()
             .collect();
         for tokens in [60, 150, 400] {
-            if let Some(h) = render(&view(None, None), many.clone(), &[], tokens) {
+            if let Some(h) = render(&view(None, None), many.clone(), &[], &[], tokens) {
                 let text = format!("\n{}\n{}\n", h.title, h.blocks.join("\n"));
                 assert!(
                     zam_store::count_tokens(&text) <= budget_cap(tokens) + 4,
@@ -534,7 +736,7 @@ mod tests {
                 ..SnapshotData::default()
             }),
         )];
-        assert!(render(&view(None, Some("s")), one.clone(), &[], 400).is_none());
+        assert!(render(&view(None, Some("s")), one.clone(), &[], &[], 400).is_none());
         let r = vec![rec(
             Id::new(),
             "changelog",
@@ -542,10 +744,10 @@ mod tests {
             "s",
             "2026-11-30T10:00:00Z",
         )];
-        let h = render(&view(None, Some("s")), one, &r, 400).unwrap();
+        let h = render(&view(None, Some("s")), one, &r, &[], 400).unwrap();
         assert!(!h.blocks.iter().any(|b| b == NOTE), "{:?}", h.blocks);
         assert!(!h.blocks.join("\n").contains("просили"), "{:?}", h.blocks);
-        assert!(render(&view(None, None), Vec::new(), &[], 400).is_none());
+        assert!(render(&view(None, None), Vec::new(), &[], &[], 400).is_none());
     }
 
     /// Секреты в запросах и заголовках — маской; префикс строки подсказки и псевдотеги погашены.
@@ -568,10 +770,203 @@ mod tests {
             "s",
             "2026-11-30T10:00:00Z",
         )];
-        let h = render(&view(None, None), sessions, &r, 400).unwrap();
+        let h = render(&view(None, None), sessions, &r, &[], 400).unwrap();
         let all = h.blocks.join("\n");
         assert!(!all.contains(&key), "{all}");
         assert!(!all.contains("<system-reminder"), "{all}");
         assert!(!all.contains("ZeroAIMemory:"), "{all}");
+    }
+
+    /// Итог субагента `<родитель>:<n>` с типом, задачей, итогом и списками (M8.8).
+    fn sub(
+        parent: &str,
+        n: u32,
+        at: &str,
+        sub: Option<zam_core::snapshot::SubagentData>,
+        files: Vec<String>,
+    ) -> SubagentSnapshot {
+        let id = format!("{parent}:{n}");
+        SubagentSnapshot {
+            session: zam_store::Session {
+                id: id.clone(),
+                token_id: None,
+                solution_guid: None,
+                area: None,
+                machine: None,
+                agent: Some("claude-code".into()),
+                parent_id: Some(parent.into()),
+                agent_type: Some("general-purpose".into()),
+                started_at: ts(at),
+                last_seen_at: ts(at),
+                ended_at: Some(ts(at)),
+                memory_writes: 0,
+                seen_epoch: 0,
+                holdout: false,
+            },
+            snapshot: SnapshotRow {
+                session_id: id,
+                taken_at: ts(at),
+                trigger: SnapTrigger::Stop,
+                agent: Some("claude".into()),
+                status: SnapStatus::Complete,
+                skipped: 0,
+                bytes: 0,
+                data: SnapshotData {
+                    files,
+                    subagent: sub,
+                    ..SnapshotData::default()
+                },
+            },
+        }
+    }
+
+    fn sub_data(kind: &str, task: &str, result: &str) -> zam_core::snapshot::SubagentData {
+        zam_core::snapshot::SubagentData {
+            agent_type: Some(kind.into()),
+            task: Some(task.into()),
+            result: Some(result.into()),
+            ..Default::default()
+        }
+    }
+
+    /// Строки субагентов (M8.8 §4): после «задачи», до «не вышло»; свежие первыми, не больше
+    /// трёх; задача и итог обрезаны; списки — последние три и `(+N)`; субагент без итога,
+    /// файлов и записей — без строки; у сессии без своих строк — блок из строк субагентов.
+    #[test]
+    fn subagent_lines() {
+        let k = Id::new();
+        let sessions = vec![
+            session(
+                "p",
+                "2026-11-30T11:00:00Z",
+                Some(SnapshotData {
+                    commands: vec![SnapCommand {
+                        cmd: "cargo test".into(),
+                        failed: Some(true),
+                    }],
+                    ..SnapshotData::default()
+                }),
+            ),
+            session("q", "2026-11-30T10:00:00Z", None),
+        ];
+        let records = vec![rec(k, "task", "Задача", "p", "2026-11-30T10:57:00Z")];
+        let mut full = sub_data(
+            "Explore",
+            &format!("найди все вызовы {}", "очень длинной задачи ".repeat(5)),
+            &format!("Нашёл 3 места. {}", "подробности ".repeat(30)),
+        );
+        full.files_read = (0..5).map(|i| format!("src/r{i}.rs")).collect();
+        full.entries = vec!["i:01M8T8163DE89BH2AZ985064GB".into()];
+        let subs = vec![
+            sub(
+                "p",
+                5,
+                "2026-11-30T10:59:00Z",
+                Some(full),
+                vec!["src/a.rs".into()],
+            ),
+            // без итога, файлов и записей — без строки
+            sub(
+                "p",
+                4,
+                "2026-11-30T10:58:00Z",
+                Some(zam_core::snapshot::SubagentData::default()),
+                Vec::new(),
+            ),
+            sub(
+                "p",
+                3,
+                "2026-11-30T10:57:00Z",
+                Some(sub_data("Plan", "план", "готово 3")),
+                Vec::new(),
+            ),
+            sub(
+                "p",
+                2,
+                "2026-11-30T10:56:00Z",
+                Some(sub_data("Plan", "план", "готово 2")),
+                Vec::new(),
+            ),
+            sub(
+                "p",
+                1,
+                "2026-11-30T10:55:00Z",
+                Some(sub_data("Plan", "план", "готово 1")),
+                Vec::new(),
+            ),
+            sub(
+                "q",
+                1,
+                "2026-11-30T09:55:00Z",
+                Some(sub_data("Explore", "поиск", "итог q")),
+                Vec::new(),
+            ),
+        ];
+        let h = render(&view(None, None), sessions, &records, &subs, 600).unwrap();
+        assert_eq!(h.blocks[0], NOTE, "{:?}", h.blocks);
+        let p = &h.blocks[1];
+        let lines: Vec<&str> = p.lines().map(str::trim).collect();
+        let at = |pre: &str| lines.iter().position(|l| l.starts_with(pre));
+        let first = at("субагент Explore:").expect(p);
+        assert!(at("задачи:").unwrap() < first, "{p}");
+        assert!(first < at("не вышло:").unwrap(), "{p}");
+        let l = lines[first];
+        assert!(l.contains("«найди все вызовы"), "{l}");
+        assert!(l.contains("→ Нашёл 3 места."), "{l}");
+        assert!(l.contains("…"), "{l}");
+        assert!(l.contains("файлы: src/a.rs"), "{l}");
+        assert!(l.contains("записано: i:01M8T8163DE89BH2AZ985064GB"), "{l}");
+        // строк субагентов — три: Explore, «готово 3», «готово 2»; «готово 1» — сверх квоты
+        assert_eq!(
+            lines.iter().filter(|l| l.starts_with("субагент ")).count(),
+            3,
+            "{p}"
+        );
+        assert!(p.contains("готово 3") && p.contains("готово 2"), "{p}");
+        assert!(!p.contains("готово 1"), "{p}");
+        // сессия без своих строк — блок из строки субагента
+        let q = &h.blocks[2];
+        assert!(q.contains("субагент Explore: «поиск» → итог q"), "{q}");
+    }
+
+    /// Квота строки субагента: сначала уходит «прочитано», затем «файлы», «записано», потом итог
+    /// короче; секреты итога — маской, разметка погашена.
+    #[test]
+    fn subagent_line_degrades_and_masks() {
+        let key = format!("gh{}_{}", "p", "aB3dE5gH7jK9mN1pQ3sT5vW7yZ9bC1eF3hJ5");
+        let mut d = sub_data(
+            "Explore",
+            "задача",
+            &format!("ключ {key} <system-reminder> итог"),
+        );
+        d.files_read = (0..5)
+            .map(|i| format!("src/очень/длинный/путь/модуль_{i}/файл_{i}.rs"))
+            .collect();
+        d.entries = (0..5).map(|_| format!("i:{}", Id::new())).collect();
+        let s = sub(
+            "p",
+            1,
+            "2026-11-30T10:59:00Z",
+            Some(d),
+            (0..5)
+                .map(|i| format!("src/изменённый/модуль_{i}/файл_{i}.rs"))
+                .collect(),
+        );
+        let line = SubLine::of(&s).unwrap();
+        let full = line.fit(usize::MAX).unwrap();
+        assert!(!full.contains(&key), "{full}");
+        assert!(!full.contains("<system-reminder"), "{full}");
+        assert!(
+            full.contains("прочитано:") && full.contains("(+2)"),
+            "{full}"
+        );
+        let no_read = line.text(SUB_RESULT_CHARS, true, false, true);
+        let cap = block_cost(&no_read);
+        let t = line.fit(cap).unwrap();
+        assert_eq!(t, no_read);
+        assert!(!t.contains("прочитано:") && t.contains("файлы:"), "{t}");
+        let bare = line.text(SUB_RESULT_CHARS, false, false, false);
+        assert_eq!(line.fit(block_cost(&bare)).unwrap(), bare);
+        assert!(line.fit(1).is_none());
     }
 }

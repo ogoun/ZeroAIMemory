@@ -101,6 +101,10 @@ pub const FEATURES: &[&str] = &[
     // M8.7, задача 6: `POST /spaces/{space}/entries/similar` — проверка похожих без записи
     // (insight, заметки, Rules), `insights.similar_threshold`
     "entries_similar",
+    // M8.8 §2.3: итог субагента — поле `data.subagent` снимка дочерней сессии (пределы,
+    // маскировка), строки субагентов в «Прошлой работе», цель `s:<сессия>` у `/read`
+    // (`memory_read`), `GET /sessions/{id}/subagents`
+    "subagent_handoff",
 ];
 
 /// Версии компонентов, которые узнаются один раз при старте (`AppState::components`).

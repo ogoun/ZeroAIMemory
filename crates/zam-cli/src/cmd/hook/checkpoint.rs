@@ -961,6 +961,7 @@ mod tests {
                         exe: "cargo".into(),
                         ok: true,
                         err_fp: None,
+                        trivial: false,
                     },
                 )
             })
@@ -1112,6 +1113,7 @@ mod tests {
                     exe: "python".into(),
                     ok: false,
                     err_fp: Some("f".into()),
+                    trivial: false,
                 },
             ),
             (
@@ -1126,6 +1128,7 @@ mod tests {
                     exe: "python".into(),
                     ok: true,
                     err_fp: None,
+                    trivial: false,
                 },
             ),
         ];

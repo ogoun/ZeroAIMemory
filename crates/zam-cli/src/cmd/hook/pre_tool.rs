@@ -25,8 +25,13 @@
 //! без «для …». Показ `pre_tool` в `usage` сервера не пишется: сети здесь нет.
 //!
 //! M4.5 §9.4: запуск субагента (инструмент `Agent`/`Task`, matcher `Agent|Task` регистрирует
-//! `zam init`) — запись `{at, agent_type, task}` в очередь `spawn-<сессия>.json`; её берёт
-//! `subagent-start`. Пишется по ключу `subagent_start`, независимо от `pre_tool`.
+//! `zam init`; M8.8 — и `spawn_agent` Codex) — запись `{at, agent_type, task}` в очередь
+//! `spawn-<сессия>.json`; её берёт `subagent-start` (или `subagent-stop`, если старта не было).
+//! Пишется по ключу `subagent_start` или `subagent_handoff`, независимо от `pre_tool`.
+//!
+//! M8.8: хук внутри субагента (во входе `agent_id`, Claude Code) — показы (`shown-*`) и учёт
+//! вывода в сессии субагента ([`super::journal_session`]): его контекст отдельный от родителя;
+//! маркер правок и очередь запусков — у родителя.
 
 use regex::RegexBuilder;
 // пути из входа инструментов агента — общие с адаптерами снимка сессии (§8а)
@@ -54,28 +59,29 @@ pub fn is_edit_tool(name: &str) -> bool {
     )
 }
 
-/// Инструмент запуска субагента у Claude Code (`Agent`; прежнее имя — `Task`).
+/// Инструмент запуска субагента: `Agent` (Claude Code, Kimi Code; прежнее имя у Claude — `Task`),
+/// `spawn_agent` (Codex, M8.8).
 pub fn is_spawn_tool(name: &str) -> bool {
-    matches!(name, "Agent" | "Task")
+    matches!(name, "Agent" | "Task" | "spawn_agent")
 }
 
 /// Тип субагента, если `subagent_type` не задан (так делает сам Claude Code).
 pub const DEFAULT_AGENT_TYPE: &str = "general-purpose";
 
-/// Запуск субагента — в очередь `spawn-<сессия>.json` (§9.4): тип и первые 2000 символов
-/// `tool_input.prompt`. Ключ `subagent_start` выключен или нет сессии — ничего.
+/// Запуск субагента — в очередь `spawn-<сессия>.json` (§9.4): тип (`subagent_type`; у Codex —
+/// `agent_type`/`role`) и первые 2000 символов задачи (`prompt`; у Codex — `message`/`task`).
+/// Ключи `subagent_start` и `subagent_handoff` оба выключены или нет сессии — ничего.
 fn queue_spawn(env: &Env, inp: &Input, s: &Settings, session: Option<&str>) {
     let Some(id) = session else { return };
-    if !s.on(Kind::SubagentStart) {
+    if !s.on(Kind::SubagentStart) && !s.on(Kind::SubagentStop) {
         return;
     }
-    let agent_type = inp
-        .tool_input("subagent_type")
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-        .unwrap_or(DEFAULT_AGENT_TYPE);
-    let task: String = inp
-        .tool_input("prompt")
+    let first = |keys: &[&str]| {
+        keys.iter()
+            .find_map(|k| inp.tool_input(k).map(str::trim).filter(|t| !t.is_empty()))
+    };
+    let agent_type = first(&["subagent_type", "agent_type", "role"]).unwrap_or(DEFAULT_AGENT_TYPE);
+    let task: String = first(&["prompt", "message", "task"])
         .unwrap_or_default()
         .chars()
         .take(super::input::PROMPT_SALVAGE_CHARS)
@@ -94,16 +100,19 @@ fn queue_spawn(env: &Env, inp: &Input, s: &Settings, session: Option<&str>) {
 pub fn run(env: &Env, inp: &Input, s: &Settings) -> Output {
     let tool = inp.str("tool_name").unwrap_or_default();
     let hints_on = s.on(Kind::PreTool);
-    let session = inp.session_id.as_deref();
+    let parent = inp.session_id.as_deref();
     if is_spawn_tool(tool) {
-        queue_spawn(env, inp, s, session);
+        queue_spawn(env, inp, s, parent);
     }
     if is_edit_tool(tool)
         && s.on(Kind::Checkpoint)
-        && let Some(id) = session
+        && let Some(id) = parent
     {
         cache::mark_edits(env, id);
     }
+    // хук внутри субагента (M8.8): показы и учёт — в его сессии
+    let jsession = super::journal_session(inp);
+    let session = jsession.as_deref();
     if !hints_on {
         return Output::Empty;
     }

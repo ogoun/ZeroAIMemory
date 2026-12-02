@@ -306,21 +306,28 @@ pub const CLAUDE_PRE_TOOL: &str = "Write|Edit|MultiEdit|NotebookEdit|Bash|Agent|
 /// правки файлов, команды и запись в память через MCP (`memory_write` журнала сессии); с M8.7
 /// (§4.2) — и правка задачи (`memory_update_entry`) и заметки (`memory_write`): журнал клиента
 /// видит обновление задачи (`Ev::MemoryWrite{kind}`), и напоминание `Stop` о застое шага считает
-/// работу после него.
+/// работу после него. С M8.8 — и делегирование `Agent`/`Task`: ответ инструмента несёт итог
+/// субагента, а `post-tool` выдаёт родителю строку итога из очереди `subagent-stop`.
 pub const CLAUDE_POST_TOOL: &str = "Read|Write|Edit|MultiEdit|NotebookEdit|Bash|\
 mcp__zeroaimemory__memory_log|mcp__zeroaimemory__memory_update_entry|\
-mcp__zeroaimemory__memory_write";
-/// Matcher `PreToolUse` и `PostToolUse` Codex: команды и правки (`apply_patch`).
-pub const CODEX_TOOLS: &str = "Bash|apply_patch";
+mcp__zeroaimemory__memory_write|Agent|Task";
+/// Matcher `PreToolUse` и `PostToolUse` Codex: команды и правки (`apply_patch`); с M8.8 — запуск
+/// субагента `spawn_agent` (очередь заданий: задача субагента для его итога) и сбор итогов
+/// `wait_agent`/`wait` (строка итога родителю). Клиент различает инструменты по имени: лишний
+/// вызов хука ничего не делает.
+pub const CODEX_TOOLS: &str = "Bash|apply_patch|spawn_agent|wait_agent|wait";
 /// Matcher `PreToolUse` Kimi Code (M8; regex без якорей у Kimi — якоря в шаблоне): правки и
-/// команды, как у Claude Code; запуска субагента нет — пакет `SubagentStart` до субагента Kimi не
-/// доходит.
-pub const KIMI_PRE_TOOL: &str = "^(Write|Edit|Bash)$";
+/// команды, как у Claude Code; с M8.8 — запуск субагента `Agent` (очередь заданий: задача
+/// субагента для его итога; пакет `SubagentStart` до субагента Kimi не доходит). `Task` — имя
+/// того же инструмента у Claude Code до `Agent`: клиент принимает оба, лишнее имя ничего не стоит
+/// **[решение исполнителя M8.8]**.
+pub const KIMI_PRE_TOOL: &str = "^(Write|Edit|Bash|Agent|Task)$";
 /// Matcher `PostToolUse` Kimi Code: чтение и правки файлов, команды и запись в память через MCP
 /// (имена MCP у Kimi — `mcp__<сервер>__<инструмент>`, как у Claude Code); с M8.7 (§4.2) — и
-/// `memory_update_entry`, `memory_write`, как у Claude Code.
+/// `memory_update_entry`, `memory_write`, как у Claude Code; с M8.8 — и делегирование
+/// `Agent`/`Task` (строка итога субагента родителю).
 pub const KIMI_POST_TOOL: &str = "^(Read|Write|Edit|Bash|mcp__zeroaimemory__memory_log|\
-mcp__zeroaimemory__memory_update_entry|mcp__zeroaimemory__memory_write)$";
+mcp__zeroaimemory__memory_update_entry|mcp__zeroaimemory__memory_write|Agent|Task)$";
 /// Matcher `PostToolUseFailure` Kimi Code — как у Claude Code: ошибки команд.
 pub const KIMI_POST_TOOL_FAILURE: &str = "^Bash$";
 

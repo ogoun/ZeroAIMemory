@@ -49,6 +49,16 @@
 //!   сканера секретов — `snapshot: secrets_scan_depth` без текста. У `checkpoint` поток снимка не
 //!   scoped и срок `PUT` истекает у самого конца бюджета: итог отправки поток и хук делят через
 //!   [`SendNote`] — не успел поток, строку пишет сам хук перед выходом ([`wait_snapshot`]).
+//! - **Снимок сессии субагента** (M8.8, [`store_subagent`]): `subagent-stop` снимает журнал
+//!   субагента сам (режим субагента [`super::snapshot::TakeOpts::subagent`]) и отдаёт снимок
+//!   сюда: та же очередь `snapq-<сессия субагента>`, но с телом регистрации сессии `register`
+//!   (`POST /sessions {id, parent_id, agent_type, …}` — сессию могло не завести `SubagentStart`;
+//!   сервер принимает повтор как обновление) — его выполняет перед `PUT` любая отправка очереди,
+//!   и отложенная (`flush_others` на старте); срок обоих запросов — свой у `subagent-stop`. В
+//!   `snapst-*` субагента — признак конца: догоняющий снимок обычным разбором не затрёт итог.
+//!   Снимок запасного пути (`post-tool` родителя без сети, [`queue_subagent`]) уходит с ближайшим
+//!   `checkpoint` родителя ([`flush_children`]: очереди `<родитель>:<agent_id>`), иначе — со
+//!   стартом сессии.
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -122,6 +132,10 @@ struct Queued {
     #[serde(default)]
     missing: u32,
     body: Value,
+    /// Тело `POST /sessions` перед `PUT` (M8.8: сессия субагента с `parent_id`); нет — сразу
+    /// `PUT`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    register: Option<Value>,
 }
 
 impl Queued {
@@ -416,6 +430,7 @@ fn run_noted(env: &Env, s: &Settings, job: Job, send: bool, note: Option<&SendNo
         max_bytes: MAX_BYTES,
         summary: job.summary.clone(),
         min_len: job.min_len,
+        subagent: None,
     };
     let taken = snapshot::take_ext(&job.transcript, &opts);
     let ended = job.trigger == SnapTrigger::SessionEnd;
@@ -475,8 +490,110 @@ fn run_noted(env: &Env, s: &Settings, job: Job, send: bool, note: Option<&SendNo
             snap.skipped
         ));
     }
+    store(
+        env,
+        s,
+        &job,
+        &snap,
+        len,
+        prev,
+        Delivery {
+            send,
+            note,
+            register: None,
+            put: Duration::from_millis(put_ms()),
+        },
+    );
+}
+
+/// Как отдать снимок после сборки ([`store`]): отправлять ли сразу, общий итог отправки потока
+/// `checkpoint`, тело регистрации сессии перед `PUT` и срок запросов.
+struct Delivery<'a> {
+    send: bool,
+    note: Option<&'a SendNote>,
+    register: Option<Value>,
+    put: Duration,
+}
+
+/// Снимок сессии субагента (M8.8, см. модуль): `snapst-*` с признаком конца, событие журнала
+/// сессии субагента, очередь с телом регистрации `register` и отправка со сроком `put` (обоих
+/// запросов). Итог отправки — в `hooks.log`; `true` — снимок принят сервером.
+pub fn store_subagent(
+    env: &Env,
+    s: &Settings,
+    job: &Job,
+    snap: &Snapshot,
+    len: u64,
+    register: Value,
+    put: Duration,
+) -> bool {
+    let prev = read_state(&state_path(env, &job.session));
+    store(
+        env,
+        s,
+        job,
+        snap,
+        len,
+        prev,
+        Delivery {
+            send: true,
+            note: None,
+            register: Some(register),
+            put,
+        },
+    )
+    .is_some_and(|r| matches!(r, Sent::Ok | Sent::OkKept))
+}
+
+/// Снимок сессии субагента запасного пути (M8.8, `post-tool` родителя — хук без сети): как
+/// [`store_subagent`], но только в очередь — уйдёт со следующей отправкой очередей
+/// ([`flush_others`] на старте сессии).
+pub fn queue_subagent(env: &Env, s: &Settings, job: &Job, snap: &Snapshot, register: Value) {
+    let prev = read_state(&state_path(env, &job.session));
+    store(
+        env,
+        s,
+        job,
+        snap,
+        0,
+        prev,
+        Delivery {
+            send: false,
+            note: None,
+            register: Some(register),
+            put: Duration::ZERO,
+        },
+    );
+}
+
+/// Готовый снимок: `snapst-*`, событие журнала сессии, очередь и отправка ([`run`]; у снимка
+/// субагента — [`store_subagent`]). Итог отправки (`None` — не отправлялся).
+fn store(
+    env: &Env,
+    s: &Settings,
+    job: &Job,
+    snap: &Snapshot,
+    len: u64,
+    prev: Option<State>,
+    how: Delivery<'_>,
+) -> Option<Sent> {
+    let Delivery {
+        send,
+        note,
+        register,
+        put,
+    } = how;
+    // сессия субагента кончилась вместе с ним: догоняющий снимок её не трогает
+    let ended = job.trigger == SnapTrigger::SessionEnd || register.is_some();
+    let trigger = job.trigger.as_str();
+    let st_path = state_path(env, &job.session);
+    let flush_old = || {
+        if send {
+            flush_noted(env, &job.session, note);
+        }
+    };
     let taken_at = cache::now_rfc3339();
-    let body = body_bytes(&snap, &taken_at);
+    let body = body_bytes(snap, &taken_at);
     let d = &snap.data;
     let prompt_at = if s.flag_on(Flag::SessionJournal) {
         last_prompt(env, &job.session)
@@ -494,16 +611,17 @@ fn run_noted(env: &Env, s: &Settings, job: Job, send: bool, note: Option<&SendNo
         ended: ended || prev.is_some_and(|p| p.ended),
         prompt_at,
     };
-    // пустой снимок (в хвосте нет ни конспекта, ни запросов, ни файлов, ни команд) — не нужен
-    // серверу: прежний снимок сессии остаётся, отметка о снимке — в `snapst-*`
+    // пустой снимок (в хвосте нет ни конспекта, ни запросов, ни файлов, ни команд, ни итога
+    // субагента) — не нужен серверу: прежний снимок сессии остаётся, отметка — в `snapst-*`
     if d.compact_summary.is_none()
         && d.prompts.is_empty()
         && d.files.is_empty()
         && d.commands.is_empty()
+        && d.subagent.is_none()
     {
         write_state(env, &st_path, &st);
         flush_old();
-        return;
+        return None;
     }
     if s.flag_on(Flag::SessionJournal) {
         journal::note(
@@ -527,24 +645,25 @@ fn run_noted(env: &Env, s: &Settings, job: Job, send: bool, note: Option<&SendNo
     if body.len() > MAX_BYTES {
         // `mask_and_limit` укладывает снимок с запасом под `taken_at`: сюда не попадаем
         env.log(&format!("{what}: больше {MAX_BYTES} байт, отброшен"));
-        return;
+        return None;
     }
     let Ok(body) = serde_json::from_slice::<Value>(&body) else {
-        return;
+        return None;
     };
     // сначала очередь, потом `snapst-*` (отметка «снимок записан»): обрыв между ними оставляет
     // снимок в очереди без отметки (следующий хук снимет заново), а не отметку без снимка
-    if !enqueue(env, &job.session, body) {
-        return;
+    if !enqueue(env, &job.session, body, register) {
+        return None;
     }
     test_point(&job.transcript, "write-stall-ms");
     write_state(env, &st_path, &st);
     let r = if send {
-        flush(env, &job.session, &what, note)
+        flush_within(env, &job.session, &what, note, put)
     } else {
         None
     };
-    log_sent(env, &what, r, true, note);
+    log_sent(env, &what, r.clone(), true, note);
+    r
 }
 
 /// Итог отправки — строкой в `hooks.log` (`always` — и когда отправки не было). С `note` (поток
@@ -795,15 +914,18 @@ fn read_queue(q: &Path) -> Option<(Vec<u8>, Queued)> {
 /// Кладёт снимок в очередь сессии под замком (новый заменяет старый; счётчик попыток старому
 /// серверу сохраняется). Права файла — 0600 на unix ([`write_atomic`]). Замок не взят — запись
 /// без него (fail-open: счётчик мог бы потеряться, снимок — нет).
-fn enqueue(env: &Env, session: &str, body: Value) -> bool {
+fn enqueue(env: &Env, session: &str, body: Value, register: Option<Value>) -> bool {
     let q = queue_path(env, session);
     let _lock = cache::file_lock(&q, QUEUE_LOCK_WAIT);
-    let (old_server, missing) = read_queue(&q).map_or((0, 0), |(_, x)| (x.old_server, x.missing));
+    let old = read_queue(&q).map(|(_, x)| x);
+    let (old_server, missing) = old.as_ref().map_or((0, 0), |x| (x.old_server, x.missing));
     let item = Queued {
         session: session.to_string(),
         old_server,
         missing,
         body,
+        // регистрация сессии не теряется, если новый снимок пришёл без неё
+        register: register.or_else(|| old.and_then(|x| x.register)),
     };
     let r = serde_json::to_vec(&item)
         .map_err(std::io::Error::other)
@@ -828,7 +950,7 @@ fn session_not_found(e: &CliError) -> bool {
 }
 
 /// Итог отправки очереди.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Sent {
     Ok,
     /// Отправлен, но очередь не удалена: замок очереди занят (снимок уйдёт ещё раз).
@@ -859,6 +981,17 @@ fn put_ms() -> u64 {
 /// только если очередь не сменилась за время запроса (новый снимок не трогается). `note` (поток
 /// снимка `checkpoint`) получает начало и конец запроса; `what` — что отправляется.
 fn flush(env: &Env, session: &str, what: &str, note: Option<&SendNote>) -> Option<Sent> {
+    flush_within(env, session, what, note, Duration::from_millis(put_ms()))
+}
+
+/// [`flush`] со сроком `put` на регистрацию сессии (если она в очереди) и `PUT` вместе.
+fn flush_within(
+    env: &Env,
+    session: &str,
+    what: &str,
+    note: Option<&SendNote>,
+    put: Duration,
+) -> Option<Sent> {
     let q = queue_path(env, session);
     let (raw, item) = read_queue(&q)?;
     if item.spent() {
@@ -873,7 +1006,6 @@ fn flush(env: &Env, session: &str, what: &str, note: Option<&SendNote>) -> Optio
             env.started.elapsed().as_millis()
         )));
     }
-    let put = Duration::from_millis(put_ms());
     let mut client = env.client_within(put)?;
     // фактический срок запроса — остаток до абсолютного срока клиента (меньшее из своего срока
     // `PUT` от создания клиента и срока HTTP хука; у `checkpoint` остаток бывает меньше 60 мс): с
@@ -896,6 +1028,19 @@ fn flush(env: &Env, session: &str, what: &str, note: Option<&SendNote>) -> Optio
     // микросекунды, — это «срок PUT 60 мс», а не 59
     let limit =
         Duration::from_millis(u64::try_from(left.as_micros().div_ceil(1000)).unwrap_or(u64::MAX));
+    // сессия субагента (M8.8): сначала регистрация — её могло не завести `SubagentStart`; сеть
+    // или срок — снимок ждёт в очереди; ответ сервера с ошибкой — `PUT` всё равно (сессия могла
+    // быть заведена раньше)
+    if let Some(reg) = &item.register {
+        match client.post_json("/sessions", reg) {
+            Ok(_) => {}
+            Err(e) if e.http_status().is_some() => {
+                env.log(&format!("регистрация сессии субагента: {}", short(&e)));
+            }
+            Err(e) if e.is_unsent() => return Some(spent()),
+            Err(e) => return Some(Sent::Queued(format!("регистрация сессии: {}", short(&e)))),
+        }
+    }
     client.set_session(Some(item.session.clone()));
     let path = format!("/sessions/{}/snapshot", encode_segment(&item.session));
     let body = serde_json::to_vec(&item.body).ok()?;
@@ -1069,6 +1214,43 @@ pub fn flush_others(env: &Env, except: &[&str], snapshots: bool, current: Option
     }
 }
 
+/// Очереди снимков сессий субагентов родителя `parent` (M8.8: id `<parent>:<agent_id>`; длинные
+/// id `sub-<hex>` по имени не связать — они уходят со стартом сессии, [`flush_others`]), новые
+/// первыми, до [`FLUSH_OTHERS_MAX`], пока у хука есть остаток срока HTTP **[решение координатора
+/// M8.8]**.
+pub fn flush_children(env: &Env, parent: &str) {
+    let Ok(rd) = std::fs::read_dir(env.cache_dir()) else {
+        return;
+    };
+    let prefix = format!("{parent}:");
+    let mut items: Vec<(std::time::SystemTime, String)> = Vec::new();
+    for e in rd.flatten() {
+        let name = e.file_name();
+        if !name
+            .to_str()
+            .is_some_and(|n| n.starts_with("snapq-") && n.ends_with(".json"))
+        {
+            continue;
+        }
+        let Some(t) = e.metadata().and_then(|m| m.modified()).ok() else {
+            continue;
+        };
+        if let Some((_, q)) = read_queue(&e.path())
+            && !q.spent()
+            && q.session.starts_with(&prefix)
+        {
+            items.push((t, q.session));
+        }
+    }
+    items.sort_by_key(|x| std::cmp::Reverse(x.0));
+    for (_, id) in items.into_iter().take(FLUSH_OTHERS_MAX) {
+        if env.http_left().is_none_or(|d| d < cache::FLUSH_MIN_LEFT) {
+            break;
+        }
+        flush_logged(env, &id);
+    }
+}
+
 /// Снимок `checkpoint` в отдельном потоке (повторное ревью 17b, `prompt_flushes_changed_queue`):
 /// решение ([`job_for_checkpoint`]: `snapst-*`, журнал сессии), снимок ([`run`]) или отправка
 /// прежней очереди ([`flush_noted`]) — всё вне пути сетевой части хука. Поток не scoped: хук ждёт
@@ -1098,6 +1280,11 @@ pub fn spawn_checkpoint(env: &Env, inp: &Input, s: &Settings) -> SnapWait {
                             flush_noted(&env, id, note);
                         }
                     }
+                }
+                // снимки субагентов запасного пути (M8.8): `post-tool` родителя кладёт их в
+                // очередь без сети — уходят с ближайшим `checkpoint` родителя
+                if let Some(id) = inp.session_id.as_deref() {
+                    flush_children(&env, id);
                 }
             }));
             if r.is_err() {

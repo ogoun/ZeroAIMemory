@@ -18,6 +18,13 @@
 //! - мысли модели (`content.part` с `part.type: "think"`) и ответы не берутся;
 //! - записи субагентов лежат в своих файлах (`agents/agent-N/`); строка с `agentId` не `main` —
 //!   пропуск. Файл — одна сессия: её id — из входа хука (в журнале его нет).
+//!
+//! Режим субагента (M8.8): журнал `agents/<id>/wire.jsonl` ([`find_agent_wire`]); пропускаются,
+//! наоборот, строки `agentId: main`; запрос — любой `turn.prompt` (у субагента его даёт родитель);
+//! сборщик итога ([`Collector`]): `tool.call` — действие, `Read` (`display.path`/`args.path`) —
+//! прочитанный файл, `Bash` — команды чтения и `zam`; ответ инструмента записи в память —
+//! `tool.result` (`result.output`); последний ответ модели — части `content.part` с
+//! `part.type: "text"` (части одного шага — один ответ).
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -26,6 +33,7 @@ use serde_json::Value;
 use zam_core::snapshot::{SnapCommand, SnapshotData};
 use zam_core::toolpath::glob_path;
 
+use super::subagent::{Collector, SubOpts, value_text};
 use super::{TranscriptAdapter, strip_tags};
 
 /// Признаки строк, которые стоит разбирать.
@@ -34,6 +42,15 @@ pub const PREFILTER: [&str; 4] = [
     "\"tool.call\"",
     "\"tool.result\"",
     "\"protocol_version\"",
+];
+
+/// Режим субагента: и ответы модели (`content.part`).
+pub const PREFILTER_SUB: [&str; 5] = [
+    "\"turn.prompt\"",
+    "\"tool.call\"",
+    "\"tool.result\"",
+    "\"protocol_version\"",
+    "\"content.part\"",
 ];
 
 /// Служебные вставки Kimi в тексте запроса — не слова человека.
@@ -69,6 +86,9 @@ struct Event {
     args: Option<Value>,
     display: Option<Value>,
     result: Option<Value>,
+    part: Option<Value>,
+    #[serde(rename = "stepUuid")]
+    step: Option<String>,
 }
 
 /// Адаптер журнала Kimi Code.
@@ -80,6 +100,9 @@ pub struct KimiAdapter {
     data: SnapshotData,
     /// `toolCallId` → индекс команды (исход приходит позже, в `tool.result`).
     pending: HashMap<String, usize>,
+    /// Сборщик итога (режим субагента) и шаг последнего ответа модели.
+    sub: Option<Collector>,
+    text_step: Option<String>,
 }
 
 impl KimiAdapter {
@@ -91,6 +114,73 @@ impl KimiAdapter {
             skipped: 0,
             data: SnapshotData::default(),
             pending: HashMap::new(),
+            sub: None,
+            text_step: None,
+        }
+    }
+
+    /// Режим субагента (см. модуль); `None` — обычный снимок.
+    pub fn subagent(mut self, o: Option<&SubOpts>) -> Self {
+        self.sub = o.map(|o| Collector::new(&self.root, o));
+        self
+    }
+
+    /// Событие хода для сборщика итога: вызов, ответ инструмента, ответ модели.
+    fn sub_event(&mut self, e: &Event) {
+        let Some(c) = self.sub.as_mut() else { return };
+        fn str_of<'a>(v: Option<&'a Value>, k: &str) -> Option<&'a str> {
+            v.and_then(|v| v.get(k)).and_then(Value::as_str)
+        }
+        match e.kind.as_deref() {
+            Some("tool.call") => {
+                let name = e.name.as_deref().unwrap_or_default();
+                let id = e.call.as_deref();
+                c.call(id, name);
+                match name {
+                    "Bash" => {
+                        if let Some(cmd) = str_of(e.args.as_ref(), "command") {
+                            c.command(id, cmd, &self.root);
+                        }
+                    }
+                    "Read" => {
+                        let shown = str_of(e.display.as_ref(), "path")
+                            .filter(|p| Path::new(p).is_absolute());
+                        if let Some(p) = shown.or_else(|| str_of(e.args.as_ref(), "path")) {
+                            c.read(p, &self.root);
+                        }
+                    }
+                    _ => {}
+                }
+                self.text_step = None;
+            }
+            Some("tool.result") => {
+                if let Some(id) = e.call.as_deref().filter(|id| c.wants(id)) {
+                    let r = e.result.as_ref();
+                    let failed =
+                        r.and_then(|r| r.get("isError")).and_then(Value::as_bool) == Some(true);
+                    let text = r
+                        .and_then(|r| r.get("output"))
+                        .map(value_text)
+                        .unwrap_or_default();
+                    c.output(id, &text, failed);
+                }
+            }
+            Some("content.part") => {
+                let Some(part) = e.part.as_ref() else { return };
+                if part.get("type").and_then(Value::as_str) != Some("text") {
+                    return;
+                }
+                let Some(t) = part.get("text").and_then(Value::as_str) else {
+                    return;
+                };
+                if e.step.is_some() && e.step == self.text_step {
+                    c.append_text(t);
+                } else {
+                    c.text(t);
+                    self.text_step = e.step.clone();
+                }
+            }
+            _ => {}
         }
     }
 
@@ -160,7 +250,11 @@ impl TranscriptAdapter for KimiAdapter {
                 return;
             }
         };
-        if r.agent.as_deref().is_some_and(|a| a != MAIN_AGENT) {
+        // обычный снимок — только главный агент; журнал субагента — всё, кроме главного
+        let main = r.agent.as_deref().is_none_or(|a| a == MAIN_AGENT);
+        if self.sub.is_none() && !main
+            || self.sub.is_some() && r.agent.as_deref() == Some(MAIN_AGENT)
+        {
             return;
         }
         match r.kind.as_deref() {
@@ -171,17 +265,21 @@ impl TranscriptAdapter for KimiAdapter {
                 });
             }
             Some("turn.prompt") => {
-                let human = r
-                    .origin
-                    .as_ref()
-                    .and_then(|o| o.kind.as_deref())
-                    .is_none_or(|k| k == "user");
+                // у субагента запрос даёт родитель — любой `origin`
+                let human = self.sub.is_some()
+                    || r.origin
+                        .as_ref()
+                        .and_then(|o| o.kind.as_deref())
+                        .is_none_or(|k| k == "user");
                 if human {
                     self.prompt(r.input.as_ref());
                 }
             }
             Some("context.append_loop_event") => {
                 let Some(e) = r.event else { return };
+                if self.sub.is_some() {
+                    self.sub_event(&e);
+                }
                 match e.kind.as_deref() {
                     Some("tool.call") => self.tool_call(e),
                     Some("tool.result") => self.tool_result(e),
@@ -205,7 +303,11 @@ impl TranscriptAdapter for KimiAdapter {
     }
 
     fn finish(self: Box<Self>) -> SnapshotData {
-        self.data
+        let mut data = self.data;
+        if let Some(c) = self.sub {
+            data.subagent = Some(c.finish());
+        }
+        data
     }
 }
 
@@ -255,16 +357,25 @@ pub const WORKSPACES_MAX: usize = 512;
 /// каталог `sessions/<рабочая папка>/<сессия>` (до [`WORKSPACES_MAX`] рабочих папок). Id с
 /// символами вне `[A-Za-z0-9_.-]` или `..` — `None` (путь из id не строится).
 pub fn find_wire(home: &Path, session: &str) -> Option<PathBuf> {
-    let safe = !session.is_empty()
-        && !session.contains("..")
-        && session
+    find_agent_dir_wire(home, session, MAIN_AGENT)
+}
+
+/// Id из входа, пригодный для пути: непустой, `[A-Za-z0-9_.-]`, без `..`.
+fn safe_id(id: &str) -> bool {
+    !id.is_empty()
+        && !id.contains("..")
+        && id
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
-    if !safe {
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}
+
+/// Журнал агента `agent` (каталог `agents/<agent>/`) сессии `session` — как [`find_wire`].
+fn find_agent_dir_wire(home: &Path, session: &str, agent: &str) -> Option<PathBuf> {
+    if !safe_id(session) || !safe_id(agent) {
         return None;
     }
     let wire = |dir: &Path| {
-        let p = dir.join("agents").join(MAIN_AGENT).join("wire.jsonl");
+        let p = dir.join("agents").join(agent).join("wire.jsonl");
         p.is_file().then_some(p)
     };
     if let Some(dir) = index_dir(home, session)
@@ -277,6 +388,29 @@ pub fn find_wire(home: &Path, session: &str) -> Option<PathBuf> {
         .flatten()
         .take(WORKSPACES_MAX)
         .find_map(|ws| wire(&ws.path().join(session)))
+}
+
+/// Журнал субагента Kimi Code (M8.8): `agents/<agent_id>/wire.jsonl` сессии родителя `session`
+/// (каталог сессии — как у [`find_wire`]). Без `agent_id` (поля входа `SubagentStop` у Kimi не
+/// документированы) — самый свежий по времени изменения журнал агента сессии, кроме `main`
+/// **[решение исполнителя M8.8]**.
+pub fn find_agent_wire(home: &Path, session: &str, agent_id: Option<&str>) -> Option<PathBuf> {
+    if let Some(id) = agent_id {
+        return find_agent_dir_wire(home, session, id);
+    }
+    let main = find_wire(home, session)?;
+    let agents = main.parent()?.parent()?;
+    std::fs::read_dir(agents)
+        .ok()?
+        .flatten()
+        .filter(|e| e.file_name() != MAIN_AGENT)
+        .filter_map(|e| {
+            let p = e.path().join("wire.jsonl");
+            let t = std::fs::metadata(&p).and_then(|m| m.modified()).ok()?;
+            Some((t, p))
+        })
+        .max_by_key(|(t, _)| *t)
+        .map(|(_, p)| p)
 }
 
 /// Каталог сессии из хвоста индекса `session_index.jsonl` (последняя строка с этим id).

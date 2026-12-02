@@ -39,6 +39,9 @@
 //!   до [`SPAWN_MAX`] записей, каждая живёт [`SPAWN_TTL`]; правка — под замком `.spawn-….lock`;
 //!   просроченные записи снимает и `session-start` ([`prune_spawns`]), файл без изменений
 //!   дольше [`SPAWN_FILE_TTL`] удаляет [`gc_cache`];
+//! - `subtask-<сессия субагента>.json` — задача субагента для `subagent-stop` (M8.8, пишет
+//!   `subagent-start`), `subdone-<сессия>.json` — итоги субагентов родителю (строки, признак
+//!   выдачи; [`super::subagent_stop`]); брошенные удаляет [`gc_cache`] через сутки;
 //! - `snapst-<сессия>.json` и `snapq-<сессия>.json` — состояние и очередь снимка сессии (M6 §8а,
 //!   [`super::snapshot_queue`]);
 //! - `endq-<сессия>.json` — метка отложенного конца сессии (M7.6 §9.4 п. 2,
@@ -1513,6 +1516,12 @@ fn gc_ttl(n: &str) -> Option<Duration> {
         Some(super::deferred::DEFER_TTL)
     } else if n.starts_with("spawn-") && n.ends_with(".json") {
         Some(SPAWN_FILE_TTL)
+    } else if n.starts_with(super::subagent_stop::TASK_PREFIX) && n.ends_with(".json") {
+        // задача субагента, не дошедшего до `SubagentStop` (M8.8)
+        Some(super::subagent_stop::TASK_TTL)
+    } else if n.starts_with(super::subagent_stop::DONE_PREFIX) && n.ends_with(".json") {
+        // очередь итогов субагентов родителю (M8.8)
+        Some(super::subagent_stop::DONE_TTL)
     } else if n.starts_with('.')
         && (n.ends_with(".tmp") || n.ends_with(".lock") || n.ends_with(".trimfail"))
     {
@@ -1527,7 +1536,8 @@ fn gc_ttl(n: &str) -> Option<Duration> {
 /// `endq-*.json`, срок хука запроса `hookto-*.json`, счётчик подсказки о контексте
 /// `ctxhint-*.json`, метка сжатия Kimi `kcompact-*.json`, доставка с опозданием `late-*.json`,
 /// задачи сессии `sessinfo-*.json`, счётчик хуков `hookstat-*.jsonl` — M8.7) и привязки
-/// `agent-*.json` (M6 §7.1) старше [`SHOWN_TTL`], очереди `spawn-*.json`
+/// `agent-*.json` (M6 §7.1) старше [`SHOWN_TTL`], задачи и итоги субагентов `subtask-*.json`,
+/// `subdone-*.json` (M8.8) старше суток, очереди `spawn-*.json`
 /// старше [`SPAWN_FILE_TTL`] и временные `.*.tmp` и замки старше [`TMP_TTL`].
 ///
 /// **Порцией** (M7.6 §9.4 п. 3, решение координатора): имена каталога (без `metadata`)

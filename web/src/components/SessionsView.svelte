@@ -17,6 +17,13 @@
   // привязки к сессии агента (`GET /sessions/unattributed`) за 7 / 30 / 90 сут. по событиям, по
   // суткам — раскрытием. Раскладка — `JournalSplit` (§5.1 п. 5): в узкой области карточка сессии
   // вместо списка, в широкой — рядом; таблицы — в `.table-wrap`.
+  //
+  // M8.8 §6 (признак `subagent_handoff`): у сессии с субагентами карточка показывает раздел
+  // «Субагенты (N)» — карточку на каждого потомка (N — все потомки, как в строке «Субагенты: N»):
+  // тип, задача, итог, изменённые и прочитанные файлы, неудачные команды, источник, записи памяти —
+  // кнопками-ссылками на запись (`refRoute`); у субагента без итога (старый клиент, ещё идёт) —
+  // «итога нет». Итоги — `GET /sessions/{id}/subagents`; у самой сессии субагента итог — в блоке
+  // «Снимок сессии». Текст итога — из журнала агента: только как текст.
   import {
     ApiError,
     errorText,
@@ -25,10 +32,13 @@
     listSessions,
     listSpaces,
     sessionSnapshot,
+    sessionSubagents,
     unattributed,
     type Me,
     type SessionItem,
     type SessionSnapshot,
+    type SubagentData,
+    type SubagentItem,
     type TokenStat,
     type UnattributedRow,
     type User,
@@ -38,6 +48,7 @@
   import { descendantsOf, groupSessions, maybePartial } from '../lib/sessionTree';
   import { spaceLabel } from '../lib/spaceNames';
   import { localTime } from '../lib/time';
+  import { refRoute } from '../lib/worksApi';
   import JournalSplit from './JournalSplit.svelte';
 
   let {
@@ -338,6 +349,56 @@
     if (!id || !loaded || byId.has(id)) return;
     untrack(() => void fetchOne(id));
   });
+
+  // ---- итоги субагентов (M8.8 §6) ----
+
+  /** Подписи источника итога; неизвестный — как есть. */
+  const SOURCE_TITLE: Record<string, string> = {
+    subagent_stop: 'итог при завершении субагента',
+    post_tool: 'по ответу субагента родителю',
+  };
+  /** Итогов за запрос — предел `GET /sessions/{id}/subagents` (как потомков при раскрытии). */
+  const RESULTS_LIMIT = 500;
+  /** Итоги потомков открытой сессии по id сессии субагента — вместе с сессией, для которой они. */
+  let results = $state<{ id: string; items: Map<string, SubagentItem> } | null>(null);
+  let resultsError = $state('');
+  let resultsSeq = 0;
+  async function loadResults(id: string | null) {
+    const n = ++resultsSeq;
+    resultsError = '';
+    if (results?.id !== id) results = null;
+    if (!id) return;
+    try {
+      const r = await sessionSubagents(id, RESULTS_LIMIT, admin ? who : undefined);
+      if (n === resultsSeq) results = { id, items: new Map(r.items.map((x) => [x.id, x])) };
+    } catch (e) {
+      if (n !== resultsSeq) return;
+      if (e instanceof ApiError && e.status === 401) return onexpired();
+      resultsError = errorText(e);
+    }
+  }
+  // перечитываются, когда открыта другая сессия или пришли её потомки (`?parent=`)
+  let resultsKey = $derived(opened && openSubs.length ? `${opened.id}\n${openSubs.length}` : null);
+  $effect(() => {
+    const key = resultsKey;
+    untrack(() => void loadResults(key ? key.slice(0, key.indexOf('\n')) : null));
+  });
+  /** Итог потомка `id` открытой сессии (нет — `null`). */
+  const resultOf = (id: string) => (results && results.id === opened?.id ? (results.items.get(id) ?? null) : null);
+
+  let refError = $state('');
+  /** Запись итога субагента (`i:…`, `c:…`, `n:…`) — в её журнал или заметку. */
+  async function openRef(ref: string) {
+    refError = '';
+    try {
+      const r = await refRoute(who, ref);
+      if (r) go(r);
+      else refError = `Запись ${ref} недоступна: удалена или вне ваших пространств.`;
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 401) return onexpired();
+      refError = `Запись ${ref}: ${errorText(e)}`;
+    }
+  }
 </script>
 
 {#snippet table(rs: Row[], label: string)}
@@ -480,6 +541,75 @@
   </section>
 {/snippet}
 
+{#snippet subResult(d: SubagentData, data: SessionSnapshot['data'] | null)}
+  {@const failed = data ? data.commands.filter((c) => c.failed) : []}
+  {#if d.task}
+    <h5>Задача</h5>
+    <pre class="text" data-part="task">{d.task}</pre>
+  {/if}
+  {#if d.result}
+    <h5>Итог</h5>
+    <pre class="text" data-part="result">{d.result}</pre>
+  {:else}
+    <p class="muted small" data-part="result">итога нет</p>
+  {/if}
+  {#if data?.files.length}
+    <h5>Изменённые файлы ({data.files.length})</h5>
+    <ul data-part="files">{#each data.files as f, i (i)}<li><code>{f}</code></li>{/each}</ul>
+  {/if}
+  {#if d.files_read.length}
+    <h5>Прочитанные файлы ({d.files_read.length})</h5>
+    <ul data-part="read">{#each d.files_read as f, i (i)}<li><code>{f}</code></li>{/each}</ul>
+  {/if}
+  {#if failed.length}
+    <h5>Неудачные команды ({failed.length})</h5>
+    <ul data-part="failed">{#each failed as c, i (i)}<li><code>{c.cmd}</code></li>{/each}</ul>
+  {/if}
+  {#if d.entries.length}
+    <h5>Записи памяти ({d.entries.length})</h5>
+    <div class="refs" data-part="entries">
+      {#each d.entries as e (e)}
+        <button type="button" class="link ref" aria-label="Открыть запись {e}" onclick={() => openRef(e)}>{e}</button>
+      {/each}
+    </div>
+  {/if}
+  {#if d.facts.length}
+    <h5>Факты ({d.facts.length})</h5>
+    <ul data-part="facts">{#each d.facts as f, i (i)}<li><code>{f}</code></li>{/each}</ul>
+  {/if}
+{/snippet}
+
+{#snippet subagents(parent: SessionItem, list: SessionItem[])}
+  <section class="subagents" aria-label="Субагенты">
+    <h3>Субагенты ({list.length})</h3>
+    {#if resultsError}<p class="error" role="alert">{resultsError}</p>{/if}
+    {#if refError}<p class="error" role="alert">{refError}</p>{/if}
+    <div class="sub-cards">
+      {#each list as s (s.id)}
+        {@const r = resultOf(s.id)}
+        {@const d = r?.snapshot.data.subagent ?? null}
+        <article class="sub-card" data-subagent={s.id} aria-label="Субагент {s.id}">
+          <h4>
+            <a href={href({ name: 'sessions', session: s.id })}>{d?.agent_type ?? s.agent_type ?? 'субагент'}</a>
+            <code class="sid">{s.id}</code>
+          </h4>
+          {#if s.parent_id && s.parent_id !== parent.id}
+            <p class="muted small">субагент сессии <code>{s.parent_id}</code></p>
+          {/if}
+          {#if r && d}
+            <p class="muted small" data-part="source">
+              {localTime(r.snapshot.taken_at)} · {SOURCE_TITLE[d.source] ?? d.source}{d.actions != null ? ` · действий ${num(d.actions)}` : ''}
+            </p>
+            {@render subResult(d, r.snapshot.data)}
+          {:else}
+            <p class="muted small" data-no-result>итога нет</p>
+          {/if}
+        </article>
+      {/each}
+    </div>
+  </section>
+{/snippet}
+
 {#snippet card()}
   {#if gone}
     <section class="detail card" aria-label="Сессия {session}">
@@ -534,8 +664,22 @@
               {#each snap.data.commands as c, i (i)}<li><code>{c.cmd}</code>{#if c.failed}<span class="tag">ошибка</span>{/if}</li>{/each}
             </ul>
           {/if}
+          {#if snap.data.subagent}
+            <section class="sub-own" aria-label="Итог субагента">
+              <h4>
+                Итог субагента{snap.data.subagent.agent_type ? ` ${snap.data.subagent.agent_type}` : ''}
+              </h4>
+              <p class="muted small" data-part="source">
+                {SOURCE_TITLE[snap.data.subagent.source] ?? snap.data.subagent.source}{snap.data.subagent.actions != null
+                  ? ` · действий ${num(snap.data.subagent.actions)}`
+                  : ''}
+              </p>
+              {@render subResult(snap.data.subagent, null)}
+            </section>
+          {/if}
         </section>
       {/if}
+      {#if openSubs.length}{@render subagents(opened, openSubs)}{/if}
     </section>
   {/if}
 {/snippet}
@@ -651,12 +795,60 @@
     margin: 0;
     padding-left: 18px;
   }
-  .snapshot pre.text {
+  .snapshot pre.text,
+  .subagents pre.text {
     margin: 0;
     white-space: pre-wrap;
     word-break: break-word;
     font-family: inherit;
     font-size: 13px;
+  }
+  /* итоги субагентов (M8.8 §6): карточка на субагента — в широкой области сеткой, на телефоне
+     одна под другой */
+  .subagents {
+    margin-top: 16px;
+  }
+  .sub-cards {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 320px), 1fr));
+    gap: 10px;
+  }
+  .sub-card {
+    min-width: 0;
+    padding: 8px 10px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+  }
+  .sub-card h4,
+  .sub-own h4 {
+    margin: 0 0 2px;
+    font-size: 13px;
+    overflow-wrap: anywhere;
+  }
+  .sub-card .sid {
+    margin-left: 6px;
+    font-size: 11px;
+    color: var(--muted);
+  }
+  .sub-card h5,
+  .sub-own h5 {
+    margin: 6px 0 2px;
+    font-size: 12px;
+  }
+  .sub-card ul,
+  .sub-own ul {
+    margin: 0;
+    padding-left: 18px;
+    font-size: 12px;
+    overflow-wrap: anywhere;
+  }
+  .sub-own {
+    margin-top: 8px;
+  }
+  .refs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 10px;
   }
   /* касание: цели 44 px (§5.1 п. 2), между кнопками периода — зазор полосы */
   @media (pointer: coarse) {
@@ -666,6 +858,9 @@
     .days summary {
       display: flex;
       align-items: center;
+      min-height: 44px;
+    }
+    .ref {
       min-height: 44px;
     }
   }

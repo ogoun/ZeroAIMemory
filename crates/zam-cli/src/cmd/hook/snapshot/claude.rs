@@ -17,6 +17,14 @@
 //! - сессия — `sessionId` записи (совпадает с именем файла и `session_id` входа хука; поле
 //!   `session_id` записи — другой id, не используется). Чужая сессия пропускается; без
 //!   известной сессии берётся последняя сессия файла (смена `sessionId` сбрасывает собранное).
+//!
+//! Режим субагента (M8.8, журнал `subagents/agent-<id>.jsonl` из `agent_transcript_path`): все
+//! записи файла — субагента (`isSidechain: true`, `sessionId` родителя), поэтому без отсечки
+//! `isSidechain`, без фильтра сессии и без фильтра `origin` у запросов (первый — задача). Сборщик
+//! итога ([`Collector`]): каждый `tool_use` — действие, `Read` — прочитанный файл, `Bash` —
+//! команды чтения и `zam`, `SubagentHandback` (`input.message`) — отчёт, блоки `text` ответа —
+//! последний ответ; результат инструмента записи в память — второй разбор строки, только если
+//! сборщик ждёт ответа (обычная строка `tool_result` разбирается без содержимого).
 use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -27,6 +35,7 @@ use serde_json::Value;
 use zam_core::snapshot::{SnapCommand, SnapshotData};
 use zam_core::toolpath::glob_path;
 
+use super::subagent::{Collector, HANDBACK_TOOL, SubOpts, value_text};
 use super::{TranscriptAdapter, strip_tags};
 
 /// Признаки строк, которые стоит разбирать (§8а).
@@ -35,6 +44,15 @@ pub const PREFILTER: [&str; 4] = [
     "\"compact_boundary\"",
     "\"type\":\"user\"",
     "\"tool_use\"",
+];
+
+/// Режим субагента: и ответы модели без инструментов (итог).
+pub const PREFILTER_SUB: [&str; 5] = [
+    "\"isCompactSummary\"",
+    "\"compact_boundary\"",
+    "\"type\":\"user\"",
+    "\"tool_use\"",
+    "\"type\":\"assistant\"",
 ];
 
 /// Вставки клиента и хуков в тексте запроса — не слова человека.
@@ -142,6 +160,8 @@ struct ToolInput {
     command: Option<Value>,
     file_path: Option<Value>,
     notebook_path: Option<Value>,
+    /// Отчёт `SubagentHandback` (режим субагента).
+    message: Option<Value>,
 }
 
 /// Адаптер журнала Claude Code.
@@ -154,6 +174,8 @@ pub struct ClaudeAdapter {
     data: SnapshotData,
     /// `tool_use.id` → индекс команды (исход приходит позже, в `tool_result`).
     pending: HashMap<String, usize>,
+    /// Сборщик итога (режим субагента).
+    sub: Option<Collector>,
 }
 
 impl ClaudeAdapter {
@@ -166,6 +188,37 @@ impl ClaudeAdapter {
             after_boundary: false,
             data: SnapshotData::default(),
             pending: HashMap::new(),
+            sub: None,
+        }
+    }
+
+    /// Режим субагента (см. модуль); `None` — обычный снимок.
+    pub fn subagent(mut self, o: Option<&SubOpts>) -> Self {
+        self.sub = o.map(|o| Collector::new(&self.root, o));
+        self
+    }
+
+    /// Результаты инструментов, которых ждёт сборщик (второй разбор строки целиком).
+    fn sub_results(&mut self, line: &str) {
+        let Some(c) = self.sub.as_mut() else { return };
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            return;
+        };
+        let Some(blocks) = v.pointer("/message/content").and_then(Value::as_array) else {
+            return;
+        };
+        for b in blocks {
+            if b.get("type").and_then(Value::as_str) != Some("tool_result") {
+                continue;
+            }
+            let Some(id) = b.get("tool_use_id").and_then(Value::as_str) else {
+                continue;
+            };
+            if c.wants(id) {
+                let failed = b.get("is_error").and_then(Value::as_bool) == Some(true);
+                let text = b.get("content").map(value_text).unwrap_or_default();
+                c.output(id, &text, failed);
+            }
         }
     }
 
@@ -222,10 +275,12 @@ impl ClaudeAdapter {
         if r.tool_result.is_some() || r.is_meta == Some(true) {
             return;
         }
-        if r.origin
-            .as_ref()
-            .and_then(|o| o.kind.as_deref())
-            .is_some_and(|k| k != "human")
+        // у субагента запросы — от родителя (задача, сообщения), не человека
+        if self.sub.is_none()
+            && r.origin
+                .as_ref()
+                .and_then(|o| o.kind.as_deref())
+                .is_some_and(|k| k != "human")
         {
             return;
         }
@@ -253,12 +308,40 @@ impl ClaudeAdapter {
             .map(PathBuf::from)
             .unwrap_or_else(|| self.root.clone());
         for b in blocks {
+            if let Some(c) = self.sub.as_mut()
+                && b.kind.as_deref() == Some("text")
+                && let Some(t) = b.text.as_ref().and_then(Value::as_str)
+            {
+                c.text(t);
+            }
             if b.kind.as_deref() != Some("tool_use") {
                 continue;
             }
             let (Some(name), Some(input)) = (b.name.as_deref(), b.input) else {
                 continue;
             };
+            if let Some(c) = self.sub.as_mut() {
+                c.call(b.id.as_deref(), name);
+                let s = |v: &Option<Value>| v.as_ref().and_then(Value::as_str).map(str::to_string);
+                match name {
+                    "Bash" | "PowerShell" => {
+                        if let Some(cmd) = s(&input.command) {
+                            c.command(b.id.as_deref(), &cmd, &cwd);
+                        }
+                    }
+                    "Read" => {
+                        if let Some(p) = s(&input.file_path) {
+                            c.read(&p, &cwd);
+                        }
+                    }
+                    HANDBACK_TOOL => {
+                        if let Some(m) = s(&input.message) {
+                            c.handback(&m);
+                        }
+                    }
+                    _ => {}
+                }
+            }
             match name {
                 "Bash" | "PowerShell" => {
                     if let Some(cmd) = input.command.as_ref().and_then(Value::as_str) {
@@ -296,7 +379,15 @@ impl TranscriptAdapter for ClaudeAdapter {
                 return;
             }
         };
-        if r.sidechain == Some(true) || !self.own(r.session.as_deref()) {
+        if self.sub.is_some() {
+            // журнал субагента: все записи — его (без отсечки `isSidechain` и сессии)
+            if r.kind.as_deref() == Some("user")
+                && self.sub.as_ref().is_some_and(Collector::waiting)
+                && line.contains("\"tool_result\"")
+            {
+                self.sub_results(line);
+            }
+        } else if r.sidechain == Some(true) || !self.own(r.session.as_deref()) {
             return;
         }
         match r.kind.as_deref() {
@@ -322,7 +413,11 @@ impl TranscriptAdapter for ClaudeAdapter {
     }
 
     fn finish(self: Box<Self>) -> SnapshotData {
-        self.data
+        let mut data = self.data;
+        if let Some(c) = self.sub {
+            data.subagent = Some(c.finish());
+        }
+        data
     }
 }
 
