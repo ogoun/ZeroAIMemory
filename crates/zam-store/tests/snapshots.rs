@@ -59,6 +59,68 @@ fn row(session: &str, taken_at: &str, trigger: SnapTrigger) -> SnapshotRow {
     }
 }
 
+/// Итог субагента (M8.8): снимок запасного пути (`source: post_tool` — только ответ инструмента
+/// делегирования) не заменяет снимок `SubagentStop` той же сессии даже более новый (у Kimi Code
+/// оба приходят почти одновременно, и частичный мог затереть полный); наоборот — заменяет, как
+/// обычно; повтор `SubagentStop` — тоже.
+#[tokio::test]
+async fn subagent_post_tool_never_replaces_subagent_stop() {
+    use zam_core::snapshot::{SubagentData, SubagentSource};
+    let (_dd, db) = db("sub-source").await;
+    let sub = |at: &str, source: SubagentSource, result: &str| SnapshotRow {
+        data: SnapshotData {
+            subagent: Some(SubagentData {
+                result: Some(result.into()),
+                source,
+                ..SubagentData::default()
+            }),
+            ..SnapshotData::default()
+        },
+        ..row("p:agent-0", at, SnapTrigger::Stop)
+    };
+    session(&db, "p:agent-0").await;
+    let full = sub(
+        "2026-12-02T12:41:36.490Z",
+        SubagentSource::SubagentStop,
+        "полный",
+    );
+    assert!(put_snapshot(&db, &full).await.unwrap());
+    let late = sub(
+        "2026-12-02T12:41:36.501Z",
+        SubagentSource::PostTool,
+        "частичный",
+    );
+    assert!(!put_snapshot(&db, &late).await.unwrap());
+    assert_eq!(get_snapshot(&db, "p:agent-0").await.unwrap(), Some(full));
+    let again = sub(
+        "2026-12-02T12:45:00Z",
+        SubagentSource::SubagentStop,
+        "повтор",
+    );
+    assert!(put_snapshot(&db, &again).await.unwrap());
+    // обратный порядок: снимок запасного пути, затем `SubagentStop` — заменяет
+    session(&db, "q:agent-1").await;
+    let first = SnapshotRow {
+        session_id: "q:agent-1".into(),
+        ..sub(
+            "2026-12-02T12:41:36Z",
+            SubagentSource::PostTool,
+            "частичный",
+        )
+    };
+    assert!(put_snapshot(&db, &first).await.unwrap());
+    let then = SnapshotRow {
+        session_id: "q:agent-1".into(),
+        ..sub(
+            "2026-12-02T12:41:37Z",
+            SubagentSource::SubagentStop,
+            "полный",
+        )
+    };
+    assert!(put_snapshot(&db, &then).await.unwrap());
+    assert_eq!(get_snapshot(&db, "q:agent-1").await.unwrap(), Some(then));
+}
+
 /// Снимок сессии один: повторная запись заменяет прежний целиком; чтение возвращает то, что
 /// записано; снимка нет — `None`; сессии нет — `NotFound`, ничего не записано.
 #[tokio::test]
@@ -223,6 +285,22 @@ async fn digest_snapshot_skips_ended_sessions() {
     put_snapshot(&db, &row("D", "2026-11-05T11:30:00Z", SnapTrigger::Stop))
         .await
         .unwrap();
+    assert_eq!(pick(Some("C")).await.as_deref(), Some("D"));
+    // M8.8.2: сессия субагента (её снимок — итог субагента, без отметки конца) — не оборванная
+    // работа человека: её итог — в «Прошлой работе» под родителем
+    let s = SessionTouch {
+        id: "D:agent-0".into(),
+        solution_guid: Some(guid.parse().unwrap()),
+        parent_id: Some("D".into()),
+        ..SessionTouch::default()
+    };
+    touch_session(&db, &s).await.unwrap();
+    put_snapshot(
+        &db,
+        &row("D:agent-0", "2026-11-05T11:40:00Z", SnapTrigger::Stop),
+    )
+    .await
+    .unwrap();
     assert_eq!(pick(Some("C")).await.as_deref(), Some("D"));
 }
 

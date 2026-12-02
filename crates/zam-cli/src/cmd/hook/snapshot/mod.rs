@@ -922,7 +922,8 @@ pub fn summary_tail(text: &str, max: usize) -> String {
     tail_bytes(out, max).to_string()
 }
 
-/// Текст без вставок `<тег>…</тег>`; пробелы по краям сняты. Незакрытая вставка (`<тег>` без
+/// Текст без вставок `<тег>…</тег>` и `<тег атрибуты…>…</тег>` (Kimi Code 2.8:
+/// `<hook_result hook_event="…">`); пробелы по краям сняты. Незакрытая вставка (`<тег>` без
 /// `</тег>`) вырезается до конца текста: это вывод, обрезанный клиентом или самим журналом, и
 /// слова человека после него не идут (лучше потерять хвост запроса, чем взять вывод команды).
 pub(crate) fn strip_tags(text: &str, tags: &[&str]) -> String {
@@ -930,12 +931,31 @@ pub(crate) fn strip_tags(text: &str, tags: &[&str]) -> String {
     loop {
         let found = tags
             .iter()
-            .filter_map(|t| s.find(&format!("<{t}>")).map(|i| (i, *t)))
+            .filter_map(|t| open_tag(&s, t).map(|(i, j)| (i, j, *t)))
             .min();
-        let Some((i, t)) = found else { break };
+        let Some((i, j, t)) = found else { break };
         let close = format!("</{t}>");
-        let end = s[i..].find(&close).map_or(s.len(), |j| i + j + close.len());
+        let end = s[j..].find(&close).map_or(s.len(), |k| j + k + close.len());
         s.replace_range(i..end, "");
     }
     s.trim().to_string()
+}
+
+/// Первое открытие вставки `<tag>` или `<tag атрибуты…>` в `s`: начало и конец открывающего тега
+/// (`<tag-другой>` — не она). Открытие без `>` — до конца текста.
+fn open_tag(s: &str, tag: &str) -> Option<(usize, usize)> {
+    let pat = format!("<{tag}");
+    let mut from = 0;
+    while let Some(k) = s[from..].find(&pat) {
+        let i = from + k;
+        let after = i + pat.len();
+        match s[after..].chars().next() {
+            Some('>') => return Some((i, after + 1)),
+            Some(c) if c.is_whitespace() => {
+                return Some((i, s[after..].find('>').map_or(s.len(), |g| after + g + 1)));
+            }
+            _ => from = after,
+        }
+    }
+    None
 }

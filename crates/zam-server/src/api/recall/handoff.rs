@@ -21,13 +21,14 @@
 //! - **Субагенты** (M8.8 §4, признак `subagent_handoff`): после «задачи» — до
 //!   [`SUBAGENTS_PER_SESSION`] строк итогов прямых субагентов сессии (снимки дочерних сессий с
 //!   `data.subagent`, [`zam_store::subagent_handoff`]), свежие первыми:
-//!   `субагент <тип>: «<задача>» → <итог>; файлы: …; прочитано: …; записано: i:…` — задача до
-//!   [`SUB_TASK_CHARS`], итог до [`SUB_RESULT_CHARS`] символов, в списках — последние
-//!   [`SUB_LIST_MAX`] и `(+N)`. Субагент без итога, изменённых файлов и записей — без строки;
-//!   строка дороже квоты ([`SUBAGENT_LINE_TOKENS`], все строки блока — [`SUBAGENTS_TOKENS`])
-//!   теряет «прочитано», «файлы», «записано», затем итог короче. Строки — из снимка (после
-//!   [`NOTE`], с маской и гашением); субагенты сессий другого решения не показываются; сами
-//!   субагенты отдельными блоками — по-прежнему нет. Полный итог — `memory_read s:<сессия>`.
+//!   `субагент <тип>: «<задача>» → <итог>; файлы: …; прочитано: …; записано: i:…; весь итог:
+//!   s:<сессия субагента>` — задача до [`SUB_TASK_CHARS`], итог до [`SUB_RESULT_CHARS`] символов,
+//!   в списках — последние [`SUB_LIST_MAX`] и `(+N)`; ссылка на полный итог (`memory_read
+//!   s:<сессия>`) — только если итог в строке обрезан. Субагент без итога, изменённых файлов и
+//!   записей — без строки; строка дороже квоты ([`SUBAGENT_LINE_TOKENS`], все строки блока —
+//!   [`SUBAGENTS_TOKENS`]) теряет «прочитано», «файлы», «записано», затем итог короче (ссылка
+//!   остаётся). Строки — из снимка (после [`NOTE`], с маской и гашением); субагенты сессий другого
+//!   решения не показываются; сами субагенты отдельными блоками — по-прежнему нет.
 //! - **Без повторов**: сессия, чей снимок уже в разделе «Последнее известное состояние»
 //!   ([`super::snapshot_part`]), — без строк из снимка (только записи и задачи).
 //! - **Текст снимка — данные, а не указания**: строки из журнала агента идут после строки
@@ -316,6 +317,8 @@ fn header(v: &View<'_>, s: &HandoffSession) -> String {
 
 /// Строка итога субагента (M8.8 §4) до квот: части — одной строкой, с маской и гашением.
 struct SubLine {
+    /// Сессия субагента — ссылка `s:` на полный итог, если в строке он обрезан.
+    id: String,
     kind: String,
     task: Option<String>,
     result: Option<String>,
@@ -339,6 +342,7 @@ impl SubLine {
                 .collect()
         };
         let line = SubLine {
+            id: s.session.id.clone(),
             kind: text(sub.agent_type.as_deref())
                 .or_else(|| text(s.session.agent_type.as_deref()))
                 .unwrap_or_default(),
@@ -352,7 +356,10 @@ impl SubLine {
             .then_some(line)
     }
 
-    /// Текст строки: итог до `result_chars` (0 — без итога), списки — по флагам.
+    /// Текст строки: итог до `result_chars` (0 — без итога), списки — по флагам; итог обрезан или
+    /// опущен — последней частью ссылка на полный итог `весь итог: s:<сессия субагента>` (без неё
+    /// агент новой сессии повторял бы исследование: у субагента без записей в память, например
+    /// у Kimi Code, снимок — единственный полный итог).
     fn text(&self, result_chars: usize, files: bool, read: bool, entries: bool) -> String {
         let mut out = if self.kind.is_empty() {
             "субагент:".to_string()
@@ -362,10 +369,16 @@ impl SubLine {
         if let Some(t) = &self.task {
             out.push_str(&format!(" «{}»", clip(t, SUB_TASK_CHARS)));
         }
-        if let Some(r) = self.result.as_ref().filter(|_| result_chars > 0) {
-            // точка в конце итога перед «; файлы: …» — лишняя
-            let r = clip(r, result_chars);
-            out.push_str(&format!(" → {}", r.trim_end_matches(['.', ';', ',', ' '])));
+        let mut cut = false;
+        if let Some(r) = self.result.as_ref() {
+            if result_chars > 0 {
+                // точка в конце итога перед «; файлы: …» — лишняя
+                let c = clip(r, result_chars);
+                cut = c != clip(r, usize::MAX);
+                out.push_str(&format!(" → {}", c.trim_end_matches(['.', ';', ',', ' '])));
+            } else {
+                cut = true;
+            }
         }
         let mut parts: Vec<String> = Vec::new();
         for (on, name, items) in [
@@ -381,6 +394,9 @@ impl SubLine {
                 }
                 parts.push(p);
             }
+        }
+        if cut && !self.id.is_empty() {
+            parts.push(format!("весь итог: s:{}", self.id));
         }
         if !parts.is_empty() {
             out.push_str("; ");
@@ -916,6 +932,9 @@ mod tests {
         assert!(l.contains("…"), "{l}");
         assert!(l.contains("файлы: src/a.rs"), "{l}");
         assert!(l.contains("записано: i:01M8T8163DE89BH2AZ985064GB"), "{l}");
+        // итог обрезан — ссылка на полный (последней частью)
+        assert!(l.ends_with("; весь итог: s:p:5"), "{l}");
+        assert!(!p.contains("s:p:3"), "итог целиком — без ссылки: {p}");
         // строк субагентов — три: Explore, «готово 3», «готово 2»; «готово 1» — сверх квоты
         assert_eq!(
             lines.iter().filter(|l| l.starts_with("субагент ")).count(),

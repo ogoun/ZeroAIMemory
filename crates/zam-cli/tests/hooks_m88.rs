@@ -698,40 +698,86 @@ fn trivial_errors_no_loop_line() {
     assert!(last.contains(LOOP), "{last}");
 }
 
-/// Kimi Code: `SubagentStop` без `agent_id` (поля не документированы) — журнал субагента —
-/// свежий `agents/<id>/wire.jsonl` сессии родителя; снимок сессии субагента `<родитель>:h-<хэш>`
-/// уходит на сервер, строки итога — в отложенный вывод родителя (до модели — с запросом) и
-/// помечены выданными: `post-tool` родителя их не повторяет.
-#[test]
-fn kimi_subagent_stop_deferred() {
-    let _g = serial();
-    let p = Proj::new("kimi");
-    let (url, seen_req) = stub();
-    let kimi = p.home.join("kimi-home");
-    let sdir = kimi.join("sessions/wd_repo_000000000000/pk1/agents");
+/// Журнал субагента Kimi Code `agent` сессии `parent` (`<KIMI_CODE_HOME>/sessions/…/agents/
+/// <agent>/wire.jsonl`, рядом — журнал `main`): задача «Найди конфиг», чтение `src/c.rs` и итог.
+fn kimi_sub_wire(kimi: &std::path::Path, parent: &str, agent: &str) {
+    let sdir = kimi
+        .join("sessions/wd_repo_000000000000")
+        .join(parent)
+        .join("agents");
     std::fs::create_dir_all(sdir.join("main")).unwrap();
     std::fs::write(
         sdir.join("main/wire.jsonl"),
         "{\"type\":\"metadata\",\"protocol_version\":\"1.5\"}\n",
     )
     .unwrap();
-    std::fs::create_dir_all(sdir.join("agent-1")).unwrap();
+    std::fs::create_dir_all(sdir.join(agent)).unwrap();
     let ev = |event: Value| {
-        json!({"type": "context.append_loop_event", "agentId": "agent-1", "event": event,
+        json!({"type": "context.append_loop_event", "agentId": agent, "event": event,
                "time": 1_795_912_760_000u64})
         .to_string()
     };
+    let prompt = json!({"type": "turn.prompt", "agentId": agent,
+                        "input": [{"type": "text", "text": "Найди конфиг"}],
+                        "origin": {"kind": "system_trigger"}, "time": 1_795_912_760_000u64});
     let lines = [
         r#"{"type":"metadata","protocol_version":"1.5"}"#.to_string(),
-        r#"{"type":"turn.prompt","agentId":"agent-1","input":[{"type":"text","text":"Найди конфиг"}],"origin":{"kind":"system_trigger"},"time":1795912760000}"#.to_string(),
-        ev(json!({"type": "tool.call", "toolCallId": "k1", "name": "Read",
-                  "args": {"path": "src/c.rs"}})),
+        prompt.to_string(),
+        ev(
+            json!({"type": "tool.call", "toolCallId": "k1", "name": "Read",
+                  "args": {"path": "src/c.rs"}}),
+        ),
         ev(json!({"type": "content.part", "stepUuid": "s2",
                   "part": {"type": "text", "text": "Конфиг — src/c.rs:7."}})),
     ];
-    std::fs::write(sdir.join("agent-1/wire.jsonl"), lines.join("\n") + "\n").unwrap();
+    std::fs::write(sdir.join(agent).join("wire.jsonl"), lines.join("\n") + "\n").unwrap();
+}
+
+/// `PostToolUse` инструмента `Agent` у родителя Kimi Code 2.8: ответ — строка с заголовком
+/// (`agent_id: …`), `[summary]` и подсказкой продолжения.
+fn kimi_agent_done(p: &Proj, parent: &str, agent: &str) -> Value {
+    let out = format!(
+        "agent_id: {agent}\nactual_subagent_type: explore\nstatus: completed\n\
+         stop_reason: completed\n\n[summary]\nКонфиг — src/c.rs:7.\n\n\
+         resume_hint: Continue with Agent(resume=\"{agent}\", prompt=\"...\")."
+    );
+    p.ev(
+        "PostToolUse",
+        parent,
+        json!({"tool_name": "Agent", "tool_call_id": "t9",
+               "tool_input": {"description": "d", "subagent_type": "explore",
+                              "prompt": "Найди конфиг"},
+               "tool_output": out}),
+    )
+}
+
+/// `UserPromptSubmit` Kimi Code (запрос — частями).
+fn kimi_prompt(p: &Proj, parent: &str, text: &str) -> Value {
+    p.ev(
+        "UserPromptSubmit",
+        parent,
+        json!({"prompt": [{"type": "text", "text": text}], "is_steer": false}),
+    )
+}
+
+/// Kimi Code 2.8: `SubagentStop` без `agent_id` и журнала (`agent_name`, `response`) — журнал
+/// субагента — свежий `agents/<id>/wire.jsonl` сессии родителя, id — его каталог: снимок сессии
+/// `<родитель>:agent-1` уходит на сервер, строки итога ждут в `subdone-*` невыданными и приходят
+/// с запросом человека (`prompt`) один раз; `post-tool` родителя на `Agent` того же субагента
+/// (ответ `agent_id: agent-1`) — ни второй записи, ни снимка запасного пути.
+#[test]
+fn kimi_subagent_stop_deferred() {
+    let _g = serial();
+    let p = Proj::new("kimi");
+    let (url, seen_req) = stub();
+    let kimi = p.home.join("kimi-home");
+    kimi_sub_wire(&kimi, "pk1", "agent-1");
     let kimi_env = [("KIMI_CODE_HOME", kimi.to_str().unwrap())];
-    let stop = json!({"session_id": "pk1", "cwd": p.repo, "hook_event_name": "SubagentStop"});
+    let stop = p.ev(
+        "SubagentStop",
+        "pk1",
+        json!({"agent_name": "explore", "response": "Конфиг — src/c.rs:7."}),
+    );
     let o = p.hook(&url, "subagent-stop", "kimi", &stop, &kimi_env);
     assert!(
         String::from_utf8_lossy(&o.stdout).trim().is_empty(),
@@ -740,7 +786,7 @@ fn kimi_subagent_stop_deferred() {
     let reqs = seen(&seen_req);
     let put = reqs
         .iter()
-        .find(|(m, path, _)| m == "PUT" && path.starts_with("/api/v1/sessions/pk1%3Ah-"))
+        .find(|(m, path, _)| m == "PUT" && path == "/api/v1/sessions/pk1%3Aagent-1/snapshot")
         .unwrap_or_else(|| panic!("PUT: {reqs:?}\n{}", p.log()));
     assert_eq!(
         put.2["data"]["subagent"]["task"], "Найди конфиг",
@@ -749,11 +795,119 @@ fn kimi_subagent_stop_deferred() {
     );
     assert_eq!(put.2["data"]["subagent"]["result"], "Конфиг — src/c.rs:7.");
     assert_eq!(put.2["data"]["subagent"]["files_read"], json!(["src/c.rs"]));
-    let defer = p
-        .session_file("defer", "pk1", ".json")
-        .expect("отложенный вывод");
-    let text = std::fs::read_to_string(defer).unwrap();
-    assert!(text.contains("итог субагента («Найди конфиг»)"), "{text}");
+    assert_eq!(put.2["data"]["subagent"]["agent_type"], "explore");
+    assert!(p.session_file("defer", "pk1", ".json").is_none());
     let d = p.done("pk1");
-    assert_eq!(d[0]["delivered"], true, "{d:?}");
+    assert_eq!(
+        (d.len(), &d[0]["key"], &d[0]["delivered"]),
+        (1, &json!("agent-1"), &json!(false)),
+        "{d:?}"
+    );
+    // `post-tool` родителя на `Agent` того же субагента — без запасного пути и без вывода
+    let o = p.hook(
+        DEAD,
+        "post-tool",
+        "kimi",
+        &kimi_agent_done(&p, "pk1", "agent-1"),
+        &kimi_env,
+    );
+    assert!(String::from_utf8_lossy(&o.stdout).trim().is_empty());
+    assert_eq!(p.done("pk1").len(), 1, "{:?}", p.done("pk1"));
+    assert!(p.session_file("snapq", "pk1_agent-1", ".json").is_none());
+    // строки итога — с запросом человека, один раз
+    let o = p.hook(
+        DEAD,
+        "prompt",
+        "kimi",
+        &kimi_prompt(&p, "pk1", "Что нашёл субагент?"),
+        &kimi_env,
+    );
+    let text = String::from_utf8_lossy(&o.stdout).into_owned();
+    assert_eq!(
+        text.matches("итог субагента explore («Найди конфиг»)")
+            .count(),
+        1,
+        "{text}"
+    );
+    assert!(text.contains("memory_read s:pk1:agent-1"), "{text}");
+    assert_eq!(p.done("pk1")[0]["delivered"], true);
+    let o = p.hook(
+        DEAD,
+        "prompt",
+        "kimi",
+        &kimi_prompt(&p, "pk1", "Ещё"),
+        &kimi_env,
+    );
+    assert!(!String::from_utf8_lossy(&o.stdout).contains("итог субагента"));
+}
+
+/// Kimi Code 2.8 (живая проверка M8.8, i:01M8VD3JA6EKKAG2D7N7QBNC78): `SubagentStop` Kimi не
+/// ждёт, и `post-tool` родителя на `Agent` успевает первым — запасной путь занимает ключ
+/// `agent-1` из ответа (запись `fallback`, снимок в очереди, вывода нет); `SubagentStop` того же
+/// субагента заменяет запись своим итогом (ссылка `s:`) и снимок в очереди — полным: один
+/// ребёнок `<родитель>:agent-1`, одна строка с запросом.
+#[test]
+fn kimi_fallback_first_then_subagent_stop() {
+    let _g = serial();
+    let p = Proj::new("kimi-race");
+    let kimi = p.home.join("kimi-home");
+    kimi_sub_wire(&kimi, "pk2", "agent-1");
+    let kimi_env = [("KIMI_CODE_HOME", kimi.to_str().unwrap())];
+    let o = p.hook(
+        DEAD,
+        "post-tool",
+        "kimi",
+        &kimi_agent_done(&p, "pk2", "agent-1"),
+        &kimi_env,
+    );
+    assert!(String::from_utf8_lossy(&o.stdout).trim().is_empty());
+    let d = p.done("pk2");
+    assert_eq!(
+        (d.len(), &d[0]["key"], &d[0]["fallback"], &d[0]["delivered"]),
+        (1, &json!("agent-1"), &json!(true), &json!(false)),
+        "{d:?}"
+    );
+    assert!(
+        p.session_file("snapq", "pk2_agent-1", ".json").is_some(),
+        "снимок запасного пути — в очереди"
+    );
+    let (url, seen_req) = stub();
+    let stop = p.ev(
+        "SubagentStop",
+        "pk2",
+        json!({"agent_name": "explore", "response": "Конфиг — src/c.rs:7."}),
+    );
+    p.hook(&url, "subagent-stop", "kimi", &stop, &kimi_env);
+    let reqs = seen(&seen_req);
+    let puts: Vec<_> = reqs
+        .iter()
+        .filter(|(m, path, _)| m == "PUT" && path.ends_with("/snapshot"))
+        .collect();
+    assert_eq!(puts.len(), 1, "{puts:?}\n{}", p.log());
+    assert_eq!(puts[0].1, "/api/v1/sessions/pk2%3Aagent-1/snapshot");
+    assert_eq!(puts[0].2["data"]["subagent"]["source"], "subagent_stop");
+    assert_eq!(
+        puts[0].2["data"]["subagent"]["files_read"],
+        json!(["src/c.rs"])
+    );
+    assert!(
+        p.session_file("snapq", "pk2_agent-1", ".json").is_none(),
+        "очередь — полный снимок, отправлен"
+    );
+    let d = p.done("pk2");
+    assert_eq!(
+        (d.len(), &d[0]["fallback"], &d[0]["delivered"]),
+        (1, &json!(false), &json!(false)),
+        "{d:?}"
+    );
+    let o = p.hook(
+        DEAD,
+        "prompt",
+        "kimi",
+        &kimi_prompt(&p, "pk2", "Что нашёл субагент?"),
+        &kimi_env,
+    );
+    let text = String::from_utf8_lossy(&o.stdout).into_owned();
+    assert_eq!(text.matches("итог субагента").count(), 1, "{text}");
+    assert!(text.contains("memory_read s:pk2:agent-1"), "{text}");
 }

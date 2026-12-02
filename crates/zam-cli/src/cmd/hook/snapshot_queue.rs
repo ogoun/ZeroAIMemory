@@ -1426,6 +1426,11 @@ pub fn queued(env: &Env, session: &str) -> bool {
     queue_path(env, session).is_file()
 }
 
+/// Снимок сессии уже снят с признаком конца (`snapst-*`: снимок субагента, `SessionEnd`).
+pub fn ended(env: &Env, session: &str) -> bool {
+    read_state(&state_path(env, session)).is_some_and(|s| s.ended)
+}
+
 /// Начало имени метки отложенного конца сессии (`endq-<сессия>.json`).
 pub const END_MARK_PREFIX: &str = "endq-";
 

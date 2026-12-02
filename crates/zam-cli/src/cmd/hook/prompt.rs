@@ -31,7 +31,10 @@
 //!
 //! M8 (Kimi Code): вывод прочих хуков сессии, который Kimi до модели не доводит, — первым
 //! текстом вывода ([`deferred::take`]: дайджест старта, подсказки `pre-tool` и `post-tool`), без
-//! сети и при выключенных подсказках запроса; `/recall(prompt)` получает остаток канала.
+//! сети и при выключенных подсказках запроса; `/recall(prompt)` получает остаток канала. M8.8:
+//! за ним — невыданные строки итогов субагентов (очередь `subdone-*`,
+//! [`super::subagent_stop::take_lines`]) — им место до половины остатка канала отводится раньше
+//! отложенного вывода, иначе дайджест старта при `resume` занимал канал целиком.
 //!
 //! M8.4 §3 (локальный препроцессинг запроса): `hooks.preprocess.on` в кэше `hooks.json`
 //! ([`super::Settings::preprocess`]) — `/recall` с `deep: true`, промпт до [`PROMPT_DEEP_MAX`]
@@ -107,6 +110,20 @@ pub fn run(env: &Env, inp: &Input, s: &Settings) -> Output {
         .as_deref()
         .map_or(0, |t| super::output::size_in(t, env.agent) + RECOVERY_SEP);
     let budget = deferred::budget(env.agent, room).saturating_sub(late_size);
+    // Kimi Code (M8.8): строки итогов субагентов — своим местом до половины остатка канала, до
+    // отложенного вывода (новый дайджест старта при `resume` иначе занимал канал целиком, и
+    // строка итога ждала запроса, которого в `kimi -p` нет)
+    let subs = match session {
+        Some(id) if env.agent.defers(Kind::PostTool) => {
+            super::subagent_stop::take_lines(env, id, budget / 2)
+        }
+        _ => String::new(),
+    };
+    let budget = if subs.is_empty() {
+        budget
+    } else {
+        budget.saturating_sub(super::output::size_in(&subs, env.agent) + RECOVERY_SEP)
+    };
     // Kimi Code (M8.5): контекст сжат посреди хода — пакет восстановления на месте отложенного
     // вывода (очередь ждёт следующего запроса)
     let recover = (deferred::compacted(env, session) && s.flag_on(Flag::Recovery))
@@ -116,7 +133,7 @@ pub fn run(env: &Env, inp: &Input, s: &Settings) -> Output {
     } else {
         deferred::take(env, session, budget)
     };
-    let pending = join_parts(late.as_deref().unwrap_or(""), &queued);
+    let pending = join_parts(late.as_deref().unwrap_or(""), &join_parts(&queued, &subs));
     // место строки о контексте — тоже вне ответа сервера
     let kept = match &hint {
         Some(h) => format!("{pending}\n\n{h}"),
@@ -124,7 +141,7 @@ pub fn run(env: &Env, inp: &Input, s: &Settings) -> Output {
     };
     let (out, recovered) = fetch(env, inp, s, prompt, deep, &kept, recover);
     let first = match recovered {
-        Some(r) => join_parts(late.as_deref().unwrap_or(""), &r),
+        Some(r) => join_parts(late.as_deref().unwrap_or(""), &join_parts(&r, &subs)),
         None => pending,
     };
     with_hint(&inp.event, deferred::join(&inp.event, &first, out), hint)

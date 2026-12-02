@@ -1696,19 +1696,22 @@ fn kimi_wire_prompts_files_commands() {
         r#"{"type":"turn.prompt","agentId":"agent-1","input":[{"type":"text","text":"задача субагента"}],"origin":{"kind":"user"},"time":1795912752000}"#,
         r#"{"type":"turn.prompt","agentId":"main","input":[{"type":"text","text":"продолжи"}],"origin":{"kind":"system_trigger"},"time":1795912752100}"#,
         r#"{"type":"turn.prompt","agentId":"main","input":[{"type":"text","text":"<system-reminder>\nслужебное\n</system-reminder>\nвторой запрос"}],"origin":{"kind":"user"},"time":1795912752200}"#,
+        // Kimi 2.8.1: вывод хука `UserPromptSubmit` — первой частью запроса, с атрибутом
+        r#"{"type":"turn.prompt","agentId":"main","input":[{"type":"text","text":"<hook_result hook_event=\"UserPromptSubmit\">\n### Правила\nправило хука\n</hook_result>"},{"type":"text","text":"третий запрос"}],"origin":{"kind":"user"},"time":1795912752250}"#,
         r#"{"type":"turn.prompt","agentId":"main","input":"#,
         r#"{"type":"future.record","agentId":"main","time":1795912752300}"#,
     ]
     .map(String::from);
     let p = kimi_wire(&c, "session_x", &extra);
     let s = c.take(AgentKind::Kimi, "session_x", &p);
-    assert_eq!(s.data.prompts.len(), 2, "{:?}", s.data.prompts);
+    assert_eq!(s.data.prompts.len(), 3, "{:?}", s.data.prompts);
     assert!(
         s.data.prompts[0].starts_with("Работай только в текущем каталоге. 1) Создай файл"),
         "{:?}",
         s.data.prompts
     );
     assert_eq!(s.data.prompts[1], "второй запрос");
+    assert_eq!(s.data.prompts[2], "третий запрос");
     assert_eq!(s.data.files, vec!["hello.txt".to_string()]);
     assert_eq!(
         s.data.commands,
@@ -1728,6 +1731,8 @@ fn kimi_wire_prompts_files_commands() {
         "I need perform",
         "Respond with one",
         "system-reminder",
+        "hook_result",
+        "правило хука",
         "Auto permission mode",
         "задача субагента",
         "продолжи",
@@ -1810,6 +1815,17 @@ fn kimi_find_wire_by_index_and_dirs() {
     );
     assert_eq!(
         snapshot::kimi::session_from_path(Path::new("/x/wire.jsonl")),
+        None
+    );
+    // id субагента — каталог его журнала (M8.8); журнал главного агента и чужой путь — нет
+    assert_eq!(
+        snapshot::kimi::agent_of_wire(Path::new("/s/session_a/agents/agent-0/wire.jsonl"))
+            .as_deref(),
+        Some("agent-0")
+    );
+    assert_eq!(snapshot::kimi::agent_of_wire(&p), None);
+    assert_eq!(
+        snapshot::kimi::agent_of_wire(Path::new("/s/agent-0/wire.jsonl")),
         None
     );
 }
