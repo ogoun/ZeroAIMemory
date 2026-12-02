@@ -56,6 +56,9 @@
 //!   сервер принимает повтор как обновление) — его выполняет перед `PUT` любая отправка очереди,
 //!   и отложенная (`flush_others` на старте); срок обоих запросов — свой у `subagent-stop`. В
 //!   `snapst-*` субагента — признак конца: догоняющий снимок обычным разбором не затрёт итог.
+//!   Снимок запасного пути (`post-tool` родителя без сети, [`queue_subagent`]) уходит с ближайшим
+//!   `checkpoint` родителя ([`flush_children`]: очереди `<родитель>:<agent_id>`), иначе — со
+//!   стартом сессии.
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -1211,6 +1214,43 @@ pub fn flush_others(env: &Env, except: &[&str], snapshots: bool, current: Option
     }
 }
 
+/// Очереди снимков сессий субагентов родителя `parent` (M8.8: id `<parent>:<agent_id>`; длинные
+/// id `sub-<hex>` по имени не связать — они уходят со стартом сессии, [`flush_others`]), новые
+/// первыми, до [`FLUSH_OTHERS_MAX`], пока у хука есть остаток срока HTTP **[решение координатора
+/// M8.8]**.
+pub fn flush_children(env: &Env, parent: &str) {
+    let Ok(rd) = std::fs::read_dir(env.cache_dir()) else {
+        return;
+    };
+    let prefix = format!("{parent}:");
+    let mut items: Vec<(std::time::SystemTime, String)> = Vec::new();
+    for e in rd.flatten() {
+        let name = e.file_name();
+        if !name
+            .to_str()
+            .is_some_and(|n| n.starts_with("snapq-") && n.ends_with(".json"))
+        {
+            continue;
+        }
+        let Some(t) = e.metadata().and_then(|m| m.modified()).ok() else {
+            continue;
+        };
+        if let Some((_, q)) = read_queue(&e.path())
+            && !q.spent()
+            && q.session.starts_with(&prefix)
+        {
+            items.push((t, q.session));
+        }
+    }
+    items.sort_by_key(|x| std::cmp::Reverse(x.0));
+    for (_, id) in items.into_iter().take(FLUSH_OTHERS_MAX) {
+        if env.http_left().is_none_or(|d| d < cache::FLUSH_MIN_LEFT) {
+            break;
+        }
+        flush_logged(env, &id);
+    }
+}
+
 /// Снимок `checkpoint` в отдельном потоке (повторное ревью 17b, `prompt_flushes_changed_queue`):
 /// решение ([`job_for_checkpoint`]: `snapst-*`, журнал сессии), снимок ([`run`]) или отправка
 /// прежней очереди ([`flush_noted`]) — всё вне пути сетевой части хука. Поток не scoped: хук ждёт
@@ -1240,6 +1280,11 @@ pub fn spawn_checkpoint(env: &Env, inp: &Input, s: &Settings) -> SnapWait {
                             flush_noted(&env, id, note);
                         }
                     }
+                }
+                // снимки субагентов запасного пути (M8.8): `post-tool` родителя кладёт их в
+                // очередь без сети — уходят с ближайшим `checkpoint` родителя
+                if let Some(id) = inp.session_id.as_deref() {
+                    flush_children(&env, id);
                 }
             }));
             if r.is_err() {

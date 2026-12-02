@@ -575,6 +575,27 @@ fn fallback_from_agent_response() {
         (1, &json!(true), &json!("a9"))
     );
     assert!(context(&p.hook(DEAD, "post-tool", "claude", &ev, &[])).is_empty());
+    // `Stop` родителя отправляет очередь снимка субагента: регистрация, затем `PUT` с итогом
+    let (url, s) = stub();
+    p.hook(
+        &url,
+        "checkpoint",
+        "claude",
+        &p.ev("Stop", "p5", json!({})),
+        &[],
+    );
+    let calls = seen(&s);
+    let put = calls
+        .iter()
+        .find(|(m, path, _)| m == "PUT" && path == "/api/v1/sessions/p5%3Aa9/snapshot")
+        .unwrap_or_else(|| panic!("PUT: {calls:?}\n{}", p.log()));
+    assert_eq!(put.2["data"]["subagent"]["source"], "post_tool", "{put:?}");
+    assert!(
+        calls
+            .iter()
+            .any(|(m, path, b)| m == "POST" && path == "/api/v1/sessions" && b["id"] == "p5:a9"),
+        "{calls:?}"
+    );
     // фоновый запуск — без запасного пути
     let mut bg = agent_done(&p, "p6", "b1", "Фон", "Запущен.");
     bg["tool_input"]["run_in_background"] = json!(true);
