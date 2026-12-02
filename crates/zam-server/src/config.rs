@@ -939,10 +939,11 @@ pub struct RecallSection {
     /// Окно дайджеста для снимков других сессий, суток UTC от начала текущих (1..=30, 2).
     pub snapshot_digest_days: u32,
     /// Раздел «Прошлая работа» (передача дел, M8.5 §3 п. 1) в дайджесте новой сессии (`startup`,
-    /// `clear`) и пакете восстановления после сжатия, токенов (0..=2000, 400), внутри
+    /// `clear`) и пакете восстановления после сжатия, токенов (0..=2000, 600), внутри
     /// `digest_tokens`/`recovery_tokens`; 0 — не показывать. 400 **[решение исполнителя
     /// M8.5]**: как у снимка сессии — 3 сессии по 2–4 строки укладываются, а дайджест (1500) не
-    /// теряет разделов.
+    /// теряет разделов; с M8.8 — 600 **[решение исполнителя M8.8]**: строкам итогов субагентов
+    /// (до 300 токенов на блок) — место без вытеснения строк самой сессии.
     pub handoff_tokens: usize,
     /// Окно раздела «Прошлая работа»: сессии решения, обращавшиеся не раньше стольких часов
     /// назад (1..=168, 24). Сутки **[решение исполнителя M8.5]**: «вчерашняя» работа ещё
@@ -1991,7 +1992,7 @@ impl Default for ServerConfig {
                 snapshot_tokens: 400,
                 snapshot_stale_min: 30,
                 snapshot_digest_days: 2,
-                handoff_tokens: 400,
+                handoff_tokens: 600,
                 handoff_hours: 24,
                 task_stale_min: 30,
             },
@@ -3700,7 +3701,7 @@ master_key = \"x\"
     #[test]
     fn handoff_keys_defaults_and_ranges() {
         let c = load(None, &[], &Default::default()).unwrap();
-        assert_eq!((c.recall.handoff_tokens, c.recall.handoff_hours), (400, 24));
+        assert_eq!((c.recall.handoff_tokens, c.recall.handoff_hours), (600, 24));
         for (k, v) in [
             ("ZAM_RECALL__HANDOFF_TOKENS", "2001"),
             ("ZAM_RECALL__HANDOFF_HOURS", "0"),
