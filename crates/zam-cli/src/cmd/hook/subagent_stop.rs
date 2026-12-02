@@ -10,8 +10,9 @@
 //!    `stop_hook_active`.
 //! 2. Задача — `subtask-<сессия субагента>.json` (пишет `subagent-start`, [`save_task`]), иначе
 //!    очередь запусков `spawn-*` ([`cache::take_spawn`]), иначе первый запрос журнала субагента.
-//!    Claude Code: без `agent_type` и без `subtask-*` — служебный агент (сжатие контекста), хук
-//!    молчит и ничего не сохраняет.
+//!    Claude Code: без `agent_type` и без `subtask-*` — служебный агент (сжатие контекста,
+//!    подсказка следующего запроса, сводка для отошедшего пользователя), хук молчит и ничего не
+//!    сохраняет.
 //! 3. Снимок журнала субагента в режиме субагента ([`super::snapshot::TakeOpts::subagent`]) со
 //!    сроком [`SNAPSHOT_MS`] (ключ `session_snapshot = false` — журнал не открывается, снимок из
 //!    одних сведений входа).
@@ -246,10 +247,11 @@ pub fn run(env: &Env, inp: &Input, s: &Settings) -> Output {
         return Output::Empty;
     }
     let started = child_by_id.as_deref().and_then(|c| take_task(env, c));
-    // служебный агент Claude Code (сжатие контекста): `SubagentStop` без `agent_type` и без
-    // `SubagentStart` — не делегирование, его конспект не итог; снимка и строки родителю нет
+    // служебный агент Claude Code (сжатие контекста, подсказка запроса, сводка): без
+    // `agent_type` и без `SubagentStart` — не делегирование, его текст не итог; снимка и строки
+    // родителю нет
     if env.agent == Agent::Claude && agent_type.is_none() && started.is_none() {
-        env.log("subagent-stop: служебный агент без типа (сжатие контекста) — пропущен");
+        env.log("subagent-stop: служебный агент без типа и без SubagentStart — пропущен");
         return Output::Empty;
     }
     // задача: от `subagent-start`, иначе очередь запусков (не возвращается: возврат к записи —

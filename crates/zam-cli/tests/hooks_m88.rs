@@ -380,7 +380,7 @@ fn subagent_stop_snapshot_and_handoff() {
     assert_eq!(p.done("p1").len(), 1);
 }
 
-/// Служебный агент Claude Code (сжатие контекста): `SubagentStop` без `agent_type` и без
+/// Служебный агент Claude Code (здесь — сжатие контекста): `SubagentStop` без `agent_type` и без
 /// `SubagentStart`, журнала на диске нет, итог — конспект сжатия — ни снимка, ни регистрации,
 /// ни строки родителю; запись в журнале хуков.
 #[test]
