@@ -482,6 +482,24 @@ pub fn ps_quote(s: &str) -> String {
     out
 }
 
+/// Аргумент, одинаковый для POSIX shell, PowerShell и cmd.exe (2026-12-03): cmd одинарные
+/// кавычки не снимает — `--url 'http://…'` доходил до `zam` вместе с ними. Буквы, цифры и
+/// `. _ : / + -` не особые ни в одной из трёх оболочек — значение из них идёт без кавычек, с
+/// пробелом — в двойных кавычках (внутри нет `$`, `` ` ``, `\`, `%`, `!`, `"`); иное — `None`:
+/// кавычки своей оболочки ([`sh_quote`], [`ps_quote`]). Проверено `sys.argv` в cmd.exe,
+/// Windows PowerShell 5.1 и bash.
+pub fn portable_arg(s: &str) -> Option<String> {
+    let bare = |c: char| c.is_alphanumeric() || matches!(c, '.' | '_' | ':' | '/' | '+' | '-');
+    if s.is_empty() || !s.chars().all(|c| bare(c) || c == ' ') {
+        return None;
+    }
+    Some(if s.contains(' ') {
+        format!("\"{s}\"")
+    } else {
+        s.to_owned()
+    })
+}
+
 /// Имя решения годится для `--name` однострочника (fix round 3): 1–128 символов из букв,
 /// цифр, пробела, `.`, `_`, `-` (`^[\p{L}\p{N} ._-]{1,128}$`), не с `-` (иначе `zam` прочтёт
 /// его как флаг; fix round 4, F5). Иное имя в однострочник не
@@ -591,12 +609,14 @@ pub fn block_without_url(block: &str) -> String {
         .collect()
 }
 
-/// Однострочник `zam init …` (§15.5, п. 6) для оболочки с правилом кавычек `quote`.
-/// AGENTS.md без хуков — `--agent codex --no-hooks`.
+/// Однострочник `zam init …` (§15.5, п. 6): значение без особых символов — одинаково для любой
+/// оболочки ([`portable_arg`]), иное — по правилу кавычек `quote` своей оболочки (заглушка
+/// `'<токен>'` — тоже). AGENTS.md без хуков — `--agent codex --no-hooks`.
 fn init_line(c: &InitCmd<'_>, quote: fn(&str) -> String) -> String {
-    let mut s = format!("zam init --url {}", quote(c.url));
+    let arg = |v: &str| portable_arg(v).unwrap_or_else(|| quote(v));
+    let mut s = format!("zam init --url {}", arg(c.url));
     if let Some(t) = c.token {
-        s.push_str(&format!(" --token {}", quote(t)));
+        s.push_str(&format!(" --token {}", arg(t)));
     }
     let agent = match c.agent {
         AgentKind::Claude => "claude",
@@ -607,7 +627,7 @@ fn init_line(c: &InitCmd<'_>, quote: fn(&str) -> String) -> String {
     if let Some(sol) = c.solution {
         s.push_str(&format!(" --id {}", sol.guid));
         if !c.registered && safe_cli_name(&sol.name) {
-            s.push_str(&format!(" --name {}", quote(&sol.name)));
+            s.push_str(&format!(" --name {}", arg(&sol.name)));
         }
     }
     if !c.hooks || c.agent == AgentKind::Agents {
@@ -630,14 +650,15 @@ fn init_line(c: &InitCmd<'_>, quote: fn(&str) -> String) -> String {
     s
 }
 
-/// Однострочник `zam init` без токена в POSIX-кавычках — для задания на перенос ([`migrate`]):
-/// `c.token` не берётся.
+/// Однострочник `zam init` без токена (особые символы — в POSIX-кавычках) — для задания на
+/// перенос ([`migrate`]): `c.token` не берётся.
 pub fn init_sh(c: &InitCmd<'_>) -> String {
     let plain = InitCmd { token: None, ..*c };
     init_line(&plain, sh_quote)
 }
 
-/// Однострочники `zam init` для Linux (POSIX shell) и Windows (PowerShell).
+/// Однострочники `zam init` для Linux (POSIX shell) и Windows (PowerShell); без особых символов
+/// в значениях — одна и та же строка, она годится и для cmd.exe.
 pub fn init_cmd(c: &InitCmd<'_>) -> Value {
     json!({"linux": init_line(c, sh_quote), "windows": init_line(c, ps_quote)})
 }
@@ -719,7 +740,7 @@ mod tests {
         });
         assert_eq!(
             c["linux"],
-            "zam init --url 'http://h:1' --agent codex --id 0192f1c4-7a1e-7c3b-9a55-2b1f6f0d9e11 \
+            "zam init --url http://h:1 --agent codex --id 0192f1c4-7a1e-7c3b-9a55-2b1f6f0d9e11 \
              --no-hooks --no-mcp --lang en --yes",
             "имя с кавычками в однострочник не попадает"
         );
@@ -743,8 +764,92 @@ mod tests {
             c["windows"]
                 .as_str()
                 .unwrap()
-                .contains(" --name 'Trading X' --yes"),
+                .contains(" --name \"Trading X\" --yes"),
             "{c}"
+        );
+        assert_eq!(
+            c["linux"], c["windows"],
+            "без особых символов строки совпадают"
+        );
+    }
+
+    /// Однострочник без одинарных кавычек там, где они не нужны: cmd.exe их не снимает, и
+    /// `--url 'http://…'` дошёл бы до `zam` с кавычками (2026-12-03). Значения из безопасных
+    /// символов — без кавычек, с пробелом — в двойных; иное — кавычки своей оболочки.
+    #[test]
+    fn portable_args_for_any_shell() {
+        assert_eq!(
+            portable_arg("http://192.168.0.240:7700").as_deref(),
+            Some("http://192.168.0.240:7700")
+        );
+        assert_eq!(
+            portable_arg("https://mem.example.com/zam").as_deref(),
+            Some("https://mem.example.com/zam")
+        );
+        assert_eq!(portable_arg("zam_AbC123").as_deref(), Some("zam_AbC123"));
+        assert_eq!(
+            portable_arg("Платформа v2.0 core_x-1").as_deref(),
+            Some("\"Платформа v2.0 core_x-1\"")
+        );
+        for v in [
+            "",
+            "<токен>",
+            "http://h:1/?a=b&c=d",
+            "http://h:1/%41",
+            "a'b",
+            "a\"b",
+            "x$(id)",
+            "a`b",
+            "a;b",
+            "a,b",
+            "a|b",
+            "a^b",
+            "a!b",
+            "a\\b",
+            "@a",
+            "~/x",
+            "a\tb",
+            "http://[::1]:7700",
+        ] {
+            assert_eq!(portable_arg(v), None, "{v}");
+        }
+        let c = init_cmd(&InitCmd {
+            url: "http://192.168.0.240:7700",
+            token: Some("zam_AbC123"),
+            agent: AgentKind::Claude,
+            solution: None,
+            registered: false,
+            hooks: true,
+            mcp: true,
+            lang: Lang::Ru,
+            local: false,
+            compact: Some("auto"),
+        });
+        assert_eq!(
+            c["windows"],
+            "zam init --url http://192.168.0.240:7700 --token zam_AbC123 --agent claude --compact auto --yes"
+        );
+        assert_eq!(c["linux"], c["windows"]);
+        // особые символы — по-прежнему кавычки своей оболочки
+        let c = init_cmd(&InitCmd {
+            url: "http://h:1/a'b",
+            token: Some(TOKEN_PLACEHOLDER),
+            agent: AgentKind::Codex,
+            solution: None,
+            registered: false,
+            hooks: true,
+            mcp: true,
+            lang: Lang::Ru,
+            local: false,
+            compact: None,
+        });
+        assert_eq!(
+            c["linux"],
+            r"zam init --url 'http://h:1/a'\''b' --token '<токен>' --agent codex --yes"
+        );
+        assert_eq!(
+            c["windows"],
+            "zam init --url 'http://h:1/a''b' --token '<токен>' --agent codex --yes"
         );
     }
 
@@ -769,8 +874,8 @@ mod tests {
         });
         assert_eq!(
             c,
-            "zam init --url 'http://h:1' --agent codex --id 0192f1c4-7a1e-7c3b-9a55-2b1f6f0d9e11 \
-             --name 'Trading X' --yes"
+            "zam init --url http://h:1 --agent codex --id 0192f1c4-7a1e-7c3b-9a55-2b1f6f0d9e11 \
+             --name \"Trading X\" --yes"
         );
     }
 
@@ -858,7 +963,7 @@ mod tests {
         });
         assert_eq!(
             c["linux"],
-            "zam init --url 'http://h:1' --agent kimi --url-to home --exclude-local --yes"
+            "zam init --url http://h:1 --agent kimi --url-to home --exclude-local --yes"
         );
     }
 
@@ -880,7 +985,7 @@ mod tests {
         };
         assert_eq!(
             init_cmd(&base)["linux"],
-            "zam init --url 'http://h:1' --agent codex --compact auto --yes"
+            "zam init --url http://h:1 --agent codex --compact auto --yes"
         );
         let agents = InitCmd {
             agent: AgentKind::Agents,

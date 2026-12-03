@@ -1898,10 +1898,11 @@ const TOKEN_SLOT = "'<токен>'";
 
 /** Ответ `/agent-setup` с открытым токеном вместо заглушки — только в командах установки и
  * `zam init` (в блоке и `.mcp.json` — stdio `zam mcp` — токена нет). Токен — `zam_` и base62:
- * кавычки не нужны. */
+ * идёт без кавычек — одинаково для sh, PowerShell и cmd.exe (cmd одинарные кавычки не снимает,
+ * `'zam_…'` дошёл бы до `zam` вместе с ними). */
 export function withToken(s: AgentSetup, token: string): AgentSetup {
   if (!/^zam_[0-9A-Za-z]+$/.test(token)) return s;
-  const put = (t: string) => t.split(TOKEN_SLOT).join(`'${token}'`);
+  const put = (t: string) => t.split(TOKEN_SLOT).join(token);
   return {
     ...s,
     install: { windows: put(s.install.windows), linux: s.install.linux },
