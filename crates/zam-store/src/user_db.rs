@@ -366,27 +366,43 @@ impl UserDbs {
         if pending.is_some() || edges || secrets {
             let bg = db.clone();
             tokio::spawn(async move {
+                let bg = &bg;
                 if let (Some(plan), Some(run)) = (pending, run) {
                     // «идёт» снимается и при панике задачи: баннер не повисает
                     let _running = RunningGuard(run.clone());
                     #[cfg(feature = "test-hooks")]
                     crate::test_hooks::rechunk_gate().await;
-                    if let Err(e) = rechunk_all(&bg, &plan, &run.done).await {
+                    let r = retry_bg("перечанковка заметок", &BG_RETRY, || {
+                        // повтор проходит все цели заново: ход «N из M» — с нуля
+                        run.done.store(0, Ordering::Relaxed);
+                        rechunk_all(bg, &plan, &run.done)
+                    })
+                    .await;
+                    if let Err(e) = r {
                         // повторится при следующем открытии базы
                         tracing::warn!(error = %e, reason = plan.why.as_str(), "перечанковка заметок прервана");
                     }
                 }
-                if edges && let Err(e) = crate::graph::backfill_edges(&bg).await {
+                if edges
+                    && let Err(e) = retry_bg(
+                        "дозаполнение рёбер графа",
+                        &BG_RETRY,
+                        || async { crate::graph::backfill_edges(bg).await.map(drop) },
+                    )
+                    .await
+                {
                     tracing::warn!(error = %e, "дозаполнение рёбер графа прервано");
                 }
                 if plan.legacy
-                    && let Err(e) = rescan_secrets(&bg).await
+                    && let Err(e) =
+                        retry_bg("перенарезка с секретами", &BG_RETRY, || rescan_secrets(bg)).await
                 {
                     // повторится при следующем открытии базы
                     tracing::warn!(error = %e, "перенарезка заметок и записей с секретами прервана");
                 }
                 if plan.delta
-                    && let Err(e) = rescan_delta(&bg).await
+                    && let Err(e) =
+                        retry_bg("перепроверка секретов", &BG_RETRY, || rescan_delta(bg)).await
                 {
                     // повторится при следующем открытии базы
                     tracing::warn!(error = %e, "перепроверка секретов по новым правилам прервана");
@@ -482,6 +498,43 @@ async fn ensure_fixed_spaces(db: &Db) -> Result<(), StoreError> {
 /// исходнику, [`rescan_secrets`]); у баз до задачи 15b M6 — `'1'`. Версия меньше текущей —
 /// разностная перепроверка сохранённого ([`crate::secrets_delta`], в фоне). У новой пустой базы
 /// ставится сразу (все её записи нарезаются уже замаскированными).
+/// Паузы перед повторами фоновой задачи открытия базы после ошибки (аудит A43): сбой обычно
+/// временный (база занята, диск), задачи идемпотентны (пакеты читают текущую ревизию в своей
+/// транзакции). После последнего повтора — до следующего открытия базы, как раньше. Всего
+/// ожидания — 2 мин 35 с: дольше столько же ждёт `zam-server migrate` и `reindex`
+/// ([`UserDbs::wait_rechunk`]).
+const BG_RETRY: [std::time::Duration; 3] = [
+    std::time::Duration::from_secs(5),
+    std::time::Duration::from_secs(30),
+    std::time::Duration::from_secs(120),
+];
+
+/// `f` до успеха: после ошибки — пауза из `delays` и повтор (WARN с причиной), паузы кончились —
+/// последняя ошибка.
+async fn retry_bg<F, Fut>(
+    what: &str,
+    delays: &[std::time::Duration],
+    mut f: F,
+) -> Result<(), StoreError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<(), StoreError>>,
+{
+    let mut left = delays.iter();
+    loop {
+        match f().await {
+            Ok(()) => return Ok(()),
+            Err(e) => match left.next() {
+                Some(d) => {
+                    tracing::warn!(error = %e, retry_in_s = d.as_secs(), "{what}: ошибка, повтор");
+                    tokio::time::sleep(*d).await;
+                }
+                None => return Err(e),
+            },
+        }
+    }
+}
+
 const SECRETS_SCANNED: &str = "secrets_scanned_v2";
 
 /// Состояние ключа `meta` версии правил сканера.
@@ -1279,6 +1332,43 @@ pub async fn rename_solution_guid(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Повтор фоновой задачи (аудит A43): временный сбой — успех со второй-третьей попытки;
+    /// постоянный — последняя ошибка после всех пауз (попыток — пауз + 1).
+    #[tokio::test]
+    async fn retry_bg_retries_then_gives_up() {
+        use std::sync::atomic::AtomicUsize;
+        let zero = [std::time::Duration::ZERO; 3];
+        let calls = AtomicUsize::new(0);
+        let r = retry_bg("проба", &zero, || async {
+            if calls.fetch_add(1, Ordering::SeqCst) < 2 {
+                Err(StoreError::Corrupt("временный сбой".into()))
+            } else {
+                Ok(())
+            }
+        })
+        .await;
+        assert!(r.is_ok(), "{r:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        let calls = AtomicUsize::new(0);
+        let r = retry_bg("проба", &zero, || async {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Err(StoreError::Corrupt("постоянный сбой".into()))
+        })
+        .await;
+        assert!(matches!(r, Err(StoreError::Corrupt(m)) if m == "постоянный сбой"));
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        // без пауз — одна попытка
+        let calls = AtomicUsize::new(0);
+        let r = retry_bg("проба", &[], || async {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Err(StoreError::Corrupt("x".into()))
+        })
+        .await;
+        assert!(r.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(BG_RETRY.iter().map(|d| d.as_secs()).sum::<u64>(), 155);
+    }
 
     /// Паника фоновой перенарезки снимает «идёт» (иначе баннер WebUI висел бы до перезапуска).
     #[tokio::test]
