@@ -76,7 +76,14 @@ pub fn is_loopback(url: &str) -> bool {
             .is_ok_and(|ip| ip.is_loopback())
 }
 
-/// Скачивает `url` в `dest` (через прокси из окружения, кроме локальной петли), с таймаутами.
+/// Адрес `https://` (схема без учёта регистра).
+pub fn is_https(url: &str) -> bool {
+    url.get(..8)
+        .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
+}
+
+/// Скачивает `url` в `dest` (через прокси из окружения, кроме локальной петли), с таймаутами;
+/// начатое по `https://` перенаправляется только на `https://`.
 /// `size` — закреплённый размер, если задан: тело длиннее обрывает загрузку (сервер отдаёт не
 /// тот файл — гигабайты впустую не качаются; [`FetchError::SizeExceeded`]), короче — ошибка
 /// после загрузки ([`FetchError::SizeMismatch`]). При ошибке частичный `dest` остаётся — его
@@ -89,6 +96,11 @@ pub fn download(url: &str, dest: &Path, size: Option<u64>) -> Result<(), FetchEr
         .timeout_global(Some(Duration::from_secs(4 * 3600)));
     if is_loopback(url) {
         cfg = cfg.proxy(None);
+    }
+    // начатое по https:// и перенаправляется только на https:// (M8.9 §5.2: помощник обновления
+    // доверяет ссылке выпуска, а не тому, куда её перенаправят)
+    if is_https(url) {
+        cfg = cfg.https_only(true);
     }
     let agent: ureq::Agent = cfg.build().into();
     let http = |e: ureq::Error| FetchError::Http {

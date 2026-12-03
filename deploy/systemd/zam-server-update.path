@@ -1,0 +1,13 @@
+# Шаблон путь-юнита помощника обновления (M8.9 §5.1): systemd запускает zam-server-update.service,
+# когда сервер пишет запрос <data_dir>/update/request.json (кнопка «Обновить» в WebUI).
+# `zam-server service install` подставляет PathExists (по data_dir) и Unit (по имени службы);
+# `zam-server service install --print` выводит готовые юниты. Можно установить и вручную.
+[Unit]
+Description=ZeroAIMemory: запрос обновления сервера
+
+[Path]
+PathExists=/var/lib/zeroaimemory/update/request.json
+Unit=zam-server-update.service
+
+[Install]
+WantedBy=paths.target

@@ -251,6 +251,9 @@ pub fn install(a: InstallArgs) -> Result<(), ServiceError> {
                 rw_paths.push(dir);
             }
         }
+        // M8.9 §5.1: юниты помощника обновления — рядом с юнитом службы; пользователя службы
+        // помощник при повторном `service install` берёт из юнита (`systemctl show -p User`)
+        let helper = systemd::render_update_units(&a.name, &exe, &config, &data_dir)?;
         let unit = systemd::render_unit(&systemd::UnitParams {
             exe,
             config,
@@ -259,12 +262,20 @@ pub fn install(a: InstallArgs) -> Result<(), ServiceError> {
             timeout,
         })?;
         if a.print {
+            let (path_unit, helper_service) = systemd::update_unit_paths(&a.name);
             print!("{unit}");
+            print!("\n# --- {} ---\n{}", path_unit.display(), helper.0);
+            print!("\n# --- {} ---\n{}", helper_service.display(), helper.1);
             return Ok(());
         }
         #[cfg(unix)]
         {
-            systemd::install(&a.name, &unit, a.user.as_deref().unwrap_or(DEFAULT_USER))
+            systemd::install(
+                &a.name,
+                &unit,
+                &helper,
+                a.user.as_deref().unwrap_or(DEFAULT_USER),
+            )
         }
         #[cfg(not(unix))]
         {

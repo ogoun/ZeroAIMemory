@@ -226,6 +226,10 @@ fn get(url: &str, etag: Option<&str>) -> Result<ureq::http::Response<ureq::Body>
     if zam_fetch::is_loopback(url) {
         cfg = cfg.proxy(None);
     }
+    // M8.9 §5.2: запрос к https:// не уходит перенаправлением на http://
+    if zam_fetch::is_https(url) {
+        cfg = cfg.https_only(true);
+    }
     let agent: ureq::Agent = cfg.build().into();
     let mut rb = agent
         .get(url)

@@ -1,0 +1,14 @@
+# Шаблон помощника обновления (M8.9 §5.1–§5.3): oneshot от root, запускается путь-юнитом
+# zam-server-update.path. Берёт из запроса только версию, сам читает выпуск на GitHub, проверяет
+# комплект (размер, SHA-256, --version), останавливает службу, заменяет файлы каталога установки
+# с описью отката, запускает службу и ждёт /health новой версии; сбой — откат. Ход — в
+# <data_dir>/update/status.json, журнал — <data_dir>/update/update.log.
+# `zam-server service install` подставляет WorkingDirectory и ExecStart (exe, конфиг, имя службы).
+[Unit]
+Description=ZeroAIMemory: обновление сервера
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/zeroaimemory
+ExecStart=/opt/zeroaimemory/zam-server update apply --config /etc/zeroaimemory/config.toml --service zam-server --request
+TimeoutStartSec=3h

@@ -11,12 +11,19 @@
 //! - [`job`] — файлы задачи (`request.json`, `status.json`), режим запуска и кнопка (§5.1),
 //!   аудит итога при старте, запуск помощника на Windows (§5.3); API — `crate::api::update`.
 //! - [`clients`] — версии клиентов `zam` по машинам (§6.1, `AppState::clients`).
+//! - [`apply`] — помощник `zam-server update apply` (§5.2–§5.3): выпуск, загрузка и проверка,
+//!   остановка службы, замена файлов, запуск и `/health`, откат; [`install`] — распаковка,
+//!   замена файлов с описью отката и возврат по ней; [`control`] — служба (systemd, SCM, без
+//!   службы).
 //!
 //! Платформа — [`zam_core::version::PLATFORM`]; сборка комплекта — [`flavor`] каталога установки.
 //! Рабочий каталог обновления — [`update_dir`].
 
+pub mod apply;
 pub mod checker;
 pub mod clients;
+pub mod control;
+pub mod install;
 pub mod job;
 pub mod releases;
 

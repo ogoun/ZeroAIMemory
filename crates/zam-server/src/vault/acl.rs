@@ -92,6 +92,41 @@ pub fn create_private_file(path: &Path) -> io::Result<std::fs::File> {
     }
 }
 
+/// Защищённый наследуемый DACL каталога (M8.9 §5.2): полный доступ SYSTEM, администраторам и
+/// владельцу (создателю каталога) — им же у всего содержимого.
+pub const PRIVATE_DIR_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)";
+
+/// Создаёт новый каталог (занятое имя — `AlreadyExists`) **сразу** с защищённым DACL
+/// [`PRIVATE_DIR_SDDL`] (`CreateDirectoryW` с `SECURITY_ATTRIBUTES`): каталога с правами
+/// родителя не бывает ни мгновения, и подложить в него файл (exe, библиотеку рядом с exe) может
+/// только SYSTEM, администратор или его создатель. Каталоги помощника обновления на Windows:
+/// копия exe помощника (`<data_dir>\update\bin`), загрузка и `stage`, копия прежних файлов.
+pub fn create_private_dir(path: &Path) -> io::Result<()> {
+    use windows::Win32::Storage::FileSystem::CreateDirectoryW;
+    let sddl = wide(PRIVATE_DIR_SDDL);
+    let name = wide(path.as_os_str());
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+    // SAFETY: строки завершены нулём и живут до конца функции; дескриптор безопасности,
+    // выделенный системой, нужен только на время CreateDirectoryW и освобождается LocalFree.
+    unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            PCWSTR(sddl.as_ptr()),
+            SDDL_REVISION_1,
+            &mut sd,
+            None,
+        )
+        .map_err(io::Error::other)?;
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd.0,
+            bInheritHandle: BOOL(0),
+        };
+        let r = CreateDirectoryW(PCWSTR(name.as_ptr()), Some(&sa));
+        let _ = LocalFree(Some(HLOCAL(sd.0)));
+        r.map_err(win32_io)
+    }
+}
+
 /// Ошибка Win32 (`HRESULT` 0x8007xxxx) — `io::Error` с кодом Win32 (`ErrorKind` по нему:
 /// `ERROR_FILE_EXISTS` → `AlreadyExists`); прочие — как есть.
 fn win32_io(e: windows::core::Error) -> io::Error {
@@ -365,6 +400,30 @@ mod tests {
             create_private_file(&p).unwrap_err().kind(),
             io::ErrorKind::AlreadyExists
         );
+    }
+
+    /// M8.9 §5.2: каталог помощника обновления создаётся сразу с защищённым наследуемым DACL
+    /// (SYSTEM, администраторы, владелец) — без прав родителя у него и у содержимого; создатель
+    /// пишет и читает; занятое имя — `AlreadyExists`.
+    #[test]
+    fn private_dir_created_protected_and_inherited() {
+        let dir = crate::test_util::dir_in_target("vault-acl-dir");
+        let d = dir.join("bin");
+        create_private_dir(&d).unwrap();
+        let s = dacl_sddl(&d);
+        assert!(s.starts_with("D:P") && !s.contains(";ID;"), "{s}");
+        for sid in ["WD", "BU", "AU"] {
+            assert!(!s.contains(&format!(";;;{sid})")), "{sid} в {s}");
+        }
+        std::fs::write(d.join("x.exe"), b"x").unwrap();
+        let f = dacl_sddl(&d.join("x.exe"));
+        assert!(!f.contains(";;;BU)") && !f.contains(";;;AU)"), "{f}");
+        assert_eq!(std::fs::read(d.join("x.exe")).unwrap(), b"x");
+        assert_eq!(
+            create_private_dir(&d).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     /// Владелец, который не процесс сервера, — чужой читатель (ключ из бэкапа под другим

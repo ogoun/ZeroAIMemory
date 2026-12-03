@@ -372,6 +372,19 @@ pub fn stop(name: &str) -> Result<(), ServiceError> {
     Ok(())
 }
 
+/// Служба остановлена (`Stopped`) — для раннего отката помощника обновления (M8.9 §5.3 п. 6:
+/// служба упала при запуске новой версии).
+pub fn stopped(name: &str) -> Result<bool, ServiceError> {
+    validate_name(name)?;
+    let what = "состояние службы";
+    let m = manager(ServiceManagerAccess::CONNECT, what, name)?;
+    let s = m
+        .open_service(name, ServiceAccess::QUERY_STATUS)
+        .map_err(|e| scm_err(what, name, e))?;
+    let st = s.query_status().map_err(|e| scm_err(what, name, e))?;
+    Ok(st.current_state == ServiceState::Stopped)
+}
+
 pub fn status(name: &str) -> Result<(), ServiceError> {
     validate_name(name)?;
     let what = "состояние службы";

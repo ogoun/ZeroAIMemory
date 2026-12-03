@@ -201,6 +201,40 @@ enum UpdateCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Помощник обновления (§5.3): скачать и проверить комплект выпуска, остановить службу,
+    /// заменить файлы, запустить и дождаться /health; сбой — откат. Обычно его запускает сервер
+    /// (кнопка «Обновить»: Linux — systemd по файлу запроса, Windows — копия exe); вручную —
+    /// с --to <версия>. Коды выхода: 0 — обновлено (или запроса нет), 1 — прочее
+    #[command(group(clap::ArgGroup::new("source").required(true).args(["request", "to"])))]
+    Apply {
+        /// Конфигурация сервера (та же, что у службы)
+        #[arg(long)]
+        config: PathBuf,
+        /// Имя службы
+        #[arg(long)]
+        service: Option<String>,
+        /// Каталог установки zam-server (по умолчанию — каталог этого exe)
+        #[arg(long)]
+        install_dir: Option<PathBuf>,
+        /// Взять запрос сервера <data_dir>/update/request.json (кнопка «Обновить»)
+        #[arg(long)]
+        request: bool,
+        /// Обновить до версии (из консоли)
+        #[arg(long, value_name = "ВЕРСИЯ")]
+        to: Option<String>,
+        /// Сервер запущен не службой: он должен быть остановлен, помощник его не запускает
+        #[arg(long)]
+        no_service: bool,
+    },
+    /// Ход последней задачи обновления (<data_dir>/update/status.json); коды выхода: 0 — есть
+    /// задача или задач не было, 1 — ошибка
+    Status {
+        #[command(flatten)]
+        opts: Opts,
+        /// status.json как есть (нет задачи — null)
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -366,6 +400,43 @@ fn main() -> anyhow::Result<()> {
             std::process::exit(i32::from(e.code));
         }
         return Ok(());
+    }
+    // помощник обновления — без runtime: блокирующие загрузки, systemctl и ожидание /health
+    if let Cmd::Update {
+        cmd:
+            UpdateCmd::Apply {
+                config,
+                service,
+                install_dir,
+                request,
+                to,
+                no_service,
+            },
+    } = cmd
+    {
+        use zam_server::update::apply;
+        let source = match to {
+            Some(t) if !request => {
+                let bare = t.strip_prefix('v').unwrap_or(&t);
+                match zam_core::version::parse(bare) {
+                    Some(v) => apply::Source::To(v),
+                    None => {
+                        eprintln!("ошибка: --to {t} — не версия (пример: --to 0.0.34)");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            _ => apply::Source::Request,
+        };
+        std::process::exit(apply::cli(&apply::ApplyArgs {
+            config,
+            service,
+            install_dir,
+            source,
+            no_service,
+            start_timeout: None,
+            env: None,
+        }));
     }
     // рабочий процесс документов — тоже без runtime: свой журнал в stderr, кадры stdin/stdout
     if let Cmd::DocWorker { pdfium, max_frame } = cmd {
@@ -596,6 +667,19 @@ async fn update_cmd(cmd: UpdateCmd) -> anyhow::Result<()> {
             }
             Ok(())
         }
+        UpdateCmd::Status { opts, json } => {
+            let cfg = load_config(opts)?;
+            let dir = update::update_dir(&cfg.data_dir);
+            let status = update::job::read_status(&dir);
+            if json {
+                println!("{}", serde_json::to_string(&status)?);
+            } else {
+                let log = dir.join(update::job::LOG_FILE);
+                println!("{}", update::apply::status_text(status.as_ref(), &log));
+            }
+            Ok(())
+        }
+        UpdateCmd::Apply { .. } => unreachable!("помощник обновления обрабатывается до runtime"),
     }
 }
 

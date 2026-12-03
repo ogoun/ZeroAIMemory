@@ -32,8 +32,9 @@
 //!   ([`running_detail`]). `backup` не судится: копию снимает сам сервер, брошенную снимает
 //!   [`boot`].
 //! - **Помощник на Windows** ([`spawn_helper`], §5.3 п. 3): копия своего exe в
-//!   `<update_dir>\bin\zam-server.exe` и запуск `update apply … --request` отсоединённым
-//!   процессом. На Linux помощника запускает systemd по файлу запроса.
+//!   `<update_dir>\bin\zam-server.exe` (каталог `bin` — новый, с DACL «SYSTEM, администраторы,
+//!   создатель», M8.9 §5.2) и запуск `update apply … --request` отсоединённым процессом. На Linux
+//!   помощника запускает systemd по файлу запроса. Сам помощник — `super::apply`.
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -567,8 +568,19 @@ fn spawn_helper_from(exe: &Path, dir: &Path, config: &Path, service: &str) -> io
     let install = exe
         .parent()
         .ok_or_else(|| io::Error::other("каталог zam-server не найден"))?;
+    // M8.9 §5.2 (ревью T3): LocalSystem выполняет exe из `bin` — каталог каждый раз новый и
+    // сразу с DACL «SYSTEM, администраторы, создатель» (`vault::acl::create_private_dir`):
+    // подменить exe или подложить рядом библиотеку (порядок поиска DLL — сначала каталог exe)
+    // пользователь с правом записи в каталог данных не может. Прежний `bin` удаляется; занят
+    // (помощник ещё работает) — ошибка, задача не начинается.
+    std::fs::create_dir_all(dir)?;
     let bin = dir.join("bin");
-    std::fs::create_dir_all(&bin)?;
+    match std::fs::remove_dir_all(&bin) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    crate::vault::acl::create_private_dir(&bin)?;
     let helper = bin.join("zam-server.exe");
     std::fs::copy(exe, &helper)?;
     let spawn = |flags: u32| {

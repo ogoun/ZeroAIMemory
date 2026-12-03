@@ -351,10 +351,18 @@ fn server_entries(i: &Inputs) -> Result<Vec<Entry>> {
         v.push(Entry::file(rel, i.deploy_dir.join(src)));
     }
     if !win {
-        v.push(Entry::file(
-            "systemd/zam-server.service",
-            i.deploy_dir.join("systemd/zam-server.service"),
-        ));
+        // юнит службы и юниты помощника обновления (M8.9 §5.1): `service install` пишет их из
+        // шаблонов в exe, файлы комплекта — образец для ручной установки
+        for unit in [
+            "zam-server.service",
+            "zam-server-update.path",
+            "zam-server-update.service",
+        ] {
+            v.push(Entry::file(
+                format!("systemd/{unit}"),
+                i.deploy_dir.join("systemd").join(unit),
+            ));
+        }
     }
     // точный счётчик выдачи без модели (лицензия — deploy/licenses/BGE-M3-TOKENIZER-*)
     v.push(Entry::file(bundled_tokenizer_path(), i.tokenizer));
@@ -1223,6 +1231,8 @@ pub(crate) mod tests {
             "config.example.toml",
             "README-install.md",
             "systemd/zam-server.service",
+            "systemd/zam-server-update.path",
+            "systemd/zam-server-update.service",
             "licenses/A.txt",
             "licenses/B.txt",
             "licenses/TREE-SITTER-QUERIES-MIT.txt",
@@ -1536,6 +1546,8 @@ pub(crate) mod tests {
             ("config.example.toml", 0o644),
             ("README-install.md", 0o644),
             ("systemd/zam-server.service", 0o644),
+            ("systemd/zam-server-update.path", 0o644),
+            ("systemd/zam-server-update.service", 0o644),
             ("tokenizers/bge-m3-int8/tokenizer.json", 0o644),
             ("LICENSES/A.txt", 0o644),
             ("LICENSES/B.txt", 0o644),
