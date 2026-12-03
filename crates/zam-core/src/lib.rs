@@ -135,6 +135,11 @@ pub const AGENT_FLAG_ENV: &str = "ZAM_AGENT";
 /// `GIT_CEILING_DIRECTORIES` у git (M6.5, обкатка).
 pub const CEILING_ENV: &str = "ZAM_CEILING_DIRECTORIES";
 
+/// Выключатель автообновления `zam` при старте сессии агента (M8.9 §6.3): `0`, `false`, `no`,
+/// `off` (без учёта регистра) — выключено; иное или нет — решает `[update] auto` домашнего
+/// конфига.
+pub const AUTO_UPDATE_ENV: &str = "ZAM_AUTO_UPDATE";
+
 /// Корень данных Kimi Code (M8): `KIMI_CODE_HOME`, иначе `~/.kimi-code`. Там пользовательский
 /// `config.toml` с хуками (`zam init --agent kimi`) и журналы сессий (снимок сессии хуков).
 pub const KIMI_HOME_ENV: &str = "KIMI_CODE_HOME";
@@ -161,12 +166,13 @@ pub const AGENT_MEMORY_ENV_VARS: [&str; 7] = [
 ];
 
 /// Клиентские переменные `zam` (не агента): явная сессия хуков, признак агента, имя машины,
-/// сессия `zam mcp`, пределы ожидания `zam export`/`zam import`, потолки поиска. Сервер не читает их как ключи
+/// сессия `zam mcp`, пределы ожидания `zam export`/`zam import`, потолки поиска, выключатель
+/// автообновления (M8.9 §6.3). Сервер не читает их как ключи
 /// конфигурации (иначе такая переменная в окружении пользователя — неизвестный ключ, и сервер
 /// не стартует), тесты убирают их из окружения дочернего `zam`. Новая переменная, которую читает
 /// `zam`, добавляется сюда. `ZAM_URL` и `ZAM_TOKEN` `zam` тоже читает, но они не здесь: это адрес и
 /// секрет, сервер пропускает их своим списком (`RESERVED_ENV` в `zam-server`).
-pub const CLIENT_ENV_VARS: [&str; 7] = [
+pub const CLIENT_ENV_VARS: [&str; 8] = [
     SESSION_ENV,
     AGENT_FLAG_ENV,
     MACHINE_ENV,
@@ -174,6 +180,7 @@ pub const CLIENT_ENV_VARS: [&str; 7] = [
     EXPORT_IDLE_ENV,
     IMPORT_IDLE_ENV,
     CEILING_ENV,
+    AUTO_UPDATE_ENV,
 ];
 
 #[cfg(test)]

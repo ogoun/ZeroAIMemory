@@ -386,10 +386,6 @@ static SERVER_VERSION: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(
 /// Версия сервера из `X-Zam-Version` последнего ответа этого процесса (M8.9 §6.1, §6.3): ответа
 /// с годным заголовком не было — `None`. Значение — как прислал сервер (без пробелов по краям),
 /// разбирается `zam_core::version::parse`.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "потребитель — задача 6 M8.9 (автообновление)")
-)]
 pub fn server_version_seen() -> Option<String> {
     SERVER_VERSION
         .lock()

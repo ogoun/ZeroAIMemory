@@ -74,6 +74,11 @@
 //! M8.7 §4.5: у Claude Code — `systemMessage` человеку «обновите подключение — zam init (блок vN
 //! → vM, сроки хуков)», если ответ несёт `agent_block {current, outdated: true}` или срок
 //! `session-start` у агента старый ([`human_note`]); у Codex и Kimi — только строки дайджеста.
+//! M8.9 §6.3: итог фонового обновления `zam` (`update.json` с `reported: false`) — человеку один
+//! раз ([`with_update_note`]): у Claude Code — первой частью `systemMessage`, у Codex и Kimi —
+//! первой строкой дайджеста. После дайджеста (и запуска синхронизации карты) — запуск
+//! `zam update --background`, если сервер в ответах этого хука новее своей версии
+//! ([`crate::cmd::update::auto::maybe_spawn`]; ≤ 10 мс, хук его не ждёт).
 use std::path::Path;
 use std::time::Duration;
 
@@ -98,9 +103,101 @@ const BEGIN: &str = "<!-- zeroaimemory:begin";
 
 pub fn run(env: &Env, inp: &Input, s: &Settings) -> Output {
     let out = digest(env, inp, s);
+    // итог фонового обновления `zam` (M8.9 §6.3) — человеку один раз
+    let out = with_update_note(env, inp, s, out);
     // карта кода (M5.6 §5): фоновая синхронизация, если пора; хук её не ждёт (≤ 10 мс)
     crate::cmd::code::auto::maybe_spawn_sync(env, s);
+    // обновление `zam` (M8.9 §6.3): версия сервера — из ответов запросов дайджеста выше; хук его
+    // не ждёт (≤ 10 мс). Хук из `target/{debug,release}` (тесты процессом) не запускает никогда —
+    // сборка разработчика
+    crate::cmd::update::auto::maybe_spawn(env);
     out
+}
+
+/// Итог фонового обновления `zam` (M8.9 §6.3, [`crate::cmd::update::auto::pending_note`]) — в
+/// вывод старта ([`add_update_note`]; пустой дайджест — строка одна, как у [`human_note`]) и
+/// отметка «показан». Старт выключен (клиент или кэш флагов сервера, `s`) или сессия в
+/// контрольной группе A/B (её вывод гасит `handle`) — строка ждёт следующего старта **[решение
+/// исполнителя M8.9]**. Отметка не записалась — строка в `hooks.log`, итог повторится на
+/// следующем старте (решение контроллера задачи 6).
+fn with_update_note(env: &Env, inp: &Input, s: &Settings, out: Output) -> Output {
+    let Some((note, rec)) = crate::cmd::update::auto::pending_note(&env.home) else {
+        return out;
+    };
+    if !s.on(Kind::SessionStart)
+        || inp
+            .session_id
+            .as_deref()
+            .is_some_and(|id| cache::is_holdout(env, id))
+    {
+        return out;
+    }
+    let out = match add_update_note(env.agent, &inp.event, out, &note) {
+        Ok(out) => out,
+        Err(other) => return other,
+    };
+    if let Err(e) = crate::cmd::update::auto::mark_reported(&env.home, &rec) {
+        env.log(&format!(
+            "обновление zam: итог в {} не отмечен показанным: {e}",
+            crate::cmd::update::state::record_path(&env.home).display()
+        ));
+    }
+    out
+}
+
+/// Строка итога обновления `note` в выводе старта `out`: у Claude Code — первой частью
+/// `systemMessage` (прежнее сообщение человеку, [`human_note`], — следующей строкой), у Codex и
+/// Kimi Code — первой строкой дайджеста (их `systemMessage` не подтверждён, [`with_note`]);
+/// дайджеста нет (`Output::Empty`) — только она (`event` — событие из stdin). `Err` — вывод как
+/// был: вид вывода, которого у старта нет.
+fn add_update_note(agent: Agent, event: &str, out: Output, note: &str) -> Result<Output, Output> {
+    let join = |a: &str, b: &str| {
+        if b.trim().is_empty() {
+            a.to_string()
+        } else {
+            format!("{a}\n{}", b.trim_start())
+        }
+    };
+    match out {
+        Output::Empty => Ok(with_note(
+            agent,
+            event,
+            if agent == Agent::Claude {
+                String::new()
+            } else {
+                note.to_string()
+            },
+            Some(note.to_string()),
+        )),
+        Output::ContextNote {
+            event,
+            text,
+            note: old,
+        } if agent == Agent::Claude => Ok(Output::ContextNote {
+            event,
+            text,
+            note: join(note, &old),
+        }),
+        Output::Context { event, text } if agent == Agent::Claude => Ok(Output::ContextNote {
+            event,
+            text,
+            note: note.to_string(),
+        }),
+        Output::Context { event, text } => Ok(Output::Context {
+            text: join(note, &text),
+            event,
+        }),
+        Output::ContextNote {
+            event,
+            text,
+            note: old,
+        } => Ok(Output::ContextNote {
+            text: join(note, &text),
+            event,
+            note: old,
+        }),
+        other => Err(other),
+    }
 }
 
 /// Потолок ожидания записи привязки сессии и `session.json` после запросов хука (ревью задачи
@@ -824,6 +921,64 @@ mod tests {
         assert_eq!(
             with_note(Agent::Kimi, "SessionStart", String::new(), None),
             Output::Empty
+        );
+    }
+
+    /// M8.9 §6.3: итог обновления — у Claude Code первой частью `systemMessage` (вместе с прежним
+    /// сообщением человеку), у Codex и Kimi — первой строкой дайджеста; пустой дайджест — только
+    /// итог.
+    #[test]
+    fn update_note_joins_human_message() {
+        const N: &str = "ZeroAIMemory: zam обновлён до 0.0.34";
+        const E: &str = "SessionStart";
+        let ctx = || Output::context(E, "Дайджест.");
+        assert_eq!(
+            add_update_note(Agent::Claude, E, ctx(), N),
+            Ok(Output::ContextNote {
+                event: "SessionStart".into(),
+                text: "Дайджест.".into(),
+                note: N.into(),
+            })
+        );
+        let old = with_note(
+            Agent::Claude,
+            "SessionStart",
+            String::new(),
+            human_note(None, true),
+        );
+        let v: Value = serde_json::from_str(
+            &add_update_note(Agent::Claude, E, old, N)
+                .unwrap()
+                .render(Agent::Claude),
+        )
+        .unwrap();
+        assert_eq!(
+            v["systemMessage"],
+            format!("{N}\nZeroAIMemory: обновите подключение — zam init (сроки хуков)")
+        );
+        assert_eq!(v["hookSpecificOutput"]["additionalContext"], "");
+        for agent in [Agent::Codex, Agent::Kimi] {
+            assert_eq!(
+                add_update_note(agent, E, ctx(), N),
+                Ok(Output::context(E, &format!("{N}\nДайджест.")))
+            );
+            assert_eq!(
+                add_update_note(agent, E, Output::Empty, N),
+                Ok(Output::context(E, N))
+            );
+        }
+        assert_eq!(
+            add_update_note(Agent::Claude, E, Output::Empty, N),
+            Ok(Output::ContextNote {
+                event: E.into(),
+                text: String::new(),
+                note: N.into(),
+            })
+        );
+        let plain = Output::plain("x");
+        assert_eq!(
+            add_update_note(Agent::Claude, E, plain.clone(), N),
+            Err(plain)
         );
     }
 

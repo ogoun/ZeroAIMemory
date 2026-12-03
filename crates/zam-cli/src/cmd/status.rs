@@ -7,7 +7,10 @@
 //! [`crate::cmd::hook::stat`]; без сети, счётчика нет — строки нет). M8.7 §7.1: строка
 //! «Встроенная память <агент>: …» у каждого используемого в проекте агента — выключена (файл),
 //! включена (ключ выключения), по проекту не выключается (совет); без сети
-//! ([`super::agent_memory::cli::project_states`]).
+//! ([`super::agent_memory::cli::project_states`]). M8.9 §6.3: строка «Клиент: zam X» рядом с
+//! версией сервера, сервер новее — «— доступна Y: zam update» (как `zam update --check`; в JSON —
+//! `client {version, update_available}`); сервер не ответил на `/health` — только версия клиента
+//! (текстом, перед причиной в stderr).
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
@@ -81,10 +84,12 @@ pub fn run(flags: Flags, as_json: bool) -> u8 {
     let health = match get(&agent, &format!("{}/api/v1/health", url.value), None) {
         Ok((200, body)) => serde_json::from_str::<Value>(&body).ok(),
         Ok((code, _)) => {
+            offline_client_line(as_json);
             eprintln!("сервер {} ответил HTTP {code} на /health", url.value);
             return EXIT_UNREACHABLE;
         }
         Err(e) => {
+            offline_client_line(as_json);
             eprintln!("сервер {} недоступен: {e}", url.value);
             return EXIT_UNREACHABLE;
         }
@@ -226,6 +231,30 @@ fn str_of(v: &Value) -> String {
     v.as_str().unwrap_or("?").to_string()
 }
 
+/// Версия сервера `server` новее своей `client` (M8.9 §6.3) — она (как её печатает
+/// `zam update --check`); не новее или не разбирается — `None`.
+fn update_available(server: &str, client: &str) -> Option<String> {
+    let s = zam_core::version::parse(server)?;
+    (s > zam_core::version::parse(client)?).then(|| s.to_string())
+}
+
+/// Строка версии клиента (M8.9 §6.3): «Клиент:   zam X», сервер новее — «… — доступна Y: zam
+/// update».
+fn client_line(client: &str, update: Option<&str>) -> String {
+    match update {
+        Some(y) => format!("Клиент:   zam {client} — доступна {y}: zam update"),
+        None => format!("Клиент:   zam {client}"),
+    }
+}
+
+/// Сервер не ответил на `/health`: текстом — только версия клиента (версия сервера неизвестна);
+/// у `--json` вывода нет, как раньше.
+fn offline_client_line(as_json: bool) {
+    if !as_json {
+        println!("{}", client_line(crate::client::client_version(), None));
+    }
+}
+
 /// Счётчик хуков проекта за последние 24 ч (M8.7 §2.6): кэш корня проекта, как у хуков; нет
 /// файлов — `None`.
 fn hook_stat(cwd: &Path) -> Option<super::hook::stat::Summary> {
@@ -238,6 +267,10 @@ struct Report {
     url: Found,
     version: String,
     git: String,
+    /// Версия этого `zam` (M8.9 §6.3).
+    client: String,
+    /// Версия сервера, если она новее клиента (M8.9 §6.3).
+    update: Option<String>,
     token: Option<Found>,
     user: Option<(String, String)>,
     access: Option<String>,
@@ -268,8 +301,11 @@ impl Report {
         version: String,
         git: String,
     ) -> Report {
+        let client = crate::client::client_version().to_string();
         Report {
             url,
+            update: update_available(&version, &client),
+            client,
             version,
             git,
             token,
@@ -300,6 +336,7 @@ impl Report {
                 "url": self.url.value,
                 "url_source": self.url.source.describe(),
                 "server": { "version": self.version, "git": self.git },
+                "client": { "version": self.client, "update_available": self.update },
                 "token": mask,
                 "token_source": self.token.as_ref().map(|t| t.source.describe()),
                 "access": self.access,
@@ -337,6 +374,7 @@ impl Report {
             self.url.value, self.version, self.git
         );
         println!("Источник: {}", self.url.source.describe());
+        println!("{}", client_line(&self.client, self.update.as_deref()));
         match (&self.token, &mask) {
             (Some(t), Some(m)) => {
                 let access = self

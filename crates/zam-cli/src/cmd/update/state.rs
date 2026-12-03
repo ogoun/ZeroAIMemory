@@ -14,12 +14,6 @@
 //! `hook::Env::home`), файлы — в его `.zeroaimemory/`, рядом с `config.toml`. Запись атомарная:
 //! временный файл в том же каталоге и `rename` ([`crate::cmd::hook::cache::write_atomic`]; на
 //! unix — права `0600`).
-// `read`, `lock`, `attempt_due` вызывает автообновление при старте сессии (задача 6 M8.9); до неё
-// они в деле только в тестах — `expect` снимается вместе с первым вызовом
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "потребитель — задача 6 M8.9 (автообновление)")
-)]
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
