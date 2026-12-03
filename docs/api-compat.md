@@ -122,7 +122,7 @@
 | `entries_similar` | 0.0.28-m8.7 (M8.7, задача 6) | Проверка похожих без записи: `POST /spaces/{space}/entries/similar {title, body?, area?, scope?, min_score?, limit?, rerank?, trace?}` → `200 {dedup: full\|degraded, checks, rerank, min_score, dedup_threshold, candidates: [{id, ref, kind: insight\|note\|rule, space, title, path, status, certainty, insight_kind, verdict: duplicate\|possible, reason: title\|jaccard\|vector\|unit\|words, score, features, from}]}` — каскад: кандидаты по смыслу, по словам (ключи IDF) и по заголовку, признаки — сходство целиком и по пунктам правила или заметки, покрытие ключей в обе стороны, Jaccard; порог просмотра `insights.similar_threshold` (0,70); ничего не пишет; доступ — как у записи insight (раздел «Проверка похожих без записи» ниже). Старый сервер — 404 на маршрут: `zam agent-memory import` без признака работает по-прежнему и пишет одну строку «обновите zam-server до 0.0.28». |
 | `subagent_handoff` | 0.0.29-m8.8 (M8.8 §2–§6) | Итог субагента: поле `data.subagent` у `PUT`/`GET /sessions/{id}/snapshot`, `GET /sessions/{id}/subagents`, цель `s:<сессия>` у `POST /read` (MCP `memory_read`), строки субагентов в «Прошлой работе», строка порядка работы в пакете `brief`, matcher-ы инструментов делегирования и хук `SubagentStop` в `GET /agent-setup`; `recall.handoff_tokens` — 600 (раздел «Итог субагента» ниже). Сервер без флага поле `subagent` молча отбрасывает, на маршрут отвечает 404, цель `s:` у `/read` — путь пространства. |
 | `note_export` | 0.0.27-m8.6 (M8.6 §4, §5) | Экспорт заметки в файл: `GET /nodes/{id}/export?format=md\|pdf`, `GET /nodes/by-path/export?space=&path=&format=` и синоним `GET /notes/{id}/export`; ответ — `Content-Disposition: attachment; filename*=UTF-8''<имя заметки>.<md\|pdf>`, право — как у чтения узла. `md` — текст ревизии как сохранён (агенту по токену — с `‹secret›`), `pdf` — сборка на сервере (Typst, встроенные шрифты); пределы и ошибки — раздел «Экспорт заметки» ниже. Старый сервер — 404 на маршрут. |
-| `update` | 0.0.33-m8.9 (M8.9 §4) | Обновление сервера: секция конфигурации `[update]` (`check`, `repo`, `api_url`, `interval_hours`, `backup`, `start_timeout_s`; переменные `ZAM_UPDATE__*`) и проверка выпусков репозитория на GitHub — фоновая (первая через 2 мин после запуска, дальше раз в `interval_hours`) и командой `zam-server update check [--json]`; `check = false` — сервер в сеть не ходит. Серверу без флага ключи `[update]` не передавать: он их не знает и не запустится. |
+| `update` | 0.0.33-m8.9 (M8.9 §4–§6.1) | Обновление сервера: секция конфигурации `[update]` (`check`, `repo`, `api_url`, `interval_hours`, `backup`, `start_timeout_s`; переменные `ZAM_UPDATE__*`) и проверка выпусков репозитория на GitHub — фоновая (первая через 2 мин после запуска, дальше раз в `interval_hours`) и командой `zam-server update check [--json]`; `check = false` — сервер в сеть не ходит. Только сессии администратора WebUI (токену и пользователю — 403): `GET /admin/update` — версия, платформа, режим запуска и кнопка, итог проверки, доступный выпуск, ход задачи и версии клиентов `zam` по машинам; `POST /admin/update/check` — «Проверить сейчас» (чаще раза в 60 с — 429, `check = false` — 409 `/problems/update-check-disabled`); `POST /admin/update/apply {version}` → 202 `{job}` — копия каталога данных и запрос обновления помощнику (409 `/problems/update-running`, `/problems/update-unavailable`, `/problems/backup-running`; 400 — не та версия). Каждый ответ сервера несёт `X-Zam-Version`, `/downloads/zam/…` — `X-Zam-Sha256`; сервер помнит `X-Zam-Client` по `X-Zam-Machine` (раздел «Обновление сервера» ниже). Серверу без флага ключи `[update]` не передавать: он их не знает и не запустится; маршруты `/admin/update` — 404. |
 
 Правило для разработки сервера: задача, которая вводит возможность или ключ конфигурации,
 добавляет строку в `FEATURES` (`crates/zam-server/src/api/health.rs`) и строку в эту таблицу;
@@ -612,7 +612,8 @@ recall.timeout_ms)` (`recall.max_timeout_ms` по умолчанию — 2000) �
 - **`GET /admin/backups`** → `{dir, schedule, at, keep, warn_days, last_at, warning, running,
   last_run, items}`. `dir` — каталог копий (`[backup] dir`): путь — только здесь; `schedule`,
   `at` (`HH:MM` UTC), `keep`, `warn_days` — из `[backup]`; `last_at`, `warning` — как поле `backup`
-  статуса индекса. `running` — `{started_at, by: "webui" | "schedule"}` или `null`; `last_run` —
+  статуса индекса. `running` — `{started_at, by: "webui" | "schedule" | "update"}` (`update` — копия
+  перед обновлением сервера) или `null`; `last_run` —
   последний итог копии в процессе с запуска сервера `{finished_at, by, ok, error, report}` или
   `null`: `report` — `{name, dbs, blobs, linked, copied, bytes, ms, drift}` (имя каталога копии,
   без пути), `error` — причина без путей (каталог данных — `<data_dir>`, каталог копий —
@@ -644,6 +645,52 @@ recall.timeout_ms)` (`recall.max_timeout_ms` по умолчанию — 2000) �
   `zam-server backup --zip` на машине сервера.
 - MCP и `zam` маршруты не используют; WebUI встроен в сервер той же версии и признак не
   проверяет. Миграций нет.
+
+## Обновление сервера (`update`)
+
+Введено в M8.9 (`0.0.33-m8.9`, спецификация `docs/specs/2026-12-03-m8.9-auto-update.md` §5.3,
+§5.4, §6.1). Маршруты `/admin/update` — только сессия администратора WebUI (cookie и
+`X-CSRF-Token`); токену и сессии пользователя — 403. Время в ответах — UTC с микросекундами
+(`2026-12-03T10:00:00.000000Z`).
+
+- **`GET /admin/update`** → `{current, platform, flavor, mode, check, available, newer_without_asset,
+  job, clients}`:
+  - `current` — версия сервера, `platform` — `windows-x64 | linux-x64`, `flavor` — `cpu | gpu`;
+  - `mode` — `{kind: "systemd" | "windows" | "console", service, can_apply, reason}`: `service` —
+    имя службы (`null` у консоли); `can_apply = false` — кнопки нет, `reason` — почему и что
+    сделать (консоль, NSSM — обновить вручную или `zam-server update apply`; служба systemd без
+    помощника — один раз `sudo zam-server service install`);
+  - `check` — `{enabled, checked_at, next_at, error}`: последняя проверка выпусков, следующая
+    фоновая (`null` — не идёт), ошибка последней проверки (прежний итог при ней сохраняется);
+  - `available` — `{version, published_at, html_url, notes, asset {name, size}}` или `null`;
+    `newer_without_asset` — версия, вышедшая без комплекта для этой платформы, или `null`;
+  - `job` — ход задачи обновления (`<data_dir>/update/status.json`) или `null`: `{job, from, to,
+    state, started_at, updated_at, message, error}`, `state` — `backup | requested | downloading |
+    verifying | stopping | installing | starting | done | rolling_back | rolled_back | failed`
+    (итоговые — `done`, `rolled_back`, `failed`); у `requested` в `message` — имя копии перед
+    обновлением;
+  - `clients` — `[{machine, version, platform, last_seen}]`, недавние первыми (см. ниже).
+- **`POST /admin/update/check`** (тела нет) → то же после проверки выпусков. Прошлая проверка
+  (фоновая или по кнопке) была меньше 60 с назад — 429 `/problems/rate-limited` с `Retry-After`;
+  `[update] check = false` — 409 `/problems/update-check-disabled`.
+- **`POST /admin/update/apply {version}`** → 202 `{job}` — ход задачи на момент ответа (`backup`,
+  `requested` или сразу `failed` с причиной). Отказы: задача уже идёт (`job.state` не итоговое) —
+  409 `/problems/update-running` с `job`; `version` не равна `available.version` или доступной
+  версии нет — 400; режим без кнопки — 409 `/problems/update-unavailable`, причина — в `detail`;
+  идёт другая копия — 409 `/problems/backup-running`; сервер останавливается — 503
+  `/problems/busy`. При `[update] backup = true` сервер снимает копию каталога данных (как
+  «Копии», `by: "update"`, аудит `server.backup`); сбой копии — `failed`, обновление не
+  начинается. Затем запрос обновления помощнику (служба systemd — путь-юнит `<имя>-update.path`,
+  служба Windows — отдельный процесс-помощник); дальше ход задачи пишет помощник, страница
+  опрашивает `GET /admin/update`. Аудит `server.update.apply {from, to}` (цель — id задачи) и
+  итог `server.update.result {from, to, state, error}` — один раз на задачу (итог помощника —
+  при следующем запуске сервера).
+- **`X-Zam-Version`** — версия сервера в каждом ответе (API, MCP, WebUI, `/downloads`, 404).
+- **`X-Zam-Sha256`** — SHA-256 файла (hex) в ответе `GET /downloads/zam/{platform}`.
+- **Версии клиентов** — сервер помнит `X-Zam-Client: zam/<версия> (<платформа>)` каждого запроса
+  по `X-Zam-Machine` (нет или пустое — «без имени»), кроме ответов 401 и 403; неверное значение
+  не учитывается. Только в памяти процесса, до 512 машин (дольше всех не обращавшаяся
+  вытесняется); после перезапуска список наполняется заново.
 
 ## Корзина журналов (`entries_trash`)
 

@@ -46,6 +46,18 @@ pub struct AppState {
     /// Проверка выпусков на GitHub (M8.9 §4): итог для `GET /admin/update`, «Проверить сейчас»;
     /// фоновая запускается в `run_with`, останавливается в [`AppState::shutdown`].
     pub update: Arc<crate::update::checker::UpdateChecker>,
+    /// Как запущен сервер (`run_with`; у [`build`] — консоль): режим и кнопка «Обновить»
+    /// (M8.9 §5.1, [`crate::update::job::detect_mode`]).
+    pub run_mode: crate::RunMode,
+    /// Файл конфигурации запуска (абсолютный путь; у [`build`] и `serve` без службы — `None`):
+    /// его получает помощник обновления на Windows (`--config`, M8.9 §5.3 п. 3).
+    pub config_file: Option<Arc<std::path::Path>>,
+    /// Начало задачи обновления (`POST /admin/update/apply`): проверка `status.json` и его
+    /// запись — по одной (M8.9 §5.3 п. 1).
+    pub update_apply: Arc<std::sync::Mutex<()>>,
+    /// Версии клиентов `zam` по машинам (M8.9 §6.1): учёт — слой версии ответа над всем
+    /// роутером, список — `GET /admin/update`.
+    pub clients: Arc<crate::update::clients::ClientRegistry>,
     /// Кэш HTML заметок (см. [`api::render::RenderCache`]).
     pub render_cache: api::render::RenderCache,
     /// Поколения ссылок для ключа кэша рендера.
@@ -131,6 +143,11 @@ pub struct AppState {
     #[cfg(feature = "test-hooks")]
     #[doc(hidden)]
     pub recall_delay_ms: Arc<std::sync::atomic::AtomicU64>,
+    /// Подмена режима запуска для кнопки «Обновить» (фича `test-hooks`): тест задачи обновления
+    /// в процессе (`build` — консоль) делает кнопку доступной; не ключ конфигурации (M8.9).
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub update_mode_override: Arc<std::sync::Mutex<Option<crate::update::job::Mode>>>,
 }
 
 impl AppState {
@@ -355,6 +372,10 @@ pub(crate) struct Prepared {
     cfg: ServerConfig,
     admin_hash: String,
     pub(crate) data_dir: Arc<DataDir>,
+    /// Режим запуска (`run_with`; [`prepare`] — консоль).
+    pub(crate) run_mode: crate::RunMode,
+    /// Файл конфигурации запуска (`run_with`; [`prepare`] — `None`).
+    pub(crate) config_file: Option<std::path::PathBuf>,
 }
 
 /// Без побочных эффектов до проверки пароля; каталог создаётся только после неё.
@@ -369,6 +390,8 @@ pub(crate) fn prepare(cfg: ServerConfig, env_password: Option<&str>) -> anyhow::
         cfg,
         admin_hash,
         data_dir,
+        run_mode: crate::RunMode::Console,
+        config_file: None,
     })
 }
 
@@ -391,6 +414,8 @@ pub(crate) async fn finish(p: Prepared) -> anyhow::Result<(Router, AppState, Boo
         cfg,
         admin_hash,
         data_dir,
+        run_mode,
+        config_file,
     } = p;
     // Модель — до первого открытия базы пользователя: перечанковка R1 и запись идут
     // точным счётчиком токенов модели (без второй копии токенизатора).
@@ -489,8 +514,15 @@ pub(crate) async fn finish(p: Prepared) -> anyhow::Result<(Router, AppState, Boo
         zam_core::version::PLATFORM,
         flavor,
     );
+    // итог задачи обновления (M8.9 §5.3): `server.update.result` один раз между перезапусками,
+    // брошенная копия перед обновлением — `failed`
+    crate::update::job::boot(&crate::update::update_dir(data_dir.root()), &system).await;
     let state = AppState {
         update,
+        run_mode,
+        config_file: config_file.map(Arc::from),
+        update_apply: Arc::default(),
+        clients: Arc::default(),
         maintenance,
         night,
         model_calls: Arc::new(crate::works::exec::CallSlots::new(
@@ -543,6 +575,8 @@ pub(crate) async fn finish(p: Prepared) -> anyhow::Result<(Router, AppState, Boo
         focus_embeds: Arc::default(),
         #[cfg(feature = "test-hooks")]
         recall_delay_ms: Arc::default(),
+        #[cfg(feature = "test-hooks")]
+        update_mode_override: Arc::default(),
     };
     // внутренние работы (M7.3 §6.1 п. 5): шаги старта — в фоне раннера (сборку и роутер не
     // задерживают), ночной цикл — при `[works] enabled`
@@ -557,6 +591,7 @@ pub(crate) async fn finish(p: Prepared) -> anyhow::Result<(Router, AppState, Boo
 
 fn router(state: AppState) -> Router {
     let base = state.cfg.server.base_path.clone();
+    let stamp = api::update::Stamp::new(state.version, state.clients.clone());
     let index = web::Index::new(&base);
     let root = index.clone();
     let viewer = web::Index::viewer_pdf(&base);
@@ -583,6 +618,12 @@ fn router(state: AppState) -> Router {
             .nest(&base, api)
             .fallback(not_found)
     };
+    // версия сервера в каждом ответе и учёт версий клиентов `zam` (M8.9 §6.1) — над всем
+    // роутером: API, MCP, WebUI, `/downloads`, 404 вне `base_path`
+    let app = app.layer(axum::middleware::from_fn_with_state(
+        stamp,
+        api::update::stamp,
+    ));
     // Только метод, путь (без query: в ней может быть токен), статус и задержка.
     app.layer(
         TraceLayer::new_for_http()

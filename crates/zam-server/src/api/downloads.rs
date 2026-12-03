@@ -4,7 +4,15 @@
 //! (`server.downloads_dir`, по умолчанию — каталог исполняемого файла `zam-server`):
 //! сначала `downloads/<платформа>/zam[.exe]` (клиент другой ОС, его кладёт `xtask package`),
 //! затем — для платформы самого сервера — `zam[.exe]` рядом с `zam-server`. Нет файла — 404.
+//!
+//! Ответ несёт `X-Zam-Sha256` — SHA-256 файла целиком, hex (M8.9 §6.2: `zam update` сверяет
+//! скачанное). Сумма считается в блокирующем потоке один раз на файл и берётся из кэша, пока не
+//! изменились размер и время изменения файла ([`sha256_cached`]). Файл, заменённый между суммой и
+//! отдачей, клиент отличит по несовпадению суммы и повторит загрузку.
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex, PoisonError};
+use std::time::SystemTime;
 
 use axum::body::Body;
 use axum::extract::{Path as UrlPath, State};
@@ -69,6 +77,11 @@ pub async fn zam(
         .and_then(|n| n.to_str())
         .unwrap_or("zam")
         .to_string();
+    let p = path.clone();
+    let sha256 = tokio::task::spawn_blocking(move || sha256_cached(&p))
+        .await
+        .map_err(|e| ApiError::aborted("сумма файла раздачи", &e))?
+        .map_err(|e| ApiError::Internal(format!("сумма файла раздачи: {e}")))?;
     let mut req = Request::builder().method(method).uri("/");
     for name in FORWARDED {
         for v in headers.get_all(&name) {
@@ -98,6 +111,38 @@ pub async fn zam(
         HeaderValue::from_static("nosniff"),
     );
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    if let Ok(v) = HeaderValue::from_str(&sha256) {
+        h.insert(
+            header::HeaderName::from_static(zam_core::version::SHA256_HEADER),
+            v,
+        );
+    }
     r.extensions_mut().insert(super::blobs::NoCompress);
     Ok(r)
+}
+
+/// Суммы файлов раздачи: путь → (размер, время изменения, SHA-256 hex).
+type SumCache = HashMap<PathBuf, (u64, Option<SystemTime>, String)>;
+
+/// Кэш сумм [`SumCache`]: файлов раздачи — два, кэш процесса общий.
+static SUMS: LazyLock<Mutex<SumCache>> = LazyLock::new(Mutex::default);
+
+/// SHA-256 файла `path` (hex): из кэша, если размер и время изменения те же, иначе — чтением
+/// файла. Блокирующая: звать вне потоков runtime.
+fn sha256_cached(path: &Path) -> std::io::Result<String> {
+    let md = std::fs::metadata(path)?;
+    let key = (md.len(), md.modified().ok());
+    if let Some((len, mtime, sum)) = SUMS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(path)
+        && (*len, *mtime) == key
+    {
+        return Ok(sum.clone());
+    }
+    let (sum, _) = crate::backup::manifest::sha256_file(path)?;
+    SUMS.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(path.to_path_buf(), (key.0, key.1, sum.clone()));
+    Ok(sum)
 }

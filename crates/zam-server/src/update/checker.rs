@@ -62,12 +62,15 @@ pub struct AssetView {
     pub size: u64,
 }
 
-/// Доступный выпуск (§4): версия без `v`, время публикации (как у GitHub), страница выпуска,
-/// заметки (до 20 000 символов) и архив комплекта своей платформы и сборки.
+/// Доступный выпуск (§4): версия без `v`, время публикации, страница выпуска, заметки (до
+/// 20 000 символов) и архив комплекта своей платформы и сборки.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ReleaseView {
     pub version: String,
-    pub published_at: Option<String>,
+    /// Время публикации — в формате остального API (UTC с микросекундами, как `checked_at`), а
+    /// не строкой GitHub (ревью M8.9 T2: странице — один формат); не разобрано — `null`.
+    #[serde(serialize_with = "ser_ts_opt")]
+    pub published_at: Option<Timestamp>,
     pub html_url: String,
     pub notes: String,
     pub asset: AssetView,
@@ -103,8 +106,7 @@ impl CheckView {
             Some(a) => {
                 let when = a
                     .published_at
-                    .as_deref()
-                    .map(|p| format!(", выпуск от {}", p.get(..10).unwrap_or(p)))
+                    .map(|p| format!(", выпуск от {}", p.strftime("%Y-%m-%d")))
                     .unwrap_or_default();
                 out.push(format!("доступна: {}{when} — {}", a.version, a.html_url));
                 out.push(format!(
@@ -357,7 +359,7 @@ impl UpdateChecker {
         let size = r.asset(&name).map_or(0, |a| a.size);
         ReleaseView {
             version: r.version.to_string(),
-            published_at: r.published_at.clone(),
+            published_at: r.published_at.as_deref().and_then(|p| p.parse().ok()),
             html_url: r.html_url.clone(),
             notes: r.notes.clone(),
             asset: AssetView { name, size },
@@ -423,7 +425,7 @@ mod tests {
         let mut v = view();
         v.available = Some(ReleaseView {
             version: "0.0.34".into(),
-            published_at: Some("2026-12-01T10:00:00Z".into()),
+            published_at: Some("2026-12-01T10:00:00Z".parse().unwrap()),
             html_url: "https://github.com/o/r/releases/tag/v0.0.34".into(),
             notes: "заметки".into(),
             asset: AssetView {

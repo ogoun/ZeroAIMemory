@@ -674,6 +674,11 @@ fn serve(
     };
     let pw = std::env::var("ZAM_ADMIN_PASSWORD").ok();
     let ready = Arc::clone(reporter);
+    // конфиг — помощнику обновления (M8.9 §5.3 п. 3); рабочий каталог — уже каталог exe
+    let config = args
+        .config
+        .as_deref()
+        .and_then(|p| std::path::absolute(p).ok());
     let res = rt.block_on(crate::run_with(
         cfg,
         pw,
@@ -681,6 +686,7 @@ fn serve(
             mode: RunMode::WindowsService {
                 name: name.to_string(),
             },
+            config,
             signal,
             on_ready: Some(Box::new(move || {
                 ready.set(ServiceState::Running, ServiceExitCode::NO_ERROR)

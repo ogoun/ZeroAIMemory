@@ -206,6 +206,9 @@ pub enum RunMode {
 #[derive(Default)]
 pub struct RunOptions {
     pub mode: RunMode,
+    /// Файл конфигурации (абсолютный путь): помощник обновления на Windows получает его в
+    /// `--config` (M8.9 §5.3 п. 3). `None` — служба Windows без него кнопку не показывает.
+    pub config: Option<std::path::PathBuf>,
     /// Общий сигнал остановки: к нему подключаются сигналы ОС, служба Windows — SCM.
     pub signal: ShutdownSignal,
     /// Вызывается, когда сервер принимает запросы (служба: `Running`).
@@ -216,6 +219,7 @@ impl std::fmt::Debug for RunOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RunOptions")
             .field("mode", &self.mode)
+            .field("config", &self.config)
             .finish_non_exhaustive()
     }
 }
@@ -234,6 +238,7 @@ pub async fn run_with(
 ) -> anyhow::Result<()> {
     let RunOptions {
         mode,
+        config,
         signal,
         on_ready,
     } = opts;
@@ -241,7 +246,10 @@ pub async fn run_with(
     let bind = cfg.server.bind;
     let log_cfg = cfg.log.clone();
     // Порядок: пароль, лок каталога, логи, базы; bind до выпуска токена, печать после.
-    let prepared = app::prepare(cfg, env_password.as_deref())?;
+    let mut prepared = app::prepare(cfg, env_password.as_deref())?;
+    // режим и файл конфигурации — кнопке «Обновить» и помощнику (M8.9 §5.1, §5.3)
+    prepared.run_mode = mode.clone();
+    prepared.config_file = config;
     let data_root = prepared.data_dir.root().to_path_buf();
     let _guard = logging::init(&log_cfg, &prepared.data_dir.logs(), console)?;
     // сигналы ОС — сразу: остановка во время долгого старта ждёт его конца и выходит штатно

@@ -1,5 +1,5 @@
-//! Обновление сервера одним нажатием (M8.9): проверка выпусков на GitHub — §4 спецификации
-//! `docs/specs/2026-12-03-m8.9-auto-update.md`.
+//! Обновление сервера одним нажатием (M8.9): проверка выпусков на GitHub, задача обновления и
+//! версии клиентов — §4–§6 спецификации `docs/specs/2026-12-03-m8.9-auto-update.md`.
 //!
 //! - [`releases`] — запрос к API выпусков (`GET {api_url}/repos/{repo}/releases`, заголовки §4,
 //!   `ETag`/304, лимит 403/429), выбор кандидата ([`releases::pick`]), имя комплекта
@@ -8,11 +8,16 @@
 //!   `AppState::update`): фоновая проверка (первая — через 2 мин после старта, дальше — раз в
 //!   `[update] interval_hours`), «Проверить сейчас» не чаще раза в 60 с, итог для
 //!   `GET /admin/update` (§5.4) и `zam-server update check`.
+//! - [`job`] — файлы задачи (`request.json`, `status.json`), режим запуска и кнопка (§5.1),
+//!   аудит итога при старте, запуск помощника на Windows (§5.3); API — `crate::api::update`.
+//! - [`clients`] — версии клиентов `zam` по машинам (§6.1, `AppState::clients`).
 //!
 //! Платформа — [`zam_core::version::PLATFORM`]; сборка комплекта — [`flavor`] каталога установки.
 //! Рабочий каталог обновления — [`update_dir`].
 
 pub mod checker;
+pub mod clients;
+pub mod job;
 pub mod releases;
 
 use std::path::{Path, PathBuf};

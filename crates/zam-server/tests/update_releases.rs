@@ -302,7 +302,10 @@ async fn check_now_lists_and_uses_etag() {
     let a = first.available.as_ref().expect("доступна 0.0.34-m9");
     assert_eq!(a.version, "0.0.34-m9");
     assert_eq!(a.notes, "## Что нового\nкнопка «Обновить»");
-    assert_eq!(a.published_at.as_deref(), Some("2026-12-01T10:00:00Z"));
+    assert_eq!(
+        a.published_at,
+        Some("2026-12-01T10:00:00Z".parse().unwrap())
+    );
     assert_eq!(
         a.html_url,
         format!("https://github.com/{REPO}/releases/tag/v0.0.34-m9")
@@ -337,6 +340,11 @@ async fn check_now_lists_and_uses_etag() {
         ["asset", "html_url", "notes", "published_at", "version"]
     );
     assert_eq!(j["available"]["asset"]["size"], 9);
+    // время публикации — в формате API, как `checked_at` (ревью T2)
+    assert_eq!(
+        j["available"]["published_at"],
+        "2026-12-01T10:00:00.000000Z"
+    );
     assert_eq!(j["checked_at"], "2026-12-03T10:00:00.000000Z");
     assert!(j["next_at"].is_null() && j["error"].is_null());
 

@@ -134,6 +134,18 @@ pub enum ApiError {
     /// {started_at, request, done}`.
     #[error("очистка истории уже идёт: дождитесь её конца")]
     PurgeRunning(Value),
+    /// 409 `/problems/update-running` (M8.9 §5.4): задача обновления сервера идёт (`status.json`
+    /// не в итоговом состоянии); тело несёт `job` — её `status.json`.
+    #[error("обновление сервера уже идёт: дождитесь его конца")]
+    UpdateRunning(Value),
+    /// 409 `/problems/update-unavailable` (M8.9 §5.1, §5.4): режим запуска без кнопки
+    /// обновления; в `detail` — причина и что сделать.
+    #[error("{reason}")]
+    UpdateUnavailable { reason: String },
+    /// 409 `/problems/update-check-disabled` (M8.9 §4): «Проверить сейчас» при `[update] check =
+    /// false`.
+    #[error("{0}")]
+    UpdateCheckDisabled(String),
     /// 409 `/problems/check-running` (M7.3 §6.5 п. 1): у пользователя уже идёт прогон проверки
     /// памяти; тело несёт `run` — идущий прогон.
     #[error("прогон проверки памяти уже идёт — дождитесь его конца")]
@@ -188,6 +200,10 @@ pub enum ApiError {
     Certainty(zam_store::CertaintyError),
     #[error("слишком много запросов")]
     RateLimited { retry_after_s: u64 },
+    /// 429 `/problems/rate-limited` с `Retry-After` и пояснением в `detail` (M8.9 §5.4: «Проверить
+    /// сейчас» чаще раза в 60 с).
+    #[error("{detail}")]
+    TooManyRequests { detail: String, retry_after_s: u64 },
     /// 503 `/problems/busy` с `Retry-After`: заняты разрешения на большие тела запросов
     /// ([`crate::api::big_body`]).
     #[error("сервер занят обработкой больших запросов — повторите позже")]
@@ -375,6 +391,19 @@ impl ApiError {
             ApiError::PurgeRunning(_) => {
                 (StatusCode::CONFLICT, "/problems/purge-running", "Conflict")
             }
+            ApiError::UpdateRunning(_) => {
+                (StatusCode::CONFLICT, "/problems/update-running", "Conflict")
+            }
+            ApiError::UpdateUnavailable { .. } => (
+                StatusCode::CONFLICT,
+                "/problems/update-unavailable",
+                "Conflict",
+            ),
+            ApiError::UpdateCheckDisabled(_) => (
+                StatusCode::CONFLICT,
+                "/problems/update-check-disabled",
+                "Conflict",
+            ),
             ApiError::CheckRunning { .. } => {
                 (StatusCode::CONFLICT, "/problems/check-running", "Conflict")
             }
@@ -444,7 +473,7 @@ impl ApiError {
                 "/problems/certainty",
                 "Unprocessable Content",
             ),
-            ApiError::RateLimited { .. } => (
+            ApiError::RateLimited { .. } | ApiError::TooManyRequests { .. } => (
                 StatusCode::TOO_MANY_REQUESTS,
                 "/problems/rate-limited",
                 "Too Many Requests",
@@ -504,6 +533,7 @@ fn backup_by_text(by: crate::backup::runner::RunBy) -> &'static str {
     match by {
         crate::backup::runner::RunBy::WebUi => "из WebUI",
         crate::backup::runner::RunBy::Schedule => "по расписанию",
+        crate::backup::runner::RunBy::Update => "перед обновлением сервера",
     }
 }
 
@@ -586,6 +616,9 @@ impl IntoResponse for ApiError {
         if let (ApiError::PurgeRunning(r), Value::Object(o)) = (&self, &mut body) {
             o.insert("running".into(), r.clone());
         }
+        if let (ApiError::UpdateRunning(j), Value::Object(o)) = (&self, &mut body) {
+            o.insert("job".into(), j.clone());
+        }
         if let (ApiError::Certainty(c), Value::Object(o)) = (&self, &mut body) {
             o.insert("code".into(), json!(c.code()));
         }
@@ -623,6 +656,7 @@ impl IntoResponse for ApiError {
         );
         match self {
             ApiError::RateLimited { retry_after_s }
+            | ApiError::TooManyRequests { retry_after_s, .. }
             | ApiError::Busy { retry_after_s }
             | ApiError::ExportBusy { retry_after_s }
             | ApiError::PdfBusy { retry_after_s }
