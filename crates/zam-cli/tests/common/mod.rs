@@ -326,10 +326,12 @@ fn stub_typed(reply: std::sync::Arc<BodyReply>, content_type: &'static str) -> (
 
 /// Умолчания сервера тестов, собранного в процессе (`..common::server_defaults()`): без ночной
 /// проверки (M7.3, решение 67 — как `zam-server` `common::cfg_in`): умолчание `check =
-/// "nightly"` в 04:30 UTC запускало бы её в любом тестовом сервере в окне.
+/// "nightly"` в 04:30 UTC запускало бы её в любом тестовом сервере в окне; без проверки выпусков
+/// на GitHub (M8.9 §4) — сервер тестов в сеть не ходит.
 pub fn server_defaults() -> zam_server::config::ServerConfig {
     let mut c = zam_server::config::ServerConfig::default();
     c.works.check = zam_server::config::CheckMode::Off;
+    c.update.check = false;
     c
 }
 

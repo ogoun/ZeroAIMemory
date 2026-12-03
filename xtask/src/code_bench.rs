@@ -136,6 +136,8 @@ fn code_bench_in(root: &Path, repo: &Path) -> Result<()> {
         env.vars
             .push(("ZAM_QDRANT__BINARY".into(), qdrant.to_string_lossy().into()));
     }
+    // без проверки выпусков на GitHub (M8.9 §4): замер в сеть не ходит
+    env.quiet_update(&server_dir);
     let base = format!("http://{}", env.addr);
     let data = work.join("data");
     let mut srv = Server::start(

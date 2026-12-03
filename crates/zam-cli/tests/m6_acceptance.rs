@@ -208,6 +208,18 @@ impl Srv {
         for (k, _) in std::env::vars().filter(|(k, _)| k.starts_with("ZAM_")) {
             cmd.env_remove(k);
         }
+        // сервер с проверкой выпусков на GitHub (M8.9 §4, есть `zam-server update`) — без неё:
+        // замер дольше 2 мин пошёл бы на api.github.com; сервер тега ключа `update` не знает и
+        // с ним не стартует
+        let knows_update = std::process::Command::new(exe)
+            .args(["update", "--help"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if knows_update {
+            cmd.env("ZAM_UPDATE__CHECK", "false");
+        }
         let mut child = cmd
             .args(["serve", "--config"])
             .arg(&conf)

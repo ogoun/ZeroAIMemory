@@ -400,25 +400,31 @@ pub const NO_CERTAINTY_BOOSTS: [(&str, &str); 3] = [
     ("search.boost_hypothesis", "1.0"),
 ];
 
-/// Сервер прогонов знает `works.check` (признак `memory_check`, M7.3): по каталогу бинарника,
-/// один раз на процесс xtask ([`night_check_known`]).
-static NIGHT_CHECK: std::sync::Mutex<BTreeMap<PathBuf, bool>> =
+/// «Тихие» ключи, которые знает сервер прогонов (`works.check` — признак `memory_check`, M7.3;
+/// `update.check` — признак `update`, M8.9): по каталогу бинарника, один раз на процесс xtask
+/// ([`quiet_known`]).
+static QUIET: std::sync::Mutex<BTreeMap<PathBuf, Vec<(&'static str, &'static str)>>> =
     std::sync::Mutex::new(BTreeMap::new());
 
-/// Переменная окружения «без ночной проверки» (`ZAM_WORKS__CHECK=off`) для сервера, который знает
-/// ключ (`known`), если прогон сам не задал `works.check` в `sets`.
-pub fn night_check_env(sets: &[(String, String)], known: bool) -> Option<(String, String)> {
-    let (k, v) = super::caps::NIGHT_CHECK_OFF;
-    (known && !sets.iter().any(|(s, _)| s == k)).then(|| (env_key(k), v.to_string()))
+/// Переменные окружения «тихого» сервера прогонов: без ночной проверки памяти
+/// (`ZAM_WORKS__CHECK=off`) и без проверки выпусков на GitHub (`ZAM_UPDATE__CHECK=false`) — из
+/// ключей, которые сервер знает (`known`, [`super::caps::quiet_overrides`]), кроме заданных самим
+/// прогоном в `sets`.
+pub fn quiet_env(sets: &[(String, String)], known: &[(&str, &str)]) -> Vec<(String, String)> {
+    known
+        .iter()
+        .filter(|(k, _)| !sets.iter().any(|(s, _)| s == k))
+        .map(|(k, v)| (env_key(k), v.to_string()))
+        .collect()
 }
 
-/// Знает ли сервер каталога `server` ключ `works.check` (M7.3, решение 67): короткая проба
-/// сервера без моделей (`/health.features` — `memory_check`), итог — на весь процесс xtask.
+/// «Тихие» ключи сервера каталога `server` (M7.3, решение 67; M8.9 §4): короткая проба сервера
+/// без моделей (`/health.features` — `memory_check`, `update`), итог — на весь процесс xtask.
 /// Замеры времени старта (`bench`) зовут её до первого замера.
-pub fn night_check_known(p: &Paths, server: &Path) -> Result<bool> {
-    let lock = || NIGHT_CHECK.lock().unwrap_or_else(|e| e.into_inner());
+pub fn quiet_known(p: &Paths, server: &Path) -> Result<Vec<(&'static str, &'static str)>> {
+    let lock = || QUIET.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(k) = lock().get(server) {
-        return Ok(*k);
+        return Ok(k.clone());
     }
     // каталог пробы — свой у процесса и удаляется после неё: два xtask в одном `target/eval`
     // (например, `eval --hints` и `bench`) не делят каталог сервера (ревью r2 задачи 5, N1)
@@ -444,24 +450,27 @@ pub fn night_check_known(p: &Paths, server: &Path) -> Result<bool> {
         println!("каталог пробы {} не удалён: {e}", dir.display());
     }
     let known = match caps? {
-        Ok(c) => super::caps::night_check_off(&c).is_some(),
+        Ok(c) => super::caps::quiet_overrides(&c),
         Err(e) => {
-            println!("возможности сервера не узнаны ({e:#}): works.check не передаётся");
-            false
+            println!(
+                "возможности сервера не узнаны ({e:#}): works.check и update.check не передаются"
+            );
+            Vec::new()
         }
     };
-    lock().insert(server.to_path_buf(), known);
+    lock().insert(server.to_path_buf(), known.clone());
     Ok(known)
 }
 
 impl Session {
     /// Запускает сервер на `target/eval/<name>/data`; `fresh` — каталог очищается. Серверу,
     /// который знает `works.check` (M7.3), — без ночной проверки памяти (`ZAM_WORKS__CHECK=off`,
-    /// решение 67: ночь не нагружает CPU посреди замера); ключ — в окружение сервера, а не в
-    /// `sets` прогона: отчёты и сравнения прежние.
+    /// решение 67: ночь не нагружает CPU посреди замера), `update.check` (M8.9) — без проверки
+    /// выпусков на GitHub (`ZAM_UPDATE__CHECK=false`: замер в сеть не ходит); ключи — в окружение
+    /// сервера, а не в `sets` прогона: отчёты и сравнения прежние.
     pub fn start(p: &Paths, spec: &RunSpec, server: &Path, fresh: bool) -> Result<Session> {
-        let known = night_check_known(p, server)?;
-        let extra: Vec<(String, String)> = night_check_env(&spec.sets, known).into_iter().collect();
+        let known = quiet_known(p, server)?;
+        let extra = quiet_env(&spec.sets, &known);
         Self::start_raw(p, spec, server, fresh, &extra)
     }
 
@@ -1632,18 +1641,35 @@ mod tests {
     /// Ревью r1 задачи 5 M7.3 (Important 2, Minor 8): `works.check = off` уходит в окружение
     /// сервера, который знает ключ, при любом старте сессии (и обеим сессиям `--preload` — без
     /// перезапуска после загрузки корпуса), не попадает в `sets` прогона и не перекрывает свой
-    /// `works.check` прогона; старому серверу — ничего.
+    /// `works.check` прогона; старому серверу — ничего. M8.9 §4: так же `update.check = false`.
     #[test]
-    fn night_check_env_cases() {
+    fn quiet_env_cases() {
+        let night = [crate::eval::caps::NIGHT_CHECK_OFF];
+        let both = [
+            crate::eval::caps::NIGHT_CHECK_OFF,
+            crate::eval::caps::UPDATE_CHECK_OFF,
+        ];
+        let pair = |k: &str, v: &str| (k.to_string(), v.to_string());
         assert_eq!(
-            super::night_check_env(&[], true),
-            Some(("ZAM_WORKS__CHECK".to_string(), "off".to_string()))
+            super::quiet_env(&[], &night),
+            vec![pair("ZAM_WORKS__CHECK", "off")]
         );
-        assert_eq!(super::night_check_env(&[], false), None);
-        let own = vec![("works.check".to_string(), "on".to_string())];
-        assert_eq!(super::night_check_env(&own, true), None);
-        let other = vec![("search.w_fts".to_string(), "1.0".to_string())];
-        assert!(super::night_check_env(&other, true).is_some());
+        assert_eq!(
+            super::quiet_env(&[], &both),
+            vec![
+                pair("ZAM_WORKS__CHECK", "off"),
+                pair("ZAM_UPDATE__CHECK", "false")
+            ]
+        );
+        assert_eq!(super::quiet_env(&[], &[]), vec![]);
+        let own = vec![pair("works.check", "on")];
+        assert_eq!(super::quiet_env(&own, &night), vec![]);
+        assert_eq!(
+            super::quiet_env(&own, &both),
+            vec![pair("ZAM_UPDATE__CHECK", "false")]
+        );
+        let other = vec![pair("search.w_fts", "1.0")];
+        assert_eq!(super::quiet_env(&other, &both).len(), 2);
     }
 
     use super::*;

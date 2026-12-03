@@ -28,6 +28,9 @@ pub fn tmp(name: &str) -> PathBuf {
 /// текущий исполняемый файл теста подкоманды `doc-worker` не знает. Ночная проверка выключена
 /// (M7.3, решение 67): умолчание `check = "nightly"` в 04:30 UTC запускало бы её в любом тестовом
 /// сервере в окне, в том числе при часах, замороженных в окне; тесты ночи включают её сами.
+/// Проверка выпусков на GitHub выключена (M8.9 §4): процесс `serve` с конфигурацией из этой
+/// функции (`toml::to_string(&cfg_in(..))`) через 2 мин пошёл бы на api.github.com; тесты
+/// проверки включают её сами с адресом поддельного API (`common::fake_github`).
 pub fn cfg_in(dir: PathBuf) -> ServerConfig {
     let mut c = ServerConfig {
         data_dir: dir,
@@ -35,6 +38,7 @@ pub fn cfg_in(dir: PathBuf) -> ServerConfig {
     };
     c.docs.worker_program = Some(PathBuf::from(env!("CARGO_BIN_EXE_zam-server")));
     c.works.check = zam_server::config::CheckMode::Off;
+    c.update.check = false;
     c
 }
 
