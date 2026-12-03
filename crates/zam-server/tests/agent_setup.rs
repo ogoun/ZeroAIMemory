@@ -394,19 +394,16 @@ async fn agent_setup_hooks_exec_form() {
         j["solution_toml"],
         format!("agent_solution_id = \"{g}\"\nname = \"Demo\"\n")
     );
-    // решения ещё нет в реестре — с именем, в кавычках своей оболочки
-    assert_eq!(
-        j["init_cmd"]["linux"],
-        format!(
-            "zam init --url 'http://memory.lan:7700' --agent claude --id {g} --name 'Demo' --yes"
-        )
-    );
-    assert_eq!(
-        j["init_cmd"]["windows"],
-        format!(
-            "zam init --url 'http://memory.lan:7700' --agent claude --id {g} --name 'Demo' --yes"
-        )
-    );
+    // решения ещё нет в реестре — с именем; значения без особых символов — без кавычек: строка
+    // одна для sh, PowerShell и cmd.exe (cmd одинарные кавычки не снимает, 2026-12-03)
+    for os in ["linux", "windows"] {
+        assert_eq!(
+            j["init_cmd"][os],
+            format!(
+                "zam init --url http://memory.lan:7700 --agent claude --id {g} --name Demo --yes"
+            )
+        );
+    }
     let install = &j["install"];
     let windows = install["windows"].as_str().unwrap();
     assert!(
@@ -426,7 +423,7 @@ async fn agent_setup_hooks_exec_form() {
     );
 
     // имя с подстановками оболочки в однострочник не попадает (fix round 3): zam init возьмёт
-    // имя каталога; адрес и токен — в кавычках своей оболочки (fix round 1, I-3)
+    // имя каталога; адрес с особыми символами — в кавычках своей оболочки (fix round 1, I-3)
     for evil in ["x$(id)`whoami`'\"", "a'; rm -rf ~; '", "a\u{2019}b"] {
         let j = setup(&a, &a.token, &format!("solution=new&name={}", enc(evil))).await;
         let id = j["solution"]["agent_solution_id"]
@@ -437,20 +434,22 @@ async fn agent_setup_hooks_exec_form() {
         for os in ["linux", "windows"] {
             assert_eq!(
                 j["init_cmd"][os],
-                format!("zam init --url 'http://memory.lan:7700' --agent claude --id {id} --yes"),
+                format!("zam init --url http://memory.lan:7700 --agent claude --id {id} --yes"),
                 "{evil}"
             );
         }
     }
-    // допустимое имя с пробелом и кириллицей — в кавычках
+    // допустимое имя с пробелом и кириллицей — в двойных кавычках, одинаково для всех оболочек
     let j = setup(
         &a,
         &a.token,
         &format!("solution=new&name={}", enc("Мой проект v2.0")),
     )
     .await;
-    let c = j["init_cmd"]["linux"].as_str().unwrap();
-    assert!(c.contains(" --name 'Мой проект v2.0' --yes"), "{c}");
+    for os in ["linux", "windows"] {
+        let c = j["init_cmd"][os].as_str().unwrap();
+        assert!(c.contains(" --name \"Мой проект v2.0\" --yes"), "{c}");
+    }
     // решение уже зарегистрировано — только --id
     let r = a
         .t(
@@ -547,7 +546,7 @@ async fn agent_setup_hooks_exec_form() {
             j["init_cmd"][os]
                 .as_str()
                 .unwrap()
-                .contains(&format!("--token '{}'", a.token))
+                .contains(&format!("--token {} ", a.token))
         );
     }
     assert!(j["install"]["windows"].as_str().unwrap().contains(&a.token));

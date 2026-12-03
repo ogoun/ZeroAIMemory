@@ -72,6 +72,7 @@
     withToken,
   } from '../lib/api';
   import { takeIssued } from '../lib/agentSetup';
+  import { compactCard, initCards } from '../lib/initCmd';
   import { copyText } from '../lib/clipboard';
   import { href } from '../lib/router';
   import { defaultTokenName } from '../lib/tokenName';
@@ -117,7 +118,9 @@
   };
   /** Пояснение к команде с порогом сжатия (M8.5, «Чистый контекст»). */
   const COMPACT_NOTE =
-    'Агент сжимает историю у 150 тыс. токенов, а не у края окна: средний контекст шага — в разы меньше, состояние работы после сжатия передаёт память. Первая строка — sh, вторая — PowerShell.';
+    'Агент сжимает историю у 150 тыс. токенов, а не у края окна: средний контекст шага — в разы меньше, состояние работы после сжатия передаёт память.';
+  /** Команды sh и PowerShell различаются (особые символы в адресе) — две строки (lib/initCmd.ts). */
+  const COMPACT_TWO_NOTE = 'Первая строка — sh, вторая — PowerShell.';
   const COMPACT_KIMI_NOTE =
     'У Kimi Code порог (max_input_size модели default_model) пишется в ~/.kimi-code/config.toml — он общий для всех проектов пользователя; копия прежнего файла — config.toml.bak-zam.';
   /** Предупреждение у фрагмента хуков Kimi Code (M8). */
@@ -836,25 +839,23 @@
     out.push(
       { key: 'install-win', title: 'Установка zam — Windows (PowerShell)', text: s.install.windows },
       { key: 'install-linux', title: 'Установка zam — Linux', text: s.install.linux },
-      { key: 'init-linux', title: 'zam init — Linux, macOS (sh)', text: s.init_cmd.linux },
-      { key: 'init-win', title: 'zam init — Windows (PowerShell)', text: s.init_cmd.windows },
     );
+    // строка без особых символов — одна карточка для sh, PowerShell и cmd.exe (lib/initCmd.ts)
+    out.push(...initCards(s.init_cmd));
     // M8.5: порог сжатия контекста — та же команда с `--compact auto` (по желанию; без флага
     // `zam init` пороги агента не трогает). У AGENTS.md без хуков порога нет.
-    if (s.agent !== 'agents' && freshOk)
+    if (s.agent !== 'agents' && freshOk) {
+      const c = compactCard(s.init_cmd);
+      const note = c.two ? COMPACT_NOTE + ' ' + COMPACT_TWO_NOTE : COMPACT_NOTE;
       out.push({
         key: 'init-compact',
         title: 'zam init с порогом сжатия контекста (по желанию)',
-        text: withCompact(s.init_cmd.linux) + '\n\n' + withCompact(s.init_cmd.windows),
-        note: s.agent === 'kimi' ? COMPACT_NOTE + ' ' + COMPACT_KIMI_NOTE : COMPACT_NOTE,
+        text: c.text,
+        note: s.agent === 'kimi' ? note + ' ' + COMPACT_KIMI_NOTE : note,
       });
+    }
     return out;
   });
-
-  /** Однострочник `zam init` с `--compact auto` перед завершающим `--yes` (M8.5). */
-  function withCompact(cmd: string): string {
-    return cmd.endsWith(' --yes') ? cmd.slice(0, -' --yes'.length) + ' --compact auto --yes' : cmd + ' --compact auto';
-  }
 
   /** Текст задания на перенос (только при выбранной галочке и ответе сервера с полем). */
   let migration = $derived(migrate && migrateOk ? (setup?.migration_prompt ?? '') : '');

@@ -184,7 +184,8 @@ fn read_limited(path: &Path) -> Read {
     }
 }
 
-/// Адрес сервера должен быть http(s)://.
+/// Адрес сервера должен быть http(s)://. Адрес в кавычках — подсказка: cmd.exe одинарные
+/// кавычки не снимает, и `--url 'http://…'` приходит вместе с ними (2026-12-03).
 pub fn check_url(url: &str) -> Result<(), String> {
     let rest = url
         .strip_prefix("http://")
@@ -192,9 +193,17 @@ pub fn check_url(url: &str) -> Result<(), String> {
         .filter(|r| !r.is_empty() && !r.starts_with('/'));
     match rest {
         Some(_) => Ok(()),
-        None => Err(format!(
-            "адрес сервера должен начинаться с http:// или https:// (получено: {url})"
-        )),
+        None => {
+            let mut e =
+                format!("адрес сервера должен начинаться с http:// или https:// (получено: {url})");
+            if url.starts_with(['\'', '"', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}']) {
+                e.push_str(
+                    "; адрес в кавычках — оболочка их не сняла (cmd.exe не снимает одинарные \
+                     кавычки): укажите адрес без кавычек",
+                );
+            }
+            Err(e)
+        }
     }
 }
 
@@ -1490,6 +1499,16 @@ mod tests {
         for bad in ["host:7700", "ftp://h", "http://", "", "http:///x"] {
             let e = check_url(bad).unwrap_err();
             assert!(e.contains("http:// или https://"), "{e}");
+            assert!(!e.contains("cmd.exe"), "{e}");
+        }
+        // cmd.exe не снимает одинарные кавычки (2026-12-03): подсказка, а не загадка
+        for quoted in [
+            "'http://192.168.0.240:7700'",
+            "\"http://h:1\"",
+            "\u{2018}http://h:1\u{2019}",
+        ] {
+            let e = check_url(quoted).unwrap_err();
+            assert!(e.contains("без кавычек") && e.contains("cmd.exe"), "{e}");
         }
     }
 }

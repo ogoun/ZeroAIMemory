@@ -36,6 +36,8 @@ function watch(page: Page): string[] {
 
 const frag = (page: Page, title: string | RegExp) => page.getByRole('region', { name: title });
 const GUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/;
+/** Карточка `zam init`, когда строка одна для всех оболочек (без особых символов в значениях). */
+const INIT = 'zam init — Linux, macOS, Windows (sh, PowerShell, cmd)';
 
 test('Подключение агента: опции меняют фрагменты, копирование, хуки пользователя', async ({ page, context }) => {
   const problems = watch(page);
@@ -63,7 +65,13 @@ test('Подключение агента: опции меняют фрагме�
   await expect(frag(page, 'Фрагмент .mcp.json')).not.toContainText('ZAM_TOKEN');
   await expect(frag(page, 'Хуки Claude Code')).toContainText('PostToolUseFailure');
   await expect(frag(page, 'solution.toml')).toHaveCount(0);
-  await expect(frag(page, /zam init — Linux/)).toContainText('zam init');
+  // строка без одинарных кавычек — одна для sh, PowerShell и cmd.exe (cmd их не снимает)
+  await expect(frag(page, INIT)).toContainText('zam init --url http');
+  await expect(frag(page, INIT)).not.toContainText("'");
+  await expect(frag(page, 'zam init — Windows (PowerShell)')).toHaveCount(0);
+  const compact = frag(page, 'zam init с порогом сжатия контекста (по желанию)');
+  await expect(compact.locator('pre')).toContainText('--compact auto --yes');
+  await expect(compact).not.toContainText('Первая строка — sh');
   await expect(page.getByRole('link', { name: 'Windows x64' })).toHaveAttribute('href', 'downloads/zam/windows-x64');
 
   // Codex: AGENTS.md и хуки Codex; AGENTS.md без хуков — хуков нет
@@ -130,12 +138,12 @@ test('Подключение агента: опции меняют фрагме�
   const plain = await dialog.getByLabel('Токен').inputValue();
   expect(plain).toMatch(/^zam_/);
   await dialog.getByRole('button', { name: 'Закрыть' }).click();
-  await expect(frag(page, /zam init — Windows/)).toContainText(plain);
+  await expect(frag(page, INIT)).toContainText(plain);
   // Windows задаёт ZAM_TOKEN пользователя; Linux — только совет (токен сохраняет zam init)
   await expect(frag(page, /Установка zam — Windows/)).toContainText(plain);
   await expect(frag(page, /Установка zam — Linux/)).not.toContainText(plain);
   await expect(block).not.toContainText(plain);
-  await expect(frag(page, /zam init — Linux/)).toContainText(`--token '${plain}'`);
+  await expect(frag(page, INIT)).toContainText(`--token ${plain} `);
   expect(setupUrls.length).toBeGreaterThan(3);
   expect(setupUrls.filter((u) => /[?&]token=/.test(u))).toEqual([]);
   expect(setupUrls.some((u) => u.includes('token_placeholder=true'))).toBe(true);
@@ -252,8 +260,7 @@ test('Подключить локально: Claude — флаги в коман
   const opt = page.getByLabel('Подключить локально');
   await expect(opt).toBeEnabled();
   await expect(opt).not.toBeChecked();
-  const sh = frag(page, 'zam init — Linux, macOS (sh)');
-  const ps = frag(page, 'zam init — Windows (PowerShell)');
+  const sh = frag(page, INIT);
   await expect(sh).toContainText('zam init --url');
   await expect(sh).not.toContainText('--exclude-local');
 
@@ -268,7 +275,6 @@ test('Подключить локально: Claude — флаги в коман
   await expect(local).toContainText('<!-- zeroaimemory:begin v');
   await expect(local).toContainText('ZeroAIMemoryUrl=');
   await expect(sh).toContainText('--block-to local --exclude-local --yes');
-  await expect(ps).toContainText('--block-to local --exclude-local --yes');
 
   // Codex: блок без строки адреса, адрес — в домашнем конфиге
   await page.getByLabel('Codex (AGENTS.md и хуки Codex)').check();
@@ -350,7 +356,7 @@ test('Подключение агента: Kimi Code — что и куда пи
   await expect(hooks.getByRole('note')).toContainText('config.toml.bak-zam');
   await expect(frag(page, 'Хуки Codex')).toHaveCount(0);
   await expect(frag(page, 'Хуки Claude Code')).toHaveCount(0);
-  await expect(frag(page, 'zam init — Linux, macOS (sh)')).toContainText('--agent kimi');
+  await expect(frag(page, INIT)).toContainText('--agent kimi');
 
   // MCP и хуки выключаются — фрагментов нет, в команде — флаги
   await page.getByLabel('MCP (.kimi-code/mcp.json)').uncheck();
@@ -359,7 +365,7 @@ test('Подключение агента: Kimi Code — что и куда пи
   await expect(mcp).toBeVisible();
   await page.getByLabel('Хуки', { exact: true }).uncheck();
   await expect(hooks).toHaveCount(0);
-  await expect(frag(page, 'zam init — Linux, macOS (sh)')).toContainText('--no-hooks');
+  await expect(frag(page, INIT)).toContainText('--no-hooks');
   await page.getByLabel('Хуки', { exact: true }).check();
   await expect(hooks).toBeVisible();
 
@@ -447,7 +453,7 @@ test('Выпуск на «Подключении агента»: названи�
   const plain = await dialog.getByLabel('Токен').inputValue();
   await dialog.getByRole('button', { name: 'Закрыть' }).click();
   const init = frag(page, /zam init — Linux/);
-  await expect(init).toContainText(`--token '${plain}'`);
+  await expect(init).toContainText(`--token ${plain} `);
 
   // отзыв: подтверждение, после — заглушка в командах
   await page.getByRole('button', { name: 'Отозвать этот токен' }).click();
