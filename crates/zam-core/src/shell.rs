@@ -1,6 +1,7 @@
 //! Разбор команды оболочки без зависимостей (M7.1 §4.6): слова с учётом кавычек ([`words`],
 //! перенесён из журнала сессии хуков `zam-cli`), простая ли команда ([`is_simple`]), простые
-//! команды строки ([`segments`]) и имена каталогов её аргументов ([`path_words`]). Их читают хук
+//! команды строки ([`segments`]), её настоящая программа ([`program`]: без `cd X &&`,
+//! присваиваний и обёрток) и имена каталогов её аргументов ([`path_words`]). Их читают хук
 //! `zam hook post-tool`, сервер (предел [`PATH_WORDS_MAX`]) и прогон подсказок `xtask eval
 //! --hints` — одно правило для клиента, сервера и замера.
 //!
@@ -62,6 +63,113 @@ pub fn is_assignment(word: &str) -> bool {
     cs.next()
         .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
         && cs.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Программа строки команды — слово, как его написал агент (с путём): первая «настоящая»
+/// программа среди простых команд ([`segments`]). В простой команде пропускаются присваивания
+/// (`ИМЯ=…`; у PowerShell — `$имя = …`, `$env:ИМЯ=…`) и обёртки с их ключами ([`WRAPPERS`]:
+/// `env`, `timeout`, `time`, `nohup`, `nice`, `command`, `exec`); простые команды-связки
+/// ([`SETUP_PROGRAMS`]: `cd`, `export`, `source`, `.`, `Set-Location`…) — тоже, если дальше есть
+/// другая программа, иначе программа — первая связка (`cd /tmp` → `cd`). Нет ни одной — `None`
+/// (только присваивания). Живая проверка M8.8 с Kimi Code: у `R=$(pwd) && env … python …`
+/// программой выходило «&&».
+pub fn program(command: &str) -> Option<String> {
+    let mut first = None;
+    for seg in segments(command) {
+        let Some(p) = segment_program(seg) else {
+            continue;
+        };
+        if !SETUP_PROGRAMS.contains(&program_key(&p).as_str()) {
+            return Some(p);
+        }
+        first.get_or_insert(p);
+    }
+    first
+}
+
+/// Обёртки, после которых идёт настоящая программа ([`program`]).
+pub const WRAPPERS: [&str; 7] = ["env", "timeout", "time", "nohup", "nice", "command", "exec"];
+/// Простые команды-связки вокруг настоящей ([`program`]), в нижнем регистре.
+pub const SETUP_PROGRAMS: [&str; 15] = [
+    "cd",
+    "pushd",
+    "popd",
+    "chdir",
+    "export",
+    "set",
+    "unset",
+    "source",
+    ".",
+    "set-location",
+    "sl",
+    "push-location",
+    "pop-location",
+    "setlocal",
+    "endlocal",
+];
+
+/// Имя программы для сравнения: без пути и `.exe`, в нижнем регистре.
+fn program_key(word: &str) -> String {
+    let base = word.rsplit(['/', '\\']).next().unwrap_or(word).to_lowercase();
+    match base.strip_suffix(".exe") {
+        Some(b) => b.to_string(),
+        None => base,
+    }
+}
+
+/// Присваивание PowerShell в начале простой команды: `$имя = …`, `$env:ИМЯ=…`, `$x += …`.
+fn ps_assignment(words: &[String]) -> bool {
+    let Some(w) = words.first().and_then(|w| w.strip_prefix('$')) else {
+        return false;
+    };
+    let name = w.split(['=', '+', '-']).next().unwrap_or("");
+    !name.is_empty()
+        && name.chars().all(|c| c.is_alphanumeric() || c == '_' || c == ':')
+        && (w.contains('=') || words.get(1).is_some_and(|n| n.ends_with('=')))
+}
+
+/// Программа одной простой команды ([`program`]): без присваиваний, обёрток и их ключей.
+fn segment_program(seg: &str) -> Option<String> {
+    let words = words(seg);
+    if ps_assignment(&words) {
+        return None;
+    }
+    let mut it = words.into_iter().peekable();
+    loop {
+        while it.peek().is_some_and(|w| is_assignment(w)) {
+            it.next();
+        }
+        let word = it.next()?;
+        let key = program_key(&word);
+        if !WRAPPERS.contains(&key.as_str()) {
+            return Some(word);
+        }
+        // ключи обёртки; у части — значение отдельным словом
+        let with_value: &[&str] = match key.as_str() {
+            "env" => &["-u", "--unset", "-C", "--chdir", "-S", "--split-string"],
+            "timeout" => &["-s", "--signal", "-k", "--kill-after"],
+            "nice" => &["-n", "--adjustment"],
+            _ => &[],
+        };
+        while let Some(w) = it.peek() {
+            if w == "--" {
+                it.next();
+                break;
+            }
+            if !w.starts_with('-') || w.len() == 1 {
+                break;
+            }
+            let takes = with_value.contains(&w.as_str());
+            it.next();
+            if takes {
+                it.next();
+            }
+        }
+        // `timeout` — срок отдельным словом перед программой
+        if key == "timeout" {
+            it.next();
+        }
+    }
 }
 
 /// Что встретил разбор строки команды ([`scan`]).
@@ -226,6 +334,28 @@ mod tests {
         );
         assert!(words("   ").is_empty());
         assert!(is_assignment("A_1=x") && !is_assignment("1A=x") && !is_assignment("--a=b"));
+    }
+
+    /// Программа строки — слово с путём, как написано: связки и присваивания пропускаются,
+    /// обёртки — с ключами и их значениями; только связки — первая из них.
+    #[test]
+    fn program_skips_setup_assignments_and_wrappers() {
+        for (cmd, want) in [
+            ("cd x && R=$(pwd) && env A=1 /usr/bin/python3 run.py", "/usr/bin/python3"),
+            ("timeout --signal=KILL -k 5 30s cargo test", "cargo"),
+            ("env -C sub -- make all", "make"),
+            ("command -v zam && zam guide", "zam"),
+            (r"pushd C:\x & C:\Tools\zam.exe log & popd", r"C:\Tools\zam.exe"),
+            ("$env:A = 1\nCD x\nzam sync", "zam"),
+            ("SL x; Get-Content a.txt", "Get-Content"),
+            ("$PSVersionTable", "$PSVersionTable"),
+            ("export A=1 && cd x", "export"),
+        ] {
+            assert_eq!(program(cmd).as_deref(), Some(want), "{cmd:?}");
+        }
+        for cmd in ["", "A=1", "R=$(pwd) && B=2", "$x = 5", "env", "timeout 5"] {
+            assert_eq!(program(cmd), None, "{cmd:?}");
+        }
     }
 
     /// Простая команда: операторы — только вне кавычек; подстановки (и в двойных кавычках) —
