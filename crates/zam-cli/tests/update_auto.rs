@@ -259,9 +259,12 @@ async fn serve(name: &str, root: &Path) -> (String, String) {
     (url, rep.initial_token.unwrap())
 }
 
-/// Байты тестового `zam` (раздаёт сервер).
+/// Байты тестового `zam` (раздаёт сервер); не больше предела загрузки этой сборки
+/// (`common::assert_downloadable`).
 fn served() -> Vec<u8> {
-    std::fs::read(env!("CARGO_BIN_EXE_zam")).unwrap()
+    let b = std::fs::read(env!("CARGO_BIN_EXE_zam")).unwrap();
+    common::assert_downloadable(&b);
+    b
 }
 
 /// «Установленная» копия тестового `zam` в `dir` с хвостом [`MARK`] и версией `version` в

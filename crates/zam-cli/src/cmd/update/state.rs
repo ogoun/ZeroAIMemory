@@ -4,7 +4,7 @@
 //!   reported}` ([`read`], [`write`]). `reported` — человеку итог уже показан: у запуска человеком
 //!   — сразу `true` (итог он видел сам), у фонового запуска хука — `false`, пока хук
 //!   `session-start` не покажет строку (§6.3).
-//! - `update.lock` — замок одного обновления на домашний каталог ([`lock`]): `File::try_lock`,
+//! - `update.lock` — замок одного обновления на домашний каталог ([`try_lock`]): `File::try_lock`,
 //!   блокировку держит ОС до закрытия файла или конца процесса, содержимое файла не читается
 //!   (как `code-sync.lock` карты кода и `apply.lock` помощника сервера).
 //! - `update-attempt.json` — отметка последней попытки фонового обновления `{version, at}`
@@ -89,16 +89,11 @@ pub fn write(home: &Path, rec: &UpdateRecord) -> std::io::Result<()> {
     write_atomic(&record_path(home), &bytes)
 }
 
-/// Замок обновления `~/.zeroaimemory/update.lock`: свободен — открытый файл (замок держится, пока
-/// он открыт); занят другим процессом или не открывается — `None`. Проверка «замок свободен»
-/// без обновления — взять и сразу закрыть.
-pub fn lock(home: &Path) -> Option<File> {
-    try_lock(home).ok().flatten()
-}
-
-/// [`lock`] с ошибкой ввода-вывода отдельно от «занят» (`Ok(None)`): `zam update` сообщает её
-/// человеку, а не «обновление уже идёт».
-pub(crate) fn try_lock(home: &Path) -> std::io::Result<Option<File>> {
+/// Замок обновления `~/.zeroaimemory/update.lock`: свободен — `Ok(Some)`, открытый файл (замок
+/// держится, пока он открыт); занят другим процессом — `Ok(None)`; не открывается — `Err`
+/// (`zam update` сообщает её человеку, а не «обновление уже идёт»; хук автообновления — строкой
+/// в `hooks.log`).
+pub fn try_lock(home: &Path) -> std::io::Result<Option<File>> {
     let d = dir(home);
     std::fs::create_dir_all(&d)?;
     let mut o = std::fs::OpenOptions::new();
@@ -136,10 +131,15 @@ fn same_version(a: &str, b: &str) -> bool {
 /// Пора ли фоновое обновление до версии `target` в момент `now` (секунды Unix): прошлой попытки
 /// на эту версию не было, она была не меньше [`ATTEMPT_INTERVAL_SECS`] назад или в «будущем»
 /// (часы переведены назад). Пора — отметка `update-attempt.json` `{version, at: now}`
-/// записывается сразу (проверка и отметка — один вызов: два хука подряд не запустят два
-/// обновления), и ответ `true`; отметку не записать — `false` **[решение исполнителя M8.9]**:
-/// без неё частота не ограничена, а каталог, куда её не записать, не примет и `update.json`.
-pub fn attempt_due(home: &Path, target: &str, now: u64) -> bool {
+/// записывается сразу (проверка и отметка — один вызов), и ответ `Ok(true)`; не пора —
+/// `Ok(false)`; отметку не записать — `Err` (ревью T6: вызывающий пишет её в `hooks.log`, а не
+/// молчит): без отметки частота не ограничена, а каталог, куда её не записать, не примет и
+/// `update.json` — обновление не запускается.
+///
+/// Чтение и запись — не атомарная пара: два процесса разом могут оба увидеть «пора». Вызывать
+/// под замком [`try_lock`] (так делает хук, `super::auto`), тогда второй ждущий увидит отметку
+/// первого.
+pub fn attempt_due(home: &Path, target: &str, now: u64) -> std::io::Result<bool> {
     let path = dir(home).join(ATTEMPT_FILE);
     let last = read_small(&path).and_then(|t| serde_json::from_str::<Attempt>(&t).ok());
     let due = match last {
@@ -149,15 +149,15 @@ pub fn attempt_due(home: &Path, target: &str, now: u64) -> bool {
         _ => true,
     };
     if !due {
-        return false;
+        return Ok(false);
     }
     let mark = Attempt {
         version: target.to_string(),
         at: now,
     };
-    serde_json::to_vec(&mark)
-        .ok()
-        .is_some_and(|b| write_atomic(&path, &b).is_ok())
+    let bytes = serde_json::to_vec(&mark).map_err(std::io::Error::other)?;
+    write_atomic(&path, &bytes)?;
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -217,39 +217,38 @@ mod tests {
     #[test]
     fn lock_is_exclusive() {
         let home = tmp("lock");
-        let first = lock(&home).expect("свободен");
-        assert!(lock(&home).is_none(), "занят");
-        assert!(matches!(try_lock(&home), Ok(None)));
+        let first = try_lock(&home).unwrap().expect("свободен");
+        assert!(matches!(try_lock(&home), Ok(None)), "занят");
         drop(first);
-        assert!(lock(&home).is_some(), "освобождён");
+        assert!(try_lock(&home).unwrap().is_some(), "освобождён");
+        // не открывается (на месте замка — каталог) — ошибка, а не «занят»
+        let bad = tmp("lock-dir");
+        std::fs::create_dir_all(lock_path(&bad)).unwrap();
+        assert!(try_lock(&bad).is_err());
     }
 
     /// Попытка фонового обновления: не чаще раза в час на версию; другая версия — сразу; часы
-    /// назад — пора; отметка — тем же вызовом.
+    /// назад — пора; отметка — тем же вызовом; отметку не записать — ошибка (ревью T6: её видно
+    /// в `hooks.log`), а не молчаливое «не пора».
     #[test]
     fn attempt_due_once_an_hour_per_version() {
         let home = tmp("attempt");
         let t0 = 1_800_000_000;
-        assert!(attempt_due(&home, "0.0.34", t0), "первая попытка");
-        assert!(!attempt_due(&home, "0.0.34", t0), "сразу второй раз — нет");
-        assert!(
-            !attempt_due(&home, "v0.0.34", t0 + 3599),
-            "та же версия, час не прошёл"
-        );
-        assert!(
-            attempt_due(&home, "0.0.35", t0 + 10),
-            "другая версия — сразу"
-        );
-        assert!(!attempt_due(&home, "0.0.35", t0 + 20));
-        assert!(attempt_due(
-            &home,
-            "0.0.35",
-            t0 + 10 + ATTEMPT_INTERVAL_SECS
-        ));
-        assert!(attempt_due(&home, "0.0.35", t0), "часы назад — пора");
-        // отметку не записать (на месте каталога — файл) — не пора
+        let due = |target: &str, now: u64| attempt_due(&home, target, now).unwrap();
+        assert!(due("0.0.34", t0), "первая попытка");
+        assert!(!due("0.0.34", t0), "сразу второй раз — нет");
+        assert!(!due("v0.0.34", t0 + 3599), "та же версия, час не прошёл");
+        assert!(due("0.0.35", t0 + 10), "другая версия — сразу");
+        assert!(!due("0.0.35", t0 + 20));
+        assert!(due("0.0.35", t0 + 10 + ATTEMPT_INTERVAL_SECS));
+        assert!(due("0.0.35", t0), "часы назад — пора");
+        // отметку не записать (на месте каталога — файл) — ошибка
         let blocked = tmp("attempt-blocked");
         std::fs::write(dir(&blocked), b"file").unwrap();
-        assert!(!attempt_due(&blocked, "0.0.34", t0));
+        assert!(attempt_due(&blocked, "0.0.34", t0).is_err());
+        // на месте отметки — каталог: прочитать нечего (пора), записать нельзя — ошибка
+        let dirmark = tmp("attempt-dir");
+        std::fs::create_dir_all(dir(&dirmark).join(ATTEMPT_FILE)).unwrap();
+        assert!(attempt_due(&dirmark, "0.0.34", t0).is_err());
     }
 }

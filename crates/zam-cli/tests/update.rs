@@ -32,10 +32,15 @@ const V: &str = env!("CARGO_PKG_VERSION");
 /// Хвост «установленной» копии: она отличается от раздаваемого файла.
 const MARK: &[u8] = b"\0zam-update-test-installed-copy";
 
-/// Байты тестового `zam` (раздаёт сервер).
+/// Байты тестового `zam` (раздаёт сервер); не больше предела загрузки этой сборки
+/// (`common::assert_downloadable`).
 fn served() -> &'static [u8] {
     static B: OnceLock<Vec<u8>> = OnceLock::new();
-    B.get_or_init(|| std::fs::read(env!("CARGO_BIN_EXE_zam")).unwrap())
+    B.get_or_init(|| {
+        let b = std::fs::read(env!("CARGO_BIN_EXE_zam")).unwrap();
+        common::assert_downloadable(&b);
+        b
+    })
 }
 
 /// Каталог теста (`common::sandbox`): `w` — домашний каталог и cwd `zam`.
@@ -263,8 +268,9 @@ async fn update_replaces_exe_and_records() {
 }
 
 /// §6.2 п. 5: неверная версия загрузки (не новее своей), неверная сумма, сумма не сообщена,
-/// файл больше 64 МиБ — старый `zam` не тронут, загрузка удалена, `update.json` `ok: false` с
-/// причиной, код 1.
+/// файл больше предела загрузки (64 МиБ в выпуске, 256 МиБ в отладочной сборке —
+/// `common::DOWNLOAD_MAX`) — старый `zam` не тронут, загрузка удалена, `update.json` `ok: false`
+/// с причиной, код 1.
 #[tokio::test(flavor = "multi_thread")]
 async fn update_keeps_old_on_bad_sum_or_version() {
     let root = tmp("bad");
@@ -290,10 +296,17 @@ async fn update_keeps_old_on_bad_sum_or_version() {
 
     // сумма: заглушка сообщает не ту
     let body = b"not-a-zam-binary".to_vec();
+    // больше предела — на 1 МиБ сверх зеркала: расхождение зеркала с настоящим пределом ловится
+    // здесь (не откажет или причина с другим размером)
+    let too_big = format!("больше {} МиБ", common::DOWNLOAD_MAX >> 20);
     let cases: [(Option<String>, Option<u64>, &str); 3] = [
         (Some("0".repeat(64)), None, "контрольная сумма"),
         (None, None, "сервер не сообщил контрольную сумму"),
-        (Some("0".repeat(64)), Some(70 * 1024 * 1024), "64 МиБ"),
+        (
+            Some("0".repeat(64)),
+            Some(common::DOWNLOAD_MAX + (1 << 20)),
+            &too_big,
+        ),
     ];
     for (sha, len, want) in cases {
         let stub = stub(V, body.clone(), sha, len);

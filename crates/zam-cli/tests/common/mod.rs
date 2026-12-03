@@ -345,6 +345,28 @@ pub fn server_defaults() -> zam_server::config::ServerConfig {
     c
 }
 
+/// Предел загрузки `zam update` в этой сборке, байт — зеркало `zam-cli` `cmd::update::DOWNLOAD_MAX`
+/// (бинарный крейт тестам не виден): 64 МиБ в выпуске, 256 МиБ с `debug_assertions` (решение
+/// контроллера, ревью T6 M8.9; тесты и `zam` собираются одним профилем). Расхождение с настоящим
+/// ловит `tests/update.rs` `update_keeps_old_on_bad_sum_or_version`: загрузка на 1 МиБ больше
+/// зеркала и причина с его размером в МиБ.
+pub const DOWNLOAD_MAX: u64 = if cfg!(debug_assertions) { 256 } else { 64 } * 1024 * 1024;
+
+/// Раздаваемый тестами `zam update` файл (`bytes` — тестовый `zam`) не больше [`DOWNLOAD_MAX`]:
+/// иначе тест упал бы на пределе загрузки, а не на проверяемом — ясным сообщением сразу.
+pub fn assert_downloadable(bytes: &[u8]) {
+    let n = bytes.len() as u64;
+    assert!(
+        n <= DOWNLOAD_MAX,
+        "тестовый zam — {n} байт ({} МиБ), больше предела загрузки zam update {} МиБ этой сборки \
+         (DOWNLOAD_MAX, crates/zam-cli/src/cmd/update/mod.rs, и зеркало в tests/common): zam \
+         update откажет «файл zam на сервере больше …» — поднять предел отладочной сборки или \
+         уменьшить бинарник",
+        n >> 20,
+        DOWNLOAD_MAX >> 20
+    );
+}
+
 /// Бинарник `zam-server` из каталога сборки — рабочий процесс разбора документов (M5). Нет его —
 /// `None` с `SKIP <test>` в stderr; в CI и с `ZAM_REQUIRE_ML` пропуск недопустим (как
 /// `common::ml::have` у `zam-server`).

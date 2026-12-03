@@ -9,11 +9,15 @@
 //!   3. автообновление не выключено ([`auto_enabled`]: `ZAM_AUTO_UPDATE` = `0 | false | no |
 //!      off` или `[update] auto = false` в `~/.zeroaimemory/config.toml` — любой из двух);
 //!   4. не сборка разработчика ([`super::is_dev_build`]; `--force` автозапуск не передаёт);
-//!   5. замок `update.lock` свободен ([`state::lock`]: взять и сразу отпустить) — идёт обновление
-//!      другой сессии, попытка не тратится;
+//!   5. замок `update.lock` свободен ([`state::try_lock`]); занят — идёт обновление другой
+//!      сессии, молча и без траты попытки; не открывается — строка в `hooks.log`;
 //!   6. адрес сервера известен ([`Env::server_url`] — тот же поиск, что у клиента хука);
 //!   7. попытка на эту версию — не чаще раза в час ([`state::attempt_due`]: проверка и отметка
-//!      одним вызовом, непосредственно перед запуском: два старта подряд — один запуск).
+//!      одним вызовом, непосредственно перед запуском; отметку не записать — строка в
+//!      `hooks.log`).
+//!
+//!   Замок из п. 5 держится до отметки п. 7 и отпускается перед запуском (фон берёт его сам):
+//!   два старта разом — один запуск, второй видит замок занятым или отметку первого (ревью T6).
 //!
 //!   Запуск — `<current_exe> update --background --url <адрес>` отсоединённым процессом в
 //!   `env.cwd` ([`crate::cmd::hook::procs::detach`], как `zam code sync --background`): фон
@@ -108,12 +112,22 @@ fn maybe_spawn_with(
     if !auto_enabled(env, i.var) || super::is_dev_build(i.exe) {
         return false;
     }
-    // идёт обновление (другая сессия, `zam update` человека) — не запускать и не тратить попытку
-    // (замок не открылся — фон тоже не возьмёт его)
-    match state::lock(&env.home) {
-        Some(lock) => drop(lock),
-        None => return false,
-    }
+    // Замок держится от проверки до отметки попытки и отпускается перед запуском (фон берёт его
+    // сам): два старта разом не запустят два обновления — второй либо видит замок занятым, либо
+    // берёт его уже после отметки первого (ревью T6). Занят (идёт обновление другой сессии,
+    // `zam update` человека) — молча, попытка не тратится; не открылся — строка в `hooks.log`
+    // (фон его тоже не возьмёт).
+    let lock = match state::try_lock(&env.home) {
+        Ok(Some(lock)) => lock,
+        Ok(None) => return false,
+        Err(e) => {
+            env.log(&format!(
+                "{LOG}: замок {} не открыть: {e} — фоновое обновление не запущено",
+                state::lock_path(&env.home).display()
+            ));
+            return false;
+        }
+    };
     let Some(url) = env.server_url() else {
         env.log(&format!(
             "{LOG}: адрес сервера не найден — фоновое обновление не запущено"
@@ -121,9 +135,18 @@ fn maybe_spawn_with(
         return false;
     };
     let checks = i.started.elapsed();
-    if !state::attempt_due(&env.home, seen, i.now) {
-        return false;
+    match state::attempt_due(&env.home, seen, i.now) {
+        Ok(true) => {}
+        Ok(false) => return false,
+        Err(e) => {
+            env.log(&format!(
+                "{LOG}: отметку попытки не записать: {e} — фоновое обновление до {seen} не \
+                 запущено"
+            ));
+            return false;
+        }
     }
+    drop(lock);
     let marked = i.started.elapsed();
     let args = ["update", "--background", "--url", url.as_str()].map(String::from);
     if let Err(e) = spawn(i.exe, &env.cwd, &args) {
@@ -404,7 +427,7 @@ mod tests {
             &calls
         ));
         assert_eq!(calls.borrow().len(), 2);
-        let held = state::lock(&env.home).expect("замок свободен");
+        let held = state::try_lock(&env.home).unwrap().expect("замок свободен");
         assert!(!run(
             &env,
             &inputs(Some("0.0.35"), &exe, None, t + 3601),
@@ -502,6 +525,89 @@ mod tests {
         ));
     }
 
+    /// Гонка стартов (ревью T6): к запуску отметка попытки уже записана, а замок отпущен (фон
+    /// возьмёт его сам); 16 стартов разом на одну версию — ровно один запуск: остальные видят
+    /// замок занятым или отметку первого.
+    #[test]
+    fn auto_update_marks_under_lock_one_of_concurrent() {
+        let (env, exe) = setup(&tmp("race"));
+        let mark = state::dir(&env.home).join("update-attempt.json");
+        let t = now();
+        let ok = maybe_spawn_with(&env, &inputs(Some("0.0.34"), &exe, None, t), |_, _, _| {
+            let m = std::fs::read_to_string(&mark).expect("отметка до запуска");
+            assert!(m.contains("0.0.34"), "{m}");
+            assert!(
+                state::try_lock(&env.home).unwrap().is_some(),
+                "замок отпущен до запуска"
+            );
+            Ok(())
+        });
+        assert!(ok);
+
+        let spawned = std::sync::Mutex::new(0usize);
+        let n = 16;
+        let gate = std::sync::Barrier::new(n);
+        std::thread::scope(|s| {
+            for _ in 0..n {
+                s.spawn(|| {
+                    gate.wait();
+                    let i = inputs(Some("0.0.35"), &exe, None, t);
+                    maybe_spawn_with(&env, &i, |_, _, _| {
+                        *spawned.lock().unwrap() += 1;
+                        Ok(())
+                    })
+                });
+            }
+        });
+        assert_eq!(*spawned.lock().unwrap(), 1, "{}", log(&env));
+        let log = log(&env);
+        assert_eq!(
+            log.matches("фоновое обновление до 0.0.35 запущено за ")
+                .count(),
+            1,
+            "{log}"
+        );
+        assert!(!log.contains("не запущено"), "{log}");
+    }
+
+    /// Сбои замка и отметки попытки — строкой в `hooks.log` (ревью T6), без запуска: на месте
+    /// `update.lock` или `update-attempt.json` — каталог.
+    #[test]
+    fn auto_update_lock_and_mark_errors_logged() {
+        let calls = Calls::default();
+        let (env, exe) = setup(&tmp("lock-err"));
+        std::fs::create_dir_all(state::lock_path(&env.home)).unwrap();
+        assert!(!run(
+            &env,
+            &inputs(Some("0.0.34"), &exe, None, now()),
+            &calls
+        ));
+        let l = log(&env);
+        assert!(
+            l.contains("обновление zam: замок ")
+                && l.contains("не открыть: ")
+                && l.contains("фоновое обновление не запущено"),
+            "{l}"
+        );
+
+        let (env, exe) = setup(&tmp("mark-err"));
+        std::fs::create_dir_all(state::dir(&env.home).join("update-attempt.json")).unwrap();
+        assert!(!run(
+            &env,
+            &inputs(Some("0.0.34"), &exe, None, now()),
+            &calls
+        ));
+        let l = log(&env);
+        assert!(
+            l.contains("обновление zam: отметку попытки не записать: ")
+                && l.contains("фоновое обновление до 0.0.34 не запущено"),
+            "{l}"
+        );
+        assert!(calls.borrow().is_empty());
+        // замок после сбоя отметки отпущен
+        assert!(state::try_lock(&env.home).unwrap().is_some());
+    }
+
     /// Сбой запускателя — строка в `hooks.log`, `false`.
     #[test]
     fn auto_update_spawn_error_logged() {
@@ -572,7 +678,7 @@ mod tests {
         assert!(!mark_reported(&home, &shown).unwrap());
         assert_eq!(state::read(&home).unwrap(), newer);
         // идёт обновление (замок занят) — не отмечать: его итог заменит запись
-        let held = state::lock(&home).unwrap();
+        let held = state::try_lock(&home).unwrap().unwrap();
         assert!(!mark_reported(&home, &newer).unwrap());
         drop(held);
         assert!(mark_reported(&home, &newer).unwrap());

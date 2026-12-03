@@ -12,10 +12,11 @@
 //!    сервера не понижается. `--check` на этом заканчивается: есть новая — «доступна Y: zam
 //!    update», код 0.
 //! 3. Сборка разработчика ([`is_dev_build`]) — отказ, код 1; `--force` — обновить всё равно.
-//! 4. Замок `~/.zeroaimemory/update.lock` ([`state::lock`]); занят — «обновление уже идёт», код
+//! 4. Замок `~/.zeroaimemory/update.lock` ([`state::try_lock`]); занят — «обновление уже идёт», код
 //!    0.
 //! 5. `GET /downloads/zam/<платформа>` → `<каталог exe>/zam.new[.exe]` ([`replace::new_path`]) не
-//!    больше 64 МиБ — и по `Content-Length`, и по прочитанному; сверка SHA-256 с `X-Zam-Sha256`
+//!    больше [`DOWNLOAD_MAX`] (64 МиБ; в отладочной сборке — 256 МиБ) — и по `Content-Length`, и
+//!    по прочитанному; сверка SHA-256 с `X-Zam-Sha256`
 //!    (нет заголовка — отказ); проба `zam.new --version` (срок 10 с, без тестовой подмены версии
 //!    вызывающего — `TEST_VERSION_ENV` снимается): версия новее своей.
 //! 6. Замена ([`replace::install_new`]: Linux — `rename` поверх, Windows — работающий exe в
@@ -53,8 +54,12 @@ use super::{NO_URL, emit, emit_json, home_dir, zam_env};
 use crate::client::{self, CliError, EXIT_UNREACHABLE, Timeouts};
 use crate::locate::{self, Flags};
 
-/// Предел размера загружаемого `zam`, байт (§6.2 п. 5).
-pub const DOWNLOAD_MAX: u64 = 64 * 1024 * 1024;
+/// Предел размера загружаемого `zam`, байт (§6.2 п. 5): 64 МиБ в выпуске; в сборке с
+/// `debug_assertions` — 256 МиБ (решение контроллера, ревью T6 M8.9): тесты раздают
+/// `target/debug/zam`, а отладочная сборка без оптимизаций на Linux может перерасти 64 МиБ, и
+/// тесты обновления падали бы на пределе, а не на проверяемом. Тесты держат зеркало предела
+/// (`tests/common` `DOWNLOAD_MAX`) и проверяют раздаваемый файл по нему.
+pub const DOWNLOAD_MAX: u64 = if cfg!(debug_assertions) { 256 } else { 64 } * 1024 * 1024;
 
 /// Срок пробы `zam.new --version` (§6.2 п. 5).
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
