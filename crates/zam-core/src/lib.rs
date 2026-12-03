@@ -14,6 +14,7 @@ pub mod text;
 pub mod time;
 pub mod token;
 pub mod toolpath;
+pub mod version;
 
 pub use id::{Id, ParseIdError};
 pub use link::REPORT_LINK_SCHEMES;
