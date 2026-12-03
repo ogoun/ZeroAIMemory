@@ -6,14 +6,19 @@
 //!
 //! **Доверие (§5.2, решения контроллера).** Из запроса берётся только версия (лишние поля
 //! игнорируются), только новее установленной (проба `<install_dir>/zam-server --version`; иначе
-//! `failed`, ни один файл не тронут). `api_url` и ссылки архивов — `https://`, `http://` только
-//! на петле (`zam_fetch::is_loopback`). Размер — из API, SHA-256 — из `SHA256SUMS` выпуска,
-//! распакованный `stage/zam-server --version` должен назвать целевую версию. Linux (root): рабочий
-//! каталог — `<install_dir>/.update` (`0700`, службе недоступен); файлы `<data_dir>/update/`
-//! (`status.json`, `update.log`) — с владельцем каталога данных (`chown` после каждой записи),
-//! откат баз — дочерний `zam-server rollback` с его uid/gid; базы root не открывает. Windows:
-//! рабочий каталог — `<data_dir>\update`, каталоги загрузки и копии прежних файлов создаются
-//! сразу с DACL «SYSTEM, администраторы, создатель» (`vault::acl::create_private_dir`).
+//! `failed`, ни один файл не тронут). `api_url` и ссылки архивов — `https://` (`http://` на
+//! петле — только в отладочной сборке, для тестов). Размер — из API, SHA-256 — из `SHA256SUMS`
+//! выпуска, распакованный `stage/zam-server --version` должен назвать целевую версию.
+//!
+//! **Linux от root** (`super::fsowner`; ревью T4): конфигурация, каталог установки и все каталоги
+//! их путей — root без записи группе и прочим, каталог данных — не root, иначе отказ до любого
+//! действия. Рабочий каталог — `<install_dir>/.update` (`0700`, службе недоступен). Файлы
+//! `<data_dir>/update/` (`status.json`, `update.log`, `request.json`) поток трогает только с
+//! правами файловой системы владельца каталога данных (`setfsuid`/`setfsgid` на время операции;
+//! `O_NOFOLLOW` и предел чтения — в `super::job`); откат баз — дочерний `zam-server rollback` с
+//! его uid/gid; базы root не открывает. Windows: рабочий каталог — `<data_dir>\update`, каталоги
+//! загрузки и копии прежних файлов создаются сразу с DACL «SYSTEM, администраторы, создатель»
+//! (`vault::acl::create_private_dir`).
 //!
 //! **Ход и сервер.** `status.json` пишется на каждом шаге (`downloading` → `verifying` →
 //! `stopping` → `installing` → `starting` → `done`; откат `rolling_back` → `rolled_back` |
@@ -44,6 +49,7 @@ use zam_core::version::{self, PLATFORM, TEST_VERSION_ENV, Version};
 use zam_store::time::{fmt_ts, now, parse_ts};
 
 use super::control::ServiceControl;
+use super::fsowner::{self, Owner};
 use super::install::{self, RollbackManifest};
 use super::job::{self, JobState, JobStatus};
 use super::releases;
@@ -176,14 +182,16 @@ pub fn job_limit(start_timeout: Duration) -> Duration {
     }
 }
 
-/// `https://`, или `http://` на петле (`zam_fetch::is_loopback`) — адрес, которому помощник
-/// доверяет (§5.2).
+/// `https://`, или (только отладочная сборка) `http://` на петле (`zam_fetch::is_loopback`) —
+/// адрес, которому помощник доверяет (§5.2).
 pub fn trusted_url(url: &str) -> bool {
     let has = |p: &str| {
         url.get(..p.len())
             .is_some_and(|s| s.eq_ignore_ascii_case(p))
     };
-    has("https://") || (has("http://") && zam_fetch::is_loopback(url))
+    // http:// на петле — только отладочная сборка (тесты с поддельным API); выпускная — только
+    // https:// (ревью T4, Important 2)
+    has("https://") || (cfg!(debug_assertions) && has("http://") && zam_fetch::is_loopback(url))
 }
 
 /// Адрес `/health` сервера по конфигурации: `0.0.0.0`/`[::]` — петля того же семейства.
@@ -368,11 +376,16 @@ struct Env {
     data_dir: PathBuf,
     update_dir: PathBuf,
     work: PathBuf,
-    /// Linux от root: владелец каталога данных (uid, gid) — файлам `update/` и откату баз.
-    owner: Option<(u32, u32)>,
+    /// Linux от root: владелец каталога данных — с его правами файловой системы помощник трогает
+    /// `<data_dir>/update/` и метки каталога данных, от его имени — откат баз (`super::fsowner`).
+    owner: Option<Owner>,
 }
 
 impl Env {
+    /// Linux от root — сначала доверие (ревью T4, Important 2): файл конфигурации, каталог
+    /// установки и все каталоги их путей — root и закрыты на запись группе и прочим
+    /// (`fsowner::check_root_owned`); каталог данных — не root (`fsowner::data_owner`). Иначе —
+    /// отказ до любого действия (ничего не пишется).
     fn load(args: &ApplyArgs) -> Result<Env, String> {
         let config = std::path::absolute(&args.config)
             .map_err(|e| format!("путь конфигурации {}: {e}", args.config.display()))?;
@@ -385,6 +398,11 @@ impl Env {
         };
         let install_dir = std::path::absolute(&install_dir)
             .map_err(|e| format!("каталог установки {}: {e}", install_dir.display()))?;
+        #[cfg(unix)]
+        if fsowner::is_root() {
+            fsowner::check_root_owned(&config)?;
+            fsowner::check_root_owned(&install_dir)?;
+        }
         let env: Vec<(String, String)> = match &args.env {
             Some(e) => e.clone(),
             // `vars()` паникует на не-Unicode значении: такие переменные пропускаются
@@ -398,7 +416,7 @@ impl Env {
         let data_dir = crate::service::absolute_in(&install_dir, &cfg.data_dir);
         let update_dir = super::update_dir(&data_dir);
         let work = work_dir(&install_dir, &update_dir);
-        let owner = data_owner(&data_dir);
+        let owner = fsowner::data_owner(&data_dir)?;
         Ok(Env {
             cfg,
             config,
@@ -413,82 +431,49 @@ impl Env {
     fn exe(&self) -> PathBuf {
         self.install_dir.join(exe_name())
     }
-}
 
-/// Linux от root: владелец каталога данных; прочие — `None` (`chown` не нужен).
-fn data_owner(data_dir: &Path) -> Option<(u32, u32)> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        // SAFETY: geteuid без аргументов и побочных эффектов
-        if unsafe { libc::geteuid() } != 0 {
-            return None;
-        }
-        let m = std::fs::metadata(data_dir).ok()?;
-        Some((m.uid(), m.gid()))
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = data_dir;
-        None
+    /// Операция с файлами каталога данных — с правами его владельца (`fsowner::run_as`).
+    fn fs<T>(&self, f: impl FnOnce() -> std::io::Result<T>) -> std::io::Result<T> {
+        fsowner::run_as(self.owner, f)
     }
 }
 
-/// Владелец файла `path` — `owner` (Linux от root; сбой — молча: файл читается и так).
-fn give(path: &Path, owner: Option<(u32, u32)>) {
-    #[cfg(unix)]
-    if let Some((u, g)) = owner {
-        let _ = std::os::unix::fs::chown(path, Some(u), Some(g));
-    }
-    #[cfg(not(unix))]
-    let _ = (path, owner);
-}
-
-/// Журнал помощника `<data_dir>/update/update.log` (дописывается; строки и в stderr).
+/// Журнал помощника `<data_dir>/update/update.log` (дописывается с правами владельца каталога
+/// данных, ссылка на месте журнала не разыменуется; строки — и в stderr).
 #[derive(Clone)]
 struct Log {
-    path: PathBuf,
-    owner: Option<(u32, u32)>,
+    dir: PathBuf,
+    owner: Option<Owner>,
 }
 
 impl Log {
     fn new(env: &Env) -> Log {
-        let path = env.update_dir.join(job::LOG_FILE);
-        if std::fs::metadata(&path).is_ok_and(|m| m.len() > LOG_MAX) {
-            let mut old = path.as_os_str().to_owned();
-            old.push(".1");
-            let _ = std::fs::rename(&path, &old);
-        }
-        Log {
-            path,
+        let log = Log {
+            dir: env.update_dir.clone(),
             owner: env.owner,
-        }
+        };
+        let _ = fsowner::run_as(log.owner, || {
+            job::rotate_log(&log.dir, LOG_MAX);
+            Ok(())
+        });
+        log
     }
 
     fn line(&self, msg: &str) {
         let text = format!("{} {msg}\n", fmt_ts(now()));
         eprint!("{text}");
-        if let Some(d) = self.path.parent()
-            && std::fs::create_dir_all(d).is_ok()
-        {
-            give(d, self.owner);
-        }
-        let ok = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)
-            .and_then(|mut f| std::io::Write::write_all(&mut f, text.as_bytes()));
-        if ok.is_ok() {
-            give(&self.path, self.owner);
+        if let Err(e) = fsowner::run_as(self.owner, || job::append_log(&self.dir, &text)) {
+            eprintln!("журнал помощника {} не дописан: {e}", self.dir.display());
         }
     }
 }
 
-/// `status.json` своей задачи: каждая запись — после проверки, что задача ещё своя.
+/// `status.json` своей задачи: каждая запись — после проверки, что задача ещё своя; чтение и
+/// запись — с правами владельца каталога данных.
 struct JobFile {
     dir: PathBuf,
     status: JobStatus,
-    owner: Option<(u32, u32)>,
+    owner: Option<Owner>,
     log: Log,
     /// Задача перехвачена (другая задача или `failed` не помощником): почему.
     foreign: Option<String>,
@@ -505,18 +490,21 @@ impl JobFile {
         if self.fresh {
             return Ok(());
         }
-        let why = match job::read_status(&self.dir) {
-            None => Some("status.json пропал или испорчен".to_string()),
-            Some(d) if d.job != self.status.job => Some(format!(
-                "в status.json другая задача {} ({:?})",
-                d.job, d.state
+        let on_disk = fsowner::run_as(self.owner, || Ok(job::read_status(&self.dir)));
+        let why = match on_disk {
+            Err(e) => Some(format!("status.json не прочитан: {e}")),
+            Ok(None) => Some("status.json пропал или испорчен".to_string()),
+            Ok(Some(d)) if d.job != self.status.job => Some(format!(
+                "в status.json другая задача {} ({})",
+                d.job,
+                state_name(d.state)
             )),
-            Some(d) if d.state.terminal() => Some(format!(
-                "задачу завершил не помощник ({:?}): {}",
-                d.state,
+            Ok(Some(d)) if d.state.terminal() => Some(format!(
+                "задачу завершил не помощник ({}): {}",
+                state_name(d.state),
                 d.error.unwrap_or_default()
             )),
-            Some(_) => None,
+            Ok(Some(_)) => None,
         };
         if let Some(w) = why {
             self.log
@@ -553,12 +541,8 @@ impl JobFile {
     }
 
     fn save(&mut self) {
-        match job::write_status(&self.dir, &self.status) {
-            Ok(()) => {
-                self.fresh = false;
-                give(&self.dir, self.owner);
-                give(&self.dir.join(job::STATUS_FILE), self.owner);
-            }
+        match fsowner::run_as(self.owner, || job::write_status(&self.dir, &self.status)) {
+            Ok(()) => self.fresh = false,
             Err(e) => self.log.line(&format!("status.json не записан: {e}")),
         }
     }
@@ -720,29 +704,36 @@ fn prepare_work(work: &Path) -> std::io::Result<()> {
 /// с причиной **[решение исполнителя M8.9]**.
 fn not_started(env: &Env, args: &ApplyArgs, log: &Log, why: String) -> Outcome {
     log.line(&why);
-    let req = if args.source == Source::Request {
-        job::take_request(&env.update_dir).unwrap_or_else(|_| {
-            // неразборный запрос — тоже удалить
+    if args.source != Source::Request {
+        return Outcome::Refused(why);
+    }
+    let failed = env.fs(|| {
+        let req = job::take_request(&env.update_dir).unwrap_or_else(|_| {
+            // неразборный или не прочитанный запрос — тоже удалить (ссылка удаляется сама)
             let _ = std::fs::remove_file(env.update_dir.join(job::REQUEST_FILE));
             None
-        })
-    } else {
-        None
-    };
-    if let Some(req) = req
-        && let Some(mut s) = job::read_status(&env.update_dir)
-        && s.state == JobState::Requested
-        && s.to == req.version
-    {
-        s.state = JobState::Failed;
-        s.updated_at = fmt_ts(now());
-        s.error = Some(format!("обновление не начато: {why}"));
-        if job::write_status(&env.update_dir, &s).is_ok() {
-            give(&env.update_dir.join(job::STATUS_FILE), env.owner);
+        });
+        if let Some(req) = req
+            && let Some(mut s) = job::read_status(&env.update_dir)
+            && s.state == JobState::Requested
+            && s.to == req.version
+        {
+            s.state = JobState::Failed;
+            s.updated_at = fmt_ts(now());
+            s.error = Some(format!("обновление не начато: {why}"));
+            job::write_status(&env.update_dir, &s)?;
+            return Ok(Some(s));
         }
-        return Outcome::Job(s);
+        Ok(None)
+    });
+    match failed {
+        Ok(Some(s)) => Outcome::Job(s),
+        Ok(None) => Outcome::Refused(why),
+        Err(e) => {
+            log.line(&format!("status.json не записан: {e}"));
+            Outcome::Refused(why)
+        }
     }
-    Outcome::Refused(why)
 }
 
 /// Начатая задача.
@@ -762,15 +753,15 @@ fn begin(env: &Env, args: &ApplyArgs, log: &Log) -> Result<Begun, Box<Outcome>> 
     let idle = |why: String| Err(Box::new(Outcome::Idle(why)));
     let (mut file, target_str, probed) = match &args.source {
         Source::Request => {
-            let req = match job::take_request(dir) {
+            let req = match env.fs(|| job::take_request(dir)) {
                 Ok(Some(r)) => r,
                 Ok(None) => return idle("запроса обновления нет".into()),
                 Err(e) => {
                     // неразборный запрос удаляется: путь-юнит не запускал бы помощника снова
-                    let _ = std::fs::remove_file(dir.join(job::REQUEST_FILE));
+                    let _ = env.fs(|| std::fs::remove_file(dir.join(job::REQUEST_FILE)));
                     let why = format!("запрос обновления не прочитан: {e}");
                     log.line(&why);
-                    return match job::read_status(dir) {
+                    return match env.fs(|| Ok(job::read_status(dir))).ok().flatten() {
                         Some(s) if s.state == JobState::Requested => {
                             let mut f = job_file(env, s, log, false);
                             let _ = f.write(JobState::Failed, None, Some(why));
@@ -780,7 +771,7 @@ fn begin(env: &Env, args: &ApplyArgs, log: &Log) -> Result<Begun, Box<Outcome>> 
                     };
                 }
             };
-            match job::read_status(dir) {
+            match env.fs(|| Ok(job::read_status(dir))).ok().flatten() {
                 Some(s) if s.state == JobState::Requested && s.to == req.version => {
                     log.line(&format!(
                         "задача {}: запрос обновления до {} взят",
@@ -808,11 +799,14 @@ fn begin(env: &Env, args: &ApplyArgs, log: &Log) -> Result<Begun, Box<Outcome>> 
             }
         }
         Source::To(v) => {
-            if let Some(s) = job::read_status(dir)
+            let current = env
+                .fs(|| Ok(job::read_status(dir)))
+                .map_err(|e| Box::new(Outcome::Refused(format!("status.json: {e}"))))?;
+            if let Some(s) = current
                 && !s.state.terminal()
             {
                 return Err(Box::new(Outcome::Refused(format!(
-                    "обновление уже идёт (задача {}, шаг {} с {}): дождитесь его конца —                      zam-server update status",
+                    "обновление уже идёт (задача {}, шаг {} с {}): дождитесь его конца — \n                     zam-server update status",
                     s.job,
                     state_name(s.state),
                     s.updated_at
@@ -1052,7 +1046,7 @@ impl Helper<'_> {
         let cfg = &self.env.cfg.update;
         if !trusted_url(&cfg.api_url) {
             return Err(Stop::Fail(format!(
-                "[update] api_url {} — не https:// (http:// — только адрес петли): помощник \
+                "[update] api_url {} — не https://: помощник \
                  обновления ему не доверяет",
                 cfg.api_url
             )));
@@ -1397,10 +1391,17 @@ impl Helper<'_> {
     /// файлов), рабочий каталог — каталог установки; Linux от root — с uid/gid владельца каталога
     /// данных. Копий нет — `None`. Копии баз пользователей разных схем — ошибка (откат вручную).
     fn rollback_dbs(&self) -> Result<Option<String>, String> {
-        let users = fresh_baks(&self.env.data_dir.join("users"), ".db.bak-v", self.since);
-        let system = fresh_baks(&self.env.data_dir, "system.db.bak-v", self.since)
-            .into_iter()
-            .max();
+        let data = &self.env.data_dir;
+        let (users, system) = self
+            .env
+            .fs(|| {
+                let users = fresh_baks(&data.join("users"), ".db.bak-v", self.since);
+                let system = fresh_baks(data, "system.db.bak-v", self.since)
+                    .into_iter()
+                    .max();
+                Ok((users, system))
+            })
+            .map_err(|e| format!("копии миграции не просмотрены: {e}"))?;
         if users.is_empty() && system.is_none() {
             return Ok(None);
         }
@@ -1428,10 +1429,20 @@ impl Helper<'_> {
             .current_dir(&self.env.install_dir)
             .env_remove(TEST_VERSION_ENV)
             .stdin(Stdio::null());
+        // от root базы открывает только владелец каталога данных (не root — `Env::load`); без
+        // него от root — отказ
         #[cfg(unix)]
-        if let Some((u, g)) = self.env.owner {
-            use std::os::unix::process::CommandExt;
-            cmd.uid(u).gid(g);
+        match self.env.owner {
+            Some(o) if o.uid != 0 && o.gid != 0 => {
+                use std::os::unix::process::CommandExt;
+                cmd.uid(o.uid).gid(o.gid);
+            }
+            _ if fsowner::is_root() => {
+                return Err(
+                    "откат баз от root без владельца каталога данных не выполняется".into(),
+                );
+            }
+            _ => {}
         }
         let what = format!(
             "откат баз: zam-server rollback --to v{n}{}",
@@ -1582,17 +1593,19 @@ fn fresh_dir(dir: &Path) -> std::io::Result<()> {
 mod tests {
     use super::*;
 
-    /// §5.2: доверенные адреса — https:// и http:// только на петле.
+    /// §5.2: доверенные адреса — https://; http:// на петле — только в отладочной сборке
+    /// (выпускная его не принимает, ревью T4 Important 2).
     #[test]
     fn trusted_url_https_or_loopback() {
-        for ok in [
-            "https://api.github.com",
-            "HTTPS://example.com/x",
+        for ok in ["https://api.github.com", "HTTPS://example.com/x"] {
+            assert!(trusted_url(ok), "{ok}");
+        }
+        for lo in [
             "http://127.0.0.1:9000/api",
             "http://localhost/x",
             "http://[::1]:80/",
         ] {
-            assert!(trusted_url(ok), "{ok}");
+            assert_eq!(trusted_url(lo), cfg!(debug_assertions), "{lo}");
         }
         for bad in [
             "http://api.github.com",

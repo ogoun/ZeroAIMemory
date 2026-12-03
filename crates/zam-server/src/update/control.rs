@@ -191,7 +191,11 @@ pub struct NoService {
 
 impl ServiceControl for NoService {
     fn stop(&self) -> Result<(), String> {
-        match zam_store::lock_mark(&self.data_dir) {
+        // от root замок и метки каталога данных читаются правами его владельца (`fsowner`)
+        let owner = super::fsowner::data_owner(&self.data_dir)?;
+        let mark = super::fsowner::run_as(owner, || Ok(zam_store::lock_mark(&self.data_dir)))
+            .map_err(|e| format!("замок каталога данных не проверен: {e}"))?;
+        match mark {
             None => Ok(()),
             Some(m) => Err(format!(
                 "каталог данных {} занят ({}): остановите zam-server и повторите команду",

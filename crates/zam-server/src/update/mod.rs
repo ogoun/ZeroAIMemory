@@ -14,7 +14,8 @@
 //! - [`apply`] — помощник `zam-server update apply` (§5.2–§5.3): выпуск, загрузка и проверка,
 //!   остановка службы, замена файлов, запуск и `/health`, откат; [`install`] — распаковка,
 //!   замена файлов с описью отката и возврат по ней; [`control`] — служба (systemd, SCM, без
-//!   службы).
+//!   службы); [`fsowner`] — помощник от root и файлы пользователя службы (права владельца
+//!   каталога данных, доверие к конфигурации и каталогу установки).
 //!
 //! Платформа — [`zam_core::version::PLATFORM`]; сборка комплекта — [`flavor`] каталога установки.
 //! Рабочий каталог обновления — [`update_dir`].
@@ -23,6 +24,7 @@ pub mod apply;
 pub mod checker;
 pub mod clients;
 pub mod control;
+pub mod fsowner;
 pub mod install;
 pub mod job;
 pub mod releases;

@@ -12,6 +12,12 @@
 //!   Испорченный файл читается как «задачи нет».
 //! - Запись файлов — атомарно: временный файл в том же каталоге, `sync_all`, `rename` поверх
 //!   (читатель — опрос WebUI раз в 3 с, помощник — видит файл целиком или прежний).
+//! - **Ссылки и размер** (ревью T4, Critical 1): каталог принадлежит пользователю службы, а
+//!   читает и пишет его и помощник от root (с правами владельца — `super::fsowner`). Вторая
+//!   линия здесь: файлы задачи и журнал [`LOG_FILE`] открываются с `O_NOFOLLOW` (подложенная
+//!   ссылка на месте файла — ошибка, цель ссылки не трогается), временный файл — только новый
+//!   (`create_new`), `request.json` и `status.json` читаются не больше [`FILE_MAX`] байт
+//!   (ссылка на `/dev/zero` или огромный файл не съедает память).
 //! - **Режим запуска** ([`detect_mode`], §5.1): служба Windows (SCM) — кнопка есть; служба
 //!   systemd (`INVOCATION_ID` и юнит из `/proc/self/cgroup`, как проверка таймаута остановки) —
 //!   кнопка есть, если установлен помощник (`/etc/systemd/system/<имя>-update.path`), иначе
@@ -53,6 +59,8 @@ pub const REQUEST_FILE: &str = "request.json";
 pub const STATUS_FILE: &str = "status.json";
 /// Журнал помощника в рабочем каталоге (§5.3).
 pub const LOG_FILE: &str = "update.log";
+/// Предел `request.json` и `status.json`, байт: больше — файл не читается.
+pub const FILE_MAX: u64 = 64 << 10;
 /// Префикс метки «итог задачи записан в аудит».
 const AUDITED_PREFIX: &str = "audited-";
 /// Срок, за который помощник берёт запрос (`requested`, файл запроса на месте), мин.
@@ -118,7 +126,7 @@ pub struct Request {
 /// `status.json` каталога `dir`; нет файла или он испорчен — `None` (испорченный — WARN).
 pub fn read_status(dir: &Path) -> Option<JobStatus> {
     let path = dir.join(STATUS_FILE);
-    let bytes = match std::fs::read(&path) {
+    let bytes = match read_small(&path) {
         Ok(b) => b,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
         Err(e) => {
@@ -147,9 +155,10 @@ pub fn write_request(dir: &Path, req: &Request) -> io::Result<()> {
 
 /// Берёт запрос каталога `dir`: читает и удаляет файл. Нет файла — `None`; файл не разобран —
 /// ошибка `InvalidData`, файл всё равно удалён (иначе путь-юнит запускал бы помощника снова).
+/// Не прочитан (ссылка, больше [`FILE_MAX`]) — ошибка, файл на месте (его удаляет вызывающий).
 pub fn take_request(dir: &Path) -> io::Result<Option<Request>> {
     let path = dir.join(REQUEST_FILE);
-    let bytes = match std::fs::read(&path) {
+    let bytes = match read_small(&path) {
         Ok(b) => b,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
@@ -160,13 +169,67 @@ pub fn take_request(dir: &Path) -> io::Result<Option<Request>> {
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{REQUEST_FILE}: {e}")))
 }
 
-/// JSON через временный файл в том же каталоге, `sync_all` и `rename` поверх прежнего.
+/// Открытие без перехода по ссылке в последнем компоненте пути (Unix: `O_NOFOLLOW`; ссылка —
+/// ошибка `ELOOP`). Windows: ссылки создаёт только администратор — как есть.
+fn no_follow(o: &mut std::fs::OpenOptions) -> &mut std::fs::OpenOptions {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.custom_flags(libc::O_NOFOLLOW)
+    }
+    #[cfg(not(unix))]
+    {
+        o
+    }
+}
+
+/// Файл задачи целиком, не больше [`FILE_MAX`] байт, без перехода по ссылке; больше —
+/// `InvalidData`.
+pub fn read_small(path: &Path) -> io::Result<Vec<u8>> {
+    use std::io::Read;
+    let f = no_follow(std::fs::OpenOptions::new().read(true)).open(path)?;
+    let mut bytes = Vec::new();
+    f.take(FILE_MAX + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > FILE_MAX {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "{} больше {} КиБ — не файл задачи",
+                path.display(),
+                FILE_MAX >> 10
+            ),
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Дописывает `text` в журнал помощника `<dir>/update.log` (каталог создаётся; ссылка на месте
+/// журнала — ошибка, её цель не трогается).
+pub fn append_log(dir: &Path, text: &str) -> io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let mut f = no_follow(std::fs::OpenOptions::new().create(true).append(true))
+        .open(dir.join(LOG_FILE))?;
+    f.write_all(text.as_bytes())
+}
+
+/// Журнал помощника больше `max` байт — уходит в `update.log.1` (`rename` ссылку не разыменует).
+pub fn rotate_log(dir: &Path, max: u64) {
+    let path = dir.join(LOG_FILE);
+    if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len() > max) {
+        let _ = std::fs::rename(&path, dir.join(format!("{LOG_FILE}.1")));
+    }
+}
+
+/// JSON через временный файл в том же каталоге, `sync_all` и `rename` поверх прежнего (ссылка на
+/// месте файла заменяется, её цель не трогается).
 fn write_json(dir: &Path, name: &str, value: &impl Serialize) -> io::Result<()> {
     std::fs::create_dir_all(dir)?;
     let body = serde_json::to_vec_pretty(value).map_err(io::Error::other)?;
     let tmp = dir.join(format!(".{name}.{:016x}.tmp", rand::random::<u64>()));
     let res = (|| {
-        let mut f = std::fs::File::create(&tmp)?;
+        // только новый файл: подложенный заранее (и ссылка) — ошибка
+        let mut f =
+            no_follow(std::fs::OpenOptions::new().write(true).create_new(true)).open(&tmp)?;
         f.write_all(&body)?;
         f.sync_all()?;
         drop(f);
@@ -875,5 +938,87 @@ mod tests {
             std::fs::metadata(&copy).unwrap().len(),
             std::fs::metadata(&src).unwrap().len()
         );
+    }
+
+    fn sample_status() -> JobStatus {
+        JobStatus {
+            job: "j".into(),
+            from: "0.0.33".into(),
+            to: "0.0.34".into(),
+            state: Requested,
+            started_at: "2026-12-03T10:00:00.000000Z".into(),
+            updated_at: "2026-12-03T10:00:00.000000Z".into(),
+            message: None,
+            error: None,
+        }
+    }
+
+    /// Ревью T4, Critical 1: `request.json` больше [`FILE_MAX`] не читается целиком — ошибка, а не
+    /// память; `status.json` такого размера — «задачи нет».
+    #[test]
+    fn task_files_read_bounded() {
+        let d = crate::test_util::dir_in_target("update-job-bounded");
+        let big = vec![b' '; (FILE_MAX + 1) as usize];
+        std::fs::write(d.join(REQUEST_FILE), &big).unwrap();
+        let e = take_request(&d).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{e}");
+        assert!(d.join(REQUEST_FILE).exists(), "удаляет вызывающий");
+        std::fs::write(d.join(STATUS_FILE), &big).unwrap();
+        assert_eq!(read_status(&d), None);
+        // в пределе — читается
+        write_status(&d, &sample_status()).unwrap();
+        assert_eq!(read_status(&d), Some(sample_status()));
+    }
+
+    /// Ревью T4, Critical 1: ссылка, подложенная пользователем службы на месте `update.log`,
+    /// `status.json` или `request.json`, не разыменуется — цель (здесь — «чужой» файл) не
+    /// меняется ни дописыванием журнала, ни записью хода, ни чтением задачи. Без root: проверяется
+    /// слой `O_NOFOLLOW` и записи через `rename` (переключение прав — `fsowner`).
+    #[cfg(unix)]
+    #[test]
+    fn task_files_do_not_follow_symlinks() {
+        use std::os::unix::fs::symlink;
+        let d = crate::test_util::dir_in_target("update-job-nofollow");
+        let victim = d.join("victim");
+        let body = serde_json::to_vec_pretty(&sample_status()).unwrap();
+        std::fs::write(&victim, &body).unwrap();
+        let upd = d.join("update");
+        std::fs::create_dir_all(&upd).unwrap();
+
+        // журнал: ссылка — ошибка, цель без изменений
+        symlink(&victim, upd.join(LOG_FILE)).unwrap();
+        assert!(
+            append_log(
+                &upd,
+                "строка
+"
+            )
+            .is_err()
+        );
+        assert_eq!(std::fs::read(&victim).unwrap(), body);
+        // ротация ссылку не трогает (она не файл журнала)
+        rotate_log(&upd, 0);
+        assert_eq!(std::fs::read(&victim).unwrap(), body);
+
+        // status.json: чтение по ссылке — «задачи нет»; запись заменяет ссылку, не цель
+        symlink(&victim, upd.join(STATUS_FILE)).unwrap();
+        assert_eq!(read_status(&upd), None);
+        let mut s = sample_status();
+        s.state = Failed;
+        write_status(&upd, &s).unwrap();
+        assert_eq!(std::fs::read(&victim).unwrap(), body);
+        let m = std::fs::symlink_metadata(upd.join(STATUS_FILE)).unwrap();
+        assert!(m.file_type().is_file(), "ссылка заменена файлом");
+        assert_eq!(read_status(&upd), Some(s));
+
+        // request.json: ссылка — ошибка чтения, цель на месте; удаление снимает только ссылку
+        symlink(&victim, upd.join(REQUEST_FILE)).unwrap();
+        assert!(take_request(&upd).is_err());
+        std::fs::remove_file(upd.join(REQUEST_FILE)).unwrap();
+        assert_eq!(std::fs::read(&victim).unwrap(), body);
+
+        // /dev/zero по ссылке не читается вовсе
+        symlink("/dev/zero", upd.join(REQUEST_FILE)).unwrap();
+        assert!(take_request(&upd).is_err());
     }
 }
