@@ -502,10 +502,7 @@ async fn revoke_takes_effect_on_next_request_same_token() {
 async fn mode_changes_only_approved_member() {
     let w = world("mode").await;
     assert_eq!(w.register(&w.a_tok).await.status, StatusCode::CREATED);
-    assert_eq!(
-        w.register(&w.b_tok).await.status,
-        StatusCode::ACCEPTED
-    );
+    assert_eq!(w.register(&w.b_tok).await.status, StatusCode::ACCEPTED);
     let ro = || Some(json!({ "access": "ro" }));
     let access = format!("/api/v1/solutions/{G}/access");
     let state = |j: &Value| j["members"][0]["state"].as_str().unwrap().to_string();

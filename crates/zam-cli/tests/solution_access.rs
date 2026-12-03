@@ -208,7 +208,13 @@ fn solution_access_flow() {
         b"",
     ));
     assert!(s.contains("approved") && s.contains("ro"), "{s}");
-    let o = zam(&url, &a, &r, &["solution", "access", "mode", "Борис", "admin"], b"");
+    let o = zam(
+        &url,
+        &a,
+        &r,
+        &["solution", "access", "mode", "Борис", "admin"],
+        b"",
+    );
     assert_eq!(o.status.code(), Some(6), "{}", err(&o));
     let o = zam(&url, &b, &r, &["write", "план"], "# правка\n".as_bytes());
     assert_eq!(o.status.code(), Some(3), "{}", err(&o));
@@ -229,7 +235,13 @@ fn solution_access_flow() {
     assert_eq!(o.status.code(), Some(3), "{}", err(&o));
     assert!(err(&o).contains("отозван"), "{}", err(&o));
     // смена режима отозванного — отказ сервера (409), доступ не возвращается
-    let o = zam(&url, &a, &r, &["solution", "access", "mode", "Борис", "rw"], b"");
+    let o = zam(
+        &url,
+        &a,
+        &r,
+        &["solution", "access", "mode", "Борис", "rw"],
+        b"",
+    );
     assert_eq!(o.status.code(), Some(4), "{}", err(&o));
     assert!(err(&o).contains("недопустим"), "{}", err(&o));
     let o = zam(&url, &b, &r, &["read", "план"], b"");

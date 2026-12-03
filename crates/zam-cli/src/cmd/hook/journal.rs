@@ -962,7 +962,10 @@ mod tests {
             ("env -u HOME -i PATH=/bin time git status", "git"),
             ("nice -n 5 nohup ./build.sh", "build.sh"),
             ("export A=1; source ./env.sh; make", "make"),
-            ("Set-Location H:\\x; $env:CARGO_TARGET_DIR = \"t\"; cargo build", "cargo"),
+            (
+                "Set-Location H:\\x; $env:CARGO_TARGET_DIR = \"t\"; cargo build",
+                "cargo",
+            ),
             (". scripts/dev-env.ps1; npm run e2e", "npm"),
             ("$x = 5; Get-ChildItem", "Get-ChildItem"),
             ("cat a.txt | grep x", "cat"),

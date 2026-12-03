@@ -482,7 +482,10 @@ mod tests {
             json!({"id": "s1", "agent": "claude-code", "started_at": "2026-12-01T10:00:00.000000Z",
                    "last_seen_at": last, "ended_at": ended})
         };
-        let ended = session_line_at(&s("2026-12-01T11:00:00Z", Some("2026-12-01T11:00:00Z")), now);
+        let ended = session_line_at(
+            &s("2026-12-01T11:00:00Z", Some("2026-12-01T11:00:00Z")),
+            now,
+        );
         assert!(ended.ends_with(" · завершена\n"), "{ended}");
         let silent = session_line_at(&s("2026-12-02T11:59:59.5Z", None), now);
         assert!(

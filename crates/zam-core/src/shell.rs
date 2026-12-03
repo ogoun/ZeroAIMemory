@@ -110,7 +110,11 @@ pub const SETUP_PROGRAMS: [&str; 15] = [
 
 /// Имя программы для сравнения: без пути и `.exe`, в нижнем регистре.
 fn program_key(word: &str) -> String {
-    let base = word.rsplit(['/', '\\']).next().unwrap_or(word).to_lowercase();
+    let base = word
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(word)
+        .to_lowercase();
     match base.strip_suffix(".exe") {
         Some(b) => b.to_string(),
         None => base,
@@ -124,7 +128,9 @@ fn ps_assignment(words: &[String]) -> bool {
     };
     let name = w.split(['=', '+', '-']).next().unwrap_or("");
     !name.is_empty()
-        && name.chars().all(|c| c.is_alphanumeric() || c == '_' || c == ':')
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '_' || c == ':')
         && (w.contains('=') || words.get(1).is_some_and(|n| n.ends_with('=')))
 }
 
@@ -341,11 +347,17 @@ mod tests {
     #[test]
     fn program_skips_setup_assignments_and_wrappers() {
         for (cmd, want) in [
-            ("cd x && R=$(pwd) && env A=1 /usr/bin/python3 run.py", "/usr/bin/python3"),
+            (
+                "cd x && R=$(pwd) && env A=1 /usr/bin/python3 run.py",
+                "/usr/bin/python3",
+            ),
             ("timeout --signal=KILL -k 5 30s cargo test", "cargo"),
             ("env -C sub -- make all", "make"),
             ("command -v zam && zam guide", "zam"),
-            (r"pushd C:\x & C:\Tools\zam.exe log & popd", r"C:\Tools\zam.exe"),
+            (
+                r"pushd C:\x & C:\Tools\zam.exe log & popd",
+                r"C:\Tools\zam.exe",
+            ),
             ("$env:A = 1\nCD x\nzam sync", "zam"),
             ("SL x; Get-Content a.txt", "Get-Content"),
             ("$PSVersionTable", "$PSVersionTable"),

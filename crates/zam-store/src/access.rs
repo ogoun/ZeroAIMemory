@@ -99,7 +99,9 @@ pub enum SolutionRole {
 pub enum AccessDecision {
     /// Одобрение с режимом: из `pending`, `rejected`, `revoked`; у `approved` — смена режима.
     Approve(Access),
-    Reject { reason: Option<String> },
+    Reject {
+        reason: Option<String>,
+    },
     /// Только смена режима: из `approved`, иначе `Conflict` — отозванного или отклонённого
     /// снова не одобряет (k:01M8K8HNGZE11SA8Q923C0K01E: устаревшая страница WebUI меняла
     /// режим одобрением и возвращала доступ отозванному в другой вкладке).
