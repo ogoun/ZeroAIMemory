@@ -80,28 +80,31 @@ pub fn cores_of(rows: impl IntoIterator<Item = LeafRow>) -> HashMap<String, Leaf
     out
 }
 
-/// Листы текущих ревизий заметок из SQLite прогона: id чанка → путь, текст, свой текст.
+/// Листы текущих ревизий заметок из SQLite прогона (все базы пользователей — у `--split-db`
+/// заметки в двух): id чанка → путь, текст, свой текст.
 pub fn leaf_cores(data: &Path) -> Result<HashMap<String, LeafText>> {
-    let c = rusqlite::Connection::open_with_flags(
-        super::gate::user_db(data)?,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )?;
-    let mut st = c.prepare(
-        "SELECT c.id, c.node_id, n.path, c.text FROM chunks c
-         JOIN nodes n ON n.id = c.node_id
-         WHERE c.level = 'chunk' AND n.deleted_at IS NULL AND c.rev = n.current_rev
-         ORDER BY c.node_id, c.ordinal",
-    )?;
-    let rows = st
-        .query_map([], |r| {
-            Ok(LeafRow {
-                id: r.get(0)?,
-                node: r.get(1)?,
-                path: r.get(2)?,
-                text: r.get(3)?,
-            })
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut rows = Vec::new();
+    for db in super::gate::user_dbs(data)? {
+        let c =
+            rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let mut st = c.prepare(
+            "SELECT c.id, c.node_id, n.path, c.text FROM chunks c
+             JOIN nodes n ON n.id = c.node_id
+             WHERE c.level = 'chunk' AND n.deleted_at IS NULL AND c.rev = n.current_rev
+             ORDER BY c.node_id, c.ordinal",
+        )?;
+        rows.extend(
+            st.query_map([], |r| {
+                Ok(LeafRow {
+                    id: r.get(0)?,
+                    node: r.get(1)?,
+                    path: r.get(2)?,
+                    text: r.get(3)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?,
+        );
+    }
     Ok(cores_of(rows))
 }
 
@@ -164,12 +167,20 @@ impl IndexVolume {
     }
 }
 
-/// [`IndexVolume`] базы прогона.
+/// [`IndexVolume`] баз прогона (сумма по всем базам пользователей).
 pub fn index_volume(data: &Path) -> Result<IndexVolume> {
-    let c = rusqlite::Connection::open_with_flags(
-        super::gate::user_db(data)?,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )?;
+    let mut sum = IndexVolume::default();
+    for db in super::gate::user_dbs(data)? {
+        let v = index_volume_of(&db)?;
+        sum.chunks += v.chunks;
+        sum.text_tokens += v.text_tokens;
+        sum.prefix_tokens += v.prefix_tokens;
+    }
+    Ok(sum)
+}
+
+fn index_volume_of(db: &Path) -> Result<IndexVolume> {
+    let c = rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let (chunks, text, prefix_chars): (i64, i64, i64) = c.query_row(
         "SELECT count(*), coalesce(sum(c.token_count), 0),
                 coalesce(sum(length(c.context_prefix)), 0)

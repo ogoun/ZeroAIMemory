@@ -89,14 +89,23 @@ fn decode(dense: &[u8], sparse: &[u8]) -> Result<(Vec<f32>, Sparse)> {
     Ok((d, s))
 }
 
-/// База пользователя прогона (единственный пользователь — администратор).
-pub(crate) fn user_db(data: &Path) -> Result<PathBuf> {
+/// Базы пользователей прогона (`users/*.db`, по имени): одна — администратор; у `--split-db`
+/// — ещё база участника.
+pub(crate) fn user_dbs(data: &Path) -> Result<Vec<PathBuf>> {
     let dir = data.join("users");
-    let dbs: Vec<PathBuf> = fs::read_dir(&dir)
+    let mut dbs: Vec<PathBuf> = fs::read_dir(&dir)
         .with_context(|| format!("чтение {}", dir.display()))?
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| p.extension().and_then(|x| x.to_str()) == Some("db"))
         .collect();
+    dbs.sort();
+    Ok(dbs)
+}
+
+/// База пользователя прогона (единственный пользователь — администратор).
+pub(crate) fn user_db(data: &Path) -> Result<PathBuf> {
+    let dbs = user_dbs(data)?;
+    let dir = data.join("users");
     match dbs.as_slice() {
         [one] => Ok(one.clone()),
         _ => bail!(

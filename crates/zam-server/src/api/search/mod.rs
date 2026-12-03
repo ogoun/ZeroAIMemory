@@ -92,10 +92,13 @@
 //! подсказок-идей терминов не поднимает.
 //!
 //! **Алгоритм** (§9.2):
-//! 1. Параллельно: каналы FTS по каждой цели в пределах её пространств (базы — параллельно,
-//!    затем [`merge::merge_channels`] по сырому баллу FTS5) и — если векторный канал доступен
-//!    ([`IndexRuntime::vector_available`]) — эмбеддинг запроса (`spawn_blocking`, сессия
-//!    запросов) и **один** `VectorIndex::search` с областями всех целей без Human.
+//! 1. Параллельно: каналы FTS — запрос на базу в пределах пространств её целей (общие решения
+//!    одного владельца — одним запросом, [`owner_groups`], аудит A20; хиты делятся по целям,
+//!    базы — параллельно, затем [`merge::merge_channels`] по сырому баллу FTS5) и — если
+//!    векторный канал доступен ([`IndexRuntime::vector_available`]) — эмбеддинг запроса
+//!    (`spawn_blocking`, сессия запросов) и **один** `VectorIndex::search` с областями всех
+//!    целей без Human, не дольше `search.vector_timeout_ms` (аудит A21; не уложился — только
+//!    FTS, `degraded_reason: vector_timeout`).
 //! 2. Векторные хиты направляются в базу владельца (`VectorHit::user_id`) и проверяются по
 //!    SQLite ([`live_chunks`]) в пространствах своей цели: чанк текущей ревизии, узел
 //!    жив, не в корзине, не исключён (`index: false`), в области. Точка, оставшаяся
@@ -233,7 +236,7 @@ pub mod targets;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use axum::Extension;
 use axum::Json;
@@ -257,9 +260,9 @@ use zam_search::{
 };
 use zam_store::time::fmt_ts;
 use zam_store::{
-    AttachmentHit, ChunkScope, Db, EntryKind, FtsHit, FtsQuery, LeafHit, MARK_END, MARK_START,
-    SeenItem, SeenKey, SeenTarget, Space, SpaceKind, StoreError, TargetFilter, TokenCount,
-    WHOLE_TARGET, chunk_ref, count_tokens, get_embeddings, get_node, leaf_term_hits,
+    AttachmentHit, ChunkScope, Db, EntryKind, FtsChannels, FtsHit, FtsQuery, LeafHit, MARK_END,
+    MARK_START, SeenItem, SeenKey, SeenTarget, Space, SpaceKind, StoreError, TargetFilter,
+    TokenCount, WHOLE_TARGET, chunk_ref, count_tokens, get_embeddings, get_node, leaf_term_hits,
     leaves_of_targets, live_chunks, live_folders, mark_seen_with_tokens, neighbor_leaves,
     node_content, pending_count, query_needles, search_fts_channels, search_fts_channels_light,
     seen_revs, text_snippet, touch_session,
@@ -793,6 +796,28 @@ struct VectorRun {
 
 fn ms(t: Instant) -> f64 {
     (t.elapsed().as_secs_f64() * 100_000.0).round() / 100.0
+}
+
+/// Векторный канал `run` не дольше `limit_ms` (`search.vector_timeout_ms`, аудит A21; 0 — без
+/// срока): не уложился — канал брошен (запрос к Qdrant отменён, эмбеддинг в `spawn_blocking`
+/// доработает впустую), ответ только из FTS с причиной `vector_timeout`.
+async fn within(limit_ms: u64, run: impl std::future::Future<Output = VectorRun>) -> VectorRun {
+    if limit_ms == 0 {
+        return run.await;
+    }
+    match tokio::time::timeout(Duration::from_millis(limit_ms), run).await {
+        Ok(r) => r,
+        Err(_) => {
+            tracing::warn!(
+                timeout_ms = limit_ms,
+                "векторный канал не уложился в search.vector_timeout_ms: ответ только из FTS"
+            );
+            VectorRun {
+                failed: Some(DegradedReason::VectorTimeout),
+                ..VectorRun::default()
+            }
+        }
+    }
 }
 
 /// Векторный канал сервера: эмбеддер и индекс из [`IndexRuntime`].
@@ -2260,6 +2285,70 @@ impl<'a> Health<'a> {
             },
         }
     }
+
+    /// [`Health::soft`] для группы целей одной базы (один запрос FTS, аудит A20,
+    /// [`owner_groups`]): сбой исключает все цели группы; в группе с личной целью (она всегда
+    /// одна в группе) — ошибка запроса.
+    pub(crate) fn soft_all<T, E>(
+        &mut self,
+        g: &[usize],
+        r: Result<T, E>,
+    ) -> Result<Option<T>, ApiError>
+    where
+        E: std::fmt::Display + Into<ApiError>,
+    {
+        let e = match r {
+            Ok(v) => return Ok(Some(v)),
+            Err(e) => e,
+        };
+        if g.iter().any(|&i| self.targets[i].solution.is_none()) {
+            return Err(e.into());
+        }
+        for &i in g {
+            if let Some(info) = &self.targets[i].solution {
+                skip_foreign(info, &e);
+            }
+            self.alive[i] = false;
+        }
+        self.warnings.push(WARN_SOLUTION_UNAVAILABLE.into());
+        Ok(None)
+    }
+}
+
+/// Группы целей для каналов FTS (аудит A20): общие решения одного владельца — одна группа (один
+/// запрос FTS по его базе: запросов не больше, чем баз, а баллы `bm25` внутри базы сравнимы),
+/// личная цель — своя. Группы — по первой цели, цели в группе — по порядку.
+fn owner_groups(targets: &[SearchTarget]) -> Vec<Vec<usize>> {
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    for (i, t) in targets.iter().enumerate() {
+        let same = |g: &&mut Vec<usize>| {
+            let f = &targets[g[0]];
+            f.owner == t.owner && f.solution.is_some() && t.solution.is_some()
+        };
+        match groups.iter_mut().find(same) {
+            Some(g) => g.push(i),
+            None => groups.push(vec![i]),
+        }
+    }
+    groups
+}
+
+/// Каналы цели `t` из каналов её группы: хиты её пространств, порядок и баллы — как в группе;
+/// признаки ослабленного запроса — общие (запрос один).
+fn channels_of(ch: &FtsChannels, t: &SearchTarget) -> FtsChannels {
+    let own = |v: &[FtsHit]| -> Vec<FtsHit> {
+        v.iter()
+            .filter(|h| t.spaces.iter().any(|s| s.id == h.space_id))
+            .cloned()
+            .collect()
+    };
+    FtsChannels {
+        bm25: own(&ch.bm25),
+        trigram: own(&ch.trigram),
+        alias: own(&ch.alias),
+        relaxed: ch.relaxed,
+        alias_relaxed: ch.alias_relaxed,
+    }
 }
 
 /// Точка папки векторной выдачи.
@@ -2507,34 +2596,34 @@ struct GlossaryUse {
     named: bool,
 }
 
-/// Словарь цели `tg` для запроса: расширения слов `qterms` (канал `alias`) и id действующих
-/// терминов, чьё имя или псевдоним есть в запросе `query` (M7.7 §13.7: тот же разбор, что у
-/// подсказок терминов к промпту, [`crate::glossary::GlossaryIndex::find_in_head`] — целые
-/// слова и фразы прозы, аббревиатура — с учётом регистра, код и идентификаторы — не проза).
-/// Сбой чтения словаря поиск не валит (WARN без текста запроса): без расширения и без подъёма
-/// терминов.
+/// Словарь базы `db` в пространствах `spaces` (группа целей, [`owner_groups`]) для запроса:
+/// расширения слов `qterms` (канал `alias`) и `(пространство, id)` действующих терминов, чьё
+/// имя или псевдоним есть в запросе `query` (M7.7 §13.7: тот же разбор, что у подсказок
+/// терминов к промпту, [`crate::glossary::GlossaryIndex::find_in_head`] — целые слова и фразы
+/// прозы, аббревиатура — с учётом регистра, код и идентификаторы — не проза). Сбой чтения
+/// словаря поиск не валит (WARN без текста запроса): без расширения и без подъёма терминов.
 async fn glossary_for(
     st: &AppState,
-    tg: &SearchTarget,
+    db: &Db,
+    spaces: &[Id],
     qterms: &[&str],
     query: &str,
     want: GlossaryUse,
-) -> (Vec<Expansion>, Vec<Id>) {
+) -> (Vec<Expansion>, Vec<(Id, Id)>) {
     if !(want.alias || want.named) {
         return (Vec::new(), Vec::new());
     }
-    match st.glossary.index(&tg.db).await {
+    match st.glossary.index(db).await {
         Ok(idx) => {
-            let spaces = tg.space_ids();
             let exp = if want.alias {
-                idx.expand(qterms, &spaces)
+                idx.expand(qterms, spaces)
             } else {
                 Vec::new()
             };
             let named = if want.named {
-                idx.find_in_head(query, &spaces, zam_store::search::QUERY_MAX_CHARS)
+                idx.find_in_head(query, spaces, zam_store::search::QUERY_MAX_CHARS)
                     .into_iter()
-                    .map(|t| t.id)
+                    .map(|t| (t.space_id, t.id))
                     .collect()
             } else {
                 Vec::new()
@@ -2720,23 +2809,27 @@ pub(crate) async fn search_with(
     let want_folders = kinds.kinds.iter().any(|k| k == "folder");
     let folder_channel = st.cfg.search.w_folder > 0.0;
 
-    // 1. каналы FTS (по базе на цель, параллельно) и векторный (один запрос) — параллельно
+    // 1. каналы FTS (запрос на базу: общие решения одного владельца — одним запросом,
+    // [`owner_groups`], аудит A20; базы — параллельно) и векторный (один запрос) — параллельно
     // расширение запроса словарём (канал `alias`, M4.5): слова запроса — по именам и
-    // псевдонимам терминов пространств каждой цели; `w_fts_alias = 0` выключает канал
+    // псевдонимам терминов пространств каждой группы; `w_fts_alias = 0` выключает канал
     let qterms = zam_store::query_terms(&req.query);
     // термины, названные в запросе, — первыми (M7.7 §13.7); лёгкому поиску подсказок не нужно
     let want = GlossaryUse {
         alias: st.cfg.search.w_fts_alias > 0.0 && !qterms.is_empty(),
         named: st.cfg.search.terms_first && light.is_none() && !qterms.is_empty(),
     };
+    let groups = owner_groups(&targets);
     let fts = async {
         let t = Instant::now();
-        let runs = join_all(targets.iter().map(|tg| async {
-            let (exp, named) = glossary_for(&st, tg, &qterms, &req.query, want).await;
+        let runs = join_all(groups.iter().map(|g| async {
+            let tg = &targets[g[0]];
+            let spaces: Vec<Id> = g.iter().flat_map(|&i| targets[i].space_ids()).collect();
+            let (exp, named) = glossary_for(&st, &tg.db, &spaces, &qterms, &req.query, want).await;
             let q = FtsQuery {
                 drop_stop_words: !st.cfg.search.fts_stop_words,
                 text: req.query.clone(),
-                space_ids: tg.space_ids(),
+                space_ids: spaces,
                 path_prefix: prefix.clone(),
                 top_k: TOP_K_MAX,
                 targets: kinds.clone(),
@@ -2767,7 +2860,11 @@ pub(crate) async fn search_with(
         if zam_index::attachment_window(&filter) > 0 {
             filter.no_attachments = !any_attachments(&targets).await;
         }
-        vector_channel(&st.index, filter, req.query.clone()).await
+        within(
+            st.cfg.search.vector_timeout_ms,
+            vector_channel(&st.index, filter, req.query.clone()),
+        )
+        .await
     };
     // заметки области всех целей, ещё не прошедшие векторную индексацию (без `index: false`
     // и Human), — снимок ДО векторного запроса: воркер отмечает `indexed` только после
@@ -2821,24 +2918,32 @@ pub(crate) async fn search_with(
     let mut expanded: Vec<Expansion> = Vec::new();
     // (цель, id термина), названные в запросе (M7.7 §13.7)
     let mut named: HashSet<(usize, Id)> = HashSet::new();
-    for (i, (r, exp, terms)) in runs.into_iter().enumerate() {
-        // цель уже исключена сбоем подсчёта `pending_count`
-        if !health.alive[i] {
+    for (g, (r, exp, terms)) in groups.iter().zip(runs) {
+        // цели, уже исключённые сбоем подсчёта `pending_count`, — не в выдаче
+        let g: Vec<usize> = g.iter().copied().filter(|&i| health.alive[i]).collect();
+        if g.is_empty() {
             continue;
         }
-        if let Some(ch) = health.soft(i, r)? {
-            per_db.push((i, ch));
-            named.extend(terms.into_iter().map(|id| (i, id)));
-            for e in exp {
-                if !expanded
-                    .iter()
-                    .any(|x| x.term == e.term && x.word == e.word)
-                {
-                    expanded.push(e);
-                }
+        let Some(ch) = health.soft_all(&g, r)? else {
+            continue;
+        };
+        for &i in &g {
+            let t = &targets[i];
+            let own = |s: &Id| t.spaces.iter().any(|x| x.id == *s);
+            named.extend(terms.iter().filter(|(s, _)| own(s)).map(|(_, id)| (i, *id)));
+            per_db.push((i, channels_of(&ch, t)));
+        }
+        for e in exp {
+            if !expanded
+                .iter()
+                .any(|x| x.term == e.term && x.word == e.word)
+            {
+                expanded.push(e);
             }
         }
     }
+    // слияние — в порядке целей (ничья по баллу — порядок целей, `merge`)
+    per_db.sort_by_key(|(i, _)| *i);
     // лёгкий поиск: слитые каналы нескольких баз — тоже не длиннее его глубины
     let depth = |top: usize| light.map_or(top, |l| top.min(l.channel_depth.max(1)));
     let fts = merge_channels(per_db, depth(FTS_BM25_TOP), depth(FTS_TRIGRAM_TOP));
@@ -3825,6 +3930,28 @@ mod tests {
         }
     }
 
+    /// Срок векторного канала (аудит A21): медленный канал брошен с `vector_timeout`, быстрый и
+    /// канал без срока (0) — как есть.
+    #[tokio::test]
+    async fn vector_timeout_degrades_to_fts() {
+        let slow = |ms: u64| async move {
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+            VectorRun {
+                hits: Some(Vec::new()),
+                embed_ms: Some(ms as f64),
+                ..VectorRun::default()
+            }
+        };
+        let r = within(100, slow(10_000)).await;
+        assert_eq!(r.failed, Some(DegradedReason::VectorTimeout));
+        assert!(r.hits.is_none() && r.dense.is_none() && r.embed_ms.is_none());
+        let r = within(5000, slow(10)).await;
+        assert!(r.failed.is_none() && r.hits.is_some());
+        let r = within(0, slow(150)).await;
+        assert!(r.failed.is_none() && r.hits.is_some());
+        assert_eq!(DegradedReason::VectorTimeout.as_str(), "vector_timeout");
+    }
+
     #[test]
     fn md_markers() {
         assert_eq!(md_inline("a\u{E000}b\u{E001}\nc"), "a**b** c");
@@ -4128,6 +4255,102 @@ mod tests {
             out.len()
         );
         assert_eq!(cache.builds, 1);
+    }
+
+    /// Группы FTS (аудит A20): общие решения одного владельца — один запрос, личная цель —
+    /// своя; каналы группы делятся по пространствам целей; сбой запроса группы исключает все её
+    /// чужие решения, а в группе личной цели — ошибка запроса.
+    #[tokio::test]
+    async fn owner_groups_share_one_fts_query() {
+        let dir = crate::test_util::dir_in_target("search-owner-groups");
+        let db = Db::open(&dir.join("u.db"), zam_store::USER_MIGRATIONS).unwrap();
+        let space = || Space {
+            id: Id::new(),
+            kind: SpaceKind::Solution,
+            solution_guid: None,
+            name: "s".into(),
+        };
+        let (me, o1, o2) = (Id::new(), Id::new(), Id::new());
+        let mk = |owner: Id, sp: Space, foreign: bool| SearchTarget {
+            owner,
+            db: db.clone(),
+            role: super::super::scope::Role::Personal,
+            solution: foreign.then(|| zam_store::SolutionInfo {
+                guid: zam_core::SolutionGuid::new_v7(),
+                owner_id: owner,
+                space_id: sp.id,
+                name: "x".into(),
+                created_at: zam_store::time::now(),
+            }),
+            spaces: vec![sp],
+        };
+        let targets = vec![
+            mk(me, space(), false),
+            mk(o1, space(), true),
+            mk(o2, space(), true),
+            mk(o1, space(), true),
+        ];
+        assert_eq!(owner_groups(&targets), vec![vec![0], vec![1, 3], vec![2]]);
+        // личная цель того же владельца в группу общих решений не входит
+        let mine = vec![mk(o1, space(), false), mk(o1, space(), true)];
+        assert_eq!(owner_groups(&mine), vec![vec![0], vec![1]]);
+
+        let fh = |sp: Id, chunk: &str, raw: f64| FtsHit {
+            chunk_id: chunk.into(),
+            target: TargetRef {
+                kind: TargetKind::Node,
+                id: Id::new(),
+            },
+            space_id: sp,
+            path: "p".into(),
+            heading_path: String::new(),
+            level: "chunk".into(),
+            rev: 1,
+            token_count: 1,
+            score: 0.0,
+            raw_score: raw,
+            updated_at: zam_store::time::now(),
+            snippet: String::new(),
+            text: String::new(),
+            index_state: "indexed".into(),
+            entry: None,
+            area: None,
+            certainty: None,
+            verified_at: None,
+            attachment: None,
+        };
+        let (a, b) = (targets[1].spaces[0].id, targets[3].spaces[0].id);
+        let ch = FtsChannels {
+            bm25: vec![fh(b, "b1", -9.0), fh(a, "a1", -5.0), fh(b, "b2", -1.0)],
+            trigram: vec![fh(a, "ta", -2.0)],
+            alias: Vec::new(),
+            relaxed: true,
+            alias_relaxed: false,
+        };
+        let ids = |c: &FtsChannels| -> Vec<String> {
+            c.bm25
+                .iter()
+                .chain(&c.trigram)
+                .map(|h| h.chunk_id.clone())
+                .collect()
+        };
+        let ca = channels_of(&ch, &targets[1]);
+        assert_eq!(ids(&ca), vec!["a1", "ta"]);
+        assert!(ca.relaxed && !ca.alias_relaxed);
+        assert_eq!(ids(&channels_of(&ch, &targets[3])), vec!["b1", "b2"]);
+        assert!(ids(&channels_of(&ch, &targets[2])).is_empty());
+
+        let mut h = Health::new(&targets, Vec::new());
+        let fail = || Err::<i64, StoreError>(StoreError::NotFound);
+        assert_eq!(
+            h.soft_all(&[1, 3], Ok::<i64, StoreError>(1)).unwrap(),
+            Some(1)
+        );
+        assert_eq!(h.soft_all(&[1, 3], fail()).unwrap(), None);
+        assert_eq!(h.alive, vec![true, false, true, false]);
+        assert_eq!(h.warnings, vec!["solution unavailable"]);
+        assert!(h.soft_all(&[0], fail()).is_err());
+        assert!(h.alive[0]);
     }
 
     /// Сбой чтения базы чужого решения исключает цель с предупреждением, сбой личной базы —
