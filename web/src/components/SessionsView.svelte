@@ -45,7 +45,7 @@
   } from '../lib/api';
   import { untrack } from 'svelte';
   import { go, href } from '../lib/router';
-  import { descendantsOf, groupSessions, maybePartial } from '../lib/sessionTree';
+  import { SILENT_END_HINT, SILENT_END_TEXT, descendantsOf, groupSessions, maybePartial, sessionEnd } from '../lib/sessionTree';
   import { spaceLabel } from '../lib/spaceNames';
   import { localTime } from '../lib/time';
   import { refRoute } from '../lib/worksApi';
@@ -434,7 +434,7 @@
       {#if s.solution && solutions.get(s.solution)}<span class="muted small project" data-testid="session-project">{solutions.get(s.solution)}</span>{/if}
       {#if s.parent_id && s.parent_id !== s.id}<span class="tag" title="родитель {s.parent_id}">субагент{s.agent_type ? ` ${s.agent_type}` : ''}</span>{/if}
       {#if s.holdout}<span class="tag" title="контрольная группа A/B">holdout</span>{/if}
-      {#if s.ended_at}<span class="tag">завершена</span>{/if}
+      {#if sessionEnd(s) === 'ended'}<span class="tag">завершена</span>{:else if sessionEnd(s) === 'silent'}<span class="tag" title={SILENT_END_HINT} data-testid="session-silent-end">{SILENT_END_TEXT}</span>{/if}
       {#if s.snapshot_at}<span class="tag" title="снимок {localTime(s.snapshot_at)}">снимок</span>{/if}
     </td>
     <td>{s.agent ?? '—'}</td>

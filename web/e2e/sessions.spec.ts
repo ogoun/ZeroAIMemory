@@ -507,6 +507,41 @@ test.describe('телефон', () => {
   });
 });
 
+// k:01M8J3BKWNEAVT1HK1QW4MFY12: окно агента закрыли без `/exit` — `SessionEnd` не пришёл. Сессия без
+// событий дольше 24 ч — метка «завершена без сигнала конца» с подсказкой; с `ended_at` — «завершена»;
+// свежая — без метки. Давность — подменой ответа списка (сервер отдаёт только свежие сессии e2e).
+test('session_silent_end_mark', async ({ page }) => {
+  const problems = watch(page);
+  const ago = (h: number) => new Date(Date.now() - h * 3_600_000).toISOString();
+  const fake = (id: string, last: string, ended: string | null) => ({
+    id, agent: 'claude-code', solution: null, area: null, machine: null, parent_id: null, agent_type: null,
+    started_at: ago(60), last_seen_at: last, ended_at: ended, memory_writes: 0, seen_epoch: 1, tokens: {},
+  });
+  await page.route(
+    (u) => u.pathname.endsWith('/api/v1/sessions') && u.searchParams.has('tokens'),
+    async (route) => {
+      const r = await route.fetch();
+      const j = (await r.json()) as { items: unknown[] };
+      j.items.unshift(
+        fake('e2e-silent-fresh', ago(1), null),
+        fake('e2e-silent-old', ago(30), null),
+        fake('e2e-silent-ended', ago(30), ago(30)),
+      );
+      await route.fulfill({ response: r, json: j });
+    },
+  );
+  await page.goto(`${base()}#/sessions`);
+  const row = (id: string) => page.locator(`tr[data-session="${id}"]`);
+  const silent = row('e2e-silent-old').getByTestId('session-silent-end');
+  await expect(silent).toHaveText('завершена без сигнала конца');
+  await expect(silent).toHaveAttribute('title', /Штатный конец — \/exit/);
+  await expect(row('e2e-silent-ended')).toContainText('завершена');
+  await expect(row('e2e-silent-ended').getByTestId('session-silent-end')).toHaveCount(0);
+  await expect(row('e2e-silent-fresh')).toBeVisible();
+  await expect(row('e2e-silent-fresh')).not.toContainText('завершена');
+  expect(problems, problems.join('\n')).toEqual([]);
+});
+
 test('rules heavy banner', async ({ page, playwright }) => {
   const problems = watch(page);
   const rc = await playwright.request.newContext({ baseURL: base() });

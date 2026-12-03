@@ -115,3 +115,27 @@ export function maybePartial<S extends TreeSession>(
   const oldest = items.reduce((m, x) => (x.last_seen_at < m ? x.last_seen_at : m), items[0].last_seen_at);
   return s.started_at <= oldest;
 }
+
+/**
+ * Без событий дольше — сессия «завершена без сигнала конца», часов (k:01M8J3BKWNEAVT1HK1QW4MFY12):
+ * закрытие окна агента крестиком `SessionEnd` не шлёт — процесс убит, отметки конца нет. То же
+ * число — `SILENT_END_HOURS` у `zam sessions` (`crates/zam-cli/src/cmd/sessions.rs`).
+ */
+export const SILENT_END_HOURS = 24;
+
+/** Подпись и подсказка метки «без сигнала конца». */
+export const SILENT_END_TEXT = 'завершена без сигнала конца';
+export const SILENT_END_HINT = `Событий нет дольше ${SILENT_END_HOURS} ч, а сигнала конца сессии не было: окно агента, скорее всего, закрыли, не выйдя штатно. Штатный конец — /exit.`;
+
+/**
+ * Конец сессии — вычисляется, не пишется: `ended` — есть `ended_at`; `silent` — нет его и событий
+ * дольше `SILENT_END_HOURS` к моменту `now` (мс); иначе `null` (идёт или недавно затихла).
+ */
+export function sessionEnd(
+  s: { ended_at?: string | null; last_seen_at: string },
+  now: number = Date.now(),
+): 'ended' | 'silent' | null {
+  if (s.ended_at) return 'ended';
+  const last = Date.parse(s.last_seen_at);
+  return Number.isFinite(last) && now - last > SILENT_END_HOURS * 3_600_000 ? 'silent' : null;
+}
