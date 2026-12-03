@@ -5,12 +5,15 @@
 //!    `~/.zeroaimemory/config.toml`), прокси — как у прочих команд (`client::agent`). Токен не
 //!    нужен (`/health` и `/downloads` открыты): найден — шлётся, нет — запрос без
 //!    `Authorization`.
-//! 2. Версия сервера — `GET /api/v1/health`; не новее своей ([`client::client_version`]) — «zam X
-//!    актуален (сервер Y)», код 0: клиент новее сервера не понижается. `--check` на этом
-//!    заканчивается: есть новая — «доступна Y: zam update», код 0.
+//! 2. Версия сервера — `GET /api/v1/health`. Ответ получен — отложенные копии прошлых обновлений
+//!    (Windows, `zam.old*.exe`) удаляются молча при любом исходе дальше ([`replace::cleanup_old`]:
+//!    §6.2 п. 6 — «при следующем `zam update`», а он чаще всего застаёт «актуален»). Не новее
+//!    своей ([`client::client_version`]) — «zam X актуален (сервер Y)», код 0: клиент новее
+//!    сервера не понижается. `--check` на этом заканчивается: есть новая — «доступна Y: zam
+//!    update», код 0.
 //! 3. Сборка разработчика ([`is_dev_build`]) — отказ, код 1; `--force` — обновить всё равно.
 //! 4. Замок `~/.zeroaimemory/update.lock` ([`state::lock`]); занят — «обновление уже идёт», код
-//!    0. Отложенные копии прошлых обновлений (Windows) — удалить ([`replace::cleanup_old`]).
+//!    0.
 //! 5. `GET /downloads/zam/<платформа>` → `<каталог exe>/zam.new[.exe]` ([`replace::new_path`]) не
 //!    больше 64 МиБ — и по `Content-Length`, и по прочитанному; сверка SHA-256 с `X-Zam-Sha256`
 //!    (нет заголовка — отказ); проба `zam.new --version` (срок 10 с, без тестовой подмены версии
@@ -194,6 +197,12 @@ fn outcome(a: &UpdateArgs) -> Result<Outcome, CliError> {
         CliError::config(format!("версия этого zam не разбирается: «{own_text}»"))
     })?;
     let server = net.server_version()?;
+    // §6.2 п. 6: отложенные копии — при каждом `zam update`, дошедшем до сервера (решение
+    // контроллера, ревью задачи 5); путь exe неизвестен — уборки нет, обновление ниже откажет
+    let exe = std::env::current_exe();
+    if let Ok(exe) = &exe {
+        replace::cleanup_old(exe);
+    }
     let (client_s, server_s) = (own.to_string(), server.to_string());
     if server <= own {
         return Ok(Outcome::UpToDate {
@@ -207,8 +216,7 @@ fn outcome(a: &UpdateArgs) -> Result<Outcome, CliError> {
             server: server_s,
         });
     }
-    let exe = std::env::current_exe()
-        .map_err(|e| CliError::config(format!("путь к этому zam неизвестен: {e}")))?;
+    let exe = exe.map_err(|e| CliError::config(format!("путь к этому zam неизвестен: {e}")))?;
     if is_dev_build(&exe) && !a.force {
         return Ok(Outcome::DevBuild {
             client: client_s,
@@ -227,7 +235,6 @@ fn outcome(a: &UpdateArgs) -> Result<Outcome, CliError> {
             server: server_s,
         });
     };
-    replace::cleanup_old(&exe);
     let res = net.install(&exe, &own);
     let rec = state::UpdateRecord {
         from: client_s.clone(),

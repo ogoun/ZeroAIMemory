@@ -43,14 +43,20 @@ fn tmp(name: &str) -> PathBuf {
     common::sandbox("upd", name)
 }
 
-/// «Установленная» копия в каталоге `dir`: байты тестового `zam` с [`MARK`], версия — спутник
-/// `version` (нет — настоящая версия сборки). Возвращает путь и байты копии.
+/// «Установленная» копия в каталоге `dir`: байты тестового `zam` с [`MARK`], на unix — права
+/// `0755` (`fs::write` даёт `0666 & !umask`, без бита исполнения), версия — спутник `version`
+/// (нет — настоящая версия сборки). Возвращает путь и байты копии.
 fn install(dir: &Path, version: Option<&str>) -> (PathBuf, Vec<u8>) {
     std::fs::create_dir_all(dir).unwrap();
     let exe = dir.join(EXE);
     let mut bytes = served().to_vec();
     bytes.extend_from_slice(MARK);
     std::fs::write(&exe, &bytes).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
     if let Some(v) = version {
         std::fs::write(sidecar(&exe), format!("{v}\n")).unwrap();
     }
@@ -90,6 +96,11 @@ async fn start(name: &str, root: &Path) -> String {
 }
 
 /// `<exe> update <args>` с домашним каталогом и cwd `home`, переменные — `env`.
+///
+/// Linux: копию exe тест записал сам, а соседний поток процесса тестов в это время мог запускать
+/// дочерний процесс — тот наследует дескриптор записи до своего `exec`, и запуск копии получает
+/// `ETXTBSY` (os error 26, rust-lang/rust#114554). Это проходит за миллисекунды: запуск
+/// повторяется до 2 с.
 async fn update(exe: &Path, home: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
     let mut c = common::zam_cmd_at(exe);
     c.arg("update")
@@ -100,9 +111,21 @@ async fn update(exe: &Path, home: &Path, args: &[&str], env: &[(&str, &str)]) ->
     for (k, v) in env {
         c.env(k, v);
     }
-    tokio::task::spawn_blocking(move || c.output().unwrap())
-        .await
-        .unwrap()
+    tokio::task::spawn_blocking(move || {
+        let mut tries = 0;
+        loop {
+            match c.output() {
+                Ok(o) => return o,
+                Err(e) if cfg!(unix) && e.raw_os_error() == Some(26) && tries < 100 => {
+                    tries += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(e) => panic!("запуск {e}"),
+            }
+        }
+    })
+    .await
+    .unwrap()
 }
 
 fn out(o: &Output) -> String {
@@ -127,17 +150,46 @@ fn untouched(exe: &Path, bytes: &[u8]) {
     assert!(!dir.join("zam.old.exe").exists(), "клиент отложен");
 }
 
+/// Отложенные копии прошлого обновления рядом с клиентом (Windows) и ручная копия человека
+/// `zam.old` (Linux) — до запуска `zam update`.
+fn leftovers(dir: &Path) {
+    for n in ["zam.old.exe", "zam.old-2.exe", "zam.old"] {
+        std::fs::write(dir.join(n), b"left").unwrap();
+    }
+}
+
+/// После `zam update`, дошедшего до сервера: Windows — отложенные копии удалены (§6.2 п. 6, «при
+/// следующем `zam update`»); Linux — уборки нет вовсе, ручная копия `zam.old` цела.
+fn leftovers_handled(dir: &Path) {
+    if cfg!(windows) {
+        assert!(!dir.join("zam.old.exe").exists(), "zam.old.exe не удалён");
+        assert!(
+            !dir.join("zam.old-2.exe").exists(),
+            "zam.old-2.exe не удалён"
+        );
+    } else {
+        for n in ["zam.old.exe", "zam.old-2.exe"] {
+            std::fs::remove_file(dir.join(n)).unwrap();
+        }
+    }
+    assert!(dir.join("zam.old").exists(), "ручная копия zam.old удалена");
+}
+
 /// §6.2 п. 2: версия сервера не новее своей — «zam X актуален (сервер Y)», код 0, ничего не
-/// загружается; клиент новее сервера не понижается.
+/// загружается; клиент новее сервера не понижается. §6.2 п. 6: и такой запуск убирает
+/// отложенные копии прошлого обновления (Windows).
 #[tokio::test(flavor = "multi_thread")]
 async fn update_up_to_date_and_client_newer() {
     let root = tmp("current");
     let url = start("current", &root).await;
     let (exe, bytes) = install(&root.join("inst"), None);
+    let dir = exe.parent().unwrap();
+    leftovers(dir);
 
     let o = update(&exe, &root, &["--url", &url], &[]).await;
     assert!(o.status.success(), "{}", err(&o));
     assert_eq!(out(&o).trim(), format!("zam {V} актуален (сервер {V})"));
+    leftovers_handled(dir);
     untouched(&exe, &bytes);
 
     // клиент новее сервера (подмена версии процесса) — не понижается
@@ -300,10 +352,12 @@ async fn update_check_only_json() {
     let root = tmp("check");
     let url = start("check", &root).await;
     let (exe, bytes) = install(&root.join("inst"), Some("0.0.1"));
+    leftovers(exe.parent().unwrap());
 
     let o = update(&exe, &root, &["--url", &url, "--check"], &[]).await;
     assert!(o.status.success(), "{}", err(&o));
     assert_eq!(out(&o).trim(), format!("доступна {V}: zam update"));
+    leftovers_handled(exe.parent().unwrap());
 
     let o = update(&exe, &root, &["--url", &url, "--check", "--json"], &[]).await;
     assert!(o.status.success(), "{}", err(&o));

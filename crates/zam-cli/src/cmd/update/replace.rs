@@ -7,8 +7,10 @@
 //!   (имя занято работающей копией прошлого обновления — `zam.old-<n>.exe`, n = 1..=9), затем
 //!   `zam.new.exe` → `zam.exe` (с повтором на занятость антивирусом —
 //!   `zam_core::fsx::rename_retry`); сбой второго переименования — первое откатывается.
-//!   Отложенные копии удаляет [`cleanup_old`] при следующем `zam update` (и автообновлении — оно
-//!   тоже `zam update`).
+//!   Отложенные копии удаляет [`cleanup_old`] при следующем `zam update`, дошедшем до сервера (и
+//!   автообновлении — оно тоже `zam update`). Только на Windows и только `*.exe`: на Linux
+//!   `zam.old*` обновление не создаёт, а уборка при каждом вызове удаляла бы ручную копию
+//!   человека (`mv zam zam.old`) — решение контроллера, ревью задачи 5.
 //!
 //! Имена — от имени exe (`<имя>.new[.exe]`, `<имя>.old[-<n>].exe`): у `zam[.exe]` — ровно имена
 //! §6.2 **[решение исполнителя M8.9]**: переименованный человеком клиент обновляется так же.
@@ -16,7 +18,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 /// Наибольший номер запасного имени отложенной копии (`<имя>.old-<n>.exe`).
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(windows)]
 const OLD_SLOTS: u32 = 9;
 
 /// Имя исполняемого файла `exe` без расширения и расширение с точкой (`.exe` или пусто).
@@ -37,22 +39,23 @@ pub fn new_path(exe: &Path) -> PathBuf {
     exe.with_file_name(format!("{stem}.new{ext}"))
 }
 
-/// Имена отложенной копии по очереди: `zam.old.exe`, `zam.old-1.exe` … `zam.old-9.exe`.
-#[cfg_attr(not(windows), allow(dead_code))]
+/// Windows: имена отложенной копии по очереди: `zam.old.exe`, `zam.old-1.exe` … `zam.old-9.exe`.
+#[cfg(windows)]
 fn old_paths(exe: &Path) -> impl Iterator<Item = PathBuf> + '_ {
-    let (stem, ext) = stem_ext(exe);
-    std::iter::once(format!("{stem}.old{ext}"))
-        .chain((1..=OLD_SLOTS).map(move |n| format!("{stem}.old-{n}{ext}")))
+    let (stem, _) = stem_ext(exe);
+    std::iter::once(format!("{stem}.old.exe"))
+        .chain((1..=OLD_SLOTS).map(move |n| format!("{stem}.old-{n}.exe")))
         .map(move |n| exe.with_file_name(n))
 }
 
-/// Имя файла — отложенная копия клиента `stem`/`ext`: `<stem>.old<ext>` или
-/// `<stem>.old-<цифры><ext>`.
-fn is_old_name(name: &str, stem: &str, ext: &str) -> bool {
+/// Windows: имя файла — отложенная копия клиента `stem`: `<stem>.old.exe` или
+/// `<stem>.old-<цифры>.exe`.
+#[cfg(windows)]
+fn is_old_name(name: &str, stem: &str) -> bool {
     let Some(rest) = name
         .strip_prefix(stem)
         .and_then(|r| r.strip_prefix(".old"))
-        .and_then(|r| r.strip_suffix(ext))
+        .and_then(|r| r.strip_suffix(".exe"))
     else {
         return false;
     };
@@ -95,22 +98,28 @@ fn set_aside(exe: &Path) -> io::Result<PathBuf> {
     Err(last.unwrap_or_else(|| io::Error::other("нет имени для прежнего zam")))
 }
 
-/// Удалить отложенные копии прошлых обновлений рядом с `exe` (`zam.old.exe`, `zam.old-<n>.exe`);
-/// занятые (копия ещё работает) и прочие ошибки — молча пропустить: удалятся в следующий раз.
+/// Удалить отложенные копии прошлых обновлений рядом с `exe` (Windows: `zam.old.exe`,
+/// `zam.old-<n>.exe`); занятые (копия ещё работает) и прочие ошибки — молча пропустить: удалятся
+/// в следующий раз. На прочих ОС — ничего (см. модуль).
 pub fn cleanup_old(exe: &Path) {
-    let Some(dir) = exe.parent() else {
-        return;
-    };
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    let (stem, ext) = stem_ext(exe);
-    for e in entries.flatten() {
-        let name = e.file_name();
-        if is_old_name(&name.to_string_lossy(), &stem, &ext) && e.path() != exe {
-            let _ = std::fs::remove_file(e.path());
+    #[cfg(windows)]
+    {
+        let Some(dir) = exe.parent() else {
+            return;
+        };
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let (stem, _) = stem_ext(exe);
+        for e in entries.flatten() {
+            let name = e.file_name();
+            if is_old_name(&name.to_string_lossy(), &stem) && e.path() != exe {
+                let _ = std::fs::remove_file(e.path());
+            }
         }
     }
+    #[cfg(not(windows))]
+    let _ = exe;
 }
 
 #[cfg(test)]
@@ -222,20 +231,21 @@ mod tests {
         assert_eq!(left, vec![EXE.to_string()]);
     }
 
-    /// Уборка: только `<имя>.old[-<цифры>][.exe]` клиента; прочее рядом не трогается.
+    /// Уборка, Windows: только `<имя>.old[-<цифры>].exe`; прочее рядом не трогается.
+    #[cfg(windows)]
     #[test]
     fn cleanup_old_removes_only_old_copies() {
         let d = tmp("cleanup");
         let exe = d.join(EXE);
-        let ext = if cfg!(windows) { ".exe" } else { "" };
-        let gone = [format!("zam.old{ext}"), format!("zam.old-2{ext}")];
+        let gone = ["zam.old.exe", "zam.old-2.exe"];
         let kept = [
-            EXE.to_string(),
-            format!("zam.old-x{ext}"),
-            format!("zam.old-{ext}"),
-            format!("zam.old{ext}.bak"),
-            format!("other.old{ext}"),
-            format!("zam.new{ext}"),
+            EXE,
+            "zam.old-x.exe",
+            "zam.old-.exe",
+            "zam.old.exe.bak",
+            "zam.old",
+            "other.old.exe",
+            "zam.new.exe",
         ];
         for n in gone.iter().chain(&kept) {
             std::fs::write(d.join(n), "x").unwrap();
@@ -245,6 +255,23 @@ mod tests {
             assert!(!d.join(n).exists(), "{n}");
         }
         for n in &kept {
+            assert!(d.join(n).exists(), "{n}");
+        }
+    }
+
+    /// Уборка на Linux — ничего: обновление `zam.old*` не создаёт, а `zam.old` рядом — ручная
+    /// копия человека.
+    #[cfg(not(windows))]
+    #[test]
+    fn cleanup_old_is_noop_off_windows() {
+        let d = tmp("cleanup");
+        let exe = d.join(EXE);
+        let names = [EXE, "zam.old", "zam.old-2", "zam.old.exe"];
+        for n in names {
+            std::fs::write(d.join(n), "x").unwrap();
+        }
+        cleanup_old(&exe);
+        for n in names {
             assert!(d.join(n).exists(), "{n}");
         }
     }
