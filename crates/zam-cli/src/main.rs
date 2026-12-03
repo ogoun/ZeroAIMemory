@@ -1992,6 +1992,16 @@ enum AccessCmd {
         #[command(flatten)]
         opts: AccessOpts,
     },
+    /// Сменить режим одобренного участника (отозванного и отклонённого не одобряет)
+    Mode {
+        /// Пользователь: имя или id
+        user: String,
+        /// Режим: rw — запись, ro — только чтение
+        #[arg(value_parser = ["rw", "ro"])]
+        access: String,
+        #[command(flatten)]
+        opts: AccessOpts,
+    },
     /// Отклонить ожидающий запрос
     Reject {
         /// Пользователь: имя или id
@@ -2018,6 +2028,13 @@ impl AccessCmd {
             AccessCmd::List { opts } => (Action::List, opts),
             AccessCmd::Requests { opts } => (Action::Requests, opts),
             AccessCmd::Approve { user, ro, opts } => (Action::Approve { user, ro }, opts),
+            AccessCmd::Mode { user, access, opts } => (
+                Action::Mode {
+                    user,
+                    ro: access == "ro",
+                },
+                opts,
+            ),
             AccessCmd::Reject { user, reason, opts } => (Action::Reject { user, reason }, opts),
             AccessCmd::Revoke { user, opts } => (Action::Revoke { user }, opts),
         }

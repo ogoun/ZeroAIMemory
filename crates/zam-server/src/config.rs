@@ -651,6 +651,12 @@ pub struct SearchSection {
     /// `budget_tokens`). `false` — общий порядок, как в 0.0.19. Умолчание — по правилу eval
     /// задачи 7 M7.7 (журнал этапа).
     pub terms_first: bool,
+    /// Срок векторного канала поиска, мс (аудит A21): эмбеддинг запроса и запрос к Qdrant не
+    /// дольше; не уложился — ответ только из FTS с `degraded_reason: vector_timeout` (WARN в
+    /// журнал). 0 — без срока (ждать сколько угодно, до 30 с запроса к Qdrant); иначе
+    /// 100..=60000, по умолчанию 3000: в обычной работе не срабатывает (p95 всего поиска на CPU
+    /// рабочего сервера — 157 мс), а зависший Qdrant или очередь инференса не держат быстрый FTS.
+    pub vector_timeout_ms: u64,
 }
 
 impl SearchSection {
@@ -710,6 +716,12 @@ impl SearchSection {
         }
         if !(self.brief_min_rel.is_finite() && (0.0..=1.0).contains(&self.brief_min_rel)) {
             return Err(bad("brief_min_rel", "должно быть в 0..=1"));
+        }
+        if self.vector_timeout_ms != 0 && !(100..=60_000).contains(&self.vector_timeout_ms) {
+            return Err(bad(
+                "vector_timeout_ms",
+                "0 (без срока) или от 100 до 60000",
+            ));
         }
         Ok(())
     }
@@ -1953,6 +1965,7 @@ impl Default for ServerConfig {
                 brief_min_rel: 0.0,
                 fts_stop_words: true,
                 terms_first: TERMS_FIRST_DEFAULT,
+                vector_timeout_ms: 3000,
             },
             insights: InsightsSection {
                 dedup_threshold: 0.90,
@@ -3864,6 +3877,32 @@ master_key = \"x\"
         )
         .unwrap();
         assert_eq!(c.recall.max_timeout_ms, 60_000);
+    }
+
+    #[test]
+    fn vector_timeout_range() {
+        for (v, ok) in [
+            ("0", true),
+            ("100", true),
+            ("3000", true),
+            ("60000", true),
+            ("99", false),
+            ("60001", false),
+        ] {
+            let r = load(
+                None,
+                &[env("ZAM_SEARCH__VECTOR_TIMEOUT_MS", v)],
+                &Default::default(),
+            );
+            assert_eq!(r.is_ok(), ok, "{v}");
+        }
+        assert_eq!(
+            load(None, &[], &Default::default())
+                .unwrap()
+                .search
+                .vector_timeout_ms,
+            3000
+        );
     }
 
     #[test]

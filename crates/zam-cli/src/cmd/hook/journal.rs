@@ -572,13 +572,14 @@ pub fn error_text(normalized: &str) -> String {
     normalized.chars().take(ERROR_TEXT_MAX).collect()
 }
 
-/// Первое слово команды без аргументов и пути (`FOO="a b" /usr/bin/git push` → `git`), до 64
-/// символов; пусто — `None`. Слова — с учётом кавычек (fix round 1, M-3;
-/// [`zam_core::shell::words`]).
+/// Программа команды без аргументов и пути (`FOO="a b" /usr/bin/git push` → `git`), до 64
+/// символов; пусто — `None`. Программа — [`zam_core::shell::program`]: первая настоящая среди
+/// простых команд строки, без `cd X &&`, присваиваний и обёрток `env`, `timeout`, `time`
+/// (`cd X && R=$(pwd) && env A=1 python …` → `python`); слова — с учётом кавычек (fix round 1,
+/// M-3).
 pub fn exe_of(command: &str) -> Option<String> {
-    let words = zam_core::shell::words(command);
-    let word = words.iter().find(|w| !zam_core::shell::is_assignment(w))?;
-    let base = word.rsplit(['/', '\\']).next().unwrap_or(word);
+    let word = zam_core::shell::program(command)?;
+    let base = word.rsplit(['/', '\\']).next().unwrap_or(&word);
     let base: String = base.chars().take(64).collect();
     (!base.is_empty()).then_some(base)
 }
@@ -946,6 +947,34 @@ mod tests {
         // `=` не в имени переменной — команда
         assert_eq!(exe_of("--x=1 foo").as_deref(), Some("--x=1"));
         assert_eq!(exe_of("A=1"), None);
+    }
+
+    /// Программа — первая настоящая среди простых команд строки: `cd X &&`, присваивания и
+    /// обёртки `env`, `timeout`, `time` пропускаются (живая проверка M8.8 с Kimi Code: у
+    /// `cd X && R=… && env …` в журнале было «&&»).
+    #[test]
+    fn exe_of_skips_cd_assignments_and_wrappers() {
+        for (cmd, want) in [
+            ("cd /tmp/x && R=$(pwd) && env A=1 python run.py", "python"),
+            ("R=$(pwd) && env A=1 python run.py", "python"),
+            ("cd \"H:/a b\" && cargo test -p zam-cli", "cargo"),
+            ("timeout -s KILL 30 /usr/bin/node app.js", "node"),
+            ("env -u HOME -i PATH=/bin time git status", "git"),
+            ("nice -n 5 nohup ./build.sh", "build.sh"),
+            ("export A=1; source ./env.sh; make", "make"),
+            (
+                "Set-Location H:\\x; $env:CARGO_TARGET_DIR = \"t\"; cargo build",
+                "cargo",
+            ),
+            (". scripts/dev-env.ps1; npm run e2e", "npm"),
+            ("$x = 5; Get-ChildItem", "Get-ChildItem"),
+            ("cat a.txt | grep x", "cat"),
+            ("cd /tmp", "cd"),
+            ("cd /tmp && export A=1", "cd"),
+        ] {
+            assert_eq!(exe_of(cmd).as_deref(), Some(want), "{cmd}");
+        }
+        assert_eq!(exe_of("A=1 && B=2"), None);
     }
 
     #[test]

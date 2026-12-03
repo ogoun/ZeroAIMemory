@@ -4,7 +4,15 @@
 // списка и предел ответа — признак неполного числа.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { descendantsOf, groupSessions, maybePartial, rootOf, type TreeSession } from '../src/lib/sessionTree.ts';
+import {
+  SILENT_END_HOURS,
+  descendantsOf,
+  groupSessions,
+  maybePartial,
+  rootOf,
+  sessionEnd,
+  type TreeSession,
+} from '../src/lib/sessionTree.ts';
 
 /** Сессия: id, родитель, начало и последнее обращение (минуты от 00:00 одной даты). */
 function s(id: string, parent: string | null, start: number, last = start): TreeSession {
@@ -96,4 +104,17 @@ test('sessions_partial_count_at_window_edge', () => {
   // дочитанные — точные, если ответ не в пределе сервера
   assert.equal(maybePartial(items[1], items, 3, [s('old:a', 'old', 11)], 500), false);
   assert.equal(maybePartial(items[1], items, 3, [s('old:a', 'old', 11), s('old:b', 'old', 12)], 2), true);
+});
+
+test('session_end_computed', () => {
+  const now = Date.parse('2026-12-03T12:00:00Z');
+  const at = (last: string, ended: string | null = null) => ({ last_seen_at: last, ended_at: ended });
+  assert.equal(sessionEnd(at('2026-12-01T11:00:00.000000Z', '2026-12-01T11:00:00.000000Z'), now), 'ended');
+  // больше 24 ч без событий и без сигнала конца (микросекунды сервера разбираются)
+  assert.equal(sessionEnd(at('2026-12-02T11:59:59.500000Z'), now), 'silent');
+  // ровно 24 ч и свежее — без пометки; нечитаемое время — без пометки
+  assert.equal(sessionEnd(at('2026-12-02T12:00:00.000000Z'), now), null);
+  assert.equal(sessionEnd(at('2026-12-03T11:00:00.000000Z'), now), null);
+  assert.equal(sessionEnd(at('?'), now), null);
+  assert.equal(SILENT_END_HOURS, 24);
 });

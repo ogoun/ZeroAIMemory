@@ -97,8 +97,15 @@ pub enum SolutionRole {
 /// Решение владельца или администратора по запросу.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AccessDecision {
+    /// Одобрение с режимом: из `pending`, `rejected`, `revoked`; у `approved` — смена режима.
     Approve(Access),
-    Reject { reason: Option<String> },
+    Reject {
+        reason: Option<String>,
+    },
+    /// Только смена режима: из `approved`, иначе `Conflict` — отозванного или отклонённого
+    /// снова не одобряет (k:01M8K8HNGZE11SA8Q923C0K01E: устаревшая страница WebUI меняла
+    /// режим одобрением и возвращала доступ отозванному в другой вкладке).
+    Mode(Access),
 }
 
 /// Запрос доступа участника (для владельца и администратора).
@@ -394,8 +401,9 @@ impl SystemStore {
             .await
     }
 
-    /// Одобряет (с режимом) или отклоняет запрос; `by` — `admin` или id владельца.
-    /// Недопустимый переход — `Conflict`; нет решения или запроса — `NotFound`.
+    /// Одобряет (с режимом), отклоняет запрос или меняет режим одобренного ([`AccessDecision`]);
+    /// `by` — `admin` или id владельца. Недопустимый переход — `Conflict`; нет решения или
+    /// запроса — `NotFound`. Смена режима — аудит `solution.access.mode`.
     pub async fn decide_access(
         &self,
         guid: &SolutionGuid,
@@ -409,8 +417,11 @@ impl SystemStore {
                 solution_in(tx, &guid)?.ok_or(StoreError::NotFound)?;
                 let (from, _) = access_in(tx, &guid, user)?.ok_or(StoreError::NotFound)?;
                 let now = fmt_ts(crate::time::now());
+                if matches!(d, AccessDecision::Mode(_)) && from != AccessState::Approved {
+                    return Err(transition_err(from, AccessState::Approved));
+                }
                 let (action, details) = match &d {
-                    AccessDecision::Approve(a) => {
+                    AccessDecision::Approve(a) | AccessDecision::Mode(a) => {
                         tx.execute(
                             "UPDATE solution_access SET state = 'approved', access = ?3,
                                  decided_at = ?4, decided_by = ?5, reason = NULL

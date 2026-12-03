@@ -265,6 +265,10 @@ pub struct Session {
     srv: Server,
     pub base: String,
     token: String,
+    /// Токен администратора для `/index/status` при `--split-db` ([`Session::split_member`]):
+    /// токен прогона там — участника, а очередь индексации базы владельца видна только
+    /// администратору.
+    admin_token: Option<String>,
     pub data: PathBuf,
     pub spec: RunSpec,
     /// `/index/status` после индексации.
@@ -379,6 +383,10 @@ fn server_env(p: &Paths, spec: &RunSpec, dir: &Path) -> Result<SmokeEnv> {
 /// Файл токена прогона: первый токен печатается только при создании администратора,
 /// повторные запуски на том же каталоге (сетка весов) берут его отсюда.
 const TOKEN_FILE: &str = "token.txt";
+/// Токен администратора прогона `--split-db` (в [`TOKEN_FILE`] тогда — токен участника).
+const ADMIN_TOKEN_FILE: &str = "token-admin.txt";
+/// Участник набора в двух базах (`--split-db`).
+const SPLIT_MEMBER: &str = "eval-member";
 /// Соответствие id записей и ключей insight набора (для перезапусков на том же каталоге).
 const ENTRIES_FILE: &str = "entries.json";
 /// Соответствие id узлов и путей заметок корпуса.
@@ -519,10 +527,16 @@ impl Session {
         let entry_keys = saved_map(ENTRIES_FILE);
         let term_keys = saved_map(TERMS_FILE);
         let node_paths = saved_map(NODES_FILE);
+        let admin_token = (!fresh)
+            .then(|| fs::read_to_string(dir.join(ADMIN_TOKEN_FILE)).ok())
+            .flatten()
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
         Ok(Session {
             srv,
             base,
             token,
+            admin_token,
             data,
             spec: spec.clone(),
             status: Value::Null,
@@ -632,6 +646,68 @@ impl Session {
         self.loaded_at = Some(Instant::now());
     }
 
+    /// Набор в двух базах (`--split-db`; аудит A19, задача `k:01M8KVGQ66E0XV2YVJQH3CF22J`):
+    /// решение набора регистрирует администратор — оно в его базе; участник [`SPLIT_MEMBER`]
+    /// (новый пользователь) запрашивает доступ, администратор одобряет `rw`, и дальше прогон
+    /// идёт токеном участника. [`Session::load_corpus`] его токеном пишет группу `e`, insight и
+    /// термины в решение — в базу владельца, а Knowledge — в базу участника; поиск идёт по двум
+    /// базам и сливает их каналы FTS (`search/merge.rs`). Эталон — тот же набор в одной базе
+    /// (прогон без флага): разность метрик — потеря слияния баз. Токен участника — в
+    /// [`TOKEN_FILE`] (перезапуски на том же каталоге ищут им же), администратора — в
+    /// [`ADMIN_TOKEN_FILE`] (`/index/status`).
+    pub fn split_member(&mut self) -> Result<()> {
+        let reg = json!({ "agent_solution_id": EVAL_SOLUTION, "name": "eval" });
+        let (st, v) = self.api("/api/v1/solutions", Some(&reg))?;
+        if st != 201 && st != 200 {
+            bail!("POST /solutions администратором: HTTP {st}: {v}");
+        }
+        let adm = crate::smoke::admin_login(&self.base)?;
+        let admin_post = |path: &str, body: &Value| -> Result<(u16, Value)> {
+            let mut r = crate::smoke::agent_with(Duration::from_secs(10))
+                .post(&format!("{}{path}", self.base))
+                .header("Cookie", &adm.cookie)
+                .header("X-CSRF-Token", &adm.csrf)
+                .content_type("application/json")
+                .send(body.to_string())?;
+            let st = r.status().as_u16();
+            let text = r.body_mut().read_to_string()?;
+            Ok((st, serde_json::from_str(&text).unwrap_or(Value::Null)))
+        };
+        let (st, u) = admin_post("/api/v1/admin/users", &json!({ "name": SPLIT_MEMBER }))?;
+        if st != 201 {
+            bail!("создание участника {SPLIT_MEMBER}: HTTP {st}: {u}");
+        }
+        // создание пользователя сразу выдаёт ему токен `rw` (`{user, token: {info, plaintext}}`)
+        let uid = u["user"]["id"]
+            .as_str()
+            .context("в ответе создания пользователя нет user.id")?
+            .to_string();
+        let member = u["token"]["plaintext"]
+            .as_str()
+            .filter(|p| !p.is_empty())
+            .context("в ответе создания пользователя нет token.plaintext")?
+            .to_string();
+        let (st, v) = api(&self.base, &member, "/api/v1/solutions", Some(&reg))?;
+        if st != 202 {
+            bail!("запрос доступа участника: HTTP {st}: {v}");
+        }
+        let (st, v) = self.api(
+            &format!("/api/v1/solutions/{EVAL_SOLUTION}/access/{uid}/approve"),
+            Some(&json!({ "access": "rw" })),
+        )?;
+        if st != 200 {
+            bail!("одобрение участника: HTTP {st}: {v}");
+        }
+        let dir = self.data.parent().context("каталог прогона")?;
+        fs::write(dir.join(ADMIN_TOKEN_FILE), &self.token)?;
+        fs::write(dir.join(TOKEN_FILE), &member)?;
+        self.admin_token = Some(std::mem::replace(&mut self.token, member));
+        println!(
+            "набор в двух базах: решение — в базе администратора, Knowledge — участника {SPLIT_MEMBER}"
+        );
+        Ok(())
+    }
+
     /// Регистрирует решение набора, пишет заметки (`POST /nodes`: группа `e` — в решение,
     /// остальные — в Knowledge) и insight набора (см. модуль).
     pub fn load_corpus(&mut self, corpus: &Corpus) -> Result<()> {
@@ -661,7 +737,8 @@ impl Session {
 
     /// `/index/status`.
     pub fn index_status(&self) -> Result<Value> {
-        let (st, v) = self.api("/api/v1/index/status", None)?;
+        let token = self.admin_token.as_deref().unwrap_or(&self.token);
+        let (st, v) = api(&self.base, token, "/api/v1/index/status", None)?;
         if st != 200 {
             bail!("GET /index/status: HTTP {st}");
         }
@@ -1369,6 +1446,12 @@ pub fn run_modes(a: &EvalArgs, p: &Paths, corpus: &Corpus, queries: &[Query]) ->
             .unwrap_or_else(|| default_model(a.device).to_string())
     });
     let mut label = a.label.clone();
+    if a.split_db {
+        label = Some(match label {
+            Some(l) => format!("{l}-split-db"),
+            None => "split-db".to_string(),
+        });
+    }
     if let Some(r) = &a.reranker {
         label = Some(match label {
             Some(l) => format!("{l}-{r}"),
@@ -1402,6 +1485,9 @@ pub fn run_modes(a: &EvalArgs, p: &Paths, corpus: &Corpus, queries: &[Query]) ->
         );
     } else if !a.reuse {
         let t0 = Instant::now();
+        if a.split_db {
+            s.split_member()?;
+        }
         s.load_corpus(corpus)?;
         println!(
             "корпус загружен: {} заметок и {} insight за {:.1} с",

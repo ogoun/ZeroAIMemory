@@ -42,6 +42,9 @@ pub enum DegradedReason {
     /// Запрос к Qdrant не удался не из-за недоступности (ответ в неожиданном виде,
     /// ключ, прочее) — только в ответе поиска.
     SearchFailed,
+    /// Векторный канал не уложился в `search.vector_timeout_ms` (аудит A21) — только в ответе
+    /// поиска.
+    VectorTimeout,
 }
 
 impl DegradedReason {
@@ -57,6 +60,7 @@ impl DegradedReason {
             DegradedReason::ModelMismatch => "model_mismatch",
             DegradedReason::EmbedFailed => "embed_failed",
             DegradedReason::SearchFailed => "search_failed",
+            DegradedReason::VectorTimeout => "vector_timeout",
         }
     }
 
@@ -75,6 +79,7 @@ impl DegradedReason {
             DegradedReason::ModelMismatch => "индекс построен другой моделью, нужна переиндексация",
             DegradedReason::EmbedFailed => "не удалось вычислить эмбеддинг запроса",
             DegradedReason::SearchFailed => "запрос к векторной базе не удался",
+            DegradedReason::VectorTimeout => "векторный поиск не уложился в срок",
         }
     }
 
@@ -103,6 +108,9 @@ impl DegradedReason {
             }
             DegradedReason::SearchFailed => {
                 "запрос к Qdrant не удался: см. журнал и `zam-server qdrant status`, FTS работает"
+            }
+            DegradedReason::VectorTimeout => {
+                "эмбеддинг запроса или Qdrant медленнее `search.vector_timeout_ms`: см. журнал (WARN `search`) и нагрузку CPU, `zam-server qdrant status`; FTS работает"
             }
         }
     }

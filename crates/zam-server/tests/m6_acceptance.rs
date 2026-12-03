@@ -432,7 +432,12 @@ async fn acceptance_migration_0025() {
         let v: i64 = c
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(v, 26, "миграции 0025 и 0026 (M6.5)");
+        // до последней схемы (0025 и 0026 — M6.5, дальше — следующие этапы)
+        assert_eq!(
+            v,
+            zam_store::USER_MIGRATIONS.len() as i64,
+            "миграции с 0025 до последней"
+        );
         let ok: String = c
             .query_row("PRAGMA integrity_check", [], |r| r.get(0))
             .unwrap();

@@ -155,8 +155,38 @@ fn opened_line(h: Option<(u64, u64)>) -> String {
     }
 }
 
-/// Строка сессии: id, агент, начало и последнее обращение (UTC), эпоха, признак `holdout`.
+/// Без событий дольше — сессия «завершена без сигнала конца», часов (k:01M8J3BKWNEAVT1HK1QW4MFY12):
+/// закрытие окна агента крестиком `SessionEnd` не шлёт — процесс убит, отметки конца нет. То же
+/// число — `SILENT_END_HOURS` WebUI (`web/src/lib/sessionTree.ts`).
+pub const SILENT_END_HOURS: i64 = 24;
+
+/// Конец сессии: `завершена` (есть `ended_at`), `завершена без сигнала конца` (нет событий
+/// дольше [`SILENT_END_HOURS`] к моменту `now`, секунды Unix) или пусто — вычисляется, не пишется.
+fn end_mark(s: &Value, now: i64) -> &'static str {
+    if s["ended_at"].as_str().is_some_and(|t| !t.is_empty()) {
+        return " · завершена";
+    }
+    match s["last_seen_at"]
+        .as_str()
+        .and_then(zam_core::time::unix_secs)
+    {
+        Some(t) if now - t > SILENT_END_HOURS * 3600 => {
+            " · завершена без сигнала конца (окно закрыто без /exit)"
+        }
+        _ => "",
+    }
+}
+
+/// Строка сессии: id, агент, начало и последнее обращение (UTC), эпоха, признак `holdout`,
+/// конец ([`end_mark`]).
 fn session_line(s: &Value) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    session_line_at(s, now)
+}
+
+fn session_line_at(s: &Value, now: i64) -> String {
     let mut line = format!(
         "сессия {} · {} · начало {} · последнее {}",
         s["id"].as_str().unwrap_or("?"),
@@ -171,6 +201,7 @@ fn session_line(s: &Value) -> String {
     if s["holdout"].as_bool() == Some(true) {
         line.push_str(" · holdout");
     }
+    line.push_str(end_mark(s, now));
     line.push('\n');
     line
 }
@@ -440,6 +471,31 @@ mod tests {
              итого\t\t1725\t\n\
              уже выдавалось: read 1 из 4 (25 %); чтения MCP 2 из 3 (67 %)\n"
         );
+    }
+
+    /// Конец сессии вычисляется (k:01M8J3BKWNEAVT1HK1QW4MFY12): `ended_at` — «завершена»; без
+    /// него и без событий дольше 24 ч — «без сигнала конца»; свежая — без пометки.
+    #[test]
+    fn session_line_end_marks() {
+        let now = zam_core::time::unix_secs("2026-12-03T12:00:00Z").unwrap();
+        let s = |last: &str, ended: Option<&str>| {
+            json!({"id": "s1", "agent": "claude-code", "started_at": "2026-12-01T10:00:00.000000Z",
+                   "last_seen_at": last, "ended_at": ended})
+        };
+        let ended = session_line_at(
+            &s("2026-12-01T11:00:00Z", Some("2026-12-01T11:00:00Z")),
+            now,
+        );
+        assert!(ended.ends_with(" · завершена\n"), "{ended}");
+        let silent = session_line_at(&s("2026-12-02T11:59:59.5Z", None), now);
+        assert!(
+            silent.ends_with(" · завершена без сигнала конца (окно закрыто без /exit)\n"),
+            "{silent}"
+        );
+        for fresh in ["2026-12-02T12:00:00Z", "2026-12-03T11:00:00Z", "?"] {
+            let l = session_line_at(&s(fresh, None), now);
+            assert!(!l.contains("заверш"), "{fresh}: {l}");
+        }
     }
 
     /// Самоссылка и повтор id не прибавляются (ревью задачи 9 M7.2, Minor 2).

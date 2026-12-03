@@ -13,6 +13,7 @@
   import {
     ApiError,
     approveAccess,
+    changeAccessMode,
     errorText,
     listSolutions,
     rejectAccess,
@@ -114,10 +115,16 @@
     run(s.agent_solution_id, () => approveAccess(s.agent_solution_id, m.user_id, access), `Доступ пользователя «${m.user_name}» к решению «${s.name}» одобрен (${ACCESS_TEXT[access]}).`);
 
   /** Смена режима одобренного участника — подтверждение `cautious`; ошибка — в окне, окно открыто.
-   * Перед отправкой — свежее состояние участника: `approve` у отозванного (страница устарела, его
-   * отозвали в другой вкладке) вернул бы ему доступ, а не сменил режим (решение 206). */
+   * Отправка — `…/mode`: сервер меняет только режим одобренного, у отозванного в другой вкладке —
+   * 409 без изменений (раньше `approve` вернул бы ему доступ; решение 206). Перед отправкой —
+   * свежее состояние участника, чтобы сказать о нём простыми словами; 409 гонки — то же
+   * сообщение по перечитанному списку. */
   function changeMode(s: SolutionItem, m: AccessEntry, to: Access) {
     const guid = s.agent_solution_id;
+    const stale = (now: AccessEntry | undefined) =>
+      new Error(
+        `Участник «${m.user_name}» ${now ? `уже ${STATE_TEXT[now.state] ?? now.state}` : 'больше нет в решении'} — режим не изменён.`,
+      );
     notice = '';
     ask = {
       title: `${MODE[to].button}?`,
@@ -130,12 +137,15 @@
           const list = (await solutionAccess(guid)).members;
           members[guid] = list;
           const now = list.find((x) => x.user_id === m.user_id);
-          if (now?.state !== 'approved') {
-            const st = now ? `уже ${STATE_TEXT[now.state] ?? now.state}` : 'больше нет в решении';
-            throw new Error(`Участник «${m.user_name}» ${st} — режим не изменён.`);
-          }
+          if (now?.state !== 'approved') throw stale(now);
           if (now.access !== to) {
-            await approveAccess(guid, m.user_id, to);
+            try {
+              await changeAccessMode(guid, m.user_id, to);
+            } catch (e) {
+              if (!(e instanceof ApiError && e.status === 409)) throw e;
+              await refresh(guid);
+              throw stale(members[guid]?.find((x) => x.user_id === m.user_id));
+            }
             await refresh(guid);
           }
         } catch (e) {

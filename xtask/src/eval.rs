@@ -242,6 +242,11 @@ pub struct EvalArgs {
     /// NVIDIA берутся только из <ORT>/cuda, как у пользователя)
     #[arg(long)]
     pub keep_cuda_path: bool,
+    /// Набор в двух базах (аудит A19): решение набора — в базе администратора, Knowledge и
+    /// поиск — участника с доступом `rw`; поиск сливает каналы FTS двух баз. Эталон — прогон
+    /// без флага (набор в одной базе); метка результата — `split-db`
+    #[arg(long, conflicts_with_all = ["preload", "grid", "hints", "tokens", "sessions", "glossary", "docs", "quality_gate"])]
+    pub split_db: bool,
     /// Не пересоздавать каталог прогона: сервер на уже загруженном и проиндексированном
     /// корпусе (target/eval/<прогон>), например с другими весами --set
     #[arg(long)]

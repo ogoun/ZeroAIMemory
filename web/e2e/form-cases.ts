@@ -1010,7 +1010,7 @@ export const FORM_CASES: FormCase[] = [
       await accessOf(p, 'E2E_FORMS_USER');
       await p.locator(`tr[data-member="${process.env.E2E_FORMS_USER}"]`).getByRole('button', { name: 'Разрешить запись' }).click();
     },
-    route: { method: 'POST', url: /\/api\/v1\/solutions\/[^/?]+\/access\/[^/?]+\/approve$/ },
+    route: { method: 'POST', url: /\/api\/v1\/solutions\/[^/?]+\/access\/[^/?]+\/mode$/ },
     after: 'notice',
     confirm: true,
     danger: true,

@@ -243,8 +243,8 @@ pub fn trivial_error(cmd: &str, error: &str) -> bool {
         && !output
 }
 
-/// Программа команды или слова: [`journal::exe_of`] (первое слово без присваиваний и пути) без
-/// регистра и суффикса `.exe`.
+/// Программа команды или слова: [`journal::exe_of`] (настоящая программа строки — без `cd X &&`,
+/// присваиваний, обёрток `env`/`timeout`/`time` и пути) без регистра и суффикса `.exe`.
 fn program_name(cmd: &str) -> Option<String> {
     let exe = journal::exe_of(cmd)?.to_lowercase();
     Some(match exe.strip_suffix(".exe") {

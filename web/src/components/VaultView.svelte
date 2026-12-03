@@ -244,6 +244,9 @@
             {#if copied}<span class="muted small" role="status">{copied}</span>{/if}
           {:else if empty === it.id}
             <span class="muted" role="status">Значение не задано: у записи окружения оно необязательно.</span>
+          {:else if it.has_value === false}
+            <!-- значения нет: ни маски, ни «Показать» (раскрытие пустого — лишняя запись аудита) -->
+            <span class="muted no-value">Значение не задано: у записи окружения оно необязательно.</span>
           {:else}
             <code class="mask" aria-label="Значение скрыто">{MASK}</code>
             <button type="button" onclick={() => reveal(it)} disabled={locked !== null}

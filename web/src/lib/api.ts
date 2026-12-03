@@ -1687,6 +1687,8 @@ export interface VaultItem {
     limits?: string;
     notes?: string;
   };
+  /** Есть ли значение (по шифротексту, без расшифровки): у окружения без значения — `false`. */
+  has_value?: boolean;
   rev: number;
   author: AuthorView;
   created_at: string;
@@ -1768,6 +1770,9 @@ export const solutionAccess = (guid: string) =>
   );
 export const approveAccess = (guid: string, user: string, access: Access) =>
   call<AccessEntry>('POST', `solutions/${q(guid)}/access/${q(user)}/approve`, { access });
+/** Только смена режима одобренного участника: не одобренный — 409 (отозванного снова не одобряет). */
+export const changeAccessMode = (guid: string, user: string, access: Access) =>
+  call<AccessEntry>('POST', `solutions/${q(guid)}/access/${q(user)}/mode`, { access });
 export const rejectAccess = (guid: string, user: string, reason: string) =>
   call<AccessEntry>(
     'POST',
