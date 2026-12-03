@@ -1,0 +1,401 @@
+//! Выпуски на GitHub (M8.9 §4): запрос к API, выбор кандидата, имя комплекта, `SHA256SUMS`.
+//!
+//! - **Запрос** ([`list`], [`by_tag`]) — `GET {api_url}/repos/{repo}/releases?per_page=30` и
+//!   `…/releases/tags/v<версия>` с заголовками `Accept: application/vnd.github+json`,
+//!   `X-GitHub-Api-Version: 2022-11-28`, `User-Agent: zam-server` (без версии и сведений о
+//!   владельце), `If-None-Match` с прошлым `ETag` (304 не тратит лимит GitHub). Срок —
+//!   [`TIMEOUT`], тело — до [`BODY_MAX`], прокси — из окружения, кроме адресов петли (как
+//!   `zam_fetch::download`). Блокирующий (`ureq`): вызывающий зовёт из `spawn_blocking`.
+//! - **Лимит** — 403/429 с `x-ratelimit-remaining: 0` (сброс — `x-ratelimit-reset`, секунды
+//!   Unix) или с `retry-after`; 429 без них — лимит без времени сброса
+//!   ([`ReleasesError::RateLimited`]).
+//! - **Разбор** — выпуск с тегом не `v<версия>` ([`zam_core::version::parse`]) пропускается
+//!   **[решение исполнителя M8.9]**: помощник обновления берёт выпуск по тегу `v<версия>`
+//!   ([`by_tag`]), другой тег он не нашёл бы; заметки (`body`) — до [`NOTES_MAX_CHARS`] символов.
+//! - **Кандидат** ([`pick`]) — не черновик, новее своей версии, есть архив комплекта своей
+//!   платформы и сборки ([`asset_name`]) и `SHA256SUMS`; самый новый. Новее доступного, но
+//!   негодный (нет архива или `SHA256SUMS`) — [`Pick::newer_without_asset`].
+
+use std::collections::HashMap;
+use std::time::Duration;
+
+use serde::Deserialize;
+use serde_json::Value;
+use zam_core::version::{self, Version};
+
+/// Выпусков на страницу запроса (новые первыми; старше 30-го — не кандидаты).
+pub const PER_PAGE: u32 = 30;
+/// Срок запроса целиком (соединение, ответ, тело).
+pub const TIMEOUT: Duration = Duration::from_secs(30);
+/// Предел тела ответа, байт (4 МиБ).
+pub const BODY_MAX: u64 = 4 << 20;
+/// Предел заметок выпуска, символов.
+pub const NOTES_MAX_CHARS: usize = 20_000;
+/// Файл сумм выпуска.
+pub const SUMS_NAME: &str = "SHA256SUMS";
+/// Версия REST API GitHub (`X-GitHub-Api-Version`).
+pub const API_VERSION: &str = "2022-11-28";
+/// `User-Agent` запросов: без версии и сведений о владельце.
+pub const USER_AGENT: &str = "zam-server";
+/// Предел текста ошибки GitHub (`message`) в ошибке, символов.
+const MESSAGE_MAX_CHARS: usize = 200;
+
+/// Файл выпуска: имя, размер, ссылка загрузки (`browser_download_url`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Asset {
+    pub name: String,
+    pub size: u64,
+    pub url: String,
+}
+
+/// Выпуск: версия из тега `v<версия>`, признаки, время публикации (как у GitHub, RFC 3339),
+/// страница выпуска, заметки (до [`NOTES_MAX_CHARS`]) и файлы.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Release {
+    pub version: Version,
+    pub tag: String,
+    pub draft: bool,
+    pub prerelease: bool,
+    pub published_at: Option<String>,
+    pub html_url: String,
+    pub notes: String,
+    pub assets: Vec<Asset>,
+}
+
+impl Release {
+    /// Файл выпуска по имени.
+    pub fn asset(&self, name: &str) -> Option<&Asset> {
+        self.assets.iter().find(|a| a.name == name)
+    }
+}
+
+/// Итог [`list`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Listing {
+    /// 304: список не изменился с `ETag`, переданного в запросе.
+    NotModified,
+    /// Список выпусков (теги не `v<версия>` пропущены) и `ETag` ответа.
+    Fresh {
+        releases: Vec<Release>,
+        etag: Option<String>,
+    },
+}
+
+/// Ошибка запроса выпусков; текст — для администратора.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ReleasesError {
+    /// Нет связи, срок вышел, ответ не 2xx (код и `message` GitHub в тексте).
+    #[error("GitHub не ответил: {0}")]
+    Http(String),
+    /// Лимит запросов GitHub; `reset_at` — время сброса, секунды Unix.
+    #[error("{}", rate_limited_text(.reset_at))]
+    RateLimited { reset_at: Option<i64> },
+    /// Ответ не разобран: не JSON, не тот вид, больше [`BODY_MAX`].
+    #[error("ответ GitHub не разобран: {0}")]
+    Invalid(String),
+}
+
+fn rate_limited_text(reset_at: &Option<i64>) -> String {
+    match reset_at.and_then(|s| jiff::Timestamp::from_second(s).ok()) {
+        Some(t) => format!(
+            "GitHub ограничил число запросов: следующая проверка — не раньше {}",
+            t.strftime("%Y-%m-%d %H:%M UTC")
+        ),
+        None => "GitHub ограничил число запросов: повторите проверку позже".into(),
+    }
+}
+
+/// Имя архива комплекта сервера: `zam-server-<V>-<платформа>-<сборка>.zip` для Windows,
+/// `.tar.gz` — для прочих платформ.
+pub fn asset_name(version: &Version, platform: &str, flavor: &str) -> String {
+    let ext = if platform.starts_with("windows") {
+        "zip"
+    } else {
+        "tar.gz"
+    };
+    format!("zam-server-{version}-{platform}-{flavor}.{ext}")
+}
+
+/// Итог [`pick`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Pick {
+    /// Самый новый годный выпуск новее своей версии.
+    pub available: Option<Release>,
+    /// Самый новый выпуск новее своей версии и новее `available`, но без архива комплекта этой
+    /// платформы и сборки или без `SHA256SUMS` («вышла X, комплекта для платформы нет»).
+    pub newer_without_asset: Option<Version>,
+}
+
+/// Кандидат на обновление из `releases` (порядок списка не важен). Без `SHA256SUMS` выпуск тоже
+/// негоден **[решение исполнителя M8.9]**: архив без сумм проверить нечем.
+pub fn pick(releases: &[Release], current: &Version, platform: &str, flavor: &str) -> Pick {
+    let mut newer: Vec<&Release> = releases
+        .iter()
+        .filter(|r| !r.draft && r.version > *current)
+        .collect();
+    newer.sort_by(|a, b| b.version.cmp(&a.version));
+    let usable = |r: &Release| {
+        r.asset(&asset_name(&r.version, platform, flavor)).is_some() && r.asset(SUMS_NAME).is_some()
+    };
+    let available = newer.iter().find(|r| usable(r)).map(|r| (*r).clone());
+    let newer_without_asset = newer
+        .iter()
+        .find(|r| !usable(r))
+        .filter(|r| available.as_ref().is_none_or(|a| r.version > a.version))
+        .map(|r| r.version.clone());
+    Pick {
+        available,
+        newer_without_asset,
+    }
+}
+
+/// Суммы `SHA256SUMS`: имя файла → hex в нижнем регистре. Строки `<hex>  <имя>` (текстовый
+/// режим `sha256sum`) и `<hex> *<имя>` (двоичный); `\r` в конце и BOM в начале отбрасываются;
+/// строки не этого вида (hex не из 64 знаков, нет имени) пропускаются.
+pub fn parse_sha256sums(text: &str) -> HashMap<String, String> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut out = HashMap::new();
+    for line in text.lines() {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        let Some((hex, rest)) = line.split_at_checked(64) else {
+            continue;
+        };
+        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let name = rest
+            .strip_prefix("  ")
+            .or_else(|| rest.strip_prefix(" *"))
+            .unwrap_or("");
+        if !name.is_empty() {
+            out.insert(name.to_string(), hex.to_ascii_lowercase());
+        }
+    }
+    out
+}
+
+/// Список выпусков `repo` (новые первыми, до [`PER_PAGE`]); `etag` — прошлый `ETag`
+/// (`If-None-Match`): не изменилось — [`Listing::NotModified`].
+pub fn list(api_url: &str, repo: &str, etag: Option<&str>) -> Result<Listing, ReleasesError> {
+    let url = format!(
+        "{}/repos/{repo}/releases?per_page={PER_PAGE}",
+        api_url.trim_end_matches('/')
+    );
+    let resp = get(&url, etag)?;
+    if resp.status().as_u16() == 304 {
+        return Ok(Listing::NotModified);
+    }
+    let etag = resp
+        .headers()
+        .get("etag")
+        .and_then(|v| v.to_str().ok())
+        .filter(|v| !v.is_empty())
+        .map(str::to_string);
+    let Value::Array(items) = read_json(resp)? else {
+        return Err(ReleasesError::Invalid("ожидался список выпусков".into()));
+    };
+    let releases = items.into_iter().filter_map(release_of).collect();
+    Ok(Listing::Fresh { releases, etag })
+}
+
+/// Выпуск с тегом `v<version>`; нет такого — [`ReleasesError::Http`] с кодом 404.
+pub fn by_tag(api_url: &str, repo: &str, version: &Version) -> Result<Release, ReleasesError> {
+    let url = format!(
+        "{}/repos/{repo}/releases/tags/v{version}",
+        api_url.trim_end_matches('/')
+    );
+    let resp = get(&url, None)?;
+    let r = release_of(read_json(resp)?)
+        .ok_or_else(|| ReleasesError::Invalid(format!("выпуск v{version} без тега v<версия>")))?;
+    if r.version != *version {
+        return Err(ReleasesError::Invalid(format!(
+            "вместо выпуска v{version} пришёл {}",
+            r.tag
+        )));
+    }
+    Ok(r)
+}
+
+/// `GET url` с заголовками §4; 2xx и 304 — ответ, лимит — [`ReleasesError::RateLimited`],
+/// прочее — [`ReleasesError::Http`] с кодом и `message` GitHub.
+fn get(url: &str, etag: Option<&str>) -> Result<ureq::http::Response<ureq::Body>, ReleasesError> {
+    let mut cfg = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .timeout_global(Some(TIMEOUT))
+        .user_agent(USER_AGENT);
+    if zam_fetch::is_loopback(url) {
+        cfg = cfg.proxy(None);
+    }
+    let agent: ureq::Agent = cfg.build().into();
+    let mut rb = agent
+        .get(url)
+        .header("accept", "application/vnd.github+json")
+        .header("x-github-api-version", API_VERSION);
+    if let Some(e) = etag {
+        rb = rb.header("if-none-match", e);
+    }
+    let resp = rb.call().map_err(|e| ReleasesError::Http(e.to_string()))?;
+    let status = resp.status().as_u16();
+    if (200..300).contains(&status) || status == 304 {
+        return Ok(resp);
+    }
+    if let Some(e) = rate_limited(status, resp.headers()) {
+        return Err(e);
+    }
+    let message = resp
+        .into_body()
+        .with_config()
+        .limit(64 << 10)
+        .read_to_vec()
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .and_then(|v| v["message"].as_str().map(clean_message))
+        .filter(|m| !m.is_empty());
+    Err(ReleasesError::Http(match message {
+        Some(m) => format!("код {status}: {m}"),
+        None => format!("код {status}"),
+    }))
+}
+
+/// Лимит GitHub (документация REST «Rate limits»): 403/429 с `x-ratelimit-remaining: 0`
+/// (первичный, сброс — `x-ratelimit-reset`) или с `retry-after` (вторичный, сброс — через столько
+/// секунд); 429 без них — лимит без времени сброса; 403 без них — не лимит (нет доступа).
+fn rate_limited(status: u16, h: &ureq::http::HeaderMap) -> Option<ReleasesError> {
+    if status != 403 && status != 429 {
+        return None;
+    }
+    let num = |name: &str| -> Option<i64> { h.get(name)?.to_str().ok()?.trim().parse().ok() };
+    if num("x-ratelimit-remaining") == Some(0) {
+        return Some(ReleasesError::RateLimited {
+            reset_at: num("x-ratelimit-reset"),
+        });
+    }
+    if let Some(after) = num("retry-after").filter(|s| *s >= 0) {
+        let now = zam_store::time::now().as_second();
+        return Some(ReleasesError::RateLimited {
+            reset_at: Some(now.saturating_add(after)),
+        });
+    }
+    (status == 429).then_some(ReleasesError::RateLimited { reset_at: None })
+}
+
+/// Текст `message` GitHub для ошибки: без управляющих символов, до [`MESSAGE_MAX_CHARS`].
+fn clean_message(m: &str) -> String {
+    m.chars()
+        .filter(|c| !c.is_control())
+        .take(MESSAGE_MAX_CHARS)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// Тело ответа как JSON, не больше [`BODY_MAX`].
+fn read_json(resp: ureq::http::Response<ureq::Body>) -> Result<Value, ReleasesError> {
+    let bytes = resp
+        .into_body()
+        .with_config()
+        .limit(BODY_MAX)
+        .read_to_vec()
+        .map_err(|e| match e {
+            ureq::Error::BodyExceedsLimit(_) => {
+                ReleasesError::Invalid(format!("ответ больше {} МиБ", BODY_MAX >> 20))
+            }
+            e => ReleasesError::Http(e.to_string()),
+        })?;
+    serde_json::from_slice(&bytes).map_err(|e| ReleasesError::Invalid(format!("не JSON: {e}")))
+}
+
+/// Поля выпуска GitHub REST, которые читает сервер.
+#[derive(Deserialize)]
+struct GhRelease {
+    tag_name: String,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    prerelease: bool,
+    #[serde(default)]
+    published_at: Option<String>,
+    #[serde(default)]
+    html_url: String,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    assets: Vec<GhAsset>,
+}
+
+#[derive(Deserialize)]
+struct GhAsset {
+    name: String,
+    #[serde(default)]
+    size: u64,
+    browser_download_url: String,
+}
+
+/// Выпуск из объекта GitHub; не тот вид или тег не `v<версия>` — `None` (выпуск пропускается,
+/// список — нет).
+fn release_of(v: Value) -> Option<Release> {
+    let r: GhRelease = serde_json::from_value(v).ok()?;
+    let version = version::parse(r.tag_name.strip_prefix('v')?)?;
+    // тег — ровно `v<версия>`: хвост `(sha)` и пробелы `parse` пропустил бы
+    if r.tag_name != format!("v{version}") {
+        return None;
+    }
+    Some(Release {
+        version,
+        tag: r.tag_name,
+        draft: r.draft,
+        prerelease: r.prerelease,
+        published_at: r.published_at,
+        html_url: r.html_url,
+        notes: r
+            .body
+            .unwrap_or_default()
+            .chars()
+            .take(NOTES_MAX_CHARS)
+            .collect(),
+        assets: r
+            .assets
+            .into_iter()
+            .map(|a| Asset {
+                name: a.name,
+                size: a.size,
+                url: a.browser_download_url,
+            })
+            .collect(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Тег — ровно `v<версия>`: без `v`, с хвостом в скобках и с пробелами выпуск пропускается.
+    #[test]
+    fn release_tag_must_be_v_version() {
+        let obj = |tag: &str| serde_json::json!({"tag_name": tag, "assets": []});
+        assert!(release_of(obj("v0.0.34-m9")).is_some());
+        for tag in [
+            "0.0.34",
+            "v0.0.34 (abc)",
+            " v0.0.34",
+            "vv0.0.34",
+            "nightly",
+            "v0.0",
+        ] {
+            assert!(release_of(obj(tag)).is_none(), "{tag}");
+        }
+        // не объект выпуска — пропуск, не паника
+        assert!(release_of(serde_json::json!({"name": "x"})).is_none());
+        assert!(release_of(serde_json::json!(42)).is_none());
+    }
+
+    #[test]
+    fn rate_limit_text_has_reset_time() {
+        let e = ReleasesError::RateLimited {
+            reset_at: Some(1_796_294_400),
+        };
+        assert!(e.to_string().contains("2026-12-03 10:40 UTC"), "{e}");
+        let e = ReleasesError::RateLimited { reset_at: None };
+        assert!(e.to_string().contains("позже"), "{e}");
+    }
+}

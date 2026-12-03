@@ -40,7 +40,12 @@ pub struct AppState {
     pub system: SystemStore,
     pub users: UserDbs,
     pub started_at: Instant,
+    /// Версия работающего сервера: `zam_core::version::running` (в отладочной сборке — подмена
+    /// тестов обновления, M8.9 решение R1).
     pub version: &'static str,
+    /// Проверка выпусков на GitHub (M8.9 §4): итог для `GET /admin/update`, «Проверить сейчас»;
+    /// фоновая запускается в `run_with`, останавливается в [`AppState::shutdown`].
+    pub update: Arc<crate::update::checker::UpdateChecker>,
     /// Кэш HTML заметок (см. [`api::render::RenderCache`]).
     pub render_cache: api::render::RenderCache,
     /// Поколения ссылок для ключа кэша рендера.
@@ -137,8 +142,11 @@ impl AppState {
 
     /// Штатная остановка фоновых частей. Фоновые задачи, держащие `Db` (соединения SQLite), и как
     /// каждая останавливается (финальное ревью M4, M-5):
-    /// - ночной исполнитель ([`crate::works::NightRunner::stop`], M7.3) — **первым**: признак
-    ///   остановки, ожидание шага ночи и учтённых ручных запусков не дольше 5 с, затем снятие;
+    /// - проверка выпусков ([`crate::update::checker::UpdateChecker::stop`], M8.9) — баз не
+    ///   держит, снимается до всех (запрос к GitHub дорабатывает в своём потоке не дольше 30 с);
+    /// - ночной исполнитель ([`crate::works::NightRunner::stop`], M7.3) — **первым** из держателей
+    ///   баз: признак остановки, ожидание шага ночи и учтённых ручных запусков не дольше 5 с,
+    ///   затем снятие;
     ///   клон состояния ночи отпускается до остановки обслуживания и закрытия баз;
     /// - воркер обслуживания ([`Maintenance::stop`]) — с ожиданием конца задачи;
     /// - конвейер документов ([`crate::docs::DocIndexer::shutdown`]) — незаконченные разборы
@@ -180,6 +188,8 @@ impl AppState {
     }
 
     pub async fn shutdown(&self) {
+        // проверка выпусков баз не держит: снимается без ожидания запроса GitHub
+        self.update.stop().await;
         self.night.stop().await;
         self.maintenance.stop().await;
         #[cfg(feature = "test-hooks")]
@@ -463,7 +473,24 @@ pub(crate) async fn finish(p: Prepared) -> anyhow::Result<(Router, AppState, Boo
             Stored::from_row(row.as_ref()),
         ))
     };
+    // проверка выпусков (M8.9 §4): своя версия, платформа сборки, сборка комплекта по каталогу
+    // `zam-server` (`deploy/cuda.toml` — gpu)
+    let version = zam_core::version::running(env!("CARGO_PKG_VERSION"));
+    let flavor = match crate::qdrant::exe_dir() {
+        Ok(d) => crate::update::flavor(&d),
+        Err(e) => {
+            tracing::warn!(error = %e, "каталог zam-server не найден: сборка комплекта — cpu");
+            "cpu"
+        }
+    };
+    let update = crate::update::checker::UpdateChecker::for_running(
+        &cfg.update,
+        version,
+        zam_core::version::PLATFORM,
+        flavor,
+    );
     let state = AppState {
+        update,
         maintenance,
         night,
         model_calls: Arc::new(crate::works::exec::CallSlots::new(
@@ -502,7 +529,7 @@ pub(crate) async fn finish(p: Prepared) -> anyhow::Result<(Router, AppState, Boo
         admin_id,
         auth: Arc::new(auth),
         started_at: Instant::now(),
-        version: env!("CARGO_PKG_VERSION"),
+        version,
         render_cache: api::render::new_cache(),
         render_gen: Arc::default(),
         cfg: Arc::new(cfg),

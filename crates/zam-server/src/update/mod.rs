@@ -1,0 +1,55 @@
+//! Обновление сервера одним нажатием (M8.9): проверка выпусков на GitHub — §4 спецификации
+//! `docs/specs/2026-12-03-m8.9-auto-update.md`.
+//!
+//! - [`releases`] — запрос к API выпусков (`GET {api_url}/repos/{repo}/releases`, заголовки §4,
+//!   `ETag`/304, лимит 403/429), выбор кандидата ([`releases::pick`]), имя комплекта
+//!   ([`releases::asset_name`]) и разбор `SHA256SUMS`; без состояния, блокирующий (`ureq`).
+//! - [`checker`] — состояние проверки в памяти процесса ([`checker::UpdateChecker`],
+//!   `AppState::update`): фоновая проверка (первая — через 2 мин после старта, дальше — раз в
+//!   `[update] interval_hours`), «Проверить сейчас» не чаще раза в 60 с, итог для
+//!   `GET /admin/update` (§5.4) и `zam-server update check`.
+//!
+//! Платформа — [`zam_core::version::PLATFORM`]; сборка комплекта — [`flavor`] каталога установки.
+//! Рабочий каталог обновления — [`update_dir`].
+
+pub mod checker;
+pub mod releases;
+
+use std::path::{Path, PathBuf};
+
+/// Сборка комплекта по каталогу установки (каталог `zam-server`): `gpu`, если в нём есть
+/// `deploy/cuda.toml` (им gpu-комплект отличается от cpu, §2), иначе `cpu`.
+pub fn flavor(install_dir: &Path) -> &'static str {
+    if install_dir.join("deploy").join("cuda.toml").is_file() {
+        "gpu"
+    } else {
+        "cpu"
+    }
+}
+
+/// Рабочий каталог обновления: `<data_dir>/update` (загрузка комплекта, ход задачи, опись
+/// отката — §5.3).
+pub fn update_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("update")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flavor_by_cuda_manifest_and_update_dir() {
+        let d = crate::test_util::dir_in_target("update-flavor");
+        assert_eq!(flavor(&d), "cpu");
+        // каталог с именем файла — не манифест
+        std::fs::create_dir_all(d.join("deploy").join("cuda.toml")).unwrap();
+        assert_eq!(flavor(&d), "cpu");
+        std::fs::remove_dir(d.join("deploy").join("cuda.toml")).unwrap();
+        std::fs::write(d.join("deploy").join("cuda.toml"), "").unwrap();
+        assert_eq!(flavor(&d), "gpu");
+        assert_eq!(
+            update_dir(Path::new("data")),
+            Path::new("data").join("update")
+        );
+    }
+}

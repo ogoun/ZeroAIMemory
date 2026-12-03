@@ -59,8 +59,9 @@ fn check_size(path: &Path, what: &str, expected: Option<u64>) -> Result<(), Fetc
     }
 }
 
-/// Адрес на локальной петле (`127.0.0.1`, `localhost`, `[::1]`): к нему прокси не применяется.
-fn is_loopback(url: &str) -> bool {
+/// Адрес на локальной петле (`127.0.0.1`, `localhost`, `[::1]`): к нему прокси не применяется
+/// (общий признак загрузок и запросов сервера к GitHub, M8.9 §4).
+pub fn is_loopback(url: &str) -> bool {
     let rest = url.split_once("://").map_or(url, |(_, r)| r);
     let host = rest.split(['/', '?', '#']).next().unwrap_or("");
     let host = host.rsplit_once('@').map_or(host, |(_, h)| h);

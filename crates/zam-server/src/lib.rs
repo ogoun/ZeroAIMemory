@@ -27,6 +27,7 @@ pub mod reindex;
 pub mod rerank;
 pub mod schedule;
 pub mod service;
+pub mod update;
 pub mod vault;
 pub mod web;
 pub mod works;
@@ -248,6 +249,11 @@ pub async fn run_with(
     // bind до выпуска токена: при занятом порту в БД ничего не появляется.
     let listener = tokio::net::TcpListener::bind(bind).await?;
     let (app, state, report) = app::finish(prepared).await?;
+    // проверка выпусков на GitHub (M8.9 §4): фоном, первая — через 2 мин, конец — общий сигнал
+    // остановки; здесь, а не в `app::finish`, потому что сигнал — у `run_with`
+    // **[решение исполнителя M8.9]**: сервер, собранный `app::build` (тесты в процессе), в сеть
+    // сам не ходит
+    state.update.start(signal.clone());
     // до объявления: на первом старте файла ещё нет, WARN — только за оставленный
     warn_if_token_file_left(&data_root);
     if let Some(t) = &report.initial_token {

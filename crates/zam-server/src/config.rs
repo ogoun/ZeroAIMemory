@@ -16,8 +16,10 @@ use zam_search::recall::CoverageRule;
 /// [`zam_core::CLIENT_ENV_VARS`] (сессия, признак агента, имя машины, сессия `zam mcp`, пределы
 /// ожидания `zam export`/`zam import`): без этого `ZAM_MACHINE` или `ZAM_EXPORT_IDLE_SECS` в
 /// окружении пользователя ломали бы ручной запуск сервера. Открыт для сторожа литералов `ZAM_*`
-/// клиента (`crates/zam-cli/tests/env_literals.rs`, M7.4 §7.6 п. 7).
-pub const RESERVED_ENV: [&str; 9] = [
+/// клиента (`crates/zam-cli/tests/env_literals.rs`, M7.4 §7.6 п. 7). Подмена версии отладочной
+/// сборки [`zam_core::version::TEST_VERSION_ENV`] (M8.9, решение R1) — здесь, а не в
+/// `CLIENT_ENV_VARS`: иначе тест старта с переменными клиента подменял бы серверу версию.
+pub const RESERVED_ENV: [&str; 10] = [
     "ZAM_ADMIN_PASSWORD",
     "ZAM_URL",
     "ZAM_TOKEN",
@@ -27,6 +29,7 @@ pub const RESERVED_ENV: [&str; 9] = [
     "ZAM_WEB_INDEX",
     "ZAM_VCRUNTIME_DLL",
     "ZAM_VC_CRT_DIR",
+    zam_core::version::TEST_VERSION_ENV,
 ];
 
 /// `ZAM_*` (в верхнем регистре) — не ключ конфигурации, а секрет, сборочная переменная или
@@ -62,6 +65,7 @@ pub struct ServerConfig {
     pub snapshot: SnapshotSection,
     pub works: WorksSection,
     pub mcp: McpSection,
+    pub update: UpdateSection,
 }
 
 /// Секция `[mcp]` (M8.7 §6): MCP-сервер `/mcp`.
@@ -1864,6 +1868,81 @@ impl ImportSection {
     }
 }
 
+/// Секция `[update]` (M8.9 §4, **[решение исполнителя M8.9]**): проверка выпусков на GitHub
+/// ([`crate::update::checker`]) и обновление кнопкой.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateSection {
+    /// Проверять выпуски на GitHub (по умолчанию да); `false` — сервер не ходит в сеть, кнопка
+    /// «Проверить сейчас» недоступна.
+    pub check: bool,
+    /// Репозиторий выпусков `owner/name` (`[A-Za-z0-9_.-]`), по умолчанию `ogoun/ZeroAIMemory`.
+    pub repo: String,
+    /// Адрес API GitHub (`http(s)://`); другой — зеркало или тест.
+    pub api_url: String,
+    /// Период фоновой проверки, часов (1..=168, 6).
+    pub interval_hours: u32,
+    /// Копия каталога данных перед обновлением (по умолчанию да).
+    pub backup: bool,
+    /// Ожидание `/health` новой версии после запуска, с (60..=7200, 900): миграции баз на HDD.
+    pub start_timeout_s: u64,
+}
+
+impl Default for UpdateSection {
+    fn default() -> Self {
+        Self {
+            check: true,
+            repo: "ogoun/ZeroAIMemory".into(),
+            api_url: "https://api.github.com".into(),
+            interval_hours: 6,
+            backup: true,
+            start_timeout_s: 900,
+        }
+    }
+}
+
+impl UpdateSection {
+    fn validate(&self) -> Result<(), ConfigError> {
+        let bad = |key: &str, message: &str| ConfigError::Invalid {
+            key: format!("update.{key}"),
+            source_name: "итог".into(),
+            message: message.into(),
+        };
+        // `.` и `..` целиком — не имя: путь запроса `/repos/{repo}/releases` ушёл бы выше
+        let part_ok = |p: &str| {
+            !p.is_empty()
+                && p != "."
+                && p != ".."
+                && p.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+        };
+        let repo_ok = matches!(self.repo.split_once('/'), Some((o, n)) if part_ok(o) && part_ok(n));
+        if !repo_ok {
+            return Err(bad(
+                "repo",
+                "владелец/имя репозитория GitHub из латиницы, цифр, _ . -, например ogoun/ZeroAIMemory",
+            ));
+        }
+        let rest = self
+            .api_url
+            .strip_prefix("https://")
+            .or_else(|| self.api_url.strip_prefix("http://"));
+        if rest.is_none_or(|r| r.trim_end_matches('/').is_empty()) {
+            return Err(bad(
+                "api_url",
+                "адрес http:// или https://, например https://api.github.com",
+            ));
+        }
+        if !(1..=168).contains(&self.interval_hours) {
+            return Err(bad("interval_hours", "от 1 до 168"));
+        }
+        if !(60..=7200).contains(&self.start_timeout_s) {
+            return Err(bad("start_timeout_s", "от 60 до 7200"));
+        }
+        Ok(())
+    }
+}
+
 /// `HH:MM` → (часы 0..=23, минуты 0..=59).
 fn parse_hm(s: &str) -> Option<(i8, i8)> {
     let (h, m) = s.trim().split_once(':')?;
@@ -2026,6 +2105,7 @@ impl Default for ServerConfig {
             snapshot: SnapshotSection::default(),
             works: WorksSection::default(),
             mcp: McpSection::default(),
+            update: UpdateSection::default(),
         }
     }
 }
@@ -2208,6 +2288,7 @@ pub fn load(
     cfg.snapshot.validate()?;
     cfg.works.validate()?;
     cfg.mcp.validate()?;
+    cfg.update.validate()?;
     Ok(cfg)
 }
 
@@ -2640,6 +2721,17 @@ note_max_bytes = 1000
             env("ZAM_VCRUNTIME_DLL", "C:/x/vcruntime140.dll"),
             env("ZAM_VC_CRT_DIR", "C:/x/Microsoft.VC145.CRT"),
         ];
+        assert_eq!(
+            load(None, &env, &Default::default()).unwrap(),
+            ServerConfig::default()
+        );
+    }
+
+    /// M8.9 (решение R1): подмена версии отладочной сборки `ZAM_TEST_VERSION` — не ключ
+    /// конфигурации: отладочный сервер с ней стартует с умолчаниями.
+    #[test]
+    fn test_version_env_is_skipped() {
+        let env = vec![env(zam_core::version::TEST_VERSION_ENV, "0.0.99-m9")];
         assert_eq!(
             load(None, &env, &Default::default()).unwrap(),
             ServerConfig::default()
@@ -3546,6 +3638,93 @@ master_key = \"x\"
         ] {
             let e = load(None, &[env(k, v)], &Default::default());
             assert!(e.unwrap_err().to_string().contains("backup."), "{k}={v}");
+        }
+    }
+
+    /// M8.9 §4: умолчания `[update]` — таблица спецификации; `ZAM_UPDATE__*` меняют каждый ключ;
+    /// границы диапазонов включительно; значения вне диапазонов, `repo` не `owner/name` из
+    /// `[A-Za-z0-9_.-]`, `api_url` не `http(s)://` и неизвестный ключ секции — ошибка с именем
+    /// ключа `update.*`.
+    #[test]
+    fn update_section_defaults_and_bounds() {
+        let u = load(None, &[], &Default::default()).unwrap().update;
+        assert_eq!(u, UpdateSection::default());
+        assert_eq!(
+            (
+                u.check,
+                u.repo.as_str(),
+                u.api_url.as_str(),
+                u.interval_hours,
+                u.backup,
+                u.start_timeout_s
+            ),
+            (
+                true,
+                "ogoun/ZeroAIMemory",
+                "https://api.github.com",
+                6,
+                true,
+                900
+            )
+        );
+        let ok = load(
+            None,
+            &[
+                env("ZAM_UPDATE__CHECK", "false"),
+                env("ZAM_UPDATE__REPO", "me-2/Fork.of_zam"),
+                env("ZAM_UPDATE__API_URL", "http://127.0.0.1:8080/gh/"),
+                env("ZAM_UPDATE__INTERVAL_HOURS", "168"),
+                env("ZAM_UPDATE__BACKUP", "false"),
+                env("ZAM_UPDATE__START_TIMEOUT_S", "7200"),
+            ],
+            &Default::default(),
+        )
+        .unwrap()
+        .update;
+        assert_eq!(
+            ok,
+            UpdateSection {
+                check: false,
+                repo: "me-2/Fork.of_zam".into(),
+                api_url: "http://127.0.0.1:8080/gh/".into(),
+                interval_hours: 168,
+                backup: false,
+                start_timeout_s: 7200,
+            }
+        );
+        let low = load(
+            None,
+            &[
+                env("ZAM_UPDATE__INTERVAL_HOURS", "1"),
+                env("ZAM_UPDATE__START_TIMEOUT_S", "60"),
+            ],
+            &Default::default(),
+        )
+        .unwrap()
+        .update;
+        assert_eq!((low.interval_hours, low.start_timeout_s), (1, 60));
+        for (k, v) in [
+            ("ZAM_UPDATE__INTERVAL_HOURS", "0"),
+            ("ZAM_UPDATE__INTERVAL_HOURS", "169"),
+            ("ZAM_UPDATE__START_TIMEOUT_S", "59"),
+            ("ZAM_UPDATE__START_TIMEOUT_S", "7201"),
+            ("ZAM_UPDATE__REPO", "ZeroAIMemory"),
+            ("ZAM_UPDATE__REPO", "a/b/c"),
+            ("ZAM_UPDATE__REPO", "a/b c"),
+            ("ZAM_UPDATE__REPO", "/b"),
+            ("ZAM_UPDATE__REPO", "a/"),
+            ("ZAM_UPDATE__REPO", "a/.."),
+            ("ZAM_UPDATE__REPO", "о/репо"),
+            ("ZAM_UPDATE__API_URL", "ftp://example.org"),
+            ("ZAM_UPDATE__API_URL", "api.github.com"),
+            ("ZAM_UPDATE__API_URL", "https://"),
+            ("ZAM_UPDATE__CHECK", "yes"),
+            ("ZAM_UPDATE__AUTO", "true"),
+        ] {
+            let e = load(None, &[env(k, v)], &Default::default())
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("update."), "{k}={v}: {e}");
         }
     }
 

@@ -3,11 +3,13 @@ use std::io::{IsTerminal, Read};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use zam_server::config::{self, CliOverrides, ServerConfig};
 
+// `--version` — версия работающей программы (`zam_core::version::running`: в отладочной сборке —
+// подмена тестов обновления, M8.9 решение R1) и git-хэш сборки: задаётся при запуске ([`cli`]).
 #[derive(Parser)]
-#[command(name = "zam-server", version, about = "Сервер ZeroAIMemory")]
+#[command(name = "zam-server", about = "Сервер ZeroAIMemory")]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -126,6 +128,11 @@ enum Cmd {
         #[command(subcommand)]
         cmd: ServiceCmd,
     },
+    /// Обновление сервера: проверка выпусков на GitHub ([update] repo, api_url)
+    Update {
+        #[command(subcommand)]
+        cmd: UpdateCmd,
+    },
     /// Рабочий процесс разбора документов (запускает сервер; вручную не вызывается)
     #[command(hide = true)]
     DocWorker {
@@ -180,6 +187,20 @@ enum ServiceCmd {
     /// Точка входа менеджера служб Windows (вручную не вызывается)
     #[command(hide = true)]
     Run(Opts),
+}
+
+#[derive(Subcommand)]
+enum UpdateCmd {
+    /// Проверить выпуски на GitHub: текущая версия, доступная новая и ошибка; коды выхода:
+    /// 0 — проверено, 1 — ошибка проверки или проверка выключена ([update] check = false)
+    Check {
+        #[command(flatten)]
+        opts: Opts,
+        /// Итог в JSON в stdout (`enabled`, `checked_at`, `next_at`, `error`, `available`,
+        /// `newer_without_asset`)
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -322,8 +343,22 @@ fn read_password() -> anyhow::Result<String> {
     Ok(s.lines().next().unwrap_or("").to_string())
 }
 
+/// Версия работающей программы `X.Y.Z[-pre]` (`zam_core::version::running`).
+fn version() -> &'static str {
+    zam_core::version::running(env!("CARGO_PKG_VERSION"))
+}
+
+/// Разбор аргументов с `--version` вида `zam-server <версия> (<git-хэш>)`; строка версии —
+/// одна на процесс.
+fn cli() -> Cli {
+    let long: &'static str =
+        Box::leak(format!("{} ({})", version(), zam_server::app::GIT_SHA).into_boxed_str());
+    let m = Cli::command().version(long).get_matches();
+    Cli::from_arg_matches(&m).unwrap_or_else(|e| e.exit())
+}
+
 fn main() -> anyhow::Result<()> {
-    let cmd = Cli::parse().cmd;
+    let cmd = cli().cmd;
     // служба — без runtime: диспетчер SCM занимает главный поток, systemctl — синхронно
     if let Cmd::Service { cmd } = cmd {
         if let Err(e) = service_cmd(cmd) {
@@ -529,8 +564,38 @@ async fn async_main(cmd: Cmd) -> anyhow::Result<()> {
         Cmd::Qdrant { cmd } => qdrant_cmd(cmd).await,
         Cmd::Models { cmd } => models_cmd(cmd).await,
         Cmd::Cuda { cmd } => cuda_cmd(cmd).await,
+        Cmd::Update { cmd } => update_cmd(cmd).await,
         Cmd::Service { .. } => unreachable!("служба обрабатывается до runtime"),
         Cmd::DocWorker { .. } => unreachable!("рабочий процесс обрабатывается до runtime"),
+    }
+}
+
+async fn update_cmd(cmd: UpdateCmd) -> anyhow::Result<()> {
+    use zam_server::update::{self, checker::UpdateChecker};
+    match cmd {
+        UpdateCmd::Check { opts, json } => {
+            // каталог данных не нужен: только `[update]`
+            let cfg = load_config(opts)?;
+            let flavor = update::flavor(&zam_server::qdrant::exe_dir()?);
+            let platform = zam_core::version::PLATFORM;
+            let checker = UpdateChecker::for_running(&cfg.update, version(), platform, flavor);
+            let view = match checker.check_now().await {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("ошибка: {e}");
+                    std::process::exit(1);
+                }
+            };
+            if json {
+                println!("{}", serde_json::to_string(&view)?);
+            } else {
+                println!("{}", view.text(version(), platform, flavor));
+            }
+            if view.error.is_some() {
+                std::process::exit(1);
+            }
+            Ok(())
+        }
     }
 }
 
