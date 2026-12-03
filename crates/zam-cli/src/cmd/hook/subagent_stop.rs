@@ -145,6 +145,9 @@ pub struct SubTask {
     #[serde(default)]
     pub agent_type: String,
     pub task: String,
+    /// Заголовок задачи (`description` вызова делегирования, M8.8.3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
 }
 
 fn task_path(env: &Env, child: &str) -> PathBuf {
@@ -162,8 +165,8 @@ fn done_path(env: &Env, parent: &str) -> PathBuf {
 }
 
 /// Задача субагента для `subagent-stop` (её берёт из очереди запусков `subagent-start`):
-/// `subtask-<сессия субагента>.json`. Пустая задача не пишется.
-pub fn save_task(env: &Env, child: &str, agent_type: &str, task: &str) {
+/// `subtask-<сессия субагента>.json` (с заголовком задачи, если он есть). Пустая задача не пишется.
+pub fn save_task(env: &Env, child: &str, agent_type: &str, task: &str, title: Option<&str>) {
     if task.trim().is_empty() {
         return;
     }
@@ -172,6 +175,7 @@ pub fn save_task(env: &Env, child: &str, agent_type: &str, task: &str) {
         at: Timestamp::now(),
         agent_type: agent_type.to_string(),
         task: task.to_string(),
+        title: title.map(str::to_string),
     };
     if let Err(e) = cache::write_json_file(&task_path(env, child), &t) {
         env.log(&format!("задача субагента: {e}"));
@@ -278,9 +282,11 @@ pub fn run(env: &Env, inp: &Input, s: &Settings) -> Output {
     }
     // задача: от `subagent-start`, иначе очередь запусков (не возвращается: возврат к записи —
     // тот же субагент, задача ему уже не нужна), иначе первый запрос журнала
-    let task = started.map(|t| t.task).or_else(|| {
-        cache::take_spawn(env, parent, agent_type.as_deref().unwrap_or_default()).map(|x| x.task)
-    });
+    let (task, title) = match started {
+        Some(t) => (Some(t.task), t.title),
+        None => cache::take_spawn(env, parent, agent_type.as_deref().unwrap_or_default())
+            .map_or((None, None), |x| (Some(x.task), x.title)),
+    };
     let transcript = if s.session_snapshot() {
         kimi_wire
             .clone()
@@ -292,6 +298,7 @@ pub fn run(env: &Env, inp: &Input, s: &Settings) -> Output {
         agent_id: agent_id.clone(),
         agent_type: agent_type.clone(),
         task: task.clone(),
+        title: title.clone(),
         last_message: last.clone(),
         actions: None,
         source: SubagentSource::SubagentStop,
@@ -313,7 +320,13 @@ pub fn run(env: &Env, inp: &Input, s: &Settings) -> Output {
             cache::write_shown(env, &child, &sh);
             // задача — обратно: следующий `SubagentStop` этого субагента её найдёт
             if let Some(t) = &task {
-                save_task(env, &child, agent_type.as_deref().unwrap_or_default(), t);
+                save_task(
+                    env,
+                    &child,
+                    agent_type.as_deref().unwrap_or_default(),
+                    t,
+                    title.as_deref(),
+                );
             }
             env.log(&format!(
                 "subagent-stop: возврат к записи ({actions} действий, записей нет)"
@@ -349,7 +362,13 @@ pub fn run(env: &Env, inp: &Input, s: &Settings) -> Output {
     {
         cache::flush_tokens(env, &client, &child);
     }
-    let lines = handoff_lines(&snap.data, &child, min, writes, stored);
+    let lines = handoff_lines(
+        &snap.data,
+        &child,
+        min,
+        writes,
+        stored.then(|| read_cmd(env.agent)),
+    );
     let done = Done {
         key,
         agent_id,
@@ -457,13 +476,31 @@ fn list(items: &[String], n: usize) -> String {
     out
 }
 
-/// Строки итога родителю (M8.8 §3): тип и задача; изменённые файлы (до 5), сколько прочитано,
-/// записи памяти (до 3), первая неудачная команда, ссылка на полный разбор `memory_read
-/// s:<сессия>` (`linked` — снимок на сервере); только то, чего нет в тексте результата
-/// инструмента. Субагент без записей (`writes` — по журналу субагента и журналу событий его
-/// сессии), сделавший не меньше `min` действий, — и строка «не записал находки». Всё — не больше
-/// [`LINE_TOKENS`]: при нехватке сокращаются списки.
-pub fn handoff_lines(d: &SnapshotData, child: &str, min: u32, writes: u32, linked: bool) -> String {
+/// Команда чтения полного итога в строке родителю: у Kimi Code — `zam read` (MCP `zam init` ему
+/// не ставит, голую ссылку `s:` он не открывал — замер M8.8 §8, M8.8.3), у прочих — `memory_read`
+/// (MCP).
+pub fn read_cmd(agent: Agent) -> &'static str {
+    if agent == Agent::Kimi {
+        "zam read"
+    } else {
+        "memory_read"
+    }
+}
+
+/// Строки итога родителю (M8.8 §3): тип и задача (её заголовок, если есть — M8.8.3); изменённые
+/// файлы (до 5), сколько прочитано, записи памяти (до 3), первая неудачная команда, ссылка на
+/// полный разбор `<link> s:<сессия>` (`link` — команда чтения, [`read_cmd`]; есть, только если
+/// снимок на сервере); только то, чего нет в тексте результата инструмента. Субагент без записей
+/// (`writes` — по журналу субагента и журналу событий его сессии), сделавший не меньше `min`
+/// действий, — и строка «не записал находки». Всё — не больше [`LINE_TOKENS`]: при нехватке
+/// сокращаются списки.
+pub fn handoff_lines(
+    d: &SnapshotData,
+    child: &str,
+    min: u32,
+    writes: u32,
+    link: Option<&str>,
+) -> String {
     let sub = d.subagent.clone().unwrap_or_default();
     let failed: Option<String> = d
         .commands
@@ -481,7 +518,12 @@ pub fn handoff_lines(d: &SnapshotData, child: &str, min: u32, writes: u32, linke
             h.push(' ');
             h.push_str(ty);
         }
-        if let Some(t) = sub.task.as_deref().filter(|t| !t.trim().is_empty()) {
+        if let Some(t) = sub
+            .title
+            .as_deref()
+            .or(sub.task.as_deref())
+            .filter(|t| !t.trim().is_empty())
+        {
             h.push_str(&format!(" («{}»)", clip(t, TASK_LINE_CHARS)));
         }
         h
@@ -506,8 +548,8 @@ pub fn handoff_lines(d: &SnapshotData, child: &str, min: u32, writes: u32, linke
             line.push_str(&parts.join("; "));
         }
         line.push('.');
-        if linked {
-            line.push_str(&format!(" Полный разбор — memory_read s:{child}."));
+        if let Some(cmd) = link {
+            line.push_str(&format!(" Полный разбор — {cmd} s:{child}."));
         }
         line
     };
@@ -744,6 +786,7 @@ fn fallback(
         .or_else(|| r.as_str().map(str::to_string))
         .filter(|t| !t.trim().is_empty());
     let task = inp.tool_input("prompt").map(str::to_string);
+    let title = super::pre_tool::spawn_title(inp);
     let agent_type = inp
         .tool_input("subagent_type")
         .map(str::trim)
@@ -758,6 +801,7 @@ fn fallback(
         agent_id: agent_id.clone(),
         agent_type: Some(agent_type.clone()),
         task,
+        title,
         last_message: text,
         actions: number(
             r,
@@ -800,7 +844,7 @@ fn fallback(
         "agent": env.agent.name(),
         "solution": env.solution.as_ref().map(|x| x.id.clone()),
     });
-    let lines = handoff_lines(&snap.data, &child, s.subagent_min_actions(), writes, false);
+    let lines = handoff_lines(&snap.data, &child, s.subagent_min_actions(), writes, None);
     // строка без новых сведений (ни файлов, ни ошибок, ни записей) — тишина: итог агент видит
     let informative = !snap.data.files.is_empty()
         || !snap.data.commands.is_empty()
@@ -924,7 +968,7 @@ mod tests {
     #[test]
     fn lines_with_everything() {
         let d = data(7, vec![format!("i:{A}")]);
-        let l = handoff_lines(&d, "s1:a7", 20, 1, true);
+        let l = handoff_lines(&d, "s1:a7", 20, 1, Some("memory_read"));
         assert_eq!(
             l,
             format!(
@@ -936,17 +980,31 @@ mod tests {
         assert!(approx_tokens(&l) <= LINE_TOKENS);
     }
 
+    /// M8.8.3: заголовок задачи — вместо её начала; у Kimi Code — `zam read s:`.
+    #[test]
+    fn lines_title_and_read_cmd() {
+        let mut d = data(7, vec![format!("i:{A}")]);
+        d.subagent.as_mut().unwrap().title = Some("Разбор журнала".into());
+        let l = handoff_lines(&d, "s1:a7", 20, 1, Some(read_cmd(Agent::Kimi)));
+        assert!(
+            l.starts_with("ZeroAIMemory: итог субагента Explore («Разбор журнала»):"),
+            "{l}"
+        );
+        assert!(l.ends_with(" Полный разбор — zam read s:s1:a7."), "{l}");
+        assert_eq!(read_cmd(Agent::Claude), "memory_read");
+    }
+
     #[test]
     fn no_writes_line_after_many_actions() {
-        let l = handoff_lines(&data(25, vec![]), "s1:a7", 20, 0, false);
+        let l = handoff_lines(&data(25, vec![]), "s1:a7", 20, 0, None);
         let (first, second) = l.split_once('\n').unwrap();
         assert!(!first.contains("memory_read s:"), "{first}");
         assert_eq!(second, no_writes_line(25));
         assert!(approx_tokens(&l) <= LINE_TOKENS, "{}", approx_tokens(&l));
         // меньше порога — без строки
-        assert!(!handoff_lines(&data(19, vec![]), "s1:a7", 20, 0, false).contains('\n'));
+        assert!(!handoff_lines(&data(19, vec![]), "s1:a7", 20, 0, None).contains('\n'));
         // записи по журналу событий сессии субагента — без строки
-        assert!(!handoff_lines(&data(25, vec![]), "s1:a7", 20, 2, false).contains('\n'));
+        assert!(!handoff_lines(&data(25, vec![]), "s1:a7", 20, 2, None).contains('\n'));
     }
 
     #[test]
@@ -955,7 +1013,7 @@ mod tests {
         d.files = (0..30)
             .map(|i| format!("crates/zam-cli/src/cmd/hook/very_long_module_name_{i}.rs"))
             .collect();
-        let l = handoff_lines(&d, &"x".repeat(100), 20, 0, true);
+        let l = handoff_lines(&d, &"x".repeat(100), 20, 0, Some("memory_read"));
         assert!(approx_tokens(&l) <= LINE_TOKENS + 40, "{l}");
         assert!(l.contains("не записал находки"), "{l}");
     }

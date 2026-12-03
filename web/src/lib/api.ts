@@ -2128,6 +2128,8 @@ export interface SessionSnapshot {
 export interface SubagentData {
   agent_type?: string;
   task?: string;
+  /** Заголовок задачи — `description` вызова делегирования (M8.8.3); у прежних снимков нет. */
+  title?: string;
   result?: string;
   files_read: string[];
   entries: string[];

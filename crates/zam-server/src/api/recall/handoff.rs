@@ -54,7 +54,8 @@ use zam_store::{
 };
 
 use super::super::snapshot::{
-    LIVE_MIN, NOTE, agent_time, block_cost, clip, command_text, field, list_line, remask_data, take,
+    LIVE_MIN, NOTE, agent_time, block_cost, clip, command_text, field, list_line, plain_md,
+    remask_data, take,
 };
 use super::{Deadline, Event, RecallReq, hint_title};
 use crate::api::search::targets::SearchTarget;
@@ -346,8 +347,11 @@ impl SubLine {
             kind: text(sub.agent_type.as_deref())
                 .or_else(|| text(s.session.agent_type.as_deref()))
                 .unwrap_or_default(),
-            task: text(sub.task.as_deref()),
-            result: text(sub.result.as_deref()),
+            // заголовок задачи (`description` вызова, M8.8.3) — суть; задача часто начинается
+            // общими правилами («отвечай на русском…», замер M8.8 §8)
+            task: text(sub.title.as_deref()).or_else(|| text(sub.task.as_deref())),
+            // выдержка — без оформления Markdown: «## Итог …» не съедает начало (M8.8.3)
+            result: text(sub.result.as_deref().map(plain_md).as_deref()),
             files: list(&d.files),
             read: list(&sub.files_read),
             entries: list(&sub.entries),
@@ -396,7 +400,9 @@ impl SubLine {
             }
         }
         if cut && !self.id.is_empty() {
-            parts.push(format!("весь итог: s:{}", self.id));
+            // готовая команда (M8.8.3): агент без MCP (Kimi Code) голую ссылку `s:` не открывал;
+            // у MCP та же ссылка — `memory_read`
+            parts.push(format!("весь итог: zam read s:{}", self.id));
         }
         if !parts.is_empty() {
             out.push_str("; ");
@@ -933,7 +939,7 @@ mod tests {
         assert!(l.contains("файлы: src/a.rs"), "{l}");
         assert!(l.contains("записано: i:01M8T8163DE89BH2AZ985064GB"), "{l}");
         // итог обрезан — ссылка на полный (последней частью)
-        assert!(l.ends_with("; весь итог: s:p:5"), "{l}");
+        assert!(l.ends_with("; весь итог: zam read s:p:5"), "{l}");
         assert!(!p.contains("s:p:3"), "итог целиком — без ссылки: {p}");
         // строк субагентов — три: Explore, «готово 3», «готово 2»; «готово 1» — сверх квоты
         assert_eq!(
@@ -946,6 +952,40 @@ mod tests {
         // сессия без своих строк — блок из строки субагента
         let q = &h.blocks[2];
         assert!(q.contains("субагент Explore: «поиск» → итог q"), "{q}");
+    }
+
+    /// M8.8.3: задача строки — заголовок (`title`), если он есть, а не начало задачи с общими
+    /// правилами; выдержка итога — без оформления Markdown (заголовок, выделение, пункты).
+    #[test]
+    fn subagent_line_title_and_plain_result() {
+        let mut d = sub_data(
+            "Explore",
+            "Отвечай на русском. Задача — только чтение и разбор кода",
+            "## Итог разбора\n\n**Главное:** поле `3` — длительность.\n\n1. второе\n- третье",
+        );
+        d.title = Some("Разбор кода бенча".into());
+        let s = sub("p", 1, "2026-11-30T10:59:00Z", Some(d), Vec::new());
+        let l = SubLine::of(&s).unwrap().fit(usize::MAX).unwrap();
+        assert!(
+            l.starts_with("субагент Explore: «Разбор кода бенча» → "),
+            "{l}"
+        );
+        assert!(!l.contains("Отвечай"), "{l}");
+        assert!(
+            l.contains("→ Итог разбора Главное: поле `3` — длительность. второе третье"),
+            "{l}"
+        );
+        assert!(!l.contains('#') && !l.contains("**"), "{l}");
+        // без заголовка — задача, как раньше
+        let s = sub(
+            "p",
+            2,
+            "2026-11-30T10:59:00Z",
+            Some(sub_data("Plan", "план", "готово")),
+            Vec::new(),
+        );
+        let l = SubLine::of(&s).unwrap().fit(usize::MAX).unwrap();
+        assert_eq!(l, "субагент Plan: «план» → готово");
     }
 
     /// Квота строки субагента: сначала уходит «прочитано», затем «файлы», «записано», потом итог

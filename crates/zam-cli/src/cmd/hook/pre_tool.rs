@@ -69,7 +69,10 @@ pub fn is_spawn_tool(name: &str) -> bool {
 pub const DEFAULT_AGENT_TYPE: &str = "general-purpose";
 
 /// Запуск субагента — в очередь `spawn-<сессия>.json` (§9.4): тип (`subagent_type`; у Codex —
-/// `agent_type`/`role`) и первые 2000 символов задачи (`prompt`; у Codex — `message`/`task`).
+/// `agent_type`/`role`), первые 2000 символов задачи (`prompt`; у Codex — `message`/`task`) и её
+/// заголовок (`description` — Claude Code, Kimi Code; первая строка, до
+/// [`zam_core::snapshot::limits::TITLE_CHARS`] символов; M8.8.3: задача часто начинается
+/// общими правилами, а не сутью — замер M8.8 §8).
 /// Ключи `subagent_start` и `subagent_handoff` оба выключены или нет сессии — ничего.
 fn queue_spawn(env: &Env, inp: &Input, s: &Settings, session: Option<&str>) {
     let Some(id) = session else { return };
@@ -86,6 +89,7 @@ fn queue_spawn(env: &Env, inp: &Input, s: &Settings, session: Option<&str>) {
         .chars()
         .take(super::input::PROMPT_SALVAGE_CHARS)
         .collect();
+    let title = spawn_title(inp);
     cache::push_spawn(
         env,
         id,
@@ -93,8 +97,26 @@ fn queue_spawn(env: &Env, inp: &Input, s: &Settings, session: Option<&str>) {
             at: super::journal::Timestamp::now(),
             agent_type: agent_type.chars().take(128).collect(),
             task,
+            title,
         },
     );
+}
+
+/// Заголовок задачи субагента из входа инструмента делегирования: `description` (Claude Code
+/// `Agent`/`Task`, Kimi Code `Agent`) — первая непустая строка без управляющих символов, до
+/// [`zam_core::snapshot::limits::TITLE_CHARS`] символов; нет — `None`.
+pub fn spawn_title(inp: &Input) -> Option<String> {
+    let t = inp.tool_input("description")?;
+    let line: String = t
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())?
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(zam_core::snapshot::limits::TITLE_CHARS)
+        .collect();
+    let line = line.trim().to_string();
+    (!line.is_empty()).then_some(line)
 }
 
 pub fn run(env: &Env, inp: &Input, s: &Settings) -> Output {

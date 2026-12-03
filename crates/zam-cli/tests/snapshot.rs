@@ -2161,8 +2161,47 @@ fn kimi_subagent_wire_result() {
     assert_eq!(s.data.commands.len(), 1, "{:?}", s.data.commands);
 }
 
+/// M8.8.3: итог субагента до 8000 символов — в пределе снимка (16 КиБ) длинный итог на кириллице
+/// сокращается на избыток (не вдвое), начало и конец на месте; прочитанные файлы остаются.
+#[test]
+fn subagent_long_result_fits_by_excess() {
+    let data = SnapshotData {
+        subagent: Some(zam_core::snapshot::SubagentData {
+            title: Some("Разбор".into()),
+            // кириллица без пробелов: 8000 символов — 16 000 байт, больше предела
+            result: Some(format!("НАЧАЛО {} КОНЕЦ", "и".repeat(9000))),
+            files_read: (0..30)
+                .map(|i| format!("src/module_{i:02}/file_{i:02}.rs"))
+                .collect(),
+            ..Default::default()
+        }),
+        ..SnapshotData::default()
+    };
+    let snap = Snapshot {
+        trigger: SnapTrigger::Stop,
+        agent: AgentKind::Claude,
+        status: SnapStatus::Complete,
+        skipped: 0,
+        session_hint: None,
+        scan_depth_capped: false,
+        format_version: None,
+        data,
+    };
+    let s = snapshot::mask_and_limit(snap, 16 * 1024);
+    let json = serde_json::to_string(&s).unwrap();
+    assert!(json.len() <= 16 * 1024, "{}", json.len());
+    let sub = s.data.subagent.as_ref().unwrap();
+    let r = sub.result.as_deref().unwrap();
+    assert!(r.starts_with("НАЧАЛО") && r.ends_with("КОНЕЦ"), "{r}");
+    // 8000 символов не влезают (кириллица — 2 байта), но итог — больше половины предела
+    let n = r.chars().count();
+    assert!((6000..8000).contains(&n), "{n}");
+    assert_eq!(sub.files_read.len(), 30);
+    assert_eq!(sub.title.as_deref(), Some("Разбор"));
+}
+
 /// M8.8: снимок субагента в пределе — поле `subagent` маскируется (секрет в итоге) и
-/// сокращается (итог — вдвое, списки), снимок укладывается в предел.
+/// сокращается (итог — на избыток, списки), снимок укладывается в предел.
 #[test]
 fn subagent_masked_and_limited() {
     let key = ["sk-", "ant-", "api03-", &"A".repeat(40)].concat();

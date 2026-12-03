@@ -49,6 +49,8 @@ pub struct SubOpts {
     /// Задача из очереди запусков (`pre-tool` на инструменте делегирования); нет — первый запрос
     /// журнала субагента.
     pub task: Option<String>,
+    /// Заголовок задачи (`description` вызова делегирования, M8.8.3); нет — `None`.
+    pub title: Option<String>,
     /// `last_assistant_message` входа `SubagentStop` или текст ответа инструмента делегирования.
     pub last_message: Option<String>,
     /// Действий по источнику без журнала (`totalToolUseCount` ответа `Agent`).
@@ -217,6 +219,7 @@ pub fn complete(data: &mut SnapshotData, o: &SubOpts) {
     sub.task = nonempty(&o.task)
         .or(sub.task)
         .or_else(|| data.prompts.first().cloned());
+    sub.title = nonempty(&o.title).or(sub.title);
     if sub.result.is_none() {
         sub.result = nonempty(&o.last_message);
     }

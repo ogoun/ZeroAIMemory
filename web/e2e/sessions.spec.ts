@@ -371,6 +371,7 @@ async function seedSubagentResults(rc: APIRequestContext, parent: string, script
     subagent: {
       agent_type: 'Explore',
       task: 'найди все вызовы needle',
+      title: `Поиск needle ${script}`,
       result: `Нашёл 3 места ${script}: src/a.rs:10, src/b.rs:20.`,
       files_read: ['src/a.rs', 'src/b.rs'],
       entries: [`n:${note}`],
@@ -407,6 +408,8 @@ test('session_subagent_results', async ({ page, playwright }) => {
   const a1 = subs.locator(`[data-subagent="${parent}:a1"]`);
   await expect(a1.locator('h4')).toContainText('Explore');
   await expect(a1.locator('[data-part="task"]')).toHaveText('найди все вызовы needle');
+  // заголовок задачи (M8.8.3) — текстом, над задачей
+  await expect(a1.locator('[data-part="title"]')).toHaveText(`Поиск needle ${script}`);
   await expect(a1.locator('[data-part="result"]')).toHaveText(`Нашёл 3 места ${script}: src/a.rs:10, src/b.rs:20.`);
   await expect(a1.locator('[data-part="source"]')).toContainText('итог при завершении субагента · действий 12');
   await expect(a1.locator('[data-part="files"]')).toHaveText('src/found.rs');
@@ -418,6 +421,7 @@ test('session_subagent_results', async ({ page, playwright }) => {
   const b1 = subs.locator(`[data-subagent="${parent}:a1:b1"]`);
   await expect(b1).toContainText(`субагент сессии ${parent}:a1`);
   await expect(b1.locator('[data-part="result"]')).toHaveText('вложенный итог');
+  await expect(b1.locator('[data-part="title"]')).toHaveCount(0);
   await expect(subs.locator('script')).toHaveCount(0);
   expect(await page.evaluate(() => (window as unknown as { __zamXss?: number }).__zamXss)).toBeUndefined();
   await page.screenshot({ path: `${screens}sessions-subagent-results.png`, fullPage: true });

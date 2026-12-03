@@ -89,8 +89,26 @@ pub mod limits {
     pub const AGENT_TYPE_CHARS: usize = 64;
     /// Символов задачи субагента (как у запроса человека).
     pub const TASK_CHARS: usize = 500;
-    /// Символов итога субагента: при обрезке остаются начало и конец.
-    pub const RESULT_CHARS: usize = 2000;
+    /// Символов заголовка задачи субагента (`description` вызова делегирования, M8.8.3).
+    pub const TITLE_CHARS: usize = 120;
+    /// Символов итога субагента: при обрезке остаются начало и конец. До M8.8.3 — 2000: итог в
+    /// 6–12 тыс. символов терял середину, а с ней — главное (замер M8.8 §8); снимок по-прежнему не
+    /// больше `snapshot.max_bytes` — лишнее итога клиент срезает под предел.
+    pub const RESULT_CHARS: usize = 8000;
+    /// Символов итога, до которых его сокращают раньше прочитанных файлов при упоре в
+    /// `snapshot.max_bytes` (прежний предел итога: не хуже, чем до M8.8.3).
+    pub const RESULT_KEEP_CHARS: usize = 2000;
+
+    /// Символов итога `r` после среза `over` лишних байт тела снимка (M8.8.3, клиент и сервер —
+    /// сокращение итога на избыток): избыток в символах (байт на символ — по самому итогу;
+    /// JSON-экранирование не меньше байта на байт) с запасом 1/8 и 8 символов — обычно один шаг.
+    /// Всегда меньше числа символов итога при `over > 0`.
+    pub fn result_fit_chars(r: &str, over: usize) -> usize {
+        let chars = r.chars().count();
+        let per_char = r.len() as f64 / chars.max(1) as f64;
+        let cut = (over as f64 / per_char.max(1.0)).ceil() as usize;
+        chars.saturating_sub(cut + cut / 8 + 8)
+    }
     /// Прочитанных субагентом файлов (свежие последними, как у изменённых).
     pub const FILES_READ_MAX: usize = 30;
     /// Записей памяти субагента (id `i:`/`c:`/`k:`/`n:`…).
@@ -129,7 +147,9 @@ impl SubagentSource {
 /// **[решение координатора M8.8]**:
 ///
 /// - `agent_type` — тип субагента; `task` — задача из очереди `spawn` (`pre-tool` на инструменте
-///   делегирования); `result` — последнее сообщение субагента, при обрезке — начало и конец;
+///   делегирования); `title` — её заголовок (`description` вызова: Claude Code, Kimi Code; M8.8.3),
+///   у задачи без заголовка — `None`; `result` — последнее сообщение субагента, при обрезке —
+///   начало и конец;
 /// - `files_read` — прочитанные файлы (относительно корня решения); `entries` — записи памяти,
 ///   которые субагент создал или правил (`i:…`, `c:…`, `k:…`, `n:…`, …);
 /// - `facts` — точные значения из итога (пути, `файл:строка`, id записей, версии, числа) —
@@ -146,6 +166,8 @@ pub struct SubagentData {
     pub agent_type: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<String>,
     #[serde(default)]
@@ -271,6 +293,15 @@ mod tests {
 
     /// M8.8 §2.3: итог субагента — необязательное поле в конце; пустые части опускаются только у
     /// `Option`, источник по умолчанию — `subagent_stop`; без поля JSON прежний.
+    /// Срез итога на избыток: кириллица — 2 байта на символ, запас — 1/8 и 8 символов.
+    #[test]
+    fn result_fit_chars_by_excess() {
+        let r = "и".repeat(1000);
+        assert_eq!(limits::result_fit_chars(&r, 200), 1000 - 100 - 12 - 8);
+        assert_eq!(limits::result_fit_chars("abc", 1), 0);
+        assert!(limits::result_fit_chars(&"a".repeat(50), 1) < 50);
+    }
+
     #[test]
     fn data_subagent_optional() {
         let d = SnapshotData {
@@ -278,6 +309,7 @@ mod tests {
             subagent: Some(SubagentData {
                 agent_type: Some("Explore".into()),
                 task: Some("найди вызовы".into()),
+                title: Some("Вызовы".into()),
                 result: Some("нашёл 3".into()),
                 files_read: vec!["src/b.rs".into()],
                 entries: vec!["i:01M8".into()],
@@ -290,7 +322,7 @@ mod tests {
         let json = serde_json::to_string(&d).unwrap();
         assert_eq!(
             json,
-            r#"{"prompts":[],"files":["src/a.rs"],"commands":[],"subagent":{"agent_type":"Explore","task":"найди вызовы","result":"нашёл 3","files_read":["src/b.rs"],"entries":["i:01M8"],"facts":["src/b.rs:12"],"actions":7,"source":"post_tool"}}"#
+            r#"{"prompts":[],"files":["src/a.rs"],"commands":[],"subagent":{"agent_type":"Explore","task":"найди вызовы","title":"Вызовы","result":"нашёл 3","files_read":["src/b.rs"],"entries":["i:01M8"],"facts":["src/b.rs:12"],"actions":7,"source":"post_tool"}}"#
         );
         assert_eq!(serde_json::from_str::<SnapshotData>(&json).unwrap(), d);
         let bare: SnapshotData = serde_json::from_str(r#"{"subagent":{}}"#).unwrap();
