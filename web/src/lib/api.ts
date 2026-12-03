@@ -1687,6 +1687,8 @@ export interface VaultItem {
     limits?: string;
     notes?: string;
   };
+  /** Есть ли значение (по шифротексту, без расшифровки): у окружения без значения — `false`. */
+  has_value?: boolean;
   rev: number;
   author: AuthorView;
   created_at: string;

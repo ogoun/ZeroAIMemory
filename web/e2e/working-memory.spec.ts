@@ -379,9 +379,11 @@ test('vault_host_fields', async ({ page }) => {
   await expect(fields).toContainText('10.0.0.7:22');
   await expect(fields).toContainText('2 ядра, 2 ГБ');
   await expect(fields).toContainText('перезагружать только ночью');
-  // секрет у окружения необязателен: «Показать» сообщает, что значения нет
-  await item.getByRole('button', { name: 'Показать' }).click();
-  await expect(item.getByRole('status')).toContainText('Значение не задано');
+  // секрет у окружения необязателен: записи без значения — сразу «не задано», без маски и
+  // «Показать» (маска внушала, что значение скрыто)
+  await expect(item.locator('.no-value')).toContainText('Значение не задано');
+  await expect(item.getByRole('button', { name: 'Показать' })).toHaveCount(0);
+  await expect(item.getByLabel('Значение скрыто')).toHaveCount(0);
   expect(problems, problems.join('\n')).toEqual([]);
 });
 
