@@ -1917,8 +1917,8 @@ vLLM); иначе — рецептом `body_extra` из таблицы «Пос
   - Claude Code — `autoCompactWindow` в `.claude/settings.json` проекта (рядом с хуками);
   - Codex — в `.codex/config.toml` проекта: `model_auto_compact_token_limit` (порог посреди хода),
     `model_post_turn_compact_threshold_percent` (сжатие после ответа: 30 % окна 500 тыс. у
-    `auto`) и `compact_prompt` (сводка короткая, состояние — в памяти); Codex читает файл в
-    доверенном проекте;
+    `auto`) и `compact_prompt` (сводка короткая, состояние — в памяти; действует, когда Codex сжимает сам — у провайдера без удалённого сжатия: у моделей OpenAI сводку строит сервер OpenAI, и эта инструкция не применяется);
+    Codex читает файл в доверенном проекте;
   - Kimi Code — `max_input_size` модели `default_model` в `[models."<модель>".overrides]`
     пользовательского `~/.kimi-code/config.toml`. Файл общий для всех проектов, поэтому `zam init`
     спрашивает отдельно (или `--yes`) и сохраняет копию `config.toml.bak-zam`; модели

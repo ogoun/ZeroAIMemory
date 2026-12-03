@@ -38,7 +38,8 @@
 //! просьба описать фактическое состояние работы, а не этот шаг, и первым делом после сжатия
 //! обновить задачу; старый сервер без `updated_at` — прежний текст.
 //! У Codex и Kimi Code на `PreCompact` — пусто (Codex берёт инструкцию из `compact_prompt`
-//! проектного `.codex/config.toml`, его пишет `zam init --compact`).
+//! проектного `.codex/config.toml`, его пишет `zam init --compact`; только при локальном
+//! сжатии — у провайдера с удалённым сжатием, как OpenAI, сводку строит сервер).
 //! M4.5: `PreCompact` пишет в журнал сессии `Ev::Compact {trigger}` (ключ `session_journal`);
 //! на `Stop` и `PreCompact` очередь изменённых файлов сессии уходит `POST /files/changed`
 //! параллельно с `GET /sessions/{id}` в том же бюджете ([`cache::flush_changed`]).

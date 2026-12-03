@@ -2169,7 +2169,10 @@ Stop / PreCompact ────────────────▶ hook check
   `in_progress`/`blocked` строкой с `next_step` из `GET /sessions/{id}` (`claimed_tasks[].next_step`
   — с M8.5, с маской секретов; без `next_step` — «в сводке назови её следующий шаг»); сервер не
   ответил — без строк задач. Codex — `compact_prompt` проектного `.codex/config.toml`
-  (`zam init --compact`, §14.1); Kimi Code вывод `PreCompact` не читает.
+  (`zam init --compact`, §14.1) **[уточнение 2026-12-03: только при локальном сжатии — у
+  провайдера с удалённым сжатием (OpenAI) сводку строит сервер, инструкция не применяется;
+  сверено по исходникам Codex 0.171, `session/turn.rs` `run_auto_compact`]**; Kimi Code
+  вывод `PreCompact` не читает.
 - **Подсказка о контексте** (`zam hook prompt`, `cmd/hook/context_hint.rs`): оценка — последняя
   запись о токенах в хвосте журнала агента (до 1 МиБ; Claude Code — `message.usage` ответа без
   субагентов: вход, создание и чтение кэша, выход; Codex — `token_count`; Kimi Code —
@@ -3011,7 +3014,8 @@ text, data}], errors, warnings}`: `data_dir` (лок — `info` с pid; приз
   `model_post_turn_compact_threshold_percent` (сжатие после ответа; доля окна 500 тыс. модели по
   умолчанию, 1–95 %, у `auto` — 30) и `compact_prompt` (инструкция сводки на языке `--lang`:
   сводка короткая, состояние работы — в памяти, ссылки `k:…`/`i:…`/`c:…`/`n:…`, пути и команды —
-  дословно); `toml_edit` с сохранением оформления, прочих ключей, BOM и CRLF; файл — в
+  дословно; действует только при локальном сжатии Codex — у провайдера с удалённым сжатием
+  (OpenAI) сводку строит сервер, **[уточнение 2026-12-03]**); пороги действуют при любом; `toml_edit` с сохранением оформления, прочих ключей, BOM и CRLF; файл — в
   подтверждении и `--exclude-local`, как прочие файлы агента.
 - **Kimi Code** — `max_input_size` в `[models."<alias>".overrides]` пользовательского `config.toml`
   (`alias` — `default_model` файла): файл общий для всех проектов — отдельный вопрос (или

@@ -13,7 +13,9 @@
 //!   проекта) — `model_auto_compact_token_limit` (сжатие посреди хода), `model_post_turn_compact_
 //!   threshold_percent` (сжатие после ответа, если контекст не меньше этой доли окна; доля — от
 //!   окна [`CODEX_WINDOW`] модели gpt-6.2-sol) и `compact_prompt` (инструкция сводки,
-//!   [`codex_prompt`]); правка `toml_edit` с сохранением оформления, прочие ключи и таблицы —
+//!   [`codex_prompt`]; Codex 0.171 берёт её только при локальном сжатии — у провайдера с
+//!   удалённым сжатием, как OpenAI, сводку строит сервер, пороги же действуют всегда:
+//!   `session/turn.rs` `run_auto_compact`, сверено 2026-12-03); правка `toml_edit` с сохранением оформления, прочие ключи и таблицы —
 //!   байт в байт; BOM и CRLF сохраняются.
 //! - **Kimi Code** ([`kimi_merge`]): `max_input_size` в `[models."<alias>".overrides]`
 //!   **пользовательского** `config.toml` (общий для всех проектов; `alias` — `default_model`
