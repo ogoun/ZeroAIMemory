@@ -1,0 +1,687 @@
+//! `zam update` — самообновление клиента с сервера (M8.9 §6.2).
+//!
+//! Ход ([`run`]):
+//! 1. Адрес и токен — как у прочих команд (`locate`: флаги, `ZAM_URL`, блок в CLAUDE.md/AGENTS.md,
+//!    `~/.zeroaimemory/config.toml`), прокси — как у прочих команд (`client::agent`). Токен не
+//!    нужен (`/health` и `/downloads` открыты): найден — шлётся, нет — запрос без
+//!    `Authorization`.
+//! 2. Версия сервера — `GET /api/v1/health`; не новее своей ([`client::client_version`]) — «zam X
+//!    актуален (сервер Y)», код 0: клиент новее сервера не понижается. `--check` на этом
+//!    заканчивается: есть новая — «доступна Y: zam update», код 0.
+//! 3. Сборка разработчика ([`is_dev_build`]) — отказ, код 1; `--force` — обновить всё равно.
+//! 4. Замок `~/.zeroaimemory/update.lock` ([`state::lock`]); занят — «обновление уже идёт», код
+//!    0. Отложенные копии прошлых обновлений (Windows) — удалить ([`replace::cleanup_old`]).
+//! 5. `GET /downloads/zam/<платформа>` → `<каталог exe>/zam.new[.exe]` ([`replace::new_path`]) не
+//!    больше 64 МиБ — и по `Content-Length`, и по прочитанному; сверка SHA-256 с `X-Zam-Sha256`
+//!    (нет заголовка — отказ); проба `zam.new --version` (срок 10 с, без тестовой подмены версии
+//!    вызывающего — `TEST_VERSION_ENV` снимается): версия новее своей.
+//! 6. Замена ([`replace::install_new`]: Linux — `rename` поверх, Windows — работающий exe в
+//!    `zam.old.exe`).
+//! 7. Итог — `update.json` ([`state::UpdateRecord`]) и строка «zam обновлён: X → Y».
+//!
+//! Любой отказ после взятия замка — `zam.new` удалён, старый `zam` не тронут, `update.json`
+//! `ok: false` с причиной простыми словами, код 1. Сбой до версии сервера (нет адреса, сервер
+//! недоступен) — обычные коды `zam` (1, 2) без `update.json`: цели обновления ещё нет.
+//!
+//! Режимы: `--json` — итог одним объектом `{status, client, server, to?, error?}` (`status`:
+//! `up_to_date`, `available`, `updated`, `busy`, `dev_build`, `failed`); `--background` —
+//! служебный режим хука `session-start` (§6.3): без вывода, всегда код 0, итог — только в
+//! `update.json` с `reported: false` (строку человеку покажет хук); у запуска человеком
+//! `reported: true` — итог он видел сам **[решение исполнителя M8.9]**.
+//!
+//! Классы причин для строки хука «не удалось обновить zam до Y (<класс>)» — [`error_class`] по
+//! началу текста причины; тексты причин строит этот модуль из констант `E_*`.
+pub mod replace;
+pub mod state;
+
+use std::io::{Read, Write};
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use ureq::RequestBuilder;
+use zam_core::version::{self, PLATFORM, SHA256_HEADER, TEST_VERSION_ENV, Version};
+
+use super::{NO_URL, emit, emit_json, home_dir, zam_env};
+use crate::client::{self, CliError, EXIT_UNREACHABLE, Timeouts};
+use crate::locate::{self, Flags};
+
+/// Предел размера загружаемого `zam`, байт (§6.2 п. 5).
+pub const DOWNLOAD_MAX: u64 = 64 * 1024 * 1024;
+
+/// Срок пробы `zam.new --version` (§6.2 п. 5).
+const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Предел читаемого вывода пробы, байт (строка версии — десятки байт).
+const PROBE_OUT_MAX: u64 = 4096;
+
+/// Предел тела `/health`, байт.
+const HEALTH_MAX: u64 = 1024 * 1024;
+
+/// Код выхода сбоя обновления и отказа сборке разработчика (решение контроллера задачи 5 M8.9).
+const EXIT_FAILED: u8 = 1;
+
+/// Начала текстов причин отказа ([`error_class`]): сеть.
+const E_NET: &str = "нет связи с сервером";
+const E_HTTP: &str = "сервер ответил HTTP";
+/// Контрольная сумма.
+const E_NO_SUM: &str = "сервер не сообщил контрольную сумму";
+const E_SUM: &str = "контрольная сумма загруженного zam не совпала с сообщённой сервером";
+/// Версия: проба и сравнение.
+const E_PROBE: &str = "новый zam";
+const E_NOT_NEWER: &str = "версия нового zam";
+/// Замена файла.
+const E_WRITE: &str = "не удалось записать";
+const E_REPLACE: &str = "не удалось заменить";
+
+/// Флаги `zam update`.
+#[derive(Debug, Clone)]
+pub struct UpdateArgs {
+    /// Только проверить (`--check`).
+    pub check: bool,
+    /// Итог JSON (`--json`).
+    pub json: bool,
+    /// Служебный режим хука (`--background`): без вывода, код 0, итог — в `update.json`.
+    pub background: bool,
+    /// Обновить и сборку разработчика (`--force`).
+    pub force: bool,
+    /// Адрес и токен из флагов `--url`, `--token`; нет — как у прочих команд.
+    pub flags: Flags,
+}
+
+/// Итог `zam update`: версии своя (`client`) и сервера (`server`) — как их печатает
+/// [`Version`].
+enum Outcome {
+    UpToDate {
+        client: String,
+        server: String,
+    },
+    Available {
+        client: String,
+        server: String,
+    },
+    DevBuild {
+        client: String,
+        server: String,
+    },
+    Busy {
+        client: String,
+        server: String,
+    },
+    Updated {
+        client: String,
+        server: String,
+        to: String,
+    },
+    Failed {
+        client: String,
+        server: String,
+        error: String,
+    },
+}
+
+/// `zam update` (см. модуль).
+pub fn run(args: UpdateArgs) -> Result<(), CliError> {
+    let res = outcome(&args);
+    if args.background {
+        return Ok(());
+    }
+    show(res?, args.json)
+}
+
+/// Отказ сборке разработчика: что не так и что делать.
+fn dev_build_text() -> String {
+    "zam запущен из каталога сборки (target/debug или target/release) — это сборка \
+     разработчика, обновление пропущено; обновить всё равно: zam update --force"
+        .to_string()
+}
+
+/// Вывод итога: текст — строки §6.2 в stdout, отказы — в stderr с кодом 1; `--json` — объект в
+/// stdout, у отказа — тот же код 1.
+fn show(o: Outcome, as_json: bool) -> Result<(), CliError> {
+    let (status, client, server) = match &o {
+        Outcome::UpToDate { client, server } => ("up_to_date", client, server),
+        Outcome::Available { client, server } => ("available", client, server),
+        Outcome::DevBuild { client, server } => ("dev_build", client, server),
+        Outcome::Busy { client, server } => ("busy", client, server),
+        Outcome::Updated { client, server, .. } => ("updated", client, server),
+        Outcome::Failed { client, server, .. } => ("failed", client, server),
+    };
+    if as_json {
+        let mut v = json!({ "status": status, "client": client, "server": server });
+        match &o {
+            Outcome::Updated { to, .. } => v["to"] = Value::from(to.as_str()),
+            Outcome::Failed { error, .. } => v["error"] = Value::from(error.as_str()),
+            Outcome::DevBuild { .. } => v["error"] = Value::from(dev_build_text()),
+            _ => {}
+        }
+        emit_json(&v)?;
+        return match o {
+            Outcome::Failed { .. } | Outcome::DevBuild { .. } => {
+                Err(CliError::new(EXIT_FAILED, ""))
+            }
+            _ => Ok(()),
+        };
+    }
+    match o {
+        Outcome::UpToDate { client, server } => {
+            emit(format!("zam {client} актуален (сервер {server})\n").as_bytes())
+        }
+        Outcome::Available { server, .. } => {
+            emit(format!("доступна {server}: zam update\n").as_bytes())
+        }
+        Outcome::Busy { .. } => emit("обновление уже идёт\n".as_bytes()),
+        Outcome::Updated { client, to, .. } => {
+            emit(format!("zam обновлён: {client} → {to}\n").as_bytes())
+        }
+        Outcome::DevBuild { .. } => Err(CliError::new(EXIT_FAILED, dev_build_text())),
+        Outcome::Failed { server, error, .. } => Err(CliError::new(
+            EXIT_FAILED,
+            format!("не удалось обновить zam до {server}: {error}"),
+        )),
+    }
+}
+
+/// Ход §6.2 до итога; ошибка — сбой до версии сервера (нет адреса, сервер недоступен, замок не
+/// открывается).
+fn outcome(a: &UpdateArgs) -> Result<Outcome, CliError> {
+    let home = home_dir();
+    let net = Net::resolve(&a.flags, &home)?;
+    let own_text = client::client_version();
+    let own = version::parse(own_text).ok_or_else(|| {
+        CliError::config(format!("версия этого zam не разбирается: «{own_text}»"))
+    })?;
+    let server = net.server_version()?;
+    let (client_s, server_s) = (own.to_string(), server.to_string());
+    if server <= own {
+        return Ok(Outcome::UpToDate {
+            client: client_s,
+            server: server_s,
+        });
+    }
+    if a.check {
+        return Ok(Outcome::Available {
+            client: client_s,
+            server: server_s,
+        });
+    }
+    let exe = std::env::current_exe()
+        .map_err(|e| CliError::config(format!("путь к этому zam неизвестен: {e}")))?;
+    if is_dev_build(&exe) && !a.force {
+        return Ok(Outcome::DevBuild {
+            client: client_s,
+            server: server_s,
+        });
+    }
+    let lock = state::try_lock(&home).map_err(|e| {
+        CliError::config(format!(
+            "замок обновления {} не открывается: {e}",
+            state::lock_path(&home).display()
+        ))
+    })?;
+    let Some(_lock) = lock else {
+        return Ok(Outcome::Busy {
+            client: client_s,
+            server: server_s,
+        });
+    };
+    replace::cleanup_old(&exe);
+    let res = net.install(&exe, &own);
+    let rec = state::UpdateRecord {
+        from: client_s.clone(),
+        to: res
+            .as_ref()
+            .map_or_else(|_| server_s.clone(), Version::to_string),
+        at: zam_core::time::rfc3339_from_secs(i64::try_from(now_secs()).unwrap_or(i64::MAX)),
+        ok: res.is_ok(),
+        error: res.as_ref().err().cloned(),
+        reported: !a.background,
+    };
+    if let Err(e) = state::write(&home, &rec)
+        && !a.background
+    {
+        eprintln!(
+            "примечание: итог не записан в {}: {e}",
+            state::record_path(&home).display()
+        );
+    }
+    Ok(match res {
+        Ok(to) => Outcome::Updated {
+            client: client_s,
+            server: server_s,
+            to: to.to_string(),
+        },
+        Err(error) => Outcome::Failed {
+            client: client_s,
+            server: server_s,
+            error,
+        },
+    })
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Сборка разработчика (§6.2 п. 3): `exe` лежит в `target/debug/` или `target/release/` (или в
+/// их `deps/` — тестовые бинарники cargo). Только эта форма: выше `target` не ищется, каталоги
+/// сборки под другим именем (`target/<триплет>/release`) не считаются. Имена — без учёта
+/// регистра ASCII (пути Windows).
+pub fn is_dev_build(exe: &Path) -> bool {
+    let is = |p: Option<&Path>, names: &[&str]| {
+        p.and_then(Path::file_name)
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| names.iter().any(|w| n.eq_ignore_ascii_case(w)))
+    };
+    let mut dir = exe.parent();
+    if is(dir, &["deps"]) {
+        dir = dir.and_then(Path::parent);
+    }
+    is(dir, &["debug", "release"]) && is(dir.and_then(Path::parent), &["target"])
+}
+
+/// Класс причины отказа обновления для строки человеку (хук `session-start`, §6.3): «сеть»,
+/// «контрольная сумма», «версия», «замена файла» или «прочее» — по началу текста `error` из
+/// `update.json`.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "потребитель — задача 6 M8.9 (автообновление)")
+)]
+pub fn error_class(error: &str) -> &'static str {
+    const CLASSES: [(&str, &str); 8] = [
+        (E_NET, "сеть"),
+        (E_HTTP, "сеть"),
+        (E_NO_SUM, "контрольная сумма"),
+        (E_SUM, "контрольная сумма"),
+        (E_NOT_NEWER, "версия"),
+        (E_PROBE, "версия"),
+        (E_WRITE, "замена файла"),
+        (E_REPLACE, "замена файла"),
+    ];
+    CLASSES
+        .iter()
+        .find(|(p, _)| error.starts_with(p))
+        .map_or("прочее", |(_, c)| c)
+}
+
+/// Сервер обновления: адрес без `/` в конце, токен (если найден) и имя машины.
+struct Net {
+    url: String,
+    token: Option<String>,
+    machine: Option<String>,
+}
+
+impl Net {
+    /// Адрес и токен — как у прочих команд (`locate`); токена может не быть.
+    fn resolve(flags: &Flags, home: &Path) -> Result<Net, CliError> {
+        let cwd = std::env::current_dir().unwrap_or_default();
+        let r = locate::resolve(flags, &zam_env(), &cwd, home).map_err(CliError::config)?;
+        let url = r.url.ok_or_else(|| CliError::config(NO_URL))?;
+        locate::check_url(&url.value).map_err(CliError::config)?;
+        Ok(Net {
+            url: url.value.trim_end_matches('/').to_string(),
+            token: r.token.map(|t| t.value).filter(|t| !t.is_empty()),
+            machine: client::machine_from(|k| std::env::var(k).ok()),
+        })
+    }
+
+    /// Заголовки запроса: клиента ([`client::attribute`]) и токен, если он есть.
+    fn request<B>(&self, rb: RequestBuilder<B>) -> RequestBuilder<B> {
+        let rb = client::attribute(rb, self.machine.as_deref());
+        match &self.token {
+            Some(t) => rb.header("Authorization", format!("Bearer {t}")),
+            None => rb,
+        }
+    }
+
+    /// Версия сервера из `GET /api/v1/health` (`version`).
+    fn server_version(&self) -> Result<Version, CliError> {
+        let unreachable = |what: String| CliError::new(EXIT_UNREACHABLE, what);
+        let agent = client::agent(&self.url, Timeouts::Probe);
+        let mut resp = self
+            .request(agent.get(&format!("{}/api/v1/health", self.url)))
+            .call()
+            .map_err(|e| unreachable(format!("сервер {} недоступен: {e}", self.url)))?;
+        client::note_server_version(&resp);
+        let status = resp.status().as_u16();
+        if status != 200 {
+            return Err(unreachable(format!(
+                "сервер {} ответил HTTP {status} на /health",
+                self.url
+            )));
+        }
+        let body = resp
+            .body_mut()
+            .with_config()
+            .limit(HEALTH_MAX)
+            .read_to_string()
+            .map_err(|e| unreachable(format!("сервер {} недоступен: {e}", self.url)))?;
+        serde_json::from_str::<Value>(&body)
+            .ok()
+            .and_then(|v| v["version"].as_str().and_then(version::parse))
+            .ok_or_else(|| {
+                unreachable(format!(
+                    "сервер {} не сообщил свою версию в /health",
+                    self.url
+                ))
+            })
+    }
+
+    /// Загрузка, сверка и замена (§6.2 пп. 5–6): версия поставленного `zam`; отказ — причина
+    /// простыми словами, загрузка удалена, `exe` не тронут.
+    fn install(&self, exe: &Path, own: &Version) -> Result<Version, String> {
+        let new = replace::new_path(exe);
+        let res = self.fetch(&new).and_then(|()| {
+            let got = probe_version(&new)?;
+            if got <= *own {
+                return Err(format!("{E_NOT_NEWER} ({got}) не новее этой ({own})"));
+            }
+            replace::install_new(exe, &new)
+                .map_err(|e| format!("{E_REPLACE} {}: {e}", exe.display()))?;
+            Ok(got)
+        });
+        if res.is_err() {
+            remove_quietly(&new);
+        }
+        res
+    }
+
+    /// `GET /downloads/zam/<платформа>` в файл `dest` с пределом [`DOWNLOAD_MAX`] и сверкой
+    /// SHA-256 с `X-Zam-Sha256`; на unix файл — `0755`.
+    fn fetch(&self, dest: &Path) -> Result<(), String> {
+        if PLATFORM == "unknown" {
+            return Err("для этой платформы zam не выпускается".into());
+        }
+        let agent = client::agent(&self.url, Timeouts::Transfer);
+        let resp = self
+            .request(agent.get(&format!("{}/downloads/zam/{PLATFORM}", self.url)))
+            .call()
+            .map_err(|e| format!("{E_NET} {}: {e}", self.url))?;
+        client::note_server_version(&resp);
+        match resp.status().as_u16() {
+            200 => {}
+            404 => return Err(format!("на сервере нет zam для {PLATFORM}")),
+            s => return Err(format!("{E_HTTP} {s} на загрузку zam")),
+        }
+        let too_big = || format!("файл zam на сервере больше {} МиБ", DOWNLOAD_MAX >> 20);
+        let len = resp
+            .headers()
+            .get("content-length")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().parse::<u64>().ok());
+        if len.is_some_and(|n| n > DOWNLOAD_MAX) {
+            return Err(too_big());
+        }
+        let want = resp
+            .headers()
+            .get(SHA256_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .map(|v| v.trim().to_ascii_lowercase())
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| E_NO_SUM.to_string())?;
+        remove_quietly(dest);
+        let write_err = |e: std::io::Error| format!("{E_WRITE} {}: {e}", dest.display());
+        let mut file = new_file(dest).map_err(write_err)?;
+        let mut hash = Sha256::new();
+        let mut body = resp.into_body().into_reader();
+        match copy_limited(&mut body, &mut file, &mut hash, DOWNLOAD_MAX) {
+            Ok(_) => {}
+            Err(CopyFail::TooBig) => return Err(too_big()),
+            Err(CopyFail::Read(e)) => {
+                return Err(format!("{E_NET} {}: загрузка оборвалась: {e}", self.url));
+            }
+            Err(CopyFail::Write(e)) => return Err(write_err(e)),
+        }
+        file.sync_all().map_err(write_err)?;
+        drop(file);
+        executable(dest).map_err(write_err)?;
+        let got = format!("{:x}", hash.finalize());
+        if got != want {
+            return Err(format!("{E_SUM} (получено {got}, сервер — {want})"));
+        }
+        Ok(())
+    }
+}
+
+/// Новый файл загрузки: на unix — сразу `0755` (umask может урезать — [`executable`]).
+fn new_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o755);
+    }
+    o.open(path)
+}
+
+/// Права `0755` загрузки до пробы и `rename` (unix); на Windows — ничего.
+fn executable(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+/// Удалить файл, если он есть; на Windows — с повторами до ~1 с (только что запущенный или
+/// записанный exe ненадолго держат антивирус и загрузчик); не вышло — оставить: следующий
+/// `zam update` перезапишет.
+fn remove_quietly(path: &Path) {
+    for i in 0..20 {
+        match std::fs::remove_file(path) {
+            Ok(()) => return,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(_) if cfg!(windows) && i < 19 => std::thread::sleep(Duration::from_millis(50)),
+            Err(_) => return,
+        }
+    }
+}
+
+/// Сбой копирования загрузки ([`copy_limited`]).
+#[derive(Debug)]
+enum CopyFail {
+    /// Прочитано больше предела.
+    TooBig,
+    /// Чтение тела ответа (сеть).
+    Read(std::io::Error),
+    /// Запись файла.
+    Write(std::io::Error),
+}
+
+/// Копия `src` в `dst` с суммой `hash`, не больше `max` байт: больше — [`CopyFail::TooBig`] сразу,
+/// как только прочитанное превысило предел (не дочитывая тело). Число байт.
+fn copy_limited(
+    src: &mut impl Read,
+    dst: &mut impl Write,
+    hash: &mut Sha256,
+    max: u64,
+) -> Result<u64, CopyFail> {
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = match src.read(&mut buf) {
+            Ok(0) => return Ok(total),
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(CopyFail::Read(e)),
+        };
+        total += n as u64;
+        if total > max {
+            return Err(CopyFail::TooBig);
+        }
+        hash.update(&buf[..n]);
+        dst.write_all(&buf[..n]).map_err(CopyFail::Write)?;
+    }
+}
+
+/// Версия загруженного `zam`: `exe --version` («zam X (sha)»: первое слово — имя программы, оно
+/// должно быть `zam`) без тестовой подмены версии вызывающего ([`TEST_VERSION_ENV`]), срок
+/// [`PROBE_TIMEOUT`]; как `probe_version` помощника обновления сервера. На Windows — без окна
+/// консоли (`CREATE_NO_WINDOW`: фоновый запуск хука консоли не имеет).
+fn probe_version(exe: &Path) -> Result<Version, String> {
+    let mut cmd = Command::new(exe);
+    cmd.arg("--version")
+        .env_remove(TEST_VERSION_ENV)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    if let Some(d) = exe.parent() {
+        cmd.current_dir(d);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("{E_PROBE} не запускается: {e}"))?;
+    let mut out = child.stdout.take();
+    let reader = std::thread::spawn(move || {
+        let mut s = String::new();
+        if let Some(o) = out.as_mut() {
+            let _ = o.take(PROBE_OUT_MAX).read_to_string(&mut s);
+        }
+        s
+    });
+    let t0 = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) if t0.elapsed() >= PROBE_TIMEOUT => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "{E_PROBE} не ответил на --version за {} с",
+                    PROBE_TIMEOUT.as_secs()
+                ));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(e) => return Err(format!("{E_PROBE} не запускается: {e}")),
+        }
+    };
+    let text = reader.join().unwrap_or_default();
+    if !status.success() {
+        return Err(format!("{E_PROBE} завершился с ошибкой ({status})"));
+    }
+    parse_version_line(&text).ok_or_else(|| {
+        let line: String = text.lines().next().unwrap_or("").chars().take(80).collect();
+        format!("{E_PROBE} сообщил не версию: «{line}»")
+    })
+}
+
+/// Версия из вывода `zam --version`: первая строка «zam X (sha)»; имя программы — `zam`.
+fn parse_version_line(text: &str) -> Option<Version> {
+    let (name, rest) = text.lines().next()?.trim().split_once(' ')?;
+    (name == "zam").then(|| version::parse(rest)).flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// §6.2 п. 3: только `target/{debug,release}/` и их `deps/`.
+    #[test]
+    fn dev_build_is_target_debug_or_release() {
+        let p = |s: &str| Path::new(s).to_path_buf();
+        for yes in [
+            "/src/zam/target/debug/zam",
+            "/src/zam/target/release/zam",
+            "/src/zam/target/debug/deps/update-0123abcd",
+            r"H:\src\ZeroAIMemory\target\debug\zam.exe",
+            r"H:\src\ZeroAIMemory\Target\Release\zam.exe",
+            "target/debug/zam",
+        ] {
+            let path = p(&yes.replace('\\', std::path::MAIN_SEPARATOR_STR));
+            assert!(is_dev_build(&path), "{yes}");
+        }
+        for no in [
+            "/usr/local/bin/zam",
+            "/opt/zam/debug/zam",
+            "/src/target/x86_64-unknown-linux-gnu/release/zam",
+            "/src/zam/target/tmp/upd-x/w/inst/zam",
+            "/src/zam/target/debug/sub/zam",
+            "/src/zam/target/deps/zam",
+            "zam",
+        ] {
+            assert!(!is_dev_build(&p(no)), "{no}");
+        }
+    }
+
+    /// Предел загрузки — по прочитанному: больше `max` — отказ, не дочитывая; ровно `max` —
+    /// годно, сумма — по всем байтам.
+    #[test]
+    fn copy_limited_counts_bytes() {
+        let max = 200_000;
+        let mut out = Vec::new();
+        let mut h = Sha256::new();
+        let mut src = std::io::repeat(7).take(max);
+        assert_eq!(copy_limited(&mut src, &mut out, &mut h, max).unwrap(), max);
+        assert_eq!(out.len() as u64, max);
+        assert_eq!(
+            format!("{:x}", h.finalize()),
+            format!("{:x}", Sha256::digest(vec![7u8; max as usize]))
+        );
+        // бесконечный поток — отказ на первом же превышении
+        let mut out = Vec::new();
+        let r = copy_limited(&mut std::io::repeat(1), &mut out, &mut Sha256::new(), max);
+        assert!(matches!(r, Err(CopyFail::TooBig)), "{r:?}");
+        assert!(out.len() as u64 <= max);
+    }
+
+    /// Вывод `zam --version`: «zam X (sha)»; чужая программа или не версия — нет.
+    #[test]
+    fn version_line_of_zam_only() {
+        assert_eq!(
+            parse_version_line("zam 0.0.33-m8.9 (abc1234)\n").map(|v| v.to_string()),
+            Some("0.0.33-m8.9".into())
+        );
+        assert_eq!(
+            parse_version_line("zam 0.0.1\r\n").map(|v| v.to_string()),
+            Some("0.0.1".into())
+        );
+        for bad in ["zam-server 0.0.33 (x)", "zam", "zam latest", ""] {
+            assert!(parse_version_line(bad).is_none(), "{bad}");
+        }
+    }
+
+    /// Классы причин §6.3 — по текстам, которые строит модуль.
+    #[test]
+    fn error_classes_follow_messages() {
+        for (msg, class) in [
+            (format!("{E_NET} http://x:7700: обрыв"), "сеть"),
+            (format!("{E_HTTP} 502 на загрузку zam"), "сеть"),
+            (E_NO_SUM.to_string(), "контрольная сумма"),
+            (
+                format!("{E_SUM} (получено a, сервер — b)"),
+                "контрольная сумма",
+            ),
+            (
+                format!("{E_PROBE} не ответил на --version за 10 с"),
+                "версия",
+            ),
+            (
+                format!("{E_NOT_NEWER} (0.0.1) не новее этой (0.0.1)"),
+                "версия",
+            ),
+            (format!("{E_WRITE} /x/zam.new: нет места"), "замена файла"),
+            (
+                format!("{E_REPLACE} /x/zam: отказано в доступе"),
+                "замена файла",
+            ),
+            ("на сервере нет zam для linux-x64".to_string(), "прочее"),
+            ("файл zam на сервере больше 64 МиБ".to_string(), "прочее"),
+        ] {
+            assert_eq!(error_class(&msg), class, "{msg}");
+        }
+    }
+}

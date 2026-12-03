@@ -16,10 +16,15 @@ use client::{CliError, EXIT_INPUT};
 use cmd::Common;
 use locate::Flags;
 
-const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (", env!("ZAM_GIT_SHA"), ")");
+/// Строка `zam --version`: «<версия> (<git-хэш>)»; версия — [`client::client_version`] (M8.9: в
+/// отладочной сборке с тестовой подменой). Одна на процесс.
+fn version_text() -> &'static str {
+    static V: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    V.get_or_init(|| format!("{} ({})", client::client_version(), env!("ZAM_GIT_SHA")))
+}
 
 #[derive(Parser)]
-#[command(name = "zam", version = VERSION, about = "Клиент ZeroAIMemory")]
+#[command(name = "zam", version = version_text(), about = "Клиент ZeroAIMemory")]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -454,6 +459,21 @@ enum Cmd {
     },
     /// stdio-прокси MCP: JSON-RPC построчно со stdin → POST /mcp → stdout
     Mcp {
+        #[command(flatten)]
+        common: Common,
+    },
+    /// Обновить zam до версии сервера: загрузка с сервера, сверка суммы и версии, замена файла
+    /// (итог — ~/.zeroaimemory/update.json)
+    Update {
+        /// Только проверить, есть ли новая версия (код 0)
+        #[arg(long)]
+        check: bool,
+        /// Служебный режим хука: без вывода, итог — только в update.json, код 0
+        #[arg(long)]
+        background: bool,
+        /// Обновить и сборку разработчика (zam из каталога target/debug или target/release)
+        #[arg(long)]
+        force: bool,
         #[command(flatten)]
         common: Common,
     },
@@ -2556,6 +2576,21 @@ fn dispatch(c: Cmd) -> Result<(), CliError> {
         },
         Cmd::Guide { lang, common } => cmd::guide::run(&cmd::connect(&common)?, &lang),
         Cmd::Mcp { common } => cmd::mcp::run(cmd::connect(&common)?),
+        Cmd::Update {
+            check,
+            background,
+            force,
+            common,
+        } => cmd::update::run(cmd::update::UpdateArgs {
+            check,
+            json: common.json,
+            background,
+            force,
+            flags: Flags {
+                url: common.url,
+                token: common.token,
+            },
+        }),
         Cmd::Export {
             note: Some(note),
             format,

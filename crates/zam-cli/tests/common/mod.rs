@@ -36,7 +36,17 @@ pub const PROXY_VARS: [&str; 8] = [
 
 /// `zam` с чистым окружением (см. модуль).
 pub fn zam_cmd() -> Command {
-    let mut c = Command::cargo_bin("zam").unwrap();
+    clean_env(Command::cargo_bin("zam").unwrap())
+}
+
+/// `zam` по пути `exe` (копия «установленного» клиента — тесты `zam update`, M8.9 §6.2) с тем же
+/// чистым окружением, что у [`zam_cmd`].
+pub fn zam_cmd_at(exe: &std::path::Path) -> Command {
+    clean_env(Command::new(exe))
+}
+
+/// Чистое окружение дочернего `zam` (см. модуль).
+fn clean_env(mut c: Command) -> Command {
     for k in PROXY_VARS {
         c.env_remove(k);
     }

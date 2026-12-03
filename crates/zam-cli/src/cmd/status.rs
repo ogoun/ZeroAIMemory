@@ -17,9 +17,11 @@ use crate::client::{EXIT_CONFIG, EXIT_TOKEN, EXIT_UNREACHABLE, Timeouts, agent};
 use crate::locate::{self, Flags, Found};
 use crate::target::Solution;
 
-/// GET; Ok((код, тело)) или текст сетевой ошибки (токен в нём не встречается).
+/// GET; Ok((код, тело)) или текст сетевой ошибки (токен в нём не встречается). Заголовки
+/// клиента (`X-Zam-Client`, `X-Zam-Machine`, M8.9 §6.1) — как у прочих запросов `zam`.
 fn get(agent: &ureq::Agent, url: &str, token: Option<&str>) -> Result<(u16, String), String> {
-    let mut req = agent.get(url);
+    let machine = crate::client::machine_from(|k| std::env::var(k).ok());
+    let mut req = crate::client::attribute(agent.get(url), machine.as_deref());
     if let Some(t) = token {
         req = req.header("Authorization", format!("Bearer {t}"));
     }
@@ -42,9 +44,7 @@ pub fn run(flags: Flags, as_json: bool) -> u8 {
         }
     };
     let Some(url) = r.url else {
-        eprintln!(
-            "не задан адрес сервера: флаг --url, ZAM_URL, блок ZeroAIMemory в CLAUDE.md/AGENTS.md или ~/.zeroaimemory/config.toml"
-        );
+        eprintln!("{}", super::NO_URL);
         return EXIT_CONFIG;
     };
     if let Err(e) = locate::check_url(&url.value) {

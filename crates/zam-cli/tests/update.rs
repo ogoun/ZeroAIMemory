@@ -1,0 +1,404 @@
+//! `zam update` (M8.9 §6.2) против настоящего `zam-server` в процессе тестов; неверная сумма и
+//! её отсутствие — заглушка HTTP ([`stub`]), у настоящего сервера сумма всегда верна.
+//!
+//! Одна сборка играет «старую» и «новую» версию (решение R1 этапа): «установленная» копия
+//! тестового `zam` лежит в своём каталоге (не `target/{debug,release}/` — иначе это сборка
+//! разработчика), её версию задаёт файл-спутник `<копия>.test-version`; сервер и раздаваемый
+//! бинарник — с настоящей версией сборки. Спутник остаётся рядом и после замены, поэтому замена
+//! проверяется по содержимому файла (равно раздаваемому) и по `update.json`, а не по
+//! `--version`. Копия отличается от раздаваемого хвостом-меткой после образа (exe с ним
+//! запускается так же).
+mod common;
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::process::Output;
+use std::sync::OnceLock;
+
+use serde_json::Value;
+use zam_server::build;
+use zam_server::config::ServerConfig;
+
+/// Имя клиента ОС.
+const EXE: &str = if cfg!(windows) { "zam.exe" } else { "zam" };
+/// Загрузка рядом с клиентом (§6.2 п. 5).
+const NEW: &str = if cfg!(windows) {
+    "zam.new.exe"
+} else {
+    "zam.new"
+};
+/// Версия сборки: её сообщают сервер тестов и раздаваемый `zam` (без подмены).
+const V: &str = env!("CARGO_PKG_VERSION");
+/// Хвост «установленной» копии: она отличается от раздаваемого файла.
+const MARK: &[u8] = b"\0zam-update-test-installed-copy";
+
+/// Байты тестового `zam` (раздаёт сервер).
+fn served() -> &'static [u8] {
+    static B: OnceLock<Vec<u8>> = OnceLock::new();
+    B.get_or_init(|| std::fs::read(env!("CARGO_BIN_EXE_zam")).unwrap())
+}
+
+/// Каталог теста (`common::sandbox`): `w` — домашний каталог и cwd `zam`.
+fn tmp(name: &str) -> PathBuf {
+    common::sandbox("upd", name)
+}
+
+/// «Установленная» копия в каталоге `dir`: байты тестового `zam` с [`MARK`], версия — спутник
+/// `version` (нет — настоящая версия сборки). Возвращает путь и байты копии.
+fn install(dir: &Path, version: Option<&str>) -> (PathBuf, Vec<u8>) {
+    std::fs::create_dir_all(dir).unwrap();
+    let exe = dir.join(EXE);
+    let mut bytes = served().to_vec();
+    bytes.extend_from_slice(MARK);
+    std::fs::write(&exe, &bytes).unwrap();
+    if let Some(v) = version {
+        std::fs::write(sidecar(&exe), format!("{v}\n")).unwrap();
+    }
+    (exe, bytes)
+}
+
+/// Файл-спутник подмены версии `<exe>.test-version` (R1).
+fn sidecar(exe: &Path) -> PathBuf {
+    let mut s = exe.as_os_str().to_owned();
+    s.push(".test-version");
+    PathBuf::from(s)
+}
+
+/// Сервер на 127.0.0.1:0 с раздачей `zam` из каталога `bundle` (копия тестового `zam` под
+/// именем клиента своей ОС); адрес. Останавливается с рантаймом теста.
+async fn start(name: &str, root: &Path) -> String {
+    let bundle = root.join("bundle");
+    std::fs::create_dir_all(&bundle).unwrap();
+    std::fs::write(bundle.join(EXE), served()).unwrap();
+    let mut cfg = ServerConfig {
+        data_dir: tmp(&format!("{name}-data")),
+        ..common::server_defaults()
+    };
+    cfg.server.downloads_dir = Some(bundle);
+    let (app, _st, _rep) = build(cfg, Some("pw".into())).await.unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+    url
+}
+
+/// `<exe> update <args>` с домашним каталогом и cwd `home`, переменные — `env`.
+async fn update(exe: &Path, home: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
+    let mut c = common::zam_cmd_at(exe);
+    c.arg("update")
+        .args(args)
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .current_dir(home);
+    for (k, v) in env {
+        c.env(k, v);
+    }
+    tokio::task::spawn_blocking(move || c.output().unwrap())
+        .await
+        .unwrap()
+}
+
+fn out(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stdout).into_owned()
+}
+
+fn err(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stderr).into_owned()
+}
+
+/// `~/.zeroaimemory/update.json` домашнего каталога `home`.
+fn record(home: &Path) -> Option<Value> {
+    let text = std::fs::read_to_string(home.join(".zeroaimemory").join("update.json")).ok()?;
+    Some(serde_json::from_str(&text).unwrap())
+}
+
+/// Клиент не тронут: байты прежние, загрузки рядом нет, отложенной копии (Windows) нет.
+fn untouched(exe: &Path, bytes: &[u8]) {
+    assert!(std::fs::read(exe).unwrap() == bytes, "клиент изменён");
+    let dir = exe.parent().unwrap();
+    assert!(!dir.join(NEW).exists(), "загрузка осталась");
+    assert!(!dir.join("zam.old.exe").exists(), "клиент отложен");
+}
+
+/// §6.2 п. 2: версия сервера не новее своей — «zam X актуален (сервер Y)», код 0, ничего не
+/// загружается; клиент новее сервера не понижается.
+#[tokio::test(flavor = "multi_thread")]
+async fn update_up_to_date_and_client_newer() {
+    let root = tmp("current");
+    let url = start("current", &root).await;
+    let (exe, bytes) = install(&root.join("inst"), None);
+
+    let o = update(&exe, &root, &["--url", &url], &[]).await;
+    assert!(o.status.success(), "{}", err(&o));
+    assert_eq!(out(&o).trim(), format!("zam {V} актуален (сервер {V})"));
+    untouched(&exe, &bytes);
+
+    // клиент новее сервера (подмена версии процесса) — не понижается
+    let o = update(
+        &exe,
+        &root,
+        &["--url", &url],
+        &[("ZAM_TEST_VERSION", "9.9.9")],
+    )
+    .await;
+    assert!(o.status.success(), "{}", err(&o));
+    assert_eq!(out(&o).trim(), format!("zam 9.9.9 актуален (сервер {V})"));
+    untouched(&exe, &bytes);
+    assert!(
+        record(&root).is_none(),
+        "проверка без обновления — без update.json"
+    );
+}
+
+/// §6.2 пп. 5–7: загрузка, сверка суммы и версии, замена работающего exe (Windows — прежний в
+/// `zam.old.exe`), итог в `update.json`; `--background` — без вывода, `reported: false`;
+/// `zam.old*.exe` прошлых обновлений удаляются следующим.
+#[tokio::test(flavor = "multi_thread")]
+async fn update_replaces_exe_and_records() {
+    let root = tmp("replace");
+    let url = start("replace", &root).await;
+    let (exe, old) = install(&root.join("inst"), Some("0.0.1"));
+
+    let o = update(&exe, &root, &["--url", &url], &[]).await;
+    assert!(o.status.success(), "{}", err(&o));
+    assert_eq!(out(&o).trim(), format!("zam обновлён: 0.0.1 → {V}"));
+    assert!(
+        std::fs::read(&exe).unwrap() == served(),
+        "клиент не заменён"
+    );
+    let dir = exe.parent().unwrap();
+    assert!(!dir.join(NEW).exists());
+    if cfg!(windows) {
+        assert!(std::fs::read(dir.join("zam.old.exe")).unwrap() == old);
+    }
+    let r = record(&root).expect("update.json");
+    assert_eq!(r["from"], "0.0.1");
+    assert_eq!(r["to"], V);
+    assert_eq!(r["ok"], true);
+    assert!(r["error"].is_null(), "{r}");
+    assert_eq!(r["reported"], true, "человек видел итог сам");
+    assert!(
+        zam_core::time::unix_secs(r["at"].as_str().unwrap()).is_some(),
+        "{r}"
+    );
+
+    // спутник версии остался (0.0.1) — фоновый запуск обновляет снова; заодно убирает
+    // отложенные копии прошлых обновлений (Windows)
+    let stale = dir.join("zam.old-3.exe");
+    std::fs::write(&stale, b"stale").unwrap();
+    let o = update(&exe, &root, &["--url", &url, "--background"], &[]).await;
+    assert!(o.status.success(), "{}", err(&o));
+    assert!(
+        o.stdout.is_empty() && o.stderr.is_empty(),
+        "{}{}",
+        out(&o),
+        err(&o)
+    );
+    let r = record(&root).expect("update.json");
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["reported"], false, "фоновый итог покажет хук");
+    if cfg!(windows) {
+        assert!(!stale.exists(), "zam.old-3.exe не удалён");
+    }
+    assert!(std::fs::read(&exe).unwrap() == served());
+}
+
+/// §6.2 п. 5: неверная версия загрузки (не новее своей), неверная сумма, сумма не сообщена,
+/// файл больше 64 МиБ — старый `zam` не тронут, загрузка удалена, `update.json` `ok: false` с
+/// причиной, код 1.
+#[tokio::test(flavor = "multi_thread")]
+async fn update_keeps_old_on_bad_sum_or_version() {
+    let root = tmp("bad");
+    let url = start("bad", &root).await;
+
+    // версия: загрузка сообщает 0.0.1 (её спутник) — не новее клиента 0.0.1
+    let (exe, bytes) = install(&root.join("inst"), Some("0.0.1"));
+    std::fs::write(sidecar(&exe.with_file_name(NEW)), "0.0.1").unwrap();
+    let o = update(&exe, &root, &["--url", &url], &[]).await;
+    assert_eq!(o.status.code(), Some(1), "{}{}", out(&o), err(&o));
+    assert!(
+        err(&o).contains(&format!("не удалось обновить zam до {V}")),
+        "{}",
+        err(&o)
+    );
+    assert!(err(&o).contains("не новее"), "{}", err(&o));
+    untouched(&exe, &bytes);
+    let r = record(&root).expect("update.json");
+    assert_eq!(r["ok"], false);
+    assert_eq!(r["from"], "0.0.1");
+    assert_eq!(r["to"], V);
+    assert!(r["error"].as_str().unwrap().contains("не новее"), "{r}");
+
+    // сумма: заглушка сообщает не ту
+    let body = b"not-a-zam-binary".to_vec();
+    let cases: [(Option<String>, Option<u64>, &str); 3] = [
+        (Some("0".repeat(64)), None, "контрольная сумма"),
+        (None, None, "сервер не сообщил контрольную сумму"),
+        (Some("0".repeat(64)), Some(70 * 1024 * 1024), "64 МиБ"),
+    ];
+    for (sha, len, want) in cases {
+        let stub = stub(V, body.clone(), sha, len);
+        let o = update(&exe, &root, &["--url", &stub], &[]).await;
+        assert_eq!(o.status.code(), Some(1), "{want}: {}{}", out(&o), err(&o));
+        assert!(err(&o).contains(want), "{want}: {}", err(&o));
+        untouched(&exe, &bytes);
+        let r = record(&root).expect("update.json");
+        assert_eq!(r["ok"], false, "{r}");
+        assert!(r["error"].as_str().unwrap().contains(want), "{want}: {r}");
+    }
+
+    // фоновый сбой — код 0, без вывода, итог в update.json
+    let stub = stub(V, body, None, None);
+    let o = update(&exe, &root, &["--url", &stub, "--background"], &[]).await;
+    assert!(o.status.success(), "{}", err(&o));
+    assert!(
+        o.stdout.is_empty() && o.stderr.is_empty(),
+        "{}{}",
+        out(&o),
+        err(&o)
+    );
+    let r = record(&root).expect("update.json");
+    assert_eq!(
+        (r["ok"].clone(), r["reported"].clone()),
+        (false.into(), false.into())
+    );
+    untouched(&exe, &bytes);
+}
+
+/// §6.2 п. 3: `zam` из `target/{debug,release}/` — сборка разработчика: отказ, код 1, ничего не
+/// загружается; `--force` — обновить всё равно.
+#[tokio::test(flavor = "multi_thread")]
+async fn update_refuses_dev_build_without_force() {
+    let root = tmp("dev");
+    let url = start("dev", &root).await;
+    let (exe, bytes) = install(&root.join("target").join("debug"), Some("0.0.1"));
+
+    let o = update(&exe, &root, &["--url", &url], &[]).await;
+    assert_eq!(o.status.code(), Some(1), "{}{}", out(&o), err(&o));
+    assert!(err(&o).contains("сборка разработчика"), "{}", err(&o));
+    assert!(err(&o).contains("--force"), "{}", err(&o));
+    untouched(&exe, &bytes);
+    assert!(record(&root).is_none());
+
+    let o = update(&exe, &root, &["--url", &url, "--force"], &[]).await;
+    assert!(o.status.success(), "{}", err(&o));
+    assert_eq!(out(&o).trim(), format!("zam обновлён: 0.0.1 → {V}"));
+    assert!(std::fs::read(&exe).unwrap() == served());
+}
+
+/// `--check` — только проверка (код 0): есть новая — «доступна Y: zam update»; `--json` —
+/// итог JSON; ничего не загружается.
+#[tokio::test(flavor = "multi_thread")]
+async fn update_check_only_json() {
+    let root = tmp("check");
+    let url = start("check", &root).await;
+    let (exe, bytes) = install(&root.join("inst"), Some("0.0.1"));
+
+    let o = update(&exe, &root, &["--url", &url, "--check"], &[]).await;
+    assert!(o.status.success(), "{}", err(&o));
+    assert_eq!(out(&o).trim(), format!("доступна {V}: zam update"));
+
+    let o = update(&exe, &root, &["--url", &url, "--check", "--json"], &[]).await;
+    assert!(o.status.success(), "{}", err(&o));
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(v["status"], "available", "{v}");
+    assert_eq!(v["client"], "0.0.1");
+    assert_eq!(v["server"], V);
+    untouched(&exe, &bytes);
+
+    let o = update(
+        &exe,
+        &root,
+        &["--url", &url, "--check", "--json"],
+        &[("ZAM_TEST_VERSION", V)],
+    )
+    .await;
+    assert!(o.status.success(), "{}", err(&o));
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(v["status"], "up_to_date", "{v}");
+    assert_eq!(v["client"], V);
+    assert!(record(&root).is_none(), "проверка — без update.json");
+    untouched(&exe, &bytes);
+}
+
+/// §6.2 п. 4: замок `~/.zeroaimemory/update.lock` занят — «обновление уже идёт», код 0, клиент
+/// не тронут.
+#[tokio::test(flavor = "multi_thread")]
+async fn update_busy_when_locked() {
+    let root = tmp("busy");
+    let url = start("busy", &root).await;
+    let (exe, bytes) = install(&root.join("inst"), Some("0.0.1"));
+    let dir = root.join(".zeroaimemory");
+    std::fs::create_dir_all(&dir).unwrap();
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join("update.lock"))
+        .unwrap();
+    lock.try_lock().unwrap();
+
+    let o = update(&exe, &root, &["--url", &url], &[]).await;
+    assert!(o.status.success(), "{}", err(&o));
+    assert_eq!(out(&o).trim(), "обновление уже идёт");
+    untouched(&exe, &bytes);
+    drop(lock);
+}
+
+/// Заглушка сервера обновления: `/api/v1/health` — версия `version`; `/downloads/zam/<платформа>`
+/// — тело `body` с суммой `sha` (нет — без заголовка) и `Content-Length` `len` (нет — длина
+/// тела; больше тела — соединение закрывается после тела). Адрес.
+fn stub(version: &'static str, body: Vec<u8>, sha: Option<String>, len: Option<u64>) -> String {
+    use std::io::{BufRead, BufReader, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", l.local_addr().unwrap());
+    let download = format!("/downloads/zam/{}", zam_core::version::PLATFORM);
+    std::thread::spawn(move || {
+        for conn in l.incoming().flatten() {
+            let mut r = BufReader::new(conn.try_clone().unwrap());
+            let mut line = String::new();
+            if r.read_line(&mut line).is_err() {
+                continue;
+            }
+            let path = line.split_whitespace().nth(1).unwrap_or("").to_string();
+            loop {
+                let mut h = String::new();
+                if r.read_line(&mut h).is_err() || h.trim().is_empty() {
+                    break;
+                }
+            }
+            let mut c = conn;
+            let (status, extra, payload) = if path == "/api/v1/health" {
+                let b = format!(r#"{{"status":"ok","version":"{version}"}}"#).into_bytes();
+                (200, String::new(), b)
+            } else if path == download {
+                let mut h = String::new();
+                if let Some(s) = &sha {
+                    h.push_str(&format!("X-Zam-Sha256: {s}\r\n"));
+                }
+                (200, h, body.clone())
+            } else {
+                (404, String::new(), b"{}".to_vec())
+            };
+            let n = if path == download {
+                len.unwrap_or(payload.len() as u64)
+            } else {
+                payload.len() as u64
+            };
+            let _ = write!(
+                c,
+                "HTTP/1.1 {status} X\r\nContent-Type: application/octet-stream\r\nX-Zam-Version: {version}\r\n{extra}Content-Length: {n}\r\nConnection: close\r\n\r\n"
+            );
+            let _ = c.write_all(&payload);
+        }
+    });
+    url
+}

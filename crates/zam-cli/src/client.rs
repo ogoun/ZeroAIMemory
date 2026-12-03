@@ -1,5 +1,9 @@
 //! HTTP-клиент REST API (ureq, без tokio): заголовки атрибуции, разбор problem+json
 //! (RFC 9457) в [`CliError`] с кодом выхода. Токен нигде не печатается.
+//!
+//! Версии в заголовках (M8.9 §6.1): каждый запрос несёт `X-Zam-Client: zam/<версия>
+//! (<платформа>)` ([`attribute`]; версия — [`client_version`]), `X-Zam-Version` каждого ответа
+//! запоминается ([`server_version_seen`]) — по ней хук `session-start` решает, обновлять ли `zam`.
 use std::fmt;
 use std::io::Read;
 use std::time::{Duration, Instant};
@@ -343,6 +347,74 @@ pub fn agent(url: &str, t: Timeouts) -> ureq::Agent {
     ureq::Agent::new_with_config(b.build())
 }
 
+/// Версия этого `zam` (M8.9 §6.1): `zam_core::version::running` — в отладочной сборке с
+/// тестовой подменой (`ZAM_TEST_VERSION`, файл-спутник `<exe>.test-version`, решение R1 этапа).
+pub fn client_version() -> &'static str {
+    zam_core::version::running(env!("CARGO_PKG_VERSION"))
+}
+
+/// Значение `X-Zam-Client` ([`zam_core::version::client_header_value`]); строка, негодная для
+/// заголовка HTTP (подмена версии — любой текст), — `None`: заголовок не шлётся, запрос не
+/// падает. Строится один раз на процесс.
+fn client_header() -> Option<&'static str> {
+    static V: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    V.get_or_init(|| {
+        let v = zam_core::version::client_header_value(client_version());
+        ureq::http::HeaderValue::from_str(&v).is_ok().then_some(v)
+    })
+    .as_deref()
+}
+
+/// Заголовки клиента запроса мимо [`Client`] (`zam update`, `zam status`): `X-Zam-Client` и
+/// `X-Zam-Machine` (`machine`) — сервер ведёт по ним список клиентов (M8.9 §6.1); без токена.
+pub fn attribute<B>(mut rb: RequestBuilder<B>, machine: Option<&str>) -> RequestBuilder<B> {
+    if let Some(v) = client_header() {
+        rb = rb.header(zam_core::version::CLIENT_HEADER, v);
+    }
+    if let Some(m) = machine {
+        rb = rb.header("X-Zam-Machine", m);
+    }
+    rb
+}
+
+/// Предел длины запоминаемой `X-Zam-Version`, символов (решение контроллера задачи 5 M8.9).
+const SERVER_VERSION_MAX: usize = 64;
+
+/// Последняя `X-Zam-Version` ответов этого процесса ([`note_server_version`]).
+static SERVER_VERSION: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Версия сервера из `X-Zam-Version` последнего ответа этого процесса (M8.9 §6.1, §6.3): ответа
+/// с годным заголовком не было — `None`. Значение — как прислал сервер (без пробелов по краям),
+/// разбирается `zam_core::version::parse`.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "потребитель — задача 6 M8.9 (автообновление)")
+)]
+pub fn server_version_seen() -> Option<String> {
+    SERVER_VERSION
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+/// Запоминает `X-Zam-Version` ответа ([`server_version_seen`]); нет заголовка, не UTF-8, длиннее
+/// [`SERVER_VERSION_MAX`] символов или не версия (`zam_core::version::parse`) — прежнее значение
+/// остаётся.
+pub fn note_server_version<B>(resp: &Response<B>) {
+    let Some(v) = resp
+        .headers()
+        .get(zam_core::version::VERSION_HEADER)
+        .and_then(|v| std::str::from_utf8(v.as_bytes()).ok())
+        .map(str::trim)
+    else {
+        return;
+    };
+    if v.chars().count() > SERVER_VERSION_MAX || zam_core::version::parse(v).is_none() {
+        return;
+    }
+    *SERVER_VERSION.lock().unwrap_or_else(|e| e.into_inner()) = Some(v.to_string());
+}
+
 /// Имя машины для `X-Zam-Machine` (финальное ревью M4, M-4): [`zam_core::machine_name`]
 /// (`ZAM_MACHINE`, `COMPUTERNAME`, `HOSTNAME`), на Linux без них — `/etc/hostname` (файл, не
 /// внешний вызов). Тот же порядок, что у `.mcp.json` (`${ZAM_MACHINE:-}`), когда `ZAM_MACHINE`
@@ -459,13 +531,11 @@ impl Client {
         format!("{}/api/v1{path}", self.base)
     }
 
-    /// Заголовки атрибуции и срок запроса ([`Client::timed`]).
+    /// Заголовки атрибуции (с `X-Zam-Client`, M8.9 §6.1) и срок запроса ([`Client::timed`]).
     fn prepare<B>(&self, rb: RequestBuilder<B>) -> Result<RequestBuilder<B>, CliError> {
         let mut rb = self.timed(rb)?;
         rb = rb.header("Authorization", format!("Bearer {}", self.token));
-        if let Some(m) = &self.machine {
-            rb = rb.header("X-Zam-Machine", m.as_str());
-        }
+        rb = attribute(rb, self.machine.as_deref());
         if let Some(s) = &self.solution {
             rb = rb.header("X-Zam-Solution", s.as_str());
         }
@@ -703,12 +773,15 @@ impl Client {
         }
         rb.content_type("application/json")
             .send(body)
+            .inspect(note_server_version)
             .map_err(|e| net_error(&self.base, e))
     }
 
     /// 2xx и 304 (ответ на `If-None-Match`) → ответ; иначе ошибка с кодом выхода по статусу.
+    /// Версия сервера любого ответа — в [`server_version_seen`].
     fn check(&self, r: Result<Response<Body>, ureq::Error>) -> Result<Response<Body>, CliError> {
         let resp = r.map_err(|e| net_error(&self.base, e))?;
+        note_server_version(&resp);
         if resp.status().is_success() || resp.status().as_u16() == 304 {
             return Ok(resp);
         }
@@ -1156,6 +1229,38 @@ mod tests {
         );
         // без переменных — имя из ОС (Linux) или ничего (Windows без COMPUTERNAME)
         assert_eq!(machine_from(env(&[])), os_hostname());
+    }
+
+    /// M8.9 §6.1: `X-Zam-Client` — версия и платформа клиента; `X-Zam-Version` ответа
+    /// запоминается, негодное (не версия, длиннее 64 символов, нет заголовка) — нет. Ответы без
+    /// заголовка версии в процессе юнит-тестов бывают (заглушки), с ним — только здесь.
+    #[test]
+    fn version_headers_sent_and_remembered() {
+        assert_eq!(
+            client_header(),
+            Some(zam_core::version::client_header_value(client_version()).as_str())
+        );
+        assert!(client_header().unwrap().starts_with("zam/"));
+        let resp = |v: Option<&str>| {
+            let mut b = ureq::http::Response::builder();
+            if let Some(v) = v {
+                b = b.header(zam_core::version::VERSION_HEADER, v);
+            }
+            b.body(()).unwrap()
+        };
+        note_server_version(&resp(Some(" 0.0.33-m8.9 ")));
+        assert_eq!(server_version_seen().as_deref(), Some("0.0.33-m8.9"));
+        let long = format!("0.0.1-{}", "a".repeat(60));
+        for bad in [Some("not-a-version"), Some(long.as_str()), None] {
+            note_server_version(&resp(bad));
+            assert_eq!(
+                server_version_seen().as_deref(),
+                Some("0.0.33-m8.9"),
+                "{bad:?}"
+            );
+        }
+        note_server_version(&resp(Some("0.0.34")));
+        assert_eq!(server_version_seen().as_deref(), Some("0.0.34"));
     }
 
     #[test]
