@@ -1,5 +1,6 @@
-//! `zam solution access list|requests|approve|reject|revoke` — управление доступом к
-//! решению владельцем без WebUI (§11.6); `zam solution rename <имя>` — переименование
+//! `zam solution access list|requests|approve|mode|reject|revoke` — управление доступом к
+//! решению владельцем без WebUI (§11.6; `mode` — только смена режима одобренного, у
+//! остальных сервер отвечает 409); `zam solution rename <имя>` — переименование
 //! (`PATCH /solutions/{guid}`, владелец или администратор).
 //!
 //! Решение — `--solution GUID` или `agent_solution_id` ближайшего `solution.toml`.
@@ -18,6 +19,11 @@ pub enum Action {
     /// Только ожидающие запросы.
     Requests,
     Approve {
+        user: String,
+        ro: bool,
+    },
+    /// Только смена режима одобренного участника (`POST …/mode`).
+    Mode {
         user: String,
         ro: bool,
     },
@@ -139,6 +145,11 @@ pub fn run(ctx: &Ctx, flag: Option<&str>, action: &Action) -> Result<(), CliErro
         Action::Approve { user, ro } => (
             user,
             "approve",
+            json!({ "access": if *ro { "ro" } else { "rw" } }),
+        ),
+        Action::Mode { user, ro } => (
+            user,
+            "mode",
             json!({ "access": if *ro { "ro" } else { "rw" } }),
         ),
         Action::Reject { user, reason } => (user, "reject", json!({ "reason": reason })),

@@ -352,6 +352,10 @@ fn service_routes(cfg: &ServerConfig) -> Router<AppState> {
             post(solutions::approve),
         )
         .route(
+            "/api/v1/solutions/{guid}/access/{user}/mode",
+            post(solutions::mode),
+        )
+        .route(
             "/api/v1/solutions/{guid}/access/{user}/reject",
             post(solutions::reject),
         )

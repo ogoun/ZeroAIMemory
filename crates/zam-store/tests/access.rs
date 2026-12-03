@@ -175,6 +175,7 @@ enum Act {
     Approve,
     Reject,
     Revoke,
+    Mode,
 }
 
 #[tokio::test]
@@ -194,6 +195,12 @@ async fn transition_matrix() {
         (Revoked, Act::Approve, Some(Approved)),
         (Revoked, Act::Reject, None),
         (Revoked, Act::Revoke, None),
+        // только смена режима (k:01M8K8HNGZE11SA8Q923C0K01E): отозванного и отклонённого снова
+        // не одобряет
+        (Pending, Act::Mode, None),
+        (Approved, Act::Mode, Some(Approved)),
+        (Rejected, Act::Mode, None),
+        (Revoked, Act::Mode, None),
     ];
     let (_dd, s, owner, _, _) = setup("matrix").await;
     for (i, (from, act, to)) in matrix.into_iter().enumerate() {
@@ -207,6 +214,10 @@ async fn transition_matrix() {
             Act::Approve => s.decide_access(&g, u, approve(Access::Ro), "admin").await,
             Act::Reject => s.decide_access(&g, u, reject(), "admin").await,
             Act::Revoke => s.revoke_access(&g, u, "admin").await,
+            Act::Mode => {
+                s.decide_access(&g, u, AccessDecision::Mode(Access::Ro), "admin")
+                    .await
+            }
         };
         let state = s.list_access(&g).await.unwrap()[0].state;
         match to {
@@ -243,6 +254,8 @@ async fn transition_matrix() {
         s.decide_access(&g, stranger, approve(Access::Rw), "admin")
             .await,
         s.revoke_access(&g, stranger, "admin").await,
+        s.decide_access(&g, stranger, AccessDecision::Mode(Access::Ro), "admin")
+            .await,
     ] {
         assert!(matches!(r, Err(StoreError::NotFound)), "{r:?}");
     }
@@ -303,6 +316,9 @@ async fn audit_rows_written() {
     s.decide_access(&g, member, approve(Access::Ro), "admin")
         .await
         .unwrap();
+    s.decide_access(&g, member, AccessDecision::Mode(Access::Rw), "admin")
+        .await
+        .unwrap();
     s.revoke_access(&g, member, "admin").await.unwrap();
     s.request_access(&g, other, None).await.unwrap();
     s.decide_access(&g, other, reject(), "admin").await.unwrap();
@@ -319,6 +335,7 @@ async fn audit_rows_written() {
             ("solution.access.request", Some(member)),
             ("solution.access.approve", Some(member)),
             ("solution.access.mode", Some(member)),
+            ("solution.access.mode", Some(member)),
             ("solution.access.revoke", Some(member)),
             ("solution.access.request", Some(other)),
             ("solution.access.reject", Some(other)),
@@ -327,7 +344,9 @@ async fn audit_rows_written() {
     assert!(rows.iter().all(|r| r.target.as_deref() == Some(g.as_str())));
     assert_eq!(rows[2].actor, "admin");
     assert_eq!(rows[3].details["access"], "ro");
-    assert_eq!(rows[6].details["reason"], "не сейчас");
+    assert_eq!(rows[4].details["access"], "rw");
+    assert_eq!(rows[4].details["from"], "approved");
+    assert_eq!(rows[7].details["reason"], "не сейчас");
 }
 
 #[tokio::test]

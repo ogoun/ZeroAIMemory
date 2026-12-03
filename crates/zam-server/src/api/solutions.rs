@@ -21,8 +21,10 @@
 //!   и в пространстве решения базы владельца; GUID, роли и доступ не затрагиваются;
 //! - `GET /solutions/{guid}/access` — владелец любым своим токеном или администратор;
 //! - `POST /solutions/{guid}/access/{user}/approve {access?}` (по умолчанию `rw`
-//!   **[решение исполнителя]**), `…/reject {reason?}`, `…/revoke` — `rw`-токен владельца
-//!   или администратор; недопустимый переход → 409.
+//!   **[решение исполнителя]**), `…/mode {access}` (только смена режима одобренного; у
+//!   остальных — 409: устаревшая страница не вернёт доступ отозванному),
+//!   `…/reject {reason?}`, `…/revoke` — `rw`-токен владельца или администратор; недопустимый
+//!   переход → 409.
 //!
 //! GUID — UUID с дефисами, хранится в нижнем регистре; в JSON — `agent_solution_id`.
 use axum::Json;
@@ -441,6 +443,12 @@ struct ApproveBody {
     access: Option<Access>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ModeBody {
+    access: Access,
+}
+
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct RejectBody {
@@ -477,6 +485,29 @@ pub async fn approve(
         )
         .await?;
     tracing::info!(guid = %info.guid, %user, access = access.as_str(), "доступ к решению одобрен");
+    entry_of(&st, &info, user).await
+}
+
+/// `POST /solutions/{guid}/access/{user}/mode {access}` — смена режима одобренного участника;
+/// не одобренный (`pending`, `rejected`, `revoked`) — 409 без изменений.
+pub async fn mode(
+    State(st): State<AppState>,
+    p: Principal,
+    Path((raw, user)): Path<(String, String)>,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let info = managed(&st, &p, &raw, true).await?;
+    let user = parse_id(&user)?;
+    let req: ModeBody = json_body(body)?;
+    st.system
+        .decide_access(
+            &info.guid,
+            user,
+            AccessDecision::Mode(req.access),
+            &decided_by(&p, &info),
+        )
+        .await?;
+    tracing::info!(guid = %info.guid, %user, access = req.access.as_str(), "режим участника решения изменён");
     entry_of(&st, &info, user).await
 }
 

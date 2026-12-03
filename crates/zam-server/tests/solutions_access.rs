@@ -494,6 +494,67 @@ async fn revoke_takes_effect_on_next_request_same_token() {
     );
 }
 
+/// `…/mode {access}` — только смена режима одобренного (k:01M8K8HNGZE11SA8Q923C0K01E): у
+/// ожидающего и отозванного — 409 без изменений (устаревшая страница WebUI не вернёт доступ
+/// отозванному в другой вкладке); тело без `access`, с чужим полем или неизвестным режимом —
+/// 400; посторонний и участник — как у `approve`; аудит `solution.access.mode`.
+#[tokio::test]
+async fn mode_changes_only_approved_member() {
+    let w = world("mode").await;
+    assert_eq!(w.register(&w.a_tok).await.status, StatusCode::CREATED);
+    assert_eq!(
+        w.register(&w.b_tok).await.status,
+        StatusCode::ACCEPTED
+    );
+    let ro = || Some(json!({ "access": "ro" }));
+    let access = format!("/api/v1/solutions/{G}/access");
+    let state = |j: &Value| j["members"][0]["state"].as_str().unwrap().to_string();
+    // ожидающий — 409, запрос ждёт дальше
+    let r = w.decide(&w.a_tok, &w.b_id, "mode", ro()).await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.text());
+    assert_eq!(state(&w.get(&w.a_tok, &access).await.json()), "pending");
+    // одобренный — режим меняется
+    let r = w.decide(&w.a_tok, &w.b_id, "approve", None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let r = w.decide(&w.a_tok, &w.b_id, "mode", ro()).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(r.json()["state"], "approved");
+    assert_eq!(r.json()["access"], "ro");
+    for body in [
+        None,
+        Some(json!({})),
+        Some(json!({ "access": "admin" })),
+        Some(json!({ "access": "rw", "x": 1 })),
+    ] {
+        let r = w.decide(&w.a_tok, &w.b_id, "mode", body.clone()).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{body:?}: {}", r.text());
+    }
+    // участник себе режим не меняет
+    assert_eq!(
+        w.decide(&w.b_tok, &w.b_id, "mode", Some(json!({ "access": "rw" })))
+            .await
+            .status,
+        StatusCode::FORBIDDEN
+    );
+    // отозванный — 409, доступ не возвращается
+    let r = w.decide(&w.a_tok, &w.b_id, "revoke", None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let r = w
+        .decide(&w.a_tok, &w.b_id, "mode", Some(json!({ "access": "rw" })))
+        .await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.text());
+    assert_eq!(state(&w.get(&w.a_tok, &access).await.json()), "revoked");
+    denied(&w.register(&w.b_tok).await, "revoked");
+    let audit = w.audit_actions().await;
+    let modes: Vec<&Value> = audit
+        .iter()
+        .filter(|e| e["action"] == "solution.access.mode")
+        .collect();
+    assert_eq!(modes.len(), 1, "{audit:?}");
+    assert_eq!(modes[0]["user_id"], w.b_id.as_str());
+    assert_eq!(modes[0]["details"]["access"], "ro");
+}
+
 #[tokio::test]
 async fn reject_then_repeat_request_stays_rejected() {
     let w = world("reject").await;
