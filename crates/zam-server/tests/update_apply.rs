@@ -627,6 +627,45 @@ fn apply_panic_ends_failed() {
     ctl.kill();
 }
 
+/// Замок помощника занят (идёт другой помощник): запрос всё равно взят (путь-юнит не
+/// перезапускал бы помощника), его задача — `failed` с причиной; консольная задача — отказ без
+/// записи; GitHub не спрошен, служба не тронута.
+#[test]
+fn apply_busy_lock_fails_request() {
+    let gh = FakeGithub::start();
+    gh.set_releases(vec![release(NEW)]);
+    let st = Stand::new("busy", &gh);
+    let ctl = TestCtl::new(&st, NewStart::Ok);
+    let health = st.health();
+    st.request(NEW, json!({}));
+    std::fs::create_dir_all(st.work()).unwrap();
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(st.work().join(apply::LOCK_FILE))
+        .unwrap();
+    held.try_lock().unwrap();
+    let out = apply::execute(&st.args(Source::Request), &ctl, &health);
+    let Outcome::Job(s) = &out else {
+        panic!("{out:?}")
+    };
+    assert_eq!((s.state, s.job.as_str()), (JobState::Failed, "job-1"));
+    let e = s.error.clone().unwrap_or_default();
+    assert!(e.contains("уже работает"), "{e}");
+    assert_eq!(job::read_status(&st.update_dir()).unwrap(), *s);
+    assert!(!st.update_dir().join(job::REQUEST_FILE).exists());
+    let before = job::read_status(&st.update_dir()).unwrap();
+    let out = apply::execute(&st.args(Source::To(v(NEW))), &ctl, &health);
+    assert!(matches!(out, Outcome::Refused(_)), "{out:?}");
+    assert_eq!(out.exit_code(), 1);
+    assert_eq!(job::read_status(&st.update_dir()).unwrap(), before);
+    assert_eq!(gh.count(), 0, "{:?}", gh.requests());
+    assert_eq!((ctl.starts(), ctl.stops()), (0, 0));
+    drop(held);
+}
+
 /// Статус задачи человеку (`update status`): шаг, версии, время, ошибка и журнал.
 #[test]
 fn status_text_for_human() {

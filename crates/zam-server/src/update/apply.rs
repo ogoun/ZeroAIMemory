@@ -636,10 +636,16 @@ pub fn execute(
     let log = Log::new(&env);
     let _lock = match lock(&env) {
         Ok(Some(l)) => l,
-        Ok(None) => return busy(&env, args, &log),
+        Ok(None) => {
+            let why = "другой помощник обновления уже работает (apply.lock занят)";
+            return not_started(&env, args, &log, why.into());
+        }
         Err(e) => {
-            log.line(&format!("замок {LOCK_FILE} не взят: {e}"));
-            return Outcome::Refused(format!("замок помощника не взят: {e}"));
+            let why = format!(
+                "рабочий каталог или замок помощника {}: {e}",
+                env.work.display()
+            );
+            return not_started(&env, args, &log, why);
         }
     };
     let begun = match begin(&env, args, &log) {
@@ -708,14 +714,22 @@ fn prepare_work(work: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Замок занят — идёт другой помощник. Запрос сервера всё равно берётся (иначе путь-юнит
-/// запускал бы помощника снова и снова); его задача (`requested` этой версии) — `failed`
-/// **[решение исполнителя M8.9]**.
-fn busy(env: &Env, args: &ApplyArgs, log: &Log) -> Outcome {
-    let why = "другой помощник обновления уже работает (apply.lock занят)".to_string();
+/// Задача не начата (замок занят — идёт другой помощник; рабочий каталог или замок недоступны).
+/// Запрос сервера всё равно берётся (иначе путь-юнит запускал бы помощника снова и снова, пока
+/// systemd не остановит его пределом запусков); его задача (`requested` этой версии) — `failed`
+/// с причиной **[решение исполнителя M8.9]**.
+fn not_started(env: &Env, args: &ApplyArgs, log: &Log, why: String) -> Outcome {
     log.line(&why);
-    if args.source == Source::Request
-        && let Ok(Some(req)) = job::take_request(&env.update_dir)
+    let req = if args.source == Source::Request {
+        job::take_request(&env.update_dir).unwrap_or_else(|_| {
+            // неразборный запрос — тоже удалить
+            let _ = std::fs::remove_file(env.update_dir.join(job::REQUEST_FILE));
+            None
+        })
+    } else {
+        None
+    };
+    if let Some(req) = req
         && let Some(mut s) = job::read_status(&env.update_dir)
         && s.state == JobState::Requested
         && s.to == req.version
