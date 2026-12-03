@@ -135,9 +135,10 @@ pub enum ApiError {
     #[error("очистка истории уже идёт: дождитесь её конца")]
     PurgeRunning(Value),
     /// 409 `/problems/update-running` (M8.9 §5.4): задача обновления сервера идёт (`status.json`
-    /// не в итоговом состоянии); тело несёт `job` — её `status.json`.
-    #[error("обновление сервера уже идёт: дождитесь его конца")]
-    UpdateRunning(Value),
+    /// не в итоговом состоянии); тело несёт `job` — её `status.json`, `detail` — что идёт и когда
+    /// задачу сочтут зависшей (`update::job::running_detail`).
+    #[error("{detail}")]
+    UpdateRunning { job: Value, detail: String },
     /// 409 `/problems/update-unavailable` (M8.9 §5.1, §5.4): режим запуска без кнопки
     /// обновления; в `detail` — причина и что сделать.
     #[error("{reason}")]
@@ -391,7 +392,7 @@ impl ApiError {
             ApiError::PurgeRunning(_) => {
                 (StatusCode::CONFLICT, "/problems/purge-running", "Conflict")
             }
-            ApiError::UpdateRunning(_) => {
+            ApiError::UpdateRunning { .. } => {
                 (StatusCode::CONFLICT, "/problems/update-running", "Conflict")
             }
             ApiError::UpdateUnavailable { .. } => (
@@ -616,8 +617,8 @@ impl IntoResponse for ApiError {
         if let (ApiError::PurgeRunning(r), Value::Object(o)) = (&self, &mut body) {
             o.insert("running".into(), r.clone());
         }
-        if let (ApiError::UpdateRunning(j), Value::Object(o)) = (&self, &mut body) {
-            o.insert("job".into(), j.clone());
+        if let (ApiError::UpdateRunning { job, .. }, Value::Object(o)) = (&self, &mut body) {
+            o.insert("job".into(), job.clone());
         }
         if let (ApiError::Certainty(c), Value::Object(o)) = (&self, &mut body) {
             o.insert("code".into(), json!(c.code()));

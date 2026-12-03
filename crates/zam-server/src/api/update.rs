@@ -11,7 +11,8 @@
 //!   `/problems/rate-limited` с `Retry-After`; `[update] check = false` — 409
 //!   `/problems/update-check-disabled`.
 //! - `POST /admin/update/apply {version}` → 202 `{job}` (§5.3 шаги 1–4): задача идёт (`status.json`
-//!   не в итоговом состоянии) — 409 `/problems/update-running` с `job`; версия не равна
+//!   не в итоговом состоянии) — 409 `/problems/update-running` с `job`, в `detail` — что идёт и
+//!   когда задачу сочтут зависшей ([`job::running_detail`]); версия не равна
 //!   `available.version` (или доступной нет) — 400; режим без кнопки — 409
 //!   `/problems/update-unavailable` с причиной; копия уже идёт — 409 `/problems/backup-running`;
 //!   сервер останавливается — 503. Дальше:
@@ -26,7 +27,14 @@
 //!
 //!   Задача, завершённая сервером неудачей (копия, запись файлов, помощник), сразу пишет
 //!   `server.update.result` ([`job::audit_result`]); итог помощника записывают опрос
-//!   `GET /admin/update` и старт сервера ([`job::boot`]) — один раз.
+//!   `GET /admin/update`, следующий `POST /admin/update/apply` и старт сервера ([`job::boot`]) —
+//!   один раз.
+//!
+//! Зависшая задача (помощник не взял запрос за 10 мин; шаг помощника без хода дольше
+//! `start_timeout_s` + 3 ч) снимается — `failed` с причиной ([`job::expire_stale`]) — при старте,
+//! в `GET /admin/update` и в `POST /admin/update/apply` до отказа 409: кнопка возвращается сама.
+//! Чтение `status.json` со снятием в обоих маршрутах — под замком начала задачи
+//! (`AppState::update_apply`).
 //!
 //! Слой [`stamp`] над всем роутером (`app.rs`): `X-Zam-Version` в каждом ответе и учёт
 //! `X-Zam-Client` по `X-Zam-Machine` (ответы не 401/403, §6.1).
@@ -110,11 +118,19 @@ pub async fn apply(
 /// Начало задачи (шаги 1–4 §5.3); ход на момент ответа.
 async fn start(st: AppState, version: String, ip: String) -> Result<JobStatus, ApiError> {
     let s = st.clone();
-    let begun = tokio::task::spawn_blocking(move || begin(&s, &version))
-        .await
-        .map_err(|e| ApiError::aborted("начало обновления", &e))??;
+    let (begun, last) = tokio::task::spawn_blocking(move || {
+        let mut last = None;
+        let begun = begin(&s, &version, &mut last);
+        (begun, last)
+    })
+    .await
+    .map_err(|e| ApiError::aborted("начало обновления", &e))?;
     let dir = update_dir(st.data_dir.root());
-    Ok(match begun {
+    // итог прошлой задачи (в том числе только что снятой зависшей) — в аудит, если ещё не там
+    if let Some(l) = &last {
+        job::audit_result(&dir, &st.system, l).await;
+    }
+    Ok(match begun? {
         Begun::Backup {
             status,
             guard,
@@ -142,18 +158,25 @@ enum Begun {
     Requested(JobStatus),
 }
 
-/// Шаги 1–3 (§5.3) под замком начала задачи (блокирующая): идущая задача, версия, режим, замок
-/// копии; без копии — сразу запрос.
-fn begin(st: &AppState, version: &str) -> Result<Begun, ApiError> {
+/// Шаги 1–3 (§5.3) под замком начала задачи (блокирующая): идущая задача (зависшая снимается —
+/// [`job::expire_stale`]), версия, режим, замок копии; без копии — сразу запрос. В `last` —
+/// итоговая прошлая задача: её итог пишет в аудит вызывающий.
+fn begin(st: &AppState, version: &str, last: &mut Option<JobStatus>) -> Result<Begun, ApiError> {
     let _one = st
         .update_apply
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
     let dir = update_dir(st.data_dir.root());
-    if let Some(s) = job::read_status(&dir)
-        && !s.state.terminal()
-    {
-        return Err(ApiError::UpdateRunning(json!(s)));
+    let mode = mode(st);
+    if let Some(s) = current_job(st, &dir, &mode) {
+        if !s.state.terminal() {
+            let request = dir.join(job::REQUEST_FILE).exists();
+            return Err(ApiError::UpdateRunning {
+                detail: job::running_detail(&s, request, st.cfg.update.start_timeout_s),
+                job: json!(s),
+            });
+        }
+        *last = Some(s);
     }
     match st.update.view().available.map(|a| a.version) {
         Some(a) if a == version => {}
@@ -168,7 +191,6 @@ fn begin(st: &AppState, version: &str) -> Result<Begun, ApiError> {
             ));
         }
     }
-    let mode = mode(st);
     if !mode.can_apply {
         return Err(ApiError::UpdateUnavailable {
             reason: mode
@@ -380,16 +402,36 @@ fn mode(st: &AppState) -> Mode {
     m
 }
 
+/// `status.json` каталога `dir`; зависшая задача снимается на месте ([`job::expire_stale`],
+/// подсказка — по режиму `mode`). Блокирующая; вызывающий держит замок начала задачи
+/// (`AppState::update_apply`): снятие не перепишет задачу, начатую одновременно.
+fn current_job(st: &AppState, dir: &std::path::Path, mode: &Mode) -> Option<JobStatus> {
+    let s = job::read_status(dir)?;
+    Some(job::expire_stale(
+        dir,
+        s,
+        mode,
+        st.cfg.update.start_timeout_s,
+        now(),
+    ))
+}
+
 /// Ответ `GET /admin/update` по итогу проверки `check`.
 async fn render(st: &AppState, check: &CheckView) -> Result<Value, ApiError> {
     // `status.json` и режим (cgroup, юнит помощника) — с диска: в блокирующем потоке
     let s = st.clone();
     let (job, mode) = tokio::task::spawn_blocking(move || {
-        (job::read_status(&update_dir(s.data_dir.root())), mode(&s))
+        let _one = s
+            .update_apply
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mode = mode(&s);
+        (current_job(&s, &update_dir(s.data_dir.root()), &mode), mode)
     })
     .await
     .map_err(|e| ApiError::aborted("вид обновления", &e))?;
-    // итог помощника, ещё не записанный в аудит (новый сервер стартует до `done`)
+    // итог помощника (или снятой зависшей задачи), ещё не записанный в аудит (новый сервер
+    // стартует до `done`)
     if let Some(j) = &job {
         job::audit_result(&update_dir(st.data_dir.root()), &st.system, j).await;
     }

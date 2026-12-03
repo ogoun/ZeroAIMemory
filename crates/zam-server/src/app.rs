@@ -515,8 +515,14 @@ pub(crate) async fn finish(p: Prepared) -> anyhow::Result<(Router, AppState, Boo
         flavor,
     );
     // итог задачи обновления (M8.9 §5.3): `server.update.result` один раз между перезапусками,
-    // брошенная копия перед обновлением — `failed`
-    crate::update::job::boot(&crate::update::update_dir(data_dir.root()), &system).await;
+    // брошенная копия перед обновлением и зависшая задача — `failed` (режим — для подсказки)
+    crate::update::job::boot(
+        &crate::update::update_dir(data_dir.root()),
+        &system,
+        &crate::update::job::detect_mode(&run_mode),
+        cfg.update.start_timeout_s,
+    )
+    .await;
     let state = AppState {
         update,
         run_mode,

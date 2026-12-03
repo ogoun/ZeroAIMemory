@@ -4,8 +4,11 @@
 //! «Проверить сейчас» (429, 409), `POST /admin/update/apply` (409 режимов и идущей задачи, 400
 //! версии; копия, файл запроса и `status.json`), аудит итога задачи при старте — один раз.
 //!
-//! Режим запуска в процессе теста — консоль (`app::build`); «кнопка доступна» — тестовая подмена
-//! режима `AppState::update_mode_override` (фича `test-hooks`), не ключ конфигурации.
+//! Режим запуска в тестах задаётся явно — тестовой подменой `AppState::update_mode_override`
+//! (фича `test-hooks`, не ключ конфигурации): консоль ([`console_mode`]) или «кнопка доступна»
+//! ([`can_apply_mode`]). Настоящий режим процесса зависит от окружения (тест под службой systemd
+//! видит её юнит), поэтому его проверяют юнит-тесты `update::job`. Зависшая задача (помощник не
+//! взял запрос за 10 мин) снимается сама — 409 не держится вечно.
 mod common;
 
 use std::time::{Duration, Instant};
@@ -67,6 +70,16 @@ async fn check_next(a: &Api) -> Value {
     let j = r.json();
     assert_eq!(j["available"]["version"], NEXT, "{j}");
     j
+}
+
+/// Режим консоли — тестовая подмена (не зависит от того, запущен ли тест службой).
+fn console_mode() -> Mode {
+    Mode {
+        kind: ModeKind::Console,
+        service: None,
+        can_apply: false,
+        reason: Some(job::CONSOLE_REASON.into()),
+    }
 }
 
 /// Режим «кнопка доступна» (служба systemd с помощником) — тестовая подмена.
@@ -397,12 +410,22 @@ async fn admin_update_view_shape() {
         .collect();
     ck.sort_unstable();
     assert_eq!(ck, ["checked_at", "enabled", "error", "next_at"]);
-    // режим процесса теста — консоль: кнопки нет, причина с командой
-    assert_eq!(j["mode"]["kind"], "console");
-    assert_eq!(j["mode"]["can_apply"], false);
-    assert!(j["mode"]["service"].is_null());
-    let reason = j["mode"]["reason"].as_str().unwrap();
-    assert!(reason.contains("zam-server update apply"), "{reason}");
+    assert_eq!(
+        j["mode"].as_object().unwrap().len(),
+        4,
+        "{{kind, service, can_apply, reason}}: {j}"
+    );
+    // режим консоли (подмена): кнопки нет, причина с командой
+    set_mode(&a, Some(console_mode()));
+    let j = a
+        .adm(Method::GET, "/api/v1/admin/update", None, None)
+        .await
+        .json();
+    assert_eq!(
+        j["mode"],
+        json!({"kind": "console", "service": null, "can_apply": false,
+               "reason": job::CONSOLE_REASON})
+    );
 
     // «Проверить сейчас» — тот же вид после проверки
     let j = check_next(&a).await;
@@ -452,7 +475,8 @@ async fn apply_conflicts() {
     // доступного выпуска ещё нет — 400
     ok(&apply(&a, NEXT).await, StatusCode::BAD_REQUEST);
     check_next(&a).await;
-    // режим консоли — 409 с причиной
+    // режим консоли (подмена) — 409 с причиной
+    set_mode(&a, Some(console_mode()));
     let r = apply(&a, NEXT).await;
     problem(&r, StatusCode::CONFLICT, "update-unavailable");
     assert!(
@@ -502,6 +526,14 @@ async fn apply_conflicts() {
     let r = apply(&a, NEXT).await;
     problem(&r, StatusCode::CONFLICT, "update-running");
     assert_eq!(r.json()["job"]["state"], "downloading");
+    // в `detail` — что идёт и когда задачу сочтут зависшей (`start_timeout_s` + 3 ч)
+    let detail = r.json()["detail"].as_str().unwrap().to_string();
+    assert!(
+        detail.contains("«downloading»") && detail.contains("job-1") && detail.contains(NEXT),
+        "{detail}"
+    );
+    let after = job::stale_after(&running, false, a.st.cfg.update.start_timeout_s).unwrap();
+    assert!(detail.contains(&zam_store::time::fmt_ts(after)), "{detail}");
     // в виде — тот же `status.json`
     let g = a
         .adm(Method::GET, "/api/v1/admin/update", None, None)
@@ -677,6 +709,123 @@ async fn apply_without_backup_and_helper_failure() {
         res.iter().filter(|r| r.details["state"] == "done").count(),
         1
     );
+}
+
+/// Зависшая задача снимается сама (ревью T3). `requested` с файлом запроса моложе 10 мин — 409
+/// с `detail`, когда задачу снимут; старше — `POST /admin/update/apply` не отвечает 409, а
+/// снимает её (`failed` с подсказкой по режиму, итог в аудите один раз) и начинает новую. Шаг
+/// помощника без хода дольше `start_timeout_s` + 3 ч снимает опрос `GET /admin/update`.
+#[tokio::test]
+async fn stale_job_lifts_update_running() {
+    use jiff::SignedDuration;
+    let gh = github_with_next();
+    let url = gh.api_url();
+    let a = api("upd-stale", move |c| {
+        c.update.check = true;
+        c.update.api_url = url;
+        c.update.backup = false;
+    })
+    .await;
+    check_next(&a).await;
+    set_mode(&a, Some(can_apply_mode()));
+    let dir = update_dir(a.st.data_dir.root());
+    let ago = |d: SignedDuration| zam_store::time::fmt_ts(zam_store::time::now() - d);
+    let requested = |job: &str, mins: i64| JobStatus {
+        job: job.into(),
+        from: a.st.version.to_string(),
+        to: NEXT.into(),
+        state: JobState::Requested,
+        started_at: ago(SignedDuration::from_mins(mins + 1)),
+        updated_at: ago(SignedDuration::from_mins(mins)),
+        message: None,
+        error: None,
+    };
+    let place = |s: &JobStatus| {
+        job::write_status(&dir, s).unwrap();
+        job::write_request(
+            &dir,
+            &job::Request {
+                version: NEXT.into(),
+                requested_at: s.updated_at.clone(),
+                by: "webui".into(),
+            },
+        )
+        .unwrap();
+    };
+    let results = async |job: &str| -> Vec<zam_store::AuditRow> {
+        audit(&a, "server.update.result")
+            .await
+            .into_iter()
+            .filter(|r| r.target.as_deref() == Some(job))
+            .collect()
+    };
+
+    // помощник не брал запрос 9 мин — ещё 409; в `detail` — когда задачу снимут
+    let fresh = requested("job-fresh", 9);
+    place(&fresh);
+    let r = apply(&a, NEXT).await;
+    problem(&r, StatusCode::CONFLICT, "update-running");
+    let detail = r.json()["detail"].as_str().unwrap().to_string();
+    let after = job::stale_after(&fresh, true, a.st.cfg.update.start_timeout_s).unwrap();
+    assert!(
+        detail.contains("ждёт помощника") && detail.contains(&zam_store::time::fmt_ts(after)),
+        "{detail}"
+    );
+    assert_eq!(job::read_status(&dir).unwrap(), fresh);
+
+    // 11 мин — задача снята, новая начата (202), а не 409
+    place(&requested("job-stale", 11));
+    let r = apply(&a, NEXT).await;
+    ok(&r, StatusCode::ACCEPTED);
+    let new = r.json()["job"].clone();
+    assert_eq!(new["state"], "requested", "{new}");
+    assert_ne!(new["job"], "job-stale");
+    let res = results("job-stale").await;
+    assert_eq!(res.len(), 1);
+    assert_eq!(res[0].details["state"], "failed");
+    let err = res[0].details["error"].as_str().unwrap();
+    assert!(
+        err.starts_with("помощник обновления не взял запрос за 10 мин: ")
+            && err.contains("systemctl status zam-server-update.path"),
+        "{err}"
+    );
+    assert_eq!(audit(&a, "server.update.apply").await.len(), 1);
+    // файл запроса — уже новой задачи
+    assert_eq!(job::read_status(&dir).unwrap().job, new["job"]);
+    assert!(dir.join(job::REQUEST_FILE).exists());
+
+    // шаг помощника без хода дольше `start_timeout_s` + 3 ч — снимает опрос страницы
+    let silent_for = SignedDuration::from_secs(
+        i64::try_from(a.st.cfg.update.start_timeout_s).unwrap() + 3 * 3600 + 60,
+    );
+    let silent = JobStatus {
+        job: "job-silent".into(),
+        state: JobState::Downloading,
+        updated_at: ago(silent_for),
+        ..requested("job-silent", 0)
+    };
+    job::write_status(&dir, &silent).unwrap();
+    for _ in 0..2 {
+        let g = a
+            .adm(Method::GET, "/api/v1/admin/update", None, None)
+            .await
+            .json();
+        assert_eq!(g["job"]["job"], "job-silent");
+        assert_eq!(g["job"]["state"], "failed", "{g}");
+        let err = g["job"]["error"].as_str().unwrap();
+        assert!(
+            err.starts_with(&format!(
+                "задача обновления прервана: помощник не сообщал о ходе с {}; ",
+                silent.updated_at
+            )) && err.contains("update.log"),
+            "{err}"
+        );
+    }
+    let res = results("job-silent").await;
+    assert_eq!(res.len(), 1, "итог снятой задачи — один раз");
+    assert_eq!(res[0].details["state"], "failed");
+    // кнопка снова доступна
+    ok(&apply(&a, NEXT).await, StatusCode::ACCEPTED);
 }
 
 /// Готовый `status.json` (`done`) — одна запись `server.update.result` после двух перезапусков;

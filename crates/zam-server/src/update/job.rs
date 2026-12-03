@@ -20,8 +20,17 @@
 //! - **Итог задачи в аудите** ([`audit_result`]): `server.update.result {from, to, state, error}`
 //!   за итоговый `status.json`, ещё не записанный в аудит, — ровно один раз между перезапусками
 //!   (метка `audited-<задача>` в рабочем каталоге); пишут старт сервера ([`boot`]), опрос
-//!   `GET /admin/update` и сбой задачи на сервере. `backup` при старте — копия брошена прежним
-//!   процессом, задача — `failed`.
+//!   `GET /admin/update`, `POST /admin/update/apply` (итог прошлой задачи) и сбой задачи на
+//!   сервере. `backup` при старте — копия брошена прежним процессом, задача — `failed`.
+//! - **Зависшая задача** ([`stale`], [`expire_stale`]; решение координатора, ревью T3): помощник
+//!   не взял запрос (`requested`, `request.json` на месте) дольше [`PICKUP_TIMEOUT_MIN`] мин или
+//!   шаг помощника (`requested` без файла запроса, `downloading` … `rolling_back`) без хода
+//!   (`updated_at`) дольше `start_timeout_s` + [`SILENCE_GRACE_H`] ч — задача `failed` с
+//!   причиной и подсказкой (файл запроса удаляется), итог — в аудит как обычно. Проверка — при
+//!   старте, в `GET /admin/update` и в `POST /admin/update/apply` перед отказом 409: зависшая
+//!   задача не держит кнопку вечно; в `detail` отказа — когда задачу сочтут зависшей
+//!   ([`running_detail`]). `backup` не судится: копию снимает сам сервер, брошенную снимает
+//!   [`boot`].
 //! - **Помощник на Windows** ([`spawn_helper`], §5.3 п. 3): копия своего exe в
 //!   `<update_dir>\bin\zam-server.exe` и запуск `update apply … --request` отсоединённым
 //!   процессом. На Linux помощника запускает systemd по файлу запроса.
@@ -29,9 +38,11 @@
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use zam_store::SystemStore;
+use zam_store::time::{fmt_ts, parse_ts};
 
 use crate::RunMode;
 
@@ -39,8 +50,14 @@ use crate::RunMode;
 pub const REQUEST_FILE: &str = "request.json";
 /// Файл хода задачи в рабочем каталоге.
 pub const STATUS_FILE: &str = "status.json";
+/// Журнал помощника в рабочем каталоге (§5.3).
+pub const LOG_FILE: &str = "update.log";
 /// Префикс метки «итог задачи записан в аудит».
 const AUDITED_PREFIX: &str = "audited-";
+/// Срок, за который помощник берёт запрос (`requested`, файл запроса на месте), мин.
+pub const PICKUP_TIMEOUT_MIN: i64 = 10;
+/// Запас сверх `start_timeout_s` для шага помощника без хода, ч.
+pub const SILENCE_GRACE_H: i64 = 3;
 
 /// Состояние задачи обновления (§5.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -188,8 +205,8 @@ pub fn helper_path_unit(name: &str) -> PathBuf {
     PathBuf::from(format!("/etc/systemd/system/{name}-update.path"))
 }
 
-/// Причина режима консоли.
-const CONSOLE_REASON: &str = "сервер запущен не службой (консоль, NSSM и т. п.): обновите \
+/// Причина режима консоли: обновить вручную или командой `zam-server update apply`.
+pub const CONSOLE_REASON: &str = "сервер запущен не службой (консоль, NSSM и т. п.): обновите \
      вручную или командой zam-server update apply --to <версия> (раздел «Обновление» в \
      deploy/README-install.md)";
 
@@ -221,14 +238,10 @@ fn systemd_mode() -> Option<Mode> {
     let name = unit.strip_suffix(".service")?.to_string();
     let helper = helper_path_unit(&name).is_file();
     let reason = (!helper).then(|| {
-        let flag = if name == crate::service::DEFAULT_NAME {
-            String::new()
-        } else {
-            format!(" --name {name}")
-        };
         format!(
             "служба systemd {name} поставлена без помощника обновления (до 0.0.33): выполните \
-             один раз: sudo zam-server service install{flag}"
+             один раз: sudo zam-server service install{}",
+            install_flag(&name)
         )
     });
     Some(Mode {
@@ -239,15 +252,202 @@ fn systemd_mode() -> Option<Mode> {
     })
 }
 
-/// Шаги задачи при старте сервера (см. модуль): брошенная копия (`backup`) — `failed`; итог,
-/// ещё не записанный в аудит, — `server.update.result` и метка. Сбои — WARN, старт не прерывают.
-pub async fn boot(dir: &Path, system: &SystemStore) {
+/// Ключ `--name` команды `service install` для службы `name` (у службы по умолчанию — пусто).
+fn install_flag(name: &str) -> String {
+    if name == crate::service::DEFAULT_NAME {
+        String::new()
+    } else {
+        format!(" --name {name}")
+    }
+}
+
+/// Почему задача обновления считается зависшей ([`stale`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stale {
+    /// `requested`, файл запроса на месте: помощник не взял запрос за [`PICKUP_TIMEOUT_MIN`] мин.
+    NotPickedUp,
+    /// Шаг помощника без хода дольше `start_timeout_s` + [`SILENCE_GRACE_H`] ч.
+    Silent,
+}
+
+/// Правило устаревания задачи и его срок от `updated_at`; `None` — задача не судится: итог или
+/// `backup` (копию снимает сам сервер, брошенную снимает [`boot`]). `requested` без файла
+/// запроса — помощник уже взял запрос, но своего хода не записал: шаг помощника
+/// **[решение исполнителя M8.9]**.
+fn watch(
+    status: &JobStatus,
+    request_present: bool,
+    start_timeout_s: u64,
+) -> Option<(Stale, SignedDuration)> {
+    match status.state {
+        s if s.terminal() => None,
+        JobState::Backup => None,
+        JobState::Requested if request_present => Some((
+            Stale::NotPickedUp,
+            SignedDuration::from_mins(PICKUP_TIMEOUT_MIN),
+        )),
+        _ => {
+            let start =
+                SignedDuration::from_secs(i64::try_from(start_timeout_s).unwrap_or(i64::MAX));
+            Some((
+                Stale::Silent,
+                start.saturating_add(SignedDuration::from_hours(SILENCE_GRACE_H)),
+            ))
+        }
+    }
+}
+
+/// Зависла ли задача `status` на момент `now` (чистая функция; см. модуль): `request_present` —
+/// файл запроса на месте, `start_timeout_s` — `[update] start_timeout_s`. Порог строгий («дольше
+/// срока»); `updated_at` в будущем (часы) — не зависла. `updated_at` не разобран — зависла сразу:
+/// пишут его только сервер и помощник через [`fmt_ts`], иначе испорченный файл держал бы кнопку
+/// вечно (испорченный целиком `status.json` и так читается как «задачи нет»)
+/// **[решение исполнителя M8.9]**.
+pub fn stale(
+    status: &JobStatus,
+    request_present: bool,
+    now: Timestamp,
+    start_timeout_s: u64,
+) -> Option<Stale> {
+    let (kind, limit) = watch(status, request_present, start_timeout_s)?;
+    match parse_ts(&status.updated_at) {
+        Ok(at) => (now.duration_since(at) > limit).then_some(kind),
+        Err(_) => Some(kind),
+    }
+}
+
+/// Момент, после которого задачу сочтут зависшей ([`stale`]); `None` — не судится или
+/// `updated_at` не разобран.
+pub fn stale_after(
+    status: &JobStatus,
+    request_present: bool,
+    start_timeout_s: u64,
+) -> Option<Timestamp> {
+    let (_, limit) = watch(status, request_present, start_timeout_s)?;
+    deadline(status, limit)
+}
+
+/// `updated_at` + `limit`; время не разобрано — `None`.
+fn deadline(status: &JobStatus, limit: SignedDuration) -> Option<Timestamp> {
+    parse_ts(&status.updated_at).ok()?.checked_add(limit).ok()
+}
+
+/// Пояснение отказа 409 `/problems/update-running` за неитоговую задачу: что идёт и когда её
+/// сочтут зависшей.
+pub fn running_detail(status: &JobStatus, request_present: bool, start_timeout_s: u64) -> String {
+    let head = format!(
+        "обновление сервера до {} уже идёт (задача {}, шаг «{}» с {})",
+        status.to,
+        status.job,
+        state_name(status.state),
+        status.updated_at
+    );
+    let Some((kind, limit)) = watch(status, request_present, start_timeout_s) else {
+        return format!(
+            "{head}: сервер снимает копию каталога данных перед обновлением, дождитесь её конца"
+        );
+    };
+    let tail = match (kind, deadline(status, limit)) {
+        (Stale::NotPickedUp, Some(t)) => format!(
+            "запрос ждёт помощника обновления; не возьмёт его до {} — задача будет снята \
+             (failed) и кнопка снова доступна",
+            fmt_ts(t)
+        ),
+        (Stale::Silent, Some(t)) => format!(
+            "дождитесь конца; без хода помощника до {} задача будет считаться прерванной \
+             (failed)",
+            fmt_ts(t)
+        ),
+        (_, None) => "время хода не разобрано — задача будет снята при следующем опросе".into(),
+    };
+    format!("{head}: {tail}")
+}
+
+/// Имя состояния, как в `status.json` (`snake_case`).
+fn state_name(s: JobState) -> String {
+    serde_json::to_value(s)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+/// Подсказка причины [`Stale::NotPickedUp`]: служба systemd — путь-юнит помощника и его
+/// установка; прочее (служба Windows и др.) — журнал помощника.
+fn pickup_hint(mode: &Mode, dir: &Path) -> String {
+    match (mode.kind, mode.service.as_deref()) {
+        (ModeKind::Systemd, Some(name)) => format!(
+            "проверьте systemctl status {name}-update.path и выполните sudo zam-server service \
+             install{}",
+            install_flag(name)
+        ),
+        _ => format!("см. {}", dir.join(LOG_FILE).display()),
+    }
+}
+
+/// Снимает зависшую задачу ([`stale`] на `now`): `status.json` — `failed` с причиной (подсказка
+/// по режиму `mode`). У [`Stale::NotPickedUp`] файл запроса удаляется **до** записи итога: файла
+/// уже нет — помощник взял запрос только что, задача не снимается. Итог — новый ход задачи
+/// либо прежний (не зависла или итог не записан — WARN). Аудит итога — у вызывающего
+/// ([`audit_result`]). Вызывающий на сервере держит замок начала задачи (`AppState::update_apply`):
+/// снятие не перепишет задачу, начатую одновременно.
+pub fn expire_stale(
+    dir: &Path,
+    status: JobStatus,
+    mode: &Mode,
+    start_timeout_s: u64,
+    now: Timestamp,
+) -> JobStatus {
+    let request = dir.join(REQUEST_FILE);
+    let Some(kind) = stale(&status, request.exists(), now, start_timeout_s) else {
+        return status;
+    };
+    let error = match kind {
+        Stale::NotPickedUp => {
+            match std::fs::remove_file(&request) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return status,
+                Err(e) => tracing::warn!(
+                    error = %e,
+                    path = %request.display(),
+                    "запрос зависшей задачи обновления не удалён"
+                ),
+            }
+            format!(
+                "помощник обновления не взял запрос за {PICKUP_TIMEOUT_MIN} мин: {}",
+                pickup_hint(mode, dir)
+            )
+        }
+        Stale::Silent => format!(
+            "задача обновления прервана: помощник не сообщал о ходе с {}; проверьте службу и {}",
+            status.updated_at,
+            dir.join(LOG_FILE).display()
+        ),
+    };
+    tracing::warn!(job = %status.job, error = %error, "задача обновления зависла: failed");
+    let failed = JobStatus {
+        state: JobState::Failed,
+        updated_at: fmt_ts(now),
+        error: Some(error),
+        ..status.clone()
+    };
+    if let Err(e) = write_status(dir, &failed) {
+        tracing::warn!(error = %e, "зависшая задача обновления не отмечена как failed");
+        return status;
+    }
+    failed
+}
+
+/// Шаги задачи при старте сервера (см. модуль): брошенная копия (`backup`) — `failed`; зависшая
+/// задача ([`expire_stale`]; `mode` — для подсказки) — `failed`; итог, ещё не записанный в
+/// аудит, — `server.update.result` и метка. Сбои — WARN, старт не прерывают.
+pub async fn boot(dir: &Path, system: &SystemStore, mode: &Mode, start_timeout_s: u64) {
     let Some(mut status) = read_status(dir) else {
         return;
     };
+    let now = zam_store::time::now();
     if status.state == JobState::Backup {
         status.state = JobState::Failed;
-        status.updated_at = zam_store::time::fmt_ts(zam_store::time::now());
+        status.updated_at = fmt_ts(now);
         status.error = Some(
             "копия перед обновлением прервана: сервер перезапущен во время копии; обновление не \
              начато"
@@ -258,6 +458,7 @@ pub async fn boot(dir: &Path, system: &SystemStore) {
             return;
         }
     }
+    let status = expire_stale(dir, status, mode, start_timeout_s, now);
     audit_result(dir, system, &status).await;
 }
 
@@ -401,6 +602,11 @@ fn spawn_helper_from(exe: &Path, dir: &Path, config: &Path, service: &str) -> io
 mod tests {
     use super::*;
 
+    use super::JobState::{
+        Backup, Done, Downloading, Failed, Installing, Requested, RolledBack, RollingBack,
+        Starting, Stopping, Verifying,
+    };
+
     #[test]
     fn marker_name_is_safe() {
         assert_eq!(audited_marker("01ABC-def_9"), "audited-01ABC-def_9");
@@ -409,6 +615,237 @@ mod tests {
             audited_marker(&"я".repeat(100)).len(),
             "audited-".len() + 64
         );
+    }
+
+    /// Причина режима консоли — с командой обновления из консоли (проверка не зависит от того,
+    /// запущен ли сам тест службой systemd).
+    #[test]
+    fn console_reason_names_the_command() {
+        assert!(
+            CONSOLE_REASON.contains("zam-server update apply"),
+            "{CONSOLE_REASON}"
+        );
+        assert!(
+            CONSOLE_REASON.contains("README-install"),
+            "{CONSOLE_REASON}"
+        );
+    }
+
+    /// Время задач в тестах устаревания.
+    const AT: &str = "2026-12-03T10:00:00.000000Z";
+
+    fn ts(s: &str) -> Timestamp {
+        s.parse().unwrap()
+    }
+
+    /// Ход задачи `job-1` 0.0.33 → 0.0.34 в состоянии `state` с `updated_at`.
+    fn job_at(state: JobState, updated_at: &str) -> JobStatus {
+        JobStatus {
+            job: "job-1".into(),
+            from: "0.0.33".into(),
+            to: "0.0.34".into(),
+            state,
+            started_at: "2026-12-03T09:00:00.000000Z".into(),
+            updated_at: updated_at.into(),
+            message: None,
+            error: None,
+        }
+    }
+
+    /// Итог и `backup` не судятся, как бы давно ни было.
+    #[test]
+    fn stale_skips_terminal_and_backup() {
+        let late = ts("2027-12-03T10:00:00Z");
+        for s in [Done, RolledBack, Failed, Backup] {
+            for present in [false, true] {
+                assert_eq!(stale(&job_at(s, AT), present, late, 900), None, "{s:?}");
+                assert_eq!(stale_after(&job_at(s, AT), present, 900), None, "{s:?}");
+            }
+        }
+    }
+
+    /// `requested` с файлом запроса: дольше 10 мин — помощник не взял запрос; без файла —
+    /// правило шага помощника.
+    #[test]
+    fn stale_requested_not_picked_up() {
+        let j = job_at(Requested, AT);
+        assert_eq!(stale(&j, true, ts("2026-12-03T10:09:59Z"), 900), None);
+        assert_eq!(
+            stale(&j, true, ts("2026-12-03T10:10:00Z"), 900),
+            None,
+            "ровно срок — ещё нет"
+        );
+        assert_eq!(
+            stale(&j, true, ts("2026-12-03T10:10:01Z"), 900),
+            Some(Stale::NotPickedUp)
+        );
+        assert_eq!(stale_after(&j, true, 900), Some(ts("2026-12-03T10:10:00Z")));
+        // файла нет — помощник взял запрос: 900 с + 3 ч
+        assert_eq!(stale(&j, false, ts("2026-12-03T10:10:01Z"), 900), None);
+        assert_eq!(stale(&j, false, ts("2026-12-03T13:15:00Z"), 900), None);
+        assert_eq!(
+            stale(&j, false, ts("2026-12-03T13:15:01Z"), 900),
+            Some(Stale::Silent)
+        );
+    }
+
+    /// Шаги помощника: дольше `start_timeout_s` + 3 ч без хода — `Silent`.
+    #[test]
+    fn stale_helper_steps_silent() {
+        for s in [
+            Downloading,
+            Verifying,
+            Stopping,
+            Installing,
+            Starting,
+            RollingBack,
+        ] {
+            let j = job_at(s, AT);
+            // 900 с + 3 ч — 13:15:00
+            assert_eq!(
+                stale(&j, false, ts("2026-12-03T13:15:00Z"), 900),
+                None,
+                "{s:?}"
+            );
+            assert_eq!(
+                stale(&j, false, ts("2026-12-03T13:15:01Z"), 900),
+                Some(Stale::Silent),
+                "{s:?}"
+            );
+            // файл запроса на месте шаг помощника не меняет
+            assert_eq!(
+                stale(&j, true, ts("2026-12-03T13:15:01Z"), 900),
+                Some(Stale::Silent),
+                "{s:?}"
+            );
+            // 7200 с + 3 ч — 15:00:00; 60 с + 3 ч — 13:01:00
+            assert_eq!(stale(&j, false, ts("2026-12-03T14:59:59Z"), 7200), None);
+            assert_eq!(
+                stale(&j, false, ts("2026-12-03T15:00:01Z"), 7200),
+                Some(Stale::Silent)
+            );
+            assert_eq!(stale_after(&j, false, 60), Some(ts("2026-12-03T13:01:00Z")));
+        }
+    }
+
+    /// `updated_at` в будущем — не зависла; не разобран — зависла сразу, срока нет.
+    #[test]
+    fn stale_odd_times() {
+        let now = ts("2026-12-03T10:00:00Z");
+        let future = "2026-12-04T10:00:00.000000Z";
+        assert_eq!(stale(&job_at(Downloading, future), false, now, 900), None);
+        assert_eq!(stale(&job_at(Requested, future), true, now, 900), None);
+        let bad = job_at(Requested, "вчера");
+        assert_eq!(stale(&bad, true, now, 900), Some(Stale::NotPickedUp));
+        assert_eq!(stale_after(&bad, true, 900), None);
+        assert_eq!(
+            stale(&job_at(Installing, ""), false, now, 900),
+            Some(Stale::Silent)
+        );
+    }
+
+    /// Пояснение 409: что идёт и когда задачу сочтут зависшей.
+    #[test]
+    fn running_detail_says_when_stale() {
+        let d = running_detail(&job_at(Requested, AT), true, 900);
+        assert!(
+            d.contains("0.0.34") && d.contains("job-1") && d.contains("«requested»"),
+            "{d}"
+        );
+        assert!(
+            d.contains("ждёт помощника") && d.contains("до 2026-12-03T10:10:00.000000Z"),
+            "{d}"
+        );
+        let d = running_detail(&job_at(Downloading, AT), false, 900);
+        assert!(
+            d.contains("«downloading»") && d.contains("до 2026-12-03T13:15:00.000000Z"),
+            "{d}"
+        );
+        let d = running_detail(&job_at(Backup, AT), false, 900);
+        assert!(d.contains("копию каталога данных"), "{d}");
+        let d = running_detail(&job_at(Starting, "x"), false, 900);
+        assert!(d.contains("не разобрано"), "{d}");
+    }
+
+    /// Снятие зависшей задачи: `failed` с причиной и подсказкой по режиму, файл запроса удалён;
+    /// не зависшая — без изменений и без записи.
+    #[test]
+    fn expire_stale_marks_failed() {
+        let d = crate::test_util::dir_in_target("update-expire-stale");
+        let svc = |kind, name: &str| Mode {
+            kind,
+            service: Some(name.into()),
+            can_apply: true,
+            reason: None,
+        };
+        let systemd = svc(ModeKind::Systemd, "zam-x");
+        let log = d.join(LOG_FILE).display().to_string();
+        let now = ts("2026-12-03T10:11:00Z");
+        let req = Request {
+            version: "0.0.34".into(),
+            requested_at: AT.into(),
+            by: "webui".into(),
+        };
+        // не зависла — ничего не пишется, запрос на месте
+        write_request(&d, &req).unwrap();
+        let fresh = job_at(Requested, "2026-12-03T10:05:00.000000Z");
+        assert_eq!(expire_stale(&d, fresh.clone(), &systemd, 900, now), fresh);
+        assert!(read_status(&d).is_none());
+        assert!(d.join(REQUEST_FILE).exists());
+        // (a) служба systemd — путь-юнит и установка помощника
+        let old = job_at(Requested, AT);
+        write_status(&d, &old).unwrap();
+        let got = expire_stale(&d, old.clone(), &systemd, 900, now);
+        assert_eq!(got.state, Failed);
+        assert_eq!(got.updated_at, "2026-12-03T10:11:00.000000Z");
+        let e = got.error.clone().unwrap();
+        assert!(
+            e.starts_with("помощник обновления не взял запрос за 10 мин: "),
+            "{e}"
+        );
+        assert!(
+            e.contains("systemctl status zam-x-update.path")
+                && e.ends_with("sudo zam-server service install --name zam-x"),
+            "{e}"
+        );
+        assert!(!d.join(REQUEST_FILE).exists());
+        assert_eq!(read_status(&d).unwrap(), got);
+        // служба по умолчанию — без `--name`
+        write_request(&d, &req).unwrap();
+        let e = expire_stale(
+            &d,
+            old.clone(),
+            &svc(ModeKind::Systemd, crate::service::DEFAULT_NAME),
+            900,
+            now,
+        )
+        .error
+        .unwrap();
+        assert!(e.ends_with("sudo zam-server service install"), "{e}");
+        // (a) служба Windows — журнал помощника
+        write_request(&d, &req).unwrap();
+        let e = expire_stale(&d, old, &svc(ModeKind::Windows, "zam-x"), 900, now)
+            .error
+            .unwrap();
+        assert!(e.ends_with(&format!("см. {log}")), "{e}");
+        assert!(!d.join(REQUEST_FILE).exists());
+        // (b) шаг помощника без хода
+        let got = expire_stale(
+            &d,
+            job_at(Installing, AT),
+            &systemd,
+            60,
+            ts("2026-12-03T13:01:01Z"),
+        );
+        assert_eq!(got.state, Failed);
+        assert_eq!(
+            got.error.unwrap(),
+            format!(
+                "задача обновления прервана: помощник не сообщал о ходе с {AT}; проверьте службу \
+                 и {log}"
+            )
+        );
+        assert_eq!(read_status(&d).unwrap().state, Failed);
     }
 
     /// Помощник Windows: копия exe в `<dir>\bin\zam-server.exe` и запуск с флагами §5.3 п. 3

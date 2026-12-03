@@ -668,14 +668,20 @@ recall.timeout_ms)` (`recall.max_timeout_ms` по умолчанию — 2000) �
     state, started_at, updated_at, message, error}`, `state` — `backup | requested | downloading |
     verifying | stopping | installing | starting | done | rolling_back | rolled_back | failed`
     (итоговые — `done`, `rolled_back`, `failed`); у `requested` в `message` — имя копии перед
-    обновлением;
+    обновлением. Зависшую задачу сервер снимает сам — `failed` с причиной в `error` (итог — в
+    аудит, как у прочих): помощник не взял запрос за 10 мин (`requested`, файл запроса на месте;
+    подсказка — `systemctl status <имя>-update.path` и `sudo zam-server service install` у
+    службы systemd, журнал `<data_dir>/update/update.log` у прочих; файл запроса удаляется) или
+    шаг помощника без хода (`updated_at`) дольше `start_timeout_s` + 3 ч. Проверка — при запуске
+    сервера, в `GET /admin/update` и в `POST /admin/update/apply`;
   - `clients` — `[{machine, version, platform, last_seen}]`, недавние первыми (см. ниже).
 - **`POST /admin/update/check`** (тела нет) → то же после проверки выпусков. Прошлая проверка
   (фоновая или по кнопке) была меньше 60 с назад — 429 `/problems/rate-limited` с `Retry-After`;
   `[update] check = false` — 409 `/problems/update-check-disabled`.
 - **`POST /admin/update/apply {version}`** → 202 `{job}` — ход задачи на момент ответа (`backup`,
-  `requested` или сразу `failed` с причиной). Отказы: задача уже идёт (`job.state` не итоговое) —
-  409 `/problems/update-running` с `job`; `version` не равна `available.version` или доступной
+  `requested` или сразу `failed` с причиной). Отказы: задача уже идёт (`job.state` не итоговое,
+  зависшая — снята, см. `job` выше) — 409 `/problems/update-running` с `job`, в `detail` — что идёт
+  и с какого момента задачу сочтут зависшей; `version` не равна `available.version` или доступной
   версии нет — 400; режим без кнопки — 409 `/problems/update-unavailable`, причина — в `detail`;
   идёт другая копия — 409 `/problems/backup-running`; сервер останавливается — 503
   `/problems/busy`. При `[update] backup = true` сервер снимает копию каталога данных (как
