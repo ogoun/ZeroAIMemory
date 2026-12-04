@@ -1,5 +1,5 @@
-//! `zam hook subagent-start` (`SubagentStart` Claude Code и Codex; бюджет M8.7 §2.1 — 3000 мс, не
-//! больше срока хука у агента минус 300 мс; M4.5 §9.4).
+//! `zam hook subagent-start` (`SubagentStart` Claude Code и Codex; бюджет — 15 000 мс, не больше
+//! срока хука у агента минус 1000 мс; M4.5 §9.4).
 //!
 //! - stdin: `session_id` (сессия родителя), `agent_id`, `agent_type` (поля — как у
 //!   `subagent-stop`: у Kimi Code тип — `agent_name`);

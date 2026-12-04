@@ -2,11 +2,20 @@
 //! препроцессинга `prompt` (M8.4 §3).
 //!
 //! **Бюджет хука** ([`resolve`]) — меньшее из двух: бюджета из таблицы [`super::Kind::budget_ms`]
-//! (§2.1) и срока этого хука в файле настроек агента минус [`AGENT_MARGIN_MS`]. Срок неизвестен
-//! (нет записи, нет `timeout`, файл не читается) — [`UNKNOWN_CAP_MS`] (хуки со сроком 2 с в
-//! старых шаблонах); у `pre-tool` и `post-tool` успеха бюджет свой (50 мс, без сети), файлы
-//! агента они не читают. Так старые проекты без `zam init` сразу получают до 1,7 с вместо 0,3 с,
-//! а хук никогда не ждёт дольше, чем ждёт его агент.
+//! и срока этого хука в файле настроек агента минус [`AGENT_MARGIN_MS`] (запас на запуск
+//! процесса и шаг таймера: агенты снимали хук на 1–20 с позже срока). Записи нет или файл не
+//! читается — срок неизвестен, бюджет не больше [`UNKNOWN_CAP_MS`] (хуки со сроком 2 с в старых
+//! шаблонах); запись без поля `timeout` — срок [`NO_TIMEOUT_MS`] (наименьшее умолчание агентов: у
+//! Kimi Code 30 с). У `SessionEnd` Codex срок не больше его предела 3 с
+//! (`zam_core::agent_hooks::HookAgent::max_timeout_s`). У `pre-tool` и `post-tool` успеха бюджет
+//! свой (50 мс, без сети), файлы агента они не читают. Хук никогда не ждёт дольше, чем ждёт его
+//! агент.
+//!
+//! **Старые сроки** ([`stale_hooks`]): на `session-start` срок каждой нашей записи в файлах агента
+//! сверяется с «полом» клиента — таблицей `zam_core::agent_hooks`, которой `zam init` поднимает
+//! сроки (у `SessionEnd` Codex «старый» и срок больше его предела 3 с: `zam init` его опустит).
+//! Хоть одна запись ниже — первая строка дайджеста [`hooks_stale_line`] со списком событий;
+//! файлы агента хук сам не правит (M8.7 §5.2), человеку — `zam init`.
 //!
 //! **Препроцессинг** (M8.4 §3): с M8.4 `zam init` пишет хуку `UserPromptSubmit` срок 130 с, а хук
 //! с включённым препроцессингом ждёт ответ `budget_ms + 1500` мс ([`deep_wait_ms`]). Хук со
@@ -28,9 +37,9 @@
 //!   `event = "<событие>"`, команда `zam hook <команда> …`.
 //!
 //! Ключ срока — «событие:команда» ([`key`]): `post-tool` у Claude Code стоит на `PostToolUse`
-//! (успех, 1 с) и на `PostToolUseFailure` (ошибка) с разными сроками, `checkpoint` — на четырёх
-//! событиях. Записей одного ключа несколько — берётся меньший срок (агент снимает дубли одной
-//! команды, а чей срок остаётся — не описано); есть запись без срока — срок неизвестен.
+//! (успех) и на `PostToolUseFailure` (ошибка), `checkpoint` — на четырёх событиях. Записей одного
+//! ключа несколько — берётся меньший срок (агент снимает дубли одной команды, а чей срок
+//! остаётся — не описано); запись без срока считается сроком [`NO_TIMEOUT_MS`].
 //!
 //! **Закрепление на сессию.** Агент читает хуки при запуске сессии (Claude Code держит снимок
 //! хуков с запуска; правка файла действует после проверки в `/hooks` или с новой сессией),
@@ -57,14 +66,14 @@ pub const DEEP_EXTRA_MS: u64 = 1500;
 /// Запас до срока агента у ожидания справки препроцессинга, мс: запуск процесса, вывод и шаг
 /// таймера ОС. Ожиданию `w` нужен срок агента не меньше `w + AGENT_RESERVE_MS`.
 pub const AGENT_RESERVE_MS: u64 = 500;
-/// Запас до срока агента в бюджете хука, мс (M8.7 §2.2): бюджет — не больше срока минус он.
-pub const AGENT_MARGIN_MS: u64 = 300;
-/// Бюджет сетевого хука при неизвестном сроке агента, мс (M8.7 §2.2): хуки со сроком 2 с в
-/// старых шаблонах.
+/// Запас до срока агента в бюджете хука, мс: бюджет — не больше срока минус он. Покрывает запуск
+/// процесса и шаг таймера (агенты снимали хук на 1–20 с позже срока, M8.9 T10).
+pub const AGENT_MARGIN_MS: u64 = 1000;
+/// Бюджет сетевого хука при неизвестном сроке агента (записи нет, файл не читается), мс: хуки со
+/// сроком 2 с в старых шаблонах.
 pub const UNKNOWN_CAP_MS: u64 = 1700;
-/// Срок `session-start` у агента, с которого хуки считаются обновлёнными, мс (M8.7 §2.2):
-/// известный срок меньше — строка дайджеста [`hooks_stale_line`] и сообщение человеку.
-pub const SESSION_START_FRESH_MS: u64 = 10_000;
+/// Срок записи хука без поля `timeout`, мс: наименьшее умолчание агентов (у Kimi Code — 30 с).
+pub const NO_TIMEOUT_MS: u64 = 30_000;
 /// Префикс файла закрепления сроков за сессией в кэше проекта.
 pub const PIN_PREFIX: &str = "hookto-";
 /// Предел файла настроек агента, байт.
@@ -78,13 +87,76 @@ pub const STALE_LINE: &str = "ZeroAIMemory: препроцессинг вклю�
                               старый — обновите хуки: `zam init` (с новой сессии агента); пока — \
                               обычные подсказки.";
 
-/// Строка дайджеста старта (M8.7 §2.2): срок `session-start` у агента меньше
-/// [`SESSION_START_FRESH_MS`] — хуки поставлены старым `zam init`, подсказки могут не доходить.
-/// Агенту — сказать человеку, а не править файлы самому (правка файлов владельца без его просьбы
-/// запрещена правилом, M8.7 §5.2).
-pub fn hooks_stale_line() -> &'static str {
-    "ZeroAIMemory: сроки хуков ZeroAIMemory у агента старые — дайджест и подсказки могут не \
-     доходить; скажи пользователю: нужен `zam init` (действует с новой сессии агента)."
+/// Строка дайджеста старта: сроки хуков `zam` у агента ниже «пола» клиента ([`stale_hooks`]) —
+/// хуки поставлены старым `zam init`, подсказки могут не доходить. Список — событие, срок у
+/// агента и нужный срок, с. Агенту — сказать человеку, а не править файлы самому (правка файлов
+/// владельца без его просьбы запрещена правилом, M8.7 §5.2). Пустой список — `None`.
+pub fn hooks_stale_line(stale: &[StaleHook]) -> Option<String> {
+    if stale.is_empty() {
+        return None;
+    }
+    let list = stale
+        .iter()
+        .map(|h| format!("{} {} с (нужно {})", h.event, secs(h.ms), h.need_s))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(format!(
+        "ZeroAIMemory: сроки хуков ZeroAIMemory у агента старые: {list} — дайджест и подсказки \
+         могут не доходить; скажи пользователю: нужен `zam init` (действует с новой сессии \
+         агента)."
+    ))
+}
+
+/// Срок, мс → секунды для строки: целые — без дробной части, иначе одна цифра после запятой.
+fn secs(ms: u64) -> String {
+    if ms.is_multiple_of(1000) {
+        (ms / 1000).to_string()
+    } else {
+        format!("{:.1}", ms as f64 / 1000.0).replace('.', ",")
+    }
+}
+
+/// Наша запись хука у агента со старым сроком ([`stale_hooks`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StaleHook {
+    /// Событие агента (`PreToolUse`).
+    pub event: String,
+    /// Срок записи у агента, мс.
+    pub ms: u64,
+    /// Нужный срок — «пол» клиента (у `SessionEnd` Codex — его предел), с.
+    pub need_s: u32,
+}
+
+/// Наши хуки агента `agent` со сроком ниже «пола» клиента (`zam_core::agent_hooks`; у
+/// `SessionEnd` Codex — и выше его предела 3 с), в порядке таблицы агента. `hooks` — сроки по
+/// файлам агента ([`scan`], [`start`]): ключ [`key`] → срок, мс (`None` — запись без срока,
+/// [`NO_TIMEOUT_MS`]); пары вне таблицы не сверяются.
+pub fn stale_hooks(agent: Agent, hooks: &BTreeMap<String, Option<u64>>) -> Vec<StaleHook> {
+    let table = agent.hook_agent();
+    table
+        .hooks()
+        .iter()
+        .filter_map(|h| {
+            let ms = lookup(hooks, &key(h.event, h.kind))?;
+            let need = match table.max_timeout_s(h.event, h.kind) {
+                Some(max) if ms > u64::from(max) * 1000 => max,
+                Some(_) => return None,
+                None if ms < u64::from(h.timeout_s) * 1000 => h.timeout_s,
+                None => return None,
+            };
+            Some(StaleHook {
+                event: h.event.to_string(),
+                ms,
+                need_s: need,
+            })
+        })
+        .collect()
+}
+
+/// Срок ключа `k` в сроках хуков `hooks`, мс: записи нет — `None`; запись без срока —
+/// [`NO_TIMEOUT_MS`].
+fn lookup(hooks: &BTreeMap<String, Option<u64>>, k: &str) -> Option<u64> {
+    hooks.get(k).map(|t| t.unwrap_or(NO_TIMEOUT_MS))
 }
 
 /// Ожидание ответа `/recall` с препроцессингом, мс: срок препроцессинга пользователя
@@ -106,18 +178,16 @@ pub fn effective(table: u64, agent_ms: Option<u64>) -> u64 {
     table.min(cap)
 }
 
-/// Срок хука `session-start` у агента известен и меньше [`SESSION_START_FRESH_MS`] — хуки старые.
-pub fn start_stale(agent_ms: Option<u64>) -> bool {
-    agent_ms.is_some_and(|t| t < SESSION_START_FRESH_MS)
-}
-
-/// Время хука: действующий бюджет и срок этого хука у агента.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Время хука: действующий бюджет, срок этого хука у агента и (у `session-start`) наши хуки со
+/// старым сроком.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HookTime {
     /// Действующий бюджет, мс ([`effective`]).
     pub budget_ms: u64,
     /// Срок этого хука у агента, мс; `None` — неизвестен (или не нужен: хук без сети).
     pub agent_ms: Option<u64>,
+    /// Наши хуки со сроком ниже «пола» клиента ([`stale_hooks`]); считает только `session-start`.
+    pub stale: Vec<StaleHook>,
 }
 
 /// Хук ходит в сеть на этом входе: всё, кроме `pre-tool` и `post-tool` успеха (без сети, 50 мс).
@@ -139,22 +209,32 @@ pub fn resolve(env: &Env, inp: &Input) -> HookTime {
         return HookTime {
             budget_ms: table,
             agent_ms: None,
+            stale: Vec::new(),
         };
     }
     let session = inp.session_id.as_deref();
+    let mut stale = Vec::new();
     let agent_ms = match env.kind {
         Kind::SessionStart => {
             let pinned = start(env, session, inp.str("source"));
-            pinned
-                .get(&key(&inp.event, env.kind.as_str()))
-                .copied()
-                .flatten()
+            stale = stale_hooks(env.agent, &pinned);
+            lookup(&pinned, &key(&inp.event, env.kind.as_str()))
         }
         _ => for_hook(env, session, &inp.event, env.kind),
+    };
+    // предел самого агента (`SessionEnd` Codex — 3 с): больший срок в файле он не выдержит
+    let agent_ms = match env
+        .agent
+        .hook_agent()
+        .max_timeout_s(&inp.event, env.kind.as_str())
+    {
+        Some(max) => agent_ms.map(|t| t.min(u64::from(max) * 1000)),
+        None => agent_ms,
     };
     HookTime {
         budget_ms: effective(table, agent_ms),
         agent_ms,
+        stale,
     }
 }
 
@@ -164,7 +244,7 @@ pub fn key(event: &str, kind: &str) -> String {
 }
 
 /// Сроки хуков `zam` у агента сейчас — по его файлам настроек (см. модуль): ключ [`key`] → срок,
-/// мс (`None` — есть запись без срока).
+/// мс (записи без срока — [`NO_TIMEOUT_MS`]).
 pub fn scan(env: &Env) -> BTreeMap<String, Option<u64>> {
     let mut found: BTreeMap<String, Vec<Option<u64>>> = BTreeMap::new();
     for path in files(env) {
@@ -190,10 +270,7 @@ pub fn scan(env: &Env) -> BTreeMap<String, Option<u64>> {
 /// Срок хука запроса у агента сейчас — по его файлам настроек, мс; неизвестен — `None`.
 #[cfg(test)]
 fn current(env: &Env) -> Option<u64> {
-    scan(env)
-        .get(&key(PROMPT_EVENT, Kind::Prompt.as_str()))
-        .copied()
-        .flatten()
+    lookup(&scan(env), &key(PROMPT_EVENT, Kind::Prompt.as_str()))
 }
 
 /// Срок хука `kind` на событии `event` у агента этой сессии: закреплённый на её старте
@@ -202,13 +279,13 @@ pub fn for_hook(env: &Env, session: Option<&str>, event: &str, kind: Kind) -> Op
     let k = key(event, kind.as_str());
     if let Some(p) = session.and_then(|id| pinned(env, id)) {
         match p.hooks {
-            Some(m) => return m.get(&k).copied().flatten(),
+            Some(m) => return lookup(&m, &k),
             // закрепление прежнего клиента (M8.4) — только срок хука запроса
             None if kind == Kind::Prompt && event == PROMPT_EVENT => return p.timeout_ms,
             None => {}
         }
     }
-    scan(env).get(&k).copied().flatten()
+    lookup(&scan(env), &k)
 }
 
 /// Срок хука запроса для сессии: закреплённый на её старте, иначе [`current`].
@@ -233,10 +310,10 @@ pub fn start(
 
 /// Срок хука запроса на старте сессии ([`start`]): до закрепления — тот же, что закрепится.
 pub fn start_prompt(env: &Env, session: Option<&str>, source: Option<&str>) -> Option<u64> {
-    start(env, session, source)
-        .get(&key(PROMPT_EVENT, Kind::Prompt.as_str()))
-        .copied()
-        .flatten()
+    lookup(
+        &start(env, session, source),
+        &key(PROMPT_EVENT, Kind::Prompt.as_str()),
+    )
 }
 
 /// Закрепление сроков [`start`] за сессией (`hookto-<сессия>.json`). Пишет `session-start` в
@@ -260,10 +337,7 @@ fn pinned(env: &Env, session: &str) -> Option<Pin> {
 fn pin(env: &Env, session: &str, hooks: &BTreeMap<String, Option<u64>>) {
     let p = Pin {
         agent: env.agent.name().to_string(),
-        timeout_ms: hooks
-            .get(&key(PROMPT_EVENT, Kind::Prompt.as_str()))
-            .copied()
-            .flatten(),
+        timeout_ms: lookup(hooks, &key(PROMPT_EVENT, Kind::Prompt.as_str())),
         hooks: Some(hooks.clone()),
     };
     if let Err(e) = write_json_file(&pin_path(env, session), &p) {
@@ -272,7 +346,8 @@ fn pin(env: &Env, session: &str, hooks: &BTreeMap<String, Option<u64>>) {
 }
 
 /// `hookto-<сессия>.json`: агент, срок его хука запроса на старте сессии (`null` — неизвестен;
-/// поле M8.4, его читает и прежний клиент) и сроки всех хуков `zam` (M8.7).
+/// поле M8.4, его читает и прежний клиент) и сроки всех хуков `zam` (M8.7; `null` у ключа —
+/// запись без срока в закреплении прежнего клиента, [`NO_TIMEOUT_MS`]).
 #[derive(Debug, Serialize, Deserialize)]
 struct Pin {
     agent: String,
@@ -334,12 +409,10 @@ fn read_small(path: &Path) -> Option<String> {
     Some(text.strip_prefix('\u{feff}').unwrap_or(&text).to_string())
 }
 
-/// Меньший из найденных сроков; ничего не найдено или у записи нет срока — `None`.
+/// Меньший из найденных сроков (запись без срока — [`NO_TIMEOUT_MS`]); ничего не найдено —
+/// `None`.
 fn least(found: &[Option<u64>]) -> Option<u64> {
-    if found.is_empty() || found.iter().any(Option::is_none) {
-        return None;
-    }
-    found.iter().flatten().copied().min()
+    found.iter().map(|t| t.unwrap_or(NO_TIMEOUT_MS)).min()
 }
 
 /// Срок записи, с → мс: положительное число; иначе `None`.
@@ -448,30 +521,118 @@ mod tests {
         assert!(!fits(None, deep_wait_ms(5_000)));
     }
 
-    /// M8.7 §2.2: бюджет — меньшее из таблицы и срока агента минус 300 мс; срок неизвестен —
+    /// M8.9 T10: бюджет — меньшее из таблицы и срока агента минус 1000 мс; срок неизвестен —
     /// не больше 1700 мс; у `pre-tool` — свои 50 мс при любом сроке.
     #[test]
     fn effective_budget_from_table_and_agent() {
+        assert_eq!(AGENT_MARGIN_MS, 1000);
+        assert_eq!(UNKNOWN_CAP_MS, 1700);
+        assert_eq!(NO_TIMEOUT_MS, 30_000);
         // новые шаблоны: таблица
-        assert_eq!(effective(3000, Some(15_000)), 3000);
-        assert_eq!(effective(8000, Some(15_000)), 8000);
-        assert_eq!(effective(2000, Some(130_000)), 2000);
-        assert_eq!(effective(3000, Some(10_000)), 3000);
-        // старые шаблоны (2 с): 1700
-        assert_eq!(effective(3000, Some(2_000)), 1700);
-        assert_eq!(effective(2000, Some(2_000)), 1700);
+        assert_eq!(effective(15_000, Some(60_000)), 15_000);
+        assert_eq!(effective(30_000, Some(60_000)), 30_000);
+        assert_eq!(effective(10_000, Some(130_000)), 10_000);
+        assert_eq!(effective(10_000, Some(30_000)), 10_000);
+        assert_eq!(effective(20_000, Some(60_000)), 20_000);
+        // прежние шаблоны M8.7 (15 с у старта, 10 с у `checkpoint`, 5 с у ошибки `post-tool`):
+        // срок минус 1000 мс
+        assert_eq!(effective(30_000, Some(15_000)), 14_000);
+        assert_eq!(effective(20_000, Some(10_000)), 9_000);
+        assert_eq!(effective(10_000, Some(5_000)), 4_000);
+        // `SessionEnd` Codex: предел агента 3 с
+        assert_eq!(effective(20_000, Some(3_000)), 2_000);
+        // старые шаблоны (2 с): 1000
+        assert_eq!(effective(15_000, Some(2_000)), 1000);
         // срок неизвестен: 1700
-        assert_eq!(effective(8000, None), UNKNOWN_CAP_MS);
-        assert_eq!(effective(2000, None), 1700);
+        assert_eq!(effective(30_000, None), UNKNOWN_CAP_MS);
+        assert_eq!(effective(10_000, None), 1700);
         // хуки без сети — свои 50 мс
         assert_eq!(effective(50, None), 50);
-        assert_eq!(effective(50, Some(1_000)), 50);
+        assert_eq!(effective(50, Some(30_000)), 50);
         // срок агента меньше запаса — без сети
-        assert_eq!(effective(2000, Some(200)), 0);
-        // строка «обновите хуки»: только известный срок меньше 10 с
-        assert!(start_stale(Some(2_000)));
-        assert!(!start_stale(Some(15_000)));
-        assert!(!start_stale(None));
+        assert_eq!(effective(10_000, Some(900)), 0);
+    }
+
+    /// Сроки по ключам [`key`] (мс), как их отдаёт [`scan`].
+    fn map(pairs: &[(&str, Option<u64>)]) -> BTreeMap<String, Option<u64>> {
+        pairs.iter().map(|(k, t)| (k.to_string(), *t)).collect()
+    }
+
+    /// M8.9 T10: строка старых сроков — по всем нашим записям против «пола» клиента, в порядке
+    /// таблицы агента; запись без срока — 30 с; запись выше «пола» и пары вне таблицы — не
+    /// старые; у `SessionEnd` Codex «старый» и срок больше 3 с.
+    #[test]
+    fn stale_hooks_against_client_floor() {
+        let old = map(&[
+            ("SessionStart:session-start", Some(15_000)),
+            ("UserPromptSubmit:prompt", Some(130_000)),
+            ("PreToolUse:pre-tool", Some(1_000)),
+            ("PostToolUse:post-tool", Some(1_000)),
+            ("PostToolUseFailure:post-tool", Some(5_000)),
+            ("Stop:checkpoint", Some(10_000)),
+            ("PreCompact:checkpoint", None),
+            ("SessionEnd:checkpoint", Some(90_000)),
+            ("Notification:notify", Some(1_000)),
+        ]);
+        let s = stale_hooks(Agent::Claude, &old);
+        let events: Vec<(&str, u64, u32)> = s
+            .iter()
+            .map(|h| (h.event.as_str(), h.ms, h.need_s))
+            .collect();
+        assert_eq!(
+            events,
+            [
+                ("SessionStart", 15_000, 60),
+                ("PreToolUse", 1_000, 30),
+                ("PostToolUse", 1_000, 30),
+                ("PostToolUseFailure", 5_000, 30),
+                ("Stop", 10_000, 60),
+                ("PreCompact", 30_000, 60),
+            ]
+        );
+        let line = hooks_stale_line(&s).unwrap();
+        assert!(
+            line.starts_with(
+                "ZeroAIMemory: сроки хуков ZeroAIMemory у агента старые: SessionStart 15 с \
+                 (нужно 60), PreToolUse 1 с (нужно 30), PostToolUse 1 с (нужно 30), \
+                 PostToolUseFailure 5 с (нужно 30), Stop 10 с (нужно 60), PreCompact 30 с \
+                 (нужно 60) — "
+            ),
+            "{line}"
+        );
+        assert!(line.contains("`zam init`"), "{line}");
+        // новые сроки — строки нет; дробный срок — с запятой
+        let fresh: BTreeMap<String, Option<u64>> = Agent::Claude
+            .hook_agent()
+            .hooks()
+            .iter()
+            .map(|h| (key(h.event, h.kind), Some(u64::from(h.timeout_s) * 1000)))
+            .collect();
+        assert!(stale_hooks(Agent::Claude, &fresh).is_empty());
+        assert_eq!(hooks_stale_line(&[]), None);
+        let half = stale_hooks(
+            Agent::Kimi,
+            &map(&[("SubagentStop:subagent-stop", Some(2_500))]),
+        );
+        assert!(
+            hooks_stale_line(&half)
+                .unwrap()
+                .contains("SubagentStop 2,5 с (нужно 30)")
+        );
+        // Codex: `SessionEnd` 10 с — «старый» (нужно 3), 3 с и меньше — нет
+        let codex = |t: u64| stale_hooks(Agent::Codex, &map(&[("SessionEnd:checkpoint", Some(t))]));
+        assert_eq!(
+            codex(10_000),
+            [StaleHook {
+                event: "SessionEnd".into(),
+                ms: 10_000,
+                need_s: 3
+            }]
+        );
+        assert!(codex(3_000).is_empty());
+        assert!(codex(2_000).is_empty());
+        // нет записей — нечего сверять
+        assert!(stale_hooks(Agent::Codex, &BTreeMap::new()).is_empty());
     }
 
     /// Claude Code: exec form и строка, чужие обработчики — мимо; ключ — «событие:команда»; срок
@@ -498,9 +659,11 @@ mod tests {
         assert_eq!(of(&v, "SessionStart:session-start"), [Some(15_000)]);
         assert_eq!(of(&v, "PostToolUse:post-tool"), [Some(1_000)]);
         assert_eq!(of(&v, "PostToolUseFailure:post-tool"), [Some(5_000)]);
-        // без `timeout` — срок неизвестен
+        // без `timeout` — запись без срока: считается 30 с (M8.9 T10)
         assert_eq!(of(&v, "Stop:checkpoint"), [None]);
-        assert_eq!(least(&[Some(130_000), None]), None);
+        assert_eq!(least(&[Some(130_000), None]), Some(NO_TIMEOUT_MS));
+        assert_eq!(least(&[None]), Some(30_000));
+        assert_eq!(least(&[Some(130_000), Some(60_000)]), Some(60_000));
         // нет хуков — пусто; не JSON — ошибка
         assert!(json_timeouts(r#"{"model": "opus"}"#).unwrap().is_empty());
         assert!(json_timeouts("{").is_err());

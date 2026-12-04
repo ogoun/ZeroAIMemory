@@ -195,9 +195,9 @@ fn now_secs() -> u64 {
         .as_secs()
 }
 
-/// §2.2: бюджет хука — таблица, ограниченная сроком хука у агента минус 300 мс; срок
-/// неизвестен — 1700 мс. Сервер молчит: `session-start` со сроком агента 1 с выходит около
-/// 0,7 с, без срока — около 1,7 с; срок `session-start` меньше 10 с — строка «сроки хуков
+/// §2.2: бюджет хука — таблица, ограниченная сроком хука у агента минус 1000 мс (M8.9 T10); срок
+/// неизвестен — 1700 мс. Сервер молчит: `session-start` со сроком агента 2 с выходит около
+/// 1 с, без срока — около 1,7 с; срок `session-start` ниже «пола» клиента (60 с) — строка «сроки хуков
 /// старые» и `systemMessage` человеку (ниже — в `digest_stale_hooks_and_human_note`).
 #[test]
 fn budget_capped_by_agent_timeout() {
@@ -214,27 +214,33 @@ fn budget_capped_by_agent_timeout() {
     );
     let c = context(&o);
     assert!(c.contains("не ответил за срок хука"), "{c}");
-    // срок агента 1 с — 700 мс
-    p.claude_timeouts(&[("SessionStart", "session-start", 1.0)]);
+    // срок агента 2 с — 1000 мс
+    p.claude_timeouts(&[("SessionStart", "session-start", 2.0)]);
     let ev = p.ev("SessionStart", "bc-2", json!({"source": "startup"}));
     let (o, d) = p.hook(&url, "session-start", "claude", &ev, &[]);
     assert!(
-        d >= Duration::from_millis(550) && d < Duration::from_millis(1500),
+        d >= Duration::from_millis(850) && d < Duration::from_millis(2000),
         "{d:?}"
     );
-    // срок 1 с < 10 с: первой строкой — «сроки хуков старые», человеку — `systemMessage`
+    // срок 2 с < 60 с: первой строкой — «сроки хуков старые» со списком, человеку — `systemMessage`
     let v = json_of(&o);
     assert_eq!(
         v["systemMessage"],
         "ZeroAIMemory: обновите подключение — zam init (сроки хуков)"
     );
-    assert!(context(&o).starts_with(common::HOOKS_STALE), "{v}");
+    assert!(
+        context(&o).starts_with(&format!(
+            "{}: SessionStart 2 с (нужно 60)",
+            common::HOOKS_STALE
+        )),
+        "{v}"
+    );
     // закрепление сроков за сессией: `hookto-<сессия>.json` со всеми хуками
     let pin: Value = serde_json::from_str(
         &std::fs::read_to_string(p.session_file("hookto", "bc-2").unwrap()).unwrap(),
     )
     .unwrap();
-    assert_eq!(pin["hooks"]["SessionStart:session-start"], 1000, "{pin}");
+    assert_eq!(pin["hooks"]["SessionStart:session-start"], 2000, "{pin}");
 }
 
 /// §2.3: тело `POST /recall` хука несёт `timeout_ms` — остаток срока клиента минус 100 мс;
@@ -246,9 +252,9 @@ fn recall_timeout_ms_and_old_server_400() {
     reset_counts();
     let (url, seen) = stub(|_, _, _| (200, json!({"text": "Дайджест."}), Duration::ZERO));
     let p = Proj::new("timeout-ms");
-    // новые шаблоны: `session-start` 15 с, `prompt` 130 с
+    // новые шаблоны: `session-start` 60 с, `prompt` 130 с
     p.claude_timeouts(&[
-        ("SessionStart", "session-start", 15.0),
+        ("SessionStart", "session-start", 60.0),
         ("UserPromptSubmit", "prompt", 130.0),
     ]);
     let ev = p.ev("SessionStart", "tm-1", json!({"source": "startup"}));
@@ -257,7 +263,7 @@ fn recall_timeout_ms_and_old_server_400() {
     assert!(json_of(&o).get("systemMessage").is_none(), "сроки новые");
     let b = recalls(&seen, "session_start").pop().unwrap();
     let t = b["timeout_ms"].as_u64().unwrap();
-    assert!(t > 1500 && t <= 3000 - 30 - 100, "бюджет 3000: {t}");
+    assert!(t > 1500 && t <= 15_000 - 30 - 100, "бюджет 15 000: {t}");
     let pr = p.ev(
         "UserPromptSubmit",
         "tm-1",
@@ -266,7 +272,7 @@ fn recall_timeout_ms_and_old_server_400() {
     p.hook(&url, "prompt", "claude", &pr, &[]);
     let b = recalls(&seen, "prompt").pop().unwrap();
     let t = b["timeout_ms"].as_u64().unwrap();
-    assert!(t > 1000 && t <= 2000 - 30 - 100, "бюджет 2000: {t}");
+    assert!(t > 1000 && t <= 10_000 - 30 - 100, "бюджет 10 000: {t}");
     // старый сервер: 400 на `timeout_ms` — повтор без поля
     reset_counts();
     let (old, seen) = stub(|_, _, b| {
@@ -308,7 +314,7 @@ fn late_delivery_next_hook_once() {
         _ => (200, json!({"text": ""}), Duration::ZERO),
     });
     let p = Proj::new("late");
-    p.claude_timeouts(&[("SessionStart", "session-start", 1.0)]);
+    p.claude_timeouts(&[("SessionStart", "session-start", 2.0)]);
     let s = "lt-1";
     let ev = p.ev("SessionStart", s, json!({"source": "startup"}));
     let (o, _) = p.hook(&url, "session-start", "claude", &ev, &[common::LATE_ON]);
@@ -339,7 +345,7 @@ fn late_delivery_next_hook_once() {
     assert_eq!(late["source"], "startup");
     assert_eq!(late["text"], "Дайджест поздний.");
     assert!(late["fetched_at"].is_string());
-    // повтор — то же тело и `timeout_ms` по сроку процесса (60 с)
+    // повтор — то же тело и `timeout_ms` по сроку процесса (300 с)
     let bodies = recalls(&seen, "session_start");
     assert_eq!(bodies.len(), 2, "{bodies:?}");
     assert_eq!(bodies[1]["session_id"], s);
@@ -431,8 +437,8 @@ fn hookstat_and_status_line() {
     let (slow, _seen) = stub(|_, _, _| (200, json!({"text": "Д"}), Duration::from_secs(5)));
     let p = Proj::new("hookstat");
     p.claude_timeouts(&[
-        ("SessionStart", "session-start", 0.8),
-        ("UserPromptSubmit", "prompt", 0.8),
+        ("SessionStart", "session-start", 1.5),
+        ("UserPromptSubmit", "prompt", 1.5),
     ]);
     let ev = p.ev("SessionStart", "hs-1", json!({"source": "startup"}));
     p.hook(&slow, "session-start", "claude", &ev, &[]);
@@ -557,7 +563,7 @@ fn digest_stale_hooks_and_human_note() {
     assert!(v.get("systemMessage").is_none(), "{v}");
     assert!(context(&o).starts_with(common::HOOKS_STALE));
     // новые сроки и актуальный блок — тишина для человека
-    p.claude_timeouts(&[("SessionStart", "session-start", 15.0)]);
+    p.claude_timeouts(&[("SessionStart", "session-start", 60.0)]);
     std::fs::write(
         p.repo.join("CLAUDE.md"),
         "<!-- zeroaimemory:begin v11 -->\nZeroAIMemoryUrl=http://h\n<!-- zeroaimemory:end -->\n",

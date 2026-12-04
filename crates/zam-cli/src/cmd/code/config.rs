@@ -52,7 +52,7 @@ impl Default for CodeConfig {
             exclude_gitattributes: true,
             max_file_bytes: 1_048_576,
             max_files: 50_000,
-            parse_timeout_ms: 200,
+            parse_timeout_ms: 2000,
             send_signatures: true,
         }
     }
@@ -234,7 +234,7 @@ pub fn load(home: &Path, root: &Path) -> Result<CodeConfig, CliError> {
             "max_file_bytes",
         )?,
         max_files: ranged(s.max_files, 50_000, 1, 500_000, "max_files")? as u32,
-        parse_timeout_ms: ranged(s.parse_timeout_ms, 200, 10, 10_000, "parse_timeout_ms")?,
+        parse_timeout_ms: ranged(s.parse_timeout_ms, 2000, 10, 60_000, "parse_timeout_ms")?,
         send_signatures: s.send_signatures.unwrap_or(d.send_signatures),
     })
 }
@@ -281,7 +281,7 @@ mod tests {
         assert!(c.lang_on(Lang::Go) && !c.lang_on(Lang::Python));
         for (bad, key) in [
             ("max_file_bytes = 1023", "max_file_bytes"),
-            ("parse_timeout_ms = 10001", "parse_timeout_ms"),
+            ("parse_timeout_ms = 60001", "parse_timeout_ms"),
             ("max_files = -1", "max_files"),
             ("auto_interval_min = 0", "auto_interval_min"),
         ] {

@@ -1,5 +1,6 @@
-//! `zam hook prompt` (`UserPromptSubmit`; бюджет M8.7 §2.1 — 2000 мс, не больше срока хука у
-//! агента минус 300 мс): `/recall(prompt)` — 0–3 подсказки или тишина. Серверу уходят первые
+//! `zam hook prompt` (`UserPromptSubmit`; бюджет — `zam_core::agent_hooks::PROMPT_HOOK_BUDGET_MS`
+//! (10 000 мс), не больше срока хука у агента минус 1000 мс): `/recall(prompt)` — 0–3 подсказки
+//! или тишина. Серверу уходят первые
 //! [`PROMPT_SEND_MAX`] байт промпта (сервер ищет по первым 512 символам) и `timeout_ms` по остатку
 //! срока ([`super::post_recall`], M8.7 §2.3). Каждый промпт освежает `session.json` (текущая
 //! сессия для CLI).

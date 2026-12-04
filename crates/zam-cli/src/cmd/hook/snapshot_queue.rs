@@ -29,7 +29,9 @@
 //!   прежний снимок сессии на сервере не затирается **[решение исполнителя]**.
 //! - **Тело** ([`PutBody`]) — сериализованный [`Snapshot`] и `taken_at`: размер тела меряется
 //!   ([`body_bytes`]), запас [`super::snapshot::ENVELOPE_RESERVE`] покрывает `taken_at`.
-//! - **Отправка** ([`flush`]): свой срок [`SNAPSHOT_PUT_MS`] внутри бюджета хука,
+//! - **Отправка** ([`flush`]): свой срок `PUT` по событию ([`put_ms`]: `Stop` —
+//!   [`SNAPSHOT_PUT_STOP_MS`], `PreCompact`, `PostCompact`, `SessionEnd` — [`SNAPSHOT_PUT_END_MS`],
+//!   отправка очередей со старта сессии — [`SNAPSHOT_PUT_START_MS`]) внутри бюджета хука,
 //!   `X-Zam-Session` — id сессии снимка (явная сессия §8а), правка очереди — под замком
 //!   `.snapq-….json.lock`. 2xx —
 //!   очередь удаляется; 404/405 (старый сервер, маршрута нет) — счётчик попыток очереди, после
@@ -42,7 +44,7 @@
 //! - **Отложенный конец сессии** (M7.6 §9.4 п. 2, [`end_session`]): `PATCH {ended: true}` у
 //!   `SessionEnd` не удался (сеть, срок, 5xx) — метка `endq-<сессия>.json` (id, момент);
 //!   `session-start` любой сессии проекта отправляет до [`FLUSH_OTHERS_MAX`] меток в сроке
-//!   [`SNAPSHOT_PUT_MS`] ([`flush_end_marks`]), удаляя принятые и отвергнутые 4xx; метки старше
+//!   [`SNAPSHOT_PUT_START_MS`] ([`flush_end_marks`]), удаляя принятые и отвергнутые 4xx; метки старше
 //!   [`cache::SHOWN_TTL`] убирает уборка.
 //! - **`hooks.log`** — повод, размер, полнота и итог отправки (ответ сервера — только `HTTP <код>`
 //!   и `type`, без `detail`); текста снимка там нет. Упор
@@ -89,9 +91,18 @@ pub const MAX_BYTES: usize = 16 * 1024;
 pub const POST_COMPACT_FRESH: Duration = Duration::from_secs(5 * 60);
 /// Очередей других сессий, которые `session-start` отправляет за раз (новые первыми).
 pub const FLUSH_OTHERS_MAX: usize = 3;
-/// Срок `PUT` снимка внутри бюджета хука, мс (как `IMPACT_MS` у `checkpoint`): медленный
-/// сервер не съедает бюджет `/recall` у `session-start`; не успел — снимок в очереди.
-pub const SNAPSHOT_PUT_MS: u64 = 60;
+/// Срок `PUT` снимка на `Stop` внутри бюджета хука, мс (как `IMPACT_MS` у `checkpoint`; повторы
+/// при сбое сети — в нём): не успел — снимок в очереди, уйдёт со следующим хуком.
+pub const SNAPSHOT_PUT_STOP_MS: u64 = 500;
+/// Срок `PUT` снимка на `PreCompact`, `PostCompact` и `SessionEnd`, мс: снимок перед сжатием и
+/// концом сессии — последний, бюджет хука там 20 с.
+pub const SNAPSHOT_PUT_END_MS: u64 = 1000;
+/// Срок `PUT` при отправке очередей со старта сессии (снимок `compact`, догоняющий, очереди других
+/// сессий, метки отложенного конца), мс: медленный сервер не съедает бюджет `/recall`.
+pub const SNAPSHOT_PUT_START_MS: u64 = 300;
+/// Доля бюджета хука, не больше которой идёт `PUT` со старта сессии ([`put_limit`]): бюджет,
+/// урезанный сроком агента, остаётся `/recall` (при бюджете 15 с — весь [`SNAPSHOT_PUT_START_MS`]).
+pub const START_PUT_SHARE: u64 = 5;
 
 /// Состояние снимка сессии `snapst-<сессия>.json`: журнал агента, его размер и момент снимка.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -426,7 +437,7 @@ fn run_noted(env: &Env, s: &Settings, job: Job, send: bool, note: Option<&SendNo
         session: job.session.clone(),
         trigger: job.trigger,
         tail_kb: s.snapshot_tail_kb(),
-        deadline: s.snapshot_deadline(),
+        deadline: s.snapshot_deadline(job.trigger),
         max_bytes: MAX_BYTES,
         summary: job.summary.clone(),
         min_len: job.min_len,
@@ -439,7 +450,7 @@ fn run_noted(env: &Env, s: &Settings, job: Job, send: bool, note: Option<&SendNo
     let prev = read_state(&st_path);
     let flush_old = || {
         if send {
-            flush_noted(env, &job.session, note);
+            flush_noted(env, &job.session, note, job.trigger);
         }
     };
     let unreadable = matches!(taken, Taken::Unreadable);
@@ -501,7 +512,7 @@ fn run_noted(env: &Env, s: &Settings, job: Job, send: bool, note: Option<&SendNo
             send,
             note,
             register: None,
-            put: Duration::from_millis(put_ms()),
+            put: put_limit(env, job.trigger),
         },
     );
 }
@@ -589,7 +600,7 @@ fn store(
     let st_path = state_path(env, &job.session);
     let flush_old = || {
         if send {
-            flush_noted(env, &job.session, note);
+            flush_noted(env, &job.session, note, job.trigger);
         }
     };
     let taken_at = cache::now_rfc3339();
@@ -961,9 +972,11 @@ pub enum Sent {
     Dropped(String),
 }
 
-/// Срок `PUT` снимка, мс ([`SNAPSHOT_PUT_MS`]); отладочная сборка или фича `test-hooks` —
-/// `ZAM_TEST_SNAPSHOT_PUT_MS` (тесты содержимого под нагрузкой).
-fn put_ms() -> u64 {
+/// Срок `PUT` снимка по поводу `trigger`, мс: `Stop` — [`SNAPSHOT_PUT_STOP_MS`], `PreCompact`,
+/// `PostCompact`, `SessionEnd` — [`SNAPSHOT_PUT_END_MS`], снимки старта сессии (`compact`,
+/// догоняющий) и отправка очередей со старта — [`SNAPSHOT_PUT_START_MS`]; отладочная сборка или
+/// фича `test-hooks` — `ZAM_TEST_SNAPSHOT_PUT_MS` (тесты содержимого под нагрузкой).
+pub fn put_ms(trigger: SnapTrigger) -> u64 {
     #[cfg(any(feature = "test-hooks", debug_assertions))]
     if let Some(ms) = std::env::var("ZAM_TEST_SNAPSHOT_PUT_MS")
         .ok()
@@ -971,17 +984,62 @@ fn put_ms() -> u64 {
     {
         return ms;
     }
-    SNAPSHOT_PUT_MS
+    put_ms_of(trigger)
 }
 
-/// Отправка очереди сессии `session` со своим сроком [`SNAPSHOT_PUT_MS`] внутри бюджета хука (не
+/// Срок `PUT` снимка по поводу `trigger` в хуке `env`: [`put_ms`], а со старта сессии — не
+/// больше `1/`[`START_PUT_SHARE`] бюджета хука (срок агента урезал бюджет — `/recall` остаётся
+/// его большая часть).
+pub fn put_limit(env: &Env, trigger: SnapTrigger) -> Duration {
+    let ms = put_ms(trigger);
+    let ms = match trigger {
+        SnapTrigger::SessionStartCompact | SnapTrigger::CatchUp | SnapTrigger::Manual => {
+            ms.min(env.budget_ms() / START_PUT_SHARE)
+        }
+        _ => ms,
+    };
+    Duration::from_millis(ms)
+}
+
+/// Срок `PUT` по поводу без тестовой подмены ([`put_ms`]).
+fn put_ms_of(trigger: SnapTrigger) -> u64 {
+    match trigger {
+        SnapTrigger::Stop => SNAPSHOT_PUT_STOP_MS,
+        SnapTrigger::PreCompact | SnapTrigger::PostCompact | SnapTrigger::SessionEnd => {
+            SNAPSHOT_PUT_END_MS
+        }
+        SnapTrigger::SessionStartCompact | SnapTrigger::CatchUp | SnapTrigger::Manual => {
+            SNAPSHOT_PUT_START_MS
+        }
+    }
+}
+
+/// Повод снимка по событию `checkpoint` (`Stop`, `PreCompact`, `PostCompact`, `SessionEnd`);
+/// прочие события (отправка очередей со старта сессии) — [`SnapTrigger::CatchUp`]: сроки старта.
+pub fn trigger_of_event(event: &str) -> SnapTrigger {
+    match event {
+        "Stop" => SnapTrigger::Stop,
+        "PreCompact" => SnapTrigger::PreCompact,
+        "PostCompact" => SnapTrigger::PostCompact,
+        "SessionEnd" => SnapTrigger::SessionEnd,
+        _ => SnapTrigger::CatchUp,
+    }
+}
+
+/// Отправка очереди сессии `session` со сроком `PUT` повода `trigger` ([`put_ms`]) внутри бюджета хука (не
 /// успел — снимок остаётся в очереди); `None` — нечего отправлять, старый сервер уже ответил
 /// [`OLD_SERVER_ATTEMPTS`] раз или нет клиента (причина уже в журнале); нет остатка бюджета —
 /// `Queued` с причиной. Правка очереди по ответу — под замком и
 /// только если очередь не сменилась за время запроса (новый снимок не трогается). `note` (поток
 /// снимка `checkpoint`) получает начало и конец запроса; `what` — что отправляется.
-fn flush(env: &Env, session: &str, what: &str, note: Option<&SendNote>) -> Option<Sent> {
-    flush_within(env, session, what, note, Duration::from_millis(put_ms()))
+fn flush(
+    env: &Env,
+    session: &str,
+    what: &str,
+    note: Option<&SendNote>,
+    trigger: SnapTrigger,
+) -> Option<Sent> {
+    flush_within(env, session, what, note, put_limit(env, trigger))
 }
 
 /// [`flush`] со сроком `put` на регистрацию сессии (если она в очереди) и `PUT` вместе.
@@ -1008,7 +1066,7 @@ fn flush_within(
     }
     let mut client = env.client_within(put)?;
     // фактический срок запроса — остаток до абсолютного срока клиента (меньшее из своего срока
-    // `PUT` от создания клиента и срока HTTP хука; у `checkpoint` остаток бывает меньше 60 мс): с
+    // `PUT` от создания клиента и срока HTTP хука; остаток бывает меньше своего срока): с
     // ним и сравнивается опоздание. Бюджет вышел за время чтения настроек подключения — запроса
     // нет (срок 0 мс был бы ложной причиной «срок PUT 0 мс»)
     let spent = || {
@@ -1024,8 +1082,8 @@ fn flush_within(
     else {
         return Some(spent());
     };
-    // для строки журнала — целые мс вверх: свой срок 60 мс, от которого до этой строки прошли
-    // микросекунды, — это «срок PUT 60 мс», а не 59
+    // для строки журнала — целые мс вверх: свой срок 500 мс, от которого до этой строки прошли
+    // микросекунды, — это «срок PUT 500 мс», а не 499
     let limit =
         Duration::from_millis(u64::try_from(left.as_micros().div_ceil(1000)).unwrap_or(u64::MAX));
     // сессия субагента (M8.8): сначала регистрация — её могло не завести `SubagentStart`; сеть
@@ -1217,8 +1275,8 @@ pub fn flush_others(env: &Env, except: &[&str], snapshots: bool, current: Option
 /// Очереди снимков сессий субагентов родителя `parent` (M8.8: id `<parent>:<agent_id>`; длинные
 /// id `sub-<hex>` по имени не связать — они уходят со стартом сессии, [`flush_others`]), новые
 /// первыми, до [`FLUSH_OTHERS_MAX`], пока у хука есть остаток срока HTTP **[решение координатора
-/// M8.8]**.
-pub fn flush_children(env: &Env, parent: &str) {
+/// M8.8]**; срок `PUT` — повода `trigger` события `checkpoint` родителя ([`put_ms`]).
+pub fn flush_children(env: &Env, parent: &str, trigger: SnapTrigger) {
     let Ok(rd) = std::fs::read_dir(env.cache_dir()) else {
         return;
     };
@@ -1247,7 +1305,7 @@ pub fn flush_children(env: &Env, parent: &str) {
         if env.http_left().is_none_or(|d| d < cache::FLUSH_MIN_LEFT) {
             break;
         }
-        flush_logged(env, &id);
+        flush_noted(env, &id, None, trigger);
     }
 }
 
@@ -1277,14 +1335,14 @@ pub fn spawn_checkpoint(env: &Env, inp: &Input, s: &Settings) -> SnapWait {
                     Some(job) => run_noted(&env, &s, job, true, note),
                     None => {
                         if let Some(id) = inp.session_id.as_deref().filter(|id| queued(&env, id)) {
-                            flush_noted(&env, id, note);
+                            flush_noted(&env, id, note, trigger_of_event(&inp.event));
                         }
                     }
                 }
                 // снимки субагентов запасного пути (M8.8): `post-tool` родителя кладёт их в
                 // очередь без сети — уходят с ближайшим `checkpoint` родителя
                 if let Some(id) = inp.session_id.as_deref() {
-                    flush_children(&env, id);
+                    flush_children(&env, id, trigger_of_event(&inp.event));
                 }
             }));
             if r.is_err() {
@@ -1313,20 +1371,27 @@ pub struct SnapWait {
 }
 
 /// Ожидание потока снимка `checkpoint` после сетевой части. Предел абсолютный: меньшее из конца
-/// бюджета хука (от старта процесса) без [`EXIT_LOG_RESERVE`] и запуска потока + срок снимка +
-/// срок `PUT` + [`WAIT_SLACK`] — медленное решение или сеть не уводят выход хука (и `decision:
-/// block` у `Stop`) за бюджет; обычный снимок успевает целиком (очередь и `snapst-*` записаны).
-/// Поток не успел — хук выходит без него, но итог отправки в `hooks.log` не теряется: строку за
-/// поток пишет хук ([`SendNote::late`]).
+/// бюджета хука (от старта процесса) без [`EXIT_LOG_RESERVE`] и запуска потока + срок сборки
+/// снимка + срок `PUT` этого события + [`WAIT_SLACK`] ([`snapshot_wait`]): хук ждёт поток, пока
+/// снимок может успеть, но не дольше остатка бюджета — медленное решение или сеть не уводят
+/// выход хука (и `decision: block` у `Stop`) за бюджет; обычный снимок успевает целиком (очередь
+/// и `snapst-*` записаны). Поток не успел — хук выходит без него, но итог отправки в `hooks.log`
+/// не теряется: строку за поток пишет хук ([`SendNote::late`]).
 pub fn wait_snapshot(env: &Env, s: &Settings, w: &SnapWait) {
     use std::sync::mpsc::RecvTimeoutError;
-    let own = s.snapshot_deadline() + Duration::from_millis(put_ms()) + WAIT_SLACK;
+    let own = snapshot_wait(s, trigger_of_event(&w.event));
     let own_left = own.saturating_sub(w.started.elapsed());
     let to_exit = env.budget_left().saturating_sub(EXIT_LOG_RESERVE);
     // `Disconnected` — поток не запущен (строка об этом уже в журнале)
     if w.rx.recv_timeout(own_left.min(to_exit)) == Err(RecvTimeoutError::Timeout) {
         w.note.late(env, &w.rx, &w.event);
     }
+}
+
+/// Свой предел ожидания потока снимка `checkpoint` по поводу `trigger` (от запуска потока): срок
+/// сборки снимка ([`Settings::snapshot_deadline`]) + срок `PUT` ([`put_ms`]) + [`WAIT_SLACK`].
+fn snapshot_wait(s: &Settings, trigger: SnapTrigger) -> Duration {
+    s.snapshot_deadline(trigger) + Duration::from_millis(put_ms(trigger)) + WAIT_SLACK
 }
 
 /// Остаток хвоста ожидания внутри [`SendNote::late`] в момент `now`: до `until` (начало `late` +
@@ -1342,16 +1407,17 @@ fn tail_left(
 /// Сколько хук ждёт запись строки итога потоком снимка, заставшую предел ожидания
 /// ([`SendNote::late`]). Число — между двумя границами. Снизу — хвост записи строки в
 /// `hooks.log` на занятом HDD: создание файла 45–117 мс у 10–15 % запусков (замеры 17b-http),
-/// то есть обычная остановка диска покрыта с запасом ×2. Сверху — тайм-аут хука у агента: бюджет
-/// хука не больше срока хука у агента минус 300 мс (M8.7 §2.2; старые шаблоны — 2 с и бюджет
-/// 1700 мс), и 250 мс после бюджета в этот запас входят. Диск стоит дольше — строка итога
-/// теряется, а вывод хука нет.
-const LOG_WAIT_MAX: Duration = Duration::from_millis(250);
+/// то есть обычная остановка диска покрыта с запасом. Сверху — тайм-аут хука у агента: бюджет
+/// хука не больше срока хука у агента минус [`super::agent_timeout::AGENT_MARGIN_MS`] (1000 мс;
+/// старые шаблоны со сроком 2 с — бюджет 1700 мс и запас 300 мс), и половина запаса после
+/// бюджета в него входит. Диск стоит дольше — строка итога теряется, а вывод хука нет.
+const LOG_WAIT_MAX: Duration = Duration::from_millis(super::agent_timeout::AGENT_MARGIN_MS / 2);
 /// Шаг опроса замка в этом ожидании.
 const LOG_WAIT_POLL: Duration = Duration::from_millis(2);
 
-/// Запас ожидания потока снимка сверх его сроков: решение, журнал сессии, `snapst-*`, очередь.
-const WAIT_SLACK: Duration = Duration::from_millis(50);
+/// Запас ожидания потока снимка сверх его сроков: решение, журнал сессии, `snapst-*`, очередь —
+/// запись файлов кэша; на занятом HDD создание файла — до 117 мс (замеры 17b-http), запас — вдвое.
+const WAIT_SLACK: Duration = Duration::from_millis(250);
 
 /// Хвост бюджета хука, который ожидание потока снимка оставляет хуку на строку итога отправки
 /// ([`SendNote::late`]): запись строки не выводит хук за бюджет, остаток хвоста после неё снова
@@ -1410,15 +1476,22 @@ fn test_panic(transcript: &Path) {
     let _ = transcript;
 }
 
-/// Отправка очереди сессии без нового снимка, итог — в `hooks.log`.
+/// Отправка очереди сессии без нового снимка со сроком `PUT` старта сессии
+/// ([`SNAPSHOT_PUT_START_MS`]), итог — в `hooks.log`.
 pub fn flush_logged(env: &Env, session: &str) {
-    flush_noted(env, session, None);
+    flush_noted(env, session, None, SnapTrigger::CatchUp);
 }
 
 /// [`flush_logged`] с общим итогом отправки `note` (поток снимка `checkpoint`, [`SendNote`]).
-fn flush_noted(env: &Env, session: &str, note: Option<&SendNote>) {
+fn flush_noted(env: &Env, session: &str, note: Option<&SendNote>, trigger: SnapTrigger) {
     let what = "снимок из очереди";
-    log_sent(env, what, flush(env, session, what, note), false, note);
+    log_sent(
+        env,
+        what,
+        flush(env, session, what, note, trigger),
+        false,
+        note,
+    );
 }
 
 /// Неотправленная очередь снимка сессии есть (один `stat`).
@@ -1505,7 +1578,7 @@ pub fn end_session(env: &Env, session: &str) {
 
 /// Метки отложенного конца сессий (`marks` — файлы и их время): своя (`current` — сессия снова
 /// идёт) снимается без запроса; из прочих — до [`FLUSH_OTHERS_MAX`] самых новых, одним клиентом
-/// со сроком [`SNAPSHOT_PUT_MS`] на все: 2xx и 4xx (сессии нет, отказ — повтор не поможет) —
+/// со сроком [`SNAPSHOT_PUT_START_MS`] на все: 2xx и 4xx (сессии нет, отказ — повтор не поможет) —
 /// метка удаляется, прочее — остаётся до следующего старта; битая метка удаляется. Метки старше
 /// [`cache::SHOWN_TTL`] убирает уборка кэша.
 pub fn flush_end_marks(
@@ -1532,7 +1605,7 @@ pub fn flush_end_marks(
             break;
         }
         if client.is_none() {
-            client = env.client_within(Duration::from_millis(put_ms()));
+            client = env.client_within(put_limit(env, SnapTrigger::CatchUp));
         }
         let Some(c) = client.as_ref() else {
             break;
@@ -1563,7 +1636,7 @@ mod tests {
     use std::time::Instant;
 
     /// Окружение хука в пустом каталоге проекта (`target/tmp`), журнал хуков пуст; `age` —
-    /// сколько «прошло» от старта процесса (бюджет `session-start` — 300 мс).
+    /// сколько «прошло» от старта процесса (бюджет — `Kind::default_budget_ms`, до разбора входа).
     fn env_at(name: &str, age: Duration) -> Env {
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../target/tmp")

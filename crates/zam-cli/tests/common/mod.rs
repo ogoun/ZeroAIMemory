@@ -83,6 +83,10 @@ fn clean_env(mut c: Command) -> Command {
     // сборки до 60 с и слал бы заглушкам лишние `/recall`; её тесты включают её сами
     // ([`LATE_ON`])
     c.env("ZAM_TEST_LATE", "0");
+    // повторы при сбое сети и метка недоступности хуков (M8.9 T10) — выключены: тесты с
+    // выключенной заглушкой ждали бы весь круг повторов; их тесты включают их сами
+    // ([`NET_RETRY_ON`])
+    c.env("ZAM_TEST_NET_RETRY", "0");
     c
 }
 
@@ -90,12 +94,16 @@ fn clean_env(mut c: Command) -> Command {
 /// [`zam_cmd`]).
 pub const LATE_ON: (&str, &str) = ("ZAM_TEST_LATE", "1");
 
+/// Переменная, с которой тест включает повторы при сбое сети и метку недоступности (снимает
+/// `ZAM_TEST_NET_RETRY=0` из [`zam_cmd`]).
+pub const NET_RETRY_ON: (&str, &str) = ("ZAM_TEST_NET_RETRY", "1");
+
 /// Прежние бюджеты хуков §10.3 (до M8.7), мс: `session-start`, `subagent-start` — 300, `prompt`
 /// и `post-tool` ошибки — 250, `checkpoint` — 100, `pre-tool` и `post-tool` успеха — 50.
 ///
-/// С M8.7 бюджет хука — таблица §2.1 (2–8 с), ограниченная сроком хука у агента минус 300 мс
-/// (§2.2; срок неизвестен — 1700 мс). Замеры времени тестов идут **со сроками агента**
-/// [`legacy_hook_env`] — срок = прежний бюджет + 300 мс, и действующий бюджет хука равен
+/// Бюджет хука — таблица `Kind::budget_ms` (10–30 с), ограниченная сроком хука у агента минус
+/// запас 1000 мс (срок неизвестен — 1700 мс). Замеры времени тестов идут **со сроками агента**
+/// [`legacy_hook_env`] — срок = прежний бюджет + 1000 мс, и действующий бюджет хука равен
 /// прежнему: механизм срока проверяется тем же путём, что в продукте (и в release без
 /// `test-hooks`), быстрый путь с отвечающим сервером по-прежнему обязан уложиться в прежние
 /// сотни мс, а серия с зависшим сервером идёт по 0,3 с, а не по 1,7–8 с.
@@ -110,7 +118,8 @@ pub fn legacy_budget_ms(kind: &str) -> u64 {
 
 /// Каталог сроков хуков агента для замеров ([`legacy_budget_ms`]): `.claude/settings.json`
 /// (каталог проекта Claude Code — `CLAUDE_PROJECT_DIR`) и `hooks.json` Codex (`CODEX_HOME`) со
-/// сроками = прежний бюджет + 300 мс. Свой на процесс тестов; пишется один раз.
+/// сроками = прежний бюджет + 1000 мс (запас `AGENT_MARGIN_MS`). Свой на процесс тестов;
+/// пишется один раз.
 pub fn legacy_hook_dir() -> &'static PathBuf {
     static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     DIR.get_or_init(|| {
@@ -118,7 +127,7 @@ pub fn legacy_hook_dir() -> &'static PathBuf {
             .join(format!("hook-legacy-timeouts-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(d.join(".claude")).unwrap();
-        let s = |kind: &str| (legacy_budget_ms(kind) + 300) as f64 / 1000.0;
+        let s = |kind: &str| (legacy_budget_ms(kind) + 1000) as f64 / 1000.0;
         let events: [(&str, &str, f64); 10] = [
             ("SessionStart", "session-start", s("session-start")),
             ("SubagentStart", "subagent-start", s("subagent-start")),
@@ -173,7 +182,7 @@ pub fn legacy_hook_env() -> [(&'static str, &'static PathBuf); 2] {
 }
 
 /// Начало строки дайджеста «сроки хуков у агента старые» (M8.7 §2.2): её даёт `session-start`
-/// со сроками [`legacy_hook_env`] (меньше 10 с).
+/// со сроками [`legacy_hook_env`] (ниже «пола» клиента, M8.9 T10).
 pub const HOOKS_STALE: &str = "ZeroAIMemory: сроки хуков ZeroAIMemory у агента старые";
 
 /// Текст дайджеста без первой строки [`HOOKS_STALE`] (замеры со сроками [`legacy_hook_env`]).

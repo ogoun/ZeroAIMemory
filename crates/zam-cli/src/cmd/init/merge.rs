@@ -262,7 +262,11 @@ fn our_timeouts(root: &J) -> Vec<(String, String, J)> {
 /// команды в настройках `root` до слияния. Только вверх: больший срок фрагмента (новый сервер)
 /// и больший срок пользователя в файле сохраняются **[решение исполнителя M8.7]**; чужие
 /// обработчики и пары вне таблицы без прежнего срока — как во фрагменте. Повод: клиент новее
-/// сервера (бюджет старта 3 с) со старым сервером писал агенту срок 2 с, и хук упирался в него.
+/// сервера со старым сервером писал агенту прежний короткий срок, и хук упирался в него.
+///
+/// Исключение — предел самого агента ([`HookAgent::max_timeout_s`]): `SessionEnd` у Codex
+/// больше 3 с агент не выдерживает, и срок там опускается до предела, даже прежний 10 (M8.9
+/// T10).
 pub fn floor_timeouts(ours: &J, root: &J, agent: HookAgent) -> J {
     let kept = our_timeouts(root);
     let num = |v: &J| match v {
@@ -296,6 +300,12 @@ pub fn floor_timeouts(ours: &J, root: &J, agent: HookAgent) -> J {
                     && timeout_secs(h).is_none_or(|cur| num(&f) > cur)
                 {
                     h.set("timeout", f);
+                }
+                // предел агента — единственный случай «вниз»
+                if let Some(max) = agent.max_timeout_s(event, &kind)
+                    && timeout_secs(h).is_none_or(|cur| cur > f64::from(max))
+                {
+                    h.set("timeout", J::Num(max.into()));
                 }
             }
         }
@@ -589,10 +599,7 @@ mod tests {
         let events: Vec<String> = agent
             .hooks()
             .iter()
-            .map(|h| {
-                let t = if h.timeout_s == 1 { 1 } else { 2 };
-                format!(r#""{}": [{{"hooks": [{}]}}]"#, h.event, handler(h.kind, t))
-            })
+            .map(|h| format!(r#""{}": [{{"hooks": [{}]}}]"#, h.event, handler(h.kind, 2)))
             .collect();
         J::parse(&format!(r#"{{"hooks": {{{}}}}}"#, events.join(", "))).unwrap()
     }
@@ -608,9 +615,9 @@ mod tests {
             .collect()
     }
 
-    /// M8.7: фрагмент старого сервера (2/1 с) после пола — сроки таблицы клиента у Claude Code и
-    /// Codex (у Codex `PostToolUse` — 5 с: принимает и ошибку); больший срок фрагмента (новый
-    /// сервер) не трогается; повтор с тем же файлом — те же сроки.
+    /// Фрагмент старого сервера (2 с) после пола — сроки таблицы клиента у Claude Code и Codex (у
+    /// Codex `PostToolUse` — 30 с: принимает и ошибку; `SessionEnd` — 3 с, предел агента); больший
+    /// срок фрагмента (новый сервер) не трогается; повтор с тем же файлом — те же сроки.
     #[test]
     fn floor_raises_old_server_fragment_to_table() {
         for agent in [HookAgent::Claude, HookAgent::Codex] {
@@ -629,7 +636,8 @@ mod tests {
                 assert_eq!(t, f64::from(h.timeout_s), "{agent:?} {}", h.event);
             }
             if agent == HookAgent::Codex {
-                assert!(got.contains(&("PostToolUse".to_string(), 5.0)), "{got:?}");
+                assert!(got.contains(&("PostToolUse".to_string(), 30.0)), "{got:?}");
+                assert!(got.contains(&("SessionEnd".to_string(), 3.0)), "{got:?}");
             }
             // повтор: пол по уже поднятому файлу ничего не меняет
             let once = root.pretty();
@@ -639,11 +647,46 @@ mod tests {
         }
         // новый сервер со сроком больше таблицы — его срок
         let newer = J::parse(
-            r#"{"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "zam", "args": ["hook", "session-start"], "timeout": 30}]}]}}"#,
+            r#"{"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "zam", "args": ["hook", "session-start"], "timeout": 90}]}]}}"#,
         )
         .unwrap();
         let f = floor_timeouts(&newer, &J::Obj(Vec::new()), HookAgent::Claude);
         assert_eq!(f, newer);
+    }
+
+    /// M8.9 T10 (§8): прежние записи после `zam init` — Claude Code `pre-tool` 1 → 30,
+    /// `session-start` 15 → 60, Codex `SessionEnd` 10 → 3 (предел агента — единственный случай
+    /// «вниз»); запись выше пола не трогается.
+    #[test]
+    fn floor_t10_values() {
+        let claude = J::parse(
+            r#"{"hooks": {
+                "PreToolUse": [{"hooks": [{"type": "command", "command": "zam", "args": ["hook", "pre-tool"], "timeout": 1}]}],
+                "SessionStart": [{"hooks": [{"type": "command", "command": "zam", "args": ["hook", "session-start"], "timeout": 15}]}],
+                "Stop": [{"hooks": [{"type": "command", "command": "zam", "args": ["hook", "checkpoint"], "timeout": 90}]}]
+            }}"#,
+        )
+        .unwrap();
+        let f = floor_timeouts(&claude, &claude, HookAgent::Claude);
+        let mut merged = claude.clone();
+        merge_hooks(&mut merged, &f).unwrap();
+        let got = timeouts(&merged);
+        for (ev, t) in [("PreToolUse", 30.0), ("SessionStart", 60.0), ("Stop", 90.0)] {
+            assert!(got.contains(&(ev.to_string(), t)), "{ev}: {got:?}");
+        }
+        let codex = J::parse(
+            r#"{"hooks": {
+                "SessionEnd": [{"hooks": [{"type": "command", "command": "zam hook checkpoint --agent codex", "timeout": 10}]}],
+                "Stop": [{"hooks": [{"type": "command", "command": "zam hook checkpoint --agent codex", "timeout": 10}]}]
+            }}"#,
+        )
+        .unwrap();
+        let f = floor_timeouts(&codex, &codex, HookAgent::Codex);
+        let mut merged = codex.clone();
+        merge_hooks(&mut merged, &f).unwrap();
+        let got = timeouts(&merged);
+        assert!(got.contains(&("SessionEnd".to_string(), 3.0)), "{got:?}");
+        assert!(got.contains(&("Stop".to_string(), 60.0)), "{got:?}");
     }
 
     /// Больший срок пользователя у нашего хука того же события сохраняется (и дробный — как
@@ -653,7 +696,7 @@ mod tests {
     fn floor_keeps_greater_user_timeout_and_foreign() {
         let root = J::parse(
             r#"{"hooks": {
-                "SessionStart": [{"hooks": [{"type": "command", "command": "zam", "args": ["hook", "session-start"], "timeout": 45.5}]}],
+                "SessionStart": [{"hooks": [{"type": "command", "command": "zam", "args": ["hook", "session-start"], "timeout": 75.5}]}],
                 "Stop": [{"hooks": [{"type": "command", "command": "zam", "args": ["hook", "checkpoint"], "timeout": 3}]}],
                 "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "my-guard", "timeout": 300}]}]
             }}"#,
@@ -682,8 +725,8 @@ mod tests {
                 .find(|h| h["command"] == "zam")
                 .unwrap()
         };
-        assert_eq!(ours("SessionStart")["timeout"], 45.5, "{v}");
-        assert_eq!(ours("Stop")["timeout"], 10, "{v}");
+        assert_eq!(ours("SessionStart")["timeout"], 75.5, "{v}");
+        assert_eq!(ours("Stop")["timeout"], 60, "{v}");
         assert_eq!(ours("UserPromptSubmit")["timeout"], 130, "{v}");
         assert_eq!(ours("Notification")["timeout"], 2, "{v}");
         // чужие: в файле и во фрагменте — как были

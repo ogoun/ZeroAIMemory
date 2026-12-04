@@ -234,6 +234,7 @@ pub fn floor_timeouts(ours: &mut [Hook], existing: Option<&str>) {
     for h in ours.iter_mut() {
         let Some(kind) = kind_of(h) else { continue };
         let table = HookAgent::Kimi.timeout_s(&h.event, kind).map(i64::from);
+        let max = HookAgent::Kimi.max_timeout_s(&h.event, kind).map(i64::from);
         let user = kept
             .iter()
             .filter(|k| k.event == h.event && kind_of(k) == Some(kind))
@@ -243,6 +244,12 @@ pub fn floor_timeouts(ours: &mut [Hook], existing: Option<&str>) {
             && h.timeout.is_none_or(|t| f > t)
         {
             h.timeout = Some(f.clamp(*TIMEOUT_RANGE.start(), *TIMEOUT_RANGE.end()));
+        }
+        // предел агента (как `merge::floor_timeouts`; у Kimi пределов сверх схемы нет)
+        if let Some(max) = max
+            && h.timeout.is_none_or(|t| t > max)
+        {
+            h.timeout = Some(max);
         }
     }
 }
@@ -428,10 +435,10 @@ mod tests {
         );
     }
 
-    /// M8.7: фрагмент старого сервера (старт 2 с, `pre-tool` 1 с) — сроки таблицы клиента (15 и
-    /// 1); больший срок нашей записи в файле (пользователя) сохраняется, меньший — поднимается;
-    /// чужая запись того же события не влияет и не меняется; больший срок фрагмента не трогается;
-    /// повтор ничего не меняет.
+    /// Фрагмент старого сервера (старт 2 с, `pre-tool` 1 с) — сроки таблицы клиента (60 и 30,
+    /// M8.9 T10); больший срок нашей записи в файле (пользователя) сохраняется, меньший —
+    /// поднимается; чужая запись того же события не влияет и не меняется; больший срок фрагмента
+    /// не трогается; повтор ничего не меняет; итог — целое в схеме Kimi (1–600).
     #[test]
     fn floor_raises_old_fragment_keeps_user_and_foreign() {
         let old_server = "[[hooks]]\nevent = \"SessionStart\"\ncommand = \"zam hook session-start --agent kimi\"\ntimeout = 2\n\n\
@@ -447,20 +454,24 @@ mod tests {
         assert_eq!(
             timeouts(&ours),
             [
-                ("SessionStart".to_string(), Some(15)),
-                ("PreToolUse".to_string(), Some(1)),
-                ("Stop".to_string(), Some(10)),
-                ("PostToolUseFailure".to_string(), Some(5)),
+                ("SessionStart".to_string(), Some(60)),
+                ("PreToolUse".to_string(), Some(30)),
+                ("Stop".to_string(), Some(60)),
+                ("PostToolUseFailure".to_string(), Some(30)),
             ]
         );
-        // файл: наш старт 40 (пользователь), наш Stop 3, чужой Stop 300
-        let file = "default_model = \"k3\"\n\n[[hooks]]\nevent = \"SessionStart\"\ncommand = \"zam hook session-start --agent kimi\"\ntimeout = 40\n\n\
+        assert!(
+            ours.iter()
+                .all(|h| h.timeout.is_some_and(|t| TIMEOUT_RANGE.contains(&t)))
+        );
+        // файл: наш старт 90 (пользователь), наш Stop 3, чужой Stop 300
+        let file = "default_model = \"k3\"\n\n[[hooks]]\nevent = \"SessionStart\"\ncommand = \"zam hook session-start --agent kimi\"\ntimeout = 90\n\n\
                     [[hooks]]\nevent = \"Stop\"\ncommand = \"zam hook checkpoint --agent kimi\"\ntimeout = 3\n\n\
                     [[hooks]]\nevent = \"Stop\"\ncommand = \"notify\"\ntimeout = 300\n";
         let mut ours = parse_fragment(old_server).unwrap();
         floor_timeouts(&mut ours, Some(file));
-        assert_eq!(ours[0].timeout, Some(40), "больший срок пользователя");
-        assert_eq!(ours[2].timeout, Some(10), "меньший — до таблицы");
+        assert_eq!(ours[0].timeout, Some(90), "больший срок пользователя");
+        assert_eq!(ours[2].timeout, Some(60), "меньший — до таблицы");
         let new = merge(Some(file), &ours).unwrap();
         let doc: toml::Table = toml::from_str(&new).unwrap();
         let hooks = doc["hooks"].as_array().unwrap();
@@ -476,11 +487,11 @@ mod tests {
         assert_eq!(merge(Some(&new), &again).unwrap(), new);
         // больший срок фрагмента (новый сервер) — как есть; битый файл — пол по таблице
         let mut newer = parse_fragment(
-            "[[hooks]]\nevent = \"SessionStart\"\ncommand = \"zam hook session-start --agent kimi\"\ntimeout = 60\n",
+            "[[hooks]]\nevent = \"SessionStart\"\ncommand = \"zam hook session-start --agent kimi\"\ntimeout = 120\n",
         )
         .unwrap();
         floor_timeouts(&mut newer, Some("x = ["));
-        assert_eq!(newer[0].timeout, Some(60));
+        assert_eq!(newer[0].timeout, Some(120));
     }
 
     #[test]

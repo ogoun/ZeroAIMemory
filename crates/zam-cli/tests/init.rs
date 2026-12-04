@@ -247,18 +247,18 @@ fn init_creates_solution_block_hooks_mcp() {
     );
     assert_eq!(
         s["hooks"]["PreToolUse"][0]["hooks"][0],
-        json!({"type": "command", "command": "zam", "args": ["hook", "pre-tool"], "timeout": 1})
+        json!({"type": "command", "command": "zam", "args": ["hook", "pre-tool"], "timeout": 30})
     );
-    // сроки у агента — шаблон сервера (M8.7 §2.1)
+    // сроки у агента — шаблон сервера (таблица `zam_core::agent_hooks`, M8.9 T10)
     for (ev, timeout) in [
-        ("SessionStart", 15),
+        ("SessionStart", 60),
         // M8.4 §3: хук запроса ждёт справку препроцессинга — срок 130 с
         ("UserPromptSubmit", 130),
-        ("PostToolUseFailure", 5),
+        ("PostToolUseFailure", 30),
         // M8.8: итог субагента
-        ("SubagentStop", 10),
-        ("Stop", 10),
-        ("PreCompact", 10),
+        ("SubagentStop", 30),
+        ("Stop", 60),
+        ("PreCompact", 60),
     ] {
         assert_eq!(s["hooks"][ev][0]["hooks"][0]["command"], "zam", "{ev}");
         assert_eq!(s["hooks"][ev][0]["hooks"][0]["timeout"], timeout, "{ev}");
@@ -402,7 +402,7 @@ fn init_is_idempotent_and_preserves_foreign_text_and_hooks() {
         1,
         "наш прежний хук заменён, а не продублирован: {s}"
     );
-    assert_eq!(stop[0]["hooks"][0]["timeout"], 10);
+    assert_eq!(stop[0]["hooks"][0]["timeout"], 60);
     assert_eq!(s["permissions"], settings["permissions"]);
     assert_eq!(s["model"], "opus");
     let text = p.read(".claude/settings.json");
@@ -478,7 +478,7 @@ fn init_codex_writes_codex_hooks() {
         h["hooks"]["UserPromptSubmit"][0]["hooks"][0]["timeout"],
         130
     );
-    assert_eq!(h["hooks"]["SessionStart"][0]["hooks"][0]["timeout"], 15);
+    assert_eq!(h["hooks"]["SessionStart"][0]["hooks"][0]["timeout"], 60);
     assert_eq!(
         h["hooks"]["PreToolUse"][0]["matcher"],
         "Bash|apply_patch|spawn_agent|wait_agent|wait"
@@ -1068,7 +1068,7 @@ fn init_merges_new_events_idempotent() {
             "post-tool".to_string()
         )]
     );
-    assert_eq!(s["hooks"]["PostToolUse"][0]["hooks"][0]["timeout"], 1);
+    assert_eq!(s["hooks"]["PostToolUse"][0]["hooks"][0]["timeout"], 30);
     assert_eq!(
         ours_in(&s, "SubagentStart"),
         [(String::new(), "subagent-start".to_string())]
@@ -1077,7 +1077,7 @@ fn init_merges_new_events_idempotent() {
         ours_in(&s, "SubagentStop"),
         [(String::new(), "subagent-stop".to_string())]
     );
-    assert_eq!(s["hooks"]["SubagentStop"][0]["hooks"][0]["timeout"], 10);
+    assert_eq!(s["hooks"]["SubagentStop"][0]["hooks"][0]["timeout"], 30);
     assert_eq!(
         ours_in(&s, "PreToolUse"),
         [(
@@ -1109,7 +1109,7 @@ fn init_merges_new_events_idempotent() {
         h["hooks"]["SubagentStop"][0]["hooks"][0]["command"],
         "zam hook subagent-stop --agent codex"
     );
-    assert_eq!(h["hooks"]["SubagentStop"][0]["hooks"][0]["timeout"], 10);
+    assert_eq!(h["hooks"]["SubagentStop"][0]["hooks"][0]["timeout"], 30);
     // повторный запуск — те же файлы байт в байт
     let before = p.snapshot();
     let o = p.init(&["--agent", "both", "--yes"], "");
@@ -2689,7 +2689,7 @@ fn init_kimi_agents_md_mcp_and_user_hooks() {
         })
         .count();
     assert_eq!(ours, 11, "{text}");
-    // M8.4 §3: срок хука запроса — 130 с; прочие наши — по таблице M8.7 §2.1 (1–15 с)
+    // M8.4 §3: срок хука запроса — 130 с; прочие наши — по таблице клиента (30 и 60 с, M8.9 T10)
     for h in hooks.iter().filter(|h| {
         h["command"]
             .as_str()
@@ -2699,7 +2699,7 @@ fn init_kimi_agents_md_mcp_and_user_hooks() {
         if h["event"].as_str() == Some("UserPromptSubmit") {
             assert_eq!(t, 130, "{text}");
         } else {
-            assert!((1..=15).contains(&t), "{text}");
+            assert!([30, 60].contains(&t), "{text}");
         }
     }
     for h in hooks {
@@ -2926,10 +2926,10 @@ fn init_compact_kimi_needs_consent() {
 
 // ---- M8.7: сроки хуков не ниже таблицы клиента (новый клиент со старым сервером) ----
 
-/// Сроки сервера 0.0.27 во фрагментах `GET /agent-setup`: у сетевых хуков (кроме хука запроса,
-/// 130 с с M8.4) — 2 с, без сети — 1 с.
+/// Сроки «старого сервера» во фрагментах `GET /agent-setup`: у всех хуков, кроме хука запроса
+/// (130 с с M8.4), — 2 с (у 0.0.27 — 2 с у сетевых и 1 с у хуков без сети).
 fn old_server_timeout(t: i64) -> i64 {
-    if t == 1 || t == 130 { t } else { 2 }
+    if t == 130 { t } else { 2 }
 }
 
 /// Ответ `GET /agent-setup` «старого сервера»: сроки хуков фрагментов `claude_settings`,
@@ -3003,7 +3003,7 @@ fn our_timeouts(s: &Value, ev: &str) -> Vec<Value> {
 
 /// M8.7 (найдено 2026-12-02: клиент 0.0.28 с сервером 0.0.27 записал старт 2 с): `zam init` со
 /// «старым сервером» (сроки 2 с) пишет сроки таблицы клиента `zam_core::agent_hooks` — Claude
-/// Code (`.claude/settings.json`) и Codex (`.codex/hooks.json`, `PostToolUse` — 5 с); больший
+/// Code (`.claude/settings.json`) и Codex (`.codex/hooks.json`, `PostToolUse` — 30 с); больший
 /// срок пользователя у нашего хука сохраняется, меньший поднимается; чужие хуки не меняются;
 /// повтор ничего не меняет.
 #[test]
@@ -3024,7 +3024,7 @@ fn init_old_server_timeouts_raised_claude_codex() {
     std::fs::write(
         p.repo.join(".claude/settings.json"),
         json!({"hooks": {
-            "SessionStart": [{"hooks": [z("session-start", 40.0)]}],
+            "SessionStart": [{"hooks": [z("session-start", 90.0)]}],
             "Stop": [
                 {"hooks": [{"type": "command", "command": "notify", "timeout": 300}]},
                 {"hooks": [z("checkpoint", 3.0)]}
@@ -3038,7 +3038,7 @@ fn init_old_server_timeouts_raised_claude_codex() {
     std::fs::write(
         p.repo.join(".codex/hooks.json"),
         json!({"hooks": {
-            "SessionStart": [{"hooks": [{"type": "command", "command": "zam hook session-start --agent codex", "timeout": 25}]}],
+            "SessionStart": [{"hooks": [{"type": "command", "command": "zam hook session-start --agent codex", "timeout": 90}]}],
             "PostToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "my-fmt", "timeout": 2}]}]
         }})
         .to_string(),
@@ -3049,7 +3049,7 @@ fn init_old_server_timeouts_raised_claude_codex() {
     let s = p.json(".claude/settings.json");
     for h in HookAgent::Claude.hooks() {
         let want = if h.event == "SessionStart" {
-            json!(40.0)
+            json!(90.0)
         } else {
             json!(h.timeout_s)
         };
@@ -3068,7 +3068,7 @@ fn init_old_server_timeouts_raised_claude_codex() {
     let h = p.json(".codex/hooks.json");
     for hk in HookAgent::Codex.hooks() {
         let want = if hk.event == "SessionStart" {
-            25
+            90
         } else {
             hk.timeout_s
         };
@@ -3079,7 +3079,7 @@ fn init_old_server_timeouts_raised_claude_codex() {
             hk.event
         );
     }
-    assert_eq!(our_timeouts(&h, "PostToolUse"), [json!(5)], "{h}");
+    assert_eq!(our_timeouts(&h, "PostToolUse"), [json!(30)], "{h}");
     assert_eq!(
         h["hooks"]["PostToolUse"][0]["hooks"][0]["command"],
         "my-fmt"
@@ -3117,7 +3117,7 @@ fn init_old_server_timeouts_raised_kimi() {
     let cfg = kimi.join("config.toml");
     std::fs::write(
         &cfg,
-        "default_model = \"k3\"\n\n[[hooks]]\nevent = \"Stop\"\ncommand = \"zam hook checkpoint --agent kimi\"\ntimeout = 45\n\n\
+        "default_model = \"k3\"\n\n[[hooks]]\nevent = \"Stop\"\ncommand = \"zam hook checkpoint --agent kimi\"\ntimeout = 90\n\n\
          [[hooks]]\nevent = \"Stop\"\ncommand = \"notify\"\ntimeout = 2\n",
     )
     .unwrap();
@@ -3143,7 +3143,7 @@ fn init_old_server_timeouts_raised_kimi() {
         .hooks()
         .iter()
         .map(|h| {
-            let t = if h.event == "Stop" { 45 } else { h.timeout_s };
+            let t = if h.event == "Stop" { 90 } else { h.timeout_s };
             (h.event, i64::from(t))
         })
         .collect();

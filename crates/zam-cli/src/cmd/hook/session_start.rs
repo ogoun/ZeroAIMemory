@@ -1,5 +1,5 @@
-//! `zam hook session-start` (`SessionStart`; бюджет M8.7 §2.1 — 3000 мс на `startup`/`clear`,
-//! 8000 мс на `compact`/`resume`, не больше срока хука у агента минус 300 мс, §2.2).
+//! `zam hook session-start` (`SessionStart`; бюджет — 15 000 мс на `startup`/`clear`, 30 000 мс
+//! на `compact`/`resume`, не больше срока хука у агента минус 1000 мс, M8.7 §2.2).
 //!
 //! Параллельно (бюджет общий): `POST /sessions {id, agent, solution}`, `/recall(session_start)`
 //! с `source` из stdin и `agent_block_version` (R2), `GET /triggers` с `If-None-Match` (кэш
@@ -56,15 +56,17 @@
 //! параллельно с `/recall` ([`snapshot_queue::flush_others`]). Сервер недоступен — снимок
 //! остаётся в очереди. M7.6 §9.4 п. 2: тем же проходом каталога кэша уходят метки отложенного
 //! конца сессий (`endq-*`: `PATCH {ended: true}` у `SessionEnd` не удался) — до трёх за старт в
-//! сроке `SNAPSHOT_PUT_MS`, и при выключенном снимке; своя метка (сессия снова идёт) снимается.
+//! сроке `SNAPSHOT_PUT_START_MS`, и при выключенном снимке; своя метка (сессия снова идёт)
+//! снимается.
 //! M8.4 §3: `hooks.preprocess {on, budget_ms}` ответа — в `hooks.json` рядом с `hooks`; при
 //! включённом препроцессинге (и подсказках запроса) хук сверяет срок своего `UserPromptSubmit`
 //! у агента, закреплённый за сессией, и, если срок не вмещает ожидание справки, ставит первой
 //! строкой дайджеста [`agent_timeout::STALE_LINE`] («обновите хуки»).
 //! M8.7 §2.2: сроки всех хуков `zam` у агента читаются до запросов ([`agent_timeout::resolve`]:
-//! бюджет старта) и закрепляются за сессией в потоке обязательной записи ([`critical`]);
-//! известный срок самого `session-start` меньше 10 с — первой строкой дайджеста
-//! [`agent_timeout::hooks_stale_line`].
+//! бюджет старта) и закрепляются за сессией в потоке обязательной записи ([`critical`]); срок
+//! хоть одного хука `zam` у агента ниже «пола» клиента (`zam_core::agent_hooks`; у Codex
+//! `SessionEnd` — выше его предела 3 с) — первой строкой дайджеста
+//! [`agent_timeout::hooks_stale_line`] со списком событий.
 //! M8.7 §2.3–§2.4: `/recall` несёт `timeout_ms` по остатку срока ([`super::post_recall`]); не
 //! уложился в срок или сервер недоступен — отсоединённый процесс `zam hook late` повторит запрос
 //! ([`late`]), а строка агенту говорит, что дайджест придёт с опозданием. Новый старт убирает
@@ -306,8 +308,10 @@ fn digest_net(
         }
         Output::context(&inp.event, &summary(st))
     };
-    // срок `session-start` у агента старый (M8.7 §2.2): строка дайджеста и сообщение человеку
-    let hooks_old = agent_timeout::start_stale(env.agent_ms);
+    // сроки хуков у агента старые (ниже «пола» клиента): строка дайджеста со списком событий и
+    // сообщение человеку
+    let stale_line = agent_timeout::hooks_stale_line(&env.stale);
+    let hooks_old = stale_line.is_some();
     // `/recall` не удался — строка агенту перед сводкой (аудит 3, A19): иначе тишина хука не
     // отличается от «памяти нечего сказать», а дайджеста и Rules у сессии нет; `late` — дайджест
     // придёт с опозданием (M8.7 §2.4)
@@ -322,8 +326,8 @@ fn digest_net(
         } else {
             format!("{note}\n\n{}", tail.trim())
         };
-        if hooks_old {
-            text = format!("{}\n{text}", agent_timeout::hooks_stale_line());
+        if let Some(line) = &stale_line {
+            text = format!("{line}\n{text}");
         }
         with_note(env.agent, &inp.event, text, human_note(None, hooks_old))
     };
@@ -591,11 +595,7 @@ fn digest_net(
     let text = text.as_str();
     // строки о старых сроках хуков (M8.7 §2.2; препроцессинг — M8.4 §3) — первыми: обрезка
     // канала их не снимет
-    let lines: Vec<&str> = hooks_old
-        .then(agent_timeout::hooks_stale_line)
-        .into_iter()
-        .chain(stale)
-        .collect();
+    let lines: Vec<&str> = stale_line.as_deref().into_iter().chain(stale).collect();
     let head = match lines.join("\n") {
         l if l.is_empty() => text.to_string(),
         l if text.trim().is_empty() => l,
@@ -690,8 +690,9 @@ fn stale_prompt_hook(
     Some(agent_timeout::STALE_LINE)
 }
 
-/// Срок `POST /sessions {id, holdout: true}` внутри бюджета `session-start`, мс.
-pub const HOLDOUT_MS: u64 = 100;
+/// Срок `POST /sessions {id, holdout: true}` внутри бюджета `session-start`, мс (повторы при сбое
+/// сети — в нём).
+pub const HOLDOUT_MS: u64 = 1000;
 
 /// Строка агенту о несостоявшемся дайджесте (аудит 3, A19): причина — классом (срок, сеть, код
 /// ответа), без текста ответа сервера (§10.7); что сделать — запросить память позже, а при

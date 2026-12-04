@@ -451,23 +451,61 @@ impl Net {
     }
 
     /// `GET /downloads/zam/<платформа>` в файл `dest` с пределом [`DOWNLOAD_MAX`] и сверкой
-    /// SHA-256 с `X-Zam-Sha256`; на unix файл — `0755`.
+    /// SHA-256 с `X-Zam-Sha256`; на unix файл — `0755`. Сбой соединения, ответ 5xx или
+    /// оборванное тело — до [`FETCH_RETRY_PAUSES`] повторов загрузки с начала (M8.9 T10; правило
+    /// сбоя соединения — [`client::transient`]). Отладочная сборка: `ZAM_TEST_NET_RETRY=0` — без
+    /// повторов.
     fn fetch(&self, dest: &Path) -> Result<(), String> {
         if !platform_released(PLATFORM) {
             return Err("для этой платформы zam не выпускается".into());
         }
+        let mut pauses = FETCH_RETRY_PAUSES.iter();
+        loop {
+            match self.fetch_once(dest) {
+                Err(Fetch::Again(e)) if !client::test_retry_off() => match pauses.next() {
+                    Some(p) => {
+                        remove_quietly(dest);
+                        std::thread::sleep(*p);
+                    }
+                    None => return Err(e),
+                },
+                Err(Fetch::Again(e) | Fetch::Fail(e)) => return Err(e),
+                Ok(()) => return Ok(()),
+            }
+        }
+    }
+
+    /// Одна попытка [`Net::fetch`]: сбой, после которого загрузку стоит повторить, —
+    /// [`Fetch::Again`].
+    fn fetch_once(&self, dest: &Path) -> Result<(), Fetch> {
         let agent = client::agent(&self.url, Timeouts::Transfer);
         let resp = self
             .request(agent.get(&format!("{}/downloads/zam/{PLATFORM}", self.url)))
             .call()
-            .map_err(|e| format!("{E_NET} {}: {e}", self.url))?;
+            .map_err(|e| {
+                let msg = format!("{E_NET} {}: {e}", self.url);
+                Fetch::of(
+                    client::transient(&client::net_error(&self.url, e), true),
+                    msg,
+                )
+            })?;
         client::note_server_version(&resp);
         match resp.status().as_u16() {
             200 => {}
-            404 => return Err(format!("на сервере нет zam для {PLATFORM}")),
-            s => return Err(format!("{E_HTTP} {s} на загрузку zam")),
+            404 => return Err(Fetch::Fail(format!("на сервере нет zam для {PLATFORM}"))),
+            s => {
+                return Err(Fetch::of(
+                    (500..600).contains(&s),
+                    format!("{E_HTTP} {s} на загрузку zam"),
+                ));
+            }
         }
-        let too_big = || format!("файл zam на сервере больше {} МиБ", DOWNLOAD_MAX >> 20);
+        let too_big = || {
+            Fetch::Fail(format!(
+                "файл zam на сервере больше {} МиБ",
+                DOWNLOAD_MAX >> 20
+            ))
+        };
         let len = resp
             .headers()
             .get("content-length")
@@ -482,9 +520,10 @@ impl Net {
             .and_then(|v| v.to_str().ok())
             .map(|v| v.trim().to_ascii_lowercase())
             .filter(|v| !v.is_empty())
-            .ok_or_else(|| E_NO_SUM.to_string())?;
+            .ok_or_else(|| Fetch::Fail(E_NO_SUM.to_string()))?;
         remove_quietly(dest);
-        let write_err = |e: std::io::Error| format!("{E_WRITE} {}: {e}", dest.display());
+        let write_err =
+            |e: std::io::Error| Fetch::Fail(format!("{E_WRITE} {}: {e}", dest.display()));
         let mut file = new_file(dest).map_err(write_err)?;
         let mut hash = Sha256::new();
         let mut body = resp.into_body().into_reader();
@@ -492,7 +531,10 @@ impl Net {
             Ok(_) => {}
             Err(CopyFail::TooBig) => return Err(too_big()),
             Err(CopyFail::Read(e)) => {
-                return Err(format!("{E_NET} {}: загрузка оборвалась: {e}", self.url));
+                return Err(Fetch::Again(format!(
+                    "{E_NET} {}: загрузка оборвалась: {e}",
+                    self.url
+                )));
             }
             Err(CopyFail::Write(e)) => return Err(write_err(e)),
         }
@@ -501,9 +543,36 @@ impl Net {
         executable(dest).map_err(write_err)?;
         let got = format!("{:x}", hash.finalize());
         if got != want {
-            return Err(format!("{E_SUM} (получено {got}, сервер — {want})"));
+            return Err(Fetch::Fail(format!(
+                "{E_SUM} (получено {got}, сервер — {want})"
+            )));
         }
         Ok(())
+    }
+}
+
+/// Паузы повторов загрузки `zam update` ([`Net::fetch`], M8.9 T10): сбой соединения, 5xx,
+/// оборванное тело.
+pub const FETCH_RETRY_PAUSES: [Duration; 3] = [
+    Duration::from_secs(2),
+    Duration::from_secs(5),
+    Duration::from_secs(10),
+];
+
+/// Неудача попытки загрузки ([`Net::fetch`]): повторить или нет; текст — причина простыми словами.
+#[derive(Debug)]
+enum Fetch {
+    Again(String),
+    Fail(String),
+}
+
+impl Fetch {
+    fn of(again: bool, msg: String) -> Fetch {
+        if again {
+            Fetch::Again(msg)
+        } else {
+            Fetch::Fail(msg)
+        }
     }
 }
 

@@ -4,8 +4,23 @@
 //! Версии в заголовках (M8.9 §6.1): каждый запрос несёт `X-Zam-Client: zam/<версия>
 //! (<платформа>)` ([`attribute`]; версия — [`client_version`]), `X-Zam-Version` каждого ответа
 //! запоминается ([`server_version_seen`]) — по ней хук `session-start` решает, обновлять ли `zam`.
+//!
+//! **Повторы при сбое сети** (M8.9 T10) — здесь, одним механизмом для хуков, команд, `zam mcp` и
+//! загрузок ([`Client::retrying`]): сбой до отправки запроса (отказ соединения, имя не
+//! разрешилось, сеть недоступна) повторяется у любого запроса; ответ 502, 503, 504 и обрыв уже
+//! начатого запроса — только у идемпотентного ([`transient`]: `GET`, `PUT`, `DELETE`, `POST
+//! /recall`, `POST /search`, запрос с ключом идемпотентности). Срок не повторяется: время уже
+//! ушло. Паузы — по профилю ([`Retry`]): хуки — 200 мс, 500 мс, 1 с, 2 с, 4 с, затем по 4 с, пока
+//! остаток их срока больше паузы и [`DEADLINE_MIN`]; команды — 1, 2, 4, 8, 15 с (около 30 с:
+//! столько длится перезапуск сервера при обновлении). Так сервер переживает перезапуск без
+//! потери ответа. Тело потоком (вложения, импорт) не повторяется: поток уже прочитан.
+//!
+//! **Доступность сервера** ([`Reach`]): хост, молчащий при соединении, и неудачный круг повторов
+//! видит наблюдатель — метка недоступности хуков (`cmd::hook::reach`), пауза повторов `zam mcp`
+//! ([`Breaker`]). Пока он велит, запрос идёт одной попыткой без повторов.
 use std::fmt;
 use std::io::Read;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -45,6 +60,11 @@ pub struct CliError {
     network: bool,
     /// Запрос не начат: абсолютный срок клиента вышел до отправки ([`CliError::is_unsent`]).
     unsent: bool,
+    /// Сбой до отправки запроса: отказ соединения, имя не разрешилось, сеть недоступна
+    /// ([`CliError::is_before_send`]). Ставит только [`net_error`].
+    before_send: bool,
+    /// Соединение не установилось за срок: хост молчит ([`CliError::is_connect_timeout`]).
+    connect_timeout: bool,
 }
 
 impl CliError {
@@ -61,6 +81,8 @@ impl CliError {
             timeout: false,
             network: false,
             unsent: false,
+            before_send: false,
+            connect_timeout: false,
         }
     }
 
@@ -120,6 +142,19 @@ impl CliError {
     /// сервер запроса не видел. Это не [`CliError::is_timeout`] (там сервер не ответил вовремя).
     pub fn is_unsent(&self) -> bool {
         self.unsent
+    }
+
+    /// Сбой до отправки запроса (M8.9 T10): отказ соединения, имя не разрешилось, сеть или адрес
+    /// недоступны — сервер запроса не видел, повтор безопасен у любого запроса ([`transient`]).
+    /// Срок соединения ([`CliError::is_connect_timeout`]) сюда не входит.
+    pub fn is_before_send(&self) -> bool {
+        self.before_send
+    }
+
+    /// Соединение не установилось за срок (M8.9 T10): хост молчит, а не отказал. Это и
+    /// [`CliError::is_timeout`].
+    pub fn is_connect_timeout(&self) -> bool {
+        self.connect_timeout
     }
 
     /// Уточнение: «<ctx>: <текст>».
@@ -307,10 +342,202 @@ fn deadline_of(t: Timeouts) -> Option<Instant> {
     }
 }
 
+/// Срок разрешения имени и соединения у команд, `zam mcp` и загрузок ([`Timeouts::Transfer`],
+/// [`Timeouts::Mcp`], [`Timeouts::Download`]; M8.9 T10): сервер в медленной сети или под
+/// нагрузкой отвечает на соединение не сразу. У `zam status` ([`Timeouts::Probe`]) —
+/// [`PROBE_CONNECT`], у хуков — остаток их срока.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Срок разрешения имени и соединения у `zam status`: быстрый ответ о доступности.
+pub const PROBE_CONNECT: Duration = Duration::from_secs(2);
+/// Зазор между сроком соединения и общим сроком запроса хука ([`Timeouts::Deadline`]): срок
+/// соединения кончается раньше общего, и молчащий хост ureq отдаёт как срок соединения
+/// ([`CliError::is_connect_timeout`]), а не как общий срок.
+const CONNECT_GAP: Duration = Duration::from_millis(20);
+
+/// Паузы повторов хуков ([`Retry::Hook`]): дальше — по последней, пока остаток срока клиента
+/// больше паузы и [`DEADLINE_MIN`].
+pub const HOOK_RETRY_PAUSES: [Duration; 5] = [
+    Duration::from_millis(200),
+    Duration::from_millis(500),
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+];
+/// Паузы повторов команд, `zam mcp` и загрузок ([`Retry::Command`]): всего около 30 с — столько
+/// длится перезапуск сервера при обновлении.
+pub const COMMAND_RETRY_PAUSES: [Duration; 5] = [
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+    Duration::from_secs(8),
+    Duration::from_secs(15),
+];
+
+/// Повторы запроса при сбое сети (M8.9 T10; когда повторять — [`transient`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Retry {
+    /// Без повторов: `zam status` (быстрый ответ о доступности), процесс `zam hook late` (свои
+    /// паузы), метка недоступности ([`Reach::single`]).
+    Off,
+    /// Хуки ([`Timeouts::Deadline`]): паузы [`HOOK_RETRY_PAUSES`], дальше по последней, пока
+    /// остаток срока клиента больше паузы и [`DEADLINE_MIN`].
+    Hook,
+    /// Команды, `zam mcp`, загрузки: паузы [`COMMAND_RETRY_PAUSES`].
+    Command,
+}
+
+impl Retry {
+    /// Повторы профиля `t`: `zam status` — без повторов, хуки — [`Retry::Hook`], прочие —
+    /// [`Retry::Command`]. Отладочная сборка или фича `test-hooks`: `ZAM_TEST_NET_RETRY=0` —
+    /// без повторов (тесты с выключенным сервером иначе ждали бы весь круг; как
+    /// `ZAM_TEST_LATE`).
+    pub fn of(t: Timeouts) -> Retry {
+        if test_retry_off() {
+            return Retry::Off;
+        }
+        match t {
+            Timeouts::Probe => Retry::Off,
+            Timeouts::Deadline(_) => Retry::Hook,
+            Timeouts::Transfer | Timeouts::Mcp | Timeouts::Download => Retry::Command,
+        }
+    }
+
+    /// Пауза перед повтором номер `n` (с 0); `left` — остаток абсолютного срока клиента (у
+    /// хуков). Повторов больше нет — `None`.
+    pub fn pause(self, n: usize, left: Option<Duration>) -> Option<Duration> {
+        match self {
+            Retry::Off => None,
+            Retry::Hook => {
+                let p = HOOK_RETRY_PAUSES[n.min(HOOK_RETRY_PAUSES.len() - 1)];
+                left.is_some_and(|l| l > p + DEADLINE_MIN).then_some(p)
+            }
+            Retry::Command => COMMAND_RETRY_PAUSES.get(n).copied(),
+        }
+    }
+}
+
+/// Повторы выключены тестовой переменной `ZAM_TEST_NET_RETRY=0` ([`Retry::of`]).
+pub fn test_retry_off() -> bool {
+    #[cfg(any(feature = "test-hooks", debug_assertions))]
+    if std::env::var("ZAM_TEST_NET_RETRY").is_ok_and(|v| v.trim() == "0") {
+        return true;
+    }
+    false
+}
+
+/// Одна попытка без повторов ([`Reach::single`]): `connect_max` — окно соединения не больше.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Single {
+    pub connect_max: Option<Duration>,
+}
+
+/// Наблюдатель доступности сервера (M8.9 T10): что видит клиент — молчащий при соединении хост,
+/// неудачный круг повторов, ответ сервера — и как идёт следующий запрос. Хуки — метка
+/// недоступности в кэше проекта (`cmd::hook::reach`), `zam mcp` — [`Breaker`].
+pub trait Reach: Send + Sync {
+    /// Запрос идёт одной попыткой без повторов (`Some`), окно соединения — не больше
+    /// `connect_max`; `None` — как обычно.
+    fn single(&self) -> Option<Single>;
+    /// Соединение не установилось за срок ([`CliError::is_connect_timeout`]).
+    fn connect_timed_out(&self);
+    /// Сбой сети или 502–504 остался после всех повторов (или срока соединения).
+    fn round_failed(&self);
+    /// Сервер ответил (кроме 502, 503, 504).
+    fn reached(&self);
+}
+
+/// Пауза повторов долгоживущего процесса (`zam mcp`, M8.9 T10): весь круг повторов не удался —
+/// следующие запросы в течение `hold` идут одной попыткой без повторов; первый ответ сервера
+/// снимает паузу.
+#[derive(Debug)]
+pub struct Breaker {
+    hold: Duration,
+    until: std::sync::Mutex<Option<Instant>>,
+}
+
+impl Breaker {
+    pub fn new(hold: Duration) -> Breaker {
+        Breaker {
+            hold,
+            until: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<Instant>> {
+        self.until.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl Reach for Breaker {
+    fn single(&self) -> Option<Single> {
+        self.lock()
+            .is_some_and(|u| Instant::now() < u)
+            .then_some(Single { connect_max: None })
+    }
+
+    fn connect_timed_out(&self) {}
+
+    fn round_failed(&self) {
+        *self.lock() = Instant::now().checked_add(self.hold);
+    }
+
+    fn reached(&self) {
+        *self.lock() = None;
+    }
+}
+
+/// Ответ шлюза: сервер за прокси не готов (502, 503, 504) — повтор у идемпотентного запроса.
+fn gateway(status: u16) -> bool {
+    matches!(status, 502..=504)
+}
+
+/// Сбой, после которого запрос стоит повторить (M8.9 T10): сбой до отправки
+/// ([`CliError::is_before_send`]) — у любого запроса; ответ 502, 503, 504 и обрыв уже начатого
+/// запроса — только у идемпотентного (`idempotent`). Срок — нет: сервер не ответил или хост молчит
+/// при соединении за отведённое время (у хуков — весь остаток срока), запрос не начат за сроком
+/// клиента; ответ сервера с иной ошибкой — нет.
+pub fn transient(e: &CliError, idempotent: bool) -> bool {
+    if e.is_unsent() || e.is_timeout() {
+        return false;
+    }
+    if e.is_before_send() {
+        return true;
+    }
+    idempotent && (e.is_network() || e.http_status().is_some_and(gateway))
+}
+
+/// Запрос идемпотентен для повтора после отправки (M8.9 T10): `GET`, `PUT`, `DELETE`; `POST
+/// /recall` и `POST /search` (чтение); запрос с ключом идемпотентности — поле тела
+/// `idempotency_key` или заголовок `Idempotency-Key`.
+pub fn idempotent(
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+    headers: &[(&str, &str)],
+) -> bool {
+    let path = path.split('?').next().unwrap_or(path);
+    let keyed = headers
+        .iter()
+        .any(|(k, v)| k.eq_ignore_ascii_case("idempotency-key") && !v.trim().is_empty())
+        || body
+            .and_then(|b| b.get("idempotency_key"))
+            .and_then(Value::as_str)
+            .is_some_and(|k| !k.trim().is_empty());
+    match method {
+        "GET" | "HEAD" | "PUT" | "DELETE" => true,
+        "POST" => keyed || matches!(path, "/recall" | "/search"),
+        _ => keyed,
+    }
+}
+
 pub fn agent(url: &str, t: Timeouts) -> ureq::Agent {
+    let connect = match t {
+        Timeouts::Probe => PROBE_CONNECT,
+        _ => CONNECT_TIMEOUT,
+    };
     let mut b = ureq::Agent::config_builder()
-        .timeout_resolve(Some(Duration::from_secs(2)))
-        .timeout_connect(Some(Duration::from_secs(2)))
+        .timeout_resolve(Some(connect))
+        .timeout_connect(Some(connect))
         .http_status_as_error(false);
     b = match t {
         Timeouts::Probe => b
@@ -443,6 +670,10 @@ pub struct Client {
     session: Option<String>,
     /// Абсолютный срок запросов ([`Timeouts::Deadline`]); прочие профили — `None`.
     deadline: Option<Instant>,
+    /// Повторы при сбое сети (по профилю, [`Retry::of`]).
+    retry: Retry,
+    /// Наблюдатель доступности сервера ([`Reach`]); нет — запросы как обычно.
+    reach: Option<Arc<dyn Reach>>,
 }
 
 /// В Debug токен — только маска.
@@ -454,6 +685,8 @@ impl fmt::Debug for Client {
             .field("machine", &self.machine)
             .field("solution", &self.solution)
             .field("session", &self.session)
+            .field("retry", &self.retry)
+            .field("reach", &self.reach.is_some())
             .finish()
     }
 }
@@ -474,13 +707,28 @@ impl Client {
             solution,
             session: None,
             deadline: deadline_of(t),
+            retry: Retry::of(t),
+            reach: None,
         }
     }
 
-    /// Сменить профиль таймаутов (`zam mcp` — [`Timeouts::Mcp`]).
+    /// Сменить профиль таймаутов (`zam mcp` — [`Timeouts::Mcp`]); повторы — по новому профилю.
     pub fn set_timeouts(&mut self, t: Timeouts) {
         self.agent = agent(&self.base, t);
         self.deadline = deadline_of(t);
+        self.retry = Retry::of(t);
+    }
+
+    /// Повторы при сбое сети (по умолчанию — по профилю, [`Retry::of`]): процесс `zam hook late`
+    /// ведёт свои паузы — [`Retry::Off`].
+    pub fn set_retry(&mut self, r: Retry) {
+        self.retry = r;
+    }
+
+    /// Наблюдатель доступности сервера ([`Reach`]): метка недоступности хуков, пауза повторов
+    /// `zam mcp`.
+    pub fn set_reach(&mut self, r: Option<Arc<dyn Reach>>) {
+        self.reach = r;
     }
 
     /// Остаток до абсолютного срока клиента ([`Timeouts::Deadline`]): `None` — срока нет (прочие
@@ -491,19 +739,33 @@ impl Client {
     }
 
     /// Срок запроса по абсолютному сроку клиента: остаток в момент отправки — на разрешение
-    /// имени, соединение и весь запрос с чтением ответа. Остатка нет (меньше [`DEADLINE_MIN`]) —
-    /// запрос не начинается: ошибка [`CliError::is_unsent`]. Профили без срока — без изменений.
-    fn timed<B>(&self, rb: RequestBuilder<B>) -> Result<RequestBuilder<B>, CliError> {
+    /// имени, соединение (без [`CONNECT_GAP`]: молчащий хост — срок соединения, а не общий) и весь
+    /// запрос с чтением ответа. Остатка нет (меньше [`DEADLINE_MIN`]) — запрос не начинается:
+    /// ошибка [`CliError::is_unsent`]. `connect_max` — окно соединения не больше (метка
+    /// недоступности, [`Reach::single`]). Профили без срока — только окно соединения.
+    fn timed<B>(
+        &self,
+        rb: RequestBuilder<B>,
+        connect_max: Option<Duration>,
+    ) -> Result<RequestBuilder<B>, CliError> {
         let Some(left) = self.deadline_left() else {
-            return Ok(rb);
+            return Ok(match connect_max {
+                Some(c) => rb.config().timeout_connect(Some(c)).build(),
+                None => rb,
+            });
         };
         if left < DEADLINE_MIN {
             return Err(CliError::unsent());
         }
+        let connect = left
+            .checked_sub(CONNECT_GAP)
+            .filter(|d| !d.is_zero())
+            .unwrap_or(left);
+        let connect = connect_max.map_or(connect, |c| connect.min(c));
         Ok(rb
             .config()
             .timeout_resolve(Some(left))
-            .timeout_connect(Some(left))
+            .timeout_connect(Some(connect))
             .timeout_global(Some(left))
             .build())
     }
@@ -528,8 +790,12 @@ impl Client {
     }
 
     /// Заголовки атрибуции (с `X-Zam-Client`, M8.9 §6.1) и срок запроса ([`Client::timed`]).
-    fn prepare<B>(&self, rb: RequestBuilder<B>) -> Result<RequestBuilder<B>, CliError> {
-        let mut rb = self.timed(rb)?;
+    fn prepare<B>(
+        &self,
+        rb: RequestBuilder<B>,
+        connect_max: Option<Duration>,
+    ) -> Result<RequestBuilder<B>, CliError> {
+        let mut rb = self.timed(rb, connect_max)?;
         rb = rb.header("Authorization", format!("Bearer {}", self.token));
         rb = attribute(rb, self.machine.as_deref());
         if let Some(s) = &self.solution {
@@ -542,6 +808,7 @@ impl Client {
     }
 
     /// Учёт запроса клиента со сроком (M8.7 §2.6, [`DEADLINE_LOG`]); прочие профили — ничего.
+    /// Запрос с повторами — одна запись с итогом последней попытки.
     fn observe(
         &self,
         path: &str,
@@ -558,16 +825,72 @@ impl Client {
         r
     }
 
+    /// Запрос с повторами при сбое сети (M8.9 T10, см. модуль): `attempt` — одна попытка с окном
+    /// соединения не больше аргумента; `idempotent` — повтор и после отправки ([`transient`]).
+    /// Наблюдатель доступности ([`Reach`]) велит одну попытку без повторов — так и идёт; ему же
+    /// — исходы: молчащий хост, неудачный круг, ответ сервера. Ответ 502–504 без ошибки (`zam
+    /// mcp` разбирает любой статус сам) повторяется, как ошибка с таким статусом.
+    fn retrying(
+        &self,
+        idempotent: bool,
+        mut attempt: impl FnMut(Option<Duration>) -> Result<Response<Body>, CliError>,
+    ) -> Result<Response<Body>, CliError> {
+        let single = self.reach.as_ref().and_then(|r| r.single());
+        let retry = if single.is_some() {
+            Retry::Off
+        } else {
+            self.retry
+        };
+        let connect_max = single.and_then(|s| s.connect_max);
+        let mut n = 0;
+        loop {
+            let r = attempt(connect_max);
+            let again = match &r {
+                Ok(resp) => idempotent && gateway(resp.status().as_u16()),
+                Err(e) => transient(e, idempotent),
+            };
+            self.note_reach(&r, again);
+            if !again {
+                return r;
+            }
+            match retry.pause(n, self.deadline_left()) {
+                Some(p) => {
+                    std::thread::sleep(p);
+                    n += 1;
+                }
+                None => {
+                    if let Some(x) = &self.reach {
+                        x.round_failed();
+                    }
+                    return r;
+                }
+            }
+        }
+    }
+
+    /// Исход попытки — наблюдателю доступности ([`Reach`]): ответ сервера (кроме 502–504) —
+    /// `reached`; молчащий при соединении хост — `connect_timed_out` и (повторов у срока нет)
+    /// `round_failed`. `again` — попытка будет повторена.
+    fn note_reach(&self, r: &Result<Response<Body>, CliError>, again: bool) {
+        let Some(x) = &self.reach else {
+            return;
+        };
+        match r {
+            Ok(resp) if !gateway(resp.status().as_u16()) => x.reached(),
+            Err(e) if e.http_status().is_some_and(|s| !gateway(s)) => x.reached(),
+            Err(e) if e.is_connect_timeout() => {
+                x.connect_timed_out();
+                if !again {
+                    x.round_failed();
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// GET `/api/v1{path}` с параметрами запроса (кодируются ureq).
     pub fn get(&self, path: &str, query: &[(&str, &str)]) -> Result<Response<Body>, CliError> {
-        let r = (|| {
-            let mut rb = self.prepare(self.agent.get(&self.url(path)))?;
-            for (k, v) in query {
-                rb = rb.query(*k, *v);
-            }
-            self.check(rb.call())
-        })();
-        self.observe(path, None, r)
+        self.get_with(path, query, &[])
     }
 
     /// GET с дополнительными заголовками (`If-None-Match`): 304 — тоже ответ, а не ошибка.
@@ -577,8 +900,8 @@ impl Client {
         query: &[(&str, &str)],
         headers: &[(&str, &str)],
     ) -> Result<Response<Body>, CliError> {
-        let r = (|| {
-            let mut rb = self.prepare(self.agent.get(&self.url(path)))?;
+        let r = self.retrying(true, |cap| {
+            let mut rb = self.prepare(self.agent.get(&self.url(path)), cap)?;
             for (k, v) in query {
                 rb = rb.query(*k, *v);
             }
@@ -586,19 +909,12 @@ impl Client {
                 rb = rb.header(*k, *v);
             }
             self.check(rb.call())
-        })();
+        });
         self.observe(path, None, r)
     }
 
     pub fn post_json(&self, path: &str, body: &Value) -> Result<Response<Body>, CliError> {
-        let r = (|| {
-            let rb = self.prepare(self.agent.post(&self.url(path)))?;
-            self.check(
-                rb.content_type("application/json")
-                    .send(body.to_string().as_bytes()),
-            )
-        })();
-        self.observe(path, Some(body), r)
+        self.post_json_with(path, body, &[])
     }
 
     /// POST JSON с дополнительными заголовками (`Idempotency-Key`, `X-Zam-Area`).
@@ -608,45 +924,51 @@ impl Client {
         body: &Value,
         headers: &[(&str, &str)],
     ) -> Result<Response<Body>, CliError> {
-        let r = (|| {
-            let mut rb = self.prepare(self.agent.post(&self.url(path)))?;
+        let idem = idempotent("POST", path, Some(body), headers);
+        let text = body.to_string();
+        let r = self.retrying(idem, |cap| {
+            let mut rb = self.prepare(self.agent.post(&self.url(path)), cap)?;
             for (k, v) in headers {
                 rb = rb.header(*k, *v);
             }
-            self.check(
-                rb.content_type("application/json")
-                    .send(body.to_string().as_bytes()),
-            )
-        })();
+            self.check(rb.content_type("application/json").send(text.as_bytes()))
+        });
         self.observe(path, Some(body), r)
     }
 
     /// DELETE `/api/v1{path}`.
     pub fn delete(&self, path: &str) -> Result<Response<Body>, CliError> {
-        let r = (|| self.check(self.prepare(self.agent.delete(&self.url(path)))?.call()))();
+        let r = self.retrying(true, |cap| {
+            self.check(
+                self.prepare(self.agent.delete(&self.url(path)), cap)?
+                    .call(),
+            )
+        });
         self.observe(path, None, r)
     }
 
     /// DELETE `/api/v1{path}` с телом JSON (причина снятия пробы `DELETE /check/probes/{id}
     /// {reason}`, M7.4): у DELETE тело в ureq — только явно (`force_send_body`).
     pub fn delete_json(&self, path: &str, body: &Value) -> Result<Response<Body>, CliError> {
-        let rb = self.prepare(self.agent.delete(&self.url(path)))?;
-        self.check(
-            rb.force_send_body()
-                .content_type("application/json")
-                .send(body.to_string().as_bytes()),
-        )
+        let text = body.to_string();
+        self.retrying(true, |cap| {
+            let rb = self.prepare(self.agent.delete(&self.url(path)), cap)?;
+            self.check(
+                rb.force_send_body()
+                    .content_type("application/json")
+                    .send(text.as_bytes()),
+            )
+        })
     }
 
     /// PATCH JSON без `If-Match`.
     pub fn patch_json(&self, path: &str, body: &Value) -> Result<Response<Body>, CliError> {
-        let r = (|| {
-            let rb = self.prepare(self.agent.patch(&self.url(path)))?;
-            self.check(
-                rb.content_type("application/json")
-                    .send(body.to_string().as_bytes()),
-            )
-        })();
+        let idem = idempotent("PATCH", path, Some(body), &[]);
+        let text = body.to_string();
+        let r = self.retrying(idem, |cap| {
+            let rb = self.prepare(self.agent.patch(&self.url(path)), cap)?;
+            self.check(rb.content_type("application/json").send(text.as_bytes()))
+        });
         self.observe(path, Some(body), r)
     }
 
@@ -657,13 +979,14 @@ impl Client {
         body: &Value,
         if_match: i64,
     ) -> Result<Response<Body>, CliError> {
-        let rb = self
-            .prepare(self.agent.patch(&self.url(path)))?
-            .header("If-Match", format!("\"{if_match}\""));
-        self.check(
-            rb.content_type("application/json")
-                .send(body.to_string().as_bytes()),
-        )
+        let idem = idempotent("PATCH", path, Some(body), &[]);
+        let text = body.to_string();
+        self.retrying(idem, |cap| {
+            let rb = self
+                .prepare(self.agent.patch(&self.url(path)), cap)?
+                .header("If-Match", format!("\"{if_match}\""));
+            self.check(rb.content_type("application/json").send(text.as_bytes()))
+        })
     }
 
     /// PUT с `If-Match: "<rev>"`.
@@ -673,25 +996,26 @@ impl Client {
         body: &Value,
         if_match: i64,
     ) -> Result<Response<Body>, CliError> {
-        let rb = self
-            .prepare(self.agent.put(&self.url(path)))?
-            .header("If-Match", format!("\"{if_match}\""));
-        self.check(
-            rb.content_type("application/json")
-                .send(body.to_string().as_bytes()),
-        )
+        let text = body.to_string();
+        self.retrying(true, |cap| {
+            let rb = self
+                .prepare(self.agent.put(&self.url(path)), cap)?
+                .header("If-Match", format!("\"{if_match}\""));
+            self.check(rb.content_type("application/json").send(text.as_bytes()))
+        })
     }
 
     /// PUT JSON без `If-Match` (готовое тело: размер пачки считает вызывающий).
     pub fn put_json_body(&self, path: &str, body: Vec<u8>) -> Result<Response<Body>, CliError> {
-        let r = (|| {
-            let rb = self.prepare(self.agent.put(&self.url(path)))?;
+        let r = self.retrying(true, |cap| {
+            let rb = self.prepare(self.agent.put(&self.url(path)), cap)?;
             self.check(rb.content_type("application/json").send(&body[..]))
-        })();
+        });
         self.observe(path, None, r)
     }
 
-    /// POST тела потоком известной длины (`Content-Length`, без chunked).
+    /// POST тела потоком известной длины (`Content-Length`, без chunked). Без повторов: поток
+    /// тела читает первая попытка.
     pub fn send_multipart(
         &self,
         path: &str,
@@ -711,7 +1035,7 @@ impl Client {
     /// дочитывает ранний ответ на `Expect` только до закрытия соединения сервером (после
     /// Await100 ждёт новых данных), а прокси с keep-alive, ответивший до тела, держал бы CLI до
     /// срока ответа (10 мин); с `Connection: close` сервер обязан закрыть соединение после
-    /// ответа (RFC 9112 §9.6).
+    /// ответа (RFC 9112 §9.6). Без повторов: поток тела читает первая попытка.
     pub fn send_import(
         &self,
         path: &str,
@@ -721,7 +1045,7 @@ impl Client {
         reader: impl Read + 'static,
     ) -> Result<Response<Body>, CliError> {
         let mut rb = self
-            .prepare(self.agent.post(&self.url(path)))?
+            .prepare(self.agent.post(&self.url(path)), None)?
             .header("Content-Type", content_type)
             .header("Expect", "100-continue")
             .header("Connection", "close");
@@ -735,7 +1059,8 @@ impl Client {
         self.check(rb.send(ureq::SendBody::from_owned_reader(reader)))
     }
 
-    /// POST тела потоком с дополнительными заголовками (`Idempotency-Key`).
+    /// POST тела потоком с дополнительными заголовками (`Idempotency-Key`). Без повторов: поток
+    /// тела читает первая попытка.
     pub fn send_multipart_with(
         &self,
         path: &str,
@@ -745,7 +1070,7 @@ impl Client {
         headers: &[(&str, &str)],
     ) -> Result<Response<Body>, CliError> {
         let mut rb = self
-            .prepare(self.agent.post(&self.url(path)))?
+            .prepare(self.agent.post(&self.url(path)), None)?
             .header("Content-Type", content_type)
             .header("Content-Length", len.to_string());
         for (k, v) in headers {
@@ -755,22 +1080,31 @@ impl Client {
     }
 
     /// POST сообщения JSON-RPC на `{base}/mcp` (stdio-прокси `zam mcp`, §13.2): ответ любого
-    /// статуса — разбирает вызывающий; ошибка — только сетевая.
+    /// статуса — разбирает вызывающий; ошибка — только сетевая. Повторы — как у прочих запросов
+    /// ([`Client::retrying`]); идемпотентен вызов инструмента с ключом идемпотентности в
+    /// аргументах (`params.arguments.idempotency_key`).
     pub fn post_mcp(
         &self,
         body: &[u8],
         headers: &[(&str, &str)],
     ) -> Result<Response<Body>, CliError> {
-        let mut rb = self
-            .prepare(self.agent.post(&format!("{}/mcp", self.base)))?
-            .header("Accept", "application/json, text/event-stream");
-        for (k, v) in headers {
-            rb = rb.header(*k, *v);
-        }
-        rb.content_type("application/json")
-            .send(body)
-            .inspect(note_server_version)
-            .map_err(|e| net_error(&self.base, e))
+        let idem = serde_json::from_slice::<Value>(body).is_ok_and(|v| {
+            v["params"]["arguments"]["idempotency_key"]
+                .as_str()
+                .is_some_and(|k| !k.trim().is_empty())
+        });
+        self.retrying(idem, |cap| {
+            let mut rb = self
+                .prepare(self.agent.post(&format!("{}/mcp", self.base)), cap)?
+                .header("Accept", "application/json, text/event-stream");
+            for (k, v) in headers {
+                rb = rb.header(*k, *v);
+            }
+            rb.content_type("application/json")
+                .send(body)
+                .inspect(note_server_version)
+                .map_err(|e| net_error(&self.base, e))
+        })
     }
 
     /// 2xx и 304 (ответ на `If-None-Match`) → ответ; иначе ошибка с кодом выхода по статусу.
@@ -839,7 +1173,7 @@ fn problem(mut resp: Response<Body>) -> CliError {
 /// Сетевая ошибка запроса к серверу `base` (ответа нет): «сервер … недоступен» с кодом
 /// [`EXIT_UNREACHABLE`]. Срок клиента — по типу ошибки, а не по её тексту ([`timed_out`]) —
 /// [`CliError::is_timeout`].
-fn net_error(base: &str, e: ureq::Error) -> CliError {
+pub fn net_error(base: &str, e: ureq::Error) -> CliError {
     CliError {
         code: EXIT_UNREACHABLE,
         msg: format!("сервер {base} недоступен: {e}"),
@@ -847,6 +1181,34 @@ fn net_error(base: &str, e: ureq::Error) -> CliError {
         timeout: timed_out(&e),
         network: true,
         unsent: false,
+        before_send: before_send(&e),
+        connect_timeout: matches!(e, ureq::Error::Timeout(ureq::Timeout::Connect)),
+    }
+}
+
+/// Сбой до отправки запроса (M8.9 T10, [`CliError::is_before_send`]): имя не разрешилось
+/// (`HostNotFound`; ошибка разрешения ОС — ввод-вывод без своего вида), соединение не создано, ввод-вывод
+/// соединения — отказ, сеть или адрес недоступны. Ввод-вывод уже открытого соединения (обрыв,
+/// сброс, конец потока, срок, неверные данные) — нет: запрос мог уйти.
+fn before_send(e: &ureq::Error) -> bool {
+    use std::io::ErrorKind as K;
+    match e {
+        ureq::Error::HostNotFound | ureq::Error::ConnectionFailed => true,
+        ureq::Error::Io(io) => !matches!(
+            io.kind(),
+            K::ConnectionReset
+                | K::ConnectionAborted
+                | K::BrokenPipe
+                | K::UnexpectedEof
+                | K::TimedOut
+                | K::WouldBlock
+                | K::Interrupted
+                | K::WriteZero
+                | K::InvalidData
+                | K::InvalidInput
+                | K::Other
+        ),
+        _ => false,
     }
 }
 
@@ -930,8 +1292,9 @@ mod tests {
             log.contains(&("recall(session_start)".to_string(), true)),
             "{log:?}"
         );
-        // клиент без срока — без учёта
-        let c = Client::new("http://127.0.0.1:9", "t", None);
+        // клиент без срока — без учёта (без повторов: закрытый порт)
+        let mut c = Client::new("http://127.0.0.1:9", "t", None);
+        c.set_retry(Retry::Off);
         let _ = c.get("/no-deadline-probe", &[]);
         assert!(
             !take_deadline_log()
@@ -980,14 +1343,17 @@ mod tests {
         let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", closed.local_addr().unwrap());
         drop(closed);
-        let c = Client::with_timeouts(
+        let mut c = Client::with_timeouts(
             &url,
             "t",
             None,
             Timeouts::Deadline(Instant::now() + Duration::from_secs(30)),
         );
+        // отказ повторялся бы весь срок (M8.9 T10) — здесь проверяется только вид ошибки
+        c.set_retry(Retry::Off);
         let e = c.put_json_body("/x", b"{}".to_vec()).unwrap_err();
         assert!(!e.is_timeout(), "{e}");
+        assert!(e.is_before_send() && !e.is_connect_timeout(), "{e}");
         assert_eq!(e.code, EXIT_UNREACHABLE);
     }
 
@@ -1257,6 +1623,405 @@ mod tests {
         }
         note_server_version(&resp(Some("0.0.34")));
         assert_eq!(server_version_seen().as_deref(), Some("0.0.34"));
+    }
+
+    /// Заглушка HTTP для повторов: на каждый запрос — статус из `replies` по номеру запроса
+    /// (дальше — последний); число принятых запросов.
+    fn serve(replies: Vec<u16>) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        let n = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let n2 = n.clone();
+        std::thread::spawn(move || serve_on(l, replies, n2));
+        (url, n)
+    }
+
+    /// Ответы заглушки на слушателе `l` (см. [`serve`]).
+    fn serve_on(
+        l: std::net::TcpListener,
+        replies: Vec<u16>,
+        n: Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        use std::io::{BufRead, BufReader, Write};
+        for conn in l.incoming().flatten() {
+            let i = n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let status = replies[i.min(replies.len() - 1)];
+            let mut r = BufReader::new(conn.try_clone().unwrap());
+            let mut len = 0usize;
+            loop {
+                let mut h = String::new();
+                if r.read_line(&mut h).is_err() || h.trim().is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = h.split_once(':')
+                    && k.eq_ignore_ascii_case("content-length")
+                {
+                    len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut b = vec![0u8; len];
+            let _ = std::io::Read::read_exact(&mut r, &mut b);
+            let body = "{}";
+            let mut c = conn;
+            let _ = write!(
+                c,
+                "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    }
+
+    fn hook_client(url: &str, ms: u64) -> Client {
+        let mut c = Client::with_timeouts(
+            url,
+            "t",
+            None,
+            Timeouts::Deadline(Instant::now() + Duration::from_millis(ms)),
+        );
+        c.set_retry(Retry::Hook);
+        c
+    }
+
+    /// M8.9 T10: паузы повторов — у хуков 200, 500 мс, 1, 2, 4 с и дальше по 4 с, пока остаток
+    /// срока больше паузы и `DEADLINE_MIN`; у команд — 1, 2, 4, 8, 15 с; `zam status` и
+    /// выключенные — без повторов.
+    #[test]
+    fn retry_pauses_by_profile() {
+        let ms = Duration::from_millis;
+        let s = Duration::from_secs;
+        let far = Some(s(3600));
+        let hook: Vec<_> = (0..7).map(|n| Retry::Hook.pause(n, far)).collect();
+        assert_eq!(
+            hook,
+            [ms(200), ms(500), s(1), s(2), s(4), s(4), s(4)].map(Some)
+        );
+        // остаток срока не вмещает паузу и шаг таймера — повторов нет
+        assert_eq!(Retry::Hook.pause(0, Some(ms(216))), None);
+        assert_eq!(Retry::Hook.pause(0, Some(ms(217))), Some(ms(200)));
+        assert_eq!(Retry::Hook.pause(4, Some(s(4))), None);
+        assert_eq!(Retry::Hook.pause(0, None), None);
+        let cmd: Vec<_> = (0..6).map(|n| Retry::Command.pause(n, None)).collect();
+        assert_eq!(
+            cmd,
+            [
+                Some(s(1)),
+                Some(s(2)),
+                Some(s(4)),
+                Some(s(8)),
+                Some(s(15)),
+                None
+            ]
+        );
+        assert_eq!(COMMAND_RETRY_PAUSES.iter().sum::<Duration>(), s(30));
+        assert_eq!(Retry::Off.pause(0, far), None);
+        if !test_retry_off() {
+            assert_eq!(Retry::of(Timeouts::Probe), Retry::Off);
+            assert_eq!(Retry::of(Timeouts::Transfer), Retry::Command);
+            assert_eq!(Retry::of(Timeouts::Mcp), Retry::Command);
+            assert_eq!(Retry::of(Timeouts::Download), Retry::Command);
+            assert_eq!(Retry::of(Timeouts::Deadline(Instant::now())), Retry::Hook);
+        }
+        // соединение у команд, `zam mcp` и загрузок — 10 с, у `zam status` — 2 с
+        let t = |p| agent("http://127.0.0.1:1", p).config().timeouts();
+        for p in [Timeouts::Transfer, Timeouts::Mcp, Timeouts::Download] {
+            assert_eq!(t(p).connect, Some(s(10)), "{p:?}");
+            assert_eq!(t(p).resolve, Some(s(10)), "{p:?}");
+        }
+        assert_eq!(t(Timeouts::Probe).connect, Some(s(2)));
+    }
+
+    /// M8.9 T10: что повторять. Сбой до отправки — у любого запроса; 502–504 и обрыв начатого
+    /// запроса — только у идемпотентного; срок (в том числе соединения), запрос не начатый за
+    /// сроком и ответ сервера с иной ошибкой — нет.
+    #[test]
+    fn transient_failures() {
+        use std::io::{Error, ErrorKind};
+        let io = |k: ErrorKind| net_error("http://x", ureq::Error::Io(Error::from(k)));
+        let refused = io(ErrorKind::ConnectionRefused);
+        assert!(refused.is_before_send() && !refused.is_connect_timeout());
+        assert!(transient(&refused, false) && transient(&refused, true));
+        let dns = net_error("http://x", ureq::Error::HostNotFound);
+        assert!(transient(&dns, false));
+        // ошибка разрешения имени ОС — ввод-вывод без своего вида
+        let gai = net_error(
+            "http://x",
+            ureq::Error::Io(Error::from_raw_os_error(if cfg!(windows) {
+                11001
+            } else {
+                -2
+            })),
+        );
+        assert!(
+            gai.is_before_send() || !cfg!(windows),
+            "WSAHOST_NOT_FOUND: {gai}"
+        );
+        for k in [ErrorKind::HostUnreachable, ErrorKind::NetworkUnreachable] {
+            assert!(transient(&io(k), false), "{k:?}");
+        }
+        let reset = io(ErrorKind::ConnectionReset);
+        assert!(!reset.is_before_send());
+        assert!(!transient(&reset, false) && transient(&reset, true));
+        let connect = net_error("http://x", ureq::Error::Timeout(ureq::Timeout::Connect));
+        assert!(connect.is_connect_timeout() && connect.is_timeout());
+        assert!(!transient(&connect, true));
+        let global = net_error("http://x", ureq::Error::Timeout(ureq::Timeout::Global));
+        assert!(!global.is_connect_timeout() && !transient(&global, true));
+        assert!(!transient(&CliError::unsent(), true));
+        let status =
+            |s: u16| CliError::with_problem(2, "x", Some(serde_json::json!({"status": s})));
+        for s in [502, 503, 504] {
+            assert!(
+                transient(&status(s), true) && !transient(&status(s), false),
+                "{s}"
+            );
+        }
+        for s in [500, 501, 404, 409, 429] {
+            assert!(!transient(&status(s), true), "{s}");
+        }
+    }
+
+    /// M8.9 T10: идемпотентны `GET`, `PUT`, `DELETE`, `POST /recall`, `POST /search` и запрос с
+    /// ключом идемпотентности в теле или заголовке.
+    #[test]
+    fn idempotent_requests() {
+        use serde_json::json;
+        assert!(idempotent("GET", "/notes", None, &[]));
+        assert!(idempotent("PUT", "/sessions/x/snapshot", None, &[]));
+        assert!(idempotent("DELETE", "/x", None, &[]));
+        assert!(idempotent("POST", "/recall", Some(&json!({})), &[]));
+        assert!(idempotent("POST", "/search?x=1", Some(&json!({})), &[]));
+        assert!(!idempotent(
+            "POST",
+            "/log",
+            Some(&json!({"title": "t"})),
+            &[]
+        ));
+        assert!(idempotent(
+            "POST",
+            "/log",
+            Some(&json!({"idempotency_key": "k1"})),
+            &[]
+        ));
+        assert!(!idempotent(
+            "POST",
+            "/log",
+            Some(&json!({"idempotency_key": " "})),
+            &[]
+        ));
+        assert!(idempotent(
+            "POST",
+            "/blobs",
+            None,
+            &[("Idempotency-Key", "k")]
+        ));
+        assert!(!idempotent("PATCH", "/sessions/x", Some(&json!({})), &[]));
+        assert!(idempotent(
+            "PATCH",
+            "/x",
+            Some(&json!({"idempotency_key": "k"})),
+            &[]
+        ));
+    }
+
+    /// M8.9 T10 (красный шаг): сбой соединения повторяется в сроке хука. Сервер «перезапускается»:
+    /// порт закрыт, через 3 с снова слушает — запрос хука получает ответ, а не отказ. 3 с — дольше
+    /// одной попытки соединения: на Windows отказ закрытого порта приходит через ≈ 2 с (повторы
+    /// SYN), и порт, открытый раньше, приняла бы и первая попытка — без повторов клиента.
+    #[test]
+    fn refused_connection_retried_within_budget() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        drop(l);
+        let n = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let n2 = n.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(3000));
+            let l = std::net::TcpListener::bind(addr).expect("порт занят другим процессом");
+            serve_on(l, vec![200], n2);
+        });
+        let c = hook_client(&format!("http://{addr}"), 8000);
+        let t0 = Instant::now();
+        let r = c.get("/x", &[]);
+        assert!(r.is_ok(), "{:?} за {:?}", r.err(), t0.elapsed());
+        assert_eq!(n.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // без повторов — отказ
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        drop(l);
+        let mut c = hook_client(&url, 8000);
+        c.set_retry(Retry::Off);
+        let e = c.get("/x", &[]).unwrap_err();
+        assert!(e.is_before_send(), "{e}");
+    }
+
+    /// M8.9 T10 (красный шаг): 503 на `POST` без ключа идемпотентности не повторяется; с ключом и
+    /// у `GET` — повторяется, и второй ответ (200) доходит.
+    #[test]
+    fn gateway_retried_only_for_idempotent() {
+        use serde_json::json;
+        let (url, n) = serve(vec![503]);
+        let e = hook_client(&url, 3000)
+            .post_json("/log", &json!({"title": "t"}))
+            .unwrap_err();
+        assert_eq!(e.http_status(), Some(503));
+        assert_eq!(
+            n.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "без повтора"
+        );
+        let (url, n) = serve(vec![503]);
+        let _ = hook_client(&url, 1500).post_json_with(
+            "/log",
+            &json!({"title": "t"}),
+            &[("Idempotency-Key", "k")],
+        );
+        assert!(
+            n.load(std::sync::atomic::Ordering::SeqCst) >= 2,
+            "с ключом — повтор"
+        );
+        let (url, n) = serve(vec![503, 200]);
+        let r = hook_client(&url, 3000).get("/x", &[]);
+        assert!(r.is_ok(), "{:?}", r.err());
+        assert_eq!(n.load(std::sync::atomic::Ordering::SeqCst), 2);
+        let (url, n) = serve(vec![502, 200]);
+        let r = hook_client(&url, 3000).post_json("/recall", &json!({"event": "prompt"}));
+        assert!(r.is_ok(), "{:?}", r.err());
+        assert_eq!(n.load(std::sync::atomic::Ordering::SeqCst), 2);
+        // команды: пауза 1 с
+        let (url, n) = serve(vec![504, 200]);
+        let mut c = Client::new(&url, "t", None);
+        c.set_retry(Retry::Command);
+        let t0 = Instant::now();
+        assert!(c.get("/x", &[]).is_ok());
+        assert_eq!(n.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(
+            t0.elapsed() >= Duration::from_millis(990),
+            "{:?}",
+            t0.elapsed()
+        );
+    }
+
+    /// Наблюдатель для тестов: что велено (`single`) и что увидено.
+    #[derive(Default)]
+    struct Rec {
+        single: std::sync::Mutex<Option<Single>>,
+        seen: std::sync::Mutex<Vec<&'static str>>,
+    }
+
+    impl Rec {
+        fn push(&self, e: &'static str) {
+            self.seen.lock().unwrap().push(e);
+        }
+        fn take(&self) -> Vec<&'static str> {
+            std::mem::take(&mut *self.seen.lock().unwrap())
+        }
+    }
+
+    impl Reach for Rec {
+        fn single(&self) -> Option<Single> {
+            *self.single.lock().unwrap()
+        }
+        fn connect_timed_out(&self) {
+            self.push("connect");
+        }
+        fn round_failed(&self) {
+            self.push("round");
+        }
+        fn reached(&self) {
+            self.push("reached");
+        }
+    }
+
+    /// M8.9 T10 (красный шаг): срок соединения — наблюдателю и без повторов; велено «одна
+    /// попытка» — окно соединения не больше 1 с и повторов нет даже у отказа; ответ сервера
+    /// снимает.
+    #[test]
+    fn reach_sees_connect_timeout_and_limits_attempts() {
+        let rec = Arc::new(Rec::default());
+        let mut c = hook_client("http://127.0.0.1:1", 10_000);
+        c.set_reach(Some(rec.clone()));
+        let mut caps = Vec::new();
+        let r = c.retrying(true, |cap| {
+            caps.push(cap);
+            Err(net_error(
+                "http://x",
+                ureq::Error::Timeout(ureq::Timeout::Connect),
+            ))
+        });
+        assert!(r.unwrap_err().is_connect_timeout());
+        assert_eq!(caps, [None], "срок соединения не повторяется");
+        assert_eq!(rec.take(), ["connect", "round"]);
+        // велено «одна попытка»: окно 1 с, отказ не повторяется
+        *rec.single.lock().unwrap() = Some(Single {
+            connect_max: Some(Duration::from_secs(1)),
+        });
+        let mut caps = Vec::new();
+        let r = c.retrying(false, |cap| {
+            caps.push(cap);
+            Err(net_error(
+                "http://x",
+                ureq::Error::Io(std::io::Error::from(std::io::ErrorKind::ConnectionRefused)),
+            ))
+        });
+        assert!(r.unwrap_err().is_before_send());
+        assert_eq!(caps, [Some(Duration::from_secs(1))]);
+        assert_eq!(rec.take(), ["round"]);
+        // ответ сервера (и с ошибкой, кроме 502–504) — «достучался»
+        let (url, _) = serve(vec![404]);
+        let mut c = hook_client(&url, 3000);
+        c.set_reach(Some(rec.clone()));
+        assert_eq!(c.get("/x", &[]).unwrap_err().http_status(), Some(404));
+        assert_eq!(rec.take(), ["reached"]);
+        // без метки: отказ повторяется, пока есть срок
+        *rec.single.lock().unwrap() = None;
+        let mut n = 0;
+        let c = {
+            let mut c = hook_client("http://127.0.0.1:1", 1500);
+            c.set_reach(Some(rec.clone()));
+            c
+        };
+        let _ = c.retrying(false, |_| {
+            n += 1;
+            Err(net_error(
+                "http://x",
+                ureq::Error::Io(std::io::Error::from(std::io::ErrorKind::ConnectionRefused)),
+            ))
+        });
+        assert_eq!(n, 3, "попытки в 0, 200 и 700 мс; на паузу 1 с остатка нет");
+        assert_eq!(rec.take(), ["round"]);
+    }
+
+    /// M8.9 T10: окно соединения хука кончается раньше общего срока — молчащий хост ureq отдаёт
+    /// сроком соединения. Адрес без ответа (10.255.255.1) в сети, которая сразу отвечает
+    /// «недоступна», проверку пропускает.
+    #[test]
+    fn silent_host_is_connect_timeout() {
+        let c = hook_client("http://10.255.255.1:7700", 400);
+        let e = c.get("/x", &[]).unwrap_err();
+        if e.is_timeout() {
+            assert!(
+                e.is_connect_timeout(),
+                "молчащий хост — не срок соединения: {e}"
+            );
+        } else {
+            eprintln!("SKIP silent_host_is_connect_timeout: {e}");
+        }
+    }
+
+    /// M8.9 T10: пауза повторов `zam mcp` — после неудачного круга одна попытка до конца паузы,
+    /// ответ сервера снимает.
+    #[test]
+    fn breaker_holds_and_resets() {
+        let b = Breaker::new(Duration::from_secs(60));
+        assert_eq!(b.single(), None);
+        b.round_failed();
+        assert_eq!(b.single(), Some(Single { connect_max: None }));
+        b.reached();
+        assert_eq!(b.single(), None);
+        let short = Breaker::new(Duration::from_millis(1));
+        short.round_failed();
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(short.single(), None, "пауза кончилась");
     }
 
     #[test]

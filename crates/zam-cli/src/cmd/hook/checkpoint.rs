@@ -1,5 +1,6 @@
-//! `zam hook checkpoint` (`Stop`, `PreCompact`, `PostCompact`, `SessionEnd`; бюджет M8.7 §2.1 —
-//! 2000 мс, у `PreCompact` 3000 мс, не больше срока хука у агента минус 300 мс; R1; M6 §8а).
+//! `zam hook checkpoint` (`Stop`, `PreCompact`, `PostCompact`, `SessionEnd`; бюджет — 10 000 мс
+//! на `Stop`, 20 000 мс на `PreCompact`, `PostCompact`, `SessionEnd` ([`super::Kind::budget_ms`]),
+//! не больше срока хука у агента минус 1000 мс; R1; M6 §8а).
 //!
 //! **Напоминания `Stop`** (R1, M4.5 §3, §9.3; M8.7 §4.2 — повторяемые, с охлаждением): вид
 //! напоминания решается по локальным данным ([`plan`]: маркер правок, журнал сессии, `shown`), и
@@ -78,8 +79,9 @@ use super::tasks::{self, Task};
 use super::{Env, Flag, Kind, Settings, encode_segment, shown_title};
 use crate::client::{Client, EXIT_NOT_FOUND, read_json};
 
-/// Срок `POST /code/impact` внутри бюджета `checkpoint`, мс (M6 §12).
-pub const IMPACT_MS: u64 = 60;
+/// Срок `POST /code/impact` внутри бюджета `checkpoint`, мс (M6 §12; повторы при сбое сети — в
+/// нём).
+pub const IMPACT_MS: u64 = 1000;
 /// Охлаждение повторяемого напоминания `Stop` одного вида, мин (M8.7 §4.2,
 /// `remind_cooldown_min`).
 pub const REMIND_COOLDOWN_MIN: u64 = 60;

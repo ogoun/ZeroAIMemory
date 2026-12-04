@@ -345,6 +345,7 @@ mod tests {
             home: PathBuf::from("."),
             budget: Kind::PreTool.default_budget_ms(),
             agent_ms: None,
+            stale: Vec::new(),
         };
         let patterns = [
             "**/*.sh",
