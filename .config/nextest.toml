@@ -1,0 +1,126 @@
+# Настройка cargo-nextest для тестов workspace (docs/development.md, раздел «Сборка и тесты»).
+#
+# nextest запускает каждый тест отдельным процессом, тесты всех бинарников — параллельно.
+# Поэтому всё, что в тестах ограничено «внутри процесса», здесь задано явно:
+# - замки «тесты файла — по одному» (static Mutex в тест-файлах zam-cli) — монопольный запуск;
+# - предел одновременных Qdrant (ZAM_TEST_QDRANT_MAX, по умолчанию 4 на процесс) — группа qdrant.
+#
+# Полный прогон перед выпуском:
+#   cargo nextest run --workspace --locked --profile full
+#   cargo test --doc --workspace --locked     # doc-тесты nextest не запускает
+# Запасной путь — cargo test --workspace --no-fail-fast: набор тестов тот же, бинарники идут
+# по очереди.
+
+nextest-version = { required = "0.9.152" }
+
+[test-groups]
+# Тесты с настоящим Qdrant из target/deps (TestQdrant, управляемый Qdrant сервера, супервизор).
+# Каждый экземпляр пишет на диск ~360 МБ и создаёт коллекцию с payload-индексами (fsync): на HDD
+# 12 таких тестов сразу не продвигались и за 5 мин, тогда как по 4 (как ZAM_TEST_QDRANT_MAX в
+# cargo test) — около 2 мин на тест.
+# max-threads группы считается в потоках, а не в тестах: тест группы занимает threads-required = 3
+# (ниже), поэтому 12 = не больше 4 тестов с Qdrant одновременно. При max-threads = 4 шёл бы один.
+qdrant = { max-threads = 12 }
+# CUDA-тесты zam-ml (onnxruntime-gpu): GPU одна и общая с владельцем — по одному.
+gpu = { max-threads = 1 }
+# zam-cli mcp_bind: «тесты файла — по одному» (заглушки и дочерние процессы не перемешивать).
+cli-mcp-bind = { max-threads = 1 }
+
+[profile.default]
+# 12 потоков: полный прогон упирается в диск (тесты пишут в target/ на HDD), а не в процессор —
+# при 12 потоках процессор занят на ~20 %, диск — на 100 %. Больше потоков лишь удлиняет очередь
+# диска. Вес тестов с Qdrant (threads-required = 3, группа qdrant — 12 потоков) рассчитан на
+# 12 потоков: при --test-threads больше 12 рядом с 4 тестами Qdrant пойдут и другие.
+test-threads = 12
+# Без повторов: каждое падение видно сразу.
+retries = 0
+# Предел — щедрый: 30 мин на тест. Самые долгие тесты (Qdrant на HDD под нагрузкой) ждут
+# создания коллекции до 240 с без продвижения и не дольше 900 с; срок nextest вдвое больше.
+slow-timeout = { period = "60s", terminate-after = 30 }
+
+# Замеры времени и бюджеты хуков: в cargo test эти файлы шли по одному (static Mutex), и в это
+# время ничего другого не выполнялось. Здесь — так же: тест занимает все потоки прогона
+# (монопольно) и идёт первым, пока машина не нагружена остальными тестами.
+[[profile.default.overrides]]
+filter = '''
+binary_id(zam-cli::hooks) | binary_id(zam-cli::hooks_m87) | binary_id(zam-cli::hooks_m88)
+| binary_id(zam-cli::m4_acceptance) | binary_id(zam-cli::m45_acceptance)
+| binary_id(zam-cli::m56_acceptance) | binary_id(zam-cli::m57_acceptance)
+| binary_id(zam-cli::m6_acceptance)
+'''
+threads-required = "num-test-threads"
+priority = 100
+
+# Тесты, которые поднимают настоящий Qdrant (найдены по TestQdrant::start, qdrant_bin(),
+# attach::world(.., true)). Новый тест с Qdrant — добавить сюда, иначе он пойдёт сверх предела.
+# Приоритет выше обычного: они самые долгие и определяют длительность всего прогона.
+[[profile.default.overrides]]
+filter = '''
+binary_id(zam-index::qdrant) | binary_id(zam-index::supervisor) | binary_id(zam-index::worker)
+| binary_id(zam-server::entries_index) | binary_id(zam-server::folders_search)
+| binary_id(zam-server::hybrid) | binary_id(zam-server::index_api)
+| binary_id(zam-server::index_worker) | binary_id(zam-server::m3_acceptance)
+| binary_id(zam-server::qdrant_lifecycle) | binary_id(zam-server::read_focus_ml)
+| binary_id(zam-server::recall_heavy_ml) | binary_id(zam-server::recall_prompt_ml)
+| (binary_id(zam-server::attachments_index) & (test(=attachment_indexed_fts_and_vector)
+    | test(=human_attachment_fts_only) | test(=node_upsert_keeps_attachment_points)
+    | test(=index_false_note_drops_attachment_points)
+    | test(=points_restored_after_pending_with_same_chunks)))
+| (binary_id(zam-server::attachments_search) & (test(=search_finds_docx_pdf_xlsx_pptx_with_locator)
+    | test(=kinds_note_only_excludes_attachments) | test(=attachment_filters_inherit_owner_note)
+    | test(=participant_sees_only_solution_attachments)
+    | test(=attachment_found_while_reextracting_or_failed)))
+| (binary_id(zam-server::backup) & (test(=restore_external_qdrant_rebuilds_from_cache)
+    | test(=restore_then_serve_rebuilds_from_cache_no_inference)))
+| (binary_id(zam-server::bench_summary) & test(=bench_big_note_summary_hybrid))
+| (binary_id(zam-server::boot) & test(=health_components_present))
+| (binary_id(zam-server::check_run) & test(/^ml::check_/))
+| (binary_id(zam-server::decisions) & test(=agent_decision_near_axiom_warns))
+| (binary_id(zam-server::ideas_recall) & (test(=prompt_knowledge_idea_needs_session_task_link)
+    | test(=measure_knowledge_idea_cosine_bge_m3) | test(=prompt_solution_idea_needs_lexical_match)))
+| (binary_id(zam-server::insights) & (test(=dedup_vector_409) | test(=global_scope_goes_to_knowledge)
+    | test(=member_triggers_only_solution_and_own_knowledge)
+    | test(=similar_finds_paraphrase_of_rule_and_insight)))
+| (binary_id(zam-server::m57_acceptance) & test(=acceptance_prompt_hint_rules))
+| (binary_id(zam-server::m5_acceptance) & (test(=documents_indexed_searchable_readable)
+    | test(=human_attachment_not_in_qdrant)))
+| (binary_id(zam-server::proposals_rules) & test(=rules_near_duplicate_by_vector))
+| (binary_id(zam-server::search) & test(=search_note_answer_above_stopword_insights))
+| (binary_id(zam-server::search_multi) & (test(=member_search_never_returns_owner_knowledge)
+    | test(=bench_vector_scopes)))
+| (binary_id(zam-server::transfer_import) & test(=foreign_import_same_server_keeps_owner_search))
+'''
+test-group = "qdrant"
+# Каждый занимает 3 из 12 потоков: пока идут 4 теста с Qdrant, другие тесты не запускаются —
+# как в cargo test, где бинарник с Qdrant шёл один. Соседние тесты добавляют очередь диска к fsync
+# Qdrant: на занятом HDD create_collection/create_field_index не укладываются в 30 с клиента
+# (испытание 2026-12-04 — и в nextest, и в cargo test).
+threads-required = 3
+priority = 50
+
+# Долгие тесты без Qdrant (по 2–9 мин на HDD) — раньше остальных, чтобы не удлинять хвост прогона.
+[[profile.default.overrides]]
+filter = '''
+binary_id(zam-store::code_map) | binary_id(zam-store::rechunk_chunker_retry)
+| binary_id(zam-server::m56_acceptance) | binary_id(zam-docs::memory_peak)
+| binary_id(zam-server::update_apply) | binary_id(zam-ml::cuda)
+'''
+priority = 10
+
+[[profile.default.overrides]]
+filter = 'binary_id(zam-ml::cuda) | binary_id(zam-ml::device) | (binary_id(zam-ml::rerank) & test(=rerank_smoke_cuda))'
+test-group = "gpu"
+
+[[profile.default.overrides]]
+filter = 'binary_id(zam-cli::mcp_bind)'
+test-group = "cli-mcp-bind"
+
+# Полный прогон перед выпуском: без остановки на первом падении; упавший тест повторяется один
+# раз — прошедший со второй попытки помечается FLAKY и виден в итоге и в JUnit (как прежний
+# ручной «перезапуск по одному»), упавший дважды — FAIL.
+[profile.full]
+fail-fast = false
+retries = 1
+
+[profile.full.junit]
+path = "junit.xml"

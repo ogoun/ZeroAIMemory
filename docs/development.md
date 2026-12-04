@@ -23,10 +23,38 @@ runtime ищется через vswhere или задаётся в `ZAM_VC_CRT_D
 ```
 cargo xtask fetch-deps --platform windows-x64      # Qdrant, ONNX Runtime CPU и GPU, pdfium → target/deps/
 cargo xtask fetch-models --test                    # тестовая модель MiniLM → target/models/
-cargo test --workspace
+cargo nextest run --workspace                      # тесты (cargo-nextest, см. ниже)
+cargo test --doc --workspace                       # doc-тесты: nextest их не запускает
 cargo build --release -p zam-server
 cargo build --release -p zam-cli                   # отдельной командой, см. ниже
 ```
+
+- Тесты запускает [cargo-nextest](https://nexte.st): каждый тест — отдельный процесс, тесты
+  всех бинарников идут параллельно. Он ставится готовым бинарником в тулчейн проекта:
+  `curl -LsSf https://get.nexte.st/latest/windows-tar | tar zxf - -C .toolchain/cargo/bin`
+  (Linux — `.../latest/linux` и `tar zxf - -C .toolchain/cargo/bin`); проверка —
+  `cargo nextest --version`. Настройка — `.config/nextest.toml`:
+  - группа `qdrant` — тесты с настоящим Qdrant: не больше 4 одновременно на весь прогон, и пока
+    они идут, другие тесты не запускаются (как в `cargo test`, где бинарник с Qdrant шёл один);
+  - 12 потоков тестов: на HDD прогон упирается в диск, а не в процессор;
+  - тест-файлы zam-cli с замерами времени и бюджетами хуков (`hooks*`, `m4*`, `m45*`, `m56*`,
+    `m57*`, `m6_acceptance`) идут монопольно, по одному и первыми;
+  - группа `gpu` — CUDA-тесты `zam-ml` по одному;
+  - предел времени на тест — 30 мин;
+  - профиль `default` — без повторов; профиль `full` — полный прогон перед выпуском: без
+    остановки на первом падении, упавший тест повторяется один раз. Прошедший со второй
+    попытки помечается `FLAKY` и виден в итоге прогона и в отчёте JUnit
+    (`target/nextest/full/junit.xml`).
+
+  Внутрипроцессные ограничения тестов (`static Mutex` «тесты файла — по одному»,
+  `ZAM_TEST_QDRANT_MAX`) под nextest действуют только внутри одного теста. Поэтому новый тест,
+  который поднимает Qdrant (`TestQdrant::start`, `qdrant_bin()`, `attach::world(.., true)`),
+  нужно добавить в фильтр группы `qdrant`. Новый файл с таким замком для замеров времени нужно
+  добавить в список монопольных.
+- Полный прогон: `cargo nextest run --workspace --locked --profile full`, затем
+  `cargo test --doc --workspace --locked`. `cargo test --workspace --no-fail-fast` остаётся
+  рабочим запасным путём. Набор тестов тот же, но бинарники идут по очереди, и прогон
+  в несколько раз дольше.
 
 - `zam` для выпуска собирается отдельной командой: в одной команде с `zam-server` cargo
   объединяет фичи общих крейтов, и в `zam` попадают зависимости сервера, которых нет в сводке
@@ -40,7 +68,9 @@ cargo build --release -p zam-cli                   # отдельной кома
   (так в CI) они вместо этого падают.
 - Интеграционные тесты запускают настоящий Qdrant из `target/deps`, Docker не нужен.
   `ZAM_TEST_QDRANT_MAX` ограничивает число одновременно запущенных экземпляров в одном
-  тестовом бинарнике (по умолчанию 4). На HDD это убирает падения тестов от взаимной нагрузки.
+  процессе тестов (по умолчанию 4): в `cargo test` это весь бинарник, в nextest — один тест,
+  и общий предел там задаёт группа `qdrant` в `.config/nextest.toml`. На HDD это убирает
+  падения тестов от взаимной нагрузки.
   Тесты сервера и `zam-index` (`worker.rs`) ждут создания коллекции до 240 с без
   продвижения: пока добавляются payload-индексы, ожидание продлевается, но не дольше 900 с.
   Тесты сервера печатают время готовности строкой `ZAM_TIMING векторный канал готов за …`.
