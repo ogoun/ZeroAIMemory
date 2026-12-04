@@ -1,7 +1,7 @@
 // Запуск: npm run test:build (node --test, встроенная поддержка TypeScript).
 // Обновление сервера в WebUI (M8.9 §7, §5.4): порядок версий (как `zam_core::version`), пометка
 // клиента старее сервера, шаги и итог задачи, режим запуска, строка проверки выпусков, ссылка на
-// выпуск, отказ частой проверки, признак «сервер недоступен».
+// выпуск, отказ частой проверки, признак «сервер недоступен», подсказка долгой недоступности.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { ApiError } from '../src/lib/apiError.ts';
@@ -16,7 +16,9 @@ import {
   rateText,
   releaseUrl,
   resultText,
+  STUCK_MS,
   stateText,
+  stuckHint,
   unreachable,
   whenText,
 } from '../src/lib/update.ts';
@@ -128,6 +130,27 @@ test('update_rate_and_unreachable', () => {
   for (const s of [502, 503, 504]) assert.equal(unreachable(new ApiError(s, 'x')), true);
   for (const s of [400, 401, 409, 500]) assert.equal(unreachable(new ApiError(s, 'x')), false);
   assert.equal(unreachable(new Error('x')), false);
+});
+
+test('update_stuck_hint_after_20_min', () => {
+  const t0 = Date.parse('2026-12-10T12:00:00Z');
+  const systemd = { kind: 'systemd', service: 'zam-mem', can_apply: true, reason: null } as const;
+  assert.equal(STUCK_MS, 20 * 60_000);
+  // раньше 20 мин — без подсказки
+  assert.equal(stuckHint(t0, t0 + STUCK_MS - 1, systemd), null);
+  // 20 мин и дольше — минуты, статус задачи, журнал помощника; journalctl — у службы systemd по
+  // её имени
+  assert.deepEqual(stuckHint(t0, t0 + 25 * 60_000 + 30_000, systemd), {
+    minutes: 25,
+    status: 'zam-server update status',
+    log: '<data_dir>/update/update.log',
+    journal: 'journalctl -u zam-mem-update',
+  });
+  // служба Windows, консоль, режим ещё не известен (первая загрузка) — без journalctl
+  for (const mode of [{ kind: 'windows', service: 'zam', can_apply: true, reason: null } as const, null]) {
+    assert.equal(stuckHint(t0, t0 + STUCK_MS, mode)?.journal, null);
+    assert.equal(stuckHint(t0, t0 + STUCK_MS, mode)?.minutes, 20);
+  }
 });
 
 test('backup_by_update_label', () => {

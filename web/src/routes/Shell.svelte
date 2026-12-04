@@ -340,9 +340,19 @@
     return list;
   });
 
+  /** Точка у подписи раздела: «Проверка» — регрессия ночной проверки (§6.9 п. 2),
+   * «Администрирование» — доступна новая версия сервера (M8.9 §7, как у «Обновления» подменю). */
+  const hasDot = (key: string): boolean => (key === 'check' && attention.regression) || (key === 'admin' && !!updateMark.available);
+
   /** Описание признака раздела (точка, число) для чтения с экрана — id скрытого текста. */
   const describedOf = (key: string): string | undefined =>
-    key === 'check' && attention.regression ? 'nav-check-dot' : key === 'proposals' && candidates ? 'nav-candidates' : undefined;
+    key === 'check' && attention.regression
+      ? 'nav-check-dot'
+      : key === 'admin' && updateMark.available
+        ? 'nav-admin-dot'
+        : key === 'proposals' && candidates
+          ? 'nav-candidates'
+          : undefined;
 
   let navEl = $state<HTMLElement | null>(null);
   let measureEl = $state<HTMLElement | null>(null);
@@ -374,10 +384,10 @@
     const shortEls = [...m.querySelectorAll<HTMLElement>('[data-short]')];
     const short = shortEls.map(width);
     const keys = shortEls.map((e) => e.dataset.key ?? '');
-    /** «Ещё» для разделов с `k`-го: точка — если среди них «Проверка», число — «Кандидаты». */
+    /** «Ещё» для разделов с `k`-го: точка — если среди них раздел с точкой, число — «Кандидаты». */
     const more = (k: number) => {
       const hidden = keys.slice(k);
-      const dot = hidden.includes('check') ? 1 : 0;
+      const dot = hidden.some(hasDot) ? 1 : 0;
       const num = hidden.includes('proposals') ? 1 : 0;
       return width(m.querySelector(`[data-more="${dot}${num}"]`));
     };
@@ -412,7 +422,11 @@
   let shownSections = $derived(sectionList.slice(0, fit));
   let moreSections = $derived(sectionList.slice(fit));
   /** Признаки скрытых в «Ещё» разделов — на кнопке. */
-  let moreDot = $derived(attention.regression && moreSections.some((x) => x.key === 'check'));
+  let moreDot = $derived(moreSections.some((x) => hasDot(x.key)));
+  /** Точка «Ещё» — тревога (регрессия скрытой «Проверки»); иначе — цвет доступной версии. */
+  let moreAlarm = $derived(attention.regression && moreSections.some((x) => x.key === 'check'));
+  /** Описания точек скрытых в «Ещё» разделов. */
+  let moreDotIds = $derived(moreSections.map((x) => (hasDot(x.key) ? describedOf(x.key) : undefined)).filter(Boolean));
   let moreNum = $derived(moreSections.some((x) => x.key === 'proposals') ? candidates : 0);
 
   /** Имена пользователей для баннера перенарезки администратора. */
@@ -427,10 +441,16 @@
 
 <svelte:window {onkeydown} />
 
-<!-- Признаки раздела у подписи: точка при открытой регрессии (§6.9 п. 2) и число открытых
-     кандидатов (п. 3) — вне имени ссылки (описание — `aria-describedby`); у замера — без testid -->
+<!-- Признаки раздела у подписи: точка при открытой регрессии (§6.9 п. 2), точка доступной версии
+     сервера у «Администрирования» (M8.9 §7) и число открытых кандидатов (п. 3) — вне имени ссылки
+     (описание — `aria-describedby`); у замера — без testid -->
 {#snippet sectionBadges(key: string, measure: boolean)}
   {#if key === 'check' && attention.regression}<span class="dot" aria-hidden="true" data-testid={measure ? undefined : 'check-dot'}
+    ></span>{/if}
+  {#if key === 'admin' && updateMark.available}<span
+      class="dot update-dot"
+      aria-hidden="true"
+      data-testid={measure ? undefined : 'admin-dot'}
     ></span>{/if}
   {#if key === 'proposals' && candidates}<span class="nav-num" aria-hidden="true" data-testid={measure ? undefined : 'candidates-count'}
       >{formatCount(candidates)}</span
@@ -458,15 +478,16 @@
   <nav class="topnav" class:rows class:short-labels={!rows && shortLabels} aria-label="Разделы" bind:this={navEl}>
     {#each rows ? sectionList : shownSections as x (x.key)}{@render sectionLink(x, false)}{/each}
     {#if !rows && moreSections.length}
-      <NavMore current={moreSections.some((x) => x.current)} describedby={[moreDot && 'nav-check-dot', moreNum && 'nav-candidates'].filter(Boolean).join(' ') || undefined} closeKey={`${nav}|${fit}`}>
+      <NavMore current={moreSections.some((x) => x.current)} describedby={[...moreDotIds, moreNum && 'nav-candidates'].filter(Boolean).join(' ') || undefined} closeKey={`${nav}|${fit}`}>
         {#snippet badges()}
-          {#if moreDot}<span class="dot" aria-hidden="true" data-testid="more-dot"></span>{/if}
+          {#if moreDot}<span class="dot" class:update-dot={!moreAlarm} aria-hidden="true" data-testid="more-dot"></span>{/if}
           {#if moreNum}<span class="nav-num" aria-hidden="true" data-testid="more-count">{formatCount(moreNum)}</span>{/if}
         {/snippet}
         {#each moreSections as x (x.key)}{@render sectionLink(x, true)}{/each}
       </NavMore>
     {/if}
     {#if attention.regression}<span id="nav-check-dot" hidden>ночная проверка: ухудшение поиска</span>{/if}
+    {#if admin && updateMark.available}<span id="nav-admin-dot" hidden>доступна версия сервера {updateMark.available}</span>{/if}
     {#if candidates}<span id="nav-candidates" hidden>предложений ждут решения: {formatCount(candidates)}</span>{/if}
   </nav>
   {#if !rows}
@@ -481,7 +502,7 @@
           >{/each}
         {#each MORE_VARIANTS as [dot, num] (`${dot}${num}`)}
           <span class="item nav-more-btn" data-more="{+dot}{+num}"
-            >Ещё<span class="caret">▾</span>{#if dot && attention.regression}<span class="dot"></span>{/if}{#if num && candidates}<span
+            >Ещё<span class="caret">▾</span>{#if dot}<span class="dot"></span>{/if}{#if num && candidates}<span
                 class="nav-num">{formatCount(candidates)}</span
               >{/if}</span
           >

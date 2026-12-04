@@ -994,7 +994,8 @@ export type UpdateJobState =
   | 'failed';
 
 /** Ход задачи обновления (`<data_dir>/update/status.json`): `message` — пояснение шага (у
- * `requested` — имя копии перед обновлением), `error` — причина `failed` и `rolled_back`. */
+ * `requested` — имя копии перед обновлением), `error` — причина `failed` и `rolled_back`,
+ * `backup` — имя копии каталога данных перед обновлением (нет поля — копии не было). */
 export interface UpdateJob {
   job: string;
   from: string;
@@ -1004,6 +1005,7 @@ export interface UpdateJob {
   updated_at: string;
   message: string | null;
   error: string | null;
+  backup?: string | null;
 }
 
 /** Режим запуска (§5.1): `can_apply = false` — кнопки нет, `reason` — почему и что сделать. */

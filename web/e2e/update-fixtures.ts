@@ -17,6 +17,8 @@ export interface FixJob {
   updated_at: string;
   message: string | null;
   error: string | null;
+  /** Имя копии перед обновлением (нет поля — копии не было). */
+  backup?: string | null;
 }
 
 /** Машина и её клиент `zam` (`clients` ответа). */

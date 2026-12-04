@@ -100,6 +100,34 @@ export const rateText = (retryAfter: number | null): string =>
 export const unreachable = (e: unknown): boolean =>
   e instanceof ApiError ? e.status === 502 || e.status === 503 || e.status === 504 : e instanceof TypeError;
 
+/** Срок недоступности сервера, после которого страница подсказывает, где смотреть: обычный
+ * перезапуск — 1–3 мин, долгие миграции баз — дольше, но не 20 мин. */
+export const STUCK_MS = 20 * 60_000;
+
+/** Подсказка долгой недоступности: минуты, команда статуса задачи, журнал помощника и журнал
+ * юнита помощника (`null` — не служба systemd или режим не известен). */
+export interface StuckHint {
+  minutes: number;
+  status: string;
+  log: string;
+  journal: string | null;
+}
+
+/**
+ * Подсказка долгой недоступности (сервер не вернулся: откат не удался, служба стоит): сервер не
+ * отвечает с `since` по `now` не меньше `STUCK_MS` — что проверить (`mode` — из последнего ответа;
+ * `null` — режим ещё не известен). Раньше — `null`.
+ */
+export function stuckHint(since: number, now: number, mode: UpdateMode | null): StuckHint | null {
+  if (now - since < STUCK_MS) return null;
+  return {
+    minutes: Math.floor((now - since) / 60_000),
+    status: 'zam-server update status',
+    log: '<data_dir>/update/update.log',
+    journal: mode?.kind === 'systemd' && mode.service ? `journalctl -u ${mode.service}-update` : null,
+  };
+}
+
 /** Пометка клиента `zam` старее сервера (§7): обновится сам при старте сессии (§6.3). */
 export function clientNote(c: ClientSeen, current: string): string | null {
   const o = cmpVersion(c.version, current);

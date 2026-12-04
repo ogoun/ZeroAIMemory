@@ -3,11 +3,14 @@
 // режим без кнопки с причиной и командой, «Проверить сейчас» с понятным отказом выключенной
 // проверки (409) и таблица клиентов `zam` по машинам (`X-Zam-Client`/`X-Zam-Machine` запроса к
 // `/health`). Состояния, которых настоящий сервер e2e дать не может (доступная версия, текст
-// выпуска, подтверждение, ход задачи с опросом раз в 3 с, «сервер перезапускается…», итог,
-// отметка в меню, отказы 409 и 429), — подменой ответов `page.route` (`update-fixtures.ts`,
+// выпуска, подтверждение, ход задачи с опросом раз в 3 с, «сервер перезапускается…», сервер
+// недоступен при открытии страницы, подсказка после 20 мин недоступности (часы страницы —
+// `page.clock`), итог с именем копии, отметки в меню и шапке, отказы 409 и 429), — подменой
+// ответов `page.route` (`update-fixtures.ts`,
 // решение контроллера задачи 7). Копия перед обновлением на «Копиях» — подписью «перед
 // обновлением».
 import { expect, test, type Page } from '@playwright/test';
+import { sectionItem } from './nav';
 import { ADMIN_STATE } from './session';
 import { FIX_CURRENT, FIX_NEXT, FIX_NOTES, ago, fixJob, fixView, routeUpdate, type FixReply } from './update-fixtures';
 
@@ -71,6 +74,7 @@ test('update_console_mode_shows_reason', async ({ page }) => {
     'Очистка',
   ]);
   await expect(page.getByTestId('update-dot')).toHaveCount(0);
+  await expect(page.getByTestId('admin-dot')).toHaveCount(0);
   await subnav(page).getByRole('link', { name: 'Обновление' }).click();
   await expect(page).toHaveURL(/#\/admin\/update$/);
   await expect(subnav(page).getByRole('link', { name: 'Обновление' })).toHaveAttribute('aria-current', 'page');
@@ -226,10 +230,12 @@ test('update_job_progress_restart_result', async ({ page }) => {
   await expect.poll(gets, { timeout: 8_000 }).toBeGreaterThan(n);
   await expect(restarting).toBeVisible();
 
-  reply = fixView({ current: FIX_NEXT, available: null, job: fixJob('done', { updated_at: ago(0) }) });
+  reply = fixView({ current: FIX_NEXT, available: null, job: fixJob('done', { updated_at: ago(0), backup: '2026-12-10_120000-2' }) });
   const last = page.getByTestId('update-last');
   await expect(last).toContainText(`Последнее обновление: ${FIX_CURRENT} → ${FIX_NEXT}`, { timeout: 8_000 });
   await expect(last).toContainText('— готово');
+  // имя копии перед обновлением — строкой итога (поле `backup` задачи)
+  await expect(page.getByTestId('update-last-backup')).toHaveText('копия перед обновлением: 2026-12-10_120000-2');
   await expect(restarting).toHaveCount(0);
   await expect(job).toHaveCount(0);
   await expect(page.getByTestId('update-server')).toContainText(FIX_NEXT);
@@ -266,6 +272,8 @@ test('update_refusals_show_server_text', async ({ page }) => {
   );
   await open(page, '#/admin/update');
   await expect(page.getByTestId('update-last')).toContainText('— откат: новая версия не ответила за 120 с');
+  // копии перед обновлением не было — строки нет
+  await expect(page.getByTestId('update-last-backup')).toHaveCount(0);
 
   await page.getByRole('button', { name: 'Проверить сейчас' }).click();
   await expect(page.getByTestId('update-check-msg')).toHaveText('Проверять выпуски можно не чаще раза в минуту: повторите через 42 с.');
@@ -307,13 +315,70 @@ test('update_menu_badge', async ({ page }) => {
   const link = subnav(page).getByRole('link', { name: 'Обновление' });
   await expect(link.getByTestId('update-dot')).toBeVisible();
   await expect(link).toHaveAccessibleDescription(`доступна версия ${FIX_NEXT}`);
+  // та же отметка — у раздела «Администрирование» шапки (описание — вне имени ссылки)
+  const section = await sectionItem(page, 'Администрирование');
+  await expect(section.getByTestId('admin-dot')).toBeVisible();
+  await expect(section).toHaveAccessibleDescription(`доступна версия сервера ${FIX_NEXT}`);
   await link.click();
   await expect(page.getByTestId('update-available')).toBeVisible();
   view = fixView({ available: null });
   await page.getByRole('button', { name: 'Проверить сейчас' }).click();
   await expect(page.getByTestId('update-check-msg')).toHaveText('Проверено: новой версии нет.');
   await expect(page.getByTestId('update-dot')).toHaveCount(0);
+  await expect(page.getByTestId('admin-dot')).toHaveCount(0);
   await expect(link).not.toHaveAttribute('aria-describedby');
+  await expect(section).not.toHaveAttribute('aria-describedby');
+  expect(problems, problems.join('\n')).toEqual([]);
+});
+
+test('update_first_load_waits_and_hints', async ({ page }) => {
+  // сервер недоступен уже при открытии страницы (сетевой сбой, 503) — «Сервер недоступен, жду…» и
+  // опрос раз в 3 с, не ошибка; 20 мин без ответа — что проверить (часы страницы — `page.clock`),
+  // опрос продолжается; ответил — обычный вид. Во время задачи то же: «Сервер перезапускается…» и
+  // подсказка с журналом юнита помощника службы systemd. Прочие отказы — ошибкой, как раньше.
+  const problems = watch(page, (p, s) => (s === 503 || s === 500) && p.endsWith('/api/v1/admin/update'));
+  await page.clock.install();
+  let reply: FixReply = 'abort';
+  const gets = await routeUpdate(page, () => reply);
+  await open(page, '#/admin/update');
+  const waiting = page.getByTestId('update-restarting');
+  await expect(waiting).toContainText('Сервер недоступен, жду…');
+  await expect(page.locator('.update-page').getByRole('alert')).toHaveCount(0);
+  await expect(page.getByTestId('update-stuck')).toHaveCount(0);
+  reply = 503;
+  const n = gets();
+  await page.clock.fastForward(3_100);
+  await expect.poll(gets, { timeout: 8_000 }).toBeGreaterThan(n);
+  await expect(waiting).toContainText('Сервер недоступен, жду…');
+  // 20 мин без ответа: режим ещё не известен — без journalctl
+  await page.clock.fastForward('21:00');
+  const stuck = page.getByTestId('update-stuck');
+  await expect(stuck).toContainText(/Сервер не отвечает 2\d мин\. Проверьте службу: zam-server update status, журнал <data_dir>\/update\/update\.log\./);
+  await expect(stuck).not.toContainText('journalctl');
+  // опрос продолжается и после подсказки
+  const later = gets();
+  await page.clock.fastForward(3_100);
+  await expect.poll(gets, { timeout: 8_000 }).toBeGreaterThan(later);
+
+  // ответил с идущей задачей — обычный вид; снова недоступен — «перезапускается…», подсказка — с
+  // журналом юнита помощника
+  reply = fixView({ job: fixJob('installing') });
+  await page.clock.fastForward(3_100);
+  await expect(page.getByTestId('update-job')).toBeVisible({ timeout: 8_000 });
+  await expect(waiting).toHaveCount(0);
+  await expect(stuck).toHaveCount(0);
+  reply = 'abort';
+  await page.clock.fastForward(3_100);
+  await expect(waiting).toContainText('Сервер перезапускается…', { timeout: 8_000 });
+  await page.clock.fastForward('20:30');
+  await expect(stuck).toContainText('journalctl -u zam-server-update');
+
+  // прочий отказ при открытии — ошибкой, без ожидания
+  reply = 500;
+  await page.goto(`${base()}#/admin/backups`);
+  await page.goto(`${base()}#/admin/update`);
+  await expect(page.locator('.update-page').getByRole('alert')).toContainText('Не удалось получить сведения об обновлении');
+  await expect(waiting).toHaveCount(0);
   expect(problems, problems.join('\n')).toEqual([]);
 });
 

@@ -9,9 +9,11 @@
   // — `detail` сервера строкой на странице, прочее — в окне. Режим без кнопки — причина и команда
   // (`mode.reason`). Ход задачи — шаги «копия → … → готово», опрос `GET /admin/update` раз в 3 с,
   // пока задача не итоговая (скрытая вкладка не опрашивает, уход со страницы — конец опроса); сервер
-  // не отвечает во время задачи (сеть, 502–504) — «Сервер перезапускается…» и опрос дальше; вернулся
-  // — обычный вид: новая версия, итог задачи строкой «Последнее обновление». Без задачи — разовая
-  // загрузка. Клиенты `zam` по машинам — таблица (телефон — карточки), старее сервера — «обновится
+  // не отвечает во время задачи (сеть, 502–504) — «Сервер перезапускается…» и опрос дальше; не
+  // отвечает уже при открытии страницы — «Сервер недоступен, жду…» и тот же опрос; не отвечает
+  // 20 мин и дольше — что проверить (`stuckHint`), опрос продолжается; вернулся — обычный вид: новая
+  // версия, итог задачи строкой «Последнее обновление» (с именем копии перед обновлением). Без
+  // задачи — разовая загрузка. Клиенты `zam` по машинам — таблица (телефон — карточки), старее сервера — «обновится
   // при старте сессии». Свежие ответы — в отметку меню (`update.svelte.ts`).
   // Чужие значения (текст выпуска, имена машин, версии, платформы, причины) — только текстом:
   // никакого `{@html}`; текст выпуска (Markdown GitHub) — как есть, `white-space: pre-wrap`, без
@@ -35,6 +37,7 @@
     releaseUrl,
     resultText,
     stateText,
+    stuckHint,
     unreachable,
   } from '../lib/update';
   import { noteUpdate } from '../lib/update.svelte';
@@ -52,8 +55,11 @@
   let error = $state('');
   /** Время ответа: давность считается от него, а не от часов отрисовки. */
   let now = $state(Date.now());
-  /** Сервер не отвечает во время задачи обновления (перезапуск): момент первого сбоя. */
+  /** Сервер не отвечает во время задачи обновления (перезапуск) или при открытии страницы: момент
+   * первого сбоя. */
   let restarting = $state<number | null>(null);
+  /** Момент последнего неудачного опроса — срок недоступности для подсказки. */
+  let downAt = $state(0);
   /** Версия сервера в первом ответе страницы: другая позже — сервер обновлён, WebUI вкладки — прежний. */
   let firstVersion = $state<string | null>(null);
   let confirmApply = $state(false);
@@ -105,9 +111,12 @@
     } catch (e) {
       if (my !== seq) return;
       if (expired(e)) return;
-      // сервер недоступен, пока идёт задача, — перезапуск: ждём его, опрос продолжается
-      if (unreachable(e) && active()) restarting ??= Date.now();
-      else error = errorText(e);
+      // сервер недоступен, пока идёт задача (перезапуск) или уже при открытии страницы (вида ещё
+      // нет), — ждём его, опрос продолжается
+      if (unreachable(e) && (active() || st === null)) {
+        restarting ??= Date.now();
+        downAt = Date.now();
+      } else error = errorText(e);
     }
     plan();
   }
@@ -179,6 +188,7 @@
   let phone = $derived(viewport.current === 'phone');
   let running = $derived(!!st?.job && !isTerminal(st.job.state));
   let busy = $derived(running || sending || restarting !== null);
+  let stuck = $derived(restarting === null ? null : stuckHint(restarting, downAt, st?.mode ?? null));
 </script>
 
 <section class="panel update-page">
@@ -186,9 +196,19 @@
   {#if error}<p class="error" role="alert">Не удалось получить сведения об обновлении: {error}</p>{/if}
   {#if restarting !== null}
     <p class="warn" role="status" data-testid="update-restarting">
-      Сервер перезапускается… Страница ждёт его (не отвечает с {hhmm(new Date(restarting).toISOString())}; обычно
-      это 1–3 мин, дольше — если обновляются базы).
+      {#if st}
+        Сервер перезапускается… Страница ждёт его (не отвечает с {hhmm(new Date(restarting).toISOString())}; обычно
+        это 1–3 мин, дольше — если обновляются базы).
+      {:else}
+        Сервер недоступен, жду… (не отвечает с {hhmm(new Date(restarting).toISOString())}).
+      {/if}
     </p>
+    {#if stuck}
+      <p class="warn stuck" data-testid="update-stuck">
+        Сервер не отвечает {stuck.minutes} мин. Проверьте службу: <code>{stuck.status}</code>, журнал <code>{stuck.log}</code
+        >{#if stuck.journal}, <code>{stuck.journal}</code>{/if}.
+      </p>
+    {/if}
   {/if}
 
   {#if st}
@@ -293,6 +313,7 @@
         Последнее обновление: {j.from} → {j.to}, {dateTime(j.updated_at)} —
         <span class={j.state === 'done' ? 'ok' : 'error-text'}>{resultText(j)}</span>
       </p>
+      {#if j.backup}<p class="small muted last" data-testid="update-last-backup">копия перед обновлением: {j.backup}</p>{/if}
     {/if}
     {#if actionMsg}<p class="small msg" role="status" tabindex="-1" data-testid="update-action">{actionMsg}</p>{/if}
 
@@ -393,6 +414,7 @@
   }
   .msg,
   .last,
+  .stuck,
   .reason,
   .release p {
     overflow-wrap: anywhere;
