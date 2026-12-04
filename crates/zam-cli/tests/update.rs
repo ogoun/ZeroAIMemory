@@ -21,12 +21,15 @@ use zam_server::config::ServerConfig;
 
 /// Имя клиента ОС.
 const EXE: &str = if cfg!(windows) { "zam.exe" } else { "zam" };
-/// Загрузка рядом с клиентом (§6.2 п. 5).
-const NEW: &str = if cfg!(windows) {
-    "zam.new.exe"
-} else {
-    "zam.new"
-};
+/// Загрузки рядом с клиентом (§6.2 п. 5: `zam.new.<pid>[.ready][.exe]`) в каталоге `dir`.
+fn downloads(dir: &Path) -> Vec<String> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("zam.new"))
+        .collect()
+}
 /// Версия сборки: её сообщают сервер тестов и раздаваемый `zam` (без подмены).
 const V: &str = env!("CARGO_PKG_VERSION");
 /// Хвост «установленной» копии: она отличается от раздаваемого файла.
@@ -151,16 +154,33 @@ fn record(home: &Path) -> Option<Value> {
 fn untouched(exe: &Path, bytes: &[u8]) {
     assert!(std::fs::read(exe).unwrap() == bytes, "клиент изменён");
     let dir = exe.parent().unwrap();
-    assert!(!dir.join(NEW).exists(), "загрузка осталась");
+    assert!(downloads(dir).is_empty(), "загрузка осталась");
     assert!(!dir.join("zam.old.exe").exists(), "клиент отложен");
 }
 
-/// Отложенные копии прошлого обновления рядом с клиентом (Windows) и ручная копия человека
-/// `zam.old` (Linux) — до запуска `zam update`.
+/// Брошенные загрузки прерванных обновлений (все ОС): старше часа и свежая.
+fn stale_download() -> String {
+    format!("zam.new.1{}", std::env::consts::EXE_SUFFIX)
+}
+fn fresh_download() -> String {
+    format!("zam.new.2{}", std::env::consts::EXE_SUFFIX)
+}
+
+/// Отложенные копии прошлого обновления рядом с клиентом (Windows), ручная копия человека
+/// `zam.old` (Linux) и брошенные загрузки (старше часа и свежая) — до запуска `zam update`.
 fn leftovers(dir: &Path) {
     for n in ["zam.old.exe", "zam.old-2.exe", "zam.old"] {
         std::fs::write(dir.join(n), b"left").unwrap();
     }
+    std::fs::write(dir.join(fresh_download()), b"left").unwrap();
+    let stale = dir.join(stale_download());
+    std::fs::write(&stale, b"left").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&stale)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 3600))
+        .unwrap();
 }
 
 /// После `zam update`, дошедшего до сервера: Windows — отложенные копии удалены (§6.2 п. 6, «при
@@ -178,6 +198,13 @@ fn leftovers_handled(dir: &Path) {
         }
     }
     assert!(dir.join("zam.old").exists(), "ручная копия zam.old удалена");
+    // брошенная загрузка старше часа удалена (все ОС), свежая — нет (может идти обновление
+    // другого процесса)
+    assert!(
+        !dir.join(stale_download()).exists(),
+        "старая загрузка не удалена"
+    );
+    std::fs::remove_file(dir.join(fresh_download())).expect("свежая загрузка удалена");
 }
 
 /// §6.2 п. 2: версия сервера не новее своей — «zam X актуален (сервер Y)», код 0, ничего не
@@ -231,7 +258,7 @@ async fn update_replaces_exe_and_records() {
         "клиент не заменён"
     );
     let dir = exe.parent().unwrap();
-    assert!(!dir.join(NEW).exists());
+    assert!(downloads(dir).is_empty(), "{:?}", downloads(dir));
     if cfg!(windows) {
         assert!(std::fs::read(dir.join("zam.old.exe")).unwrap() == old);
     }
@@ -276,10 +303,15 @@ async fn update_keeps_old_on_bad_sum_or_version() {
     let root = tmp("bad");
     let url = start("bad", &root).await;
 
-    // версия: загрузка сообщает 0.0.1 (её спутник) — не новее клиента 0.0.1
+    // версия: загрузка сообщает 0.0.1 (подмена версии загрузки) — не новее клиента 0.0.1
     let (exe, bytes) = install(&root.join("inst"), Some("0.0.1"));
-    std::fs::write(sidecar(&exe.with_file_name(NEW)), "0.0.1").unwrap();
-    let o = update(&exe, &root, &["--url", &url], &[]).await;
+    let o = update(
+        &exe,
+        &root,
+        &["--url", &url],
+        &[("ZAM_TEST_PROBE_VERSION", "0.0.1")],
+    )
+    .await;
     assert_eq!(o.status.code(), Some(1), "{}{}", out(&o), err(&o));
     assert!(
         err(&o).contains(&format!("не удалось обновить zam до {V}")),

@@ -1,25 +1,37 @@
 //! Замена исполняемого файла `zam` загруженным (M8.9 §6.2 п. 6).
 //!
-//! - **Linux** (и прочие unix): `rename(zam.new, zam)` поверх — атомарно; работающий процесс
+//! - **Загрузка** — `<имя>.new.<pid>[.exe]` рядом с клиентом ([`new_path`]): своё имя у каждого
+//!   процесса (замок обновления — в домашнем каталоге, и два процесса с разными домашними
+//!   каталогами иначе писали бы один файл). Брошенные загрузки прерванных обновлений старше часа
+//!   удаляет [`cleanup_downloads`] (все ОС).
+//! - **Linux** (и прочие unix): `rename(zam.new.<pid>, zam)` поверх — атомарно; работающий процесс
 //!   держит прежний inode до выхода.
 //! - **Windows**: работающий exe не перезаписать и не удалить, но переименовать можно (образ
-//!   открыт загрузчиком с разрешением удаления-переименования). `zam.exe` → `zam.old.exe`
-//!   (имя занято работающей копией прошлого обновления — `zam.old-<n>.exe`, n = 1..=9), затем
-//!   `zam.new.exe` → `zam.exe` (с повтором на занятость антивирусом —
-//!   `zam_core::fsx::rename_retry`); сбой второго переименования — первое откатывается.
-//!   Отложенные копии удаляет [`cleanup_old`] при следующем `zam update`, дошедшем до сервера (и
-//!   автообновлении — оно тоже `zam update`). Только на Windows и только `*.exe`: на Linux
-//!   `zam.old*` обновление не создаёт, а уборка при каждом вызове удаляла бы ручную копию
-//!   человека (`mv zam zam.old`) — решение контроллера, ревью задачи 5.
+//!   открыт загрузчиком с разрешением удаления-переименования). Порядок: (1) загрузка →
+//!   `<имя>.new.<pid>.ready.exe` с повтором на занятость (`zam_core::fsx::rename_retry`: антивирус
+//!   проверяет только что записанный exe — ожидание проходит, пока `zam.exe` ещё на месте);
+//!   (2) `zam.exe` → `zam.old.exe` (имя занято работающей копией прошлого обновления —
+//!   `zam.old-<n>.exe`, n = 1..=9); (3) `….ready.exe` → `zam.exe` (с повтором); сбой (3) —
+//!   (4) отложенная копия обратно на место, загрузка удаляется. Сбой и (4) — `zam.exe` нет:
+//!   ни отложенная копия, ни загрузка не удаляются, причина называет, что переименовать
+//!   ([`ReplaceError`]). Отложенные копии удаляет [`cleanup_old`] при следующем `zam update`,
+//!   дошедшем до сервера (и автообновлении — оно тоже `zam update`). Только на Windows и только
+//!   `*.exe`: на Linux `zam.old*` обновление не создаёт, а уборка при каждом вызове удаляла бы
+//!   ручную копию человека (`mv zam zam.old`) — решение контроллера, ревью задачи 5.
 //!
-//! Имена — от имени exe (`<имя>.new[.exe]`, `<имя>.old[-<n>].exe`): у `zam[.exe]` — ровно имена
+//! Имена — от имени exe (`<имя>.new.<pid>[.exe]`, `<имя>.old[-<n>].exe`): у `zam[.exe]` — имена
 //! §6.2 **[решение исполнителя M8.9]**: переименованный человеком клиент обновляется так же.
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 /// Наибольший номер запасного имени отложенной копии (`<имя>.old-<n>.exe`).
 #[cfg(windows)]
 const OLD_SLOTS: u32 = 9;
+
+/// Возраст брошенной загрузки, после которого её удаляет [`cleanup_downloads`]: моложе — может
+/// идти обновление другого процесса (с другим домашним каталогом).
+pub const STALE_DOWNLOAD: Duration = Duration::from_secs(3600);
 
 /// Имя исполняемого файла `exe` без расширения и расширение с точкой (`.exe` или пусто).
 fn stem_ext(exe: &Path) -> (String, String) {
@@ -33,10 +45,30 @@ fn stem_ext(exe: &Path) -> (String, String) {
     (stem, ext)
 }
 
-/// Путь загрузки рядом с `exe`: `zam.new[.exe]` (§6.2 п. 5).
-pub fn new_path(exe: &Path) -> PathBuf {
+/// Путь загрузки процесса `pid` рядом с `exe`: `zam.new.<pid>[.exe]` (§6.2 п. 5).
+pub fn new_path(exe: &Path, pid: u32) -> PathBuf {
     let (stem, ext) = stem_ext(exe);
-    exe.with_file_name(format!("{stem}.new{ext}"))
+    exe.with_file_name(format!("{stem}.new.{pid}{ext}"))
+}
+
+/// Windows: промежуточное имя загрузки `new` перед заменой: `<имя>.new.<pid>.ready.exe`.
+#[cfg(windows)]
+fn ready_path(new: &Path) -> PathBuf {
+    let (stem, ext) = stem_ext(new);
+    new.with_file_name(format!("{stem}.ready{ext}"))
+}
+
+/// Процесс загрузки по имени файла: `<stem>.new.<pid>[.ready]<ext>` — `pid`; иное — `None`.
+fn download_pid(name: &str, stem: &str, ext: &str) -> Option<u32> {
+    let rest = name
+        .strip_prefix(stem)?
+        .strip_prefix(".new.")?
+        .strip_suffix(ext)?;
+    let digits = rest.strip_suffix(".ready").unwrap_or(rest);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
 }
 
 /// Windows: имена отложенной копии по очереди: `zam.old.exe`, `zam.old-1.exe` … `zam.old-9.exe`.
@@ -65,32 +97,120 @@ fn is_old_name(name: &str, stem: &str) -> bool {
             .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// Поставить загруженный `new` на место `exe` (см. модуль). Ошибка — `exe` на месте и прежний
-/// (Windows — после отката), `new` остаётся: его удаляет вызывающий.
-pub fn install_new(exe: &Path, new: &Path) -> io::Result<()> {
-    #[cfg(windows)]
-    {
-        let aside = set_aside(exe)?;
-        if let Err(e) = zam_core::fsx::rename_retry(new, exe, |_, _, _| {}) {
-            // откат: прежний клиент — на место (тоже с повтором: файл только что переименован)
-            let _ = zam_core::fsx::rename_retry(&aside, exe, |_, _, _| {});
-            return Err(e);
+/// Сбой замены ([`install_new`]).
+#[derive(Debug)]
+pub struct ReplaceError {
+    pub error: io::Error,
+    /// Двойной сбой (Windows): на месте клиента ничего нет — `(прежний zam, загруженный)`; оба
+    /// файла остаются, вызывающий загрузку не удаляет.
+    pub lost: Option<(PathBuf, PathBuf)>,
+    /// Имя файла клиента (`zam.exe`) — для текста восстановления.
+    exe_name: String,
+}
+
+impl std::fmt::Display for ReplaceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.error)?;
+        if let Some((aside, ready)) = &self.lost {
+            let name = &self.exe_name;
+            write!(
+                f,
+                "; {name} нет на месте — восстановите: переименуйте {} в {name} (прежний zam; \
+                 загруженный новый — {})",
+                aside.display(),
+                ready.display()
+            )?;
         }
         Ok(())
     }
+}
+
+/// Поставить загруженный `new` на место `exe` (см. модуль). Ошибка без [`ReplaceError::lost`] —
+/// `exe` на месте и прежний (Windows — после отката); `new`, если он ещё есть, удаляет
+/// вызывающий (промежуточный файл Windows удалён здесь). С `lost` — `exe` нет, ничего не удалять.
+pub fn install_new(exe: &Path, new: &Path) -> Result<(), ReplaceError> {
+    #[cfg(windows)]
+    {
+        install_with(exe, new, &mut |op, from, to| match op {
+            // отложить работающий exe — одна попытка на имя: занято — следующее имя
+            Op::Aside => std::fs::rename(from, to),
+            Op::Ready | Op::Place | Op::Back => zam_core::fsx::rename_retry(from, to, |_, _, _| {}),
+        })
+    }
     #[cfg(not(windows))]
     {
-        std::fs::rename(new, exe)
+        std::fs::rename(new, exe).map_err(|error| ReplaceError {
+            error,
+            lost: None,
+            exe_name: file_name(exe),
+        })
     }
+}
+
+/// Имя файла пути (для текста).
+fn file_name(p: &Path) -> String {
+    p.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// Шаг замены на Windows ([`install_with`]): (1) загрузка — промежуточное имя, (2) клиент —
+/// отложенная копия, (3) загрузка — на место клиента, (4) откат: отложенная копия — на место.
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Op {
+    Ready,
+    Aside,
+    Place,
+    Back,
+}
+
+/// [`install_new`] Windows с переименованием `rename(шаг, откуда, куда)` (шов тестов).
+#[cfg(windows)]
+fn install_with(
+    exe: &Path,
+    new: &Path,
+    rename: &mut dyn FnMut(Op, &Path, &Path) -> io::Result<()>,
+) -> Result<(), ReplaceError> {
+    let fail = |error: io::Error| ReplaceError {
+        error,
+        lost: None,
+        exe_name: file_name(exe),
+    };
+    let ready = ready_path(new);
+    rename(Op::Ready, new, &ready).map_err(fail)?;
+    let aside = match set_aside(exe, rename) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = std::fs::remove_file(&ready);
+            return Err(fail(e));
+        }
+    };
+    let Err(e) = rename(Op::Place, &ready, exe) else {
+        return Ok(());
+    };
+    // откат: прежний клиент — на место (тоже с повтором: файл только что переименован)
+    if rename(Op::Back, &aside, exe).is_ok() {
+        let _ = std::fs::remove_file(&ready);
+        return Err(fail(e));
+    }
+    Err(ReplaceError {
+        error: e,
+        lost: Some((aside, ready)),
+        exe_name: file_name(exe),
+    })
 }
 
 /// Windows: работающий `exe` — под первое свободное имя отложенной копии ([`old_paths`]); имя
 /// занято (работающая копия прошлого обновления) — следующее. Все заняты — последняя ошибка.
 #[cfg(windows)]
-fn set_aside(exe: &Path) -> io::Result<PathBuf> {
+fn set_aside(
+    exe: &Path,
+    rename: &mut dyn FnMut(Op, &Path, &Path) -> io::Result<()>,
+) -> io::Result<PathBuf> {
     let mut last = None;
     for p in old_paths(exe) {
-        match std::fs::rename(exe, &p) {
+        match rename(Op::Aside, exe, &p) {
             Ok(()) => return Ok(p),
             Err(e) => last = Some(e),
         }
@@ -122,6 +242,34 @@ pub fn cleanup_old(exe: &Path) {
     let _ = exe;
 }
 
+/// Удалить брошенные загрузки прерванных обновлений рядом с `exe` (`<имя>.new.<pid>[.ready][.exe]`,
+/// кроме своей — `own_pid`) старше [`STALE_DOWNLOAD`] на момент `now`; моложе, занятые и прочие
+/// ошибки — молча пропустить. Все ОС.
+pub fn cleanup_downloads(exe: &Path, own_pid: u32, now: SystemTime) {
+    let Some(dir) = exe.parent() else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let (stem, ext) = stem_ext(exe);
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Some(pid) = download_pid(&name, &stem, &ext) else {
+            continue;
+        };
+        let stale = e
+            .metadata()
+            .ok()
+            .filter(std::fs::Metadata::is_file)
+            .and_then(|m| m.modified().ok())
+            .is_some_and(|t| now.duration_since(t).unwrap_or_default() > STALE_DOWNLOAD);
+        if pid != own_pid && stale {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -142,12 +290,76 @@ mod tests {
         std::fs::read_to_string(p).unwrap()
     }
 
-    /// §6.2 п. 5: загрузка — `zam.new[.exe]` рядом с клиентом.
+    fn names(d: &Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(d)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// §6.2 п. 5: загрузка — `zam.new.<pid>[.exe]` рядом с клиентом; имя загрузки разбирается
+    /// только в своём виде.
     #[test]
     fn new_path_next_to_exe() {
         let d = Path::new("inst");
-        assert_eq!(new_path(&d.join("zam.exe")), d.join("zam.new.exe"));
-        assert_eq!(new_path(&d.join("zam")), d.join("zam.new"));
+        assert_eq!(new_path(&d.join("zam.exe"), 42), d.join("zam.new.42.exe"));
+        assert_eq!(new_path(&d.join("zam"), 7), d.join("zam.new.7"));
+        assert_eq!(download_pid("zam.new.42.exe", "zam", ".exe"), Some(42));
+        assert_eq!(
+            download_pid("zam.new.42.ready.exe", "zam", ".exe"),
+            Some(42)
+        );
+        assert_eq!(download_pid("zam.new.7", "zam", ""), Some(7));
+        for bad in [
+            "zam.new.exe",
+            "zam.new..exe",
+            "zam.new.x1.exe",
+            "zam.new.1.ready.ready.exe",
+            "zam.new.1.exe.bak",
+            "other.new.1.exe",
+            "zam.old.exe",
+        ] {
+            assert_eq!(download_pid(bad, "zam", ".exe"), None, "{bad}");
+        }
+    }
+
+    /// C3: брошенные загрузки старше часа удаляются (и промежуточные `.ready`), своя, свежая и
+    /// прочие файлы — нет.
+    #[test]
+    fn cleanup_downloads_removes_stale_only() {
+        let d = tmp("downloads");
+        let exe = d.join(EXE);
+        let ext = if cfg!(windows) { ".exe" } else { "" };
+        let stale = [format!("zam.new.11{ext}"), format!("zam.new.12.ready{ext}")];
+        let kept = [
+            EXE.to_string(),
+            format!("zam.new.99{ext}"),
+            format!("zam.new.13{ext}"),
+            format!("zam.new.x{ext}"),
+            "notes.txt".to_string(),
+        ];
+        for n in stale.iter().chain(&kept) {
+            std::fs::write(d.join(n), "x").unwrap();
+        }
+        let now = SystemTime::now() + STALE_DOWNLOAD + Duration::from_secs(60);
+        // свежая (13) — моложе часа на момент `now`
+        std::fs::File::options()
+            .write(true)
+            .open(d.join(format!("zam.new.13{ext}")))
+            .unwrap()
+            .set_modified(now - Duration::from_secs(60))
+            .unwrap();
+        // своя (99) — не трогается, сколько бы ей ни было
+        cleanup_downloads(&exe, 99, now);
+        for n in &stale {
+            assert!(!d.join(n).exists(), "{n}");
+        }
+        for n in &kept {
+            assert!(d.join(n).exists(), "{n}");
+        }
     }
 
     /// §6.2 п. 6, Windows: открытый (как образ работающего процесса — чтение, удаление и
@@ -168,7 +380,7 @@ mod tests {
         };
         let d = tmp("windows");
         let exe = d.join("zam.exe");
-        let new = d.join("zam.new.exe");
+        let new = new_path(&exe, 5);
         std::fs::write(&exe, "old").unwrap();
         std::fs::write(&new, "new").unwrap();
         let running = open(&exe, FILE_SHARE_READ | FILE_SHARE_DELETE);
@@ -176,6 +388,7 @@ mod tests {
         assert_eq!(text(&exe), "new");
         assert_eq!(text(&d.join("zam.old.exe")), "old");
         assert!(!new.exists());
+        assert!(!ready_path(&new).exists());
 
         // копия прошлого обновления ещё работает и держит `zam.old.exe`
         let busy = open(&d.join("zam.old.exe"), FILE_SHARE_READ);
@@ -196,13 +409,85 @@ mod tests {
         assert_eq!(text(&exe), "newer");
     }
 
+    /// C2, Windows: сбой постановки загрузки на место — откат, загрузка удалена; сбой и отката —
+    /// `zam.exe` нет, отложенная копия и загрузка целы, причина называет, что переименовать; сбой
+    /// промежуточного имени — ничего не тронуто.
+    #[cfg(windows)]
+    #[test]
+    fn replace_windows_double_failure_keeps_both() {
+        let real = |op: Op, from: &Path, to: &Path| -> io::Result<()> {
+            let _ = op;
+            std::fs::rename(from, to)
+        };
+        let denied = || io::Error::new(io::ErrorKind::PermissionDenied, "занят");
+        let setup = |name: &str| {
+            let d = tmp(name);
+            let exe = d.join("zam.exe");
+            let new = new_path(&exe, 5);
+            std::fs::write(&exe, "old").unwrap();
+            std::fs::write(&new, "new").unwrap();
+            (d, exe, new)
+        };
+
+        // (3) не удалась — откат
+        let (d, exe, new) = setup("place-fail");
+        let e = install_with(&exe, &new, &mut |op, f, t| {
+            if op == Op::Place {
+                Err(denied())
+            } else {
+                real(op, f, t)
+            }
+        })
+        .unwrap_err();
+        assert!(e.lost.is_none(), "{e}");
+        assert_eq!(text(&exe), "old");
+        assert_eq!(names(&d), ["zam.exe"]);
+
+        // (3) и (4) не удались — обе копии на месте, текст восстановления
+        let (d, exe, new) = setup("double-fail");
+        let e = install_with(&exe, &new, &mut |op, f, t| {
+            if matches!(op, Op::Place | Op::Back) {
+                Err(denied())
+            } else {
+                real(op, f, t)
+            }
+        })
+        .unwrap_err();
+        let (aside, ready) = e.lost.clone().expect("двойной сбой");
+        assert!(!exe.exists());
+        assert_eq!(aside, d.join("zam.old.exe"));
+        assert_eq!(text(&aside), "old");
+        assert_eq!(ready, d.join("zam.new.5.ready.exe"));
+        assert_eq!(text(&ready), "new");
+        let msg = e.to_string();
+        assert!(
+            msg.contains(&format!(
+                "zam.exe нет на месте — восстановите: переименуйте {} в zam.exe",
+                aside.display()
+            )),
+            "{msg}"
+        );
+
+        // (1) не удалась — клиент и загрузка как были
+        let (d, exe, new) = setup("ready-fail");
+        let mut steps = Vec::new();
+        let e = install_with(&exe, &new, &mut |op, _, _| {
+            steps.push(op);
+            Err(denied())
+        })
+        .unwrap_err();
+        assert!(e.lost.is_none());
+        assert_eq!(steps, [Op::Ready]);
+        assert_eq!(names(&d), ["zam.exe", "zam.new.5.exe"]);
+    }
+
     /// Linux: `rename` поверх; работающий процесс держит прежний файл.
     #[cfg(unix)]
     #[test]
     fn replace_unix_renames_over() {
         let d = tmp("unix");
         let exe = d.join("zam");
-        let new = d.join("zam.new");
+        let new = new_path(&exe, 5);
         std::fs::write(&exe, "old").unwrap();
         std::fs::write(&new, "new").unwrap();
         let held = std::fs::File::open(&exe).unwrap();
@@ -215,20 +500,16 @@ mod tests {
     }
 
     /// Сбой постановки загрузки (её нет) — клиент на месте и прежний, отложенной копии нет
-    /// (Windows — первое переименование откатано).
+    /// (Windows — первое же переименование не удалось).
     #[test]
     fn install_new_rolls_back_on_failure() {
         let d = tmp("rollback");
         let exe = d.join(EXE);
         std::fs::write(&exe, "old").unwrap();
-        assert!(install_new(&exe, &new_path(&exe)).is_err());
+        let e = install_new(&exe, &new_path(&exe, 1)).unwrap_err();
+        assert!(e.lost.is_none(), "{e}");
         assert_eq!(text(&exe), "old");
-        let left: Vec<_> = std::fs::read_dir(&d)
-            .unwrap()
-            .flatten()
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(left, vec![EXE.to_string()]);
+        assert_eq!(names(&d), vec![EXE.to_string()]);
     }
 
     /// Уборка, Windows: только `<имя>.old[-<цифры>].exe`; прочее рядом не трогается.

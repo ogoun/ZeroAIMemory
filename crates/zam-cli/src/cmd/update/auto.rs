@@ -4,8 +4,10 @@
 //!   уже прошли. Условия по порядку цены (частый путь «сервер не новее» — без обращений к диску):
 //!   1. версия сервера — `X-Zam-Version` ответов этого процесса
 //!      ([`client::server_version_seen`]); ответов не было (офлайн) — не запускать;
-//!   2. она новее своей ([`client::client_version`]; сравнение разобранных
-//!      `zam_core::version::parse`);
+//!   2. она новее своей ([`client::client_version`]; [`super::newer_version`]), и для этой
+//!      платформы сборки `zam` выпускаются ([`super::platform_released`]); не выпускаются (macOS,
+//!      arm64 — `PLATFORM = unknown`) — строка в `hooks.log`, без запуска и без строки человеку:
+//!      фону нечего ставить;
 //!   3. автообновление не выключено ([`auto_enabled`]: `ZAM_AUTO_UPDATE` = `0 | false | no |
 //!      off` или `[update] auto = false` в `~/.zeroaimemory/config.toml` — любой из двух);
 //!   4. не сборка разработчика ([`super::is_dev_build`]; `--force` автозапуск не передаёт);
@@ -19,13 +21,15 @@
 //!   Замок из п. 5 держится до отметки п. 7 и отпускается перед запуском (фон берёт его сам):
 //!   два старта разом — один запуск, второй видит замок занятым или отметку первого (ревью T6).
 //!
-//!   Запуск — `<current_exe> update --background --url <адрес>` отсоединённым процессом в
-//!   `env.cwd` ([`crate::cmd::hook::procs::detach`], как `zam code sync --background`): фон
-//!   обращается к тому же серверу, чью версию видел хук; токен в командную строку не попадает
-//!   (обновлению он не нужен). Бюджет — ≤ 10 мс к хуку (как у карты кода); время по частям
-//!   (проверки, отметка попытки, создание процесса) — строкой в `hooks.log`. Fail-open: любая
-//!   ошибка — строка в `hooks.log`, хук продолжает работу. Уборку `zam.old*.exe` прошлых
-//!   обновлений делает сам фон (`zam update` доходит до `/health`).
+//!   Запуск — `<current_exe> update --background` отсоединённым процессом в `env.cwd`
+//!   ([`crate::cmd::hook::procs::detach`], как `zam code sync --background`) с адресом сервера в
+//!   окружении `ZAM_URL` (не в командной строке: адрес может содержать имя и пароль, а командную
+//!   строку видят другие пользователи машины): фон обращается к тому же серверу, чью версию видел
+//!   хук; токен не передаётся (обновлению он не нужен). Бюджет — ≤ 10 мс к хуку (как у карты
+//!   кода); время по частям (проверки, отметка попытки, создание процесса) — строкой в
+//!   `hooks.log`. Fail-open: любая ошибка — строка в `hooks.log`, хук продолжает работу. Уборку
+//!   `zam.old*.exe` и брошенных загрузок прошлых обновлений делает сам фон (`zam update` доходит
+//!   до `/health`).
 //! - **Итог человеку** ([`pending_note`], [`mark_reported`]): `update.json` с `reported: false`
 //!   (его пишет только фоновый запуск) → строка один раз — «ZeroAIMemory: zam обновлён до Y» или
 //!   «ZeroAIMemory: не удалось обновить zam до Y (<класс причины>) — zam update» (класс —
@@ -35,13 +39,13 @@
 //!   попала в вывод хука, и только поверх того же итога под замком — итог, записанный фоном
 //!   после показа, не теряется **[решение исполнителя M8.9]**.
 //!
-//! Тестовый шов (решение контроллера задачи 6): [`maybe_spawn_with`] получает версии, путь exe,
-//! значение `ZAM_AUTO_UPDATE`, время и запускатель параметрами; публичная [`maybe_spawn`]
-//! передаёт настоящие. Тесты процессом `zam` из `target/debug` до запуска не доходят: это сборка
+//! Тестовый шов (решение контроллера задачи 6): [`maybe_spawn_with`] получает версии, платформу,
+//! путь exe, значение `ZAM_AUTO_UPDATE`, время и запускатель параметрами; публичная
+//! [`maybe_spawn`] передаёт настоящие. Тесты процессом `zam` из `target/debug` до запуска не доходят: это сборка
 //! разработчика.
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use zam_core::AUTO_UPDATE_ENV;
 
@@ -59,6 +63,8 @@ struct Inputs<'a> {
     seen: Option<&'a str>,
     /// Своя версия.
     own: &'a str,
+    /// Платформа сборки (`zam_core::version::PLATFORM`).
+    platform: &'a str,
     /// Путь этого `zam`.
     exe: &'a Path,
     /// Значение `ZAM_AUTO_UPDATE`.
@@ -78,7 +84,7 @@ pub fn maybe_spawn(env: &Env) -> bool {
     };
     let own = client::client_version();
     // частый путь — сервер не новее: без пути exe, окружения и диска
-    if !newer(&seen, own) {
+    if super::newer_version(&seen, own).is_none() {
         return false;
     }
     let exe = match std::env::current_exe() {
@@ -92,23 +98,35 @@ pub fn maybe_spawn(env: &Env) -> bool {
     let i = Inputs {
         seen: Some(&seen),
         own,
+        platform: zam_core::version::PLATFORM,
         exe: &exe,
         var: var.as_deref(),
-        now: now_secs(),
+        now: crate::cmd::hook::tasks::now_secs(),
         started,
     };
     maybe_spawn_with(env, &i, spawn)
 }
 
-/// [`maybe_spawn`] со входами `i` и запускателем `spawn(exe, cwd, args)`.
+/// Окружение фонового запуска: переменная и значение.
+type Vars<'a> = [(&'a str, &'a str)];
+
+/// [`maybe_spawn`] со входами `i` и запускателем `spawn(exe, cwd, args, env)`.
 fn maybe_spawn_with(
     env: &Env,
     i: &Inputs<'_>,
-    spawn: impl FnOnce(&Path, &Path, &[String]) -> std::io::Result<()>,
+    spawn: impl FnOnce(&Path, &Path, &[String], &Vars<'_>) -> std::io::Result<()>,
 ) -> bool {
-    let Some(seen) = i.seen.filter(|s| newer(s, i.own)) else {
+    let Some(seen) = i.seen.filter(|s| super::newer_version(s, i.own).is_some()) else {
         return false;
     };
+    if !super::platform_released(i.platform) {
+        env.log(&format!(
+            "{LOG}: сервер новее ({seen}), но для платформы {} сборки zam не выпускаются — \
+             автообновление не запускается, обновите zam вручную",
+            i.platform
+        ));
+        return false;
+    }
     if !auto_enabled(env, i.var) || super::is_dev_build(i.exe) {
         return false;
     }
@@ -148,8 +166,8 @@ fn maybe_spawn_with(
     }
     drop(lock);
     let marked = i.started.elapsed();
-    let args = ["update", "--background", "--url", url.as_str()].map(String::from);
-    if let Err(e) = spawn(i.exe, &env.cwd, &args) {
+    let args = ["update", "--background"].map(String::from);
+    if let Err(e) = spawn(i.exe, &env.cwd, &args, &[(locate::URL_ENV, url.as_str())]) {
         env.log(&format!(
             "{LOG}: фоновое обновление до {seen} не запущено: {e}"
         ));
@@ -169,17 +187,6 @@ fn maybe_spawn_with(
         ms(total.saturating_sub(marked))
     ));
     true
-}
-
-/// Версия сервера `seen` новее своей `own`; не разбирается любая — нет.
-fn newer(seen: &str, own: &str) -> bool {
-    match (
-        zam_core::version::parse(seen),
-        zam_core::version::parse(own),
-    ) {
-        (Some(s), Some(o)) => s > o,
-        _ => false,
-    }
 }
 
 /// Автообновление включено (§6.3): `ZAM_AUTO_UPDATE` (`var`) не выключает и `[update] auto`
@@ -205,17 +212,13 @@ fn switched_off(v: &str) -> bool {
         .any(|w| v.trim().eq_ignore_ascii_case(w))
 }
 
-fn now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
-}
-
-/// `<exe> <args>` в каталоге `cwd`, без окна консоли и без ожидания (отсоединённый процесс —
-/// [`crate::cmd::hook::procs::detach`], как фоновая синхронизация карты кода).
-fn spawn(exe: &Path, cwd: &Path, args: &[String]) -> std::io::Result<()> {
+/// `<exe> <args>` в каталоге `cwd` с переменными `vars`, без окна консоли и без ожидания
+/// (отсоединённый процесс — [`crate::cmd::hook::procs::detach`], как фоновая синхронизация карты
+/// кода).
+fn spawn(exe: &Path, cwd: &Path, args: &[String], vars: &Vars<'_>) -> std::io::Result<()> {
     let mut c = Command::new(exe);
     c.args(args)
+        .envs(vars.iter().copied())
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -321,7 +324,8 @@ mod tests {
             .as_secs()
     }
 
-    /// Входы хука: сервер `seen`, своя версия `0.0.33`, `exe`, `ZAM_AUTO_UPDATE` = `var`.
+    /// Входы хука: сервер `seen`, своя версия `0.0.33`, платформа `linux-x64`, `exe`,
+    /// `ZAM_AUTO_UPDATE` = `var`.
     fn inputs<'a>(
         seen: Option<&'a str>,
         exe: &'a Path,
@@ -331,6 +335,7 @@ mod tests {
         Inputs {
             seen,
             own: "0.0.33",
+            platform: "linux-x64",
             exe,
             var,
             now: at,
@@ -338,14 +343,18 @@ mod tests {
         }
     }
 
-    /// Запуски подменённого запускателя: exe, рабочий каталог, аргументы.
-    type Calls = RefCell<Vec<(PathBuf, PathBuf, Vec<String>)>>;
+    /// Запуски подменённого запускателя: exe, рабочий каталог, аргументы, окружение.
+    type Calls = RefCell<Vec<(PathBuf, PathBuf, Vec<String>, Vec<(String, String)>)>>;
 
     fn run(env: &Env, i: &Inputs<'_>, calls: &Calls) -> bool {
-        maybe_spawn_with(env, i, |exe, cwd, args| {
+        maybe_spawn_with(env, i, |exe, cwd, args, vars| {
+            let vars = vars
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
             calls
                 .borrow_mut()
-                .push((exe.to_path_buf(), cwd.to_path_buf(), args.to_vec()));
+                .push((exe.to_path_buf(), cwd.to_path_buf(), args.to_vec(), vars));
             Ok(())
         })
     }
@@ -354,8 +363,9 @@ mod tests {
         std::fs::read_to_string(env.log_path()).unwrap_or_default()
     }
 
-    /// Сервер новее — `<exe> update --background --url <адрес хука>` в каталоге хука, без токена;
-    /// время по частям — строкой в `hooks.log`. Офлайн, тот же или старее — без запуска.
+    /// Сервер новее — `<exe> update --background` в каталоге хука, адрес хука — в окружении
+    /// `ZAM_URL` (не в аргументах), без токена; время по частям — строкой в `hooks.log`. Офлайн,
+    /// тот же или старее — без запуска.
     #[test]
     fn auto_update_spawns_when_server_newer() {
         let (env, exe) = setup(&tmp("newer"));
@@ -381,10 +391,11 @@ mod tests {
         ));
         let calls = calls.into_inner();
         assert_eq!(calls.len(), 1);
-        let (e, cwd, args) = &calls[0];
+        let (e, cwd, args, vars) = &calls[0];
         assert_eq!(e, &exe);
         assert_eq!(cwd, &env.cwd);
-        assert_eq!(args, &["update", "--background", "--url", url.as_str()]);
+        assert_eq!(args, &["update", "--background"]);
+        assert_eq!(vars, &[("ZAM_URL".to_string(), url.clone())]);
         let log = log(&env);
         let line = log
             .lines()
@@ -496,6 +507,29 @@ mod tests {
         );
     }
 
+    /// C1: платформа без выпусков — без запуска и без отметки попытки, причина — в `hooks.log`
+    /// (строки человеку нет).
+    #[test]
+    fn auto_update_skips_unreleased_platform() {
+        let (env, exe) = setup(&tmp("platform"));
+        let calls = Calls::default();
+        let i = Inputs {
+            platform: "unknown",
+            ..inputs(Some("0.0.34"), &exe, None, now())
+        };
+        assert!(!run(&env, &i, &calls));
+        assert!(calls.borrow().is_empty());
+        assert!(!state::dir(&env.home).join("update-attempt.json").exists());
+        let log = log(&env);
+        assert!(
+            log.contains(
+                "обновление zam: сервер новее (0.0.34), но для платформы unknown сборки zam не \
+                 выпускаются"
+            ),
+            "{log}"
+        );
+    }
+
     /// Сборка разработчика (`target/{debug,release}/`, их `deps/` — и сам процесс тестов) — без
     /// запуска; попытка не тратится.
     #[test]
@@ -533,15 +567,19 @@ mod tests {
         let (env, exe) = setup(&tmp("race"));
         let mark = state::dir(&env.home).join("update-attempt.json");
         let t = now();
-        let ok = maybe_spawn_with(&env, &inputs(Some("0.0.34"), &exe, None, t), |_, _, _| {
-            let m = std::fs::read_to_string(&mark).expect("отметка до запуска");
-            assert!(m.contains("0.0.34"), "{m}");
-            assert!(
-                state::try_lock(&env.home).unwrap().is_some(),
-                "замок отпущен до запуска"
-            );
-            Ok(())
-        });
+        let ok = maybe_spawn_with(
+            &env,
+            &inputs(Some("0.0.34"), &exe, None, t),
+            |_, _, _, _| {
+                let m = std::fs::read_to_string(&mark).expect("отметка до запуска");
+                assert!(m.contains("0.0.34"), "{m}");
+                assert!(
+                    state::try_lock(&env.home).unwrap().is_some(),
+                    "замок отпущен до запуска"
+                );
+                Ok(())
+            },
+        );
         assert!(ok);
 
         let spawned = std::sync::Mutex::new(0usize);
@@ -552,7 +590,7 @@ mod tests {
                 s.spawn(|| {
                     gate.wait();
                     let i = inputs(Some("0.0.35"), &exe, None, t);
-                    maybe_spawn_with(&env, &i, |_, _, _| {
+                    maybe_spawn_with(&env, &i, |_, _, _, _| {
                         *spawned.lock().unwrap() += 1;
                         Ok(())
                     })
@@ -615,7 +653,7 @@ mod tests {
         let ok = maybe_spawn_with(
             &env,
             &inputs(Some("0.0.34"), &exe, None, now()),
-            |_, _, _| Err(std::io::Error::other("нет exe")),
+            |_, _, _, _| Err(std::io::Error::other("нет exe")),
         );
         assert!(!ok);
         let log = log(&env);

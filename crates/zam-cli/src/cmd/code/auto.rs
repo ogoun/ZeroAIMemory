@@ -18,12 +18,13 @@
 //! - **Fail-open:** любая ошибка — строка в `hooks.log`, хук продолжает работу.
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
 use super::config;
 use super::state::{SyncMark, cache_dir};
+use crate::cmd::hook::tasks::now_secs;
 use crate::cmd::hook::{Env, Flag, Settings, cache};
 
 /// Предел `packed-refs`, который хук читает построчно, байт.
@@ -43,12 +44,6 @@ struct Attempt {
 
 fn attempt_path(root: &Path) -> PathBuf {
     cache_dir(root).join("code-auto.json")
-}
-
-fn now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
 }
 
 /// Небольшой текстовый файл; нет, больше [`READ_MAX`] или не UTF-8 — `None`.

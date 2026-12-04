@@ -235,6 +235,9 @@ type Pair = (Option<String>, Option<String>);
 /// Ключ строки адреса сервера в CLAUDE.md/AGENTS.md/CLAUDE.local.md.
 pub const URL_KEY: &str = "ZeroAIMemoryUrl";
 
+/// Переменная окружения адреса сервера (сильнее файлов настроек, слабее `--url`).
+pub const URL_ENV: &str = "ZAM_URL";
+
 /// Ключ и значение строки настроек `Ключ=значение` (допускаются `- `, `*`, обратные кавычки
 /// вокруг и пробелы у `=`; значение без кавычек, может быть пустым). Одно правило для поиска
 /// настроек и для `zam init`, который вырезает и пишет строку адреса (M6.6 §10.1).
@@ -418,10 +421,10 @@ pub fn resolve(
             value: v,
             source: Source::Flag,
         });
-    } else if let Some(v) = get_env("ZAM_URL") {
+    } else if let Some(v) = get_env(URL_ENV) {
         r.url = Some(Found {
             value: v,
-            source: Source::Env("ZAM_URL"),
+            source: Source::Env(URL_ENV),
         });
     }
     if let Some(v) = nonempty(flags.token.as_deref()) {

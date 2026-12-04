@@ -232,10 +232,9 @@ fn str_of(v: &Value) -> String {
 }
 
 /// Версия сервера `server` новее своей `client` (M8.9 §6.3) — она (как её печатает
-/// `zam update --check`); не новее или не разбирается — `None`.
+/// `zam update --check`, [`super::update::newer_version`]); не новее или не разбирается — `None`.
 fn update_available(server: &str, client: &str) -> Option<String> {
-    let s = zam_core::version::parse(server)?;
-    (s > zam_core::version::parse(client)?).then(|| s.to_string())
+    super::update::newer_version(server, client).map(|v| v.to_string())
 }
 
 /// Строка версии клиента (M8.9 §6.3): «Клиент:   zam X», сервер новее — «… — доступна Y: zam

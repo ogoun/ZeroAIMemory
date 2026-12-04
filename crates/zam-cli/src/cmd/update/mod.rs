@@ -6,21 +6,27 @@
 //!    нужен (`/health` и `/downloads` открыты): найден — шлётся, нет — запрос без
 //!    `Authorization`.
 //! 2. Версия сервера — `GET /api/v1/health`. Ответ получен — отложенные копии прошлых обновлений
-//!    (Windows, `zam.old*.exe`) удаляются молча при любом исходе дальше ([`replace::cleanup_old`]:
-//!    §6.2 п. 6 — «при следующем `zam update`», а он чаще всего застаёт «актуален»). Не новее
-//!    своей ([`client::client_version`]) — «zam X актуален (сервер Y)», код 0: клиент новее
-//!    сервера не понижается. `--check` на этом заканчивается: есть новая — «доступна Y: zam
-//!    update», код 0.
+//!    (Windows, `zam.old*.exe`) и брошенные загрузки старше часа (все ОС, `zam.new.<pid>…`)
+//!    удаляются молча при любом исходе дальше ([`replace::cleanup_old`],
+//!    [`replace::cleanup_downloads`]: §6.2 п. 6 — «при следующем `zam update`», а он чаще всего
+//!    застаёт «актуален»). Не новее своей ([`client::client_version`], [`newer_version`]) — «zam X
+//!    актуален (сервер Y)», код 0: клиент новее сервера не понижается. Платформа без выпусков
+//!    ([`platform_released`]: macOS, arm64 — `PLATFORM = unknown`) — «для этой платформы сборки
+//!    zam не выпускаются — обновите вручную», код 0. `--check` на этом заканчивается: есть новая —
+//!    «доступна Y: zam update», код 0 ([`early_outcome`]).
 //! 3. Сборка разработчика ([`is_dev_build`]) — отказ, код 1; `--force` — обновить всё равно.
 //! 4. Замок `~/.zeroaimemory/update.lock` ([`state::try_lock`]); занят — «обновление уже идёт», код
 //!    0.
-//! 5. `GET /downloads/zam/<платформа>` → `<каталог exe>/zam.new[.exe]` ([`replace::new_path`]) не
-//!    больше [`DOWNLOAD_MAX`] (64 МиБ; в отладочной сборке — 256 МиБ) — и по `Content-Length`, и
-//!    по прочитанному; сверка SHA-256 с `X-Zam-Sha256`
-//!    (нет заголовка — отказ); проба `zam.new --version` (срок 10 с, без тестовой подмены версии
-//!    вызывающего — `TEST_VERSION_ENV` снимается): версия новее своей.
+//! 5. `GET /downloads/zam/<платформа>` → `<каталог exe>/zam.new.<pid>[.exe]`
+//!    ([`replace::new_path`]: своё имя у каждого процесса — замок обновления лежит в домашнем
+//!    каталоге, и два процесса с разными домашними каталогами не пишут один файл; файл — только
+//!    новый) не больше [`DOWNLOAD_MAX`] (64 МиБ; в отладочной сборке — 256 МиБ) — и по
+//!    `Content-Length`, и по прочитанному; сверка SHA-256 с `X-Zam-Sha256`
+//!    (нет заголовка — отказ); проба `zam.new.<pid> --version` (срок 10 с, без тестовой подмены
+//!    версии вызывающего — `TEST_VERSION_ENV` снимается; в отладочной сборке подмену версии
+//!    загрузки задаёт [`TEST_PROBE_VERSION_ENV`]): версия новее своей.
 //! 6. Замена ([`replace::install_new`]: Linux — `rename` поверх, Windows — работающий exe в
-//!    `zam.old.exe`).
+//!    `zam.old.exe`; двойной сбой — загрузка не удаляется, причина называет, что переименовать).
 //! 7. Итог — `update.json` ([`state::UpdateRecord`]) и строка «zam обновлён: X → Y».
 //!
 //! Любой отказ после взятия замка — `zam.new` удалён, старый `zam` не тронут, `update.json`
@@ -28,7 +34,8 @@
 //! недоступен) — обычные коды `zam` (1, 2) без `update.json`: цели обновления ещё нет.
 //!
 //! Режимы: `--json` — итог одним объектом `{status, client, server, to?, error?}` (`status`:
-//! `up_to_date`, `available`, `updated`, `busy`, `dev_build`, `failed`); `--background` —
+//! `up_to_date`, `available`, `unsupported`, `updated`, `busy`, `dev_build`, `failed`; код 1 —
+//! только у `dev_build` и `failed`); `--background` —
 //! служебный режим хука `session-start` (§6.3): без вывода, всегда код 0, итог — только в
 //! `update.json` с `reported: false` (строку человеку покажет хук); у запуска человеком
 //! `reported: true` — итог он видел сам **[решение исполнителя M8.9]**.
@@ -43,7 +50,7 @@ pub mod state;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -61,8 +68,14 @@ use crate::locate::{self, Flags};
 /// (`tests/common` `DOWNLOAD_MAX`) и проверяют раздаваемый файл по нему.
 pub const DOWNLOAD_MAX: u64 = if cfg!(debug_assertions) { 256 } else { 64 } * 1024 * 1024;
 
-/// Срок пробы `zam.new --version` (§6.2 п. 5).
+/// Срок пробы `zam.new.<pid> --version` (§6.2 п. 5).
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Отладочная сборка: подмена версии загрузки для тестов — значение передаётся пробе как
+/// [`TEST_VERSION_ENV`] (имя загрузки содержит pid процесса, и файл-спутник версии рядом с ней
+/// тест положить заранее не может). В выпускной сборке не читается.
+#[cfg(debug_assertions)]
+const TEST_PROBE_VERSION_ENV: &str = "ZAM_TEST_PROBE_VERSION";
 
 /// Предел читаемого вывода пробы, байт (строка версии — десятки байт).
 const PROBE_OUT_MAX: u64 = 4096;
@@ -103,12 +116,18 @@ pub struct UpdateArgs {
 
 /// Итог `zam update`: версии своя (`client`) и сервера (`server`) — как их печатает
 /// [`Version`].
+#[derive(Debug, PartialEq, Eq)]
 enum Outcome {
     UpToDate {
         client: String,
         server: String,
     },
     Available {
+        client: String,
+        server: String,
+    },
+    /// Сервер новее, но для этой платформы сборки `zam` не выпускаются (C1).
+    Unsupported {
         client: String,
         server: String,
     },
@@ -154,6 +173,7 @@ fn show(o: Outcome, as_json: bool) -> Result<(), CliError> {
     let (status, client, server) = match &o {
         Outcome::UpToDate { client, server } => ("up_to_date", client, server),
         Outcome::Available { client, server } => ("available", client, server),
+        Outcome::Unsupported { client, server } => ("unsupported", client, server),
         Outcome::DevBuild { client, server } => ("dev_build", client, server),
         Outcome::Busy { client, server } => ("busy", client, server),
         Outcome::Updated { client, server, .. } => ("updated", client, server),
@@ -182,6 +202,13 @@ fn show(o: Outcome, as_json: bool) -> Result<(), CliError> {
         Outcome::Available { server, .. } => {
             emit(format!("доступна {server}: zam update\n").as_bytes())
         }
+        Outcome::Unsupported { server, .. } => emit(
+            format!(
+                "доступна {server}, но для этой платформы сборки zam не выпускаются — обновите \
+                 вручную\n"
+            )
+            .as_bytes(),
+        ),
         Outcome::Busy { .. } => emit("обновление уже идёт\n".as_bytes()),
         Outcome::Updated { client, to, .. } => {
             emit(format!("zam обновлён: {client} → {to}\n").as_bytes())
@@ -209,19 +236,11 @@ fn outcome(a: &UpdateArgs) -> Result<Outcome, CliError> {
     let exe = std::env::current_exe();
     if let Ok(exe) = &exe {
         replace::cleanup_old(exe);
+        replace::cleanup_downloads(exe, std::process::id(), SystemTime::now());
     }
     let (client_s, server_s) = (own.to_string(), server.to_string());
-    if server <= own {
-        return Ok(Outcome::UpToDate {
-            client: client_s,
-            server: server_s,
-        });
-    }
-    if a.check {
-        return Ok(Outcome::Available {
-            client: client_s,
-            server: server_s,
-        });
+    if let Some(o) = early_outcome(&client_s, &server_s, PLATFORM, a.check) {
+        return Ok(o);
     }
     let exe = exe.map_err(|e| CliError::config(format!("путь к этому zam неизвестен: {e}")))?;
     if is_dev_build(&exe) && !a.force {
@@ -248,7 +267,9 @@ fn outcome(a: &UpdateArgs) -> Result<Outcome, CliError> {
         to: res
             .as_ref()
             .map_or_else(|_| server_s.clone(), Version::to_string),
-        at: zam_core::time::rfc3339_from_secs(i64::try_from(now_secs()).unwrap_or(i64::MAX)),
+        at: zam_core::time::rfc3339_from_secs(
+            i64::try_from(crate::cmd::hook::tasks::now_secs()).unwrap_or(i64::MAX),
+        ),
         ok: res.is_ok(),
         error: res.as_ref().err().cloned(),
         reported: !a.background,
@@ -275,10 +296,34 @@ fn outcome(a: &UpdateArgs) -> Result<Outcome, CliError> {
     })
 }
 
-fn now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
+/// Итог до загрузки (§6.2 п. 2): сервер `server` не новее своей `client` — «актуален»;
+/// платформа `platform` без выпусков ([`platform_released`]) — «обновите вручную» (раньше
+/// `--check`: «доступна … zam update» на ней обманула бы); `check` — «доступна». `None` —
+/// обновлять.
+fn early_outcome(client: &str, server: &str, platform: &str, check: bool) -> Option<Outcome> {
+    let (client, server) = (client.to_string(), server.to_string());
+    if newer_version(&server, &client).is_none() {
+        return Some(Outcome::UpToDate { client, server });
+    }
+    if !platform_released(platform) {
+        return Some(Outcome::Unsupported { client, server });
+    }
+    check.then_some(Outcome::Available { client, server })
+}
+
+/// Версия сервера `server` новее своей `own` — она; не новее или любая не разбирается — `None`
+/// (`zam_core::version::parse`). Одно сравнение «сервер новее» на `zam update`, автообновление
+/// хука ([`auto`]) и `zam status`.
+pub fn newer_version(server: &str, own: &str) -> Option<Version> {
+    let s = version::parse(server)?;
+    (s > version::parse(own)?).then_some(s)
+}
+
+/// Для платформы сборки `platform` (`zam_core::version::PLATFORM`) выпускаются сборки `zam` —
+/// раздача `/downloads/zam/<платформа>` (`windows-x64`, `linux-x64`); `unknown` (macOS, arm64 и
+/// прочие) — нет: самообновлению и автообновлению нечего ставить.
+pub fn platform_released(platform: &str) -> bool {
+    platform != "unknown"
 }
 
 /// Сборка разработчика (§6.2 п. 3): `exe` лежит в `target/debug/` или `target/release/` (или в
@@ -384,17 +429,21 @@ impl Net {
     /// Загрузка, сверка и замена (§6.2 пп. 5–6): версия поставленного `zam`; отказ — причина
     /// простыми словами, загрузка удалена, `exe` не тронут.
     fn install(&self, exe: &Path, own: &Version) -> Result<Version, String> {
-        let new = replace::new_path(exe);
+        let new = replace::new_path(exe, std::process::id());
+        // двойной сбой замены (Windows): клиента на месте нет — загрузку не удалять
+        let mut lost = false;
         let res = self.fetch(&new).and_then(|()| {
             let got = probe_version(&new)?;
             if got <= *own {
                 return Err(format!("{E_NOT_NEWER} ({got}) не новее этой ({own})"));
             }
-            replace::install_new(exe, &new)
-                .map_err(|e| format!("{E_REPLACE} {}: {e}", exe.display()))?;
+            replace::install_new(exe, &new).map_err(|e| {
+                lost = e.lost.is_some();
+                format!("{E_REPLACE} {}: {e}", exe.display())
+            })?;
             Ok(got)
         });
-        if res.is_err() {
+        if res.is_err() && !lost {
             remove_quietly(&new);
         }
         res
@@ -403,7 +452,7 @@ impl Net {
     /// `GET /downloads/zam/<платформа>` в файл `dest` с пределом [`DOWNLOAD_MAX`] и сверкой
     /// SHA-256 с `X-Zam-Sha256`; на unix файл — `0755`.
     fn fetch(&self, dest: &Path) -> Result<(), String> {
-        if PLATFORM == "unknown" {
+        if !platform_released(PLATFORM) {
             return Err("для этой платформы zam не выпускается".into());
         }
         let agent = client::agent(&self.url, Timeouts::Transfer);
@@ -457,10 +506,12 @@ impl Net {
     }
 }
 
-/// Новый файл загрузки: на unix — сразу `0755` (umask может урезать — [`executable`]).
+/// Новый файл загрузки — только новый (`create_new`: прежний вызывающий уже удалил; файл,
+/// появившийся между удалением и созданием, — ошибка, а не запись в чужой); на unix — сразу
+/// `0755` (umask может урезать — [`executable`]).
 fn new_file(path: &Path) -> std::io::Result<std::fs::File> {
     let mut o = std::fs::OpenOptions::new();
-    o.write(true).create(true).truncate(true);
+    o.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -538,9 +589,12 @@ fn copy_limited(
 /// консоли (`CREATE_NO_WINDOW`: фоновый запуск хука консоли не имеет).
 fn probe_version(exe: &Path) -> Result<Version, String> {
     let mut cmd = Command::new(exe);
-    cmd.arg("--version")
-        .env_remove(TEST_VERSION_ENV)
-        .stdin(Stdio::null())
+    cmd.arg("--version").env_remove(TEST_VERSION_ENV);
+    #[cfg(debug_assertions)]
+    if let Some(v) = std::env::var_os(TEST_PROBE_VERSION_ENV) {
+        cmd.env(TEST_VERSION_ENV, v);
+    }
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     if let Some(d) = exe.parent() {
@@ -662,6 +716,64 @@ mod tests {
         for bad in ["zam-server 0.0.33 (x)", "zam", "zam latest", ""] {
             assert!(parse_version_line(bad).is_none(), "{bad}");
         }
+    }
+
+    /// C5: «сервер новее» — одно сравнение разобранных версий; не разбирается — нет.
+    #[test]
+    fn newer_version_compares_parsed() {
+        assert_eq!(
+            newer_version("0.0.34-m9", "0.0.33").map(|v| v.to_string()),
+            Some("0.0.34-m9".into())
+        );
+        assert_eq!(
+            newer_version("v0.0.34", "0.0.33").map(|v| v.to_string()),
+            Some("0.0.34".into())
+        );
+        for (s, o) in [
+            ("0.0.33", "0.0.33"),
+            ("0.0.32", "0.0.33"),
+            ("мусор", "0.0.33"),
+            ("0.0.34", "мусор"),
+        ] {
+            assert!(newer_version(s, o).is_none(), "{s} {o}");
+        }
+    }
+
+    /// C1: итог до загрузки — «актуален» раньше всего; платформа без выпусков — «обновите
+    /// вручную» и с `--check`; выпускаемая — `--check` «доступна», без него — обновлять.
+    #[test]
+    fn early_outcome_by_platform() {
+        let up = |c: &str, s: &str| Outcome::UpToDate {
+            client: c.into(),
+            server: s.into(),
+        };
+        assert_eq!(
+            early_outcome("0.0.34", "0.0.34", "unknown", false),
+            Some(up("0.0.34", "0.0.34"))
+        );
+        for check in [false, true] {
+            assert_eq!(
+                early_outcome("0.0.33", "0.0.34", "unknown", check),
+                Some(Outcome::Unsupported {
+                    client: "0.0.33".into(),
+                    server: "0.0.34".into()
+                }),
+                "{check}"
+            );
+        }
+        assert_eq!(
+            early_outcome("0.0.33", "0.0.34", "linux-x64", true),
+            Some(Outcome::Available {
+                client: "0.0.33".into(),
+                server: "0.0.34".into()
+            })
+        );
+        assert_eq!(
+            early_outcome("0.0.33", "0.0.34", "windows-x64", false),
+            None
+        );
+        assert!(platform_released(PLATFORM) == (PLATFORM != "unknown"));
+        assert!(!platform_released("unknown"));
     }
 
     /// Классы причин §6.3 — по текстам, которые строит модуль.
