@@ -9,7 +9,8 @@
 //! включена (ключ выключения), по проекту не выключается (совет); без сети
 //! ([`super::agent_memory::cli::project_states`]). M8.9 §6.3: строка «Клиент: zam X» рядом с
 //! версией сервера, сервер новее — «— доступна Y: zam update» (как `zam update --check`; в JSON —
-//! `client {version, update_available}`); сервер не ответил на `/health` — только версия клиента
+//! `client {version, update_available}`), на платформе без выпусков — «— доступна Y: обновите
+//! вручную» (как итог `zam update` там); сервер не ответил на `/health` — только версия клиента
 //! (текстом, перед причиной в stderr).
 use std::path::{Path, PathBuf};
 
@@ -238,10 +239,17 @@ fn update_available(server: &str, client: &str) -> Option<String> {
 }
 
 /// Строка версии клиента (M8.9 §6.3): «Клиент:   zam X», сервер новее — «… — доступна Y: zam
-/// update».
-fn client_line(client: &str, update: Option<&str>) -> String {
+/// update»; для платформы `platform` сборки не выпускаются — «… — доступна Y: обновите вручную»
+/// (совет — как итог `zam update` на ней).
+fn client_line(client: &str, update: Option<&str>, platform: &str) -> String {
     match update {
-        Some(y) => format!("Клиент:   zam {client} — доступна {y}: zam update"),
+        Some(y) if super::update::platform_released(platform) => {
+            format!("Клиент:   zam {client} — доступна {y}: zam update")
+        }
+        Some(y) => format!(
+            "Клиент:   zam {client} — доступна {y}: для этой платформы сборки zam не выпускаются \
+             — обновите вручную"
+        ),
         None => format!("Клиент:   zam {client}"),
     }
 }
@@ -250,7 +258,14 @@ fn client_line(client: &str, update: Option<&str>) -> String {
 /// у `--json` вывода нет, как раньше.
 fn offline_client_line(as_json: bool) {
     if !as_json {
-        println!("{}", client_line(crate::client::client_version(), None));
+        println!(
+            "{}",
+            client_line(
+                crate::client::client_version(),
+                None,
+                zam_core::version::PLATFORM
+            )
+        );
     }
 }
 
@@ -373,7 +388,14 @@ impl Report {
             self.url.value, self.version, self.git
         );
         println!("Источник: {}", self.url.source.describe());
-        println!("{}", client_line(&self.client, self.update.as_deref()));
+        println!(
+            "{}",
+            client_line(
+                &self.client,
+                self.update.as_deref(),
+                zam_core::version::PLATFORM
+            )
+        );
         match (&self.token, &mask) {
             (Some(t), Some(m)) => {
                 let access = self
@@ -427,5 +449,30 @@ impl Report {
         if let Some(p) = problem {
             eprintln!("{p}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Совет строки клиента: платформа с выпусками — `zam update`, без выпусков — «обновите
+    /// вручную», как итог `zam update` на ней (M8.9, повторная проверка волны правок).
+    #[test]
+    fn client_line_advice_by_platform() {
+        assert_eq!(
+            client_line("0.0.33", Some("0.0.34"), "windows-x64"),
+            "Клиент:   zam 0.0.33 — доступна 0.0.34: zam update"
+        );
+        // совет — как итог `zam update` на платформе без выпусков (`Outcome::Unsupported`)
+        assert_eq!(
+            client_line("0.0.33", Some("0.0.34"), "unknown"),
+            "Клиент:   zam 0.0.33 — доступна 0.0.34: для этой платформы сборки zam не \
+             выпускаются — обновите вручную"
+        );
+        assert_eq!(
+            client_line("0.0.33", None, "unknown"),
+            "Клиент:   zam 0.0.33"
+        );
     }
 }

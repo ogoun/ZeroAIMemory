@@ -1055,7 +1055,8 @@ export interface UpdateView {
   clients: ClientSeen[];
 }
 
-export const getUpdate = () => call<UpdateView>('GET', 'admin/update');
+/** Вид страницы «Обновление»; `signal` — срок опроса (`UPDATE_REQUEST_MS`, `lib/update.ts`). */
+export const getUpdate = (signal?: AbortSignal) => call<UpdateView>('GET', 'admin/update', undefined, undefined, signal);
 /** Проверить выпуски сейчас: чаще раза в 60 с — 429 (`Retry-After`); проверка выключена — 409
  * `/problems/update-check-disabled`. */
 export const checkUpdate = () => call<UpdateView>('POST', 'admin/update/check');

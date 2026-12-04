@@ -355,6 +355,10 @@ test('update_first_load_waits_and_hints', async ({ page }) => {
   const stuck = page.getByTestId('update-stuck');
   await expect(stuck).toContainText(/Сервер не отвечает 2\d мин\. Проверьте службу: zam-server update status, журнал <data_dir>\/update\/update\.log\./);
   await expect(stuck).not.toContainText('journalctl');
+  // подсказка — в живой области, которая была на странице до её появления
+  const live = page.getByTestId('update-stuck-live');
+  await expect(live).toHaveAttribute('aria-live', 'polite');
+  await expect(live.getByTestId('update-stuck')).toHaveCount(1);
   // опрос продолжается и после подсказки
   const later = gets();
   await page.clock.fastForward(3_100);

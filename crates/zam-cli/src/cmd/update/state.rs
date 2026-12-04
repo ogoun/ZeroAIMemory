@@ -27,9 +27,13 @@ const RECORD_FILE: &str = "update.json";
 const LOCK_FILE: &str = "update.lock";
 /// Отметка последней попытки фонового обновления.
 const ATTEMPT_FILE: &str = "update-attempt.json";
+/// Отметка последней строки «платформа без выпусков» в `hooks.log`.
+const UNRELEASED_FILE: &str = "update-unreleased.json";
 
 /// Наименьший промежуток между попытками фонового обновления на одну версию, с (§6.3).
 pub const ATTEMPT_INTERVAL_SECS: u64 = 3600;
+/// Наименьший промежуток между строками «платформа без выпусков» в `hooks.log`, с.
+pub const UNRELEASED_NOTE_SECS: u64 = 24 * 3600;
 
 /// Предел читаемых файлов состояния, байт (в них — десятки байт).
 const READ_MAX: u64 = 64 * 1024;
@@ -156,6 +160,24 @@ pub fn attempt_due(home: &Path, target: &str, now: u64) -> std::io::Result<bool>
         at: now,
     };
     let bytes = serde_json::to_vec(&mark).map_err(std::io::Error::other)?;
+    write_atomic(&path, &bytes)?;
+    Ok(true)
+}
+
+/// Пора ли строка «платформа без выпусков» в `hooks.log` в момент `now` (секунды Unix): прошлой
+/// не было, она была не меньше [`UNRELEASED_NOTE_SECS`] назад или в «будущем». Пора — отметка
+/// `update-unreleased.json` `{at: now}` записывается сразу (как [`attempt_due`]); отметку не
+/// записать — `Err`.
+pub fn unreleased_note_due(home: &Path, now: u64) -> std::io::Result<bool> {
+    let path = dir(home).join(UNRELEASED_FILE);
+    let last = read_small(&path)
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| v["at"].as_u64());
+    if last.is_some_and(|at| now >= at && now - at < UNRELEASED_NOTE_SECS) {
+        return Ok(false);
+    }
+    let bytes =
+        serde_json::to_vec(&serde_json::json!({ "at": now })).map_err(std::io::Error::other)?;
     write_atomic(&path, &bytes)?;
     Ok(true)
 }

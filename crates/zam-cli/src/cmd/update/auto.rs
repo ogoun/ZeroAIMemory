@@ -4,21 +4,22 @@
 //!   уже прошли. Условия по порядку цены (частый путь «сервер не новее» — без обращений к диску):
 //!   1. версия сервера — `X-Zam-Version` ответов этого процесса
 //!      ([`client::server_version_seen`]); ответов не было (офлайн) — не запускать;
-//!   2. она новее своей ([`client::client_version`]; [`super::newer_version`]), и для этой
-//!      платформы сборки `zam` выпускаются ([`super::platform_released`]); не выпускаются (macOS,
-//!      arm64 — `PLATFORM = unknown`) — строка в `hooks.log`, без запуска и без строки человеку:
-//!      фону нечего ставить;
+//!   2. она новее своей ([`client::client_version`]; [`super::newer_version`]);
 //!   3. автообновление не выключено ([`auto_enabled`]: `ZAM_AUTO_UPDATE` = `0 | false | no |
 //!      off` или `[update] auto = false` в `~/.zeroaimemory/config.toml` — любой из двух);
-//!   4. не сборка разработчика ([`super::is_dev_build`]; `--force` автозапуск не передаёт);
-//!   5. замок `update.lock` свободен ([`state::try_lock`]); занят — идёт обновление другой
+//!   4. для этой платформы сборки `zam` выпускаются ([`super::platform_released`]); не
+//!      выпускаются (macOS, arm64 — `PLATFORM = unknown`) — без запуска и без строки человеку
+//!      (фону нечего ставить), строка в `hooks.log` — не чаще раза в сутки
+//!      ([`state::unreleased_note_due`]);
+//!   5. не сборка разработчика ([`super::is_dev_build`]; `--force` автозапуск не передаёт);
+//!   6. замок `update.lock` свободен ([`state::try_lock`]); занят — идёт обновление другой
 //!      сессии, молча и без траты попытки; не открывается — строка в `hooks.log`;
-//!   6. адрес сервера известен ([`Env::server_url`] — тот же поиск, что у клиента хука);
-//!   7. попытка на эту версию — не чаще раза в час ([`state::attempt_due`]: проверка и отметка
+//!   7. адрес сервера известен ([`Env::server_url`] — тот же поиск, что у клиента хука);
+//!   8. попытка на эту версию — не чаще раза в час ([`state::attempt_due`]: проверка и отметка
 //!      одним вызовом, непосредственно перед запуском; отметку не записать — строка в
 //!      `hooks.log`).
 //!
-//!   Замок из п. 5 держится до отметки п. 7 и отпускается перед запуском (фон берёт его сам):
+//!   Замок из п. 6 держится до отметки п. 8 и отпускается перед запуском (фон берёт его сам):
 //!   два старта разом — один запуск, второй видит замок занятым или отметку первого (ревью T6).
 //!
 //!   Запуск — `<current_exe> update --background` отсоединённым процессом в `env.cwd`
@@ -119,15 +120,21 @@ fn maybe_spawn_with(
     let Some(seen) = i.seen.filter(|s| super::newer_version(s, i.own).is_some()) else {
         return false;
     };
-    if !super::platform_released(i.platform) {
-        env.log(&format!(
-            "{LOG}: сервер новее ({seen}), но для платформы {} сборки zam не выпускаются — \
-             автообновление не запускается, обновите zam вручную",
-            i.platform
-        ));
+    if !auto_enabled(env, i.var) {
         return false;
     }
-    if !auto_enabled(env, i.var) || super::is_dev_build(i.exe) {
+    if !super::platform_released(i.platform) {
+        // строка — не чаще раза в сутки: иначе она шла бы в `hooks.log` на каждом старте сессии
+        if state::unreleased_note_due(&env.home, i.now).unwrap_or(true) {
+            env.log(&format!(
+                "{LOG}: сервер новее ({seen}), но для платформы {} сборки zam не выпускаются — \
+                 автообновление не запускается, обновите zam вручную",
+                i.platform
+            ));
+        }
+        return false;
+    }
+    if super::is_dev_build(i.exe) {
         return false;
     }
     // Замок держится от проверки до отметки попытки и отпускается перед запуском (фон берёт его
@@ -508,25 +515,41 @@ mod tests {
     }
 
     /// C1: платформа без выпусков — без запуска и без отметки попытки, причина — в `hooks.log`
-    /// (строки человеку нет).
+    /// (строки человеку нет); строка — не чаще раза в сутки, при выключенном автообновлении —
+    /// нет вовсе.
     #[test]
     fn auto_update_skips_unreleased_platform() {
         let (env, exe) = setup(&tmp("platform"));
         let calls = Calls::default();
-        let i = Inputs {
+        let t = now();
+        let at = |now: u64| Inputs {
             platform: "unknown",
-            ..inputs(Some("0.0.34"), &exe, None, now())
+            ..inputs(Some("0.0.34"), &exe, None, now)
         };
-        assert!(!run(&env, &i, &calls));
+        assert!(!run(&env, &at(t), &calls));
         assert!(calls.borrow().is_empty());
         assert!(!state::dir(&env.home).join("update-attempt.json").exists());
-        let log = log(&env);
+        let line = "обновление zam: сервер новее (0.0.34), но для платформы unknown сборки zam не \
+                    выпускаются";
+        let count = || log(&env).matches(line).count();
+        assert_eq!(count(), 1, "{}", log(&env));
+        // следующий старт в те же сутки — без строки; через сутки — снова
+        assert!(!run(&env, &at(t + 60), &calls));
+        assert_eq!(count(), 1);
+        assert!(!run(&env, &at(t + state::UNRELEASED_NOTE_SECS), &calls));
+        assert_eq!(count(), 2);
+        // автообновление выключено — ни строки, ни отметки
+        let (env, exe) = setup(&tmp("platform-off"));
+        let i = Inputs {
+            platform: "unknown",
+            ..inputs(Some("0.0.34"), &exe, Some("0"), t)
+        };
+        assert!(!run(&env, &i, &calls));
+        assert!(!log(&env).contains("сборки zam не"), "{}", log(&env));
         assert!(
-            log.contains(
-                "обновление zam: сервер новее (0.0.34), но для платформы unknown сборки zam не \
-                 выпускаются"
-            ),
-            "{log}"
+            !state::dir(&env.home)
+                .join("update-unreleased.json")
+                .exists()
         );
     }
 

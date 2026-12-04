@@ -19,7 +19,9 @@ import {
   STUCK_MS,
   stateText,
   stuckHint,
+  timedOut,
   unreachable,
+  UPDATE_REQUEST_MS,
   whenText,
 } from '../src/lib/update.ts';
 
@@ -130,6 +132,13 @@ test('update_rate_and_unreachable', () => {
   for (const s of [502, 503, 504]) assert.equal(unreachable(new ApiError(s, 'x')), true);
   for (const s of [400, 401, 409, 500]) assert.equal(unreachable(new ApiError(s, 'x')), false);
   assert.equal(unreachable(new Error('x')), false);
+  // истёкший срок опроса (AbortController) — тоже недоступность: идёт отсчёт подсказки «зависло»
+  assert.equal(unreachable(new DOMException('x', 'TimeoutError')), true);
+  assert.equal(unreachable(new DOMException('x', 'AbortError')), true);
+  assert.equal(timedOut(new DOMException('x', 'TimeoutError')), true);
+  assert.equal(timedOut(new Error('x')), false);
+  assert.equal(timedOut(null), false);
+  assert.equal(UPDATE_REQUEST_MS, 15_000);
 });
 
 test('update_stuck_hint_after_20_min', () => {

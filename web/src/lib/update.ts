@@ -95,10 +95,22 @@ export const releaseUrl = (u: string): string | null => (u.startsWith('https://'
 export const rateText = (retryAfter: number | null): string =>
   `Проверять выпуски можно не чаще раза в минуту: повторите через ${retryAfter ? `${retryAfter} с` : 'минуту'}.`;
 
-/** Сервер недоступен (перезапуск при обновлении): сетевой сбой `fetch` или 502–504 прокси и
- * останавливающегося сервера. */
+/** Срок одного запроса опроса страницы «Обновление», мс: повисший запрос (сервер принял
+ * соединение и молчит) иначе останавливал бы опрос, и подсказка о долгой недоступности не
+ * появлялась бы. */
+export const UPDATE_REQUEST_MS = 15_000;
+
+/** Запрос прерван сроком (`AbortController` опроса): `TimeoutError` — причина, переданная в
+ * `abort`, `AbortError` — браузер без причины прерывания. */
+export const timedOut = (e: unknown): boolean =>
+  typeof e === 'object' && e !== null && 'name' in e && (e.name === 'TimeoutError' || e.name === 'AbortError');
+
+/** Сервер недоступен (перезапуск при обновлении): сетевой сбой `fetch`, истёкший срок опроса
+ * (`timedOut`) или 502–504 прокси и останавливающегося сервера. */
 export const unreachable = (e: unknown): boolean =>
-  e instanceof ApiError ? e.status === 502 || e.status === 503 || e.status === 504 : e instanceof TypeError;
+  e instanceof ApiError
+    ? e.status === 502 || e.status === 503 || e.status === 504
+    : e instanceof TypeError || timedOut(e);
 
 /** Срок недоступности сервера, после которого страница подсказывает, где смотреть: обычный
  * перезапуск — 1–3 мин, долгие миграции баз — дольше, но не 20 мин. */

@@ -27,6 +27,7 @@
   import { bytesText, dateTime, hhmm, sinceText } from '../lib/backups';
   import {
     UPDATE_POLL_MS,
+    UPDATE_REQUEST_MS,
     checkLine,
     clientNote,
     dateOnly,
@@ -104,8 +105,14 @@
 
   async function load() {
     const my = ++seq;
+    // срок запроса: повисший опрос — как недоступный сервер, следующий — по расписанию
+    const ctl = new AbortController();
+    const limit = setTimeout(
+      () => ctl.abort(new DOMException('опрос не ответил вовремя', 'TimeoutError')),
+      UPDATE_REQUEST_MS,
+    );
     try {
-      const r = await getUpdate();
+      const r = await getUpdate(ctl.signal);
       if (my !== seq) return;
       show(r);
     } catch (e) {
@@ -117,6 +124,8 @@
         restarting ??= Date.now();
         downAt = Date.now();
       } else error = errorText(e);
+    } finally {
+      clearTimeout(limit);
     }
     plan();
   }
@@ -203,13 +212,16 @@
         Сервер недоступен, жду… (не отвечает с {hhmm(new Date(restarting).toISOString())}).
       {/if}
     </p>
+  {/if}
+  <!-- живая область есть всегда: подсказка, появившаяся через 20 мин, доходит до программы чтения с экрана -->
+  <div role="status" aria-live="polite" data-testid="update-stuck-live">
     {#if stuck}
       <p class="warn stuck" data-testid="update-stuck">
         Сервер не отвечает {stuck.minutes} мин. Проверьте службу: <code>{stuck.status}</code>, журнал <code>{stuck.log}</code
         >{#if stuck.journal}, <code>{stuck.journal}</code>{/if}.
       </p>
     {/if}
-  {/if}
+  </div>
 
   {#if st}
     {@const v = st}
