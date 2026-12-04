@@ -8,7 +8,10 @@
 //!   `zam_fetch::download`). Блокирующий (`ureq`): вызывающий зовёт из `spawn_blocking`.
 //! - **Повторы** (M8.9 T11): сбой сети, 5xx и 429 без срока сброса — до трёх повторов после пауз
 //!   [`RETRY_PAUSES`] (2, 5, 10 с); лимит со сбросом не дальше [`RESET_WAIT_MAX`] (60 с) —
-//!   пауза до сброса и повтор (тоже из трёх); иначе — ошибка сразу. 4xx — без повтора.
+//!   пауза до сброса и повтор (тоже из трёх); иначе — ошибка сразу. 4xx — без повтора. Весь круг
+//!   (попытки, паузы, ожидание сброса) — не дольше потолка: [`ROUND_MAX`] (5 мин), у «Проверить
+//!   сейчас» — [`ROUND_MANUAL`] (50 с, [`list_within`]); срок попытки — не дольше остатка круга,
+//!   повтор — только если пауза и [`ATTEMPT_MIN`] на попытку в остаток помещаются.
 //! - **Лимит** — 403/429 с `x-ratelimit-remaining: 0` (сброс — `x-ratelimit-reset`, секунды
 //!   Unix) или с `retry-after`; 429 без них — лимит без времени сброса
 //!   ([`ReleasesError::RateLimited`]).
@@ -38,6 +41,14 @@ pub const RETRY_PAUSES: [Duration; 3] = [
 ];
 /// Лимит GitHub со сбросом не дальше этого — пауза до сброса и повтор; дальше — ошибка сразу.
 pub const RESET_WAIT_MAX: Duration = Duration::from_secs(60);
+/// Потолок круга повторов запроса — попытки, паузы и ожидание сброса лимита вместе (M8.9 T11,
+/// раунд правок 1): фоновая проверка и помощник обновления не висят на GitHub дольше.
+pub const ROUND_MAX: Duration = Duration::from_secs(5 * 60);
+/// Потолок круга у «Проверить сейчас» (`POST /admin/update/check`, `zam-server update check`):
+/// запрос администратора — синхронный, вместе с ожиданием идущей проверки он укладывается в минуту.
+pub const ROUND_MANUAL: Duration = Duration::from_secs(50);
+/// Повтор начинается, только если после паузы на попытку остаётся хотя бы столько.
+pub const ATTEMPT_MIN: Duration = Duration::from_secs(1);
 /// Предел тела ответа, байт (4 МиБ).
 pub const BODY_MAX: u64 = 4 << 20;
 /// Предел заметок выпуска, символов.
@@ -186,13 +197,23 @@ pub fn parse_sha256sums(text: &str) -> HashMap<String, String> {
 }
 
 /// Список выпусков `repo` (новые первыми, до [`PER_PAGE`]); `etag` — прошлый `ETag`
-/// (`If-None-Match`): не изменилось — [`Listing::NotModified`].
+/// (`If-None-Match`): не изменилось — [`Listing::NotModified`]. Круг повторов — до [`ROUND_MAX`].
 pub fn list(api_url: &str, repo: &str, etag: Option<&str>) -> Result<Listing, ReleasesError> {
+    list_within(api_url, repo, etag, ROUND_MAX)
+}
+
+/// [`list`] с потолком круга повторов `round` ([`ROUND_MANUAL`] у «Проверить сейчас»).
+pub fn list_within(
+    api_url: &str,
+    repo: &str,
+    etag: Option<&str>,
+    round: Duration,
+) -> Result<Listing, ReleasesError> {
     let url = format!(
         "{}/repos/{repo}/releases?per_page={PER_PAGE}",
         api_url.trim_end_matches('/')
     );
-    let resp = get(&url, etag)?;
+    let resp = get(&url, etag, round)?;
     if resp.status().as_u16() == 304 {
         return Ok(Listing::NotModified);
     }
@@ -209,13 +230,14 @@ pub fn list(api_url: &str, repo: &str, etag: Option<&str>) -> Result<Listing, Re
     Ok(Listing::Fresh { releases, etag })
 }
 
-/// Выпуск с тегом `v<version>`; нет такого — [`ReleasesError::Http`] с кодом 404.
+/// Выпуск с тегом `v<version>`; нет такого — [`ReleasesError::Http`] с кодом 404. Круг повторов —
+/// до [`ROUND_MAX`].
 pub fn by_tag(api_url: &str, repo: &str, version: &Version) -> Result<Release, ReleasesError> {
     let url = format!(
         "{}/repos/{repo}/releases/tags/v{version}",
         api_url.trim_end_matches('/')
     );
-    let resp = get(&url, None)?;
+    let resp = get(&url, None, ROUND_MAX)?;
     let r = release_of(read_json(resp)?)
         .ok_or_else(|| ReleasesError::Invalid(format!("выпуск v{version} без тега v<версия>")))?;
     if r.version != *version {
@@ -227,13 +249,19 @@ pub fn by_tag(api_url: &str, repo: &str, version: &Version) -> Result<Release, R
     Ok(r)
 }
 
-/// `GET url` с заголовками §4 и повторами (см. модуль): 2xx и 304 — ответ, лимит —
-/// [`ReleasesError::RateLimited`], прочее — [`ReleasesError::Http`] с кодом и `message` GitHub;
-/// после повторов — итог последней попытки.
-fn get(url: &str, etag: Option<&str>) -> Result<ureq::http::Response<ureq::Body>, ReleasesError> {
+/// `GET url` с заголовками §4 и повторами (см. модуль) в круге не дольше `round`: 2xx и 304 —
+/// ответ, лимит — [`ReleasesError::RateLimited`], прочее — [`ReleasesError::Http`] с кодом и
+/// `message` GitHub; после повторов или по потолку круга — итог последней попытки.
+fn get(
+    url: &str,
+    etag: Option<&str>,
+    round: Duration,
+) -> Result<ureq::http::Response<ureq::Body>, ReleasesError> {
+    let started = std::time::Instant::now();
     let mut n = 0;
     loop {
-        let (r, again) = match get_once(url, etag) {
+        let timeout = TIMEOUT.min(round.saturating_sub(started.elapsed()));
+        let (r, again) = match get_once(url, etag, timeout) {
             Ok(resp) => return Ok(resp),
             Err(f) => (f.error, f.again),
         };
@@ -247,7 +275,7 @@ fn get(url: &str, etag: Option<&str>) -> Result<ureq::http::Response<ureq::Body>
                     .then(|| Duration::from_secs(u64::try_from(left.max(1)).unwrap_or(1)))
             }
         };
-        let Some(p) = pause else {
+        let Some(p) = pause.filter(|p| fits(started.elapsed(), scaled(*p), round)) else {
             return Err(r);
         };
         tracing::info!(
@@ -258,6 +286,12 @@ fn get(url: &str, etag: Option<&str>) -> Result<ureq::http::Response<ureq::Body>
         std::thread::sleep(scaled(p));
         n += 1;
     }
+}
+
+/// Повтор после паузы `pause` укладывается в круг `round` (прошло `spent`): пауза и хотя бы
+/// [`ATTEMPT_MIN`] на попытку.
+fn fits(spent: Duration, pause: Duration, round: Duration) -> bool {
+    spent.saturating_add(pause).saturating_add(ATTEMPT_MIN) <= round
 }
 
 /// Повторять ли неудачную попытку [`get_once`].
@@ -296,11 +330,15 @@ fn transient(e: &ureq::Error) -> bool {
     )
 }
 
-/// Одна попытка [`get`].
-fn get_once(url: &str, etag: Option<&str>) -> Result<ureq::http::Response<ureq::Body>, Failed> {
+/// Одна попытка [`get`] со сроком `timeout` ([`TIMEOUT`] или остаток круга).
+fn get_once(
+    url: &str,
+    etag: Option<&str>,
+    timeout: Duration,
+) -> Result<ureq::http::Response<ureq::Body>, Failed> {
     let mut cfg = ureq::Agent::config_builder()
         .http_status_as_error(false)
-        .timeout_global(Some(TIMEOUT))
+        .timeout_global(Some(timeout))
         .user_agent(USER_AGENT);
     if zam_fetch::is_loopback(url) {
         cfg = cfg.proxy(None);
@@ -492,6 +530,21 @@ pub mod test_hooks {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// M8.9 T11, раунд правок 1 (m5): повтор — только если пауза и [`ATTEMPT_MIN`] помещаются в
+    /// остаток круга; потолки круга — 5 мин и 50 с.
+    #[test]
+    fn round_fits_pause_and_attempt() {
+        let s = Duration::from_secs;
+        assert_eq!((ROUND_MAX, ROUND_MANUAL), (s(300), s(50)));
+        assert!(fits(s(0), s(2), s(50)));
+        assert!(fits(s(39), s(10), s(50)));
+        assert!(!fits(s(40), s(10), s(50)));
+        // лимит со сбросом через 60 с — в круге «Проверить сейчас» не ждём
+        assert!(!fits(s(0), RESET_WAIT_MAX, ROUND_MANUAL));
+        assert!(fits(s(0), RESET_WAIT_MAX, ROUND_MAX));
+        assert!(!fits(s(240), RESET_WAIT_MAX, ROUND_MAX));
+    }
 
     /// Тег — ровно `v<версия>`: без `v`, с хвостом в скобках и с пробелами выпуск пропускается.
     #[test]

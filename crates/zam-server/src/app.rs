@@ -144,6 +144,12 @@ pub struct AppState {
     #[cfg(feature = "test-hooks")]
     #[doc(hidden)]
     pub recall_delay_ms: Arc<std::sync::atomic::AtomicU64>,
+    /// Задержка векторного канала поиска, мс (фича `test-hooks`): канал идёт и без модели и
+    /// Qdrant, ответ пуст — тест запаса срока сбора `/recall` на FTS (M8.9 T11). 0 — без
+    /// задержки, обычный канал.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub vector_delay_ms: Arc<std::sync::atomic::AtomicU64>,
     /// Подмена режима запуска для кнопки «Обновить» (фича `test-hooks`): тест задачи обновления
     /// в процессе (`build` — консоль) делает кнопку доступной; не ключ конфигурации (M8.9).
     #[cfg(feature = "test-hooks")]
@@ -584,6 +590,8 @@ pub(crate) async fn finish(p: Prepared) -> anyhow::Result<(Router, AppState, Boo
         focus_embeds: Arc::default(),
         #[cfg(feature = "test-hooks")]
         recall_delay_ms: Arc::default(),
+        #[cfg(feature = "test-hooks")]
+        vector_delay_ms: Arc::default(),
         #[cfg(feature = "test-hooks")]
         update_mode_override: Arc::default(),
     };

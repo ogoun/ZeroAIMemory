@@ -26,6 +26,10 @@
 //!   у того же обращения — строка и класс `unavailable` с его повторами и стопом
 //!   [`UNAVAILABLE_STOP`] (зависшая модель останавливает запуск, медленная — нет). Удвоенный срок
 //!   действует до конца обращения.
+//! - **Окно ночи** ([`night_left`]) сверяется в начале пакета и перед каждой попыткой обращения,
+//!   в том числе перед повтором по сроку: вне окна — `aborted` (остаток работы — следующей ночью),
+//!   срок попытки — не дольше остатка окна; урезанный срок вышел — строка `aborted` без повтора
+//!   (зависшая модель не держит ночь после окна). Ручной запуск и проба подключения окна не имеют.
 //! - **Остановка** не ждёт висящий вызов: по `ctx.stopped()` обращение бросается (строка
 //!   `aborted` без длительности), а сам вызов идёт в **отвязанном** потоке `std::thread` — он не
 //!   держит ни пул блокирующих задач рантайма, ни выход процесса (Review Focus 5).
@@ -447,9 +451,39 @@ impl RunKey {
             return None;
         };
         let start = crate::schedule::slot(*d, s.at_hm(), &s.time_zone());
+        #[cfg(feature = "test-hooks")]
+        if let Some(end) = test_hooks::night_end() {
+            return Some((start, end));
+        }
         let len = SignedDuration::from_mins(i64::from(s.window_min));
         Some((start, start.checked_add(len).unwrap_or(start)))
     }
+}
+
+/// Остаток окна ночи запуска `run` в момент `now`: `Ok(None)` — у запуска окна нет (ручной
+/// запуск, проба подключения), `Ok(Some(d))` — внутри окна, до конца `d`; вне окна — `aborted`
+/// (остаток работы — следующей ночью, как при выходе из окна между пакетами). Сверяется в начале
+/// пакета и перед каждой попыткой обращения, срок попытки — не дольше остатка ([`Run::send`]).
+fn night_left(
+    run: RunKey,
+    s: &WorksSection,
+    now: Timestamp,
+) -> Result<Option<Duration>, CallError> {
+    let Some((from, until)) = run.night_window(s) else {
+        return Ok(None);
+    };
+    if !(from <= now && now < until) {
+        return Err(CallError::new(CallClass::Aborted));
+    }
+    Ok(Some(
+        Duration::try_from(now.duration_until(until)).unwrap_or(Duration::ZERO),
+    ))
+}
+
+/// Срок попытки обращения: срок `timeout` ([`call_timeout`] или удвоенный после `timeout`), не
+/// дольше остатка окна ночи `left` ([`night_left`]); без окна — `timeout`.
+fn attempt_timeout(timeout: Duration, left: Option<Duration>) -> Duration {
+    left.map_or(timeout, |l| timeout.min(l))
 }
 
 /// Итог пакета: JSON ответа модели (`null` — после второго скана отправлять было нечего) и
@@ -801,6 +835,8 @@ struct Run<'a> {
     ctx: &'a NightCtx,
     user: Id,
     kind: WorkKind,
+    /// Запуск: у ночи — окно, сверяемое перед каждой попыткой ([`night_left`]).
+    run: RunKey,
     db: &'a zam_store::Db,
     p: &'a Prepared,
     meta: Meta<'a>,
@@ -820,7 +856,10 @@ impl Run<'_> {
     /// на каждое обращение; `rate` с `retry-after` ≤ 60 с — ожидание и один повтор; `unavailable`
     /// — до двух повторов (через 10 и 60 с), пока строк запуска меньше трёх; первый `timeout` —
     /// сразу повтор с удвоенным сроком и аудит, следующий подряд — как `unavailable` (в журнале —
-    /// `unavailable`); `auth`, `not_found` — пауза.
+    /// `unavailable`); `auth`, `not_found` — пауза. У ночи перед каждой попыткой и перед повтором по
+    /// сроку — окно ([`night_left`]): вне окна — `aborted` без запроса; срок попытки — не дольше
+    /// остатка окна ([`attempt_timeout`]), урезанный срок вышел — строка и класс `aborted` без
+    /// повтора (зависшая модель не держит ночь после окна).
     async fn send(&mut self, convo: &[ChatMessage]) -> Result<ModelReply, CallError> {
         let st = self.ctx.st();
         let mut timeout = call_timeout(&st.works());
@@ -834,6 +873,8 @@ impl Run<'_> {
             // настройки сервера — на каждую попытку: правка администратора в WebUI (доступ,
             // потолки) действует и на повтор (M7.6 §9.9)
             let cfg = &st.works();
+            // окно ночи — до строк журнала и аудита попытки
+            night_left(self.run, cfg, zam_store::time::now())?;
             let works = settings::load(&st.system, self.user)
                 .await
                 .map_err(|e| conn::internal("настройки исполнителя", e).error)?;
@@ -864,6 +905,9 @@ impl Run<'_> {
             let Some(_permit) = slot(self.ctx).await else {
                 return Err(CallError::new(CallClass::Aborted));
             };
+            // остаток окна — после ожидания слота: срок попытки не дольше него
+            let attempt =
+                attempt_timeout(timeout, night_left(self.run, cfg, zam_store::time::now())?);
             if self.p.has_key() && !self.key_used {
                 let logged = pause::audit(
                     st,
@@ -880,16 +924,20 @@ impl Run<'_> {
                 }
                 self.key_used = true;
             }
-            let mut called = call(self.ctx, self.p, convo, timeout).await;
-            // срок подряд — как `unavailable` (строка журнала тоже: стоп считается по строкам)
+            let mut called = call(self.ctx, self.p, convo, attempt).await;
             let late = matches!(&called.result, Err(e) if e.class == CallClass::Timeout);
-            if late
-                && timed_out
-                && let Err(e) = &mut called.result
-            {
-                e.class = CallClass::Unavailable;
+            // срок попытки, урезанный остатком окна, вышел — окно кончилось: строка `aborted`,
+            // повтора нет (это не срок модели и не `unavailable`)
+            let cut = late && attempt < timeout;
+            if let Err(e) = &mut called.result {
+                if cut {
+                    e.class = CallClass::Aborted;
+                } else if late && timed_out {
+                    // срок подряд — как `unavailable` (строка журнала тоже: стоп — по строкам)
+                    e.class = CallClass::Unavailable;
+                }
             }
-            timed_out = late;
+            timed_out = late && !cut;
             let row = called.row(self.p, &self.meta);
             let ts = row.ts;
             journal(self.db, row).await;
@@ -914,6 +962,8 @@ impl Run<'_> {
                     }
                 }
                 CallClass::Timeout => {
+                    // окно ночи кончилось за попытку — повтора нет (ни аудита повтора)
+                    night_left(self.run, cfg, zam_store::time::now())?;
                     let next = timeout_retry(timeout);
                     // повтор по сроку виден в аудите; не записался — повтор всё равно идёт
                     // (обращение с ключом уже в аудите `key_use`)
@@ -983,12 +1033,7 @@ pub async fn run_payload(
     if settings::effective_mode(kind, &works, cfg).0 != WorksMode::Model {
         return Err(CallError::new(CallClass::Blocked));
     }
-    let now = zam_store::time::now();
-    if let Some((from, until)) = run.night_window(cfg)
-        && !(from <= now && now < until)
-    {
-        return Err(CallError::new(CallClass::Aborted));
-    }
+    night_left(run, cfg, zam_store::time::now())?;
     let db = st
         .users
         .get(user)
@@ -1045,6 +1090,7 @@ pub async fn run_payload(
         ctx,
         user,
         kind,
+        run,
         db: &db,
         p: &p,
         meta: Meta {
@@ -1099,17 +1145,21 @@ pub mod test_hooks {
     use std::sync::Mutex;
     use std::time::Duration;
 
+    use jiff::Timestamp;
+
     #[derive(Clone, Copy, Default)]
     struct Hooks {
         call_timeout: Option<Duration>,
         retry: Option<[Duration; 2]>,
         rate_unit: Option<Duration>,
+        night_end: Option<Timestamp>,
     }
 
     static HOOKS: Mutex<Hooks> = Mutex::new(Hooks {
         call_timeout: None,
         retry: None,
         rate_unit: None,
+        night_end: None,
     });
 
     fn get() -> Hooks {
@@ -1135,6 +1185,12 @@ pub mod test_hooks {
         set(|h| h.rate_unit = Some(Duration::from_millis(ms)));
     }
 
+    /// Конец окна ночи ([`super::RunKey::night_window`]) вместо `slot + [works] window_min`
+    /// (у `window_min` шаг — минута); `None` — по конфигурации. Только запуски ночи.
+    pub fn set_night_end(t: Option<Timestamp>) {
+        set(|h| h.night_end = t);
+    }
+
     /// Снимает подмены.
     pub fn reset() {
         set(|h| *h = Hooks::default());
@@ -1150,6 +1206,10 @@ pub mod test_hooks {
 
     pub(super) fn rate_unit() -> Option<Duration> {
         get().rate_unit
+    }
+
+    pub(super) fn night_end() -> Option<Timestamp> {
+        get().night_end
     }
 }
 
@@ -1349,6 +1409,45 @@ mod tests {
         assert_eq!(timeout_retry(s(2500)), s(3600));
         assert_eq!(timeout_retry(s(3600)), s(3600));
         assert_eq!(TIMEOUT_RETRY_MAX, s(3600));
+    }
+
+    /// M8.9 T11, раунд правок 1 (I2): окно ночи перед попыткой — внутри окна остаток до конца,
+    /// до начала и с концом окна — `aborted`; у ручного запуска окна нет. Срок попытки — не
+    /// дольше остатка окна.
+    #[test]
+    fn night_left_caps_attempt() {
+        let s = WorksSection {
+            at: "04:30".into(),
+            tz: "UTC".into(),
+            window_min: 120,
+            ..WorksSection::default()
+        };
+        let d = civil::date(2026, 12, 4);
+        let at = |h: i8, m: i8, sec: i8| {
+            d.at(h, m, sec, 0)
+                .to_zoned(jiff::tz::TimeZone::UTC)
+                .unwrap()
+                .timestamp()
+        };
+        let night = RunKey::Night(d);
+        let secs = Duration::from_secs;
+        assert_eq!(
+            night_left(night, &s, at(5, 0, 0)).unwrap(),
+            Some(secs(90 * 60))
+        );
+        assert_eq!(night_left(night, &s, at(6, 29, 59)).unwrap(), Some(secs(1)));
+        for t in [at(4, 29, 59), at(6, 30, 0), at(23, 0, 0)] {
+            assert_eq!(
+                night_left(night, &s, t).unwrap_err().class,
+                CallClass::Aborted,
+                "{t}"
+            );
+        }
+        let manual = RunKey::Manual(Id::new());
+        assert_eq!(night_left(manual, &s, at(12, 0, 0)).unwrap(), None);
+        assert_eq!(attempt_timeout(secs(1800), None), secs(1800));
+        assert_eq!(attempt_timeout(secs(1800), Some(secs(60))), secs(60));
+        assert_eq!(attempt_timeout(secs(1800), Some(secs(7200))), secs(1800));
     }
 
     /// M8.9 T11: строки `timeout` (первый срок обращения) не считаются в [`UNAVAILABLE_STOP`];

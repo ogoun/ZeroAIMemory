@@ -3424,6 +3424,8 @@ async fn inner_search(
         Ok(Bytes::from(body.to_string())),
         light,
         Accounting::Normal,
+        // векторы — не дольше остатка срока сбора за вычетом запаса на FTS и сборку ответа
+        Some(deadline.at),
     );
     let Some(r) = deadline.step(search).await else {
         return Ok(None);

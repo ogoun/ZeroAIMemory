@@ -7,9 +7,9 @@
 # Остановка помощника (systemctl stop, выключение системы): SIGTERM получает только он сам
 # (KillMode=mixed — дочерние systemctl и zam-server rollback доработают), помощник доводит
 # задачу до итога — откат по описи и запуск прежней версии с ожиданием /health до
-# [update] start_timeout_s — за TimeoutStopSec, потом SIGKILL. TimeoutStopSec — не меньше
-# start_timeout_s + 15 мин: `service install` подставляет max(30 мин, start_timeout_s + 15 мин)
-# в секундах; здесь — 30 мин для start_timeout_s до 900 (по умолчанию).
+# [update] start_timeout_s, откат баз (zam-server rollback) до 60 мин — за TimeoutStopSec, потом
+# SIGKILL. `service install` подставляет start_timeout_s + 60 мин + 5 мин запаса в секундах;
+# здесь — 80 мин для start_timeout_s 900 (по умолчанию).
 [Unit]
 Description=ZeroAIMemory: обновление сервера
 
@@ -18,5 +18,5 @@ Type=oneshot
 WorkingDirectory=/opt/zeroaimemory
 ExecStart=/opt/zeroaimemory/zam-server update apply --config /etc/zeroaimemory/config.toml --service zam-server --request
 TimeoutStartSec=3h
-TimeoutStopSec=30min
+TimeoutStopSec=80min
 KillMode=mixed

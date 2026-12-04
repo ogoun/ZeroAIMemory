@@ -340,6 +340,7 @@ async fn search(
         Ok(Bytes::from(body.to_string())),
         None,
         Accounting::Off,
+        None,
     )
     .await;
     let resp = match r {

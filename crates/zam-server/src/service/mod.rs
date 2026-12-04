@@ -75,18 +75,31 @@ pub fn start_limit(start_timeout_s: u64) -> Duration {
 static OWN_GROUP: AtomicBool = AtomicBool::new(false);
 
 /// С этого момента [`prepare_child`] ставит дочерним процессам свою группу (Unix): Ctrl+C и
-/// SIGHUP терминала (обрыв SSH) бьют по группе переднего плана — по помощнику обновления, который
-/// доводит задачу сам, — а не по `systemctl` и `zam-server rollback` посреди отката. Под systemd
-/// группа ничего не меняет: остановку юнита и SIGKILL по сроку systemd шлёт по cgroup.
+/// SIGHUP терминала (обрыв SSH) бьют по группе переднего плана — по помощнику обновления,
+/// который доводит задачу сам, — а не по `systemctl` и `zam-server rollback` посреди отката.
+///
+/// Группа ставится всегда, а не только при запуске помощника из консоли (отступление от брифа,
+/// принято контроллером): под systemd (`KillMode=mixed`) SIGTERM остановки получает только сам
+/// помощник, а SIGKILL по сроку `TimeoutStopSec` systemd шлёт всей cgroup — своя группа дочерних
+/// процессов там ничего не меняет, а одно правило проще проверки терминала.
 pub fn children_in_own_group() {
     OWN_GROUP.store(true, Ordering::SeqCst);
 }
 
-/// Подготовка дочернего процесса: после [`children_in_own_group`] (Unix) — своя группа процессов
-/// и пустой stdin (из фоновой группы чтение терминала остановило бы процесс); иначе — как есть.
+/// Подготовка дочернего процесса: после [`children_in_own_group`] — [`in_own_group`]; иначе — как
+/// есть.
 pub fn prepare_child(cmd: &mut std::process::Command) {
-    #[cfg(unix)]
     if OWN_GROUP.load(Ordering::SeqCst) {
+        in_own_group(cmd);
+    }
+}
+
+/// Своя группа процессов дочернему `cmd` (Unix): лидер новой группы (`setpgid(0, 0)`) и пустой
+/// stdin — из фоновой группы чтение терминала остановило бы процесс (SIGTTIN). Не Unix — как
+/// есть. Чистая функция: тесты проверяют её, не трогая общий флаг процесса.
+pub fn in_own_group(cmd: &mut std::process::Command) {
+    #[cfg(unix)]
+    {
         use std::os::unix::process::CommandExt;
         cmd.process_group(0).stdin(std::process::Stdio::null());
     }
@@ -112,6 +125,29 @@ pub fn stop_timeout_warning(actual: Duration, shutdown_flush_wait_ms: u64) -> Op
              (нужно не меньше {} с): выполните `zam-server service install` повторно",
             actual.as_secs(),
             shutdown_flush_wait_ms.div_ceil(1000),
+            need.as_secs()
+        )
+    })
+}
+
+/// Текст WARN, если срок остановки установленного юнита помощника обновления `unit` (`actual`)
+/// меньше нужного по `[update] start_timeout_s` ([`systemd::update_stop_timeout`]; M8.9 T11, раунд
+/// правок 1): поднятый `start_timeout_s` без повторного `service install` — помощник, остановленный
+/// посреди замены, не успеет откатиться до SIGKILL. `command` — полная команда `service install`
+/// (`crate::update::job::Setup::install_command`).
+pub fn update_stop_warning(
+    unit: &str,
+    actual: Duration,
+    start_timeout_s: u64,
+    command: &str,
+) -> Option<String> {
+    let need = systemd::update_stop_timeout(start_timeout_s);
+    (actual < need).then(|| {
+        format!(
+            "срок остановки помощника обновления {unit} {} с меньше нужного {} с ([update] \
+             start_timeout_s {start_timeout_s} с, откат баз до 60 мин и 5 мин запаса): \
+             остановленный посреди замены помощник не успеет откатиться — выполните {command}",
+            actual.as_secs(),
             need.as_secs()
         )
     })
@@ -144,6 +180,53 @@ pub async fn check_stop_timeout(mode: &RunMode, shutdown_flush_wait_ms: u64) {
         }
         Some(Err(e)) => tracing::debug!(error = %e, "таймаут остановки службы не определён"),
         None => {}
+    }
+}
+
+/// Проверка срока остановки юнита помощника обновления при старте (Linux; служба systemd с
+/// поставленным помощником, `job::detect_mode`): `TimeoutStopUSec` юнита `<имя>-update.service`
+/// меньше нужного — WARN [`update_stop_warning`] с полной командой `service install` (`setup` —
+/// процесса). Не служба systemd, помощника нет — проверки нет; срок не узнать — DEBUG.
+pub async fn check_update_stop_timeout(
+    mode: &RunMode,
+    start_timeout_s: u64,
+    setup: crate::update::job::Setup,
+) {
+    use crate::update::job::{self, ModeKind};
+    let mode = mode.clone();
+    // `systemctl show` не задерживает старт дольше [`PROBE_TIMEOUT`]
+    let task = tokio::task::spawn_blocking(move || {
+        let m = job::detect_mode(&mode, &setup);
+        let name = m
+            .service
+            .filter(|_| m.kind == ModeKind::Systemd && m.can_apply)?;
+        let unit = format!("{name}-update.service");
+        let actual = systemd::probe_unit_timeout(&unit);
+        Some((
+            unit,
+            actual,
+            setup.install_command(ModeKind::Systemd, &name),
+        ))
+    });
+    match tokio::time::timeout(PROBE_TIMEOUT, task).await {
+        Ok(Ok(Some((unit, Ok(actual), command)))) => {
+            match update_stop_warning(&unit, actual, start_timeout_s, &command) {
+                Some(msg) => tracing::warn!("{msg}"),
+                None => tracing::debug!(
+                    unit,
+                    secs = actual.as_secs(),
+                    "срок остановки помощника обновления достаточен"
+                ),
+            }
+        }
+        Ok(Ok(Some((unit, Err(e), _)))) => {
+            tracing::debug!(unit, error = %e, "срок остановки помощника обновления не определён");
+        }
+        Ok(_) => {}
+        Err(_) => tracing::debug!(
+            "срок остановки помощника обновления не определён: нет ответа за {} с",
+            PROBE_TIMEOUT.as_secs()
+        ),
     }
 }
 
@@ -438,22 +521,49 @@ mod tests {
         assert!(start_limit(def.update.start_timeout_s) > s(def.update.start_timeout_s));
     }
 
-    /// M8.9 T11 (Приложение 1): после `children_in_own_group` дочерний процесс — лидер своей
-    /// группы (pgid = pid): Ctrl+C и SIGHUP группы переднего плана терминала его не задевают.
+    /// M8.9 T11 (Приложение 1; раунд правок 1, m6): после [`in_own_group`] дочерний процесс —
+    /// лидер своей группы (pgid = pid): Ctrl+C и SIGHUP группы переднего плана терминала его не
+    /// задевают; без неё — в группе родителя. Общий флаг процесса тест не трогает.
     #[cfg(target_os = "linux")]
     #[test]
-    fn children_in_own_group_after_switch() {
-        children_in_own_group();
-        let mut c = std::process::Command::new("sh");
-        c.args(["-c", "echo $$ $(cut -d' ' -f5 /proc/$$/stat)"]);
-        prepare_child(&mut c);
-        let o = c.output().unwrap();
-        let ids: Vec<u32> = String::from_utf8_lossy(&o.stdout)
-            .split_whitespace()
-            .map(|x| x.parse().unwrap())
-            .collect();
-        assert_eq!(ids.len(), 2, "{ids:?}");
-        assert_eq!(ids[0], ids[1], "pgid дочернего = его pid");
+    fn in_own_group_makes_group_leader() {
+        let ids = |own: bool| {
+            let mut c = std::process::Command::new("sh");
+            c.args(["-c", "echo $$ $(cut -d' ' -f5 /proc/$$/stat)"]);
+            if own {
+                in_own_group(&mut c);
+            }
+            let o = c.output().unwrap();
+            let ids: Vec<u32> = String::from_utf8_lossy(&o.stdout)
+                .split_whitespace()
+                .map(|x| x.parse().unwrap())
+                .collect();
+            assert_eq!(ids.len(), 2, "{ids:?}");
+            ids
+        };
+        let own = ids(true);
+        assert_eq!(own[0], own[1], "pgid дочернего = его pid");
+        let plain = ids(false);
+        assert_ne!(plain[0], plain[1], "без своей группы — группа родителя");
+    }
+
+    /// M8.9 T11, раунд правок 1 (m8): срок остановки юнита помощника меньше нужного по
+    /// `start_timeout_s` — WARN с полной командой `service install`; не меньше — тишина.
+    #[test]
+    fn update_stop_warning_with_install_command() {
+        let cmd = "sudo zam-server service install --name zam --user zam --config \
+                   /etc/zeroaimemory/config.toml";
+        let w = update_stop_warning("zam-update.service", Duration::from_secs(1800), 900, cmd)
+            .expect("1800 < 4800");
+        assert!(
+            w.contains("помощника обновления zam-update.service 1800 с меньше нужного 4800 с")
+                && w.contains("start_timeout_s 900 с")
+                && w.ends_with(cmd),
+            "{w}"
+        );
+        assert!(update_stop_warning("u", Duration::from_secs(4800), 900, cmd).is_none());
+        assert!(update_stop_warning("u", Duration::from_secs(4800), 901, cmd).is_some());
+        assert!(update_stop_warning("u", Duration::MAX, 7200, cmd).is_none());
     }
 
     /// Проверка при старте: WARN с командой исправления, если таймаут службы короче нужного.

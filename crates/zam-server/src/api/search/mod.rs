@@ -98,7 +98,9 @@
 //!    векторный канал доступен ([`IndexRuntime::vector_available`]) — эмбеддинг запроса
 //!    (`spawn_blocking`, сессия запросов) и **один** `VectorIndex::search` с областями всех
 //!    целей без Human, не дольше `search.vector_timeout_ms` (аудит A21; не уложился — только
-//!    FTS, `degraded_reason: vector_timeout`).
+//!    FTS, `degraded_reason: vector_timeout`). Внутренний поиск `/recall` — ещё и не дольше
+//!    остатка срока сбора за вычетом запаса на FTS и сборку ответа ([`vector_limit`]): медленный
+//!    Qdrant не съедает срок хука, подсказки приходят из FTS.
 //! 2. Векторные хиты направляются в базу владельца (`VectorHit::user_id`) и проверяются по
 //!    SQLite ([`live_chunks`]) в пространствах своей цели: чанк текущей ревизии, узел
 //!    жив, не в корзине, не исключён (`index: false`), в области. Точка, оставшаяся
@@ -798,26 +800,55 @@ fn ms(t: Instant) -> f64 {
     (t.elapsed().as_secs_f64() * 100_000.0).round() / 100.0
 }
 
-/// Векторный канал `run` не дольше `limit_ms` (`search.vector_timeout_ms`, аудит A21; 0 — без
-/// срока): не уложился — канал брошен (запрос к Qdrant отменён, эмбеддинг в `spawn_blocking`
-/// доработает впустую), ответ только из FTS с причиной `vector_timeout`.
-async fn within(limit_ms: u64, run: impl std::future::Future<Output = VectorRun>) -> VectorRun {
-    if limit_ms == 0 {
+/// Запас срока сбора `/recall` после векторного канала — на каналы FTS, слияние, сборку выдачи и
+/// дайджеста (M8.9 T11, раунд правок 1, I1): не меньше [`RECALL_RESERVE_MIN`] и не меньше
+/// [`RECALL_RESERVE_PCT`] % остатка срока, что больше. Без запаса медленный или зависший Qdrant
+/// съедал весь срок сбора, и хук получал пусто с `recall timeout` вместо выдачи из FTS.
+const RECALL_RESERVE_MIN: Duration = Duration::from_millis(500);
+/// Доля запаса срока сбора `/recall`, % остатка ([`RECALL_RESERVE_MIN`]).
+const RECALL_RESERVE_PCT: u32 = 20;
+
+/// Срок векторного канала: `search.vector_timeout_ms` (`cfg_ms`, 0 — без срока); у поиска под
+/// сроком вызывающего (`left` — остаток срока сбора `/recall` в начале канала) — не дольше остатка
+/// за вычетом запаса ([`RECALL_RESERVE_MIN`], [`RECALL_RESERVE_PCT`]). `None` — без срока,
+/// `Some(ZERO)` — времени на векторный канал нет. Явный поиск (`/search`, MCP) — `left = None`.
+fn vector_limit(cfg_ms: u64, left: Option<Duration>) -> Option<Duration> {
+    let cfg = (cfg_ms > 0).then(|| Duration::from_millis(cfg_ms));
+    let Some(left) = left else {
+        return cfg;
+    };
+    let reserve = RECALL_RESERVE_MIN.max(left * RECALL_RESERVE_PCT / 100);
+    let cap = left.saturating_sub(reserve);
+    Some(cfg.map_or(cap, |c| c.min(cap)))
+}
+
+/// Векторный канал `run` не дольше `limit` ([`vector_limit`]; `None` — без срока, нулевой — канал
+/// не запускается): не уложился — канал брошен (запрос к Qdrant отменён, эмбеддинг в
+/// `spawn_blocking` доработает впустую), ответ только из FTS с причиной `vector_timeout`.
+async fn within(
+    limit: Option<Duration>,
+    run: impl std::future::Future<Output = VectorRun>,
+) -> VectorRun {
+    let Some(limit) = limit else {
         return run.await;
-    }
-    match tokio::time::timeout(Duration::from_millis(limit_ms), run).await {
-        Ok(r) => r,
-        Err(_) => {
-            tracing::warn!(
-                timeout_ms = limit_ms,
-                "векторный канал не уложился в search.vector_timeout_ms: ответ только из FTS"
-            );
-            VectorRun {
-                failed: Some(DegradedReason::VectorTimeout),
-                ..VectorRun::default()
-            }
+    };
+    let late = || {
+        tracing::warn!(
+            timeout_ms = u64::try_from(limit.as_millis()).unwrap_or(u64::MAX),
+            "векторный канал не уложился в срок (search.vector_timeout_ms или остаток срока \
+             сбора /recall): ответ только из FTS"
+        );
+        VectorRun {
+            failed: Some(DegradedReason::VectorTimeout),
+            ..VectorRun::default()
         }
+    };
+    if limit.is_zero() {
+        return late();
     }
+    tokio::time::timeout(limit, run)
+        .await
+        .unwrap_or_else(|_| late())
 }
 
 /// Векторный канал сервера: эмбеддер и индекс из [`IndexRuntime`].
@@ -2692,7 +2723,17 @@ pub async fn search(
     origin: Option<Extension<McpOrigin>>,
     body: Result<Bytes, BytesRejection>,
 ) -> Result<Response, ApiError> {
-    search_with(state, p, headers, origin, body, None, Accounting::Normal).await
+    search_with(
+        state,
+        p,
+        headers,
+        origin,
+        body,
+        None,
+        Accounting::Normal,
+        None,
+    )
+    .await
 }
 
 /// Проба лёгкого поиска (фича `test-hooks`): запрос, длины слитых каналов и число элементов
@@ -2728,6 +2769,10 @@ pub static TEST_LIGHT_SEARCHES: std::sync::Mutex<Vec<LightProbe>> =
 /// сессии (ни касания, ни отметок выданного, ни `session_tokens`) и без учёта обращения к
 /// выжимкам кэша (`hits`, `last_used_at`); отбор и ранги — те же. [`Accounting::Normal`] —
 /// побайтово прежний поиск.
+///
+/// `until` — срок сбора вызывающего (внутренний поиск `/recall`): векторный канал не дольше
+/// остатка за вычетом запаса ([`vector_limit`]), иначе — `search.vector_timeout_ms`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn search_with(
     State(st): State<AppState>,
     p: Principal,
@@ -2736,6 +2781,7 @@ pub(crate) async fn search_with(
     body: Result<Bytes, BytesRejection>,
     light: Option<LightSearch>,
     acc: Accounting,
+    until: Option<tokio::time::Instant>,
 ) -> Result<Response, ApiError> {
     let total_t = Instant::now();
     let req: SearchReq = json_body(body)?;
@@ -2845,6 +2891,21 @@ pub(crate) async fn search_with(
         (runs, ms(t))
     };
     let vector = async {
+        // остаток срока вызывающего — в начале канала
+        let left = until.map(|u| u.saturating_duration_since(tokio::time::Instant::now()));
+        let limit = vector_limit(st.cfg.search.vector_timeout_ms, left);
+        // медленный векторный канал (фича `test-hooks`): тест запаса срока `/recall` без модели
+        #[cfg(feature = "test-hooks")]
+        {
+            let ms = st.vector_delay_ms.load(std::sync::atomic::Ordering::SeqCst);
+            if ms > 0 {
+                let slow = async move {
+                    tokio::time::sleep(Duration::from_millis(ms)).await;
+                    VectorRun::default()
+                };
+                return within(limit, slow).await;
+            }
+        }
         if !run_vector {
             return VectorRun::default();
         }
@@ -2860,11 +2921,7 @@ pub(crate) async fn search_with(
         if zam_index::attachment_window(&filter) > 0 {
             filter.no_attachments = !any_attachments(&targets).await;
         }
-        within(
-            st.cfg.search.vector_timeout_ms,
-            vector_channel(&st.index, filter, req.query.clone()),
-        )
-        .await
+        within(limit, vector_channel(&st.index, filter, req.query.clone())).await
     };
     // заметки области всех целей, ещё не прошедшие векторную индексацию (без `index: false`
     // и Human), — снимок ДО векторного запроса: воркер отмечает `indexed` только после
@@ -3931,7 +3988,7 @@ mod tests {
     }
 
     /// Срок векторного канала (аудит A21): медленный канал брошен с `vector_timeout`, быстрый и
-    /// канал без срока (0) — как есть.
+    /// канал без срока — как есть; нулевой срок — канал не запускается.
     #[tokio::test]
     async fn vector_timeout_degrades_to_fts() {
         let slow = |ms: u64| async move {
@@ -3942,14 +3999,47 @@ mod tests {
                 ..VectorRun::default()
             }
         };
-        let r = within(100, slow(10_000)).await;
+        let ms = Duration::from_millis;
+        let r = within(Some(ms(100)), slow(10_000)).await;
         assert_eq!(r.failed, Some(DegradedReason::VectorTimeout));
         assert!(r.hits.is_none() && r.dense.is_none() && r.embed_ms.is_none());
-        let r = within(5000, slow(10)).await;
+        let r = within(Some(ms(5000)), slow(10)).await;
         assert!(r.failed.is_none() && r.hits.is_some());
-        let r = within(0, slow(150)).await;
+        let r = within(None, slow(150)).await;
         assert!(r.failed.is_none() && r.hits.is_some());
+        let started = std::sync::atomic::AtomicBool::new(false);
+        let r = within(Some(Duration::ZERO), async {
+            started.store(true, std::sync::atomic::Ordering::SeqCst);
+            slow(0).await
+        })
+        .await;
+        assert_eq!(r.failed, Some(DegradedReason::VectorTimeout));
+        assert!(!started.load(std::sync::atomic::Ordering::SeqCst));
         assert_eq!(DegradedReason::VectorTimeout.as_str(), "vector_timeout");
+    }
+
+    /// M8.9 T11, раунд правок 1 (I1): срок векторов внутреннего поиска `/recall` — меньший из
+    /// `search.vector_timeout_ms` и остатка срока сбора за вычетом запаса (500 мс или 20 %
+    /// остатка, что больше); явный поиск — `search.vector_timeout_ms` (0 — без срока).
+    #[test]
+    fn vector_limit_keeps_recall_reserve() {
+        let ms = Duration::from_millis;
+        assert_eq!(vector_limit(15_000, None), Some(ms(15_000)));
+        assert_eq!(vector_limit(0, None), None);
+        // хук запроса: остаток 9,9 с — запас 20 % (1980 мс)
+        assert_eq!(vector_limit(15_000, Some(ms(9_900))), Some(ms(7_920)));
+        // остаток 2 с — запас 500 мс (20 % меньше)
+        assert_eq!(vector_limit(15_000, Some(ms(2_000))), Some(ms(1_500)));
+        // срок конфигурации меньше остатка — он
+        assert_eq!(vector_limit(3_000, Some(ms(9_900))), Some(ms(3_000)));
+        // без срока конфигурации — остаток за вычетом запаса
+        assert_eq!(vector_limit(0, Some(ms(10_000))), Some(ms(8_000)));
+        // остаток не больше запаса — на векторы времени нет
+        assert_eq!(vector_limit(15_000, Some(ms(400))), Some(Duration::ZERO));
+        assert_eq!(
+            vector_limit(15_000, Some(Duration::ZERO)),
+            Some(Duration::ZERO)
+        );
     }
 
     #[test]

@@ -2002,7 +2002,8 @@ async fn recall_p95_under_budget() {
             "RECALL-BENCH {label}: обработчик p50 {s50:.1} мс, p95 {s95:.1} мс; \
              с маршрутизацией p50 {w50:.1} мс, p95 {w95:.1} мс"
         );
-        // бюджет сервера (§10.3): 200 мс
+        // бюджет скорости обработчика (§10.3): p95 не больше 200 мс — цель замера, а не срок
+        // сбора (`recall.timeout_ms` здесь 60 000 явно: срок не обрывает замер)
         assert!(s95 <= 200.0, "{label}: p95 {s95:.1} мс");
     }
 }
@@ -3892,6 +3893,65 @@ fn has_timeout_warning(j: &Value) -> bool {
     j["warnings"]
         .as_array()
         .is_some_and(|w| w.contains(&json!("recall timeout")))
+}
+
+/// Задержка векторного канала поиска (тестовая точка `vector_delay_ms`), снимается при выходе.
+struct VectorDelay<'a>(&'a Api);
+
+impl<'a> VectorDelay<'a> {
+    fn set(a: &'a Api, ms: u64) -> Self {
+        a.st.vector_delay_ms
+            .store(ms, std::sync::atomic::Ordering::SeqCst);
+        VectorDelay(a)
+    }
+}
+
+impl Drop for VectorDelay<'_> {
+    fn drop(&mut self) {
+        self.0
+            .st
+            .vector_delay_ms
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// M8.9 T11, раунд правок 1 (I1): векторный канал отвечает дольше срока сбора (30 с при сроке
+/// 4 с и `search.vector_timeout_ms` 15 с) — `prompt` отдаёт подсказки из FTS в пределах срока,
+/// без `recall timeout`: срок векторов внутреннего поиска — остаток срока сбора за вычетом запаса
+/// (800 мс при 4 с). Срок 4 с — с запасом на полный прогон под нагрузкой.
+#[tokio::test]
+async fn prompt_slow_vectors_answer_from_fts_in_time() {
+    let a = api("recall-slow-vectors", |c| {
+        c.recall.timeout_ms = 4000;
+        c.recall.max_timeout_ms = 4000;
+        c.search.vector_timeout_ms = 15_000;
+    })
+    .await;
+    for i in 0..3 {
+        insight(
+            &a,
+            &a.token,
+            "knowledge",
+            &format!("Квазар и пульсар, заметка {i}"),
+            &format!("Квазар светит ярче галактики, случай {i}."),
+            "discovery",
+        )
+        .await;
+    }
+    let _v = VectorDelay::set(&a, 30_000);
+    let t = Instant::now();
+    let j = ok(
+        &a,
+        &a.token,
+        Some("sv1"),
+        json!({"event": "prompt", "prompt": "почему квазар светит", "timeout_ms": 4000}),
+    )
+    .await;
+    let waited = t.elapsed();
+    assert!(!has_timeout_warning(&j), "{j}");
+    assert!(!ids(&j).is_empty(), "подсказки из FTS: {j}");
+    // срок сбора 4 с и запас на HTTP; векторы (30 с) не ждали
+    assert!(waited.as_millis() < 5000, "{waited:?}");
 }
 
 /// CR-7 (§17 п. 25): шаг сбора задержан на 400 мс — со сроком сервера 200 мс дайджест неполный

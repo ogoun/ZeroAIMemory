@@ -576,6 +576,46 @@ fn list_retries_transient_failures() {
     ));
 }
 
+/// M8.9 T11, раунд правок 1 (m5): круг повторов — не дольше потолка. GitHub принимает соединение
+/// и молчит: попытка урезана остатком круга (2 с вместо 60 с), после неё повтора нет — пауза и
+/// попытка в остаток не помещаются; одно соединение. Потолки — 5 мин и 50 с (у «Проверить сейчас»).
+#[test]
+fn list_round_capped() {
+    assert_eq!(releases::ROUND_MAX, Duration::from_secs(300));
+    assert_eq!(releases::ROUND_MANUAL, Duration::from_secs(50));
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    l.set_nonblocking(true).unwrap();
+    let accepted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = std::sync::Arc::clone(&accepted);
+    // соединения держатся открытыми без ответа 15 с, затем поток уходит
+    let hold = std::thread::spawn(move || {
+        let t = std::time::Instant::now();
+        let mut open = Vec::new();
+        while t.elapsed() < Duration::from_secs(15) {
+            match l.accept() {
+                Ok((s, _)) => {
+                    seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    open.push(s);
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+    });
+    let t = std::time::Instant::now();
+    let r = releases::list_within(
+        &format!("http://{addr}"),
+        REPO,
+        None,
+        Duration::from_secs(2),
+    );
+    let took = t.elapsed();
+    assert!(matches!(r, Err(ReleasesError::Http(_))), "{r:?}");
+    assert!(took < Duration::from_secs(10), "{took:?}");
+    assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 1);
+    hold.join().unwrap();
+}
+
 /// Проверка по кнопке не чаще раза в 60 с (`CheckError::TooSoon`, в API — 429); выключенная
 /// `[update] check = false` — `CheckError::Disabled` без запроса.
 #[tokio::test]

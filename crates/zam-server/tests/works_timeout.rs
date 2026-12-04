@@ -2,7 +2,8 @@
 //! не теряется из-за срока): первый срок — один повтор с удвоенным сроком (не больше 3600 с),
 //! второй срок подряд у того же обращения — как `unavailable` (зависшая модель останавливает
 //! запуск по `UNAVAILABLE_STOP`, медленная — нет). В журнале отправок — строка `timeout`, в аудите —
-//! `works.model.timeout_retry`.
+//! `works.model.timeout_retry`. У ночи срок попытки — не дольше остатка окна, после окна повтора
+//! нет (раунд правок 1, I2).
 //!
 //! Подставная модель — `common::mock_model` на `127.0.0.1` (`[works] allow_loopback = true`).
 //! Срок обращения — 1 с (тестовая точка `works::exec::test_hooks`, общая для процесса: у всех
@@ -16,6 +17,7 @@ use common::api::{Api, Resp, api, ok};
 use common::mock_model::{MockModel, MockReply};
 use serde_json::{Value, json};
 use zam_core::Id;
+use zam_server::config::ServerConfig;
 use zam_server::works::NightCtx;
 use zam_server::works::exec::{self, ModelOutcome, Payload, PayloadItem, RunKey};
 use zam_server::works::model::{CallClass, CallError};
@@ -175,4 +177,73 @@ async fn hung_model_second_timeout_is_unavailable() {
     assert_eq!(run(&a, rk).await.unwrap_err().class, CallClass::Unavailable);
     assert_eq!(m.count(), 4, "три unavailable за запуск — стоп");
     assert_eq!(audits(&a, "works.model.timeout_retry").await.len(), 1);
+}
+
+/// Конфигурация с ночью, окно которой началось 10 минут назад (часы не замораживаются), и сама
+/// ночь.
+fn night_now(c: &mut ServerConfig) -> RunKey {
+    let now = jiff::Timestamp::now();
+    let start = (now - jiff::SignedDuration::from_mins(10)).to_zoned(jiff::tz::TimeZone::UTC);
+    c.works.at = format!("{:02}:{:02}", start.hour(), start.minute());
+    c.works.tz = "UTC".into();
+    c.works.window_min = 720;
+    let (night, _, _) = zam_server::schedule::night_window(
+        now,
+        c.works.at_hm(),
+        &jiff::tz::TimeZone::UTC,
+        c.works.window_min,
+    )
+    .expect("сейчас — в окне ночи");
+    RunKey::Night(night)
+}
+
+/// Подмена конца окна ночи (`set_night_end`), снимается при выходе из теста.
+struct NightEnd;
+
+impl Drop for NightEnd {
+    fn drop(&mut self) {
+        exec::test_hooks::set_night_end(None);
+    }
+}
+
+/// Ночь (раунд правок 1, I2): окно кончается через 1,6 с после первого запроса. Первая попытка —
+/// срок 1 с (ответ через 2,5 с), повтор с удвоенным сроком 2 с урезан остатком окна (≈ 0,6 с):
+/// ответ через 1,8 с не дождались — строка `aborted`, третьего запроса нет, итог `aborted`
+/// (остаток — следующей ночью). Без урезания повтор дождался бы ответа (`ok`). Конец окна —
+/// тестовая точка (у `window_min` шаг — минута), ставится после первого запроса: подготовка
+/// пакета под нагрузкой не съедает окно.
+#[tokio::test]
+async fn night_window_end_cuts_retry() {
+    let m = MockModel::start();
+    m.push(ok_reply().delay(Duration::from_millis(2500)));
+    m.push(ok_reply().delay(Duration::from_millis(1800)));
+    short_waits();
+    let mut rk = None;
+    let a = api("works-timeout-night", |c| {
+        c.works.allow_loopback = true;
+        rk = Some(night_now(c));
+    })
+    .await;
+    let rk = rk.unwrap();
+    connect(&a, &m).await;
+    let _end = NightEnd;
+    let (r, ()) = tokio::join!(run(&a, rk), async {
+        // запроса нет за 30 с — пакет кончился раньше: проверки ниже покажут, чем
+        for _ in 0..6000 {
+            if m.count() >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        exec::test_hooks::set_night_end(Some(
+            jiff::Timestamp::now() + jiff::SignedDuration::from_millis(1600),
+        ));
+    });
+    assert_eq!(r.unwrap_err().class, CallClass::Aborted);
+    assert_eq!(m.count(), 2, "после конца окна повтора нет");
+    assert_eq!(outcomes(&a, rk).await, ["timeout", "aborted"]);
+    assert_eq!(audits(&a, "works.model.timeout_retry").await.len(), 1);
+    // окно кончилось — следующий пакет той же ночи без запроса
+    assert_eq!(run(&a, rk).await.unwrap_err().class, CallClass::Aborted);
+    assert_eq!(m.count(), 2);
 }

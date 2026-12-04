@@ -291,6 +291,12 @@ pub async fn run_with(
         );
     }
     service::check_stop_timeout(&mode, state.cfg.qdrant.shutdown_flush_wait_ms).await;
+    service::check_update_stop_timeout(
+        &mode,
+        state.cfg.update.start_timeout_s,
+        crate::update::job::Setup::running(state.config_file.as_deref()),
+    )
+    .await;
     tracing::info!(addr = %listener.local_addr()?, version = state.version, "zam-server запущен");
     // действующие веса поиска и пороги чанкинга (секретов нет): по ним eval записывает
     // итоговую конфигурацию прогона

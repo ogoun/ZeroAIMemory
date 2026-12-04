@@ -160,12 +160,20 @@ pub fn update_unit_paths(name: &str) -> (PathBuf, PathBuf) {
     )
 }
 
-/// Срок остановки помощника обновления (`TimeoutStopSec` юнита `<имя>-update.service`, M8.9 T11):
-/// `max(30 мин, start_timeout_s + 15 мин)`. Остановленный посреди замены помощник откатывает файлы
-/// и ждёт `/health` прежней версии до `[update] start_timeout_s` — итог должен успеть записаться
-/// до SIGKILL; 15 мин — на возврат файлов, откат баз и запись итога.
+/// Запас срока остановки помощника сверх ожидания `/health` и отката баз — на возврат файлов по
+/// описи, запуск службы и запись итога.
+pub const UPDATE_STOP_SPARE: Duration = Duration::from_secs(5 * 60);
+
+/// Срок остановки помощника обновления (`TimeoutStopSec` юнита `<имя>-update.service`, M8.9 T11,
+/// раунд правок 1): `start_timeout_s` + предел отката баз (`ROLLBACK_DBS_LIMIT`, 60 мин) +
+/// [`UPDATE_STOP_SPARE`] (5 мин); по умолчанию (`start_timeout_s` 900) — 80 мин. Остановленный
+/// посреди замены помощник откатывает файлы и базы (дочерний `zam-server rollback` — до 60 мин) и
+/// ждёт `/health` прежней версии до `[update] start_timeout_s` — итог должен успеть записаться до
+/// SIGKILL: срок поднят под худший случай отката, а не урезан.
 pub fn update_stop_timeout(start_timeout_s: u64) -> Duration {
-    Duration::from_secs(1800).max(Duration::from_secs(start_timeout_s.saturating_add(900)))
+    Duration::from_secs(start_timeout_s)
+        .saturating_add(crate::update::apply::ROLLBACK_DBS_LIMIT)
+        .saturating_add(UPDATE_STOP_SPARE)
 }
 
 /// Юниты помощника обновления (M8.9 §5.1, **[решение исполнителя M8.9]**) из шаблонов комплекта:
@@ -327,19 +335,28 @@ pub fn unit_from_cgroup(cgroup: &str) -> Option<String> {
 pub(super) fn probe_own_timeout() -> Option<Result<Duration, String>> {
     let cg = std::fs::read_to_string("/proc/self/cgroup").ok()?;
     let unit = unit_from_cgroup(&cg)?;
-    Some((|| {
-        let out = std::process::Command::new("systemctl")
-            .args(["show", "-p", "TimeoutStopUSec", "--value", &unit])
-            .output()
-            .map_err(|e| format!("systemctl: {e}"))?;
-        let v = String::from_utf8_lossy(&out.stdout);
-        parse_timespan(&v).ok_or_else(|| format!("TimeoutStopUSec {unit}: «{}»", v.trim()))
-    })())
+    Some(probe_unit_timeout(&unit))
 }
 
 #[cfg(not(unix))]
 pub(super) fn probe_own_timeout() -> Option<Result<Duration, String>> {
     None
+}
+
+/// `TimeoutStopUSec` юнита `unit` по `systemctl show` (с учётом drop-in).
+#[cfg(unix)]
+pub(super) fn probe_unit_timeout(unit: &str) -> Result<Duration, String> {
+    let out = std::process::Command::new("systemctl")
+        .args(["show", "-p", "TimeoutStopUSec", "--value", unit])
+        .output()
+        .map_err(|e| format!("systemctl: {e}"))?;
+    let v = String::from_utf8_lossy(&out.stdout);
+    parse_timespan(&v).ok_or_else(|| format!("TimeoutStopUSec {unit}: «{}»", v.trim()))
+}
+
+#[cfg(not(unix))]
+pub(super) fn probe_unit_timeout(unit: &str) -> Result<Duration, String> {
+    Err(format!("{unit}: systemd — только Linux"))
 }
 
 #[cfg(unix)]
@@ -620,8 +637,8 @@ mod tests {
 
     /// M8.9 §5.1: юниты помощника обновления — имена от имени службы, запрос в каталоге данных,
     /// `update apply … --request`, oneshot на 3 ч, на откат при остановке — `start_timeout_s` +
-    /// 15 мин, не меньше 30 мин (M8.9 T11; SIGTERM — только помощнику); экранирование — как у
-    /// юнита службы.
+    /// откат баз 60 мин + 5 мин (M8.9 T11, раунд правок 1; SIGTERM — только помощнику);
+    /// экранирование — как у юнита службы.
     #[test]
     fn update_units_render() {
         let (path, service) = render_update_units(
@@ -646,8 +663,8 @@ mod tests {
              /etc/zeroaimemory/config.toml --service zam-x --request",
             "TimeoutStartSec=3h",
             // сигнал посреди замены: время на откат (ожидание /health прежней версии до
-            // start_timeout_s и 15 мин запаса, не меньше 30 мин), SIGTERM — только помощнику
-            "TimeoutStopSec=1800",
+            // start_timeout_s, откат баз до 60 мин и 5 мин запаса), SIGTERM — только помощнику
+            "TimeoutStopSec=4800",
             "KillMode=mixed",
         ] {
             assert!(service.lines().any(|l| l == want), "{want}\n{service}");
@@ -724,12 +741,17 @@ mod tests {
             7200,
         )
         .unwrap();
-        assert!(long.lines().any(|l| l == "TimeoutStopSec=8100"), "{long}");
-        assert_eq!(update_stop_timeout(60), Duration::from_secs(1800));
-        assert_eq!(update_stop_timeout(900), Duration::from_secs(1800));
-        assert_eq!(update_stop_timeout(901), Duration::from_secs(1801));
+        assert!(long.lines().any(|l| l == "TimeoutStopSec=11100"), "{long}");
+        assert_eq!(update_stop_timeout(60), Duration::from_secs(3960));
+        // умолчание `start_timeout_s` (15 мин) — 80 мин
+        let def = crate::config::ServerConfig::default()
+            .update
+            .start_timeout_s;
+        assert_eq!(def, 900);
+        assert_eq!(update_stop_timeout(def), Duration::from_secs(80 * 60));
+        assert_eq!(update_stop_timeout(901), Duration::from_secs(4801));
         // шаблоны комплекта — с тем же сроком и видом, что в спецификации (ручная установка без
-        // `service install` — 30 мин при `start_timeout_s` до 900)
+        // `service install` — 80 мин при умолчании `start_timeout_s`)
         assert!(
             UPDATE_SERVICE_TEMPLATE
                 .lines()
@@ -738,7 +760,7 @@ mod tests {
         assert!(
             UPDATE_SERVICE_TEMPLATE
                 .lines()
-                .any(|l| l == "TimeoutStopSec=30min")
+                .any(|l| l == "TimeoutStopSec=80min")
         );
         assert!(
             UPDATE_PATH_TEMPLATE

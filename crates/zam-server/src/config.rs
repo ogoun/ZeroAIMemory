@@ -794,7 +794,8 @@ pub struct ReadSection {
     pub focus_min_tokens: usize,
     /// Срок эмбеддинга запроса и чтения векторов листов, мс; вышел — фокус по лексике
     /// (1..=10000, по умолчанию 1000; M8.9 T11). Срок вызова — это × число различных `focus`, не
-    /// больше `focus_timeout_max_ms`.
+    /// больше `focus_timeout_max_ms`. Явно задан только потолок — умолчание не выше него (старый
+    /// конфиг с потолком меньше 1000 мс не ломает старт).
     pub focus_timeout_ms: u64,
     /// Потолок срока вызова фокуса, мс (1..=10000, не меньше `focus_timeout_ms`, по умолчанию
     /// 3000; M8.9 T11).
@@ -2165,6 +2166,19 @@ pub enum ConfigError {
     Hash(String),
 }
 
+/// Явно задан только потолок `read.focus_timeout_max_ms` (`given` — ключ секции `[read]` задан
+/// явно), и он допустим — умолчание `focus_timeout_ms` не выше него: конфиг до M8.9 с потолком
+/// меньше нынешнего умолчания срока (1000 мс) проходит проверку, сервер стартует. Оба ключа
+/// явно — как заданы (проверка [`ReadSection::validate`]).
+fn cap_read_focus_default(read: &mut ReadSection, given: impl Fn(&str) -> bool) {
+    if given("focus_timeout_max_ms")
+        && !given("focus_timeout_ms")
+        && (1..=10_000).contains(&read.focus_timeout_max_ms)
+    {
+        read.focus_timeout_ms = read.focus_timeout_ms.min(read.focus_timeout_max_ms);
+    }
+}
+
 /// Собирает конфигурацию: умолчания, файл, окружение, CLI.
 pub fn load(
     file: Option<&Path>,
@@ -2238,6 +2252,8 @@ pub fn load(
     }
 
     let defaults = merged.clone();
+    // ключи, заданные явно (файл, окружение, CLI): умолчания, зависящие от других ключей
+    let given: Vec<Vec<String>> = leaves.iter().map(|l| l.0.clone()).collect();
     for (path, source, mut value, raw) in leaves {
         // Пустая таблица известной секции ничего не меняет.
         if path.is_empty()
@@ -2277,6 +2293,11 @@ pub fn load(
                 message: e.message().to_string(),
             })?;
     cfg.server.base_path = normalize_base_path(&cfg.server.base_path);
+    cap_read_focus_default(&mut cfg.read, |key| {
+        given
+            .iter()
+            .any(|p| p.len() == 2 && p[0] == "read" && p[1] == key)
+    });
     cfg.ml.validate()?;
     cfg.index.validate()?;
     cfg.search.validate()?;
@@ -4098,6 +4119,29 @@ master_key = \"x\"
     fn read_focus_timeout_defaults() {
         let r = load(None, &[], &Default::default()).unwrap().read;
         assert_eq!((r.focus_timeout_ms, r.focus_timeout_max_ms), (1000, 3000));
+    }
+
+    /// M8.9 T11, раунд правок 1 (m1): явно задан только потолок фокуса ниже умолчания срока —
+    /// срок по умолчанию урезается до потолка, конфиг проходит; потолок выше
+    /// умолчания — умолчание как есть; оба ключа явно и срок выше потолка — ошибка, как прежде.
+    #[test]
+    fn read_focus_default_capped_by_explicit_max() {
+        let focus = |c: ServerConfig| (c.read.focus_timeout_ms, c.read.focus_timeout_max_ms);
+        let only_max = vec![env("ZAM_READ__FOCUS_TIMEOUT_MAX_MS", "500")];
+        let c = load(None, &only_max, &Default::default()).unwrap();
+        assert_eq!(focus(c), (500, 500));
+        let high = vec![env("ZAM_READ__FOCUS_TIMEOUT_MAX_MS", "5000")];
+        let c = load(None, &high, &Default::default()).unwrap();
+        assert_eq!(focus(c), (1000, 5000));
+        let both = vec![
+            env("ZAM_READ__FOCUS_TIMEOUT_MS", "800"),
+            env("ZAM_READ__FOCUS_TIMEOUT_MAX_MS", "500"),
+        ];
+        let e = load(None, &both, &Default::default()).unwrap_err();
+        assert!(
+            matches!(&e, ConfigError::Invalid { key, .. } if key == "read.focus_timeout_max_ms"),
+            "{e}"
+        );
     }
 
     #[test]

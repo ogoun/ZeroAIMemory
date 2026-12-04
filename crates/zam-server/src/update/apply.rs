@@ -37,13 +37,14 @@
 //! ([`execute`] ловит её и доводит задачу: файлы заменены — возврат по описи и запуск, служба
 //! остановлена — запуск) и при сигнале остановки (Unix: SIGTERM, SIGINT, SIGHUP — `systemctl
 //! stop`, выключение системы, Ctrl+C): обработчик только ставит флаг, помощник проверяет его на
-//! каждом шаге, в ожидании загрузки и `/health`, после остановки и запуска службы и между файлами
-//! замены — и идёт тем же путём, что после паники, итог `failed` «прервано сигналом …». Сам откат
-//! сигналом не прерывается: повторный сигнал помощника не завершает, дочерние процессы
-//! (`systemctl`, `service install`, `zam-server rollback`) идут в своей группе процессов
-//! (`crate::service::children_in_own_group`) — Ctrl+C и обрыв SSH их не задевают; под systemd
-//! юнит помощника даёт на откат `TimeoutStopSec` не меньше `start_timeout_s` + 15 мин
-//! (`KillMode=mixed`, `crate::service::systemd::update_stop_timeout`). Строки хода в stderr при
+//! каждом шаге, в ожидании запроса выпуска, загрузки и `/health`, после остановки и запуска
+//! службы и между файлами замены — и идёт тем же путём, что после паники, итог `failed`
+//! «прервано сигналом …». Сам откат сигналом не прерывается: повторный сигнал помощника не
+//! завершает, дочерние процессы (`systemctl`, `service install`, `zam-server rollback`) идут в
+//! своей группе процессов (`crate::service::children_in_own_group`) — Ctrl+C и обрыв SSH их не
+//! задевают; под systemd юнит помощника даёт на откат `TimeoutStopSec` = `start_timeout_s` +
+//! предел отката баз ([`ROLLBACK_DBS_LIMIT`]) + 5 мин (`KillMode=mixed`,
+//! `crate::service::systemd::update_stop_timeout`). Строки хода в stderr при
 //! оборванном терминале не роняют помощника (ошибка записи пропускается). Путь описи
 //! отката (`rollback.json`) — в пояснении шага `installing`. Перед остановкой службы проверяется
 //! место: новые файлы, копия заменяемых и запас ([`space_plan`]). Итоговая запись `status.json`
@@ -314,7 +315,7 @@ pub fn health_check(url: &str) -> impl Fn(&Version) -> bool + use<> {
 /// зависания — FIFO или зависшая сетевая ФС вместо файла базы, замок, который не отпускается.
 /// Обычный откат даже большой базы (копия миграции переименовывается на место) укладывается с
 /// большим запасом. По истечении процесс убивается, итог задачи — отказ с этим сроком.
-const ROLLBACK_DBS_LIMIT: Duration = Duration::from_secs(60 * 60);
+pub(crate) const ROLLBACK_DBS_LIMIT: Duration = Duration::from_secs(60 * 60);
 
 /// Итог дочернего процесса со сроком ([`output_within`]): `status` — `None`, если процесс не
 /// уложился и убит; вывод — что успел написать.
@@ -1396,7 +1397,15 @@ impl Helper<'_> {
             JobState::Downloading,
             format!("выпуск v{target} на GitHub ({})", cfg.repo),
         )?;
-        let rel = releases::by_tag(&cfg.api_url, &cfg.repo, target)
+        // в своём потоке с опросом сигнала, как загрузка: круг повторов — до 5 мин, сигнал
+        // прерывает шаг сразу (служба ещё не тронута — отказ без отката)
+        let (api, repo, v) = (cfg.api_url.clone(), cfg.repo.clone(), target.clone());
+        let rel = self
+            .polled(
+                &format!("запрос выпуска v{target} на GitHub"),
+                deadline,
+                move || releases::by_tag(&api, &repo, &v),
+            )?
             .map_err(|e| format!("выпуск v{target}: {e}"))?;
         let flavor = super::flavor(&self.env.install_dir);
         let name = releases::asset_name(target, PLATFORM, flavor);
@@ -1528,14 +1537,25 @@ impl Helper<'_> {
     /// загрузки по сроку и сигналу не ждётся (обрывается выходом помощника).
     fn fetch(&self, url: &str, dest: &Path, size: u64, deadline: Instant) -> Step<()> {
         let (u, d) = (url.to_string(), dest.to_path_buf());
+        self.polled(&format!("загрузка {url}"), deadline, move || {
+            zam_fetch::download_with_retry(&u, &d, Some(size), &zam_fetch::DOWNLOAD_RETRY_PAUSES)
+        })?
+        .map_err(|e| Stop::Fail(e.to_string()))
+    }
+
+    /// Блокирующий шаг `f` подготовки (запрос выпуска, загрузка) в своём потоке, с фоновым ходом
+    /// ([`Beat`]) и опросом флага сигнала раз в [`POLL`]: сигнал — [`Stop::Signal`] сразу (поток
+    /// дорабатывает впустую, служба ещё не тронута), срок `deadline` вышел или поток кончился без
+    /// итога — отказ «`what`: не уложилось в … мин».
+    fn polled<T: Send + 'static>(
+        &self,
+        what: &str,
+        deadline: Instant,
+        f: impl FnOnce() -> T + Send + 'static,
+    ) -> Step<T> {
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(zam_fetch::download_with_retry(
-                &u,
-                &d,
-                Some(size),
-                &zam_fetch::DOWNLOAD_RETRY_PAUSES,
-            ));
+            let _ = tx.send(f());
         });
         let _b = self.beat();
         loop {
@@ -1544,11 +1564,11 @@ impl Helper<'_> {
             }
             let left = deadline.saturating_duration_since(Instant::now());
             match rx.recv_timeout(left.min(POLL)) {
-                Ok(r) => return r.map_err(|e| Stop::Fail(e.to_string())),
+                Ok(r) => return Ok(r),
                 Err(RecvTimeoutError::Timeout) if Instant::now() < deadline => {}
                 Err(_) => {
                     return Err(Stop::Fail(format!(
-                        "загрузка {url} не уложилась в {} мин",
+                        "{what}: не уложилось в {} мин",
                         PREPARE_LIMIT.as_secs() / 60
                     )));
                 }

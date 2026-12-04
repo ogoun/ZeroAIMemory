@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use common::fake_github::{FakeGithub, FakeRelease, REPO, sha256_hex};
+use common::fake_github::{FakeGithub, FakeRelease, FakeReply, REPO, sha256_hex};
 use serde_json::json;
 use zam_core::version::{PLATFORM, Version, parse};
 use zam_server::update::apply::{self, ApplyArgs, Outcome, Source};
@@ -778,6 +778,56 @@ fn apply_signal_before_replace_restarts_service() {
     // остановлена один раз, запущена снова прежней версией
     assert_eq!(ctl.stops(), 1);
     assert_eq!(*ctl.started.lock().unwrap(), vec![OLD]);
+    ctl.kill();
+}
+
+/// M8.9 T11, раунд правок 1 (m5): сигнал остановки, пока помощник спрашивает выпуск на GitHub
+/// (API отвечает 503 — круг повторов с паузами 2, 5 и 10 с), прерывает шаг сразу: запрос идёт в
+/// своём потоке, флаг опрашивается раз в 0,5 с. Итог `failed` «прервано сигналом SIGTERM», служба
+/// не тронута (ни остановки, ни запуска), файлы прежние.
+#[test]
+fn apply_signal_during_release_lookup() {
+    let gh = FakeGithub::start();
+    gh.set_releases(vec![release(NEW)]);
+    gh.set_override(Some(FakeReply {
+        status: 503,
+        headers: vec![("content-type".into(), "application/json".into())],
+        body: br#"{"message":"try later"}"#.to_vec(),
+    }));
+    let st = Stand::new("signal-lookup", &gh);
+    let flag = Arc::new(AtomicI32::new(0));
+    let ctl = TestCtl::new(&st, NewStart::Ok);
+    let health = st.health();
+    st.request(NEW, json!({}));
+    let mut args = st.args(Source::Request);
+    args.interrupt = Some(Arc::clone(&flag));
+    let (got, signalled, asked) = std::thread::scope(|s| {
+        // сигнал — когда помощник уже спросил выпуск (первый ответ 503, дальше пауза 2 с)
+        let raiser = s.spawn(|| {
+            let t = Instant::now();
+            while gh.count() == 0 && t.elapsed() < Duration::from_secs(120) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            flag.store(SIGTERM, Ordering::SeqCst);
+            Instant::now()
+        });
+        let got = apply::run(&args, &ctl, &health);
+        // запросов к API к концу шага: без опроса сигнала помощник дождался бы всех четырёх
+        let asked = gh.count();
+        (got, raiser.join().unwrap(), asked)
+    });
+    let after_signal = signalled.elapsed();
+    let log = read(&st.update_dir().join(job::LOG_FILE));
+    assert_eq!(got.state, JobState::Failed, "{got:?}\n{log}");
+    let e = got.error.clone().unwrap();
+    assert!(e.starts_with("прервано сигналом SIGTERM"), "{e}");
+    // без опроса шаг ждал бы весь круг повторов (17 с пауз и четыре запроса); время — от сигнала:
+    // подготовка стенда под общим прогоном занимает десятки секунд
+    assert!(asked < 4, "запросов к API: {asked}");
+    assert!(after_signal < Duration::from_secs(10), "{after_signal:?}");
+    assert_eq!(ctl.stops(), 0);
+    assert!(ctl.started.lock().unwrap().is_empty());
+    assert_eq!(read(&sidecar(&st.install)).trim(), OLD);
     ctl.kill();
 }
 

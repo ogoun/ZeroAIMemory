@@ -9,7 +9,10 @@
 //!   прошлой попытки любой проверки, фоновой или ручной ([`CheckError::TooSoon`], в API — 429)
 //!   **[решение исполнителя M8.9]**: интервал бережёт лимит GitHub (60 запросов в час без токена);
 //!   часы, ушедшие назад, проверку не блокируют. `check = false` — [`CheckError::Disabled`].
-//!   Проверки идут по одной (замок): ручная во время фоновой ждёт её и получает `TooSoon`.
+//!   Проверки идут по одной (замок): ручная во время фоновой ждёт её не дольше
+//!   [`MANUAL_LOCK_WAIT`] и получает `TooSoon`. Ручная проверка синхронна (ответ — её итог): круг
+//!   повторов запроса у неё — до [`releases::ROUND_MANUAL`] (50 с), у фоновой — до
+//!   [`releases::ROUND_MAX`] (5 мин); запрос администратора не держится дольше минуты.
 //! - **Запрос** — [`releases::list`] в блокирующем потоке с прошлым `ETag`: 304 оставляет прежний
 //!   итог. Лимит GitHub — ошибка со временем сброса; до сброса (не дальше [`RATE_LIMIT_MAX_WAIT`]
 //!   от ответа) проверки в сеть не ходят, ручная отвечает прежним итогом.
@@ -37,6 +40,9 @@ use crate::config::UpdateSection;
 
 /// Задержка первой фоновой проверки после старта (§4).
 pub const FIRST_CHECK: Duration = Duration::from_secs(120);
+/// «Проверить сейчас» ждёт идущую проверку не дольше (затем [`CheckError::TooSoon`]): вместе с
+/// кругом [`releases::ROUND_MANUAL`] запрос администратора укладывается в минуту.
+pub const MANUAL_LOCK_WAIT: Duration = Duration::from_secs(5);
 /// «Проверить сейчас» — не чаще (§5.4).
 pub const MANUAL_GAP: SignedDuration = SignedDuration::from_secs(60);
 /// Дальше этого от ответа сброс лимита не ждём **[решение исполнителя M8.9]**: лимит GitHub
@@ -50,8 +56,8 @@ pub enum CheckError {
     /// `[update] check = false`.
     #[error("проверка выпусков выключена: [update] check = false")]
     Disabled,
-    /// Прошлая проверка — меньше [`MANUAL_GAP`] назад.
-    #[error("проверка выпусков была меньше минуты назад: повторите позже")]
+    /// Прошлая проверка — меньше [`MANUAL_GAP`] назад или ещё идёт дольше [`MANUAL_LOCK_WAIT`].
+    #[error("проверка выпусков была меньше минуты назад или идёт сейчас: повторите позже")]
     TooSoon,
 }
 
@@ -231,13 +237,17 @@ impl UpdateChecker {
     }
 
     /// «Проверить сейчас»: проверка и итог; выключена — [`CheckError::Disabled`], прошлая попытка
-    /// меньше [`MANUAL_GAP`] назад — [`CheckError::TooSoon`]. Ошибка запроса — в
-    /// [`CheckView::error`], не `Err`.
+    /// меньше [`MANUAL_GAP`] назад или идущая проверка не кончилась за [`MANUAL_LOCK_WAIT`] —
+    /// [`CheckError::TooSoon`]. Круг повторов запроса — до [`releases::ROUND_MANUAL`]. Ошибка
+    /// запроса — в [`CheckView::error`], не `Err`.
     pub async fn check_now(&self) -> Result<CheckView, CheckError> {
         if !self.enabled {
             return Err(CheckError::Disabled);
         }
-        let _run = self.run.lock().await;
+        // идёт фоновая проверка (круг до 5 мин) — ждать её до конца запрос не может
+        let Ok(_run) = tokio::time::timeout(MANUAL_LOCK_WAIT, self.run.lock()).await else {
+            return Err(CheckError::TooSoon);
+        };
         let last = self.state().last_attempt;
         if let Some(last) = last {
             let since = time::now().duration_since(last);
@@ -245,7 +255,7 @@ impl UpdateChecker {
                 return Err(CheckError::TooSoon);
             }
         }
-        self.check().await;
+        self.check(releases::ROUND_MANUAL).await;
         Ok(self.view())
     }
 
@@ -277,8 +287,8 @@ impl UpdateChecker {
         self.state().next_at = None;
     }
 
-    /// Одна проверка (вызывающий держит замок `run`).
-    async fn check(&self) {
+    /// Одна проверка (вызывающий держит замок `run`); `round` — потолок круга повторов запроса.
+    async fn check(&self, round: Duration) {
         let now = time::now();
         let (etag, blocked) = {
             let mut st = self.state();
@@ -299,9 +309,11 @@ impl UpdateChecker {
             return;
         }
         let (api, repo) = (self.api_url.clone(), self.repo.clone());
-        let res = tokio::task::spawn_blocking(move || releases::list(&api, &repo, etag.as_deref()))
-            .await
-            .unwrap_or_else(|e| Err(ReleasesError::Http(format!("запрос прерван: {e}"))));
+        let res = tokio::task::spawn_blocking(move || {
+            releases::list_within(&api, &repo, etag.as_deref(), round)
+        })
+        .await
+        .unwrap_or_else(|e| Err(ReleasesError::Http(format!("запрос прерван: {e}"))));
         let now = time::now();
         let mut st = self.state();
         st.checked_at = Some(now);
@@ -389,7 +401,7 @@ async fn background(me: Weak<UpdateChecker>, shutdown: ShutdownSignal) {
         tokio::select! {
             () = async {
                 let _run = c.run.lock().await;
-                c.check().await;
+                c.check(releases::ROUND_MAX).await;
             } => {}
             _ = shutdown.wait() => break,
         }
