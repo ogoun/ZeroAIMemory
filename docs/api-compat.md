@@ -659,7 +659,8 @@ recall.timeout_ms)` (`recall.max_timeout_ms` по умолчанию — 2000) �
   - `mode` — `{kind: "systemd" | "windows" | "console", service, can_apply, reason}`: `service` —
     имя службы (`null` у консоли); `can_apply = false` — кнопки нет, `reason` — почему и что
     сделать (консоль, NSSM — обновить вручную или `zam-server update apply`; служба systemd без
-    помощника — один раз `sudo zam-server service install`);
+    помощника — один раз `sudo zam-server service install`; повторять его — с теми же `--name`,
+    `--user` и `--config`, что при установке);
   - `check` — `{enabled, checked_at, next_at, error}`: последняя проверка выпусков, следующая
     фоновая (`null` — не идёт), ошибка последней проверки (прежний итог при ней сохраняется);
   - `available` — `{version, published_at, html_url, notes, asset {name, size}}` или `null`;
