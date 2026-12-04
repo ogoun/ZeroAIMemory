@@ -1,12 +1,13 @@
 // Запуск: npm run test:build (node --test, встроенная поддержка TypeScript).
 // Обновление сервера в WebUI (M8.9 §7, §5.4): порядок версий (как `zam_core::version`), пометка
 // клиента старее сервера, шаги и итог задачи, режим запуска, строка проверки выпусков, ссылка на
-// выпуск, отказ частой проверки, признак «сервер недоступен», подсказка долгой недоступности.
+// выпуск, отказ частой и идущей проверки, признак «сервер недоступен», подсказка долгой недоступности.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { ApiError } from '../src/lib/apiError.ts';
 import { byText } from '../src/lib/backups.ts';
 import {
+  CHECK_RUNNING,
   checkLine,
   clientNote,
   cmpVersion,
@@ -127,6 +128,13 @@ test('update_rate_and_unreachable', () => {
   assert.equal(rateText(42), 'Проверять выпуски можно не чаще раза в минуту: повторите через 42 с.');
   assert.equal(rateText(null), 'Проверять выпуски можно не чаще раза в минуту: повторите через минуту.');
   assert.equal(rateText(0), 'Проверять выпуски можно не чаще раза в минуту: повторите через минуту.');
+  // две причины 429 различаются по `code` тела: частая проверка и идущая (фоновая)
+  assert.equal(
+    rateText(60, 'update_check_recent'),
+    'Проверять выпуски можно не чаще раза в минуту: повторите через 60 с.',
+  );
+  assert.equal(rateText(60, 'update_check_running'), 'Проверка выпусков уже идёт: повторите через минуту.');
+  assert.equal(rateText(null, CHECK_RUNNING), 'Проверка выпусков уже идёт: повторите через минуту.');
   // сетевой сбой fetch, 502–504 — сервер недоступен (перезапуск); прочие отказы — нет
   assert.equal(unreachable(new TypeError('Failed to fetch')), true);
   for (const s of [502, 503, 504]) assert.equal(unreachable(new ApiError(s, 'x')), true);

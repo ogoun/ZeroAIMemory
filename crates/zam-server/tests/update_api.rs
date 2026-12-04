@@ -452,6 +452,8 @@ async fn admin_update_view_shape() {
         .await;
     problem(&r, StatusCode::TOO_MANY_REQUESTS, "rate-limited");
     assert!(r.headers.get(header::RETRY_AFTER).is_some());
+    // причина — машинным кодом: «была меньше минуты назад», а не «идёт другая проверка»
+    assert_eq!(r.json()["code"], "update_check_recent");
     assert_eq!(gh.count(), 1);
 
     // проверка выключена — 409

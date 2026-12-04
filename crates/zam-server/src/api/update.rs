@@ -8,7 +8,8 @@
 //!   ([`job::detect_mode`]), `job` — `status.json` рабочего каталога обновления, `clients` —
 //!   версии клиентов `zam` по машинам, недавние первыми. Время — UTC с микросекундами.
 //! - `POST /admin/update/check` → то же после проверки; чаще раза в 60 с — 429
-//!   `/problems/rate-limited` с `Retry-After`; `[update] check = false` — 409
+//!   `/problems/rate-limited` с `Retry-After` и `code` [`CHECK_RECENT`]; идёт другая проверка и
+//!   не кончилась за 5 с — тоже 429, `code` [`CHECK_RUNNING`]; `[update] check = false` — 409
 //!   `/problems/update-check-disabled`.
 //! - `POST /admin/update/apply {version}` → 202 `{job}` (§5.3 шаги 1–4): задача идёт (`status.json`
 //!   не в итоговом состоянии) — 409 `/problems/update-running` с `job`, в `detail` — что идёт и
@@ -65,6 +66,11 @@ use crate::update::update_dir;
 /// `Retry-After` отказа во время остановки сервера, с.
 const STOPPING_RETRY_S: u64 = 5;
 
+/// `code` отказа 429 «Проверить сейчас»: прошлая проверка была меньше минуты назад.
+pub const CHECK_RECENT: &str = "update_check_recent";
+/// `code` отказа 429 «Проверить сейчас»: идёт другая проверка (обычно фоновая).
+pub const CHECK_RUNNING: &str = "update_check_running";
+
 /// Кто запросил обновление (`request.json`, поле `by`).
 const REQUESTED_BY: &str = "webui";
 
@@ -76,11 +82,14 @@ pub async fn view(_: AdminOnly, State(st): State<AppState>) -> Result<Json<Value
 
 /// `POST /admin/update/check`.
 pub async fn check(_: AdminOnly, State(st): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let rate = |e: &CheckError, code| ApiError::TooManyRequests {
+        detail: e.to_string(),
+        retry_after_s: u64::try_from(MANUAL_GAP.as_secs()).unwrap_or(60),
+        code: Some(code),
+    };
     let check = st.update.check_now().await.map_err(|e| match e {
-        CheckError::TooSoon => ApiError::TooManyRequests {
-            detail: e.to_string(),
-            retry_after_s: u64::try_from(MANUAL_GAP.as_secs()).unwrap_or(60),
-        },
+        CheckError::TooSoon => rate(&e, CHECK_RECENT),
+        CheckError::Running => rate(&e, CHECK_RUNNING),
         CheckError::Disabled => ApiError::UpdateCheckDisabled(format!(
             "{e}: включите её в конфигурации сервера и перезапустите его"
         )),

@@ -683,10 +683,12 @@ recall.timeout_ms)` (`recall.max_timeout_ms` по умолчанию — 30000) 
     /admin/update/check` и `POST /admin/update/apply`; таймера нет;
   - `clients` — `[{machine, version, platform, last_seen}]`, недавние первыми (см. ниже).
 - **`POST /admin/update/check`** (тела нет) → то же после проверки выпусков. Прошлая проверка
-  (фоновая или по кнопке) была меньше 60 с назад или идущая фоновая не кончилась за 5 с — 429
-  `/problems/rate-limited` с `Retry-After`; `[update] check = false` — 409
-  `/problems/update-check-disabled`. Проверка синхронная: круг повторов запроса к GitHub у неё —
-  до 50 с (у фоновой — до 5 мин), ответ — не позже чем через минуту.
+  (фоновая или по кнопке) была меньше 60 с назад — 429 `/problems/rate-limited` с `Retry-After`
+  и `code: "update_check_recent"`; идущая проверка (обычно фоновая) не кончилась за 5 с — тоже
+  429, `code: "update_check_running"` (клиент, не знающий `code`, показывает `detail`);
+  `[update] check = false` — 409 `/problems/update-check-disabled`. Проверка синхронная: круг
+  повторов запроса к GitHub у неё — до 50 с (у фоновой — до 5 мин), ответ — не позже чем через
+  минуту.
 - **`POST /admin/update/apply {version}`** → 202 `{job}` — ход задачи на момент ответа (`backup`,
   `requested` или сразу `failed` с причиной). Отказы: задача уже идёт (`job.state` не итоговое,
   зависшая — снята, см. `job` выше) — 409 `/problems/update-running` с `job`, в `detail` — что идёт

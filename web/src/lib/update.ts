@@ -91,9 +91,16 @@ export const dateOnly = (iso: string, timeZone?: string): string =>
 /** Ссылка на страницу выпуска — только `https://` (адрес приходит из ответа GitHub через сервер). */
 export const releaseUrl = (u: string): string | null => (u.startsWith('https://') ? u : null);
 
-/** Отказ 429 частой проверки (прошлая — меньше минуты назад): по `Retry-After`, если он есть. */
-export const rateText = (retryAfter: number | null): string =>
-  `Проверять выпуски можно не чаще раза в минуту: повторите через ${retryAfter ? `${retryAfter} с` : 'минуту'}.`;
+/** `code` тела 429 «Проверить сейчас»: идёт другая проверка (обычно фоновая) — сервер ждал её
+ * 5 с. */
+export const CHECK_RUNNING = 'update_check_running';
+
+/** Отказ 429 «Проверить сейчас» по `code` тела: идёт другая проверка (`CHECK_RUNNING`) — «уже
+ * идёт»; иначе частая проверка (прошлая — меньше минуты назад) — по `Retry-After`, если он есть. */
+export const rateText = (retryAfter: number | null, code: unknown = null): string =>
+  code === CHECK_RUNNING
+    ? 'Проверка выпусков уже идёт: повторите через минуту.'
+    : `Проверять выпуски можно не чаще раза в минуту: повторите через ${retryAfter ? `${retryAfter} с` : 'минуту'}.`;
 
 /** Срок одного запроса опроса страницы «Обновление», мс: повисший запрос (сервер принял
  * соединение и молчит) иначе останавливал бы опрос, и подсказка о долгой недоступности не

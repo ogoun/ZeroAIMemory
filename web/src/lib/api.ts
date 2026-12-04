@@ -1057,8 +1057,9 @@ export interface UpdateView {
 
 /** Вид страницы «Обновление»; `signal` — срок опроса (`UPDATE_REQUEST_MS`, `lib/update.ts`). */
 export const getUpdate = (signal?: AbortSignal) => call<UpdateView>('GET', 'admin/update', undefined, undefined, signal);
-/** Проверить выпуски сейчас: чаще раза в 60 с — 429 (`Retry-After`); проверка выключена — 409
- * `/problems/update-check-disabled`. */
+/** Проверить выпуски сейчас: чаще раза в 60 с — 429 (`Retry-After`, `code`
+ * `update_check_recent`); идёт другая проверка (фоновая) и не кончилась за 5 с — тоже 429, `code`
+ * `update_check_running`; проверка выключена — 409 `/problems/update-check-disabled`. */
 export const checkUpdate = () => call<UpdateView>('POST', 'admin/update/check');
 /** Обновить до доступной версии: 202 `{job}`; отказы — 400 (версия не та), 409 (`update-running`,
  * `update-unavailable`, `backup-running` — причина в `detail`), 503 (сервер останавливается). */

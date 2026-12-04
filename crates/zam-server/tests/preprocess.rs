@@ -618,6 +618,36 @@ async fn deep_model_down_and_slow() {
     assert!(outcomes.contains(&"fallback") && outcomes.contains(&"empty"));
 }
 
+/// M8.9 T11, раунд правок 2 (n3): векторный канал отвечает дольше срока затравки (30 с при
+/// затравке 10 с — треть `budget_ms` 30 000 — и `search.vector_timeout_ms` 15 с). Поиск затравки
+/// получает её срок: векторы ждутся не дольше остатка за вычетом запаса, выдержки FTS приходят
+/// в срок — справка-страховка с заметкой, а не «ничего не найдено».
+#[tokio::test]
+async fn deep_seed_slow_vectors_answer_from_fts() {
+    let a = api("preprocess-slow-vectors", |c| {
+        c.works.allow_loopback = true;
+        c.recall.timeout_ms = 30_000;
+        c.search.vector_timeout_ms = 15_000;
+    })
+    .await;
+    let m = MockModel::start();
+    connect(&a, &m, json!({"budget_ms": 30000})).await;
+    memory(&a).await;
+    m.set_default(MockReply::raw(500, "{}"));
+    a.st.vector_delay_ms
+        .store(30_000, std::sync::atomic::Ordering::SeqCst);
+    let started = Instant::now();
+    let j = recall(&a, "s-slow-vec", deep(PROMPT)).await;
+    let took = started.elapsed();
+    a.st.vector_delay_ms
+        .store(0, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(j["preprocess"]["outcome"], "fallback", "{j}");
+    let text = j["text"].as_str().unwrap();
+    assert!(text.contains(UNIT_NOTE), "выдержки FTS затравки: {text}");
+    // затравка — 10 с, векторы (30 с) не ждали
+    assert!(took < Duration::from_secs(25), "{took:?}");
+}
+
 /// `off` (настройка выключена) — обычный `prompt` с предупреждением; короткий запрос и
 /// пересланное сообщение — `skipped` без обращения к модели; `deep` у другого события — 400;
 /// `hooks.preprocess` в ответе `session_start`.

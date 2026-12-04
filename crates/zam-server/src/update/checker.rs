@@ -9,9 +9,10 @@
 //!   прошлой попытки любой проверки, фоновой или ручной ([`CheckError::TooSoon`], в API — 429)
 //!   **[решение исполнителя M8.9]**: интервал бережёт лимит GitHub (60 запросов в час без токена);
 //!   часы, ушедшие назад, проверку не блокируют. `check = false` — [`CheckError::Disabled`].
-//!   Проверки идут по одной (замок): ручная во время фоновой ждёт её не дольше
-//!   [`MANUAL_LOCK_WAIT`] и получает `TooSoon`. Ручная проверка синхронна (ответ — её итог): круг
-//!   повторов запроса у неё — до [`releases::ROUND_MANUAL`] (50 с), у фоновой — до
+//!   Проверки идут по одной (замок): ручная во время другой ждёт её не дольше
+//!   [`MANUAL_LOCK_WAIT`] и получает [`CheckError::Running`] (в API — тоже 429, с другим кодом в
+//!   теле). Ручная проверка синхронна (ответ — её итог): круг повторов запроса у неё — до
+//!   [`releases::ROUND_MANUAL`] (50 с), у фоновой — до
 //!   [`releases::ROUND_MAX`] (5 мин); запрос администратора не держится дольше минуты.
 //! - **Запрос** — [`releases::list`] в блокирующем потоке с прошлым `ETag`: 304 оставляет прежний
 //!   итог. Лимит GitHub — ошибка со временем сброса; до сброса (не дальше [`RATE_LIMIT_MAX_WAIT`]
@@ -40,7 +41,7 @@ use crate::config::UpdateSection;
 
 /// Задержка первой фоновой проверки после старта (§4).
 pub const FIRST_CHECK: Duration = Duration::from_secs(120);
-/// «Проверить сейчас» ждёт идущую проверку не дольше (затем [`CheckError::TooSoon`]): вместе с
+/// «Проверить сейчас» ждёт идущую проверку не дольше (затем [`CheckError::Running`]): вместе с
 /// кругом [`releases::ROUND_MANUAL`] запрос администратора укладывается в минуту.
 pub const MANUAL_LOCK_WAIT: Duration = Duration::from_secs(5);
 /// «Проверить сейчас» — не чаще (§5.4).
@@ -56,9 +57,12 @@ pub enum CheckError {
     /// `[update] check = false`.
     #[error("проверка выпусков выключена: [update] check = false")]
     Disabled,
-    /// Прошлая проверка — меньше [`MANUAL_GAP`] назад или ещё идёт дольше [`MANUAL_LOCK_WAIT`].
-    #[error("проверка выпусков была меньше минуты назад или идёт сейчас: повторите позже")]
+    /// Прошлая попытка проверки — меньше [`MANUAL_GAP`] назад.
+    #[error("проверка выпусков была меньше минуты назад: повторите позже")]
     TooSoon,
+    /// Идёт другая проверка (фоновая или ручная) и не кончилась за [`MANUAL_LOCK_WAIT`].
+    #[error("проверка выпусков уже идёт: повторите через минуту")]
+    Running,
 }
 
 /// Архив комплекта доступного выпуска.
@@ -236,17 +240,17 @@ impl UpdateChecker {
         }
     }
 
-    /// «Проверить сейчас»: проверка и итог; выключена — [`CheckError::Disabled`], прошлая попытка
-    /// меньше [`MANUAL_GAP`] назад или идущая проверка не кончилась за [`MANUAL_LOCK_WAIT`] —
-    /// [`CheckError::TooSoon`]. Круг повторов запроса — до [`releases::ROUND_MANUAL`]. Ошибка
-    /// запроса — в [`CheckView::error`], не `Err`.
+    /// «Проверить сейчас»: проверка и итог; выключена — [`CheckError::Disabled`], идущая проверка
+    /// не кончилась за [`MANUAL_LOCK_WAIT`] — [`CheckError::Running`], прошлая попытка меньше
+    /// [`MANUAL_GAP`] назад — [`CheckError::TooSoon`]. Круг повторов запроса — до
+    /// [`releases::ROUND_MANUAL`]. Ошибка запроса — в [`CheckView::error`], не `Err`.
     pub async fn check_now(&self) -> Result<CheckView, CheckError> {
         if !self.enabled {
             return Err(CheckError::Disabled);
         }
         // идёт фоновая проверка (круг до 5 мин) — ждать её до конца запрос не может
         let Ok(_run) = tokio::time::timeout(MANUAL_LOCK_WAIT, self.run.lock()).await else {
-            return Err(CheckError::TooSoon);
+            return Err(CheckError::Running);
         };
         let last = self.state().last_attempt;
         if let Some(last) = last {
@@ -470,5 +474,22 @@ mod tests {
             v.text("1.0.0", "linux-x64", "gpu")
                 .contains("check = false")
         );
+    }
+
+    /// «Проверить сейчас» во время другой проверки ждёт её [`MANUAL_LOCK_WAIT`] и получает
+    /// [`CheckError::Running`] — не `TooSoon`: в API у этих 429 разные коды в теле.
+    #[tokio::test]
+    async fn check_now_while_other_check_runs() {
+        let cfg = UpdateSection {
+            api_url: "http://127.0.0.1:9".into(),
+            ..UpdateSection::default()
+        };
+        let current = version::parse("0.0.33").unwrap();
+        let c = UpdateChecker::new(&cfg, current, "windows-x64", "cpu");
+        let _other = c.run.lock().await;
+        let t = std::time::Instant::now();
+        assert!(matches!(c.check_now().await, Err(CheckError::Running)));
+        assert!(t.elapsed() >= MANUAL_LOCK_WAIT, "{:?}", t.elapsed());
+        assert_eq!(c.view().checked_at, None, "в сеть не ходила");
     }
 }

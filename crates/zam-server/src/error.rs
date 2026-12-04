@@ -201,10 +201,15 @@ pub enum ApiError {
     Certainty(zam_store::CertaintyError),
     #[error("слишком много запросов")]
     RateLimited { retry_after_s: u64 },
-    /// 429 `/problems/rate-limited` с `Retry-After` и пояснением в `detail` (M8.9 §5.4: «Проверить
-    /// сейчас» чаще раза в 60 с).
+    /// 429 `/problems/rate-limited` с `Retry-After`, пояснением в `detail` и машинным кодом
+    /// причины `code` в теле, если он задан (M8.9 §5.4: «Проверить сейчас» чаще раза в 60 с или
+    /// во время идущей проверки).
     #[error("{detail}")]
-    TooManyRequests { detail: String, retry_after_s: u64 },
+    TooManyRequests {
+        detail: String,
+        retry_after_s: u64,
+        code: Option<&'static str>,
+    },
     /// 503 `/problems/busy` с `Retry-After`: заняты разрешения на большие тела запросов
     /// ([`crate::api::big_body`]).
     #[error("сервер занят обработкой больших запросов — повторите позже")]
@@ -619,6 +624,15 @@ impl IntoResponse for ApiError {
         }
         if let (ApiError::UpdateRunning { job, .. }, Value::Object(o)) = (&self, &mut body) {
             o.insert("job".into(), job.clone());
+        }
+        if let (
+            ApiError::TooManyRequests {
+                code: Some(code), ..
+            },
+            Value::Object(o),
+        ) = (&self, &mut body)
+        {
+            o.insert("code".into(), json!(code));
         }
         if let (ApiError::Certainty(c), Value::Object(o)) = (&self, &mut body) {
             o.insert("code".into(), json!(c.code()));

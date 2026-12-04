@@ -2770,8 +2770,9 @@ pub static TEST_LIGHT_SEARCHES: std::sync::Mutex<Vec<LightProbe>> =
 /// выжимкам кэша (`hits`, `last_used_at`); отбор и ранги — те же. [`Accounting::Normal`] —
 /// побайтово прежний поиск.
 ///
-/// `until` — срок сбора вызывающего (внутренний поиск `/recall`): векторный канал не дольше
-/// остатка за вычетом запаса ([`vector_limit`]), иначе — `search.vector_timeout_ms`.
+/// `until` — срок вызывающего (внутренний поиск `/recall` и затравки препроцессинга): векторный
+/// канал не дольше остатка на его старте за вычетом запаса ([`vector_limit`]), иначе —
+/// `search.vector_timeout_ms`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn search_with(
     State(st): State<AppState>,
@@ -2891,9 +2892,12 @@ pub(crate) async fn search_with(
         (runs, ms(t))
     };
     let vector = async {
-        // остаток срока вызывающего — в начале канала
-        let left = until.map(|u| u.saturating_duration_since(tokio::time::Instant::now()));
-        let limit = vector_limit(st.cfg.search.vector_timeout_ms, left);
+        // срок канала — по остатку срока вызывающего там, где канал стартует (`within`): время
+        // подготовки (проверка вложений) не съедает запас на FTS и сборку ответа
+        let limit_now = || {
+            let left = until.map(|u| u.saturating_duration_since(tokio::time::Instant::now()));
+            vector_limit(st.cfg.search.vector_timeout_ms, left)
+        };
         // медленный векторный канал (фича `test-hooks`): тест запаса срока `/recall` без модели
         #[cfg(feature = "test-hooks")]
         {
@@ -2903,7 +2907,7 @@ pub(crate) async fn search_with(
                     tokio::time::sleep(Duration::from_millis(ms)).await;
                     VectorRun::default()
                 };
-                return within(limit, slow).await;
+                return within(limit_now(), slow).await;
             }
         }
         if !run_vector {
@@ -2921,7 +2925,11 @@ pub(crate) async fn search_with(
         if zam_index::attachment_window(&filter) > 0 {
             filter.no_attachments = !any_attachments(&targets).await;
         }
-        within(limit, vector_channel(&st.index, filter, req.query.clone())).await
+        within(
+            limit_now(),
+            vector_channel(&st.index, filter, req.query.clone()),
+        )
+        .await
     };
     // заметки области всех целей, ещё не прошедшие векторную индексацию (без `index: false`
     // и Human), — снимок ДО векторного запроса: воркер отмечает `indexed` только после

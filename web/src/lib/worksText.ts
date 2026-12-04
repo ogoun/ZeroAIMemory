@@ -525,7 +525,7 @@ export const OUTCOME_TEXT: Record<string, string> = {
   vault: 'запись Vault недоступна',
   vault_changed: 'адрес изменён',
   limit: 'предел токенов',
-  aborted: 'оборвано остановкой',
+  aborted: 'оборвано: остановка сервера или конец окна ночи',
   internal: 'сбой сервера',
 };
 
@@ -574,7 +574,8 @@ export const callTokensText = (c: { input_tokens: number; output_tokens: number;
 export const CALL_NO_MS_HINT = 'ответа не было: обращение оборвано, отказано до отправки или сбой сервера';
 
 /** Длительность строки журнала для столбца «мс»: число или «—», если ответа не было (`ms: null` у
- * `aborted`, `internal`, `limit`, …) — не «0» (финальное ревью M7.3, Minor 2). */
+ * `aborted` по остановке сервера, `internal`, `limit`, …) — не «0» (финальное ревью M7.3,
+ * Minor 2). */
 export const callMsText = (ms: number | null | undefined): string => (ms == null ? '—' : num(ms));
 
 /** Длительность с единицей (карточка журнала на телефоне): «1 234 мс» или «— (ответа не было: …)». */

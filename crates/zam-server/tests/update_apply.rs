@@ -258,6 +258,15 @@ struct TestCtl {
     signal: Option<(Arc<AtomicI32>, SignalAt)>,
     /// Версии по порядку запусков.
     started: Mutex<Vec<String>>,
+    /// Отметки времени запусков (с версией) и остановок по порядку — замер фаз помощника.
+    marks: Mutex<Vec<(Mark, Instant)>>,
+}
+
+/// Отметка тестовой службы: запуск версии или остановка.
+#[derive(Clone, PartialEq)]
+enum Mark {
+    Start(String),
+    Stop,
 }
 
 impl TestCtl {
@@ -276,7 +285,27 @@ impl TestCtl {
             fail_start: false,
             signal: None,
             started: Mutex::new(Vec::new()),
+            marks: Mutex::new(Vec::new()),
         }
+    }
+
+    fn mark(&self, m: Mark) {
+        self.marks.lock().unwrap().push((m, Instant::now()));
+    }
+
+    /// Фаза от первого запуска версии `ver` до первой остановки после него — начала отката
+    /// (откат первым делом останавливает службу); `None` — запуска или остановки после него не
+    /// было.
+    fn start_to_stop(&self, ver: &str) -> Option<Duration> {
+        let marks = self.marks.lock().unwrap();
+        let i = marks
+            .iter()
+            .position(|(m, _)| *m == Mark::Start(ver.to_string()))?;
+        let started = marks[i].1;
+        marks[i + 1..]
+            .iter()
+            .find(|(m, _)| *m == Mark::Stop)
+            .map(|(_, at)| at.duration_since(started))
     }
 
     /// Ставит флаг прерывания, если он задан на шаге `at`.
@@ -313,6 +342,7 @@ impl Drop for TestCtl {
 impl ServiceControl for TestCtl {
     fn stop(&self) -> Result<(), String> {
         self.stops.fetch_add(1, Ordering::SeqCst);
+        self.mark(Mark::Stop);
         if self.panic_on_stop {
             panic!("тестовая служба: сбой остановки");
         }
@@ -332,6 +362,7 @@ impl ServiceControl for TestCtl {
             .trim()
             .to_string();
         self.started.lock().unwrap().push(ver.clone());
+        self.mark(Mark::Start(ver.clone()));
         if self.fail_start {
             return Err("тестовая служба: отказ запуска".into());
         }
@@ -482,8 +513,16 @@ fn apply_updates_files_and_reports_done() {
 /// Новая версия не поднимается: падает сразу (`failed`, ранний откат) — прежние файлы
 /// возвращены, `rolled_back`, служба запущена дважды (новая, прежняя), прежняя отвечает; не
 /// отвечает, но и не падает — откат по сроку `/health` (2 с).
+///
+/// Ранний откат меряется фазой «запуск новой версии → начало отката» (отметки тестовой службы:
+/// откат первым делом останавливает службу), а не всем `apply::run`: загрузка, пробы и
+/// распаковка под нагрузкой полного прогона идут десятки секунд. Срок `/health` падающей версии —
+/// `CRASH_HEALTH_WAIT` (60 с): откат по сроку начался бы не раньше; порог фазы
+/// `EARLY_ROLLBACK_MAX` (20 с) заметно меньше — в фазе одна проба `/health` (до 5 с) и запись хода.
 #[test]
 fn apply_rolls_back_when_new_version_unhealthy() {
+    const CRASH_HEALTH_WAIT: Duration = Duration::from_secs(60);
+    const EARLY_ROLLBACK_MAX: Duration = Duration::from_secs(20);
     let gh = FakeGithub::start();
     gh.set_releases(vec![release(NEW)]);
     for (name, mode) in [("crash", NewStart::Crash), ("hang", NewStart::Hang)] {
@@ -492,18 +531,24 @@ fn apply_rolls_back_when_new_version_unhealthy() {
         let health = st.health();
         st.request(NEW, json!({}));
         let mut args = st.args(Source::Request);
-        args.start_timeout = Some(Duration::from_secs(2));
-        let t = Instant::now();
+        args.start_timeout = Some(if mode == NewStart::Crash {
+            CRASH_HEALTH_WAIT
+        } else {
+            Duration::from_secs(2)
+        });
         let got = apply::run(&args, &ctl, &health);
         let log = read(&st.update_dir().join(job::LOG_FILE));
         assert_eq!(got.state, JobState::RolledBack, "{name}: {got:?}\n{log}");
         let err = got.error.clone().unwrap_or_default();
         if mode == NewStart::Crash {
             assert!(err.contains("упала"), "{name}: {err}");
+            let phase = ctl
+                .start_to_stop(NEW)
+                .expect("запуск новой версии и остановка отката");
             assert!(
-                t.elapsed() < Duration::from_secs(55),
-                "ранний откат: {:?}",
-                t.elapsed()
+                phase < EARLY_ROLLBACK_MAX,
+                "ранний откат: от запуска {NEW} до начала отката {phase:?} \
+                 (срок /health {CRASH_HEALTH_WAIT:?})"
             );
         } else {
             assert!(err.contains("2 с"), "{name}: {err}");
