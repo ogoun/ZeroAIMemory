@@ -124,6 +124,13 @@ struct Attempt {
     at: u64,
 }
 
+/// Отметка последней строки «платформа без выпусков» ([`unreleased_note_due`]).
+#[derive(Debug, Serialize, Deserialize)]
+struct Note {
+    /// Секунды Unix.
+    at: u64,
+}
+
 /// Одна и та же версия: равны разобранные (`zam_core::version::parse`), не разбираются — строки.
 fn same_version(a: &str, b: &str) -> bool {
     match (zam_core::version::parse(a), zam_core::version::parse(b)) {
@@ -170,14 +177,11 @@ pub fn attempt_due(home: &Path, target: &str, now: u64) -> std::io::Result<bool>
 /// записать — `Err`.
 pub fn unreleased_note_due(home: &Path, now: u64) -> std::io::Result<bool> {
     let path = dir(home).join(UNRELEASED_FILE);
-    let last = read_small(&path)
-        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-        .and_then(|v| v["at"].as_u64());
-    if last.is_some_and(|at| now >= at && now - at < UNRELEASED_NOTE_SECS) {
+    let last = read_small(&path).and_then(|t| serde_json::from_str::<Note>(&t).ok());
+    if last.is_some_and(|n| now >= n.at && now - n.at < UNRELEASED_NOTE_SECS) {
         return Ok(false);
     }
-    let bytes =
-        serde_json::to_vec(&serde_json::json!({ "at": now })).map_err(std::io::Error::other)?;
+    let bytes = serde_json::to_vec(&Note { at: now }).map_err(std::io::Error::other)?;
     write_atomic(&path, &bytes)?;
     Ok(true)
 }

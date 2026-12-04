@@ -226,7 +226,8 @@ fn show(o: Outcome, as_json: bool) -> Result<(), CliError> {
 /// открывается).
 fn outcome(a: &UpdateArgs) -> Result<Outcome, CliError> {
     let home = home_dir();
-    let net = Net::resolve(&a.flags, &home)?;
+    let mut net = Net::resolve(&a.flags, &home)?;
+    net.notice = !a.background;
     let own_text = client::client_version();
     let own = version::parse(own_text).ok_or_else(|| {
         CliError::config(format!("версия этого zam не разбирается: «{own_text}»"))
@@ -369,6 +370,8 @@ struct Net {
     url: String,
     token: Option<String>,
     machine: Option<String>,
+    /// Строка в stderr при повторе загрузки: запуск человеком — да, `--background` — нет.
+    notice: bool,
 }
 
 impl Net {
@@ -382,6 +385,7 @@ impl Net {
             url: url.value.trim_end_matches('/').to_string(),
             token: r.token.map(|t| t.value).filter(|t| !t.is_empty()),
             machine: client::machine_from(|k| std::env::var(k).ok()),
+            notice: false,
         })
     }
 
@@ -451,25 +455,36 @@ impl Net {
     }
 
     /// `GET /downloads/zam/<платформа>` в файл `dest` с пределом [`DOWNLOAD_MAX`] и сверкой
-    /// SHA-256 с `X-Zam-Sha256`; на unix файл — `0755`. Сбой соединения, ответ 5xx или
-    /// оборванное тело — до [`FETCH_RETRY_PAUSES`] повторов загрузки с начала (M8.9 T10; правило
-    /// сбоя соединения — [`client::transient`]). Отладочная сборка: `ZAM_TEST_NET_RETRY=0` — без
-    /// повторов.
+    /// SHA-256 с `X-Zam-Sha256`; на unix файл — `0755`. Сбой сети (нет ответа: отказ или обрыв
+    /// соединения, срок соединения, ответа или чтения тела), ответ 5xx или оборванное тело — до
+    /// [`FETCH_RETRY_PAUSES`] повторов загрузки с начала (M8.9 T10; GET загрузки повторяется при
+    /// любом сбое сети — запрос идемпотентен, а срок здесь не общий, как у хуков); 404, иные
+    /// ответы, расхождение суммы, предел размера и запись файла — без повтора. Перед повтором
+    /// частичная загрузка удаляется, сумма считается заново; у запуска человеком — строка в stderr
+    /// ([`client::retry::notice`]). Отладочная сборка: `ZAM_TEST_NET_RETRY=0` — без повторов.
     fn fetch(&self, dest: &Path) -> Result<(), String> {
         if !platform_released(PLATFORM) {
             return Err("для этой платформы zam не выпускается".into());
         }
-        let mut pauses = FETCH_RETRY_PAUSES.iter();
+        self.fetch_with(dest, &FETCH_RETRY_PAUSES)
+    }
+
+    /// [`Net::fetch`] с паузами повторов `pauses` (тесты — короткие).
+    fn fetch_with(&self, dest: &Path, pauses: &[Duration]) -> Result<(), String> {
+        let mut pauses = pauses.iter();
         loop {
             match self.fetch_once(dest) {
                 Err(Fetch::Again(e)) if !client::test_retry_off() => match pauses.next() {
                     Some(p) => {
                         remove_quietly(dest);
+                        if self.notice {
+                            eprintln!("{}", client::retry::notice(&e.cause, *p));
+                        }
                         std::thread::sleep(*p);
                     }
-                    None => return Err(e),
+                    None => return Err(e.msg),
                 },
-                Err(Fetch::Again(e) | Fetch::Fail(e)) => return Err(e),
+                Err(Fetch::Again(Again { msg, .. }) | Fetch::Fail(msg)) => return Err(msg),
                 Ok(()) => return Ok(()),
             }
         }
@@ -484,20 +499,24 @@ impl Net {
             .call()
             .map_err(|e| {
                 let msg = format!("{E_NET} {}: {e}", self.url);
-                Fetch::of(
-                    client::transient(&client::net_error(&self.url, e), true),
-                    msg,
-                )
+                if net_again(&e) {
+                    let err = client::net_error(&self.url, e);
+                    Fetch::again(client::retry::cause(&err), msg)
+                } else {
+                    Fetch::Fail(msg)
+                }
             })?;
         client::note_server_version(&resp);
         match resp.status().as_u16() {
             200 => {}
             404 => return Err(Fetch::Fail(format!("на сервере нет zam для {PLATFORM}"))),
             s => {
-                return Err(Fetch::of(
-                    (500..600).contains(&s),
-                    format!("{E_HTTP} {s} на загрузку zam"),
-                ));
+                let msg = format!("{E_HTTP} {s} на загрузку zam");
+                return Err(if (500..600).contains(&s) {
+                    Fetch::again(format!("HTTP {s}"), msg)
+                } else {
+                    Fetch::Fail(msg)
+                });
             }
         }
         let too_big = || {
@@ -531,10 +550,10 @@ impl Net {
             Ok(_) => {}
             Err(CopyFail::TooBig) => return Err(too_big()),
             Err(CopyFail::Read(e)) => {
-                return Err(Fetch::Again(format!(
-                    "{E_NET} {}: загрузка оборвалась: {e}",
-                    self.url
-                )));
+                return Err(Fetch::again(
+                    "загрузка оборвалась".into(),
+                    format!("{E_NET} {}: загрузка оборвалась: {e}", self.url),
+                ));
             }
             Err(CopyFail::Write(e)) => return Err(write_err(e)),
         }
@@ -551,28 +570,45 @@ impl Net {
     }
 }
 
-/// Паузы повторов загрузки `zam update` ([`Net::fetch`], M8.9 T10): сбой соединения, 5xx,
-/// оборванное тело.
+/// Паузы повторов загрузки `zam update` ([`Net::fetch`], M8.9 T10): сбой сети, 5xx, оборванное
+/// тело.
 pub const FETCH_RETRY_PAUSES: [Duration; 3] = [
     Duration::from_secs(2),
     Duration::from_secs(5),
     Duration::from_secs(10),
 ];
 
+/// Сбой сети при запросе загрузки, после которого её стоит повторить: нет ответа — ввод-вывод
+/// соединения, срок любого этапа, имя не найдено, соединение не создано. Ошибки TLS, адреса,
+/// прокси и протокола — нет: повтор их не исправит.
+fn net_again(e: &ureq::Error) -> bool {
+    matches!(
+        e,
+        ureq::Error::Io(_)
+            | ureq::Error::Timeout(_)
+            | ureq::Error::HostNotFound
+            | ureq::Error::ConnectionFailed
+    )
+}
+
+/// Сбой попытки загрузки, после которого её стоит повторить: причина для строки повтора
+/// (`cause`) и текст отказа, если повторов больше нет (`msg`).
+#[derive(Debug)]
+struct Again {
+    cause: String,
+    msg: String,
+}
+
 /// Неудача попытки загрузки ([`Net::fetch`]): повторить или нет; текст — причина простыми словами.
 #[derive(Debug)]
 enum Fetch {
-    Again(String),
+    Again(Again),
     Fail(String),
 }
 
 impl Fetch {
-    fn of(again: bool, msg: String) -> Fetch {
-        if again {
-            Fetch::Again(msg)
-        } else {
-            Fetch::Fail(msg)
-        }
+    fn again(cause: String, msg: String) -> Fetch {
+        Fetch::Again(Again { cause, msg })
     }
 }
 
@@ -875,5 +911,143 @@ mod tests {
         ] {
             assert_eq!(error_class(&msg), class, "{msg}");
         }
+    }
+
+    /// Заглушка `/downloads`: на запрос номер `i` — сырой ответ `replies[i]` (дальше — последний),
+    /// после него соединение закрывается. Число запросов и было ли `dest` на момент каждого.
+    fn stub(
+        replies: Vec<Vec<u8>>,
+        dest: std::path::PathBuf,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<bool>>>) {
+        use std::io::{BufRead, BufReader};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen2 = seen.clone();
+        std::thread::spawn(move || {
+            for conn in l.incoming().flatten() {
+                let i = {
+                    let mut s = seen2.lock().unwrap();
+                    s.push(dest.exists());
+                    s.len() - 1
+                };
+                let mut r = BufReader::new(conn.try_clone().unwrap());
+                loop {
+                    let mut h = String::new();
+                    if r.read_line(&mut h).is_err() || h.trim().is_empty() {
+                        break;
+                    }
+                }
+                let mut c = conn;
+                let _ = c.write_all(&replies[i.min(replies.len() - 1)]);
+                let _ = c.flush();
+            }
+        });
+        (url, seen)
+    }
+
+    /// Ответ загрузки: статус, тело `body` (отдаётся `sent` байт из него) и сумма `sum`.
+    fn reply(status: u16, body: &[u8], sent: usize, sum: &str) -> Vec<u8> {
+        let mut v = format!(
+            "HTTP/1.1 {status} X\r\nContent-Length: {}\r\n{SHA256_HEADER}: {sum}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        v.extend_from_slice(&body[..sent]);
+        v
+    }
+
+    fn net(url: &str) -> Net {
+        Net {
+            url: url.to_string(),
+            token: None,
+            machine: None,
+            notice: false,
+        }
+    }
+
+    fn dest(name: &str) -> std::path::PathBuf {
+        let d = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp/zam-cli-update-fetch")
+            .join(name);
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d.join("zam.new")
+    }
+
+    const PAUSES: [Duration; 3] = [Duration::from_millis(20); 3];
+
+    /// Ревью T10, A-I3: 503, затем 200 — успех с одной повторной загрузкой; оборванное тело —
+    /// повтор: частичная загрузка удалена до повтора, сумма считается заново (файл — целиком).
+    #[test]
+    fn fetch_retries_gateway_and_cut_body() {
+        if client::test_retry_off() {
+            return;
+        }
+        let body: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+        let sum = format!("{:x}", Sha256::digest(&body));
+        let path = dest("gateway");
+        let (url, seen) = stub(
+            vec![
+                reply(503, b"", 0, &sum),
+                reply(200, &body, body.len(), &sum),
+            ],
+            path.clone(),
+        );
+        net(&url).fetch_with(&path, &PAUSES).unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 2, "одна повторная загрузка");
+        assert_eq!(std::fs::read(&path).unwrap(), body);
+        let path = dest("cut");
+        let (url, seen) = stub(
+            vec![
+                reply(200, &body, body.len() / 2, &sum),
+                reply(200, &body, body.len(), &sum),
+            ],
+            path.clone(),
+        );
+        net(&url).fetch_with(&path, &PAUSES).unwrap();
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [false, false],
+            "частичная загрузка удалена до повтора"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), body, "сумма — заново");
+    }
+
+    /// Ревью T10, A-I3: 404 и расхождение суммы — без повтора.
+    #[test]
+    fn fetch_does_not_retry_missing_or_bad_sum() {
+        let body = b"zam".to_vec();
+        let sum = format!("{:x}", Sha256::digest(&body));
+        let path = dest("missing");
+        let (url, seen) = stub(vec![reply(404, b"", 0, &sum)], path.clone());
+        let e = net(&url).fetch_with(&path, &PAUSES).unwrap_err();
+        assert!(e.starts_with("на сервере нет zam"), "{e}");
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        let path = dest("sum");
+        let (url, seen) = stub(vec![reply(200, &body, 3, &"0".repeat(64))], path.clone());
+        let e = net(&url).fetch_with(&path, &PAUSES).unwrap_err();
+        assert!(e.starts_with(E_SUM), "{e}");
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    /// Ревью T10, A-m1: GET загрузки повторяется и по сроку (ответа нет за срок) — одним
+    /// правилом с отказом и обрывом; ошибка адреса — нет.
+    #[test]
+    fn fetch_retries_timeouts() {
+        let to = |t| ureq::Error::Timeout(t);
+        for t in [
+            ureq::Timeout::Connect,
+            ureq::Timeout::RecvResponse,
+            ureq::Timeout::RecvBody,
+            ureq::Timeout::Global,
+        ] {
+            assert!(net_again(&to(t)), "{t:?}");
+        }
+        assert!(net_again(&ureq::Error::Io(std::io::Error::from(
+            std::io::ErrorKind::ConnectionRefused
+        ))));
+        assert!(net_again(&ureq::Error::HostNotFound));
+        assert!(!net_again(&ureq::Error::BadUri("x".into())));
     }
 }

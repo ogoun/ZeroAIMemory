@@ -4,8 +4,8 @@
 // проверки (409) и таблица клиентов `zam` по машинам (`X-Zam-Client`/`X-Zam-Machine` запроса к
 // `/health`). Состояния, которых настоящий сервер e2e дать не может (доступная версия, текст
 // выпуска, подтверждение, ход задачи с опросом раз в 3 с, «сервер перезапускается…», сервер
-// недоступен при открытии страницы, подсказка после 20 мин недоступности (часы страницы —
-// `page.clock`), итог с именем копии, отметки в меню и шапке, отказы 409 и 429), — подменой
+// недоступен при открытии страницы, повисший опрос, подсказка после 20 мин недоступности (часы
+// страницы — `page.clock`), итог с именем копии, отметки в меню и шапке, отказы 409 и 429), — подменой
 // ответов `page.route` (`update-fixtures.ts`,
 // решение контроллера задачи 7). Копия перед обновлением на «Копиях» — подписью «перед
 // обновлением».
@@ -383,6 +383,49 @@ test('update_first_load_waits_and_hints', async ({ page }) => {
   await page.goto(`${base()}#/admin/update`);
   await expect(page.locator('.update-page').getByRole('alert')).toContainText('Не удалось получить сведения об обновлении');
   await expect(waiting).toHaveCount(0);
+  expect(problems, problems.join('\n')).toEqual([]);
+});
+
+test('update_hung_poll_counts_as_down', async ({ page }) => {
+  // повисший опрос (сервер принял соединение и молчит, ревью T10 A-m10): срок запроса 15 с
+  // (`UPDATE_REQUEST_MS`) прерывает его — «Сервер перезапускается…», момент сбоя (`downAt`)
+  // обновляется каждым прерванным опросом, опрос продолжается; 20 мин таких опросов — подсказка
+  const problems = watch(page);
+  await page.clock.install();
+  let reply: FixReply = fixView({ job: fixJob('installing') });
+  const gets = await routeUpdate(page, () => reply);
+  await open(page, '#/admin/update');
+  await expect(page.getByTestId('update-job')).toBeVisible();
+  const waiting = page.getByTestId('update-restarting');
+  const stuck = page.getByTestId('update-stuck');
+  reply = 'hang';
+  let n = gets();
+  await page.clock.fastForward(3_100);
+  await expect.poll(gets, { timeout: 8_000 }).toBeGreaterThan(n);
+  // запрос висит, срок не вышел — ещё не «перезапускается»
+  await expect(waiting).toHaveCount(0);
+  await page.clock.fastForward(15_000);
+  await expect(waiting).toContainText('Сервер перезапускается…', { timeout: 8_000 });
+  await expect(page.locator('.update-page').getByRole('alert')).toHaveCount(0);
+  await expect(stuck).toHaveCount(0);
+  // после прерванного опроса — следующий, через 3 с
+  n = gets();
+  await page.clock.fastForward(3_100);
+  await expect.poll(gets, { timeout: 8_000 }).toBeGreaterThan(n);
+  // 20 мин висящих опросов: срок очередного запроса выходит — момент сбоя новый, подсказка
+  await page.clock.fastForward('20:30');
+  await expect(stuck).toContainText(/Сервер не отвечает 2\d мин\./, { timeout: 8_000 });
+  await expect(stuck).toContainText('journalctl -u zam-server-update');
+  n = gets();
+  await page.clock.fastForward(3_100);
+  await expect.poll(gets, { timeout: 8_000 }).toBeGreaterThan(n);
+  // сервер ответил — обычный вид
+  reply = fixView({ job: fixJob('installing') });
+  await page.clock.fastForward(15_000);
+  await page.clock.fastForward(3_100);
+  await expect(page.getByTestId('update-job')).toBeVisible({ timeout: 8_000 });
+  await expect(waiting).toHaveCount(0);
+  await expect(stuck).toHaveCount(0);
   expect(problems, problems.join('\n')).toEqual([]);
 });
 

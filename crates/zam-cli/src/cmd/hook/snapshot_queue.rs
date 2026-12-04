@@ -255,8 +255,9 @@ pub fn job_for_checkpoint(env: &Env, inp: &Input, s: &Settings) -> Option<Job> {
     let session = inp.session_id.clone()?;
     let transcript = transcript_for(env, inp);
     let mut min_len = None;
-    let (trigger, summary) = match inp.event.as_str() {
-        "Stop" => {
+    let trigger = checkpoint_trigger(&inp.event)?;
+    let summary = match trigger {
+        SnapTrigger::Stop => {
             match stop_due(
                 env,
                 &session,
@@ -267,18 +268,13 @@ pub fn job_for_checkpoint(env: &Env, inp: &Input, s: &Settings) -> Option<Job> {
                 StopDue::Now => {}
                 StopDue::IfGrown(n) => min_len = Some(n),
             }
-            (SnapTrigger::Stop, None)
+            None
         }
-        "PreCompact" => (SnapTrigger::PreCompact, None),
-        "PostCompact" => {
-            let summary = inp
-                .str("compact_summary")
-                .filter(|t| !t.trim().is_empty())
-                .map(str::to_string);
-            (SnapTrigger::PostCompact, summary)
-        }
-        "SessionEnd" => (SnapTrigger::SessionEnd, None),
-        _ => return None,
+        SnapTrigger::PostCompact => inp
+            .str("compact_summary")
+            .filter(|t| !t.trim().is_empty())
+            .map(str::to_string),
+        _ => None,
     };
     if transcript.is_none() && summary.is_none() {
         return None;
@@ -437,7 +433,7 @@ fn run_noted(env: &Env, s: &Settings, job: Job, send: bool, note: Option<&SendNo
         session: job.session.clone(),
         trigger: job.trigger,
         tail_kb: s.snapshot_tail_kb(),
-        deadline: s.snapshot_deadline(job.trigger),
+        deadline: snapshot_limit(env, s, job.trigger),
         max_bytes: MAX_BYTES,
         summary: job.summary.clone(),
         min_len: job.min_len,
@@ -790,7 +786,7 @@ impl SendNote {
     /// хуком, `PUT` заменяет снимок целиком. Замок занят — поток пишет строку прямо сейчас: хук
     /// ждёт конца потока и пробует замок ещё раз; снова занят (запись в `hooks.log` дольше
     /// хвоста — создание файла на занятом HDD стоит десятки мс) — хук **ждёт замок, но не дольше
-    /// [`LOG_WAIT_MAX`]**, то есть конца этой записи: выйди он сразу, процесс оборвал бы поток
+    /// [`log_wait_max`]**, то есть конца этой записи: выйди он сразу, процесс оборвал бы поток
     /// посреди записи, и неотправленный снимок не оставил бы в журнале ни одной строки (задача
     /// 17d, пункт h: `put_timeout_reason_uses_actual_limit` с пустым `hooks.log`). Замок поток
     /// держит только на время одной записи ([`SendNote::write`]) и смены этапа. Предел вышел
@@ -820,11 +816,11 @@ impl SendNote {
     /// [`SendNote::late`] с ожиданием конца потока `wait_done` (`true` — поток закончил):
     /// в работе — сигнал потока не дольше хвоста, в тестах — подмена без времени.
     fn late_with(&self, env: &Env, event: &str, wait_done: &mut dyn FnMut() -> bool) {
-        self.late_bounded(env, event, wait_done, LOG_WAIT_MAX);
+        self.late_bounded(env, event, wait_done, log_wait_max(env));
     }
 
     /// [`SendNote::late_with`] с пределом ожидания записи строки потоком `log_wait`
-    /// (в работе — [`LOG_WAIT_MAX`]; тест ожидания задаёт свой, чтобы не зависеть от диска).
+    /// (в работе — [`log_wait_max`]; тест ожидания задаёт свой, чтобы не зависеть от диска).
     fn late_bounded(
         &self,
         env: &Env,
@@ -1001,6 +997,20 @@ pub fn put_limit(env: &Env, trigger: SnapTrigger) -> Duration {
     Duration::from_millis(ms)
 }
 
+/// Срок сборки снимка по поводу `trigger` в хуке `env` ([`Settings::snapshot_deadline`]): со
+/// старта сессии (снимок `compact`, догоняющий) — не больше `1/`[`START_PUT_SHARE`] бюджета хука,
+/// как и `PUT` ([`put_limit`]; ревью T10, B-m8): при старых коротких сроках агента сборка снимка
+/// не отнимает время у `/recall`.
+pub fn snapshot_limit(env: &Env, s: &Settings, trigger: SnapTrigger) -> Duration {
+    let d = s.snapshot_deadline(trigger);
+    match trigger {
+        SnapTrigger::SessionStartCompact | SnapTrigger::CatchUp => {
+            d.min(Duration::from_millis(env.budget_ms() / START_PUT_SHARE))
+        }
+        _ => d,
+    }
+}
+
 /// Срок `PUT` по поводу без тестовой подмены ([`put_ms`]).
 fn put_ms_of(trigger: SnapTrigger) -> u64 {
     match trigger {
@@ -1015,15 +1025,22 @@ fn put_ms_of(trigger: SnapTrigger) -> u64 {
 }
 
 /// Повод снимка по событию `checkpoint` (`Stop`, `PreCompact`, `PostCompact`, `SessionEnd`);
-/// прочие события (отправка очередей со старта сессии) — [`SnapTrigger::CatchUp`]: сроки старта.
-pub fn trigger_of_event(event: &str) -> SnapTrigger {
+/// иное событие — `None`. Одно сопоставление для решения о снимке ([`job_for_checkpoint`]) и
+/// сроков отправки ([`trigger_of_event`]).
+fn checkpoint_trigger(event: &str) -> Option<SnapTrigger> {
     match event {
-        "Stop" => SnapTrigger::Stop,
-        "PreCompact" => SnapTrigger::PreCompact,
-        "PostCompact" => SnapTrigger::PostCompact,
-        "SessionEnd" => SnapTrigger::SessionEnd,
-        _ => SnapTrigger::CatchUp,
+        "Stop" => Some(SnapTrigger::Stop),
+        "PreCompact" => Some(SnapTrigger::PreCompact),
+        "PostCompact" => Some(SnapTrigger::PostCompact),
+        "SessionEnd" => Some(SnapTrigger::SessionEnd),
+        _ => None,
     }
+}
+
+/// Повод снимка по событию `checkpoint` ([`checkpoint_trigger`]); прочие события (отправка
+/// очередей со старта сессии) — [`SnapTrigger::CatchUp`]: сроки старта.
+pub fn trigger_of_event(event: &str) -> SnapTrigger {
+    checkpoint_trigger(event).unwrap_or(SnapTrigger::CatchUp)
 }
 
 /// Отправка очереди сессии `session` со сроком `PUT` повода `trigger` ([`put_ms`]) внутри бюджета хука (не
@@ -1405,15 +1422,29 @@ fn tail_left(
 }
 
 /// Сколько хук ждёт запись строки итога потоком снимка, заставшую предел ожидания
-/// ([`SendNote::late`]). Число — между двумя границами. Снизу — хвост записи строки в
-/// `hooks.log` на занятом HDD: создание файла 45–117 мс у 10–15 % запусков (замеры 17b-http),
-/// то есть обычная остановка диска покрыта с запасом. Сверху — тайм-аут хука у агента: бюджет
-/// хука не больше срока хука у агента минус [`super::agent_timeout::AGENT_MARGIN_MS`] (1000 мс;
-/// старые шаблоны со сроком 2 с — бюджет 1700 мс и запас 300 мс), и половина запаса после
-/// бюджета в него входит. Диск стоит дольше — строка итога теряется, а вывод хука нет.
-const LOG_WAIT_MAX: Duration = Duration::from_millis(super::agent_timeout::AGENT_MARGIN_MS / 2);
+/// ([`SendNote::late`]), когда срок хука у агента известен. Число — между двумя границами.
+/// Снизу — хвост записи строки в `hooks.log` на занятом HDD: создание файла 45–117 мс у 10–15 %
+/// запусков (замеры 17b-http), то есть обычная остановка диска покрыта с запасом. Сверху —
+/// тайм-аут хука у агента: бюджет хука не больше срока хука у агента минус
+/// [`super::agent_timeout::AGENT_MARGIN_MS`] (1000 мс), и половина этого запаса после бюджета в
+/// него входит. Диск стоит дольше — строка итога теряется, а вывод хука нет.
+const LOG_WAIT_KNOWN: Duration = Duration::from_millis(super::agent_timeout::AGENT_MARGIN_MS / 2);
+/// То же при неизвестном сроке хука у агента (ревью T10, B-m3): бюджет — не больше
+/// [`super::agent_timeout::UNKNOWN_CAP_MS`] (1700 мс) под сроком 2 с старых шаблонов, запас
+/// после бюджета — 300 мс; ожидание — меньше него, с той же нижней границей (117 мс).
+const LOG_WAIT_UNKNOWN: Duration = Duration::from_millis(250);
 /// Шаг опроса замка в этом ожидании.
 const LOG_WAIT_POLL: Duration = Duration::from_millis(2);
+
+/// Предел ожидания записи строки итога потоком в хуке `env`: срок хука у агента известен —
+/// [`LOG_WAIT_KNOWN`], нет — [`LOG_WAIT_UNKNOWN`].
+fn log_wait_max(env: &Env) -> Duration {
+    if env.agent_ms.is_some() {
+        LOG_WAIT_KNOWN
+    } else {
+        LOG_WAIT_UNKNOWN
+    }
+}
 
 /// Запас ожидания потока снимка сверх его сроков: решение, журнал сессии, `snapst-*`, очередь —
 /// запись файлов кэша; на занятом HDD создание файла — до 117 мс (замеры 17b-http), запас — вдвое.
@@ -1652,6 +1683,41 @@ mod tests {
         )
     }
 
+    /// Ревью T10, B-m8 и B-m9: срок сборки снимка со старта сессии (снимок `compact`,
+    /// догоняющий) — не больше 1/5 бюджета хука, как `PUT`; у поводов `checkpoint` — настройка
+    /// (`snapshot_ms` 250 мс, у `SessionEnd` не меньше 1000 мс). Событие → повод — одним
+    /// сопоставлением: события `checkpoint` — свои поводы, прочие — догоняющий.
+    #[test]
+    fn start_snapshot_limited_by_budget_share() {
+        if std::env::var_os("ZAM_TEST_HOOK_BUDGET_MS").is_some()
+            || std::env::var_os("ZAM_TEST_SNAPSHOT_MS").is_some()
+        {
+            eprintln!("SKIP start_snapshot_limited_by_budget_share: тестовые сроки из окружения");
+            return;
+        }
+        let mut env = fresh("snap-limit");
+        let s = Settings::default();
+        let ms = |env: &Env, t: SnapTrigger| snapshot_limit(env, &s, t).as_millis() as u64;
+        env.budget = 1_000;
+        assert_eq!(ms(&env, SnapTrigger::SessionStartCompact), 200);
+        assert_eq!(ms(&env, SnapTrigger::CatchUp), 200);
+        assert_eq!(ms(&env, SnapTrigger::Stop), 250);
+        assert_eq!(ms(&env, SnapTrigger::SessionEnd), 1000);
+        env.budget = 15_000;
+        assert_eq!(ms(&env, SnapTrigger::CatchUp), 250);
+        let pairs = [
+            ("Stop", SnapTrigger::Stop),
+            ("PreCompact", SnapTrigger::PreCompact),
+            ("PostCompact", SnapTrigger::PostCompact),
+            ("SessionEnd", SnapTrigger::SessionEnd),
+            ("SessionStart", SnapTrigger::CatchUp),
+        ];
+        for (event, t) in pairs {
+            assert_eq!(trigger_of_event(event), t, "{event}");
+        }
+        assert_eq!(checkpoint_trigger("SessionStart"), None);
+    }
+
     /// Окружение с целым бюджетом.
     fn fresh(name: &str) -> Env {
         env_at(name, Duration::ZERO)
@@ -1888,7 +1954,7 @@ mod tests {
 
     /// Задача 17d (пункт h; уточняет решение ревью 2c36319, M2 «выйти без строки»): замок занят
     /// и после ожидания (поток пишет строку в `hooks.log` дольше хвоста) — `late` ждёт конца
-    /// записи (в пределах [`LOG_WAIT_MAX`]) и своей строки не добавляет. Раньше хук выходил
+    /// записи (в пределах [`log_wait_max`]) и своей строки не добавляет. Раньше хук выходил
     /// сразу, процесс обрывал поток посреди записи, и неотправленный снимок не оставлял в журнале
     /// ни одной строки.
     #[test]
@@ -1902,7 +1968,7 @@ mod tests {
             *g = Stage::Logged;
         });
         // «запись» кончается через 50 мс после первого (неудачного) ожидания плюс создание
-        // `hooks.log`. Предел здесь не проверяется (это `late_gives_up_…`): с `LOG_WAIT_MAX`
+        // `hooks.log`. Предел здесь не проверяется (это `late_gives_up_…`): с пределом в работе
         // тест падал под полным прогоном workspace на занятом HDD (запись шла дольше 200 мс,
         // 2026-11-14), поэтому предел — щедрый. Выход без ожидания (откат пункта h) по-прежнему
         // даёт пустой журнал.
@@ -1930,12 +1996,18 @@ mod tests {
         h.join().unwrap();
     }
 
-    /// Ревью 17d, I1: ожидание записи потоком — с пределом [`LOG_WAIT_MAX`]. Замок не отпущен
+    /// Ревью 17d, I1: ожидание записи потоком — с пределом [`log_wait_max`]. Замок не отпущен
     /// вовсе (диск стоит) — `late` возвращается за предел, строки нет, второй раз потока не ждёт:
-    /// вывод хука не должен зависеть от остановки диска.
+    /// вывод хука не должен зависеть от остановки диска. Ревью T10, B-m3: предел — 500 мс при
+    /// известном сроке хука у агента, 250 мс при неизвестном (запас после бюджета 300 мс).
     #[test]
     fn late_gives_up_after_bounded_wait_when_lock_stays_busy() {
         let env = fresh("stuck-forever");
+        let mut known = env.clone();
+        known.agent_ms = Some(60_000);
+        assert_eq!(log_wait_max(&known), Duration::from_millis(500));
+        assert_eq!(log_wait_max(&env), Duration::from_millis(250));
+        let limit = log_wait_max(&env);
         let n = std::sync::Arc::new(SendNote::default());
         n.sending("снимок stop", Duration::from_millis(100), ago(500));
         let (release, h) = hold_lock(&n, |_| {});
@@ -1952,10 +2024,10 @@ mod tests {
             });
             let _ = done_tx.send((t.elapsed(), waits));
         });
-        let got = done_rx.recv_timeout(LOG_WAIT_MAX + Duration::from_millis(1500));
+        let got = done_rx.recv_timeout(limit + Duration::from_millis(1500));
         release.send(()).unwrap();
         let (d, waits) = got.expect("ожидание без предела: `late` не вернулся за предел + 1,5 с");
-        assert!(d >= LOG_WAIT_MAX, "ожидание короче предела: {d:?}");
+        assert!(d >= limit, "ожидание короче предела: {d:?}");
         assert_eq!(waits, 1);
         assert!(lines(&env).is_empty(), "{:?}", lines(&env));
         h.join().unwrap();

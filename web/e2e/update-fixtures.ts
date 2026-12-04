@@ -96,8 +96,9 @@ export function fixView(over: Partial<FixView> = {}): FixView {
   };
 }
 
-/** Ответ подмены: вид страницы, сетевой сбой (`'abort'`) или код отказа (`503`). */
-export type FixReply = FixView | 'abort' | number;
+/** Ответ подмены: вид страницы, сетевой сбой (`'abort'`), повисший запрос без ответа (`'hang'`:
+ * сервер принял соединение и молчит) или код отказа (`503`). */
+export type FixReply = FixView | 'abort' | 'hang' | number;
 
 /**
  * `GET /api/v1/admin/update` (и отметка меню оболочки, и страница) — ответ `reply()` на каждый
@@ -110,6 +111,8 @@ export async function routeUpdate(page: Page, reply: () => FixReply): Promise<()
     gets++;
     const r = reply();
     if (r === 'abort') return route.abort('connectionrefused');
+    // запрос остаётся без ответа: его прерывает только срок опроса страницы
+    if (r === 'hang') return;
     if (typeof r === 'number') {
       return route.fulfill({
         status: r,

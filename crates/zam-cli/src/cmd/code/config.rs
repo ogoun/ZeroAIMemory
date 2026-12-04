@@ -234,7 +234,13 @@ pub fn load(home: &Path, root: &Path) -> Result<CodeConfig, CliError> {
             "max_file_bytes",
         )?,
         max_files: ranged(s.max_files, 50_000, 1, 500_000, "max_files")? as u32,
-        parse_timeout_ms: ranged(s.parse_timeout_ms, 2000, 10, 60_000, "parse_timeout_ms")?,
+        parse_timeout_ms: ranged(
+            s.parse_timeout_ms,
+            d.parse_timeout_ms,
+            10,
+            60_000,
+            "parse_timeout_ms",
+        )?,
         send_signatures: s.send_signatures.unwrap_or(d.send_signatures),
     })
 }

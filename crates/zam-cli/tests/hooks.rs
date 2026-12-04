@@ -7584,15 +7584,15 @@ fn slow_log_case(name: &str, until_ms: &str) -> (Proj, String, Duration, bool) {
 }
 
 /// Предел времени хука в [`slow_log_case`]: бюджет 1,5 с + предел ожидания записи строки потоком
-/// снимка (`LOG_WAIT_MAX` — половина запаса на срок агента, 500 мс) + запас отладочной сборки на
-/// файлы.
+/// снимка (`log_wait_max`: 500 мс при известном сроке хука у агента — половина запаса на срок
+/// агента, 250 мс при неизвестном; здесь — больший) + запас отладочной сборки на файлы.
 const SLOW_LOG_MAX: Duration = Duration::from_millis(1500 + 500 + 250);
 
 /// Задача 17d, пункт h (слияние 05f41fc: `put_timeout_reason_uses_actual_limit` упал с пустым
 /// `hooks.log`): поток снимка пишет строку итога под замком, а запись идёт дольше хвоста ожидания
 /// хука (на занятом HDD создание `hooks.log` стоит десятки мс при хвосте 10 мс). Поток держит
 /// замок до 1,6 с от старта: хук (предел ожидания потока ≈ 1,49 с, хвост 10 мс) застаёт замок
-/// занятым и ждёт конца записи в пределах `LOG_WAIT_MAX` (до ≈ 2 с). Раньше хук выходил,
+/// занятым и ждёт конца записи в пределах `log_wait_max` (до ≈ 2 с). Раньше хук выходил,
 /// процесс обрывал поток, и неотправленный снимок не оставлял ни одной строки причины. Строка —
 /// ровно одна и именно потока («…, в очереди: HTTP 500»), снимок в очереди, хук вышел не позже
 /// бюджета и предела ожидания записи.
@@ -7611,7 +7611,7 @@ fn snapshot_outcome_survives_slow_log_write() {
 }
 
 /// Ревью 17d, I1: запись строки потоком снимка стоит (замок до 5 с от старта — остановка диска) —
-/// хук ждёт её не дольше `LOG_WAIT_MAX` и выходит: вывод хука (`decision: block` у `Stop`) не
+/// хук ждёт её не дольше `log_wait_max` и выходит: вывод хука (`decision: block` у `Stop`) не
 /// зависит от диска, агент не убивает хук по своему тайм-ауту (2 с). Строки итога в этом вызове
 /// нет вовсе (своей хук не пишет — этап под замком, поток оборван выходом процесса), снимок в
 /// очереди, и след оставляет следующий хук сессии: исход «в очереди», её отправка пишет строку.
@@ -9597,4 +9597,74 @@ fn kimi_recovery_room_next_to_deep_brief() {
         &kimi,
     ));
     assert!(o.starts_with("Дайджест."), "{o}");
+}
+
+/// Адрес закрытого порта 127.0.0.1 (сервер остановлен, хост жив).
+fn closed_port() -> String {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", l.local_addr().unwrap());
+    drop(l);
+    url
+}
+
+/// Ревью T10, B-m5: связка «хук → повторы и метка недоступности» через бинарник (повторы
+/// включены — `NET_RETRY_ON`). Служба остановлена (порт закрыт): круг отказов хука `prompt` не
+/// короче 5 с ставит метку с причиной «служба не принимает соединения»; со свежей меткой
+/// следующий `prompt` делает одну попытку с окном 1 с и укладывается примерно в 1,2 с; ответ
+/// сервера под меткой снимает её.
+#[test]
+fn unreachable_mark_end_to_end() {
+    let _g = serial();
+    let dead = closed_port();
+    let p = Proj::new("unreach-mark", &dead, "zam_x");
+    let mark = p.cache().join("unreachable.json");
+    let envs = [
+        common::NET_RETRY_ON,
+        ("ZAM_TEST_HOOK_BUDGET_MS", ROOMY_BUDGET_MS),
+    ];
+    let pr = p.ev(
+        "UserPromptSubmit",
+        "um1",
+        json!({"prompt": "проверка метки"}),
+    );
+    let (o, t) = p.hook_env(&dead, "prompt", "claude", pr.to_string().as_bytes(), &envs);
+    assert!(o.status.success(), "{o:?}");
+    assert!(mark.exists(), "круг {:?} — метка: {}", t.inner, p.log());
+    assert!(t.inner >= Duration::from_secs(5), "{:?}", t.inner);
+    assert!(
+        p.log().contains("служба не принимает соединения"),
+        "{}",
+        p.log()
+    );
+    let at = std::fs::read_to_string(&mark).unwrap();
+    // под меткой — одна попытка с окном 1 с, метка не продлевается
+    let pr = p.ev("UserPromptSubmit", "um2", json!({"prompt": "ещё раз"}));
+    let (o, t) = p.hook_env(&dead, "prompt", "claude", pr.to_string().as_bytes(), &envs);
+    assert!(o.status.success(), "{o:?}");
+    assert!(
+        t.inner < Duration::from_millis(1_600),
+        "под меткой ≈ 1,2 с: {:?}",
+        t.inner
+    );
+    assert_eq!(
+        std::fs::read_to_string(&mark).unwrap(),
+        at,
+        "TTL не продлён"
+    );
+    // ответ сервера под меткой снимает её
+    let (url, seen) = common::stub(200, r#"{"stale":0,"text":""}"#, Duration::ZERO);
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    std::fs::write(&mark, json!({"server": url, "at_ms": now_ms}).to_string()).unwrap();
+    let pr = p.ev(
+        "UserPromptSubmit",
+        "um3",
+        json!({"prompt": "сервер вернулся"}),
+    );
+    let (o, _) = p.hook_env(&url, "prompt", "claude", pr.to_string().as_bytes(), &envs);
+    assert!(o.status.success(), "{o:?}");
+    assert!(!seen.lock().unwrap().is_empty());
+    assert!(!mark.exists(), "ответ сервера снимает метку: {}", p.log());
 }
