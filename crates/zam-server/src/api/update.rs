@@ -19,7 +19,8 @@
 //!   1. `[update] backup = true` — копия каталога данных под общим замком копий
 //!      ([`RunBy::Update`], имя — как у прочих копий) в фоне, `status.json` — `backup`; сбой копии —
 //!      `failed` с причиной, запроса нет;
-//!   2. `status.json` — `requested` (в `message` — имя копии), затем `request.json {version,
+//!   2. `status.json` — `requested` (имя копии — в поле `backup` и в `message`), затем
+//!      `request.json {version,
 //!      requested_at, by: "webui"}` — в этом порядке: помощник Linux стартует по появлению файла
 //!      запроса и пишет свой ход, сервер его уже не перезапишет;
 //!   3. служба Windows — помощник ([`job::spawn_helper`]); не запущен — запрос удаляется, `failed`;
@@ -208,6 +209,7 @@ fn begin(st: &AppState, version: &str, last: &mut Option<JobStatus>) -> Result<B
         updated_at: ts,
         message: None,
         error: None,
+        backup: None,
     };
     if !st.cfg.update.backup {
         let config = st.config_file.clone();
@@ -235,7 +237,8 @@ fn begin(st: &AppState, version: &str, last: &mut Option<JobStatus>) -> Result<B
     })
 }
 
-/// Копия перед обновлением (фон): успех — запрос (имя копии — в `message`) и аудит
+/// Копия перед обновлением (фон): успех — запрос (имя копии — в поле `backup` и в `message`;
+/// помощник переписывает `message` своим ходом, `backup` переносит до итога) и аудит
 /// `server.update.apply`, сбой — `failed` и `server.update.result`.
 async fn after_backup(
     st: AppState,
@@ -249,10 +252,11 @@ async fn after_backup(
     let run = guard.run(&cfg, &st.system, Some(&ip)).await;
     let placed = match run.result {
         Ok(rep) => {
-            status.message = rep
+            status.backup = rep
                 .path
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned());
+            status.message = status.backup.clone();
             let keep = status.clone();
             let (d, config) = (dir.clone(), st.config_file.clone());
             // копия exe помощнику (Windows) — сотни МБ: вне потоков runtime
@@ -381,7 +385,8 @@ async fn audit_apply(st: &AppState, status: &JobStatus, ip: &str) {
 }
 
 /// Действующий режим запуска: подмена тестов (фича `test-hooks`) или [`job::detect_mode`];
-/// служба Windows без файла конфигурации — без кнопки (помощнику нужен `--config`).
+/// служба Windows без файла конфигурации — без кнопки (помощнику нужен `--config`), причина — с
+/// полной командой `service install` ([`job::Setup::install_command`]).
 fn mode(st: &AppState) -> Mode {
     #[cfg(feature = "test-hooks")]
     if let Some(m) = st
@@ -392,14 +397,23 @@ fn mode(st: &AppState) -> Mode {
     {
         return m;
     }
-    let mut m = job::detect_mode(&st.run_mode);
+    let setup = setup(st);
+    let mut m = job::detect_mode(&st.run_mode, &setup);
     if m.kind == ModeKind::Windows && st.config_file.is_none() {
         m.can_apply = false;
-        m.reason = Some(
-            "служба запущена без --config: выполните zam-server service install повторно".into(),
-        );
+        let name = m.service.as_deref().unwrap_or(crate::service::DEFAULT_NAME);
+        m.reason = Some(format!(
+            "служба запущена без --config: выполните {}",
+            setup.install_command(ModeKind::Windows, name)
+        ));
     }
     m
+}
+
+/// Как поставлен работающий сервер — для подсказок с командой `service install` и пути описи
+/// отката ([`job::Setup::running`]: свой exe, файл конфигурации запуска, пользователь процесса).
+fn setup(st: &AppState) -> job::Setup {
+    job::Setup::running(st.config_file.as_deref())
 }
 
 /// `status.json` каталога `dir`; зависшая задача снимается на месте ([`job::expire_stale`],
@@ -411,6 +425,7 @@ fn current_job(st: &AppState, dir: &std::path::Path, mode: &Mode) -> Option<JobS
         dir,
         s,
         mode,
+        &setup(st),
         st.cfg.update.start_timeout_s,
         now(),
     ))

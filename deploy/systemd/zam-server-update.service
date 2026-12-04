@@ -4,6 +4,9 @@
 # с описью отката, запускает службу и ждёт /health новой версии; сбой — откат. Ход — в
 # <data_dir>/update/status.json, журнал — <data_dir>/update/update.log.
 # `zam-server service install` подставляет WorkingDirectory и ExecStart (exe, конфиг, имя службы).
+# Остановка помощника (systemctl stop, выключение системы): SIGTERM получает только он сам
+# (KillMode=mixed — дочерние systemctl и zam-server rollback доработают), помощник доводит
+# задачу до итога — откат по описи и запуск прежней версии — за TimeoutStopSec, потом SIGKILL.
 [Unit]
 Description=ZeroAIMemory: обновление сервера
 
@@ -12,3 +15,5 @@ Type=oneshot
 WorkingDirectory=/opt/zeroaimemory
 ExecStart=/opt/zeroaimemory/zam-server update apply --config /etc/zeroaimemory/config.toml --service zam-server --request
 TimeoutStartSec=3h
+TimeoutStopSec=15min
+KillMode=mixed

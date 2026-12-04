@@ -10,9 +10,13 @@
 //! петле — только в отладочной сборке, для тестов). Размер — из API, SHA-256 — из `SHA256SUMS`
 //! выпуска, распакованный `stage/zam-server --version` должен назвать целевую версию.
 //!
-//! **Linux от root** (`super::fsowner`; ревью T4): конфигурация, каталог установки и все каталоги
-//! их путей — root без записи группе и прочим, каталог данных — не root, иначе отказ до любого
-//! действия. Рабочий каталог — `<install_dir>/.update` (`0700`, службе недоступен). Файлы
+//! **Linux от root** (`super::fsowner`; ревью T4, финальный обзор): первым делом — сброс
+//! дополнительных групп root (`setgroups(0)`, под `sudo` они остаются). Конфигурация, каталог
+//! установки, `zam-server` в нём и все каталоги их путей — root без записи группе и прочим,
+//! каталог данных — не root и (служба systemd) принадлежит пользователю службы (`User=` юнита),
+//! иначе отказ до любого действия; перед остановкой службы — то же для каталогов комплекта внутри
+//! каталога установки (настоящий каталог, не ссылка). Рабочий каталог — `<install_dir>/.update`
+//! (`0700`, службе недоступен). Файлы
 //! `<data_dir>/update/` (`status.json`, `update.log`, `request.json`) поток трогает только с
 //! правами файловой системы владельца каталога данных (`setfsuid`/`setfsgid` на время операции;
 //! `O_NOFOLLOW` и предел чтения — в `super::job`); откат баз — дочерний `zam-server rollback` с
@@ -31,7 +35,16 @@
 //!
 //! **Итог — всегда терминальный** (`done | rolled_back | failed`), в том числе при панике
 //! ([`execute`] ловит её и доводит задачу: файлы заменены — возврат по описи и запуск, служба
-//! остановлена — запуск). Сроки: подготовка (загрузка и проверка) — до [`PREPARE_LIMIT`]; вся
+//! остановлена — запуск) и при сигнале остановки (Unix: SIGTERM, SIGINT, SIGHUP — `systemctl
+//! stop`, выключение системы, Ctrl+C): обработчик только ставит флаг, помощник проверяет его на
+//! каждом шаге, в ожидании загрузки и `/health`, после остановки и запуска службы и между файлами
+//! замены — и идёт тем же путём, что после паники, итог `failed` «прервано сигналом …». Сам откат
+//! сигналом не прерывается (юнит помощника: `TimeoutStopSec=15min`, `KillMode=mixed`). Путь описи
+//! отката (`rollback.json`) — в пояснении шага `installing`. Перед остановкой службы проверяется
+//! место: новые файлы, копия заменяемых и запас ([`space_plan`]). Итоговая запись `status.json`
+//! — с повтором на занятость (`job::write_final_status`). Недоверенные строки (`request.json`,
+//! `status.json`) в журнал и терминал — через `job::shown`. Сроки: подготовка (загрузка и
+//! проверка) — до [`PREPARE_LIMIT`]; вся
 //! задача — до [`job_limit`] (Linux — меньше `TimeoutStartSec=3h` юнита помощника, Windows —
 //! `start_timeout_s` + 2 ч, меньше срока, после которого сервер снимает задачу); ожидание
 //! `/health` новой версии — `start_timeout_s`, но с запасом [`ROLLBACK_RESERVE`] на откат.
@@ -41,6 +54,7 @@
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
@@ -51,7 +65,7 @@ use zam_store::time::{fmt_ts, now, parse_ts};
 use super::control::ServiceControl;
 use super::fsowner::{self, Owner};
 use super::install::{self, RollbackManifest};
-use super::job::{self, JobState, JobStatus};
+use super::job::{self, JobState, JobStatus, state_name};
 use super::releases;
 use crate::config::{CliOverrides, ServerConfig};
 
@@ -72,6 +86,57 @@ const SUMS_MAX: u64 = 1 << 20;
 const LOG_MAX: u64 = 1 << 20;
 /// Период опроса `/health` и состояния службы.
 const POLL: Duration = Duration::from_millis(500);
+/// Запас свободного места сверх расчёта замены ([`space_plan`]), байт.
+pub const SPACE_RESERVE: u64 = 64 << 20;
+
+/// Номер сигнала, прервавшего помощника (Unix: SIGTERM, SIGINT, SIGHUP — обработчики ставит
+/// [`cli`]); 0 — не было. Тесты подставляют свой флаг ([`ApplyArgs::interrupt`]).
+static SIGNAL: AtomicI32 = AtomicI32::new(0);
+
+/// Имя сигнала по номеру (Linux): 15 — SIGTERM, 2 — SIGINT, 1 — SIGHUP.
+pub fn signal_name(n: i32) -> String {
+    match n {
+        15 => "SIGTERM".into(),
+        2 => "SIGINT".into(),
+        1 => "SIGHUP".into(),
+        n => format!("сигнал {n}"),
+    }
+}
+
+/// Причина итога задачи, прерванной сигналом `n`.
+fn signal_reason(n: i32) -> String {
+    format!(
+        "прервано сигналом {} (остановка помощника или выключение системы)",
+        signal_name(n)
+    )
+}
+
+/// Обработчики SIGTERM, SIGINT, SIGHUP помощника (Unix): номер сигнала — в [`SIGNAL`], задачу до
+/// итога доводит сам помощник. `SA_RESTART`: ожидание дочерних процессов (`systemctl`,
+/// `zam-server rollback`), чтение и запись не обрываются ошибкой `EINTR`. Повторный сигнал
+/// процесс не завершает: откат не прерывается (SIGKILL — по `TimeoutStopSec` юнита).
+#[cfg(unix)]
+fn install_signal_handlers() -> std::io::Result<()> {
+    extern "C" fn on_signal(sig: libc::c_int) {
+        // в обработчике — только атомарная запись (безопасна для сигналов)
+        SIGNAL.store(sig, Ordering::SeqCst);
+    }
+    let handler: extern "C" fn(libc::c_int) = on_signal;
+    for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+        // SAFETY: sigaction — структура C, нули допустимы; маска пустая; обработчик только
+        // пишет атомарную переменную
+        unsafe {
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = handler as *const () as libc::sighandler_t;
+            sa.sa_flags = libc::SA_RESTART;
+            libc::sigemptyset(&mut sa.sa_mask);
+            if libc::sigaction(sig, &sa, std::ptr::null_mut()) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+    }
+    Ok(())
+}
 
 /// Откуда задача.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -100,6 +165,10 @@ pub struct ApplyArgs {
     /// Окружение слоя `ZAM_*` конфигурации; `None` — окружение процесса (тесты передают своё:
     /// `ZAM_*` окружения теста, например `ZAM_REQUIRE_ML` в CI, — не ключи конфигурации).
     pub env: Option<Vec<(String, String)>>,
+    /// Флаг прерывания: номер сигнала, 0 — не было; `None` — флаг процесса (его ставят
+    /// обработчики сигналов [`cli`]). Тесты ставят свой флаг из тестовой службы — как сигнал
+    /// посреди шага.
+    pub interrupt: Option<Arc<AtomicI32>>,
 }
 
 /// Итог помощника.
@@ -143,6 +212,7 @@ pub fn run(
             updated_at: ts,
             message,
             error,
+            backup: None,
         }
     };
     match execute(args, ctl, health) {
@@ -284,15 +354,9 @@ pub fn probe_version(exe: &Path) -> Result<Version, String> {
         .ok_or_else(|| format!("{} --version: не версия «{line}»", exe.display()))
 }
 
-/// Имя шага, как в `status.json` (`rolling_back`).
-pub fn state_name(state: JobState) -> String {
-    serde_json::to_value(state)
-        .ok()
-        .and_then(|v| v.as_str().map(str::to_owned))
-        .unwrap_or_else(|| format!("{state:?}"))
-}
-
-/// Ход задачи человеку (`update status`): шаг, версии, время, пояснение и ошибка, журнал.
+/// Ход задачи человеку (`update status`): шаг, версии, время, пояснение и ошибка, копия перед
+/// обновлением, журнал. Строки `status.json` — через [`job::shown`] (файл пишет пользователь
+/// службы: управляющие символы не попадают в терминал).
 pub fn status_text(status: Option<&JobStatus>, log: &Path) -> String {
     let Some(s) = status else {
         return format!(
@@ -301,35 +365,112 @@ pub fn status_text(status: Option<&JobStatus>, log: &Path) -> String {
         );
     };
     let state = state_name(s.state);
+    let sh = |v: &str| job::shown(v);
     let mut t = format!(
         "задача {}: {state}{}\nверсии: {} → {}\nначата: {}\nход: {}",
-        s.job,
+        sh(&s.job),
         if s.state.terminal() {
             " (итог)"
         } else {
             " (идёт)"
         },
-        s.from,
-        s.to,
-        s.started_at,
-        s.updated_at
+        sh(&s.from),
+        sh(&s.to),
+        sh(&s.started_at),
+        sh(&s.updated_at)
     );
     if let Some(m) = &s.message {
-        t.push_str(&format!("\nпояснение: {m}"));
+        t.push_str(&format!("\nпояснение: {}", sh(m)));
     }
     if let Some(e) = &s.error {
-        t.push_str(&format!("\nошибка: {e}"));
+        t.push_str(&format!("\nошибка: {}", sh(e)));
+    }
+    if let Some(b) = &s.backup {
+        t.push_str(&format!("\nкопия перед обновлением: {}", sh(b)));
     }
     t.push_str(&format!("\nжурнал помощника: {}", log.display()));
     t
+}
+
+/// Каталог копии прежних файлов версии `from` в рабочем каталоге помощника `work`.
+pub fn rollback_dir(work: &Path, from: &str) -> PathBuf {
+    work.join(format!("rollback-{from}"))
+}
+
+/// Опись отката (`rollback.json`) версии `from` в рабочем каталоге помощника `work`.
+pub fn rollback_manifest(work: &Path, from: &str) -> PathBuf {
+    rollback_dir(work, from).join(install::MANIFEST_FILE)
+}
+
+/// Сумма размеров файлов `files` (пути относительно `root`); нет файла — 0.
+pub fn files_size(root: &Path, files: &[PathBuf]) -> u64 {
+    files
+        .iter()
+        .filter_map(|rel| std::fs::symlink_metadata(root.join(rel)).ok())
+        .filter(|m| m.is_file())
+        .map(|m| m.len())
+        .fold(0, u64::saturating_add)
+}
+
+/// Место для замены файлов (после распаковки, до остановки службы): `(каталог, нужно байт)`. Том
+/// установки — новые файлы (`stage`, `stage_bytes`: каждый ложится рядом с целью временным файлом)
+/// и заменяемые прежние (`replaced_bytes`: Linux — их копия в `<установка>/.update`, Windows —
+/// занятый файл уходит в `*.old-<n>`); том рабочего каталога — копия прежних. К каждому —
+/// [`SPACE_RESERVE`]. Каталоги на одном томе — решает больший итог (у тома установки он не меньше).
+pub fn space_plan(
+    install: &Path,
+    work: &Path,
+    stage_bytes: u64,
+    replaced_bytes: u64,
+) -> [(PathBuf, u64); 2] {
+    [
+        (
+            install.to_path_buf(),
+            stage_bytes
+                .saturating_add(replaced_bytes)
+                .saturating_add(SPACE_RESERVE),
+        ),
+        (
+            work.to_path_buf(),
+            replaced_bytes.saturating_add(SPACE_RESERVE),
+        ),
+    ]
+}
+
+/// Не хватает места на томе каталога `dir`: свободно `free`, нужно `need` байт — причина `failed`.
+pub fn short_of_space(dir: &Path, free: u64, need: u64) -> Option<String> {
+    let mb = |b: u64| b.div_ceil(1 << 20);
+    (free < need).then(|| {
+        format!(
+            "мало места на томе {}: свободно {} МБ, для замены файлов нужно не меньше {} МБ (новые \
+             файлы, копия заменяемых и запас {} МБ) — служба не останавливалась",
+            dir.display(),
+            free >> 20,
+            mb(need),
+            SPACE_RESERVE >> 20
+        )
+    })
 }
 
 /// Проверка `/health`: отвечает ли сервер версией.
 type Health = dyn Fn(&Version) -> bool;
 
 /// `update apply` из командной строки: настоящая служба ([`super::control`]), `/health` по
-/// конфигурации; печать итога; код выхода ([`Outcome::exit_code`]).
+/// конфигурации; печать итога; код выхода ([`Outcome::exit_code`]). Первым делом, до любых
+/// потоков: сброс дополнительных групп root (`fsowner::drop_supplementary_groups`) и обработчики
+/// сигналов остановки (Unix).
 pub fn cli(args: &ApplyArgs) -> i32 {
+    if let Err(e) = fsowner::drop_supplementary_groups() {
+        eprintln!("ошибка: {e}");
+        return 1;
+    }
+    #[cfg(unix)]
+    if let Err(e) = install_signal_handlers() {
+        eprintln!(
+            "предупреждение: обработчики сигналов не поставлены ({e}): сигнал остановки посреди \
+             замены файлов завершит помощника без отката"
+        );
+    }
     let env = Env::load(args);
     let (ctl, health): (Box<dyn ServiceControl>, Box<Health>) = match &env {
         Ok(e) => {
@@ -382,10 +523,11 @@ struct Env {
 }
 
 impl Env {
-    /// Linux от root — сначала доверие (ревью T4, Important 2): файл конфигурации, каталог
-    /// установки и все каталоги их путей — root и закрыты на запись группе и прочим
-    /// (`fsowner::check_root_owned`); каталог данных — не root (`fsowner::data_owner`). Иначе —
-    /// отказ до любого действия (ничего не пишется).
+    /// Linux от root — сначала доверие (ревью T4, Important 2; финальный обзор): файл
+    /// конфигурации, каталог установки, `zam-server` в нём (root его запускает: проба версии,
+    /// `service install`, откат баз) и все каталоги их путей — root и закрыты на запись группе и
+    /// прочим (`fsowner::check_root_owned`); каталог данных — не root (`fsowner::data_owner`).
+    /// Иначе — отказ до любого действия (ничего не пишется).
     fn load(args: &ApplyArgs) -> Result<Env, String> {
         let config = std::path::absolute(&args.config)
             .map_err(|e| format!("путь конфигурации {}: {e}", args.config.display()))?;
@@ -402,6 +544,7 @@ impl Env {
         if fsowner::is_root() {
             fsowner::check_root_owned(&config)?;
             fsowner::check_root_owned(&install_dir)?;
+            fsowner::check_root_owned(&install_dir.join(exe_name()))?;
         }
         let env: Vec<(String, String)> = match &args.env {
             Some(e) => e.clone(),
@@ -496,13 +639,13 @@ impl JobFile {
             Ok(None) => Some("status.json пропал или испорчен".to_string()),
             Ok(Some(d)) if d.job != self.status.job => Some(format!(
                 "в status.json другая задача {} ({})",
-                d.job,
+                job::shown(&d.job),
                 state_name(d.state)
             )),
             Ok(Some(d)) if d.state.terminal() => Some(format!(
                 "задачу завершил не помощник ({}): {}",
                 state_name(d.state),
-                d.error.unwrap_or_default()
+                job::shown(&d.error.unwrap_or_default())
             )),
             Ok(Some(_)) => None,
         };
@@ -540,8 +683,17 @@ impl JobFile {
         }
     }
 
+    /// Запись хода; итог (`done | rolled_back | failed`) — с повтором `rename` на занятость
+    /// (`job::write_final_status`).
     fn save(&mut self) {
-        match fsowner::run_as(self.owner, || job::write_status(&self.dir, &self.status)) {
+        let wrote = fsowner::run_as(self.owner, || {
+            if self.status.state.terminal() {
+                job::write_final_status(&self.dir, &self.status)
+            } else {
+                job::write_status(&self.dir, &self.status)
+            }
+        });
+        match wrote {
             Ok(()) => self.fresh = false,
             Err(e) => self.log.line(&format!("status.json не записан: {e}")),
         }
@@ -570,6 +722,8 @@ struct Progress {
     stopped: bool,
     /// Каталог копии прежних файлов: замена могла начаться.
     rollback_dir: Option<PathBuf>,
+    /// Идёт откат (или возврат службы): сигнал его не прерывает.
+    recovering: bool,
     /// Итог записан.
     finished: bool,
 }
@@ -580,13 +734,40 @@ enum Stop {
     Fail(String),
     /// Задача перехвачена — работа прекращается.
     Foreign(String),
+    /// Прервано сигналом (номер) — итог, как после паники ([`Helper::abandon`]).
+    Signal(i32),
 }
 
 type Step<T> = Result<T, Stop>;
 
+impl Stop {
+    /// Причина текстом (сигнал — «прервано сигналом …»).
+    fn text(self) -> String {
+        match self {
+            Stop::Fail(e) | Stop::Foreign(e) => e,
+            Stop::Signal(n) => signal_reason(n),
+        }
+    }
+}
+
 impl From<String> for Stop {
     fn from(s: String) -> Stop {
         Stop::Fail(s)
+    }
+}
+
+/// Шаг не записан ([`Helper::step`]): задача перехвачена или пришёл сигнал.
+enum Halt {
+    Foreign(String),
+    Signal(i32),
+}
+
+impl From<Halt> for Stop {
+    fn from(h: Halt) -> Stop {
+        match h {
+            Halt::Foreign(e) => Stop::Foreign(e),
+            Halt::Signal(n) => Stop::Signal(n),
+        }
     }
 }
 
@@ -618,6 +799,12 @@ pub fn execute(
         Err(e) => return Outcome::Refused(e),
     };
     let log = Log::new(&env);
+    // от root: владелец каталога данных — пользователь службы (его правами помощник там действует)
+    if let Some(o) = env.owner
+        && let Err(why) = ctl.check_data_owner(&env.data_dir, o)
+    {
+        return not_started(&env, args, &log, why);
+    }
     let _lock = match lock(&env) {
         Ok(Some(l)) => l,
         Ok(None) => {
@@ -656,7 +843,14 @@ pub fn execute(
     let target = begun.target;
     match std::panic::catch_unwind(AssertUnwindSafe(|| h.flow(target))) {
         Ok(out) => out,
-        Err(p) => h.after_panic(p),
+        Err(p) => {
+            let what = p
+                .downcast_ref::<&str>()
+                .map(|s| (*s).to_string())
+                .or_else(|| p.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "без описания".into());
+            h.abandon(format!("внутренняя ошибка помощника обновления: {what}"))
+        }
     }
 }
 
@@ -698,7 +892,8 @@ fn prepare_work(work: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Задача не начата (замок занят — идёт другой помощник; рабочий каталог или замок недоступны).
+/// Задача не начата (владелец каталога данных — не пользователь службы; замок занят — идёт
+/// другой помощник; рабочий каталог или замок недоступны).
 /// Запрос сервера всё равно берётся (иначе путь-юнит запускал бы помощника снова и снова, пока
 /// systemd не остановит его пределом запусков); его задача (`requested` этой версии) — `failed`
 /// с причиной **[решение исполнителя M8.9]**.
@@ -775,7 +970,8 @@ fn begin(env: &Env, args: &ApplyArgs, log: &Log) -> Result<Begun, Box<Outcome>> 
                 Some(s) if s.state == JobState::Requested && s.to == req.version => {
                     log.line(&format!(
                         "задача {}: запрос обновления до {} взят",
-                        s.job, req.version
+                        job::shown(&s.job),
+                        job::shown(&req.version)
                     ));
                     (job_file(env, s, log, false), req.version, None)
                 }
@@ -783,15 +979,15 @@ fn begin(env: &Env, args: &ApplyArgs, log: &Log) -> Result<Begun, Box<Outcome>> 
                     let what = match other {
                         Some(s) => format!(
                             "в status.json задача {} ({}, до {})",
-                            s.job,
+                            job::shown(&s.job),
                             state_name(s.state),
-                            s.to
+                            job::shown(&s.to)
                         ),
                         None => "status.json нет".into(),
                     };
                     let why = format!(
                         "запрос обновления до {} без своей задачи ({what}) — удалён без действий",
-                        req.version
+                        job::shown(&req.version)
                     );
                     log.line(&why);
                     return idle(why);
@@ -806,10 +1002,11 @@ fn begin(env: &Env, args: &ApplyArgs, log: &Log) -> Result<Begun, Box<Outcome>> 
                 && !s.state.terminal()
             {
                 return Err(Box::new(Outcome::Refused(format!(
-                    "обновление уже идёт (задача {}, шаг {} с {}): дождитесь его конца — \n                     zam-server update status",
-                    s.job,
+                    "обновление уже идёт (задача {}, шаг {} с {}): дождитесь его конца — \
+                     zam-server update status",
+                    job::shown(&s.job),
                     state_name(s.state),
-                    s.updated_at
+                    job::shown(&s.updated_at)
                 ))));
             }
             let installed = probe_version(&env.exe())
@@ -824,6 +1021,7 @@ fn begin(env: &Env, args: &ApplyArgs, log: &Log) -> Result<Begun, Box<Outcome>> 
                 updated_at: ts,
                 message: None,
                 error: None,
+                backup: None,
             };
             log.line(&format!("задача {}: обновление до {v} из консоли", s.job));
             (job_file(env, s, log, true), v.to_string(), Some(installed))
@@ -832,7 +1030,7 @@ fn begin(env: &Env, args: &ApplyArgs, log: &Log) -> Result<Begun, Box<Outcome>> 
     // взяв запрос — сразу свой ход, чтобы сервер не снял `requested` как невзятый
     if let Err(e) = file.write(
         JobState::Downloading,
-        Some(format!("проверка версии {target_str}")),
+        Some(format!("проверка версии {}", job::shown(&target_str))),
         None,
     ) {
         return Err(Box::new(Outcome::Refused(e)));
@@ -851,7 +1049,10 @@ fn begin(env: &Env, args: &ApplyArgs, log: &Log) -> Result<Begun, Box<Outcome>> 
         }
     };
     let target = match version::parse(&target_str) {
-        None => Err(format!("в запросе не версия: «{target_str}»")),
+        None => Err(format!(
+            "в запросе не версия: «{}»",
+            job::shown(&target_str)
+        )),
         Some(t) if t <= installed => Err(format!(
             "версия {t} не новее установленной {installed}: понижение и повтор не выполняются"
         )),
@@ -892,11 +1093,24 @@ impl Helper<'_> {
         self.progress.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Шаг: запись хода (`message`) и строка журнала.
-    fn step(&self, state: JobState, message: String) -> Step<()> {
+    /// Шаг: запись хода (`message`) и строка журнала. Пришёл сигнал — шаг не начинается.
+    fn step(&self, state: JobState, message: String) -> Result<(), Halt> {
+        if let Some(n) = self.interrupted() {
+            return Err(Halt::Signal(n));
+        }
         self.log.line(&format!("{}: {message}", state_name(state)));
         let r = self.job().write(state, Some(message), None);
-        r.map_err(Stop::Foreign)
+        r.map_err(Halt::Foreign)
+    }
+
+    /// Сигнал, прервавший помощника (номер); во время отката — `None` (откат доводится до конца).
+    fn interrupted(&self) -> Option<i32> {
+        if self.progress().recovering {
+            return None;
+        }
+        let flag = self.args.interrupt.as_deref().unwrap_or(&SIGNAL);
+        let n = flag.load(Ordering::SeqCst);
+        (n != 0).then_some(n)
     }
 
     /// Фоновый ход (`updated_at` раз в [`BEAT_EVERY`]) на время долгого шага.
@@ -929,13 +1143,19 @@ impl Helper<'_> {
             Ok(p) => p,
             Err(Stop::Fail(e)) => return self.fail(e),
             Err(Stop::Foreign(e)) => return self.foreign(e, None),
+            Err(Stop::Signal(n)) => return self.abandon(signal_reason(n)),
         };
+        // до остановки службы: каталоги комплекта в каталоге установки и место для замены
+        if let Err(e) = self.ready_to_replace(&prepared) {
+            let _ = std::fs::remove_dir_all(&prepared.download);
+            return self.fail(e);
+        }
         // шаг 4: остановка
-        if let Err(stop) = self.step(
+        if let Err(h) = self.step(
             JobState::Stopping,
             "остановка службы (сервер дожидается записи индекса)".into(),
         ) {
-            return self.stopped_out(stop, false);
+            return self.stopped_out(h.into(), false);
         }
         self.progress().stopped = true;
         let stopped = {
@@ -945,14 +1165,19 @@ impl Helper<'_> {
         if let Err(e) = stopped {
             return self.stopped_out(Stop::Fail(format!("служба не остановлена: {e}")), true);
         }
-        // шаг 5: замена файлов
-        if let Err(stop) = self.step(
+        // шаг 5: замена файлов; путь описи отката — в пояснении шага и в журнале: по нему
+        // прежние файлы возвращают вручную, если помощник не довёл задачу до итога
+        let rollback_dir = rollback_dir(&self.env.work, &self.installed.to_string());
+        if let Err(h) = self.step(
             JobState::Installing,
-            format!("замена файлов {} → {target}", self.installed),
+            format!(
+                "замена файлов {} → {target}; опись отката — {}",
+                self.installed,
+                rollback_dir.join(install::MANIFEST_FILE).display()
+            ),
         ) {
-            return self.stopped_out(stop, true);
+            return self.stopped_out(h.into(), true);
         }
-        let rollback_dir = self.env.work.join(format!("rollback-{}", self.installed));
         if let Err(e) = fresh_dir(&rollback_dir) {
             return self.stopped_out(
                 Stop::Fail(format!("каталог копии прежних файлов: {e}")),
@@ -967,11 +1192,16 @@ impl Helper<'_> {
                 &prepared.files,
                 &self.env.install_dir,
                 &rollback_dir,
+                &|| self.interrupted().is_some(),
             )
         };
         let manifest = match overlaid {
             Ok(m) => m,
             Err(e) => {
+                // сигнал между файлами — откат по описи, как после паники
+                if let Some(out) = self.on_signal() {
+                    return out;
+                }
                 let why = format!("файлы не заменены: {e}");
                 return match install::load_manifest(&rollback_dir) {
                     // замена могла начаться — откат по описи
@@ -986,7 +1216,11 @@ impl Helper<'_> {
             manifest.added.len(),
             rollback_dir.display()
         ));
-        if let Err(e) = self.ctl.refresh_units(&self.env.exe()) {
+        let units = self.ctl.refresh_units(&self.env.exe());
+        if let Some(out) = self.on_signal() {
+            return out;
+        }
+        if let Err(e) = units {
             return self.rollback(
                 &target,
                 Some(&manifest),
@@ -1006,19 +1240,22 @@ impl Helper<'_> {
             );
         }
         // шаг 6: запуск и /health
-        if let Err(stop) = self.step(
+        if let Err(h) = self.step(
             JobState::Starting,
             format!("запуск {target}, ожидание /health"),
         ) {
-            return match stop {
-                Stop::Foreign(e) => self.foreign(e, Some(&manifest)),
-                Stop::Fail(e) => self.rollback(&target, Some(&manifest), e),
+            return match h {
+                Halt::Foreign(e) => self.foreign(e, Some(&manifest)),
+                Halt::Signal(n) => self.abandon(signal_reason(n)),
             };
         }
         let started = {
             let _b = self.beat();
             self.ctl.start()
         };
+        if let Some(out) = self.on_signal() {
+            return out;
+        }
         if let Err(e) = started {
             return self.rollback(
                 &target,
@@ -1030,8 +1267,10 @@ impl Helper<'_> {
             .start_timeout
             .min(self.remaining().saturating_sub(ROLLBACK_RESERVE))
             .max(Duration::from_secs(1));
-        if let Err(e) = self.wait_healthy(&target, limit) {
-            return self.rollback(&target, Some(&manifest), e);
+        match self.wait_healthy(&target, limit) {
+            Ok(()) => {}
+            Err(Stop::Signal(n)) => return self.abandon(signal_reason(n)),
+            Err(stop) => return self.rollback(&target, Some(&manifest), stop.text()),
         }
         self.done(
             &target,
@@ -1039,6 +1278,37 @@ impl Helper<'_> {
             &rollback_dir,
             format!("обновлено: {} → {target}", self.installed),
         )
+    }
+
+    /// Пришёл сигнал — итог, как после паники ([`Self::abandon`]); нет — `None`.
+    fn on_signal(&self) -> Option<Outcome> {
+        self.interrupted().map(|n| self.abandon(signal_reason(n)))
+    }
+
+    /// До остановки службы, после распаковки: от root — каталоги комплекта внутри каталога
+    /// установки (`fsowner::check_install_dirs`: настоящий каталог root без записи группе и
+    /// прочим); место на томах установки и рабочего каталога ([`space_plan`]). Свободное место
+    /// не узнать — строка журнала, замена идёт.
+    fn ready_to_replace(&self, p: &Prepared) -> Result<(), String> {
+        #[cfg(unix)]
+        if fsowner::is_root() {
+            fsowner::check_install_dirs(&self.env.install_dir, &p.files)?;
+        }
+        let stage = files_size(&p.stage, &p.files);
+        let replaced = files_size(&self.env.install_dir, &p.files);
+        for (dir, need) in space_plan(&self.env.install_dir, &self.env.work, stage, replaced) {
+            match fs4::available_space(&dir) {
+                Ok(free) => {
+                    if let Some(why) = short_of_space(&dir, free, need) {
+                        return Err(why);
+                    }
+                }
+                Err(e) => self
+                    .log
+                    .line(&format!("свободное место {}: {e}", dir.display())),
+            }
+        }
+        Ok(())
     }
 
     /// Шаги 2–3: адреса, выпуск, место, загрузка, проверка, распаковка, проба версии.
@@ -1183,7 +1453,8 @@ impl Helper<'_> {
     }
 
     /// Загрузка `url` в `dest` с размером `size` в отдельном потоке: срок `deadline`, ход
-    /// [`Beat`]. Поток загрузки по сроку не ждётся (обрывается выходом помощника).
+    /// [`Beat`]; сигнал проверяется раз в [`POLL`]. Поток загрузки по сроку и сигналу не ждётся
+    /// (обрывается выходом помощника).
     fn fetch(&self, url: &str, dest: &Path, size: u64, deadline: Instant) -> Step<()> {
         let (u, d) = (url.to_string(), dest.to_path_buf());
         let (tx, rx) = mpsc::channel();
@@ -1191,32 +1462,46 @@ impl Helper<'_> {
             let _ = tx.send(zam_fetch::download(&u, &d, Some(size)));
         });
         let _b = self.beat();
-        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(e)) => Err(Stop::Fail(e.to_string())),
-            Err(_) => Err(Stop::Fail(format!(
-                "загрузка {url} не уложилась в {} мин",
-                PREPARE_LIMIT.as_secs() / 60
-            ))),
+        loop {
+            if let Some(n) = self.interrupted() {
+                return Err(Stop::Signal(n));
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(left.min(POLL)) {
+                Ok(r) => return r.map_err(|e| Stop::Fail(e.to_string())),
+                Err(RecvTimeoutError::Timeout) if Instant::now() < deadline => {}
+                Err(_) => {
+                    return Err(Stop::Fail(format!(
+                        "загрузка {url} не уложилась в {} мин",
+                        PREPARE_LIMIT.as_secs() / 60
+                    )));
+                }
+            }
         }
     }
 
-    /// Ждёт `/health` версии `v` до `limit`; служба упала — сразу ошибка.
-    fn wait_healthy(&self, v: &Version, limit: Duration) -> Result<(), String> {
+    /// Ждёт `/health` версии `v` до `limit`; служба упала — сразу ошибка, сигнал (кроме отката)
+    /// — [`Stop::Signal`].
+    fn wait_healthy(&self, v: &Version, limit: Duration) -> Step<()> {
         let _b = self.beat();
         let t = Instant::now();
         loop {
+            if let Some(n) = self.interrupted() {
+                return Err(Stop::Signal(n));
+            }
             if (self.health)(v) {
                 return Ok(());
             }
             if self.ctl.failed() {
-                return Err(format!("служба с версией {v} упала при запуске"));
+                return Err(Stop::Fail(format!(
+                    "служба с версией {v} упала при запуске"
+                )));
             }
             if t.elapsed() >= limit {
-                return Err(format!(
+                return Err(Stop::Fail(format!(
                     "версия {v} не ответила на /health за {} с",
                     limit.as_secs()
-                ));
+                )));
             }
             std::thread::sleep(POLL);
         }
@@ -1229,17 +1514,38 @@ impl Helper<'_> {
     }
 
     /// Сбой после начала остановки, до замены файлов: служба запускается снова, итог `failed`
-    /// (`stopped` — остановка уже была).
+    /// (`stopped` — остановка уже была); не запустилась — это дописывается к причине. Сигнал —
+    /// итог, как после паники ([`Self::abandon`]).
     fn stopped_out(&self, stop: Stop, stopped: bool) -> Outcome {
-        if stopped && !self.args.no_service {
-            match self.ctl.start() {
-                Ok(()) => self.log.line("служба запущена снова (файлы не тронуты)"),
-                Err(e) => self.log.line(&format!("служба не запущена снова: {e}")),
+        match stop {
+            Stop::Signal(n) => self.abandon(signal_reason(n)),
+            Stop::Fail(e) => {
+                let note = self.restart(stopped);
+                self.fail(format!("{e}{note}"))
+            }
+            Stop::Foreign(e) => {
+                self.restart(stopped);
+                Outcome::Refused(format!("работа прекращена: {e}"))
             }
         }
-        match stop {
-            Stop::Fail(e) => self.fail(e),
-            Stop::Foreign(e) => Outcome::Refused(format!("работа прекращена: {e}")),
+    }
+
+    /// Запуск службы снова после остановки без замены файлов (`stopped`; не служба — ничего).
+    /// Итог — заметка к причине: пусто или «; служба после этого не запустилась: …».
+    fn restart(&self, stopped: bool) -> String {
+        if !stopped || self.args.no_service {
+            return String::new();
+        }
+        self.progress().recovering = true;
+        match self.ctl.start() {
+            Ok(()) => {
+                self.log.line("служба запущена снова (файлы не тронуты)");
+                String::new()
+            }
+            Err(e) => {
+                self.log.line(&format!("служба не запущена снова: {e}"));
+                format!("; служба после этого не запустилась: {e}")
+            }
         }
     }
 
@@ -1330,12 +1636,13 @@ impl Helper<'_> {
 
     /// Действия отката: остановка, базы (копии миграции этой задачи — новым бинарником), файлы по
     /// описи, прежние юниты, запуск и `/health` прежней версии. Итог — (прежняя версия отвечает
-    /// или сервер не служба и файлы возвращены, заметки сбоев).
+    /// или сервер не служба и файлы возвращены, заметки сбоев). Сигнал откат не прерывает.
     fn undo(
         &self,
         manifest: Option<&RollbackManifest>,
         installed: &Version,
     ) -> (bool, Vec<String>) {
+        self.progress().recovering = true;
         let mut notes = Vec::new();
         {
             let _b = self.beat();
@@ -1378,8 +1685,8 @@ impl Helper<'_> {
             .max(Duration::from_secs(30));
         match self.wait_healthy(installed, limit) {
             Ok(()) => (true, notes),
-            Err(e) => {
-                notes.push(e);
+            Err(stop) => {
+                notes.push(stop.text());
                 (false, notes)
             }
         }
@@ -1468,17 +1775,17 @@ impl Helper<'_> {
         }
     }
 
-    /// Итог после паники: файлы могли быть заменены — возврат по описи и запуск; служба
-    /// останавливалась — запуск; `failed` с причиной.
-    fn after_panic(&self, p: Box<dyn std::any::Any + Send>) -> Outcome {
-        let what = p
-            .downcast_ref::<&str>()
-            .map(|s| (*s).to_string())
-            .or_else(|| p.downcast_ref::<String>().cloned())
-            .unwrap_or_else(|| "без описания".into());
-        let why = format!("внутренняя ошибка помощника обновления: {what}");
+    /// Итог прерванной задачи — после паники или сигнала остановки (`why` — причина): файлы
+    /// могли быть заменены — `rolling_back`, возврат по описи и запуск прежней версии; служба
+    /// останавливалась — запуск; `failed` с причиной и заметками отката. Сам откат сигналом не
+    /// прерывается.
+    fn abandon(&self, why: String) -> Outcome {
         self.log.line(&why);
-        let progress = self.progress().clone();
+        let progress = {
+            let mut p = self.progress();
+            p.recovering = true;
+            p.clone()
+        };
         if progress.finished {
             return Outcome::Refused(why);
         }
@@ -1489,6 +1796,10 @@ impl Helper<'_> {
                 .as_deref()
                 .and_then(install::load_manifest)
             {
+                // замок задачи — отдельно: чтение цели и запись хода под одним замком
+                let to = job::shown(&self.job().status.to);
+                let message = format!("откат {to} → {}: {why}", self.installed);
+                let _ = self.job().write(JobState::RollingBack, Some(message), None);
                 let (ok, n) = self.undo(Some(&m), &self.installed.clone());
                 notes.extend(n);
                 notes.push(if ok {
@@ -1648,6 +1959,53 @@ mod tests {
         assert!(fresh_baks(&d.join("нет"), ".db.bak-v", past).is_empty());
     }
 
+    /// S9: место для замены — новые файлы, копия заменяемых и запас на томе установки; копия и
+    /// запас на томе рабочего каталога; не хватает — причина с цифрами, до остановки службы.
+    #[test]
+    fn space_plan_counts_new_and_replaced() {
+        let d = crate::test_util::dir_in_target("update-apply-space");
+        let (inst, stage) = (d.join("install"), d.join("stage"));
+        for (root, n) in [(&inst, 1000usize), (&stage, 3000)] {
+            std::fs::create_dir_all(root.join("lib")).unwrap();
+            std::fs::write(root.join("zam-server"), vec![0u8; n]).unwrap();
+        }
+        std::fs::write(stage.join("lib").join("new.so"), vec![0u8; 500]).unwrap();
+        let files = vec![
+            PathBuf::from("zam-server"),
+            ["lib", "new.so"].iter().collect::<PathBuf>(),
+        ];
+        // заменяется только существующий; нового в установке ещё нет
+        assert_eq!(files_size(&inst, &files), 1000);
+        assert_eq!(files_size(&stage, &files), 3500);
+        let work = d.join("work");
+        let plan = space_plan(&inst, &work, 3500, 1000);
+        assert_eq!(plan[0], (inst.clone(), 4500 + SPACE_RESERVE));
+        assert_eq!(plan[1], (work, 1000 + SPACE_RESERVE));
+        let need = 300 << 20;
+        assert_eq!(short_of_space(&inst, need, need), None);
+        let e = short_of_space(&inst, need - 1, need).unwrap();
+        assert!(
+            e.contains("свободно 299 МБ") && e.contains("не меньше 300 МБ"),
+            "{e}"
+        );
+        assert!(e.contains("служба не останавливалась"), "{e}");
+    }
+
+    /// Имена сигналов в причине итога; путь описи отката — в рабочем каталоге помощника.
+    #[test]
+    fn signal_names_and_manifest_path() {
+        assert_eq!(signal_name(15), "SIGTERM");
+        assert_eq!(signal_name(2), "SIGINT");
+        assert_eq!(signal_name(1), "SIGHUP");
+        assert_eq!(signal_name(9), "сигнал 9");
+        assert!(signal_reason(15).starts_with("прервано сигналом SIGTERM"));
+        let w = Path::new("work");
+        assert_eq!(
+            rollback_manifest(w, "0.0.33"),
+            w.join("rollback-0.0.33").join("rollback.json")
+        );
+    }
+
     /// Общий срок задачи: Linux — меньше `TimeoutStartSec=3h` юнита, Windows — срок запуска + 2 ч.
     #[test]
     fn job_limit_fits_unit_and_server() {
@@ -1672,6 +2030,7 @@ mod tests {
             updated_at: "t1".into(),
             message: Some("загрузка".into()),
             error: None,
+            backup: None,
         };
         let t = status_text(Some(&s), Path::new("update.log"));
         assert!(

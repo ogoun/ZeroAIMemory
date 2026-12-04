@@ -7,23 +7,29 @@
 //!   прочитать и удалить — иначе путь-юнит systemd запускал бы помощника снова). Помощник берёт
 //!   из него **только версию** (§5.2), поэтому лишние поля не ошибка (без `deny_unknown_fields`).
 //! - **`status.json`** ([`JobStatus`], [`STATUS_FILE`]) — ход задачи `{job, from, to, state,
-//!   started_at, updated_at, message, error}`: сервер пишет `backup` и `requested`, помощник —
-//!   дальше; состояния — [`JobState`] (`snake_case`), итоговые — `done`, `rolled_back`, `failed`.
-//!   Испорченный файл читается как «задачи нет».
+//!   started_at, updated_at, message, error, backup?}`: сервер пишет `backup` и `requested`
+//!   (имя копии перед обновлением — в поле `backup`), помощник — дальше; состояния — [`JobState`]
+//!   (`snake_case`), итоговые — `done`, `rolled_back`, `failed`. Испорченный файл читается как
+//!   «задачи нет».
 //! - Запись файлов — атомарно: временный файл в том же каталоге, `sync_all`, `rename` поверх
-//!   (читатель — опрос WebUI раз в 3 с, помощник — видит файл целиком или прежний).
-//! - **Ссылки и размер** (ревью T4, Critical 1): каталог принадлежит пользователю службы, а
-//!   читает и пишет его и помощник от root (с правами владельца — `super::fsowner`). Вторая
-//!   линия здесь: файлы задачи и журнал [`LOG_FILE`] открываются с `O_NOFOLLOW` (подложенная
-//!   ссылка на месте файла — ошибка, цель ссылки не трогается), временный файл — только новый
-//!   (`create_new`), `request.json` и `status.json` читаются не больше [`FILE_MAX`] байт
-//!   (ссылка на `/dev/zero` или огромный файл не съедает память).
+//!   (читатель — опрос WebUI раз в 3 с, помощник — видит файл целиком или прежний); итог задачи
+//!   — с повтором `rename` на занятость ([`write_final_status`]).
+//! - **Ссылки, каналы и размер** (ревью T4, Critical 1; финальный обзор): каталог принадлежит
+//!   пользователю службы, а читает и пишет его и помощник от root (с правами владельца —
+//!   `super::fsowner`). Вторая линия здесь: файлы задачи и журнал [`LOG_FILE`] открываются с
+//!   `O_NOFOLLOW | O_NONBLOCK` и проверкой открытого дескриптора «обычный файл»
+//!   ([`open_task_file`]: подложенная ссылка — ошибка, цель не трогается; канал FIFO — ошибка
+//!   за доли секунды, а не вечное ожидание), временный файл — только новый (`create_new`),
+//!   `request.json` и `status.json` читаются не больше [`FILE_MAX`] байт (ссылка на `/dev/zero`
+//!   или огромный файл не съедает память).
 //! - **Режим запуска** ([`detect_mode`], §5.1): служба Windows (SCM) — кнопка есть; служба
 //!   systemd (`INVOCATION_ID` и юнит из `/proc/self/cgroup`, как проверка таймаута остановки) —
 //!   кнопка есть, если установлен помощник (`/etc/systemd/system/<имя>-update.path`), иначе
-//!   причина «выполните один раз: sudo zam-server service install»; консоль, NSSM и прочее —
-//!   нет, причина с командой `zam-server update apply`.
-//! - **Итог задачи в аудите** ([`audit_result`]): `server.update.result {from, to, state, error}`
+//!   причина с полной командой `sudo <exe> service install --name … --user … --config …`
+//!   ([`Setup::install_command`]); консоль, NSSM и прочее — нет, причина с командой
+//!   `zam-server update apply`.
+//! - **Итог задачи в аудите** ([`audit_result`]): `server.update.result {from, to, state, error,
+//!   backup}`
 //!   за итоговый `status.json`, ещё не записанный в аудит, — ровно один раз между перезапусками
 //!   (метка `audited-<задача>` в рабочем каталоге); пишут старт сервера ([`boot`]), опрос
 //!   `GET /admin/update`, `POST /admin/update/apply` (итог прошлой задачи) и сбой задачи на
@@ -32,7 +38,9 @@
 //!   не взял запрос (`requested`, `request.json` на месте) дольше [`PICKUP_TIMEOUT_MIN`] мин или
 //!   шаг помощника (`requested` без файла запроса, `downloading` … `rolling_back`) без хода
 //!   (`updated_at`) дольше `start_timeout_s` + [`SILENCE_GRACE_H`] ч — задача `failed` с
-//!   причиной и подсказкой (файл запроса удаляется), итог — в аудит как обычно. Проверка — при
+//!   причиной и подсказкой (файл запроса удаляется; шаг, на котором замена файлов могла
+//!   начаться, — с путём описи отката [`Setup::rollback_manifest`]), итог — в аудит как обычно.
+//!   Проверка — при
 //!   старте, в `GET /admin/update` и в `POST /admin/update/apply` перед отказом 409: зависшая
 //!   задача не держит кнопку вечно; в `detail` отказа — когда задачу сочтут зависшей
 //!   ([`running_detail`]). `backup` не судится: копию снимает сам сервер, брошенную снимает
@@ -42,6 +50,7 @@
 //!   создатель», M8.9 §5.2) и запуск `update apply … --request` отсоединённым процессом. На Linux
 //!   помощника запускает systemd по файлу запроса. Сам помощник — `super::apply`.
 
+use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
@@ -61,6 +70,8 @@ pub const STATUS_FILE: &str = "status.json";
 pub const LOG_FILE: &str = "update.log";
 /// Предел `request.json` и `status.json`, байт: больше — файл не читается.
 pub const FILE_MAX: u64 = 64 << 10;
+/// Предел недоверенной строки в журнале помощника и в тексте человеку ([`shown`]), символов.
+pub const SHOWN_MAX: usize = 300;
 /// Префикс метки «итог задачи записан в аудит».
 const AUDITED_PREFIX: &str = "audited-";
 /// Срок, за который помощник берёт запрос (`requested`, файл запроса на месте), мин.
@@ -112,6 +123,11 @@ pub struct JobStatus {
     pub message: Option<String>,
     /// Причина `failed` и `rolled_back`.
     pub error: Option<String>,
+    /// Имя копии каталога данных перед обновлением (`[update] backup = true`; в каталоге копий).
+    /// Пишет сервер после копии; помощник переписывает задачу целиком и переносит его до итога.
+    /// Нет копии — поля нет.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup: Option<String>,
 }
 
 /// `request.json`: запрос обновления до `version` (§5.3 п. 3). Помощник берёт только версию.
@@ -169,25 +185,60 @@ pub fn take_request(dir: &Path) -> io::Result<Option<Request>> {
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{REQUEST_FILE}: {e}")))
 }
 
-/// Открытие без перехода по ссылке в последнем компоненте пути (Unix: `O_NOFOLLOW`; ссылка —
-/// ошибка `ELOOP`). Windows: ссылки создаёт только администратор — как есть.
-fn no_follow(o: &mut std::fs::OpenOptions) -> &mut std::fs::OpenOptions {
+/// Флаги открытия файлов каталога данных (Unix): `O_NONBLOCK` — канал (FIFO) без второй стороны
+/// не вешает открытие (чтение открывается сразу, запись — ошибка `ENXIO`), `follow = false` —
+/// ещё и `O_NOFOLLOW` (ссылка в последнем компоненте пути — ошибка `ELOOP`). Обычному файлу
+/// `O_NONBLOCK` ничего не меняет. Windows: ссылки создаёт только администратор, каналов в
+/// файловой системе нет — как есть.
+fn guarded(o: &mut std::fs::OpenOptions, follow: bool) -> &mut std::fs::OpenOptions {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        o.custom_flags(libc::O_NOFOLLOW)
+        let nofollow = if follow { 0 } else { libc::O_NOFOLLOW };
+        o.custom_flags(libc::O_NONBLOCK | nofollow)
     }
     #[cfg(not(unix))]
     {
+        let _ = follow;
         o
     }
 }
 
-/// Файл задачи целиком, не больше [`FILE_MAX`] байт, без перехода по ссылке; больше —
-/// `InvalidData`.
+/// Открывает `path` с [`guarded`] и по открытому дескриптору (`fstat`) проверяет, что это
+/// обычный файл: канал, устройство, сокет — `InvalidData`. Каталог данных принадлежит
+/// пользователю службы: подложенный им FIFO на месте `update.log` или `status.json` вешал бы
+/// помощника от root навсегда (служба остановлена, отката нет; финальный обзор M8.9).
+fn open_regular(o: &mut std::fs::OpenOptions, path: &Path, follow: bool) -> io::Result<File> {
+    let f = guarded(o, follow).open(path)?;
+    if !f.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "{} — не обычный файл (канал, устройство или сокет)",
+                path.display()
+            ),
+        ));
+    }
+    Ok(f)
+}
+
+/// Файл задачи (`request.json`, `status.json`, `update.log`): без перехода по ссылке, только
+/// обычный файл, без зависания на канале ([`open_regular`]).
+pub fn open_task_file(o: &mut std::fs::OpenOptions, path: &Path) -> io::Result<File> {
+    open_regular(o, path, false)
+}
+
+/// Файл каталога данных на чтение — только обычный файл, без зависания на канале; ссылка
+/// разыменуется, как у самого сервера (замок `.zam.lock` и его дубль — `zam_store::lock_mark_with`).
+pub fn open_data_file(path: &Path) -> io::Result<File> {
+    open_regular(std::fs::OpenOptions::new().read(true), path, true)
+}
+
+/// Файл задачи целиком, не больше [`FILE_MAX`] байт, без перехода по ссылке, только обычный
+/// файл ([`open_task_file`]); больше — `InvalidData`.
 pub fn read_small(path: &Path) -> io::Result<Vec<u8>> {
     use std::io::Read;
-    let f = no_follow(std::fs::OpenOptions::new().read(true)).open(path)?;
+    let f = open_task_file(std::fs::OpenOptions::new().read(true), path)?;
     let mut bytes = Vec::new();
     f.take(FILE_MAX + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > FILE_MAX {
@@ -203,12 +254,14 @@ pub fn read_small(path: &Path) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Дописывает `text` в журнал помощника `<dir>/update.log` (каталог создаётся; ссылка на месте
-/// журнала — ошибка, её цель не трогается).
+/// Дописывает `text` в журнал помощника `<dir>/update.log` (каталог создаётся; ссылка или канал
+/// на месте журнала — ошибка за доли секунды, цель ссылки не трогается).
 pub fn append_log(dir: &Path, text: &str) -> io::Result<()> {
     std::fs::create_dir_all(dir)?;
-    let mut f = no_follow(std::fs::OpenOptions::new().create(true).append(true))
-        .open(dir.join(LOG_FILE))?;
+    let mut f = open_task_file(
+        std::fs::OpenOptions::new().create(true).append(true),
+        &dir.join(LOG_FILE),
+    )?;
     f.write_all(text.as_bytes())
 }
 
@@ -220,20 +273,57 @@ pub fn rotate_log(dir: &Path, max: u64) {
     }
 }
 
+/// Недоверенная строка (версия из `request.json`, поля `status.json` — их пишет пользователь
+/// службы) для журнала помощника от root и для терминала (`update status`): без управляющих
+/// символов (Cc: перевод строки подделал бы строку журнала, ESC — команду терминала), без
+/// невидимых и символов направления письма (Cf, U+202E — [`zam_core::text::is_invisible`]), не
+/// длиннее [`SHOWN_MAX`] символов (длиннее — обрезка с «…»).
+pub fn shown(s: &str) -> String {
+    let mut kept = s
+        .chars()
+        .filter(|&c| !c.is_control() && !zam_core::text::is_invisible(c));
+    let mut out: String = kept.by_ref().take(SHOWN_MAX).collect();
+    if kept.next().is_some() {
+        out.push('…');
+    }
+    out
+}
+
+/// Итог задачи (`done | rolled_back | failed`) в `status.json` каталога `dir` — как
+/// [`write_status`], но `rename` поверх прежнего с повтором на занятость (Windows: антивирус или
+/// индексатор ненадолго держит только что записанный файл; `zam_core::fsx::rename_retry`, паузы
+/// от 50 мс, в сумме до 10 с): итог — последняя запись помощника, без повтора она пропала бы, и
+/// задача осталась бы на последнем шаге до снятия зависшей.
+pub fn write_final_status(dir: &Path, status: &JobStatus) -> io::Result<()> {
+    write_json_with(dir, STATUS_FILE, status, true)
+}
+
 /// JSON через временный файл в том же каталоге, `sync_all` и `rename` поверх прежнего (ссылка на
 /// месте файла заменяется, её цель не трогается).
 fn write_json(dir: &Path, name: &str, value: &impl Serialize) -> io::Result<()> {
+    write_json_with(dir, name, value, false)
+}
+
+/// [`write_json`]; `retry` — `rename` с повтором на занятость ([`write_final_status`]).
+fn write_json_with(dir: &Path, name: &str, value: &impl Serialize, retry: bool) -> io::Result<()> {
     std::fs::create_dir_all(dir)?;
     let body = serde_json::to_vec_pretty(value).map_err(io::Error::other)?;
     let tmp = dir.join(format!(".{name}.{:016x}.tmp", rand::random::<u64>()));
     let res = (|| {
         // только новый файл: подложенный заранее (и ссылка) — ошибка
-        let mut f =
-            no_follow(std::fs::OpenOptions::new().write(true).create_new(true)).open(&tmp)?;
+        let mut f = guarded(
+            std::fs::OpenOptions::new().write(true).create_new(true),
+            false,
+        )
+        .open(&tmp)?;
         f.write_all(&body)?;
         f.sync_all()?;
         drop(f);
-        std::fs::rename(&tmp, dir.join(name))
+        if retry {
+            zam_core::fsx::rename_retry(&tmp, &dir.join(name), |_, _, _| {})
+        } else {
+            std::fs::rename(&tmp, dir.join(name))
+        }
     })();
     if res.is_err() {
         let _ = std::fs::remove_file(&tmp);
@@ -274,9 +364,106 @@ pub const CONSOLE_REASON: &str = "сервер запущен не службо�
      вручную или командой zam-server update apply --to <версия> (раздел «Обновление» в \
      deploy/README-install.md)";
 
-/// Режим запуска процесса `run` (§5.1). Проверяет окружение и файлы при каждом вызове: помощник,
-/// поставленный `sudo zam-server service install` без перезапуска сервера, виден сразу.
-pub fn detect_mode(run: &RunMode) -> Mode {
+/// Как поставлен работающий сервер — для подсказок с командой `service install` (§5.1) и пути
+/// описи отката в причине прерванной задачи: свой exe (его каталог — каталог установки), файл
+/// конфигурации запуска (`--config`) и пользователь процесса (Linux; у службы systemd — её
+/// `User=`). Неизвестное подставляется значением по умолчанию `service install`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Setup {
+    pub exe: Option<PathBuf>,
+    pub config: Option<PathBuf>,
+    pub user: Option<String>,
+}
+
+impl Setup {
+    /// Работающий процесс: свой exe, файл конфигурации запуска `config`, пользователь процесса.
+    pub fn running(config: Option<&Path>) -> Setup {
+        Setup {
+            exe: std::env::current_exe().ok(),
+            config: config.map(Path::to_path_buf),
+            user: super::fsowner::own_user(),
+        }
+    }
+
+    /// Полная команда `service install` службы `name` (финальный обзор M8.9): все ключи явно, с
+    /// теми же `--name`, `--user` (systemd) и `--config`, что у работающего процесса, — иначе
+    /// повторный `service install` записал бы `User=zam` или отказал бы без своего конфига.
+    /// Неизвестный конфиг — путь по умолчанию `service install` (systemd —
+    /// `/etc/zeroaimemory/config.toml`, Windows — `config.toml` рядом с exe), неизвестный
+    /// пользователь — `zam`. systemd — через `sudo`; служба Windows — из консоли администратора и
+    /// «затем перезапустите службу» (режим и конфиг служба берёт при запуске). Пути с пробелами
+    /// и особыми символами — в кавычках ([`quote_arg`]).
+    pub fn install_command(&self, kind: ModeKind, name: &str) -> String {
+        let windows = kind == ModeKind::Windows;
+        let exe = self.exe.clone().unwrap_or_else(|| {
+            PathBuf::from(if windows {
+                "zam-server.exe"
+            } else {
+                "zam-server"
+            })
+        });
+        let config = self.config.clone().unwrap_or_else(|| {
+            if windows {
+                exe.parent().unwrap_or(Path::new("")).join("config.toml")
+            } else {
+                PathBuf::from("/etc/zeroaimemory/config.toml")
+            }
+        });
+        let q = |p: &Path| quote_arg(&p.display().to_string(), windows);
+        if windows {
+            let exe = q(&exe);
+            format!(
+                "{exe} service install --name {name} --config {} (из консоли администратора), \
+                 затем перезапустите службу: {exe} service stop --name {name} и {exe} service \
+                 start --name {name}",
+                q(&config)
+            )
+        } else {
+            let user = self
+                .user
+                .clone()
+                .unwrap_or_else(|| crate::service::DEFAULT_USER.to_string());
+            format!(
+                "sudo {} service install --name {name} --user {} --config {}",
+                q(&exe),
+                quote_arg(&user, false),
+                q(&config)
+            )
+        }
+    }
+
+    /// Опись отката задачи с версией до обновления `from`: `<рабочий каталог
+    /// помощника>/rollback-<from>/rollback.json` (`super::apply::work_dir`: Linux —
+    /// `<каталог установки>/.update`, Windows — каталог обновления `update_dir`); каталог установки
+    /// — каталог своего exe. Exe неизвестен — `None`.
+    pub fn rollback_manifest(&self, update_dir: &Path, from: &str) -> Option<PathBuf> {
+        let install = self.exe.as_deref()?.parent()?;
+        Some(super::apply::rollback_manifest(
+            &super::apply::work_dir(install, update_dir),
+            from,
+        ))
+    }
+}
+
+/// Слово командной строки для подсказки человеку: без пробелов и особых символов — как есть;
+/// иначе Linux — в одинарных кавычках (`'` внутри — `'\''`), Windows — в двойных.
+pub fn quote_arg(s: &str, windows: bool) -> String {
+    let plain = !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_alphanumeric() || "/._-:+=@,".contains(c) || (windows && c == '\\'));
+    if plain {
+        s.to_string()
+    } else if windows {
+        format!("\"{s}\"")
+    } else {
+        format!("'{}'", s.replace('\'', r"'\''"))
+    }
+}
+
+/// Режим запуска процесса `run` (§5.1); `setup` — для команды `service install` в причине.
+/// Проверяет окружение и файлы при каждом вызове: помощник, поставленный `service install` без
+/// перезапуска сервера, виден сразу.
+pub fn detect_mode(run: &RunMode, setup: &Setup) -> Mode {
     match run {
         RunMode::WindowsService { name } => Mode {
             kind: ModeKind::Windows,
@@ -284,7 +471,7 @@ pub fn detect_mode(run: &RunMode) -> Mode {
             can_apply: true,
             reason: None,
         },
-        RunMode::Console => systemd_mode().unwrap_or_else(|| Mode {
+        RunMode::Console => systemd_mode(setup).unwrap_or_else(|| Mode {
             kind: ModeKind::Console,
             service: None,
             can_apply: false,
@@ -295,19 +482,13 @@ pub fn detect_mode(run: &RunMode) -> Mode {
 
 /// Служба systemd: `INVOCATION_ID` и юнит `.service` из `/proc/self/cgroup` (как
 /// `service::check_stop_timeout`); иначе `None`.
-fn systemd_mode() -> Option<Mode> {
+fn systemd_mode(setup: &Setup) -> Option<Mode> {
     std::env::var_os("INVOCATION_ID")?;
     let cgroup = std::fs::read_to_string("/proc/self/cgroup").ok()?;
     let unit = crate::service::systemd::unit_from_cgroup(&cgroup)?;
     let name = unit.strip_suffix(".service")?.to_string();
     let helper = helper_path_unit(&name).is_file();
-    let reason = (!helper).then(|| {
-        format!(
-            "служба systemd {name} поставлена без помощника обновления (до 0.0.33): выполните \
-             один раз: sudo zam-server service install{}",
-            install_flag(&name)
-        )
-    });
+    let reason = (!helper).then(|| systemd_reason(&name, setup));
     Some(Mode {
         kind: ModeKind::Systemd,
         service: Some(name),
@@ -316,13 +497,13 @@ fn systemd_mode() -> Option<Mode> {
     })
 }
 
-/// Ключ `--name` команды `service install` для службы `name` (у службы по умолчанию — пусто).
-fn install_flag(name: &str) -> String {
-    if name == crate::service::DEFAULT_NAME {
-        String::new()
-    } else {
-        format!(" --name {name}")
-    }
+/// Причина режима службы systemd `name` без помощника обновления.
+fn systemd_reason(name: &str, setup: &Setup) -> String {
+    format!(
+        "служба systemd {name} поставлена без помощника обновления (до 0.0.33): выполните один \
+         раз: {}",
+        setup.install_command(ModeKind::Systemd, name)
+    )
 }
 
 /// Почему задача обновления считается зависшей ([`stale`]).
@@ -427,37 +608,39 @@ pub fn running_detail(status: &JobStatus, request_present: bool, start_timeout_s
     format!("{head}: {tail}")
 }
 
-/// Имя состояния, как в `status.json` (`snake_case`).
-fn state_name(s: JobState) -> String {
+/// Имя состояния, как в `status.json` (`snake_case`, `rolling_back`); одно на сервер и помощника.
+pub fn state_name(s: JobState) -> String {
     serde_json::to_value(s)
         .ok()
         .and_then(|v| v.as_str().map(str::to_owned))
-        .unwrap_or_default()
+        .unwrap_or_else(|| format!("{s:?}"))
 }
 
-/// Подсказка причины [`Stale::NotPickedUp`]: служба systemd — путь-юнит помощника и его
-/// установка; прочее (служба Windows и др.) — журнал помощника.
-fn pickup_hint(mode: &Mode, dir: &Path) -> String {
+/// Подсказка причины [`Stale::NotPickedUp`]: служба systemd — путь-юнит помощника и полная
+/// команда его установки ([`Setup::install_command`]); прочее (служба Windows и др.) — журнал
+/// помощника.
+fn pickup_hint(mode: &Mode, setup: &Setup, dir: &Path) -> String {
     match (mode.kind, mode.service.as_deref()) {
         (ModeKind::Systemd, Some(name)) => format!(
-            "проверьте systemctl status {name}-update.path и выполните sudo zam-server service \
-             install{}",
-            install_flag(name)
+            "проверьте systemctl status {name}-update.path и выполните {}",
+            setup.install_command(ModeKind::Systemd, name)
         ),
         _ => format!("см. {}", dir.join(LOG_FILE).display()),
     }
 }
 
 /// Снимает зависшую задачу ([`stale`] на `now`): `status.json` — `failed` с причиной (подсказка
-/// по режиму `mode`). У [`Stale::NotPickedUp`] файл запроса удаляется **до** записи итога: файла
-/// уже нет — помощник взял запрос только что, задача не снимается. Итог — новый ход задачи
-/// либо прежний (не зависла или итог не записан — WARN). Аудит итога — у вызывающего
-/// ([`audit_result`]). Вызывающий на сервере держит замок начала задачи (`AppState::update_apply`):
-/// снятие не перепишет задачу, начатую одновременно.
+/// по режиму `mode` и установке `setup`; шаг, на котором замена файлов могла начаться
+/// (`installing`, `starting`, `rolling_back`), — с путём описи отката). У [`Stale::NotPickedUp`]
+/// файл запроса удаляется **до** записи итога: файла уже нет — помощник взял запрос только что,
+/// задача не снимается. Итог — новый ход задачи либо прежний (не зависла или итог не записан —
+/// WARN). Аудит итога — у вызывающего ([`audit_result`]). Вызывающий на сервере держит замок
+/// начала задачи (`AppState::update_apply`): снятие не перепишет задачу, начатую одновременно.
 pub fn expire_stale(
     dir: &Path,
     status: JobStatus,
     mode: &Mode,
+    setup: &Setup,
     start_timeout_s: u64,
     now: Timestamp,
 ) -> JobStatus {
@@ -478,14 +661,31 @@ pub fn expire_stale(
             }
             format!(
                 "помощник обновления не взял запрос за {PICKUP_TIMEOUT_MIN} мин: {}",
-                pickup_hint(mode, dir)
+                pickup_hint(mode, setup, dir)
             )
         }
-        Stale::Silent => format!(
-            "задача обновления прервана: помощник не сообщал о ходе с {}; проверьте службу и {}",
-            status.updated_at,
-            dir.join(LOG_FILE).display()
-        ),
+        Stale::Silent => {
+            let replacing = matches!(
+                status.state,
+                JobState::Installing | JobState::Starting | JobState::RollingBack
+            );
+            let manifest = replacing
+                .then(|| setup.rollback_manifest(dir, &status.from))
+                .flatten()
+                .map(|m| {
+                    format!(
+                        "; замена файлов могла начаться — прежние файлы и их опись: {}",
+                        m.display()
+                    )
+                })
+                .unwrap_or_default();
+            format!(
+                "задача обновления прервана: помощник не сообщал о ходе с {}; проверьте службу и \
+                 {}{manifest}",
+                status.updated_at,
+                dir.join(LOG_FILE).display()
+            )
+        }
     };
     tracing::warn!(job = %status.job, error = %error, "задача обновления зависла: failed");
     let failed = JobStatus {
@@ -502,9 +702,15 @@ pub fn expire_stale(
 }
 
 /// Шаги задачи при старте сервера (см. модуль): брошенная копия (`backup`) — `failed`; зависшая
-/// задача ([`expire_stale`]; `mode` — для подсказки) — `failed`; итог, ещё не записанный в
-/// аудит, — `server.update.result` и метка. Сбои — WARN, старт не прерывают.
-pub async fn boot(dir: &Path, system: &SystemStore, mode: &Mode, start_timeout_s: u64) {
+/// задача ([`expire_stale`]; `mode` и `setup` — для подсказки) — `failed`; итог, ещё не
+/// записанный в аудит, — `server.update.result` и метка. Сбои — WARN, старт не прерывают.
+pub async fn boot(
+    dir: &Path,
+    system: &SystemStore,
+    mode: &Mode,
+    setup: &Setup,
+    start_timeout_s: u64,
+) {
     let Some(mut status) = read_status(dir) else {
         return;
     };
@@ -522,11 +728,12 @@ pub async fn boot(dir: &Path, system: &SystemStore, mode: &Mode, start_timeout_s
             return;
         }
     }
-    let status = expire_stale(dir, status, mode, start_timeout_s, now);
+    let status = expire_stale(dir, status, mode, setup, start_timeout_s, now);
     audit_result(dir, system, &status).await;
 }
 
-/// Аудит `server.update.result {from, to, state, error}` итоговой задачи — ровно один раз:
+/// Аудит `server.update.result {from, to, state, error, backup}` итоговой задачи (`backup` — имя
+/// копии перед обновлением или `null`) — ровно один раз:
 /// задача не итоговая или уже записана — ничего. Метка `audited-<задача>` берётся атомарно
 /// (`create_new`) **до** записи: одновременные вызовы (старт, опрос `GET /admin/update`, сбой
 /// задачи на сервере) пишут аудит один раз; сбой записи аудита снимает метку (повтор при
@@ -561,6 +768,7 @@ pub async fn audit_result(dir: &Path, system: &SystemStore, status: &JobStatus) 
         "to": status.to,
         "state": status.state,
         "error": status.error,
+        "backup": status.backup,
     });
     if let Err(e) = system
         .audit(
@@ -724,6 +932,7 @@ mod tests {
             updated_at: updated_at.into(),
             message: None,
             error: None,
+            backup: None,
         }
     }
 
@@ -842,8 +1051,75 @@ mod tests {
         assert!(d.contains("не разобрано"), "{d}");
     }
 
-    /// Снятие зависшей задачи: `failed` с причиной и подсказкой по режиму, файл запроса удалён;
-    /// не зависшая — без изменений и без записи.
+    /// Установка сервера в тестах подсказок: exe в каталоге с пробелом, свой конфиг и
+    /// пользователь службы.
+    fn setup() -> Setup {
+        Setup {
+            exe: Some(PathBuf::from("/opt/zam dir/zam-server")),
+            config: Some(PathBuf::from("/etc/zam/config.toml")),
+            user: Some("zamsvc".into()),
+        }
+    }
+
+    /// Финальный обзор M8.9: команда `service install` в подсказках — полная (`--name`, `--user`,
+    /// `--config` явно, пути в кавычках); неизвестное — значения по умолчанию `service install`;
+    /// служба Windows — без `--user`, из консоли администратора и с перезапуском службы.
+    #[test]
+    fn install_command_is_complete() {
+        assert_eq!(
+            setup().install_command(ModeKind::Systemd, "zam-x"),
+            "sudo '/opt/zam dir/zam-server' service install --name zam-x --user zamsvc --config \
+             /etc/zam/config.toml"
+        );
+        assert_eq!(
+            Setup::default().install_command(ModeKind::Systemd, crate::service::DEFAULT_NAME),
+            "sudo zam-server service install --name zam-server --user zam --config \
+             /etc/zeroaimemory/config.toml"
+        );
+        let win = Setup {
+            exe: Some(PathBuf::from(r"C:\Program Files\ZAM\zam-server.exe")),
+            config: None,
+            user: None,
+        };
+        let w = win.install_command(ModeKind::Windows, "zam-x");
+        let exe = r#""C:\Program Files\ZAM\zam-server.exe""#;
+        // конфиг по умолчанию — рядом с exe (разбор пути — по правилам ОС теста)
+        let beside = win
+            .exe
+            .as_deref()
+            .and_then(Path::parent)
+            .unwrap_or(Path::new(""));
+        let cfg = quote_arg(&beside.join("config.toml").display().to_string(), true);
+        assert!(
+            w.starts_with(&format!(
+                "{exe} service install --name zam-x --config {cfg} (из консоли администратора)"
+            )),
+            "{w}"
+        );
+        assert!(
+            w.ends_with(&format!(
+                "затем перезапустите службу: {exe} service stop --name zam-x и {exe} service \
+                 start --name zam-x"
+            )),
+            "{w}"
+        );
+        assert!(!w.contains("--user") && !w.contains("sudo"), "{w}");
+        // кавычки — только там, где нужны
+        assert_eq!(
+            quote_arg("/opt/zam/zam-server", false),
+            "/opt/zam/zam-server"
+        );
+        assert_eq!(quote_arg("/srv/it's", false), r"'/srv/it'\''s'");
+        assert_eq!(
+            quote_arg(r"C:\zam\config.toml", true),
+            r"C:\zam\config.toml"
+        );
+        assert_eq!(quote_arg("", false), "''");
+    }
+
+    /// Снятие зависшей задачи: `failed` с причиной и подсказкой по режиму (полная команда
+    /// `service install`), файл запроса удалён; шаг, на котором замена файлов могла начаться, — с
+    /// путём описи отката; не зависшая — без изменений и без записи.
     #[test]
     fn expire_stale_marks_failed() {
         let d = crate::test_util::dir_in_target("update-expire-stale");
@@ -854,6 +1130,7 @@ mod tests {
             reason: None,
         };
         let systemd = svc(ModeKind::Systemd, "zam-x");
+        let setup = setup();
         let log = d.join(LOG_FILE).display().to_string();
         let now = ts("2026-12-03T10:11:00Z");
         let req = Request {
@@ -864,13 +1141,16 @@ mod tests {
         // не зависла — ничего не пишется, запрос на месте
         write_request(&d, &req).unwrap();
         let fresh = job_at(Requested, "2026-12-03T10:05:00.000000Z");
-        assert_eq!(expire_stale(&d, fresh.clone(), &systemd, 900, now), fresh);
+        assert_eq!(
+            expire_stale(&d, fresh.clone(), &systemd, &setup, 900, now),
+            fresh
+        );
         assert!(read_status(&d).is_none());
         assert!(d.join(REQUEST_FILE).exists());
-        // (a) служба systemd — путь-юнит и установка помощника
+        // (a) служба systemd — путь-юнит и полная команда установки помощника
         let old = job_at(Requested, AT);
         write_status(&d, &old).unwrap();
-        let got = expire_stale(&d, old.clone(), &systemd, 900, now);
+        let got = expire_stale(&d, old.clone(), &systemd, &setup, 900, now);
         assert_eq!(got.state, Failed);
         assert_eq!(got.updated_at, "2026-12-03T10:11:00.000000Z");
         let e = got.error.clone().unwrap();
@@ -880,38 +1160,21 @@ mod tests {
         );
         assert!(
             e.contains("systemctl status zam-x-update.path")
-                && e.ends_with("sudo zam-server service install --name zam-x"),
+                && e.ends_with(&setup.install_command(ModeKind::Systemd, "zam-x")),
             "{e}"
         );
         assert!(!d.join(REQUEST_FILE).exists());
         assert_eq!(read_status(&d).unwrap(), got);
-        // служба по умолчанию — без `--name`
-        write_request(&d, &req).unwrap();
-        let e = expire_stale(
-            &d,
-            old.clone(),
-            &svc(ModeKind::Systemd, crate::service::DEFAULT_NAME),
-            900,
-            now,
-        )
-        .error
-        .unwrap();
-        assert!(e.ends_with("sudo zam-server service install"), "{e}");
         // (a) служба Windows — журнал помощника
         write_request(&d, &req).unwrap();
-        let e = expire_stale(&d, old, &svc(ModeKind::Windows, "zam-x"), 900, now)
+        let e = expire_stale(&d, old, &svc(ModeKind::Windows, "zam-x"), &setup, 900, now)
             .error
             .unwrap();
         assert!(e.ends_with(&format!("см. {log}")), "{e}");
         assert!(!d.join(REQUEST_FILE).exists());
-        // (b) шаг помощника без хода
-        let got = expire_stale(
-            &d,
-            job_at(Installing, AT),
-            &systemd,
-            60,
-            ts("2026-12-03T13:01:01Z"),
-        );
+        // (b) шаг помощника без хода: до замены файлов — без описи отката
+        let late = ts("2026-12-03T13:01:01Z");
+        let got = expire_stale(&d, job_at(Downloading, AT), &systemd, &setup, 60, late);
         assert_eq!(got.state, Failed);
         assert_eq!(
             got.error.unwrap(),
@@ -921,6 +1184,74 @@ mod tests {
             )
         );
         assert_eq!(read_status(&d).unwrap().state, Failed);
+        // замена файлов могла начаться — путь описи отката `rollback-<from>/rollback.json`
+        let manifest = setup.rollback_manifest(&d, "0.0.33").unwrap();
+        assert!(manifest.ends_with(Path::new("rollback-0.0.33").join("rollback.json")));
+        for s in [Installing, Starting, RollingBack] {
+            let e = expire_stale(&d, job_at(s, AT), &systemd, &setup, 60, late)
+                .error
+                .unwrap();
+            assert!(
+                e.ends_with(&format!(
+                    "; замена файлов могла начаться — прежние файлы и их опись: {}",
+                    manifest.display()
+                )),
+                "{s:?}: {e}"
+            );
+        }
+        // exe неизвестен — без описи
+        assert_eq!(Setup::default().rollback_manifest(&d, "0.0.33"), None);
+    }
+
+    /// Итог задачи пишется так же, как ход (с повтором `rename` на занятость — Windows).
+    #[test]
+    fn final_status_written() {
+        let d = crate::test_util::dir_in_target("update-final-status");
+        let mut s = sample_status();
+        s.state = Done;
+        s.backup = Some("2026-12-03_100000-1".into());
+        write_final_status(&d, &s).unwrap();
+        assert_eq!(read_status(&d), Some(s));
+        let names: Vec<String> = std::fs::read_dir(&d)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, [STATUS_FILE], "{names:?}");
+    }
+
+    /// S7: недоверенная строка в журнал и терминал — без управляющих, невидимых и символов
+    /// направления письма, не длиннее [`SHOWN_MAX`] символов.
+    #[test]
+    fn shown_strips_controls_and_bidi() {
+        assert_eq!(shown("0.0.34"), "0.0.34");
+        assert_eq!(
+            shown("0.0.34\n2026-12-04 done: подделка\r\u{1b}[2J"),
+            "0.0.342026-12-04 done: подделка[2J"
+        );
+        assert_eq!(shown("evil\u{202E}gpj.exe\u{200B}\u{2066}"), "evilgpj.exe");
+        assert_eq!(shown(&"я".repeat(SHOWN_MAX)), "я".repeat(SHOWN_MAX));
+        let long = shown(&format!("{}x\n", "я".repeat(SHOWN_MAX)));
+        assert_eq!(long, format!("{}…", "я".repeat(SHOWN_MAX)));
+        // вырезанные символы не считаются в предел
+        let padded = format!("{}{}", "\u{7}".repeat(500), "a".repeat(SHOWN_MAX));
+        assert_eq!(shown(&padded), "a".repeat(SHOWN_MAX));
+        assert_eq!(shown(""), "");
+    }
+
+    /// S6: поле `backup` — только если есть; старый `status.json` без него читается.
+    #[test]
+    fn backup_field_optional() {
+        let s = sample_status();
+        let v = serde_json::to_value(&s).unwrap();
+        assert!(v.get("backup").is_none(), "{v}");
+        let back: JobStatus = serde_json::from_value(v).unwrap();
+        assert_eq!(back, s);
+        let with = JobStatus {
+            backup: Some("2026-12-03_100000".into()),
+            ..s
+        };
+        let v = serde_json::to_value(&with).unwrap();
+        assert_eq!(v["backup"], "2026-12-03_100000");
     }
 
     /// Помощник Windows: копия exe в `<dir>\bin\zam-server.exe` и запуск с флагами §5.3 п. 3
@@ -950,6 +1281,7 @@ mod tests {
             updated_at: "2026-12-03T10:00:00.000000Z".into(),
             message: None,
             error: None,
+            backup: None,
         }
     }
 
@@ -1020,5 +1352,48 @@ mod tests {
         // /dev/zero по ссылке не читается вовсе
         symlink("/dev/zero", upd.join(REQUEST_FILE)).unwrap();
         assert!(take_request(&upd).is_err());
+    }
+
+    /// Финальный обзор M8.9 (S1): канал (FIFO), подложенный пользователем службы на месте
+    /// `update.log`, `status.json`, `request.json` или замка каталога данных, не вешает помощника:
+    /// дописывание журнала, чтение хода и запроса, метка замка — ошибка (или «нет») за доли
+    /// секунды. Без второй стороны канала: открытие на запись без читателя — `ENXIO`, на чтение —
+    /// сразу, а проверка открытого дескриптора отказывает «не обычный файл».
+    #[cfg(unix)]
+    #[test]
+    fn task_files_refuse_fifo_without_hanging() {
+        use std::time::{Duration, Instant};
+        let d = crate::test_util::dir_in_target("update-job-fifo");
+        let upd = d.join("update");
+        std::fs::create_dir_all(&upd).unwrap();
+        let mkfifo = |p: &Path| {
+            let c = std::ffi::CString::new(p.as_os_str().as_encoded_bytes()).unwrap();
+            // SAFETY: mkfifo читает только строку пути, права — 0600
+            assert_eq!(
+                unsafe { libc::mkfifo(c.as_ptr(), 0o600) },
+                0,
+                "{}",
+                p.display()
+            );
+        };
+        for name in [LOG_FILE, STATUS_FILE, REQUEST_FILE] {
+            mkfifo(&upd.join(name));
+        }
+        mkfifo(&d.join(".zam.lock"));
+        let t = Instant::now();
+        let e = append_log(&upd, "строка\n").unwrap_err();
+        assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+        assert!(
+            matches!(e.raw_os_error(), Some(libc::ENXIO)) || e.kind() == io::ErrorKind::InvalidData,
+            "{e}"
+        );
+        let e = read_small(&upd.join(STATUS_FILE)).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{e}");
+        assert!(e.to_string().contains("не обычный файл"), "{e}");
+        assert_eq!(read_status(&upd), None);
+        assert!(take_request(&upd).is_err());
+        // замок каталога данных с открытием помощника — «не открылся», а не ожидание писателя
+        assert_eq!(zam_store::lock_mark_with(&d, open_data_file), None);
+        assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
     }
 }

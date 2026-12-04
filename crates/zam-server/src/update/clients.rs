@@ -10,8 +10,10 @@
 //! - Только для показа: доступа и поведения сервера не меняет.
 //!
 //! **[решение исполнителя M8.9]**: имя машины, негодное для атрибуции (длиннее 128 символов или с
-//! управляющими символами, [`zam_core::valid_machine`]), не учитывается — а не сводится к «без
-//! имени»: такой заголовок шлёт не `zam`, и он не должен перезаписывать запись машин без имени.
+//! управляющими символами, [`zam_core::valid_machine`]), или с невидимыми символами и символами
+//! направления письма (U+202E и др., [`zam_core::text::is_invisible`]: подменяют вид имени в
+//! списке) не учитывается — а не сводится к «без имени»: такой заголовок шлёт не `zam`, и он не
+//! должен перезаписывать запись машин без имени.
 
 use std::num::NonZeroUsize;
 use std::sync::{Mutex, PoisonError};
@@ -66,7 +68,9 @@ impl ClientRegistry {
         };
         let machine = match machine.map(str::trim).filter(|m| !m.is_empty()) {
             None => NO_NAME.to_string(),
-            Some(m) => match zam_core::valid_machine(m.to_string()) {
+            Some(m) => match zam_core::valid_machine(m.to_string())
+                .filter(|m| !m.chars().any(zam_core::text::is_invisible))
+            {
                 Some(m) => m,
                 None => return,
             },
@@ -108,6 +112,9 @@ mod tests {
         r.note(Some("b"), "curl/8.0");
         r.note(Some("bad\u{7}name"), "zam/1.0.0 (linux-x64)");
         r.note(Some(&"x".repeat(129)), "zam/1.0.0 (linux-x64)");
+        // символы направления письма и невидимые (U+202E, U+200B) подменяют вид имени в списке
+        r.note(Some("evil\u{202E}exe.cod"), "zam/1.0.0 (linux-x64)");
+        r.note(Some("a\u{200B}"), "zam/1.0.0 (linux-x64)");
         let l = r.list();
         assert_eq!(l.len(), 2);
         assert_eq!(

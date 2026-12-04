@@ -207,7 +207,8 @@ pub enum RunMode {
 pub struct RunOptions {
     pub mode: RunMode,
     /// Файл конфигурации (абсолютный путь): помощник обновления на Windows получает его в
-    /// `--config` (M8.9 §5.3 п. 3). `None` — служба Windows без него кнопку не показывает.
+    /// `--config` (M8.9 §5.3 п. 3), подсказки страницы «Обновление» — в команде `service
+    /// install`. `None` — служба Windows без него кнопку не показывает.
     pub config: Option<std::path::PathBuf>,
     /// Общий сигнал остановки: к нему подключаются сигналы ОС, служба Windows — SCM.
     pub signal: ShutdownSignal,

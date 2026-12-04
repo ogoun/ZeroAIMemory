@@ -18,12 +18,20 @@
 //!
 //! **Конфигурация и каталог установки — только root** ([`check_root_owned`]): помощник от root
 //! берёт из конфигурации `api_url`, `repo` и `data_dir` и запускает исполняемые файлы каталога
-//! установки, поэтому файл конфигурации, каталог установки и каждый каталог на пути к ним (и до
-//! разрешения ссылок, и после) принадлежат root и закрыты на запись группе и прочим; иначе —
-//! отказ до любого действия.
+//! установки, поэтому файл конфигурации, каталог установки, сам `zam-server` в нём и каждый
+//! каталог на пути к ним (и до разрешения ссылок, и после) принадлежат root и закрыты на запись
+//! группе и прочим; иначе — отказ до любого действия. Перед заменой файлов то же проверяется для
+//! каталогов комплекта внутри каталога установки ([`check_install_dirs`]: настоящий каталог, не
+//! ссылка).
+//!
+//! **Финальный обзор M8.9.** Под `sudo` у root остаются дополнительные группы (0, wheel, adm,
+//! disk…), а `setfsgid` меняет только основную группу файловой системы: помощник первым делом
+//! сбрасывает их ([`drop_supplementary_groups`]), иначе «права владельца» каталога данных шли бы
+//! с группами root. Владелец каталога данных должен быть пользователем службы
+//! ([`check_service_owner`]): помощник действует в каталоге данных его правами.
 
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Владелец каталога данных (Linux): с его правами файловой системы помощник от root трогает
 /// файлы каталога данных.
@@ -44,6 +52,137 @@ pub fn is_root() -> bool {
     {
         false
     }
+}
+
+/// Помощник от root: сбросить дополнительные группы процесса (`setgroups(0, NULL)`) — в начале
+/// `update apply`, до запуска потоков. Под `sudo` у root остаются группы 0, wheel, adm, disk…;
+/// `setfsuid`/`setfsgid` их не меняют, и операции «правами владельца» каталога данных шли бы с
+/// ними. Не root — ничего. Не удалось — причина отказа (помощник не продолжает).
+pub fn drop_supplementary_groups() -> Result<(), String> {
+    drop_groups_with(is_root(), clear_groups)
+}
+
+/// [`drop_supplementary_groups`] с условием `root` и сбросом `clear` (шов тестов).
+fn drop_groups_with(root: bool, clear: impl FnOnce() -> io::Result<()>) -> Result<(), String> {
+    if !root {
+        return Ok(());
+    }
+    clear().map_err(|e| {
+        format!(
+            "дополнительные группы root не сброшены (setgroups): {e} — помощник обновления не \
+             работает с группами root; запустите его службой (путь-юнит) или через sudo -g root"
+        )
+    })
+}
+
+/// `setgroups(0, NULL)` и проверка `getgroups` — групп не осталось (Linux); прочие ОС — ничего
+/// (помощник от root там не работает: [`data_owner`]).
+fn clear_groups() -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: setgroups с размером 0 указатель не читает; getgroups с размером 0 только
+        // возвращает число групп процесса
+        unsafe {
+            if libc::setgroups(0, std::ptr::null()) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let left = libc::getgroups(0, std::ptr::null_mut());
+            if left != 0 {
+                return Err(io::Error::other(format!(
+                    "после сброса осталось групп: {left}"
+                )));
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Ok(())
+    }
+}
+
+/// Учётная запись пользователя `name` из базы пользователей (`getpwnam_r`): `(uid, gid)`; нет
+/// такого или не Linux — `None`.
+pub fn user_account(name: &str) -> Option<(u32, u32)> {
+    #[cfg(target_os = "linux")]
+    {
+        let c = std::ffi::CString::new(name).ok()?;
+        let mut buf = vec![0 as libc::c_char; 16 * 1024];
+        // SAFETY: passwd — простая структура C, нули допустимы; getpwnam_r пишет только в pwd и
+        // buf (размер передан), в res — указатель на pwd или NULL
+        unsafe {
+            let mut pwd: libc::passwd = std::mem::zeroed();
+            let mut res: *mut libc::passwd = std::ptr::null_mut();
+            let rc = libc::getpwnam_r(c.as_ptr(), &mut pwd, buf.as_mut_ptr(), buf.len(), &mut res);
+            (rc == 0 && !res.is_null()).then_some((pwd.pw_uid, pwd.pw_gid))
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = name;
+        None
+    }
+}
+
+/// Имя пользователя процесса (`euid`, `getpwuid_r`) — для подсказки `service install --user`;
+/// не Linux или не найдено — `None`.
+pub fn own_user() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut buf = vec![0 as libc::c_char; 16 * 1024];
+        // SAFETY: как в user_account; pw_name указывает в buf, строка копируется до его освобождения
+        unsafe {
+            let mut pwd: libc::passwd = std::mem::zeroed();
+            let mut res: *mut libc::passwd = std::ptr::null_mut();
+            let rc = libc::getpwuid_r(
+                libc::geteuid(),
+                &mut pwd,
+                buf.as_mut_ptr(),
+                buf.len(),
+                &mut res,
+            );
+            if rc != 0 || res.is_null() || pwd.pw_name.is_null() {
+                return None;
+            }
+            std::ffi::CStr::from_ptr(pwd.pw_name)
+                .to_str()
+                .ok()
+                .map(str::to_owned)
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Владелец каталога данных `data_dir` (`owner`) — пользователь службы `user` с учётной записью
+/// `account` (`(uid, gid)`, [`user_account`]): совпал uid — `Ok`; нет такого пользователя или
+/// uid другой — причина отказа с командой, которая передаёт каталог пользователю службы.
+pub fn check_service_owner(
+    data_dir: &Path,
+    owner: Owner,
+    user: &str,
+    account: Option<(u32, u32)>,
+) -> Result<(), String> {
+    let Some((uid, gid)) = account else {
+        return Err(format!(
+            "пользователь службы «{user}» не найден в системе: помощник обновления не может \
+             сверить с ним владельца каталога данных {}",
+            data_dir.display()
+        ));
+    };
+    if uid == owner.uid {
+        return Ok(());
+    }
+    Err(format!(
+        "каталог данных {} принадлежит uid {}, а служба работает от {user} (uid {uid}): помощник \
+         обновления действует в каталоге данных правами его владельца — передайте каталог \
+         пользователю службы: sudo install -d -o {user} -g {gid} {}",
+        data_dir.display(),
+        owner.uid,
+        super::job::quote_arg(&data_dir.display().to_string(), false)
+    ))
 }
 
 /// Владелец каталога данных, с правами которого помощник от root трогает его файлы. Не root —
@@ -203,9 +342,181 @@ pub fn check_root_owned(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Вид каталога для [`trusted_dir`] (без перехода по ссылке): шов тестов без root.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirMeta {
+    pub is_dir: bool,
+    pub is_symlink: bool,
+    pub uid: u32,
+    /// Права (`st_mode`).
+    pub mode: u32,
+}
+
+/// Каталог `path` с видом `m` годится, чтобы root заменял в нём файлы: настоящий каталог (не
+/// ссылка), владелец root, без записи группе и прочим. Иначе — причина отказа.
+pub fn trusted_dir(path: &Path, m: DirMeta) -> Result<(), String> {
+    let why = if m.is_symlink {
+        "ссылка, а не каталог".to_string()
+    } else if !m.is_dir {
+        "не каталог".to_string()
+    } else if m.uid != 0 {
+        format!("принадлежит uid {}", m.uid)
+    } else if m.mode & 0o022 != 0 {
+        format!(
+            "доступен на запись группе или прочим (права {:o})",
+            m.mode & 0o7777
+        )
+    } else {
+        return Ok(());
+    };
+    Err(format!(
+        "{} — {why}: помощник обновления от root заменяет файлы только в каталогах root, закрытых \
+         на запись группе и прочим (sudo chown root:root …, sudo chmod go-w …)",
+        path.display()
+    ))
+}
+
+/// Каталоги внутри `install_dir`, в которые ложатся файлы комплекта `files` (относительные
+/// пути): каждый промежуточный каталог пути, по возрастанию.
+pub fn install_subdirs(files: &[PathBuf]) -> Vec<PathBuf> {
+    let mut dirs = std::collections::BTreeSet::new();
+    for rel in files {
+        let mut acc = PathBuf::new();
+        for c in rel.parent().into_iter().flat_map(Path::components) {
+            acc.push(c);
+            dirs.insert(acc.clone());
+        }
+    }
+    dirs.into_iter().collect()
+}
+
+/// Linux от root, перед заменой файлов (до остановки службы): каждый существующий каталог между
+/// `install_dir` и файлами комплекта `files` — [`trusted_dir`]. Ссылка на месте `lib/` увела бы
+/// замену от root за пределы каталога установки, каталог с записью для пользователя службы дал
+/// бы подменить файл, который root потом исполнит. Каталога ещё нет — его создаст root.
+#[cfg(unix)]
+pub fn check_install_dirs(install_dir: &Path, files: &[PathBuf]) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    for rel in install_subdirs(files) {
+        let p = install_dir.join(&rel);
+        match std::fs::symlink_metadata(&p) {
+            Ok(m) => trusted_dir(
+                &p,
+                DirMeta {
+                    is_dir: m.is_dir(),
+                    is_symlink: m.file_type().is_symlink(),
+                    uid: m.uid(),
+                    mode: m.mode(),
+                },
+            )?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("{}: {e}", p.display())),
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// S8: каталог для замены файлов от root — настоящий каталог root без записи группе и прочим.
+    #[test]
+    fn trusted_dir_requires_root_owned_real_dir() {
+        let p = Path::new("/opt/zam/lib");
+        let ok = DirMeta {
+            is_dir: true,
+            is_symlink: false,
+            uid: 0,
+            mode: 0o40755,
+        };
+        assert!(trusted_dir(p, ok).is_ok());
+        for (bad, want) in [
+            (
+                DirMeta {
+                    is_symlink: true,
+                    is_dir: false,
+                    ..ok
+                },
+                "ссылка",
+            ),
+            (
+                DirMeta {
+                    is_dir: false,
+                    ..ok
+                },
+                "не каталог",
+            ),
+            (DirMeta { uid: 1000, ..ok }, "принадлежит uid 1000"),
+            (
+                DirMeta {
+                    mode: 0o40775,
+                    ..ok
+                },
+                "права 775",
+            ),
+            (
+                DirMeta {
+                    mode: 0o40757,
+                    ..ok
+                },
+                "права 757",
+            ),
+        ] {
+            let e = trusted_dir(p, bad).unwrap_err();
+            assert!(e.contains(want) && e.starts_with("/opt/zam/lib — "), "{e}");
+        }
+        assert_eq!(
+            install_subdirs(&[
+                PathBuf::from("zam-server"),
+                ["lib", "cuda", "x.so"].iter().collect(),
+                ["lib", "y.so"].iter().collect(),
+                ["deploy", "models.toml"].iter().collect(),
+            ]),
+            vec![
+                PathBuf::from("deploy"),
+                PathBuf::from("lib"),
+                ["lib", "cuda"].iter().collect::<PathBuf>(),
+            ]
+        );
+    }
+
+    /// S3: владелец каталога данных — пользователь службы; иначе отказ с командой.
+    #[test]
+    fn service_owner_must_match() {
+        let d = Path::new("/var/lib/zam");
+        let owner = Owner { uid: 990, gid: 990 };
+        assert!(check_service_owner(d, owner, "zam", Some((990, 990))).is_ok());
+        let e = check_service_owner(d, owner, "zamsvc", Some((1001, 1002))).unwrap_err();
+        assert!(e.contains("принадлежит uid 990"), "{e}");
+        assert!(e.contains("zamsvc (uid 1001)"), "{e}");
+        assert!(
+            e.ends_with("sudo install -d -o zamsvc -g 1002 /var/lib/zam"),
+            "{e}"
+        );
+        let e = check_service_owner(d, owner, "nobody-here", None).unwrap_err();
+        assert!(e.contains("«nobody-here» не найден"), "{e}");
+    }
+
+    /// S2: дополнительные группы сбрасываются только от root; сбой сброса — отказ с причиной.
+    #[test]
+    fn supplementary_groups_dropped_only_as_root() {
+        let called = std::cell::Cell::new(0);
+        let clear = || {
+            called.set(called.get() + 1);
+            Ok(())
+        };
+        assert!(drop_groups_with(false, clear).is_ok());
+        assert_eq!(called.get(), 0, "не root — не трогать");
+        assert!(drop_groups_with(true, clear).is_ok());
+        assert_eq!(called.get(), 1);
+        let e = drop_groups_with(true, || Err(io::Error::other("EPERM"))).unwrap_err();
+        assert!(e.contains("setgroups") && e.contains("EPERM"), "{e}");
+        // не root (тесты) — настоящий вызов ничего не делает
+        if !is_root() {
+            assert!(drop_supplementary_groups().is_ok());
+        }
+    }
 
     /// Не root — переключения нет: владелец не нужен, операция выполняется как есть.
     #[test]

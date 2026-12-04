@@ -102,8 +102,8 @@ pub use certainty::{
 pub use counts::{SpaceCounts, space_counts};
 pub use datadir::{
     DataDir, DirLock, LockMark, MAX_DATA_DIR_CHARS_WINDOWS, RESTORE_INCOMPLETE_FILE,
-    RESTORE_MARK_FILE, check_data_dir_len, lock_mark, restore_incomplete, rollback_incomplete,
-    try_lock_dir,
+    RESTORE_MARK_FILE, check_data_dir_len, lock_mark, lock_mark_with, restore_incomplete,
+    rollback_incomplete, try_lock_dir,
 };
 pub use db::{Db, DbOptions, LongReader, set_durable_commits};
 pub use embeddings::{

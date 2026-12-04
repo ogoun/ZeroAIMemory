@@ -5,7 +5,8 @@
 //!   `TimeoutStopSec`), упала — `ActiveState` `failed`/`inactive` или перезапуск после сбоя
 //!   (`service::systemd::unit_failed`); юниты — новым бинарником `zam-server service install
 //!   --config <c> --name <имя> [--user <пользователь>]` (пользователь — `User=` юнита службы:
-//!   `systemctl show -p User` **[решение исполнителя M8.9]**).
+//!   `systemctl show -p User` **[решение исполнителя M8.9]**). Помощник от root сверяет с этим
+//!   пользователем владельца каталога данных ([`ServiceControl::check_data_owner`]).
 //! - [`Scm`] — служба Windows: `service::windows::{stop, start}` (ожидание остановки до 150 с,
 //!   запуска — до предела старта службы), упала — `Stopped`; юниты не нужны (путь exe не меняется).
 //! - [`NoService`] — сервер не служба (`--no-service`, §5.3): «остановка» — только проверка, что
@@ -28,6 +29,17 @@ pub trait ServiceControl {
     /// Обновить юниты бинарником `exe` каталога установки (Linux — `service install`; прочие —
     /// ничего).
     fn refresh_units(&self, exe: &Path) -> Result<(), String>;
+    /// Помощник от root: владелец каталога данных `data_dir` (`owner`) — пользователь службы
+    /// (systemd — `User=` юнита; финальный обзор M8.9). Иначе — причина отказа с командой.
+    /// По умолчанию — проверять нечего.
+    fn check_data_owner(
+        &self,
+        data_dir: &Path,
+        owner: super::fsowner::Owner,
+    ) -> Result<(), String> {
+        let _ = (data_dir, owner);
+        Ok(())
+    }
 }
 
 /// Служба systemd `name` (без `.service`), конфиг юнита и пользователь службы (`None` — по
@@ -135,6 +147,22 @@ impl ServiceControl for Systemd {
     fn refresh_units(&self, exe: &Path) -> Result<(), String> {
         service_install(exe, &self.config, &self.name, self.user.as_deref())
     }
+
+    /// Пользователь службы — `User=` юнита, нет — тот, кого запишет повторный `service install`
+    /// ([`crate::service::DEFAULT_USER`]); uid — из базы пользователей (`getpwnam_r`).
+    fn check_data_owner(
+        &self,
+        data_dir: &Path,
+        owner: super::fsowner::Owner,
+    ) -> Result<(), String> {
+        let user = self.user.as_deref().unwrap_or(crate::service::DEFAULT_USER);
+        super::fsowner::check_service_owner(
+            data_dir,
+            owner,
+            user,
+            super::fsowner::user_account(user),
+        )
+    }
 }
 
 /// Служба Windows (SCM) `name`.
@@ -191,10 +219,16 @@ pub struct NoService {
 
 impl ServiceControl for NoService {
     fn stop(&self) -> Result<(), String> {
-        // от root замок и метки каталога данных читаются правами его владельца (`fsowner`)
+        // от root замок и метки каталога данных читаются правами его владельца (`fsowner`) и
+        // только как обычные файлы: канал (FIFO) на их месте не вешает помощника
         let owner = super::fsowner::data_owner(&self.data_dir)?;
-        let mark = super::fsowner::run_as(owner, || Ok(zam_store::lock_mark(&self.data_dir)))
-            .map_err(|e| format!("замок каталога данных не проверен: {e}"))?;
+        let mark = super::fsowner::run_as(owner, || {
+            Ok(zam_store::lock_mark_with(
+                &self.data_dir,
+                super::job::open_data_file,
+            ))
+        })
+        .map_err(|e| format!("замок каталога данных не проверен: {e}"))?;
         match mark {
             None => Ok(()),
             Some(m) => Err(format!(

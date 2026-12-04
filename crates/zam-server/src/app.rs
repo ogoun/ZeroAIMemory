@@ -49,8 +49,9 @@ pub struct AppState {
     /// Как запущен сервер (`run_with`; у [`build`] — консоль): режим и кнопка «Обновить»
     /// (M8.9 §5.1, [`crate::update::job::detect_mode`]).
     pub run_mode: crate::RunMode,
-    /// Файл конфигурации запуска (абсолютный путь; у [`build`] и `serve` без службы — `None`):
-    /// его получает помощник обновления на Windows (`--config`, M8.9 §5.3 п. 3).
+    /// Файл конфигурации запуска (абсолютный путь; у [`build`] и `serve` без `--config` —
+    /// `None`): его получает помощник обновления на Windows (`--config`, M8.9 §5.3 п. 3), по нему
+    /// подсказки страницы «Обновление» печатают `service install --config …`.
     pub config_file: Option<Arc<std::path::Path>>,
     /// Начало задачи обновления (`POST /admin/update/apply`): проверка `status.json` и его
     /// запись — по одной (M8.9 §5.3 п. 1).
@@ -516,10 +517,12 @@ pub(crate) async fn finish(p: Prepared) -> anyhow::Result<(Router, AppState, Boo
     );
     // итог задачи обновления (M8.9 §5.3): `server.update.result` один раз между перезапусками,
     // брошенная копия перед обновлением и зависшая задача — `failed` (режим — для подсказки)
+    let setup = crate::update::job::Setup::running(config_file.as_deref());
     crate::update::job::boot(
         &crate::update::update_dir(data_dir.root()),
         &system,
-        &crate::update::job::detect_mode(&run_mode),
+        &crate::update::job::detect_mode(&run_mode, &setup),
+        &setup,
         cfg.update.start_timeout_s,
     )
     .await;

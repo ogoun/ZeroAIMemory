@@ -521,6 +521,7 @@ async fn apply_conflicts() {
         updated_at: now,
         message: None,
         error: None,
+        backup: None,
     };
     job::write_status(&dir, &running).unwrap();
     let r = apply(&a, NEXT).await;
@@ -587,8 +588,9 @@ async fn apply_writes_request_after_backup() {
     assert_eq!(st["job"], job_id.as_str());
     assert!(is_api_ts(st["started_at"].as_str().unwrap()));
     assert!(is_api_ts(st["updated_at"].as_str().unwrap()));
-    // в сообщении — имя копии, копия есть в каталоге копий
-    let name = st["message"].as_str().expect("имя копии").to_string();
+    // имя копии — в поле `backup` (и в сообщении шага), копия есть в каталоге копий
+    let name = st["backup"].as_str().expect("имя копии").to_string();
+    assert_eq!(st["message"], name.as_str());
     let backups = a.st.cfg.backup.dir(&a.st.cfg.data_dir);
     assert!(backups.join(&name).is_dir(), "{name}");
     let b = audit(&a, "server.backup").await;
@@ -633,7 +635,7 @@ async fn apply_writes_request_after_backup() {
     assert_eq!(
         res[0].details,
         json!({"from": a.st.version, "to": NEXT, "state": "rolled_back",
-               "error": "новая версия не ответила"})
+               "error": "новая версия не ответила", "backup": name})
     );
     // итоговая задача следующему обновлению не мешает
     let r = apply(&a, NEXT).await;
@@ -684,6 +686,7 @@ async fn apply_without_backup_and_helper_failure() {
     let j = r.json()["job"].clone();
     assert_eq!(j["state"], "requested", "{j}");
     assert!(j["message"].is_null());
+    assert!(j.get("backup").is_none(), "без копии — поля нет: {j}");
     assert_eq!(
         job::take_request(&dir).unwrap().expect("запрос").version,
         NEXT
@@ -739,6 +742,7 @@ async fn stale_job_lifts_update_running() {
         updated_at: ago(SignedDuration::from_mins(mins)),
         message: None,
         error: None,
+        backup: None,
     };
     let place = |s: &JobStatus| {
         job::write_status(&dir, s).unwrap();
@@ -844,6 +848,7 @@ async fn boot_audits_finished_job_once() {
         updated_at: "2026-12-03T10:03:00.000000Z".into(),
         message: None,
         error: None,
+        backup: None,
     };
     job::write_status(&dir, &done).unwrap();
     let results = async |a: &Api| audit(a, "server.update.result").await;
@@ -854,7 +859,8 @@ async fn boot_audits_finished_job_once() {
         assert_eq!(r[0].target.as_deref(), Some("job-done"));
         assert_eq!(
             r[0].details,
-            json!({"from": "0.0.33", "to": "0.0.34", "state": "done", "error": null})
+            json!({"from": "0.0.33", "to": "0.0.34", "state": "done", "error": null,
+                   "backup": null})
         );
         a.st.shutdown().await;
         drop(a);
@@ -934,6 +940,7 @@ fn job_files_roundtrip() {
         updated_at: "2026-12-03T10:00:01.000000Z".into(),
         message: Some("остановка".into()),
         error: None,
+        backup: None,
     };
     job::write_status(&dir, &st).unwrap();
     job::write_status(&dir, &st).unwrap();
@@ -953,14 +960,17 @@ fn job_files_roundtrip() {
 fn detect_mode_console_and_windows() {
     // под systemd (стенд Linux, `INVOCATION_ID`) консольный режим теста не проверить
     if std::env::var_os("INVOCATION_ID").is_none() {
-        let m = job::detect_mode(&zam_server::RunMode::Console);
+        let m = job::detect_mode(&zam_server::RunMode::Console, &job::Setup::default());
         assert_eq!(m.kind, ModeKind::Console);
         assert!(!m.can_apply && m.service.is_none());
         assert!(m.reason.unwrap().contains("zam-server update apply"));
     }
-    let m = job::detect_mode(&zam_server::RunMode::WindowsService {
-        name: "zam-test".into(),
-    });
+    let m = job::detect_mode(
+        &zam_server::RunMode::WindowsService {
+            name: "zam-test".into(),
+        },
+        &job::Setup::default(),
+    );
     assert_eq!(m.kind, ModeKind::Windows);
     assert_eq!(m.service.as_deref(), Some("zam-test"));
     assert!(m.can_apply && m.reason.is_none());

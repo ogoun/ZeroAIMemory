@@ -163,7 +163,9 @@ pub fn update_unit_paths(name: &str) -> (PathBuf, PathBuf) {
 /// Юниты помощника обновления (M8.9 §5.1, **[решение исполнителя M8.9]**) из шаблонов комплекта:
 /// путь-юнит `<имя>-update.path` (`PathExists=<data_dir>/update/request.json`,
 /// `Unit=<имя>-update.service`) и oneshot `<имя>-update.service` (`ExecStart=<exe> update apply
-/// --config <конфиг> --service <имя> --request`, `TimeoutStartSec=3h`). `WorkingDirectory` —
+/// --config <конфиг> --service <имя> --request`, `TimeoutStartSec=3h`, `TimeoutStopSec=15min`,
+/// `KillMode=mixed` — сигнал остановки посреди замены даёт помощнику время на откат).
+/// `WorkingDirectory` —
 /// каталог exe, как у службы: относительный `data_dir` конфигурации помощник разрешает так же.
 /// Экранирование — как у [`render_unit`]; перевод строки в пути, недопустимое имя — отказ.
 pub fn render_update_units(
@@ -600,7 +602,8 @@ mod tests {
     }
 
     /// M8.9 §5.1: юниты помощника обновления — имена от имени службы, запрос в каталоге данных,
-    /// `update apply … --request`, oneshot на 3 ч; экранирование — как у юнита службы.
+    /// `update apply … --request`, oneshot на 3 ч, 15 мин на откат при остановке (SIGTERM — только
+    /// помощнику); экранирование — как у юнита службы.
     #[test]
     fn update_units_render() {
         let (path, service) = render_update_units(
@@ -623,6 +626,9 @@ mod tests {
             "ExecStart=/opt/zeroaimemory/zam-server update apply --config \
              /etc/zeroaimemory/config.toml --service zam-x --request",
             "TimeoutStartSec=3h",
+            // сигнал посреди замены: время на откат, SIGTERM — только помощнику
+            "TimeoutStopSec=15min",
+            "KillMode=mixed",
         ] {
             assert!(service.lines().any(|l| l == want), "{want}\n{service}");
         }

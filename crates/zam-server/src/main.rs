@@ -436,6 +436,7 @@ fn main() -> anyhow::Result<()> {
             no_service,
             start_timeout: None,
             env: None,
+            interrupt: None,
         }));
     }
     // рабочий процесс документов — тоже без runtime: свой журнал в stderr, кадры stdin/stdout
@@ -483,9 +484,18 @@ fn service_cmd(cmd: ServiceCmd) -> Result<(), zam_server::service::ServiceError>
 async fn async_main(cmd: Cmd) -> anyhow::Result<()> {
     match cmd {
         Cmd::Serve(o) => {
+            // файл конфигурации — подсказкам страницы «Обновление» (`service install --config`)
+            let config = o
+                .config
+                .as_deref()
+                .and_then(|p| std::path::absolute(p).ok());
             let cfg = load(o)?;
             let pw = std::env::var("ZAM_ADMIN_PASSWORD").ok();
-            zam_server::run(cfg, pw).await
+            let opts = zam_server::RunOptions {
+                config,
+                ..Default::default()
+            };
+            zam_server::run_with(cfg, pw, opts).await
         }
         Cmd::HashPassword => {
             let pw = read_password()?;

@@ -14,7 +14,8 @@
 //!   относительным путём, затем пишется опись [`MANIFEST_FILE`] (`{replaced, added}`), и только
 //!   потом файлы кладутся на место: копия во временный `.<имя>.zam-new-<n>` рядом с целью,
 //!   `sync_all`, `rename` поверх. Есть опись — замена могла начаться ([`load_manifest`]); нет —
-//!   каталог установки не тронут.
+//!   каталог установки не тронут. Перед каждым файлом — проверка сигнала остановки помощника
+//!   (прервано — [`InstallError::Interrupted`], возврат по описи).
 //! - **Windows, занятый файл** (запущенный exe, открытая библиотека): `rename` поверх него
 //!   запрещён, а переименовать его можно — он уходит в `<имя>.old-<n>`, новый ложится на место
 //!   **[решение исполнителя M8.9]**. Остатки `*.old-<n>` удаляет [`sweep_old`] при следующей
@@ -49,6 +50,10 @@ pub enum InstallError {
         #[source]
         source: io::Error,
     },
+    /// Замена прервана между файлами (сигнал остановки помощника): часть файлов могла быть
+    /// заменена — опись отката уже записана.
+    #[error("замена файлов прервана")]
+    Interrupted,
 }
 
 fn io_err(context: impl Into<String>) -> impl FnOnce(io::Error) -> InstallError {
@@ -345,12 +350,15 @@ fn old_name(to: &Path) -> PathBuf {
 
 /// Кладёт файлы `files` из `stage` в `install_dir`; прежние — копией в `rollback_dir` (прежнее
 /// содержимое удаляется, сам каталог остаётся) с описью [`MANIFEST_FILE`], записанной до первой
-/// замены. Каталог (или иное не-файл) на месте файла комплекта — отказ до копий и описи.
+/// замены. Каталог (или иное не-файл) на месте файла комплекта — отказ до копий и описи. Перед
+/// каждым файлом — `interrupted()` (сигнал остановки помощника): `true` — [`InstallError::Interrupted`],
+/// файл не трогается; возврат — по описи ([`restore`]).
 pub fn overlay(
     stage: &Path,
     files: &[PathBuf],
     install_dir: &Path,
     rollback_dir: &Path,
+    interrupted: &dyn Fn() -> bool,
 ) -> Result<RollbackManifest, InstallError> {
     // проверки — до каких-либо изменений
     let mut manifest = RollbackManifest {
@@ -399,6 +407,9 @@ pub fn overlay(
     write_manifest(&manifest)?;
     sweep_old(install_dir, files);
     for rel in files {
+        if interrupted() {
+            return Err(InstallError::Interrupted);
+        }
         put_file(&stage.join(rel), &install_dir.join(rel))?;
     }
     Ok(manifest)
@@ -795,7 +806,7 @@ mod tests {
             rel("lib/libonnxruntime.so"),
             rel("zam-server"),
         ];
-        let m = overlay(&st, &files, &inst, &rb).unwrap();
+        let m = overlay(&st, &files, &inst, &rb, &|| false).unwrap();
         assert_eq!(
             m.replaced,
             vec![rel("lib/libonnxruntime.so"), rel("zam-server")]
@@ -850,7 +861,44 @@ mod tests {
         std::fs::create_dir_all(inst.join("zam-server")).unwrap();
         std::fs::create_dir_all(&st).unwrap();
         std::fs::write(st.join("zam-server"), b"new").unwrap();
-        assert!(overlay(&st, &[rel("zam-server")], &inst, &rb).is_err());
+        assert!(overlay(&st, &[rel("zam-server")], &inst, &rb, &|| false).is_err());
         assert!(load_manifest(&rb).is_none());
+    }
+
+    /// Сигнал между файлами (S4): замена останавливается перед следующим файлом, опись уже на
+    /// месте — возврат по ней даёт прежний каталог установки.
+    #[test]
+    fn overlay_stops_between_files_on_interrupt() {
+        let w = work("overlay-interrupt");
+        let (inst, st, rb) = (w.join("install"), w.join("stage"), w.join("rollback"));
+        for (root, tag) in [(&inst, "old"), (&st, "new")] {
+            std::fs::create_dir_all(root.join("lib")).unwrap();
+            for f in ["a", "b", "c"] {
+                std::fs::write(root.join("lib").join(f), format!("{tag} {f}")).unwrap();
+            }
+        }
+        std::fs::write(st.join("added"), b"new added").unwrap();
+        let files = vec![rel("added"), rel("lib/a"), rel("lib/b"), rel("lib/c")];
+        // сигнал приходит после второго файла
+        let calls = std::cell::Cell::new(0);
+        let stop = || {
+            calls.set(calls.get() + 1);
+            calls.get() > 2
+        };
+        let e = overlay(&st, &files, &inst, &rb, &stop).unwrap_err();
+        assert!(matches!(e, InstallError::Interrupted), "{e}");
+        assert_eq!(calls.get(), 3);
+        assert_eq!(std::fs::read(inst.join("added")).unwrap(), b"new added");
+        assert_eq!(std::fs::read(inst.join(rel("lib/a"))).unwrap(), b"new a");
+        assert_eq!(std::fs::read(inst.join(rel("lib/b"))).unwrap(), b"old b");
+        let m = load_manifest(&rb).expect("опись записана до первой замены");
+        restore(&m, &inst).unwrap();
+        assert!(!inst.join("added").exists());
+        for f in ["a", "b", "c"] {
+            assert_eq!(
+                std::fs::read(inst.join("lib").join(f)).unwrap(),
+                format!("old {f}").as_bytes()
+            );
+        }
     }
 }
