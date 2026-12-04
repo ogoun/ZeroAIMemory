@@ -659,22 +659,28 @@ recall.timeout_ms)` (`recall.max_timeout_ms` по умолчанию — 2000) �
   - `mode` — `{kind: "systemd" | "windows" | "console", service, can_apply, reason}`: `service` —
     имя службы (`null` у консоли); `can_apply = false` — кнопки нет, `reason` — почему и что
     сделать (консоль, NSSM — обновить вручную или `zam-server update apply`; служба systemd без
-    помощника — один раз `sudo zam-server service install`; повторять его — с теми же `--name`,
-    `--user` и `--config`, что при установке);
+    помощника — один раз `sudo <exe> service install --name <имя> --user <пользователь> --config
+    <конфиг>`; служба Windows, запущенная без `--config`, — `<exe> service install --name <имя>
+    --config <конфиг>` из консоли администратора и перезапуск службы). Команда — полная: путь
+    `zam-server` и конфигурация работающего сервера, пользователь его процесса; неизвестное — как
+    по умолчанию у `service install`;
   - `check` — `{enabled, checked_at, next_at, error}`: последняя проверка выпусков, следующая
     фоновая (`null` — не идёт), ошибка последней проверки (прежний итог при ней сохраняется);
   - `available` — `{version, published_at, html_url, notes, asset {name, size}}` или `null`;
     `newer_without_asset` — версия, вышедшая без комплекта для этой платформы, или `null`;
   - `job` — ход задачи обновления (`<data_dir>/update/status.json`) или `null`: `{job, from, to,
-    state, started_at, updated_at, message, error}`, `state` — `backup | requested | downloading |
-    verifying | stopping | installing | starting | done | rolling_back | rolled_back | failed`
-    (итоговые — `done`, `rolled_back`, `failed`); у `requested` в `message` — имя копии перед
-    обновлением. Зависшую задачу сервер снимает сам — `failed` с причиной в `error` (итог — в
-    аудит, как у прочих): помощник не взял запрос за 10 мин (`requested`, файл запроса на месте;
-    подсказка — `systemctl status <имя>-update.path` и `sudo zam-server service install` у
-    службы systemd, журнал `<data_dir>/update/update.log` у прочих; файл запроса удаляется) или
-    шаг помощника без хода (`updated_at`) дольше `start_timeout_s` + 3 ч. Проверка — при запуске
-    сервера, в `GET /admin/update` и в `POST /admin/update/apply`;
+    state, started_at, updated_at, message, error, backup?}`, `state` — `backup | requested |
+    downloading | verifying | stopping | installing | starting | done | rolling_back |
+    rolled_back | failed` (итоговые — `done`, `rolled_back`, `failed`); `backup` — имя копии
+    каталога данных перед обновлением (нет поля — копии не было: `[update] backup = false`), до
+    конца задачи; у `requested` оно же — в `message`. Зависшую задачу сервер снимает сам —
+    `failed` с причиной в `error` (итог — в аудит, как у прочих): помощник не взял запрос за 10 мин
+    (`requested`, файл запроса на месте; подсказка — `systemctl status <имя>-update.path` и полная
+    команда `service install` у службы systemd, журнал `<data_dir>/update/update.log` у прочих;
+    файл запроса удаляется) или шаг помощника без хода (`updated_at`) дольше `start_timeout_s` +
+    3 ч (на шагах `installing`, `starting`, `rolling_back` — с путём описи отката
+    `rollback.json`). Проверка — при запуске сервера, в `GET /admin/update`, `POST
+    /admin/update/check` и `POST /admin/update/apply`; таймера нет;
   - `clients` — `[{machine, version, platform, last_seen}]`, недавние первыми (см. ниже).
 - **`POST /admin/update/check`** (тела нет) → то же после проверки выпусков. Прошлая проверка
   (фоновая или по кнопке) была меньше 60 с назад — 429 `/problems/rate-limited` с `Retry-After`;
@@ -690,17 +696,18 @@ recall.timeout_ms)` (`recall.max_timeout_ms` по умолчанию — 2000) �
   начинается. Затем запрос обновления помощнику (служба systemd — путь-юнит `<имя>-update.path`,
   служба Windows — отдельный процесс-помощник); дальше ход задачи пишет помощник, страница
   опрашивает `GET /admin/update`. Аудит `server.update.apply {from, to}` (цель — id задачи) и
-  итог `server.update.result {from, to, state, error}` — один раз на задачу. Итог помощника
-  сервер записывает, как только его увидит: при запуске, в `GET /admin/update` (страница
-  опрашивает его во время задачи) и в `POST /admin/update/apply` (итог прошлой задачи).
+  итог `server.update.result {from, to, state, error, backup}` — один раз на задачу. Итог
+  помощника сервер записывает, как только его увидит: при запуске, в `GET /admin/update` (страница
+  опрашивает его во время задачи), в `POST /admin/update/check` и в `POST /admin/update/apply`
+  (итог прошлой задачи).
 - **`X-Zam-Version`** — версия сервера в каждом ответе (API, MCP, WebUI, `/downloads`, 404).
 - **`X-Zam-Sha256`** — SHA-256 файла (hex) в ответе `GET /downloads/zam/{platform}`.
 - **Версии клиентов** — сервер помнит `X-Zam-Client: zam/<версия> (<платформа>)` каждого запроса
   по `X-Zam-Machine` (нет или пустое — «без имени»), кроме ответов 401 и 403; неверное значение
-  не учитывается. Только в памяти процесса, до 512 машин (дольше всех не обращавшаяся
-  вытесняется); после перезапуска список наполняется заново. `zam` 0.0.33-m8.9 и новее шлёт
-  `X-Zam-Client` в каждом запросе (в том числе `zam status` и `zam update`); старший не шлёт и в
-  списке не виден.
+  (в том числе с управляющими или невидимыми символами) не учитывается. Только в памяти процесса,
+  до 512 машин (дольше всех не обращавшаяся вытесняется); после перезапуска список наполняется
+  заново. `zam` 0.0.33-m8.9 и новее шлёт `X-Zam-Client` в каждом запросе (в том числе `zam status`
+  и `zam update`); старший не шлёт и в списке не виден.
 
 ## Корзина журналов (`entries_trash`)
 
