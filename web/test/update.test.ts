@@ -1,0 +1,138 @@
+// Запуск: npm run test:build (node --test, встроенная поддержка TypeScript).
+// Обновление сервера в WebUI (M8.9 §7, §5.4): порядок версий (как `zam_core::version`), пометка
+// клиента старее сервера, шаги и итог задачи, режим запуска, строка проверки выпусков, ссылка на
+// выпуск, отказ частой проверки, признак «сервер недоступен».
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { ApiError } from '../src/lib/apiError.ts';
+import { byText } from '../src/lib/backups.ts';
+import {
+  checkLine,
+  clientNote,
+  cmpVersion,
+  isTerminal,
+  jobSteps,
+  modeText,
+  rateText,
+  releaseUrl,
+  resultText,
+  stateText,
+  unreachable,
+  whenText,
+} from '../src/lib/update.ts';
+
+const job = (state: string, over: Record<string, unknown> = {}) =>
+  ({
+    job: 'j',
+    from: '0.0.33-m8.9',
+    to: '0.0.34-m9',
+    state,
+    started_at: '2026-12-10T12:00:00Z',
+    updated_at: '2026-12-10T12:31:00Z',
+    message: null,
+    error: null,
+    ...over,
+  }) as Parameters<typeof resultText>[0];
+
+test('update_version_order_as_core', () => {
+  // случаи `zam_core::version` (порядок сервера и клиента)
+  assert.ok(cmpVersion('0.0.33-m8.9', '0.0.32-m8.8.3')! > 0);
+  assert.ok(cmpVersion('0.0.33', '0.0.33-m8.9')! > 0);
+  assert.ok(cmpVersion('0.0.33-m10', '0.0.33-m9')! > 0);
+  assert.ok(cmpVersion('0.0.33-m8.10', '0.0.33-m8.9')! > 0);
+  assert.ok(cmpVersion('0.0.33-rc', '0.0.33-beta')! > 0);
+  assert.ok(cmpVersion('0.0.33-m8.9.1', '0.0.33-m8.9')! > 0);
+  assert.ok(cmpVersion('0.1.0', '0.0.99')! > 0);
+  assert.ok(cmpVersion('0.0.10', '0.0.9')! > 0);
+  assert.equal(cmpVersion('v0.0.33-m8.9', '0.0.33-m8.9'), 0);
+  assert.equal(cmpVersion('0.0.33-m8.9 (abc123)', '0.0.33-m8.9'), 0);
+  // числа частей — по значению при любой длине
+  assert.ok(cmpVersion('0.0.1-m100000000000000000000', '0.0.1-m99999999999999999999')! > 0);
+  // не версия — не сравнивается
+  assert.equal(cmpVersion('0.0', '0.0.1'), null);
+  assert.equal(cmpVersion('0.0.1+build', '0.0.1'), null);
+  assert.equal(cmpVersion('0.0.1-', '0.0.1'), null);
+  assert.equal(cmpVersion('0.0.1 tail', '0.0.1'), null);
+});
+
+test('update_client_note_older_than_server', () => {
+  const c = { machine: 'ws', version: '0.0.32-m8.8.3', platform: 'linux-x64', last_seen: '2026-12-10T12:00:00Z' };
+  assert.equal(clientNote(c, '0.0.33-m8.9'), 'обновится при старте сессии');
+  assert.equal(clientNote({ ...c, version: '0.0.33-m8.9' }, '0.0.33-m8.9'), null);
+  assert.equal(clientNote({ ...c, version: '99.0.0' }, '0.0.33-m8.9'), null);
+  // версия сервера из подмены тестов — не версия: без пометки
+  assert.equal(clientNote(c, 'тест'), null);
+});
+
+test('update_job_steps_and_texts', () => {
+  for (const s of ['done', 'rolled_back', 'failed'] as const) assert.equal(isTerminal(s), true);
+  for (const s of ['backup', 'requested', 'downloading', 'rolling_back'] as const) assert.equal(isTerminal(s), false);
+  const marks = (s: string) => jobSteps(s as never).map((x) => `${x.label}:${x.mark}`).join(' ');
+  assert.equal(
+    marks('backup'),
+    'копия:current загрузка:todo проверка:todo остановка:todo установка:todo запуск:todo готово:todo',
+  );
+  // запрос записан, помощник ещё не взял — «загрузка» впереди и текущая
+  assert.equal(marks('requested'), marks('downloading'));
+  assert.equal(
+    marks('installing'),
+    'копия:done загрузка:done проверка:done остановка:done установка:current запуск:todo готово:todo',
+  );
+  // откат и итоги — без шагов
+  assert.deepEqual(jobSteps('rolling_back'), []);
+  assert.deepEqual(jobSteps('done'), []);
+  assert.equal(stateText(job('requested')), 'запрос записан — ждём помощника обновления');
+  assert.equal(stateText(job('installing')), 'устанавливаются файлы новой версии');
+  assert.equal(stateText(job('rolling_back')), 'откат к прежней версии');
+  assert.equal(resultText(job('done')), 'готово');
+  assert.equal(resultText(job('rolled_back', { error: 'новая версия не ответила' })), 'откат: новая версия не ответила');
+  assert.equal(resultText(job('failed', { error: 'копия не снята' })), 'не удалось: копия не снята');
+  assert.equal(resultText(job('failed')), 'не удалось: причина не известна');
+});
+
+test('update_mode_text', () => {
+  assert.equal(modeText({ kind: 'systemd', service: 'zam-server', can_apply: true, reason: null }), 'служба systemd zam-server');
+  assert.equal(modeText({ kind: 'windows', service: 'ZeroAIMemory', can_apply: true, reason: null }), 'служба Windows ZeroAIMemory');
+  assert.equal(modeText({ kind: 'systemd', service: null, can_apply: false, reason: 'x' }), 'служба systemd');
+  assert.equal(modeText({ kind: 'console', service: null, can_apply: false, reason: 'x' }), 'не служба (консоль, NSSM и т. п.)');
+});
+
+test('update_check_line', () => {
+  const now = Date.parse('2026-12-10T12:00:00Z');
+  const tz = 'UTC';
+  const on = { enabled: true, checked_at: '2026-12-10T09:03:00Z', next_at: '2026-12-10T15:03:00Z', error: null };
+  assert.equal(checkLine(on, now, tz), 'включена · 09:03, следующая 15:03');
+  // прошлый день — с датой
+  assert.equal(checkLine({ ...on, checked_at: '2026-12-09T21:03:00Z' }, now, tz), 'включена · 09.12.2026, 21:03, следующая 15:03');
+  assert.equal(checkLine({ ...on, checked_at: null }, now, tz), 'включена · ещё не проверялись, следующая 15:03');
+  assert.equal(checkLine({ ...on, next_at: null }, now, tz), 'включена · 09:03');
+  assert.equal(checkLine({ ...on, enabled: false }, now, tz), 'выключена');
+  assert.equal(whenText('2026-12-10T00:05:00Z', now, tz), '00:05');
+  assert.equal(whenText('2026-12-11T00:05:00Z', now, tz), '11.12.2026, 00:05');
+});
+
+test('update_release_url_https_only', () => {
+  assert.equal(releaseUrl('https://github.com/x/y/releases/tag/v1.0.0'), 'https://github.com/x/y/releases/tag/v1.0.0');
+  assert.equal(releaseUrl('javascript:alert(1)'), null);
+  assert.equal(releaseUrl('http://github.com/x'), null);
+  assert.equal(releaseUrl(' https://x'), null);
+  assert.equal(releaseUrl(''), null);
+});
+
+test('update_rate_and_unreachable', () => {
+  assert.equal(rateText(42), 'Проверять выпуски можно не чаще раза в минуту: повторите через 42 с.');
+  assert.equal(rateText(null), 'Проверять выпуски можно не чаще раза в минуту: повторите через минуту.');
+  assert.equal(rateText(0), 'Проверять выпуски можно не чаще раза в минуту: повторите через минуту.');
+  // сетевой сбой fetch, 502–504 — сервер недоступен (перезапуск); прочие отказы — нет
+  assert.equal(unreachable(new TypeError('Failed to fetch')), true);
+  for (const s of [502, 503, 504]) assert.equal(unreachable(new ApiError(s, 'x')), true);
+  for (const s of [400, 401, 409, 500]) assert.equal(unreachable(new ApiError(s, 'x')), false);
+  assert.equal(unreachable(new Error('x')), false);
+});
+
+test('backup_by_update_label', () => {
+  // копия перед обновлением сервера (`by: "update"`, M8.9 §5.3 п. 2)
+  assert.equal(byText('update'), 'перед обновлением');
+  assert.equal(byText('schedule'), 'по расписанию');
+  assert.equal(byText('webui'), 'из WebUI');
+});

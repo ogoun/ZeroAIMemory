@@ -195,7 +195,7 @@
       {@const l = st.last_run}
       <p class="small last" role="status" data-testid="backup-last-run">
         {#if l.ok && l.report}
-          <span class="ok">Готово в {hhmm(l.finished_at)}{l.by === 'schedule' ? ' (по расписанию)' : ''}:</span> {reportLine(l.report)}
+          <span class="ok">Готово в {hhmm(l.finished_at)}{l.by === 'schedule' || l.by === 'update' ? ` (${byText(l.by)})` : ''}:</span> {reportLine(l.report)}
         {:else}
           <span class="error-text">Копия не снята ({dateTime(l.finished_at)}): {l.error ?? 'причина не известна'}</span>
         {/if}

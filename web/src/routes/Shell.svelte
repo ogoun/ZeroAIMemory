@@ -4,7 +4,9 @@
   // «Пользователи», «Администрирование», «Настройки» и полного «Индекса»: есть «Мои решения»,
   // «Аккаунт» и баннер перенарезки своей базы. «Администрирование» с M7.2 (§5.6) — ещё «Копии» и
   // «Аудит» (ленивые чанки) и плашка `no_recent_backup` над его страницами; с M7.6 (§9.9) —
-  // «Внутренние работы» сервера (ленивый чанк): настройки `[works]` и пределы пользователей. «Подключение
+  // «Внутренние работы» сервера (ленивый чанк): настройки `[works]` и пределы пользователей; с M8.9
+  // (§7) — «Обновление» рядом с «Копии» (ленивый чанк) с отметкой, если доступна новая версия
+  // сервера (`update.svelte.ts`: один запрос при загрузке оболочки администратора). «Подключение
   // агента», «Кэш выжимок» и «Сессии» (M6 §8) — у обоих (страницы грузятся лениво, §15.4; сбой
   // загрузки — `LazyFail`).
   // Классы ширины (M7.2, §5.1, `layout.ts`): телефон — ☰, заголовок раздела, поиск и меню
@@ -55,6 +57,7 @@
   import { JOURNAL_TITLE, journalsOf } from '../lib/journals';
   import { current, go, href, listen, routeUser, type Route } from '../lib/router';
   import { revealSelected, viewport } from '../lib/viewport.svelte';
+  import { refreshUpdate, updateMark } from '../lib/update.svelte';
   // права в пространствах (M7.7 §13.6): реестр страницы и метка «только чтение» участника `ro`
   import { readOnlyHint } from '../lib/spaceAccess';
   import { rightIn, spaceRights } from '../lib/spaceAccess.svelte';
@@ -134,6 +137,8 @@
     loadUsers();
     // точки «Проверка» и «Внутренние работы» (M7.3 §6.9): статус проверки и пауза исполнителя
     void refreshAttention();
+    // отметка «Обновление» (M8.9 §7): доступна новая версия сервера — один раз, без опроса
+    if (admin) void refreshUpdate();
     return listen((r) => {
       if (!normalize(r)) return;
       const wasAdmin = isAdmin(route);
@@ -204,13 +209,14 @@
   }
 
   /** Разделы администрирования (подменю «Пользователи», «Решения», «Настройки», «Внутренние работы»,
-   * «Копии», «Аудит», «Очистка»). */
+   * «Копии», «Обновление», «Аудит», «Очистка»). */
   const isAdmin = (r: Route) =>
     r.name === 'admin' ||
     r.name === 'solutions' ||
     r.name === 'settings' ||
     r.name === 'adminworks' ||
     r.name === 'backups' ||
+    r.name === 'update' ||
     r.name === 'audit' ||
     r.name === 'purge';
 
@@ -570,8 +576,16 @@
           <a href={href({ name: 'settings' })} aria-current={route.name === 'settings' ? 'page' : undefined}>Настройки</a>
           <a href={href({ name: 'adminworks' })} aria-current={route.name === 'adminworks' ? 'page' : undefined}>Внутренние работы</a>
           <a href={href({ name: 'backups' })} aria-current={route.name === 'backups' ? 'page' : undefined}>Копии</a>
+          <!-- отметка — вне имени ссылки (описание — `aria-describedby`, как точки шапки) -->
+          <a
+            href={href({ name: 'update' })}
+            aria-current={route.name === 'update' ? 'page' : undefined}
+            aria-describedby={updateMark.available ? 'nav-update-dot' : undefined}
+            >Обновление{#if updateMark.available}<span class="dot update-dot" aria-hidden="true" data-testid="update-dot"></span>{/if}</a
+          >
           <a href={href({ name: 'audit' })} aria-current={route.name === 'audit' ? 'page' : undefined}>Аудит</a>
           <a href={href({ name: 'purge' })} aria-current={route.name === 'purge' ? 'page' : undefined}>Очистка</a>
+          {#if updateMark.available}<span id="nav-update-dot" hidden>доступна версия {updateMark.available}</span>{/if}
         </nav>
         <!-- плашка `no_recent_backup` (§5.6 п. 3): на «Копиях» то же — текстом страницы -->
         {#if route.name !== 'backups'}<BackupBanner key={nav} {onexpired} />{/if}
@@ -593,6 +607,15 @@
             <p class="muted">Загрузка…</p>
           {:then { default: Backups }}
             <Backups {onexpired} />
+          {:catch e}
+            <LazyFail error={e} />
+          {/await}
+        {:else if route.name === 'update'}
+          <!-- обновление сервера (M8.9 §7) — ленивый чанк -->
+          {#await import('./Update.svelte')}
+            <p class="muted">Загрузка…</p>
+          {:then { default: Update }}
+            <Update {onexpired} />
           {:catch e}
             <LazyFail error={e} />
           {/await}
@@ -1095,6 +1118,10 @@
     border-radius: 50%;
     background: var(--danger);
     vertical-align: middle;
+  }
+  /* доступная версия — не тревога: цвет акцента [решение исполнителя M8.9] */
+  .update-dot {
+    background: var(--accent);
   }
   .nav-num {
     margin-left: 5px;
