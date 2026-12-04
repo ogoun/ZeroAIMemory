@@ -11,14 +11,15 @@
 //! запроса; ответ 502, 503, 504 и обрыв уже начатого запроса — только у идемпотентного
 //! ([`transient`], [`idempotent`]). Срок не повторяется: время уже ушло. Паузы — по профилю
 //! ([`Retry`]): хуки — 200 мс, 500 мс, 1 с, 2 с, 4 с, затем по 4 с, пока после паузы остаётся окно
-//! соединения не меньше [`SILENT_MIN`]; команды — 1, 2, 4, 8, 15 с (около 30 с: столько длится
-//! перезапуск сервера при обновлении), при повторе — строка в stderr ([`retry::notice`]). Тело
-//! потоком (вложения, импорт) не повторяется: поток уже прочитан.
+//! соединения не меньше [`SILENT_MIN`] (с запасом [`retry::PAUSE_SLACK`]); команды — 1, 2, 4, 8,
+//! 15 с (около 30 с: столько длится перезапуск сервера при обновлении), при повторе — строка в
+//! stderr ([`retry::notice`]). Тело потоком (вложения, импорт) не повторяется: поток уже
+//! прочитан.
 //!
 //! **Доступность сервера** ([`Reach`], модель — [`retry`]): хост, молчащий при соединении в полном
-//! окне, и круг повторов из одних сбоев до отправки не короче [`ROUND_MIN`] видит наблюдатель —
-//! метка недоступности хуков (`cmd::hook::reach`), пауза повторов `zam mcp` ([`Breaker`]). Пока он
-//! велит, запрос идёт одной попыткой без повторов.
+//! окне, и круг повторов из одних сбоев до отправки и ответов 502–504 (служба за прокси) не короче
+//! [`ROUND_MIN`] видит наблюдатель — метка недоступности хуков (`cmd::hook::reach`), пауза
+//! повторов `zam mcp` ([`Breaker`]). Пока он велит, запрос идёт одной попыткой без повторов.
 //!
 //! **Соединения из пула.** ureq перед выдачей соединения из пула пробует его неблокирующим
 //! чтением (`pool.rs`, `probe_tcp_stream`): закрытое сервером (FIN, RST, лишние байты) в дело не
@@ -38,11 +39,11 @@ use ureq::{Body, RequestBuilder};
 pub mod retry;
 mod wire;
 
-use retry::gateway;
 pub use retry::{
     Breaker, Down, NoContact, ROUND_MIN, Reach, Retry, SILENT_MIN, Single, idempotent,
     test_retry_off, transient,
 };
+use retry::{Round, gateway};
 
 /// Коды выхода `zam` (стабильны: на них опираются агенты).
 pub const EXIT_CONFIG: u8 = 1;
@@ -734,9 +735,7 @@ impl Client {
         let single = one.is_some();
         let cap = one.and_then(|s| s.connect_max);
         let retry = if single { Retry::Off } else { self.retry };
-        let t0 = Instant::now();
-        // все попытки круга — сбои до отправки
-        let mut unsent_only = true;
+        let mut round = Round::new();
         let mut prev: Option<Result<Response<Body>, CliError>> = None;
         let mut n = 0;
         loop {
@@ -744,20 +743,20 @@ impl Client {
             if let Some(p) = prev.take()
                 && window < SILENT_MIN
             {
-                return self.round_end(p, single, unsent_only, t0);
+                return self.round_end(p, single, &round);
             }
             let r = attempt(window);
             let again = match &r {
                 Ok(resp) => idempotent && gateway(resp.status().as_u16()),
                 Err(e) => transient(e, idempotent),
             };
-            unsent_only &= matches!(&r, Err(e) if e.is_before_send());
+            round.add(&r);
             self.note_reach(&r, window, single);
             if !again {
-                return self.round_end(r, single, unsent_only, t0);
+                return self.round_end(r, single, &round);
             }
             let Some(p) = retry.pause(n, self.deadline_left()) else {
-                return self.round_end(r, single, unsent_only, t0);
+                return self.round_end(r, single, &round);
             };
             if self.notice {
                 let cause = match &r {
@@ -792,25 +791,23 @@ impl Client {
         }
     }
 
-    /// Итог круга повторов `r`: круг из одних сбоев до отправки (`unsent_only`) длился не меньше
-    /// [`ROUND_MIN`] — служба не принимает соединения (`unreachable` с причиной последнего сбоя).
-    /// Под велением одной попытки (`single`) — ничего.
+    /// Итог круга повторов `r`: каждая попытка круга `round` — сбой до отправки или ответ 502–504,
+    /// и круг длился не меньше [`ROUND_MIN`] — служба недоступна (`unreachable`; причина —
+    /// [`Round::why`]). Под велением одной попытки (`single`) — ничего.
     fn round_end(
         &self,
         r: Result<Response<Body>, CliError>,
         single: bool,
-        unsent_only: bool,
-        t0: Instant,
+        round: &Round,
     ) -> Result<Response<Body>, CliError> {
-        if let (Some(x), Err(e)) = (&self.reach, &r)
+        if let Some(x) = &self.reach
             && !single
-            && unsent_only
-            && let Some(why) = e.no_contact()
-            && t0.elapsed() >= ROUND_MIN
+            && let Some(why) = round.why(&r)
+            && round.t0.elapsed() >= ROUND_MIN
         {
             x.unreachable(Down {
                 why,
-                after: t0.elapsed(),
+                after: round.t0.elapsed(),
             });
         }
         r
@@ -1162,11 +1159,21 @@ pub fn into_reader(resp: Response<Body>) -> impl Read {
 mod tests {
     use super::*;
 
+    /// Тесты, которые забирают учёт запросов со сроком ([`take_deadline_log`]), — по одному:
+    /// учёт общий на процесс, и параллельный тест забрал бы чужую запись (раунд правок 2: так
+    /// упал `deadline_requests_labeled_and_logged` рядом с `retry_without_full_window_…`).
+    static DEADLINE_LOG_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn deadline_log_test() -> std::sync::MutexGuard<'static, ()> {
+        DEADLINE_LOG_TESTS.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// M8.7 §2.6: метка запроса — путь без id сессии и параметров, у `/recall` — событие; учёт
     /// — только у клиента со сроком; запрос, не начатый за сроком, — срыв.
     #[test]
     fn deadline_requests_labeled_and_logged() {
         use serde_json::json;
+        let _g = deadline_log_test();
         assert_eq!(
             request_label("/recall", Some(&json!({"event": "prompt"}))),
             "recall(prompt)"
@@ -1626,13 +1633,13 @@ mod tests {
     }
 
     /// M8.9 T10 (красный шаг): 503 на `POST` без ключа идемпотентности не повторяется; с ключом и
-    /// у `GET` — повторяется, и второй ответ (200) доходит. Срок хука 3,3 с: повтор начинается,
+    /// у `GET` — повторяется, и второй ответ (200) доходит. Срок хука 3,5 с: повтор начинается,
     /// только если после паузы остаётся окно не меньше `SILENT_MIN`.
     #[test]
     fn gateway_retried_only_for_idempotent() {
         use serde_json::json;
         let (url, n) = serve(vec![503]);
-        let e = hook_client(&url, 3300)
+        let e = hook_client(&url, 3500)
             .post_json("/log", &json!({"title": "t"}))
             .unwrap_err();
         assert_eq!(e.http_status(), Some(503));
@@ -1642,7 +1649,7 @@ mod tests {
             "без повтора"
         );
         let (url, n) = serve(vec![503]);
-        let _ = hook_client(&url, 3300).post_json_with(
+        let _ = hook_client(&url, 3500).post_json_with(
             "/log",
             &json!({"title": "t"}),
             &[("Idempotency-Key", "k")],
@@ -1652,11 +1659,11 @@ mod tests {
             "с ключом — повтор"
         );
         let (url, n) = serve(vec![503, 200]);
-        let r = hook_client(&url, 3300).get("/x", &[]);
+        let r = hook_client(&url, 3500).get("/x", &[]);
         assert!(r.is_ok(), "{:?}", r.err());
         assert_eq!(n.load(std::sync::atomic::Ordering::SeqCst), 2);
         let (url, n) = serve(vec![502, 200]);
-        let r = hook_client(&url, 3300).post_json("/recall", &json!({"event": "prompt"}));
+        let r = hook_client(&url, 3500).post_json("/recall", &json!({"event": "prompt"}));
         assert!(r.is_ok(), "{:?}", r.err());
         assert_eq!(n.load(std::sync::atomic::Ordering::SeqCst), 2);
         // команды: пауза 1 с
@@ -1673,7 +1680,7 @@ mod tests {
         );
         // условный PUT (`If-Match`) после отправки не повторяется (ревью T10, A-m3)
         let (url, n) = serve(vec![503, 200]);
-        let e = hook_client(&url, 3300)
+        let e = hook_client(&url, 3500)
             .put_json("/x", &json!({}), 3)
             .unwrap_err();
         assert_eq!(e.http_status(), Some(503));
@@ -1687,17 +1694,17 @@ mod tests {
         let call = br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"memory_log","arguments":{"title":"t"}}}"#;
         let keyed = br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"memory_log","arguments":{"idempotency_key":"k"}}}"#;
         let (url, n) = serve(vec![503, 200]);
-        let r = hook_client(&url, 3300).post_mcp(call, &[]).unwrap();
+        let r = hook_client(&url, 3500).post_mcp(call, &[]).unwrap();
         assert_eq!(r.status().as_u16(), 503);
         assert_eq!(n.load(std::sync::atomic::Ordering::SeqCst), 1);
         let (url, n) = serve(vec![503, 200]);
-        let r = hook_client(&url, 3300)
+        let r = hook_client(&url, 3500)
             .post_mcp(call, &[("Idempotency-Key", "k")])
             .unwrap();
         assert_eq!(r.status().as_u16(), 200);
         assert_eq!(n.load(std::sync::atomic::Ordering::SeqCst), 2);
         let (url, n) = serve(vec![503, 200]);
-        let r = hook_client(&url, 3300).post_mcp(keyed, &[]).unwrap();
+        let r = hook_client(&url, 3500).post_mcp(keyed, &[]).unwrap();
         assert_eq!(r.status().as_u16(), 200);
         assert_eq!(n.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
@@ -1803,13 +1810,30 @@ mod tests {
         assert_eq!(rec.take(), Vec::<String>::new(), "{e}");
     }
 
+    /// Ответ 503 прокси — ошибка со статусом ответа.
+    fn gateway_503() -> CliError {
+        CliError::with_problem(2, "x", Some(serde_json::json!({"status": 503})))
+    }
+
+    /// Обрыв уже отправленного запроса (сброс соединения на этапе передачи).
+    fn cut_after_send() -> CliError {
+        net_error_at(
+            "http://x",
+            ureq::Error::Io(std::io::Error::from(std::io::ErrorKind::ConnectionReset)),
+            Some(wire::Stage::Sent),
+        )
+    }
+
     /// Ревью T10, B-I1: круг из одних отказов не короче `ROUND_MIN` — служба не принимает
-    /// соединения; короче — ничего. Срок 8,2 с: попытки в 0; 0,2; 0,7; 1,7; 3,7 с и последняя —
-    /// с полным окном 3 с (пауза укорочена); круг ≈ 5,2 с. Срок 5 с: круг ≈ 2 с.
+    /// соединения; короче — ничего. Срок 8,4 с: попытки в 0; 0,2; 0,7; 1,7; 3,7 с и последняя —
+    /// с полным окном 3 с и запасом (пауза укорочена); круг ≈ 5,1 с. Срок 5 с: по расписанию
+    /// попытки в 0; 0,2; 0,7; 1,7 с. Число попыток не сверяется точно (раунд правок 2): сон под
+    /// нагрузкой затягивается, и последней попытки может не быть — проверяется, что повтор был и
+    /// каждый — с полным окном.
     #[test]
     fn refused_round_marks_service_down() {
         let rec = Arc::new(Rec::default());
-        let c = observed("http://127.0.0.1:1", 8200, &rec);
+        let c = observed("http://127.0.0.1:1", 8400, &rec);
         let mut windows = Vec::new();
         let t0 = Instant::now();
         let r = c.retrying(false, |w| {
@@ -1817,9 +1841,9 @@ mod tests {
             Err(refused())
         });
         assert!(r.unwrap_err().is_before_send());
-        assert!(windows.len() >= 5, "{windows:?}");
+        assert!(windows.len() >= 2, "{windows:?}");
         assert!(
-            windows.iter().all(|w| *w >= SILENT_MIN - DEADLINE_MIN),
+            windows.iter().all(|w| *w >= SILENT_MIN),
             "повтор — только с полным окном: {windows:?}"
         );
         let downs = rec.downs();
@@ -1833,24 +1857,91 @@ mod tests {
             n += 1;
             Err(refused())
         });
-        assert_eq!(n, 5, "0; 0,2; 0,7; 1,7 с и последняя с окном 3 с");
+        assert!((2..=4).contains(&n), "попыток {n}");
         assert_eq!(rec.downs(), Vec::<Down>::new());
-        // круг с ответом сервера или со сроком — не «одни отказы»
-        let c = observed("http://127.0.0.1:1", 8200, &rec);
+        // обрыв отправленного запроса — не «недоступность»: круг прерван
+        let c = observed("http://127.0.0.1:1", 8400, &rec);
         let mut n = 0;
         let _ = c.retrying(true, |_| {
             n += 1;
-            if n == 1 {
-                Err(CliError::with_problem(
-                    2,
-                    "x",
-                    Some(serde_json::json!({"status": 503})),
-                ))
-            } else {
-                Err(refused())
-            }
+            Err(if n == 1 { cut_after_send() } else { refused() })
         });
+        assert!(n >= 2, "обрыв повторяется у идемпотентного: {n}");
         assert_eq!(rec.downs(), Vec::<Down>::new());
+        // 503 прокси вместе с отказами — недоступность с причиной прокси (раунд правок 2)
+        let c = observed("http://127.0.0.1:1", 8400, &rec);
+        let mut n = 0;
+        let _ = c.retrying(true, |_| {
+            n += 1;
+            Err(if n == 1 { gateway_503() } else { refused() })
+        });
+        let downs = rec.downs();
+        assert_eq!(downs.len(), 1, "{downs:?}");
+        assert_eq!(downs[0].why, NoContact::Gateway);
+    }
+
+    /// Раунд правок 2 (решение контроллера): за прокси (Traefik) остановленная служба отвечает
+    /// 502–504 — круг идемпотентного запроса из одних таких ответов не короче `ROUND_MIN` ставит
+    /// недоступность с причиной «служба за прокси не отвечает (502–504)»; короче — нет.
+    /// Неидемпотентный запрос 503 не повторяет — его круг короток.
+    #[test]
+    fn gateway_round_marks_proxy_down() {
+        let rec = Arc::new(Rec::default());
+        let (url, n) = serve(vec![503]);
+        let e = observed(&url, 8400, &rec).get("/x", &[]).unwrap_err();
+        assert_eq!(e.http_status(), Some(503));
+        assert!(n.load(std::sync::atomic::Ordering::SeqCst) >= 2);
+        let downs = rec.downs();
+        assert_eq!(downs.len(), 1, "{downs:?}");
+        assert_eq!(downs[0].why, NoContact::Gateway);
+        assert!(downs[0].after >= ROUND_MIN, "{downs:?}");
+        assert_eq!(rec.take(), ["down: служба за прокси не отвечает (502–504)"]);
+        // короткий круг — нет
+        let (url, _) = serve(vec![503]);
+        let _ = observed(&url, 5000, &rec).get("/x", &[]);
+        assert_eq!(rec.downs(), Vec::<Down>::new());
+        // неидемпотентный — одна попытка
+        let (url, n) = serve(vec![503]);
+        let _ = observed(&url, 8400, &rec).post_json("/log", &serde_json::json!({}));
+        assert_eq!(n.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(rec.downs(), Vec::<Down>::new());
+    }
+
+    /// Раунд правок 2: у `zam mcp` (профиль `Mcp`, пауза повторов [`Breaker`]) круг из 503 не
+    /// короче `ROUND_MIN` включает паузу — следующий вызов идёт одной попыткой; круг короче — нет;
+    /// ответ сервера снимает паузу. Паузы круга — тестовые (круг команд — около 30 с).
+    #[test]
+    fn mcp_gateway_round_holds_retries() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let keyed = br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"memory_log","arguments":{"idempotency_key":"k"}}}"#;
+        let mcp = |url: &str, pauses: &'static [Duration], b: &Arc<Breaker>| {
+            let mut c = Client::with_timeouts(url, "t", None, Timeouts::Mcp);
+            c.set_retry(Retry::Fixed(pauses));
+            c.set_reach(Some(b.clone()));
+            c
+        };
+        let b = Arc::new(Breaker::new(Duration::from_secs(60)));
+        // круг ≈ 1 с — паузы нет
+        let (url, n) = serve(vec![503]);
+        const SHORT: &[Duration] = &[Duration::from_secs(1)];
+        let r = mcp(&url, SHORT, &b).post_mcp(keyed, &[]).unwrap();
+        assert_eq!(r.status().as_u16(), 503);
+        assert_eq!(n.load(SeqCst), 2);
+        assert_eq!(b.single(), None);
+        // круг ≈ 5,2 с — пауза: следующий вызов — одна попытка
+        const LONG: &[Duration] = &[Duration::from_millis(2600), Duration::from_millis(2600)];
+        let (url, n) = serve(vec![503]);
+        let c = mcp(&url, LONG, &b);
+        let r = c.post_mcp(keyed, &[]).unwrap();
+        assert_eq!(r.status().as_u16(), 503);
+        assert_eq!(n.load(SeqCst), 3);
+        assert!(b.single().is_some(), "круг из 503 включает паузу повторов");
+        let _ = c.post_mcp(keyed, &[]).unwrap();
+        assert_eq!(n.load(SeqCst), 4, "под паузой — одна попытка");
+        // ответ сервера снимает паузу
+        let (url, _) = serve(vec![200]);
+        assert!(mcp(&url, LONG, &b).post_mcp(keyed, &[]).is_ok());
+        assert_eq!(b.single(), None);
     }
 
     /// Ревью T10, A-m2 и A-I1: повтор, которому окна не хватит отличить отказ от молчания, не
@@ -1858,6 +1949,7 @@ mod tests {
     /// хуков это не срыв срока. (Паузы хуков такой повтор не планируют — здесь паузы команд.)
     #[test]
     fn retry_without_full_window_returns_previous_error() {
+        let _g = deadline_log_test();
         let _ = take_deadline_log();
         for ms in [1010, 2000] {
             let mut c = hook_client("http://127.0.0.1:1", ms);

@@ -1,14 +1,17 @@
 //! Политика повторов при сбое сети (M8.9 T10): что повторять ([`transient`], [`idempotent`]),
-//! почему запрос не дошёл до сервера ([`NoContact`]), паузы ([`Retry`]) и наблюдатель доступности
+//! почему запрос не дошёл до службы ([`NoContact`]), паузы ([`Retry`]) и наблюдатель доступности
 //! ([`Reach`], [`Breaker`]). Сам круг повторов ведёт [`super::Client::retrying`].
 //!
 //! **Модель недоступности.** Сервер считается недоступным ([`Reach::unreachable`]) в двух случаях:
 //! - соединение не установилось за срок, а окно попытки было не меньше [`SILENT_MIN`] — хост
 //!   молчит ([`NoContact::Timeout`]). Окно меньше порога ничего не значит: на Windows отказ
 //!   закрытого порта приходит через ≈ 2 с (повторы SYN), и при окне 0,5–1,5 с он выглядит сроком;
-//! - весь круг повторов состоял только из сбоев до отправки (отказ, сброс при соединении, имя не
-//!   разрешилось, сеть недоступна) и длился не меньше [`ROUND_MIN`] — служба не принимает
-//!   соединения.
+//! - каждая попытка круга повторов — сбой до отправки (отказ, сброс при соединении, имя не
+//!   разрешилось, сеть недоступна) или ответ 502, 503, 504, а круг длился не меньше
+//!   [`ROUND_MIN`]. Причина — «служба не принимает соединения» (и прочие [`NoContact`] сбоя), а
+//!   если в круге был хоть один ответ 502–504 — «служба за прокси не отвечает» ([`NoContact::Gateway`]:
+//!   за обратным прокси, например Traefik, остановленная служба отвечает так, а не отказом).
+//!   Обрыв уже отправленного запроса и любой другой ответ круг «недоступности» прерывают.
 //!
 //! Пока наблюдатель велит ([`Reach::single`]), запрос идёт одной попыткой без повторов; такая
 //! попытка недоступность не отмечает (и метку не продлевает). Любой ответ сервера, кроме 502–504,
@@ -17,6 +20,8 @@ use std::fmt;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
+use ureq::Body;
+use ureq::http::Response;
 
 use super::wire::Stage;
 use super::{CliError, DEADLINE_MIN, Timeouts};
@@ -47,9 +52,16 @@ pub const COMMAND_RETRY_PAUSES: [Duration; 5] = [
 /// ([`Retry::pause`], [`super::Client::retrying`]).
 pub const SILENT_MIN: Duration = Duration::from_millis(3000);
 
-/// Круг повторов из одних сбоев до отправки не короче этого — служба не принимает соединения
-/// ([`Reach::unreachable`]). Короче — перезапуск сервера, его переживает следующий круг.
+/// Круг повторов из одних сбоев до отправки и ответов 502–504 не короче этого — служба не
+/// принимает соединения или не отвечает за прокси ([`Reach::unreachable`]). Короче — перезапуск
+/// сервера, его переживает следующий круг.
 pub const ROUND_MIN: Duration = Duration::from_millis(5000);
+
+/// Запас окна сверх [`SILENT_MIN`] и [`DEADLINE_MIN`] после укороченной паузы хука
+/// ([`Retry::pause`]). Повтор без полного окна не начинается ([`super::Client::retrying`]), а сон
+/// под нагрузкой (Windows, занятая машина) затягивается дольше шага таймера: без запаса уже
+/// запланированная последняя попытка терялась бы из-за опоздания сна на десятки миллисекунд.
+pub const PAUSE_SLACK: Duration = Duration::from_millis(150);
 
 /// Повторы запроса при сбое сети (когда повторять — [`transient`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,6 +74,9 @@ pub enum Retry {
     Hook,
     /// Команды, `zam mcp`, загрузки: паузы [`COMMAND_RETRY_PAUSES`].
     Command,
+    /// Тесты: свои паузы (круг команд длится около 30 с).
+    #[cfg(test)]
+    Fixed(&'static [Duration]),
 }
 
 impl Retry {
@@ -82,19 +97,21 @@ impl Retry {
 
     /// Пауза перед повтором номер `n` (с 0); `left` — остаток абсолютного срока клиента (у
     /// хуков). Повторов больше нет — `None`. У хуков после паузы остаётся окно не меньше
-    /// [`SILENT_MIN`] (с запасом на шаг таймера [`DEADLINE_MIN`]): пауза, после которой окна не
-    /// хватит, укорачивается — последний повтор начинается с полным окном; короче первой паузы —
-    /// повторов нет.
+    /// [`SILENT_MIN`] с запасом на шаг таймера [`DEADLINE_MIN`] и опоздание сна [`PAUSE_SLACK`]:
+    /// пауза, после которой окна не хватит, укорачивается — последний повтор начинается с полным
+    /// окном; короче первой паузы — повторов нет.
     pub fn pause(self, n: usize, left: Option<Duration>) -> Option<Duration> {
         match self {
             Retry::Off => None,
             Retry::Hook => {
                 let p = HOOK_RETRY_PAUSES[n.min(HOOK_RETRY_PAUSES.len() - 1)];
-                let room = left?.checked_sub(SILENT_MIN + DEADLINE_MIN)?;
+                let room = left?.checked_sub(SILENT_MIN + DEADLINE_MIN + PAUSE_SLACK)?;
                 let p = p.min(room);
                 (p >= HOOK_RETRY_PAUSES[0]).then_some(p)
             }
             Retry::Command => COMMAND_RETRY_PAUSES.get(n).copied(),
+            #[cfg(test)]
+            Retry::Fixed(p) => p.get(n).copied(),
         }
     }
 }
@@ -108,7 +125,8 @@ pub fn test_retry_off() -> bool {
     false
 }
 
-/// Почему запрос не дошёл до сервера: сбой до отправки ([`CliError::no_contact`]).
+/// Почему запрос не дошёл до службы: сбой до отправки ([`CliError::no_contact`]) или — только как
+/// причина недоступности ([`Down`]) — ответы прокси 502–504.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NoContact {
     /// Соединение не установилось за срок (имя не разрешилось или хост не ответил на
@@ -121,6 +139,9 @@ pub enum NoContact {
     Unresolved,
     /// Сеть или адрес недоступны.
     Unreachable,
+    /// Прокси ответил 502, 503 или 504: служба за ним не отвечает. Это не сбой до отправки —
+    /// [`CliError::no_contact`] её не даёт; только причина круга недоступности ([`Down`]).
+    Gateway,
 }
 
 impl fmt::Display for NoContact {
@@ -130,6 +151,7 @@ impl fmt::Display for NoContact {
             NoContact::Refused => "служба не принимает соединения",
             NoContact::Unresolved => "имя сервера не разрешается",
             NoContact::Unreachable => "сеть до сервера недоступна",
+            NoContact::Gateway => "служба за прокси не отвечает (502–504)",
         })
     }
 }
@@ -277,6 +299,54 @@ pub struct Down {
     pub after: Duration,
 }
 
+/// Круг повторов одного запроса ([`super::Client::retrying`]): начало и признаки недоступности
+/// (модель — в описании модуля).
+pub(super) struct Round {
+    pub(super) t0: Instant,
+    /// Каждая попытка — сбой до отправки или ответ 502–504.
+    down_only: bool,
+    /// Был ответ 502–504.
+    via_proxy: bool,
+}
+
+impl Round {
+    pub(super) fn new() -> Round {
+        Round {
+            t0: Instant::now(),
+            down_only: true,
+            via_proxy: false,
+        }
+    }
+
+    /// Учесть исход попытки `r`.
+    pub(super) fn add(&mut self, r: &Result<Response<Body>, CliError>) {
+        let gw = gateway_of(r);
+        self.down_only &= gw || matches!(r, Err(e) if e.is_before_send());
+        self.via_proxy |= gw;
+    }
+
+    /// Причина недоступности по кругу с итогом `last`: каждая попытка — сбой до отправки или
+    /// ответ 502–504; был такой ответ — [`NoContact::Gateway`], иначе — причина последнего сбоя.
+    /// Иной исход хоть одной попытки — `None`. Длительность круга сверяет вызывающий.
+    pub(super) fn why(&self, last: &Result<Response<Body>, CliError>) -> Option<NoContact> {
+        if !self.down_only {
+            return None;
+        }
+        if self.via_proxy {
+            return Some(NoContact::Gateway);
+        }
+        last.as_ref().err().and_then(CliError::no_contact)
+    }
+}
+
+/// Исход попытки — ответ 502, 503 или 504 (ответ как есть или ошибка со статусом ответа).
+fn gateway_of(r: &Result<Response<Body>, CliError>) -> bool {
+    match r {
+        Ok(resp) => gateway(resp.status().as_u16()),
+        Err(e) => e.http_status().is_some_and(gateway),
+    }
+}
+
 /// Наблюдатель доступности сервера (модель — в описании модуля): как идёт следующий запрос и что
 /// увидел клиент. Хуки — метка недоступности в кэше проекта (`cmd::hook::reach`), `zam mcp` —
 /// [`Breaker`].
@@ -284,8 +354,8 @@ pub trait Reach: Send + Sync {
     /// Запрос идёт одной попыткой без повторов (`Some`), окно соединения — не больше
     /// `connect_max`; `None` — как обычно.
     fn single(&self) -> Option<Single>;
-    /// Сервер недоступен: хост молчит в полном окне или круг из одних сбоев до отправки длился
-    /// не меньше [`ROUND_MIN`]. Под [`Reach::single`] не зовётся.
+    /// Сервер недоступен: хост молчит в полном окне или круг из одних сбоев до отправки и ответов
+    /// 502–504 длился не меньше [`ROUND_MIN`]. Под [`Reach::single`] не зовётся.
     fn unreachable(&self, down: Down);
     /// Сервер ответил (кроме 502, 503, 504).
     fn reached(&self);
@@ -335,8 +405,9 @@ mod tests {
     use super::*;
 
     /// Паузы повторов: у хуков 200, 500 мс, 1, 2, 4 с и дальше по 4 с, пока после паузы остаётся
-    /// окно не меньше `SILENT_MIN` (+ шаг таймера): последняя пауза укорачивается, короче первой —
-    /// повторов нет; у команд — 1, 2, 4, 8, 15 с; `zam status` и выключенные — без повторов.
+    /// окно не меньше `SILENT_MIN` (+ шаг таймера и `PAUSE_SLACK`): последняя пауза укорачивается,
+    /// короче первой — повторов нет; у команд — 1, 2, 4, 8, 15 с; `zam status` и выключенные —
+    /// без повторов.
     #[test]
     fn retry_pauses_by_profile() {
         let ms = Duration::from_millis;
@@ -347,13 +418,13 @@ mod tests {
             hook,
             [ms(200), ms(500), s(1), s(2), s(4), s(4), s(4)].map(Some)
         );
-        // после паузы — окно не меньше 3 с и шага таймера
-        assert_eq!(Retry::Hook.pause(0, Some(ms(3215))), None);
-        assert_eq!(Retry::Hook.pause(0, Some(ms(3216))), Some(ms(200)));
+        // после паузы — окно не меньше 3 с, шага таймера и запаса на опоздание сна (16 + 150 мс)
+        assert_eq!(Retry::Hook.pause(0, Some(ms(3365))), None);
+        assert_eq!(Retry::Hook.pause(0, Some(ms(3366))), Some(ms(200)));
         assert_eq!(Retry::Hook.pause(4, Some(s(8))), Some(s(4)));
         assert_eq!(
             Retry::Hook.pause(4, Some(ms(6300))),
-            Some(ms(3284)),
+            Some(ms(3134)),
             "последняя пауза укорочена"
         );
         assert_eq!(Retry::Hook.pause(3, Some(ms(3100))), None);
