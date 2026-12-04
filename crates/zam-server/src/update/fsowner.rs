@@ -70,7 +70,8 @@ fn drop_groups_with(root: bool, clear: impl FnOnce() -> io::Result<()>) -> Resul
     clear().map_err(|e| {
         format!(
             "дополнительные группы root не сброшены (setgroups): {e} — помощник обновления не \
-             работает с группами root; запустите его службой (путь-юнит) или через sudo -g root"
+             работает с группами root; запустите его службой (путь-юнит) или от root с правом \
+             CAP_SETGID (в контейнере и под урезанным sudo его может не быть)"
         )
     })
 }
@@ -178,7 +179,7 @@ pub fn check_service_owner(
     Err(format!(
         "каталог данных {} принадлежит uid {}, а служба работает от {user} (uid {uid}): помощник \
          обновления действует в каталоге данных правами его владельца — передайте каталог \
-         пользователю службы: sudo install -d -o {user} -g {gid} {}",
+         пользователю службы вместе с содержимым: sudo chown -R {user}:{gid} {}",
         data_dir.display(),
         owner.uid,
         super::job::quote_arg(&data_dir.display().to_string(), false)
@@ -490,10 +491,9 @@ mod tests {
         let e = check_service_owner(d, owner, "zamsvc", Some((1001, 1002))).unwrap_err();
         assert!(e.contains("принадлежит uid 990"), "{e}");
         assert!(e.contains("zamsvc (uid 1001)"), "{e}");
-        assert!(
-            e.ends_with("sudo install -d -o zamsvc -g 1002 /var/lib/zam"),
-            "{e}"
-        );
+        // M8.9 T11: рекурсивно и без сброса прав (`install -d` на существующем каталоге меняет
+        // только его самого и сбрасывает режим)
+        assert!(e.ends_with("sudo chown -R zamsvc:1002 /var/lib/zam"), "{e}");
         let e = check_service_owner(d, owner, "nobody-here", None).unwrap_err();
         assert!(e.contains("«nobody-here» не найден"), "{e}");
     }
@@ -512,6 +512,8 @@ mod tests {
         assert_eq!(called.get(), 1);
         let e = drop_groups_with(true, || Err(io::Error::other("EPERM"))).unwrap_err();
         assert!(e.contains("setgroups") && e.contains("EPERM"), "{e}");
+        // M8.9 T11: `sudo -g` сбой setgroups не исправляет — совет не даётся
+        assert!(!e.contains("sudo -g") && e.contains("CAP_SETGID"), "{e}");
         // не root (тесты) — настоящий вызов ничего не делает
         if !is_root() {
             assert!(drop_supplementary_groups().is_ok());

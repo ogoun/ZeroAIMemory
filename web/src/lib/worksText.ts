@@ -514,6 +514,7 @@ export const OUTCOME_TEXT: Record<string, string> = {
   quota: 'квота поставщика',
   rate: 'частота запросов',
   unavailable: 'модель недоступна',
+  timeout: 'срок ответа истёк',
   thinking: 'предел съели размышления',
   max_tokens: 'ответ обрезан пределом',
   refused: 'отказ модели',
@@ -548,7 +549,7 @@ export interface TestReply {
 
 /** Неудачная проверка подключения — понятной причиной и полным адресом запроса (решение 169):
  * ключ не подошёл, по адресу нет API, нет такой модели (с именами моделей сервера), сервер не
- * отвечает; прочее — класс и подсказка сервера. */
+ * отвечает, модель не ответила в срок (M8.9 T11); прочее — класс и подсказка сервера. */
 export function testFailText(r: TestReply, model: string): string {
   const cls = r.class ?? '';
   let why: string;
@@ -557,7 +558,10 @@ export function testFailText(r: TestReply, model: string): string {
     const more = r.models.length >= 50 ? ', …' : '';
     why = `по адресу отвечает API, но модели «${model}» на нём нет — есть: ${r.models.join(', ')}${more}`;
   } else if (cls === 'not_found') why = 'по адресу нет API — проверьте адрес (у OpenAI-совместимых — с /v1)';
-  else if (cls === 'unavailable') why = 'сервер не отвечает — нет соединения или истёк срок ответа';
+  else if (cls === 'unavailable') why = 'сервер не отвечает — нет соединения или ответ 5xx';
+  else if (cls === 'timeout')
+    why =
+      'модель не ответила в срок проверки — сервер модели на связи, но она медленная (загрузка весов, занятая GPU) или зависла; повторите проверку позже';
   else why = `${cls ? outcomeText(cls, null) : 'не работает'}${r.hint ? `. ${r.hint}` : ''}`;
   return `Подключение не работает: ${why}.${r.url ? ` Адрес запроса: ${r.url}` : ''}`;
 }

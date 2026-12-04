@@ -17,7 +17,7 @@
 //! | Хук | Срок у агента, с | Бюджет хука |
 //! |---|---|---|
 //! | `session-start` | 60 | 15 с, после `compact`/`resume` — 30 с |
-//! | `prompt` | 130 | [`PROMPT_HOOK_BUDGET_MS`] без препроцессинга; справка — `budget_ms + 1500` мс |
+//! | `prompt` | 330 | [`PROMPT_HOOK_BUDGET_MS`] без препроцессинга; справка — `budget_ms + 1500` мс |
 //! | ошибка `post-tool` (у Codex — весь `PostToolUse`) | 30 | 10 с |
 //! | `subagent-start`, `subagent-stop` | 30 | 15 с |
 //! | `checkpoint` (`Stop`, `PreCompact`, `PostCompact`, `SessionEnd`) | 60 | 10 с на `Stop`, 20 с на прочих |
@@ -28,13 +28,14 @@
 //! процесса на занятой машине (агент снимал хук со сроком 1 с, а сам `zam` укладывался в 10–80 мс).
 //! Kimi Code принимает целое 1–600: все сроки в этих пределах.
 
-/// Срок хука запроса `UserPromptSubmit` у агента, с (M8.4 §3): хук с локальным препроцессингом
-/// ждёт справку `budget_ms + 1500` мс (`budget_ms` — до 120 с), агент — не дольше, чем хук сам
-/// себя ограничивает; без препроцессинга хук укладывается в свой бюджет
-/// [`PROMPT_HOOK_BUDGET_MS`], и агент ждёт столько, сколько хук работает. Срок, меньший нужного
-/// справке, хук находит в файле агента и препроцессинг не запрашивает (`zam-cli`,
-/// `hook::agent_timeout`).
-pub const PROMPT_HOOK_TIMEOUT_S: u32 = 130;
+/// Срок хука запроса `UserPromptSubmit` у агента, с (M8.4 §3, M8.9 T11): хук с локальным
+/// препроцессингом ждёт справку `budget_ms + 1500` мс (`budget_ms` — до 300 с, итого до 301,5 с),
+/// плюс запас хука на ожидание 0,5 с и на запуск 1 с (`zam-cli` `hook::agent_timeout`); 330 с
+/// вмещают это с запасом, Kimi Code принимает до 600. Агент ждёт не дольше, чем хук сам себя
+/// ограничивает; без препроцессинга хук укладывается в свой бюджет [`PROMPT_HOOK_BUDGET_MS`], и
+/// агент ждёт столько, сколько хук работает. Срок, меньший нужного справке, хук находит в файле
+/// агента и препроцессинг не запрашивает (`zam-cli`, `hook::agent_timeout`).
+pub const PROMPT_HOOK_TIMEOUT_S: u32 = 330;
 /// Бюджет хука запроса без препроцессинга, мс: его берёт клиент (`zam-cli` `Kind::budget_ms`) и
 /// сервер (пробы ночной проверки).
 pub const PROMPT_HOOK_BUDGET_MS: u64 = 10_000;
@@ -239,7 +240,8 @@ mod tests {
         assert_eq!(SUBAGENT_START_HOOK_TIMEOUT_S, 30);
         assert_eq!(SUBAGENT_STOP_HOOK_TIMEOUT_S, 30);
         assert_eq!(CHECKPOINT_HOOK_TIMEOUT_S, 60);
-        assert_eq!(PROMPT_HOOK_TIMEOUT_S, 130);
+        // M8.9 T11: справка препроцессинга — до 300 с (`budget_ms`) + 1,5 с + запасы хука
+        assert_eq!(PROMPT_HOOK_TIMEOUT_S, 330);
         assert_eq!(CODEX_SESSION_END_HOOK_TIMEOUT_S, 3);
         assert_eq!(PROMPT_HOOK_BUDGET_MS, 10_000);
         let x = HookAgent::Codex;
@@ -258,7 +260,7 @@ mod tests {
     fn timeout_by_event_and_kind() {
         let c = HookAgent::Claude;
         assert_eq!(c.timeout_s("SessionStart", "session-start"), Some(60));
-        assert_eq!(c.timeout_s("UserPromptSubmit", "prompt"), Some(130));
+        assert_eq!(c.timeout_s("UserPromptSubmit", "prompt"), Some(330));
         assert_eq!(c.timeout_s("PreToolUse", "pre-tool"), Some(30));
         assert_eq!(c.timeout_s("PostToolUse", "post-tool"), Some(30));
         assert_eq!(c.timeout_s("PostToolUseFailure", "post-tool"), Some(30));

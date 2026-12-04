@@ -65,13 +65,13 @@ export const PRE_DEFAULTS: Record<PreprocessNumber, number> = {
 
 /** Диапазоны сервера (вне — 422). */
 export const PRE_RANGES: Record<PreprocessNumber, readonly [number, number]> = {
-  budget_ms: [30_000, 120_000],
+  budget_ms: [30_000, 300_000],
   max_steps: [1, 12],
   out_tokens: [300, 4000],
   min_prompt_chars: [0, 2000],
 };
 
-/** Бюджет времени в интерфейсе — секунды: 30–120. */
+/** Бюджет времени в интерфейсе — секунды: 30–300. */
 export const BUDGET_S_RANGE = [PRE_RANGES.budget_ms[0] / 1000, PRE_RANGES.budget_ms[1] / 1000] as const;
 
 const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
@@ -151,7 +151,7 @@ export const PRE_FIELD_TITLE: Record<PreprocessNumber, string> = {
   min_prompt_chars: 'Порог длины запроса',
 };
 
-/** Диапазон поля для человека: «от 30 до 120 с», «от 1 до 12». */
+/** Диапазон поля для человека: «от 30 до 300 с», «от 1 до 12». */
 export function rangeText(k: PreprocessNumber): string {
   const [lo, hi] = PRE_RANGES[k];
   switch (k) {

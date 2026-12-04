@@ -727,7 +727,7 @@ mod tests {
         };
         assert_eq!(ours("SessionStart")["timeout"], 75.5, "{v}");
         assert_eq!(ours("Stop")["timeout"], 60, "{v}");
-        assert_eq!(ours("UserPromptSubmit")["timeout"], 130, "{v}");
+        assert_eq!(ours("UserPromptSubmit")["timeout"], 330, "{v}");
         assert_eq!(ours("Notification")["timeout"], 2, "{v}");
         // чужие: в файле и во фрагменте — как были
         let prompt = v["hooks"]["UserPromptSubmit"].as_array().unwrap();

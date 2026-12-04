@@ -13,8 +13,9 @@
 //!
 //! Ответ API (кроме `/dl/`) подменяется: [`FakeGithub::rate_limit`] — лимит GitHub (403/429,
 //! `x-ratelimit-remaining: 0`, `x-ratelimit-reset`), [`FakeGithub::set_override`] — любой код,
-//! заголовки и тело. Каждый запрос запоминается: [`FakeGithub::requests`], [`FakeGithub::count`].
-use std::collections::HashMap;
+//! заголовки и тело; [`FakeGithub::push_reply`] — разовый ответ следующему запросу API (очередь,
+//! раньше подмены). Каждый запрос запоминается: [`FakeGithub::requests`], [`FakeGithub::count`].
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
@@ -146,6 +147,8 @@ struct Shared {
     base: String,
     releases: Mutex<Vec<FakeRelease>>,
     api_reply: Mutex<Option<FakeReply>>,
+    /// Разовые ответы API по очереди (раньше `api_reply`).
+    queue: Mutex<VecDeque<FakeReply>>,
     seen: Mutex<Vec<Seen>>,
 }
 
@@ -187,6 +190,7 @@ impl FakeGithub {
             base: format!("http://{addr}"),
             releases: Mutex::new(Vec::new()),
             api_reply: Mutex::new(None),
+            queue: Mutex::new(VecDeque::new()),
             seen: Mutex::new(Vec::new()),
         });
         shared_tx.send(shared.clone()).unwrap();
@@ -219,6 +223,12 @@ impl FakeGithub {
     /// Ответ API вместо выпусков (`None` — снять); `/dl/` не затрагивает.
     pub fn set_override(&self, reply: Option<FakeReply>) {
         *self.shared.api_reply.lock().unwrap() = reply;
+    }
+
+    /// Разовый ответ следующему запросу API (очередь; раньше [`FakeGithub::set_override`]);
+    /// `/dl/` не затрагивает.
+    pub fn push_reply(&self, reply: FakeReply) {
+        self.shared.queue.lock().unwrap().push_back(reply);
     }
 
     /// Лимит GitHub на запросы API: `status` (403 или 429), `x-ratelimit-remaining: 0`,
@@ -364,6 +374,9 @@ fn route(st: &Shared, path: &str, seen: &Seen) -> Response {
             }
         }
         ["repos", owner, repo, "releases", rest @ ..] => {
+            if let Some(r) = st.queue.lock().unwrap().pop_front() {
+                return reply(r.status, &r.headers, r.body);
+            }
             if let Some(r) = st.api_reply.lock().unwrap().clone() {
                 return reply(r.status, &r.headers, r.body);
             }

@@ -252,10 +252,10 @@ fn recall_timeout_ms_and_old_server_400() {
     reset_counts();
     let (url, seen) = stub(|_, _, _| (200, json!({"text": "Дайджест."}), Duration::ZERO));
     let p = Proj::new("timeout-ms");
-    // новые шаблоны: `session-start` 60 с, `prompt` 130 с
+    // новые шаблоны: `session-start` 60 с, `prompt` 330 с
     p.claude_timeouts(&[
         ("SessionStart", "session-start", 60.0),
-        ("UserPromptSubmit", "prompt", 130.0),
+        ("UserPromptSubmit", "prompt", 330.0),
     ]);
     let ev = p.ev("SessionStart", "tm-1", json!({"source": "startup"}));
     let (o, _) = p.hook(&url, "session-start", "claude", &ev, &[]);

@@ -19,7 +19,13 @@
 //!   режим вида и пауза (иначе `blocked` без запроса), пределы суток и месяца, слот сервера
 //!   (`max_parallel`; у пользователя — одно обращение, замок на весь пакет), аудит
 //!   `works.model.key_use` раз на запуск, вызов в отдельном потоке, строка журнала; повторы
-//!   `rate` и `unavailable`, пауза `auth`/`not_found` ([`super::pause`]).
+//!   `rate`, `unavailable` и `timeout`, пауза `auth`/`not_found` ([`super::pause`]).
+//! - **Срок ответа** (M8.9 T11, решение владельца: результат не теряется из-за срока): первый
+//!   `timeout` обращения — строка `timeout`, аудит `works.model.timeout_retry` и сразу один повтор
+//!   с удвоенным сроком ([`timeout_retry`], не больше [`TIMEOUT_RETRY_MAX`]); следующий срок подряд
+//!   у того же обращения — строка и класс `unavailable` с его повторами и стопом
+//!   [`UNAVAILABLE_STOP`] (зависшая модель останавливает запуск, медленная — нет). Удвоенный срок
+//!   действует до конца обращения.
 //! - **Остановка** не ждёт висящий вызов: по `ctx.stopped()` обращение бросается (строка
 //!   `aborted` без длительности), а сам вызов идёт в **отвязанном** потоке `std::thread` — он не
 //!   держит ни пул блокирующих задач рантайма, ни выход процесса (Review Focus 5).
@@ -401,6 +407,19 @@ pub const UNAVAILABLE_RETRY: [Duration; 2] = [Duration::from_secs(10), Duration:
 pub const RATE_WAIT_MAX_S: u64 = 60;
 /// Столько `unavailable` за запуск (ночь, ручной запуск) — стоп до следующей ночи.
 pub const UNAVAILABLE_STOP: usize = 3;
+/// Потолок удвоенного срока повтора по `timeout` (M8.9 T11): верх `[works] call_timeout_s`.
+pub const TIMEOUT_RETRY_MAX: Duration = Duration::from_secs(3600);
+
+/// Срок повтора после `timeout` обращения со сроком `t`: вдвое больше, не больше
+/// [`TIMEOUT_RETRY_MAX`].
+pub fn timeout_retry(t: Duration) -> Duration {
+    t.saturating_mul(2).min(TIMEOUT_RETRY_MAX)
+}
+
+/// Длительность в миллисекундах (аудит, журнал).
+fn duration_ms(d: Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
+}
 
 /// Запуск, по строкам журнала которого считаются «стоп до следующей ночи» и аудит `key_use`
 /// «раз за ночь» (решение координатора 77): ночь (дата слота) или ручной запуск — его id
@@ -799,12 +818,15 @@ impl Run<'_> {
     /// r1 Important 2), предел (не помещается — строка `limit`, запроса нет), слот сервера, аудит
     /// `key_use` перед первым обращением запуска (не записался — обращения нет); строка журнала
     /// на каждое обращение; `rate` с `retry-after` ≤ 60 с — ожидание и один повтор; `unavailable`
-    /// — до двух повторов (через 10 и 60 с), пока строк запуска меньше трёх; `auth`, `not_found`
-    /// — пауза.
+    /// — до двух повторов (через 10 и 60 с), пока строк запуска меньше трёх; первый `timeout` —
+    /// сразу повтор с удвоенным сроком и аудит, следующий подряд — как `unavailable` (в журнале —
+    /// `unavailable`); `auth`, `not_found` — пауза.
     async fn send(&mut self, convo: &[ChatMessage]) -> Result<ModelReply, CallError> {
         let st = self.ctx.st();
-        let timeout = call_timeout(&st.works());
+        let mut timeout = call_timeout(&st.works());
         let (mut rate_retried, mut retries) = (false, 0usize);
+        // прошлая попытка обращения кончилась сроком ответа
+        let mut timed_out = false;
         loop {
             if self.ctx.stopping() {
                 return Err(CallError::new(CallClass::Aborted));
@@ -858,7 +880,16 @@ impl Run<'_> {
                 }
                 self.key_used = true;
             }
-            let called = call(self.ctx, self.p, convo, timeout).await;
+            let mut called = call(self.ctx, self.p, convo, timeout).await;
+            // срок подряд — как `unavailable` (строка журнала тоже: стоп считается по строкам)
+            let late = matches!(&called.result, Err(e) if e.class == CallClass::Timeout);
+            if late
+                && timed_out
+                && let Err(e) = &mut called.result
+            {
+                e.class = CallClass::Unavailable;
+            }
+            timed_out = late;
             let row = called.row(self.p, &self.meta);
             let ts = row.ts;
             journal(self.db, row).await;
@@ -881,6 +912,28 @@ impl Run<'_> {
                     if !wait(self.ctx, rate_wait(e.retry_after.unwrap_or(0))).await {
                         return Err(CallError::new(CallClass::Aborted));
                     }
+                }
+                CallClass::Timeout => {
+                    let next = timeout_retry(timeout);
+                    // повтор по сроку виден в аудите; не записался — повтор всё равно идёт
+                    // (обращение с ключом уже в аудите `key_use`)
+                    pause::audit(
+                        st,
+                        pause::SYSTEM,
+                        None,
+                        self.user,
+                        "works.model.timeout_retry",
+                        json!({"host": self.p.host, "kind": self.meta.kind,
+                               "timeout_ms": duration_ms(timeout), "next_ms": duration_ms(next)}),
+                    )
+                    .await;
+                    tracing::info!(
+                        host = %self.p.host,
+                        timeout_ms = duration_ms(timeout),
+                        next_ms = duration_ms(next),
+                        "внутренние работы: модель не ответила в срок — повтор с удвоенным сроком"
+                    );
+                    timeout = next;
                 }
                 CallClass::Unavailable => {
                     self.unavailable += 1;
@@ -1285,5 +1338,45 @@ mod tests {
             CallClass::SecretInPayload
         );
         assert_eq!(p.system(), "инструкция\n\n{}");
+    }
+
+    /// M8.9 T11: повтор по сроку — удвоенный срок, не больше [`TIMEOUT_RETRY_MAX`].
+    #[test]
+    fn timeout_retry_doubles_to_cap() {
+        let s = Duration::from_secs;
+        assert_eq!(timeout_retry(s(300)), s(600));
+        assert_eq!(timeout_retry(s(1800)), s(3600));
+        assert_eq!(timeout_retry(s(2500)), s(3600));
+        assert_eq!(timeout_retry(s(3600)), s(3600));
+        assert_eq!(TIMEOUT_RETRY_MAX, s(3600));
+    }
+
+    /// M8.9 T11: строки `timeout` (первый срок обращения) не считаются в [`UNAVAILABLE_STOP`];
+    /// три `unavailable` — стоп.
+    #[test]
+    fn timeout_rows_do_not_stop_run() {
+        let row = |outcome: &str| CallRow {
+            ts: zam_store::time::now(),
+            work_id: None,
+            kind: "probes".into(),
+            host: "127.0.0.1:1".into(),
+            model: "m".into(),
+            input_tokens: 0,
+            output_tokens: 0,
+            estimated: false,
+            ms: None,
+            outcome: outcome.into(),
+            http_status: None,
+            external: false,
+            items: None,
+            run: None,
+        };
+        let timeouts: Vec<CallRow> = (0..5).map(|_| row("timeout")).collect();
+        assert_eq!(stopped(&timeouts), None);
+        let mut rows = timeouts;
+        rows.extend((0..2).map(|_| row("unavailable")));
+        assert_eq!(stopped(&rows), None);
+        rows.push(row("unavailable"));
+        assert_eq!(stopped(&rows), Some(CallClass::Unavailable));
     }
 }

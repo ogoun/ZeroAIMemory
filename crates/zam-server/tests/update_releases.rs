@@ -63,6 +63,23 @@ fn full(tag: &str, platform: &str) -> Release {
     rel(tag, &[&name, "SHA256SUMS"])
 }
 
+/// Паузы повторов запроса к GitHub и ожидание сброса лимита — миллисекунды вместо секунд
+/// (тестовая точка общая для процесса; у всех тестов файла одинаковая).
+fn fast_retries() {
+    releases::test_hooks::set_second(Duration::from_millis(1));
+}
+
+/// Ответ API кодом `status` с текстом GitHub и заголовками `headers`.
+fn status_reply(status: u16, headers: &[(&str, String)]) -> FakeReply {
+    let mut h = vec![("content-type".to_string(), "application/json".to_string())];
+    h.extend(headers.iter().map(|(k, v)| (k.to_string(), v.clone())));
+    FakeReply {
+        status,
+        headers: h,
+        body: br#"{"message":"try later"}"#.to_vec(),
+    }
+}
+
 fn cfg(gh: &FakeGithub) -> UpdateSection {
     UpdateSection {
         api_url: gh.api_url(),
@@ -190,6 +207,7 @@ fn sha256sums_both_forms() {
 /// 4 МиБ — ошибки.
 #[test]
 fn list_parses_github_json() {
+    fast_retries();
     let gh = FakeGithub::start();
     let long = "я".repeat(25_000);
     gh.set_releases(vec![
@@ -239,16 +257,18 @@ fn list_parses_github_json() {
         Err(ReleasesError::Http(m)) => assert!(m.contains("404"), "{m}"),
         other => panic!("ожидалась ошибка 404: {other:?}"),
     }
-    // не 2xx
+    // не 2xx (5xx — после трёх повторов)
     gh.set_override(Some(FakeReply {
         status: 500,
         headers: vec![("content-type".into(), "application/json".into())],
         body: br#"{"message":"Server Error"}"#.to_vec(),
     }));
+    let before = gh.count();
     match releases::list(&api, REPO, None) {
         Err(ReleasesError::Http(m)) => assert!(m.contains("500"), "{m}"),
         other => panic!("ожидалась ошибка 500: {other:?}"),
     }
+    assert_eq!(gh.count() - before, 4, "запрос и три повтора");
     // тело больше 4 МиБ и не массив
     gh.set_override(Some(FakeReply {
         status: 200,
@@ -405,6 +425,7 @@ async fn check_now_lists_and_uses_etag() {
 /// проверка в сеть не ходит; после — снова запрос; прежний итог при ошибке сохраняется.
 #[tokio::test]
 async fn check_rate_limited_reports_reset() {
+    fast_retries();
     let gh = FakeGithub::start();
     gh.set_releases(vec![
         FakeRelease::new("v0.0.34-m9")
@@ -451,8 +472,8 @@ async fn check_rate_limited_reports_reset() {
     let e = again.error.clone().expect("ошибка лимита");
     assert!(e.contains("2026-12-03 11:30 UTC"), "{e}");
     assert_eq!(again.available, after.available);
-    // 429 без заголовков лимита (вторичный лимит без срока) — ошибка; следующая проверка — как
-    // обычно, через 60 с
+    // 429 без заголовков лимита (вторичный лимит без срока) — три повтора с паузами, затем
+    // ошибка; следующая проверка — как обычно, через 60 с
     gh.set_override(Some(FakeReply {
         status: 429,
         headers: vec![],
@@ -462,14 +483,97 @@ async fn check_rate_limited_reports_reset() {
         let _clock = freeze_now(at(5401));
         checker.check_now().await.unwrap()
     };
-    assert_eq!(gh.count(), 4);
+    assert_eq!(gh.count(), 7);
     assert!(plain.error.is_some());
     gh.set_override(None);
     let ok = {
         let _clock = freeze_now(at(5462));
         checker.check_now().await.unwrap()
     };
-    assert_eq!((gh.count(), ok.error), (5, None));
+    assert_eq!((gh.count(), ok.error), (8, None));
+}
+
+/// M8.9 T11: запрос к GitHub повторяется при 5xx и 429 без срока сброса (паузы 2, 5, 10 с; в
+/// тесте — миллисекунды), до трёх повторов; лимит (403/429) со сбросом не дальше 60 с — пауза до
+/// сброса и повтор, дальше — ошибка сразу, без повтора; 4xx — без повтора.
+#[test]
+fn list_retries_transient_failures() {
+    fast_retries();
+    assert_eq!(releases::TIMEOUT, Duration::from_secs(60));
+    assert_eq!(
+        releases::RETRY_PAUSES,
+        [
+            Duration::from_secs(2),
+            Duration::from_secs(5),
+            Duration::from_secs(10)
+        ]
+    );
+    let gh = FakeGithub::start();
+    gh.set_releases(vec![FakeRelease::new("v0.0.34").asset("a.zip", "abc")]);
+    let api = gh.api_url();
+    let fresh = |r: Result<Listing, ReleasesError>| match r {
+        Ok(Listing::Fresh { releases, .. }) => releases.len(),
+        other => panic!("ожидался список: {other:?}"),
+    };
+    // 503, затем 200
+    gh.push_reply(status_reply(503, &[]));
+    assert_eq!(fresh(releases::list(&api, REPO, None)), 1);
+    assert_eq!(gh.count(), 2);
+    // 502, 429 без срока, 500 — три повтора, затем 200
+    for s in [502, 429, 500] {
+        gh.push_reply(status_reply(s, &[]));
+    }
+    assert_eq!(fresh(releases::list(&api, REPO, None)), 1);
+    assert_eq!(gh.count(), 6);
+    // Сброс предела сверяется с часами сервера (`zam_store::time::now`), а их замораживают и
+    // другие тесты файла, идущие параллельно: часы замораживаются здесь тоже — блокировка
+    // заморозки общая, и время сброса считается от известного момента.
+    let t = Timestamp::now();
+    let _clock = freeze_now(t);
+    // лимит со сбросом через 30 с (`x-ratelimit-reset`) и `retry-after: 20` — пауза и повтор
+    let reset = t.as_second() + 30;
+    gh.push_reply(status_reply(
+        403,
+        &[
+            ("x-ratelimit-remaining", "0".into()),
+            ("x-ratelimit-reset", reset.to_string()),
+        ],
+    ));
+    gh.push_reply(status_reply(429, &[("retry-after", "20".into())]));
+    assert_eq!(fresh(releases::list(&api, REPO, None)), 1);
+    assert_eq!(gh.count(), 9);
+    // сброс через час — ошибка сразу
+    let reset = t.as_second() + 3600;
+    gh.push_reply(status_reply(
+        403,
+        &[
+            ("x-ratelimit-remaining", "0".into()),
+            ("x-ratelimit-reset", reset.to_string()),
+        ],
+    ));
+    assert!(matches!(
+        releases::list(&api, REPO, None),
+        Err(ReleasesError::RateLimited { reset_at: Some(r) }) if r == reset
+    ));
+    assert_eq!(gh.count(), 10);
+    // 404 и 403 без признаков лимита — без повтора
+    for s in [404, 403] {
+        gh.push_reply(status_reply(s, &[]));
+        assert!(matches!(
+            releases::list(&api, REPO, None),
+            Err(ReleasesError::Http(_))
+        ));
+    }
+    assert_eq!(gh.count(), 12);
+    // сеть: сервер закрыт — три повтора и ошибка
+    let closed = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        format!("http://{}", l.local_addr().unwrap())
+    };
+    assert!(matches!(
+        releases::list(&closed, REPO, None),
+        Err(ReleasesError::Http(_))
+    ));
 }
 
 /// Проверка по кнопке не чаще раза в 60 с (`CheckError::TooSoon`, в API — 429); выключенная

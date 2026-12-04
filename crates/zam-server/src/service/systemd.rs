@@ -160,19 +160,28 @@ pub fn update_unit_paths(name: &str) -> (PathBuf, PathBuf) {
     )
 }
 
+/// Срок остановки помощника обновления (`TimeoutStopSec` юнита `<имя>-update.service`, M8.9 T11):
+/// `max(30 мин, start_timeout_s + 15 мин)`. Остановленный посреди замены помощник откатывает файлы
+/// и ждёт `/health` прежней версии до `[update] start_timeout_s` — итог должен успеть записаться
+/// до SIGKILL; 15 мин — на возврат файлов, откат баз и запись итога.
+pub fn update_stop_timeout(start_timeout_s: u64) -> Duration {
+    Duration::from_secs(1800).max(Duration::from_secs(start_timeout_s.saturating_add(900)))
+}
+
 /// Юниты помощника обновления (M8.9 §5.1, **[решение исполнителя M8.9]**) из шаблонов комплекта:
 /// путь-юнит `<имя>-update.path` (`PathExists=<data_dir>/update/request.json`,
 /// `Unit=<имя>-update.service`) и oneshot `<имя>-update.service` (`ExecStart=<exe> update apply
-/// --config <конфиг> --service <имя> --request`, `TimeoutStartSec=3h`, `TimeoutStopSec=15min`,
-/// `KillMode=mixed` — сигнал остановки посреди замены даёт помощнику время на откат).
-/// `WorkingDirectory` —
-/// каталог exe, как у службы: относительный `data_dir` конфигурации помощник разрешает так же.
-/// Экранирование — как у [`render_unit`]; перевод строки в пути, недопустимое имя — отказ.
+/// --config <конфиг> --service <имя> --request`, `TimeoutStartSec=3h`, `TimeoutStopSec` —
+/// [`update_stop_timeout`] по `start_timeout_s`, `KillMode=mixed` — сигнал остановки посреди
+/// замены даёт помощнику время на откат). `WorkingDirectory` — каталог exe, как у службы:
+/// относительный `data_dir` конфигурации помощник разрешает так же. Экранирование — как у
+/// [`render_unit`]; перевод строки в пути, недопустимое имя — отказ.
 pub fn render_update_units(
     name: &str,
     exe: &Path,
     config: &Path,
     data_dir: &Path,
+    start_timeout_s: u64,
 ) -> Result<(String, String), ServiceError> {
     super::validate_name(name)?;
     let exe_s = path_str(exe)?;
@@ -212,6 +221,10 @@ pub fn render_update_units(
                 "ExecStart={} update apply --config {} --service {name} --request",
                 exec_word(&exe_s),
                 exec_word(&config)
+            )),
+            "TimeoutStopSec" => Some(format!(
+                "TimeoutStopSec={}",
+                update_stop_timeout(start_timeout_s).as_secs()
             )),
             _ => None,
         },
@@ -357,10 +370,13 @@ mod ops {
         }
     }
 
-    /// `systemctl <args>`; код выхода — по [`map_systemctl`].
+    /// `systemctl <args>`; код выхода — по [`map_systemctl`]. У помощника обновления — в своей
+    /// группе процессов ([`super::super::prepare_child`]).
     pub fn systemctl(args: &[&str]) -> Result<(), ServiceError> {
-        let st = Command::new("systemctl")
-            .args(args)
+        let mut cmd = Command::new("systemctl");
+        cmd.args(args);
+        super::super::prepare_child(&mut cmd);
+        let st = cmd
             .status()
             .map_err(|e| ServiceError::failed(format!("systemctl: {e}")))?;
         map_systemctl(args, st.code())
@@ -456,25 +472,26 @@ mod ops {
 
     /// Пользователь службы `name` (`systemctl show -p User --value`); нет — `None`.
     pub fn service_user(name: &str) -> Option<String> {
-        let out = Command::new("systemctl")
-            .args(["show", "-p", "User", "--value", &format!("{name}.service")])
-            .output()
-            .ok()?;
+        let mut cmd = Command::new("systemctl");
+        cmd.args(["show", "-p", "User", "--value", &format!("{name}.service")]);
+        super::super::prepare_child(&mut cmd);
+        let out = cmd.output().ok()?;
         unit_user(&String::from_utf8_lossy(&out.stdout))
     }
 
     /// Служба `name` упала ([`unit_failed`]); `systemctl` не ответил — нет.
     pub fn service_failed(name: &str) -> bool {
-        Command::new("systemctl")
-            .args([
-                "show",
-                "-p",
-                "ActiveState",
-                "-p",
-                "SubState",
-                &format!("{name}.service"),
-            ])
-            .output()
+        let mut cmd = Command::new("systemctl");
+        cmd.args([
+            "show",
+            "-p",
+            "ActiveState",
+            "-p",
+            "SubState",
+            &format!("{name}.service"),
+        ]);
+        super::super::prepare_child(&mut cmd);
+        cmd.output()
             .is_ok_and(|o| unit_failed(&String::from_utf8_lossy(&o.stdout)))
     }
 
@@ -602,8 +619,9 @@ mod tests {
     }
 
     /// M8.9 §5.1: юниты помощника обновления — имена от имени службы, запрос в каталоге данных,
-    /// `update apply … --request`, oneshot на 3 ч, 15 мин на откат при остановке (SIGTERM — только
-    /// помощнику); экранирование — как у юнита службы.
+    /// `update apply … --request`, oneshot на 3 ч, на откат при остановке — `start_timeout_s` +
+    /// 15 мин, не меньше 30 мин (M8.9 T11; SIGTERM — только помощнику); экранирование — как у
+    /// юнита службы.
     #[test]
     fn update_units_render() {
         let (path, service) = render_update_units(
@@ -611,6 +629,7 @@ mod tests {
             Path::new("/opt/zeroaimemory/zam-server"),
             Path::new("/etc/zeroaimemory/config.toml"),
             Path::new("/var/lib/zeroaimemory/"),
+            900,
         )
         .unwrap();
         for want in [
@@ -626,8 +645,9 @@ mod tests {
             "ExecStart=/opt/zeroaimemory/zam-server update apply --config \
              /etc/zeroaimemory/config.toml --service zam-x --request",
             "TimeoutStartSec=3h",
-            // сигнал посреди замены: время на откат, SIGTERM — только помощнику
-            "TimeoutStopSec=15min",
+            // сигнал посреди замены: время на откат (ожидание /health прежней версии до
+            // start_timeout_s и 15 мин запаса, не меньше 30 мин), SIGTERM — только помощнику
+            "TimeoutStopSec=1800",
             "KillMode=mixed",
         ] {
             assert!(service.lines().any(|l| l == want), "{want}\n{service}");
@@ -656,6 +676,7 @@ mod tests {
             Path::new("/opt/zam $x/zam-server"),
             Path::new("/etc/zam 100%/config.toml"),
             Path::new("/srv/zam 50%"),
+            900,
         )
         .unwrap();
         assert!(
@@ -679,7 +700,8 @@ mod tests {
                 "zam",
                 Path::new("/opt/x/zam-server"),
                 Path::new("/etc/x.toml"),
-                Path::new("/var/lib/x\nExecStartPre=/bin/sh")
+                Path::new("/var/lib/x\nExecStartPre=/bin/sh"),
+                900
             )
             .is_err()
         );
@@ -688,15 +710,35 @@ mod tests {
                 "zam x",
                 Path::new("/opt/x/zam-server"),
                 Path::new("/etc/x.toml"),
-                Path::new("/var/lib/x")
+                Path::new("/var/lib/x"),
+                900
             )
             .is_err()
         );
-        // шаблоны комплекта — с тем же сроком и видом, что в спецификации
+        // срок остановки — по `start_timeout_s`: долгий запуск — дольше ждать при откате
+        let (_, long) = render_update_units(
+            "zam",
+            Path::new("/opt/x/zam-server"),
+            Path::new("/etc/x.toml"),
+            Path::new("/var/lib/x"),
+            7200,
+        )
+        .unwrap();
+        assert!(long.lines().any(|l| l == "TimeoutStopSec=8100"), "{long}");
+        assert_eq!(update_stop_timeout(60), Duration::from_secs(1800));
+        assert_eq!(update_stop_timeout(900), Duration::from_secs(1800));
+        assert_eq!(update_stop_timeout(901), Duration::from_secs(1801));
+        // шаблоны комплекта — с тем же сроком и видом, что в спецификации (ручная установка без
+        // `service install` — 30 мин при `start_timeout_s` до 900)
         assert!(
             UPDATE_SERVICE_TEMPLATE
                 .lines()
                 .any(|l| l == "TimeoutStartSec=3h")
+        );
+        assert!(
+            UPDATE_SERVICE_TEMPLATE
+                .lines()
+                .any(|l| l == "TimeoutStopSec=30min")
         );
         assert!(
             UPDATE_PATH_TEMPLATE

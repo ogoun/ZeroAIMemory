@@ -129,6 +129,7 @@ test('works_journal_and_result_texts', () => {
   assert.equal(outcomeText('ok', 200), 'ok');
   assert.equal(outcomeText('auth', 401), 'ключ не принят (auth, HTTP 401)');
   assert.equal(outcomeText('limit', null), 'предел токенов (limit)');
+  assert.equal(outcomeText('timeout', null), 'срок ответа истёк (timeout)');
   assert.equal(outcomeText('future_class', null), 'future_class');
   assert.equal(usageText(12345, 2_000_000), '12 345 из 2 000 000 (0,6 %)');
   assert.equal(usageText(0, 0), '0 — обращений нет: предел 0');
@@ -248,6 +249,11 @@ test('works_test_fail_text', () => {
     /модели «qwen» на нём нет — есть: a, b\./,
   );
   assert.match(testFailText({ ok: false, ms: null, class: 'unavailable', url }, 'm'), /сервер не отвечает/);
+  // M8.9 T11: срок ответа истёк — отдельный класс: сервер модели на связи, но не успел ответить
+  assert.match(
+    testFailText({ ok: false, ms: null, class: 'timeout', url }, 'm'),
+    /^Подключение не работает: модель не ответила в срок проверки — /,
+  );
   assert.equal(
     testFailText({ ok: false, ms: 5, class: 'bad_json', hint: 'модель ответила не JSON' }, 'm'),
     'Подключение не работает: ответ не JSON (bad_json). модель ответила не JSON.',

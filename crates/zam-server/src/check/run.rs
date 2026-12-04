@@ -361,9 +361,12 @@ async fn search(
     (items, degraded_of(&v))
 }
 
-/// Подсказки к запросу: ссылки показанных подсказок по порядку; сбой — пусто (WARN).
+/// Подсказки к запросу: ссылки показанных подсказок по порядку; сбой — пусто (WARN). Срок сбора —
+/// как у настоящего хука запроса ([`zam_core::agent_hooks::PROMPT_HOOK_BUDGET_MS`], M8.9 T11): без
+/// поля проба получала бы срок старого клиента `recall.timeout_ms` и замер был бы нечестным.
 async fn prompt(st: &AppState, p: &Principal, guid: Option<&str>, question: &str) -> Vec<String> {
-    let mut body = json!({"event": "prompt", "prompt": question});
+    let mut body = json!({"event": "prompt", "prompt": question,
+                          "timeout_ms": zam_core::agent_hooks::PROMPT_HOOK_BUDGET_MS});
     if let Some(g) = guid {
         body["solution"] = json!(g);
     }

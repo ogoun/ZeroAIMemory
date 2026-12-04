@@ -325,16 +325,16 @@ mod tests {
         }
     }
 
-    /// M8.4 §3: хук запроса со сроком 130 с (в пределах схемы Kimi 1–600) заменяет прежнюю нашу
-    /// запись со сроком 2 с; чужой хук того же события остаётся.
+    /// M8.4 §3: хук запроса со сроком 330 с (M8.9 T11; в пределах схемы Kimi 1–600) заменяет
+    /// прежнюю нашу запись со сроком 2 с; чужой хук того же события остаётся.
     #[test]
     fn prompt_hook_timeout_upgraded() {
         let ours = parse_fragment(
             "[[hooks]]\nevent = \"UserPromptSubmit\"\ncommand = \"zam hook prompt --agent kimi\"\n\
-             timeout = 130\n",
+             timeout = 330\n",
         )
         .unwrap();
-        assert_eq!(ours[0].timeout, Some(130));
+        assert_eq!(ours[0].timeout, Some(330));
         let old = "[[hooks]]\nevent = \"UserPromptSubmit\"\ncommand = \"my-guard\"\ntimeout = 5\n\n\
                    [[hooks]]\nevent = \"UserPromptSubmit\"\ncommand = \"zam hook prompt --agent kimi\"\n\
                    timeout = 2\n";
@@ -352,7 +352,7 @@ mod tests {
             .collect();
         assert_eq!(
             t,
-            [("my-guard", 5), ("zam hook prompt --agent kimi", 130)],
+            [("my-guard", 5), ("zam hook prompt --agent kimi", 330)],
             "{new}"
         );
     }

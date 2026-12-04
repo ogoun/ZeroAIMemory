@@ -1944,6 +1944,60 @@ mod tests {
         assert_eq!(b.single(), None);
     }
 
+    /// M8.9 T11 (хвост T10): круг с ответом 502–504 засчитывается только из двух попыток и
+    /// больше. Одиночный медленный 504 (срок прокси у неповторяемого запроса, круг дольше
+    /// `ROUND_MIN`) не ставит ни метку хуков, ни паузу повторов `zam mcp`; круг из нескольких
+    /// 503 не короче `ROUND_MIN` ставит — [`gateway_round_marks_proxy_down`],
+    /// [`mcp_gateway_round_holds_retries`].
+    #[test]
+    fn single_slow_gateway_sets_no_mark() {
+        let gw504 = || -> Result<Response<Body>, CliError> {
+            Err(CliError::with_problem(
+                2,
+                "x",
+                Some(serde_json::json!({"status": 504})),
+            ))
+        };
+        // учёт круга: одна попытка 504 — причины нет, две — прокси
+        let mut round = Round::new();
+        round.add(&gw504());
+        assert_eq!(round.why(&gw504()), None);
+        round.add(&gw504());
+        assert_eq!(round.why(&gw504()), Some(NoContact::Gateway));
+        // настоящий круг: единственная попытка отвечает 504 позже ROUND_MIN (оба наблюдателя —
+        // параллельно, чтобы тест длился одно ожидание)
+        let slow = || {
+            std::thread::sleep(ROUND_MIN + Duration::from_millis(100));
+            gw504()
+        };
+        let rec = Arc::new(Rec::default());
+        let b = Arc::new(Breaker::new(Duration::from_secs(60)));
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let c = observed("http://127.0.0.1:1", 20_000, &rec);
+                let mut n = 0;
+                let r = c.retrying(false, |_| {
+                    n += 1;
+                    slow()
+                });
+                assert_eq!(r.unwrap_err().http_status(), Some(504));
+                assert_eq!(n, 1, "неидемпотентный 504 не повторяется");
+            });
+            s.spawn(|| {
+                let mut c = Client::with_timeouts("http://127.0.0.1:1", "t", None, Timeouts::Mcp);
+                c.set_reach(Some(b.clone()));
+                let mut n = 0;
+                let _ = c.retrying(false, |_| {
+                    n += 1;
+                    slow()
+                });
+                assert_eq!(n, 1);
+            });
+        });
+        assert_eq!(rec.downs(), Vec::<Down>::new(), "метки нет");
+        assert_eq!(b.single(), None, "паузы повторов нет");
+    }
+
     /// Ревью T10, A-m2 и A-I1: повтор, которому окна не хватит отличить отказ от молчания, не
     /// начинается — итог — настоящая ошибка прежней попытки, а не «бюджет исчерпан»; в учёте
     /// хуков это не срыв срока. (Паузы хуков такой повтор не планируют — здесь паузы команд.)

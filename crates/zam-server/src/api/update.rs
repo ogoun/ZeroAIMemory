@@ -384,9 +384,8 @@ async fn audit_apply(st: &AppState, status: &JobStatus, ip: &str) {
     }
 }
 
-/// Действующий режим запуска: подмена тестов (фича `test-hooks`) или [`job::detect_mode`];
-/// служба Windows без файла конфигурации — без кнопки (помощнику нужен `--config`), причина — с
-/// полной командой `service install` ([`job::Setup::install_command`]).
+/// Действующий режим запуска: подмена тестов (фича `test-hooks`) или [`job::detect_mode`]
+/// (служба Windows без файла конфигурации — без кнопки, причина — с командой `service install`).
 fn mode(st: &AppState) -> Mode {
     #[cfg(feature = "test-hooks")]
     if let Some(m) = st
@@ -397,17 +396,7 @@ fn mode(st: &AppState) -> Mode {
     {
         return m;
     }
-    let setup = setup(st);
-    let mut m = job::detect_mode(&st.run_mode, &setup);
-    if m.kind == ModeKind::Windows && st.config_file.is_none() {
-        m.can_apply = false;
-        let name = m.service.as_deref().unwrap_or(crate::service::DEFAULT_NAME);
-        m.reason = Some(format!(
-            "служба запущена без --config: выполните {}",
-            setup.install_command(ModeKind::Windows, name)
-        ));
-    }
-    m
+    job::detect_mode(&st.run_mode, &setup(st))
 }
 
 /// Как поставлен работающий сервер — для подсказок с командой `service install` и пути описи

@@ -571,6 +571,7 @@ async fn failed_call(
         | CallClass::Limit
         | CallClass::Rate
         | CallClass::Unavailable
+        | CallClass::Timeout
         | CallClass::Auth
         | CallClass::NotFound
         | CallClass::Vault

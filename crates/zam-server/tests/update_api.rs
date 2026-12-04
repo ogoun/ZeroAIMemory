@@ -955,7 +955,8 @@ fn job_files_roundtrip() {
     assert!(job::read_status(&dir).is_none());
 }
 
-/// Режим процесса вне службы — консоль с командой обновления; служба Windows — кнопка.
+/// Режим процесса вне службы — консоль с командой обновления; служба Windows с `--config` —
+/// кнопка, без него — причина с полной командой `service install` (помощнику нужен `--config`).
 #[test]
 fn detect_mode_console_and_windows() {
     // под systemd (стенд Linux, `INVOCATION_ID`) консольный режим теста не проверить
@@ -965,17 +966,40 @@ fn detect_mode_console_and_windows() {
         assert!(!m.can_apply && m.service.is_none());
         assert!(m.reason.unwrap().contains("zam-server update apply"));
     }
-    let m = job::detect_mode(
-        &zam_server::RunMode::WindowsService {
-            name: "zam-test".into(),
-        },
-        &job::Setup::default(),
-    );
+    let svc = zam_server::RunMode::WindowsService {
+        name: "zam-test".into(),
+    };
+    let with_config = job::Setup {
+        config: Some(r"C:\ZeroAIMemory\config.toml".into()),
+        ..job::Setup::default()
+    };
+    let m = job::detect_mode(&svc, &with_config);
     assert_eq!(m.kind, ModeKind::Windows);
     assert_eq!(m.service.as_deref(), Some("zam-test"));
     assert!(m.can_apply && m.reason.is_none());
     assert_eq!(
         serde_json::to_value(&m).unwrap(),
         json!({"kind": "windows", "service": "zam-test", "can_apply": true, "reason": null})
+    );
+    // служба Windows без --config: кнопки нет, причина — с полной командой service install
+    let exe = std::path::PathBuf::from(r"C:\ZeroAIMemory\zam-server.exe");
+    let m = job::detect_mode(
+        &svc,
+        &job::Setup {
+            exe: Some(exe),
+            ..job::Setup::default()
+        },
+    );
+    assert_eq!(m.kind, ModeKind::Windows);
+    assert_eq!(m.service.as_deref(), Some("zam-test"));
+    assert!(!m.can_apply);
+    let why = m.reason.expect("причина");
+    assert!(
+        why.starts_with("служба запущена без --config: выполните "),
+        "{why}"
+    );
+    assert!(
+        why.contains("service install") && why.contains("--name zam-test"),
+        "{why}"
     );
 }

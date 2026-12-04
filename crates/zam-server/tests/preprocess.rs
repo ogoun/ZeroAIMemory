@@ -178,13 +178,13 @@ async fn settings_and_model_test() {
         ),
         (json!({"preprocess": {"bogus": 1}}), StatusCode::BAD_REQUEST),
         (json!({"preprocess": {"model": 5}}), StatusCode::BAD_REQUEST),
-        // срок — от 30 до 120 с
+        // срок — от 30 до 300 с
         (
             json!({"preprocess": {"budget_ms": 29999}}),
             StatusCode::UNPROCESSABLE_ENTITY,
         ),
         (
-            json!({"preprocess": {"budget_ms": 120001}}),
+            json!({"preprocess": {"budget_ms": 300001}}),
             StatusCode::UNPROCESSABLE_ENTITY,
         ),
         (
@@ -206,6 +206,17 @@ async fn settings_and_model_test() {
     ] {
         let r = patch(&a, body.clone()).await;
         assert_eq!(r.status, status, "{body}: {}", r.text());
+    }
+    // верх срока — 300 с (M8.9 T11): локальной модели на слабом железе нужен запас
+    for ms in [120_001, 300_000] {
+        let r = patch(&a, json!({"preprocess": {"budget_ms": ms}})).await;
+        ok(&r, StatusCode::OK);
+        assert_eq!(
+            r.json()["preprocess"]["budget_ms"],
+            json!(ms),
+            "{}",
+            r.text()
+        );
     }
     // по токену — 403 (агент настройки не правит и не читает)
     let r = a

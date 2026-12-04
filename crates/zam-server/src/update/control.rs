@@ -95,6 +95,7 @@ pub fn service_install(
     if let Some(dir) = exe.parent() {
         cmd.current_dir(dir);
     }
+    crate::service::prepare_child(&mut cmd);
     let out = cmd
         .env_remove(zam_core::version::TEST_VERSION_ENV)
         .output()

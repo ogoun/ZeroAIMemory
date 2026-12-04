@@ -6,6 +6,7 @@
 //! Таймаут остановки службы — одна величина [`stop_timeout`] для юнита, SCM и проверки при
 //! старте (R4, §4.3).
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::RunMode;
@@ -54,6 +55,43 @@ impl ServiceError {
             message: message.into(),
         }
     }
+}
+
+/// Предел запуска службы Windows не меньше этого (M8.9 T11): загрузка модели с HDD, CUDA,
+/// перенарезка и миграция баз после обновления.
+pub const START_LIMIT_MIN: Duration = Duration::from_secs(1800);
+/// Запас предела запуска службы над `[update] start_timeout_s`: помощник обновления ждёт `/health`
+/// новой версии до `start_timeout_s` — сторожевой таймер службы не должен снять её раньше.
+pub const START_LIMIT_SLACK: Duration = Duration::from_secs(60);
+
+/// Предел запуска службы Windows (`StartPending`) по `[update] start_timeout_s`:
+/// `max(START_LIMIT_MIN, start_timeout_s + START_LIMIT_SLACK)` (M8.9 T11): долгая миграция после
+/// обновления не упирается в предел службы раньше, чем помощник перестанет ждать `/health`.
+pub fn start_limit(start_timeout_s: u64) -> Duration {
+    START_LIMIT_MIN.max(Duration::from_secs(start_timeout_s).saturating_add(START_LIMIT_SLACK))
+}
+
+/// Дочерние процессы — в своей группе (ставит помощник обновления, `update apply`; M8.9 T11).
+static OWN_GROUP: AtomicBool = AtomicBool::new(false);
+
+/// С этого момента [`prepare_child`] ставит дочерним процессам свою группу (Unix): Ctrl+C и
+/// SIGHUP терминала (обрыв SSH) бьют по группе переднего плана — по помощнику обновления, который
+/// доводит задачу сам, — а не по `systemctl` и `zam-server rollback` посреди отката. Под systemd
+/// группа ничего не меняет: остановку юнита и SIGKILL по сроку systemd шлёт по cgroup.
+pub fn children_in_own_group() {
+    OWN_GROUP.store(true, Ordering::SeqCst);
+}
+
+/// Подготовка дочернего процесса: после [`children_in_own_group`] (Unix) — своя группа процессов
+/// и пустой stdin (из фоновой группы чтение терминала остановило бы процесс); иначе — как есть.
+pub fn prepare_child(cmd: &mut std::process::Command) {
+    #[cfg(unix)]
+    if OWN_GROUP.load(Ordering::SeqCst) {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0).stdin(std::process::Stdio::null());
+    }
+    #[cfg(not(unix))]
+    let _ = cmd;
 }
 
 /// Таймаут остановки службы `T = max(90, ceil(shutdown_flush_wait_ms / 1000) + 80)` с
@@ -234,6 +272,7 @@ pub fn install(a: InstallArgs) -> Result<(), ServiceError> {
             exe,
             config,
             timeout,
+            start_limit: start_limit(cfg.update.start_timeout_s),
             logs_dir: data_dir.join("logs"),
         };
         if a.print {
@@ -253,7 +292,13 @@ pub fn install(a: InstallArgs) -> Result<(), ServiceError> {
         }
         // M8.9 §5.1: юниты помощника обновления — рядом с юнитом службы; пользователя службы
         // помощник при повторном `service install` берёт из юнита (`systemctl show -p User`)
-        let helper = systemd::render_update_units(&a.name, &exe, &config, &data_dir)?;
+        let helper = systemd::render_update_units(
+            &a.name,
+            &exe,
+            &config,
+            &data_dir,
+            cfg.update.start_timeout_s,
+        )?;
         let unit = systemd::render_unit(&systemd::UnitParams {
             exe,
             config,
@@ -376,6 +421,39 @@ mod tests {
             stop_timeout(def.qdrant.shutdown_flush_wait_ms),
             Duration::from_secs(94)
         );
+    }
+
+    /// M8.9 T11 (идея w:01M8ZWHMEHEMQR2KE7VY6WVRBA): предел запуска службы Windows —
+    /// `max(1800 с, start_timeout_s + 60 с)`; умолчание `start_timeout_s` (900) — 1800 с, верх
+    /// диапазона (7200) — 7260 с.
+    #[test]
+    fn start_limit_covers_update_wait() {
+        let s = Duration::from_secs;
+        assert_eq!(start_limit(60), s(1800));
+        assert_eq!(start_limit(900), s(1800));
+        assert_eq!(start_limit(1740), s(1800));
+        assert_eq!(start_limit(1741), s(1801));
+        assert_eq!(start_limit(7200), s(7260));
+        let def = crate::config::ServerConfig::default();
+        assert!(start_limit(def.update.start_timeout_s) > s(def.update.start_timeout_s));
+    }
+
+    /// M8.9 T11 (Приложение 1): после `children_in_own_group` дочерний процесс — лидер своей
+    /// группы (pgid = pid): Ctrl+C и SIGHUP группы переднего плана терминала его не задевают.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn children_in_own_group_after_switch() {
+        children_in_own_group();
+        let mut c = std::process::Command::new("sh");
+        c.args(["-c", "echo $$ $(cut -d' ' -f5 /proc/$$/stat)"]);
+        prepare_child(&mut c);
+        let o = c.output().unwrap();
+        let ids: Vec<u32> = String::from_utf8_lossy(&o.stdout)
+            .split_whitespace()
+            .map(|x| x.parse().unwrap())
+            .collect();
+        assert_eq!(ids.len(), 2, "{ids:?}");
+        assert_eq!(ids[0], ids[1], "pgid дочернего = его pid");
     }
 
     /// Проверка при старте: WARN с командой исправления, если таймаут службы короче нужного.

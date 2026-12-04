@@ -54,12 +54,13 @@ use crate::works::model::CallClass;
 
 /// Резерв срока на сборку справки и учёт показа, мс (не больше 1/10 срока).
 pub const RESERVE_MS: u64 = 1000;
-/// Затравка без модели — не дольше, мс (и не дольше 1/3 срока).
-pub const SEED_MS: u64 = 3000;
+/// Затравка без модели — не дольше, мс (и не дольше 1/3 срока; M8.9 T11: 3000 → 15 000 —
+/// медленный поиск на занятой машине не урезает затравку).
+pub const SEED_MS: u64 = 15_000;
 /// Поиск затравки с реранком — не дольше, мс (и не дольше 1/5 срока): реранкер на CPU — 1,5–10 с
-/// на 20 фрагментов по замеру стенда; не успел — порядок без него, детерминированная часть
-/// остаётся в 1–2 с **[решение исполнителя M8.4]**.
-pub const RERANK_MS: u64 = 1500;
+/// на 20 фрагментов по замеру стенда; не успел — порядок без него **[решение исполнителя M8.4]**;
+/// M8.9 T11: 1500 → 10 000 — реранк на CPU успевает.
+pub const RERANK_MS: u64 = 10_000;
 /// Символов карты кода в строке «Код» — не больше.
 pub const CODE_MAX: usize = 3;
 /// `reason` выдержки справки в `items`.
@@ -136,7 +137,7 @@ impl Deep {
 
 /// Причина строки «недоступен» агенту по классу ошибки.
 fn down_reason(outcome: Outcome, class: Option<CallClass>) -> &'static str {
-    if outcome == Outcome::Timeout {
+    if outcome == Outcome::Timeout || class == Some(CallClass::Timeout) {
         return "не уложился в срок";
     }
     match class {
@@ -742,6 +743,11 @@ mod tests {
         assert_eq!(
             fallback_why(Verdict::Failed(CallClass::Unavailable)),
             "модель не отвечает"
+        );
+        // M8.9 T11: срок ответа модели — «не уложился в срок», а не «не отвечает»
+        assert_eq!(
+            down_reason(Outcome::ModelError, Some(CallClass::Timeout)),
+            "не уложился в срок"
         );
         assert_eq!(cand_kind("insight/gotcha"), "insight");
         assert_eq!(

@@ -366,8 +366,8 @@ async fn agent_setup_hooks_exec_form() {
     // и правку задачи и заметки через MCP (M8.7 §4.2)
     let want = json!({"hooks": {
         "SessionStart": cmd("session-start", 60),
-        // срок хука запроса — 130 с (M8.4 §3: справка препроцессинга)
-        "UserPromptSubmit": cmd("prompt", 130),
+        // срок хука запроса — 330 с (M8.4 §3: справка препроцессинга до 300 с; M8.9 T11)
+        "UserPromptSubmit": cmd("prompt", 330),
         "PreToolUse": [{"matcher": "Write|Edit|MultiEdit|NotebookEdit|Bash|Agent|Task", "hooks": [{"type": "command", "command": "zam", "args": ["hook", "pre-tool"], "timeout": 30}]}],
         "PostToolUse": [{"matcher": "Read|Write|Edit|MultiEdit|NotebookEdit|Bash|mcp__zeroaimemory__memory_log|mcp__zeroaimemory__memory_update_entry|mcp__zeroaimemory__memory_write|Agent|Task", "hooks": [{"type": "command", "command": "zam", "args": ["hook", "post-tool"], "timeout": 30}]}],
         "PostToolUseFailure": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "zam", "args": ["hook", "post-tool"], "timeout": 30}]}],
@@ -501,8 +501,8 @@ async fn agent_setup_hooks_exec_form() {
     assert_eq!(h["SubagentStart"][0]["hooks"][0]["timeout"], 30);
     assert_eq!(h["PostToolUse"][0]["hooks"][0]["timeout"], 30);
     assert_eq!(h["SessionEnd"][0]["hooks"][0]["timeout"], 3);
-    // M8.4 §3: срок хука запроса — 130 с
-    assert_eq!(h["UserPromptSubmit"][0]["hooks"][0]["timeout"], 130);
+    // M8.4 §3, M8.9 T11: срок хука запроса — 330 с
+    assert_eq!(h["UserPromptSubmit"][0]["hooks"][0]["timeout"], 330);
     assert!(h.get("PostToolUseFailure").is_none(), "{h}");
     // без решения — без solution_toml; фрагмент .mcp.json от решения не зависит
     assert_eq!(
@@ -904,8 +904,8 @@ async fn agent_setup_claude_settings_new_events() {
         ("SessionStart", "session-start", 60),
         // M8.8 §2.3: итог субагента — снимок его сессии
         ("SubagentStop", "subagent-stop", 30),
-        // M8.4 §3: хук запроса ждёт справку препроцессинга — срок 130 с
-        ("UserPromptSubmit", "prompt", 130),
+        // M8.4 §3, M8.9 T11: хук запроса ждёт справку препроцессинга — срок 330 с
+        ("UserPromptSubmit", "prompt", 330),
         ("PostToolUseFailure", "post-tool", 30),
         ("Stop", "checkpoint", 60),
         ("PreCompact", "checkpoint", 60),
@@ -2318,10 +2318,10 @@ async fn agent_setup_kimi_fragments() {
     };
     assert_eq!(ev("SessionStart"), "zam hook session-start --agent kimi");
     assert_eq!(ev("UserPromptSubmit"), "zam hook prompt --agent kimi");
-    // сроки — как у Claude Code: M8.4 §3 (запрос — 130 с) и M8.9 T10
+    // сроки — как у Claude Code: M8.4 §3 (запрос — 330 с, M8.9 T11) и M8.9 T10
     for h in hooks {
         let want = match h["event"].as_str().unwrap() {
-            "UserPromptSubmit" => 130,
+            "UserPromptSubmit" => 330,
             "SessionStart" | "Stop" | "PreCompact" | "PostCompact" | "SessionEnd" => 60,
             _ => 30,
         };

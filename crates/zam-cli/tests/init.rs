@@ -252,8 +252,8 @@ fn init_creates_solution_block_hooks_mcp() {
     // сроки у агента — шаблон сервера (таблица `zam_core::agent_hooks`, M8.9 T10)
     for (ev, timeout) in [
         ("SessionStart", 60),
-        // M8.4 §3: хук запроса ждёт справку препроцессинга — срок 130 с
-        ("UserPromptSubmit", 130),
+        // M8.4 §3, M8.9 T11: хук запроса ждёт справку препроцессинга — срок 330 с
+        ("UserPromptSubmit", 330),
         ("PostToolUseFailure", 30),
         // M8.8: итог субагента
         ("SubagentStop", 30),
@@ -473,10 +473,10 @@ fn init_codex_writes_codex_hooks() {
     assert_eq!(cmd("PostToolUse"), "zam hook post-tool --agent codex");
     assert_eq!(cmd("Stop"), "zam hook checkpoint --agent codex");
     assert_eq!(cmd("UserPromptSubmit"), "zam hook prompt --agent codex");
-    // M8.4 §3: срок хука запроса — 130 с, прочие — прежние
+    // M8.4 §3, M8.9 T11: срок хука запроса — 330 с, прочие — прежние
     assert_eq!(
         h["hooks"]["UserPromptSubmit"][0]["hooks"][0]["timeout"],
-        130
+        330
     );
     assert_eq!(h["hooks"]["SessionStart"][0]["hooks"][0]["timeout"], 60);
     assert_eq!(
@@ -2689,7 +2689,8 @@ fn init_kimi_agents_md_mcp_and_user_hooks() {
         })
         .count();
     assert_eq!(ours, 11, "{text}");
-    // M8.4 §3: срок хука запроса — 130 с; прочие наши — по таблице клиента (30 и 60 с, M8.9 T10)
+    // M8.4 §3, M8.9 T11: срок хука запроса — 330 с; прочие наши — по таблице клиента (30 и 60 с,
+    // M8.9 T10)
     for h in hooks.iter().filter(|h| {
         h["command"]
             .as_str()
@@ -2697,7 +2698,7 @@ fn init_kimi_agents_md_mcp_and_user_hooks() {
     }) {
         let t = h["timeout"].as_integer().unwrap();
         if h["event"].as_str() == Some("UserPromptSubmit") {
-            assert_eq!(t, 130, "{text}");
+            assert_eq!(t, 330, "{text}");
         } else {
             assert!([30, 60].contains(&t), "{text}");
         }
@@ -2926,10 +2927,15 @@ fn init_compact_kimi_needs_consent() {
 
 // ---- M8.7: сроки хуков не ниже таблицы клиента (новый клиент со старым сервером) ----
 
-/// Сроки «старого сервера» во фрагментах `GET /agent-setup`: у всех хуков, кроме хука запроса
-/// (130 с с M8.4), — 2 с (у 0.0.27 — 2 с у сетевых и 1 с у хуков без сети).
+/// Сроки «старого сервера» во фрагментах `GET /agent-setup`: у хука запроса (у сервера сейчас —
+/// 330 с) — 130 с, как с M8.4 до M8.9 T11; у прочих — 2 с (у 0.0.27 — 2 с у сетевых и 1 с у
+/// хуков без сети).
 fn old_server_timeout(t: i64) -> i64 {
-    if t == 130 { t } else { 2 }
+    if t == i64::from(zam_core::agent_hooks::PROMPT_HOOK_TIMEOUT_S) {
+        130
+    } else {
+        2
+    }
 }
 
 /// Ответ `GET /agent-setup` «старого сервера»: сроки хуков фрагментов `claude_settings`,

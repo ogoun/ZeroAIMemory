@@ -17,8 +17,9 @@ mod models;
 
 pub use cuda::{CudaLib, CudaManifest, install_cuda};
 pub use download::{
-    dest_names, download, extract_atomic, extract_selected, fetch_file, install_archive, is_https,
-    is_installed, is_loopback, sha256_file, stamp_path, verify_sha256,
+    DOWNLOAD_RETRY_PAUSES, DOWNLOAD_TOTAL, dest_names, download, download_with_retry,
+    extract_atomic, extract_selected, fetch_file, install_archive, is_https, is_installed,
+    is_loopback, sha256_file, stamp_path, verify_sha256,
 };
 pub use manifest::{DepManifest, PLATFORMS, PlatformEntry, host_platform};
 pub use models::{

@@ -22,7 +22,8 @@
 //!   за доли секунды, а не вечное ожидание), временный файл — только новый (`create_new`),
 //!   `request.json` и `status.json` читаются не больше [`FILE_MAX`] байт (ссылка на `/dev/zero`
 //!   или огромный файл не съедает память).
-//! - **Режим запуска** ([`detect_mode`], §5.1): служба Windows (SCM) — кнопка есть; служба
+//! - **Режим запуска** ([`detect_mode`], §5.1): служба Windows (SCM) с `--config` — кнопка
+//!   есть, без него — причина с полной командой `service install`; служба
 //!   systemd (`INVOCATION_ID` и юнит из `/proc/self/cgroup`, как проверка таймаута остановки) —
 //!   кнопка есть, если установлен помощник (`/etc/systemd/system/<имя>-update.path`), иначе
 //!   причина с полной командой `sudo <exe> service install --name … --user … --config …`
@@ -462,9 +463,20 @@ pub fn quote_arg(s: &str, windows: bool) -> String {
 
 /// Режим запуска процесса `run` (§5.1); `setup` — для команды `service install` в причине.
 /// Проверяет окружение и файлы при каждом вызове: помощник, поставленный `service install` без
-/// перезапуска сервера, виден сразу.
+/// перезапуска сервера, виден сразу. Служба Windows без файла конфигурации (`setup.config` —
+/// `None`) — без кнопки: помощнику нужен `--config`; причина — с полной командой
+/// `service install` ([`Setup::install_command`]).
 pub fn detect_mode(run: &RunMode, setup: &Setup) -> Mode {
     match run {
+        RunMode::WindowsService { name } if setup.config.is_none() => Mode {
+            kind: ModeKind::Windows,
+            service: Some(name.clone()),
+            can_apply: false,
+            reason: Some(format!(
+                "служба запущена без --config: выполните {}",
+                setup.install_command(ModeKind::Windows, name)
+            )),
+        },
         RunMode::WindowsService { name } => Mode {
             kind: ModeKind::Windows,
             service: Some(name.clone()),

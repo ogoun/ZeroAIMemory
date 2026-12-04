@@ -3,9 +3,12 @@
 //! - **Запрос** ([`list`], [`by_tag`]) — `GET {api_url}/repos/{repo}/releases?per_page=30` и
 //!   `…/releases/tags/v<версия>` с заголовками `Accept: application/vnd.github+json`,
 //!   `X-GitHub-Api-Version: 2022-11-28`, `User-Agent: zam-server` (без версии и сведений о
-//!   владельце), `If-None-Match` с прошлым `ETag` (304 не тратит лимит GitHub). Срок —
+//!   владельце), `If-None-Match` с прошлым `ETag` (304 не тратит лимит GitHub). Срок попытки —
 //!   [`TIMEOUT`], тело — до [`BODY_MAX`], прокси — из окружения, кроме адресов петли (как
 //!   `zam_fetch::download`). Блокирующий (`ureq`): вызывающий зовёт из `spawn_blocking`.
+//! - **Повторы** (M8.9 T11): сбой сети, 5xx и 429 без срока сброса — до трёх повторов после пауз
+//!   [`RETRY_PAUSES`] (2, 5, 10 с); лимит со сбросом не дальше [`RESET_WAIT_MAX`] (60 с) —
+//!   пауза до сброса и повтор (тоже из трёх); иначе — ошибка сразу. 4xx — без повтора.
 //! - **Лимит** — 403/429 с `x-ratelimit-remaining: 0` (сброс — `x-ratelimit-reset`, секунды
 //!   Unix) или с `retry-after`; 429 без них — лимит без времени сброса
 //!   ([`ReleasesError::RateLimited`]).
@@ -25,8 +28,16 @@ use zam_core::version::{self, Version};
 
 /// Выпусков на страницу запроса (новые первыми; старше 30-го — не кандидаты).
 pub const PER_PAGE: u32 = 30;
-/// Срок запроса целиком (соединение, ответ, тело).
-pub const TIMEOUT: Duration = Duration::from_secs(30);
+/// Срок одной попытки запроса целиком (соединение, ответ, тело).
+pub const TIMEOUT: Duration = Duration::from_secs(60);
+/// Паузы перед повторами запроса при сбое сети, 5xx и 429 без срока сброса (M8.9 T11).
+pub const RETRY_PAUSES: [Duration; 3] = [
+    Duration::from_secs(2),
+    Duration::from_secs(5),
+    Duration::from_secs(10),
+];
+/// Лимит GitHub со сбросом не дальше этого — пауза до сброса и повтор; дальше — ошибка сразу.
+pub const RESET_WAIT_MAX: Duration = Duration::from_secs(60);
 /// Предел тела ответа, байт (4 МиБ).
 pub const BODY_MAX: u64 = 4 << 20;
 /// Предел заметок выпуска, символов.
@@ -216,9 +227,77 @@ pub fn by_tag(api_url: &str, repo: &str, version: &Version) -> Result<Release, R
     Ok(r)
 }
 
-/// `GET url` с заголовками §4; 2xx и 304 — ответ, лимит — [`ReleasesError::RateLimited`],
-/// прочее — [`ReleasesError::Http`] с кодом и `message` GitHub.
+/// `GET url` с заголовками §4 и повторами (см. модуль): 2xx и 304 — ответ, лимит —
+/// [`ReleasesError::RateLimited`], прочее — [`ReleasesError::Http`] с кодом и `message` GitHub;
+/// после повторов — итог последней попытки.
 fn get(url: &str, etag: Option<&str>) -> Result<ureq::http::Response<ureq::Body>, ReleasesError> {
+    let mut n = 0;
+    loop {
+        let (r, again) = match get_once(url, etag) {
+            Ok(resp) => return Ok(resp),
+            Err(f) => (f.error, f.again),
+        };
+        let pause = match again {
+            Again::No => None,
+            Again::Pause => RETRY_PAUSES.get(n).copied(),
+            Again::At(reset) => {
+                let left = reset.saturating_sub(zam_store::time::now().as_second());
+                let max = i64::try_from(RESET_WAIT_MAX.as_secs()).unwrap_or(i64::MAX);
+                (n < RETRY_PAUSES.len() && left <= max)
+                    .then(|| Duration::from_secs(u64::try_from(left.max(1)).unwrap_or(1)))
+            }
+        };
+        let Some(p) = pause else {
+            return Err(r);
+        };
+        tracing::info!(
+            error = %r,
+            pause_ms = u64::try_from(p.as_millis()).unwrap_or(u64::MAX),
+            "запрос к GitHub не удался — повтор"
+        );
+        std::thread::sleep(scaled(p));
+        n += 1;
+    }
+}
+
+/// Повторять ли неудачную попытку [`get_once`].
+enum Again {
+    No,
+    /// Сбой сети, 5xx, 429 без срока сброса — пауза из [`RETRY_PAUSES`].
+    Pause,
+    /// Лимит со временем сброса (секунды Unix) — пауза до него, если близко.
+    At(i64),
+}
+
+/// Неудача одной попытки: ошибка и повтор.
+struct Failed {
+    error: ReleasesError,
+    again: Again,
+}
+
+/// Пауза повтора: в тестах (фича `test-hooks`) секунда — короче ([`test_hooks::set_second`]).
+fn scaled(d: Duration) -> Duration {
+    #[cfg(feature = "test-hooks")]
+    if let Some(unit) = test_hooks::second() {
+        return unit.mul_f64(d.as_secs_f64());
+    }
+    d
+}
+
+/// Сбой сети, который стоит повтора: срок, обрыв, отказ соединения, имя не разрешилось.
+fn transient(e: &ureq::Error) -> bool {
+    matches!(
+        e,
+        ureq::Error::Timeout(_)
+            | ureq::Error::Io(_)
+            | ureq::Error::HostNotFound
+            | ureq::Error::ConnectionFailed
+            | ureq::Error::ConnectProxyFailed(_)
+    )
+}
+
+/// Одна попытка [`get`].
+fn get_once(url: &str, etag: Option<&str>) -> Result<ureq::http::Response<ureq::Body>, Failed> {
     let mut cfg = ureq::Agent::config_builder()
         .http_status_as_error(false)
         .timeout_global(Some(TIMEOUT))
@@ -238,13 +317,27 @@ fn get(url: &str, etag: Option<&str>) -> Result<ureq::http::Response<ureq::Body>
     if let Some(e) = etag {
         rb = rb.header("if-none-match", e);
     }
-    let resp = rb.call().map_err(|e| ReleasesError::Http(e.to_string()))?;
+    let resp = rb.call().map_err(|e| Failed {
+        again: if transient(&e) {
+            Again::Pause
+        } else {
+            Again::No
+        },
+        error: ReleasesError::Http(e.to_string()),
+    })?;
     let status = resp.status().as_u16();
     if (200..300).contains(&status) || status == 304 {
         return Ok(resp);
     }
     if let Some(e) = rate_limited(status, resp.headers()) {
-        return Err(e);
+        let again = match &e {
+            ReleasesError::RateLimited {
+                reset_at: Some(reset),
+            } => Again::At(*reset),
+            _ if status == 429 => Again::Pause,
+            _ => Again::No,
+        };
+        return Err(Failed { error: e, again });
     }
     let message = resp
         .into_body()
@@ -255,10 +348,17 @@ fn get(url: &str, etag: Option<&str>) -> Result<ureq::http::Response<ureq::Body>
         .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
         .and_then(|v| v["message"].as_str().map(clean_message))
         .filter(|m| !m.is_empty());
-    Err(ReleasesError::Http(match message {
-        Some(m) => format!("код {status}: {m}"),
-        None => format!("код {status}"),
-    }))
+    Err(Failed {
+        error: ReleasesError::Http(match message {
+            Some(m) => format!("код {status}: {m}"),
+            None => format!("код {status}"),
+        }),
+        again: if (500..=599).contains(&status) {
+            Again::Pause
+        } else {
+            Again::No
+        },
+    })
 }
 
 /// Лимит GitHub (документация REST «Rate limits»): 403/429 с `x-ratelimit-remaining: 0`
@@ -367,6 +467,26 @@ fn release_of(v: Value) -> Option<Release> {
             })
             .collect(),
     })
+}
+
+/// Тестовые точки (фича `test-hooks`): длина «секунды» пауз повторов и ожидания сброса лимита —
+/// тесты идут миллисекунды. Настройка общая для процесса.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod test_hooks {
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    static SECOND: Mutex<Option<Duration>> = Mutex::new(None);
+
+    /// Секунда пауз [`super::RETRY_PAUSES`] и ожидания сброса лимита — `unit`.
+    pub fn set_second(unit: Duration) {
+        *SECOND.lock().unwrap_or_else(|e| e.into_inner()) = Some(unit);
+    }
+
+    pub(super) fn second() -> Option<Duration> {
+        *SECOND.lock().unwrap_or_else(|e| e.into_inner())
+    }
 }
 
 #[cfg(test)]

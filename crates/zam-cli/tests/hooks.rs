@@ -8820,14 +8820,14 @@ fn last_prompt(seen: &common::Seen) -> Value {
 }
 
 /// M8.4 §3: `deep: true` и промпт до 16 КиБ — только при `hooks.preprocess.on` (кэш `hooks.json`)
-/// и сроке хука запроса у агента 130 с; препроцессинг выключен или кэш старого сервера без поля —
+/// и сроке хука запроса у агента 330 с; препроцессинг выключен или кэш старого сервера без поля —
 /// прежний запрос (без `deep`, промпт до 2 КиБ); пересланное сообщение — без `/recall`.
 #[test]
 fn prompt_deep_only_with_preprocess_on() {
     let _g = serial();
     let (url, seen) = preprocess_stub(true, 5000, Duration::ZERO);
     let p = Proj::new("pre-deep", &url, "zam_x");
-    claude_prompt_timeout(&p, Some(130));
+    claude_prompt_timeout(&p, Some(330));
     // ≈ 44 КиБ UTF-8
     let long = "почему квазар светит так ярко? ".repeat(800);
     let pr = p.ev("UserPromptSubmit", "pd-1", json!({"prompt": long}));
@@ -8875,7 +8875,7 @@ fn prompt_deep_waits_budget() {
     let _g = serial();
     let (url, _) = preprocess_stub(true, 1000, Duration::from_millis(1200));
     let p = Proj::new("pre-wait", &url, "zam_x");
-    claude_prompt_timeout(&p, Some(130));
+    claude_prompt_timeout(&p, Some(330));
     write_preprocess(&p, &url, Some((true, 1000)));
     let pr = p.ev(
         "UserPromptSubmit",
@@ -8897,7 +8897,7 @@ fn prompt_deep_waits_budget() {
     // ответ через 3,5 с — позже срока 2,5 с: тишина, выход по сроку
     let (slow, _) = preprocess_stub(true, 1000, Duration::from_millis(3500));
     let q = Proj::new("pre-wait-slow", &slow, "zam_x");
-    claude_prompt_timeout(&q, Some(130));
+    claude_prompt_timeout(&q, Some(330));
     write_preprocess(&q, &slow, Some((true, 1000)));
     let qr = q.ev(
         "UserPromptSubmit",
@@ -8912,7 +8912,7 @@ fn prompt_deep_waits_budget() {
     );
     assert!(q.log().contains("recall(prompt):"), "{}", q.log());
     // без препроцессинга — бюджет хука по таблице (`PROMPT_HOOK_BUDGET_MS`, 10 000 мс: срок
-    // агента 130 с его не ограничивает): тот же ответ через 3,5 с доходит
+    // агента 330 с его не ограничивает): тот же ответ через 3,5 с доходит
     write_preprocess(&q, &slow, Some((false, 1000)));
     let (o, d) = q.hook_at(&slow, "prompt", "claude", qr.to_string().as_bytes());
     assert_eq!(context(&o, "UserPromptSubmit"), HINT, "{}", q.log());
@@ -8950,12 +8950,12 @@ fn prompt_old_agent_timeout_no_deep_and_digest_line() {
         (context(&o, "UserPromptSubmit"), last_prompt(&seen))
     };
     // строка препроцессинга — после строки старых сроков хуков (M8.9 T10: срок хука запроса 2 с
-    // ниже «пола» клиента 130 с)
+    // ниже «пола» клиента 330 с)
     let pre_stale = |c: &str| common::without_hooks_stale(c).starts_with(STALE);
     let c = context(&start("claude", &p, "po-1"), "SessionStart");
     assert!(
         c.starts_with(&format!(
-            "{}: UserPromptSubmit 2 с (нужно 130)",
+            "{}: UserPromptSubmit 2 с (нужно 330)",
             common::HOOKS_STALE
         )) && pre_stale(&c)
             && c.contains("`zam init`")
@@ -8985,7 +8985,7 @@ fn prompt_old_agent_timeout_no_deep_and_digest_line() {
     );
     // `zam init` посреди сессии: агент держит срок с её старта — запросы сессии без `deep`, и
     // после сжатия контекста (тот же процесс агента) тоже
-    claude_prompt_timeout(&p, Some(130));
+    claude_prompt_timeout(&p, Some(330));
     assert!(ask("claude", &p, "po-1").1.get("deep").is_none());
     let ev = p.ev("SessionStart", "po-1", json!({"source": "compact"}));
     let o = p
@@ -9002,12 +9002,12 @@ fn prompt_old_agent_timeout_no_deep_and_digest_line() {
     // сессия без закрепления (началась до обновления `zam`) — срок из файлов сейчас
     assert_eq!(ask("claude", &p, "po-3").1["deep"], true);
     // хук запроса без срока — у агента не меньше 30 с (M8.9 T10): ожидание справки вмещается —
-    // `deep` уходит, строки препроцессинга нет; срок ниже «пола» 130 с — строка старых сроков
+    // `deep` уходит, строки препроцессинга нет; срок ниже «пола» 330 с — строка старых сроков
     claude_prompt_timeout(&p, None);
     let c = context(&start("claude", &p, "po-4"), "SessionStart");
     assert!(
         c.starts_with(&format!(
-            "{}: UserPromptSubmit 30 с (нужно 130)",
+            "{}: UserPromptSubmit 30 с (нужно 330)",
             common::HOOKS_STALE
         )) && !c.contains(STALE),
         "{c}"
@@ -9027,7 +9027,7 @@ fn prompt_old_agent_timeout_no_deep_and_digest_line() {
         "SessionStart"
     )));
     assert!(ask("codex", &q, "pc-1").1.get("deep").is_none());
-    codex(130);
+    codex(330);
     assert_eq!(
         context(&start("codex", &q, "pc-2"), "SessionStart"),
         "Дайджест."
@@ -9061,7 +9061,7 @@ fn prompt_old_agent_timeout_no_deep_and_digest_line() {
         "{o}"
     );
     assert!(b.get("deep").is_none(), "{b}");
-    kimi_cfg(130);
+    kimi_cfg(330);
     let (o, b) = kimi_round("pk-2");
     assert!(!o.contains(STALE) && o.contains(BRIEF), "{o}");
     assert_eq!(b["deep"], true, "{b}");
@@ -9083,7 +9083,7 @@ fn prompt_deep_room_in_output_limit() {
     let ask = json!({"prompt": "почему квазар светит так ярко"});
     // Claude Code: отложенного вывода нет — весь канал
     let p = Proj::new("pre-room", &url, "zam_x");
-    claude_prompt_timeout(&p, Some(130));
+    claude_prompt_timeout(&p, Some(330));
     write_preprocess(&p, &url, Some((true, 5000)));
     let pr = p.ev("UserPromptSubmit", "pr-1", ask.clone());
     let o = p
@@ -9093,14 +9093,14 @@ fn prompt_deep_room_in_output_limit() {
     let b = last_prompt(&seen);
     assert_eq!(b["deep"], true, "{b}");
     assert_eq!(b["output_limit"], json!({"unit": "chars", "max": 9000}));
-    // Kimi Code: препроцессинг в кэше прошлого старта, срок хука 130 с
+    // Kimi Code: препроцессинг в кэше прошлого старта, срок хука 330 с
     let k = Proj::new("pre-room-kimi", &url, "zam_x");
     let kimi = k.repo.parent().unwrap().join("kimi-home");
     std::fs::create_dir_all(&kimi).unwrap();
     std::fs::write(
         kimi.join("config.toml"),
         "[[hooks]]\nevent = \"UserPromptSubmit\"\ncommand = \"zam hook prompt --agent kimi\"\n\
-         timeout = 130\n",
+         timeout = 330\n",
     )
     .unwrap();
     write_preprocess(&k, &url, Some((true, 5000)));
@@ -9542,7 +9542,7 @@ fn kimi_recovery_room_next_to_deep_brief() {
     std::fs::write(
         kimi.join("config.toml"),
         "[[hooks]]\nevent = \"UserPromptSubmit\"\ncommand = \"zam hook prompt --agent kimi\"\n\
-         timeout = 130\n",
+         timeout = 330\n",
     )
     .unwrap();
     write_preprocess(&k, &url, Some((true, 5000)));

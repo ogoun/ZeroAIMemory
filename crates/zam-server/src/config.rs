@@ -658,8 +658,9 @@ pub struct SearchSection {
     /// Срок векторного канала поиска, мс (аудит A21): эмбеддинг запроса и запрос к Qdrant не
     /// дольше; не уложился — ответ только из FTS с `degraded_reason: vector_timeout` (WARN в
     /// журнал). 0 — без срока (ждать сколько угодно, до 30 с запроса к Qdrant); иначе
-    /// 100..=60000, по умолчанию 3000: в обычной работе не срабатывает (p95 всего поиска на CPU
-    /// рабочего сервера — 157 мс), а зависший Qdrant или очередь инференса не держат быстрый FTS.
+    /// 100..=60000, по умолчанию 15000 (M8.9 T11): в обычной работе не срабатывает (p95 всего
+    /// поиска на CPU рабочего сервера — 157 мс), занятая машина успевает, а зависший Qdrant или
+    /// очередь инференса не держат быстрый FTS дольше.
     pub vector_timeout_ms: u64,
 }
 
@@ -792,10 +793,11 @@ pub struct ReadSection {
     /// Цель не длиннее (полный текст, токенов) — целиком без фокуса (0..=20000, по умолчанию 600).
     pub focus_min_tokens: usize,
     /// Срок эмбеддинга запроса и чтения векторов листов, мс; вышел — фокус по лексике
-    /// (1..=10000, по умолчанию 80). Срок вызова — это × число различных `focus`, не больше
-    /// `focus_timeout_max_ms`.
+    /// (1..=10000, по умолчанию 1000; M8.9 T11). Срок вызова — это × число различных `focus`, не
+    /// больше `focus_timeout_max_ms`.
     pub focus_timeout_ms: u64,
-    /// Потолок срока вызова фокуса, мс (1..=10000, не меньше `focus_timeout_ms`, по умолчанию 300).
+    /// Потолок срока вызова фокуса, мс (1..=10000, не меньше `focus_timeout_ms`, по умолчанию
+    /// 3000; M8.9 T11).
     pub focus_timeout_max_ms: u64,
 }
 
@@ -926,13 +928,14 @@ pub struct RecallSection {
     /// есть; к строгой выдаче присоединяются записи, найденные по коду ошибки целиком.
     #[serde(default)]
     pub post_tool_diag_words: bool,
-    /// Бюджет сервера на сбор подсказок хуков, мс (1..=60000, 200): по превышении отдаётся
-    /// собранное и `warnings: ["recall timeout"]`.
+    /// Бюджет сервера на сбор подсказок хука без поля `timeout_ms` (старый клиент), мс
+    /// (1..=60000, 2000; M8.9 T11): по превышении отдаётся собранное и
+    /// `warnings: ["recall timeout"]`. Хуки `zam` с M8.7 шлют срок в поле `timeout_ms` сами.
     pub timeout_ms: u64,
-    /// Верхний предел поля `timeout_ms` тела `/recall`, мс (1..=60000, 2000; M6 §16 п. 19,
-    /// CR-7): нативный клиент может ждать полный дайджест дольше хуков; больше предела — 400.
-    /// Действует `max(max_timeout_ms, timeout_ms)`: срок сервера больше предела тоже допустим.
-    /// Он же — срок явного вызова без поля (MCP; `recovery`, `brief`, `idea_review` без
+    /// Верхний предел поля `timeout_ms` тела `/recall`, мс (1..=60000, 30000; M6 §16 п. 19,
+    /// CR-7; M8.9 T11): больше — урезается до предела; хук сам ограничивает поле остатком своего
+    /// срока. Действует `max(max_timeout_ms, timeout_ms)`: срок сервера больше предела тоже
+    /// допустим. Он же — срок явного вызова без поля (MCP; `recovery`, `brief`, `idea_review` без
     /// `code_map`; M6.6 §5.1).
     pub max_timeout_ms: u64,
     /// Фрагмент под подсказкой поиска (правило, insight), токенов (0..=200, 60; M6 §4.3);
@@ -1064,7 +1067,9 @@ pub struct DocsSection {
     /// Лимит памяти процесса, МиБ (128..=65536, 2048; не меньше 3 × `max_bytes` + 64 МиБ):
     /// Job Object / `RLIMIT_AS`.
     pub worker_memory_mb: u64,
-    /// Срок разбора файла, мс (100..=3600000, 60000); по истечении процесс убивается.
+    /// Срок разбора файла, мс (100..=3600000, 600000; M8.9 T11 — большой PDF на медленном диске);
+    /// по истечении процесс убивается (`failed: parse_timeout`). От зависания по-прежнему защищают
+    /// убийство процесса по сроку и предел памяти `worker_memory_mb`.
     pub timeout_ms: u64,
     /// Рабочих процессов превью (1..=16, 1): свой пул, чтобы долгий разбор индексации не
     /// задерживал первый экран листа (ТЗ §17); лимиты памяти и срок — те же.
@@ -1103,7 +1108,7 @@ impl Default for DocsSection {
             workers: 2,
             worker_jobs: 200,
             worker_memory_mb: 2048,
-            timeout_ms: 60_000,
+            timeout_ms: 600_000,
             preview_workers: 1,
             preview_cache_mb: 1024,
             max_bytes: l.max_bytes,
@@ -1307,8 +1312,8 @@ pub struct CodeSection {
     /// Бюджет раздела `### Код` пакета субагенту, токенов (0..=1000, 150; сетка ТС-2 {100, 150}
     /// вырождена — раздел фикстуры меньше 100, задача 8c).
     pub brief_tokens: usize,
-    /// Сколько запрос карты ждёт пересчёта рангов, мс (0..=60000, 1000; 0 — не ждать); дольше —
-    /// старые ранги и `warnings: ["rank pending"]`, пересчёт продолжается в фоне.
+    /// Сколько запрос карты ждёт пересчёта рангов, мс (0..=60000, 5000; M8.9 T11; 0 — не ждать);
+    /// дольше — старые ранги и `warnings: ["rank pending"]`, пересчёт продолжается в фоне.
     pub rank_timeout_ms: u64,
 }
 
@@ -1322,7 +1327,7 @@ impl Default for CodeSection {
             max_request_bytes: 8_388_608,
             map_tokens: 1000,
             brief_tokens: 150,
-            rank_timeout_ms: 1000,
+            rank_timeout_ms: 5000,
         }
     }
 }
@@ -1659,7 +1664,7 @@ pub struct WorksSection {
     pub window_min: u32,
     /// Ночная проверка (`nightly`); `off` выключает только ночной прогон.
     pub check: CheckMode,
-    /// Предел одного прогона проверки, минут (1..=240, 30).
+    /// Предел одного прогона проверки, минут (1..=240, 60; M8.9 T11 — пробы ждут локальную модель).
     pub check_max_min: u32,
     /// Потолок токенов модели на пользователя в сутки UTC (0..=10⁹, 2 000 000; 0 — обращений
     /// нет).
@@ -1668,7 +1673,9 @@ pub struct WorksSection {
     pub max_monthly_tokens: u64,
     /// Одновременных обращений к модели на сервер (1..=4, 1).
     pub max_parallel: u32,
-    /// Срок одного обращения, с (10..=3600, 300).
+    /// Срок одного обращения, с (10..=3600, 1800; M8.9 T11): локальная модель на медленном железе
+    /// отвечает долго — срок щедрый. Не ответила в срок — один повтор с удвоенным сроком (не
+    /// больше 3600 с), второй срок подряд — как `unavailable` (`works::exec`).
     pub call_timeout_s: u32,
     /// Записей (кандидатов) в одном пакете работы (1..=50, 10).
     pub batch_records: u32,
@@ -1703,11 +1710,11 @@ impl Default for WorksSection {
             tz: "UTC".into(),
             window_min: 120,
             check: CheckMode::Nightly,
-            check_max_min: 30,
+            check_max_min: 60,
             max_daily_tokens: 2_000_000,
             max_monthly_tokens: 30_000_000,
             max_parallel: 1,
-            call_timeout_s: 300,
+            call_timeout_s: 1800,
             batch_records: 10,
             explain_daily: default_explain_daily(),
             stale_fresh_hours: default_stale_fresh_hours(),
@@ -2044,7 +2051,7 @@ impl Default for ServerConfig {
                 brief_min_rel: 0.0,
                 fts_stop_words: true,
                 terms_first: TERMS_FIRST_DEFAULT,
-                vector_timeout_ms: 3000,
+                vector_timeout_ms: 15_000,
             },
             insights: InsightsSection {
                 dedup_threshold: 0.90,
@@ -2056,8 +2063,8 @@ impl Default for ServerConfig {
                 budget_tokens: 1500,
                 focus_leaves: 3,
                 focus_min_tokens: 600,
-                focus_timeout_ms: 80,
-                focus_timeout_max_ms: 300,
+                focus_timeout_ms: 1000,
+                focus_timeout_max_ms: 3000,
             },
             cache: CacheSection {
                 summary_tokens: 600,
@@ -2076,8 +2083,8 @@ impl Default for ServerConfig {
                 post_tool_coverage: CoverageRule::M71,
                 prompt_fts_coverage: None,
                 post_tool_diag_words: false,
-                timeout_ms: 200,
-                max_timeout_ms: 2000,
+                timeout_ms: 2000,
+                max_timeout_ms: 30_000,
                 snippet_tokens: 60,
                 digest_entries: 5,
                 digest_code_map_tokens: 0,
@@ -3457,7 +3464,7 @@ master_key = \"x\"
                 max_request_bytes: 8_388_608,
                 map_tokens: 1000,
                 brief_tokens: 150,
-                rank_timeout_ms: 1000,
+                rank_timeout_ms: 5000,
             }
         );
     }
@@ -3742,14 +3749,14 @@ master_key = \"x\"
         );
         assert_eq!((w.at.as_str(), w.tz.as_str()), ("04:30", "UTC"));
         assert_eq!(w.at_hm(), (4, 30));
-        assert_eq!((w.window_min, w.check_max_min), (120, 30));
+        assert_eq!((w.window_min, w.check_max_min), (120, 60));
         assert_eq!(
             (w.max_daily_tokens, w.max_monthly_tokens),
             (2_000_000, 30_000_000)
         );
         assert_eq!(
             (w.max_parallel, w.call_timeout_s, w.batch_records),
-            (1, 300, 10)
+            (1, 1800, 10)
         );
         assert_eq!(w.time_zone(), jiff::tz::TimeZone::UTC);
         let b = load(None, &[], &Default::default()).unwrap().backup;
@@ -4034,11 +4041,13 @@ master_key = \"x\"
         );
     }
 
-    /// M6 §16 п. 19 (CR-7): `recall.max_timeout_ms` — 1..=60000, по умолчанию 2000.
+    /// M6 §16 п. 19 (CR-7), M8.9 T11: `recall.max_timeout_ms` — 1..=60000, по умолчанию 30000;
+    /// `recall.timeout_ms` (срок хука без поля) — 2000.
     #[test]
     fn recall_max_timeout_default_and_range() {
         let c = load(None, &[], &Default::default()).unwrap();
-        assert_eq!(c.recall.max_timeout_ms, 2000);
+        assert_eq!(c.recall.max_timeout_ms, 30_000);
+        assert_eq!(c.recall.timeout_ms, 2000);
         for v in ["0", "60001"] {
             let e = load(
                 None,
@@ -4080,8 +4089,15 @@ master_key = \"x\"
                 .unwrap()
                 .search
                 .vector_timeout_ms,
-            3000
+            15_000
         );
+    }
+
+    /// M8.9 T11: сроки фокуса `/read` по умолчанию — 1000 мс на текст, потолок вызова 3000 мс.
+    #[test]
+    fn read_focus_timeout_defaults() {
+        let r = load(None, &[], &Default::default()).unwrap().read;
+        assert_eq!((r.focus_timeout_ms, r.focus_timeout_max_ms), (1000, 3000));
     }
 
     #[test]
@@ -4152,7 +4168,7 @@ master_key = \"x\"
             (d.workers, d.worker_jobs, d.worker_memory_mb),
             (2, 200, 2048)
         );
-        assert_eq!(d.timeout_ms, 60_000);
+        assert_eq!(d.timeout_ms, 600_000);
         assert_eq!((d.preview_workers, d.preview_cache_mb), (1, 1024));
         assert_eq!(d.limits(), zam_docs::Limits::default());
         // 3 × 100 МиБ + 64 МиБ = 364 МиБ > 256

@@ -43,11 +43,12 @@ pub const PRE_MIN_PROMPT_CHARS: &str = "preprocess.min_prompt_chars";
 pub const PRE_PREFIX: &str = "preprocess.";
 
 /// Срок — от 30 с, по умолчанию 30 с **[решение владельца 2026-12-04]**: локальной модели нужен
-/// запас на чтение входа при холодном кэше и занятой GPU; верх — 120 с (хук запроса у агента
-/// ждёт 130 с, справку — срок + 1,5 с). Обращений по умолчанию — 1 (вердикт по выдержкам)
-/// **[решение исполнителя M8.4]**.
+/// запас на чтение входа при холодном кэше и занятой GPU; верх — 300 с (M8.9 T11: медленное
+/// железо — не причина не дождаться ответа; хук запроса у агента ждёт 330 с —
+/// `zam_core::agent_hooks::PROMPT_HOOK_TIMEOUT_S`, справку — срок + 1,5 с). Обращений по
+/// умолчанию — 1 (вердикт по выдержкам) **[решение исполнителя M8.4]**.
 pub const BUDGET_MS_DEFAULT: u64 = 30_000;
-pub const BUDGET_MS_RANGE: std::ops::RangeInclusive<u64> = 30_000..=120_000;
+pub const BUDGET_MS_RANGE: std::ops::RangeInclusive<u64> = 30_000..=300_000;
 pub const MAX_STEPS_DEFAULT: u64 = 1;
 pub const MAX_STEPS_RANGE: std::ops::RangeInclusive<u64> = 1..=12;
 pub const OUT_TOKENS_DEFAULT: u64 = 1200;
@@ -344,8 +345,9 @@ mod tests {
         assert!(!v.enabled);
     }
 
-    /// Срок — от 30 с (решение владельца 2026-12-04): сохранённое раньше меньшее значение
-    /// читается как без строки — 30 с; от 30 001 мс — как есть; без строки — 30 с.
+    /// Срок — от 30 с (решение владельца 2026-12-04), верх — 300 с (M8.9 T11): сохранённое раньше
+    /// меньшее значение читается как без строки — 30 с; от 30 001 до 300 000 мс — как есть; без
+    /// строки — 30 с.
     #[test]
     fn budget_from_30s() {
         let budget = |ms: u64| UserPreprocess::from_rows(&[(PRE_BUDGET_MS.into(), json!(ms))]);
@@ -354,7 +356,9 @@ mod tests {
         assert_eq!(budget(29_999).budget_ms, 30_000);
         assert_eq!(budget(30_001).budget_ms, 30_001);
         assert_eq!(budget(120_000).budget_ms, 120_000);
-        assert_eq!(budget(120_001).budget_ms, 30_000);
+        assert_eq!(budget(120_001).budget_ms, 120_001);
+        assert_eq!(budget(300_000).budget_ms, 300_000);
+        assert_eq!(budget(300_001).budget_ms, 30_000);
     }
 
     /// Действующий препроцессинг: настройка, `[works]`, подключение (своё раньше `works.model`),

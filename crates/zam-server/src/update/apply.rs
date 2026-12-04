@@ -39,7 +39,12 @@
 //! stop`, выключение системы, Ctrl+C): обработчик только ставит флаг, помощник проверяет его на
 //! каждом шаге, в ожидании загрузки и `/health`, после остановки и запуска службы и между файлами
 //! замены — и идёт тем же путём, что после паники, итог `failed` «прервано сигналом …». Сам откат
-//! сигналом не прерывается (юнит помощника: `TimeoutStopSec=15min`, `KillMode=mixed`). Путь описи
+//! сигналом не прерывается: повторный сигнал помощника не завершает, дочерние процессы
+//! (`systemctl`, `service install`, `zam-server rollback`) идут в своей группе процессов
+//! (`crate::service::children_in_own_group`) — Ctrl+C и обрыв SSH их не задевают; под systemd
+//! юнит помощника даёт на откат `TimeoutStopSec` не меньше `start_timeout_s` + 15 мин
+//! (`KillMode=mixed`, `crate::service::systemd::update_stop_timeout`). Строки хода в stderr при
+//! оборванном терминале не роняют помощника (ошибка записи пропускается). Путь описи
 //! отката (`rollback.json`) — в пояснении шага `installing`. Перед остановкой службы проверяется
 //! место: новые файлы, копия заменяемых и запас ([`space_plan`]). Итоговая запись `status.json`
 //! — с повтором на занятость (`job::write_final_status`). Недоверенные строки (`request.json`,
@@ -114,7 +119,9 @@ fn signal_reason(n: i32) -> String {
 /// Обработчики SIGTERM, SIGINT, SIGHUP помощника (Unix): номер сигнала — в [`SIGNAL`], задачу до
 /// итога доводит сам помощник. `SA_RESTART`: ожидание дочерних процессов (`systemctl`,
 /// `zam-server rollback`), чтение и запись не обрываются ошибкой `EINTR`. Повторный сигнал
-/// процесс не завершает: откат не прерывается (SIGKILL — по `TimeoutStopSec` юнита).
+/// процесс не завершает; дочерние процессы — в своей группе (сигналы терминала их не задевают):
+/// откат сигналом не прерывается — его обрывает только SIGKILL (под systemd — по
+/// `TimeoutStopSec` юнита помощника).
 #[cfg(unix)]
 fn install_signal_handlers() -> std::io::Result<()> {
     extern "C" fn on_signal(sig: libc::c_int) {
@@ -303,6 +310,57 @@ pub fn health_check(url: &str) -> impl Fn(&Version) -> bool + use<> {
     }
 }
 
+/// Предел ожидания дочернего `zam-server rollback` при откате баз (M8.9 T11): защита от
+/// зависания — FIFO или зависшая сетевая ФС вместо файла базы, замок, который не отпускается.
+/// Обычный откат даже большой базы (копия миграции переименовывается на место) укладывается с
+/// большим запасом. По истечении процесс убивается, итог задачи — отказ с этим сроком.
+const ROLLBACK_DBS_LIMIT: Duration = Duration::from_secs(60 * 60);
+
+/// Итог дочернего процесса со сроком ([`output_within`]): `status` — `None`, если процесс не
+/// уложился и убит; вывод — что успел написать.
+struct LimitedOutput {
+    status: Option<std::process::ExitStatus>,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+/// Запускает `cmd` (stdout и stderr — в память, читаются отдельными потоками) и ждёт выхода до
+/// `limit`; не уложился — процесс убивается (`kill` и `wait`), `status` — `None`. Потоки чтения
+/// ждутся до закрытия каналов: процесс без своих дочерних (`zam-server rollback` их не запускает)
+/// закрывает их с выходом; внук, унаследовавший канал, держал бы ожидание до своего выхода.
+fn output_within(cmd: &mut Command, limit: Duration) -> std::io::Result<LimitedOutput> {
+    fn drain<R: std::io::Read + Send + 'static>(p: Option<R>) -> std::thread::JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            let mut v = Vec::new();
+            if let Some(mut p) = p {
+                let _ = p.read_to_end(&mut v);
+            }
+            v
+        })
+    }
+    let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let out = drain(child.stdout.take());
+    let err = drain(child.stderr.take());
+    let t0 = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) if t0.elapsed() < limit => std::thread::sleep(Duration::from_millis(100)),
+            res => {
+                let _ = child.kill();
+                let _ = child.wait();
+                res?;
+                break None;
+            }
+        }
+    };
+    Ok(LimitedOutput {
+        status,
+        stdout: out.join().unwrap_or_default(),
+        stderr: err.join().unwrap_or_default(),
+    })
+}
+
 /// Версия исполняемого файла сервера: `exe --version` (`zam-server X (sha)`, имя программы
 /// снимается) без тестовой подмены версии вызывающего (`TEST_VERSION_ENV`), срок
 /// [`PROBE_TIMEOUT`].
@@ -471,6 +529,7 @@ pub fn cli(args: &ApplyArgs) -> i32 {
              замены файлов завершит помощника без отката"
         );
     }
+    crate::service::children_in_own_group();
     let env = Env::load(args);
     let (ctl, health): (Box<dyn ServiceControl>, Box<Health>) = match &env {
         Ok(e) => {
@@ -602,11 +661,19 @@ impl Log {
         log
     }
 
+    /// Строка хода: в stderr и в журнал. Запись в stderr — без паники (`eprint!` паникует на
+    /// ошибке записи): терминал оборван (SSH, закрытое окно) — строка только в журнале, задача
+    /// доводится до итога.
     fn line(&self, msg: &str) {
+        use std::io::Write as _;
         let text = format!("{} {msg}\n", fmt_ts(now()));
-        eprint!("{text}");
+        let _ = std::io::stderr().write_all(text.as_bytes());
         if let Err(e) = fsowner::run_as(self.owner, || job::append_log(&self.dir, &text)) {
-            eprintln!("журнал помощника {} не дописан: {e}", self.dir.display());
+            let _ = writeln!(
+                std::io::stderr(),
+                "журнал помощника {} не дописан: {e}",
+                self.dir.display()
+            );
         }
     }
 }
@@ -650,8 +717,10 @@ impl JobFile {
             Ok(Some(_)) => None,
         };
         if let Some(w) = why {
-            self.log
-                .line(&format!("задача {} перехвачена: {w}", self.status.job));
+            self.log.line(&format!(
+                "задача {} перехвачена: {w}",
+                job::shown(&self.status.job)
+            ));
             self.foreign = Some(w.clone());
             return Err(w);
         }
@@ -916,7 +985,8 @@ fn not_started(env: &Env, args: &ApplyArgs, log: &Log, why: String) -> Outcome {
             s.state = JobState::Failed;
             s.updated_at = fmt_ts(now());
             s.error = Some(format!("обновление не начато: {why}"));
-            job::write_status(&env.update_dir, &s)?;
+            // итог — с повтором `rename` на занятость (Windows: сервер читает status.json)
+            job::write_final_status(&env.update_dir, &s)?;
             return Ok(Some(s));
         }
         Ok(None)
@@ -1453,13 +1523,19 @@ impl Helper<'_> {
     }
 
     /// Загрузка `url` в `dest` с размером `size` в отдельном потоке: срок `deadline`, ход
-    /// [`Beat`]; сигнал проверяется раз в [`POLL`]. Поток загрузки по сроку и сигналу не ждётся
-    /// (обрывается выходом помощника).
+    /// [`Beat`]; сигнал проверяется раз в [`POLL`]. Сбой сети, 5xx, оборванное тело — до трёх
+    /// повторов с начала через 2, 5 и 10 с (`zam_fetch::download_with_retry`, M8.9 T11). Поток
+    /// загрузки по сроку и сигналу не ждётся (обрывается выходом помощника).
     fn fetch(&self, url: &str, dest: &Path, size: u64, deadline: Instant) -> Step<()> {
         let (u, d) = (url.to_string(), dest.to_path_buf());
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(zam_fetch::download(&u, &d, Some(size)));
+            let _ = tx.send(zam_fetch::download_with_retry(
+                &u,
+                &d,
+                Some(size),
+                &zam_fetch::DOWNLOAD_RETRY_PAUSES,
+            ));
         });
         let _b = self.beat();
         loop {
@@ -1736,6 +1812,7 @@ impl Helper<'_> {
             .current_dir(&self.env.install_dir)
             .env_remove(TEST_VERSION_ENV)
             .stdin(Stdio::null());
+        crate::service::prepare_child(&mut cmd);
         // от root базы открывает только владелец каталога данных (не root — `Env::load`); без
         // него от root — отказ
         #[cfg(unix)]
@@ -1760,7 +1837,7 @@ impl Helper<'_> {
         self.log.line(&what);
         let out = {
             let _b = self.beat();
-            cmd.output().map_err(|e| format!("{what}: {e}"))?
+            output_within(&mut cmd, ROLLBACK_DBS_LIMIT).map_err(|e| format!("{what}: {e}"))?
         };
         for l in String::from_utf8_lossy(&out.stdout)
             .lines()
@@ -1768,10 +1845,14 @@ impl Helper<'_> {
         {
             self.log.line(&format!("  {l}"));
         }
-        if out.status.success() {
-            Ok(Some(format!("{what}: выполнен")))
-        } else {
-            Err(format!("{what}: завершился с {}", out.status))
+        match out.status {
+            Some(st) if st.success() => Ok(Some(format!("{what}: выполнен"))),
+            Some(st) => Err(format!("{what}: завершился с {st}")),
+            None => Err(format!(
+                "{what}: не завершился за {} мин и остановлен — проверьте базы и откатите \
+                 вручную (zam-server rollback)",
+                ROLLBACK_DBS_LIMIT.as_secs() / 60
+            )),
         }
     }
 
@@ -1903,6 +1984,36 @@ fn fresh_dir(dir: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// M8.9 T11 (Приложение 8): откат баз ждётся со сроком — уложился: код выхода и вывод;
+    /// не уложился: процесс убит быстро, `status` — `None`, успевший вывод сохранён. Срок —
+    /// щедрый (60 мин): защита от зависания, а не предел обычного отката.
+    #[test]
+    fn output_within_kills_hung_child() {
+        assert_eq!(ROLLBACK_DBS_LIMIT, Duration::from_secs(3600));
+        let (mut fast, mut slow) = if cfg!(windows) {
+            let mut f = Command::new("cmd");
+            f.args(["/C", "echo готово"]);
+            // ping сам по себе (без cmd): убийство процесса закрывает его каналы
+            let mut s = Command::new("ping");
+            s.args(["-n", "30", "127.0.0.1"]);
+            (f, s)
+        } else {
+            let mut f = Command::new("sh");
+            f.args(["-c", "echo готово"]);
+            // exec: тот же процесс, убийство закрывает каналы
+            let mut s = Command::new("sh");
+            s.args(["-c", "echo начало; exec sleep 30"]);
+            (f, s)
+        };
+        let out = output_within(&mut fast, Duration::from_secs(30)).unwrap();
+        assert!(out.status.is_some_and(|s| s.success()));
+        assert!(!out.stdout.is_empty());
+        let t0 = Instant::now();
+        let out = output_within(&mut slow, Duration::from_millis(500)).unwrap();
+        assert!(out.status.is_none(), "не уложился — убит");
+        assert!(t0.elapsed() < Duration::from_secs(15), "{:?}", t0.elapsed());
+    }
 
     /// §5.2: доверенные адреса — https://; http:// на петле — только в отладочной сборке
     /// (выпускная его не принимает, ревью T4 Important 2).

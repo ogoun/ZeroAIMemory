@@ -3894,16 +3894,16 @@ fn has_timeout_warning(j: &Value) -> bool {
         .is_some_and(|w| w.contains(&json!("recall timeout")))
 }
 
-/// CR-7 (§17 п. 25): шаг сбора задержан на 400 мс — со сроком сервера по умолчанию (200 мс)
-/// дайджест неполный и с `recall timeout`; тот же запрос с `timeout_ms: 2000` (предел поля по
-/// умолчанию) — полный дайджест без предупреждения. Старый клиент без поля — прежний срок
-/// `recall.timeout_ms`. Запас после задержки — 1,6 с: с 600 + 1000 мс тест падал под полным
-/// прогоном workspace на HDD (сбор 965 мс, 2026-11-14).
+/// CR-7 (§17 п. 25): шаг сбора задержан на 400 мс — со сроком сервера 200 мс дайджест неполный
+/// и с `recall timeout`; тот же запрос с `timeout_ms: 2000` — полный дайджест без
+/// предупреждения. Старый клиент без поля — срок `recall.timeout_ms`. Сроки заданы явно (тест
+/// урезания, умолчания — `recall_timeout_defaults_wait_long`). Запас после задержки — 1,6 с: с
+/// 600 + 1000 мс тест падал под полным прогоном workspace на HDD (сбор 965 мс, 2026-11-14).
 #[tokio::test]
 async fn recall_timeout_ms_param_full_digest() {
     let a = api("recall-timeout-param", |c| {
-        assert_eq!(c.recall.timeout_ms, 200, "умолчание сервера");
-        assert_eq!(c.recall.max_timeout_ms, 2000, "предел поля");
+        c.recall.timeout_ms = 200;
+        c.recall.max_timeout_ms = 2000;
     })
     .await;
     allow_rules(&a).await;
@@ -3931,13 +3931,13 @@ async fn recall_timeout_ms_param_full_digest() {
 /// M6.6 §5.1 (замечание 20): явный вызов без поля `timeout_ms` ждёт `max(recall.max_timeout_ms,
 /// recall.timeout_ms)`, хук — `recall.timeout_ms`. Шаг сбора задержан на 400 мс: `brief` из REST
 /// без `code_map` и через MCP — полный пакет (раздел ловушек) без `recall timeout`; `brief` с
-/// `code_map` (хук `subagent-start`) — срок 200 мс и `recall timeout`. Запас после задержки —
-/// 1,6 с, как у `recall_timeout_ms_param_full_digest`.
+/// `code_map` (хук `subagent-start`) — срок 200 мс и `recall timeout`. Сроки заданы явно (200 и
+/// 2000 мс). Запас после задержки — 1,6 с, как у `recall_timeout_ms_param_full_digest`.
 #[tokio::test]
 async fn recall_explicit_brief_waits_max_timeout() {
     let a = api("recall-explicit-brief", |c| {
-        assert_eq!(c.recall.timeout_ms, 200, "умолчание сервера");
-        assert_eq!(c.recall.max_timeout_ms, 2000, "предел поля");
+        c.recall.timeout_ms = 200;
+        c.recall.max_timeout_ms = 2000;
         // поиск — только FTS: порог балла снят, как в `recall_brief`
         c.recall.prompt_min_score = 0.0;
     })
@@ -3986,13 +3986,14 @@ async fn recall_explicit_brief_waits_max_timeout() {
     assert!(has_timeout_warning(&j), "brief хука — срок 200 мс: {j}");
 }
 
-/// CR-7, M8.8.1: `timeout_ms` — от 1; больше `max(recall.max_timeout_ms, recall.timeout_ms)` (по
-/// умолчанию 2000) — урезается до него (M8.7 §2.3: хук шлёт остаток своего срока, до 10 с), 0 и
-/// не число — 400; предел берётся из конфигурации.
+/// CR-7, M8.8.1: `timeout_ms` — от 1; больше `max(recall.max_timeout_ms, recall.timeout_ms)`
+/// урезается до него (M8.7 §2.3: хук шлёт остаток своего срока), 0 и не число — 400; предел
+/// берётся из конфигурации (здесь задан явно — 2000 мс, срок хука — 200 мс).
 #[tokio::test]
 async fn recall_timeout_ms_over_max_clamped() {
     let a = api("recall-timeout-max", |c| {
-        assert_eq!(c.recall.max_timeout_ms, 2000, "умолчание");
+        c.recall.timeout_ms = 200;
+        c.recall.max_timeout_ms = 2000;
     })
     .await;
     for bad in [json!(0), json!(-1), json!("x")] {
@@ -4034,8 +4035,11 @@ async fn recall_timeout_ms_over_max_clamped() {
     }
     // срок сервера больше предела поля (сетки замера: 60000 при 2000) — предел поля равен
     // сроку сервера: его можно попросить явно (ревью задачи 19, M-3)
-    let a = api("recall-timeout-max-60000", |c| c.recall.timeout_ms = 60_000).await;
-    assert_eq!(a.st.cfg.recall.max_timeout_ms, 2000);
+    let a = api("recall-timeout-max-60000", |c| {
+        c.recall.timeout_ms = 60_000;
+        c.recall.max_timeout_ms = 2000;
+    })
+    .await;
     for t in [60_000, 2001, 60_001] {
         let r = recall(
             &a,
@@ -4046,6 +4050,40 @@ async fn recall_timeout_ms_over_max_clamped() {
         .await;
         assert_eq!(r.status, StatusCode::OK, "{t}: {}", r.text());
     }
+}
+
+/// M8.9 T11 (решение владельца: результат не теряется из-за срока): по умолчанию срок хука без
+/// поля — 2000 мс, предел поля и срок явного вызова — 30 000 мс. Шаг сбора задержан на 2,5 с:
+/// запрос хука с `timeout_ms: 25000` не урезается до прежних 2000 мс — полный дайджест без
+/// `recall timeout`; явный `brief` без поля (MCP) — тоже; старый клиент без поля — 2000 мс и
+/// `recall timeout`.
+#[tokio::test]
+async fn recall_timeout_defaults_wait_long() {
+    let a = api("recall-timeout-defaults", |c| {
+        assert_eq!(c.recall.timeout_ms, 2000, "умолчание сервера");
+        assert_eq!(c.recall.max_timeout_ms, 30_000, "предел поля");
+    })
+    .await;
+    allow_rules(&a).await;
+    a.note("rules", "срок", "# Срок\n\nПравило про звёздный срок.\n")
+        .await;
+    const DELAY_MS: u64 = 2500;
+    let _d = RecallDelay::set(&a, DELAY_MS);
+    let t = Instant::now();
+    let j = ok(
+        &a,
+        &a.token,
+        Some("td1"),
+        json!({"event": "session_start", "timeout_ms": 25_000}),
+    )
+    .await;
+    assert!(t.elapsed().as_millis() >= u128::from(DELAY_MS), "{j}");
+    assert!(!has_timeout_warning(&j), "25000 не урезан до 2000: {j}");
+    assert!(j["text"].as_str().unwrap().contains("звёздный"), "{j}");
+    let t = mcp_recall_text(&a, None, json!({"event": "brief", "task": "звёздный срок"})).await;
+    assert!(!t.contains("recall timeout"), "MCP brief — 30 000 мс: {t}");
+    let j = ok(&a, &a.token, Some("td2"), json!({"event": "session_start"})).await;
+    assert!(has_timeout_warning(&j), "без поля — 2000 мс: {j}");
 }
 
 // ---------- M7.5 §8.9 п. 1: корни решения в дайджесте ----------

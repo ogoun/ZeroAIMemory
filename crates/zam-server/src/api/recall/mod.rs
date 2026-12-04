@@ -201,9 +201,10 @@
 //!   решение вне области ограниченного токена — 403 `/problems/token-scope` (M8.2 §1.4: хук
 //!   `session-start` называет агенту нужный токен; любое событие — проект сессии один)
 //!   **[решение исполнителя M8.2]**, Knowledge и чужие решения вне области — молча без них;
-//! - **срок сбора**: у хука — бюджет сервера `recall.timeout_ms` (200), у явного вызова —
-//!   `max(recall.max_timeout_ms, recall.timeout_ms)` (по умолчанию 2000; `collect_timeout`,
-//!   M6.6 §5.1). Хук — запрос без происхождения MCP с событием `session_start | prompt |
+//! - **срок сбора**: у хука без поля `timeout_ms` (старый клиент) — бюджет сервера
+//!   `recall.timeout_ms` (2000), у явного вызова — `max(recall.max_timeout_ms, recall.timeout_ms)`
+//!   (по умолчанию 30 000; `collect_timeout`, M6.6 §5.1; M8.9 T11 — срок щедрый, результат не
+//!   теряется из-за него). Хук — запрос без происхождения MCP с событием `session_start | prompt |
 //!   post_tool` или с полем `code_map` (хуки `session-start`, `subagent-start`); явные — MCP
 //!   (все события) и `recovery`, `brief`, `idea_review` из REST и `zam` без `code_map`. Шаги
 //!   сбора идут до срока минус [`ACCOUNTING_RESERVE_MS`] (40 мс, не больше половины срока), по
@@ -494,7 +495,8 @@ fn timeout_field_max(cfg: &RecallSection) -> u64 {
 /// запрос без происхождения MCP (`mcp`) с событием `session_start | prompt | post_tool` или с полем
 /// `code_map` (его шлют хуки `session-start` и `subagent-start`). Явные — все вызовы MCP и
 /// `recovery`, `brief`, `idea_review` из REST и `zam` без `code_map`: агент ждёт пакет сам, а
-/// поиск `brief` на CPU в 200 мс не укладывался.
+/// поиск `brief` на CPU в 200 мс не укладывался. Хуки `zam` с M8.7 шлют поле сами (остаток своего
+/// срока), без поля приходят только старые клиенты.
 fn collect_timeout(
     field: Option<u64>,
     event: Event,
