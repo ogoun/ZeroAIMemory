@@ -57,7 +57,7 @@ export interface PreprocessPatch<C = unknown> {
 
 /** Умолчания сервера (значение, равное умолчанию, сервер не хранит). */
 export const PRE_DEFAULTS: Record<PreprocessNumber, number> = {
-  budget_ms: 12_000,
+  budget_ms: 30_000,
   max_steps: 1,
   out_tokens: 1200,
   min_prompt_chars: 24,
@@ -65,13 +65,13 @@ export const PRE_DEFAULTS: Record<PreprocessNumber, number> = {
 
 /** Диапазоны сервера (вне — 422). */
 export const PRE_RANGES: Record<PreprocessNumber, readonly [number, number]> = {
-  budget_ms: [5_000, 120_000],
+  budget_ms: [30_000, 120_000],
   max_steps: [1, 12],
   out_tokens: [300, 4000],
   min_prompt_chars: [0, 2000],
 };
 
-/** Бюджет времени в интерфейсе — секунды: 5–120. */
+/** Бюджет времени в интерфейсе — секунды: 30–120. */
 export const BUDGET_S_RANGE = [PRE_RANGES.budget_ms[0] / 1000, PRE_RANGES.budget_ms[1] / 1000] as const;
 
 const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
@@ -111,10 +111,10 @@ export function parsePreprocess<M extends PreprocessModel = PreprocessModel>(raw
 
 // ---- бюджет времени: секунды в интерфейсе, мс в API ----
 
-/** Мс → секунды поля (до десятых: 30 000 → 30, 9 500 → 9,5). */
+/** Мс → секунды поля (до десятых: 30 000 → 30, 45 500 → 45,5). */
 export const msToSeconds = (ms: number): number => Math.round(ms / 100) / 10;
 
-/** Секунды поля → мс API (30 → 30 000, 9,5 → 9 500). */
+/** Секунды поля → мс API (30 → 30 000, 45,5 → 45 500). */
 export const secondsToMs = (s: number): number => Math.round(s * 1000);
 
 /** Длительность для человека: «850 мс», «4,2 с», «1 мин 5 с». */
@@ -151,7 +151,7 @@ export const PRE_FIELD_TITLE: Record<PreprocessNumber, string> = {
   min_prompt_chars: 'Порог длины запроса',
 };
 
-/** Диапазон поля для человека: «от 5 до 120 с», «от 1 до 12». */
+/** Диапазон поля для человека: «от 30 до 120 с», «от 1 до 12». */
 export function rangeText(k: PreprocessNumber): string {
   const [lo, hi] = PRE_RANGES[k];
   switch (k) {
@@ -166,7 +166,7 @@ export function rangeText(k: PreprocessNumber): string {
   }
 }
 
-/** Умолчания строкой — подпись кнопки «По умолчанию»: «12 с, 1 обращение, 1 200 токенов, 24 символа». */
+/** Умолчания строкой — подпись кнопки «По умолчанию»: «30 с, 1 обращение, 1 200 токенов, 24 символа». */
 export function defaultsText(): string {
   const d = PRE_DEFAULTS;
   return [

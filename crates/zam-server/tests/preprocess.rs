@@ -155,7 +155,7 @@ async fn settings_and_model_test() {
         ),
         (
             &json!(false),
-            &json!(12000),
+            &json!(30000),
             &json!(1),
             &json!(1200),
             &json!(24),
@@ -178,8 +178,13 @@ async fn settings_and_model_test() {
         ),
         (json!({"preprocess": {"bogus": 1}}), StatusCode::BAD_REQUEST),
         (json!({"preprocess": {"model": 5}}), StatusCode::BAD_REQUEST),
+        // срок — от 30 до 120 с
         (
-            json!({"preprocess": {"budget_ms": 4999}}),
+            json!({"preprocess": {"budget_ms": 29999}}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            json!({"preprocess": {"budget_ms": 120001}}),
             StatusCode::UNPROCESSABLE_ENTITY,
         ),
         (
@@ -226,7 +231,7 @@ async fn settings_and_model_test() {
     ok(&r, StatusCode::OK);
     let r = patch(
         &a,
-        json!({"preprocess": {"enabled": true, "max_steps": 5, "budget_ms": 12000}}),
+        json!({"preprocess": {"enabled": true, "max_steps": 5, "budget_ms": 30000}}),
     )
     .await;
     ok(&r, StatusCode::OK);
@@ -237,6 +242,7 @@ async fn settings_and_model_test() {
         "{p}"
     );
     assert_eq!(p["max_steps"], 5);
+    assert_eq!(p["budget_ms"], 30000);
     let rows = a.st.system.user_settings(a.st.admin_id).await.unwrap();
     let keys: Vec<&str> = rows.iter().map(|(k, _)| k.as_str()).collect();
     assert!(keys.contains(&"preprocess.max_steps"), "{keys:?}");
@@ -553,11 +559,12 @@ async fn deep_holdout_empty() {
 
 /// §6: модель упала или медленная — справка-страховка из детерминированного отбора в срок
 /// (причина — в первой строке); ничего не найдено — обычные подсказки без обращения к модели.
+/// Срок — наименьший (30 с): медленная модель держит тест около 30 с.
 #[tokio::test]
 async fn deep_model_down_and_slow() {
     let a = server("down").await;
     let m = MockModel::start();
-    connect(&a, &m, json!({"budget_ms": 5000})).await;
+    connect(&a, &m, json!({"budget_ms": 30000})).await;
     memory(&a).await;
     m.set_default(MockReply::raw(500, "{}"));
     let j = recall(&a, "s-down", deep(PROMPT)).await;
@@ -574,12 +581,12 @@ async fn deep_model_down_and_slow() {
     assert_eq!(j["preprocess"]["outcome"], "empty", "{j}");
     assert_eq!(m.count(), before);
     // медленная модель: срок жёсткий, справка-страховка
-    m.set_default(MockReply::chat("{}").delay(Duration::from_secs(9)));
+    m.set_default(MockReply::chat("{}").delay(Duration::from_secs(60)));
     let started = Instant::now();
     let j = recall(&a, "s-slow", deep(PROMPT)).await;
     let took = started.elapsed();
     assert_eq!(j["preprocess"]["outcome"], "fallback", "{j}");
-    assert!(took < Duration::from_millis(7000), "{took:?}");
+    assert!(took < Duration::from_millis(32_000), "{took:?}");
     assert!(
         j["text"]
             .as_str()
@@ -619,14 +626,14 @@ async fn deep_off_skipped_and_hooks() {
     let j = recall(&a, "s-off", json!({"event": "session_start"})).await;
     assert_eq!(
         j["hooks"]["preprocess"],
-        json!({"on": false, "budget_ms": 12000}),
+        json!({"on": false, "budget_ms": 30000}),
         "{j}"
     );
-    connect(&a, &m, json!({"budget_ms": 45000})).await;
+    connect(&a, &m, json!({"budget_ms": 120000})).await;
     let j = recall(&a, "s-off", json!({"event": "session_start"})).await;
     assert_eq!(
         j["hooks"]["preprocess"],
-        json!({"on": true, "budget_ms": 45000}),
+        json!({"on": true, "budget_ms": 120000}),
         "{j}"
     );
     assert_eq!(j["hooks"]["prompt"], true, "прежние ключи на месте: {j}");

@@ -7,7 +7,7 @@
 //! - [`PRE_MODEL`] — своё подключение [`ModelConn`] (тот же тип и проверки, что `works.model`:
 //!   запись личного Vault, закрепление адреса, политика `[works]`) или нет строки — подключение
 //!   внутренних работ `works.model`;
-//! - [`PRE_BUDGET_MS`] — срок препроцессинга, мс ([`BUDGET_MS_RANGE`], по умолчанию 12 000);
+//! - [`PRE_BUDGET_MS`] — срок препроцессинга, мс ([`BUDGET_MS_RANGE`], по умолчанию 30 000);
 //! - [`PRE_MAX_STEPS`] — обращений к модели за запрос ([`MAX_STEPS_RANGE`], по умолчанию 1;
 //!   действует не больше [`super::CALLS_MAX`] — один вердикт по выдержкам);
 //! - [`PRE_OUT_TOKENS`] — предел справки, токенов выдачи ([`OUT_TOKENS_RANGE`], по умолчанию 1200);
@@ -42,13 +42,12 @@ pub const PRE_MIN_PROMPT_CHARS: &str = "preprocess.min_prompt_chars";
 /// Префикс ключей.
 pub const PRE_PREFIX: &str = "preprocess.";
 
-/// Умолчания срока и обращений — по замеру локальной модели владельца (llama.cpp, Qwen MoE на
-/// RTX 3090: чтение входа ≈ 700 ток/с без префиксного кэша, генерация 40–50 ток/с) и цели
-/// координатора «справка не дольше 10 с»: детерминированный отбор ≈ 1–2 с, вердикт на 500–800
-/// токенах входа ≈ 1–3 с; срок 12 с — с запасом на медленный CPU поиска, 1 обращение
+/// Срок — от 30 с, по умолчанию 30 с **[решение владельца 2026-12-04]**: локальной модели нужен
+/// запас на чтение входа при холодном кэше и занятой GPU; верх — 120 с (хук запроса у агента
+/// ждёт 130 с, справку — срок + 1,5 с). Обращений по умолчанию — 1 (вердикт по выдержкам)
 /// **[решение исполнителя M8.4]**.
-pub const BUDGET_MS_DEFAULT: u64 = 12_000;
-pub const BUDGET_MS_RANGE: std::ops::RangeInclusive<u64> = 5_000..=120_000;
+pub const BUDGET_MS_DEFAULT: u64 = 30_000;
+pub const BUDGET_MS_RANGE: std::ops::RangeInclusive<u64> = 30_000..=120_000;
 pub const MAX_STEPS_DEFAULT: u64 = 1;
 pub const MAX_STEPS_RANGE: std::ops::RangeInclusive<u64> = 1..=12;
 pub const OUT_TOKENS_DEFAULT: u64 = 1200;
@@ -325,7 +324,7 @@ mod tests {
     fn rows_and_defaults() {
         let u = UserPreprocess::from_rows(&[
             (PRE_ENABLED.into(), json!(true)),
-            (PRE_BUDGET_MS.into(), json!(9000)),
+            (PRE_BUDGET_MS.into(), json!(45_000)),
             (PRE_MAX_STEPS.into(), json!(99)),
             (PRE_OUT_TOKENS.into(), json!("x")),
             (PRE_MIN_PROMPT_CHARS.into(), json!(0)),
@@ -334,14 +333,28 @@ mod tests {
         assert!(u.enabled);
         assert_eq!(
             (u.budget_ms, u.max_steps, u.out_tokens, u.min_prompt_chars),
-            (9000, 1, 1200, 0)
+            (45_000, 1, 1200, 0)
         );
         assert_eq!(u.value(PRE_MODEL), Value::Null);
         assert!(UserPreprocess::is_default(PRE_MAX_STEPS, &json!(1)));
         assert!(UserPreprocess::is_default(PRE_ENABLED, &json!(false)));
-        assert!(!UserPreprocess::is_default(PRE_BUDGET_MS, &json!(9000)));
+        assert!(UserPreprocess::is_default(PRE_BUDGET_MS, &json!(30_000)));
+        assert!(!UserPreprocess::is_default(PRE_BUDGET_MS, &json!(45_000)));
         let v = u.with_edits(&[(PRE_ENABLED.into(), Value::Null)]);
         assert!(!v.enabled);
+    }
+
+    /// Срок — от 30 с (решение владельца 2026-12-04): сохранённое раньше меньшее значение
+    /// читается как без строки — 30 с; от 30 001 мс — как есть; без строки — 30 с.
+    #[test]
+    fn budget_from_30s() {
+        let budget = |ms: u64| UserPreprocess::from_rows(&[(PRE_BUDGET_MS.into(), json!(ms))]);
+        assert_eq!(UserPreprocess::default().budget_ms, 30_000);
+        assert_eq!(budget(12_000).budget_ms, 30_000);
+        assert_eq!(budget(29_999).budget_ms, 30_000);
+        assert_eq!(budget(30_001).budget_ms, 30_001);
+        assert_eq!(budget(120_000).budget_ms, 120_000);
+        assert_eq!(budget(120_001).budget_ms, 30_000);
     }
 
     /// Действующий препроцессинг: настройка, `[works]`, подключение (своё раньше `works.model`),
