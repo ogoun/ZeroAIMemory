@@ -84,6 +84,7 @@ pub fn health_check(url: &str) -> impl Fn(&Version) -> bool + use<> {
 }
 
 /// Конфигурация и пути помощника.
+#[derive(Clone)]
 pub(super) struct Env {
     pub(super) cfg: ServerConfig,
     pub(super) config: PathBuf,
@@ -209,7 +210,7 @@ fn check_windows_trust(
 
 /// Пользователь службы помощника — `User=` юнита systemd `--service` (имя по умолчанию —
 /// `zam-server`); не служба (`--no-service`), не Linux или юнит без `User=` — `None`.
-fn service_user(args: &ApplyArgs) -> Option<String> {
+pub(super) fn service_user(args: &ApplyArgs) -> Option<String> {
     if args.no_service {
         return None;
     }

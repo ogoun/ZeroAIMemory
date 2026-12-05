@@ -250,6 +250,8 @@ pub async fn run_with(
     let mut prepared = app::prepare(cfg, env_password.as_deref())?;
     // режим и файл конфигурации — кнопке «Обновить» и помощнику (M8.9 §5.1, §5.3)
     prepared.run_mode = mode.clone();
+    #[cfg(windows)]
+    let watch_config = config.clone();
     prepared.config_file = config;
     let data_root = prepared.data_dir.root().to_path_buf();
     let _guard = logging::init(&log_cfg, &prepared.data_dir.logs(), console)?;
@@ -263,6 +265,12 @@ pub async fn run_with(
     // **[решение исполнителя M8.9]**: сервер, собранный `app::build` (тесты в процессе), в сеть
     // сам не ходит
     state.update.start(signal.clone());
+    // M8.10 §9.2.6: служба Windows — сторож прерванного обновления (помощник погиб, запись о
+    // намерении на месте — доводка `--recover --restart`)
+    #[cfg(windows)]
+    if let RunMode::WindowsService { name } = &mode {
+        crate::update::watch::start(&data_root, watch_config, name.clone(), signal.clone());
+    }
     // до объявления: на первом старте файла ещё нет, WARN — только за оставленный
     warn_if_token_file_left(&data_root);
     if let Some(t) = &report.initial_token {

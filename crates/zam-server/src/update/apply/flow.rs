@@ -1,6 +1,8 @@
 //! Задача помощника обновления целиком (M8.9 §5.3; раскладка — M8.10 §11, M4): [`execute`] —
 //! конфигурация, замок и взятие задачи (шаг 1, `begin`), ход шагов замены (4–6) и итог; паника —
 //! итог прерванной задачи (`undo`). Подготовка комплекта (шаги 2–3) — `prepare`, откат — `undo`.
+//! Запись о намерении (`pending`, M8.10 §9.2.2) — перед каждым шагом замены; найденная запись
+//! прежней задачи доводится (`recover`) до взятия новой; доводка `--recover` — там же.
 
 use std::panic::AssertUnwindSafe;
 use std::path::Path;
@@ -10,13 +12,18 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use zam_core::version::Version;
+use zam_store::time::{fmt_ts, now};
 
 use super::begin::{begin, lock, not_started};
-use super::env::{Env, Log};
+use super::env::{Env, Log, service_user};
 use super::jobfile::{Beat, JobFile, Progress};
+use super::pending::{self, PENDING_FORMAT, Pending, Phase};
 use super::prepare::Prepared;
+use super::recover;
 use super::signals::{SIGNAL, signal_reason};
-use super::{ApplyArgs, Outcome, POLL, ROLLBACK_RESERVE, beat_every, job_limit, rollback_dir};
+use super::{
+    ApplyArgs, Outcome, POLL, ROLLBACK_RESERVE, Source, beat_every, job_limit, rollback_dir,
+};
 use crate::update::control::ServiceControl;
 use crate::update::install::{self, Existing};
 use crate::update::job::{JobState, state_name};
@@ -78,6 +85,37 @@ pub(super) struct Helper<'a> {
     /// Начало задачи: копии миграции `*.bak-v<N>` не раньше него — этой задачи.
     pub(super) since: SystemTime,
     pub(super) installed: Version,
+    /// Запись о намерении этой задачи (M8.10 §9.2.2): `None` — ещё не начата (до остановки
+    /// службы); шаг переписывается [`Helper::phase`].
+    pub(super) pending: Mutex<Option<Pending>>,
+}
+
+/// Тестовый шов аварии ([`super::TEST_CRASH_ENV`], только отладочная сборка).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Crash {
+    /// `abort` после k-го заменённого файла.
+    Replacing(usize),
+    /// `abort` после записи шага `starting`.
+    Starting,
+}
+
+/// Шов аварии из окружения процесса; выпускная сборка — всегда `None`.
+fn crash_point() -> Option<Crash> {
+    #[cfg(debug_assertions)]
+    {
+        let v = std::env::var(super::TEST_CRASH_ENV).ok()?;
+        if v == "starting" {
+            return Some(Crash::Starting);
+        }
+        v.strip_prefix("replacing:")?
+            .parse()
+            .ok()
+            .map(Crash::Replacing)
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        None
+    }
 }
 
 /// Помощник целиком (см. модуль `update::apply`); окружение слоя `ZAM_*` конфигурации —
@@ -113,6 +151,9 @@ fn execute_in(
     ctl: &dyn ServiceControl,
     health: &dyn Fn(&Version) -> bool,
 ) -> Outcome {
+    if let Source::Recover { .. } = args.source {
+        return recover::execute(args, env, ctl, health).0;
+    }
     let t0 = Instant::now();
     let env = match Env::load(args, env) {
         Ok(e) => e,
@@ -139,6 +180,20 @@ fn execute_in(
             return not_started(&env, args, &log, why);
         }
     };
+    // M8.10 §9.2.4: запись прерванной задачи — сначала доводка (с управлением службой, если не
+    // `--no-service`); файлы не согласованы — задача не начинается
+    if pending::read_pending(&env.work) != pending::Read::None {
+        let manage = !args.no_service;
+        let (out, _) = recover::run(&env, args, &log, ctl, health, t0, manage, false);
+        if let Outcome::Recovered {
+            message,
+            consistent: false,
+        } = out
+        {
+            let why = format!("прерванное обновление не доведено: {message}");
+            return not_started(&env, args, &log, why);
+        }
+    }
     let begun = match begin(&env, args, &log) {
         Ok(b) => b,
         Err(out) => return *out,
@@ -159,9 +214,11 @@ fn execute_in(
         t0,
         since: begun.since,
         installed: begun.installed,
+        pending: Mutex::new(None),
     };
     let target = begun.target;
-    match std::panic::catch_unwind(AssertUnwindSafe(|| h.flow(target))) {
+    let started_at = begun.started_at;
+    let out = match std::panic::catch_unwind(AssertUnwindSafe(|| h.flow(target, &started_at))) {
         Ok(out) => out,
         Err(p) => {
             let what = p
@@ -171,7 +228,9 @@ fn execute_in(
                 .unwrap_or_else(|| "без описания".into());
             h.abandon(format!("внутренняя ошибка помощника обновления: {what}"))
         }
-    }
+    };
+    h.drop_pending();
+    out
 }
 
 impl Helper<'_> {
@@ -225,8 +284,52 @@ impl Helper<'_> {
         job_limit(self.start_timeout).saturating_sub(self.t0.elapsed())
     }
 
-    /// Ход целиком; итог — терминальное состояние или отказ.
-    fn flow(&self, target: Result<Version, String>) -> Outcome {
+    /// Запись о намерении с шагом `phase` (M8.10 §9.2.2): записи нет (задача не дошла до
+    /// остановки) — ничего. Сбой — текст для причины.
+    pub(super) fn phase(&self, phase: Phase) -> Result<(), String> {
+        let mut g = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(p) = g.as_mut() else {
+            return Ok(());
+        };
+        p.phase = phase;
+        p.phase_at = fmt_ts(now());
+        pending::write_pending(&self.env.work, p).map_err(|e| {
+            format!(
+                "запись о намерении {} (шаг {}) не записана: {e}",
+                self.env.work.join(pending::PENDING_FILE).display(),
+                phase.name()
+            )
+        })
+    }
+
+    /// После итога задачи: запись о намерении удаляется (M8.10 §9.2.2); возврат прежних файлов
+    /// не удался (`Progress::mixed`) — остаётся: доводка при следующем старте не даст службе
+    /// запуститься со смешанными файлами.
+    fn drop_pending(&self) {
+        let started = self
+            .pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some();
+        if !started {
+            return;
+        }
+        if self.progress().mixed {
+            self.log.line(&format!(
+                "запись о намерении {} оставлена: файлы установки не согласованы",
+                self.env.work.join(pending::PENDING_FILE).display()
+            ));
+            return;
+        }
+        if let Err(e) = pending::remove_pending(&self.env.work) {
+            self.log
+                .line(&format!("запись о намерении не удалена: {e}"));
+        }
+    }
+
+    /// Ход целиком; итог — терминальное состояние или отказ. `started_at` — начало задачи по
+    /// часам помощника (`pending.started_at`).
+    fn flow(&self, target: Result<Version, String>, started_at: &str) -> Outcome {
         let target = match target {
             Ok(t) => t,
             Err(e) => return self.fail(e),
@@ -239,6 +342,32 @@ impl Helper<'_> {
         };
         // до остановки службы: каталоги комплекта в каталоге установки и место для замены
         if let Err(e) = self.ready_to_replace(&prepared) {
+            let _ = std::fs::remove_dir_all(&prepared.download);
+            return self.fail(e);
+        }
+        // запись о намерении — до остановки службы (M8.10 §9.2.2); не записалась — `failed`,
+        // служба не тронута
+        let installed = self.installed.to_string();
+        *self.pending.lock().unwrap_or_else(PoisonError::into_inner) = Some(Pending {
+            format: PENDING_FORMAT,
+            job: self.job().status.job.clone(),
+            from: installed.clone(),
+            to: target.to_string(),
+            phase: Phase::Stopping,
+            phase_at: String::new(),
+            started_at: started_at.to_string(),
+            boot_id: pending::boot_id(),
+            rollback_dir: format!("rollback-{installed}"),
+            service: (!self.args.no_service).then(|| {
+                self.args
+                    .service
+                    .clone()
+                    .unwrap_or_else(|| crate::service::DEFAULT_NAME.to_string())
+            }),
+            user: service_user(self.args),
+        });
+        if let Err(e) = self.phase(Phase::Stopping) {
+            *self.pending.lock().unwrap_or_else(PoisonError::into_inner) = None;
             let _ = std::fs::remove_dir_all(&prepared.download);
             return self.fail(e);
         }
@@ -276,7 +405,12 @@ impl Helper<'_> {
                 true,
             );
         }
+        if let Err(e) = self.phase(Phase::Replacing) {
+            return self.stopped_out(Stop::Fail(e), true);
+        }
         self.progress().rollback_dir = Some(rollback_dir.clone());
+        let crash = crash_point();
+        let put = std::cell::Cell::new(0usize);
         let overlaid = {
             let _b = self.beat();
             install::overlay(
@@ -284,9 +418,19 @@ impl Helper<'_> {
                 &prepared.files,
                 &self.env.install_dir,
                 &rollback_dir,
-                &|| self.interrupted().is_some(),
+                &|| {
+                    // перед каждым файлом: заменено столько, сколько было вызовов до этого
+                    if crash == Some(Crash::Replacing(put.get())) {
+                        std::process::abort();
+                    }
+                    put.set(put.get() + 1);
+                    self.interrupted().is_some()
+                },
             )
         };
+        if overlaid.is_ok() && crash == Some(Crash::Replacing(put.get())) {
+            std::process::abort();
+        }
         let manifest = match overlaid {
             Ok(m) => m,
             Err(e) => {
@@ -308,6 +452,9 @@ impl Helper<'_> {
             manifest.added.len(),
             rollback_dir.display()
         ));
+        if let Err(e) = self.phase(Phase::Units) {
+            return self.rollback(&target, Some(&manifest), e);
+        }
         let units = self.ctl.refresh_units(&self.env.exe());
         if let Some(out) = self.on_signal() {
             return out;
@@ -320,6 +467,7 @@ impl Helper<'_> {
             );
         }
         if self.args.no_service {
+            self.commit();
             return self.done(
                 &target,
                 &prepared,
@@ -331,7 +479,13 @@ impl Helper<'_> {
                 ),
             );
         }
-        // шаг 6: запуск и /health
+        // шаг 6: запуск и /health; запись о намерении — до запуска новой версии
+        if let Err(e) = self.phase(Phase::Starting) {
+            return self.rollback(&target, Some(&manifest), e);
+        }
+        if crash == Some(Crash::Starting) {
+            std::process::abort();
+        }
         if let Err(h) = self.step(
             JobState::Starting,
             format!("запуск {target}, ожидание /health"),
@@ -364,12 +518,21 @@ impl Helper<'_> {
             Err(Stop::Signal(n)) => return self.abandon(signal_reason(n)),
             Err(stop) => return self.rollback(&target, Some(&manifest), stop.text()),
         }
+        self.commit();
         self.done(
             &target,
             &prepared,
             &rollback_dir,
             format!("обновлено: {} → {target}", self.installed),
         )
+    }
+
+    /// Шаг `committed` (новая версия ответила или сервер не служба): сбой записи — только в
+    /// журнал (итог `done` всё равно пишется, запись удаляется после него).
+    fn commit(&self) {
+        if let Err(e) = self.phase(Phase::Committed) {
+            self.log.line(&e);
+        }
     }
 
     /// Пришёл сигнал — итог, как после паники ([`Self::abandon`]); нет — `None`.

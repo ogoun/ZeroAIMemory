@@ -640,6 +640,14 @@ impl Progress {
         Some((to, 1))
     }
 
+    /// `StartPending` — часы с `now` и предел `start_limit`; прочие состояния — только предел.
+    fn rearm(&mut self, now: Instant, start_limit: Duration) {
+        self.start_limit = start_limit;
+        if self.state == ServiceState::StartPending {
+            self.since = now;
+        }
+    }
+
     fn tick(&mut self, now: Instant) -> Tick {
         let limit = match self.state {
             ServiceState::Stopped => return Tick::Done,
@@ -710,6 +718,12 @@ impl Reporter {
     /// Предел запуска — по конфигу ([`super::start_limit`]; до его чтения — [`START_LIMIT`]).
     fn set_start_limit(&self, limit: Duration) {
         self.lock().start_limit = limit;
+    }
+
+    /// После доводки обновления (M8.10 §9.2.6): предел запуска `limit` и его часы — с этого
+    /// момента (доводка не съедает срок запуска сервера).
+    fn rearm(&self, limit: Duration) {
+        self.lock().rearm(Instant::now(), limit);
     }
 
     fn watchdog(self: &Arc<Self>) {
@@ -793,19 +807,21 @@ fn service_main(arguments: Vec<OsString>) {
     reporter.watchdog();
     let code = match serve(&name, args, signal, &reporter) {
         Ok(()) => ServiceExitCode::NO_ERROR,
-        Err(()) => ServiceExitCode::ServiceSpecific(1),
+        Err(code) => ServiceExitCode::ServiceSpecific(code),
     };
     reporter.set(ServiceState::Stopped, code);
 }
 
-/// Конфиг, рабочий каталог (каталог exe — как `WorkingDirectory` юнита), сервер до общего
-/// сигнала остановки. Ошибка — в журнал сервера или в [`START_ERROR_FILE`].
+/// Конфиг, рабочий каталог (каталог exe — как `WorkingDirectory` юнита), доводка прерванного
+/// обновления (M8.10 §9.2.6), сервер до общего сигнала остановки. Ошибка — в журнал сервера или
+/// в [`START_ERROR_FILE`]; `Err` — код `ServiceSpecific` (1 — сбой, доводка вернула прежний exe —
+/// `update::apply::EXIT_RECOVERED`).
 fn serve(
     name: &str,
     args: RunArgs,
     signal: ShutdownSignal,
     reporter: &Arc<Reporter>,
-) -> Result<(), ()> {
+) -> Result<(), u32> {
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf));
@@ -816,14 +832,44 @@ fn serve(
         Ok(c) => c,
         Err(e) => {
             write_start_error(None, &e.message);
-            return Err(());
+            return Err(1);
         }
     };
     let data_dir = cfg.data_dir.clone();
+    let start_limit = super::start_limit(cfg.update.start_timeout_s);
     reporter.set_stop_limit(super::stop_timeout(cfg.qdrant.shutdown_flush_wait_ms));
-    reporter.set_start_limit(super::start_limit(cfg.update.start_timeout_s));
+    reporter.set_start_limit(start_limit);
     if let Ok(mut d) = reporter.data_dir.lock() {
         *d = Some(data_dir.clone());
+    }
+    // M8.10 §9.2.6: доводка прерванного обновления — до сервера, без управления службой (служба —
+    // этот процесс); долгий откат баз — под пределом `StartPending` не меньше
+    // `RECOVER_START_LIMIT`, после — часы запуска сервера заново
+    if let Some(config) = args
+        .config
+        .as_deref()
+        .and_then(|p| std::path::absolute(p).ok())
+    {
+        use crate::update::apply::{RECOVER_START_LIMIT, StartDecision, at_service_start};
+        reporter.set_start_limit(start_limit.max(RECOVER_START_LIMIT));
+        let decision = at_service_start(&config, name, &data_dir);
+        reporter.rearm(start_limit);
+        match decision {
+            StartDecision::Proceed => {}
+            StartDecision::Restart(code) => {
+                write_start_error(
+                    Some(&data_dir),
+                    "обновление было прервано: прежние файлы возвращены, служба остановлена, \
+                     чтобы менеджер служб запустил её прежней версией (журнал — \
+                     data_dir\\update\\update.log)",
+                );
+                return Err(u32::try_from(code).unwrap_or(1));
+            }
+            StartDecision::Failed(msg) => {
+                write_start_error(Some(&data_dir), &msg);
+                return Err(1);
+            }
+        }
     }
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -832,7 +878,7 @@ fn serve(
         Ok(rt) => rt,
         Err(e) => {
             write_start_error(Some(&data_dir), &format!("runtime: {e}"));
-            return Err(());
+            return Err(1);
         }
     };
     let pw = std::env::var("ZAM_ADMIN_PASSWORD").ok();
@@ -861,6 +907,7 @@ fn serve(
     res.map_err(|e| {
         tracing::error!(error = %format!("{e:#}"), "служба остановлена с ошибкой");
         write_start_error(Some(&data_dir), &format!("{e:#}"));
+        1
     })
 }
 
@@ -888,6 +935,39 @@ fn write_start_error(data_dir: Option<&Path>, msg: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// M8.10 §9.2.6: доводка обновления в `StartPending` — под пределом не меньше
+    /// `RECOVER_START_LIMIT` (70 мин), после неё предел запуска и его часы — заново.
+    #[test]
+    fn watchdog_rearm_after_recovery() {
+        use crate::update::apply::RECOVER_START_LIMIT;
+        let t0 = Instant::now();
+        let s = |n: u64| t0 + Duration::from_secs(n);
+        let limit = super::super::start_limit(900);
+        let mut p = Progress::new(t0, limit.max(RECOVER_START_LIMIT), Duration::from_secs(60));
+        // долгий откат баз: дольше обычного предела запуска, но в пределе доводки
+        let done = limit.as_secs() + 600;
+        assert!(done < RECOVER_START_LIMIT.as_secs());
+        assert!(matches!(
+            p.tick(s(done)),
+            Tick::Report(ServiceState::StartPending, _)
+        ));
+        p.rearm(s(done), limit);
+        let last = done + limit.as_secs();
+        assert!(matches!(
+            p.tick(s(last)),
+            Tick::Report(ServiceState::StartPending, _)
+        ));
+        assert_eq!(
+            p.tick(s(last + 1)),
+            Tick::Expired(ServiceState::StartPending)
+        );
+        // не `StartPending` — часы не трогаются
+        let mut q = Progress::new(t0, limit, Duration::from_secs(60));
+        q.transition(ServiceState::Running, s(1));
+        q.rearm(s(500), limit);
+        assert_eq!(q.since, s(1));
+    }
 
     /// Сторожевой таймер: `checkpoint` растёт в состояниях ожидания до предела, после — истечение
     /// и `Stopped`; переходы назад не допускаются (I-3).

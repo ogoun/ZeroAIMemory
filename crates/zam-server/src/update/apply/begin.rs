@@ -98,14 +98,20 @@ pub(super) struct Begun {
     /// Целевая версия: разобрана, новее установленной; `Err` — причина `failed`.
     pub(super) target: Result<Version, String>,
     pub(super) installed: Version,
+    /// Начало задачи по часам помощника (M8.10 §9.2.2): копии миграции `*.bak-v<N>` не раньше
+    /// него — этой задачи; оно же — `pending.started_at`.
     pub(super) since: SystemTime,
+    pub(super) started_at: String,
 }
 
 /// Шаг 1 (§5.3): задача. Запрос — прочитать и удалить, своя задача (`requested` этой версии) —
 /// сразу `downloading`; консоль — своя задача, если не идёт другая.
 pub(super) fn begin(env: &Env, args: &ApplyArgs, log: &Log) -> Result<Begun, Box<Outcome>> {
     let dir = &env.update_dir;
-    let started = SystemTime::now();
+    // часы помощника, а не `status.json` (его пишет пользователь службы, M8.10 §9.2.2); доли
+    // микросекунды отброшены — `since` не позже `started_at`
+    let started_at = fmt_ts(now());
+    let since = parse_ts(&started_at).map_or_else(|_| SystemTime::now(), SystemTime::from);
     let idle = |why: String| Err(Box::new(Outcome::Idle(why)));
     let (mut file, target_str, probed) = match &args.source {
         Source::Request => {
@@ -155,6 +161,12 @@ pub(super) fn begin(env: &Env, args: &ApplyArgs, log: &Log) -> Result<Begun, Box
                 }
             }
         }
+        // доводку `execute_in` уводит в `recover` до замка и задачи
+        Source::Recover { .. } => {
+            return Err(Box::new(Outcome::Refused(
+                "доводка — не задача обновления".into(),
+            )));
+        }
         Source::To(v) => {
             let current = env
                 .fs(|| Ok(job::read_status(dir)))
@@ -196,10 +208,6 @@ pub(super) fn begin(env: &Env, args: &ApplyArgs, log: &Log) -> Result<Begun, Box
     ) {
         return Err(Box::new(Outcome::Refused(e)));
     }
-    let since = match parse_ts(&file.status.started_at) {
-        Ok(t) => SystemTime::from(t).min(started),
-        Err(_) => started,
-    };
     let installed = match probed.map_or_else(|| probe_version(&env.exe()), Ok) {
         Ok(v) => v,
         Err(e) => {
@@ -224,5 +232,6 @@ pub(super) fn begin(env: &Env, args: &ApplyArgs, log: &Log) -> Result<Begun, Box
         target,
         installed,
         since,
+        started_at,
     })
 }

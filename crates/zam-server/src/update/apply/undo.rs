@@ -11,6 +11,7 @@ use std::time::{Duration, SystemTime};
 use zam_core::version::{TEST_VERSION_ENV, Version};
 
 use super::flow::{Helper, Stop};
+use super::pending::Phase;
 use super::probe::output_within;
 use super::signals::signal_reason;
 use super::{Outcome, ROLLBACK_DBS_LIMIT};
@@ -60,6 +61,7 @@ impl Helper<'_> {
     pub(super) fn foreign(&self, why: String, manifest: Option<&RollbackManifest>) -> Outcome {
         self.log.line(&format!("работа прекращена: {why}"));
         if let Some(m) = manifest {
+            self.phase_rolling_back();
             let (ok, notes) = self.undo(Some(m), &self.installed.clone());
             self.log.line(&format!(
                 "откат без записи хода: {}{}",
@@ -94,6 +96,7 @@ impl Helper<'_> {
         if let Err(why) = wrote {
             return self.foreign(why, manifest);
         }
+        self.phase_rolling_back();
         let (ok, notes) = self.undo(manifest, &installed);
         let tail = join_notes(&notes);
         if ok {
@@ -105,6 +108,14 @@ impl Helper<'_> {
             let e = format!("откат не удался{tail}; причина обновления: {reason}");
             self.log.line(&format!("failed: {e}"));
             self.finish(JobState::Failed, None, Some(e))
+        }
+    }
+
+    /// Шаг `rolling_back` записи о намерении — до отката (M8.10 §9.2.2); сбой записи откат не
+    /// останавливает — только строка журнала.
+    fn phase_rolling_back(&self) {
+        if let Err(e) = self.phase(Phase::RollingBack) {
+            self.log.line(&e);
         }
     }
 
@@ -135,6 +146,7 @@ impl Helper<'_> {
                 Ok(()) => self.log.line("прежние файлы возвращены"),
                 Err(e) => {
                     files_ok = false;
+                    self.progress().mixed = true;
                     notes.push(e.to_string());
                 }
             }
@@ -171,7 +183,7 @@ impl Helper<'_> {
     /// --to v<N> [--system v<M>] --yes` **новым** бинарником каталога установки (до возврата
     /// файлов), рабочий каталог — каталог установки; Linux от root — с uid/gid владельца каталога
     /// данных. Копий нет — `None`. Копии баз пользователей разных схем — ошибка (откат вручную).
-    fn rollback_dbs(&self) -> Result<Option<String>, String> {
+    pub(super) fn rollback_dbs(&self) -> Result<Option<String>, String> {
         let data = &self.env.data_dir;
         let (users, system) = self
             .env
@@ -279,6 +291,7 @@ impl Helper<'_> {
                 let to = job::shown(&self.job().status.to);
                 let message = format!("откат {to} → {}: {why}", self.installed);
                 let _ = self.job().write(JobState::RollingBack, Some(message), None);
+                self.phase_rolling_back();
                 let (ok, n) = self.undo(Some(&m), &self.installed.clone());
                 notes.extend(n);
                 notes.push(if ok {

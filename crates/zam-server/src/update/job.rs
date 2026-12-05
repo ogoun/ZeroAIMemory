@@ -468,20 +468,7 @@ impl Setup {
     /// и особыми символами — в кавычках ([`quote_arg`]).
     pub fn install_command(&self, kind: ModeKind, name: &str) -> String {
         let windows = kind == ModeKind::Windows;
-        let exe = self.exe.clone().unwrap_or_else(|| {
-            PathBuf::from(if windows {
-                "zam-server.exe"
-            } else {
-                "zam-server"
-            })
-        });
-        let config = self.config.clone().unwrap_or_else(|| {
-            if windows {
-                exe.parent().unwrap_or(Path::new("")).join("config.toml")
-            } else {
-                PathBuf::from("/etc/zeroaimemory/config.toml")
-            }
-        });
+        let (exe, config) = self.exe_and_config(windows);
         let q = |p: &Path| quote_arg(&p.display().to_string(), windows);
         if windows {
             let exe = q(&exe);
@@ -502,6 +489,54 @@ impl Setup {
                 quote_arg(&user, false),
                 q(&config)
             )
+        }
+    }
+
+    /// Свой exe и файл конфигурации; неизвестные — значения по умолчанию `service install`
+    /// (systemd — `/etc/zeroaimemory/config.toml`, Windows — `config.toml` рядом с exe).
+    fn exe_and_config(&self, windows: bool) -> (PathBuf, PathBuf) {
+        let exe = self.exe.clone().unwrap_or_else(|| {
+            PathBuf::from(if windows {
+                "zam-server.exe"
+            } else {
+                "zam-server"
+            })
+        });
+        let config = self.config.clone().unwrap_or_else(|| {
+            if windows {
+                exe.parent().unwrap_or(Path::new("")).join("config.toml")
+            } else {
+                PathBuf::from("/etc/zeroaimemory/config.toml")
+            }
+        });
+        (exe, config)
+    }
+
+    /// Команда доводки прерванного обновления (M8.10 §9.2.4) по режиму `kind` службы `service`:
+    /// systemd — `sudo <exe> update apply --config <c> --service <имя> --recover --restart`,
+    /// служба Windows — то же без `sudo`, из консоли администратора; консоль (и служба без
+    /// имени) — `<exe> update apply --config <c> --no-service --recover` после остановки
+    /// сервера. Пути — как у [`Self::install_command`].
+    pub fn recover_command(&self, kind: ModeKind, service: Option<&str>) -> String {
+        // консоль — по своей ОС; служба — по своему виду
+        let windows = match kind {
+            ModeKind::Windows => true,
+            ModeKind::Systemd => false,
+            ModeKind::Console => cfg!(windows),
+        };
+        let (exe, config) = self.exe_and_config(windows);
+        let q = |p: &Path| quote_arg(&p.display().to_string(), windows);
+        let head = format!("{} update apply --config {}", q(&exe), q(&config));
+        match (kind, service) {
+            (ModeKind::Systemd, Some(name)) => format!(
+                "sudo {head} --service {} --recover --restart",
+                quote_arg(name, false)
+            ),
+            (ModeKind::Windows, Some(name)) => format!(
+                "{head} --service {} --recover --restart (из консоли администратора)",
+                quote_arg(name, true)
+            ),
+            _ => format!("{head} --no-service --recover (после остановки сервера)"),
         }
     }
 
@@ -806,11 +841,13 @@ pub fn expire_stale(
                     )
                 })
                 .unwrap_or_default();
+            // M8.10 §9.2.4: помощник мог погибнуть посреди замены — команда доводки
             format!(
                 "задача обновления прервана: помощник не сообщал о ходе с {}; проверьте службу и \
-                 {}{manifest}",
+                 {}{manifest}; если обновление прервано посреди замены файлов — доведите его: {}",
                 status.updated_at,
-                dir.join(LOG_FILE).display()
+                dir.join(LOG_FILE).display(),
+                setup.recover_command(mode.kind, mode.service.as_deref())
             )
         }
     };
@@ -1123,6 +1160,19 @@ pub fn spawn_helper(dir: &Path, config: &Path, service: &str) -> io::Result<()> 
         config,
         service,
         &["--request"],
+    )
+}
+
+/// Доводка прерванного обновления сторожем службы Windows (M8.10 §9.2.6): тот же запуск, что
+/// у [`spawn_helper`], с ключами `--recover --restart` вместо `--request`.
+#[cfg(windows)]
+pub fn spawn_recover(dir: &Path, config: &Path, service: &str) -> io::Result<()> {
+    spawn_helper_from(
+        &std::env::current_exe()?,
+        dir,
+        config,
+        service,
+        &["--recover", "--restart"],
     )
 }
 
@@ -1524,11 +1574,13 @@ mod tests {
         let late = ts("2026-12-03T13:01:01Z");
         let got = expire_stale(&d, job_at(Downloading, AT), &systemd, &setup, 60, late);
         assert_eq!(got.state, Failed);
+        let recover = setup.recover_command(ModeKind::Systemd, Some("zam-x"));
         assert_eq!(
             got.error.unwrap(),
             format!(
                 "задача обновления прервана: помощник не сообщал о ходе с {AT}; проверьте службу \
-                 и {log}"
+                 и {log}; если обновление прервано посреди замены файлов — доведите его: \
+                 {recover}"
             )
         );
         assert_eq!(read_status(&d).unwrap().state, Failed);
@@ -1540,8 +1592,8 @@ mod tests {
                 .error
                 .unwrap();
             assert!(
-                e.ends_with(&format!(
-                    "; замена файлов могла начаться — прежние файлы и их опись: {}",
+                e.contains(&format!(
+                    "; замена файлов могла начаться — прежние файлы и их опись: {}; ",
                     manifest.display()
                 )),
                 "{s:?}: {e}"
@@ -1549,6 +1601,59 @@ mod tests {
         }
         // exe неизвестен — без описи
         assert_eq!(Setup::default().rollback_manifest(&d, "0.0.33"), None);
+    }
+
+    /// M8.10 §9.2.4: причина зависшей задачи (`Silent`) дополняется командой доводки по режиму:
+    /// systemd — через `sudo` с `--service <имя> --recover --restart`, служба Windows — из
+    /// консоли администратора, консоль — `--no-service --recover` после остановки сервера.
+    #[test]
+    fn expire_stale_reason_has_recover_command() {
+        let d = crate::test_util::dir_in_target("update-expire-recover");
+        let late = ts("2026-12-03T13:01:01Z");
+        let setup = setup();
+        let mode = |kind, service: Option<&str>| Mode {
+            kind,
+            service: service.map(str::to_string),
+            can_apply: kind != ModeKind::Console,
+            reason: None,
+        };
+        let head = |windows: bool| {
+            let (exe, config) = setup.exe_and_config(windows);
+            let q = |p: &Path| quote_arg(&p.display().to_string(), windows);
+            format!("{} update apply --config {}", q(&exe), q(&config))
+        };
+        assert!(head(false).starts_with("'/opt/zam dir/zam-server' update apply"));
+        for (m, want) in [
+            (
+                mode(ModeKind::Systemd, Some("zam-x")),
+                format!("sudo {} --service zam-x --recover --restart", head(false)),
+            ),
+            (
+                mode(ModeKind::Windows, Some("zam-x")),
+                format!(
+                    "{} --service zam-x --recover --restart (из консоли администратора)",
+                    head(true)
+                ),
+            ),
+            (
+                mode(ModeKind::Console, None),
+                format!(
+                    "{} --no-service --recover (после остановки сервера)",
+                    head(cfg!(windows))
+                ),
+            ),
+        ] {
+            let e = expire_stale(&d, job_at(Installing, AT), &m, &setup, 60, late)
+                .error
+                .unwrap();
+            assert!(
+                e.ends_with(&format!(
+                    "; если обновление прервано посреди замены файлов — доведите его: {want}"
+                )),
+                "{e}"
+            );
+            assert!(e.contains("--recover"), "{e}");
+        }
     }
 
     /// Итог задачи пишется так же, как ход (с повтором `rename` на занятость — Windows).

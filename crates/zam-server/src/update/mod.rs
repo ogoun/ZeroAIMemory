@@ -16,6 +16,8 @@
 //!   замена файлов с описью отката и возврат по ней; [`control`] — служба (systemd, SCM, без
 //!   службы); [`fsowner`] — помощник от root и файлы пользователя службы (права владельца
 //!   каталога данных, доверие к конфигурации и каталогу установки).
+//! - [`watch`] — сторож прерванного обновления службы Windows (M8.10 §9.2.6): помощник погиб,
+//!   запись о намерении на месте — доводка `update apply --recover --restart`.
 //!
 //! Платформа — [`zam_core::version::PLATFORM`]; сборка комплекта — [`flavor`] каталога установки
 //! (работающего сервера — [`running_flavor`]).
@@ -29,6 +31,7 @@ pub mod fsowner;
 pub mod install;
 pub mod job;
 pub mod releases;
+pub mod watch;
 
 use std::path::{Path, PathBuf};
 

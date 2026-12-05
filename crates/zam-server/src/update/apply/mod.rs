@@ -60,7 +60,16 @@
 //! журнал помощника, доверенные адреса и `/health`; `jobfile` — `status.json` своей задачи,
 //! фоновый ход и сделанное; `begin` — замок и взятие задачи; `flow` — задача целиком: шаги
 //! замены и итог; `prepare` — выпуск, загрузка, проверка, место; `undo` — откат и итог
-//! прерванной задачи.
+//! прерванной задачи; [`pending`] — запись о намерении `pending.json` (M8.10 §9.2.2);
+//! `recover` — доводка прерванного обновления `--recover` (§9.2.3–§9.2.4, §9.2.6).
+//!
+//! **Запись о намерении (M8.10 §9.2.2).** Перед шагом, после которого файлы установки или базы
+//! могут остаться смешанными (`stopping`, `replacing`, `units`, `starting`, `rolling_back`,
+//! `committed`), помощник пишет `pending.json`; после итога — удаляет (возврат файлов не удался —
+//! оставляет: доводка при следующем старте не даст службе запуститься со смешанными файлами).
+//! Любой обычный `update apply`, взяв замок, сначала доводит найденную запись. Начало задачи
+//! (`since` копий миграции) — часы помощника (`pending.started_at`), а не поле `status.json`,
+//! которое пишет пользователь службы.
 //! Публичные имена `update::apply::*` — реэкспортом отсюда. Слой `ZAM_*` конфигурации — из
 //! окружения процесса; интеграционные тесты передают своё окружение (`execute_with_env`,
 //! `run_with_env` — только с фичей `test-hooks`).
@@ -71,8 +80,10 @@ mod begin;
 mod env;
 mod flow;
 mod jobfile;
+pub mod pending;
 mod prepare;
 mod probe;
+mod recover;
 mod signals;
 mod undo;
 
@@ -90,6 +101,12 @@ pub use flow::execute;
 pub use flow::execute_with_env;
 pub use prepare::{files_size, short_of_space, space_plan};
 pub use probe::{probe_version, probe_version_until};
+#[cfg(windows)]
+pub use recover::at_service_start;
+pub use recover::{
+    EXIT_RECOVERED, RECOVER_START_LIMIT, RecoverAction, StartDecision, recover_plan, serve_block,
+    start_decision,
+};
 pub use signals::signal_name;
 
 use super::control::ServiceControl;
@@ -100,6 +117,10 @@ use env::Env;
 
 /// Замок помощника в рабочем каталоге: один помощник на установку.
 pub const LOCK_FILE: &str = "apply.lock";
+/// Тестовый шов аварии помощника **[решение исполнителя M8.10]** (только отладочная сборка):
+/// `replacing:<k>` — `abort` после k-го заменённого файла (k = число файлов — после замены всех),
+/// `starting` — после записи шага `starting`, до запуска новой версии.
+pub const TEST_CRASH_ENV: &str = "ZAM_TEST_UPDATE_CRASH";
 /// Срок пробы `zam-server --version`: 120 с (M8.9 T11, решение владельца «результат не терять из-за
 /// таймаута»): Защитник Windows проверяет только что распакованный exe (~190 МБ) при первом запуске
 /// дольше 10 с. Исправный exe отвечает сразу; зависший обнаружится через 2 мин. Пробы идут до
@@ -169,6 +190,10 @@ pub enum Source {
     Request,
     /// Версия из консоли (`--to <V>`).
     To(Version),
+    /// Доводка прерванного обновления (`--recover`, M8.10 §9.2.4): `restart` — с управлением
+    /// службой (остановка, доводка, запуск и `/health` прежней версии), `force_rollback` —
+    /// защитные строки таблицы §9.2.3 выполняют откат (только вручную).
+    Recover { restart: bool, force_rollback: bool },
 }
 
 /// Аргументы `update apply`.
@@ -202,16 +227,36 @@ pub enum Outcome {
     /// Задача не начата или прекращена (конфигурация, замок, идёт другая задача, `status.json`
     /// перехвачен) — код 1.
     Refused(String),
+    /// Доводка `--recover` выполнена или отказала до действий (M8.10 §9.2.4): итог человеку;
+    /// `consistent` — файлы установки согласованы (иначе код 1 и запись о намерении остаётся).
+    Recovered { message: String, consistent: bool },
 }
 
 impl Outcome {
-    /// Код выхода `update apply`: 0 — `done` или делать нечего, 1 — прочее.
+    /// Код выхода `update apply`: 0 — `done`, делать нечего или доводка с согласованными файлами
+    /// (M8.10 §9.2.4: код 1 юнита `-recover` не даёт службе стартовать), 1 — прочее.
     pub fn exit_code(&self) -> i32 {
         match self {
             Outcome::Job(s) if s.state == JobState::Done => 0,
             Outcome::Idle(_) => 0,
+            Outcome::Recovered { consistent, .. } => i32::from(!consistent),
             _ => 1,
         }
+    }
+}
+
+/// Замок помощника рабочего каталога `work` свободен (файла замка нет — тоже): открыть, взять
+/// без ожидания и сразу отпустить. Не прочитан — занят (не мешать тому, кто его держит).
+pub fn lock_free(work: &Path) -> bool {
+    match std::fs::File::open(work.join(LOCK_FILE)) {
+        Ok(f) => match f.try_lock() {
+            Ok(()) => {
+                let _ = f.unlock();
+                true
+            }
+            Err(_) => false,
+        },
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
     }
 }
 
@@ -258,6 +303,11 @@ fn job_status(out: Outcome) -> JobStatus {
         Outcome::Job(s) => s,
         Outcome::Idle(r) => blank(JobState::Done, Some(r), None),
         Outcome::Refused(r) => blank(JobState::Failed, None, Some(r)),
+        Outcome::Recovered {
+            message,
+            consistent: true,
+        } => blank(JobState::Done, Some(message), None),
+        Outcome::Recovered { message, .. } => blank(JobState::Failed, None, Some(message)),
     }
 }
 
@@ -360,7 +410,9 @@ pub fn cli(args: &ApplyArgs) -> i32 {
         }
         Err(msg) => {
             eprintln!("ошибка: {msg}");
-            return 1;
+            // доводка: код 1 — только несогласованные файлы установки (M8.10 §9.2.4, F3), иначе
+            // юнит `-recover` не дал бы службе стартовать из-за конфигурации
+            return i32::from(!matches!(args.source, Source::Recover { .. }));
         }
     };
     let out = execute(args, ctl.as_ref(), health.as_ref());
@@ -374,6 +426,11 @@ pub fn cli(args: &ApplyArgs) -> i32 {
         }
         Outcome::Idle(r) => println!("{r}"),
         Outcome::Refused(r) => eprintln!("ошибка: {r}"),
+        Outcome::Recovered {
+            message,
+            consistent: true,
+        } => println!("{message}"),
+        Outcome::Recovered { message, .. } => eprintln!("ошибка: {message}"),
     }
     out.exit_code()
 }

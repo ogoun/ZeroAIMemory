@@ -15,6 +15,7 @@
 #![cfg(debug_assertions)]
 mod common;
 
+use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -26,8 +27,10 @@ use std::time::{Duration, Instant};
 use common::fake_github::{FakeGithub, FakeRelease, FakeReply, REPO, sha256_hex};
 use serde_json::json;
 use zam_core::version::{PLATFORM, Version, parse};
+use zam_server::update::apply::pending::{self, Pending, Phase};
 use zam_server::update::apply::{self, ApplyArgs, Outcome, Source};
 use zam_server::update::control::{NoService, ServiceControl};
+use zam_server::update::install;
 use zam_server::update::job::{self, JobState, JobStatus};
 
 const OLD: &str = "0.0.33-m8.9";
@@ -974,9 +977,19 @@ fn apply_rollback_runs_db_rollback_for_fresh_copies() {
     let st = Stand::new("rollback-dbs", &gh);
     let users = st.data.join("users");
     std::fs::create_dir_all(&users).unwrap();
-    std::fs::write(users.join("u1.db.bak-v7"), b"not a db").unwrap();
-    std::fs::write(st.data.join("system.db.bak-v3"), b"not a db").unwrap();
-    // копия прежней задачи: старше начала этой задачи (2026-12-03T10:00:00Z)
+    // начало задачи — часы помощника (M8.10 §9.2.2), а не `started_at` из `status.json`: копии
+    // этой задачи появились бы после старта помощника — здесь `mtime` в будущем
+    let future = std::time::SystemTime::now() + Duration::from_secs(3600);
+    for p in [users.join("u1.db.bak-v7"), st.data.join("system.db.bak-v3")] {
+        std::fs::write(&p, b"not a db").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&p)
+            .unwrap()
+            .set_modified(future)
+            .unwrap();
+    }
+    // копия прежней задачи: старше начала этой задачи
     let old = users.join("u2.db.bak-v5");
     std::fs::write(&old, b"old").unwrap();
     let past = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
@@ -1220,4 +1233,459 @@ fn foreign_job_mid_step_and_refresh_units_error() {
     );
     assert!(health(&v(OLD)));
     ctl.kill();
+}
+
+// ---- M8.10 T5: запись о намерении `pending.json` и доводка `update apply --recover` ----
+
+/// SHA-256 файлов каталога установки по относительному пути, без `data/` и `.update/` — сверка
+/// «побайтно» (пустые каталоги не считаются).
+fn tree(install: &Path) -> BTreeMap<PathBuf, String> {
+    fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<PathBuf, String>) {
+        for e in std::fs::read_dir(dir).unwrap().flatten() {
+            let p = e.path();
+            let rel = p.strip_prefix(root).unwrap().to_path_buf();
+            if rel == Path::new("data") || rel == Path::new(".update") {
+                continue;
+            }
+            if e.file_type().unwrap().is_dir() {
+                walk(root, &p, out);
+            } else {
+                out.insert(rel, sha256_hex(&std::fs::read(&p).unwrap()));
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    walk(install, install, &mut out);
+    out
+}
+
+/// Сейчас — как пишет помощник (`pending.phase_at`, `started_at`).
+fn now_ts() -> String {
+    zam_store::time::fmt_ts(zam_store::time::now())
+}
+
+/// Запись о намерении задачи `job` [`OLD`] → [`NEW`] с шагом `phase`, начатой сейчас.
+fn record(phase: Phase, job: &str) -> Pending {
+    Pending {
+        format: pending::PENDING_FORMAT,
+        job: job.into(),
+        from: OLD.into(),
+        to: NEW.into(),
+        phase,
+        phase_at: now_ts(),
+        started_at: now_ts(),
+        boot_id: None,
+        rollback_dir: format!("rollback-{OLD}"),
+        service: None,
+        user: None,
+    }
+}
+
+/// `status.json` задачи `job` [`OLD`] → [`NEW`] в состоянии `state`.
+fn job_status(job: &str, state: JobState) -> JobStatus {
+    JobStatus {
+        job: job.into(),
+        from: OLD.into(),
+        to: NEW.into(),
+        state,
+        started_at: "2026-12-03T10:00:00.000000Z".into(),
+        updated_at: "2026-12-03T10:00:01.000000Z".into(),
+        message: None,
+        error: state.terminal().then(|| "снято сервером".to_string()),
+        backup: None,
+    }
+}
+
+impl Stand {
+    /// Стенд без поддельного API (доводка в сеть не ходит).
+    fn offline(name: &str) -> Stand {
+        Self::with_api(name, "https://127.0.0.1:9")
+    }
+
+    fn rollback(&self) -> PathBuf {
+        self.work().join(format!("rollback-{OLD}"))
+    }
+
+    /// Замена «как у помощника» без загрузки: маленький комплект [`NEW`] (exe — заглушка) поверх
+    /// каталога установки с описью в `rollback-<OLD>`; итог — файлы после замены.
+    fn replace_small(&self) -> BTreeMap<PathBuf, String> {
+        let stage = self.root.join("stage-small");
+        let files: Vec<PathBuf> = [
+            (exe_name().to_string(), "new exe".to_string()),
+            (format!("{}.test-version", exe_name()), NEW.to_string()),
+            ("README-install.md".into(), format!("readme {NEW}")),
+            ("deploy/models.toml".into(), "models".into()),
+        ]
+        .into_iter()
+        .map(|(rel, body)| {
+            let p = stage.join(&rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, body).unwrap();
+            PathBuf::from(rel)
+        })
+        .collect();
+        install::overlay(&stage, &files, &self.install, &self.rollback(), &|| false).unwrap();
+        tree(&self.install)
+    }
+
+    /// `update apply --recover` в процессе теста (сервер не служба).
+    fn recover(&self, force_rollback: bool) -> Outcome {
+        let mut args = self.args(Source::Recover {
+            restart: false,
+            force_rollback,
+        });
+        args.no_service = true;
+        let ctl = NoService {
+            data_dir: self.data.clone(),
+        };
+        apply::execute_with_env(&args, Vec::new(), &ctl, &|_| false)
+    }
+
+    fn log(&self) -> String {
+        std::fs::read_to_string(self.update_dir().join(job::LOG_FILE)).unwrap_or_default()
+    }
+}
+
+/// Дочерний `zam-server update apply <args>` (exe пакета, каталог установки — стенда), окружение
+/// без `ZAM_*` и `INVOCATION_ID`, плюс `extra`.
+fn child_apply(st: &Stand, args: &[&str], extra: &[(&str, &str)]) -> std::process::Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_zam-server"));
+    for (k, _) in std::env::vars().filter(|(k, _)| k.starts_with("ZAM_")) {
+        cmd.env_remove(k);
+    }
+    cmd.env_remove("INVOCATION_ID")
+        .args(["update", "apply", "--install-dir"])
+        .arg(&st.install)
+        .args(args)
+        .envs(extra.iter().copied())
+        .current_dir(&st.install)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap()
+}
+
+fn recovered(out: &Outcome) -> (&str, bool) {
+    match out {
+        Outcome::Recovered {
+            message,
+            consistent,
+        } => (message.as_str(), *consistent),
+        other => panic!("не доводка: {other:?}"),
+    }
+}
+
+/// M8.10 §9.2.1–§9.2.3: помощник погиб посреди замены после k-го файла (k = 0..n, шов
+/// `ZAM_TEST_UPDATE_CRASH=replacing:<k>` дочернего `update apply --to NEW --no-service`) —
+/// запись `replacing` на месте, заменено ровно k файлов (exe — последним: до конца замены он
+/// прежний), доводка возвращает каталог установки побайтно, задача — `failed`, запись удалена.
+#[test]
+fn crash_after_k_files_recovers_bytewise() {
+    let gh = FakeGithub::start();
+    gh.set_releases(vec![release(NEW)]);
+    // README-install.md, deploy/models.toml, файл-спутник, exe; exe комплекта — тот же отладочный
+    // бинарник, его замена байты не меняет
+    let n = 4;
+    for k in 0..=n {
+        let st = Stand::new(&format!("crash-{k}"), &gh);
+        let before = tree(&st.install);
+        let config = st.config.display().to_string();
+        let out = child_apply(
+            &st,
+            &["--config", &config, "--to", NEW, "--no-service"],
+            &[(apply::TEST_CRASH_ENV, &format!("replacing:{k}"))],
+        );
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(!out.status.success(), "k={k}: {:?}\n{err}", out.status);
+        let rec = match pending::read_pending(&st.work()) {
+            pending::Read::Trusted(p) => p,
+            other => panic!("k={k}: {other:?}\n{err}"),
+        };
+        assert_eq!(rec.phase, Phase::Replacing, "k={k}");
+        assert_eq!((rec.from.as_str(), rec.to.as_str()), (OLD, NEW));
+        let mid = tree(&st.install);
+        let changed = mid
+            .iter()
+            .filter(|(p, h)| before.get(*p) != Some(*h))
+            .count();
+        assert_eq!(changed, k.min(n - 1), "k={k}: {mid:?}");
+        assert_eq!(
+            mid.get(Path::new(exe_name())),
+            before.get(Path::new(exe_name()))
+        );
+        let got = st.recover(false);
+        let (message, consistent) = recovered(&got);
+        assert!(consistent, "k={k}: {message}\n{}", st.log());
+        assert!(message.contains("прежние файлы возвращены"), "{message}");
+        assert_eq!(got.exit_code(), 0);
+        assert_eq!(tree(&st.install), before, "k={k}");
+        let s = job::read_status(&st.update_dir()).unwrap();
+        assert_eq!(s.state, JobState::Failed, "k={k}: {s:?}");
+        assert!(!st.work().join(pending::PENDING_FILE).exists(), "k={k}");
+    }
+}
+
+/// §9.2.3, строка «`starting` / не итоговый»: откат баз новым бинарником (копии миграции не
+/// раньше `pending.started_at`), возврат файлов побайтно; без `--restart` — `failed`.
+#[test]
+fn recover_in_starting_rolls_back_dbs() {
+    let st = Stand::offline("recover-starting");
+    let before = tree(&st.install);
+    let after = st.replace_small();
+    assert_ne!(after, before);
+    let users = st.data.join("users");
+    std::fs::create_dir_all(&users).unwrap();
+    let future = std::time::SystemTime::now() + Duration::from_secs(3600);
+    for p in [users.join("u1.db.bak-v7"), st.data.join("system.db.bak-v3")] {
+        std::fs::write(&p, b"not a db").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&p)
+            .unwrap()
+            .set_modified(future)
+            .unwrap();
+    }
+    pending::write_pending(&st.work(), &record(Phase::Starting, "job-s")).unwrap();
+    job::write_status(&st.update_dir(), &job_status("job-s", JobState::Starting)).unwrap();
+    let got = st.recover(false);
+    let log = st.log();
+    let (message, consistent) = recovered(&got);
+    assert!(consistent, "{message}\n{log}");
+    assert!(
+        log.contains("откат баз: zam-server rollback --to v7 --system v3"),
+        "{log}"
+    );
+    assert_eq!(tree(&st.install), before);
+    let s = job::read_status(&st.update_dir()).unwrap();
+    assert_eq!(
+        (s.job.as_str(), s.state),
+        ("job-s", JobState::Failed),
+        "{s:?}"
+    );
+    assert!(
+        s.error
+            .unwrap_or_default()
+            .contains("прежние файлы возвращены"),
+        "{log}"
+    );
+    assert!(!st.work().join(pending::PENDING_FILE).exists());
+}
+
+/// §9.2.4: замок помощника занят — «помощник работает», код 0, запись не тронута; замок
+/// свободен — доводка (`stopping`: файлы не тронуты, итог `failed` в новом `status.json`).
+#[test]
+fn recover_lock_busy_does_nothing() {
+    let st = Stand::offline("recover-busy");
+    pending::write_pending(&st.work(), &record(Phase::Stopping, "job-b")).unwrap();
+    let lock = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(st.work().join(apply::LOCK_FILE))
+        .unwrap();
+    lock.try_lock().unwrap();
+    let got = st.recover(false);
+    assert!(
+        matches!(&got, Outcome::Idle(why) if why.contains("помощник работает")),
+        "{got:?}"
+    );
+    assert_eq!(got.exit_code(), 0);
+    assert!(st.work().join(pending::PENDING_FILE).exists());
+    assert!(job::read_status(&st.update_dir()).is_none());
+    drop(lock);
+    let got = st.recover(false);
+    let (message, consistent) = recovered(&got);
+    assert!(
+        consistent && message.contains("прервано до замены файлов"),
+        "{message}"
+    );
+    let s = job::read_status(&st.update_dir()).unwrap();
+    assert_eq!((s.job.as_str(), s.state), ("job-b", JobState::Failed));
+    assert!(!st.work().join(pending::PENDING_FILE).exists());
+    // записи нет — делать нечего
+    assert!(matches!(st.recover(false), Outcome::Idle(_)));
+}
+
+/// §9.2.3, защитная строка «`starting` / итоговый» (сервер снял задачу: новая версия могла
+/// работать часы): новая версия остаётся, ERROR с командой `--force-rollback`, `status.json`
+/// сервера не тронут, запись отложена; `--force-rollback` берёт её и откатывает.
+#[test]
+fn recover_terminal_keeps_new_version() {
+    let st = Stand::offline("recover-terminal");
+    let before = tree(&st.install);
+    let after = st.replace_small();
+    pending::write_pending(&st.work(), &record(Phase::Starting, "job-t")).unwrap();
+    let server = job_status("job-t", JobState::Failed);
+    job::write_status(&st.update_dir(), &server).unwrap();
+    let got = st.recover(false);
+    let (message, consistent) = recovered(&got);
+    assert!(consistent, "{message}");
+    assert!(message.contains("--recover --force-rollback"), "{message}");
+    assert_eq!(got.exit_code(), 0);
+    assert_eq!(tree(&st.install), after, "новая версия остаётся");
+    assert_eq!(job::read_status(&st.update_dir()), Some(server));
+    let log = st.log();
+    assert!(
+        log.contains("ошибка: ") && log.contains("--recover --force-rollback"),
+        "{log}"
+    );
+    assert!(!st.work().join(pending::PENDING_FILE).exists());
+    assert!(st.work().join(pending::HELD_FILE).exists());
+    // повтор без ключа — делать нечего (запись отложена)
+    assert!(matches!(st.recover(false), Outcome::Idle(_)));
+    // вручную: --force-rollback
+    let got = st.recover(true);
+    let (message, consistent) = recovered(&got);
+    assert!(
+        consistent && message.contains("прежние файлы возвращены"),
+        "{message}\n{}",
+        st.log()
+    );
+    assert_eq!(tree(&st.install), before);
+    assert!(!st.work().join(pending::HELD_FILE).exists());
+    assert!(!st.work().join(pending::PENDING_FILE).exists());
+    let s = job::read_status(&st.update_dir()).unwrap();
+    assert_eq!((s.job.as_str(), s.state), ("job-t", JobState::Failed));
+    assert!(
+        s.error
+            .unwrap_or_default()
+            .contains("прежние файлы возвращены")
+    );
+}
+
+/// §9.2.4: обычный `update apply --to`, взяв замок, сначала доводит запись прежней задачи
+/// (возврат файлов: проба версии установленного сервера иначе упала бы на заглушке), затем
+/// обновляет до `done`; записей не остаётся.
+#[test]
+fn ordinary_apply_recovers_pending_first() {
+    let gh = FakeGithub::start();
+    gh.set_releases(vec![release(NEW)]);
+    let st = Stand::new("recover-first", &gh);
+    let before = tree(&st.install);
+    st.replace_small();
+    pending::write_pending(&st.work(), &record(Phase::Replacing, "job-old")).unwrap();
+    let mut args = st.args(Source::To(v(NEW)));
+    args.no_service = true;
+    let ctl = NoService {
+        data_dir: st.data.clone(),
+    };
+    let got = apply::execute_with_env(&args, Vec::new(), &ctl, &|_| false);
+    let log = st.log();
+    match &got {
+        Outcome::Job(s) => assert_eq!(s.state, JobState::Done, "{s:?}\n{log}"),
+        other => panic!("{other:?}\n{log}"),
+    }
+    assert!(log.contains("доводка задачи job-old"), "{log}");
+    assert!(log.contains("прежние файлы возвращены"), "{log}");
+    assert_eq!(read(&sidecar(&st.install)).trim(), NEW);
+    assert_eq!(
+        tree(&st.install).get(Path::new(exe_name())),
+        before.get(Path::new(exe_name()))
+    );
+    assert!(!st.work().join(pending::PENDING_FILE).exists());
+}
+
+/// Review Focus 1 (§9.2.4, решение контроллера F3): код 1 у `--recover` — только если файлы
+/// установки не согласованы (повреждённая копия; запись остаётся и не даёт службе стартовать);
+/// нет записи, битая запись (отложена в `pending.json.bad`), занятый замок, нечитаемая
+/// конфигурация — код 0.
+#[test]
+fn recover_exit_codes_never_block_start() {
+    let st = Stand::offline("recover-codes");
+    let config = st.config.display().to_string();
+    let run = |config: &str| {
+        let out = child_apply(&st, &["--config", config, "--no-service", "--recover"], &[]);
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        (out.status.code(), err)
+    };
+    // записи нет
+    assert_eq!(run(&config).0, Some(0));
+    // битая запись (права те же, что у записи помощника)
+    pending::write_pending(&st.work(), &record(Phase::Units, "job-c")).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .truncate(true)
+        .open(st.work().join(pending::PENDING_FILE))
+        .unwrap()
+        .write_all(b"{ not json")
+        .unwrap();
+    let (code, err) = run(&config);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(
+        err.contains("ошибка: ") && err.contains("испорчена"),
+        "{err}"
+    );
+    assert!(st.work().join(pending::BAD_FILE).exists());
+    assert!(!st.work().join(pending::PENDING_FILE).exists());
+    // замок занят
+    pending::write_pending(&st.work(), &record(Phase::Stopping, "job-c")).unwrap();
+    {
+        let lock = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(st.work().join(apply::LOCK_FILE))
+            .unwrap();
+        lock.try_lock().unwrap();
+        assert_eq!(run(&config).0, Some(0));
+        assert!(st.work().join(pending::PENDING_FILE).exists());
+    }
+    // конфигурация не читается
+    let missing = st.root.join("нет-config.toml").display().to_string();
+    let (code, err) = run(&missing);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(err.contains("ошибка: "), "{err}");
+    // повреждённая копия — код 1, ни один файл не тронут, запись на месте
+    std::fs::remove_file(st.work().join(pending::PENDING_FILE)).unwrap();
+    let after = st.replace_small();
+    pending::write_pending(&st.work(), &record(Phase::Replacing, "job-c")).unwrap();
+    std::fs::write(st.rollback().join("README-install.md"), "испорчено").unwrap();
+    let (code, err) = run(&config);
+    assert_eq!(code, Some(1), "{err}");
+    assert!(err.contains("повреждена"), "{err}");
+    assert_eq!(tree(&st.install), after);
+    assert!(st.work().join(pending::PENDING_FILE).exists());
+}
+
+/// §9.2.6: `serve` из консоли при доверенной записи о намерении и свободном замке не стартует —
+/// текст называет шаг и команду `--recover`.
+#[test]
+fn serve_refuses_while_pending() {
+    let st = Stand::offline("serve-pending");
+    pending::write_pending(&st.work(), &record(Phase::Replacing, "job-p")).unwrap();
+    let mut cmd = Command::new(st.install.join(exe_name()));
+    for (k, _) in std::env::vars().filter(|(k, _)| k.starts_with("ZAM_")) {
+        cmd.env_remove(k);
+    }
+    let mut child = cmd
+        .env_remove("INVOCATION_ID")
+        .arg("serve")
+        .arg("--config")
+        .arg(&st.config)
+        .current_dir(&st.install)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let t = Instant::now();
+    let status = loop {
+        if let Some(s) = child.try_wait().unwrap() {
+            break s;
+        }
+        if t.elapsed() > Duration::from_secs(60) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("serve не отказал за 60 с");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let mut err = String::new();
+    std::io::Read::read_to_string(&mut child.stderr.take().unwrap(), &mut err).unwrap();
+    assert!(!status.success(), "{err}");
+    assert!(
+        err.contains("прервано на шаге replacing") && err.contains("--recover"),
+        "{err}"
+    );
 }

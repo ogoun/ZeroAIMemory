@@ -19,7 +19,9 @@ use zam_search::recall::CoverageRule;
 /// клиента (`crates/zam-cli/tests/env_literals.rs`, M7.4 §7.6 п. 7). Подмена версии отладочной
 /// сборки [`zam_core::version::TEST_VERSION_ENV`] (M8.9, решение R1) — здесь, а не в
 /// `CLIENT_ENV_VARS`: иначе тест старта с переменными клиента подменял бы серверу версию.
-pub const RESERVED_ENV: [&str; 10] = [
+/// Шов аварии помощника обновления `crate::update::apply::TEST_CRASH_ENV` (M8.10 §9.2, F2) —
+/// тоже здесь: тест передаёт его дочернему `update apply`.
+pub const RESERVED_ENV: [&str; 11] = [
     "ZAM_ADMIN_PASSWORD",
     "ZAM_URL",
     "ZAM_TOKEN",
@@ -30,6 +32,7 @@ pub const RESERVED_ENV: [&str; 10] = [
     "ZAM_VCRUNTIME_DLL",
     "ZAM_VC_CRT_DIR",
     zam_core::version::TEST_VERSION_ENV,
+    crate::update::apply::TEST_CRASH_ENV,
 ];
 
 /// `ZAM_*` (в верхнем регистре) — не ключ конфигурации, а секрет, сборочная переменная или

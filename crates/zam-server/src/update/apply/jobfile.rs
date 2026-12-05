@@ -117,6 +117,15 @@ pub(super) fn job_file(env: &Env, status: JobStatus, log: &Log, fresh: bool) -> 
     }
 }
 
+/// `status.json`, который не пишется (доводка `--recover`, M8.10 §9.2.4): в файле другая задача
+/// или задача уже итоговая — ход и итог доводки только в журнал.
+pub(super) fn silent_job_file(env: &Env, status: JobStatus, log: &Log) -> JobFile {
+    JobFile {
+        foreign: Some("итог задачи доводкой не пишется".into()),
+        ..job_file(env, status, log, false)
+    }
+}
+
 /// Фоновый ход долгого шага: раз в [`BEAT_EVERY`](super::BEAT_EVERY) — `updated_at`;
 /// останавливается при сбросе.
 pub(super) struct Beat {
@@ -144,6 +153,8 @@ pub(super) struct Progress {
     pub(super) recovering: bool,
     /// Итог записан.
     pub(super) finished: bool,
+    /// Возврат прежних файлов не удался: запись о намерении остаётся (M8.10 §9.2.2).
+    pub(super) mixed: bool,
 }
 
 #[cfg(test)]
