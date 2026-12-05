@@ -6,6 +6,7 @@
 //! Таймаут остановки службы — одна величина [`stop_timeout`] для юнита, SCM и проверки при
 //! старте (R4, §4.3).
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::RunMode;
@@ -56,6 +57,56 @@ impl ServiceError {
     }
 }
 
+/// Предел запуска службы Windows не меньше этого (M8.9 T11): загрузка модели с HDD, CUDA,
+/// перенарезка и миграция баз после обновления.
+pub const START_LIMIT_MIN: Duration = Duration::from_secs(1800);
+/// Запас предела запуска службы над `[update] start_timeout_s`: помощник обновления ждёт `/health`
+/// новой версии до `start_timeout_s` — сторожевой таймер службы не должен снять её раньше.
+pub const START_LIMIT_SLACK: Duration = Duration::from_secs(60);
+
+/// Предел запуска службы Windows (`StartPending`) по `[update] start_timeout_s`:
+/// `max(START_LIMIT_MIN, start_timeout_s + START_LIMIT_SLACK)` (M8.9 T11): долгая миграция после
+/// обновления не упирается в предел службы раньше, чем помощник перестанет ждать `/health`.
+pub fn start_limit(start_timeout_s: u64) -> Duration {
+    START_LIMIT_MIN.max(Duration::from_secs(start_timeout_s).saturating_add(START_LIMIT_SLACK))
+}
+
+/// Дочерние процессы — в своей группе (ставит помощник обновления, `update apply`; M8.9 T11).
+static OWN_GROUP: AtomicBool = AtomicBool::new(false);
+
+/// С этого момента [`prepare_child`] ставит дочерним процессам свою группу (Unix): Ctrl+C и
+/// SIGHUP терминала (обрыв SSH) бьют по группе переднего плана — по помощнику обновления,
+/// который доводит задачу сам, — а не по `systemctl` и `zam-server rollback` посреди отката.
+///
+/// Группа ставится всегда, а не только при запуске помощника из консоли (отступление от брифа,
+/// принято контроллером): под systemd (`KillMode=mixed`) SIGTERM остановки получает только сам
+/// помощник, а SIGKILL по сроку `TimeoutStopSec` systemd шлёт всей cgroup — своя группа дочерних
+/// процессов там ничего не меняет, а одно правило проще проверки терминала.
+pub fn children_in_own_group() {
+    OWN_GROUP.store(true, Ordering::SeqCst);
+}
+
+/// Подготовка дочернего процесса: после [`children_in_own_group`] — [`in_own_group`]; иначе — как
+/// есть.
+pub fn prepare_child(cmd: &mut std::process::Command) {
+    if OWN_GROUP.load(Ordering::SeqCst) {
+        in_own_group(cmd);
+    }
+}
+
+/// Своя группа процессов дочернему `cmd` (Unix): лидер новой группы (`setpgid(0, 0)`) и пустой
+/// stdin — из фоновой группы чтение терминала остановило бы процесс (SIGTTIN). Не Unix — как
+/// есть. Чистая функция: тесты проверяют её, не трогая общий флаг процесса.
+pub fn in_own_group(cmd: &mut std::process::Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0).stdin(std::process::Stdio::null());
+    }
+    #[cfg(not(unix))]
+    let _ = cmd;
+}
+
 /// Таймаут остановки службы `T = max(90, ceil(shutdown_flush_wait_ms / 1000) + 80)` с
 /// **[решение контроллера, R4]**: 80 с запаса — недоделанная пачка инференса (до 60 с),
 /// перечанковка (до 10 с), SIGTERM Qdrant (до 10 с) — плюс ожидание подтверждения WAL Qdrant.
@@ -74,6 +125,29 @@ pub fn stop_timeout_warning(actual: Duration, shutdown_flush_wait_ms: u64) -> Op
              (нужно не меньше {} с): выполните `zam-server service install` повторно",
             actual.as_secs(),
             shutdown_flush_wait_ms.div_ceil(1000),
+            need.as_secs()
+        )
+    })
+}
+
+/// Текст WARN, если срок остановки установленного юнита помощника обновления `unit` (`actual`)
+/// меньше нужного по `[update] start_timeout_s` ([`systemd::update_stop_timeout`]; M8.9 T11, раунд
+/// правок 1): поднятый `start_timeout_s` без повторного `service install` — помощник, остановленный
+/// посреди замены, не успеет откатиться до SIGKILL. `command` — полная команда `service install`
+/// (`crate::update::job::Setup::install_command`).
+pub fn update_stop_warning(
+    unit: &str,
+    actual: Duration,
+    start_timeout_s: u64,
+    command: &str,
+) -> Option<String> {
+    let need = systemd::update_stop_timeout(start_timeout_s);
+    (actual < need).then(|| {
+        format!(
+            "срок остановки помощника обновления {unit} {} с меньше нужного {} с ([update] \
+             start_timeout_s {start_timeout_s} с, откат баз до 60 мин и 5 мин запаса): \
+             остановленный посреди замены помощник не успеет откатиться — выполните {command}",
+            actual.as_secs(),
             need.as_secs()
         )
     })
@@ -106,6 +180,53 @@ pub async fn check_stop_timeout(mode: &RunMode, shutdown_flush_wait_ms: u64) {
         }
         Some(Err(e)) => tracing::debug!(error = %e, "таймаут остановки службы не определён"),
         None => {}
+    }
+}
+
+/// Проверка срока остановки юнита помощника обновления при старте (Linux; служба systemd с
+/// поставленным помощником, `job::detect_mode`): `TimeoutStopUSec` юнита `<имя>-update.service`
+/// меньше нужного — WARN [`update_stop_warning`] с полной командой `service install` (`setup` —
+/// процесса). Не служба systemd, помощника нет — проверки нет; срок не узнать — DEBUG.
+pub async fn check_update_stop_timeout(
+    mode: &RunMode,
+    start_timeout_s: u64,
+    setup: crate::update::job::Setup,
+) {
+    use crate::update::job::{self, ModeKind};
+    let mode = mode.clone();
+    // `systemctl show` не задерживает старт дольше [`PROBE_TIMEOUT`]
+    let task = tokio::task::spawn_blocking(move || {
+        let m = job::detect_mode(&mode, &setup);
+        let name = m
+            .service
+            .filter(|_| m.kind == ModeKind::Systemd && m.can_apply)?;
+        let unit = format!("{name}-update.service");
+        let actual = systemd::probe_unit_timeout(&unit);
+        Some((
+            unit,
+            actual,
+            setup.install_command(ModeKind::Systemd, &name),
+        ))
+    });
+    match tokio::time::timeout(PROBE_TIMEOUT, task).await {
+        Ok(Ok(Some((unit, Ok(actual), command)))) => {
+            match update_stop_warning(&unit, actual, start_timeout_s, &command) {
+                Some(msg) => tracing::warn!("{msg}"),
+                None => tracing::debug!(
+                    unit,
+                    secs = actual.as_secs(),
+                    "срок остановки помощника обновления достаточен"
+                ),
+            }
+        }
+        Ok(Ok(Some((unit, Err(e), _)))) => {
+            tracing::debug!(unit, error = %e, "срок остановки помощника обновления не определён");
+        }
+        Ok(_) => {}
+        Err(_) => tracing::debug!(
+            "срок остановки помощника обновления не определён: нет ответа за {} с",
+            PROBE_TIMEOUT.as_secs()
+        ),
     }
 }
 
@@ -234,6 +355,7 @@ pub fn install(a: InstallArgs) -> Result<(), ServiceError> {
             exe,
             config,
             timeout,
+            start_limit: start_limit(cfg.update.start_timeout_s),
             logs_dir: data_dir.join("logs"),
         };
         if a.print {
@@ -251,6 +373,15 @@ pub fn install(a: InstallArgs) -> Result<(), ServiceError> {
                 rw_paths.push(dir);
             }
         }
+        // M8.9 §5.1: юниты помощника обновления — рядом с юнитом службы; пользователя службы
+        // помощник при повторном `service install` берёт из юнита (`systemctl show -p User`)
+        let helper = systemd::render_update_units(
+            &a.name,
+            &exe,
+            &config,
+            &data_dir,
+            cfg.update.start_timeout_s,
+        )?;
         let unit = systemd::render_unit(&systemd::UnitParams {
             exe,
             config,
@@ -259,12 +390,20 @@ pub fn install(a: InstallArgs) -> Result<(), ServiceError> {
             timeout,
         })?;
         if a.print {
+            let (path_unit, helper_service) = systemd::update_unit_paths(&a.name);
             print!("{unit}");
+            print!("\n# --- {} ---\n{}", path_unit.display(), helper.0);
+            print!("\n# --- {} ---\n{}", helper_service.display(), helper.1);
             return Ok(());
         }
         #[cfg(unix)]
         {
-            systemd::install(&a.name, &unit, a.user.as_deref().unwrap_or(DEFAULT_USER))
+            systemd::install(
+                &a.name,
+                &unit,
+                &helper,
+                a.user.as_deref().unwrap_or(DEFAULT_USER),
+            )
         }
         #[cfg(not(unix))]
         {
@@ -365,6 +504,66 @@ mod tests {
             stop_timeout(def.qdrant.shutdown_flush_wait_ms),
             Duration::from_secs(94)
         );
+    }
+
+    /// M8.9 T11 (идея w:01M8ZWHMEHEMQR2KE7VY6WVRBA): предел запуска службы Windows —
+    /// `max(1800 с, start_timeout_s + 60 с)`; умолчание `start_timeout_s` (900) — 1800 с, верх
+    /// диапазона (7200) — 7260 с.
+    #[test]
+    fn start_limit_covers_update_wait() {
+        let s = Duration::from_secs;
+        assert_eq!(start_limit(60), s(1800));
+        assert_eq!(start_limit(900), s(1800));
+        assert_eq!(start_limit(1740), s(1800));
+        assert_eq!(start_limit(1741), s(1801));
+        assert_eq!(start_limit(7200), s(7260));
+        let def = crate::config::ServerConfig::default();
+        assert!(start_limit(def.update.start_timeout_s) > s(def.update.start_timeout_s));
+    }
+
+    /// M8.9 T11 (Приложение 1; раунд правок 1, m6): после [`in_own_group`] дочерний процесс —
+    /// лидер своей группы (pgid = pid): Ctrl+C и SIGHUP группы переднего плана терминала его не
+    /// задевают; без неё — в группе родителя. Общий флаг процесса тест не трогает.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn in_own_group_makes_group_leader() {
+        let ids = |own: bool| {
+            let mut c = std::process::Command::new("sh");
+            c.args(["-c", "echo $$ $(cut -d' ' -f5 /proc/$$/stat)"]);
+            if own {
+                in_own_group(&mut c);
+            }
+            let o = c.output().unwrap();
+            let ids: Vec<u32> = String::from_utf8_lossy(&o.stdout)
+                .split_whitespace()
+                .map(|x| x.parse().unwrap())
+                .collect();
+            assert_eq!(ids.len(), 2, "{ids:?}");
+            ids
+        };
+        let own = ids(true);
+        assert_eq!(own[0], own[1], "pgid дочернего = его pid");
+        let plain = ids(false);
+        assert_ne!(plain[0], plain[1], "без своей группы — группа родителя");
+    }
+
+    /// M8.9 T11, раунд правок 1 (m8): срок остановки юнита помощника меньше нужного по
+    /// `start_timeout_s` — WARN с полной командой `service install`; не меньше — тишина.
+    #[test]
+    fn update_stop_warning_with_install_command() {
+        let cmd = "sudo zam-server service install --name zam --user zam --config \
+                   /etc/zeroaimemory/config.toml";
+        let w = update_stop_warning("zam-update.service", Duration::from_secs(1800), 900, cmd)
+            .expect("1800 < 4800");
+        assert!(
+            w.contains("помощника обновления zam-update.service 1800 с меньше нужного 4800 с")
+                && w.contains("start_timeout_s 900 с")
+                && w.ends_with(cmd),
+            "{w}"
+        );
+        assert!(update_stop_warning("u", Duration::from_secs(4800), 900, cmd).is_none());
+        assert!(update_stop_warning("u", Duration::from_secs(4800), 901, cmd).is_some());
+        assert!(update_stop_warning("u", Duration::MAX, 7200, cmd).is_none());
     }
 
     /// Проверка при старте: WARN с командой исправления, если таймаут службы короче нужного.

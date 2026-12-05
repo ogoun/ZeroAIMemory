@@ -87,6 +87,9 @@ export default async function globalSetup(): Promise<() => Promise<void>> {
   // слабым сигналом и кандидата «возможно устарело» не делало; правило проверяют тесты сервера
   env.ZAM_WORKS__STALE_FRESH_HOURS = '0';
   env.ZAM_WORKS__CHECK = 'off';
+  // Проверка выпусков на GitHub (M8.9 §4): прогон длиннее 2 мин — без неё сервер пошёл бы на
+  // api.github.com
+  env.ZAM_UPDATE__CHECK = 'false';
   env.ZAM_WORKS__AT = new Date(Date.now() + 12 * 3_600_000).toISOString().slice(11, 16);
   const mock = await startMockModel();
   const base = `http://${lanIp()}:${port}/`;

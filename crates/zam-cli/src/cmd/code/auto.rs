@@ -18,12 +18,13 @@
 //! - **Fail-open:** любая ошибка — строка в `hooks.log`, хук продолжает работу.
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
 use super::config;
 use super::state::{SyncMark, cache_dir};
+use crate::cmd::hook::tasks::now_secs;
 use crate::cmd::hook::{Env, Flag, Settings, cache};
 
 /// Предел `packed-refs`, который хук читает построчно, байт.
@@ -45,12 +46,6 @@ fn attempt_path(root: &Path) -> PathBuf {
     cache_dir(root).join("code-auto.json")
 }
 
-fn now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
-}
-
 /// Небольшой текстовый файл; нет, больше [`READ_MAX`] или не UTF-8 — `None`.
 fn read_small(path: &Path) -> Option<String> {
     let m = std::fs::metadata(path).ok()?;
@@ -69,12 +64,12 @@ fn sha_of(s: &str) -> Option<String> {
 
 /// `HEAD` репозитория над `root` без процесса `git`: `.git/HEAD` — sha (отсоединённый) или
 /// `ref: refs/…` → файл ссылки (в каталоге worktree, затем в общем) или строка `packed-refs`.
-/// Не git, битые файлы или ссылки ещё нет (пустой репозиторий) — `None`.
+/// Не git, битые файлы или ссылки ещё нет (пустой репозиторий) — `None`. `.git` ищется над
+/// настоящим путём `root` ([`super::scan::git_marker`]), как у git: корень за точкой соединения
+/// или символической ссылкой лексически мог лежать в чужом репозитории (M8.9, волна правок
+/// стыков, W7.9).
 pub fn git_head_fast(root: &Path) -> Option<String> {
-    let dot = root
-        .ancestors()
-        .map(|d| d.join(".git"))
-        .find(|p| p.exists())?;
+    let dot = super::scan::git_marker(root)?;
     let gitdir = if dot.is_file() {
         // worktree и подмодуль: `gitdir: <путь>` (относительно каталога файла)
         let line = read_small(&dot)?;
@@ -425,6 +420,49 @@ mod tests {
         // выход за пределы `refs/` — не читается
         std::fs::write(wg.join("HEAD"), "ref: ../../etc/passwd\n").unwrap();
         assert_eq!(git_head_fast(&wt), None);
+    }
+
+    /// M8.9, волна правок стыков, W7.9: корень за точкой соединения (символической ссылкой)
+    /// лексически лежит в репозитории `repo`, а настоящий путь — в репозитории `out`: `HEAD` и
+    /// «в git» — по `out`, как у git (лексически вышел бы `HEAD` чужого `repo`). Доправка, m9:
+    /// ссылка `plain/link` из каталога без `.git` на `R/sub` — `.git` есть только у настоящего
+    /// предка `R`; репозиторий находят и `git_head_fast`, и `refs::in_git` (общий
+    /// `scan::git_marker` — `.git` именно `R`). Лексические предки выше каталога теста доходят до
+    /// `.git` самого репозитория ZeroAIMemory — `in_git` по ним тоже истинен, поэтому различие
+    /// проверяют `HEAD` и путь найденного `.git`.
+    #[test]
+    fn head_by_real_path_behind_link() {
+        let r = tmp("head-link");
+        let (sha_repo, sha_out, sha_r) = ("a".repeat(40), "b".repeat(40), "c".repeat(40));
+        for (dir, sha) in [("repo", &sha_repo), ("out", &sha_out), ("R", &sha_r)] {
+            let g = r.join(dir).join(".git");
+            std::fs::create_dir_all(&g).unwrap();
+            std::fs::write(g.join("HEAD"), format!("{sha}\n")).unwrap();
+        }
+        for d in ["out/proj", "R/sub", "plain"] {
+            std::fs::create_dir_all(r.join(d)).unwrap();
+        }
+        let (link, plain_link) = (r.join("repo/link"), r.join("plain/link"));
+        let dir_link = super::super::scan::tests::dir_link;
+        // на Windows точка соединения создаётся без прав администратора — не вышло — ошибка
+        let linked =
+            dir_link(&r.join("out/proj"), &link) && dir_link(&r.join("R/sub"), &plain_link);
+        assert!(linked || !cfg!(windows), "ссылка каталога не создана");
+        if !linked {
+            eprintln!("SKIP head_by_real_path_behind_link: ссылку создать не удалось");
+            return;
+        }
+        assert_eq!(git_head_fast(&link), Some(sha_out));
+        assert_eq!(git_head_fast(&r.join("repo")), Some(sha_repo));
+        assert!(crate::cmd::refs::in_git(&link));
+        // `.git` только у настоящего предка
+        assert!(!r.join("plain/.git").exists() && !r.join(".git").exists());
+        assert_eq!(git_head_fast(&plain_link), Some(sha_r));
+        assert_eq!(
+            super::super::scan::git_marker(&plain_link),
+            Some(super::super::scan::real_dir(&r.join("R")).join(".git"))
+        );
+        assert!(crate::cmd::refs::in_git(&plain_link));
     }
 
     #[test]

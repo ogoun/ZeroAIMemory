@@ -235,6 +235,9 @@ type Pair = (Option<String>, Option<String>);
 /// Ключ строки адреса сервера в CLAUDE.md/AGENTS.md/CLAUDE.local.md.
 pub const URL_KEY: &str = "ZeroAIMemoryUrl";
 
+/// Переменная окружения адреса сервера (сильнее файлов настроек, слабее `--url`).
+pub const URL_ENV: &str = "ZAM_URL";
+
 /// Ключ и значение строки настроек `Ключ=значение` (допускаются `- `, `*`, обратные кавычки
 /// вокруг и пробелы у `=`; значение без кавычек, может быть пустым). Одно правило для поиска
 /// настроек и для `zam init`, который вырезает и пишет строку адреса (M6.6 §10.1).
@@ -278,7 +281,7 @@ fn parse_md_parts(text: &str) -> (Pair, Pair) {
 /// своего; токены — по адресу сервера `[servers."<адрес>"]`. Прежний `token` верхнего уровня
 /// принадлежит `url` верхнего уровня, а без `url` (ключ без адреса) — любому адресу, пока записей
 /// `[servers]` с токеном нет (как в 0.0.13-m6.6). Прочие секции файла (`[hooks]`, `[code]`) читают
-/// свои модули.
+/// свои модули; `[update]` — [`home_update_auto`].
 #[derive(serde::Deserialize, Default)]
 struct HomeConfig {
     url: Option<String>,
@@ -344,6 +347,45 @@ impl HomeConfig {
     }
 }
 
+/// Путь домашнего конфига `~/.zeroaimemory/config.toml`.
+fn home_config_path(home: &Path) -> PathBuf {
+    home.join(".zeroaimemory").join("config.toml")
+}
+
+/// Домашний конфиг `path`, разобранный в `T`: нет файла (или он больше [`MAX_FILE`]) —
+/// `T::default()`; не читается или не разбирается — ошибка с путём. BOM в начале файла допустим
+/// (fix round 3). Один разбор на поиск настроек ([`resolve`]) и секции клиента
+/// ([`home_update_auto`]).
+fn read_home_config<T: serde::de::DeserializeOwned + Default>(path: &Path) -> Result<T, String> {
+    match read_limited(path) {
+        Read::Skip => Ok(T::default()),
+        Read::Failed(e) => Err(format!("не удалось прочитать {}: {e}", path.display())),
+        Read::Text(t) => toml::from_str(t.strip_prefix('\u{feff}').unwrap_or(&t))
+            .map_err(|e| format!("не удалось разобрать {}: {}", path.display(), e.message())),
+    }
+}
+
+/// Секция `[update]` домашнего конфига (M8.9 §6.3).
+#[derive(serde::Deserialize, Default)]
+struct HomeUpdate {
+    #[serde(default)]
+    update: UpdateSection,
+}
+
+#[derive(serde::Deserialize, Default)]
+struct UpdateSection {
+    /// Автообновление `zam` при старте сессии агента; нет ключа — включено.
+    auto: Option<bool>,
+}
+
+/// `[update] auto` в `~/.zeroaimemory/config.toml` (M8.9 §6.3): нет файла, секции или ключа —
+/// `None`; файл не читается или не разбирается (в том числе `auto` — не `true`/`false`) —
+/// ошибка с путём. Поиск настроек ([`resolve`]) секцию не читает: ошибка в ней выключает только
+/// чтение этого ключа, а не команды `zam`.
+pub fn home_update_auto(home: &Path) -> Result<Option<bool>, String> {
+    read_home_config::<HomeUpdate>(&home_config_path(home)).map(|c| c.update.auto)
+}
+
 /// Адрес сервера для сравнения и ключа `[servers."<адрес>"]` домашнего конфига (M7 §4.4): без
 /// пробелов по краям и `/` в конце, схема и хост — в нижнем регистре; userinfo, порт, путь и
 /// запрос — как есть. Строка без `://` — только без пробелов и `/` в конце.
@@ -379,10 +421,10 @@ pub fn resolve(
             value: v,
             source: Source::Flag,
         });
-    } else if let Some(v) = get_env("ZAM_URL") {
+    } else if let Some(v) = get_env(URL_ENV) {
         r.url = Some(Found {
             value: v,
-            source: Source::Env("ZAM_URL"),
+            source: Source::Env(URL_ENV),
         });
     }
     if let Some(v) = nonempty(flags.token.as_deref()) {
@@ -429,16 +471,8 @@ pub fn resolve(
     // 4. ~/.zeroaimemory/config.toml: адрес — `url`; токен — только найденного адреса (M7 §4.4),
     //    токен другого сервера на этот не отправляется
     if r.url.is_none() || r.token.is_none() {
-        let path = home.join(".zeroaimemory").join("config.toml");
-        let cfg: HomeConfig = match read_limited(&path) {
-            Read::Skip => HomeConfig::default(),
-            Read::Failed(e) => {
-                return Err(format!("не удалось прочитать {}: {e}", path.display()));
-            }
-            // BOM в начале файла (fix round 3)
-            Read::Text(t) => toml::from_str(t.strip_prefix('\u{feff}').unwrap_or(&t))
-                .map_err(|e| format!("не удалось разобрать {}: {}", path.display(), e.message()))?,
-        };
+        let path = home_config_path(home);
+        let cfg: HomeConfig = read_home_config(&path)?;
         if r.url.is_none()
             && let Some(value) = nonempty(cfg.url.as_deref())
         {
@@ -980,6 +1014,28 @@ mod tests {
         assert!(e.contains(&cfg.display().to_string()), "{e}");
         // отсутствие файла — не ошибка
         assert!(resolve(&Flags::default(), &[], &root, &root.join("nohome")).is_ok());
+    }
+
+    /// M8.9 §6.3: `[update] auto` домашнего конфига — тем же разбором, что поиск настроек; ошибка
+    /// в секции (не `bool`) не ломает поиск адреса.
+    #[test]
+    fn home_update_auto_section() {
+        assert_eq!(home_update_auto(&tmp("upd-none").join("home")), Ok(None));
+        let (_, home, _) = home_with("upd-nosec", "url = \"http://h\"\n");
+        assert_eq!(home_update_auto(&home), Ok(None));
+        let (_, home, _) = home_with("upd-off", "\u{feff}[update]\nauto = false\n");
+        assert_eq!(home_update_auto(&home), Ok(Some(false)));
+        let (_, home, _) = home_with("upd-on", "[update]\nauto = true\n");
+        assert_eq!(home_update_auto(&home), Ok(Some(true)));
+        let (root, home, cfg) =
+            home_with("upd-bad", "url = \"http://h\"\n[update]\nauto = \"no\"\n");
+        let e = home_update_auto(&home).unwrap_err();
+        assert!(e.contains(&cfg.display().to_string()), "{e}");
+        let r = resolve(&Flags::default(), &[], &root, &home).unwrap();
+        assert_eq!(r.url.unwrap().value, "http://h");
+        let (_, home, cfg) = home_with("upd-broken", "[update\n");
+        let e = home_update_auto(&home).unwrap_err();
+        assert!(e.contains(&cfg.display().to_string()), "{e}");
     }
 
     #[test]

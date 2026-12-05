@@ -2,8 +2,9 @@
 //! задачи 8, M-3): частота слов ошибки среди insight считается на каждый запрос, поэтому замер —
 //! на синтетическом корпусе ≈ 2 000 insight и ≈ 10 000 прочих чанков (1 000 заметок по 10
 //! разделов). Ошибки — все случаи `post_tool` набора `eval/hints.toml`, три прохода после
-//! прогревочного; срок сбора — `recall.timeout_ms` по умолчанию (200 мс). Это замер, а не
-//! проверка (числа — в журнал этапа), поэтому `#[ignore]` и release:
+//! прогревочного; срок сбора — 200 мс (`recall.timeout_ms` задан явно, как у прежних замеров:
+//! числа сравнимы; умолчание с M8.9 — 2000 мс). Это замер, а не проверка (числа — в журнал
+//! этапа), поэтому `#[ignore]` и release:
 //! `cargo test --release -p zam-server --test post_tool_cost -- --ignored --nocapture`.
 mod common;
 
@@ -159,7 +160,8 @@ fn errors() -> Vec<String> {
 #[tokio::test]
 #[ignore = "замер на большом корпусе: release, --ignored --nocapture"]
 async fn post_tool_cost_large_solution() {
-    let a = api("post-tool-cost", |_| {}).await;
+    // срок прежних замеров (умолчание до M8.9): числа сравнимы
+    let a = api("post-tool-cost", |c| c.recall.timeout_ms = 200).await;
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
     let t0 = Instant::now();
     for i in 0..INSIGHTS {

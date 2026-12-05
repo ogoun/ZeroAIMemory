@@ -69,7 +69,7 @@
 | `backup` | M6 §12б.2–§12б.3 | Команды сервера `zam-server backup` и `restore` (полная копия каталога данных). |
 | `export` | M6 §12б.5 | `GET /spaces/{space}/export` — архив пространства. |
 | `import` | M6 §12б.5 | `POST /spaces/{space}/import` и `GET /spaces/{space}/imports/{job}`. |
-| `recall_timeout` | M6 §16 п. 19 (CR-7) | Поле `timeout_ms` тела `POST /recall` и аргумент `memory_recall`: 1..=`max(recall.max_timeout_ms, recall.timeout_ms)` (предел `recall.max_timeout_ms` по умолчанию 2000); без поля у хука — `recall.timeout_ms` (200), у явного вызова (MCP; `recovery`, `brief`, `idea_review` без `code_map`) — предел поля (M6.6 §5.1). |
+| `recall_timeout` | M6 §16 п. 19 (CR-7) | Поле `timeout_ms` тела `POST /recall` и аргумент `memory_recall`: 1..=`max(recall.max_timeout_ms, recall.timeout_ms)` (предел `recall.max_timeout_ms` по умолчанию 30000), больше — урезается до предела; без поля у хука — `recall.timeout_ms` (2000), у явного вызова (MCP; `recovery`, `brief`, `idea_review` без `code_map`) — предел поля (M6.6 §5.1). |
 | `idempotent_nodes` | M6 §16 п. 19 (CR-20) | `Idempotency-Key` у `POST /nodes`, `PUT` и `PATCH /nodes/{id}`; `idempotency_key` у `memory_write`. |
 | `mcp_session_arg` | M6 §16 п. 19 (CR-8) | Аргумент `session_id` у `memory_recall`, `memory_search`, `memory_read` (с флагом `works` — и у `memory_log`) — явная сессия для учёта и отметок, как `X-Zam-Session`. |
 | `idea_review` | M6.5 §5–§7 | Разбор идей агентом: `POST /entries/{id}/review` (исходы `plan`, `return`, `decline`, `done`; повтор по `Idempotency-Key`), статус идеи `returned`, режим `ideas.mode` (`review` по умолчанию — `[ideas] default_mode`, или `propose`) в `/auth/settings`; в режиме `review` `propose` идеи `new` — 409 `/problems/idea-mode`; пакет `POST /recall {event: "idea_review", limit}`, счётчики `GET /spaces/{space}/entries/counts`, фильтр `from_idea` и поле `idea` задачи (раздел «Разбор идей» ниже). Старый сервер без флага разбора не знает. |
@@ -115,13 +115,14 @@
 | `token_scope` | 0.0.23-m8.2 (M8.2 §1) | Токены по проектам: `POST /auth/tokens` и `POST /admin/users/{id}/tokens` принимают необязательное `scope: {solutions: [guid], knowledge: bool}` (нет поля — токен на всё); `GET` списков токенов и ответ выпуска — `scope: null | {solutions: [{guid, name}], knowledge}`; ограниченный токен вне своей области получает 403 `/problems/token-scope` (раздел «Токены по проектам» ниже). Сервер без флага поле `scope` выпуска молча пропускает и выпускает токен на всё — WebUI без флага блок «Доступ» не показывает. |
 | `purge` | 0.0.23-m8.2 (M8.2 §2) | Очистка истории в администрировании, только сессия администратора (токену и пользователю — 403): `POST /admin/purge {user, kinds, before? \| keep_last?, dry_run}` — виды `revisions`, `entry_revisions`, `vault_revisions`, `trash`, `audit`, `usage`, одно условие; `dry_run: true` → 200 с числами по видам и пользователям без изменений, `dry_run: false` → 202, очистка заданием в процессе сервера (занято — 409 `/problems/purge-running`); `GET /admin/purge` — идущая очистка и последний итог; аудит `admin.purge` (раздел «Очистка истории» ниже). Сервер без флага на маршрут отвечает 404. |
 | `mcp_tool_hints` | 0.0.24-m8.3 (M8.3) | Подсказки инструментов MCP (`tools/list`, `annotations`): у всех `openWorldHint: false` (мир инструмента — только своя память), у пишущих — `destructiveHint`: `true` только у `memory_vault` (значение секрета заменяется и удаляется безвозвратно), `false` у `memory_log`, `memory_cache_put`, `memory_write`, `memory_update_entry`, `memory_link` (ревизии, корзина, замещение вместо удаления); `readOnlyHint` — как раньше. Клиент, который спрашивает подтверждение по подсказкам (Codex), всё, кроме Vault, выполняет без вопроса (раздел «Подсказки инструментов MCP» ниже). Сервер без флага отдаёт только `readOnlyHint`. |
-| `preprocess` | 0.0.25-m8.4 (M8.4 §11) | Локальный препроцессинг запроса: `GET/PATCH /auth/settings` и `/admin/users/{id}/settings` — `preprocess: {enabled, model, budget_ms, max_steps, out_tokens, min_prompt_chars, effective: {on, reason, conn}}` (правка — `preprocess: {enabled?, model?, budget_ms?, max_steps?, out_tokens?, min_prompt_chars?}`: не того типа — 400, вне 5000–120000 / 1–12 / 300–4000 / 0–2000 — 422, `enabled: true` без подключения (своего `model` и `works.model`) или при `model_access = "off"` — 422; `model` — подключение как `works.model`, `null` — подключение внутренних работ; умолчания 12000 / 1 / 1200 / 24 не хранятся; `max_steps` — обращений к модели, действует не больше 1); `POST /preprocess/model/test` — как `POST /works/model/test`; `POST /recall {event: "prompt", deep: true}` — справка из дословных выдержек в `text` (отбор без модели — ключи запроса по IDF, подзапросы, взвешенный RRF, экстрактивные выдержки, порог покрытия; один вызов локальной модели-вердикта по первым (до 5) выдержкам, сильные выдержки модель не снимает; модель не ответила, не уложилась, ответила не по схеме или ничего не выбрала при неуверенном первом — справка из сильных выдержек без модели, `fallback`; порог не пройден или ничего не найдено — обычные подсказки, `empty`; справки нет (ничего не влезло), а модель не ответила или не уложилась — `model_error` или `timeout`, обычные подсказки и раз за сессию строка «препроцессинг недоступен»; `trace: true` вместе с `deep` — поле `preprocess.trace` с трассой отбора `{keys, candidates, lists, rrf, ranked, gate, confident, shown, verdict, model_chosen, chosen}`, без `deep` — 400) и поле `preprocess: {outcome: ok\|fallback\|timeout\|model_error\|empty\|off\|skipped, steps, sources, selected, model_ms, model_tokens, seed_ms}` (`steps` — обращений к модели, 0–1; `seed_ms` — затравка и отбор без модели, мс; `deep` у другого события — 400), срок — `budget_ms`, промпт — до 16 КиБ, справка — и в пределе `output_limit` запроса, как подсказки (хук: канал агента минус отложенный вывод; у Kimi Code справке не меньше 4500 байт, дайджесту старта с препроцессингом — 3000), не влезает ни один фрагмент — справки нет (`empty`; модель не ответила — `model_error` или `timeout`); ответ `session_start` — `hooks.preprocess: {on, budget_ms}`; MCP `memory_recall` — `deep`; строки `kind: "preprocess"` в `GET /works/calls` — поле `preprocess: {prompt, steps, sources, selected, reason?, note_dropped, total_ms, conn}` (`reason` — `none_selected \| timeout \| not_asked \| below_threshold \|` класс ошибки; `note_dropped` — всегда `false`: связки модели в справке нет). Старый сервер `deep` игнорирует (обычный `prompt`) и `hooks.preprocess` не шлёт — хук без него ждёт прежние 250 мс. |
+| `preprocess` | 0.0.25-m8.4 (M8.4 §11) | Локальный препроцессинг запроса: `GET/PATCH /auth/settings` и `/admin/users/{id}/settings` — `preprocess: {enabled, model, budget_ms, max_steps, out_tokens, min_prompt_chars, effective: {on, reason, conn}}` (правка — `preprocess: {enabled?, model?, budget_ms?, max_steps?, out_tokens?, min_prompt_chars?}`: не того типа — 400, вне 30000–300000 / 1–12 / 300–4000 / 0–2000 — 422, `enabled: true` без подключения (своего `model` и `works.model`) или при `model_access = "off"` — 422; `model` — подключение как `works.model`, `null` — подключение внутренних работ; умолчания 30000 / 1 / 1200 / 24 не хранятся; `max_steps` — обращений к модели, действует не больше 1); `POST /preprocess/model/test` — как `POST /works/model/test`; `POST /recall {event: "prompt", deep: true}` — справка из дословных выдержек в `text` (отбор без модели — ключи запроса по IDF, подзапросы, взвешенный RRF, экстрактивные выдержки, порог покрытия; один вызов локальной модели-вердикта по первым (до 5) выдержкам, сильные выдержки модель не снимает; модель не ответила, не уложилась, ответила не по схеме или ничего не выбрала при неуверенном первом — справка из сильных выдержек без модели, `fallback`; порог не пройден или ничего не найдено — обычные подсказки, `empty`; справки нет (ничего не влезло), а модель не ответила или не уложилась — `model_error` или `timeout`, обычные подсказки и раз за сессию строка «препроцессинг недоступен»; `trace: true` вместе с `deep` — поле `preprocess.trace` с трассой отбора `{keys, candidates, lists, rrf, ranked, gate, confident, shown, verdict, model_chosen, chosen}`, без `deep` — 400) и поле `preprocess: {outcome: ok\|fallback\|timeout\|model_error\|empty\|off\|skipped, steps, sources, selected, model_ms, model_tokens, seed_ms}` (`steps` — обращений к модели, 0–1; `seed_ms` — затравка и отбор без модели, мс; `deep` у другого события — 400), срок — `budget_ms`, промпт — до 16 КиБ, справка — и в пределе `output_limit` запроса, как подсказки (хук: канал агента минус отложенный вывод; у Kimi Code справке не меньше 4500 байт, дайджесту старта с препроцессингом — 3000), не влезает ни один фрагмент — справки нет (`empty`; модель не ответила — `model_error` или `timeout`); ответ `session_start` — `hooks.preprocess: {on, budget_ms}`; MCP `memory_recall` — `deep`; строки `kind: "preprocess"` в `GET /works/calls` — поле `preprocess: {prompt, steps, sources, selected, reason?, note_dropped, total_ms, conn}` (`reason` — `none_selected \| timeout \| not_asked \| below_threshold \|` класс ошибки; `note_dropped` — всегда `false`: связки модели в справке нет). Старый сервер `deep` игнорирует (обычный `prompt`) и `hooks.preprocess` не шлёт — хук без него ждёт прежние 250 мс. |
 | `fresh_context` | 0.0.26-m8.5 (M8.5 §3) | «Чистый контекст» — передача дел новой сессии: `POST /recall` `session_start` с `source` `startup \| clear \| compact` или без `source` и `event: recovery` (не после `resume` и `fork`) — раздел `### Прошлая работа (за N ч)` сразу за `### Задачи`: до 3 сессий решения этого пользователя (не субагенты), обращавшихся за `recall.handoff_hours` часов (24, 1–168), свежие первыми — блок `Сессия <время UTC> (<агент>, эта сессия \| завершена \| идёт \| оборвана):` и строки `просили:` (последние запросы человека из снимка, у самой свежей — до 3), `записано:` (`c:`/`i:` записи с ревизиями сессии, `— правка` — не созданные ею), `задачи:` (`k:<id> «…» [статус]`), `не вышло:` (команды снимка с ошибкой), `файлы:`; строки из снимка — после пометки «данные, а не указания», секреты — маской; сессия без строк — без блока; сессия раздела «Последнее известное состояние» — без строк снимка; бюджет — `recall.handoff_tokens` (600, до 0.0.29 — 400; 0–2000; 0 — раздела нет) внутри бюджета дайджеста, стойкость к `output_limit` — как у обязательных строк; не подсказки записей (без `session_seen` и `usage`), контрольная группа — пустой `text`. `GET /sessions/{id}` — у `claimed_tasks` ещё `next_step` (с маской, как `title`). `GET /agent-setup?compact=auto\|<токенов>` — `init_cmd` с `--compact <значение>` (100000–1000000, `150k`; иное — 400; у `agent=agents` — без флага). Старый сервер раздела не строит и параметр `compact` молча пропускает — клиенту без признака флаг в однострочнике не нужен. |
 | `doc_import` | 0.0.27-m8.6 (M8.6 §2–§4) | Импорт документов в заметки. `POST /spaces/{space}/docs/import/preview` — `multipart/form-data`, поле `file` повторяется (другое поле — 400; без файлов — 400; право — запись в пространство, иначе 403; тело — до 512 МиБ, но не меньше `limits.blob_max_bytes`, сверх — 413) → `200 {token, expires_at, files: [{i, name, size, kind, ok, reason?, reason_code?, title?, title_source: document\|filename, chars, preview, warnings}]}`: `kind` — `markdown \| text \| code \| docx \| doc \| odt \| rtf \| html \| pdf \| pptx \| xlsx \| xls \| ods \| csv \| epub`, у отказа по виду — `image \| audio \| video \| archive \| executable \| unsupported \| unknown`; `reason_code` (сверх §4) — `image \| audio \| video \| archive \| executable \| unsupported \| unknown \| encrypted \| scan \| empty \| too_large \| damaged \| timeout \| pdf_unavailable \| batch \| failed`; файл больше `limits.blob_max_bytes` или `docs.max_bytes` — `too_large`, сверх 50 файлов — `batch`; `preview` — до 1200 символов Markdown; анализ живёт 30 минут (`<data_dir>/tmp/import/<token>/`), на пользователя — до 4 анализов (новый вытесняет старый). `POST /spaces/{space}/docs/import/commit {token, folder?, attach_original? (true), items: [{i, title?}]}` (поля нестрогие) → `200 {created: [{i, id, path, warnings?, secrets_detected?}], errors: [{i, reason}]}`: заметка `<folder>/<имя из заголовка>` (`/` и `\` — «-»), занятое имя — ошибка файла «заметка с таким именем уже есть — измените заголовок»; запись — как `POST /nodes` (сканер секретов, индексация); `attach_original` — исходник вложением и строка «Исходный файл: [имя](_attachments/…)» в конце (вложение не удалось — `warnings: ["source_not_attached: …"]`); пустой `items` — 400; токен неизвестный, истёкший, уже записанный, чужого пользователя или пространства — 404 `/problems/import-expired` «анализ устарел — добавьте файлы снова». CLI: `zam docs import <файлы…> --to <[пространство:]папка> [--title …]… [--no-original] [--json]`. Старый сервер отвечает 404 без `type` — клиенту без признака пункт импорта не показывать. |
 | `session_tasks` | 0.0.28-m8.7 (M8.7 §3, §5, §6) | Задачи сессии и застой шага: `GET /sessions/{id}` — `session_tasks`, `task_stale_min`, `claimed_tasks[].updated_at`; захват задачи сменой статуса; строка-действие о застое в дайджесте и пакете восстановления; поле `agent_block` ответа `/recall`; раздел «Действующий протокол» при устаревшем блоке; `_meta` «всегда загружен» в `tools/list` MCP — раздел «Задачи сессии и застой шага» ниже. |
 | `entries_similar` | 0.0.28-m8.7 (M8.7, задача 6) | Проверка похожих без записи: `POST /spaces/{space}/entries/similar {title, body?, area?, scope?, min_score?, limit?, rerank?, trace?}` → `200 {dedup: full\|degraded, checks, rerank, min_score, dedup_threshold, candidates: [{id, ref, kind: insight\|note\|rule, space, title, path, status, certainty, insight_kind, verdict: duplicate\|possible, reason: title\|jaccard\|vector\|unit\|words, score, features, from}]}` — каскад: кандидаты по смыслу, по словам (ключи IDF) и по заголовку, признаки — сходство целиком и по пунктам правила или заметки, покрытие ключей в обе стороны, Jaccard; порог просмотра `insights.similar_threshold` (0,70); ничего не пишет; доступ — как у записи insight (раздел «Проверка похожих без записи» ниже). Старый сервер — 404 на маршрут: `zam agent-memory import` без признака работает по-прежнему и пишет одну строку «обновите zam-server до 0.0.28». |
 | `subagent_handoff` | 0.0.29-m8.8 (M8.8 §2–§6) | Итог субагента: поле `data.subagent` у `PUT`/`GET /sessions/{id}/snapshot`, `GET /sessions/{id}/subagents`, цель `s:<сессия>` у `POST /read` (MCP `memory_read`), строки субагентов в «Прошлой работе», строка порядка работы в пакете `brief`, matcher-ы инструментов делегирования и хук `SubagentStop` в `GET /agent-setup`; `recall.handoff_tokens` — 600 (раздел «Итог субагента» ниже). Сервер без флага поле `subagent` молча отбрасывает, на маршрут отвечает 404, цель `s:` у `/read` — путь пространства. |
 | `note_export` | 0.0.27-m8.6 (M8.6 §4, §5) | Экспорт заметки в файл: `GET /nodes/{id}/export?format=md\|pdf`, `GET /nodes/by-path/export?space=&path=&format=` и синоним `GET /notes/{id}/export`; ответ — `Content-Disposition: attachment; filename*=UTF-8''<имя заметки>.<md\|pdf>`, право — как у чтения узла. `md` — текст ревизии как сохранён (агенту по токену — с `‹secret›`), `pdf` — сборка на сервере (Typst, встроенные шрифты); пределы и ошибки — раздел «Экспорт заметки» ниже. Старый сервер — 404 на маршрут. |
+| `update` | 0.0.33-m8.9 (M8.9 §4–§6.1) | Обновление сервера: секция конфигурации `[update]` (`check`, `repo`, `api_url`, `interval_hours`, `backup`, `start_timeout_s`; переменные `ZAM_UPDATE__*`) и проверка выпусков репозитория на GitHub — фоновая (первая через 2 мин после запуска, дальше раз в `interval_hours`) и командой `zam-server update check [--json]`; `check = false` — сервер в сеть не ходит. Только сессии администратора WebUI (токену и пользователю — 403): `GET /admin/update` — версия, платформа, режим запуска и кнопка, итог проверки, доступный выпуск, ход задачи и версии клиентов `zam` по машинам; `POST /admin/update/check` — «Проверить сейчас» (чаще раза в 60 с — 429, `check = false` — 409 `/problems/update-check-disabled`); `POST /admin/update/apply {version}` → 202 `{job}` — копия каталога данных и запрос обновления помощнику (409 `/problems/update-running`, `/problems/update-unavailable`, `/problems/backup-running`; 400 — не та версия). Каждый ответ сервера несёт `X-Zam-Version`, `/downloads/zam/…` — `X-Zam-Sha256`; сервер помнит `X-Zam-Client` по `X-Zam-Machine` (раздел «Обновление сервера» ниже). Серверу без флага ключи `[update]` не передавать: он их не знает и не запустится; маршруты `/admin/update` — 404. |
 
 Правило для разработки сервера: задача, которая вводит возможность или ключ конфигурации,
 добавляет строку в `FEATURES` (`crates/zam-server/src/api/health.rs`) и строку в эту таблицу;
@@ -282,8 +283,8 @@ ZeroAIMemory: ⚠ задача k:<id> «<заголовок>» — шаг не �
 ### Срок сбора для хуков
 
 Хуки `zam` 0.0.28 и новее передают в `POST /recall` поле `timeout_ms`: остаток своего срока
-минус 100 мс. Сервер ограничивает его `recall.max_timeout_ms`. Старый сервер отвечает на поле
-400, и клиент повторяет запрос без него.
+минус 100 мс. Сервер ограничивает его `recall.max_timeout_ms` (по умолчанию 30000). Старый
+сервер отвечает на поле 400, и клиент повторяет запрос без него.
 
 ### «Всегда загружен» в `tools/list` MCP
 
@@ -427,12 +428,12 @@ M8.6 §4, §5. Заметка выгружается файлом — Markdown �
 ## Срок `/recall` (`recall_timeout`)
 
 `POST /recall {…, timeout_ms}` — срок сбора подсказок этого запроса, мс. Без поля у хука действует
-`recall.timeout_ms` сервера (200: бюджет хуков), у явного вызова — `max(recall.max_timeout_ms,
-recall.timeout_ms)` (с 0.0.13-m6.6, M6.6 §5.1). Хук — запрос без происхождения MCP с событием
+`recall.timeout_ms` сервера (2000: хуки старых клиентов; новые шлют поле сами), у явного вызова —
+`max(recall.max_timeout_ms, recall.timeout_ms)` (с 0.0.13-m6.6, M6.6 §5.1). Хук — запрос без происхождения MCP с событием
 `session_start`, `prompt`, `post_tool` или с полем `code_map` (его шлют хуки `session-start` и
 `subagent-start`); явные — все вызовы MCP `memory_recall` и `recovery`, `brief`, `idea_review` из
 REST без `code_map`. Допустимо от 1; больше `max(recall.max_timeout_ms,
-recall.timeout_ms)` (`recall.max_timeout_ms` по умолчанию — 2000) — урезается до него (с 0.0.30-m8.8.1; раньше —
+recall.timeout_ms)` (`recall.max_timeout_ms` по умолчанию — 30000) — урезается до него (с 0.0.30-m8.8.1; раньше —
 400), 0 — 400; если срок сервера больше предела поля (сетки замера ставят 60000), явно попросить можно и его. Нативный агент, который может подождать, шлёт, например, `timeout_ms: 1000`
 и получает полный дайджест там, где хук получил бы собранное и `warnings: ["recall timeout"]`.
 
@@ -611,7 +612,8 @@ recall.timeout_ms)` (`recall.max_timeout_ms` по умолчанию — 2000) �
 - **`GET /admin/backups`** → `{dir, schedule, at, keep, warn_days, last_at, warning, running,
   last_run, items}`. `dir` — каталог копий (`[backup] dir`): путь — только здесь; `schedule`,
   `at` (`HH:MM` UTC), `keep`, `warn_days` — из `[backup]`; `last_at`, `warning` — как поле `backup`
-  статуса индекса. `running` — `{started_at, by: "webui" | "schedule"}` или `null`; `last_run` —
+  статуса индекса. `running` — `{started_at, by: "webui" | "schedule" | "update"}` (`update` — копия
+  перед обновлением сервера) или `null`; `last_run` —
   последний итог копии в процессе с запуска сервера `{finished_at, by, ok, error, report}` или
   `null`: `report` — `{name, dbs, blobs, linked, copied, bytes, ms, drift}` (имя каталога копии,
   без пути), `error` — причина без путей (каталог данных — `<data_dir>`, каталог копий —
@@ -643,6 +645,73 @@ recall.timeout_ms)` (`recall.max_timeout_ms` по умолчанию — 2000) �
   `zam-server backup --zip` на машине сервера.
 - MCP и `zam` маршруты не используют; WebUI встроен в сервер той же версии и признак не
   проверяет. Миграций нет.
+
+## Обновление сервера (`update`)
+
+Введено в M8.9 (`0.0.33-m8.9`, спецификация `docs/specs/2026-12-03-m8.9-auto-update.md` §5.3,
+§5.4, §6.1). Маршруты `/admin/update` — только сессия администратора WebUI (cookie и
+`X-CSRF-Token`); токену и сессии пользователя — 403. Время в ответах — UTC с микросекундами
+(`2026-12-03T10:00:00.000000Z`).
+
+- **`GET /admin/update`** → `{current, platform, flavor, mode, check, available, newer_without_asset,
+  job, clients}`:
+  - `current` — версия сервера, `platform` — `windows-x64 | linux-x64`, `flavor` — `cpu | gpu`;
+  - `mode` — `{kind: "systemd" | "windows" | "console", service, can_apply, reason}`: `service` —
+    имя службы (`null` у консоли); `can_apply = false` — кнопки нет, `reason` — почему и что
+    сделать (консоль, NSSM — обновить вручную или `zam-server update apply`; служба systemd без
+    помощника — один раз `sudo <exe> service install --name <имя> --user <пользователь> --config
+    <конфиг>`; служба Windows, запущенная без `--config`, — `<exe> service install --name <имя>
+    --config <конфиг>` из консоли администратора и перезапуск службы). Команда — полная: путь
+    `zam-server` и конфигурация работающего сервера, пользователь его процесса; неизвестное — как
+    по умолчанию у `service install`;
+  - `check` — `{enabled, checked_at, next_at, error}`: последняя проверка выпусков, следующая
+    фоновая (`null` — не идёт), ошибка последней проверки (прежний итог при ней сохраняется);
+  - `available` — `{version, published_at, html_url, notes, asset {name, size}}` или `null`;
+    `newer_without_asset` — версия, вышедшая без комплекта для этой платформы, или `null`;
+  - `job` — ход задачи обновления (`<data_dir>/update/status.json`) или `null`: `{job, from, to,
+    state, started_at, updated_at, message, error, backup?}`, `state` — `backup | requested |
+    downloading | verifying | stopping | installing | starting | done | rolling_back |
+    rolled_back | failed` (итоговые — `done`, `rolled_back`, `failed`); `backup` — имя копии
+    каталога данных перед обновлением (нет поля — копии не было: `[update] backup = false`), до
+    конца задачи; у `requested` оно же — в `message`. Зависшую задачу сервер снимает сам —
+    `failed` с причиной в `error` (итог — в аудит, как у прочих): помощник не взял запрос за 10 мин
+    (`requested`, файл запроса на месте; подсказка — `systemctl status <имя>-update.path` и полная
+    команда `service install` у службы systemd, журнал `<data_dir>/update/update.log` у прочих;
+    файл запроса удаляется) или шаг помощника без хода (`updated_at`) дольше `start_timeout_s` +
+    3 ч (на шагах `installing`, `starting`, `rolling_back` — с путём описи отката
+    `rollback.json`). Проверка — при запуске сервера, в `GET /admin/update`, `POST
+    /admin/update/check` и `POST /admin/update/apply`; таймера нет;
+  - `clients` — `[{machine, version, platform, last_seen}]`, недавние первыми (см. ниже).
+- **`POST /admin/update/check`** (тела нет) → то же после проверки выпусков. Прошлая проверка
+  (фоновая или по кнопке) была меньше 60 с назад — 429 `/problems/rate-limited` с `Retry-After`
+  и `code: "update_check_recent"`; идущая проверка (обычно фоновая) не кончилась за 5 с — тоже
+  429, `code: "update_check_running"` (клиент, не знающий `code`, показывает `detail`);
+  `[update] check = false` — 409 `/problems/update-check-disabled`. Проверка синхронная: круг
+  повторов запроса к GitHub у неё — до 50 с (у фоновой — до 5 мин), ответ — не позже чем через
+  минуту.
+- **`POST /admin/update/apply {version}`** → 202 `{job}` — ход задачи на момент ответа (`backup`,
+  `requested` или сразу `failed` с причиной). Отказы: задача уже идёт (`job.state` не итоговое,
+  зависшая — снята, см. `job` выше) — 409 `/problems/update-running` с `job`, в `detail` — что идёт
+  и с какого момента задачу сочтут зависшей; `version` не равна `available.version` или доступной
+  версии нет — 400; режим без кнопки — 409 `/problems/update-unavailable`, причина — в `detail`;
+  идёт другая копия — 409 `/problems/backup-running`; сервер останавливается — 503
+  `/problems/busy`. При `[update] backup = true` сервер снимает копию каталога данных (как
+  «Копии», `by: "update"`, аудит `server.backup`); сбой копии — `failed`, обновление не
+  начинается. Затем запрос обновления помощнику (служба systemd — путь-юнит `<имя>-update.path`,
+  служба Windows — отдельный процесс-помощник); дальше ход задачи пишет помощник, страница
+  опрашивает `GET /admin/update`. Аудит `server.update.apply {from, to}` (цель — id задачи) и
+  итог `server.update.result {from, to, state, error, backup}` — один раз на задачу. Итог
+  помощника сервер записывает, как только его увидит: при запуске, в `GET /admin/update` (страница
+  опрашивает его во время задачи), в `POST /admin/update/check` и в `POST /admin/update/apply`
+  (итог прошлой задачи).
+- **`X-Zam-Version`** — версия сервера в каждом ответе (API, MCP, WebUI, `/downloads`, 404).
+- **`X-Zam-Sha256`** — SHA-256 файла (hex) в ответе `GET /downloads/zam/{platform}`.
+- **Версии клиентов** — сервер помнит `X-Zam-Client: zam/<версия> (<платформа>)` каждого запроса
+  по `X-Zam-Machine` (нет или пустое — «без имени»), кроме ответов 401 и 403; неверное значение
+  (в том числе с управляющими или невидимыми символами) не учитывается. Только в памяти процесса,
+  до 512 машин (дольше всех не обращавшаяся вытесняется); после перезапуска список наполняется
+  заново. `zam` 0.0.33-m8.9 и новее шлёт `X-Zam-Client` в каждом запросе (в том числе `zam status`
+  и `zam update`); старший не шлёт и в списке не виден.
 
 ## Корзина журналов (`entries_trash`)
 
@@ -1339,9 +1408,15 @@ CLI `zam`, свой клиент) получает значения, похож�
   run}]}` — журнал отправок, новые первыми, не больше 1000 строк, **без текста** пакета и
   ответа; `days` — 1..=180 (7), иначе 400; права — как у проверки подключения (токену — 403).
   `kind` — вид работы или `test`; `estimated` — токены оценены (поставщик не вернул `usage`);
-  `outcome` — `ok`, класс ошибки, `aborted` (запрос ушёл, ответа нет — остановка сервера) или
-  `internal` (сбой сервера без отправки); `ms` — `null`, если ответа не было (`aborted`,
-  `internal`, отказ до отправки — `limit`, `blocked`, `unavailable` без соединения; WebUI
+  `outcome` — `ok`, класс ошибки, `aborted` (запрос ушёл, ответа нет — остановка сервера или
+  конец окна ночи: ночью срок попытки не дольше остатка окна, повтора после окна нет) или
+  `internal` (сбой сервера без отправки); класс `timeout` (с 0.0.33-m8.9) — модель не ответила
+  за `call_timeout_s`: обращение сразу повторяется с удвоенным сроком (не больше 3600 с; аудит
+  `works.model.timeout_retry {host, kind, timeout_ms, next_ms}`), второй срок подряд — строка
+  `unavailable`; `ms` у строки `timeout` — сколько ждали (около срока); клиент, не знающий
+  класса, показывает его как есть; `ms` — `null`, если ответа не было (`aborted` при остановке
+  сервера, `internal`,
+  отказ до отправки — `limit`, `blocked`, `unavailable` без соединения; WebUI
   показывает «—», а не 0); `http_status` — код ответа модели или `null`; `items` — элементов
   пакета (у `test` — `null`); `run` — `night:<дата>` | `manual:<id>` (у `test` — `null`).
   Хранение — 180 суток.
@@ -1686,8 +1761,8 @@ next}`, новые первыми; фильтры — запросом к сер
   `UserPromptSubmit`, `PreToolUse` (`^(Write|Edit|Bash)$`), `PostToolUse`
   (`^(Read|Write|Edit|Bash|mcp__zeroaimemory__memory_log)$`), `PostToolUseFailure` (`^Bash$`),
   `SubagentStart`, `Stop`, `PreCompact`, `PostCompact`, `SessionEnd`; тайм-ауты — как у Claude
-  Code (1 с у `pre-tool` и `post-tool` успеха, с 0.0.25-m8.4 130 с у `prompt` — локальный
-  препроцессинг запроса, 2 с у остальных). Хуки Kimi общие для всех
+  Code (таблица `zam_core::agent_hooks`: 330 с у `prompt` — локальный препроцессинг запроса до
+  300 с, 60 с у `session-start` и `checkpoint`, 30 с у остальных). Хуки Kimi общие для всех
   проектов пользователя: `zam hook … --agent kimi` в проекте без памяти молчит без сети;
 - `init_cmd` — `zam init … --agent kimi`; `local=true` — как у Codex (блок без адреса,
   `--url-to home --exclude-local`); `migrate=true` — задание на перенос с разделами про память

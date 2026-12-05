@@ -493,8 +493,8 @@ fn json_repair_once_then_failed() {
     assert_eq!(m.count(), 4);
 }
 
-/// Таблица классов §6.2 п. 5: код HTTP (и `retry-after`) → класс; таймаут и отказ соединения —
-/// `unavailable` без кода.
+/// Таблица классов §6.2 п. 5: код HTTP (и `retry-after`) → класс; срок ответа — `timeout` без
+/// кода (M8.9 T11), отказ соединения — `unavailable` без кода.
 #[test]
 fn error_classes_table() {
     let m = MockModel::start();
@@ -525,7 +525,7 @@ fn error_classes_table() {
             "{status} {ra:?}"
         );
     }
-    // таймаут вызова
+    // срок ответа: соединение есть, модель не успела — свой класс
     m.push(MockReply::chat("поздно").delay(Duration::from_secs(3)));
     let e = model::call_blocking(
         &conn(),
@@ -536,7 +536,7 @@ fn error_classes_table() {
         Duration::from_millis(300),
     )
     .unwrap_err();
-    assert_eq!((e.class, e.http_status), (CallClass::Unavailable, None));
+    assert_eq!((e.class, e.http_status), (CallClass::Timeout, None));
     // отказ соединения: порт освобождён
     let port = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
@@ -555,6 +555,7 @@ fn error_classes_table() {
         CallClass::Quota,
         CallClass::Rate,
         CallClass::Unavailable,
+        CallClass::Timeout,
         CallClass::Thinking,
         CallClass::MaxTokens,
         CallClass::Refused,
@@ -579,6 +580,7 @@ fn error_classes_table() {
             "quota",
             "rate",
             "unavailable",
+            "timeout",
             "thinking",
             "max_tokens",
             "refused",

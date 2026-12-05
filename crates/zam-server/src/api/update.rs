@@ -1,0 +1,524 @@
+//! Обновление сервера из WebUI (M8.9 §5.3, §5.4): «Администрирование → Обновление». Только сессия
+//! администратора WebUI (`AdminOnly`, как «Копии»); токену и пользователю — 403.
+//!
+//! - `GET /admin/update` → `{current, platform, flavor, mode {kind, service, can_apply, reason},
+//!   check {enabled, checked_at, next_at, error}, available | null, newer_without_asset | null,
+//!   job | null, clients [{machine, version, platform, last_seen}]}`: `check` и `available` —
+//!   итог проверки выпусков ([`crate::update::checker`]), `mode` — режим запуска
+//!   ([`job::detect_mode`]), `job` — `status.json` рабочего каталога обновления, `clients` —
+//!   версии клиентов `zam` по машинам, недавние первыми. Время — UTC с микросекундами.
+//! - `POST /admin/update/check` → то же после проверки; чаще раза в 60 с — 429
+//!   `/problems/rate-limited` с `Retry-After` и `code` [`CHECK_RECENT`]; идёт другая проверка и
+//!   не кончилась за 5 с — тоже 429, `code` [`CHECK_RUNNING`]; `[update] check = false` — 409
+//!   `/problems/update-check-disabled`.
+//! - `POST /admin/update/apply {version}` → 202 `{job}` (§5.3 шаги 1–4): задача идёт (`status.json`
+//!   не в итоговом состоянии) — 409 `/problems/update-running` с `job`, в `detail` — что идёт и
+//!   когда задачу сочтут зависшей ([`job::running_detail`]); версия не равна
+//!   `available.version` (или доступной нет) — 400; режим без кнопки — 409
+//!   `/problems/update-unavailable` с причиной; копия уже идёт — 409 `/problems/backup-running`;
+//!   сервер останавливается — 503. Дальше:
+//!   1. `[update] backup = true` — копия каталога данных под общим замком копий
+//!      ([`RunBy::Update`], имя — как у прочих копий) в фоне, `status.json` — `backup`; сбой копии —
+//!      `failed` с причиной, запроса нет;
+//!   2. `status.json` — `requested` (имя копии — в поле `backup` и в `message`), затем
+//!      `request.json {version,
+//!      requested_at, by: "webui"}` — в этом порядке: помощник Linux стартует по появлению файла
+//!      запроса и пишет свой ход, сервер его уже не перезапишет;
+//!   3. служба Windows — помощник ([`job::spawn_helper`]); не запущен — запрос удаляется, `failed`;
+//!   4. аудит `server.update.apply {from, to}` (цель — id задачи).
+//!
+//!   Задача, завершённая сервером неудачей (копия, запись файлов, помощник), сразу пишет
+//!   `server.update.result` ([`job::audit_result`]); итог помощника записывают опрос
+//!   `GET /admin/update`, следующий `POST /admin/update/apply` и старт сервера ([`job::boot`]) —
+//!   один раз.
+//!
+//! Зависшая задача (помощник не взял запрос за 10 мин; шаг помощника без хода дольше
+//! `start_timeout_s` + 3 ч) снимается — `failed` с причиной ([`job::expire_stale`]) — при старте,
+//! в `GET /admin/update` и в `POST /admin/update/apply` до отказа 409: кнопка возвращается сама.
+//! Чтение `status.json` со снятием в обоих маршрутах — под замком начала задачи
+//! (`AppState::update_apply`).
+//!
+//! Слой [`stamp`] над всем роутером (`app.rs`): `X-Zam-Version` в каждом ответе и учёт
+//! `X-Zam-Client` по `X-Zam-Machine` (ответы не 401/403, §6.1).
+
+use std::sync::{Arc, PoisonError};
+
+use axum::Json;
+use axum::body::Bytes;
+use axum::extract::rejection::BytesRejection;
+use axum::extract::{Request, State};
+use axum::http::{HeaderName, HeaderValue, StatusCode};
+use axum::middleware::Next;
+use axum::response::Response;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use zam_store::time::{fmt_ts, now};
+
+use crate::app::AppState;
+use crate::auth::{AdminOnly, Client};
+use crate::backup::runner::{Busy, RunBy};
+use crate::error::ApiError;
+use crate::update::checker::{CheckError, CheckView, MANUAL_GAP};
+use crate::update::clients::ClientRegistry;
+use crate::update::job::{self, JobState, JobStatus, Mode, ModeKind};
+use crate::update::update_dir;
+
+/// `Retry-After` отказа во время остановки сервера, с.
+const STOPPING_RETRY_S: u64 = 5;
+
+/// `code` отказа 429 «Проверить сейчас»: прошлая проверка была меньше минуты назад.
+pub const CHECK_RECENT: &str = "update_check_recent";
+/// `code` отказа 429 «Проверить сейчас»: идёт другая проверка (обычно фоновая).
+pub const CHECK_RUNNING: &str = "update_check_running";
+
+/// Кто запросил обновление (`request.json`, поле `by`).
+const REQUESTED_BY: &str = "webui";
+
+/// `GET /admin/update`.
+pub async fn view(_: AdminOnly, State(st): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let check = st.update.view();
+    render(&st, &check).await.map(Json)
+}
+
+/// `POST /admin/update/check`.
+pub async fn check(_: AdminOnly, State(st): State<AppState>) -> Result<Json<Value>, ApiError> {
+    let rate = |e: &CheckError, code| ApiError::TooManyRequests {
+        detail: e.to_string(),
+        retry_after_s: u64::try_from(MANUAL_GAP.as_secs()).unwrap_or(60),
+        code: Some(code),
+    };
+    let check = st.update.check_now().await.map_err(|e| match e {
+        CheckError::TooSoon => rate(&e, CHECK_RECENT),
+        CheckError::Running => rate(&e, CHECK_RUNNING),
+        CheckError::Disabled => ApiError::UpdateCheckDisabled(format!(
+            "{e}: включите её в конфигурации сервера и перезапустите его"
+        )),
+    })?;
+    render(&st, &check).await.map(Json)
+}
+
+/// Тело `POST /admin/update/apply`.
+#[derive(Debug, Deserialize)]
+struct ApplyBody {
+    version: String,
+}
+
+/// `POST /admin/update/apply`.
+pub async fn apply(
+    _: AdminOnly,
+    State(st): State<AppState>,
+    client: Client,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    if st.stopping.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err(ApiError::ShuttingDown {
+            retry_after_s: STOPPING_RETRY_S,
+        });
+    }
+    let ApplyBody { version } = super::json_body(body)?;
+    let ip = client.ip.to_string();
+    // отдельной задачей: обрыв соединения администратора (снятый обработчик) не бросает
+    // начатую задачу на полпути (замок копии, `status.json` в `backup`)
+    let job = tokio::spawn(start(st, version.trim().to_string(), ip))
+        .await
+        .map_err(|e| ApiError::aborted("начало обновления", &e))??;
+    Ok((StatusCode::ACCEPTED, Json(json!({ "job": job }))))
+}
+
+/// Начало задачи (шаги 1–4 §5.3); ход на момент ответа.
+async fn start(st: AppState, version: String, ip: String) -> Result<JobStatus, ApiError> {
+    let s = st.clone();
+    let (begun, last) = tokio::task::spawn_blocking(move || {
+        let mut last = None;
+        let begun = begin(&s, &version, &mut last);
+        (begun, last)
+    })
+    .await
+    .map_err(|e| ApiError::aborted("начало обновления", &e))?;
+    let dir = update_dir(st.data_dir.root());
+    // итог прошлой задачи (в том числе только что снятой зависшей) — в аудит, если ещё не там
+    if let Some(l) = &last {
+        job::audit_result(&dir, &st.system, l).await;
+    }
+    Ok(match begun? {
+        Begun::Backup {
+            status,
+            guard,
+            mode,
+        } => {
+            tracing::info!(to = %status.to, "обновление сервера: копия перед обновлением начата");
+            let reply = status.clone();
+            tokio::spawn(after_backup(st, dir, status, guard, mode, ip));
+            reply
+        }
+        Begun::Requested(status) => {
+            finish(&st, &dir, &status, &ip).await;
+            status
+        }
+    })
+}
+
+/// Задача начата: копия в фоне — или запрос уже записан (`requested`) либо задача уже `failed`.
+enum Begun {
+    Backup {
+        status: JobStatus,
+        guard: crate::backup::runner::RunGuard,
+        mode: Mode,
+    },
+    Requested(JobStatus),
+}
+
+/// Шаги 1–3 (§5.3) под замком начала задачи (блокирующая): идущая задача (зависшая снимается —
+/// [`job::expire_stale`]), версия, режим, замок копии; без копии — сразу запрос. В `last` —
+/// итоговая прошлая задача: её итог пишет в аудит вызывающий.
+fn begin(st: &AppState, version: &str, last: &mut Option<JobStatus>) -> Result<Begun, ApiError> {
+    let _one = st
+        .update_apply
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let dir = update_dir(st.data_dir.root());
+    let mode = mode(st);
+    if let Some(s) = current_job(st, &dir, &mode) {
+        if !s.state.terminal() {
+            let request = dir.join(job::REQUEST_FILE).exists();
+            return Err(ApiError::UpdateRunning {
+                detail: job::running_detail(&s, request, st.cfg.update.start_timeout_s),
+                job: json!(s),
+            });
+        }
+        *last = Some(s);
+    }
+    match st.update.view().available.map(|a| a.version) {
+        Some(a) if a == version => {}
+        Some(a) => {
+            return Err(ApiError::BadRequest(format!(
+                "обновить можно только до доступной версии {a}, а не до «{version}»"
+            )));
+        }
+        None => {
+            return Err(ApiError::BadRequest(
+                "доступной новой версии нет: сначала проверьте выпуски («Проверить сейчас»)".into(),
+            ));
+        }
+    }
+    if !mode.can_apply {
+        return Err(ApiError::UpdateUnavailable {
+            reason: mode
+                .reason
+                .unwrap_or_else(|| "обновление кнопкой в этом режиме недоступно".into()),
+        });
+    }
+    let ts = fmt_ts(now());
+    let status = JobStatus {
+        job: zam_core::Id::new().to_string(),
+        from: st.version.to_string(),
+        to: version.to_string(),
+        state: JobState::Backup,
+        started_at: ts.clone(),
+        updated_at: ts,
+        message: None,
+        error: None,
+        backup: None,
+    };
+    if !st.cfg.update.backup {
+        let config = st.config_file.clone();
+        return Ok(Begun::Requested(place_request(
+            &dir,
+            status,
+            &mode,
+            config.as_deref(),
+        )));
+    }
+    let guard = st
+        .backups
+        .try_start(RunBy::Update)
+        .map_err(|Busy(r)| ApiError::BackupRunning(r))?;
+    if let Err(e) = job::write_status(&dir, &status) {
+        guard.release();
+        return Err(ApiError::Internal(format!(
+            "ход обновления не записан: {e}"
+        )));
+    }
+    Ok(Begun::Backup {
+        status,
+        guard,
+        mode,
+    })
+}
+
+/// Копия перед обновлением (фон): успех — запрос (имя копии — в поле `backup` и в `message`;
+/// помощник переписывает `message` своим ходом, `backup` переносит до итога) и аудит
+/// `server.update.apply`, сбой — `failed` и `server.update.result`.
+async fn after_backup(
+    st: AppState,
+    dir: std::path::PathBuf,
+    mut status: JobStatus,
+    guard: crate::backup::runner::RunGuard,
+    mode: Mode,
+    ip: String,
+) {
+    let cfg = st.cfg.clone();
+    let run = guard.run(&cfg, &st.system, Some(&ip)).await;
+    let placed = match run.result {
+        Ok(rep) => {
+            status.backup = rep
+                .path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned());
+            status.message = status.backup.clone();
+            let keep = status.clone();
+            let (d, config) = (dir.clone(), st.config_file.clone());
+            // копия exe помощнику (Windows) — сотни МБ: вне потоков runtime
+            match tokio::task::spawn_blocking(move || {
+                place_request(&d, status, &mode, config.as_deref())
+            })
+            .await
+            {
+                Ok(s) => s,
+                Err(e) => fail(
+                    &dir,
+                    keep,
+                    format!(
+                        "запись запроса обновления прервана (panic = {})",
+                        e.is_panic()
+                    ),
+                ),
+            }
+        }
+        Err(e) => fail(
+            &dir,
+            status,
+            format!("копия перед обновлением не снята: {e}"),
+        ),
+    };
+    finish(&st, &dir, &placed, &ip).await;
+}
+
+/// Шаг 4: запрос записан — аудит `server.update.apply`; задача уже `failed` — её итог
+/// `server.update.result`.
+async fn finish(st: &AppState, dir: &std::path::Path, status: &JobStatus, ip: &str) {
+    if status.state == JobState::Failed {
+        job::audit_result(dir, &st.system, status).await;
+    } else {
+        audit_apply(st, status, ip).await;
+    }
+}
+
+/// Шаг 3 (блокирующая): `status.json` — `requested`, затем `request.json`, служба Windows —
+/// помощник. Итог — `requested` или (сбой; запрос удалён) `failed` с причиной.
+fn place_request(
+    dir: &std::path::Path,
+    mut status: JobStatus,
+    mode: &Mode,
+    config: Option<&std::path::Path>,
+) -> JobStatus {
+    status.state = JobState::Requested;
+    status.updated_at = fmt_ts(now());
+    if let Err(e) = job::write_status(dir, &status) {
+        return fail(dir, status, format!("ход обновления не записан: {e}"));
+    }
+    let req = job::Request {
+        version: status.to.clone(),
+        requested_at: status.updated_at.clone(),
+        by: REQUESTED_BY.into(),
+    };
+    if let Err(e) = job::write_request(dir, &req) {
+        return fail(
+            dir,
+            status,
+            format!("файл запроса обновления не записан: {e}"),
+        );
+    }
+    if mode.kind == ModeKind::Windows
+        && let Err(e) = launch_helper(dir, mode, config)
+    {
+        let _ = std::fs::remove_file(dir.join(job::REQUEST_FILE));
+        return fail(dir, status, format!("помощник обновления не запущен: {e}"));
+    }
+    status
+}
+
+/// Помощник службы Windows (`--config` и имя службы обязательны).
+fn launch_helper(
+    dir: &std::path::Path,
+    mode: &Mode,
+    config: Option<&std::path::Path>,
+) -> std::io::Result<()> {
+    let config = config.ok_or_else(|| std::io::Error::other("файл конфигурации не известен"))?;
+    let service = mode
+        .service
+        .as_deref()
+        .ok_or_else(|| std::io::Error::other("имя службы не известно"))?;
+    #[cfg(windows)]
+    {
+        job::spawn_helper(dir, config, service)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (dir, config, service);
+        Err(std::io::Error::other(
+            "служба Windows на этой платформе не запускается",
+        ))
+    }
+}
+
+/// Задача — `failed` с причиной `error` (WARN; запись `status.json`, её сбой — WARN).
+fn fail(dir: &std::path::Path, mut status: JobStatus, error: String) -> JobStatus {
+    tracing::warn!(error = %error, "обновление сервера не начато");
+    status.state = JobState::Failed;
+    status.updated_at = fmt_ts(now());
+    status.error = Some(error);
+    if let Err(e) = job::write_status(dir, &status) {
+        tracing::warn!(error = %e, "итог failed задачи обновления не записан");
+    }
+    status
+}
+
+/// Аудит `server.update.apply {from, to}` (§5.3 п. 4); сбой — WARN.
+async fn audit_apply(st: &AppState, status: &JobStatus, ip: &str) {
+    tracing::info!(from = %status.from, to = %status.to, "обновление сервера запрошено");
+    if let Err(e) = st
+        .system
+        .audit(
+            "admin",
+            None,
+            "server.update.apply",
+            Some(&status.job),
+            Some(ip),
+            json!({ "from": status.from, "to": status.to }),
+        )
+        .await
+    {
+        tracing::warn!(error = %e, "аудит server.update.apply не записан");
+    }
+}
+
+/// Действующий режим запуска: подмена тестов (фича `test-hooks`) или [`job::detect_mode`]
+/// (служба Windows без файла конфигурации — без кнопки, причина — с командой `service install`).
+fn mode(st: &AppState) -> Mode {
+    #[cfg(feature = "test-hooks")]
+    if let Some(m) = st
+        .update_mode_override
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+    {
+        return m;
+    }
+    job::detect_mode(&st.run_mode, &setup(st))
+}
+
+/// Как поставлен работающий сервер — для подсказок с командой `service install` и пути описи
+/// отката ([`job::Setup::running`]: свой exe, файл конфигурации запуска, пользователь процесса).
+fn setup(st: &AppState) -> job::Setup {
+    job::Setup::running(st.config_file.as_deref())
+}
+
+/// `status.json` каталога `dir`; зависшая задача снимается на месте ([`job::expire_stale`],
+/// подсказка — по режиму `mode`). Блокирующая; вызывающий держит замок начала задачи
+/// (`AppState::update_apply`): снятие не перепишет задачу, начатую одновременно.
+fn current_job(st: &AppState, dir: &std::path::Path, mode: &Mode) -> Option<JobStatus> {
+    let s = job::read_status(dir)?;
+    Some(job::expire_stale(
+        dir,
+        s,
+        mode,
+        &setup(st),
+        st.cfg.update.start_timeout_s,
+        now(),
+    ))
+}
+
+/// Ответ `GET /admin/update` по итогу проверки `check`.
+async fn render(st: &AppState, check: &CheckView) -> Result<Value, ApiError> {
+    // `status.json` и режим (cgroup, юнит помощника) — с диска: в блокирующем потоке
+    let s = st.clone();
+    let (job, mode) = tokio::task::spawn_blocking(move || {
+        let _one = s
+            .update_apply
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mode = mode(&s);
+        (current_job(&s, &update_dir(s.data_dir.root()), &mode), mode)
+    })
+    .await
+    .map_err(|e| ApiError::aborted("вид обновления", &e))?;
+    // итог помощника (или снятой зависшей задачи), ещё не записанный в аудит (новый сервер
+    // стартует до `done`)
+    if let Some(j) = &job {
+        job::audit_result(&update_dir(st.data_dir.root()), &st.system, j).await;
+    }
+    let c = serde_json::to_value(check)
+        .map_err(|e| ApiError::Internal(format!("итог проверки выпусков: {e}")))?;
+    Ok(json!({
+        "current": st.version,
+        "platform": st.update.platform(),
+        "flavor": st.update.flavor(),
+        "mode": mode,
+        "check": {
+            "enabled": c["enabled"],
+            "checked_at": c["checked_at"],
+            "next_at": c["next_at"],
+            "error": c["error"],
+        },
+        "available": c["available"],
+        "newer_without_asset": c["newer_without_asset"],
+        "job": job,
+        "clients": st.clients.list(),
+    }))
+}
+
+/// Состояние слоя [`stamp`]: значение `X-Zam-Version` и реестр клиентов.
+#[derive(Clone)]
+pub struct Stamp {
+    version: Option<HeaderValue>,
+    clients: Arc<ClientRegistry>,
+}
+
+impl Stamp {
+    /// Значение заголовка версии — `HeaderValue::from_str` (подмена версии отладочной сборки —
+    /// любой текст): негодное — WARN один раз (при сборке роутера), ответы без заголовка.
+    pub fn new(version: &str, clients: Arc<ClientRegistry>) -> Self {
+        let version = match HeaderValue::from_str(version) {
+            Ok(v) => Some(v),
+            Err(e) => {
+                tracing::warn!(error = %e, version, "версия сервера не годится для заголовка X-Zam-Version: ответы без него");
+                None
+            }
+        };
+        Stamp { version, clients }
+    }
+}
+
+/// Слой над всем роутером (M8.9 §6.1): `X-Zam-Version` в каждом ответе; `X-Zam-Client` запроса —
+/// в реестр клиентов по `X-Zam-Machine`, если ответ не 401/403.
+pub async fn stamp(State(s): State<Stamp>, req: Request, next: Next) -> Response {
+    let client = header_text(&req, zam_core::version::CLIENT_HEADER);
+    let machine = client
+        .as_ref()
+        .and_then(|_| header_text(&req, crate::attrib::MACHINE_HEADER));
+    let mut resp = next.run(req).await;
+    if let Some(c) = client
+        && !matches!(
+            resp.status(),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+        )
+    {
+        s.clients.note(machine.as_deref(), &c);
+    }
+    if let Some(v) = s.version {
+        resp.headers_mut().insert(
+            HeaderName::from_static(zam_core::version::VERSION_HEADER),
+            v,
+        );
+    }
+    resp
+}
+
+/// Значение заголовка `name` запроса как текст UTF-8 (имя машины бывает не ASCII).
+fn header_text(req: &Request, name: &str) -> Option<String> {
+    req.headers()
+        .get(name)
+        .and_then(|v| std::str::from_utf8(v.as_bytes()).ok())
+        .map(str::to_owned)
+}

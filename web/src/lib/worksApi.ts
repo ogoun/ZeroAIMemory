@@ -295,8 +295,10 @@ export interface WorkCall {
   input_tokens: number;
   output_tokens: number;
   estimated: boolean;
-  /** Длительность, мс; `null` — ответа не было (`aborted`, `internal`, отказ до отправки:
-   * `limit`, `unavailable` без соединения, …): показывается «—», а не 0. */
+  /** Длительность, мс; `null` — ответа не было (`aborted` по остановке сервера, `internal`,
+   * отказ до отправки: `limit`, `unavailable` без соединения, …): показывается «—», а не 0.
+   * `aborted` с длительностью — кончилось окно ночи (срок попытки, урезанный остатком окна,
+   * вышел). */
   ms: number | null;
   outcome: string;
   http_status: number | null;

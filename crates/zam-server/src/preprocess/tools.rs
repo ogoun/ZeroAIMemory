@@ -218,7 +218,8 @@ impl ApiTools {
     }
 
     /// Внутренний `POST /search {mode: chunks}` — фрагменты с текстом и признак «реранк
-    /// сработал» (у элементов есть `rerank_score`).
+    /// сработал» (у элементов есть `rerank_score`). Срок `until` передаётся поиску: векторы ждутся
+    /// не дольше остатка за вычетом запаса, медленный векторный канал не съедает выдачу FTS.
     pub async fn search_chunks(
         &self,
         query: &str,
@@ -254,6 +255,7 @@ impl ApiTools {
             Ok(Bytes::from(body.to_string())),
             None,
             Accounting::Normal,
+            Some(until),
         );
         let Ok(r) = tokio::time::timeout_at(until, fut).await else {
             return (Vec::new(), false);

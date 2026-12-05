@@ -5337,17 +5337,17 @@ fn checkpoint_impact_lines_inside_single_reminder() {
     assert!(!log.contains("code/impact"), "{log}");
 }
 
-/// §12: `POST /code/impact` — со своим сроком 60 мс внутри бюджета `checkpoint` (100 мс) и
-/// параллельно с `GET /sessions/{id}`: сервер влияния не ответил — напоминание без строк, хук
+/// §12: `POST /code/impact` — со своим сроком (`IMPACT_MS`, 1000 мс) внутри бюджета `checkpoint`
+/// и параллельно с `GET /sessions/{id}`: сервер влияния не ответил — напоминание без строк, хук
 /// его не ждёт; причина — в `hooks.log`. Тело запроса — решение и путь правки без символов.
 #[test]
-fn checkpoint_impact_timeout_60ms_no_lines() {
+fn checkpoint_impact_timeout_no_lines() {
     let _g = serial();
     let knowledge = r#"{"changed":[],"removed":[],"consumers":[],"paths_only":["src/pool.rs"],"knowledge_left":0,"knowledge":[{"path":"src/pool.rs","id":"i:01J0000000000000000000000","kind":"insight","title":"Пул течёт","state":"ok","space":null}],"warnings":[],"tokens":10}"#;
     let (url, seen) = common::stub_body(std::sync::Arc::new(
         move |m: &str, path: &str, _: usize, _: &Value| {
             if path.starts_with("/api/v1/code/impact") {
-                (200, knowledge.to_string(), Duration::from_millis(1500))
+                (200, knowledge.to_string(), Duration::from_millis(4000))
             } else if m == "GET" && path.starts_with("/api/v1/sessions/") {
                 (
                     200,
@@ -5372,7 +5372,7 @@ fn checkpoint_impact_timeout_60ms_no_lines() {
     ok(&p
         .hook_at(DEAD, "post-tool", "claude", ev.to_string().as_bytes())
         .0);
-    // щедрый бюджет процесса — но не срок влияния (60 мс по умолчанию)
+    // щедрый бюджет процесса — но не срок влияния (1000 мс по умолчанию)
     let stop = p.ev("Stop", "cs-1", json!({"stop_hook_active": false}));
     let mut c = p.cmd(&url);
     c.env("ZAM_TEST_HOOK_BUDGET_MS", "10000")
@@ -5385,7 +5385,7 @@ fn checkpoint_impact_timeout_60ms_no_lines() {
     assert_eq!(v["decision"], "block", "{v}\n{}", p.log());
     assert!(!v["reason"].as_str().unwrap().contains(IMPACT_MARK), "{v}");
     assert!(
-        d < Duration::from_millis(1000),
+        d < Duration::from_millis(3000),
         "хук ждал сервер влияния: {d:?}"
     );
     let sent = seen.lock().unwrap().clone();
@@ -7098,10 +7098,10 @@ fn slow_snapshot_put_keeps_digest() {
         "{tries:?}: {}",
         p.log()
     );
-    // щедрый бюджет хука (3 с): `PUT` держит `/recall` только свой срок (60 мс,
-    // `SNAPSHOT_PUT_MS`), а не до ответа сервера (1 с) — порог посередине, разрыв под нагрузкой
-    // широкий
-    const PUT_CAP_MS: u64 = 60;
+    // щедрый бюджет хука (3 с): `PUT` держит `/recall` только свой срок (300 мс,
+    // `SNAPSHOT_PUT_START_MS`; со старта — не больше пятой части бюджета), а не до ответа сервера
+    // (1 с) — порог посередине, разрыв под нагрузкой широкий
+    const PUT_CAP_MS: u64 = 300;
     const FAIL_GAP_MS: u64 = 1000;
     let n0 = times.lock().unwrap().len();
     let o = p
@@ -7121,7 +7121,7 @@ fn slow_snapshot_put_keeps_digest() {
         gap < Duration::from_millis((PUT_CAP_MS + FAIL_GAP_MS) / 2),
         "PUT держал /recall {gap:?}"
     );
-    assert!(p.log().contains("срок PUT 60 мс"), "{}", p.log());
+    assert!(p.log().contains("срок PUT 300 мс"), "{}", p.log());
     assert!(
         snap_file(&p, "snapq", s).is_some(),
         "снимок остался в очереди"
@@ -7584,14 +7584,15 @@ fn slow_log_case(name: &str, until_ms: &str) -> (Proj, String, Duration, bool) {
 }
 
 /// Предел времени хука в [`slow_log_case`]: бюджет 1,5 с + предел ожидания записи строки потоком
-/// снимка (`LOG_WAIT_MAX`, 250 мс) + запас отладочной сборки на файлы.
-const SLOW_LOG_MAX: Duration = Duration::from_millis(1500 + 250 + 250);
+/// снимка (`log_wait_max`: 500 мс при известном сроке хука у агента — половина запаса на срок
+/// агента, 250 мс при неизвестном; здесь — больший) + запас отладочной сборки на файлы.
+const SLOW_LOG_MAX: Duration = Duration::from_millis(1500 + 500 + 250);
 
 /// Задача 17d, пункт h (слияние 05f41fc: `put_timeout_reason_uses_actual_limit` упал с пустым
 /// `hooks.log`): поток снимка пишет строку итога под замком, а запись идёт дольше хвоста ожидания
 /// хука (на занятом HDD создание `hooks.log` стоит десятки мс при хвосте 10 мс). Поток держит
 /// замок до 1,6 с от старта: хук (предел ожидания потока ≈ 1,49 с, хвост 10 мс) застаёт замок
-/// занятым и ждёт конца записи в пределах `LOG_WAIT_MAX` (до ≈ 1,75 с). Раньше хук выходил,
+/// занятым и ждёт конца записи в пределах `log_wait_max` (до ≈ 2 с). Раньше хук выходил,
 /// процесс обрывал поток, и неотправленный снимок не оставлял ни одной строки причины. Строка —
 /// ровно одна и именно потока («…, в очереди: HTTP 500»), снимок в очереди, хук вышел не позже
 /// бюджета и предела ожидания записи.
@@ -7610,7 +7611,7 @@ fn snapshot_outcome_survives_slow_log_write() {
 }
 
 /// Ревью 17d, I1: запись строки потоком снимка стоит (замок до 5 с от старта — остановка диска) —
-/// хук ждёт её не дольше `LOG_WAIT_MAX` и выходит: вывод хука (`decision: block` у `Stop`) не
+/// хук ждёт её не дольше `log_wait_max` и выходит: вывод хука (`decision: block` у `Stop`) не
 /// зависит от диска, агент не убивает хук по своему тайм-ауту (2 с). Строки итога в этом вызове
 /// нет вовсе (своей хук не пишет — этап под замком, поток оборван выходом процесса), снимок в
 /// очереди, и след оставляет следующий хук сессии: исход «в очереди», её отправка пишет строку.
@@ -8819,14 +8820,14 @@ fn last_prompt(seen: &common::Seen) -> Value {
 }
 
 /// M8.4 §3: `deep: true` и промпт до 16 КиБ — только при `hooks.preprocess.on` (кэш `hooks.json`)
-/// и сроке хука запроса у агента 130 с; препроцессинг выключен или кэш старого сервера без поля —
+/// и сроке хука запроса у агента 330 с; препроцессинг выключен или кэш старого сервера без поля —
 /// прежний запрос (без `deep`, промпт до 2 КиБ); пересланное сообщение — без `/recall`.
 #[test]
 fn prompt_deep_only_with_preprocess_on() {
     let _g = serial();
     let (url, seen) = preprocess_stub(true, 5000, Duration::ZERO);
     let p = Proj::new("pre-deep", &url, "zam_x");
-    claude_prompt_timeout(&p, Some(130));
+    claude_prompt_timeout(&p, Some(330));
     // ≈ 44 КиБ UTF-8
     let long = "почему квазар светит так ярко? ".repeat(800);
     let pr = p.ev("UserPromptSubmit", "pd-1", json!({"prompt": long}));
@@ -8867,13 +8868,14 @@ fn prompt_deep_only_with_preprocess_on() {
 
 /// M8.4 §3: с препроцессингом хук ждёт ответ `budget_ms + 1500` мс от своего старта — справка
 /// через 1,2 с приходит при бюджете хука 250 мс; сервер не уложился и в этот срок — тишина, хук
-/// выходит по сроку; без препроцессинга тот же медленный сервер — тишина в прежнем бюджете.
+/// выходит по сроку; без препроцессинга ответ того же медленного сервера доходит в бюджете хука
+/// (10 с).
 #[test]
 fn prompt_deep_waits_budget() {
     let _g = serial();
     let (url, _) = preprocess_stub(true, 1000, Duration::from_millis(1200));
     let p = Proj::new("pre-wait", &url, "zam_x");
-    claude_prompt_timeout(&p, Some(130));
+    claude_prompt_timeout(&p, Some(330));
     write_preprocess(&p, &url, Some((true, 1000)));
     let pr = p.ev(
         "UserPromptSubmit",
@@ -8895,7 +8897,7 @@ fn prompt_deep_waits_budget() {
     // ответ через 3,5 с — позже срока 2,5 с: тишина, выход по сроку
     let (slow, _) = preprocess_stub(true, 1000, Duration::from_millis(3500));
     let q = Proj::new("pre-wait-slow", &slow, "zam_x");
-    claude_prompt_timeout(&q, Some(130));
+    claude_prompt_timeout(&q, Some(330));
     write_preprocess(&q, &slow, Some((true, 1000)));
     let qr = q.ev(
         "UserPromptSubmit",
@@ -8909,22 +8911,25 @@ fn prompt_deep_waits_budget() {
         "{d:?}"
     );
     assert!(q.log().contains("recall(prompt):"), "{}", q.log());
-    // без препроцессинга — бюджет хука по таблице M8.7 §2.1 (2000 мс: срок агента 130 с его не
-    // ограничивает)
+    // без препроцессинга — бюджет хука по таблице (`PROMPT_HOOK_BUDGET_MS`, 10 000 мс: срок
+    // агента 330 с его не ограничивает): тот же ответ через 3,5 с доходит
     write_preprocess(&q, &slow, Some((false, 1000)));
     let (o, d) = q.hook_at(&slow, "prompt", "claude", qr.to_string().as_bytes());
-    empty(&o);
+    assert_eq!(context(&o, "UserPromptSubmit"), HINT, "{}", q.log());
     assert!(
-        d >= Duration::from_millis(1800) && d < Duration::from_millis(3000),
+        d >= Duration::from_millis(3500) && d < Duration::from_millis(9000),
         "{d:?}"
     );
 }
 
-/// M8.4 §3: срок хука запроса у агента 2 с (хуки до `zam init` 0.0.25) или без срока при
-/// включённом препроцессинге — `deep` не уходит (прежний запрос), а дайджест старта начинается
-/// строкой «обновите хуки»; срок закреплён за сессией на её старте: `zam init` посреди сессии не
-/// меняет её запросов, новая сессия — с `deep`, без строки; сессия без закрепления — срок из
-/// файлов сейчас. Codex и Kimi Code — срок из своих файлов (Kimi: строка — с первым запросом).
+/// M8.4 §3: срок хука запроса у агента 2 с (хуки до `zam init` 0.0.25) при включённом
+/// препроцессинге — `deep` не уходит (прежний запрос); `session-start` поднимает срок в файле
+/// проекта (M8.9 T12), и дайджест старта начинается строкой «подняты» и строкой «старый в этой
+/// сессии — действует со следующей»; хук без срока (умолчание Claude Code 30 с) — `deep`, хук
+/// дописывает срок 330 (строка «подняты»); срок закреплён за сессией на её старте:
+/// автоподъём и `zam init` посреди сессии не меняют её запросов, новая сессия — с `deep`, без
+/// строки; сессия без закрепления — срок из файлов сейчас. Codex и Kimi Code — срок из своих
+/// файлов (Kimi: строка — с первым запросом).
 #[test]
 fn prompt_old_agent_timeout_no_deep_and_digest_line() {
     let _g = serial();
@@ -8947,10 +8952,31 @@ fn prompt_old_agent_timeout_no_deep_and_digest_line() {
             .0;
         (context(&o, "UserPromptSubmit"), last_prompt(&seen))
     };
+    // строка препроцессинга — после строки о сроках хуков (M8.9 T10: срок хука запроса 2 с ниже
+    // «пола» клиента 330 с; T12: хук поднял его в файле проекта — со следующей сессии, без
+    // совета `zam init`)
+    let pre_stale = |c: &str| common::without_hooks_stale(c).starts_with(STALE);
     let c = context(&start("claude", &p, "po-1"), "SessionStart");
+    let raised_first = |c: &str| {
+        c.split_once('\n').is_some_and(|(l, _)| {
+            common::is_raised_line(l, ".claude/settings.json", "claude-settings.json.")
+        })
+    };
     assert!(
-        c.starts_with(STALE) && c.contains("`zam init`") && c.ends_with("\nДайджест."),
+        raised_first(&c)
+            && pre_stale(&c)
+            && c.contains("старый в этой сессии — новый срок уже в файлах агента")
+            && !c.contains("`zam init`")
+            && c.ends_with("\nДайджест."),
         "{c}"
+    );
+    let raised: Value = serde_json::from_str(
+        &std::fs::read_to_string(p.repo.join(".claude/settings.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        raised["hooks"]["UserPromptSubmit"][0]["hooks"][0]["timeout"],
+        330
     );
     let pin: Value = serde_json::from_str(
         &std::fs::read_to_string(p.session_file("hookto", "po-1", ".json").unwrap()).unwrap(),
@@ -8975,13 +9001,13 @@ fn prompt_old_agent_timeout_no_deep_and_digest_line() {
     );
     // `zam init` посреди сессии: агент держит срок с её старта — запросы сессии без `deep`, и
     // после сжатия контекста (тот же процесс агента) тоже
-    claude_prompt_timeout(&p, Some(130));
+    claude_prompt_timeout(&p, Some(330));
     assert!(ask("claude", &p, "po-1").1.get("deep").is_none());
     let ev = p.ev("SessionStart", "po-1", json!({"source": "compact"}));
     let o = p
         .hook_content(&url, "session-start", "claude", ev.to_string().as_bytes())
         .0;
-    assert!(context(&o, "SessionStart").starts_with(STALE));
+    assert!(pre_stale(&context(&o, "SessionStart")));
     assert!(ask("claude", &p, "po-1").1.get("deep").is_none());
     // новая сессия — новый срок: без строки, с `deep`
     let c = context(&start("claude", &p, "po-2"), "SessionStart");
@@ -8991,10 +9017,25 @@ fn prompt_old_agent_timeout_no_deep_and_digest_line() {
     assert_eq!(b["deep"], true, "{b}");
     // сессия без закрепления (началась до обновления `zam`) — срок из файлов сейчас
     assert_eq!(ask("claude", &p, "po-3").1["deep"], true);
-    // хук запроса без срока — срок неизвестен: строка и без `deep`
+    // хук запроса без срока — умолчание Claude Code для `UserPromptSubmit` 30 с (M8.9 T12, раунд
+    // правок 1, I3): ожидание справки вмещается — `deep` уходит, строки препроцессинга нет; 30 с
+    // ниже «пола» 330 с — хук дописал срок 330 в файл проекта, строка «подняты», совета `zam
+    // init` нет
     claude_prompt_timeout(&p, None);
-    assert!(context(&start("claude", &p, "po-4"), "SessionStart").starts_with(STALE));
-    assert!(ask("claude", &p, "po-4").1.get("deep").is_none());
+    let c = context(&start("claude", &p, "po-4"), "SessionStart");
+    assert!(
+        raised_first(&c) && !c.contains(STALE) && !c.contains("`zam init`"),
+        "{c}"
+    );
+    let raised: Value = serde_json::from_str(
+        &std::fs::read_to_string(p.repo.join(".claude/settings.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        raised["hooks"]["UserPromptSubmit"][0]["hooks"][0]["timeout"],
+        330
+    );
+    assert_eq!(ask("claude", &p, "po-4").1["deep"], true);
     // Codex: `.codex/hooks.json` корня проекта
     let q = Proj::new("pre-old-codex", &url, "zam_x");
     let codex = |t: u32| {
@@ -9004,9 +9045,12 @@ fn prompt_old_agent_timeout_no_deep_and_digest_line() {
         std::fs::write(q.repo.join(".codex/hooks.json"), h.to_string()).unwrap();
     };
     codex(2);
-    assert!(context(&start("codex", &q, "pc-1"), "SessionStart").starts_with(STALE));
+    assert!(pre_stale(&context(
+        &start("codex", &q, "pc-1"),
+        "SessionStart"
+    )));
     assert!(ask("codex", &q, "pc-1").1.get("deep").is_none());
-    codex(130);
+    codex(330);
     assert_eq!(
         context(&start("codex", &q, "pc-2"), "SessionStart"),
         "Дайджест."
@@ -9036,11 +9080,11 @@ fn prompt_old_agent_timeout_no_deep_and_digest_line() {
     kimi_cfg(2);
     let (o, b) = kimi_round("pk-1");
     assert!(
-        o.starts_with(STALE) && o.contains("Дайджест.") && o.contains(HINT),
+        pre_stale(&o) && o.contains("Дайджест.") && o.contains(HINT),
         "{o}"
     );
     assert!(b.get("deep").is_none(), "{b}");
-    kimi_cfg(130);
+    kimi_cfg(330);
     let (o, b) = kimi_round("pk-2");
     assert!(!o.contains(STALE) && o.contains(BRIEF), "{o}");
     assert_eq!(b["deep"], true, "{b}");
@@ -9062,7 +9106,7 @@ fn prompt_deep_room_in_output_limit() {
     let ask = json!({"prompt": "почему квазар светит так ярко"});
     // Claude Code: отложенного вывода нет — весь канал
     let p = Proj::new("pre-room", &url, "zam_x");
-    claude_prompt_timeout(&p, Some(130));
+    claude_prompt_timeout(&p, Some(330));
     write_preprocess(&p, &url, Some((true, 5000)));
     let pr = p.ev("UserPromptSubmit", "pr-1", ask.clone());
     let o = p
@@ -9072,14 +9116,14 @@ fn prompt_deep_room_in_output_limit() {
     let b = last_prompt(&seen);
     assert_eq!(b["deep"], true, "{b}");
     assert_eq!(b["output_limit"], json!({"unit": "chars", "max": 9000}));
-    // Kimi Code: препроцессинг в кэше прошлого старта, срок хука 130 с
+    // Kimi Code: препроцессинг в кэше прошлого старта, срок хука 330 с
     let k = Proj::new("pre-room-kimi", &url, "zam_x");
     let kimi = k.repo.parent().unwrap().join("kimi-home");
     std::fs::create_dir_all(&kimi).unwrap();
     std::fs::write(
         kimi.join("config.toml"),
         "[[hooks]]\nevent = \"UserPromptSubmit\"\ncommand = \"zam hook prompt --agent kimi\"\n\
-         timeout = 130\n",
+         timeout = 330\n",
     )
     .unwrap();
     write_preprocess(&k, &url, Some((true, 5000)));
@@ -9521,7 +9565,7 @@ fn kimi_recovery_room_next_to_deep_brief() {
     std::fs::write(
         kimi.join("config.toml"),
         "[[hooks]]\nevent = \"UserPromptSubmit\"\ncommand = \"zam hook prompt --agent kimi\"\n\
-         timeout = 130\n",
+         timeout = 330\n",
     )
     .unwrap();
     write_preprocess(&k, &url, Some((true, 5000)));
@@ -9576,4 +9620,123 @@ fn kimi_recovery_room_next_to_deep_brief() {
         &kimi,
     ));
     assert!(o.starts_with("Дайджест."), "{o}");
+}
+
+/// Адрес закрытого порта 127.0.0.1 (сервер остановлен, хост жив).
+fn closed_port() -> String {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", l.local_addr().unwrap());
+    drop(l);
+    url
+}
+
+/// Ревью T10, B-m5: связка «хук → повторы и метка недоступности» через бинарник (повторы
+/// включены — `NET_RETRY_ON`). Служба остановлена (порт закрыт): круг отказов хука `prompt` не
+/// короче 5 с ставит метку с причиной «служба не принимает соединения»; со свежей меткой
+/// следующий `prompt` делает одну попытку с окном 1 с и укладывается примерно в 1,2 с; ответ
+/// сервера под меткой снимает её.
+#[test]
+fn unreachable_mark_end_to_end() {
+    let _g = serial();
+    let dead = closed_port();
+    let p = Proj::new("unreach-mark", &dead, "zam_x");
+    let mark = p.cache().join("unreachable.json");
+    let envs = [
+        common::NET_RETRY_ON,
+        ("ZAM_TEST_HOOK_BUDGET_MS", ROOMY_BUDGET_MS),
+    ];
+    let pr = p.ev(
+        "UserPromptSubmit",
+        "um1",
+        json!({"prompt": "проверка метки"}),
+    );
+    let (o, t) = p.hook_env(&dead, "prompt", "claude", pr.to_string().as_bytes(), &envs);
+    assert!(o.status.success(), "{o:?}");
+    assert!(mark.exists(), "круг {:?} — метка: {}", t.inner, p.log());
+    assert!(t.inner >= Duration::from_secs(5), "{:?}", t.inner);
+    assert!(
+        p.log().contains("служба не принимает соединения"),
+        "{}",
+        p.log()
+    );
+    let at = std::fs::read_to_string(&mark).unwrap();
+    // под меткой — одна попытка с окном 1 с, метка не продлевается
+    let pr = p.ev("UserPromptSubmit", "um2", json!({"prompt": "ещё раз"}));
+    let (o, t) = p.hook_env(&dead, "prompt", "claude", pr.to_string().as_bytes(), &envs);
+    assert!(o.status.success(), "{o:?}");
+    assert!(
+        t.inner < Duration::from_millis(1_600),
+        "под меткой ≈ 1,2 с: {:?}",
+        t.inner
+    );
+    assert_eq!(
+        std::fs::read_to_string(&mark).unwrap(),
+        at,
+        "TTL не продлён"
+    );
+    // ответ сервера под меткой снимает её
+    let (url, seen) = common::stub(200, r#"{"stale":0,"text":""}"#, Duration::ZERO);
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    std::fs::write(&mark, json!({"server": url, "at_ms": now_ms}).to_string()).unwrap();
+    let pr = p.ev(
+        "UserPromptSubmit",
+        "um3",
+        json!({"prompt": "сервер вернулся"}),
+    );
+    let (o, _) = p.hook_env(&url, "prompt", "claude", pr.to_string().as_bytes(), &envs);
+    assert!(o.status.success(), "{o:?}");
+    assert!(!seen.lock().unwrap().is_empty());
+    assert!(!mark.exists(), "ответ сервера снимает метку: {}", p.log());
+}
+
+/// M8.9, волна правок стыков, W1: повтор `POST /recall` хука после ответа 503 (шлюз — служба
+/// перезапускается) шлёт `timeout_ms` по остатку срока перед повтором — меньше, чем у первой
+/// попытки, на время первой попытки и паузы, — и ответ повтора доходит до агента.
+#[test]
+fn recall_retry_sends_smaller_timeout() {
+    let _g = serial();
+    let (url, seen) = common::stub_body(std::sync::Arc::new(
+        |_: &str, path: &str, n: usize, _: &Value| match (path, n) {
+            ("/api/v1/recall", 0) => (
+                503,
+                r#"{"status":503}"#.to_string(),
+                Duration::from_millis(300),
+            ),
+            ("/api/v1/recall", _) => (
+                200,
+                r#"{"text":"подсказка повтора","items":[],"tokens":1,"warnings":[]}"#.to_string(),
+                Duration::ZERO,
+            ),
+            _ => (200, "{}".to_string(), Duration::ZERO),
+        },
+    ));
+    let p = Proj::new("recall-retry-timeout", &url, "zam_x");
+    let pr = p.ev(
+        "UserPromptSubmit",
+        "rt1",
+        json!({"prompt": "как устроен повтор запроса подсказок"}),
+    );
+    let envs = [
+        common::NET_RETRY_ON,
+        ("ZAM_TEST_HOOK_BUDGET_MS", ROOMY_BUDGET_MS),
+    ];
+    let (o, _) = p.hook_env(&url, "prompt", "claude", pr.to_string().as_bytes(), &envs);
+    ok(&o);
+    let sent: Vec<u64> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(m, path, _)| m == "POST" && path == "/api/v1/recall")
+        .map(|(_, _, b)| b["timeout_ms"].as_u64().unwrap())
+        .collect();
+    assert_eq!(sent.len(), 2, "{sent:?}: {}", p.log());
+    assert!(sent[1] + 300 <= sent[0], "{sent:?}");
+    assert!(
+        context(&o, "UserPromptSubmit").contains("подсказка повтора"),
+        "{}",
+        p.log()
+    );
 }

@@ -3,9 +3,9 @@
 //! `.zeroaimemory/.gitignore` и `info/exclude`, строка адреса сервера (вырезать из блока,
 //! записать в `CLAUDE.local.md` — M6.6 §10.1). Всё чистые функции над текстом: повторный запуск
 //! даёт тот же результат (идемпотентность), чужое содержимое не меняется.
-use zam_core::agent_hooks::HookAgent;
+use zam_core::agent_hooks::{self, HookAgent, TimeoutNeed};
 
-use super::ojson::J;
+use super::ojson::{J, Spanned};
 use crate::locate::{URL_KEY, md_setting};
 
 const BEGIN: &str = "<!-- zeroaimemory:begin";
@@ -192,36 +192,29 @@ pub fn set_url_line(existing: Option<&str>, url: &str) -> String {
     format!("{bom}{out}")
 }
 
-/// Исполняемый файл — `zam` (`zam.exe`, путь к нему — тоже).
-fn is_zam(s: &str) -> bool {
-    let base = s.rsplit(['/', '\\']).next().unwrap_or(s);
-    base == "zam" || base.eq_ignore_ascii_case("zam.exe")
+/// Вид нашего обработчика: exec form `command` — `zam` и `args[0] == "hook"` (Claude Code) или
+/// строка `zam hook …` (Codex; `zam.exe`, путь к `zam`, в кавычках — тоже) —
+/// `zam_core::agent_hooks::handler_hook_kind`, одно распознавание со сверкой сроков и
+/// автоподъёмом (M8.9, волна правок стыков, W7.8). Без вида — пустая строка; чужой — `None`.
+fn hook_kind(handler: &J) -> Option<&str> {
+    let cmd = handler.get("command").and_then(J::as_str)?;
+    let args: Vec<&str> = match handler.get("args") {
+        Some(J::Arr(a)) => a.iter().filter_map(J::as_str).collect(),
+        _ => Vec::new(),
+    };
+    agent_hooks::handler_hook_kind(cmd, &args)
 }
 
-/// Обработчик хука — наш: exec form `command == "zam"` и `args[0] == "hook"` (Claude Code)
-/// или строка `zam hook …` (Codex; `zam.exe` и путь к `zam` — тоже).
+/// Обработчик хука — наш ([`hook_kind`]): exec form `zam` с `args[0] == "hook"` или строка `zam
+/// hook …`.
 pub fn is_ours(handler: &J) -> bool {
-    let Some(cmd) = handler.get("command").and_then(J::as_str) else {
-        return false;
-    };
-    if is_zam(cmd.trim()) {
-        return matches!(handler.get("args"), Some(J::Arr(a)) if a.first().and_then(J::as_str) == Some("hook"));
-    }
-    let mut words = cmd.split_whitespace();
-    matches!((words.next(), words.next()), (Some(w), Some("hook")) if is_zam(w.trim_matches('"')))
+    hook_kind(handler).is_some()
 }
 
 /// Команда нашего обработчика (`zam hook <вид> …`): `args[1]` exec form или третье слово строки
 /// команды; чужой обработчик или команда без вида — `None`.
 pub fn our_kind(handler: &J) -> Option<&str> {
-    if !is_ours(handler) {
-        return None;
-    }
-    let cmd = handler.get("command")?.as_str()?;
-    match handler.get("args") {
-        Some(J::Arr(a)) if is_zam(cmd.trim()) => a.get(1)?.as_str(),
-        _ => cmd.split_whitespace().nth(2),
-    }
+    hook_kind(handler).filter(|k| !k.is_empty())
 }
 
 /// Срок обработчика, с: положительное конечное число `timeout`; иначе `None`.
@@ -232,8 +225,18 @@ fn timeout_secs(handler: &J) -> Option<f64> {
     }
 }
 
-/// Наши обработчики настроек `root` со сроком: `(событие, команда, срок)`.
-fn our_timeouts(root: &J) -> Vec<(String, String, J)> {
+/// Срок обработчика, мс ([`timeout_secs`]); нет или не число — `None` (как у сверки сроков
+/// `hook::agent_timeout`: такая запись — по умолчанию агента).
+fn timeout_ms(handler: &J) -> Option<u64> {
+    timeout_secs(handler).map(|s| (s * 1000.0).round() as u64)
+}
+
+/// Наши обработчики настроек `root` и их действующий срок: `(событие, команда, срок, с)`. Запись
+/// без `timeout` (или с негодным) — умолчание агента `agent` для события
+/// (`HookAgent::entry_timeout`; M8.9, волна правок стыков, M4): иначе `zam init` опустил бы явным
+/// «полом» запись, у которой умолчание агента больше (Claude Code `PreToolUse` без срока — 600 с,
+/// а не 30). Умолчание неизвестно (событие вне таблицы умолчаний) — запись не учитывается.
+fn our_timeouts(root: &J, agent: HookAgent) -> Vec<(String, String, J)> {
     let mut out = Vec::new();
     let Some(J::Obj(events)) = root.get("hooks") else {
         return out;
@@ -245,15 +248,29 @@ fn our_timeouts(root: &J) -> Vec<(String, String, J)> {
                 continue;
             };
             for h in hs {
-                if let (Some(kind), Some(_), Some(t)) =
-                    (our_kind(h), timeout_secs(h), h.get("timeout"))
-                {
-                    out.push((event.clone(), kind.to_string(), t.clone()));
+                let Some(kind) = our_kind(h) else { continue };
+                let t = match (timeout_secs(h), h.get("timeout")) {
+                    (Some(_), Some(t)) => Some(t.clone()),
+                    _ => Some(agent.entry_timeout(event, None))
+                        .filter(|e| e.known)
+                        .and_then(|e| secs_num(e.ms)),
+                };
+                if let Some(t) = t {
+                    out.push((event.clone(), kind.to_string(), t));
                 }
             }
         }
     }
     out
+}
+
+/// Срок `ms` как число секунд JSON: целое — без дробной части (`600`), иначе дробное (`1.5`).
+fn secs_num(ms: u64) -> Option<J> {
+    if ms.is_multiple_of(1000) {
+        Some(J::Num((ms / 1000).into()))
+    } else {
+        serde_json::Number::from_f64(ms as f64 / 1000.0).map(J::Num)
+    }
 }
 
 /// Пол сроков наших хуков (M8.7, `zam init`): фрагмент сервера `ours`, у каждого нашего
@@ -262,16 +279,146 @@ fn our_timeouts(root: &J) -> Vec<(String, String, J)> {
 /// команды в настройках `root` до слияния. Только вверх: больший срок фрагмента (новый сервер)
 /// и больший срок пользователя в файле сохраняются **[решение исполнителя M8.7]**; чужие
 /// обработчики и пары вне таблицы без прежнего срока — как во фрагменте. Повод: клиент новее
-/// сервера (бюджет старта 3 с) со старым сервером писал агенту срок 2 с, и хук упирался в него.
+/// сервера со старым сервером писал агенту прежний короткий срок, и хук упирался в него.
+///
+/// Исключение — предел самого агента ([`HookAgent::max_timeout_s`]): `SessionEnd` у Codex
+/// больше 3 с агент не выдерживает, и срок там опускается до предела, даже прежний 10 (M8.9
+/// T10).
 pub fn floor_timeouts(ours: &J, root: &J, agent: HookAgent) -> J {
-    let kept = our_timeouts(root);
-    let num = |v: &J| match v {
-        J::Num(n) => n.as_f64().unwrap_or(0.0),
-        _ => 0.0,
-    };
+    let kept = our_timeouts(root, agent);
     let mut out = ours.clone();
-    let Some(J::Obj(events)) = out.get_mut("hooks") else {
-        return out;
+    for_ours(&mut out, |event, kind, h| {
+        let user = kept
+            .iter()
+            .filter(|(e, k, _)| e == event && k == kind)
+            .map(|(_, _, t)| t.clone());
+        let floor = table_floor(agent, event, kind)
+            .into_iter()
+            .chain(user)
+            .max_by(|a, b| num(a).total_cmp(&num(b)));
+        if let Some(f) = floor {
+            lift(h, agent, event, f);
+        }
+        // предел агента — единственный случай «вниз»
+        let ms = agent.entry_timeout(event, timeout_ms(h)).ms;
+        if let Some(TimeoutNeed::Lower(max)) = agent.timeout_need(event, kind, ms) {
+            h.set("timeout", J::Num(max.into()));
+        }
+    });
+    out
+}
+
+/// Срок нашей записи, поднятый автоподъёмом ([`raise_timeouts`], `kimi::raise_timeouts`):
+/// событие, команда, срок до и после, с; `had` — у записи было поле `timeout` (иначе `from` —
+/// умолчание агента).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Raised {
+    pub event: String,
+    pub kind: String,
+    pub from: f64,
+    pub to: f64,
+    pub had: bool,
+}
+
+impl Raised {
+    /// Поднятый срок записи `kind` на событии `event` агента `agent`: явный `explicit_ms` или
+    /// умолчание агента → `to`, с.
+    pub fn new(
+        agent: HookAgent,
+        event: &str,
+        kind: &str,
+        explicit_ms: Option<u64>,
+        to: u32,
+    ) -> Raised {
+        Raised {
+            event: event.to_string(),
+            kind: kind.to_string(),
+            from: agent.entry_timeout(event, explicit_ms).ms as f64 / 1000.0,
+            to: f64::from(to),
+            had: explicit_ms.is_some(),
+        }
+    }
+}
+
+/// Автоподъём сроков (M8.9 T12, хук `session-start`; решение владельца i:01M91HMA2AEP9BN6EWT4EYEBCA)
+/// в тексте настроек `old` (`.claude/settings.json`, `.codex/hooks.json`; с BOM или без): у
+/// каждого нашего обработчика срок ниже «пола» таблицы клиента поднимается до «пола» —
+/// правило `HookAgent::raise_to` (общее со строкой старых сроков и `zam init`): без фрагмента
+/// сервера (старый сервер отдал бы старые сроки) и только вверх. Срок выше «пола» (в том числе
+/// выше предела агента — Codex `SessionEnd` больше 3 с) остаётся, его опускает только `zam init`.
+/// Обработчик без `timeout` — по умолчанию агента для события: ниже «пола» (Claude Code
+/// `UserPromptSubmit` — 30 с) — `timeout` дописывается, не ниже (600 с) — не трогается.
+///
+/// Правка точечная (M8.9 T12, раунд правок 1, m2): меняется только число срока, отсутствующий
+/// `timeout` вставляется последним членом объекта обработчика с разделителями его соседей; всё
+/// прочее — байт в байт (встроенные массивы, `\uXXXX`, отступы, BOM, CRLF). Итог — новый текст и
+/// поднятые сроки; поднимать нечего — `None`. Некорректный JSON — ошибка.
+pub fn raise_timeouts(
+    old: &str,
+    agent: HookAgent,
+) -> Result<Option<(String, Vec<Raised>)>, String> {
+    let (bom, body) = match old.strip_prefix(BOM) {
+        Some(rest) => (BOM, rest),
+        None => ("", old),
+    };
+    let root = Spanned::parse(body).map_err(|e| format!("некорректный JSON ({e})"))?;
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    let mut raised = Vec::new();
+    let Some(events) = root.get("hooks") else {
+        return Ok(None);
+    };
+    for ev in events.entries() {
+        let event = ev.key.as_str();
+        let handlers = ev
+            .value
+            .items()
+            .iter()
+            .filter_map(|g| g.get("hooks"))
+            .flat_map(Spanned::items);
+        for h in handlers {
+            let Some(last) = h.members().last() else {
+                continue;
+            };
+            let j = J::parse(&body[h.start..h.end])?;
+            let Some(kind) = our_kind(&j) else { continue };
+            let explicit = timeout_ms(&j);
+            let Some(to) = agent.raise_to(event, kind, explicit) else {
+                continue;
+            };
+            match h.members().iter().rev().find(|m| m.key == "timeout") {
+                Some(m) => edits.push((m.value.start, m.value.end, to.to_string())),
+                None => {
+                    // разделитель — как между двумя последними членами; член один — запятая и
+                    // пробелы после `{`
+                    let ms = h.members();
+                    let sep = match ms.len() {
+                        1 => format!(",{}", &body[h.start + 1..last.key_start]),
+                        n => body[ms[n - 2].value.end..last.key_start].to_string(),
+                    };
+                    let colon = &body[last.key_end..last.value.start];
+                    let at = last.value.end;
+                    edits.push((at, at, format!("{sep}\"timeout\"{colon}{to}")));
+                }
+            }
+            raised.push(Raised::new(agent, event, kind, explicit, to));
+        }
+    }
+    if raised.is_empty() {
+        return Ok(None);
+    }
+    let mut text = body.to_string();
+    edits.sort_by_key(|e| std::cmp::Reverse(e.0));
+    for (from, to, s) in edits {
+        text.replace_range(from..to, &s);
+    }
+    Ok(Some((format!("{bom}{text}"), raised)))
+}
+
+/// Каждый наш обработчик (`zam hook <вид>`, [`our_kind`]) в `hooks` настроек `root`: событие,
+/// вид и сам обработчик.
+fn for_ours(root: &mut J, mut f: impl FnMut(&str, &str, &mut J)) {
+    let Some(J::Obj(events)) = root.get_mut("hooks") else {
+        return;
     };
     for (event, groups) in events.iter_mut() {
         let J::Arr(groups) = groups else { continue };
@@ -280,27 +427,37 @@ pub fn floor_timeouts(ours: &J, root: &J, agent: HookAgent) -> J {
                 continue;
             };
             for h in hs.iter_mut() {
-                let Some(kind) = our_kind(h).map(str::to_string) else {
-                    continue;
-                };
-                let table = agent.timeout_s(event, &kind).map(|t| J::Num(t.into()));
-                let user = kept
-                    .iter()
-                    .filter(|(e, k, _)| e == event && *k == kind)
-                    .map(|(_, _, t)| t.clone());
-                let floor = table
-                    .into_iter()
-                    .chain(user)
-                    .max_by(|a, b| num(a).total_cmp(&num(b)));
-                if let Some(f) = floor
-                    && timeout_secs(h).is_none_or(|cur| num(&f) > cur)
-                {
-                    h.set("timeout", f);
+                if let Some(kind) = our_kind(h).map(str::to_string) {
+                    f(event, &kind, h);
                 }
             }
         }
     }
-    out
+}
+
+/// «Пол» срока нашего обработчика события `event` с командой `kind` — срок таблицы клиента
+/// ([`HookAgent::timeout_s`]); пара вне таблицы — `None`.
+fn table_floor(agent: HookAgent, event: &str, kind: &str) -> Option<J> {
+    agent.timeout_s(event, kind).map(|t| J::Num(t.into()))
+}
+
+/// Только вверх (M8.7, `zam init`): срок обработчика `h` события `event` — явный `timeout` или
+/// умолчание агента (`HookAgent::entry_timeout`, M8.9 T12) — ниже `floor`: ставится `floor`.
+/// Срока нет и умолчание агента неизвестно — тоже `floor`; известное умолчание не ниже `floor`
+/// (Claude Code — 600 с) не опускается явным сроком.
+fn lift(h: &mut J, agent: HookAgent, event: &str, floor: J) {
+    let t = agent.entry_timeout(event, timeout_ms(h));
+    if !t.known || num(&floor) * 1000.0 > t.ms as f64 {
+        h.set("timeout", floor);
+    }
+}
+
+/// Число JSON как `f64` (не число — 0).
+fn num(v: &J) -> f64 {
+    match v {
+        J::Num(n) => n.as_f64().unwrap_or(0.0),
+        _ => 0.0,
+    }
 }
 
 /// Сливает хуки `ours` (`{"hooks": {событие: [группы]}}`) в настройки агента `root`: наши
@@ -387,8 +544,9 @@ pub enum MergeError {
 }
 
 /// Новый текст JSON-файла настроек после правки `f` (порядок и прочие ключи — на месте, отступ
-/// 2 пробела): пустой файл или его нет — объект; BOM сохраняется при `keep_bom`, CRLF — всегда
-/// (fix round 1, I-1). Общий для хуков `zam init` и выключения встроенной памяти агентов (M8.7).
+/// уровня — как в файле, [`json_indent`]): пустой файл или его нет — объект; BOM сохраняется при
+/// `keep_bom`, CRLF — всегда (fix round 1, I-1). Общий для хуков `zam init`, выключения
+/// встроенной памяти агентов (M8.7) и автоподъёма сроков хуков на старте сессии (M8.9 T12).
 pub fn json_text(
     old: Option<&str>,
     keep_bom: bool,
@@ -407,11 +565,25 @@ pub fn json_text(
         J::parse(body).map_err(MergeError::Parse)?
     };
     f(&mut j).map_err(MergeError::Apply)?;
-    let mut text = j.pretty();
+    let mut text = j.pretty_with(json_indent(body).as_bytes());
     if body.contains("\r\n") {
         text = text.replace('\n', "\r\n");
     }
     Ok(format!("{}{text}", if keep_bom { bom } else { "" }))
+}
+
+/// Отступ уровня JSON-текста `body`: пробельный префикс первой строки с отступом (только пробелы,
+/// до 8, или одна табуляция — так пишут редакторы и `JSON.stringify`); иначе (файла нет, текст в
+/// одну строку, смешанный отступ) — 2 пробела, как пишет `zam init`.
+pub fn json_indent(body: &str) -> &str {
+    let lead = body
+        .lines()
+        .skip(1)
+        .find(|l| !l.trim().is_empty())
+        .map(|l| &l[..l.len() - l.trim_start().len()])
+        .unwrap_or("");
+    let spaces = !lead.is_empty() && lead.len() <= 8 && lead.bytes().all(|b| b == b' ');
+    if spaces || lead == "\t" { lead } else { "  " }
 }
 
 /// BOM, тело и признак CRLF текста TOML-файла.
@@ -589,17 +761,14 @@ mod tests {
         let events: Vec<String> = agent
             .hooks()
             .iter()
-            .map(|h| {
-                let t = if h.timeout_s == 1 { 1 } else { 2 };
-                format!(r#""{}": [{{"hooks": [{}]}}]"#, h.event, handler(h.kind, t))
-            })
+            .map(|h| format!(r#""{}": [{{"hooks": [{}]}}]"#, h.event, handler(h.kind, 2)))
             .collect();
         J::parse(&format!(r#"{{"hooks": {{{}}}}}"#, events.join(", "))).unwrap()
     }
 
-    /// Сроки наших обработчиков: событие → срок.
-    fn timeouts(root: &J) -> Vec<(String, f64)> {
-        our_timeouts(root)
+    /// Сроки наших обработчиков агента `agent`: событие → срок.
+    fn timeouts(root: &J, agent: HookAgent) -> Vec<(String, f64)> {
+        our_timeouts(root, agent)
             .into_iter()
             .map(|(e, _, t)| match t {
                 J::Num(n) => (e, n.as_f64().unwrap()),
@@ -608,16 +777,16 @@ mod tests {
             .collect()
     }
 
-    /// M8.7: фрагмент старого сервера (2/1 с) после пола — сроки таблицы клиента у Claude Code и
-    /// Codex (у Codex `PostToolUse` — 5 с: принимает и ошибку); больший срок фрагмента (новый
-    /// сервер) не трогается; повтор с тем же файлом — те же сроки.
+    /// Фрагмент старого сервера (2 с) после пола — сроки таблицы клиента у Claude Code и Codex (у
+    /// Codex `PostToolUse` — 30 с: принимает и ошибку; `SessionEnd` — 3 с, предел агента); больший
+    /// срок фрагмента (новый сервер) не трогается; повтор с тем же файлом — те же сроки.
     #[test]
     fn floor_raises_old_server_fragment_to_table() {
         for agent in [HookAgent::Claude, HookAgent::Codex] {
             let mut root = J::Obj(Vec::new());
             let f = floor_timeouts(&old_fragment(agent), &root, agent);
             merge_hooks(&mut root, &f).unwrap();
-            let got = timeouts(&root);
+            let got = timeouts(&root, agent);
             assert_eq!(
                 got.len(),
                 agent.hooks().len(),
@@ -629,7 +798,8 @@ mod tests {
                 assert_eq!(t, f64::from(h.timeout_s), "{agent:?} {}", h.event);
             }
             if agent == HookAgent::Codex {
-                assert!(got.contains(&("PostToolUse".to_string(), 5.0)), "{got:?}");
+                assert!(got.contains(&("PostToolUse".to_string(), 30.0)), "{got:?}");
+                assert!(got.contains(&("SessionEnd".to_string(), 3.0)), "{got:?}");
             }
             // повтор: пол по уже поднятому файлу ничего не меняет
             let once = root.pretty();
@@ -639,11 +809,86 @@ mod tests {
         }
         // новый сервер со сроком больше таблицы — его срок
         let newer = J::parse(
-            r#"{"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "zam", "args": ["hook", "session-start"], "timeout": 30}]}]}}"#,
+            r#"{"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "zam", "args": ["hook", "session-start"], "timeout": 90}]}]}}"#,
         )
         .unwrap();
         let f = floor_timeouts(&newer, &J::Obj(Vec::new()), HookAgent::Claude);
         assert_eq!(f, newer);
+    }
+
+    /// M8.9 T10 (§8): прежние записи после `zam init` — Claude Code `pre-tool` 1 → 30,
+    /// `session-start` 15 → 60, Codex `SessionEnd` 10 → 3 (предел агента — единственный случай
+    /// «вниз»); запись выше пола не трогается.
+    #[test]
+    fn floor_t10_values() {
+        let claude = J::parse(
+            r#"{"hooks": {
+                "PreToolUse": [{"hooks": [{"type": "command", "command": "zam", "args": ["hook", "pre-tool"], "timeout": 1}]}],
+                "SessionStart": [{"hooks": [{"type": "command", "command": "zam", "args": ["hook", "session-start"], "timeout": 15}]}],
+                "Stop": [{"hooks": [{"type": "command", "command": "zam", "args": ["hook", "checkpoint"], "timeout": 90}]}]
+            }}"#,
+        )
+        .unwrap();
+        let f = floor_timeouts(&claude, &claude, HookAgent::Claude);
+        let mut merged = claude.clone();
+        merge_hooks(&mut merged, &f).unwrap();
+        let got = timeouts(&merged, HookAgent::Claude);
+        for (ev, t) in [("PreToolUse", 30.0), ("SessionStart", 60.0), ("Stop", 90.0)] {
+            assert!(got.contains(&(ev.to_string(), t)), "{ev}: {got:?}");
+        }
+        let codex = J::parse(
+            r#"{"hooks": {
+                "SessionEnd": [{"hooks": [{"type": "command", "command": "zam hook checkpoint --agent codex", "timeout": 10}]}],
+                "Stop": [{"hooks": [{"type": "command", "command": "zam hook checkpoint --agent codex", "timeout": 10}]}]
+            }}"#,
+        )
+        .unwrap();
+        let f = floor_timeouts(&codex, &codex, HookAgent::Codex);
+        let mut merged = codex.clone();
+        merge_hooks(&mut merged, &f).unwrap();
+        let got = timeouts(&merged, HookAgent::Codex);
+        assert!(got.contains(&("SessionEnd".to_string(), 3.0)), "{got:?}");
+        assert!(got.contains(&("Stop".to_string(), 60.0)), "{got:?}");
+    }
+
+    /// M8.9, волна правок стыков, M4: прежняя наша запись без `timeout` действует по умолчанию
+    /// агента — `zam init` не опускает её явным «полом»: Claude Code `PreToolUse` без срока (600 с)
+    /// после фрагмента со сроком 2 — 600, а не 30; `UserPromptSubmit` без срока (30 с) — «пол»
+    /// 330; `SessionEnd` без срока (1,5 с) — «пол» 60; Codex `SessionEnd` без срока (1 с) — 3.
+    #[test]
+    fn floor_counts_default_of_entry_without_timeout() {
+        let claude = J::parse(
+            r#"{"hooks": {
+                "PreToolUse": [{"hooks": [{"type": "command", "command": "zam", "args": ["hook", "pre-tool"]}]}],
+                "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "zam", "args": ["hook", "prompt"]}]}],
+                "SessionEnd": [{"hooks": [{"type": "command", "command": "zam", "args": ["hook", "checkpoint"]}]}]
+            }}"#,
+        )
+        .unwrap();
+        assert!(
+            timeouts(&claude, HookAgent::Claude).contains(&("SessionEnd".to_string(), 1.5)),
+            "дробное умолчание — дробным числом"
+        );
+        let mut merged = claude.clone();
+        let f = floor_timeouts(&old_fragment(HookAgent::Claude), &claude, HookAgent::Claude);
+        merge_hooks(&mut merged, &f).unwrap();
+        let got = timeouts(&merged, HookAgent::Claude);
+        for (ev, t) in [
+            ("PreToolUse", 600.0),
+            ("UserPromptSubmit", 330.0),
+            ("SessionEnd", 60.0),
+        ] {
+            assert!(got.contains(&(ev.to_string(), t)), "{ev}: {got:?}");
+        }
+        let codex = J::parse(
+            r#"{"hooks": {"SessionEnd": [{"hooks": [{"type": "command", "command": "zam hook checkpoint --agent codex"}]}]}}"#,
+        )
+        .unwrap();
+        let mut merged = codex.clone();
+        let f = floor_timeouts(&old_fragment(HookAgent::Codex), &codex, HookAgent::Codex);
+        merge_hooks(&mut merged, &f).unwrap();
+        let got = timeouts(&merged, HookAgent::Codex);
+        assert!(got.contains(&("SessionEnd".to_string(), 3.0)), "{got:?}");
     }
 
     /// Больший срок пользователя у нашего хука того же события сохраняется (и дробный — как
@@ -653,7 +898,7 @@ mod tests {
     fn floor_keeps_greater_user_timeout_and_foreign() {
         let root = J::parse(
             r#"{"hooks": {
-                "SessionStart": [{"hooks": [{"type": "command", "command": "zam", "args": ["hook", "session-start"], "timeout": 45.5}]}],
+                "SessionStart": [{"hooks": [{"type": "command", "command": "zam", "args": ["hook", "session-start"], "timeout": 75.5}]}],
                 "Stop": [{"hooks": [{"type": "command", "command": "zam", "args": ["hook", "checkpoint"], "timeout": 3}]}],
                 "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "my-guard", "timeout": 300}]}]
             }}"#,
@@ -682,9 +927,9 @@ mod tests {
                 .find(|h| h["command"] == "zam")
                 .unwrap()
         };
-        assert_eq!(ours("SessionStart")["timeout"], 45.5, "{v}");
-        assert_eq!(ours("Stop")["timeout"], 10, "{v}");
-        assert_eq!(ours("UserPromptSubmit")["timeout"], 130, "{v}");
+        assert_eq!(ours("SessionStart")["timeout"], 75.5, "{v}");
+        assert_eq!(ours("Stop")["timeout"], 60, "{v}");
+        assert_eq!(ours("UserPromptSubmit")["timeout"], 330, "{v}");
         assert_eq!(ours("Notification")["timeout"], 2, "{v}");
         // чужие: в файле и во фрагменте — как были
         let prompt = v["hooks"]["UserPromptSubmit"].as_array().unwrap();
@@ -696,6 +941,106 @@ mod tests {
             .find(|h| h["command"] == "lint")
             .unwrap();
         assert_eq!(lint["timeout"], 1, "{v}");
+    }
+
+    /// M8.9 T12: автоподъём — только наши обработчики со сроком ниже «пола» таблицы, только вверх
+    /// (выше «пола» и выше предела агента — как есть); без `timeout` — по умолчанию агента
+    /// (раунд правок 1, I3): Claude `UserPromptSubmit` (30 с) — `timeout` дописан, `PreCompact`
+    /// (600 с) — не тронут; чужие — как есть; повтор ничего не поднимает. Правка точечная (m2):
+    /// кроме чисел срока и дописанного члена — байт в байт (встроенный массив, `\u` в строке,
+    /// отступ 4 пробела, CRLF, BOM).
+    #[test]
+    fn raise_timeouts_up_only() {
+        let old = "\u{feff}{\"model\": \"x\\u00e9\", \"list\": [1,2,  3],\r\n    \"hooks\": {\r\n\
+            \x20       \"SessionStart\": [{\"hooks\": [{\"type\": \"command\", \"command\": \"zam\", \"args\": [\"hook\", \"session-start\"], \"timeout\": 15}]}],\r\n\
+            \x20       \"Stop\": [{\"hooks\": [{\"type\": \"command\", \"command\": \"zam\", \"args\": [\"hook\", \"checkpoint\"], \"timeout\": 75.5}]}],\r\n\
+            \x20       \"PreCompact\": [{\"hooks\": [{\"type\": \"command\", \"command\": \"zam\", \"args\": [\"hook\", \"checkpoint\"]}]}],\r\n\
+            \x20       \"UserPromptSubmit\": [{\"hooks\": [{\"type\": \"command\", \"command\": \"my-guard\", \"timeout\": 1},\r\n\
+            \x20           {\r\n                \"type\": \"command\",\r\n                \"command\": \"zam\",\r\n                \"args\": [\"hook\", \"prompt\"]\r\n            }]}],\r\n\
+            \x20       \"Notification\": [{\"hooks\": [{\"type\": \"command\", \"command\": \"zam\", \"args\": [\"hook\", \"notify\"], \"timeout\": 1}]}]\r\n\
+            \x20   }\r\n}\r\n";
+        let (text, r) = raise_timeouts(old, HookAgent::Claude).unwrap().unwrap();
+        let got: Vec<(&str, &str, f64, f64, bool)> = r
+            .iter()
+            .map(|x| (x.event.as_str(), x.kind.as_str(), x.from, x.to, x.had))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("SessionStart", "session-start", 15.0, 60.0, true),
+                ("UserPromptSubmit", "prompt", 30.0, 330.0, false)
+            ]
+        );
+        let want = old
+            .replace(
+                "\"session-start\"], \"timeout\": 15}",
+                "\"session-start\"], \"timeout\": 60}",
+            )
+            .replace(
+                "\"args\": [\"hook\", \"prompt\"]\r\n",
+                "\"args\": [\"hook\", \"prompt\"],\r\n                \"timeout\": 330\r\n",
+            );
+        assert_eq!(text, want);
+        assert!(raise_timeouts(&text, HookAgent::Claude).unwrap().is_none());
+        // член один — запятая и пробелы после `{`
+        let one =
+            r#"{"hooks": {"UserPromptSubmit": [{"hooks": [{ "command":"zam hook prompt" }]}]}}"#;
+        let (text, _) = raise_timeouts(one, HookAgent::Claude).unwrap().unwrap();
+        assert_eq!(
+            text,
+            one.replace("prompt\" }", "prompt\", \"timeout\":330 }")
+        );
+        // Codex `SessionEnd`: выше предела агента — не опускается, ниже — до 3 с; без срока
+        // (умолчание 1 с) — до 3 с
+        let codex = |t: &str| {
+            format!(
+                r#"{{"hooks": {{"SessionEnd": [{{"hooks": [{{"type": "command", "command": "zam hook checkpoint --agent codex"{t}}}]}}]}}}}"#
+            )
+        };
+        assert!(
+            raise_timeouts(&codex(", \"timeout\": 10"), HookAgent::Codex)
+                .unwrap()
+                .is_none()
+        );
+        let (_, r) = raise_timeouts(&codex(", \"timeout\": 2"), HookAgent::Codex)
+            .unwrap()
+            .unwrap();
+        assert_eq!((r[0].from, r[0].to), (2.0, 3.0));
+        let (text, r) = raise_timeouts(&codex(""), HookAgent::Codex)
+            .unwrap()
+            .unwrap();
+        assert_eq!((r[0].from, r[0].to, r[0].had), (1.0, 3.0, false));
+        assert!(
+            text.ends_with(r#" --agent codex", "timeout": 3}]}]}}"#),
+            "{text}"
+        );
+        // битый JSON — ошибка
+        assert!(raise_timeouts("{\"hooks\": ", HookAgent::Claude).is_err());
+    }
+
+    /// Отступ уровня JSON-файла сохраняется: 4 пробела и табуляция — как были; файла нет, одна
+    /// строка или смешанный отступ — 2 пробела.
+    #[test]
+    fn json_text_keeps_indent() {
+        assert_eq!(json_indent("{\n    \"a\": 1\n}\n"), "    ");
+        assert_eq!(json_indent("{\r\n\t\"a\": 1\r\n}\r\n"), "\t");
+        assert_eq!(json_indent("{\n\n  \"a\": 1\n}"), "  ");
+        assert_eq!(json_indent("{\"a\": 1}"), "  ");
+        assert_eq!(json_indent(""), "  ");
+        assert_eq!(json_indent("{\n \t\"a\": 1\n}"), "  ");
+        let set = |j: &mut J| {
+            j.set("b", J::Bool(true));
+            Ok(())
+        };
+        assert_eq!(
+            json_text(Some("{\n    \"a\": [1]\n}\n"), true, set).unwrap(),
+            "{\n    \"a\": [\n        1\n    ],\n    \"b\": true\n}\n"
+        );
+        assert_eq!(
+            json_text(Some("\u{feff}{\r\n\t\"a\": 1\r\n}"), true, set).unwrap(),
+            "\u{feff}{\r\n\t\"a\": 1,\r\n\t\"b\": true\r\n}\r\n"
+        );
+        assert_eq!(json_text(None, true, set).unwrap(), "{\n  \"b\": true\n}\n");
     }
 
     #[test]
@@ -724,6 +1069,12 @@ mod tests {
             (r#"{"command": "C:\\bin\\zam.exe", "args": ["hook"]}"#, true),
             (r#"{"command": "zam hook pre-tool --agent codex"}"#, true),
             (r#"{"command": "/usr/local/bin/zam hook prompt"}"#, true),
+            // W7.8: путь в кавычках с пробелами — как у сверки сроков хуком
+            (
+                r#"{"command": "\"C:\\Program Files\\zam\\zam.exe\" hook prompt"}"#,
+                true,
+            ),
+            (r#"{"command": "zam.exe hook stop"}"#, true),
             (r#"{"command": "zam", "args": ["status"]}"#, false),
             (r#"{"command": "zamboni hook"}"#, false),
             (r#"{"command": "echo zam hook"}"#, false),

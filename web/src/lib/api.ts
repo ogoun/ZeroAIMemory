@@ -872,8 +872,9 @@ export interface BackupStatus {
   warning: 'no_recent_backup' | null;
 }
 
-/** Кто снимает копию: страница «Копии» или автокопия по расписанию. */
-export type BackupBy = 'webui' | 'schedule';
+/** Кто снимает копию: страница «Копии», автокопия по расписанию или копия перед обновлением
+ * сервера (M8.9 §5.3 п. 2). */
+export type BackupBy = 'webui' | 'schedule' | 'update';
 
 /** Итог копии без пути: имя каталога копии и числа отчёта. */
 export interface BackupReport {
@@ -975,6 +976,94 @@ export const startPurge = (r: PurgeRequest) => call<{ started_at: string }>('POS
 export const purgeState = () => call<PurgeState>('GET', 'admin/purge');
 /** Лёгкий статус копий для плашки `no_recent_backup` (только `{backup}`). */
 export const backupStatus = () => call<{ backup: BackupStatus }>('GET', 'index/status?only=backup');
+
+// ---- обновление сервера (администратор, M8.9: спецификация §5.4, `docs/api-compat.md`) ----
+
+/** Состояние задачи обновления (`status.json`); итоговые — `done`, `rolled_back`, `failed`. */
+export type UpdateJobState =
+  | 'backup'
+  | 'requested'
+  | 'downloading'
+  | 'verifying'
+  | 'stopping'
+  | 'installing'
+  | 'starting'
+  | 'done'
+  | 'rolling_back'
+  | 'rolled_back'
+  | 'failed';
+
+/** Ход задачи обновления (`<data_dir>/update/status.json`): `message` — пояснение шага (у
+ * `requested` — имя копии перед обновлением), `error` — причина `failed` и `rolled_back`,
+ * `backup` — имя копии каталога данных перед обновлением (нет поля — копии не было). */
+export interface UpdateJob {
+  job: string;
+  from: string;
+  to: string;
+  state: UpdateJobState;
+  started_at: string;
+  updated_at: string;
+  message: string | null;
+  error: string | null;
+  backup?: string | null;
+}
+
+/** Режим запуска (§5.1): `can_apply = false` — кнопки нет, `reason` — почему и что сделать. */
+export interface UpdateMode {
+  kind: 'systemd' | 'windows' | 'console';
+  service: string | null;
+  can_apply: boolean;
+  reason: string | null;
+}
+
+/** Последняя проверка выпусков: `next_at` — следующая фоновая (`null` — не идёт). */
+export interface UpdateCheck {
+  enabled: boolean;
+  checked_at: string | null;
+  next_at: string | null;
+  error: string | null;
+}
+
+/** Доступный выпуск: `notes` — текст выпуска (Markdown GitHub, чужое содержимое — только текстом). */
+export interface UpdateRelease {
+  version: string;
+  published_at: string | null;
+  html_url: string;
+  notes: string;
+  asset: { name: string; size: number };
+}
+
+/** Клиент `zam` машины в последнем учтённом запросе (§6.1; только в памяти сервера). */
+export interface ClientSeen {
+  machine: string;
+  version: string;
+  platform: string;
+  last_seen: string;
+}
+
+/** `GET /admin/update`: версия, платформа и сборка сервера, режим, проверка выпусков, доступная
+ * версия, выпуск без комплекта своей платформы, ход задачи и клиенты (недавние первыми). */
+export interface UpdateView {
+  current: string;
+  platform: string;
+  flavor: string;
+  mode: UpdateMode;
+  check: UpdateCheck;
+  available: UpdateRelease | null;
+  newer_without_asset: string | null;
+  job: UpdateJob | null;
+  clients: ClientSeen[];
+}
+
+/** Вид страницы «Обновление»; `signal` — срок опроса (`UPDATE_REQUEST_MS`, `lib/update.ts`). */
+export const getUpdate = (signal?: AbortSignal) => call<UpdateView>('GET', 'admin/update', undefined, undefined, signal);
+/** Проверить выпуски сейчас: чаще раза в 60 с — 429 (`Retry-After`, `code`
+ * `update_check_recent`); идёт другая проверка (фоновая) и не кончилась за 5 с — тоже 429, `code`
+ * `update_check_running`; проверка выключена — 409 `/problems/update-check-disabled`. */
+export const checkUpdate = () => call<UpdateView>('POST', 'admin/update/check');
+/** Обновить до доступной версии: 202 `{job}`; отказы — 400 (версия не та), 409 (`update-running`,
+ * `update-unavailable`, `backup-running` — причина в `detail`), 503 (сервер останавливается). */
+export const applyUpdate = (version: string) => call<{ job: UpdateJob }>('POST', 'admin/update/apply', { version });
 
 /** Событие журнала аудита (`GET /admin/audit`); `details` — JSON события. */
 export interface AuditRow {

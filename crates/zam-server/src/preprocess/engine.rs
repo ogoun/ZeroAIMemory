@@ -85,12 +85,14 @@ async fn ask_json<M: Model>(m: &M, msg: String, deadline: Instant) -> Result<Rep
     Err(Fail::Json)
 }
 
-/// Неудача вызова → итог: ошибка у срока (или оборванный вызов) — срок, иначе класс.
+/// Неудача вызова → итог: ошибка у срока, срок ответа модели (`timeout`) или оборванный вызов —
+/// срок, иначе класс.
 fn verdict_of(f: Fail, deadline: Instant) -> Verdict {
     match f {
         Fail::Json => Verdict::Failed(CallClass::BadJson),
         Fail::Call(e)
             if e.class == CallClass::Aborted
+                || e.class == CallClass::Timeout
                 || Instant::now() + Duration::from_millis(50) >= deadline =>
         {
             Verdict::TimedOut
@@ -277,6 +279,14 @@ mod tests {
         let m = Scripted::new(&[], 1);
         let out = verdict(&m, "задача", &shown(2), deadline(5_000)).await;
         assert_eq!(out.verdict, Verdict::Failed(CallClass::Unavailable));
+        // M8.9 T11: срок ответа модели (класс `timeout`) — `timed_out` и до срока запуска
+        assert_eq!(
+            verdict_of(
+                Fail::Call(CallError::new(CallClass::Timeout)),
+                deadline(60_000)
+            ),
+            Verdict::TimedOut
+        );
     }
 
     /// Слияние: сильные — первыми по счёту (уверенный первый среди них), добавленные моделью —

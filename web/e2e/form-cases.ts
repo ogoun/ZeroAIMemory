@@ -26,6 +26,7 @@ import { fileURLToPath } from 'node:url';
 import { IDEAS_GUID, SOLUTION_GUID } from './seed';
 import { TIDY_MERGE, TIDY_RETRACT, checkFixture, routeTidy, runsReply } from './seed-internal';
 import type { PageCtx } from './mobile-pages';
+import { FIX_NEXT, fixView, routeUpdate } from './update-fixtures';
 
 export interface FormCase {
   /** Латиница без пробелов: имя теста и файла снимка (`<id>-<ширина>.png`). */
@@ -1091,6 +1092,28 @@ export const FORM_CASES: FormCase[] = [
     danger: true,
     kept: async (p) => {
       await expect(p.getByRole('button', { name: `Удалить копию ${FAKE_BACKUP}` })).toBeVisible();
+    },
+  },
+  {
+    // M8.9 §7: подтверждение обновления сервера — рискованное (сервер останавливается): фокус на
+    // «Отмена»; доступная версия — подменой ответа (сервер e2e выпуски не проверяет, решение
+    // контроллера задачи 7)
+    id: 'update-apply',
+    name: 'Обновить сервер',
+    dialog: `Обновить сервер до ${FIX_NEXT}?`,
+    page: () => '#/admin/update',
+    prepare: async (p) => {
+      await routeUpdate(p, () => fixView());
+    },
+    open: (p) => press(p, `Обновить до ${FIX_NEXT}`),
+    route: { method: 'POST', url: /\/api\/v1\/admin\/update\/apply$/ },
+    after: 'notice',
+    confirm: true,
+    danger: true,
+    added: true,
+    kept: async (p) => {
+      await expect(p.getByTestId('update-job')).toHaveCount(0);
+      await expect(p.getByRole('button', { name: `Обновить до ${FIX_NEXT}` })).toBeEnabled();
     },
   },
   {

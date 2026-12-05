@@ -49,6 +49,21 @@
 - stdin и вывод — те же имена (`hookSpecificOutput.additionalContext`, Stop — `decision: "block"` + `reason`); предел контекста ≈ 2500 токенов (`additionalContextLimit`).
 - Изменённый хук ждёт повторного подтверждения в `/hooks` (доверие по хешу).
 
+### Уточнение 2026-12-05: сроки по умолчанию (M8.9)
+
+Сверено с документацией агентов 2026-12-05 (волна правок стыков M8.9); таблица умолчаний в коде —
+`zam_core::agent_hooks::HookAgent::default_timeout_ms` и `max_timeout_s`.
+
+- **Claude Code** (https://code.claude.com/docs/en/hooks, таблица «Common fields»): `timeout`
+  по умолчанию — 600 с у `command`, `http`, `mcp_tool`; 30 с у `UserPromptSubmit`,
+  `PreModelSwitch`, `PostModelSwitch`; 10 с у `MessageDisplay`. Хуки `SessionEnd` делят общий
+  бюджет 1,5 с; больший `timeout` записи поднимает его до своего значения, но не выше 60 с:
+  «SessionEnd hooks share a 1.5-second budget; if your settings set a longer per-hook timeout,
+  Claude Code raises the budget to match, up to 60 seconds».
+- **Codex** (https://learn.chatgpt.com/docs/hooks): без `timeout` — 600 с у большинства хуков;
+  `SessionEnd` и `Interrupt` — 1 с по умолчанию и не больше 3 с: «SessionEnd and Interrupt use 1
+  second by default and support up to 3 seconds» (у `Interrupt` — и в фоне).
+
 ## Выводы для M4
 1. Хуки `zam` пишутся в exec form (`command` + `args`) — без зависимости от shell на Windows.
 2. Ответ всех хуков — JSON с `hookSpecificOutput` (единый путь для всех событий), кроме `checkpoint`: `decision: "block"` только при `stop_hook_active != true`.

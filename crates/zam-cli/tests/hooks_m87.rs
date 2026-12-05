@@ -195,10 +195,12 @@ fn now_secs() -> u64 {
         .as_secs()
 }
 
-/// §2.2: бюджет хука — таблица, ограниченная сроком хука у агента минус 300 мс; срок
-/// неизвестен — 1700 мс. Сервер молчит: `session-start` со сроком агента 1 с выходит около
-/// 0,7 с, без срока — около 1,7 с; срок `session-start` меньше 10 с — строка «сроки хуков
-/// старые» и `systemMessage` человеку (ниже — в `digest_stale_hooks_and_human_note`).
+/// §2.2: бюджет хука — таблица, ограниченная сроком хука у агента минус 1000 мс (M8.9 T10); срок
+/// неизвестен — 1700 мс. Сервер молчит: `session-start` со сроком агента 2 с выходит около
+/// 1 с, без срока — около 1,7 с; срок `session-start` ниже «пола» клиента (60 с) хук поднимает в
+/// файле проекта (M8.9 T12) — строка «подняты» и `systemMessage` человеку, а бюджет и закрепление
+/// этой сессии — по прежнему сроку (агент держит его до конца сессии; ниже — в
+/// `digest_stale_hooks_and_human_note` и `hooks_raised_once_next_session`).
 #[test]
 fn budget_capped_by_agent_timeout() {
     let _g = serial();
@@ -214,27 +216,290 @@ fn budget_capped_by_agent_timeout() {
     );
     let c = context(&o);
     assert!(c.contains("не ответил за срок хука"), "{c}");
-    // срок агента 1 с — 700 мс
-    p.claude_timeouts(&[("SessionStart", "session-start", 1.0)]);
+    // срок агента 2 с — 1000 мс
+    p.claude_timeouts(&[("SessionStart", "session-start", 2.0)]);
     let ev = p.ev("SessionStart", "bc-2", json!({"source": "startup"}));
     let (o, d) = p.hook(&url, "session-start", "claude", &ev, &[]);
     assert!(
-        d >= Duration::from_millis(550) && d < Duration::from_millis(1500),
+        d >= Duration::from_millis(850) && d < Duration::from_millis(2000),
         "{d:?}"
     );
-    // срок 1 с < 10 с: первой строкой — «сроки хуков старые», человеку — `systemMessage`
+    // срок 2 с < 60 с: хук поднял его в файле проекта — первой строкой «подняты», человеку —
+    // `systemMessage` «обновлены»
     let v = json_of(&o);
-    assert_eq!(
-        v["systemMessage"],
-        "ZeroAIMemory: обновите подключение — zam init (сроки хуков)"
+    assert_eq!(v["systemMessage"], common::HOOKS_RAISED_NOTE);
+    let c = context(&o);
+    assert!(
+        c.split_once('\n')
+            .is_some_and(|(l, _)| common::is_raised_line(
+                l,
+                ".claude/settings.json",
+                "claude-settings.json."
+            )),
+        "{v}"
     );
-    assert!(context(&o).starts_with(common::HOOKS_STALE), "{v}");
-    // закрепление сроков за сессией: `hookto-<сессия>.json` со всеми хуками
+    let s: Value = serde_json::from_str(
+        &std::fs::read_to_string(p.repo.join(".claude/settings.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(s["hooks"]["SessionStart"][0]["hooks"][0]["timeout"], 60);
+    // закрепление сроков за сессией: `hookto-<сессия>.json` со всеми хуками — прежний срок 2 с
+    // (поднятый действует со следующей сессии)
     let pin: Value = serde_json::from_str(
         &std::fs::read_to_string(p.session_file("hookto", "bc-2").unwrap()).unwrap(),
     )
     .unwrap();
-    assert_eq!(pin["hooks"]["SessionStart:session-start"], 1000, "{pin}");
+    assert_eq!(pin["hooks"]["SessionStart:session-start"], 2000, "{pin}");
+}
+
+/// M8.9 T12: автоподъём сроков при старте сессии — первый старт поднимает сроки своих записей в
+/// файлах проекта (Claude Code `.claude/settings.json`, Codex `.codex/hooks.json`) до «пола»
+/// клиента: только вверх (чужой хук и больший срок — как были), правка точечная, копия в
+/// `.zeroaimemory/cache/backups/`, строка «подняты … действуют со следующей сессии агента»; второй старт —
+/// без строк о сроках и без записи файла. Файл уровня пользователя (`CLAUDE_CONFIG_DIR`) — не
+/// тронут, совет «вручную» без `systemMessage`.
+#[test]
+fn hooks_raised_once_next_session() {
+    let _g = serial();
+    reset_counts();
+    let (url, _seen) = stub(|_, _, _| (200, json!({"text": "Дайджест."}), Duration::ZERO));
+    let p = Proj::new("raise-once");
+    // отступ 4 пробела, CRLF, чужой хук и порядок ключей — как оставил человек
+    let old = "{\r\n    \"model\": \"opus\",\r\n    \"hooks\": {\r\n        \"Stop\": [\r\n            \
+               {\r\n                \"hooks\": [\r\n                    {\r\n                        \
+               \"type\": \"command\",\r\n                        \"command\": \"zam\",\r\n                        \
+               \"args\": [\"hook\", \"checkpoint\"],\r\n                        \"timeout\": 90\r\n                    \
+               }\r\n                ]\r\n            }\r\n        ],\r\n        \"UserPromptSubmit\": [\r\n            \
+               {\r\n                \"hooks\": [\r\n                    {\r\n                        \
+               \"type\": \"command\",\r\n                        \"command\": \"my-guard\",\r\n                        \
+               \"timeout\": 1\r\n                    },\r\n                    {\r\n                        \
+               \"type\": \"command\",\r\n                        \"command\": \"zam\",\r\n                        \
+               \"args\": [\"hook\", \"prompt\"],\r\n                        \"timeout\": 2\r\n                    \
+               }\r\n                ]\r\n            }\r\n        ],\r\n        \"SessionStart\": [\r\n            \
+               {\r\n                \"hooks\": [\r\n                    {\r\n                        \
+               \"type\": \"command\",\r\n                        \"command\": \"zam\",\r\n                        \
+               \"args\": [\"hook\", \"session-start\"],\r\n                        \"timeout\": 15\r\n                    \
+               }\r\n                ]\r\n            }\r\n        ]\r\n    }\r\n}\r\n";
+    let settings = p.repo.join(".claude/settings.json");
+    std::fs::create_dir_all(p.repo.join(".claude")).unwrap();
+    std::fs::write(&settings, old).unwrap();
+    let start = |agent: &str, s: &str| {
+        let ev = p.ev("SessionStart", s, json!({"source": "startup"}));
+        json_of(&p.hook(&url, "session-start", agent, &ev, &[]).0)
+    };
+    let v = start("claude", "ro-1");
+    assert_eq!(v["systemMessage"], common::HOOKS_RAISED_NOTE, "{v}");
+    let c = v["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    let (first, rest) = c.split_once('\n').unwrap();
+    assert!(
+        common::is_raised_line(first, ".claude/settings.json", "claude-settings.json.")
+            && rest == "Дайджест.",
+        "{c}"
+    );
+    let new = std::fs::read_to_string(&settings).unwrap();
+    // правка точечная (раунд правок 1, m2): кроме двух чисел срока — байт в байт
+    assert_eq!(
+        new,
+        old.replace("\"timeout\": 2\r\n", "\"timeout\": 330\r\n")
+            .replace("\"timeout\": 15\r\n", "\"timeout\": 60\r\n")
+    );
+    let at = |k: &str| new.find(k).unwrap();
+    assert!(
+        at("\"Stop\"") < at("\"UserPromptSubmit\"")
+            && at("\"UserPromptSubmit\"") < at("\"SessionStart\"")
+    );
+    let s: Value = serde_json::from_str(&new).unwrap();
+    let hooks = &s["hooks"];
+    assert_eq!(
+        hooks["Stop"][0]["hooks"][0]["timeout"], 90,
+        "больший — как был"
+    );
+    assert_eq!(
+        hooks["UserPromptSubmit"][0]["hooks"][0]["timeout"], 1,
+        "чужой — как был"
+    );
+    assert_eq!(hooks["UserPromptSubmit"][0]["hooks"][1]["timeout"], 330);
+    assert_eq!(hooks["SessionStart"][0]["hooks"][0]["timeout"], 60);
+    // копия — в кэше проекта (под `.gitignore`), рядом с файлом — ничего (раунд правок 1, I2)
+    let copies = common::backups(&p.repo, "claude-settings.json.");
+    assert_eq!(copies.len(), 1, "{copies:?}");
+    assert_eq!(std::fs::read_to_string(&copies[0]).unwrap(), old);
+    assert!(!p.repo.join(".claude/settings.json.bak-zam").exists());
+    assert!(
+        p.log().contains("сроки хуков подняты в ")
+            && p.log().contains("UserPromptSubmit 2 → 330 с"),
+        "{}",
+        p.log()
+    );
+    // закреплены прежние сроки: агент держит их до конца этой сессии
+    let pin: Value = serde_json::from_str(
+        &std::fs::read_to_string(p.session_file("hookto", "ro-1").unwrap()).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(pin["hooks"]["SessionStart:session-start"], 15000, "{pin}");
+    // второй старт: сроки уже новые — ни строк, ни сообщения, файл не пишется
+    let before = std::fs::metadata(&settings).unwrap().modified().unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    let v = start("claude", "ro-2");
+    assert!(v.get("systemMessage").is_none(), "{v}");
+    assert_eq!(v["hookSpecificOutput"]["additionalContext"], "Дайджест.");
+    assert_eq!(
+        std::fs::metadata(&settings).unwrap().modified().unwrap(),
+        before
+    );
+    // Codex: `.codex/hooks.json` проекта; строка — в дайджесте, `systemMessage` нет
+    let codex = p.repo.join(".codex/hooks.json");
+    std::fs::create_dir_all(p.repo.join(".codex")).unwrap();
+    std::fs::write(
+        &codex,
+        json!({"hooks": {"SessionStart": [{"hooks": [{"type": "command",
+            "command": "zam hook session-start --agent codex", "timeout": 5}]}]}})
+        .to_string(),
+    )
+    .unwrap();
+    let v = start("codex", "rc-1");
+    assert!(v.get("systemMessage").is_none(), "{v}");
+    let c = v["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(
+        c.split_once('\n')
+            .is_some_and(|(l, _)| common::is_raised_line(
+                l,
+                ".codex/hooks.json",
+                "codex-hooks.json."
+            )),
+        "{c}"
+    );
+    let h: Value = serde_json::from_str(&std::fs::read_to_string(&codex).unwrap()).unwrap();
+    assert_eq!(h["hooks"]["SessionStart"][0]["hooks"][0]["timeout"], 60);
+    let v = start("codex", "rc-2");
+    assert_eq!(v["hookSpecificOutput"]["additionalContext"], "Дайджест.");
+    // файл уровня пользователя: не правится — совет «вручную», человеку сообщения нет
+    let user = p.home.join("claude-user");
+    std::fs::create_dir_all(&user).unwrap();
+    let user_text = json!({"hooks": {"PreToolUse": [{"hooks": [{"type": "command",
+        "command": "zam", "args": ["hook", "pre-tool"], "timeout": 1}]}]}})
+    .to_string();
+    std::fs::write(user.join("settings.json"), &user_text).unwrap();
+    let ev = p.ev("SessionStart", "ru-1", json!({"source": "startup"}));
+    let user_dir = user.to_string_lossy().into_owned();
+    let v = json_of(
+        &p.hook(
+            &url,
+            "session-start",
+            "claude",
+            &ev,
+            &[("CLAUDE_CONFIG_DIR", user_dir.as_str())],
+        )
+        .0,
+    );
+    assert!(v.get("systemMessage").is_none(), "{v}");
+    let c = v["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(
+        c.starts_with(common::HOOKS_STALE)
+            && c.contains("PreToolUse 1 с (нужно 30)")
+            && c.contains("поправить вручную")
+            && !c.contains("нужен `zam init`"),
+        "{c}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(user.join("settings.json")).unwrap(),
+        user_text
+    );
+    assert!(!user.join("settings.json.bak-zam").exists());
+    // вместе: файл проекта поднят (первая строка), файл пользователя — совет «вручную» (вторая);
+    // человеку — только «обновлены»
+    p.claude_timeouts(&[("PreToolUse", "pre-tool", 1.0)]);
+    let ev = p.ev("SessionStart", "ru-2", json!({"source": "startup"}));
+    let v = json_of(
+        &p.hook(
+            &url,
+            "session-start",
+            "claude",
+            &ev,
+            &[("CLAUDE_CONFIG_DIR", user_dir.as_str())],
+        )
+        .0,
+    );
+    assert_eq!(v["systemMessage"], common::HOOKS_RAISED_NOTE, "{v}");
+    let c = v["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    let lines: Vec<&str> = c.lines().collect();
+    assert!(
+        lines.len() == 3
+            && lines[0].starts_with(common::HOOKS_RAISED)
+            && lines[1].starts_with(common::HOOKS_STALE)
+            && lines[1].contains("в ~/")
+            && lines[1].contains("поправить вручную")
+            && lines[2] == "Дайджест.",
+        "{c}"
+    );
+    let s: Value = serde_json::from_str(
+        &std::fs::read_to_string(p.repo.join(".claude/settings.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(s["hooks"]["PreToolUse"][0]["hooks"][0]["timeout"], 30);
+}
+
+/// M8.9 T12, раунд правок 1, I3: запись без `timeout` — по умолчанию агента для события. Claude
+/// Code `PreToolUse` без срока (600 с не ниже «пола» 30 с) — не старая: файл не тронут, копий
+/// нет, строк о сроках и сообщения человеку нет; `UserPromptSubmit` без срока (30 с ниже «пола»
+/// 330 с) — срок дописан, строка «подняты».
+#[test]
+fn no_timeout_by_agent_default() {
+    let _g = serial();
+    reset_counts();
+    let (url, _seen) = stub(|_, _, _| (200, json!({"text": "Дайджест."}), Duration::ZERO));
+    let p = Proj::new("no-timeout-default");
+    let settings = p.repo.join(".claude/settings.json");
+    std::fs::create_dir_all(p.repo.join(".claude")).unwrap();
+    let text = json!({"hooks": {
+        "SessionStart": [{"hooks": [{"type": "command", "command": "zam",
+            "args": ["hook", "session-start"], "timeout": 60}]}],
+        "PreToolUse": [{"hooks": [{"type": "command", "command": "zam",
+            "args": ["hook", "pre-tool"]}]}]
+    }})
+    .to_string();
+    std::fs::write(&settings, &text).unwrap();
+    let ev = p.ev("SessionStart", "nt-1", json!({"source": "startup"}));
+    let v = json_of(&p.hook(&url, "session-start", "claude", &ev, &[]).0);
+    assert!(v.get("systemMessage").is_none(), "{v}");
+    assert_eq!(v["hookSpecificOutput"]["additionalContext"], "Дайджест.");
+    assert_eq!(std::fs::read_to_string(&settings).unwrap(), text);
+    assert!(common::backups(&p.repo, "").is_empty());
+    // `UserPromptSubmit` без срока — дописан 330
+    let text = text.replace(
+        "\"PreToolUse\"",
+        "\"UserPromptSubmit\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"zam\",\"args\":[\"hook\",\"prompt\"]}]}],\"PreToolUse\"",
+    );
+    std::fs::write(&settings, &text).unwrap();
+    let ev = p.ev("SessionStart", "nt-2", json!({"source": "startup"}));
+    let v = json_of(&p.hook(&url, "session-start", "claude", &ev, &[]).0);
+    assert_eq!(v["systemMessage"], common::HOOKS_RAISED_NOTE, "{v}");
+    let c = v["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    let (first, rest) = c.split_once('\n').unwrap();
+    assert!(
+        common::is_raised_line(first, ".claude/settings.json", "claude-settings.json.")
+            && rest == "Дайджест.",
+        "{c}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&settings).unwrap(),
+        text.replace("\"prompt\"]}", "\"prompt\"],\"timeout\":330}")
+    );
+    assert!(
+        p.log().contains("UserPromptSubmit без срока (30) → 330 с"),
+        "{}",
+        p.log()
+    );
 }
 
 /// §2.3: тело `POST /recall` хука несёт `timeout_ms` — остаток срока клиента минус 100 мс;
@@ -246,10 +511,10 @@ fn recall_timeout_ms_and_old_server_400() {
     reset_counts();
     let (url, seen) = stub(|_, _, _| (200, json!({"text": "Дайджест."}), Duration::ZERO));
     let p = Proj::new("timeout-ms");
-    // новые шаблоны: `session-start` 15 с, `prompt` 130 с
+    // новые шаблоны: `session-start` 60 с, `prompt` 330 с
     p.claude_timeouts(&[
-        ("SessionStart", "session-start", 15.0),
-        ("UserPromptSubmit", "prompt", 130.0),
+        ("SessionStart", "session-start", 60.0),
+        ("UserPromptSubmit", "prompt", 330.0),
     ]);
     let ev = p.ev("SessionStart", "tm-1", json!({"source": "startup"}));
     let (o, _) = p.hook(&url, "session-start", "claude", &ev, &[]);
@@ -257,7 +522,7 @@ fn recall_timeout_ms_and_old_server_400() {
     assert!(json_of(&o).get("systemMessage").is_none(), "сроки новые");
     let b = recalls(&seen, "session_start").pop().unwrap();
     let t = b["timeout_ms"].as_u64().unwrap();
-    assert!(t > 1500 && t <= 3000 - 30 - 100, "бюджет 3000: {t}");
+    assert!(t > 1500 && t <= 15_000 - 30 - 100, "бюджет 15 000: {t}");
     let pr = p.ev(
         "UserPromptSubmit",
         "tm-1",
@@ -266,7 +531,7 @@ fn recall_timeout_ms_and_old_server_400() {
     p.hook(&url, "prompt", "claude", &pr, &[]);
     let b = recalls(&seen, "prompt").pop().unwrap();
     let t = b["timeout_ms"].as_u64().unwrap();
-    assert!(t > 1000 && t <= 2000 - 30 - 100, "бюджет 2000: {t}");
+    assert!(t > 1000 && t <= 10_000 - 30 - 100, "бюджет 10 000: {t}");
     // старый сервер: 400 на `timeout_ms` — повтор без поля
     reset_counts();
     let (old, seen) = stub(|_, _, b| {
@@ -308,7 +573,7 @@ fn late_delivery_next_hook_once() {
         _ => (200, json!({"text": ""}), Duration::ZERO),
     });
     let p = Proj::new("late");
-    p.claude_timeouts(&[("SessionStart", "session-start", 1.0)]);
+    p.claude_timeouts(&[("SessionStart", "session-start", 2.0)]);
     let s = "lt-1";
     let ev = p.ev("SessionStart", s, json!({"source": "startup"}));
     let (o, _) = p.hook(&url, "session-start", "claude", &ev, &[common::LATE_ON]);
@@ -339,7 +604,7 @@ fn late_delivery_next_hook_once() {
     assert_eq!(late["source"], "startup");
     assert_eq!(late["text"], "Дайджест поздний.");
     assert!(late["fetched_at"].is_string());
-    // повтор — то же тело и `timeout_ms` по сроку процесса (60 с)
+    // повтор — то же тело и `timeout_ms` по сроку процесса (300 с)
     let bodies = recalls(&seen, "session_start");
     assert_eq!(bodies.len(), 2, "{bodies:?}");
     assert_eq!(bodies[1]["session_id"], s);
@@ -358,8 +623,10 @@ fn late_delivery_next_hook_once() {
     assert!(p.session_file("late", s).is_none());
     let (o, _) = p.hook(&url, "pre-tool", "claude", &pre, &[]);
     assert_eq!(context(&o), "");
-    // выключено по умолчанию в тестах (`ZAM_TEST_LATE=0`) — процесс не запускается
+    // выключено по умолчанию в тестах (`ZAM_TEST_LATE=0`) — процесс не запускается; срок 2 с —
+    // заново: первый старт поднял его в файле (M8.9 T12)
     reset_counts();
+    p.claude_timeouts(&[("SessionStart", "session-start", 2.0)]);
     let ev = p.ev("SessionStart", "lt-2", json!({"source": "startup"}));
     let before = p.log().matches("доставка с опозданием: запущена").count();
     let (o, _) = p.hook(&url, "session-start", "claude", &ev, &[]);
@@ -431,8 +698,8 @@ fn hookstat_and_status_line() {
     let (slow, _seen) = stub(|_, _, _| (200, json!({"text": "Д"}), Duration::from_secs(5)));
     let p = Proj::new("hookstat");
     p.claude_timeouts(&[
-        ("SessionStart", "session-start", 0.8),
-        ("UserPromptSubmit", "prompt", 0.8),
+        ("SessionStart", "session-start", 1.5),
+        ("UserPromptSubmit", "prompt", 1.5),
     ]);
     let ev = p.ev("SessionStart", "hs-1", json!({"source": "startup"}));
     p.hook(&slow, "session-start", "claude", &ev, &[]);
@@ -510,9 +777,11 @@ fn hookstat_and_status_line() {
     assert_eq!(v["hooks_24h"]["timeouts"], 1, "{v}");
 }
 
-/// §4.5: ответ `/recall` с `agent_block {current, outdated: true}` и старый срок хуков —
-/// `systemMessage` человеку у Claude Code «(блок v8 → v11, сроки хуков)»; у Codex — только строка
-/// дайджеста; старый сервер без `agent_block` и новые сроки — без сообщения.
+/// §4.5: ответ `/recall` с `agent_block {current, outdated: true}` и старый срок хуков, который хук
+/// поднять не смог (файл только для чтения, M8.9 T12) — `systemMessage` человеку у Claude Code
+/// «(блок v8 → v11, сроки хуков)», файл не тронут; поднял — «(блок v8 → v11)» и строкой ниже
+/// «сроки хуков обновлены»; у Codex — только строка дайджеста; старый сервер без `agent_block`
+/// и новые сроки — без сообщения.
 #[test]
 fn digest_stale_hooks_and_human_note() {
     let _g = serial();
@@ -531,8 +800,18 @@ fn digest_stale_hooks_and_human_note() {
     )
     .unwrap();
     p.claude_timeouts(&[("SessionStart", "session-start", 2.0)]);
+    // файл только для чтения: поднять нельзя — прежний совет `zam init`, файл не тронут
+    let settings = p.repo.join(".claude/settings.json");
+    let before = std::fs::read_to_string(&settings).unwrap();
+    let readonly = |on: bool| {
+        let mut perm = std::fs::metadata(&settings).unwrap().permissions();
+        perm.set_readonly(on);
+        std::fs::set_permissions(&settings, perm).unwrap();
+    };
+    readonly(true);
     let ev = p.ev("SessionStart", "hn-1", json!({"source": "startup"}));
     let (o, _) = p.hook(&url, "session-start", "claude", &ev, &[]);
+    readonly(false);
     let v = json_of(&o);
     assert_eq!(
         v["systemMessage"],
@@ -540,7 +819,31 @@ fn digest_stale_hooks_and_human_note() {
     );
     let c = context(&o);
     assert!(
-        c.starts_with(common::HOOKS_STALE) && c.ends_with("\nДайджест."),
+        c.starts_with(common::HOOKS_STALE)
+            && c.contains("нужен `zam init`")
+            && c.ends_with("\nДайджест."),
+        "{c}"
+    );
+    assert_eq!(std::fs::read_to_string(&settings).unwrap(), before);
+    assert!(
+        p.log().contains("не подняты: файл только для чтения"),
+        "{}",
+        p.log()
+    );
+    // файл доступен: сроки подняты — блок по-прежнему с `zam init`, сроки — «обновлены»
+    let ev = p.ev("SessionStart", "hn-1b", json!({"source": "startup"}));
+    let (o, _) = p.hook(&url, "session-start", "claude", &ev, &[]);
+    let v = json_of(&o);
+    assert_eq!(
+        v["systemMessage"],
+        format!(
+            "ZeroAIMemory: обновите подключение — zam init (блок v8 → v11)\n{}",
+            common::HOOKS_RAISED_NOTE
+        )
+    );
+    let c = context(&o);
+    assert!(
+        c.starts_with(common::HOOKS_RAISED) && c.ends_with("\nДайджест."),
         "{c}"
     );
     // Codex: без `systemMessage`, строка — в дайджесте
@@ -555,9 +858,9 @@ fn digest_stale_hooks_and_human_note() {
     let (o, _) = p.hook(&url, "session-start", "codex", &ev, &[]);
     let v = json_of(&o);
     assert!(v.get("systemMessage").is_none(), "{v}");
-    assert!(context(&o).starts_with(common::HOOKS_STALE));
+    assert!(context(&o).starts_with(common::HOOKS_RAISED));
     // новые сроки и актуальный блок — тишина для человека
-    p.claude_timeouts(&[("SessionStart", "session-start", 15.0)]);
+    p.claude_timeouts(&[("SessionStart", "session-start", 60.0)]);
     std::fs::write(
         p.repo.join("CLAUDE.md"),
         "<!-- zeroaimemory:begin v11 -->\nZeroAIMemoryUrl=http://h\n<!-- zeroaimemory:end -->\n",

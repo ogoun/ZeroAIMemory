@@ -1,6 +1,7 @@
 //! Копия в процессе сервера (M7 §5.6 п. 1): **один замок** у страницы «Администрирование →
-//! Копии» (`POST /admin/backups`) и автокопии воркера обслуживания
-//! ([`crate::maintenance::backup_tick`]).
+//! Копии» (`POST /admin/backups`), автокопии воркера обслуживания
+//! ([`crate::maintenance::backup_tick`]) и копии перед обновлением сервера
+//! (`POST /admin/update/apply`, M8.9 §5.3 п. 2, [`RunBy::Update`]).
 //!
 //! - [`BackupRunner::try_start`] берёт замок или отвечает [`Busy`] с тем, кто его держит; замок
 //!   снимает [`RunGuard`] — при итоге ([`RunGuard::run`], [`RunGuard::release`]) или при
@@ -39,6 +40,8 @@ pub enum RunBy {
     WebUi,
     /// Автокопия по расписанию `[backup] schedule = "daily"`.
     Schedule,
+    /// Копия перед обновлением сервера (`POST /admin/update/apply`, M8.9 §5.3 п. 2).
+    Update,
 }
 
 impl RunBy {
@@ -47,6 +50,7 @@ impl RunBy {
         match self {
             RunBy::WebUi => "webui",
             RunBy::Schedule => "schedule",
+            RunBy::Update => "update",
         }
     }
 }
@@ -261,8 +265,9 @@ impl RunGuard {
     }
 
     /// Копия под этим замком целиком (см. модуль): блокирующий поток, ротация при `daily`,
-    /// аудит `server.backup` (`actor` — `admin` у WebUI, `system` у расписания; `ip` — адрес
-    /// клиента), итог в состоянии; замок снимается в конце. Сбой аудита — WARN, не итог копии.
+    /// аудит `server.backup` (`actor` — `admin` у WebUI и копии перед обновлением, `system` у
+    /// расписания; `ip` — адрес клиента), итог в состоянии; замок снимается в конце. Сбой
+    /// аудита — WARN, не итог копии.
     pub async fn run(
         self,
         cfg: &ServerConfig,
@@ -301,7 +306,7 @@ impl RunGuard {
         };
         let report = result.as_ref().ok().map(ReportView::of);
         let actor = match by {
-            RunBy::WebUi => "admin",
+            RunBy::WebUi | RunBy::Update => "admin",
             RunBy::Schedule => "system",
         };
         let target = report.as_ref().map(|r| r.name.clone());

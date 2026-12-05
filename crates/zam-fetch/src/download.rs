@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
@@ -59,8 +59,9 @@ fn check_size(path: &Path, what: &str, expected: Option<u64>) -> Result<(), Fetc
     }
 }
 
-/// Адрес на локальной петле (`127.0.0.1`, `localhost`, `[::1]`): к нему прокси не применяется.
-fn is_loopback(url: &str) -> bool {
+/// Адрес на локальной петле (`127.0.0.1`, `localhost`, `[::1]`): к нему прокси не применяется
+/// (общий признак загрузок и запросов сервера к GitHub, M8.9 §4).
+pub fn is_loopback(url: &str) -> bool {
     let rest = url.split_once("://").map_or(url, |(_, r)| r);
     let host = rest.split(['/', '?', '#']).next().unwrap_or("");
     let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
@@ -75,54 +76,168 @@ fn is_loopback(url: &str) -> bool {
             .is_ok_and(|ip| ip.is_loopback())
 }
 
-/// Скачивает `url` в `dest` (через прокси из окружения, кроме локальной петли), с таймаутами.
+/// Адрес `https://` (схема без учёта регистра).
+pub fn is_https(url: &str) -> bool {
+    url.get(..8)
+        .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
+}
+
+/// Общий срок загрузки файла (крупные архивы — cuDNN 1,3 ГБ, комплект сервера — на медленном
+/// канале); у [`download_with_retry`] — на все попытки вместе с паузами.
+pub const DOWNLOAD_TOTAL: Duration = Duration::from_secs(4 * 3600);
+/// Паузы перед повторами [`download_with_retry`] по умолчанию (M8.9 T11): до трёх повторов —
+/// через 2, 5 и 10 с.
+pub const DOWNLOAD_RETRY_PAUSES: [Duration; 3] = [
+    Duration::from_secs(2),
+    Duration::from_secs(5),
+    Duration::from_secs(10),
+];
+
+/// Скачивает `url` в `dest` (через прокси из окружения, кроме локальной петли), с таймаутами;
+/// начатое по `https://` перенаправляется только на `https://`. Одна попытка, общий срок —
+/// [`DOWNLOAD_TOTAL`].
 /// `size` — закреплённый размер, если задан: тело длиннее обрывает загрузку (сервер отдаёт не
 /// тот файл — гигабайты впустую не качаются; [`FetchError::SizeExceeded`]), короче — ошибка
 /// после загрузки ([`FetchError::SizeMismatch`]). При ошибке частичный `dest` остаётся — его
 /// удаляет вызывающий.
 pub fn download(url: &str, dest: &Path, size: Option<u64>) -> Result<(), FetchError> {
+    download_once(url, dest, size, DOWNLOAD_TOTAL).map_err(|f| f.error)
+}
+
+/// [`download`] с повторами (M8.9 T11, комплект сервера): сбой соединения (отказ, имя не
+/// разрешилось, срок соединения или ответа), ответ 5xx, оборванное или короткое тело — повтор
+/// после паузы `pauses[i]` (сколько пауз, столько повторов; по умолчанию —
+/// [`DOWNLOAD_RETRY_PAUSES`]), загрузка — с начала (`dest` перезаписывается). Не повторяются:
+/// 4xx и прочие коды, тело длиннее `size`, ошибка записи файла, общий срок. [`DOWNLOAD_TOTAL`]
+/// — на все попытки вместе с паузами: пауза, после которой срока не останется, не начинается.
+/// Итог — ошибка последней попытки.
+pub fn download_with_retry(
+    url: &str,
+    dest: &Path,
+    size: Option<u64>,
+    pauses: &[Duration],
+) -> Result<(), FetchError> {
+    let t0 = Instant::now();
+    let mut i = 0;
+    loop {
+        let left = DOWNLOAD_TOTAL.saturating_sub(t0.elapsed());
+        let f = match download_once(url, dest, size, left) {
+            Ok(()) => return Ok(()),
+            Err(f) => f,
+        };
+        let Some(&p) = pauses.get(i).filter(|_| f.retry) else {
+            return Err(f.error);
+        };
+        if t0.elapsed().saturating_add(p) >= DOWNLOAD_TOTAL {
+            return Err(f.error);
+        }
+        std::thread::sleep(p);
+        i += 1;
+    }
+}
+
+/// Неудача одной попытки загрузки: ошибка и можно ли повторить ([`download_with_retry`]).
+struct Failed {
+    error: FetchError,
+    retry: bool,
+}
+
+impl Failed {
+    fn new(error: FetchError, retry: bool) -> Failed {
+        Failed { error, retry }
+    }
+}
+
+/// Ошибка `ureq` запроса стоит повтора: сбой соединения, срок (кроме общего) или ответ 5xx.
+fn transient(e: &ureq::Error) -> bool {
+    match e {
+        ureq::Error::StatusCode(s) => (500..=599).contains(s),
+        ureq::Error::Timeout(t) => *t != ureq::Timeout::Global,
+        ureq::Error::Io(_) | ureq::Error::HostNotFound | ureq::Error::ConnectionFailed => true,
+        _ => false,
+    }
+}
+
+/// Ошибка чтения тела стоит повтора (обрыв соединения, срок чтения), кроме общего срока.
+fn transient_read(e: &io::Error) -> bool {
+    match e.get_ref().and_then(|x| x.downcast_ref::<ureq::Error>()) {
+        Some(u) => transient(u),
+        None => true,
+    }
+}
+
+/// Одна попытка [`download`] с общим сроком `global`.
+fn download_once(
+    url: &str,
+    dest: &Path,
+    size: Option<u64>,
+    global: Duration,
+) -> Result<(), Failed> {
     let mut cfg = ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(30)))
         .timeout_recv_response(Some(Duration::from_secs(60)))
-        // крупные архивы (cuDNN — 1,3 ГБ) на медленном канале
-        .timeout_global(Some(Duration::from_secs(4 * 3600)));
+        .timeout_global(Some(global));
     if is_loopback(url) {
         cfg = cfg.proxy(None);
     }
+    // начатое по https:// и перенаправляется только на https:// (M8.9 §5.2: помощник обновления
+    // доверяет ссылке выпуска, а не тому, куда её перенаправят)
+    if is_https(url) {
+        cfg = cfg.https_only(true);
+    }
     let agent: ureq::Agent = cfg.build().into();
-    let http = |e: ureq::Error| FetchError::Http {
+    let http = |message: String| FetchError::Http {
         url: url.to_string(),
-        message: e.to_string(),
+        message,
     };
-    let resp = agent.get(url).call().map_err(http)?;
+    let resp = agent
+        .get(url)
+        .call()
+        .map_err(|e| Failed::new(http(e.to_string()), transient(&e)))?;
     let mut reader = resp.into_body().into_reader();
-    let mut out = File::create(dest).map_err(FetchError::io(format!(
-        "не удалось создать {}",
-        dest.display()
-    )))?;
-    let copy_err = |e: io::Error| FetchError::Http {
-        url: url.to_string(),
-        message: e.to_string(),
-    };
-    match size {
-        None => {
-            io::copy(&mut reader, &mut out).map_err(copy_err)?;
-        }
-        Some(max) => {
-            let mut limited = reader.take(max.saturating_add(1));
-            let n = io::copy(&mut limited, &mut out).map_err(copy_err)?;
-            // прочитано max + 1 — сколько всего, неизвестно
-            if n > max {
-                return Err(FetchError::SizeExceeded {
+    let mut out = File::create(dest)
+        .map_err(FetchError::io(format!(
+            "не удалось создать {}",
+            dest.display()
+        )))
+        .map_err(|e| Failed::new(e, false))?;
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut got: u64 = 0;
+    loop {
+        let n = match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                let retry = transient_read(&e);
+                return Err(Failed::new(http(e.to_string()), retry));
+            }
+        };
+        got = got.saturating_add(n as u64);
+        // прочитано больше max — сколько всего, неизвестно
+        if let Some(max) = size
+            && got > max
+        {
+            return Err(Failed::new(
+                FetchError::SizeExceeded {
                     what: url.to_string(),
                     max,
-                });
-            }
+                },
+                false,
+            ));
         }
+        out.write_all(&buf[..n])
+            .map_err(FetchError::io(format!("запись {}", dest.display())))
+            .map_err(|e| Failed::new(e, false))?;
     }
     out.flush()
-        .map_err(FetchError::io(format!("запись {}", dest.display())))?;
-    check_size(dest, url, size)
+        .map_err(FetchError::io(format!("запись {}", dest.display())))
+        .map_err(|e| Failed::new(e, false))?;
+    // короче закреплённого — тело оборвано без ошибки чтения (соединение без длины): повтор
+    check_size(dest, url, size).map_err(|e| {
+        let retry = matches!(e, FetchError::SizeMismatch { .. });
+        Failed::new(e, retry)
+    })
 }
 
 /// Путь внутри архива без `./` и с прямыми слэшами.
@@ -1304,5 +1419,126 @@ mod tests {
         // на месте, но другого размера — перекачивается (сервер закрыт — ошибка, файл удалён)
         assert!(fetch_file(&url, HELLO_SHA, Some(6), &dest).is_err());
         assert!(!dest.exists());
+    }
+
+    /// Ответ сценарного сервера [`serve_script`].
+    #[derive(Clone, Copy)]
+    enum Scripted {
+        /// Код без тела.
+        Status(u16),
+        /// `200` с полным `Content-Length`, но тело — только первые `n` байт, затем закрытие.
+        Cut(usize),
+        /// `200` и тело целиком.
+        Full,
+    }
+
+    /// Локальный HTTP-сервер по сценарию: `i`-й запрос — `script[i]` (дальше — последний);
+    /// тело — `body`. Возвращает URL и счётчик запросов.
+    fn serve_script(
+        body: &'static [u8],
+        script: Vec<Scripted>,
+    ) -> (String, std::sync::Arc<AtomicUsize>) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/bundle.zip", l.local_addr().unwrap());
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let h = hits.clone();
+        std::thread::spawn(move || {
+            for conn in l.incoming() {
+                let Ok(mut s) = conn else { return };
+                let mut req = Vec::new();
+                let mut b = [0u8; 1024];
+                while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match io::Read::read(&mut s, &mut b) {
+                        Ok(0) | Err(_) => break,
+                        Ok(k) => req.extend_from_slice(&b[..k]),
+                    }
+                }
+                let i = h.fetch_add(1, Ordering::SeqCst);
+                let step = script[i.min(script.len() - 1)];
+                let (status, sent) = match step {
+                    Scripted::Status(c) => (c, &body[..0]),
+                    Scripted::Cut(n) => (200, &body[..n]),
+                    Scripted::Full => (200, body),
+                };
+                let len = if matches!(step, Scripted::Status(_)) {
+                    0
+                } else {
+                    body.len()
+                };
+                let head = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
+                );
+                let _ = s.write_all(head.as_bytes());
+                let _ = s.write_all(sent);
+                let _ = s.flush();
+            }
+        });
+        (url, hits)
+    }
+
+    const PAUSES_MS: [Duration; 3] = [
+        Duration::from_millis(1),
+        Duration::from_millis(1),
+        Duration::from_millis(1),
+    ];
+    const BUNDLE: &[u8] = b"bundle-bytes-0123456789";
+
+    /// M8.9 T11: загрузка комплекта повторяется при 5xx и оборванном теле (с начала), до трёх
+    /// повторов; файл — целиком.
+    #[test]
+    fn download_with_retry_recovers() {
+        let d = tmp("download_retry_ok");
+        let size = Some(BUNDLE.len() as u64);
+        for (name, script) in [
+            ("503", vec![Scripted::Status(503), Scripted::Full]),
+            ("cut", vec![Scripted::Cut(5), Scripted::Full]),
+            (
+                "three",
+                vec![
+                    Scripted::Status(502),
+                    Scripted::Cut(3),
+                    Scripted::Status(504),
+                    Scripted::Full,
+                ],
+            ),
+        ] {
+            let (url, hits) = serve_script(BUNDLE, script);
+            let dest = d.join(format!("{name}.zip"));
+            download_with_retry(&url, &dest, size, &PAUSES_MS).unwrap();
+            assert_eq!(std::fs::read(&dest).unwrap(), BUNDLE, "{name}");
+            assert_eq!(
+                hits.load(Ordering::SeqCst),
+                if name == "three" { 4 } else { 2 },
+                "{name}"
+            );
+        }
+    }
+
+    /// M8.9 T11: после трёх повторов — ошибка последней попытки; 4xx и тело длиннее закреплённого
+    /// размера не повторяются; паузы — по списку (сколько пауз, столько повторов).
+    #[test]
+    fn download_with_retry_gives_up() {
+        let d = tmp("download_retry_fail");
+        let size = Some(BUNDLE.len() as u64);
+        let (url, hits) = serve_script(BUNDLE, vec![Scripted::Status(503)]);
+        let e = download_with_retry(&url, &d.join("a.zip"), size, &PAUSES_MS).unwrap_err();
+        assert!(e.to_string().contains("503"), "{e}");
+        assert_eq!(hits.load(Ordering::SeqCst), 4);
+        let (url, hits) = serve_script(BUNDLE, vec![Scripted::Status(404)]);
+        let e = download_with_retry(&url, &d.join("b.zip"), size, &PAUSES_MS).unwrap_err();
+        assert!(e.to_string().contains("404"), "{e}");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        let (url, hits) = serve_script(BUNDLE, vec![Scripted::Full]);
+        let e = download_with_retry(&url, &d.join("c.zip"), Some(4), &PAUSES_MS).unwrap_err();
+        assert!(matches!(e, FetchError::SizeExceeded { .. }), "{e}");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            DOWNLOAD_RETRY_PAUSES,
+            [
+                Duration::from_secs(2),
+                Duration::from_secs(5),
+                Duration::from_secs(10)
+            ]
+        );
     }
 }

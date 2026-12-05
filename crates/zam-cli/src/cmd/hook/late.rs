@@ -8,8 +8,9 @@
 //! 1. Хук запускает отсоединённый процесс `zam hook late --agent <агент>` ([`spawn`], как фоновую
 //!    `zam code sync`) и передаёт ему на stdin запрос `{hook_event_name: "ZamLate", session_id,
 //!    cwd, event, source, body}`, где `body` — тело того же `/recall`.
-//! 2. Процесс ([`run`]) повторяет запрос со сроком до [`LATE_MS`] (60 с; сервер недоступен —
-//!    повторы с паузами [`RETRY_PAUSES_MS`] в том же сроке) и пишет текст в
+//! 2. Процесс ([`run`]) повторяет запрос со сроком до [`LATE_MS`] (300 с; сбой сети — повторы с
+//!    паузами [`RETRY_PAUSES_MS`] в том же сроке по правилу клиента:
+//!    [`crate::client::transient`], `/recall` идемпотентен) и пишет текст в
 //!    `cache/late-<сессия>.json`: `{event, source, text, fetched_at}`. Пустой ответ и контрольная
 //!    группа — файла нет; пакет восстановления Kimi, уже выданный самим `prompt` (метки сжатия
 //!    нет), — тоже. Настройки сервера из ответа (`hooks`) запоминаются, как у `session-start`.
@@ -24,7 +25,7 @@
 //! Новый старт сессии убирает недоставленный файл прошлого старта ([`clear`]): его дайджест
 //! новее. Выключается ключом клиента `[hooks] late_delivery = false`; процесс не запускается и
 //! при выключенном дайджесте (`session_start`). Текущий каталог процесса — каталог исполняемого
-//! файла **[решение исполнителя M8.7]**: каталог проекта (на Windows) не занят до 60 с, его можно
+//! файла **[решение исполнителя M8.7]**: каталог проекта (на Windows) не занят до 300 с, его можно
 //! удалить и переименовать; проект процесс находит по `cwd` запроса.
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -43,7 +44,7 @@ use crate::client::CliError;
 /// Событие входа процесса доставки с опозданием (своё: агенты такого не шлют).
 pub const EVENT: &str = "ZamLate";
 /// Срок процесса доставки с опозданием на все попытки, мс.
-pub const LATE_MS: u64 = 60_000;
+pub const LATE_MS: u64 = 300_000;
 /// Запись старше — не выводится.
 pub const LATE_TTL: Duration = Duration::from_secs(2 * 3600);
 /// Префикс файла записи в кэше проекта.
@@ -58,9 +59,9 @@ pub const START_HEAD: &str =
 /// Строка перед пакетом восстановления с опозданием.
 pub const RECOVERY_HEAD: &str =
     "ZeroAIMemory: пакет восстановления с опозданием (сервер не успел после сжатия):";
-/// Паузы между попытками при недоступном сервере (отказ соединения, обрыв), мс — в сроке
-/// [`LATE_MS`].
-pub const RETRY_PAUSES_MS: [u64; 4] = [2_000, 4_000, 8_000, 16_000];
+/// Паузы между попытками при сбое сети ([`crate::client::transient`]), мс — в сроке
+/// [`LATE_MS`]. Свои: клиент процесса — без повторов слоя клиента и без метки недоступности.
+pub const RETRY_PAUSES_MS: [u64; 6] = [2_000, 4_000, 8_000, 16_000, 32_000, 64_000];
 
 /// `late-<сессия>.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -149,15 +150,18 @@ pub fn run(env: &Env, inp: &Input) -> Output {
         return Output::Empty;
     }
     let t0 = Instant::now();
-    let Some(client) = env.client() else {
+    let Some(mut client) = env.client() else {
         return Output::Empty;
     };
+    // паузы — свои (длиннее пауз хуков), метка недоступности — дело хуков
+    client.set_retry(crate::client::Retry::Off);
+    client.set_reach(None);
     let mut pauses = RETRY_PAUSES_MS.iter();
     let v = loop {
         match super::post_recall(env, &client, body) {
             Ok(v) => break v,
-            // сервер недоступен (отказ, обрыв) — пауза и повтор в сроке процесса
-            Err(e) if e.is_network() && !e.is_timeout() => match pauses.next() {
+            // сбой сети (до отправки; 502–504 и обрыв — `/recall` идемпотентен) — пауза и повтор
+            Err(e) if crate::client::transient(&e, true) => match pauses.next() {
                 Some(ms)
                     if env
                         .http_left()

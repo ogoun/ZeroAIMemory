@@ -1034,7 +1034,7 @@ fn code_sync_batches_500_and_8mib() {
     let paths: Vec<String> = (0..15).map(|i| format!("big/b{i:02}.rs")).collect();
     let (url, seen) = stub_need(&paths);
     let p = Proj::plain("batch-bytes", &url, "zam_stub");
-    // debug-сборка на медленной машине CI не успевает разобрать 5000 функций за 200 мс по
+    // debug-сборка на медленной машине CI может не успеть разобрать 5000 функций за 2 с по
     // умолчанию — файл ушёл бы без символов, и пачка была бы одна
     p.config("[code]\nparse_timeout_ms = 10000\n");
     for (i, path) in paths.iter().enumerate() {

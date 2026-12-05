@@ -261,6 +261,70 @@ async fn missing_token_exit_3_prints_server() {
     );
 }
 
+/// M8.9 §6.3: версия клиента рядом с версией сервера; сервер новее — «доступна Y: zam update»
+/// (как `zam update --check`), в JSON — `client {version, update_available}`; сервер
+/// недоступен — только версия клиента.
+#[tokio::test(flavor = "multi_thread")]
+async fn status_shows_client_and_update_hint() {
+    let (url, token) = start("client-ver").await;
+    let v = env!("CARGO_PKG_VERSION");
+    let run = |args: Vec<String>, own: Option<&'static str>| {
+        tokio::task::spawn_blocking(move || {
+            let mut c = zam("client-ver");
+            if let Some(own) = own {
+                c.env("ZAM_TEST_VERSION", own);
+            }
+            c.arg("status").args(args).output().unwrap()
+        })
+    };
+    let at = |extra: &[&str]| -> Vec<String> {
+        ["--url", url.as_str(), "--token", token.as_str()]
+            .iter()
+            .chain(extra)
+            .map(|s| s.to_string())
+            .collect()
+    };
+    // своя версия = версия сервера: только версия
+    let o = run(at(&[]), None).await.unwrap();
+    let s = out(&o);
+    assert_eq!(o.status.code(), Some(0), "{s}{}", err(&o));
+    assert!(s.contains(&format!("\nКлиент:   zam {v}\n")), "{s}");
+    assert!(!s.contains("доступна"), "{s}");
+    let o = run(at(&["--json"]), None).await.unwrap();
+    let j: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(j["client"]["version"], v, "{j}");
+    assert!(j["client"]["update_available"].is_null(), "{j}");
+    // клиент старше сервера (подмена версии процесса, решение R1)
+    let o = run(at(&[]), Some("0.0.1")).await.unwrap();
+    let s = out(&o);
+    assert_eq!(o.status.code(), Some(0), "{s}{}", err(&o));
+    assert!(
+        s.contains(&format!(
+            "\nКлиент:   zam 0.0.1 — доступна {v}: zam update\n"
+        )),
+        "{s}"
+    );
+    let o = run(at(&["--json"]), Some("0.0.1")).await.unwrap();
+    let j: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(j["client"]["version"], "0.0.1", "{j}");
+    assert_eq!(j["client"]["update_available"], v, "{j}");
+    // сервер недоступен: только версия клиента, код 2
+    let port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let down = vec![
+        "--url".to_string(),
+        format!("http://127.0.0.1:{port}"),
+        "--token".to_string(),
+        "zam_x".to_string(),
+    ];
+    let o = run(down, Some("0.0.1")).await.unwrap();
+    assert_eq!(o.status.code(), Some(2), "{}", err(&o));
+    assert_eq!(out(&o), "Клиент:   zam 0.0.1\n", "{}", err(&o));
+    assert!(err(&o).contains("недоступен"), "{}", err(&o));
+}
+
 #[test]
 fn unreachable_server_exit_2() {
     // порт освобождаем сразу после выбора: слушателя нет

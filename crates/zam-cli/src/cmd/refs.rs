@@ -287,9 +287,12 @@ pub fn hash_rel(root: &Path, rel: &str) -> Option<String> {
     hash_file(&root.join(rel)).ok()
 }
 
-/// Каталог над `root` (включительно) с `.git` — корень репозитория есть.
+/// Каталог над `root` (включительно) с `.git` — корень репозитория есть. Предки — настоящего
+/// пути `root` (`code::scan::git_marker`), как у git: корень за точкой соединения или
+/// символической ссылкой лексически мог лежать в чужом репозитории, а `git -C` его там не найдёт
+/// (M8.9, волна правок стыков, W7.9).
 pub(crate) fn in_git(root: &Path) -> bool {
-    root.ancestors().any(|d| d.join(".git").exists())
+    crate::cmd::code::scan::git_marker(root).is_some()
 }
 
 /// `git -C root <args>`: stdout при коде 0; нет `git` или ошибка — `None`.

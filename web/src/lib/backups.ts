@@ -51,8 +51,9 @@ export function scheduleText(schedule: BackupStatus['schedule'], at: string, now
   return `ежедневно в ${utc} UTC (${hhmm(new Date(slot).toISOString(), timeZone)} по вашему времени)`;
 }
 
-/** Кто снимает копию — для «идёт с ЧЧ:ММ (…)». */
-export const byText = (by: BackupBy | undefined): string => (by === 'schedule' ? 'по расписанию' : 'из WebUI');
+/** Кто снимает копию — для «идёт с ЧЧ:ММ (…)»; копия перед обновлением сервера — M8.9 §5.3 п. 2. */
+export const byText = (by: BackupBy | undefined): string =>
+  by === 'schedule' ? 'по расписанию' : by === 'update' ? 'перед обновлением' : 'из WebUI';
 
 const BYTES = new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 1 });
 

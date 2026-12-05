@@ -31,6 +31,7 @@ pub mod status;
 pub mod task;
 pub mod transfer;
 pub mod tree;
+pub mod update;
 pub mod vault;
 pub mod work;
 pub mod write;
@@ -225,6 +226,9 @@ pub struct Ctx {
     pub session: Option<String>,
 }
 
+/// Адрес сервера не найден ни в одном источнике настроек.
+pub const NO_URL: &str = "не задан адрес сервера: флаг --url, ZAM_URL, блок ZeroAIMemory в CLAUDE.md/AGENTS.md или ~/.zeroaimemory/config.toml";
+
 /// URL и токен (`locate` M0), `solution.toml` — и клиент API.
 pub fn connect(c: &Common) -> Result<Ctx, CliError> {
     let cwd = std::env::current_dir().unwrap_or_default();
@@ -233,11 +237,7 @@ pub fn connect(c: &Common) -> Result<Ctx, CliError> {
         token: c.token.clone(),
     };
     let r = locate::resolve(&flags, &zam_env(), &cwd, &home_dir()).map_err(CliError::config)?;
-    let url = r.url.ok_or_else(|| {
-        CliError::config(
-            "не задан адрес сервера: флаг --url, ZAM_URL, блок ZeroAIMemory в CLAUDE.md/AGENTS.md или ~/.zeroaimemory/config.toml",
-        )
-    })?;
+    let url = r.url.ok_or_else(|| CliError::config(NO_URL))?;
     locate::check_url(&url.value).map_err(CliError::config)?;
     let elsewhere = r.other_server_keys;
     let token = r

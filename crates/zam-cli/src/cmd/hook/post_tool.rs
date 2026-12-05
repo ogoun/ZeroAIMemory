@@ -1,6 +1,6 @@
 //! `zam hook post-tool` — два режима.
 //!
-//! **Ошибка** (бюджет M8.7 §2.1 — 2000 мс, не больше срока хука у агента минус 300 мс;
+//! **Ошибка** (бюджет — 10 000 мс, не больше срока хука у агента минус 1000 мс;
 //! `timeout_ms` по остатку срока, §2.3): `PostToolUseFailure.error` (Claude Code) или непустой
 //! `PostToolUse.tool_response.stderr` (Codex, Bash). Сначала локальный `error_regex` по кэшу
 //! триггеров (первые [`ERROR_SCAN_MAX`] байт), затем `/recall(post_tool)`. Сервер сам

@@ -247,18 +247,18 @@ fn init_creates_solution_block_hooks_mcp() {
     );
     assert_eq!(
         s["hooks"]["PreToolUse"][0]["hooks"][0],
-        json!({"type": "command", "command": "zam", "args": ["hook", "pre-tool"], "timeout": 1})
+        json!({"type": "command", "command": "zam", "args": ["hook", "pre-tool"], "timeout": 30})
     );
-    // сроки у агента — шаблон сервера (M8.7 §2.1)
+    // сроки у агента — шаблон сервера (таблица `zam_core::agent_hooks`, M8.9 T10)
     for (ev, timeout) in [
-        ("SessionStart", 15),
-        // M8.4 §3: хук запроса ждёт справку препроцессинга — срок 130 с
-        ("UserPromptSubmit", 130),
-        ("PostToolUseFailure", 5),
+        ("SessionStart", 60),
+        // M8.4 §3, M8.9 T11: хук запроса ждёт справку препроцессинга — срок 330 с
+        ("UserPromptSubmit", 330),
+        ("PostToolUseFailure", 30),
         // M8.8: итог субагента
-        ("SubagentStop", 10),
-        ("Stop", 10),
-        ("PreCompact", 10),
+        ("SubagentStop", 30),
+        ("Stop", 60),
+        ("PreCompact", 60),
     ] {
         assert_eq!(s["hooks"][ev][0]["hooks"][0]["command"], "zam", "{ev}");
         assert_eq!(s["hooks"][ev][0]["hooks"][0]["timeout"], timeout, "{ev}");
@@ -402,7 +402,7 @@ fn init_is_idempotent_and_preserves_foreign_text_and_hooks() {
         1,
         "наш прежний хук заменён, а не продублирован: {s}"
     );
-    assert_eq!(stop[0]["hooks"][0]["timeout"], 10);
+    assert_eq!(stop[0]["hooks"][0]["timeout"], 60);
     assert_eq!(s["permissions"], settings["permissions"]);
     assert_eq!(s["model"], "opus");
     let text = p.read(".claude/settings.json");
@@ -473,12 +473,12 @@ fn init_codex_writes_codex_hooks() {
     assert_eq!(cmd("PostToolUse"), "zam hook post-tool --agent codex");
     assert_eq!(cmd("Stop"), "zam hook checkpoint --agent codex");
     assert_eq!(cmd("UserPromptSubmit"), "zam hook prompt --agent codex");
-    // M8.4 §3: срок хука запроса — 130 с, прочие — прежние
+    // M8.4 §3, M8.9 T11: срок хука запроса — 330 с, прочие — прежние
     assert_eq!(
         h["hooks"]["UserPromptSubmit"][0]["hooks"][0]["timeout"],
-        130
+        330
     );
-    assert_eq!(h["hooks"]["SessionStart"][0]["hooks"][0]["timeout"], 15);
+    assert_eq!(h["hooks"]["SessionStart"][0]["hooks"][0]["timeout"], 60);
     assert_eq!(
         h["hooks"]["PreToolUse"][0]["matcher"],
         "Bash|apply_patch|spawn_agent|wait_agent|wait"
@@ -1068,7 +1068,7 @@ fn init_merges_new_events_idempotent() {
             "post-tool".to_string()
         )]
     );
-    assert_eq!(s["hooks"]["PostToolUse"][0]["hooks"][0]["timeout"], 1);
+    assert_eq!(s["hooks"]["PostToolUse"][0]["hooks"][0]["timeout"], 30);
     assert_eq!(
         ours_in(&s, "SubagentStart"),
         [(String::new(), "subagent-start".to_string())]
@@ -1077,7 +1077,7 @@ fn init_merges_new_events_idempotent() {
         ours_in(&s, "SubagentStop"),
         [(String::new(), "subagent-stop".to_string())]
     );
-    assert_eq!(s["hooks"]["SubagentStop"][0]["hooks"][0]["timeout"], 10);
+    assert_eq!(s["hooks"]["SubagentStop"][0]["hooks"][0]["timeout"], 30);
     assert_eq!(
         ours_in(&s, "PreToolUse"),
         [(
@@ -1109,7 +1109,7 @@ fn init_merges_new_events_idempotent() {
         h["hooks"]["SubagentStop"][0]["hooks"][0]["command"],
         "zam hook subagent-stop --agent codex"
     );
-    assert_eq!(h["hooks"]["SubagentStop"][0]["hooks"][0]["timeout"], 10);
+    assert_eq!(h["hooks"]["SubagentStop"][0]["hooks"][0]["timeout"], 30);
     // повторный запуск — те же файлы байт в байт
     let before = p.snapshot();
     let o = p.init(&["--agent", "both", "--yes"], "");
@@ -2689,7 +2689,8 @@ fn init_kimi_agents_md_mcp_and_user_hooks() {
         })
         .count();
     assert_eq!(ours, 11, "{text}");
-    // M8.4 §3: срок хука запроса — 130 с; прочие наши — по таблице M8.7 §2.1 (1–15 с)
+    // M8.4 §3, M8.9 T11: срок хука запроса — 330 с; прочие наши — по таблице клиента (30 и 60 с,
+    // M8.9 T10)
     for h in hooks.iter().filter(|h| {
         h["command"]
             .as_str()
@@ -2697,9 +2698,9 @@ fn init_kimi_agents_md_mcp_and_user_hooks() {
     }) {
         let t = h["timeout"].as_integer().unwrap();
         if h["event"].as_str() == Some("UserPromptSubmit") {
-            assert_eq!(t, 130, "{text}");
+            assert_eq!(t, 330, "{text}");
         } else {
-            assert!((1..=15).contains(&t), "{text}");
+            assert!([30, 60].contains(&t), "{text}");
         }
     }
     for h in hooks {
@@ -2863,6 +2864,170 @@ fn init_compact_claude_and_codex() {
     assert_eq!(p.snapshot(), before);
 }
 
+/// M8.9, волна правок стыков, W7.3: `zam init --agent kimi` и ссылки. `config.toml` — ссылка на
+/// файл (общий конфиг в репозитории настроек): записана цель, ссылка осталась ссылкой, копия —
+/// обычный файл рядом со ссылкой. `config.toml.bak-zam` — ссылка на чужой файл: через неё не
+/// пишется (копия встаёт на место ссылки, чужой файл цел). Висячая ссылка `config.toml` — код 1,
+/// ссылка не заменена обычным файлом, цель не создана. Windows — где ссылки на файлы создаются
+/// без прав администратора (режим разработчика), иначе пропуск.
+#[test]
+fn init_kimi_config_links() {
+    let (url, tok) = start("kimi-links");
+    let p = Proj::new("kimi-links", &url, &tok);
+    let kimi = p.home.join("kimi-home");
+    std::fs::create_dir_all(&kimi).unwrap();
+    let dot = p.home.join("dotfiles");
+    std::fs::create_dir_all(&dot).unwrap();
+    let real = dot.join("kimi.toml");
+    let mine = "default_model = \"k3\"\n";
+    std::fs::write(&real, mine).unwrap();
+    let cfg = kimi.join("config.toml");
+    if !symlink_file(&real, &cfg) {
+        return;
+    }
+    let victim = p.home.join("victim.txt");
+    std::fs::write(&victim, "чужое").unwrap();
+    let bak = kimi.join("config.toml.bak-zam");
+    assert!(symlink_file(&victim, &bak));
+    let o = init_kimi(&p, &kimi, &["--yes"], "");
+    ok(&o);
+    let is_link = |q: &Path| {
+        std::fs::symlink_metadata(q)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    };
+    assert!(is_link(&cfg), "config.toml осталась ссылкой");
+    let text = std::fs::read_to_string(&real).unwrap();
+    assert!(text.starts_with(mine), "{text}");
+    assert!(text.contains("zam hook prompt --agent kimi"), "{text}");
+    // копия — на месте ссылки `.bak-zam`, чужой файл не тронут
+    assert!(!is_link(&bak), "копия — обычный файл, не ссылка");
+    assert_eq!(std::fs::read_to_string(&bak).unwrap(), mine);
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "чужое");
+
+    // висячая ссылка — отказ, ссылка не заменена файлом
+    std::fs::remove_file(&cfg).unwrap();
+    let gone = dot.join("missing.toml");
+    assert!(symlink_file(&gone, &cfg));
+    let o = init_kimi(&p, &kimi, &["--yes"], "");
+    assert_eq!(o.status.code(), Some(1), "{}", out(&o));
+    assert!(err(&o).contains("висячая"), "{}", err(&o));
+    assert!(is_link(&cfg), "ссылка осталась ссылкой");
+    assert!(!gone.exists(), "цель висячей ссылки не создана");
+}
+
+/// M8.9, волна правок стыков, W3 (Unix): `config.toml` Kimi с `api_key` — права 0600; после `zam
+/// init` и после автоподъёма сроков хуком `session-start` у нового файла и у копии — тоже 0600
+/// (копия и временный файл создаются сразу с правами исходного, а не по umask). Ход теста (`zam
+/// init`, копия, автоподъём) — на всех платформах, проверка прав — на Unix (M8.9, доправка волны
+/// стыков, R1).
+#[test]
+fn init_kimi_keeps_mode_0600() {
+    let (url, tok) = start("kimi-mode");
+    let p = Proj::new("kimi-mode", &url, &tok);
+    let kimi = p.home.join("kimi-home");
+    std::fs::create_dir_all(&kimi).unwrap();
+    let cfg = kimi.join("config.toml");
+    let key = format!("api_key = \"{}{}\"\n", "sk-test-", "0000");
+    std::fs::write(&cfg, &key).unwrap();
+    #[cfg(unix)]
+    let mode = |q: &Path| {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(q).unwrap().permissions().mode() & 0o777
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let o = init_kimi(&p, &kimi, &["--yes"], "");
+    ok(&o);
+    let bak = kimi.join("config.toml.bak-zam");
+    assert_eq!(
+        std::fs::read_to_string(&bak).unwrap(),
+        key,
+        "копия после zam init"
+    );
+    #[cfg(unix)]
+    {
+        assert_eq!(mode(&cfg), 0o600, "config.toml после zam init");
+        assert_eq!(mode(&bak), 0o600, "копия после zam init");
+    }
+    // старый срок нашей записи — автоподъём на старте сессии (до запросов к серверу)
+    let text = std::fs::read_to_string(&cfg)
+        .unwrap()
+        .replace("timeout = 60", "timeout = 2");
+    std::fs::write(&cfg, &text).unwrap();
+    std::fs::remove_file(&bak).unwrap();
+    let ev = json!({"hook_event_name": "SessionStart", "session_id": "s-mode",
+                    "cwd": p.repo, "source": "startup"});
+    let mut c = p.cmd();
+    c.env(zam_core::KIMI_HOME_ENV, &kimi)
+        .args(["hook", "session-start", "--agent", "kimi"])
+        .write_stdin(ev.to_string());
+    let o = c.output().unwrap();
+    assert!(o.status.success(), "{}", err(&o));
+    let now = std::fs::read_to_string(&cfg).unwrap();
+    assert!(!now.contains("timeout = 2\n"), "срок поднят: {now}");
+    assert_eq!(
+        std::fs::read_to_string(&bak).unwrap(),
+        text,
+        "копия после автоподъёма"
+    );
+    #[cfg(unix)]
+    {
+        assert_eq!(mode(&cfg), 0o600, "config.toml после автоподъёма");
+        assert_eq!(mode(&bak), 0o600, "копия после автоподъёма");
+    }
+}
+
+/// M8.9, доправка волны стыков, m8 (Windows): `config.toml` Kimi только для чтения — `zam init
+/// --agent kimi` дважды подряд проходит: копия `config.toml.bak-zam` атрибут «только чтение» не
+/// получает, и вторая копия заменяет первую переименованием.
+#[cfg(windows)]
+#[test]
+fn init_kimi_readonly_config_twice() {
+    let (url, tok) = start("kimi-ro");
+    let p = Proj::new("kimi-ro", &url, &tok);
+    let kimi = p.home.join("kimi-home");
+    std::fs::create_dir_all(&kimi).unwrap();
+    let cfg = kimi.join("config.toml");
+    let bak = kimi.join("config.toml.bak-zam");
+    let set_ro = |q: &Path, ro: bool| {
+        let mut perm = std::fs::metadata(q).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perm.set_readonly(ro);
+        std::fs::set_permissions(q, perm).unwrap();
+    };
+    std::fs::write(&cfg, "default_model = \"k3\"\n").unwrap();
+    set_ro(&cfg, true);
+    let o = init_kimi(&p, &kimi, &["--yes"], "");
+    ok(&o);
+    assert!(
+        std::fs::read_to_string(&cfg)
+            .unwrap()
+            .contains("zam hook prompt --agent kimi")
+    );
+    let ro = |q: &Path| std::fs::metadata(q).unwrap().permissions().readonly();
+    assert!(ro(&cfg), "config.toml остался только для чтения");
+    assert!(!ro(&bak), "копия — без «только чтение»");
+    // наша запись устарела — второй `zam init` снова пишет файл и копию
+    set_ro(&cfg, false);
+    let text = std::fs::read_to_string(&cfg)
+        .unwrap()
+        .replace("timeout = 60", "timeout = 2");
+    std::fs::write(&cfg, &text).unwrap();
+    set_ro(&cfg, true);
+    let o = init_kimi(&p, &kimi, &["--yes"], "");
+    ok(&o);
+    let now = std::fs::read_to_string(&cfg).unwrap();
+    assert!(!now.contains("timeout = 2\n"), "{now}");
+    assert_eq!(std::fs::read_to_string(&bak).unwrap(), text, "вторая копия");
+    assert!(!ro(&bak));
+    set_ro(&cfg, false);
+}
+
 /// M8.5 §3 п. 2: Kimi Code — `max_input_size` модели `default_model` в пользовательском
 /// `config.toml` только с явным согласием: без `--yes` — отдельный вопрос (хуки записаны, порог —
 /// нет при отказе; при согласии — записан), с копией `config.toml.bak-zam`; нет `default_model` —
@@ -2926,10 +3091,15 @@ fn init_compact_kimi_needs_consent() {
 
 // ---- M8.7: сроки хуков не ниже таблицы клиента (новый клиент со старым сервером) ----
 
-/// Сроки сервера 0.0.27 во фрагментах `GET /agent-setup`: у сетевых хуков (кроме хука запроса,
-/// 130 с с M8.4) — 2 с, без сети — 1 с.
+/// Сроки «старого сервера» во фрагментах `GET /agent-setup`: у хука запроса (у сервера сейчас —
+/// 330 с) — 130 с, как с M8.4 до M8.9 T11; у прочих — 2 с (у 0.0.27 — 2 с у сетевых и 1 с у
+/// хуков без сети).
 fn old_server_timeout(t: i64) -> i64 {
-    if t == 1 || t == 130 { t } else { 2 }
+    if t == i64::from(zam_core::agent_hooks::PROMPT_HOOK_TIMEOUT_S) {
+        130
+    } else {
+        2
+    }
 }
 
 /// Ответ `GET /agent-setup` «старого сервера»: сроки хуков фрагментов `claude_settings`,
@@ -3003,7 +3173,7 @@ fn our_timeouts(s: &Value, ev: &str) -> Vec<Value> {
 
 /// M8.7 (найдено 2026-12-02: клиент 0.0.28 с сервером 0.0.27 записал старт 2 с): `zam init` со
 /// «старым сервером» (сроки 2 с) пишет сроки таблицы клиента `zam_core::agent_hooks` — Claude
-/// Code (`.claude/settings.json`) и Codex (`.codex/hooks.json`, `PostToolUse` — 5 с); больший
+/// Code (`.claude/settings.json`) и Codex (`.codex/hooks.json`, `PostToolUse` — 30 с); больший
 /// срок пользователя у нашего хука сохраняется, меньший поднимается; чужие хуки не меняются;
 /// повтор ничего не меняет.
 #[test]
@@ -3024,7 +3194,7 @@ fn init_old_server_timeouts_raised_claude_codex() {
     std::fs::write(
         p.repo.join(".claude/settings.json"),
         json!({"hooks": {
-            "SessionStart": [{"hooks": [z("session-start", 40.0)]}],
+            "SessionStart": [{"hooks": [z("session-start", 90.0)]}],
             "Stop": [
                 {"hooks": [{"type": "command", "command": "notify", "timeout": 300}]},
                 {"hooks": [z("checkpoint", 3.0)]}
@@ -3038,7 +3208,7 @@ fn init_old_server_timeouts_raised_claude_codex() {
     std::fs::write(
         p.repo.join(".codex/hooks.json"),
         json!({"hooks": {
-            "SessionStart": [{"hooks": [{"type": "command", "command": "zam hook session-start --agent codex", "timeout": 25}]}],
+            "SessionStart": [{"hooks": [{"type": "command", "command": "zam hook session-start --agent codex", "timeout": 90}]}],
             "PostToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "my-fmt", "timeout": 2}]}]
         }})
         .to_string(),
@@ -3049,7 +3219,7 @@ fn init_old_server_timeouts_raised_claude_codex() {
     let s = p.json(".claude/settings.json");
     for h in HookAgent::Claude.hooks() {
         let want = if h.event == "SessionStart" {
-            json!(40.0)
+            json!(90.0)
         } else {
             json!(h.timeout_s)
         };
@@ -3068,7 +3238,7 @@ fn init_old_server_timeouts_raised_claude_codex() {
     let h = p.json(".codex/hooks.json");
     for hk in HookAgent::Codex.hooks() {
         let want = if hk.event == "SessionStart" {
-            25
+            90
         } else {
             hk.timeout_s
         };
@@ -3079,7 +3249,7 @@ fn init_old_server_timeouts_raised_claude_codex() {
             hk.event
         );
     }
-    assert_eq!(our_timeouts(&h, "PostToolUse"), [json!(5)], "{h}");
+    assert_eq!(our_timeouts(&h, "PostToolUse"), [json!(30)], "{h}");
     assert_eq!(
         h["hooks"]["PostToolUse"][0]["hooks"][0]["command"],
         "my-fmt"
@@ -3117,7 +3287,7 @@ fn init_old_server_timeouts_raised_kimi() {
     let cfg = kimi.join("config.toml");
     std::fs::write(
         &cfg,
-        "default_model = \"k3\"\n\n[[hooks]]\nevent = \"Stop\"\ncommand = \"zam hook checkpoint --agent kimi\"\ntimeout = 45\n\n\
+        "default_model = \"k3\"\n\n[[hooks]]\nevent = \"Stop\"\ncommand = \"zam hook checkpoint --agent kimi\"\ntimeout = 90\n\n\
          [[hooks]]\nevent = \"Stop\"\ncommand = \"notify\"\ntimeout = 2\n",
     )
     .unwrap();
@@ -3143,7 +3313,7 @@ fn init_old_server_timeouts_raised_kimi() {
         .hooks()
         .iter()
         .map(|h| {
-            let t = if h.event == "Stop" { 45 } else { h.timeout_s };
+            let t = if h.event == "Stop" { 90 } else { h.timeout_s };
             (h.event, i64::from(t))
         })
         .collect();

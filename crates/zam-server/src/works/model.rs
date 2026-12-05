@@ -129,8 +129,13 @@ pub enum CallClass {
     Quota,
     /// 429 с `retry-after`: не дольше 60 с — ожидание и один повтор, иначе стоп.
     Rate,
-    /// 5xx, таймаут, отказ соединения, имя не разрешилось — два повтора; три за ночь — стоп.
+    /// 5xx, 408, отказ или срок соединения, имя не разрешилось — два повтора; три за запуск —
+    /// стоп.
     Unavailable,
+    /// Соединение есть, ответ не пришёл за срок обращения (M8.9 T11): локальная модель на
+    /// медленном железе — один повтор с удвоенным сроком; второй срок подряд — как
+    /// [`CallClass::Unavailable`] (`works::exec`).
+    Timeout,
     /// Предел съели размышления (`content` пуст, `reasoning_content` есть) — работа `failed`.
     Thinking,
     /// Ответ обрезан пределом `max_tokens` — работа `failed`.
@@ -155,13 +160,14 @@ pub enum CallClass {
     Aborted,
 }
 
-const ALL_CLASSES: [CallClass; 17] = [
+const ALL_CLASSES: [CallClass; 18] = [
     CallClass::Auth,
     CallClass::NotFound,
     CallClass::BadRequest,
     CallClass::Quota,
     CallClass::Rate,
     CallClass::Unavailable,
+    CallClass::Timeout,
     CallClass::Thinking,
     CallClass::MaxTokens,
     CallClass::Refused,
@@ -184,6 +190,7 @@ impl CallClass {
             CallClass::Quota => "quota",
             CallClass::Rate => "rate",
             CallClass::Unavailable => "unavailable",
+            CallClass::Timeout => "timeout",
             CallClass::Thinking => "thinking",
             CallClass::MaxTokens => "max_tokens",
             CallClass::Refused => "refused",
@@ -259,7 +266,11 @@ impl CallClass {
             }
             CallClass::Quota => "у поставщика исчерпана квота или нет средств",
             CallClass::Rate => "поставщик ограничил частоту запросов",
-            CallClass::Unavailable => "сервер модели недоступен или не ответил в срок",
+            CallClass::Unavailable => "сервер модели недоступен: нет соединения или ответ 5xx",
+            CallClass::Timeout => {
+                "модель не ответила в срок: медленное железо, загрузка весов или занятая GPU — \
+                 увеличьте `[works] call_timeout_s` (повтор идёт с удвоенным сроком)"
+            }
             CallClass::Thinking => {
                 "предел ответа съели размышления модели: выключите их в `body_extra` (например, \
                  {\"chat_template_kwargs\": {\"enable_thinking\": false}}) или увеличьте \
@@ -630,11 +641,16 @@ pub fn parse_response(
     })
 }
 
-/// Класс ошибки транспорта `ureq` (ответа HTTP нет).
+/// Класс ошибки транспорта `ureq` (ответа HTTP нет): срок ответа при установленном соединении —
+/// [`CallClass::Timeout`] (M8.9 T11); срок соединения и разрешения имени — хост молчит,
+/// [`CallClass::Unavailable`] (удвоение срока обращения тут не поможет).
 fn transport_class(e: &ureq::Error) -> CallClass {
     match e {
-        ureq::Error::Timeout(_)
-        | ureq::Error::Io(_)
+        ureq::Error::Timeout(ureq::Timeout::Connect | ureq::Timeout::Resolve) => {
+            CallClass::Unavailable
+        }
+        ureq::Error::Timeout(_) => CallClass::Timeout,
+        ureq::Error::Io(_)
         | ureq::Error::HostNotFound
         | ureq::Error::ConnectionFailed
         | ureq::Error::ConnectProxyFailed(_)
@@ -876,10 +892,49 @@ mod tests {
         }
         names.sort_unstable();
         names.dedup();
-        assert_eq!(names.len(), 17);
+        assert_eq!(names.len(), 18);
         assert_eq!(CallClass::parse("ok"), None);
+        assert_eq!(CallClass::parse("timeout"), Some(CallClass::Timeout));
         assert!(CallClass::Thinking.hint().unwrap().contains("body_extra"));
+        assert!(
+            CallClass::Timeout
+                .hint()
+                .unwrap()
+                .contains("call_timeout_s")
+        );
         assert!(CallClass::Limit.hint().is_none());
+    }
+
+    /// M8.9 T11: срок ответа (соединение есть, модель не успела) — `timeout`; срок соединения и
+    /// разрешения имени — хост молчит, `unavailable` (удвоение срока обращения тут не поможет).
+    #[test]
+    fn transport_timeout_class() {
+        use ureq::Timeout as T;
+        for t in [
+            T::Global,
+            T::PerCall,
+            T::SendRequest,
+            T::SendBody,
+            T::RecvResponse,
+            T::RecvBody,
+        ] {
+            assert_eq!(
+                transport_class(&ureq::Error::Timeout(t)),
+                CallClass::Timeout,
+                "{t:?}"
+            );
+        }
+        for t in [T::Connect, T::Resolve] {
+            assert_eq!(
+                transport_class(&ureq::Error::Timeout(t)),
+                CallClass::Unavailable,
+                "{t:?}"
+            );
+        }
+        assert_eq!(
+            transport_class(&ureq::Error::ConnectionFailed),
+            CallClass::Unavailable
+        );
     }
 
     /// Поле предела: `auto` — по хосту (регистр не важен), явный выбор — как есть.

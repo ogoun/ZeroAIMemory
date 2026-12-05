@@ -27,9 +27,22 @@ impl J {
         serde_json::from_str(text).map_err(|e| e.to_string())
     }
 
-    /// Текст с отступом в 2 пробела и переводом строки в конце.
+    /// Текст с отступом в 2 пробела и переводом строки в конце (тесты; файлы агента пишутся с
+    /// их собственным отступом — [`J::pretty_with`]).
+    #[cfg(test)]
     pub fn pretty(&self) -> String {
-        let mut s = serde_json::to_string_pretty(self).unwrap_or_default();
+        self.pretty_with(b"  ")
+    }
+
+    /// Текст с отступом `indent` (пробелы или табуляция) на уровень и переводом строки в конце.
+    pub fn pretty_with(&self, indent: &[u8]) -> String {
+        let mut buf = Vec::new();
+        let fmt = serde_json::ser::PrettyFormatter::with_indent(indent);
+        let mut ser = serde_json::Serializer::with_formatter(&mut buf, fmt);
+        if self.serialize(&mut ser).is_err() {
+            return String::new();
+        }
+        let mut s = String::from_utf8(buf).unwrap_or_default();
         s.push('\n');
         s
     }
@@ -183,6 +196,208 @@ impl<'de> Deserialize<'de> for J {
     }
 }
 
+/// Значение JSON с диапазоном байт `start..end` в тексте — для точечной правки без
+/// переписывания файла (автоподъём сроков хуков, M8.9 T12): всё вне правки остаётся байт в байт.
+#[derive(Debug)]
+pub struct Spanned {
+    pub start: usize,
+    pub end: usize,
+    pub node: Node,
+}
+
+/// Вид значения [`Spanned`]: у объекта — члены в порядке файла, повторы ключей — все.
+#[derive(Debug)]
+pub enum Node {
+    Scalar,
+    Arr(Vec<Spanned>),
+    Obj(Vec<Member>),
+}
+
+/// Член объекта [`Spanned`]: ключ (раскодированный), диапазон ключа в кавычках и значение.
+#[derive(Debug)]
+pub struct Member {
+    pub key: String,
+    pub key_start: usize,
+    pub key_end: usize,
+    pub value: Spanned,
+}
+
+impl Spanned {
+    /// Разбор текста (без BOM) с диапазонами; некорректный JSON — ошибка разбора `serde_json`.
+    pub fn parse(text: &str) -> Result<Spanned, String> {
+        // проверка — парсером `serde_json` (ошибка с позицией); дальше текст заведомо корректен
+        serde_json::from_str::<de::IgnoredAny>(text).map_err(|e| e.to_string())?;
+        let mut s = Scan {
+            t: text,
+            b: text.as_bytes(),
+            i: 0,
+        };
+        s.value()
+    }
+
+    /// Члены объекта; не объект — пусто.
+    pub fn members(&self) -> &[Member] {
+        match &self.node {
+            Node::Obj(m) => m,
+            _ => &[],
+        }
+    }
+
+    /// Члены объекта без повторов ключа: из повторов — последний (как `JSON.parse` и
+    /// [`J::parse`]: последнее значение действует).
+    pub fn entries(&self) -> impl Iterator<Item = &Member> {
+        let m = self.members();
+        m.iter()
+            .enumerate()
+            .filter(move |(i, x)| !m[i + 1..].iter().any(|y| y.key == x.key))
+            .map(|(_, x)| x)
+    }
+
+    /// Значение ключа объекта (из повторов — последнее); нет — `None`.
+    pub fn get(&self, key: &str) -> Option<&Spanned> {
+        self.members()
+            .iter()
+            .rev()
+            .find(|m| m.key == key)
+            .map(|m| &m.value)
+    }
+
+    /// Элементы массива; не массив — пусто.
+    pub fn items(&self) -> &[Spanned] {
+        match &self.node {
+            Node::Arr(a) => a,
+            _ => &[],
+        }
+    }
+}
+
+/// Сканер диапазонов [`Spanned::parse`] по заведомо корректному JSON.
+struct Scan<'a> {
+    t: &'a str,
+    b: &'a [u8],
+    i: usize,
+}
+
+impl Scan<'_> {
+    fn ws(&mut self) {
+        while matches!(self.b.get(self.i), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+            self.i += 1;
+        }
+    }
+
+    fn expect(&mut self, c: u8) -> Result<(), String> {
+        self.ws();
+        if self.b.get(self.i) == Some(&c) {
+            self.i += 1;
+            Ok(())
+        } else {
+            Err(format!("ожидался «{}» в позиции {}", c as char, self.i))
+        }
+    }
+
+    /// Строка в кавычках: диапазон с кавычками.
+    fn string(&mut self) -> Result<(usize, usize), String> {
+        self.expect(b'"')?;
+        let start = self.i - 1;
+        loop {
+            match self.b.get(self.i) {
+                Some(b'\\') => self.i += 2,
+                Some(b'"') => {
+                    self.i += 1;
+                    return Ok((start, self.i));
+                }
+                Some(_) => self.i += 1,
+                None => return Err("строка не закрыта".into()),
+            }
+        }
+    }
+
+    fn value(&mut self) -> Result<Spanned, String> {
+        self.ws();
+        let start = self.i;
+        let node = match self.b.get(self.i) {
+            Some(b'{') => {
+                self.i += 1;
+                let mut members = Vec::new();
+                self.ws();
+                if self.b.get(self.i) == Some(&b'}') {
+                    self.i += 1;
+                } else {
+                    loop {
+                        let (key_start, key_end) = self.string()?;
+                        let key = serde_json::from_str::<String>(&self.t[key_start..key_end])
+                            .map_err(|e| e.to_string())?;
+                        self.expect(b':')?;
+                        let value = self.value()?;
+                        members.push(Member {
+                            key,
+                            key_start,
+                            key_end,
+                            value,
+                        });
+                        self.ws();
+                        match self.b.get(self.i) {
+                            Some(b',') => self.i += 1,
+                            Some(b'}') => {
+                                self.i += 1;
+                                break;
+                            }
+                            _ => return Err(format!("ожидался «,» или «}}» в позиции {}", self.i)),
+                        }
+                        self.ws();
+                    }
+                }
+                Node::Obj(members)
+            }
+            Some(b'[') => {
+                self.i += 1;
+                let mut items = Vec::new();
+                self.ws();
+                if self.b.get(self.i) == Some(&b']') {
+                    self.i += 1;
+                } else {
+                    loop {
+                        items.push(self.value()?);
+                        self.ws();
+                        match self.b.get(self.i) {
+                            Some(b',') => self.i += 1,
+                            Some(b']') => {
+                                self.i += 1;
+                                break;
+                            }
+                            _ => return Err(format!("ожидался «,» или «]» в позиции {}", self.i)),
+                        }
+                    }
+                }
+                Node::Arr(items)
+            }
+            Some(b'"') => {
+                self.string()?;
+                Node::Scalar
+            }
+            Some(_) => {
+                // число, true, false, null — до разделителя
+                while !matches!(
+                    self.b.get(self.i),
+                    None | Some(b',' | b'}' | b']' | b' ' | b'\t' | b'\n' | b'\r')
+                ) {
+                    self.i += 1;
+                }
+                if self.i == start {
+                    return Err(format!("нет значения в позиции {start}"));
+                }
+                Node::Scalar
+            }
+            None => return Err("нет значения".into()),
+        };
+        Ok(Spanned {
+            start,
+            end: self.i,
+            node,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -210,9 +425,55 @@ mod tests {
         );
     }
 
+    /// Отступ уровня — как задан; 2 пробела — то же, что [`J::pretty`].
+    #[test]
+    fn pretty_with_indent() {
+        let j = J::parse(r#"{"a": [1, {"b": true}], "c": {}}"#).unwrap();
+        assert_eq!(j.pretty_with(b"  "), j.pretty());
+        assert_eq!(
+            j.pretty_with(b"\t"),
+            "{\n\t\"a\": [\n\t\t1,\n\t\t{\n\t\t\t\"b\": true\n\t\t}\n\t],\n\t\"c\": {}\n}\n"
+        );
+        assert!(
+            j.pretty_with(b"    ")
+                .starts_with("{\n    \"a\": [\n        1,")
+        );
+    }
+
     #[test]
     fn parse_error_has_position() {
         let e = J::parse("{\n  \"a\": ,\n}").unwrap_err();
         assert!(e.contains("line 2"), "{e}");
+        let e = Spanned::parse("{\n  \"a\": ,\n}").unwrap_err();
+        assert!(e.contains("line 2"), "{e}");
+    }
+
+    /// Диапазоны: значения, ключи (с экранированием), вложенность, пустые объект и массив;
+    /// повтор ключа — действует последний.
+    #[test]
+    fn spans_of_values_and_keys() {
+        let text = "{ \"a\\u0062\" : [1, {\"t\":-2.5e3}, [], {}],\r\n\t\"s\": \"x\\\"y\", \"n\": null, \"s\": true }";
+        let s = Spanned::parse(text).unwrap();
+        assert_eq!((s.start, s.end), (0, text.len()));
+        let m = s.members();
+        assert_eq!(
+            m.iter().map(|m| m.key.as_str()).collect::<Vec<_>>(),
+            ["ab", "s", "n", "s"]
+        );
+        assert_eq!(&text[m[0].key_start..m[0].key_end], "\"a\\u0062\"");
+        let arr = &m[0].value;
+        assert_eq!(&text[arr.start..arr.end], "[1, {\"t\":-2.5e3}, [], {}]");
+        let items = arr.items();
+        assert_eq!(items.len(), 4);
+        let t = items[1].get("t").unwrap();
+        assert_eq!(&text[t.start..t.end], "-2.5e3");
+        assert!(items[2].items().is_empty() && items[3].members().is_empty());
+        let sv = s.get("s").unwrap();
+        assert_eq!(&text[sv.start..sv.end], "true");
+        assert_eq!(&text[m[1].value.start..m[1].value.end], "\"x\\\"y\"");
+        assert_eq!(
+            s.entries().map(|m| m.key.as_str()).collect::<Vec<_>>(),
+            ["ab", "n", "s"]
+        );
     }
 }

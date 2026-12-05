@@ -3,11 +3,13 @@ use std::io::{IsTerminal, Read};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use zam_server::config::{self, CliOverrides, ServerConfig};
 
+// `--version` — версия работающей программы (`zam_core::version::running`: в отладочной сборке —
+// подмена тестов обновления, M8.9 решение R1) и git-хэш сборки: задаётся при запуске ([`cli`]).
 #[derive(Parser)]
-#[command(name = "zam-server", version, about = "Сервер ZeroAIMemory")]
+#[command(name = "zam-server", about = "Сервер ZeroAIMemory")]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -126,6 +128,11 @@ enum Cmd {
         #[command(subcommand)]
         cmd: ServiceCmd,
     },
+    /// Обновление сервера: проверка выпусков на GitHub ([update] repo, api_url)
+    Update {
+        #[command(subcommand)]
+        cmd: UpdateCmd,
+    },
     /// Рабочий процесс разбора документов (запускает сервер; вручную не вызывается)
     #[command(hide = true)]
     DocWorker {
@@ -180,6 +187,54 @@ enum ServiceCmd {
     /// Точка входа менеджера служб Windows (вручную не вызывается)
     #[command(hide = true)]
     Run(Opts),
+}
+
+#[derive(Subcommand)]
+enum UpdateCmd {
+    /// Проверить выпуски на GitHub: текущая версия, доступная новая и ошибка; коды выхода:
+    /// 0 — проверено, 1 — ошибка проверки или проверка выключена ([update] check = false)
+    Check {
+        #[command(flatten)]
+        opts: Opts,
+        /// Итог в JSON в stdout (`enabled`, `checked_at`, `next_at`, `error`, `available`,
+        /// `newer_without_asset`)
+        #[arg(long)]
+        json: bool,
+    },
+    /// Помощник обновления (§5.3): скачать и проверить комплект выпуска, остановить службу,
+    /// заменить файлы, запустить и дождаться /health; сбой — откат. Обычно его запускает сервер
+    /// (кнопка «Обновить»: Linux — systemd по файлу запроса, Windows — копия exe); вручную —
+    /// с --to <версия>. Коды выхода: 0 — обновлено (или запроса нет), 1 — прочее
+    #[command(group(clap::ArgGroup::new("source").required(true).args(["request", "to"])))]
+    Apply {
+        /// Конфигурация сервера (та же, что у службы)
+        #[arg(long)]
+        config: PathBuf,
+        /// Имя службы
+        #[arg(long)]
+        service: Option<String>,
+        /// Каталог установки zam-server (по умолчанию — каталог этого exe)
+        #[arg(long)]
+        install_dir: Option<PathBuf>,
+        /// Взять запрос сервера <data_dir>/update/request.json (кнопка «Обновить»)
+        #[arg(long)]
+        request: bool,
+        /// Обновить до версии (из консоли)
+        #[arg(long, value_name = "ВЕРСИЯ")]
+        to: Option<String>,
+        /// Сервер запущен не службой: он должен быть остановлен, помощник его не запускает
+        #[arg(long)]
+        no_service: bool,
+    },
+    /// Ход последней задачи обновления (<data_dir>/update/status.json); коды выхода: 0 — есть
+    /// задача или задач не было, 1 — ошибка
+    Status {
+        #[command(flatten)]
+        opts: Opts,
+        /// status.json как есть (нет задачи — null)
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -322,8 +377,22 @@ fn read_password() -> anyhow::Result<String> {
     Ok(s.lines().next().unwrap_or("").to_string())
 }
 
+/// Версия работающей программы `X.Y.Z[-pre]` (`zam_core::version::running`).
+fn version() -> &'static str {
+    zam_core::version::running(env!("CARGO_PKG_VERSION"))
+}
+
+/// Разбор аргументов с `--version` вида `zam-server <версия> (<git-хэш>)`; строка версии —
+/// одна на процесс.
+fn cli() -> Cli {
+    let long: &'static str =
+        Box::leak(format!("{} ({})", version(), zam_server::app::GIT_SHA).into_boxed_str());
+    let m = Cli::command().version(long).get_matches();
+    Cli::from_arg_matches(&m).unwrap_or_else(|e| e.exit())
+}
+
 fn main() -> anyhow::Result<()> {
-    let cmd = Cli::parse().cmd;
+    let cmd = cli().cmd;
     // служба — без runtime: диспетчер SCM занимает главный поток, systemctl — синхронно
     if let Cmd::Service { cmd } = cmd {
         if let Err(e) = service_cmd(cmd) {
@@ -331,6 +400,44 @@ fn main() -> anyhow::Result<()> {
             std::process::exit(i32::from(e.code));
         }
         return Ok(());
+    }
+    // помощник обновления — без runtime: блокирующие загрузки, systemctl и ожидание /health
+    if let Cmd::Update {
+        cmd:
+            UpdateCmd::Apply {
+                config,
+                service,
+                install_dir,
+                request,
+                to,
+                no_service,
+            },
+    } = cmd
+    {
+        use zam_server::update::apply;
+        let source = match to {
+            Some(t) if !request => {
+                let bare = t.strip_prefix('v').unwrap_or(&t);
+                match zam_core::version::parse(bare) {
+                    Some(v) => apply::Source::To(v),
+                    None => {
+                        eprintln!("ошибка: --to {t} — не версия (пример: --to 0.0.34)");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            _ => apply::Source::Request,
+        };
+        std::process::exit(apply::cli(&apply::ApplyArgs {
+            config,
+            service,
+            install_dir,
+            source,
+            no_service,
+            start_timeout: None,
+            env: None,
+            interrupt: None,
+        }));
     }
     // рабочий процесс документов — тоже без runtime: свой журнал в stderr, кадры stdin/stdout
     if let Cmd::DocWorker { pdfium, max_frame } = cmd {
@@ -377,9 +484,18 @@ fn service_cmd(cmd: ServiceCmd) -> Result<(), zam_server::service::ServiceError>
 async fn async_main(cmd: Cmd) -> anyhow::Result<()> {
     match cmd {
         Cmd::Serve(o) => {
+            // файл конфигурации — подсказкам страницы «Обновление» (`service install --config`)
+            let config = o
+                .config
+                .as_deref()
+                .and_then(|p| std::path::absolute(p).ok());
             let cfg = load(o)?;
             let pw = std::env::var("ZAM_ADMIN_PASSWORD").ok();
-            zam_server::run(cfg, pw).await
+            let opts = zam_server::RunOptions {
+                config,
+                ..Default::default()
+            };
+            zam_server::run_with(cfg, pw, opts).await
         }
         Cmd::HashPassword => {
             let pw = read_password()?;
@@ -529,8 +645,51 @@ async fn async_main(cmd: Cmd) -> anyhow::Result<()> {
         Cmd::Qdrant { cmd } => qdrant_cmd(cmd).await,
         Cmd::Models { cmd } => models_cmd(cmd).await,
         Cmd::Cuda { cmd } => cuda_cmd(cmd).await,
+        Cmd::Update { cmd } => update_cmd(cmd).await,
         Cmd::Service { .. } => unreachable!("служба обрабатывается до runtime"),
         Cmd::DocWorker { .. } => unreachable!("рабочий процесс обрабатывается до runtime"),
+    }
+}
+
+async fn update_cmd(cmd: UpdateCmd) -> anyhow::Result<()> {
+    use zam_server::update::{self, checker::UpdateChecker};
+    match cmd {
+        UpdateCmd::Check { opts, json } => {
+            // каталог данных не нужен: только `[update]`
+            let cfg = load_config(opts)?;
+            let flavor = update::flavor(&zam_server::qdrant::exe_dir()?);
+            let platform = zam_core::version::PLATFORM;
+            let checker = UpdateChecker::for_running(&cfg.update, version(), platform, flavor);
+            let view = match checker.check_now().await {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("ошибка: {e}");
+                    std::process::exit(1);
+                }
+            };
+            if json {
+                println!("{}", serde_json::to_string(&view)?);
+            } else {
+                println!("{}", view.text(version(), platform, flavor));
+            }
+            if view.error.is_some() {
+                std::process::exit(1);
+            }
+            Ok(())
+        }
+        UpdateCmd::Status { opts, json } => {
+            let cfg = load_config(opts)?;
+            let dir = update::update_dir(&cfg.data_dir);
+            let status = update::job::read_status(&dir);
+            if json {
+                println!("{}", serde_json::to_string(&status)?);
+            } else {
+                let log = dir.join(update::job::LOG_FILE);
+                println!("{}", update::apply::status_text(status.as_ref(), &log));
+            }
+            Ok(())
+        }
+        UpdateCmd::Apply { .. } => unreachable!("помощник обновления обрабатывается до runtime"),
     }
 }
 

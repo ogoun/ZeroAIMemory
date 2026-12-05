@@ -27,6 +27,7 @@ pub mod reindex;
 pub mod rerank;
 pub mod schedule;
 pub mod service;
+pub mod update;
 pub mod vault;
 pub mod web;
 pub mod works;
@@ -205,6 +206,10 @@ pub enum RunMode {
 #[derive(Default)]
 pub struct RunOptions {
     pub mode: RunMode,
+    /// Файл конфигурации (абсолютный путь): помощник обновления на Windows получает его в
+    /// `--config` (M8.9 §5.3 п. 3), подсказки страницы «Обновление» — в команде `service
+    /// install`. `None` — служба Windows без него кнопку не показывает.
+    pub config: Option<std::path::PathBuf>,
     /// Общий сигнал остановки: к нему подключаются сигналы ОС, служба Windows — SCM.
     pub signal: ShutdownSignal,
     /// Вызывается, когда сервер принимает запросы (служба: `Running`).
@@ -215,6 +220,7 @@ impl std::fmt::Debug for RunOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RunOptions")
             .field("mode", &self.mode)
+            .field("config", &self.config)
             .finish_non_exhaustive()
     }
 }
@@ -233,6 +239,7 @@ pub async fn run_with(
 ) -> anyhow::Result<()> {
     let RunOptions {
         mode,
+        config,
         signal,
         on_ready,
     } = opts;
@@ -240,7 +247,10 @@ pub async fn run_with(
     let bind = cfg.server.bind;
     let log_cfg = cfg.log.clone();
     // Порядок: пароль, лок каталога, логи, базы; bind до выпуска токена, печать после.
-    let prepared = app::prepare(cfg, env_password.as_deref())?;
+    let mut prepared = app::prepare(cfg, env_password.as_deref())?;
+    // режим и файл конфигурации — кнопке «Обновить» и помощнику (M8.9 §5.1, §5.3)
+    prepared.run_mode = mode.clone();
+    prepared.config_file = config;
     let data_root = prepared.data_dir.root().to_path_buf();
     let _guard = logging::init(&log_cfg, &prepared.data_dir.logs(), console)?;
     // сигналы ОС — сразу: остановка во время долгого старта ждёт его конца и выходит штатно
@@ -248,6 +258,11 @@ pub async fn run_with(
     // bind до выпуска токена: при занятом порту в БД ничего не появляется.
     let listener = tokio::net::TcpListener::bind(bind).await?;
     let (app, state, report) = app::finish(prepared).await?;
+    // проверка выпусков на GitHub (M8.9 §4): фоном, первая — через 2 мин, конец — общий сигнал
+    // остановки; здесь, а не в `app::finish`, потому что сигнал — у `run_with`
+    // **[решение исполнителя M8.9]**: сервер, собранный `app::build` (тесты в процессе), в сеть
+    // сам не ходит
+    state.update.start(signal.clone());
     // до объявления: на первом старте файла ещё нет, WARN — только за оставленный
     warn_if_token_file_left(&data_root);
     if let Some(t) = &report.initial_token {
@@ -276,6 +291,12 @@ pub async fn run_with(
         );
     }
     service::check_stop_timeout(&mode, state.cfg.qdrant.shutdown_flush_wait_ms).await;
+    service::check_update_stop_timeout(
+        &mode,
+        state.cfg.update.start_timeout_s,
+        crate::update::job::Setup::running(state.config_file.as_deref()),
+    )
+    .await;
     tracing::info!(addr = %listener.local_addr()?, version = state.version, "zam-server запущен");
     // действующие веса поиска и пороги чанкинга (секретов нет): по ним eval записывает
     // итоговую конфигурацию прогона

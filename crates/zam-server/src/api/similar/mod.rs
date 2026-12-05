@@ -89,8 +89,9 @@ pub const LEX_TOP: usize = 8;
 pub const FEATURES_MAX: usize = 40;
 /// Кросс-энкодер — по стольким сильнейшим кандидатам.
 pub const RERANK_TOP: usize = 8;
-/// Срок кросс-энкодера, мс (как у препроцессинга, `api::recall::deep::RERANK_MS`).
-pub const RERANK_MS: u64 = crate::api::recall::deep::RERANK_MS;
+/// Срок кросс-энкодера (загрузка и счёт), мс: на CPU — 1,5–10 с на 20 фрагментов, здесь
+/// кандидатов не больше [`RERANK_TOP`]; не успел — порядок без него (M8.9 T11: 1500 → 5000).
+pub const RERANK_MS: u64 = 5000;
 /// Символов текста кандидата для ключей и Jaccard — не больше (длинная заметка — начало).
 const TEXT_MAX_CHARS: usize = 8000;
 

@@ -2,6 +2,12 @@
 //! `/etc/systemd/system/<имя>.service` из шаблона `deploy/systemd/zam-server.service` с
 //! таймаутом остановки по конфигу, `start|stop|status` — обёртки `systemctl`.
 //!
+//! M8.9 §5.1: тот же `service install` пишет юниты помощника обновления
+//! ([`render_update_units`]: `<имя>-update.path` по файлу запроса `<data_dir>/update/request.json`
+//! и oneshot `<имя>-update.service` — `zam-server update apply … --request` от root) и включает
+//! путь-юнит; `service uninstall` удаляет и их. По наличию путь-юнита сервер решает, доступна ли
+//! кнопка «Обновить» (`update::job::detect_mode`).
+//!
 //! Служба под systemd запускается обычным `serve` (`ExecStart`); остановка — `SIGTERM`
 //! (`KillSignal=SIGTERM`), сервер понимает и SIGINT: оба ведут в общий сигнал остановки.
 use std::path::{Path, PathBuf};
@@ -137,6 +143,128 @@ pub fn render_unit(p: &UnitParams) -> Result<String, ServiceError> {
     Ok(out)
 }
 
+/// Шаблон путь-юнита помощника обновления (`deploy/systemd/zam-server-update.path`, M8.9 §5.1).
+pub const UPDATE_PATH_TEMPLATE: &str =
+    include_str!("../../../../deploy/systemd/zam-server-update.path");
+/// Шаблон помощника обновления (`deploy/systemd/zam-server-update.service`, M8.9 §5.1).
+pub const UPDATE_SERVICE_TEMPLATE: &str =
+    include_str!("../../../../deploy/systemd/zam-server-update.service");
+
+/// Пути юнитов помощника обновления службы `name`: `(<имя>-update.path, <имя>-update.service)`.
+/// Путь-юнит — тот, по которому сервер видит, что помощник установлен
+/// (`update::job::helper_path_unit`).
+pub fn update_unit_paths(name: &str) -> (PathBuf, PathBuf) {
+    (
+        PathBuf::from(format!("/etc/systemd/system/{name}-update.path")),
+        PathBuf::from(format!("/etc/systemd/system/{name}-update.service")),
+    )
+}
+
+/// Запас срока остановки помощника сверх ожидания `/health` и отката баз — на возврат файлов по
+/// описи, запуск службы и запись итога.
+pub const UPDATE_STOP_SPARE: Duration = Duration::from_secs(5 * 60);
+
+/// Срок остановки помощника обновления (`TimeoutStopSec` юнита `<имя>-update.service`, M8.9 T11,
+/// раунд правок 1): `start_timeout_s` + предел отката баз (`ROLLBACK_DBS_LIMIT`, 60 мин) +
+/// [`UPDATE_STOP_SPARE`] (5 мин); по умолчанию (`start_timeout_s` 900) — 80 мин. Остановленный
+/// посреди замены помощник откатывает файлы и базы (дочерний `zam-server rollback` — до 60 мин) и
+/// ждёт `/health` прежней версии до `[update] start_timeout_s` — итог должен успеть записаться до
+/// SIGKILL: срок поднят под худший случай отката, а не урезан.
+pub fn update_stop_timeout(start_timeout_s: u64) -> Duration {
+    Duration::from_secs(start_timeout_s)
+        .saturating_add(crate::update::apply::ROLLBACK_DBS_LIMIT)
+        .saturating_add(UPDATE_STOP_SPARE)
+}
+
+/// Юниты помощника обновления (M8.9 §5.1, **[решение исполнителя M8.9]**) из шаблонов комплекта:
+/// путь-юнит `<имя>-update.path` (`PathExists=<data_dir>/update/request.json`,
+/// `Unit=<имя>-update.service`) и oneshot `<имя>-update.service` (`ExecStart=<exe> update apply
+/// --config <конфиг> --service <имя> --request`, `TimeoutStartSec=3h`, `TimeoutStopSec` —
+/// [`update_stop_timeout`] по `start_timeout_s`, `KillMode=mixed` — сигнал остановки посреди
+/// замены даёт помощнику время на откат). `WorkingDirectory` — каталог exe, как у службы:
+/// относительный `data_dir` конфигурации помощник разрешает так же. Экранирование — как у
+/// [`render_unit`]; перевод строки в пути, недопустимое имя — отказ.
+pub fn render_update_units(
+    name: &str,
+    exe: &Path,
+    config: &Path,
+    data_dir: &Path,
+    start_timeout_s: u64,
+) -> Result<(String, String), ServiceError> {
+    super::validate_name(name)?;
+    let exe_s = path_str(exe)?;
+    let workdir = path_str(exe.parent().unwrap_or(Path::new("/")))?;
+    let config = path_str(config)?;
+    let data = path_str(data_dir)?;
+    let request = format!(
+        "{}/update/{}",
+        data.trim_end_matches('/'),
+        crate::update::job::REQUEST_FILE
+    );
+    let render = |template: &str, file: &str, sub: &dyn Fn(&str) -> Option<String>| {
+        let mut out =
+            format!("# Создан `zam-server service install` из шаблона deploy/systemd/{file}.\n");
+        for line in template.lines().skip_while(|l| l.starts_with('#')) {
+            let key = line.split('=').next().unwrap_or("");
+            out.push_str(sub(key).as_deref().unwrap_or(line));
+            out.push('\n');
+        }
+        out
+    };
+    let path = render(
+        UPDATE_PATH_TEMPLATE,
+        "zam-server-update.path",
+        &|key| match key {
+            "PathExists" => Some(format!("PathExists={}", spec(&request))),
+            "Unit" => Some(format!("Unit={name}-update.service")),
+            _ => None,
+        },
+    );
+    let service = render(
+        UPDATE_SERVICE_TEMPLATE,
+        "zam-server-update.service",
+        &|key| match key {
+            "WorkingDirectory" => Some(format!("WorkingDirectory={}", spec(&workdir))),
+            "ExecStart" => Some(format!(
+                "ExecStart={} update apply --config {} --service {name} --request",
+                exec_word(&exe_s),
+                exec_word(&config)
+            )),
+            "TimeoutStopSec" => Some(format!(
+                "TimeoutStopSec={}",
+                update_stop_timeout(start_timeout_s).as_secs()
+            )),
+            _ => None,
+        },
+    );
+    Ok((path, service))
+}
+
+/// Служба упала (§5.3 п. 6: сразу откат) по выводу `systemctl show -p ActiveState -p SubState`:
+/// `failed`, перезапуск после сбоя (`auto-restart`, `Restart=on-failure`) или вышла
+/// (`inactive`). Пустой вывод — не известно, не «упала».
+pub fn unit_failed(show: &str) -> bool {
+    let get = |key: &str| {
+        show.lines()
+            .find_map(|l| l.trim().strip_prefix(key)?.strip_prefix('='))
+            .map(str::trim)
+    };
+    matches!(get("ActiveState"), Some("failed" | "inactive"))
+        || get("SubState") == Some("auto-restart")
+}
+
+/// Пользователь службы из `systemctl show -p User --value`: пусто или не имя — `None`
+/// (повторный `service install` возьмёт пользователя по умолчанию).
+pub fn unit_user(show: &str) -> Option<String> {
+    let u = show.trim();
+    let ok = !u.is_empty()
+        && !u.starts_with('-')
+        && u.len() <= 64
+        && u.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b));
+    ok.then(|| u.to_string())
+}
+
 /// Значение `TimeoutStopUSec` (`systemctl show`): `1min 34s`, `90s`, `500ms`, `infinity`.
 pub fn parse_timespan(s: &str) -> Option<Duration> {
     let s = s.trim();
@@ -207,19 +335,28 @@ pub fn unit_from_cgroup(cgroup: &str) -> Option<String> {
 pub(super) fn probe_own_timeout() -> Option<Result<Duration, String>> {
     let cg = std::fs::read_to_string("/proc/self/cgroup").ok()?;
     let unit = unit_from_cgroup(&cg)?;
-    Some((|| {
-        let out = std::process::Command::new("systemctl")
-            .args(["show", "-p", "TimeoutStopUSec", "--value", &unit])
-            .output()
-            .map_err(|e| format!("systemctl: {e}"))?;
-        let v = String::from_utf8_lossy(&out.stdout);
-        parse_timespan(&v).ok_or_else(|| format!("TimeoutStopUSec {unit}: «{}»", v.trim()))
-    })())
+    Some(probe_unit_timeout(&unit))
 }
 
 #[cfg(not(unix))]
 pub(super) fn probe_own_timeout() -> Option<Result<Duration, String>> {
     None
+}
+
+/// `TimeoutStopUSec` юнита `unit` по `systemctl show` (с учётом drop-in).
+#[cfg(unix)]
+pub(super) fn probe_unit_timeout(unit: &str) -> Result<Duration, String> {
+    let out = std::process::Command::new("systemctl")
+        .args(["show", "-p", "TimeoutStopUSec", "--value", unit])
+        .output()
+        .map_err(|e| format!("systemctl: {e}"))?;
+    let v = String::from_utf8_lossy(&out.stdout);
+    parse_timespan(&v).ok_or_else(|| format!("TimeoutStopUSec {unit}: «{}»", v.trim()))
+}
+
+#[cfg(not(unix))]
+pub(super) fn probe_unit_timeout(unit: &str) -> Result<Duration, String> {
+    Err(format!("{unit}: systemd — только Linux"))
 }
 
 #[cfg(unix)]
@@ -250,17 +387,44 @@ mod ops {
         }
     }
 
-    /// `systemctl <args>`; код выхода — по [`map_systemctl`].
+    /// `systemctl <args>`; код выхода — по [`map_systemctl`]. У помощника обновления — в своей
+    /// группе процессов ([`super::super::prepare_child`]).
     pub fn systemctl(args: &[&str]) -> Result<(), ServiceError> {
-        let st = Command::new("systemctl")
-            .args(args)
+        let mut cmd = Command::new("systemctl");
+        cmd.args(args);
+        super::super::prepare_child(&mut cmd);
+        let st = cmd
             .status()
             .map_err(|e| ServiceError::failed(format!("systemctl: {e}")))?;
         map_systemctl(args, st.code())
     }
 
-    /// Записать юнит, `daemon-reload`, `enable`. Пользователь должен существовать.
-    pub fn install(name: &str, unit: &str, user: &str) -> Result<(), ServiceError> {
+    /// Пишет юнит `path` атомарно (временный файл рядом и `rename`).
+    fn write_unit(path: &Path, text: &str) -> Result<(), ServiceError> {
+        let mut tmp = path.as_os_str().to_owned();
+        tmp.push(".tmp");
+        let tmp = PathBuf::from(tmp);
+        std::fs::write(&tmp, text)
+            .and_then(|()| std::fs::rename(&tmp, path))
+            .map_err(|e| {
+                let _ = std::fs::remove_file(&tmp);
+                if e.kind() == std::io::ErrorKind::PermissionDenied {
+                    ServiceError::denied(format!("{}: {e}; запустите через sudo", path.display()))
+                } else {
+                    ServiceError::failed(format!("{}: {e}", path.display()))
+                }
+            })
+    }
+
+    /// Записать юнит службы и юниты помощника обновления (`helper` — путь-юнит и oneshot,
+    /// [`render_update_units`]), `daemon-reload`, `enable` службы, `enable --now` путь-юнита.
+    /// Пользователь должен существовать.
+    pub fn install(
+        name: &str,
+        unit: &str,
+        helper: &(String, String),
+        user: &str,
+    ) -> Result<(), ServiceError> {
         validate_name(name)?;
         require_root("установка службы")?;
         let known = Command::new("id")
@@ -273,27 +437,27 @@ mod ops {
             )));
         }
         let path = unit_path(name);
-        let tmp = path.with_extension("service.tmp");
-        std::fs::write(&tmp, unit)
-            .and_then(|()| std::fs::rename(&tmp, &path))
-            .map_err(|e| {
-                let _ = std::fs::remove_file(&tmp);
-                if e.kind() == std::io::ErrorKind::PermissionDenied {
-                    ServiceError::denied(format!("{}: {e}; запустите через sudo", path.display()))
-                } else {
-                    ServiceError::failed(format!("{}: {e}", path.display()))
-                }
-            })?;
+        let (path_unit, helper_service) = update_unit_paths(name);
+        // помощник — до юнита службы: путь-юнит не запустит oneshot, которого ещё нет
+        write_unit(&helper_service, &helper.1)?;
+        write_unit(&path_unit, &helper.0)?;
+        write_unit(&path, unit)?;
         systemctl(&["daemon-reload"])?;
         systemctl(&["enable", &format!("{name}.service")])?;
+        systemctl(&["enable", "--now", &format!("{name}-update.path")])?;
         println!("юнит записан: {}", path.display());
+        println!(
+            "помощник обновления: {} и {}",
+            path_unit.display(),
+            helper_service.display()
+        );
         println!(
             "служба включена; запуск: sudo systemctl start {name} (или zam-server service start)"
         );
         Ok(())
     }
 
-    /// `disable --now`, удалить юнит, `daemon-reload`.
+    /// `disable --now` службы и путь-юнита помощника, удалить юниты, `daemon-reload`.
     pub fn uninstall(name: &str) -> Result<(), ServiceError> {
         validate_name(name)?;
         require_root("удаление службы")?;
@@ -304,13 +468,48 @@ mod ops {
                 path.display()
             )));
         }
+        let (path_unit, helper_service) = update_unit_paths(name);
+        if path_unit.is_file() {
+            // помощник — первым: запрос обновления больше не запустит его
+            systemctl(&["disable", "--now", &format!("{name}-update.path")])?;
+        }
         // остановка ждёт штатного выхода сервера (до TimeoutStopSec)
         systemctl(&["disable", "--now", &format!("{name}.service")])?;
-        std::fs::remove_file(&path)
-            .map_err(|e| ServiceError::failed(format!("{}: {e}", path.display())))?;
+        for p in [&path, &path_unit, &helper_service] {
+            match std::fs::remove_file(p) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(ServiceError::failed(format!("{}: {e}", p.display()))),
+            }
+        }
         systemctl(&["daemon-reload"])?;
         println!("служба удалена: {}", path.display());
         Ok(())
+    }
+
+    /// Пользователь службы `name` (`systemctl show -p User --value`); нет — `None`.
+    pub fn service_user(name: &str) -> Option<String> {
+        let mut cmd = Command::new("systemctl");
+        cmd.args(["show", "-p", "User", "--value", &format!("{name}.service")]);
+        super::super::prepare_child(&mut cmd);
+        let out = cmd.output().ok()?;
+        unit_user(&String::from_utf8_lossy(&out.stdout))
+    }
+
+    /// Служба `name` упала ([`unit_failed`]); `systemctl` не ответил — нет.
+    pub fn service_failed(name: &str) -> bool {
+        let mut cmd = Command::new("systemctl");
+        cmd.args([
+            "show",
+            "-p",
+            "ActiveState",
+            "-p",
+            "SubState",
+            &format!("{name}.service"),
+        ]);
+        super::super::prepare_child(&mut cmd);
+        cmd.output()
+            .is_ok_and(|o| unit_failed(&String::from_utf8_lossy(&o.stdout)))
     }
 
     pub fn start(name: &str) -> Result<(), ServiceError> {
@@ -434,6 +633,167 @@ mod tests {
         }
         // M-5: пользователь не может начинаться с «-»
         assert!(render_unit(&params(Some("-x"), "/x")).is_err());
+    }
+
+    /// M8.9 §5.1: юниты помощника обновления — имена от имени службы, запрос в каталоге данных,
+    /// `update apply … --request`, oneshot на 3 ч, на откат при остановке — `start_timeout_s` +
+    /// откат баз 60 мин + 5 мин (M8.9 T11, раунд правок 1; SIGTERM — только помощнику);
+    /// экранирование — как у юнита службы.
+    #[test]
+    fn update_units_render() {
+        let (path, service) = render_update_units(
+            "zam-x",
+            Path::new("/opt/zeroaimemory/zam-server"),
+            Path::new("/etc/zeroaimemory/config.toml"),
+            Path::new("/var/lib/zeroaimemory/"),
+            900,
+        )
+        .unwrap();
+        for want in [
+            "PathExists=/var/lib/zeroaimemory/update/request.json",
+            "Unit=zam-x-update.service",
+            "WantedBy=paths.target",
+        ] {
+            assert!(path.lines().any(|l| l == want), "{want}\n{path}");
+        }
+        for want in [
+            "Type=oneshot",
+            "WorkingDirectory=/opt/zeroaimemory",
+            "ExecStart=/opt/zeroaimemory/zam-server update apply --config \
+             /etc/zeroaimemory/config.toml --service zam-x --request",
+            "TimeoutStartSec=3h",
+            // сигнал посреди замены: время на откат (ожидание /health прежней версии до
+            // start_timeout_s, откат баз до 60 мин и 5 мин запаса), SIGTERM — только помощнику
+            "TimeoutStopSec=4800",
+            "KillMode=mixed",
+        ] {
+            assert!(service.lines().any(|l| l == want), "{want}\n{service}");
+        }
+        // шапка шаблона в готовый юнит не попадает
+        assert!(
+            path.starts_with("# Создан `zam-server service install`"),
+            "{path}"
+        );
+        assert!(!service.contains("Шаблон помощника"), "{service}");
+        assert_eq!(
+            update_unit_paths("zam-x"),
+            (
+                PathBuf::from("/etc/systemd/system/zam-x-update.path"),
+                PathBuf::from("/etc/systemd/system/zam-x-update.service")
+            )
+        );
+        // имя путь-юнита — то, что проверяет режим запуска сервера (кнопка «Обновить»)
+        assert_eq!(
+            update_unit_paths("zam-x").0,
+            crate::update::job::helper_path_unit("zam-x")
+        );
+        // пробелы, `%` и `$` — как в юните службы
+        let (path, service) = render_update_units(
+            "zam",
+            Path::new("/opt/zam $x/zam-server"),
+            Path::new("/etc/zam 100%/config.toml"),
+            Path::new("/srv/zam 50%"),
+            900,
+        )
+        .unwrap();
+        assert!(
+            path.lines()
+                .any(|l| l == "PathExists=/srv/zam 50%%/update/request.json"),
+            "{path}"
+        );
+        assert!(
+            service.lines().any(|l| l
+                == "ExecStart=\"/opt/zam $$x/zam-server\" update apply --config \
+                    \"/etc/zam 100%%/config.toml\" --service zam --request"),
+            "{service}"
+        );
+        assert!(
+            service.lines().any(|l| l == "WorkingDirectory=/opt/zam $x"),
+            "{service}"
+        );
+        // перевод строки в пути и недопустимое имя службы — отказ
+        assert!(
+            render_update_units(
+                "zam",
+                Path::new("/opt/x/zam-server"),
+                Path::new("/etc/x.toml"),
+                Path::new("/var/lib/x\nExecStartPre=/bin/sh"),
+                900
+            )
+            .is_err()
+        );
+        assert!(
+            render_update_units(
+                "zam x",
+                Path::new("/opt/x/zam-server"),
+                Path::new("/etc/x.toml"),
+                Path::new("/var/lib/x"),
+                900
+            )
+            .is_err()
+        );
+        // срок остановки — по `start_timeout_s`: долгий запуск — дольше ждать при откате
+        let (_, long) = render_update_units(
+            "zam",
+            Path::new("/opt/x/zam-server"),
+            Path::new("/etc/x.toml"),
+            Path::new("/var/lib/x"),
+            7200,
+        )
+        .unwrap();
+        assert!(long.lines().any(|l| l == "TimeoutStopSec=11100"), "{long}");
+        assert_eq!(update_stop_timeout(60), Duration::from_secs(3960));
+        // умолчание `start_timeout_s` (15 мин) — 80 мин
+        let def = crate::config::ServerConfig::default()
+            .update
+            .start_timeout_s;
+        assert_eq!(def, 900);
+        assert_eq!(update_stop_timeout(def), Duration::from_secs(80 * 60));
+        assert_eq!(update_stop_timeout(901), Duration::from_secs(4801));
+        // шаблоны комплекта — с тем же сроком и видом, что в спецификации (ручная установка без
+        // `service install` — 80 мин при умолчании `start_timeout_s`)
+        assert!(
+            UPDATE_SERVICE_TEMPLATE
+                .lines()
+                .any(|l| l == "TimeoutStartSec=3h")
+        );
+        assert!(
+            UPDATE_SERVICE_TEMPLATE
+                .lines()
+                .any(|l| l == "TimeoutStopSec=80min")
+        );
+        assert!(
+            UPDATE_PATH_TEMPLATE
+                .lines()
+                .any(|l| l == "WantedBy=paths.target")
+        );
+    }
+
+    /// Состояние службы для раннего отката (§5.3 п. 6): упала, перезапускается после сбоя или
+    /// вышла — «упала»; работает или запускается — нет.
+    #[test]
+    fn unit_failed_from_show() {
+        for (out, want) in [
+            ("ActiveState=active\nSubState=running\n", false),
+            ("ActiveState=activating\nSubState=start\n", false),
+            ("ActiveState=failed\nSubState=failed\n", true),
+            ("ActiveState=activating\nSubState=auto-restart\n", true),
+            ("ActiveState=inactive\nSubState=dead\n", true),
+            ("SubState=running\nActiveState=active", false),
+            ("", false),
+        ] {
+            assert_eq!(unit_failed(out), want, "{out:?}");
+        }
+    }
+
+    /// Пользователь службы для повторного `service install` помощником: `User=` из
+    /// `systemctl show`; пусто — пользователь по умолчанию.
+    #[test]
+    fn unit_user_from_show() {
+        assert_eq!(unit_user("zam\n").as_deref(), Some("zam"));
+        assert_eq!(unit_user(" alice ").as_deref(), Some("alice"));
+        assert_eq!(unit_user("\n"), None);
+        assert_eq!(unit_user("a b"), None);
     }
 
     /// M-4: коды `systemctl` сопоставляются явно; `3` — не «нет прав».

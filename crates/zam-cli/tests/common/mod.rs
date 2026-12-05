@@ -18,7 +18,7 @@
 //! - [`repo_root`] и [`REPO_LITTER`] — для теста-сторожа чистоты корня репозитория.
 #![allow(dead_code)]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use assert_cmd::Command;
 
@@ -36,7 +36,17 @@ pub const PROXY_VARS: [&str; 8] = [
 
 /// `zam` с чистым окружением (см. модуль).
 pub fn zam_cmd() -> Command {
-    let mut c = Command::cargo_bin("zam").unwrap();
+    clean_env(Command::cargo_bin("zam").unwrap())
+}
+
+/// `zam` по пути `exe` (копия «установленного» клиента — тесты `zam update`, M8.9 §6.2) с тем же
+/// чистым окружением, что у [`zam_cmd`].
+pub fn zam_cmd_at(exe: &std::path::Path) -> Command {
+    clean_env(Command::new(exe))
+}
+
+/// Чистое окружение дочернего `zam` (см. модуль).
+fn clean_env(mut c: Command) -> Command {
     for k in PROXY_VARS {
         c.env_remove(k);
     }
@@ -73,6 +83,10 @@ pub fn zam_cmd() -> Command {
     // сборки до 60 с и слал бы заглушкам лишние `/recall`; её тесты включают её сами
     // ([`LATE_ON`])
     c.env("ZAM_TEST_LATE", "0");
+    // повторы при сбое сети и метка недоступности хуков (M8.9 T10) — выключены: тесты с
+    // выключенной заглушкой ждали бы весь круг повторов; их тесты включают их сами
+    // ([`NET_RETRY_ON`])
+    c.env("ZAM_TEST_NET_RETRY", "0");
     c
 }
 
@@ -80,12 +94,16 @@ pub fn zam_cmd() -> Command {
 /// [`zam_cmd`]).
 pub const LATE_ON: (&str, &str) = ("ZAM_TEST_LATE", "1");
 
+/// Переменная, с которой тест включает повторы при сбое сети и метку недоступности (снимает
+/// `ZAM_TEST_NET_RETRY=0` из [`zam_cmd`]).
+pub const NET_RETRY_ON: (&str, &str) = ("ZAM_TEST_NET_RETRY", "1");
+
 /// Прежние бюджеты хуков §10.3 (до M8.7), мс: `session-start`, `subagent-start` — 300, `prompt`
 /// и `post-tool` ошибки — 250, `checkpoint` — 100, `pre-tool` и `post-tool` успеха — 50.
 ///
-/// С M8.7 бюджет хука — таблица §2.1 (2–8 с), ограниченная сроком хука у агента минус 300 мс
-/// (§2.2; срок неизвестен — 1700 мс). Замеры времени тестов идут **со сроками агента**
-/// [`legacy_hook_env`] — срок = прежний бюджет + 300 мс, и действующий бюджет хука равен
+/// Бюджет хука — таблица `Kind::budget_ms` (10–30 с), ограниченная сроком хука у агента минус
+/// запас 1000 мс (срок неизвестен — 1700 мс). Замеры времени тестов идут **со сроками агента**
+/// [`legacy_hook_env`] — срок = прежний бюджет + 1000 мс, и действующий бюджет хука равен
 /// прежнему: механизм срока проверяется тем же путём, что в продукте (и в release без
 /// `test-hooks`), быстрый путь с отвечающим сервером по-прежнему обязан уложиться в прежние
 /// сотни мс, а серия с зависшим сервером идёт по 0,3 с, а не по 1,7–8 с.
@@ -98,17 +116,19 @@ pub fn legacy_budget_ms(kind: &str) -> u64 {
     }
 }
 
-/// Каталог сроков хуков агента для замеров ([`legacy_budget_ms`]): `.claude/settings.json`
-/// (каталог проекта Claude Code — `CLAUDE_PROJECT_DIR`) и `hooks.json` Codex (`CODEX_HOME`) со
-/// сроками = прежний бюджет + 300 мс. Свой на процесс тестов; пишется один раз.
+/// Каталог сроков хуков агента для замеров ([`legacy_budget_ms`]): `settings.json` Claude Code
+/// (`CLAUDE_CONFIG_DIR`) и `hooks.json` Codex (`CODEX_HOME`) со сроками = прежний бюджет +
+/// 1000 мс (запас `AGENT_MARGIN_MS`). Оба файла — уровня пользователя: `session-start` их не
+/// поднимает (M8.9 T12 — только файлы, которые правит `zam init`), и сроки держатся весь прогон.
+/// Свой на процесс тестов; пишется один раз.
 pub fn legacy_hook_dir() -> &'static PathBuf {
     static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     DIR.get_or_init(|| {
         let d = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
             .join(format!("hook-legacy-timeouts-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(d.join(".claude")).unwrap();
-        let s = |kind: &str| (legacy_budget_ms(kind) + 300) as f64 / 1000.0;
+        std::fs::create_dir_all(&d).unwrap();
+        let s = |kind: &str| (legacy_budget_ms(kind) + 1000) as f64 / 1000.0;
         let events: [(&str, &str, f64); 10] = [
             ("SessionStart", "session-start", s("session-start")),
             ("SubagentStart", "subagent-start", s("subagent-start")),
@@ -142,7 +162,7 @@ pub fn legacy_hook_dir() -> &'static PathBuf {
             );
         }
         std::fs::write(
-            d.join(".claude/settings.json"),
+            d.join("settings.json"),
             serde_json::json!({"hooks": claude}).to_string(),
         )
         .unwrap();
@@ -155,23 +175,73 @@ pub fn legacy_hook_dir() -> &'static PathBuf {
     })
 }
 
-/// Переменные окружения хука для замеров времени ([`legacy_budget_ms`]): `CLAUDE_PROJECT_DIR`
+/// Переменные окружения хука для замеров времени ([`legacy_budget_ms`]): `CLAUDE_CONFIG_DIR`
 /// и `CODEX_HOME` → [`legacy_hook_dir`].
 pub fn legacy_hook_env() -> [(&'static str, &'static PathBuf); 2] {
     let d = legacy_hook_dir();
-    [("CLAUDE_PROJECT_DIR", d), ("CODEX_HOME", d)]
+    [("CLAUDE_CONFIG_DIR", d), ("CODEX_HOME", d)]
 }
 
 /// Начало строки дайджеста «сроки хуков у агента старые» (M8.7 §2.2): её даёт `session-start`
-/// со сроками [`legacy_hook_env`] (меньше 10 с).
+/// со сроками [`legacy_hook_env`] (ниже «пола» клиента, M8.9 T10).
 pub const HOOKS_STALE: &str = "ZeroAIMemory: сроки хуков ZeroAIMemory у агента старые";
 
-/// Текст дайджеста без первой строки [`HOOKS_STALE`] (замеры со сроками [`legacy_hook_env`]).
+/// Начало строки дайджеста «сроки хуков подняты» (M8.9 T12): `session-start` поднял сроки наших
+/// хуков в файлах, которые правит `zam init`.
+pub const HOOKS_RAISED: &str = "ZeroAIMemory: сроки хуков ZeroAIMemory подняты в ";
+
+/// Сообщение человеку у Claude Code о поднятых сроках (M8.9 T12).
+pub const HOOKS_RAISED_NOTE: &str =
+    "ZeroAIMemory: сроки хуков обновлены — действуют со следующей сессии";
+
+/// Метка копии автоподъёма (M8.9 T12): UTC `YYYYMMDDTHHMMSSZ`, возможно с `-N` (вторая копия за
+/// ту же секунду).
+pub fn is_copy_stamp(s: &str) -> bool {
+    let st = s.split('-').next().unwrap_or("");
+    let b = st.as_bytes();
+    b.len() == 16
+        && b[8] == b'T'
+        && b[15] == b'Z'
+        && b[..8].iter().chain(&b[9..15]).all(u8::is_ascii_digit)
+}
+
+/// Строка дайджеста «подняты» (M8.9 T12, раунд правок 1, I2) для одного файла проекта `file` с
+/// копией в кэше проекта: `.zeroaimemory/cache/backups/<copy><метка>` (`copy` —
+/// `claude-settings.json.`).
+pub fn is_raised_line(line: &str, file: &str, copy: &str) -> bool {
+    let head = format!("{HOOKS_RAISED}{file} (прежние — .zeroaimemory/cache/backups/{copy}");
+    line.strip_prefix(head.as_str())
+        .and_then(|r| r.strip_suffix("); действуют со следующей сессии агента."))
+        .is_some_and(is_copy_stamp)
+}
+
+/// Копии автоподъёма в кэше проекта `repo` с началом имени `copy`, по имени.
+pub fn backups(repo: &Path, copy: &str) -> Vec<PathBuf> {
+    let dir = repo.join(".zeroaimemory/cache/backups");
+    let mut v: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .map(|rd| {
+            rd.flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with(copy))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    v.sort();
+    v
+}
+
+/// Текст дайджеста без первых строк о сроках хуков — [`HOOKS_STALE`] (замеры со сроками
+/// [`legacy_hook_env`]) и [`HOOKS_RAISED`] (M8.9 T12).
 pub fn without_hooks_stale(text: &str) -> &str {
-    match text.strip_prefix(HOOKS_STALE) {
-        Some(rest) => rest.split_once('\n').map_or("", |(_, r)| r),
-        None => text,
+    let mut text = text;
+    while text.starts_with(HOOKS_STALE) || text.starts_with(HOOKS_RAISED) {
+        text = text.split_once('\n').map_or("", |(_, r)| r);
     }
+    text
 }
 
 /// Потолки поиска файлов проекта для дочернего `zam`: `target/` репозитория и
@@ -326,11 +396,35 @@ fn stub_typed(reply: std::sync::Arc<BodyReply>, content_type: &'static str) -> (
 
 /// Умолчания сервера тестов, собранного в процессе (`..common::server_defaults()`): без ночной
 /// проверки (M7.3, решение 67 — как `zam-server` `common::cfg_in`): умолчание `check =
-/// "nightly"` в 04:30 UTC запускало бы её в любом тестовом сервере в окне.
+/// "nightly"` в 04:30 UTC запускало бы её в любом тестовом сервере в окне; без проверки выпусков
+/// на GitHub (M8.9 §4) — сервер тестов в сеть не ходит.
 pub fn server_defaults() -> zam_server::config::ServerConfig {
     let mut c = zam_server::config::ServerConfig::default();
     c.works.check = zam_server::config::CheckMode::Off;
+    c.update.check = false;
     c
+}
+
+/// Предел загрузки `zam update` в этой сборке, байт — зеркало `zam-cli` `cmd::update::DOWNLOAD_MAX`
+/// (бинарный крейт тестам не виден): 64 МиБ в выпуске, 256 МиБ с `debug_assertions` (решение
+/// контроллера, ревью T6 M8.9; тесты и `zam` собираются одним профилем). Расхождение с настоящим
+/// ловит `tests/update.rs` `update_keeps_old_on_bad_sum_or_version`: загрузка на 1 МиБ больше
+/// зеркала и причина с его размером в МиБ.
+pub const DOWNLOAD_MAX: u64 = if cfg!(debug_assertions) { 256 } else { 64 } * 1024 * 1024;
+
+/// Раздаваемый тестами `zam update` файл (`bytes` — тестовый `zam`) не больше [`DOWNLOAD_MAX`]:
+/// иначе тест упал бы на пределе загрузки, а не на проверяемом — ясным сообщением сразу.
+pub fn assert_downloadable(bytes: &[u8]) {
+    let n = bytes.len() as u64;
+    assert!(
+        n <= DOWNLOAD_MAX,
+        "тестовый zam — {n} байт ({} МиБ), больше предела загрузки zam update {} МиБ этой сборки \
+         (DOWNLOAD_MAX, crates/zam-cli/src/cmd/update/mod.rs, и зеркало в tests/common): zam \
+         update откажет «файл zam на сервере больше …» — поднять предел отладочной сборки или \
+         уменьшить бинарник",
+        n >> 20,
+        DOWNLOAD_MAX >> 20
+    );
 }
 
 /// Бинарник `zam-server` из каталога сборки — рабочий процесс разбора документов (M5). Нет его —

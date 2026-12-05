@@ -1,0 +1,1044 @@
+//! Помощник обновления `zam-server update apply` целиком (M8.9 §5.3, §9): `apply::run` в процессе
+//! теста с поддельным API выпусков (`common::fake_github`) и тестовой службой — настоящий
+//! `zam-server serve` из каталога установки теста.
+//!
+//! «Старый» и «новый» сервер — один отладочный бинарник пакета (решение R1): версию даёт
+//! файл-спутник `zam-server[.exe].test-version`; в архиве «нового» комплекта он лежит рядом с exe
+//! и после замены попадает в каталог установки. Архив комплекта собирается в тесте (zip на
+//! Windows, tar.gz на Linux; каталог верхнего уровня `zam-server-<V>-<платформа>-cpu/`).
+//! Серверы тестов закрываются и при падении теста (`Drop` тестовой службы).
+mod common;
+
+use std::io::Write as _;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use common::fake_github::{FakeGithub, FakeRelease, FakeReply, REPO, sha256_hex};
+use serde_json::json;
+use zam_core::version::{PLATFORM, Version, parse};
+use zam_server::update::apply::{self, ApplyArgs, Outcome, Source};
+use zam_server::update::control::{NoService, ServiceControl};
+use zam_server::update::job::{self, JobState, JobStatus};
+
+const OLD: &str = "0.0.33-m8.9";
+const NEW: &str = "0.0.34-m9";
+/// Имя копии перед обновлением в задаче сервера ([`Stand::request`]).
+const BACKUP: &str = "2026-12-03_100000";
+/// Номер SIGTERM (Linux) — флаг прерывания тестов.
+const SIGTERM: i32 = 15;
+
+fn v(s: &str) -> Version {
+    parse(s).unwrap()
+}
+
+fn exe_name() -> &'static str {
+    if cfg!(windows) {
+        "zam-server.exe"
+    } else {
+        "zam-server"
+    }
+}
+
+fn sidecar(dir: &Path) -> PathBuf {
+    dir.join(format!("{}.test-version", exe_name()))
+}
+
+fn read(p: &Path) -> String {
+    std::fs::read_to_string(p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
+}
+
+/// Каталог верхнего уровня комплекта версии `ver`.
+fn top(ver: &str) -> String {
+    format!("zam-server-{ver}-{PLATFORM}-cpu")
+}
+
+/// Архив комплекта версии `ver`: отладочный `zam-server` пакета, его файл-спутник с `ver`,
+/// `README-install.md` и `deploy/models.toml`.
+fn bundle(ver: &str) -> Vec<u8> {
+    bundle_with(
+        ver,
+        std::fs::read(env!("CARGO_BIN_EXE_zam-server")).unwrap(),
+    )
+}
+
+/// [`bundle`] с исполняемым файлом `exe` вместо отладочного `zam-server`.
+fn bundle_with(ver: &str, exe: Vec<u8>) -> Vec<u8> {
+    let t = top(ver);
+    let files: Vec<(String, Vec<u8>, u32)> = vec![
+        (format!("{t}/{}", exe_name()), exe, 0o755),
+        (
+            format!("{t}/{}.test-version", exe_name()),
+            ver.into(),
+            0o644,
+        ),
+        (
+            format!("{t}/README-install.md"),
+            format!("readme {ver}").into(),
+            0o644,
+        ),
+        (format!("{t}/deploy/models.toml"), b"models".to_vec(), 0o644),
+    ];
+    let mut out = Vec::new();
+    if cfg!(windows) {
+        let mut z = zip::ZipWriter::new(std::io::Cursor::new(&mut out));
+        for (name, bytes, mode) in &files {
+            let o = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored)
+                .large_file(true)
+                .unix_permissions(*mode);
+            z.start_file(name.as_str(), o).unwrap();
+            z.write_all(bytes).unwrap();
+        }
+        z.finish().unwrap();
+    } else {
+        let gz = flate2::write::GzEncoder::new(&mut out, flate2::Compression::none());
+        let mut b = tar::Builder::new(gz);
+        for (name, bytes, mode) in &files {
+            let mut h = tar::Header::new_gnu();
+            h.set_size(bytes.len() as u64);
+            h.set_mode(*mode);
+            h.set_entry_type(tar::EntryType::Regular);
+            b.append_data(&mut h, name, bytes.as_slice()).unwrap();
+        }
+        b.into_inner().unwrap().finish().unwrap();
+    }
+    out
+}
+
+/// Выпуск `v<ver>` с комплектом этой платформы и `SHA256SUMS`.
+fn release(ver: &str) -> FakeRelease {
+    FakeRelease::new(&format!("v{ver}"))
+        .bundle(PLATFORM, "cpu", bundle(ver))
+        .with_sums()
+}
+
+/// Каталог установки теста: копия отладочного `zam-server` под версией [`OLD`], прежний
+/// `README-install.md`, `config.toml` с относительным `data_dir = "data"` (как на Windows рядом с
+/// exe), `[update]` — поддельный API.
+struct Stand {
+    root: PathBuf,
+    install: PathBuf,
+    data: PathBuf,
+    config: PathBuf,
+    addr: SocketAddr,
+}
+
+impl Stand {
+    fn new(name: &str, gh: &FakeGithub) -> Stand {
+        Self::with_api(name, &gh.api_url())
+    }
+
+    fn with_api(name: &str, api_url: &str) -> Stand {
+        let root = common::tmp(&format!("update-apply-{name}"));
+        let install = root.join("install");
+        std::fs::create_dir_all(&install).unwrap();
+        std::fs::copy(env!("CARGO_BIN_EXE_zam-server"), install.join(exe_name())).unwrap();
+        std::fs::write(sidecar(&install), OLD).unwrap();
+        std::fs::write(install.join("README-install.md"), "readme old").unwrap();
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, common::qdrant::free_port()));
+        let mut c = common::cfg_in(PathBuf::from("data"));
+        c.server.bind = addr;
+        c.update.api_url = api_url.to_string();
+        c.update.repo = REPO.into();
+        let config = install.join("config.toml");
+        std::fs::write(&config, toml::to_string(&c).unwrap()).unwrap();
+        let data = install.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        Stand {
+            root,
+            install,
+            data,
+            config,
+            addr,
+        }
+    }
+
+    fn update_dir(&self) -> PathBuf {
+        self.data.join("update")
+    }
+
+    /// Рабочий каталог помощника: Linux — `<установка>/.update`, Windows — `<data>/update`.
+    fn work(&self) -> PathBuf {
+        if cfg!(windows) {
+            self.update_dir()
+        } else {
+            self.install.join(".update")
+        }
+    }
+
+    fn args(&self, source: Source) -> ApplyArgs {
+        ApplyArgs {
+            config: self.config.clone(),
+            service: None,
+            install_dir: Some(self.install.clone()),
+            source,
+            no_service: false,
+            start_timeout: Some(Duration::from_secs(60)),
+            env: Some(Vec::new()),
+            interrupt: None,
+        }
+    }
+
+    /// Задача, как её начинает сервер (`POST /admin/update/apply`): `status.json` — `requested`
+    /// с копией перед обновлением [`BACKUP`], затем `request.json` (с лишними полями `extra`).
+    fn request(&self, to: &str, extra: serde_json::Value) {
+        let dir = self.update_dir();
+        let st = JobStatus {
+            job: "job-1".into(),
+            from: OLD.into(),
+            to: to.into(),
+            state: JobState::Requested,
+            started_at: "2026-12-03T10:00:00.000000Z".into(),
+            updated_at: "2026-12-03T10:00:01.000000Z".into(),
+            message: Some(BACKUP.into()),
+            error: None,
+            backup: Some(BACKUP.into()),
+        };
+        job::write_status(&dir, &st).unwrap();
+        let mut req = json!({
+            "version": to,
+            "requested_at": "2026-12-03T10:00:01.000000Z",
+            "by": "webui",
+        });
+        if let (Some(r), Some(e)) = (req.as_object_mut(), extra.as_object()) {
+            r.extend(e.clone());
+        }
+        std::fs::write(
+            dir.join(job::REQUEST_FILE),
+            serde_json::to_vec_pretty(&req).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn health(&self) -> impl Fn(&Version) -> bool + use<> {
+        apply::health_check(&format!("http://{}/api/v1/health", self.addr))
+    }
+}
+
+/// Как ведёт себя «новая» версия при запуске тестовой службой.
+#[derive(Clone, Copy, PartialEq)]
+enum NewStart {
+    /// Запускается как есть.
+    Ok,
+    /// Падает сразу: процесса нет, `failed() == true` (ранний откат, решение R2).
+    Crash,
+    /// Не отвечает: процесса нет, но и `failed() == false` (откат по сроку `/health`).
+    Hang,
+}
+
+/// Где тестовая служба ставит флаг прерывания помощника — как SIGTERM посреди шага.
+#[derive(Clone, Copy, PartialEq)]
+enum SignalAt {
+    /// В остановке службы (до замены файлов).
+    Stop,
+    /// В запуске новой версии (файлы уже заменены).
+    StartNew,
+}
+
+/// Тестовая служба: `zam-server serve` из каталога установки (рабочий каталог — он же,
+/// относительный `data_dir` — как у службы); версия запускаемого — файл-спутник.
+struct TestCtl {
+    install: PathBuf,
+    config: PathBuf,
+    logs: PathBuf,
+    new_start: NewStart,
+    child: Mutex<Option<Child>>,
+    crashed: AtomicBool,
+    starts: AtomicUsize,
+    stops: AtomicUsize,
+    panic_on_stop: bool,
+    /// Остановка и запуск отказывают (служба «не слушается»).
+    fail_stop: bool,
+    fail_start: bool,
+    /// Флаг прерывания помощника и шаг, на котором его поставить.
+    signal: Option<(Arc<AtomicI32>, SignalAt)>,
+    /// Версии по порядку запусков.
+    started: Mutex<Vec<String>>,
+    /// Отметки времени запусков (с версией) и остановок по порядку — замер фаз помощника.
+    marks: Mutex<Vec<(Mark, Instant)>>,
+}
+
+/// Отметка тестовой службы: запуск версии или остановка.
+#[derive(Clone, PartialEq)]
+enum Mark {
+    Start(String),
+    Stop,
+}
+
+impl TestCtl {
+    fn new(st: &Stand, new_start: NewStart) -> TestCtl {
+        TestCtl {
+            install: st.install.clone(),
+            config: st.config.clone(),
+            logs: st.root.clone(),
+            new_start,
+            child: Mutex::new(None),
+            crashed: AtomicBool::new(false),
+            starts: AtomicUsize::new(0),
+            stops: AtomicUsize::new(0),
+            panic_on_stop: false,
+            fail_stop: false,
+            fail_start: false,
+            signal: None,
+            started: Mutex::new(Vec::new()),
+            marks: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn mark(&self, m: Mark) {
+        self.marks.lock().unwrap().push((m, Instant::now()));
+    }
+
+    /// Фаза от первого запуска версии `ver` до первой остановки после него — начала отката
+    /// (откат первым делом останавливает службу); `None` — запуска или остановки после него не
+    /// было.
+    fn start_to_stop(&self, ver: &str) -> Option<Duration> {
+        let marks = self.marks.lock().unwrap();
+        let i = marks
+            .iter()
+            .position(|(m, _)| *m == Mark::Start(ver.to_string()))?;
+        let started = marks[i].1;
+        marks[i + 1..]
+            .iter()
+            .find(|(m, _)| *m == Mark::Stop)
+            .map(|(_, at)| at.duration_since(started))
+    }
+
+    /// Ставит флаг прерывания, если он задан на шаге `at`.
+    fn raise(&self, at: SignalAt) {
+        if let Some((flag, when)) = &self.signal
+            && *when == at
+        {
+            flag.store(SIGTERM, Ordering::SeqCst);
+        }
+    }
+
+    fn kill(&self) {
+        if let Some(mut c) = self.child.lock().unwrap().take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+
+    fn starts(&self) -> usize {
+        self.starts.load(Ordering::SeqCst)
+    }
+
+    fn stops(&self) -> usize {
+        self.stops.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for TestCtl {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+impl ServiceControl for TestCtl {
+    fn stop(&self) -> Result<(), String> {
+        self.stops.fetch_add(1, Ordering::SeqCst);
+        self.mark(Mark::Stop);
+        if self.panic_on_stop {
+            panic!("тестовая служба: сбой остановки");
+        }
+        if self.fail_stop {
+            return Err("тестовая служба: отказ остановки".into());
+        }
+        self.kill();
+        self.crashed.store(false, Ordering::SeqCst);
+        self.raise(SignalAt::Stop);
+        Ok(())
+    }
+
+    fn start(&self) -> Result<(), String> {
+        let n = self.starts.fetch_add(1, Ordering::SeqCst);
+        let ver = std::fs::read_to_string(sidecar(&self.install))
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        self.started.lock().unwrap().push(ver.clone());
+        self.mark(Mark::Start(ver.clone()));
+        if self.fail_start {
+            return Err("тестовая служба: отказ запуска".into());
+        }
+        if ver == NEW {
+            self.raise(SignalAt::StartNew);
+        }
+        if ver == NEW && self.new_start != NewStart::Ok {
+            self.crashed
+                .store(self.new_start == NewStart::Crash, Ordering::SeqCst);
+            return Ok(());
+        }
+        let log = std::fs::File::create(self.logs.join(format!("serve-{n}.log"))).unwrap();
+        let mut cmd = Command::new(self.install.join(exe_name()));
+        for (k, _) in std::env::vars().filter(|(k, _)| k.starts_with("ZAM_")) {
+            cmd.env_remove(k);
+        }
+        let child = cmd
+            .arg("serve")
+            .arg("--config")
+            .arg(&self.config)
+            .current_dir(&self.install)
+            .env("ZAM_WORKS__CHECK", "off")
+            .env("ZAM_UPDATE__CHECK", "false")
+            .env("ZAM_ADMIN_PASSWORD", "pw")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(log))
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        *self.child.lock().unwrap() = Some(child);
+        Ok(())
+    }
+
+    fn failed(&self) -> bool {
+        if self.crashed.load(Ordering::SeqCst) {
+            return true;
+        }
+        let mut c = self.child.lock().unwrap();
+        c.as_mut()
+            .is_some_and(|c| matches!(c.try_wait(), Ok(Some(_))))
+    }
+
+    fn refresh_units(&self, _exe: &Path) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// Ждёт `/health` версии `ver` до `limit`.
+fn wait_health(health: &dyn Fn(&Version) -> bool, ver: &str, limit: Duration) -> bool {
+    let t = Instant::now();
+    while t.elapsed() < limit {
+        if health(&v(ver)) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    false
+}
+
+/// Кнопка «Обновить» до новой версии: копия прежних файлов, замена, запуск новой версии
+/// тестовой службой, `/health` новой версии — `done`; задача сервера (`job`, `from`,
+/// `started_at`) сохранена, запрос взят, загрузка удалена, конфигурация и данные не тронуты.
+#[test]
+fn apply_updates_files_and_reports_done() {
+    let gh = FakeGithub::start();
+    gh.set_releases(vec![release(NEW), release("0.0.33-m8.8")]);
+    let st = Stand::new("done", &gh);
+    let ctl = TestCtl::new(&st, NewStart::Ok);
+    let health = st.health();
+    // служба работает прежней версией
+    ctl.start().unwrap();
+    assert!(
+        wait_health(&health, OLD, Duration::from_secs(60)),
+        "прежний сервер не поднялся: {}",
+        read(&st.root.join("serve-0.log"))
+    );
+    let config_before = read(&st.config);
+    st.request(NEW, json!({}));
+
+    let t = Instant::now();
+    let got = apply::run(&st.args(Source::Request), &ctl, &health);
+    eprintln!("обновление заняло {:?}", t.elapsed());
+    let log = read(&st.update_dir().join(job::LOG_FILE));
+    assert_eq!(got.state, JobState::Done, "{got:?}\n{log}");
+    assert_eq!(
+        (got.job.as_str(), got.from.as_str(), got.to.as_str()),
+        ("job-1", OLD, NEW)
+    );
+    assert_eq!(got.started_at, "2026-12-03T10:00:00.000000Z");
+    assert!(got.error.is_none(), "{got:?}");
+    // имя копии перед обновлением помощник переносит до итога
+    assert_eq!(got.backup.as_deref(), Some(BACKUP));
+    assert_eq!(job::read_status(&st.update_dir()).unwrap(), got);
+    assert!(!st.update_dir().join(job::REQUEST_FILE).exists());
+    // файлы комплекта на месте, прочие не тронуты
+    assert_eq!(read(&sidecar(&st.install)).trim(), NEW);
+    assert_eq!(
+        read(&st.install.join("README-install.md")),
+        format!("readme {NEW}")
+    );
+    assert_eq!(
+        read(&st.install.join("deploy").join("models.toml")),
+        "models"
+    );
+    assert_eq!(read(&st.config), config_before);
+    assert!(st.data.join("system.db").is_file());
+    // копия прежних файлов — одна, загрузка и stage удалены
+    let rb = st.work().join(format!("rollback-{OLD}"));
+    assert_eq!(read(&sidecar(&rb)).trim(), OLD);
+    assert_eq!(read(&rb.join("README-install.md")), "readme old");
+    assert!(
+        rb.join(zam_server::update::install::MANIFEST_FILE)
+            .is_file()
+    );
+    assert!(!st.work().join(NEW).exists(), "загрузка не удалена");
+    // служба: остановлена один раз, запущена новой версией; отвечает новой версией
+    assert_eq!(ctl.stops(), 1);
+    assert_eq!(*ctl.started.lock().unwrap(), vec![OLD, NEW]);
+    assert!(health(&v(NEW)));
+    // выпуск взят по тегу, оба файла скачаны
+    let paths: Vec<String> = gh.requests().into_iter().map(|r| r.path).collect();
+    assert!(
+        paths.contains(&format!("/repos/{REPO}/releases/tags/v{NEW}")),
+        "{paths:?}"
+    );
+    let archive = zam_server::update::releases::asset_name(&v(NEW), PLATFORM, "cpu");
+    assert!(
+        paths.contains(&format!("/dl/v{NEW}/{archive}")),
+        "{paths:?}"
+    );
+    assert!(
+        paths.contains(&format!("/dl/v{NEW}/SHA256SUMS")),
+        "{paths:?}"
+    );
+    for want in [
+        "downloading",
+        "verifying",
+        "stopping",
+        "installing",
+        "starting",
+        "done",
+    ] {
+        assert!(log.contains(want), "{want}:\n{log}");
+    }
+    ctl.kill();
+}
+
+/// Новая версия не поднимается: падает сразу (`failed`, ранний откат) — прежние файлы
+/// возвращены, `rolled_back`, служба запущена дважды (новая, прежняя), прежняя отвечает; не
+/// отвечает, но и не падает — откат по сроку `/health` (2 с).
+///
+/// Ранний откат меряется фазой «запуск новой версии → начало отката» (отметки тестовой службы:
+/// откат первым делом останавливает службу), а не всем `apply::run`: загрузка, пробы и
+/// распаковка под нагрузкой полного прогона идут десятки секунд. Срок `/health` падающей версии —
+/// `CRASH_HEALTH_WAIT` (60 с): откат по сроку начался бы не раньше; порог фазы
+/// `EARLY_ROLLBACK_MAX` (20 с) заметно меньше — в фазе одна проба `/health` (до 5 с) и запись хода.
+#[test]
+fn apply_rolls_back_when_new_version_unhealthy() {
+    const CRASH_HEALTH_WAIT: Duration = Duration::from_secs(60);
+    const EARLY_ROLLBACK_MAX: Duration = Duration::from_secs(20);
+    let gh = FakeGithub::start();
+    gh.set_releases(vec![release(NEW)]);
+    for (name, mode) in [("crash", NewStart::Crash), ("hang", NewStart::Hang)] {
+        let st = Stand::new(&format!("rollback-{name}"), &gh);
+        let ctl = TestCtl::new(&st, mode);
+        let health = st.health();
+        st.request(NEW, json!({}));
+        let mut args = st.args(Source::Request);
+        args.start_timeout = Some(if mode == NewStart::Crash {
+            CRASH_HEALTH_WAIT
+        } else {
+            Duration::from_secs(2)
+        });
+        let got = apply::run(&args, &ctl, &health);
+        let log = read(&st.update_dir().join(job::LOG_FILE));
+        assert_eq!(got.state, JobState::RolledBack, "{name}: {got:?}\n{log}");
+        let err = got.error.clone().unwrap_or_default();
+        if mode == NewStart::Crash {
+            assert!(err.contains("упала"), "{name}: {err}");
+            let phase = ctl
+                .start_to_stop(NEW)
+                .expect("запуск новой версии и остановка отката");
+            assert!(
+                phase < EARLY_ROLLBACK_MAX,
+                "ранний откат: от запуска {NEW} до начала отката {phase:?} \
+                 (срок /health {CRASH_HEALTH_WAIT:?})"
+            );
+        } else {
+            assert!(err.contains("2 с"), "{name}: {err}");
+        }
+        assert_eq!(read(&sidecar(&st.install)).trim(), OLD, "{name}");
+        assert_eq!(read(&st.install.join("README-install.md")), "readme old");
+        assert!(
+            !st.install.join("deploy").join("models.toml").exists(),
+            "{name}"
+        );
+        assert_eq!(ctl.starts(), 2, "{name}");
+        assert_eq!(*ctl.started.lock().unwrap(), vec![NEW, OLD], "{name}");
+        assert!(wait_health(&health, OLD, Duration::from_secs(5)), "{name}");
+        assert_eq!(job::read_status(&st.update_dir()).unwrap(), got);
+        assert_eq!(got.backup.as_deref(), Some(BACKUP), "{name}");
+        assert!(log.contains("rolling_back"), "{log}");
+        ctl.kill();
+    }
+}
+
+/// Из запроса — только версия: лишние поля не мешают и не используются; версия не новее
+/// установленной — `failed`, ни один файл не тронут, GitHub не спрошен. Запрос без своей задачи
+/// (итог прошлой задачи в `status.json`, нет `status.json`) удаляется без действий.
+#[test]
+fn apply_rejects_not_newer_and_ignores_extra_fields() {
+    let gh = FakeGithub::start();
+    gh.set_releases(vec![release(NEW)]);
+    let st = Stand::new("not-newer", &gh);
+    let ctl = TestCtl::new(&st, NewStart::Ok);
+    let health = st.health();
+    let extra = json!({
+        "url": format!("{}/dl/evil/zam-server.zip", gh.api_url()),
+        "api_url": "http://127.0.0.1:9",
+        "sha256": "00".repeat(32),
+        "install_dir": "/tmp/x",
+    });
+    for (ver, want) in [
+        (OLD, "не новее"),
+        ("0.0.32", "не новее"),
+        ("abc", "не версия"),
+    ] {
+        st.request(ver, extra.clone());
+        let got = apply::run(&st.args(Source::Request), &ctl, &health);
+        assert_eq!(got.state, JobState::Failed, "{ver}: {got:?}");
+        assert_eq!(got.job, "job-1");
+        assert_eq!(got.backup.as_deref(), Some(BACKUP), "{ver}");
+        let e = got.error.clone().unwrap();
+        assert!(e.contains(want), "{ver}: {e}");
+        assert_eq!(job::read_status(&st.update_dir()).unwrap(), got);
+        assert!(!st.update_dir().join(job::REQUEST_FILE).exists());
+    }
+    // консоль: --to не новее — тоже отказ
+    let got = apply::run(&st.args(Source::To(v(OLD))), &ctl, &health);
+    assert_eq!(got.state, JobState::Failed, "{got:?}");
+    assert_ne!(got.job, "job-1", "у консольной задачи — своя задача");
+    assert!(got.error.unwrap().contains("не новее"));
+    // ничего не тронуто, GitHub не спрошен, служба не трогалась
+    assert_eq!(gh.count(), 0, "{:?}", gh.requests());
+    assert_eq!(read(&sidecar(&st.install)).trim(), OLD);
+    assert_eq!(read(&st.install.join("README-install.md")), "readme old");
+    assert_eq!((ctl.starts(), ctl.stops()), (0, 0));
+
+    // запрос без своей задачи: итог прошлой задачи — запрос удалён, итог не тронут, код 0
+    let done = job::read_status(&st.update_dir()).unwrap();
+    std::fs::write(
+        st.update_dir().join(job::REQUEST_FILE),
+        format!("{{\"version\": \"{NEW}\", \"requested_at\": \"x\", \"by\": \"webui\"}}"),
+    )
+    .unwrap();
+    let out = apply::execute(&st.args(Source::Request), &ctl, &health);
+    assert!(matches!(out, Outcome::Idle(_)), "{out:?}");
+    assert_eq!(out.exit_code(), 0);
+    assert!(!st.update_dir().join(job::REQUEST_FILE).exists());
+    assert_eq!(job::read_status(&st.update_dir()).unwrap(), done);
+    // запроса нет — тоже нечего делать
+    let out = apply::execute(&st.args(Source::Request), &ctl, &health);
+    assert!(matches!(out, Outcome::Idle(_)), "{out:?}");
+    // консольная задача при идущей задаче — отказ без записи
+    let mut running = done.clone();
+    running.state = JobState::Downloading;
+    job::write_status(&st.update_dir(), &running).unwrap();
+    let out = apply::execute(&st.args(Source::To(v(NEW))), &ctl, &health);
+    assert!(matches!(out, Outcome::Refused(_)), "{out:?}");
+    assert_eq!(out.exit_code(), 1);
+    assert_eq!(job::read_status(&st.update_dir()).unwrap(), running);
+    assert_eq!(gh.count(), 0);
+}
+
+/// Неверная сумма архива — `failed` до остановки службы (`stop` не вызван, файлы не тронуты,
+/// загрузка удалена); адрес API `http://` не на петле — отказ до запроса.
+#[test]
+fn apply_bad_checksum_fails_before_stop() {
+    let gh = FakeGithub::start();
+    let name = zam_server::update::releases::asset_name(&v(NEW), PLATFORM, "cpu");
+    let archive = bundle(NEW);
+    let sums = format!("{}  {name}\n", sha256_hex(b"something else"));
+    gh.set_releases(vec![
+        FakeRelease::new(&format!("v{NEW}"))
+            .asset(&name, archive)
+            .asset("SHA256SUMS", sums),
+    ]);
+    let st = Stand::new("bad-sum", &gh);
+    let ctl = TestCtl::new(&st, NewStart::Ok);
+    let health = st.health();
+    st.request(NEW, json!({}));
+    let got = apply::run(&st.args(Source::Request), &ctl, &health);
+    assert_eq!(got.state, JobState::Failed, "{got:?}");
+    let e = got.error.unwrap();
+    assert!(e.contains("SHA-256"), "{e}");
+    assert_eq!((ctl.stops(), ctl.starts()), (0, 0));
+    assert_eq!(read(&sidecar(&st.install)).trim(), OLD);
+    assert!(!st.work().join(NEW).exists(), "загрузка не удалена");
+
+    // http:// не на петле — отказ до любого запроса
+    let st = Stand::with_api("bad-scheme", "http://example.invalid");
+    let got = apply::run(&st.args(Source::To(v(NEW))), &ctl, &health);
+    assert_eq!(got.state, JobState::Failed, "{got:?}");
+    assert!(got.error.unwrap().contains("https://"));
+}
+
+/// `--no-service`: сервер работает (замок каталога данных занят) — `failed` без замены файлов;
+/// остановлен — файлы заменены, итог `done` без запуска (запускает человек).
+#[test]
+fn apply_no_service_requires_stopped_server() {
+    let gh = FakeGithub::start();
+    gh.set_releases(vec![release(NEW)]);
+    let st = Stand::new("no-service", &gh);
+    let ctl = NoService {
+        data_dir: st.data.clone(),
+    };
+    let health = st.health();
+    let mut args = st.args(Source::To(v(NEW)));
+    args.no_service = true;
+    let lock = zam_store::DataDir::open(&st.data).unwrap();
+    let got = apply::run(&args, &ctl, &health);
+    assert_eq!(got.state, JobState::Failed, "{got:?}");
+    let e = got.error.unwrap();
+    assert!(e.contains("остановите zam-server"), "{e}");
+    assert_eq!(read(&sidecar(&st.install)).trim(), OLD);
+    assert_eq!(
+        job::read_status(&st.update_dir()).unwrap().state,
+        JobState::Failed
+    );
+    drop(lock);
+
+    let got = apply::run(&args, &ctl, &health);
+    assert_eq!(got.state, JobState::Done, "{got:?}");
+    assert_eq!(read(&sidecar(&st.install)).trim(), NEW);
+    assert!(
+        got.message.unwrap_or_default().contains("запустите"),
+        "итог без запуска сервера"
+    );
+}
+
+/// Сбой внутри помощника (паника в остановке службы) — тоже итог: `failed` с причиной в
+/// `status.json` и журнале, служба запущена снова, файлы не тронуты.
+#[test]
+fn apply_panic_ends_failed() {
+    let gh = FakeGithub::start();
+    gh.set_releases(vec![release(NEW)]);
+    let st = Stand::new("panic", &gh);
+    let mut ctl = TestCtl::new(&st, NewStart::Ok);
+    ctl.panic_on_stop = true;
+    let health = st.health();
+    st.request(NEW, json!({}));
+    let got = apply::run(&st.args(Source::Request), &ctl, &health);
+    assert_eq!(got.state, JobState::Failed, "{got:?}");
+    let e = got.error.clone().unwrap();
+    assert!(e.contains("сбой остановки"), "{e}");
+    assert_eq!(job::read_status(&st.update_dir()).unwrap(), got);
+    assert_eq!(ctl.starts(), 1, "служба запущена снова");
+    assert_eq!(read(&sidecar(&st.install)).trim(), OLD);
+    assert!(read(&st.update_dir().join(job::LOG_FILE)).contains("сбой остановки"));
+    ctl.kill();
+}
+
+/// Замок помощника занят (идёт другой помощник): запрос всё равно взят (путь-юнит не
+/// перезапускал бы помощника), его задача — `failed` с причиной; консольная задача — отказ без
+/// записи; GitHub не спрошен, служба не тронута.
+#[test]
+fn apply_busy_lock_fails_request() {
+    let gh = FakeGithub::start();
+    gh.set_releases(vec![release(NEW)]);
+    let st = Stand::new("busy", &gh);
+    let ctl = TestCtl::new(&st, NewStart::Ok);
+    let health = st.health();
+    st.request(NEW, json!({}));
+    std::fs::create_dir_all(st.work()).unwrap();
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(st.work().join(apply::LOCK_FILE))
+        .unwrap();
+    held.try_lock().unwrap();
+    let out = apply::execute(&st.args(Source::Request), &ctl, &health);
+    let Outcome::Job(s) = &out else {
+        panic!("{out:?}")
+    };
+    assert_eq!((s.state, s.job.as_str()), (JobState::Failed, "job-1"));
+    let e = s.error.clone().unwrap_or_default();
+    assert!(e.contains("уже работает"), "{e}");
+    assert_eq!(job::read_status(&st.update_dir()).unwrap(), *s);
+    assert!(!st.update_dir().join(job::REQUEST_FILE).exists());
+    let before = job::read_status(&st.update_dir()).unwrap();
+    let out = apply::execute(&st.args(Source::To(v(NEW))), &ctl, &health);
+    assert!(matches!(out, Outcome::Refused(_)), "{out:?}");
+    assert_eq!(out.exit_code(), 1);
+    assert_eq!(job::read_status(&st.update_dir()).unwrap(), before);
+    assert_eq!(gh.count(), 0, "{:?}", gh.requests());
+    assert_eq!((ctl.starts(), ctl.stops()), (0, 0));
+    drop(held);
+}
+
+/// Статус задачи человеку (`update status`): шаг, версии, время, ошибка и журнал.
+#[test]
+fn status_text_for_human() {
+    let s = JobStatus {
+        job: "job-1".into(),
+        from: OLD.into(),
+        to: NEW.into(),
+        state: JobState::RolledBack,
+        started_at: "2026-12-03T10:00:00.000000Z".into(),
+        updated_at: "2026-12-03T10:05:00.000000Z".into(),
+        message: None,
+        error: Some("новая версия не ответила\n\u{1b}[2Jподделка\u{202E}".into()),
+        backup: Some(BACKUP.into()),
+    };
+    let log = Path::new("/var/lib/zam/update/update.log");
+    let t = apply::status_text(Some(&s), log);
+    for want in [
+        "rolled_back",
+        &format!("{OLD} → {NEW}"),
+        "2026-12-03T10:00:00.000000Z",
+        "2026-12-03T10:05:00.000000Z",
+        "ошибка: новая версия не ответила[2Jподделка\n",
+        &format!("копия перед обновлением: {BACKUP}"),
+        "update.log",
+        "job-1",
+    ] {
+        assert!(t.contains(want), "{want}:\n{t}");
+    }
+    // строки status.json — без управляющих символов и символов направления письма
+    assert!(!t.contains('\u{1b}') && !t.contains('\u{202E}'), "{t}");
+    assert!(apply::status_text(None, log).contains("не было"));
+}
+
+/// Сигнал остановки (S4) во время остановки службы, до замены файлов: помощник запускает службу
+/// снова и пишет итог `failed` «прервано сигналом SIGTERM»; файлы не тронуты.
+#[test]
+fn apply_signal_before_replace_restarts_service() {
+    let gh = FakeGithub::start();
+    gh.set_releases(vec![release(NEW)]);
+    let st = Stand::new("signal-stop", &gh);
+    let flag = Arc::new(AtomicI32::new(0));
+    let mut ctl = TestCtl::new(&st, NewStart::Ok);
+    ctl.signal = Some((Arc::clone(&flag), SignalAt::Stop));
+    let health = st.health();
+    st.request(NEW, json!({}));
+    let mut args = st.args(Source::Request);
+    args.interrupt = Some(flag);
+    let got = apply::run(&args, &ctl, &health);
+    let log = read(&st.update_dir().join(job::LOG_FILE));
+    assert_eq!(got.state, JobState::Failed, "{got:?}\n{log}");
+    let e = got.error.clone().unwrap();
+    assert!(e.starts_with("прервано сигналом SIGTERM"), "{e}");
+    assert_eq!(job::read_status(&st.update_dir()).unwrap(), got);
+    assert_eq!(got.backup.as_deref(), Some(BACKUP));
+    assert_eq!(read(&sidecar(&st.install)).trim(), OLD);
+    assert_eq!(read(&st.install.join("README-install.md")), "readme old");
+    // остановлена один раз, запущена снова прежней версией
+    assert_eq!(ctl.stops(), 1);
+    assert_eq!(*ctl.started.lock().unwrap(), vec![OLD]);
+    ctl.kill();
+}
+
+/// M8.9 T11, раунд правок 1 (m5): сигнал остановки, пока помощник спрашивает выпуск на GitHub
+/// (API отвечает 503 — круг повторов с паузами 2, 5 и 10 с), прерывает шаг сразу: запрос идёт в
+/// своём потоке, флаг опрашивается раз в 0,5 с. Итог `failed` «прервано сигналом SIGTERM», служба
+/// не тронута (ни остановки, ни запуска), файлы прежние.
+#[test]
+fn apply_signal_during_release_lookup() {
+    let gh = FakeGithub::start();
+    gh.set_releases(vec![release(NEW)]);
+    gh.set_override(Some(FakeReply {
+        status: 503,
+        headers: vec![("content-type".into(), "application/json".into())],
+        body: br#"{"message":"try later"}"#.to_vec(),
+    }));
+    let st = Stand::new("signal-lookup", &gh);
+    let flag = Arc::new(AtomicI32::new(0));
+    let ctl = TestCtl::new(&st, NewStart::Ok);
+    let health = st.health();
+    st.request(NEW, json!({}));
+    let mut args = st.args(Source::Request);
+    args.interrupt = Some(Arc::clone(&flag));
+    let (got, signalled, asked) = std::thread::scope(|s| {
+        // сигнал — когда помощник уже спросил выпуск (первый ответ 503, дальше пауза 2 с)
+        let raiser = s.spawn(|| {
+            let t = Instant::now();
+            while gh.count() == 0 && t.elapsed() < Duration::from_secs(120) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            flag.store(SIGTERM, Ordering::SeqCst);
+            Instant::now()
+        });
+        let got = apply::run(&args, &ctl, &health);
+        // запросов к API к концу шага: без опроса сигнала помощник дождался бы всех четырёх
+        let asked = gh.count();
+        (got, raiser.join().unwrap(), asked)
+    });
+    let after_signal = signalled.elapsed();
+    let log = read(&st.update_dir().join(job::LOG_FILE));
+    assert_eq!(got.state, JobState::Failed, "{got:?}\n{log}");
+    let e = got.error.clone().unwrap();
+    assert!(e.starts_with("прервано сигналом SIGTERM"), "{e}");
+    // без опроса шаг ждал бы весь круг повторов (17 с пауз и четыре запроса); время — от сигнала:
+    // подготовка стенда под общим прогоном занимает десятки секунд
+    assert!(asked < 4, "запросов к API: {asked}");
+    assert!(after_signal < Duration::from_secs(10), "{after_signal:?}");
+    assert_eq!(ctl.stops(), 0);
+    assert!(ctl.started.lock().unwrap().is_empty());
+    assert_eq!(read(&sidecar(&st.install)).trim(), OLD);
+    ctl.kill();
+}
+
+/// Сигнал остановки (S4) после замены файлов (в запуске новой версии): тот же путь, что после
+/// паники, — `rolling_back`, возврат по описи, запуск прежней версии и её `/health` (сам откат
+/// сигналом не прерывается), итог `failed` «прервано сигналом SIGTERM» с заметкой отката. Путь
+/// описи отката — в журнале шага `installing`.
+#[test]
+fn apply_signal_after_replace_rolls_back() {
+    let gh = FakeGithub::start();
+    gh.set_releases(vec![release(NEW)]);
+    let st = Stand::new("signal-start", &gh);
+    let flag = Arc::new(AtomicI32::new(0));
+    let mut ctl = TestCtl::new(&st, NewStart::Hang);
+    ctl.signal = Some((Arc::clone(&flag), SignalAt::StartNew));
+    let health = st.health();
+    st.request(NEW, json!({}));
+    let mut args = st.args(Source::Request);
+    args.interrupt = Some(flag);
+    let got = apply::run(&args, &ctl, &health);
+    let log = read(&st.update_dir().join(job::LOG_FILE));
+    assert_eq!(got.state, JobState::Failed, "{got:?}\n{log}");
+    let e = got.error.clone().unwrap();
+    assert!(e.starts_with("прервано сигналом SIGTERM"), "{e}");
+    assert!(
+        e.contains("прежние файлы возвращены, прежняя версия отвечает"),
+        "{e}"
+    );
+    assert_eq!(job::read_status(&st.update_dir()).unwrap(), got);
+    assert_eq!(read(&sidecar(&st.install)).trim(), OLD);
+    assert_eq!(read(&st.install.join("README-install.md")), "readme old");
+    assert!(!st.install.join("deploy").join("models.toml").exists());
+    assert_eq!(*ctl.started.lock().unwrap(), vec![NEW, OLD]);
+    assert!(wait_health(&health, OLD, Duration::from_secs(5)));
+    let manifest = st
+        .work()
+        .join(format!("rollback-{OLD}"))
+        .join(zam_server::update::install::MANIFEST_FILE);
+    assert!(
+        log.contains(&format!("опись отката — {}", manifest.display())),
+        "{log}"
+    );
+    ctl.kill();
+}
+
+/// S10: служба не остановилась, а затем и не запустилась снова — оба сбоя в причине `failed`.
+#[test]
+fn apply_stop_and_restart_failures_both_reported() {
+    let gh = FakeGithub::start();
+    gh.set_releases(vec![release(NEW)]);
+    let st = Stand::new("stop-start-fail", &gh);
+    let mut ctl = TestCtl::new(&st, NewStart::Ok);
+    ctl.fail_stop = true;
+    ctl.fail_start = true;
+    let health = st.health();
+    st.request(NEW, json!({}));
+    let got = apply::run(&st.args(Source::Request), &ctl, &health);
+    assert_eq!(got.state, JobState::Failed, "{got:?}");
+    assert_eq!(
+        got.error.as_deref(),
+        Some(
+            "служба не остановлена: тестовая служба: отказ остановки; служба после этого не \
+             запустилась: тестовая служба: отказ запуска"
+        )
+    );
+    assert_eq!((ctl.stops(), ctl.starts()), (1, 1));
+    assert_eq!(read(&sidecar(&st.install)).trim(), OLD);
+}
+
+/// S14: откат баз после неудачного запуска — копии миграции этой задачи (`mtime` не раньше её
+/// начала) отдаются `zam-server rollback --to v<N> --system v<M> --yes` новым бинарником; копия
+/// прежней задачи (старый `mtime`) не учитывается. Мусорные копии `rollback` отвергает при
+/// проверке — базы не откачены, файлы всё равно возвращены (`rolled_back` с заметкой).
+#[test]
+fn apply_rollback_runs_db_rollback_for_fresh_copies() {
+    let gh = FakeGithub::start();
+    gh.set_releases(vec![release(NEW)]);
+    let st = Stand::new("rollback-dbs", &gh);
+    let users = st.data.join("users");
+    std::fs::create_dir_all(&users).unwrap();
+    std::fs::write(users.join("u1.db.bak-v7"), b"not a db").unwrap();
+    std::fs::write(st.data.join("system.db.bak-v3"), b"not a db").unwrap();
+    // копия прежней задачи: старше начала этой задачи (2026-12-03T10:00:00Z)
+    let old = users.join("u2.db.bak-v5");
+    std::fs::write(&old, b"old").unwrap();
+    let past = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+    std::fs::File::options()
+        .write(true)
+        .open(&old)
+        .unwrap()
+        .set_modified(past)
+        .unwrap();
+    let ctl = TestCtl::new(&st, NewStart::Crash);
+    let health = st.health();
+    st.request(NEW, json!({}));
+    let mut args = st.args(Source::Request);
+    args.start_timeout = Some(Duration::from_secs(2));
+    let got = apply::run(&args, &ctl, &health);
+    let log = read(&st.update_dir().join(job::LOG_FILE));
+    assert_eq!(got.state, JobState::RolledBack, "{got:?}\n{log}");
+    assert!(
+        log.contains("откат баз: zam-server rollback --to v7 --system v3"),
+        "{log}"
+    );
+    let e = got.error.unwrap_or_default();
+    assert!(
+        e.contains("базы не откачены: откат баз: zam-server rollback --to v7 --system v3"),
+        "{e}"
+    );
+    assert_eq!(read(&sidecar(&st.install)).trim(), OLD);
+    assert!(wait_health(&health, OLD, Duration::from_secs(5)));
+    ctl.kill();
+}
+
+/// S14 (Unix): команда отката баз — с `--config` помощника, номерами схем свежих копий и `--yes`,
+/// рабочий каталог — каталог установки, от пользователя процесса (не root — без смены uid).
+/// Новый «сервер» комплекта — сценарий `sh`: на `--version` называет версию, на `rollback`
+/// записывает аргументы, uid/gid и рабочий каталог.
+#[cfg(unix)]
+#[test]
+fn apply_db_rollback_command_line() {
+    let gh = FakeGithub::start();
+    let st_root = common::tmp("update-apply-rollback-argv-out");
+    let out = st_root.join("rollback-call.txt");
+    let script = format!(
+        "#!/bin/sh\ncase \"$1\" in\n  --version) echo \"zam-server {NEW} (test)\" ;;\n  rollback) \
+         {{ echo \"argv: $*\"; echo \"uid: $(id -u) gid: $(id -g)\"; echo \"cwd: $(pwd -P)\"; }} > \
+         '{}' ;;\nesac\n",
+        out.display()
+    );
+    gh.set_releases(vec![
+        FakeRelease::new(&format!("v{NEW}"))
+            .bundle(PLATFORM, "cpu", bundle_with(NEW, script.into_bytes()))
+            .with_sums(),
+    ]);
+    let st = Stand::new("rollback-argv", &gh);
+    std::fs::create_dir_all(st.data.join("users")).unwrap();
+    std::fs::write(st.data.join("users").join("u1.db.bak-v7"), b"x").unwrap();
+    std::fs::write(st.data.join("system.db.bak-v3"), b"x").unwrap();
+    let ctl = TestCtl::new(&st, NewStart::Crash);
+    let health = st.health();
+    st.request(NEW, json!({}));
+    let mut args = st.args(Source::Request);
+    args.start_timeout = Some(Duration::from_secs(2));
+    let got = apply::run(&args, &ctl, &health);
+    let log = read(&st.update_dir().join(job::LOG_FILE));
+    assert_eq!(got.state, JobState::RolledBack, "{got:?}\n{log}");
+    let call = read(&out);
+    let id = |flag: &str| {
+        let o = Command::new("id").arg(flag).output().unwrap();
+        String::from_utf8_lossy(&o.stdout).trim().to_string()
+    };
+    assert!(
+        call.contains(&format!(
+            "argv: rollback --config {} --to v7 --system v3 --yes",
+            st.config.display()
+        )),
+        "{call}"
+    );
+    assert!(
+        call.contains(&format!("uid: {} gid: {}", id("-u"), id("-g"))),
+        "{call}"
+    );
+    let cwd = std::fs::canonicalize(&st.install).unwrap();
+    assert!(call.contains(&format!("cwd: {}", cwd.display())), "{call}");
+    assert!(log.contains("откат баз: zam-server rollback --to v7 --system v3: выполнен"));
+    assert_eq!(read(&sidecar(&st.install)).trim(), OLD);
+    ctl.kill();
+}

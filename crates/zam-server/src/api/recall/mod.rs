@@ -201,9 +201,10 @@
 //!   решение вне области ограниченного токена — 403 `/problems/token-scope` (M8.2 §1.4: хук
 //!   `session-start` называет агенту нужный токен; любое событие — проект сессии один)
 //!   **[решение исполнителя M8.2]**, Knowledge и чужие решения вне области — молча без них;
-//! - **срок сбора**: у хука — бюджет сервера `recall.timeout_ms` (200), у явного вызова —
-//!   `max(recall.max_timeout_ms, recall.timeout_ms)` (по умолчанию 2000; `collect_timeout`,
-//!   M6.6 §5.1). Хук — запрос без происхождения MCP с событием `session_start | prompt |
+//! - **срок сбора**: у хука без поля `timeout_ms` (старый клиент) — бюджет сервера
+//!   `recall.timeout_ms` (2000), у явного вызова — `max(recall.max_timeout_ms, recall.timeout_ms)`
+//!   (по умолчанию 30 000; `collect_timeout`, M6.6 §5.1; M8.9 T11 — срок щедрый, результат не
+//!   теряется из-за него). Хук — запрос без происхождения MCP с событием `session_start | prompt |
 //!   post_tool` или с полем `code_map` (хуки `session-start`, `subagent-start`); явные — MCP
 //!   (все события) и `recovery`, `brief`, `idea_review` из REST и `zam` без `code_map`. Шаги
 //!   сбора идут до срока минус [`ACCOUNTING_RESERVE_MS`] (40 мс, не больше половины срока), по
@@ -285,7 +286,11 @@
 //!   подсказки), поле ответа `preprocess {outcome, steps, sources, selected, model_ms,
 //!   model_tokens, seed_ms, trace?}` (`outcome`: `ok | fallback | timeout | model_error | empty |
 //!   off | skipped`; `trace` — при `trace: true`, только вместе с `deep`, иначе 400), срок —
-//!   `preprocess.budget_ms` (не `recall.max_timeout_ms`), промпт — до 16 КиБ, справка — и в
+//!   `preprocess.budget_ms` (не `recall.max_timeout_ms`) от приёма запроса, а с полем `timeout_ms`
+//!   — меньший из него и срока препроцессинга (M8.9, волна правок стыков, W1: хук шлёт остаток
+//!   своего ожидания, и повтор после сбоя сети не переждёт хук; обычные подсказки при этом
+//!   собираются в срок хука `recall.timeout_ms`, не дольше `timeout_ms`), промпт — до 16 КиБ,
+//!   справка — и в
 //!   пределе `output_limit` (канал агента минус отложенный вывод хука, как у подсказок); не
 //!   действует — обычный `prompt` и `warnings: ["preprocess off: <причина>"]`; справки нет, а
 //!   модель не ответила — обычные подсказки и раз за сессию строка «препроцессинг недоступен».
@@ -309,6 +314,9 @@
 //! [`idea_light_search`]: ideas::idea_light_search
 //! [`prompt_ideas`]: ideas::prompt_ideas
 pub(crate) mod deep;
+/// Резерв срока справки препроцессинга на сборку и учёт показа, мс ([`deep::RESERVE_MS`]): его
+/// копию держит клиент `zam` (`hook::DEEP_RESERVE_MS`, тест равенства — в клиенте).
+pub use deep::RESERVE_MS as DEEP_RESERVE_MS;
 // передача дел: раздел «Прошлая работа» (M8.5 §3 п. 1)
 mod handoff;
 mod ideas;
@@ -494,7 +502,8 @@ fn timeout_field_max(cfg: &RecallSection) -> u64 {
 /// запрос без происхождения MCP (`mcp`) с событием `session_start | prompt | post_tool` или с полем
 /// `code_map` (его шлют хуки `session-start` и `subagent-start`). Явные — все вызовы MCP и
 /// `recovery`, `brief`, `idea_review` из REST и `zam` без `code_map`: агент ждёт пакет сам, а
-/// поиск `brief` на CPU в 200 мс не укладывался.
+/// поиск `brief` на CPU в 200 мс не укладывался. Хуки `zam` с M8.7 шлют поле сами (остаток своего
+/// срока), без поля приходят только старые клиенты.
 fn collect_timeout(
     field: Option<u64>,
     event: Event,
@@ -606,7 +615,9 @@ pub struct RecallReq {
     /// Срок сбора этого запроса, мс (M6 §16 п. 19, CR-7): 1..=`max(recall.max_timeout_ms,
     /// recall.timeout_ms)`, больше — урезается, 0 — 400; нет — у хука `recall.timeout_ms`, у явного вызова (MCP;
     /// `recovery`, `brief`, `idea_review` без `code_map`) — верхний предел ([`collect_timeout`],
-    /// M6.6 §5.1).
+    /// M6.6 §5.1). С `deep: true` — срок справки препроцессинга (не больше `preprocess.budget_ms`
+    /// минус резерв, поле не урезается пределом `recall.max_timeout_ms`), а обычные подсказки —
+    /// в срок хука, не дольше поля (M8.9, волна правок стыков, W1).
     timeout_ms: Option<u64>,
     /// Идей в пакете `idea_review` (M6.5 §7): 1..=[`IDEA_REVIEW_LIMIT_MAX`], иначе 400; нет —
     /// [`IDEA_REVIEW_LIMIT`]. У прочих событий не действует.
@@ -3422,6 +3433,8 @@ async fn inner_search(
         Ok(Bytes::from(body.to_string())),
         light,
         Accounting::Normal,
+        // векторы — не дольше остатка срока сбора за вычетом запаса на FTS и сборку ответа
+        Some(deadline.at),
     );
     let Some(r) = deadline.step(search).await else {
         return Ok(None);
@@ -4420,6 +4433,9 @@ pub(crate) async fn recall_with(
                 .into(),
         ));
     }
+    // срок справки препроцессинга — поле как есть: его предел — `preprocess.budget_ms`, а не
+    // `recall.max_timeout_ms` (W1)
+    let deep_timeout_ms = req.timeout_ms;
     req.timeout_ms = req
         .timeout_ms
         .map(|t| t.min(timeout_field_max(&st.cfg.recall)));
@@ -4652,13 +4668,26 @@ pub(crate) async fn recall_with(
     }
     // сбор — до срока минус резерв на учёт показа; учёт — только до полного срока; срок — из
     // тела (нативный клиент, CR-7), у хука — `recall.timeout_ms`, у явного вызова — предел поля
-    let timeout = collect_timeout(
-        req.timeout_ms,
-        req.event,
-        req.code_map.is_some(),
-        origin.is_some(),
-        &st.cfg.recall,
-    );
+    let timeout = if req.deep == Some(true) {
+        // с препроцессингом поле — срок справки (W1); обычные подсказки — в срок хука, не дольше
+        // поля
+        let base = collect_timeout(
+            None,
+            req.event,
+            req.code_map.is_some(),
+            origin.is_some(),
+            &st.cfg.recall,
+        );
+        req.timeout_ms.map_or(base, |t| base.min(t))
+    } else {
+        collect_timeout(
+            req.timeout_ms,
+            req.event,
+            req.code_map.is_some(),
+            origin.is_some(),
+            &st.cfg.recall,
+        )
+    };
     let mut total_deadline = t0 + Duration::from_millis(timeout);
     let mut deadline = Deadline {
         at: t0 + Duration::from_millis(timeout - ACCOUNTING_RESERVE_MS.min(timeout / 2)),
@@ -4801,6 +4830,7 @@ pub(crate) async fn recall_with(
             &flags,
             enabled,
             t0,
+            deep_timeout_ms,
         )
         .await;
         if let Some(ms) = d.budget_ms {

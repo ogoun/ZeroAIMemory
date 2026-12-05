@@ -8,6 +8,8 @@
 //!   или новый — `mt:<размер>:<mtime_ns>` без `git_oid`. Подмодули и символические ссылки
 //!   индекса пропускаются; удалённый в рабочей копии файл в список не входит. Корень внутри
 //!   игнорируемой части чужого репозитория (пустой индекс и `check-ignore .`) — как вне git.
+//!   Репозиторий ищется над настоящим путём корня, как его ищет git: корень за точкой соединения
+//!   или символической ссылкой каталога — над её целью ([`repo_marker`]).
 //!   Сбой `git` в настоящем репозитории (`safe.directory`, битый индекс, нет `git`) — ошибка, а
 //!   не обход (ревью задачи 5, I3). `git` — с `GIT_OPTIONAL_LOCKS=0` ([`git_run`]). Windows:
 //!   файл за точкой соединения или символической ссылкой каталога — мимо.
@@ -339,10 +341,13 @@ fn porcelain_v2(z: &[u8]) -> (HashSet<String>, Vec<String>) {
 }
 
 /// Репозиторий над `root`: `Some(true)` — настоящий (`.git` — каталог или файл worktree с
-/// существующим `gitdir`), `Some(false)` — маркер без репозитория, `None` — git нет.
+/// существующим `gitdir`), `Some(false)` — маркер без репозитория, `None` — git нет. Предки —
+/// настоящего пути `root` ([`real_dir`]), как их видит git: корень за точкой соединения или
+/// символической ссылкой каталога git ищет над целью ссылки, а не над лексическим путём (корень
+/// в `target/tmp` → `E:\…` вне репозитория, а лексически — внутри него).
 fn repo_marker(root: &Path) -> Option<bool> {
-    let dir = root.ancestors().find(|d| d.join(".git").exists())?;
-    let g = dir.join(".git");
+    let g = git_marker(root)?;
+    let dir = g.parent()?;
     if g.is_dir() {
         return Some(true);
     }
@@ -353,6 +358,46 @@ fn repo_marker(root: &Path) -> Option<bool> {
         .map(str::trim)
         .filter(|x| !x.is_empty());
     Some(gitdir.is_some_and(|x| dir.join(x).is_dir()))
+}
+
+/// Настоящий путь каталога `root` (`canonicalize`: точки соединения и символические ссылки
+/// разрешены) без префикса `\\?\` Windows ([`plain_path`]); не разрешается — `root` как есть.
+/// Поиск `.git` вверх — только над ним, как у git ([`git_marker`]).
+pub(crate) fn real_dir(root: &Path) -> PathBuf {
+    std::fs::canonicalize(root).map_or_else(|_| root.to_path_buf(), plain_path)
+}
+
+/// Ближайший `.git` (каталог или файл worktree) над настоящим путём `root` ([`real_dir`]),
+/// включительно; нет — `None`. Одно место поиска репозитория без процесса `git` — для
+/// [`repo_marker`], `code::auto::git_head_fast` и `refs::in_git` (M8.9, волна правок стыков,
+/// W7.9: лексические предки корня за точкой соединения или символической ссылкой находили чужой
+/// репозиторий, которого git там не видит).
+pub(crate) fn git_marker(root: &Path) -> Option<PathBuf> {
+    real_dir(root)
+        .ancestors()
+        .map(|d| d.join(".git"))
+        .find(|g| g.exists())
+}
+
+/// Путь без префикса `\\?\` Windows, который ставит `canonicalize`: `\\?\C:\…` → `C:\…`,
+/// `\\?\UNC\сервер\…` → `\\сервер\…`; прочее — как есть. Путь `\\?\…` Windows не нормализует, и
+/// относительный `gitdir: ../…` файла worktree к нему не присоединяется.
+fn plain_path(p: PathBuf) -> PathBuf {
+    let Some(s) = p.to_str() else {
+        return p;
+    };
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    match s.strip_prefix(r"\\?\") {
+        Some(rest)
+            if rest.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+                && rest.get(1..3) == Some(r":\") =>
+        {
+            PathBuf::from(rest)
+        }
+        _ => p,
+    }
 }
 
 /// `git -C root <args>` без необязательных замков (`GIT_OPTIONAL_LOCKS=0`: `status` не берёт
@@ -620,7 +665,7 @@ fn walk(root: &Path, f: &mut Filter, limit: usize, by_attrs: &mut Vec<String>) -
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Записи через NUL (как `-z`).
@@ -829,6 +874,97 @@ mod tests {
         for (s, mode) in scan_both("gitattr-unset", &files, &CodeConfig::default()) {
             assert_eq!(paths(&s), ["vendor/keep.rs"], "{mode}");
             assert_eq!(s.gitattributes, ["vendor/drop.rs"], "{mode}");
+        }
+    }
+
+    /// Символическая ссылка (или точка соединения Windows — без прав администратора) `link` на
+    /// каталог `target`; помощник и тестов `code::auto`, `refs`, `hook::agent_timeout`.
+    pub(crate) fn dir_link(target: &Path, link: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+        #[cfg(windows)]
+        {
+            // `mklink` разбирает `/…` внутри пути (`../../target`) как ключ — полный путь с `\`
+            let win = |p: &Path| {
+                let full = match (p.parent().map(std::fs::canonicalize), p.file_name()) {
+                    (Some(Ok(dir)), Some(name)) => plain_path(dir).join(name),
+                    _ => p.to_path_buf(),
+                };
+                full.to_string_lossy().replace('/', "\\")
+            };
+            std::os::windows::fs::symlink_dir(target, link).is_ok()
+                || Command::new("cmd")
+                    .args(["/C", "mklink", "/J"])
+                    .arg(win(link))
+                    .arg(win(target))
+                    .output()
+                    .is_ok_and(|o| o.status.success())
+        }
+    }
+
+    /// Репозиторий — над настоящим путём корня, как у git: проект за точкой соединения (символической
+    /// ссылкой) лежит лексически в репозитории (`repo/.git` — каталог), а настоящий путь — под
+    /// маркером без репозитория (`out/.git` — файл с несуществующим `gitdir`). Скан — обходом, а не
+    /// ошибкой `git rev-parse` (git по ссылке репозитория не нашёл бы).
+    #[test]
+    fn repo_marker_by_real_path_behind_link() {
+        let base = proj("link-real-path", &[]);
+        let real = base.join("out/proj");
+        for (rel, body) in [
+            ("src/lib.rs", "pub fn far() {}\n"),
+            ("vendor/x.rs", "pub fn x() {}\n"),
+            (".gitattributes", "vendor/** linguist-vendored\n"),
+        ] {
+            let p = real.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, body).unwrap();
+        }
+        std::fs::write(base.join("out/.git"), "gitdir: ../missing-repo\n").unwrap();
+        std::fs::create_dir_all(base.join("repo/.git")).unwrap();
+        let link = base.join("repo/link");
+        // на Windows точка соединения создаётся без прав администратора — не получилось — ошибка
+        // теста, а не тихий пропуск
+        let linked = dir_link(&real, &link);
+        assert!(linked || !cfg!(windows), "ссылка каталога не создана");
+        if !linked {
+            eprintln!("SKIP repo_marker_by_real_path_behind_link: ссылку создать не удалось");
+            return;
+        }
+        // лексически над `link` — `repo/.git`, настоящий путь — под маркером без репозитория
+        assert!(link.ancestors().any(|d| d.join(".git").is_dir()));
+        assert_eq!(repo_marker(&link), Some(false));
+        assert_eq!(repo_marker(&base.join("repo")), Some(true));
+        // W7.9: ближайший `.git` — над настоящим путём (его берут и `git_head_fast`, `in_git`)
+        assert_eq!(
+            git_marker(&link),
+            Some(real_dir(&base.join("out")).join(".git"))
+        );
+        let s = scan(&link, &CodeConfig::default()).unwrap();
+        assert_eq!(paths(&s), ["src/lib.rs"]);
+        assert_eq!(s.gitattributes, ["vendor/x.rs"]);
+        // `canonicalize` не разрешил путь — поиск по данному
+        let gone = base.join("repo/нет-такого");
+        assert_eq!(real_dir(&gone), gone);
+    }
+
+    /// Префикс `\\?\` снимается только у пути с буквой диска и у UNC.
+    #[test]
+    fn plain_path_strips_verbatim_prefix() {
+        for (from, want) in [
+            (r"\\?\C:\a\b", r"C:\a\b"),
+            (r"\\?\UNC\srv\share\d", r"\\srv\share\d"),
+            (r"\\?\Volume{0}\d", r"\\?\Volume{0}\d"),
+            (r"\\?\C:", r"\\?\C:"),
+            (r"C:\a", r"C:\a"),
+            ("/home/u/p", "/home/u/p"),
+        ] {
+            assert_eq!(
+                plain_path(PathBuf::from(from)),
+                PathBuf::from(want),
+                "{from}"
+            );
         }
     }
 }

@@ -8,7 +8,9 @@
 //!   ([`zam_core::text::is_relayed_message`]) или выключенный тип подсказок `prompt` — без цикла:
 //!   `outcome = skipped`, обычные подсказки.
 //! - Срок — `preprocess.budget_ms` от начала запроса минус резерв на сборку и учёт
-//!   ([`RESERVE_MS`]); затравка — не дольше [`SEED_MS`] (поиск с реранком — не дольше
+//!   ([`RESERVE_MS`]), а с полем `timeout_ms` тела — не дольше него (M8.9, волна правок стыков,
+//!   W1: хук шлёт остаток своего ожидания минус этот резерв, и повтор после сбоя сети не
+//!   переждёт хук); затравка — не дольше [`SEED_MS`] (поиск с реранком — не дольше
 //!   [`RERANK_MS`]), подключение к модели готовится одновременно с ней.
 //! - Отбор (модуль [`crate::preprocess`]): ключи и подзапросы затравки, выданное сессии — мимо,
 //!   взвешенный RRF, выдержки и счёт ([`rank`]); порог не пройден — обычные подсказки без
@@ -54,12 +56,13 @@ use crate::works::model::CallClass;
 
 /// Резерв срока на сборку справки и учёт показа, мс (не больше 1/10 срока).
 pub const RESERVE_MS: u64 = 1000;
-/// Затравка без модели — не дольше, мс (и не дольше 1/3 срока).
-pub const SEED_MS: u64 = 3000;
+/// Затравка без модели — не дольше, мс (и не дольше 1/3 срока; M8.9 T11: 3000 → 15 000 —
+/// медленный поиск на занятой машине не урезает затравку).
+pub const SEED_MS: u64 = 15_000;
 /// Поиск затравки с реранком — не дольше, мс (и не дольше 1/5 срока): реранкер на CPU — 1,5–10 с
-/// на 20 фрагментов по замеру стенда; не успел — порядок без него, детерминированная часть
-/// остаётся в 1–2 с **[решение исполнителя M8.4]**.
-pub const RERANK_MS: u64 = 1500;
+/// на 20 фрагментов по замеру стенда; не успел — порядок без него **[решение исполнителя M8.4]**;
+/// M8.9 T11: 1500 → 10 000 — реранк на CPU успевает.
+pub const RERANK_MS: u64 = 10_000;
 /// Символов карты кода в строке «Код» — не больше.
 pub const CODE_MAX: usize = 3;
 /// `reason` выдержки справки в `items`.
@@ -90,7 +93,10 @@ pub(super) struct Deep {
     pub warning: Option<String>,
     /// Причина строки «недоступен» (`model_error`, `timeout`).
     pub down: Option<&'static str>,
-    /// Срок препроцессинга, мс (у `off`/`skipped` — `None`: срок запроса прежний).
+    /// Фактический срок препроцессинга от начала запроса, мс: `budget_ms`, урезанный полем
+    /// `timeout_ms` (с резервом на сборку, `span` в [`run`]) — до него продлевается срок учёта
+    /// показа (M8.9, доправка волны стыков, m3: не дольше, чем клиент ждёт ответ); у
+    /// `off`/`skipped` — `None` (срок запроса прежний).
     pub budget_ms: Option<u64>,
     /// Трасса отбора (`trace: true`).
     pub trace: Option<Value>,
@@ -136,7 +142,7 @@ impl Deep {
 
 /// Причина строки «недоступен» агенту по классу ошибки.
 fn down_reason(outcome: Outcome, class: Option<CallClass>) -> &'static str {
-    if outcome == Outcome::Timeout {
+    if outcome == Outcome::Timeout || class == Some(CallClass::Timeout) {
         return "не уложился в срок";
     }
     match class {
@@ -392,8 +398,16 @@ fn trace(
     })
 }
 
+/// Срок препроцессинга от приёма запроса, мс (W1): `budget_ms` минус резерв на сборку и учёт
+/// ([`RESERVE_MS`], не больше 1/10 срока), а с полем `timeout_ms` — не больше него.
+pub(super) fn limit_ms(budget_ms: u64, timeout_ms: Option<u64>) -> u64 {
+    let own = budget_ms - RESERVE_MS.min(budget_ms / 10);
+    timeout_ms.map_or(own, |t| own.min(t))
+}
+
 /// Препроцессинг запроса `req` (см. модуль). `t0` — начало запроса `/recall`; `prompt_on` —
-/// тип подсказок `prompt` пользователя включён.
+/// тип подсказок `prompt` пользователя включён; `timeout_ms` — поле тела как есть (до урезания
+/// пределом `recall.max_timeout_ms`): срок — меньший из `budget_ms − резерв` и него ([`limit_ms`]).
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run(
     st: &AppState,
@@ -407,6 +421,7 @@ pub(super) async fn run(
     flags: &UserFlags,
     prompt_on: bool,
     t0: Instant,
+    timeout_ms: Option<u64>,
 ) -> Deep {
     if !flags.preprocess {
         return Deep::quiet(
@@ -433,9 +448,11 @@ pub(super) async fn run(
     {
         return Deep::quiet(Outcome::Skipped, None);
     }
-    let budget = Duration::from_millis(u.budget_ms);
-    let reserve = Duration::from_millis(RESERVE_MS.min(u.budget_ms / 10));
-    let deadline = t0 + budget - reserve;
+    let limit = limit_ms(u.budget_ms, timeout_ms);
+    let deadline = t0 + Duration::from_millis(limit);
+    // доли затравки и реранка — от срока, который у запроса есть на деле: у повтора хука после
+    // сбоя сети он короче `budget_ms` (W1), и модели остаётся та же доля
+    let span = u.budget_ms.min(limit + RESERVE_MS.min(u.budget_ms / 10));
     let started = Instant::now();
     let mut summary = RunSummary {
         prompt: RunSummary::prompt_head(prompt),
@@ -474,9 +491,8 @@ pub(super) async fn run(
     let ctx = crate::works::NightCtx::new(st.clone());
     // подключение к модели готовится вместе с затравкой
     let now = Instant::now();
-    let seed_until = (now + Duration::from_millis(SEED_MS.min(u.budget_ms / 3))).min(deadline);
-    let rerank_until =
-        (now + Duration::from_millis(RERANK_MS.min(u.budget_ms / 5))).min(seed_until);
+    let seed_until = (now + Duration::from_millis(SEED_MS.min(span / 3))).min(deadline);
+    let rerank_until = (now + Duration::from_millis(RERANK_MS.min(span / 5))).min(seed_until);
     let found = idents::extract(prompt);
     let (opened, mut seed) = tokio::join!(
         WorksModel::open(&ctx, user, &conn, source, w.clone(), db.clone()),
@@ -658,7 +674,7 @@ pub(super) async fn run(
         seen,
         warning: None,
         down,
-        budget_ms: Some(u.budget_ms),
+        budget_ms: Some(span),
         trace: trace_v,
     }
 }
@@ -699,6 +715,18 @@ mod tests {
             ],
         );
         s
+    }
+
+    /// M8.9, волна правок стыков, W1: срок — `budget_ms` минус резерв (1 с, не больше 1/10), с
+    /// полем `timeout_ms` — меньший из двух.
+    #[test]
+    fn limit_by_budget_and_field() {
+        assert_eq!(limit_ms(30_000, None), 29_000);
+        assert_eq!(limit_ms(300_000, None), 299_000);
+        assert_eq!(limit_ms(5_000, None), 4_500);
+        assert_eq!(limit_ms(30_000, Some(30_400)), 29_000);
+        assert_eq!(limit_ms(30_000, Some(12_000)), 12_000);
+        assert_eq!(limit_ms(30_000, Some(1)), 1);
     }
 
     /// Справка — выдержки отобранных дословно в порядке выбора; «ещё найдено» — прочие.
@@ -742,6 +770,11 @@ mod tests {
         assert_eq!(
             fallback_why(Verdict::Failed(CallClass::Unavailable)),
             "модель не отвечает"
+        );
+        // M8.9 T11: срок ответа модели — «не уложился в срок», а не «не отвечает»
+        assert_eq!(
+            down_reason(Outcome::ModelError, Some(CallClass::Timeout)),
+            "не уложился в срок"
         );
         assert_eq!(cand_kind("insight/gotcha"), "insight");
         assert_eq!(

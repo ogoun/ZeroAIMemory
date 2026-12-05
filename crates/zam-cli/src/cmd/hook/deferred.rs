@@ -59,8 +59,9 @@ pub const PROMPT_ROOM: usize = 1500;
 pub const DEEP_ROOM: usize = 4500;
 /// Записей в очереди: больше — отбрасываются старейшие подсказки (дайджест старта остаётся).
 pub const DEFER_MAX: usize = 32;
-/// Ожидание замка очереди при записи (бюджет `pre-tool` — 50 мс).
-const PUSH_WAIT: Duration = Duration::from_millis(5);
+/// Ожидание замка очереди при записи (бюджет `pre-tool` — 50 мс): замок не взят — запись без
+/// него, и параллельная запись может затереть подсказку.
+const PUSH_WAIT: Duration = Duration::from_millis(20);
 /// Ожидание замка очереди у `prompt` (до запросов к серверу).
 const TAKE_WAIT: Duration = Duration::from_millis(20);
 
@@ -347,6 +348,9 @@ mod tests {
             home: root.join("home"),
             budget: kind.default_budget_ms(),
             agent_ms: None,
+            stale: Vec::new(),
+            raised: Vec::new(),
+            start_hooks: None,
         }
     }
 

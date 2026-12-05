@@ -155,6 +155,21 @@ pub(crate) fn scrub_zam_env<'a>(cmd: &'a mut Command, keep: &[&str]) -> &'a mut 
     cmd
 }
 
+/// Сервер каталога `root` знает секцию `[update]` (M8.9 §4: есть группа `zam-server update`):
+/// проба `update --help`. Такому серверу smoke и замеры ставят `ZAM_UPDATE__CHECK=false`
+/// ([`SmokeEnv::quiet_update`]) — проверка не ходит на api.github.com; сервер старого комплекта
+/// ключа не знает и с ним не стартует.
+pub(crate) fn knows_update(root: &Path) -> bool {
+    let mut cmd = Command::new(root.join(crate::package::exe(host_platform(root), "zam-server")));
+    scrub_zam_env(&mut cmd, &[])
+        .args(["update", "--help"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
 /// Свободный порт: bind на 127.0.0.1:0 и закрытие.
 pub(crate) fn free_port() -> Result<u16> {
     Ok(TcpListener::bind("127.0.0.1:0")?.local_addr()?.port())
@@ -826,7 +841,8 @@ pub fn run(
         pdfium_loads(&root, platform),
     )?;
     let data = dir.join("data");
-    let env = SmokeEnv::new()?;
+    let mut env = SmokeEnv::new()?;
+    env.quiet_update(&root);
     let addr = env.addr;
     let base = format!("http://{addr}");
     s.run(
@@ -1120,6 +1136,14 @@ pub(crate) struct SmokeEnv {
 impl SmokeEnv {
     fn new() -> Result<Self> {
         Self::for_model(SMOKE_MODEL)
+    }
+
+    /// Без проверки выпусков на GitHub (`ZAM_UPDATE__CHECK=false`, M8.9 §4), если сервер
+    /// каталога `root` знает `[update]` ([`knows_update`]).
+    pub(crate) fn quiet_update(&mut self, root: &Path) {
+        if knows_update(root) {
+            self.vars.push(("ZAM_UPDATE__CHECK".into(), "false".into()));
+        }
     }
 
     /// Свободные порты сервера и Qdrant, модель эмбеддингов `model` (`ml.embed_model`).

@@ -1,5 +1,5 @@
-//! `zam hook session-start` (`SessionStart`; бюджет M8.7 §2.1 — 3000 мс на `startup`/`clear`,
-//! 8000 мс на `compact`/`resume`, не больше срока хука у агента минус 300 мс, §2.2).
+//! `zam hook session-start` (`SessionStart`; бюджет — 15 000 мс на `startup`/`clear`, 30 000 мс
+//! на `compact`/`resume`, не больше срока хука у агента минус 1000 мс, M8.7 §2.2).
 //!
 //! Параллельно (бюджет общий): `POST /sessions {id, agent, solution}`, `/recall(session_start)`
 //! с `source` из stdin и `agent_block_version` (R2), `GET /triggers` с `If-None-Match` (кэш
@@ -56,15 +56,24 @@
 //! параллельно с `/recall` ([`snapshot_queue::flush_others`]). Сервер недоступен — снимок
 //! остаётся в очереди. M7.6 §9.4 п. 2: тем же проходом каталога кэша уходят метки отложенного
 //! конца сессий (`endq-*`: `PATCH {ended: true}` у `SessionEnd` не удался) — до трёх за старт в
-//! сроке `SNAPSHOT_PUT_MS`, и при выключенном снимке; своя метка (сессия снова идёт) снимается.
+//! сроке `SNAPSHOT_PUT_START_MS`, и при выключенном снимке; своя метка (сессия снова идёт)
+//! снимается.
 //! M8.4 §3: `hooks.preprocess {on, budget_ms}` ответа — в `hooks.json` рядом с `hooks`; при
 //! включённом препроцессинге (и подсказках запроса) хук сверяет срок своего `UserPromptSubmit`
 //! у агента, закреплённый за сессией, и, если срок не вмещает ожидание справки, ставит первой
-//! строкой дайджеста [`agent_timeout::STALE_LINE`] («обновите хуки»).
+//! строкой дайджеста [`agent_timeout::STALE_LINE`] («обновите хуки»); в файлах агента срок уже
+//! новый (поднят на этом старте, M8.9 T12, или `zam init` посреди сессии) —
+//! [`agent_timeout::STALE_NEXT_LINE`] («действует со следующей сессии»).
 //! M8.7 §2.2: сроки всех хуков `zam` у агента читаются до запросов ([`agent_timeout::resolve`]:
-//! бюджет старта) и закрепляются за сессией в потоке обязательной записи ([`critical`]);
-//! известный срок самого `session-start` меньше 10 с — первой строкой дайджеста
-//! [`agent_timeout::hooks_stale_line`].
+//! бюджет старта) и закрепляются за сессией в потоке обязательной записи ([`critical`]); срок
+//! хоть одного хука `zam` у агента ниже «пола» клиента (`zam_core::agent_hooks`; у Codex
+//! `SessionEnd` — и выше его предела 3 с) — первой строкой дайджеста
+//! [`agent_timeout::hooks_stale_line`] со списком событий и файлом каждой старой записи.
+//! M8.9 T12: старые записи в файлах, которые правит `zam init`, хук поднимает сам до запросов
+//! ([`agent_timeout::locate_stale`], [`super::raise`]) — строка дайджеста
+//! [`agent_timeout::hooks_raised_line`] «подняты … действуют со следующей сессии агента», у Claude
+//! Code человеку — `systemMessage` [`HOOKS_RAISED_NOTE`]; строка старых сроков остаётся только
+//! для того, что поднять не удалось или что стоит в файлах уровня пользователя.
 //! M8.7 §2.3–§2.4: `/recall` несёт `timeout_ms` по остатку срока ([`super::post_recall`]); не
 //! уложился в срок или сервер недоступен — отсоединённый процесс `zam hook late` повторит запрос
 //! ([`late`]), а строка агенту говорит, что дайджест придёт с опозданием. Новый старт убирает
@@ -72,8 +81,15 @@
 //! M8.7 §4.4: на `compact`/`resume` — `GET /sessions/{id}` параллельно `/recall`, ответ — в кэш
 //! задач сессии ([`tasks::save`]; совет `/clear` хука `prompt`).
 //! M8.7 §4.5: у Claude Code — `systemMessage` человеку «обновите подключение — zam init (блок vN
-//! → vM, сроки хуков)», если ответ несёт `agent_block {current, outdated: true}` или срок
-//! `session-start` у агента старый ([`human_note`]); у Codex и Kimi — только строки дайджеста.
+//! → vM, сроки хуков)», если ответ несёт `agent_block {current, outdated: true}` или старый срок
+//! стоит в файле, который правит `zam init`, а хук его не поднял ([`human_note`]; старый срок
+//! только в файле уровня пользователя — совет поправить его вручную, в строке дайджеста); у Codex и
+//! Kimi — только строки дайджеста.
+//! M8.9 §6.3: итог фонового обновления `zam` (`update.json` с `reported: false`) — человеку один
+//! раз ([`with_update_note`]): у Claude Code — первой частью `systemMessage`, у Codex и Kimi —
+//! первой строкой дайджеста. После дайджеста (и запуска синхронизации карты) — запуск
+//! `zam update --background`, если сервер в ответах этого хука новее своей версии
+//! ([`crate::cmd::update::auto::maybe_spawn`]; ≤ 10 мс, хук его не ждёт).
 use std::path::Path;
 use std::time::Duration;
 
@@ -98,9 +114,101 @@ const BEGIN: &str = "<!-- zeroaimemory:begin";
 
 pub fn run(env: &Env, inp: &Input, s: &Settings) -> Output {
     let out = digest(env, inp, s);
+    // итог фонового обновления `zam` (M8.9 §6.3) — человеку один раз
+    let out = with_update_note(env, inp, s, out);
     // карта кода (M5.6 §5): фоновая синхронизация, если пора; хук её не ждёт (≤ 10 мс)
     crate::cmd::code::auto::maybe_spawn_sync(env, s);
+    // обновление `zam` (M8.9 §6.3): версия сервера — из ответов запросов дайджеста выше; хук его
+    // не ждёт (≤ 10 мс). Хук из `target/{debug,release}` (тесты процессом) не запускает никогда —
+    // сборка разработчика
+    crate::cmd::update::auto::maybe_spawn(env);
     out
+}
+
+/// Итог фонового обновления `zam` (M8.9 §6.3, [`crate::cmd::update::auto::pending_note`]) — в
+/// вывод старта ([`add_update_note`]; пустой дайджест — строка одна, как у [`human_note`]) и
+/// отметка «показан». Старт выключен (клиент или кэш флагов сервера, `s`) или сессия в
+/// контрольной группе A/B (её вывод гасит `handle`) — строка ждёт следующего старта **[решение
+/// исполнителя M8.9]**. Отметка не записалась — строка в `hooks.log`, итог повторится на
+/// следующем старте (решение контроллера задачи 6).
+fn with_update_note(env: &Env, inp: &Input, s: &Settings, out: Output) -> Output {
+    let Some((note, rec)) = crate::cmd::update::auto::pending_note(&env.home) else {
+        return out;
+    };
+    if !s.on(Kind::SessionStart)
+        || inp
+            .session_id
+            .as_deref()
+            .is_some_and(|id| cache::is_holdout(env, id))
+    {
+        return out;
+    }
+    let out = match add_update_note(env.agent, &inp.event, out, &note) {
+        Ok(out) => out,
+        Err(other) => return other,
+    };
+    if let Err(e) = crate::cmd::update::auto::mark_reported(&env.home, &rec) {
+        env.log(&format!(
+            "обновление zam: итог в {} не отмечен показанным: {e}",
+            crate::cmd::update::state::record_path(&env.home).display()
+        ));
+    }
+    out
+}
+
+/// Строка итога обновления `note` в выводе старта `out`: у Claude Code — первой частью
+/// `systemMessage` (прежнее сообщение человеку, [`human_note`], — следующей строкой), у Codex и
+/// Kimi Code — первой строкой дайджеста (их `systemMessage` не подтверждён, [`with_note`]);
+/// дайджеста нет (`Output::Empty`) — только она (`event` — событие из stdin). `Err` — вывод как
+/// был: вид вывода, которого у старта нет.
+fn add_update_note(agent: Agent, event: &str, out: Output, note: &str) -> Result<Output, Output> {
+    let join = |a: &str, b: &str| {
+        if b.trim().is_empty() {
+            a.to_string()
+        } else {
+            format!("{a}\n{}", b.trim_start())
+        }
+    };
+    match out {
+        Output::Empty => Ok(with_note(
+            agent,
+            event,
+            if agent == Agent::Claude {
+                String::new()
+            } else {
+                note.to_string()
+            },
+            Some(note.to_string()),
+        )),
+        Output::ContextNote {
+            event,
+            text,
+            note: old,
+        } if agent == Agent::Claude => Ok(Output::ContextNote {
+            event,
+            text,
+            note: join(note, &old),
+        }),
+        Output::Context { event, text } if agent == Agent::Claude => Ok(Output::ContextNote {
+            event,
+            text,
+            note: note.to_string(),
+        }),
+        Output::Context { event, text } => Ok(Output::Context {
+            text: join(note, &text),
+            event,
+        }),
+        Output::ContextNote {
+            event,
+            text,
+            note: old,
+        } => Ok(Output::ContextNote {
+            text: join(note, &text),
+            event,
+            note: old,
+        }),
+        other => Err(other),
+    }
 }
 
 /// Потолок ожидания записи привязки сессии и `session.json` после запросов хука (ревью задачи
@@ -209,8 +317,19 @@ fn digest_net(
         }
         Output::context(&inp.event, &summary(st))
     };
-    // срок `session-start` у агента старый (M8.7 §2.2): строка дайджеста и сообщение человеку
-    let hooks_old = agent_timeout::start_stale(env.agent_ms);
+    // хук поднял сроки в файлах агента (M8.9 T12) — первой строкой «подняты … со следующей
+    // сессии», человеку — «сроки хуков обновлены»; что осталось старым (не поднялось или стоит в
+    // файле уровня пользователя) — следующей строкой со списком событий и файлов; сообщение
+    // человеку «zam init» — если старая запись в файле, который он правит
+    let raised_line = agent_timeout::hooks_raised_line(&env.raised);
+    let stale_line = agent_timeout::hooks_stale_line(&env.stale);
+    let hooks_old = env.stale.iter().any(|h| h.by_init);
+    let hooks_raised = !env.raised.is_empty();
+    let hook_lines: Vec<&str> = raised_line
+        .as_deref()
+        .into_iter()
+        .chain(stale_line.as_deref())
+        .collect();
     // `/recall` не удался — строка агенту перед сводкой (аудит 3, A19): иначе тишина хука не
     // отличается от «памяти нечего сказать», а дайджеста и Rules у сессии нет; `late` — дайджест
     // придёт с опозданием (M8.7 §2.4)
@@ -225,10 +344,15 @@ fn digest_net(
         } else {
             format!("{note}\n\n{}", tail.trim())
         };
-        if hooks_old {
-            text = format!("{}\n{text}", agent_timeout::hooks_stale_line());
+        if !hook_lines.is_empty() {
+            text = format!("{}\n{text}", hook_lines.join("\n"));
         }
-        with_note(env.agent, &inp.event, text, human_note(None, hooks_old))
+        with_note(
+            env.agent,
+            &inp.event,
+            text,
+            human_note(None, hooks_old, hooks_raised),
+        )
     };
     // снимок сессии (M6 §8а): до `/recall`; без сервера — только в очередь
     let job = snapshot_queue::job_for_session_start(env, inp, s);
@@ -492,13 +616,9 @@ fn digest_net(
     // M8.5 §3 п. 6: строка о буфере изменений — перед дайджестом сервера
     let text = crate::cmd::changes::note::with_note(changes_note, env, text);
     let text = text.as_str();
-    // строки о старых сроках хуков (M8.7 §2.2; препроцессинг — M8.4 §3) — первыми: обрезка
-    // канала их не снимет
-    let lines: Vec<&str> = hooks_old
-        .then(agent_timeout::hooks_stale_line)
-        .into_iter()
-        .chain(stale)
-        .collect();
+    // строки о старых и поднятых сроках хуков (M8.7 §2.2, M8.9 T12; препроцессинг — M8.4 §3) —
+    // первыми: обрезка канала их не снимет
+    let lines: Vec<&str> = hook_lines.iter().copied().chain(stale).collect();
     let head = match lines.join("\n") {
         l if l.is_empty() => text.to_string(),
         l if text.trim().is_empty() => l,
@@ -514,7 +634,12 @@ fn digest_net(
         env.log(&format!("session-start: {m}"));
     }
     let text = output::with_tail(head, &tail, env.agent);
-    with_note(env.agent, &inp.event, text, human_note(block, hooks_old))
+    with_note(
+        env.agent,
+        &inp.event,
+        text,
+        human_note(block, hooks_old, hooks_raised),
+    )
 }
 
 /// Запоминает настройки сервера из ответа `/recall(session_start)` (R5; M8.4 §3 —
@@ -535,10 +660,19 @@ pub(super) fn remember_server_hooks(
     Some((h, pre))
 }
 
+/// Сообщение человеку о поднятых сроках хуков (M8.9 T12).
+pub const HOOKS_RAISED_NOTE: &str =
+    "ZeroAIMemory: сроки хуков обновлены — действуют со следующей сессии";
+
 /// Сообщение человеку (M8.7 §4.5): «ZeroAIMemory: обновите подключение — zam init (блок vN →
 /// vM, сроки хуков)» — блок инструкции устарел (`block`: версия в файле и действующая) и/или
-/// срок хуков у агента старый (`hooks_old`); ни того ни другого — `None`.
-pub fn human_note(block: Option<(Option<u32>, u32)>, hooks_old: bool) -> Option<String> {
+/// срок хуков у агента старый, а хук его не поднял (`hooks_old`); хук поднял сроки в файлах
+/// агента (`hooks_raised`, M8.9 T12) — следующей строкой [`HOOKS_RAISED_NOTE`]. Ничего — `None`.
+pub fn human_note(
+    block: Option<(Option<u32>, u32)>,
+    hooks_old: bool,
+    hooks_raised: bool,
+) -> Option<String> {
     let mut parts: Vec<String> = Vec::new();
     if let Some((local, current)) = block {
         parts.push(match local {
@@ -549,12 +683,17 @@ pub fn human_note(block: Option<(Option<u32>, u32)>, hooks_old: bool) -> Option<
     if hooks_old {
         parts.push("сроки хуков".to_string());
     }
-    (!parts.is_empty()).then(|| {
-        format!(
+    let mut lines: Vec<String> = Vec::new();
+    if !parts.is_empty() {
+        lines.push(format!(
             "ZeroAIMemory: обновите подключение — zam init ({})",
             parts.join(", ")
-        )
-    })
+        ));
+    }
+    if hooks_raised {
+        lines.push(HOOKS_RAISED_NOTE.to_string());
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
 /// Вывод старта с сообщением человеку `note`: у Claude Code — `systemMessage` рядом с
@@ -586,15 +725,33 @@ fn stale_prompt_hook(
     if agent_timeout::fits(ms, agent_timeout::deep_wait_ms(p.budget_ms)) {
         return None;
     }
-    env.log(
-        "препроцессинг: срок хука запроса у агента не вмещает ожидание справки — строка \
-             «обновите хуки» в дайджесте",
-    );
-    Some(agent_timeout::STALE_LINE)
+    // срок этой сессии известен, а в файлах агента запрос уже не старый (поднят автоподъёмом,
+    // M8.9 T12, или `zam init` посреди сессии) — со следующей сессии, без совета `zam init`
+    let fixed = ms.is_some()
+        && !env
+            .stale
+            .iter()
+            .any(|h| h.event == agent_timeout::PROMPT_EVENT && h.kind == Kind::Prompt.as_str());
+    env.log(&format!(
+        "препроцессинг: срок хука запроса у агента {} мс не вмещает ожидание справки — строка \
+         «{}» в дайджесте",
+        ms.map_or("неизвестен".to_string(), |m| m.to_string()),
+        if fixed {
+            "со следующей сессии"
+        } else {
+            "обновите хуки"
+        }
+    ));
+    Some(if fixed {
+        agent_timeout::STALE_NEXT_LINE
+    } else {
+        agent_timeout::STALE_LINE
+    })
 }
 
-/// Срок `POST /sessions {id, holdout: true}` внутри бюджета `session-start`, мс.
-pub const HOLDOUT_MS: u64 = 100;
+/// Срок `POST /sessions {id, holdout: true}` внутри бюджета `session-start`, мс (повторы при сбое
+/// сети — в нём).
+pub const HOLDOUT_MS: u64 = 1000;
 
 /// Строка агенту о несостоявшемся дайджесте (аудит 3, A19): причина — классом (срок, сеть, код
 /// ответа), без текста ответа сервера (§10.7); что сделать — запросить память позже, а при
@@ -784,20 +941,32 @@ mod tests {
     /// `systemMessage`, у Codex и Kimi — только контекст.
     #[test]
     fn human_note_and_render() {
-        assert_eq!(human_note(None, false), None);
+        assert_eq!(human_note(None, false, false), None);
         assert_eq!(
-            human_note(Some((Some(8), 11)), true).as_deref(),
+            human_note(Some((Some(8), 11)), true, false).as_deref(),
             Some("ZeroAIMemory: обновите подключение — zam init (блок v8 → v11, сроки хуков)")
         );
         assert_eq!(
-            human_note(Some((None, 11)), false).as_deref(),
+            human_note(Some((None, 11)), false, false).as_deref(),
             Some("ZeroAIMemory: обновите подключение — zam init (блок → v11)")
         );
         assert_eq!(
-            human_note(None, true).as_deref(),
+            human_note(None, true, false).as_deref(),
             Some("ZeroAIMemory: обновите подключение — zam init (сроки хуков)")
         );
-        let note = human_note(None, true);
+        // M8.9 T12: сроки подняты хуком — вместо «zam init (сроки хуков)»; блок — по-прежнему
+        assert_eq!(
+            human_note(None, false, true).as_deref(),
+            Some("ZeroAIMemory: сроки хуков обновлены — действуют со следующей сессии")
+        );
+        assert_eq!(
+            human_note(Some((Some(8), 11)), false, true).as_deref(),
+            Some(
+                "ZeroAIMemory: обновите подключение — zam init (блок v8 → v11)\nZeroAIMemory: \
+                 сроки хуков обновлены — действуют со следующей сессии"
+            )
+        );
+        let note = human_note(None, true, false);
         let c = with_note(
             Agent::Claude,
             "SessionStart",
@@ -824,6 +993,64 @@ mod tests {
         assert_eq!(
             with_note(Agent::Kimi, "SessionStart", String::new(), None),
             Output::Empty
+        );
+    }
+
+    /// M8.9 §6.3: итог обновления — у Claude Code первой частью `systemMessage` (вместе с прежним
+    /// сообщением человеку), у Codex и Kimi — первой строкой дайджеста; пустой дайджест — только
+    /// итог.
+    #[test]
+    fn update_note_joins_human_message() {
+        const N: &str = "ZeroAIMemory: zam обновлён до 0.0.34";
+        const E: &str = "SessionStart";
+        let ctx = || Output::context(E, "Дайджест.");
+        assert_eq!(
+            add_update_note(Agent::Claude, E, ctx(), N),
+            Ok(Output::ContextNote {
+                event: "SessionStart".into(),
+                text: "Дайджест.".into(),
+                note: N.into(),
+            })
+        );
+        let old = with_note(
+            Agent::Claude,
+            "SessionStart",
+            String::new(),
+            human_note(None, true, false),
+        );
+        let v: Value = serde_json::from_str(
+            &add_update_note(Agent::Claude, E, old, N)
+                .unwrap()
+                .render(Agent::Claude),
+        )
+        .unwrap();
+        assert_eq!(
+            v["systemMessage"],
+            format!("{N}\nZeroAIMemory: обновите подключение — zam init (сроки хуков)")
+        );
+        assert_eq!(v["hookSpecificOutput"]["additionalContext"], "");
+        for agent in [Agent::Codex, Agent::Kimi] {
+            assert_eq!(
+                add_update_note(agent, E, ctx(), N),
+                Ok(Output::context(E, &format!("{N}\nДайджест.")))
+            );
+            assert_eq!(
+                add_update_note(agent, E, Output::Empty, N),
+                Ok(Output::context(E, N))
+            );
+        }
+        assert_eq!(
+            add_update_note(Agent::Claude, E, Output::Empty, N),
+            Ok(Output::ContextNote {
+                event: E.into(),
+                text: String::new(),
+                note: N.into(),
+            })
+        );
+        let plain = Output::plain("x");
+        assert_eq!(
+            add_update_note(Agent::Claude, E, plain.clone(), N),
+            Err(plain)
         );
     }
 

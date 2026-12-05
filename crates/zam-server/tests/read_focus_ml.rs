@@ -142,13 +142,18 @@ async fn focus_timeout_lexical_fallback() {
     );
 }
 
-/// Срок вызова — `focus_timeout_ms × K`, не больше потолка: 5 разных `focus` при умолчаниях
-/// (80 мс × 5, потолок 300) — без откатов на лексику, ответ не дольше потолка и работы; после
-/// ответа с отменой (срок вышел на задержке) следующий текст не эмбеддится — счётчик
-/// `test-hooks` (повторное ревью 7b, пп. 1–2).
+/// Срок вызова — `focus_timeout_ms × K`, не больше потолка: 5 разных `focus` при сроках 80 мс × 5
+/// и потолке 300 (заданы явно: прежние умолчания, задержка 1 с их перекрывает) — без откатов на
+/// лексику, ответ не дольше потолка и работы; после ответа с отменой (срок вышел на задержке)
+/// следующий текст не эмбеддится — счётчик `test-hooks` (повторное ревью 7b, пп. 1–2).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn focus_call_timeout_scales_and_cancel_stops() {
-    let Some((a, _q)) = ml_api("focus-call-timeout", MINILM, |_| {}).await else {
+    let Some((a, _q)) = ml_api("focus-call-timeout", MINILM, |c| {
+        c.read.focus_timeout_ms = 80;
+        c.read.focus_timeout_max_ms = 300;
+    })
+    .await
+    else {
         return;
     };
     let mut ids = Vec::new();

@@ -25,8 +25,9 @@ import { fileURLToPath } from 'node:url';
 import { PAGES, env, pageCtx, userSession, type MobilePage, type PageCtx, type StorageState } from './mobile-pages';
 import { IDEAS_GUID, SOLUTION_GUID } from './seed';
 import { tidyRetractCard, useRealSpace } from './seed-internal';
-import { LAYOUT_GUID, LONG_PATH, LONG_REF_K, LONG_URL } from './seed-layout';
+import { LAYOUT_GUID, LONG_LOGIN, LONG_PATH, LONG_REF_K, LONG_URL } from './seed-layout';
 import { ADMIN_STATE } from './session';
+import { FIX_NOTES, ago, fixJob, fixView, routeUpdate } from './update-fixtures';
 import { touch } from './viewports';
 
 const base = () => env('E2E_BASE_URL');
@@ -86,6 +87,33 @@ async function routeLongTidy(page: Page): Promise<void> {
   await page.route(/\/api\/v1\/proposals\/counts$/, (r) =>
     r.request().method() === 'GET' ? r.fulfill({ json: { rules: 1, tidy: cards.length } }) : r.fallback(),
   );
+}
+
+// ---- «Обновление» с длинными чужими значениями (M8.9 §7) ----
+
+/** Имена машин, версии и платформы клиентов приходят без входа (заголовки любого запроса): имя —
+ * до 128 символов без пробелов; текст выпуска и причина — с длинными неразрывными строками. */
+async function routeLongUpdate(page: Page): Promise<void> {
+  const view = fixView();
+  await routeUpdate(page, () => ({
+    ...view,
+    current: `0.0.33-m8.9.${'9'.repeat(40)}`,
+    mode: {
+      kind: 'systemd',
+      service: `zam-server-${'s'.repeat(60)}`,
+      can_apply: false,
+      reason: `служба systemd без помощника обновления: выполните один раз sudo zam-server service install --config /etc/${LONG_PATH}`,
+    },
+    check: { ...view.check, error: `запрос к GitHub не удался: ${LONG_URL}` },
+    available: { ...view.available!, notes: `${FIX_NOTES}\n\n${LONG_URL}\n${LONG_PATH}\n${'x'.repeat(300)}`, asset: { name: `zam-server-${LONG_PATH}.tar.gz`, size: 104_857_600 } },
+    newer_without_asset: `0.1.0-${'r'.repeat(60)}`,
+    job: fixJob('downloading', { message: LONG_PATH }),
+    clients: [
+      { machine: 'M'.repeat(128), version: `0.0.32-m8.8.3.${'7'.repeat(40)}`, platform: `windows-x64-${'p'.repeat(20)}`, last_seen: ago(5) },
+      { machine: `${LONG_LOGIN}-${LONG_PATH}`.slice(0, 128), version: '0.0.33-m8.9', platform: 'linux-x64', last_seen: ago(60 * 26) },
+      { machine: 'без имени', version: '0.0.32-m8.8.3', platform: 'linux-x64', last_seen: ago(3) },
+    ],
+  }));
 }
 
 // ---- журналы с открытой карточкой первой записи ----
@@ -167,6 +195,17 @@ const EXTRA: LayoutPage[] = [
   { name: 'предложения', path: () => '#/proposals' },
   { name: 'предложения-уборка', path: () => `#/proposals/${longId(0)}`, prepare: routeLongTidy },
   { name: 'предложения-уборка-список', path: () => '#/proposals', prepare: routeLongTidy, tabs: ['Уборка'] },
+  // M8.9 §7: «Обновление» — доступная версия с раскрытым текстом выпуска, ход задачи, режим без
+  // кнопки с причиной и клиенты с длинными чужими значениями (подмена ответа `GET /admin/update`)
+  {
+    name: 'обновление-длинное',
+    path: () => '#/admin/update',
+    prepare: routeLongUpdate,
+    open: async (p) => {
+      await p.getByTestId('update-available').locator('summary').click();
+      await expect(p.getByTestId('update-notes')).toBeVisible();
+    },
+  },
   {
     name: 'сессия',
     path: () => '#/sessions',

@@ -105,6 +105,9 @@ pub const FEATURES: &[&str] = &[
     // маскировка), строки субагентов в «Прошлой работе», цель `s:<сессия>` у `/read`
     // (`memory_read`), `GET /sessions/{id}/subagents`
     "subagent_handoff",
+    // M8.9 §4: секция `[update]` и проверка выпусков на GitHub (`zam-server update check`);
+    // замер (`xtask eval`) ставит серверу с флагом `update.check = false`
+    "update",
 ];
 
 /// Версии компонентов, которые узнаются один раз при старте (`AppState::components`).

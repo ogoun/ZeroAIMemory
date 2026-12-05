@@ -57,7 +57,7 @@ pub const HINT_EVERY_RANGE: std::ops::RangeInclusive<u32> = 1..=1000;
 /// `usage` — перед ней.
 pub const TAIL: u64 = 1024 * 1024;
 /// Срок оценки, мс (запрос к серверу идёт после, в бюджете `prompt`).
-pub const ESTIMATE_MS: u64 = 40;
+pub const ESTIMATE_MS: u64 = 300;
 /// Префикс файла счётчика в кэше проекта.
 pub const PREFIX: &str = "ctxhint-";
 

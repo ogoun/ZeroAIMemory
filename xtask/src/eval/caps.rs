@@ -18,7 +18,8 @@
 //!   сервер прогонов замера — без ночной проверки, [`NIGHT_CHECK_OFF`]), `search_m75` (M7.5 §8.1,
 //!   ключ `search.fts_stop_words`; §8.3 — `recall.prompt_fts_coverage.*`,
 //!   `recall.post_tool_diag_words`), `search_terms_first` (M7.7 §13.7, ключ
-//!   `search.terms_first`); `code_recv` (§12а,
+//!   `search.terms_first`), `update` (M8.9 §4, ключ `update.check`: сервер прогонов замера — без
+//!   проверки выпусков на GitHub, [`UPDATE_CHECK_OFF`]); `code_recv` (§12а,
 //!   задача 14) — возможность без ключа конфигурации (в
 //!   [`KEYS`] её нет). Пока строки нет, ключ этой сборке не шлётся (а прогон с ним — не
 //!   сравнивается);
@@ -243,19 +244,26 @@ pub const KEYS: &[(&str, Since)] = &[
     ("recall.prompt_fts_coverage.common_pct", F("search_m75")),
     ("recall.post_tool_diag_words", F("search_m75")),
     ("search.terms_first", F("search_terms_first")),
+    ("update.check", F("update")),
 ];
 
 /// Ночная проверка памяти сервера прогонов (M7.3, решение координатора 67): `works.check = off` —
 /// в окне ночи проверка не нагружает CPU посреди замера. Ключ — под признаком `memory_check`:
-/// старому серверу не шлётся ([`night_check_off`]).
+/// старому серверу не шлётся ([`quiet_overrides`]).
 pub const NIGHT_CHECK_OFF: (&str, &str) = ("works.check", "off");
 
-/// [`NIGHT_CHECK_OFF`], если сервер `caps` знает ключ; иначе — пусто.
-pub fn night_check_off(caps: &ServerCaps) -> Option<(String, String)> {
-    let (k, v) = NIGHT_CHECK_OFF;
-    caps.keys
-        .contains(k)
-        .then(|| (k.to_string(), v.to_string()))
+/// Проверка выпусков на GitHub сервера прогонов (M8.9 §4): `update.check = false` — замер дольше
+/// 2 мин не ходит в сеть (и без сети не пишет WARN посреди прогона). Ключ — под признаком
+/// `update`: старому серверу не шлётся ([`quiet_overrides`]).
+pub const UPDATE_CHECK_OFF: (&str, &str) = ("update.check", "false");
+
+/// «Тихий» сервер прогонов: [`NIGHT_CHECK_OFF`] и [`UPDATE_CHECK_OFF`] — те, чьи ключи сервер
+/// `caps` знает.
+pub fn quiet_overrides(caps: &ServerCaps) -> Vec<(&'static str, &'static str)> {
+    [NIGHT_CHECK_OFF, UPDATE_CHECK_OFF]
+        .into_iter()
+        .filter(|(k, _)| caps.keys.contains(k))
+        .collect()
 }
 
 /// Цели корпуса ТС-1, которые сервер умеет создать (загрузчик `--via mcp`): связь
@@ -563,12 +571,21 @@ mod tests {
         assert!(m65.keys.contains("ideas.default_mode"));
         // ночная проверка памяти (M7.3, решение 67): `works.check = off` — только серверу с
         // `memory_check`, старому — ни ключа, ни переопределения
-        assert_eq!(night_check_off(&m65), None);
+        assert_eq!(quiet_overrides(&m65), vec![]);
         assert!(!m65.keys.contains("works.check"));
         let m73 = caps_from(&health("0.0.16-m7.3", "abc", Some(&["m6", "memory_check"]))).unwrap();
+        assert_eq!(quiet_overrides(&m73), vec![("works.check", "off")]);
+        // проверка выпусков (M8.9 §4): `update.check = false` — только серверу с `update`
+        assert!(!m73.keys.contains("update.check"));
+        let m89 = caps_from(&health(
+            "0.0.33-m8.9",
+            "abc",
+            Some(&["m6", "memory_check", "update"]),
+        ))
+        .unwrap();
         assert_eq!(
-            night_check_off(&m73),
-            Some(("works.check".to_string(), "off".to_string()))
+            quiet_overrides(&m89),
+            vec![("works.check", "off"), ("update.check", "false")]
         );
         // features без "m6" — не сборка ветки M6
         assert!(caps_from(&health("0.0.10-m5.7", "abc", Some(&["focus"]))).is_err());

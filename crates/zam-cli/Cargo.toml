@@ -29,6 +29,9 @@ globset.workspace = true
 regex.workspace = true
 # короткий хэш id сессии в именах файлов кэша (CC0-1.0 OR Apache-2.0, уже в дереве)
 blake3.workspace = true
+# `zam update` (M8.9 §6.2): сверка загрузки с `X-Zam-Sha256` сервера (MIT OR Apache-2.0, уже в
+# дереве у zam-core и сервера)
+sha2.workspace = true
 # карта кода (M5.6): экстрактор tree-sitter — фича `parse` только у клиента (сервер без C-кода)
 zam-code = { path = "../zam-code", features = ["parse"] }
 # `zam import <каталог>`: упаковка папки в zip (M6 §12б.5; MIT, крейт workspace, уже у сервера)

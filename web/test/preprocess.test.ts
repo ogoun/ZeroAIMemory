@@ -5,8 +5,11 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
+  BUDGET_S_RANGE,
   PRE_DEFAULTS,
+  PRE_RANGES,
   connSummary,
+  defaultsText,
   durationText,
   effectiveText,
   externalHost,
@@ -33,7 +36,7 @@ test('parse_settings', () => {
   const s = parsePreprocess({
     enabled: true,
     model: conn,
-    budget_ms: 9500,
+    budget_ms: 45_500,
     max_steps: 6,
     out_tokens: 2000,
     min_prompt_chars: 0,
@@ -42,7 +45,7 @@ test('parse_settings', () => {
   assert.deepEqual(s, {
     enabled: true,
     model: conn,
-    budget_ms: 9500,
+    budget_ms: 45_500,
     max_steps: 6,
     out_tokens: 2000,
     min_prompt_chars: 0,
@@ -50,7 +53,7 @@ test('parse_settings', () => {
   });
   // мусор и вне диапазона — умолчания; `model` не объект — подключение внутренних работ; нет
   // `effective` — по выключателю
-  const d = parsePreprocess({ enabled: 'да', model: 'qwen', budget_ms: 1000, max_steps: 2.5, out_tokens: '1200' });
+  const d = parsePreprocess({ enabled: 'да', model: 'qwen', budget_ms: 29_999, max_steps: 2.5, out_tokens: '1200' });
   assert.deepEqual(d, {
     enabled: false,
     model: null,
@@ -62,14 +65,20 @@ test('parse_settings', () => {
 });
 
 test('budget_seconds', () => {
+  // срок — от 30 до 300 с, по умолчанию 30 (решения владельца 2026-12-04, M8.9 T11)
+  assert.equal(PRE_DEFAULTS.budget_ms, 30_000);
+  assert.deepEqual(PRE_RANGES.budget_ms, [30_000, 300_000]);
+  assert.deepEqual(BUDGET_S_RANGE, [30, 300]);
+  assert.match(defaultsText(), /^30 с, /);
   assert.equal(msToSeconds(30_000), 30);
-  assert.equal(msToSeconds(9_500), 9.5);
-  assert.equal(msToSeconds(5_049), 5);
+  assert.equal(msToSeconds(45_500), 45.5);
+  assert.equal(msToSeconds(30_049), 30);
   assert.equal(secondsToMs(30), 30_000);
-  assert.equal(secondsToMs(9.5), 9_500);
+  assert.equal(secondsToMs(45.5), 45_500);
   assert.equal(secondsToMs(msToSeconds(120_000)), 120_000);
-  assert.deepEqual(formOf({ budget_ms: 20_000, max_steps: 3, out_tokens: 1200, min_prompt_chars: 24 }), {
-    budget_s: 20,
+  assert.equal(secondsToMs(msToSeconds(300_000)), 300_000);
+  assert.deepEqual(formOf({ budget_ms: 45_000, max_steps: 3, out_tokens: 1200, min_prompt_chars: 24 }), {
+    budget_s: 45,
     max_steps: 3,
     out_tokens: 1200,
     min_prompt_chars: 24,
@@ -85,30 +94,42 @@ test('numbers_patch', () => {
   const saved = { budget_ms: 30_000, max_steps: 3, out_tokens: 1200, min_prompt_chars: 24 };
   // без изменений — пустая правка; только изменённые поля, бюджет — в мс
   assert.deepEqual(numbersPatch(formOf(saved), saved), { patch: {} });
-  assert.deepEqual(numbersPatch({ budget_s: 20, max_steps: 3, out_tokens: '1 500', min_prompt_chars: 24 }, saved), {
-    patch: { budget_ms: 20_000, out_tokens: 1500 },
+  assert.deepEqual(numbersPatch({ budget_s: 120, max_steps: 3, out_tokens: '1 500', min_prompt_chars: 24 }, saved), {
+    patch: { budget_ms: 120_000, out_tokens: 1500 },
   });
-  assert.deepEqual(numbersPatch({ budget_s: '7,5', max_steps: 3, out_tokens: 1200, min_prompt_chars: 0 }, saved), {
-    patch: { budget_ms: 7_500, min_prompt_chars: 0 },
+  assert.deepEqual(numbersPatch({ budget_s: '45,5', max_steps: 3, out_tokens: 1200, min_prompt_chars: 0 }, saved), {
+    patch: { budget_ms: 45_500, min_prompt_chars: 0 },
   });
+  // границы срока — 30 и 300 с: 30 и 300 — без ошибки, 20, 29,9, 300,5 и 301 — ошибка поля
+  assert.deepEqual(numbersPatch({ ...formOf(saved), budget_s: 30 }, { ...saved, budget_ms: 45_000 }), {
+    patch: { budget_ms: 30_000 },
+  });
+  assert.deepEqual(numbersPatch({ ...formOf(saved), budget_s: 300 }, saved), {
+    patch: { budget_ms: 300_000 },
+  });
+  for (const budget_s of [20, '29,9', '300,5', 301]) {
+    assert.deepEqual(numbersPatch({ ...formOf(saved), budget_s }, saved), {
+      errors: { budget_ms: 'Бюджет времени — от 30 до 300 с.' },
+    });
+  }
   // ошибки — по полям, правки нет
   const bad = numbersPatch({ budget_s: 4, max_steps: 2.5, out_tokens: null, min_prompt_chars: 2001 }, saved);
   assert.deepEqual(bad, {
     errors: {
-      budget_ms: 'Бюджет времени — от 5 до 120 с.',
+      budget_ms: 'Бюджет времени — от 30 до 300 с.',
       max_steps: 'Обращений к модели (пока всегда 1) — целое число, от 1 до 12.',
       out_tokens: `Размер справки — целое число, от 300 до ${num(4000)} токенов.`,
       min_prompt_chars: `Порог длины запроса — от 0 до ${num(2000)} символов.`,
     },
   });
   assert.deepEqual(numbersPatch({ budget_s: '', max_steps: 3, out_tokens: 1200, min_prompt_chars: 24 }, saved), {
-    errors: { budget_ms: 'Бюджет времени — число секунд, от 5 до 120 с.' },
+    errors: { budget_ms: 'Бюджет времени — число секунд, от 30 до 300 с.' },
   });
 });
 
 test('server_field_error', () => {
   // 422 вне диапазона — у поля, бюджет — в секундах
-  assert.deepEqual(fieldError('preprocess.budget_ms: от 5000 до 120000'), { field: 'budget_ms', text: 'Бюджет времени — от 5 до 120 с.' });
+  assert.deepEqual(fieldError('preprocess.budget_ms: от 30000 до 300000'), { field: 'budget_ms', text: 'Бюджет времени — от 30 до 300 с.' });
   assert.deepEqual(fieldError('preprocess.max_steps: от 1 до 12'), { field: 'max_steps', text: 'Обращений к модели (пока всегда 1) — от 1 до 12.' });
   // 400 не того типа
   assert.deepEqual(fieldError('preprocess.out_tokens: целое число'), {

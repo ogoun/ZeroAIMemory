@@ -30,8 +30,9 @@ use super::night::NightCtx;
 use super::pause;
 use super::settings::{self, ModelAuth, UserWorks};
 
-/// Срок проверки подключения — не дольше этого (и не дольше `call_timeout_s`).
-pub const TEST_TIMEOUT_MAX: Duration = Duration::from_secs(120);
+/// Срок проверки подключения — не дольше этого (и не дольше `call_timeout_s`): 10 мин — запас на
+/// холодную загрузку весов локальной модели в GPU (M8.9 T11). Повтора по сроку у проверки нет.
+pub const TEST_TIMEOUT_MAX: Duration = Duration::from_secs(600);
 
 /// Отказ до отправки: класс и пояснение человеку (причина запрета, «был → стал», что с записью
 /// Vault).

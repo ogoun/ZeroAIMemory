@@ -155,7 +155,7 @@ async fn settings_and_model_test() {
         ),
         (
             &json!(false),
-            &json!(12000),
+            &json!(30000),
             &json!(1),
             &json!(1200),
             &json!(24),
@@ -178,8 +178,13 @@ async fn settings_and_model_test() {
         ),
         (json!({"preprocess": {"bogus": 1}}), StatusCode::BAD_REQUEST),
         (json!({"preprocess": {"model": 5}}), StatusCode::BAD_REQUEST),
+        // срок — от 30 до 300 с
         (
-            json!({"preprocess": {"budget_ms": 4999}}),
+            json!({"preprocess": {"budget_ms": 29999}}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            json!({"preprocess": {"budget_ms": 300001}}),
             StatusCode::UNPROCESSABLE_ENTITY,
         ),
         (
@@ -201,6 +206,17 @@ async fn settings_and_model_test() {
     ] {
         let r = patch(&a, body.clone()).await;
         assert_eq!(r.status, status, "{body}: {}", r.text());
+    }
+    // верх срока — 300 с (M8.9 T11): локальной модели на слабом железе нужен запас
+    for ms in [120_001, 300_000] {
+        let r = patch(&a, json!({"preprocess": {"budget_ms": ms}})).await;
+        ok(&r, StatusCode::OK);
+        assert_eq!(
+            r.json()["preprocess"]["budget_ms"],
+            json!(ms),
+            "{}",
+            r.text()
+        );
     }
     // по токену — 403 (агент настройки не правит и не читает)
     let r = a
@@ -226,7 +242,7 @@ async fn settings_and_model_test() {
     ok(&r, StatusCode::OK);
     let r = patch(
         &a,
-        json!({"preprocess": {"enabled": true, "max_steps": 5, "budget_ms": 12000}}),
+        json!({"preprocess": {"enabled": true, "max_steps": 5, "budget_ms": 30000}}),
     )
     .await;
     ok(&r, StatusCode::OK);
@@ -237,6 +253,7 @@ async fn settings_and_model_test() {
         "{p}"
     );
     assert_eq!(p["max_steps"], 5);
+    assert_eq!(p["budget_ms"], 30000);
     let rows = a.st.system.user_settings(a.st.admin_id).await.unwrap();
     let keys: Vec<&str> = rows.iter().map(|(k, _)| k.as_str()).collect();
     assert!(keys.contains(&"preprocess.max_steps"), "{keys:?}");
@@ -553,11 +570,12 @@ async fn deep_holdout_empty() {
 
 /// §6: модель упала или медленная — справка-страховка из детерминированного отбора в срок
 /// (причина — в первой строке); ничего не найдено — обычные подсказки без обращения к модели.
+/// Срок — наименьший (30 с): медленная модель держит тест около 30 с.
 #[tokio::test]
 async fn deep_model_down_and_slow() {
     let a = server("down").await;
     let m = MockModel::start();
-    connect(&a, &m, json!({"budget_ms": 5000})).await;
+    connect(&a, &m, json!({"budget_ms": 30000})).await;
     memory(&a).await;
     m.set_default(MockReply::raw(500, "{}"));
     let j = recall(&a, "s-down", deep(PROMPT)).await;
@@ -574,12 +592,12 @@ async fn deep_model_down_and_slow() {
     assert_eq!(j["preprocess"]["outcome"], "empty", "{j}");
     assert_eq!(m.count(), before);
     // медленная модель: срок жёсткий, справка-страховка
-    m.set_default(MockReply::chat("{}").delay(Duration::from_secs(9)));
+    m.set_default(MockReply::chat("{}").delay(Duration::from_secs(60)));
     let started = Instant::now();
     let j = recall(&a, "s-slow", deep(PROMPT)).await;
     let took = started.elapsed();
     assert_eq!(j["preprocess"]["outcome"], "fallback", "{j}");
-    assert!(took < Duration::from_millis(7000), "{took:?}");
+    assert!(took < Duration::from_millis(32_000), "{took:?}");
     assert!(
         j["text"]
             .as_str()
@@ -598,6 +616,66 @@ async fn deep_model_down_and_slow() {
         .collect();
     assert_eq!(outcomes.len(), 3, "{outcomes:?}");
     assert!(outcomes.contains(&"fallback") && outcomes.contains(&"empty"));
+}
+
+/// M8.9, волна правок стыков, W1: поле `timeout_ms` меньше срока препроцессинга (8 с при
+/// `budget_ms` 30 000; хук шлёт остаток своего ожидания, у повтора после сбоя сети — меньший) —
+/// препроцессинг заканчивается по нему: медленная модель не уложилась, справка-страховка — через
+/// ~8 с, а не через 29 с.
+#[tokio::test]
+async fn deep_timeout_field_limits_preprocess() {
+    let a = server("deep-field").await;
+    let m = MockModel::start();
+    connect(&a, &m, json!({"budget_ms": 30000})).await;
+    memory(&a).await;
+    m.set_default(MockReply::chat("{}").delay(Duration::from_secs(60)));
+    let mut body = deep(PROMPT);
+    body["timeout_ms"] = json!(8000);
+    let started = Instant::now();
+    let j = recall(&a, "s-field", body).await;
+    let took = started.elapsed();
+    assert_eq!(j["preprocess"]["outcome"], "fallback", "{j}");
+    assert!(
+        j["text"]
+            .as_str()
+            .unwrap()
+            .contains("(модель не уложилась в срок;"),
+        "{j}"
+    );
+    assert!(took >= Duration::from_millis(7_500), "{took:?}");
+    // по полю (8 с и резерв на сборку), а не по сроку препроцессинга (29 с)
+    assert!(took < Duration::from_secs(20), "{took:?}");
+}
+
+/// M8.9 T11, раунд правок 2 (n3): векторный канал отвечает дольше срока затравки (30 с при
+/// затравке 10 с — треть `budget_ms` 30 000 — и `search.vector_timeout_ms` 15 с). Поиск затравки
+/// получает её срок: векторы ждутся не дольше остатка за вычетом запаса, выдержки FTS приходят
+/// в срок — справка-страховка с заметкой, а не «ничего не найдено».
+#[tokio::test]
+async fn deep_seed_slow_vectors_answer_from_fts() {
+    let a = api("preprocess-slow-vectors", |c| {
+        c.works.allow_loopback = true;
+        c.recall.timeout_ms = 30_000;
+        c.search.vector_timeout_ms = 15_000;
+    })
+    .await;
+    let m = MockModel::start();
+    connect(&a, &m, json!({"budget_ms": 30000})).await;
+    memory(&a).await;
+    m.set_default(MockReply::raw(500, "{}"));
+    a.st.vector_delay_ms
+        .store(30_000, std::sync::atomic::Ordering::SeqCst);
+    let j = recall(&a, "s-slow-vec", deep(PROMPT)).await;
+    a.st.vector_delay_ms
+        .store(0, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(j["preprocess"]["outcome"], "fallback", "{j}");
+    let text = j["text"].as_str().unwrap();
+    assert!(text.contains(UNIT_NOTE), "выдержки FTS затравки: {text}");
+    // затравка — не дольше 10 с, векторы (30 с) ждались не дольше 80 % её остатка (~8 с): мерится
+    // сама затравка, а не весь прогон (M8.9, волна правок стыков, W6.3: прежний порог «прогон
+    // < 25 с» стоял впритык — 23,4 с в зелёном прогоне под нагрузкой)
+    let seed_ms = j["preprocess"]["seed_ms"].as_u64().unwrap();
+    assert!(seed_ms < 9_500, "seed_ms {seed_ms}: {j}");
 }
 
 /// `off` (настройка выключена) — обычный `prompt` с предупреждением; короткий запрос и
@@ -619,14 +697,14 @@ async fn deep_off_skipped_and_hooks() {
     let j = recall(&a, "s-off", json!({"event": "session_start"})).await;
     assert_eq!(
         j["hooks"]["preprocess"],
-        json!({"on": false, "budget_ms": 12000}),
+        json!({"on": false, "budget_ms": 30000}),
         "{j}"
     );
-    connect(&a, &m, json!({"budget_ms": 45000})).await;
+    connect(&a, &m, json!({"budget_ms": 120000})).await;
     let j = recall(&a, "s-off", json!({"event": "session_start"})).await;
     assert_eq!(
         j["hooks"]["preprocess"],
-        json!({"on": true, "budget_ms": 45000}),
+        json!({"on": true, "budget_ms": 120000}),
         "{j}"
     );
     assert_eq!(j["hooks"]["prompt"], true, "прежние ключи на месте: {j}");

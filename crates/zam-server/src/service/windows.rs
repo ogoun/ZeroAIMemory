@@ -84,6 +84,8 @@ pub struct InstallPlan {
     pub exe: PathBuf,
     pub config: PathBuf,
     pub timeout: Duration,
+    /// Предел запуска по конфигу ([`super::start_limit`]) — для описания `--print`.
+    pub start_limit: Duration,
     pub logs_dir: PathBuf,
 }
 
@@ -105,7 +107,7 @@ impl InstallPlan {
              запуск: автоматически, учётная запись LocalSystem, тип OwnProcess\n\
              восстановление: перезапуск через {rd} с, {n} раза (счётчик сбоев сбрасывается через сутки)\n\
              таймаут остановки (Preshutdown): {t} с; StopPending: wait_hint {wh} с, checkpoint каждые {cp} с\n\
-             пределы: запуск {sl} с, остановка {t} с — дольше: ERROR и перезапуск службы\n\
+             пределы: запуск {sl} с (по [update] start_timeout_s + 60 с, не меньше 1800 с), остановка {t} с — дольше: ERROR и перезапуск службы\n\
              журнал: {logs}\n",
             name = self.name,
             display = display_name(&self.name),
@@ -116,7 +118,7 @@ impl InstallPlan {
             t = self.timeout.as_secs(),
             wh = WAIT_HINT.as_secs(),
             cp = CHECKPOINT_EVERY.as_secs(),
-            sl = START_LIMIT.as_secs(),
+            sl = self.start_limit.as_secs(),
             logs = self.logs_dir.display(),
         )
     }
@@ -130,9 +132,12 @@ fn display_name(name: &str) -> String {
     }
 }
 
-/// Предел `StartPending`: загрузка модели с HDD, CUDA, первая перенарезка; дольше — сторожевой
-/// таймер считает старт зависшим (ERROR, `Stopped` с ошибкой, восстановление SCM).
-pub const START_LIMIT: Duration = Duration::from_secs(300);
+/// Предел `StartPending` до чтения конфигурации: загрузка модели с HDD, CUDA, первая
+/// перенарезка, миграция баз после обновления; дольше — сторожевой таймер считает старт
+/// зависшим (ERROR, `Stopped` с ошибкой, восстановление SCM). Прочитав конфигурацию, служба
+/// ставит предел [`super::start_limit`] по `[update] start_timeout_s` — не меньше этого
+/// (M8.9 T11).
+pub const START_LIMIT: Duration = super::START_LIMIT_MIN;
 
 /// Таймаут `Preshutdown` открытой службы.
 fn query_preshutdown(service: &Service) -> Result<Duration, String> {
@@ -269,8 +274,10 @@ fn wait_state(
 
 /// Предел ожидания остановки из командной строки: наибольший таймаут R4 (140 с) и запас.
 const STOP_WAIT_LIMIT: Duration = Duration::from_secs(150);
-/// Предел ожидания запуска из командной строки: предел старта службы и запас.
-const START_WAIT_LIMIT: Duration = Duration::from_secs(START_LIMIT.as_secs() + 10);
+/// Предел ожидания запуска из командной строки: наибольший предел запуска службы
+/// ([`super::start_limit`] при `start_timeout_s` = 7200 — 7260 с) и запас. Настоящая граница —
+/// сторожевой таймер службы: зависший старт он переводит в `Stopped`, и команда видит отказ.
+const START_WAIT_LIMIT: Duration = Duration::from_secs(7260 + 10);
 /// Окно после `stop()`, в котором `Running` — ещё не принятая остановка, а не отказ: SCM
 /// отвечает на `ControlService` состоянием, которое служба успела сообщить.
 const STOP_ACCEPT_GRACE: Duration = Duration::from_secs(5);
@@ -370,6 +377,19 @@ pub fn stop(name: &str) -> Result<(), ServiceError> {
     stop_and_wait(&s, name)?;
     println!("служба «{name}» остановлена");
     Ok(())
+}
+
+/// Служба остановлена (`Stopped`) — для раннего отката помощника обновления (M8.9 §5.3 п. 6:
+/// служба упала при запуске новой версии).
+pub fn stopped(name: &str) -> Result<bool, ServiceError> {
+    validate_name(name)?;
+    let what = "состояние службы";
+    let m = manager(ServiceManagerAccess::CONNECT, what, name)?;
+    let s = m
+        .open_service(name, ServiceAccess::QUERY_STATUS)
+        .map_err(|e| scm_err(what, name, e))?;
+    let st = s.query_status().map_err(|e| scm_err(what, name, e))?;
+    Ok(st.current_state == ServiceState::Stopped)
 }
 
 pub fn status(name: &str) -> Result<(), ServiceError> {
@@ -550,6 +570,11 @@ impl Reporter {
         self.lock().stop_limit = limit;
     }
 
+    /// Предел запуска — по конфигу ([`super::start_limit`]; до его чтения — [`START_LIMIT`]).
+    fn set_start_limit(&self, limit: Duration) {
+        self.lock().start_limit = limit;
+    }
+
     fn watchdog(self: &Arc<Self>) {
         let me = Arc::clone(self);
         std::thread::spawn(move || {
@@ -659,6 +684,7 @@ fn serve(
     };
     let data_dir = cfg.data_dir.clone();
     reporter.set_stop_limit(super::stop_timeout(cfg.qdrant.shutdown_flush_wait_ms));
+    reporter.set_start_limit(super::start_limit(cfg.update.start_timeout_s));
     if let Ok(mut d) = reporter.data_dir.lock() {
         *d = Some(data_dir.clone());
     }
@@ -674,6 +700,11 @@ fn serve(
     };
     let pw = std::env::var("ZAM_ADMIN_PASSWORD").ok();
     let ready = Arc::clone(reporter);
+    // конфиг — помощнику обновления (M8.9 §5.3 п. 3); рабочий каталог — уже каталог exe
+    let config = args
+        .config
+        .as_deref()
+        .and_then(|p| std::path::absolute(p).ok());
     let res = rt.block_on(crate::run_with(
         cfg,
         pw,
@@ -681,6 +712,7 @@ fn serve(
             mode: RunMode::WindowsService {
                 name: name.to_string(),
             },
+            config,
             signal,
             on_ready: Some(Box::new(move || {
                 ready.set(ServiceState::Running, ServiceExitCode::NO_ERROR)
@@ -756,13 +788,23 @@ mod tests {
         assert_eq!(p.tick(s(2000)), Tick::Done);
         assert_eq!(p.transition(ServiceState::Running, s(2000)), None);
 
-        // зависший старт — истечение после START_LIMIT
+        // зависший старт — истечение после START_LIMIT (1800 с, M8.9 T11: не 300 с)
+        assert_eq!(START_LIMIT, Duration::from_secs(1800));
         let mut p = Progress::new(t0, START_LIMIT, stop);
+        assert!(matches!(p.tick(s(300)), Tick::Report(..)));
         assert!(matches!(p.tick(s(START_LIMIT.as_secs())), Tick::Report(..)));
         assert_eq!(
             p.tick(s(START_LIMIT.as_secs() + 1)),
             Tick::Expired(ServiceState::StartPending)
         );
+        // предел по конфигу: `start_timeout_s` 7200 — старт ждёт 7260 с (миграция после
+        // обновления не упирается в предел службы раньше, чем помощник перестанет ждать /health)
+        let long = super::super::start_limit(7200);
+        let mut p = Progress::new(t0, START_LIMIT, stop);
+        p.start_limit = long;
+        assert!(matches!(p.tick(s(7260)), Tick::Report(..)));
+        assert_eq!(p.tick(s(7261)), Tick::Expired(ServiceState::StartPending));
+        assert!(START_WAIT_LIMIT > long);
         // штатный выход
         let mut p = Progress::new(t0, START_LIMIT, stop);
         p.transition(ServiceState::Running, s(5));
@@ -796,9 +838,11 @@ mod tests {
             exe: PathBuf::from(r"C:\ZeroAIMemory\zam-server.exe"),
             config: PathBuf::from(r"C:\ZeroAIMemory\config.toml"),
             timeout: super::super::stop_timeout(14_000),
+            start_limit: super::super::start_limit(900),
             logs_dir: PathBuf::from(r"C:\ZeroAIMemory\data\logs"),
         };
         let d = p.describe();
+        assert!(d.contains("пределы: запуск 1800 с"), "{d}");
         assert!(
             d.contains(r#"binPath: "C:\ZeroAIMemory\zam-server.exe" service run --config "C:\ZeroAIMemory\config.toml""#),
             "{d}"

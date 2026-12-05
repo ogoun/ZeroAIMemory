@@ -61,8 +61,29 @@ pub enum LockMark {
 /// Кто держит лок каталога данных `root`; `None` — лок свободен (или файла лока нет).
 /// Проверка берёт лок на мгновение и сразу отпускает.
 pub fn lock_mark(root: &Path) -> Option<LockMark> {
-    let path = root.join(".zam.lock");
-    let file = OpenOptions::new().read(true).open(&path).ok()?;
+    lock_mark_with(root, |p| OpenOptions::new().read(true).open(p))
+}
+
+/// Предел читаемой метки лока и её дубля, байт (в них pid и слово-признак).
+const MARK_READ_MAX: u64 = 4096;
+
+/// [`lock_mark`] с открытием файлов `open` (на чтение): `.zam.lock` и дубль `.zam-restore`
+/// открываются только им, их текст читается из открытого файла (не больше 4 КиБ), повторного
+/// открытия по пути нет. Так помощник обновления от root (`zam-server update apply
+/// --no-service`) подставляет открытие, которое не виснет на канале (FIFO), подложенном в
+/// каталог данных его владельцем (M8.9, финальный обзор). Не открылся `.zam.lock` — `None`, как
+/// у [`lock_mark`].
+pub fn lock_mark_with(
+    root: &Path,
+    open: impl Fn(&Path) -> std::io::Result<File>,
+) -> Option<LockMark> {
+    use std::io::Read;
+    let read = |f: File| -> std::io::Result<String> {
+        let mut s = String::new();
+        f.take(MARK_READ_MAX).read_to_string(&mut s)?;
+        Ok(s)
+    };
+    let file = open(&root.join(".zam.lock")).ok()?;
     match FileExt::try_lock(&file) {
         Ok(()) => {
             let _ = FileExt::unlock(&file);
@@ -70,8 +91,10 @@ pub fn lock_mark(root: &Path) -> Option<LockMark> {
         }
         Err(_) => {
             // Unix: содержимое читается и под flock; Windows — нет (берётся дубль)
-            let text = std::fs::read_to_string(&path).unwrap_or_default();
-            let dup = std::fs::read_to_string(root.join(RESTORE_MARK_FILE)).ok();
+            let text = read(file).unwrap_or_default();
+            let dup = open(&root.join(RESTORE_MARK_FILE))
+                .ok()
+                .and_then(|f| read(f).ok());
             let text = text.trim_start();
             if text.starts_with("rollback")
                 || dup.as_deref().is_some_and(|d| d.starts_with("rollback"))

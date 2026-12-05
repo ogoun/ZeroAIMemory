@@ -1144,8 +1144,9 @@
       маскируются. Снимок оборванной сессии приходит следующей сессии разделом «Последнее известное
       состояние». Ключи клиента — в <code>[hooks]</code> файла <code>config.toml</code>:
       <code>hooks.session_snapshot</code> (вкл.; выкл. — журнал агента не открывается),
-      <code>snapshot_tail_kb</code> (2048 — КиБ хвоста журнала), <code>snapshot_ms</code> (25 — срок
-      сборки, 5–50 мс). Сервер: <code>recall.snapshot_tokens</code> (400; 0 — не показывать),
+      <code>snapshot_tail_kb</code> (2048 — КиБ хвоста журнала), <code>snapshot_ms</code> (250 — срок
+      сборки, 5–5000 мс; на <code>PreCompact</code>, <code>PostCompact</code> и
+      <code>SessionEnd</code> — не меньше 1000). Сервер: <code>recall.snapshot_tokens</code> (400; 0 — не показывать),
       <code>[snapshot] keep_days</code> (14). Снимок виден на странице «Сессии».
     </p>
   </section>
@@ -1169,8 +1170,14 @@
       — агент получает обычные подсказки к запросу, работа не страдает. Токены модели считаются в пределах внутренних работ.
     </p>
     <p class="muted small">
-      Нужен клиент <code>zam</code> 0.0.25 или новее: после включения выполните <code>zam init</code> в проектах заново — он
-      продлит срок хука запроса (UserPromptSubmit) до 130 с. Со старым сроком агент перестанет ждать справку раньше бюджета.
+      Нужен клиент <code>zam</code> 0.0.25 или новее. Хуку запроса (UserPromptSubmit) нужен срок 330 с: <code>zam</code>
+      0.0.33 и новее поднимает его в файлах агента сам при старте сессии (действует со следующей сессии агента; копия
+      прежнего текста — в <code>.zeroaimemory/cache/backups/</code> проекта, вне git, у Kimi Code —
+      <code>config.toml.bak-zam</code> или, если она уже есть, <code>config.toml.bak-zam-&lt;метка&gt;</code>; поднятые
+      <code>.claude/settings.json</code> и <code>.codex/hooks.json</code> закоммитьте — новые сроки получат все участники
+      проекта); с клиентом
+      0.0.25–0.0.32 выполните <code>zam init</code> в проектах заново — он запишет 330 с (сроки хуков он берёт у этого
+      сервера). Со старым сроком агент перестанет ждать справку раньше бюджета.
     </p>
 
     <p class="pre-state" class:on={p.effective.on} role="status" data-testid="pre-effective">

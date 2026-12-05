@@ -15,13 +15,15 @@
 //!   Решение — ближайший `solution.toml` вверх от `cwd`.
 //! - **Бюджеты** (§10.3; M8.7 §2.1–§2.2): бюджет — по таблице [`Kind::budget_ms`] (у
 //!   `session-start` — по `source`, у `checkpoint` — по событию), ограниченный сроком хука в файле
-//!   настроек агента ([`agent_timeout::resolve`]: срок минус 300 мс, неизвестен — 1700 мс);
+//!   настроек агента ([`agent_timeout::resolve`]: срок минус 1000 мс, неизвестен — 1700 мс);
 //!   считается один раз на входе ([`Env::budget`]). Срок HTTP — абсолютный момент
 //!   [`Env::http_deadline`]: старт процесса + бюджет − [`HTTP_RESERVE_MS`]. Он один на все запросы
 //!   хука: срок каждого запроса — остаток до этого момента при отправке, последовательные запросы
 //!   и параллельные потоки его делят; без остатка запрос не начинается (одна строка `… бюджет
 //!   исчерпан до запроса к серверу`). `POST /recall` несёт `timeout_ms` по остатку срока
-//!   ([`post_recall`], M8.7 §2.3).
+//!   ([`post_recall`], M8.7 §2.3). Сбой сети запрос повторяет в этом же сроке, хост, молчащий
+//!   при соединении, ставит метку недоступности ([`reach`], M8.9 T10; правило —
+//!   [`crate::client::transient`]).
 //! - **Доставка с опозданием** (M8.7 §2.4, [`late`]): дайджест старта и пакет восстановления, не
 //!   успевшие к сроку, повторяет отсоединённый процесс `zam hook late`; ближайший хук сессии
 //!   (`pre-tool`, `post-tool`, `prompt`, `Stop`) выводит их один раз перед своим текстом.
@@ -36,11 +38,11 @@
 //!   десятый `code_map` (автосинхронизация карты кода, [`crate::cmd::code::auto`]), с M8.8 —
 //!   `subagent_handoff` (итог субагента родителю); нет ключа — `true` (старый `hooks.json` и
 //!   старый сервер новое не выключают).
-//! - **`post-tool`** — два режима: ошибка (как M4: `/recall(post_tool)`, бюджет 2000 мс) и
+//! - **`post-tool`** — два режима: ошибка (как M4: `/recall(post_tool)`, бюджет 10 000 мс) и
 //!   успех (M4.5: журнал, знание о файле, очередь изменённых — без сети, 50 мс).
-//! - **`subagent-start`** (M4.5 §9.4, событие `SubagentStart` Claude и Codex, 3000 мс) —
+//! - **`subagent-start`** (M4.5 §9.4, событие `SubagentStart` Claude и Codex, 15 000 мс) —
 //!   сессия субагента и пакет под задачу ([`subagent_start`]).
-//! - **`subagent-stop`** (M8.8, событие `SubagentStop` Claude, Codex и Kimi, 3000 мс) — итог
+//! - **`subagent-stop`** (M8.8, событие `SubagentStop` Claude, Codex и Kimi, 15 000 мс) — итог
 //!   субагента: снимок его сессии `<родитель>:<agent_id>` из журнала субагента, строки итога
 //!   родителю (`post-tool` инструмента делегирования, у Kimi — со следующим запросом), у Claude —
 //!   один возврат к записи находок ([`subagent_stop`]). События хуков с `agent_id` (хуки
@@ -89,6 +91,10 @@ pub mod post_tool;
 pub mod pre_tool;
 pub mod procs;
 pub mod prompt;
+// автоподъём сроков своих хуков в файлах агента на `session-start` (M8.9 T12)
+pub mod raise;
+// метка недоступности сервера: одна попытка, пока хост молчит (M8.9 T10)
+pub mod reach;
 pub mod session_start;
 // снимок сессии §8а: адаптеры журналов и `take` (задача 17a)
 pub mod snapshot;
@@ -122,6 +128,12 @@ pub const LOCAL_BUDGET_MS: u64 = 50;
 /// Запас `timeout_ms` тела `POST /recall` до срока клиента, мс (M8.7 §2.3): сервер отдаёт
 /// собранное раньше, чем хук перестанет ждать ответ.
 pub const RECALL_SLACK_MS: u64 = 100;
+/// Резерв сервера на сборку справки препроцессинга и учёт показа, мс — копия
+/// `zam_server::api::recall::DEEP_RESERVE_MS` (клиент от сервера не зависит; равенство — тест
+/// `deep_reserve_matches_server`). `timeout_ms` тела deep `/recall` — остаток срока клиента минус
+/// он и [`RECALL_SLACK_MS`]: сервер ведёт препроцессинг до `timeout_ms`, а ответ собирает в
+/// резерв — до срока хука (M8.9, волна правок стыков, W1).
+pub const DEEP_RESERVE_MS: u64 = 1000;
 /// Предел журнала хуков: больше — переименование в `hooks.log.1` (§10.3).
 pub const LOG_MAX: u64 = 1024 * 1024;
 /// Предел файла настроек `config.toml`, байт (как у поиска настроек подключения).
@@ -144,6 +156,16 @@ impl Agent {
             Agent::Claude => "claude-code",
             Agent::Codex => "codex",
             Agent::Kimi => "kimi-code",
+        }
+    }
+
+    /// Агент таблицы сроков хуков (`zam_core::agent_hooks`).
+    pub fn hook_agent(self) -> zam_core::agent_hooks::HookAgent {
+        use zam_core::agent_hooks::HookAgent;
+        match self {
+            Agent::Claude => HookAgent::Claude,
+            Agent::Codex => HookAgent::Codex,
+            Agent::Kimi => HookAgent::Kimi,
         }
     }
 
@@ -209,33 +231,35 @@ impl Kind {
         }
     }
 
-    /// Бюджет команды по таблице M8.7 §2.1, мс (до ограничения сроком агента,
-    /// [`agent_timeout::effective`]); `case` — `source` у `session-start` и событие у
-    /// `checkpoint` ([`Kind::case_of`]). У `post-tool` — режима ошибки (успех — без сети,
-    /// [`LOCAL_BUDGET_MS`] на весь процесс, M4.5 §9.1).
+    /// Бюджет команды, мс (до ограничения сроком агента, [`agent_timeout::effective`]); `case` —
+    /// `source` у `session-start` и событие у `checkpoint` ([`Kind::case_of`]). У `post-tool` —
+    /// режима ошибки (успех — без сети, [`LOCAL_BUDGET_MS`] на весь процесс, M4.5 §9.1). Бюджет —
+    /// щедрый верхний предел (M8.9 T10): хук выходит, как только готов, а повторы при сбое сети
+    /// ([`crate::client`]) идут в его пределах.
     ///
     /// | Хук / случай | мс |
     /// |---|---|
-    /// | `session-start`: `startup`, `clear` (и прочие) | 3000 |
-    /// | `session-start`: `compact`, `resume` | 8000 |
-    /// | `subagent-start`, `subagent-stop` (M8.8) | 3000 |
-    /// | `prompt` (без препроцессинга) | 2000 |
-    /// | `post-tool`, ошибка | 2000 |
-    /// | `checkpoint`: `Stop`, `PostCompact`, `SessionEnd` | 2000 |
-    /// | `checkpoint`: `PreCompact` | 3000 |
+    /// | `session-start`: `startup`, `clear` (и прочие) | 15 000 |
+    /// | `session-start`: `compact`, `resume` | 30 000 |
+    /// | `subagent-start`, `subagent-stop` (M8.8) | 15 000 |
+    /// | `prompt` (без препроцессинга) | [`zam_core::agent_hooks::PROMPT_HOOK_BUDGET_MS`] (10 000) |
+    /// | `post-tool`, ошибка | 10 000 |
+    /// | `checkpoint`: `Stop` | 10 000 |
+    /// | `checkpoint`: `PreCompact`, `PostCompact`, `SessionEnd` | 20 000 |
     /// | `pre-tool` и `post-tool` успеха | 50 |
-    /// | `late` (процесс доставки с опозданием) | 60 000 |
+    /// | `late` (процесс доставки с опозданием) | 300 000 |
     pub fn budget_ms(self, case: Option<&str>) -> u64 {
         match self {
             Kind::SessionStart => match case {
-                Some("compact" | "resume") => 8000,
-                _ => 3000,
+                Some("compact" | "resume") => 30_000,
+                _ => 15_000,
             },
-            Kind::SubagentStart | Kind::SubagentStop => 3000,
-            Kind::Prompt | Kind::PostTool => 2000,
+            Kind::SubagentStart | Kind::SubagentStop => 15_000,
+            Kind::Prompt => zam_core::agent_hooks::PROMPT_HOOK_BUDGET_MS,
+            Kind::PostTool => 10_000,
             Kind::Checkpoint => match case {
-                Some("PreCompact") => 3000,
-                _ => 2000,
+                Some("PreCompact" | "PostCompact" | "SessionEnd") => 20_000,
+                _ => 10_000,
             },
             Kind::PreTool => LOCAL_BUDGET_MS,
             Kind::Late => late::LATE_MS,
@@ -253,7 +277,7 @@ impl Kind {
     }
 
     /// Бюджет до разбора входа (без случая и срока агента): таблица, не больше
-    /// [`agent_timeout::UNKNOWN_CAP_MS`]; у `late` — свои 60 с.
+    /// [`agent_timeout::UNKNOWN_CAP_MS`]; у `late` — свои 300 с.
     pub fn default_budget_ms(self) -> u64 {
         match self {
             Kind::Late => self.budget_ms(None),
@@ -396,7 +420,7 @@ pub struct ClientKeys {
     /// Хвост журнала агента для снимка, КиБ, [`SNAPSHOT_TAIL_KB`] (диапазон 64..=16384).
     #[serde(default)]
     pub snapshot_tail_kb: Option<u32>,
-    /// Жёсткий срок снимка (весь ввод-вывод), мс, [`SNAPSHOT_MS`] (диапазон 5..=50).
+    /// Жёсткий срок снимка (весь ввод-вывод), мс, [`SNAPSHOT_MS`] (диапазон 5..=5000).
     #[serde(default)]
     pub snapshot_ms: Option<u64>,
     /// Порог подсказки о большом контексте сессии, токенов (M8.5 §3 п. 4,
@@ -426,9 +450,13 @@ pub const HOLDOUT_MAX: f64 = 0.5;
 /// Умолчание и диапазон `hooks.snapshot_tail_kb` (M6 §8а, §14).
 pub const SNAPSHOT_TAIL_KB: u32 = 2048;
 pub const SNAPSHOT_TAIL_KB_RANGE: std::ops::RangeInclusive<u32> = 64..=16384;
-/// Умолчание и диапазон `hooks.snapshot_ms` (M6 §8а, §14).
-pub const SNAPSHOT_MS: u64 = 25;
-pub const SNAPSHOT_MS_RANGE: std::ops::RangeInclusive<u64> = 5..=50;
+/// Умолчание и диапазон `hooks.snapshot_ms` (M6 §8а, §14): сборка снимка из хвоста журнала
+/// агента. У `PreCompact`, `PostCompact` и `SessionEnd` срок не меньше [`SNAPSHOT_END_MS`].
+pub const SNAPSHOT_MS: u64 = 250;
+pub const SNAPSHOT_MS_RANGE: std::ops::RangeInclusive<u64> = 5..=5000;
+/// Наименьший срок сборки снимка на `PreCompact`, `PostCompact` и `SessionEnd`, мс: снимок этих
+/// событий — последний перед сжатием или концом сессии, бюджет хука там 20 с.
+pub const SNAPSHOT_END_MS: u64 = 1000;
 /// Диапазон `hooks.remind_cooldown_min` (M8.7 §4.2).
 pub const REMIND_COOLDOWN_RANGE: std::ops::RangeInclusive<u64> = 1..=1440;
 /// Умолчание и диапазон `hooks.subagent_min_actions` (M8.8 §3).
@@ -578,10 +606,11 @@ impl Settings {
             .unwrap_or(SUBAGENT_MIN_ACTIONS)
     }
 
-    /// Жёсткий срок снимка в хуке — [`Settings::snapshot_ms`]; отладочная сборка или фича
-    /// `test-hooks` — `ZAM_TEST_SNAPSHOT_MS` (тесты содержимого под нагрузкой, как
+    /// Жёсткий срок снимка по поводу `trigger` в хуке — [`Settings::snapshot_ms`], у
+    /// `PreCompact`, `PostCompact` и `SessionEnd` — не меньше [`SNAPSHOT_END_MS`]; отладочная
+    /// сборка или фича `test-hooks` — `ZAM_TEST_SNAPSHOT_MS` (тесты содержимого под нагрузкой, как
     /// `ZAM_TEST_HOOK_BUDGET_MS`).
-    pub fn snapshot_deadline(&self) -> Duration {
+    pub fn snapshot_deadline(&self, trigger: zam_core::snapshot::SnapTrigger) -> Duration {
         #[cfg(any(feature = "test-hooks", debug_assertions))]
         if let Some(ms) = std::env::var("ZAM_TEST_SNAPSHOT_MS")
             .ok()
@@ -589,7 +618,18 @@ impl Settings {
         {
             return Duration::from_millis(ms);
         }
-        Duration::from_millis(self.snapshot_ms())
+        Duration::from_millis(snapshot_ms_for(self.snapshot_ms(), trigger))
+    }
+}
+
+/// Срок сборки снимка по поводу `trigger` при настройке `snapshot_ms`, мс: у `PreCompact`,
+/// `PostCompact` и `SessionEnd` — не меньше [`SNAPSHOT_END_MS`] (последний снимок перед сжатием
+/// или концом сессии), у прочих — настройка.
+pub fn snapshot_ms_for(snapshot_ms: u64, trigger: zam_core::snapshot::SnapTrigger) -> u64 {
+    use zam_core::snapshot::SnapTrigger as T;
+    match trigger {
+        T::PreCompact | T::PostCompact | T::SessionEnd => snapshot_ms.max(SNAPSHOT_END_MS),
+        _ => snapshot_ms,
     }
 }
 
@@ -633,6 +673,14 @@ pub struct Env {
     /// Срок этого хука у агента, мс (M8.7 §2.2); неизвестен или не нужен (хук без сети) —
     /// `None`.
     pub agent_ms: Option<u64>,
+    /// Наши хуки у агента со сроком ниже «пола» клиента, которые `session-start` не поднял
+    /// ([`agent_timeout::stale_hooks`], [`agent_timeout::locate_stale`]).
+    pub stale: Vec<agent_timeout::StaleHook>,
+    /// Файлы агента, где `session-start` поднял сроки наших хуков (M8.9 T12, [`raise`]).
+    pub raised: Vec<agent_timeout::RaisedFile>,
+    /// Сроки хуков `zam` у агента на старте сессии, прочитанные до автоподъёма
+    /// ([`agent_timeout::start`]): их закрепляет и сверяет `session-start`; `None` — не читались.
+    pub start_hooks: Option<std::collections::BTreeMap<String, Option<u64>>>,
 }
 
 impl Env {
@@ -649,6 +697,9 @@ impl Env {
             home,
             budget: kind.default_budget_ms(),
             agent_ms: None,
+            stale: Vec::new(),
+            raised: Vec::new(),
+            start_hooks: None,
         };
         if let Some(p) = sol_file {
             match target::load_solution(&p) {
@@ -693,7 +744,7 @@ impl Env {
             && !SNAPSHOT_MS_RANGE.contains(&v)
         {
             self.log(&format!(
-                "hooks.snapshot_ms = {v} вне 5..=50: {SNAPSHOT_MS}"
+                "hooks.snapshot_ms = {v} вне 5..=5000: {SNAPSHOT_MS}"
             ));
         }
         if let Some(v) = keys.subagent_min_actions
@@ -827,12 +878,18 @@ impl Env {
             ));
             return None;
         };
-        Some(Client::with_timeouts(
+        let mut c = Client::with_timeouts(
             &url.value,
             &token.value,
             self.solution.as_ref().map(|s| s.id.clone()),
             Timeouts::Deadline(at),
-        ))
+        );
+        // повторы при сбое сети и метка недоступности (M8.9 T10); выключены тестовой
+        // `ZAM_TEST_NET_RETRY=0` — и метка тоже
+        if !crate::client::test_retry_off() {
+            c.set_reach(Some(reach::HookReach::shared(self, &url.value)));
+        }
+        Some(c)
     }
 
     /// Адрес сервера без сети (для сверки кэша): `None` — не задан.
@@ -958,18 +1015,35 @@ pub fn run(kind: Kind, agent: Agent, started: Instant) -> u8 {
 
 /// `POST /recall` хука (M8.7 §2.3): в теле — `timeout_ms`, остаток срока клиента минус
 /// [`RECALL_SLACK_MS`] (сервер ограничивает его своим `recall.max_timeout_ms`): ответ не будет
-/// частичным только из-за серверного срока `recall.timeout_ms` (200 мс). Клиент без срока —
-/// тело как есть. Сервер старше M8.7 с пределом поля меньше остатка отвечает 400 про
-/// `timeout_ms` — повтор без поля (сервер соберёт в свой срок, как раньше) и строка в журнал.
+/// частичным только из-за серверного срока `recall.timeout_ms` (2000 мс, у прежних серверов —
+/// 200 мс). Остаток — перед каждой попыткой: повтор после сбоя сети шлёт меньший `timeout_ms`, чем
+/// первая попытка (M8.9, волна правок стыков, W1; повтор с окном меньше `SILENT_MIN` не
+/// начинается, `client::retry`). Клиент без срока — тело как есть. Сервер старше M8.7 с пределом
+/// поля меньше остатка отвечает 400 про `timeout_ms` — повтор без поля (сервер соберёт в свой
+/// срок, как раньше) и строка в журнал.
 pub fn post_recall(env: &Env, client: &Client, body: &Value) -> Result<Value, CliError> {
-    let Some(left) = client.deadline_left() else {
+    post_recall_with(env, client, body, RECALL_SLACK_MS)
+}
+
+/// [`post_recall`] с запасом `slack_ms` между `timeout_ms` и сроком клиента: справке
+/// препроцессинга — [`DEEP_RESERVE_MS`] + [`RECALL_SLACK_MS`] (сервер собирает справку до
+/// `timeout_ms`, а затем ещё собирает ответ).
+pub fn post_recall_with(
+    env: &Env,
+    client: &Client,
+    body: &Value,
+    slack_ms: u64,
+) -> Result<Value, CliError> {
+    if client.deadline_left().is_none() {
         return client.post_json("/recall", body).and_then(read_json);
+    }
+    let timed = || {
+        let left = client.deadline_left().unwrap_or_default().as_millis() as u64;
+        let mut b = body.clone();
+        b["timeout_ms"] = serde_json::json!(left.saturating_sub(slack_ms).max(left / 2).max(1));
+        b
     };
-    let left = left.as_millis() as u64;
-    let mut timed = body.clone();
-    timed["timeout_ms"] =
-        serde_json::json!(left.saturating_sub(RECALL_SLACK_MS).max(left / 2).max(1));
-    match client.post_json("/recall", &timed).and_then(read_json) {
+    match client.post_json_each("/recall", timed).and_then(read_json) {
         Err(e)
             if e.http_status() == Some(400)
                 && e.problem
@@ -1029,6 +1103,9 @@ fn handle(kind: Kind, agent: Agent, started: Instant, raw: &input::Raw) -> (Outp
     let t = agent_timeout::resolve(&env, &inp);
     env.budget = t.budget_ms;
     env.agent_ms = t.agent_ms;
+    env.stale = t.stale;
+    env.raised = t.raised;
+    env.start_hooks = t.start;
     let settings = env.settings();
     let out = match kind {
         Kind::SessionStart => session_start::run(&env, &inp, &settings),
@@ -1150,6 +1227,13 @@ pub fn shown_title(title: &str, max: usize) -> String {
 mod tests {
     use super::*;
 
+    /// M8.9, волна правок стыков, W1: запас `timeout_ms` справки препроцессинга покрывает резерв
+    /// сервера на сборку ответа — копия клиента равна константе сервера.
+    #[test]
+    fn deep_reserve_matches_server() {
+        assert_eq!(DEEP_RESERVE_MS, zam_server::api::recall::DEEP_RESERVE_MS);
+    }
+
     #[test]
     fn flags_layering_project_over_home() {
         let home = HookFlags {
@@ -1205,7 +1289,7 @@ mod tests {
         // снимок сессии (M6 §8а): умолчания, слой проекта, вне диапазона — умолчание
         let d = Settings::default();
         assert!(d.session_snapshot());
-        assert_eq!((d.snapshot_tail_kb(), d.snapshot_ms()), (2048, 25));
+        assert_eq!((d.snapshot_tail_kb(), d.snapshot_ms()), (2048, 250));
         let home = parse("[hooks]\nsession_snapshot = false\nsnapshot_tail_kb = 64\n");
         let project = parse("[hooks]\nsnapshot_ms = 50\n");
         let s = Settings {
@@ -1213,12 +1297,29 @@ mod tests {
             ..Settings::default()
         };
         assert!(!s.session_snapshot());
+        // сохранённые 5–50 мс остаются в силе (M8.9 T10)
         assert_eq!((s.snapshot_tail_kb(), s.snapshot_ms()), (64, 50));
-        let bad = Settings {
-            keys: parse("[hooks]\nsnapshot_tail_kb = 1\nsnapshot_ms = 51\n").keys,
+        let top = Settings {
+            keys: parse("[hooks]\nsnapshot_ms = 5000\n").keys,
             ..Settings::default()
         };
-        assert_eq!((bad.snapshot_tail_kb(), bad.snapshot_ms()), (2048, 25));
+        assert_eq!(top.snapshot_ms(), 5000);
+        let bad = Settings {
+            keys: parse("[hooks]\nsnapshot_tail_kb = 1\nsnapshot_ms = 5001\n").keys,
+            ..Settings::default()
+        };
+        assert_eq!((bad.snapshot_tail_kb(), bad.snapshot_ms()), (2048, 250));
+        // у снимка перед сжатием и концом сессии — не меньше 1000 мс
+        use zam_core::snapshot::SnapTrigger as T;
+        for t in [T::PreCompact, T::PostCompact, T::SessionEnd] {
+            assert_eq!(snapshot_ms_for(50, t), 1000, "{t:?}");
+            assert_eq!(snapshot_ms_for(250, t), 1000, "{t:?}");
+            assert_eq!(snapshot_ms_for(3000, t), 3000, "{t:?}");
+        }
+        for t in [T::Stop, T::SessionStartCompact, T::CatchUp] {
+            assert_eq!(snapshot_ms_for(50, t), 50, "{t:?}");
+            assert_eq!(snapshot_ms_for(250, t), 250, "{t:?}");
+        }
         // M8.7: доставка с опозданием и охлаждение напоминания `Stop`
         let d = Settings::default();
         assert_eq!(d.remind_cooldown_min(), 60);
@@ -1443,28 +1544,33 @@ mod tests {
         assert!(!Kind::Late.accepts("SessionStart"));
     }
 
-    /// M8.7 §2.1: таблица бюджетов — `session-start` по `source`, `checkpoint` по событию;
-    /// до разбора входа — не больше 1700 мс (срок агента неизвестен), у хуков без сети — 50 мс.
+    /// M8.9 T10: таблица бюджетов — `session-start` по `source`, `checkpoint` по событию; до
+    /// разбора входа — не больше 1700 мс (срок агента неизвестен), у хуков без сети — 50 мс.
     #[test]
-    fn budget_table_m87() {
+    fn budget_table_t10() {
         let s = Kind::SessionStart;
-        assert_eq!(s.budget_ms(Some("startup")), 3000);
-        assert_eq!(s.budget_ms(Some("clear")), 3000);
-        assert_eq!(s.budget_ms(Some("compact")), 8000);
-        assert_eq!(s.budget_ms(Some("resume")), 8000);
-        assert_eq!(s.budget_ms(None), 3000);
-        assert_eq!(Kind::SubagentStart.budget_ms(None), 3000);
-        assert_eq!(Kind::SubagentStop.budget_ms(None), 3000);
-        assert_eq!(Kind::Prompt.budget_ms(None), 2000);
-        assert_eq!(Kind::PostTool.budget_ms(None), 2000);
-        for e in ["Stop", "PostCompact", "SessionEnd"] {
-            assert_eq!(Kind::Checkpoint.budget_ms(Some(e)), 2000, "{e}");
+        assert_eq!(s.budget_ms(Some("startup")), 15_000);
+        assert_eq!(s.budget_ms(Some("clear")), 15_000);
+        assert_eq!(s.budget_ms(Some("compact")), 30_000);
+        assert_eq!(s.budget_ms(Some("resume")), 30_000);
+        assert_eq!(s.budget_ms(None), 15_000);
+        assert_eq!(Kind::SubagentStart.budget_ms(None), 15_000);
+        assert_eq!(Kind::SubagentStop.budget_ms(None), 15_000);
+        assert_eq!(Kind::Prompt.budget_ms(None), 10_000);
+        assert_eq!(
+            Kind::Prompt.budget_ms(None),
+            zam_core::agent_hooks::PROMPT_HOOK_BUDGET_MS
+        );
+        assert_eq!(Kind::PostTool.budget_ms(None), 10_000);
+        assert_eq!(Kind::Checkpoint.budget_ms(Some("Stop")), 10_000);
+        for e in ["PreCompact", "PostCompact", "SessionEnd"] {
+            assert_eq!(Kind::Checkpoint.budget_ms(Some(e)), 20_000, "{e}");
         }
-        assert_eq!(Kind::Checkpoint.budget_ms(Some("PreCompact")), 3000);
         assert_eq!(Kind::PreTool.budget_ms(None), LOCAL_BUDGET_MS);
-        assert_eq!(Kind::Late.budget_ms(None), 60_000);
+        assert_eq!(LOCAL_BUDGET_MS, 50);
+        assert_eq!(Kind::Late.budget_ms(None), 300_000);
         assert_eq!(Kind::SessionStart.default_budget_ms(), 1700);
         assert_eq!(Kind::PreTool.default_budget_ms(), 50);
-        assert_eq!(Kind::Late.default_budget_ms(), 60_000);
+        assert_eq!(Kind::Late.default_budget_ms(), 300_000);
     }
 }

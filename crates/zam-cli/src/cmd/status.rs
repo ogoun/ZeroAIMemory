@@ -7,7 +7,11 @@
 //! [`crate::cmd::hook::stat`]; без сети, счётчика нет — строки нет). M8.7 §7.1: строка
 //! «Встроенная память <агент>: …» у каждого используемого в проекте агента — выключена (файл),
 //! включена (ключ выключения), по проекту не выключается (совет); без сети
-//! ([`super::agent_memory::cli::project_states`]).
+//! ([`super::agent_memory::cli::project_states`]). M8.9 §6.3: строка «Клиент: zam X» рядом с
+//! версией сервера, сервер новее — «— доступна Y: zam update» (как `zam update --check`; в JSON —
+//! `client {version, update_available}`), на платформе без выпусков — «— доступна Y: обновите
+//! вручную» (как итог `zam update` там); сервер не ответил на `/health` — только версия клиента
+//! (текстом, перед причиной в stderr).
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
@@ -17,9 +21,11 @@ use crate::client::{EXIT_CONFIG, EXIT_TOKEN, EXIT_UNREACHABLE, Timeouts, agent};
 use crate::locate::{self, Flags, Found};
 use crate::target::Solution;
 
-/// GET; Ok((код, тело)) или текст сетевой ошибки (токен в нём не встречается).
+/// GET; Ok((код, тело)) или текст сетевой ошибки (токен в нём не встречается). Заголовки
+/// клиента (`X-Zam-Client`, `X-Zam-Machine`, M8.9 §6.1) — как у прочих запросов `zam`.
 fn get(agent: &ureq::Agent, url: &str, token: Option<&str>) -> Result<(u16, String), String> {
-    let mut req = agent.get(url);
+    let machine = crate::client::machine_from(|k| std::env::var(k).ok());
+    let mut req = crate::client::attribute(agent.get(url), machine.as_deref());
     if let Some(t) = token {
         req = req.header("Authorization", format!("Bearer {t}"));
     }
@@ -42,9 +48,7 @@ pub fn run(flags: Flags, as_json: bool) -> u8 {
         }
     };
     let Some(url) = r.url else {
-        eprintln!(
-            "не задан адрес сервера: флаг --url, ZAM_URL, блок ZeroAIMemory в CLAUDE.md/AGENTS.md или ~/.zeroaimemory/config.toml"
-        );
+        eprintln!("{}", super::NO_URL);
         return EXIT_CONFIG;
     };
     if let Err(e) = locate::check_url(&url.value) {
@@ -81,10 +85,12 @@ pub fn run(flags: Flags, as_json: bool) -> u8 {
     let health = match get(&agent, &format!("{}/api/v1/health", url.value), None) {
         Ok((200, body)) => serde_json::from_str::<Value>(&body).ok(),
         Ok((code, _)) => {
+            offline_client_line(as_json);
             eprintln!("сервер {} ответил HTTP {code} на /health", url.value);
             return EXIT_UNREACHABLE;
         }
         Err(e) => {
+            offline_client_line(as_json);
             eprintln!("сервер {} недоступен: {e}", url.value);
             return EXIT_UNREACHABLE;
         }
@@ -226,6 +232,43 @@ fn str_of(v: &Value) -> String {
     v.as_str().unwrap_or("?").to_string()
 }
 
+/// Версия сервера `server` новее своей `client` (M8.9 §6.3) — она (как её печатает
+/// `zam update --check`, [`super::update::newer_version`]); не новее или не разбирается — `None`.
+fn update_available(server: &str, client: &str) -> Option<String> {
+    super::update::newer_version(server, client).map(|v| v.to_string())
+}
+
+/// Строка версии клиента (M8.9 §6.3): «Клиент:   zam X», сервер новее — «… — доступна Y: zam
+/// update»; для платформы `platform` сборки не выпускаются — «… — доступна Y: обновите вручную»
+/// (совет — как итог `zam update` на ней).
+fn client_line(client: &str, update: Option<&str>, platform: &str) -> String {
+    match update {
+        Some(y) if super::update::platform_released(platform) => {
+            format!("Клиент:   zam {client} — доступна {y}: zam update")
+        }
+        Some(y) => format!(
+            "Клиент:   zam {client} — доступна {y}: для этой платформы сборки zam не выпускаются \
+             — обновите вручную"
+        ),
+        None => format!("Клиент:   zam {client}"),
+    }
+}
+
+/// Сервер не ответил на `/health`: текстом — только версия клиента (версия сервера неизвестна);
+/// у `--json` вывода нет, как раньше.
+fn offline_client_line(as_json: bool) {
+    if !as_json {
+        println!(
+            "{}",
+            client_line(
+                crate::client::client_version(),
+                None,
+                zam_core::version::PLATFORM
+            )
+        );
+    }
+}
+
 /// Счётчик хуков проекта за последние 24 ч (M8.7 §2.6): кэш корня проекта, как у хуков; нет
 /// файлов — `None`.
 fn hook_stat(cwd: &Path) -> Option<super::hook::stat::Summary> {
@@ -238,6 +281,10 @@ struct Report {
     url: Found,
     version: String,
     git: String,
+    /// Версия этого `zam` (M8.9 §6.3).
+    client: String,
+    /// Версия сервера, если она новее клиента (M8.9 §6.3).
+    update: Option<String>,
     token: Option<Found>,
     user: Option<(String, String)>,
     access: Option<String>,
@@ -268,8 +315,11 @@ impl Report {
         version: String,
         git: String,
     ) -> Report {
+        let client = crate::client::client_version().to_string();
         Report {
             url,
+            update: update_available(&version, &client),
+            client,
             version,
             git,
             token,
@@ -300,6 +350,7 @@ impl Report {
                 "url": self.url.value,
                 "url_source": self.url.source.describe(),
                 "server": { "version": self.version, "git": self.git },
+                "client": { "version": self.client, "update_available": self.update },
                 "token": mask,
                 "token_source": self.token.as_ref().map(|t| t.source.describe()),
                 "access": self.access,
@@ -337,6 +388,14 @@ impl Report {
             self.url.value, self.version, self.git
         );
         println!("Источник: {}", self.url.source.describe());
+        println!(
+            "{}",
+            client_line(
+                &self.client,
+                self.update.as_deref(),
+                zam_core::version::PLATFORM
+            )
+        );
         match (&self.token, &mask) {
             (Some(t), Some(m)) => {
                 let access = self
@@ -390,5 +449,30 @@ impl Report {
         if let Some(p) = problem {
             eprintln!("{p}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Совет строки клиента: платформа с выпусками — `zam update`, без выпусков — «обновите
+    /// вручную», как итог `zam update` на ней (M8.9, повторная проверка волны правок).
+    #[test]
+    fn client_line_advice_by_platform() {
+        assert_eq!(
+            client_line("0.0.33", Some("0.0.34"), "windows-x64"),
+            "Клиент:   zam 0.0.33 — доступна 0.0.34: zam update"
+        );
+        // совет — как итог `zam update` на платформе без выпусков (`Outcome::Unsupported`)
+        assert_eq!(
+            client_line("0.0.33", Some("0.0.34"), "unknown"),
+            "Клиент:   zam 0.0.33 — доступна 0.0.34: для этой платформы сборки zam не \
+             выпускаются — обновите вручную"
+        );
+        assert_eq!(
+            client_line("0.0.33", None, "unknown"),
+            "Клиент:   zam 0.0.33"
+        );
     }
 }
