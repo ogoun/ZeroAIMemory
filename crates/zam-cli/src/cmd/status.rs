@@ -79,7 +79,7 @@ pub fn run(flags: Flags, as_json: bool) -> u8 {
         }
         return e.code;
     }
-    let agent = agent(&url.value, Timeouts::Probe);
+    let agent = agent(Timeouts::Probe);
 
     // 1. сервер: /health без аутентификации
     let health = match get(&agent, &format!("{}/api/v1/health", url.value), None) {
