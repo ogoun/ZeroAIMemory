@@ -1,0 +1,1539 @@
+{
+ "summary": {
+  "meta": {
+   "label": "prod",
+   "date": "2026-12-05 18:50:45",
+   "server": "рабочий сервер (LAN)",
+   "version": "0.0.34-m8.9.1",
+   "preprocess_feature": true,
+   "set": "eval/helper-needles.toml",
+   "modes": [
+    "search",
+    "prompt",
+    "deep"
+   ],
+   "reps": 2,
+   "solution": "01a1e091-140f-71b5-8d16-adde35981f25",
+   "deep_stopped": "deep: off (preprocess off: off)"
+  },
+  "needles": 48,
+  "present": 48,
+  "absent": [],
+  "search": {
+   "hit@1": 34,
+   "hit@3": 42,
+   "hit@5": 46,
+   "hit@10": 48,
+   "hit@20": 48,
+   "hit_any@1": 34,
+   "hit_any@5": 46,
+   "hit_any@10": 48,
+   "hit_any@20": 48,
+   "mrr@20": 0.814,
+   "stale_above": 1,
+   "n": 48,
+   "wall_ms_p50": 64
+  },
+  "prompt": {
+   "n": 48,
+   "hit": 38,
+   "hit_any": 38,
+   "needle": 23,
+   "silent": 0,
+   "tokens_p50": 321,
+   "tokens_p95": 408,
+   "collect_ms_p50": 86.63,
+   "collect_ms_p95": 118.14,
+   "wall_ms_p50": 102,
+   "wall_ms_p95": 135
+  },
+  "deep": {
+   "calls": 1,
+   "outcomes": {
+    "off": 1
+   },
+   "needle": 0,
+   "needle_all_reps": 0,
+   "needle_any_rep": 0,
+   "needles_run": 1,
+   "id_in_brief": 0,
+   "evidence_in_brief": 0,
+   "in_more_only": 0,
+   "answer_cut": 0,
+   "stale_in_brief": 0,
+   "brief_pos_mean": null,
+   "evidence_at_p50": null,
+   "brief_tokens_p50": null,
+   "brief_tokens_p95": null,
+   "brief_chars_p50": null,
+   "excerpts_p50": null,
+   "wall_ms_p50": 107,
+   "wall_ms_p95": 107,
+   "seed_ms_p50": 0,
+   "seed_ms_p95": 0,
+   "model_ms_p50": null,
+   "model_ms_p95": null,
+   "model_ms_cached_p50": null,
+   "model_calls": 0,
+   "refusals": 0,
+   "refusals_first": "0/0",
+   "refusal_kinds": [],
+   "gate_fail": 0,
+   "cand_found": 0,
+   "lost_at": {
+    "не действует (off)": 1
+   }
+  },
+  "cuts": {
+   "kind=identifier": {
+    "n": 10,
+    "search_hit@5": 10,
+    "prompt_hit": "10 · дословно 5",
+    "deep_needle": "0/0"
+   },
+   "kind=question": {
+    "n": 21,
+    "search_hit@5": 20,
+    "prompt_hit": "16 · дословно 13",
+    "deep_needle": "0/0"
+   },
+   "kind=task": {
+    "n": 17,
+    "search_hit@5": 16,
+    "prompt_hit": "12 · дословно 5",
+    "deep_needle": "0/1"
+   },
+   "record=decision": {
+    "n": 6,
+    "search_hit@5": 6,
+    "prompt_hit": "6 · дословно 6",
+    "deep_needle": "0/0"
+   },
+   "record=discovery": {
+    "n": 1,
+    "search_hit@5": 1,
+    "prompt_hit": "0 · дословно 0",
+    "deep_needle": "0/0"
+   },
+   "record=experiment": {
+    "n": 2,
+    "search_hit@5": 1,
+    "prompt_hit": "1 · дословно 1",
+    "deep_needle": "0/0"
+   },
+   "record=failure": {
+    "n": 3,
+    "search_hit@5": 3,
+    "prompt_hit": "3 · дословно 1",
+    "deep_needle": "0/0"
+   },
+   "record=gotcha": {
+    "n": 28,
+    "search_hit@5": 28,
+    "prompt_hit": "27 · дословно 15",
+    "deep_needle": "0/0"
+   },
+   "record=note": {
+    "n": 5,
+    "search_hit@5": 5,
+    "prompt_hit": "0 · дословно 0",
+    "deep_needle": "0/1"
+   },
+   "record=rule": {
+    "n": 3,
+    "search_hit@5": 2,
+    "prompt_hit": "1 · дословно 0",
+    "deep_needle": "0/0"
+   }
+  }
+ },
+ "rows": [
+  {
+   "id": "n01",
+   "kind": "task",
+   "record": "note",
+   "present": true,
+   "expect_found": [
+    "n:01M7GA13DXE538JA48H4XEMPBZ"
+   ],
+   "stale_found": [],
+   "search": {
+    "rank": 4,
+    "rank_any": 2,
+    "stale_rank": null,
+    "stale_above": false,
+    "n": 16,
+    "wall_ms": 69,
+    "degraded": false
+   },
+   "prompt": {
+    "pos": null,
+    "pos_any": null,
+    "n_items": 3,
+    "needle": false,
+    "tokens": 298,
+    "collect_ms": 86.63,
+    "wall_ms": 103
+   },
+   "deep": [
+    {
+     "outcome": "off",
+     "steps": 0,
+     "sources": 0,
+     "selected": 0,
+     "seed_ms": 0,
+     "model_ms": 0,
+     "model_tokens": 0,
+     "wall_ms": 107,
+     "tokens": 298,
+     "chars": 843,
+     "verdict": null,
+     "gate": null,
+     "confident": null,
+     "brief_n": 0,
+     "brief_pos": null,
+     "brief_pos_any": null,
+     "stale_in_brief": false,
+     "evidence_in_brief": false,
+     "evidence_at": null,
+     "in_more": false,
+     "needle": false,
+     "stages": {
+      "cands": null,
+      "rrf": null,
+      "excerpts": null,
+      "llm_in": null,
+      "chosen": null,
+      "brief": false
+     },
+     "lost_at": "не действует (off)",
+     "refusal": null
+    }
+   ]
+  },
+  {
+   "id": "n02",
+   "kind": "task",
+   "record": "note",
+   "present": true,
+   "expect_found": [
+    "n:01M7GA13BDE20TVDA2M7ZRZ7PA"
+   ],
+   "stale_found": [],
+   "search": {
+    "rank": 2,
+    "rank_any": 2,
+    "stale_rank": null,
+    "stale_above": false,
+    "n": 19,
+    "wall_ms": 47,
+    "degraded": false
+   },
+   "prompt": {
+    "pos": null,
+    "pos_any": null,
+    "n_items": 3,
+    "needle": false,
+    "tokens": 344,
+    "collect_ms": 71.22,
+    "wall_ms": 79
+   }
+  },
+  {
+   "id": "n03",
+   "kind": "task",
+   "record": "rule",
+   "present": true,
+   "expect_found": [
+    "n:01M7G9JPKZE8QT4Q88V1KS937R"
+   ],
+   "stale_found": [],
+   "search": {
+    "rank": 1,
+    "rank_any": 1,
+    "stale_rank": null,
+    "stale_above": false,
+    "n": 19,
+    "wall_ms": 46,
+    "degraded": false
+   },
+   "prompt": {
+    "pos": 1,
+    "pos_any": 1,
+    "n_items": 3,
+    "needle": false,
+    "tokens": 275,
+    "collect_ms": 82.16,
+    "wall_ms": 99
+   }
+  },
+  {
+   "id": "n04",
+   "kind": "task",
+   "record": "rule",
+   "present": true,
+   "expect_found": [
+    "n:01M7GQHCBMEJFAN4B6HK2FMHAK"
+   ],
+   "stale_found": [],
+   "search": {
+    "rank": 4,
+    "rank_any": 4,
+    "stale_rank": null,
+    "stale_above": false,
+    "n": 19,
+    "wall_ms": 66,
+    "degraded": false
+   },
+   "prompt": {
+    "pos": null,
+    "pos_any": null,
+    "n_items": 3,
+    "needle": false,
+    "tokens": 305,
+    "collect_ms": 78.86,
+    "wall_ms": 101
+   }
+  },
+  {
+   "id": "n05",
+   "kind": "task",
+   "record": "rule",
+   "present": true,
+   "expect_found": [
+    "n:01M7GQHCCPE0VRQ4BAB2ANDNK1"
+   ],
+   "stale_found": [],
+   "search": {
+    "rank": 8,
+    "rank_any": 8,
+    "stale_rank": null,
+    "stale_above": false,
+    "n": 20,
+    "wall_ms": 64,
+    "degraded": false
+   },
+   "prompt": {
+    "pos": null,
+    "pos_any": null,
+    "n_items": 4,
+    "needle": false,
+    "tokens": 400,
+    "collect_ms": 94.67,
+    "wall_ms": 107
+   }
+  },
+  {
+   "id": "n06",
+   "kind": "question",
+   "record": "note",
+   "present": true,
+   "expect_found": [
+    "n:01M7GA136SE6BVTYT23A4NXW3R"
+   ],
+   "stale_found": [],
+   "search": {
+    "rank": 2,
+    "rank_any": 2,
+    "stale_rank": null,
+    "stale_above": false,
+    "n": 19,
+    "wall_ms": 61,
+    "degraded": false
+   },
+   "prompt": {
+    "pos": null,
+    "pos_any": null,
+    "n_items": 4,
+    "needle": false,
+    "tokens": 383,
+    "collect_ms": 98.81,
+    "wall_ms": 122
+   }
+  },
+  {
+   "id": "n07",
+   "kind": "question",
+   "record": "note",
+   "present": true,
+   "expect_found": [
+    "n:01M7GA131ZEQVS86XJKCKCRPS1"
+   ],
+   "stale_found": [],
+   "search": {
+    "rank": 1,
+    "rank_any": 1,
+    "stale_rank": null,
+    "stale_above": false,
+    "n": 15,
+    "wall_ms": 72,
+    "degraded": false
+   },
+   "prompt": {
+    "pos": null,
+    "pos_any": null,
+    "n_items": 2,
+    "needle": false,
+    "tokens": 244,
+    "collect_ms": 94.04,
+    "wall_ms": 111
+   }
+  },
+  {
+   "id": "n08",
+   "kind": "question",
+   "record": "note",
+   "present": true,
+   "expect_found": [
+    "n:01M7GA13G0EWEA3ZJ3CM3WTQ3M"
+   ],
+   "stale_found": [],
+   "search": {
+    "rank": 2,
+    "rank_any": 2,
+    "stale_rank": null,
+    "stale_above": false,
+    "n": 18,
+    "wall_ms": 42,
+    "degraded": false
+   },
+   "prompt": {
+    "pos": null,
+    "pos_any": null,
+    "n_items": 3,
+    "needle": false,
+    "tokens": 284,
+    "collect_ms": 74.11,
+    "wall_ms": 79
+   }
+  },
+  {
+   "id": "n09",
+   "kind": "identifier",
+   "record": "gotcha",
+   "present": true,
+   "expect_found": [
+    "i:01M7GADQEXEV7RXVN2YB0876PN"
+   ],
+   "stale_found": [],
+   "search": {
+    "rank": 1,
+    "rank_any": 1,
+    "stale_rank": null,
+    "stale_above": false,
+    "n": 17,
+    "wall_ms": 81,
+    "degraded": false
+   },
+   "prompt": {
+    "pos": 1,
+    "pos_any": 1,
+    "n_items": 3,
+    "needle": true,
+    "tokens": 292,
+    "collect_ms": 118.14,
+    "wall_ms": 130
+   }
+  },
+  {
+   "id": "n10",
+   "kind": "task",
+   "record": "gotcha",
+   "present": true,
+   "expect_found": [
+    "i:01M7GADY13E4WAB2N8VM1F351Q"
+   ],
+   "stale_found": [],
+   "search": {
+    "rank": 1,
+    "rank_any": 1,
+    "stale_rank": null,
+    "stale_above": false,
+    "n": 17,
+    "wall_ms": 64,
+    "degraded": false
+   },
+   "prompt": {
+    "pos": 1,
+    "pos_any": 1,
+    "n_items": 3,
+    "needle": false,
+    "tokens": 335,
+    "collect_ms": 80.91,
+    "wall_ms": 100
+   }
+  },
+  {
+   "id": "n11",
+   "kind": "task",
+   "record": "gotcha",
+   "present": true,
+   "expect_found": [
+    "i:01M7GADZ0DEV5B462NJWYDXY15"
+   ],
+   "stale_found": [],
+   "search": {
+    "rank": 1,
+    "rank_any": 1,
+    "stale_rank": null,
+    "stale_above": false,
+    "n": 20,
+    "wall_ms": 97,
+    "degraded": false
+   },
+   "prompt": {
+    "pos": 1,
+    "pos_any": 1,
+    "n_items": 3,
+    "needle": false,
+    "tokens": 298,
+    "collect_ms": 104.8,
+    "wall_ms": 110
+   }
+  },
+  {
+   "id": "n12",
+   "kind": "question",
+   "record": "gotcha",
+   "present": true,
+   "expect_found": [
+    "i:01M7GAE1AJETE9SNSNZ01XPDJW"
+   ],
+   "stale_found": [],
+   "search": {
+    "rank": 1,
+    "rank_any": 1,
+    "stale_rank": null,
+    "stale_above": false,
+    "n": 20,
+    "wall_ms": 66,
+    "degraded": false
+   },
+   "prompt": {
+    "pos": 1,
+    "pos_any": 1,
+    "n_items": 3,
+    "needle": true,
+    "tokens": 375,
+    "collect_ms": 108.89,
+    "wall_ms": 124
+   }
+  },
+  {
+   "id": "n13",
+   "kind": "question",
+   "record": "gotcha",
+   "present": true,
+   "expect_found": [
+    "i:01M7GAE3P0EP5R8WMS651ST3ZG"
+   ],
+   "stale_found": [],
+   "search": {
+    "rank": 1,
+    "rank_any": 1,
+    "stale_rank": null,
+    "stale_above": false,
+    "n": 17,
+    "wall_ms": 76,
+    "degraded": false
+   },
+   "prompt": {
+    "pos": 1,
+    "pos_any": 1,
+    "n_items": 3,
+    "needle": true,
+    "tokens": 325,
+    "collect_ms": 123.16,
+    "wall_ms": 136
+   }
+  },
+  {
+   "id": "n14",
+   "kind": "question",
+   "record": "gotcha",
+   "present": true,
+   "expect_found": [
+    "i:01M7GAE643EGK8A4P07S4D9YNC"
+   ],
+   "stale_found": [],
+   "search": {
+    "rank": 1,
+    "rank_any": 1,
+    "stale_rank": null,
+    "stale_above": false,
+    "n": 20,
+    "wall_ms": 64,
+    "degraded": false
+   },
+   "prompt": {
+    "pos": 1,
+    "pos_any": 1,
+    "n_items": 2,
+    "needle": true,
+    "tokens": 231,
+    "collect_ms": 79.1,
+    "wall_ms": 89
+   }
+  },
+  {
+   "id": "n15",
+   "kind": "identifier",
+   "record": "gotcha",
+   "present": true,
+   "expect_found": [
+    "i:01M7H527DJE3C97GVFKKX7VETP"
+   ],
+   "stale_found": [],
+   "search": {
+    "rank": 1,
+    "rank_any": 1,
+    "stale_rank": null,
+    "stale_above": false,
+    "n": 19,
+    "wall_ms": 62,
+    "degraded": false
+   },
+   "prompt": {
+    "pos": 1,
+    "pos_any": 1,
+    "n_items": 3,
+    "needle": false,
+    "tokens": 319,
+    "collect_ms": 94.65,
+    "wall_ms": 105
+   }
+  },
+  {
+   "id": "n16",
+   "kind": "task",
+   "record": "gotcha",
+   "present": true,
+   "expect_found": [
+    "i:01M7HAKFAVE9TVNEZ6ZFCTS7BT"
+   ],
+   "stale_found": [],
+   "search": {
+    "rank": 5,
+    "rank_any": 5,
+    "stale_rank": null,
+    "stale_above": false,
+    "n": 18,
+    "wall_ms": 76,
+    "degraded": false
+   },
+   "prompt": {
+    "pos": null,
+    "pos_any": null,
+    "n_items": 3,
+    "needle": false,
+    "tokens": 335,
+    "collect_ms": 71.66,
+    "wall_ms": 94
+   }
+  },
+  {
+   "id": "n17",
+   "kind": "question",
+   "record": "gotcha",
+   "present": true,
+   "expect_found": [
+    "i:01M7KBGCRYEKKBZT2NBSNTAX4W"
+   ],
+   "stale_found": [],
+   "search": {
+    "rank": 2,
+    "rank_any": 2,
+    "stale_rank": null,
+    "stale_above": false,
+    "n": 20,
+    "wall_ms": 79,
+    "degraded": false
+   },
+   "prompt": {
+    "pos": 2,
+    "pos_any": 2,
+    "n_items": 2,
+    "needle": false,
+    "tokens": 196,
+    "collect_ms": 88.46,
+    "wall_ms": 115
+   }
+  },
+  {
+   "id": "n18",
+   "kind": "question",
+   "record": "gotcha",
+   "present": true,
+   "expect_found": [
+    "i:01M7M5R5RRE2PSNRHDWBKXJVY3"
+   ],
+   "stale_found": [],
+   "search": {
+    "rank": 2,
+    "rank_any": 2,
+    "stale_rank": null,
+    "stale_above": false,
+    "n": 20,
+    "wall_ms": 70,
+    "degraded": false
+   },
+   "prompt": {
+    "pos": 2,
+    "pos_any": 2,
+    "n_items": 4,
+    "needle": false,
+    "tokens": 408,
+    "collect_ms": 98.96,
+    "wall_ms": 112
+   }
+  },
+  {
+   "id": "n19",
+   "kind": "task",
+   "record": "gotcha",
+   "present": true,
+   "expect_found": [
+    "i:01M7MV4960EVPA3BHFJH4PJZ8S"
+   ],
+   "stale_found": [],
+   "search": {
+    "rank": 2,
+    "rank_any": 2,
+    "stale_rank": null,
+    "stale_above": false,
+    "n": 20,
+    "wall_ms": 81,
+    "degraded": false
+   },
+   "prompt": {
+    "pos": 2,
+    "pos_any": 2,
+    "n_items": 3,
+    "needle": true,
+    "tokens": 349,
+    "collect_ms": 126.26,
+    "wall_ms": 152
+   }
+  },
+  {
+   "id": "n20",
+   "kind": "identifier",
+   "record": "gotcha",
+   "present": true,
+   "expect_found": [
+    "i:01M7Z97PABEAW994XHSSW8A9DE"
+   ],
+   "stale_found": [],
+   "search": {
+    "rank": 1,
+    "rank_any": 1,
+    "stale_rank": null,
+    "stale_above": false,
+    "n": 20,
+    "wall_ms": 69,
+    "degraded": false
+   },
+   "prompt": {
+    "pos": 1,
+    "pos_any": 1,
+    "n_items": 3,
+    "needle": true,
+    "tokens": 331,
+    "collect_ms": 104.56,
+    "wall_ms": 109
+   }
+  },
+  {
+   "id": "n21",
+   "kind": "identifier",
+   "record": "gotcha",
+   "present": true,
+   "expect_found": [
+    "i:01M7ZDEQ9XEYCVYFDBBG91VKQW"
+   ],
+   "stale_found": [],
+   "search": {
+    "rank": 1,
+    "rank_any": 1,
+    "stale_rank": null,
+    "stale_above": false,
+    "n": 17,
+    "wall_ms": 51,
+    "degraded": false
+   },
+   "prompt": {
+    "pos": 1,
+    "pos_any": 1,
+    "n_items": 1,
+    "needle": true,
+    "tokens": 101,
+    "collect_ms": 65.22,
+    "wall_ms": 78
+   }
+  },
+  {
+   "id": "n22",
+   "kind": "question",
+   "record": "gotcha",
+   "present": true,
+   "expect_found": [
+    "i:01M808AT7RERSS6HPAKQR57AY6"
+   ],
+   "stale_found": [],
+   "search": {
+    "rank": 1,
+    "rank_any": 1,
+    "stale_rank": null,
+    "stale_above": false,
+    "n": 19,
+    "wall_ms": 61,
+    "degraded": false
+   },
+   "prompt": {
+    "pos": 1,
+    "pos_any": 1,
+    "n_items": 3,
+    "needle": true,
+    "tokens": 311,
+    "collect_ms": 83.68,
+    "wall_ms": 100
+   }
+  },
+  {
+   "id": "n23",
+   "kind": "identifier",
+   "record": "gotcha",
+   "present": true,
+   "expect_found": [
+    "i:01M80KKY0XEJ3BNDBERXYR23S3",
+    "i:01M8RY13CZE6MAWWHK2HSGNF7B"
+   ],
+   "stale_found": [],
+   "search": {
+    "rank": 1,
+    "rank_any": 1,
+    "stale_rank": null,
+    "stale_above": false,
+    "n": 18,
+    "wall_ms": 60,
+    "degraded": false
+   },
+   "prompt": {
+    "pos": 1,
+    "pos_any": 1,
+    "n_items": 3,
+    "needle": true,
+    "tokens": 333,
+    "collect_ms": 81.18,
+    "wall_ms": 92
+   }
+  },
+  {
+   "id": "n24",
+   "kind": "task",
+   "record": "gotcha",
+   "present": true,
+   "expect_found": [
+    "i:01M833TTZXEEJS9F3G8ETQSYGE"
+   ],
+   "stale_found": [],
+   "search": {
+    "rank": 1,
+    "rank_any": 1,
+    "stale_rank": null,
+    "stale_above": false,
+    "n": 19,
+    "wall_ms": 60,
+    "degraded": false
+   },
+   "prompt": {
+    "pos": 1,
+    "pos_any": 1,
+    "n_items": 3,
+    "needle": false,
+    "tokens": 321,
+    "collect_ms": 88.03,
+    "wall_ms": 100
+   }
+  },
+  {
+   "id": "n25",
+   "kind": "task",
+   "record": "gotcha",
+   "present": true,
+   "expect_found": [
+    "i:01M8JG0RNGE3T9PMHS7AAB9RVQ"
+   ],
+   "stale_found": [],
+   "search": {
+    "rank": 1,
+    "rank_any": 1,
+    "stale_rank": null,
+    "stale_above": false,
+    "n": 17,
+    "wall_ms": 85,
+    "degraded": false
+   },
+   "prompt": {
+    "pos": 1,
+    "pos_any": 1,
+    "n_items": 3,
+    "needle": true,
+    "tokens": 291,
+    "collect_ms": 92.05,
+    "wall_ms": 114
+   }
+  },
+  {
+   "id": "n26",
+   "kind": "identifier",
+   "record": "gotcha",
+   "present": true,
+   "expect_found": [
+    "i:01M8MSSGPRENZV9WGTC2R2TBMM"
+   ],
+   "stale_found": [],
+   "search": {
+    "rank": 1,
+    "rank_any": 1,
+    "stale_rank": null,
+    "stale_above": false,
+    "n": 16,
+    "wall_ms": 79,
+    "degraded": false
+   },
+   "prompt": {
+    "pos": 1,
+    "pos_any": 1,
+    "n_items": 3,
+    "needle": false,
+    "tokens": 324,
+    "collect_ms": 96.63,
+    "wall_ms": 102
+   }
+  },
+  {
+   "id": "n27",
+   "kind": "task",
+   "record": "gotcha",
+   "present": true,
+   "expect_found": [
+    "i:01M8N5GMWYEACAV2NM7BY1V2W8"
+   ],
+   "stale_found": [],
+   "search": {
+    "rank": 1,
+    "rank_any": 1,
+    "stale_rank": null,
+    "stale_above": false,
+    "n": 20,
+    "wall_ms": 61,
+    "degraded": false
+   },
+   "prompt": {
+    "pos": 1,
+    "pos_any": 1,
+    "n_items": 2,
+    "needle": false,
+    "tokens": 201,
+    "collect_ms": 75.19,
+    "wall_ms": 90
+   }
+  },
+  {
+   "id": "n28",
+   "kind": "task",
+   "record": "gotcha",
+   "present": true,
+   "expect_found": [
+    "i:01M7H7ZZW1EK0T7R292B2F5YRQ"
+   ],
+   "stale_found": [],
+   "search": {
+    "rank": 4,
+    "rank_any": 4,
+    "stale_rank": null,
+    "stale_above": false,
+    "n": 20,
+    "wall_ms": 78,
+    "degraded": false
+   },
+   "prompt": {
+    "pos": 4,
+    "pos_any": 4,
+    "n_items": 4,
+    "needle": true,
+    "tokens": 391,
+    "collect_ms": 108.93,
+    "wall_ms": 127
+   }
+  },
+  {
+   "id": "n29",
+   "kind": "question",
+   "record": "failure",
+   "present": true,
+   "expect_found": [
+    "i:01M7GAE0CAEP2RW3D2CA8HY19Y"
+   ],
+   "stale_found": [],
+   "search": {
+    "rank": 1,
+    "rank_any": 1,
+    "stale_rank": null,
+    "stale_above": false,
+    "n": 19,
+    "wall_ms": 58,
+    "degraded": false
+   },
+   "prompt": {
+    "pos": 1,
+    "pos_any": 1,
+    "n_items": 3,
+    "needle": false,
+    "tokens": 333,
+    "collect_ms": 77.31,
+    "wall_ms": 102
+   }
+  },
+  {
+   "id": "n30",
+   "kind": "identifier",
+   "record": "failure",
+   "present": true,
+   "expect_found": [
+    "i:01M7XMB5MYE5KA97KKAVB6AG5J"
+   ],
+   "stale_found": [],
+   "search": {
+    "rank": 1,
+    "rank_any": 1,
+    "stale_rank": null,
+    "stale_above": false,
+    "n": 17,
+    "wall_ms": 52,
+    "degraded": false
+   },
+   "prompt": {
+    "pos": 1,
+    "pos_any": 1,
+    "n_items": 3,
+    "needle": false,
+    "tokens": 400,
+    "collect_ms": 96.01,
+    "wall_ms": 109
+   }
+  },
+  {
+   "id": "n31",
+   "kind": "question",
+   "record": "failure",
+   "present": true,
+   "expect_found": [
+    "i:01M7Z9C3FAE8ARBCX00WSZJ6SD"
+   ],
+   "stale_found": [],
+   "search": {
+    "rank": 1,
+    "rank_any": 1,
+    "stale_rank": null,
+    "stale_above": false,
+    "n": 19,
+    "wall_ms": 49,
+    "degraded": false
+   },
+   "prompt": {
+    "pos": 1,
+    "pos_any": 1,
+    "n_items": 3,
+    "needle": true,
+    "tokens": 309,
+    "collect_ms": 67.93,
+    "wall_ms": 92
+   }
+  },
+  {
+   "id": "n32",
+   "kind": "question",
+   "record": "decision",
+   "present": true,
+   "expect_found": [
+    "i:01M7GA1HV2E5XSXDC4YR3ZHBS7"
+   ],
+   "stale_found": [],
+   "search": {
+    "rank": 1,
+    "rank_any": 1,
+    "stale_rank": null,
+    "stale_above": false,
+    "n": 19,
+    "wall_ms": 84,
+    "degraded": false
+   },
+   "prompt": {
+    "pos": 1,
+    "pos_any": 1,
+    "n_items": 3,
+    "needle": true,
+    "tokens": 321,
+    "collect_ms": 88.86,
+    "wall_ms": 118
+   }
+  },
+  {
+   "id": "n33",
+   "kind": "question",
+   "record": "decision",
+   "present": true,
+   "expect_found": [
+    "i:01M7GA7K61EJ89ZX87C5T9CZ2T"
+   ],
+   "stale_found": [],
+   "search": {
+    "rank": 1,
+    "rank_any": 1,
+    "stale_rank": null,
+    "stale_above": false,
+    "n": 20,
+    "wall_ms": 60,
+    "degraded": false
+   },
+   "prompt": {
+    "pos": 1,
+    "pos_any": 1,
+    "n_items": 3,
+    "needle": true,
+    "tokens": 323,
+    "collect_ms": 80.26,
+    "wall_ms": 92
+   }
+  },
+  {
+   "id": "n34",
+   "kind": "question",
+   "record": "decision",
+   "present": true,
+   "expect_found": [
+    "i:01M8H2P1KNE22R3BRSE8QAXHE8"
+   ],
+   "stale_found": [],
+   "search": {
+    "rank": 1,
+    "rank_any": 1,
+    "stale_rank": null,
+    "stale_above": false,
+    "n": 17,
+    "wall_ms": 51,
+    "degraded": false
+   },
+   "prompt": {
+    "pos": 1,
+    "pos_any": 1,
+    "n_items": 3,
+    "needle": true,
+    "tokens": 353,
+    "collect_ms": 63.51,
+    "wall_ms": 79
+   }
+  },
+  {
+   "id": "n35",
+   "kind": "question",
+   "record": "decision",
+   "present": true,
+   "expect_found": [
+    "i:01M7GA825CENPTVPP5WE3196BE"
+   ],
+   "stale_found": [],
+   "search": {
+    "rank": 1,
+    "rank_any": 1,
+    "stale_rank": null,
+    "stale_above": false,
+    "n": 20,
+    "wall_ms": 45,
+    "degraded": false
+   },
+   "prompt": {
+    "pos": 2,
+    "pos_any": 2,
+    "n_items": 3,
+    "needle": true,
+    "tokens": 312,
+    "collect_ms": 76.64,
+    "wall_ms": 95
+   }
+  },
+  {
+   "id": "n36",
+   "kind": "question",
+   "record": "decision",
+   "present": true,
+   "expect_found": [
+    "i:01M7GA82Q3ER7TCF4QAKTCSQBB"
+   ],
+   "stale_found": [],
+   "search": {
+    "rank": 3,
+    "rank_any": 3,
+    "stale_rank": null,
+    "stale_above": false,
+    "n": 20,
+    "wall_ms": 61,
+    "degraded": false
+   },
+   "prompt": {
+    "pos": 3,
+    "pos_any": 3,
+    "n_items": 5,
+    "needle": true,
+    "tokens": 478,
+    "collect_ms": 98.98,
+    "wall_ms": 112
+   }
+  },
+  {
+   "id": "n37",
+   "kind": "question",
+   "record": "discovery",
+   "present": true,
+   "expect_found": [
+    "i:01M8Q7BB2FE70AB567T7W2HJAJ"
+   ],
+   "stale_found": [],
+   "search": {
+    "rank": 2,
+    "rank_any": 2,
+    "stale_rank": null,
+    "stale_above": false,
+    "n": 20,
+    "wall_ms": 57,
+    "degraded": false
+   },
+   "prompt": {
+    "pos": null,
+    "pos_any": null,
+    "n_items": 3,
+    "needle": false,
+    "tokens": 281,
+    "collect_ms": 82.18,
+    "wall_ms": 86
+   }
+  },
+  {
+   "id": "n38",
+   "kind": "question",
+   "record": "experiment",
+   "present": true,
+   "expect_found": [
+    "i:01M8NE4SVEE0Z93MF8PK5G9BA3"
+   ],
+   "stale_found": [],
+   "search": {
+    "rank": 1,
+    "rank_any": 1,
+    "stale_rank": null,
+    "stale_above": false,
+    "n": 20,
+    "wall_ms": 45,
+    "degraded": false
+   },
+   "prompt": {
+    "pos": 1,
+    "pos_any": 1,
+    "n_items": 3,
+    "needle": true,
+    "tokens": 294,
+    "collect_ms": 73.29,
+    "wall_ms": 91
+   }
+  },
+  {
+   "id": "n39",
+   "kind": "task",
+   "record": "gotcha",
+   "present": true,
+   "expect_found": [
+    "i:01M8T8163DE89BH2AZ985064GB"
+   ],
+   "stale_found": [],
+   "search": {
+    "rank": 1,
+    "rank_any": 1,
+    "stale_rank": null,
+    "stale_above": false,
+    "n": 20,
+    "wall_ms": 60,
+    "degraded": false
+   },
+   "prompt": {
+    "pos": 1,
+    "pos_any": 1,
+    "n_items": 3,
+    "needle": false,
+    "tokens": 311,
+    "collect_ms": 83.56,
+    "wall_ms": 107
+   }
+  },
+  {
+   "id": "n40",
+   "kind": "identifier",
+   "record": "gotcha",
+   "present": true,
+   "expect_found": [
+    "i:01M8T99BYTECTAQ59T537PZ7HR"
+   ],
+   "stale_found": [],
+   "search": {
+    "rank": 1,
+    "rank_any": 1,
+    "stale_rank": null,
+    "stale_above": false,
+    "n": 20,
+    "wall_ms": 65,
+    "degraded": false
+   },
+   "prompt": {
+    "pos": 1,
+    "pos_any": 1,
+    "n_items": 3,
+    "needle": false,
+    "tokens": 319,
+    "collect_ms": 85.11,
+    "wall_ms": 101
+   }
+  },
+  {
+   "id": "n41",
+   "kind": "task",
+   "record": "gotcha",
+   "present": true,
+   "expect_found": [
+    "i:01M8TS5FAQEB9SVB41ZMYF1NKA"
+   ],
+   "stale_found": [],
+   "search": {
+    "rank": 1,
+    "rank_any": 1,
+    "stale_rank": null,
+    "stale_above": false,
+    "n": 19,
+    "wall_ms": 112,
+    "degraded": false
+   },
+   "prompt": {
+    "pos": 1,
+    "pos_any": 1,
+    "n_items": 1,
+    "needle": true,
+    "tokens": 108,
+    "collect_ms": 82.49,
+    "wall_ms": 105
+   }
+  },
+  {
+   "id": "n42",
+   "kind": "task",
+   "record": "gotcha",
+   "present": true,
+   "expect_found": [
+    "i:01M8VRMH5ME0WA98V0EEDMR072"
+   ],
+   "stale_found": [],
+   "search": {
+    "rank": 1,
+    "rank_any": 1,
+    "stale_rank": null,
+    "stale_above": false,
+    "n": 19,
+    "wall_ms": 77,
+    "degraded": false
+   },
+   "prompt": {
+    "pos": 2,
+    "pos_any": 2,
+    "n_items": 4,
+    "needle": true,
+    "tokens": 398,
+    "collect_ms": 116.27,
+    "wall_ms": 135
+   }
+  },
+  {
+   "id": "n43",
+   "kind": "identifier",
+   "record": "gotcha",
+   "present": true,
+   "expect_found": [
+    "i:01M8VY30P1E0X819KFS32ECFKX"
+   ],
+   "stale_found": [],
+   "search": {
+    "rank": 1,
+    "rank_any": 1,
+    "stale_rank": null,
+    "stale_above": false,
+    "n": 14,
+    "wall_ms": 56,
+    "degraded": false
+   },
+   "prompt": {
+    "pos": 1,
+    "pos_any": 1,
+    "n_items": 3,
+    "needle": false,
+    "tokens": 279,
+    "collect_ms": 64.67,
+    "wall_ms": 78
+   }
+  },
+  {
+   "id": "n44",
+   "kind": "question",
+   "record": "gotcha",
+   "present": true,
+   "expect_found": [
+    "i:01M91302BWEKYBHE78G7DXTXWQ"
+   ],
+   "stale_found": [],
+   "search": {
+    "rank": 1,
+    "rank_any": 1,
+    "stale_rank": null,
+    "stale_above": false,
+    "n": 16,
+    "wall_ms": 73,
+    "degraded": false
+   },
+   "prompt": {
+    "pos": 1,
+    "pos_any": 1,
+    "n_items": 2,
+    "needle": true,
+    "tokens": 266,
+    "collect_ms": 99.86,
+    "wall_ms": 111
+   }
+  },
+  {
+   "id": "n45",
+   "kind": "task",
+   "record": "gotcha",
+   "present": true,
+   "expect_found": [
+    "i:01M936DHBXEG5RY6AW9TP6Y42S"
+   ],
+   "stale_found": [],
+   "search": {
+    "rank": 1,
+    "rank_any": 1,
+    "stale_rank": null,
+    "stale_above": false,
+    "n": 20,
+    "wall_ms": 62,
+    "degraded": false
+   },
+   "prompt": {
+    "pos": 1,
+    "pos_any": 1,
+    "n_items": 3,
+    "needle": false,
+    "tokens": 326,
+    "collect_ms": 88.55,
+    "wall_ms": 110
+   }
+  },
+  {
+   "id": "n46",
+   "kind": "identifier",
+   "record": "gotcha",
+   "present": true,
+   "expect_found": [
+    "i:01M93FP1DTEP19XSR5RGG3KWGJ"
+   ],
+   "stale_found": [
+    "n:01M7GA13G0EWEA3ZJ3CM3WTQ3M"
+   ],
+   "search": {
+    "rank": 1,
+    "rank_any": 1,
+    "stale_rank": 14,
+    "stale_above": false,
+    "n": 19,
+    "wall_ms": 82,
+    "degraded": false
+   },
+   "prompt": {
+    "pos": 2,
+    "pos_any": 1,
+    "n_items": 3,
+    "needle": true,
+    "tokens": 352,
+    "collect_ms": 90.78,
+    "wall_ms": 93
+   }
+  },
+  {
+   "id": "n47",
+   "kind": "question",
+   "record": "decision",
+   "present": true,
+   "expect_found": [
+    "i:01M8WRH3S9EA48T3TW0YJ0ATMH"
+   ],
+   "stale_found": [
+    "i:01M7GA7F4MEHSBXX7TGBCV24A3",
+    "n:01M7G9JPKZE8QT4Q88V1KS937R"
+   ],
+   "search": {
+    "rank": 1,
+    "rank_any": 1,
+    "stale_rank": 4,
+    "stale_above": false,
+    "n": 19,
+    "wall_ms": 42,
+    "degraded": false
+   },
+   "prompt": {
+    "pos": 1,
+    "pos_any": 1,
+    "n_items": 3,
+    "needle": true,
+    "tokens": 331,
+    "collect_ms": 75.95,
+    "wall_ms": 79
+   }
+  },
+  {
+   "id": "n48",
+   "kind": "question",
+   "record": "experiment",
+   "present": true,
+   "expect_found": [
+    "i:01M8WK13KTE33AF75E0F9NYCYG"
+   ],
+   "stale_found": [
+    "i:01M8W39E0WEJ6V6MYW55XB7H4D"
+   ],
+   "search": {
+    "rank": 7,
+    "rank_any": 7,
+    "stale_rank": 2,
+    "stale_above": true,
+    "n": 16,
+    "wall_ms": 84,
+    "degraded": false
+   },
+   "prompt": {
+    "pos": null,
+    "pos_any": null,
+    "n_items": 4,
+    "needle": false,
+    "tokens": 431,
+    "collect_ms": 89.8,
+    "wall_ms": 110
+   }
+  }
+ ]
+}

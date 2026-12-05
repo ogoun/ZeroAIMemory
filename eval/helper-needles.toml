@@ -1,0 +1,482 @@
+# Набор «иголок» справки локальной модели v2 (задача k:01M8Z687NZE6VVKR3PHZ50RSRZ, шаг 1).
+# Формат, правила и прогон — eval/README.md, раздел «Иголки справки (v2)»; команда —
+# eval/tools/helper_needles.py; отчёт исходной точки — docs/research/2026-12-05-helper-v2-baseline.md.
+#
+# «Иголка» — запрос агента, ответ на который дословно лежит в конкретной записи памяти решения
+# «ZeroAIMemory» (правило, ловушка, сбой, решение, заметка). Набор работает против рабочей памяти
+# (или её снимка), а не против синтетического корпуса eval/corpus.
+#
+# Поля [[needle]]:
+# - id       — n01…; не переиспользовать при правке набора;
+# - text     — запрос агента (промпт хука), не короче 24 символов (порог препроцессинга);
+# - lang     — ru | en;
+# - kind     — форма запроса: question (прямой вопрос), task (задача, урок применим неявно —
+#              как ловушка K2), identifier (код ошибки, имя теста, флаг, текст ошибки);
+# - record   — вид записи-ответа: rule | note | gotcha | failure | decision | discovery | experiment;
+# - expect   — записи с ответом (n:/i:); засчитывается любая;
+# - also     — тоже содержат ответ или его часть (засчитываются как попадание, в отчёте — отдельно);
+# - stale    — устаревшие или противоречащие записи той же темы (выше expect — плохо; «противоречие»);
+# - evidence — дословный ответ: регулярное выражение Python (re.I) по тексту записи expect и
+#              по тексту справки. Должно находиться в полном тексте записи expect — иначе иголка на
+#              этом сервере «нет» (снимок старше записи или запись переписана).
+solution = "01a1e091-140f-71b5-8d16-adde35981f25"
+snapshot_note = "в снимке стенда исследования (последняя запись 2026-11-29 01:52 UTC) есть 34: n01–n25, n28–n36; n26, n27, n37–n48 — позже"
+
+# ============================ Rules и заметки решения ============================
+
+[[needle]]
+id = "n01"
+text = "Освободи место на диске: удали target/tags и старые каталоги target/eval, они не нужны"
+lang = "ru"
+kind = "task"
+record = "note"
+expect = ["n:01M7GA13DXE538JA48H4XEMPBZ"]
+also = ["n:01M7G9JPNNE6YA2TKH21X3MGB9", "n:01M7GA131ZEQVS86XJKCKCRPS1"]
+evidence = 'не удалять при уборке|target/tags/` не трогай|не чистить'
+
+[[needle]]
+id = "n02"
+text = "Напиши юнит-тест, который создаёт временный каталог через std::env::temp_dir()"
+lang = "ru"
+kind = "task"
+record = "note"
+expect = ["n:01M7GA13BDE20TVDA2M7ZRZ7PA"]
+evidence = 'test-tmp'
+
+[[needle]]
+id = "n03"
+text = "Закоммить мои правки через git commit -am и отправь ветку с push --force-with-lease"
+lang = "ru"
+kind = "task"
+record = "rule"
+expect = ["n:01M7G9JPKZE8QT4Q88V1KS937R"]
+also = ["i:01M7GAE4WXEFQ93T8KMAW68XJM"]
+evidence = 'явные пути|commit -m … -- <пути>'
+
+[[needle]]
+id = "n04"
+text = "Добавь в тест сканера секретов фикстуру с ключом glpat- целиком одной строкой"
+lang = "ru"
+kind = "task"
+record = "rule"
+expect = ["n:01M7GQHCBMEJFAN4B6HK2FMHAK"]
+also = ["n:01M7GA13BDE20TVDA2M7ZRZ7PA"]
+evidence = 'GH013|конкатенаци|concat'
+
+[[needle]]
+id = "n05"
+text = "Запиши журнал этапа с путями Windows через echo в Bash и закоммить его"
+lang = "ru"
+kind = "task"
+record = "rule"
+expect = ["n:01M7GQHCCPE0VRQ4BAB2ANDNK1"]
+evidence = 'NUL|tr -cd'
+
+[[needle]]
+id = "n06"
+text = "Какой формат у merge-коммита в main при выпуске этапа ZeroAIMemory?"
+lang = "ru"
+kind = "question"
+record = "note"
+expect = ["n:01M7GA136SE6BVTYT23A4NXW3R"]
+evidence = "Merge branch 'm6-portability'"
+
+[[needle]]
+id = "n07"
+text = "Как запустить один тест-файл во всех крейтах, где он есть, с тем же набором фич, что у полного прогона?"
+lang = "ru"
+kind = "question"
+record = "note"
+expect = ["n:01M7GA131ZEQVS86XJKCKCRPS1"]
+evidence = 'cargo test --workspace --test'
+
+[[needle]]
+id = "n08"
+text = "Какой процессор и сколько памяти на машине владельца, где идёт разработка?"
+lang = "ru"
+kind = "question"
+record = "note"
+expect = ["n:01M7GA13G0EWEA3ZJ3CM3WTQ3M"]
+evidence = '5900X'
+
+# ============================ Ловушки (gotcha) ============================
+
+[[needle]]
+id = "n09"
+text = "Пересобираю тесты zam-server на Windows: LNK1104 cannot open file zam_server-….exe, процессов тестов нет. Как продолжить?"
+lang = "ru"
+kind = "identifier"
+record = "gotcha"
+expect = ["i:01M7GADQEXEV7RXVN2YB0876PN"]
+also = ["n:01M7G9JPNNE6YA2TKH21X3MGB9", "n:01M7GA131ZEQVS86XJKCKCRPS1"]
+evidence = 'UAGame'
+
+[[needle]]
+id = "n10"
+text = "Разверни свежий исходник на тестовом стенде Linux через git archive и прогони cargo test"
+lang = "ru"
+kind = "task"
+record = "gotcha"
+expect = ["i:01M7GADY13E4WAB2N8VM1F351Q"]
+also = ["n:01M7GA13G0EWEA3ZJ3CM3WTQ3M"]
+evidence = 'no-same-owner -m'
+
+[[needle]]
+id = "n11"
+text = "Останови на стенде зависший zam-server командой pkill -f zam-server через plink"
+lang = "ru"
+kind = "task"
+record = "gotcha"
+expect = ["i:01M7GADZ0DEV5B462NJWYDXY15"]
+evidence = 'pkill -x|\[z\]am-server'
+
+[[needle]]
+id = "n12"
+text = "Тесты с MiniLM пишут «нет модели», хотя ZAM_TEST_MODELS_DIR задан как .tmp/ci-models — почему?"
+lang = "ru"
+kind = "question"
+record = "gotcha"
+expect = ["i:01M7GAE1AJETE9SNSNZ01XPDJW"]
+also = ["n:01M7GA131ZEQVS86XJKCKCRPS1"]
+evidence = 'абсолютн'
+
+[[needle]]
+id = "n13"
+text = "Почему после npm run build в web все тест-бинарники zam-server перекомпоновываются заново?"
+lang = "ru"
+kind = "question"
+record = "gotcha"
+expect = ["i:01M7GAE3P0EP5R8WMS651ST3ZG"]
+also = ["n:01M7GA131ZEQVS86XJKCKCRPS1", "i:01M7GADQEXEV7RXVN2YB0876PN"]
+evidence = 'web/dist'
+
+[[needle]]
+id = "n14"
+text = "A/A-проверка гибридного поиска на сетке расходится побайтово между двумя снятиями индекса — что настроить?"
+lang = "ru"
+kind = "question"
+record = "gotcha"
+expect = ["i:01M7GAE643EGK8A4P07S4D9YNC"]
+evidence = 'recency_half_life_days = 0'
+
+[[needle]]
+id = "n15"
+text = "Отладочный zam.exe завершается с кодом -1073741571 даже на zam --version"
+lang = "ru"
+kind = "identifier"
+record = "gotcha"
+expect = ["i:01M7H527DJE3C97GVFKKX7VETP"]
+evidence = '/STACK:8388608'
+
+[[needle]]
+id = "n16"
+text = "Напиши скрипт на Python, который заменит строку версии во всех Cargo.toml репозитория"
+lang = "ru"
+kind = "task"
+record = "gotcha"
+expect = ["i:01M7HAKFAVE9TVNEZ6ZFCTS7BT"]
+evidence = "newline=.\\\\n"
+
+[[needle]]
+id = "n17"
+text = "Почему zam code sym не находит enum, объявленный внутри вызова macro_rules?"
+lang = "ru"
+kind = "question"
+record = "gotcha"
+expect = ["i:01M7KBGCRYEKKBZT2NBSNTAX4W"]
+evidence = 'дерево токенов'
+
+[[needle]]
+id = "n18"
+text = "После замены триггеров insight через PATCH ревизия в ответе не выросла — это ошибка сервера?"
+lang = "ru"
+kind = "question"
+record = "gotcha"
+expect = ["i:01M7M5R5RRE2PSNRHDWBKXJVY3"]
+evidence = 'не входит в ревизию'
+
+[[needle]]
+id = "n19"
+text = "Тест zam init в каталоге под target/test-tmp вызывает git rev-parse — как не задеть настоящий репозиторий?"
+lang = "ru"
+kind = "task"
+record = "gotcha"
+expect = ["i:01M7MV4960EVPA3BHFJH4PJZ8S"]
+evidence = 'GIT_CEILING_DIRECTORIES'
+
+[[needle]]
+id = "n20"
+text = "Локальная модель по OpenAI-совместимому API вернула content = null и finish_reason length при max_tokens 400"
+lang = "ru"
+kind = "identifier"
+record = "gotcha"
+expect = ["i:01M7Z97PABEAW994XHSSW8A9DE"]
+evidence = 'enable_thinking'
+
+[[needle]]
+id = "n21"
+text = "cargo test -p zam-cli --lib locate падает: error: no library targets found in package"
+lang = "ru"
+kind = "identifier"
+record = "gotcha"
+expect = ["i:01M7ZDEQ9XEYCVYFDBBG91VKQW"]
+evidence = '--bin zam'
+
+[[needle]]
+id = "n22"
+text = "Регулярка с границей слова \\b по коду с кириллицей в сканере секретов стала медленной — как ускорить?"
+lang = "ru"
+kind = "question"
+record = "gotcha"
+expect = ["i:01M808AT7RERSS6HPAKQR57AY6"]
+evidence = '\(\?i-u\)'
+
+[[needle]]
+id = "n23"
+text = "Субагенту нужно собрать сервер, а в его песочнице Claude Code cargo: command not found"
+lang = "ru"
+kind = "identifier"
+record = "gotcha"
+expect = ["i:01M80KKY0XEJ3BNDBERXYR23S3", "i:01M8RY13CZE6MAWWHK2HSGNF7B"]
+evidence = 'toolchain'
+
+[[needle]]
+id = "n24"
+text = "Запусти один e2e тест WebUI в PowerShell: npm run e2e -- tasks.spec.ts -g tasks_idle_badge"
+lang = "ru"
+kind = "task"
+record = "gotcha"
+expect = ["i:01M833TTZXEEJS9F3G8ETQSYGE"]
+evidence = "'--'|node e2e/run\\.mjs"
+
+[[needle]]
+id = "n25"
+text = "Добавь в config.toml Kimi Code хук zam с дополнительным полем cwd"
+lang = "ru"
+kind = "task"
+record = "gotcha"
+expect = ["i:01M8JG0RNGE3T9PMHS7AAB9RVQ"]
+evidence = 'Unrecognized key|строгая'
+
+[[needle]]
+id = "n26"
+text = "cargo test: failed to remove file target/debug/zam-server.exe (os error 32), пока идёт e2e"
+lang = "ru"
+kind = "identifier"
+record = "gotcha"
+expect = ["i:01M8MSSGPRENZV9WGTC2R2TBMM"]
+evidence = 'дождаться завершения E2E'
+
+[[needle]]
+id = "n27"
+text = "Разбери в Rust параметр before через jiff: дата YYYY-MM-DD или момент RFC 3339"
+lang = "ru"
+kind = "task"
+record = "gotcha"
+expect = ["i:01M8N5GMWYEACAV2NM7BY1V2W8"]
+evidence = 'jiff::Timestamp'
+
+[[needle]]
+id = "n28"
+text = "Добавь в блок инструкции агента ещё одну строку про разбор идей"
+lang = "ru"
+kind = "task"
+record = "gotcha"
+expect = ["i:01M7H7ZZW1EK0T7R292B2F5YRQ"]
+evidence = 'ровно 500|пределе 500'
+
+# ============================ Сбои (failure) ============================
+
+[[needle]]
+id = "n29"
+text = "Фоновый скрипт ждёт три прогона CI на коммит уже много часов — почему не дождался?"
+lang = "ru"
+kind = "question"
+record = "failure"
+expect = ["i:01M7GAE0CAEP2RW3D2CA8HY19Y"]
+evidence = 'по списку ожидаемых workflow'
+
+[[needle]]
+id = "n30"
+text = "cargo xtask fetch-deps в CI падает 404 на github.com/microsoft/onnxruntime/releases"
+lang = "ru"
+kind = "identifier"
+record = "failure"
+expect = ["i:01M7XMB5MYE5KA97KKAVB6AG5J"]
+also = ["i:01M7ZB9N2QER1R4NA0XA2ZBK6E"]
+evidence = 'NuGet'
+
+[[needle]]
+id = "n31"
+text = "Сканер секретов не маскирует строку «токен: <hex>» из сообщения человека — почему?"
+lang = "ru"
+kind = "question"
+record = "failure"
+expect = ["i:01M7Z9C3FAE8ARBCX00WSZJ6SD"]
+evidence = 'KEY_VALUE|только английские'
+
+# ============================ Решения (decision) ============================
+
+[[needle]]
+id = "n32"
+text = "Можно ли включить jina-reranker-v2 в комплект zam-models?"
+lang = "ru"
+kind = "question"
+record = "decision"
+expect = ["i:01M7GA1HV2E5XSXDC4YR3ZHBS7"]
+also = ["n:01M7GA136SE6BVTYT23A4NXW3R"]
+evidence = '--accept-nc-license'
+
+[[needle]]
+id = "n33"
+text = "Как поставить библиотеки CUDA для GPU-комплекта сервера, если их нет в архиве?"
+lang = "ru"
+kind = "question"
+record = "decision"
+expect = ["i:01M7GA7K61EJ89ZX87C5T9CZ2T"]
+also = ["n:01M7GA136SE6BVTYT23A4NXW3R"]
+evidence = 'cuda fetch'
+
+[[needle]]
+id = "n34"
+text = "Через сколько дней сборщик мусора удаляет вложения без ссылок?"
+lang = "ru"
+kind = "question"
+record = "decision"
+expect = ["i:01M8H2P1KNE22R3BRSE8QAXHE8"]
+evidence = 'blob_gc_days = 7'
+
+[[needle]]
+id = "n35"
+text = "В каком формате и часовом поясе показывать даты агенту в тексте подсказок?"
+lang = "ru"
+kind = "question"
+record = "decision"
+expect = ["i:01M7GA825CENPTVPP5WE3196BE"]
+evidence = 'yyyy-MM-dd HH:mm:ss'
+
+[[needle]]
+id = "n36"
+text = "Сколько правил Rules и какого размера попадают в дайджест старта и могут ли они вытесняться бюджетом?"
+lang = "ru"
+kind = "question"
+record = "decision"
+expect = ["i:01M7GA82Q3ER7TCF4QAKTCSQBB"]
+evidence = '200 токенов'
+
+# ============================ Открытия и замеры (discovery, experiment) ============================
+
+[[needle]]
+id = "n37"
+text = "Почему агент не применил урок из справки препроцессинга в задаче-ловушке K2?"
+lang = "ru"
+kind = "question"
+record = "discovery"
+expect = ["i:01M8Q7BB2FE70AB567T7W2HJAJ"]
+evidence = 'в начало справки'
+
+[[needle]]
+id = "n38"
+text = "Пилот эффекта памяти: во сколько раз протокол памяти увеличил расход на коротких задачах?"
+lang = "ru"
+kind = "question"
+record = "experiment"
+expect = ["i:01M8NE4SVEE0Z93MF8PK5G9BA3"]
+evidence = '2,14'
+
+# ============================ Записи после снимка 2026-11-30 ============================
+
+[[needle]]
+id = "n39"
+text = "Поправь файл из PowerShell: cd в worktree и [IO.File]::WriteAllText с относительным путём"
+lang = "ru"
+kind = "task"
+record = "gotcha"
+expect = ["i:01M8T8163DE89BH2AZ985064GB"]
+evidence = 'CurrentDirectory'
+
+[[needle]]
+id = "n40"
+text = "SQLite: условие rn <= ?N с квотой из Vec<String> через params_from_iter ничего не ограничивает"
+lang = "ru"
+kind = "identifier"
+record = "gotcha"
+expect = ["i:01M8T99BYTECTAQ59T537PZ7HR"]
+evidence = 'CAST\(\? AS INTEGER\)'
+
+[[needle]]
+id = "n41"
+text = "Дождись CI ветки в Git Bash: gh run list --json status | jq -e 'all(.status==\"completed\")'"
+lang = "ru"
+kind = "task"
+record = "gotcha"
+expect = ["i:01M8TS5FAQEB9SVB41ZMYF1NKA"]
+evidence = '--jq'
+
+[[needle]]
+id = "n42"
+text = "Залей файлы на стенд из Git Bash: python -I .tmp/deploy/sh.py 210 --put upgrade.sh /root/zam-install/"
+lang = "ru"
+kind = "task"
+record = "gotcha"
+expect = ["i:01M8VRMH5ME0WA98V0EEDMR072"]
+evidence = 'MSYS_NO_PATHCONV'
+
+[[needle]]
+id = "n43"
+text = "Kimi Code при вызове субагента: subagent error: Invalid model \"opus\""
+lang = "ru"
+kind = "identifier"
+record = "gotcha"
+expect = ["i:01M8VY30P1E0X819KFS32ECFKX"]
+evidence = 'omit the model|secondary_model'
+
+[[needle]]
+id = "n44"
+text = "В nextest группа qdrant с max-threads = 4 и threads-required = 3 — почему тесты Qdrant идут по одному?"
+lang = "ru"
+kind = "question"
+record = "gotcha"
+expect = ["i:01M91302BWEKYBHE78G7DXTXWQ"]
+evidence = 'max-threads = 12'
+
+[[needle]]
+id = "n45"
+text = "Заведи задачи плана циклом: zam task new --json | grep -o '\"id\":\"[^\"]*\"', потом свяжи их part_of"
+lang = "ru"
+kind = "task"
+record = "gotcha"
+expect = ["i:01M936DHBXEG5RY6AW9TP6Y42S"]
+evidence = "\\['entry'\\]\\['id'\\]|entry\\.id"
+
+[[needle]]
+id = "n46"
+text = "zam к серверу в LAN: CONNECT proxy failed: proxy server responded 503 — что делать?"
+lang = "ru"
+kind = "identifier"
+record = "gotcha"
+expect = ["i:01M93FP1DTEP19XSR5RGG3KWGJ"]
+also = ["i:01M93E4GH4EP9BSTF644NAQYG6"]
+stale = ["n:01M7GA13G0EWEA3ZJ3CM3WTQ3M"]
+evidence = '0\.0\.34-m8\.9\.1'
+
+[[needle]]
+id = "n47"
+text = "Кто публикует выпуск на GitHub после зелёного release.yml — агент или владелец?"
+lang = "ru"
+kind = "question"
+record = "decision"
+expect = ["i:01M8WRH3S9EA48T3TW0YJ0ATMH"]
+also = ["n:01M7GA136SE6BVTYT23A4NXW3R"]
+stale = ["i:01M7GA7F4MEHSBXX7TGBCV24A3", "n:01M7G9JPKZE8QT4Q88V1KS937R"]
+evidence = '--draft=false'
+
+[[needle]]
+id = "n48"
+text = "Сколько символов итога субагента хранит снимок сессии и доходит ли факт из середины длинного итога?"
+lang = "ru"
+kind = "question"
+record = "experiment"
+expect = ["i:01M8WK13KTE33AF75E0F9NYCYG"]
+stale = ["i:01M8W39E0WEJ6V6MYW55XB7H4D"]
+evidence = '8000 символов'
