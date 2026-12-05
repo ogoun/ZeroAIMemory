@@ -423,10 +423,21 @@ fn bin_exe(bin_path: &str) -> &str {
     }
 }
 
-/// Имя службы SCM, чей `binPath` запускает `exe` (M8.10 §10.2: `doctor acl:*` — только у
-/// установленной службы). Перечисление служб Win32 (`EnumServicesStatusExW`) и их `binPath`
-/// (`QueryServiceConfigW`); не нашлась или SCM недоступен — `None`.
-pub fn installed_for(exe: &Path) -> Option<String> {
+/// Путь после `--config` в командной строке `binPath` (в кавычках или до пробела).
+fn bin_config(bin_path: &str) -> Option<PathBuf> {
+    let rest = bin_path.split_once(" --config ")?.1.trim_start();
+    let word = match rest.strip_prefix('"') {
+        Some(q) => q.split('"').next().unwrap_or(q),
+        None => rest.split(' ').next().unwrap_or(rest),
+    };
+    (!word.is_empty()).then(|| PathBuf::from(word))
+}
+
+/// Служба SCM, чей `binPath` запускает `exe` (M8.10 §10.2: `doctor acl:*` — только у
+/// установленной службы), с `--config` её `binPath`. Перечисление служб Win32
+/// (`EnumServicesStatusExW`) и их `binPath` (`QueryServiceConfigW`); не нашлась или SCM
+/// недоступен — `None`.
+pub fn installed_for(exe: &Path) -> Option<super::Installed> {
     use windows::Win32::System::Services::{
         CloseServiceHandle, ENUM_SERVICE_STATUS_PROCESSW, EnumServicesStatusExW, OpenSCManagerW,
         OpenServiceW, QUERY_SERVICE_CONFIGW, QueryServiceConfigW, SC_ENUM_PROCESS_INFO,
@@ -506,7 +517,10 @@ pub fn installed_for(exe: &Path) -> Option<String> {
             }
             let bin = (*cfg).lpBinaryPathName.to_string().unwrap_or_default();
             if bin_exe(&bin).to_lowercase() == want {
-                found = Some(String::from_utf16_lossy(&n[..n.len() - 1]));
+                found = Some(super::Installed {
+                    name: String::from_utf16_lossy(&n[..n.len() - 1]),
+                    config: bin_config(&bin),
+                });
                 break;
             }
         }
@@ -977,6 +991,18 @@ mod tests {
             r"C:\Program Files\Z\zam-server.exe"
         );
         assert_eq!(bin_exe(r"C:\Windows\x.exe -k netsvcs"), r"C:\Windows\x.exe");
+        // рецензия T4, Minor 10: `doctor` без `--config` берёт конфигурацию службы
+        assert_eq!(
+            bin_config(
+                r#""C:\Program Files\Z\zam-server.exe" service run --config "C:\a b\c.toml""#
+            ),
+            Some(PathBuf::from(r"C:\a b\c.toml"))
+        );
+        assert_eq!(
+            bin_config(r"C:\Z\zam-server.exe service run --config C:\c.toml"),
+            Some(PathBuf::from(r"C:\c.toml"))
+        );
+        assert_eq!(bin_config(r"C:\Windows\x.exe -k netsvcs"), None);
         assert!(installed_for(Path::new(r"C:\нет\zam-server.exe")).is_none());
         assert!(!installed("zam-server-test-not-registered"));
         assert!(

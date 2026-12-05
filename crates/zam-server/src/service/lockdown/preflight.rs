@@ -1,12 +1,12 @@
 //! Предпроверки `service install` (§10.1 п. 1) — только чтение: отказы (ссылки, жёсткие
-//! ссылки наружу, запрещённые корни) и предупреждения с причиной режима без кнопки.
+//! ссылки наружу, запрещённые корни) и предупреждения с прогнозом режима без кнопки.
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use super::targets::{other_dirs, own_policy, root_ok};
 use super::{
-    Target, WRITE_TEXT, ancestor_issue, ancestors, existing, fs_text, in_profile_of, inside,
-    is_reparse, key, names, profile_text, same, walk,
+    Target, ancestor_issue, ancestors, created_issue, existing, fs_text, in_profile_in, inside,
+    is_reparse, key, link_trees, outside_names, outside_text, profile_text, same, walk,
 };
 use crate::vault::acl;
 
@@ -17,14 +17,27 @@ pub struct Preflight {
     pub warnings: Vec<String>,
     /// Отказы: ничего не меняется.
     pub refusals: Vec<String>,
-    /// Причина режима без кнопки обновления после установки (профиль, ФС без ACL, предки).
+    /// Прогноз режима без кнопки обновления после установки — условия `no_button_reason` по
+    /// установке, данным и конфигурации (профиль, том без прав, предок с чужой записью, в том
+    /// числе каталог, который будет создан), кроме чужой записи самих целей: её исправит
+    /// `service install` (рецензия T4, Minor 2).
     pub no_button: Option<String>,
 }
 
-/// Причина режима без кнопки — с приоритетом: профиль, ФС, чужая запись.
-fn rank(no_button: &mut Option<(u8, String)>, r: u8, text: String) {
-    if no_button.as_ref().is_none_or(|(have, _)| r < *have) {
-        *no_button = Some((r, text));
+/// Прогноз режима без кнопки: приоритет `rank` (профиль, том, предок), среди предков — самый
+/// верхний (`depth` — число частей пути: его исправление снимает и унаследованное ниже).
+#[derive(Default)]
+struct Forecast(Option<(u8, usize, String)>);
+
+impl Forecast {
+    fn offer(&mut self, rank: u8, depth: usize, text: String) {
+        if self
+            .0
+            .as_ref()
+            .is_none_or(|(r, d, _)| (rank, depth) < (*r, *d))
+        {
+            self.0 = Some((rank, depth, text));
+        }
     }
 }
 
@@ -67,22 +80,10 @@ pub(super) fn tree_links(root: &Path, skip: &[PathBuf], trees: &[PathBuf]) -> Ve
                 "{} — ссылка (точка повторной обработки)",
                 p.display()
             ));
-        } else if md.is_file() && acl::link_count(p).is_ok_and(|n| n > 1) {
-            match acl::link_names(p) {
-                Ok(all) => {
-                    let outside: Vec<String> = all
-                        .iter()
-                        .filter(|n| !trees.iter().any(|t| inside(n, t)))
-                        .map(|n| n.display().to_string())
-                        .collect();
-                    if !outside.is_empty() {
-                        out.push(format!(
-                            "{} — жёсткая ссылка за пределами дерева: {}",
-                            p.display(),
-                            outside.join(", ")
-                        ));
-                    }
-                }
+        } else if md.is_file() {
+            match outside_names(p, trees) {
+                Ok(names) if !names.is_empty() => out.push(outside_text(p, &names)),
+                Ok(_) => {}
                 Err(e) => out.push(format!("{}: имена жёсткой ссылки: {e}", p.display())),
             }
         }
@@ -106,16 +107,9 @@ pub(super) fn preflight_in(
     me: Option<&str>,
 ) -> Preflight {
     let mut p = Preflight::default();
-    let mut no_button: Option<(u8, String)> = None;
+    let mut forecast = Forecast::default();
     // итоговые пути корней: имена жёстких ссылок — настоящие пути тома
-    let trees: Vec<PathBuf> = targets
-        .iter()
-        .filter(|t| t.sddl.is_some())
-        .flat_map(|t| {
-            let fin = acl::final_path(&t.path).ok();
-            std::iter::once(t.path.clone()).chain(fin)
-        })
-        .collect();
+    let trees = link_trees(targets);
     let mut seen = HashSet::new();
     for t in targets {
         if t.sddl.is_some()
@@ -124,15 +118,15 @@ pub(super) fn preflight_in(
             p.refusals.push(format!("{}: {why}", t.part.noun()));
             continue;
         }
-        let fin = acl::final_path(&t.path).ok();
-        if in_profile_of(&t.path, profiles)
-            || fin.as_deref().is_some_and(|f| in_profile_of(f, profiles))
-        {
+        let update = t.part.update();
+        if in_profile_in(&t.path, profiles) {
             let text = profile_text(&t.path);
             if seen.insert("profile".to_string()) {
                 p.warnings.push(text.clone());
             }
-            rank(&mut no_button, 0, text);
+            if update {
+                forecast.offer(0, 0, text);
+            }
         }
         if let Some(e) = existing(&t.path)
             && let Ok(false) = acl::persistent_acls(e)
@@ -142,25 +136,38 @@ pub(super) fn preflight_in(
             if seen.insert(format!("fs:{}", key(&root).display())) {
                 p.warnings.push(text.clone());
             }
-            rank(&mut no_button, 1, text);
+            if update {
+                forecast.offer(1, 0, text);
+            }
         }
         for a in ancestors(&t.path, &other_dirs(targets, t)) {
             if !seen.insert(format!("anc:{}", key(&a).display())) {
                 continue;
             }
-            let issue = match acl::security(&a) {
-                Ok(s) => {
-                    ancestor_issue(&s, me).map(|w| format!("доступен на запись {}", names(&w)))
-                }
-                Err(e) => Some(format!("права не прочитаны: {e}")),
-            };
-            if let Some(why) = issue {
-                p.warnings.push(format!(
-                    "предок пути «{}» {}: {why} — его могут переименовать и подменить",
-                    t.part.noun(),
+            let text = match acl::security(&a) {
+                Ok(s) => ancestor_issue(&s, me).map(|i| i.text(&a)),
+                Err(e) => Some(format!(
+                    "каталог-предок {}: права не прочитаны: {e}",
                     a.display()
-                ));
-                rank(&mut no_button, 2, WRITE_TEXT.to_string());
+                )),
+            };
+            if let Some(text) = text {
+                p.warnings.push(format!("{}: {text}", t.part.noun()));
+                if update {
+                    forecast.offer(2, a.components().count(), text);
+                }
+            }
+        }
+        // §10.1 п. 3: каталог цели создаётся вместе с недостающими предками — они унаследуют
+        // записи существующего родителя (рецензия T4, Important 2)
+        if t.sddl.is_some()
+            && t.part.dir()
+            && let Some((first, text)) = created_issue(&t.path, me)
+            && seen.insert(format!("new:{}", key(&first).display()))
+        {
+            p.warnings.push(format!("{}: {text}", t.part.noun()));
+            if update {
+                forecast.offer(2, first.components().count(), text);
             }
         }
         if !t.path.exists() {
@@ -180,16 +187,16 @@ pub(super) fn preflight_in(
             p.refusals.push(text);
             continue;
         }
-        if let Some(f) = &fin
-            && !same(f, &t.path)
+        if let Ok(f) = acl::final_path(&t.path)
+            && !same(&f, &t.path)
         {
+            // как в проверке (§10.2): итоговый путь — предупреждение, не причина режима
             p.warnings.push(format!(
                 "{} {}: итоговый путь после ссылок — {}",
                 t.part.noun(),
                 t.path.display(),
                 f.display()
             ));
-            rank(&mut no_button, 2, WRITE_TEXT.to_string());
         }
         if t.sddl.is_none() || root_ok(t, owner) {
             continue;
@@ -197,22 +204,12 @@ pub(super) fn preflight_in(
         if t.part.dir() {
             p.refusals
                 .extend(tree_links(&t.path, &own_policy(targets, t), &trees));
-        } else if acl::link_count(&t.path).is_ok_and(|n| n > 1) {
-            let outside: Vec<String> = acl::link_names(&t.path)
-                .unwrap_or_default()
-                .iter()
-                .filter(|n| !trees.iter().any(|r| inside(n, r)))
-                .map(|n| n.display().to_string())
-                .collect();
-            if !outside.is_empty() {
-                p.refusals.push(format!(
-                    "{} — жёсткая ссылка за пределами дерева: {}",
-                    t.path.display(),
-                    outside.join(", ")
-                ));
-            }
+        } else if let Ok(names) = outside_names(&t.path, &trees)
+            && !names.is_empty()
+        {
+            p.refusals.push(outside_text(&t.path, &names));
         }
     }
-    p.no_button = no_button.map(|(_, t)| t);
+    p.no_button = forecast.0.map(|(_, _, t)| t);
     p
 }

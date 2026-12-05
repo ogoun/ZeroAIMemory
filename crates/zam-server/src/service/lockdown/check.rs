@@ -7,11 +7,12 @@ use std::path::{Path, PathBuf};
 use super::preflight::tree_links;
 use super::targets::{other_dirs, own_policy, update_targets};
 use super::{
-    Part, Target, ancestor_issue, ancestors, existing, fs_text, in_profile, in_profile_of, inside,
-    is_reparse, key, names, profile_text, same, walk, write_text,
+    Part, Target, ancestor_issue, ancestors, existing, explicit_grant, fs_text, in_profile_in,
+    in_profile_of, inside, is_reparse, key, link_trees, names, profile_text, same, walk,
+    write_text,
 };
 use crate::config::ServerConfig;
-use crate::vault::acl::{self, INHERITED, Security};
+use crate::vault::acl::{self, Security};
 
 /// Сколько примеров показывает строка проверки обхода.
 const FIRST: usize = 5;
@@ -24,6 +25,11 @@ pub struct Finding {
     pub path: PathBuf,
     /// `error` — чужая запись или недоверенный владелец; иначе `warn`.
     pub error: bool,
+    /// Объект — предок цели: `service install` его не меняет, текст — полный, с путём и
+    /// действием (`ancestor_text`; рецензия T4, Important 2).
+    pub ancestor: bool,
+    /// Права не прочитаны: нет доступа (неповышенный процесс после `service install`).
+    pub denied: bool,
     /// Для человека: «доступен на запись <учётные записи>» и т. п.
     pub text: String,
 }
@@ -77,7 +83,11 @@ fn objects(t: &Target) -> Vec<PathBuf> {
 
 /// Владелец и записи объекта `s`: недоверенный владелец и чужая запись — «доступен на запись»
 /// (владелец меняет DACL), чужое чтение (`readers`) — «доступен на чтение».
-fn object_issues(s: &Security, me: Option<&str>, readers: bool) -> (Vec<String>, Vec<String>) {
+pub(super) fn object_issues(
+    s: &Security,
+    me: Option<&str>,
+    readers: bool,
+) -> (Vec<String>, Vec<String>) {
     let trusted = |sid: &str| acl::trusted_owner(sid) || me == Some(sid);
     let mut write = Vec::new();
     if !trusted(&s.owner) {
@@ -103,54 +113,72 @@ fn object_issues(s: &Security, me: Option<&str>, readers: bool) -> (Vec<String>,
     (write, read)
 }
 
-/// Проверка прав целей (§10.2, `doctor`): корень (и файлы установки), его наследуемые записи,
-/// предки; `full` — обход дерева со ссылками. Чужая запись или недоверенный владелец — `error`
-/// (у ключа — предупреждение: его каталог не меняется), чужое чтение конфигурации, данных,
-/// копий и ключа — предупреждение. Нет объекта — нет замечаний.
-pub fn check(targets: &[Target], full: bool) -> Vec<Finding> {
-    check_with(targets, full, Trust::Admins)
+/// Ошибка чтения прав — нет доступа.
+fn denied(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::PermissionDenied
 }
 
-/// [`check`] с доверием `trust`: сначала объекты всех целей, затем предки и обход (первое
-/// замечание — о самом объекте, а не о предке).
+/// Проверка прав целей (§10.2, `doctor`): корень (и файлы установки), его наследуемые записи,
+/// предки; `full` — обход дерева со ссылками. Чужая запись или недоверенный владелец — `error`
+/// (и у файла ключа; у предков ключа вне данных — предупреждение: §10.1 их только проверяет),
+/// чужое чтение конфигурации, данных, копий и ключа — предупреждение. Корень цели — ссылка:
+/// права читались бы у самой ссылки, а не у каталога, — `error`. Нет объекта — нет замечаний.
+pub fn check(targets: &[Target], full: bool) -> Vec<Finding> {
+    check_in(targets, full, Trust::Admins.me())
+}
+
+/// [`check`] с доверием `trust`.
 pub fn check_with(targets: &[Target], full: bool, trust: Trust) -> Vec<Finding> {
-    let me = trust.me();
+    check_in(targets, full, trust.me())
+}
+
+/// [`check`] с дополнительно доверенным SID `me`: сначала объекты всех целей, затем предки и
+/// обход (первое замечание — о самом объекте, а не о предке).
+pub(super) fn check_in(targets: &[Target], full: bool, me: Option<&str>) -> Vec<Finding> {
     let mut out = Vec::new();
-    let mut push = |part: Part, path: &Path, error: bool, text: String| {
+    let mut push = |part: Part, path: &Path, error: bool, kind: (bool, bool), text: String| {
         out.push(Finding {
             part,
             path: path.to_path_buf(),
             error,
+            ancestor: kind.0,
+            denied: kind.1,
             text,
         })
     };
+    const OBJECT: (bool, bool) = (false, false);
     for t in targets {
-        let error = t.part != Part::Key;
         for o in objects(t) {
+            if same(&o, &t.path) && acl::reparse_point(&o).unwrap_or(false) {
+                // по пути-ссылке читаются права самой ссылки (рецензия T4, Minor 3)
+                push(
+                    t.part,
+                    &o,
+                    t.part != Part::Key,
+                    OBJECT,
+                    "ссылка (точка повторной обработки): права каталога за ней не проверены — \
+                     укажите настоящий каталог (service install ссылку не закрывает)"
+                        .to_string(),
+                );
+                continue;
+            }
             let s = match acl::security(&o) {
                 Ok(s) => s,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 Err(e) => {
-                    push(t.part, &o, error, format!("права не прочитаны: {e}"));
+                    let kind = (false, denied(&e));
+                    push(t.part, &o, true, kind, format!("права не прочитаны: {e}"));
                     continue;
                 }
             };
             let (write, read) = object_issues(&s, me, t.part.private());
             if !write.is_empty() {
-                push(
-                    t.part,
-                    &o,
-                    error,
-                    format!("доступен на запись {}", names(&write)),
-                );
+                let text = format!("доступен на запись {}", names(&write));
+                push(t.part, &o, true, OBJECT, text);
             }
             if !read.is_empty() {
-                push(
-                    t.part,
-                    &o,
-                    false,
-                    format!("доступен на чтение {}", names(&read)),
-                );
+                let text = format!("доступен на чтение {}", names(&read));
+                push(t.part, &o, false, OBJECT, text);
             }
         }
     }
@@ -169,17 +197,13 @@ pub fn check_with(targets: &[Target], full: bool, trust: Trust) -> Vec<Finding> 
             // ключ в каталоге цели: каталог проверяет его цель
         } else {
             if in_profile_of(&t.path, profiles) && seen.insert(format!("p:{}", t.part.code())) {
-                push(t.part, &t.path, false, profile_text(&t.path));
+                push(t.part, &t.path, false, OBJECT, profile_text(&t.path));
             }
             if let Ok(f) = acl::final_path(&t.path)
                 && !same(&f, &t.path)
             {
-                push(
-                    t.part,
-                    &t.path,
-                    false,
-                    format!("итоговый путь после ссылок — {}", f.display()),
-                );
+                let text = format!("итоговый путь после ссылок — {}", f.display());
+                push(t.part, &t.path, false, OBJECT, text);
             }
             // у файла первый предок — его каталог (переименование подменяет файл)
             for a in ancestors(&t.path, &other_dirs(targets, t)) {
@@ -188,26 +212,22 @@ pub fn check_with(targets: &[Target], full: bool, trust: Trust) -> Vec<Finding> 
                 }
                 match acl::security(&a) {
                     Ok(s) => {
-                        if let Some(w) = ancestor_issue(&s, me) {
-                            push(
-                                t.part,
-                                &a,
-                                error,
-                                format!("предок: доступен на запись {}", names(&w)),
-                            );
+                        if let Some(i) = ancestor_issue(&s, me) {
+                            push(t.part, &a, error, (true, false), i.text(&a));
                         }
                     }
-                    Err(e) => push(
-                        t.part,
-                        &a,
-                        error,
-                        format!("предок: права не прочитаны: {e}"),
-                    ),
+                    Err(e) => {
+                        let text =
+                            format!("каталог-предок {}: права не прочитаны: {e}", a.display());
+                        push(t.part, &a, error, (true, denied(&e)), text);
+                    }
                 }
             }
         }
         if full && t.part.dir() && t.sddl.is_some() {
-            tree_findings(targets, t, me, &mut push);
+            tree_findings(targets, t, me, &mut |part, path, error, text| {
+                push(part, path, error, OBJECT, text)
+            });
         }
     }
     out
@@ -221,31 +241,22 @@ fn tree_findings(
     me: Option<&str>,
     push: &mut dyn FnMut(Part, &Path, bool, String),
 ) {
-    let trees: Vec<PathBuf> = targets
-        .iter()
-        .filter(|o| o.sddl.is_some())
-        .flat_map(|o| std::iter::once(o.path.clone()).chain(acl::final_path(&o.path).ok()))
-        .collect();
-    let links = tree_links(&t.path, &own_policy(targets, t), &trees);
+    let skip = own_policy(targets, t);
+    let links = tree_links(&t.path, &skip, &link_trees(targets));
     let mut bad: Vec<String> = Vec::new();
     let mut errors = Vec::new();
-    let _ = walk(
-        &t.path,
-        &own_policy(targets, t),
-        &mut errors,
-        &mut |p, md| {
-            if is_reparse(md) {
-                return Ok(());
+    let _ = walk(&t.path, &skip, &mut errors, &mut |p, md| {
+        if is_reparse(md) {
+            return Ok(());
+        }
+        if let Ok(s) = acl::security(p) {
+            let trusted = acl::trusted_owner(&s.owner) || me == Some(s.owner.as_str());
+            if !trusted || explicit_grant(&s.owner, &s, acl::WRITE_MASK, me) {
+                bad.push(p.display().to_string());
             }
-            if let Ok(s) = acl::security(p) {
-                let trusted = acl::trusted_owner(&s.owner) || me == Some(s.owner.as_str());
-                if !trusted || explicit_write(&s, me) {
-                    bad.push(p.display().to_string());
-                }
-            }
-            Ok(())
-        },
-    );
+        }
+        Ok(())
+    });
     for (what, list) in [
         ("ссылки и жёсткие ссылки наружу", links),
         ("недоверенный владелец или явная чужая запись", bad),
@@ -262,35 +273,21 @@ fn tree_findings(
     }
 }
 
-/// Явная разрешающая запись чужому с правом записи.
-fn explicit_write(s: &Security, me: Option<&str>) -> bool {
-    match &s.dacl {
-        None => true,
-        Some(aces) => {
-            let explicit: Vec<acl::Ace> = aces
-                .iter()
-                .filter(|a| a.flags & INHERITED == 0)
-                .cloned()
-                .collect();
-            !acl::untrusted(&s.owner, &explicit, acl::WRITE_MASK, true, me).is_empty()
-        }
-    }
-}
-
-/// Причина режима без кнопки обновления на Windows (§10.2–§10.3) для `detect_mode` и WARN при
-/// старте службы: профиль, том без прав, затем чужая запись в установку, данные, конфигурацию
-/// или их предков (доверие — учётная запись процесса, [`Trust::Process`]). `None` — кнопка есть.
-pub fn no_button_reason(
-    exe_dir: &Path,
-    config: &Path,
-    cfg: &ServerConfig,
-    name: &str,
+/// Причина режима без кнопки по целям обновления `ts` (§10.2–§10.3) — одна для
+/// `detect_mode`, WARN при старте и итога `service install`: профиль (каталог профилей
+/// `profiles`), том без прав, чужая запись самих целей — `write()` (текст с командой `service
+/// install`), затем предок с чужой записью — текст о самом верхнем таком предке (его
+/// исправление снимает и унаследованное ниже; рецензия T4, Important 2). `None` — кнопка есть.
+pub(super) fn update_reason(
+    ts: &[Target],
+    profiles: &Path,
+    me: Option<&str>,
+    write: &dyn Fn() -> String,
 ) -> Option<String> {
-    let ts = update_targets(exe_dir, config, &cfg.data_dir);
-    if let Some(t) = ts.iter().find(|t| in_profile(&t.path)) {
+    if let Some(t) = ts.iter().find(|t| in_profile_in(&t.path, profiles)) {
         return Some(profile_text(&t.path));
     }
-    for t in &ts {
+    for t in ts {
         if let Some(e) = existing(&t.path)
             && let Ok(false) = acl::persistent_acls(e)
         {
@@ -299,21 +296,40 @@ pub fn no_button_reason(
             ));
         }
     }
-    check_with(&ts, false, Trust::Process)
-        .iter()
-        .any(|f| f.error)
-        .then(|| {
-            write_text(
-                &exe_dir.join(crate::update::apply::exe_name()),
-                config,
-                name,
-            )
-        })
+    let found = check_in(ts, false, me);
+    if found.iter().any(|f| f.error && !f.ancestor) {
+        return Some(write());
+    }
+    found
+        .into_iter()
+        .filter(|f| f.error && f.ancestor)
+        .min_by_key(|f| f.path.components().count())
+        .map(|f| f.text)
+}
+
+/// Причина режима без кнопки обновления на Windows (§10.2–§10.3) для `detect_mode` и WARN при
+/// старте службы ([`update_reason`] по установке, данным и конфигурации; доверие — учётная
+/// запись процесса, [`Trust::Process`]). `None` — кнопка есть.
+pub fn no_button_reason(
+    exe_dir: &Path,
+    config: &Path,
+    cfg: &ServerConfig,
+    name: &str,
+) -> Option<String> {
+    let ts = update_targets(exe_dir, config, &cfg.data_dir);
+    update_reason(&ts, acl::profiles_dir(), Trust::Process.me(), &|| {
+        write_text(
+            &exe_dir.join(crate::update::apply::exe_name()),
+            config,
+            name,
+        )
+    })
 }
 
 /// Отказ помощника обновления на Windows (§10.2–§10.3): первое замечание об установке,
-/// `zam-server.exe`, данных, конфигурации или их предках — «помощник обновления не запущен:
-/// <объект> доступен на запись <учётная запись> — выполните <команда>». `None` — можно.
+/// `zam-server.exe`, данных, конфигурации — «помощник обновления не запущен: <объект>
+/// доступен на запись <учётная запись> — выполните <команда>»; о предке — текст предка с
+/// действием (`service install` предков не меняет). `None` — можно.
 pub fn helper_refusal(
     exe_dir: &Path,
     config: &Path,
@@ -324,9 +340,13 @@ pub fn helper_refusal(
     let f = check_with(&ts, false, Trust::Process)
         .into_iter()
         .find(|f| f.error)?;
-    let text = f.text.strip_prefix("предок: ").unwrap_or(&f.text);
-    Some(format!(
-        "помощник обновления не запущен: {} {text} — выполните {command}",
-        f.path.display()
-    ))
+    Some(if f.ancestor {
+        format!("помощник обновления не запущен: {}", f.text)
+    } else {
+        format!(
+            "помощник обновления не запущен: {} {} — выполните {command}",
+            f.path.display(),
+            f.text
+        )
+    })
 }

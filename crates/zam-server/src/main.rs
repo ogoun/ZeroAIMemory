@@ -613,11 +613,16 @@ async fn async_main(cmd: Cmd) -> anyhow::Result<()> {
             fix,
             json,
         } => {
-            // M8.10 §10.2: права установки — у службы этого exe (SCM или юнит systemd)
-            let config = opts.config.clone();
+            // M8.10 §10.2: права установки — у службы этого exe (SCM или юнит systemd); без
+            // `--config` — конфигурация службы из её командной строки (рецензия T4, Minor 10)
             let exe = std::env::current_exe().ok();
             let install_dir = exe.as_deref().and_then(|e| e.parent()).map(PathBuf::from);
-            let service = exe.as_deref().and_then(zam_server::service::installed_for);
+            let installed = exe.as_deref().and_then(zam_server::service::installed_for);
+            let config = opts
+                .config
+                .clone()
+                .or_else(|| installed.as_ref().and_then(|i| i.config.clone()));
+            let service = installed.map(|i| i.name);
             // конфигурация не прочитана — код 2 (M7.4 §7.5 п. 4)
             let cfg = match load(opts) {
                 Ok(c) => c,

@@ -1,5 +1,6 @@
 //! Тесты прав каталогов (M8.10 §10): только каталоги, созданные тестами в `target`.
 use super::apply::run;
+use super::check::{object_issues, update_reason};
 use super::preflight::preflight_in;
 use super::targets::update_targets;
 use super::*;
@@ -350,7 +351,11 @@ fn walk_resets_explicit_foreign_keeps_trusted() {
         before,
         "--print ничего не меняет"
     );
-    run(&ts, false, false, me).unwrap();
+    let lines = run(&ts, false, false, me).unwrap();
+    // рецензия T4, Minor 4: вложенная цель защищается раньше содержащей — разнос наследования
+    // от корня установки останавливается на её защищённом DACL
+    let at = |head: &str| lines.iter().position(|l| l.starts_with(head)).unwrap();
+    assert!(at("каталог данных") < at("каталог установки"), "{lines:?}");
     assert!(!dacl(&f).contains(";;;WD)"), "{}", dacl(&f));
     assert!(!acl::security(&f).unwrap().protected);
     assert_eq!(acl::sddl(&k).unwrap(), k0);
@@ -413,12 +418,10 @@ fn check_and_helper_refusal() {
     let inst = d.join("inst");
     std::fs::create_dir_all(inst.join("data")).unwrap();
     let me = acl::process_sid().unwrap();
-    acl::protect(
-        &inst,
-        "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)",
-        false,
-    )
-    .unwrap();
+    // явная запись учётной записи процесса, не `OWNER RIGHTS`: ошибка `doctor` у `inst` не
+    // зависит от владельца (повышенный процесс создаёт каталог с владельцем BA; рецензия T4,
+    // Important 1)
+    acl::protect(&inst, closed(), false).unwrap();
     let config = inst.join("config.toml");
     std::fs::write(&config, b"").unwrap();
     acl::protect(&config, "D:P(A;;FA;;;OW)(A;;FR;;;BU)", false).unwrap();
@@ -448,10 +451,298 @@ fn check_and_helper_refusal() {
             && r.contains(&au_name()),
         "{r}"
     );
-    // doctor (без доверия процессу): владелец-пользователь — ошибка
+    // doctor (без доверия процессу): явная запись пользователя — ошибка
     let f = check(&ts, false);
     assert!(
         f.iter()
             .any(|x| x.part == Part::Install && x.error && same(&x.path, &inst))
     );
+    // рецензия T4, Important 1: ошибка у `inst` не зависит от владельца — повышенный процесс
+    // (CI, F31) создаёт каталог с владельцем BUILTIN\Administrators
+    let mut s = acl::security(&inst).unwrap();
+    s.owner = acl::SID_ADMINS.to_string();
+    assert!(!object_issues(&s, None, false).0.is_empty(), "{s:?}");
+}
+
+/// Закрытый каталог теста: SYSTEM, администраторы и учётная запись процесса явной записью (не
+/// `OWNER RIGHTS`: каталог, созданный повышенным процессом, — владелец BA, — следующий прогон
+/// без повышения тоже удаляет).
+fn closed() -> &'static str {
+    static S: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    S.get_or_init(|| {
+        let me = acl::process_sid().unwrap();
+        format!("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{me})")
+    })
+}
+
+/// Граница подъёма по предкам — каталог теста `d` с закрытыми правами: предки выше (каталоги
+/// сборки, том) у машин разные.
+fn bounded(d: &Path) {
+    acl::protect(d, closed(), false).unwrap();
+    let fin = acl::final_path(d).ok();
+    TOP.with(|t| *t.borrow_mut() = std::iter::once(d.to_path_buf()).chain(fin).collect());
+}
+
+/// Каталог как корень системного тома по умолчанию: «Прошедшие проверку» создают в нём
+/// каталоги (AD), «Изменение» у них — только для наследников (IO).
+fn volume_like(dir: &Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    acl::protect(
+        dir,
+        &format!("{}(A;OICIIO;0x1301bf;;;AU)(A;;0x4;;;AU)", closed()),
+        false,
+    )
+    .unwrap();
+}
+
+/// Рецензия T4, Important 2: данные в `C:\ZeroAIMemory\data`, предок `C:\ZeroAIMemory`
+/// унаследовал «Изменение» для AU от корня тома — причина режима без кнопки и отказ помощника
+/// называют предка и действие, а не `service install` (он предков не меняет).
+#[test]
+fn ancestor_writable_reason_names_ancestor() {
+    let d = test_dir("lockdown-ancestor");
+    bounded(&d);
+    let vol = d.join("C");
+    volume_like(&vol);
+    let zam = vol.join("ZeroAIMemory");
+    std::fs::create_dir(&zam).unwrap();
+    let data = zam.join("data");
+    acl::create_dir_with(&data, closed()).unwrap();
+    let inst = d.join("inst");
+    acl::create_dir_with(&inst, closed()).unwrap();
+    let config = inst.join("config.toml");
+    std::fs::write(&config, b"").unwrap();
+    acl::protect(&config, "D:P(A;;FA;;;OW)(A;;FA;;;SY)", false).unwrap();
+    let cfg = cfg_with(data.to_str().unwrap());
+    let zam_s = zam.display().to_string();
+    let r = no_button_reason(&inst, &config, &cfg, "zam-test").unwrap();
+    assert!(
+        r.contains(&zam_s)
+            && r.contains(&au_name())
+            && r.contains("service install предков не меняет")
+            && !r.contains("выполните в консоли администратора"),
+        "{r}"
+    );
+    let h = helper_refusal(&inst, &config, &data, "CMD").unwrap();
+    assert!(
+        h.starts_with("помощник обновления не запущен: ")
+            && h.contains(&zam_s)
+            && h.contains("service install предков не меняет")
+            && !h.contains("выполните CMD"),
+        "{h}"
+    );
+}
+
+/// Рецензия T4, Important 2: промежуточный каталог, который создаст `service install`
+/// (`C:\ZeroAIMemory` для данных `C:\ZeroAIMemory\data`), унаследует «Изменение» для AU от
+/// корня тома: `--print` предупреждает заранее, после изменений — проверка созданного каталога.
+#[test]
+fn created_parent_inherits_foreign_write_warned() {
+    let d = test_dir("lockdown-created");
+    bounded(&d);
+    let vol = d.join("C");
+    volume_like(&vol);
+    let zam = vol.join("ZeroAIMemory");
+    let data = zam.join("data");
+    let inst = d.join("inst");
+    acl::create_dir_with(&inst, closed()).unwrap();
+    let ts = vec![
+        Target {
+            part: Part::Install,
+            path: inst.clone(),
+            sddl: Some(closed()),
+        },
+        Target {
+            part: Part::Data,
+            path: data.clone(),
+            sddl: Some(closed()),
+        },
+    ];
+    let me = acl::process_sid();
+    let zam_s = zam.display().to_string();
+    let warned = |lines: &[String], what: &str| {
+        lines.iter().any(|l| {
+            l.starts_with(what)
+                && l.contains(&zam_s)
+                && l.contains("service install предков не меняет")
+        })
+    };
+    let plan = run(&ts, true, false, me).unwrap();
+    assert!(warned(&plan, "предупреждение:"), "{plan:?}");
+    assert!(
+        warned(&plan, "кнопка обновления будет недоступна:"),
+        "{plan:?}"
+    );
+    assert!(!zam.exists(), "--print ничего не создаёт");
+    let lines = run(&ts, false, false, me).unwrap();
+    assert!(data.is_dir() && is_dacl(&data, closed()));
+    assert!(warned(&lines, "предупреждение:"), "{lines:?}");
+    assert!(
+        warned(&lines, "кнопка обновления будет недоступна:"),
+        "{lines:?}"
+    );
+}
+
+/// Рецензия T4, Minor 2: прогноз «кнопка будет недоступна» — те же условия, что у
+/// `no_button_reason` (установка, данные, конфигурация): открытый предок каталога моделей —
+/// только предупреждение.
+#[test]
+fn forecast_matches_no_button_reason() {
+    let d = test_dir("lockdown-forecast");
+    bounded(&d);
+    let inst = d.join("inst");
+    acl::create_dir_with(&inst, closed()).unwrap();
+    let open = d.join("open");
+    std::fs::create_dir(&open).unwrap();
+    au_modify(&open);
+    let models = open.join("models");
+    let ts = vec![
+        Target {
+            part: Part::Install,
+            path: inst.clone(),
+            sddl: Some(closed()),
+        },
+        Target {
+            part: Part::Models,
+            path: models,
+            sddl: Some(closed()),
+        },
+    ];
+    let plan = run(&ts, true, false, acl::process_sid()).unwrap();
+    assert!(
+        plan.iter()
+            .any(|l| l.starts_with("предупреждение:") && l.contains(&open.display().to_string())),
+        "{plan:?}"
+    );
+    assert!(
+        !plan.iter().any(|l| l.starts_with("кнопка обновления")),
+        "{plan:?}"
+    );
+}
+
+/// Рецензия T4, Minor 3 (поведение ОС, i:01M93QBFP6E6R92CXRXJ5B91CX): защита корня с junction
+/// внутри не разносит наследование в цель ссылки; права по пути-ссылке — права самой ссылки,
+/// поэтому корень цели — ссылка — ошибка проверки.
+#[test]
+fn protect_does_not_follow_junction() {
+    let d = test_dir("lockdown-marta");
+    let root = d.join("root");
+    let outside = d.join("outside");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let victim = outside.join("victim.txt");
+    std::fs::write(&victim, b"x").unwrap();
+    let link = root.join("link");
+    junction(&link, &outside);
+    let (o0, v0) = (acl::sddl(&outside).unwrap(), acl::sddl(&victim).unwrap());
+    acl::protect(&root, closed(), false).unwrap();
+    assert_eq!(acl::sddl(&outside).unwrap(), o0);
+    assert_eq!(acl::sddl(&victim).unwrap(), v0);
+    assert_ne!(
+        acl::security(&link).unwrap(),
+        acl::security(&outside).unwrap(),
+        "по пути-ссылке читаются права самой ссылки"
+    );
+    let t = Target {
+        part: Part::Install,
+        path: link.clone(),
+        sddl: Some(closed()),
+    };
+    let f = check_with(&[t], false, Trust::Process);
+    assert!(
+        f.iter()
+            .any(|x| x.error && same(&x.path, &link) && x.text.contains("ссылка")),
+        "{f:?}"
+    );
+    std::fs::remove_dir(&link).unwrap();
+}
+
+/// Рецензия T4, Minor 7: файл ключа вне данных — жёсткая ссылка на чужой файл: предупреждение
+/// и пропуск, DACL файла по ссылке не меняется.
+#[test]
+fn key_hardlink_outside_skipped() {
+    let d = test_dir("lockdown-key-link");
+    let inst = d.join("inst");
+    acl::create_dir_with(&inst, closed()).unwrap();
+    let keys = d.join("keys");
+    let other = d.join("other");
+    std::fs::create_dir_all(&keys).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+    let victim = other.join("victim.txt");
+    std::fs::write(&victim, b"x").unwrap();
+    acl::protect(&victim, "D:P(A;;FA;;;OW)(A;;FR;;;BU)", false).unwrap();
+    let key = keys.join("master.key");
+    std::fs::hard_link(&victim, &key).unwrap();
+    let ts = vec![
+        Target {
+            part: Part::Install,
+            path: inst.clone(),
+            sddl: Some(closed()),
+        },
+        Target {
+            part: Part::Key,
+            path: key.clone(),
+            sddl: None,
+        },
+    ];
+    let v0 = acl::sddl(&victim).unwrap();
+    let lines = run(&ts, false, false, acl::process_sid()).unwrap();
+    assert_eq!(acl::sddl(&victim).unwrap(), v0, "{lines:?}");
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains(&key.display().to_string()) && l.contains("жёсткая ссылка")),
+        "{lines:?}"
+    );
+}
+
+/// Рецензия T4, Minor 9 (F28): путь цели через junction — предупреждение «итоговый путь после
+/// ссылок» без прогноза режима без кнопки (в проверке это тоже `warn`).
+#[test]
+fn final_path_through_junction_warned() {
+    let d = test_dir("lockdown-final");
+    bounded(&d);
+    let real = d.join("real");
+    std::fs::create_dir(&real).unwrap();
+    let inst_real = real.join("inst");
+    acl::create_dir_with(&inst_real, closed()).unwrap();
+    let lnk = d.join("lnk");
+    junction(&lnk, &real);
+    let ts = vec![Target {
+        part: Part::Install,
+        path: lnk.join("inst"),
+        sddl: Some(closed()),
+    }];
+    let pre = preflight_in(&ts, &d.join("Users"), false, acl::process_sid());
+    assert!(pre.refusals.is_empty(), "{pre:?}");
+    assert!(
+        pre.warnings
+            .iter()
+            .any(|w| w.contains("итоговый путь после ссылок")
+                && w.contains(&inst_real.display().to_string())),
+        "{pre:?}"
+    );
+    assert_eq!(pre.no_button, None, "{pre:?}");
+    std::fs::remove_dir(&lnk).unwrap();
+}
+
+/// Рецензия T4, Minor 9: причина режима без кнопки — профиль раньше чужой записи самой цели.
+#[test]
+fn update_reason_profile_first() {
+    let d = test_dir("lockdown-reason-profile");
+    bounded(&d);
+    let profiles = d.join("Users");
+    let inst = profiles.join("u").join("zam");
+    std::fs::create_dir_all(&inst).unwrap();
+    au_modify(&inst);
+    let ts = vec![Target {
+        part: Part::Install,
+        path: inst.clone(),
+        sddl: Some(closed()),
+    }];
+    let me = acl::process_sid();
+    let r = update_reason(&ts, &profiles, me, &|| "W".to_string());
+    assert_eq!(r, Some(profile_text(&inst)));
+    let r = update_reason(&ts, &d.join("Other"), me, &|| "W".to_string());
+    assert_eq!(r.as_deref(), Some("W"));
 }

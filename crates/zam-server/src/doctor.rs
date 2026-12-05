@@ -276,7 +276,11 @@ fn perms(cfg: &ServerConfig, opts: &DoctorOpts, out: &mut Out) {
 }
 
 /// Windows (§10.2): чужая запись или недоверенный владелец — `error`, чужое чтение конфигурации,
-/// данных, копий и ключа — `warn`; часть без замечаний — `ok`.
+/// данных, копий и ключа — `warn`; часть без замечаний — `ok`. Предок с чужой записью — строка
+/// с путём предка и действием (`service install` предков не меняет); команда `service install`
+/// — одной строкой `info`, только если ошибки есть у самих целей. Без повышения права закрытых
+/// каталогов не читаются: такие объекты — одной строкой `info` с просьбой запустить `doctor`
+/// в консоли администратора (рецензия T4, Minor 10).
 #[cfg(windows)]
 fn acl_checks(cfg: &ServerConfig, opts: &DoctorOpts, name: &str, install: &Path, out: &mut Out) {
     use crate::service::lockdown;
@@ -286,7 +290,10 @@ fn acl_checks(cfg: &ServerConfig, opts: &DoctorOpts, name: &str, install: &Path,
         .unwrap_or_else(|| install.join("config.toml"));
     let config = crate::service::absolute_in(install, &config);
     let targets = lockdown::targets(install, &config, cfg);
-    let findings = lockdown::check(&targets, opts.full);
+    let elevated = crate::vault::acl::is_elevated();
+    let (denied, findings): (Vec<_>, Vec<_>) = lockdown::check(&targets, opts.full)
+        .into_iter()
+        .partition(|f| f.denied && !elevated);
     let fix = lockdown::write_text(
         &install.join(crate::update::apply::exe_name()),
         &config,
@@ -295,7 +302,7 @@ fn acl_checks(cfg: &ServerConfig, opts: &DoctorOpts, name: &str, install: &Path,
     for t in &targets {
         let code = t.part.code();
         let mine: Vec<&lockdown::Finding> = findings.iter().filter(|f| f.part == t.part).collect();
-        if mine.is_empty() {
+        if mine.is_empty() && !denied.iter().any(|f| f.part == t.part) {
             let (level, text) = if t.path.exists() {
                 (Level::Ok, "запись — только SYSTEM и администраторам")
             } else {
@@ -309,15 +316,37 @@ fn acl_checks(cfg: &ServerConfig, opts: &DoctorOpts, name: &str, install: &Path,
             );
         }
         for f in mine {
+            let text = if f.ancestor {
+                f.text.clone()
+            } else {
+                format!("{}: {}", f.path.display(), f.text)
+            };
             out.push(
                 if f.error { Level::Error } else { Level::Warn },
                 code,
-                format!("{}: {}", f.path.display(), f.text),
+                text,
                 json!({ "path": f.path }),
             );
         }
     }
-    if findings.iter().any(|f| f.error) {
+    if let Some(first) = denied.first() {
+        let paths: Vec<String> = denied
+            .iter()
+            .map(|f| f.path.display().to_string())
+            .collect();
+        out.push(
+            Level::Info,
+            first.part.code(),
+            format!(
+                "права не прочитаны без повышения ({}): после service install каталоги закрыты \
+                 от пользователей — запустите zam-server doctor в PowerShell «от имени \
+                 администратора»",
+                paths.join(", ")
+            ),
+            json!({ "paths": paths }),
+        );
+    }
+    if findings.iter().any(|f| f.error && !f.ancestor) {
         out.push(Level::Info, "acl:install", fix, json!({}));
     }
 }

@@ -822,14 +822,24 @@ async fn doctor_perms_skipped_without_service() {
     );
 }
 
-/// M8.10 §10.2, F28: служба Windows — чужая запись (каталог данных, `*.dll`, файл в `qdrant\`)
-/// — `error`, чужое чтение конфигурации — `warn`; каждая часть — своим кодом `acl:*`.
+/// M8.10 §10.2, F28: служба Windows — чужая запись (каталог данных, `*.dll`, файл в `qdrant\`,
+/// файл ключа) — `error`, чужое чтение конфигурации — `warn`; каждая часть — своим кодом
+/// `acl:*`; предок с чужой записью — строка с путём предка и действием (рецензия T4).
 #[cfg(windows)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn doctor_acl_codes() {
     use zam_server::vault::acl;
     let d = fresh_dir("dr-acl");
-    let inst = d.join("inst");
+    // предок установки с «Изменением» для «Прошедших проверку»
+    let anc = d.join("anc");
+    std::fs::create_dir(&anc).unwrap();
+    acl::protect(
+        &anc,
+        "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)(A;OICI;0x1301bf;;;AU)",
+        false,
+    )
+    .unwrap();
+    let inst = anc.join("inst");
     std::fs::create_dir_all(inst.join("qdrant")).unwrap();
     // явные защищённые DACL с OWNER RIGHTS: процесс теста потом удаляет каталог
     acl::protect(
@@ -856,10 +866,15 @@ async fn doctor_acl_codes() {
     let config = inst.join("config.toml");
     std::fs::write(&config, b"").unwrap();
     acl::protect(&config, "D:P(A;;FA;;;OW)(A;;FA;;;SY)(A;;FR;;;BU)", false).unwrap();
-    let cfg = ServerConfig {
+    // файл ключа в данных с явной записью «Прошедшим проверку» — `error` (§10.2)
+    let key = data.join("master.key");
+    std::fs::write(&key, b"k").unwrap();
+    acl::protect(&key, "D:P(A;;FA;;;OW)(A;;FA;;;SY)(A;;0x1301bf;;;AU)", false).unwrap();
+    let mut cfg = ServerConfig {
         data_dir: data.clone(),
         ..ServerConfig::default()
     };
+    cfg.vault.master_key_file = Some(key.clone());
     let r = run(
         &cfg,
         DoctorOpts {
@@ -903,10 +918,24 @@ async fn doctor_acl_codes() {
         "{}",
         r.text()
     );
-    // нет каталога моделей и копий вне данных; ключа ещё нет — строка `info`
+    // нет каталога моделей и копий вне данных
     assert!(r.of("acl:models").next().is_none() && r.of("acl:backups").next().is_none());
     assert!(
-        r.of("acl:key").any(|c| c.level == Level::Info),
+        about(&r, Level::Error, "acl:key", &key, &au),
+        "{}",
+        r.text()
+    );
+    // предок: путь, кто пишет, действие; `service install` предков не меняет
+    assert!(
+        r.of("acl:install").any(|c| c.level == Level::Error
+            && c.data["path"].as_str() == Some(anc.to_str().unwrap())
+            && c.text.starts_with(&format!(
+                "каталог-предок {} доступен на запись ",
+                anc.display()
+            ))
+            && c.text.contains("уберите право записи у ")
+            && c.text.contains(&au)
+            && c.text.contains("service install предков не меняет")),
         "{}",
         r.text()
     );

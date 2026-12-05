@@ -114,6 +114,8 @@ const OBJECT_TYPES: [u8; 4] = [5, 6, 11, 12];
 pub const INHERIT_ONLY: u8 = 0x08;
 /// `INHERITED_ACE`: запись унаследована от родителя.
 pub const INHERITED: u8 = 0x10;
+/// `CONTAINER_INHERIT_ACE`: запись наследуют подкаталоги.
+pub const CONTAINER_INHERIT: u8 = 0x02;
 
 /// `FILE_PERSISTENT_ACLS` (`GetVolumeInformationW`).
 const FILE_PERSISTENT_ACLS: u32 = 0x0000_0008;
@@ -259,7 +261,10 @@ fn win32_io(e: windows::core::Error) -> io::Error {
     }
 }
 
-/// Владелец и DACL объекта `path` (`GetNamedSecurityInfoW`; ссылка разыменуется).
+/// Владелец и DACL объекта `path` (`GetNamedSecurityInfoW`). Путь, который сам junction или
+/// символьная ссылка, даёт дескриптор самой ссылки, а не её цели (опыт рецензии M8.10 T4,
+/// тест `lockdown::tests::protect_does_not_follow_junction`); промежуточные ссылки пути
+/// разрешаются.
 pub fn security(path: &Path) -> io::Result<Security> {
     #[cfg(test)]
     SD_READS.with(|c| c.set(c.get() + 1));
@@ -516,6 +521,28 @@ pub fn untrusted(
         };
         if !trusted(&sid) && !out.contains(&sid) {
             out.push(sid);
+        }
+    }
+    out
+}
+
+/// Недоверенные SID, которым новый подкаталог унаследует от каталога с записями `aces` права из
+/// `mask` (разрешающие записи с `CONTAINER_INHERIT`; M8.10 §10.1 п. 3 — промежуточные каталоги
+/// `service install`). `CREATOR OWNER`/`CREATOR GROUP` и `OWNER RIGHTS` станут создателем —
+/// администратором, выполняющим установку, — не чужие; доверены [`trusted_owner`] и `me`.
+pub fn inherited_by_subdir(aces: &[Ace], mask: u32, me: Option<&str>) -> Vec<String> {
+    let creator = [SID_CREATOR_OWNER, SID_CREATOR_GROUP, SID_OWNER_RIGHTS];
+    let mut out: Vec<String> = Vec::new();
+    for a in aces {
+        if !a.allows()
+            || a.mask & mask == 0
+            || a.flags & CONTAINER_INHERIT == 0
+            || creator.contains(&a.sid.as_str())
+        {
+            continue;
+        }
+        if !(trusted_owner(&a.sid) || me == Some(a.sid.as_str())) && !out.contains(&a.sid) {
+            out.push(a.sid.clone());
         }
     }
     out
@@ -1185,6 +1212,30 @@ mod tests {
             untrusted(SID_ADMINS, &m, ANCESTOR_MASK, false, None),
             ["S-1-5-11"]
         );
+    }
+
+    /// Рецензия M8.10 T4, Important 2: новый каталог в корне системного тома по умолчанию
+    /// наследует «Изменение» для AU (`OICIIO` — `SDGXGWGR`), а `CREATOR OWNER`, запись только
+    /// для файлов (`OI`) и AD у самого корня — не чужая запись подкаталога.
+    #[test]
+    fn inherited_by_subdir_like_system_volume_root() {
+        let ci = CONTAINER_INHERIT | 0x1;
+        let root = [
+            ace(SID_ADMINS, 0x1f01ff, ci),
+            ace(SID_SYSTEM, 0x1f01ff, ci),
+            ace("S-1-5-32-545", 0x1200a9, ci),
+            ace(SID_CREATOR_OWNER, 0x1000_0000, ci | INHERIT_ONLY),
+            ace("S-1-5-11", 0x4, 0),
+            ace("S-1-5-11", 0xe001_0000, ci | INHERIT_ONLY),
+        ];
+        assert_eq!(
+            inherited_by_subdir(&root, ANCESTOR_MASK, None),
+            ["S-1-5-11"]
+        );
+        let files_only = [ace("S-1-5-11", 0x1301bf, 0x1 | INHERIT_ONLY)];
+        assert!(inherited_by_subdir(&files_only, ANCESTOR_MASK, None).is_empty());
+        let me = "S-1-5-21-1-1001";
+        assert!(inherited_by_subdir(&[ace(me, 0x1f01ff, ci)], ANCESTOR_MASK, Some(me)).is_empty());
     }
 
     /// M8.10 §10.1: унаследованная запись пользователя на корне — чужая: каталог, созданный в

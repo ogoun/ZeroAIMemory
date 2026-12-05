@@ -43,6 +43,23 @@ pub use targets::{Part, Target, targets};
 thread_local! {
     /// Объектов, посещённых обходом дерева в этом потоке (тест повторного `service install`).
     static VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Верхняя граница подъёма по предкам в тестах (каталог теста и его итоговый путь): предки
+    /// выше — каталоги сборки и том — не проверяются, их права у разных машин разные.
+    static TOP: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Предок `a` выше границы теста ([`TOP`]); вне тестов — никогда.
+fn above_top(a: &Path) -> bool {
+    #[cfg(test)]
+    return TOP.with(|t| {
+        let t = t.borrow();
+        !t.is_empty() && !t.iter().any(|top| inside(a, top))
+    });
+    #[cfg(not(test))]
+    {
+        let _ = a;
+        false
+    }
 }
 
 fn visit() {
@@ -100,17 +117,103 @@ pub fn write_text(exe: &Path, config: &Path, name: &str) -> String {
     )
 }
 
+/// Действие для предка с чужой записью (рецензия T4, решение контроллера): `service install`
+/// предков не меняет — убрать запись или перенести установку. `owner` — недоверенный владелец
+/// предка (его право менять DACL снимает только смена владельца).
+fn ancestor_action(path: &Path, who: &str, owner: Option<&str>) -> String {
+    let own = owner
+        .map(|o| format!(" (владелец {o} — смените владельца на Администраторов)"))
+        .unwrap_or_default();
+    format!(
+        "уберите право записи у {who} на {p}{own} или перенесите установку/данные в каталог, \
+         закрытый для пользователей; service install предков не меняет",
+        p = path.display()
+    )
+}
+
+/// Текст о каталоге-предке `path` с чужой записью `who` (`doctor`, причина режима без кнопки,
+/// отказ помощника, предупреждение `service install`).
+pub fn ancestor_text(path: &Path, who: &str, owner: Option<&str>) -> String {
+    format!(
+        "каталог-предок {} доступен на запись {who}: {}",
+        path.display(),
+        ancestor_action(path, who, owner)
+    )
+}
+
+/// Текст о промежуточном каталоге `first`, который создаст `service install` (§10.1 п. 3): он
+/// унаследует от `parent` запись для `who`.
+pub fn created_text(first: &Path, parent: &Path, who: &str) -> String {
+    format!(
+        "каталог-предок {} будет создан и унаследует от {} право записи для {who}: создайте его \
+         заранее с закрытыми правами, {}",
+        first.display(),
+        parent.display(),
+        ancestor_action(parent, who, None)
+    )
+}
+
 /// Каталог профилей пользователей — путь внутри профиля.
 fn in_profile_of(path: &Path, profiles: &Path) -> bool {
     inside(path, profiles) && !same(path, profiles)
 }
 
+/// [`in_profile`] с каталогом профилей `profiles`.
+fn in_profile_in(path: &Path, profiles: &Path) -> bool {
+    in_profile_of(path, profiles)
+        || acl::final_path(path).is_ok_and(|f| in_profile_of(&f, profiles))
+}
+
 /// Путь (или его итоговый путь после ссылок) лежит в профиле пользователя (каталог профилей —
 /// `ProfilesDirectory` реестра, [`acl::profiles_dir`]).
 pub fn in_profile(path: &Path) -> bool {
-    let profiles = acl::profiles_dir();
-    in_profile_of(path, profiles)
-        || acl::final_path(path).is_ok_and(|f| in_profile_of(&f, profiles))
+    in_profile_in(path, acl::profiles_dir())
+}
+
+/// Явная (не унаследованная) разрешающая запись недоверенному SID с правами из `mask` при
+/// владельце `owner` (после смены владельца — новый); NULL DACL — да.
+fn explicit_grant(owner: &str, s: &Security, mask: u32, me: Option<&str>) -> bool {
+    match &s.dacl {
+        None => true,
+        Some(aces) => {
+            let explicit: Vec<acl::Ace> = aces
+                .iter()
+                .filter(|a| a.flags & acl::INHERITED == 0)
+                .cloned()
+                .collect();
+            !acl::untrusted(owner, &explicit, mask, true, me).is_empty()
+        }
+    }
+}
+
+/// Записанные и итоговые пути корней целей с SDDL — «внутри дерева» для жёстких ссылок.
+fn link_trees(targets: &[Target]) -> Vec<PathBuf> {
+    targets
+        .iter()
+        .filter(|t| t.sddl.is_some())
+        .flat_map(|t| std::iter::once(t.path.clone()).chain(acl::final_path(&t.path).ok()))
+        .collect()
+}
+
+/// Имена файла `path` вне `trees`, если у него несколько жёстких ссылок; одна ссылка — пусто.
+fn outside_names(path: &Path, trees: &[PathBuf]) -> io::Result<Vec<String>> {
+    if !acl::link_count(path).is_ok_and(|n| n > 1) {
+        return Ok(Vec::new());
+    }
+    Ok(acl::link_names(path)?
+        .iter()
+        .filter(|n| !trees.iter().any(|t| inside(n, t)))
+        .map(|n| n.display().to_string())
+        .collect())
+}
+
+/// Строка отказа: жёсткая ссылка с именами `names` вне дерева.
+fn outside_text(path: &Path, names: &[String]) -> String {
+    format!(
+        "{} — жёсткая ссылка за пределами дерева: {}",
+        path.display(),
+        names.join(", ")
+    )
 }
 
 /// Ближайший существующий путь (сам `path` или предок).
@@ -126,15 +229,27 @@ fn names(sids: &[String]) -> String {
         .join(", ")
 }
 
+/// Чужая запись у предка: недоверенные SID (владелец — первым) и недоверенный владелец.
+struct AncestorIssue {
+    who: Vec<String>,
+    owner: Option<String>,
+}
+
+impl AncestorIssue {
+    /// [`ancestor_text`] предка `path`.
+    fn text(&self, path: &Path) -> String {
+        let owner = self.owner.as_deref().map(acl::account_name);
+        ancestor_text(path, &names(&self.who), owner.as_deref())
+    }
+}
+
 /// Чужая запись у предка (§10.1 п. 1): владелец не доверенный (кроме `me`) или разрешающая
 /// запись чужому с [`acl::ANCESTOR_MASK`] (записи только для наследников не применяются).
 /// `None` — предок в порядке.
-fn ancestor_issue(s: &Security, me: Option<&str>) -> Option<Vec<String>> {
+fn ancestor_issue(s: &Security, me: Option<&str>) -> Option<AncestorIssue> {
     let trusted = |sid: &str| acl::trusted_owner(sid) || me == Some(sid);
-    let mut who = Vec::new();
-    if !trusted(&s.owner) {
-        who.push(s.owner.clone());
-    }
+    let owner = (!trusted(&s.owner)).then(|| s.owner.clone());
+    let mut who: Vec<String> = owner.iter().cloned().collect();
     match &s.dacl {
         None => who.push(acl::SID_EVERYONE.to_string()),
         Some(aces) => {
@@ -145,7 +260,41 @@ fn ancestor_issue(s: &Security, me: Option<&str>) -> Option<Vec<String>> {
             }
         }
     }
-    (!who.is_empty()).then_some(who)
+    (!who.is_empty()).then_some(AncestorIssue { who, owner })
+}
+
+/// Первый недостающий каталог пути `path` (его создаст `service install`, §10.1 п. 3) и его
+/// существующий родитель; родитель `path` есть — `None` (промежуточных каталогов не будет).
+fn first_missing(path: &Path) -> Option<(&Path, &Path)> {
+    let parent = path.parent()?;
+    if parent.exists() {
+        return None;
+    }
+    let mut first = parent;
+    while let Some(p) = first.parent() {
+        if p.exists() {
+            return Some((first, p));
+        }
+        first = p;
+    }
+    None
+}
+
+/// Промежуточный каталог, который создаст `service install` для `path`, унаследует запись
+/// недоверенным от существующего родителя: текст [`created_text`]; нет — `None`.
+fn created_issue(path: &Path, me: Option<&str>) -> Option<(PathBuf, String)> {
+    let (first, parent) = first_missing(path)?;
+    if above_top(parent) {
+        return None;
+    }
+    let s = acl::security(parent).ok()?;
+    let who = acl::inherited_by_subdir(s.dacl.as_deref()?, acl::ANCESTOR_MASK, me);
+    (!who.is_empty()).then(|| {
+        (
+            first.to_path_buf(),
+            created_text(first, parent, &names(&who)),
+        )
+    })
 }
 
 /// Предки `path` (без него) до корня тома — и записанного пути, и итогового; подъём
@@ -156,7 +305,7 @@ fn ancestors(path: &Path, stop: &[&Path]) -> Vec<PathBuf> {
     let fin = acl::final_path(path).ok();
     for start in std::iter::once(path.to_path_buf()).chain(fin) {
         for a in start.ancestors().skip(1) {
-            if stop.iter().any(|s| same(s, a)) {
+            if stop.iter().any(|s| same(s, a)) || above_top(a) {
                 break;
             }
             if a.exists() && seen.insert(key(a)) {

@@ -142,14 +142,8 @@ impl Env {
         // зарегистрирована в SCM **[решение исполнителя M8.10]**: стенды тестов и `--no-service`
         // службы не имеют. Иначе — отказ с командой до любого действия
         #[cfg(windows)]
-        if !args.no_service {
-            let name = args
-                .service
-                .as_deref()
-                .unwrap_or(crate::service::DEFAULT_NAME);
-            if crate::service::windows::installed(name) {
-                check_windows_trust(&install_dir, &config, &data_dir, name)?;
-            }
+        if let Some(name) = trust_service(args, crate::service::windows::installed) {
+            check_windows_trust(&install_dir, &config, &data_dir, name)?;
         }
         let update_dir = crate::update::update_dir(&data_dir);
         let work = work_dir(&install_dir, &update_dir);
@@ -174,6 +168,20 @@ impl Env {
     pub(super) fn fs<T>(&self, f: impl FnOnce() -> std::io::Result<T>) -> std::io::Result<T> {
         fsowner::run_as(self.owner, f)
     }
+}
+
+/// Служба, чьи права проверяет помощник на Windows (M8.10 §10.2): не `--no-service` и служба
+/// (`--service`, по умолчанию `zam-server`) зарегистрирована в SCM (`installed`); иначе `None`.
+#[cfg(windows)]
+fn trust_service(args: &ApplyArgs, installed: impl Fn(&str) -> bool) -> Option<&str> {
+    if args.no_service {
+        return None;
+    }
+    let name = args
+        .service
+        .as_deref()
+        .unwrap_or(crate::service::DEFAULT_NAME);
+    installed(name).then_some(name)
 }
 
 /// Доверие помощника на Windows (M8.10 §10.2–§10.3): первое замечание о каталоге установки,
@@ -330,6 +338,38 @@ mod tests {
             false,
         )
         .unwrap();
+        // рецензия T4, Minor 9: ворота — служба зарегистрирована в SCM и не `--no-service`
+        let mut args = ApplyArgs {
+            config: config.clone(),
+            service: None,
+            install_dir: Some(inst.clone()),
+            source: super::super::Source::Request,
+            no_service: false,
+            start_timeout: None,
+            interrupt: None,
+        };
+        let asked = std::cell::RefCell::new(Vec::new());
+        let yes = |n: &str| {
+            asked.borrow_mut().push(n.to_string());
+            true
+        };
+        assert_eq!(
+            trust_service(&args, yes),
+            Some(crate::service::DEFAULT_NAME)
+        );
+        assert_eq!(trust_service(&args, |_| false), None);
+        args.service = Some("zam-test".into());
+        assert_eq!(trust_service(&args, yes), Some("zam-test"));
+        assert_eq!(*asked.borrow(), [crate::service::DEFAULT_NAME, "zam-test"]);
+        args.no_service = true;
+        assert_eq!(trust_service(&args, yes), None);
+        // стенд без службы в SCM: загрузка не отказывает из-за прав
+        args.no_service = false;
+        args.service = Some("zam-test-not-registered".into());
+        let env: &[(String, String)] = &[];
+        if let Err(e) = Env::load(&args, Some(env)) {
+            assert!(!e.contains("помощник обновления не запущен"), "{e}");
+        }
         let err = check_windows_trust(&inst, &config, &data, "zam-test").unwrap_err();
         let au = acl::account_name("S-1-5-11");
         let head = format!(

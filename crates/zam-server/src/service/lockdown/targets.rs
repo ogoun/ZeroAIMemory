@@ -53,6 +53,12 @@ impl Part {
     pub(super) fn private(self) -> bool {
         matches!(self, Part::Config | Part::Data | Part::Backups | Part::Key)
     }
+
+    /// Часть, которой доверяют помощник обновления и кнопка (§10.2): установка, данные,
+    /// конфигурация ([`update_targets`]).
+    pub(super) fn update(self) -> bool {
+        matches!(self, Part::Install | Part::Data | Part::Config)
+    }
 }
 
 /// Объект политики прав.

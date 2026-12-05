@@ -70,39 +70,63 @@ fn exec_word(s: &str) -> String {
     quote(&s.replace('$', "$$"))
 }
 
-/// Первое слово `ExecStart=` юнита `unit` (обратное [`exec_word`]: кавычки, `\\`, `\"`, `$$`,
-/// `%%`), если команда — `serve`; иначе `None`.
-pub fn exec_start_serve(unit: &str) -> Option<String> {
+/// Слова `ExecStart=` юнита `unit` (обратное [`exec_word`]: кавычки, `\\`, `\"`, `$$`, `%%`);
+/// строки нет — `None`.
+fn exec_start_words(unit: &str) -> Option<Vec<String>> {
     let line = unit
         .lines()
         .map(str::trim)
         .find_map(|l| l.strip_prefix("ExecStart="))?;
-    let (word, rest) = if let Some(q) = line.strip_prefix('"') {
-        let mut w = String::new();
-        let mut chars = q.char_indices();
-        let mut end = q.len();
-        while let Some((i, c)) = chars.next() {
-            match c {
-                '\\' => w.extend(chars.next().map(|(_, c)| c)),
-                '"' => {
-                    end = i + 1;
-                    break;
-                }
-                c => w.push(c),
+    let mut words = Vec::new();
+    let (mut w, mut quoted, mut any) = (String::new(), false, false);
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => w.extend(chars.next()),
+            '"' => {
+                quoted = !quoted;
+                any = true;
+                continue;
             }
+            c if c.is_whitespace() && !quoted => {
+                if any || !w.is_empty() {
+                    words.push(std::mem::take(&mut w));
+                }
+                any = false;
+                continue;
+            }
+            c => w.push(c),
         }
-        (w, &q[end..])
-    } else {
-        let (w, r) = line.split_once(' ').unwrap_or((line, ""));
-        (w.to_string(), r)
-    };
-    let serve = rest.split_whitespace().next() == Some("serve");
-    serve.then(|| word.replace("$$", "$").replace("%%", "%"))
+        any = true;
+    }
+    if any || !w.is_empty() {
+        words.push(w);
+    }
+    Some(
+        words
+            .into_iter()
+            .map(|w| w.replace("$$", "$").replace("%%", "%"))
+            .collect(),
+    )
 }
 
-/// Имя службы systemd, чей юнит `/etc/systemd/system/<имя>.service` запускает `exe serve`
-/// (M8.10 §10.2: `doctor perm:*` — только у установленной службы); нет — `None`.
-pub fn unit_for_exe(exe: &Path) -> Option<String> {
+/// Первое слово `ExecStart=` юнита `unit`, если команда — `serve`; иначе `None`.
+pub fn exec_start_serve(unit: &str) -> Option<String> {
+    let words = exec_start_words(unit)?;
+    (words.get(1).map(String::as_str) == Some("serve")).then(|| words[0].clone())
+}
+
+/// Слово после `--config` в `ExecStart=` юнита `unit`.
+fn exec_start_config(unit: &str) -> Option<PathBuf> {
+    let words = exec_start_words(unit)?;
+    let at = words.iter().position(|w| w == "--config")?;
+    words.get(at + 1).map(PathBuf::from)
+}
+
+/// Служба systemd, чей юнит `/etc/systemd/system/<имя>.service` запускает `exe serve`
+/// (M8.10 §10.2: `doctor perm:*` — только у установленной службы), с `--config` юнита; нет —
+/// `None`.
+pub fn unit_for_exe(exe: &Path) -> Option<super::Installed> {
     let want = exe.display().to_string();
     let mut names: Vec<(String, PathBuf)> = std::fs::read_dir("/etc/systemd/system")
         .ok()?
@@ -115,7 +139,10 @@ pub fn unit_for_exe(exe: &Path) -> Option<String> {
     names.sort();
     names.into_iter().find_map(|(name, path)| {
         let text = std::fs::read_to_string(path).ok()?;
-        (exec_start_serve(&text)? == want).then_some(name)
+        (exec_start_serve(&text)? == want).then(|| super::Installed {
+            name,
+            config: exec_start_config(&text),
+        })
     })
 }
 
@@ -609,8 +636,11 @@ mod tests {
         ] {
             let mut p = params(None, "/var/lib/zeroaimemory");
             p.exe = PathBuf::from(exe);
+            p.config = PathBuf::from(format!("{exe} \"конфиг\".toml"));
             let unit = render_unit(&p).unwrap();
             assert_eq!(exec_start_serve(&unit).as_deref(), Some(exe), "{unit}");
+            // рецензия T4, Minor 10: `doctor` берёт `--config` службы
+            assert_eq!(exec_start_config(&unit), Some(p.config.clone()), "{unit}");
         }
         let helper = "[Service]\nExecStart=/opt/z/zam-server update apply --config /c\n";
         assert_eq!(exec_start_serve(helper), None);

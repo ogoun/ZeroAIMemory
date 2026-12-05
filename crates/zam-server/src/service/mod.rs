@@ -267,10 +267,20 @@ pub fn validate_name(name: &str) -> Result<(), ServiceError> {
     }
 }
 
-/// Имя установленной службы, которая запускает `exe` (M8.10 §10.2: проверки прав `doctor`
-/// `acl:*`/`perm:*` — только у службы): Windows — служба SCM с этим exe в `binPath`, прочие —
-/// юнит `/etc/systemd/system/<имя>.service` с `ExecStart=<exe> serve`. Не нашлась — `None`.
-pub fn installed_for(exe: &Path) -> Option<String> {
+/// Установленная служба exe ([`installed_for`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Installed {
+    /// Имя службы.
+    pub name: String,
+    /// `--config` командной строки службы (`binPath` SCM, `ExecStart=` юнита); нет — `None`.
+    pub config: Option<PathBuf>,
+}
+
+/// Установленная служба, которая запускает `exe` (M8.10 §10.2: проверки прав `doctor`
+/// `acl:*`/`perm:*` — только у службы, конфигурация — её `--config`): Windows — служба SCM с
+/// этим exe в `binPath`, прочие — юнит `/etc/systemd/system/<имя>.service` с
+/// `ExecStart=<exe> serve`. Не нашлась — `None`.
+pub fn installed_for(exe: &Path) -> Option<Installed> {
     #[cfg(windows)]
     {
         windows::installed_for(exe)
@@ -392,7 +402,11 @@ pub fn install(a: InstallArgs) -> Result<(), ServiceError> {
                  имени администратора»",
             ));
         }
-        plan.acl = lockdown::apply(&targets, false)?;
+        // строки «было → стало» — сразу: права уже изменены, даже если регистрация в SCM не
+        // удастся (рецензия T4, Minor 8); в описание плана они не повторяются
+        for l in lockdown::apply(&targets, false)? {
+            println!("права: {l}");
+        }
         windows::install(&plan)?;
         println!("{}", lockdown::closed_text(&targets));
         Ok(())
