@@ -667,8 +667,8 @@ backup = true
 # баз на HDD идут долго. Не дождались или служба упала — откат к прежней версии. Вся задача
 # обновления ограничена 3 ч на Linux (TimeoutStartSec юнита помощника) и start_timeout_s + 2 ч на
 # Windows. От него же — предел запуска службы Windows (max(1800, start_timeout_s + 60) с) и срок
-# остановки помощника на Linux (TimeoutStopSec = max(30 мин, start_timeout_s + 15 мин); после
-# смены — повторите zam-server service install).
+# остановки помощника на Linux (TimeoutStopSec = start_timeout_s + 65 мин: откат баз до 60 мин и
+# 5 мин запаса, 80 мин по умолчанию; после смены — повторите zam-server service install).
 start_timeout_s = 900
 # Откат на 0.0.32: уберите секцию [update] (и ZAM_UPDATE__* из окружения службы) — прежний
 # сервер её не знает и не запустится.
