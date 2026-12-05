@@ -1053,6 +1053,11 @@ impl RecallSection {
     }
 }
 
+/// Срок разбора файла по умолчанию (`[docs] timeout_ms`), мс: большой PDF на медленном диске
+/// (M8.9 T11). Его копию держит клиент `zam` — ожидание ответа `zam docs import`
+/// (`cmd::docs::SERVER_PARSE_MS`, тест равенства — в клиенте; M8.9, волна правок стыков, W4).
+pub const DOCS_TIMEOUT_MS_DEFAULT: u64 = 600_000;
+
 /// Секция `[docs]` (M5 §1–2): лимиты разбора документов и рабочие процессы разбора
 /// (`zam-server doc-worker`: все виды документов, задача 5 M5).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1109,7 +1114,7 @@ impl Default for DocsSection {
             workers: 2,
             worker_jobs: 200,
             worker_memory_mb: 2048,
-            timeout_ms: 600_000,
+            timeout_ms: DOCS_TIMEOUT_MS_DEFAULT,
             preview_workers: 1,
             preview_cache_mb: 1024,
             max_bytes: l.max_bytes,

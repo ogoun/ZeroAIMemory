@@ -618,6 +618,35 @@ async fn deep_model_down_and_slow() {
     assert!(outcomes.contains(&"fallback") && outcomes.contains(&"empty"));
 }
 
+/// M8.9, волна правок стыков, W1: поле `timeout_ms` меньше срока препроцессинга (8 с при
+/// `budget_ms` 30 000; хук шлёт остаток своего ожидания, у повтора после сбоя сети — меньший) —
+/// препроцессинг заканчивается по нему: медленная модель не уложилась, справка-страховка — через
+/// ~8 с, а не через 29 с.
+#[tokio::test]
+async fn deep_timeout_field_limits_preprocess() {
+    let a = server("deep-field").await;
+    let m = MockModel::start();
+    connect(&a, &m, json!({"budget_ms": 30000})).await;
+    memory(&a).await;
+    m.set_default(MockReply::chat("{}").delay(Duration::from_secs(60)));
+    let mut body = deep(PROMPT);
+    body["timeout_ms"] = json!(8000);
+    let started = Instant::now();
+    let j = recall(&a, "s-field", body).await;
+    let took = started.elapsed();
+    assert_eq!(j["preprocess"]["outcome"], "fallback", "{j}");
+    assert!(
+        j["text"]
+            .as_str()
+            .unwrap()
+            .contains("(модель не уложилась в срок;"),
+        "{j}"
+    );
+    assert!(took >= Duration::from_millis(7_500), "{took:?}");
+    // по полю (8 с и резерв на сборку), а не по сроку препроцессинга (29 с)
+    assert!(took < Duration::from_secs(20), "{took:?}");
+}
+
 /// M8.9 T11, раунд правок 2 (n3): векторный канал отвечает дольше срока затравки (30 с при
 /// затравке 10 с — треть `budget_ms` 30 000 — и `search.vector_timeout_ms` 15 с). Поиск затравки
 /// получает её срок: векторы ждутся не дольше остатка за вычетом запаса, выдержки FTS приходят
@@ -636,16 +665,17 @@ async fn deep_seed_slow_vectors_answer_from_fts() {
     m.set_default(MockReply::raw(500, "{}"));
     a.st.vector_delay_ms
         .store(30_000, std::sync::atomic::Ordering::SeqCst);
-    let started = Instant::now();
     let j = recall(&a, "s-slow-vec", deep(PROMPT)).await;
-    let took = started.elapsed();
     a.st.vector_delay_ms
         .store(0, std::sync::atomic::Ordering::SeqCst);
     assert_eq!(j["preprocess"]["outcome"], "fallback", "{j}");
     let text = j["text"].as_str().unwrap();
     assert!(text.contains(UNIT_NOTE), "выдержки FTS затравки: {text}");
-    // затравка — 10 с, векторы (30 с) не ждали
-    assert!(took < Duration::from_secs(25), "{took:?}");
+    // затравка — не дольше 10 с, векторы (30 с) ждались не дольше 80 % её остатка (~8 с): мерится
+    // сама затравка, а не весь прогон (M8.9, волна правок стыков, W6.3: прежний порог «прогон
+    // < 25 с» стоял впритык — 23,4 с в зелёном прогоне под нагрузкой)
+    let seed_ms = j["preprocess"]["seed_ms"].as_u64().unwrap();
+    assert!(seed_ms < 9_500, "seed_ms {seed_ms}: {j}");
 }
 
 /// `off` (настройка выключена) — обычный `prompt` с предупреждением; короткий запрос и

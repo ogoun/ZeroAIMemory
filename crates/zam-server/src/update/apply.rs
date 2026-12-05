@@ -84,6 +84,10 @@ pub const LOCK_FILE: &str = "apply.lock";
 /// опросом сигнала; установленный — до начала задачи (`--to`) или сразу после её первого хода
 /// (`--request`; сервер снимает шаг без хода лишь через `start_timeout_s` + 3 ч).
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(120);
+/// Запас ожидания потока пробы сверх [`PROBE_TIMEOUT`] (M8.9, волна правок стыков, W6.1): `kill`,
+/// `wait` и поток чтения вывода после срока пробы. Им же ждётся поток пробы после сигнала — она
+/// убивает свой процесс сама ([`probe_version_until`]).
+pub const PROBE_SPARE: Duration = Duration::from_secs(5);
 /// Период обновления `updated_at` на долгих шагах: живой ход для `update status` и WebUI (сервер
 /// снимает шаг без хода дольше `start_timeout_s` + 3 ч, `job::stale`).
 pub const BEAT_EVERY: Duration = Duration::from_secs(30);
@@ -104,6 +108,16 @@ pub const SPACE_RESERVE: u64 = 64 << 20;
 /// Номер сигнала, прервавшего помощника (Unix: SIGTERM, SIGINT, SIGHUP — обработчики ставит
 /// [`cli`]); 0 — не было. Тесты подставляют свой флаг ([`ApplyArgs::interrupt`]).
 static SIGNAL: AtomicI32 = AtomicI32::new(0);
+
+/// Срок для человека: «N мин», «N с» или «N мин M с» (доли секунды отбрасываются).
+fn span_text(d: Duration) -> String {
+    let s = d.as_secs();
+    match (s / 60, s % 60) {
+        (0, s) => format!("{s} с"),
+        (m, 0) => format!("{m} мин"),
+        (m, s) => format!("{m} мин {s} с"),
+    }
+}
 
 /// Имя сигнала по номеру (Linux): 15 — SIGTERM, 2 — SIGINT, 1 — SIGHUP.
 pub fn signal_name(n: i32) -> String {
@@ -331,6 +345,50 @@ struct LimitedOutput {
     stderr: Vec<u8>,
 }
 
+/// Запуск пробы `cmd` (`what` — как её назвать в ошибке) с выводом в память (первые 4 КиБ stdout)
+/// и ожиданием выхода до `until`: опрос раз в 20 мс; срок вышел или `stop()` — процесс убивается
+/// (`kill` и `wait`) и ошибка «не ответил за N с» или «прервано сигналом». Итог — код выхода и
+/// вывод.
+fn probe_output(
+    mut cmd: Command,
+    what: &str,
+    until: Instant,
+    stop: &dyn Fn() -> bool,
+) -> Result<(std::process::ExitStatus, String), String> {
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("{what} не запущен: {e}"))?;
+    let mut out = child.stdout.take();
+    let reader = std::thread::spawn(move || {
+        let mut s = String::new();
+        if let Some(o) = out.as_mut() {
+            let _ = std::io::Read::read_to_string(&mut std::io::Read::take(o, 4096), &mut s);
+        }
+        s
+    });
+    let t0 = Instant::now();
+    let status = loop {
+        let halt = match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) if stop() => " прервано сигналом".to_string(),
+            Ok(None) if Instant::now() >= until => {
+                let s = (t0.elapsed().as_millis() + 500) / 1000;
+                format!(" не ответил за {s} с")
+            }
+            Ok(None) => {
+                std::thread::sleep(Duration::from_millis(20));
+                continue;
+            }
+            Err(e) => format!(": {e}"),
+        };
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!("{what}{halt}"));
+    };
+    Ok((status, reader.join().unwrap_or_default()))
+}
+
 /// Запускает `cmd` (stdout и stderr — в память, читаются отдельными потоками) и ждёт выхода до
 /// `limit`; не уложился — процесс убивается (`kill` и `wait`), `status` — `None`. Потоки чтения
 /// ждутся до закрытия каналов: процесс без своих дочерних (`zam-server rollback` их не запускает)
@@ -370,46 +428,32 @@ fn output_within(cmd: &mut Command, limit: Duration) -> std::io::Result<LimitedO
 
 /// Версия исполняемого файла сервера: `exe --version` (`zam-server X (sha)`, имя программы
 /// снимается) без тестовой подмены версии вызывающего (`TEST_VERSION_ENV`), срок
-/// [`PROBE_TIMEOUT`].
+/// [`PROBE_TIMEOUT`]; сигнал помощника ([`SIGNAL`]) прерывает пробу с убийством процесса.
 pub fn probe_version(exe: &Path) -> Result<Version, String> {
+    probe_version_until(exe, Instant::now() + PROBE_TIMEOUT, &|| {
+        SIGNAL.load(Ordering::SeqCst) != 0
+    })
+}
+
+/// [`probe_version`] до момента `until`; `stop` — флаг прерывания (сигнал помощника),
+/// опрашивается в цикле ожидания. Срок вышел или флаг поднят — процесс пробы убивается (`kill` и
+/// `wait`), а не бросается живым (M8.9, волна правок стыков, W6.2: зависший `--version` пережил
+/// бы помощника).
+pub fn probe_version_until(
+    exe: &Path,
+    until: Instant,
+    stop: &dyn Fn() -> bool,
+) -> Result<Version, String> {
     let mut cmd = Command::new(exe);
     cmd.arg("--version")
         .env_remove(TEST_VERSION_ENV)
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
         .stderr(Stdio::null());
     if let Some(d) = exe.parent() {
         cmd.current_dir(d);
     }
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("{} --version не запущен: {e}", exe.display()))?;
-    let mut out = child.stdout.take();
-    let reader = std::thread::spawn(move || {
-        let mut s = String::new();
-        if let Some(o) = out.as_mut() {
-            let _ = std::io::Read::read_to_string(&mut std::io::Read::take(o, 4096), &mut s);
-        }
-        s
-    });
-    let t0 = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break st,
-            Ok(None) if t0.elapsed() >= PROBE_TIMEOUT => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!(
-                    "{} --version не ответил за {} с",
-                    exe.display(),
-                    PROBE_TIMEOUT.as_secs()
-                ));
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-            Err(e) => return Err(format!("{} --version: {e}", exe.display())),
-        }
-    };
-    let text = reader.join().unwrap_or_default();
+    let what = format!("{} --version", exe.display());
+    let (status, text) = probe_output(cmd, &what, until, stop)?;
     if !status.success() {
         return Err(format!("{} --version завершился с {status}", exe.display()));
     }
@@ -1519,14 +1563,21 @@ impl Helper<'_> {
             install::stage(&archive_path, &top, &stage).map_err(|e| e.to_string())?
         };
         let _ = std::fs::remove_file(&archive_path);
-        // проба — до [`PROBE_TIMEOUT`] (2 мин): в своём потоке с ходом и опросом сигнала, как
-        // загрузка (служба ещё не тронута — сигнал прерывает шаг без отката)
+        // проба — до [`PROBE_TIMEOUT`] (2 мин) от этого момента, даже если распаковка кончилась у
+        // края срока подготовки: исправный комплект не теряется из-за срока (M8.9, волна правок
+        // стыков, W6.1); поток пробы ждётся с запасом [`PROBE_SPARE`] на `kill` и `wait`. В своём
+        // потоке с ходом и опросом сигнала, как загрузка (служба ещё не тронута — сигнал
+        // прерывает шаг без отката); процесс пробы при сигнале и по сроку убивается (W6.2)
         let exe = stage.join(exe_name());
+        let now = Instant::now();
+        let probe_until = now + PROBE_TIMEOUT;
+        let stop = self.stop_flag();
         let staged = self
-            .polled(
+            .polled_settle(
                 "проба версии распакованного сервера",
-                deadline,
-                move || probe_version(&exe),
+                deadline.max(probe_until + PROBE_SPARE),
+                Some(PROBE_SPARE),
+                move || probe_version_until(&exe, probe_until, &stop),
             )?
             .map_err(|e| format!("распакованный сервер: {e}"))?;
         if staged != *target {
@@ -1560,11 +1611,24 @@ impl Helper<'_> {
     /// Блокирующий шаг `f` подготовки (запрос выпуска, загрузка) в своём потоке, с фоновым ходом
     /// ([`Beat`]) и опросом флага сигнала раз в [`POLL`]: сигнал — [`Stop::Signal`] сразу (поток
     /// дорабатывает впустую, служба ещё не тронута), срок `deadline` вышел или поток кончился без
-    /// итога — отказ «`what`: не уложилось в … мин».
+    /// итога — отказ «`what`: не уложилось в <срок от начала помощника>» (M8.9, волна правок
+    /// стыков, W6.1: фактический срок, а не всегда «50 мин»).
     fn polled<T: Send + 'static>(
         &self,
         what: &str,
         deadline: Instant,
+        f: impl FnOnce() -> T + Send + 'static,
+    ) -> Step<T> {
+        self.polled_settle(what, deadline, None, f)
+    }
+
+    /// [`Applier::polled`]; `settle` — сколько ждать поток после сигнала (проба убивает свой
+    /// процесс сама и выходит за доли секунды — помощник не выходит раньше неё, W6.2).
+    fn polled_settle<T: Send + 'static>(
+        &self,
+        what: &str,
+        deadline: Instant,
+        settle: Option<Duration>,
         f: impl FnOnce() -> T + Send + 'static,
     ) -> Step<T> {
         let (tx, rx) = mpsc::channel();
@@ -1574,6 +1638,9 @@ impl Helper<'_> {
         let _b = self.beat();
         loop {
             if let Some(n) = self.interrupted() {
+                if let Some(s) = settle {
+                    let _ = rx.recv_timeout(s);
+                }
                 return Err(Stop::Signal(n));
             }
             let left = deadline.saturating_duration_since(Instant::now());
@@ -1581,12 +1648,23 @@ impl Helper<'_> {
                 Ok(r) => return Ok(r),
                 Err(RecvTimeoutError::Timeout) if Instant::now() < deadline => {}
                 Err(_) => {
+                    let limit = deadline.saturating_duration_since(self.t0);
                     return Err(Stop::Fail(format!(
-                        "{what}: не уложилось в {} мин",
-                        PREPARE_LIMIT.as_secs() / 60
+                        "{what}: не уложилось в {}",
+                        span_text(limit)
                     )));
                 }
             }
+        }
+    }
+
+    /// Флаг прерывания для потока шага ([`Applier::interrupted`] без учёта отката — шаги
+    /// подготовки идут до остановки службы): флаг теста или [`SIGNAL`].
+    fn stop_flag(&self) -> impl Fn() -> bool + Send + 'static {
+        let flag = self.args.interrupt.clone();
+        move || match &flag {
+            Some(f) => f.load(Ordering::SeqCst) != 0,
+            None => SIGNAL.load(Ordering::SeqCst) != 0,
         }
     }
 
@@ -2018,6 +2096,76 @@ fn fresh_dir(dir: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Процесс зависшей пробы (`ping -n 30` на Windows, `sleep 30` на Unix).
+    fn hung() -> Command {
+        if cfg!(windows) {
+            let mut c = Command::new("ping");
+            c.args(["-n", "30", "127.0.0.1"]);
+            c
+        } else {
+            let mut c = Command::new("sleep");
+            c.arg("30");
+            c
+        }
+    }
+
+    /// M8.9, волна правок стыков, W6.2: зависшая проба по сроку и по сигналу убивается (`kill` и
+    /// `wait` — до возврата), а не остаётся жить; ошибка называет причину и фактический срок.
+    /// Сроки — доли секунды вместо 2 мин.
+    #[test]
+    fn probe_kills_hung_child_on_deadline_and_signal() {
+        let t0 = Instant::now();
+        let e = probe_output(
+            hung(),
+            "проба",
+            Instant::now() + Duration::from_millis(400),
+            &|| false,
+        )
+        .unwrap_err();
+        assert!(e.starts_with("проба не ответил за "), "{e}");
+        assert!(t0.elapsed() < Duration::from_secs(15), "{:?}", t0.elapsed());
+        let flag = Arc::new(AtomicI32::new(0));
+        let f2 = flag.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(400));
+            f2.store(15, Ordering::SeqCst);
+        });
+        let t0 = Instant::now();
+        let e = probe_output(
+            hung(),
+            "проба",
+            Instant::now() + Duration::from_secs(60),
+            &|| flag.load(Ordering::SeqCst) != 0,
+        )
+        .unwrap_err();
+        assert_eq!(e, "проба прервано сигналом");
+        assert!(t0.elapsed() < Duration::from_secs(15), "{:?}", t0.elapsed());
+        // быстрая проба — код выхода и вывод
+        let mut ok = if cfg!(windows) {
+            let mut c = Command::new("cmd");
+            c.args(["/C", "echo zam-server 0.0.33"]);
+            c
+        } else {
+            let mut c = Command::new("sh");
+            c.args(["-c", "echo zam-server 0.0.33"]);
+            c
+        };
+        ok.stdin(Stdio::null());
+        let (st, out) =
+            probe_output(ok, "проба", Instant::now() + PROBE_TIMEOUT, &|| false).unwrap();
+        assert!(st.success());
+        assert!(out.starts_with("zam-server 0.0.33"), "{out}");
+    }
+
+    /// W6.1: срок в тексте отказа шага — фактический.
+    #[test]
+    fn span_text_forms() {
+        assert_eq!(span_text(PREPARE_LIMIT), "50 мин");
+        assert_eq!(span_text(Duration::from_millis(3_005_700)), "50 мин 5 с");
+        assert_eq!(span_text(Duration::from_secs(45)), "45 с");
+        assert_eq!(span_text(PROBE_TIMEOUT + PROBE_SPARE), "2 мин 5 с");
+    }
 
     /// M8.9 T11 (Приложение 8): откат баз ждётся со сроком — уложился: код выхода и вывод;
     /// не уложился: процесс убит быстро, `status` — `None`, успевший вывод сохранён. Срок —

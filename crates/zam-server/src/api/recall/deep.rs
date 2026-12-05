@@ -8,7 +8,9 @@
 //!   ([`zam_core::text::is_relayed_message`]) или выключенный тип подсказок `prompt` — без цикла:
 //!   `outcome = skipped`, обычные подсказки.
 //! - Срок — `preprocess.budget_ms` от начала запроса минус резерв на сборку и учёт
-//!   ([`RESERVE_MS`]); затравка — не дольше [`SEED_MS`] (поиск с реранком — не дольше
+//!   ([`RESERVE_MS`]), а с полем `timeout_ms` тела — не дольше него (M8.9, волна правок стыков,
+//!   W1: хук шлёт остаток своего ожидания минус этот резерв, и повтор после сбоя сети не
+//!   переждёт хук); затравка — не дольше [`SEED_MS`] (поиск с реранком — не дольше
 //!   [`RERANK_MS`]), подключение к модели готовится одновременно с ней.
 //! - Отбор (модуль [`crate::preprocess`]): ключи и подзапросы затравки, выданное сессии — мимо,
 //!   взвешенный RRF, выдержки и счёт ([`rank`]); порог не пройден — обычные подсказки без
@@ -393,8 +395,16 @@ fn trace(
     })
 }
 
+/// Срок препроцессинга от приёма запроса, мс (W1): `budget_ms` минус резерв на сборку и учёт
+/// ([`RESERVE_MS`], не больше 1/10 срока), а с полем `timeout_ms` — не больше него.
+pub(super) fn limit_ms(budget_ms: u64, timeout_ms: Option<u64>) -> u64 {
+    let own = budget_ms - RESERVE_MS.min(budget_ms / 10);
+    timeout_ms.map_or(own, |t| own.min(t))
+}
+
 /// Препроцессинг запроса `req` (см. модуль). `t0` — начало запроса `/recall`; `prompt_on` —
-/// тип подсказок `prompt` пользователя включён.
+/// тип подсказок `prompt` пользователя включён; `timeout_ms` — поле тела как есть (до урезания
+/// пределом `recall.max_timeout_ms`): срок — меньший из `budget_ms − резерв` и него ([`limit_ms`]).
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run(
     st: &AppState,
@@ -408,6 +418,7 @@ pub(super) async fn run(
     flags: &UserFlags,
     prompt_on: bool,
     t0: Instant,
+    timeout_ms: Option<u64>,
 ) -> Deep {
     if !flags.preprocess {
         return Deep::quiet(
@@ -434,9 +445,11 @@ pub(super) async fn run(
     {
         return Deep::quiet(Outcome::Skipped, None);
     }
-    let budget = Duration::from_millis(u.budget_ms);
-    let reserve = Duration::from_millis(RESERVE_MS.min(u.budget_ms / 10));
-    let deadline = t0 + budget - reserve;
+    let limit = limit_ms(u.budget_ms, timeout_ms);
+    let deadline = t0 + Duration::from_millis(limit);
+    // доли затравки и реранка — от срока, который у запроса есть на деле: у повтора хука после
+    // сбоя сети он короче `budget_ms` (W1), и модели остаётся та же доля
+    let span = u.budget_ms.min(limit + RESERVE_MS.min(u.budget_ms / 10));
     let started = Instant::now();
     let mut summary = RunSummary {
         prompt: RunSummary::prompt_head(prompt),
@@ -475,9 +488,8 @@ pub(super) async fn run(
     let ctx = crate::works::NightCtx::new(st.clone());
     // подключение к модели готовится вместе с затравкой
     let now = Instant::now();
-    let seed_until = (now + Duration::from_millis(SEED_MS.min(u.budget_ms / 3))).min(deadline);
-    let rerank_until =
-        (now + Duration::from_millis(RERANK_MS.min(u.budget_ms / 5))).min(seed_until);
+    let seed_until = (now + Duration::from_millis(SEED_MS.min(span / 3))).min(deadline);
+    let rerank_until = (now + Duration::from_millis(RERANK_MS.min(span / 5))).min(seed_until);
     let found = idents::extract(prompt);
     let (opened, mut seed) = tokio::join!(
         WorksModel::open(&ctx, user, &conn, source, w.clone(), db.clone()),
@@ -700,6 +712,18 @@ mod tests {
             ],
         );
         s
+    }
+
+    /// M8.9, волна правок стыков, W1: срок — `budget_ms` минус резерв (1 с, не больше 1/10), с
+    /// полем `timeout_ms` — меньший из двух.
+    #[test]
+    fn limit_by_budget_and_field() {
+        assert_eq!(limit_ms(30_000, None), 29_000);
+        assert_eq!(limit_ms(300_000, None), 299_000);
+        assert_eq!(limit_ms(5_000, None), 4_500);
+        assert_eq!(limit_ms(30_000, Some(30_400)), 29_000);
+        assert_eq!(limit_ms(30_000, Some(12_000)), 12_000);
+        assert_eq!(limit_ms(30_000, Some(1)), 1);
     }
 
     /// Справка — выдержки отобранных дословно в порядке выбора; «ещё найдено» — прочие.
