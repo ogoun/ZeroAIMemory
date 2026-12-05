@@ -434,6 +434,23 @@ impl ServiceControl for TestCtl {
     }
 }
 
+/// Предел ожидания фонового хода шага в тестах: ход пишет `status.json` с `sync_all`.
+const BEAT_WAIT: Duration = Duration::from_secs(10);
+
+/// Опрашивает `done` раз в 15 мс до `limit`: условие выполнено — `true`.
+fn poll(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
+    let t = Instant::now();
+    loop {
+        if done() {
+            return true;
+        }
+        if t.elapsed() >= limit {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+}
+
 /// Ждёт `/health` версии `ver` до `limit`.
 fn wait_health(health: &dyn Fn(&Version) -> bool, ver: &str, limit: Duration) -> bool {
     let t = Instant::now();
@@ -1161,14 +1178,32 @@ fn foreign_job_mid_step_and_refresh_units_error() {
     {
         let (upd, seen, other) = (upd.clone(), Arc::clone(&seen), other.clone());
         ctl.on_stop = Some(Box::new(move || {
+            let log = || std::fs::read_to_string(upd.join(job::LOG_FILE)).unwrap_or_default();
             let own = job::read_status(&upd).unwrap();
-            // свой ход: фоновый ход обновляет `updated_at`
-            std::thread::sleep(Duration::from_millis(200));
-            let beaten = job::read_status(&upd).unwrap();
+            // свой ход: фоновый ход обновляет `updated_at` — ожидание по условию, не окном:
+            // каждый ход пишет `status.json` с `sync_all`, на нагруженном раннере это дольше
+            // фиксированных 200 мс (CI Linux на e54f73d6)
+            let mut beaten = own.clone();
+            poll(BEAT_WAIT, || {
+                if let Some(s) = job::read_status(&upd) {
+                    beaten = s;
+                }
+                beaten.updated_at != own.updated_at
+            });
+            // чужая задача; ход, уже прочитавший свою задачу до этой записи, может записать её
+            // поверх (окно «проверка → запись» хода) — тогда чужая пишется снова, пока ход её не
+            // заметит
             job::write_status(&upd, &other).unwrap();
-            std::thread::sleep(Duration::from_millis(300));
-            let log = std::fs::read_to_string(upd.join(job::LOG_FILE)).unwrap_or_default();
-            *seen.lock().unwrap() = Some((own, beaten, job::read_status(&upd), log));
+            poll(BEAT_WAIT, || {
+                if log().contains("перехвачена") {
+                    return true;
+                }
+                if job::read_status(&upd).is_some_and(|s| s.job != other.job) {
+                    job::write_status(&upd, &other).unwrap();
+                }
+                false
+            });
+            *seen.lock().unwrap() = Some((own, beaten, job::read_status(&upd), log()));
         }));
     }
     let health = st.health();
