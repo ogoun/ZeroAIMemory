@@ -23,11 +23,11 @@
 //!   два старта разом — один запуск, второй видит замок занятым или отметку первого (ревью T6).
 //!
 //!   Запуск — `<current_exe> update --background` отсоединённым процессом в `env.cwd`
-//!   ([`crate::cmd::hook::procs::detach`], как `zam code sync --background`) с адресом сервера в
-//!   окружении `ZAM_URL` (не в командной строке: адрес может содержать имя и пароль, а командную
-//!   строку видят другие пользователи машины): фон обращается к тому же серверу, чью версию видел
-//!   хук; токен не передаётся (обновлению он не нужен). Бюджет — ≤ 10 мс к хуку (как у карты
-//!   кода); время по частям (проверки, отметка попытки, создание процесса) — строкой в
+//!   ([`crate::cmd::hook::procs::spawn_detached`], как `zam code sync --background`) с адресом
+//!   сервера в окружении `ZAM_URL` (не в командной строке: адрес может содержать имя и пароль, а
+//!   командную строку видят другие пользователи машины): фон обращается к тому же серверу, чью
+//!   версию видел хук; токен не передаётся (обновлению он не нужен). Бюджет — ≤ 10 мс к хуку (как
+//!   у карты кода); время по частям (проверки, отметка попытки, создание процесса) — строкой в
 //!   `hooks.log`. Fail-open: любая ошибка — строка в `hooks.log`, хук продолжает работу. Уборку
 //!   `zam.old*.exe` и брошенных загрузок прошлых обновлений делает сам фон (`zam update` доходит
 //!   до `/health`).
@@ -42,10 +42,10 @@
 //!
 //! Тестовый шов (решение контроллера задачи 6): [`maybe_spawn_with`] получает версии, платформу,
 //! путь exe, значение `ZAM_AUTO_UPDATE`, время и запускатель параметрами; публичная
-//! [`maybe_spawn`] передаёт настоящие. Тесты процессом `zam` из `target/debug` до запуска не доходят: это сборка
-//! разработчика.
+//! [`maybe_spawn`] передаёт настоящие (запускатель — `procs::spawn_detached`). Тесты процессом
+//! `zam` из `target/debug` до запуска не доходят: это сборка разработчика.
+use std::ffi::OsStr;
 use std::path::Path;
-use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use zam_core::AUTO_UPDATE_ENV;
@@ -105,17 +105,15 @@ pub fn maybe_spawn(env: &Env) -> bool {
         now: crate::cmd::hook::tasks::now_secs(),
         started,
     };
-    maybe_spawn_with(env, &i, spawn)
+    maybe_spawn_with(env, &i, crate::cmd::hook::procs::spawn_detached)
 }
 
-/// Окружение фонового запуска: переменная и значение.
-type Vars<'a> = [(&'a str, &'a str)];
-
-/// [`maybe_spawn`] со входами `i` и запускателем `spawn(exe, cwd, args, env)`.
+/// [`maybe_spawn`] со входами `i` и запускателем `spawn(exe, args, cwd, vars)` — как
+/// [`crate::cmd::hook::procs::spawn_detached`].
 fn maybe_spawn_with(
     env: &Env,
     i: &Inputs<'_>,
-    spawn: impl FnOnce(&Path, &Path, &[String], &Vars<'_>) -> std::io::Result<()>,
+    spawn: impl FnOnce(&Path, &[&OsStr], &Path, &[(&str, &OsStr)]) -> std::io::Result<()>,
 ) -> bool {
     let Some(seen) = i.seen.filter(|s| super::newer_version(s, i.own).is_some()) else {
         return false;
@@ -173,8 +171,9 @@ fn maybe_spawn_with(
     }
     drop(lock);
     let marked = i.started.elapsed();
-    let args = ["update", "--background"].map(String::from);
-    if let Err(e) = spawn(i.exe, &env.cwd, &args, &[(locate::URL_ENV, url.as_str())]) {
+    let args = ["update", "--background"].map(OsStr::new);
+    let vars = [(locate::URL_ENV, OsStr::new(&url))];
+    if let Err(e) = spawn(i.exe, &args, &env.cwd, &vars) {
         env.log(&format!(
             "{LOG}: фоновое обновление до {seen} не запущено: {e}"
         ));
@@ -217,22 +216,6 @@ fn switched_off(v: &str) -> bool {
     ["0", "false", "no", "off"]
         .iter()
         .any(|w| v.trim().eq_ignore_ascii_case(w))
-}
-
-/// `<exe> <args>` в каталоге `cwd` с переменными `vars`, без окна консоли и без ожидания
-/// (отсоединённый процесс — [`crate::cmd::hook::procs::detach`], как фоновая синхронизация карты
-/// кода).
-fn spawn(exe: &Path, cwd: &Path, args: &[String], vars: &Vars<'_>) -> std::io::Result<()> {
-    let mut c = Command::new(exe);
-    c.args(args)
-        .envs(vars.iter().copied())
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    crate::cmd::hook::procs::detach(&mut c);
-    // процесс не ждётся: `Child` без `wait` (unix — после выхода хука его подберёт init)
-    c.spawn().map(drop)
 }
 
 /// Итог фонового обновления, ещё не показанный человеку (`update.json` с `reported: false`):
@@ -354,14 +337,13 @@ mod tests {
     type Calls = RefCell<Vec<(PathBuf, PathBuf, Vec<String>, Vec<(String, String)>)>>;
 
     fn run(env: &Env, i: &Inputs<'_>, calls: &Calls) -> bool {
-        maybe_spawn_with(env, i, |exe, cwd, args, vars| {
-            let vars = vars
-                .iter()
-                .map(|(k, v)| (k.to_string(), v.to_string()))
-                .collect();
+        maybe_spawn_with(env, i, |exe, args, cwd, vars| {
+            let text = |s: &OsStr| s.to_string_lossy().into_owned();
+            let args = args.iter().map(|a| text(a)).collect();
+            let vars = vars.iter().map(|(k, v)| (k.to_string(), text(v))).collect();
             calls
                 .borrow_mut()
-                .push((exe.to_path_buf(), cwd.to_path_buf(), args.to_vec(), vars));
+                .push((exe.to_path_buf(), cwd.to_path_buf(), args, vars));
             Ok(())
         })
     }

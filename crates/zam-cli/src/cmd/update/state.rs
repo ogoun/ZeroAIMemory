@@ -18,6 +18,7 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use zam_core::fsx::read_small_text;
 
 use crate::cmd::hook::cache::write_atomic;
 
@@ -35,7 +36,8 @@ pub const ATTEMPT_INTERVAL_SECS: u64 = 3600;
 /// Наименьший промежуток между строками «платформа без выпусков» в `hooks.log`, с.
 pub const UNRELEASED_NOTE_SECS: u64 = 24 * 3600;
 
-/// Предел читаемых файлов состояния, байт (в них — десятки байт).
+/// Предел читаемых файлов состояния, байт (в них — десятки байт): больше, не UTF-8 или не файл —
+/// как нет файла ([`read_small_text`]).
 const READ_MAX: u64 = 64 * 1024;
 
 /// Итог последнего обновления (`update.json`, §6.2 п. 7).
@@ -72,18 +74,9 @@ pub fn lock_path(home: &Path) -> PathBuf {
     dir(home).join(LOCK_FILE)
 }
 
-/// Небольшой текстовый файл; нет, больше [`READ_MAX`] или не UTF-8 — `None`.
-fn read_small(path: &Path) -> Option<String> {
-    let m = std::fs::metadata(path).ok()?;
-    if !m.is_file() || m.len() > READ_MAX {
-        return None;
-    }
-    std::fs::read_to_string(path).ok()
-}
-
 /// `update.json`; нет файла или он не разбирается — `None`.
 pub fn read(home: &Path) -> Option<UpdateRecord> {
-    serde_json::from_str(&read_small(&record_path(home))?).ok()
+    serde_json::from_str(&read_small_text(&record_path(home), READ_MAX)?).ok()
 }
 
 /// Записать `update.json` атомарно (каталог создаётся).
@@ -152,7 +145,8 @@ fn same_version(a: &str, b: &str) -> bool {
 /// первого.
 pub fn attempt_due(home: &Path, target: &str, now: u64) -> std::io::Result<bool> {
     let path = dir(home).join(ATTEMPT_FILE);
-    let last = read_small(&path).and_then(|t| serde_json::from_str::<Attempt>(&t).ok());
+    let last =
+        read_small_text(&path, READ_MAX).and_then(|t| serde_json::from_str::<Attempt>(&t).ok());
     let due = match last {
         Some(a) if same_version(&a.version, target) => {
             now < a.at || now - a.at >= ATTEMPT_INTERVAL_SECS
@@ -177,7 +171,7 @@ pub fn attempt_due(home: &Path, target: &str, now: u64) -> std::io::Result<bool>
 /// записать — `Err`.
 pub fn unreleased_note_due(home: &Path, now: u64) -> std::io::Result<bool> {
     let path = dir(home).join(UNRELEASED_FILE);
-    let last = read_small(&path).and_then(|t| serde_json::from_str::<Note>(&t).ok());
+    let last = read_small_text(&path, READ_MAX).and_then(|t| serde_json::from_str::<Note>(&t).ok());
     if last.is_some_and(|n| now >= n.at && now - n.at < UNRELEASED_NOTE_SECS) {
         return Ok(false);
     }

@@ -12,15 +12,16 @@
 //! - **Без процесса `git`:** `HEAD` читается из файлов `.git` ([`git_head_fast`]: `.git/HEAD`,
 //!   файл ветки или `packed-refs`; `.git`-файл worktree — `gitdir:` и `commondir`).
 //! - **Запуск** — `current_exe() code sync --background`, stdio — null, отсоединённым процессом
-//!   ([`crate::cmd::hook::procs::detach`]: Windows — `CREATE_NO_WINDOW |
+//!   ([`crate::cmd::hook::procs::spawn_detached`]: Windows — `CREATE_NO_WINDOW |
 //!   CREATE_NEW_PROCESS_GROUP` и ненаследуемые стандартные дескрипторы хука, unix — своя группа
 //!   процессов). Бюджет — ≤ 10 мс к хуку (§10); время запуска — в строке `hooks.log`.
 //! - **Fail-open:** любая ошибка — строка в `hooks.log`, хук продолжает работу.
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
+use zam_core::fsx::read_small_text;
 
 use super::config;
 use super::state::{SyncMark, cache_dir};
@@ -30,7 +31,8 @@ use crate::cmd::hook::{Env, Flag, Settings, cache};
 /// Предел `packed-refs`, который хук читает построчно, байт.
 const PACKED_REFS_MAX: u64 = 1024 * 1024;
 
-/// Предел читаемых файлов `.git` и кэша, байт (`packed-refs` больших репозиториев — мегабайты).
+/// Предел читаемых файлов `.git` и кэша, байт (`packed-refs` больших репозиториев — мегабайты):
+/// больше, не UTF-8 или не файл — как нет файла ([`read_small_text`]).
 const READ_MAX: u64 = 16 * 1024 * 1024;
 
 /// Последний запуск фоновой синхронизации из хука.
@@ -44,15 +46,6 @@ struct Attempt {
 
 fn attempt_path(root: &Path) -> PathBuf {
     cache_dir(root).join("code-auto.json")
-}
-
-/// Небольшой текстовый файл; нет, больше [`READ_MAX`] или не UTF-8 — `None`.
-fn read_small(path: &Path) -> Option<String> {
-    let m = std::fs::metadata(path).ok()?;
-    if !m.is_file() || m.len() > READ_MAX {
-        return None;
-    }
-    std::fs::read_to_string(path).ok()
 }
 
 /// sha коммита: 40 или 64 hex — в нижнем регистре.
@@ -72,7 +65,7 @@ pub fn git_head_fast(root: &Path) -> Option<String> {
     let dot = super::scan::git_marker(root)?;
     let gitdir = if dot.is_file() {
         // worktree и подмодуль: `gitdir: <путь>` (относительно каталога файла)
-        let line = read_small(&dot)?;
+        let line = read_small_text(&dot, READ_MAX)?;
         let p = PathBuf::from(line.trim().strip_prefix("gitdir:")?.trim());
         if p.is_absolute() {
             p
@@ -82,7 +75,7 @@ pub fn git_head_fast(root: &Path) -> Option<String> {
     } else {
         dot
     };
-    let head = read_small(&gitdir.join("HEAD"))?;
+    let head = read_small_text(&gitdir.join("HEAD"), READ_MAX)?;
     let Some(r) = head.trim().strip_prefix("ref:") else {
         return sha_of(&head);
     };
@@ -90,14 +83,17 @@ pub fn git_head_fast(root: &Path) -> Option<String> {
     if r.is_empty() || r.contains("..") || !r.starts_with("refs/") {
         return None;
     }
-    let common = read_small(&gitdir.join("commondir"))
+    let common = read_small_text(&gitdir.join("commondir"), READ_MAX)
         .map(|c| {
             let p = PathBuf::from(c.trim());
             if p.is_absolute() { p } else { gitdir.join(p) }
         })
         .unwrap_or_else(|| gitdir.clone());
     for base in [&gitdir, &common] {
-        if let Some(sha) = read_small(&base.join(r)).as_deref().and_then(sha_of) {
+        if let Some(sha) = read_small_text(&base.join(r), READ_MAX)
+            .as_deref()
+            .and_then(sha_of)
+        {
             return Some(sha);
         }
     }
@@ -197,8 +193,8 @@ pub fn maybe_spawn_sync(env: &Env, s: &Settings) -> bool {
     let now = now_secs();
     let head = git_head_fast(&env.root);
     let mark = SyncMark::load(&env.root);
-    let attempt: Option<Attempt> =
-        read_small(&attempt_path(&env.root)).and_then(|t| serde_json::from_str(&t).ok());
+    let attempt: Option<Attempt> = read_small_text(&attempt_path(&env.root), READ_MAX)
+        .and_then(|t| serde_json::from_str(&t).ok());
     if !due(
         mark.as_ref(),
         attempt.as_ref(),
@@ -211,7 +207,10 @@ pub fn maybe_spawn_sync(env: &Env, s: &Settings) -> bool {
         return false;
     }
     let checks = t0.elapsed();
-    if let Err(e) = spawn(&env.cwd) {
+    let args = ["code", "sync", "--background"].map(OsStr::new);
+    let spawn = std::env::current_exe()
+        .and_then(|exe| crate::cmd::hook::procs::spawn_detached(&exe, &args, &env.cwd, &[]));
+    if let Err(e) = spawn {
         env.log(&format!(
             "карта кода: фоновая синхронизация не запущена: {e}"
         ));
@@ -240,20 +239,6 @@ pub fn maybe_spawn_sync(env: &Env, s: &Settings) -> bool {
         ms(total.saturating_sub(spawned))
     ));
     true
-}
-
-/// `current_exe() code sync --background` в каталоге `cwd`, без окна консоли и без ожидания
-/// (отсоединённый процесс — [`crate::cmd::hook::procs::detach`]).
-fn spawn(cwd: &Path) -> std::io::Result<()> {
-    let mut c = Command::new(std::env::current_exe()?);
-    c.args(["code", "sync", "--background"])
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    crate::cmd::hook::procs::detach(&mut c);
-    // процесс не ждётся: `Child` без `wait` (unix — после выхода хука его подберёт init)
-    c.spawn().map(drop)
 }
 
 #[cfg(test)]

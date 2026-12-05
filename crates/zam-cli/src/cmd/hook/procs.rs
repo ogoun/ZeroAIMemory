@@ -9,6 +9,8 @@
 //! - Имя — без расширения `.exe`, в нижнем регистре ([`norm_name`]).
 //! - Юнит-тесты (и фича `test-hooks`) — подмена списка (`set_fake_ancestors`, на поток; без фичи
 //!   функции нет, поэтому без rustdoc-ссылки).
+//!
+//! Здесь же — запуск фоновых процессов, которых хук не ждёт: [`detach`] и [`spawn_detached`].
 
 /// Процесс цепочки: pid и имя (без расширения, нижний регистр).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,6 +74,28 @@ pub fn detach(c: &mut std::process::Command) {
         use std::os::unix::process::CommandExt;
         c.process_group(0);
     }
+}
+
+/// `<exe> <args>` в каталоге `cwd` с переменными `vars` **отсоединённым** процессом ([`detach`]),
+/// stdio — null, без ожидания (M8.10 §11, D56): фоновая `zam code sync` и `zam update
+/// --background` из хуков.
+pub fn spawn_detached(
+    exe: &std::path::Path,
+    args: &[&std::ffi::OsStr],
+    cwd: &std::path::Path,
+    vars: &[(&str, &std::ffi::OsStr)],
+) -> std::io::Result<()> {
+    use std::process::Stdio;
+    let mut c = std::process::Command::new(exe);
+    c.args(args)
+        .envs(vars.iter().copied())
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    detach(&mut c);
+    // процесс не ждётся: `Child` без `wait` (unix — после выхода хука его подберёт init)
+    c.spawn().map(drop)
 }
 
 /// Стандартные дескрипторы хука — ненаследуемые: `CreateProcess` с `bInheritHandles` передал

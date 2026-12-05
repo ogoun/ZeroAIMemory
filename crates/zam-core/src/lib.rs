@@ -4,6 +4,7 @@ pub mod agent_hooks;
 pub mod fsx;
 pub mod id;
 pub mod link;
+pub mod probe;
 pub mod shell;
 pub mod snapshot;
 pub mod solution;

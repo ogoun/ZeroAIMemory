@@ -1,14 +1,15 @@
 //! Дочерние процессы помощника обновления со сроком (M8.9 T11, волна правок стыков W6.1–W6.2;
-//! раскладка — M8.10 §11, M4): проба `zam-server --version` с опросом сигнала и вывод процесса
-//! со сроком (откат баз). Не уложился или прерван — процесс убивается (`kill` и `wait`), а не
-//! остаётся жить.
+//! раскладка — M8.10 §11, M4): проба `zam-server --version` с опросом сигнала (общая с `zam
+//! update` — `zam_core::probe`, M8.10 §11, M8) и вывод процесса со сроком (откат баз). Не
+//! уложился или прерван — процесс убивается (`kill` и `wait`), а не остаётся жить.
 
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use zam_core::version::{self, TEST_VERSION_ENV, Version};
+use zam_core::probe::{self, ProbeError};
+use zam_core::version::{self, Version};
 
 use super::signals::SIGNAL;
 use super::{PROBE_SPARE, PROBE_TIMEOUT};
@@ -29,50 +30,6 @@ pub(super) struct LimitedOutput {
     pub(super) status: Option<std::process::ExitStatus>,
     pub(super) stdout: Vec<u8>,
     pub(super) stderr: Vec<u8>,
-}
-
-/// Запуск пробы `cmd` (`what` — как её назвать в ошибке) с выводом в память (первые 4 КиБ stdout)
-/// и ожиданием выхода до `until`: опрос раз в 20 мс; срок вышел или `stop()` — процесс убивается
-/// (`kill` и `wait`) и ошибка «не ответил за N с» или «прервано сигналом». Итог — код выхода и
-/// вывод.
-fn probe_output(
-    mut cmd: Command,
-    what: &str,
-    until: Instant,
-    stop: &dyn Fn() -> bool,
-) -> Result<(std::process::ExitStatus, String), String> {
-    let mut child = cmd
-        .stdout(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("{what} не запущен: {e}"))?;
-    let mut out = child.stdout.take();
-    let reader = std::thread::spawn(move || {
-        let mut s = String::new();
-        if let Some(o) = out.as_mut() {
-            let _ = std::io::Read::read_to_string(&mut std::io::Read::take(o, 4096), &mut s);
-        }
-        s
-    });
-    let t0 = Instant::now();
-    let status = loop {
-        let halt = match child.try_wait() {
-            Ok(Some(st)) => break st,
-            Ok(None) if stop() => " прервано сигналом".to_string(),
-            Ok(None) if Instant::now() >= until => {
-                let s = (t0.elapsed().as_millis() + 500) / 1000;
-                format!(" не ответил за {s} с")
-            }
-            Ok(None) => {
-                std::thread::sleep(Duration::from_millis(20));
-                continue;
-            }
-            Err(e) => format!(": {e}"),
-        };
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(format!("{what}{halt}"));
-    };
-    Ok((status, reader.join().unwrap_or_default()))
 }
 
 /// Запускает `cmd` (stdout и stderr — в память, читаются отдельными потоками) и ждёт выхода до
@@ -124,98 +81,69 @@ pub fn probe_version(exe: &Path) -> Result<Version, String> {
 /// [`probe_version`] до момента `until`; `stop` — флаг прерывания (сигнал помощника),
 /// опрашивается в цикле ожидания. Срок вышел или флаг поднят — процесс пробы убивается (`kill` и
 /// `wait`), а не бросается живым (M8.9, волна правок стыков, W6.2: зависший `--version` пережил
-/// бы помощника).
+/// бы помощника). Сама проба — общая с `zam update` (`zam_core::probe::version_until`, M8.10
+/// §11, M8); тексты отказа — прежние ([`probe_text`]).
 pub fn probe_version_until(
     exe: &Path,
     until: Instant,
     stop: &dyn Fn() -> bool,
 ) -> Result<Version, String> {
-    let mut cmd = Command::new(exe);
-    cmd.arg("--version")
-        .env_remove(TEST_VERSION_ENV)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null());
-    if let Some(d) = exe.parent() {
-        cmd.current_dir(d);
-    }
     let what = format!("{} --version", exe.display());
-    let (status, text) = probe_output(cmd, &what, until, stop)?;
-    if !status.success() {
-        return Err(format!("{} --version завершился с {status}", exe.display()));
-    }
-    let line = text.lines().next().unwrap_or("").trim();
+    let line = probe::version_until(exe, &[], until, stop).map_err(|e| probe_text(&what, e))?;
     line.split_once(' ')
         .and_then(|(_, rest)| version::parse(rest))
-        .ok_or_else(|| format!("{} --version: не версия «{line}»", exe.display()))
+        .ok_or_else(|| format!("{what}: не версия «{line}»"))
+}
+
+/// Текст отказа пробы `what` (`<exe> --version`): «… не запущен: …», «… не ответил за N с»,
+/// «… прервано сигналом», «… завершился с …», ошибка ожидания выхода — «…: <ошибка>».
+fn probe_text(what: &str, e: ProbeError) -> String {
+    match e {
+        ProbeError::Spawn(e) => format!("{what} не запущен: {e}"),
+        ProbeError::Wait(e) => format!("{what}: {e}"),
+        e => format!("{what} {e}"),
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-    use std::sync::atomic::AtomicI32;
-
     use super::*;
     use crate::update::apply::ROLLBACK_DBS_LIMIT;
 
-    /// Процесс зависшей пробы (`ping -n 30` на Windows, `sleep 30` на Unix).
-    fn hung() -> Command {
-        if cfg!(windows) {
-            let mut c = Command::new("ping");
-            c.args(["-n", "30", "127.0.0.1"]);
-            c
-        } else {
-            let mut c = Command::new("sleep");
-            c.arg("30");
-            c
-        }
-    }
-
-    /// M8.9, волна правок стыков, W6.2: зависшая проба по сроку и по сигналу убивается (`kill` и
-    /// `wait` — до возврата), а не остаётся жить; ошибка называет причину и фактический срок.
-    /// Сроки — доли секунды вместо 2 мин.
+    /// M8.9, волна правок стыков, W6.2; M8.10 §11 (M8): проба — общая (`zam_core::probe`, там
+    /// же проверка убийства зависшего процесса по сроку и сигналу), тексты отказа помощника —
+    /// прежние: «… не запущен: …», «… не ответил за N с», «… прервано сигналом», «… завершился с
+    /// …»; нет файла — отказ запуска, программа без `--version` (сам тестовый бинарник) — код
+    /// выхода.
     #[test]
-    fn probe_kills_hung_child_on_deadline_and_signal() {
-        let t0 = Instant::now();
-        let e = probe_output(
-            hung(),
-            "проба",
-            Instant::now() + Duration::from_millis(400),
-            &|| false,
-        )
-        .unwrap_err();
-        assert!(e.starts_with("проба не ответил за "), "{e}");
-        assert!(t0.elapsed() < Duration::from_secs(15), "{:?}", t0.elapsed());
-        let flag = Arc::new(AtomicI32::new(0));
-        let f2 = flag.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(400));
-            f2.store(15, Ordering::SeqCst);
-        });
-        let t0 = Instant::now();
-        let e = probe_output(
-            hung(),
-            "проба",
-            Instant::now() + Duration::from_secs(60),
-            &|| flag.load(Ordering::SeqCst) != 0,
-        )
-        .unwrap_err();
-        assert_eq!(e, "проба прервано сигналом");
-        assert!(t0.elapsed() < Duration::from_secs(15), "{:?}", t0.elapsed());
-        // быстрая проба — код выхода и вывод
-        let mut ok = if cfg!(windows) {
-            let mut c = Command::new("cmd");
-            c.args(["/C", "echo zam-server 0.0.33"]);
-            c
-        } else {
-            let mut c = Command::new("sh");
-            c.args(["-c", "echo zam-server 0.0.33"]);
-            c
-        };
-        ok.stdin(Stdio::null());
-        let (st, out) =
-            probe_output(ok, "проба", Instant::now() + PROBE_TIMEOUT, &|| false).unwrap();
-        assert!(st.success());
-        assert!(out.starts_with("zam-server 0.0.33"), "{out}");
+    fn probe_texts_keep_wording() {
+        let what = "/x/zam-server --version";
+        let io = || std::io::Error::other("нет");
+        assert_eq!(
+            probe_text(what, ProbeError::Spawn(io())),
+            "/x/zam-server --version не запущен: нет"
+        );
+        assert_eq!(
+            probe_text(what, ProbeError::Wait(io())),
+            "/x/zam-server --version: нет"
+        );
+        assert_eq!(
+            probe_text(what, ProbeError::Timeout(Duration::from_millis(120_400))),
+            "/x/zam-server --version не ответил за 120 с"
+        );
+        assert_eq!(
+            probe_text(what, ProbeError::Stopped),
+            "/x/zam-server --version прервано сигналом"
+        );
+        let until = Instant::now() + PROBE_TIMEOUT;
+        let missing = std::env::current_exe()
+            .unwrap()
+            .with_file_name("no-such-zam-server");
+        let e = probe_version_until(&missing, until, &|| false).unwrap_err();
+        assert!(e.contains("--version не запущен: "), "{e}");
+        let me = std::env::current_exe().unwrap();
+        let e = probe_version_until(&me, until, &|| false).unwrap_err();
+        assert!(e.contains("--version завершился с "), "{e}");
     }
 
     /// M8.9 T11 (Приложение 8): откат баз ждётся со сроком — уложился: код выхода и вывод;

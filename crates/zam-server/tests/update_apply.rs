@@ -994,8 +994,9 @@ fn apply_rollback_runs_db_rollback_for_fresh_copies() {
 
 /// S14 (Unix): команда отката баз — с `--config` помощника, номерами схем свежих копий и `--yes`,
 /// рабочий каталог — каталог установки, от пользователя процесса (не root — без смены uid).
-/// Новый «сервер» комплекта — сценарий `sh`: на `--version` называет версию, на `rollback`
-/// записывает аргументы, uid/gid и рабочий каталог.
+/// Новый «сервер» комплекта — сценарий `sh`: на `--version` называет версию (хвост — git-хэш,
+/// как у настоящего сервера: иное `zam_core::version::parse` не принимает, D01 M8.10 §11), на
+/// `rollback` записывает аргументы, uid/gid и рабочий каталог.
 #[cfg(unix)]
 #[test]
 fn apply_db_rollback_command_line() {
@@ -1003,7 +1004,7 @@ fn apply_db_rollback_command_line() {
     let st_root = common::tmp("update-apply-rollback-argv-out");
     let out = st_root.join("rollback-call.txt");
     let script = format!(
-        "#!/bin/sh\ncase \"$1\" in\n  --version) echo \"zam-server {NEW} (test)\" ;;\n  rollback) \
+        "#!/bin/sh\ncase \"$1\" in\n  --version) echo \"zam-server {NEW} (0123abcd)\" ;;\n  rollback) \
          {{ echo \"argv: $*\"; echo \"uid: $(id -u) gid: $(id -g)\"; echo \"cwd: $(pwd -P)\"; }} > \
          '{}' ;;\nesac\n",
         out.display()

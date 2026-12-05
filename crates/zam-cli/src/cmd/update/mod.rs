@@ -31,8 +31,9 @@
 //!
 //! Любой отказ после взятия замка — загрузка удалена, старый `zam` на месте (кроме двойного сбоя
 //! замены на Windows: тогда обе копии остаются, причина называет, что переименовать),
-//! `update.json` `ok: false` с причиной простыми словами, код 1. Сбой до версии сервера (нет адреса, сервер
-//! недоступен) — обычные коды `zam` (1, 2) без `update.json`: цели обновления ещё нет.
+//! `update.json` `ok: false` с причиной простыми словами, код 1. Сбой до версии сервера (нет
+//! адреса, сервер недоступен) — обычные коды `zam` (1, 2) без `update.json`: цели обновления ещё
+//! нет.
 //!
 //! Режимы: `--json` — итог одним объектом `{status, client, server, to?, error?}` (`status`:
 //! `up_to_date`, `available`, `unsupported`, `updated`, `busy`, `dev_build`, `failed`; код 1 —
@@ -48,14 +49,15 @@ pub mod auto;
 pub mod replace;
 pub mod state;
 
+use std::ffi::OsStr;
 use std::io::{Read, Write};
 use std::path::Path;
-use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use ureq::RequestBuilder;
+use zam_core::probe::{self, ProbeError};
 use zam_core::version::{self, PLATFORM, SHA256_HEADER, TEST_VERSION_ENV, Version};
 
 use super::{NO_URL, emit, emit_json, home_dir, zam_env};
@@ -80,9 +82,6 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(120);
 /// тест положить заранее не может). В выпускной сборке не читается.
 #[cfg(debug_assertions)]
 const TEST_PROBE_VERSION_ENV: &str = "ZAM_TEST_PROBE_VERSION";
-
-/// Предел читаемого вывода пробы, байт (строка версии — десятки байт).
-const PROBE_OUT_MAX: u64 = 4096;
 
 /// Предел тела `/health`, байт.
 const HEALTH_MAX: u64 = 1024 * 1024;
@@ -694,62 +693,38 @@ fn copy_limited(
 
 /// Версия загруженного `zam`: `exe --version` («zam X (sha)»: первое слово — имя программы, оно
 /// должно быть `zam`) без тестовой подмены версии вызывающего ([`TEST_VERSION_ENV`]), срок
-/// [`PROBE_TIMEOUT`]; как `probe_version` помощника обновления сервера. На Windows — без окна
-/// консоли (`CREATE_NO_WINDOW`: фоновый запуск хука консоли не имеет).
+/// [`PROBE_TIMEOUT`]. Проба — общая с помощником обновления сервера (`zam_core::probe`, M8.10 §11,
+/// M8): на Windows — без окна консоли (фоновый запуск хука консоли не имеет); срок или сбой
+/// ожидания выхода — процесс убит (D44). Тексты отказа — [`probe_text`].
 fn probe_version(exe: &Path) -> Result<Version, String> {
-    let mut cmd = Command::new(exe);
-    cmd.arg("--version").env_remove(TEST_VERSION_ENV);
     #[cfg(debug_assertions)]
-    if let Some(v) = std::env::var_os(TEST_PROBE_VERSION_ENV) {
-        cmd.env(TEST_VERSION_ENV, v);
-    }
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    if let Some(d) = exe.parent() {
-        cmd.current_dir(d);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("{E_PROBE} не запускается: {e}"))?;
-    let mut out = child.stdout.take();
-    let reader = std::thread::spawn(move || {
-        let mut s = String::new();
-        if let Some(o) = out.as_mut() {
-            let _ = o.take(PROBE_OUT_MAX).read_to_string(&mut s);
-        }
-        s
-    });
-    let t0 = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break st,
-            Ok(None) if t0.elapsed() >= PROBE_TIMEOUT => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!(
-                    "{E_PROBE} не ответил на --version за {} с",
-                    PROBE_TIMEOUT.as_secs()
-                ));
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-            Err(e) => return Err(format!("{E_PROBE} не запускается: {e}")),
-        }
-    };
-    let text = reader.join().unwrap_or_default();
-    if !status.success() {
-        return Err(format!("{E_PROBE} завершился с ошибкой ({status})"));
-    }
-    parse_version_line(&text).ok_or_else(|| {
-        let line: String = text.lines().next().unwrap_or("").chars().take(80).collect();
+    let sub = std::env::var_os(TEST_PROBE_VERSION_ENV);
+    #[cfg(not(debug_assertions))]
+    let sub: Option<std::ffi::OsString> = None;
+    let envs: Vec<(&str, &OsStr)> = sub
+        .iter()
+        .map(|v| (TEST_VERSION_ENV, v.as_os_str()))
+        .collect();
+    let line = probe::version_until(exe, &envs, Instant::now() + PROBE_TIMEOUT, &|| false)
+        .map_err(probe_text)?;
+    parse_version_line(&line).ok_or_else(|| {
+        let line: String = line.chars().take(80).collect();
         format!("{E_PROBE} сообщил не версию: «{line}»")
     })
+}
+
+/// Текст отказа пробы для человека и класса причины ([`error_class`] — по началу [`E_PROBE`]):
+/// «не запускается», «не ответил на --version за 120 с», «завершился с ошибкой (…)».
+fn probe_text(e: ProbeError) -> String {
+    match e {
+        ProbeError::Spawn(e) | ProbeError::Wait(e) => format!("{E_PROBE} не запускается: {e}"),
+        ProbeError::Timeout(_) => format!(
+            "{E_PROBE} не ответил на --version за {} с",
+            PROBE_TIMEOUT.as_secs()
+        ),
+        ProbeError::Exit(st) => format!("{E_PROBE} завершился с ошибкой ({st})"),
+        e @ ProbeError::Stopped => format!("{E_PROBE} {e}"),
+    }
 }
 
 /// Версия из вывода `zam --version`: первая строка «zam X (sha)»; имя программы — `zam`.
@@ -825,6 +800,35 @@ mod tests {
         for bad in ["zam-server 0.0.33 (x)", "zam", "zam latest", ""] {
             assert!(parse_version_line(bad).is_none(), "{bad}");
         }
+    }
+
+    /// M8.10 §11 (M8, D44): проба общая (`zam_core::probe`), тексты отказа и их класс «версия»
+    /// — прежние; сбой ожидания выхода — как сбой запуска (процесс при этом убит).
+    #[test]
+    fn probe_texts_keep_wording() {
+        let io = || std::io::Error::other("нет");
+        for (e, text) in [
+            (ProbeError::Spawn(io()), "новый zam не запускается: нет"),
+            (ProbeError::Wait(io()), "новый zam не запускается: нет"),
+            (
+                ProbeError::Timeout(Duration::from_millis(119_990)),
+                "новый zam не ответил на --version за 120 с",
+            ),
+            (ProbeError::Stopped, "новый zam прервано сигналом"),
+        ] {
+            let got = probe_text(e);
+            assert_eq!(got, text);
+            assert_eq!(error_class(&got), "версия", "{got}");
+        }
+        let missing = std::env::current_exe()
+            .unwrap()
+            .with_file_name("no-such-zam");
+        let e = probe_version(&missing).unwrap_err();
+        assert!(e.starts_with("новый zam не запускается: "), "{e}");
+        // программа без `--version` (сам тестовый бинарник) — код выхода, а не версия
+        let e = probe_version(&std::env::current_exe().unwrap()).unwrap_err();
+        assert!(e.starts_with("новый zam завершился с ошибкой ("), "{e}");
+        assert_eq!(error_class(&e), "версия");
     }
 
     /// C5: «сервер новее» — одно сравнение разобранных версий; не разбирается — нет.

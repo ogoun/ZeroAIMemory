@@ -174,6 +174,28 @@ pub fn rename_over(tmp: &Path, target: &Path) -> std::io::Result<()> {
     std::fs::rename(tmp, target)
 }
 
+/// Небольшой текстовый файл (M8.10 §11, M8: одна функция клиента вместо двух копий): обычный
+/// файл не больше `max` байт в UTF-8; нет файла, не файл (каталог, канал — не открывается),
+/// больше `max` (и по размеру до чтения, и по прочитанному — файл мог вырасти) или не UTF-8 —
+/// `None`.
+pub fn read_small_text(path: &Path, max: u64) -> Option<String> {
+    use std::io::Read;
+    let m = std::fs::metadata(path).ok()?;
+    if !m.is_file() || m.len() > max {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(m.len()).ok()?);
+    std::fs::File::open(path)
+        .ok()?
+        .take(max.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > max {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
 fn write_with(mut f: std::fs::File, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     let res = f.write_all(bytes);
@@ -182,6 +204,36 @@ fn write_with(mut f: std::fs::File, path: &Path, bytes: &[u8]) -> std::io::Resul
         let _ = std::fs::remove_file(path);
     }
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// M8.10 §11 (M8): небольшой текстовый файл — не больше `max` байт и UTF-8; больше, не
+    /// UTF-8, каталог или нет файла — `None`.
+    #[test]
+    fn read_small_text_limits() {
+        let base = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp/zam-core-fsx-small");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let f = base.join("a.txt");
+        std::fs::write(&f, "строка\n").unwrap();
+        let len = std::fs::metadata(&f).unwrap().len();
+        assert_eq!(read_small_text(&f, len).as_deref(), Some("строка\n"));
+        assert_eq!(read_small_text(&f, len - 1), None, "больше предела");
+        assert_eq!(read_small_text(&f, 0), None);
+        let empty = base.join("empty");
+        std::fs::write(&empty, "").unwrap();
+        assert_eq!(read_small_text(&empty, 0).as_deref(), Some(""));
+        let bin = base.join("bin");
+        std::fs::write(&bin, [b'a', 0xff, 0xfe]).unwrap();
+        assert_eq!(read_small_text(&bin, 1024), None, "не UTF-8");
+        assert_eq!(read_small_text(&base, u64::MAX), None, "каталог");
+        assert_eq!(read_small_text(&base.join("нет"), 1024), None);
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
 
 #[cfg(test)]
