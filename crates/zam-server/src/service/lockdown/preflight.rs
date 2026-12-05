@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 use super::targets::{other_dirs, own_policy, root_ok};
 use super::{
     Target, ancestor_issue, ancestors, created_issue, existing, fs_text, in_profile_in, inside,
-    is_reparse, key, link_trees, outside_names, outside_text, profile_text, same, walk,
+    is_reparse, is_volume_root, key, link_trees, outside_names, outside_text, profile_text, same,
+    walk,
 };
 use crate::vault::acl;
 
@@ -45,7 +46,7 @@ impl Forecast {
 /// каталоги (`%SystemRoot%` и всё в нём, `Program Files`, `ProgramData`, каталог профилей) и их
 /// предки, профиль целиком.
 fn forbidden_root(path: &Path, profiles: &Path) -> Option<String> {
-    if path.parent().is_none() || acl::volume_root(path).is_ok_and(|r| same(&r, path)) {
+    if is_volume_root(path) {
         return Some(format!("{} — корень тома", path.display()));
     }
     let sys: Vec<PathBuf> = [
@@ -170,21 +171,17 @@ pub(super) fn preflight_in(
                 forecast.offer(2, first.components().count(), text);
             }
         }
-        if !t.path.exists() {
+        // файл ключа за ссылкой, с другими именами или с чужим владельцем — предупреждение или
+        // ошибка и пропуск в `apply::key_file`, по месту ключа в выводе (рецензия T4, N1)
+        if !t.path.exists() || t.sddl.is_none() {
             continue;
         }
         if acl::reparse_point(&t.path).unwrap_or(false) {
-            let text = format!(
+            p.refusals.push(format!(
                 "{} {} — ссылка (точка повторной обработки)",
                 t.part.noun(),
                 t.path.display()
-            );
-            // ключ не меняется — только предупреждение
-            if t.sddl.is_none() {
-                p.warnings.push(text);
-                continue;
-            }
-            p.refusals.push(text);
+            ));
             continue;
         }
         if let Ok(f) = acl::final_path(&t.path)
@@ -198,7 +195,7 @@ pub(super) fn preflight_in(
                 f.display()
             ));
         }
-        if t.sddl.is_none() || root_ok(t, owner) {
+        if root_ok(t, owner) {
             continue;
         }
         if t.part.dir() {

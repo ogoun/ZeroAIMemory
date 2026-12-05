@@ -67,7 +67,8 @@ pub struct Target {
     pub part: Part,
     /// Абсолютный путь (файл — для `Config`, `Key`).
     pub path: PathBuf,
-    /// Защищённый DACL цели; `None` — только проверка (`Key`).
+    /// Защищённый DACL цели; `None` — файл ключа (`Key`): своего SDDL нет, владелец и права файла
+    /// — отдельно, кроме ключа за ссылкой или с чужим владельцем (`apply::key_file`).
     pub sddl: Option<&'static str>,
 }
 

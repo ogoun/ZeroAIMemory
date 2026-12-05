@@ -1,9 +1,11 @@
 //! Windows: права каталогов установки, данных и `config.toml` (M8.10 §10).
 //!
 //! **Цели** ([`targets`], модуль `targets`): каталог установки (каталог exe), каталог данных,
-//! `[ml] models_dir` и `[backup] dir` вне данных, файл `[vault] master_key_file` (только
-//! проверка), `--config`. У каждой — свой защищённый DACL (`vault::acl::*_SDDL`), владелец —
-//! BUILTIN\Administrators.
+//! `[ml] models_dir` и `[backup] dir` вне данных, файл `[vault] master_key_file`, `--config`. У
+//! каждой, кроме ключа, — свой защищённый DACL (`vault::acl::*_SDDL`), владелец —
+//! BUILTIN\Administrators. Файл ключа своего SDDL цели не имеет: его каталог только проверяется,
+//! владелец и права файла меняются отдельно — кроме ключа за ссылкой, с другими именами или с
+//! чужим владельцем ([`key_link`], [`key_owner`]; рецензия T4, N1).
 //!
 //! **`service install`** ([`apply`], модуль `apply`, §10.1): сначала предпроверки без изменений
 //! ([`preflight`], модуль `preflight`: ФС с ACL, сам каталог не ссылка, итоговый путь, предки до
@@ -35,7 +37,7 @@ mod targets;
 mod tests;
 
 pub use apply::{apply, closed_text};
-pub use check::{Finding, Trust, check, check_with, helper_refusal, no_button_reason};
+pub use check::{Finding, Fix, Trust, check, check_with, helper_refusal, no_button_reason};
 pub use preflight::{Preflight, preflight};
 pub use targets::{Part, Target, targets};
 
@@ -142,15 +144,99 @@ pub fn ancestor_text(path: &Path, who: &str, owner: Option<&str>) -> String {
 }
 
 /// Текст о промежуточном каталоге `first`, который создаст `service install` (§10.1 п. 3): он
-/// унаследует от `parent` запись для `who`.
+/// унаследует от `parent` запись для `who`. Родитель — корень тома: права корня не трогать —
+/// создать каталог заранее или выбрать `C:\ProgramData\…` (рецензия T4, N4).
 pub fn created_text(first: &Path, parent: &Path, who: &str) -> String {
+    let action = if is_volume_root(parent) {
+        " или выберите каталог, закрытый для пользователей (например, \
+         C:\\ProgramData\\ZeroAIMemory); права корня тома не меняйте, service install предков \
+         не меняет"
+            .to_string()
+    } else {
+        format!(", {}", ancestor_action(parent, who, None))
+    };
     format!(
         "каталог-предок {} будет создан и унаследует от {} право записи для {who}: создайте его \
-         заранее с закрытыми правами, {}",
+         заранее с закрытыми правами{action}",
         first.display(),
         parent.display(),
-        ancestor_action(parent, who, None)
     )
+}
+
+/// `path` — корень тома (`C:\`, `\\server\share\`, точка подключения тома).
+fn is_volume_root(path: &Path) -> bool {
+    path.parent().is_none() || acl::volume_root(path).is_ok_and(|r| same(&r, path))
+}
+
+/// Решение о владельце файла ключа ([`key_owner`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeyOwner {
+    /// Доверенный — не меняется.
+    Keep,
+    /// Учётная запись, запустившая `service install`, — меняется на администраторов.
+    Admins,
+    /// Другой — отказ: файл не меняется, замечание [`key_owner_text`].
+    Refuse,
+}
+
+/// Владелец файла ключа `owner` (рецензия T4, N1, решение контроллера): доверенный (SYSTEM,
+/// администраторы, TrustedInstaller; `me` — тесты без повышения) — не меняется; учётная запись,
+/// запустившая `service install` (`installer`), — меняется на администраторов; любой другой —
+/// отказ: ключ мог быть подменён, смена владельца скрыла бы это.
+fn key_owner(owner: &str, me: Option<&str>, installer: Option<&str>) -> KeyOwner {
+    if acl::trusted_owner(owner) || me == Some(owner) {
+        KeyOwner::Keep
+    } else if installer == Some(owner) {
+        KeyOwner::Admins
+    } else {
+        KeyOwner::Refuse
+    }
+}
+
+/// Замечание о чужом владельце `name` файла ключа `path` ([`KeyOwner::Refuse`]); что делать
+/// после проверки — **[решение исполнителя M8.10]**.
+fn key_owner_text(path: &Path, name: &str) -> String {
+    format!(
+        "владелец файла ключа {name} — проверьте, не подменён ли ключ; затем смените владельца на \
+         Администраторов (takeown /a /f \"{}\") и повторите service install",
+        path.display()
+    )
+}
+
+/// Замечание о файле ключа за ссылкой (`why` — какой; рецензия T4, N1).
+fn key_link_text(why: &str) -> String {
+    format!(
+        "файл ключа за ссылкой ({why}) — перенесите его в обычный каталог, закрытый для \
+         пользователей"
+    )
+}
+
+/// Файл ключа `t` за ссылкой (рецензия T4, N1): сам — точка повторной обработки, или итоговый
+/// путь не тот, что ожидается (junction в пути к нему). Ожидается сам путь ключа, а у ключа в
+/// каталоге цели `targets` **[решение исполнителя M8.10]** — итоговый путь этого каталога с тем же
+/// хвостом: ссылку в пути к самому каталогу проверяет его цель (§10.1, F28 — предупреждение),
+/// ссылки внутри — обход дерева. `Ok(None)` — ссылок нет или файла нет; ошибка — итоговый путь не
+/// прочитан.
+fn key_link(t: &Target, targets: &[Target]) -> io::Result<Option<String>> {
+    let md = match std::fs::symlink_metadata(&t.path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if is_reparse(&md) {
+        return Ok(Some("сам файл — ссылка".to_string()));
+    }
+    let fin = acl::final_path(&t.path)?;
+    let want = targets
+        .iter()
+        .filter(|o| o.sddl.is_some() && o.part.dir() && inside(&t.path, &o.path))
+        .max_by_key(|o| o.path.components().count())
+        .and_then(|o| {
+            let tail = t.path.strip_prefix(&o.path).ok()?;
+            Some(acl::final_path(&o.path).ok()?.join(tail))
+        })
+        .unwrap_or_else(|| t.path.clone());
+    Ok((!same(&fin, &want)).then(|| format!("итоговый путь — {}", fin.display())))
 }
 
 /// Каталог профилей пользователей — путь внутри профиля.

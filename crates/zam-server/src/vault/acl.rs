@@ -681,8 +681,20 @@ pub fn protect(path: &Path, sddl: &str, owner_admins: bool) -> io::Result<()> {
 /// не разносится). Нужны повышенная консоль и `SeTakeOwnershipPrivilege` или
 /// `SeRestorePrivilege`, если у процесса нет `WRITE_OWNER` ([`enable_privileges`]).
 pub fn set_owner_admins(path: &Path) -> io::Result<()> {
+    set_owner(path, SID_ADMINS)
+}
+
+/// [`set_owner`] для тестов других модулей (чужой владелец; нужны повышенная консоль и
+/// `SeRestorePrivilege`).
+#[cfg(test)]
+pub fn set_owner_for_test(path: &Path, sid: &str) -> io::Result<()> {
+    set_owner(path, sid)
+}
+
+/// Владелец объекта `path` — SID `sid` (`SetNamedSecurityInfoW(OWNER)`).
+fn set_owner(path: &Path, sid_str: &str) -> io::Result<()> {
     let name = wide(path.as_os_str());
-    let s = wide(SID_ADMINS);
+    let s = wide(sid_str);
     let mut sid = PSID::default();
     // SAFETY: строки завершены нулём; SID, выделенный системой, освобождается LocalFree после
     // вызова

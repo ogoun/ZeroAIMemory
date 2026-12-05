@@ -131,6 +131,25 @@ pub struct DoctorOpts {
     pub service: Option<String>,
 }
 
+/// Конфигурация `doctor` (M8.10 §10.2; рецензия T4, Minor 10 и N2): явный `--config`; без него
+/// — `--config` службы этого exe `service` (`service::Installed::config`; относительный — от
+/// каталога установки `install_dir`, рабочего каталога службы). Из неё читаются и настройки
+/// (`data_dir` и прочие), не только путь для `acl:config`/`perm:config`.
+pub fn service_config(
+    explicit: Option<&Path>,
+    service: Option<&Path>,
+    install_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(e) = explicit {
+        return Some(e.to_path_buf());
+    }
+    let s = service?;
+    Some(match install_dir {
+        Some(d) => crate::service::absolute_in(d, s),
+        None => s.to_path_buf(),
+    })
+}
+
 /// Отказ `doctor`.
 #[derive(Debug, thiserror::Error)]
 pub enum DoctorError {
@@ -277,8 +296,10 @@ fn perms(cfg: &ServerConfig, opts: &DoctorOpts, out: &mut Out) {
 
 /// Windows (§10.2): чужая запись или недоверенный владелец — `error`, чужое чтение конфигурации,
 /// данных, копий и ключа — `warn`; часть без замечаний — `ok`. Предок с чужой записью — строка
-/// с путём предка и действием (`service install` предков не меняет); команда `service install`
-/// — одной строкой `info`, только если ошибки есть у самих целей. Без повышения права закрытых
+/// с путём предка и действием (`service install` предков не меняет); корень-ссылка, файл ключа
+/// за ссылкой или с чужим владельцем — строка с действием (рецензия T4, N1 и N3); команда
+/// `service install` — одной строкой `info`, только если есть ошибки, которые он исправит
+/// ([`lockdown::Fix::Install`](crate::service::lockdown::Fix)). Без повышения права закрытых
 /// каталогов не читаются: такие объекты — одной строкой `info` с просьбой запустить `doctor`
 /// в консоли администратора (рецензия T4, Minor 10).
 #[cfg(windows)]
@@ -316,7 +337,7 @@ fn acl_checks(cfg: &ServerConfig, opts: &DoctorOpts, name: &str, install: &Path,
             );
         }
         for f in mine {
-            let text = if f.ancestor {
+            let text = if f.fix == lockdown::Fix::Ancestor {
                 f.text.clone()
             } else {
                 format!("{}: {}", f.path.display(), f.text)
@@ -346,7 +367,10 @@ fn acl_checks(cfg: &ServerConfig, opts: &DoctorOpts, name: &str, install: &Path,
             json!({ "paths": paths }),
         );
     }
-    if findings.iter().any(|f| f.error && !f.ancestor) {
+    if findings
+        .iter()
+        .any(|f| f.error && f.fix == lockdown::Fix::Install)
+    {
         out.push(Level::Info, "acl:install", fix, json!({}));
     }
 }

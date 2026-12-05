@@ -822,6 +822,32 @@ async fn doctor_perms_skipped_without_service() {
     );
 }
 
+/// Рецензия T4, N2: без `--config` настройки `doctor` — из конфигурации службы (относительный
+/// путь — от каталога установки, рабочего каталога службы); явный `--config` — главнее.
+#[test]
+fn doctor_config_from_service() {
+    use zam_server::doctor::service_config;
+    let inst = if cfg!(windows) {
+        Path::new(r"C:\zam")
+    } else {
+        Path::new("/opt/zam")
+    };
+    let abs = inst.join("etc").join("svc.toml");
+    assert_eq!(
+        service_config(Some(Path::new("x.toml")), Some(&abs), Some(inst)),
+        Some(PathBuf::from("x.toml"))
+    );
+    assert_eq!(
+        service_config(None, Some(&abs), Some(inst)),
+        Some(abs.clone())
+    );
+    assert_eq!(
+        service_config(None, Some(Path::new("svc.toml")), Some(inst)),
+        Some(inst.join("svc.toml"))
+    );
+    assert_eq!(service_config(None, None, Some(inst)), None);
+}
+
 /// M8.10 §10.2, F28: служба Windows — чужая запись (каталог данных, `*.dll`, файл в `qdrant\`,
 /// файл ключа) — `error`, чужое чтение конфигурации — `warn`; каждая часть — своим кодом
 /// `acl:*`; предок с чужой записью — строка с путём предка и действием (рецензия T4).

@@ -614,17 +614,30 @@ async fn async_main(cmd: Cmd) -> anyhow::Result<()> {
             json,
         } => {
             // M8.10 §10.2: права установки — у службы этого exe (SCM или юнит systemd); без
-            // `--config` — конфигурация службы из её командной строки (рецензия T4, Minor 10)
+            // `--config` — конфигурация службы из её командной строки, настройки — из неё же
+            // (рецензия T4, Minor 10 и N2)
             let exe = std::env::current_exe().ok();
             let install_dir = exe.as_deref().and_then(|e| e.parent()).map(PathBuf::from);
             let installed = exe.as_deref().and_then(zam_server::service::installed_for);
-            let config = opts
-                .config
-                .clone()
-                .or_else(|| installed.as_ref().and_then(|i| i.config.clone()));
+            let config = zam_server::doctor::service_config(
+                opts.config.as_deref(),
+                installed.as_ref().and_then(|i| i.config.as_deref()),
+                install_dir.as_deref(),
+            );
+            // конфигурация службы: относительные пути в ней — от каталога установки, как у
+            // службы (её рабочий каталог — каталог exe) **[решение исполнителя M8.10]**
+            if opts.config.is_none()
+                && config.is_some()
+                && let Some(d) = &install_dir
+            {
+                let _ = std::env::set_current_dir(d);
+            }
             let service = installed.map(|i| i.name);
             // конфигурация не прочитана — код 2 (M7.4 §7.5 п. 4)
-            let cfg = match load(opts) {
+            let cfg = match load(Opts {
+                config: config.clone(),
+                ..opts
+            }) {
                 Ok(c) => c,
                 Err(e) => {
                     eprintln!("ошибка: конфигурация не прочитана: {e:#}");

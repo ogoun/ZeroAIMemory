@@ -4,10 +4,13 @@ use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use super::check::{check_in, object_issues, update_reason};
+use super::check::{Fix, check_in, object_issues, update_reason};
 use super::preflight::preflight_in;
 use super::targets::{own_policy, root_ok};
-use super::{Target, WRITE_TEXT, ancestors, explicit_grant, inside, is_reparse, key, names, walk};
+use super::{
+    KeyOwner, Target, WRITE_TEXT, ancestors, explicit_grant, inside, is_reparse, key, key_link,
+    key_link_text, key_owner, key_owner_text, names, walk,
+};
 use crate::service::ServiceError;
 use crate::vault::acl;
 
@@ -59,21 +62,50 @@ fn sddl_or(path: &Path) -> String {
 }
 
 /// Файл ключа (§10.1, §10.2; цели без SDDL) — после каталогов, чей обход его уже поправил:
-/// недоверенный владелец → BA (при `owner`), чужая запись или чтение → [`acl::restrict_to_owner`].
-/// Жёсткая ссылка (у файла другие имена) — предупреждение и пропуск: DACL общий у всех имён
-/// (рецензия T4, Minor 7). Нет файла — `None`.
-fn key_file(t: &Target, print: bool, owner: bool, me: Option<&str>) -> io::Result<Option<String>> {
+/// владелец — учётная запись, запустившая `service install`, → BA (при `owner`), чужая запись или
+/// чтение → [`acl::restrict_to_owner`]. До любых изменений (и в плане) — пропуск
+/// (рецензия T4, N1): файл за ссылкой ([`key_link`]: права по пути ушли бы на файл за ней) и
+/// жёсткая ссылка (DACL общий у всех имён; Minor 7) — предупреждение; чужой владелец
+/// ([`KeyOwner::Refuse`]: ключ мог быть подменён) — ошибка. `quiet` — без строк «станет» и «без
+/// изменений» (план ключа в каталоге цели — часть плана каталога). Нет файла — `None`.
+fn key_file(
+    t: &Target,
+    targets: &[Target],
+    print: bool,
+    quiet: bool,
+    owner: bool,
+    me: Option<&str>,
+) -> io::Result<Option<String>> {
+    let head = format!("{} {}", t.part.noun(), t.path.display());
+    match key_link(t, targets) {
+        Ok(None) => {}
+        Ok(Some(why)) => {
+            return Ok(Some(format!(
+                "предупреждение: {head}: {}; права не меняются",
+                key_link_text(&why)
+            )));
+        }
+        Err(e) => {
+            return Ok(Some(format!(
+                "предупреждение: {head}: итоговый путь не прочитан ({e}) — права не меняются"
+            )));
+        }
+    }
     if !t.path.is_file() {
         return Ok(None);
     }
-    let head = format!("{} {}", t.part.noun(), t.path.display());
     let s = match acl::security(&t.path) {
         Ok(s) => s,
         Err(e) => return Ok(Some(format!("{head}: права не прочитаны: {e}"))),
     };
+    let decision = key_owner(&s.owner, me, acl::process_sid());
+    if decision == KeyOwner::Refuse {
+        let text = key_owner_text(&t.path, &acl::account_name(&s.owner));
+        return Ok(Some(format!("ошибка: {head}: {text}; права не меняются")));
+    }
     let (write, read) = object_issues(&s, me, true);
     if write.is_empty() && read.is_empty() {
-        return Ok(Some(format!("{head}: без изменений")));
+        return Ok((!quiet).then(|| format!("{head}: без изменений")));
     }
     if acl::link_count(&t.path).is_ok_and(|n| n > 1) {
         let all: Vec<String> = acl::link_names(&t.path)
@@ -89,14 +121,16 @@ fn key_file(t: &Target, print: bool, owner: bool, me: Option<&str>) -> io::Resul
     }
     let who: Vec<String> = write.iter().chain(&read).cloned().collect();
     if print {
-        return Ok(Some(format!(
-            "{head}: доступен {} — станет: владелец BUILTIN\\Administrators, только SYSTEM и \
-             администраторы",
-            names(&who)
-        )));
+        return Ok((!quiet).then(|| {
+            format!(
+                "{head}: доступен {} — станет: владелец BUILTIN\\Administrators, только SYSTEM \
+                 и администраторы",
+                names(&who)
+            )
+        }));
     }
     let before = sddl_or(&t.path);
-    if owner && !(acl::trusted_owner(&s.owner) || me == Some(s.owner.as_str())) {
+    if owner && decision == KeyOwner::Admins {
         acl::set_owner_admins(&t.path)?;
     }
     let s = acl::security(&t.path)?;
@@ -212,21 +246,20 @@ pub(super) fn run(
         lines.push(line);
     }
     for t in targets.iter().filter(|t| t.sddl.is_none()) {
-        // ключ в каталоге цели поправил обход этой цели — здесь он «без изменений»
+        // ключ в каталоге цели поправил обход этой цели — здесь он «без изменений»; в плане —
+        // только предупреждения и ошибки
         let inside_dir = targets
             .iter()
             .any(|o| o.sddl.is_some() && o.part.dir() && inside(&t.path, &o.path));
-        if print && inside_dir {
-            continue;
-        }
-        if let Some(l) = key_file(t, print, owner, me).map_err(|e| fail(t, e))? {
+        let quiet = print && inside_dir;
+        if let Some(l) = key_file(t, targets, print, quiet, owner, me).map_err(|e| fail(t, e))? {
             lines.push(l);
         }
     }
     if !print {
         for f in check_in(targets, false, me)
             .into_iter()
-            .filter(|f| f.error && f.ancestor && !existed.contains(&key(&f.path)))
+            .filter(|f| f.error && f.fix == Fix::Ancestor && !existed.contains(&key(&f.path)))
         {
             lines.push(format!("предупреждение: {}: {}", f.part.noun(), f.text));
         }

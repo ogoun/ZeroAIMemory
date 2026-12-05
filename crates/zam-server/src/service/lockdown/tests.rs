@@ -746,3 +746,213 @@ fn update_reason_profile_first() {
     let r = update_reason(&ts, &d.join("Other"), me, &|| "W".to_string());
     assert_eq!(r.as_deref(), Some("W"));
 }
+
+/// Цели «установка + файл ключа вне данных».
+fn with_key(inst: &Path, key: &Path) -> Vec<Target> {
+    vec![
+        Target {
+            part: Part::Install,
+            path: inst.to_path_buf(),
+            sddl: Some(closed()),
+        },
+        Target {
+            part: Part::Key,
+            path: key.to_path_buf(),
+            sddl: None,
+        },
+    ]
+}
+
+/// Строка «предупреждение: … файл ключа за ссылкой …» о ключе `key`.
+fn key_link_skipped(lines: &[String], key: &Path) -> bool {
+    lines.iter().any(|l| {
+        l.starts_with("предупреждение:")
+            && l.contains(&key.display().to_string())
+            && l.contains("файл ключа за ссылкой")
+    })
+}
+
+/// Рецензия T4, N1: junction в пути к файлу ключа вне данных (`<d>\lnk\keys\master.key`,
+/// `lnk` → `real`) — предупреждение и пропуск (план и настоящий прогон): права файла за ссылкой
+/// не меняются; проверка — `error` «файл ключа за ссылкой».
+#[test]
+fn key_junction_in_path_skipped() {
+    let d = test_dir("lockdown-key-junction");
+    bounded(&d);
+    let inst = d.join("inst");
+    acl::create_dir_with(&inst, closed()).unwrap();
+    let real = d.join("real");
+    std::fs::create_dir_all(real.join("keys")).unwrap();
+    let victim = real.join("keys").join("master.key");
+    std::fs::write(&victim, b"k").unwrap();
+    acl::protect(&victim, "D:P(A;;FA;;;OW)(A;;FR;;;BU)", false).unwrap();
+    let lnk = d.join("lnk");
+    junction(&lnk, &real);
+    let key = lnk.join("keys").join("master.key");
+    let ts = with_key(&inst, &key);
+    let me = acl::process_sid();
+    let v0 = acl::sddl(&victim).unwrap();
+    let plan = run(&ts, true, false, me).unwrap();
+    assert!(key_link_skipped(&plan, &key), "{plan:?}");
+    let lines = run(&ts, false, false, me).unwrap();
+    assert_eq!(acl::sddl(&victim).unwrap(), v0, "{lines:?}");
+    assert!(key_link_skipped(&lines, &key), "{lines:?}");
+    let f = check_with(&ts, false, Trust::Process);
+    assert!(
+        f.iter().any(|x| x.part == Part::Key
+            && x.error
+            && same(&x.path, &key)
+            && x.text.contains("файл ключа за ссылкой")),
+        "{f:?}"
+    );
+    std::fs::remove_dir(&lnk).unwrap();
+}
+
+/// Рецензия T4, N1: сам файл ключа — символьная ссылка на чужой файл — предупреждение и пропуск,
+/// права файла-цели не меняются. Символьная ссылка на файл без повышения не создаётся (нет
+/// `SeCreateSymbolicLinkPrivilege` и режима разработчика) — тогда пропуск с причиной.
+#[test]
+fn key_symlink_skipped() {
+    let d = test_dir("lockdown-key-symlink");
+    bounded(&d);
+    let inst = d.join("inst");
+    acl::create_dir_with(&inst, closed()).unwrap();
+    let other = d.join("other");
+    let keys = d.join("keys");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::create_dir_all(&keys).unwrap();
+    let victim = other.join("victim.txt");
+    std::fs::write(&victim, b"x").unwrap();
+    acl::protect(&victim, "D:P(A;;FA;;;OW)(A;;FR;;;BU)", false).unwrap();
+    let key = keys.join("master.key");
+    if let Err(e) = std::os::windows::fs::symlink_file(&victim, &key) {
+        assert!(
+            !acl::is_elevated(),
+            "повышенный процесс: символьная ссылка не создана: {e}"
+        );
+        eprintln!(
+            "пропуск: символьная ссылка на файл не создаётся без повышения или режима \
+             разработчика ({e})"
+        );
+        return;
+    }
+    let ts = with_key(&inst, &key);
+    let me = acl::process_sid();
+    let v0 = acl::sddl(&victim).unwrap();
+    let lines = run(&ts, false, false, me).unwrap();
+    assert_eq!(acl::sddl(&victim).unwrap(), v0, "{lines:?}");
+    assert!(key_link_skipped(&lines, &key), "{lines:?}");
+    let f = check_with(&ts, false, Trust::Process);
+    assert!(
+        f.iter().any(|x| x.part == Part::Key
+            && x.error
+            && same(&x.path, &key)
+            && x.text.contains("файл ключа за ссылкой")),
+        "{f:?}"
+    );
+    std::fs::remove_file(&key).unwrap();
+}
+
+/// Рецензия T4, N1 (логика решения): владелец файла ключа меняется на администраторов, только
+/// если это учётная запись, запустившая `service install`; доверенный (SYSTEM, администраторы,
+/// TrustedInstaller) не меняется; любой другой — отказ (ключ мог быть подменён).
+#[test]
+fn key_owner_decision() {
+    let user = "S-1-5-21-1-2-3-1001";
+    let other = "S-1-5-21-1-2-3-1002";
+    for sid in [acl::SID_SYSTEM, acl::SID_ADMINS, acl::SID_TRUSTED_INSTALLER] {
+        assert_eq!(key_owner(sid, None, Some(user)), KeyOwner::Keep, "{sid}");
+    }
+    // `me` — доверенный SID тестов без повышения
+    assert_eq!(key_owner(user, Some(user), Some(user)), KeyOwner::Keep);
+    assert_eq!(key_owner(user, None, Some(user)), KeyOwner::Admins);
+    assert_eq!(key_owner(other, None, Some(user)), KeyOwner::Refuse);
+    assert_eq!(key_owner(other, None, None), KeyOwner::Refuse);
+}
+
+/// Рецензия T4, N1: файл ключа вне данных с чужим владельцем («Пользователи») — `service
+/// install` его не меняет (строка «ошибка: … владелец файла ключа …»), проверка — `error` с тем
+/// же текстом. Чужого владельца ставит только повышенный процесс.
+#[test]
+fn key_foreign_owner_refused() {
+    if !elevated() {
+        return;
+    }
+    let d = test_dir("lockdown-key-owner");
+    bounded(&d);
+    let inst = d.join("inst");
+    acl::create_dir_with(&inst, closed()).unwrap();
+    let keys = d.join("keys");
+    std::fs::create_dir_all(&keys).unwrap();
+    let key = keys.join("master.key");
+    std::fs::write(&key, b"k").unwrap();
+    acl::enable_privileges(&["SeTakeOwnershipPrivilege", "SeRestorePrivilege"]).unwrap();
+    acl::protect(&key, KEY_FILE_SDDL, false).unwrap();
+    acl::set_owner_for_test(&key, "S-1-5-32-545").unwrap();
+    let ts = with_key(&inst, &key);
+    let k0 = acl::sddl(&key).unwrap();
+    let lines = run(&ts, false, true, None).unwrap();
+    assert_eq!(acl::sddl(&key).unwrap(), k0, "{lines:?}");
+    let owner = acl::account_name("S-1-5-32-545");
+    assert!(
+        lines.iter().any(|l| l.starts_with("ошибка:")
+            && l.contains(&key.display().to_string())
+            && l.contains(&format!("владелец файла ключа {owner}"))
+            && l.contains("не подменён")),
+        "{lines:?}"
+    );
+    let f = check(&ts, false);
+    assert!(
+        f.iter().any(|x| x.part == Part::Key
+            && x.error
+            && x.text.contains(&format!("владелец файла ключа {owner}"))),
+        "{f:?}"
+    );
+    acl::set_owner_admins(&key).unwrap();
+    release(&inst);
+}
+
+/// Рецензия T4, N3: корень цели — ссылка: причина режима без кнопки и отказ помощника — текст о
+/// ссылке с действием, без команды `service install` (такой корень он не закрывает).
+#[test]
+fn link_root_reason_without_install() {
+    let d = test_dir("lockdown-link-root");
+    bounded(&d);
+    let real = d.join("real");
+    acl::create_dir_with(&real, closed()).unwrap();
+    let inst = d.join("inst");
+    junction(&inst, &real);
+    let config = d.join("config.toml");
+    std::fs::write(&config, b"").unwrap();
+    let data = d.join("data");
+    acl::create_dir_with(&data, closed()).unwrap();
+    let ts = update_targets(&inst, &config, &data);
+    let me = acl::process_sid();
+    let r = update_reason(&ts, &d.join("Users"), me, &|| "W".to_string()).unwrap();
+    assert!(
+        r != "W" && r.contains(&inst.display().to_string()) && r.contains("укажите настоящий"),
+        "{r}"
+    );
+    let h = helper_refusal(&inst, &config, &data, "CMD").unwrap();
+    assert!(
+        h.contains(&inst.display().to_string())
+            && h.contains("укажите настоящий")
+            && !h.contains("выполните CMD"),
+        "{h}"
+    );
+    std::fs::remove_dir(&inst).unwrap();
+}
+
+/// Рецензия T4, N4: создаваемый каталог в корне тома (`C:\ZeroAIMemory`) — совет создать его
+/// заранее или выбрать `C:\ProgramData\ZeroAIMemory`, а не менять права корня тома; у
+/// обычного родителя — прежнее действие.
+#[test]
+fn created_text_volume_root() {
+    let t = created_text(Path::new(r"C:\ZeroAIMemory"), Path::new(r"C:\"), "X");
+    assert!(
+        t.contains(r"C:\ProgramData\ZeroAIMemory") && !t.contains("уберите право записи"),
+        "{t}"
+    );
+    let t = created_text(Path::new(r"C:\a\b"), Path::new(r"C:\a"), "X");
+    assert!(t.contains(r"уберите право записи у X на C:\a"), "{t}");
+}
