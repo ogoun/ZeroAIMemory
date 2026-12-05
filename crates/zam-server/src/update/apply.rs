@@ -109,6 +109,16 @@ pub const SPACE_RESERVE: u64 = 64 << 20;
 /// [`cli`]); 0 — не было. Тесты подставляют свой флаг ([`ApplyArgs::interrupt`]).
 static SIGNAL: AtomicI32 = AtomicI32::new(0);
 
+/// Сроки пробы распакованного сервера, начатой в `now` при сроке подготовки `deadline` (W6.1):
+/// сама проба — до `now + PROBE_TIMEOUT`, её поток ждётся до большего из `deadline` и конца пробы
+/// с запасом [`PROBE_SPARE`]. Проба у края срока подготовки продлевает его — текст отказа шага
+/// называет этот срок от начала помощника ([`span_text`]: «51 мин 5 с», если проба началась за
+/// минуту до края 50 мин).
+fn probe_window(deadline: Instant, now: Instant) -> (Instant, Instant) {
+    let probe_until = now + PROBE_TIMEOUT;
+    (probe_until, deadline.max(probe_until + PROBE_SPARE))
+}
+
 /// Срок для человека: «N мин», «N с» или «N мин M с» (доли секунды отбрасываются).
 fn span_text(d: Duration) -> String {
     let s = d.as_secs();
@@ -1569,13 +1579,12 @@ impl Helper<'_> {
         // потоке с ходом и опросом сигнала, как загрузка (служба ещё не тронута — сигнал
         // прерывает шаг без отката); процесс пробы при сигнале и по сроку убивается (W6.2)
         let exe = stage.join(exe_name());
-        let now = Instant::now();
-        let probe_until = now + PROBE_TIMEOUT;
+        let (probe_until, wait_until) = probe_window(deadline, Instant::now());
         let stop = self.stop_flag();
         let staged = self
             .polled_settle(
                 "проба версии распакованного сервера",
-                deadline.max(probe_until + PROBE_SPARE),
+                wait_until,
                 Some(PROBE_SPARE),
                 move || probe_version_until(&exe, probe_until, &stop),
             )?
@@ -2158,13 +2167,25 @@ mod tests {
         assert!(out.starts_with("zam-server 0.0.33"), "{out}");
     }
 
-    /// W6.1: срок в тексте отказа шага — фактический.
+    /// W6.1: срок в тексте отказа шага — фактический и от начала помощника (`deadline − t0` в
+    /// [`Applier::polled_settle`]), не длительность самой пробы (доправка волны стыков, m4). Проба
+    /// в начале подготовки — срок подготовки «50 мин»; проба за минуту до края — полные 120 с и
+    /// запас 5 с продлевают его до «51 мин 5 с».
     #[test]
     fn span_text_forms() {
         assert_eq!(span_text(PREPARE_LIMIT), "50 мин");
         assert_eq!(span_text(Duration::from_millis(3_005_700)), "50 мин 5 с");
         assert_eq!(span_text(Duration::from_secs(45)), "45 с");
-        assert_eq!(span_text(PROBE_TIMEOUT + PROBE_SPARE), "2 мин 5 с");
+        let t0 = Instant::now();
+        let deadline = t0 + PREPARE_LIMIT;
+        let early = t0 + Duration::from_secs(60);
+        let (until, wait) = probe_window(deadline, early);
+        assert_eq!(until, early + PROBE_TIMEOUT);
+        assert_eq!(span_text(wait - t0), "50 мин");
+        let late = deadline - Duration::from_secs(60);
+        let (until, wait) = probe_window(deadline, late);
+        assert_eq!(until, late + PROBE_TIMEOUT, "проба — полные 120 с");
+        assert_eq!(span_text(wait - t0), "51 мин 5 с");
     }
 
     /// M8.9 T11 (Приложение 8): откат баз ждётся со сроком — уложился: код выхода и вывод;

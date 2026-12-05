@@ -93,7 +93,10 @@ pub(super) struct Deep {
     pub warning: Option<String>,
     /// Причина строки «недоступен» (`model_error`, `timeout`).
     pub down: Option<&'static str>,
-    /// Срок препроцессинга, мс (у `off`/`skipped` — `None`: срок запроса прежний).
+    /// Фактический срок препроцессинга от начала запроса, мс: `budget_ms`, урезанный полем
+    /// `timeout_ms` (с резервом на сборку, `span` в [`run`]) — до него продлевается срок учёта
+    /// показа (M8.9, доправка волны стыков, m3: не дольше, чем клиент ждёт ответ); у
+    /// `off`/`skipped` — `None` (срок запроса прежний).
     pub budget_ms: Option<u64>,
     /// Трасса отбора (`trace: true`).
     pub trace: Option<Value>,
@@ -671,7 +674,7 @@ pub(super) async fn run(
         seen,
         warning: None,
         down,
-        budget_ms: Some(u.budget_ms),
+        budget_ms: Some(span),
         trace: trace_v,
     }
 }
