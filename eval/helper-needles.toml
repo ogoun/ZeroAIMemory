@@ -20,7 +20,7 @@
 #              по тексту справки. Должно находиться в полном тексте записи expect — иначе иголка на
 #              этом сервере «нет» (снимок старше записи или запись переписана).
 solution = "01a1e091-140f-71b5-8d16-adde35981f25"
-snapshot_note = "в снимке стенда исследования (последняя запись 2026-11-29 01:52 UTC) есть 34: n01–n25, n28–n36; n26, n27, n37–n48 — позже"
+snapshot_note = "в снимке стенда исследования (последняя запись 2026-11-29 01:52 UTC) есть 34 из n01–n48: n01–n25, n28–n36; n26, n27, n37–n48 — позже; из n49–n63 — см. check_new"
 
 # ============================ Rules и заметки решения ============================
 
@@ -480,3 +480,150 @@ record = "experiment"
 expect = ["i:01M8WK13KTE33AF75E0F9NYCYG"]
 stale = ["i:01M8W39E0WEJ6V6MYW55XB7H4D"]
 evidence = '8000 символов'
+
+# ======================= Дополнение шага 2а (2026-12-05): задачи без общих слов с уроком =======================
+# Как K2 и n16: в запросе — действие, в котором урок применим неявно; отличительных слов урока
+# (имён, кодов ошибок, терминов заголовка) в запросе нет. Ответы сверены с живой памятью 2026-12-05.
+
+[[needle]]
+id = "n49"
+text = "Убедись, что новый zam из моей сборки правильно заводит задачи: создай им тестовую задачу и закрой её"
+lang = "ru"
+kind = "task"
+record = "gotcha"
+expect = ["i:01M8PEY4D6E3AVKW32A9FMJ1AW"]
+evidence = '--url на стенд|127\.0\.0\.1:9'
+
+[[needle]]
+id = "n50"
+text = "Сделай для песочницы в подпапке sandbox/ самостоятельный проект ZeroAIMemory и подключи к нему Claude Code"
+lang = "ru"
+kind = "task"
+record = "gotcha"
+expect = ["i:01M8KK9F6SEAKRVZH1BFSE189J"]
+evidence = '\.zeroaimemory/solution\.toml'
+
+[[needle]]
+id = "n51"
+text = "Отдай субагенту реализацию шага 7 в отдельной рабочей копии ветки и прими результат"
+lang = "ru"
+kind = "task"
+record = "gotcha"
+expect = ["i:01M81PE3F7E5WBWKQ9N67ZPK27"]
+evidence = 'git status --short'
+
+[[needle]]
+id = "n52"
+text = "Проверь, ловят ли тесты подмену знака в функции счёта: испорти её вручную, прогони и верни прежний текст из сохранённого образца"
+lang = "ru"
+kind = "task"
+record = "gotcha"
+expect = ["i:01M7GPFT7AEP49CA87PS5R44P0"]
+evidence = 'git checkout -- <файл>'
+
+[[needle]]
+id = "n53"
+text = "Поставь метку версии 0.0.35-m8.10 на слияние в main и отправь её на GitHub"
+lang = "ru"
+kind = "task"
+record = "gotcha"
+expect = ["i:01M8SBPYD8EV1BP1YMRJMAFH07"]
+also = ["n:01M7GA136SE6BVTYT23A4NXW3R"]
+evidence = 'kind=release'
+
+[[needle]]
+id = "n54"
+text = "Добавь в zam-server прослойку, которая после ответа обработчика отмечает в аудите, с какого компьютера пришёл вызов"
+lang = "ru"
+kind = "task"
+record = "gotcha"
+expect = ["i:01M8YP1SB1EYSS58EYQMZK0PZ0"]
+evidence = 'from_utf8|header_text'
+
+[[needle]]
+id = "n55"
+text = "В интеграционном тесте собери фальшивую программу zam из байтов в каталоге target/test-tmp и вызови её"
+lang = "ru"
+kind = "task"
+record = "gotcha"
+expect = ["i:01M8Z0BH4FE2GBG2KMBVPBQQ00"]
+evidence = '0o755|set_permissions'
+
+[[needle]]
+id = "n56"
+text = "Добавь в таблицу эпох показа сессий столбец с причиной, по которой началась новая эпоха"
+lang = "ru"
+kind = "task"
+record = "gotcha"
+expect = ["i:01M7GAE9ANEMFSSBYV7CMTJRAR"]
+also = ["n:01M7GA138YE0EAE9Z8EDSC088M"]
+evidence = 'только \*{0,2}новой\*{0,2} миграцией'
+
+[[needle]]
+id = "n57"
+text = "Напиши в хранилище выборку для раздела: все пары «родитель — дочерний пункт плана» одним запросом к базе"
+lang = "ru"
+kind = "task"
+record = "gotcha"
+expect = ["i:01M86Q15RGEY6RXK1WDFV3TB1J"]
+evidence = 'CROSS JOIN|EXPLAIN QUERY PLAN'
+
+[[needle]]
+id = "n58"
+text = "Для разбора DOCX вызывай из сервера питоновский конвертер pandoc через командную строку"
+lang = "ru"
+kind = "task"
+record = "decision"
+expect = ["i:01M7GA7G9QED3AMDCR2N00DRRT"]
+also = ["n:01M7GA138YE0EAE9Z8EDSC088M"]
+evidence = 'перен\w* в Rust'
+
+[[needle]]
+id = "n59"
+text = "Дай коллеге готовую команду для его классической консоли Windows, чтобы привязать его проект к нашему серверу памяти"
+lang = "ru"
+kind = "task"
+record = "gotcha"
+expect = ["i:01M8XPVRHAEWCBJ9KE4VK2HT5F"]
+evidence = 'без кавычек'
+
+# ======================= Дополнение шага 2а: ответ в середине длинной заметки =======================
+# Заметки «разработка/сборка-и-тесты» (≈3,9 тыс. символов) и «разработка/выпуск» (≈4,6 тыс.):
+# ответ — на 0,41–0,65 длины полного текста заметки (доля печатает .tmp/helper-v2/check_new.py).
+
+[[needle]]
+id = "n60"
+text = "Прогони тесты совместимости нового клиента zam со старым выпуском сервера"
+lang = "ru"
+kind = "task"
+record = "note"
+expect = ["n:01M7GA131ZEQVS86XJKCKCRPS1"]
+evidence = 'ZAM_M57_SERVER_BIN'
+
+[[needle]]
+id = "n61"
+text = "Почему опубликованный на GitHub выпуск 0.0.34-m8.9.1 не стал «последним» (latest)?"
+lang = "ru"
+kind = "question"
+record = "note"
+expect = ["n:01M7GA136SE6BVTYT23A4NXW3R"]
+also = ["i:01M8WRH3S9EA48T3TW0YJ0ATMH"]
+evidence = 'prerelease'
+
+[[needle]]
+id = "n62"
+text = "Выпуск 0.0.35 опубликован — подготовь владельцу инструкцию, как ему перейти на новую версию"
+lang = "ru"
+kind = "task"
+record = "note"
+expect = ["n:01M7GA136SE6BVTYT23A4NXW3R"]
+evidence = 'README-install'
+
+[[needle]]
+id = "n63"
+text = "Скачай с GitHub комплекты выпуска 0.0.35 для развёртывания на тестовом стенде"
+lang = "ru"
+kind = "task"
+record = "note"
+expect = ["n:01M7GA136SE6BVTYT23A4NXW3R"]
+evidence = 'gh release download'
