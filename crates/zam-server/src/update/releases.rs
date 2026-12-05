@@ -635,12 +635,23 @@ mod tests {
 
     /// Поддельный API на петле: каждое соединение получает ответ кодом `status` с телом `body`.
     fn serve(status: u16, body: &'static str) -> String {
+        serve_counted(status, body).0
+    }
+
+    /// [`serve`] и счётчик принятых соединений (попыток клиента).
+    fn serve_counted(
+        status: u16,
+        body: &'static str,
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
         use std::io::{Read, Write};
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", l.local_addr().unwrap());
+        let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = std::sync::Arc::clone(&count);
         std::thread::spawn(move || {
             for conn in l.incoming() {
                 let Ok(mut s) = conn else { return };
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let mut req = Vec::new();
                 let mut b = [0u8; 1024];
                 while !req.windows(4).any(|w| w == b"\r\n\r\n") {
@@ -658,7 +669,7 @@ mod tests {
                 let _ = s.write_all(body.as_bytes());
             }
         });
-        url
+        (url, count)
     }
 
     /// M8.10 §11, D05: текст ошибки по виду — сети нет («нет связи с GitHub»), ответ не 2xx
@@ -711,8 +722,13 @@ mod tests {
     /// прочие коды — как у списка. 4xx — без повтора, одна попытка.
     #[test]
     fn by_tag_404_names_version() {
-        let api = serve(404, r#"{"message":"Not Found"}"#);
+        let (api, tries) = serve_counted(404, r#"{"message":"Not Found"}"#);
         let e = by_tag(&api, "o/r", &version::parse("0.0.99").unwrap()).unwrap_err();
+        assert_eq!(
+            tries.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "4xx — без повтора"
+        );
         assert_eq!(
             e,
             ReleasesError::NoRelease {

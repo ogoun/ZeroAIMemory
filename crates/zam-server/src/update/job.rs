@@ -36,7 +36,8 @@
 //!   backup}` за итоговый `status.json`, ещё не записанный в аудит, — ровно один раз между
 //!   перезапусками (метка `audited-<задача>` в рабочем каталоге — JSON `{state, at}`: `pending`
 //!   до записи аудита, `done` после; M8.10 §11, D12; появляется сразу с телом — жёсткая ссылка на
-//!   записанный временный файл, [`claim_audit`]); пишут старт сервера ([`boot`]), опрос
+//!   записанный временный файл, [`claim_audit`]; без жёстких ссылок — см. [`Publish::New`]);
+//!   пишут старт сервера ([`boot`]), опрос
 //!   `GET /admin/update`, `POST /admin/update/apply` (итог прошлой задачи) и сбой задачи на
 //!   сервере. Метка `pending` старше [`PENDING_RETRY_MIN`] мин (процесс упал между меткой и
 //!   записью) — повтор аудита при старте. Пустая или неразборная метка (так писал 0.0.33) —
@@ -383,12 +384,19 @@ fn write_json_with(
 
 /// [`Publish::New`]: `path` — жёсткая ссылка на готовый `tmp`; без жёстких ссылок —
 /// `create_new` и `body` (не записано — созданный файл удаляется: пустой остался бы навсегда).
+/// Переход на запасной путь — WARN (раунд 1 рецензии T3, Minor 1): гарантия «метка сразу с
+/// телом» на такой файловой системе ослаблена, а метку берут один раз на задачу — шума нет.
 fn link_new(tmp: &Path, path: &Path, body: &[u8]) -> io::Result<()> {
     match std::fs::hard_link(tmp, path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(e),
         Err(e) => {
-            tracing::debug!(error = %e, path = %path.display(), "жёсткая ссылка не создана: create_new");
+            tracing::warn!(
+                error = %e,
+                path = %path.display(),
+                "жёсткая ссылка не создана: метка пишется create_new — упавший посреди записи \
+                 процесс оставит пустую метку"
+            );
             let mut f = guarded(
                 std::fs::OpenOptions::new().write(true).create_new(true),
                 false,
@@ -893,9 +901,38 @@ pub async fn boot(
         }
     }
     let status = expire_stale(dir, status, mode, setup, start_timeout_s, now);
+    sweep_audit_tmp(dir, now);
     // повтор `pending` — только здесь: опрос страницы мог застать аудит, идущий в этом же процессе
     if let Some(claim) = claim_audit(dir, &status, true, now) {
         write_claimed(system, &status, claim).await;
+    }
+}
+
+/// Уборка временных файлов меток аудита `.audited-<задача>.<n>.tmp` (раунд 1 рецензии T3,
+/// Minor 3): процесс, упавший между записью и публикацией, оставляет такой файл навсегда (уборка
+/// меток берёт только `audited-`). Удаляются только старше [`PENDING_RETRY_MIN`] мин на `now`:
+/// запись метки столько не длится — записываемый сейчас файл не трогается. Сбои — без ошибки.
+fn sweep_audit_tmp(dir: &Path, now: Timestamp) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let limit = std::time::Duration::from_secs(u64::try_from(PENDING_RETRY_MIN).unwrap_or(0) * 60);
+    let now = std::time::SystemTime::from(now);
+    for e in rd.flatten() {
+        let n = e.file_name().to_string_lossy().into_owned();
+        if !(n.starts_with(&format!(".{AUDITED_PREFIX}")) && n.ends_with(".tmp")) {
+            continue;
+        }
+        let old = e
+            .metadata()
+            .ok()
+            .filter(std::fs::Metadata::is_file)
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| now.duration_since(t).ok())
+            .is_some_and(|age| age > limit);
+        if old {
+            let _ = std::fs::remove_file(e.path());
+        }
     }
 }
 
@@ -1049,7 +1086,8 @@ impl AuditClaim {
 /// `retry_pending` (старт сервера) и старше [`PENDING_RETRY_MIN`] мин на `now`. Метку не создать
 /// — WARN, ничего (иначе — повтор на каждом опросе). Метка появляется сразу с телом (жёсткая
 /// ссылка на записанный временный файл): упавший посреди записи процесс не оставляет пустой
-/// метки, которая читалась бы как «записано» (раунд 1 рецензии T3, Minor 2).
+/// метки, которая читалась бы как «записано» (раунд 1 рецензии T3, Minor 2) — при жёстких
+/// ссылках; без них — см. [`Publish::New`] (переход на запасной путь — WARN).
 pub fn claim_audit(
     dir: &Path,
     status: &JobStatus,
@@ -1654,6 +1692,36 @@ mod tests {
             );
             assert!(e.contains("--recover"), "{e}");
         }
+    }
+
+    /// Раунд 1 рецензии T3, Minor 3: брошенные временные файлы меток аудита старше
+    /// `PENDING_RETRY_MIN` удаляются при старте, свежие (запись идёт) и прочие файлы — нет.
+    #[test]
+    fn audit_tmp_swept_by_age() {
+        let d = crate::test_util::dir_in_target("update-audit-tmp-sweep");
+        let now = ts("2026-12-03T10:30:00Z");
+        let at = |s: &str| std::time::SystemTime::from(ts(s));
+        let files = [
+            (".audited-j1.00ab.tmp", "2026-12-03T10:00:00Z", false),
+            (".audited-j2.00cd.tmp", "2026-12-03T10:25:00Z", true),
+            ("audited-j1", "2026-12-03T10:00:00Z", true),
+            (".status.json.00ef.tmp", "2026-12-03T10:00:00Z", true),
+        ];
+        for (name, mtime, _) in files {
+            let p = d.join(name);
+            std::fs::write(&p, b"{}").unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&p)
+                .unwrap()
+                .set_modified(at(mtime))
+                .unwrap();
+        }
+        sweep_audit_tmp(&d, now);
+        for (name, _, kept) in files {
+            assert_eq!(d.join(name).exists(), kept, "{name}");
+        }
+        sweep_audit_tmp(&d.join("нет"), now);
     }
 
     /// Итог задачи пишется так же, как ход (с повтором `rename` на занятость — Windows).

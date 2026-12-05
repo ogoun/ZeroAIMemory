@@ -671,6 +671,19 @@ async fn async_main(cmd: Cmd) -> anyhow::Result<()> {
                 Ok(c) => c,
                 Err(e) => {
                     eprintln!("ошибка: конфигурация не прочитана: {e:#}");
+                    // рецензия T4, раунд 2, M2: конфигурация службы закрыта её правами
+                    let hint = config
+                        .as_deref()
+                        .and_then(|p| std::fs::File::open(p).err())
+                        .and_then(|io| {
+                            zam_server::doctor::config_denied_hint(
+                                io.kind(),
+                                zam_server::doctor::elevated(),
+                            )
+                        });
+                    if let Some(h) = hint {
+                        eprintln!("{h}");
+                    }
                     std::process::exit(2);
                 }
             };

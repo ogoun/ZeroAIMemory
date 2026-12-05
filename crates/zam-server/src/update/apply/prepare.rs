@@ -158,11 +158,7 @@ impl Helper<'_> {
                 deadline,
                 move || releases::by_tag(&api, &repo, &v),
             )?
-            .map_err(|e| match e {
-                // текст сам называет выпуск
-                releases::ReleasesError::NoRelease { .. } => e.to_string(),
-                e => format!("выпуск v{target}: {e}"),
-            })?;
+            .map_err(|e| release_error(target, e))?;
         let flavor = crate::update::flavor(&self.env.install_dir);
         let name = releases::asset_name(target, PLATFORM, flavor);
         let archive = rel
@@ -395,9 +391,38 @@ impl Helper<'_> {
     }
 }
 
+/// Причина `failed` по ошибке запроса выпуска `v<target>`: [`releases::ReleasesError::NoRelease`]
+/// сам называет выпуск — без приставки (иначе «выпуск vX: выпуска vX …», раунд 1 рецензии T3,
+/// Minor 2); прочие — с приставкой «выпуск vX: ».
+fn release_error(target: &Version, e: releases::ReleasesError) -> String {
+    match e {
+        releases::ReleasesError::NoRelease { .. } => e.to_string(),
+        e => format!("выпуск v{target}: {e}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Раунд 1 рецензии T3, Minor 2: `NoRelease` сам называет выпуск — без приставки «выпуск
+    /// vX:» (иначе выпуск назван дважды); прочие ошибки — с приставкой.
+    #[test]
+    fn release_error_names_version_once() {
+        let v = zam_core::version::parse("0.0.99").unwrap();
+        let none = releases::ReleasesError::NoRelease {
+            tag: "v0.0.99".into(),
+        };
+        assert_eq!(
+            release_error(&v, none),
+            "выпуска v0.0.99 на GitHub нет (код 404) — проверьте версию и [update] repo"
+        );
+        let bad = releases::ReleasesError::Invalid("не JSON".into());
+        assert_eq!(
+            release_error(&v, bad),
+            "выпуск v0.0.99: ответ GitHub не разобран: не JSON"
+        );
+    }
 
     /// S9: место для замены — новые файлы, копия заменяемых и запас на томе установки; копия и
     /// запас на томе рабочего каталога; не хватает — причина с цифрами, до остановки службы.

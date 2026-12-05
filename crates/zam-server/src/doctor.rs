@@ -150,6 +150,34 @@ pub fn service_config(
     })
 }
 
+/// Подсказка к отказу чтения конфигурации `doctor` (рецензия T4, раунд 2, M2): отказано в
+/// доступе (`kind`) и процесс не повышен (`elevated`) — конфигурация закрыта правами службы
+/// (`CONFIG_SDDL`: только SYSTEM и администраторы с повышением; Linux — root), иначе `None`.
+pub fn config_denied_hint(kind: std::io::ErrorKind, elevated: bool) -> Option<&'static str> {
+    if kind != std::io::ErrorKind::PermissionDenied || elevated {
+        return None;
+    }
+    Some(if cfg!(windows) {
+        "конфигурация закрыта правами службы — запустите zam-server doctor от имени \
+         администратора (PowerShell «Запуск от имени администратора»)"
+    } else {
+        "конфигурация закрыта правами службы — запустите sudo zam-server doctor"
+    })
+}
+
+/// Процесс повышен: Windows — токен администратора с повышением, Linux — euid 0.
+pub fn elevated() -> bool {
+    #[cfg(windows)]
+    {
+        crate::vault::acl::is_elevated()
+    }
+    #[cfg(unix)]
+    {
+        // SAFETY: geteuid без аргументов и побочных эффектов
+        unsafe { libc::geteuid() == 0 }
+    }
+}
+
 /// Отказ `doctor`.
 #[derive(Debug, thiserror::Error)]
 pub enum DoctorError {
@@ -1533,4 +1561,27 @@ async fn fix_blobs(
         restored,
         ..Default::default()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Рецензия T4, раунд 2, M2: отказ в доступе к конфигурации без повышения — подсказка
+    /// запустить `doctor` повышенным; с повышением или по другой причине — без подсказки.
+    #[test]
+    fn config_denied_hint_only_without_elevation() {
+        use std::io::ErrorKind;
+        let h = config_denied_hint(ErrorKind::PermissionDenied, false).unwrap();
+        assert!(
+            h.starts_with("конфигурация закрыта правами службы — запустите "),
+            "{h}"
+        );
+        assert!(h.contains("zam-server doctor"), "{h}");
+        if cfg!(windows) {
+            assert!(h.contains("от имени администратора"), "{h}");
+        }
+        assert_eq!(config_denied_hint(ErrorKind::PermissionDenied, true), None);
+        assert_eq!(config_denied_hint(ErrorKind::NotFound, false), None);
+    }
 }

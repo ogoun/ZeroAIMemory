@@ -213,6 +213,46 @@ fn master_key_and_update_bin_untouched() {
     release(&bin);
 }
 
+/// Рецензия T4, раунд 2, M3: итоговый путь ключа не прочитан не из-за прав — `Fix::Manual`
+/// (без команды `service install`, которая такой ключ пропускает); отказ в доступе — `Install`.
+#[test]
+fn key_path_unreadable_fix_kind() {
+    use super::check::key_path_fix;
+    let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+    assert_eq!(key_path_fix(&denied), (Fix::Install, true));
+    let other = std::io::Error::other("GetFinalPathNameByHandleW не поддерживается");
+    assert_eq!(key_path_fix(&other), (Fix::Manual, false));
+}
+
+/// Рецензия T4, раунд 2, M1: файл ключа в каталоге цели — своя политика её обхода (обход не
+/// меняет его владельца и DACL; решение — только у `key_file`), у самого ключа своей политики нет.
+#[test]
+fn key_inside_target_is_own_policy() {
+    let d = test_dir("lockdown-key-own-policy");
+    let data = d.join("data");
+    let key = data.join("master.key");
+    let ts = vec![
+        Target {
+            part: Part::Data,
+            path: data.clone(),
+            sddl: Some(DATA_DIR_SDDL),
+        },
+        Target {
+            part: Part::Key,
+            path: key.clone(),
+            sddl: None,
+        },
+        Target {
+            part: Part::Config,
+            path: d.join("config.toml"),
+            sddl: Some(acl::CONFIG_SDDL),
+        },
+    ];
+    let skip = super::targets::own_policy(&ts, &ts[0]);
+    assert_eq!(skip, vec![super::key(&key)]);
+    assert!(super::targets::own_policy(&ts, &ts[1]).is_empty());
+}
+
 /// §10.1: данные внутри установки — своя политика (только SYSTEM и администраторы, без
 /// чтения пользователями), установка — своя; конфигурация — без наследования.
 #[test]

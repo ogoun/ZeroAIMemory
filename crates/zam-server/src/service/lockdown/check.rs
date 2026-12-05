@@ -132,6 +132,17 @@ fn denied(e: &io::Error) -> bool {
     e.kind() == io::ErrorKind::PermissionDenied
 }
 
+/// Исправление для нечитаемого итогового пути ключа: отказ в доступе — `service install`
+/// (повышенный прогон прочитает), прочее — вручную: `service install` такой ключ пропускает с
+/// предупреждением, совет с его командой водил бы по кругу (рецензия T4, раунд 2, M3).
+pub(super) fn key_path_fix(e: &io::Error) -> (Fix, bool) {
+    if denied(e) {
+        (Fix::Install, true)
+    } else {
+        (Fix::Manual, false)
+    }
+}
+
 /// Проверка прав целей (§10.2, `doctor`): корень (и файлы установки), его наследуемые записи,
 /// предки; `full` — обход дерева со ссылками. Чужая запись или недоверенный владелец — `error`
 /// (и у файла ключа; у предков ключа вне данных — предупреждение: §10.1 их только проверяет),
@@ -174,9 +185,8 @@ pub(super) fn check_in(targets: &[Target], full: bool, me: Option<&str>) -> Vec<
                     continue;
                 }
                 Err(e) => {
-                    let kind = (Fix::Install, denied(&e));
                     let text = format!("итоговый путь не прочитан: {e}");
-                    push(t.part, &t.path, true, kind, text);
+                    push(t.part, &t.path, true, key_path_fix(&e), text);
                     continue;
                 }
             }
