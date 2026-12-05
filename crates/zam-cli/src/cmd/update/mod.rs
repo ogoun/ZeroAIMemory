@@ -403,7 +403,7 @@ impl Net {
     /// Версия сервера из `GET /api/v1/health` (`version`).
     fn server_version(&self) -> Result<Version, CliError> {
         let unreachable = |what: String| CliError::new(EXIT_UNREACHABLE, what);
-        let agent = client::agent(&self.url, Timeouts::Probe);
+        let agent = client::agent(Timeouts::Probe);
         let mut resp = self
             .request(agent.get(&format!("{}/api/v1/health", self.url)))
             .call()
@@ -495,7 +495,7 @@ impl Net {
     /// Одна попытка [`Net::fetch`]: сбой, после которого загрузку стоит повторить, —
     /// [`Fetch::Again`].
     fn fetch_once(&self, dest: &Path) -> Result<(), Fetch> {
-        let agent = client::agent(&self.url, Timeouts::Transfer);
+        let agent = client::agent(Timeouts::Transfer);
         let resp = self
             .request(agent.get(&format!("{}/downloads/zam/{PLATFORM}", self.url)))
             .call()

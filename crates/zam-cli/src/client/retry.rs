@@ -459,7 +459,7 @@ mod tests {
             assert_eq!(Retry::of(Timeouts::Deadline(Instant::now())), Retry::Hook);
         }
         // соединение у команд, `zam mcp` и загрузок — 10 с, у `zam status` — 2 с
-        let t = |p| agent("http://127.0.0.1:1", p).config().timeouts();
+        let t = |p| agent(p).config().timeouts();
         for p in [Timeouts::Transfer, Timeouts::Mcp, Timeouts::Download] {
             assert_eq!(t(p).connect, Some(s(10)), "{p:?}");
             assert_eq!(t(p).resolve, Some(s(10)), "{p:?}");
