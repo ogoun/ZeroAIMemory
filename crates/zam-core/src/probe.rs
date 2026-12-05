@@ -34,7 +34,8 @@ const POLL: Duration = Duration::from_millis(20);
 pub enum ProbeError {
     /// Процесс не запустился.
     Spawn(std::io::Error),
-    /// Ожидание выхода не удалось (`try_wait`); процесс убит.
+    /// Ожидание выхода не удалось (`try_wait`); процесс убит. Текст «сбой ожидания выхода: …»
+    /// **[решение исполнителя M8.10]** (спецификация его не задаёт).
     Wait(std::io::Error),
     /// Срок вышел — сколько прошло от запуска; процесс убит.
     Timeout(Duration),
@@ -162,6 +163,7 @@ pub fn version_command(exe: &Path, envs: &[(&str, &OsStr)]) -> Command {
         .envs(envs.iter().copied())
         .stdin(Stdio::null())
         .stderr(Stdio::null());
+    // пустой каталог (имя без пути) — не рабочий каталог **[решение исполнителя M8.10]**
     if let Some(d) = exe.parent().filter(|d| !d.as_os_str().is_empty()) {
         cmd.current_dir(d);
     }
