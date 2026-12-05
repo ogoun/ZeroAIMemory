@@ -689,7 +689,7 @@ recall.timeout_ms)` (`recall.max_timeout_ms` по умолчанию — 30000) 
     `newer_without_asset` — версия, вышедшая без комплекта для этой платформы, или `null`;
     `newer_missing` — чего в ней нет: `no_asset` (архива комплекта этой платформы и сборки) или
     `no_sums` (`SHA256SUMS`: архив проверить нечем — обновление кнопкой невозможно), у
-    `newer_without_asset = null` — `null` (с 0.0.34-m8.10; старший сервер поля не шлёт);
+    `newer_without_asset = null` — `null` (с 0.0.35-m8.10; старший сервер поля не шлёт);
   - `job` — ход задачи обновления (`<data_dir>/update/status.json`) или `null`: `{job, from, to,
     state, started_at, updated_at, message, error, backup?}`, `state` — `backup | requested |
     downloading | verifying | stopping | installing | starting | done | rolling_back |
