@@ -432,7 +432,8 @@ pub(crate) enum Existing {
 /// Пустой каталог `dir` (M8.10 §11: прежние `apply::fresh_dir` и `install::clear_dir`). Нет
 /// каталога — создаётся с родителями; Windows — сразу с защищённым DACL
 /// (`vault::acl::create_private_dir`): помощник LocalSystem выполняет из каталога загрузки exe
-/// (`stage`) и возвращает файлы из копии прежних. Есть — по `existing` ([`Existing`]).
+/// (`stage`) и возвращает файлы из копии прежних. Есть — по `existing` ([`Existing`]). Сам путь
+/// `dir` в текст ошибки не входит — его называет вызывающий.
 pub(crate) fn empty_dir(dir: &Path, existing: Existing) -> io::Result<()> {
     match existing {
         Existing::Recreate => match fs::remove_dir_all(dir) {
@@ -459,10 +460,11 @@ pub(crate) fn empty_dir(dir: &Path, existing: Existing) -> io::Result<()> {
             Ok(_) => {
                 return Err(io::Error::new(
                     io::ErrorKind::NotADirectory,
-                    format!("{} — не каталог", dir.display()),
+                    "не каталог (файл или ссылка)",
                 ));
             }
-            Err(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
         },
     }
     if let Some(p) = dir.parent() {
@@ -937,5 +939,43 @@ mod tests {
                 format!("old {f}").as_bytes()
             );
         }
+    }
+
+    /// M8.10 §11 (F11): `empty_dir` — каталога нет — создаётся (с родителями) в обоих режимах;
+    /// есть — пустеет; `Recreate` пересоздаёт его (Windows: прежний слабый DACL — открыт
+    /// пользователям — сменяется защищённым), `Keep` оставляет сам каталог с его правами; не
+    /// каталог при `Keep` — `NotADirectory`, файл не тронут.
+    #[test]
+    fn empty_dir_recreate_and_keep() {
+        let d = crate::test_util::dir_in_target("update-install-empty-dir");
+        let is_empty_dir = |p: &Path| p.is_dir() && fs::read_dir(p).unwrap().next().is_none();
+        for mode in [Existing::Recreate, Existing::Keep] {
+            let dir = d.join(format!("{mode:?}")).join("x");
+            empty_dir(&dir, mode).unwrap();
+            assert!(is_empty_dir(&dir), "{mode:?}: создан");
+            fs::create_dir(dir.join("sub")).unwrap();
+            fs::write(dir.join("sub").join("f"), b"x").unwrap();
+            fs::write(dir.join("f"), b"x").unwrap();
+            // прежний каталог со слабыми правами (каталог данных 0.0.33 открыт пользователям)
+            #[cfg(windows)]
+            {
+                use crate::vault::acl;
+                acl::set_dacl_for_test(&dir, "D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;BU)");
+                assert!(!acl::foreign_readers(&dir).unwrap().is_empty());
+            }
+            empty_dir(&dir, mode).unwrap();
+            assert!(is_empty_dir(&dir), "{mode:?}: пуст");
+            #[cfg(windows)]
+            assert_eq!(
+                crate::vault::acl::foreign_readers(&dir).unwrap().is_empty(),
+                mode == Existing::Recreate,
+                "{mode:?}: Recreate — защищённый DACL, Keep — прежний"
+            );
+        }
+        let file = d.join("file");
+        fs::write(&file, b"x").unwrap();
+        let e = empty_dir(&file, Existing::Keep).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::NotADirectory, "{e}");
+        assert_eq!(fs::read(&file).unwrap(), b"x");
     }
 }

@@ -192,22 +192,22 @@ impl Helper<'_> {
         let download = self.env.work.join(target.to_string());
         install::empty_dir(&download, Existing::Recreate)
             .map_err(|e| format!("каталог загрузки: {e}"))?;
-        let res = self.fetch_and_verify(target, &(archive, sums), &download, deadline);
+        let res = self.fetch_and_verify(target, &archive, &sums, &download, deadline);
         if res.is_err() {
             let _ = std::fs::remove_dir_all(&download);
         }
         res
     }
 
-    /// Загрузка `SHA256SUMS` и архива, сверка, распаковка, проба версии.
+    /// Загрузка `SHA256SUMS` (`sums`) и архива `archive`, сверка, распаковка, проба версии.
     fn fetch_and_verify(
         &self,
         target: &Version,
-        files: &(releases::Asset, releases::Asset),
+        archive: &releases::Asset,
+        sums: &releases::Asset,
         download: &Path,
         deadline: Instant,
     ) -> Step<Prepared> {
-        let (archive, sums) = files;
         self.step(
             JobState::Downloading,
             format!("загрузка {} ({} МБ)", archive.name, archive.size >> 20),
