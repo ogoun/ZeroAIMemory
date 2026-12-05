@@ -714,16 +714,17 @@ fn probe_version(exe: &Path) -> Result<Version, String> {
 }
 
 /// Текст отказа пробы для человека и класса причины ([`error_class`] — по началу [`E_PROBE`]):
-/// «не запускается», «не ответил на --version за 120 с», «завершился с ошибкой (…)».
+/// «не запускается», «не ответил на --version за 120 с», «завершился с ошибкой (…)». Флага
+/// остановки у пробы клиента нет (`&|| false`): `Stopped` не возникает и отдельного текста не
+/// имеет.
 fn probe_text(e: ProbeError) -> String {
     match e {
         ProbeError::Spawn(e) | ProbeError::Wait(e) => format!("{E_PROBE} не запускается: {e}"),
-        ProbeError::Timeout(_) => format!(
+        ProbeError::Timeout(_) | ProbeError::Stopped => format!(
             "{E_PROBE} не ответил на --version за {} с",
             PROBE_TIMEOUT.as_secs()
         ),
         ProbeError::Exit(st) => format!("{E_PROBE} завершился с ошибкой ({st})"),
-        e @ ProbeError::Stopped => format!("{E_PROBE} {e}"),
     }
 }
 
@@ -814,7 +815,6 @@ mod tests {
                 ProbeError::Timeout(Duration::from_millis(119_990)),
                 "новый zam не ответил на --version за 120 с",
             ),
-            (ProbeError::Stopped, "новый zam прервано сигналом"),
         ] {
             let got = probe_text(e);
             assert_eq!(got, text);

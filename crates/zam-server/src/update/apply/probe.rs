@@ -146,6 +146,92 @@ mod tests {
         assert!(e.contains("--version завершился с "), "{e}");
     }
 
+    /// Файл-отметка [`hold_child`]: процесс ждёт её (не дольше 30 с), выходя — пишет
+    /// `<отметка>.done`.
+    const MARK_ENV: &str = "ZAM_TEST_PROBE_MARK";
+
+    /// Дочерняя половина [`probe_version_stops_on_flag`]: «зависшая» проба — ждёт файл
+    /// [`MARK_ENV`]. Без него — явное падение, а не пустой успех.
+    #[test]
+    #[ignore = "дочерняя половина probe_version_stops_on_flag"]
+    fn hold_child() {
+        let Some(mark) = std::env::var_os(MARK_ENV) else {
+            panic!("дочерняя половина probe_version_stops_on_flag: без {MARK_ENV} не запускается");
+        };
+        let mark = std::path::PathBuf::from(mark);
+        let t0 = Instant::now();
+        while !mark.exists() && t0.elapsed() < Duration::from_secs(30) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let mut done = mark.into_os_string();
+        done.push(".done");
+        std::fs::write(done, "").unwrap();
+    }
+
+    /// M8.9, волна правок стыков, W6.2 (как до M8.10; рецензия задачи 2 M8.10, Minor 5): флаг
+    /// остановки доходит через [`probe_version_until`] до настоящего процесса — зависшая проба
+    /// `--version` прерывается («… прервано сигналом») быстро, а не по сроку. «Программа» —
+    /// сценарий (Unix — `sh` с `exec` этого же тестового бинарника в режиме [`hold_child`],
+    /// Windows — `.cmd`, запускающий его же).
+    #[test]
+    fn probe_version_stops_on_flag() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+        let dir = crate::test_util::dir_in_target("apply-probe-stop");
+        let mark = dir.join("release");
+        let done = dir.join("release.done");
+        let me = std::env::current_exe().unwrap();
+        let test = "update::apply::probe::tests::hold_child --ignored --exact --nocapture";
+        let exe = if cfg!(windows) {
+            let p = dir.join("hold.cmd");
+            let text = format!(
+                "@echo off\r\nset \"{MARK_ENV}={}\"\r\n\"{}\" {test}\r\n",
+                mark.display(),
+                me.display()
+            );
+            std::fs::write(&p, text).unwrap();
+            p
+        } else {
+            let p = dir.join("hold.sh");
+            let text = format!(
+                "#!/bin/sh\nexport {MARK_ENV}='{}'\nexec '{}' {test}\n",
+                mark.display(),
+                me.display()
+            );
+            std::fs::write(&p, text).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            p
+        };
+        let flag = Arc::new(AtomicBool::new(false));
+        let f2 = flag.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(400));
+            f2.store(true, Ordering::SeqCst);
+        });
+        let t0 = Instant::now();
+        let res = probe_version_until(&exe, t0 + Duration::from_secs(60), &|| {
+            flag.load(Ordering::SeqCst)
+        });
+        let waited = t0.elapsed();
+        // Windows: убит `cmd.exe`, его ребёнок ждёт отметку — отпустить до проверок
+        std::fs::write(&mark, "").unwrap();
+        if cfg!(windows) {
+            let t1 = Instant::now();
+            while !done.exists() && t1.elapsed() < Duration::from_secs(30) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        let e = res.unwrap_err();
+        assert!(e.ends_with("--version прервано сигналом"), "{e}");
+        assert!(e.starts_with(&exe.display().to_string()), "{e}");
+        assert!(waited < Duration::from_secs(15), "{waited:?}");
+    }
+
     /// M8.9 T11 (Приложение 8): откат баз ждётся со сроком — уложился: код выхода и вывод;
     /// не уложился: процесс убит быстро, `status` — `None`, успевший вывод сохранён. Срок —
     /// щедрый (60 мин): защита от зависания, а не предел обычного отката.

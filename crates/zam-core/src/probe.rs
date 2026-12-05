@@ -372,4 +372,179 @@ mod tests {
         let e = version_until(&me, &[], until, &|| false).unwrap_err();
         assert!(matches!(e, ProbeError::Exit(st) if !st.success()), "{e:?}");
     }
+
+    /// Каталог теста под `target/tmp` рабочей копии; пересоздаётся.
+    fn tmp(name: &str) -> std::path::PathBuf {
+        let d = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp/zam-core-probe")
+            .join(name);
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// Сценарий «программы» в каталоге `dir`, отвечающей на `--version` (только на него, иначе —
+    /// код 3) двумя строками: `  zam <ZAM_TEST_VERSION> (abc)  ` (с пробелами по краям) и
+    /// `second line`. Windows — `.cmd`, Unix — `sh` с правами `0755`.
+    fn version_script(dir: &std::path::Path) -> std::path::PathBuf {
+        if cfg!(windows) {
+            let p = dir.join("ver.cmd");
+            let text = "@echo off\r\nif not \"%~1\"==\"--version\" exit /b 3\r\n\
+                        echo   zam %ZAM_TEST_VERSION% (abc)  \r\necho second line\r\n";
+            std::fs::write(&p, text).unwrap();
+            p
+        } else {
+            let p = dir.join("ver.sh");
+            let text = "#!/bin/sh\n[ \"$1\" = --version ] || exit 3\n\
+                        printf '  zam %s (abc)  \\nsecond line\\n' \"$ZAM_TEST_VERSION\"\n";
+            std::fs::write(&p, text).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            p
+        }
+    }
+
+    /// Рецензия задачи 2 M8.10 (Minor 5): команда `version_command` — `--version`, рабочий каталог
+    /// — каталог exe, подмена версии вызывающего снята, `envs` — после снятия; успешный путь
+    /// `version_until` на настоящем процессе — первая строка многострочного вывода без пробелов по
+    /// краям, переменная из `envs` дошла до процесса.
+    #[test]
+    fn version_until_first_line_and_envs() {
+        let dir = tmp("version");
+        let exe = version_script(&dir);
+        let cmd = version_command(&exe, &[]);
+        assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["--version"]);
+        assert_eq!(cmd.get_current_dir(), Some(dir.as_path()));
+        assert!(
+            cmd.get_envs()
+                .any(|(k, v)| k == TEST_VERSION_ENV && v.is_none()),
+            "подмена версии вызывающего снята"
+        );
+        let v = OsStr::new("1.2.3");
+        let cmd = version_command(&exe, &[(TEST_VERSION_ENV, v)]);
+        assert!(
+            cmd.get_envs()
+                .any(|(k, val)| k == TEST_VERSION_ENV && val == Some(v)),
+            "envs — после снятия"
+        );
+        let until = Instant::now() + Duration::from_secs(60);
+        let line = version_until(&exe, &[(TEST_VERSION_ENV, v)], until, &|| false).unwrap();
+        assert_eq!(line, "zam 1.2.3 (abc)");
+    }
+
+    /// Признак дочернего процесса тестов пробы — режим ребёнка ([`probe_child`]).
+    const CHILD_ENV: &str = "ZAM_TEST_PROBE_CHILD";
+    /// Файл-отметка внука режима `hold`: держит канал, пока её нет (не дольше 30 с), выходя —
+    /// пишет `<отметка>.done`.
+    const MARK_ENV: &str = "ZAM_TEST_PROBE_MARK";
+
+    /// Этот же тестовый бинарник дочерним процессом: только [`probe_child`] (`--ignored --exact`)
+    /// в режиме `mode`; stdin и stderr — null, stdout — как задаст вызывающий.
+    fn me(mode: &str) -> Command {
+        let mut c = Command::new(std::env::current_exe().unwrap());
+        c.args([
+            "probe::tests::probe_child",
+            "--ignored",
+            "--exact",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(CHILD_ENV, mode)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null());
+        c
+    }
+
+    /// Дочерняя половина тестов пробы (режим — [`CHILD_ENV`]): `many` — 256 КиБ в stdout (больше
+    /// буфера канала) и успешный выход; `leave` — внук в режиме `hold` с унаследованным stdout,
+    /// строка «ребёнок вышел» и выход без ожидания внука; `hold` — ждать файл [`MARK_ENV`].
+    /// Без признака — явное падение, а не пустой успех.
+    #[test]
+    #[ignore = "дочерняя половина тестов пробы"]
+    fn probe_child() {
+        use std::io::Write;
+        match std::env::var(CHILD_ENV).as_deref() {
+            Ok("many") => {
+                let mut out = std::io::stdout().lock();
+                for _ in 0..256 {
+                    out.write_all(&[b'z'; 1024]).unwrap();
+                }
+                out.flush().unwrap();
+            }
+            Ok("leave") => {
+                // внук не ждётся: он держит канал после выхода ребёнка (как в `spawn_detached`)
+                me("hold").spawn().map(drop).unwrap();
+                let mut out = std::io::stdout().lock();
+                out.write_all("ребёнок вышел\n".as_bytes()).unwrap();
+                out.flush().unwrap();
+            }
+            Ok("hold") => {
+                let mark = std::path::PathBuf::from(std::env::var_os(MARK_ENV).unwrap());
+                let t0 = Instant::now();
+                while !mark.exists() && t0.elapsed() < Duration::from_secs(30) {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                let mut done = mark.into_os_string();
+                done.push(".done");
+                std::fs::write(done, "").unwrap();
+            }
+            other => panic!(
+                "дочерняя половина тестов пробы: режим {other:?} — без {CHILD_ENV} не запускается"
+            ),
+        }
+    }
+
+    /// Рецензия задачи 2 M8.10 (Minor 1), решение исполнителя: вывод сверх `out_max` читается и
+    /// отбрасывается — ребёнок, пишущий 256 КиБ, не повисает на полном канале и не получает
+    /// обрыв канала (его выход успешный); итог — ровно `out_max` байт, задолго до срока.
+    #[test]
+    fn output_until_drains_beyond_limit() {
+        let t0 = Instant::now();
+        let (st, out) =
+            output_until(me("many"), t0 + Duration::from_secs(60), &|| false, 4).unwrap();
+        assert!(st.success(), "{st}");
+        assert_eq!(out.len(), 4, "{out:?}");
+        assert!(t0.elapsed() < Duration::from_secs(30), "{:?}", t0.elapsed());
+    }
+
+    /// Рецензия задачи 2 M8.10 (Minor 1), решение исполнителя (D44: ожидание без срока): ребёнок
+    /// вышел, но оставил внука с унаследованным stdout — канал открыт; итог `Ok` с выводом
+    /// ребёнка к сроку `until`, пока внук ещё жив, а не к его выходу.
+    #[test]
+    fn output_until_bounded_after_exit() {
+        let dir = tmp("leave");
+        let mark = dir.join("release");
+        let done = dir.join("release.done");
+        let mut cmd = me("leave");
+        cmd.env(MARK_ENV, &mark);
+        let t0 = Instant::now();
+        let limit = Duration::from_secs(4);
+        let res = output_until(cmd, t0 + limit, &|| false, PROBE_OUT_MAX);
+        let waited = t0.elapsed();
+        let held = !done.exists();
+        // отпустить внука до проверок: упавший тест не оставит его жить
+        std::fs::write(&mark, "").unwrap();
+        let t1 = Instant::now();
+        while !done.exists() && t1.elapsed() < Duration::from_secs(30) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let (st, out) = res.unwrap();
+        assert!(st.success(), "{st}");
+        assert!(out.contains("ребёнок вышел"), "{out:?}");
+        assert!(
+            held,
+            "внук вышел раньше итога — проверка ничего не доказывает"
+        );
+        assert!(waited >= limit, "{waited:?}: канал закрылся раньше срока");
+        assert!(
+            waited < limit + Duration::from_secs(2),
+            "{waited:?}: ожидание вывода — дольше срока"
+        );
+        assert!(done.exists(), "внук не вышел по отметке");
+        // внук после отметки выходит сразу; запас — чтобы его канал закрылся до конца теста
+        std::thread::sleep(Duration::from_millis(300));
+    }
 }
