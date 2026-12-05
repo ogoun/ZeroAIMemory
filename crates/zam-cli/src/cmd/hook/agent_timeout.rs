@@ -5,8 +5,11 @@
 //! и срока этого хука в файле настроек агента минус [`AGENT_MARGIN_MS`] (запас на запуск
 //! процесса и шаг таймера: агенты снимали хук на 1–20 с позже срока). Записи нет или файл не
 //! читается — срок неизвестен, бюджет не больше [`UNKNOWN_CAP_MS`] (хуки со сроком 2 с в старых
-//! шаблонах); запись без поля `timeout` — срок [`NO_TIMEOUT_MS`] (наименьшее умолчание агентов: у
-//! Kimi Code 30 с). У `SessionEnd` Codex срок не больше его предела 3 с
+//! шаблонах); запись без поля `timeout` — умолчание агента для события
+//! (`zam_core::agent_hooks::HookAgent::default_timeout_ms`: Claude Code — 600 с, у
+//! `UserPromptSubmit` 30 с, у `SessionEnd` 1,5 с; Codex — 600 с, у `SessionEnd` 1 с; Kimi Code —
+//! 30 с), неизвестно — 30 с (`UNKNOWN_DEFAULT_TIMEOUT_MS`). У `SessionEnd` Codex срок не больше
+//! его предела 3 с
 //! (`zam_core::agent_hooks::HookAgent::max_timeout_s`). У `pre-tool` и `post-tool` успеха бюджет
 //! свой (50 мс, без сети), файлы агента они не читают. Хук никогда не ждёт дольше, чем ждёт его
 //! агент.
@@ -14,13 +17,17 @@
 //! **Старые сроки** ([`stale_hooks`]): на `session-start` срок каждой нашей записи в файлах агента
 //! сверяется с «полом» клиента — таблицей `zam_core::agent_hooks`, которой `zam init` поднимает
 //! сроки (у `SessionEnd` Codex «пол» и предел — одно, 3 с: «старый» и срок больше, `zam init` его
-//! опустит). Старые записи в файлах, которые правит `zam init` (файлы хуков проекта и
-//! `config.toml` Kimi Code), хук поднимает сам в том же проходе ([`locate_stale`] →
-//! [`super::raise`], M8.9 T12: только наши записи, только вверх, копия `<файл>.bak-zam`) — строка
-//! дайджеста [`hooks_raised_line`] «подняты … действуют со следующей сессии». Что поднять не
-//! удалось (ошибка записи, запись без срока, Codex `SessionEnd` выше 3 с) или стоит в файле уровня
-//! пользователя — строка [`hooks_stale_line`] со списком событий и файлом каждой записи: человеку
-//! — `zam init` или правка вручную (файлы уровня пользователя хук не правит).
+//! опустит). Срок записи без `timeout` — умолчание агента (выше): Claude Code `PreToolUse` без срока
+//! (600 с) не старый, `UserPromptSubmit` без срока (30 с) — старый. Правило «пол против срока
+//! записи» одно для сверки, автоподъёма и `zam init` (`HookAgent::timeout_need`). Старые записи в
+//! файлах, которые правит `zam init` (файлы хуков проекта и `config.toml` Kimi Code), хук
+//! поднимает сам в том же проходе ([`locate_stale`] → [`super::raise`], M8.9 T12: только наши
+//! записи, только вверх, копия прежнего текста) — строка дайджеста [`hooks_raised_line`] «подняты
+//! … (прежние — <копия>) действуют со следующей сессии». Что поднять не удалось (ошибка записи,
+//! запись без срока при неизвестном умолчании агента, Codex `SessionEnd` выше 3 с; причина — в
+//! журнал хуков) или стоит в файле уровня пользователя — строка [`hooks_stale_line`] со списком
+//! событий и файлом каждой записи: человеку — `zam init` или правка вручную (файлы уровня
+//! пользователя хук не правит).
 //!
 //! **Препроцессинг** (M8.4 §3): `zam init` пишет хуку `UserPromptSubmit` срок
 //! `zam_core::agent_hooks::PROMPT_HOOK_TIMEOUT_S` (330 с с M8.9; 130 с — у установок M8.4–M8.9
@@ -46,7 +53,7 @@
 //! Ключ срока — «событие:команда» ([`key`]): `post-tool` у Claude Code стоит на `PostToolUse`
 //! (успех) и на `PostToolUseFailure` (ошибка), `checkpoint` — на четырёх событиях. Записей одного
 //! ключа несколько — берётся меньший срок (агент снимает дубли одной команды, а чей срок
-//! остаётся — не описано); запись без срока считается сроком [`NO_TIMEOUT_MS`].
+//! остаётся — не описано); запись без срока — умолчанием агента для события.
 //!
 //! **Закрепление на сессию.** Агент читает хуки при запуске сессии (Claude Code держит снимок
 //! хуков с запуска; правка файла действует после проверки в `/hooks` или с новой сессией),
@@ -65,11 +72,13 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use zam_core::agent_hooks::{AgentHook, HookAgent};
+use zam_core::agent_hooks::{AgentHook, HookAgent, TimeoutNeed};
 
 use super::cache::{read_json_file, session_file_part, write_json_file};
 use super::input::Input;
+use super::raise::Place;
 use super::{Agent, Env, Kind};
+use crate::cmd::init::merge::Raised;
 
 /// Ожидание ответа сверх срока препроцессинга, мс (сборка справки, учёт показа и сеть; §3).
 pub const DEEP_EXTRA_MS: u64 = 1500;
@@ -82,8 +91,6 @@ pub const AGENT_MARGIN_MS: u64 = 1000;
 /// Бюджет сетевого хука при неизвестном сроке агента (записи нет, файл не читается), мс: хуки со
 /// сроком 2 с в старых шаблонах.
 pub const UNKNOWN_CAP_MS: u64 = 1700;
-/// Срок записи хука без поля `timeout`, мс: наименьшее умолчание агентов (у Kimi Code — 30 с).
-pub const NO_TIMEOUT_MS: u64 = 30_000;
 /// Префикс файла закрепления сроков за сессией в кэше проекта.
 pub const PIN_PREFIX: &str = "hookto-";
 /// Предел файла настроек агента, байт.
@@ -105,8 +112,8 @@ pub const STALE_NEXT_LINE: &str = "ZeroAIMemory: препроцессинг вк
                                    действует со следующей сессии; пока — обычные подсказки.";
 
 /// Строка дайджеста старта: сроки хуков `zam` у агента ниже «пола» клиента ([`stale_hooks`]), и
-/// хук их не поднял ([`locate_stale`]: ошибка записи, запись без срока, Codex `SessionEnd` выше
-/// 3 с, файл уровня пользователя) — подсказки могут не доходить. Список — событие, срок у агента и
+/// хук их не поднял ([`locate_stale`]: ошибка записи, запись без срока при неизвестном умолчании,
+/// Codex `SessionEnd` выше 3 с, файл уровня пользователя) — подсказки могут не доходить. Список — событие, срок у агента и
 /// нужный срок, с, и файл со старой записью (путь от корня проекта, `~/…` — от домашнего
 /// каталога). Совет — по файлам: файлы проекта (и `config.toml` Kimi Code) правит `zam init`,
 /// файлы уровня пользователя — только человек. Агенту — сказать человеку, а не править файлы
@@ -159,22 +166,29 @@ pub fn hooks_stale_line(stale: &[StaleHook]) -> Option<String> {
     ))
 }
 
+/// Файл агента, где `session-start` поднял сроки наших хуков ([`locate_stale`], M8.9 T12).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RaisedFile {
+    /// Файл — как в [`hooks_stale_line`] (от корня проекта, `~/…`).
+    pub file: String,
+    /// Копия прежнего текста — фактический путь: в проекте — от корня
+    /// (`.zeroaimemory/cache/backups/…`), у `config.toml` Kimi Code — полный.
+    pub backup: String,
+}
+
 /// Строка дайджеста старта (M8.9 T12): хук поднял сроки наших хуков в файлах `files` агента
-/// ([`locate_stale`]; путь — как в [`hooks_stale_line`]), прежний текст — `<файл>.bak-zam`;
-/// агент возьмёт их со следующей сессии (эта держит сроки своего старта). Пусто — `None`.
-pub fn hooks_raised_line(files: &[String]) -> Option<String> {
+/// ([`locate_stale`]), прежний текст — в копии каждого; агент возьмёт их со следующей сессии (эта
+/// держит сроки своего старта). Пусто — `None`.
+pub fn hooks_raised_line(files: &[RaisedFile]) -> Option<String> {
     if files.is_empty() {
         return None;
     }
-    let backups: Vec<String> = files
-        .iter()
-        .map(|f| format!("{f}{}", crate::cmd::init::kimi::BACKUP_SUFFIX))
-        .collect();
+    let list = |f: fn(&RaisedFile) -> &str| files.iter().map(f).collect::<Vec<_>>().join(", ");
     Some(format!(
         "ZeroAIMemory: сроки хуков ZeroAIMemory подняты в {} (прежние — {}); действуют со \
          следующей сессии агента.",
-        files.join(", "),
-        backups.join(", ")
+        list(|r| &r.file),
+        list(|r| &r.backup)
     ))
 }
 
@@ -206,28 +220,28 @@ pub struct StaleHook {
     pub by_init: bool,
 }
 
-/// Нужный срок записи хука `h` агента `table` со сроком `ms`, с: ниже «пола» клиента — «пол»;
-/// у `SessionEnd` Codex «пол» и предел — одно (3 с): и ниже, и выше — старый. Срок в порядке —
-/// `None`.
+/// Нужный срок записи хука `h` агента `table` со сроком `ms`, с — правило «пол против срока
+/// записи» (`HookAgent::timeout_need`, общее с автоподъёмом и `zam init`): ниже «пола» клиента —
+/// «пол»; у `SessionEnd` Codex «пол» и предел — одно (3 с): и ниже, и выше — старый. Срок в
+/// порядке — `None`.
 fn need_of(table: HookAgent, h: &AgentHook, ms: u64) -> Option<u32> {
-    match table.max_timeout_s(h.event, h.kind) {
-        Some(max) if ms > u64::from(max) * 1000 => Some(max),
-        _ if ms < u64::from(h.timeout_s) * 1000 => Some(h.timeout_s),
-        _ => None,
-    }
+    table.timeout_need(h.event, h.kind, ms).map(|n| match n {
+        TimeoutNeed::Raise(s) | TimeoutNeed::Lower(s) => s,
+    })
 }
 
 /// Наши хуки агента `agent` со сроком ниже «пола» клиента (`zam_core::agent_hooks`; у
 /// `SessionEnd` Codex — и выше его предела 3 с), в порядке таблицы агента. `hooks` — сроки по
-/// файлам агента ([`scan`], [`start`]): ключ [`key`] → срок, мс (`None` — запись без срока,
-/// [`NO_TIMEOUT_MS`]); пары вне таблицы не сверяются. Файл записи — [`locate_stale`].
+/// файлам агента ([`scan`], [`start`]): ключ [`key`] → срок, мс (`None` — запись без срока:
+/// умолчание агента для события, [`lookup`]); пары вне таблицы не сверяются. Файл записи —
+/// [`locate_stale`].
 pub fn stale_hooks(agent: Agent, hooks: &BTreeMap<String, Option<u64>>) -> Vec<StaleHook> {
     let table = agent.hook_agent();
     table
         .hooks()
         .iter()
         .filter_map(|h| {
-            let ms = lookup(hooks, &key(h.event, h.kind))?;
+            let ms = lookup(table, hooks, h.event, h.kind)?;
             Some(StaleHook {
                 event: h.event.to_string(),
                 kind: h.kind.to_string(),
@@ -241,8 +255,8 @@ pub fn stale_hooks(agent: Agent, hooks: &BTreeMap<String, Option<u64>>) -> Vec<S
 }
 
 /// Файлы старых записей `stale` (ревью T10, B-m11) и автоподъём их сроков (M8.9 T12) — одним
-/// проходом по файлам агента ([`files`]); итог — файлы, где хук поднял сроки (показ — от корня
-/// проекта или `~/…`).
+/// проходом по файлам агента ([`files`]); итог — файлы, где хук поднял сроки, с копиями
+/// ([`RaisedFile`]).
 ///
 /// - Файл записи — первый по порядку файл, где запись того же события и команды стоит со старым
 ///   сроком. Файлы хуков проекта (`.claude/settings.json` корня и `CLAUDE_PROJECT_DIR`,
@@ -250,25 +264,30 @@ pub fn stale_hooks(agent: Agent, hooks: &BTreeMap<String, Option<u64>>) -> Vec<S
 ///   (`~/.claude/settings.json`, `CODEX_HOME`, `settings.local.json`) — нет
 ///   ([`StaleHook::by_init`]).
 /// - Файл, который правит `zam init`, хук поднимает сам — текстом, уже прочитанным в этом проходе
-///   ([`super::raise::raise_file`]: наши записи, только вверх до «пола» таблицы клиента, копия
-///   `<файл>.bak-zam`); итог и ошибка — строкой в журнал хуков. Запись, у которой в поднятом файле
-///   старых больше нет, ищется в следующих файлах (тот же ключ со старым сроком в
-///   `~/.claude/settings.json` — совет по нему) и из `stale` уходит, если больше нигде не старая.
-/// - Не поднятая запись (ошибка, запись без срока, Codex `SessionEnd` выше 3 с, файл уровня
-///   пользователя) остаётся в `stale` со своим файлом — совет [`hooks_stale_line`].
+///   ([`super::raise::raise_file`]: наши записи, только вверх до «пола» таблицы клиента; файл
+///   проекта — только внутри его каталога, копия — в кэше проекта); итог и ошибка — строкой в
+///   журнал хуков. Запись, у которой в поднятом файле старых больше нет, ищется в следующих
+///   файлах (тот же ключ со старым сроком в `~/.claude/settings.json` — совет по нему) и из
+///   `stale` уходит, если больше нигде не старая.
+/// - Подъём не удался — старые записи файла сверяются по файлу сейчас (m4): его мог поднять старт
+///   другой сессии того же проекта, и тогда совета нет.
+/// - Не поднятая запись (ошибка, запись без срока при неизвестном умолчании агента, Codex
+///   `SessionEnd` выше 3 с, файл уровня пользователя) остаётся в `stale` со своим файлом — совет
+///   [`hooks_stale_line`]; причина — в журнал хуков ([`left_reason`], m5).
 /// - Запись, не найденная ни в одном файле (сроки закреплены на старте сессии, а файлы уже
 ///   исправлены — `zam init` или автоподъём на прошлом старте этого процесса агента), уходит:
 ///   делать нечего, новые сроки агент возьмёт со следующей сессии.
-pub fn locate_stale(env: &Env, stale: &mut Vec<StaleHook>) -> Vec<String> {
+pub fn locate_stale(env: &Env, stale: &mut Vec<StaleHook>) -> Vec<RaisedFile> {
     let table = env.agent.hook_agent();
-    let managed: Vec<PathBuf> = match env.agent {
+    // файлы хуков проекта, которые правит `zam init`, — с каталогом проекта каждого
+    let managed: Vec<(PathBuf, PathBuf)> = match env.agent {
         Agent::Claude => project_dirs(env)
-            .map(|d| d.join(".claude").join("settings.json"))
+            .map(|d| (d.join(".claude").join("settings.json"), d))
             .collect(),
-        Agent::Codex => vec![env.root.join(".codex").join("hooks.json")],
+        Agent::Codex => vec![(env.root.join(".codex").join("hooks.json"), env.root.clone())],
         Agent::Kimi => Vec::new(),
     };
-    let mut raised_files: Vec<String> = Vec::new();
+    let mut raised_files: Vec<RaisedFile> = Vec::new();
     // запись поднята в своём файле — ищется и в следующих
     let mut lifted = vec![false; stale.len()];
     for path in files(env) {
@@ -291,32 +310,65 @@ pub fn locate_stale(env: &Env, stale: &mut Vec<StaleHook>) -> Vec<String> {
         if here.is_empty() {
             continue;
         }
-        let by_init = env.agent == Agent::Kimi || managed.contains(&path);
+        let dir = managed
+            .iter()
+            .find(|(p, _)| *p == path)
+            .map(|(_, d)| d.as_path());
+        let by_init = env.agent == Agent::Kimi || dir.is_some();
         let shown = shown(env, &path);
         // старые записи файла после автоподъёма (не было — прежние)
         let mut left = found;
+        let mut failed = false;
         if by_init {
-            match super::raise::raise_file(env.agent, &path, &raw) {
-                Ok(Some((text, raised))) => {
-                    let list: Vec<String> = raised
-                        .iter()
-                        .map(|r| {
-                            let ms = |s: f64| (s * 1000.0).round() as u64;
-                            format!("{} {} → {} с", r.event, secs(ms(r.from)), secs(ms(r.to)))
-                        })
-                        .collect();
+            let place = match dir {
+                Some(dir) => Place::Project {
+                    dir,
+                    root: &env.root,
+                },
+                None => Place::User,
+            };
+            match super::raise::raise_file(env.agent, place, &path, &raw) {
+                Ok(Some(done)) => {
+                    let list: Vec<String> = done.raised.iter().map(raised_item).collect();
+                    let backup = match place {
+                        Place::Project { .. } => self::shown(env, &done.backup),
+                        Place::User => done.backup.to_string_lossy().replace('\\', "/"),
+                    };
                     env.log(&format!(
-                        "сроки хуков подняты в {}: {}; прежний текст — {}{}",
+                        "сроки хуков подняты в {}: {}; прежний текст — {}",
                         path.display(),
                         list.join(", "),
-                        path.display(),
-                        crate::cmd::init::kimi::BACKUP_SUFFIX
+                        done.backup.display()
                     ));
-                    raised_files.push(shown.clone());
-                    left = timeouts_of(env.agent, strip_bom(&text)).unwrap_or_default();
+                    raised_files.push(RaisedFile {
+                        file: shown.clone(),
+                        backup,
+                    });
+                    left = timeouts_of(env.agent, strip_bom(&done.text)).unwrap_or_default();
                 }
                 Ok(None) => {}
-                Err(e) => env.log(&format!("сроки хуков в {} не подняты: {e}", path.display())),
+                Err(e) => {
+                    env.log(&format!("сроки хуков в {} не подняты: {e}", path.display()));
+                    failed = true;
+                    // файл мог поднять старт другой сессии (отказ «файл изменился») — старые
+                    // записи по файлу сейчас
+                    if let Some(now) =
+                        read_raw(&path).and_then(|t| timeouts_of(env.agent, strip_bom(&t)).ok())
+                    {
+                        left = now;
+                    }
+                }
+            }
+            // что осталось старым без ошибки подъёма — причина каждой записи в журнал (m5)
+            for &i in here.iter().filter(|_| !failed) {
+                if let Some(why) = left_reason(table, &left, &stale[i]) {
+                    env.log(&format!(
+                        "срок хука {} {} в {} не поднят: {why}",
+                        stale[i].event,
+                        stale[i].kind,
+                        path.display()
+                    ));
+                }
             }
         }
         for i in here {
@@ -335,8 +387,48 @@ pub fn locate_stale(env: &Env, stale: &mut Vec<StaleHook>) -> Vec<String> {
     raised_files
 }
 
+/// Поднятый срок для журнала: «событие 15 → 60 с», без поля — «событие без срока (30) → 330 с».
+fn raised_item(r: &Raised) -> String {
+    let ms = |s: f64| (s * 1000.0).round() as u64;
+    if r.had {
+        format!("{} {} → {} с", r.event, secs(ms(r.from)), secs(ms(r.to)))
+    } else {
+        format!(
+            "{} без срока ({}) → {} с",
+            r.event,
+            secs(ms(r.from)),
+            secs(ms(r.to))
+        )
+    }
+}
+
+/// Почему запись `st` в сроках файла `found` после автоподъёма осталась старой (m5): срок выше
+/// предела агента (Codex `SessionEnd` — опускает только `zam init`), срок не задан при
+/// неизвестном умолчании агента; запись не старая — `None`.
+fn left_reason(
+    table: HookAgent,
+    found: &[(String, Option<u64>)],
+    st: &StaleHook,
+) -> Option<String> {
+    let k = key(&st.event, &st.kind);
+    found.iter().filter(|(fk, _)| *fk == k).find_map(|(_, t)| {
+        let e = table.entry_timeout(&st.event, *t);
+        Some(match table.timeout_need(&st.event, &st.kind, e.ms)? {
+            TimeoutNeed::Lower(max) => format!(
+                "срок {} с выше предела агента {max} с — опускает только `zam init`",
+                secs(e.ms)
+            ),
+            TimeoutNeed::Raise(_) if !e.known => {
+                "срок не задан, умолчание агента для события неизвестно — нужен `zam init`"
+                    .to_string()
+            }
+            TimeoutNeed::Raise(f) => format!("срок {} с ниже «пола» {f} с", secs(e.ms)),
+        })
+    })
+}
+
 /// В сроках файла `found` запись `st` нашего хука стоит со старым сроком ([`need_of`]; запись без
-/// срока — [`NO_TIMEOUT_MS`]).
+/// срока — умолчание агента для события).
 fn is_old(table: HookAgent, found: &[(String, Option<u64>)], st: &StaleHook) -> bool {
     let Some(h) = table
         .hooks()
@@ -349,7 +441,7 @@ fn is_old(table: HookAgent, found: &[(String, Option<u64>)], st: &StaleHook) -> 
     found
         .iter()
         .filter(|(fk, _)| *fk == k)
-        .any(|(_, t)| need_of(table, h, t.unwrap_or(NO_TIMEOUT_MS)).is_some())
+        .any(|(_, t)| need_of(table, h, table.entry_timeout(h.event, *t).ms).is_some())
 }
 
 /// Путь файла для человека: от корня проекта, `~/…` — от домашнего каталога (из двух — от
@@ -368,10 +460,23 @@ fn shown(env: &Env, path: &Path) -> String {
     }
 }
 
-/// Срок ключа `k` в сроках хуков `hooks`, мс: записи нет — `None`; запись без срока —
-/// [`NO_TIMEOUT_MS`].
-fn lookup(hooks: &BTreeMap<String, Option<u64>>, k: &str) -> Option<u64> {
-    hooks.get(k).map(|t| t.unwrap_or(NO_TIMEOUT_MS))
+/// Срок хука `kind` на событии `event` в сроках хуков `hooks` агента `table`, мс: записи нет —
+/// `None`; запись без срока — умолчание агента для события (`HookAgent::entry_timeout`;
+/// неизвестно — 30 с, `UNKNOWN_DEFAULT_TIMEOUT_MS`).
+fn lookup(
+    table: HookAgent,
+    hooks: &BTreeMap<String, Option<u64>>,
+    event: &str,
+    kind: &str,
+) -> Option<u64> {
+    hooks
+        .get(&key(event, kind))
+        .map(|t| table.entry_timeout(event, *t).ms)
+}
+
+/// Событие ключа [`key`] «событие:команда».
+fn event_of(k: &str) -> &str {
+    k.split_once(':').map_or(k, |(e, _)| e)
 }
 
 /// Ожидание ответа `/recall` с препроцессингом, мс: срок препроцессинга пользователя
@@ -405,7 +510,7 @@ pub struct HookTime {
     /// [`locate_stale`]); считает только `session-start`.
     pub stale: Vec<StaleHook>,
     /// Файлы агента, где `session-start` поднял сроки наших хуков ([`locate_stale`], M8.9 T12).
-    pub raised: Vec<String>,
+    pub raised: Vec<RaisedFile>,
     /// Сроки хуков `zam` на старте сессии ([`start`]), прочитанные до автоподъёма; только
     /// `session-start`.
     pub start: Option<BTreeMap<String, Option<u64>>>,
@@ -445,7 +550,12 @@ pub fn resolve(env: &Env, inp: &Input) -> HookTime {
             if !stale.is_empty() {
                 raised = locate_stale(env, &mut stale);
             }
-            let ms = lookup(&pinned, &key(&inp.event, env.kind.as_str()));
+            let ms = lookup(
+                env.agent.hook_agent(),
+                &pinned,
+                &inp.event,
+                env.kind.as_str(),
+            );
             at_start = Some(pinned);
             ms
         }
@@ -475,7 +585,7 @@ pub fn key(event: &str, kind: &str) -> String {
 }
 
 /// Сроки хуков `zam` у агента сейчас — по его файлам настроек (см. модуль): ключ [`key`] → срок,
-/// мс (записи без срока — [`NO_TIMEOUT_MS`]).
+/// мс (записи без срока — умолчание агента для события, [`least`]).
 pub fn scan(env: &Env) -> BTreeMap<String, Option<u64>> {
     let mut found: BTreeMap<String, Vec<Option<u64>>> = BTreeMap::new();
     for path in files(env) {
@@ -491,28 +601,40 @@ pub fn scan(env: &Env) -> BTreeMap<String, Option<u64>> {
             Err(e) => env.log(&format!("срок хуков: {} пропущен ({e})", path.display())),
         }
     }
-    found.into_iter().map(|(k, v)| (k, least(&v))).collect()
+    let table = env.agent.hook_agent();
+    found
+        .into_iter()
+        .map(|(k, v)| {
+            let t = least(table, event_of(&k), &v);
+            (k, t)
+        })
+        .collect()
 }
 
 /// Срок хука запроса у агента сейчас — по его файлам настроек, мс; неизвестен — `None`.
 #[cfg(test)]
 fn current(env: &Env) -> Option<u64> {
-    lookup(&scan(env), &key(PROMPT_EVENT, Kind::Prompt.as_str()))
+    lookup(
+        env.agent.hook_agent(),
+        &scan(env),
+        PROMPT_EVENT,
+        Kind::Prompt.as_str(),
+    )
 }
 
 /// Срок хука `kind` на событии `event` у агента этой сессии: закреплённый на её старте
 /// ([`start`]), иначе — по файлам сейчас; неизвестен — `None`.
 pub fn for_hook(env: &Env, session: Option<&str>, event: &str, kind: Kind) -> Option<u64> {
-    let k = key(event, kind.as_str());
+    let table = env.agent.hook_agent();
     if let Some(p) = session.and_then(|id| pinned(env, id)) {
         match p.hooks {
-            Some(m) => return lookup(&m, &k),
+            Some(m) => return lookup(table, &m, event, kind.as_str()),
             // закрепление прежнего клиента (M8.4) — только срок хука запроса
             None if kind == Kind::Prompt && event == PROMPT_EVENT => return p.timeout_ms,
             None => {}
         }
     }
-    lookup(&scan(env), &k)
+    lookup(table, &scan(env), event, kind.as_str())
 }
 
 /// Срок хука запроса для сессии: закреплённый на её старте, иначе [`current`].
@@ -543,8 +665,10 @@ pub fn start(
 /// Срок хука запроса на старте сессии ([`start`]): до закрепления — тот же, что закрепится.
 pub fn start_prompt(env: &Env, session: Option<&str>, source: Option<&str>) -> Option<u64> {
     lookup(
+        env.agent.hook_agent(),
         &start(env, session, source),
-        &key(PROMPT_EVENT, Kind::Prompt.as_str()),
+        PROMPT_EVENT,
+        Kind::Prompt.as_str(),
     )
 }
 
@@ -569,7 +693,12 @@ fn pinned(env: &Env, session: &str) -> Option<Pin> {
 fn pin(env: &Env, session: &str, hooks: &BTreeMap<String, Option<u64>>) {
     let p = Pin {
         agent: env.agent.name().to_string(),
-        timeout_ms: lookup(hooks, &key(PROMPT_EVENT, Kind::Prompt.as_str())),
+        timeout_ms: lookup(
+            env.agent.hook_agent(),
+            hooks,
+            PROMPT_EVENT,
+            Kind::Prompt.as_str(),
+        ),
         hooks: Some(hooks.clone()),
     };
     if let Err(e) = write_json_file(&pin_path(env, session), &p) {
@@ -579,7 +708,7 @@ fn pin(env: &Env, session: &str, hooks: &BTreeMap<String, Option<u64>>) {
 
 /// `hookto-<сессия>.json`: агент, срок его хука запроса на старте сессии (`null` — неизвестен;
 /// поле M8.4, его читает и прежний клиент) и сроки всех хуков `zam` (M8.7; `null` у ключа —
-/// запись без срока в закреплении прежнего клиента, [`NO_TIMEOUT_MS`]).
+/// запись без срока в закреплении прежнего клиента: умолчание агента, [`lookup`]).
 #[derive(Debug, Serialize, Deserialize)]
 struct Pin {
     agent: String,
@@ -661,10 +790,13 @@ fn timeouts_of(agent: Agent, text: &str) -> Result<Vec<(String, Option<u64>)>, S
     }
 }
 
-/// Меньший из найденных сроков (запись без срока — [`NO_TIMEOUT_MS`]); ничего не найдено —
-/// `None`.
-fn least(found: &[Option<u64>]) -> Option<u64> {
-    found.iter().map(|t| t.unwrap_or(NO_TIMEOUT_MS)).min()
+/// Меньший из найденных сроков записей события `event` агента `table` (запись без срока —
+/// умолчание агента для события, неизвестно — 30 с); ничего не найдено — `None`.
+fn least(table: HookAgent, event: &str, found: &[Option<u64>]) -> Option<u64> {
+    found
+        .iter()
+        .map(|t| table.entry_timeout(event, *t).ms)
+        .min()
 }
 
 /// Срок записи, с → мс: положительное число; иначе `None`.
@@ -787,7 +919,7 @@ mod tests {
     fn effective_budget_from_table_and_agent() {
         assert_eq!(AGENT_MARGIN_MS, 1000);
         assert_eq!(UNKNOWN_CAP_MS, 1700);
-        assert_eq!(NO_TIMEOUT_MS, 30_000);
+        assert_eq!(zam_core::agent_hooks::UNKNOWN_DEFAULT_TIMEOUT_MS, 30_000);
         // новые шаблоны: таблица
         assert_eq!(effective(15_000, Some(60_000)), 15_000);
         assert_eq!(effective(30_000, Some(60_000)), 30_000);
@@ -819,8 +951,9 @@ mod tests {
     }
 
     /// M8.9 T10: строка старых сроков — по всем нашим записям против «пола» клиента, в порядке
-    /// таблицы агента; запись без срока — 30 с; запись выше «пола» и пары вне таблицы — не
-    /// старые; у `SessionEnd` Codex «старый» и срок больше 3 с, и меньше.
+    /// таблицы агента; запись без срока — умолчание агента (Claude Code `PreCompact` — 600 с, не
+    /// старая); запись выше «пола» и пары вне таблицы — не старые; у `SessionEnd` Codex «старый» и
+    /// срок больше 3 с, и меньше.
     #[test]
     fn stale_hooks_against_client_floor() {
         let old = map(&[
@@ -849,7 +982,6 @@ mod tests {
                 ("PostToolUse", 1_000, 30),
                 ("PostToolUseFailure", 5_000, 30),
                 ("Stop", 10_000, 60),
-                ("PreCompact", 30_000, 60),
             ]
         );
         let line = hooks_stale_line(&s).unwrap();
@@ -858,8 +990,7 @@ mod tests {
                 "ZeroAIMemory: сроки хуков ZeroAIMemory у агента старые: SessionStart 15 с \
                  (нужно 60), UserPromptSubmit 130 с (нужно 330), PreToolUse 1 с (нужно 30), \
                  PostToolUse 1 с (нужно 30), \
-                 PostToolUseFailure 5 с (нужно 30), Stop 10 с (нужно 60), PreCompact 30 с \
-                 (нужно 60) — "
+                 PostToolUseFailure 5 с (нужно 30), Stop 10 с (нужно 60) — "
             ),
             "{line}"
         );
@@ -898,6 +1029,26 @@ mod tests {
         assert_eq!(codex(2_000), [end(2_000)]);
         // нет записей — нечего сверять
         assert!(stale_hooks(Agent::Codex, &BTreeMap::new()).is_empty());
+        // M8.9 T12, раунд правок 1, I3: запись без срока — умолчание агента для события: у Claude
+        // Code `UserPromptSubmit` 30 с (старая, нужно 330), `SessionEnd` 1,5 с (нужно 60),
+        // `PreToolUse` 600 с — не старая; у Codex `SessionEnd` 1 с (нужно 3); у Kimi — 30 с
+        let none = |a: Agent, k: &str| {
+            stale_hooks(a, &map(&[(k, None)]))
+                .iter()
+                .map(|h| (h.ms, h.need_s))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            none(Agent::Claude, "UserPromptSubmit:prompt"),
+            [(30_000, 330)]
+        );
+        assert_eq!(none(Agent::Claude, "SessionEnd:checkpoint"), [(1_500, 60)]);
+        assert!(none(Agent::Claude, "PreToolUse:pre-tool").is_empty());
+        assert!(none(Agent::Claude, "Stop:checkpoint").is_empty());
+        assert_eq!(none(Agent::Codex, "SessionEnd:checkpoint"), [(1_000, 3)]);
+        assert!(none(Agent::Codex, "Stop:checkpoint").is_empty());
+        assert_eq!(none(Agent::Kimi, "Stop:checkpoint"), [(30_000, 60)]);
+        assert!(none(Agent::Kimi, "PreToolUse:pre-tool").is_empty());
     }
 
     /// Claude Code: exec form и строка, чужие обработчики — мимо; ключ — «событие:команда»; срок
@@ -920,19 +1071,36 @@ mod tests {
             of(&v, "UserPromptSubmit:prompt"),
             [Some(130_000), Some(2_500)]
         );
-        assert_eq!(least(&of(&v, "UserPromptSubmit:prompt")), Some(2_500));
+        let c = HookAgent::Claude;
+        assert_eq!(
+            least(c, "UserPromptSubmit", &of(&v, "UserPromptSubmit:prompt")),
+            Some(2_500)
+        );
         assert_eq!(of(&v, "SessionStart:session-start"), [Some(15_000)]);
         assert_eq!(of(&v, "PostToolUse:post-tool"), [Some(1_000)]);
         assert_eq!(of(&v, "PostToolUseFailure:post-tool"), [Some(5_000)]);
-        // без `timeout` — запись без срока: считается 30 с (M8.9 T10)
+        // без `timeout` — запись без срока: умолчание агента для события (M8.9 T12, раунд правок
+        // 1, I3) — у Claude Code `UserPromptSubmit` 30 с, прочие 600 с; неизвестно — 30 с
         assert_eq!(of(&v, "Stop:checkpoint"), [None]);
-        assert_eq!(least(&[Some(130_000), None]), Some(NO_TIMEOUT_MS));
-        assert_eq!(least(&[None]), Some(30_000));
-        assert_eq!(least(&[Some(130_000), Some(60_000)]), Some(60_000));
+        assert_eq!(
+            least(c, "UserPromptSubmit", &[Some(130_000), None]),
+            Some(30_000)
+        );
+        assert_eq!(least(c, "Stop", &[None]), Some(600_000));
+        assert_eq!(least(c, "Stop", &[Some(10_000), None]), Some(10_000));
+        assert_eq!(
+            least(c, "Notification", &[None]),
+            Some(zam_core::agent_hooks::UNKNOWN_DEFAULT_TIMEOUT_MS)
+        );
+        assert_eq!(
+            least(c, "Stop", &[Some(130_000), Some(60_000)]),
+            Some(60_000)
+        );
+        assert_eq!(event_of("Stop:checkpoint"), "Stop");
         // нет хуков — пусто; не JSON — ошибка
         assert!(json_timeouts(r#"{"model": "opus"}"#).unwrap().is_empty());
         assert!(json_timeouts("{").is_err());
-        assert_eq!(least(&[]), None);
+        assert_eq!(least(c, "Stop", &[]), None);
     }
 
     /// Codex: строка команды с `--agent codex`; `pre-tool` и `prompt` — разные ключи.
@@ -1040,13 +1208,18 @@ mod tests {
         std::fs::write(p, text).unwrap();
     }
 
+    /// Файлы, где хук поднял сроки, — как в строке дайджеста.
+    fn files_of(r: &[RaisedFile]) -> Vec<&str> {
+        r.iter().map(|f| f.file.as_str()).collect()
+    }
+
     fn mtime(p: &Path) -> std::time::SystemTime {
         std::fs::metadata(p).unwrap().modified().unwrap()
     }
 
     /// Ревью T10, B-m11 и M8.9 T12: файл проекта (его правит `zam init`) хук поднимает сам —
-    /// строка «подняты … со следующей сессии», копия `.bak-zam`; запись того же ключа в файле
-    /// уровня пользователя хук не правит — строка со старым сроком называет этот файл и советует
+    /// строка «подняты … со следующей сессии», копия — в `.zeroaimemory/cache/backups/` (путь от
+    /// корня); запись того же ключа в файле уровня пользователя хук не правит — строка со старым сроком называет этот файл и советует
     /// поправить вручную. Повтор: файл проекта не пишется, остаётся только совет по файлу
     /// пользователя.
     #[test]
@@ -1075,7 +1248,7 @@ mod tests {
         let mut stale = stale_hooks(env.agent, &scan(&env));
         assert_eq!(stale.len(), 2, "{stale:?}");
         let raised = locate_stale(&env, &mut stale);
-        assert_eq!(raised, [".claude/settings.json"]);
+        assert_eq!(files_of(&raised), [".claude/settings.json"]);
         let files: Vec<(&str, Option<&str>, bool)> = stale
             .iter()
             .map(|h| (h.event.as_str(), h.file.as_deref(), h.by_init))
@@ -1084,10 +1257,14 @@ mod tests {
         let v: Value = serde_json::from_str(&std::fs::read_to_string(&project).unwrap()).unwrap();
         assert_eq!(v["hooks"]["SessionStart"][0]["hooks"][0]["timeout"], 60);
         assert_eq!(v["hooks"]["Stop"][0]["hooks"][0]["timeout"], 60);
-        assert_eq!(
-            std::fs::read_to_string(crate::cmd::init::kimi::backup_path(&project)).unwrap(),
-            old
+        // копия — в кэше проекта (путь от корня), рядом с файлом — ничего
+        let backup = &raised[0].backup;
+        assert!(
+            backup.starts_with(".zeroaimemory/cache/backups/claude-settings.json.2"),
+            "{backup}"
         );
+        assert_eq!(std::fs::read_to_string(root.join(backup)).unwrap(), old);
+        assert!(!crate::cmd::init::kimi::backup_path(&project).exists());
         let u: Value = serde_json::from_str(&std::fs::read_to_string(&user).unwrap()).unwrap();
         assert_eq!(
             u["hooks"]["Stop"][0]["hooks"][0]["timeout"], 10,
@@ -1095,8 +1272,10 @@ mod tests {
         );
         assert_eq!(
             hooks_raised_line(&raised).unwrap(),
-            "ZeroAIMemory: сроки хуков ZeroAIMemory подняты в .claude/settings.json (прежние — \
-             .claude/settings.json.bak-zam); действуют со следующей сессии агента."
+            format!(
+                "ZeroAIMemory: сроки хуков ZeroAIMemory подняты в .claude/settings.json (прежние — \
+                 {backup}); действуют со следующей сессии агента."
+            )
         );
         let line = hooks_stale_line(&stale).unwrap();
         assert!(
@@ -1150,7 +1329,7 @@ mod tests {
         std::fs::set_permissions(&project, perm).unwrap();
         assert!(raised.is_empty());
         assert_eq!(std::fs::read_to_string(&project).unwrap(), old);
-        assert!(!crate::cmd::init::kimi::backup_path(&project).exists());
+        assert!(!root.join(".zeroaimemory/cache/backups").exists());
         assert_eq!(stale.len(), 1);
         assert!(stale[0].by_init);
         let line = hooks_stale_line(&stale).unwrap();
@@ -1185,7 +1364,7 @@ mod tests {
         let env = env_of(Agent::Codex, &root, &home);
         let mut stale = stale_hooks(env.agent, &scan(&env));
         let raised = locate_stale(&env, &mut stale);
-        assert_eq!(raised, [".codex/hooks.json"]);
+        assert_eq!(files_of(&raised), [".codex/hooks.json"]);
         let v: Value = serde_json::from_str(&std::fs::read_to_string(&project).unwrap()).unwrap();
         assert_eq!(
             v["hooks"]["UserPromptSubmit"][0]["hooks"][0]["timeout"],
@@ -1203,6 +1382,98 @@ mod tests {
                 && line.contains("нужен `zam init`"),
             "{line}"
         );
+        // m5: причина — в журнал хуков
+        let log = std::fs::read_to_string(env.log_path()).unwrap_or_default();
+        assert!(
+            log.contains("срок хука SessionEnd checkpoint в ")
+                && log.contains(
+                    "hooks.json не поднят: срок 10 с выше предела агента 3 с — опускает только \
+                     `zam init`"
+                ),
+            "{log}"
+        );
+    }
+
+    /// M8.9 T12, раунд правок 1, m4: две сессии стартуют сразу — файл поднят другим стартом между
+    /// чтением и записью: отказ «файл изменился», старые записи сверяются по файлу сейчас — их нет,
+    /// совета `zam init` нет; поднятых этим стартом файлов нет. Файл изменил человек (срок всё ещё
+    /// старый) — запись остаётся с советом.
+    #[test]
+    fn raced_raise_rechecks_file() {
+        if agent_dirs_set("raced_raise_rechecks_file") {
+            return;
+        }
+        let (root, home) = proj("zam-cli-stale-race");
+        let project = root.join(".claude/settings.json");
+        let old = claude_hooks(&[("SessionStart", "session-start", 2)]).to_string();
+        write(&project, &old);
+        let env = env_of(Agent::Claude, &root, &home);
+        let raced = |t: u32| {
+            let text = claude_hooks(&[("SessionStart", "session-start", t)]).to_string();
+            super::super::raise::BEFORE_CHECK.with(|f| {
+                *f.borrow_mut() = Some(Box::new(move |p: &Path| std::fs::write(p, &text).unwrap()));
+            });
+        };
+        raced(60);
+        let mut stale = stale_hooks(env.agent, &scan(&env));
+        let raised = locate_stale(&env, &mut stale);
+        assert!(raised.is_empty());
+        assert!(stale.is_empty(), "{stale:?}");
+        let log = std::fs::read_to_string(env.log_path()).unwrap_or_default();
+        assert!(
+            log.contains("не подняты: файл изменился после чтения"),
+            "{log}"
+        );
+        // правка человека со старым сроком — совет остаётся
+        write(&project, &old);
+        raced(5);
+        let mut stale = stale_hooks(env.agent, &scan(&env));
+        assert!(locate_stale(&env, &mut stale).is_empty());
+        super::super::raise::BEFORE_CHECK.with(|f| *f.borrow_mut() = None);
+        assert_eq!(stale.len(), 1);
+        assert_eq!(stale[0].file.as_deref(), Some(".claude/settings.json"));
+    }
+
+    /// m5: причина, по которой запись осталась старой: выше предела агента; ниже «пола»; не старая
+    /// — `None`.
+    #[test]
+    fn left_reason_texts() {
+        let st = |event: &str, kind: &str| StaleHook {
+            event: event.into(),
+            kind: kind.into(),
+            ms: 0,
+            need_s: 0,
+            file: None,
+            by_init: true,
+        };
+        let found = |k: &str, t: Option<u64>| vec![(k.to_string(), t)];
+        let x = HookAgent::Codex;
+        assert_eq!(
+            left_reason(
+                x,
+                &found("SessionEnd:checkpoint", Some(10_000)),
+                &st("SessionEnd", "checkpoint")
+            )
+            .unwrap(),
+            "срок 10 с выше предела агента 3 с — опускает только `zam init`"
+        );
+        assert_eq!(
+            left_reason(
+                x,
+                &found("Stop:checkpoint", Some(1_000)),
+                &st("Stop", "checkpoint")
+            )
+            .unwrap(),
+            "срок 1 с ниже «пола» 60 с"
+        );
+        assert_eq!(
+            left_reason(
+                x,
+                &found("Stop:checkpoint", None),
+                &st("Stop", "checkpoint")
+            ),
+            None
+        );
     }
 
     /// M8.9 T12, Kimi Code: `config.toml` (общий, правит `zam init`) поднят; повтор не пишет.
@@ -1218,7 +1489,14 @@ mod tests {
         let env = env_of(Agent::Kimi, &root, &home);
         let mut stale = stale_hooks(env.agent, &scan(&env));
         let raised = locate_stale(&env, &mut stale);
-        assert_eq!(raised, ["~/.kimi-code/config.toml"]);
+        assert_eq!(files_of(&raised), ["~/.kimi-code/config.toml"]);
+        assert_eq!(
+            raised[0].backup,
+            crate::cmd::init::kimi::backup_path(&cfg)
+                .to_string_lossy()
+                .replace('\\', "/"),
+            "копия Kimi — полный путь"
+        );
         assert!(stale.is_empty(), "{stale:?}");
         assert_eq!(
             std::fs::read_to_string(&cfg).unwrap(),
@@ -1251,7 +1529,10 @@ mod tests {
         let mut env = env_of(Agent::Claude, &root, &home);
         let at_start = start(&env, Some("s1"), Some("startup"));
         let mut stale = stale_hooks(env.agent, &at_start);
-        assert_eq!(locate_stale(&env, &mut stale), [".claude/settings.json"]);
+        assert_eq!(
+            files_of(&locate_stale(&env, &mut stale)),
+            [".claude/settings.json"]
+        );
         env.start_hooks = Some(at_start);
         assert_eq!(
             start(&env, Some("s1"), Some("startup")).get("SessionStart:session-start"),

@@ -671,7 +671,7 @@ pub struct Env {
     /// ([`agent_timeout::stale_hooks`], [`agent_timeout::locate_stale`]).
     pub stale: Vec<agent_timeout::StaleHook>,
     /// Файлы агента, где `session-start` поднял сроки наших хуков (M8.9 T12, [`raise`]).
-    pub raised: Vec<String>,
+    pub raised: Vec<agent_timeout::RaisedFile>,
     /// Сроки хуков `zam` у агента на старте сессии, прочитанные до автоподъёма
     /// ([`agent_timeout::start`]): их закрепляет и сверяет `session-start`; `None` — не читались.
     pub start_hooks: Option<std::collections::BTreeMap<String, Option<u64>>>,

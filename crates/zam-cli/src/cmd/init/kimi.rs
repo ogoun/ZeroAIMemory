@@ -14,13 +14,15 @@
 //!   настройки остаются на своих местах и байт в байт; наши записи уже совпадают с фрагментом —
 //!   файл не меняется;
 //! - запись — копия прежнего файла `config.toml.bak-zam` ([`BACKUP_SUFFIX`]), затем временный
-//!   файл и rename ([`write`]); BOM и CRLF файла сохраняются;
+//!   файл и rename ([`write`]); символическая ссылка на `config.toml` — пишется её цель
+//!   ([`write_target`]); BOM и CRLF файла сохраняются;
 //! - автоподъём сроков хуком `session-start` (M8.9 T12, [`raise_timeouts`]) — то же правило «пола»
-//!   без фрагмента сервера и только вверх; запись файла — у хука (`hook::raise`).
+//!   (`HookAgent::raise_to`) без фрагмента сервера и только вверх; запись без `timeout` — по
+//!   умолчанию Kimi (30 с); запись файла и копия — у хука (`hook::raise`).
 use std::path::{Path, PathBuf};
 
 use toml_edit::{ArrayOfTables, DocumentMut, InlineTable, Item, Table, Value};
-use zam_core::agent_hooks::HookAgent;
+use zam_core::agent_hooks::{HookAgent, TimeoutNeed};
 
 use super::merge::Raised;
 
@@ -219,9 +221,13 @@ fn ours_in(doc: &DocumentMut) -> Result<Vec<Hook>, String> {
     })
 }
 
-/// Команда записи `zam hook <вид> …`: третье слово команды.
-fn kind_of(h: &Hook) -> Option<&str> {
-    h.command.split_whitespace().nth(2)
+/// Команда нашей записи `zam hook <вид> … --agent kimi` ([`is_ours`]): третье слово команды;
+/// чужая запись — `None`.
+fn kind_of(command: &str) -> Option<&str> {
+    command
+        .split_whitespace()
+        .nth(2)
+        .filter(|_| is_ours(command))
 }
 
 /// Пол сроков наших записей (M8.7, `zam init`; как `merge::floor_timeouts` у Claude Code и
@@ -236,28 +242,26 @@ pub fn floor_timeouts(ours: &mut [Hook], existing: Option<&str>) {
         .and_then(|doc| ours_in(&doc).ok())
         .unwrap_or_default();
     for h in ours.iter_mut() {
-        let Some(kind) = kind_of(h).map(str::to_string) else {
+        let Some(kind) = kind_of(&h.command).map(str::to_string) else {
             continue;
         };
-        let max = HookAgent::Kimi
-            .max_timeout_s(&h.event, &kind)
-            .map(i64::from);
         let user = kept
             .iter()
-            .filter(|k| k.event == h.event && kind_of(k) == Some(kind.as_str()))
+            .filter(|k| k.event == h.event && kind_of(&k.command) == Some(kind.as_str()))
             .filter_map(|k| k.timeout)
             .max();
         if let Some(t) = table_floor(&h.event, &kind)
             .max(user)
-            .and_then(|f| lifted(h.timeout, f, true))
+            .and_then(|f| lifted(&h.event, h.timeout, f))
         {
             h.timeout = Some(t);
         }
         // предел агента (как `merge::floor_timeouts`; у Kimi пределов сверх схемы нет)
-        if let Some(max) = max
-            && h.timeout.is_none_or(|t| t > max)
-        {
-            h.timeout = Some(max);
+        let ms = HookAgent::Kimi
+            .entry_timeout(&h.event, secs_ms(h.timeout))
+            .ms;
+        if let Some(TimeoutNeed::Lower(max)) = HookAgent::Kimi.timeout_need(&h.event, &kind, ms) {
+            h.timeout = Some(i64::from(max));
         }
     }
 }
@@ -268,21 +272,26 @@ fn table_floor(event: &str, kind: &str) -> Option<i64> {
     HookAgent::Kimi.timeout_s(event, kind).map(i64::from)
 }
 
-/// Только вверх (M8.7): срок `cur` ниже `floor` — `floor` в пределах схемы Kimi
-/// ([`TIMEOUT_RANGE`]); срока нет — `floor` при `missing`; иначе — `None` (срок остаётся).
-fn lifted(cur: Option<i64>, floor: i64, missing: bool) -> Option<i64> {
-    let up = match cur {
-        Some(t) => floor > t,
-        None => missing,
-    };
+/// Срок записи, с → мс: положительное целое; иначе `None`.
+fn secs_ms(t: Option<i64>) -> Option<u64> {
+    t.filter(|s| *s > 0).map(|s| s as u64 * 1000)
+}
+
+/// Только вверх (M8.7, `zam init`): срок записи события `event` — `cur` или умолчание Kimi
+/// (`HookAgent::entry_timeout`, M8.9 T12) — ниже `floor`: `floor` в пределах схемы Kimi
+/// ([`TIMEOUT_RANGE`]); иначе — `None` (срок остаётся).
+fn lifted(event: &str, cur: Option<i64>, floor: i64) -> Option<i64> {
+    let t = HookAgent::Kimi.entry_timeout(event, secs_ms(cur));
+    let up = !t.known || floor.max(0) as u64 * 1000 > t.ms;
     up.then(|| floor.clamp(*TIMEOUT_RANGE.start(), *TIMEOUT_RANGE.end()))
 }
 
 /// Автоподъём сроков (M8.9 T12, хук `session-start`; как `merge::raise_timeouts`): в тексте
-/// `config.toml` `old` срок каждой нашей записи `[[hooks]]` ([`is_ours`]) ниже «пола» таблицы
-/// клиента ([`table_floor`]) поднимается до «пола» — то же правило, что у `zam init`
-/// ([`floor_timeouts`]), только вверх и без фрагмента сервера. Запись без `timeout` (умолчание
-/// Kimi — 30 с), чужие записи, комментарии, порядок и прочие ключи — как были (`toml_edit`;
+/// `config.toml` `old` срок каждой нашей записи `[[hooks]]` ([`is_ours`], вид — [`kind_of`])
+/// ниже «пола» таблицы клиента поднимается до «пола» — правило `HookAgent::raise_to`, общее со
+/// строкой старых сроков и `zam init`: только вверх и без фрагмента сервера. Запись без
+/// `timeout` — по умолчанию Kimi (30 с): ниже «пола» — `timeout` дописывается последним полем
+/// записи. Чужие записи, комментарии, порядок и прочие ключи — как были (`toml_edit`;
 /// оформление значения срока — тоже); BOM и CRLF сохраняются. Итог — новый текст и поднятые
 /// сроки; поднимать нечего — `None`. Некорректный TOML или `hooks` не массив таблиц — ошибка.
 pub fn raise_timeouts(old: &str) -> Result<Option<(String, Vec<Raised>)>, String> {
@@ -295,32 +304,20 @@ pub fn raise_timeouts(old: &str) -> Result<Option<(String, Vec<Raised>)>, String
         .parse()
         .map_err(|e| format!("некорректный TOML ({e})"))?;
     let mut raised = Vec::new();
-    // срок записи: событие и команда (наша запись) → новое значение с прежним оформлением
-    let mut raise = |event: Option<&str>, command: Option<&str>, v: &mut Value| {
-        let (Some(event), Some(command)) = (event, command) else {
-            return;
-        };
-        let Some(kind) = command
-            .split_whitespace()
-            .nth(2)
-            .filter(|_| is_ours(command))
-        else {
-            return;
-        };
-        let (Some(cur), Some(f)) = (v.as_integer(), table_floor(event, kind)) else {
-            return;
-        };
-        if let Some(t) = lifted(Some(cur), f, false) {
-            let decor = v.decor().clone();
-            *v = Value::from(t);
-            *v.decor_mut() = decor;
-            raised.push(Raised {
-                event: event.to_string(),
-                kind: kind.to_string(),
-                from: cur as f64,
-                to: t as f64,
-            });
-        }
+    // наша запись: событие, команда и срок (число, мс; нет поля или не число — `None`) → до
+    // какого срока поднять
+    let mut need = |event: Option<&str>, command: Option<&str>, cur: Option<&Value>| {
+        let (event, kind) = (event?, kind_of(command?)?);
+        let ms = cur.and_then(value_ms);
+        let to = HookAgent::Kimi.raise_to(event, kind, ms)?;
+        raised.push(Raised::new(HookAgent::Kimi, event, kind, ms, to));
+        Some(i64::from(to))
+    };
+    // новое значение срока с прежним оформлением
+    let set = |v: &mut Value, t: i64| {
+        let decor = v.decor().clone();
+        *v = Value::from(t);
+        *v.decor_mut() = decor;
     };
     match doc.get_mut("hooks") {
         None => {}
@@ -328,8 +325,15 @@ pub fn raise_timeouts(old: &str) -> Result<Option<(String, Vec<Raised>)>, String
             for t in a.iter_mut() {
                 let event = t.get("event").and_then(Item::as_str).map(str::to_string);
                 let command = t.get("command").and_then(Item::as_str).map(str::to_string);
-                if let Some(v) = t.get_mut("timeout").and_then(Item::as_value_mut) {
-                    raise(event.as_deref(), command.as_deref(), v);
+                let cur = t.get("timeout").and_then(Item::as_value);
+                let Some(to) = need(event.as_deref(), command.as_deref(), cur) else {
+                    continue;
+                };
+                match t.get_mut("timeout").and_then(Item::as_value_mut) {
+                    Some(v) => set(v, to),
+                    None => {
+                        t.insert("timeout", toml_edit::value(to));
+                    }
                 }
             }
         }
@@ -340,8 +344,23 @@ pub fn raise_timeouts(old: &str) -> Result<Option<(String, Vec<Raised>)>, String
                 };
                 let event = t.get("event").and_then(Value::as_str).map(str::to_string);
                 let command = t.get("command").and_then(Value::as_str).map(str::to_string);
-                if let Some(v) = t.get_mut("timeout") {
-                    raise(event.as_deref(), command.as_deref(), v);
+                let Some(to) = need(event.as_deref(), command.as_deref(), t.get("timeout")) else {
+                    continue;
+                };
+                match t.get_mut("timeout") {
+                    Some(v) => set(v, to),
+                    None => {
+                        // пробел перед `}` — после нового последнего поля, а не перед запятой
+                        let tail = t.iter_mut().last().and_then(|(_, v)| {
+                            let s = v.decor().suffix().cloned();
+                            v.decor_mut().set_suffix("");
+                            s
+                        });
+                        t.insert("timeout", to.into());
+                        if let (Some(s), Some(v)) = (tail, t.get_mut("timeout")) {
+                            v.decor_mut().set_suffix(s);
+                        }
+                    }
                 }
             }
         }
@@ -351,6 +370,16 @@ pub fn raise_timeouts(old: &str) -> Result<Option<(String, Vec<Raised>)>, String
         return Ok(None);
     }
     Ok(Some((super::merge::toml_join(bom, &doc, crlf), raised)))
+}
+
+/// Срок записи TOML, мс: положительное число (целое или дробное, как у сверки сроков
+/// `hook::agent_timeout`); иначе `None` — по умолчанию Kimi.
+fn value_ms(v: &Value) -> Option<u64> {
+    v.as_integer()
+        .map(|i| i as f64)
+        .or_else(|| v.as_float())
+        .filter(|s| s.is_finite() && *s > 0.0)
+        .map(|s| (s * 1000.0).round() as u64)
 }
 
 /// Таблица с пустой строкой перед заголовком (как записи `[[hooks]]` в примерах Kimi).
@@ -366,22 +395,49 @@ pub fn backup_path(path: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
-/// Запись `config.toml`: был файл — сначала его копия ([`backup_path`]); затем временный файл
-/// рядом с правами прежнего и rename (3 попытки через 50 мс), не вышло — запись поверх. Каталог
-/// создаётся.
+/// Куда на самом деле пишется `config.toml` `path` (M8.9 T12, раунд правок 1, I1): символическая
+/// ссылка на сам файл (общий конфиг в репозитории настроек) — её цель, ссылка остаётся ссылкой;
+/// висячая ссылка — ошибка, а не замена ссылки обычным файлом; иначе — сам путь.
+pub fn write_target(path: &Path) -> std::io::Result<PathBuf> {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => std::fs::canonicalize(path).map_err(|e| {
+            std::io::Error::new(
+                e.kind(),
+                format!("висячая символическая ссылка {} ({e})", path.display()),
+            )
+        }),
+        _ => Ok(path.to_path_buf()),
+    }
+}
+
+/// Запись `config.toml` (`zam init`): был файл — сначала его копия ([`backup_path`]; своим
+/// временным файлом и rename — копия не пишется по ссылке, лежащей на её месте); затем
+/// временный файл рядом с целью ([`write_target`]: ссылка на файл — в её цель) с правами
+/// прежнего и rename (3 попытки через 50 мс), не вышло — запись поверх. Каталог создаётся.
 pub fn write(path: &Path, text: &str) -> std::io::Result<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir)?;
-    if path.is_file() {
-        std::fs::copy(path, backup_path(path))?;
+    let target = write_target(path)?;
+    if target.is_file() {
+        let old = std::fs::read(&target)?;
+        let tmp = dir.join(format!(
+            ".config.toml.bak-zam.zam-init.{}.tmp",
+            std::process::id()
+        ));
+        std::fs::write(&tmp, old)
+            .and_then(|()| std::fs::rename(&tmp, backup_path(path)))
+            .inspect_err(|_| {
+                let _ = std::fs::remove_file(&tmp);
+            })?;
     }
+    let dir = target.parent().unwrap_or(Path::new("."));
     let tmp = dir.join(format!(".config.toml.zam-init.{}.tmp", std::process::id()));
     std::fs::write(&tmp, text.as_bytes())?;
-    if let Ok(m) = std::fs::metadata(path) {
+    if let Ok(m) = std::fs::metadata(&target) {
         let _ = std::fs::set_permissions(&tmp, m.permissions());
     }
     for attempt in 0..3 {
-        if std::fs::rename(&tmp, path).is_ok() {
+        if std::fs::rename(&tmp, &target).is_ok() {
             return Ok(());
         }
         if attempt < 2 {
@@ -389,7 +445,7 @@ pub fn write(path: &Path, text: &str) -> std::io::Result<()> {
         }
     }
     let _ = std::fs::remove_file(&tmp);
-    std::fs::write(path, text.as_bytes())
+    std::fs::write(&target, text.as_bytes())
 }
 
 #[cfg(test)]

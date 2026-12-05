@@ -8925,8 +8925,8 @@ fn prompt_deep_waits_budget() {
 /// M8.4 §3: срок хука запроса у агента 2 с (хуки до `zam init` 0.0.25) при включённом
 /// препроцессинге — `deep` не уходит (прежний запрос); `session-start` поднимает срок в файле
 /// проекта (M8.9 T12), и дайджест старта начинается строкой «подняты» и строкой «старый в этой
-/// сессии — действует со следующей»; хук без срока (у агента не меньше 30 с) — `deep`, хук его
-/// не трогает (строка старых сроков с `zam init`); срок закреплён за сессией на её старте:
+/// сессии — действует со следующей»; хук без срока (умолчание Claude Code 30 с) — `deep`, хук
+/// дописывает срок 330 (строка «подняты»); срок закреплён за сессией на её старте:
 /// автоподъём и `zam init` посреди сессии не меняют её запросов, новая сессия — с `deep`, без
 /// строки; сессия без закрепления — срок из файлов сейчас. Codex и Kimi Code — срок из своих
 /// файлов (Kimi: строка — с первым запросом).
@@ -8957,11 +8957,14 @@ fn prompt_old_agent_timeout_no_deep_and_digest_line() {
     // совета `zam init`)
     let pre_stale = |c: &str| common::without_hooks_stale(c).starts_with(STALE);
     let c = context(&start("claude", &p, "po-1"), "SessionStart");
+    let raised_first = |c: &str| {
+        c.split_once('\n').is_some_and(|(l, _)| {
+            common::is_raised_line(l, ".claude/settings.json", "claude-settings.json.")
+        })
+    };
     assert!(
-        c.starts_with(&format!(
-            "{}.claude/settings.json (прежние — .claude/settings.json.bak-zam)",
-            common::HOOKS_RAISED
-        )) && pre_stale(&c)
+        raised_first(&c)
+            && pre_stale(&c)
             && c.contains("старый в этой сессии — новый срок уже в файлах агента")
             && !c.contains("`zam init`")
             && c.ends_with("\nДайджест."),
@@ -9014,16 +9017,23 @@ fn prompt_old_agent_timeout_no_deep_and_digest_line() {
     assert_eq!(b["deep"], true, "{b}");
     // сессия без закрепления (началась до обновления `zam`) — срок из файлов сейчас
     assert_eq!(ask("claude", &p, "po-3").1["deep"], true);
-    // хук запроса без срока — у агента не меньше 30 с (M8.9 T10): ожидание справки вмещается —
-    // `deep` уходит, строки препроцессинга нет; срок ниже «пола» 330 с — строка старых сроков
+    // хук запроса без срока — умолчание Claude Code для `UserPromptSubmit` 30 с (M8.9 T12, раунд
+    // правок 1, I3): ожидание справки вмещается — `deep` уходит, строки препроцессинга нет; 30 с
+    // ниже «пола» 330 с — хук дописал срок 330 в файл проекта, строка «подняты», совета `zam
+    // init` нет
     claude_prompt_timeout(&p, None);
     let c = context(&start("claude", &p, "po-4"), "SessionStart");
     assert!(
-        c.starts_with(&format!(
-            "{}: UserPromptSubmit 30 с (нужно 330)",
-            common::HOOKS_STALE
-        )) && !c.contains(STALE),
+        raised_first(&c) && !c.contains(STALE) && !c.contains("`zam init`"),
         "{c}"
+    );
+    let raised: Value = serde_json::from_str(
+        &std::fs::read_to_string(p.repo.join(".claude/settings.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        raised["hooks"]["UserPromptSubmit"][0]["hooks"][0]["timeout"],
+        330
     );
     assert_eq!(ask("claude", &p, "po-4").1["deep"], true);
     // Codex: `.codex/hooks.json` корня проекта

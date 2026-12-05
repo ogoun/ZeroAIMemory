@@ -212,7 +212,10 @@ fn session_start_reports_update_once() {
         context(&o)
     );
     std::fs::remove_file(p.repo.join(".claude/settings.json")).unwrap();
-    std::fs::remove_file(p.repo.join(".claude/settings.json.bak-zam")).unwrap();
+    assert!(
+        !p.repo.join(".claude/settings.json.bak-zam").exists(),
+        "копия — в кэше проекта"
+    );
 
     // хук молчит (старт выключен в клиенте) — итог ждёт следующего старта
     p.write_record(true, "9.9.12", None);

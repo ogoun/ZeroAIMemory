@@ -1542,7 +1542,9 @@ fn gc_ttl(n: &str) -> Option<Duration> {
 /// задачи сессии `sessinfo-*.json`, счётчик хуков `hookstat-*.jsonl` — M8.7) и привязки
 /// `agent-*.json` (M6 §7.1) старше [`SHOWN_TTL`], задачи и итоги субагентов `subtask-*.json`,
 /// `subdone-*.json` (M8.8) старше суток, очереди `spawn-*.json`
-/// старше [`SPAWN_FILE_TTL`] и временные `.*.tmp` и замки старше [`TMP_TTL`].
+/// старше [`SPAWN_FILE_TTL`] и временные `.*.tmp` и замки старше [`TMP_TTL`]. Смотрит только
+/// верхний уровень кэша: подкаталоги — копии автоподъёма сроков хуков `backups/` (M8.9 T12) — не
+/// трогает.
 ///
 /// **Порцией** (M7.6 §9.4 п. 3, решение координатора): имена каталога (без `metadata`)
 /// сортируются, проверяются следующие за курсором [`GC_CURSOR`] — не больше [`GC_BATCH`] файлов
@@ -2078,5 +2080,28 @@ mod tests {
         assert_eq!(gc_cache_batch(&env, 4, Duration::from_secs(600)), 0);
         assert!(!cursor.exists(), "курсор за последним именем — сброс");
         assert_eq!(gc_names(&env).len(), 10, "свежие файлы не тронуты");
+    }
+
+    /// M8.9 T12, раунд правок 1, I2: копии файлов агента в `cache/backups/` уборка кэша не
+    /// трогает — каталог и файлы в нём не из её имён (она смотрит только верхний уровень кэша по
+    /// [`gc_ttl`]): копия годичной давности на месте, просроченный файл сессии рядом убран.
+    #[test]
+    fn gc_cache_keeps_backups() {
+        let env = gc_env("gc-backups");
+        let dir = env.cache_dir().join(super::super::raise::BACKUP_DIR);
+        std::fs::create_dir_all(&dir).unwrap();
+        let copy = dir.join("claude-settings.json.20251205T101500Z");
+        std::fs::write(&copy, b"{}").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&copy)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(365 * 24 * 3600))
+            .unwrap();
+        assert_eq!(gc_ttl(super::super::raise::BACKUP_DIR), None);
+        cache_file(&env, "shown-s-00000000.json", true);
+        gc_cache_batch(&env, GC_BATCH, Duration::from_secs(600));
+        assert!(gc_names(&env).is_empty(), "просроченный файл сессии убран");
+        assert_eq!(std::fs::read(&copy).unwrap(), b"{}", "копия на месте");
     }
 }

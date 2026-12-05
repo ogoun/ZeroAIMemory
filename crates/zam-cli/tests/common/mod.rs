@@ -18,7 +18,7 @@
 //! - [`repo_root`] и [`REPO_LITTER`] — для теста-сторожа чистоты корня репозитория.
 #![allow(dead_code)]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use assert_cmd::Command;
 
@@ -193,6 +193,46 @@ pub const HOOKS_RAISED: &str = "ZeroAIMemory: сроки хуков ZeroAIMemory
 /// Сообщение человеку у Claude Code о поднятых сроках (M8.9 T12).
 pub const HOOKS_RAISED_NOTE: &str =
     "ZeroAIMemory: сроки хуков обновлены — действуют со следующей сессии";
+
+/// Метка копии автоподъёма (M8.9 T12): UTC `YYYYMMDDTHHMMSSZ`, возможно с `-N` (вторая копия за
+/// ту же секунду).
+pub fn is_copy_stamp(s: &str) -> bool {
+    let st = s.split('-').next().unwrap_or("");
+    let b = st.as_bytes();
+    b.len() == 16
+        && b[8] == b'T'
+        && b[15] == b'Z'
+        && b[..8].iter().chain(&b[9..15]).all(u8::is_ascii_digit)
+}
+
+/// Строка дайджеста «подняты» (M8.9 T12, раунд правок 1, I2) для одного файла проекта `file` с
+/// копией в кэше проекта: `.zeroaimemory/cache/backups/<copy><метка>` (`copy` —
+/// `claude-settings.json.`).
+pub fn is_raised_line(line: &str, file: &str, copy: &str) -> bool {
+    let head = format!("{HOOKS_RAISED}{file} (прежние — .zeroaimemory/cache/backups/{copy}");
+    line.strip_prefix(head.as_str())
+        .and_then(|r| r.strip_suffix("); действуют со следующей сессии агента."))
+        .is_some_and(is_copy_stamp)
+}
+
+/// Копии автоподъёма в кэше проекта `repo` с началом имени `copy`, по имени.
+pub fn backups(repo: &Path, copy: &str) -> Vec<PathBuf> {
+    let dir = repo.join(".zeroaimemory/cache/backups");
+    let mut v: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .map(|rd| {
+            rd.flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with(copy))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    v.sort();
+    v
+}
 
 /// Текст дайджеста без первых строк о сроках хуков — [`HOOKS_STALE`] (замеры со сроками
 /// [`legacy_hook_env`]) и [`HOOKS_RAISED`] (M8.9 T12).

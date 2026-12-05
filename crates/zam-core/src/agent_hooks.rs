@@ -27,6 +27,11 @@
 //! У `pre-tool` и успеха `post-tool` бюджет 50 мс — инвариант: срок 30 с покрывает только запуск
 //! процесса на занятой машине (агент снимал хук со сроком 1 с, а сам `zam` укладывался в 10–80 мс).
 //! Kimi Code принимает целое 1–600: все сроки в этих пределах.
+//!
+//! **Правило «пол против срока записи»** — одно для строки старых сроков `session-start`,
+//! автоподъёма сроков (M8.9 T12) и «пола» `zam init`: срок записи — явный `timeout` или умолчание
+//! агента для события ([`HookAgent::entry_timeout`], [`HookAgent::default_timeout_ms`]); сверка с
+//! таблицей — [`HookAgent::timeout_need`], автоподъём — [`HookAgent::raise_to`].
 
 /// Срок хука запроса `UserPromptSubmit` у агента, с (M8.4 §3, M8.9 T11): хук с локальным
 /// препроцессингом ждёт справку `budget_ms + 1500` мс (`budget_ms` — до 300 с, итого до 301,5 с),
@@ -58,6 +63,10 @@ pub const CODEX_SESSION_END_HOOK_TIMEOUT_S: u32 = 3;
 /// `pre-tool` и `post-tool` успеха — локально, без сети (бюджет 50 мс), с: срок — запас на
 /// запуск процесса на занятой машине.
 pub const LOCAL_HOOK_TIMEOUT_S: u32 = 30;
+/// Срок записи хука без поля `timeout`, мс, когда умолчание агента для события неизвестно
+/// ([`HookAgent::default_timeout_ms`] — `None`): наименьшее известное умолчание агентов (Kimi
+/// Code — 30 с) **[решение исполнителя M8.7]**.
+pub const UNKNOWN_DEFAULT_TIMEOUT_MS: u64 = 30_000;
 
 /// Хук `zam` у агента: событие агента, команда `zam hook <kind>` и срок у агента, с.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -150,6 +159,27 @@ pub enum HookAgent {
     Kimi,
 }
 
+/// Срок записи хука у агента ([`HookAgent::entry_timeout`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EntryTimeout {
+    /// Срок, мс: явный `timeout` записи, иначе умолчание агента, иначе
+    /// [`UNKNOWN_DEFAULT_TIMEOUT_MS`].
+    pub ms: u64,
+    /// Срок известен: явный или умолчание агента известно. `false` — принят
+    /// [`UNKNOWN_DEFAULT_TIMEOUT_MS`] (на деле может быть и больше).
+    pub known: bool,
+}
+
+/// Нужная правка срока записи хука `zam` по таблице клиента ([`HookAgent::timeout_need`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimeoutNeed {
+    /// Срок ниже «пола» клиента — поднять до этого срока, с.
+    Raise(u32),
+    /// Срок выше предела агента (`SessionEnd` Codex) — опустить до предела, с; опускает только
+    /// `zam init`.
+    Lower(u32),
+}
+
 impl HookAgent {
     pub const ALL: [HookAgent; 3] = [HookAgent::Claude, HookAgent::Codex, HookAgent::Kimi];
 
@@ -178,6 +208,63 @@ impl HookAgent {
     pub fn max_timeout_s(self, event: &str, kind: &str) -> Option<u32> {
         (self == HookAgent::Codex && event == "SessionEnd" && kind == "checkpoint")
             .then_some(CODEX_SESSION_END_HOOK_TIMEOUT_S)
+    }
+
+    /// Умолчание агента для записи хука без `timeout` на событии `event`, мс; событие не из
+    /// таблицы агента или умолчание неизвестно — `None`. По документации агентов (сверено
+    /// 2026-12-05):
+    /// - Claude Code (code.claude.com/docs/en/hooks): 600 с у `command`; `UserPromptSubmit` — 30 с;
+    ///   `SessionEnd` — общий бюджет 1,5 с (срок записи больше поднимает его, до 60 с);
+    /// - Codex (learn.chatgpt.com/docs/hooks): 600 с; `SessionEnd` — 1 с (предел 3 с);
+    /// - Kimi Code: 30 с у всех событий.
+    pub fn default_timeout_ms(self, event: &str) -> Option<u32> {
+        self.hooks().iter().find(|h| h.event == event)?;
+        Some(match (self, event) {
+            (HookAgent::Claude, "UserPromptSubmit") => 30_000,
+            (HookAgent::Claude, "SessionEnd") => 1_500,
+            (HookAgent::Codex, "SessionEnd") => 1_000,
+            (HookAgent::Claude | HookAgent::Codex, _) => 600_000,
+            (HookAgent::Kimi, _) => 30_000,
+        })
+    }
+
+    /// Срок записи хука на событии `event`: явный `timeout` записи `explicit_ms`, иначе
+    /// умолчание агента ([`HookAgent::default_timeout_ms`]), иначе
+    /// [`UNKNOWN_DEFAULT_TIMEOUT_MS`] (`known: false`).
+    pub fn entry_timeout(self, event: &str, explicit_ms: Option<u64>) -> EntryTimeout {
+        match explicit_ms.or_else(|| self.default_timeout_ms(event).map(u64::from)) {
+            Some(ms) => EntryTimeout { ms, known: true },
+            None => EntryTimeout {
+                ms: UNKNOWN_DEFAULT_TIMEOUT_MS,
+                known: false,
+            },
+        }
+    }
+
+    /// Правило «пол против срока записи» — одно для строки старых сроков `session-start`,
+    /// автоподъёма и «пола» `zam init`: срок `ms` записи `zam hook <kind>` на событии `event`
+    /// выше предела агента ([`HookAgent::max_timeout_s`]) — [`TimeoutNeed::Lower`]; ниже «пола»
+    /// таблицы ([`HookAgent::timeout_s`]) — [`TimeoutNeed::Raise`]; в порядке или пары нет в
+    /// таблице — `None`. У `SessionEnd` Codex «пол» и предел — одно (3 с).
+    pub fn timeout_need(self, event: &str, kind: &str, ms: u64) -> Option<TimeoutNeed> {
+        let floor = self.timeout_s(event, kind)?;
+        match self.max_timeout_s(event, kind) {
+            Some(max) if ms > u64::from(max) * 1000 => Some(TimeoutNeed::Lower(max)),
+            _ if ms < u64::from(floor) * 1000 => Some(TimeoutNeed::Raise(floor)),
+            _ => None,
+        }
+    }
+
+    /// Автоподъём (M8.9 T12): до какого срока, с, хук `session-start` сам поднимает запись
+    /// `zam hook <kind>` на событии `event` со сроком `explicit_ms` (`None` — поля `timeout` нет).
+    /// Только вверх ([`TimeoutNeed::Raise`]) и только при известном сроке: запись без `timeout` с
+    /// неизвестным умолчанием агента подъём мог бы опустить — `None` (совет `zam init`).
+    pub fn raise_to(self, event: &str, kind: &str, explicit_ms: Option<u64>) -> Option<u32> {
+        let t = self.entry_timeout(event, explicit_ms);
+        match self.timeout_need(event, kind, t.ms) {
+            Some(TimeoutNeed::Raise(f)) if t.known => Some(f),
+            _ => None,
+        }
     }
 }
 
@@ -294,5 +381,98 @@ mod tests {
         }
         assert_eq!(c.timeout_s("SessionStart", "prompt"), None);
         assert_eq!(c.timeout_s("Notification", "checkpoint"), None);
+    }
+
+    /// M8.9 T12, раунд правок 1, I3: умолчания агентов для записи без `timeout` (документация
+    /// агентов); событие не из таблицы — неизвестно.
+    #[test]
+    fn agent_defaults_by_event() {
+        let (c, x, k) = (HookAgent::Claude, HookAgent::Codex, HookAgent::Kimi);
+        assert_eq!(c.default_timeout_ms("UserPromptSubmit"), Some(30_000));
+        assert_eq!(c.default_timeout_ms("SessionEnd"), Some(1_500));
+        for e in [
+            "SessionStart",
+            "PreToolUse",
+            "PostToolUseFailure",
+            "Stop",
+            "PostCompact",
+        ] {
+            assert_eq!(c.default_timeout_ms(e), Some(600_000), "{e}");
+        }
+        assert_eq!(x.default_timeout_ms("SessionEnd"), Some(1_000));
+        assert_eq!(x.default_timeout_ms("UserPromptSubmit"), Some(600_000));
+        assert_eq!(
+            x.default_timeout_ms("PostCompact"),
+            None,
+            "у Codex не подключается"
+        );
+        for h in KIMI_HOOKS {
+            assert_eq!(k.default_timeout_ms(h.event), Some(30_000), "{h:?}");
+        }
+        assert_eq!(c.default_timeout_ms("Notification"), None);
+        // срок записи: явный — он; без поля — умолчание; не известно — 30 с, `known: false`
+        assert_eq!(
+            c.entry_timeout("Stop", Some(10_000)),
+            EntryTimeout {
+                ms: 10_000,
+                known: true
+            }
+        );
+        assert_eq!(
+            c.entry_timeout("Stop", None),
+            EntryTimeout {
+                ms: 600_000,
+                known: true
+            }
+        );
+        assert_eq!(
+            c.entry_timeout("Notification", None),
+            EntryTimeout {
+                ms: UNKNOWN_DEFAULT_TIMEOUT_MS,
+                known: false
+            }
+        );
+    }
+
+    /// Одно правило «пол против срока записи»: ниже «пола» — поднять; у `SessionEnd` Codex выше
+    /// предела — опустить (только `zam init`), ниже — поднять до 3 с; автоподъём — только вверх и
+    /// только при известном сроке: запись без `timeout` с умолчанием ниже «пола» поднимается
+    /// (Claude `UserPromptSubmit` 30 → 330, Kimi 30 → 60), с умолчанием не ниже — нет (Claude
+    /// `PreToolUse` 600).
+    #[test]
+    fn floor_rule_and_raise() {
+        let (c, x, k) = (HookAgent::Claude, HookAgent::Codex, HookAgent::Kimi);
+        assert_eq!(
+            c.timeout_need("SessionStart", "session-start", 15_000),
+            Some(TimeoutNeed::Raise(60))
+        );
+        assert_eq!(
+            c.timeout_need("SessionStart", "session-start", 60_000),
+            None
+        );
+        assert_eq!(c.timeout_need("Stop", "checkpoint", 90_000), None);
+        assert_eq!(c.timeout_need("Notification", "checkpoint", 1), None);
+        assert_eq!(
+            x.timeout_need("SessionEnd", "checkpoint", 10_000),
+            Some(TimeoutNeed::Lower(3))
+        );
+        assert_eq!(
+            x.timeout_need("SessionEnd", "checkpoint", 1_000),
+            Some(TimeoutNeed::Raise(3))
+        );
+        assert_eq!(x.timeout_need("SessionEnd", "checkpoint", 3_000), None);
+        assert_eq!(
+            c.raise_to("UserPromptSubmit", "prompt", Some(2_000)),
+            Some(330)
+        );
+        assert_eq!(c.raise_to("UserPromptSubmit", "prompt", None), Some(330));
+        assert_eq!(c.raise_to("PreToolUse", "pre-tool", None), None);
+        assert_eq!(c.raise_to("PreToolUse", "pre-tool", Some(1_000)), Some(30));
+        assert_eq!(c.raise_to("Stop", "checkpoint", Some(90_000)), None);
+        assert_eq!(c.raise_to("SessionEnd", "checkpoint", None), Some(60));
+        assert_eq!(x.raise_to("SessionEnd", "checkpoint", Some(10_000)), None);
+        assert_eq!(x.raise_to("SessionEnd", "checkpoint", None), Some(3));
+        assert_eq!(k.raise_to("SessionStart", "session-start", None), Some(60));
+        assert_eq!(k.raise_to("PreToolUse", "pre-tool", None), None);
     }
 }
