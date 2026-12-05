@@ -14,11 +14,15 @@
 //!   настройки остаются на своих местах и байт в байт; наши записи уже совпадают с фрагментом —
 //!   файл не меняется;
 //! - запись — копия прежнего файла `config.toml.bak-zam` ([`BACKUP_SUFFIX`]), затем временный
-//!   файл и rename ([`write`]); BOM и CRLF файла сохраняются.
+//!   файл и rename ([`write`]); BOM и CRLF файла сохраняются;
+//! - автоподъём сроков хуком `session-start` (M8.9 T12, [`raise_timeouts`]) — то же правило «пола»
+//!   без фрагмента сервера и только вверх; запись файла — у хука (`hook::raise`).
 use std::path::{Path, PathBuf};
 
 use toml_edit::{ArrayOfTables, DocumentMut, InlineTable, Item, Table, Value};
 use zam_core::agent_hooks::HookAgent;
+
+use super::merge::Raised;
 
 /// Поля записи `[[hooks]]`, которые Kimi Code принимает (схема `.strict()`).
 pub const FIELDS: [&str; 4] = ["event", "matcher", "command", "timeout"];
@@ -232,18 +236,22 @@ pub fn floor_timeouts(ours: &mut [Hook], existing: Option<&str>) {
         .and_then(|doc| ours_in(&doc).ok())
         .unwrap_or_default();
     for h in ours.iter_mut() {
-        let Some(kind) = kind_of(h) else { continue };
-        let table = HookAgent::Kimi.timeout_s(&h.event, kind).map(i64::from);
-        let max = HookAgent::Kimi.max_timeout_s(&h.event, kind).map(i64::from);
+        let Some(kind) = kind_of(h).map(str::to_string) else {
+            continue;
+        };
+        let max = HookAgent::Kimi
+            .max_timeout_s(&h.event, &kind)
+            .map(i64::from);
         let user = kept
             .iter()
-            .filter(|k| k.event == h.event && kind_of(k) == Some(kind))
+            .filter(|k| k.event == h.event && kind_of(k) == Some(kind.as_str()))
             .filter_map(|k| k.timeout)
             .max();
-        if let Some(f) = table.max(user)
-            && h.timeout.is_none_or(|t| f > t)
+        if let Some(t) = table_floor(&h.event, &kind)
+            .max(user)
+            .and_then(|f| lifted(h.timeout, f, true))
         {
-            h.timeout = Some(f.clamp(*TIMEOUT_RANGE.start(), *TIMEOUT_RANGE.end()));
+            h.timeout = Some(t);
         }
         // предел агента (как `merge::floor_timeouts`; у Kimi пределов сверх схемы нет)
         if let Some(max) = max
@@ -252,6 +260,97 @@ pub fn floor_timeouts(ours: &mut [Hook], existing: Option<&str>) {
             h.timeout = Some(max);
         }
     }
+}
+
+/// «Пол» срока нашей записи события `event` с командой `kind` — срок таблицы клиента
+/// ([`HookAgent::timeout_s`]); пара вне таблицы — `None`.
+fn table_floor(event: &str, kind: &str) -> Option<i64> {
+    HookAgent::Kimi.timeout_s(event, kind).map(i64::from)
+}
+
+/// Только вверх (M8.7): срок `cur` ниже `floor` — `floor` в пределах схемы Kimi
+/// ([`TIMEOUT_RANGE`]); срока нет — `floor` при `missing`; иначе — `None` (срок остаётся).
+fn lifted(cur: Option<i64>, floor: i64, missing: bool) -> Option<i64> {
+    let up = match cur {
+        Some(t) => floor > t,
+        None => missing,
+    };
+    up.then(|| floor.clamp(*TIMEOUT_RANGE.start(), *TIMEOUT_RANGE.end()))
+}
+
+/// Автоподъём сроков (M8.9 T12, хук `session-start`; как `merge::raise_timeouts`): в тексте
+/// `config.toml` `old` срок каждой нашей записи `[[hooks]]` ([`is_ours`]) ниже «пола» таблицы
+/// клиента ([`table_floor`]) поднимается до «пола» — то же правило, что у `zam init`
+/// ([`floor_timeouts`]), только вверх и без фрагмента сервера. Запись без `timeout` (умолчание
+/// Kimi — 30 с), чужие записи, комментарии, порядок и прочие ключи — как были (`toml_edit`;
+/// оформление значения срока — тоже); BOM и CRLF сохраняются. Итог — новый текст и поднятые
+/// сроки; поднимать нечего — `None`. Некорректный TOML или `hooks` не массив таблиц — ошибка.
+pub fn raise_timeouts(old: &str) -> Result<Option<(String, Vec<Raised>)>, String> {
+    let (bom, body) = match old.strip_prefix(BOM) {
+        Some(rest) => (BOM, rest),
+        None => ("", old),
+    };
+    let crlf = body.contains("\r\n");
+    let mut doc: DocumentMut = body
+        .parse()
+        .map_err(|e| format!("некорректный TOML ({e})"))?;
+    let mut raised = Vec::new();
+    // срок записи: событие и команда (наша запись) → новое значение с прежним оформлением
+    let mut raise = |event: Option<&str>, command: Option<&str>, v: &mut Value| {
+        let (Some(event), Some(command)) = (event, command) else {
+            return;
+        };
+        let Some(kind) = command
+            .split_whitespace()
+            .nth(2)
+            .filter(|_| is_ours(command))
+        else {
+            return;
+        };
+        let (Some(cur), Some(f)) = (v.as_integer(), table_floor(event, kind)) else {
+            return;
+        };
+        if let Some(t) = lifted(Some(cur), f, false) {
+            let decor = v.decor().clone();
+            *v = Value::from(t);
+            *v.decor_mut() = decor;
+            raised.push(Raised {
+                event: event.to_string(),
+                kind: kind.to_string(),
+                from: cur as f64,
+                to: t as f64,
+            });
+        }
+    };
+    match doc.get_mut("hooks") {
+        None => {}
+        Some(Item::ArrayOfTables(a)) => {
+            for t in a.iter_mut() {
+                let event = t.get("event").and_then(Item::as_str).map(str::to_string);
+                let command = t.get("command").and_then(Item::as_str).map(str::to_string);
+                if let Some(v) = t.get_mut("timeout").and_then(Item::as_value_mut) {
+                    raise(event.as_deref(), command.as_deref(), v);
+                }
+            }
+        }
+        Some(Item::Value(Value::Array(a))) => {
+            for v in a.iter_mut() {
+                let Some(t) = v.as_inline_table_mut() else {
+                    continue;
+                };
+                let event = t.get("event").and_then(Value::as_str).map(str::to_string);
+                let command = t.get("command").and_then(Value::as_str).map(str::to_string);
+                if let Some(v) = t.get_mut("timeout") {
+                    raise(event.as_deref(), command.as_deref(), v);
+                }
+            }
+        }
+        Some(_) => return Err("поле hooks — не массив таблиц".into()),
+    }
+    if raised.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some((super::merge::toml_join(bom, &doc, crlf), raised)))
 }
 
 /// Таблица с пустой строкой перед заголовком (как записи `[[hooks]]` в примерах Kimi).

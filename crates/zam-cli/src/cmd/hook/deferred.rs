@@ -349,6 +349,8 @@ mod tests {
             budget: kind.default_budget_ms(),
             agent_ms: None,
             stale: Vec::new(),
+            raised: Vec::new(),
+            start_hooks: None,
         }
     }
 

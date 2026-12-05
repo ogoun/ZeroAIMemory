@@ -116,17 +116,18 @@ pub fn legacy_budget_ms(kind: &str) -> u64 {
     }
 }
 
-/// Каталог сроков хуков агента для замеров ([`legacy_budget_ms`]): `.claude/settings.json`
-/// (каталог проекта Claude Code — `CLAUDE_PROJECT_DIR`) и `hooks.json` Codex (`CODEX_HOME`) со
-/// сроками = прежний бюджет + 1000 мс (запас `AGENT_MARGIN_MS`). Свой на процесс тестов;
-/// пишется один раз.
+/// Каталог сроков хуков агента для замеров ([`legacy_budget_ms`]): `settings.json` Claude Code
+/// (`CLAUDE_CONFIG_DIR`) и `hooks.json` Codex (`CODEX_HOME`) со сроками = прежний бюджет +
+/// 1000 мс (запас `AGENT_MARGIN_MS`). Оба файла — уровня пользователя: `session-start` их не
+/// поднимает (M8.9 T12 — только файлы, которые правит `zam init`), и сроки держатся весь прогон.
+/// Свой на процесс тестов; пишется один раз.
 pub fn legacy_hook_dir() -> &'static PathBuf {
     static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     DIR.get_or_init(|| {
         let d = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
             .join(format!("hook-legacy-timeouts-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(d.join(".claude")).unwrap();
+        std::fs::create_dir_all(&d).unwrap();
         let s = |kind: &str| (legacy_budget_ms(kind) + 1000) as f64 / 1000.0;
         let events: [(&str, &str, f64); 10] = [
             ("SessionStart", "session-start", s("session-start")),
@@ -161,7 +162,7 @@ pub fn legacy_hook_dir() -> &'static PathBuf {
             );
         }
         std::fs::write(
-            d.join(".claude/settings.json"),
+            d.join("settings.json"),
             serde_json::json!({"hooks": claude}).to_string(),
         )
         .unwrap();
@@ -174,23 +175,33 @@ pub fn legacy_hook_dir() -> &'static PathBuf {
     })
 }
 
-/// Переменные окружения хука для замеров времени ([`legacy_budget_ms`]): `CLAUDE_PROJECT_DIR`
+/// Переменные окружения хука для замеров времени ([`legacy_budget_ms`]): `CLAUDE_CONFIG_DIR`
 /// и `CODEX_HOME` → [`legacy_hook_dir`].
 pub fn legacy_hook_env() -> [(&'static str, &'static PathBuf); 2] {
     let d = legacy_hook_dir();
-    [("CLAUDE_PROJECT_DIR", d), ("CODEX_HOME", d)]
+    [("CLAUDE_CONFIG_DIR", d), ("CODEX_HOME", d)]
 }
 
 /// Начало строки дайджеста «сроки хуков у агента старые» (M8.7 §2.2): её даёт `session-start`
 /// со сроками [`legacy_hook_env`] (ниже «пола» клиента, M8.9 T10).
 pub const HOOKS_STALE: &str = "ZeroAIMemory: сроки хуков ZeroAIMemory у агента старые";
 
-/// Текст дайджеста без первой строки [`HOOKS_STALE`] (замеры со сроками [`legacy_hook_env`]).
+/// Начало строки дайджеста «сроки хуков подняты» (M8.9 T12): `session-start` поднял сроки наших
+/// хуков в файлах, которые правит `zam init`.
+pub const HOOKS_RAISED: &str = "ZeroAIMemory: сроки хуков ZeroAIMemory подняты в ";
+
+/// Сообщение человеку у Claude Code о поднятых сроках (M8.9 T12).
+pub const HOOKS_RAISED_NOTE: &str =
+    "ZeroAIMemory: сроки хуков обновлены — действуют со следующей сессии";
+
+/// Текст дайджеста без первых строк о сроках хуков — [`HOOKS_STALE`] (замеры со сроками
+/// [`legacy_hook_env`]) и [`HOOKS_RAISED`] (M8.9 T12).
 pub fn without_hooks_stale(text: &str) -> &str {
-    match text.strip_prefix(HOOKS_STALE) {
-        Some(rest) => rest.split_once('\n').map_or("", |(_, r)| r),
-        None => text,
+    let mut text = text;
+    while text.starts_with(HOOKS_STALE) || text.starts_with(HOOKS_RAISED) {
+        text = text.split_once('\n').map_or("", |(_, r)| r);
     }
+    text
 }
 
 /// Потолки поиска файлов проекта для дочернего `zam`: `target/` репозитория и

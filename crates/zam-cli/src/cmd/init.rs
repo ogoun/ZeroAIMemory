@@ -71,9 +71,10 @@
 //! пользователя не меняются.
 // порог сжатия контекста агента (`--compact`, M8.5 §3 п. 2)
 pub mod compact;
-mod kimi;
+// хуки Kimi Code — ещё и автоподъём их сроков хуком `session-start` (M8.9 T12, `hook::raise`)
+pub(crate) mod kimi;
 // слияние JSON/TOML и JSON с порядком ключей — ещё и выключение встроенной памяти агентов
-// (M8.7 §7, [`super::agent_memory`])
+// (M8.7 §7, [`super::agent_memory`]) и автоподъём сроков хуков (M8.9 T12, `hook::raise`)
 pub(crate) mod merge;
 // встроенная память агентов: перенос и выключение после хуков (M8.7 §7.2)
 mod memory;

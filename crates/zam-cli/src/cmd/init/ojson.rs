@@ -27,9 +27,22 @@ impl J {
         serde_json::from_str(text).map_err(|e| e.to_string())
     }
 
-    /// Текст с отступом в 2 пробела и переводом строки в конце.
+    /// Текст с отступом в 2 пробела и переводом строки в конце (тесты; файлы агента пишутся с
+    /// их собственным отступом — [`J::pretty_with`]).
+    #[cfg(test)]
     pub fn pretty(&self) -> String {
-        let mut s = serde_json::to_string_pretty(self).unwrap_or_default();
+        self.pretty_with(b"  ")
+    }
+
+    /// Текст с отступом `indent` (пробелы или табуляция) на уровень и переводом строки в конце.
+    pub fn pretty_with(&self, indent: &[u8]) -> String {
+        let mut buf = Vec::new();
+        let fmt = serde_json::ser::PrettyFormatter::with_indent(indent);
+        let mut ser = serde_json::Serializer::with_formatter(&mut buf, fmt);
+        if self.serialize(&mut ser).is_err() {
+            return String::new();
+        }
+        let mut s = String::from_utf8(buf).unwrap_or_default();
         s.push('\n');
         s
     }
@@ -207,6 +220,21 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&j).unwrap(),
             r#"{"a":"x","b":2,"c":null}"#
+        );
+    }
+
+    /// Отступ уровня — как задан; 2 пробела — то же, что [`J::pretty`].
+    #[test]
+    fn pretty_with_indent() {
+        let j = J::parse(r#"{"a": [1, {"b": true}], "c": {}}"#).unwrap();
+        assert_eq!(j.pretty_with(b"  "), j.pretty());
+        assert_eq!(
+            j.pretty_with(b"\t"),
+            "{\n\t\"a\": [\n\t\t1,\n\t\t{\n\t\t\t\"b\": true\n\t\t}\n\t],\n\t\"c\": {}\n}\n"
+        );
+        assert!(
+            j.pretty_with(b"    ")
+                .starts_with("{\n    \"a\": [\n        1,")
         );
     }
 

@@ -91,6 +91,8 @@ pub mod post_tool;
 pub mod pre_tool;
 pub mod procs;
 pub mod prompt;
+// автоподъём сроков своих хуков в файлах агента на `session-start` (M8.9 T12)
+pub mod raise;
 // метка недоступности сервера: одна попытка, пока хост молчит (M8.9 T10)
 pub mod reach;
 pub mod session_start;
@@ -665,9 +667,14 @@ pub struct Env {
     /// Срок этого хука у агента, мс (M8.7 §2.2); неизвестен или не нужен (хук без сети) —
     /// `None`.
     pub agent_ms: Option<u64>,
-    /// Наши хуки у агента со сроком ниже «пола» клиента (считает `session-start`,
-    /// [`agent_timeout::stale_hooks`]).
+    /// Наши хуки у агента со сроком ниже «пола» клиента, которые `session-start` не поднял
+    /// ([`agent_timeout::stale_hooks`], [`agent_timeout::locate_stale`]).
     pub stale: Vec<agent_timeout::StaleHook>,
+    /// Файлы агента, где `session-start` поднял сроки наших хуков (M8.9 T12, [`raise`]).
+    pub raised: Vec<String>,
+    /// Сроки хуков `zam` у агента на старте сессии, прочитанные до автоподъёма
+    /// ([`agent_timeout::start`]): их закрепляет и сверяет `session-start`; `None` — не читались.
+    pub start_hooks: Option<std::collections::BTreeMap<String, Option<u64>>>,
 }
 
 impl Env {
@@ -685,6 +692,8 @@ impl Env {
             budget: kind.default_budget_ms(),
             agent_ms: None,
             stale: Vec::new(),
+            raised: Vec::new(),
+            start_hooks: None,
         };
         if let Some(p) = sol_file {
             match target::load_solution(&p) {
@@ -1073,6 +1082,8 @@ fn handle(kind: Kind, agent: Agent, started: Instant, raw: &input::Raw) -> (Outp
     env.budget = t.budget_ms;
     env.agent_ms = t.agent_ms;
     env.stale = t.stale;
+    env.raised = t.raised;
+    env.start_hooks = t.start;
     let settings = env.settings();
     let out = match kind {
         Kind::SessionStart => session_start::run(&env, &inp, &settings),

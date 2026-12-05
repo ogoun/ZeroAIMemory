@@ -187,7 +187,8 @@ fn session_start_reports_update_once() {
     let o = p.start(None, &url, tok, "codex", "n-4");
     assert_eq!(context(&o), "Дайджест.");
 
-    // вместе с прежним сообщением человеку (срок `session-start` у агента старый, M8.7 §4.5)
+    // вместе с прежним сообщением человеку (срок `session-start` у агента старый, M8.7 §4.5; хук
+    // поднял его сам — M8.9 T12)
     std::fs::create_dir_all(p.repo.join(".claude")).unwrap();
     std::fs::write(
         p.repo.join(".claude/settings.json"),
@@ -200,15 +201,18 @@ fn session_start_reports_update_once() {
     let o = p.start(None, &url, tok, "claude", "n-5");
     assert_eq!(
         json_of(&o)["systemMessage"],
-        "ZeroAIMemory: zam обновлён до 9.9.11\nZeroAIMemory: обновите подключение — zam init \
-         (сроки хуков)"
+        format!(
+            "ZeroAIMemory: zam обновлён до 9.9.11\n{}",
+            common::HOOKS_RAISED_NOTE
+        )
     );
     assert!(
-        context(&o).starts_with(common::HOOKS_STALE),
+        context(&o).starts_with(common::HOOKS_RAISED),
         "{}",
         context(&o)
     );
     std::fs::remove_file(p.repo.join(".claude/settings.json")).unwrap();
+    std::fs::remove_file(p.repo.join(".claude/settings.json.bak-zam")).unwrap();
 
     // хук молчит (старт выключен в клиенте) — итог ждёт следующего старта
     p.write_record(true, "9.9.12", None);

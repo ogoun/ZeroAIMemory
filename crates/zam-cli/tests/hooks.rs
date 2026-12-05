@@ -8923,10 +8923,13 @@ fn prompt_deep_waits_budget() {
 }
 
 /// M8.4 §3: срок хука запроса у агента 2 с (хуки до `zam init` 0.0.25) при включённом
-/// препроцессинге — `deep` не уходит (прежний запрос), а дайджест старта начинается строкой
-/// старых сроков и строкой «обновите хуки»; хук без срока (у агента не меньше 30 с) — `deep`; срок закреплён за сессией на её старте: `zam init` посреди сессии не
-/// меняет её запросов, новая сессия — с `deep`, без строки; сессия без закрепления — срок из
-/// файлов сейчас. Codex и Kimi Code — срок из своих файлов (Kimi: строка — с первым запросом).
+/// препроцессинге — `deep` не уходит (прежний запрос); `session-start` поднимает срок в файле
+/// проекта (M8.9 T12), и дайджест старта начинается строкой «подняты» и строкой «старый в этой
+/// сессии — действует со следующей»; хук без срока (у агента не меньше 30 с) — `deep`, хук его
+/// не трогает (строка старых сроков с `zam init`); срок закреплён за сессией на её старте:
+/// автоподъём и `zam init` посреди сессии не меняют её запросов, новая сессия — с `deep`, без
+/// строки; сессия без закрепления — срок из файлов сейчас. Codex и Kimi Code — срок из своих
+/// файлов (Kimi: строка — с первым запросом).
 #[test]
 fn prompt_old_agent_timeout_no_deep_and_digest_line() {
     let _g = serial();
@@ -8949,18 +8952,28 @@ fn prompt_old_agent_timeout_no_deep_and_digest_line() {
             .0;
         (context(&o, "UserPromptSubmit"), last_prompt(&seen))
     };
-    // строка препроцессинга — после строки старых сроков хуков (M8.9 T10: срок хука запроса 2 с
-    // ниже «пола» клиента 330 с)
+    // строка препроцессинга — после строки о сроках хуков (M8.9 T10: срок хука запроса 2 с ниже
+    // «пола» клиента 330 с; T12: хук поднял его в файле проекта — со следующей сессии, без
+    // совета `zam init`)
     let pre_stale = |c: &str| common::without_hooks_stale(c).starts_with(STALE);
     let c = context(&start("claude", &p, "po-1"), "SessionStart");
     assert!(
         c.starts_with(&format!(
-            "{}: UserPromptSubmit 2 с (нужно 330)",
-            common::HOOKS_STALE
+            "{}.claude/settings.json (прежние — .claude/settings.json.bak-zam)",
+            common::HOOKS_RAISED
         )) && pre_stale(&c)
-            && c.contains("`zam init`")
+            && c.contains("старый в этой сессии — новый срок уже в файлах агента")
+            && !c.contains("`zam init`")
             && c.ends_with("\nДайджест."),
         "{c}"
+    );
+    let raised: Value = serde_json::from_str(
+        &std::fs::read_to_string(p.repo.join(".claude/settings.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        raised["hooks"]["UserPromptSubmit"][0]["hooks"][0]["timeout"],
+        330
     );
     let pin: Value = serde_json::from_str(
         &std::fs::read_to_string(p.session_file("hookto", "po-1", ".json").unwrap()).unwrap(),
