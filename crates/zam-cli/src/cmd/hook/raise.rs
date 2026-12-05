@@ -54,7 +54,8 @@ pub const TMP_STALE: Duration = Duration::from_secs(3600);
 const COPY_TRIES: u32 = 9;
 
 /// Обработчик гонки для тестов: в [`write_checked`] после записи временного файла и до сверки
-/// текста файла с прочитанным получает путь цели (старт другой сессии поднял файл, m4).
+/// текста файла с прочитанным получает путь цели (старт другой сессии поднял файл, m4), а также
+/// после копии и до замены ([`BEFORE_RENAME`]).
 #[cfg(test)]
 type RaceHook = Box<dyn Fn(&Path)>;
 
@@ -62,6 +63,10 @@ type RaceHook = Box<dyn Fn(&Path)>;
 thread_local! {
     /// Точка подмены для тестов ([`RaceHook`]); у каждого потока теста — своя.
     pub static BEFORE_CHECK: std::cell::RefCell<Option<RaceHook>> =
+        const { std::cell::RefCell::new(None) };
+    /// Точка подмены для тестов перед заменой файла (после копии): получает путь цели — тест
+    /// делает замену невозможной, не закрывая каталог на запись (M8.9, доправка волны стыков, R1).
+    pub static BEFORE_RENAME: std::cell::RefCell<Option<RaceHook>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -154,6 +159,12 @@ pub fn write_checked(
         Place::Project { root, .. } => project_backup(agent, root, path, old, &meta)?,
         Place::User => user_backup(path, old, &meta)?,
     };
+    #[cfg(test)]
+    BEFORE_RENAME.with(|f| {
+        if let Some(f) = f.borrow().as_ref() {
+            f(&target);
+        }
+    });
     // замена не удалась — файл не тронут, копия лишняя (W7.1: иначе при постоянном сбое каждый
     // старт сессии добавлял бы копию); путь копии в проекте — от корня как есть, а не канонический
     if let Err(e) = std::fs::rename(&tmp.path, &target) {
@@ -312,11 +323,11 @@ fn create_unique(
     ))
 }
 
-/// Новый файл `path` с `bytes` и правами файла `like` с создания
-/// (`zam_core::fsx::write_new_like`): уже есть (файл или ссылка, в том числе висячая) —
-/// `AlreadyExists`; сбой записи — файл убран.
+/// Новая копия `path` с `bytes` и правами файла `like` с создания
+/// (`zam_core::fsx::write_copy_like`: на Windows без «только чтение»): уже есть (файл или
+/// ссылка, в том числе висячая) — `AlreadyExists`; сбой записи — файл убран.
 fn create_new(path: &Path, bytes: &[u8], like: &std::fs::Metadata) -> std::io::Result<()> {
-    zam_core::fsx::write_new_like(path, bytes, Some(like))
+    zam_core::fsx::write_copy_like(path, bytes, Some(like))
 }
 
 #[cfg(test)]
@@ -663,78 +674,79 @@ mod tests {
         );
     }
 
-    /// M8.9, волна правок стыков, W7.1: замена не удалась (Windows — файл открыт без общего
-    /// доступа на удаление, Unix — каталог файла закрыт на запись) — файл не тронут, только что
-    /// созданная копия убрана (иначе каждый старт сессии добавлял бы копию), временного файла нет.
+    /// M8.9, волна правок стыков, W7.1: замена не удалась — файл не тронут, только что созданная
+    /// копия убрана (иначе каждый старт сессии добавлял бы копию), временного файла нет. Отказ
+    /// замены — одинаково на Windows и Unix и под root (доправка волны стыков, R1): перед rename
+    /// (после копии) на месте цели — непустой каталог (`BEFORE_RENAME`), а файл отложен рядом;
+    /// rename файла поверх каталога отказывает (Linux — `EISDIR`, Windows — отказ в доступе), а
+    /// каталог `.claude` остаётся открытым на запись — удаление временного файла (`Drop`) и копии
+    /// проходит. Прежний способ (Unix: каталог 0555) закрывал на запись и удаление — временный
+    /// файл оставался, проверка падала.
     #[test]
     fn failed_replace_removes_fresh_copy() {
         let d = dir("replace-fails");
         let old = r#"{"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "zam", "args": ["hook", "session-start"], "timeout": 2}]}]}}"#;
         let p = put(&d, ".claude/settings.json", old);
-        let held: std::rc::Rc<std::cell::RefCell<Option<std::fs::File>>> = Default::default();
-        let h2 = held.clone();
-        BEFORE_CHECK.with(|f| {
+        let aside = d.join("settings.json.aside");
+        // что было перед заменой: копий, временных файлов в `.claude`
+        let seen = std::rc::Rc::new(std::cell::Cell::new((0, 0)));
+        let (a2, d2, s2) = (aside.clone(), d.clone(), seen.clone());
+        BEFORE_RENAME.with(|f| {
             *f.borrow_mut() = Some(Box::new(move |t: &Path| {
-                #[cfg(windows)]
-                {
-                    use std::os::windows::fs::OpenOptionsExt;
-                    // FILE_SHARE_READ: чтение сверки проходит, замене (DELETE) — отказ
-                    let f = std::fs::OpenOptions::new()
-                        .read(true)
-                        .share_mode(1)
-                        .open(t)
-                        .unwrap();
-                    *h2.borrow_mut() = Some(f);
-                }
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let dir = t.parent().unwrap();
-                    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555)).unwrap();
-                    let _ = &h2;
-                }
+                let tmps = names(&d2.join(".claude"))
+                    .iter()
+                    .filter(|n| n.contains(TMP_MARK))
+                    .count();
+                s2.set((backups(&d2).len(), tmps));
+                std::fs::rename(t, &a2).unwrap();
+                std::fs::create_dir(t).unwrap();
+                std::fs::write(t.join("keep"), "x").unwrap();
             }));
         });
         let r = raise_file(Agent::Claude, project(&d), &p, old);
-        BEFORE_CHECK.with(|f| *f.borrow_mut() = None);
-        drop(held.borrow_mut().take());
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(d.join(".claude"), std::fs::Permissions::from_mode(0o755))
-                .unwrap();
-        }
-        let e = match r {
-            Err(e) => e,
-            // root на Unix пишет и в закрытый каталог — проверять нечего
-            Ok(_) if cfg!(unix) => {
-                eprintln!("SKIP failed_replace_removes_fresh_copy: замена не отказала (root)");
-                return;
-            }
-            Ok(x) => panic!("замена должна отказать: {x:?}"),
-        };
+        BEFORE_RENAME.with(|f| *f.borrow_mut() = None);
+        // копия и временный файл убраны кодом, пока на месте цели ещё каталог
+        let left = names(&d.join(".claude"));
+        let copies = backups(&d);
+        std::fs::remove_dir_all(&p).unwrap();
+        std::fs::rename(&aside, &p).unwrap();
+        assert_eq!(seen.get(), (1, 1), "перед заменой — копия и временный файл");
+        let e = r.unwrap_err();
         assert!(e.starts_with("замена:"), "{e}");
         assert_eq!(std::fs::read_to_string(&p).unwrap(), old);
-        assert!(backups(&d).is_empty(), "копия убрана: {:?}", backups(&d));
-        assert_eq!(names(&d.join(".claude")), ["settings.json"]);
+        assert!(copies.is_empty(), "копия убрана: {copies:?}");
+        assert_eq!(left, ["settings.json"], "временного файла нет: {left:?}");
     }
 
     /// W3 (Unix): `config.toml` Kimi 0600 (в нём `api_key`) — после автоподъёма у нового файла и у
-    /// копии те же 0600, а не 0644 по umask.
-    #[cfg(unix)]
+    /// копии те же 0600, а не 0644 по umask. Ход (подъём, копия) — на всех платформах, права — на
+    /// Unix (M8.9, доправка волны стыков, R1).
     #[test]
     fn kimi_raise_keeps_mode_0600() {
-        use std::os::unix::fs::PermissionsExt;
         let base = dir("kimi-mode");
         let old = "api_key = \"k\"\n\n[[hooks]]\nevent = \"SessionStart\"\ncommand = \"zam hook session-start --agent kimi\"\ntimeout = 2\n";
         let p = put(&base, "kimi-home/config.toml", old);
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
         let done = raise_file(Agent::Kimi, Place::User, &p, old)
             .unwrap()
             .unwrap();
-        let mode = |q: &Path| std::fs::metadata(q).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode(&p), 0o600);
-        assert_eq!(mode(&done.backup), 0o600);
+        assert!(
+            !std::fs::read_to_string(&p)
+                .unwrap()
+                .contains("timeout = 2\n")
+        );
+        assert_eq!(std::fs::read_to_string(&done.backup).unwrap(), old);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |q: &Path| std::fs::metadata(q).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&p), 0o600);
+            assert_eq!(mode(&done.backup), 0o600);
+        }
     }
 
     /// m1: брошенный временный файл прошлого подъёма (хук снят по сроку) старше часа убирает

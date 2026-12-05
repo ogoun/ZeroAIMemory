@@ -118,9 +118,14 @@ fn exclude_target(root: &Path) -> Option<(PathBuf, String)> {
     Some((root.join(path), prefix))
 }
 
-/// Есть ли `.git` у корня проекта или выше (в пределах потолков поиска `zam`).
+/// Есть ли `.git` у корня проекта или выше — над лексическим путём **или** над настоящим
+/// (`code::scan::real_dir`: корень за точкой соединения или символической ссылкой лежит в
+/// репозитории, которого лексические предки не видят — предупреждение «не удалось проверить» не
+/// теряется; M8.9, доправка волны стыков, m10). Оба поиска — в пределах потолков `zam`
+/// (`ZAM_CEILING_DIRECTORIES`, [`locate::ancestors`]).
 fn in_git(root: &Path) -> bool {
-    locate::ancestors(root).any(|d| d.join(".git").exists())
+    let has = |p: &Path| locate::ancestors(p).any(|d| d.join(".git").exists());
+    has(root) || has(&crate::cmd::code::scan::real_dir(root))
 }
 
 /// План исключения `CLAUDE.local.md` (только чтение: `ls-files`, `check-ignore`, `rev-parse`).
@@ -566,6 +571,40 @@ mod tests {
         );
         r.exclude_ok = false;
         assert!(msg(&r).1.contains("не внесён"));
+    }
+
+    /// M8.9, доправка волны стыков, m10: «в git» — лексически или по настоящему пути, оба поиска
+    /// — под потолком `ZAM_CEILING_DIRECTORIES` (тесты: `target/`, `.cargo/config.toml`; каталог
+    /// теста — `target/test-tmp`, не ссылка). `plain/real` — ссылка на `R/sub`: `.git` только у
+    /// настоящего предка; `R/lex` — ссылка из репозитория на `other`: `.git` только у
+    /// лексического; `plain/none` — ссылка на `other`: настоящие предки выше `target/` дошли бы до
+    /// `.git` самого репозитория, потолок их останавливает.
+    #[test]
+    fn in_git_lexical_or_real_under_ceiling() {
+        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-tmp/zam-cli-init-url-in-git");
+        let _ = std::fs::remove_dir_all(&base);
+        for d in ["R/.git", "R/sub", "plain", "other"] {
+            std::fs::create_dir_all(base.join(d)).unwrap();
+        }
+        let link = crate::cmd::code::scan::tests::dir_link;
+        let made = link(&base.join("R/sub"), &base.join("plain/real"))
+            && link(&base.join("other"), &base.join("R/lex"))
+            && link(&base.join("other"), &base.join("plain/none"));
+        // на Windows точка соединения создаётся без прав администратора — не вышло — ошибка
+        assert!(made || !cfg!(windows), "ссылка каталога не создана");
+        if !made {
+            eprintln!("SKIP in_git_lexical_or_real_under_ceiling: ссылку создать не удалось");
+            return;
+        }
+        assert!(!in_git(&base.join("plain")), "лексически без .git");
+        assert!(in_git(&base.join("plain/real")), "по настоящему пути");
+        assert!(in_git(&base.join("R/lex")), "лексически");
+        assert!(
+            !in_git(&base.join("plain/none")),
+            "потолок — и для настоящего пути"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// Пустой `url` ответа `/agent-setup` (или `/`) — не адрес: иначе `contains("")` всегда

@@ -2919,11 +2919,11 @@ fn init_kimi_config_links() {
 
 /// M8.9, волна правок стыков, W3 (Unix): `config.toml` Kimi с `api_key` — права 0600; после `zam
 /// init` и после автоподъёма сроков хуком `session-start` у нового файла и у копии — тоже 0600
-/// (копия и временный файл создаются сразу с правами исходного, а не по umask).
-#[cfg(unix)]
+/// (копия и временный файл создаются сразу с правами исходного, а не по umask). Ход теста (`zam
+/// init`, копия, автоподъём) — на всех платформах, проверка прав — на Unix (M8.9, доправка волны
+/// стыков, R1).
 #[test]
 fn init_kimi_keeps_mode_0600() {
-    use std::os::unix::fs::PermissionsExt;
     let (url, tok) = start("kimi-mode");
     let p = Proj::new("kimi-mode", &url, &tok);
     let kimi = p.home.join("kimi-home");
@@ -2931,13 +2931,29 @@ fn init_kimi_keeps_mode_0600() {
     let cfg = kimi.join("config.toml");
     let key = format!("api_key = \"{}{}\"\n", "sk-test-", "0000");
     std::fs::write(&cfg, &key).unwrap();
-    std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o600)).unwrap();
-    let mode = |q: &Path| std::fs::metadata(q).unwrap().permissions().mode() & 0o777;
+    #[cfg(unix)]
+    let mode = |q: &Path| {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(q).unwrap().permissions().mode() & 0o777
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
     let o = init_kimi(&p, &kimi, &["--yes"], "");
     ok(&o);
     let bak = kimi.join("config.toml.bak-zam");
-    assert_eq!(mode(&cfg), 0o600, "config.toml после zam init");
-    assert_eq!(mode(&bak), 0o600, "копия после zam init");
+    assert_eq!(
+        std::fs::read_to_string(&bak).unwrap(),
+        key,
+        "копия после zam init"
+    );
+    #[cfg(unix)]
+    {
+        assert_eq!(mode(&cfg), 0o600, "config.toml после zam init");
+        assert_eq!(mode(&bak), 0o600, "копия после zam init");
+    }
     // старый срок нашей записи — автоподъём на старте сессии (до запросов к серверу)
     let text = std::fs::read_to_string(&cfg)
         .unwrap()
@@ -2954,8 +2970,62 @@ fn init_kimi_keeps_mode_0600() {
     assert!(o.status.success(), "{}", err(&o));
     let now = std::fs::read_to_string(&cfg).unwrap();
     assert!(!now.contains("timeout = 2\n"), "срок поднят: {now}");
-    assert_eq!(mode(&cfg), 0o600, "config.toml после автоподъёма");
-    assert_eq!(mode(&bak), 0o600, "копия после автоподъёма");
+    assert_eq!(
+        std::fs::read_to_string(&bak).unwrap(),
+        text,
+        "копия после автоподъёма"
+    );
+    #[cfg(unix)]
+    {
+        assert_eq!(mode(&cfg), 0o600, "config.toml после автоподъёма");
+        assert_eq!(mode(&bak), 0o600, "копия после автоподъёма");
+    }
+}
+
+/// M8.9, доправка волны стыков, m8 (Windows): `config.toml` Kimi только для чтения — `zam init
+/// --agent kimi` дважды подряд проходит: копия `config.toml.bak-zam` атрибут «только чтение» не
+/// получает, и вторая копия заменяет первую переименованием.
+#[cfg(windows)]
+#[test]
+fn init_kimi_readonly_config_twice() {
+    let (url, tok) = start("kimi-ro");
+    let p = Proj::new("kimi-ro", &url, &tok);
+    let kimi = p.home.join("kimi-home");
+    std::fs::create_dir_all(&kimi).unwrap();
+    let cfg = kimi.join("config.toml");
+    let bak = kimi.join("config.toml.bak-zam");
+    let set_ro = |q: &Path, ro: bool| {
+        let mut perm = std::fs::metadata(q).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perm.set_readonly(ro);
+        std::fs::set_permissions(q, perm).unwrap();
+    };
+    std::fs::write(&cfg, "default_model = \"k3\"\n").unwrap();
+    set_ro(&cfg, true);
+    let o = init_kimi(&p, &kimi, &["--yes"], "");
+    ok(&o);
+    assert!(
+        std::fs::read_to_string(&cfg)
+            .unwrap()
+            .contains("zam hook prompt --agent kimi")
+    );
+    let ro = |q: &Path| std::fs::metadata(q).unwrap().permissions().readonly();
+    assert!(ro(&cfg), "config.toml остался только для чтения");
+    assert!(!ro(&bak), "копия — без «только чтение»");
+    // наша запись устарела — второй `zam init` снова пишет файл и копию
+    set_ro(&cfg, false);
+    let text = std::fs::read_to_string(&cfg)
+        .unwrap()
+        .replace("timeout = 60", "timeout = 2");
+    std::fs::write(&cfg, &text).unwrap();
+    set_ro(&cfg, true);
+    let o = init_kimi(&p, &kimi, &["--yes"], "");
+    ok(&o);
+    let now = std::fs::read_to_string(&cfg).unwrap();
+    assert!(!now.contains("timeout = 2\n"), "{now}");
+    assert_eq!(std::fs::read_to_string(&bak).unwrap(), text, "вторая копия");
+    assert!(!ro(&bak));
+    set_ro(&cfg, false);
 }
 
 /// M8.5 §3 п. 2: Kimi Code — `max_input_size` модели `default_model` в пользовательском

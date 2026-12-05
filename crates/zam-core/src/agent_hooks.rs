@@ -211,9 +211,9 @@ impl HookAgent {
 
     /// Наибольший срок, который агент принимает у хука `zam hook <kind>` на событии `event`, с:
     /// `SessionEnd` у Codex — [`CODEX_SESSION_END_HOOK_TIMEOUT_S`], у Claude Code —
-    /// [`CLAUDE_SESSION_END_MAX_TIMEOUT_S`] (пределы самих агентов; `zam init` опускает до него и
-    /// прежнюю запись больше, хук не ждёт дольше предела); у прочих — `None` (предела нет, сроки
-    /// только поднимаются).
+    /// [`CLAUDE_SESSION_END_MAX_TIMEOUT_S`] (пределы самих агентов; хук не ждёт дольше предела;
+    /// запись больше предела `zam init` опускает до него, если агент не урезает срок сам —
+    /// [`HookAgent::caps_itself`]); у прочих — `None` (предела нет, сроки только поднимаются).
     pub fn max_timeout_s(self, event: &str, kind: &str) -> Option<u32> {
         match (self, event, kind) {
             (HookAgent::Codex, "SessionEnd", "checkpoint") => {
@@ -224,6 +224,19 @@ impl HookAgent {
             }
             _ => None,
         }
+    }
+
+    /// Агент сам урезает срок записи выше своего предела ([`HookAgent::max_timeout_s`]) до него:
+    /// Claude Code `SessionEnd` — бюджет события поднимается сроком записи «up to 60 seconds»
+    /// (code.claude.com/docs/en/hooks). Такая запись не «старая»: вреда нет, а совет поправить
+    /// её висел бы на файле уровня пользователя вечно (M8.9, доправка волны стыков, m7). Codex
+    /// `SessionEnd` выше 3 с — по-прежнему «старая» (решение T12: срок больше документированного
+    /// предела Codex не принимает).
+    pub fn caps_itself(self, event: &str, kind: &str) -> bool {
+        matches!(
+            (self, event, kind),
+            (HookAgent::Claude, "SessionEnd", "checkpoint")
+        )
     }
 
     /// Умолчание агента для записи хука без `timeout` на событии `event`, мс; событие не из
@@ -259,13 +272,16 @@ impl HookAgent {
 
     /// Правило «пол против срока записи» — одно для строки старых сроков `session-start`,
     /// автоподъёма и «пола» `zam init`: срок `ms` записи `zam hook <kind>` на событии `event`
-    /// выше предела агента ([`HookAgent::max_timeout_s`]) — [`TimeoutNeed::Lower`]; ниже «пола»
-    /// таблицы ([`HookAgent::timeout_s`]) — [`TimeoutNeed::Raise`]; в порядке или пары нет в
-    /// таблице — `None`. У `SessionEnd` Codex «пол» и предел — одно (3 с).
+    /// выше предела агента ([`HookAgent::max_timeout_s`]) — [`TimeoutNeed::Lower`], если агент не
+    /// урезает его сам ([`HookAgent::caps_itself`]; урезает — `None`); ниже «пола» таблицы
+    /// ([`HookAgent::timeout_s`]) — [`TimeoutNeed::Raise`]; в порядке или пары нет в таблице —
+    /// `None`. У `SessionEnd` Codex «пол» и предел — одно (3 с).
     pub fn timeout_need(self, event: &str, kind: &str, ms: u64) -> Option<TimeoutNeed> {
         let floor = self.timeout_s(event, kind)?;
         match self.max_timeout_s(event, kind) {
-            Some(max) if ms > u64::from(max) * 1000 => Some(TimeoutNeed::Lower(max)),
+            Some(max) if ms > u64::from(max) * 1000 => {
+                (!self.caps_itself(event, kind)).then_some(TimeoutNeed::Lower(max))
+            }
             _ if ms < u64::from(floor) * 1000 => Some(TimeoutNeed::Raise(floor)),
             _ => None,
         }
@@ -429,7 +445,8 @@ mod tests {
 
     /// M8.9, волна правок стыков, M5: потолок `SessionEnd` у Claude Code — 60 с (документация
     /// Claude Code: бюджет 1,5 с поднимается сроком записи до 60 с); «пол» не выше потолка — нет
-    /// вечной строки «старый срок» у записи с потолком; запись выше потолка опускает `zam init`.
+    /// вечной строки «старый срок» у записи с потолком. Доправка, m7: запись выше потолка Claude
+    /// Code урезает сам — не «старая», `zam init` её не опускает; у Codex выше 3 с — «старая».
     #[test]
     fn claude_session_end_cap() {
         let c = HookAgent::Claude;
@@ -439,9 +456,12 @@ mod tests {
         let floor = c.timeout_s("SessionEnd", "checkpoint").unwrap();
         assert!(floor <= CLAUDE_SESSION_END_MAX_TIMEOUT_S);
         assert_eq!(c.timeout_need("SessionEnd", "checkpoint", 60_000), None);
+        assert_eq!(c.timeout_need("SessionEnd", "checkpoint", 90_000), None);
+        assert!(c.caps_itself("SessionEnd", "checkpoint"));
+        assert!(!HookAgent::Codex.caps_itself("SessionEnd", "checkpoint"));
         assert_eq!(
-            c.timeout_need("SessionEnd", "checkpoint", 90_000),
-            Some(TimeoutNeed::Lower(60))
+            HookAgent::Codex.timeout_need("SessionEnd", "checkpoint", 10_000),
+            Some(TimeoutNeed::Lower(3))
         );
         // автоподъём выше потолка не идёт: запись с потолком — в порядке
         assert_eq!(c.raise_to("SessionEnd", "checkpoint", Some(60_000)), None);

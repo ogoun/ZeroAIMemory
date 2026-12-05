@@ -363,7 +363,7 @@ fn repo_marker(root: &Path) -> Option<bool> {
 /// Настоящий путь каталога `root` (`canonicalize`: точки соединения и символические ссылки
 /// разрешены) без префикса `\\?\` Windows ([`plain_path`]); не разрешается — `root` как есть.
 /// Поиск `.git` вверх — только над ним, как у git ([`git_marker`]).
-fn real_dir(root: &Path) -> PathBuf {
+pub(crate) fn real_dir(root: &Path) -> PathBuf {
     std::fs::canonicalize(root).map_or_else(|_| root.to_path_buf(), plain_path)
 }
 

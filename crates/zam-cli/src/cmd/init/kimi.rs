@@ -15,7 +15,8 @@
 //!   с фрагментом — файл не меняется;
 //! - запись — копия прежнего файла `config.toml.bak-zam` ([`BACKUP_SUFFIX`]), затем временный
 //!   файл и rename ([`write`]); копия и временный файл — только новые и с правами прежнего файла
-//!   с самого создания (`zam_core::fsx::create_new_like`; 0600 с `api_key` не становится 0644);
+//!   с самого создания (`zam_core::fsx::create_new_like`, `create_copy_like`; 0600 с `api_key`
+//!   не становится 0644);
 //!   символическая ссылка на `config.toml` — пишется её цель ([`write_target`]); BOM и CRLF файла
 //!   сохраняются;
 //! - автоподъём сроков хуком `session-start` (M8.9 T12, [`raise_timeouts`]) — то же правило «пола»
@@ -121,8 +122,16 @@ impl Hook {
     }
 }
 
-/// Записи фрагмента сервера (`[[hooks]]`): каждая — только поля [`FIELDS`] и своя команда
-/// ([`is_ours`]); иначе — ошибка без записи.
+/// Команда записи фрагмента сервера: голое `zam` первым словом и наша команда ([`is_ours`]).
+/// Путь к `zam`/`zam.exe` (в том числе UNC) и кавычки во фрагменте сервера не принимаются: сервер
+/// пишет только `zam hook … --agent kimi`, а записи пользователя в файле распознаёт общее
+/// распознавание [`is_ours`] (M8.9, доправка волны стыков, m6).
+fn fragment_command_ok(command: &str) -> bool {
+    command.split_whitespace().next() == Some("zam") && is_ours(command)
+}
+
+/// Записи фрагмента сервера (`[[hooks]]`): каждая — только поля [`FIELDS`] и своя команда с голым
+/// `zam` ([`fragment_command_ok`]); иначе — ошибка без записи.
 pub fn parse_fragment(text: &str) -> Result<Vec<Hook>, String> {
     let doc: DocumentMut = text
         .parse()
@@ -133,7 +142,7 @@ pub fn parse_fragment(text: &str) -> Result<Vec<Hook>, String> {
     let mut out = Vec::new();
     for t in hooks.iter() {
         let h = Hook::from_table(t).map_err(|e| format!("фрагмент хуков Kimi: {e}"))?;
-        if !is_ours(&h.command) {
+        if !fragment_command_ok(&h.command) {
             return Err(format!(
                 "фрагмент хуков Kimi: команда «{}» — не zam hook … --agent kimi",
                 h.command
@@ -422,11 +431,14 @@ fn tmp_name(base: &str) -> String {
 
 /// Запись `config.toml` (`zam init`): был файл — сначала его копия ([`backup_path`]; своим
 /// временным файлом и rename — копия не пишется по ссылке, лежащей на её месте); затем
-/// временный файл рядом с целью ([`write_target`]: ссылка на файл — в её цель) и rename (3
-/// попытки через 50 мс), не вышло — запись поверх. Временные файлы — только новые и с правами
+/// временный файл рядом с целью ([`write_target`]: ссылка на файл — в её цель) и rename
+/// (`zam_core::fsx::rename_over`: файл «только для чтения» заменяется и на Windows, атрибут
+/// остаётся; 3 попытки через 50 мс), не вышло — запись поверх. Временные файлы — только новые и с правами
 /// прежнего `config.toml` с самого создания, до записи содержимого
-/// (`zam_core::fsx::write_new_like`; M8.9, волна правок стыков, W3): копия файла 0600 с
-/// `api_key` — тоже 0600, а не 0644 по umask. Каталог создаётся.
+/// (`zam_core::fsx::write_new_like`, у копии — `write_copy_like`; M8.9, волна правок стыков,
+/// W3): копия файла 0600 с `api_key` — тоже 0600, а не 0644 по umask; на Windows атрибут
+/// «только чтение» на копию не переносится — следующая копия её заменит (доправка, m8).
+/// Каталог создаётся.
 pub fn write(path: &Path, text: &str) -> std::io::Result<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir)?;
@@ -435,7 +447,7 @@ pub fn write(path: &Path, text: &str) -> std::io::Result<()> {
     if let Some(m) = &meta {
         let old = std::fs::read(&target)?;
         let tmp = dir.join(tmp_name(".config.toml.bak-zam.zam-init"));
-        zam_core::fsx::write_new_like(&tmp, &old, Some(m))
+        zam_core::fsx::write_copy_like(&tmp, &old, Some(m))
             .and_then(|()| std::fs::rename(&tmp, backup_path(path)))
             .inspect_err(|_| {
                 let _ = std::fs::remove_file(&tmp);
@@ -445,7 +457,7 @@ pub fn write(path: &Path, text: &str) -> std::io::Result<()> {
     let tmp = dir.join(tmp_name(".config.toml.zam-init"));
     zam_core::fsx::write_new_like(&tmp, text.as_bytes(), meta.as_ref())?;
     for attempt in 0..3 {
-        if std::fs::rename(&tmp, &target).is_ok() {
+        if zam_core::fsx::rename_over(&tmp, &target).is_ok() {
             return Ok(());
         }
         if attempt < 2 {
@@ -489,6 +501,17 @@ mod tests {
         for bad in [
             "[[hooks]]\nevent = \"Stop\"\ncommand = \"zam hook checkpoint --agent kimi\"\ncwd = \"/x\"\n",
             "[[hooks]]\nevent = \"Stop\"\ncommand = \"rm -rf ~\"\n",
+            // m6: во фрагменте сервера — только голое `zam`, без пути и кавычек
+            "[[hooks]]\nevent = \"Stop\"\ncommand = \"zam.exe hook checkpoint --agent kimi\"\n",
+            "[[hooks]]\nevent = \"Stop\"\ncommand = \"/opt/x/zam hook checkpoint --agent kimi\"\n",
+            r#"[[hooks]]
+event = "Stop"
+command = '\\srv\share\zam.exe hook checkpoint --agent kimi'
+"#,
+            r#"[[hooks]]
+event = "Stop"
+command = '"C:\zam\zam.exe" hook checkpoint --agent kimi'
+"#,
             "[[hooks]]\nevent = \"Stop\"\ncommand = \"zam hook checkpoint --agent kimi\"\ntimeout = 0\n",
             "[[hooks]]\nevent = \"Stop\"\n",
             "hooks = 1\n",
