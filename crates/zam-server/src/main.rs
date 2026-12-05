@@ -435,7 +435,6 @@ fn main() -> anyhow::Result<()> {
             source,
             no_service,
             start_timeout: None,
-            env: None,
             interrupt: None,
         }));
     }

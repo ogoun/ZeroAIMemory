@@ -1,12 +1,18 @@
-//! Помощник обновления `zam-server update apply` целиком (M8.9 §5.3, §9): `apply::run` в процессе
-//! теста с поддельным API выпусков (`common::fake_github`) и тестовой службой — настоящий
-//! `zam-server serve` из каталога установки теста.
+//! Помощник обновления `zam-server update apply` целиком (M8.9 §5.3, §9): `apply::run_with_env`
+//! в процессе теста с поддельным API выпусков (`common::fake_github`) и тестовой службой —
+//! настоящий `zam-server serve` из каталога установки теста. Окружение слоя `ZAM_*` конфигурации
+//! помощника — пустое (`run_with_env`, `execute_with_env`, фича `test-hooks`): `ZAM_*` окружения
+//! теста (например `ZAM_REQUIRE_ML` в CI) — не ключи конфигурации.
 //!
 //! «Старый» и «новый» сервер — один отладочный бинарник пакета (решение R1): версию даёт
 //! файл-спутник `zam-server[.exe].test-version`; в архиве «нового» комплекта он лежит рядом с exe
 //! и после замены попадает в каталог установки. Архив комплекта собирается в тесте (zip на
 //! Windows, tar.gz на Linux; каталог верхнего уровня `zam-server-<V>-<платформа>-cpu/`).
 //! Серверы тестов закрываются и при падении теста (`Drop` тестовой службы).
+//!
+//! Только отладочная сборка: тестовая подмена версии; в `--release` файл пропускается (M8.10
+//! §11, D42).
+#![cfg(debug_assertions)]
 mod common;
 
 use std::io::Write as _;
@@ -178,7 +184,6 @@ impl Stand {
             source,
             no_service: false,
             start_timeout: Some(Duration::from_secs(60)),
-            env: Some(Vec::new()),
             interrupt: None,
         }
     }
@@ -443,7 +448,7 @@ fn apply_updates_files_and_reports_done() {
     st.request(NEW, json!({}));
 
     let t = Instant::now();
-    let got = apply::run(&st.args(Source::Request), &ctl, &health);
+    let got = apply::run_with_env(&st.args(Source::Request), Vec::new(), &ctl, &health);
     eprintln!("обновление заняло {:?}", t.elapsed());
     let log = read(&st.update_dir().join(job::LOG_FILE));
     assert_eq!(got.state, JobState::Done, "{got:?}\n{log}");
@@ -515,7 +520,7 @@ fn apply_updates_files_and_reports_done() {
 /// отвечает, но и не падает — откат по сроку `/health` (2 с).
 ///
 /// Ранний откат меряется фазой «запуск новой версии → начало отката» (отметки тестовой службы:
-/// откат первым делом останавливает службу), а не всем `apply::run`: загрузка, пробы и
+/// откат первым делом останавливает службу), а не всем `apply::run_with_env`: загрузка, пробы и
 /// распаковка под нагрузкой полного прогона идут десятки секунд. Срок `/health` падающей версии —
 /// `CRASH_HEALTH_WAIT` (60 с): откат по сроку начался бы не раньше; порог фазы
 /// `EARLY_ROLLBACK_MAX` (20 с) заметно меньше — в фазе одна проба `/health` (до 5 с) и запись хода.
@@ -536,7 +541,7 @@ fn apply_rolls_back_when_new_version_unhealthy() {
         } else {
             Duration::from_secs(2)
         });
-        let got = apply::run(&args, &ctl, &health);
+        let got = apply::run_with_env(&args, Vec::new(), &ctl, &health);
         let log = read(&st.update_dir().join(job::LOG_FILE));
         assert_eq!(got.state, JobState::RolledBack, "{name}: {got:?}\n{log}");
         let err = got.error.clone().unwrap_or_default();
@@ -591,7 +596,7 @@ fn apply_rejects_not_newer_and_ignores_extra_fields() {
         ("abc", "не версия"),
     ] {
         st.request(ver, extra.clone());
-        let got = apply::run(&st.args(Source::Request), &ctl, &health);
+        let got = apply::run_with_env(&st.args(Source::Request), Vec::new(), &ctl, &health);
         assert_eq!(got.state, JobState::Failed, "{ver}: {got:?}");
         assert_eq!(got.job, "job-1");
         assert_eq!(got.backup.as_deref(), Some(BACKUP), "{ver}");
@@ -601,7 +606,7 @@ fn apply_rejects_not_newer_and_ignores_extra_fields() {
         assert!(!st.update_dir().join(job::REQUEST_FILE).exists());
     }
     // консоль: --to не новее — тоже отказ
-    let got = apply::run(&st.args(Source::To(v(OLD))), &ctl, &health);
+    let got = apply::run_with_env(&st.args(Source::To(v(OLD))), Vec::new(), &ctl, &health);
     assert_eq!(got.state, JobState::Failed, "{got:?}");
     assert_ne!(got.job, "job-1", "у консольной задачи — своя задача");
     assert!(got.error.unwrap().contains("не новее"));
@@ -618,19 +623,19 @@ fn apply_rejects_not_newer_and_ignores_extra_fields() {
         format!("{{\"version\": \"{NEW}\", \"requested_at\": \"x\", \"by\": \"webui\"}}"),
     )
     .unwrap();
-    let out = apply::execute(&st.args(Source::Request), &ctl, &health);
+    let out = apply::execute_with_env(&st.args(Source::Request), Vec::new(), &ctl, &health);
     assert!(matches!(out, Outcome::Idle(_)), "{out:?}");
     assert_eq!(out.exit_code(), 0);
     assert!(!st.update_dir().join(job::REQUEST_FILE).exists());
     assert_eq!(job::read_status(&st.update_dir()).unwrap(), done);
     // запроса нет — тоже нечего делать
-    let out = apply::execute(&st.args(Source::Request), &ctl, &health);
+    let out = apply::execute_with_env(&st.args(Source::Request), Vec::new(), &ctl, &health);
     assert!(matches!(out, Outcome::Idle(_)), "{out:?}");
     // консольная задача при идущей задаче — отказ без записи
     let mut running = done.clone();
     running.state = JobState::Downloading;
     job::write_status(&st.update_dir(), &running).unwrap();
-    let out = apply::execute(&st.args(Source::To(v(NEW))), &ctl, &health);
+    let out = apply::execute_with_env(&st.args(Source::To(v(NEW))), Vec::new(), &ctl, &health);
     assert!(matches!(out, Outcome::Refused(_)), "{out:?}");
     assert_eq!(out.exit_code(), 1);
     assert_eq!(job::read_status(&st.update_dir()).unwrap(), running);
@@ -654,7 +659,7 @@ fn apply_bad_checksum_fails_before_stop() {
     let ctl = TestCtl::new(&st, NewStart::Ok);
     let health = st.health();
     st.request(NEW, json!({}));
-    let got = apply::run(&st.args(Source::Request), &ctl, &health);
+    let got = apply::run_with_env(&st.args(Source::Request), Vec::new(), &ctl, &health);
     assert_eq!(got.state, JobState::Failed, "{got:?}");
     let e = got.error.unwrap();
     assert!(e.contains("SHA-256"), "{e}");
@@ -664,7 +669,7 @@ fn apply_bad_checksum_fails_before_stop() {
 
     // http:// не на петле — отказ до любого запроса
     let st = Stand::with_api("bad-scheme", "http://example.invalid");
-    let got = apply::run(&st.args(Source::To(v(NEW))), &ctl, &health);
+    let got = apply::run_with_env(&st.args(Source::To(v(NEW))), Vec::new(), &ctl, &health);
     assert_eq!(got.state, JobState::Failed, "{got:?}");
     assert!(got.error.unwrap().contains("https://"));
 }
@@ -683,7 +688,7 @@ fn apply_no_service_requires_stopped_server() {
     let mut args = st.args(Source::To(v(NEW)));
     args.no_service = true;
     let lock = zam_store::DataDir::open(&st.data).unwrap();
-    let got = apply::run(&args, &ctl, &health);
+    let got = apply::run_with_env(&args, Vec::new(), &ctl, &health);
     assert_eq!(got.state, JobState::Failed, "{got:?}");
     let e = got.error.unwrap();
     assert!(e.contains("остановите zam-server"), "{e}");
@@ -694,7 +699,7 @@ fn apply_no_service_requires_stopped_server() {
     );
     drop(lock);
 
-    let got = apply::run(&args, &ctl, &health);
+    let got = apply::run_with_env(&args, Vec::new(), &ctl, &health);
     assert_eq!(got.state, JobState::Done, "{got:?}");
     assert_eq!(read(&sidecar(&st.install)).trim(), NEW);
     assert!(
@@ -714,7 +719,7 @@ fn apply_panic_ends_failed() {
     ctl.panic_on_stop = true;
     let health = st.health();
     st.request(NEW, json!({}));
-    let got = apply::run(&st.args(Source::Request), &ctl, &health);
+    let got = apply::run_with_env(&st.args(Source::Request), Vec::new(), &ctl, &health);
     assert_eq!(got.state, JobState::Failed, "{got:?}");
     let e = got.error.clone().unwrap();
     assert!(e.contains("сбой остановки"), "{e}");
@@ -745,7 +750,7 @@ fn apply_busy_lock_fails_request() {
         .open(st.work().join(apply::LOCK_FILE))
         .unwrap();
     held.try_lock().unwrap();
-    let out = apply::execute(&st.args(Source::Request), &ctl, &health);
+    let out = apply::execute_with_env(&st.args(Source::Request), Vec::new(), &ctl, &health);
     let Outcome::Job(s) = &out else {
         panic!("{out:?}")
     };
@@ -755,7 +760,7 @@ fn apply_busy_lock_fails_request() {
     assert_eq!(job::read_status(&st.update_dir()).unwrap(), *s);
     assert!(!st.update_dir().join(job::REQUEST_FILE).exists());
     let before = job::read_status(&st.update_dir()).unwrap();
-    let out = apply::execute(&st.args(Source::To(v(NEW))), &ctl, &health);
+    let out = apply::execute_with_env(&st.args(Source::To(v(NEW))), Vec::new(), &ctl, &health);
     assert!(matches!(out, Outcome::Refused(_)), "{out:?}");
     assert_eq!(out.exit_code(), 1);
     assert_eq!(job::read_status(&st.update_dir()).unwrap(), before);
@@ -811,7 +816,7 @@ fn apply_signal_before_replace_restarts_service() {
     st.request(NEW, json!({}));
     let mut args = st.args(Source::Request);
     args.interrupt = Some(flag);
-    let got = apply::run(&args, &ctl, &health);
+    let got = apply::run_with_env(&args, Vec::new(), &ctl, &health);
     let log = read(&st.update_dir().join(job::LOG_FILE));
     assert_eq!(got.state, JobState::Failed, "{got:?}\n{log}");
     let e = got.error.clone().unwrap();
@@ -856,7 +861,7 @@ fn apply_signal_during_release_lookup() {
             flag.store(SIGTERM, Ordering::SeqCst);
             Instant::now()
         });
-        let got = apply::run(&args, &ctl, &health);
+        let got = apply::run_with_env(&args, Vec::new(), &ctl, &health);
         // запросов к API к концу шага: без опроса сигнала помощник дождался бы всех четырёх
         let asked = gh.count();
         (got, raiser.join().unwrap(), asked)
@@ -892,7 +897,7 @@ fn apply_signal_after_replace_rolls_back() {
     st.request(NEW, json!({}));
     let mut args = st.args(Source::Request);
     args.interrupt = Some(flag);
-    let got = apply::run(&args, &ctl, &health);
+    let got = apply::run_with_env(&args, Vec::new(), &ctl, &health);
     let log = read(&st.update_dir().join(job::LOG_FILE));
     assert_eq!(got.state, JobState::Failed, "{got:?}\n{log}");
     let e = got.error.clone().unwrap();
@@ -929,7 +934,7 @@ fn apply_stop_and_restart_failures_both_reported() {
     ctl.fail_start = true;
     let health = st.health();
     st.request(NEW, json!({}));
-    let got = apply::run(&st.args(Source::Request), &ctl, &health);
+    let got = apply::run_with_env(&st.args(Source::Request), Vec::new(), &ctl, &health);
     assert_eq!(got.state, JobState::Failed, "{got:?}");
     assert_eq!(
         got.error.as_deref(),
@@ -970,7 +975,7 @@ fn apply_rollback_runs_db_rollback_for_fresh_copies() {
     st.request(NEW, json!({}));
     let mut args = st.args(Source::Request);
     args.start_timeout = Some(Duration::from_secs(2));
-    let got = apply::run(&args, &ctl, &health);
+    let got = apply::run_with_env(&args, Vec::new(), &ctl, &health);
     let log = read(&st.update_dir().join(job::LOG_FILE));
     assert_eq!(got.state, JobState::RolledBack, "{got:?}\n{log}");
     assert!(
@@ -1017,7 +1022,7 @@ fn apply_db_rollback_command_line() {
     st.request(NEW, json!({}));
     let mut args = st.args(Source::Request);
     args.start_timeout = Some(Duration::from_secs(2));
-    let got = apply::run(&args, &ctl, &health);
+    let got = apply::run_with_env(&args, Vec::new(), &ctl, &health);
     let log = read(&st.update_dir().join(job::LOG_FILE));
     assert_eq!(got.state, JobState::RolledBack, "{got:?}\n{log}");
     let call = read(&out);

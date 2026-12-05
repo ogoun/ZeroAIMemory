@@ -351,8 +351,8 @@ fn old_name(to: &Path) -> PathBuf {
 /// Кладёт файлы `files` из `stage` в `install_dir`; прежние — копией в `rollback_dir` (прежнее
 /// содержимое удаляется, сам каталог остаётся) с описью [`MANIFEST_FILE`], записанной до первой
 /// замены. Каталог (или иное не-файл) на месте файла комплекта — отказ до копий и описи. Перед
-/// каждым файлом — `interrupted()` (сигнал остановки помощника): `true` — [`InstallError::Interrupted`],
-/// файл не трогается; возврат — по описи ([`restore`]).
+/// каждым файлом — `interrupted()` (сигнал остановки помощника): `true` —
+/// [`InstallError::Interrupted`], файл не трогается; возврат — по описи ([`restore`]).
 pub fn overlay(
     stage: &Path,
     files: &[PathBuf],
@@ -392,7 +392,10 @@ pub fn overlay(
     }
     manifest.replaced.sort();
     manifest.added.sort();
-    clear_dir(rollback_dir)?;
+    empty_dir(rollback_dir, Existing::Keep).map_err(io_err(format!(
+        "каталог копии прежних файлов {}",
+        rollback_dir.display()
+    )))?;
     for rel in &manifest.replaced {
         let (from, copy) = (install_dir.join(rel), rollback_dir.join(rel));
         if let Some(parent) = copy.parent() {
@@ -415,29 +418,63 @@ pub fn overlay(
     Ok(manifest)
 }
 
-/// Пустой каталог `dir`: есть — удаляется содержимое (сам каталог и его права остаются: на
-/// Windows помощник создаёт его с защищённым DACL), нет — создаётся.
-fn clear_dir(dir: &Path) -> Result<(), InstallError> {
-    match fs::symlink_metadata(dir) {
-        Ok(m) if m.is_dir() => {
-            let rd = fs::read_dir(dir).map_err(io_err(format!("чтение {}", dir.display())))?;
-            for e in rd {
-                let e = e.map_err(io_err(format!("чтение {}", dir.display())))?;
-                let p = e.path();
-                let res = if e.file_type().is_ok_and(|t| t.is_dir()) {
-                    fs::remove_dir_all(&p)
-                } else {
-                    fs::remove_file(&p)
-                };
-                res.map_err(io_err(format!("удаление {}", p.display())))?;
+/// Что [`empty_dir`] делает с уже существующим каталогом.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Existing {
+    /// Удалить и создать заново тем же способом, что и новый: прежний каталог (каталог загрузки,
+    /// копия прежних файлов от прошлой задачи) мог остаться со слабыми правами.
+    Recreate,
+    /// Оставить сам каталог и его права, удалить содержимое; не каталог (файл, ссылка) — ошибка
+    /// (копия прежних файлов в [`overlay`]: каталог уже создан помощником).
+    Keep,
+}
+
+/// Пустой каталог `dir` (M8.10 §11: прежние `apply::fresh_dir` и `install::clear_dir`). Нет
+/// каталога — создаётся с родителями; Windows — сразу с защищённым DACL
+/// (`vault::acl::create_private_dir`): помощник LocalSystem выполняет из каталога загрузки exe
+/// (`stage`) и возвращает файлы из копии прежних. Есть — по `existing` ([`Existing`]).
+pub(crate) fn empty_dir(dir: &Path, existing: Existing) -> io::Result<()> {
+    match existing {
+        Existing::Recreate => match fs::remove_dir_all(dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        },
+        Existing::Keep => match fs::symlink_metadata(dir) {
+            Ok(m) if m.is_dir() => {
+                for e in fs::read_dir(dir)? {
+                    let e = e?;
+                    let p = e.path();
+                    let res = if e.file_type().is_ok_and(|t| t.is_dir()) {
+                        fs::remove_dir_all(&p)
+                    } else {
+                        fs::remove_file(&p)
+                    };
+                    res.map_err(|e| {
+                        io::Error::new(e.kind(), format!("удаление {}: {e}", p.display()))
+                    })?;
+                }
+                return Ok(());
             }
-            Ok(())
-        }
-        Ok(_) => Err(InstallError::Unsafe(format!(
-            "{} — не каталог",
-            dir.display()
-        ))),
-        Err(_) => fs::create_dir_all(dir).map_err(io_err(format!("создание {}", dir.display()))),
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotADirectory,
+                    format!("{} — не каталог", dir.display()),
+                ));
+            }
+            Err(_) => {}
+        },
+    }
+    if let Some(p) = dir.parent() {
+        fs::create_dir_all(p)?;
+    }
+    #[cfg(windows)]
+    {
+        crate::vault::acl::create_private_dir(dir)
+    }
+    #[cfg(not(windows))]
+    {
+        fs::create_dir(dir)
     }
 }
 

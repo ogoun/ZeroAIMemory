@@ -46,7 +46,7 @@
 //!   задача не держит кнопку вечно; в `detail` отказа — когда задачу сочтут зависшей
 //!   ([`running_detail`]). `backup` не судится: копию снимает сам сервер, брошенную снимает
 //!   [`boot`].
-//! - **Помощник на Windows** ([`spawn_helper`], §5.3 п. 3): копия своего exe в
+//! - **Помощник на Windows** (`spawn_helper`, только Windows; §5.3 п. 3): копия своего exe в
 //!   `<update_dir>\bin\zam-server.exe` (каталог `bin` — новый, с DACL «SYSTEM, администраторы,
 //!   создатель», M8.9 §5.2) и запуск `update apply … --request` отсоединённым процессом. На Linux
 //!   помощника запускает systemd по файлу запроса. Сам помощник — `super::apply`.
@@ -230,7 +230,8 @@ pub fn open_task_file(o: &mut std::fs::OpenOptions, path: &Path) -> io::Result<F
 }
 
 /// Файл каталога данных на чтение — только обычный файл, без зависания на канале; ссылка
-/// разыменуется, как у самого сервера (замок `.zam.lock` и его дубль — `zam_store::lock_mark_with`).
+/// разыменуется, как у самого сервера (замок `.zam.lock` и его дубль —
+/// `zam_store::lock_mark_with`).
 pub fn open_data_file(path: &Path) -> io::Result<File> {
     open_regular(std::fs::OpenOptions::new().read(true), path, true)
 }
