@@ -2,7 +2,8 @@
 //! ответа, версии клиентов `zam` по машинам (`X-Zam-Client`, `X-Zam-Machine`), `X-Zam-Sha256` у
 //! `/downloads`, `GET /admin/update` (поддельный API выпусков `common::fake_github`),
 //! «Проверить сейчас» (429, 409), `POST /admin/update/apply` (409 режимов и идущей задачи, 400
-//! версии; копия, файл запроса и `status.json`), аудит итога задачи при старте — один раз.
+//! версии; копия, файл запроса и `status.json`), аудит итога задачи при старте — один раз и при
+//! снятом опросе — тоже.
 //!
 //! Режим запуска в тестах задаётся явно — тестовой подменой `AppState::update_mode_override`
 //! (фича `test-hooks`, не ключ конфигурации): консоль ([`console_mode`]) или «кнопка доступна»
@@ -1019,6 +1020,87 @@ async fn boot_audits_finished_job_once() {
         a.st.shutdown().await;
         drop(a);
     }
+}
+
+/// Раунд 1 рецензии T3, Minor 1: опрос `GET /admin/update` снят (обрыв соединения: WebUI
+/// опрашивает с `AbortSignal`), когда он уже ждёт `status.json` под замком начала задачи, — итог
+/// задачи всё равно попадает в аудит один раз, метка — `done`, а не `pending` до перезапуска.
+/// Замок держит поток теста; опрос, снятый раньше, чем дошёл до замка (метки нет), — повтор с
+/// паузой дольше.
+#[tokio::test]
+async fn cancelled_poll_still_audits_result() {
+    use tower::ServiceExt;
+    let a = api("upd-poll-cancel", |_| {}).await;
+    let dir = update_dir(a.st.data_dir.root());
+    let marker = dir.join("audited-job-poll-cancel");
+    let done = JobStatus {
+        job: "job-poll-cancel".into(),
+        from: "0.0.33".into(),
+        to: "0.0.34".into(),
+        state: JobState::Done,
+        started_at: "2026-12-03T10:00:00.000000Z".into(),
+        updated_at: "2026-12-03T10:03:00.000000Z".into(),
+        message: None,
+        error: None,
+        backup: None,
+    };
+    job::write_status(&dir, &done).unwrap();
+    let mut pause = Duration::from_millis(100);
+    loop {
+        // замок начала задачи — в отдельном потоке (не через `.await` теста)
+        let lock = a.st.update_apply.clone();
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let _one = lock.lock().unwrap();
+            locked_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+        });
+        locked_rx.recv().unwrap();
+        let poll = tokio::spawn(
+            a.app.clone().oneshot(
+                req(Method::GET, "/api/v1/admin/update", None)
+                    .header(header::COOKIE, &a.cookie)
+                    .header("x-csrf-token", &a.csrf)
+                    .body(Body::empty())
+                    .unwrap(),
+            ),
+        );
+        tokio::time::sleep(pause).await;
+        poll.abort();
+        assert!(poll.await.unwrap_err().is_cancelled(), "опрос ждал замка");
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        // метка появляется, как только опрос, дошедший до замка, его получает
+        let until = Instant::now() + Duration::from_secs(2);
+        while !marker.exists() && Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        if marker.exists() {
+            break;
+        }
+        assert!(pause < Duration::from_secs(3), "опрос не дошёл до замка");
+        pause *= 2;
+    }
+    // запись итога — в задаче, пережившей обработчик: метка `done`, в аудите одна запись
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        let m = std::fs::read(&marker)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+        if m.as_ref().is_some_and(|m| m["state"] == "done") {
+            break;
+        }
+        assert!(Instant::now() < until, "метка не стала done: {m:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let r: Vec<_> = audit(&a, "server.update.result")
+        .await
+        .into_iter()
+        .filter(|x| x.target.as_deref() == Some("job-poll-cancel"))
+        .collect();
+    assert_eq!(r.len(), 1);
+    assert_eq!(r[0].details["state"], "done");
 }
 
 /// Файлы задачи: запись атомарна (без временных файлов), лишние поля запроса не мешают,

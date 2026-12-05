@@ -42,7 +42,8 @@
 //! `GET /admin/update` и в `POST /admin/update/apply` до отказа 409: кнопка возвращается сама.
 //! Чтение `status.json` со снятием и проверка метки аудита итога ([`job::claim_audit`], M8.10
 //! §11, D13) в обоих маршрутах — в одном блокирующем потоке под замком начала задачи
-//! (`AppState::update_apply`).
+//! (`AppState::update_apply`); метку и запись итога ведёт задача tokio, а не обработчик:
+//! обрыв соединения не бросает метку `pending` (раунд 1 рецензии T3).
 //!
 //! Слой [`stamp`] над всем роутером (`app.rs`): `X-Zam-Version` в каждом ответе и учёт
 //! `X-Zam-Client` по `X-Zam-Machine` (ответы не 401/403, §6.1).
@@ -494,8 +495,13 @@ fn current_job(
     (Some(s), claim)
 }
 
-/// Ответ `GET /admin/update` по итогу проверки `check`.
-async fn render(st: &AppState, check: &CheckView) -> Result<Value, ApiError> {
+/// `status.json` ([`current_job`]) и режим запуска для [`render`]; итог помощника (или снятой
+/// зависшей задачи), ещё не записанный в аудит (новый сервер стартует до `done`), — в аудит.
+/// Зовётся отдельной задачей tokio: метку `pending` берёт и снимает (`done`) она, а не
+/// обработчик — снятый обрывом соединения обработчик (WebUI опрашивает с `AbortSignal`) не
+/// бросает метку до перезапуска (раунд 1 рецензии T3, Minor 1). В задаче — и чтение под замком:
+/// снятый во время него обработчик тоже не бросает взятую метку **[решение исполнителя M8.10]**.
+async fn job_and_mode(st: AppState) -> Result<(Option<JobStatus>, Mode), ApiError> {
     // `status.json` и режим (cgroup, юнит помощника) — с диска: в блокирующем потоке
     let s = st.clone();
     let (job, claim, mode) = tokio::task::spawn_blocking(move || {
@@ -509,11 +515,17 @@ async fn render(st: &AppState, check: &CheckView) -> Result<Value, ApiError> {
     })
     .await
     .map_err(|e| ApiError::aborted("вид обновления", &e))?;
-    // итог помощника (или снятой зависшей задачи), ещё не записанный в аудит (новый сервер
-    // стартует до `done`)
     if let (Some(j), Some(c)) = (&job, claim) {
         job::write_claimed(&st.system, j, c).await;
     }
+    Ok((job, mode))
+}
+
+/// Ответ `GET /admin/update` по итогу проверки `check`.
+async fn render(st: &AppState, check: &CheckView) -> Result<Value, ApiError> {
+    let (job, mode) = tokio::spawn(job_and_mode(st.clone()))
+        .await
+        .map_err(|e| ApiError::aborted("вид обновления", &e))??;
     let c = serde_json::to_value(check)
         .map_err(|e| ApiError::Internal(format!("итог проверки выпусков: {e}")))?;
     Ok(json!({

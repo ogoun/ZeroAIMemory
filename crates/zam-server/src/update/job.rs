@@ -32,7 +32,8 @@
 //! - **Итог задачи в аудите** ([`audit_result`]): `server.update.result {from, to, state, error,
 //!   backup}` за итоговый `status.json`, ещё не записанный в аудит, — ровно один раз между
 //!   перезапусками (метка `audited-<задача>` в рабочем каталоге — JSON `{state, at}`: `pending`
-//!   до записи аудита, `done` после; M8.10 §11, D12); пишут старт сервера ([`boot`]), опрос
+//!   до записи аудита, `done` после; M8.10 §11, D12; появляется сразу с телом — жёсткая ссылка на
+//!   записанный временный файл, [`claim_audit`]); пишут старт сервера ([`boot`]), опрос
 //!   `GET /admin/update`, `POST /admin/update/apply` (итог прошлой задачи) и сбой задачи на
 //!   сервере. Метка `pending` старше [`PENDING_RETRY_MIN`] мин (процесс упал между меткой и
 //!   записью) — повтор аудита при старте. Пустая или неразборная метка (так писал 0.0.33) —
@@ -48,8 +49,8 @@
 //!   Проверка — при
 //!   старте, в `GET /admin/update` и в `POST /admin/update/apply` перед отказом 409: зависшая
 //!   задача не держит кнопку вечно; в `detail` отказа — когда задачу сочтут зависшей
-//!   ([`running_detail`]). `backup` не судится: копию снимает сам сервер, брошенную снимает
-//!   [`boot`].
+//!   ([`running_detail`]). `backup` здесь не судится: брошенную копию снимают старт ([`boot`]),
+//!   опрос и кнопка ([`expire_backup`], D23).
 //! - **Помощник на Windows** (`spawn_helper`, только Windows; §5.3 п. 3): копия своего exe в
 //!   `<update_dir>\bin\zam-server.exe` (каталог `bin` — новый, с DACL «SYSTEM, администраторы,
 //!   создатель», M8.9 §5.2) и запуск `update apply … --request` отсоединённым процессом. На Linux
@@ -307,20 +308,49 @@ pub fn shown(s: &str) -> String {
 /// от 50 мс, в сумме до 10 с): итог — последняя запись помощника, без повтора она пропала бы, и
 /// задача осталась бы на последнем шаге до снятия зависшей.
 pub fn write_final_status(dir: &Path, status: &JobStatus) -> io::Result<()> {
-    write_json_with(dir, STATUS_FILE, status, true)
+    write_json_with(dir, STATUS_FILE, status, Publish::ReplaceRetry)
 }
 
 /// JSON через временный файл в том же каталоге, `sync_all` и `rename` поверх прежнего (ссылка на
 /// месте файла заменяется, её цель не трогается).
 fn write_json(dir: &Path, name: &str, value: &impl Serialize) -> io::Result<()> {
-    write_json_with(dir, name, value, false)
+    write_json_with(dir, name, value, Publish::Replace)
 }
 
-/// [`write_json`]; `retry` — `rename` с повтором на занятость ([`write_final_status`]).
-fn write_json_with(dir: &Path, name: &str, value: &impl Serialize, retry: bool) -> io::Result<()> {
+/// Как [`write_json_with`] ставит записанный временный файл на место.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Publish {
+    /// `rename` поверх прежнего.
+    Replace,
+    /// `rename` поверх прежнего с повтором на занятость ([`write_final_status`]).
+    ReplaceRetry,
+    /// Только новый файл ([`claim_audit`]): жёсткая ссылка на временный файл (`link`,
+    /// `CreateHardLinkW`) — файл появляется сразу с телом, на месте уже есть файл или ссылка —
+    /// `AlreadyExists`, как у `create_new`; временный файл затем удаляется. Файловая система без
+    /// жёстких ссылок (FAT, часть сетевых) — `create_new` и запись тела: там окно пустого файла
+    /// остаётся **[решение исполнителя M8.10]** — `rename` без замены есть не везде
+    /// (`renameat2` с `RENAME_NOREPLACE` — не на всех файловых системах Linux, в std его нет).
+    New,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Тест: «процесс падает» (паника) после записи временного файла, до того как он встал на
+    /// место ([`write_json_with`]).
+    static CRASH_BEFORE_PUBLISH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// [`write_json`] со способом публикации `publish` ([`Publish`]).
+fn write_json_with(
+    dir: &Path,
+    name: &str,
+    value: &impl Serialize,
+    publish: Publish,
+) -> io::Result<()> {
     std::fs::create_dir_all(dir)?;
     let body = serde_json::to_vec_pretty(value).map_err(io::Error::other)?;
     let tmp = dir.join(format!(".{name}.{:016x}.tmp", rand::random::<u64>()));
+    let path = dir.join(name);
     let res = (|| {
         // только новый файл: подложенный заранее (и ссылка) — ошибка
         let mut f = guarded(
@@ -331,16 +361,44 @@ fn write_json_with(dir: &Path, name: &str, value: &impl Serialize, retry: bool) 
         f.write_all(&body)?;
         f.sync_all()?;
         drop(f);
-        if retry {
-            zam_core::fsx::rename_retry(&tmp, &dir.join(name), |_, _, _| {})
-        } else {
-            std::fs::rename(&tmp, dir.join(name))
+        #[cfg(test)]
+        assert!(
+            !CRASH_BEFORE_PUBLISH.get(),
+            "тест: сбой до публикации {name}"
+        );
+        match publish {
+            Publish::Replace => std::fs::rename(&tmp, &path),
+            Publish::ReplaceRetry => zam_core::fsx::rename_retry(&tmp, &path, |_, _, _| {}),
+            Publish::New => link_new(&tmp, &path, &body),
         }
     })();
-    if res.is_err() {
+    if res.is_err() || publish == Publish::New {
         let _ = std::fs::remove_file(&tmp);
     }
     res
+}
+
+/// [`Publish::New`]: `path` — жёсткая ссылка на готовый `tmp`; без жёстких ссылок —
+/// `create_new` и `body` (не записано — созданный файл удаляется: пустой остался бы навсегда).
+fn link_new(tmp: &Path, path: &Path, body: &[u8]) -> io::Result<()> {
+    match std::fs::hard_link(tmp, path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(e),
+        Err(e) => {
+            tracing::debug!(error = %e, path = %path.display(), "жёсткая ссылка не создана: create_new");
+            let mut f = guarded(
+                std::fs::OpenOptions::new().write(true).create_new(true),
+                false,
+            )
+            .open(path)?;
+            let written = f.write_all(body).and_then(|()| f.sync_all());
+            if written.is_err() {
+                drop(f);
+                let _ = std::fs::remove_file(path);
+            }
+            written
+        }
+    }
 }
 
 /// Вид режима запуска для API (`mode.kind`).
@@ -903,11 +961,12 @@ impl AuditClaim {
 }
 
 /// Блокирующая часть [`audit_result`]: итоговую задачу `status` нужно записать в аудит — метка
-/// `pending` поставлена этим вызовом (`create_new` — одновременные вызовы берут её один раз).
-/// Метка `done` или неразборная — ничего; `pending` — только при `retry_pending` (старт сервера)
-/// и старше [`PENDING_RETRY_MIN`] мин на `now`. Метку не создать — WARN, ничего (иначе — повтор
-/// на каждом опросе). Тело пишется после `create_new`: упавший в этом окне процесс оставляет
-/// пустую метку — «записано», повтора не будет (окно — одна запись).
+/// `pending` поставлена этим вызовом (только новый файл, [`Publish::New`] — одновременные вызовы
+/// берут её один раз). Метка `done` или неразборная — ничего; `pending` — только при
+/// `retry_pending` (старт сервера) и старше [`PENDING_RETRY_MIN`] мин на `now`. Метку не создать
+/// — WARN, ничего (иначе — повтор на каждом опросе). Метка появляется сразу с телом (жёсткая
+/// ссылка на записанный временный файл): упавший посреди записи процесс не оставляет пустой
+/// метки, которая читалась бы как «записано» (раунд 1 рецензии T3, Minor 2).
 pub fn claim_audit(
     dir: &Path,
     status: &JobStatus,
@@ -943,34 +1002,21 @@ pub fn claim_audit(
                 }
             }
         }
-        Marked::Free => {
-            let body = serde_json::to_vec(&pending).ok()?;
-            let created = std::fs::create_dir_all(dir).and_then(|()| {
-                guarded(
-                    std::fs::OpenOptions::new().write(true).create_new(true),
-                    false,
-                )
-                .open(&path)
-            });
-            match created {
-                Ok(mut f) => {
-                    if let Err(e) = f.write_all(&body) {
-                        tracing::warn!(error = %e, "метка аудита итога обновления не дописана");
-                    }
-                    Some(claim())
-                }
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => None,
-                Err(e) => {
-                    tracing::warn!(error = %e, "метка аудита итога обновления не записана: аудит отложен");
-                    None
-                }
+        Marked::Free => match write_json_with(dir, &name, &pending, Publish::New) {
+            Ok(()) => Some(claim()),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => None,
+            Err(e) => {
+                tracing::warn!(error = %e, "метка аудита итога обновления не записана: аудит отложен");
+                None
             }
-        }
+        },
     }
 }
 
 /// Запись `server.update.result` по метке `claim` ([`claim_audit`]): успех — метка `done`, сбой —
-/// метка снимается (WARN). Файлы меток — в блокирующем потоке.
+/// метка снимается (WARN). Файлы меток — в блокирующем потоке. Обработчик запроса зовёт
+/// [`claim_audit`] и её не сам, а в задаче tokio (`tokio::spawn`): обработчик, снятый обрывом
+/// соединения, бросил бы метку `pending` до перезапуска (раунд 1 рецензии T3, Minor 1).
 pub async fn write_claimed(system: &SystemStore, status: &JobStatus, claim: AuditClaim) {
     let details = json!({
         "from": status.from,
@@ -1037,7 +1083,8 @@ pub fn spawn_helper(dir: &Path, config: &Path, service: &str) -> io::Result<()> 
 /// [`spawn_helper`] с копией `exe` (тест — безвредный системный exe вместо самого теста) и
 /// аргументами режима помощника `mode_args` после общих (`--request`; M8.10 F21 — общий запуск
 /// для других режимов). Прежний `bin` занят (помощник ещё работает: Windows не удаляет открытый
-/// exe) — ошибка с текстом для человека (M8.10 §11, D16).
+/// exe, [`helper_busy`]) — ошибка с текстом для человека (M8.10 §11, D16), ошибка ОС — в WARN;
+/// прочий отказ удалить `bin` — с путём и исходным текстом ОС.
 #[cfg(windows)]
 pub(crate) fn spawn_helper_from(
     exe: &Path,
@@ -1051,8 +1098,6 @@ pub(crate) fn spawn_helper_from(
     const DETACHED_PROCESS: u32 = 0x0000_0008;
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
     const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
-    const ERROR_ACCESS_DENIED: i32 = 5;
-    const ERROR_SHARING_VIOLATION: i32 = 32;
     let install = exe
         .parent()
         .ok_or_else(|| io::Error::other("каталог zam-server не найден"))?;
@@ -1063,16 +1108,12 @@ pub(crate) fn spawn_helper_from(
     // (помощник ещё работает) — ошибка, задача не начинается.
     std::fs::create_dir_all(dir)?;
     let bin = dir.join("bin");
+    let helper = bin.join("zam-server.exe");
     match std::fs::remove_dir_all(&bin) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e)
-            if e.kind() == io::ErrorKind::PermissionDenied
-                || matches!(
-                    e.raw_os_error(),
-                    Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)
-                ) =>
-        {
+        Err(e) if helper_busy(&e, &helper) => {
+            tracing::warn!(error = %e, bin = %bin.display(), "помощник обновления: прежний каталог bin занят");
             return Err(io::Error::new(
                 e.kind(),
                 format!(
@@ -1081,10 +1122,14 @@ pub(crate) fn spawn_helper_from(
                 ),
             ));
         }
-        Err(e) => return Err(e),
+        Err(e) => {
+            return Err(io::Error::new(
+                e.kind(),
+                format!("прежний каталог помощника {} не удалён: {e}", bin.display()),
+            ));
+        }
     }
     crate::vault::acl::create_private_dir(&bin)?;
-    let helper = bin.join("zam-server.exe");
     std::fs::copy(exe, &helper)?;
     let spawn = |flags: u32| {
         Command::new(&helper)
@@ -1110,6 +1155,31 @@ pub(crate) fn spawn_helper_from(
             spawn(base).map(drop)
         }
         Err(e) => Err(e),
+    }
+}
+
+/// Код Windows `ERROR_ACCESS_DENIED`.
+#[cfg(windows)]
+const ERROR_ACCESS_DENIED: i32 = 5;
+/// Код Windows `ERROR_SHARING_VIOLATION`.
+#[cfg(windows)]
+const ERROR_SHARING_VIOLATION: i32 = 32;
+
+/// Отказ `e` удалить каталог `bin` — занятость прежним помощником (раунд 1 рецензии T3, Minor 4;
+/// коды — пробой на Windows 11): файл в `bin` открыт другим процессом без общего удаления —
+/// `ERROR_SHARING_VIOLATION` (32); exe работающего процесса Windows не удаляет с
+/// `ERROR_ACCESS_DENIED` (5), но тот же код даёт и запрет DACL — поэтому 5 — занятость, только
+/// если exe помощника `helper` не открыть на запись с кодом 32 (образ работающего процесса;
+/// при запрете DACL — снова 5) **[решение исполнителя M8.10]**. Прочее — не занятость.
+#[cfg(windows)]
+fn helper_busy(e: &io::Error, helper: &Path) -> bool {
+    match e.raw_os_error() {
+        Some(ERROR_SHARING_VIOLATION) => true,
+        Some(ERROR_ACCESS_DENIED) => std::fs::OpenOptions::new()
+            .write(true)
+            .open(helper)
+            .is_err_and(|w| w.raw_os_error() == Some(ERROR_SHARING_VIOLATION)),
+        _ => false,
     }
 }
 
@@ -1510,9 +1580,10 @@ mod tests {
         );
     }
 
-    /// M8.10 §11, D16: прежний помощник ещё работает — файл в `<dir>\bin` открыт без права
-    /// удаления (как exe работающего процесса): новый помощник не запускается, причина —
-    /// человеческим текстом с путём `bin`, а не ошибкой ОС; файл не тронут.
+    /// M8.10 §11, D16: прежний помощник ещё работает — файл в `<dir>\bin` открыт без общего
+    /// доступа (`ERROR_SHARING_VIOLATION`, 32; работающий exe — `running_helper_bin_text`):
+    /// новый помощник не запускается, причина — человеческим текстом с путём `bin`, а не ошибкой
+    /// ОС; файл не тронут.
     #[cfg(windows)]
     #[test]
     fn busy_helper_bin_text() {
@@ -1546,6 +1617,120 @@ mod tests {
         );
         drop(open);
         assert_eq!(std::fs::read(&held).unwrap(), b"old helper");
+    }
+
+    /// Процесс теста, снимаемый при выходе из области (и при панике).
+    #[cfg(windows)]
+    struct Killed(std::process::Child);
+
+    #[cfg(windows)]
+    impl Drop for Killed {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// D16 с настоящим процессом (раунд 1 рецензии T3, Minor 4): exe работающего помощника
+    /// Windows не удаляет с `ERROR_ACCESS_DENIED` (5), а не 32, как у открытого файла, — текст
+    /// тот же. Вместо помощника — копия `PING.EXE` (живёт ~30 с; снимается после проверки).
+    #[cfg(windows)]
+    #[test]
+    fn running_helper_bin_text() {
+        let d = crate::test_util::dir_in_target("update-helper-running");
+        let bin = d.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let old = bin.join("zam-server.exe");
+        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+        let sys32 = PathBuf::from(root).join("System32");
+        std::fs::copy(sys32.join("PING.EXE"), &old).unwrap();
+        let running = Killed(
+            std::process::Command::new(&old)
+                .args(["-n", "30", "127.0.0.1"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        // код ОС — тот, ради которого проверка: работающий exe не удаляется с кодом 5
+        assert_eq!(
+            std::fs::remove_file(&old).unwrap_err().raw_os_error(),
+            Some(ERROR_ACCESS_DENIED)
+        );
+        let e = spawn_helper_from(
+            &sys32.join("whoami.exe"),
+            &d,
+            Path::new("C:\\zam\\config.toml"),
+            "zam-test",
+            &["--request"],
+        )
+        .unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            format!(
+                "прежний помощник ещё работает ({} занят); дождитесь его итога",
+                bin.display()
+            )
+        );
+        drop(running);
+        assert!(old.exists(), "exe прежнего помощника не тронут");
+    }
+
+    /// Отказ удалить `bin` не от занятости (раунд 1 рецензии T3, Minor 4): DACL запрещает
+    /// удаление (тот же `ERROR_ACCESS_DENIED`, 5, что у работающего exe), помощник не запущен —
+    /// ошибка с путём и исходным текстом ОС, а не «прежний помощник ещё работает». Запрет
+    /// снимается и при панике.
+    #[cfg(windows)]
+    #[test]
+    fn bin_denied_keeps_os_error() {
+        /// `icacls <путь> <аргументы>`: успех — иначе паника.
+        fn icacls(path: &Path, args: &[&str]) {
+            let st = std::process::Command::new("icacls")
+                .arg(path)
+                .args(args)
+                .stdout(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert!(st.success(), "icacls {} {args:?}: {st}", path.display());
+        }
+        /// Снимает запреты «Все» с путей (каталог — первым).
+        struct Undeny(Vec<PathBuf>);
+        impl Drop for Undeny {
+            fn drop(&mut self) {
+                for p in &self.0 {
+                    let _ = std::process::Command::new("icacls")
+                        .arg(p)
+                        .args(["/remove:d", "*S-1-1-0"])
+                        .stdout(std::process::Stdio::null())
+                        .status();
+                }
+            }
+        }
+        let d = crate::test_util::dir_in_target("update-helper-denied");
+        let bin = d.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let old = bin.join("zam-server.exe");
+        std::fs::write(&old, b"old helper").unwrap();
+        let _undo = Undeny(vec![bin.clone(), old.clone()]);
+        // «Все»: удалять файл и удалять в каталоге запрещено
+        icacls(&old, &["/deny", "*S-1-1-0:(D)"]);
+        icacls(&bin, &["/deny", "*S-1-1-0:(DC)"]);
+        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+        let src = PathBuf::from(root).join("System32").join("whoami.exe");
+        let e = spawn_helper_from(
+            &src,
+            &d,
+            Path::new("C:\\zam\\config.toml"),
+            "zam-test",
+            &["--request"],
+        )
+        .unwrap_err();
+        let t = e.to_string();
+        assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{t}");
+        let head = format!("прежний каталог помощника {} не удалён: ", bin.display());
+        assert!(t.starts_with(&head), "{t}");
+        assert!(t.ends_with("(os error 5)"), "{t}");
     }
 
     /// Метка аудита итога задачи `job` в каталоге `d`: её JSON (`None` — метки нет).
@@ -1636,6 +1821,66 @@ mod tests {
             audit_result(&upd, &sys, &old).await;
             assert_eq!(results(&sys, &old.job).await, 0, "{body:?}");
         }
+    }
+
+    /// Раунд 1 рецензии T3, Minor 2: метка аудита появляется сразу с телом. Процесс, упавший
+    /// посреди её записи, не оставляет пустой метки (по F26 — «записано», итог потерян бы
+    /// навсегда): метки нет, следующий вызов берёт право записи. Одновременные вызовы берут право
+    /// один раз, и читатель ни разу не видит метку пустой или неполной.
+    #[test]
+    fn audit_marker_never_empty() {
+        let d = crate::test_util::dir_in_target("update-audit-no-empty");
+        let now = zam_store::time::now();
+        let j = done_job("01JOBCRASH000000000000000D");
+        CRASH_BEFORE_PUBLISH.set(true);
+        let crashed = std::panic::catch_unwind(|| claim_audit(&d, &j, false, now));
+        CRASH_BEFORE_PUBLISH.set(false);
+        assert!(crashed.is_err(), "сбой до публикации не сработал");
+        assert!(marker_of(&d, &j.job).is_none(), "пустой метки нет");
+        let claim = claim_audit(&d, &j, false, now).expect("метки нет — право записи");
+        assert_eq!(marker_of(&d, &j.job).unwrap()["state"], "pending");
+        assert!(claim_audit(&d, &j, false, now).is_none());
+        claim.done();
+        assert_eq!(marker_of(&d, &j.job).unwrap()["state"], "done");
+
+        // гонка: 4 вызова на задачу, читатель метки — всё время записи
+        for i in 0..20 {
+            let j = done_job(&format!("01JOBRACE{i:02}0000000000000000E"));
+            let path = d.join(audited_marker(&j.job));
+            let stop = std::sync::atomic::AtomicBool::new(false);
+            let won = std::thread::scope(|s| {
+                let reader = s.spawn(|| {
+                    while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                        if let Ok(b) = std::fs::read(&path) {
+                            let m: serde_json::Value = serde_json::from_slice(&b)
+                                .unwrap_or_else(|e| panic!("метка {b:?}: {e}"));
+                            assert!(m["state"].is_string(), "{m}");
+                        }
+                    }
+                });
+                let claims: Vec<_> = (0..4)
+                    .map(|_| s.spawn(|| claim_audit(&d, &j, false, now)))
+                    .collect();
+                let joined: Vec<_> = claims.into_iter().map(|c| c.join()).collect();
+                // читатель останавливается до разбора итогов: паника вызова не вешает тест
+                stop.store(true, std::sync::atomic::Ordering::SeqCst);
+                assert!(reader.join().is_ok(), "читатель видел неполную метку");
+                joined
+                    .into_iter()
+                    .filter_map(|c| c.unwrap())
+                    .collect::<Vec<_>>()
+            });
+            assert_eq!(won.len(), 1, "право записи — одно ({i})");
+            assert_eq!(marker_of(&d, &j.job).unwrap()["state"], "pending");
+        }
+        let left: Vec<_> = std::fs::read_dir(&d)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".tmp"))
+            .collect();
+        // временный файл упавшего вызова остаётся (как у прочих файлов задачи), остальные удалены
+        assert_eq!(left.len(), 1, "{left:?}");
     }
 
     /// M8.10 §11, D19: после записи итога удаляются только метки задач старше своей (порядок

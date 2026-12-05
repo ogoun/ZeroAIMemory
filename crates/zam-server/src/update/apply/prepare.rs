@@ -158,7 +158,11 @@ impl Helper<'_> {
                 deadline,
                 move || releases::by_tag(&api, &repo, &v),
             )?
-            .map_err(|e| format!("выпуск v{target}: {e}"))?;
+            .map_err(|e| match e {
+                // текст сам называет выпуск
+                releases::ReleasesError::NoRelease { .. } => e.to_string(),
+                e => format!("выпуск v{target}: {e}"),
+            })?;
         let flavor = crate::update::flavor(&self.env.install_dir);
         let name = releases::asset_name(target, PLATFORM, flavor);
         let archive = rel

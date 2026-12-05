@@ -254,9 +254,10 @@ fn list_parses_github_json() {
         format!("/repos/{REPO}/releases/tags/v0.0.34")
     );
     match releases::by_tag(&api, REPO, &v("0.0.99")) {
-        Err(e @ ReleasesError::Status { code: 404, .. }) => {
-            assert!(e.to_string().contains("[update] repo"), "{e}")
-        }
+        Err(e @ ReleasesError::NoRelease { .. }) => assert_eq!(
+            e.to_string(),
+            "выпуска v0.0.99 на GitHub нет (код 404) — проверьте версию и [update] repo"
+        ),
         other => panic!("ожидалась ошибка 404: {other:?}"),
     }
     // не 2xx (5xx — после трёх повторов)

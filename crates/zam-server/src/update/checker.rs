@@ -337,11 +337,12 @@ impl UpdateChecker {
             return;
         }
         let (api, repo) = (self.api_url.clone(), self.repo.clone());
-        let res = tokio::task::spawn_blocking(move || {
-            releases::list_within(&api, &repo, etag.as_deref(), round)
-        })
-        .await
-        .unwrap_or_else(|e| Err(ReleasesError::Net(format!("запрос прерван: {e}"))));
+        let res = joined(
+            tokio::task::spawn_blocking(move || {
+                releases::list_within(&api, &repo, etag.as_deref(), round)
+            })
+            .await,
+        );
         let now = time::now();
         let mut st = self.state();
         st.checked_at = Some(now);
@@ -441,9 +442,41 @@ async fn background(me: Weak<UpdateChecker>, shutdown: ShutdownSignal) {
     }
 }
 
+/// Итог потока запроса выпусков: поток прерван (паника) — [`ReleasesError::Internal`], а не
+/// «нет связи с GitHub» (раунд 1 рецензии T3, Minor 6: связь тут ни при чём).
+fn joined(
+    res: Result<Result<Listing, ReleasesError>, tokio::task::JoinError>,
+) -> Result<Listing, ReleasesError> {
+    res.unwrap_or_else(|e| {
+        Err(ReleasesError::Internal(format!(
+            "поток запроса прерван: {e}"
+        )))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Раунд 1 рецензии T3, Minor 6: паника потока запроса — внутренний сбой проверки, не сеть;
+    /// итог потока без паники — как есть.
+    #[tokio::test]
+    async fn panicked_request_is_internal_error() {
+        let res = tokio::task::spawn_blocking(|| -> Result<Listing, ReleasesError> {
+            panic!("сбой разбора")
+        })
+        .await;
+        let e = joined(res).unwrap_err();
+        assert!(matches!(e, ReleasesError::Internal(_)), "{e:?}");
+        let t = e.to_string();
+        assert!(
+            t.starts_with("внутренний сбой проверки выпусков: поток запроса прерван: "),
+            "{t}"
+        );
+        assert!(!t.contains("нет связи"), "{t}");
+        let ok = tokio::task::spawn_blocking(|| Ok(Listing::NotModified)).await;
+        assert!(matches!(joined(ok), Ok(Listing::NotModified)));
+    }
 
     fn view() -> CheckView {
         CheckView {

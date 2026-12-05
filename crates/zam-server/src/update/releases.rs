@@ -23,8 +23,9 @@
 //!   негодный (нет архива или `SHA256SUMS`) — [`Pick::newer_without_asset`], чего нет —
 //!   [`Pick::missing`] (M8.10 §11, D06).
 //! - **Ошибка** (M8.10 §11, D05) — по виду: нет связи ([`ReleasesError::Net`]), ответ не 2xx
-//!   ([`ReleasesError::Status`]; 404 — с советом проверить `[update] repo`), лимит, ответ не
-//!   разобран.
+//!   ([`ReleasesError::Status`]; 404 списка — с советом проверить `[update] repo`), нет выпуска с
+//!   тегом ([`ReleasesError::NoRelease`]: 404 у [`by_tag`] — проверить версию и репозиторий),
+//!   лимит, ответ не разобран, внутренний сбой проверки ([`ReleasesError::Internal`]).
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -122,10 +123,19 @@ pub enum ReleasesError {
     /// Ответ не разобран: не JSON, не тот вид, больше [`BODY_MAX`].
     #[error("ответ GitHub не разобран: {0}")]
     Invalid(String),
+    /// Выпуска с тегом `tag` нет: 404 у [`by_tag`] — опечатка в версии или чужой `[update] repo`
+    /// (раунд 1 рецензии T3, Minor 5: совет только про репозиторий здесь неверен; текст —
+    /// **[решение исполнителя M8.10]**).
+    #[error("выпуска {tag} на GitHub нет (код 404) — проверьте версию и [update] repo")]
+    NoRelease { tag: String },
+    /// Внутренний сбой проверки: поток запроса прерван паникой — не связь и не GitHub (раунд 1
+    /// рецензии T3, Minor 6; вариант и текст — **[решение исполнителя M8.10]**).
+    #[error("внутренний сбой проверки выпусков: {0}")]
+    Internal(String),
 }
 
-/// «GitHub ответил кодом N[: message]»; 404 — нет репозитория или выпуска: совет проверить
-/// `[update] repo`.
+/// «GitHub ответил кодом N[: message]»; 404 списка — нет репозитория: совет проверить
+/// `[update] repo` (выпуск по тегу — [`ReleasesError::NoRelease`]).
 fn status_text(code: &u16, text: &str) -> String {
     let mut t = format!("GitHub ответил кодом {code}");
     if !text.is_empty() {
@@ -281,14 +291,19 @@ pub fn list_within(
     Ok(Listing::Fresh { releases, etag })
 }
 
-/// Выпуск с тегом `v<version>`; нет такого — [`ReleasesError::Status`] с кодом 404. Круг повторов —
+/// Выпуск с тегом `v<version>`; нет такого (404) — [`ReleasesError::NoRelease`]. Круг повторов —
 /// до [`ROUND_MAX`].
 pub fn by_tag(api_url: &str, repo: &str, version: &Version) -> Result<Release, ReleasesError> {
     let url = format!(
         "{}/repos/{repo}/releases/tags/v{version}",
         api_url.trim_end_matches('/')
     );
-    let resp = get(&url, None, ROUND_MAX)?;
+    let resp = get(&url, None, ROUND_MAX).map_err(|e| match e {
+        ReleasesError::Status { code: 404, .. } => ReleasesError::NoRelease {
+            tag: format!("v{version}"),
+        },
+        e => e,
+    })?;
     let r = release_of(read_json(resp)?)
         .ok_or_else(|| ReleasesError::Invalid(format!("выпуск v{version} без тега v<версия>")))?;
     if r.version != *version {
@@ -689,6 +704,28 @@ mod tests {
             e.to_string(),
             "GitHub ответил кодом 404 — проверьте [update] repo"
         );
+    }
+
+    /// Раунд 1 рецензии T3, Minor 5: 404 у выпуска по тегу — не «проверьте [update] repo», а
+    /// своя ошибка с тегом (опечатка в версии `update apply --to` вероятнее чужого репозитория);
+    /// прочие коды — как у списка. 4xx — без повтора, одна попытка.
+    #[test]
+    fn by_tag_404_names_version() {
+        let api = serve(404, r#"{"message":"Not Found"}"#);
+        let e = by_tag(&api, "o/r", &version::parse("0.0.99").unwrap()).unwrap_err();
+        assert_eq!(
+            e,
+            ReleasesError::NoRelease {
+                tag: "v0.0.99".into()
+            }
+        );
+        assert_eq!(
+            e.to_string(),
+            "выпуска v0.0.99 на GitHub нет (код 404) — проверьте версию и [update] repo"
+        );
+        let api = serve(403, r#"{"message":"Forbidden"}"#);
+        let e = by_tag(&api, "o/r", &version::parse("0.0.99").unwrap()).unwrap_err();
+        assert_eq!(e.to_string(), "GitHub ответил кодом 403: Forbidden");
     }
 
     /// Выпуск `tag` с файлами `names`.
