@@ -9691,3 +9691,52 @@ fn unreachable_mark_end_to_end() {
     assert!(!seen.lock().unwrap().is_empty());
     assert!(!mark.exists(), "ответ сервера снимает метку: {}", p.log());
 }
+
+/// M8.9, волна правок стыков, W1: повтор `POST /recall` хука после ответа 503 (шлюз — служба
+/// перезапускается) шлёт `timeout_ms` по остатку срока перед повтором — меньше, чем у первой
+/// попытки, на время первой попытки и паузы, — и ответ повтора доходит до агента.
+#[test]
+fn recall_retry_sends_smaller_timeout() {
+    let _g = serial();
+    let (url, seen) = common::stub_body(std::sync::Arc::new(
+        |_: &str, path: &str, n: usize, _: &Value| match (path, n) {
+            ("/api/v1/recall", 0) => (
+                503,
+                r#"{"status":503}"#.to_string(),
+                Duration::from_millis(300),
+            ),
+            ("/api/v1/recall", _) => (
+                200,
+                r#"{"text":"подсказка повтора","items":[],"tokens":1,"warnings":[]}"#.to_string(),
+                Duration::ZERO,
+            ),
+            _ => (200, "{}".to_string(), Duration::ZERO),
+        },
+    ));
+    let p = Proj::new("recall-retry-timeout", &url, "zam_x");
+    let pr = p.ev(
+        "UserPromptSubmit",
+        "rt1",
+        json!({"prompt": "как устроен повтор запроса подсказок"}),
+    );
+    let envs = [
+        common::NET_RETRY_ON,
+        ("ZAM_TEST_HOOK_BUDGET_MS", ROOMY_BUDGET_MS),
+    ];
+    let (o, _) = p.hook_env(&url, "prompt", "claude", pr.to_string().as_bytes(), &envs);
+    ok(&o);
+    let sent: Vec<u64> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(m, path, _)| m == "POST" && path == "/api/v1/recall")
+        .map(|(_, _, b)| b["timeout_ms"].as_u64().unwrap())
+        .collect();
+    assert_eq!(sent.len(), 2, "{sent:?}: {}", p.log());
+    assert!(sent[1] + 300 <= sent[0], "{sent:?}");
+    assert!(
+        context(&o, "UserPromptSubmit").contains("подсказка повтора"),
+        "{}",
+        p.log()
+    );
+}

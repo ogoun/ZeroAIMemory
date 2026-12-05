@@ -311,11 +311,20 @@ pub enum Timeouts {
 }
 
 /// Ожидание ответа `POST /mcp` (ревью задачи 3, m1). Сервер синхронно ждёт инструмент, а
-/// своего предела на запрос у него нет; самые долгие пути — разбор вложения рабочим процессом
-/// (`docs.timeout_ms`, 60 с по умолчанию, в очереди из `docs.workers` = 2), реранк на CPU и
-/// карта кода. 10 мин покрывают несколько таких сроков подряд при умолчаниях; дольше — пусть
-/// решает тайм-аут инструмента самого агента.
+/// своего предела на запрос у него нет; долгие пути — чтение вложения с разбором рабочим
+/// процессом (`docs.timeout_ms`, 600 с по умолчанию с M8.9 T11, очередь из `docs.workers` = 2),
+/// реранк на CPU и карта кода. 10 мин — один полный срок разбора; дольше — пусть решает
+/// тайм-аут инструмента самого агента (M8.9, волна правок стыков, W4: текст сверен с умолчанием
+/// сервера; импорт документов командой ждёт по числу файлов — `cmd::docs`).
 pub const MCP_RECV_RESPONSE: Duration = Duration::from_secs(10 * 60);
+
+/// Запрос `rb` с ожиданием ответа `wait` вместо профильного; `None` — как есть.
+fn waiting<B>(rb: RequestBuilder<B>, wait: Option<Duration>) -> RequestBuilder<B> {
+    match wait {
+        Some(w) => rb.config().timeout_recv_response(Some(w)).build(),
+        None => rb,
+    }
+}
 /// Ожидание ответа на `Expect: 100-continue` при импорте (по умолчанию ureq — 1 с: под нагрузкой
 /// тело уходило до ответа сервера).
 pub const AWAIT_100: Duration = Duration::from_secs(30);
@@ -861,6 +870,25 @@ impl Client {
         self.observe(path, Some(body), r)
     }
 
+    /// POST JSON, тело которого строится заново в каждой попытке (`body` зовётся перед каждой
+    /// отправкой): поле, зависящее от остатка срока клиента (`timeout_ms` хука, M8.9, волна правок
+    /// стыков, W1), у повтора — по остатку перед ним, а не перед первой попыткой. Повторяемость
+    /// ([`idempotent`]) и строка учёта — по телу на момент вызова.
+    pub fn post_json_each(
+        &self,
+        path: &str,
+        body: impl Fn() -> Value,
+    ) -> Result<Response<Body>, CliError> {
+        let first = body();
+        let idem = idempotent("POST", path, Some(&first), &[]);
+        let r = self.retrying(idem, |w| {
+            let text = body().to_string();
+            let rb = self.prepare(self.agent.post(&self.url(path)), w)?;
+            self.check(|| rb.content_type("application/json").send(text.as_bytes()))
+        });
+        self.observe(path, Some(&first), r)
+    }
+
     /// DELETE `/api/v1{path}`.
     pub fn delete(&self, path: &str) -> Result<Response<Body>, CliError> {
         let r = self.retrying(idempotent("DELETE", path, None, &[]), |w| {
@@ -997,6 +1025,33 @@ impl Client {
         reader: impl Read + 'static,
         headers: &[(&str, &str)],
     ) -> Result<Response<Body>, CliError> {
+        self.multipart(path, content_type, len, reader, headers, None)
+    }
+
+    /// [`Client::send_multipart`] с ожиданием ответа `wait` вместо профильного (60 с у команд):
+    /// сервер отвечает после синхронной работы над телом — разбор документов у
+    /// `zam docs import` до `[docs] timeout_ms` на файл (M8.9, волна правок стыков, W4).
+    pub fn send_multipart_waiting(
+        &self,
+        path: &str,
+        content_type: &str,
+        len: u64,
+        reader: impl Read + 'static,
+        wait: Duration,
+    ) -> Result<Response<Body>, CliError> {
+        self.multipart(path, content_type, len, reader, &[], Some(wait))
+    }
+
+    /// POST multipart: `wait` — ожидание ответа вместо профильного.
+    fn multipart(
+        &self,
+        path: &str,
+        content_type: &str,
+        len: u64,
+        reader: impl Read + 'static,
+        headers: &[(&str, &str)],
+        wait: Option<Duration>,
+    ) -> Result<Response<Body>, CliError> {
         let mut rb = self
             .prepare(self.agent.post(&self.url(path)), self.window(None))?
             .header("Content-Type", content_type)
@@ -1004,7 +1059,28 @@ impl Client {
         for (k, v) in headers {
             rb = rb.header(*k, *v);
         }
+        let rb = waiting(rb, wait);
         self.check(|| rb.send(ureq::SendBody::from_owned_reader(reader)))
+    }
+
+    /// [`Client::post_json`] с ожиданием ответа `wait` вместо профильного (W4: `commit` импорта
+    /// документов пишет заметки и исходники всех файлов до ответа).
+    pub fn post_json_waiting(
+        &self,
+        path: &str,
+        body: &Value,
+        wait: Duration,
+    ) -> Result<Response<Body>, CliError> {
+        let idem = idempotent("POST", path, Some(body), &[]);
+        let text = body.to_string();
+        let r = self.retrying(idem, |w| {
+            let rb = waiting(
+                self.prepare(self.agent.post(&self.url(path)), w)?,
+                Some(wait),
+            );
+            self.check(|| rb.content_type("application/json").send(text.as_bytes()))
+        });
+        self.observe(path, Some(body), r)
     }
 
     /// POST сообщения JSON-RPC на `{base}/mcp` (stdio-прокси `zam mcp`, §13.2): ответ любого

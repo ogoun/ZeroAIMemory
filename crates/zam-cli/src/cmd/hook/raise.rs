@@ -19,16 +19,18 @@
 //!   остаётся ссылкой; ссылка за пределы проекта или висячая — отказ); `config.toml` Kimi — в цель
 //!   ссылки на него (`init::kimi::write_target`). Файл только для чтения или не открывается на
 //!   запись — отказ (rename в доступный каталог заменил бы и чужой файл). Временный файл рядом с
-//!   целью — только новый (`create_new`), с правами прежнего, убирается при любом исходе; брошенные
-//!   прошлыми запусками (хук снят по сроку) старше [`TMP_STALE`] убирает следующий подъём. Перед
-//!   заменой текст файла сверяется с прочитанным (изменился — отказ), затем копия прежнего текста
-//!   (только новым файлом — не по ссылке на её месте) и rename (не вышло — отказ, поверх не
-//!   пишется);
+//!   целью — только новый (`create_new`), с правами прежнего с самого создания
+//!   (`zam_core::fsx::create_new_like`, M8.9, волна правок стыков, W3), убирается при любом исходе;
+//!   брошенные прошлыми запусками (хук снят по сроку) старше [`TMP_STALE`] убирает следующий
+//!   подъём. Перед заменой текст файла сверяется с прочитанным (изменился — отказ), затем копия
+//!   прежнего текста (только новым файлом — не по ссылке на её месте) и rename (не вышло — отказ,
+//!   поверх не пишется, только что созданная копия убирается, W7.1);
 //! - **копия** прежнего текста: файл проекта — в кэше проекта
 //!   `.zeroaimemory/cache/backups/<агент>-<имя файла>.<UTC YYYYMMDDTHHMMSSZ>` ([`BACKUP_DIR`]; кэш
 //!   — под `.gitignore`, в `git status` копий нет; уборка кэша их не трогает); `config.toml` Kimi —
 //!   рядом, `config.toml.bak-zam`, а если она уже есть (копия `zam init`) — не перезаписывается,
-//!   копия идёт в `config.toml.bak-zam-<метка>`. Каждая копия — новый файл.
+//!   копия идёт в `config.toml.bak-zam-<метка>`. Каждая копия — новый файл с правами прежнего
+//!   (файл с `api_key` 0600 — копия тоже 0600).
 //!
 //! Любой отказ — файл не тронут, у его записей остаётся прежний совет (`zam init`), причина — в
 //! журнал хуков; хук не падает. Повторный старт с поднятыми сроками ничего не пишет: старых
@@ -109,7 +111,9 @@ pub fn raise_file(
 /// Замена файла `path` агента `agent` (лежит в `place`), прочитанного как `old`, текстом `new`
 /// (см. модуль); итог — путь копии прежнего текста. Ссылка за пределы проекта, только для
 /// чтения, изменился после чтения, копия или замена не удались — ошибка, файл не тронут
-/// (временный файл убирается; копия при сбое замены остаётся — в ней тот же текст, что в файле).
+/// (временный файл убирается; копия при сбое замены — тоже: в ней тот же текст, что в файле,
+/// M8.9, волна правок стыков, W7.1). Копия и временный файл — с правами файла с самого создания
+/// (`zam_core::fsx::create_new_like`, W3).
 pub fn write_checked(
     agent: Agent,
     place: Place<'_>,
@@ -133,8 +137,7 @@ pub fn write_checked(
         .map_err(|e| format!("нет права записи: {e}"))?;
     let dir = target.parent().unwrap_or(Path::new("."));
     sweep_tmp(dir);
-    let tmp = Tmp::create(dir, &target, new.as_bytes())?;
-    let _ = std::fs::set_permissions(&tmp.path, meta.permissions());
+    let tmp = Tmp::create(dir, &target, new.as_bytes(), &meta)?;
     #[cfg(test)]
     BEFORE_CHECK.with(|f| {
         if let Some(f) = f.borrow().as_ref() {
@@ -148,22 +151,32 @@ pub fn write_checked(
         return Err("файл изменился после чтения".to_string());
     }
     let backup = match place {
-        Place::Project { root, .. } => project_backup(agent, root, path, old)?,
-        Place::User => user_backup(path, old)?,
+        Place::Project { root, .. } => project_backup(agent, root, path, old, &meta)?,
+        Place::User => user_backup(path, old, &meta)?,
     };
-    std::fs::rename(&tmp.path, &target).map_err(|e| format!("замена: {e}"))?;
+    // замена не удалась — файл не тронут, копия лишняя (W7.1: иначе при постоянном сбое каждый
+    // старт сессии добавлял бы копию); путь копии в проекте — от корня как есть, а не канонический
+    if let Err(e) = std::fs::rename(&tmp.path, &target) {
+        let _ = std::fs::remove_file(&backup);
+        return Err(format!("замена: {e}"));
+    }
     Ok(backup)
 }
 
 /// Временный файл автоподъёма: создаётся только новым (`create_new` — не по пути, где уже лежит
-/// файл или подложенная ссылка), убирается при любом исходе ([`Drop`]); после rename убирать
-/// нечего.
+/// файл или подложенная ссылка) и сразу с правами файла `like` (W3), убирается при любом исходе
+/// ([`Drop`]); после rename убирать нечего.
 struct Tmp {
     path: PathBuf,
 }
 
 impl Tmp {
-    fn create(dir: &Path, target: &Path, bytes: &[u8]) -> Result<Tmp, String> {
+    fn create(
+        dir: &Path,
+        target: &Path,
+        bytes: &[u8],
+        like: &std::fs::Metadata,
+    ) -> Result<Tmp, String> {
         let name = target
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -175,10 +188,7 @@ impl Tmp {
             ".{name}{TMP_MARK}{}.{nanos}.tmp",
             std::process::id()
         ));
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
+        let mut f = zam_core::fsx::create_new_like(&path, Some(like))
             .map_err(|e| format!("временный файл: {e}"))?;
         // создан — с этого места убирается при любом исходе
         let tmp = Tmp { path };
@@ -230,8 +240,14 @@ fn stamp() -> String {
 
 /// Копия файла проекта `path` с текстом `old` в кэше проекта `root`:
 /// `.zeroaimemory/cache/backups/<агент>-<имя файла>.<метка>` ([`BACKUP_DIR`], [`stamp`]); каталог
-/// кэша — ссылка за пределы проекта — отказ.
-fn project_backup(agent: Agent, root: &Path, path: &Path, old: &str) -> Result<PathBuf, String> {
+/// кэша — ссылка за пределы проекта — отказ. Права копии — файла `like` с создания (W3).
+fn project_backup(
+    agent: Agent,
+    root: &Path,
+    path: &Path,
+    old: &str,
+    like: &std::fs::Metadata,
+) -> Result<PathBuf, String> {
     let dir = root.join(".zeroaimemory").join("cache").join(BACKUP_DIR);
     let real = init::resolve_in_root(root, &dir).map_err(|e| format!("копия: {}", e.msg))?;
     std::fs::create_dir_all(&real).map_err(|e| format!("копия {}: {e}", real.display()))?;
@@ -239,7 +255,12 @@ fn project_backup(agent: Agent, root: &Path, path: &Path, old: &str) -> Result<P
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let made = create_unique(&real, &format!("{}-{name}.{}", agent.arg(), stamp()), old)?;
+    let made = create_unique(
+        &real,
+        &format!("{}-{name}.{}", agent.arg(), stamp()),
+        old,
+        like,
+    )?;
     // путь — от корня проекта как есть (для строки и журнала), а не канонический: ссылки на
     // пути к кэшу ведут внутрь проекта — это тот же файл
     Ok(made.file_name().map_or(made.clone(), |n| dir.join(n)))
@@ -247,10 +268,11 @@ fn project_backup(agent: Agent, root: &Path, path: &Path, old: &str) -> Result<P
 
 /// Копия `config.toml` Kimi `path` с текстом `old` рядом с ним: `config.toml.bak-zam`, если её
 /// нет; есть (копия `zam init`, из неё README советует восстанавливать) — не перезаписывается,
-/// копия — `config.toml.bak-zam-<метка>`.
-fn user_backup(path: &Path, old: &str) -> Result<PathBuf, String> {
+/// копия — `config.toml.bak-zam-<метка>`. Права копии — `config.toml` с создания (W3: файл с
+/// `api_key` 0600 — копия тоже 0600).
+fn user_backup(path: &Path, old: &str, like: &std::fs::Metadata) -> Result<PathBuf, String> {
     let first = kimi::backup_path(path);
-    match create_new(&first, old.as_bytes()) {
+    match create_new(&first, old.as_bytes(), like) {
         Ok(()) => Ok(first),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             let dir = path.parent().unwrap_or(Path::new("."));
@@ -258,22 +280,27 @@ fn user_backup(path: &Path, old: &str) -> Result<PathBuf, String> {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            create_unique(dir, &format!("{name}-{}", stamp()), old)
+            create_unique(dir, &format!("{name}-{}", stamp()), old, like)
         }
         Err(e) => Err(format!("копия {}: {e}", first.display())),
     }
 }
 
 /// Новый файл `dir/<base>` с текстом `old` (занято — `<base>-2` … `<base>-9`): прежние копии и
-/// подложенные ссылки не перезаписываются.
-fn create_unique(dir: &Path, base: &str, old: &str) -> Result<PathBuf, String> {
+/// подложенные ссылки не перезаписываются. Права — файла `like` с создания.
+fn create_unique(
+    dir: &Path,
+    base: &str,
+    old: &str,
+    like: &std::fs::Metadata,
+) -> Result<PathBuf, String> {
     for n in 1..=COPY_TRIES {
         let p = if n == 1 {
             dir.join(base)
         } else {
             dir.join(format!("{base}-{n}"))
         };
-        match create_new(&p, old.as_bytes()) {
+        match create_new(&p, old.as_bytes(), like) {
             Ok(()) => return Ok(p),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(format!("копия {}: {e}", p.display())),
@@ -285,19 +312,11 @@ fn create_unique(dir: &Path, base: &str, old: &str) -> Result<PathBuf, String> {
     ))
 }
 
-/// Новый файл `path` с `bytes`: уже есть (файл или ссылка, в том числе висячая) — `AlreadyExists`;
-/// сбой записи — файл убран.
-fn create_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)?;
-    let res = f.write_all(bytes);
-    drop(f);
-    if res.is_err() {
-        let _ = std::fs::remove_file(path);
-    }
-    res
+/// Новый файл `path` с `bytes` и правами файла `like` с создания
+/// (`zam_core::fsx::write_new_like`): уже есть (файл или ссылка, в том числе висячая) —
+/// `AlreadyExists`; сбой записи — файл убран.
+fn create_new(path: &Path, bytes: &[u8], like: &std::fs::Metadata) -> std::io::Result<()> {
+    zam_core::fsx::write_new_like(path, bytes, Some(like))
 }
 
 #[cfg(test)]
@@ -644,6 +663,80 @@ mod tests {
         );
     }
 
+    /// M8.9, волна правок стыков, W7.1: замена не удалась (Windows — файл открыт без общего
+    /// доступа на удаление, Unix — каталог файла закрыт на запись) — файл не тронут, только что
+    /// созданная копия убрана (иначе каждый старт сессии добавлял бы копию), временного файла нет.
+    #[test]
+    fn failed_replace_removes_fresh_copy() {
+        let d = dir("replace-fails");
+        let old = r#"{"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "zam", "args": ["hook", "session-start"], "timeout": 2}]}]}}"#;
+        let p = put(&d, ".claude/settings.json", old);
+        let held: std::rc::Rc<std::cell::RefCell<Option<std::fs::File>>> = Default::default();
+        let h2 = held.clone();
+        BEFORE_CHECK.with(|f| {
+            *f.borrow_mut() = Some(Box::new(move |t: &Path| {
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::OpenOptionsExt;
+                    // FILE_SHARE_READ: чтение сверки проходит, замене (DELETE) — отказ
+                    let f = std::fs::OpenOptions::new()
+                        .read(true)
+                        .share_mode(1)
+                        .open(t)
+                        .unwrap();
+                    *h2.borrow_mut() = Some(f);
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let dir = t.parent().unwrap();
+                    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+                    let _ = &h2;
+                }
+            }));
+        });
+        let r = raise_file(Agent::Claude, project(&d), &p, old);
+        BEFORE_CHECK.with(|f| *f.borrow_mut() = None);
+        drop(held.borrow_mut().take());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(d.join(".claude"), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
+        let e = match r {
+            Err(e) => e,
+            // root на Unix пишет и в закрытый каталог — проверять нечего
+            Ok(_) if cfg!(unix) => {
+                eprintln!("SKIP failed_replace_removes_fresh_copy: замена не отказала (root)");
+                return;
+            }
+            Ok(x) => panic!("замена должна отказать: {x:?}"),
+        };
+        assert!(e.starts_with("замена:"), "{e}");
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), old);
+        assert!(backups(&d).is_empty(), "копия убрана: {:?}", backups(&d));
+        assert_eq!(names(&d.join(".claude")), ["settings.json"]);
+    }
+
+    /// W3 (Unix): `config.toml` Kimi 0600 (в нём `api_key`) — после автоподъёма у нового файла и у
+    /// копии те же 0600, а не 0644 по umask.
+    #[cfg(unix)]
+    #[test]
+    fn kimi_raise_keeps_mode_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = dir("kimi-mode");
+        let old = "api_key = \"k\"\n\n[[hooks]]\nevent = \"SessionStart\"\ncommand = \"zam hook session-start --agent kimi\"\ntimeout = 2\n";
+        let p = put(&base, "kimi-home/config.toml", old);
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let done = raise_file(Agent::Kimi, Place::User, &p, old)
+            .unwrap()
+            .unwrap();
+        let mode = |q: &Path| std::fs::metadata(q).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&p), 0o600);
+        assert_eq!(mode(&done.backup), 0o600);
+    }
+
     /// m1: брошенный временный файл прошлого подъёма (хук снят по сроку) старше часа убирает
     /// следующий подъём; свежий (идущий подъём другой сессии) и чужие файлы — на месте.
     #[test]
@@ -815,7 +908,8 @@ mod tests {
         let bdir = d.join(".zeroaimemory/cache").join(BACKUP_DIR);
         let planted = bdir.join("claude-settings.json.X");
         assert!(file_link(&victim, &planted));
-        let c = create_unique(&bdir, "claude-settings.json.X", "старый текст").unwrap();
+        let like = std::fs::metadata(&p).unwrap();
+        let c = create_unique(&bdir, "claude-settings.json.X", "старый текст", &like).unwrap();
         assert_eq!(c, bdir.join("claude-settings.json.X-2"));
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), "чужое");
         assert_eq!(std::fs::read_to_string(&c).unwrap(), "старый текст");

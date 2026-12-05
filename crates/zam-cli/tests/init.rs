@@ -2864,6 +2864,100 @@ fn init_compact_claude_and_codex() {
     assert_eq!(p.snapshot(), before);
 }
 
+/// M8.9, волна правок стыков, W7.3: `zam init --agent kimi` и ссылки. `config.toml` — ссылка на
+/// файл (общий конфиг в репозитории настроек): записана цель, ссылка осталась ссылкой, копия —
+/// обычный файл рядом со ссылкой. `config.toml.bak-zam` — ссылка на чужой файл: через неё не
+/// пишется (копия встаёт на место ссылки, чужой файл цел). Висячая ссылка `config.toml` — код 1,
+/// ссылка не заменена обычным файлом, цель не создана. Windows — где ссылки на файлы создаются
+/// без прав администратора (режим разработчика), иначе пропуск.
+#[test]
+fn init_kimi_config_links() {
+    let (url, tok) = start("kimi-links");
+    let p = Proj::new("kimi-links", &url, &tok);
+    let kimi = p.home.join("kimi-home");
+    std::fs::create_dir_all(&kimi).unwrap();
+    let dot = p.home.join("dotfiles");
+    std::fs::create_dir_all(&dot).unwrap();
+    let real = dot.join("kimi.toml");
+    let mine = "default_model = \"k3\"\n";
+    std::fs::write(&real, mine).unwrap();
+    let cfg = kimi.join("config.toml");
+    if !symlink_file(&real, &cfg) {
+        return;
+    }
+    let victim = p.home.join("victim.txt");
+    std::fs::write(&victim, "чужое").unwrap();
+    let bak = kimi.join("config.toml.bak-zam");
+    assert!(symlink_file(&victim, &bak));
+    let o = init_kimi(&p, &kimi, &["--yes"], "");
+    ok(&o);
+    let is_link = |q: &Path| {
+        std::fs::symlink_metadata(q)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    };
+    assert!(is_link(&cfg), "config.toml осталась ссылкой");
+    let text = std::fs::read_to_string(&real).unwrap();
+    assert!(text.starts_with(mine), "{text}");
+    assert!(text.contains("zam hook prompt --agent kimi"), "{text}");
+    // копия — на месте ссылки `.bak-zam`, чужой файл не тронут
+    assert!(!is_link(&bak), "копия — обычный файл, не ссылка");
+    assert_eq!(std::fs::read_to_string(&bak).unwrap(), mine);
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "чужое");
+
+    // висячая ссылка — отказ, ссылка не заменена файлом
+    std::fs::remove_file(&cfg).unwrap();
+    let gone = dot.join("missing.toml");
+    assert!(symlink_file(&gone, &cfg));
+    let o = init_kimi(&p, &kimi, &["--yes"], "");
+    assert_eq!(o.status.code(), Some(1), "{}", out(&o));
+    assert!(err(&o).contains("висячая"), "{}", err(&o));
+    assert!(is_link(&cfg), "ссылка осталась ссылкой");
+    assert!(!gone.exists(), "цель висячей ссылки не создана");
+}
+
+/// M8.9, волна правок стыков, W3 (Unix): `config.toml` Kimi с `api_key` — права 0600; после `zam
+/// init` и после автоподъёма сроков хуком `session-start` у нового файла и у копии — тоже 0600
+/// (копия и временный файл создаются сразу с правами исходного, а не по umask).
+#[cfg(unix)]
+#[test]
+fn init_kimi_keeps_mode_0600() {
+    use std::os::unix::fs::PermissionsExt;
+    let (url, tok) = start("kimi-mode");
+    let p = Proj::new("kimi-mode", &url, &tok);
+    let kimi = p.home.join("kimi-home");
+    std::fs::create_dir_all(&kimi).unwrap();
+    let cfg = kimi.join("config.toml");
+    let key = format!("api_key = \"{}{}\"\n", "sk-test-", "0000");
+    std::fs::write(&cfg, &key).unwrap();
+    std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let mode = |q: &Path| std::fs::metadata(q).unwrap().permissions().mode() & 0o777;
+    let o = init_kimi(&p, &kimi, &["--yes"], "");
+    ok(&o);
+    let bak = kimi.join("config.toml.bak-zam");
+    assert_eq!(mode(&cfg), 0o600, "config.toml после zam init");
+    assert_eq!(mode(&bak), 0o600, "копия после zam init");
+    // старый срок нашей записи — автоподъём на старте сессии (до запросов к серверу)
+    let text = std::fs::read_to_string(&cfg)
+        .unwrap()
+        .replace("timeout = 60", "timeout = 2");
+    std::fs::write(&cfg, &text).unwrap();
+    std::fs::remove_file(&bak).unwrap();
+    let ev = json!({"hook_event_name": "SessionStart", "session_id": "s-mode",
+                    "cwd": p.repo, "source": "startup"});
+    let mut c = p.cmd();
+    c.env(zam_core::KIMI_HOME_ENV, &kimi)
+        .args(["hook", "session-start", "--agent", "kimi"])
+        .write_stdin(ev.to_string());
+    let o = c.output().unwrap();
+    assert!(o.status.success(), "{}", err(&o));
+    let now = std::fs::read_to_string(&cfg).unwrap();
+    assert!(!now.contains("timeout = 2\n"), "срок поднят: {now}");
+    assert_eq!(mode(&cfg), 0o600, "config.toml после автоподъёма");
+    assert_eq!(mode(&bak), 0o600, "копия после автоподъёма");
+}
+
 /// M8.5 §3 п. 2: Kimi Code — `max_input_size` модели `default_model` в пользовательском
 /// `config.toml` только с явным согласием: без `--yes` — отдельный вопрос (хуки записаны, порог —
 /// нет при отказе; при согласии — записан), с копией `config.toml.bak-zam`; нет `default_model` —

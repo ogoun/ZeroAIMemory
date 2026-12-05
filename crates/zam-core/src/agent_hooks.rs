@@ -57,15 +57,23 @@ pub const POST_TOOL_FAILURE_HOOK_TIMEOUT_S: u32 = 30;
 /// `SessionEnd`).
 pub const CHECKPOINT_HOOK_TIMEOUT_S: u32 = 60;
 /// Срок `checkpoint` на `SessionEnd` у Codex, с: по документации Codex срок этого события не
-/// больше 3 с — больший агент не примет. Единственный срок, который `zam init` опускает
+/// больше 3 с — больший агент не примет. Срок с пределом агента `zam init` опускает до предела
 /// ([`HookAgent::max_timeout_s`]), а не только поднимает.
 pub const CODEX_SESSION_END_HOOK_TIMEOUT_S: u32 = 3;
+/// Потолок `SessionEnd` у Claude Code, с: хуки события делят бюджет 1,5 с, больший `timeout`
+/// записи поднимает его не выше 60 с (code.claude.com/docs/en/hooks, сверено 2026-12-05) —
+/// [`HookAgent::max_timeout_s`]; «пол» таблицы [`CHECKPOINT_HOOK_TIMEOUT_S`] не выше потолка.
+pub const CLAUDE_SESSION_END_MAX_TIMEOUT_S: u32 = 60;
 /// `pre-tool` и `post-tool` успеха — локально, без сети (бюджет 50 мс), с: срок — запас на
 /// запуск процесса на занятой машине.
 pub const LOCAL_HOOK_TIMEOUT_S: u32 = 30;
 /// Срок записи хука без поля `timeout`, мс, когда умолчание агента для события неизвестно
-/// ([`HookAgent::default_timeout_ms`] — `None`): наименьшее известное умолчание агентов (Kimi
-/// Code — 30 с) **[решение исполнителя M8.7]**.
+/// ([`HookAgent::default_timeout_ms`] — `None`, `EntryTimeout::known` — `false`). У каждого
+/// события таблиц [`CLAUDE_HOOKS`], [`CODEX_HOOKS`], [`KIMI_HOOKS`] умолчание известно, а сверка
+/// и подъём сроков идут только по парам таблицы: сейчас ветка недостижима. Это защита на случай
+/// нового события в таблице без записанного умолчания агента: срок такой записи считается 30 с,
+/// подъём её не трогает (`HookAgent::raise_to`), `zam init` ставит «пол» таблицы
+/// **[решение исполнителя M8.7; описание уточнено в волне правок стыков M8.9]**.
 pub const UNKNOWN_DEFAULT_TIMEOUT_MS: u64 = 30_000;
 
 /// Хук `zam` у агента: событие агента, команда `zam hook <kind>` и срок у агента, с.
@@ -166,7 +174,7 @@ pub struct EntryTimeout {
     /// [`UNKNOWN_DEFAULT_TIMEOUT_MS`].
     pub ms: u64,
     /// Срок известен: явный или умолчание агента известно. `false` — принят
-    /// [`UNKNOWN_DEFAULT_TIMEOUT_MS`] (на деле может быть и больше).
+    /// [`UNKNOWN_DEFAULT_TIMEOUT_MS`] (событие вне таблицы агента; у событий таблицы не бывает).
     pub known: bool,
 }
 
@@ -202,12 +210,20 @@ impl HookAgent {
     }
 
     /// Наибольший срок, который агент принимает у хука `zam hook <kind>` на событии `event`, с:
-    /// `SessionEnd` у Codex — [`CODEX_SESSION_END_HOOK_TIMEOUT_S`] (предел самого агента; `zam
-    /// init` опускает до него и прежнюю запись больше); у прочих — `None` (предела нет, сроки
+    /// `SessionEnd` у Codex — [`CODEX_SESSION_END_HOOK_TIMEOUT_S`], у Claude Code —
+    /// [`CLAUDE_SESSION_END_MAX_TIMEOUT_S`] (пределы самих агентов; `zam init` опускает до него и
+    /// прежнюю запись больше, хук не ждёт дольше предела); у прочих — `None` (предела нет, сроки
     /// только поднимаются).
     pub fn max_timeout_s(self, event: &str, kind: &str) -> Option<u32> {
-        (self == HookAgent::Codex && event == "SessionEnd" && kind == "checkpoint")
-            .then_some(CODEX_SESSION_END_HOOK_TIMEOUT_S)
+        match (self, event, kind) {
+            (HookAgent::Codex, "SessionEnd", "checkpoint") => {
+                Some(CODEX_SESSION_END_HOOK_TIMEOUT_S)
+            }
+            (HookAgent::Claude, "SessionEnd", "checkpoint") => {
+                Some(CLAUDE_SESSION_END_MAX_TIMEOUT_S)
+            }
+            _ => None,
+        }
     }
 
     /// Умолчание агента для записи хука без `timeout` на событии `event`, мс; событие не из
@@ -257,8 +273,10 @@ impl HookAgent {
 
     /// Автоподъём (M8.9 T12): до какого срока, с, хук `session-start` сам поднимает запись
     /// `zam hook <kind>` на событии `event` со сроком `explicit_ms` (`None` — поля `timeout` нет).
-    /// Только вверх ([`TimeoutNeed::Raise`]) и только при известном сроке: запись без `timeout` с
-    /// неизвестным умолчанием агента подъём мог бы опустить — `None` (совет `zam init`).
+    /// Только вверх ([`TimeoutNeed::Raise`]) и только при известном сроке. Запись без `timeout` с
+    /// неизвестным умолчанием агента подъём мог бы опустить — `None`; у пар таблицы умолчание
+    /// всегда известно ([`UNKNOWN_DEFAULT_TIMEOUT_MS`]), так что это защита для будущих событий,
+    /// а не действующая ветка.
     pub fn raise_to(self, event: &str, kind: &str, explicit_ms: Option<u64>) -> Option<u32> {
         let t = self.entry_timeout(event, explicit_ms);
         match self.timeout_need(event, kind, t.ms) {
@@ -266,6 +284,71 @@ impl HookAgent {
             _ => None,
         }
     }
+}
+
+/// Программа команды хука — `zam`: `zam`, `zam.exe` (без учёта регистра), путь к ним, в
+/// кавычках — тоже.
+pub fn is_zam_program(word: &str) -> bool {
+    let w = word.trim().trim_matches('"').trim_matches('\'');
+    let base = w.rsplit(['/', '\\']).next().unwrap_or(w);
+    base == "zam" || base.eq_ignore_ascii_case("zam.exe")
+}
+
+/// Программа строки команды и остаток: путь в кавычках — целиком (и с пробелами), иначе первое
+/// слово. Пустая строка или незакрытая кавычка — `None`.
+fn program_and_rest(command: &str) -> Option<(&str, &str)> {
+    let s = command.trim_start();
+    let q = s.chars().next()?;
+    if q == '"' || q == '\'' {
+        let end = s[1..].find(q)? + 1;
+        return Some((&s[1..end], &s[end + 1..]));
+    }
+    Some(s.split_once(char::is_whitespace).unwrap_or((s, "")))
+}
+
+/// Наша строка хука `zam hook <вид> …` — **одно распознавание** для сверки сроков
+/// `session-start`, автоподъёма и `zam init` (M8.9, волна правок стыков, W7.8: прежде сверка
+/// понимала `zam.exe`, путь и кавычки, а подъём и `zam init` — нет, и совет «нужен `zam init`»
+/// становился вечным). Программа — `zam` ([`is_zam_program`]; путь в кавычках — целиком, и с
+/// пробелами), второе слово — `hook`; итог — вид, третье слово (нет — пустая строка); чужая
+/// команда — `None`.
+pub fn zam_hook_kind(command: &str) -> Option<&str> {
+    let (prog, rest) = program_and_rest(command)?;
+    if !is_zam_program(prog) {
+        return None;
+    }
+    let mut words = rest.split_whitespace();
+    (words.next()? == "hook").then(|| words.next().unwrap_or(""))
+}
+
+/// Наш обработчик exec form (Claude Code: `command` — программа, `args` — слова): программа —
+/// `zam` ([`is_zam_program`]), `args[0]` — `hook`; итог — вид `args[1]` (нет — пустая строка);
+/// иначе `None`. Строка `zam hook …` в `command` — [`zam_hook_kind`].
+pub fn exec_hook_kind<'a>(command: &str, args: &[&'a str]) -> Option<&'a str> {
+    (is_zam_program(command) && args.first() == Some(&"hook"))
+        .then(|| args.get(1).copied().unwrap_or(""))
+}
+
+/// Наш обработчик JSON настроек Claude Code и `hooks.json` Codex (`command` и `args` обработчика):
+/// программа `command` — `zam` — exec form ([`exec_hook_kind`]), иначе строка `zam hook <вид> …`
+/// ([`zam_hook_kind`]). Итог — вид (нет — пустая строка); чужой обработчик — `None`.
+pub fn handler_hook_kind<'a>(command: &'a str, args: &[&'a str]) -> Option<&'a str> {
+    if is_zam_program(command) {
+        exec_hook_kind(command, args)
+    } else {
+        zam_hook_kind(command)
+    }
+}
+
+/// Наша запись `[[hooks]]` Kimi Code: строка `zam hook <вид> …` ([`zam_hook_kind`]) с ключом
+/// `--agent kimi` (или `--agent=kimi`): без него хук работал бы как хук Claude Code. Итог — вид
+/// (нет — пустая строка); иначе `None`.
+pub fn kimi_hook_kind(command: &str) -> Option<&str> {
+    let kind = zam_hook_kind(command)?;
+    let words: Vec<&str> = command.split_whitespace().collect();
+    let kimi =
+        words.windows(2).any(|w| w == ["--agent", "kimi"]) || words.contains(&"--agent=kimi");
+    kimi.then_some(kind)
 }
 
 #[cfg(test)]
@@ -337,7 +420,85 @@ mod tests {
         assert_eq!(x.max_timeout_s("Stop", "checkpoint"), None);
         for a in [HookAgent::Claude, HookAgent::Kimi] {
             assert_eq!(a.timeout_s("SessionEnd", "checkpoint"), Some(60), "{a:?}");
-            assert_eq!(a.max_timeout_s("SessionEnd", "checkpoint"), None, "{a:?}");
+        }
+        assert_eq!(
+            HookAgent::Kimi.max_timeout_s("SessionEnd", "checkpoint"),
+            None
+        );
+    }
+
+    /// M8.9, волна правок стыков, M5: потолок `SessionEnd` у Claude Code — 60 с (документация
+    /// Claude Code: бюджет 1,5 с поднимается сроком записи до 60 с); «пол» не выше потолка — нет
+    /// вечной строки «старый срок» у записи с потолком; запись выше потолка опускает `zam init`.
+    #[test]
+    fn claude_session_end_cap() {
+        let c = HookAgent::Claude;
+        assert_eq!(CLAUDE_SESSION_END_MAX_TIMEOUT_S, 60);
+        assert_eq!(c.max_timeout_s("SessionEnd", "checkpoint"), Some(60));
+        assert_eq!(c.max_timeout_s("Stop", "checkpoint"), None);
+        let floor = c.timeout_s("SessionEnd", "checkpoint").unwrap();
+        assert!(floor <= CLAUDE_SESSION_END_MAX_TIMEOUT_S);
+        assert_eq!(c.timeout_need("SessionEnd", "checkpoint", 60_000), None);
+        assert_eq!(
+            c.timeout_need("SessionEnd", "checkpoint", 90_000),
+            Some(TimeoutNeed::Lower(60))
+        );
+        // автоподъём выше потолка не идёт: запись с потолком — в порядке
+        assert_eq!(c.raise_to("SessionEnd", "checkpoint", Some(60_000)), None);
+        assert_eq!(c.raise_to("SessionEnd", "checkpoint", Some(90_000)), None);
+    }
+
+    /// W7.8: одно распознавание нашей команды — `zam`, `zam.exe`, путь (и в кавычках с
+    /// пробелами); exec form; у Kimi — ещё `--agent kimi`.
+    #[test]
+    fn our_command_forms() {
+        for (cmd, want) in [
+            ("zam hook prompt --agent kimi", Some("prompt")),
+            ("  zam hook checkpoint", Some("checkpoint")),
+            ("zam.exe hook pre-tool", Some("pre-tool")),
+            ("ZAM.EXE hook pre-tool", Some("pre-tool")),
+            (
+                "/usr/local/bin/zam hook session-start",
+                Some("session-start"),
+            ),
+            (r"C:\tools\zam.exe hook prompt", Some("prompt")),
+            (
+                r#""C:\Program Files\zam\zam.exe" hook prompt --agent kimi"#,
+                Some("prompt"),
+            ),
+            ("'/opt/my tools/zam' hook stop", Some("stop")),
+            ("zam hook", Some("")),
+            ("zam guide", None),
+            ("my-zam hook prompt", None),
+            ("zamx hook prompt", None),
+            (r#""C:\Program Files\zam.exe hook prompt"#, None),
+            ("", None),
+        ] {
+            assert_eq!(zam_hook_kind(cmd), want, "{cmd}");
+        }
+        assert_eq!(exec_hook_kind("zam", &["hook", "prompt"]), Some("prompt"));
+        assert_eq!(exec_hook_kind(r"C:\z\zam.exe", &["hook"]), Some(""));
+        assert_eq!(exec_hook_kind("zam", &["guide"]), None);
+        assert_eq!(exec_hook_kind("node", &["hook", "prompt"]), None);
+        assert_eq!(handler_hook_kind("zam", &["hook", "stop"]), Some("stop"));
+        assert_eq!(handler_hook_kind("zam", &["status"]), None);
+        assert_eq!(
+            handler_hook_kind("zam.exe hook prompt", &[]),
+            Some("prompt")
+        );
+        assert_eq!(handler_hook_kind("node x.js", &["hook"]), None);
+        for (cmd, want) in [
+            ("zam hook prompt --agent kimi", Some("prompt")),
+            (
+                r#""C:\Program Files\zam\zam.exe" hook stop --agent kimi"#,
+                Some("stop"),
+            ),
+            ("zam.exe hook prompt --agent=kimi", Some("prompt")),
+            ("zam hook prompt --agent codex", None),
+            ("zam hook prompt", None),
+            ("my-lint --agent kimi", None),
+        ] {
+            assert_eq!(kimi_hook_kind(cmd), want, "{cmd}");
         }
     }
 

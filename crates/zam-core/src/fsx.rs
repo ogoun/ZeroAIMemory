@@ -67,9 +67,92 @@ pub fn create_dir_all_synced(dir: &Path) -> std::io::Result<()> {
     }
 }
 
+/// Только новый файл `path` (`create_new`: уже есть файл или ссылка, в том числе висячая, —
+/// `AlreadyExists`, по подложенной ссылке не пишется) с правами файла `like` **с самого
+/// создания** — до записи содержимого (M8.9, волна правок стыков, W3): копия и временный файл
+/// `config.toml` Kimi с `api_key` (0600) не бывают читаемыми всем ни мгновения. Unix —
+/// `OpenOptionsExt::mode` при создании (umask только убирает биты), затем права `like` точно
+/// (`fchmod` открытого файла: биты, убранные umask, — как у исходного); Windows — как принято в
+/// проекте: доступ наследуется от каталога, атрибут «только чтение» `like` ставится открытому
+/// файлу (запись идёт через уже открытый дескриптор). `like` нет (исходного файла нет) — права по
+/// умолчанию. Сбой установки прав — файл убирается, ошибка.
+pub fn create_new_like(
+    path: &Path,
+    like: Option<&std::fs::Metadata>,
+) -> std::io::Result<std::fs::File> {
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    if let Some(m) = like {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        o.mode(m.permissions().mode() & 0o7777);
+    }
+    let f = o.open(path)?;
+    if let Some(m) = like
+        && let Err(e) = f.set_permissions(m.permissions())
+    {
+        drop(f);
+        let _ = std::fs::remove_file(path);
+        return Err(e);
+    }
+    Ok(f)
+}
+
+/// Только новый файл `path` с содержимым `bytes` и правами файла `like` с создания
+/// ([`create_new_like`]); сбой записи — файл убран.
+pub fn write_new_like(
+    path: &Path,
+    bytes: &[u8],
+    like: Option<&std::fs::Metadata>,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut f = create_new_like(path, like)?;
+    let res = f.write_all(bytes);
+    drop(f);
+    if res.is_err() {
+        let _ = std::fs::remove_file(path);
+    }
+    res
+}
+
 #[cfg(test)]
 mod durable_tests {
     use super::*;
+
+    /// W3: новый файл — только новым (`AlreadyExists` на занятом имени), права исходного — с
+    /// создания (Unix 0600 → 0600 при umask 022), без исходного — по умолчанию.
+    #[test]
+    fn create_new_like_keeps_mode_and_refuses_existing() {
+        use std::io::Write;
+        let base = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp/zam-core-fsx-like");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let src = base.join("config.toml");
+        std::fs::write(&src, "api_key = 1\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let meta = std::fs::metadata(&src).unwrap();
+        let copy = base.join("config.toml.bak");
+        let mut f = create_new_like(&copy, Some(&meta)).unwrap();
+        f.write_all(b"api_key = 1\n").unwrap();
+        drop(f);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&copy).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        assert_eq!(
+            create_new_like(&copy, Some(&meta)).unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        assert!(create_new_like(&base.join("plain"), None).is_ok());
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn create_dir_all_synced_nested_and_idempotent() {

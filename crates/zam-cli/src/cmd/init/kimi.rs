@@ -9,20 +9,22 @@
 //!   ([`parse_fragment`]): только четыре поля, свои команды `zam hook … --agent kimi`;
 //! - сроки записей фрагмента — не ниже таблицы клиента и прежнего срока нашей записи
 //!   ([`floor_timeouts`], M8.7): старый сервер не опускает их ниже того, что нужно хукам клиента;
-//! - правка — `toml_edit` с сохранением оформления ([`merge`]): наши записи (команда начинается с
-//!   `zam hook ` и содержит `--agent kimi`, [`is_ours`]) заменяются, чужие записи и прочие
-//!   настройки остаются на своих местах и байт в байт; наши записи уже совпадают с фрагментом —
-//!   файл не меняется;
+//! - правка — `toml_edit` с сохранением оформления ([`merge`]): наши записи (команда `zam hook
+//!   <вид> … --agent kimi`, `zam.exe` и путь к `zam` — тоже, [`is_ours`]) заменяются, чужие
+//!   записи и прочие настройки остаются на своих местах и байт в байт; наши записи уже совпадают
+//!   с фрагментом — файл не меняется;
 //! - запись — копия прежнего файла `config.toml.bak-zam` ([`BACKUP_SUFFIX`]), затем временный
-//!   файл и rename ([`write`]); символическая ссылка на `config.toml` — пишется её цель
-//!   ([`write_target`]); BOM и CRLF файла сохраняются;
+//!   файл и rename ([`write`]); копия и временный файл — только новые и с правами прежнего файла
+//!   с самого создания (`zam_core::fsx::create_new_like`; 0600 с `api_key` не становится 0644);
+//!   символическая ссылка на `config.toml` — пишется её цель ([`write_target`]); BOM и CRLF файла
+//!   сохраняются;
 //! - автоподъём сроков хуком `session-start` (M8.9 T12, [`raise_timeouts`]) — то же правило «пола»
 //!   (`HookAgent::raise_to`) без фрагмента сервера и только вверх; запись без `timeout` — по
 //!   умолчанию Kimi (30 с); запись файла и копия — у хука (`hook::raise`).
 use std::path::{Path, PathBuf};
 
 use toml_edit::{ArrayOfTables, DocumentMut, InlineTable, Item, Table, Value};
-use zam_core::agent_hooks::{HookAgent, TimeoutNeed};
+use zam_core::agent_hooks::{self, HookAgent, TimeoutNeed};
 
 use super::merge::Raised;
 
@@ -35,9 +37,11 @@ pub const BACKUP_SUFFIX: &str = ".bak-zam";
 /// UTF-8 BOM.
 const BOM: &str = "\u{feff}";
 
-/// Наша запись: команда начинается с `zam hook ` и содержит `--agent kimi`.
+/// Наша запись: команда `zam hook <вид> … --agent kimi` (`zam.exe`, путь к `zam`, в кавычках —
+/// тоже) — `zam_core::agent_hooks::kimi_hook_kind`, одно распознавание со сверкой сроков и
+/// автоподъёмом (M8.9, волна правок стыков, W7.8).
 pub fn is_ours(command: &str) -> bool {
-    command.trim_start().starts_with("zam hook ") && command.contains("--agent kimi")
+    agent_hooks::kimi_hook_kind(command).is_some()
 }
 
 /// Запись `[[hooks]]` в сравнимом виде.
@@ -221,13 +225,10 @@ fn ours_in(doc: &DocumentMut) -> Result<Vec<Hook>, String> {
     })
 }
 
-/// Команда нашей записи `zam hook <вид> … --agent kimi` ([`is_ours`]): третье слово команды;
-/// чужая запись — `None`.
+/// Команда нашей записи `zam hook <вид> … --agent kimi` ([`is_ours`]); чужая запись или без вида
+/// — `None`.
 fn kind_of(command: &str) -> Option<&str> {
-    command
-        .split_whitespace()
-        .nth(2)
-        .filter(|_| is_ours(command))
+    agent_hooks::kimi_hook_kind(command).filter(|k| !k.is_empty())
 }
 
 /// Пол сроков наших записей (M8.7, `zam init`; как `merge::floor_timeouts` у Claude Code и
@@ -410,32 +411,39 @@ pub fn write_target(path: &Path) -> std::io::Result<PathBuf> {
     }
 }
 
+/// Имя временного файла `zam init` рядом с `config.toml`: `<base>.<pid>.<нс>.tmp` — у каждого
+/// запуска своё (создаётся только новым).
+fn tmp_name(base: &str) -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    format!("{base}.{}.{nanos}.tmp", std::process::id())
+}
+
 /// Запись `config.toml` (`zam init`): был файл — сначала его копия ([`backup_path`]; своим
 /// временным файлом и rename — копия не пишется по ссылке, лежащей на её месте); затем
-/// временный файл рядом с целью ([`write_target`]: ссылка на файл — в её цель) с правами
-/// прежнего и rename (3 попытки через 50 мс), не вышло — запись поверх. Каталог создаётся.
+/// временный файл рядом с целью ([`write_target`]: ссылка на файл — в её цель) и rename (3
+/// попытки через 50 мс), не вышло — запись поверх. Временные файлы — только новые и с правами
+/// прежнего `config.toml` с самого создания, до записи содержимого
+/// (`zam_core::fsx::write_new_like`; M8.9, волна правок стыков, W3): копия файла 0600 с
+/// `api_key` — тоже 0600, а не 0644 по umask. Каталог создаётся.
 pub fn write(path: &Path, text: &str) -> std::io::Result<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir)?;
     let target = write_target(path)?;
-    if target.is_file() {
+    let meta = std::fs::metadata(&target).ok().filter(|m| m.is_file());
+    if let Some(m) = &meta {
         let old = std::fs::read(&target)?;
-        let tmp = dir.join(format!(
-            ".config.toml.bak-zam.zam-init.{}.tmp",
-            std::process::id()
-        ));
-        std::fs::write(&tmp, old)
+        let tmp = dir.join(tmp_name(".config.toml.bak-zam.zam-init"));
+        zam_core::fsx::write_new_like(&tmp, &old, Some(m))
             .and_then(|()| std::fs::rename(&tmp, backup_path(path)))
             .inspect_err(|_| {
                 let _ = std::fs::remove_file(&tmp);
             })?;
     }
     let dir = target.parent().unwrap_or(Path::new("."));
-    let tmp = dir.join(format!(".config.toml.zam-init.{}.tmp", std::process::id()));
-    std::fs::write(&tmp, text.as_bytes())?;
-    if let Ok(m) = std::fs::metadata(&target) {
-        let _ = std::fs::set_permissions(&tmp, m.permissions());
-    }
+    let tmp = dir.join(tmp_name(".config.toml.zam-init"));
+    zam_core::fsx::write_new_like(&tmp, text.as_bytes(), meta.as_ref())?;
     for attempt in 0..3 {
         if std::fs::rename(&tmp, &target).is_ok() {
             return Ok(());
@@ -461,6 +469,16 @@ mod tests {
         assert!(!is_ours("zam hook prompt --agent codex"));
         assert!(!is_ours("my-lint --agent kimi"));
         assert!(!is_ours("zam guide --agent kimi"));
+        // W7.8: `zam.exe`, путь и кавычки — как у сверки сроков хуком
+        assert!(is_ours("zam.exe hook prompt --agent kimi"));
+        assert!(is_ours(
+            r#""C:\Program Files\zam\zam.exe" hook stop --agent kimi"#
+        ));
+        assert!(is_ours("/usr/local/bin/zam hook prompt --agent kimi"));
+        assert_eq!(
+            kind_of(r#""C:\Program Files\zam\zam.exe" hook stop --agent kimi"#),
+            Some("stop")
+        );
     }
 
     #[test]

@@ -128,6 +128,12 @@ pub const LOCAL_BUDGET_MS: u64 = 50;
 /// Запас `timeout_ms` тела `POST /recall` до срока клиента, мс (M8.7 §2.3): сервер отдаёт
 /// собранное раньше, чем хук перестанет ждать ответ.
 pub const RECALL_SLACK_MS: u64 = 100;
+/// Резерв сервера на сборку справки препроцессинга и учёт показа, мс — копия
+/// `zam_server::api::recall::DEEP_RESERVE_MS` (клиент от сервера не зависит; равенство — тест
+/// `deep_reserve_matches_server`). `timeout_ms` тела deep `/recall` — остаток срока клиента минус
+/// он и [`RECALL_SLACK_MS`]: сервер ведёт препроцессинг до `timeout_ms`, а ответ собирает в
+/// резерв — до срока хука (M8.9, волна правок стыков, W1).
+pub const DEEP_RESERVE_MS: u64 = 1000;
 /// Предел журнала хуков: больше — переименование в `hooks.log.1` (§10.3).
 pub const LOG_MAX: u64 = 1024 * 1024;
 /// Предел файла настроек `config.toml`, байт (как у поиска настроек подключения).
@@ -1010,18 +1016,34 @@ pub fn run(kind: Kind, agent: Agent, started: Instant) -> u8 {
 /// `POST /recall` хука (M8.7 §2.3): в теле — `timeout_ms`, остаток срока клиента минус
 /// [`RECALL_SLACK_MS`] (сервер ограничивает его своим `recall.max_timeout_ms`): ответ не будет
 /// частичным только из-за серверного срока `recall.timeout_ms` (2000 мс, у прежних серверов —
-/// 200 мс). Клиент без срока —
-/// тело как есть. Сервер старше M8.7 с пределом поля меньше остатка отвечает 400 про
-/// `timeout_ms` — повтор без поля (сервер соберёт в свой срок, как раньше) и строка в журнал.
+/// 200 мс). Остаток — перед каждой попыткой: повтор после сбоя сети шлёт меньший `timeout_ms`, чем
+/// первая попытка (M8.9, волна правок стыков, W1; повтор с окном меньше `SILENT_MIN` не
+/// начинается, `client::retry`). Клиент без срока — тело как есть. Сервер старше M8.7 с пределом
+/// поля меньше остатка отвечает 400 про `timeout_ms` — повтор без поля (сервер соберёт в свой
+/// срок, как раньше) и строка в журнал.
 pub fn post_recall(env: &Env, client: &Client, body: &Value) -> Result<Value, CliError> {
-    let Some(left) = client.deadline_left() else {
+    post_recall_with(env, client, body, RECALL_SLACK_MS)
+}
+
+/// [`post_recall`] с запасом `slack_ms` между `timeout_ms` и сроком клиента: справке
+/// препроцессинга — [`DEEP_RESERVE_MS`] + [`RECALL_SLACK_MS`] (сервер собирает справку до
+/// `timeout_ms`, а затем ещё собирает ответ).
+pub fn post_recall_with(
+    env: &Env,
+    client: &Client,
+    body: &Value,
+    slack_ms: u64,
+) -> Result<Value, CliError> {
+    if client.deadline_left().is_none() {
         return client.post_json("/recall", body).and_then(read_json);
+    }
+    let timed = || {
+        let left = client.deadline_left().unwrap_or_default().as_millis() as u64;
+        let mut b = body.clone();
+        b["timeout_ms"] = serde_json::json!(left.saturating_sub(slack_ms).max(left / 2).max(1));
+        b
     };
-    let left = left.as_millis() as u64;
-    let mut timed = body.clone();
-    timed["timeout_ms"] =
-        serde_json::json!(left.saturating_sub(RECALL_SLACK_MS).max(left / 2).max(1));
-    match client.post_json("/recall", &timed).and_then(read_json) {
+    match client.post_json_each("/recall", timed).and_then(read_json) {
         Err(e)
             if e.http_status() == Some(400)
                 && e.problem
@@ -1204,6 +1226,13 @@ pub fn shown_title(title: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// M8.9, волна правок стыков, W1: запас `timeout_ms` справки препроцессинга покрывает резерв
+    /// сервера на сборку ответа — копия клиента равна константе сервера.
+    #[test]
+    fn deep_reserve_matches_server() {
+        assert_eq!(DEEP_RESERVE_MS, zam_server::api::recall::DEEP_RESERVE_MS);
+    }
 
     #[test]
     fn flags_layering_project_over_home() {

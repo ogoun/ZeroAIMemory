@@ -64,12 +64,12 @@ fn sha_of(s: &str) -> Option<String> {
 
 /// `HEAD` репозитория над `root` без процесса `git`: `.git/HEAD` — sha (отсоединённый) или
 /// `ref: refs/…` → файл ссылки (в каталоге worktree, затем в общем) или строка `packed-refs`.
-/// Не git, битые файлы или ссылки ещё нет (пустой репозиторий) — `None`.
+/// Не git, битые файлы или ссылки ещё нет (пустой репозиторий) — `None`. `.git` ищется над
+/// настоящим путём `root` ([`super::scan::git_marker`]), как у git: корень за точкой соединения
+/// или символической ссылкой лексически мог лежать в чужом репозитории (M8.9, волна правок
+/// стыков, W7.9).
 pub fn git_head_fast(root: &Path) -> Option<String> {
-    let dot = root
-        .ancestors()
-        .map(|d| d.join(".git"))
-        .find(|p| p.exists())?;
+    let dot = super::scan::git_marker(root)?;
     let gitdir = if dot.is_file() {
         // worktree и подмодуль: `gitdir: <путь>` (относительно каталога файла)
         let line = read_small(&dot)?;
@@ -420,6 +420,33 @@ mod tests {
         // выход за пределы `refs/` — не читается
         std::fs::write(wg.join("HEAD"), "ref: ../../etc/passwd\n").unwrap();
         assert_eq!(git_head_fast(&wt), None);
+    }
+
+    /// M8.9, волна правок стыков, W7.9: корень за точкой соединения (символической ссылкой)
+    /// лексически лежит в репозитории `repo`, а настоящий путь — в репозитории `out`: `HEAD` и
+    /// «в git» — по `out`, как у git (лексически вышел бы `HEAD` чужого `repo`).
+    #[test]
+    fn head_by_real_path_behind_link() {
+        let r = tmp("head-link");
+        let (sha_repo, sha_out) = ("a".repeat(40), "b".repeat(40));
+        for (dir, sha) in [("repo", &sha_repo), ("out", &sha_out)] {
+            let g = r.join(dir).join(".git");
+            std::fs::create_dir_all(&g).unwrap();
+            std::fs::write(g.join("HEAD"), format!("{sha}\n")).unwrap();
+        }
+        let real = r.join("out/proj");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = r.join("repo/link");
+        // на Windows точка соединения создаётся без прав администратора — не вышло — ошибка
+        let linked = super::super::scan::tests::dir_link(&real, &link);
+        assert!(linked || !cfg!(windows), "ссылка каталога не создана");
+        if !linked {
+            eprintln!("SKIP head_by_real_path_behind_link: ссылку создать не удалось");
+            return;
+        }
+        assert_eq!(git_head_fast(&link), Some(sha_out));
+        assert_eq!(git_head_fast(&r.join("repo")), Some(sha_repo));
+        assert!(crate::cmd::refs::in_git(&link));
     }
 
     #[test]

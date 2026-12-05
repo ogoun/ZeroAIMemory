@@ -584,7 +584,7 @@ fn kimi_config_plan(
     Ok(Some(cfg))
 }
 
-/// Метка временных файлов `zam init`: `.<имя>.zam-init.<pid>.tmp`.
+/// Метка временных файлов `zam init`: `.<имя>.zam-init.<pid>.<нс>.tmp`.
 const TMP_MARK: &str = ".zam-init.";
 
 /// Куда на самом деле пишется файл проекта `path` (fix round 4, F1, F3): путь разрешается
@@ -678,10 +678,11 @@ fn drop_local_url(
 }
 
 /// Запись файла проекта (fix round 1, M-5; fix round 3, N-3): `target` — уже разрешённый
-/// [`resolve_in_root`] путь, так что ссылка остаётся ссылкой; временный файл в
-/// каталоге цели с правами прежнего и rename (3 попытки через 50 мс: на Windows файл бывает
-/// занят антивирусом или редактором); не удалось — запись поверх файла. Ею же пишет журнал
-/// изменений `zam changes flush --write` (M8.5).
+/// [`resolve_in_root`] путь, так что ссылка остаётся ссылкой; временный файл в каталоге цели —
+/// только новый и с правами прежнего с самого создания (`zam_core::fsx::write_new_like`; M8.9,
+/// волна правок стыков, W3), затем rename (3 попытки через 50 мс: на Windows файл бывает занят
+/// антивирусом или редактором); не удалось — запись поверх файла. Ею же пишет журнал изменений
+/// `zam changes flush --write` (M8.5).
 pub(crate) fn write_project_file(target: &Path, bytes: &[u8]) -> Result<(), CliError> {
     let fail = |e: std::io::Error| CliError::config(format!("запись {}: {e}", target.display()));
     let dir = target.parent().unwrap_or(Path::new("."));
@@ -690,14 +691,15 @@ pub(crate) fn write_project_file(target: &Path, bytes: &[u8]) -> Result<(), CliE
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("file");
-    let tmp = dir.join(format!(".{name}{TMP_MARK}{}.tmp", std::process::id()));
-    std::fs::write(&tmp, bytes).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        fail(e)
-    })?;
-    if let Ok(m) = std::fs::metadata(target) {
-        let _ = std::fs::set_permissions(&tmp, m.permissions());
-    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    let tmp = dir.join(format!(
+        ".{name}{TMP_MARK}{}.{nanos}.tmp",
+        std::process::id()
+    ));
+    let meta = std::fs::metadata(target).ok().filter(|m| m.is_file());
+    zam_core::fsx::write_new_like(&tmp, bytes, meta.as_ref()).map_err(fail)?;
     for attempt in 0..3 {
         if std::fs::rename(&tmp, target).is_ok() {
             return Ok(());

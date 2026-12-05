@@ -346,9 +346,8 @@ fn porcelain_v2(z: &[u8]) -> (HashSet<String>, Vec<String>) {
 /// символической ссылкой каталога git ищет над целью ссылки, а не над лексическим путём (корень
 /// в `target/tmp` → `E:\…` вне репозитория, а лексически — внутри него).
 fn repo_marker(root: &Path) -> Option<bool> {
-    let real = real_dir(root);
-    let dir = real.ancestors().find(|d| d.join(".git").exists())?;
-    let g = dir.join(".git");
+    let g = git_marker(root)?;
+    let dir = g.parent()?;
     if g.is_dir() {
         return Some(true);
     }
@@ -363,8 +362,21 @@ fn repo_marker(root: &Path) -> Option<bool> {
 
 /// Настоящий путь каталога `root` (`canonicalize`: точки соединения и символические ссылки
 /// разрешены) без префикса `\\?\` Windows ([`plain_path`]); не разрешается — `root` как есть.
+/// Поиск `.git` вверх — только над ним, как у git ([`git_marker`]).
 fn real_dir(root: &Path) -> PathBuf {
     std::fs::canonicalize(root).map_or_else(|_| root.to_path_buf(), plain_path)
+}
+
+/// Ближайший `.git` (каталог или файл worktree) над настоящим путём `root` ([`real_dir`]),
+/// включительно; нет — `None`. Одно место поиска репозитория без процесса `git` — для
+/// [`repo_marker`], `code::auto::git_head_fast` и `refs::in_git` (M8.9, волна правок стыков,
+/// W7.9: лексические предки корня за точкой соединения или символической ссылкой находили чужой
+/// репозиторий, которого git там не видит).
+pub(crate) fn git_marker(root: &Path) -> Option<PathBuf> {
+    real_dir(root)
+        .ancestors()
+        .map(|d| d.join(".git"))
+        .find(|g| g.exists())
 }
 
 /// Путь без префикса `\\?\` Windows, который ставит `canonicalize`: `\\?\C:\…` → `C:\…`,
@@ -653,7 +665,7 @@ fn walk(root: &Path, f: &mut Filter, limit: usize, by_attrs: &mut Vec<String>) -
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Записи через NUL (как `-z`).
@@ -865,8 +877,9 @@ mod tests {
         }
     }
 
-    /// Символическая ссылка (или точка соединения Windows) `link` на каталог `target`.
-    fn dir_link(target: &Path, link: &Path) -> bool {
+    /// Символическая ссылка (или точка соединения Windows — без прав администратора) `link` на
+    /// каталог `target`; помощник и тестов `code::auto`, `refs`, `hook::agent_timeout`.
+    pub(crate) fn dir_link(target: &Path, link: &Path) -> bool {
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(target, link).is_ok()
@@ -923,6 +936,11 @@ mod tests {
         assert!(link.ancestors().any(|d| d.join(".git").is_dir()));
         assert_eq!(repo_marker(&link), Some(false));
         assert_eq!(repo_marker(&base.join("repo")), Some(true));
+        // W7.9: ближайший `.git` — над настоящим путём (его берут и `git_head_fast`, `in_git`)
+        assert_eq!(
+            git_marker(&link),
+            Some(real_dir(&base.join("out")).join(".git"))
+        );
         let s = scan(&link, &CodeConfig::default()).unwrap();
         assert_eq!(paths(&s), ["src/lib.rs"]);
         assert_eq!(s.gitattributes, ["vendor/x.rs"]);

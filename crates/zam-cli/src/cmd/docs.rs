@@ -8,6 +8,12 @@
 //! Печать: `создано: n:<id> <путь>` на заметку, `не импортирован: <имя> — <причина>` на отказ
 //! анализа или записи; `--json` — `{files, created, errors}` (ответы сервера). Ни одной заметки
 //! — код 6 (ввод); старый сервер без признака — код 1 с подсказкой.
+//!
+//! Ожидание ответа (M8.9, волна правок стыков, W4): сервер разбирает файлы анализа подряд, до
+//! `[docs] timeout_ms` (600 с по умолчанию) на файл, и отвечает после всех — `preview` ждётся
+//! `файлов × 600 с + 60 с` ([`preview_wait`]), а не 60 с профиля команд. `commit` документы не
+//! разбирает (только вид вложения), но копирует исходники и пишет заметки всех файлов до ответа —
+//! `файлов × 60 с + 60 с` ([`commit_wait`]).
 use std::collections::HashMap;
 use std::io::{Cursor, Read};
 use std::path::PathBuf;
@@ -21,6 +27,48 @@ use crate::target::Loc;
 
 /// Файлов за раз (как у сервера, M8.6 §2).
 pub const FILES_MAX: usize = 50;
+/// Срок разбора одного документа сервером по умолчанию, мс — копия
+/// `zam_server::config::DOCS_TIMEOUT_MS_DEFAULT` (`[docs] timeout_ms`; клиент от сервера не
+/// зависит, равенство — тест `parse_ms_matches_server`). Сервер с большим `timeout_ms` в
+/// конфигурации клиент не узнаёт: ждёт по умолчанию.
+pub const SERVER_PARSE_MS: u64 = 600_000;
+/// Запас ожидания ответа сверх работы над файлами, мс: приём тела, очередь пула разбора, ответ.
+const WAIT_SPARE_MS: u64 = 60_000;
+/// Ожидание ответа `commit` на файл, мс **[решение исполнителя M8.9]**: разбора нет, но исходник
+/// (до предела вложения, 100 МиБ) копируется в хранилище и пишется заметка — минута на файл
+/// покрывает медленный занятый диск.
+const COMMIT_FILE_MS: u64 = 60_000;
+
+/// Ожидание ответа `preview` для `files` файлов: `files × SERVER_PARSE_MS + WAIT_SPARE_MS`.
+fn preview_wait(files: usize) -> std::time::Duration {
+    wait_for(files, SERVER_PARSE_MS)
+}
+
+/// Ожидание ответа `commit` для `files` файлов: `files × COMMIT_FILE_MS + WAIT_SPARE_MS`.
+fn commit_wait(files: usize) -> std::time::Duration {
+    wait_for(files, COMMIT_FILE_MS)
+}
+
+fn wait_for(files: usize, per_file_ms: u64) -> std::time::Duration {
+    let ms = (files as u64)
+        .saturating_mul(scaled(per_file_ms))
+        .saturating_add(scaled(WAIT_SPARE_MS));
+    std::time::Duration::from_millis(ms)
+}
+
+/// Срок `ms` с тестовой точкой: отладочная сборка или фича `test-hooks` —
+/// `ZAM_TEST_DOCS_WAIT_UNIT_MS` (минута ожидания → столько мс: тест ждёт секунды, а не минуты, в
+/// тех же пропорциях).
+fn scaled(ms: u64) -> u64 {
+    #[cfg(any(feature = "test-hooks", debug_assertions))]
+    if let Some(unit) = std::env::var("ZAM_TEST_DOCS_WAIT_UNIT_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+    {
+        return ms / 60_000 * unit;
+    }
+    ms
+}
 
 pub struct ImportArgs<'a> {
     pub files: &'a [PathBuf],
@@ -87,11 +135,12 @@ pub fn import(ctx: &Ctx, a: &ImportArgs) -> Result<(), CliError> {
     let (len, stream) = body(a.files, &boundary)?;
     let pv = ctx
         .client
-        .send_multipart(
+        .send_multipart_waiting(
             &format!("/spaces/{space}/docs/import/preview"),
             &format!("multipart/form-data; boundary={boundary}"),
             len,
             stream,
+            preview_wait(a.files.len()),
         )
         .and_then(read_json)
         .map_err(|e| {
@@ -124,7 +173,7 @@ pub fn import(ctx: &Ctx, a: &ImportArgs) -> Result<(), CliError> {
         .collect();
     let mut created: Vec<Value> = Vec::new();
     if !items.is_empty() {
-        let c = read_json(ctx.client.post_json(
+        let c = read_json(ctx.client.post_json_waiting(
             &format!("/spaces/{space}/docs/import/commit"),
             &json!({
                 "token": pv["token"],
@@ -132,6 +181,7 @@ pub fn import(ctx: &Ctx, a: &ImportArgs) -> Result<(), CliError> {
                 "attach_original": !a.no_original,
                 "items": items,
             }),
+            commit_wait(items.len()),
         )?)?;
         created = c["created"].as_array().cloned().unwrap_or_default();
         errors.extend(c["errors"].as_array().cloned().unwrap_or_default());
@@ -199,5 +249,17 @@ mod tests {
         assert!(s.contains("filename=\"отчёт.md\""));
         assert!(s.ends_with("# два\r\n--B--\r\n"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// M8.9, волна правок стыков, W4: срок разбора, по которому ждётся `preview`, — умолчание
+    /// сервера `[docs] timeout_ms`; ожидание — по числу файлов (без тестовой точки).
+    #[test]
+    fn parse_ms_matches_server() {
+        assert_eq!(SERVER_PARSE_MS, zam_server::config::DOCS_TIMEOUT_MS_DEFAULT);
+        if std::env::var_os("ZAM_TEST_DOCS_WAIT_UNIT_MS").is_none() {
+            assert_eq!(preview_wait(1).as_secs(), 660);
+            assert_eq!(preview_wait(50).as_secs(), 50 * 600 + 60);
+            assert_eq!(commit_wait(3).as_secs(), 3 * 60 + 60);
+        }
     }
 }
