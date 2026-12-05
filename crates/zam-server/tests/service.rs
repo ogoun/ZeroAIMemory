@@ -10,11 +10,33 @@ use zam_server::service::{self, systemd};
 
 const BIN: &str = env!("CARGO_BIN_EXE_zam-server");
 
+/// Пустой каталог теста `<репозиторий>/.tmp/test-tmp/zam-server/service-<name>` (пересоздаётся).
+/// Не под `target`: каталог сборки бывает ссылкой (junction на другой диск), а `service install`
+/// на Windows и с `--print` делает предпроверку прав §10.1 — корень установки-ссылку она
+/// отказывает (M8.10 T4); тест от этого зависеть не должен.
 fn dir(name: &str) -> PathBuf {
-    let d = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("service-{name}"));
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .expect("корень репозитория");
+    let d = root
+        .join(".tmp")
+        .join("test-tmp")
+        .join("zam-server")
+        .join(format!("service-{name}"));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     d
+}
+
+/// Копия `zam-server` в каталоге установки `<d>/inst` (не ссылка): `service install` берёт
+/// каталог установки по пути exe.
+fn installed_bin(d: &Path) -> PathBuf {
+    let inst = d.join("inst");
+    std::fs::create_dir_all(&inst).unwrap();
+    let exe = inst.join(Path::new(BIN).file_name().unwrap());
+    std::fs::copy(BIN, &exe).unwrap();
+    exe
 }
 
 /// Конфиг с `qdrant.shutdown_flush_wait_ms = wait_ms` и каталогом данных в `d`.
@@ -46,7 +68,12 @@ fn unit_for(cfg_path: &Path) -> String {
 }
 
 fn zam(args: &[&str]) -> std::process::Output {
-    let mut cmd = Command::new(BIN);
+    zam_at(Path::new(BIN), args)
+}
+
+/// [`zam`] исполняемым файлом `bin`.
+fn zam_at(bin: &Path, args: &[&str]) -> std::process::Output {
+    let mut cmd = Command::new(bin);
     cmd.args(args);
     // ZAM_* окружения (разработчика, `ZAM_REQUIRE_ML` в CI) — ключи конфигурации сервера
     for (k, _) in std::env::vars_os() {
@@ -59,10 +86,12 @@ fn zam(args: &[&str]) -> std::process::Output {
 
 /// `TimeoutStopSec` — по `qdrant.shutdown_flush_wait_ms` конфига (R4): 94 с при 14 000,
 /// 140 с при 60 000, не меньше 90 с. На Linux — через `service install --print`, на Windows
-/// `--print` показывает параметры SCM с тем же таймаутом `Preshutdown`.
+/// `--print` показывает параметры SCM с тем же таймаутом `Preshutdown`. Установка — копия exe в
+/// каталоге теста: каталог сборки может быть ссылкой.
 #[test]
 fn systemd_unit_timeout_from_config() {
     let d = dir("timeout");
+    let bin = installed_bin(&d);
     for (wait, secs) in [(14_000u64, 94u64), (60_000, 140), (0, 90), (10_500, 91)] {
         let c = config(&d, wait);
         let unit = unit_for(&c);
@@ -70,13 +99,16 @@ fn systemd_unit_timeout_from_config() {
             unit.lines().any(|l| l == format!("TimeoutStopSec={secs}")),
             "{wait}: {unit}"
         );
-        let out = zam(&[
-            "service",
-            "install",
-            "--print",
-            "--config",
-            c.to_str().unwrap(),
-        ]);
+        let out = zam_at(
+            &bin,
+            &[
+                "service",
+                "install",
+                "--print",
+                "--config",
+                c.to_str().unwrap(),
+            ],
+        );
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(
             out.status.success(),
@@ -114,6 +146,8 @@ fn systemd_unit_timeout_from_config() {
             );
         }
     }
+    // копия exe — сотни МБ отладочной сборки
+    let _ = std::fs::remove_dir_all(d.join("inst"));
     assert_eq!(
         service::stop_timeout(60_000),
         Duration::from_secs(140),
