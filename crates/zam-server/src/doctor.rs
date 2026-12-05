@@ -17,8 +17,11 @@
 //! `error` (и отказ `--fix`), 2 — конфигурация не прочитана (`main.rs`).
 //!
 //! **Проверки:** `data_dir` (каталог, лок, признаки незавершённого восстановления и отката,
-//! копии, остатки сборки), `disk` (свободное место тома), `db:system` и `db:<user>` (открытие,
-//! `quick_check`, версия, суммы, сверка схемы, FTS5, `-wal`/`-shm` без базы, копии `bak-v*`),
+//! копии, остатки сборки), права установки у службы (M8.10 §10.2: Windows — `acl:install`,
+//! `acl:config`, `acl:data`, `acl:models`, `acl:backups`, `acl:key`; Linux — `perm:install`,
+//! `perm:config`, `perm:data`; не служба — `info`), `disk` (свободное место тома), `db:system`
+//! и `db:<user>` (открытие, `quick_check`, версия, суммы, сверка схемы, FTS5, `-wal`/`-shm` без
+//! базы, копии `bak-v*`),
 //! `vault_key`, `qdrant`, `models`, `backup` (условие `no_recent_backup`), по пользователю —
 //! `blobs:<user>`, `links:<user>`, `check:<user>`.
 
@@ -113,12 +116,19 @@ impl Report {
 }
 
 /// Режимы `doctor`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DoctorOpts {
-    /// `integrity_check` вместо `quick_check`, SHA-256 моделей.
+    /// `integrity_check` вместо `quick_check`, SHA-256 моделей; обход дерева в `acl:*`.
     pub full: bool,
     /// Безопасные исправления на остановленном сервере.
     pub fix: bool,
+    /// Файл конфигурации (`--config`) — для `acl:config`/`perm:config` (M8.10 §10.2).
+    pub config: Option<PathBuf>,
+    /// Каталог установки (каталог exe) — для `acl:install`/`perm:install`.
+    pub install_dir: Option<PathBuf>,
+    /// Установленная служба этого exe (SCM или юнит systemd, `service::installed_for`); `None` —
+    /// не служба: проверки прав пропускаются строкой `info`.
+    pub service: Option<String>,
 }
 
 /// Отказ `doctor`.
@@ -189,7 +199,9 @@ pub async fn run(
     if lock.is_some() {
         fix(cfg, now, &mut fixes).await;
     }
-    if data_dir(cfg, lock.is_some(), &mut out) {
+    let has_data = data_dir(cfg, lock.is_some(), &mut out);
+    perms(cfg, &opts, &mut out);
+    if has_data {
         disk(root, &mut out);
         let sys = root.join("system.db");
         let users = user_dbs(root);
@@ -234,6 +246,135 @@ pub async fn run(
         warnings,
         ms: t0.elapsed().as_millis(),
     })
+}
+
+// ---------- права установки (M8.10 §10.2) ----------
+
+/// Права установки службы: Windows — `acl:*` (`service::lockdown::check`), Linux от root —
+/// `perm:*` (проверки помощника обновления). Не служба (`opts.service` — `None`) — одна строка
+/// `info` «не служба — пропуск»; Linux не от root — `info` «не от root — пропуск».
+fn perms(cfg: &ServerConfig, opts: &DoctorOpts, out: &mut Out) {
+    let code = if cfg!(windows) {
+        "acl:install"
+    } else {
+        "perm:install"
+    };
+    let (Some(name), Some(install)) = (&opts.service, &opts.install_dir) else {
+        out.push(
+            Level::Info,
+            code,
+            "не служба — пропуск: права установки проверяются у службы, поставленной \
+             zam-server service install",
+            json!({}),
+        );
+        return;
+    };
+    #[cfg(windows)]
+    acl_checks(cfg, opts, name, install, out);
+    #[cfg(not(windows))]
+    perm_checks(cfg, opts, name, install, out);
+}
+
+/// Windows (§10.2): чужая запись или недоверенный владелец — `error`, чужое чтение конфигурации,
+/// данных, копий и ключа — `warn`; часть без замечаний — `ok`.
+#[cfg(windows)]
+fn acl_checks(cfg: &ServerConfig, opts: &DoctorOpts, name: &str, install: &Path, out: &mut Out) {
+    use crate::service::lockdown;
+    let config = opts
+        .config
+        .clone()
+        .unwrap_or_else(|| install.join("config.toml"));
+    let config = crate::service::absolute_in(install, &config);
+    let targets = lockdown::targets(install, &config, cfg);
+    let findings = lockdown::check(&targets, opts.full);
+    let fix = lockdown::write_text(
+        &install.join(crate::update::apply::exe_name()),
+        &config,
+        name,
+    );
+    for t in &targets {
+        let code = t.part.code();
+        let mine: Vec<&lockdown::Finding> = findings.iter().filter(|f| f.part == t.part).collect();
+        if mine.is_empty() {
+            let (level, text) = if t.path.exists() {
+                (Level::Ok, "запись — только SYSTEM и администраторам")
+            } else {
+                (Level::Info, "нет")
+            };
+            out.push(
+                level,
+                code,
+                format!("{} {}: {text}", t.part.noun(), t.path.display()),
+                json!({ "path": t.path }),
+            );
+        }
+        for f in mine {
+            out.push(
+                if f.error { Level::Error } else { Level::Warn },
+                code,
+                format!("{}: {}", f.path.display(), f.text),
+                json!({ "path": f.path }),
+            );
+        }
+    }
+    if findings.iter().any(|f| f.error) {
+        out.push(Level::Info, "acl:install", fix, json!({}));
+    }
+}
+
+/// Linux от root (§10.2 **[решение исполнителя M8.10]**): проверки помощника обновления —
+/// установка, `zam-server` и конфигурация принадлежат root и закрыты на запись группе и прочим
+/// (`fsowner::check_root_owned`, с каталогами пути), каталог данных — не root и пользователя
+/// службы (`fsowner::check_data_dir_owner`).
+#[cfg(not(windows))]
+fn perm_checks(cfg: &ServerConfig, opts: &DoctorOpts, name: &str, install: &Path, out: &mut Out) {
+    use crate::update::fsowner;
+    if !fsowner::is_root() {
+        out.push(
+            Level::Info,
+            "perm:install",
+            "не от root — пропуск: права установки службы проверяет doctor от root (sudo)",
+            json!({}),
+        );
+        return;
+    }
+    let mut push = |code: &str, path: &Path, r: Result<(), String>| match r {
+        Ok(()) => out.push(
+            Level::Ok,
+            code,
+            format!("{}: как требует помощник обновления", path.display()),
+            json!({ "path": path }),
+        ),
+        Err(e) => out.push(Level::Error, code, e, json!({ "path": path })),
+    };
+    #[cfg(unix)]
+    {
+        let exe = install.join(crate::update::apply::exe_name());
+        push(
+            "perm:install",
+            install,
+            fsowner::check_root_owned(install).and_then(|()| fsowner::check_root_owned(&exe)),
+        );
+        let config = opts
+            .config
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("/etc/zeroaimemory/config.toml"));
+        let config = std::path::absolute(&config).unwrap_or(config);
+        push("perm:config", &config, fsowner::check_root_owned(&config));
+    }
+    let data = crate::service::absolute_in(install, &cfg.data_dir);
+    #[cfg(unix)]
+    let user = crate::service::systemd::service_user(name);
+    #[cfg(not(unix))]
+    let user = {
+        let _ = (name, opts);
+        None
+    };
+    push(
+        "perm:data",
+        &data,
+        fsowner::check_data_dir_owner(&data, user),
+    );
 }
 
 // ---------- каталог и диск ----------

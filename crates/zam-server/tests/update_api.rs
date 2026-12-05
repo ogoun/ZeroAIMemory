@@ -1173,9 +1173,10 @@ fn job_files_roundtrip() {
 /// кнопка, без него — причина с полной командой `service install` (помощнику нужен `--config`).
 #[test]
 fn detect_mode_console_and_windows() {
+    let cfg = zam_server::config::ServerConfig::default();
     // под systemd (стенд Linux, `INVOCATION_ID`) консольный режим теста не проверить
     if std::env::var_os("INVOCATION_ID").is_none() {
-        let m = job::detect_mode(&zam_server::RunMode::Console, &job::Setup::default());
+        let m = job::detect_mode(&zam_server::RunMode::Console, &job::Setup::default(), &cfg);
         assert_eq!(m.kind, ModeKind::Console);
         assert!(!m.can_apply && m.service.is_none());
         assert!(m.reason.unwrap().contains("zam-server update apply"));
@@ -1187,7 +1188,7 @@ fn detect_mode_console_and_windows() {
         config: Some(r"C:\ZeroAIMemory\config.toml".into()),
         ..job::Setup::default()
     };
-    let m = job::detect_mode(&svc, &with_config);
+    let m = job::detect_mode(&svc, &with_config, &cfg);
     assert_eq!(m.kind, ModeKind::Windows);
     assert_eq!(m.service.as_deref(), Some("zam-test"));
     assert!(m.can_apply && m.reason.is_none());
@@ -1203,6 +1204,7 @@ fn detect_mode_console_and_windows() {
             exe: Some(exe),
             ..job::Setup::default()
         },
+        &cfg,
     );
     assert_eq!(m.kind, ModeKind::Windows);
     assert_eq!(m.service.as_deref(), Some("zam-test"));

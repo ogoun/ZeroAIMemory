@@ -293,7 +293,7 @@ pub async fn run_with(
     service::check_stop_timeout(&mode, state.cfg.qdrant.shutdown_flush_wait_ms).await;
     service::check_update_stop_timeout(
         &mode,
-        state.cfg.update.start_timeout_s,
+        state.cfg.clone(),
         crate::update::job::Setup::running(state.config_file.as_deref()),
     )
     .await;
@@ -331,8 +331,9 @@ pub async fn run_with(
 }
 
 /// Открывает все базы (с миграциями), регистрирует решения M1–M2 в реестре (§11.6),
-/// дожидается разовой перечанковки R1 и возвращает число пользователей. Если токенизатор модели доступен, R1 идёт её точным счётчиком
-/// и порогами под её окно (как у сервера), иначе — приближённым (`ApproxCounter`).
+/// дожидается разовой перечанковки R1 и возвращает число пользователей. Если токенизатор модели
+/// доступен, R1 идёт её точным счётчиком и порогами под её окно (как у сервера), иначе —
+/// приближённым (`ApproxCounter`).
 pub async fn migrate(cfg: ServerConfig) -> anyhow::Result<usize> {
     let dir = zam_store::DataDir::open(&cfg.data_dir)?;
     let tc_cfg = cfg.clone();

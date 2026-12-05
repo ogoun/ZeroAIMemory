@@ -23,7 +23,10 @@
 //!   `request.json` и `status.json` читаются не больше [`FILE_MAX`] байт (ссылка на `/dev/zero`
 //!   или огромный файл не съедает память).
 //! - **Режим запуска** ([`detect_mode`], §5.1): служба Windows (SCM) с `--config` — кнопка
-//!   есть, без него — причина с полной командой `service install`; служба
+//!   есть, без него — причина с полной командой `service install`; установка, данные или
+//!   конфигурация доступны на запись не только администраторам, профиль пользователя, том без
+//!   прав — причина M8.10 §10.3 (`service::lockdown::no_button_reason`, итог кэшируется на
+//!   [`ACL_CACHE`]: страница опрашивает раз в 3 с); служба
 //!   systemd (`INVOCATION_ID` и юнит из `/proc/self/cgroup`, как проверка таймаута остановки) —
 //!   кнопка есть, если установлен помощник (`/etc/systemd/system/<имя>-update.path`), иначе
 //!   причина с полной командой `sudo <exe> service install --name … --user … --config …`
@@ -530,12 +533,52 @@ pub fn quote_arg(s: &str, windows: bool) -> String {
     }
 }
 
-/// Режим запуска процесса `run` (§5.1); `setup` — для команды `service install` в причине.
-/// Проверяет окружение и файлы при каждом вызове: помощник, поставленный `service install` без
-/// перезапуска сервера, виден сразу. Служба Windows без файла конфигурации (`setup.config` —
-/// `None`) — без кнопки: помощнику нужен `--config`; причина — с полной командой
-/// `service install` ([`Setup::install_command`]).
-pub fn detect_mode(run: &RunMode, setup: &Setup) -> Mode {
+/// Срок кэша проверки прав Windows в [`detect_mode`] (M8.10 §10.2) **[решение исполнителя
+/// M8.10]**.
+pub const ACL_CACHE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Причина режима без кнопки по правам Windows (M8.10 §10.2–§10.3) службы `name`: установка
+/// (каталог `setup.exe`), данные `cfg.data_dir`, конфигурация `setup.config`; итог — из кэша на
+/// [`ACL_CACHE`] по этим путям. Нет exe или конфигурации — `None` (проверять нечего). Не
+/// Windows — всегда `None`.
+pub fn acl_reason(setup: &Setup, cfg: &crate::config::ServerConfig, name: &str) -> Option<String> {
+    #[cfg(windows)]
+    {
+        use std::sync::Mutex;
+        use std::time::Instant;
+        type Entry = (Instant, (PathBuf, PathBuf, PathBuf, String), Option<String>);
+        static CACHE: Mutex<Option<Entry>> = Mutex::new(None);
+        let exe_dir = setup.exe.as_deref()?.parent()?.to_path_buf();
+        let config = setup.config.clone()?;
+        let key = (exe_dir, config, cfg.data_dir.clone(), name.to_string());
+        let mut c = CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((at, k, r)) = c.as_ref()
+            && *k == key
+            && at.elapsed() < ACL_CACHE
+        {
+            return r.clone();
+        }
+        let r = crate::service::lockdown::no_button_reason(&key.0, &key.1, cfg, name);
+        *c = Some((Instant::now(), key, r.clone()));
+        r
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (setup, cfg, name);
+        None
+    }
+}
+
+/// Режим запуска процесса `run` (§5.1); `setup` — для команды `service install` в причине,
+/// `cfg` — каталог данных для проверки прав Windows ([`acl_reason`]). Проверяет окружение и
+/// файлы при каждом вызове (права Windows — не чаще [`ACL_CACHE`]): помощник, поставленный
+/// `service install` без перезапуска сервера, виден сразу. Служба Windows без файла
+/// конфигурации (`setup.config` — `None`) — без кнопки: помощнику нужен `--config`; причина — с
+/// полной командой `service install` ([`Setup::install_command`]); установка, данные или
+/// конфигурация открыты на запись — без кнопки с причиной M8.10 §10.3.
+pub fn detect_mode(run: &RunMode, setup: &Setup, cfg: &crate::config::ServerConfig) -> Mode {
     match run {
         RunMode::WindowsService { name } if setup.config.is_none() => Mode {
             kind: ModeKind::Windows,
@@ -546,12 +589,15 @@ pub fn detect_mode(run: &RunMode, setup: &Setup) -> Mode {
                 setup.install_command(ModeKind::Windows, name)
             )),
         },
-        RunMode::WindowsService { name } => Mode {
-            kind: ModeKind::Windows,
-            service: Some(name.clone()),
-            can_apply: true,
-            reason: None,
-        },
+        RunMode::WindowsService { name } => {
+            let reason = acl_reason(setup, cfg, name);
+            Mode {
+                kind: ModeKind::Windows,
+                service: Some(name.clone()),
+                can_apply: reason.is_none(),
+                reason,
+            }
+        }
         RunMode::Console => systemd_mode(setup).unwrap_or_else(|| Mode {
             kind: ModeKind::Console,
             service: None,
@@ -2064,5 +2110,57 @@ mod tests {
         // замок каталога данных с открытием помощника — «не открылся», а не ожидание писателя
         assert_eq!(zam_store::lock_mark_with(&d, open_data_file), None);
         assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+    }
+
+    /// M8.10 §10.2–§10.3: служба Windows, каталог установки доступен на запись «Прошедшим
+    /// проверку» — режим без кнопки с причиной и командой `service install` (exe — в кавычках);
+    /// итог кэшируется: второй вызов в пределах 60 с ACL не читает.
+    #[cfg(windows)]
+    #[test]
+    fn detect_mode_windows_foreign_write_no_button() {
+        use crate::vault::acl;
+        let inst = std::path::absolute(crate::test_util::dir_in_target("job-acl-mode")).unwrap();
+        let me = acl::process_sid().unwrap();
+        acl::protect(
+            &inst,
+            &format!("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{me})(A;OICI;0x1301bf;;;AU)"),
+            false,
+        )
+        .unwrap();
+        let config = inst.join("config.toml");
+        std::fs::write(&config, b"").unwrap();
+        let exe = inst.join("zam-server.exe");
+        let setup = Setup {
+            exe: Some(exe.clone()),
+            config: Some(config.clone()),
+            user: None,
+        };
+        let cfg = crate::config::ServerConfig {
+            data_dir: PathBuf::from("data"),
+            ..crate::config::ServerConfig::default()
+        };
+        let svc = RunMode::WindowsService {
+            name: "zam-test".into(),
+        };
+        let reads = || acl::SD_READS.with(|c| c.get());
+        let m = detect_mode(&svc, &setup, &cfg);
+        assert_eq!(m.kind, ModeKind::Windows);
+        assert!(!m.can_apply);
+        let r = m.reason.unwrap();
+        assert!(
+            r.starts_with(
+                "каталог установки, данных или файл конфигурации доступны на запись не только \
+                 администраторам: выполните в консоли администратора"
+            ) && r.contains(&format!(
+                "\"{}\" service install --name zam-test",
+                exe.display()
+            )),
+            "{r}"
+        );
+        let n = reads();
+        assert!(n > 0);
+        let m2 = detect_mode(&svc, &setup, &cfg);
+        assert_eq!(m2.reason.as_deref(), Some(r.as_str()));
+        assert_eq!(reads(), n, "второй вызов — из кэша, ACL не читается");
     }
 }

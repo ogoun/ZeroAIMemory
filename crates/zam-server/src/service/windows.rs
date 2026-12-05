@@ -87,6 +87,8 @@ pub struct InstallPlan {
     /// Предел запуска по конфигу ([`super::start_limit`]) — для описания `--print`.
     pub start_limit: Duration,
     pub logs_dir: PathBuf,
+    /// Строки прав каталогов «было → стало» (M8.10 §10.1; `--print` — план) — в описание.
+    pub acl: Vec<String>,
 }
 
 impl InstallPlan {
@@ -99,9 +101,14 @@ impl InstallPlan {
         ]
     }
 
-    /// Описание для `--print`: что будет зарегистрировано.
+    /// Описание для `--print`: что будет зарегистрировано; права каталогов — строками
+    /// `права: …` (M8.10 §10.1).
     pub fn describe(&self) -> String {
-        format!(
+        let mut acl = String::new();
+        for l in &self.acl {
+            acl.push_str(&format!("права: {l}\n"));
+        }
+        acl + &format!(
             "служба: {name} ({display})\n\
              binPath: \"{exe}\" service run --config \"{cfg}\"\n\
              запуск: автоматически, учётная запись LocalSystem, тип OwnProcess\n\
@@ -390,6 +397,122 @@ pub fn stopped(name: &str) -> Result<bool, ServiceError> {
         .map_err(|e| scm_err(what, name, e))?;
     let st = s.query_status().map_err(|e| scm_err(what, name, e))?;
     Ok(st.current_state == ServiceState::Stopped)
+}
+
+/// Служба `name` зарегистрирована в SCM (M8.10 §10.2: помощник обновления проверяет права
+/// установки только при установленной службе). Нет такой службы — `false`; прочие ошибки SCM —
+/// `true`: проверка прав не пропускается из-за сбоя запроса.
+pub fn installed(name: &str) -> bool {
+    if validate_name(name).is_err() {
+        return false;
+    }
+    match ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
+        .and_then(|m| m.open_service(name, ServiceAccess::QUERY_STATUS))
+    {
+        Ok(_) => true,
+        Err(e) => os_err(&e) != Some(DOES_NOT_EXIST),
+    }
+}
+
+/// Первое слово командной строки `binPath` службы: путь в кавычках или до пробела.
+fn bin_exe(bin_path: &str) -> &str {
+    let s = bin_path.trim_start();
+    match s.strip_prefix('"') {
+        Some(rest) => rest.split('"').next().unwrap_or(rest),
+        None => s.split(' ').next().unwrap_or(s),
+    }
+}
+
+/// Имя службы SCM, чей `binPath` запускает `exe` (M8.10 §10.2: `doctor acl:*` — только у
+/// установленной службы). Перечисление служб Win32 (`EnumServicesStatusExW`) и их `binPath`
+/// (`QueryServiceConfigW`); не нашлась или SCM недоступен — `None`.
+pub fn installed_for(exe: &Path) -> Option<String> {
+    use windows::Win32::System::Services::{
+        CloseServiceHandle, ENUM_SERVICE_STATUS_PROCESSW, EnumServicesStatusExW, OpenSCManagerW,
+        OpenServiceW, QUERY_SERVICE_CONFIGW, QueryServiceConfigW, SC_ENUM_PROCESS_INFO,
+        SC_MANAGER_CONNECT, SC_MANAGER_ENUMERATE_SERVICE, SERVICE_QUERY_CONFIG, SERVICE_STATE_ALL,
+        SERVICE_WIN32,
+    };
+    use windows::core::PCWSTR;
+    let want = exe.to_string_lossy().to_lowercase();
+    // SAFETY: дескрипторы SCM и служб закрываются CloseServiceHandle; буферы — `u64` (выравнивание
+    // структур), размеры — из первого вызова; строки структур указывают внутрь буферов и
+    // читаются до их освобождения
+    unsafe {
+        let scm = OpenSCManagerW(
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SC_MANAGER_CONNECT | SC_MANAGER_ENUMERATE_SERVICE,
+        )
+        .ok()?;
+        let mut names: Vec<Vec<u16>> = Vec::new();
+        let mut resume = 0u32;
+        loop {
+            let (mut need, mut count) = (0u32, 0u32);
+            let _ = EnumServicesStatusExW(
+                scm,
+                SC_ENUM_PROCESS_INFO,
+                SERVICE_WIN32,
+                SERVICE_STATE_ALL,
+                None,
+                &mut need,
+                &mut count,
+                Some(&mut resume),
+                PCWSTR::null(),
+            );
+            if need == 0 {
+                break;
+            }
+            let mut buf = vec![0u64; (need as usize).div_ceil(8)];
+            let bytes =
+                std::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<u8>(), buf.len() * 8);
+            let r = EnumServicesStatusExW(
+                scm,
+                SC_ENUM_PROCESS_INFO,
+                SERVICE_WIN32,
+                SERVICE_STATE_ALL,
+                Some(bytes),
+                &mut need,
+                &mut count,
+                Some(&mut resume),
+                PCWSTR::null(),
+            );
+            let list = std::slice::from_raw_parts(
+                buf.as_ptr().cast::<ENUM_SERVICE_STATUS_PROCESSW>(),
+                count as usize,
+            );
+            for e in list {
+                let mut w = e.lpServiceName.as_wide().to_vec();
+                w.push(0);
+                names.push(w);
+            }
+            if r.is_ok() || resume == 0 {
+                break;
+            }
+        }
+        let mut found = None;
+        for n in &names {
+            let Ok(h) = OpenServiceW(scm, PCWSTR(n.as_ptr()), SERVICE_QUERY_CONFIG) else {
+                continue;
+            };
+            let mut need = 0u32;
+            let _ = QueryServiceConfigW(h, None, 0, &mut need);
+            let mut buf = vec![0u64; (need as usize).div_ceil(8).max(1)];
+            let cfg = buf.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>();
+            let ok = QueryServiceConfigW(h, Some(cfg), (buf.len() * 8) as u32, &mut need).is_ok();
+            let _ = CloseServiceHandle(h);
+            if !ok || (*cfg).lpBinaryPathName.is_null() {
+                continue;
+            }
+            let bin = (*cfg).lpBinaryPathName.to_string().unwrap_or_default();
+            if bin_exe(&bin).to_lowercase() == want {
+                found = Some(String::from_utf16_lossy(&n[..n.len() - 1]));
+                break;
+            }
+        }
+        let _ = CloseServiceHandle(scm);
+        found
+    }
 }
 
 pub fn status(name: &str) -> Result<(), ServiceError> {
@@ -840,9 +963,22 @@ mod tests {
             timeout: super::super::stop_timeout(14_000),
             start_limit: super::super::start_limit(900),
             logs_dir: PathBuf::from(r"C:\ZeroAIMemory\data\logs"),
+            acl: vec![r"каталог установки C:\ZeroAIMemory: уже закрыт, обход не нужен".into()],
         };
         let d = p.describe();
+        assert!(
+            d.starts_with(r"права: каталог установки C:\ZeroAIMemory: уже закрыт"),
+            "{d}"
+        );
         assert!(d.contains("пределы: запуск 1800 с"), "{d}");
+        // первое слово binPath — путь exe (в кавычках или до пробела)
+        assert_eq!(
+            bin_exe(r#""C:\Program Files\Z\zam-server.exe" service run --config "C:\c.toml""#),
+            r"C:\Program Files\Z\zam-server.exe"
+        );
+        assert_eq!(bin_exe(r"C:\Windows\x.exe -k netsvcs"), r"C:\Windows\x.exe");
+        assert!(installed_for(Path::new(r"C:\нет\zam-server.exe")).is_none());
+        assert!(!installed("zam-server-test-not-registered"));
         assert!(
             d.contains(r#"binPath: "C:\ZeroAIMemory\zam-server.exe" service run --config "C:\ZeroAIMemory\config.toml""#),
             "{d}"

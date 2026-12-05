@@ -4,7 +4,8 @@
 //! `zam-server service run` ([`windows`]), под systemd — обычный `serve` из юнита
 //! ([`systemd`]). Все пути остановки ведут в общий сигнал сервера ([`crate::ShutdownSignal`]).
 //! Таймаут остановки службы — одна величина [`stop_timeout`] для юнита, SCM и проверки при
-//! старте (R4, §4.3).
+//! старте (R4, §4.3). Права каталогов установки, данных и `config.toml` на Windows —
+//! `lockdown` (M8.10 §10: `service install`, `doctor acl:*`, режим без кнопки обновления).
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -12,6 +13,8 @@ use std::time::Duration;
 use crate::RunMode;
 use crate::config::{CliOverrides, ServerConfig};
 
+#[cfg(windows)]
+pub mod lockdown;
 pub mod systemd;
 #[cfg(windows)]
 pub mod windows;
@@ -186,17 +189,19 @@ pub async fn check_stop_timeout(mode: &RunMode, shutdown_flush_wait_ms: u64) {
 /// Проверка срока остановки юнита помощника обновления при старте (Linux; служба systemd с
 /// поставленным помощником, `job::detect_mode`): `TimeoutStopUSec` юнита `<имя>-update.service`
 /// меньше нужного — WARN [`update_stop_warning`] с полной командой `service install` (`setup` —
-/// процесса). Не служба systemd, помощника нет — проверки нет; срок не узнать — DEBUG.
+/// процесса, `cfg` — конфигурация сервера). Не служба systemd, помощника нет — проверки нет;
+/// срок не узнать — DEBUG.
 pub async fn check_update_stop_timeout(
     mode: &RunMode,
-    start_timeout_s: u64,
+    cfg: std::sync::Arc<ServerConfig>,
     setup: crate::update::job::Setup,
 ) {
     use crate::update::job::{self, ModeKind};
     let mode = mode.clone();
+    let start_timeout_s = cfg.update.start_timeout_s;
     // `systemctl show` не задерживает старт дольше [`PROBE_TIMEOUT`]
     let task = tokio::task::spawn_blocking(move || {
-        let m = job::detect_mode(&mode, &setup);
+        let m = job::detect_mode(&mode, &setup, &cfg);
         let name = m
             .service
             .filter(|_| m.kind == ModeKind::Systemd && m.can_apply)?;
@@ -259,6 +264,20 @@ pub fn validate_name(name: &str) -> Result<(), ServiceError> {
         Err(ServiceError::usage(format!(
             "недопустимое имя службы «{name}»: латиница, цифры и _ . - @, до 80 символов"
         )))
+    }
+}
+
+/// Имя установленной службы, которая запускает `exe` (M8.10 §10.2: проверки прав `doctor`
+/// `acl:*`/`perm:*` — только у службы): Windows — служба SCM с этим exe в `binPath`, прочие —
+/// юнит `/etc/systemd/system/<имя>.service` с `ExecStart=<exe> serve`. Не нашлась — `None`.
+pub fn installed_for(exe: &Path) -> Option<String> {
+    #[cfg(windows)]
+    {
+        windows::installed_for(exe)
+    }
+    #[cfg(not(windows))]
+    {
+        systemd::unit_for_exe(exe)
     }
 }
 
@@ -350,19 +369,33 @@ pub fn install(a: InstallArgs) -> Result<(), ServiceError> {
     let data_dir = absolute_in(&exe_dir, &cfg.data_dir);
     #[cfg(windows)]
     {
-        let plan = windows::InstallPlan {
+        // M8.10 §10.1: права каталогов установки, данных и config.toml — до регистрации
+        // службы; предпроверки — до любых изменений, `--print` — план без изменений
+        let targets = lockdown::targets(&exe_dir, &config, &cfg);
+        let mut plan = windows::InstallPlan {
             name: a.name,
             exe,
             config,
             timeout,
             start_limit: start_limit(cfg.update.start_timeout_s),
             logs_dir: data_dir.join("logs"),
+            acl: Vec::new(),
         };
         if a.print {
+            plan.acl = lockdown::apply(&targets, true)?;
             print!("{}", plan.describe());
             return Ok(());
         }
-        windows::install(&plan)
+        if !crate::vault::acl::is_elevated() {
+            return Err(ServiceError::denied(
+                "service install: нужны права администратора — запустите PowerShell или cmd «от \
+                 имени администратора»",
+            ));
+        }
+        plan.acl = lockdown::apply(&targets, false)?;
+        windows::install(&plan)?;
+        println!("{}", lockdown::closed_text(&targets));
+        Ok(())
     }
     #[cfg(not(windows))]
     {

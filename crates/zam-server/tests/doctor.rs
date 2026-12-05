@@ -101,9 +101,16 @@ async fn fixture(name: &str) -> Fx {
 }
 
 async fn doctor(cfg: &ServerConfig, fix: bool) -> Report {
-    run(cfg, DoctorOpts { full: false, fix }, None)
-        .await
-        .unwrap()
+    run(
+        cfg,
+        DoctorOpts {
+            fix,
+            ..DoctorOpts::default()
+        },
+        None,
+    )
+    .await
+    .unwrap()
 }
 
 /// Есть строка уровня `level` с кодом `code`, текст которой содержит `needle`.
@@ -191,7 +198,7 @@ async fn doctor_clean_ok() {
         &f.cfg,
         DoctorOpts {
             full: true,
-            fix: false,
+            ..DoctorOpts::default()
         },
         None,
     )
@@ -308,8 +315,8 @@ async fn doctor_fix_refuses_running_server() {
     let e = run(
         &cfg,
         DoctorOpts {
-            full: false,
             fix: true,
+            ..DoctorOpts::default()
         },
         None,
     )
@@ -761,4 +768,207 @@ async fn doctor_exit_codes() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(String::from_utf8_lossy(&out.stderr).contains("конфигурация не прочитана"));
+}
+
+/// Каталог теста `<repo>/target/test-tmp/zam-server/<name>` (пересоздаётся), полный путь.
+fn fresh_dir(name: &str) -> PathBuf {
+    let d = std::path::absolute(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/test-tmp/zam-server"),
+    )
+    .unwrap()
+    .join(name);
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+/// Строка уровня `level` с кодом `code` о пути `path`, текст которой содержит `needle`.
+fn about(r: &Report, level: Level, code: &str, path: &Path, needle: &str) -> bool {
+    r.of(code).any(|c| {
+        c.level == level
+            && c.data["path"].as_str() == Some(path.to_str().unwrap())
+            && c.text.contains(needle)
+    })
+}
+
+/// M8.10 §10.2 (F8): не служба — права установки не проверяются, одна строка `info`
+/// «не служба — пропуск» (прежние проверки без ошибок остаются без ошибок).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn doctor_perms_skipped_without_service() {
+    let d = fresh_dir("dr-no-service");
+    let cfg = ServerConfig {
+        data_dir: d.join("data"),
+        ..ServerConfig::default()
+    };
+    std::fs::create_dir_all(&cfg.data_dir).unwrap();
+    let r = doctor(&cfg, false).await;
+    let code = if cfg!(windows) {
+        "acl:install"
+    } else {
+        "perm:install"
+    };
+    let lines: Vec<_> = r.of(code).collect();
+    assert_eq!(lines.len(), 1, "{}", r.text());
+    assert_eq!(lines[0].level, Level::Info);
+    assert!(
+        lines[0].text.starts_with("не служба — пропуск"),
+        "{}",
+        r.text()
+    );
+    assert!(
+        !r.checks
+            .iter()
+            .any(|c| c.code.starts_with("acl:") && c.code != code)
+    );
+}
+
+/// M8.10 §10.2, F28: служба Windows — чужая запись (каталог данных, `*.dll`, файл в `qdrant\`)
+/// — `error`, чужое чтение конфигурации — `warn`; каждая часть — своим кодом `acl:*`.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn doctor_acl_codes() {
+    use zam_server::vault::acl;
+    let d = fresh_dir("dr-acl");
+    let inst = d.join("inst");
+    std::fs::create_dir_all(inst.join("qdrant")).unwrap();
+    // явные защищённые DACL с OWNER RIGHTS: процесс теста потом удаляет каталог
+    acl::protect(
+        &inst,
+        "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)",
+        false,
+    )
+    .unwrap();
+    std::fs::write(inst.join("zam-server.exe"), b"x").unwrap();
+    let dll = inst.join("onnxruntime.dll");
+    std::fs::write(&dll, b"x").unwrap();
+    acl::protect(&dll, "D:P(A;;FA;;;OW)(A;;FA;;;WD)", false).unwrap();
+    let qexe = inst.join("qdrant").join("qdrant.exe");
+    std::fs::write(&qexe, b"x").unwrap();
+    acl::protect(&qexe, "D:P(A;;FA;;;OW)(A;;0x1301bf;;;BU)", false).unwrap();
+    let data = inst.join("data");
+    std::fs::create_dir(&data).unwrap();
+    acl::protect(
+        &data,
+        "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;OW)(A;OICI;0x1301bf;;;AU)",
+        false,
+    )
+    .unwrap();
+    let config = inst.join("config.toml");
+    std::fs::write(&config, b"").unwrap();
+    acl::protect(&config, "D:P(A;;FA;;;OW)(A;;FA;;;SY)(A;;FR;;;BU)", false).unwrap();
+    let cfg = ServerConfig {
+        data_dir: data.clone(),
+        ..ServerConfig::default()
+    };
+    let r = run(
+        &cfg,
+        DoctorOpts {
+            config: Some(config.clone()),
+            install_dir: Some(inst.clone()),
+            service: Some("zam-test".into()),
+            ..DoctorOpts::default()
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    let (au, bu, wd) = (
+        acl::account_name("S-1-5-11"),
+        acl::account_name("S-1-5-32-545"),
+        acl::account_name("S-1-1-0"),
+    );
+    assert!(
+        about(&r, Level::Error, "acl:data", &data, &au),
+        "{}",
+        r.text()
+    );
+    assert!(
+        about(&r, Level::Error, "acl:install", &dll, &wd),
+        "{}",
+        r.text()
+    );
+    assert!(
+        about(&r, Level::Error, "acl:install", &qexe, &bu),
+        "{}",
+        r.text()
+    );
+    assert!(
+        about(
+            &r,
+            Level::Warn,
+            "acl:config",
+            &config,
+            &format!("доступен на чтение {bu}")
+        ),
+        "{}",
+        r.text()
+    );
+    // нет каталога моделей и копий вне данных; ключа ещё нет — строка `info`
+    assert!(r.of("acl:models").next().is_none() && r.of("acl:backups").next().is_none());
+    assert!(
+        r.of("acl:key").any(|c| c.level == Level::Info),
+        "{}",
+        r.text()
+    );
+    // команда исправления — одной строкой
+    assert!(
+        r.of("acl:install")
+            .any(|c| c.level == Level::Info && c.text.contains("service install --name zam-test")),
+        "{}",
+        r.text()
+    );
+    assert!(r.exit_code() == 1);
+}
+
+/// M8.10 §10.2 **[решение исполнителя M8.10]**: Linux — `perm:*` той же проверкой, что у
+/// помощника (`check_root_owned`); не от root — строка `info`; `/etc/passwd` (root, 0644) —
+/// годится, файл пользователя теста — нет.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn doctor_perm_codes() {
+    use zam_server::update::fsowner;
+    let d = fresh_dir("dr-perm");
+    let cfg = ServerConfig {
+        data_dir: d.join("data"),
+        ..ServerConfig::default()
+    };
+    std::fs::create_dir_all(&cfg.data_dir).unwrap();
+    let r = run(
+        &cfg,
+        DoctorOpts {
+            config: Some(PathBuf::from("/etc/passwd")),
+            install_dir: Some(d.clone()),
+            service: Some("zam-test".into()),
+            ..DoctorOpts::default()
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(fsowner::check_root_owned(Path::new("/etc/passwd")).is_ok());
+    if fsowner::is_root() {
+        assert!(
+            about(
+                &r,
+                Level::Ok,
+                "perm:config",
+                Path::new("/etc/passwd"),
+                "помощник"
+            ),
+            "{}",
+            r.text()
+        );
+        assert!(
+            r.of("perm:install").any(|c| c.level == Level::Error),
+            "{}",
+            r.text()
+        );
+    } else {
+        let lines: Vec<_> = r.of("perm:install").collect();
+        assert_eq!(lines.len(), 1, "{}", r.text());
+        assert!(lines[0].level == Level::Info && lines[0].text.contains("не от root"));
+        let mine = d.join("config.toml");
+        std::fs::write(&mine, b"").unwrap();
+        assert!(fsowner::check_root_owned(&mine).is_err());
+    }
 }

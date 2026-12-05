@@ -522,10 +522,17 @@ pub(crate) async fn finish(p: Prepared) -> anyhow::Result<(Router, AppState, Boo
     // итог задачи обновления (M8.9 §5.3): `server.update.result` один раз между перезапусками,
     // брошенная копия перед обновлением и зависшая задача — `failed` (режим — для подсказки)
     let setup = crate::update::job::Setup::running(config_file.as_deref());
+    // M8.10 §10.2: служба Windows с установкой, данными или конфигурацией, открытыми на запись
+    // не только администраторам, — одна строка WARN (итог проверки — в кэше `detect_mode`)
+    if let crate::RunMode::WindowsService { name } = &run_mode
+        && let Some(reason) = crate::update::job::acl_reason(&setup, &cfg, name)
+    {
+        tracing::warn!("{reason}");
+    }
     crate::update::job::boot(
         &crate::update::update_dir(data_dir.root()),
         &system,
-        &crate::update::job::detect_mode(&run_mode, &setup),
+        &crate::update::job::detect_mode(&run_mode, &setup, &cfg),
         &setup,
         cfg.update.start_timeout_s,
     )

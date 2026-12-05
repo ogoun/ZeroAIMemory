@@ -613,6 +613,11 @@ async fn async_main(cmd: Cmd) -> anyhow::Result<()> {
             fix,
             json,
         } => {
+            // M8.10 §10.2: права установки — у службы этого exe (SCM или юнит systemd)
+            let config = opts.config.clone();
+            let exe = std::env::current_exe().ok();
+            let install_dir = exe.as_deref().and_then(|e| e.parent()).map(PathBuf::from);
+            let service = exe.as_deref().and_then(zam_server::service::installed_for);
             // конфигурация не прочитана — код 2 (M7.4 §7.5 п. 4)
             let cfg = match load(opts) {
                 Ok(c) => c,
@@ -624,7 +629,13 @@ async fn async_main(cmd: Cmd) -> anyhow::Result<()> {
             let env = std::env::var(zam_server::vault::keys::MASTER_KEY_ENV)
                 .ok()
                 .map(zeroize::Zeroizing::new);
-            let opts = zam_server::doctor::DoctorOpts { full, fix };
+            let opts = zam_server::doctor::DoctorOpts {
+                full,
+                fix,
+                config,
+                install_dir,
+                service,
+            };
             let env = env.as_deref().map(String::as_str);
             match zam_server::doctor::run(&cfg, opts, env).await {
                 Ok(rep) => {

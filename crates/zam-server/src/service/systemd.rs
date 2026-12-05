@@ -70,6 +70,55 @@ fn exec_word(s: &str) -> String {
     quote(&s.replace('$', "$$"))
 }
 
+/// Первое слово `ExecStart=` юнита `unit` (обратное [`exec_word`]: кавычки, `\\`, `\"`, `$$`,
+/// `%%`), если команда — `serve`; иначе `None`.
+pub fn exec_start_serve(unit: &str) -> Option<String> {
+    let line = unit
+        .lines()
+        .map(str::trim)
+        .find_map(|l| l.strip_prefix("ExecStart="))?;
+    let (word, rest) = if let Some(q) = line.strip_prefix('"') {
+        let mut w = String::new();
+        let mut chars = q.char_indices();
+        let mut end = q.len();
+        while let Some((i, c)) = chars.next() {
+            match c {
+                '\\' => w.extend(chars.next().map(|(_, c)| c)),
+                '"' => {
+                    end = i + 1;
+                    break;
+                }
+                c => w.push(c),
+            }
+        }
+        (w, &q[end..])
+    } else {
+        let (w, r) = line.split_once(' ').unwrap_or((line, ""));
+        (w.to_string(), r)
+    };
+    let serve = rest.split_whitespace().next() == Some("serve");
+    serve.then(|| word.replace("$$", "$").replace("%%", "%"))
+}
+
+/// Имя службы systemd, чей юнит `/etc/systemd/system/<имя>.service` запускает `exe serve`
+/// (M8.10 §10.2: `doctor perm:*` — только у установленной службы); нет — `None`.
+pub fn unit_for_exe(exe: &Path) -> Option<String> {
+    let want = exe.display().to_string();
+    let mut names: Vec<(String, PathBuf)> = std::fs::read_dir("/etc/systemd/system")
+        .ok()?
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            Some((name.strip_suffix(".service")?.to_string(), e.path()))
+        })
+        .collect();
+    names.sort();
+    names.into_iter().find_map(|(name, path)| {
+        let text = std::fs::read_to_string(path).ok()?;
+        (exec_start_serve(&text)? == want).then_some(name)
+    })
+}
+
 /// Путь в `/home`, `/root` или `/run/user` — скрыт `ProtectHome=true`.
 fn under_home(x: &str) -> bool {
     ["/home", "/root", "/run/user"]
@@ -548,6 +597,24 @@ mod tests {
             rw_paths: vec![PathBuf::from(rw)],
             timeout: Duration::from_secs(94),
         }
+    }
+
+    /// M8.10 §10.2: exe юнита службы читается из `ExecStart=… serve` обратно (кавычки, `$$`,
+    /// `%%`); юнит помощника (`update apply`) — не служба.
+    #[test]
+    fn exec_start_serve_round_trip() {
+        for exe in [
+            "/opt/zeroaimemory/zam-server",
+            "/opt/zam 1$/100%/zam-server",
+        ] {
+            let mut p = params(None, "/var/lib/zeroaimemory");
+            p.exe = PathBuf::from(exe);
+            let unit = render_unit(&p).unwrap();
+            assert_eq!(exec_start_serve(&unit).as_deref(), Some(exe), "{unit}");
+        }
+        let helper = "[Service]\nExecStart=/opt/z/zam-server update apply --config /c\n";
+        assert_eq!(exec_start_serve(helper), None);
+        assert_eq!(exec_start_serve("[Unit]\n"), None);
     }
 
     /// Шаблон комплекта согласован с формулой R4 и остановкой по SIGTERM.

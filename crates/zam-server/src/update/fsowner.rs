@@ -251,6 +251,19 @@ pub fn data_owner(
     }
 }
 
+/// Владелец каталога данных — та же проверка, что у помощника от root (M8.10 §10.2, `doctor
+/// perm:data` **[решение исполнителя M8.10]**): не root ([`data_owner`]) и пользователь службы
+/// `user` ([`check_service_owner`]; `None` — пользователь по умолчанию `service install`). Не
+/// root — проверять нечего (`Ok`).
+pub fn check_data_dir_owner(data_dir: &Path, user: Option<String>) -> Result<(), String> {
+    let hint = user.clone();
+    let Some(owner) = data_owner(data_dir, move || hint)? else {
+        return Ok(());
+    };
+    let user = user.unwrap_or_else(|| crate::service::DEFAULT_USER.to_string());
+    check_service_owner(data_dir, owner, &user, user_account(&user))
+}
+
 /// Права файловой системы владельца каталога данных у вызывающего потока до сброса guard'а
 /// (Linux от root); без владельца — ничего не меняется.
 #[must_use = "права владельца действуют, пока guard жив"]

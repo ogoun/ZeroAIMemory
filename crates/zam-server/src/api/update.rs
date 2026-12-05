@@ -459,7 +459,7 @@ fn mode(st: &AppState) -> Mode {
     {
         return m;
     }
-    job::detect_mode(&st.run_mode, &setup(st))
+    job::detect_mode(&st.run_mode, &setup(st), &st.cfg)
 }
 
 /// Как поставлен работающий сервер — для подсказок с командой `service install` и пути описи

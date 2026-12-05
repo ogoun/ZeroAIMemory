@@ -90,7 +90,7 @@ fs4.workspace = true
 # Vault: DACL файла мастер-ключа (только владелец, SYSTEM, администраторы);
 # служба: таймаут Preshutdown (ChangeServiceConfig2W / QueryServiceConfig2W)
 [target.'cfg(windows)'.dependencies]
-windows = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_System_Services"] }
+windows = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_System_Services", "Win32_System_Registry"] }
 # служба Windows (SCM, §13.3): диспетчер, обработчик команд, регистрация
 windows-service.workspace = true
 

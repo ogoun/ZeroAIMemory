@@ -101,7 +101,9 @@ impl Env {
     /// конфигурации, каталог установки, `zam-server` в нём (root его запускает: проба версии,
     /// `service install`, откат баз) и все каталоги их путей — root и закрыты на запись группе и
     /// прочим (`fsowner::check_root_owned`); каталог данных — не root (`fsowner::data_owner`).
-    /// Иначе — отказ до любого действия (ничего не пишется).
+    /// Windows при службе в SCM — установка, exe, данные и конфигурация без чужой записи
+    /// (`check_windows_trust`, M8.10 §10.2). Иначе — отказ до любого действия (ничего не
+    /// пишется).
     ///
     /// `env` — окружение слоя `ZAM_*` конфигурации; `None` — окружение процесса (тесты передают
     /// своё через `execute_with_env`: `ZAM_*` окружения теста, например `ZAM_REQUIRE_ML` в CI, —
@@ -135,6 +137,20 @@ impl Env {
             .map_err(|e| format!("конфигурация {}: {e}", config.display()))?;
         // относительный `data_dir` — от каталога установки, как у службы (её рабочий каталог)
         let data_dir = crate::service::absolute_in(&install_dir, &cfg.data_dir);
+        // M8.10 §10.2: Windows — установка, `zam-server.exe`, данные, конфигурация и их предки
+        // без чужой записи и с доверенным владельцем (аналог `check_root_owned`), если служба
+        // зарегистрирована в SCM **[решение исполнителя M8.10]**: стенды тестов и `--no-service`
+        // службы не имеют. Иначе — отказ с командой до любого действия
+        #[cfg(windows)]
+        if !args.no_service {
+            let name = args
+                .service
+                .as_deref()
+                .unwrap_or(crate::service::DEFAULT_NAME);
+            if crate::service::windows::installed(name) {
+                check_windows_trust(&install_dir, &config, &data_dir, name)?;
+            }
+        }
         let update_dir = crate::update::update_dir(&data_dir);
         let work = work_dir(&install_dir, &update_dir);
         // пользователь службы — для подсказки отказа «каталог данных root» (M8.10 §11, D39)
@@ -157,6 +173,29 @@ impl Env {
     /// Операция с файлами каталога данных — с правами его владельца (`fsowner::run_as`).
     pub(super) fn fs<T>(&self, f: impl FnOnce() -> std::io::Result<T>) -> std::io::Result<T> {
         fsowner::run_as(self.owner, f)
+    }
+}
+
+/// Доверие помощника на Windows (M8.10 §10.2–§10.3): первое замечание о каталоге установки,
+/// `zam-server.exe`, данных, конфигурации или их предках — отказ «помощник обновления не
+/// запущен: <объект> доступен на запись <учётная запись> — выполните <команда service install>».
+/// Доверены SYSTEM, администраторы, TrustedInstaller и учётная запись процесса.
+#[cfg(windows)]
+fn check_windows_trust(
+    install_dir: &Path,
+    config: &Path,
+    data_dir: &Path,
+    name: &str,
+) -> Result<(), String> {
+    let command = job::Setup {
+        exe: Some(install_dir.join(exe_name())),
+        config: Some(config.to_path_buf()),
+        user: None,
+    }
+    .install_command(job::ModeKind::Windows, name);
+    match crate::service::lockdown::helper_refusal(install_dir, config, data_dir, &command) {
+        Some(refusal) => Err(refusal),
+        None => Ok(()),
     }
 }
 
@@ -264,5 +303,46 @@ mod tests {
         assert_eq!(health_url(&c), "http://[::1]:7701/zam/api/v1/health");
         c.server.bind = "192.168.0.5:80".parse().unwrap();
         assert_eq!(health_url(&c), "http://192.168.0.5:80/zam/api/v1/health");
+    }
+
+    /// M8.10 §10.2–§10.3: конфигурация доступна на запись «Прошедшим проверку» — отказ
+    /// помощника дословно: «помощник обновления не запущен: <объект> доступен на запись
+    /// <учётная запись> — выполните <команда service install>»; первым — сам объект, а не предок.
+    #[cfg(windows)]
+    #[test]
+    fn helper_refuses_foreign_writer() {
+        use crate::vault::acl;
+        let inst = std::path::absolute(crate::test_util::dir_in_target("env-helper-acl")).unwrap();
+        acl::protect(
+            &inst,
+            "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)",
+            false,
+        )
+        .unwrap();
+        let data = inst.join("data");
+        std::fs::create_dir(&data).unwrap();
+        let config = inst.join("config.toml");
+        std::fs::write(&config, b"").unwrap();
+        let me = acl::process_sid().unwrap();
+        acl::protect(
+            &config,
+            &format!("D:P(A;;FA;;;{me})(A;;0x1301bf;;;AU)"),
+            false,
+        )
+        .unwrap();
+        let err = check_windows_trust(&inst, &config, &data, "zam-test").unwrap_err();
+        let au = acl::account_name("S-1-5-11");
+        let head = format!(
+            "помощник обновления не запущен: {} доступен на запись {au} — выполните ",
+            config.display()
+        );
+        assert!(err.starts_with(&head), "{err}");
+        assert!(
+            err.contains(&format!(
+                "{} service install --name zam-test --config",
+                job::quote_arg(&inst.join("zam-server.exe").display().to_string(), true)
+            )),
+            "{err}"
+        );
     }
 }
