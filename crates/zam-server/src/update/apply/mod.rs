@@ -109,9 +109,28 @@ pub const PROBE_TIMEOUT: Duration = Duration::from_secs(120);
 /// `wait` и поток чтения вывода после срока пробы. Им же ждётся поток пробы после сигнала — она
 /// убивает свой процесс сама ([`probe_version_until`]).
 pub const PROBE_SPARE: Duration = Duration::from_secs(5);
+/// Ожидание потока загрузки после сигнала или срока (M8.10 §11, D29): загрузка бросает файл по
+/// флагу остановки (между блоками тела и в паузах повторов), уборка каталога загрузки — после.
+pub const FETCH_SETTLE: Duration = Duration::from_secs(10);
 /// Период обновления `updated_at` на долгих шагах: живой ход для `update status` и WebUI (сервер
 /// снимает шаг без хода дольше `start_timeout_s` + 3 ч, `job::stale`).
 pub const BEAT_EVERY: Duration = Duration::from_secs(30);
+/// Тестовый шов периода фонового хода (M8.10 §11, D31): не 0 — период в миллисекундах вместо
+/// [`BEAT_EVERY`] (фича `test-hooks`; тест ставит его до запуска помощника).
+#[cfg(feature = "test-hooks")]
+pub static BEAT_EVERY_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Период фонового хода: [`BEAT_EVERY`] или тестовый [`BEAT_EVERY_MS`].
+fn beat_every() -> Duration {
+    #[cfg(feature = "test-hooks")]
+    {
+        let ms = BEAT_EVERY_MS.load(std::sync::atomic::Ordering::SeqCst);
+        if ms != 0 {
+            return Duration::from_millis(ms);
+        }
+    }
+    BEAT_EVERY
+}
 /// Срок подготовки (выпуск, загрузка, проверка, распаковка) **[решение исполнителя M8.9]**:
 /// 340 МБ на канале 1 Мбит/с — 45 мин; дольше — `failed`, служба не тронута.
 pub const PREPARE_LIMIT: Duration = Duration::from_secs(50 * 60);

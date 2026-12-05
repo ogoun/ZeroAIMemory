@@ -25,17 +25,19 @@ pub(super) struct JobFile {
 }
 
 impl JobFile {
-    /// Своя ли ещё задача на диске (см. модуль `update::apply`).
+    /// Своя ли ещё задача на диске (см. модуль `update::apply`). Консольная задача до первой
+    /// записи (`fresh`, M8.10 §11, D28) — `status.json` перечитывается тоже: итог прошлой задачи
+    /// или пусто — можно писать; неитоговая чужая — сервер начал задачу после ранней проверки
+    /// (`begin`), консольная задача её не перезаписывает.
     fn check(&mut self) -> Result<(), String> {
         if let Some(f) = &self.foreign {
             return Err(f.clone());
         }
-        if self.fresh {
-            return Ok(());
-        }
         let on_disk = fsowner::run_as(self.owner, || Ok(job::read_status(&self.dir)));
         let why = match on_disk {
             Err(e) => Some(format!("status.json не прочитан: {e}")),
+            Ok(None) if self.fresh => None,
+            Ok(Some(d)) if self.fresh && d.state.terminal() => None,
             Ok(None) => Some("status.json пропал или испорчен".to_string()),
             Ok(Some(d)) if d.job != self.status.job => Some(format!(
                 "в status.json другая задача {} ({})",
@@ -142,4 +144,65 @@ pub(super) struct Progress {
     pub(super) recovering: bool,
     /// Итог записан.
     pub(super) finished: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn status(job: &str, state: JobState) -> JobStatus {
+        JobStatus {
+            job: job.into(),
+            from: "0.0.33".into(),
+            to: "0.0.34".into(),
+            state,
+            started_at: "2026-12-03T10:00:00.000000Z".into(),
+            updated_at: "2026-12-03T10:00:00.000000Z".into(),
+            message: None,
+            error: None,
+            backup: None,
+        }
+    }
+
+    fn fresh_file(dir: &std::path::Path) -> JobFile {
+        JobFile {
+            dir: dir.to_path_buf(),
+            status: status("console", JobState::Downloading),
+            owner: None,
+            log: Log::in_dir(dir.to_path_buf()),
+            foreign: None,
+            fresh: true,
+        }
+    }
+
+    /// M8.10 §11, D28: первая запись консольной задачи (`fresh`) перечитывает `status.json`:
+    /// между ранней проверкой и записью сервер мог начать свою задачу — тогда консольная задача
+    /// перехвачена и ничего не пишет; итоговый или отсутствующий `status.json` — запись идёт.
+    #[test]
+    fn fresh_write_rereads_status() {
+        let d = crate::test_util::dir_in_target("update-jobfile-fresh");
+        // сервер начал задачу в окне: `requested` чужой задачи
+        let server = status("srv", JobState::Requested);
+        job::write_status(&d, &server).unwrap();
+        let mut f = fresh_file(&d);
+        let e = f
+            .write(JobState::Downloading, Some("проверка".into()), None)
+            .unwrap_err();
+        assert_eq!(e, "в status.json другая задача srv (requested)");
+        assert_eq!(job::read_status(&d), Some(server));
+        // и следующие записи — отказ, без нового чтения
+        assert!(f.write(JobState::Failed, None, None).is_err());
+
+        // итог прошлой задачи — запись идёт, дальше — обычная сверка своей задачи
+        job::write_status(&d, &status("old", JobState::Failed)).unwrap();
+        let mut f = fresh_file(&d);
+        f.write(JobState::Downloading, None, None).unwrap();
+        assert_eq!(job::read_status(&d).unwrap().job, "console");
+        assert!(!f.fresh);
+        // файла нет — тоже
+        std::fs::remove_file(d.join(job::STATUS_FILE)).unwrap();
+        let mut f = fresh_file(&d);
+        f.write(JobState::Downloading, None, None).unwrap();
+        assert_eq!(job::read_status(&d).unwrap().job, "console");
+    }
 }

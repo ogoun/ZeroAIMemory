@@ -321,10 +321,18 @@ pub fn map_systemctl(args: &[&str], code: Option<i32>) -> Result<(), ServiceErro
     }
 }
 
-/// Имя юнита своего процесса из `/proc/self/cgroup` (`0::/system.slice/<имя>.service`).
+/// Имя юнита своего процесса из `/proc/self/cgroup` (`0::/system.slice/<имя>.service`). Путь под
+/// менеджером пользователя (`…/user@<uid>.service/…`) — не служба системы: ни сам менеджер, ни
+/// юнит `systemctl --user` под ним (M8.10 §11, D18 г) — `None`.
 pub fn unit_from_cgroup(cgroup: &str) -> Option<String> {
     cgroup.lines().find_map(|l| {
         let path = l.rsplit(':').next()?;
+        if path
+            .split('/')
+            .any(|c| c.starts_with("user@") && c.ends_with(".service"))
+        {
+            return None;
+        }
         let last = path.rsplit('/').next()?;
         last.ends_with(".service").then(|| last.to_string())
     })
@@ -851,6 +859,25 @@ mod tests {
         assert_eq!(
             unit_from_cgroup("0::/user.slice/user-1000.slice/session-3.scope"),
             None
+        );
+    }
+
+    /// M8.10 §11, D18 (г): процесс под менеджером пользователя (`user@N.service`) — не служба
+    /// системы: ни сам менеджер, ни юниты пользователя под ним (`systemctl --user`) службой
+    /// `zam-server` не считаются.
+    #[test]
+    fn unit_from_cgroup_skips_user_manager() {
+        for cg in [
+            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/zam-server.service\n",
+            "0::/user.slice/user-1000.slice/user@1000.service\n",
+            "1:name=systemd:/user.slice/user-0.slice/user@0.service/zam.service",
+        ] {
+            assert_eq!(unit_from_cgroup(cg), None, "{cg}");
+        }
+        // служба системы с «user@» не в пути — по-прежнему служба
+        assert_eq!(
+            unit_from_cgroup("0::/system.slice/zam-user.service").as_deref(),
+            Some("zam-user.service")
         );
     }
 }

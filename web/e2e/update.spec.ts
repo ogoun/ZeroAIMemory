@@ -304,6 +304,17 @@ test('update_no_button_mode_with_release', async ({ page }) => {
   expect(problems, problems.join('\n')).toEqual([]);
 });
 
+test('update_release_without_sums', async ({ page }) => {
+  // M8.10 §11, D06: архив своей платформы в выпуске есть, SHA256SUMS нет — своя строка
+  const problems = watch(page);
+  await routeUpdate(page, () => fixView({ newer_without_asset: '0.1.0', newer_missing: 'no_sums' }));
+  await open(page, '#/admin/update');
+  await expect(page.getByTestId('update-without-asset')).toHaveText(
+    'Вышла 0.1.0: в выпуске нет SHA256SUMS — обновление кнопкой невозможно.',
+  );
+  expect(problems, problems.join('\n')).toEqual([]);
+});
+
 test('update_menu_badge', async ({ page }) => {
   // отметка пункта «Обновление» (§7): оболочка спрашивает `GET /admin/update` один раз при
   // загрузке; проверка на странице без новой версии снимает отметку (общее состояние)

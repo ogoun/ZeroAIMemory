@@ -299,7 +299,11 @@
     {/if}
     {#if v.newer_without_asset}
       <p class="small muted" data-testid="update-without-asset">
-        Вышла {v.newer_without_asset}, но комплекта для {v.platform} · {v.flavor} в выпуске нет: обновите вручную.
+        {#if v.newer_missing === 'no_sums'}
+          Вышла {v.newer_without_asset}: в выпуске нет SHA256SUMS — обновление кнопкой невозможно.
+        {:else}
+          Вышла {v.newer_without_asset}, но комплекта для {v.platform} · {v.flavor} в выпуске нет: обновите вручную.
+        {/if}
       </p>
     {/if}
 

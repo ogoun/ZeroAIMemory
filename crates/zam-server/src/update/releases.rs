@@ -20,7 +20,11 @@
 //!   ([`by_tag`]), другой тег он не нашёл бы; заметки (`body`) — до [`NOTES_MAX_CHARS`] символов.
 //! - **Кандидат** ([`pick`]) — не черновик, новее своей версии, есть архив комплекта своей
 //!   платформы и сборки ([`asset_name`]) и `SHA256SUMS`; самый новый. Новее доступного, но
-//!   негодный (нет архива или `SHA256SUMS`) — [`Pick::newer_without_asset`].
+//!   негодный (нет архива или `SHA256SUMS`) — [`Pick::newer_without_asset`], чего нет —
+//!   [`Pick::missing`] (M8.10 §11, D06).
+//! - **Ошибка** (M8.10 §11, D05) — по виду: нет связи ([`ReleasesError::Net`]), ответ не 2xx
+//!   ([`ReleasesError::Status`]; 404 — с советом проверить `[update] repo`), лимит, ответ не
+//!   разобран.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -106,15 +110,32 @@ pub enum Listing {
 /// Ошибка запроса выпусков; текст — для администратора.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ReleasesError {
-    /// Нет связи, срок вышел, ответ не 2xx (код и `message` GitHub в тексте).
-    #[error("GitHub не ответил: {0}")]
-    Http(String),
+    /// Нет связи: соединение, имя, прокси, срок, обрыв тела.
+    #[error("нет связи с GitHub: {0}")]
+    Net(String),
+    /// Ответ не 2xx и не лимит: код и `message` GitHub (пусто — без него).
+    #[error("{}", status_text(.code, .text))]
+    Status { code: u16, text: String },
     /// Лимит запросов GitHub; `reset_at` — время сброса, секунды Unix.
     #[error("{}", rate_limited_text(.reset_at))]
     RateLimited { reset_at: Option<i64> },
     /// Ответ не разобран: не JSON, не тот вид, больше [`BODY_MAX`].
     #[error("ответ GitHub не разобран: {0}")]
     Invalid(String),
+}
+
+/// «GitHub ответил кодом N[: message]»; 404 — нет репозитория или выпуска: совет проверить
+/// `[update] repo`.
+fn status_text(code: &u16, text: &str) -> String {
+    let mut t = format!("GitHub ответил кодом {code}");
+    if !text.is_empty() {
+        t.push_str(": ");
+        t.push_str(text);
+    }
+    if *code == 404 {
+        t.push_str(" — проверьте [update] repo");
+    }
+    t
 }
 
 fn rate_limited_text(reset_at: &Option<i64>) -> String {
@@ -138,6 +159,25 @@ pub fn asset_name(version: &Version, platform: &str, flavor: &str) -> String {
     format!("zam-server-{version}-{platform}-{flavor}.{ext}")
 }
 
+/// Чего нет в выпуске новее доступного ([`Pick::missing`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Missing {
+    /// Нет архива комплекта этой платформы и сборки (и, может быть, `SHA256SUMS`).
+    Asset,
+    /// Архив есть, `SHA256SUMS` нет: проверить архив нечем — обновление кнопкой невозможно.
+    Sums,
+}
+
+impl Missing {
+    /// Код в API (`newer_missing`): `no_asset` | `no_sums`.
+    pub fn code(self) -> &'static str {
+        match self {
+            Missing::Asset => "no_asset",
+            Missing::Sums => "no_sums",
+        }
+    }
+}
+
 /// Итог [`pick`].
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Pick {
@@ -146,6 +186,8 @@ pub struct Pick {
     /// Самый новый выпуск новее своей версии и новее `available`, но без архива комплекта этой
     /// платформы и сборки или без `SHA256SUMS` («вышла X, комплекта для платформы нет»).
     pub newer_without_asset: Option<Version>,
+    /// Чего нет в [`Pick::newer_without_asset`] (есть он — есть и причина).
+    pub missing: Option<Missing>,
 }
 
 /// Кандидат на обновление из `releases` (порядок списка не важен). Без `SHA256SUMS` выпуск тоже
@@ -156,18 +198,27 @@ pub fn pick(releases: &[Release], current: &Version, platform: &str, flavor: &st
         .filter(|r| !r.draft && r.version > *current)
         .collect();
     newer.sort_by(|a, b| b.version.cmp(&a.version));
-    let usable = |r: &Release| {
-        r.asset(&asset_name(&r.version, platform, flavor)).is_some() && r.asset(SUMS_NAME).is_some()
+    let missing = |r: &Release| {
+        if r.asset(&asset_name(&r.version, platform, flavor)).is_none() {
+            Some(Missing::Asset)
+        } else if r.asset(SUMS_NAME).is_none() {
+            Some(Missing::Sums)
+        } else {
+            None
+        }
     };
-    let available = newer.iter().find(|r| usable(r)).map(|r| (*r).clone());
-    let newer_without_asset = newer
+    let available = newer
         .iter()
-        .find(|r| !usable(r))
-        .filter(|r| available.as_ref().is_none_or(|a| r.version > a.version))
-        .map(|r| r.version.clone());
+        .find(|r| missing(r).is_none())
+        .map(|r| (*r).clone());
+    let without = newer
+        .iter()
+        .find_map(|r| missing(r).map(|m| (r, m)))
+        .filter(|(r, _)| available.as_ref().is_none_or(|a| r.version > a.version));
     Pick {
         available,
-        newer_without_asset,
+        newer_without_asset: without.map(|(r, _)| r.version.clone()),
+        missing: without.map(|(_, m)| m),
     }
 }
 
@@ -230,7 +281,7 @@ pub fn list_within(
     Ok(Listing::Fresh { releases, etag })
 }
 
-/// Выпуск с тегом `v<version>`; нет такого — [`ReleasesError::Http`] с кодом 404. Круг повторов —
+/// Выпуск с тегом `v<version>`; нет такого — [`ReleasesError::Status`] с кодом 404. Круг повторов —
 /// до [`ROUND_MAX`].
 pub fn by_tag(api_url: &str, repo: &str, version: &Version) -> Result<Release, ReleasesError> {
     let url = format!(
@@ -250,8 +301,9 @@ pub fn by_tag(api_url: &str, repo: &str, version: &Version) -> Result<Release, R
 }
 
 /// `GET url` с заголовками §4 и повторами (см. модуль) в круге не дольше `round`: 2xx и 304 —
-/// ответ, лимит — [`ReleasesError::RateLimited`], прочее — [`ReleasesError::Http`] с кодом и
-/// `message` GitHub; после повторов или по потолку круга — итог последней попытки.
+/// ответ, лимит — [`ReleasesError::RateLimited`], сбой связи — [`ReleasesError::Net`], прочее —
+/// [`ReleasesError::Status`] с кодом и `message` GitHub; после повторов или по потолку круга —
+/// итог последней попытки.
 fn get(
     url: &str,
     etag: Option<&str>,
@@ -361,7 +413,7 @@ fn get_once(
         } else {
             Again::No
         },
-        error: ReleasesError::Http(e.to_string()),
+        error: ReleasesError::Net(e.to_string()),
     })?;
     let status = resp.status().as_u16();
     if (200..300).contains(&status) || status == 304 {
@@ -385,12 +437,12 @@ fn get_once(
         .ok()
         .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
         .and_then(|v| v["message"].as_str().map(clean_message))
-        .filter(|m| !m.is_empty());
+        .unwrap_or_default();
     Err(Failed {
-        error: ReleasesError::Http(match message {
-            Some(m) => format!("код {status}: {m}"),
-            None => format!("код {status}"),
-        }),
+        error: ReleasesError::Status {
+            code: status,
+            text: message,
+        },
         again: if (500..=599).contains(&status) {
             Again::Pause
         } else {
@@ -442,7 +494,7 @@ fn read_json(resp: ureq::http::Response<ureq::Body>) -> Result<Value, ReleasesEr
             ureq::Error::BodyExceedsLimit(_) => {
                 ReleasesError::Invalid(format!("ответ больше {} МиБ", BODY_MAX >> 20))
             }
-            e => ReleasesError::Http(e.to_string()),
+            e => ReleasesError::Net(e.to_string()),
         })?;
     serde_json::from_slice(&bytes).map_err(|e| ReleasesError::Invalid(format!("не JSON: {e}")))
 }
@@ -564,6 +616,136 @@ mod tests {
         // не объект выпуска — пропуск, не паника
         assert!(release_of(serde_json::json!({"name": "x"})).is_none());
         assert!(release_of(serde_json::json!(42)).is_none());
+    }
+
+    /// Поддельный API на петле: каждое соединение получает ответ кодом `status` с телом `body`.
+    fn serve(status: u16, body: &'static str) -> String {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for conn in l.incoming() {
+                let Ok(mut s) = conn else { return };
+                let mut req = Vec::new();
+                let mut b = [0u8; 1024];
+                while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match s.read(&mut b) {
+                        Ok(0) | Err(_) => break,
+                        Ok(k) => req.extend_from_slice(&b[..k]),
+                    }
+                }
+                let head = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+                     Connection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = s.write_all(head.as_bytes());
+                let _ = s.write_all(body.as_bytes());
+            }
+        });
+        url
+    }
+
+    /// M8.10 §11, D05: текст ошибки по виду — сети нет («нет связи с GitHub»), ответ не 2xx
+    /// («GitHub ответил кодом N» с `message` GitHub), 404 — ещё и «проверьте [update] repo».
+    /// Круг 2 с: пауза повтора (2 с) и попытка в него не помещаются — одна попытка.
+    #[test]
+    fn error_text_by_kind() {
+        let round = Duration::from_secs(2);
+        let closed = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}", l.local_addr().unwrap())
+        };
+        let e = list_within(&closed, "o/r", None, round).unwrap_err();
+        assert!(matches!(e, ReleasesError::Net(_)), "{e:?}");
+        assert!(e.to_string().starts_with("нет связи с GitHub: "), "{e}");
+
+        let api = serve(500, r#"{"message":"Server Error"}"#);
+        let e = list_within(&api, "o/r", None, round).unwrap_err();
+        assert_eq!(
+            e,
+            ReleasesError::Status {
+                code: 500,
+                text: "Server Error".into()
+            }
+        );
+        assert_eq!(e.to_string(), "GitHub ответил кодом 500: Server Error");
+
+        let api = serve(404, r#"{"message":"Not Found"}"#);
+        let e = list_within(&api, "o/r", None, round).unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "GitHub ответил кодом 404: Not Found — проверьте [update] repo"
+        );
+        // без `message` — только код
+        let api = serve(502, "<html>");
+        let e = list_within(&api, "o/r", None, round).unwrap_err();
+        assert_eq!(e.to_string(), "GitHub ответил кодом 502");
+        let e = ReleasesError::Status {
+            code: 404,
+            text: String::new(),
+        };
+        assert_eq!(
+            e.to_string(),
+            "GitHub ответил кодом 404 — проверьте [update] repo"
+        );
+    }
+
+    /// Выпуск `tag` с файлами `names`.
+    fn rel(tag: &str, names: &[&str]) -> Release {
+        Release {
+            version: version::parse(tag).unwrap(),
+            tag: format!("v{tag}"),
+            draft: false,
+            prerelease: false,
+            published_at: None,
+            html_url: String::new(),
+            notes: String::new(),
+            assets: names
+                .iter()
+                .map(|n| Asset {
+                    name: (*n).to_string(),
+                    size: 1,
+                    url: String::new(),
+                })
+                .collect(),
+        }
+    }
+
+    /// M8.10 §11, D06: выпуск новее доступного без архива своей платформы — `Missing::Asset`, с
+    /// архивом, но без `SHA256SUMS` — `Missing::Sums`; нет ни того, ни другого — `Asset`; у
+    /// годного — причины нет. Коды для API — `no_asset`, `no_sums`.
+    #[test]
+    fn pick_distinguishes_no_asset_and_no_sums() {
+        let cur = version::parse("0.0.33").unwrap();
+        let (p, f) = ("windows-x64", "cpu");
+        let name = |v: &str| asset_name(&version::parse(v).unwrap(), p, f);
+        let ok = rel("0.0.34", &[&name("0.0.34"), SUMS_NAME]);
+
+        let no_sums = rel("0.0.35", &[&name("0.0.35")]);
+        let got = pick(&[no_sums, ok.clone()], &cur, p, f);
+        assert_eq!(got.available.map(|r| r.tag), Some("v0.0.34".into()));
+        assert_eq!(
+            got.newer_without_asset.map(|v| v.to_string()),
+            Some("0.0.35".into())
+        );
+        assert_eq!(got.missing, Some(Missing::Sums));
+
+        let no_asset = rel(
+            "0.0.36",
+            &[SUMS_NAME, "zam-server-0.0.36-linux-x64-cpu.tar.gz"],
+        );
+        let got = pick(&[no_asset, ok.clone()], &cur, p, f);
+        assert_eq!(got.missing, Some(Missing::Asset));
+        let empty = rel("0.0.37", &[]);
+        assert_eq!(pick(&[empty], &cur, p, f).missing, Some(Missing::Asset));
+        // годный — самый новый: причины нет
+        let got = pick(&[ok], &cur, p, f);
+        assert_eq!((got.newer_without_asset, got.missing), (None, None));
+        assert_eq!(
+            (Missing::Asset.code(), Missing::Sums.code()),
+            ("no_asset", "no_sums")
+        );
     }
 
     #[test]

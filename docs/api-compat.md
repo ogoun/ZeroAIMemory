@@ -654,8 +654,10 @@ recall.timeout_ms)` (`recall.max_timeout_ms` по умолчанию — 30000) 
 (`2026-12-03T10:00:00.000000Z`).
 
 - **`GET /admin/update`** → `{current, platform, flavor, mode, check, available, newer_without_asset,
-  job, clients}`:
-  - `current` — версия сервера, `platform` — `windows-x64 | linux-x64`, `flavor` — `cpu | gpu`;
+  newer_missing, job, clients}`:
+  - `current` — версия сервера, `platform` — `windows-x64 | linux-x64`, `flavor` — `cpu | gpu`
+    (сборка не определилась — `unknown`, а каждая проверка — ошибка «не удалось определить сборку
+    (cpu/gpu): …» без `available`);
   - `mode` — `{kind: "systemd" | "windows" | "console", service, can_apply, reason}`: `service` —
     имя службы (`null` у консоли); `can_apply = false` — кнопки нет, `reason` — почему и что
     сделать (консоль, NSSM — обновить вручную или `zam-server update apply`; служба systemd без
@@ -665,9 +667,15 @@ recall.timeout_ms)` (`recall.max_timeout_ms` по умолчанию — 30000) 
     `zam-server` и конфигурация работающего сервера, пользователь его процесса; неизвестное — как
     по умолчанию у `service install`;
   - `check` — `{enabled, checked_at, next_at, error}`: последняя проверка выпусков, следующая
-    фоновая (`null` — не идёт), ошибка последней проверки (прежний итог при ней сохраняется);
+    фоновая (`null` — не идёт), ошибка последней проверки (прежний итог при ней сохраняется).
+    Ошибка GitHub — по виду: «нет связи с GitHub: …», «GitHub ответил кодом N: …» (у 404 — ещё
+    «— проверьте [update] repo»), лимит запросов — со временем, раньше которого проверки в сеть
+    не ходят (не дальше часа), ответ не разобран;
   - `available` — `{version, published_at, html_url, notes, asset {name, size}}` или `null`;
     `newer_without_asset` — версия, вышедшая без комплекта для этой платформы, или `null`;
+    `newer_missing` — чего в ней нет: `no_asset` (архива комплекта этой платформы и сборки) или
+    `no_sums` (`SHA256SUMS`: архив проверить нечем — обновление кнопкой невозможно), у
+    `newer_without_asset = null` — `null` (с 0.0.34-m8.10; старший сервер поля не шлёт);
   - `job` — ход задачи обновления (`<data_dir>/update/status.json`) или `null`: `{job, from, to,
     state, started_at, updated_at, message, error, backup?}`, `state` — `backup | requested |
     downloading | verifying | stopping | installing | starting | done | rolling_back |
@@ -679,12 +687,14 @@ recall.timeout_ms)` (`recall.max_timeout_ms` по умолчанию — 30000) 
     команда `service install` у службы systemd, журнал `<data_dir>/update/update.log` у прочих;
     файл запроса удаляется) или шаг помощника без хода (`updated_at`) дольше `start_timeout_s` +
     3 ч (на шагах `installing`, `starting`, `rolling_back` — с путём описи отката
-    `rollback.json`). Проверка — при запуске сервера, в `GET /admin/update`, `POST
-    /admin/update/check` и `POST /admin/update/apply`; таймера нет;
+    `rollback.json`), или `backup`, а копия в этом процессе не идёт (замок копий свободен) дольше
+    минуты — «копия перед обновлением прервана». Проверка — при запуске сервера, в `GET
+    /admin/update`, `POST /admin/update/check` и `POST /admin/update/apply`; таймера нет;
   - `clients` — `[{machine, version, platform, last_seen}]`, недавние первыми (см. ниже).
 - **`POST /admin/update/check`** (тела нет) → то же после проверки выпусков. Прошлая проверка
   (фоновая или по кнопке) была меньше 60 с назад — 429 `/problems/rate-limited` с `Retry-After`
-  и `code: "update_check_recent"`; идущая проверка (обычно фоновая) не кончилась за 5 с — тоже
+  (остаток секунд до разрешённой проверки, округление вверх, не меньше 1) и `code:
+  "update_check_recent"`; идущая проверка (обычно фоновая) не кончилась за 5 с — тоже
   429, `code: "update_check_running"` (клиент, не знающий `code`, показывает `detail`);
   `[update] check = false` — 409 `/problems/update-check-disabled`. Проверка синхронная: круг
   повторов запроса к GitHub у неё — до 50 с (у фоновой — до 5 мин), ответ — не позже чем через

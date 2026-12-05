@@ -222,7 +222,8 @@ impl ServiceControl for NoService {
     fn stop(&self) -> Result<(), String> {
         // от root замок и метки каталога данных читаются правами его владельца (`fsowner`) и
         // только как обычные файлы: канал (FIFO) на их месте не вешает помощника
-        let owner = super::fsowner::data_owner(&self.data_dir)?;
+        // не служба: пользователя службы нет — в подсказке пользователь по умолчанию
+        let owner = super::fsowner::data_owner(&self.data_dir, || None)?;
         let mark = super::fsowner::run_as(owner, || {
             Ok(zam_store::lock_mark_with(
                 &self.data_dir,

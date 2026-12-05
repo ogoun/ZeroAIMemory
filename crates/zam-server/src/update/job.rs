@@ -30,11 +30,15 @@
 //!   ([`Setup::install_command`]); консоль, NSSM и прочее — нет, причина с командой
 //!   `zam-server update apply`.
 //! - **Итог задачи в аудите** ([`audit_result`]): `server.update.result {from, to, state, error,
-//!   backup}`
-//!   за итоговый `status.json`, ещё не записанный в аудит, — ровно один раз между перезапусками
-//!   (метка `audited-<задача>` в рабочем каталоге); пишут старт сервера ([`boot`]), опрос
+//!   backup}` за итоговый `status.json`, ещё не записанный в аудит, — ровно один раз между
+//!   перезапусками (метка `audited-<задача>` в рабочем каталоге — JSON `{state, at}`: `pending`
+//!   до записи аудита, `done` после; M8.10 §11, D12); пишут старт сервера ([`boot`]), опрос
 //!   `GET /admin/update`, `POST /admin/update/apply` (итог прошлой задачи) и сбой задачи на
-//!   сервере. `backup` при старте — копия брошена прежним процессом, задача — `failed`.
+//!   сервере. Метка `pending` старше [`PENDING_RETRY_MIN`] мин (процесс упал между меткой и
+//!   записью) — повтор аудита при старте. Пустая или неразборная метка (так писал 0.0.33) —
+//!   «записано». После записи удаляются метки только задач старше своей (D19). `backup` при
+//!   старте — копия брошена прежним процессом, задача — `failed`; во время работы — копия в этом
+//!   процессе не идёт дольше [`BACKUP_IDLE_S`] с ([`expire_backup`], D23).
 //! - **Зависшая задача** ([`stale`], [`expire_stale`]; решение координатора, ревью T3): помощник
 //!   не взял запрос (`requested`, `request.json` на месте) дольше [`PICKUP_TIMEOUT_MIN`] мин или
 //!   шаг помощника (`requested` без файла запроса, `downloading` … `rolling_back`) без хода
@@ -75,6 +79,12 @@ pub const FILE_MAX: u64 = 64 << 10;
 pub const SHOWN_MAX: usize = 300;
 /// Префикс метки «итог задачи записан в аудит».
 const AUDITED_PREFIX: &str = "audited-";
+/// Метка аудита `pending` старше этого (мин) — процесс упал между меткой и записью аудита: старт
+/// сервера ([`boot`]) пишет итог снова (M8.10 §11, D12).
+pub const PENDING_RETRY_MIN: i64 = 10;
+/// Задача `backup`, а копия в этом процессе не идёт дольше этого (с) — копию бросили:
+/// [`expire_backup`] (M8.10 §11, D23).
+pub const BACKUP_IDLE_S: i64 = 60;
 /// Срок, за который помощник берёт запрос (`requested`, файл запроса на месте), мин.
 pub const PICKUP_TIMEOUT_MIN: i64 = 10;
 /// Запас сверх `start_timeout_s` для шага помощника без хода, ч.
@@ -742,40 +752,226 @@ pub async fn boot(
         }
     }
     let status = expire_stale(dir, status, mode, setup, start_timeout_s, now);
-    audit_result(dir, system, &status).await;
+    // повтор `pending` — только здесь: опрос страницы мог застать аудит, идущий в этом же процессе
+    if let Some(claim) = claim_audit(dir, &status, true, now) {
+        write_claimed(system, &status, claim).await;
+    }
+}
+
+/// Задача `backup`, а копия в этом процессе не идёт (`copy_running` — замок копий занят) дольше
+/// [`BACKUP_IDLE_S`] с от `updated_at` задачи и конца последней копии процесса (`last_finished`)
+/// — копию бросила задача, упавшая на сервере: `failed` «копия перед обновлением прервана»
+/// (M8.10 §11, D23). Итог — новый ход задачи либо прежний (не брошена или итог не записан —
+/// WARN). Аудит итога — у вызывающего. Вызывающий держит замок начала задачи.
+pub fn expire_backup(
+    dir: &Path,
+    status: JobStatus,
+    copy_running: bool,
+    last_finished: Option<Timestamp>,
+    now: Timestamp,
+) -> JobStatus {
+    if status.state != JobState::Backup || copy_running {
+        return status;
+    }
+    let quiet_from = [parse_ts(&status.updated_at).ok(), last_finished]
+        .into_iter()
+        .flatten()
+        .max();
+    let Some(from) = quiet_from else {
+        return status;
+    };
+    if now.duration_since(from) <= SignedDuration::from_secs(BACKUP_IDLE_S) {
+        return status;
+    }
+    let error = format!(
+        "копия перед обновлением прервана: копия не идёт дольше {} мин; обновление не начато",
+        BACKUP_IDLE_S / 60
+    );
+    tracing::warn!(job = %status.job, error = %error, "задача обновления: копия брошена — failed");
+    let failed = JobStatus {
+        state: JobState::Failed,
+        updated_at: fmt_ts(now),
+        error: Some(error),
+        ..status.clone()
+    };
+    if let Err(e) = write_status(dir, &failed) {
+        tracing::warn!(error = %e, "брошенная задача обновления не отмечена как failed");
+        return status;
+    }
+    failed
 }
 
 /// Аудит `server.update.result {from, to, state, error, backup}` итоговой задачи (`backup` — имя
-/// копии перед обновлением или `null`) — ровно один раз:
-/// задача не итоговая или уже записана — ничего. Метка `audited-<задача>` берётся атомарно
-/// (`create_new`) **до** записи: одновременные вызовы (старт, опрос `GET /admin/update`, сбой
-/// задачи на сервере) пишут аудит один раз; сбой записи аудита снимает метку (повтор при
-/// следующем вызове), метку не создать — аудит не пишется (иначе — повтор на каждом опросе).
-/// Прежние метки удаляются.
+/// копии перед обновлением или `null`) — ровно один раз: задача не итоговая или уже записана —
+/// ничего ([`claim_audit`] без повтора `pending`, затем [`write_claimed`]).
 ///
 /// Зовётся при старте ([`boot`]) и при каждом `GET /admin/update`: помощник пишет `done` уже
 /// после того, как новый сервер ответил на `/health`, — при старте нового сервера задача ещё
 /// `starting`, её итог записывает опрос страницы (или следующий старт).
 pub async fn audit_result(dir: &Path, system: &SystemStore, status: &JobStatus) {
-    if !status.state.terminal() {
-        return;
-    }
-    let marker = dir.join(audited_marker(&status.job));
-    if marker.exists() {
-        return;
-    }
-    match std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&marker)
-    {
-        Ok(_) => {}
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return,
+    let (d, s) = (dir.to_path_buf(), status.clone());
+    let now = zam_store::time::now();
+    let claim = match tokio::task::spawn_blocking(move || claim_audit(&d, &s, false, now)).await {
+        Ok(c) => c,
         Err(e) => {
-            tracing::warn!(error = %e, "метка аудита итога обновления не записана: аудит отложен");
+            tracing::warn!(error = %e, "метка аудита итога обновления не проверена");
+            None
+        }
+    };
+    if let Some(claim) = claim {
+        write_claimed(system, status, claim).await;
+    }
+}
+
+/// Метка аудита итога (`audited-<задача>`, M8.10 §11, D12).
+#[derive(Debug, Serialize, Deserialize)]
+struct AuditMark {
+    state: MarkState,
+    at: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum MarkState {
+    /// Аудит начат: метка поставлена, запись ещё не подтверждена.
+    Pending,
+    /// `server.update.result` записан.
+    Done,
+}
+
+/// Что метка говорит об аудите задачи.
+enum Marked {
+    /// Метки нет.
+    Free,
+    /// `pending` с этого момента.
+    Pending(Timestamp),
+    /// Записано: `done`, а также пустая, не JSON, неизвестное состояние или время (метки 0.0.33
+    /// — пустой файл, M8.10 F26) и метка, которую не прочитать.
+    Done,
+}
+
+fn read_mark(path: &Path) -> Marked {
+    let bytes = match read_small(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Marked::Free,
+        Err(_) => return Marked::Done,
+    };
+    match serde_json::from_slice::<AuditMark>(&bytes) {
+        Ok(AuditMark {
+            state: MarkState::Pending,
+            at,
+        }) => parse_ts(&at).map_or(Marked::Done, Marked::Pending),
+        _ => Marked::Done,
+    }
+}
+
+/// Право записать итог задачи в аудит ([`claim_audit`]): метка `pending` поставлена; итог —
+/// [`AuditClaim::done`] или [`AuditClaim::release`].
+#[derive(Debug)]
+pub struct AuditClaim {
+    dir: PathBuf,
+    name: String,
+}
+
+impl AuditClaim {
+    /// Аудит записан: метка — `done` (атомарно); удаляются метки только задач старше своей
+    /// (порядок id — порядок создания, M8.10 §11, D19): метку новой задачи, итог которой пишется
+    /// одновременно, уборка не трогает.
+    pub fn done(self) {
+        let mark = AuditMark {
+            state: MarkState::Done,
+            at: fmt_ts(zam_store::time::now()),
+        };
+        if let Err(e) = write_json(&self.dir, &self.name, &mark) {
+            tracing::warn!(error = %e, "метка аудита итога обновления не отмечена done");
+        }
+        let Ok(rd) = std::fs::read_dir(&self.dir) else {
             return;
+        };
+        for e in rd.flatten() {
+            let n = e.file_name().to_string_lossy().into_owned();
+            if n.starts_with(AUDITED_PREFIX) && n < self.name {
+                let _ = std::fs::remove_file(e.path());
+            }
         }
     }
+
+    /// Аудит не записан: метка снимается — повтор при следующем вызове.
+    pub fn release(self) {
+        let _ = std::fs::remove_file(self.dir.join(&self.name));
+    }
+}
+
+/// Блокирующая часть [`audit_result`]: итоговую задачу `status` нужно записать в аудит — метка
+/// `pending` поставлена этим вызовом (`create_new` — одновременные вызовы берут её один раз).
+/// Метка `done` или неразборная — ничего; `pending` — только при `retry_pending` (старт сервера)
+/// и старше [`PENDING_RETRY_MIN`] мин на `now`. Метку не создать — WARN, ничего (иначе — повтор
+/// на каждом опросе). Тело пишется после `create_new`: упавший в этом окне процесс оставляет
+/// пустую метку — «записано», повтора не будет (окно — одна запись).
+pub fn claim_audit(
+    dir: &Path,
+    status: &JobStatus,
+    retry_pending: bool,
+    now: Timestamp,
+) -> Option<AuditClaim> {
+    if !status.state.terminal() {
+        return None;
+    }
+    let name = audited_marker(&status.job);
+    let path = dir.join(&name);
+    let pending = AuditMark {
+        state: MarkState::Pending,
+        at: fmt_ts(now),
+    };
+    let claim = || AuditClaim {
+        dir: dir.to_path_buf(),
+        name: name.clone(),
+    };
+    match read_mark(&path) {
+        Marked::Done => None,
+        Marked::Pending(at) => {
+            let old = now.duration_since(at) > SignedDuration::from_mins(PENDING_RETRY_MIN);
+            if !(retry_pending && old) {
+                return None;
+            }
+            tracing::warn!(job = %status.job, "аудит итога обновления не подтверждён прежним процессом — повтор");
+            match write_json(dir, &name, &pending) {
+                Ok(()) => Some(claim()),
+                Err(e) => {
+                    tracing::warn!(error = %e, "метка аудита итога обновления не записана");
+                    None
+                }
+            }
+        }
+        Marked::Free => {
+            let body = serde_json::to_vec(&pending).ok()?;
+            let created = std::fs::create_dir_all(dir).and_then(|()| {
+                guarded(
+                    std::fs::OpenOptions::new().write(true).create_new(true),
+                    false,
+                )
+                .open(&path)
+            });
+            match created {
+                Ok(mut f) => {
+                    if let Err(e) = f.write_all(&body) {
+                        tracing::warn!(error = %e, "метка аудита итога обновления не дописана");
+                    }
+                    Some(claim())
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => None,
+                Err(e) => {
+                    tracing::warn!(error = %e, "метка аудита итога обновления не записана: аудит отложен");
+                    None
+                }
+            }
+        }
+    }
+}
+
+/// Запись `server.update.result` по метке `claim` ([`claim_audit`]): успех — метка `done`, сбой —
+/// метка снимается (WARN). Файлы меток — в блокирующем потоке.
+pub async fn write_claimed(system: &SystemStore, status: &JobStatus, claim: AuditClaim) {
     let details = json!({
         "from": status.from,
         "to": status.to,
@@ -795,18 +991,10 @@ pub async fn audit_result(dir: &Path, system: &SystemStore, status: &JobStatus) 
         .await
     {
         tracing::warn!(error = %e, "аудит server.update.result не записан");
-        let _ = std::fs::remove_file(&marker);
+        let _ = tokio::task::spawn_blocking(move || claim.release()).await;
         return;
     }
-    let own = marker.file_name().map(std::ffi::OsStr::to_os_string);
-    if let Ok(rd) = std::fs::read_dir(dir) {
-        for e in rd.flatten() {
-            let n = e.file_name();
-            if n.to_string_lossy().starts_with(AUDITED_PREFIX) && Some(&n) != own.as_ref() {
-                let _ = std::fs::remove_file(e.path());
-            }
-        }
-    }
+    let _ = tokio::task::spawn_blocking(move || claim.done()).await;
 }
 
 /// Имя метки задачи `job`: символы вне `[A-Za-z0-9_-]` — `_`, не длиннее 64.
@@ -837,18 +1025,34 @@ fn audited_marker(job: &str) -> String {
 /// службы.
 #[cfg(windows)]
 pub fn spawn_helper(dir: &Path, config: &Path, service: &str) -> io::Result<()> {
-    spawn_helper_from(&std::env::current_exe()?, dir, config, service)
+    spawn_helper_from(
+        &std::env::current_exe()?,
+        dir,
+        config,
+        service,
+        &["--request"],
+    )
 }
 
-/// [`spawn_helper`] с копией `exe` (тест — безвредный системный exe вместо самого теста).
+/// [`spawn_helper`] с копией `exe` (тест — безвредный системный exe вместо самого теста) и
+/// аргументами режима помощника `mode_args` после общих (`--request`; M8.10 F21 — общий запуск
+/// для других режимов). Прежний `bin` занят (помощник ещё работает: Windows не удаляет открытый
+/// exe) — ошибка с текстом для человека (M8.10 §11, D16).
 #[cfg(windows)]
-fn spawn_helper_from(exe: &Path, dir: &Path, config: &Path, service: &str) -> io::Result<()> {
+pub(crate) fn spawn_helper_from(
+    exe: &Path,
+    dir: &Path,
+    config: &Path,
+    service: &str,
+    mode_args: &[&str],
+) -> io::Result<()> {
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
     const DETACHED_PROCESS: u32 = 0x0000_0008;
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
     const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
     const ERROR_ACCESS_DENIED: i32 = 5;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
     let install = exe
         .parent()
         .ok_or_else(|| io::Error::other("каталог zam-server не найден"))?;
@@ -862,6 +1066,21 @@ fn spawn_helper_from(exe: &Path, dir: &Path, config: &Path, service: &str) -> io
     match std::fs::remove_dir_all(&bin) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e)
+            if e.kind() == io::ErrorKind::PermissionDenied
+                || matches!(
+                    e.raw_os_error(),
+                    Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)
+                ) =>
+        {
+            return Err(io::Error::new(
+                e.kind(),
+                format!(
+                    "прежний помощник ещё работает ({} занят); дождитесь его итога",
+                    bin.display()
+                ),
+            ));
+        }
         Err(e) => return Err(e),
     }
     crate::vault::acl::create_private_dir(&bin)?;
@@ -875,7 +1094,7 @@ fn spawn_helper_from(exe: &Path, dir: &Path, config: &Path, service: &str) -> io
             .arg(service)
             .arg("--install-dir")
             .arg(install)
-            .arg("--request")
+            .args(mode_args)
             .current_dir(install)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -1276,12 +1495,211 @@ mod tests {
         let d = crate::test_util::dir_in_target("update-helper-spawn");
         let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
         let src = PathBuf::from(root).join("System32").join("whoami.exe");
-        spawn_helper_from(&src, &d, Path::new("C:\\zam\\config.toml"), "zam-test").unwrap();
+        spawn_helper_from(
+            &src,
+            &d,
+            Path::new("C:\\zam\\config.toml"),
+            "zam-test",
+            &["--request"],
+        )
+        .unwrap();
         let copy = d.join("bin").join("zam-server.exe");
         assert_eq!(
             std::fs::metadata(&copy).unwrap().len(),
             std::fs::metadata(&src).unwrap().len()
         );
+    }
+
+    /// M8.10 §11, D16: прежний помощник ещё работает — файл в `<dir>\bin` открыт без права
+    /// удаления (как exe работающего процесса): новый помощник не запускается, причина —
+    /// человеческим текстом с путём `bin`, а не ошибкой ОС; файл не тронут.
+    #[cfg(windows)]
+    #[test]
+    fn busy_helper_bin_text() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let d = crate::test_util::dir_in_target("update-helper-busy");
+        let bin = d.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let held = bin.join("zam-server.exe");
+        std::fs::write(&held, b"old helper").unwrap();
+        let open = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&held)
+            .unwrap();
+        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+        let src = PathBuf::from(root).join("System32").join("whoami.exe");
+        let e = spawn_helper_from(
+            &src,
+            &d,
+            Path::new("C:\\zam\\config.toml"),
+            "zam-test",
+            &["--request"],
+        )
+        .unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            format!(
+                "прежний помощник ещё работает ({} занят); дождитесь его итога",
+                bin.display()
+            )
+        );
+        drop(open);
+        assert_eq!(std::fs::read(&held).unwrap(), b"old helper");
+    }
+
+    /// Метка аудита итога задачи `job` в каталоге `d`: её JSON (`None` — метки нет).
+    fn marker_of(d: &Path, job: &str) -> Option<serde_json::Value> {
+        let raw = std::fs::read(d.join(audited_marker(job))).ok()?;
+        Some(serde_json::from_slice(&raw).unwrap_or(serde_json::Value::Null))
+    }
+
+    /// Хранилище аудита в каталоге `d` и записи `server.update.result` по задаче `job`.
+    async fn results(sys: &SystemStore, job: &str) -> usize {
+        sys.list_audit(100, None)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.action == "server.update.result" && r.target.as_deref() == Some(job))
+            .count()
+    }
+
+    /// Итоговая задача `job` (`done`).
+    fn done_job(job: &str) -> JobStatus {
+        JobStatus {
+            job: job.into(),
+            state: Done,
+            ..sample_status()
+        }
+    }
+
+    /// M8.10 §11, D12 (и F26): метка — JSON `{state, at}`; `pending` ставится до записи аудита,
+    /// `done` — после; `pending` — повтор только при старте и только старше 10 мин; пустая или
+    /// не JSON метка (0.0.33) — `done`, повтора нет.
+    #[tokio::test]
+    async fn audit_marker_pending_done_and_boot_retry() {
+        let d = crate::test_util::dir_in_target("update-audit-marker");
+        let dd = zam_store::DataDir::open(&d.join("data")).unwrap();
+        let sys = SystemStore::open(&dd).unwrap();
+        let upd = d.join("update");
+        let j = done_job("01JOBDONE0000000000000000A");
+        write_status(&upd, &j).unwrap();
+        // обычный аудит: одна запись, метка — done
+        audit_result(&upd, &sys, &j).await;
+        audit_result(&upd, &sys, &j).await;
+        assert_eq!(results(&sys, &j.job).await, 1);
+        let m = marker_of(&upd, &j.job).unwrap();
+        assert_eq!(m["state"], "done", "{m}");
+        assert!(parse_ts(m["at"].as_str().unwrap()).is_ok(), "{m}");
+
+        // процесс упал между меткой и записью аудита: метка pending
+        let k = done_job("01JOBPEND0000000000000000B");
+        write_status(&upd, &k).unwrap();
+        let pending = |at: Timestamp| {
+            let body = json!({"state": "pending", "at": fmt_ts(at)}).to_string();
+            std::fs::write(upd.join(audited_marker(&k.job)), body).unwrap();
+        };
+        let now = zam_store::time::now();
+        // опрос страницы pending не повторяет: аудит, возможно, идёт в этом процессе
+        pending(now - SignedDuration::from_mins(30));
+        audit_result(&upd, &sys, &k).await;
+        assert_eq!(results(&sys, &k.job).await, 0);
+        // старт: pending моложе 10 мин — не повторяется
+        let (mode, setup) = (
+            Mode {
+                kind: ModeKind::Console,
+                service: None,
+                can_apply: false,
+                reason: None,
+            },
+            Setup::default(),
+        );
+        pending(now - SignedDuration::from_mins(9));
+        boot(&upd, &sys, &mode, &setup, 900).await;
+        assert_eq!(results(&sys, &k.job).await, 0);
+        assert_eq!(marker_of(&upd, &k.job).unwrap()["state"], "pending");
+        // старт: старше 10 мин — повтор, метка done; следующий старт — без записи
+        pending(now - SignedDuration::from_mins(11));
+        boot(&upd, &sys, &mode, &setup, 900).await;
+        assert_eq!(results(&sys, &k.job).await, 1);
+        assert_eq!(marker_of(&upd, &k.job).unwrap()["state"], "done");
+        boot(&upd, &sys, &mode, &setup, 900).await;
+        assert_eq!(results(&sys, &k.job).await, 1);
+
+        // метки 0.0.33 — пустой файл; не JSON — тоже «записано»: повтора нет ни при старте, ни
+        // в опросе
+        for (i, body) in ["", "не json", "[1]"].into_iter().enumerate() {
+            let old = done_job(&format!("01JOBOLD{i}00000000000000000C"));
+            write_status(&upd, &old).unwrap();
+            std::fs::write(upd.join(audited_marker(&old.job)), body).unwrap();
+            boot(&upd, &sys, &mode, &setup, 900).await;
+            audit_result(&upd, &sys, &old).await;
+            assert_eq!(results(&sys, &old.job).await, 0, "{body:?}");
+        }
+    }
+
+    /// M8.10 §11, D19: после записи итога удаляются только метки задач старше своей (порядок
+    /// id — порядок создания): метка новой задачи, итог которой пишется одновременно, остаётся —
+    /// второго `server.update.result` по ней нет.
+    #[tokio::test]
+    async fn audited_sweep_keeps_newer_jobs() {
+        let d = crate::test_util::dir_in_target("update-audit-sweep");
+        let dd = zam_store::DataDir::open(&d.join("data")).unwrap();
+        let sys = SystemStore::open(&dd).unwrap();
+        let upd = d.join("update");
+        let (older, mid, newer) = (
+            "01AAAAAAAAAAAAAAAAAAAAAAAA",
+            "01BBBBBBBBBBBBBBBBBBBBBBBB",
+            "01CCCCCCCCCCCCCCCCCCCCCCCC",
+        );
+        std::fs::create_dir_all(&upd).unwrap();
+        for j in [older, newer] {
+            let body = json!({"state": "done", "at": fmt_ts(zam_store::time::now())});
+            std::fs::write(upd.join(audited_marker(j)), body.to_string()).unwrap();
+        }
+        audit_result(&upd, &sys, &done_job(mid)).await;
+        assert_eq!(results(&sys, mid).await, 1);
+        assert!(marker_of(&upd, older).is_none(), "старшая метка удалена");
+        assert_eq!(marker_of(&upd, newer).unwrap()["state"], "done");
+        assert_eq!(marker_of(&upd, mid).unwrap()["state"], "done");
+        // итог новой задачи не пишется второй раз
+        audit_result(&upd, &sys, &done_job(newer)).await;
+        assert_eq!(results(&sys, newer).await, 0);
+    }
+
+    /// M8.10 §11, D23: задача `backup`, а копия в этом процессе не идёт дольше минуты (замок
+    /// копий свободен) — `failed` «копия перед обновлением прервана»; копия идёт или кончилась
+    /// меньше минуты назад — задача не трогается.
+    #[test]
+    fn expire_backup_when_copy_idle() {
+        let d = crate::test_util::dir_in_target("update-expire-backup");
+        let job = job_at(Backup, AT);
+        let now = ts("2026-12-03T10:01:01Z");
+        // копия идёт — не трогается, как бы давно ни было
+        assert_eq!(expire_backup(&d, job.clone(), true, None, now), job);
+        // копия кончилась 30 с назад — ещё нет
+        let recent = Some(ts("2026-12-03T10:00:31Z"));
+        assert_eq!(expire_backup(&d, job.clone(), false, recent, now), job);
+        assert!(read_status(&d).is_none(), "ничего не записано");
+        // ровно минута от начала — ещё нет
+        let edge = ts("2026-12-03T10:01:00Z");
+        assert_eq!(expire_backup(&d, job.clone(), false, None, edge), job);
+        // копий в процессе не было, задача — дольше минуты
+        let got = expire_backup(&d, job.clone(), false, None, now);
+        assert_eq!(got.state, Failed);
+        assert_eq!(got.updated_at, "2026-12-03T10:01:01.000000Z");
+        let e = got.error.clone().unwrap();
+        assert!(e.starts_with("копия перед обновлением прервана"), "{e}");
+        assert_eq!(read_status(&d), Some(got));
+        // копия кончилась дольше минуты назад
+        let old = Some(ts("2026-12-03T10:00:00Z"));
+        assert_eq!(
+            expire_backup(&d, job.clone(), false, old, now).state,
+            Failed
+        );
+        // не `backup` — не трогается
+        let req = job_at(Requested, AT);
+        assert_eq!(expire_backup(&d, req.clone(), false, None, now), req);
     }
 
     fn sample_status() -> JobStatus {
@@ -1332,14 +1750,7 @@ mod tests {
 
         // журнал: ссылка — ошибка, цель без изменений
         symlink(&victim, upd.join(LOG_FILE)).unwrap();
-        assert!(
-            append_log(
-                &upd,
-                "строка
-"
-            )
-            .is_err()
-        );
+        assert!(append_log(&upd, "строка\n").is_err());
         assert_eq!(std::fs::read(&victim).unwrap(), body);
         // ротация ссылку не трогает (она не файл журнала)
         rotate_log(&upd, 0);

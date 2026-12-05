@@ -656,9 +656,14 @@ async fn update_cmd(cmd: UpdateCmd) -> anyhow::Result<()> {
         UpdateCmd::Check { opts, json } => {
             // каталог данных не нужен: только `[update]`
             let cfg = load_config(opts)?;
-            let flavor = update::flavor(&zam_server::qdrant::exe_dir()?);
             let platform = zam_core::version::PLATFORM;
-            let checker = UpdateChecker::for_running(&cfg.update, version(), platform, flavor);
+            let checker = UpdateChecker::for_running(
+                &cfg.update,
+                version(),
+                platform,
+                update::running_flavor(),
+            );
+            let flavor = checker.flavor().to_string();
             let view = match checker.check_now().await {
                 Ok(v) => v,
                 Err(e) => {
@@ -669,7 +674,7 @@ async fn update_cmd(cmd: UpdateCmd) -> anyhow::Result<()> {
             if json {
                 println!("{}", serde_json::to_string(&view)?);
             } else {
-                println!("{}", view.text(version(), platform, flavor));
+                println!("{}", view.text(version(), platform, &flavor));
             }
             if view.error.is_some() {
                 std::process::exit(1);

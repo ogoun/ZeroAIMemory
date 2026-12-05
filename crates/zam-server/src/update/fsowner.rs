@@ -19,8 +19,9 @@
 //! **Конфигурация и каталог установки — только root** ([`check_root_owned`]): помощник от root
 //! берёт из конфигурации `api_url`, `repo` и `data_dir` и запускает исполняемые файлы каталога
 //! установки, поэтому файл конфигурации, каталог установки, сам `zam-server` в нём и каждый
-//! каталог на пути к ним (и до разрешения ссылок, и после) принадлежат root и закрыты на запись
-//! группе и прочим; иначе — отказ до любого действия. Перед заменой файлов то же проверяется для
+//! каталог на пути к ним (и до разрешения ссылок, и после, и на пути к цели каждой
+//! промежуточной ссылки — M8.10 §11, D36) принадлежат root и закрыты на запись группе и прочим;
+//! иначе — отказ до любого действия. Перед заменой файлов то же проверяется для
 //! каталогов комплекта внутри каталога установки ([`check_install_dirs`]: настоящий каталог, не
 //! ссылка).
 //!
@@ -131,7 +132,8 @@ pub fn own_user() -> Option<String> {
     #[cfg(target_os = "linux")]
     {
         let mut buf = vec![0 as libc::c_char; 16 * 1024];
-        // SAFETY: как в user_account; pw_name указывает в buf, строка копируется до его освобождения
+        // SAFETY: как в user_account; pw_name указывает в buf, строка копируется до его
+        // освобождения
         unsafe {
             let mut pwd: libc::passwd = std::mem::zeroed();
             let mut res: *mut libc::passwd = std::ptr::null_mut();
@@ -186,10 +188,35 @@ pub fn check_service_owner(
     ))
 }
 
+/// Отказ «каталог данных принадлежит root» (uid `uid`, gid `gid`) с командой, которая передаёт
+/// его пользователю службы `user` (M8.10 §11, D39): группа — основная группа его учётной записи
+/// `account` (`(uid, gid)`, [`user_account`]), нет такой — `user:user`.
+pub fn root_data_dir_hint(
+    data_dir: &Path,
+    uid: u32,
+    gid: u32,
+    user: &str,
+    account: Option<(u32, u32)>,
+) -> String {
+    let group = account.map_or_else(|| user.to_string(), |(_, g)| g.to_string());
+    format!(
+        "каталог данных {} принадлежит root (uid {uid}, gid {gid}): помощник обновления от root \
+         работает с файлами каталога данных только правами его владельца — передайте каталог \
+         пользователю службы (sudo chown -R {user}:{group} {})",
+        data_dir.display(),
+        super::job::quote_arg(&data_dir.display().to_string(), false)
+    )
+}
+
 /// Владелец каталога данных, с правами которого помощник от root трогает его файлы. Не root —
 /// `Ok(None)` (переключать нечего). От root: каталог не найден, его владелец или группа — root,
-/// система не Linux — отказ (помощник не работает).
-pub fn data_owner(data_dir: &Path) -> Result<Option<Owner>, String> {
+/// система не Linux — отказ (помощник не работает). `service_user` — пользователь службы для
+/// подсказки отказа (из юнита; `None` — по умолчанию `service install`); спрашивается только при
+/// отказе «каталог root».
+pub fn data_owner(
+    data_dir: &Path,
+    service_user: impl FnOnce() -> Option<String>,
+) -> Result<Option<Owner>, String> {
     if !is_root() {
         return Ok(None);
     }
@@ -203,14 +230,13 @@ pub fn data_owner(data_dir: &Path) -> Result<Option<Owner>, String> {
         }
         // gid 0 дал бы потоку права группы root — тоже отказ [решение исполнителя M8.9]
         if m.uid() == 0 || m.gid() == 0 {
-            return Err(format!(
-                "каталог данных {} принадлежит root (uid {}, gid {}): помощник обновления от root \
-                 работает с файлами каталога данных только правами его владельца — передайте \
-                 каталог пользователю службы (sudo chown -R zam:zam {})",
-                data_dir.display(),
+            let user = service_user().unwrap_or_else(|| crate::service::DEFAULT_USER.to_string());
+            return Err(root_data_dir_hint(
+                data_dir,
                 m.uid(),
                 m.gid(),
-                data_dir.display()
+                &user,
+                user_account(&user),
             ));
         }
         Ok(Some(Owner {
@@ -220,7 +246,7 @@ pub fn data_owner(data_dir: &Path) -> Result<Option<Owner>, String> {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = data_dir;
+        let _ = (data_dir, service_user);
         Err("помощник обновления от root работает только на Linux".into())
     }
 }
@@ -303,22 +329,17 @@ pub fn run_as<T>(owner: Option<Owner>, f: impl FnOnce() -> io::Result<T>) -> io:
 }
 
 /// Linux от root: `path` (файл или каталог) и каждый каталог на пути к нему — и как записано, и
-/// после разрешения ссылок — принадлежат root и закрыты на запись группе и прочим (ссылки — только
-/// владелец root). Иначе — причина отказа. Путь — абсолютный.
+/// после разрешения ссылок, и на пути к цели каждой промежуточной ссылки ([`root_owned_chain`])
+/// — принадлежат root и закрыты на запись группе и прочим (ссылки — только владелец root). Иначе
+/// — причина отказа. Путь — абсолютный.
 #[cfg(unix)]
 pub fn check_root_owned(path: &Path) -> Result<(), String> {
     use std::os::unix::fs::MetadataExt;
-    let canon = std::fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let written = path.ancestors().map(|p| (p, false));
-    let resolved = canon.ancestors().map(|p| (p, true));
-    for (p, follow) in written.chain(resolved) {
-        if p.as_os_str().is_empty() {
-            continue;
-        }
+    for (p, follow) in root_owned_chain(path)? {
         let m = if follow {
-            std::fs::metadata(p)
+            std::fs::metadata(&p)
         } else {
-            std::fs::symlink_metadata(p)
+            std::fs::symlink_metadata(&p)
         }
         .map_err(|e| format!("{}: {e}", p.display()))?;
         let why = if m.uid() != 0 {
@@ -341,6 +362,33 @@ pub fn check_root_owned(path: &Path) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Что проверяет [`check_root_owned`]: `(путь, по ссылке)` без повторов — каждый предок `path`
+/// как записан (без перехода по ссылке), затем для каждого такого предка P — предки
+/// `canonicalize(P)` (по ссылке). Ссылка в середине пути (`/opt/a` → `/srv/x`, дальше
+/// `/srv/x/b` → `/etc/zam`) ведёт через каталог `/srv/x`, которого нет ни на записанном пути, ни
+/// на полностью разрешённом (`/etc/zam/…`): с записью в него ссылку `b` подменили бы (M8.10 §11,
+/// D36). Предок, который не разрешается, — отказ.
+#[cfg(unix)]
+pub fn root_owned_chain(path: &Path) -> Result<Vec<(PathBuf, bool)>, String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    let mut push = |p: &Path, follow: bool| {
+        if !p.as_os_str().is_empty() && seen.insert((p.to_path_buf(), follow)) {
+            out.push((p.to_path_buf(), follow));
+        }
+    };
+    for p in path.ancestors() {
+        push(p, false);
+    }
+    for p in path.ancestors().filter(|p| !p.as_os_str().is_empty()) {
+        let canon = std::fs::canonicalize(p).map_err(|e| format!("{}: {e}", p.display()))?;
+        for c in canon.ancestors() {
+            push(c, true);
+        }
+    }
+    Ok(out)
 }
 
 /// Вид каталога для [`trusted_dir`] (без перехода по ссылке): шов тестов без root.
@@ -527,7 +575,7 @@ mod tests {
             return;
         }
         let d = crate::test_util::dir_in_target("update-fsowner");
-        assert_eq!(data_owner(&d).unwrap(), None);
+        assert_eq!(data_owner(&d, || None).unwrap(), None);
         assert_eq!(run_as(None, || Ok(7)).unwrap(), 7);
     }
 
@@ -544,5 +592,96 @@ mod tests {
         let e = check_root_owned(&f).unwrap_err();
         assert!(e.contains("принадлежит uid"), "{e}");
         assert!(check_root_owned(Path::new("/")).is_ok());
+    }
+
+    /// M8.10 §11, D36: цепочка проверки «только root» — и предки цели ссылки каждого
+    /// промежуточного каталога: `<d>/opt/a` → `<d>/real/x`, а `<d>/real/x/b` → `<d>/etc`; каталог
+    /// `<d>/real/x` (через него подменили бы `b`) не лежит ни на записанном пути, ни на пути
+    /// после полного разрешения ссылок, но проверяется. Повторов в цепочке нет.
+    #[cfg(unix)]
+    #[test]
+    fn check_root_owned_canonical_ancestors() {
+        use std::os::unix::fs::symlink;
+        let d =
+            std::fs::canonicalize(crate::test_util::dir_in_target("update-fsowner-chain")).unwrap();
+        for p in ["opt", "real/x", "etc"] {
+            std::fs::create_dir_all(d.join(p)).unwrap();
+        }
+        std::fs::write(d.join("etc/config.toml"), "x").unwrap();
+        symlink(d.join("real/x"), d.join("opt/a")).unwrap();
+        symlink(d.join("etc"), d.join("real/x/b")).unwrap();
+        let path = d.join("opt/a/b/config.toml");
+        let chain = root_owned_chain(&path).unwrap();
+        let has = |p: &Path, follow: bool| chain.iter().any(|(q, f)| q == p && *f == follow);
+        // записанный путь — без перехода по ссылкам
+        assert!(
+            has(&path, false) && has(&d.join("opt/a"), false),
+            "{chain:?}"
+        );
+        // полностью разрешённый путь
+        assert!(has(&d.join("etc/config.toml"), true), "{chain:?}");
+        // цель промежуточной ссылки и её предки
+        assert!(has(&d.join("real/x"), true), "{chain:?}");
+        assert!(has(&d.join("real"), true), "{chain:?}");
+        let mut seen = std::collections::BTreeSet::new();
+        assert!(
+            chain.iter().all(|c| seen.insert(c.clone())),
+            "повтор: {chain:?}"
+        );
+        // от имени не root — отказ на самом пути (он не root)
+        if !is_root() {
+            let e = check_root_owned(&path).unwrap_err();
+            assert!(e.contains("принадлежит uid"), "{e}");
+        }
+    }
+
+    /// M8.10 §11, D37: не root переключиться на права root (uid 0) не может — `Err`, а права
+    /// файловой системы потока (`fsuid`, `fsgid`) остаются прежними. Под root — пропуск.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn as_owner_root_without_root_fails() {
+        if is_root() {
+            eprintln!("ПРОПУСК as_owner_root_without_root_fails: тест идёт от root");
+            return;
+        }
+        // SAFETY: setfsuid/setfsgid с недопустимым значением (-1) ничего не меняют и возвращают
+        // текущее; getegid — без побочных эффектов
+        let (fsuid, fsgid, egid) = unsafe {
+            (
+                libc::setfsuid(u32::MAX),
+                libc::setfsgid(u32::MAX),
+                libc::getegid(),
+            )
+        };
+        let r = as_owner(Some(Owner { uid: 0, gid: egid }));
+        let e = r.err().expect("переключение на root без root");
+        assert!(e.to_string().contains("setfsuid"), "{e}");
+        // SAFETY: как выше
+        let after = unsafe { (libc::setfsuid(u32::MAX), libc::setfsgid(u32::MAX)) };
+        assert_eq!(after, (fsuid, fsgid));
+        assert!(run_as(Some(Owner { uid: 0, gid: egid }), || Ok(())).is_err());
+    }
+
+    /// M8.10 §11, D39: подсказка «каталог данных принадлежит root» передаёт каталог пользователю
+    /// службы (из юнита), а не всегда `zam:zam`: учётная запись найдена — его основная группа,
+    /// нет — `пользователь:пользователь`. Источник пользователя спрашивается только от root.
+    #[test]
+    fn root_data_dir_hint_names_service_user() {
+        let d = Path::new("/var/lib/zam data");
+        let e = root_data_dir_hint(d, 0, 990, "zamsvc", Some((1001, 1002)));
+        assert!(
+            e.starts_with("каталог данных /var/lib/zam data принадлежит root (uid 0, gid 990)")
+        );
+        assert!(
+            e.ends_with("(sudo chown -R zamsvc:1002 '/var/lib/zam data')"),
+            "{e}"
+        );
+        let e = root_data_dir_hint(Path::new("/srv/zam"), 990, 0, "svc", None);
+        assert!(e.ends_with("(sudo chown -R svc:svc /srv/zam)"), "{e}");
+        if !is_root() {
+            let d = crate::test_util::dir_in_target("update-fsowner-hint");
+            let owner = data_owner(&d, || panic!("не root — пользователь службы не нужен"));
+            assert_eq!(owner.unwrap(), None);
+        }
     }
 }

@@ -18,7 +18,7 @@ use super::prepare::Prepared;
 use super::probe::probe_version;
 use super::signals::{SIGNAL, signal_reason};
 use super::{
-    ApplyArgs, BEAT_EVERY, LOCK_FILE, Outcome, POLL, ROLLBACK_RESERVE, Source, job_limit,
+    ApplyArgs, LOCK_FILE, Outcome, POLL, ROLLBACK_RESERVE, Source, beat_every, job_limit,
     rollback_dir,
 };
 use crate::update::control::ServiceControl;
@@ -420,12 +420,14 @@ impl Helper<'_> {
         (n != 0).then_some(n)
     }
 
-    /// Фоновый ход (`updated_at` раз в [`BEAT_EVERY`]) на время долгого шага.
+    /// Фоновый ход (`updated_at` раз в [`BEAT_EVERY`](super::BEAT_EVERY); в тестах — шов
+    /// `BEAT_EVERY_MS`) на время долгого шага.
     pub(super) fn beat(&self) -> Beat {
         let job = Arc::clone(&self.job);
+        let every = beat_every();
         let (tx, rx) = mpsc::channel::<()>();
         let handle = std::thread::spawn(move || {
-            while let Err(RecvTimeoutError::Timeout) = rx.recv_timeout(BEAT_EVERY) {
+            while let Err(RecvTimeoutError::Timeout) = rx.recv_timeout(every) {
                 job.lock().unwrap_or_else(PoisonError::into_inner).touch();
             }
         });

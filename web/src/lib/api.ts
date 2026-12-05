@@ -1042,7 +1042,8 @@ export interface ClientSeen {
 }
 
 /** `GET /admin/update`: версия, платформа и сборка сервера, режим, проверка выпусков, доступная
- * версия, выпуск без комплекта своей платформы, ход задачи и клиенты (недавние первыми). */
+ * версия, выпуск без комплекта своей платформы (`newer_missing` — чего в нём нет: `no_asset` —
+ * архива, `no_sums` — `SHA256SUMS`; M8.10), ход задачи и клиенты (недавние первыми). */
 export interface UpdateView {
   current: string;
   platform: string;
@@ -1051,6 +1052,7 @@ export interface UpdateView {
   check: UpdateCheck;
   available: UpdateRelease | null;
   newer_without_asset: string | null;
+  newer_missing?: 'no_asset' | 'no_sums' | null;
   job: UpdateJob | null;
   clients: ClientSeen[];
 }

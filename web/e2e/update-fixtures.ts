@@ -44,6 +44,7 @@ export interface FixView {
     asset: { name: string; size: number };
   } | null;
   newer_without_asset: string | null;
+  newer_missing?: 'no_asset' | 'no_sums' | null;
   job: FixJob | null;
   clients: FixClient[];
 }

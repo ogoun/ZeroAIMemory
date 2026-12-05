@@ -137,7 +137,8 @@ impl Env {
         let data_dir = crate::service::absolute_in(&install_dir, &cfg.data_dir);
         let update_dir = crate::update::update_dir(&data_dir);
         let work = work_dir(&install_dir, &update_dir);
-        let owner = fsowner::data_owner(&data_dir)?;
+        // пользователь службы — для подсказки отказа «каталог данных root» (M8.10 §11, D39)
+        let owner = fsowner::data_owner(&data_dir, || service_user(args))?;
         Ok(Env {
             cfg,
             config,
@@ -156,6 +157,26 @@ impl Env {
     /// Операция с файлами каталога данных — с правами его владельца (`fsowner::run_as`).
     pub(super) fn fs<T>(&self, f: impl FnOnce() -> std::io::Result<T>) -> std::io::Result<T> {
         fsowner::run_as(self.owner, f)
+    }
+}
+
+/// Пользователь службы помощника — `User=` юнита systemd `--service` (имя по умолчанию —
+/// `zam-server`); не служба (`--no-service`), не Linux или юнит без `User=` — `None`.
+fn service_user(args: &ApplyArgs) -> Option<String> {
+    if args.no_service {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        let name = args
+            .service
+            .as_deref()
+            .unwrap_or(crate::service::DEFAULT_NAME);
+        crate::service::systemd::service_user(name)
+    }
+    #[cfg(not(unix))]
+    {
+        None
     }
 }
 
@@ -178,6 +199,12 @@ impl Log {
             Ok(())
         });
         log
+    }
+
+    /// Журнал в каталоге `dir` от своего имени — модульным тестам без конфигурации помощника.
+    #[cfg(test)]
+    pub(super) fn in_dir(dir: PathBuf) -> Log {
+        Log { dir, owner: None }
     }
 
     /// Строка хода: в stderr и в журнал. Запись в stderr — без паники (`eprint!` паникует на

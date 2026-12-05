@@ -13,7 +13,7 @@ use super::env::{exe_name, trusted_url};
 use super::flow::{Helper, Step, Stop};
 use super::probe::{probe_version_until, probe_window};
 use super::signals::SIGNAL;
-use super::{POLL, PREPARE_LIMIT, PROBE_SPARE, SPACE_RESERVE, SUMS_MAX, span_text};
+use super::{FETCH_SETTLE, POLL, PREPARE_LIMIT, PROBE_SPARE, SPACE_RESERVE, SUMS_MAX, span_text};
 #[cfg(unix)]
 use crate::update::fsowner;
 use crate::update::install::{self, Existing};
@@ -75,6 +75,21 @@ pub fn short_of_space(dir: &Path, free: u64, need: u64) -> Option<String> {
             SPACE_RESERVE >> 20
         )
     })
+}
+
+/// Уборка каталога загрузки после неудачи. Windows — с повтором (M8.10 §11, D29): антивирус или
+/// индексатор ненадолго держит только что закрытый архив, а поток загрузки, не уложившийся в
+/// ожидание, мог ещё не закрыть файл; Linux — один раз (открытый файл удаляется).
+fn remove_download(dir: &Path) {
+    let tries = if cfg!(windows) { 10 } else { 1 };
+    for i in 0..tries {
+        match std::fs::remove_dir_all(dir) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound && i + 1 < tries => {
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            _ => return,
+        }
+    }
 }
 
 /// Каталоги прежних загрузок рабочего каталога (имя — версия) — удаляются.
@@ -194,7 +209,7 @@ impl Helper<'_> {
             .map_err(|e| format!("каталог загрузки: {e}"))?;
         let res = self.fetch_and_verify(target, &archive, &sums, &download, deadline);
         if res.is_err() {
-            let _ = std::fs::remove_dir_all(&download);
+            remove_download(&download);
         }
         res
     }
@@ -286,13 +301,27 @@ impl Helper<'_> {
     /// Загрузка `url` в `dest` с размером `size` в отдельном потоке: срок `deadline`, ход
     /// [`Beat`](super::jobfile::Beat); сигнал проверяется раз в [`POLL`]. Сбой сети, 5xx,
     /// оборванное тело — до трёх повторов с начала через 2, 5 и 10 с
-    /// (`zam_fetch::download_with_retry`, M8.9 T11). Поток загрузки по сроку и сигналу не ждётся
-    /// (обрывается выходом помощника).
+    /// (`zam_fetch::download_with_retry`, M8.9 T11). Сигнал или срок — флаг остановки загрузки
+    /// (M8.10 §11, D29): поток бросает её между блоками тела и в паузах, помощник ждёт его до
+    /// [`FETCH_SETTLE`] — уборка каталога загрузки идёт после закрытия файла.
     fn fetch(&self, url: &str, dest: &Path, size: u64, deadline: Instant) -> Step<()> {
         let (u, d) = (url.to_string(), dest.to_path_buf());
-        self.polled(&format!("загрузка {url}"), deadline, move || {
-            zam_fetch::download_with_retry(&u, &d, Some(size), &zam_fetch::DOWNLOAD_RETRY_PAUSES)
-        })?
+        let signal = self.stop_flag();
+        let stop = move || signal() || Instant::now() >= deadline;
+        self.polled_settle(
+            &format!("загрузка {url}"),
+            deadline,
+            Some(FETCH_SETTLE),
+            move || {
+                zam_fetch::download_with_retry(
+                    &u,
+                    &d,
+                    Some(size),
+                    &zam_fetch::DOWNLOAD_RETRY_PAUSES,
+                    &stop,
+                )
+            },
+        )?
         .map_err(|e| Stop::Fail(e.to_string()))
     }
 
@@ -311,8 +340,9 @@ impl Helper<'_> {
         self.polled_settle(what, deadline, None, f)
     }
 
-    /// [`Helper::polled`]; `settle` — сколько ждать поток после сигнала (проба убивает свой
-    /// процесс сама и выходит за доли секунды — помощник не выходит раньше неё, W6.2).
+    /// [`Helper::polled`]; `settle` — сколько ждать поток после сигнала и после срока (проба
+    /// убивает свой процесс сама и выходит за доли секунды — помощник не выходит раньше неё,
+    /// W6.2; загрузка бросает файл по своему флагу — уборка после неё, M8.10 §11, D29).
     fn polled_settle<T: Send + 'static>(
         &self,
         what: &str,
@@ -336,7 +366,10 @@ impl Helper<'_> {
             match rx.recv_timeout(left.min(POLL)) {
                 Ok(r) => return Ok(r),
                 Err(RecvTimeoutError::Timeout) if Instant::now() < deadline => {}
-                Err(_) => {
+                Err(e) => {
+                    if let (RecvTimeoutError::Timeout, Some(s)) = (e, settle) {
+                        let _ = rx.recv_timeout(s);
+                    }
                     let limit = deadline.saturating_duration_since(self.t0);
                     return Err(Stop::Fail(format!(
                         "{what}: не уложилось в {}",

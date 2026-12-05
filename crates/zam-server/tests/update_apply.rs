@@ -259,6 +259,12 @@ struct TestCtl {
     /// Остановка и запуск отказывают (служба «не слушается»).
     fail_stop: bool,
     fail_start: bool,
+    /// Первое обновление юнитов (после замены файлов) отказывает (M8.10 §11, D31).
+    fail_refresh: bool,
+    /// Вызовы `refresh_units`.
+    refreshes: AtomicUsize,
+    /// Действие посреди остановки службы, после отметки и до её итога (M8.10 §11, D31).
+    on_stop: Option<Box<dyn Fn() + Send + Sync>>,
     /// Флаг прерывания помощника и шаг, на котором его поставить.
     signal: Option<(Arc<AtomicI32>, SignalAt)>,
     /// Версии по порядку запусков.
@@ -288,6 +294,9 @@ impl TestCtl {
             panic_on_stop: false,
             fail_stop: false,
             fail_start: false,
+            fail_refresh: false,
+            refreshes: AtomicUsize::new(0),
+            on_stop: None,
             signal: None,
             started: Mutex::new(Vec::new()),
             marks: Mutex::new(Vec::new()),
@@ -351,6 +360,9 @@ impl ServiceControl for TestCtl {
         if self.panic_on_stop {
             panic!("тестовая служба: сбой остановки");
         }
+        if let Some(f) = &self.on_stop {
+            f();
+        }
         if self.fail_stop {
             return Err("тестовая служба: отказ остановки".into());
         }
@@ -411,6 +423,10 @@ impl ServiceControl for TestCtl {
     }
 
     fn refresh_units(&self, _exe: &Path) -> Result<(), String> {
+        let n = self.refreshes.fetch_add(1, Ordering::SeqCst);
+        if self.fail_refresh && n == 0 {
+            return Err("тестовая служба: юниты не записаны".into());
+        }
         Ok(())
     }
 }
@@ -1046,5 +1062,162 @@ fn apply_db_rollback_command_line() {
     assert!(call.contains(&format!("cwd: {}", cwd.display())), "{call}");
     assert!(log.contains("откат баз: zam-server rollback --to v7 --system v3: выполнен"));
     assert_eq!(read(&sidecar(&st.install)).trim(), OLD);
+    ctl.kill();
+}
+
+/// M8.10 §11, D28: консольная задача (`--to`) после итога прошлой: первая запись перечитывает
+/// `status.json` — итоговый не мешает, задача доводится до итога со своим id; идущая задача
+/// сервера — отказ без записи. Окно «сервер начал задачу между ранней проверкой и первой записью»
+/// (там идёт проба установленного сервера) у интеграционного теста без шва — его проверяет
+/// модульный `update::apply::jobfile::tests::fresh_write_rereads_status`.
+#[test]
+fn console_fresh_rereads_final_status() {
+    let gh = FakeGithub::start();
+    gh.set_releases(vec![release(NEW)]);
+    let st = Stand::new("console-fresh", &gh);
+    let ctl = NoService {
+        data_dir: st.data.clone(),
+    };
+    let health = st.health();
+    let mut args = st.args(Source::To(v(NEW)));
+    args.no_service = true;
+    let old = JobStatus {
+        job: "job-old".into(),
+        from: "0.0.32".into(),
+        to: OLD.into(),
+        state: JobState::Failed,
+        started_at: "2026-12-01T10:00:00.000000Z".into(),
+        updated_at: "2026-12-01T10:05:00.000000Z".into(),
+        message: None,
+        error: Some("прошлая задача".into()),
+        backup: None,
+    };
+    job::write_status(&st.update_dir(), &old).unwrap();
+    let got = apply::run_with_env(&args, Vec::new(), &ctl, &health);
+    let log = read(&st.update_dir().join(job::LOG_FILE));
+    assert_eq!(got.state, JobState::Done, "{got:?}\n{log}");
+    assert_ne!(got.job, "job-old");
+    assert_eq!((got.from.as_str(), got.to.as_str()), (OLD, NEW));
+    assert_eq!(job::read_status(&st.update_dir()).unwrap(), got);
+    assert!(!log.contains("перехвачена"), "{log}");
+
+    // идёт задача сервера — консоль её не трогает
+    let server = JobStatus {
+        job: "job-srv".into(),
+        state: JobState::Requested,
+        error: None,
+        ..old
+    };
+    job::write_status(&st.update_dir(), &server).unwrap();
+    let mut again = st.args(Source::To(v("0.0.35")));
+    again.no_service = true;
+    let got = apply::run_with_env(&again, Vec::new(), &ctl, &health);
+    assert_eq!(got.state, JobState::Failed, "{got:?}");
+    assert!(got.error.unwrap().starts_with("обновление уже идёт"));
+    assert_eq!(job::read_status(&st.update_dir()).unwrap(), server);
+}
+
+/// M8.10 §11, D31: (1) посреди шага (служба останавливается) сервер снял задачу и начал другую —
+/// фоновый ход шага (`Beat`, период — тестовый шов `apply::BEAT_EVERY_MS`) замечает чужую задачу
+/// и поверх неё не пишет; следующий шаг — отказ «работа прекращена», служба запущена снова,
+/// файлы прежние. (2) Юниты службы после замены файлов не обновились — откат: прежние файлы,
+/// прежняя версия запущена, итог `rolled_back` с причиной.
+#[test]
+fn foreign_job_mid_step_and_refresh_units_error() {
+    apply::BEAT_EVERY_MS.store(20, Ordering::SeqCst);
+    let gh = FakeGithub::start();
+    gh.set_releases(vec![release(NEW)]);
+
+    // (1) чужая задача посреди шага
+    let st = Stand::new("foreign-mid", &gh);
+    let mut ctl = TestCtl::new(&st, NewStart::Ok);
+    let upd = st.update_dir();
+    type Seen = (JobStatus, JobStatus, Option<JobStatus>, String);
+    let seen: Arc<Mutex<Option<Seen>>> = Arc::new(Mutex::new(None));
+    let other = JobStatus {
+        job: "job-2".into(),
+        from: OLD.into(),
+        to: NEW.into(),
+        state: JobState::Requested,
+        started_at: "2026-12-03T10:30:00.000000Z".into(),
+        updated_at: "2026-12-03T10:30:00.000000Z".into(),
+        message: None,
+        error: None,
+        backup: None,
+    };
+    {
+        let (upd, seen, other) = (upd.clone(), Arc::clone(&seen), other.clone());
+        ctl.on_stop = Some(Box::new(move || {
+            let own = job::read_status(&upd).unwrap();
+            // свой ход: фоновый ход обновляет `updated_at`
+            std::thread::sleep(Duration::from_millis(200));
+            let beaten = job::read_status(&upd).unwrap();
+            job::write_status(&upd, &other).unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+            let log = std::fs::read_to_string(upd.join(job::LOG_FILE)).unwrap_or_default();
+            *seen.lock().unwrap() = Some((own, beaten, job::read_status(&upd), log));
+        }));
+    }
+    let health = st.health();
+    st.request(NEW, json!({}));
+    let got = apply::run_with_env(&st.args(Source::Request), Vec::new(), &ctl, &health);
+    let log = read(&upd.join(job::LOG_FILE));
+    let (own, beaten, during, log_during) = seen.lock().unwrap().take().expect("остановка была");
+    assert_eq!(own.state, JobState::Stopping, "{own:?}");
+    assert_eq!(beaten.job, "job-1");
+    assert_ne!(beaten.updated_at, own.updated_at, "фоновый ход шёл");
+    assert_eq!(
+        during.as_ref(),
+        Some(&other),
+        "фоновый ход не пишет поверх чужой задачи"
+    );
+    assert!(
+        log_during.contains("перехвачена: в status.json другая задача job-2 (requested)"),
+        "ход шага заметил чужую задачу сам: {log_during}"
+    );
+    assert_eq!(got.state, JobState::Failed, "{got:?}\n{log}");
+    let e = got.error.unwrap();
+    assert!(
+        e.starts_with("работа прекращена: в status.json другая задача job-2"),
+        "{e}"
+    );
+    assert_eq!(job::read_status(&upd), Some(other));
+    assert_eq!(read(&sidecar(&st.install)).trim(), OLD);
+    assert_eq!((ctl.stops(), ctl.starts()), (1, 1), "служба запущена снова");
+    ctl.kill();
+
+    // (2) юниты не обновились — откат
+    let st = Stand::new("refresh-fail", &gh);
+    let mut ctl = TestCtl::new(&st, NewStart::Ok);
+    ctl.fail_refresh = true;
+    let health = st.health();
+    ctl.start().unwrap();
+    assert!(
+        wait_health(&health, OLD, Duration::from_secs(60)),
+        "прежний сервер не поднялся: {}",
+        read(&st.root.join("serve-0.log"))
+    );
+    st.request(NEW, json!({}));
+    let got = apply::run_with_env(&st.args(Source::Request), Vec::new(), &ctl, &health);
+    let log = read(&st.update_dir().join(job::LOG_FILE));
+    assert_eq!(got.state, JobState::RolledBack, "{got:?}\n{log}");
+    let e = got.error.clone().unwrap();
+    assert!(
+        e.starts_with("юниты службы не обновлены: тестовая служба: юниты не записаны"),
+        "{e}"
+    );
+    assert_eq!(read(&sidecar(&st.install)).trim(), OLD);
+    assert_eq!(read(&st.install.join("README-install.md")), "readme old");
+    assert_eq!(
+        ctl.refreshes.load(Ordering::SeqCst),
+        2,
+        "после замены и в откате"
+    );
+    assert_eq!(
+        *ctl.started.lock().unwrap(),
+        vec![OLD, OLD],
+        "новая версия не запускалась"
+    );
+    assert!(health(&v(OLD)));
     ctl.kill();
 }

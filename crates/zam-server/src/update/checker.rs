@@ -21,7 +21,10 @@
 //!   без комплекта». Ошибка проверки прежний итог не стирает **[решение исполнителя M8.9]**:
 //!   администратор видит последнюю известную версию и причину, по которой она не обновилась.
 //! - **Своя версия** не разбирается (подмена отладочной сборки — любой текст, решение R1) —
-//!   каждая проверка — ошибка без запроса, без паники.
+//!   каждая проверка — ошибка без запроса, без паники. Так же — **сборка** (`cpu|gpu`) не
+//!   определилась ([`UpdateChecker::for_running`], M8.10 §11, D07): «не удалось определить сборку
+//!   (cpu/gpu): …», доступного выпуска нет **[решение исполнителя M8.10]** — тихий `cpu` предложил
+//!   бы gpu-установке чужой комплект.
 //!
 //! Время — `zam_store::time::now()` (в тестах — замороженные часы); ожидание фоновой проверки —
 //! `tokio::time`.
@@ -35,7 +38,7 @@ use tokio::task::JoinHandle;
 use zam_core::version::{self, Version};
 use zam_store::time::{self, ser_ts_opt};
 
-use super::releases::{self, Listing, Release, ReleasesError};
+use super::releases::{self, Listing, Missing, Release, ReleasesError};
 use crate::app::ShutdownSignal;
 use crate::config::UpdateSection;
 
@@ -50,6 +53,8 @@ pub const MANUAL_GAP: SignedDuration = SignedDuration::from_secs(60);
 /// сбрасывается каждый час, а неверный `x-ratelimit-reset` зеркала не должен выключить проверку
 /// надолго.
 pub const RATE_LIMIT_MAX_WAIT: SignedDuration = SignedDuration::from_hours(1);
+/// Сборка, которая не определилась ([`UpdateChecker::flavor`]): в API и тексте вместо `cpu|gpu`.
+pub const UNKNOWN_FLAVOR: &str = "unknown";
 
 /// Отказ «Проверить сейчас».
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -57,9 +62,10 @@ pub enum CheckError {
     /// `[update] check = false`.
     #[error("проверка выпусков выключена: [update] check = false")]
     Disabled,
-    /// Прошлая попытка проверки — меньше [`MANUAL_GAP`] назад.
+    /// Прошлая попытка проверки — меньше [`MANUAL_GAP`] назад; `left` — сколько осталось до
+    /// разрешённой проверки (в API — `Retry-After`, M8.10 §11, D65).
     #[error("проверка выпусков была меньше минуты назад: повторите позже")]
-    TooSoon,
+    TooSoon { left: Duration },
     /// Идёт другая проверка (фоновая или ручная) и не кончилась за [`MANUAL_LOCK_WAIT`].
     #[error("проверка выпусков уже идёт: повторите через минуту")]
     Running,
@@ -87,7 +93,7 @@ pub struct ReleaseView {
 }
 
 /// Итог проверки (§5.4: `check {enabled, checked_at, next_at, error}`, `available`,
-/// `newer_without_asset`). Время — UTC с микросекундами, как в остальном API.
+/// `newer_without_asset`, `newer_missing`). Время — UTC с микросекундами, как в остальном API.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CheckView {
     pub enabled: bool,
@@ -102,7 +108,13 @@ pub struct CheckView {
     pub available: Option<ReleaseView>,
     /// «Вышла X, комплекта для платформы нет».
     pub newer_without_asset: Option<String>,
+    /// Чего нет в `newer_without_asset` (M8.10 §11, D06): `no_asset` — архива комплекта этой
+    /// платформы и сборки, `no_sums` — `SHA256SUMS` (архив проверить нечем).
+    pub newer_missing: Option<&'static str>,
 }
+
+/// Текст для человека: в выпуске нет `SHA256SUMS` (`newer_missing = no_sums`).
+pub const NO_SUMS_TEXT: &str = "в выпуске нет SHA256SUMS — обновление кнопкой невозможно";
 
 impl CheckView {
     /// Текст для человека (`zam-server update check`): текущая версия, доступная, «без
@@ -130,7 +142,11 @@ impl CheckView {
             None => {}
         }
         if let Some(v) = &self.newer_without_asset {
-            out.push(format!("вышла {v}, комплекта для этой платформы нет"));
+            if self.newer_missing == Some(Missing::Sums.code()) {
+                out.push(format!("вышла {v}: {NO_SUMS_TEXT}"));
+            } else {
+                out.push(format!("вышла {v}, комплекта для этой платформы нет"));
+            }
         }
         if let Some(e) = &self.error {
             out.push(format!("ошибка: {e}"));
@@ -149,6 +165,7 @@ struct State {
     error: Option<String>,
     available: Option<Release>,
     newer_without_asset: Option<Version>,
+    newer_missing: Option<Missing>,
     /// `ETag` последнего полного списка: 304 оставляет итог, посчитанный по нему.
     etag: Option<String>,
     /// Лимит GitHub: до этого момента проверки в сеть не ходят.
@@ -165,7 +182,8 @@ pub struct UpdateChecker {
     /// Своя версия; не разобрана — текст ошибки каждой проверки.
     current: Result<Version, String>,
     platform: String,
-    flavor: String,
+    /// Сборка (`cpu|gpu`); не определилась — текст ошибки каждой проверки.
+    flavor: Result<String, String>,
     state: Mutex<State>,
     /// Одна проверка за раз.
     run: tokio::sync::Mutex<()>,
@@ -177,16 +195,17 @@ impl UpdateChecker {
     /// Проверка по `[update]` для версии `current`, платформы (`windows-x64|linux-x64`) и сборки
     /// (`cpu|gpu`). Фоновая — только после [`Self::start`].
     pub fn new(cfg: &UpdateSection, current: Version, platform: &str, flavor: &str) -> Arc<Self> {
-        Self::build(cfg, Ok(current), platform, flavor)
+        Self::build(cfg, Ok(current), platform, Ok(flavor.to_string()))
     }
 
-    /// Как [`Self::new`] для версии работающей программы текстом
-    /// (`zam_core::version::running`): не разобрана — проверки отвечают ошибкой.
+    /// Как [`Self::new`] для работающей программы: версия — текстом
+    /// (`zam_core::version::running`), сборка — итог `update::running_flavor`. Версия не
+    /// разобрана или сборка не определилась — проверки отвечают ошибкой без запроса.
     pub fn for_running(
         cfg: &UpdateSection,
         version: &str,
         platform: &str,
-        flavor: &str,
+        flavor: Result<&'static str, String>,
     ) -> Arc<Self> {
         let current = version::parse(version).ok_or_else(|| {
             format!(
@@ -194,6 +213,9 @@ impl UpdateChecker {
                  неизвестно"
             )
         });
+        let flavor = flavor
+            .map(str::to_string)
+            .map_err(|e| format!("не удалось определить сборку (cpu/gpu): {e}"));
         Self::build(cfg, current, platform, flavor)
     }
 
@@ -201,7 +223,7 @@ impl UpdateChecker {
         cfg: &UpdateSection,
         current: Result<Version, String>,
         platform: &str,
-        flavor: &str,
+        flavor: Result<String, String>,
     ) -> Arc<Self> {
         Arc::new(UpdateChecker {
             enabled: cfg.check,
@@ -210,7 +232,7 @@ impl UpdateChecker {
             interval: Duration::from_secs(u64::from(cfg.interval_hours) * 3600),
             current,
             platform: platform.to_string(),
-            flavor: flavor.to_string(),
+            flavor,
             state: Mutex::default(),
             run: tokio::sync::Mutex::new(()),
             task: Mutex::default(),
@@ -222,9 +244,9 @@ impl UpdateChecker {
         &self.platform
     }
 
-    /// Сборка комплекта (`cpu|gpu`).
+    /// Сборка комплекта (`cpu|gpu`); не определилась — [`UNKNOWN_FLAVOR`].
     pub fn flavor(&self) -> &str {
-        &self.flavor
+        self.flavor.as_deref().unwrap_or(UNKNOWN_FLAVOR)
     }
 
     /// Итог проверки сейчас (без запроса).
@@ -237,12 +259,13 @@ impl UpdateChecker {
             error: st.error.clone(),
             available: st.available.as_ref().map(|r| self.release_view(r)),
             newer_without_asset: st.newer_without_asset.as_ref().map(ToString::to_string),
+            newer_missing: st.newer_missing.map(Missing::code),
         }
     }
 
     /// «Проверить сейчас»: проверка и итог; выключена — [`CheckError::Disabled`], идущая проверка
     /// не кончилась за [`MANUAL_LOCK_WAIT`] — [`CheckError::Running`], прошлая попытка меньше
-    /// [`MANUAL_GAP`] назад — [`CheckError::TooSoon`]. Круг повторов запроса — до
+    /// [`MANUAL_GAP`] назад — [`CheckError::TooSoon`] с остатком. Круг повторов запроса — до
     /// [`releases::ROUND_MANUAL`]. Ошибка запроса — в [`CheckView::error`], не `Err`.
     pub async fn check_now(&self) -> Result<CheckView, CheckError> {
         if !self.enabled {
@@ -256,7 +279,8 @@ impl UpdateChecker {
         if let Some(last) = last {
             let since = time::now().duration_since(last);
             if since >= SignedDuration::ZERO && since < MANUAL_GAP {
-                return Err(CheckError::TooSoon);
+                let left = Duration::try_from(MANUAL_GAP - since).unwrap_or_default();
+                return Err(CheckError::TooSoon { left });
             }
         }
         self.check(releases::ROUND_MANUAL).await;
@@ -299,9 +323,9 @@ impl UpdateChecker {
             st.last_attempt = Some(now);
             (st.etag.clone(), st.blocked_until.is_some_and(|u| now < u))
         };
-        let current = match &self.current {
-            Ok(v) => v.clone(),
-            Err(e) => {
+        let (current, flavor) = match (&self.current, &self.flavor) {
+            (Ok(v), Ok(f)) => (v.clone(), f.as_str()),
+            (Err(e), _) | (_, Err(e)) => {
                 let mut st = self.state();
                 st.checked_at = Some(now);
                 st.error = Some(e.clone());
@@ -317,7 +341,7 @@ impl UpdateChecker {
             releases::list_within(&api, &repo, etag.as_deref(), round)
         })
         .await
-        .unwrap_or_else(|e| Err(ReleasesError::Http(format!("запрос прерван: {e}"))));
+        .unwrap_or_else(|e| Err(ReleasesError::Net(format!("запрос прерван: {e}"))));
         let now = time::now();
         let mut st = self.state();
         st.checked_at = Some(now);
@@ -325,7 +349,7 @@ impl UpdateChecker {
         match res {
             Ok(Listing::NotModified) => st.error = None,
             Ok(Listing::Fresh { releases, etag }) => {
-                let p = releases::pick(&releases, &current, &self.platform, &self.flavor);
+                let p = releases::pick(&releases, &current, &self.platform, flavor);
                 match &p.available {
                     Some(r) => {
                         tracing::info!(version = %r.version, "проверка выпусков: доступна новая версия")
@@ -334,6 +358,7 @@ impl UpdateChecker {
                 }
                 st.available = p.available;
                 st.newer_without_asset = p.newer_without_asset;
+                st.newer_missing = p.missing;
                 st.etag = etag;
                 st.error = None;
             }
@@ -371,7 +396,7 @@ impl UpdateChecker {
     }
 
     fn release_view(&self, r: &Release) -> ReleaseView {
-        let name = releases::asset_name(&r.version, &self.platform, &self.flavor);
+        let name = releases::asset_name(&r.version, &self.platform, self.flavor());
         let size = r.asset(&name).map_or(0, |a| a.size);
         ReleaseView {
             version: r.version.to_string(),
@@ -428,6 +453,7 @@ mod tests {
             error: None,
             available: None,
             newer_without_asset: None,
+            newer_missing: None,
         }
     }
 
@@ -450,16 +476,22 @@ mod tests {
             },
         });
         v.newer_without_asset = Some("0.0.35".into());
-        v.error = Some("GitHub не ответил: код 500".into());
+        v.newer_missing = Some("no_asset");
+        v.error = Some("GitHub ответил кодом 500".into());
         let t = v.text("0.0.33-m8.9", "windows-x64", "cpu");
         for line in [
             "доступна: 0.0.34, выпуск от 2026-12-01 — https://github.com/o/r/releases/tag/v0.0.34",
             "комплект: zam-server-0.0.34-windows-x64-cpu.zip (5 байт)",
             "вышла 0.0.35, комплекта для этой платформы нет",
-            "ошибка: GitHub не ответил: код 500",
+            "ошибка: GitHub ответил кодом 500",
         ] {
             assert!(t.lines().any(|l| l == line), "{line}\n{t}");
         }
+        // M8.10 §11, D06: архив есть, `SHA256SUMS` нет
+        v.newer_missing = Some("no_sums");
+        let t = v.text("0.0.33-m8.9", "windows-x64", "cpu");
+        let want = "вышла 0.0.35: в выпуске нет SHA256SUMS — обновление кнопкой невозможно";
+        assert!(t.lines().any(|l| l == want), "{t}");
         // ошибка без итога — без «новых версий нет»
         let mut v = view();
         v.error = Some("нет связи".into());
@@ -491,5 +523,78 @@ mod tests {
         assert!(matches!(c.check_now().await, Err(CheckError::Running)));
         assert!(t.elapsed() >= MANUAL_LOCK_WAIT, "{:?}", t.elapsed());
         assert_eq!(c.view().checked_at, None, "в сеть не ходила");
+    }
+
+    /// M8.10 §11, D02: общий сигнал остановки сервера сам снимает фоновую проверку — `next_at`
+    /// сбрасывается без [`UpdateChecker::stop`].
+    #[tokio::test]
+    async fn trigger_clears_next_at_without_stop() {
+        let cfg = UpdateSection {
+            api_url: "http://127.0.0.1:9".into(),
+            ..UpdateSection::default()
+        };
+        let c = UpdateChecker::new(&cfg, version::parse("0.0.33").unwrap(), "linux-x64", "cpu");
+        let stop = ShutdownSignal::new();
+        c.start(stop.clone());
+        let wait = async |want_set: bool| {
+            let t = std::time::Instant::now();
+            while c.view().next_at.is_some() != want_set {
+                assert!(t.elapsed() < Duration::from_secs(5), "next_at: {want_set}");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        wait(true).await;
+        stop.trigger(crate::StopSource::Signal);
+        wait(false).await;
+        assert_eq!(c.view().checked_at, None, "в сеть не ходила");
+    }
+
+    /// M8.10 §11, D07: сборка (cpu/gpu) не определена — каждая проверка отвечает ошибкой без
+    /// запроса и без доступного выпуска **[решение исполнителя M8.10]**: тихий `cpu` предложил
+    /// бы gpu-установке чужой комплект.
+    #[tokio::test]
+    async fn flavor_error_is_check_error() {
+        let cfg = UpdateSection {
+            api_url: "http://127.0.0.1:9".into(),
+            ..UpdateSection::default()
+        };
+        let c = UpdateChecker::for_running(
+            &cfg,
+            "0.0.33",
+            "windows-x64",
+            Err("каталог zam-server не найден".into()),
+        );
+        assert_eq!(c.flavor(), UNKNOWN_FLAVOR);
+        let v = c.check_now().await.unwrap();
+        assert_eq!(v.available, None);
+        assert_eq!(
+            v.error.as_deref(),
+            Some("не удалось определить сборку (cpu/gpu): каталог zam-server не найден")
+        );
+        assert!(v.checked_at.is_some());
+    }
+
+    /// M8.10 §11, D65: «Проверить сейчас» раньше минуты — отказ с остатком до разрешённой
+    /// проверки.
+    #[tokio::test]
+    async fn too_soon_carries_left() {
+        let cfg = UpdateSection {
+            api_url: "http://127.0.0.1:9".into(),
+            ..UpdateSection::default()
+        };
+        // своя версия не разобрана — проверка без запроса, но попытка считается
+        let c = UpdateChecker::for_running(&cfg, "x", "linux-x64", Ok("cpu"));
+        let t0: Timestamp = "2026-12-03T10:00:00Z".parse().unwrap();
+        {
+            let _clock = zam_store::time::freeze_now(t0);
+            c.check_now().await.unwrap();
+        }
+        let _clock = zam_store::time::freeze_now(t0 + SignedDuration::from_millis(20_500));
+        assert_eq!(
+            c.check_now().await,
+            Err(CheckError::TooSoon {
+                left: Duration::from_millis(39_500)
+            })
+        );
     }
 }

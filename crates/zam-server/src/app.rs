@@ -506,15 +506,13 @@ pub(crate) async fn finish(p: Prepared) -> anyhow::Result<(Router, AppState, Boo
         ))
     };
     // проверка выпусков (M8.9 §4): своя версия, платформа сборки, сборка комплекта по каталогу
-    // `zam-server` (`deploy/cuda.toml` — gpu)
+    // `zam-server` (`deploy/cuda.toml` — gpu); не определилась — проверки отвечают ошибкой
+    // (M8.10 §11, D07)
     let version = zam_core::version::running(env!("CARGO_PKG_VERSION"));
-    let flavor = match crate::qdrant::exe_dir() {
-        Ok(d) => crate::update::flavor(&d),
-        Err(e) => {
-            tracing::warn!(error = %e, "каталог zam-server не найден: сборка комплекта — cpu");
-            "cpu"
-        }
-    };
+    let flavor = crate::update::running_flavor();
+    if let Err(e) = &flavor {
+        tracing::warn!(error = %e, "сборка комплекта (cpu/gpu) не определена: проверка выпусков — с ошибкой");
+    }
     let update = crate::update::checker::UpdateChecker::for_running(
         &cfg.update,
         version,
