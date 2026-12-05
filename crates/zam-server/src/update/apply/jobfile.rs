@@ -11,8 +11,9 @@ use super::env::{Env, Log};
 use crate::update::fsowner::{self, Owner};
 use crate::update::job::{self, JobState, JobStatus, state_name};
 
-/// `status.json` своей задачи: каждая запись — после проверки, что задача ещё своя; чтение и
-/// запись — с правами владельца каталога данных.
+/// `status.json` своей задачи: каждая запись — после проверки, что задача ещё своя, сверка и
+/// запись — под одним замком `status.json` (`job::update_status`; раунд 1 рецензии T5: запись
+/// сервера между ними невозможна); чтение и запись — с правами владельца каталога данных.
 pub(super) struct JobFile {
     dir: PathBuf,
     pub(super) status: JobStatus,
@@ -22,44 +23,81 @@ pub(super) struct JobFile {
     foreign: Option<String>,
     /// Файла ещё нет (консольная задача до первой записи).
     fresh: bool,
+    /// Тестовый шов: зовётся между сверкой задачи на диске и записью хода.
+    #[cfg(test)]
+    between: Option<Between>,
 }
 
+/// Тестовый шов [`JobFile`]: вызов с каталогом задачи между сверкой и записью хода.
+#[cfg(test)]
+type Between = Box<dyn Fn(&std::path::Path) + Send>;
+
 impl JobFile {
-    /// Своя ли ещё задача на диске (см. модуль `update::apply`). Консольная задача до первой
-    /// записи (`fresh`, M8.10 §11, D28) — `status.json` перечитывается тоже: итог прошлой задачи
-    /// или пусто — можно писать; неитоговая чужая — сервер начал задачу после ранней проверки
+    /// Почему задача на диске `disk` — не своя (см. модуль `update::apply`); `None` — своя.
+    /// Консольная задача до первой записи (`fresh`, M8.10 §11, D28) — итог прошлой задачи или
+    /// пусто — можно писать; неитоговая чужая — сервер начал задачу после ранней проверки
     /// (`begin`), консольная задача её не перезаписывает.
-    fn check(&mut self) -> Result<(), String> {
-        if let Some(f) = &self.foreign {
-            return Err(f.clone());
-        }
-        let on_disk = fsowner::run_as(self.owner, || Ok(job::read_status(&self.dir)));
-        let why = match on_disk {
-            Err(e) => Some(format!("status.json не прочитан: {e}")),
-            Ok(None) if self.fresh => None,
-            Ok(Some(d)) if self.fresh && d.state.terminal() => None,
-            Ok(None) => Some("status.json пропал или испорчен".to_string()),
-            Ok(Some(d)) if d.job != self.status.job => Some(format!(
+    fn foreign_on_disk(&self, disk: Option<&JobStatus>) -> Option<String> {
+        match disk {
+            None if self.fresh => None,
+            Some(d) if self.fresh && d.state.terminal() => None,
+            None => Some("status.json пропал или испорчен".to_string()),
+            Some(d) if d.job != self.status.job => Some(format!(
                 "в status.json другая задача {} ({})",
                 job::shown(&d.job),
                 state_name(d.state)
             )),
-            Ok(Some(d)) if d.state.terminal() => Some(format!(
+            Some(d) if d.state.terminal() => Some(format!(
                 "задачу завершил не помощник ({}): {}",
                 state_name(d.state),
-                job::shown(&d.error.unwrap_or_default())
+                job::shown(d.error.as_deref().unwrap_or_default())
             )),
-            Ok(Some(_)) => None,
-        };
-        if let Some(w) = why {
-            self.log.line(&format!(
-                "задача {} перехвачена: {w}",
-                job::shown(&self.status.job)
-            ));
-            self.foreign = Some(w.clone());
-            return Err(w);
+            Some(_) => None,
         }
-        Ok(())
+    }
+
+    /// Сверка задачи на диске и запись хода `next` — под одним замком `status.json`
+    /// (`job::update_status`; итог — с повтором `rename` на занятость). Задача не своя — `Err`,
+    /// ничего не пишется, строка «перехвачена» в журнал; дальше — отказ без чтения. Сбой замка
+    /// или записи — строка журнала, ход продолжается: это не признак перехвата.
+    fn commit(&mut self, next: JobStatus) -> Result<(), String> {
+        if let Some(f) = &self.foreign {
+            return Err(f.clone());
+        }
+        let res = fsowner::run_as(self.owner, || {
+            job::update_status(&self.dir, |disk| {
+                match self.foreign_on_disk(disk.as_ref()) {
+                    Some(why) => (None, Some(why)),
+                    None => {
+                        #[cfg(test)]
+                        if let Some(h) = &self.between {
+                            h(&self.dir);
+                        }
+                        (Some(next.clone()), None)
+                    }
+                }
+            })
+        });
+        match res {
+            Ok(Some(why)) => {
+                self.log.line(&format!(
+                    "задача {} перехвачена: {why}",
+                    job::shown(&self.status.job)
+                ));
+                self.foreign = Some(why.clone());
+                Err(why)
+            }
+            Ok(None) => {
+                self.status = next;
+                self.fresh = false;
+                Ok(())
+            }
+            Err(e) => {
+                self.log.line(&format!("status.json не записан: {e}"));
+                self.status = next;
+                Ok(())
+            }
+        }
     }
 
     /// Новый ход: шаг, пояснение, ошибка (`updated_at` — сейчас). Задача не своя — `Err`, ничего
@@ -70,37 +108,23 @@ impl JobFile {
         message: Option<String>,
         error: Option<String>,
     ) -> Result<(), String> {
-        self.check()?;
-        self.status.state = state;
-        self.status.message = message;
-        self.status.error = error;
-        self.status.updated_at = fmt_ts(now());
-        self.save();
-        Ok(())
+        let next = JobStatus {
+            state,
+            message,
+            error,
+            updated_at: fmt_ts(now()),
+            ..self.status.clone()
+        };
+        self.commit(next)
     }
 
     /// Тот же шаг, новое `updated_at` (ход долгого шага).
     pub(super) fn touch(&mut self) {
-        if self.check().is_ok() {
-            self.status.updated_at = fmt_ts(now());
-            self.save();
-        }
-    }
-
-    /// Запись хода; итог (`done | rolled_back | failed`) — с повтором `rename` на занятость
-    /// (`job::write_final_status`).
-    fn save(&mut self) {
-        let wrote = fsowner::run_as(self.owner, || {
-            if self.status.state.terminal() {
-                job::write_final_status(&self.dir, &self.status)
-            } else {
-                job::write_status(&self.dir, &self.status)
-            }
-        });
-        match wrote {
-            Ok(()) => self.fresh = false,
-            Err(e) => self.log.line(&format!("status.json не записан: {e}")),
-        }
+        let next = JobStatus {
+            updated_at: fmt_ts(now()),
+            ..self.status.clone()
+        };
+        let _ = self.commit(next);
     }
 }
 
@@ -114,6 +138,8 @@ pub(super) fn job_file(env: &Env, status: JobStatus, log: &Log, fresh: bool) -> 
         log: log.clone(),
         foreign: None,
         fresh,
+        #[cfg(test)]
+        between: None,
     }
 }
 
@@ -183,6 +209,7 @@ mod tests {
             log: Log::in_dir(dir.to_path_buf()),
             foreign: None,
             fresh: true,
+            between: None,
         }
     }
 
@@ -215,5 +242,57 @@ mod tests {
         let mut f = fresh_file(&d);
         f.write(JobState::Downloading, None, None).unwrap();
         assert_eq!(job::read_status(&d).unwrap().job, "console");
+    }
+
+    /// Замок `status.json` занят другим дескриптором (запись идёт).
+    fn status_lock_held(dir: &std::path::Path) -> bool {
+        std::fs::File::open(dir.join(job::STATUS_LOCK_FILE))
+            .is_ok_and(|f| matches!(f.try_lock(), Err(std::fs::TryLockError::WouldBlock)))
+    }
+
+    /// Раунд 1 рецензии T5 (гонка `touch`, i:01M942BCX9E0ERXFYBC79HFQ5R): запись другого процесса
+    /// (сервер снял задачу и начал свою) между сверкой и записью хода не затирается — она ждёт
+    /// замка `status.json` и ложится после хода; следующая запись замечает чужую задачу. Шов
+    /// `between` пишет чужую задачу в другом потоке: замок занят — поток ждёт его, не занят —
+    /// запись сразу.
+    #[test]
+    fn touch_never_overwrites_concurrent_write() {
+        let d = crate::test_util::dir_in_target("update-jobfile-window");
+        let own = status("job-1", JobState::Stopping);
+        job::write_status(&d, &own).unwrap();
+        let mut f = JobFile {
+            status: own.clone(),
+            fresh: false,
+            ..fresh_file(&d)
+        };
+        let other = status("job-2", JobState::Requested);
+        let writer: std::sync::Arc<std::sync::Mutex<Option<std::thread::JoinHandle<()>>>> =
+            std::sync::Arc::default();
+        {
+            let (other, writer) = (other.clone(), std::sync::Arc::clone(&writer));
+            f.between = Some(Box::new(move |dir: &std::path::Path| {
+                let held = status_lock_held(dir);
+                let (d, o) = (dir.to_path_buf(), other.clone());
+                let h = std::thread::spawn(move || job::write_status(&d, &o).unwrap());
+                if held {
+                    *writer.lock().unwrap() = Some(h);
+                } else {
+                    h.join().unwrap();
+                }
+            }));
+        }
+        f.touch();
+        f.between = None;
+        if let Some(h) = writer.lock().unwrap().take() {
+            h.join().unwrap();
+        }
+        assert_eq!(
+            job::read_status(&d),
+            Some(other.clone()),
+            "запись сервера не затёрта"
+        );
+        let e = f.write(JobState::Installing, None, None).unwrap_err();
+        assert_eq!(e, "в status.json другая задача job-2 (requested)");
+        assert_eq!(job::read_status(&d), Some(other));
     }
 }

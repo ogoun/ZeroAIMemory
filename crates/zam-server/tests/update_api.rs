@@ -1162,6 +1162,7 @@ fn job_files_roundtrip() {
     let names: Vec<String> = std::fs::read_dir(&dir)
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n != job::STATUS_LOCK_FILE)
         .collect();
     assert_eq!(names, [job::STATUS_FILE], "{names:?}");
     // испорченный `status.json` — как нет задачи

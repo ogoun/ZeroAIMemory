@@ -282,11 +282,20 @@ impl Helper<'_> {
         }
         let mut notes = Vec::new();
         let tidy = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            if let Some(m) = progress
+            let manifest = progress
                 .rollback_dir
                 .as_deref()
-                .and_then(install::load_manifest)
-            {
+                .map(install::read_manifest)
+                .unwrap_or(Ok(None));
+            if let Err(bad) = &manifest {
+                // опись не разобрана — файлы могут быть смешаны: служба не запускается, запись о
+                // намерении остаётся (раунд 1 рецензии T5, Minor 1)
+                self.progress().mixed = true;
+                notes.push(format!(
+                    "опись отката {bad}: прежние файлы не возвращены, файлы установки могут быть \
+                     смешаны — сервер не запускать"
+                ));
+            } else if let Ok(Some(m)) = manifest {
                 // замок задачи — отдельно: чтение цели и запись хода под одним замком
                 let to = job::shown(&self.job().status.to);
                 let message = format!("откат {to} → {}: {why}", self.installed);

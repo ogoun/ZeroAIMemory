@@ -76,6 +76,9 @@ use crate::RunMode;
 pub const REQUEST_FILE: &str = "request.json";
 /// Файл хода задачи в рабочем каталоге.
 pub const STATUS_FILE: &str = "status.json";
+/// Замок записи `status.json` в рабочем каталоге (M8.10 T5, раунд 1 рецензии): сервер и
+/// помощник пишут ход только под ним.
+pub const STATUS_LOCK_FILE: &str = "status.lock";
 /// Журнал помощника в рабочем каталоге (§5.3).
 pub const LOG_FILE: &str = "update.log";
 /// Предел `request.json` и `status.json`, байт: больше — файл не читается.
@@ -175,9 +178,115 @@ pub fn read_status(dir: &Path) -> Option<JobStatus> {
     }
 }
 
-/// Пишет `status.json` каталога `dir` атомарно (каталог создаётся).
+/// Пишет `status.json` каталога `dir` атомарно (каталог создаётся) под замком
+/// [`STATUS_LOCK_FILE`].
 pub fn write_status(dir: &Path, status: &JobStatus) -> io::Result<()> {
+    let _lock = lock_status(dir)?;
     write_json(dir, STATUS_FILE, status)
+}
+
+/// Предел ожидания замка `status.json`: запись хода — чтение и запись с `sync_all` (итог — с
+/// повтором `rename` до 10 с); дольше — другой писатель завис.
+const STATUS_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Замок записи `status.json` каталога `dir` (M8.10 T5, раунд 1 рецензии): исключительный замок
+/// (`flock`, `LockFileEx`) файла [`STATUS_LOCK_FILE`] — файл создаётся пустым; ссылка или не
+/// обычный файл на его месте — ошибка, как у прочих файлов каталога. Занят — ожидание до
+/// [`STATUS_LOCK_WAIT`], затем `TimedOut`. Снимается закрытием файла (и гибелью процесса).
+/// Сервер и помощник берут его на каждую запись хода; сверка и запись ([`update_status`]) — под
+/// одним замком: запись другого процесса между ними невозможна.
+fn lock_status(dir: &Path) -> io::Result<File> {
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join(STATUS_LOCK_FILE);
+    let f = open_regular(
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false),
+        &path,
+        false,
+    )?;
+    let t0 = std::time::Instant::now();
+    let mut pause = std::time::Duration::from_millis(2);
+    loop {
+        match f.try_lock() {
+            Ok(()) => return Ok(f),
+            Err(std::fs::TryLockError::WouldBlock) if t0.elapsed() < STATUS_LOCK_WAIT => {
+                std::thread::sleep(pause);
+                pause = (pause * 2).min(std::time::Duration::from_millis(50));
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!(
+                        "замок {} занят дольше {} с",
+                        path.display(),
+                        STATUS_LOCK_WAIT.as_secs()
+                    ),
+                ));
+            }
+            Err(std::fs::TryLockError::Error(e)) => return Err(e),
+        }
+    }
+}
+
+/// Сверка и запись хода под одним замком [`STATUS_LOCK_FILE`] (M8.10 T5, раунд 1 рецензии):
+/// `decide` получает ход на диске (нет или испорчен — `None`) и решает, что записать (`None` —
+/// ничего) и что вернуть. Итог (`done | rolled_back | failed`) — с повтором `rename` на
+/// занятость, как [`write_final_status`].
+pub fn update_status<T>(
+    dir: &Path,
+    decide: impl FnOnce(Option<JobStatus>) -> (Option<JobStatus>, T),
+) -> io::Result<T> {
+    let _lock = lock_status(dir)?;
+    let (next, out) = decide(read_status(dir));
+    if let Some(s) = next {
+        let publish = if s.state.terminal() {
+            Publish::ReplaceRetry
+        } else {
+            Publish::Replace
+        };
+        write_json_with(dir, STATUS_FILE, &s, publish)?;
+    }
+    Ok(out)
+}
+
+/// Подмена хода (сравнение с подменой под замком, [`update_status`]): на диске всё ещё
+/// `expected` (`None` — файла нет) — пишется `new`, `Ok(Ok(()))`; иначе ничего не пишется,
+/// `Ok(Err(ход на диске))`.
+pub fn replace_status_if(
+    dir: &Path,
+    expected: Option<&JobStatus>,
+    new: &JobStatus,
+) -> io::Result<Result<(), Option<JobStatus>>> {
+    update_status(dir, |disk| {
+        if disk.as_ref() == expected {
+            (Some(new.clone()), Ok(()))
+        } else {
+            (None, Err(disk))
+        }
+    })
+}
+
+/// Снятие задачи `was` ходом `failed` ([`replace_status_if`]): записано — `failed`; ход на диске
+/// изменился после чтения (помощник записал ход, задача началась) — он, без записи; сбой — WARN
+/// `what` и прежний `was`.
+fn expire_to(dir: &Path, was: JobStatus, failed: JobStatus, what: &str) -> JobStatus {
+    match replace_status_if(dir, Some(&was), &failed) {
+        Ok(Ok(())) => {
+            tracing::warn!(job = %was.job, error = ?failed.error, "{what}: failed");
+            failed
+        }
+        Ok(Err(disk)) => {
+            tracing::info!(job = %was.job, "{what}: ход изменился после чтения — не снимается");
+            disk.unwrap_or(was)
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "{what}: итог failed не записан");
+            was
+        }
+    }
 }
 
 /// Пишет `request.json` каталога `dir` атомарно (каталог создаётся).
@@ -312,6 +421,7 @@ pub fn shown(s: &str) -> String {
 /// от 50 мс, в сумме до 10 с): итог — последняя запись помощника, без повтора она пропала бы, и
 /// задача осталась бы на последнем шаге до снятия зависшей.
 pub fn write_final_status(dir: &Path, status: &JobStatus) -> io::Result<()> {
+    let _lock = lock_status(dir)?;
     write_json_with(dir, STATUS_FILE, status, Publish::ReplaceRetry)
 }
 
@@ -859,18 +969,13 @@ pub fn expire_stale(
             )
         }
     };
-    tracing::warn!(job = %status.job, error = %error, "задача обновления зависла: failed");
     let failed = JobStatus {
         state: JobState::Failed,
         updated_at: fmt_ts(now),
         error: Some(error),
         ..status.clone()
     };
-    if let Err(e) = write_status(dir, &failed) {
-        tracing::warn!(error = %e, "зависшая задача обновления не отмечена как failed");
-        return status;
-    }
-    failed
+    expire_to(dir, status, failed, "задача обновления зависла")
 }
 
 /// Шаги задачи при старте сервера (см. модуль): брошенная копия (`backup`) — `failed`; зависшая
@@ -888,15 +993,23 @@ pub async fn boot(
     };
     let now = zam_store::time::now();
     if status.state == JobState::Backup {
-        status.state = JobState::Failed;
-        status.updated_at = fmt_ts(now);
-        status.error = Some(
-            "копия перед обновлением прервана: сервер перезапущен во время копии; обновление не \
-             начато"
-                .into(),
+        let failed = JobStatus {
+            state: JobState::Failed,
+            updated_at: fmt_ts(now),
+            error: Some(
+                "копия перед обновлением прервана: сервер перезапущен во время копии; обновление \
+                 не начато"
+                    .into(),
+            ),
+            ..status.clone()
+        };
+        status = expire_to(
+            dir,
+            status,
+            failed,
+            "задача обновления: копия брошена при старте",
         );
-        if let Err(e) = write_status(dir, &status) {
-            tracing::warn!(error = %e, "брошенная задача обновления не отмечена как failed");
+        if status.state == JobState::Backup {
             return;
         }
     }
@@ -965,18 +1078,13 @@ pub fn expire_backup(
         "копия перед обновлением прервана: копия не идёт дольше {} мин; обновление не начато",
         BACKUP_IDLE_S / 60
     );
-    tracing::warn!(job = %status.job, error = %error, "задача обновления: копия брошена — failed");
     let failed = JobStatus {
         state: JobState::Failed,
         updated_at: fmt_ts(now),
         error: Some(error),
         ..status.clone()
     };
-    if let Err(e) = write_status(dir, &failed) {
-        tracing::warn!(error = %e, "брошенная задача обновления не отмечена как failed");
-        return status;
-    }
-    failed
+    expire_to(dir, status, failed, "задача обновления: копия брошена")
 }
 
 /// Аудит `server.update.result {from, to, state, error, backup}` итоговой задачи (`backup` — имя
@@ -1601,8 +1709,10 @@ mod tests {
         );
         assert!(!d.join(REQUEST_FILE).exists());
         assert_eq!(read_status(&d).unwrap(), got);
-        // (a) служба Windows — журнал помощника
+        // (a) служба Windows — журнал помощника; снимается ход, прочитанный с диска (раунд 1
+        // рецензии T5: сравнение с подменой)
         write_request(&d, &req).unwrap();
+        write_status(&d, &old).unwrap();
         let e = expire_stale(&d, old, &svc(ModeKind::Windows, "zam-x"), &setup, 900, now)
             .error
             .unwrap();
@@ -1610,6 +1720,7 @@ mod tests {
         assert!(!d.join(REQUEST_FILE).exists());
         // (b) шаг помощника без хода: до замены файлов — без описи отката
         let late = ts("2026-12-03T13:01:01Z");
+        write_status(&d, &job_at(Downloading, AT)).unwrap();
         let got = expire_stale(&d, job_at(Downloading, AT), &systemd, &setup, 60, late);
         assert_eq!(got.state, Failed);
         let recover = setup.recover_command(ModeKind::Systemd, Some("zam-x"));
@@ -1626,6 +1737,7 @@ mod tests {
         let manifest = setup.rollback_manifest(&d, "0.0.33").unwrap();
         assert!(manifest.ends_with(Path::new("rollback-0.0.33").join("rollback.json")));
         for s in [Installing, Starting, RollingBack] {
+            write_status(&d, &job_at(s, AT)).unwrap();
             let e = expire_stale(&d, job_at(s, AT), &systemd, &setup, 60, late)
                 .error
                 .unwrap();
@@ -1681,6 +1793,8 @@ mod tests {
                 ),
             ),
         ] {
+            // снимается ход, прочитанный с диска (раунд 1 рецензии T5: сравнение с подменой)
+            write_status(&d, &job_at(Installing, AT)).unwrap();
             let e = expire_stale(&d, job_at(Installing, AT), &m, &setup, 60, late)
                 .error
                 .unwrap();
@@ -1736,6 +1850,7 @@ mod tests {
         let names: Vec<String> = std::fs::read_dir(&d)
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n != STATUS_LOCK_FILE)
             .collect();
         assert_eq!(names, [STATUS_FILE], "{names:?}");
     }
@@ -2148,7 +2263,8 @@ mod tests {
         // ровно минута от начала — ещё нет
         let edge = ts("2026-12-03T10:01:00Z");
         assert_eq!(expire_backup(&d, job.clone(), false, None, edge), job);
-        // копий в процессе не было, задача — дольше минуты
+        // копий в процессе не было, задача — дольше минуты (снимается ход, прочитанный с диска)
+        write_status(&d, &job).unwrap();
         let got = expire_backup(&d, job.clone(), false, None, now);
         assert_eq!(got.state, Failed);
         assert_eq!(got.updated_at, "2026-12-03T10:01:01.000000Z");
@@ -2156,6 +2272,7 @@ mod tests {
         assert!(e.starts_with("копия перед обновлением прервана"), "{e}");
         assert_eq!(read_status(&d), Some(got));
         // копия кончилась дольше минуты назад
+        write_status(&d, &job).unwrap();
         let old = Some(ts("2026-12-03T10:00:00Z"));
         assert_eq!(
             expire_backup(&d, job.clone(), false, old, now).state,
@@ -2164,6 +2281,41 @@ mod tests {
         // не `backup` — не трогается
         let req = job_at(Requested, AT);
         assert_eq!(expire_backup(&d, req.clone(), false, None, now), req);
+    }
+
+    /// Раунд 1 рецензии T5 (гонка `touch`): зависшая задача снимается, только если на диске всё
+    /// ещё тот ход, по которому её сочли зависшей. Ход, записанный помощником после чтения, не
+    /// затирается: сравнение с подменой под замком `status.json`; итог — ход на диске.
+    #[test]
+    fn expire_keeps_status_changed_since_read() {
+        let d = crate::test_util::dir_in_target("update-expire-cas");
+        let mode = Mode {
+            kind: ModeKind::Systemd,
+            service: Some("zam-x".into()),
+            can_apply: true,
+            reason: None,
+        };
+        let late = ts("2026-12-03T13:01:01Z");
+        // помощник молчал, но после чтения сервером записал ход
+        let stale = job_at(Installing, AT);
+        let touched = job_at(Installing, "2026-12-03T13:01:00.000000Z");
+        write_status(&d, &touched).unwrap();
+        let got = expire_stale(&d, stale, &mode, &setup(), 60, late);
+        assert_eq!(read_status(&d), Some(touched.clone()), "ход не затёрт");
+        assert_eq!(got, touched);
+        // копия перед обновлением: то же
+        let idle = job_at(Backup, AT);
+        let moved = job_at(Backup, "2026-12-03T13:01:00.000000Z");
+        write_status(&d, &moved).unwrap();
+        let got = expire_backup(&d, idle, false, None, late);
+        assert_eq!(read_status(&d), Some(moved.clone()), "ход не затёрт");
+        assert_eq!(got, moved);
+        // на диске тот же ход — снимается
+        let stale = job_at(Installing, AT);
+        write_status(&d, &stale).unwrap();
+        let got = expire_stale(&d, stale, &mode, &setup(), 60, late);
+        assert_eq!(got.state, Failed);
+        assert_eq!(read_status(&d), Some(got));
     }
 
     fn sample_status() -> JobStatus {

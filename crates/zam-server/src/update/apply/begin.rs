@@ -68,19 +68,19 @@ pub(super) fn not_started(env: &Env, args: &ApplyArgs, log: &Log, why: String) -
             let _ = std::fs::remove_file(env.update_dir.join(job::REQUEST_FILE));
             None
         });
-        if let Some(req) = req
-            && let Some(mut s) = job::read_status(&env.update_dir)
-            && s.state == JobState::Requested
-            && s.to == req.version
-        {
-            s.state = JobState::Failed;
-            s.updated_at = fmt_ts(now());
-            s.error = Some(format!("обновление не начато: {why}"));
-            // итог — с повтором `rename` на занятость (Windows: сервер читает status.json)
-            job::write_final_status(&env.update_dir, &s)?;
-            return Ok(Some(s));
-        }
-        Ok(None)
+        let Some(req) = req else {
+            return Ok(None);
+        };
+        // сверка и итог — под замком `status.json` (итог — с повтором `rename` на занятость)
+        job::update_status(&env.update_dir, |disk| match disk {
+            Some(mut s) if s.state == JobState::Requested && s.to == req.version => {
+                s.state = JobState::Failed;
+                s.updated_at = fmt_ts(now());
+                s.error = Some(format!("обновление не начато: {why}"));
+                (Some(s.clone()), Some(s))
+            }
+            _ => (None, None),
+        })
     });
     match failed {
         Ok(Some(s)) => Outcome::Job(s),

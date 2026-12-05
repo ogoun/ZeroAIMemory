@@ -106,10 +106,23 @@ pub struct RollbackManifest {
     pub dir: PathBuf,
 }
 
-/// Опись каталога копий `dir`; нет или не разобрана — `None`.
+/// Опись каталога копий `dir`; нет или не разобрана — `None` (различать — [`read_manifest`]).
 pub fn load_manifest(dir: &Path) -> Option<RollbackManifest> {
-    let bytes = fs::read(dir.join(MANIFEST_FILE)).ok()?;
-    let mut m: RollbackManifest = serde_json::from_slice(&bytes).ok()?;
+    read_manifest(dir).ok().flatten()
+}
+
+/// Опись каталога копий `dir` (раунд 1 рецензии T5, Minor 1): файла нет — `Ok(None)` (опись
+/// пишется до первой замены: замена не начиналась); файл есть, но не прочитан, не разобран или
+/// путь в нём ведёт наружу — `Err(причина)`: замена могла начаться, файлы установки могут быть
+/// смешаны (порча носителя — та же, от которой защищают суммы копий).
+pub fn read_manifest(dir: &Path) -> Result<Option<RollbackManifest>, String> {
+    let bytes = match fs::read(dir.join(MANIFEST_FILE)) {
+        Ok(b) => b,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("не прочитана: {e}")),
+    };
+    let mut m: RollbackManifest =
+        serde_json::from_slice(&bytes).map_err(|e| format!("не разобрана: {e}"))?;
     // опись пишет только помощник, но путь из неё всё равно не должен вести наружу
     let safe = |p: &PathBuf| {
         p.components()
@@ -122,10 +135,10 @@ pub fn load_manifest(dir: &Path) -> Option<RollbackManifest> {
         .chain(m.sums.keys())
         .all(safe)
     {
-        return None;
+        return Err("не разобрана: путь в ней ведёт за каталог установки".into());
     }
     m.dir = dir.to_path_buf();
-    Some(m)
+    Ok(Some(m))
 }
 
 /// `zam-server(.exe)` в корне каталога установки — кладётся последним, возвращается первым.

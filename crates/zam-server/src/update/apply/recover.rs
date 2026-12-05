@@ -11,8 +11,10 @@
 //!   остановка до действий с файлами, затем запуск и `/health` прежней версии.
 //! - **Коды выхода** (§9.2.4, решение контроллера F3, Review Focus 1). Код 1 — только файлы
 //!   установки не приведены в согласованное состояние (повреждённая копия, возврат не удался,
-//!   описи нет при замене, сбой внутри доводки) — тогда запись остаётся, и юнит `-recover` не даёт
-//!   службе стартовать со смешанными файлами. Всё прочее — код 0: нет записи, замок занят
+//!   опись отката не разобрана на любом шаге или её нет на шаге `units` и позже, сбой внутри
+//!   доводки) — тогда запись остаётся, и юнит `-recover` не даёт службе стартовать со смешанными
+//!   файлами. Шаг `replacing` без описи — замена не начиналась (опись пишется до первой замены):
+//!   «прервано до замены файлов», код 0. Всё прочее — код 0: нет записи, замок занят
 //!   (`Idle`), конфигурация не читается, доверие не прошло, запись битая (отложена в
 //!   `pending.json.bad`, ERROR) или чужая — строка «ошибка:»/«предупреждение:» в журнал.
 //! - **Итог задачи.** `status.json` пишется, только если там эта задача (не итоговая; итоговая —
@@ -605,8 +607,8 @@ impl Helper<'_> {
         }
     }
 
-    /// `stopping` (и замена без описи): файлы не тронуты; с управлением — служба запускается
-    /// снова и ждётся `/health` прежней версии.
+    /// `stopping` (и `replacing` без описи: опись пишется до первой замены): файлы не тронуты; с
+    /// управлением — служба запускается снова и ждётся `/health` прежней версии.
     fn recover_untouched(&self, p: &Pending) -> (String, bool, Record) {
         let mut notes = Vec::new();
         if let Some(n) = self.restart_prior() {
@@ -624,23 +626,30 @@ impl Helper<'_> {
 
     /// Возврат файлов по описи со сверкой (`dbs` — сначала откат баз новым бинарником, §9.2.3),
     /// прежние юниты (`units`), с управлением — остановка до и запуск с `/health` после. Описи нет
-    /// — при замене файлы не тронуты (`recover_untouched`), после запуска — не согласованы.
+    /// на шаге `replacing` — замена не начиналась (`recover_untouched`); нет на шаге `units` и
+    /// позже (файлы уже новые) или опись не разобрана на любом шаге — файлы не согласованы, запись
+    /// остаётся (раунд 1 рецензии T5, Minor 1).
     fn recover_files(&self, p: &Pending, units: bool, dbs: bool) -> (String, bool, Record) {
         let dir = self.env.work.join(&p.rollback_dir);
-        let Some(manifest) = install::load_manifest(&dir) else {
-            if !dbs {
-                return self.recover_untouched(p);
+        let path = dir.join(install::MANIFEST_FILE);
+        let manifest = match install::read_manifest(&dir) {
+            Ok(Some(m)) => m,
+            Ok(None) if p.phase == Phase::Replacing => return self.recover_untouched(p),
+            found => {
+                let why = match found {
+                    Err(e) => format!("опись отката {} {e}", path.display()),
+                    _ => format!("опись отката {} не найдена", path.display()),
+                };
+                let message = format!(
+                    "{why}: файлы установки {} не возвращены и могут быть смешаны — сервер не \
+                     запускать, восстановите комплект {} вручную",
+                    job::shown(&p.to),
+                    job::shown(&p.from)
+                );
+                self.log.line(&format!("ошибка: {message}"));
+                let _ = self.finish(JobState::Failed, None, Some(message.clone()));
+                return (message, false, Record::Keep);
             }
-            let message = format!(
-                "опись отката {} не найдена: файлы установки {} не возвращены — восстановите \
-                 комплект {} вручную",
-                dir.join(install::MANIFEST_FILE).display(),
-                job::shown(&p.to),
-                job::shown(&p.from)
-            );
-            self.log.line(&format!("ошибка: {message}"));
-            let _ = self.finish(JobState::Failed, None, Some(message.clone()));
-            return (message, false, Record::Keep);
         };
         let mut notes = Vec::new();
         if dbs {

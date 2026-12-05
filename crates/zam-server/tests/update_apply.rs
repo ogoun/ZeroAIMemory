@@ -1190,19 +1190,10 @@ fn foreign_job_mid_step_and_refresh_units_error() {
                 }
                 beaten.updated_at != own.updated_at
             });
-            // чужая задача; ход, уже прочитавший свою задачу до этой записи, может записать её
-            // поверх (окно «проверка → запись» хода) — тогда чужая пишется снова, пока ход её не
-            // заметит
+            // чужая задача — одна запись: ход сверяет и пишет под замком `status.json`, поверх
+            // неё он не пишет и замечает её сам (раунд 1 рецензии T5, Minor 8)
             job::write_status(&upd, &other).unwrap();
-            poll(BEAT_WAIT, || {
-                if log().contains("перехвачена") {
-                    return true;
-                }
-                if job::read_status(&upd).is_some_and(|s| s.job != other.job) {
-                    job::write_status(&upd, &other).unwrap();
-                }
-                false
-            });
+            poll(BEAT_WAIT, || log().contains("перехвачена"));
             *seen.lock().unwrap() = Some((own, beaten, job::read_status(&upd), log()));
         }));
     }
@@ -1502,6 +1493,55 @@ fn recover_in_starting_rolls_back_dbs() {
             .contains("прежние файлы возвращены"),
         "{log}"
     );
+    assert!(!st.work().join(pending::PENDING_FILE).exists());
+}
+
+/// Раунд 1 рецензии T5, Minor 1: опись есть, но не разобрана (порча носителя), — файлы установки
+/// не согласованы: код 1, запись остаётся, ни один файл не тронут; шаг `units` без описи — тоже
+/// (опись пишется до первой замены, на этом шаге файлы уже новые), а не «прервано до замены
+/// файлов»; `replacing` без описи — замена не начиналась: «прервано до замены файлов», код 0.
+#[test]
+fn recover_manifest_missing_or_bad() {
+    let st = Stand::offline("recover-manifest");
+    let after = st.replace_small();
+    let m = st.rollback().join(install::MANIFEST_FILE);
+    std::fs::write(&m, b"{ not json").unwrap();
+    pending::write_pending(&st.work(), &record(Phase::Replacing, "job-m")).unwrap();
+    let got = st.recover(false);
+    let (message, consistent) = recovered(&got);
+    assert!(!consistent, "{message}");
+    assert_eq!(got.exit_code(), 1);
+    assert!(
+        message.contains("опись отката") && message.contains("не разобрана"),
+        "{message}"
+    );
+    assert_eq!(tree(&st.install), after);
+    assert!(st.work().join(pending::PENDING_FILE).exists());
+    // шаг `units` без описи
+    std::fs::remove_file(&m).unwrap();
+    pending::write_pending(&st.work(), &record(Phase::Units, "job-m")).unwrap();
+    let got = st.recover(false);
+    let (message, consistent) = recovered(&got);
+    assert!(!consistent, "{message}");
+    assert_eq!(got.exit_code(), 1);
+    assert!(
+        message.contains("не найдена") && !message.contains("прервано до замены файлов"),
+        "{message}"
+    );
+    assert_eq!(tree(&st.install), after);
+    assert!(st.work().join(pending::PENDING_FILE).exists());
+    // `replacing` без описи: замена не начиналась
+    let st = Stand::offline("recover-manifest-none");
+    let before = tree(&st.install);
+    pending::write_pending(&st.work(), &record(Phase::Replacing, "job-n")).unwrap();
+    let got = st.recover(false);
+    let (message, consistent) = recovered(&got);
+    assert!(
+        consistent && message.contains("прервано до замены файлов"),
+        "{message}"
+    );
+    assert_eq!(got.exit_code(), 0);
+    assert_eq!(tree(&st.install), before);
     assert!(!st.work().join(pending::PENDING_FILE).exists());
 }
 

@@ -439,10 +439,22 @@ impl Helper<'_> {
                     return out;
                 }
                 let why = format!("файлы не заменены: {e}");
-                return match install::load_manifest(&rollback_dir) {
+                return match install::read_manifest(&rollback_dir) {
                     // замена могла начаться — откат по описи
-                    Some(m) => self.rollback(&target, Some(&m), why),
-                    None => self.stopped_out(Stop::Fail(why), true),
+                    Ok(Some(m)) => self.rollback(&target, Some(&m), why),
+                    // описи нет — замена не начиналась
+                    Ok(None) => self.stopped_out(Stop::Fail(why), true),
+                    // опись не разобрана — файлы могут быть смешаны: служба не запускается,
+                    // запись о намерении остаётся (раунд 1 рецензии T5, Minor 1)
+                    Err(bad) => {
+                        self.progress().mixed = true;
+                        self.fail(format!(
+                            "{why}; опись отката {} {bad}: файлы установки могут быть смешаны — \
+                             сервер не запускать, восстановите комплект {} вручную",
+                            rollback_dir.join(install::MANIFEST_FILE).display(),
+                            self.installed
+                        ))
+                    }
                 };
             }
         };

@@ -186,6 +186,26 @@ async fn start(st: AppState, version: String, ip: String) -> Result<JobStatus, A
     })
 }
 
+/// Отказ «обновление уже идёт» по идущей задаче `s`.
+fn running(st: &AppState, dir: &std::path::Path, s: &JobStatus) -> ApiError {
+    let request = dir.join(job::REQUEST_FILE).exists();
+    ApiError::UpdateRunning {
+        detail: job::running_detail(s, request, st.cfg.update.start_timeout_s),
+        job: json!(s),
+    }
+}
+
+/// Ход на диске изменился между чтением и первой записью новой задачи (`disk` — какой он
+/// теперь): идущая задача — «обновление уже идёт», иначе — повторить.
+fn started_meanwhile(st: &AppState, dir: &std::path::Path, disk: Option<JobStatus>) -> ApiError {
+    match disk {
+        Some(s) if !s.state.terminal() => running(st, dir, &s),
+        _ => ApiError::Internal(
+            "ход обновления изменился во время начала задачи — повторите запрос".into(),
+        ),
+    }
+}
+
 /// Задача начата: копия в фоне — или (без копии) `status.json` уже `requested` (запрос ещё не
 /// записан) либо задача уже `failed`.
 enum Begun {
@@ -216,15 +236,11 @@ fn begin(
     let dir = update_dir(st.data_dir.root());
     let mode = mode(st);
     let (current, claim) = current_job(st, &dir, &mode);
-    if let Some(s) = current {
+    if let Some(s) = &current {
         if !s.state.terminal() {
-            let request = dir.join(job::REQUEST_FILE).exists();
-            return Err(ApiError::UpdateRunning {
-                detail: job::running_detail(&s, request, st.cfg.update.start_timeout_s),
-                job: json!(s),
-            });
+            return Err(running(st, &dir, s));
         }
-        *last = claim.map(|c| (s, c));
+        *last = claim.map(|c| (s.clone(), c));
     }
     match st.update.view().available.map(|a| a.version) {
         Some(a) if a == version => {}
@@ -259,20 +275,36 @@ fn begin(
         backup: None,
     };
     if !st.cfg.update.backup {
-        return Ok(Begun::Requested {
-            status: mark_requested(&dir, status),
-            mode,
-        });
+        let status = JobStatus {
+            state: JobState::Requested,
+            updated_at: fmt_ts(now()),
+            ..status
+        };
+        // первая запись — только поверх прочитанного хода: консольный помощник мог начать свою
+        // задачу после чтения (раунд 1 рецензии T5: сравнение с подменой под замком)
+        let status = match job::replace_status_if(&dir, current.as_ref(), &status) {
+            Ok(Ok(())) => status,
+            Ok(Err(disk)) => return Err(started_meanwhile(st, &dir, disk)),
+            Err(e) => fail(&dir, status, format!("ход обновления не записан: {e}")),
+        };
+        return Ok(Begun::Requested { status, mode });
     }
     let guard = st
         .backups
         .try_start(RunBy::Update)
         .map_err(|Busy(r)| ApiError::BackupRunning(r))?;
-    if let Err(e) = job::write_status(&dir, &status) {
-        guard.release();
-        return Err(ApiError::Internal(format!(
-            "ход обновления не записан: {e}"
-        )));
+    match job::replace_status_if(&dir, current.as_ref(), &status) {
+        Ok(Ok(())) => {}
+        Ok(Err(disk)) => {
+            guard.release();
+            return Err(started_meanwhile(st, &dir, disk));
+        }
+        Err(e) => {
+            guard.release();
+            return Err(ApiError::Internal(format!(
+                "ход обновления не записан: {e}"
+            )));
+        }
     }
     Ok(Begun::Backup {
         status,
