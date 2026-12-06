@@ -12,13 +12,16 @@
   // Подтверждение переиндексации — окно на общем каркасе `FormDialog` (M7.3, §6.14 п. 1): порядок
   // кнопок, телефон, фокус (полная — `danger`, фокус на «Отмена»); отказ сервера — в окне, окно
   // открыто. «Разобрать снова» (M8.10 §5.3, признак `docs_retry`) — у строки неудавшегося задания
-  // документа вложения своего пользователя (`user_id` = свой), по `ids`; после — «В очереди на
-  // разбор» (строка уходит при следующем обновлении).
+  // документа вложения своего пользователя (`user_id` = свой) с причиной неудачи, по `ids`; после
+  // — «В очереди на разбор» (строка уходит при следующем обновлении) или причина пропуска
+  // по-русски. Строка вложения ведёт на заметку-владельца (`node_id`), строка записи журнала —
+  // подпись с её id.
   import { onMount } from 'svelte';
   import FormDialog from '../components/FormDialog.svelte';
   import RechunkBanner from '../components/RechunkBanner.svelte';
   import { ApiError, errorText, indexStatus, reindex, retryAttachments, rulesHeavyText, type IndexStatus, type User } from '../lib/api';
   import { hasFeature } from '../lib/features.svelte';
+  import { skipText } from '../lib/attachments';
   import { bannerText, dateTime, sinceText } from '../lib/backups';
   import { hintParts, reasonText, transient } from '../lib/indexing';
   import { href } from '../lib/router';
@@ -43,9 +46,12 @@
 
   type Failed = IndexStatus['failed_items'][number];
 
-  /** Кнопка повтора: документ вложения своего пользователя, не «файл больше предела разбора». */
+  /**
+   * Кнопка повтора: документ вложения своего пользователя с причиной неудачи (нет причины —
+   * документ уже не `failed`: ждёт разбора или разобран), не «файл больше предела разбора».
+   */
   const canRetry = (f: Failed) =>
-    !!f.attachment_id && !!f.space_id && f.user_id === self && f.reason !== 'too_large' && hasFeature('docs_retry');
+    !!f.attachment_id && !!f.space_id && f.user_id === self && !!f.reason && f.reason !== 'too_large' && hasFeature('docs_retry');
 
   async function retryDoc(f: Failed) {
     const id = f.attachment_id!;
@@ -53,7 +59,7 @@
     try {
       const r = await retryAttachments(f.user_id, f.space_id!, [id]);
       const skip = r.skipped.find((x) => x.id === id);
-      retried[id] = !skip || skip.reason === 'pending' ? 'В очереди на разбор' : `не поставлен: ${skip.reason}`;
+      retried[id] = !skip || skip.reason === 'pending' ? 'В очереди на разбор' : `не поставлен: ${skipText(skip.reason)}`;
     } catch (e) {
       if (expired(e)) return;
       retried[id] = `ошибка: ${errorText(e)}`;
@@ -341,11 +347,14 @@
               <tr>
                 <td>{userName(f.user_id)}</td>
                 <td>
-                  {#if f.space_id && f.path}
+                  {#if f.space_id && f.path && f.node_id}
                     <a href={href({ name: 'node', user: f.user_id, space: f.space_id, node: f.node_id, anchor: null })}>{f.path}</a>
                     {#if f.deleted_at}<span class="muted">(в корзине)</span>{/if}
+                  {:else if f.entry_id}
+                    <span class="muted">запись журнала</span> <code>{f.entry_id}</code>
+                    {#if f.deleted_at}<span class="muted">(в корзине)</span>{/if}
                   {:else}
-                    <code>{f.node_id}</code> <span class="muted">(удалена)</span>
+                    <code>{f.node_id ?? f.attachment_id}</code> <span class="muted">(удалена)</span>
                   {/if}
                 </td>
                 <td>{f.op}</td>
@@ -357,6 +366,7 @@
                     <button
                       type="button"
                       class="retry"
+                      aria-label={`Разобрать снова ${f.path ?? f.attachment_id}`}
                       disabled={retrying === f.attachment_id}
                       onclick={() => retryDoc(f)}>Разобрать снова</button
                     >

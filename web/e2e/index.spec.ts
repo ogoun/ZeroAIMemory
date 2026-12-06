@@ -217,3 +217,70 @@ test('индекс: неудавшиеся задания одного узла,
 
   expect(problems, problems.join('\n')).toEqual([]);
 });
+
+test('индекс: строки вложения и записи журнала, «Разобрать снова» у неудачи документа', async ({ page }) => {
+  // M8.10 §5.3 и рецензия T10: строка вложения ведёт на заметку-владельца (`node_id`), кнопка
+  // повтора — у своей неудачи с причиной (не `too_large`, не без причины), подпись — по пути;
+  // пропуск сервера — по-русски; строка записи журнала — «запись журнала <id>», не «(удалена)»
+  const problems = watch(page);
+  const uid = await login(page);
+  const second = env('E2E_NOTE_SECOND');
+  const sp = await page.request.get(`${base()}api/v1/spaces`);
+  const spaces = (await sp.json()).spaces as { id: string; kind: string }[];
+  const knowledge = spaces.find((s) => s.kind === 'knowledge')!.id;
+  // id документов, которых на сервере нет: настоящий повтор ответит `skipped: not_found`
+  const att = (c: string) => `01M8${c.repeat(22)}`;
+  await page.route('**/api/v1/index/status', async (route) => {
+    const r = await route.fetch();
+    const body = await r.json();
+    const doc = (id: number, attachment_id: string, reason: string | null) => ({
+      id,
+      user_id: uid,
+      node_id: second,
+      attachment_id,
+      reason,
+      space_id: knowledge,
+      path: 'E2E/Вторая заметка',
+      deleted_at: null,
+      op: 'upsert',
+      error: reason ?? 'parse_timeout',
+      attempts: 1,
+      updated_at: new Date().toISOString(),
+    });
+    body.failed_items = [
+      doc(11, att('A'), 'parse_timeout'),
+      doc(12, att('B'), 'too_large'),
+      doc(13, att('C'), null),
+      {
+        id: 14,
+        user_id: uid,
+        entry_id: att('D'),
+        space_id: knowledge,
+        path: null,
+        deleted_at: null,
+        op: 'upsert',
+        error: 'Qdrant: отказ',
+        attempts: 5,
+        updated_at: new Date().toISOString(),
+      },
+    ];
+    await route.fulfill({ response: r, json: body });
+  });
+  await page.goto(`${base()}#/admin/index`);
+  const rows = page.locator('table tbody tr');
+  await expect(rows).toHaveCount(4);
+  await expect(rows.first().getByRole('link', { name: 'E2E/Вторая заметка' })).toHaveAttribute(
+    'href',
+    new RegExp(`/s/${knowledge}/n/${second}$`),
+  );
+  const retry = page.getByRole('button', { name: 'Разобрать снова E2E/Вторая заметка' });
+  await expect(retry).toHaveCount(1);
+  await expect(rows.nth(1).getByRole('button')).toHaveCount(0);
+  await expect(rows.nth(2).getByRole('button')).toHaveCount(0);
+  await expect(rows.nth(3)).toContainText(`запись журнала ${att('D')}`);
+  await expect(rows.nth(3)).not.toContainText('(удалена)');
+  await retry.click();
+  await expect(rows.first().getByRole('status')).toHaveText('не поставлен: вложение не найдено');
+  await expect(retry).toHaveCount(0);
+  expect(problems, problems.join('\n')).toEqual([]);
+});

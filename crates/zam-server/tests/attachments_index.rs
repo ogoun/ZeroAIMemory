@@ -876,7 +876,8 @@ async fn extractor_version_bump_rechunks() {
 
 /// Неудачи разбора: PDF без pdfium — `failed` с причиной `pdfium_unavailable`, причина
 /// pdfium — в `/index/status` (`docs.pdfium_error`); DOCX с DTD — `parse_error`. Обе — в
-/// `failed_items` с `attachment_id` и `reason`. Неподдерживаемый файл — `unsupported`, не
+/// `failed_items` с `attachment_id`, `reason` и `node_id` заметки-владельца (рецензия T10:
+/// ссылка строки вложения на странице «Индекс»). Неподдерживаемый файл — `unsupported`, не
 /// неудача.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn failed_extract_reported_in_index_status() {
@@ -940,6 +941,14 @@ async fn failed_extract_reported_in_index_status() {
             .iter()
             .all(|i| i["path"] == "f/n" || i["attachment_id"].is_null())
     );
+    for d in [&p, &x] {
+        let it = items
+            .iter()
+            .find(|i| i["attachment_id"] == d.id.to_string())
+            .unwrap();
+        assert_eq!(it["node_id"], node.as_str(), "{it}");
+        assert!(it.get("entry_id").is_none(), "{it}");
+    }
     a.st.shutdown().await;
 }
 

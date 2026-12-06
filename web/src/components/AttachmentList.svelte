@@ -6,7 +6,7 @@
   // разобранного не полностью по сроку; после — «В очереди на разбор».
   import Prompt, { type Ask } from './Prompt.svelte';
   import { ApiError, blobUrl, detachAttachment, errorText, retryAttachments, type Attachment } from '../lib/api';
-  import { errorCode, sizeText, stateText, viewerKind } from '../lib/attachments';
+  import { errorCode, sizeText, skipText, stateText, viewerKind } from '../lib/attachments';
   import { hasFeature } from '../lib/features.svelte';
   import { href } from '../lib/router';
 
@@ -30,14 +30,6 @@
   let retrying = $state<string | null>(null);
   let retryError = $state('');
 
-  /** Пропуск сервера (`skipped.reason`) по-русски. */
-  const SKIP_TEXT: Record<string, string> = {
-    not_found: 'вложение не найдено',
-    too_large: 'файл больше предела разбора — повтор не поможет',
-    blob_missing: 'файла всё ещё нет в хранилище',
-    done: 'текст уже извлечён полностью',
-  };
-
   const tooLarge = (a: Attachment) => a.extract_state === 'failed' && errorCode(a.extract_error ?? '') === 'too_large';
 
   /** Повтор разбора имеет смысл: неудача (кроме `too_large`) или частичный по сроку итог. */
@@ -59,7 +51,7 @@
     try {
       const r = await retryAttachments(user, space, [a.id]);
       const skip = r.skipped.find((x) => x.id === a.id);
-      retried[a.id] = !skip || skip.reason === 'pending' ? 'В очереди на разбор' : (SKIP_TEXT[skip.reason] ?? skip.reason);
+      retried[a.id] = !skip || skip.reason === 'pending' ? 'В очереди на разбор' : skipText(skip.reason);
     } catch (e) {
       if (e instanceof ApiError && e.status === 401) {
         onexpired();

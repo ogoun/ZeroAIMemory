@@ -1031,10 +1031,13 @@ async fn import_lane_capped() {
     assert_eq!(p.import_lane_free(), 2);
 }
 
-/// M8.10 §6: импорт не забирает все процессы превью — при двух процессах (умолчание) и
-/// занятой полосе импорта (её файл держит один процесс: здесь — тестовое задание на 4 с)
-/// превью листа строится вторым процессом сразу, не дожидаясь импорта; анализ импорта ждёт
-/// места в полосе.
+/// M8.10 §6, §14.1: импорт не забирает все процессы превью — при двух процессах (умолчание) и
+/// занятой полосе импорта (её файл держит один процесс: здесь — тестовое задание на 6 с)
+/// превью листа строится вторым процессом не дольше 2 с и раньше, чем освободится занятый
+/// процесс; анализ импорта ждёт места в полосе. **[решение исполнителя M8.10]** Серверного
+/// замера построения превью нет: 2 с — по часам теста вокруг запроса `oneshot` (без сети,
+/// это и есть время ответа сервера); порядок «превью готово, пока процесс занят» от нагрузки
+/// машины не зависит.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sheet_preview_not_blocked_by_import() {
     use zam_server::docs::pool::TestOp;
@@ -1047,7 +1050,10 @@ async fn sheet_preview_not_blocked_by_import() {
     let sha = sha_of(&upload(&a, &a.token, &n, "lane.xlsx", &book).await);
     // файл импорта «разбирается»: место полосы занято, один процесс превью занят
     let lane = p.import_permit().await;
-    let busy = p.pool().test_op(TestOp::Sleep(4000));
+    let busy = async {
+        let r = p.pool().test_op(TestOp::Sleep(6000)).await;
+        (r, Instant::now())
+    };
     let files: [(&str, &[u8]); 1] = [("c.csv", "Имя;Слово\nтри;гамма\n".as_bytes())];
     let imp = import_preview(&a, &files);
     tokio::pin!(imp);
@@ -1056,9 +1062,9 @@ async fn sheet_preview_not_blocked_by_import() {
         tokio::time::sleep(Duration::from_millis(300)).await;
         let t = Instant::now();
         let r = get(&a, &a.token, &sha, "kind=sheet").await;
-        (r, t.elapsed())
+        (r, t.elapsed(), Instant::now())
     };
-    let (busy, (r, took), waiting) = tokio::join!(busy, sheet, async {
+    let ((busy, freed), (r, took, built), waiting) = tokio::join!(busy, sheet, async {
         tokio::time::timeout(Duration::from_millis(2000), &mut imp)
             .await
             .is_err()
@@ -1066,9 +1072,10 @@ async fn sheet_preview_not_blocked_by_import() {
     busy.unwrap();
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert!(r.text().contains("строка полосы"), "{}", r.text());
+    assert!(built < freed, "превью ждало занятый процесс: {took:?}");
     assert!(
-        took < Duration::from_millis(3500),
-        "превью ждало занятый процесс: {took:?}"
+        took <= Duration::from_secs(2),
+        "превью листа дольше 2 с: {took:?}"
     );
     assert!(waiting, "анализ импорта ждёт места в полосе");
     drop(lane);

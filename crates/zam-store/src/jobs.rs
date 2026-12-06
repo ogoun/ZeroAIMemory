@@ -1102,6 +1102,9 @@ pub struct FailedJob {
     pub target_kind: TargetKind,
     /// Id узла, записи или документа вложения.
     pub node_id: Id,
+    /// У документа вложения — id заметки-владельца (путь `path` — её), у узла и записи — `None`
+    /// (M8.10, рецензия T10: ссылка строки вложения на странице «Индекс»).
+    pub owner_node: Option<Id>,
     /// Пространство и путь узла (у вложения — узла-владельца); `None` — цель удалена насовсем
     /// (у записи пути нет).
     pub space_id: Option<Id>,
@@ -1127,7 +1130,7 @@ pub async fn failed_jobs(db: &Db, limit: usize) -> Result<Vec<FailedJob>, StoreE
             "SELECT j.id, j.target_id, j.op, j.attempts, j.last_error, j.updated_at,
                     coalesce(n.space_id, e.space_id, an.space_id), coalesce(n.path, an.path),
                     coalesce(n.deleted_at, e.deleted_at, d.deleted_at), j.target_kind,
-                    d.extract_error
+                    d.extract_error, d.node_id
              FROM index_jobs j
              LEFT JOIN nodes n ON j.target_kind = 'node' AND n.id = j.target_id
              LEFT JOIN entries e ON j.target_kind = 'entry' AND e.id = j.target_id
@@ -1150,6 +1153,7 @@ pub async fn failed_jobs(db: &Db, limit: usize) -> Result<Vec<FailedJob>, StoreE
                 reason: r
                     .get::<_, Option<String>>(10)?
                     .map(|e| crate::attachments::error_code(&e).to_string()),
+                owner_node: r.get(11)?,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)

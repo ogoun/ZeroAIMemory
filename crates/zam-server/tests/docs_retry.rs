@@ -428,13 +428,31 @@ async fn attachments_list_extract_partial() {
     let j = retry_ok(&a, "knowledge", json!({})).await;
     assert_eq!(j["queued"], 1, "{j}");
     assert_eq!(j["by_reason"], reasons(&[("partial", 1)]));
+    // сразу после постановки документ `pending` — у него `extract_partial` тоже `false`:
+    // ждать итога разбора, а не поля (рецензия T10, Important 1)
     a.st.docs.notify();
     until("разобран полностью", LIMIT, async || {
-        partial_of("part.csv").await == json!(false)
+        let d = doc(&a, user, &n, "part.csv").await;
+        d.extract_state == ExtractState::Done && !d.extract_partial
     })
     .await;
-    let d = doc(&a, user, &n, "part.csv").await;
-    assert_eq!(d.extract_state, ExtractState::Done);
-    assert!(!d.extract_partial);
+    assert_eq!(partial_of("part.csv").await, json!(false));
+    let tail = doc(&a, user, &n, "part.csv").await;
+    assert_eq!(
+        db(&a, user)
+            .await
+            .read(move |c| {
+                Ok(c.query_row(
+                    "SELECT count(*) FROM chunks_fts f JOIN chunks c ON c.seq = f.rowid
+                     WHERE chunks_fts MATCH 'П4999' AND c.attachment_id = ?1",
+                    [tail.id.to_string()],
+                    |r| r.get::<_, i64>(0),
+                )?)
+            })
+            .await
+            .unwrap(),
+        1,
+        "хвост извлечён"
+    );
     a.st.shutdown().await;
 }

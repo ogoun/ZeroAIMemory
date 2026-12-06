@@ -51,7 +51,8 @@ enum Cmd {
         /// Формат заметки: md (текст как сохранён) или pdf; без флага — по расширению -o
         #[arg(long, value_parser = ["md", "pdf"], requires = "note")]
         format: Option<String>,
-        /// Пространство: rules | human | knowledge | solution | GUID | id (иначе решение или knowledge)
+        /// Пространство: rules | human | knowledge | solution | GUID | id (иначе решение или
+        /// knowledge)
         #[arg(long, conflicts_with = "note")]
         space: Option<String>,
         /// Только заметки под префиксом пути (можно повторять)
@@ -90,13 +91,15 @@ enum Cmd {
     Import {
         /// Архив .zip или каталог (упаковывается в zip потоком, без временного файла)
         src: PathBuf,
-        /// Пространство: rules | human | knowledge | solution | GUID | id (иначе решение или knowledge)
+        /// Пространство: rules | human | knowledge | solution | GUID | id (иначе решение или
+        /// knowledge)
         #[arg(long)]
         space: Option<String>,
         /// Это мой архив (переезд на новый сервер с другим пользователем): id и аксиомы как есть
         #[arg(long)]
         own: bool,
-        /// Изменившиеся при повторе: skip — в отчёт conflicts (по умолчанию), revision — новая ревизия
+        /// Изменившиеся при повторе: skip — в отчёт conflicts (по умолчанию), revision — новая
+        /// ревизия
         #[arg(long, value_parser = ["skip", "revision"])]
         on_conflict: Option<String>,
         /// Аксиомы чужого архива: demote — в theorem (по умолчанию), keep — как есть

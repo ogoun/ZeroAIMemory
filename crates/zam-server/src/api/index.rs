@@ -89,7 +89,8 @@ fn qdrant_state(s: &Option<QdrantState>) -> (&'static str, Option<String>) {
 }
 
 /// Неудавшееся задание: цель — `node_id` у узла, `entry_id` у записи журнала,
-/// `attachment_id` у документа вложения (путь — узла-владельца).
+/// `attachment_id` у документа вложения; у документа вложения ещё `node_id` — заметка-владелец,
+/// чей путь в `path` (M8.10, рецензия T10: ссылка строки вложения; поле только добавлено).
 fn failed_json(user: Id, f: &FailedJob) -> Value {
     let id_key = match f.target_kind {
         zam_core::TargetKind::Node => "node_id",
@@ -112,6 +113,9 @@ fn failed_json(user: Id, f: &FailedJob) -> Value {
     // `parse_error`, `pdfium_unavailable`, `too_large`, `blob_missing`, `index_failed`)
     if f.target_kind == zam_core::TargetKind::Attachment {
         v["reason"] = json!(f.reason);
+        if let Some(owner) = f.owner_node {
+            v["node_id"] = json!(owner);
+        }
     }
     v
 }
