@@ -58,8 +58,12 @@
 //! - **Вставка в результат инструмента** (Kimi ≥ порога, M8.10 §4.3, [`take_for_inject`]):
 //!   `post-tool` успеха с коротким результатом выдаёт свой вывод и очередь сразу — в
 //!   `updatedToolOutput`, в [`INJECT_MAX`] байт, по ценности `error`, `trigger`, `other`, `file`
-//!   (дайджест ждёт `prompt`); учёт, подтверждения и выданные ссылки — как у выдачи `prompt`
-//!   (одно ядро — [`deliver`]). Дайджест старта у такого Kimi в очередь не идёт ([`kept`] = 0).
+//!   (дайджест ждёт `prompt`); не вошедшая запись ждёт, следующие, что помещаются, выдаются;
+//!   учёт, подтверждения и выданные ссылки — как у выдачи `prompt` (одно ядро — [`deliver`]);
+//!   после сжатия, пока пакет восстановления не выдан, — только свой вывод команды. Дайджест
+//!   старта у такого Kimi в очередь не идёт ([`kept`] = 0), но учёт ссылок у него тот же
+//!   ([`start_delivered`]): выданные ссылки забыты, его ссылки — в выданных, прежний дайджест
+//!   очереди снят.
 //! - Правка очереди — под замком файла (как очередь запусков субагентов): `pre-tool` ждёт его не
 //!   дольше [`PUSH_WAIT`], `prompt` — [`TAKE_WAIT`]; не взят — работа без замка (fail-open).
 //!   Выданные ссылки правятся под замком очереди, подтверждения — под своим.
@@ -441,8 +445,8 @@ fn evict(q: &mut Vec<Item>) {
 }
 
 /// Вывод команды хука — в очередь сессии (см. модуль); пустой вывод или нет сессии — ничего
-/// (придержанный учёт и части отбрасываются: выдачи не будет). Вывод `session-start` забывает
-/// выданные ссылки сессии.
+/// (придержанный учёт и части отбрасываются: выдачи не будет). Вывод `session-start` начинает
+/// эпоху ссылок сессии ([`new_start`]).
 pub fn push(env: &Env, session: Option<&str>, out: &Output) {
     let held = take_held();
     let (Some(id), Output::Context { text, .. }) = (session, out) else {
@@ -452,15 +456,40 @@ pub fn push(env: &Env, session: Option<&str>, out: &Output) {
     if items.is_empty() {
         return;
     }
-    if env.kind == Kind::SessionStart {
-        clear_ids(env, id);
-    }
     with_queue(env, id, PUSH_WAIT, |q| {
+        if env.kind == Kind::SessionStart {
+            new_start(env, id, q, None);
+        }
         for it in items {
             add(q, it);
         }
         evict(q);
     });
+}
+
+/// Дайджест старта `text` выдан агенту сразу (Kimi ≥ порога: `additionalContext`, M8.10 §4.3) —
+/// учёт ссылок §4.1 тот же, что у дайджеста из очереди ([`new_start`]): вставка в результат
+/// инструмента и `prompt` не повторяют строк с его ссылками, прежний дайджест очереди не выдаётся.
+/// Пустой текст — ничего (как у [`push`]).
+pub fn start_delivered(env: &Env, session: &str, text: &str) {
+    if env.agent != Agent::Kimi || text.trim().is_empty() {
+        return;
+    }
+    with_queue(env, session, PUSH_WAIT, |q| {
+        new_start(env, session, q, Some(text))
+    });
+}
+
+/// Новый старт сессии `id` (под замком очереди `q`): выданные ссылки забываются, прежняя запись
+/// `digest` снимается (её заменит новый дайджест — записью очереди или выдачей сразу); ссылки
+/// дайджеста `delivered`, выданного сразу, — в выданные.
+fn new_start(env: &Env, id: &str, q: &mut Vec<Item>, delivered: Option<&str>) {
+    clear_ids(env, id);
+    q.retain(|i| i.class() != Class::Digest);
+    let ids = delivered.map(refs).unwrap_or_default();
+    if !ids.is_empty() {
+        add_ids(env, id, &ids);
+    }
 }
 
 /// Бюджет отложенного вывода в `prompt`: канал агента без места ответа запроса `room`
@@ -627,8 +656,10 @@ fn unit_tokens(q: &[Item], u: &Unit, text: &str) -> Vec<(Timestamp, TokenLine)> 
 
 /// Отбор выдачи из очереди `q` в `budget` единиц агента в порядке `key` (общее ядро выдачи, F32):
 /// фильтры строк ([`sift`]), сводка файлов ([`summarize`]), бюджет (см. модуль). `key` — по номеру
-/// и записи; `None` — запись не в этой выдаче (остаётся). `cut` — первую запись больше всего
-/// бюджета выдать началом (`prompt`); без него она ждёт выдачи с большим бюджетом (вставка §4.3).
+/// и записи; `None` — запись не в этой выдаче (остаётся). `cut` (`prompt`) — первую запись больше
+/// всего бюджета выдать началом, после не вошедшей записи ждут и все следующие (порядок времени);
+/// без него (вставка §4.3, порядок ценности) не вошедшая запись ждёт целиком, а следующие, что
+/// помещаются, выдаются.
 fn pick<K: Ord>(
     q: &[Item],
     known: &HashSet<String>,
@@ -655,13 +686,23 @@ fn pick<K: Ord>(
     let mut used = 0usize;
     let mut p = Picked::default();
     let mut tokens: Vec<(Timestamp, TokenLine)> = Vec::new();
-    for (u, text) in units.iter().zip(&texts) {
+    let mut n = 0;
+    while n < units.len() {
+        let (u, text) = (&units[n], &texts[n]);
         let sep = if parts.is_empty() { 0 } else { 2 };
         let size = output::size_in(text, agent);
         if !text.is_empty() && used + sep + size > budget {
+            if !cut {
+                // вставка (§4.3): не вошедшая часть ждёт целиком, следующие идут без неё —
+                // фильтры пересчитываются: её строки и ссылки агенту не выданы (review T9
+                // Minor 1); тексты прежних частей от следующих не зависят
+                units.remove(n);
+                texts = sift(&units, known);
+                continue;
+            }
             // запись больше всего бюджета (старый сервер не уложил) — её начало, иначе она не
             // вышла бы никогда; прочие ждут следующего `prompt`; обрезанная не подтверждается
-            if cut && parts.is_empty() {
+            if parts.is_empty() {
                 let cut = output::limit_within(text, budget, agent);
                 if !cut.is_empty() {
                     p.taken.extend(&u.items);
@@ -672,6 +713,7 @@ fn pick<K: Ord>(
             }
             break;
         }
+        n += 1;
         p.taken.extend(&u.items);
         // подтверждается и запись, снятая фильтром целиком: её цели агент видел другими строками
         // (review T8 Minor 1); учёта у неё нет
@@ -743,10 +785,12 @@ fn inject_rank(c: Class) -> Option<u8> {
 /// Вставка подсказок в результат инструмента (M8.10 §4.3; F32 — обёртка над ядром выдачи
 /// [`deliver`]): записи своего вывода команды `own` (с придержанными учётом и частями, как у
 /// [`push`]) — первыми, затем очередь сессии по ценности ([`inject_rank`]), внутри — по времени; в
-/// `budget` единиц агента, запись больше остатка не обрезается — ждёт. Своё не вошедшее — в
-/// очередь по правилам [`push`]; выданное снимается с очереди, учёт, подтверждения и выданные
-/// ссылки — как у [`take`]. Итог — текст выданного через пустую строку; не Kimi, нет сессии —
-/// пусто (придержанное отброшено).
+/// `budget` единиц агента, запись больше остатка не обрезается — ждёт, следующие, что помещаются,
+/// выдаются ([`pick`] без `cut`). Своё не вошедшее — в очередь по правилам [`push`]; выданное
+/// снимается с очереди, учёт, подтверждения и выданные ссылки — как у [`take`]. Сессия сжата и
+/// пакет восстановления не выдан ([`compacted`]) — только свой вывод, очередь ждёт, как у `prompt`:
+/// подтверждения её записей ушли бы с `recovery` в эпоху до сжатия (review T9 Minor 2). Итог —
+/// текст выданного через пустую строку; не Kimi, нет сессии — пусто (придержанное отброшено).
 pub fn take_for_inject(env: &Env, session: Option<&str>, own: &Output, budget: usize) -> String {
     let held = take_held();
     let Some(id) = session.filter(|_| env.agent == Agent::Kimi) else {
@@ -756,11 +800,15 @@ pub fn take_for_inject(env: &Env, session: Option<&str>, own: &Output, budget: u
         Output::Context { text, .. } => split(env.kind.as_str(), text, held, Timestamp::now()),
         _ => Vec::new(),
     };
-    if mine.is_empty() && !path(env, id).is_file() {
+    let wait = compacted(env, Some(id));
+    if mine.is_empty() && (wait || !path(env, id).is_file()) {
         return String::new();
     }
     let n = mine.len();
     deliver(env, id, budget, mine, false, |i, it| {
+        if wait && i >= n {
+            return None;
+        }
         Some((i >= n, inject_rank(it.class())?, it.at))
     })
 }
@@ -1759,6 +1807,123 @@ mod tests {
             log.contains("выданные ссылки битые, начаты заново"),
             "{log}"
         );
+    }
+
+    /// M8.10 §4.3 (review T9 Minor 1, Minor 5): вставка — свой вывод первым, затем очередь по
+    /// ценности; запись больше остатка не обрезается и ждёт, а следующие, что помещаются,
+    /// выдаются с фильтрами без неё (её ссылка не считается выданной); дайджест ждёт `prompt`;
+    /// своя запись больше бюджета — в очередь с придержанным учётом и выдаётся потом с ним.
+    #[test]
+    fn inject_waits_whole_skips_digest_queues_own() {
+        let _g = serial();
+        let e = env("inject", Kind::PostTool);
+        let x = rf('i', 1);
+        put(&e, Class::Digest, None, "## Дайджест");
+        // ошибка (ранг 0) — 176 байт, больше бюджета 100
+        let big = format!("ZeroAIMemory: ошибка {x}\n{}", "д".repeat(60));
+        put(&e, Class::Error, Some("Bash:big"), &big);
+        // триггер с той же ссылкой — 57 байт
+        let trig = format!("ZeroAIMemory: триггер {x}");
+        put(&e, Class::Trigger, Some("t1"), &trig);
+        // свой вывод — 143 байта, с учётом
+        let own = format!("ZeroAIMemory: своё {}", "о".repeat(60));
+        hold_tokens(
+            TokenLine {
+                e: cache::TOKENS_POST_TOOL_LOCAL.into(),
+                t: 9,
+            },
+            &own,
+        );
+        assert_eq!(take_for_inject(&e, Some("s"), &ctx(&own), 100), trig);
+        assert!(read_ids(&e, "s").contains(&x));
+        let q = queue(&e);
+        assert_eq!(q.len(), 3, "{q:?}");
+        assert!(
+            q.iter().any(|i| i.text == big),
+            "ошибка ждёт целиком: {q:?}"
+        );
+        assert!(q.iter().any(|i| i.class() == Class::Digest), "{q:?}");
+        let mine = q.iter().find(|i| i.text == own).expect("своё — в очереди");
+        assert_eq!(mine.class(), Class::Other);
+        assert_eq!(
+            mine.tokens,
+            [TokenLine {
+                e: cache::TOKENS_POST_TOOL_LOCAL.into(),
+                t: 9
+            }]
+        );
+        assert!(
+            !cache::tokens_path(&e, "s").exists(),
+            "своё не выдано — без учёта"
+        );
+        // бюджет шире — ошибка (строка со ссылкой `x` уже выдана) и своё; дайджест ждёт
+        let got = take_for_inject(&e, Some("s"), &Output::Empty, 3000);
+        assert_eq!(got, format!("{}\n\n{own}", "д".repeat(60)));
+        let q = queue(&e);
+        assert_eq!(q.len(), 1, "{q:?}");
+        assert_eq!(q[0].class(), Class::Digest);
+        let t = std::fs::read_to_string(cache::tokens_path(&e, "s")).unwrap();
+        assert_eq!(t.trim(), r#"{"e":"post_tool_local","t":9}"#);
+    }
+
+    /// Review T9 Minor 2: сессия сжата, пакет восстановления не выдан — вставка выдаёт только свой
+    /// вывод, очередь и подтверждения её записей ждут (как у `prompt`); метка снята — очередь
+    /// выдаётся, токен — в подтверждения.
+    #[test]
+    fn inject_after_compact_own_only() {
+        let _g = serial();
+        let e = env("inject-compact", Kind::PostTool);
+        let err = format!("ZeroAIMemory: ошибка {}", rf('i', 1));
+        hold_tag(Tag {
+            class: Class::Error,
+            subject: Some("Bash:x".into()),
+            text: err.clone(),
+            ack: Some("tok-1".into()),
+        });
+        push(&e, Some("s"), &ctx(&err));
+        mark_compacted(&e, "s");
+        assert_eq!(take_for_inject(&e, Some("s"), &Output::Empty, 3000), "");
+        let own = format!("ZeroAIMemory: своё {}", rf('i', 2));
+        assert_eq!(take_for_inject(&e, Some("s"), &ctx(&own), 3000), own);
+        assert_eq!(queue(&e).len(), 1);
+        assert!(acks(&e, "s").is_empty());
+        clear_compacted(&e, "s");
+        assert_eq!(take_for_inject(&e, Some("s"), &Output::Empty, 3000), err);
+        assert!(queue(&e).is_empty());
+        assert_eq!(acks(&e, "s"), ["tok-1"]);
+    }
+
+    /// Review T9 Important 1 (§4.1 «по id»): дайджест, выданный сразу (Kimi ≥ порога), — новый
+    /// старт, как у дайджеста из очереди: выданные ссылки забыты, его ссылки — в выданных,
+    /// прежний дайджест очереди снят, прочие записи остаются; строка с его ссылкой вставкой не
+    /// выдаётся; пустой текст — ничего.
+    #[test]
+    fn start_delivered_resets_ids_and_digest() {
+        let _g = serial();
+        let e = env("start-delivered", Kind::SessionStart);
+        let (old, dig, other) = (rf('i', 1), rf('n', 2), rf('i', 3));
+        put(
+            &e,
+            Class::Digest,
+            None,
+            &format!("## Старый дайджест {old}"),
+        );
+        remember_ids(&e, "s", &old);
+        let file = format!("ZeroAIMemory: о файле a.rs в памяти: правило [rule] {dig}");
+        put(&e, Class::File, Some("a.rs"), &file);
+        let trig = format!("ZeroAIMemory: триггер {other}");
+        put(&e, Class::Trigger, Some("t1"), &trig);
+        start_delivered(&e, "s", " \n");
+        assert_eq!(queue(&e).len(), 3);
+        assert!(read_ids(&e, "s").contains(&old));
+        start_delivered(&e, "s", &format!("## Дайджест\nправило {dig}"));
+        assert_eq!(read_ids(&e, "s"), HashSet::from([dig.clone()]));
+        let q = queue(&e);
+        assert_eq!(q.len(), 2, "{q:?}");
+        assert!(q.iter().all(|i| i.class() != Class::Digest), "{q:?}");
+        let p = at(&e, Kind::PostTool);
+        assert_eq!(take_for_inject(&p, Some("s"), &Output::Empty, 3000), trig);
+        assert!(queue(&e).is_empty());
     }
 
     #[test]

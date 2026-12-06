@@ -13,9 +13,10 @@
 //!
 //! Задача 9 (§4.3, Kimi ≥ порога): порог подменяет `ZAM_TEST_KIMI_INJECT_MIN` (до живой проверки
 //! в сборке его нет), версию — готовый кэш `~/.zeroaimemory/kimi-version.json` с ключом
-//! бинарника-заглушки `<KIMI_CODE_HOME>/bin/kimi[.exe]`. Подсказки — в короткий результат
-//! инструмента (`updatedToolOutput`), дайджест старта — полем `additionalContext`; Kimi 2.8.1,
-//! версия «неизвестно» и `ZAM_KIMI_INJECT=0` — как в 0.0.33.
+//! бинарника-заглушки `<KIMI_CODE_HOME>/bin/kimi[.exe]`; решение о доставке закрепляет старт
+//! сессии ([`start_inject`]). Подсказки — в короткий результат инструмента (`updatedToolOutput`),
+//! дайджест старта — полем `additionalContext` с учётом его ссылок; Kimi 2.8.1, версия
+//! «неизвестно» и `ZAM_KIMI_INJECT=0` — как после задачи 8 без доставки (F13).
 mod common;
 use std::path::PathBuf;
 use std::process::Output;
@@ -673,6 +674,22 @@ fn log_count(p: &Proj, needle: &str) -> usize {
     p.log().lines().filter(|l| l.contains(needle)).count()
 }
 
+/// Старт сессии `session` у Kimi ≥ порога: решение о доставке закрепляется за сессией (без него
+/// `post-tool` не вставляет, review T9 Minor 4), дайджест [`stub_start`] — сразу. У заглушки
+/// старта свой счётчик запросов: номера подсказок прочих заглушек не сдвигаются. Вызывать до
+/// [`write_triggers`] и [`write_refs`]: старт обновляет их кэши с сервера.
+fn start_inject(p: &Proj, session: &str) {
+    let (url, _) = stub_start();
+    let o = p.hook_env(
+        &url,
+        "session-start",
+        "kimi",
+        &start_ev(p, session, "startup"),
+        INJECT,
+    );
+    assert!(stdout(&o).contains("additionalContext"), "{}", p.log());
+}
+
 /// §4.3: Kimi ≥ порога — короткий результат инструмента (`PostToolUse` успеха) несёт очередь
 /// сессии в `updatedToolOutput` (прежний вывод, пустая строка, подсказки) по ценности: ошибка
 /// раньше триггера, хотя триггер в очереди раньше; `pre-tool` и `PostToolUseFailure` — по-прежнему
@@ -684,6 +701,7 @@ fn kimi_inject_short_output() {
     let p = Proj::new("inject-short");
     let cache = kimi_version(&p, Some("2.9.0"));
     let before = std::fs::read_to_string(&cache).unwrap();
+    start_inject(&p, "k1");
     let (url, _) = stub(200);
     let line = format!("ZeroAIMemory: Не форсить main [gotcha·th] {}", rf(7));
     write_triggers(&p, DEAD, &rf(7)[2..]);
@@ -748,6 +766,7 @@ fn utf16_exactly_2000_untouched() {
     let _g = serial();
     let p = Proj::new("inject-2000");
     kimi_version(&p, Some("2.9.0"));
+    start_inject(&p, "k1");
     let (url, _) = stub(200);
     p.hook_env(
         &url,
@@ -781,13 +800,14 @@ fn utf16_exactly_2000_untouched() {
     assert!(p.queue("k1").is_empty());
 }
 
-/// Индекс `file-refs.json`: `src/pool.rs` и `src/b.rs` — по ловушке.
-fn write_refs(p: &Proj, server: &str) {
+/// Индекс `file-refs.json`: `src/pool.rs` — ловушка со ссылкой `pool`, `src/b.rs` — ловушка
+/// [`rf`]`(9)`.
+fn write_refs(p: &Proj, server: &str, pool: &str) {
     let c = json!({
         "etag": "f1", "fetched_at": "2026-12-06T00:00:00Z", "server": server, "solution": G,
         "refs": [
             {"path": "src/pool.rs", "items": [
-                {"id": rf(8), "kind": "gotcha", "title": "Пул течёт", "state": "ok"}]},
+                {"id": pool, "kind": "gotcha", "title": "Пул течёт", "state": "ok"}]},
             {"path": "src/b.rs", "items": [
                 {"id": rf(9), "kind": "gotcha", "title": "Б хрупкий", "state": "ok"}]},
         ],
@@ -812,7 +832,8 @@ fn long_output_queued_next_short_delivers() {
     let _g = serial();
     let p = Proj::new("inject-long");
     kimi_version(&p, Some("2.9.0"));
-    write_refs(&p, DEAD);
+    start_inject(&p, "k1");
+    write_refs(&p, DEAD, &rf(8));
     let (url, _) = stub(200);
     p.hook_env(
         &url,
@@ -876,6 +897,7 @@ fn post_tool_failure_queued() {
     let _g = serial();
     let p = Proj::new("inject-failure");
     kimi_version(&p, Some("2.9.0"));
+    start_inject(&p, "k1");
     let (url, seen) = stub(200);
     let o = p.hook_env(
         &url,
@@ -960,9 +982,9 @@ fn scenario(p: &Proj, envs: &[(&str, &str)]) -> (Vec<String>, Vec<Value>) {
 }
 
 /// §4.3, F13: Kimi 2.8.1 и версия «неизвестно» (нет кэша) при пороге 2.9.0 — вывод байт в байт
-/// как у Kimi ≥ порога с `ZAM_KIMI_INJECT=0` (поведение 0.0.33): старт, `pre-tool`, ошибка и успех
-/// молчат, всё приходит с запросом — дайджест первым; старт оставляет место ответу запроса
-/// (`output_limit` 7500 − 1500).
+/// как у Kimi ≥ порога с `ZAM_KIMI_INJECT=0` (как после задачи 8 без доставки): старт, `pre-tool`,
+/// ошибка и успех молчат, всё приходит с запросом — дайджест первым; старт оставляет место ответу
+/// запроса (`output_limit` 7500 − 1500).
 #[test]
 fn kimi_281_unchanged() {
     let _g = serial();
@@ -1042,6 +1064,12 @@ fn session_start_additional_context() {
         "дайджест не в очереди: {:?}",
         p.queue("k1")
     );
+    // ссылки дайджеста — в выданных (§4.1, review T9 Important 1)
+    let ids = p
+        .session_file("defer-ids", "k1", ".json")
+        .expect("defer-ids");
+    let ids = std::fs::read_to_string(ids).unwrap();
+    assert!(ids.contains(&digest_ref()), "{ids}");
     let b = recalls(&seen, "session_start");
     assert_eq!(
         b[0]["output_limit"],
@@ -1080,6 +1108,72 @@ fn session_start_additional_context() {
         p.log()
     );
     assert_eq!(std::fs::read_to_string(&cache).unwrap(), before);
+}
+
+/// Review T9 Important 1 (§4.1 «по id»): дайджест, выданный сразу (`additionalContext`), учтён
+/// как дайджест из очереди — прежний дайджест очереди (старт без доставки: Kimi до обновления,
+/// `ZAM_KIMI_INJECT=0`) снят, его ссылки — в выданных: знание о файле с той же ссылкой вставка не
+/// повторяет (подсказка к ошибке — выдаётся), `prompt` старый дайджест не выдаёт.
+#[test]
+fn inject_start_remembers_digest_ids() {
+    let _g = serial();
+    let p = Proj::new("inject-start-ids");
+    kimi_version(&p, Some("2.9.0"));
+    let (url, _) = stub_start();
+    let o = p.hook_env(
+        &url,
+        "session-start",
+        "kimi",
+        &start_ev(&p, "k1", "startup"),
+        INJECT_OFF,
+    );
+    assert_eq!(stdout(&o), "");
+    let q = p.queue("k1");
+    assert_eq!(q.len(), 1, "{q:?}");
+    assert_eq!(q[0]["class"], "digest");
+    // старт с доставкой: дайджест — сразу, прежний снят с очереди, его ссылка — в выданных
+    let o = p.hook_env(
+        &url,
+        "session-start",
+        "kimi",
+        &start_ev(&p, "k1", "resume"),
+        INJECT,
+    );
+    assert!(stdout(&o).contains(&digest_ref()), "{}", stdout(&o));
+    assert!(p.queue("k1").is_empty(), "{:?}", p.queue("k1"));
+    let ids = p
+        .session_file("defer-ids", "k1", ".json")
+        .expect("defer-ids");
+    let ids = std::fs::read_to_string(ids).unwrap();
+    assert!(ids.contains(&digest_ref()), "{ids}");
+    // знание о `src/pool.rs` — со ссылкой дайджеста
+    write_refs(&p, DEAD, &digest_ref());
+    p.hook_env(
+        &url,
+        "post-tool",
+        "kimi",
+        &p.failure("kimi", "k1", "quasar failed"),
+        INJECT,
+    );
+    let q = p.queue("k1");
+    assert_eq!(q.len(), 1, "{q:?}");
+    let err = q[0]["text"].as_str().unwrap().to_string();
+    let o = p.hook_env(
+        DEAD,
+        "post-tool",
+        "kimi",
+        &read_ok(&p, "k1", "src/pool.rs", "fn pool() {}\n"),
+        INJECT,
+    );
+    assert_eq!(
+        updated(&o),
+        format!("fn pool() {{}}\n\n\n{err}"),
+        "{}",
+        p.log()
+    );
+    assert!(p.queue("k1").is_empty(), "{:?}", p.queue("k1"));
+    let o = p.hook_env(DEAD, "prompt", "kimi", &p.prompt("k1", "Дальше"), INJECT);
+    assert!(!stdout(&o).contains(&digest_ref()), "{}", stdout(&o));
 }
 
 /// §4.3: `ZAM_KIMI_INJECT=0` (и `off`) у Kimi ≥ порога — как у 2.8.1: дайджест и подсказки — в

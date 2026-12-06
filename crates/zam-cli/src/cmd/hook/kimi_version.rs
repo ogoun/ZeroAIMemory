@@ -13,21 +13,29 @@
 //! - **Кэш** `~/.zeroaimemory/kimi-version.json` ([`KimiVersion`]): путь, размер, mtime (мс от
 //!   эпохи), версия, момент проверки (с от эпохи). Ключ — путь, размер и mtime.
 //! - **Проба** — только `session-start` ([`refresh`]): ключ не совпал — `kimi --version` со сроком
-//!   [`PROBE_TIMEOUT`] (не дальше срока HTTP хука), версия — первое `X.Y.Z` вывода
-//!   ([`parse_first_xyz`]). Неуспешный выход, срок, нет `X.Y.Z` — кэш с пустой версией
+//!   [`PROBE_TIMEOUT`], но не дольше половины остатка срока HTTP хука (review T9 Minor 3:
+//!   зависшая проба не съедает бюджет дайджеста); версия — первое `X.Y.Z` вывода
+//!   ([`parse_first_xyz`]). Неуспешный выход, полный срок, нет `X.Y.Z` — кэш с пустой версией
 //!   («неизвестно», причина — в `hooks.log`); повтор пробы — после смены бинарника или через
 //!   [`UNKNOWN_RETRY`] **[решение исполнителя M8.10]**: иначе зависающая проба удлиняла бы каждый
-//!   старт сессии на 5 с.
+//!   старт сессии на 5 с. Срок, урезанный бюджетом хука, вышел (или его нет) — без кэша, повтор
+//!   на следующем старте **[решение исполнителя M8.10]**: первый запуск нового бинарника бывает
+//!   медленным (антивирус), сутки без доставки после каждого обновления Kimi — дороже.
 //! - **Прочие хуки** ([`known`]) — только чтение: ключ сверяется `stat` пути из кэша; бинарник
 //!   заменён — «неизвестно» до следующего старта.
 //! - **Включение** ([`inject_enabled`]): версия известна, порог задан, версия не ниже порога и
 //!   [`zam_core::KIMI_INJECT_ENV`] не выключает (`0`, `false`, `no`, `off`). Решение хука —
-//!   [`decide`] (поле `Env::inject`); `session-start` пишет его в `hooks.log` раз за сессию:
-//!   «Kimi X.Y.Z: подсказки — с результатом инструмента» или «… — со следующим запросом».
+//!   [`decide`] (поле `Env::inject`). `session-start` закрепляет его за сессией (поле
+//!   `kimi_inject` показанного сессии — версия, при которой доставка включена) и пишет в
+//!   `hooks.log` раз за сессию: «Kimi X.Y.Z: подсказки — с результатом инструмента» или «… — со
+//!   следующим запросом». `post-tool` вставляет, только если решение сессии и кэш версии
+//!   совпадают (review T9 Minor 4): кэш общий для установок Kimi, а сессия старого Kimi ответ
+//!   `PostToolUse` не читает — снятые с очереди подсказки пропали бы.
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use zam_core::probe::ProbeError;
 
 use super::cache::{self, read_json_file};
 use super::procs::{self, Proc};
@@ -166,37 +174,39 @@ fn locate_with(
     })
 }
 
-/// Проба `<exe> --version` до `until`: вывод (stdout) при успешном выходе, иначе причина.
-fn probe(exe: &Path, until: Instant) -> Result<String, String> {
+/// Проба `<exe> --version` до `until`: вывод (stdout) при успешном выходе, иначе причина
+/// ([`ProbeError`]; неуспешный выход — [`ProbeError::Exit`], review T9 Minor 7).
+fn probe(exe: &Path, until: Instant) -> Result<String, ProbeError> {
     use zam_core::probe::{PROBE_OUT_MAX, output_until, version_command};
-    let (status, out) = output_until(version_command(exe, &[]), until, &|| false, PROBE_OUT_MAX)
-        .map_err(|e| e.to_string())?;
+    let (status, out) = output_until(version_command(exe, &[]), until, &|| false, PROBE_OUT_MAX)?;
     if !status.success() {
-        return Err(format!("завершился с {status}"));
+        return Err(ProbeError::Exit(status));
     }
     Ok(out)
 }
 
 /// Версия Kimi Code для `session-start` (см. модуль): ключ кэша совпал — версия из него, иначе
-/// проба `kimi --version` до `until` и новый кэш. Строки журнала — в `log`.
-pub fn refresh(home: &Path, until: Instant, log: &dyn Fn(&str)) -> Option<Version> {
+/// проба `kimi --version` не дольше `limit` и новый кэш. Строки журнала — в `log`.
+pub fn refresh(home: &Path, limit: Duration, log: &dyn Fn(&str)) -> Option<Version> {
     refresh_with(
         home,
         locate(home),
-        until,
+        limit,
         super::tasks::now_secs(),
         &probe,
         log,
     )
 }
 
-/// [`refresh`] с найденным бинарником `exe`, моментом `now` (с от эпохи) и пробой `run`.
+/// [`refresh`] с найденным бинарником `exe`, моментом `now` (с от эпохи) и пробой `run`. Срок
+/// `limit` короче [`PROBE_TIMEOUT`] урезан бюджетом хука: его срыв и нулевой срок — без кэша,
+/// повтор на следующем старте (см. модуль).
 fn refresh_with(
     home: &Path,
     exe: Option<PathBuf>,
-    until: Instant,
+    limit: Duration,
     now: u64,
-    run: &dyn Fn(&Path, Instant) -> Result<String, String>,
+    run: &dyn Fn(&Path, Instant) -> Result<String, ProbeError>,
     log: &dyn Fn(&str),
 ) -> Option<Version> {
     let exe = exe?;
@@ -207,7 +217,15 @@ fn refresh_with(
             return v;
         }
     }
-    let version = match run(&exe, until) {
+    let again = "повтор на следующем старте";
+    if limit.is_zero() {
+        log(&format!(
+            "версия Kimi: на пробу «{} --version» не осталось срока хука — {again}",
+            exe.display()
+        ));
+        return None;
+    }
+    let version = match run(&exe, Instant::now() + limit) {
         Ok(out) => match parse_first_xyz(&out) {
             Some(v) => v.to_string(),
             None => {
@@ -218,6 +236,13 @@ fn refresh_with(
                 String::new()
             }
         },
+        Err(e @ ProbeError::Timeout(_)) if limit < PROBE_TIMEOUT => {
+            log(&format!(
+                "версия Kimi: «{} --version» {e} (срок урезан бюджетом хука) — {again}",
+                exe.display()
+            ));
+            return None;
+        }
         Err(e) => {
             log(&format!("версия Kimi: «{} --version» {e}", exe.display()));
             String::new()
@@ -263,43 +288,66 @@ pub fn env_off() -> bool {
         .is_ok_and(|v| crate::cmd::update::auto::switched_off(&v))
 }
 
-/// Решение хука о доставке с результатом инструмента (`Env::inject`, см. модуль): только Kimi
-/// Code; `session-start` — проба версии ([`refresh`], и когда порога нет: кэш нужен проверке
-/// §14.4) и строка в `hooks.log` раз за сессию ([`note_once`]), `post-tool` — [`known`] (порога
-/// нет или переменная выключает — без чтения кэша); прочие хуки — `false`.
+/// Решение хука о доставке с результатом инструмента (`Env::inject`, см. модуль) по порогу
+/// [`inject_min`] и выключателю [`env_off`] ([`decide_with`]).
 pub fn decide(env: &Env, session: Option<&str>) -> bool {
+    decide_with(env, session, inject_min(), env_off())
+}
+
+/// [`decide`] с порогом `min` и выключателем `off`: только Kimi Code. `session-start` — проба
+/// версии ([`refresh`], и когда порога нет: кэш нужен проверке §14.4) не дольше половины
+/// остатка срока HTTP, решение — за сессией и строкой в `hooks.log` ([`pin`]); `post-tool` —
+/// решение сессии и [`known`] совпадают (порога нет, переменная выключает, нет сессии — без
+/// чтения файлов); прочие хуки — `false`.
+fn decide_with(env: &Env, session: Option<&str>, min: Option<[u64; 3]>, off: bool) -> bool {
     if env.agent != Agent::Kimi {
         return false;
     }
     match env.kind {
         Kind::SessionStart => {
-            let until = (Instant::now() + PROBE_TIMEOUT).min(env.http_deadline());
-            let v = refresh(&env.home, until, &|m| env.log(m));
-            let on = inject_enabled(v.as_ref(), inject_min(), env_off());
+            let limit = PROBE_TIMEOUT.min(env.http_left().unwrap_or_default() / 2);
+            let v = refresh(&env.home, limit, &|m| env.log(m));
+            let on = inject_enabled(v.as_ref(), min, off);
             if let Some(id) = session {
-                note_once(env, id, v.as_ref(), on);
+                pin(env, id, v.as_ref(), on);
             }
             on
         }
         Kind::PostTool => {
-            let min = inject_min();
-            min.is_some() && !env_off() && inject_enabled(known(&env.home).as_ref(), min, false)
+            let Some(id) = session.filter(|_| min.is_some() && !off) else {
+                return false;
+            };
+            let Some(pinned) = cache::read_shown(env, id).kimi_inject else {
+                return false;
+            };
+            known(&env.home)
+                .is_some_and(|v| v.to_string() == pinned && inject_enabled(Some(&v), min, false))
         }
         _ => false,
     }
 }
 
-/// Строка решения в `hooks.log` раз за сессию (ключ `kimi_inject:<версия>:<решение>` в
-/// показанном сессии: другое решение той же сессии — новая строка).
-fn note_once(env: &Env, session: &str, v: Option<&Version>, on: bool) {
+/// Решение старта — за сессией `session` (review T9 Minor 4): поле `kimi_inject` показанного
+/// сессии — версия, при которой доставка включена (выключена — нет поля); строка решения в
+/// `hooks.log` — раз за сессию (ключ `kimi_inject:<версия>:<решение>` в показанном: другое
+/// решение той же сессии — новая строка).
+fn pin(env: &Env, session: &str, v: Option<&Version>, on: bool) {
     let ver = v.map_or_else(|| "(версия неизвестна)".to_string(), Version::to_string);
     let key = format!("kimi_inject:{ver}:{on}");
+    let pinned = v.filter(|_| on).map(Version::to_string);
     let mut sh = cache::read_shown(env, session);
-    if sh.shown.contains(&key) {
+    let fresh = !sh.shown.contains(&key);
+    if !fresh && sh.kimi_inject == pinned {
         return;
     }
-    sh.shown.push(key);
+    if fresh {
+        sh.shown.push(key);
+    }
+    sh.kimi_inject = pinned;
     cache::write_shown(env, session, &sh);
+    if !fresh {
+        return;
+    }
     let how = if on {
         "с результатом инструмента"
     } else {
@@ -338,8 +386,9 @@ mod tests {
         Version([a, b, c])
     }
 
-    fn far() -> Instant {
-        Instant::now() + Duration::from_secs(60)
+    /// Полный срок пробы (не урезан бюджетом хука).
+    fn full() -> Duration {
+        PROBE_TIMEOUT
     }
 
     #[test]
@@ -372,7 +421,7 @@ mod tests {
             calls.set(calls.get() + 1);
             Ok("kimi 2.9.0\n".to_string())
         };
-        let r = || refresh_with(&home, Some(exe.clone()), far(), 1000, &run, &|_| {});
+        let r = || refresh_with(&home, Some(exe.clone()), full(), 1000, &run, &|_| {});
         assert_eq!(r(), Some(v(2, 9, 0)));
         assert_eq!(calls.get(), 1);
         let c: KimiVersion =
@@ -394,7 +443,7 @@ mod tests {
         // другой путь (тот же размер и mtime не важны) — проба
         let other = d.join("kimi-copy");
         std::fs::copy(&exe, &other).unwrap();
-        refresh_with(&home, Some(other), far(), 1000, &run, &|_| {});
+        refresh_with(&home, Some(other), full(), 1000, &run, &|_| {});
         assert_eq!(calls.get(), 2);
         // кэш с чужим размером — `known` не верит
         let mut c2: KimiVersion =
@@ -411,7 +460,7 @@ mod tests {
         cache::write_json_file(&path(&home), &c2).unwrap();
         assert_eq!(known(&home), Some(v(2, 9, 0)));
         // нет бинарника — неизвестно, кэш не трогается
-        assert_eq!(refresh_with(&home, None, far(), 1000, &run, &|_| {}), None);
+        assert_eq!(refresh_with(&home, None, full(), 1000, &run, &|_| {}), None);
         assert_eq!(calls.get(), 2);
     }
 
@@ -423,15 +472,16 @@ mod tests {
         let d = dir("change");
         let home = d.join("home");
         let exe = fake_exe(&d, "old");
-        let out = std::cell::RefCell::new(Ok::<_, String>("2.8.1".to_string()));
+        // `Err` — срок пробы, вышедший у `kimi --version`
+        let out = std::cell::RefCell::new(Ok::<_, Duration>("2.8.1".to_string()));
         let calls = Cell::new(0);
         let run = |_: &Path, _: Instant| {
             calls.set(calls.get() + 1);
-            out.borrow().clone()
+            out.borrow().clone().map_err(ProbeError::Timeout)
         };
         let logs = std::cell::RefCell::new(Vec::<String>::new());
         let log = |m: &str| logs.borrow_mut().push(m.to_string());
-        let r = |now: u64| refresh_with(&home, Some(exe.clone()), far(), now, &run, &log);
+        let r = |now: u64| refresh_with(&home, Some(exe.clone()), full(), now, &run, &log);
         assert_eq!(r(100), Some(v(2, 8, 1)));
         // новая версия Kimi: другой размер и mtime
         std::fs::write(&exe, "new binary, longer").unwrap();
@@ -449,7 +499,7 @@ mod tests {
         assert_eq!(known(&home), Some(v(2, 9, 0)));
         // проба не дала версии: кэш с пустой версией, строка в журнал; повтор — через сутки
         std::fs::write(&exe, "broken").unwrap();
-        *out.borrow_mut() = Err("не ответил за 5 с".into());
+        *out.borrow_mut() = Err(PROBE_TIMEOUT);
         assert_eq!(r(300), None);
         assert_eq!(calls.get(), 3);
         let c: KimiVersion =
@@ -474,16 +524,69 @@ mod tests {
         );
     }
 
+    /// Review T9 Minor 3: срок, урезанный бюджетом хука, вышел — версия неизвестна, но кэш не
+    /// пишется (повтор на следующем старте, а не через сутки); нулевой срок — без пробы; успех
+    /// за урезанный срок — кэш как обычно; полный срок вышел — «неизвестно» в кэше.
+    #[test]
+    fn capped_probe_timeout_retries_next_start() {
+        let d = dir("capped");
+        let home = d.join("home");
+        let exe = fake_exe(&d, "slow");
+        let out = std::cell::RefCell::new(Err::<String, _>(Duration::from_millis(800)));
+        let calls = Cell::new(0);
+        let run = |_: &Path, _: Instant| {
+            calls.set(calls.get() + 1);
+            out.borrow().clone().map_err(ProbeError::Timeout)
+        };
+        let logs = std::cell::RefCell::new(Vec::<String>::new());
+        let log = |m: &str| logs.borrow_mut().push(m.to_string());
+        let r = |limit: Duration| refresh_with(&home, Some(exe.clone()), limit, 50, &run, &log);
+        let capped = Duration::from_millis(800);
+        assert_eq!(r(capped), None);
+        assert_eq!(calls.get(), 1);
+        assert!(!path(&home).exists(), "урезанный срок — без кэша");
+        assert!(
+            logs.borrow()
+                .iter()
+                .any(|l| l.contains("(срок урезан бюджетом хука) — повтор на следующем старте")),
+            "{:?}",
+            logs.borrow()
+        );
+        // нет срока — проба не запускается
+        assert_eq!(r(Duration::ZERO), None);
+        assert_eq!(calls.get(), 1);
+        assert!(!path(&home).exists());
+        assert!(
+            logs.borrow()
+                .iter()
+                .any(|l| l.contains("не осталось срока хука")),
+            "{:?}",
+            logs.borrow()
+        );
+        // ответ уложился в урезанный срок — версия в кэше
+        *out.borrow_mut() = Ok("kimi 2.9.0".into());
+        assert_eq!(r(capped), Some(v(2, 9, 0)));
+        assert_eq!(known(&home), Some(v(2, 9, 0)));
+        // полный срок вышел — «неизвестно» в кэше (повтор через сутки)
+        std::fs::write(&exe, "hung, longer").unwrap();
+        *out.borrow_mut() = Err(PROBE_TIMEOUT);
+        assert_eq!(r(full()), None);
+        assert_eq!(calls.get(), 3);
+        let c: KimiVersion =
+            serde_json::from_str(&std::fs::read_to_string(path(&home)).unwrap()).unwrap();
+        assert_eq!(c.version, "");
+    }
+
     /// Пробу запускает только `refresh` (`session-start`): `known` при несовпавшем ключе кэш не
-    /// трогает и `kimi` не запускает (у него нет пробы вовсе); `decide` у прочих хуков — без
-    /// пробы и без записи кэша.
+    /// трогает и `kimi` не запускает (у него нет пробы вовсе); `decide` у прочих хуков (с порогом:
+    /// `post-tool` доходит до `known`, review T9 Minor 5) — без пробы и без записи кэша.
     #[test]
     fn only_session_start_probes() {
         let d = dir("probe");
         let home = d.join("home");
         let exe = fake_exe(&d, "v1");
         let run = |_: &Path, _: Instant| Ok("2.9.0".to_string());
-        refresh_with(&home, Some(exe.clone()), far(), 10, &run, &|_| {});
+        refresh_with(&home, Some(exe.clone()), full(), 10, &run, &|_| {});
         let before = std::fs::read_to_string(path(&home)).unwrap();
         std::fs::write(&exe, "v2 longer").unwrap();
         assert_eq!(known(&home), None);
@@ -496,6 +599,13 @@ mod tests {
             e.budget = 10_000;
             e
         };
+        // старт сессии закрепил доставку: `post-tool` сверяет её с кэшем (`known`)
+        let pinned = cache::Shown {
+            kimi_inject: Some("2.9.0".into()),
+            ..cache::Shown::default()
+        };
+        cache::write_shown(&env(Kind::PostTool), "s", &pinned);
+        let min = Some([2, 9, 0]);
         for k in [
             Kind::PreTool,
             Kind::Prompt,
@@ -503,6 +613,7 @@ mod tests {
             Kind::PostTool,
         ] {
             assert!(!decide(&env(k), Some("s")), "{k:?}");
+            assert!(!decide_with(&env(k), Some("s"), min, false), "{k:?}");
         }
         assert_eq!(std::fs::read_to_string(path(&home)).unwrap(), before);
         // не Kimi — `false` и у `session-start`, без пробы
@@ -515,6 +626,55 @@ mod tests {
         );
         assert!(!decide(&claude, Some("s")));
         assert_eq!(std::fs::read_to_string(path(&home)).unwrap(), before);
+    }
+
+    /// Review T9 Minor 4: `post-tool` вставляет, только когда решение старта сессии и кэш версии
+    /// совпадают (кэш общий для установок Kimi); старт закрепляет решение и пишет строку журнала
+    /// раз за сессию, другое решение — новой строкой.
+    #[test]
+    fn post_tool_follows_session_pin() {
+        let d = dir("pin");
+        let home = d.join("home");
+        let run = |_: &Path, _: Instant| Ok("2.9.0".to_string());
+        refresh_with(&home, Some(fake_exe(&d, "kimi")), full(), 10, &run, &|_| {});
+        std::fs::create_dir_all(d.join(".zeroaimemory")).unwrap();
+        let env = |kind: Kind| Env::new(kind, Agent::Kimi, Instant::now(), d.clone(), home.clone());
+        let (start, post) = (env(Kind::SessionStart), env(Kind::PostTool));
+        let min = Some([2, 9, 0]);
+        let log = || std::fs::read_to_string(start.log_path()).unwrap_or_default();
+        let on_line = "Kimi 2.9.0: подсказки — с результатом инструмента";
+        // решения за сессией нет (старт до M8.10) — без вставки, хотя кэш говорит 2.9.0
+        assert!(!decide_with(&post, Some("s"), min, false));
+        // старт включил доставку: решение — за сессией, строка журнала — одна
+        pin(&start, "s", Some(&v(2, 9, 0)), true);
+        pin(&start, "s", Some(&v(2, 9, 0)), true);
+        assert_eq!(
+            cache::read_shown(&start, "s").kimi_inject.as_deref(),
+            Some("2.9.0")
+        );
+        assert_eq!(log().matches(on_line).count(), 1, "{}", log());
+        assert!(decide_with(&post, Some("s"), min, false));
+        assert!(!decide_with(&post, Some("s"), min, true));
+        assert!(!decide_with(&post, Some("s"), None, false));
+        assert!(!decide_with(&post, None, min, false));
+        // сессия старого Kimi: старт выключил доставку — без вставки при том же кэше
+        pin(&start, "old", Some(&v(2, 8, 1)), false);
+        assert_eq!(cache::read_shown(&start, "old").kimi_inject, None);
+        assert!(!decide_with(&post, Some("old"), min, false));
+        // решение старта — при другой версии, чем в кэше сейчас, — без вставки
+        let mut sh = cache::read_shown(&start, "s");
+        sh.kimi_inject = Some("2.10.0".into());
+        cache::write_shown(&start, "s", &sh);
+        assert!(!decide_with(&post, Some("s"), min, false));
+        // новый старт той же сессии выключил доставку — решение снято, строка — новая
+        pin(&start, "s", Some(&v(2, 9, 0)), false);
+        assert_eq!(cache::read_shown(&start, "s").kimi_inject, None);
+        assert!(
+            log().contains("Kimi 2.9.0: подсказки — со следующим запросом"),
+            "{}",
+            log()
+        );
+        assert_eq!(log().matches(on_line).count(), 1, "{}", log());
     }
 
     /// Таблица включения: 2.8.1 и «неизвестно» — выключено; не ниже порога — включено; порога нет

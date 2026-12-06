@@ -177,6 +177,12 @@ pub struct Shown {
     /// миллисекунды Unix (у `fix` — момент закрытой пары «ошибка → исправление»).
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub remind: BTreeMap<String, u64>,
+    /// Kimi Code (M8.10 §4.3): версия Kimi, при которой `session-start` этой сессии включил
+    /// доставку подсказок с результатом инструмента (выключил — нет); `post-tool` вставляет,
+    /// только если кэш версии говорит то же ([`super::kimi_version::decide`]). Сброс показанного
+    /// после `compact`/`clear` поле не трогает.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kimi_inject: Option<String>,
 }
 
 fn is_zero(n: &u64) -> bool {

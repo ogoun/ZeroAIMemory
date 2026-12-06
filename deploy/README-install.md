@@ -676,9 +676,11 @@ zam init --url http://<хост>:7700 --token <токен> --agent kimi --yes
   длинный результат не трогается, подсказки ждут следующего короткого или запроса. Дайджест
   старта — сразу в контекст сессии. Версию узнаёт `session-start`: `kimi --version` (процесс
   Kimi, запустивший хук, иначе `~/.kimi-code/bin/kimi`) только при смене бинарника, кэш —
-  `~/.zeroaimemory/kimi-version.json`; решение — строкой в `.zeroaimemory/logs/hooks.log`
-  («Kimi 2.9.0: подсказки — с результатом инструмента» или «… — со следующим запросом»).
-  Выключить — переменная `ZAM_KIMI_INJECT=0` в окружении Kimi Code.
+  `~/.zeroaimemory/kimi-version.json`; решение действует до конца сессии (Kimi обновлён
+  посреди сессии — доставка с её следующего старта) и пишется строкой в
+  `.zeroaimemory/logs/hooks.log` («Kimi 2.9.0: подсказки — с результатом инструмента» или
+  «… — со следующим запросом»). Выключить — переменная `ZAM_KIMI_INJECT=0` в окружении Kimi
+  Code.
 - Снимок сессии — из журнала `~/.kimi-code/sessions/<рабочая папка>/<сессия>/agents/main/
   wire.jsonl` (путь хуки находят по `session_index.jsonl`); вручную — `zam session snapshot
   --transcript <wire.jsonl>` (формат и id сессии — по файлу).

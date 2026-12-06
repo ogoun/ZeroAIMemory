@@ -93,7 +93,8 @@
 //! M8.10 §4.3: у Kimi Code до запросов — версия Kimi ([`super::kimi_version::decide`]: проба
 //! `kimi --version` только при смене бинарника, строка решения в `hooks.log` раз за сессию);
 //! Kimi ≥ порога — дайджест сразу полем `additionalContext` ([`Output::JsonContext`]), без очереди
-//! и без места ответу первого `prompt` в `output_limit` ([`super::deferred::kept`] = 0).
+//! и без места ответу первого `prompt` в `output_limit` ([`super::deferred::kept`] = 0); учёт
+//! ссылок — как у дайджеста из очереди ([`super::deferred::start_delivered`]).
 use std::path::Path;
 use std::time::Duration;
 
@@ -136,6 +137,10 @@ pub fn run(env: &Env, inp: &Input, s: &Settings) -> Output {
         Output::Context { event, text } | Output::ContextNote { event, text, .. }
             if env.agent == Agent::Kimi && env.inject =>
         {
+            // учёт ссылок §4.1 — как у дайджеста из очереди (review T9 Important 1)
+            if let Some(id) = inp.session_id.as_deref() {
+                super::deferred::start_delivered(env, id, &text);
+            }
             Output::json_context(&event, &text)
         }
         other => other,
