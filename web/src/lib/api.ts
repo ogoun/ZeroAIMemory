@@ -1,5 +1,6 @@
 // Клиент REST API. Пути относительные: разрешаются от <base href>, который подставляет сервер.
 import { ApiError, apiError, messageOf } from './apiError';
+import { CSRF_PROBLEM, csrfToken, current, forget, send, signIn, type Me } from './session';
 import { changesCounts } from './counts';
 import type { TokenScopeInfo, TokenScopeReq } from './tokenScope';
 export type { TokenScopeInfo, TokenScopeReq } from './tokenScope';
@@ -52,10 +53,18 @@ export { ApiError, messageOf };
  */
 export const HIGHLIGHT_CSS = 'api/v1/render/highlight.css?v=2';
 
-// CSRF-токен живёт только в памяти (приходит в ответе на вход).
-let csrf = '';
-
-export const hasSession = (): boolean => csrf !== '';
+// Сессия вкладки — `session.ts` (M8.10 §17.6б): CSRF-токен только в памяти, повтор записи после
+// смены входа в другой вкладке, канал вкладок, восстановление входа при старте.
+export { hasSession, restore, type Me } from './session';
+export {
+  EXPIRED_TEXT,
+  LOGGED_OUT_TEXT,
+  UNREACHABLE_TEXT,
+  bootRetryMs,
+  listen as listenSession,
+  onSessionChange,
+  type SessionEvent,
+} from './session';
 
 /** Заголовок выбора пользователя: администратор действует от имени `user`. */
 const USER_HEADER = 'X-Zam-User';
@@ -90,10 +99,11 @@ function notifyEntriesChanged(user: string | undefined): void {
   for (const cb of entriesChanged) cb(user);
 }
 
-/** Запрос к API: CSRF для изменяющих методов, выбор пользователя, разбор problem+json; успешный
- * запрос, меняющий числа разделов (`changesCounts`, `counts.ts`), помечает их устаревшими.
- * Экспорт — для ленивых модулей, которым нужен сам ответ (файл экспорта заметки и его
- * `Content-Disposition`, M8.6). */
+/** Запрос к API: выбор пользователя, тело JSON или `FormData`; CSRF, разбор problem+json и повтор
+ * после смены входа в другой вкладке (403 `/problems/csrf`) — `send` (`session.ts`, M8.10
+ * §17.6б п. 3). Успешный запрос, меняющий числа разделов (`changesCounts`, `counts.ts`), помечает
+ * их устаревшими. Экспорт — для ленивых модулей, которым нужен сам ответ (файл экспорта заметки и
+ * его `Content-Disposition`, M8.6). */
 export async function request(method: string, path: string, r: Req = {}): Promise<Response> {
   const headers: Record<string, string> = { ...r.headers };
   let body: BodyInit | undefined;
@@ -104,24 +114,8 @@ export async function request(method: string, path: string, r: Req = {}): Promis
     headers['Content-Type'] = 'application/json';
     body = JSON.stringify(r.body);
   }
-  if (method !== 'GET' && csrf) headers['X-CSRF-Token'] = csrf;
   if (r.user) headers[USER_HEADER] = r.user;
-  const resp = await fetch(`api/v1/${path}`, {
-    method,
-    headers,
-    credentials: 'same-origin',
-    body,
-    signal: r.signal,
-  });
-  if (!resp.ok) {
-    let text = '';
-    try {
-      text = await resp.text();
-    } catch {
-      /* тело оборвано */
-    }
-    throw apiError(resp.status, resp.statusText, text, resp.headers.get('Retry-After'));
-  }
+  const resp = await send(method, path, { headers, body, signal: r.signal });
   if (changesCounts(method, path)) notifyEntriesChanged(r.user);
   return resp;
 }
@@ -140,48 +134,25 @@ export async function call<T>(
   return (await resp.json()) as T;
 }
 
-export async function login(loginName: string, password: string): Promise<void> {
-  const r = await call<{ csrf: string }>('POST', 'auth/login', { login: loginName, password });
-  csrf = r.csrf;
-}
+/** Вход в WebUI: сессия вкладки и кто вошёл (`signIn`, `session.ts`); остальные вкладки узнают о
+ * входе по каналу `zam-session`. */
+export const login = (loginName: string, password: string): Promise<Me> => signIn(loginName, password);
 
+/** Выход: сессия на сервере закрыта, вкладка забывает CSRF, остальные вкладки узнают по каналу. */
 export async function logout(): Promise<void> {
   try {
     await call<void>('POST', 'auth/logout');
   } finally {
-    csrf = '';
+    forget();
   }
-}
-
-export interface Me {
-  /** `admin` — администратор из конфигурации, `user` — пользователь (§11.4). */
-  kind: 'admin' | 'user';
-  /** Чем входили: логин администратора или имя пользователя. */
-  login: string;
-  /** Имя пользователя базы. */
-  name: string;
-  user_id: string;
-  /** Пароль задал администратор: до смены доступна только смена пароля. */
-  must_change_password: boolean;
-  csrf: string;
 }
 
 /** Сессия администратора (разделы «Пользователи», «Настройки», полный «Индекс»). */
 export const isAdminSession = (m: Me): boolean => m.kind !== 'user';
 
-export const me = () => call<Me>('GET', 'auth/me');
-
-/** Восстанавливает вход по живой cookie-сессии (после F5); `null` — нужен экран входа. */
-export async function restore(): Promise<Me | null> {
-  try {
-    const r = await me();
-    csrf = r.csrf;
-    return r;
-  } catch (e) {
-    if (e instanceof ApiError && e.status === 401) return null;
-    throw e;
-  }
-}
+/** Текущий вход с принятием его CSRF-токена (`current`, `session.ts`). Восстановление входа при
+ * старте — `restore`: `null` только на 401, сеть и 5xx — исключение (M8.10 §17.6б п. 6). */
+export const me = (): Promise<Me> => current();
 export const listUsers = () => call<User[]>('GET', 'admin/users');
 export const listTokens = (userId: string) =>
   call<TokenInfo[]>('GET', `admin/users/${userId}/tokens`);
@@ -597,6 +568,7 @@ export function importArchive(
     x.open('POST', `api/v1/spaces/${q(space)}/import?${p}`);
     x.setRequestHeader('Content-Type', 'application/zip');
     x.setRequestHeader('X-Zam-Expected-Bytes', String(file.size));
+    const csrf = csrfToken();
     if (csrf) x.setRequestHeader('X-CSRF-Token', csrf);
     if (user) x.setRequestHeader(USER_HEADER, user);
     x.upload.onprogress = (e) => onprogress(e.loaded, e.lengthComputable ? e.total : file.size);
@@ -626,7 +598,7 @@ export function importArchive(
 /** Заголовки CSRF и выбора пользователя — как у `request` — для `XMLHttpRequest` ленивых окон с
  * ходом отправки (анализ документов импорта, M8.6). */
 export const xhrHeaders = (user: string): Record<string, string> => ({
-  ...(csrf && { 'X-CSRF-Token': csrf }),
+  ...(csrfToken() && { 'X-CSRF-Token': csrfToken() }),
   ...(user && { [USER_HEADER]: user }),
 });
 
@@ -2425,6 +2397,8 @@ export function errorText(e: unknown): string {
     const st = typeof p?.state === 'string' ? p.state : '';
     return `Нет доступа: ${ACCESS_TEXT[st] ?? 'доступа к решению нет'}.`;
   }
+  // вход в браузере сменился, повтор не помог (`send`, M8.10 §17.6б п. 3): текст сервера — что делать
+  if (type === CSRF_PROBLEM) return e.message;
   if (type === '/problems/vault-locked') return e.message;
   if (type === '/problems/term-conflict') return e.message;
   if (type === '/problems/task-claimed') return 'Задача захвачена другой сессией.';

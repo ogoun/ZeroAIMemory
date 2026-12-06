@@ -4,8 +4,10 @@
 // свои токены — в «Аккаунте». Вход пользователя — один (лимит 5 в минуту на IP).
 // Лимит общий у входа и смены пароля, соседние спеки в ту же минуту его выбирают: при 429 спека
 // ждёт `Retry-After` и повторяет отправку один раз (флейк M5.6, задача 15b M6; лимит не меняется).
-import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
+import { expect, test, type APIRequestContext, type BrowserContext, type Page } from '@playwright/test';
+import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { loginChangingPassword, postLimited } from './login';
 import { sectionNames } from './nav';
 import { ADMIN_STATE } from './session';
 
@@ -42,7 +44,8 @@ async function submitRetry429(page: Page, path: string, submit: () => Promise<vo
   expect((await again).status(), `${path}: 429 и после Retry-After`).not.toBe(429);
 }
 
-function watch(page: Page): string[] {
+/** Ошибки страницы и неожиданные отказы HTTP; `allow(status, method, path)` — ожидаемые сценарием. */
+function watch(page: Page, allow: (status: number, method: string, path: string) => boolean = () => false): string[] {
   const problems: string[] = [];
   page.on('console', (m) => {
     if (m.type() === 'error' && !m.text().startsWith('Failed to load resource')) problems.push(m.text());
@@ -54,7 +57,8 @@ function watch(page: Page): string[] {
       (r.status() === 401 && path.endsWith('/api/v1/auth/me')) ||
       // 429 входа повторяет submitRetry429 (повтор с 429 — ошибка там)
       (r.status() === 429 && LIMITED.some((p) => path.endsWith(p))) ||
-      (r.status() === 404 && path.endsWith('/favicon.ico'));
+      (r.status() === 404 && path.endsWith('/favicon.ico')) ||
+      allow(r.status(), r.request().method(), path);
     if (r.status() >= 400 && !expected) problems.push(`HTTP ${r.status()} ${r.request().method()} ${path}`);
   });
   return problems;
@@ -197,6 +201,176 @@ test('пользователь: вход, обязательная смена п
 
   await page.getByRole('button', { name: 'Выйти' }).click();
   await expect(page.getByRole('button', { name: 'Войти' })).toBeVisible();
+  await rc.dispose();
+  expect(problems, problems.join('\n')).toEqual([]);
+});
+
+// ---------- M8.10 §17.6б: сессии WebUI — смена входа в другой вкладке, старт, истечение ----------
+
+const EXPIRED = 'Сессия истекла (вход действует 7 суток без работы) — войдите снова, набранное сохранится';
+const LOGGED_OUT = 'Вход закрыт в другой вкладке — войдите снова, набранное сохранится';
+
+/**
+ * Пользователь с паролем `MINE` (обязательная смена — по API) и его решение. Cookie сессии — в
+ * контексте `ctx`: её делят все страницы контекста, как вкладки одного браузера. Возвращает имя,
+ * id и адрес журнала задач решения.
+ */
+async function readyUser(rc: APIRequestContext, ctx: BrowserContext): Promise<{ name: string; uid: string; tasks: string }> {
+  const admin = await adminApi(rc);
+  const name = `e2e-tabs-${Date.now()}`;
+  const created = await admin<{ user: { id: string }; token: { plaintext: string } }>('POST', 'admin/users', { name });
+  const uid = created.user.id;
+  await admin('POST', `admin/users/${uid}/password`, { password: FIRST });
+  await loginChangingPassword(ctx.request, base(), name, FIRST, MINE);
+  const guid = randomUUID();
+  const sol = await fetch(`${base()}api/v1/solutions`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${created.token.plaintext}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ agent_solution_id: guid, name: `Сессии E2E: ${name}` }),
+  });
+  expect(sol.ok, `решение пользователя: HTTP ${sol.status}`).toBe(true);
+  return { name, uid, tasks: `${base()}#/u/${uid}/s/${guid}/j/tasks` };
+}
+
+/** Ответ POST записи журнала со статусом `status`. */
+const entryPost = (page: Page, status: number) =>
+  page.waitForResponse(
+    (r) => r.request().method() === 'POST' && r.status() === status && new URL(r.url()).pathname.endsWith('/entries'),
+  );
+
+test('две вкладки: запись после повторного входа в другой вкладке, окно входа поверх по выходу', async ({ browser, playwright }) => {
+  // до трёх ожиданий `Retry-After` лимита входа сверх обычного срока
+  test.setTimeout(240_000);
+  const rc = await playwright.request.newContext({ storageState: ADMIN_STATE });
+  const ctx = await browser.newContext();
+  const u = await readyUser(rc, ctx);
+  const a = await ctx.newPage();
+  const b = await ctx.newPage();
+  // первая вкладка: чтения без сессии (вход закрыт во второй) — 401, устаревший CSRF записи — 403
+  const problemsA = watch(
+    a,
+    (s, m, path) => (s === 401 && m === 'GET') || (s === 403 && m === 'POST' && path.endsWith('/entries')),
+  );
+  const problemsB = watch(b);
+  await a.goto(u.tasks);
+  await expect(a.getByRole('button', { name: 'Новая задача' })).toBeVisible();
+  await b.goto(base());
+  await expect(b.getByRole('navigation', { name: 'Дерево заметок' })).toBeVisible();
+  const relogin = a.getByRole('dialog', { name: 'Вход в ZeroAIMemory' });
+
+  // выход во второй вкладке: первая узнаёт по каналу `zam-session` — окно входа поверх оболочки
+  await b.getByRole('button', { name: 'Выйти' }).click();
+  await expect(b.getByRole('button', { name: 'Войти' })).toBeVisible();
+  await expect(relogin).toBeVisible();
+  await expect(relogin).toContainText(LOGGED_OUT);
+  // вход во второй вкладке тем же пользователем: окно в первой закрывается само
+  await b.getByLabel('Логин').fill(u.name);
+  await b.getByLabel('Пароль').fill(MINE);
+  await submitRetry429(b, '/api/v1/auth/login', () => b.getByRole('button', { name: 'Войти' }).click());
+  await expect(b.getByRole('navigation', { name: 'Дерево заметок' })).toBeVisible();
+  await expect(relogin).toHaveCount(0);
+
+  // повторный вход мимо вкладок (запрос того же браузера, без сообщения канала): cookie сменилась,
+  // CSRF обеих вкладок устарел
+  const again = await postLimited(ctx.request, `${base()}api/v1/auth/login`, { data: { login: u.name, password: MINE } });
+  expect(again.status()).toBe(200);
+  // первая вкладка пишет: 403 `/problems/csrf` → `auth/me` → повтор с новым токеном — задача создана
+  await a.getByRole('button', { name: 'Новая задача' }).click();
+  const form = a.getByRole('dialog', { name: 'Новая задача' });
+  await form.getByLabel('Заголовок').fill('Задача после входа в другой вкладке');
+  const stale = entryPost(a, 403);
+  const created = entryPost(a, 201);
+  await form.getByRole('button', { name: 'Добавить' }).click();
+  expect(((await (await stale).json()) as { type: string }).type).toBe('/problems/csrf');
+  await created;
+  await expect(a.getByText('Задача добавлена.')).toBeVisible();
+  await expect(a.getByText(/Недостаточно прав/)).toHaveCount(0);
+  await expect(relogin).toHaveCount(0);
+  await a.screenshot({ path: `${screens}session-two-tabs.png`, fullPage: true });
+
+  await ctx.close();
+  await rc.dispose();
+  expect(problemsA, problemsA.join('\n')).toEqual([]);
+  expect(problemsB, problemsB.join('\n')).toEqual([]);
+});
+
+test('старт при недоступном сервере: «Сервер недоступен — повтор…», а не экран входа', async ({ browser }) => {
+  const ctx = await browser.newContext({ storageState: ADMIN_STATE });
+  const page = await ctx.newPage();
+  const problems = watch(page, (s, _m, path) => s === 503 && path.endsWith('/api/v1/auth/me'));
+  // первый ответ `auth/me` — 503 (служба перезапускается), второй — нет соединения, дальше — сервер
+  let n = 0;
+  await page.route('**/api/v1/auth/me', (route) => {
+    n++;
+    if (n === 1)
+      return route.fulfill({
+        status: 503,
+        contentType: 'application/problem+json',
+        body: JSON.stringify({ type: 'about:blank', title: 'Service Unavailable', status: 503, detail: 'перезапуск' }),
+      });
+    if (n === 2) return route.abort('connectionrefused');
+    return route.continue();
+  });
+  const signIns: string[] = [];
+  page.on('request', (r) => {
+    if (new URL(r.url()).pathname.includes('/api/v1/auth/log')) signIns.push(r.url());
+  });
+  await page.goto(base());
+  await expect(page.getByText('Сервер недоступен — повтор…')).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Войти' })).toHaveCount(0);
+  // повторы через 1 и 2 с — оболочка по прежней cookie, без входа и выхода
+  await expect(page.getByRole('navigation', { name: 'Дерево заметок' })).toBeVisible({ timeout: 15_000 });
+  expect(n).toBeGreaterThanOrEqual(3);
+  expect(signIns).toEqual([]);
+  await ctx.close();
+  expect(problems, problems.join('\n')).toEqual([]);
+});
+
+test('сессия кончилась при открытом окне «Новая задача»: вход поверх, набранное цело, задача создаётся', async ({ browser, playwright }) => {
+  // до трёх ожиданий `Retry-After` лимита входа сверх обычного срока
+  test.setTimeout(240_000);
+  const rc = await playwright.request.newContext({ storageState: ADMIN_STATE });
+  const admin = await adminApi(rc);
+  const ctx = await browser.newContext();
+  const u = await readyUser(rc, ctx);
+  const page = await ctx.newPage();
+  // 401 — сценарий: запись и опрос после конца сессии
+  const problems = watch(page, (s) => s === 401);
+  await page.goto(u.tasks);
+  await page.getByRole('button', { name: 'Новая задача' }).click();
+  const form = page.getByRole('dialog', { name: 'Новая задача' });
+  await form.getByLabel('Заголовок').fill('Набрано до конца сессии');
+  await form.getByLabel('Описание').fill('Длинное описание, которое жалко потерять.');
+  // конец сессии без ожидания по часам: отключение пользователя закрывает его веб-сессии,
+  // включение их не оживляет
+  await admin('PATCH', `admin/users/${u.uid}`, { disabled: true });
+  await admin('PATCH', `admin/users/${u.uid}`, { disabled: false });
+  const relogin = page.getByRole('dialog', { name: 'Вход в ZeroAIMemory' });
+  // «Добавить» (Enter в заголовке) — 401; если опрос баннера уже получил 401, окно входа поверх
+  // есть и без отправки
+  if (!(await relogin.isVisible())) {
+    const denied = entryPost(page, 401);
+    await form.getByLabel('Заголовок').press('Enter');
+    await denied;
+  }
+  await expect(relogin).toBeVisible();
+  await expect(relogin).toContainText(EXPIRED);
+  await expect(relogin.getByLabel('Логин')).toHaveValue(u.name);
+  await expect(relogin.getByLabel('Пароль')).toBeFocused();
+  await page.screenshot({ path: `${screens}session-expired-relogin.png`, fullPage: true });
+  await relogin.getByLabel('Пароль').fill(MINE);
+  await submitRetry429(page, '/api/v1/auth/login', () => relogin.getByRole('button', { name: 'Войти' }).click());
+  await expect(relogin).toHaveCount(0);
+  // окно «Новая задача» и набранное — на месте; действие повторяется
+  await expect(form.getByLabel('Заголовок')).toHaveValue('Набрано до конца сессии');
+  await expect(form.getByLabel('Описание')).toHaveValue('Длинное описание, которое жалко потерять.');
+  const created = entryPost(page, 201);
+  await form.getByRole('button', { name: 'Добавить' }).click();
+  const entry = (await (await created).json()) as { title: string; body: string };
+  expect(entry).toMatchObject({ title: 'Набрано до конца сессии', body: 'Длинное описание, которое жалко потерять.' });
+  await expect(page.getByText('Задача добавлена.')).toBeVisible();
+
+  await ctx.close();
   await rc.dispose();
   expect(problems, problems.join('\n')).toEqual([]);
 });
