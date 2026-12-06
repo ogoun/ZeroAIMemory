@@ -14,7 +14,8 @@
 //!   относительным путём (SHA-256 и размер — за тот же проход), затем пишется опись
 //!   [`MANIFEST_FILE`] (`{replaced, added, format, sums}`), и только потом файлы кладутся на
 //!   место: копия во временный `.<имя>.zam-new-<n>` рядом с целью, `sync_all`, `rename` поверх.
-//!   Есть опись — замена могла начаться ([`load_manifest`]); нет — каталог установки не тронут.
+//!   Описи нет — каталог установки не тронут; есть — замена могла начаться; не прочитана или не
+//!   разобрана — тоже могла, файлы установки могут быть смешаны ([`read_manifest`]).
 //!   Перед каждым файлом — проверка сигнала остановки помощника (прервано —
 //!   [`InstallError::Interrupted`], возврат по описи).
 //! - **Долговечность (M8.10 §9.2.1).** Копия прежнего файла — `sync_all`; созданные подкаталоги
@@ -104,11 +105,6 @@ pub struct RollbackManifest {
     /// Каталог копий (в файл не пишется: это каталог самой описи).
     #[serde(skip)]
     pub dir: PathBuf,
-}
-
-/// Опись каталога копий `dir`; нет или не разобрана — `None` (различать — [`read_manifest`]).
-pub fn load_manifest(dir: &Path) -> Option<RollbackManifest> {
-    read_manifest(dir).ok().flatten()
 }
 
 /// Опись каталога копий `dir` (раунд 1 рецензии T5, Minor 1): файла нет — `Ok(None)` (опись
@@ -1031,7 +1027,7 @@ mod tests {
         );
         assert_eq!(std::fs::read(rb.join("zam-server")).unwrap(), b"old exe");
         assert!(!rb.join("stale.txt").exists());
-        assert_eq!(load_manifest(&rb).as_ref(), Some(&m));
+        assert_eq!(read_manifest(&rb).unwrap().as_ref(), Some(&m));
         // временных файлов замены не осталось
         let leftovers: Vec<_> = std::fs::read_dir(&inst)
             .unwrap()
@@ -1057,7 +1053,7 @@ mod tests {
         restore(&m, &inst).unwrap();
         assert_eq!(std::fs::read(inst.join("zam-server")).unwrap(), b"old exe");
         // нет описи — None
-        assert!(load_manifest(&w.join("nope")).is_none());
+        assert!(read_manifest(&w.join("nope")).unwrap().is_none());
     }
 
     /// Каталог на месте файла комплекта — отказ до замены (опись не пишется).
@@ -1069,7 +1065,7 @@ mod tests {
         std::fs::create_dir_all(&st).unwrap();
         std::fs::write(st.join("zam-server"), b"new").unwrap();
         assert!(overlay(&st, &[rel("zam-server")], &inst, &rb, &|| false).is_err());
-        assert!(load_manifest(&rb).is_none());
+        assert!(read_manifest(&rb).unwrap().is_none());
     }
 
     /// Сигнал между файлами (S4): замена останавливается перед следующим файлом, опись уже на
@@ -1098,7 +1094,9 @@ mod tests {
         assert_eq!(std::fs::read(inst.join("added")).unwrap(), b"new added");
         assert_eq!(std::fs::read(inst.join(rel("lib/a"))).unwrap(), b"new a");
         assert_eq!(std::fs::read(inst.join(rel("lib/b"))).unwrap(), b"old b");
-        let m = load_manifest(&rb).expect("опись записана до первой замены");
+        let m = read_manifest(&rb)
+            .unwrap()
+            .expect("опись записана до первой замены");
         restore(&m, &inst).unwrap();
         assert!(!inst.join("added").exists());
         for f in ["a", "b", "c"] {
@@ -1146,7 +1144,7 @@ mod tests {
             b"new readme"
         );
         assert_eq!(std::fs::read(inst.join(rel("lib/a"))).unwrap(), b"new a");
-        let m = load_manifest(&rb).unwrap();
+        let m = read_manifest(&rb).unwrap().unwrap();
         assert_eq!(m.format, MANIFEST_FORMAT);
         assert_eq!(
             m.sums.get(&exe),
@@ -1218,7 +1216,7 @@ mod tests {
         std::fs::write(rb.join(MANIFEST_FILE), serde_json::to_vec(&v1).unwrap()).unwrap();
         // копия изменена — у v1 сверять не с чем, возврат идёт
         std::fs::write(rb.join(rel("lib/a")), b"edited copy").unwrap();
-        let v1m = load_manifest(&rb).unwrap();
+        let v1m = read_manifest(&rb).unwrap().unwrap();
         assert_eq!((v1m.format, v1m.sums.len()), (0, 0));
         restore(&v1m, &inst).unwrap();
         assert_eq!(
