@@ -374,7 +374,7 @@ fn status_stub(bodies: Vec<String>) -> String {
         match p {
             "/api/v1/health" => (
                 200,
-                r#"{"status":"ok","version":"0.0.34-m8.10","features":["m6","memory_check","check_fail_counts"]}"#
+                r#"{"status":"ok","version":"0.0.35-m8.10","features":["m6","memory_check","check_fail_counts"]}"#
                     .to_string(),
                 Duration::ZERO,
             ),

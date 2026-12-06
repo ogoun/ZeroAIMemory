@@ -180,7 +180,7 @@ fn docs_retry_old_server_exit_1() {
         if p == "/api/v1/health" {
             (
                 200,
-                r#"{"status":"ok","version":"0.0.34-m8.10","features":["m6","docs_import"]}"#,
+                r#"{"status":"ok","version":"0.0.34-m8.9.1","features":["m6","docs_import"]}"#,
                 Duration::ZERO,
             )
         } else {

@@ -4,8 +4,9 @@
 //! 2026-12-07 (M8.10 §17.7 п. 2; фикстура `codex-0.174.0-session.jsonl` — структура, содержимое
 //! выдуманное):
 //! - конспект — `type: "compacted"`, текст в `payload.message`; `response_item` с
-//!   `payload.type: "compaction"` несёт `encrypted_content` — не берётся. У Codex 0.174 сжатие
-//!   удалённое: `message` пустой, сводка зашифрована (`replacement_history`) — конспекта нет;
+//!   `payload.type: "compaction"` несёт `encrypted_content` — не берётся. При удалённом сжатии
+//!   (поставщик OpenAI) `message` пустой, сводка зашифрована (`replacement_history`) — конспекта
+//!   нет; при локальном — берётся `compacted.message`;
 //! - запрос человека — `type: "event_msg"` с `payload.type: "user_message"` (`payload.message`);
 //!   Codex 0.174 — `event_msg` `item_completed` с `payload.item.type: "UserMessage"` (текст частей
 //!   `content[]` вида `text`). `response_item` с `role: "user"` не берутся: в них
