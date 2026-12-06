@@ -21,8 +21,8 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use super::conn::Prepared;
-use super::exec::PointKey;
 use super::model::Protocol;
+use super::slots::PointKey;
 use crate::app::AppState;
 
 /// Срок записи кэша ёмкости.
@@ -67,7 +67,7 @@ struct Inner {
     next: u64,
 }
 
-/// Кэш ёмкости точек (общий у процесса — [`super::exec::CallSlots::props`]).
+/// Кэш ёмкости точек (общий у процесса — [`super::slots::CallSlots::props`]).
 #[derive(Debug, Clone, Default)]
 pub struct PropsCache {
     inner: Arc<Mutex<Inner>>,

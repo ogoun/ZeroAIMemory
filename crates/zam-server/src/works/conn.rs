@@ -29,12 +29,13 @@ use zeroize::Zeroizing;
 
 use super::egress::{self, Policy, Route, RouteError};
 use super::exec::{
-    Lane, Meta, call, call_timeout, estimate, extract_json, fits_limits, journal, slot_in,
+    Meta, call, call_timeout, estimate, extract_json, fits_limits, journal, slot_in,
 };
 use super::model::{CallClass, CallError, ChatMessage, ModelConn, Protocol};
 use super::night::NightCtx;
 use super::pause;
 use super::settings::{self, ModelAuth, UserWorks};
+use super::slots::Lane;
 
 /// Срок проверки подключения — не дольше этого (и не дольше `call_timeout_s`): 10 мин — запас на
 /// холодную загрузку весов локальной модели в GPU (M8.9 T11). Повтора по сроку у проверки нет.

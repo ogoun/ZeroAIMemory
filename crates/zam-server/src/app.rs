@@ -82,8 +82,8 @@ pub struct AppState {
     /// Слоты обращений к подключённой модели (M7.3 §6.2 п. 7; M8.10 §3.1): фоновая полоса
     /// `[works] max_parallel` и интерактивная `[works] preprocess_parallel` на сервер, у
     /// пользователя — одно обращение работ, реестр обращений по точке и кэш ёмкости сервера
-    /// модели ([`crate::works::exec::CallSlots`]).
-    pub model_calls: Arc<crate::works::exec::CallSlots>,
+    /// модели ([`crate::works::slots::CallSlots`]).
+    pub model_calls: Arc<crate::works::slots::CallSlots>,
     /// Копия в процессе сервера (M7 §5.6): замок, общий у страницы «Копии»
     /// (`POST /admin/backups`) и автокопии воркера обслуживания (клон — в `Maintenance::start`),
     /// идущая копия, последний итог и кэш сводок описей.
@@ -547,7 +547,7 @@ pub(crate) async fn finish(p: Prepared) -> anyhow::Result<(Router, AppState, Boo
         clients: Arc::default(),
         maintenance,
         night,
-        model_calls: Arc::new(crate::works::exec::CallSlots::new(
+        model_calls: Arc::new(crate::works::slots::CallSlots::new(
             works_cfg.get().max_parallel,
             works_cfg.get().preprocess_parallel,
         )),

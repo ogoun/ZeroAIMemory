@@ -55,6 +55,7 @@ use crate::works::night::NightCtx;
 use crate::works::pause;
 use crate::works::props;
 use crate::works::settings::UserWorks;
+use crate::works::slots::{ModelSlot, PointKey};
 
 /// Поля вызова препроцессинга поверх подключения (см. модуль).
 pub fn call_conn(conn: &ModelConn, external: bool) -> ModelConn {
@@ -117,7 +118,7 @@ pub struct WorksModel<'a> {
     grace: Duration,
     /// Разрешение интерактивной полосы — на весь запуск (взято первым обращением): повтор разбора
     /// JSON его заново не ждёт и `busy` после настоящего обращения не получает.
-    lane: Mutex<Option<exec::ModelSlot>>,
+    lane: Mutex<Option<ModelSlot>>,
 }
 
 impl<'a> WorksModel<'a> {
@@ -214,7 +215,7 @@ impl Model for WorksModel<'_> {
             *self.lane.lock().unwrap_or_else(|e| e.into_inner()) = Some(slot);
         }
         let cap = props::capacity(st, &self.p);
-        let point = match (exec::PointKey::of(&self.p), cap.slots) {
+        let point = match (PointKey::of(&self.p), cap.slots) {
             (Some(k), Some(n)) => match calls.enter_within(&k, n, wait_until).await {
                 Some(g) => Some(g),
                 None => {

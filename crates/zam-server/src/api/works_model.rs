@@ -128,7 +128,7 @@ pub async fn preprocess_test(
             &ctx,
             user,
             pre.model,
-            crate::works::exec::Lane::Interactive,
+            crate::works::slots::Lane::Interactive,
             &p.actor(),
             Some(&ip),
         )

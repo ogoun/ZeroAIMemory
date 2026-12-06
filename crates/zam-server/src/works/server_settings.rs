@@ -11,8 +11,8 @@
 //! Держит действующую секцию [`LiveWorks`] процесса; читатели берут снимок
 //! [`crate::app::AppState::works`] на одно обращение. Новое значение действует без перезапуска:
 //! пределы токенов, доступ, параллельность, срок, пакет, выключатель — со следующего обращения
-//! или запуска ([`Applies::NextCall`]; параллельность — [`super::exec::CallSlots::resize`], у
-//! `preprocess_parallel` — [`super::exec::CallSlots::resize_interactive`], M8.10 §3.2),
+//! или запуска ([`Applies::NextCall`]; параллельность — [`super::slots::CallSlots::resize`], у
+//! `preprocess_parallel` — [`super::slots::CallSlots::resize_interactive`], M8.10 §3.2),
 //! `at`, `tz`, `window_min`, `check` — со следующего тика ночного исполнителя
 //! ([`Applies::NextNight`]).
 //!
