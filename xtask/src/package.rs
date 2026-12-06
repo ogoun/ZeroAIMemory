@@ -351,12 +351,15 @@ fn server_entries(i: &Inputs) -> Result<Vec<Entry>> {
         v.push(Entry::file(rel, i.deploy_dir.join(src)));
     }
     if !win {
-        // юнит службы и юниты помощника обновления (M8.9 §5.1): `service install` пишет их из
-        // шаблонов в exe, файлы комплекта — образец для ручной установки
+        // юнит службы и юниты помощника обновления (M8.9 §5.1; доводка `-recover`/`-rescue` —
+        // M8.10 §9.2.5): `service install` пишет их из шаблонов в exe, файлы комплекта — образец
+        // для ручной установки
         for unit in [
             "zam-server.service",
             "zam-server-update.path",
             "zam-server-update.service",
+            "zam-server-update-recover.service",
+            "zam-server-update-rescue.service",
         ] {
             v.push(Entry::file(
                 format!("systemd/{unit}"),
@@ -1233,6 +1236,8 @@ pub(crate) mod tests {
             "systemd/zam-server.service",
             "systemd/zam-server-update.path",
             "systemd/zam-server-update.service",
+            "systemd/zam-server-update-recover.service",
+            "systemd/zam-server-update-rescue.service",
             "licenses/A.txt",
             "licenses/B.txt",
             "licenses/TREE-SITTER-QUERIES-MIT.txt",
@@ -1548,6 +1553,8 @@ pub(crate) mod tests {
             ("systemd/zam-server.service", 0o644),
             ("systemd/zam-server-update.path", 0o644),
             ("systemd/zam-server-update.service", 0o644),
+            ("systemd/zam-server-update-recover.service", 0o644),
+            ("systemd/zam-server-update-rescue.service", 0o644),
             ("tokenizers/bge-m3-int8/tokenizer.json", 0o644),
             ("LICENSES/A.txt", 0o644),
             ("LICENSES/B.txt", 0o644),

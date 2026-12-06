@@ -1,0 +1,50 @@
+# Шаблон доводки прерванного обновления перед запуском службы (M8.10 §9.2.5): oneshot от root,
+# идёт перед каждым запуском zam-server.service (RequiredBy в [Install], Before) — только если
+# осталась запись о намерении <каталог установки>/.update/pending.json (помощник прерван
+# посреди задачи: выключение питания, kill, сбой). Возвращает прежние файлы по описи отката,
+# при необходимости откатывает базы и прежние юниты; службой не управляет (`--recover` без
+# `--restart`). Записи нет — условие не выполнено, служба стартует как обычно. Код выхода 1
+# (файлы установки не согласованы — копия повреждена) не даёт службе стартовать; прочие сбои —
+# код 0 с ошибкой в журнале. Журнал — `journalctl -u zam-server-update-recover` и
+# <data_dir>/update/update.log.
+# `zam-server service install` подставляет ConditionPathExists и RequiresMountsFor (каталоги
+# установки и данных), Before и RequiredBy (имя службы), WorkingDirectory и ExecStart, блок
+# песочницы — как у zam-server-update.service. TimeoutStartSec=70min — откат баз до 60 мин и
+# возврат файлов.
+[Unit]
+Description=ZeroAIMemory: доводка прерванного обновления перед запуском службы
+ConditionPathExists=/opt/zeroaimemory/.update/pending.json
+Before=zam-server.service zam-server-update.service
+RequiresMountsFor=/opt/zeroaimemory /var/lib/zeroaimemory
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/zeroaimemory
+ExecStart=/opt/zeroaimemory/zam-server update apply --config /etc/zeroaimemory/config.toml --service zam-server --recover
+TimeoutStartSec=70min
+UMask=0022
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/opt/zeroaimemory /var/lib/zeroaimemory /etc/systemd/system
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_KILL CAP_CHOWN CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_FOWNER CAP_SYS_ADMIN
+
+[Install]
+RequiredBy=zam-server.service

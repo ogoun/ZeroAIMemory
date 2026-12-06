@@ -374,11 +374,11 @@ pub fn install(a: InstallArgs) -> Result<(), ServiceError> {
     let config = resolve_config(a.config.as_deref(), &exe_dir)?;
     let cfg = load_config(Some(&config), &CliOverrides::default())?;
     warn_env_not_inherited(std::env::vars_os().filter_map(|(k, _)| k.into_string().ok()));
-    let timeout = stop_timeout(cfg.qdrant.shutdown_flush_wait_ms);
-    // относительные пути конфига — от рабочего каталога службы (каталог exe)
-    let data_dir = absolute_in(&exe_dir, &cfg.data_dir);
     #[cfg(windows)]
     {
+        let timeout = stop_timeout(cfg.qdrant.shutdown_flush_wait_ms);
+        // относительные пути конфига — от рабочего каталога службы (каталог exe)
+        let data_dir = absolute_in(&exe_dir, &cfg.data_dir);
         // M8.10 §10.1: права каталогов установки, данных и config.toml — до регистрации
         // службы; предпроверки — до любых изменений, `--print` — план без изменений
         let targets = lockdown::targets(&exe_dir, &config, &cfg);
@@ -413,42 +413,27 @@ pub fn install(a: InstallArgs) -> Result<(), ServiceError> {
     }
     #[cfg(not(windows))]
     {
-        let mut rw_paths = vec![data_dir.clone()];
-        if let Some(k) = &cfg.vault.master_key_file {
-            let dir = absolute_in(&exe_dir, k.parent().unwrap_or(Path::new(".")));
-            if !dir.starts_with(&data_dir) {
-                rw_paths.push(dir);
-            }
+        // M8.10 §9.1: версия systemd — в рендер параметром (`CAP_SYS_ADMIN` при < 256)
+        let version = systemd_version();
+        if version.is_none() {
+            eprintln!(
+                "предупреждение: версия systemd не определена (systemctl --version) — помощнику \
+                 обновления оставлено право CAP_SYS_ADMIN: без него systemd до 256 не даёт ему \
+                 управлять службой"
+            );
         }
-        // M8.9 §5.1: юниты помощника обновления — рядом с юнитом службы; пользователя службы
-        // помощник при повторном `service install` берёт из юнита (`systemctl show -p User`)
-        let helper = systemd::render_update_units(
-            &a.name,
-            &exe,
-            &config,
-            &data_dir,
-            cfg.update.start_timeout_s,
-        )?;
-        let unit = systemd::render_unit(&systemd::UnitParams {
-            exe,
-            config,
-            user: a.user.clone(),
-            rw_paths,
-            timeout,
-        })?;
+        let (unit, helper) =
+            systemd_units(&a.name, &exe, &config, a.user.as_deref(), &cfg, version)?;
         if a.print {
-            let (path_unit, helper_service) = systemd::update_unit_paths(&a.name);
-            print!("{unit}");
-            print!("\n# --- {} ---\n{}", path_unit.display(), helper.0);
-            print!("\n# --- {} ---\n{}", helper_service.display(), helper.1);
+            // без root и без проверки пользователя: юниты для проверки на стенде (§14.3)
+            print!("{}", systemd::print_units(&a.name, &unit, &helper));
             return Ok(());
         }
         #[cfg(unix)]
         {
             systemd::install(
                 &a.name,
-                &unit,
-                &helper,
+                &systemd::install_files(&a.name, &unit, &helper),
                 a.user.as_deref().unwrap_or(DEFAULT_USER),
             )
         }
@@ -457,6 +442,92 @@ pub fn install(a: InstallArgs) -> Result<(), ServiceError> {
             Err(ServiceError::usage("режим службы — только Windows и Linux"))
         }
     }
+}
+
+/// Каталоги конфигурации вне каталога данных, которым юнитам systemd нужна запись (Linux, M8.10
+/// §9.1, §9.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutsideData {
+    /// Каталог `[vault] master_key_file`, если он вне каталога данных.
+    pub key_dir: Option<PathBuf>,
+    /// `[backup] dir`, если он вне каталога данных (F5).
+    pub backup_dir: Option<PathBuf>,
+}
+
+/// Каталоги ключа и копий вне каталога данных `data_dir` ([`OutsideData`]); относительные пути
+/// конфигурации — от каталога установки `exe_dir` (рабочий каталог службы).
+pub fn outside_data(exe_dir: &Path, data_dir: &Path, cfg: &ServerConfig) -> OutsideData {
+    let outside = |p: PathBuf| (!p.starts_with(data_dir)).then_some(p);
+    OutsideData {
+        key_dir: cfg
+            .vault
+            .master_key_file
+            .as_ref()
+            .and_then(|k| outside(absolute_in(exe_dir, k.parent().unwrap_or(Path::new("."))))),
+        backup_dir: outside(absolute_in(exe_dir, &cfg.backup.dir(data_dir))),
+    }
+}
+
+/// Юниты systemd `service install` (Linux, M8.10 §9.2.5): юнит службы и четыре юнита помощника
+/// обновления службы `name` (`exe` — `zam-server` каталога установки, `config` — его
+/// конфигурация `cfg`, `user` — `User=` службы, `systemd` — версия systemd). Юнит службы пишет
+/// в каталог данных и, с `-`, в каталог ключа и `[backup] dir` вне данных (§9.4, F5); помощник —
+/// в каталоги установки, данных и ключа (§9.1; копии он не трогает). Чистая функция: `--print` и
+/// установка выводят одно и то же.
+pub fn systemd_units(
+    name: &str,
+    exe: &Path,
+    config: &Path,
+    user: Option<&str>,
+    cfg: &ServerConfig,
+    systemd: Option<u32>,
+) -> Result<(String, systemd::HelperUnits), ServiceError> {
+    let exe_dir = exe.parent().unwrap_or(Path::new("/"));
+    // относительные пути конфига — от рабочего каталога службы (каталог exe)
+    let data_dir = absolute_in(exe_dir, &cfg.data_dir);
+    let outside = outside_data(exe_dir, &data_dir, cfg);
+    let mut rw_optional: Vec<PathBuf> = Vec::new();
+    for dir in [&outside.key_dir, &outside.backup_dir]
+        .into_iter()
+        .flatten()
+    {
+        if !rw_optional.contains(dir) {
+            rw_optional.push(dir.clone());
+        }
+    }
+    // M8.9 §5.1: юниты помощника обновления — рядом с юнитом службы; пользователя службы
+    // помощник при повторном `service install` берёт из юнита (`systemctl show -p User`)
+    let helper = systemd::render_update_units(&systemd::HelperParams {
+        name,
+        exe,
+        config,
+        install_dir: exe_dir,
+        data_dir: &data_dir,
+        key_dir: outside.key_dir.as_deref(),
+        start_timeout_s: cfg.update.start_timeout_s,
+        systemd,
+    })?;
+    let unit = systemd::render_unit(&systemd::UnitParams {
+        exe: exe.to_path_buf(),
+        config: config.to_path_buf(),
+        user: user.map(String::from),
+        rw_paths: vec![data_dir],
+        rw_optional,
+        timeout: stop_timeout(cfg.qdrant.shutdown_flush_wait_ms),
+    })?;
+    Ok((unit, helper))
+}
+
+/// Версия systemd по первой строке `systemctl --version` ([`systemd::parse_systemd_version`]);
+/// `systemctl` нет или вывод не разобран — `None`.
+#[cfg(not(windows))]
+fn systemd_version() -> Option<u32> {
+    let mut cmd = std::process::Command::new("systemctl");
+    cmd.arg("--version");
+    prepare_child(&mut cmd);
+    let out = cmd.output().ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    systemd::parse_systemd_version(text.lines().next()?)
 }
 
 /// Переменные `ZAM_*` окружения установки (кроме клиентских `ZAM_URL`/`ZAM_TOKEN`).
@@ -678,5 +749,79 @@ mod tests {
             absolute_in(base, Path::new("../x/data")),
             PathBuf::from("/opt/x/data")
         );
+    }
+
+    /// Слова `ReadWritePaths=` с `-` (необязательные пути): `-/путь` или в кавычках `"-/путь"`.
+    fn optional_words(line: &str) -> usize {
+        line.matches(" -").count() + line.matches(" \"-").count()
+    }
+
+    /// M8.10 §9.4 (F5): `[backup] dir` вне каталога данных — в `ReadWritePaths` юнита службы с
+    /// `-`, как каталог мастер-ключа; внутри данных и по умолчанию — нет. Помощнику — каталог
+    /// ключа, но не копий (§9.1). Ключ и копии в одном каталоге — одно слово.
+    #[test]
+    fn service_unit_rw_has_backup_dir() {
+        let exe = Path::new("/opt/zam/zam-server");
+        let base = exe.parent().unwrap();
+        let config = Path::new("/etc/zam/config.toml");
+        let mut cfg = ServerConfig {
+            data_dir: PathBuf::from("data"),
+            ..ServerConfig::default()
+        };
+        let data = absolute_in(base, Path::new("data"));
+        let none = OutsideData {
+            key_dir: None,
+            backup_dir: None,
+        };
+        assert_eq!(outside_data(base, &data, &cfg), none);
+        cfg.backup.dir = Some(PathBuf::from("data/old-backups"));
+        cfg.vault.master_key_file = Some(PathBuf::from("data/keys/master.key"));
+        assert_eq!(outside_data(base, &data, &cfg), none);
+        cfg.backup.dir = Some(PathBuf::from("../backups"));
+        cfg.vault.master_key_file = Some(PathBuf::from("../keys/master.key"));
+        let keys = absolute_in(base, Path::new("../keys"));
+        let backups = absolute_in(base, Path::new("../backups"));
+        assert_eq!(
+            outside_data(base, &data, &cfg),
+            OutsideData {
+                key_dir: Some(keys.clone()),
+                backup_dir: Some(backups.clone()),
+            }
+        );
+        let (unit, helper) = systemd_units("zam", exe, config, None, &cfg, Some(257)).unwrap();
+        let want = systemd::render_unit(&systemd::UnitParams {
+            exe: exe.to_path_buf(),
+            config: config.to_path_buf(),
+            user: None,
+            rw_paths: vec![data.clone()],
+            rw_optional: vec![keys, backups],
+            timeout: stop_timeout(cfg.qdrant.shutdown_flush_wait_ms),
+        })
+        .unwrap();
+        assert_eq!(unit, want);
+        let rw = |text: &str| {
+            text.lines()
+                .find(|l| l.starts_with("ReadWritePaths="))
+                .expect("ReadWritePaths")
+                .to_string()
+        };
+        let (unit_rw, helper_rw) = (rw(&unit), rw(&helper.service));
+        assert_eq!(optional_words(&unit_rw), 2, "{unit_rw}");
+        assert_eq!(optional_words(&helper_rw), 1, "{helper_rw}");
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                unit_rw,
+                "ReadWritePaths=/opt/zam/data -/opt/keys -/opt/backups"
+            );
+            assert_eq!(
+                helper_rw,
+                "ReadWritePaths=/opt/zam /opt/zam/data -/opt/keys /etc/systemd/system"
+            );
+        }
+        // ключ и копии в одном каталоге — одно слово
+        cfg.backup.dir = Some(PathBuf::from("../keys"));
+        let (unit, _) = systemd_units("zam", exe, config, None, &cfg, Some(257)).unwrap();
+        assert_eq!(optional_words(&rw(&unit)), 1, "{unit}");
     }
 }

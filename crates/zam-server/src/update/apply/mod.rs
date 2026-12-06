@@ -95,7 +95,7 @@ use std::time::Duration;
 use zam_core::version::Version;
 use zam_store::time::{fmt_ts, now};
 
-pub use env::{exe_name, health_check, health_url, trusted_url, work_dir};
+pub use env::{WORK_DIR, exe_name, health_check, health_url, trusted_url, work_dir};
 pub use flow::execute;
 #[cfg(feature = "test-hooks")]
 pub use flow::execute_with_env;

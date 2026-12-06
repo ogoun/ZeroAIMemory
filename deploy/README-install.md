@@ -2471,9 +2471,10 @@ jina — модель с динамическим int8: пары «запрос 
    `systemd/zam-server.service` комплекта (`--name` — другое имя, `--user` — пользователь службы,
    по умолчанию `zam`; он должен существовать) и выполняет `systemctl daemon-reload` и `enable`;
    без root — ошибка и код 3. По конфигу подставляются `ExecStart` (`zam-server serve --config …`),
-   `WorkingDirectory` (каталог `zam-server`), `ReadWritePaths` (`data_dir` и каталог
-   `[vault] master_key_file`, если он вне `data_dir`; если что-то из путей лежит в `/home` или
-   `/root` — `ProtectHome=read-only`) и `TimeoutStopSec` —
+   `WorkingDirectory` (каталог `zam-server`), `ReadWritePaths` (`data_dir`; каталог
+   `[vault] master_key_file` и `[backup] dir`, если они вне `data_dir`, — с `-`: systemd
+   пропускает несуществующий путь; если что-то из путей лежит в `/home`, `/root` или
+   `/run/user` — `ProtectHome=read-only`) и `TimeoutStopSec` —
    `max(90, ceil(shutdown_flush_wait_ms / 1000) + 80)` с (94 с при умолчаниях): недоделанная пачка
    инференса (до 60 с), перечанковка (до 10 с), SIGTERM Qdrant (до 10 с) и ожидание WAL Qdrant
    `shutdown_flush_wait_ms = 14000` (14 с); обычно после записи — 10–20 с. Остановка — `SIGTERM`
@@ -2482,24 +2483,33 @@ jina — модель с динамическим int8: пары «запрос 
    установке): сервер на старте под systemd сверяет `TimeoutStopUSec`
    юнита и при нехватке пишет WARN.
 
-   Кроме юнита службы `service install` пишет два юнита помощника обновления (с 0.0.33-m8.9;
-   шаблоны `systemd/zam-server-update.path` и `systemd/zam-server-update.service` комплекта):
+   Кроме юнита службы `service install` пишет четыре юнита помощника обновления (шаблоны
+   `systemd/zam-server-update*` комплекта; подробно — «Обновление», «Юниты помощника на Linux»):
    `zam-server-update.path` следит за файлом запроса `<data_dir>/update/request.json`,
    `zam-server-update.service` — помощник от root (`zam-server update apply … --request`), его
-   запускает путь-юнит. С `--name <имя>` юниты называются `<имя>-update.path` и
-   `<имя>-update.service`. Путь-юнит включается сразу (`systemctl enable --now
-   zam-server-update.path`) — так работает кнопка «Обновить» в WebUI (см. «Обновление»).
+   запускает путь-юнит; `zam-server-update-recover.service` и `zam-server-update-rescue.service`
+   доводят прерванное обновление. С `--name <имя>` юниты называются `<имя>-update.path`,
+   `<имя>-update.service`, `<имя>-update-recover.service` и `<имя>-update-rescue.service`.
+   Путь-юнит включается и запускается сразу — так работает кнопка «Обновить» в WebUI (см.
+   «Обновление»); `-recover` включается для службы (`RequiredBy=zam-server.service`). Юнит без
+   изменений не переписывается; ничего не изменилось — `daemon-reload` не выполняется («юниты не
+   изменились — daemon-reload не нужен»).
 
-   `service install --print` выводит все три юнита без записи; `service start|stop|status` —
-   обёртки `systemctl` (код выхода — его), `service uninstall` — `systemctl disable --now` службы и
-   путь-юнита, удаление юнитов и `daemon-reload`.
+   `service install --print` выводит все пять юнитов без записи, каждый под строкой
+   `# --- <путь юнита> ---`; root и существующий пользователь для этого не нужны.
+   `service start|stop|status` — обёртки `systemctl` (код выхода — его). `service uninstall`:
+   `systemctl disable --now` путь-юнита; идёт обновление — останавливает помощника и ждёт его
+   итога («идёт обновление сервера — жду его итога, до N мин»: помощник по сигналу откатывает
+   задачу за свой `TimeoutStopSec`); идёт доводка `-rescue` — ждёт её итога, не прерывая («идёт
+   доводка обновления — жду её итога, до N мин»; не дождался — ошибка, юниты не тронуты);
+   затем `disable` `-recover`, `disable --now` службы, удаление всех пяти юнитов и
+   `daemon-reload`.
 
    Вручную: `sudo cp /opt/zeroaimemory/systemd/zam-server.service /etc/systemd/system/`, затем
    `sudo systemctl daemon-reload && sudo systemctl enable --now zam-server`; `ReadWritePaths`
    должен совпадать с `data_dir`, при `shutdown_flush_wait_ms = 60000` — `TimeoutStopSec=140`.
-   Юниты помощника — так же из `systemd/zam-server-update.*`: в `.path` поправьте `PathExists`
-   под свой `data_dir`, в `.service` — пути `WorkingDirectory` и `ExecStart`; затем
-   `sudo systemctl daemon-reload && sudo systemctl enable --now zam-server-update.path`.
+   Юниты помощника — так же из `systemd/zam-server-update*` (что поправить — «Обновление»,
+   «Юниты помощника на Linux»).
 4. `zam-server` собран под `x86_64-unknown-linux-gnu` на Ubuntu 22.04 (glibc 2.35 и новее);
    `zam` — статический (musl).
 
@@ -3544,8 +3554,9 @@ id, пропущено связей, неразрешённые ссылки, п
 **Где есть кнопка.**
 
 - Linux, служба systemd с помощником обновления — есть. Помощник — юниты
-  `zam-server-update.path` и `zam-server-update.service` (с `--name <имя>` — `<имя>-update.*`),
-  их ставит `sudo zam-server service install` (см. «Linux», шаг 3). Сервер пишет запрос
+  `zam-server-update.path` и `zam-server-update.service` с юнитами доводки `-recover` и
+  `-rescue` (с `--name <имя>` — `<имя>-update…`), их ставит `sudo zam-server service install`
+  (см. «Linux», шаг 3, и «Юниты помощника на Linux» ниже). Сервер пишет запрос
   `<data_dir>/update/request.json`, systemd по нему запускает помощника от root, помощник
   меняет файлы и перезапускает службу.
 - Linux, служба поставлена до 0.0.33 (помощника нет) — нет. Страница печатает команду целиком,
@@ -3564,17 +3575,45 @@ id, пропущено связей, неразрешённые ссылки, п
 - Консоль, NSSM, Планировщик заданий — нет: обновите вручную или командой
   `zam-server update apply --to <версия>` (ниже, «Командой»).
 
-**Юниты помощника на Linux.** Их пишет `service install` из шаблонов в `zam-server`; при каждом
-обновлении и откате кнопкой помощник снова выполняет `service install` — основной юнит службы
-переписывается и служба включается (`enable`). Свои правки юнитов делайте только дополнениями
+**Юниты помощника на Linux.** Их четыре (с `--name <имя>` — `<имя>-update…`):
+
+- `zam-server-update.path` — следит за файлом запроса `<data_dir>/update/request.json` и
+  запускает помощника;
+- `zam-server-update.service` — помощник от root (oneshot, `TimeoutStartSec=3h`,
+  `TimeoutStopSec` — `start_timeout_s` + 60 мин + 5 мин, `KillMode=mixed`); погиб посреди задачи
+  — `OnFailure=` запускает `-rescue`;
+- `zam-server-update-recover.service` — перед каждым запуском службы (`RequiredBy=` и
+  `Before=` службы), только если осталась запись о намерении
+  `<каталог установки>/.update/pending.json`: `update apply … --recover`, до 70 мин; записи
+  нет — не запускается, служба стартует как обычно; код 1 (файлы установки не согласованы) не
+  даёт службе стартовать;
+- `zam-server-update-rescue.service` — помощник погиб в той же загрузке (убит по
+  `TimeoutStopSec`, сбой): то же условие, `update apply … --recover --restart`, сроки — как
+  `TimeoutStopSec` помощника. Не включается: его запускает только `OnFailure=` помощника.
+
+Их пишет `service install` из шаблонов в `zam-server`; при каждом обновлении и откате кнопкой
+помощник снова выполняет `service install` — основной юнит службы переписывается (если
+изменился) и служба включается (`enable`). Свои правки юнитов делайте только дополнениями
 (`sudo systemctl edit zam-server.service`, `sudo systemctl edit zam-server-update.service`): правки
 основного файла юнита пропадут при обновлении. Поставить юниты помощника без `service install`:
 `sudo zam-server service install --print …` (те же ключи) выводит готовые юниты; или скопируйте
-образцы комплекта — `sudo cp systemd/zam-server-update.* /etc/systemd/system/` — и поправьте в
-них пути (`PathExists=` — каталог данных, `WorkingDirectory=` и `ExecStart=` — каталог установки и
-`--config`), а при своём имени службы — имена файлов (`<имя>-update.path`,
-`<имя>-update.service`), `Unit=` в `.path` и `--service` в `ExecStart`; затем `sudo systemctl
-daemon-reload` и `sudo systemctl enable --now <имя>-update.path`.
+образцы комплекта — `sudo cp systemd/zam-server-update* /etc/systemd/system/` — и поправьте в
+них пути (`PathExists=` — каталог данных; `WorkingDirectory=`, `ExecStart=`,
+`ConditionPathExists=`, `RequiresMountsFor=` и `ReadWritePaths=` — каталоги установки и данных,
+`--config`), а при своём имени службы — имена файлов, `Unit=` в `.path`, `OnFailure=`, `Before=`,
+`RequiredBy=` и `--service` в `ExecStart`; на systemd 256 и новее уберите `CAP_SYS_ADMIN` из
+`CapabilityBoundingSet=` (ниже, «Права на Linux»); затем `sudo systemctl daemon-reload`,
+`sudo systemctl enable zam-server-update-recover.service` и
+`sudo systemctl enable --now <имя>-update.path`.
+
+Вернулись вручную на версию до 0.0.35-m8.10 — юниты доводки останутся; вреда нет (без записи о
+намерении они не запускаются), убрать их:
+
+```
+sudo systemctl disable zam-server-update-recover.service
+sudo rm /etc/systemd/system/zam-server-update-recover.service /etc/systemd/system/zam-server-update-rescue.service
+sudo systemctl daemon-reload
+```
 
 **Прокси.** Юнит помощника не наследует `Environment=` и `EnvironmentFile=` юнита службы. Сервер
 ходит на GitHub через прокси — дайте тот же прокси помощнику:
@@ -3612,6 +3651,40 @@ root); на томе установки нужно свободное место
 остановкой службы помощник проверяет место для замены (новые файлы, копия заменяемых и запас
 64 МиБ); не хватает — итог «не удалось: мало места на томе …», служба не останавливалась.
 
+Помощник и юниты доводки (`-recover`, `-rescue`) работают в песочнице systemd — одной на все
+три юнита:
+
+- запись — только в каталог установки, каталог данных, каталог `[vault] master_key_file` вне
+  данных (с `-`: пути может не быть) и `/etc/systemd/system` (юниты при замене версии); всё
+  остальное — только чтение (`ProtectSystem=strict`, запись вне — «Read-only file system»);
+  `/home`, `/root`, `/run/user` скрыты (`ProtectHome=yes`), а если там лежит путь помощника —
+  только чтение (`read-only`). `[backup] dir` помощнику не нужен: копию перед обновлением
+  снимает сервер, а в юнит службы `service install` добавляет `[backup] dir` вне `data_dir` в
+  `ReadWritePaths` (с `-`), как каталог ключа;
+- `UMask=0022` (новые каталоги комплекта, например `lib/…`, читаемы службе), `NoNewPrivileges`,
+  `PrivateTmp`, `PrivateDevices`, запрет модулей ядра, его настроек и журнала, cgroup, часов,
+  имени машины, пространств имён, realtime, setuid-файлов, `MemoryDenyWriteExecute`, сети
+  только `AF_UNIX AF_INET AF_INET6 AF_NETLINK` (GitHub и разрешение имён), системные вызовы —
+  `@system-service`, запрещённый вызов — ошибка `EPERM` (и откат), а не аварийное завершение;
+- права (`CapabilityBoundingSet`): `CAP_SETUID CAP_SETGID CAP_KILL CAP_CHOWN CAP_DAC_OVERRIDE
+  CAP_DAC_READ_SEARCH CAP_FOWNER` — работа в каталоге данных правами его владельца и дочерний
+  `zam-server rollback`; на systemd до 256 (Debian 12, Ubuntu 22.04/24.04, RHEL 9) ещё
+  `CAP_SYS_ADMIN`: без него PID 1 не даёт `systemctl` от root запускать и перезагружать юниты.
+  Версию `service install` берёт из `systemctl --version`; не определил — оставляет
+  `CAP_SYS_ADMIN` и пишет «предупреждение: версия systemd не определена …». Сменили версию
+  systemd — повторите `service install`.
+
+Честная граница: помощник по назначению пишет юниты systemd и вызывает `daemon-reload`, поэтому
+его захват всё равно даёт root через PID 1. Песочница закрывает случайный и косвенный ущерб:
+запись вне трёх каталогов и `/etc/systemd/system`, подложенные ссылки в системные каталоги,
+модули ядра, `ptrace`, перемонтирование. Оценка systemd —
+`sudo systemd-analyze security zam-server-update.service` (и `-recover`, `-rescue`). Сломался
+дочерний процесс помощника на вашей системе (`journalctl -u zam-server-update`) — ослабьте
+песочницу дополнением (`sudo systemctl edit zam-server-update.service`, так же для `-recover` и
+`-rescue`; дополнения переживают обновления): сначала `MemoryDenyWriteExecute=no`, затем —
+ограничение семейств адресов: пустая строка `RestrictAddressFamilies=` его снимает
+(`AF_NETLINK` в списке — для разрешения имён с `AI_ADDRCONFIG`).
+
 **Если обновление не пошло.**
 
 - Помощник не взял запрос за 10 мин — сервер снимает задачу сам: итог «не удалось: помощник
@@ -3645,7 +3718,8 @@ root); на томе установки нужно свободное место
   после замены — откатывает: возвращает файлы и ждёт `/health` прежней версии до
   `start_timeout_s`. На это у него `TimeoutStopSec` юнита — `start_timeout_s` + 60 мин на откат
   баз + 5 мин запаса (`service install` ставит его в секундах, по умолчанию — 80 мин, образец
-  комплекта — 80 мин); подняли `start_timeout_s` — повторите `service install` (сервер при старте
+  комплекта — 4800 с); не успел и убит — задачу доводит `-rescue` (ниже, «Если обновление
+  прервалось»); подняли `start_timeout_s` — повторите `service install` (сервер при старте
   предупредит в журнале, если срок юнита помощника меньше нужного). Откат баз (`zam-server
   rollback`) помощник ждёт до 60 мин, дольше — останавливает его, итог «не удалось» с советом
   откатить базы вручную. Дочерние процессы помощника (`systemctl`, `zam-server rollback`) идут в
@@ -3756,6 +3830,16 @@ zam-server update apply --config <config.toml> [--service <имя>] [--install-d
 - `zam-server serve` из консоли при такой записи не стартует и называет команду `--recover`.
   Запись испорчена или не доверена — сервер стартует, но сначала печатает «предупреждение: …» с
   путём записи и той же командой.
+- Linux доводит запись сам, юнитами доводки («Юниты помощника на Linux»):
+  `zam-server-update-recover.service` — перед каждым запуском службы (после перезагрузки, при
+  `systemctl start` и перезапуске), `zam-server-update-rescue.service` — сразу, если помощник
+  погиб в той же загрузке (затем запускает службу и ждёт `/health` прежней версии). Их
+  журналы — `sudo journalctl -u zam-server-update-recover -b` и `sudo journalctl -u
+  zam-server-update-rescue -b`; служба не стартует с «Dependency failed» — `-recover` вышел с
+  кодом 1 (файлы не согласованы, см. «Коды» выше). `service uninstall` во время обновления ждёт
+  итога помощника и `-rescue`; если после него запись `pending.json` осталась, доведите её
+  вручную: `sudo <каталог установки>/zam-server update apply --config <config.toml> --no-service
+  --recover` (`--no-service`: служба уже удалена — юниты заново не ставятся).
 - Задача, снятая сервером как зависшая, называет команду доводки в причине (страница
   «Обновление», `update status`). Журнал доводки — `<data_dir>/update/update.log`.
 

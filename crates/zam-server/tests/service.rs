@@ -62,6 +62,7 @@ fn unit_for(cfg_path: &Path) -> String {
         config: PathBuf::from("/etc/zeroaimemory/config.toml"),
         user: None,
         rw_paths: vec![PathBuf::from("/var/lib/zeroaimemory")],
+        rw_optional: Vec::new(),
         timeout: service::stop_timeout(cfg.qdrant.shutdown_flush_wait_ms),
     })
     .unwrap()
@@ -144,6 +145,32 @@ fn systemd_unit_timeout_from_config() {
                     .any(|l| l == format!("ReadWritePaths={}", d.join("data").display())),
                 "{stdout}"
             );
+            // M8.10 §9.2.5: `--print` — все пять юнитов (служба и четыре юнита помощника), без
+            // root и без проверки пользователя
+            for unit in [
+                "zam-server.service",
+                "zam-server-update.path",
+                "zam-server-update.service",
+                "zam-server-update-recover.service",
+                "zam-server-update-rescue.service",
+            ] {
+                assert!(
+                    stdout
+                        .lines()
+                        .any(|l| l == format!("# --- /etc/systemd/system/{unit} ---")),
+                    "{unit}\n{stdout}"
+                );
+            }
+            let inst = bin.parent().unwrap().display().to_string();
+            let data = d.join("data").display().to_string();
+            for want in [
+                "OnFailure=zam-server-update-rescue.service".to_string(),
+                "RequiredBy=zam-server.service".to_string(),
+                format!("ConditionPathExists={inst}/.update/pending.json"),
+                format!("ReadWritePaths={inst} {data} /etc/systemd/system"),
+            ] {
+                assert!(stdout.lines().any(|l| l == want), "{want}\n{stdout}");
+            }
         }
     }
     // копия exe — сотни МБ отладочной сборки

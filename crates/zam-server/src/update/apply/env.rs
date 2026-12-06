@@ -22,13 +22,17 @@ pub fn exe_name() -> &'static str {
     }
 }
 
+/// Имя рабочего каталога помощника в каталоге установки (Linux, [`work_dir`]); по нему же юниты
+/// доводки `-recover`/`-rescue` проверяют запись о намерении (M8.10 §9.2.5).
+pub const WORK_DIR: &str = ".update";
+
 /// Рабочий каталог помощника: Linux — `<install_dir>/.update` (root, службе недоступен), прочие —
 /// `<update_dir>` (`<data_dir>/update`).
 pub fn work_dir(install_dir: &Path, update_dir: &Path) -> PathBuf {
     if cfg!(windows) {
         update_dir.to_path_buf()
     } else {
-        install_dir.join(".update")
+        install_dir.join(WORK_DIR)
     }
 }
 
