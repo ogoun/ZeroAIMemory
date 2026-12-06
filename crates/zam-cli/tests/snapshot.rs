@@ -5,7 +5,9 @@
 //! Фикстуры — `tests/fixtures/transcripts/<агент>-<версия>-<случай>.jsonl`:
 //! - `claude-2.1.314-*` — структура записей живого журнала Claude Code 2.1.314 (обезличена:
 //!   все строки — заглушки, id фиктивные; задача 17a, шаг 0, ответ владельца А);
-//! - `claude-doc-*`, `codex-doc-*` — по документации (журнала Codex на машине владельца нет);
+//! - `claude-doc-*`, `codex-doc-*` — по документации (прежний вид журнала Codex);
+//! - `codex-0.174.0-session.jsonl` — структура журнала Codex 0.174.0 (`item_completed`), сверенная
+//!   с живым журналом 2026-12-07 (M8.10 §17.7 п. 2); содержимое выдуманное;
 //! - `kimi-2.7.3-session.jsonl` — журнал `wire.jsonl` пробной сессии Kimi Code 2.7.3 (M8, разведка
 //!   координатора): пути — `@ROOT@`, мысли модели урезаны, системный промпт и описания
 //!   инструментов опущены.
@@ -336,6 +338,102 @@ fn codex_compacted_and_user_message() {
         ]
     );
     assert_eq!(s.data.files, ["src/a.rs", "src/b.rs"]);
+}
+
+/// M8.10 §17.7 п. 2: журнал Codex 0.174.0 — запросы `UserMessage`, команды `CommandExecution` с
+/// исходом по `exit_code` (вызовы `exec` «режима кода» и `wait` — не команды), файлы — ключи
+/// `FileChange.changes` (`add`, `update`, `delete`; вне корня — нет); `compacted` с пустым
+/// `message` — конспекта нет; `response_item` с `role: user` — не запрос.
+#[test]
+fn codex_live_format_fixture() {
+    let c = Case::new("codex-0174");
+    let p = c.journal(&["codex-0.174.0-session.jsonl"], &[]);
+    let s = c.take(AgentKind::Codex, "", &p);
+    assert_eq!(s.status, SnapStatus::Complete, "{s:?}");
+    assert_eq!(s.skipped, 0);
+    assert_eq!(
+        s.session_hint.as_deref(),
+        Some("00000000-0000-4000-8000-0000000001a4")
+    );
+    assert_eq!(
+        s.data.prompts,
+        [
+            "Добавь проверку длины строки в модуль разбора.",
+            "Найди, где ещё используется MAX."
+        ]
+    );
+    assert_eq!(
+        s.data.commands,
+        [
+            SnapCommand {
+                cmd: "cargo test -p demo".into(),
+                failed: Some(true)
+            },
+            SnapCommand {
+                cmd: "cargo build".into(),
+                failed: Some(false)
+            },
+            SnapCommand {
+                cmd: "Select-String -Path src/*.rs -Pattern MAX_LEN".into(),
+                failed: Some(true)
+            },
+        ]
+    );
+    let failed = s.data.commands.iter().filter(|c| c.failed == Some(true));
+    assert_eq!(failed.count(), 2);
+    // порядок ключей объекта `changes` зависит от сборки serde_json — сверка без порядка
+    let mut files = s.data.files.clone();
+    files.sort();
+    assert_eq!(
+        files,
+        ["src/limits.rs", "src/old_limits.rs", "src/parse.rs"]
+    );
+    assert_eq!(s.data.compact_summary, None);
+    assert_eq!(s.data.started_at.as_deref(), Some("2026-12-07T10:00:00Z"));
+    assert_eq!(s.data.ended_at.as_deref(), Some("2026-12-07T10:05:05Z"));
+}
+
+/// Журнал с обоими видами (переходная версия Codex): запрос `user_message` и сразу тот же
+/// `UserMessage` — один запрос; вызов оболочки и `CommandExecution` с тем же `id` — одна команда,
+/// исход — из `CommandExecution`, если ответа инструмента нет; тот же текст позже — новый запрос.
+#[test]
+fn codex_both_formats_counted_once() {
+    let c = Case::new("codex-both");
+    let item = |item: serde_json::Value| {
+        codex_rec(
+            "event_msg",
+            serde_json::json!({"type": "item_completed", "item": item}),
+        )
+    };
+    let lines = [
+        codex_rec(
+            "event_msg",
+            serde_json::json!({"type": "user_message", "message": "Собери проект."}),
+        ),
+        item(serde_json::json!({"type": "UserMessage", "id": "u1",
+            "content": [{"type": "text", "text": "Собери проект.", "text_elements": []}]})),
+        codex_call(
+            "call_7",
+            "exec_command",
+            serde_json::json!({"cmd": "cargo build"}),
+        ),
+        item(
+            serde_json::json!({"type": "CommandExecution", "id": "call_7",
+            "command": ["bash", "-lc", "cargo build"], "exit_code": 2, "status": "failed"}),
+        ),
+        item(serde_json::json!({"type": "UserMessage", "id": "u2",
+            "content": [{"type": "text", "text": "Собери проект.", "text_elements": []}]})),
+    ];
+    let p = c.journal(&[], &lines);
+    let s = c.take(AgentKind::Codex, "", &p);
+    assert_eq!(s.data.prompts, ["Собери проект.", "Собери проект."]);
+    assert_eq!(
+        s.data.commands,
+        [SnapCommand {
+            cmd: "cargo build".into(),
+            failed: Some(true)
+        }]
+    );
 }
 
 /// `session_meta` (первая строка) вне окна хвоста читается отдельно: id сессии есть, пути патча —

@@ -1,17 +1,29 @@
-//! Адаптер журнала Codex (`~/.codex/sessions/…/rollout-*.jsonl`), §8а. Формат — по документации
-//! и исходникам Codex (`RolloutLine {timestamp, type, payload}`); живого журнала на машине
-//! владельца нет (задача 17a, шаг 0), фикстура — `codex-doc-session.jsonl`:
+//! Адаптер журнала Codex (`~/.codex/sessions/…/rollout-*.jsonl`), §8а. Формат —
+//! `RolloutLine {timestamp, type, payload}`; прежний вид строк — по документации и исходникам
+//! Codex (фикстура `codex-doc-session.jsonl`), вид Codex 0.174 сверено с журналом Codex 0.174.0
+//! 2026-12-07 (M8.10 §17.7 п. 2; фикстура `codex-0.174.0-session.jsonl` — структура, содержимое
+//! выдуманное):
 //! - конспект — `type: "compacted"`, текст в `payload.message`; `response_item` с
-//!   `payload.type: "compaction"` несёт `encrypted_content` — не берётся;
-//! - запрос человека — `type: "event_msg"` с `payload.type: "user_message"` (`payload.message`).
-//!   `response_item` с `role: "user"` не берутся: в них `<environment_context>` и
-//!   `<user_instructions>` (правила проекта не копируются, §2);
+//!   `payload.type: "compaction"` несёт `encrypted_content` — не берётся. У Codex 0.174 сжатие
+//!   удалённое: `message` пустой, сводка зашифрована (`replacement_history`) — конспекта нет;
+//! - запрос человека — `type: "event_msg"` с `payload.type: "user_message"` (`payload.message`);
+//!   Codex 0.174 — `event_msg` `item_completed` с `payload.item.type: "UserMessage"` (текст частей
+//!   `content[]` вида `text`). `response_item` с `role: "user"` не берутся: в них
+//!   `<environment_context>` и `<user_instructions>` (правила проекта не копируются, §2);
 //! - команда — `response_item` `function_call` с именем `shell`/`shell_command`/`exec_command`
 //!   (`arguments` — JSON-строка: `command` строкой или массивом, `cmd`) или `local_shell_call`
 //!   (`action.command`); исход — `function_call_output` с тем же `call_id` (`metadata.exit_code`
-//!   или «Exit code: N»);
+//!   или «Exit code: N»). Codex 0.174 — `item_completed` `CommandExecution`: `command` —
+//!   `[оболочка, ключ, команда]`, исход — `exit_code` (без него — `status: "failed"`); вызовы
+//!   `custom_tool_call` `exec` («режим кода») — сценарии, а не команды: их команды приходят теми
+//!   же `CommandExecution`. `CommandExecution` с `id` уже учтённого вызова оболочки (журнал с
+//!   обоими видами) только дополняет его исход;
 //! - файлы — пути патча `apply_patch` (`custom_tool_call.input`, `function_call.arguments.input`
-//!   или команда `apply_patch …`), относительно `cwd` сессии;
+//!   или команда `apply_patch …`), относительно `cwd` сессии; Codex 0.174 — ключи объекта
+//!   `item_completed` `FileChange.changes` (пути; `add`, `update`, `delete`) и `move_path`, как
+//!   заголовки патча `Add`/`Update`/`Delete File` и `Move to`;
+//! - запрос, пришедший обоими видами подряд (`user_message` и `UserMessage` с тем же текстом), —
+//!   один; повтор файла снимает [`super::mask_and_limit`];
 //! - сессия — `session_meta.payload.id`; файл Codex — одна сессия, фильтра по сессии нет.
 //!   `session_meta` — первая строка файла: вне окна хвоста её читает `read_head` (мод. снимка);
 //! - каталог путей патча — `cwd` последнего `turn_context` в окне, иначе `session_meta.payload.cwd`,
@@ -40,8 +52,8 @@ use super::subagent::{Collector, SubOpts, value_text};
 use super::{TranscriptAdapter, strip_tags};
 
 /// Признаки строк, которые стоит разбирать: §8а и вызовы инструментов Codex (`"function_call`
-/// без закрывающей кавычки покрывает и `function_call_output`).
-pub const PREFILTER: [&str; 7] = [
+/// без закрывающей кавычки покрывает и `function_call_output`), `item_completed` Codex 0.174.
+pub const PREFILTER: [&str; 8] = [
     "\"compacted\"",
     "\"user_message\"",
     "\"session_meta\"",
@@ -49,10 +61,11 @@ pub const PREFILTER: [&str; 7] = [
     "\"function_call",
     "\"custom_tool_call",
     "\"local_shell_call",
+    "\"item_completed\"",
 ];
 
 /// Режим субагента: и ответы модели, и ответы инструментов MCP.
-pub const PREFILTER_SUB: [&str; 10] = [
+pub const PREFILTER_SUB: [&str; 11] = [
     "\"compacted\"",
     "\"user_message\"",
     "\"session_meta\"",
@@ -60,6 +73,7 @@ pub const PREFILTER_SUB: [&str; 10] = [
     "\"function_call",
     "\"custom_tool_call",
     "\"local_shell_call",
+    "\"item_completed\"",
     "\"agent_message\"",
     "\"output_text\"",
     "\"mcp_tool_call_end\"",
@@ -94,6 +108,15 @@ struct Payload {
     role: Option<String>,
     content: Option<Value>,
     result: Option<Value>,
+    /// `item_completed` Codex 0.174: `UserMessage`, `CommandExecution`, `FileChange` и прочие.
+    item: Option<Value>,
+}
+
+/// Откуда взят запрос: прежний `user_message` или `UserMessage` Codex 0.174.
+#[derive(Clone, Copy, PartialEq)]
+enum PromptFrom {
+    Event,
+    Item,
 }
 
 /// Адаптер журнала Codex.
@@ -104,6 +127,11 @@ pub struct CodexAdapter {
     skipped: u32,
     data: SnapshotData,
     pending: HashMap<String, usize>,
+    /// `call_id` вызова оболочки прежнего вида → номер команды: `CommandExecution` с тем же `id`
+    /// не добавляет команду второй раз.
+    shell_ids: HashMap<String, usize>,
+    /// Последний запрос и его вид: тот же текст другим видом подряд — не второй запрос.
+    last_prompt: Option<(PromptFrom, String)>,
     /// Сборщик итога (режим субагента).
     sub: Option<Collector>,
 }
@@ -117,6 +145,8 @@ impl CodexAdapter {
             skipped: 0,
             data: SnapshotData::default(),
             pending: HashMap::new(),
+            shell_ids: HashMap::new(),
+            last_prompt: None,
             sub: None,
         }
     }
@@ -146,8 +176,14 @@ impl CodexAdapter {
     }
 
     fn files(&mut self, patch: &str) {
+        self.paths(patch_files(patch));
+    }
+
+    /// Пути изменённых файлов (как в патче — абсолютные или от `cwd` сессии) → относительно корня;
+    /// вне корня — не берутся.
+    fn paths(&mut self, paths: Vec<String>) {
         let cwd = self.cwd.clone().unwrap_or_else(|| self.root.clone());
-        for p in patch_files(patch) {
+        for p in paths {
             if let Some(rel) = glob_path(&p, &cwd, &self.root) {
                 self.data.files.push(rel);
             }
@@ -160,9 +196,107 @@ impl CodexAdapter {
             return;
         }
         if let Some(id) = call_id {
-            self.pending.insert(id, self.data.commands.len());
+            self.pending.insert(id.clone(), self.data.commands.len());
+            self.shell_ids.insert(id, self.data.commands.len());
         }
         self.data.commands.push(SnapCommand { cmd, failed: None });
+    }
+
+    /// Запрос человека; тот же текст сразу после запроса другого вида — повтор, не берётся.
+    fn prompt(&mut self, text: &str, from: PromptFrom) {
+        let m = strip_tags(text, &INSERT_TAGS);
+        if m.is_empty() {
+            return;
+        }
+        if let Some((prev, last)) = &self.last_prompt
+            && *prev != from
+            && *last == m
+        {
+            self.last_prompt = None;
+            return;
+        }
+        self.last_prompt = Some((from, m.clone()));
+        self.data.prompts.push(m);
+    }
+
+    /// `event_msg` `item_completed` (Codex 0.174): запрос, команда с исходом, изменённые файлы.
+    fn item(&mut self, item: &Value) {
+        match item.get("type").and_then(Value::as_str) {
+            Some("UserMessage") => {
+                let text: Vec<&str> = item
+                    .get("content")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter(|x| x.get("type").and_then(Value::as_str) == Some("text"))
+                    .filter_map(|x| x.get("text").and_then(Value::as_str))
+                    .collect();
+                self.prompt(&text.join("\n"), PromptFrom::Item);
+            }
+            Some("CommandExecution") => {
+                let failed = item
+                    .get("exit_code")
+                    .and_then(Value::as_i64)
+                    .map(|c| c != 0)
+                    .or_else(|| match item.get("status").and_then(Value::as_str) {
+                        Some("failed") => Some(true),
+                        Some("completed") => Some(false),
+                        _ => None,
+                    });
+                let known = item
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .and_then(|id| self.shell_ids.get(id).copied());
+                if let Some(i) = known {
+                    // тот же вызов уже учтён прежним видом — только исход, если его ещё нет
+                    let c = &mut self.data.commands[i];
+                    if c.failed.is_none() {
+                        c.failed = failed;
+                    }
+                    return;
+                }
+                let Some(cmd) = item.get("command").and_then(command_text) else {
+                    return;
+                };
+                if cmd.trim().is_empty() {
+                    return;
+                }
+                if cmd.trim_start().starts_with("apply_patch") {
+                    self.files(&cmd);
+                    return;
+                }
+                self.data.commands.push(SnapCommand { cmd, failed });
+            }
+            Some("FileChange") => {
+                let mut paths: Vec<String> = Vec::new();
+                let mut add = |p: Option<&str>| {
+                    if let Some(p) = p.map(str::trim).filter(|p| !p.is_empty())
+                        && !paths.iter().any(|x| x == p)
+                    {
+                        paths.push(p.to_string());
+                    }
+                };
+                match item.get("changes") {
+                    // `{<путь>: {type, unified_diff, move_path}}`
+                    Some(Value::Object(m)) => {
+                        for (path, ch) in m {
+                            add(Some(path));
+                            add(ch.get("move_path").and_then(Value::as_str));
+                        }
+                    }
+                    // запасной вид — массив `[{path, move_path?}]`
+                    Some(Value::Array(a)) => {
+                        for ch in a {
+                            add(ch.get("path").and_then(Value::as_str));
+                            add(ch.get("move_path").and_then(Value::as_str));
+                        }
+                    }
+                    _ => {}
+                }
+                self.paths(paths);
+            }
+            _ => {}
+        }
     }
 
     fn response_item(&mut self, p: Payload) {
@@ -290,10 +424,12 @@ impl TranscriptAdapter for CodexAdapter {
             }
             Some("event_msg") if p.kind.as_deref() == Some("user_message") => {
                 if let Some(m) = p.message.as_ref().and_then(Value::as_str) {
-                    let m = strip_tags(m, &INSERT_TAGS);
-                    if !m.is_empty() {
-                        self.data.prompts.push(m);
-                    }
+                    self.prompt(m, PromptFrom::Event);
+                }
+            }
+            Some("event_msg") if p.kind.as_deref() == Some("item_completed") => {
+                if let Some(item) = &p.item {
+                    self.item(item);
                 }
             }
             Some("response_item") => self.response_item(p),
@@ -514,7 +650,8 @@ mod tests {
         /// `event_msg/exec_command_end` с полем `exit_code` — запасной источник исхода.
         exec_end_codes: usize,
         /// Codex 0.174 (i:01M942W6AJEK2V1TEF57KXGBBB): `event_msg/item_completed` с `item.type` —
-        /// `UserMessage` (запрос), `CommandExecution` (команда; с `exit_code`), `FileChange`.
+        /// `UserMessage` (запрос с текстом), `CommandExecution` (команда; с исходом — `exit_code`
+        /// или `status`), `FileChange`.
         item_prompts: usize,
         item_commands: usize,
         item_exit_codes: usize,
@@ -559,10 +696,28 @@ mod tests {
             *r.kinds.entry(key).or_default() += 1;
             let s = |k: &str| p.get(k).and_then(Value::as_str).map(str::to_string);
             match item {
-                Some("UserMessage") => r.item_prompts += 1,
+                // запрос — непустой текст частей `text` (как у адаптера)
+                Some("UserMessage") => {
+                    let text: Vec<&str> = p
+                        .pointer("/item/content")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter(|x| x.get("type").and_then(Value::as_str) == Some("text"))
+                        .filter_map(|x| x.get("text").and_then(Value::as_str))
+                        .collect();
+                    let text = strip_tags(&text.join("\n"), &INSERT_TAGS);
+                    r.item_prompts += usize::from(!text.is_empty());
+                }
+                // исход — `exit_code`, без него — `status` `failed`/`completed`
                 Some("CommandExecution") => {
                     r.item_commands += 1;
-                    r.item_exit_codes += usize::from(p.pointer("/item/exit_code").is_some());
+                    let code = p.pointer("/item/exit_code").is_some_and(Value::is_i64);
+                    let status = matches!(
+                        p.pointer("/item/status").and_then(Value::as_str),
+                        Some("failed" | "completed")
+                    );
+                    r.item_exit_codes += usize::from(code || status);
                 }
                 Some("FileChange") => r.item_file_changes += 1,
                 _ => {}
@@ -681,7 +836,7 @@ mod tests {
         println!(
             "по журналу: user_message {}, вызовов оболочки {} (с ответом {}), apply_patch {}, \
              compacted с текстом {}, exec_command_end с exit_code {}; item_completed — \
-             UserMessage {}, CommandExecution {} (с exit_code {}), FileChange {}",
+             UserMessage {}, CommandExecution {} (с исходом {}), FileChange {}",
             raw.prompts,
             raw.commands,
             with_output,
