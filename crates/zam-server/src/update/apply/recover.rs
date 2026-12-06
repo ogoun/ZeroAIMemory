@@ -249,11 +249,11 @@ pub fn serve_gate(work: &Path, exe: &Path, config: Option<&Path>) -> ServeGate {
         Read::Untrusted(_) if std::fs::symlink_metadata(&path).is_err() => {
             return ServeGate::Start;
         }
+        // `why` уже начинается с пути записи (`pending::read_record`)
         Read::Untrusted(why) => {
             return ServeGate::Warn(format!(
-                "запись о прерванном обновлении {} не используется: {why} — проверьте, кто её \
+                "запись о прерванном обновлении не используется: {why} — проверьте, кто её \
                  записал, и файлы установки; доводка: {}",
-                path.display(),
                 recover_hint(exe, config)
             ));
         }
@@ -900,7 +900,7 @@ mod tests {
 
     /// Раунд 1 рецензии T5, Minor 10: консольный `serve` — доверенная запись и свободный замок —
     /// отказ с командой `--recover`; запись испорчена или не доверена — запуск с предупреждением
-    /// (путь записи и команда `--recover`); записи нет — запуск.
+    /// (путь записи — один раз — и команда `--recover`); записи нет — запуск.
     #[test]
     fn serve_gate_warns_on_unusable_record() {
         let work = crate::test_util::dir_in_target("update-serve-gate");
@@ -918,6 +918,29 @@ mod tests {
         pending::write_pending(&work, &rec(Phase::Replacing)).unwrap();
         match serve_gate(&work, &exe, None) {
             ServeGate::Block(t) => assert!(t.contains("--no-service --recover"), "{t}"),
+            other => panic!("{other:?}"),
+        }
+        // запись не доверена (Linux — запись группе, Windows — пишет BU): путь в предупреждении
+        // один раз (раунд 2 рецензии T5, N3: причина `Read::Untrusted` уже начинается с пути)
+        let path = work.join(PENDING_FILE).display().to_string();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::Permissions::from_mode(0o620);
+            std::fs::set_permissions(work.join(PENDING_FILE), mode).unwrap();
+        }
+        #[cfg(windows)]
+        crate::vault::acl::set_dacl_for_test(
+            &work.join(PENDING_FILE),
+            "D:P(A;;FA;;;OW)(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;BU)",
+        );
+        match serve_gate(&work, &exe, None) {
+            ServeGate::Warn(w) => assert!(
+                w.matches(&path).count() == 1
+                    && w.contains("не используется")
+                    && w.contains("--no-service --recover"),
+                "{w}"
+            ),
             other => panic!("{other:?}"),
         }
         // каталог записи закрыт (Linux: `.update` — только root, консоль не root): запись не

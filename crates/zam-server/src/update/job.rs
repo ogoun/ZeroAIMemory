@@ -275,7 +275,8 @@ pub fn replace_status_if(
 fn expire_to(dir: &Path, was: JobStatus, failed: JobStatus, what: &str) -> JobStatus {
     match replace_status_if(dir, Some(&was), &failed) {
         Ok(Ok(())) => {
-            tracing::warn!(job = %was.job, error = ?failed.error, "{what}: failed");
+            let error = failed.error.as_deref().unwrap_or("");
+            tracing::warn!(job = %was.job, error = %error, "{what}: failed");
             failed
         }
         Ok(Err(disk)) => {
