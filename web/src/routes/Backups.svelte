@@ -15,18 +15,8 @@
   import { onMount } from 'svelte';
   import FormDialog from '../components/FormDialog.svelte';
   import { ApiError, deleteBackup, errorText, listBackups, startBackup, type BackupCopy, type Backups } from '../lib/api';
-  import {
-    BACKUP_POLL_MS,
-    bannerText,
-    byText,
-    bytesText,
-    dateTime,
-    hhmm,
-    madeByText,
-    reportLine,
-    scheduleText,
-    sinceText,
-  } from '../lib/backups';
+  import { BACKUP_POLL_MS, bannerText, bytesText, dateTime, hhmm, reportLine, scheduleText, sinceText } from '../lib/backups';
+  import { byText, madeByText } from '../lib/backupsBy';
   import { viewport } from '../lib/viewport.svelte';
 
   let { onexpired }: { onexpired: () => void } = $props();
@@ -279,8 +269,9 @@
   {/if}
 </section>
 
-<!-- подтверждения — окна на общем каркасе (§6.14 п. 1): на телефоне — во всю ширину, не во весь экран;
-     при автокопиях снятие удаляет старшие копии сверх `keep` — необратимо: `danger`, фокус на «Отмена» -->
+<!-- подтверждения — окна на общем каркасе (§6.14 п. 1): на телефоне — во всю ширину, не во весь
+     экран; при автокопиях снятие удаляет старшие копии сверх `keep` — необратимо: `danger`, фокус
+     на «Отмена» -->
 <FormDialog
   open={confirmRun}
   confirm

@@ -2,7 +2,7 @@
 // API — §5.4 и `docs/api-compat.md`, раздел «Обновление сервера»): тексты и правила страницы
 // «Администрирование → Обновление» — одно место. Время — помощники «Копий» (`backups.ts`).
 // Модуль без runtime-импортов, кроме `.ts`: его читает `node --test` (`web/test/update.test.ts`).
-import { ApiError } from './apiError.ts';
+import { ApiError, timedOut } from './apiError.ts';
 import { dateTime, hhmm } from './backups.ts';
 import { localTime } from './time.ts';
 import type { ClientSeen, UpdateCheck, UpdateJob, UpdateJobState, UpdateMode } from './api';
@@ -109,10 +109,9 @@ export const rateText = (retryAfter: number | null, code: unknown = null): strin
  * появлялась бы. */
 export const UPDATE_REQUEST_MS = 15_000;
 
-/** Запрос прерван сроком (`AbortController` опроса): `TimeoutError` — причина, переданная в
- * `abort`, `AbortError` — браузер без причины прерывания. */
-export const timedOut = (e: unknown): boolean =>
-  typeof e === 'object' && e !== null && 'name' in e && (e.name === 'TimeoutError' || e.name === 'AbortError');
+/** Запрос прерван сроком — правило одно с текстом ошибки «Сервер не ответил вовремя»
+ * (`netErrorText`), поэтому живёт в `apiError.ts`. */
+export { timedOut };
 
 /** Сервер недоступен (перезапуск при обновлении): сетевой сбой `fetch`, истёкший срок опроса
  * (`timedOut`) или 502–504 прокси и останавливающегося сервера. */
@@ -123,23 +122,44 @@ export const unreachable = (e: unknown): boolean =>
 
 /** Плашки страницы после неудачного опроса: на странице — ровно одна из них. */
 export interface PollPlates {
-  /** Момент первого сбоя связи (мс): плашка «Сервер перезапускается…» (или «Сервер недоступен,
-   * жду…» до первого ответа); `null` — её нет. */
+  /** Момент первого неудачного опроса подряд (мс) — срок недоступности для подсказки
+   * (`stuckHint`). Снимает его только ответ сервера, не смена плашки: чередование отказов
+   * (500 прокси, обрыв, 500…) отсчёт заново не начинает. */
+  downSince: number;
+  /** Плашка «Сервер перезапускается…» (или «Сервер недоступен, жду…» до первого ответа) с
+   * момента `downSince`; `null` — её нет. */
   restarting: number | null;
   /** Текст плашки ошибки опроса; пусто — её нет. */
   error: string;
 }
 
 /**
- * Неудачный опрос страницы «Обновление» → плашки (M8.10 §11, D63: одна плашка). Сервер недоступен
- * (`unreachable`), а ждать есть чего (`waiting`: идёт задача, сервер уже перезапускается или вида
- * ещё нет) — «Сервер перезапускается…» с момента первого сбоя (`since`, иначе `now`), ошибки нет;
- * прочий отказ — ошибка `text`, а «перезапускается…» снимается (`restarting` сбрасывается).
+ * Неудачный опрос страницы «Обновление» → плашки (M8.10 §11, D63: одна плашка). Сервер
+ * недоступен (`unreachable`), а ждать есть чего (`waiting`: идёт задача, сервер уже
+ * перезапускается или вида ещё нет) — «Сервер перезапускается…», ошибки нет; прочий отказ —
+ * ошибка `text`, а «перезапускается…» снимается. Момент первого сбоя (`downSince`, иначе `now`)
+ * сохраняется при любом исходе. Опрос после прочего отказа — по `pollNeeded`.
  */
-export function pollFailed(since: number | null, e: unknown, waiting: boolean, now: number, text: string): PollPlates {
-  if (unreachable(e) && waiting) return { restarting: since ?? now, error: '' };
-  return { restarting: null, error: text };
+export function pollFailed(
+  downSince: number | null,
+  e: unknown,
+  waiting: boolean,
+  now: number,
+  text: string,
+): PollPlates {
+  const since = downSince ?? now;
+  if (unreachable(e) && waiting) return { downSince: since, restarting: since, error: '' };
+  return { downSince: since, restarting: null, error: text };
 }
+
+/**
+ * Опрос страницы «Обновление» нужен (§7; M8.10 §11, D63): задача не итоговая, сервер
+ * перезапускается (`restarting`) или вида ещё нет (`view === null`: страница открыта, а сервер
+ * не ответил ни разу). Последнее — и после прочего отказа (500, не-JSON прокси): ошибка на
+ * странице, а опрос идёт дальше, и страница поднимается сама, когда сервер ответит.
+ */
+export const pollNeeded = (restarting: number | null, view: { job: UpdateJob | null } | null): boolean =>
+  restarting !== null || view === null || (!!view.job && !isTerminal(view.job.state));
 
 /** Срок недоступности сервера, после которого страница подсказывает, где смотреть: обычный
  * перезапуск — 1–3 мин, долгие миграции баз — дольше, но не 20 мин. */

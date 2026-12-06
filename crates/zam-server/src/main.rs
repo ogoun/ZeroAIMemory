@@ -560,7 +560,7 @@ async fn async_main(cmd: Cmd) -> anyhow::Result<()> {
             let bo = zam_server::backup::BackupOpts {
                 dir,
                 zip,
-                by: Some(zam_server::backup::BY_CONSOLE),
+                by: Some(zam_server::backup::CopyBy::Console),
             };
             let c = cfg.clone();
             let res =

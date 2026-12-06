@@ -5,11 +5,10 @@
 // `/health`). Состояния, которых настоящий сервер e2e дать не может (доступная версия, текст
 // выпуска, подтверждение, ход задачи с опросом раз в 3 с, «сервер перезапускается…», сервер
 // недоступен при открытии страницы, повисший опрос, подсказка после 20 мин недоступности (часы
-// страницы — `page.clock`), итог с именем копии, отметки в меню и шапке, отказы 409 и 429), — подменой
-// ответов `page.route` (`update-fixtures.ts`,
-// решение контроллера задачи 7). Копия перед обновлением на «Копиях» — подписью «перед
-// обновлением». M8.10 §11: уход со страницы останавливает опрос и многоточие ячеек клиентов (D64),
-// сбой связи — по-русски (D62).
+// страницы — `page.clock`), итог с именем копии, отметки в меню и шапке, отказы 409 и 429), —
+// подменой ответов `page.route` (`update-fixtures.ts`, решение контроллера задачи 7). Копия перед
+// обновлением на «Копиях» — подписью «перед обновлением». M8.10 §11: уход со страницы
+// останавливает опрос и многоточие ячеек клиентов (D64), сбой связи — по-русски (D62).
 import { expect, test, type Page } from '@playwright/test';
 import { sectionItem } from './nav';
 import { ADMIN_STATE } from './session';
@@ -474,8 +473,15 @@ test('leaving_page_stops_polling', async ({ page }) => {
   await expect(page).toHaveURL(/#\/admin\/backups$/);
   await expect(page.getByRole('heading', { name: 'Копии', exact: true })).toBeVisible();
   await expect(job).toHaveCount(0);
-  // запрос, ушедший до перехода, успевает дойти до подмены
-  await page.waitForTimeout(500);
+  // запрос, ушедший до перехода, успевает дойти до подмены: ждём затишья счётчика (за 300 мс
+  // новых запросов нет), а не фиксированную паузу
+  await expect
+    .poll(async () => {
+      const a = gets();
+      await page.waitForTimeout(300);
+      return gets() - a;
+    })
+    .toBe(0);
   n = gets();
   await page.clock.fastForward(10_000);
   await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
@@ -515,8 +521,9 @@ test('cell_ellipsis_has_title', async ({ page }) => {
 
 test('network_error_text_russian', async ({ page }) => {
   // M8.10 §11, D62 (e2e текстов): запрос не дошёл до сервера — «Нет связи с сервером», а не
-  // «Failed to fetch» браузера; `errorText` — общий у страниц: строка «Проверить сейчас» на
-  // «Обновлении» и ошибка загрузки «Копий»
+  // «Failed to fetch» браузера, на всех страницах (`errorText` и `messageOf`): строка «Проверить
+  // сейчас» на «Обновлении», ошибка загрузки «Копий» и поиск оболочки — он есть на каждой
+  // странице
   const problems = watch(page);
   await routeUpdate(page, () => fixView());
   await page.route(/\/api\/v1\/admin\/update\/check$/, (r) => r.abort('connectionrefused'));
@@ -528,5 +535,12 @@ test('network_error_text_russian', async ({ page }) => {
   await page.route(/\/api\/v1\/admin\/backups$/, (r) => r.abort('connectionrefused'));
   await subnav(page).getByRole('link', { name: 'Копии' }).click();
   await expect(page.locator('.backups-page').getByRole('alert')).toHaveText('Не удалось получить копии: Нет связи с сервером');
+
+  await page.route(/\/api\/v1\/search$/, (r) => r.abort('connectionrefused'));
+  await page.getByRole('button', { name: 'Поиск', exact: true }).click();
+  const box = page.getByRole('combobox', { name: 'Поиск по заметкам' });
+  await box.fill('связь');
+  const search = page.getByRole('dialog').filter({ has: box });
+  await expect(search.getByRole('alert')).toHaveText('Нет связи с сервером');
   expect(problems, problems.join('\n')).toEqual([]);
 });

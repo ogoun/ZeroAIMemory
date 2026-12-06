@@ -12,12 +12,13 @@
   // вкладка не опрашивает, уход со страницы — конец опроса); сервер не отвечает во время задачи
   // (сеть, 502–504) — «Сервер перезапускается…» и опрос дальше; не отвечает уже при открытии
   // страницы — «Сервер недоступен, жду…» и тот же опрос; прочий отказ опроса — ошибкой вместо
-  // «перезапускается…», плашка одна (`pollFailed`, M8.10 §11, D63); не отвечает 20 мин и дольше —
-  // что проверить (`stuckHint`), опрос продолжается; вернулся — обычный вид: новая версия, итог
-  // задачи строкой «Последнее обновление» (с именем копии перед обновлением). Без задачи — разовая
-  // загрузка. Клиенты `zam` по машинам — таблица (телефон — карточки; длинное — многоточием,
-  // полное — в `title` ячейки), старее сервера — «обновится при старте сессии». Свежие ответы — в
-  // отметку меню (`update.svelte.ts`).
+  // «перезапускается…», плашка одна (`pollFailed`, M8.10 §11, D63); вида ещё нет — опрос идёт и
+  // после прочего отказа (`pollNeeded`); не отвечает 20 мин и дольше (с первого неудачного опроса
+  // подряд, `downSince`: смена плашки отсчёт не сбрасывает) — что проверить (`stuckHint`), опрос
+  // продолжается; вернулся — обычный вид: новая версия, итог задачи строкой «Последнее обновление»
+  // (с именем копии перед обновлением). Без задачи — разовая загрузка. Клиенты `zam` по машинам —
+  // таблица (телефон — карточки; длинное — многоточием, полное — в `title` ячейки), старее
+  // сервера — «обновится при старте сессии». Свежие ответы — в отметку меню (`update.svelte.ts`).
   // Чужие значения (текст выпуска, имена машин, версии, платформы, причины) — только текстом:
   // никакого `{@html}`; текст выпуска (Markdown GitHub) — как есть, `white-space: pre-wrap`, без
   // разбора разметки (решение контроллера задачи 7). Ссылка на выпуск — только `https://`.
@@ -38,6 +39,7 @@
     jobSteps,
     modeText,
     pollFailed,
+    pollNeeded,
     rateText,
     releaseUrl,
     resultText,
@@ -59,9 +61,11 @@
   let error = $state('');
   /** Время ответа: давность считается от него, а не от часов отрисовки. */
   let now = $state(Date.now());
-  /** Сервер не отвечает во время задачи обновления (перезапуск) или при открытии страницы: момент
-   * первого сбоя. */
+  /** Сервер не отвечает во время задачи обновления (перезапуск) или при открытии страницы: плашка
+   * ожидания с момента первого сбоя (`downSince`). */
   let restarting = $state<number | null>(null);
+  /** Момент первого неудачного опроса подряд; снимает его только ответ сервера (`show`). */
+  let downSince = $state<number | null>(null);
   /** Момент последнего неудачного опроса — срок недоступности для подсказки. */
   let downAt = $state(0);
   /** Версия сервера в первом ответе страницы: другая позже — сервер обновлён, WebUI вкладки —
@@ -85,8 +89,8 @@
     return false;
   }
 
-  /** Опрос нужен: задача не итоговая или сервер перезапускается. */
-  const active = (): boolean => restarting !== null || (!!st?.job && !isTerminal(st.job.state));
+  /** Опрос нужен: задача не итоговая, сервер перезапускается или вида ещё нет (`pollNeeded`). */
+  const active = (): boolean => pollNeeded(restarting, st);
 
   /** Пока идёт задача — следующий опрос через 3 с после ответа (медленный сервер не копит
    * запросы); скрытая вкладка не опрашивает. */
@@ -102,6 +106,7 @@
     now = Date.now();
     error = '';
     restarting = null;
+    downSince = null;
     firstVersion ??= r.current;
     noteUpdate(r);
     if (actionMsg === STARTED && (!r.job || isTerminal(r.job.state))) actionMsg = '';
@@ -124,8 +129,10 @@
       if (expired(e)) return;
       // сервер недоступен, пока идёт задача (перезапуск) или уже при открытии страницы (вида ещё
       // нет), — ждём его, опрос продолжается; прочий отказ — ошибкой; плашка одна (D63)
-      const p = pollFailed(restarting, e, active() || st === null, Date.now(), errorText(e));
-      if (p.restarting !== null) downAt = Date.now();
+      const at = Date.now();
+      const p = pollFailed(downSince, e, active(), at, errorText(e));
+      downSince = p.downSince;
+      downAt = at;
       restarting = p.restarting;
       error = p.error;
     } finally {
@@ -201,7 +208,7 @@
   let phone = $derived(viewport.current === 'phone');
   let running = $derived(!!st?.job && !isTerminal(st.job.state));
   let busy = $derived(running || sending || restarting !== null);
-  let stuck = $derived(restarting === null ? null : stuckHint(restarting, downAt, st?.mode ?? null));
+  let stuck = $derived(downSince === null ? null : stuckHint(downSince, downAt, st?.mode ?? null));
 </script>
 
 <section class="panel update-page">
@@ -217,7 +224,8 @@
       {/if}
     </p>
   {/if}
-  <!-- живая область есть всегда: подсказка, появившаяся через 20 мин, доходит до программы чтения с экрана -->
+  <!-- живая область есть всегда: подсказка, появившаяся через 20 мин, доходит до программы
+       чтения с экрана -->
   <div role="status" aria-live="polite" data-testid="update-stuck-live">
     {#if stuck}
       <p class="warn stuck" data-testid="update-stuck">
@@ -362,7 +370,8 @@
           <tbody>
             {#each v.clients as c (c.machine)}
               {@const note = clientNote(c, v.current)}
-              <!-- значения — из заголовков любого запроса: длинные обрезаются, полные — в подсказке -->
+              <!-- значения — из заголовков любого запроса: длинные обрезаются, полные — в
+                   подсказке -->
               <tr data-client={c.machine}>
                 <td title={c.machine}><span class="clip">{c.machine}</span></td>
                 <td title={c.version}><span class="clip">{c.version}</span></td>

@@ -21,6 +21,7 @@
     listChildren,
     listSpaces,
     listTrash,
+    messageOf,
     moveNode,
     restoreNode,
     rulesHeavyText,
@@ -100,7 +101,7 @@
 
   function fail(key: string, e: unknown) {
     if (e instanceof ApiError && e.status === 401) return onexpired();
-    errs[key] = e instanceof Error ? e.message : 'Ошибка';
+    errs[key] = messageOf(e);
   }
 
   /** Запуск действия из окна: потеря сессии — на экран входа, остальное — текстом в окне. */
@@ -621,9 +622,9 @@
 {/snippet}
 
 <!-- бейджи-ссылки дерева: «кандидаты: N» у своих Rules (M7.3 §6.7 п. 5; число — кэш «Кандидаты N»
-     шапки) и «запросы: N» у решений. Плашка всегда компактная; на касании ссылка — своей строкой под
-     именем и с целью 44 px (прозрачная ссылка вокруг плашки): в строке высокий бейдж сжимал имя —
-     «Rules» до «R» (ревью r1 задачи 8, I3) -->
+     шапки) и «запросы: N» у решений. Плашка всегда компактная; на касании ссылка — своей строкой
+     под именем и с целью 44 px (прозрачная ссылка вокруг плашки): в строке высокий бейдж сжимал имя
+     — «Rules» до «R» (ревью r1 задачи 8, I3) -->
 {#snippet candidatesBadge(uid: string)}
   {@const pc = candidatesOf(uid)}
   {#if pc > 0}
@@ -679,7 +680,8 @@
       <button type="button" class="more" aria-label="Действия: {s.name}" onclick={(e) => menuBelow(e, target)}>⋯</button>
     </div>
     {#if s.kind === 'rules' && uid === ownId && viewport.coarse && candidatesOf(uid) > 0}
-      <!-- касание: бейдж — своей строкой под именем (в строке он сжимал «Rules» до «R», ревью r1) -->
+      <!-- касание: бейдж — своей строкой под именем (в строке он сжимал «Rules» до «R», ревью
+           r1) -->
       <div class="tree-badges" style:--depth={depth}>{@render candidatesBadge(uid)}</div>
     {/if}
     {@render status(kExport(uid, ref))}

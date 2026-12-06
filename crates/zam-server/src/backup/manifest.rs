@@ -49,9 +49,10 @@ pub struct Manifest {
     /// Копия не прошла: файлы блобов, которых нет (`<user>/<sha256>`); у полной копии пусто.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub missing_blobs: Vec<String>,
-    /// Кто снял копию (M8.10 §11 M7): `webui`, `schedule`, `update` — замок копии в процессе
-    /// сервера ([`super::runner::RunBy`]), `console` — `zam-server backup` ([`super::BY_CONSOLE`]).
-    /// В описях до 0.0.35-m8.10 поля нет — `None`; не задан в [`super::BackupOpts`] — не пишется.
+    /// Кто снял копию (M8.10 §11 M7), [`super::CopyBy::as_str`]: `webui`, `schedule`, `update` —
+    /// замок копии в процессе сервера ([`super::runner::RunBy`]), `console` — `zam-server backup`.
+    /// Строкой, не перечислением: значение новой версии прочитает и прежний сервер. В описях до
+    /// 0.0.35-m8.10 поля нет — `None`; не задан в [`super::BackupOpts`] — не пишется.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub by: Option<String>,
 }

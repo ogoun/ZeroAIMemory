@@ -19,7 +19,7 @@
   import { onMount } from 'svelte';
   import FormDialog from '../components/FormDialog.svelte';
   import RechunkBanner from '../components/RechunkBanner.svelte';
-  import { ApiError, errorText, indexStatus, reindex, retryAttachments, rulesHeavyText, type IndexStatus, type User } from '../lib/api';
+  import { ApiError, errorText, indexStatus, messageOf, reindex, retryAttachments, rulesHeavyText, type IndexStatus, type User } from '../lib/api';
   import { hasFeature } from '../lib/features.svelte';
   import { skipText } from '../lib/attachments';
   import { bannerText, dateTime, sinceText } from '../lib/backups';
@@ -104,7 +104,7 @@
     } catch (e) {
       if (my !== seq) return;
       if (expired(e)) return;
-      error = e instanceof Error ? e.message : 'Ошибка';
+      error = messageOf(e);
     }
   }
 
@@ -383,7 +383,8 @@
   {/if}
 </section>
 
-<!-- подтверждение — окно на общем каркасе (§6.14 п. 1): на телефоне — во всю ширину, не во весь экран -->
+<!-- подтверждение — окно на общем каркасе (§6.14 п. 1): на телефоне — во всю ширину, не во весь
+     экран -->
 <FormDialog
   open={confirm !== null}
   confirm

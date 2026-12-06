@@ -281,7 +281,7 @@ impl RunGuard {
         // копии снимает его с итогом «прервана»
         let joined = tokio::task::spawn_blocking(move || {
             let opts = BackupOpts {
-                by: Some(by.as_str()),
+                by: Some(by.into()),
                 ..BackupOpts::default()
             };
             let r = super::backup(&c, &opts);

@@ -1,5 +1,5 @@
 // Клиент REST API. Пути относительные: разрешаются от <base href>, который подставляет сервер.
-import { ApiError, apiError, netErrorText } from './apiError';
+import { ApiError, apiError, messageOf } from './apiError';
 import { changesCounts } from './counts';
 import type { TokenScopeInfo, TokenScopeReq } from './tokenScope';
 export type { TokenScopeInfo, TokenScopeReq } from './tokenScope';
@@ -43,7 +43,7 @@ export interface IssuedToken {
 }
 
 // Отказ API — `apiError.ts` (без runtime-импортов: модульный тест разбора `Retry-After`).
-export { ApiError };
+export { ApiError, messageOf };
 
 /**
  * Стили подсветки кода сервера. Кэш — проверкой (`render.rs`, M7.2): `ETag` по хэшу содержимого
@@ -2407,12 +2407,10 @@ const ACCESS_TEXT: Record<string, string> = {
   revoked: 'доступ к решению отозван владельцем',
 };
 
-/** Ошибка → текст для человека: сбой связи (`netErrorText`: нет ответа, истёк срок — M8.10 §11,
- * D62) и известные `type`/`code` problem+json — по-русски. */
+/** Ошибка → текст для человека: сбой связи (`messageOf` → `netErrorText`: нет ответа, истёк срок
+ * — M8.10 §11, D62) и известные `type`/`code` problem+json — по-русски. */
 export function errorText(e: unknown): string {
-  const net = netErrorText(e);
-  if (net) return net;
-  if (!(e instanceof ApiError)) return e instanceof Error ? e.message : 'Ошибка';
+  if (!(e instanceof ApiError)) return messageOf(e);
   const p = e.problem;
   const type = typeof p?.type === 'string' ? p.type : '';
   const code = typeof p?.code === 'string' ? p.code : '';

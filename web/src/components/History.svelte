@@ -6,7 +6,7 @@
   import { untrack } from 'svelte';
   import DiffView from './DiffView.svelte';
   import Prompt, { type Ask } from './Prompt.svelte';
-  import { ApiError, getDiff, listRevisions, revertNode, type NodeInfo, type RevisionInfo } from '../lib/api';
+  import { ApiError, getDiff, listRevisions, messageOf, revertNode, type NodeInfo, type RevisionInfo } from '../lib/api';
 
   interface Props {
     user: string;
@@ -57,7 +57,7 @@
     } catch (e) {
       if (my !== seq) return;
       if (e instanceof ApiError && e.status === 401) return onexpired();
-      error = e instanceof Error ? e.message : 'Ошибка';
+      error = messageOf(e);
     } finally {
       if (my === seq) loading = false;
     }
@@ -83,7 +83,7 @@
       if (my !== diffSeq) return;
       if (e instanceof ApiError && e.status === 401) return onexpired();
       diff = null;
-      diffError = e instanceof Error ? e.message : 'Ошибка';
+      diffError = messageOf(e);
     }
   }
 

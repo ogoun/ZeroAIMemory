@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { login } from '../lib/api';
+  import { login, messageOf } from '../lib/api';
 
   let { onLogin }: { onLogin: () => void } = $props();
   // вход общий: администратор (логин из конфигурации) или пользователь (имя, §11.4)
@@ -17,7 +17,7 @@
       password = '';
       onLogin();
     } catch (err) {
-      error = err instanceof Error ? err.message : 'Ошибка входа';
+      error = messageOf(err, 'Ошибка входа');
     } finally {
       busy = false;
     }

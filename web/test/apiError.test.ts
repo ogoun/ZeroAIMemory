@@ -1,11 +1,21 @@
 // Запуск: npm run test:build (node --test, встроенная поддержка TypeScript).
 // Разбор отказа API (M7.2, задача 8, ревью r1 m4): `Retry-After` — секунды и HTTP-дата (RFC 9110
 // §10.2.3), тело problem+json (RFC 9457), не-JSON и пустое тело — общий помощник `request` и
-// `importArchive` (`web/src/lib/apiError.ts`); сбой связи `fetch` по-русски — `errorText` всех
-// страниц (M8.10 §11, D62).
+// `importArchive` (`web/src/lib/apiError.ts`); сбой связи `fetch` по-русски на всех страницах —
+// `errorText` и `messageOf` (M8.10 §11, D62).
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { ApiError, NO_LINK_TEXT, TOO_SLOW_TEXT, apiError, netErrorText, retryAfterSecs } from '../src/lib/apiError.ts';
+import {
+  ApiError,
+  NO_LINK_TEXT,
+  TOO_SLOW_TEXT,
+  apiError,
+  messageOf,
+  netErrorText,
+  retryAfterSecs,
+  timedOut,
+} from '../src/lib/apiError.ts';
+import { unreachable } from '../src/lib/update.ts';
 
 const NOW = Date.parse('2026-11-23T12:00:00Z');
 
@@ -74,4 +84,39 @@ test('net_error_text_russian', () => {
   assert.equal(netErrorText(new DOMException('x', 'NotFoundError')), null);
   assert.equal(netErrorText(null), null);
   assert.equal(netErrorText('Failed to fetch'), null);
+});
+
+test('message_of_net_error_russian', () => {
+  // M8.10 §11, D62 «все страницы»: места, где отказ показывают его `message` (поиск оболочки,
+  // вход, дерево, история, пользователи, «Индекс», окна форм…), сбой связи — тоже по-русски
+  assert.equal(messageOf(new TypeError('Failed to fetch')), NO_LINK_TEXT);
+  assert.equal(messageOf(new TypeError('NetworkError when attempting to fetch resource.'), 'Ошибка входа'), NO_LINK_TEXT);
+  assert.equal(messageOf(new DOMException('x', 'TimeoutError')), TOO_SLOW_TEXT);
+  // тексты `ApiError` и прочих ошибок — прежние (не разбор `errorText`: 403 — без «Недостаточно
+  // прав»)
+  assert.equal(messageOf(new ApiError(403, 'нет права')), 'нет права');
+  assert.equal(messageOf(new ApiError(401, 'неверный логин или пароль'), 'Ошибка входа'), 'неверный логин или пароль');
+  assert.equal(messageOf(new Error('сбой')), 'сбой');
+  // не `Error` — запасной текст
+  assert.equal(messageOf('x'), 'Ошибка');
+  assert.equal(messageOf(null, 'Ошибка входа'), 'Ошибка входа');
+});
+
+test('timed_out_one_rule', () => {
+  // признак «прерван сроком» один: текст ошибки (`netErrorText`) и недоступность сервера на
+  // «Обновлении» (`unreachable`) не расходятся (ревью T13, Minor 2)
+  const cases: unknown[] = [
+    new DOMException('x', 'TimeoutError'),
+    new DOMException('x', 'AbortError'),
+    { name: 'AbortError' },
+    new DOMException('x', 'NotFoundError'),
+    new Error('x'),
+    new ApiError(504, 'x'),
+    null,
+    'AbortError',
+  ];
+  for (const e of cases) {
+    assert.equal(netErrorText(e) === TOO_SLOW_TEXT, timedOut(e), String(e));
+    if (!(e instanceof ApiError)) assert.equal(unreachable(e), timedOut(e), String(e));
+  }
 });

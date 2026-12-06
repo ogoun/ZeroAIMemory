@@ -2,11 +2,11 @@
 // Обновление сервера в WebUI (M8.9 §7, §5.4): порядок версий (как `zam_core::version`), пометка
 // клиента старее сервера, шаги и итог задачи, режим запуска, строка проверки выпусков, ссылка на
 // выпуск, отказ частой и идущей проверки, признак «сервер недоступен», подсказка долгой
-// недоступности, одна плашка после неудачного опроса (M8.10 §11, D63).
+// недоступности, одна плашка после неудачного опроса и опрос после прочего отказа (M8.10 §11, D63).
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { ApiError } from '../src/lib/apiError.ts';
-import { byText } from '../src/lib/backups.ts';
+import { byText } from '../src/lib/backupsBy.ts';
 import {
   CHECK_RUNNING,
   checkLine,
@@ -16,6 +16,7 @@ import {
   jobSteps,
   modeText,
   pollFailed,
+  pollNeeded,
   rateText,
   releaseUrl,
   resultText,
@@ -190,16 +191,30 @@ test('update_one_plate_after_poll_failure', () => {
   const net = new TypeError('Failed to fetch');
   // сервер недоступен, а ждать есть чего (идёт задача, вида ещё нет) — ожидание с момента первого
   // сбоя, ошибки нет
-  assert.deepEqual(pollFailed(null, net, true, t, 'Нет связи с сервером'), { restarting: t, error: '' });
-  assert.deepEqual(pollFailed(since, net, true, t, 'Нет связи с сервером'), { restarting: since, error: '' });
+  assert.deepEqual(pollFailed(null, net, true, t, 'Нет связи с сервером'), { downSince: t, restarting: t, error: '' });
+  assert.deepEqual(pollFailed(since, net, true, t, 'Нет связи с сервером'), {
+    downSince: since,
+    restarting: since,
+    error: '',
+  });
   for (const e of [new ApiError(502, 'x'), new ApiError(503, 'x'), new ApiError(504, 'x'), new DOMException('x', 'TimeoutError')]) {
-    assert.deepEqual(pollFailed(since, e, true, t, 'x'), { restarting: since, error: '' }, String(e));
+    assert.deepEqual(pollFailed(since, e, true, t, 'x'), { downSince: since, restarting: since, error: '' }, String(e));
   }
-  // прочий отказ, пока «перезапускается…», — ошибкой, а ожидание снято (`restarting` сброшен)
-  assert.deepEqual(pollFailed(since, new ApiError(500, 'сбой'), true, t, 'сбой'), { restarting: null, error: 'сбой' });
-  assert.deepEqual(pollFailed(since, new ApiError(409, 'нет'), true, t, 'нет'), { restarting: null, error: 'нет' });
+  // прочий отказ, пока «перезапускается…», — ошибкой, а ожидание снято; момент первого сбоя —
+  // прежний
+  assert.deepEqual(pollFailed(since, new ApiError(500, 'сбой'), true, t, 'сбой'), {
+    downSince: since,
+    restarting: null,
+    error: 'сбой',
+  });
+  assert.deepEqual(pollFailed(since, new ApiError(409, 'нет'), true, t, 'нет'), {
+    downSince: since,
+    restarting: null,
+    error: 'нет',
+  });
   // ждать нечего (задача итоговая, вид есть) — и недоступность ошибкой
   assert.deepEqual(pollFailed(null, net, false, t, 'Нет связи с сервером'), {
+    downSince: t,
     restarting: null,
     error: 'Нет связи с сервером',
   });
@@ -209,7 +224,51 @@ test('update_one_plate_after_poll_failure', () => {
       for (const prev of [null, since]) {
         const p = pollFailed(prev, e, waiting, t, 'текст');
         assert.ok((p.restarting === null) !== (p.error === ''), `${e} ${waiting} ${prev}`);
+        assert.equal(p.downSince, prev ?? t, `${e} ${waiting} ${prev}`);
       }
     }
   }
+});
+
+test('update_poll_after_other_failure', () => {
+  // ревью T13, Minor 1 (а): страница открыта, сервер недоступен («Сервер недоступен, жду…», вида
+  // нет), и пришёл прочий отказ (500, не-JSON прокси) — ошибкой, но опрос не останавливается:
+  // страница поднимется сама, когда сервер ответит
+  const t = Date.parse('2026-12-10T12:00:00Z');
+  const down = pollFailed(null, new TypeError('Failed to fetch'), pollNeeded(null, null), t, 'x');
+  assert.equal(down.restarting, t);
+  assert.equal(pollNeeded(down.restarting, null), true);
+  const other = pollFailed(down.downSince, new ApiError(500, 'сбой'), pollNeeded(down.restarting, null), t + 3_000, 'сбой');
+  assert.deepEqual(other, { downSince: t, restarting: null, error: 'сбой' });
+  assert.equal(pollNeeded(other.restarting, null), true, 'вида нет — опрос идёт и после прочего отказа');
+  // прочий отказ уже при открытии страницы — тоже
+  assert.equal(pollNeeded(pollFailed(null, new ApiError(500, 'x'), true, t, 'x').restarting, null), true);
+  // вид есть: идёт задача — опрос; итоговая задача или задачи нет — разовая загрузка
+  const view = (state: string | null) => ({ job: state === null ? null : job(state) });
+  assert.equal(pollNeeded(null, view('installing')), true);
+  assert.equal(pollNeeded(null, view('done')), false);
+  assert.equal(pollNeeded(null, view(null)), false);
+  assert.equal(pollNeeded(t, view('done')), true, 'сервер перезапускается — опрос');
+});
+
+test('update_stuck_hint_survives_alternating_failures', () => {
+  // ревью T13, Minor 1 (б): обрывы и 500 по очереди — отсчёт подсказки «20 мин» идёт с первого
+  // неудачного опроса, смена плашки его не сбрасывает; сбрасывает только ответ сервера
+  const t0 = Date.parse('2026-12-10T12:00:00Z');
+  const fails = [new TypeError('Failed to fetch'), new ApiError(500, 'сбой')];
+  let downSince: number | null = null;
+  let restarting: number | null = null;
+  // опрос раз в 3 с, 20 мин подряд: последний неудачный — ровно через `STUCK_MS`
+  let downAt = t0;
+  for (let i = 0; i <= STUCK_MS / 3_000; i++) {
+    downAt = t0 + i * 3_000;
+    const p = pollFailed(downSince, fails[i % 2], pollNeeded(restarting, null), downAt, 'сбой');
+    ({ downSince, restarting } = p);
+    assert.equal(pollNeeded(restarting, null), true, 'опрос идёт');
+  }
+  assert.equal(downSince, t0);
+  assert.equal(downAt - t0, STUCK_MS);
+  const hint = stuckHint(downSince ?? downAt, downAt, null);
+  assert.ok(hint, 'подсказка появилась');
+  assert.equal(hint.minutes, 20);
 });

@@ -135,17 +135,51 @@ pub enum BackupError {
     Store(#[from] StoreError),
 }
 
-/// `by` описи копии `zam-server backup` из консоли (M8.10 §11 M7).
-pub const BY_CONSOLE: &str = "console";
+/// Кто снимает копию — поле `by` описи ([`Manifest::by`], M8.10 §11 M7). В описи — строкой
+/// ([`CopyBy::as_str`]): прежний сервер читает новую опись, значение, незнакомое WebUI, — «—».
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CopyBy {
+    /// Страница «Копии» (`POST /admin/backups`).
+    WebUi,
+    /// Автокопия по расписанию `[backup] schedule = "daily"`.
+    Schedule,
+    /// Копия перед обновлением сервера (M8.9 §5.3 п. 2).
+    Update,
+    /// `zam-server backup` из консоли.
+    Console,
+}
+
+impl CopyBy {
+    /// Значение поля `by` описи.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CopyBy::WebUi => "webui",
+            CopyBy::Schedule => "schedule",
+            CopyBy::Update => "update",
+            CopyBy::Console => "console",
+        }
+    }
+}
+
+/// Копия в процессе сервера под замком ([`runner::RunGuard::run`]): кто держит замок.
+impl From<runner::RunBy> for CopyBy {
+    fn from(by: runner::RunBy) -> Self {
+        match by {
+            runner::RunBy::WebUi => CopyBy::WebUi,
+            runner::RunBy::Schedule => CopyBy::Schedule,
+            runner::RunBy::Update => CopyBy::Update,
+        }
+    }
+}
 
 /// Параметры копии: каталог копий вместо `backup.dir` или один архив zip; кто снимает копию.
 #[derive(Debug, Clone, Default)]
 pub struct BackupOpts {
     pub dir: Option<PathBuf>,
     pub zip: Option<PathBuf>,
-    /// Поле `by` описи ([`Manifest::by`]): [`runner::RunBy::as_str`] у копии в процессе сервера,
-    /// [`BY_CONSOLE`] у `zam-server backup`; `None` — поля в описи нет.
-    pub by: Option<&'static str>,
+    /// Поле `by` описи ([`Manifest::by`]): из [`runner::RunBy`] у копии в процессе сервера,
+    /// [`CopyBy::Console`] у `zam-server backup`; `None` — поля в описи нет.
+    pub by: Option<CopyBy>,
 }
 
 /// Итог копии.
@@ -1093,7 +1127,7 @@ fn stage_copy(
     own_lock: bool,
     flag: Option<BackupFlagHold>,
     now: jiff::Timestamp,
-    by: Option<&'static str>,
+    by: Option<CopyBy>,
 ) -> Result<Staged, StageErr> {
     let e = |e: BackupError| (e, None);
     let mut files = Vec::new();
@@ -1265,7 +1299,7 @@ fn stage_copy(
         drift,
         master_key_included: false,
         missing_blobs: missing.iter().map(|(u, s)| format!("{u}/{s}")).collect(),
-        by: by.map(str::to_string),
+        by: by.map(|b| b.as_str().to_string()),
     };
     if let Some((user, sha)) = missing.first().cloned() {
         return Err((

@@ -6,17 +6,18 @@
   // сохраняет подключение (`save` — свой `PATCH`, итог — текстом, ошибка — исключением) и
   // проверяет его (`test` — свой `POST …/model/test`).
   // - «Протокол» — OpenAI-совместимый или Anthropic Messages (у Anthropic «Поле предела» скрыто,
-  //   рецепты и подсказка адреса — свои). Запись личного Vault — по id (`v:<id>`); в выборе — только
-  //   записи с адресом API (`http(s)://`), пункт «<имя> — <адрес>»; адрес выбранной записи, его класс
-  //   (LAN, вне LAN, петля) и куда уйдёт запрос — под выбором до сохранения, адрес без /v1 —
-  //   предупреждение с «Исправить адрес».
-  // - «Новая запись…», «Изменить запись», «Исправить адрес» — окно записи Vault `VaultForm` (ленивый
-  //   чанк) поверх окна; после сохранения запись выбрана; свой новый адрес записи сохранённого
-  //   подключения подтверждается при сохранении (`confirm_url`, решение 167).
+  //   рецепты и подсказка адреса — свои). Запись личного Vault — по id (`v:<id>`); в выборе —
+  //   только записи с адресом API (`http(s)://`), пункт «<имя> — <адрес>»; адрес выбранной записи,
+  //   его класс (LAN, вне LAN, петля) и куда уйдёт запрос — под выбором до сохранения, адрес без
+  //   /v1 — предупреждение с «Исправить адрес».
+  // - «Новая запись…», «Изменить запись», «Исправить адрес» — окно записи Vault `VaultForm`
+  //   (ленивый чанк) поверх окна; после сохранения запись выбрана; свой новый адрес записи
+  //   сохранённого подключения подтверждается при сохранении (`confirm_url`, решение 167).
   // - «Проверить подключение»: набранное, но не сохранённое (или подключения ещё нет), сначала
   //   сохраняется — сервер проверяет сохранённое.
   import FormDialog from './FormDialog.svelte';
   import type { VaultItem } from '../lib/api';
+  import { messageOf } from '../lib/apiError';
   import { isDirty } from '../lib/formDraft';
   import type { ModelConn, ModelConnBody } from '../lib/worksApi';
   import {
@@ -136,8 +137,8 @@
     if (!Number.isInteger(max) || max < 256 || max > 32000) throw new Error('Предел ответа — от 256 до 32 000 токенов.');
     const extra = parseBodyExtra(fExtra, fProto);
     if ('error' in extra) throw new Error(`body_extra: ${extra.error}`);
-    // запись — по id (`v:<id>`), а не по имени: переименованная запись не подменится другой с тем же
-    // именем (контракт задачи 2 после ревью r1–r2); у Anthropic предел — всегда max_tokens
+    // запись — по id (`v:<id>`), а не по имени: переименованная запись не подменится другой с тем
+    // же именем (контракт задачи 2 после ревью r1–r2); у Anthropic предел — всегда max_tokens
     const token_field = fProto === 'anthropic' ? 'auto' : fField;
     // свой новый адрес записи подключения — подтверждён тем, кто его ввёл (решение 167)
     const confirm = fConfirm && fConfirm === chosenAddr ? { confirm_url: fConfirm } : {};
@@ -152,7 +153,7 @@
     try {
       text = await save(connBody());
     } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
+      const msg = messageOf(e, String(e));
       if (close) throw new Error(msg);
       dlgError = msg;
       return false;
@@ -176,7 +177,8 @@
   async function testInDialog() {
     dlgTesting = true;
     try {
-      // набранное не сохранено или подключения ещё нет — сначала сохранить (сервер проверяет сохранённое)
+      // набранное не сохранено или подключения ещё нет — сначала сохранить (сервер проверяет
+      // сохранённое)
       if ((!current || isDirty(fieldsNow(), base)) && !(await saveConn(false))) return;
       dlgError = '';
       const r = await test();
@@ -296,7 +298,8 @@
   {#if fProto === 'openai'}
     <label>
       Поле предела
-      <!-- пояснение — только описание поля (`aria-describedby`), не часть его имени (ревью r2, N2) -->
+      <!-- пояснение — только описание поля (`aria-describedby`), не часть его имени (ревью r2,
+           N2) -->
       <span class="field-note muted" id="{idPrefix}-field-note" aria-hidden="true">авто — max_completion_tokens у api.openai.com, max_tokens у прочих</span>
       <select bind:value={fField} aria-describedby="{idPrefix}-field-note">
         <option value="auto">авто</option>
@@ -315,7 +318,8 @@
     {#each recipesOf(fProto) as r (r.name)}<button type="button" class="small-btn" onclick={() => addRecipe(r.value)}>{r.title}</button>{/each}
   </div>
   {#snippet extra()}
-    <!-- без сохранённого подключения проверять нечего: сначала сохранить (сервер проверяет сохранённое) -->
+    <!-- без сохранённого подключения проверять нечего: сначала сохранить (сервер проверяет
+         сохранённое) -->
     <button type="button" disabled={dlgTesting || !choices.length} onclick={testInDialog}>
       {open && (!current || isDirty(fieldsNow(), base)) ? 'Сохранить и проверить' : 'Проверить подключение'}
     </button>
@@ -323,7 +327,8 @@
 </FormDialog>
 
 {#if vform}
-  <!-- окно записи Vault поверх окна подключения (решение 167): создать, изменить, исправить адрес -->
+  <!-- окно записи Vault поверх окна подключения (решение 167): создать, изменить, исправить
+       адрес -->
   {#await import('./VaultForm.svelte') then m}
     <m.default
       open

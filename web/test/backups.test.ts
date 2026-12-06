@@ -4,7 +4,8 @@
 // колонка «Кем» (M8.10 §11 M7).
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { bannerText, bytesText, madeByText, msText, reportLine, scheduleText, sinceText } from '../src/lib/backups.ts';
+import { bannerText, bytesText, msText, reportLine, scheduleText, sinceText } from '../src/lib/backups.ts';
+import { madeByText } from '../src/lib/backupsBy.ts';
 import { ageText } from '../src/lib/time.ts';
 
 const DAY = 86_400_000;
