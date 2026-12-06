@@ -110,12 +110,24 @@ async fn start(name: &str, root: &Path) -> String {
 /// `ETXTBSY` (os error 26, rust-lang/rust#114554). Это проходит за миллисекунды: запуск
 /// повторяется до 2 с.
 async fn update(exe: &Path, home: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
+    update_in(exe, home, home, args, env).await
+}
+
+/// [`update`] с рабочим каталогом `cwd` (фоновый запуск хука — в каталоге проекта: туда его
+/// строки `hooks.log`, M8.10 §11, D60).
+async fn update_in(
+    exe: &Path,
+    home: &Path,
+    cwd: &Path,
+    args: &[&str],
+    env: &[(&str, &str)],
+) -> Output {
     let mut c = common::zam_cmd_at(exe);
     c.arg("update")
         .args(args)
         .env("HOME", home)
         .env("USERPROFILE", home)
-        .current_dir(home);
+        .current_dir(cwd);
     for (k, v) in env {
         c.env(k, v);
     }
@@ -450,6 +462,115 @@ async fn update_busy_when_locked() {
     assert_eq!(out(&o).trim(), "обновление уже идёт");
     untouched(&exe, &bytes);
     drop(lock);
+}
+
+/// Занять замок обновления `~/.zeroaimemory/update.lock` домашнего каталога `home` (как идущее
+/// обновление другого процесса).
+fn hold_lock(home: &Path) -> std::fs::File {
+    let dir = home.join(".zeroaimemory");
+    std::fs::create_dir_all(&dir).unwrap();
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join("update.lock"))
+        .unwrap();
+    lock.try_lock().unwrap();
+    lock
+}
+
+/// M8.10 §11, D60: `--background` ждёт занятый замок (в выпуске — 10 с; здесь срок подменён
+/// `ZAM_TEST_UPDATE_LOCK_WAIT_MS`, только отладочная сборка). Не дождался — без вывода, код 0,
+/// клиент и `update.json` не тронуты, строка в `hooks.log` проекта каталога запуска и снятая
+/// отметка попытки на версию сервера (отметки других версий — на месте); замок освободился за
+/// срок — обновление идёт.
+#[tokio::test(flavor = "multi_thread")]
+async fn background_waits_lock_10s() {
+    let root = tmp("bg-lock");
+    let url = start("bg-lock", &root).await;
+    let (exe, bytes) = install(&root.join("inst"), Some("0.0.1"));
+    let repo = root.join("repo");
+    std::fs::create_dir_all(repo.join(".zeroaimemory")).unwrap();
+    let attempts = root.join(".zeroaimemory").join("update-attempt.json");
+    std::fs::create_dir_all(attempts.parent().unwrap()).unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    std::fs::write(
+        &attempts,
+        serde_json::json!({"attempts": {V: now, "0.0.2": now}}).to_string(),
+    )
+    .unwrap();
+    let args = ["--url", url.as_str(), "--background"];
+
+    // замок занят дольше срока
+    let lock = hold_lock(&root);
+    let t = std::time::Instant::now();
+    let o = update_in(
+        &exe,
+        &root,
+        &repo,
+        &args,
+        &[("ZAM_TEST_UPDATE_LOCK_WAIT_MS", "300")],
+    )
+    .await;
+    assert!(
+        t.elapsed() >= std::time::Duration::from_millis(300),
+        "{:?}",
+        t.elapsed()
+    );
+    assert!(o.status.success(), "{}", err(&o));
+    assert!(
+        o.stdout.is_empty() && o.stderr.is_empty(),
+        "{}{}",
+        out(&o),
+        err(&o)
+    );
+    untouched(&exe, &bytes);
+    assert!(record(&root).is_none(), "обновления не было");
+    let log = std::fs::read_to_string(repo.join(".zeroaimemory/logs/hooks.log")).unwrap();
+    assert!(
+        log.contains(" zam-update обновление zam: замок ")
+            && log.contains(&format!(
+                "занят дольше 300 мс — фоновое обновление до {V} не выполнено, отметка попытки \
+                 снята"
+            )),
+        "{log}"
+    );
+    let left: Value = serde_json::from_str(&std::fs::read_to_string(&attempts).unwrap()).unwrap();
+    assert_eq!(
+        left,
+        serde_json::json!({"attempts": {"0.0.2": now}}),
+        "снята только отметка версии сервера"
+    );
+
+    // замок освобождается за срок — обновление идёт
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        drop(lock);
+    });
+    let o = update_in(
+        &exe,
+        &root,
+        &repo,
+        &args,
+        &[("ZAM_TEST_UPDATE_LOCK_WAIT_MS", "30000")],
+    )
+    .await;
+    release.join().unwrap();
+    assert!(o.status.success(), "{}", err(&o));
+    let r = record(&root).expect("update.json");
+    assert_eq!(
+        (r["ok"].clone(), r["reported"].clone()),
+        (true.into(), false.into()),
+        "{r}"
+    );
+    assert!(
+        std::fs::read(&exe).unwrap() == served(),
+        "клиент не заменён"
+    );
 }
 
 /// Заглушка сервера обновления: `/api/v1/health` — версия `version`; `/downloads/zam/<платформа>`

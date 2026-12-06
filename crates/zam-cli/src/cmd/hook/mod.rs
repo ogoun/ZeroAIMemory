@@ -931,7 +931,8 @@ impl Env {
 }
 
 /// Строка `<время> <источник> <текст>` в журнал хуков `path` (ротация по [`LOG_MAX`]); сбой
-/// журнала молча игнорируется. Пишут хуки ([`Env::log`]) и фоновая `zam code sync`.
+/// журнала молча игнорируется. Пишут хуки ([`Env::log`]), фоновая `zam code sync` и фоновый
+/// `zam update` (замок занят дольше срока, M8.10 §11, D60).
 pub fn log_line(path: &Path, source: &str, msg: &str) {
     let _ = (|| -> std::io::Result<()> {
         if let Some(dir) = path.parent() {
@@ -1023,11 +1024,10 @@ pub fn run(kind: Kind, agent: Agent, started: Instant) -> u8 {
             (Output::Empty, None)
         }
     };
+    // действия «после вывода» (M8.10 §11, D50: отметка «итог обновления показан») — только
+    // после успешной записи stdout; вывода нет (тишина, очередь Kimi — там свои) — отбрасываются
     let text = out.render(agent);
-    if !text.is_empty() {
-        let mut so = std::io::stdout().lock();
-        let _ = so.write_all(text.as_bytes()).and_then(|_| so.flush());
-    }
+    output::emit_to(&mut std::io::stdout().lock(), &text);
     // счётчик сетевых вызовов и срывов (M8.7 §2.6) — после вывода: агенту ответ не задерживает
     if let Some(env) = env.filter(|e| e.kind != Kind::Late) {
         stat::record(&env, &crate::client::take_deadline_log());
@@ -1206,7 +1206,12 @@ fn handle(kind: Kind, agent: Agent, started: Instant, raw: &input::Raw) -> (Outp
     // Kimi Code: вывод, который агент не берёт, — в очередь сессии до следующего `prompt` (M8);
     // вставка в результат инструмента (M8.10 §4.3) уже выдана — её агент берёт
     if env.defers(kind) && !matches!(out, Output::ToolOutput { .. }) {
-        deferred::push(&env, inp.session_id.as_deref(), &out);
+        // действия «после вывода» (D50) — после записи в очередь: её выдаст следующий `prompt`
+        if deferred::push(&env, inp.session_id.as_deref(), &out) {
+            output::run_emitted();
+        } else {
+            output::drop_emitted();
+        }
         return (Output::Empty, Some(env));
     }
     (out, Some(env))

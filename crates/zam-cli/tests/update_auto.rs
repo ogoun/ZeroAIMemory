@@ -241,6 +241,134 @@ fn session_start_reports_update_once() {
     assert!(!p.log().contains("фоновое обновление"), "{}", p.log());
 }
 
+/// Версия заглушки [`newer_stub`]: новее любого тестового `zam`.
+const NEWER: &str = "99.0.0";
+
+/// Заглушка сервера новее клиента: каждый ответ несёт `X-Zam-Version: 99.0.0` (`common::stub_body`
+/// его не шлёт — проверка ворот «сборка разработчика» против неё была бы пустой,
+/// i:01M8Z46KXNENEAYQJR73EN703C); `/api/v1/recall` — дайджест «Дайджест.», `/api/v1/health` —
+/// версия 99.0.0, раздача `zam` — 404, прочее — `{}`. Адрес.
+fn newer_stub() -> String {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", l.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for conn in l.incoming().flatten() {
+            std::thread::spawn(move || {
+                let mut r = BufReader::new(conn.try_clone().unwrap());
+                let mut line = String::new();
+                if r.read_line(&mut line).is_err() {
+                    return;
+                }
+                let target = line.split_whitespace().nth(1).unwrap_or("");
+                let path = target.split('?').next().unwrap_or("").to_string();
+                let mut len = 0usize;
+                loop {
+                    let mut h = String::new();
+                    if r.read_line(&mut h).is_err() || h.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = h.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("content-length")
+                    {
+                        len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0; len];
+                let _ = r.read_exact(&mut body);
+                let (status, payload) = match path.as_str() {
+                    "/api/v1/recall" => (200, json!({"text": "Дайджест."}).to_string()),
+                    "/api/v1/health" => {
+                        (200, json!({"status": "ok", "version": NEWER}).to_string())
+                    }
+                    p if p.starts_with("/downloads/") => (404, "{}".to_string()),
+                    _ => (200, "{}".to_string()),
+                };
+                let mut c = conn;
+                let _ = write!(
+                    c,
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nX-Zam-Version: \
+                     {NEWER}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                    payload.len()
+                );
+            });
+        }
+    });
+    url
+}
+
+/// M8.10 §11, D51 (и D57): хук из `target/debug` (сборка разработчика) при сервере новее
+/// (`X-Zam-Version` ответов — 99.0.0) фон не запускает: ни строки «запущено», ни строк о
+/// настройке автообновления, ни отметки попытки. Контроль — «установленная» копия вне каталога
+/// сборки с тем же сервером запускает фон; тот получает 404 раздачи и пишет `update.json` с
+/// классом «сервер» (D48, D53).
+#[test]
+fn dev_build_from_target_debug_no_spawn() {
+    // условие теста: тестовый `zam` — в `target/{debug,release}` (сборка без `--target`)
+    let built = Path::new(env!("CARGO_BIN_EXE_zam"));
+    let name = |p: Option<&Path>| {
+        p.and_then(Path::file_name)
+            .map(|n| n.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default()
+    };
+    assert!(
+        ["debug", "release"].contains(&name(built.parent()).as_str())
+            && name(built.parent().and_then(Path::parent)) == "target",
+        "тестовый zam не в target/{{debug,release}}: {}",
+        built.display()
+    );
+    let url = newer_stub();
+    let p = Proj::new("dev-no-spawn");
+    let tok = "zam_test_token";
+    let attempt = p.home.join(".zeroaimemory/update-attempt.json");
+    let o = p.start(None, &url, tok, "claude", "d-1");
+    assert_eq!(context(&o), "Дайджест.", "{}", p.log());
+    assert!(!p.log().contains("обновление zam"), "{}", p.log());
+    assert!(!attempt.exists(), "попытка не отмечена");
+    assert!(p.record().is_none());
+
+    // контроль: копия вне `target/{debug,release}`
+    let exe = install(&p.repo.parent().unwrap().join("bin"), "0.0.1");
+    let o = p.start(Some(&exe), &url, tok, "claude", "d-2");
+    assert_eq!(context(&o), "Дайджест.", "{}", p.log());
+    assert!(
+        p.log().contains(&format!(
+            "обновление zam: фоновое обновление до {NEWER} запущено за "
+        )),
+        "{}",
+        p.log()
+    );
+    assert!(attempt.exists(), "попытка отмечена");
+    let t = Instant::now();
+    let rec = loop {
+        if let Some(r) = p.record() {
+            break r;
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(120),
+            "update.json не появился; hooks.log:\n{}",
+            p.log()
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert_eq!(
+        (&rec["ok"], &rec["class"], &rec["to"], &rec["reported"]),
+        (
+            &json!(false),
+            &json!("server"),
+            &json!(NEWER),
+            &json!(false)
+        ),
+        "{rec}"
+    );
+    assert!(
+        rec["error"]
+            .as_str()
+            .is_some_and(|e| e.starts_with("на сервере нет zam для ")),
+        "{rec}"
+    );
+}
+
 /// Сервер на 127.0.0.1:0 с раздачей `zam` (копия тестового `zam` под именем клиента своей ОС):
 /// адрес и первый токен администратора. Останавливается с рантаймом теста.
 async fn serve(name: &str, root: &Path) -> (String, String) {

@@ -295,8 +295,8 @@ fn fresh(at: Timestamp, ttl: Duration, now: u64) -> bool {
     now.saturating_sub(at.0) <= ttl.as_millis() as u64
 }
 
-/// Пустой список — файл удаляется, иначе пишется; сбой — строка в журнал.
-fn write_or_remove<T: Serialize>(env: &Env, path: &std::path::Path, v: &[T], what: &str) {
+/// Пустой список — файл удаляется, иначе пишется; сбой — строка в журнал и `false`.
+fn write_or_remove<T: Serialize>(env: &Env, path: &std::path::Path, v: &[T], what: &str) -> bool {
     let r = if v.is_empty() {
         std::fs::remove_file(path).or_else(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
@@ -308,8 +308,12 @@ fn write_or_remove<T: Serialize>(env: &Env, path: &std::path::Path, v: &[T], wha
     } else {
         cache::write_json_file(path, &v)
     };
-    if let Err(e) = r {
-        env.log(&format!("запись {what}: {e}"));
+    match r {
+        Ok(()) => true,
+        Err(e) => {
+            env.log(&format!("запись {what}: {e}"));
+            false
+        }
     }
 }
 
@@ -321,6 +325,17 @@ fn with_queue<T>(
     wait: Duration,
     f: impl FnOnce(&mut Vec<Item>) -> T,
 ) -> T {
+    with_queue_saved(env, session, wait, f).0
+}
+
+/// [`with_queue`] и признак «очередь на диске — итог `f`»: записана или не менялась (M8.10 §11,
+/// D50: отметка «показан» — только после записи в очередь).
+fn with_queue_saved<T>(
+    env: &Env,
+    session: &str,
+    wait: Duration,
+    f: impl FnOnce(&mut Vec<Item>) -> T,
+) -> (T, bool) {
     let path = path(env, session);
     let _ = std::fs::create_dir_all(env.cache_dir());
     let lock = file_lock(&path, wait);
@@ -345,11 +360,13 @@ fn with_queue<T>(
     }
     q.sort_by_key(|i| i.at);
     let out = f(&mut q);
-    if q != before || (q.is_empty() && path.exists()) {
-        write_or_remove(env, &path, &q, "очереди отложенного вывода");
-    }
+    let saved = if q != before || (q.is_empty() && path.exists()) {
+        write_or_remove(env, &path, &q, "очереди отложенного вывода")
+    } else {
+        true
+    };
     drop(lock);
-    out
+    (out, saved)
 }
 
 /// Строки текста без краёв пробелов, без пустых.
@@ -446,17 +463,19 @@ fn evict(q: &mut Vec<Item>) {
 
 /// Вывод команды хука — в очередь сессии (см. модуль); пустой вывод или нет сессии — ничего
 /// (придержанный учёт и части отбрасываются: выдачи не будет). Вывод `session-start` начинает
-/// эпоху ссылок сессии ([`new_start`]).
-pub fn push(env: &Env, session: Option<&str>, out: &Output) {
+/// эпоху ссылок сессии ([`new_start`]). `true` — вывод записан в очередь (M8.10 §11, D50: после
+/// этого — действия «после вывода», `output::run_emitted`); нечего писать или запись не удалась
+/// — `false`.
+pub fn push(env: &Env, session: Option<&str>, out: &Output) -> bool {
     let held = take_held();
     let (Some(id), Output::Context { text, .. }) = (session, out) else {
-        return;
+        return false;
     };
     let items = split(env.kind.as_str(), text, held, Timestamp::now());
     if items.is_empty() {
-        return;
+        return false;
     }
-    with_queue(env, id, PUSH_WAIT, |q| {
+    let ((), saved) = with_queue_saved(env, id, PUSH_WAIT, |q| {
         if env.kind == Kind::SessionStart {
             new_start(env, id, q, None);
         }
@@ -465,6 +484,7 @@ pub fn push(env: &Env, session: Option<&str>, out: &Output) {
         }
         evict(q);
     });
+    saved
 }
 
 /// Дайджест старта `text` выдан агенту сразу (Kimi ≥ порога: `additionalContext`, M8.10 §4.3) —
@@ -1166,9 +1186,11 @@ mod tests {
             Some("s1"),
             &ctx("ZeroAIMemory: для *.sh: LF\nZeroAIMemory: ошибка разбиралась"),
         );
-        // нет сессии и пустой вывод — ничего
-        push(&e, None, &ctx("без сессии"));
-        push(&e, Some("s1"), &Output::Empty);
+        // нет сессии и пустой вывод — ничего, и «не записано» (M8.10 §11, D50: действия после
+        // вывода не выполняются); записанный вывод — `true`
+        assert!(!push(&e, None, &ctx("без сессии")));
+        assert!(!push(&e, Some("s1"), &Output::Empty));
+        assert!(push(&e, Some("s9"), &ctx("ZeroAIMemory: записано")));
         let t = take(&at(&e, Kind::Prompt), Some("s1"), 7000);
         assert_eq!(
             t,

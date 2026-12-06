@@ -1296,3 +1296,223 @@ fn session_start_sends_local_live_and_gone() {
         p.log()
     );
 }
+
+// ---------- Задача 12 (§11): итог обновления `zam` в выводе старта ----------
+
+/// Последняя строка дайджеста заглушки [`stub_exact`]: по ней видно, что хвост не обрезан.
+const DIGEST_END: &str = "КОНЕЦ ДАЙДЖЕСТА";
+
+/// Текст ровно `max` байт UTF-8: заголовок, строки-заполнители и последняя строка
+/// [`DIGEST_END`].
+fn exact_text(max: usize) -> String {
+    let end = format!("\n{DIGEST_END}");
+    let mut s = String::from("## Память проекта");
+    let left = |s: &String| max - s.len() - end.len();
+    while left(&s) > 82 {
+        s.push('\n');
+        s.push_str(&"x".repeat(80));
+    }
+    match left(&s) {
+        0 => {}
+        1 => s.push('y'),
+        n => {
+            s.push('\n');
+            s.push_str(&"y".repeat(n - 1));
+        }
+    }
+    s.push_str(&end);
+    assert_eq!(s.len(), max);
+    s
+}
+
+/// Заглушка: `/recall` `session_start` — дайджест ровно в `output_limit.max` байт
+/// ([`exact_text`]; сервер укладывает текст в предел), прочие события — пустой ответ.
+fn stub_exact() -> (String, common::Seen) {
+    common::stub_body(Arc::new(|_: &str, path: &str, _: usize, b: &Value| {
+        let mut v = json!({"text": "", "items": [], "warnings": []});
+        if path == RECALL && b["event"] == "session_start" {
+            let max = b["output_limit"]["max"].as_u64().unwrap() as usize;
+            v["text"] = json!(exact_text(max));
+        }
+        (200, v.to_string(), Duration::ZERO)
+    }))
+}
+
+impl Proj {
+    /// `~/.zeroaimemory/update.json`.
+    fn update_record(&self) -> PathBuf {
+        self.home.join(".zeroaimemory/update.json")
+    }
+
+    /// Итог фонового обновления `zam`, ещё не показанный человеку (`reported: false`), с полями
+    /// `extra` поверх.
+    fn write_update(&self, ok: bool, extra: Value) {
+        let mut r = json!({"from": "0.0.33", "to": "0.0.35", "at": "2026-12-06T00:00:00Z",
+                           "ok": ok, "error": if ok { Value::Null } else { json!("что-то иное") },
+                           "reported": false});
+        for (k, x) in extra.as_object().unwrap() {
+            r[k] = x.clone();
+        }
+        std::fs::write(self.update_record(), r.to_string()).unwrap();
+    }
+
+    /// Поле `reported` итога обновления.
+    fn update_reported(&self) -> Option<bool> {
+        let text = std::fs::read_to_string(self.update_record()).unwrap();
+        serde_json::from_str::<Value>(&text).unwrap()["reported"].as_bool()
+    }
+}
+
+/// `additionalContext` вывода старта (одна строка JSON).
+fn start_context(o: &Output) -> String {
+    let v: Value = serde_json::from_str(stdout(o).trim())
+        .unwrap_or_else(|e| panic!("не JSON ({e}): {}", stdout(o)));
+    v["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// M8.10 §11, D55: итог обновления `zam` и строка подъёма сроков читаются до тела `/recall`, их
+/// место вычтено из `output_limit`: сервер, уложивший дайджест ровно в предел, не теряет хвост —
+/// без страховочной обрезки клиента. Codex: итог первой строкой, затем строка подъёма срока
+/// `SessionStart` (5 с в `.codex/hooks.json`, как `hooks_m87.rs`); Kimi Code ≥ порога (дайджест
+/// сразу полем `additionalContext`) — итог первой строкой; Claude Code — итог в `systemMessage`,
+/// места в контексте не занимает. Итог отмечен показанным после вывода.
+#[test]
+fn session_start_pending_note_within_output_limit() {
+    let _g = serial();
+    let note = "ZeroAIMemory: zam обновлён до 0.0.35";
+    let cut = "подсказки ZeroAIMemory обрезаны";
+    let starts = |seen: &common::Seen| recalls(seen, "session_start");
+
+    // Codex: итог и строка подъёма сроков
+    let p = Proj::new("note-limit-codex");
+    std::fs::create_dir_all(p.repo.join(".codex")).unwrap();
+    std::fs::write(
+        p.repo.join(".codex/hooks.json"),
+        json!({"hooks": {"SessionStart": [{"hooks": [{"type": "command",
+            "command": "zam hook session-start --agent codex", "timeout": 5}]}]}})
+        .to_string(),
+    )
+    .unwrap();
+    p.write_update(true, json!({}));
+    let (url, seen) = stub_exact();
+    let ev = p.ev("SessionStart", "c1", json!({"source": "startup"}));
+    let o = p.hook(&url, "session-start", "codex", &ev);
+    let ctx = start_context(&o);
+    let lines: Vec<&str> = ctx.lines().collect();
+    assert_eq!(lines[0], note, "{ctx}");
+    assert!(
+        common::is_raised_line(lines[1], ".codex/hooks.json", "codex-hooks.json."),
+        "{ctx}"
+    );
+    assert_eq!(lines[2], "## Память проекта", "{ctx}");
+    assert!(ctx.ends_with(&format!("\n{DIGEST_END}")), "{ctx}");
+    assert!(!ctx.contains(cut), "{ctx}");
+    assert_eq!(ctx.len(), output_max_codex(), "канал занят ровно");
+    let b = starts(&seen);
+    assert_eq!(
+        b[0]["output_limit"]["max"],
+        output_max_codex() - (note.len() + 1) - (lines[1].len() + 1),
+        "{}",
+        b[0]
+    );
+    assert!(!p.log().contains("обрезан клиентом"), "{}", p.log());
+    assert_eq!(p.update_reported(), Some(true));
+
+    // Kimi Code ≥ порога: итог — первой строкой `additionalContext`
+    let p = Proj::new("note-limit-kimi");
+    kimi_version(&p, Some("2.9.0"));
+    p.write_update(false, json!({"class": "server"}));
+    let (url, seen) = stub_exact();
+    let o = p.hook_env(
+        &url,
+        "session-start",
+        "kimi",
+        &start_ev(&p, "k1", "startup"),
+        INJECT,
+    );
+    let ctx = start_context(&o);
+    let kimi_note = "ZeroAIMemory: не удалось обновить zam до 0.0.35 (сервер) — zam update";
+    assert!(
+        ctx.starts_with(&format!("{kimi_note}\n## Память проекта\n")),
+        "{ctx}"
+    );
+    assert!(ctx.ends_with(&format!("\n{DIGEST_END}")), "{ctx}");
+    assert!(!ctx.contains(cut), "{ctx}");
+    assert_eq!(
+        starts(&seen)[0]["output_limit"]["max"],
+        output_max_codex() - (kimi_note.len() + 1)
+    );
+    assert!(!p.log().contains("обрезан клиентом"), "{}", p.log());
+    assert_eq!(p.update_reported(), Some(true));
+
+    // Claude Code: итог — в `systemMessage`, предел канала — весь
+    let p = Proj::new("note-limit-claude");
+    p.write_update(true, json!({}));
+    let (url, seen) = stub_exact();
+    let ev = p.ev("SessionStart", "a1", json!({"source": "startup"}));
+    let o = p.hook(&url, "session-start", "claude", &ev);
+    let v: Value = serde_json::from_str(stdout(&o).trim()).unwrap();
+    assert_eq!(v["systemMessage"], note, "{v}");
+    assert_eq!(
+        starts(&seen)[0]["output_limit"],
+        json!({"unit": "chars", "max": 9000})
+    );
+    assert!(start_context(&o).ends_with(DIGEST_END));
+    assert_eq!(p.update_reported(), Some(true));
+}
+
+/// Предел канала Codex и Kimi Code, байт (`output::CODEX_MAX_BYTES`).
+fn output_max_codex() -> usize {
+    7500
+}
+
+/// M8.10 §11, D50 и D59: Kimi Code без доставки сразу — итог обновления (класс «версия» — из поля
+/// `class`, текст причины его не задаёт) уходит первой строкой дайджеста в очередь сессии;
+/// отметка «показан» — после записи в очередь; следующий запрос выдаёт строку агенту, следующий
+/// старт — уже без неё. Старт без сессии (вывод некуда записать) итог не отмечает.
+#[test]
+fn kimi_update_note_via_queue() {
+    let _g = serial();
+    let p = Proj::new("kimi-update-note");
+    let (url, _) = stub_start();
+    let line = "ZeroAIMemory: не удалось обновить zam до 0.0.35 (версия) — zam update";
+    p.write_update(false, json!({"class": "version"}));
+    // без сессии — вывод некуда записать: не отмечен
+    let ev = json!({"cwd": p.repo, "hook_event_name": "SessionStart", "source": "startup"});
+    let o = p.hook(&url, "session-start", "kimi", &ev);
+    assert_eq!(stdout(&o), "");
+    assert_eq!(p.update_reported(), Some(false), "{}", p.log());
+    // старт сессии — дайджест с итогом в очередь, итог отмечен
+    let o = p.hook(
+        &url,
+        "session-start",
+        "kimi",
+        &start_ev(&p, "k1", "startup"),
+    );
+    assert_eq!(stdout(&o), "", "дайджест — в очередь");
+    let q = p.queue("k1");
+    assert_eq!(q.len(), 1, "{q:?}");
+    assert_eq!(q[0]["class"], "digest");
+    assert_eq!(
+        q[0]["text"].as_str().unwrap(),
+        format!("{line}\n{}", digest()),
+        "{q:?}"
+    );
+    assert_eq!(p.update_reported(), Some(true), "{}", p.log());
+    // следующий запрос выдаёт строку агенту
+    let o = p.hook(DEAD, "prompt", "kimi", &p.prompt("k1", "Дальше"));
+    assert!(stdout(&o).contains(line), "{}", stdout(&o));
+    // следующий старт — без строки
+    p.hook(
+        &url,
+        "session-start",
+        "kimi",
+        &start_ev(&p, "k2", "startup"),
+    );
+    let q = p.queue("k2");
+    assert_eq!(q.len(), 1, "{q:?}");
+    assert_eq!(q[0]["text"].as_str().unwrap(), digest(), "{q:?}");
+}

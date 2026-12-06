@@ -11,7 +11,8 @@
 //! версией сервера, сервер новее — «— доступна Y: zam update» (как `zam update --check`; в JSON —
 //! `client {version, update_available}`), на платформе без выпусков — «— доступна Y: обновите
 //! вручную» (как итог `zam update` там); сервер не ответил на `/health` — только версия клиента
-//! (текстом, перед причиной в stderr).
+//! (текстом, перед причиной в stderr). M8.10 §11, D48: имя машины для `X-Zam-Machine` —
+//! один раз за команду ([`Http`]).
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
@@ -21,21 +22,37 @@ use crate::client::{EXIT_CONFIG, EXIT_TOKEN, EXIT_UNREACHABLE, Timeouts, agent};
 use crate::locate::{self, Flags, Found};
 use crate::target::Solution;
 
-/// GET; Ok((код, тело)) или текст сетевой ошибки (токен в нём не встречается). Заголовки
-/// клиента (`X-Zam-Client`, `X-Zam-Machine`, M8.9 §6.1) — как у прочих запросов `zam`.
-fn get(agent: &ureq::Agent, url: &str, token: Option<&str>) -> Result<(u16, String), String> {
-    let machine = crate::client::machine_from(|k| std::env::var(k).ok());
-    let mut req = crate::client::attribute(agent.get(url), machine.as_deref());
-    if let Some(t) = token {
-        req = req.header("Authorization", format!("Bearer {t}"));
+/// Запросы `zam status`: агент и имя машины для `X-Zam-Machine`, прочитанное один раз за команду
+/// (M8.10 §11, D48; раньше — на каждый из до пяти запросов: окружение и `/etc/hostname`).
+struct Http<'a> {
+    agent: &'a ureq::Agent,
+    machine: Option<String>,
+}
+
+impl<'a> Http<'a> {
+    /// Имя машины — из окружения `env` ([`crate::client::machine_from`]), один раз.
+    fn new(agent: &'a ureq::Agent, env: impl Fn(&str) -> Option<String>) -> Http<'a> {
+        Http {
+            agent,
+            machine: crate::client::machine_from(env),
+        }
     }
-    let mut resp = req.call().map_err(|e| e.to_string())?;
-    let code = resp.status().as_u16();
-    let body = resp
-        .body_mut()
-        .read_to_string()
-        .map_err(|e| e.to_string())?;
-    Ok((code, body))
+
+    /// GET; Ok((код, тело)) или текст сетевой ошибки (токен в нём не встречается). Заголовки
+    /// клиента (`X-Zam-Client`, `X-Zam-Machine`, M8.9 §6.1) — как у прочих запросов `zam`.
+    fn get(&self, url: &str, token: Option<&str>) -> Result<(u16, String), String> {
+        let mut req = crate::client::attribute(self.agent.get(url), self.machine.as_deref());
+        if let Some(t) = token {
+            req = req.header("Authorization", format!("Bearer {t}"));
+        }
+        let mut resp = req.call().map_err(|e| e.to_string())?;
+        let code = resp.status().as_u16();
+        let body = resp
+            .body_mut()
+            .read_to_string()
+            .map_err(|e| e.to_string())?;
+        Ok((code, body))
+    }
 }
 
 pub fn run(flags: Flags, as_json: bool) -> u8 {
@@ -80,9 +97,10 @@ pub fn run(flags: Flags, as_json: bool) -> u8 {
         return e.code;
     }
     let agent = agent(Timeouts::Probe);
+    let http = Http::new(&agent, |k| std::env::var(k).ok());
 
     // 1. сервер: /health без аутентификации
-    let health = match get(&agent, &format!("{}/api/v1/health", url.value), None) {
+    let health = match http.get(&format!("{}/api/v1/health", url.value), None) {
         Ok((200, body)) => serde_json::from_str::<Value>(&body).ok(),
         Ok((code, _)) => {
             offline_client_line(as_json);
@@ -121,8 +139,7 @@ pub fn run(flags: Flags, as_json: bool) -> u8 {
         rep.print(as_json, Some(&e.msg));
         return e.code;
     };
-    match get(
-        &agent,
+    match http.get(
         &format!("{}/api/v1/spaces", rep.url.value),
         Some(&token.value),
     ) {
@@ -133,7 +150,7 @@ pub fn run(flags: Flags, as_json: bool) -> u8 {
             rep.pending = v["access_requests_pending"].as_u64();
             if let Some(Ok(s)) = &rep.sol {
                 rep.role = Some(solution_role(
-                    &agent,
+                    &http,
                     &rep.url.value,
                     &token.value,
                     &v,
@@ -141,7 +158,7 @@ pub fn run(flags: Flags, as_json: bool) -> u8 {
                 ));
                 rep.registry_name = registry_name(&v, s);
             }
-            rep.block = block_versions(&agent, &rep.url.value, &token.value, &cwd);
+            rep.block = block_versions(&http, &rep.url.value, &token.value, &cwd);
             rep.print(as_json, None);
             0
         }
@@ -161,13 +178,7 @@ pub fn run(flags: Flags, as_json: bool) -> u8 {
 }
 
 /// Роль пользователя в решении `guid`: из `/spaces`, иначе по ответу `/solutions/{guid}`.
-fn solution_role(
-    agent: &ureq::Agent,
-    url: &str,
-    token: &str,
-    spaces: &Value,
-    guid: &str,
-) -> String {
+fn solution_role(http: &Http<'_>, url: &str, token: &str, spaces: &Value, guid: &str) -> String {
     let found = spaces["spaces"]
         .as_array()
         .and_then(|l| l.iter().find(|s| s["agent_solution_id"] == guid));
@@ -178,11 +189,7 @@ fn solution_role(
             other => other.unwrap_or("?").to_string(),
         };
     }
-    match get(
-        agent,
-        &format!("{url}/api/v1/solutions/{guid}"),
-        Some(token),
-    ) {
+    match http.get(&format!("{url}/api/v1/solutions/{guid}"), Some(token)) {
         Ok((200, body)) => serde_json::from_str::<Value>(&body)
             .map(|v| str_of(&v["role"]))
             .unwrap_or_else(|_| "?".into()),
@@ -214,12 +221,15 @@ fn registry_name(spaces: &Value, s: &Solution) -> Option<String> {
 /// Версия блока ближайшего CLAUDE.local.md/CLAUDE.md/AGENTS.md (как у хука `session-start`) и
 /// версия сервера; сервер без `/agent-setup` (старый) — `None`.
 fn block_versions(
-    agent: &ureq::Agent,
+    http: &Http<'_>,
     url: &str,
     token: &str,
     cwd: &Path,
 ) -> Option<(Option<u32>, u32)> {
-    let (200, body) = get(agent, &format!("{url}/api/v1/agent-setup"), Some(token)).ok()? else {
+    let (200, body) = http
+        .get(&format!("{url}/api/v1/agent-setup"), Some(token))
+        .ok()?
+    else {
         return None;
     };
     let server = serde_json::from_str::<Value>(&body).ok()?["version"].as_u64()? as u32;
@@ -455,6 +465,59 @@ impl Report {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// M8.10 §11, D48: имя машины читается один раз за команду — при создании [`Http`]; оба
+    /// запроса несут его в `X-Zam-Machine`, а окружение после создания не читается.
+    #[test]
+    fn status_machine_name_once() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let mut machines = Vec::new();
+            for _ in 0..2 {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let mut machine = None;
+                loop {
+                    let mut line = String::new();
+                    r.read_line(&mut line).unwrap();
+                    let l = line.trim_end();
+                    if l.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = l.split_once(':')
+                        && k.eq_ignore_ascii_case("x-zam-machine")
+                    {
+                        machine = Some(v.trim().to_string());
+                    }
+                }
+                machines.push(machine);
+                s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                    .unwrap();
+            }
+            machines
+        });
+        let reads = std::cell::Cell::new(0usize);
+        let agent = agent(Timeouts::Probe);
+        let http = Http::new(&agent, |k| {
+            reads.set(reads.get() + 1);
+            (k == "ZAM_MACHINE").then(|| "stand-1".to_string())
+        });
+        let once = reads.get();
+        assert!(once >= 1, "имя прочитано при создании");
+        assert_eq!(
+            http.get(&format!("{url}/api/v1/health"), None),
+            Ok((200, "{}".to_string()))
+        );
+        assert_eq!(
+            http.get(&format!("{url}/api/v1/spaces"), Some("t")),
+            Ok((200, "{}".to_string()))
+        );
+        assert_eq!(reads.get(), once, "после создания окружение не читается");
+        let stand = Some("stand-1".to_string());
+        assert_eq!(server.join().unwrap(), [stand.clone(), stand]);
+    }
 
     /// Совет строки клиента: платформа с выпусками — `zam update`, без выпусков — «обновите
     /// вручную», как итог `zam update` на ней (M8.9, повторная проверка волны правок).

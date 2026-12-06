@@ -22,9 +22,62 @@
 //! **[решение исполнителя]**; Kimi Code — как у Codex ([`KIMI_MAX_BYTES`]: своего предела в
 //! документации нет, решение координатора M8). Длиннее — обрезка по последней целой строке и
 //! пометка.
+//!
+//! M8.10 §11, D50: действия «после вывода» ([`on_emitted`]) — то, что верно только когда вывод
+//! хука дошёл до агента (отметка «итог обновления показан»): выполняются после успешной записи
+//! stdout ([`emit_to`]) или записи в очередь Kimi Code ([`run_emitted`]); вывода нет или запись
+//! не удалась — отбрасываются ([`drop_emitted`]).
+use std::cell::RefCell;
+use std::io::Write;
+
 use serde_json::json;
 
 use super::Agent;
+
+/// Действие после вывода хука ([`on_emitted`]).
+type Emitted = Box<dyn FnOnce()>;
+
+thread_local! {
+    /// Действия после вывода, ждущие записи вывода. Свои у потока **[решение исполнителя
+    /// M8.10]**: вывод пишет поток хука, тот же, что строит его (`hook::run` → `handle`), а
+    /// модульные тесты параллельных потоков не видят чужих действий.
+    static EMITTED: RefCell<Vec<Emitted>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Выполнить `f` после того, как вывод хука записан (stdout или очередь Kimi Code), — не раньше
+/// (M8.10 §11, D50); вывод не записан — `f` не выполнится. Вызывать из потока хука.
+pub fn on_emitted(f: impl FnOnce() + 'static) {
+    EMITTED.with(|e| e.borrow_mut().push(Box::new(f)));
+}
+
+/// Вывод записан: выполнить действия [`on_emitted`] по порядку регистрации.
+pub fn run_emitted() {
+    let fs = EMITTED.with(|e| std::mem::take(&mut *e.borrow_mut()));
+    for f in fs {
+        f();
+    }
+}
+
+/// Вывода нет или он не записан: действия [`on_emitted`] отбросить.
+pub fn drop_emitted() {
+    EMITTED.with(|e| e.borrow_mut().clear());
+}
+
+/// Записать вывод `text` в `w` (stdout хука) и сбросить буфер: удалось — действия после вывода
+/// выполняются ([`run_emitted`]), `true`; текст пуст или запись не удалась — действия
+/// отбрасываются ([`drop_emitted`]), `false`.
+pub fn emit_to(w: &mut impl Write, text: &str) -> bool {
+    let written = !text.is_empty()
+        && w.write_all(text.as_bytes())
+            .and_then(|()| w.flush())
+            .is_ok();
+    if written {
+        run_emitted();
+    } else {
+        drop_emitted();
+    }
+    written
+}
 
 /// Предел текста для Claude Code, символов (§10.3).
 pub const CLAUDE_MAX_CHARS: usize = 9000;
