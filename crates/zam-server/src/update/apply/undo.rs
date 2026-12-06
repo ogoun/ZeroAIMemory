@@ -2,6 +2,12 @@
 //! M4): возврат службы без замены файлов, откат после замены (базы — копиями миграции новым
 //! бинарником, файлы — по описи, прежние юниты, запуск и `/health` прежней версии), итог после
 //! паники или сигнала. Сам откат сигналом не прерывается.
+//!
+//! **Смешанные файлы** (§9.2.1; волна исправлений M8.10, рецензия A Important 1). Копии прежних
+//! файлов сверяются до отката баз: повреждённая — не трогаются ни базы, ни файлы. Копия
+//! повреждена или возврат файлов не удался — служба не запускается, запись о намерении остаётся
+//! с шагом `units` ([`Helper::files_mixed`]): доводка при любом итоге задачи повторяет только
+//! возврат файлов и юниты (без повторного отката баз) и, пока он не удался, отвечает кодом 1.
 
 use std::panic::AssertUnwindSafe;
 use std::path::Path;
@@ -119,9 +125,11 @@ impl Helper<'_> {
         }
     }
 
-    /// Действия отката: остановка, базы (копии миграции этой задачи — новым бинарником), файлы по
-    /// описи, прежние юниты, запуск и `/health` прежней версии. Итог — (прежняя версия отвечает
-    /// или сервер не служба и файлы возвращены, заметки сбоев). Сигнал откат не прерывает.
+    /// Действия отката: остановка, сверка копий описи, базы (копии миграции этой задачи — новым
+    /// бинарником), файлы по описи, прежние юниты, запуск и `/health` прежней версии. Итог —
+    /// (прежняя версия отвечает или сервер не служба и файлы возвращены, заметки сбоев). Копия
+    /// повреждена — ни базы, ни файлы не трогаются; она или возврат файлов не удались — служба не
+    /// запускается, файлы смешаны ([`Self::files_mixed`]). Сигнал откат не прерывает.
     fn undo(&self, manifest: Option<&RollbackManifest>) -> (bool, Vec<String>) {
         self.progress().recovering = true;
         let mut notes = Vec::new();
@@ -131,19 +139,29 @@ impl Helper<'_> {
                 notes.push(format!("остановка: {e}"));
             }
         }
+        // сверка копий — до отката баз: при повреждённой базы уже были бы на прежней схеме, а
+        // файлы остались бы новыми
+        if let Some(m) = manifest
+            && let Err(e) = install::verify_copies(m)
+        {
+            self.files_mixed();
+            notes.push(format!("{e}; базы не откачены"));
+            notes.push(self.mixed_note());
+            return (false, notes);
+        }
         match self.rollback_dbs() {
             Ok(Some(line)) => self.log.line(&line),
             Ok(None) => {}
             Err(e) => notes.push(format!("базы не откачены: {e}")),
         }
-        let mut files_ok = true;
         if let Some(m) = manifest {
             match install::restore(m, &self.env.install_dir) {
                 Ok(()) => self.log.line("прежние файлы возвращены"),
                 Err(e) => {
-                    files_ok = false;
-                    self.progress().mixed = true;
+                    self.files_mixed();
                     notes.push(e.to_string());
+                    notes.push(self.mixed_note());
+                    return (false, notes);
                 }
             }
         }
@@ -151,13 +169,34 @@ impl Helper<'_> {
             notes.push(format!("прежние юниты: {e}"));
         }
         match self.start_prior() {
-            None => (files_ok, notes),
+            None => (true, notes),
             Some(Ok(())) => (true, notes),
             Some(Err(e)) => {
                 notes.push(e);
                 (false, notes)
             }
         }
+    }
+
+    /// Файлы установки могут быть смешаны (возврат по описи не удался или не начат: копия
+    /// повреждена, опись не разобрана, сбой посреди возврата): `Progress::mixed` — запись о
+    /// намерении остаётся после итога, её шаг — `units`: доводка при любом итоге задачи
+    /// повторит только возврат файлов и юниты, без повторного отката баз, и до удачного возврата
+    /// отвечает кодом 1 (юнит `-recover` и служба Windows сервер не запускают). Сбой записи шага —
+    /// строка журнала (запись остаётся с прежним шагом).
+    pub(super) fn files_mixed(&self) {
+        self.progress().mixed = true;
+        if let Err(e) = self.phase(Phase::Units) {
+            self.log.line(&e);
+        }
+    }
+
+    /// Заметка к причине: служба не запускается, файлы установки смешаны.
+    fn mixed_note(&self) -> String {
+        format!(
+            "служба не запущена: файлы установки могут быть смешаны — сервер не запускать,              восстановите комплект {} вручную или повторите доводку (update apply --recover)",
+            self.installed
+        )
     }
 
     /// С управлением службой — запуск и `/health` прежней версии (откат и доводка): `None` — не
@@ -227,6 +266,16 @@ impl Helper<'_> {
             .current_dir(&self.env.install_dir)
             .env_remove(TEST_VERSION_ENV)
             .stdin(Stdio::null());
+        // слой `ZAM_*` помощника, переданный вместо окружения процесса (тесты), — и дочернему
+        // откату: иначе он читал бы конфигурацию с `ZAM_*` окружения теста
+        if let Some(layer) = &self.env.layer {
+            for (k, _) in std::env::vars_os() {
+                if k.to_str().is_some_and(|k| k.starts_with("ZAM_")) {
+                    cmd.env_remove(k);
+                }
+            }
+            cmd.envs(layer.iter().map(|(k, v)| (k, v)));
+        }
         crate::service::prepare_child(&mut cmd);
         // от root базы открывает только владелец каталога данных (не root — `Env::load`); без
         // него от root — отказ
@@ -286,6 +335,8 @@ impl Helper<'_> {
             return Outcome::Refused(why);
         }
         let mut notes = Vec::new();
+        // возврат по описи начат: паника посреди него оставляет файлы смешанными
+        let restoring = std::cell::Cell::new(false);
         let tidy = std::panic::catch_unwind(AssertUnwindSafe(|| {
             let manifest = progress
                 .rollback_dir
@@ -295,7 +346,7 @@ impl Helper<'_> {
             if let Err(bad) = &manifest {
                 // опись не разобрана — файлы могут быть смешаны: служба не запускается, запись о
                 // намерении остаётся (раунд 1 рецензии T5, Minor 1)
-                self.progress().mixed = true;
+                self.files_mixed();
                 notes.push(format!(
                     "опись отката {bad}: прежние файлы не возвращены, файлы установки могут быть \
                      смешаны — сервер не запускать"
@@ -306,6 +357,7 @@ impl Helper<'_> {
                 let message = format!("откат {to} → {}: {why}", self.installed);
                 let _ = self.job().write(JobState::RollingBack, Some(message), None);
                 self.phase_rolling_back();
+                restoring.set(true);
                 let (ok, n) = self.undo(Some(&m));
                 notes.extend(n);
                 notes.push(if ok {
@@ -322,6 +374,10 @@ impl Helper<'_> {
         }));
         if tidy.is_err() {
             notes.push("сбой и при откате".into());
+            if restoring.get() {
+                self.files_mixed();
+                notes.push(self.mixed_note());
+            }
         }
         let e = format!("{why}{}", join_notes(&notes));
         self.log.line(&format!("failed: {e}"));

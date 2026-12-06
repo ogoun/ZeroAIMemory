@@ -99,6 +99,10 @@ pub(super) struct Env {
     /// Linux от root: владелец каталога данных — с его правами файловой системы помощник трогает
     /// `<data_dir>/update/` и метки каталога данных, от его имени — откат баз (`update::fsowner`).
     pub(super) owner: Option<Owner>,
+    /// Слой `ZAM_*`, переданный вместо окружения процесса (тесты, `execute_with_env`); `None` —
+    /// окружение процесса. Дочерний `zam-server rollback` получает тот же слой (волна
+    /// исправлений M8.10, рецензия A Minor 1).
+    pub(super) layer: Option<Vec<(String, String)>>,
 }
 
 impl Env {
@@ -131,6 +135,7 @@ impl Env {
             fsowner::check_root_owned(&install_dir)?;
             fsowner::check_root_owned(&install_dir.join(exe_name()))?;
         }
+        let layer = env.map(<[(String, String)]>::to_vec);
         let env: Vec<(String, String)> = match env {
             Some(e) => e.to_vec(),
             // `vars()` паникует на не-Unicode значении: такие переменные пропускаются
@@ -162,6 +167,7 @@ impl Env {
             update_dir,
             work,
             owner,
+            layer,
         })
     }
 

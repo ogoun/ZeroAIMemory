@@ -627,8 +627,9 @@ fn write_manifest(m: &RollbackManifest) -> Result<(), InstallError> {
 
 /// Опись v2: размер и SHA-256 каждой копии `replaced` сходятся с [`RollbackManifest::sums`]
 /// (суммы нет — тоже не сходится). Первая несошедшаяся копия — [`InstallError::Corrupt`] с её
-/// путём. Опись v1 — без сверки.
-fn verify_copies(manifest: &RollbackManifest) -> Result<(), InstallError> {
+/// путём. Опись v1 — без сверки. Откат помощника и доводка зовут сверку и до отката баз: копия
+/// повреждена — не трогаются ни базы, ни файлы (§9.2.1; волна исправлений M8.10).
+pub(crate) fn verify_copies(manifest: &RollbackManifest) -> Result<(), InstallError> {
     if manifest.format < MANIFEST_FORMAT {
         return Ok(());
     }

@@ -56,8 +56,21 @@ fn sidecar(dir: &Path) -> PathBuf {
     dir.join(format!("{}.test-version", exe_name()))
 }
 
+#[track_caller]
 fn read(p: &Path) -> String {
     std::fs::read_to_string(p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
+}
+
+/// Копия миграции «этой задачи»: `mtime` через час — не раньше начала помощника (M8.10 §9.2.2:
+/// `since` — часы помощника, а не `started_at` из `status.json`).
+fn fresh_bak(p: &Path) {
+    std::fs::write(p, b"not a db").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(p)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() + Duration::from_secs(3600))
+        .unwrap();
 }
 
 /// Каталог верхнего уровня комплекта версии `ver`.
@@ -1071,16 +1084,8 @@ fn apply_rollback_runs_db_rollback_for_fresh_copies() {
     std::fs::create_dir_all(&users).unwrap();
     // начало задачи — часы помощника (M8.10 §9.2.2), а не `started_at` из `status.json`: копии
     // этой задачи появились бы после старта помощника — здесь `mtime` в будущем
-    let future = std::time::SystemTime::now() + Duration::from_secs(3600);
-    for p in [users.join("u1.db.bak-v7"), st.data.join("system.db.bak-v3")] {
-        std::fs::write(&p, b"not a db").unwrap();
-        std::fs::File::options()
-            .write(true)
-            .open(&p)
-            .unwrap()
-            .set_modified(future)
-            .unwrap();
-    }
+    fresh_bak(&users.join("u1.db.bak-v7"));
+    fresh_bak(&st.data.join("system.db.bak-v3"));
     // копия прежней задачи: старше начала этой задачи
     let old = users.join("u2.db.bak-v5");
     std::fs::write(&old, b"old").unwrap();
@@ -1115,6 +1120,12 @@ fn apply_rollback_runs_db_rollback_for_fresh_copies() {
 
 /// S14 (Unix): команда отката баз — с `--config` помощника, номерами схем свежих копий и `--yes`,
 /// рабочий каталог — каталог установки, от пользователя процесса (не root — без смены uid).
+/// Копии этой задачи — `mtime` через час ([`fresh_bak`]); копия `u9.db.bak-v9`, записанная до
+/// старта помощника, — копия прежней задачи (граница §9.2.2: `since` — часы помощника, а не
+/// `started_at` из `status.json`): откат её не учитывает — `--to v7`, а не отказ «разных схем».
+/// Дочернему откату — тот же слой `ZAM_*`, что помощнику: у скрипта ровно `ZAM_UPDATE__CHECK` слоя,
+/// `ZAM_*` окружения теста (в CI — `ZAM_REQUIRE_ML`) нет (волна исправлений M8.10, рецензия A
+/// Minor 1).
 /// Новый «сервер» комплекта — сценарий `sh`: на `--version` называет версию (хвост — git-хэш,
 /// как у настоящего сервера: иное `zam_core::version::parse` не принимает, D01 M8.10 §11), на
 /// `rollback` записывает аргументы, uid/gid и рабочий каталог.
@@ -1126,8 +1137,8 @@ fn apply_db_rollback_command_line() {
     let out = st_root.join("rollback-call.txt");
     let script = format!(
         "#!/bin/sh\ncase \"$1\" in\n  --version) echo \"zam-server {NEW} (0123abcd)\" ;;\n  rollback) \
-         {{ echo \"argv: $*\"; echo \"uid: $(id -u) gid: $(id -g)\"; echo \"cwd: $(pwd -P)\"; }} > \
-         '{}' ;;\nesac\n",
+         {{ echo \"argv: $*\"; echo \"uid: $(id -u) gid: $(id -g)\"; echo \"cwd: $(pwd -P)\"; \
+         echo \"zam: $(env | grep '^ZAM_' | sort | tr '\\n' ' ')\"; }} > '{}' ;;\nesac\n",
         out.display()
     );
     gh.set_releases(vec![
@@ -1136,17 +1147,26 @@ fn apply_db_rollback_command_line() {
             .with_sums(),
     ]);
     let st = Stand::new("rollback-argv", &gh);
-    std::fs::create_dir_all(st.data.join("users")).unwrap();
-    std::fs::write(st.data.join("users").join("u1.db.bak-v7"), b"x").unwrap();
-    std::fs::write(st.data.join("system.db.bak-v3"), b"x").unwrap();
+    let users = st.data.join("users");
+    std::fs::create_dir_all(&users).unwrap();
+    // копия прежней задачи: до старта помощника
+    std::fs::write(users.join("u9.db.bak-v9"), b"x").unwrap();
+    fresh_bak(&users.join("u1.db.bak-v7"));
+    fresh_bak(&st.data.join("system.db.bak-v3"));
     let ctl = TestCtl::new(&st, NewStart::Crash);
     let health = st.health();
     st.request(NEW, json!({}));
     let mut args = st.args(Source::Request);
     args.start_timeout = Some(Duration::from_secs(2));
-    let got = apply::run_with_env(&args, Vec::new(), &ctl, &health);
+    // слой помощника — он же у дочернего отката, вместо `ZAM_*` окружения теста
+    let layer = vec![("ZAM_UPDATE__CHECK".to_string(), "false".to_string())];
+    let got = apply::run_with_env(&args, layer, &ctl, &health);
     let log = read(&st.update_dir().join(job::LOG_FILE));
     assert_eq!(got.state, JobState::RolledBack, "{got:?}\n{log}");
+    assert!(
+        log.contains("откат баз: zam-server rollback --to v7 --system v3: выполнен"),
+        "{log}"
+    );
     let call = read(&out);
     let id = |flag: &str| {
         let o = Command::new("id").arg(flag).output().unwrap();
@@ -1165,10 +1185,135 @@ fn apply_db_rollback_command_line() {
     );
     let cwd = std::fs::canonicalize(&st.install).unwrap();
     assert!(call.contains(&format!("cwd: {}", cwd.display())), "{call}");
-    assert!(log.contains("откат баз: zam-server rollback --to v7 --system v3: выполнен"));
+    assert!(
+        call.contains(
+            "zam: ZAM_UPDATE__CHECK=false 
+"
+        ),
+        "{call}"
+    );
     assert_eq!(read(&sidecar(&st.install)).trim(), OLD);
     ctl.kill();
     remove_stand(&st_root);
+}
+
+/// Волна исправлений M8.10 (рецензия A Important 1, §9.2.1): откат помощника с повреждённой
+/// копией прежнего файла (портится в остановке службы, с которой откат начинается) не трогает ни
+/// базы, ни файлы и службу не запускает: итог `failed` с причиной «повреждена» и «служба не
+/// запущена», прежняя версия не запускалась, файлы — новые, запись о намерении остаётся с шагом
+/// `units`; доводка — код 1.
+#[test]
+fn apply_rollback_corrupt_copy_no_start() {
+    let gh = FakeGithub::start();
+    gh.set_releases(vec![release(NEW)]);
+    let st = Stand::new("rollback-corrupt", &gh);
+    let users = st.data.join("users");
+    std::fs::create_dir_all(&users).unwrap();
+    fresh_bak(&users.join("u1.db.bak-v7"));
+    let mut ctl = TestCtl::new(&st, NewStart::Crash);
+    {
+        let (copy, version) = (
+            st.rollback().join("README-install.md"),
+            sidecar(&st.install),
+        );
+        // остановка после замены файлов (на месте новая версия) — начало отката
+        ctl.on_stop = Some(Box::new(move || {
+            if std::fs::read_to_string(&version).is_ok_and(|v| v.trim() == NEW) {
+                std::fs::write(&copy, b"tampered").unwrap();
+            }
+        }));
+    }
+    let health = st.health();
+    st.request(NEW, json!({}));
+    let mut args = st.args(Source::Request);
+    args.start_timeout = Some(Duration::from_secs(2));
+    let got = apply::run_with_env(&args, Vec::new(), &ctl, &health);
+    let log = read(&st.update_dir().join(job::LOG_FILE));
+    assert_eq!(got.state, JobState::Failed, "{got:?}\n{log}");
+    let e = got.error.clone().unwrap_or_default();
+    assert!(
+        e.contains("повреждена") && e.contains("служба не запущена"),
+        "{e}"
+    );
+    assert!(!log.contains("откат баз: zam-server rollback"), "{log}");
+    assert_eq!(
+        *ctl.started.lock().unwrap(),
+        vec![NEW],
+        "прежняя версия не запускалась"
+    );
+    assert_eq!(read(&sidecar(&st.install)).trim(), NEW, "файлы не тронуты");
+    let rec = match pending::read_pending(&st.work()) {
+        pending::Read::Trusted(p) => p,
+        other => panic!("{other:?}\n{log}"),
+    };
+    assert_eq!(rec.phase, Phase::Units);
+    let out = st.recover(false);
+    let (message, consistent) = recovered(&out);
+    assert!(!consistent, "{message}");
+    assert_eq!(out.exit_code(), 1);
+    ctl.kill();
+}
+
+/// Волна исправлений M8.10 (рецензия A Important 1, п. 4): паника в остановке службы после
+/// замены файлов — и снова в откате после неё (`abandon`): возврат по описи мог оборваться, итог
+/// `failed` «сбой и при откате», служба не запущена, запись о намерении остаётся с шагом `units`;
+/// доводка возвращает прежние файлы (код 0).
+#[test]
+fn apply_rollback_panic_marks_mixed() {
+    let gh = FakeGithub::start();
+    gh.set_releases(vec![release(NEW)]);
+    let st = Stand::new("rollback-panic", &gh);
+    let mut ctl = TestCtl::new(&st, NewStart::Crash);
+    {
+        let version = sidecar(&st.install);
+        ctl.on_stop = Some(Box::new(move || {
+            if std::fs::read_to_string(&version).is_ok_and(|v| v.trim() == NEW) {
+                panic!("тестовая служба: сбой остановки в откате");
+            }
+        }));
+    }
+    let health = st.health();
+    st.request(NEW, json!({}));
+    let mut args = st.args(Source::Request);
+    args.start_timeout = Some(Duration::from_secs(2));
+    let got = apply::run_with_env(&args, Vec::new(), &ctl, &health);
+    let log = read(&st.update_dir().join(job::LOG_FILE));
+    assert_eq!(
+        got.state,
+        JobState::Failed,
+        "{got:?}
+{log}"
+    );
+    let e = got.error.clone().unwrap_or_default();
+    assert!(
+        e.contains("сбой и при откате") && e.contains("служба не запущена"),
+        "{e}"
+    );
+    assert_eq!(
+        *ctl.started.lock().unwrap(),
+        vec![NEW],
+        "прежняя версия не запускалась"
+    );
+    let rec = match pending::read_pending(&st.work()) {
+        pending::Read::Trusted(p) => p,
+        other => panic!(
+            "{other:?}
+{log}"
+        ),
+    };
+    assert_eq!(rec.phase, Phase::Units);
+    let out = st.recover(false);
+    let (message, consistent) = recovered(&out);
+    assert!(
+        consistent,
+        "{message}
+{}",
+        st.log()
+    );
+    assert_eq!(out.exit_code(), 0);
+    assert_eq!(read(&sidecar(&st.install)).trim(), OLD);
+    assert!(!st.work().join(pending::PENDING_FILE).exists());
+    ctl.kill();
 }
 
 /// M8.10 §11, D28: консольная задача (`--to`) после итога прошлой: первая запись перечитывает
@@ -1230,7 +1375,16 @@ fn console_fresh_rereads_final_status() {
 /// прежняя версия запущена, итог `rolled_back` с причиной.
 #[test]
 fn foreign_job_mid_step_and_refresh_units_error() {
+    // шов действует на все тесты бинарника (`cargo test` гоняет их параллельно в одном
+    // процессе) — сброс и при падении теста (рецензия A, T3 Minor 10)
+    struct Beat;
+    impl Drop for Beat {
+        fn drop(&mut self) {
+            apply::BEAT_EVERY_MS.store(0, Ordering::SeqCst);
+        }
+    }
     apply::BEAT_EVERY_MS.store(20, Ordering::SeqCst);
+    let _beat = Beat;
     let gh = FakeGithub::start();
     gh.set_releases(vec![release(NEW)]);
 
@@ -1411,9 +1565,14 @@ impl Stand {
     /// Замена «как у помощника» без загрузки: маленький комплект [`NEW`] (exe — заглушка) поверх
     /// каталога установки с описью в `rollback-<OLD>`; итог — файлы после замены.
     fn replace_small(&self) -> BTreeMap<PathBuf, String> {
+        self.replace_small_exe("new exe")
+    }
+
+    /// [`Self::replace_small`] с телом exe `exe`; Unix — exe исполняемый (сценарий `sh`).
+    fn replace_small_exe(&self, exe: &str) -> BTreeMap<PathBuf, String> {
         let stage = self.root.join("stage-small");
         let files: Vec<PathBuf> = [
-            (exe_name().to_string(), "new exe".to_string()),
+            (exe_name().to_string(), exe.to_string()),
             (format!("{}.test-version", exe_name()), NEW.to_string()),
             ("README-install.md".into(), format!("readme {NEW}")),
             ("deploy/models.toml".into(), "models".into()),
@@ -1426,6 +1585,12 @@ impl Stand {
             PathBuf::from(rel)
         })
         .collect();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let exe = stage.join(exe_name());
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
         install::overlay(&stage, &files, &self.install, &self.rollback(), &|| false).unwrap();
         tree(&self.install)
     }
@@ -1527,35 +1692,49 @@ fn crash_after_k_files_recovers_bytewise() {
 }
 
 /// §9.2.3, строка «`starting` / не итоговый»: откат баз новым бинарником (копии миграции не
-/// раньше `pending.started_at`), возврат файлов побайтно; без `--restart` — `failed`.
+/// раньше `pending.started_at`), возврат файлов побайтно; без `--restart` — `failed`. Unix:
+/// «новый» exe — сценарий `sh`, откат баз им выполнен (аргументы — в файле). Windows: сценарий
+/// exe не заменит — проверяется только командная строка, а запуск заглушки ожидаемо не удаётся
+/// («базы не откачены»; рецензия A Minor 2).
 #[test]
 fn recover_in_starting_rolls_back_dbs() {
     let st = Stand::offline("recover-starting");
     let before = tree(&st.install);
-    let after = st.replace_small();
+    let out = st.root.join("recover-rollback-call.txt");
+    let script = format!(
+        "#!/bin/sh\ncase \"$1\" in\n  rollback) echo \"argv: $*\" > '{}' ;;\nesac\n",
+        out.display()
+    );
+    let after = st.replace_small_exe(&script);
     assert_ne!(after, before);
     let users = st.data.join("users");
     std::fs::create_dir_all(&users).unwrap();
-    let future = std::time::SystemTime::now() + Duration::from_secs(3600);
-    for p in [users.join("u1.db.bak-v7"), st.data.join("system.db.bak-v3")] {
-        std::fs::write(&p, b"not a db").unwrap();
-        std::fs::File::options()
-            .write(true)
-            .open(&p)
-            .unwrap()
-            .set_modified(future)
-            .unwrap();
-    }
+    fresh_bak(&users.join("u1.db.bak-v7"));
+    fresh_bak(&st.data.join("system.db.bak-v3"));
     pending::write_pending(&st.work(), &record(Phase::Starting, "job-s")).unwrap();
     job::write_status(&st.update_dir(), &job_status("job-s", JobState::Starting)).unwrap();
     let got = st.recover(false);
     let log = st.log();
     let (message, consistent) = recovered(&got);
     assert!(consistent, "{message}\n{log}");
-    assert!(
-        log.contains("откат баз: zam-server rollback --to v7 --system v3"),
-        "{log}"
-    );
+    let line = "откат баз: zam-server rollback --to v7 --system v3";
+    if cfg!(unix) {
+        assert!(log.contains(&format!("{line}: выполнен")), "{log}");
+        let call = read(&out);
+        assert!(
+            call.contains(&format!(
+                "argv: rollback --config {} --to v7 --system v3 --yes",
+                st.config.display()
+            )),
+            "{call}"
+        );
+    } else {
+        assert!(log.contains(line), "{log}");
+        assert!(
+            message.contains(&format!("базы не откачены: {line}")),
+            "{message}"
+        );
+    }
     assert_eq!(tree(&st.install), before);
     let s = job::read_status(&st.update_dir()).unwrap();
     assert_eq!(
@@ -1569,6 +1748,56 @@ fn recover_in_starting_rolls_back_dbs() {
             .contains("прежние файлы возвращены"),
         "{log}"
     );
+    assert!(!st.work().join(pending::PENDING_FILE).exists());
+}
+
+/// Волна исправлений M8.10 (рецензия A Important 1, §9.2.1): доводка `starting` с повреждённой
+/// копией прежнего файла — копии сверяются до отката баз: ни базы, ни файлы не тронуты, код 1,
+/// запись остаётся с шагом `units`. Повторная доводка — только возврат файлов (снова код 1, отката
+/// баз нет, а не «задача уже итоговая» с кодом 0); исправленная копия — файлы возвращены
+/// побайтно без отката баз, код 0, запись удалена.
+#[test]
+fn recover_corrupt_copy_keeps_dbs_and_files() {
+    let st = Stand::offline("recover-corrupt");
+    let before = tree(&st.install);
+    let after = st.replace_small();
+    let users = st.data.join("users");
+    std::fs::create_dir_all(&users).unwrap();
+    fresh_bak(&users.join("u1.db.bak-v7"));
+    let copy = st.rollback().join("README-install.md");
+    let good = std::fs::read(&copy).unwrap();
+    std::fs::write(&copy, b"tampered").unwrap();
+    pending::write_pending(&st.work(), &record(Phase::Starting, "job-c")).unwrap();
+    job::write_status(&st.update_dir(), &job_status("job-c", JobState::Starting)).unwrap();
+    for round in 0..2 {
+        let got = st.recover(false);
+        let log = st.log();
+        let (message, consistent) = recovered(&got);
+        assert!(!consistent, "{round}: {message}\n{log}");
+        assert_eq!(got.exit_code(), 1, "{round}");
+        assert!(message.contains("повреждена"), "{round}: {message}");
+        assert!(
+            !log.contains("откат баз: zam-server rollback"),
+            "{round}: {log}"
+        );
+        assert_eq!(tree(&st.install), after, "{round}");
+        let rec = match pending::read_pending(&st.work()) {
+            pending::Read::Trusted(p) => p,
+            other => panic!("{round}: {other:?}"),
+        };
+        assert_eq!(rec.phase, Phase::Units, "{round}");
+        let s = job::read_status(&st.update_dir()).unwrap();
+        assert_eq!((s.job.as_str(), s.state), ("job-c", JobState::Failed));
+    }
+    std::fs::write(&copy, good).unwrap();
+    let got = st.recover(false);
+    let log = st.log();
+    let (message, consistent) = recovered(&got);
+    assert!(consistent, "{message}\n{log}");
+    assert_eq!(got.exit_code(), 0);
+    assert!(message.contains("прежние файлы возвращены"), "{message}");
+    assert!(!log.contains("откат баз: zam-server rollback"), "{log}");
+    assert_eq!(tree(&st.install), before);
     assert!(!st.work().join(pending::PENDING_FILE).exists());
 }
 

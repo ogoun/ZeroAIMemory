@@ -250,7 +250,9 @@ async fn assert_busy_fast(a: &Api, j: &Value, took: Duration) {
 
 /// §3.1: у сервера модели 2 слота, ручной запуск держит ответ (фоновая полоса `max_parallel = 1`
 /// занята, на точке идёт одно обращение) — справка к запросу идёт сразу своей полосой и рядом
-/// с ночным: `outcome = ok` быстрее 3 с.
+/// с ночным: `outcome = ok` быстрее 10 с. Время — весь `POST /recall` с `deep` (поиск, затравка,
+/// эмбеддинг под нагрузкой параллельных тестов); заблокированная справка ждала бы срок полосы
+/// 30 с — 10 с их различают (волна исправлений M8.10, рецензия C Important 3: 3 с — флейк).
 #[tokio::test]
 async fn deep_not_blocked_by_manual_run() {
     let a = server("manual", |_| {}).await;
@@ -269,7 +271,7 @@ async fn deep_not_blocked_by_manual_run() {
     m.push(verdict());
     let (j, took) = deep(&a, "s-manual").await;
     assert_eq!(j["preprocess"]["outcome"], "ok", "{j}");
-    assert!(took < Duration::from_secs(3), "{took:?}");
+    assert!(took < Duration::from_secs(10), "{took:?}");
     assert_eq!(j["preprocess"]["steps"], 1, "{j}");
     gate.open();
     let done = tokio::time::timeout(Duration::from_secs(20), run).await;
