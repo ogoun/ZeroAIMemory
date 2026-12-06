@@ -3,7 +3,7 @@
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use jiff::{Span, Timestamp};
+use jiff::{SignedDuration, Span, Timestamp};
 use rand::TryRngCore;
 use rand::rngs::OsRng;
 use rusqlite::types::{FromSql, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
@@ -68,8 +68,14 @@ pub struct SkippedIndex {
     pub skipped_at: Timestamp,
 }
 
-/// Срок жизни веб-сессии.
-const SESSION_TTL_HOURS: i64 = 12;
+/// Срок простоя веб-сессии WebUI (M8.10 §17.6б п. 2): сессия кончается после 7 суток без запросов.
+pub const SESSION_IDLE: SignedDuration = SignedDuration::from_hours(7 * 24);
+/// Абсолютный предел веб-сессии от входа (30 суток): продление его не превышает. Его же берёт
+/// `Max-Age` cookie сессии (`zam-server`, `auth/admin.rs`).
+pub const SESSION_MAX: SignedDuration = SignedDuration::from_hours(30 * 24);
+/// Продление срока веб-сессии ([`SystemStore::get_web_session`]) — не чаще раза в 10 мин на
+/// сессию, по образцу `LAST_USED_THROTTLE_SECS` у токенов.
+pub const SESSION_RENEW_EVERY: SignedDuration = SignedDuration::from_mins(10);
 /// Не чаще одного обновления `last_used_at`/`last_ip` на токен.
 const LAST_USED_THROTTLE_SECS: i64 = 60;
 
@@ -284,6 +290,28 @@ fn random_b64() -> String {
         .try_fill_bytes(&mut b)
         .expect("источник случайности ОС");
     URL_SAFE_NO_PAD.encode(b)
+}
+
+/// Новый срок живой веб-сессии при запросе в `now` (M8.10 §17.6б п. 2):
+/// `min(now + SESSION_IDLE, created_at + SESSION_MAX)`, если с прошлого продления прошло не
+/// меньше [`SESSION_RENEW_EVERY`] и срок от этого растёт; иначе `None`. Момент прошлого
+/// продления — `expires_at - SESSION_IDLE` (у сессии прежнего выпуска, 12 ч от входа, он в
+/// прошлом дальше, чем на 10 мин: продлевается первым же запросом). Истёкшую сессию
+/// (`expires_at <= now`) не продлевает; дальше `created_at + SESSION_MAX` — никогда.
+pub(crate) fn renewed_expiry(
+    created_at: Timestamp,
+    expires_at: Timestamp,
+    now: Timestamp,
+) -> Option<Timestamp> {
+    if expires_at <= now {
+        return None;
+    }
+    let idle = now.checked_add(SESSION_IDLE).ok()?;
+    if idle.duration_since(expires_at) < SESSION_RENEW_EVERY {
+        return None;
+    }
+    let next = idle.min(created_at.checked_add(SESSION_MAX).ok()?);
+    (next > expires_at).then_some(next)
 }
 
 /// Пишет запись аудита в транзакции вызывающего (действие и его аудит — атомарно).
@@ -762,8 +790,9 @@ impl SystemStore {
         self.db
             .write(move |tx| {
                 let now = crate::time::now();
+                // простой меньше абсолютного предела: срок новой сессии — `now + SESSION_IDLE`
                 let exp = now
-                    .checked_add(Span::new().hours(SESSION_TTL_HOURS))
+                    .checked_add(SESSION_IDLE)
                     .map_err(|e| StoreError::Corrupt(e.to_string()))?;
                 tx.execute(
                     "DELETE FROM web_sessions WHERE expires_at <= ?1",
@@ -780,7 +809,10 @@ impl SystemStore {
         Ok((id, csrf))
     }
 
-    /// Живая сессия по открытому id; просроченная удаляется и не возвращается.
+    /// Живая сессия по открытому id; просроченная удаляется и не возвращается. Живой сдвигается
+    /// срок (M8.10 §17.6б п. 2): `expires_at = min(now + SESSION_IDLE, created_at + SESSION_MAX)`
+    /// не чаще раза в [`SESSION_RENEW_EVERY`] (правило — `renewed_expiry`). Сессии прежних
+    /// выпусков (12 ч от входа) продлеваются им же с первого запроса: схема не менялась.
     pub async fn get_web_session(&self, id: &str) -> Result<Option<WebSession>, StoreError> {
         let key = hash_token(id);
         let k = key.clone();
@@ -804,8 +836,33 @@ impl SystemStore {
                 .optional()?)
             })
             .await?;
+        let now = crate::time::now();
         match row {
-            Some(ws) if ws.expires_at > crate::time::now() => Ok(Some(ws)),
+            Some(mut ws) if ws.expires_at > now => {
+                let Some(next) = renewed_expiry(ws.created_at, ws.expires_at, now) else {
+                    return Ok(Some(ws));
+                };
+                let (at, to) = (fmt_ts(now), fmt_ts(next));
+                // только живая строка и только вперёд: истёкшую не воскрешает, удалённую (выход,
+                // смена пароля) не создаёт, срок не укорачивает (параллельный запрос)
+                let renewed = self
+                    .db
+                    .write(move |tx| {
+                        Ok(tx.execute(
+                            "UPDATE web_sessions SET expires_at = ?2
+                             WHERE id = ?1 AND expires_at > ?3 AND expires_at < ?2",
+                            params![key, to, at],
+                        )?)
+                    })
+                    .await;
+                match renewed {
+                    Ok(1) => ws.expires_at = next,
+                    Ok(_) => {}
+                    // сбой продления не отклоняет живую сессию: прежний срок ещё не прошёл
+                    Err(e) => tracing::warn!(error = %e, "продление веб-сессии не записано"),
+                }
+                Ok(Some(ws))
+            }
             Some(_) => {
                 self.db
                     .write(move |tx| {

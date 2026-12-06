@@ -1024,6 +1024,16 @@ fn problem(mut resp: Response<Body>) -> CliError {
         .and_then(|v| v.to_str().ok())
         .map(|v| format!("; повторите через {} с", v.trim()))
         .unwrap_or_default();
+    // ответ сервера памяти — problem+json (RFC 9457); иной 401 — от промежуточного узла
+    let problem_json = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            v.trim_start()
+                .to_ascii_lowercase()
+                .starts_with("application/problem+json")
+        });
     let text = resp
         .body_mut()
         .with_config()
@@ -1050,7 +1060,7 @@ fn problem(mut resp: Response<Body>) -> CliError {
             .and_then(Value::as_str)
             == Some(TOKEN_SCOPE_PROBLEM);
     let msg = match status {
-        401 => "токен отклонён сервером".to_string(),
+        401 => unauthorized_text(problem_json, v.as_ref()),
         // область токена (M8.2 §1.4): что не так — `detail` сервера, что делать — совет
         403 if scope => format!("{detail}; {TOKEN_SCOPE_ADVICE} (HTTP 403)"),
         _ => format!("{detail} (HTTP {status}{retry})"),
@@ -1063,6 +1073,23 @@ fn problem(mut resp: Response<Body>) -> CliError {
         _ => v = Some(serde_json::json!({ "status": status })),
     }
     CliError::with_problem(code, msg, v)
+}
+
+/// Текст 401 (M8.10 §17.6б п. 7): ответ сервера памяти (`application/problem+json`, тело `p`) —
+/// токен не принят, с текстом сервера; иной 401 — не от сервера памяти (прокси, шлюз): проверить
+/// адрес. Текст сервера — `detail` problem, без него — `title`: у 401 сервера `title` — фраза
+/// статуса «Unauthorized», пояснение — в `detail`, как у прочих отказов **[решение исполнителя
+/// M8.10]**.
+fn unauthorized_text(problem_json: bool, p: Option<&Value>) -> String {
+    if !problem_json {
+        return "ответ 401 не от сервера памяти (промежуточный узел?) — проверьте адрес сервера"
+            .into();
+    }
+    let field = |k: &str| p.and_then(|p| p.get(k)).and_then(Value::as_str);
+    let said = field("detail")
+        .or_else(|| field("title"))
+        .unwrap_or("Unauthorized");
+    format!("сервер памяти не принял токен: {said}; проверьте токен — zam status")
 }
 
 /// Сетевая ошибка запроса к серверу `base` (ответа нет) мимо [`Client`]: этап попытки неизвестен
@@ -1274,6 +1301,50 @@ mod tests {
         assert!(!CliError::with_problem(EXIT_UNREACHABLE, "x (HTTP 500)", status).is_network());
         assert!(!CliError::new(EXIT_UNREACHABLE, "ответ сервера не JSON").is_network());
         assert!(!CliError::unsent().is_network());
+    }
+
+    /// M8.10 §17.6б п. 7: 401 сервера памяти (`application/problem+json`) — «сервер памяти не
+    /// принял токен: <текст сервера>; проверьте токен — zam status»; 401 не problem+json
+    /// (промежуточный узел, страница HTML) — «ответ 401 не от сервера памяти …». Код — прежний
+    /// `EXIT_TOKEN`, статус — в `problem`.
+    #[test]
+    fn client_401_foreign_vs_server_text() {
+        let resp = |ct: &str, body: &str| {
+            ureq::http::Response::builder()
+                .status(401)
+                .header("content-type", ct)
+                .body(ureq::Body::builder().mime_type(ct).data(body))
+                .unwrap()
+        };
+        let server = problem(resp(
+            "application/problem+json",
+            r#"{"type":"about:blank","title":"Unauthorized","status":401,"detail":"требуется аутентификация"}"#,
+        ));
+        assert_eq!(
+            server.msg,
+            "сервер памяти не принял токен: требуется аутентификация; проверьте токен — zam status"
+        );
+        assert_eq!(server.code, EXIT_TOKEN);
+        assert_eq!(server.http_status(), Some(401));
+        // problem+json без `detail` — `title`
+        let titled = problem(resp(
+            "application/problem+json",
+            r#"{"type":"about:blank","title":"Unauthorized","status":401}"#,
+        ));
+        assert_eq!(
+            titled.msg,
+            "сервер памяти не принял токен: Unauthorized; проверьте токен — zam status"
+        );
+        let foreign = problem(resp(
+            "text/html; charset=utf-8",
+            "<html><body>401 Authorization Required</body></html>",
+        ));
+        assert_eq!(
+            foreign.msg,
+            "ответ 401 не от сервера памяти (промежуточный узел?) — проверьте адрес сервера"
+        );
+        assert_eq!(foreign.code, EXIT_TOKEN);
+        assert_eq!(foreign.http_status(), Some(401));
     }
 
     /// Задача 17b-http: срок клиента хуков — абсолютный, один на все запросы. Сервер принял

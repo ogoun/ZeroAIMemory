@@ -16,9 +16,6 @@ use super::{Client, Principal, SESSION_COOKIE, Session, ct_eq};
 use crate::app::AppState;
 use crate::error::ApiError;
 
-/// Срок cookie совпадает со сроком веб-сессии в `system.db` (12 ч).
-const SESSION_MAX_AGE_S: i64 = 12 * 3600;
-
 #[derive(Deserialize)]
 struct LoginReq {
     login: String,
@@ -47,13 +44,15 @@ pub(crate) fn verify(hash: &str, password: &str) -> bool {
     })
 }
 
-/// Ответ успешного входа: 200 `{csrf}` + `Set-Cookie` сессии, без кэширования.
+/// Ответ успешного входа: 200 `{csrf}` + `Set-Cookie` сессии, без кэширования. `Max-Age` cookie —
+/// абсолютный предел сессии `zam_store::system::SESSION_MAX` (30 суток, M8.10 §17.6б п. 2): срок
+/// простоя решает сервер (`system.db`), `Set-Cookie` на каждом запросе не нужен.
 pub(crate) fn session_response(st: &AppState, sid: String, csrf: String, https: bool) -> Response {
     let mut resp = (StatusCode::OK, Json(json!({ "csrf": csrf }))).into_response();
     let h = resp.headers_mut();
     h.insert(
         header::SET_COOKIE,
-        session_cookie(st, sid, SESSION_MAX_AGE_S, https),
+        session_cookie(st, sid, zam_store::system::SESSION_MAX.as_secs(), https),
     );
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     resp
@@ -151,9 +150,10 @@ pub async fn logout(
 }
 
 /// `GET /auth/me` → `{kind: "admin"|"user", user_id, name, login, must_change_password,
-/// csrf}` по живой cookie-сессии (восстановление после F5; доступен и до обязательной смены
-/// пароля). `name` — имя пользователя базы, `login` — чем входили (у администратора — логин
-/// из конфигурации). Сессия WebUI всегда пишет как человек (§7.5, §11.4).
+/// csrf}` по живой cookie-сессии (восстановление после F5 и CSRF вкладки после 403
+/// `/problems/csrf`; доступен и до обязательной смены пароля). `name` — имя пользователя базы,
+/// `login` — чем входили (у администратора — логин из конфигурации). Сессия WebUI всегда пишет
+/// как человек (§7.5, §11.4).
 pub async fn me(
     State(st): State<AppState>,
     s: Session,
