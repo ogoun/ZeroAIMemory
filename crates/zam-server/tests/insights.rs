@@ -1602,3 +1602,153 @@ async fn similar_finds_paraphrase_of_rule_and_insight() {
         r.text()
     );
 }
+
+// ---- M8.10 §17.6: замещение insight без `data` ----
+
+impl W {
+    /// `POST /entries/{id}/supersede` токеном владельца.
+    async fn supersede(&self, id: &str, body: Value) -> Resp {
+        self.req(
+            &self.a_tok,
+            Method::POST,
+            &format!("/api/v1/entries/{id}/supersede"),
+            Some(body),
+        )
+        .await
+    }
+}
+
+/// Предупреждения `data_not_carried` новой записи ответа замещения.
+fn not_carried(j: &Value) -> Vec<String> {
+    j["entry"]["warnings"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|w| w.starts_with("data_not_carried"))
+        .map(str::to_string)
+        .collect()
+}
+
+/// Тело без `data` (и `data: null`) — вид замещаемой записи, 201 (было 422 «data.kind: …»);
+/// других полей `data` у прежней нет — без предупреждения.
+#[tokio::test]
+async fn supersede_without_data_inherits_kind() {
+    let w = world("supersede-no-data", false).await;
+    let old = w
+        .created(insight("Сборка падает на кэше", "Чистить кэш."))
+        .await;
+    let r = w
+        .supersede(
+            &id_of(&old),
+            json!({"title": "Сборка падает на кэше версии 2", "body": "Чистить кэш и lock."}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    let j = r.json();
+    assert_eq!(j["entry"]["data"]["kind"], "gotcha", "{j}");
+    assert!(not_carried(&j).is_empty(), "{j}");
+    let r = w
+        .supersede(
+            &id_of(&j["entry"]),
+            json!({"title": "Сборка падает на кэше версии 3", "data": null}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    assert_eq!(r.json()["entry"]["data"]["kind"], "gotcha", "{}", r.text());
+}
+
+/// `data` без `kind` (только `experiment`) — вид прежней записи, своё `experiment` — из тела;
+/// поле прежней, переданное в теле, предупреждения не даёт.
+#[tokio::test]
+async fn supersede_data_without_kind_inherits() {
+    let w = world("supersede-data-no-kind", false).await;
+    let old = w
+        .created(json!({"kind": "insight", "title": "Замер кэша", "body": "Кэш ускоряет.",
+                        "data": {"kind": "experiment",
+                                 "experiment": {"hypothesis": "кэш ускоряет", "result": "confirmed"}}}))
+        .await;
+    let r = w
+        .supersede(
+            &id_of(&old),
+            json!({"title": "Замер кэша, повтор", "body": "Не ускоряет.",
+                   "data": {"experiment": {"hypothesis": "кэш ускоряет", "result": "refuted"}}}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    let j = r.json();
+    assert_eq!(j["entry"]["data"]["kind"], "experiment", "{j}");
+    assert_eq!(j["entry"]["data"]["experiment"]["result"], "refuted", "{j}");
+    assert!(not_carried(&j).is_empty(), "{j}");
+}
+
+/// Уверенность не наследуется: `theorem` агента без `data.evidence` — 422 `evidence-required`
+/// и при виде из прежней записи; с доказательством — 201.
+#[tokio::test]
+async fn supersede_theorem_still_needs_evidence() {
+    let w = world("supersede-theorem", false).await;
+    let old = w
+        .created(insight("Порт занят", "Служба держит порт."))
+        .await;
+    let r = w
+        .supersede(
+            &id_of(&old),
+            json!({"title": "Порт занят службой", "certainty": "theorem"}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.text());
+    assert_eq!(r.json()["code"], "evidence-required", "{}", r.text());
+    let r = w
+        .supersede(
+            &id_of(&old),
+            json!({"title": "Порт занят службой", "certainty": "theorem",
+                   "data": {"evidence": {"checked": "порт 7700", "method": "netstat",
+                                         "result": "занят службой"}}}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    let j = r.json();
+    assert_eq!(j["entry"]["data"]["kind"], "gotcha", "{j}");
+    assert_eq!(j["entry"]["certainty"], "theorem", "{j}");
+}
+
+/// Решение без `data` в теле: вид `decision` взят, `data.decision` прежней ревизии не
+/// перенесено — `warnings: ["data_not_carried: decision"]`.
+#[tokio::test]
+async fn supersede_decision_warns_data_not_carried() {
+    let w = world("supersede-decision", false).await;
+    let old = w
+        .created(
+            json!({"kind": "insight", "title": "Кэш — SQLite", "body": "Выбрали SQLite.",
+                        "data": {"kind": "decision",
+                                 "decision": {"options": ["Redis"], "chosen": "SQLite",
+                                              "rationale": "без службы", "decided_by": "agent"}}}),
+        )
+        .await;
+    let r = w
+        .supersede(
+            &id_of(&old),
+            json!({"title": "Кэш — SQLite в WAL", "body": "Выбрали SQLite в WAL."}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    let j = r.json();
+    assert_eq!(j["entry"]["data"]["kind"], "decision", "{j}");
+    assert!(j["entry"]["data"].get("decision").is_none(), "{j}");
+    assert_eq!(not_carried(&j), ["data_not_carried: decision"], "{j}");
+}
+
+/// Термин без `data` — как раньше: определение не угадать, 422.
+#[tokio::test]
+async fn supersede_term_unchanged() {
+    let w = world("supersede-term", false).await;
+    let old = w
+        .created(json!({"kind": "term", "title": "Дайджест",
+                        "data": {"definition": "Сводка памяти на старте сессии."}}))
+        .await;
+    let r = w
+        .supersede(&id_of(&old), json!({"title": "Дайджест старта"}))
+        .await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.text());
+    assert!(r.text().contains("definition"), "{}", r.text());
+}

@@ -1171,9 +1171,43 @@ fn live_insight(p: &Principal, sc: &EntryScope) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// Предупреждение замещения insight, взявшего вид прежней записи (M8.10 §17.6): поля её `data`,
+/// кроме `kind`, которых нет в теле, не перенесены — `data_not_carried: decision, experiment`.
+pub const DATA_NOT_CARRIED: &str = "data_not_carried";
+
+/// Вид замещающего insight (M8.10 §17.6): тело без `data` (или `data: null`) или без `data.kind`
+/// берёт `kind` замещаемой записи `old` — как CLI `zam insight supersede` без `--kind` и как
+/// `changelog` без вида (M8.3): лишний ход агента на 422 дороже. Остальное `data` прежней
+/// ревизии не переносится (`decided_by: human` перешёл бы к записи агента, `evidence`
+/// подтверждала бы чужой текст; уверенность не наследуется — `theorem` без `data.evidence` —
+/// 422, как раньше) **[решение исполнителя M8.10]**: возвращаются имена таких полей, которых нет
+/// в теле. Вид в теле есть или у прежней записи его нет — `data` без изменений, пусто.
+fn inherit_kind(data: &mut Value, old: &Value) -> Vec<String> {
+    if data.is_null() {
+        *data = empty_object();
+    }
+    let (Some(o), Some(kind)) = (
+        data.as_object_mut(),
+        old.get("kind").filter(|k| k.is_string()),
+    ) else {
+        return Vec::new();
+    };
+    if o.get("kind").is_some_and(|k| !k.is_null()) {
+        return Vec::new();
+    }
+    o.insert("kind".into(), kind.clone());
+    old.as_object()
+        .into_iter()
+        .flat_map(|m| m.iter())
+        .filter(|(k, v)| *k != "kind" && !v.is_null() && !o.contains_key(k.as_str()))
+        .map(|(k, _)| k.clone())
+        .collect()
+}
+
 /// `POST /entries/{id}/supersede {новая запись}` → 201 `{entry, superseded}` (повтор по
 /// `Idempotency-Key` — 200); старая — `superseded`, новая — со ссылкой на неё; ничего не
-/// удаляется. Уже `superseded`/`retracted` → 409. Аудит `entry.supersede`.
+/// удаляется. Уже `superseded`/`retracted` → 409. Аудит `entry.supersede`. Insight без `data.kind`
+/// — вид прежней записи ([`inherit_kind`], M8.10 §17.6).
 pub async fn supersede(
     State(st): State<AppState>,
     p: Principal,
@@ -1205,6 +1239,13 @@ pub async fn supersede(
     }
     let (mut req, (kept, from)) = restore_for(&st, &sc.db, &p, &sc.entry, rev, req).await?;
     let kind = sc.entry.kind;
+    // insight без `data` или без `data.kind` — вид замещаемой записи (M8.10 §17.6); прочее её
+    // `data` не переносится — предупреждением
+    let not_carried = if kind == EntryKind::Insight {
+        inherit_kind(&mut req.data, &sc.entry.data)
+    } else {
+        Vec::new()
+    };
     let triggers = check_request(&st, &mut req, kind)?;
     let raw_links = req.links.take().unwrap_or_default();
     let links = insight_links(
@@ -1247,6 +1288,12 @@ pub async fn supersede(
     if kind == EntryKind::Insight {
         let w = alias_warnings(&st, &sc.db, sc.space.id, &n.title, &n.body).await?;
         attach_warnings(&mut entry, w);
+        if !not_carried.is_empty() {
+            attach_warnings(
+                &mut entry,
+                vec![format!("{DATA_NOT_CARRIED}: {}", not_carried.join(", "))],
+            );
+        }
         if !repeat {
             attach_decision_warnings(
                 &st,
@@ -1340,6 +1387,29 @@ pub async fn retract(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// M8.10 §17.6: вид — из прежней записи, если в теле его нет; поля прежней, не переданные
+    /// телом, — в списке «не перенесено»; вид в теле — `data` без изменений.
+    #[test]
+    fn inherit_kind_cases() {
+        let old = json!({"kind": "decision", "decision": {"chosen": "a"}, "evidence": null});
+        let mut d = Value::Null;
+        assert_eq!(inherit_kind(&mut d, &old), ["decision"]);
+        assert_eq!(d, json!({"kind": "decision"}));
+        let mut d = json!({"decision": {"chosen": "b"}});
+        assert!(inherit_kind(&mut d, &old).is_empty());
+        assert_eq!(d["kind"], "decision");
+        let mut d = json!({"kind": "gotcha"});
+        assert!(inherit_kind(&mut d, &old).is_empty());
+        assert_eq!(d, json!({"kind": "gotcha"}));
+        let mut d = json!({"kind": null});
+        assert_eq!(inherit_kind(&mut d, &old), ["decision"]);
+        assert_eq!(d["kind"], "decision");
+        // у прежней вида нет — тело как есть (422 «data.kind» — у check_insight_data)
+        let mut d = json!({});
+        assert!(inherit_kind(&mut d, &json!({})).is_empty());
+        assert_eq!(d, json!({}));
+    }
 
     #[test]
     fn insight_data_rules() {

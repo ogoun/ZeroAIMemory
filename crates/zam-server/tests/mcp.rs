@@ -6591,3 +6591,49 @@ async fn cache_put_scope_same_rules() {
     .await;
     assert!(o.text.contains("c_"), "{}", o.text);
 }
+
+/// M8.10 §17.6: `supersede` insight без `data` — запись создана с видом прежней (было 422
+/// «data.kind: …»); у решения `data.decision` не перенесено — строка предупреждения в ответе.
+#[tokio::test]
+async fn update_entry_supersede_without_data() {
+    let a = api("mcp-supersede-no-data", |_| {}).await;
+    let o = ok(
+        &a,
+        &a.token,
+        &sess(),
+        "memory_log",
+        json!({"kind": "insight", "title": "Очередь — SQLite", "body": "Выбрали SQLite.",
+               "data": {"kind": "decision",
+                        "decision": {"options": ["Redis"], "chosen": "SQLite",
+                                     "rationale": "без службы", "decided_by": "agent"}}}),
+    )
+    .await;
+    let old = ref_id(&o, "i");
+    let o = ok(
+        &a,
+        &a.token,
+        &sess(),
+        "memory_update_entry",
+        json!({"id": format!("i:{old}"), "action": "supersede", "rev": 1,
+               "title": "Очередь — SQLite в WAL", "body": "Выбрали SQLite в WAL."}),
+    )
+    .await;
+    assert!(o.text.starts_with("Новая i:"), "{}", o.text);
+    assert!(
+        o.text.contains(
+            "warning: вид взят из прежней записи; data.decision не перенесены — передайте их, \
+             если они те же"
+        ),
+        "{}",
+        o.text
+    );
+    assert!(!o.text.contains("data_not_carried"), "{}", o.text);
+    let new = ref_id(&o, "i");
+    assert_ne!(new, old, "{}", o.text);
+    let e = a
+        .t(Method::GET, &format!("/api/v1/entries/{new}"), None)
+        .await
+        .json();
+    assert_eq!(e["data"]["kind"], "decision", "{e}");
+    assert_eq!(e["supersedes_id"], json!(old), "{e}");
+}

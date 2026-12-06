@@ -1177,16 +1177,39 @@ fn done(f: Fmt, reply: &Reply, md: impl FnOnce(&Value) -> String) -> Res {
     })
 }
 
+/// Текст предупреждения ответа для агента: `data_not_carried: decision, experiment` замещения
+/// insight (M8.10 §17.6) — строкой «вид взят из прежней записи; data.decision, data.experiment
+/// не перенесены — передайте их, если они те же»; прочие — как есть.
+fn warning_text(x: &Value) -> String {
+    let Some(s) = x.as_str() else {
+        return x.to_string();
+    };
+    match s
+        .strip_prefix(crate::api::insights::DATA_NOT_CARRIED)
+        .and_then(|r| r.strip_prefix(": "))
+    {
+        Some(fields) => {
+            let fields: Vec<String> = fields
+                .split(", ")
+                .filter(|f| !f.is_empty())
+                .map(|f| format!("data.{f}"))
+                .collect();
+            format!(
+                "вид взят из прежней записи; {} не перенесены — передайте их, если они те же",
+                fields.join(", ")
+            )
+        }
+        None => s.to_string(),
+    }
+}
+
 /// Строки `> warning: …` по массиву `warnings` ответа.
 fn warnings_md(v: &Value) -> String {
     v["warnings"]
         .as_array()
         .map(|w| {
             w.iter()
-                .map(|x| match x.as_str() {
-                    Some(s) => format!("\n> warning: {s}"),
-                    None => format!("\n> warning: {x}"),
-                })
+                .map(|x| format!("\n> warning: {}", warning_text(x)))
                 .collect()
         })
         .unwrap_or_default()
@@ -1197,11 +1220,7 @@ fn warnings_md(v: &Value) -> String {
 fn warnings_inline(v: &Value) -> String {
     let items: Vec<String> = v["warnings"]
         .as_array()
-        .map(|w| {
-            w.iter()
-                .map(|x| x.as_str().map_or_else(|| x.to_string(), str::to_string))
-                .collect()
-        })
+        .map(|w| w.iter().map(warning_text).collect())
         .unwrap_or_default();
     if items.is_empty() {
         String::new()
