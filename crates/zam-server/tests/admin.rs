@@ -636,3 +636,332 @@ async fn admin_routes_reject_tokens_and_anonymous() {
         .unwrap();
     assert_eq!(r.status(), StatusCode::FORBIDDEN);
 }
+
+// ---- M8.10 §17.5: справка локальной модели по умолчанию ----
+
+const ADMIN_SETTINGS: &str = "/api/v1/admin/settings";
+const PRE_DEFAULT_KEY: &str = "preprocess.default_enabled";
+
+impl Ctx {
+    /// Сессия WebUI пользователя `name` (пароль сменён — вход без требования смены).
+    async fn user_session(&self, name: &str) -> (String, String) {
+        let uid = self.create(name).await["user"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let first = format!("{name}-first-pass");
+        let (s, j) = self
+            .call(
+                Method::POST,
+                &format!("/api/v1/admin/users/{uid}/password"),
+                Some(json!({ "password": first })),
+            )
+            .await;
+        assert_eq!(s, StatusCode::OK, "{j}");
+        let login = |pw: String| {
+            Request::post("/api/v1/auth/login")
+                .body(Body::from(
+                    json!({"login": name, "password": pw}).to_string(),
+                ))
+                .unwrap()
+        };
+        let r = self
+            .app
+            .clone()
+            .oneshot(login(first.clone()))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let cookie = r.headers()[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+        let csrf = json_of(r).await["csrf"].as_str().unwrap().to_string();
+        let second = format!("{name}-second-pass");
+        let r = self
+            .app
+            .clone()
+            .oneshot(
+                Request::post("/api/v1/auth/password")
+                    .header(header::COOKIE, &cookie)
+                    .header("x-csrf-token", &csrf)
+                    .body(Body::from(json!({"old": first, "new": second}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::NO_CONTENT);
+        let r = self.app.clone().oneshot(login(second)).await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let cookie = r.headers()[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+        let csrf = json_of(r).await["csrf"].as_str().unwrap().to_string();
+        (cookie, csrf)
+    }
+
+    /// Запрос с сессией `(cookie, csrf)`.
+    async fn call_as(
+        &self,
+        s: &(String, String),
+        m: Method,
+        uri: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut b = Request::builder()
+            .method(m)
+            .uri(uri)
+            .header(header::COOKIE, &s.0)
+            .header("x-csrf-token", &s.1);
+        let body = match body {
+            Some(v) => {
+                b = b.header(header::CONTENT_TYPE, "application/json");
+                Body::from(v.to_string())
+            }
+            None => Body::empty(),
+        };
+        let r = self
+            .app
+            .clone()
+            .oneshot(b.body(body).unwrap())
+            .await
+            .unwrap();
+        (r.status(), json_of(r).await)
+    }
+}
+
+/// `GET /admin/settings` — `preprocess.default_enabled` (нет строки — `true`); `PATCH` — запись
+/// строки `settings`, аудит `settings.update {key, from, to}` (повтор того же значения — без
+/// аудита), неизвестное поле — 400.
+#[tokio::test]
+async fn preprocess_default_roundtrip_audit() {
+    let c = ctx("pre-default").await;
+    let (s, j) = c.call(Method::GET, ADMIN_SETTINGS, None).await;
+    assert_eq!(s, StatusCode::OK, "{j}");
+    assert_eq!(j["preprocess"], json!({"default_enabled": true}), "{j}");
+    let (s, j) = c
+        .call(
+            Method::PATCH,
+            ADMIN_SETTINGS,
+            Some(json!({"preprocess": {"default_enabled": false}})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{j}");
+    assert_eq!(j["preprocess"]["default_enabled"], false, "{j}");
+    assert_eq!(
+        c.st.system
+            .get_setting::<bool>(PRE_DEFAULT_KEY)
+            .await
+            .unwrap(),
+        Some(false)
+    );
+    assert!(!c.st.preprocess_default());
+    let audit = |list: &[zam_store::AuditRow]| {
+        list.iter()
+            .filter(|r| r.action == "settings.update" && r.details["key"] == PRE_DEFAULT_KEY)
+            .map(|r| r.details.clone())
+            .collect::<Vec<_>>()
+    };
+    let rows = c.st.system.list_audit(100, None).await.unwrap();
+    assert_eq!(
+        audit(&rows),
+        [json!({"key": PRE_DEFAULT_KEY, "from": true, "to": false})]
+    );
+    // то же значение — без аудита
+    let (s, _) = c
+        .call(
+            Method::PATCH,
+            ADMIN_SETTINGS,
+            Some(json!({"preprocess": {"default_enabled": false}})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(
+        audit(&c.st.system.list_audit(100, None).await.unwrap()).len(),
+        1
+    );
+    for bad in [
+        json!({"preprocess": {"default": true}}),
+        json!({"preprocess": {"default_enabled": "yes"}}),
+        json!({"preprocess": {}}),
+    ] {
+        let (s, j) = c
+            .call(Method::PATCH, ADMIN_SETTINGS, Some(bad.clone()))
+            .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}: {j}");
+    }
+    let (s, j) = c
+        .call(
+            Method::PATCH,
+            ADMIN_SETTINGS,
+            Some(json!({"preprocess": {"default_enabled": true}})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{j}");
+    assert_eq!(j["preprocess"]["default_enabled"], true, "{j}");
+    assert!(c.st.preprocess_default());
+}
+
+/// Умолчание правит только администратор: сессия пользователя — 403, токен — 403, значение
+/// прежнее.
+#[tokio::test]
+async fn preprocess_default_admin_only() {
+    let c = ctx("pre-default-admin").await;
+    let user = c.user_session("vera").await;
+    let body = json!({"preprocess": {"default_enabled": false}});
+    let (s, j) = c
+        .call_as(&user, Method::PATCH, ADMIN_SETTINGS, Some(body.clone()))
+        .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{j}");
+    let r = c
+        .app
+        .clone()
+        .oneshot(
+            Request::patch(ADMIN_SETTINGS)
+                .header(header::AUTHORIZATION, format!("Bearer {}", c.admin_token))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    assert!(c.st.preprocess_default());
+    assert_eq!(
+        c.st.system
+            .get_setting::<bool>(PRE_DEFAULT_KEY)
+            .await
+            .unwrap(),
+        None
+    );
+}
+
+/// Умолчание «выключена» гасит справку у пользователей без своего выбора (`enabled: false`,
+/// `enabled_source: server`) сразу, без сброса кэша; своё «выключена» умолчание «включена» не
+/// меняет.
+#[tokio::test]
+async fn preprocess_default_off_turns_off_inherited() {
+    let c = ctx("pre-default-off").await;
+    let user = c.user_session("ivan").await;
+    let pre = |j: &Value| {
+        (
+            j["preprocess"]["enabled"].clone(),
+            j["preprocess"]["enabled_source"].clone(),
+            j["preprocess"]["server_default"].clone(),
+        )
+    };
+    let (s, j) = c
+        .call_as(&user, Method::GET, "/api/v1/auth/settings", None)
+        .await;
+    assert_eq!(s, StatusCode::OK, "{j}");
+    assert_eq!(pre(&j), (json!(true), json!("server"), json!(true)), "{j}");
+    let (s, _) = c
+        .call(
+            Method::PATCH,
+            ADMIN_SETTINGS,
+            Some(json!({"preprocess": {"default_enabled": false}})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    let (_, j) = c
+        .call_as(&user, Method::GET, "/api/v1/auth/settings", None)
+        .await;
+    assert_eq!(
+        pre(&j),
+        (json!(false), json!("server"), json!(false)),
+        "{j}"
+    );
+    assert_eq!(j["preprocess"]["effective"]["reason"], "off", "{j}");
+    // своё «выключена» — при умолчании «включена» остаётся выключенной
+    let (s, j) = c
+        .call_as(
+            &user,
+            Method::PATCH,
+            "/api/v1/auth/settings",
+            Some(json!({"preprocess": {"enabled": false}})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{j}");
+    let (s, _) = c
+        .call(
+            Method::PATCH,
+            ADMIN_SETTINGS,
+            Some(json!({"preprocess": {"default_enabled": true}})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    let (_, j) = c
+        .call_as(&user, Method::GET, "/api/v1/auth/settings", None)
+        .await;
+    assert_eq!(pre(&j), (json!(false), json!("own"), json!(true)), "{j}");
+}
+
+/// Шаг перехода при старте (M8.10 §17.5): строки `preprocess.enabled = false` прежних выпусков
+/// снимаются один раз под отметкой `preprocess.inherit_v1`; `true` остаётся; строка `false`,
+/// записанная после отметки, переживает перезапуск.
+#[tokio::test]
+async fn inherit_step_deletes_false_once() {
+    use common::api::api_with;
+    const MARK: &str = "preprocess.inherit_v1";
+    const KEY: &str = "preprocess.enabled";
+    let cfg = common::cfg_in(common::tmp("admin-pre-inherit"));
+    let a = api_with(cfg.clone()).await;
+    // первый старт ставит отметку
+    assert!(
+        a.st.system
+            .get_setting::<serde_json::Value>(MARK)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let (admin, other) = (
+        a.st.admin_id,
+        a.st.system.create_user("petr", false).await.unwrap().id,
+    );
+    let set = async |u: zam_core::Id, v: bool| {
+        a.st.system
+            .set_user_settings(u, vec![(KEY.to_string(), json!(v))])
+            .await
+            .unwrap();
+    };
+    set(admin, false).await;
+    set(other, true).await;
+    // «прежний выпуск»: отметки нет
+    assert!(
+        a.st.system
+            .swap_setting(MARK, Some(json!(true)), None)
+            .await
+            .unwrap()
+    );
+    a.st.shutdown().await;
+    drop(a);
+    let b = api_with(cfg.clone()).await;
+    let row = async |st: &AppState, u: zam_core::Id| {
+        st.system
+            .user_settings(u)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|(k, _)| k == KEY)
+            .map(|(_, v)| v)
+    };
+    assert_eq!(row(&b.st, admin).await, None, "false снята");
+    assert_eq!(row(&b.st, other).await, Some(json!(true)), "true остаётся");
+    // `false` после отметки — свой выбор, переживает перезапуск
+    b.st.system
+        .set_user_settings(admin, vec![(KEY.to_string(), json!(false))])
+        .await
+        .unwrap();
+    b.st.shutdown().await;
+    drop(b);
+    let c2 = api_with(cfg).await;
+    assert_eq!(row(&c2.st, admin).await, Some(json!(false)));
+    c2.st.shutdown().await;
+}

@@ -126,6 +126,10 @@ pub const FEATURES: &[&str] = &[
     // M8.10 §8: счётчик всех провалов прогона проверки памяти — `metrics.fail_counts`, поле
     // `fail_counts` у `GET /check/status`
     "check_fail_counts",
+    // M8.10 §17.5: справка локальной модели — умолчание сервера `preprocess.default_enabled`
+    // (`GET/PATCH /admin/settings`), три положения пользователя `preprocess.enabled: true | false
+    // | null`, поля `enabled_source` и `server_default`
+    "preprocess_server_default",
 ];
 
 /// Версии компонентов, которые узнаются один раз при старте (`AppState::components`).

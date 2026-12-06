@@ -6,8 +6,12 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
   BUDGET_S_RANGE,
+  PRE_CHOICES,
   PRE_DEFAULTS,
   PRE_RANGES,
+  choiceNotice,
+  choiceOf,
+  choicePatch,
   connSummary,
   defaultsText,
   durationText,
@@ -15,7 +19,9 @@ import {
   externalHost,
   fieldError,
   formOf,
+  hasChoices,
   msToSeconds,
+  nowText,
   numbersPatch,
   offReasonText,
   parsePreprocess,
@@ -44,6 +50,8 @@ test('parse_settings', () => {
   });
   assert.deepEqual(s, {
     enabled: true,
+    enabled_source: null,
+    server_default: null,
     model: conn,
     budget_ms: 45_500,
     max_steps: 6,
@@ -56,6 +64,8 @@ test('parse_settings', () => {
   const d = parsePreprocess({ enabled: 'да', model: 'qwen', budget_ms: 29_999, max_steps: 2.5, out_tokens: '1200' });
   assert.deepEqual(d, {
     enabled: false,
+    enabled_source: null,
+    server_default: null,
     model: null,
     ...PRE_DEFAULTS,
     effective: { on: false, reason: 'off', conn: null },
@@ -222,4 +232,40 @@ test('journal_row', () => {
     'справка без вердикта модели (лучшие совпадения поиска): модель занята (busy)',
   );
   assert.equal(preprocessOutcomeText('fallback', 'timeout'), 'справка без вердикта модели (лучшие совпадения поиска)');
+});
+
+test('three_states', () => {
+  // M8.10 §17.5: сервер с признаком шлёт источник положения и умолчание сервера
+  const inh = parsePreprocess({ enabled: true, enabled_source: 'server', server_default: true });
+  assert.equal(inh?.enabled_source, 'server');
+  assert.equal(inh?.server_default, true);
+  assert.equal(parsePreprocess({ enabled: false, enabled_source: 'чужое', server_default: 'да' })?.enabled_source, null);
+  assert.equal(parsePreprocess({ enabled: false, server_default: 'да' })?.server_default, null);
+  // положения и подписи
+  assert.deepEqual(
+    PRE_CHOICES.map((c) => c.title),
+    ['Как на сервере', 'Включена', 'Выключена'],
+  );
+  const st = (enabled: boolean, enabled_source: 'own' | 'server' | null) => ({ enabled, enabled_source });
+  assert.equal(choiceOf(st(true, 'server')), 'server');
+  assert.equal(choiceOf(st(false, 'server')), 'server');
+  assert.equal(choiceOf(st(true, 'own')), 'on');
+  assert.equal(choiceOf(st(false, 'own')), 'off');
+  assert.equal(choicePatch('server'), null);
+  assert.equal(choicePatch('on'), true);
+  assert.equal(choicePatch('off'), false);
+  assert.equal(nowText(st(true, 'server')), 'Сейчас: включена (как на сервере)');
+  assert.equal(nowText(st(false, 'server')), 'Сейчас: выключена (как на сервере)');
+  assert.equal(nowText(st(true, 'own')), 'Сейчас: включена');
+  assert.equal(nowText(st(false, 'own')), 'Сейчас: выключена');
+  assert.equal(choiceNotice('server'), 'Препроцессинг запроса — как на сервере.');
+  // без признака или источника — прежний флажок
+  assert.equal(hasChoices(st(true, 'server'), true), true);
+  assert.equal(hasChoices(st(true, 'server'), false), false);
+  assert.equal(hasChoices(st(true, null), true), false);
+  // включена по умолчанию, но без подключения — прежний текст причины
+  assert.equal(
+    effectiveText({ enabled: true, effective: { on: false, reason: 'no_model', conn: null } }),
+    `Включён, но не действует: ${offReasonText('no_model')}.`,
+  );
 });

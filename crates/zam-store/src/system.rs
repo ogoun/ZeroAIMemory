@@ -1173,6 +1173,42 @@ impl SystemStore {
             .await
     }
 
+    /// Одноразовый шаг данных под отметкой `mark` в `settings` (M8.10 §17.5, не миграция схемы:
+    /// версия `system.db` не растёт, ручной откат выпуска возможен): удаляет строки
+    /// `user_settings` с ключом `key` и значением `value` (JSON) и ставит отметку — одной
+    /// транзакцией. Отметка уже есть — ничего не делает и возвращает `None`; иначе — число
+    /// удалённых строк.
+    pub async fn once_delete_user_settings(
+        &self,
+        mark: &str,
+        key: &str,
+        value: &serde_json::Value,
+    ) -> Result<Option<usize>, StoreError> {
+        let (mark, key) = (mark.to_string(), key.to_string());
+        let json = serde_json::to_string(value).map_err(json_err)?;
+        self.db
+            .write(move |tx| {
+                let done: Option<i64> = tx
+                    .query_row("SELECT 1 FROM settings WHERE key = ?1", [&mark], |r| {
+                        r.get(0)
+                    })
+                    .optional()?;
+                if done.is_some() {
+                    return Ok(None);
+                }
+                let n = tx.execute(
+                    "DELETE FROM user_settings WHERE key = ?1 AND value = ?2",
+                    params![key, json],
+                )?;
+                tx.execute(
+                    "INSERT INTO settings (key, value) VALUES (?1, 'true')",
+                    [&mark],
+                )?;
+                Ok(Some(n))
+            })
+            .await
+    }
+
     pub async fn set_setting<T: Serialize + ?Sized>(
         &self,
         key: &str,

@@ -204,3 +204,52 @@ test.describe('аудит', () => {
     expect(problems, problems.join('\n')).toEqual([]);
   });
 });
+
+// M8.10 §17.5: «Настройки» — умолчание справки локальной модели у пользователей
+// (`preprocess.default_enabled`, признак `preprocess_server_default`) и ссылка на «Подключение
+// агента»; без признака флажка нет.
+test.describe('справка по умолчанию', () => {
+  test.use({ storageState: ADMIN_STATE });
+
+  const openSettings = async (page: import('@playwright/test').Page) => {
+    await page.goto(`${base()}#/admin/settings`);
+    await expect(page.getByRole('heading', { level: 2, name: 'Настройки' })).toBeVisible();
+  };
+
+  test('preprocess_default_checkbox_and_link', async ({ page }) => {
+    const problems: string[] = [];
+    page.on('pageerror', (e) => problems.push(e.message));
+    page.on('response', (r) => {
+      if (r.status() >= 400 && new URL(r.url()).pathname.includes('/api/v1/')) problems.push(`HTTP ${r.status()} ${r.url()}`);
+    });
+    await openSettings(page);
+    const box = page.getByRole('checkbox', { name: /Справка локальной модели у пользователей по умолчанию/ });
+    await expect(box).toBeChecked();
+    const note = page.getByTestId('pre-default-note');
+    await expect(note).toContainText('Действует у тех, кто не выбрал сам.');
+    await expect(note).toContainText('Без подключения модели справки нет.');
+    await expect(note.getByRole('link', { name: 'Подключение агента' })).toHaveAttribute('href', '#/agent-setup');
+    await box.uncheck();
+    await expect(page.getByText('Справка локальной модели по умолчанию выключена.')).toBeVisible();
+    await page.reload();
+    await expect(box).not.toBeChecked();
+    // вернуть умолчание (сервер e2e общий)
+    await box.check();
+    await expect(page.getByText('Справка локальной модели по умолчанию включена.')).toBeVisible();
+    await page.reload();
+    await expect(box).toBeChecked();
+    expect(problems, problems.join('\n')).toEqual([]);
+  });
+
+  test('preprocess_default_hidden_without_feature', async ({ page }) => {
+    await page.route('**/api/v1/health', async (route) => {
+      const r = await route.fetch();
+      const j = await r.json();
+      j.features = (j.features ?? []).filter((f: string) => f !== 'preprocess_server_default');
+      await route.fulfill({ response: r, json: j });
+    });
+    await openSettings(page);
+    await expect(page.getByRole('checkbox', { name: /Агенты могут писать в Rules/ })).toBeVisible();
+    await expect(page.getByRole('checkbox', { name: /Справка локальной модели/ })).toHaveCount(0);
+  });
+});

@@ -154,7 +154,7 @@ async fn settings_and_model_test() {
             &p["model"]
         ),
         (
-            &json!(false),
+            &json!(true),
             &json!(30000),
             &json!(1),
             &json!(1200),
@@ -163,10 +163,52 @@ async fn settings_and_model_test() {
         ),
         "{p}"
     );
+    // M8.10 §17.5: без своей строки — «как на сервере» (умолчание — включена); без подключения
+    // модели не действует с прежней причиной
+    assert_eq!(
+        (&p["enabled_source"], &p["server_default"]),
+        (&json!("server"), &json!(true)),
+        "{p}"
+    );
     assert_eq!(
         p["effective"],
-        json!({"on": false, "reason": "off", "conn": null})
+        json!({"on": false, "reason": "no_model", "conn": null})
     );
+    // «выключена» — своя строка `false`; `null` — снова «как на сервере», строка снята
+    let r = patch(&a, json!({"preprocess": {"enabled": false}})).await;
+    ok(&r, StatusCode::OK);
+    let p = &r.json()["preprocess"];
+    assert_eq!(
+        (
+            &p["enabled"],
+            &p["enabled_source"],
+            &p["effective"]["reason"]
+        ),
+        (&json!(false), &json!("own"), &json!("off")),
+        "{p}"
+    );
+    let rows = a.st.system.user_settings(a.st.admin_id).await.unwrap();
+    assert!(
+        rows.iter()
+            .any(|(k, v)| k == "preprocess.enabled" && *v == json!(false)),
+        "{rows:?}"
+    );
+    let r = patch(&a, json!({"preprocess": {"enabled": null}})).await;
+    ok(&r, StatusCode::OK);
+    assert_eq!(
+        r.json()["preprocess"]["enabled_source"],
+        "server",
+        "{}",
+        r.text()
+    );
+    let rows = a.st.system.user_settings(a.st.admin_id).await.unwrap();
+    assert!(
+        !rows.iter().any(|(k, _)| k == "preprocess.enabled"),
+        "{rows:?}"
+    );
+    // «как на сервере» без подключения — правка порога без 422
+    let r = patch(&a, json!({"preprocess": {"min_prompt_chars": 30}})).await;
+    ok(&r, StatusCode::OK);
     for (body, status) in [
         (
             json!({"preprocess": {"budget_ms": "x"}}),
@@ -684,13 +726,17 @@ async fn deep_seed_slow_vectors_answer_from_fts() {
     assert!(seed_ms < 9_500, "seed_ms {seed_ms}: {j}");
 }
 
-/// `off` (настройка выключена) — обычный `prompt` с предупреждением; короткий запрос и
-/// пересланное сообщение — `skipped` без обращения к модели; `deep` у другого события — 400;
-/// `hooks.preprocess` в ответе `session_start`.
+/// `off` (настройка выключена — своё «выключена», M8.10 §17.5) — обычный `prompt` с
+/// предупреждением; короткий запрос и пересланное сообщение — `skipped` без обращения к модели;
+/// `deep` у другого события — 400; `hooks.preprocess` в ответе `session_start`.
 #[tokio::test]
 async fn deep_off_skipped_and_hooks() {
     let a = server("off").await;
     let m = MockModel::start();
+    ok(
+        &patch(&a, json!({"preprocess": {"enabled": false}})).await,
+        StatusCode::OK,
+    );
     let j = recall(&a, "s-off", deep(PROMPT)).await;
     assert_eq!(j["preprocess"]["outcome"], "off", "{j}");
     assert!(
@@ -775,4 +821,119 @@ async fn mcp_recall_deep() {
         "{text}"
     );
     assert_eq!(m.count(), 1);
+}
+
+// ---- M8.10 §17.5: справка по умолчанию сервера ----
+
+const ADMIN_SETTINGS: &str = "/api/v1/admin/settings";
+
+/// Своё подключение препроцессинга без выключателя: положение — «как на сервере».
+async fn connect_inherited(a: &Api, m: &MockModel) {
+    vault_item(a, "llm-pre", &m.base_url()).await;
+    let r = patch(
+        a,
+        json!({"preprocess": {"model": {"protocol": "openai", "vault": "llm-pre",
+                                        "model": "mock-model"}}}),
+    )
+    .await;
+    ok(&r, StatusCode::OK);
+    let p = &r.json()["preprocess"];
+    assert_eq!(p["enabled_source"], "server", "{p}");
+    let rows = a.st.system.user_settings(a.st.admin_id).await.unwrap();
+    assert!(
+        !rows.iter().any(|(k, _)| k == "preprocess.enabled"),
+        "{rows:?}"
+    );
+}
+
+/// Пользователь без своей строки выключателя и с подключением модели — справка по умолчанию
+/// сервера (включена): `outcome` не `off`, модель спрошена.
+#[tokio::test]
+async fn deep_uses_server_default() {
+    let a = server("server-default").await;
+    let m = MockModel::start();
+    connect_inherited(&a, &m).await;
+    memory(&a).await;
+    verdict_reply(&m);
+    let j = recall(&a, "s-inh", deep(PROMPT)).await;
+    assert_ne!(j["preprocess"]["outcome"], "off", "{j}");
+    assert_eq!(j["preprocess"]["outcome"], "ok", "{j}");
+    assert!(m.count() >= 1, "модель спрошена");
+}
+
+/// Умолчание сервера «выключена» (`PATCH /admin/settings`) — у пользователя без своей строки
+/// справки нет (`off`), действует сразу; своё «включена» сильнее умолчания.
+#[tokio::test]
+async fn server_default_off_user_on() {
+    let a = server("server-default-off").await;
+    let m = MockModel::start();
+    connect_inherited(&a, &m).await;
+    memory(&a).await;
+    let r = a
+        .adm(
+            Method::PATCH,
+            ADMIN_SETTINGS,
+            Some(json!({"preprocess": {"default_enabled": false}})),
+            None,
+        )
+        .await;
+    ok(&r, StatusCode::OK);
+    assert_eq!(
+        r.json()["preprocess"]["default_enabled"],
+        false,
+        "{}",
+        r.text()
+    );
+    let j = recall(&a, "s-def-off", deep(PROMPT)).await;
+    assert_eq!(j["preprocess"]["outcome"], "off", "{j}");
+    assert!(
+        j["warnings"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("preprocess off: off")),
+        "{j}"
+    );
+    let j = recall(&a, "s-def-off", json!({"event": "session_start"})).await;
+    assert_eq!(j["hooks"]["preprocess"]["on"], false, "{j}");
+    assert_eq!(m.count(), 0);
+    let r = a.adm(Method::GET, SETTINGS, None, None).await;
+    let p = &r.json()["preprocess"];
+    assert_eq!(
+        (&p["enabled"], &p["enabled_source"], &p["server_default"]),
+        (&json!(false), &json!("server"), &json!(false)),
+        "{p}"
+    );
+    // своё «включена» — сильнее умолчания сервера
+    ok(
+        &patch(&a, json!({"preprocess": {"enabled": true}})).await,
+        StatusCode::OK,
+    );
+    verdict_reply(&m);
+    let j = recall(&a, "s-def-off-2", deep(PROMPT)).await;
+    assert_eq!(j["preprocess"]["outcome"], "ok", "{j}");
+}
+
+/// `hooks.preprocess` ответа `session_start` у пользователя «как на сервере» с подключением —
+/// `on: true` и его срок.
+#[tokio::test]
+async fn hooks_preprocess_on_inherited() {
+    let a = server("hooks-inherited").await;
+    let m = MockModel::start();
+    let j = recall(&a, "s-h", json!({"event": "session_start"})).await;
+    assert_eq!(
+        j["hooks"]["preprocess"],
+        json!({"on": false, "budget_ms": 30000}),
+        "без подключения: {j}"
+    );
+    connect_inherited(&a, &m).await;
+    ok(
+        &patch(&a, json!({"preprocess": {"budget_ms": 60000}})).await,
+        StatusCode::OK,
+    );
+    let j = recall(&a, "s-h", json!({"event": "session_start"})).await;
+    assert_eq!(
+        j["hooks"]["preprocess"],
+        json!({"on": true, "budget_ms": 60000}),
+        "{j}"
+    );
 }

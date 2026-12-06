@@ -32,7 +32,13 @@ export interface PreprocessEffective {
 
 /** Поле `preprocess` настроек пользователя. `model: null` — подключение внутренних работ. */
 export interface PreprocessSettings<M extends PreprocessModel = PreprocessModel> {
+  /** Действующее положение выключателя (своё или умолчание сервера). */
   enabled: boolean;
+  /** Чьё положение действует (M8.10 §17.5): своё (`own`) или умолчание сервера (`server`);
+   * `null` — сервер без трёх положений (признака `preprocess_server_default` нет). */
+  enabled_source: 'own' | 'server' | null;
+  /** Умолчание сервера; `null` — сервер его не шлёт. */
+  server_default: boolean | null;
   model: M | null;
   budget_ms: number;
   max_steps: number;
@@ -47,7 +53,8 @@ export const PRE_NUMBERS: PreprocessNumber[] = ['budget_ms', 'max_steps', 'out_t
 
 /** Правка `PATCH {preprocess: {…}}`: только переданные поля. */
 export interface PreprocessPatch<C = unknown> {
-  enabled?: boolean;
+  /** `null` — «как на сервере» (M8.10 §17.5). */
+  enabled?: boolean | null;
   model?: C | null;
   budget_ms?: number;
   max_steps?: number;
@@ -92,6 +99,8 @@ function numberOf(raw: Record<string, unknown>, k: PreprocessNumber): number {
 export function parsePreprocess<M extends PreprocessModel = PreprocessModel>(raw: unknown): PreprocessSettings<M> | null {
   if (!isObj(raw)) return null;
   const enabled = raw.enabled === true;
+  const enabled_source = raw.enabled_source === 'own' || raw.enabled_source === 'server' ? raw.enabled_source : null;
+  const server_default = typeof raw.server_default === 'boolean' ? raw.server_default : null;
   const model = isObj(raw.model) ? (raw.model as unknown as M) : null;
   const e = isObj(raw.effective) ? raw.effective : null;
   const conn = e?.conn === 'own' || e?.conn === 'works' ? e.conn : null;
@@ -100,6 +109,8 @@ export function parsePreprocess<M extends PreprocessModel = PreprocessModel>(raw
     : { on: false, reason: enabled ? null : 'off', conn: null };
   return {
     enabled,
+    enabled_source,
+    server_default,
     model,
     budget_ms: numberOf(raw, 'budget_ms'),
     max_steps: numberOf(raw, 'max_steps'),
@@ -253,6 +264,53 @@ function enabledErrorText(rest: string): string {
     return 'Включить нельзя: нет подключения модели — укажите своё подключение ниже или подключите модель на странице «Внутренние работы».';
   }
   return rest;
+}
+
+// ---- три положения выключателя (M8.10 §17.5) ----
+
+/** Положение выключателя: «как на сервере», «включена», «выключена». */
+export type PreChoice = 'server' | 'on' | 'off';
+
+/** Положения в порядке показа и их подписи. */
+export const PRE_CHOICES: readonly { value: PreChoice; title: string }[] = [
+  { value: 'server', title: 'Как на сервере' },
+  { value: 'on', title: 'Включена' },
+  { value: 'off', title: 'Выключена' },
+];
+
+/** Три положения показываются: сервер с признаком `preprocess_server_default` прислал источник
+ * положения. Иначе — прежний флажок. */
+export const hasChoices = (s: Pick<PreprocessSettings, 'enabled_source'>, feature: boolean): boolean =>
+  feature && s.enabled_source !== null;
+
+/** Выбранное положение по ответу сервера. */
+export function choiceOf(s: Pick<PreprocessSettings, 'enabled' | 'enabled_source'>): PreChoice {
+  if (s.enabled_source === 'server') return 'server';
+  return s.enabled ? 'on' : 'off';
+}
+
+/** Положение → значение `PATCH {preprocess: {enabled}}`: `null` — «как на сервере». */
+export function choicePatch(c: PreChoice): boolean | null {
+  return c === 'server' ? null : c === 'on';
+}
+
+/** Подпись действующего значения под положениями: «Сейчас: включена (как на сервере)»,
+ * «Сейчас: выключена (как на сервере)», «Сейчас: включена», «Сейчас: выключена». */
+export function nowText(s: Pick<PreprocessSettings, 'enabled' | 'enabled_source'>): string {
+  const state = s.enabled ? 'включена' : 'выключена';
+  return s.enabled_source === 'server' ? `Сейчас: ${state} (как на сервере)` : `Сейчас: ${state}`;
+}
+
+/** Итог смены положения строкой статуса. */
+export function choiceNotice(c: PreChoice): string {
+  switch (c) {
+    case 'server':
+      return 'Препроцессинг запроса — как на сервере.';
+    case 'on':
+      return 'Препроцессинг запроса включён.';
+    default:
+      return 'Препроцессинг запроса выключен.';
+  }
 }
 
 // ---- состояние словами ----

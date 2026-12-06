@@ -176,14 +176,15 @@ fn room(l: OutputLimit) -> brief::Room {
 }
 
 /// `hooks.preprocess` ответа `session_start` (§3): `{on, budget_ms}` — действует ли препроцессинг
-/// пользователя и его срок.
+/// пользователя и его срок. Нет своей строки выключателя — умолчание сервера (M8.10 §17.5).
 pub(super) async fn hooks_json(st: &AppState, user: Id, flags: &UserFlags) -> Value {
-    if !flags.preprocess {
+    let server_default = st.preprocess_default();
+    if !flags.preprocess.unwrap_or(server_default) {
         return json!({"on": false, "budget_ms": pre::BUDGET_MS_DEFAULT});
     }
     match pre::load(&st.system, user).await {
         Ok((u, w)) => {
-            let on = pre::effective(&u, &w, &st.works()).on;
+            let on = pre::effective(&u, &w, &st.works(), server_default).on;
             json!({"on": on, "budget_ms": u.budget_ms})
         }
         Err(e) => {
@@ -428,7 +429,8 @@ pub(super) async fn run(
     t0: Instant,
     timeout_ms: Option<u64>,
 ) -> Deep {
-    if !flags.preprocess {
+    let server_default = st.preprocess_default();
+    if !flags.preprocess.unwrap_or(server_default) {
         return Deep::quiet(
             Outcome::Off,
             Some(format!("{WARN_OFF}: {}", pre::OFF_SETTING)),
@@ -442,7 +444,7 @@ pub(super) async fn run(
         }
     };
     let cfg = st.works();
-    let eff = pre::effective(&u, &w, &cfg);
+    let eff = pre::effective(&u, &w, &cfg, server_default);
     let (Some(conn), Some(source)) = (eff.conn.clone(), eff.source) else {
         let why = eff.reason.unwrap_or(pre::OFF_SETTING);
         return Deep::quiet(Outcome::Off, Some(format!("{WARN_OFF}: {why}")));

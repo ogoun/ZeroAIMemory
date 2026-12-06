@@ -26,7 +26,9 @@
   // или своё (окно `ModelConnDialog`, то же, что у «Внутренних работ»), «Проверить подключение»,
   // бюджет времени (секунды; в API — мс), шагов, размер справки, порог длины запроса; что делает и
   // чем платит — словами, состояние `effective` — словами, облачный адрес — предупреждением; отказ
-  // сервера 400/422 — у своего поля (`lib/preprocess.ts`).
+  // сервера 400/422 — у своего поля (`lib/preprocess.ts`). M8.10 §17.5 (признак
+  // `preprocess_server_default`): вместо флажка — три положения «Как на сервере», «Включена»,
+  // «Выключена» и подпись действующего значения; без признака — прежний флажок.
   import { onMount, tick } from 'svelte';
   import FormDialog from '../components/FormDialog.svelte';
   import ModelConnDialog from '../components/ModelConnDialog.svelte';
@@ -78,18 +80,25 @@
   import { defaultTokenName } from '../lib/tokenName';
   import {
     BUDGET_S_RANGE,
+    PRE_CHOICES,
     PRE_DEFAULTS,
     PRE_RANGES,
+    choiceNotice,
+    choiceOf,
+    choicePatch,
     connSummary,
     defaultsText,
     effectiveText,
     externalHost,
     fieldError,
     formOf,
+    hasChoices,
     msToSeconds,
+    nowText,
     numbersPatch,
     parsePreprocess,
     warningHost,
+    type PreChoice,
     type PreprocessField,
     type PreprocessForm,
     type PreprocessNumber,
@@ -178,6 +187,8 @@
   let kimiOk = $state<boolean | null>(null);
   /** Сервер с «Чистым контекстом» (`fresh_context`, M8.5): команда с порогом сжатия. */
   let freshOk = $state(false);
+  /** Сервер с тремя положениями справки (`preprocess_server_default`, M8.10 §17.5). */
+  let preServerOk = $state(false);
 
   let setup = $state<AgentSetup | null>(null);
   let error = $state('');
@@ -506,6 +517,28 @@
       if (my !== flagsSeq) return;
       preFail(e);
       // выбор не принят: выключатель — снова по сохранённой настройке
+      if (pre) pre = { ...pre };
+    } finally {
+      preBusy = false;
+    }
+  }
+
+  /** Три положения (M8.10 §17.5): `null` — «как на сервере». */
+  async function setPreChoice(c: PreChoice) {
+    const my = flagsSeq;
+    const uid = userId;
+    clearPreMessages();
+    clearPreError('enabled');
+    preBusy = true;
+    try {
+      const r = await patchPreprocess({ enabled: choicePatch(c) }, admin ? uid : null);
+      if (my !== flagsSeq) return;
+      showPre(r, true);
+      preNotice = choiceNotice(c);
+    } catch (e) {
+      if (my !== flagsSeq) return;
+      preFail(e);
+      // выбор не принят: положение — снова по сохранённой настройке
       if (pre) pre = { ...pre };
     } finally {
       preBusy = false;
@@ -870,12 +903,14 @@
         localOk = f.includes('agent_setup_local');
         kimiOk = f.includes('agent_kimi');
         freshOk = f.includes('fresh_context');
+        preServerOk = f.includes('preprocess_server_default');
       })
       .catch(() => {
         migrateOk = false;
         localOk = false;
         kimiOk = false;
         freshOk = false;
+        preServerOk = false;
       });
   });
 </script>
@@ -1160,6 +1195,8 @@
   {@const own = !!p.model || ownPick}
   {@const ext = externalHost(p, worksModel)}
   {@const noConn = !p.model && !worksModel}
+  {@const ownOn = p.enabled && p.enabled_source !== 'server'}
+  {@const choice = choiceOf(p)}
   <section class="panel" style="margin-top: 16px;" id="setup-preprocess" aria-labelledby="setup-pre-h">
     <h2 id="setup-pre-h">Локальный препроцессинг запроса{admin && !self ? ` — ${userName}` : ''}</h2>
     <p class="muted small">
@@ -1192,25 +1229,52 @@
       </div>
     {/if}
 
-    <div class="pre-field">
-      <label class="opt">
-        <input
-          type="checkbox"
-          checked={p.enabled}
-          disabled={preBusy || (!p.enabled && noConn)}
-          aria-invalid={preErrors.enabled ? 'true' : undefined}
-          aria-describedby={preErrors.enabled ? 'pre-enabled-err' : noConn && !p.enabled ? 'pre-enabled-note' : undefined}
-          onchange={(e) => setPreEnabled(e.currentTarget.checked)}
-        />
-        <span>Включить локальный препроцессинг запроса <code class="muted small">preprocess.enabled</code></span>
-      </label>
-      {#if noConn && !p.enabled}
-        <p class="muted small" id="pre-enabled-note">
-          Сначала нужно подключение модели — своё (ниже) или на странице <a href={'#/works'}>Внутренние работы</a>.
-        </p>
-      {/if}
-      {#if preErrors.enabled}<p class="error field-error" id="pre-enabled-err" role="alert">{preErrors.enabled}</p>{/if}
-    </div>
+    {#if hasChoices(p, preServerOk)}
+      <fieldset class="pre-field pre-choice" aria-describedby="pre-now">
+        <legend>Справка локальной модели <code class="muted small">preprocess.enabled</code></legend>
+        {#each PRE_CHOICES as c (c.value)}
+          <label class="opt">
+            <input
+              type="radio"
+              name="pre-choice"
+              value={c.value}
+              checked={choice === c.value}
+              disabled={preBusy || (c.value === 'on' && noConn && choice !== 'on')}
+              aria-describedby={c.value === 'on' && preErrors.enabled ? 'pre-enabled-err' : c.value === 'on' && noConn ? 'pre-enabled-note' : undefined}
+              onchange={() => setPreChoice(c.value)}
+            />
+            <span>{c.title}</span>
+          </label>
+        {/each}
+        <p class="small" id="pre-now" data-testid="pre-now">{nowText(p)}</p>
+        {#if noConn && choice !== 'on'}
+          <p class="muted small" id="pre-enabled-note">
+            «Включена» — после подключения модели: своего (ниже) или на странице <a href={'#/works'}>Внутренние работы</a>.
+          </p>
+        {/if}
+        {#if preErrors.enabled}<p class="error field-error" id="pre-enabled-err" role="alert">{preErrors.enabled}</p>{/if}
+      </fieldset>
+    {:else}
+      <div class="pre-field">
+        <label class="opt">
+          <input
+            type="checkbox"
+            checked={p.enabled}
+            disabled={preBusy || (!p.enabled && noConn)}
+            aria-invalid={preErrors.enabled ? 'true' : undefined}
+            aria-describedby={preErrors.enabled ? 'pre-enabled-err' : noConn && !p.enabled ? 'pre-enabled-note' : undefined}
+            onchange={(e) => setPreEnabled(e.currentTarget.checked)}
+          />
+          <span>Включить локальный препроцессинг запроса <code class="muted small">preprocess.enabled</code></span>
+        </label>
+        {#if noConn && !p.enabled}
+          <p class="muted small" id="pre-enabled-note">
+            Сначала нужно подключение модели — своё (ниже) или на странице <a href={'#/works'}>Внутренние работы</a>.
+          </p>
+        {/if}
+        {#if preErrors.enabled}<p class="error field-error" id="pre-enabled-err" role="alert">{preErrors.enabled}</p>{/if}
+      </div>
+    {/if}
 
     <fieldset class="pre-conn">
       <legend>Подключение модели</legend>
@@ -1219,7 +1283,7 @@
           type="radio"
           name="pre-conn"
           checked={!own}
-          disabled={preBusy || (p.enabled && !!p.model && !worksModel)}
+          disabled={preBusy || (ownOn && !!p.model && !worksModel)}
           onchange={pickWorksConn}
         />
         <span>
@@ -1639,6 +1703,10 @@
   .pre-field > .opt input {
     margin-top: 3px;
     flex: none;
+  }
+  /* три положения справки (M8.10 §17.5) — рамкой, как «Подключение модели» */
+  .pre-choice {
+    margin: 12px 0 0;
   }
   .pre-conn {
     margin: 12px 0;

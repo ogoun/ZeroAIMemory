@@ -1941,6 +1941,9 @@ export const LANGS: Lang[] = ['ru', 'en'];
 
 export interface Settings {
   rules: { agent_write: boolean };
+  /** Умолчание справки локальной модели у пользователей без своего выбора (M8.10 §17.5, признак
+   * `preprocess_server_default`); сервер старше поля не шлёт. */
+  preprocess?: { default_enabled: boolean };
   /** Шаблоны блока инструкции: ключ `<agent>.<lang>`, `custom` — свой (не по умолчанию). */
   agent_setup: { version: number; templates: Record<string, { text: string; custom: boolean }> };
 }
@@ -1948,6 +1951,9 @@ export interface Settings {
 export const getSettings = () => call<Settings>('GET', 'admin/settings');
 export const setAgentWrite = (on: boolean) =>
   call<Settings>('PATCH', 'admin/settings', { rules: { agent_write: on } });
+/** Умолчание справки локальной модели у пользователей (M8.10 §17.5). */
+export const setPreprocessDefault = (on: boolean) =>
+  call<Settings>('PATCH', 'admin/settings', { preprocess: { default_enabled: on } });
 /** Сохранить шаблон (`text`) или сбросить к умолчанию (`null`); версия растёт, если текст
  * изменился. */
 export const saveTemplate = (key: string, text: string | null) =>

@@ -3,7 +3,10 @@
 //! Хранятся в `user_settings` (`system.db`) рядом с `works.*`; правит их `PATCH /auth/settings
 //! {preprocess: {…}}` ([`crate::api::user_settings`]) — сессия пользователя или администратор, по
 //! токену — 403. Значение, равное умолчанию, не хранится (строка удаляется):
-//! - [`PRE_ENABLED`] — выключатель (`bool`, по умолчанию `false`);
+//! - [`PRE_ENABLED`] — выключатель, три положения (M8.10 §17.5): строка `true` — «включена»,
+//!   `false` — «выключена», нет строки — «как на сервере» (умолчание сервера
+//!   [`PRE_DEFAULT_KEY`] в `settings`, нет строки — `true`; держит его `AppState`). Хранятся обе
+//!   логические величины, строку снимает только `null`;
 //! - [`PRE_MODEL`] — своё подключение [`ModelConn`] (тот же тип и проверки, что `works.model`:
 //!   запись личного Vault, закрепление адреса, политика `[works]`) или нет строки — подключение
 //!   внутренних работ `works.model`;
@@ -27,8 +30,18 @@ use crate::config::{ModelAccess, WorksSection};
 use crate::works::egress;
 use crate::works::settings::{ModelConn, UserWorks};
 
-/// Выключатель препроцессинга.
+/// Выключатель препроцессинга (нет строки — умолчание сервера [`PRE_DEFAULT_KEY`]).
 pub const PRE_ENABLED: &str = "preprocess.enabled";
+/// Умолчание выключателя у пользователей без своей строки — строка `settings` `system.db`
+/// (M8.10 §17.5; нет строки — [`PRE_DEFAULT`]); правит администратор (`PATCH /admin/settings
+/// {preprocess: {default_enabled}}`).
+pub const PRE_DEFAULT_KEY: &str = "preprocess.default_enabled";
+/// Умолчание сервера без строки [`PRE_DEFAULT_KEY`] — справка включена (решение владельца
+/// i:01M93SQERWEW6BN8R1VHKQ8DPR: «изначально включена»).
+pub const PRE_DEFAULT: bool = true;
+/// Отметка одноразового шага перехода (M8.10 §17.5): строки `preprocess.enabled = false`,
+/// записанные до трёх положений (тогда «выключено» было умолчанием), сняты — «как на сервере».
+pub const PRE_INHERIT_MARK: &str = "preprocess.inherit_v1";
 /// Своё подключение модели ([`ModelConn`]); нет строки — `works.model`.
 pub const PRE_MODEL: &str = "preprocess.model";
 /// Срок, мс.
@@ -108,7 +121,8 @@ impl ConnSource {
 /// Настройки препроцессинга пользователя (нет строки — умолчание).
 #[derive(Debug, Clone, PartialEq)]
 pub struct UserPreprocess {
-    pub enabled: bool,
+    /// Своё положение выключателя; `None` — «как на сервере» ([`Self::enabled_with`]).
+    pub enabled: Option<bool>,
     pub model: Option<ModelConn>,
     pub budget_ms: u64,
     pub max_steps: u64,
@@ -119,7 +133,7 @@ pub struct UserPreprocess {
 impl Default for UserPreprocess {
     fn default() -> Self {
         UserPreprocess {
-            enabled: false,
+            enabled: None,
             model: None,
             budget_ms: BUDGET_MS_DEFAULT,
             max_steps: MAX_STEPS_DEFAULT,
@@ -141,6 +155,11 @@ pub struct Effective {
 }
 
 impl UserPreprocess {
+    /// Действующее положение выключателя: своё, иначе умолчание сервера `server_default`.
+    pub fn enabled_with(&self, server_default: bool) -> bool {
+        self.enabled.unwrap_or(server_default)
+    }
+
     /// Настройки из строк `user_settings` (ключи `preprocess.*`; прочие — мимо). Нечитаемое
     /// значение и число вне диапазона — как без строки.
     pub fn from_rows(rows: &[(String, Value)]) -> UserPreprocess {
@@ -153,7 +172,8 @@ impl UserPreprocess {
 
     fn set(&mut self, key: &str, value: &Value) {
         match key {
-            PRE_ENABLED => self.enabled = value.as_bool().unwrap_or(false),
+            // `null` (снять) и нечитаемое — «как на сервере»
+            PRE_ENABLED => self.enabled = value.as_bool(),
             PRE_MODEL => self.model = serde_json::from_value(value.clone()).ok(),
             _ => {
                 if let Some((_, _, range, default)) = NUMBERS.iter().find(|(k, ..)| *k == key) {
@@ -182,10 +202,10 @@ impl UserPreprocess {
     }
 
     /// Действующее значение ключа (как в строке настройки; умолчание — значением, у `model` без
-    /// своего подключения — `null`).
+    /// своего подключения и у `enabled` «как на сервере» — `null`).
     pub fn value(&self, key: &str) -> Value {
         match key {
-            PRE_ENABLED => json!(self.enabled),
+            PRE_ENABLED => self.enabled.map_or(Value::Null, Value::Bool),
             PRE_MODEL => self.model.as_ref().map_or(Value::Null, |m| json!(m)),
             PRE_BUDGET_MS => json!(self.budget_ms),
             PRE_MAX_STEPS => json!(self.max_steps),
@@ -195,10 +215,11 @@ impl UserPreprocess {
         }
     }
 
-    /// Значение `v` ключа `key` равно умолчанию — строка не хранится.
+    /// Значение `v` ключа `key` равно умолчанию — строка не хранится. У [`PRE_ENABLED`] — никогда
+    /// (M8.10 §17.5): `true` и `false` — свой выбор, строку снимает только `null`.
     pub fn is_default(key: &str, v: &Value) -> bool {
         match key {
-            PRE_ENABLED => v.as_bool() == Some(false),
+            PRE_ENABLED => false,
             _ => NUMBERS
                 .iter()
                 .any(|(k, _, _, d)| *k == key && v.as_u64() == Some(*d)),
@@ -207,8 +228,10 @@ impl UserPreprocess {
 
     /// Поле `preprocess` ответа настроек: значения, подключение для показа (как у `works.model`:
     /// хранимые поля и `host`, `external`, `blocked`) и действующий режим `effective {on,
-    /// reason, conn}` (`conn` — `own | works | null`).
-    pub fn to_json(&self, works: &UserWorks, s: &WorksSection) -> Value {
+    /// reason, conn}` (`conn` — `own | works | null`). `enabled` — действующее положение (`bool`,
+    /// как до M8.10: старый WebUI видит верное состояние), `enabled_source` — `own | server`,
+    /// `server_default` — умолчание сервера `server_default` (M8.10 §17.5).
+    pub fn to_json(&self, works: &UserWorks, s: &WorksSection, server_default: bool) -> Value {
         let model = self.model.as_ref().map_or(Value::Null, |m| {
             let view = UserWorks {
                 model: Some(m.clone()),
@@ -216,9 +239,11 @@ impl UserPreprocess {
             };
             view.to_json(s)["model"].clone()
         });
-        let e = effective(self, works, s);
+        let e = effective(self, works, s, server_default);
         json!({
-            "enabled": self.enabled,
+            "enabled": self.enabled_with(server_default),
+            "enabled_source": if self.enabled.is_some() { "own" } else { "server" },
+            "server_default": server_default,
             "model": model,
             "budget_ms": self.budget_ms,
             "max_steps": self.max_steps,
@@ -242,10 +267,15 @@ fn conn_blocked(m: &ModelConn, s: &WorksSection) -> bool {
     })
 }
 
-/// Действующий препроцессинг (см. модуль): настройка → `[works] enabled` → `model_access` →
-/// подключение (своё, иначе `works.model`) → запрет адреса политикой → пауза исполнителя (только
-/// у `works.model`).
-pub fn effective(u: &UserPreprocess, w: &UserWorks, s: &WorksSection) -> Effective {
+/// Действующий препроцессинг (см. модуль): настройка (своя, иначе умолчание сервера
+/// `server_default`) → `[works] enabled` → `model_access` → подключение (своё, иначе
+/// `works.model`) → запрет адреса политикой → пауза исполнителя (только у `works.model`).
+pub fn effective(
+    u: &UserPreprocess,
+    w: &UserWorks,
+    s: &WorksSection,
+    server_default: bool,
+) -> Effective {
     use crate::works::settings::{
         OFF_BLOCKED, OFF_DISABLED, OFF_MODEL_ACCESS, OFF_NO_MODEL, OFF_PAUSED,
     };
@@ -255,7 +285,7 @@ pub fn effective(u: &UserPreprocess, w: &UserWorks, s: &WorksSection) -> Effecti
         source: None,
         conn: None,
     };
-    if !u.enabled {
+    if !u.enabled_with(server_default) {
         return off(OFF_SETTING);
     }
     if !s.enabled {
@@ -331,18 +361,64 @@ mod tests {
             (PRE_MIN_PROMPT_CHARS.into(), json!(0)),
             ("works.mode".into(), json!("model")),
         ]);
-        assert!(u.enabled);
+        assert_eq!(u.enabled, Some(true));
         assert_eq!(
             (u.budget_ms, u.max_steps, u.out_tokens, u.min_prompt_chars),
             (45_000, 1, 1200, 0)
         );
         assert_eq!(u.value(PRE_MODEL), Value::Null);
         assert!(UserPreprocess::is_default(PRE_MAX_STEPS, &json!(1)));
-        assert!(UserPreprocess::is_default(PRE_ENABLED, &json!(false)));
+        assert!(!UserPreprocess::is_default(PRE_ENABLED, &json!(false)));
+        assert!(!UserPreprocess::is_default(PRE_ENABLED, &json!(true)));
         assert!(UserPreprocess::is_default(PRE_BUDGET_MS, &json!(30_000)));
         assert!(!UserPreprocess::is_default(PRE_BUDGET_MS, &json!(45_000)));
         let v = u.with_edits(&[(PRE_ENABLED.into(), Value::Null)]);
-        assert!(!v.enabled);
+        assert_eq!(v.enabled, None);
+        assert_eq!(v.value(PRE_ENABLED), Value::Null);
+    }
+
+    /// M8.10 §17.5: нет строки — умолчание сервера; строки `true` и `false` сильнее его; мусор —
+    /// как без строки; `to_json` — действующее `enabled`, источник и умолчание сервера.
+    #[test]
+    fn inherit_server_default() {
+        let s = WorksSection::default();
+        let w = UserWorks::default();
+        let none = UserPreprocess::default();
+        assert!(none.enabled_with(true) && !none.enabled_with(false));
+        let row = |v: Value| UserPreprocess::from_rows(&[(PRE_ENABLED.into(), v)]);
+        for server in [true, false] {
+            assert!(row(json!(true)).enabled_with(server));
+            assert!(!row(json!(false)).enabled_with(server));
+            assert_eq!(row(json!("x")).enabled_with(server), server);
+        }
+        let j = none.to_json(&w, &s, true);
+        assert_eq!(
+            (&j["enabled"], &j["enabled_source"], &j["server_default"]),
+            (&json!(true), &json!("server"), &json!(true))
+        );
+        let j = none.to_json(&w, &s, false);
+        assert_eq!(
+            (&j["enabled"], &j["effective"]["reason"]),
+            (&json!(false), &json!("off"))
+        );
+        let j = row(json!(false)).to_json(&w, &s, true);
+        assert_eq!(
+            (&j["enabled"], &j["enabled_source"], &j["server_default"]),
+            (&json!(false), &json!("own"), &json!(true))
+        );
+    }
+
+    /// M8.10 §17.5: «как на сервере» при включённом умолчании и без подключения модели — прежняя
+    /// причина `no_model`; при выключенном умолчании — `off`.
+    #[test]
+    fn effective_inherited_no_model_reason() {
+        let s = WorksSection::default();
+        let w = UserWorks::default();
+        let u = UserPreprocess::default();
+        let e = effective(&u, &w, &s, true);
+        assert!(!e.on);
+        assert_eq!(e.reason, Some("no_model"));
+        assert_eq!(effective(&u, &w, &s, false).reason, Some(OFF_SETTING));
     }
 
     /// Срок — от 30 с (решение владельца 2026-12-04), верх — 300 с (M8.9 T11): сохранённое раньше
@@ -369,10 +445,15 @@ mod tests {
             allow_loopback: true,
             ..WorksSection::default()
         };
-        let mut u = UserPreprocess::default();
+        let mut u = UserPreprocess {
+            enabled: Some(false),
+            ..UserPreprocess::default()
+        };
         let mut w = UserWorks::default();
+        let effective =
+            |u: &UserPreprocess, w: &UserWorks, s: &WorksSection| effective(u, w, s, true);
         assert_eq!(effective(&u, &w, &s).reason, Some(OFF_SETTING));
-        u.enabled = true;
+        u.enabled = Some(true);
         assert_eq!(effective(&u, &w, &s).reason, Some("no_model"));
         w.model = Some(conn("192.168.1.5"));
         let e = effective(&u, &w, &s);

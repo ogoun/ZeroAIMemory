@@ -548,3 +548,45 @@ test('Шаблон инструкции: предпросмотр, сохран�
   await page.screenshot({ path: `${screens}settings-template.png`, fullPage: true });
   expect(problems, problems.join('\n')).toEqual([]);
 });
+
+// M8.10 §17.5: «Локальный препроцессинг запроса» — три положения справки и подпись действующего
+// значения (признак `preprocess_server_default`); без признака — прежний флажок.
+test('Справка: три положения и подпись, без признака — флажок', async ({ page }) => {
+  const problems = watch(page);
+  await page.goto(`${base()}#/agent-setup`);
+  const sec = page.locator('#setup-preprocess');
+  await expect(sec).toBeVisible();
+  const radio = (name: string) => sec.getByRole('radio', { name, exact: true });
+  for (const n of ['Как на сервере', 'Включена', 'Выключена']) await expect(radio(n)).toBeVisible();
+  const now = sec.getByTestId('pre-now');
+  await radio('Выключена').check();
+  await expect(sec.getByText('Препроцессинг запроса выключен.')).toBeVisible();
+  await expect(now).toHaveText('Сейчас: выключена');
+  await expect(radio('Выключена')).toBeChecked();
+  await expect(sec.getByTestId('pre-effective')).toContainText('Выключен');
+  // «как на сервере»: умолчание сервера — включена
+  await radio('Как на сервере').check();
+  await expect(sec.getByText('Препроцессинг запроса — как на сервере.')).toBeVisible();
+  await expect(now).toHaveText('Сейчас: включена (как на сервере)');
+  await page.reload();
+  await expect(radio('Как на сервере')).toBeChecked();
+  await expect(now).toHaveText('Сейчас: включена (как на сервере)');
+  // без подключения модели «Включена» недоступна, прочие — всегда
+  const noConn = (await sec.getByTestId('pre-own-conn').count()) === 0 && (await sec.getByTestId('pre-works-conn').textContent())?.includes('подключения нет');
+  if (noConn) await expect(radio('Включена')).toBeDisabled();
+  await expect(radio('Выключена')).toBeEnabled();
+  await expect(radio('Как на сервере')).toBeEnabled();
+
+  // сервер без признака — прежний флажок
+  await page.route('**/api/v1/health', async (route) => {
+    const r = await route.fetch();
+    const j = await r.json();
+    j.features = (j.features ?? []).filter((f: string) => f !== 'preprocess_server_default');
+    await route.fulfill({ response: r, json: j });
+  });
+  await page.reload();
+  await expect(sec.getByRole('checkbox', { name: /Включить локальный препроцессинг запроса/ })).toBeVisible();
+  await expect(sec.getByRole('radio', { name: 'Как на сервере' })).toHaveCount(0);
+  await expect(sec.getByTestId('pre-now')).toHaveCount(0);
+  expect(problems, problems.join('\n')).toEqual([]);
+});

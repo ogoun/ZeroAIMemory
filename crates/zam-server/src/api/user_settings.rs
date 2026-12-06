@@ -170,9 +170,11 @@ pub struct UserFlags {
     pub rules_warn_count: usize,
     /// Порог суммы L1 правил `rules.warn_tokens` (нет строки — [`RULES_HEAVY_L1_TOKENS`]).
     pub rules_warn_tokens: usize,
-    /// Выключатель препроцессинга `preprocess.enabled` (M8.4; нет строки — `false`): `/recall`
-    /// читает полные настройки ([`crate::preprocess::settings::load`]) только при `true`.
-    pub preprocess: bool,
+    /// Своё положение выключателя препроцессинга `preprocess.enabled` (M8.4; M8.10 §17.5: нет
+    /// строки — `None`, «как на сервере»). Действующее — `unwrap_or(AppState::preprocess_default)`:
+    /// `/recall` читает полные настройки ([`crate::preprocess::settings::load`]) только при `true`.
+    /// В кэше — своё значение без умолчания сервера: правка умолчания действует сразу.
+    pub preprocess: Option<bool>,
 }
 
 impl UserFlags {
@@ -185,7 +187,7 @@ impl UserFlags {
             ideas_mode: default_mode,
             rules_warn_count: RULES_HEAVY_COUNT,
             rules_warn_tokens: RULES_HEAVY_L1_TOKENS,
-            preprocess: false,
+            preprocess: None,
         }
     }
 
@@ -235,7 +237,7 @@ pub async fn user_flags(
         if key == IDEAS_PROACTIVE {
             f.ideas_proactive = b;
         } else if key == pre::PRE_ENABLED {
-            f.preprocess = b;
+            f.preprocess = Some(b);
         } else if let Some(i) = key
             .strip_prefix(HOOKS_PREFIX)
             .and_then(|kind| HOOK_KINDS.iter().position(|k| *k == kind))
@@ -512,13 +514,14 @@ fn parse_preprocess(
 ) -> Result<(), ApiError> {
     for (k, v) in pre_edits {
         match k.as_str() {
+            // M8.10 §17.5: `null` — «как на сервере» (строка снимается)
             "enabled" => {
-                let Value::Bool(b) = v else {
+                if !matches!(v, Value::Bool(_) | Value::Null) {
                     return Err(ApiError::BadRequest(
-                        "preprocess.enabled: true или false".into(),
+                        "preprocess.enabled: true, false или null (как на сервере)".into(),
                     ));
-                };
-                out.push((pre::PRE_ENABLED.to_string(), Value::Bool(b)));
+                }
+                out.push((pre::PRE_ENABLED.to_string(), v));
             }
             "model" => match v {
                 Value::Null | Value::Object(_) => out.push((pre::PRE_MODEL.to_string(), v)),
@@ -996,10 +999,12 @@ fn check_model_mode(
     Ok(())
 }
 
-/// Правка препроцессинга (M8.4 §11): после правки `preprocess.enabled = true` — нужны подключение
-/// (своё `preprocess.model` или `works.model`) и `[works] model_access` не `off`, иначе 422.
-/// Проверяется только у `PATCH` с ключами `preprocess.*`: правка `works.*` препроцессинг не
-/// блокирует (без подключения он просто не действует — `effective.reason`).
+/// Правка препроцессинга (M8.4 §11): после правки своё `preprocess.enabled = true` — нужны
+/// подключение (своё `preprocess.model` или `works.model`) и `[works] model_access` не `off`,
+/// иначе 422. Проверяется только у `PATCH` с ключами `preprocess.*`: правка `works.*`
+/// препроцессинг не блокирует (без подключения он просто не действует — `effective.reason`).
+/// «Как на сервере» (нет своей строки) — не ошибка и при включённом умолчании сервера (M8.10
+/// §17.5): иначе любая правка порога у пользователя без модели давала бы 422.
 fn check_preprocess(
     edits: &[(String, Value)],
     pre_cur: &UserPreprocess,
@@ -1010,7 +1015,7 @@ fn check_preprocess(
         return Ok(());
     }
     let after = pre_cur.with_edits(edits);
-    if !after.enabled {
+    if after.enabled != Some(true) {
         return Ok(());
     }
     if s.model_access == ModelAccess::Off {
@@ -1048,7 +1053,7 @@ async fn settings_json(st: &AppState, user: Id) -> Result<Value, ApiError> {
     let (pre_u, works) = pre::load(&st.system, user).await?;
     let cfg = st.works();
     v["works"] = works.to_json(&cfg);
-    v["preprocess"] = pre_u.to_json(&works, &cfg);
+    v["preprocess"] = pre_u.to_json(&works, &cfg, st.preprocess_default());
     Ok(v)
 }
 
@@ -1378,6 +1383,165 @@ mod tests {
             f.to_json()["ideas"],
             json!({"proactive": true, "mode": "propose"})
         );
+    }
+
+    /// Правки `preprocess.*` из тела `PATCH`.
+    fn pre_edits(body: &str) -> Vec<(String, Value)> {
+        parse_patch(&Bytes::from(body.to_string())).unwrap()
+    }
+
+    /// M8.10 §17.5: `enabled: null` — «как на сервере»: правка `null`, своё положение снимается
+    /// (строка удаляется — `set_user_settings` с `null`); не того типа — 400.
+    #[test]
+    fn patch_enabled_null_inherits() {
+        let e = pre_edits(r#"{"preprocess":{"enabled":null}}"#);
+        assert_eq!(e, vec![(pre::PRE_ENABLED.to_string(), Value::Null)]);
+        let own = UserPreprocess {
+            enabled: Some(false),
+            ..UserPreprocess::default()
+        };
+        let after = own.with_edits(&e);
+        assert_eq!(after.enabled, None);
+        assert_eq!(after.value(pre::PRE_ENABLED), Value::Null);
+        assert!(after.enabled_with(true) && !after.enabled_with(false));
+        for bad in [
+            r#"{"preprocess":{"enabled":1}}"#,
+            r#"{"preprocess":{"enabled":"true"}}"#,
+        ] {
+            let e = parse_patch(&Bytes::from(bad.to_string())).unwrap_err();
+            assert!(matches!(e, ApiError::BadRequest(_)), "{bad}: {e:?}");
+        }
+    }
+
+    /// M8.10 §17.5: старый клиент шлёт `true | false` — это своё значение, и `false` хранится
+    /// (не равно «умолчанию»), сильнее умолчания сервера.
+    #[test]
+    fn old_client_bool_stored_as_own() {
+        for b in [true, false] {
+            let e = pre_edits(&format!(r#"{{"preprocess":{{"enabled":{b}}}}}"#));
+            assert_eq!(e, vec![(pre::PRE_ENABLED.to_string(), Value::Bool(b))]);
+            assert!(!UserPreprocess::is_default(
+                pre::PRE_ENABLED,
+                &Value::Bool(b)
+            ));
+            let u = UserPreprocess::default().with_edits(&e);
+            assert_eq!(u.enabled, Some(b));
+            assert_eq!(u.enabled_with(!b), b);
+        }
+    }
+
+    /// M8.10 §17.5: «как на сервере» без подключения модели — правка `preprocess.*` без 422 (и
+    /// при включённом умолчании сервера); снятие своего «включена» — тоже.
+    #[test]
+    fn inherited_on_without_model_no_422() {
+        let s = WorksSection::default();
+        let w = UserWorks::default();
+        let none = UserPreprocess::default();
+        for body in [
+            r#"{"preprocess":{"budget_ms":45000}}"#,
+            r#"{"preprocess":{"enabled":null}}"#,
+            r#"{"preprocess":{"enabled":false}}"#,
+        ] {
+            assert!(
+                check_preprocess(&pre_edits(body), &none, &w, &s).is_ok(),
+                "{body}"
+            );
+        }
+        let own_on = UserPreprocess {
+            enabled: Some(true),
+            ..UserPreprocess::default()
+        };
+        assert!(
+            check_preprocess(
+                &pre_edits(r#"{"preprocess":{"enabled":null}}"#),
+                &own_on,
+                &w,
+                &s
+            )
+            .is_ok()
+        );
+    }
+
+    /// M8.10 §17.5: своё «включена» после правки без подключения — 422, как раньше; при `[works]
+    /// model_access = off` — 422 и с подключением.
+    #[test]
+    fn own_true_without_model_422() {
+        let s = WorksSection::default();
+        let w = UserWorks::default();
+        let none = UserPreprocess::default();
+        let e = check_preprocess(
+            &pre_edits(r#"{"preprocess":{"enabled":true}}"#),
+            &none,
+            &w,
+            &s,
+        )
+        .unwrap_err();
+        assert!(matches!(e, ApiError::Unprocessable(_)), "{e:?}");
+        // своё «включена» уже стоит — правка порога тоже проверяется
+        let own_on = UserPreprocess {
+            enabled: Some(true),
+            ..UserPreprocess::default()
+        };
+        let e = check_preprocess(
+            &pre_edits(r#"{"preprocess":{"budget_ms":45000}}"#),
+            &own_on,
+            &w,
+            &s,
+        )
+        .unwrap_err();
+        assert!(matches!(e, ApiError::Unprocessable(_)), "{e:?}");
+        let off = WorksSection {
+            model_access: ModelAccess::Off,
+            ..WorksSection::default()
+        };
+        let e = check_preprocess(
+            &pre_edits(r#"{"preprocess":{"enabled":true}}"#),
+            &none,
+            &w,
+            &off,
+        )
+        .unwrap_err();
+        assert!(matches!(e, ApiError::Unprocessable(_)), "{e:?}");
+    }
+
+    /// M8.10 §17.5: поле `preprocess` ответа настроек — `enabled` действующее, `enabled_source`
+    /// (`own | server`), `server_default`, `effective` по действующему; кэш флагов — своё
+    /// значение без умолчания сервера (`None` у пользователя без строки).
+    #[test]
+    fn get_reports_effective_and_source() {
+        let s = WorksSection::default();
+        let w = UserWorks::default();
+        let none = UserPreprocess::default();
+        let j = none.to_json(&w, &s, true);
+        assert_eq!(j["enabled"], json!(true), "{j}");
+        assert_eq!(j["enabled_source"], json!("server"), "{j}");
+        assert_eq!(j["server_default"], json!(true), "{j}");
+        assert_eq!(
+            j["effective"],
+            json!({"on": false, "reason": "no_model", "conn": null}),
+            "{j}"
+        );
+        let j = none.to_json(&w, &s, false);
+        assert_eq!(
+            (
+                &j["enabled"],
+                &j["enabled_source"],
+                &j["effective"]["reason"]
+            ),
+            (&json!(false), &json!("server"), &json!("off")),
+            "{j}"
+        );
+        let own_off = UserPreprocess {
+            enabled: Some(false),
+            ..UserPreprocess::default()
+        };
+        let j = own_off.to_json(&w, &s, true);
+        assert_eq!(
+            (&j["enabled"], &j["enabled_source"], &j["server_default"]),
+            (&json!(false), &json!("own"), &json!(true)),
+            "{j}"
+        );
+        assert_eq!(UserFlags::defaults(IdeasMode::Review).preprocess, None);
     }
 
     /// M6.6 §5.3: значение, прочитанное до правки настроек (поколение сменилось за чтение), в кэш

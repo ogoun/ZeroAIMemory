@@ -95,6 +95,10 @@ pub struct AppState {
     /// Кэш настроек пользователей (M6.6 §5.3, [`api::user_settings::UserFlagsCache`]): `/recall`
     /// и режим идей владельца базы; `PATCH` настроек сбрасывает запись пользователя.
     pub user_flags: Arc<api::user_settings::UserFlagsCache>,
+    /// Умолчание справки локальной модели у пользователей без своего выбора (M8.10 §17.5,
+    /// [`crate::preprocess::settings::PRE_DEFAULT_KEY`]): читается при старте, `PATCH
+    /// /admin/settings` меняет его сразу ([`AppState::preprocess_default`]).
+    pub preprocess_default: Arc<std::sync::atomic::AtomicBool>,
     /// Разрешения на большие тела запросов (`POST /entries` с отчётом MCP, `/mcp`; M5.5).
     pub big_bodies: api::big_body::BigBodies,
     /// Версии компонентов `/health.components` (M7.4 §7.6 п. 4): версия внешнего Qdrant —
@@ -164,6 +168,12 @@ impl AppState {
     /// WebUI администратора, M7.6 §9.9): новое значение действует со следующего снимка.
     pub fn works(&self) -> Arc<crate::config::WorksSection> {
         self.works_cfg.get()
+    }
+
+    /// Умолчание справки локальной модели у пользователей без своего выбора (M8.10 §17.5).
+    pub fn preprocess_default(&self) -> bool {
+        self.preprocess_default
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Штатная остановка фоновых частей. Фоновые задачи, держащие `Db` (соединения SQLite), и как
@@ -417,6 +427,41 @@ fn open_system(dd: &DataDir) -> anyhow::Result<SystemStore> {
     })
 }
 
+/// Справка локальной модели при старте (M8.10 §17.5): шаг перехода — строки
+/// `preprocess.enabled = false`, записанные до трёх положений (тогда «выключено» было умолчанием и
+/// от выбора не отличалось), снимаются один раз под отметкой
+/// [`crate::preprocess::settings::PRE_INHERIT_MARK`] — такие пользователи идут за умолчанием
+/// сервера; не миграция схемы **[решение исполнителя M8.10]**: новая версия `system.db` закрыла бы
+/// ручной откат выпуска. Возвращает умолчание сервера (нет строки или не прочитано —
+/// [`crate::preprocess::settings::PRE_DEFAULT`]). Сбой — WARN, старт продолжается.
+async fn preprocess_boot(system: &SystemStore) -> bool {
+    use crate::preprocess::settings as pre;
+    match system
+        .once_delete_user_settings(
+            pre::PRE_INHERIT_MARK,
+            pre::PRE_ENABLED,
+            &serde_json::Value::Bool(false),
+        )
+        .await
+    {
+        Ok(Some(n)) if n > 0 => tracing::info!(
+            rows = n,
+            "справка локальной модели: явные «выключено» прежних выпусков сняты — эти пользователи \
+             идут за умолчанием сервера"
+        ),
+        Ok(_) => {}
+        Err(e) => tracing::warn!(error = %e, "справка локальной модели: шаг перехода не выполнен"),
+    }
+    system
+        .get_setting::<bool>(pre::PRE_DEFAULT_KEY)
+        .await
+        .unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "умолчание справки локальной модели не прочитано: включена");
+            None
+        })
+        .unwrap_or(pre::PRE_DEFAULT)
+}
+
 /// Фаза 2: система, администратор, роутер.
 pub(crate) async fn finish(p: Prepared) -> anyhow::Result<(Router, AppState, BootReport)> {
     let Prepared {
@@ -507,6 +552,8 @@ pub(crate) async fn finish(p: Prepared) -> anyhow::Result<(Router, AppState, Boo
             Stored::from_row(row.as_ref()),
         ))
     };
+    // справка локальной модели (M8.10 §17.5): умолчание сервера и одноразовый шаг перехода
+    let preprocess_default = preprocess_boot(&system).await;
     // проверка выпусков (M8.9 §4): своя версия, платформа сборки, сборка комплекта по каталогу
     // `zam-server` (`deploy/cuda.toml` — gpu); не определилась — проверки отвечают ошибкой
     // (M8.10 §11, D07)
@@ -556,6 +603,7 @@ pub(crate) async fn finish(p: Prepared) -> anyhow::Result<(Router, AppState, Boo
         purge: Arc::default(),
         glossary: Arc::default(),
         user_flags: Arc::default(),
+        preprocess_default: Arc::new(std::sync::atomic::AtomicBool::new(preprocess_default)),
         code: Arc::default(),
         export_slots: Arc::new(tokio::sync::Semaphore::new(
             api::transfer::export::EXPORT_SLOTS,
