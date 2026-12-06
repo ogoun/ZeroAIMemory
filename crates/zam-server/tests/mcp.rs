@@ -6621,8 +6621,8 @@ async fn update_entry_supersede_without_data() {
     assert!(o.text.starts_with("Новая i:"), "{}", o.text);
     assert!(
         o.text.contains(
-            "warning: вид взят из прежней записи; data.decision не перенесены — передайте их, \
-             если они те же"
+            "warning: вид взят из прежней записи; data.decision не перенесено — передайте его, \
+             если оно то же"
         ),
         "{}",
         o.text
@@ -6636,4 +6636,34 @@ async fn update_entry_supersede_without_data() {
         .json();
     assert_eq!(e["data"]["kind"], "decision", "{e}");
     assert_eq!(e["supersedes_id"], json!(old), "{e}");
+}
+
+/// Правка рецензии T13а (Important 2): `memory_log` с `supersedes_id` и меткой `‹secret-N›` без
+/// `supersedes_rev` — 428 REST: текст называет `supersedes_rev` и замещаемую запись (не
+/// `If-Match` и не общую подсказку о `rev`/`base_rev`), с хвостом о метках; `_meta` — из ответа.
+/// Ссылка — как у `memory_update_entry`: голый id — `e:<id>`.
+#[tokio::test]
+async fn log_supersedes_marks_without_rev_names_supersedes_rev() {
+    let a = api("mcp-428-log-supersedes", |_| {}).await;
+    let eid = mcp_insight(&a, "Запись под замену с меткой").await;
+    let r = call_result(
+        &a,
+        "memory_log",
+        json!({"kind": "insight", "title": "Замена с меткой", "body": "token: ‹secret-1›",
+               "data": {"kind": "gotcha"}, "supersedes_id": &eid}),
+    )
+    .await;
+    let meta = problem_meta(&r);
+    assert_eq!(meta["status"], 428, "{r}");
+    let text = result_text(&r);
+    assert!(
+        text.contains(&format!(
+            ": нужен supersedes_rev — номер текущей ревизии e:{eid}: memory_read e:{eid} (поле \
+             rev) и повтор с supersedes_rev (метки ‹secret-…› нового текста — по виду \
+             замещаемой записи)"
+        )),
+        "{text}"
+    );
+    assert!(!text.contains("If-Match"), "{text}");
+    assert!(!text.contains("base_rev"), "{text}");
 }

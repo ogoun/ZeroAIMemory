@@ -552,54 +552,7 @@ async fn admin_routes_reject_tokens_and_anonymous() {
         "{j}"
     );
     // сессия пользователя WebUI (пароль сменён) — «только администратору»
-    let uid = c.create("olga").await["user"]["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let (s, j) = c
-        .call(
-            Method::POST,
-            &format!("/api/v1/admin/users/{uid}/password"),
-            Some(json!({"password": "olga-first-pass"})),
-        )
-        .await;
-    assert_eq!(s, StatusCode::OK, "{j}");
-    let r = c
-        .app
-        .clone()
-        .oneshot(
-            Request::post("/api/v1/auth/login")
-                .body(Body::from(
-                    json!({"login": "olga", "password": "olga-first-pass"}).to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(r.status(), StatusCode::OK);
-    let user_cookie = r.headers()[header::SET_COOKIE]
-        .to_str()
-        .unwrap()
-        .split(';')
-        .next()
-        .unwrap()
-        .to_string();
-    let user_csrf = json_of(r).await["csrf"].as_str().unwrap().to_string();
-    let r = c
-        .app
-        .clone()
-        .oneshot(
-            Request::post("/api/v1/auth/password")
-                .header(header::COOKIE, &user_cookie)
-                .header("x-csrf-token", &user_csrf)
-                .body(Body::from(
-                    json!({"old": "olga-first-pass", "new": "olga-second-pass"}).to_string(),
-                ))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(r.status(), StatusCode::NO_CONTENT);
+    let (user_cookie, _) = c.user_session("olga").await;
     let r = c
         .app
         .clone()
@@ -643,7 +596,8 @@ const ADMIN_SETTINGS: &str = "/api/v1/admin/settings";
 const PRE_DEFAULT_KEY: &str = "preprocess.default_enabled";
 
 impl Ctx {
-    /// Сессия WebUI пользователя `name` (пароль сменён — вход без требования смены).
+    /// Сессия WebUI `(cookie, csrf)` нового пользователя `name` с паролем после обязательной
+    /// смены — той же сессией (смена пароля её не закрывает), как `common::reports::ready_user`.
     async fn user_session(&self, name: &str) -> (String, String) {
         let uid = self.create(name).await["user"]["id"]
             .as_str()
@@ -658,17 +612,16 @@ impl Ctx {
             )
             .await;
         assert_eq!(s, StatusCode::OK, "{j}");
-        let login = |pw: String| {
-            Request::post("/api/v1/auth/login")
-                .body(Body::from(
-                    json!({"login": name, "password": pw}).to_string(),
-                ))
-                .unwrap()
-        };
         let r = self
             .app
             .clone()
-            .oneshot(login(first.clone()))
+            .oneshot(
+                Request::post("/api/v1/auth/login")
+                    .body(Body::from(
+                        json!({"login": name, "password": first}).to_string(),
+                    ))
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(r.status(), StatusCode::OK);
@@ -694,16 +647,6 @@ impl Ctx {
             .await
             .unwrap();
         assert_eq!(r.status(), StatusCode::NO_CONTENT);
-        let r = self.app.clone().oneshot(login(second)).await.unwrap();
-        assert_eq!(r.status(), StatusCode::OK);
-        let cookie = r.headers()[header::SET_COOKIE]
-            .to_str()
-            .unwrap()
-            .split(';')
-            .next()
-            .unwrap()
-            .to_string();
-        let csrf = json_of(r).await["csrf"].as_str().unwrap().to_string();
         (cookie, csrf)
     }
 

@@ -572,9 +572,11 @@ test('Справка: три положения и подпись, без при
   await expect(radio('Как на сервере')).toBeChecked();
   await expect(now).toHaveText('Сейчас: включена (как на сервере)');
   // без подключения модели «Включена» недоступна, прочие — всегда
-  // пояснение «Включена — после подключения модели» есть ровно тогда, когда радио недоступно
-  if ((await sec.locator('#pre-enabled-note').count()) > 0) await expect(radio('Включена')).toBeDisabled();
-  else await expect(radio('Включена')).toBeEnabled();
+  // у администратора свежего стенда подключения модели нет (данные e2e — с нуля на каждый прогон,
+  // модель подключают и снимают более поздние файлы): «Включена» недоступна с пояснением
+  await expect(sec.getByTestId('pre-works-conn')).toContainText('у внутренних работ подключения нет');
+  await expect(sec.locator('#pre-enabled-note')).toContainText('«Включена» — после подключения модели');
+  await expect(radio('Включена')).toBeDisabled();
   await expect(radio('Выключена')).toBeEnabled();
   await expect(radio('Как на сервере')).toBeEnabled();
 

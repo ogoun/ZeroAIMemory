@@ -63,8 +63,9 @@ async fn patch(a: &Api, body: Value) -> Resp {
     a.adm(Method::PATCH, SETTINGS, Some(body), None).await
 }
 
-/// Своё подключение препроцессинга к подставной модели и выключатель.
-async fn connect(a: &Api, m: &MockModel, extra: Value) {
+/// Своё подключение препроцессинга к подставной модели и выключатель (`extra` поверх: `enabled:
+/// null` — «как на сервере»); ответ `PATCH` — справка действует.
+async fn connect(a: &Api, m: &MockModel, extra: Value) -> Value {
     vault_item(a, "llm-pre", &m.base_url()).await;
     let mut pre = json!({
         "enabled": true,
@@ -75,12 +76,9 @@ async fn connect(a: &Api, m: &MockModel, extra: Value) {
     }
     let r = patch(a, json!({ "preprocess": pre })).await;
     ok(&r, StatusCode::OK);
-    assert_eq!(
-        r.json()["preprocess"]["effective"]["on"],
-        true,
-        "{}",
-        r.text()
-    );
+    let j = r.json();
+    assert_eq!(j["preprocess"]["effective"]["on"], true, "{j}");
+    j
 }
 
 /// Память теста: заметка Knowledge (находит затравка) и ловушка (находит поиск модели).
@@ -827,18 +825,11 @@ async fn mcp_recall_deep() {
 
 const ADMIN_SETTINGS: &str = "/api/v1/admin/settings";
 
-/// Своё подключение препроцессинга без выключателя: положение — «как на сервере».
+/// [`connect`] без своего выключателя: положение — «как на сервере» (умолчание сервера —
+/// включена), строки `preprocess.enabled` нет.
 async fn connect_inherited(a: &Api, m: &MockModel) {
-    vault_item(a, "llm-pre", &m.base_url()).await;
-    let r = patch(
-        a,
-        json!({"preprocess": {"model": {"protocol": "openai", "vault": "llm-pre",
-                                        "model": "mock-model"}}}),
-    )
-    .await;
-    ok(&r, StatusCode::OK);
-    let p = &r.json()["preprocess"];
-    assert_eq!(p["enabled_source"], "server", "{p}");
+    let j = connect(a, m, json!({"enabled": null})).await;
+    assert_eq!(j["preprocess"]["enabled_source"], "server", "{j}");
     let rows = a.st.system.user_settings(a.st.admin_id).await.unwrap();
     assert!(
         !rows.iter().any(|(k, _)| k == "preprocess.enabled"),

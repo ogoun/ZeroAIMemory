@@ -1181,7 +1181,9 @@ pub const DATA_NOT_CARRIED: &str = "data_not_carried";
 /// ревизии не переносится (`decided_by: human` перешёл бы к записи агента, `evidence`
 /// подтверждала бы чужой текст; уверенность не наследуется — `theorem` без `data.evidence` —
 /// 422, как раньше) **[решение исполнителя M8.10]**: возвращаются имена таких полей, которых нет
-/// в теле. Вид в теле есть или у прежней записи его нет — `data` без изменений, пусто.
+/// в теле. Ключи ADR верхнего уровня записи до M6 ([`DECISION_TOP_LEVEL`]) называются `decision`:
+/// в новой записи их место — `data.decision`, на верхнем уровне они дали бы 422 (правка рецензии
+/// T13а, Minor B4). Вид в теле есть или у прежней записи его нет — `data` без изменений, пусто.
 fn inherit_kind(data: &mut Value, old: &Value) -> Vec<String> {
     if data.is_null() {
         *data = empty_object();
@@ -1196,12 +1198,18 @@ fn inherit_kind(data: &mut Value, old: &Value) -> Vec<String> {
         return Vec::new();
     }
     o.insert("kind".into(), kind.clone());
-    old.as_object()
-        .into_iter()
-        .flat_map(|m| m.iter())
-        .filter(|(k, v)| *k != "kind" && !v.is_null() && !o.contains_key(k.as_str()))
-        .map(|(k, _)| k.clone())
-        .collect()
+    let mut left: Vec<String> = Vec::new();
+    for (k, v) in old.as_object().into_iter().flat_map(|m| m.iter()) {
+        let k = if DECISION_TOP_LEVEL.contains(&k.as_str()) {
+            "decision"
+        } else {
+            k.as_str()
+        };
+        if k != "kind" && !v.is_null() && !o.contains_key(k) && !left.iter().any(|x| x == k) {
+            left.push(k.to_string());
+        }
+    }
+    left
 }
 
 /// `POST /entries/{id}/supersede {новая запись}` → 201 `{entry, superseded}` (повтор по
@@ -1405,6 +1413,12 @@ mod tests {
         let mut d = json!({"kind": null});
         assert_eq!(inherit_kind(&mut d, &old), ["decision"]);
         assert_eq!(d["kind"], "decision");
+        // ADR-ключи верхнего уровня записи до M6 — одним `decision`
+        let legacy = json!({"kind": "decision", "options": ["a"], "chosen": "a", "rationale": "r"});
+        let mut d = Value::Null;
+        assert_eq!(inherit_kind(&mut d, &legacy), ["decision"]);
+        let mut d = json!({"decision": {"chosen": "a"}});
+        assert!(inherit_kind(&mut d, &legacy).is_empty());
         // у прежней вида нет — тело как есть (422 «data.kind» — у check_insight_data)
         let mut d = json!({});
         assert!(inherit_kind(&mut d, &json!({})).is_empty());

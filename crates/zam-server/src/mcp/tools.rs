@@ -1179,7 +1179,8 @@ fn done(f: Fmt, reply: &Reply, md: impl FnOnce(&Value) -> String) -> Res {
 
 /// Текст предупреждения ответа для агента: `data_not_carried: decision, experiment` замещения
 /// insight (M8.10 §17.6) — строкой «вид взят из прежней записи; data.decision, data.experiment
-/// не перенесены — передайте их, если они те же»; прочие — как есть.
+/// не перенесены — передайте их, если они те же» (одно поле — «data.decision не перенесено —
+/// передайте его, если оно то же», правка рецензии T13а, Minor B9); прочие — как есть.
 fn warning_text(x: &Value) -> String {
     let Some(s) = x.as_str() else {
         return x.to_string();
@@ -1194,10 +1195,12 @@ fn warning_text(x: &Value) -> String {
                 .filter(|f| !f.is_empty())
                 .map(|f| format!("data.{f}"))
                 .collect();
-            format!(
-                "вид взят из прежней записи; {} не перенесены — передайте их, если они те же",
-                fields.join(", ")
-            )
+            let tail = if fields.len() == 1 {
+                "не перенесено — передайте его, если оно то же"
+            } else {
+                "не перенесены — передайте их, если они те же"
+            };
+            format!("вид взят из прежней записи; {} {tail}", fields.join(", "))
         }
         None => s.to_string(),
     }
@@ -1775,6 +1778,12 @@ async fn log(rest: &Rest, args: &mut JsonObject) -> Res {
         "supersedes_rev",
     ];
     let mut body = pick(args, &keys);
+    // замещение при записи: 428 REST (метки `‹secret-…›` без `supersedes_rev`) называет
+    // `supersedes_rev` и замещаемую запись, а не `If-Match` (правка рецензии T13а, Important 2)
+    let supersedes = args
+        .get("supersedes_id")
+        .and_then(Value::as_str)
+        .map(entry_ref_arg);
     if report {
         // у отчёта прочие поля REST отклонит 400 (неизвестное поле) — агент увидит причину;
         // `images` (base64 до `reports.mcp_max_bytes`) переносится без копии
@@ -1791,6 +1800,12 @@ async fn log(rest: &Rest, args: &mut JsonObject) -> Res {
         &extra,
     )
     .await
+    .map_err(|e| match &supersedes {
+        Some(r) => match rev_fail_in(e, "supersedes_rev", r) {
+            Ok(f) | Err(f) => f,
+        },
+        None => e,
+    })
     .map_err(|e| if report { report_hint(e) } else { e })?;
     if report {
         // отчёт — для человека: агенту только ссылка (тела и `p:` нет, спецификация §7)
@@ -1914,30 +1929,46 @@ fn entry_ref_arg(raw: &str) -> String {
 /// сделать. Текущую ревизию в ответ не кладём: защита `If-Match` от потери чужой правки потеряла
 /// бы смысл.
 fn rev_required(r: &str) -> String {
-    format!("нужен rev — номер текущей ревизии {r}: memory_read {r} (поле rev) и повтор с rev")
+    rev_required_in("rev", r)
 }
 
-/// Ошибка правки записи: ответ 428 REST (замещение с метками `‹secret-…›` без ревизии и иные) —
-/// текст [`rev_required`] вместо `detail` REST (у меток — хвост о них), `_meta` — из ответа;
-/// прочие — с подсказкой о ревизии, как раньше.
-fn rev_fail(e: Fail, reference: &str) -> Fail {
+/// Текст 428: нужен параметр `field` — ревизия записи `r` ([`rev_required`]; у `memory_log` с
+/// `supersedes_id` — `supersedes_rev`, правка рецензии T13а, Important 2).
+fn rev_required_in(field: &str, r: &str) -> String {
+    format!(
+        "нужен {field} — номер текущей ревизии {r}: memory_read {r} (поле rev) и повтор с {field}"
+    )
+}
+
+/// Ответ 428 REST с ревизией записи `reference` в параметре `field` (замещение с метками
+/// `‹secret-…›` без ревизии и иные) — текст [`rev_required_in`] вместо `detail` REST (у меток —
+/// хвост о них), `_meta` — из ответа; иная ошибка — `Err` с ней же.
+fn rev_fail_in(e: Fail, field: &str, reference: &str) -> Result<Fail, Fail> {
     match e {
         Fail::Rest { reply, .. } if reply.status == StatusCode::PRECONDITION_REQUIRED => {
             let marks = reply.json()["detail"]
                 .as_str()
                 .is_some_and(|d| d.contains("‹secret-"));
-            let mut detail = rev_required(reference);
+            let mut detail = rev_required_in(field, reference);
             if marks {
                 detail.push_str(" (метки ‹secret-…› нового текста — по виду замещаемой записи)");
             }
-            Fail::Rest {
+            Ok(Fail::Rest {
                 reply,
                 hint: None,
                 detail: Some(detail),
-            }
+            })
         }
-        e => e.hint("Ревизию записи (rev) даёт memory_read её id или карточка memory_search."),
+        e => Err(e),
     }
+}
+
+/// Ошибка правки записи: ответ 428 REST — [`rev_fail_in`] с `rev`; прочие — с подсказкой о
+/// ревизии, как раньше.
+fn rev_fail(e: Fail, reference: &str) -> Fail {
+    rev_fail_in(e, "rev", reference).unwrap_or_else(|e| {
+        e.hint("Ревизию записи (rev) даёт memory_read её id или карточка memory_search.")
+    })
 }
 
 async fn update_entry(rest: &Rest, args: &JsonObject) -> Res {

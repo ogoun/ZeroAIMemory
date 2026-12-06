@@ -225,19 +225,28 @@ test.describe('справка по умолчанию', () => {
     await openSettings(page);
     const box = page.getByRole('checkbox', { name: /Справка локальной модели у пользователей по умолчанию/ });
     await expect(box).toBeChecked();
-    const note = page.getByTestId('pre-default-note');
-    await expect(note).toContainText('Действует у тех, кто не выбрал сам.');
-    await expect(note).toContainText('Без подключения модели справки нет.');
-    await expect(note.getByRole('link', { name: 'Подключение агента' })).toHaveAttribute('href', '#/agent-setup');
-    await box.uncheck();
-    await expect(page.getByText('Справка локальной модели по умолчанию выключена.')).toBeVisible();
-    await page.reload();
-    await expect(box).not.toBeChecked();
-    // вернуть умолчание (сервер e2e общий)
-    await box.check();
-    await expect(page.getByText('Справка локальной модели по умолчанию включена.')).toBeVisible();
-    await page.reload();
-    await expect(box).toBeChecked();
+    try {
+      const note = page.getByTestId('pre-default-note');
+      await expect(note).toContainText('Действует у тех, кто не выбрал сам.');
+      await expect(note).toContainText('Без подключения модели справки нет.');
+      await expect(note.getByRole('link', { name: 'Подключение агента' })).toHaveAttribute('href', '#/agent-setup');
+      await box.uncheck();
+      await expect(page.getByText('Справка локальной модели по умолчанию выключена.')).toBeVisible();
+      await page.reload();
+      await expect(box).not.toBeChecked();
+      await box.check();
+      await expect(page.getByText('Справка локальной модели по умолчанию включена.')).toBeVisible();
+      await page.reload();
+      await expect(box).toBeChecked();
+    } finally {
+      // сервер e2e общий: умолчание — снова «включена» и при падении посередине (иначе ложно
+      // красным станет «Справка: три положения» в agent-setup.spec.ts) — запросом, не страницей
+      const me = (await (await page.request.get(`${base()}api/v1/auth/me`)).json()) as { csrf: string };
+      await page.request.patch(`${base()}api/v1/admin/settings`, {
+        headers: { 'X-CSRF-Token': me.csrf },
+        data: { preprocess: { default_enabled: true } },
+      });
+    }
     expect(problems, problems.join('\n')).toEqual([]);
   });
 

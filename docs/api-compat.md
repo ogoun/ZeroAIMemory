@@ -505,7 +505,10 @@ recall.timeout_ms)` (`recall.max_timeout_ms` по умолчанию — 30000) 
 записи. Прочее `data` прежней ревизии не переносится (решение ADR `data.decision`, `experiment`,
 `evidence`): если такие поля были и тело их не передало — строка `warnings` новой записи
 `data_not_carried: <поле>, <поле>` (MCP показывает её как «вид взят из прежней записи;
-data.decision не перенесены — передайте их, если они те же»). Уверенность не наследуется:
+data.decision, data.experiment не перенесены — передайте их, если они те же», одно поле — «…
+не перенесено — передайте его, если оно то же»). Ключи ADR верхнего уровня записей до M6
+(`options`, `chosen`, `rationale`, `consequences`, `revisit_if`) называются `decision`: их место —
+`data.decision`. Уверенность не наследуется:
 `certainty: theorem` агента без `data.evidence` — 422 `evidence-required`, как раньше. У термина
 — без изменений: `data.definition` обязательно.
 
@@ -1229,8 +1232,10 @@ WebUI — как раньше (тело не нужно, `by: human`, `channel: 
 `rev` — отказ инструмента до запроса, 428 `about:blank`; ответ REST 428 (замещение с метками
 `‹secret-…›` без ревизии) — `_meta` из ответа. Текст обоих называет параметр `rev` и запись, как её
 передал агент (голый id — `e:<id>`): «нужен rev — номер текущей ревизии <ссылка>: memory_read
-<ссылка> (поле rev) и повтор с rev»; у прочих инструментов при 428 `detail` REST с заголовком HTTP
-(`If-Match`) не выводится — его заменяет подсказка о `rev`/`base_rev`.
+<ссылка> (поле rev) и повтор с rev». `memory_log` с `supersedes_id` при 428 REST (метки без
+`supersedes_rev`) — тот же текст с параметром `supersedes_rev` и замещаемой записью; у прочих
+инструментов при 428 `detail` REST с заголовком HTTP (`If-Match`) не выводится — его заменяет
+подсказка о `rev`/`base_rev`.
 
 `scope` и `filters` у `memory_search` с 0.0.35-m8.10 — схемы с полями: `scope` — `solution`
 (GUID), `include_knowledge`, `include_rules`, `all_solutions` (boolean), `path_prefix`, `area`;

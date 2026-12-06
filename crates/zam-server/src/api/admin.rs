@@ -805,11 +805,9 @@ pub async fn patch_settings(
     }
     if let Some(to) = pre_to {
         use crate::preprocess::settings::PRE_DEFAULT_KEY;
-        let from = st.preprocess_default();
+        // строка и значение в памяти — под одним замком (`AppState::set_preprocess_default`)
+        let from = st.set_preprocess_default(to).await?;
         if from != to {
-            st.system.set_setting(PRE_DEFAULT_KEY, &to).await?;
-            st.preprocess_default
-                .store(to, std::sync::atomic::Ordering::Relaxed);
             st.system
                 .audit(
                     ACTOR,

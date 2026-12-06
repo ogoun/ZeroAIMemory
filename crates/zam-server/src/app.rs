@@ -97,8 +97,9 @@ pub struct AppState {
     pub user_flags: Arc<api::user_settings::UserFlagsCache>,
     /// Умолчание справки локальной модели у пользователей без своего выбора (M8.10 §17.5,
     /// [`crate::preprocess::settings::PRE_DEFAULT_KEY`]): читается при старте, `PATCH
-    /// /admin/settings` меняет его сразу ([`AppState::preprocess_default`]).
-    pub preprocess_default: Arc<std::sync::atomic::AtomicBool>,
+    /// /admin/settings` меняет его сразу ([`AppState::preprocess_default`],
+    /// [`AppState::set_preprocess_default`]).
+    preprocess_default: Arc<PreprocessDefault>,
     /// Разрешения на большие тела запросов (`POST /entries` с отчётом MCP, `/mcp`; M5.5).
     pub big_bodies: api::big_body::BigBodies,
     /// Версии компонентов `/health.components` (M7.4 §7.6 п. 4): версия внешнего Qdrant —
@@ -173,7 +174,26 @@ impl AppState {
     /// Умолчание справки локальной модели у пользователей без своего выбора (M8.10 §17.5).
     pub fn preprocess_default(&self) -> bool {
         self.preprocess_default
+            .on
             .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Новое умолчание справки (`PATCH /admin/settings`): строка `settings` и значение в памяти —
+    /// под одним замком, «записать → выставить» (правка рецензии T13а, Minor B3: два одновременных
+    /// `PATCH` не разводят их до перезапуска). Возвращает прежнее значение; не изменилось — без
+    /// записи. Ошибка записи — значение в памяти прежнее.
+    pub async fn set_preprocess_default(&self, to: bool) -> Result<bool, zam_store::StoreError> {
+        let _write = self.preprocess_default.write.lock().await;
+        let from = self.preprocess_default();
+        if from != to {
+            self.system
+                .set_setting(crate::preprocess::settings::PRE_DEFAULT_KEY, &to)
+                .await?;
+            self.preprocess_default
+                .on
+                .store(to, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(from)
     }
 
     /// Штатная остановка фоновых частей. Фоновые задачи, держащие `Db` (соединения SQLite), и как
@@ -328,6 +348,23 @@ pub async fn os_stop_signals() {
     #[cfg(not(any(unix, windows)))]
     let term = std::future::pending::<()>();
     tokio::select! { _ = ctrl_c => {}, _ = term => {} }
+}
+
+/// Умолчание справки локальной модели (M8.10 §17.5): значение — для чтения без замка (`/recall`),
+/// замок — для записи строки `settings` вместе со значением ([`AppState::set_preprocess_default`]).
+#[derive(Debug, Default)]
+pub struct PreprocessDefault {
+    on: std::sync::atomic::AtomicBool,
+    write: tokio::sync::Mutex<()>,
+}
+
+impl PreprocessDefault {
+    fn new(on: bool) -> PreprocessDefault {
+        PreprocessDefault {
+            on: std::sync::atomic::AtomicBool::new(on),
+            write: tokio::sync::Mutex::new(()),
+        }
+    }
 }
 
 // Вручную: хэш пароля и пути не должны попадать в отладочный вывод.
@@ -603,7 +640,7 @@ pub(crate) async fn finish(p: Prepared) -> anyhow::Result<(Router, AppState, Boo
         purge: Arc::default(),
         glossary: Arc::default(),
         user_flags: Arc::default(),
-        preprocess_default: Arc::new(std::sync::atomic::AtomicBool::new(preprocess_default)),
+        preprocess_default: Arc::new(PreprocessDefault::new(preprocess_default)),
         code: Arc::default(),
         export_slots: Arc::new(tokio::sync::Semaphore::new(
             api::transfer::export::EXPORT_SLOTS,

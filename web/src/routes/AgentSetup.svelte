@@ -502,28 +502,22 @@
     if (preErrors[k]) preErrors = { ...preErrors, [k]: undefined };
   }
 
-  async function setPreEnabled(on: boolean) {
-    const my = flagsSeq;
-    const uid = userId;
-    clearPreMessages();
-    clearPreError('enabled');
-    preBusy = true;
-    try {
-      const r = await patchPreprocess({ enabled: on }, admin ? uid : null);
-      if (my !== flagsSeq) return;
-      showPre(r, true);
-      preNotice = on ? 'Препроцессинг запроса включён.' : 'Препроцессинг запроса выключен.';
-    } catch (e) {
-      if (my !== flagsSeq) return;
-      preFail(e);
-      // выбор не принят: выключатель — снова по сохранённой настройке
-      if (pre) pre = { ...pre };
-    } finally {
-      preBusy = false;
+  /** Выбор не принят: положения справки и прежний флажок — снова по сохранённой настройке.
+   * `checked={…}` Svelte 5 идёт через кэширующий `set_checked`, и новый объект `pre` с тем же
+   * значением DOM не возвращает (i:01M95GH1FDEPNRRJ0X5QQGKANE) — выставляем узлы явно. */
+  function resetPreInputs() {
+    if (!pre) return;
+    const want = choiceOf(pre);
+    const root = document.getElementById('setup-preprocess');
+    for (const el of root?.querySelectorAll<HTMLInputElement>('input[name="pre-choice"]') ?? []) {
+      el.checked = el.value === want;
     }
+    const box = root?.querySelector<HTMLInputElement>('input[name="pre-enabled"]');
+    if (box) box.checked = pre.enabled;
   }
 
-  /** Три положения (M8.10 §17.5): `null` — «как на сервере». */
+  /** Справка локальной модели: три положения (M8.10 §17.5; `server` — `null`, «как на сервере»)
+   * и прежний флажок сервера без признака (`on` | `off`) — один обработчик. */
   async function setPreChoice(c: PreChoice) {
     const my = flagsSeq;
     const uid = userId;
@@ -538,8 +532,7 @@
     } catch (e) {
       if (my !== flagsSeq) return;
       preFail(e);
-      // выбор не принят: положение — снова по сохранённой настройке
-      if (pre) pre = { ...pre };
+      resetPreInputs();
     } finally {
       preBusy = false;
     }
@@ -1259,11 +1252,12 @@
         <label class="opt">
           <input
             type="checkbox"
+            name="pre-enabled"
             checked={p.enabled}
             disabled={preBusy || (!p.enabled && noConn)}
             aria-invalid={preErrors.enabled ? 'true' : undefined}
             aria-describedby={preErrors.enabled ? 'pre-enabled-err' : noConn && !p.enabled ? 'pre-enabled-note' : undefined}
-            onchange={(e) => setPreEnabled(e.currentTarget.checked)}
+            onchange={(e) => setPreChoice(e.currentTarget.checked ? 'on' : 'off')}
           />
           <span>Включить локальный препроцессинг запроса <code class="muted small">preprocess.enabled</code></span>
         </label>
