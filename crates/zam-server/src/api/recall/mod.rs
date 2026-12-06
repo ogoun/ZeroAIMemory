@@ -19,11 +19,12 @@
 //!   процесса и засчитывается один раз, цели — только в области запроса;
 //! - **живость по процессу агента** (M8.10 §7 п. 6, признак `snapshot_local_live`):
 //!   `local_sessions: {live: [id…], gone: [id…]}` у `session_start` (любой `source`; у прочих
-//!   событий молча не действует) — свидетельство клиента той же машины ([`local_evidence`]):
-//!   принимаются первые [`LOCAL_SESSIONS_MAX`] id (`live`, затем `gone`, повторы — по первому)
-//!   сессий пользователя запроса в решении запроса, прочее молча отбрасывается. `live` — сессия
-//!   жива при любом молчании (раздела «Последнее известное состояние» о ней нет, подпись «идёт»),
-//!   `gone` — оборвана сразу, без правила 10 мин; действует на этот ответ, не хранится;
+//!   событий молча не действует) — свидетельство клиента той же машины ([`local_evidence`]; не
+//!   нужен ни раздел снимка, ни «Прошлая работа» — не читается): принимаются первые
+//!   [`LOCAL_SESSIONS_MAX`] (16) id (`live`, затем `gone`, повторы — по первому) сессий
+//!   пользователя запроса в решении запроса, прочее молча отбрасывается. `live` — сессия жива при
+//!   любом молчании (раздела «Последнее известное состояние» о ней нет, подпись «идёт»), `gone` —
+//!   оборвана сразу, без правила 10 мин; действует на этот ответ, не хранится;
 //! - **дисциплина задачи и протокол** (M8.7 §3.3, §5.2): у `session_start` (любой `source`) и
 //!   `recovery` — первыми в `### Задачи` до [`STALE_TASK_LINES_MAX`] строк-действий
 //!   [`stale_task_line`] о задачах сессии ([`zam_store::session_tasks`]) `in_progress`, чей
@@ -348,6 +349,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::time::Instant;
 use zam_core::shell::PATH_WORDS_MAX;
+use zam_core::snapshot::LOCAL_SESSIONS_MAX;
 use zam_core::{AGENT_BLOCK_VERSION, Id, SolutionGuid, TargetKind, TargetRef};
 use zam_search::recall::{
     CoverageQuery, CoverageRule, HINT_PREFIX, Section, diagnostic_lines, error_regex_matches,
@@ -674,8 +676,6 @@ struct LocalSessionsReq {
     gone: Vec<String>,
 }
 
-/// Принятых id свидетельства `local_sessions` (M8.10 §7 п. 6; клиент шлёт не больше стольких).
-pub const LOCAL_SESSIONS_MAX: usize = 16;
 /// Сырых id `local_sessions`, которые сверяются с базой: лишнее (чужой или неисправный клиент) не
 /// стоит запроса к базе.
 const LOCAL_SCAN_MAX: usize = 64;
@@ -1831,7 +1831,7 @@ async fn digest(
     let mut sections: Vec<(Option<&'static str>, Vec<Cand>)> = Vec::new();
     // свидетельство живости клиента той же машины (M8.10 §7 п. 6): раздел снимка и «Прошлая
     // работа»
-    let evidence = local_evidence(st, req, headers, targets, user, deadline).await;
+    let evidence = local_evidence(st, req, headers, targets, user, recovery, deadline).await;
 
     // задачи в работе — первыми после уведомлений (M4.5 §3): их ждёт агент, начавший сессию
     let sol = solution_space(targets);
@@ -2267,7 +2267,10 @@ async fn handoff_part(
 }
 
 /// Свидетельство живости клиента той же машины (M8.10 §7 п. 6, поле `local_sessions`): только
-/// `session_start` в решении запроса. Просматриваются первые [`LOCAL_SCAN_MAX`] id (`live`,
+/// `session_start` в решении запроса и только если оно нужно — раздел снимка дайджеста
+/// (`snapshot_tokens > 0`, не пакет восстановления `recovery`) или «Прошлая работа»
+/// (`handoff_tokens > 0`, [`handoff::wanted`]); иначе база не читается (наблюдение рецензии
+/// T11а, Minor 4). Просматриваются первые [`LOCAL_SCAN_MAX`] id (`live`,
 /// затем `gone`; повтор и пустой id — пропуск), из них принимаются сессии базы пользователя
 /// запроса `user` с решением запроса — первые [`LOCAL_SESSIONS_MAX`] по порядку; прочее молча
 /// отбрасывается. База недоступна, сбой чтения (WARN), срок сбора вышел — пустое свидетельство
@@ -2278,13 +2281,17 @@ async fn local_evidence(
     headers: &HeaderMap,
     targets: &[SearchTarget],
     user: Id,
+    recovery: bool,
     deadline: &mut Deadline,
 ) -> super::snapshot::LocalEvidence {
     let mut ev = super::snapshot::LocalEvidence::default();
+    let cfg = &st.cfg.recall;
+    let needed =
+        (cfg.snapshot_tokens > 0 && !recovery) || (cfg.handoff_tokens > 0 && handoff::wanted(req));
     let Some(ls) = req
         .local_sessions
         .as_ref()
-        .filter(|_| req.event == Event::SessionStart)
+        .filter(|_| req.event == Event::SessionStart && needed)
     else {
         return ev;
     };

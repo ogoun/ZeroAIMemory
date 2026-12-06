@@ -3,6 +3,10 @@
 //! сервер показывает. Форматы агентов сюда не попадают.
 use serde::{Deserialize, Serialize};
 
+/// Сессий в свидетельстве живости `local_sessions` (`live` и `gone` вместе; M8.10 §7 п. 6):
+/// клиент шлёт не больше, сервер принимает не больше.
+pub const LOCAL_SESSIONS_MAX: usize = 16;
+
 /// Полнота снимка: `partial` — журнал прочитан не весь (срок, предел размера, пропуски).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

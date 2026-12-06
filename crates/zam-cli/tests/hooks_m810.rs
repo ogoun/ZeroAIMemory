@@ -20,7 +20,8 @@
 //!
 //! Задача 11а (§7 п. 6, живость по процессу агента): настоящие процессы (подмена списка процессов
 //! дочернему `zam` недоступна, F5) — агента среди предков `zam` нет, привязка ложится на родителя,
-//! живой процесс теста; завершившийся дочерний процесс — оборванная сессия.
+//! живой процесс теста; агентом он считается по отладочной подмене `ZAM_TEST_BINDING_AGENT=parent`;
+//! процесса нет — заведомо свободный pid.
 mod common;
 use std::path::PathBuf;
 use std::process::Output;
@@ -1229,11 +1230,14 @@ fn kimi_inject_env_off() {
 // ---------- Задача 11а (§7 п. 6): живость сессии по процессу агента ----------
 
 /// §7 п. 6: `session-start` несёт `local_sessions` — живость сессий проекта по процессам этой
-/// машины. Сессия `s-live` — привязка на живой процесс теста (тот же pid, время создания и имя) —
-/// `live`; привязка на pid завершившегося процесса (время создания другое) — `gone`; привязка без
-/// новых полей (клиент до 0.0.35) — не в списках; своя сессия — не в списках. Своя привязка
-/// пишется медленно (`ZAM_TEST_BINDING_STALL_MS`): иначе новая сессия того же процесса вытеснила
-/// бы `s-live` (процесс теста ведёт обе); срок сбора — с запасом на занятую машину.
+/// машины. Агент — процесс теста (`ZAM_TEST_BINDING_AGENT=parent`): привязка `s-live` с его
+/// временем создания, именем и меткой среды (копия под другим именем файла — файл процесса теста
+/// перезапишут следующие старты). Старт без агента в цепочке (своего процесса агента нет):
+/// `s-live` — `live`; привязка на заведомо свободный pid — `gone`; привязка без новых полей
+/// (клиент до 0.0.35) и своя сессия — не в списках. Старт с тем же процессом агента — ключ своего
+/// процесса явный (без ожидания своей привязки, рецензия T11а, Important 1): процесс ведёт уже
+/// новую сессию — `s-live` ни в один список. Срок сбора — с запасом на занятую машину.
+#[cfg(any(windows, target_os = "linux"))]
 #[test]
 fn session_start_sends_local_live_and_gone() {
     let _g = serial();
@@ -1241,58 +1245,68 @@ fn session_start_sends_local_live_and_gone() {
     let (url, seen) = stub_start();
     let start = |session: &str| p.ev("SessionStart", session, json!({"source": "startup"}));
     let collect = ("ZAM_TEST_LOCAL_COLLECT_MS", "5000");
+    let agent = ("ZAM_TEST_BINDING_AGENT", "parent");
     p.hook_env(
         &url,
         "session-start",
         "claude",
         &start("s-live"),
-        &[collect],
+        &[collect, agent],
     );
     let me = p.cache().join(format!("agent-{}.json", std::process::id()));
-    let b: Value = serde_json::from_str(&std::fs::read_to_string(&me).unwrap()).unwrap();
+    let text = std::fs::read_to_string(&me).unwrap();
+    let b: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(b["session_id"], "s-live", "{b}");
     assert!(b["agent_started_at"].as_u64().is_some(), "{b}");
     assert!(
         b["agent_exe"].as_str().is_some_and(|s| !s.is_empty()),
         "{b}"
     );
-    // завершившийся процесс: его pid свободен (или у другого процесса с другим временем создания)
-    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_zam"))
-        .arg("--version")
-        .stdout(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
-    let dead = child.id();
-    child.wait().unwrap();
-    drop(child);
-    let gone = json!({"session_id": "s-gone", "agent_pid": dead,
+    let host = b["agent_host"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{b}"))
+        .to_string();
+    #[cfg(target_os = "linux")]
+    assert!(b["agent_start_ticks"].as_u64().is_some(), "{b}");
+    std::fs::write(p.cache().join("agent-4000000002.json"), &text).unwrap();
+    // процесса нет: pid `u32::MAX - 1` не бывает (Windows — pid кратны 4, Linux — больше
+    // `pid_max`)
+    let gone = json!({"session_id": "s-gone", "agent_pid": u32::MAX - 1,
                       "started_at": "2026-12-06T00:00:00Z", "agent_started_at": 1000,
-                      "agent_exe": "zam"});
-    std::fs::write(
-        p.cache().join(format!("agent-{dead}.json")),
-        gone.to_string(),
-    )
-    .unwrap();
+                      "agent_exe": "zam", "agent_host": host});
+    std::fs::write(p.cache().join("agent-4000000003.json"), gone.to_string()).unwrap();
     // привязка клиента до 0.0.35 на живой процесс — без времени создания и имени
     let old = json!({"session_id": "s-old", "agent_pid": std::process::id(),
                      "started_at": "2026-12-06T00:00:00Z"});
     std::fs::write(p.cache().join("agent-4000000001.json"), old.to_string()).unwrap();
+    let local = |session: &str| {
+        let bodies = recalls(&seen, "session_start");
+        let own = bodies
+            .iter()
+            .find(|b| b["session_id"] == session)
+            .unwrap_or_else(|| panic!("{session}: {bodies:?}\n{}", p.log()));
+        own["local_sessions"].clone()
+    };
+    // агента в цепочке нет: своего процесса агента нет, `s-live` — текущая сессия процесса теста
+    p.hook_env(&url, "session-start", "claude", &start("s-own"), &[collect]);
+    assert_eq!(
+        local("s-own"),
+        json!({"live": ["s-live"], "gone": ["s-gone"]}),
+        "{}",
+        p.log()
+    );
+    // тот же процесс агента ведёт новую сессию — `s-live` ни в один список
     p.hook_env(
         &url,
         "session-start",
         "claude",
-        &start("s-own"),
-        &[collect, ("ZAM_TEST_BINDING_STALL_MS", "2000")],
+        &start("s-next"),
+        &[collect, agent],
     );
-    let bodies = recalls(&seen, "session_start");
-    let own = bodies
-        .iter()
-        .find(|b| b["session_id"] == "s-own")
-        .unwrap_or_else(|| panic!("{bodies:?}\n{}", p.log()));
     assert_eq!(
-        own["local_sessions"],
-        json!({"live": ["s-live"], "gone": ["s-gone"]}),
-        "{own}\n{}",
+        local("s-next"),
+        json!({"live": [], "gone": ["s-gone"]}),
+        "{}",
         p.log()
     );
 }

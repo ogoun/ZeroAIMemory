@@ -9,7 +9,9 @@
 //!   (не дальше [`ANCESTORS_MAX`] поколений: Kimi запускает хук через оболочку; дальше — уже
 //!   чужой Kimi, например запустивший сборку с тестами), имя файла exe тоже `kimi` (pid мог
 //!   смениться владельцем после снимка предков); иначе `<kimi_home>/bin/kimi[.exe]`
-//!   ([`super::kimi_home`]).
+//!   ([`super::kimi_home`]). Файл exe предка заменён или удалён после его запуска (Linux,
+//!   [`procs::is_deleted`]) — бинарника нет, без запасного пути: по пути лежит уже новый Kimi, а
+//!   версия нужна та, что работает (рецензия T11а, Minor 2).
 //! - **Кэш** `~/.zeroaimemory/kimi-version.json` ([`KimiVersion`]): путь, размер, mtime (мс от
 //!   эпохи), версия, момент проверки (с от эпохи), пометка «проба не ответила в срок». Ключ —
 //!   путь, размер и mtime.
@@ -156,7 +158,7 @@ fn is_kimi_file(exe: &Path) -> bool {
 }
 
 /// Бинарник Kimi Code (см. модуль): exe предка `kimi`, иначе `<kimi_home>/bin/kimi[.exe]`; нет
-/// ни того, ни другого — `None`.
+/// ни того, ни другого или exe предка заменён после запуска — `None`.
 pub fn locate(home: &Path) -> Option<PathBuf> {
     locate_with(
         &procs::ancestors(ANCESTORS_MAX),
@@ -165,17 +167,28 @@ pub fn locate(home: &Path) -> Option<PathBuf> {
     )
 }
 
-/// [`locate`] по списку предков `ancestors` и пути exe процесса `exe_of`.
+/// [`locate`] по списку предков `ancestors` и сырому пути exe процесса `exe_of` ([`Proc::exe`]).
 fn locate_with(
     ancestors: &[Proc],
     exe_of: &dyn Fn(&Proc) -> Option<PathBuf>,
     kimi_home: &Path,
 ) -> Option<PathBuf> {
-    let from_parent = ancestors
+    let mut from_parent = None;
+    for p in ancestors
         .iter()
         .take(ANCESTORS_MAX)
         .filter(|p| p.name == "kimi")
-        .find_map(|p| exe_of(p).filter(|e| is_kimi_file(e) && e.is_file()));
+    {
+        let Some(e) = exe_of(p) else { continue };
+        // работающий Kimi — со старым файлом: версию по новому не узнать
+        if procs::is_deleted(&e) {
+            return None;
+        }
+        if is_kimi_file(&e) && e.is_file() {
+            from_parent = Some(e);
+            break;
+        }
+    }
     from_parent.or_else(|| {
         let f = kimi_home
             .join("bin")
@@ -833,5 +846,13 @@ mod tests {
         assert_eq!(locate_with(&far_chain, &exe_of, &kh), None);
         let fallback = fake_exe(&kh, "kimi");
         assert_eq!(locate_with(&[p(8, "kimi")], &exe_of, &kh), Some(fallback));
+        // бинарник предка заменён на месте после его запуска (Linux: ` (deleted)`) — не новый
+        // файл по тому же пути и не запасной путь (рецензия T11а, Minor 2)
+        let replaced = |_: &Proc| {
+            let mut s = real.clone().into_os_string();
+            s.push(" (deleted)");
+            Some(PathBuf::from(s))
+        };
+        assert_eq!(locate_with(&chain, &replaced, &kh), None);
     }
 }
