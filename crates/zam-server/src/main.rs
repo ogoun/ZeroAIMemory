@@ -557,7 +557,11 @@ async fn async_main(cmd: Cmd) -> anyhow::Result<()> {
             json,
         } => {
             let cfg = load(opts)?;
-            let bo = zam_server::backup::BackupOpts { dir, zip };
+            let bo = zam_server::backup::BackupOpts {
+                dir,
+                zip,
+                by: Some(zam_server::backup::BY_CONSOLE),
+            };
             let c = cfg.clone();
             let res =
                 tokio::task::spawn_blocking(move || zam_server::backup::backup(&c, &bo)).await?;

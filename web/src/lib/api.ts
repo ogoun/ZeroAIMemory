@@ -1,5 +1,5 @@
 // Клиент REST API. Пути относительные: разрешаются от <base href>, который подставляет сервер.
-import { ApiError, apiError } from './apiError';
+import { ApiError, apiError, netErrorText } from './apiError';
 import { changesCounts } from './counts';
 import type { TokenScopeInfo, TokenScopeReq } from './tokenScope';
 export type { TokenScopeInfo, TokenScopeReq } from './tokenScope';
@@ -91,9 +91,9 @@ function notifyEntriesChanged(user: string | undefined): void {
 }
 
 /** Запрос к API: CSRF для изменяющих методов, выбор пользователя, разбор problem+json; успешный
- * запрос, меняющий числа разделов (`changesCounts`, `counts.ts`), помечает их устаревшими. Экспорт —
- * для ленивых модулей, которым нужен сам ответ (файл экспорта заметки и его `Content-Disposition`,
- * M8.6). */
+ * запрос, меняющий числа разделов (`changesCounts`, `counts.ts`), помечает их устаревшими.
+ * Экспорт — для ленивых модулей, которым нужен сам ответ (файл экспорта заметки и его
+ * `Content-Disposition`, M8.6). */
 export async function request(method: string, path: string, r: Req = {}): Promise<Response> {
   const headers: Record<string, string> = { ...r.headers };
   let body: BodyInit | undefined;
@@ -187,7 +187,8 @@ export const listTokens = (userId: string) =>
   call<TokenInfo[]>('GET', `admin/users/${userId}/tokens`);
 export const createUser = (name: string) =>
   call<{ user: User; token: IssuedToken }>('POST', 'admin/users', { name });
-/** Выпуск токена пользователю `userId`; `scope` — область (M8.2), `null` — «всё» (поле не уходит). */
+/** Выпуск токена пользователю `userId`; `scope` — область (M8.2), `null` — «всё» (поле не
+ * уходит). */
 export const issueToken = (userId: string, name: string, access: Access, scope: TokenScopeReq | null = null) =>
   call<IssuedToken>('POST', `admin/users/${userId}/tokens`, scope ? { name, access, scope } : { name, access });
 export const revokeToken = (id: string) => call<void>('DELETE', `admin/tokens/${id}`);
@@ -315,8 +316,9 @@ export interface SpaceCounts {
   open: { questions: number; tasks: number };
   /** Живые заметки без папок. */
   notes: number;
-  /** Шаги планов — подзадачи `part_of` среди `journals.tasks` (без них — задачи верхнего уровня доски,
-   * `top_level=1`); признак `space_counts_steps` (M7.3 §6.14 п. 10). Старый сервер поля не отдаёт. */
+  /** Шаги планов — подзадачи `part_of` среди `journals.tasks` (без них — задачи верхнего уровня
+   * доски, `top_level=1`); признак `space_counts_steps` (M7.3 §6.14 п. 10). Старый сервер поля не
+   * отдаёт. */
   task_steps?: number;
 }
 export const spaceCounts = (user: string, space: string) =>
@@ -546,7 +548,8 @@ export interface ImportReport {
   remapped_total: number;
 }
 
-/** Состояние задания (`GET /spaces/{space}/imports/{job}`); итог живёт на сервере час (ТЗ §16.4). */
+/** Состояние задания (`GET /spaces/{space}/imports/{job}`); итог живёт на сервере час (ТЗ
+ * §16.4). */
 export interface ImportJob {
   job: string;
   state: 'running' | 'done' | 'failed';
@@ -631,7 +634,8 @@ export const xhrHeaders = (user: string): Record<string, string> => ({
 export const isImportAborted = (e: unknown): boolean => e instanceof DOMException && e.name === 'AbortError';
 
 /** Состояние задания импорта; итог без `dry_run` (готово или ошибка — запись могла начаться)
- * помечает числа разделов пользователя устаревшими — та же точка, что у `request` (пре-флайт N33). */
+ * помечает числа разделов пользователя устаревшими — та же точка, что у `request` (пре-флайт
+ * N33). */
 export async function importJob(user: string, space: string, job: string): Promise<ImportJob> {
   const j = await call<ImportJob>('GET', `spaces/${q(space)}/imports/${q(job)}`, undefined, user);
   if (j.state !== 'running' && !j.dry_run) notifyEntriesChanged(user);
@@ -914,6 +918,10 @@ export interface BackupStatus {
  * сервера (M8.9 §5.3 п. 2). */
 export type BackupBy = 'webui' | 'schedule' | 'update';
 
+/** Кем снята готовая копия — поле `by` описи (M8.10 §11 M7): кто держал замок копии в процессе
+ * сервера (`BackupBy`) или `zam-server backup` из консоли. */
+export type CopyBy = BackupBy | 'console';
+
 /** Итог копии без пути: имя каталога копии и числа отчёта. */
 export interface BackupReport {
   name: string;
@@ -937,6 +945,8 @@ export interface BackupCopy {
   dbs: number;
   blobs: number;
   drift: string[];
+  /** Кем снята; опись без поля (копии до 0.0.35-m8.10) — `null`. */
+  by?: CopyBy | null;
 }
 
 /** `GET /admin/backups`: `dir` — каталог копий (только администратору), `at` — `HH:MM` UTC;
@@ -1062,7 +1072,8 @@ export interface UpdateCheck {
   error: string | null;
 }
 
-/** Доступный выпуск: `notes` — текст выпуска (Markdown GitHub, чужое содержимое — только текстом). */
+/** Доступный выпуск: `notes` — текст выпуска (Markdown GitHub, чужое содержимое — только
+ * текстом). */
 export interface UpdateRelease {
   version: string;
   published_at: string | null;
@@ -1375,7 +1386,8 @@ export function listEntries(user: string, space: string, f: EntryQuery) {
 }
 
 /** Число живых записей вида по статусам с фильтрами ленты (`GET …/entries/counts`, M6.5 §9):
- * все статусы вида, нулевые тоже; `topLevel` — задачи без подзадач (вкладки доски, M7 §5.5 п. 4). */
+ * все статусы вида, нулевые тоже; `topLevel` — задачи без подзадач (вкладки доски, M7 §5.5
+ * п. 4). */
 export function entryCounts(
   user: string,
   space: string,
@@ -1514,7 +1526,8 @@ export interface ReportQuery {
   limit?: number;
 }
 
-/** Лента отчётов решения (новые — первыми; в корзине — по времени удаления), курсор — `next_cursor`. */
+/** Лента отчётов решения (новые — первыми; в корзине — по времени удаления), курсор —
+ * `next_cursor`. */
 export function listReports(user: string, space: string, f: ReportQuery) {
   const p = new URLSearchParams({ kind: 'report' });
   if (f.tag) p.set('tag', f.tag);
@@ -1899,7 +1912,8 @@ export const solutionAccess = (guid: string) =>
   );
 export const approveAccess = (guid: string, user: string, access: Access) =>
   call<AccessEntry>('POST', `solutions/${q(guid)}/access/${q(user)}/approve`, { access });
-/** Только смена режима одобренного участника: не одобренный — 409 (отозванного снова не одобряет). */
+/** Только смена режима одобренного участника: не одобренный — 409 (отозванного снова не
+ * одобряет). */
 export const changeAccessMode = (guid: string, user: string, access: Access) =>
   call<AccessEntry>('POST', `solutions/${q(guid)}/access/${q(user)}/mode`, { access });
 export const rejectAccess = (guid: string, user: string, reason: string) =>
@@ -1913,7 +1927,8 @@ export const revokeAccess = (guid: string, user: string) =>
 
 // ---- настройки сервера (администратор) ----
 
-/** Агент со своим шаблоном блока (§15.5): Claude Code, AGENTS.md (Codex, Cursor и др.), Codex с хуками. */
+/** Агент со своим шаблоном блока (§15.5): Claude Code, AGENTS.md (Codex, Cursor и др.), Codex с
+ * хуками. */
 export type TemplateAgent = 'claude' | 'agents' | 'codex';
 /** Агент «Подключения агента»: шаблонные и Kimi Code (M8: блок — шаблон Codex, хуки Kimi). */
 export type AgentKind = TemplateAgent | 'kimi';
@@ -1933,7 +1948,8 @@ export interface Settings {
 export const getSettings = () => call<Settings>('GET', 'admin/settings');
 export const setAgentWrite = (on: boolean) =>
   call<Settings>('PATCH', 'admin/settings', { rules: { agent_write: on } });
-/** Сохранить шаблон (`text`) или сбросить к умолчанию (`null`); версия растёт, если текст изменился. */
+/** Сохранить шаблон (`text`) или сбросить к умолчанию (`null`); версия растёт, если текст
+ * изменился. */
 export const saveTemplate = (key: string, text: string | null) =>
   call<Settings>('PATCH', 'admin/settings', { agent_setup: { templates: { [key]: text } } });
 
@@ -2086,8 +2102,8 @@ export interface UserSettings {
   rules?: RulesSettings;
   /** Исполнитель внутренних работ (M7.3 §6.1 п. 2; страница «Внутренние работы», `worksApi.ts`). */
   works?: WorksSettings;
-  /** Локальный препроцессинг запроса (M8.4 §11; блок «Подключения агента», разбор — `preprocess.ts`).
-   * Сервер старше 0.0.25-m8.4 поля не шлёт. */
+  /** Локальный препроцессинг запроса (M8.4 §11; блок «Подключения агента», разбор —
+   * `preprocess.ts`). Сервер старше 0.0.25-m8.4 поля не шлёт. */
   preprocess?: PreprocessSettings<ModelConn>;
 }
 
@@ -2391,8 +2407,11 @@ const ACCESS_TEXT: Record<string, string> = {
   revoked: 'доступ к решению отозван владельцем',
 };
 
-/** Ошибка → текст для человека: известные `type`/`code` problem+json — по-русски. */
+/** Ошибка → текст для человека: сбой связи (`netErrorText`: нет ответа, истёк срок — M8.10 §11,
+ * D62) и известные `type`/`code` problem+json — по-русски. */
 export function errorText(e: unknown): string {
+  const net = netErrorText(e);
+  if (net) return net;
   if (!(e instanceof ApiError)) return e instanceof Error ? e.message : 'Ошибка';
   const p = e.problem;
   const type = typeof p?.type === 'string' ? p.type : '';

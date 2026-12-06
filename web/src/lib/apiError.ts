@@ -1,7 +1,8 @@
 // Отказ REST API в WebUI: `ApiError` и один разбор ответа-отказа (problem+json RFC 9457 и
 // `Retry-After` RFC 9110 §10.2.3) у `request` (fetch) и `importArchive` (XMLHttpRequest) —
-// `api.ts`, пре-флайт N33 M7.2. Модуль без runtime-импортов: его читает `node --test`
-// (`web/test/apiError.test.ts`); поля класса — явные (режим strip-types не знает свойств-параметров).
+// `api.ts`, пре-флайт N33 M7.2; тексты сбоя связи `fetch` для `errorText` (M8.10 §11, D62).
+// Модуль без runtime-импортов: его читает `node --test` (`web/test/apiError.test.ts`); поля
+// класса — явные (режим strip-types не знает свойств-параметров).
 
 export class ApiError extends Error {
   status: number;
@@ -35,6 +36,23 @@ export function retryAfterSecs(v: string | null, now: number = Date.now()): numb
   // asctime пишется без зоны, но по RFC это GMT (`Date.parse` взял бы местное время)
   const at = Date.parse(/ (GMT|UTC)$/.test(s) ? s : `${s} GMT`);
   return Number.isNaN(at) ? null : Math.max(0, Math.ceil((at - now) / 1000));
+}
+
+/** Ответа нет: сеть, сервер не принимает соединения (M8.10 §11, D62). */
+export const NO_LINK_TEXT = 'Нет связи с сервером';
+/** Запрос прерван сроком (M8.10 §11, D62). */
+export const TOO_SLOW_TEXT = 'Сервер не ответил вовремя';
+
+/**
+ * Сбой связи `fetch` → текст для человека (`errorText` всех страниц, M8.10 §11, D62): `TypeError`
+ * (браузер пишет «Failed to fetch», «Load failed» — запрос не дошёл, ответа нет) — «Нет связи с
+ * сервером»; `DOMException` `AbortError` или `TimeoutError` (запрос прерван сроком через
+ * `AbortController`) — «Сервер не ответил вовремя»; прочее — `null`, разбор — у `errorText`.
+ */
+export function netErrorText(e: unknown): string | null {
+  if (e instanceof TypeError) return NO_LINK_TEXT;
+  if (e instanceof DOMException && (e.name === 'AbortError' || e.name === 'TimeoutError')) return TOO_SLOW_TEXT;
+  return null;
 }
 
 /** Отказ API → `ApiError`: текст — `detail` problem+json (иначе `statusText`), само тело-объект

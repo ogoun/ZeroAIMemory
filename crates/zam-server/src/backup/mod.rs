@@ -135,11 +135,17 @@ pub enum BackupError {
     Store(#[from] StoreError),
 }
 
-/// Параметры копии: каталог копий вместо `backup.dir` или один архив zip.
+/// `by` описи копии `zam-server backup` из консоли (M8.10 §11 M7).
+pub const BY_CONSOLE: &str = "console";
+
+/// Параметры копии: каталог копий вместо `backup.dir` или один архив zip; кто снимает копию.
 #[derive(Debug, Clone, Default)]
 pub struct BackupOpts {
     pub dir: Option<PathBuf>,
     pub zip: Option<PathBuf>,
+    /// Поле `by` описи ([`Manifest::by`]): [`runner::RunBy::as_str`] у копии в процессе сервера,
+    /// [`BY_CONSOLE`] у `zam-server backup`; `None` — поля в описи нет.
+    pub by: Option<&'static str>,
 }
 
 /// Итог копии.
@@ -285,6 +291,8 @@ pub struct CopySummary {
     /// Блобов вложений (`blobs/…`).
     pub blobs: usize,
     pub drift: Vec<String>,
+    /// Кто снял копию — `by` описи (M8.10 §11 M7); в описи нет (копия до 0.0.35-m8.10) — `null`.
+    pub by: Option<String>,
 }
 
 /// Сводка копии-каталога `path` по описи (`manifest.json`); нет описи или она не читается —
@@ -305,6 +313,8 @@ pub fn copy_summary(path: &Path) -> Option<CopySummary> {
         files: Vec<File<'a>>,
         #[serde(default)]
         drift: Vec<String>,
+        #[serde(default)]
+        by: Option<String>,
     }
     let name = path.file_name()?.to_str()?.to_string();
     let mf = path.join(MANIFEST_FILE);
@@ -330,6 +340,7 @@ pub fn copy_summary(path: &Path) -> Option<CopySummary> {
         dbs,
         blobs,
         drift: head.drift,
+        by: head.by,
     })
 }
 
@@ -921,7 +932,7 @@ pub fn backup(cfg: &ServerConfig, opts: &BackupOpts) -> Result<BackupReport, Bac
     if flag.is_some() {
         std::thread::sleep(FLAG_SETTLE);
     }
-    let res = stage_copy(root, &stage, prev.as_deref(), own, flag, now);
+    let res = stage_copy(root, &stage, prev.as_deref(), own, flag, now, opts.by);
     let staged = match res {
         Ok(s) => s,
         Err((e, missing)) => {
@@ -1073,7 +1084,8 @@ fn file_entry(stage: &Path, rel: &str) -> Result<FileEntry, BackupError> {
     })
 }
 
-/// Шаги 3–6 копии в каталог `stage`; признак `flag` снимается после последней базы.
+/// Шаги 3–6 копии в каталог `stage`; признак `flag` снимается после последней базы; `by` — в
+/// опись.
 fn stage_copy(
     root: &Path,
     stage: &Path,
@@ -1081,6 +1093,7 @@ fn stage_copy(
     own_lock: bool,
     flag: Option<BackupFlagHold>,
     now: jiff::Timestamp,
+    by: Option<&'static str>,
 ) -> Result<Staged, StageErr> {
     let e = |e: BackupError| (e, None);
     let mut files = Vec::new();
@@ -1252,6 +1265,7 @@ fn stage_copy(
         drift,
         master_key_included: false,
         missing_blobs: missing.iter().map(|(u, s)| format!("{u}/{s}")).collect(),
+        by: by.map(str::to_string),
     };
     if let Some((user, sha)) = missing.first().cloned() {
         return Err((

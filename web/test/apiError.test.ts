@@ -1,10 +1,11 @@
 // Запуск: npm run test:build (node --test, встроенная поддержка TypeScript).
 // Разбор отказа API (M7.2, задача 8, ревью r1 m4): `Retry-After` — секунды и HTTP-дата (RFC 9110
 // §10.2.3), тело problem+json (RFC 9457), не-JSON и пустое тело — общий помощник `request` и
-// `importArchive` (`web/src/lib/apiError.ts`).
+// `importArchive` (`web/src/lib/apiError.ts`); сбой связи `fetch` по-русски — `errorText` всех
+// страниц (M8.10 §11, D62).
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { ApiError, apiError, retryAfterSecs } from '../src/lib/apiError.ts';
+import { ApiError, NO_LINK_TEXT, TOO_SLOW_TEXT, apiError, netErrorText, retryAfterSecs } from '../src/lib/apiError.ts';
 
 const NOW = Date.parse('2026-11-23T12:00:00Z');
 
@@ -56,4 +57,21 @@ test('api_error_without_detail_or_json', () => {
     assert.equal(e.message, 'Bad Gateway', body);
     assert.equal(e.problem, null, body);
   }
+});
+
+test('net_error_text_russian', () => {
+  // M8.10 §11, D62: ответа нет — `TypeError` у `fetch` (Chrome — «Failed to fetch», Safari — «Load
+  // failed»): по-русски, а не словами браузера
+  assert.equal(netErrorText(new TypeError('Failed to fetch')), 'Нет связи с сервером');
+  assert.equal(netErrorText(new TypeError('Load failed')), NO_LINK_TEXT);
+  // запрос прерван сроком (`AbortController`): причина `TimeoutError` или прерывание без причины
+  assert.equal(netErrorText(new DOMException('опрос не ответил вовремя', 'TimeoutError')), 'Сервер не ответил вовремя');
+  assert.equal(netErrorText(new DOMException('signal is aborted without reason', 'AbortError')), TOO_SLOW_TEXT);
+  // прочее — не сбой связи: разбор — у `errorText` (problem+json, текст ошибки)
+  assert.equal(netErrorText(new ApiError(503, 'занято')), null);
+  assert.equal(netErrorText(new ApiError(0, 'x')), null);
+  assert.equal(netErrorText(new Error('Failed to fetch')), null);
+  assert.equal(netErrorText(new DOMException('x', 'NotFoundError')), null);
+  assert.equal(netErrorText(null), null);
+  assert.equal(netErrorText('Failed to fetch'), null);
 });
