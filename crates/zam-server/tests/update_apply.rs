@@ -125,15 +125,62 @@ fn release(ver: &str) -> FakeRelease {
         .with_sums()
 }
 
-/// Каталог установки теста: копия отладочного `zam-server` под версией [`OLD`], прежний
-/// `README-install.md`, `config.toml` с относительным `data_dir = "data"` (как на Windows рядом с
-/// exe), `[update]` — поддельный API.
+/// Каталог установки теста: отладочный `zam-server` под версией [`OLD`] ([`install_exe`]),
+/// прежний `README-install.md`, `config.toml` с относительным `data_dir = "data"` (как на
+/// Windows рядом с exe), `[update]` — поддельный API.
+///
+/// След на диске (раунд CI задачи 5 M8.10: CI Linux, run 47587665624 — стенды набора заполнили
+/// 105 ГБ раннера): exe пакета на Linux — около 470 МБ, обновление стенда пишет его ещё в
+/// загрузку, `stage`, копию отката и на место в установке. Стенд прошедшего теста удаляется при
+/// уничтожении (`Drop`), упавшего — остаётся для разбора.
 struct Stand {
     root: PathBuf,
     install: PathBuf,
     data: PathBuf,
     config: PathBuf,
     addr: SocketAddr,
+}
+
+/// Exe пакета в каталог установки стенда: Unix — жёсткая ссылка на собранный бинарник (места не
+/// занимает; помощник exe на месте не переписывает — копия в откат, затем `rename` поверх; путь
+/// запуска — ссылка, `current_exe` и файл-спутник — в установке), другая ФС — копия. Windows —
+/// копия: запущенный образ занят под всеми своими именами, и `rename` поверх ссылки на exe,
+/// который в этот момент выполняет любой другой тест, уходил бы в ветку «занятый файл»
+/// (`*.old-<n>`) — поведение помощника зависело бы от соседних тестов.
+fn install_exe(dst: &Path) {
+    let src = Path::new(env!("CARGO_BIN_EXE_zam-server"));
+    if cfg!(unix) && std::fs::hard_link(src, dst).is_ok() {
+        return;
+    }
+    std::fs::copy(src, dst).unwrap();
+}
+
+/// Удаляет каталог стенда `root`. Windows: образ только что остановленной службы стенда может
+/// быть занят ещё мгновение — несколько попыток; не удалён — предупреждение (уборка теста не
+/// роняет).
+fn remove_stand(root: &Path) {
+    let mut last = None;
+    for _ in 0..50 {
+        match std::fs::remove_dir_all(root) {
+            Ok(()) => return,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(e) => last = Some(e),
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    eprintln!("стенд {} не удалён: {last:?}", root.display());
+}
+
+/// Тест прошёл — стенд удаляется; упал (`panicking`) — остаётся для разбора. Тестовая служба
+/// стенда к этому моменту остановлена: [`TestCtl`] создаётся после стенда и уничтожается раньше.
+impl Drop for Stand {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            eprintln!("стенд оставлен для разбора: {}", self.root.display());
+        } else {
+            remove_stand(&self.root);
+        }
+    }
 }
 
 impl Stand {
@@ -145,7 +192,7 @@ impl Stand {
         let root = common::tmp(&format!("update-apply-{name}"));
         let install = root.join("install");
         std::fs::create_dir_all(&install).unwrap();
-        std::fs::copy(env!("CARGO_BIN_EXE_zam-server"), install.join(exe_name())).unwrap();
+        install_exe(&install.join(exe_name()));
         std::fs::write(sidecar(&install), OLD).unwrap();
         std::fs::write(install.join("README-install.md"), "readme old").unwrap();
         let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, common::qdrant::free_port()));
@@ -1093,6 +1140,7 @@ fn apply_db_rollback_command_line() {
     assert!(log.contains("откат баз: zam-server rollback --to v7 --system v3: выполнен"));
     assert_eq!(read(&sidecar(&st.install)).trim(), OLD);
     ctl.kill();
+    remove_stand(&st_root);
 }
 
 /// M8.10 §11, D28: консольная задача (`--to`) после итога прошлой: первая запись перечитывает
@@ -1782,7 +1830,11 @@ fn recover_trust_refusal_exit_0_as_root() {
     for d in [&st.root, &st.install] {
         mode(d, 0o755).unwrap();
     }
-    mode(&st.install.join(exe_name()), 0o755).unwrap();
+    // exe стенда — своя копия root, а не ссылка на бинарник сборки (владелец — тот, кто собирал)
+    let exe = st.install.join(exe_name());
+    std::fs::remove_file(&exe).unwrap();
+    std::fs::copy(env!("CARGO_BIN_EXE_zam-server"), &exe).unwrap();
+    mode(&exe, 0o755).unwrap();
     pending::write_pending(&st.work(), &record(Phase::Replacing, "job-r")).unwrap();
     let config = st.config.display().to_string();
     let run = || {
@@ -1816,8 +1868,6 @@ fn recover_trust_refusal_exit_0_as_root() {
         }
         Err(why) => eprintln!("пропуск контроля: каталоги пути стенда не доверены ({why})"),
     }
-    // от root стенд принадлежит root: не оставлять его в каталоге сборки пользователя
-    let _ = std::fs::remove_dir_all(&st.root);
 }
 
 /// §9.2.6: `serve` из консоли при доверенной записи о намерении и свободном замке не стартует —
