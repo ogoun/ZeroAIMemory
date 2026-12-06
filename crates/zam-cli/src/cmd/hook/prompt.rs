@@ -38,9 +38,11 @@
 //! отложенного вывода, иначе дайджест старта при `resume` занимал канал целиком. M8.10 §4.2:
 //! очередь берётся до запросов к серверу — подтверждения показа выданных ею подсказок к ошибке
 //! уходят полем `ack` этого же `/recall(prompt)` ([`super::post_recall_with`]), и сервер не
-//! повторяет их в ответе. M8.10 §4.1: ссылки всего вывода (очередь, ответ запроса, пакет
-//! восстановления) — в выданные сессии ([`deferred::remember_ids`]): очередь не повторит строку,
-//! все ссылки которой агент уже получил.
+//! повторяет их в ответе; после сжатия их несёт пакет восстановления (эпоха до сжатия), а
+//! `/recall(prompt)` — нет; пакет восстановления выключен — метка сжатия снимается сразу (ждать
+//! нечего, подтверждения не застревают). M8.10 §4.1: ссылки всего вывода (очередь, ответ
+//! запроса, пакет восстановления) — в выданные сессии ([`deferred::remember_ids`]): очередь не
+//! повторит строку, все ссылки которой агент уже получил.
 //!
 //! M8.4 §3 (локальный препроцессинг запроса): `hooks.preprocess.on` в кэше `hooks.json`
 //! ([`super::Settings::preprocess`]) — `/recall` с `deep: true`, промпт до [`PROMPT_DEEP_MAX`]
@@ -132,8 +134,14 @@ pub fn run(env: &Env, inp: &Input, s: &Settings) -> Output {
     };
     // Kimi Code (M8.5): контекст сжат посреди хода — пакет восстановления на месте отложенного
     // вывода (очередь ждёт следующего запроса)
-    let recover = (deferred::compacted(env, session) && s.flag_on(Flag::Recovery))
-        .then(|| budget.saturating_sub(RECOVERY_SEP));
+    let compacted = deferred::compacted(env, session);
+    let recover =
+        (compacted && s.flag_on(Flag::Recovery)).then(|| budget.saturating_sub(RECOVERY_SEP));
+    // пакет восстановления выключен — метке ждать нечего, а с ней подтверждения показа не ушли
+    // бы ни с одним запросом (review T8 N1)
+    if let Some(id) = session.filter(|_| compacted && recover.is_none()) {
+        deferred::clear_compacted(env, id);
+    }
     let queued = if recover.is_some() {
         String::new()
     } else {

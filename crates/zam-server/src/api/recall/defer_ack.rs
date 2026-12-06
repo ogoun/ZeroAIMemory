@@ -106,12 +106,20 @@ pub struct Token {
     pub marks: Vec<(SeenKey, i64)>,
 }
 
-/// HMAC-SHA256 (RFC 2104) ключом `key` не длиннее блока SHA-256 (64 байта).
+/// HMAC-SHA256 (RFC 2104): ключ длиннее блока SHA-256 (64 байта) сначала хэшируется (§2), не
+/// обрезается.
 fn hmac(key: &[u8], msg: &[u8]) -> [u8; 32] {
     const BLOCK: usize = 64;
+    let hashed: [u8; 32];
+    let key = if key.len() > BLOCK {
+        hashed = Sha256::digest(key).into();
+        &hashed[..]
+    } else {
+        key
+    };
     let mut ipad = [0x36u8; BLOCK];
     let mut opad = [0x5cu8; BLOCK];
-    for (i, b) in key.iter().take(BLOCK).enumerate() {
+    for (i, b) in key.iter().enumerate() {
         ipad[i] ^= b;
         opad[i] ^= b;
     }
@@ -500,6 +508,20 @@ mod tests {
         assert_eq!(
             hex,
             "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+    }
+
+    /// RFC 4231, случай 6: ключ 131 байт (длиннее блока) хэшируется, не обрезается (review T8 N2).
+    #[test]
+    fn hmac_rfc4231_long_key() {
+        let mac = hmac(
+            &[0xaa; 131],
+            b"Test Using Larger Than Block-Size Key - Hash Key First",
+        );
+        let hex: String = mac.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(
+            hex,
+            "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
         );
     }
 

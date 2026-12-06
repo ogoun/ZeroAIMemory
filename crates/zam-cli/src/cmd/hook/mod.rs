@@ -1029,7 +1029,7 @@ pub fn post_recall(env: &Env, client: &Client, body: &Value) -> Result<Value, Cl
 
 /// Подтверждения показа Kimi Code (M8.10 §4.2) уже несёт запрос `/recall` этого процесса: у
 /// `prompt` пакет восстановления и подсказки запроса идут параллельно — подтверждения уходят
-/// одним запросом (не пакетом восстановления, [`post_recall_with`]).
+/// одним запросом (после сжатия — пакетом восстановления, [`post_recall_with`]).
 static ACKS_SENDING: AtomicBool = AtomicBool::new(false);
 
 /// [`post_recall`] с запасом `slack_ms` между `timeout_ms` и сроком клиента: справке
@@ -1039,17 +1039,21 @@ static ACKS_SENDING: AtomicBool = AtomicBool::new(false);
 /// Kimi Code (M8.10 §4.2): подтверждения показа сессии тела (`session_id`,
 /// [`deferred::acks`]) — полем `ack`; ответ 2xx снимает отправленные ([`deferred::clear_acks`]),
 /// сбой оставляет их следующему запросу. Хук сбоя не ждёт и не падает: подсказки — как без
-/// подтверждений. Пакет восстановления (`event: recovery`) их не несёт: он идёт параллельно
-/// `/recall(prompt)`, а подтверждения нужны отбору подсказок самого запроса (review T8 Minor 4).
+/// подтверждений. Сессия сжата и пакет восстановления не выдан ([`deferred::compacted`]) — их
+/// несёт только `event: recovery` (сервер пишет их в эпоху до сжатия), а параллельный
+/// `/recall(prompt)` и прочие запросы — нет: подсказки, потерянные вместе с контекстом, не
+/// считаются показанными в новом (review T8 N1). Метка снимается после ответа пакету
+/// восстановления, когда отправленное уже снято.
 pub fn post_recall_with(
     env: &Env,
     client: &Client,
     body: &Value,
     slack_ms: u64,
 ) -> Result<Value, CliError> {
-    let session = body["session_id"]
-        .as_str()
-        .filter(|_| env.agent == Agent::Kimi && body["event"] != "recovery");
+    let session = body["session_id"].as_str().filter(|id| {
+        env.agent == Agent::Kimi
+            && (body["event"] == "recovery" || !deferred::compacted(env, Some(id)))
+    });
     let sent = match session {
         Some(id) if !ACKS_SENDING.swap(true, Ordering::SeqCst) => {
             let a = deferred::acks(env, id);

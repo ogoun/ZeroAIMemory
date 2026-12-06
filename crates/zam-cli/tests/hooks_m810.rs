@@ -8,7 +8,8 @@
 //! строкой в `hooks.log` (Review Focus 5). Хук при этом не ждёт и не падает. Раунд правок 1:
 //! повтор триггера через 30 вызовов у Kimi доходит до модели (решение контроллера,
 //! i:01M94WDZ94EAWARGXMTZ8XDQD6); ссылки ответа `prompt` — в выданных, снятая фильтром запись
-//! подтверждается; пакет восстановления подтверждений не несёт.
+//! подтверждается; после сжатия подтверждения несёт пакет восстановления, а не `prompt` (review
+//! T8 N1).
 mod common;
 use std::path::PathBuf;
 use std::process::Output;
@@ -476,13 +477,29 @@ fn prompt_output_ids_suppress_queue_and_ack_filtered() {
     assert_eq!(p.acks("k1"), Some(vec!["tok-p".to_string()]));
 }
 
-/// Review T8 Minor 4: после сжатия `prompt` шлёт пакет восстановления и подсказки запроса
-/// параллельно — подтверждения уходят запросом `prompt`, не пакетом восстановления.
+/// Review T8 N1: после сжатия `prompt` шлёт пакет восстановления и подсказки запроса
+/// параллельно — подтверждения подсказок, выданных до сжатия, несёт пакет восстановления (сервер
+/// пишет их в эпоху до сжатия), `/recall(prompt)` — без `ack`. Пакет восстановления выключен —
+/// метка сжатия снимается тем же `prompt`, подтверждения уходят с ним.
 #[test]
-fn recovery_does_not_carry_ack() {
+fn recovery_carries_ack_after_compact() {
     let _g = serial();
     let p = Proj::new("recovery-ack");
     let (url, seen) = stub(200);
+    let compact = || {
+        // сжатие посреди хода: метка ставится без сети
+        p.hook(
+            DEAD,
+            "checkpoint",
+            "kimi",
+            &p.ev("PostCompact", "k1", json!({"trigger": "auto"})),
+        );
+        assert!(
+            p.session_file("kcompact", "k1", ".json").is_some(),
+            "{}",
+            p.log()
+        );
+    };
     p.hook(
         &url,
         "post-tool",
@@ -491,24 +508,37 @@ fn recovery_does_not_carry_ack() {
     );
     p.hook(DEAD, "prompt", "kimi", &p.prompt("k1", "Почини деплой"));
     assert_eq!(p.acks("k1"), Some(vec!["tok-0".to_string()]));
-    // сжатие посреди хода: метка ставится без сети
-    p.hook(
-        DEAD,
-        "checkpoint",
-        "kimi",
-        &p.ev("PostCompact", "k1", json!({"trigger": "auto"})),
-    );
-    assert!(
-        p.session_file("kcompact", "k1", ".json").is_some(),
-        "{}",
-        p.log()
-    );
+    compact();
     p.hook(&url, "prompt", "kimi", &p.prompt("k1", "Продолжай"));
     let rec = recalls(&seen, "recovery");
     assert_eq!(rec.len(), 1, "{rec:?}\n{}", p.log());
-    assert!(rec[0].get("ack").is_none(), "{}", rec[0]);
+    assert_eq!(rec[0]["ack"], json!(["tok-0"]), "{}", rec[0]);
     let r = recalls(&seen, "prompt");
     assert_eq!(r.len(), 1, "{r:?}");
-    assert_eq!(r[0]["ack"], json!(["tok-0"]), "{}", r[0]);
+    assert!(r[0].get("ack").is_none(), "{}", r[0]);
     assert!(p.acks("k1").is_none());
+    assert!(p.session_file("kcompact", "k1", ".json").is_none());
+    // пакет восстановления выключен: метка снимается, подтверждения несёт `/recall(prompt)`
+    std::fs::write(
+        p.repo.join(".zeroaimemory/config.toml"),
+        "[hooks]\nrecovery = false\n",
+    )
+    .unwrap();
+    p.hook(
+        &url,
+        "post-tool",
+        "kimi",
+        &p.failure("kimi", "k1", "nebula failed"),
+    );
+    p.hook(DEAD, "prompt", "kimi", &p.prompt("k1", "Дальше"));
+    // до второй ошибки — три `/recall`: post_tool, recovery, prompt
+    assert_eq!(p.acks("k1"), Some(vec!["tok-3".to_string()]), "{}", p.log());
+    compact();
+    p.hook(&url, "prompt", "kimi", &p.prompt("k1", "Ещё"));
+    assert_eq!(recalls(&seen, "recovery").len(), 1, "{}", p.log());
+    let r = recalls(&seen, "prompt");
+    assert_eq!(r.len(), 2, "{r:?}");
+    assert_eq!(r[1]["ack"], json!(["tok-3"]), "{}", r[1]);
+    assert!(p.acks("k1").is_none());
+    assert!(p.session_file("kcompact", "k1", ".json").is_none());
 }
