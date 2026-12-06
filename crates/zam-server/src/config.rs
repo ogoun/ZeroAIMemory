@@ -1077,11 +1077,13 @@ pub struct DocsSection {
     /// Job Object / `RLIMIT_AS`.
     pub worker_memory_mb: u64,
     /// Срок разбора файла, мс (100..=3600000, 600000; M8.9 T11 — большой PDF на медленном диске);
-    /// по истечении процесс убивается (`failed: parse_timeout`). От зависания по-прежнему защищают
-    /// убийство процесса по сроку и предел памяти `worker_memory_mb`.
+    /// по истечении процесс убивается, разбор повторяется со сроком ×2 и ×4, затем
+    /// `failed: parse_timeout` (M8.10 §5.2). От зависания по-прежнему защищают убийство процесса
+    /// по сроку и предел памяти `worker_memory_mb`.
     pub timeout_ms: u64,
-    /// Рабочих процессов превью (1..=16, 1): свой пул, чтобы долгий разбор индексации не
-    /// задерживал первый экран листа (ТЗ §17); лимиты памяти и срок — те же.
+    /// Рабочих процессов превью (1..=16, 2 — M8.10 §6): свой пул, чтобы долгий разбор индексации
+    /// не задерживал первый экран листа (ТЗ §17); лимиты памяти и срок — те же. Анализ импорта
+    /// документов занимает не больше `preview_workers − 1` из них (один — интерактивным превью).
     pub preview_workers: usize,
     /// Предел кэша превью `previews/`, МиБ (1..=1048576, 1024): сверх него старые файлы
     /// вытесняются.
@@ -1118,7 +1120,7 @@ impl Default for DocsSection {
             worker_jobs: 200,
             worker_memory_mb: 2048,
             timeout_ms: DOCS_TIMEOUT_MS_DEFAULT,
-            preview_workers: 1,
+            preview_workers: 2,
             preview_cache_mb: 1024,
             max_bytes: l.max_bytes,
             max_unpacked: l.max_unpacked,
@@ -4284,7 +4286,8 @@ master_key = \"x\"
             (2, 200, 2048)
         );
         assert_eq!(d.timeout_ms, 600_000);
-        assert_eq!((d.preview_workers, d.preview_cache_mb), (1, 1024));
+        // M8.10 §6: второй процесс превью — интерактивным превью при импорте
+        assert_eq!((d.preview_workers, d.preview_cache_mb), (2, 1024));
         assert_eq!(d.limits(), zam_docs::Limits::default());
         // 3 × 100 МиБ + 64 МиБ = 364 МиБ > 256
         let e = load(

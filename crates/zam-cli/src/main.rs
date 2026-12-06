@@ -527,6 +527,20 @@ enum DocsCmd {
         #[command(flatten)]
         common: Common,
     },
+    /// Разобрать снова документы вложений: без id — не уложившиеся в срок, со сбоем разбора,
+    /// вернувшиеся файлы и разобранные не полностью; с id — ещё ошибки разбора и
+    /// неподдерживаемые. Файл больше предела разбора не повторяется (сервер 0.0.35-m8.10+,
+    /// признак docs_retry)
+    Retry {
+        /// Документы: id или d:<id> (без них — все сбои пространства)
+        ids: Vec<String>,
+        /// Пространство: knowledge, solution, GUID или id (иначе решение из solution.toml или
+        /// knowledge)
+        #[arg(long)]
+        space: Option<String>,
+        #[command(flatten)]
+        common: Common,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2759,6 +2773,15 @@ fn dispatch(c: Cmd) -> Result<(), CliError> {
                 to: &to,
                 titles: &titles,
                 no_original,
+            },
+        ),
+        Cmd::Docs {
+            cmd: DocsCmd::Retry { ids, space, common },
+        } => cmd::docs::retry(
+            &cmd::connect(&common)?,
+            &cmd::docs::RetryArgs {
+                ids: &ids,
+                space: space.as_deref(),
             },
         ),
         Cmd::Report {

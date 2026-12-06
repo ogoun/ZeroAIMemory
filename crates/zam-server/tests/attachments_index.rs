@@ -1258,3 +1258,208 @@ async fn busy_blob_does_not_hold_parse_slot() {
     wait_doc(&a, alice, &na, "a.csv", ExtractState::Done).await;
     a.st.shutdown().await;
 }
+
+// ---- M8.10 §5.1–§5.2: срок разбора ----
+
+/// Значение `meta.docs_timeout_ms` базы пользователя (нет — пусто).
+async fn docs_timeout_key(a: &Api, user: Id) -> String {
+    db(a, user)
+        .await
+        .read(|c| {
+            use rusqlite::OptionalExtension;
+            Ok(c.query_row(
+                "SELECT value FROM meta WHERE key = 'docs_timeout_ms'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .unwrap_or_default())
+        })
+        .await
+        .unwrap()
+}
+
+/// Ждёт итога `want` документа `file`, запоминая все увиденные по пути состояния.
+async fn states_until(
+    a: &Api,
+    user: Id,
+    node: &str,
+    file: &str,
+    want: ExtractState,
+) -> (AttachmentDoc, Vec<ExtractState>) {
+    let mut seen = Vec::new();
+    let t = std::time::Instant::now();
+    loop {
+        let d = docs(a, user, node)
+            .await
+            .into_iter()
+            .find(|d| d.filename == file)
+            .unwrap();
+        if seen.last() != Some(&d.extract_state) {
+            seen.push(d.extract_state);
+        }
+        if d.extract_state == want {
+            return (d, seen);
+        }
+        assert!(
+            t.elapsed() < LIMIT,
+            "{file}: не дождались {want:?}, были {seen:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// M8.10 §5.1: сервер перезапущен с большим `[docs] timeout_ms` — документ, упавший по сроку,
+/// и разобранный не полностью по сроку разбираются заново сами, без reindex; новый срок записан
+/// в базе. Частичный — разбором (кэша у него нет), упавший — из кэша блоба.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reparse_after_restart_with_bigger_timeout() {
+    let mut c = common::cfg_in(common::tmp("att-timeout-raise"));
+    c.docs.timeout_ms = 60_000;
+    let a = api_with(c.clone()).await;
+    let user = a.st.admin_id;
+    // первый запуск записал свой срок (ключа не было — подъём с 0, ставить нечего)
+    until("срок записан", LIMIT, async || {
+        docs_timeout_key(&a, user).await == "60000"
+    })
+    .await;
+    let node = note_as(&a, &a.token, "knowledge", "срок/n", "# N\n").await;
+    let rows: Vec<String> = (0..5000).map(|i| format!("Т{i};строка {i}")).collect();
+    let rows: Vec<&str> = rows.iter().map(String::as_str).collect();
+    // частичный по сроку: мягкий срок 0
+    a.st.docs.pool().set_soft_ms(Some(0));
+    upload(&a, &a.token, &node, "part.csv", &csv(&rows)).await;
+    let part = wait_doc(&a, user, &node, "part.csv", ExtractState::Done).await;
+    assert!(part.extract_partial, "{part:?}");
+    assert_eq!(
+        fts(&a, user, part.id, "Т4999").await,
+        0,
+        "хвост не извлечён"
+    );
+    a.st.docs.pool().set_soft_ms(None);
+    // упавший по сроку: извлечён, затем помечен `failed: parse_timeout` (как после трёх попыток)
+    upload(&a, &a.token, &node, "slow.csv", &csv(&["Медленный;кварц"])).await;
+    let slow = wait_doc(&a, user, &node, "slow.csv", ExtractState::Done).await;
+    exec(
+        &a,
+        user,
+        &format!(
+            "UPDATE attachment_docs SET extract_state = 'failed', extract_error = 'parse_timeout'
+             WHERE id = '{}';
+             DELETE FROM chunks WHERE attachment_id = '{}';",
+            slow.id, slow.id
+        ),
+    )
+    .await;
+    a.st.shutdown().await;
+    drop(a);
+
+    c.docs.timeout_ms = 600_000;
+    let b = api_with(c).await;
+    until(
+        "переразобраны после подъёма срока",
+        LIMIT,
+        async || {
+            let d = docs(&b, user, &node).await;
+            d.iter()
+                .all(|d| d.extract_state == ExtractState::Done && !d.extract_partial)
+                && fts(&b, user, part.id, "Т4999").await == 1
+                && fts(&b, user, slow.id, "кварц").await == 1
+        },
+    )
+    .await;
+    assert_eq!(docs_timeout_key(&b, user).await, "600000");
+    assert_eq!(
+        b.st.docs.extracted(),
+        1,
+        "частичный — разбором, упавший — из кэша"
+    );
+    assert!(
+        docs(&b, user, &node)
+            .await
+            .iter()
+            .all(|d| d.extract_error.is_none())
+    );
+    b.st.shutdown().await;
+}
+
+/// M8.10 §5.2: срок 2 с, процесс стоит 2,5 с перед разбором — первая попытка (срок ×1 = 2 с)
+/// убита сроком, документ не уходит в `failed`, а ждёт повтора; вторая (×2 = 4 с) успевает —
+/// `done` без причины. Два разбора, два процесса (первый убит), неудач в `/index/status` нет.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn timeout_retry_x1_x2_then_done() {
+    let a = api("att-timeout-x2", |c| {
+        c.docs.timeout_ms = 2000;
+        c.docs.workers = 1;
+    })
+    .await;
+    let user = a.st.admin_id;
+    let pool = a.st.docs.pool();
+    pool.set_extract_stall_ms(Some(2500));
+    let node = note_as(&a, &a.token, "knowledge", "x2/n", "# N\n").await;
+    let t = std::time::Instant::now();
+    upload(&a, &a.token, &node, "x2.csv", &csv(&["Повтор;галактика"])).await;
+    let (d, seen) = states_until(&a, user, &node, "x2.csv", ExtractState::Done).await;
+    pool.set_extract_stall_ms(None);
+    assert!(!seen.contains(&ExtractState::Failed), "{seen:?}");
+    assert_eq!(d.extract_error, None);
+    assert_eq!(a.st.docs.extracted(), 2, "две попытки разбора");
+    assert_eq!(pool.spawned(), 2, "процесс первой попытки убит сроком");
+    // ×1 (2 с) + отсрочка 2 с + ×2 (стоит 2,5 с) — не меньше 6,5 с
+    assert!(
+        t.elapsed() >= Duration::from_millis(6500),
+        "{:?}",
+        t.elapsed()
+    );
+    assert_eq!(fts(&a, user, d.id, "галактика").await, 1);
+    let s = status(&a).await;
+    assert!(
+        !s["failed_items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["attachment_id"] == d.id.to_string()),
+        "{s}"
+    );
+    a.st.shutdown().await;
+}
+
+/// M8.10 §5.2: срок 1 с, процесс стоит 4,5 с — все три попытки (×1 = 1 с, ×2 = 2 с, ×4 = 4 с)
+/// кончаются сроком; итог — `failed: parse_timeout` после третьей, четвёртой нет. Сроки
+/// растут: три попытки и две отсрочки (2 с, 4 с) — не меньше 13 с (с одним сроком было бы 9 с).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn timeout_three_attempts_failed() {
+    let a = api("att-timeout-x4", |c| {
+        c.docs.timeout_ms = 1000;
+        c.docs.workers = 1;
+    })
+    .await;
+    let user = a.st.admin_id;
+    let pool = a.st.docs.pool();
+    pool.set_extract_stall_ms(Some(4500));
+    let node = note_as(&a, &a.token, "knowledge", "x4/n", "# N\n").await;
+    let t = std::time::Instant::now();
+    upload(&a, &a.token, &node, "x4.csv", &csv(&["Срок;туманность"])).await;
+    let (d, seen) = states_until(&a, user, &node, "x4.csv", ExtractState::Failed).await;
+    let took = t.elapsed();
+    pool.set_extract_stall_ms(None);
+    assert_eq!(seen, vec![ExtractState::Pending, ExtractState::Failed]);
+    assert_eq!(d.extract_error.as_deref(), Some("parse_timeout"));
+    assert_eq!(a.st.docs.extracted(), 3, "три попытки");
+    assert_eq!(pool.spawned(), 3, "каждая попытка убита сроком");
+    assert!(took >= Duration::from_secs(12), "сроки не росли: {took:?}");
+    // четвёртой попытки нет: задание закрыто неудачей
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(a.st.docs.extracted(), 3);
+    assert_eq!(active_jobs(&a, user).await, 0);
+    let s = status(&a).await;
+    assert!(
+        s["failed_items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["attachment_id"] == d.id.to_string() && i["reason"] == "parse_timeout"),
+        "{s}"
+    );
+    a.st.shutdown().await;
+}

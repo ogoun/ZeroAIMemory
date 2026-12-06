@@ -10,6 +10,7 @@ pub mod check;
 pub mod code;
 pub mod doc_import;
 pub mod doc_locator;
+pub mod doc_retry;
 pub mod downloads;
 pub mod entries;
 pub mod feedback;
@@ -406,6 +407,11 @@ fn service_routes(cfg: &ServerConfig) -> Router<AppState> {
         )
         .route("/api/v1/previews/{sha256}", get(previews::preview))
         .route("/api/v1/nodes/{id}/attachments", get(blobs::list))
+        // «Разобрать снова» (M8.10 §5.3): повтор разбора документов, не запись памяти
+        .route(
+            "/api/v1/spaces/{space}/attachments/retry",
+            post(doc_retry::retry),
+        )
         .route("/api/v1/search", post(search::search))
         .route("/api/v1/read", post(read::read))
         // подсказки пишут только `usage` и `session_seen`, не память (R12)

@@ -10,6 +10,12 @@
 //! строится не больше `2 × preview_workers` превью ([`Previews::permit`]): ожидающий запрос файл
 //! в память не читает.
 //!
+//! **Полоса импорта (M8.10 §6).** Анализ импорта документов (`api::doc_import`) разбирает каждый
+//! файл под своим разрешением [`Previews::import_permit`] — семафор на `max(1, preview_workers −
+//! 1)`: импорт держит не больше `preview_workers − 1` процессов, один всегда свободен для
+//! интерактивных превью WebUI (при `preview_workers = 1` импорт и превью делят процесс). Порядок
+//! ожидания импортов — FIFO семафора (честный между пользователями).
+//!
 //! **Кэш** — `previews/<владелец>/<sha256>/<ключ>.<json|png>`: путь собирается только из id
 //! владельца, hex sha256 (проверен) и чисел параметров ([`PreviewKey::file_name`]) — строки
 //! запроса (имя листа, имя файла) в путь не попадают. Ключ содержит параметры,
@@ -103,6 +109,8 @@ pub struct Previews {
     pool: DocPool,
     cache: PreviewCache,
     builds: Semaphore,
+    /// Полоса анализа импорта: `max(1, preview_workers − 1)` файлов одновременно.
+    imports: Semaphore,
     limits: Limits,
     /// Отпечаток лимитов разбора в ключе кэша.
     tag: String,
@@ -135,6 +143,7 @@ impl Previews {
             pool,
             cache: PreviewCache::new(dir, cfg.preview_cache_mb * 1024 * 1024),
             builds: Semaphore::new(2 * pc.workers),
+            imports: Semaphore::new(import_lane(pc.workers)),
             limits,
             tag,
             failures: Mutex::default(),
@@ -207,6 +216,27 @@ impl Previews {
             .await
             .expect("семафор превью не закрывается")
     }
+
+    /// Разрешение на разбор одного файла анализа импорта (M8.10 §6): не больше
+    /// `max(1, preview_workers − 1)` одновременно, ожидание — по очереди (FIFO семафора).
+    pub async fn import_permit(&self) -> SemaphorePermit<'_> {
+        self.imports
+            .acquire()
+            .await
+            .expect("семафор импорта не закрывается")
+    }
+
+    /// Свободных мест полосы импорта (тест: сколько файлов анализа разбирается сейчас).
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn import_lane_free(&self) -> usize {
+        self.imports.available_permits()
+    }
+}
+
+/// Ширина полосы импорта при `workers` процессах превью: `max(1, workers − 1)`.
+fn import_lane(workers: usize) -> usize {
+    workers.saturating_sub(1).max(1)
 }
 
 /// Кэш превью на диске с ограничением размера.
@@ -396,6 +426,13 @@ fn read_dirs(dir: &Path) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// M8.10 §6: полоса импорта оставляет превью хотя бы один процесс, но не меньше одного места.
+    #[test]
+    fn import_lane_leaves_one_process() {
+        let got: Vec<usize> = (0..=5).map(import_lane).collect();
+        assert_eq!(got, vec![1, 1, 1, 2, 3, 4]);
+    }
 
     #[test]
     fn file_names_are_numbers_and_versions() {

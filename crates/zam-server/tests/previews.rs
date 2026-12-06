@@ -962,3 +962,119 @@ async fn preview_ref_no_without_secret() {
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert!(r.text().contains("строка один"), "{}", r.text());
 }
+
+// ---- M8.10 §6: полоса импорта в пуле превью ----
+
+const IMPORT_BOUNDARY: &str = "zam-prev-import-3b9e";
+
+/// `POST /spaces/knowledge/docs/import/preview` первым токеном с файлами `files`.
+async fn import_preview(a: &Api, files: &[(&str, &[u8])]) -> Resp {
+    let mut b = Vec::new();
+    for (name, data) in files {
+        b.extend_from_slice(
+            format!(
+                "--{IMPORT_BOUNDARY}\r\nContent-Disposition: form-data; name=\"file\"; \
+                 filename=\"{name}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        b.extend_from_slice(data);
+        b.extend_from_slice(b"\r\n");
+    }
+    b.extend_from_slice(format!("--{IMPORT_BOUNDARY}--\r\n").as_bytes());
+    let r = axum::http::Request::post("/api/v1/spaces/knowledge/docs/import/preview")
+        .header("authorization", format!("Bearer {}", a.token))
+        .header(
+            "content-type",
+            format!("multipart/form-data; boundary={IMPORT_BOUNDARY}"),
+        )
+        .body(axum::body::Body::from(b))
+        .unwrap();
+    a.send(r).await
+}
+
+/// M8.10 §6: анализ импорта разбирает файлы не больше чем `max(1, preview_workers − 1)`
+/// одновременно — при трёх процессах превью полоса в два файла; занятая полоса держит анализ
+/// (ответа нет, пока место не освободилось), освобождённое место его пропускает; после ответа
+/// разрешения полосы возвращены.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn import_lane_capped() {
+    let (a, _) = world_with("prev-import-lane", |c| c.docs.preview_workers = 3).await;
+    let p = &a.st.previews;
+    assert_eq!(p.import_lane_free(), 2, "полоса — preview_workers − 1");
+    let first = p.import_permit().await;
+    let second = p.import_permit().await;
+    assert_eq!(p.import_lane_free(), 0);
+    let files: [(&str, &[u8]); 2] = [
+        ("a.csv", "Имя;Слово\nодин;альфа\n".as_bytes()),
+        ("b.csv", "Имя;Слово\nдва;бета\n".as_bytes()),
+    ];
+    let imp = import_preview(&a, &files);
+    tokio::pin!(imp);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(1500), &mut imp)
+            .await
+            .is_err(),
+        "полоса занята — анализ ждёт"
+    );
+    drop(first);
+    let r = tokio::time::timeout(Duration::from_secs(60), &mut imp)
+        .await
+        .expect("место освободилось — анализ идёт");
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let j = r.json();
+    let got = j["files"].as_array().unwrap();
+    assert_eq!(got.len(), 2, "{j}");
+    assert!(got.iter().all(|f| f["ok"] == true), "{j}");
+    assert_eq!(p.import_lane_free(), 1, "разрешения анализа возвращены");
+    drop(second);
+    assert_eq!(p.import_lane_free(), 2);
+}
+
+/// M8.10 §6: импорт не забирает все процессы превью — при двух процессах (умолчание) и
+/// занятой полосе импорта (её файл держит один процесс: здесь — тестовое задание на 4 с)
+/// превью листа строится вторым процессом сразу, не дожидаясь импорта; анализ импорта ждёт
+/// места в полосе.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sheet_preview_not_blocked_by_import() {
+    use zam_server::docs::pool::TestOp;
+    let (a, _) = world("prev-import-sheet").await;
+    assert_eq!(a.st.cfg.docs.preview_workers, 2, "умолчание");
+    let p = &a.st.previews;
+    assert_eq!(p.import_lane_free(), 1);
+    let n = note(&a, &a.token, "knowledge", "p/полоса").await;
+    let book = xlsx(&[("Лист", &[&["ключ"], &["строка полосы"]])]);
+    let sha = sha_of(&upload(&a, &a.token, &n, "lane.xlsx", &book).await);
+    // файл импорта «разбирается»: место полосы занято, один процесс превью занят
+    let lane = p.import_permit().await;
+    let busy = p.pool().test_op(TestOp::Sleep(4000));
+    let files: [(&str, &[u8]); 1] = [("c.csv", "Имя;Слово\nтри;гамма\n".as_bytes())];
+    let imp = import_preview(&a, &files);
+    tokio::pin!(imp);
+    let sheet = async {
+        // процесс «импорта» уже занят тестовым заданием
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let t = Instant::now();
+        let r = get(&a, &a.token, &sha, "kind=sheet").await;
+        (r, t.elapsed())
+    };
+    let (busy, (r, took), waiting) = tokio::join!(busy, sheet, async {
+        tokio::time::timeout(Duration::from_millis(2000), &mut imp)
+            .await
+            .is_err()
+    });
+    busy.unwrap();
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert!(r.text().contains("строка полосы"), "{}", r.text());
+    assert!(
+        took < Duration::from_millis(3500),
+        "превью ждало занятый процесс: {took:?}"
+    );
+    assert!(waiting, "анализ импорта ждёт места в полосе");
+    drop(lane);
+    let r = tokio::time::timeout(Duration::from_secs(60), &mut imp)
+        .await
+        .expect("полоса свободна — анализ идёт");
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(r.json()["files"][0]["ok"], true, "{}", r.text());
+}

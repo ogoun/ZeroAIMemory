@@ -431,6 +431,11 @@ export interface Attachment {
   extract_error: string | null;
   /** Текста нет (скан): нужно распознавание. */
   ocr_needed: boolean;
+  /**
+   * Разобран не полностью: не уложился в срок (M8.10 §5.3, признак `docs_retry`; у старого
+   * сервера поля нет).
+   */
+  extract_partial?: boolean;
   /** Ссылка для Markdown (`_attachments/<sha>/<имя>`). */
   link: string;
   created_at: string;
@@ -438,6 +443,29 @@ export interface Attachment {
 
 export const listAttachments = (user: string, node: string) =>
   call<Attachment[]>('GET', `nodes/${q(node)}/attachments`, undefined, user);
+
+/** Итог «Разобрать снова» (`POST /spaces/{space}/attachments/retry`, M8.10 §5.3). */
+export interface RetryReport {
+  queued: number;
+  /** Поставленных по причине: `parse_timeout`, `parse_crash`, `parse_oom`, `blob_missing`,
+   * `partial`, `parse_error`, `unsupported`. */
+  by_reason: Record<string, number>;
+  /** Не поставленные из `ids`: `not_found`, `too_large`, `blob_missing`, `pending`, `done` или
+   * иной код неудачи. */
+  skipped: { id: string; reason: string }[];
+}
+
+/**
+ * «Разобрать снова» (признак `docs_retry`): документы `ids` пространства `space` (без `ids` —
+ * все сбои и частичные пространства) снова в очереди на разбор. Право записи в пространство.
+ */
+export const retryAttachments = (user: string, space: string, ids?: string[]) =>
+  call<RetryReport>(
+    'POST',
+    `spaces/${q(space)}/attachments/retry`,
+    ids ? { ids } : {},
+    user,
+  );
 
 /** Открепление вложения от заметки (право записи). */
 export const detachAttachment = (user: string, node: string, sha: string, filename: string) =>
@@ -814,6 +842,10 @@ export interface IndexStatus {
     id: number;
     user_id: string;
     node_id: string;
+    /** Цель — документ вложения (M8.10 §5.3: «Разобрать снова» по `ids`); путь — заметки. */
+    attachment_id?: string;
+    /** Код причины неудачи документа вложения (`parse_timeout`, `too_large`…). */
+    reason?: string | null;
     /** Пространство и путь узла; `null` — узел удалён насовсем. */
     space_id: string | null;
     path: string | null;

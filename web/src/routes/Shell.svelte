@@ -813,7 +813,7 @@
       </div>
     {:else if route.name === 'index' && admin}
       <div class="admin">
-        <IndexStatus {users} {onexpired} />
+        <IndexStatus {users} self={me.user_id} {onexpired} />
       </div>
     {:else if route.name === 'account'}
       <div class="admin">

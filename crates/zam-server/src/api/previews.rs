@@ -531,7 +531,7 @@ async fn build(
                 }
                 let bytes = read_all(path).await?;
                 let x = pool
-                    .extract(DocKind::Pptx, bytes)
+                    .extract(DocKind::Pptx, bytes, pool.timeout())
                     .await
                     .map_err(|f| failed(st, f, false))?;
                 let mut v = slides_json(x);

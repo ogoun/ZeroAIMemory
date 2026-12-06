@@ -98,3 +98,102 @@ fn preview_wait_scales_with_files() {
         "без ответа preview commit не идёт"
     );
 }
+
+/// `zam docs retry <args>` с адресом заглушки `url` в песочнице `name`.
+fn retry_cmd(name: &str, url: &str, args: &[&str]) -> std::process::Output {
+    let dir = common::sandbox("cli-docs-retry", name);
+    let home = dir.parent().unwrap().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let mut c = common::zam_cmd();
+    c.env("ZAM_URL", url)
+        .env("ZAM_TOKEN", "zam_test_token")
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .current_dir(&dir)
+        .args(["docs", "retry"])
+        .args(args);
+    c.output().unwrap()
+}
+
+/// M8.10 §5.3: `zam docs retry` — `POST /spaces/{space}/attachments/retry`: без id — пустое
+/// тело `{}` в Knowledge (нет `solution.toml`), с id и `--space` — `ids` как даны; печать —
+/// итог по причинам и пропущенные с пояснением; `--json` — ответ сервера как есть.
+#[test]
+fn docs_retry_prints_and_json() {
+    const REPORT: &str = r#"{"queued":3,"by_reason":{"parse_timeout":2,"parse_crash":0,
+        "parse_oom":0,"blob_missing":0,"partial":1,"parse_error":0,"unsupported":0},
+        "skipped":[{"id":"01M8AAAAAAAAAAAAAAAAAAAAAA","reason":"too_large"}]}"#;
+    let (url, seen) = common::stub_with(Arc::new(|m: &str, p: &str, _: usize| {
+        if m == "POST" && p.ends_with("/attachments/retry") {
+            (200, REPORT, Duration::ZERO)
+        } else {
+            (404, r#"{"status":404}"#, Duration::ZERO)
+        }
+    }));
+    let o = retry_cmd("text", &url, &[]);
+    assert!(o.status.success(), "{o:?}");
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert_eq!(
+        out,
+        "снова в очереди: 3 (не уложились в срок: 2, разобраны не полностью: 1)\n\
+         пропущен: d:01M8AAAAAAAAAAAAAAAAAAAAAA — файл больше предела разбора — повтор не \
+         поможет\n"
+    );
+    {
+        let seen = seen.lock().unwrap();
+        let (m, p, b) = seen.last().unwrap();
+        assert_eq!(
+            (m.as_str(), p.as_str()),
+            ("POST", "/api/v1/spaces/knowledge/attachments/retry")
+        );
+        assert_eq!(b, &serde_json::json!({}));
+    }
+    let ids = ["d:01M8BBBBBBBBBBBBBBBBBBBBBB", "01M8CCCCCCCCCCCCCCCCCCCCCC"];
+    let o = retry_cmd(
+        "json",
+        &url,
+        &[
+            ids[0],
+            ids[1],
+            "--space",
+            "0192f1c4-7a1e-7c3b-9a55-2b1f6f0d9e94",
+            "--json",
+        ],
+    );
+    assert!(o.status.success(), "{o:?}");
+    let j: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(j, serde_json::from_str::<Value>(REPORT).unwrap());
+    let seen = seen.lock().unwrap();
+    let (_, p, b) = seen.last().unwrap();
+    assert_eq!(
+        p,
+        "/api/v1/spaces/0192f1c4-7a1e-7c3b-9a55-2b1f6f0d9e94/attachments/retry"
+    );
+    assert_eq!(b, &serde_json::json!({"ids": ids}));
+}
+
+/// Сервер до 0.0.35 (маршрута нет — 404, в `/health.features` нет `docs_retry`): код 1 и
+/// подсказка обновить `zam-server`.
+#[test]
+fn docs_retry_old_server_exit_1() {
+    let (url, _) = common::stub_with(Arc::new(|_: &str, p: &str, _: usize| {
+        if p == "/api/v1/health" {
+            (
+                200,
+                r#"{"status":"ok","version":"0.0.34-m8.10","features":["m6","docs_import"]}"#,
+                Duration::ZERO,
+            )
+        } else {
+            (
+                404,
+                r#"{"type":"about:blank","title":"Not Found","status":404}"#,
+                Duration::ZERO,
+            )
+        }
+    }));
+    let o = retry_cmd("old", &url, &[]);
+    assert_eq!(o.status.code(), Some(1), "{o:?}");
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("обновите zam-server"), "{err}");
+    assert!(o.stdout.is_empty(), "{o:?}");
+}

@@ -62,6 +62,7 @@ async fn worker_roundtrip_extract() {
         .extract(
             DocKind::Text,
             Bytes::from_static("строка текста".as_bytes()),
+            pool.timeout(),
         )
         .await
         .unwrap();
@@ -75,7 +76,7 @@ async fn worker_roundtrip_extract() {
         Page::default().line(72.0, 700.0, "Second page").image(),
     ]);
     let x = pool
-        .extract(DocKind::Pdf, Bytes::from(pdf.clone()))
+        .extract(DocKind::Pdf, Bytes::from(pdf.clone()), pool.timeout())
         .await
         .unwrap();
     assert_eq!(x.kind, DocKind::Pdf);
@@ -95,7 +96,11 @@ async fn worker_roundtrip_extract() {
     assert!(png.starts_with(b"\x89PNG"));
     // повреждённый PDF — ошибка документа, процесс жив
     let e = pool
-        .extract(DocKind::Pdf, Bytes::from_static(b"%PDF-1.4 garbage"))
+        .extract(
+            DocKind::Pdf,
+            Bytes::from_static(b"%PDF-1.4 garbage"),
+            pool.timeout(),
+        )
         .await
         .unwrap_err();
     assert!(
@@ -190,7 +195,7 @@ async fn missing_pdfium_unsupported() {
     );
     let pdf = build(&[Page::default().line(72.0, 700.0, "x")]);
     let e = pool
-        .extract(DocKind::Pdf, Bytes::from(pdf))
+        .extract(DocKind::Pdf, Bytes::from(pdf), pool.timeout())
         .await
         .unwrap_err();
     assert_eq!(e, ParseFailure::Doc(DocError::Unsupported));
@@ -199,7 +204,11 @@ async fn missing_pdfium_unsupported() {
     assert_eq!(pool.ping().await.unwrap(), Some(why));
     // прочие виды — работают
     let x = pool
-        .extract(DocKind::Csv, Bytes::from_static(b"a,b\n1,2\n"))
+        .extract(
+            DocKind::Csv,
+            Bytes::from_static(b"a,b\n1,2\n"),
+            pool.timeout(),
+        )
         .await
         .unwrap();
     assert!(!x.units.is_empty());
@@ -215,7 +224,11 @@ async fn too_large_rejected_before_worker() {
         exe(),
     );
     let e = pool
-        .extract(DocKind::Text, Bytes::from_static(b"01234567890"))
+        .extract(
+            DocKind::Text,
+            Bytes::from_static(b"01234567890"),
+            pool.timeout(),
+        )
         .await
         .unwrap_err();
     assert_eq!(e, ParseFailure::Doc(DocError::TooLarge));

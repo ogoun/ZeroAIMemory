@@ -20,7 +20,9 @@
 //!   а не ошибка документа).
 //! - Срок `docs.timeout_ms` отсчитывается до отправки запроса (запись тоже под сроком): по
 //!   истечении процесс убивается — [`ParseFailure::Timeout`]; внутри процесса разбор получает
-//!   срок на 20 % короче и отдаёт частичный результат сам.
+//!   срок на 20 % короче и отдаёт частичный результат сам. Извлечение получает срок от
+//!   вызывающего ([`DocPool::extract`]: повтор `parse_timeout` с удвоенным сроком, M8.10 §5.2);
+//!   прочие операции — `docs.timeout_ms`.
 //! - Падение — [`ParseFailure::Crash`]; нехватка памяти — [`ParseFailure::Oom`] по признакам:
 //!   сообщение аллокатора Rust или C++ в stderr; Windows — код `0xE0000008` (OOM pdfium) или пик
 //!   памяти процесса у лимита; Linux — пик `VmPeak` у лимита или `SIGKILL` не от пула (OOM killer).
@@ -106,6 +108,8 @@ enum Op {
     Extract {
         kind: DocKind,
         bytes: Bytes,
+        /// Срок этого разбора (M8.10 §5.2); мягкий срок в процессе — 80 % его.
+        timeout: Duration,
     },
     Thumb {
         bytes: Bytes,
@@ -190,6 +194,8 @@ pub struct DocPool {
     /// Очередь заданий; `None` — пул закрыт ([`DocPool::close`]).
     tx: Mutex<Option<tokio::sync::mpsc::Sender<Job>>>,
     shared: Arc<Shared>,
+    /// Срок разбора по умолчанию (`docs.timeout_ms`).
+    timeout: Duration,
 }
 
 /// Имя библиотеки pdfium платформы.
@@ -270,6 +276,7 @@ impl DocPool {
         DocPool {
             tx: Mutex::new(Some(tx)),
             shared,
+            timeout: Duration::from_millis(cfg.timeout_ms),
         }
     }
 
@@ -290,9 +297,30 @@ impl DocPool {
         lock(&self.tx).take();
     }
 
-    /// Извлекает структуру документа в рабочем процессе.
-    pub async fn extract(&self, kind: DocKind, bytes: Bytes) -> Result<Extracted, ParseFailure> {
-        extracted_of(kind, self.submit(Op::Extract { kind, bytes }).await?)
+    /// Срок разбора по умолчанию (`docs.timeout_ms`): база срока [`DocPool::extract`].
+    pub fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
+    /// Извлекает структуру документа в рабочем процессе со сроком `timeout` (процесс убивается
+    /// по его истечении; мягкий срок разбора внутри процесса — 80 % его, M8.10 §5.2). Конвейер
+    /// документов поднимает срок для повторов `parse_timeout`, превью и импорт передают
+    /// [`DocPool::timeout`].
+    pub async fn extract(
+        &self,
+        kind: DocKind,
+        bytes: Bytes,
+        timeout: Duration,
+    ) -> Result<Extracted, ParseFailure> {
+        extracted_of(
+            kind,
+            self.submit(Op::Extract {
+                kind,
+                bytes,
+                timeout,
+            })
+            .await?,
+        )
     }
 
     /// Миниатюра страницы `page` (с 1) PDF в PNG.
@@ -522,9 +550,20 @@ fn slot_loop(
     lock(&shared.pids)[slot] = 0;
 }
 
-/// Тело кадра запроса и срок разбора внутри процесса.
+/// Срок операции `op`: у извлечения — переданный вызывающим, у прочих — `docs.timeout_ms`.
+fn op_timeout(op: &Op, s: &Settings) -> Duration {
+    match op {
+        Op::Extract { timeout, .. } => *timeout,
+        _ => s.timeout,
+    }
+}
+
+/// Тело кадра запроса и срок разбора внутри процесса (80 % срока операции).
 fn body_of(op: &Op, s: &Settings, shared: &Shared) -> Vec<u8> {
-    let soft_ms = (s.timeout.as_millis() as u64).saturating_mul(8) / 10;
+    let soft_ms = u64::try_from(op_timeout(op, s).as_millis())
+        .unwrap_or(u64::MAX)
+        .saturating_mul(8)
+        / 10;
     #[cfg(feature = "test-hooks")]
     let soft_ms = match shared.soft_ms.load(Ordering::SeqCst) {
         u64::MAX => soft_ms,
@@ -533,7 +572,7 @@ fn body_of(op: &Op, s: &Settings, shared: &Shared) -> Vec<u8> {
     #[cfg(not(feature = "test-hooks"))]
     let _ = shared;
     match op {
-        Op::Extract { kind, bytes } => request_body(
+        Op::Extract { kind, bytes, .. } => request_body(
             &Request::Extract {
                 kind: kind.as_str().into(),
                 limits: WireLimits::from(&s.limits),
@@ -645,6 +684,7 @@ fn run_job(
         return Err(ParseFailure::Doc(DocError::TooLarge));
     }
     let body = Arc::new(body_of(&op, s, shared));
+    let timeout = op_timeout(&op, s);
     drop(op);
     // нарушение протокола (кадр с чужим номером) — один повтор на новом процессе
     for attempt in 0..2 {
@@ -672,7 +712,7 @@ fn run_job(
         *next_id += 1;
         let id = *next_id;
         // срок — до отправки: запись большого запроса тоже под сроком
-        let deadline = Instant::now() + s.timeout;
+        let deadline = Instant::now() + timeout;
         let got = w.exchange(id, body.clone(), deadline);
         let result = match got {
             Ok(resp) => {

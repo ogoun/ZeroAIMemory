@@ -115,6 +115,9 @@ pub const FEATURES: &[&str] = &[
     // M8.10 §4.2: показ по факту доставки — `POST /recall` `defer` (`post_tool`), `ack`, ответ
     // `defer_seen`
     "recall_defer_ack",
+    // M8.10 §5.3: «Разобрать снова» — `POST /spaces/{space}/attachments/retry`, поле
+    // `extract_partial` у `GET /nodes/{id}/attachments`
+    "docs_retry",
 ];
 
 /// Версии компонентов, которые узнаются один раз при старте (`AppState::components`).

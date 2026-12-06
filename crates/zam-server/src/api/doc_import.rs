@@ -8,7 +8,9 @@
 //! `too_large` без записи, сверх 50 файлов — отказ `batch`; тело целиком — не больше
 //! [`body_max`] (413). Каждый принятый файл преобразуется в рабочем процессе превью
 //! ([`crate::docs::DocPool::markdown`]: вид, Markdown, заголовок, предупреждения; больше
-//! `docs.max_bytes` — `too_large` без разбора). Ответ 200 `{token, expires_at, files: [{i, name,
+//! `docs.max_bytes` — `too_large` без разбора) под разрешением полосы импорта
+//! ([`crate::docs::preview::Previews::import_permit`], M8.10 §6): интерактивным превью остаётся
+//! свободный процесс. Ответ 200 `{token, expires_at, files: [{i, name,
 //! size, kind, ok, reason?, reason_code?, title?, title_source, chars, preview, warnings}]}`;
 //! `preview` — начало Markdown (до [`PREVIEW_CHARS`] символов), `reason_code` — машинный код
 //! причины отказа ([`zam_docs::Refusal::code`], поле сверх контракта §4). Анализ живёт 30 минут.
@@ -264,10 +266,14 @@ pub async fn preview(
             );
             refused(i, name, size, "unknown", r.code(), reason)
         } else {
+            // полоса импорта: файл читается в память, когда до него дошла очередь
+            let lane = st.previews.import_permit().await;
             let bytes = tokio::fs::read(&src)
                 .await
                 .map_err(|e| ApiError::Internal(format!("файл анализа: {e}")))?;
-            match pool.markdown(Bytes::from(bytes), name.clone(), cap).await {
+            let parsed = pool.markdown(Bytes::from(bytes), name.clone(), cap).await;
+            drop(lane);
+            match parsed {
                 Ok(m) => match m.refusal.as_deref().and_then(Refusal::from_code) {
                     None => {
                         tokio::fs::write(stage::md_path(guard.path(), i), &m.markdown)

@@ -1,10 +1,13 @@
 <script lang="ts">
   // Вложения заметки (M5): имя (ссылка на просмотр), размер, состояние извлечения текста
   // (причина неудачи — по коду, «нужно распознавание»), скачивание и открепление с
-  // подтверждением — только при праве записи.
+  // подтверждением — только при праве записи. «Разобрать снова» (M8.10 §5.3, признак сервера
+  // `docs_retry`): у неудачи (кроме «файл больше предела разбора» — повтор не поможет) и у
+  // разобранного не полностью по сроку; после — «В очереди на разбор».
   import Prompt, { type Ask } from './Prompt.svelte';
-  import { ApiError, blobUrl, detachAttachment, errorText, type Attachment } from '../lib/api';
+  import { ApiError, blobUrl, detachAttachment, errorText, retryAttachments, type Attachment } from '../lib/api';
   import { errorCode, sizeText, stateText, viewerKind } from '../lib/attachments';
+  import { hasFeature } from '../lib/features.svelte';
   import { href } from '../lib/router';
 
   interface Props {
@@ -21,6 +24,52 @@
   let { user, space, node, items, writable, ondetached, onexpired }: Props = $props();
 
   let ask = $state<Ask | null>(null);
+  /** Итог «Разобрать снова» по id вложения (текст вместо кнопки). */
+  let retried = $state<Record<string, string>>({});
+  /** Id вложения, запрос повтора которого идёт. */
+  let retrying = $state<string | null>(null);
+  let retryError = $state('');
+
+  /** Пропуск сервера (`skipped.reason`) по-русски. */
+  const SKIP_TEXT: Record<string, string> = {
+    not_found: 'вложение не найдено',
+    too_large: 'файл больше предела разбора — повтор не поможет',
+    blob_missing: 'файла всё ещё нет в хранилище',
+    done: 'текст уже извлечён полностью',
+  };
+
+  const tooLarge = (a: Attachment) => a.extract_state === 'failed' && errorCode(a.extract_error ?? '') === 'too_large';
+
+  /** Повтор разбора имеет смысл: неудача (кроме `too_large`) или частичный по сроку итог. */
+  const retryable = (a: Attachment) =>
+    (a.extract_state === 'failed' && !tooLarge(a)) || (a.extract_state === 'done' && !!a.extract_partial);
+
+  /** Состояние строкой: частичный по сроку — своя метка; `too_large` — «повтор не поможет». */
+  function stateLine(a: Attachment): string {
+    if (a.extract_state === 'done' && a.extract_partial) {
+      return `разобран не полностью: не уложился в срок${a.ocr_needed ? ' · нужно распознавание' : ''}`;
+    }
+    const s = stateText(a);
+    return tooLarge(a) && hasFeature('docs_retry') ? `${s} — повтор не поможет` : s;
+  }
+
+  async function retry(a: Attachment) {
+    retrying = a.id;
+    retryError = '';
+    try {
+      const r = await retryAttachments(user, space, [a.id]);
+      const skip = r.skipped.find((x) => x.id === a.id);
+      retried[a.id] = !skip || skip.reason === 'pending' ? 'В очереди на разбор' : (SKIP_TEXT[skip.reason] ?? skip.reason);
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 401) {
+        onexpired();
+        return;
+      }
+      retryError = `Не удалось поставить «${a.filename}» на разбор: ${errorText(e)}`;
+    } finally {
+      retrying = null;
+    }
+  }
 
   const KIND_TEXT: Record<string, string> = {
     pdf: 'PDF',
@@ -69,17 +118,32 @@
             <span
               class="state"
               class:failed={a.extract_state === 'failed'}
-              title={a.extract_error ? `Код причины: ${errorCode(a.extract_error)}` : undefined}>{stateText(a)}</span
+              class:partial={a.extract_state === 'done' && !!a.extract_partial}
+              title={a.extract_error ? `Код причины: ${errorCode(a.extract_error)}` : undefined}>{stateLine(a)}</span
             >
           </span>
         </span>
         <a class="dl" href={blobUrl(user, a.sha256, a.filename)} download={a.filename} aria-label={`Скачать ${a.filename}`}>Скачать</a>
+        {#if retried[a.id]}
+          <span class="muted retried" role="status">{retried[a.id]}</span>
+        {:else if writable && retryable(a) && hasFeature('docs_retry')}
+          <button
+            type="button"
+            class="retry"
+            aria-label={`Разобрать снова ${a.filename}`}
+            disabled={retrying === a.id}
+            onclick={() => retry(a)}>Разобрать снова</button
+          >
+        {/if}
         {#if writable}
           <button type="button" class="danger" aria-label={`Открепить ${a.filename}`} onclick={() => detach(a)}>Открепить</button>
         {/if}
       </li>
     {/each}
   </ul>
+  {#if retryError}
+    <p class="error" role="alert">{retryError}</p>
+  {/if}
 {:else}
   <p class="muted">У заметки нет вложений. Файл прикрепляется в редакторе (вставка или перетаскивание).</p>
 {/if}
@@ -125,6 +189,12 @@
   .state.failed {
     color: var(--danger);
   }
+  .state.partial {
+    color: var(--warn-text);
+  }
+  .retried {
+    font-size: 13px;
+  }
   .dl {
     font-size: 13px;
   }
@@ -132,9 +202,15 @@
     padding: 3px 10px;
     font-size: 13px;
   }
-  /* узкая строка переносится: «Открепить» на своей строке — у правого края, под «Скачать» */
-  .atts li > button {
+  /* узкая строка переносится: «Открепить» на своей строке — у правого края, под «Скачать»;
+     «Разобрать снова» (или итог повтора) — перед ней, у правого края вместе с ней */
+  .atts li > button,
+  .atts li > .retried {
     margin-left: auto;
+  }
+  .atts li > button.retry + button,
+  .atts li > .retried + button {
+    margin-left: 0;
   }
   /* при касании «Скачать» — цель 44 px, как кнопка «Открепить» (app.css) */
   @media (pointer: coarse) {

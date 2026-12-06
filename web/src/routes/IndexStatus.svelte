@@ -11,16 +11,20 @@
   // копия, автокопии и `no_recent_backup` — по полю `backup` того же статуса, без второго опроса.
   // Подтверждение переиндексации — окно на общем каркасе `FormDialog` (M7.3, §6.14 п. 1): порядок
   // кнопок, телефон, фокус (полная — `danger`, фокус на «Отмена»); отказ сервера — в окне, окно
-  // открыто.
+  // открыто. «Разобрать снова» (M8.10 §5.3, признак `docs_retry`) — у строки неудавшегося задания
+  // документа вложения своего пользователя (`user_id` = свой), по `ids`; после — «В очереди на
+  // разбор» (строка уходит при следующем обновлении).
   import { onMount } from 'svelte';
   import FormDialog from '../components/FormDialog.svelte';
   import RechunkBanner from '../components/RechunkBanner.svelte';
-  import { ApiError, indexStatus, reindex, rulesHeavyText, type IndexStatus, type User } from '../lib/api';
+  import { ApiError, errorText, indexStatus, reindex, retryAttachments, rulesHeavyText, type IndexStatus, type User } from '../lib/api';
+  import { hasFeature } from '../lib/features.svelte';
   import { bannerText, dateTime, sinceText } from '../lib/backups';
   import { hintParts, reasonText, transient } from '../lib/indexing';
   import { href } from '../lib/router';
 
-  let { users, onexpired }: { users: User[]; onexpired: () => void } = $props();
+  let { users, self = '', onexpired }: { users: User[]; /** Свой пользователь сессии. */ self?: string; onexpired: () => void } =
+    $props();
 
   const REFRESH_MS = 5000;
 
@@ -33,6 +37,30 @@
   let reindexMsg = $state('');
   /** Поколение запроса статуса: ответ устаревшего запроса (таймер до POST) не затирает свежий. */
   let seq = 0;
+  /** Итог «Разобрать снова» по id документа вложения (текст вместо кнопки). */
+  let retried = $state<Record<string, string>>({});
+  let retrying = $state<string | null>(null);
+
+  type Failed = IndexStatus['failed_items'][number];
+
+  /** Кнопка повтора: документ вложения своего пользователя, не «файл больше предела разбора». */
+  const canRetry = (f: Failed) =>
+    !!f.attachment_id && !!f.space_id && f.user_id === self && f.reason !== 'too_large' && hasFeature('docs_retry');
+
+  async function retryDoc(f: Failed) {
+    const id = f.attachment_id!;
+    retrying = id;
+    try {
+      const r = await retryAttachments(f.user_id, f.space_id!, [id]);
+      const skip = r.skipped.find((x) => x.id === id);
+      retried[id] = !skip || skip.reason === 'pending' ? 'В очереди на разбор' : `не поставлен: ${skip.reason}`;
+    } catch (e) {
+      if (expired(e)) return;
+      retried[id] = `ошибка: ${errorText(e)}`;
+    } finally {
+      retrying = null;
+    }
+  }
 
   const QDRANT_STATE: Record<string, string> = {
     off: 'не запущен',
@@ -321,7 +349,19 @@
                   {/if}
                 </td>
                 <td>{f.op}</td>
-                <td class="err">{f.error}</td>
+                <td class="err">
+                  {f.error}
+                  {#if f.attachment_id && retried[f.attachment_id]}
+                    <span class="muted retried" role="status">{retried[f.attachment_id]}</span>
+                  {:else if canRetry(f)}
+                    <button
+                      type="button"
+                      class="retry"
+                      disabled={retrying === f.attachment_id}
+                      onclick={() => retryDoc(f)}>Разобрать снова</button
+                    >
+                  {/if}
+                </td>
                 <td>{f.attempts}</td>
                 <td>{fmtTime(f.updated_at)}</td>
               </tr>
@@ -445,5 +485,14 @@
   .err {
     overflow-wrap: anywhere;
     min-width: 200px;
+  }
+  .err .retry,
+  .err .retried {
+    display: block;
+    margin-top: 4px;
+  }
+  .err .retry {
+    padding: 2px 10px;
+    font-size: 13px;
   }
 </style>

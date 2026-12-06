@@ -14,6 +14,12 @@
 //! `файлов × 600 с + 60 с` ([`preview_wait`]), а не 60 с профиля команд. `commit` документы не
 //! разбирает (только вид вложения), но копирует исходники и пишет заметки всех файлов до ответа —
 //! `файлов × 60 с + 60 с` ([`commit_wait`]).
+//!
+//! `zam docs retry [<id>…] [--space <пространство>] [--json]` — «Разобрать снова» (M8.10 §5.3,
+//! признак `docs_retry`): `POST /spaces/{space}/attachments/retry {ids?}`. Пространство по
+//! умолчанию — как у `zam export` (решение из `solution.toml`, иначе `knowledge`). Печать —
+//! `снова в очереди: N (<причина>: n, …)` или `разбирать снова нечего` и строка на каждый
+//! пропущенный id; `--json` — ответ сервера. Старый сервер без признака — код 1 с подсказкой.
 use std::collections::HashMap;
 use std::io::{Cursor, Read};
 use std::path::PathBuf;
@@ -68,6 +74,83 @@ fn scaled(ms: u64) -> u64 {
         return ms / 60_000 * unit;
     }
     ms
+}
+
+/// Подсказка серверу без «Разобрать снова».
+pub const RETRY_OLD_SERVER: &str =
+    "сервер не умеет разбирать документы снова: нужен 0.0.35-m8.10 или новее — обновите zam-server";
+
+/// Причины повтора в печати `zam docs retry` (ключи `by_reason` ответа, порядок сервера).
+const RETRY_LABELS: [(&str, &str); 7] = [
+    ("parse_timeout", "не уложились в срок"),
+    ("parse_crash", "сбой разбора"),
+    ("parse_oom", "не хватило памяти"),
+    ("blob_missing", "файл вернулся"),
+    ("partial", "разобраны не полностью"),
+    ("parse_error", "ошибка разбора"),
+    ("unsupported", "вид не поддерживался"),
+];
+
+/// Аргументы `zam docs retry`.
+pub struct RetryArgs<'a> {
+    /// Документы (`<id>` или `d:<id>`); пусто — все сбои и частичные пространства.
+    pub ids: &'a [String],
+    pub space: Option<&'a str>,
+}
+
+/// Текст итога `zam docs retry` по ответу сервера (см. модуль).
+pub fn retry_text(r: &Value) -> String {
+    let queued = r["queued"].as_u64().unwrap_or(0);
+    let mut out = if queued == 0 {
+        "разбирать снова нечего\n".to_string()
+    } else {
+        let parts: Vec<String> = RETRY_LABELS
+            .iter()
+            .filter_map(|(k, label)| {
+                let n = r["by_reason"][*k].as_u64().filter(|n| *n > 0)?;
+                Some(format!("{label}: {n}"))
+            })
+            .collect();
+        if parts.is_empty() {
+            format!("снова в очереди: {queued}\n")
+        } else {
+            format!("снова в очереди: {queued} ({})\n", parts.join(", "))
+        }
+    };
+    for s in r["skipped"].as_array().into_iter().flatten() {
+        let why = match s["reason"].as_str().unwrap_or("") {
+            "not_found" => "не найден в пространстве",
+            "too_large" => "файл больше предела разбора — повтор не поможет",
+            "blob_missing" => "файла всё ещё нет",
+            "pending" => "уже в очереди на разбор",
+            "done" => "разобран полностью",
+            other => other,
+        };
+        out.push_str(&format!(
+            "пропущен: d:{} — {why}\n",
+            s["id"].as_str().unwrap_or("?")
+        ));
+    }
+    out
+}
+
+/// `zam docs retry` (см. модуль).
+pub fn retry(ctx: &Ctx, a: &RetryArgs) -> Result<(), CliError> {
+    let space = super::transfer::space_of(ctx, a.space)?;
+    let mut body = json!({});
+    if !a.ids.is_empty() {
+        body["ids"] = json!(a.ids);
+    }
+    let r = ctx
+        .client
+        .post_json(&format!("/spaces/{space}/attachments/retry"), &body)
+        .and_then(read_json)
+        .map_err(|e| old_server(ctx, e, &[404, 405], "docs_retry", RETRY_OLD_SERVER))?;
+    if ctx.json {
+        emit_json(&r)
+    } else {
+        emit(retry_text(&r).as_bytes())
+    }
 }
 
 pub struct ImportArgs<'a> {
@@ -249,6 +332,35 @@ mod tests {
         assert!(s.contains("filename=\"отчёт.md\""));
         assert!(s.ends_with("# два\r\n--B--\r\n"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// M8.10 §5.3: итог «Разобрать снова» — число и ненулевые причины по порядку сервера, ничего
+    /// — «разбирать снова нечего»; пропущенные — строкой с понятной причиной.
+    #[test]
+    fn retry_text_reasons_and_skipped() {
+        let r = json!({
+            "queued": 3,
+            "by_reason": {"parse_timeout": 2, "parse_crash": 0, "parse_oom": 0,
+                          "blob_missing": 0, "partial": 1, "parse_error": 0, "unsupported": 0},
+            "skipped": [],
+        });
+        assert_eq!(
+            retry_text(&r),
+            "снова в очереди: 3 (не уложились в срок: 2, разобраны не полностью: 1)\n"
+        );
+        let none = json!({
+            "queued": 0,
+            "by_reason": {},
+            "skipped": [{"id": "01M8AAAAAAAAAAAAAAAAAAAAAA", "reason": "too_large"},
+                        {"id": "01M8BBBBBBBBBBBBBBBBBBBBBB", "reason": "pdfium_unavailable"}],
+        });
+        assert_eq!(
+            retry_text(&none),
+            "разбирать снова нечего\n\
+             пропущен: d:01M8AAAAAAAAAAAAAAAAAAAAAA — файл больше предела разбора — повтор не \
+             поможет\n\
+             пропущен: d:01M8BBBBBBBBBBBBBBBBBBBBBB — pdfium_unavailable\n"
+        );
     }
 
     /// M8.9, волна правок стыков, W4: срок разбора, по которому ждётся `preview`, — умолчание
