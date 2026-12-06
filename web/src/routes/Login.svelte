@@ -6,12 +6,14 @@
   // Вход общий: администратор (логин из конфигурации) или пользователь (имя, §11.4). Сессия
   // кончилась при открытой оболочке (`expired` — причина) — та же форма окном поверх оболочки
   // (M8.10 §17.6б п. 5): закрыть его нельзя (Esc, щелчок по фону), только войти; логин —
-  // прежний (`user`), фокус — на пароле.
+  // прежний (`user`), фокус — на пароле. `notice` — пояснение над формой экрана входа (выход в
+  // другой вкладке, п. 4).
   let {
     onLogin,
     expired = null,
     user = '',
-  }: { onLogin: (m: Me) => void; expired?: string | null; user?: string } = $props();
+    notice = '',
+  }: { onLogin: (m: Me) => void; expired?: string | null; user?: string; notice?: string } = $props();
   let name = $state(untrack(() => user));
   let password = $state('');
   let error = $state('');
@@ -79,6 +81,7 @@
 {:else}
   <form class="panel" style="max-width: 360px; margin: 10vh auto 0;" onsubmit={submit}>
     <h1>Вход в ZeroAIMemory</h1>
+    {#if notice}<p class="warn" role="status">{notice}</p>{/if}
     {@render fields()}
   </form>
 {/if}

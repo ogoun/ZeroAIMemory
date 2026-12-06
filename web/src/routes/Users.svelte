@@ -16,10 +16,10 @@
     ApiError,
     clearUserPassword,
     createUser,
+    errorText,
     issueToken,
     listTokens,
     listUsers,
-    messageOf,
     revokeToken,
     setUserPassword,
     type Access,
@@ -49,14 +49,15 @@
   let notice = $state('');
   let ask = $state<Ask | null>(null);
 
-  // 401/403 означает потерю сессии, остальные ошибки показываем.
+  // 401 — сессия кончилась (вход поверх оболочки); 403 и прочие ошибки показываем: отказ CSRF
+  // повторяет `send` (M8.10 §17.6б п. 3), повторный вход настоящий 403 не лечит.
   async function guard(fn: () => Promise<void>) {
     error = '';
     try {
       await fn();
     } catch (e) {
-      if (e instanceof ApiError && (e.status === 401 || e.status === 403)) return onExpired();
-      error = messageOf(e);
+      if (e instanceof ApiError && e.status === 401) return onExpired();
+      error = errorText(e);
     }
   }
 
@@ -109,7 +110,7 @@
         try {
           await revokeToken(t.id);
         } catch (e) {
-          if (e instanceof ApiError && (e.status === 401 || e.status === 403)) return onExpired();
+          if (e instanceof ApiError && e.status === 401) return onExpired();
           throw e;
         }
         notice = `Токен «${t.name}» пользователя «${u.name}» отозван.`;

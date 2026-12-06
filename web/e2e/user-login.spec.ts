@@ -44,7 +44,8 @@ async function submitRetry429(page: Page, path: string, submit: () => Promise<vo
   expect((await again).status(), `${path}: 429 и после Retry-After`).not.toBe(429);
 }
 
-/** Ошибки страницы и неожиданные отказы HTTP; `allow(status, method, path)` — ожидаемые сценарием. */
+/** Ошибки страницы и неожиданные отказы HTTP; `allow(status, method, path)` — ожидаемые
+ * сценарием. */
 function watch(page: Page, allow: (status: number, method: string, path: string) => boolean = () => false): string[] {
   const problems: string[] = [];
   page.on('console', (m) => {
@@ -208,7 +209,7 @@ test('пользователь: вход, обязательная смена п
 // ---------- M8.10 §17.6б: сессии WebUI — смена входа в другой вкладке, старт, истечение ----------
 
 const EXPIRED = 'Сессия истекла (вход действует 7 суток без работы) — войдите снова, набранное сохранится';
-const LOGGED_OUT = 'Вход закрыт в другой вкладке — войдите снова, набранное сохранится';
+const LOGGED_OUT = 'Вход закрыт в другой вкладке — войдите снова';
 
 /**
  * Пользователь с паролем `MINE` (обязательная смена — по API) и его решение. Cookie сессии — в
@@ -238,7 +239,7 @@ const entryPost = (page: Page, status: number) =>
     (r) => r.request().method() === 'POST' && r.status() === status && new URL(r.url()).pathname.endsWith('/entries'),
   );
 
-test('две вкладки: запись после повторного входа в другой вкладке, окно входа поверх по выходу', async ({ browser, playwright }) => {
+test('две вкладки: запись после повторного входа в другой вкладке, экран входа по выходу', async ({ browser, playwright }) => {
   // до трёх ожиданий `Retry-After` лимита входа сверх обычного срока
   test.setTimeout(240_000);
   const rc = await playwright.request.newContext({ storageState: ADMIN_STATE });
@@ -246,7 +247,7 @@ test('две вкладки: запись после повторного вхо
   const u = await readyUser(rc, ctx);
   const a = await ctx.newPage();
   const b = await ctx.newPage();
-  // первая вкладка: чтения без сессии (вход закрыт во второй) — 401, устаревший CSRF записи — 403
+  // первая вкладка: чтения без сессии (выход во второй) — 401, устаревший CSRF записи — 403
   const problemsA = watch(
     a,
     (s, m, path) => (s === 401 && m === 'GET') || (s === 403 && m === 'POST' && path.endsWith('/entries')),
@@ -258,23 +259,29 @@ test('две вкладки: запись после повторного вхо
   await expect(b.getByRole('navigation', { name: 'Дерево заметок' })).toBeVisible();
   const relogin = a.getByRole('dialog', { name: 'Вход в ZeroAIMemory' });
 
-  // выход во второй вкладке: первая узнаёт по каналу `zam-session` — окно входа поверх оболочки
+  // выход во второй вкладке: первая узнаёт по каналу `zam-session` — экран входа, как при явном
+  // выходе: оболочки с данными на экране нет, окна входа поверх неё тоже
   await b.getByRole('button', { name: 'Выйти' }).click();
   await expect(b.getByRole('button', { name: 'Войти' })).toBeVisible();
-  await expect(relogin).toBeVisible();
-  await expect(relogin).toContainText(LOGGED_OUT);
-  // вход во второй вкладке тем же пользователем: окно в первой закрывается само
+  await expect(a.getByRole('button', { name: 'Войти' })).toBeVisible();
+  await expect(a.getByRole('status').filter({ hasText: LOGGED_OUT })).toBeVisible();
+  await expect(a.getByRole('navigation', { name: 'Дерево заметок' })).toHaveCount(0);
+  await expect(a.getByRole('button', { name: 'Новая задача' })).toHaveCount(0);
+  await expect(relogin).toHaveCount(0);
+  // вход во второй вкладке тем же пользователем: первая входит сама (cookie общая)
   await b.getByLabel('Логин').fill(u.name);
   await b.getByLabel('Пароль').fill(MINE);
   await submitRetry429(b, '/api/v1/auth/login', () => b.getByRole('button', { name: 'Войти' }).click());
   await expect(b.getByRole('navigation', { name: 'Дерево заметок' })).toBeVisible();
-  await expect(relogin).toHaveCount(0);
+  await expect(a.getByRole('button', { name: 'Новая задача' })).toBeVisible();
+  await expect(a.getByRole('button', { name: 'Войти' })).toHaveCount(0);
 
   // повторный вход мимо вкладок (запрос того же браузера, без сообщения канала): cookie сменилась,
   // CSRF обеих вкладок устарел
   const again = await postLimited(ctx.request, `${base()}api/v1/auth/login`, { data: { login: u.name, password: MINE } });
   expect(again.status()).toBe(200);
-  // первая вкладка пишет: 403 `/problems/csrf` → `auth/me` → повтор с новым токеном — задача создана
+  // первая вкладка пишет: 403 `/problems/csrf` → `auth/me` → повтор с новым токеном — задача
+  // создана
   await a.getByRole('button', { name: 'Новая задача' }).click();
   const form = a.getByRole('dialog', { name: 'Новая задача' });
   await form.getByLabel('Заголовок').fill('Задача после входа в другой вкладке');
@@ -346,18 +353,28 @@ test('сессия кончилась при открытом окне «Нов�
   await admin('PATCH', `admin/users/${u.uid}`, { disabled: true });
   await admin('PATCH', `admin/users/${u.uid}`, { disabled: false });
   const relogin = page.getByRole('dialog', { name: 'Вход в ZeroAIMemory' });
-  // «Добавить» (Enter в заголовке) — 401; если опрос баннера уже получил 401, окно входа поверх
-  // есть и без отправки
+  // «Добавить» (Enter в заголовке) — 401. Опрос баннера мог получить 401 раньше — тогда окно
+  // входа уже поверх и Enter уходит в его пустое обязательное поле пароля (форма не уйдёт): ждём,
+  // что раньше, — ответ 401 записи или окно входа (проигравшее ожидание гасится)
   if (!(await relogin.isVisible())) {
     const denied = entryPost(page, 401);
+    const shown = relogin.waitFor({ state: 'visible' });
+    denied.catch(() => {});
+    shown.catch(() => {});
     await form.getByLabel('Заголовок').press('Enter');
-    await denied;
+    await Promise.race([denied, shown]);
   }
   await expect(relogin).toBeVisible();
   await expect(relogin).toContainText(EXPIRED);
   await expect(relogin.getByLabel('Логин')).toHaveValue(u.name);
   await expect(relogin.getByLabel('Пароль')).toBeFocused();
   await page.screenshot({ path: `${screens}session-expired-relogin.png`, fullPage: true });
+  // окно входа не закрывают ни Esc, ни щелчок по фону — и «Новая задача» под ним остаётся
+  await page.keyboard.press('Escape');
+  await page.mouse.click(5, 5);
+  await expect(relogin).toBeVisible();
+  // нижнее окно может быть скрыто от дерева доступности, пока верхнее открыто, — ищем и скрытое
+  await expect(page.getByRole('dialog', { name: 'Новая задача', includeHidden: true })).toHaveCount(1);
   await relogin.getByLabel('Пароль').fill(MINE);
   await submitRetry429(page, '/api/v1/auth/login', () => relogin.getByRole('button', { name: 'Войти' }).click());
   await expect(relogin).toHaveCount(0);

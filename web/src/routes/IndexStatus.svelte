@@ -19,7 +19,7 @@
   import { onMount } from 'svelte';
   import FormDialog from '../components/FormDialog.svelte';
   import RechunkBanner from '../components/RechunkBanner.svelte';
-  import { ApiError, errorText, indexStatus, messageOf, reindex, retryAttachments, rulesHeavyText, type IndexStatus, type User } from '../lib/api';
+  import { ApiError, errorText, indexStatus, reindex, retryAttachments, rulesHeavyText, type IndexStatus, type User } from '../lib/api';
   import { hasFeature } from '../lib/features.svelte';
   import { skipText } from '../lib/attachments';
   import { bannerText, dateTime, sinceText } from '../lib/backups';
@@ -85,8 +85,10 @@
   const fmtBytes = (n: number | null) => (n === null ? '—' : `${(n / 1048576).toFixed(0)} МБ`);
   const num = (n: number | null | undefined) => (n === null || n === undefined ? '—' : n.toLocaleString('ru-RU'));
 
+  /** 401 — сессия кончилась (вход поверх оболочки); 403 — настоящий отказ: отказ CSRF повторяет
+   * `send` (M8.10 §17.6б п. 3), повторный вход его не лечит — показывается текстом. */
   function expired(e: unknown): boolean {
-    if (e instanceof ApiError && (e.status === 401 || e.status === 403)) {
+    if (e instanceof ApiError && e.status === 401) {
       onexpired();
       return true;
     }
@@ -104,7 +106,7 @@
     } catch (e) {
       if (my !== seq) return;
       if (expired(e)) return;
-      error = messageOf(e);
+      error = errorText(e);
     }
   }
 

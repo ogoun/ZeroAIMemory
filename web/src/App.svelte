@@ -5,11 +5,11 @@
   import Login from './routes/Login.svelte';
   import Shell from './routes/Shell.svelte';
   import {
-    ApiError,
     EXPIRED_TEXT,
     LOGGED_OUT_TEXT,
     UNREACHABLE_TEXT,
     bootRetryMs,
+    bootRetryable,
     listenSession,
     logout,
     me as fetchMe,
@@ -20,18 +20,20 @@
 
   // Вход или оболочка: выбор по наличию сессии. Пароль, заданный администратором, пользователь
   // сначала меняет (§11.4): до смены — только экран смены. Сессия кончилась при открытой оболочке
-  // (любой 401, выход в другой вкладке) — оболочка остаётся смонтированной, поверх неё окно входа
-  // с причиной (`expired`): набранное в открытых окнах цело, действие можно повторить (M8.10
-  // §17.6б п. 5).
+  // (любой 401) — оболочка остаётся смонтированной, поверх неё окно входа с причиной (`expired`):
+  // набранное в открытых окнах цело, действие можно повторить (M8.10 §17.6б п. 5). Выход в другой
+  // вкладке — экран входа, как явный выход: оболочки с данными на экране не остаётся (п. 4).
   let session = $state<Me | null>(null);
   let ready = $state(false);
   /** Надпись окна входа поверх оболочки; `null` — окна нет. */
   let expired = $state<string | null>(null);
   /** Старт: сервер не ответил или ответил 5xx — повтор с паузой, cookie не трогается (п. 6). */
   let unreachable = $state(false);
+  /** Экран входа после выхода в другой вкладке — с пояснением. */
+  let loggedOut = $state(false);
 
-  /** Восстановление входа по cookie при старте: экран входа — только на 401; сеть и 5xx — повтор
-   * через 1, 2, 4… до 15 с. Прочий отказ (4xx) — экран входа, как прежде. */
+  /** Восстановление входа по cookie при старте: экран входа — только на 401; сеть, 5xx, 408 и 429
+   * — повтор через 1, 2, 4… до 15 с (`bootRetryable`). Прочий отказ 4xx — экран входа. */
   function boot(attempt: number) {
     restore()
       .then((m) => {
@@ -41,7 +43,7 @@
       })
       .catch((e: unknown) => {
         if (ready) return;
-        if (e instanceof ApiError && e.status < 500) {
+        if (!bootRetryable(e)) {
           ready = true;
           return;
         }
@@ -55,13 +57,20 @@
     listenSession();
     return onSessionChange((e) => {
       if (e.type === 'lost') {
-        // до обязательной смены пароля оболочки нет — набранного тоже: экран входа, как прежде
-        if (session?.must_change_password) session = null;
-        else if (session) expired ??= e.reason === 'logout' ? LOGGED_OUT_TEXT : EXPIRED_TEXT;
+        if (!session) return;
+        // выход в другой вкладке — экран входа, как явный выход (§17.6б п. 4); до обязательной
+        // смены пароля оболочки нет — набранного тоже: экран входа, как прежде
+        if (e.reason === 'logout' || session.must_change_password) {
+          loggedOut = e.reason === 'logout';
+          expired = null;
+          session = null;
+        } else expired ??= EXPIRED_TEXT;
         return;
       }
-      // вход тем же пользователем в другой вкладке (другой — перезагрузка в `session.ts`)
+      // вход в другой вкладке тем же пользователем или из экрана входа (другой — перезагрузка в
+      // `session.ts`)
       expired = null;
+      loggedOut = false;
       if (!session || session.must_change_password !== e.me.must_change_password) session = e.me;
       ready = true;
       unreachable = false;
@@ -78,6 +87,7 @@
 
   function onLogin(m: Me) {
     expired = null;
+    loggedOut = false;
     session = m;
   }
 
@@ -95,6 +105,7 @@
       /* сессия уже недействительна */
     }
     expired = null;
+    loggedOut = false;
     session = null;
   }
 </script>
@@ -115,7 +126,7 @@
   {/if}
 {:else}
   <main class="login-page">
-    <Login {onLogin} />
+    <Login {onLogin} notice={loggedOut ? LOGGED_OUT_TEXT : ''} />
   </main>
 {/if}
 

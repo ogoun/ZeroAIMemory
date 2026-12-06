@@ -22,6 +22,7 @@
     ApiError,
     errorText,
     importArchive,
+    isCsrfProblem,
     importJob,
     isImportAborted,
     type ImportJob,
@@ -129,8 +130,10 @@
   }
   const pause = (ms: number) => new Promise<void>((r) => (timer = setTimeout(r, ms)));
 
-  /** Отказ приёма — понятным текстом по коду (§5.7 п. 3), прочее — `errorText`. */
+  /** Отказ приёма — понятным текстом по коду (§5.7 п. 3), прочее — `errorText`. Отказ CSRF (вход
+   * сменился, повтор отправки не помог — M8.10 §17.6б п. 3) — текст сервера, не нехватка прав. */
   function refusalText(e: unknown): string {
+    if (isCsrfProblem(e)) return e.message;
     if (e instanceof ApiError) {
       switch (e.status) {
         case 403:

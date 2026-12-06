@@ -29,10 +29,11 @@ export const SESSION_CHANNEL = 'zam-session';
 /** Надпись над входом поверх оболочки: сессия кончилась (§17.6б, поправка 2026-12-06). */
 export const EXPIRED_TEXT =
   'Сессия истекла (вход действует 7 суток без работы) — войдите снова, набранное сохранится';
-/** Надпись над входом поверх оболочки: выход в другой вкладке **[решение исполнителя M8.10]** —
- * причина та же по сути (сессии нет), но «истекла» здесь была бы неправдой. */
-export const LOGGED_OUT_TEXT = 'Вход закрыт в другой вкладке — войдите снова, набранное сохранится';
-/** Старт: сервер не ответил или ответил 5xx — повтор, cookie не трогается (§17.6б п. 6). */
+/** Надпись экрана входа после выхода в другой вкладке (§17.6б п. 4: экран входа, оболочки с
+ * данными нет — как при явном выходе). */
+export const LOGGED_OUT_TEXT = 'Вход закрыт в другой вкладке — войдите снова';
+/** Старт: сервер не ответил, ответил 5xx или временным отказом — повтор, cookie не трогается
+ * (§17.6б п. 6). */
 export const UNREACHABLE_TEXT = 'Сервер недоступен — повтор…';
 
 /** Сообщение канала вкладок: вид события и id пользователя — без секретов (CSRF, cookie). */
@@ -47,9 +48,10 @@ export interface SessionChannel {
   listen(cb: (data: unknown) => void): void;
 }
 
-/** Событие сессии для оболочки (`App.svelte`): `lost` — сессии нет (401, выход в другой вкладке),
- * `back` — вход тем же пользователем в другой вкладке (новый CSRF уже принят). Вход другого
- * пользователя событием не приходит: модуль перезагружает страницу сам. */
+/** Событие сессии для оболочки (`App.svelte`): `lost` — сессии нет (`expired` — 401: вход поверх
+ * оболочки; `logout` — выход в другой вкладке: экран входа, вкладка уже забыла вход), `back` —
+ * вход в другой вкладке тем же пользователем или из экрана входа (новый CSRF уже принят). Вход
+ * другого пользователя событием не приходит: модуль перезагружает страницу сам. */
 export type SessionEvent = { type: 'lost'; reason: 'expired' | 'logout' } | { type: 'back'; me: Me };
 
 /** Окружение модуля: браузер или поддельное в тестах. */
@@ -80,6 +82,9 @@ let env: SessionEnv = browserEnv();
 let csrf = '';
 /** Кто вошёл в этой вкладке; после истечения сессии остаётся — с ним сверяется новый вход. */
 let who: Pick<Me, 'kind' | 'user_id'> | null = null;
+/** Поколение входа вкладки: растёт при каждом принятии токена (`adopt`). Ответ 401 на запрос,
+ * ушедший до нового входа (старой cookie), — не конец новой сессии (`send` повторяет запрос). */
+let epoch = 0;
 /** Канал вкладок: `undefined` — ещё не открыт, `null` — нет в браузере. */
 let chan: SessionChannel | null | undefined;
 let listening = false;
@@ -92,6 +97,7 @@ export function setSessionEnv(e: Partial<SessionEnv>): void {
   env = { ...browserEnv(), ...e };
   csrf = '';
   who = null;
+  epoch = 0;
   chan = undefined;
   listening = false;
   pending = null;
@@ -110,6 +116,11 @@ export const sameUser = (a: Pick<Me, 'kind' | 'user_id'> | null, b: Pick<Me, 'ki
  * не больше 15 с (§17.6б п. 6). */
 export const bootRetryMs = (attempt: number): number => Math.min(1000 * 2 ** Math.max(0, attempt), 15_000);
 
+/** Отказ восстановления входа при старте — повторять (§17.6б п. 6): сеть и прочие исключения без
+ * ответа, 5xx, временные 408 и 429. Прочий ответ 4xx (401 сюда не доходит) — экран входа. */
+export const bootRetryable = (e: unknown): boolean =>
+  !(e instanceof ApiError) || e.status >= 500 || e.status === 408 || e.status === 429;
+
 /** Подписка оболочки на события сессии; возвращает отписку. */
 export function onSessionChange(cb: (e: SessionEvent) => void): () => void {
   subscribers.add(cb);
@@ -123,6 +134,13 @@ function emit(e: SessionEvent): void {
 function adopt(m: Me): void {
   csrf = m.csrf;
   who = { kind: m.kind, user_id: m.user_id };
+  epoch++;
+}
+
+/** Забыть вход вкладки (выход здесь или в другой вкладке). */
+function drop(): void {
+  csrf = '';
+  who = null;
 }
 
 function channel(): SessionChannel | null {
@@ -165,6 +183,13 @@ function recheck(): Promise<Recheck> {
   return pending;
 }
 
+/** Свежее перечитывание входа: дождаться идущего (оно могло уйти до смены cookie) и начать
+ * новое. */
+async function freshCheck(): Promise<Recheck> {
+  if (pending) await pending.catch(() => {});
+  return recheck();
+}
+
 /** Запрос `send`: заголовки и тело уже готовы, CSRF ставит модуль. */
 export interface SendInit {
   headers: Record<string, string>;
@@ -172,15 +197,59 @@ export interface SendInit {
   signal?: AbortSignal;
 }
 
-const isCsrfProblem = (e: ApiError): boolean => e.status === 403 && e.problem?.type === CSRF_PROBLEM;
+/** Отказ 403 `/problems/csrf`: вход в браузере сменился, сервер запрос не выполнил. */
+export const isCsrfProblem = (e: unknown): e is ApiError =>
+  e instanceof ApiError && e.status === 403 && e.problem?.type === CSRF_PROBLEM;
+
+/** Повторять ли отправку после отказа `e` на попытке `attempt` (с 0): только 403
+ * `/problems/csrf` и только один раз (§17.6б п. 3). */
+export const retryOnCsrf = (e: unknown, attempt: number): boolean => attempt === 0 && isCsrfProblem(e);
+
+/**
+ * Восстановить CSRF вкладки после отказа `err` 403 `/problems/csrf` (§17.6б п. 3) — общий шаг
+ * `send` и отправок мимо него (`XMLHttpRequest` с ходом загрузки, `withCsrfRetry`): `GET auth/me`
+ * (одно на все отказы разом); тот же пользователь — новый токен; другой — перезагрузка страницы
+ * и исключение `err` (токен чужого входа не принимается); 401 — событие `lost` и исключение 401;
+ * сеть — исключение сети.
+ */
+export async function recoverCsrf(err: ApiError): Promise<void> {
+  const prev = who;
+  const check = await recheck();
+  if ('lost' in check) {
+    emit({ type: 'lost', reason: 'expired' });
+    throw check.lost;
+  }
+  if (!sameUser(prev, check.me)) {
+    env.reload();
+    throw err;
+  }
+  adopt(check.me);
+}
+
+/** Отправка мимо `send` (`run` — одна попытка, заголовки CSRF — заново при каждом вызове) с тем же
+ * правилом: 403 `/problems/csrf` — `recoverCsrf` и ровно одна повторная отправка. */
+export async function withCsrfRetry<T>(run: () => Promise<T>): Promise<T> {
+  try {
+    return await run();
+  } catch (e) {
+    if (!retryOnCsrf(e, 0)) throw e;
+    await recoverCsrf(e as ApiError);
+    return run();
+  }
+}
+
+/** Пути, чей 401 — не конец сессии: вход (неверный пароль) и выход (сессии уже нет — оболочка
+ * и так уходит на экран входа). */
+const NOT_LOST = new Set(['auth/login', 'auth/logout']);
 
 /**
  * Запрос к API `api/v1/{path}`: CSRF-токен вкладки на изменяющих методах, отказ — `ApiError`.
- * 403 `/problems/csrf` (вход в браузере сменился, сервер запрос не выполнил) — один раз
- * `GET auth/me` (§17.6б п. 3): тот же пользователь — новый токен и один повтор запроса (повторный
- * отказ — ошибка с текстом сервера); другой пользователь — перезагрузка страницы (вкладка не
- * пишет от чужого имени при своей шапке); 401 — как истечение сессии. Любой 401, кроме самого
- * входа, — событие `lost` (вход поверх оболочки, поправка 2026-12-06 к п. 5).
+ * 403 `/problems/csrf` (вход в браузере сменился, сервер запрос не выполнил) — `recoverCsrf`
+ * (§17.6б п. 3): тот же пользователь — новый токен и один повтор запроса (повторный отказ —
+ * ошибка с текстом сервера); другой пользователь — перезагрузка страницы (вкладка не пишет от
+ * чужого имени при своей шапке); 401 — как истечение сессии. Любой 401, кроме `NOT_LOST`, —
+ * событие `lost` (вход поверх оболочки, поправка 2026-12-06 к п. 5); 401 запроса, ушедшего до
+ * нового входа этой вкладки, сначала повторяется с новой cookie.
  */
 export async function send(method: string, path: string, init: SendInit): Promise<Response> {
   const attempt = () =>
@@ -191,31 +260,25 @@ export async function send(method: string, path: string, init: SendInit): Promis
       body: init.body,
       signal: init.signal,
     });
+  const started = epoch;
   let r = await attempt();
   if (r.ok) return r;
-  const err = await failure(r);
-  if (method !== 'GET' && isCsrfProblem(err)) {
-    const prev = who;
-    const check = await recheck();
-    if ('lost' in check) {
-      emit({ type: 'lost', reason: 'expired' });
-      throw check.lost;
-    }
-    if (!sameUser(prev, check.me)) {
-      env.reload();
-      throw err;
-    }
-    adopt(check.me);
+  let err = await failure(r);
+  // 401 запроса, ушедшего до нового входа в этой вкладке (со старой cookie), — не конец новой
+  // сессии: один повтор с ней (401 отдаёт проверка входа до обработчика — запрос ничего не сделал)
+  if (err.status === 401 && epoch !== started && !NOT_LOST.has(path)) {
+    r = await attempt();
+    if (r.ok) return r;
+    err = await failure(r);
+  }
+  if (method !== 'GET' && retryOnCsrf(err, 0)) {
+    await recoverCsrf(err);
     r = await attempt();
     if (r.ok) return r;
     throw lostOn(path, await failure(r));
   }
   throw lostOn(path, err);
 }
-
-/** Пути, чей 401 — не конец сессии: вход (неверный пароль) и выход (сессии уже нет — оболочка
- * и так уходит на экран входа). */
-const NOT_LOST = new Set(['auth/login', 'auth/logout']);
 
 /** 401 запроса `path` — событие `lost` (кроме `NOT_LOST`); ошибка — как есть. */
 function lostOn(path: string, e: ApiError): ApiError {
@@ -243,27 +306,32 @@ export async function current(): Promise<Me> {
   return r.me;
 }
 
-/** Вход (`POST auth/login`, затем `GET auth/me`): CSRF и кто вошёл — в память вкладки, остальным
- * вкладкам — `{kind: 'login', user}`. Вошёл другой пользователь, чем до истечения сессии в этой
- * вкладке, — перезагрузка: шапка и открытые окна — от прежнего (§17.6б п. 5). */
+/** Вход (`POST auth/login`, затем `GET auth/me`): остальным вкладкам — `{kind: 'login', user}`.
+ * Тот же пользователь, что до истечения сессии в этой вкладке (или вкладка была без входа), —
+ * CSRF и кто вошёл — в память вкладки. Другой — перезагрузка, а токен его входа вкладка не
+ * принимает: шапка и открытые окна — от прежнего (§17.6б п. 5); промис не завершается, окно
+ * входа остаётся до перезагрузки. */
 export async function signIn(login: string, password: string): Promise<Me> {
-  const r = await send('POST', 'auth/login', {
+  await send('POST', 'auth/login', {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ login, password }),
   });
-  csrf = ((await r.json()) as { csrf: string }).csrf;
   const prev = who;
-  const me = await current();
-  announce('login', me.user_id);
-  if (prev !== null && !sameUser(prev, me)) env.reload();
-  return me;
+  const r = await freshCheck();
+  if ('lost' in r) throw r.lost;
+  announce('login', r.me.user_id);
+  if (prev !== null && !sameUser(prev, r.me)) {
+    env.reload();
+    return new Promise<Me>(() => {});
+  }
+  adopt(r.me);
+  return r.me;
 }
 
 /** Выход: вкладка забывает CSRF и пользователя, остальным — `{kind: 'logout', user}`. */
 export function forget(): void {
   const user = who?.user_id;
-  csrf = '';
-  who = null;
+  drop();
   if (user) announce('logout', user);
 }
 
@@ -274,17 +342,22 @@ const isMessage = (d: unknown): d is SessionMessage =>
   typeof (d as SessionMessage).user === 'string';
 
 /** Вход или выход в другой вкладке: перечитать `auth/me` (§17.6б п. 4). Тот же пользователь —
- * новый CSRF и `back`; другой — перезагрузка; 401 — `lost`. Сеть — ничего не менять: следующий
- * запрос разберётся сам. */
+ * новый CSRF и `back`; другой — перезагрузка; 401 — `lost`: после выхода в другой вкладке вкладка
+ * забывает вход (экран входа, как при явном выходе), иначе — как истечение. Сеть — ничего не
+ * менять: следующий запрос разберётся сам. */
 async function sync(m: SessionMessage): Promise<void> {
   let r: Recheck;
   try {
-    r = await recheck();
+    r = await freshCheck();
   } catch {
     return;
   }
   if ('lost' in r) {
-    if (who !== null) emit({ type: 'lost', reason: m.kind === 'logout' ? 'logout' : 'expired' });
+    if (who === null) return;
+    if (m.kind === 'logout') {
+      drop();
+      emit({ type: 'lost', reason: 'logout' });
+    } else emit({ type: 'lost', reason: 'expired' });
     return;
   }
   if (who !== null && !sameUser(who, r.me)) {

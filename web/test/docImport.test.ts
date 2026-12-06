@@ -271,11 +271,20 @@ test('doc_import_texts', () => {
   assert.match(previewFailText(0, '').text, /нет связи/);
   assert.deepEqual(previewFailText(422, 'empty'), { text: 'пустой документ: текста нет', retry: false });
   assert.deepEqual(previewFailText(500, ''), { text: 'ошибка сервера (500)', retry: true });
+  // отказ CSRF (вход сменился в другой вкладке, повтор отправки не помог, M8.10 §17.6б п. 3) — не
+  // «нет права записи»: текст сервера и повтор
+  const stale = 'Страница устарела: вход в этом браузере сменился — обновите страницу';
+  assert.deepEqual(previewFailText(403, stale, '/problems/csrf'), { text: stale, retry: true });
+  assert.deepEqual(previewFailText(403, 'доступ запрещён', 'about:blank'), {
+    text: 'нет права записи в это пространство',
+    retry: false,
+  });
 
   // отказ commit
   assert.equal(commitFailText(404, ''), EXPIRED_TEXT);
   assert.equal(EXPIRED_TEXT, 'анализ устарел — добавьте файлы снова');
   assert.equal(commitFailText(403, ''), 'нет права записи в это пространство');
+  assert.equal(commitFailText(403, stale, '/problems/csrf'), stale);
   assert.equal(commitFailText(409, 'conflict'), 'заметка с таким именем уже есть — измените заголовок');
   assert.equal(commitFailText(500, ''), 'ошибка сервера (500)');
 

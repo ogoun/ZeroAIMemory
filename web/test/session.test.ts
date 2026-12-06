@@ -1,24 +1,29 @@
 // Запуск: npm run test:build (node --test, встроенная поддержка TypeScript).
 // Сессия WebUI (M8.10 §17.6б, `web/src/lib/session.ts`) с поддельными `fetch`, перезагрузкой и
-// каналом вкладок: повтор записи после 403 `/problems/csrf` (п. 3), перезагрузка при входе
-// другого пользователя (п. 3–4), сигнал `lost` на 401 (п. 5), восстановление входа при старте —
-// экран входа только на 401 (п. 6), сообщения канала без секретов (п. 4).
+// каналом вкладок: повтор записи после 403 `/problems/csrf` (п. 3) — у `send` и у отправок мимо
+// него (`withCsrfRetry`), перезагрузка при входе другого пользователя (п. 3–5), сигнал `lost` на
+// 401 (п. 5) и забытый вход после выхода в другой вкладке (п. 4), повтор запроса, ушедшего до
+// нового входа, восстановление входа при старте — экран входа только на 401 (п. 6), сообщения
+// канала без секретов (п. 4).
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { ApiError } from '../src/lib/apiError.ts';
 import {
   CSRF_PROBLEM,
   bootRetryMs,
+  bootRetryable,
   csrfToken,
   forget,
   hasSession,
   listen,
   onSessionChange,
   restore,
+  retryOnCsrf,
   sameUser,
   send,
   setSessionEnv,
   signIn,
+  withCsrfRetry,
   type SessionEvent,
   type SessionMessage,
 } from '../src/lib/session.ts';
@@ -235,12 +240,15 @@ test('session_lost_on_401_and_back_on_same_user', async () => {
     { type: 'lost', reason: 'expired' },
   ]);
 
-  // выход в другой вкладке: перечитать вход, 401 — `lost` с причиной «выход»
+  // выход в другой вкладке: перечитать вход, 401 — `lost` с причиной «выход», вход забыт (экран
+  // входа, как при явном выходе)
   listen();
   f.events.length = 0;
   f.deliver({ kind: 'logout', user: 'u1' });
   await settle();
   assert.deepEqual(f.events, [{ type: 'lost', reason: 'logout' }]);
+  assert.equal(csrfToken(), '');
+  assert.equal(hasSession(), false);
 
   // вход тем же пользователем в другой вкладке: новый токен и `back`, без перезагрузки
   let token = 'c1';
@@ -277,6 +285,10 @@ test('restore_keeps_cookie_on_503_and_network', async () => {
   assert.equal(hasSession(), false);
   // пауза повтора: 1, 2, 4, 8 с, дальше — 15 с
   assert.deepEqual([0, 1, 2, 3, 4, 5, 9].map(bootRetryMs), [1000, 2000, 4000, 8000, 15000, 15000, 15000]);
+  // повторять: сеть, 5xx, временные 408 и 429; прочий 4xx — экран входа
+  assert.equal(bootRetryable(new TypeError('Failed to fetch')), true);
+  for (const st of [500, 502, 503, 408, 429]) assert.equal(bootRetryable(new ApiError(st, '')), true, String(st));
+  for (const st of [400, 403, 404]) assert.equal(bootRetryable(new ApiError(st, '')), false, String(st));
 });
 
 test('channel_message_has_no_secrets', async () => {
@@ -297,4 +309,112 @@ test('channel_message_has_no_secrets', async () => {
   ]);
   assert.equal(hasSession(), false);
   assert.equal(f.reloads(), 0);
+});
+
+test('stale_401_after_relogin_is_retried', async () => {
+  // запрос ушёл со старой cookie до входа в этой вкладке; его 401 пришёл после входа — повтор с
+  // новой cookie, без `lost` (окно входа снова не открывается)
+  const gate = deferred();
+  let token = 'c1';
+  let spaces = 0;
+  const f = fake(async (c) => {
+    if (isMe(c)) return json(200, me('u1', token));
+    if (c.url === 'api/v1/auth/login') return json(200, { csrf: token });
+    spaces++;
+    if (spaces === 1) {
+      await gate.promise;
+      return problem(401, 'about:blank', 'требуется аутентификация');
+    }
+    return json(200, { items: [] });
+  });
+  await restore();
+  const slow = send('GET', 'spaces', { headers: {} });
+  token = 'c2';
+  await signIn('u1', 'пароль');
+  gate.resolve();
+  assert.equal((await slow).status, 200);
+  assert.equal(spaces, 2);
+  assert.deepEqual(f.events, []);
+  assert.equal(csrfToken(), 'c2');
+  // без нового входа 401 — `lost`, без повтора
+  const g = fake((c) => (isMe(c) ? json(200, me('u1', 'c1')) : problem(401, 'about:blank', 'требуется аутентификация')));
+  await restore();
+  await send('GET', 'spaces', { headers: {} }).catch(() => {});
+  assert.deepEqual(g.seen(), ['GET api/v1/auth/me', 'GET api/v1/spaces']);
+  assert.deepEqual(g.events, [{ type: 'lost', reason: 'expired' }]);
+});
+
+test('sign_in_other_user_reloads_without_taking_token', async () => {
+  // окно входа поверх оболочки пользователя u1, вошёл u2: перезагрузка, токен u2 вкладка не
+  // принимает, вход не завершается (окно остаётся до перезагрузки); остальным вкладкам — сообщение
+  let session = me('u1', 'c1');
+  const f = fake((c) => (isMe(c) ? json(200, session) : json(200, { csrf: session.csrf })));
+  await restore();
+  session = me('u2', 'c9');
+  const reloaded = f.reloaded();
+  let settled = false;
+  void signIn('u2', 'пароль').then(
+    () => (settled = true),
+    () => (settled = true),
+  );
+  await reloaded;
+  await settle();
+  assert.equal(settled, false);
+  assert.equal(csrfToken(), 'c1');
+  assert.deepEqual(f.posted, [{ kind: 'login', user: 'u2' }]);
+  assert.equal(f.reloads(), 1);
+});
+
+test('xhr_send_retries_once_on_csrf_problem', async () => {
+  const csrfErr = () => new ApiError(403, CSRF_TEXT, { type: CSRF_PROBLEM, status: 403, detail: CSRF_TEXT });
+  // решение «повторять ли»: только 403 `/problems/csrf` и только после первой попытки
+  assert.equal(retryOnCsrf(csrfErr(), 0), true);
+  assert.equal(retryOnCsrf(csrfErr(), 1), false);
+  assert.equal(retryOnCsrf(new ApiError(403, 'нет прав', { type: 'about:blank' }), 0), false);
+  assert.equal(retryOnCsrf(new ApiError(401, 'требуется аутентификация'), 0), false);
+  assert.equal(retryOnCsrf(new TypeError('Failed to fetch'), 0), false);
+
+  // отправка мимо `send` (XHR): отказ CSRF — `auth/me`, новый токен, ровно одна повторная отправка
+  let session = me('u1', 'c1');
+  const f = fake(() => json(200, session));
+  await restore();
+  session = me('u1', 'c2');
+  const tokens: string[] = [];
+  const ok = await withCsrfRetry(async () => {
+    tokens.push(csrfToken());
+    if (csrfToken() === 'c1') throw csrfErr();
+    return 'принято';
+  });
+  assert.equal(ok, 'принято');
+  assert.deepEqual(tokens, ['c1', 'c2']);
+  assert.deepEqual(f.seen(), ['GET api/v1/auth/me', 'GET api/v1/auth/me']);
+  // повторный отказ — ошибка с текстом сервера, третьей отправки нет
+  let runs = 0;
+  const again = await withCsrfRetry(async () => {
+    runs++;
+    throw csrfErr();
+  }).catch((x: unknown) => x);
+  assert.ok(again instanceof ApiError && again.message === CSRF_TEXT);
+  assert.equal(runs, 2);
+  // прочий отказ — без перечитывания входа и повтора
+  const calls = f.calls.length;
+  runs = 0;
+  const denied = await withCsrfRetry(async () => {
+    runs++;
+    throw new ApiError(403, 'нет прав', { type: 'about:blank' });
+  }).catch((x: unknown) => x);
+  assert.ok(denied instanceof ApiError && denied.message === 'нет прав');
+  assert.equal(runs, 1);
+  assert.equal(f.calls.length, calls);
+  // вошёл другой пользователь — перезагрузка, без повтора и без его токена
+  session = me('u2', 'c9');
+  runs = 0;
+  const other = await withCsrfRetry(async () => {
+    runs++;
+    throw csrfErr();
+  }).catch((x: unknown) => x);
+  assert.ok(other instanceof ApiError && other.problem?.type === CSRF_PROBLEM);
+  assert.equal(runs, 1);
+  assert.equal(f.reloads(), 1);
+  assert.equal(csrfToken(), 'c2');
 });
