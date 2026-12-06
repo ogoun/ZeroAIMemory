@@ -572,8 +572,9 @@ test('Справка: три положения и подпись, без при
   await expect(radio('Как на сервере')).toBeChecked();
   await expect(now).toHaveText('Сейчас: включена (как на сервере)');
   // без подключения модели «Включена» недоступна, прочие — всегда
-  const noConn = (await sec.getByTestId('pre-own-conn').count()) === 0 && (await sec.getByTestId('pre-works-conn').textContent())?.includes('подключения нет');
-  if (noConn) await expect(radio('Включена')).toBeDisabled();
+  // пояснение «Включена — после подключения модели» есть ровно тогда, когда радио недоступно
+  if ((await sec.locator('#pre-enabled-note').count()) > 0) await expect(radio('Включена')).toBeDisabled();
+  else await expect(radio('Включена')).toBeEnabled();
   await expect(radio('Выключена')).toBeEnabled();
   await expect(radio('Как на сервере')).toBeEnabled();
 
