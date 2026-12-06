@@ -348,3 +348,24 @@ async fn worker_long_reason_capped() {
         why.len()
     );
 }
+
+/// Волна исправлений M8.10 (рецензия C Important 1): задание, которое вызывающий бросил, пока
+/// оно ждало слот, слот не выполняет — счётчик выполненных его не видит, пропущенных — видит.
+#[tokio::test]
+async fn abandoned_queued_job_skipped() {
+    let pool = DocPool::with_program(&cfg(), exe());
+    pool.test_op(TestOp::Sleep(1)).await.unwrap();
+    assert_eq!(pool.jobs(), (1, 0));
+    let busy = pool.test_op(TestOp::Sleep(1500));
+    let abandon = async {
+        // единственный слот занят: задание ждёт в очереди и брошено по сроку ожидания
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let r =
+            tokio::time::timeout(Duration::from_millis(200), pool.test_op(TestOp::Sleep(1))).await;
+        assert!(r.is_err(), "слот занят — ответа нет");
+    };
+    let (r, ()) = tokio::join!(busy, abandon);
+    r.unwrap();
+    pool.test_op(TestOp::Sleep(1)).await.unwrap();
+    assert_eq!(pool.jobs(), (3, 1), "брошенное задание пропущено");
+}

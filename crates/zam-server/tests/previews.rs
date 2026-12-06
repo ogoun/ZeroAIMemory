@@ -1100,3 +1100,118 @@ async fn sheet_preview_not_blocked_by_import() {
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(r.json()["files"][0]["ok"], true, "{}", r.text());
 }
+
+/// Ждёт условие не дольше 20 с.
+async fn until(what: &str, f: impl Fn() -> bool) {
+    let t0 = Instant::now();
+    while !f() {
+        assert!(
+            t0.elapsed() < Duration::from_secs(20),
+            "не дождались: {what}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Волна исправлений M8.10 (рецензия C Important 1, §6): разбор анализа импорта, брошенный
+/// клиентом посреди, держит место полосы, пока процесс его разбирает (иначе следующий анализ
+/// занял бы и второй процесс), — и превью листа всё равно строится вторым процессом не дольше
+/// 2 с; место освобождается, когда процесс закончил. Порядок и 2 с — как в
+/// [`sheet_preview_not_blocked_by_import`].
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn abandoned_import_keeps_lane_until_done() {
+    use zam_server::docs::pool::TestOp;
+    let (a, _) = world("prev-import-abandon").await;
+    let p = &a.st.previews;
+    assert_eq!(p.import_lane_free(), 1);
+    let n = note(&a, &a.token, "knowledge", "p/брошенный").await;
+    let book = xlsx(&[("Лист", &[&["ключ"], &["строка брошенного"]])]);
+    let sha = sha_of(&upload(&a, &a.token, &n, "abandon.xlsx", &book).await);
+    let (w1, w2) = tokio::join!(
+        p.pool().test_op(TestOp::Sleep(300)),
+        p.pool().test_op(TestOp::Sleep(300))
+    );
+    w1.unwrap();
+    w2.unwrap();
+    assert_eq!(p.pool().worker_pids().len(), 2, "подняты оба процесса");
+    // «разбор файла анализа» на 4 с с местом полосы; запрос брошен через 300 мс
+    let lane = p.import_permit().await;
+    let abandoned = tokio::time::timeout(
+        Duration::from_millis(300),
+        p.pool().test_op_holding(TestOp::Sleep(4000), lane),
+    )
+    .await;
+    assert!(abandoned.is_err(), "задание идёт дольше");
+    assert_eq!(p.import_lane_free(), 0, "место полосы — у идущего разбора");
+    let t = Instant::now();
+    let r = get(&a, &a.token, &sha, "kind=sheet").await;
+    let took = t.elapsed();
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert!(r.text().contains("строка брошенного"), "{}", r.text());
+    assert!(
+        took <= Duration::from_secs(2),
+        "превью листа дольше 2 с: {took:?}"
+    );
+    assert_eq!(p.import_lane_free(), 0, "разбор ещё идёт");
+    until(
+        "место полосы свободно после разбора",
+        || p.import_lane_free() == 1,
+    )
+    .await;
+}
+
+/// Волна исправлений M8.10 (рецензия C Important 1): превью, запрос которого брошен, пока
+/// построение ждало процесс, достраивается и ложится в кэш — повторный запрос отвечает из кэша
+/// без нового задания пула.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn abandoned_preview_still_cached() {
+    use zam_server::docs::pool::TestOp;
+    let (a, _) = world("prev-abandon-cache").await;
+    let p = &a.st.previews;
+    let n = note(&a, &a.token, "knowledge", "p/кэш").await;
+    let book = xlsx(&[("Лист", &[&["ключ"], &["строка кэша"]])]);
+    let sha = sha_of(&upload(&a, &a.token, &n, "cache.xlsx", &book).await);
+    let (w1, w2) = tokio::join!(
+        p.pool().test_op(TestOp::Sleep(300)),
+        p.pool().test_op(TestOp::Sleep(300))
+    );
+    w1.unwrap();
+    w2.unwrap();
+    let (run0, _) = p.pool().jobs();
+    // оба процесса заняты: построение листа ждёт в очереди пула, запрос брошен
+    let busy = async {
+        tokio::join!(
+            p.pool().test_op(TestOp::Sleep(1500)),
+            p.pool().test_op(TestOp::Sleep(1500))
+        )
+    };
+    let abandon = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        tokio::time::timeout(
+            Duration::from_millis(300),
+            get(&a, &a.token, &sha, "kind=sheet"),
+        )
+        .await
+        .is_err()
+    };
+    let ((b1, b2), dropped) = tokio::join!(busy, abandon);
+    b1.unwrap();
+    b2.unwrap();
+    assert!(dropped, "запрос брошен до ответа");
+    // построение брошенного запроса выполнено пулом и легло в кэш (файл пишется в фоне)
+    let dir = previews_dir(&a).join(a.st.admin_id.to_string()).join(&sha);
+    wait_files(&dir, 1).await;
+    assert_eq!(
+        p.pool().jobs().0,
+        run0 + 3,
+        "лист брошенного запроса построен"
+    );
+    let r = get(&a, &a.token, &sha, "kind=sheet").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert!(r.text().contains("строка кэша"), "{}", r.text());
+    assert_eq!(
+        p.pool().jobs().0,
+        run0 + 3,
+        "повтор — из кэша, без задания пула"
+    );
+}

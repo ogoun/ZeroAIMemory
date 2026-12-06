@@ -14,7 +14,9 @@
 //! файл под своим разрешением [`Previews::import_permit`] — семафор на `max(1, preview_workers −
 //! 1)`: импорт держит не больше `preview_workers − 1` процессов, один всегда свободен для
 //! интерактивных превью WebUI (при `preview_workers = 1` импорт и превью делят процесс). Порядок
-//! ожидания импортов — FIFO семафора (честный между пользователями).
+//! ожидания импортов — FIFO семафора (честный между пользователями). Разрешение уходит в пул с
+//! заданием и снимается, когда процесс разобрал файл, а не когда запрос анализа оборван (волна
+//! исправлений M8.10, рецензия C Important 1): брошенный анализ не отнимает процесс у превью.
 //!
 //! **Кэш** — `previews/<владелец>/<sha256>/<ключ>.<json|png>`: путь собирается только из id
 //! владельца, hex sha256 (проверен) и чисел параметров ([`PreviewKey::file_name`]) — строки
@@ -30,7 +32,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-use tokio::sync::{Semaphore, SemaphorePermit};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit};
 use zam_core::Id;
 use zam_docs::Limits;
 use zam_store::blobs::is_sha256;
@@ -110,7 +112,7 @@ pub struct Previews {
     cache: PreviewCache,
     builds: Semaphore,
     /// Полоса анализа импорта: `max(1, preview_workers − 1)` файлов одновременно.
-    imports: Semaphore,
+    imports: Arc<Semaphore>,
     limits: Limits,
     /// Отпечаток лимитов разбора в ключе кэша.
     tag: String,
@@ -143,7 +145,7 @@ impl Previews {
             pool,
             cache: PreviewCache::new(dir, cfg.preview_cache_mb * 1024 * 1024),
             builds: Semaphore::new(2 * pc.workers),
-            imports: Semaphore::new(import_lane(pc.workers)),
+            imports: Arc::new(Semaphore::new(import_lane(pc.workers))),
             limits,
             tag,
             failures: Mutex::default(),
@@ -219,9 +221,11 @@ impl Previews {
 
     /// Разрешение на разбор одного файла анализа импорта (M8.10 §6): не больше
     /// `max(1, preview_workers − 1)` одновременно, ожидание — по очереди (FIFO семафора).
-    pub async fn import_permit(&self) -> SemaphorePermit<'_> {
+    /// Передаётся в пул с заданием ([`DocPool::markdown`]): снимается после разбора.
+    pub async fn import_permit(&self) -> OwnedSemaphorePermit {
         self.imports
-            .acquire()
+            .clone()
+            .acquire_owned()
             .await
             .expect("семафор импорта не закрывается")
     }

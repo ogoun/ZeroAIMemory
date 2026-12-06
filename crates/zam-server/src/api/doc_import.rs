@@ -266,13 +266,15 @@ pub async fn preview(
             );
             refused(i, name, size, "unknown", r.code(), reason)
         } else {
-            // полоса импорта: файл читается в память, когда до него дошла очередь
+            // полоса импорта: файл читается в память, когда до него дошла очередь; разрешение
+            // уходит в пул с заданием и снимается после разбора — и когда запрос оборван
             let lane = st.previews.import_permit().await;
             let bytes = tokio::fs::read(&src)
                 .await
                 .map_err(|e| ApiError::Internal(format!("файл анализа: {e}")))?;
-            let parsed = pool.markdown(Bytes::from(bytes), name.clone(), cap).await;
-            drop(lane);
+            let parsed = pool
+                .markdown(Bytes::from(bytes), name.clone(), cap, Some(lane))
+                .await;
             match parsed {
                 Ok(m) => match m.refusal.as_deref().and_then(Refusal::from_code) {
                     None => {

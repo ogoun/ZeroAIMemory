@@ -4,6 +4,10 @@
 //!   отдаёт ему задания по одному и перезапускает после `docs.worker_jobs` заданий или падения.
 //!   Процесс запускается из потока слота: на Linux `PDEATHSIG` привязан к потоку-родителю.
 //!   Очередь заданий ограничена (`2 × workers`): `submit` ждёт места, `Bytes` не копятся.
+//!   Задание, которое вызывающий уже бросил (ответ некому отдать: запрос оборван), слот не
+//!   выполняет; разрешение, переданное с заданием ([`DocPool::markdown`] — полоса импорта),
+//!   снимается, когда слот закончил задание или пропустил его, — не раньше (волна исправлений
+//!   M8.10, рецензия C Important 1).
 //! - Привязка к серверу и лимит памяти: Windows — свой Job Object на процесс
 //!   (`KILL_ON_JOB_CLOSE`, `JOB_OBJECT_LIMIT_PROCESS_MEMORY`); Linux — `PDEATHSIG` (`SIGKILL`),
 //!   `RLIMIT_AS` и своя группа процессов. Секреты сервера в окружение процесса не попадают.
@@ -158,6 +162,9 @@ enum Outcome {
 struct Job {
     op: Op,
     reply: tokio::sync::oneshot::Sender<Result<Outcome, ParseFailure>>,
+    /// Разрешение вызывающего на время задания (полоса импорта): снимается после выполнения или
+    /// пропуска задания слотом.
+    hold: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
 /// Неизменные настройки пула.
@@ -181,6 +188,10 @@ struct Shared {
     spawned: AtomicU64,
     /// pid текущего процесса каждого слота (0 — нет процесса).
     pids: Mutex<Vec<u32>>,
+    /// Заданий выполнено слотами за жизнь пула (брошенные вызывающим не считаются).
+    jobs_run: AtomicU64,
+    /// Брошенных вызывающим заданий, которые слоты пропустили.
+    jobs_skipped: AtomicU64,
     /// Тест: мягкий срок разбора внутри процесса, мс (`u64::MAX` — 80 % `docs.timeout_ms`).
     #[cfg(feature = "test-hooks")]
     soft_ms: AtomicU64,
@@ -281,10 +292,19 @@ impl DocPool {
     }
 
     async fn submit(&self, op: Op) -> Result<Outcome, ParseFailure> {
+        self.submit_holding(op, None).await
+    }
+
+    /// [`DocPool::submit`] с разрешением `hold` на время задания (см. модуль).
+    async fn submit_holding(
+        &self,
+        op: Op,
+        hold: Option<tokio::sync::OwnedSemaphorePermit>,
+    ) -> Result<Outcome, ParseFailure> {
         let (reply, rx) = tokio::sync::oneshot::channel();
         let tx = lock(&self.tx).clone().ok_or(ParseFailure::Crash)?;
         // очередь ограничена: ждём места, а не копим файлы без предела
-        tx.send(Job { op, reply })
+        tx.send(Job { op, reply, hold })
             .await
             .map_err(|_| ParseFailure::Crash)?;
         drop(tx);
@@ -399,19 +419,24 @@ impl DocPool {
     /// Markdown заметки из файла `name` (импорт документа, M8.6): вид, преобразование, отказ с
     /// кодом причины. Ответ процесса проверяется ([`check_markdown`]): известные вид и причина,
     /// Markdown не больше `max_md_bytes` с запасом на заголовок, заголовок и предупреждения
-    /// обрезаны.
+    /// обрезаны. `lane` — разрешение полосы импорта: держится, пока слот разбирает файл (и после
+    /// обрыва запроса), снимается вместе с заданием (см. модуль).
     pub async fn markdown(
         &self,
         bytes: Bytes,
         name: String,
         max_md_bytes: u64,
+        lane: Option<tokio::sync::OwnedSemaphorePermit>,
     ) -> Result<WireMarkdown, ParseFailure> {
         match self
-            .submit(Op::Markdown {
-                bytes,
-                name,
-                max_md_bytes,
-            })
+            .submit_holding(
+                Op::Markdown {
+                    bytes,
+                    name,
+                    max_md_bytes,
+                },
+                lane,
+            )
             .await?
         {
             Outcome::Markdown(m) => check_markdown(m, max_md_bytes),
@@ -437,6 +462,14 @@ impl DocPool {
         self.shared.spawned.load(Ordering::Relaxed)
     }
 
+    /// Заданий выполнено и брошенных пропущено слотами за жизнь пула (тесты, диагностика).
+    pub fn jobs(&self) -> (u64, u64) {
+        (
+            self.shared.jobs_run.load(Ordering::Relaxed),
+            self.shared.jobs_skipped.load(Ordering::Relaxed),
+        )
+    }
+
     /// pid живых процессов слотов.
     pub fn worker_pids(&self) -> Vec<u32> {
         lock(&self.shared.pids)
@@ -450,6 +483,20 @@ impl DocPool {
     #[cfg(feature = "test-hooks")]
     pub async fn test_op(&self, op: TestOp) -> Result<(), ParseFailure> {
         self.submit(Op::Test(op)).await.map(|_| ())
+    }
+
+    /// Тестовое задание с разрешением `hold` на время задания (как полоса импорта у
+    /// [`DocPool::markdown`]).
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub async fn test_op_holding(
+        &self,
+        op: TestOp,
+        hold: tokio::sync::OwnedSemaphorePermit,
+    ) -> Result<(), ParseFailure> {
+        self.submit_holding(Op::Test(op), Some(hold))
+            .await
+            .map(|_| ())
     }
 
     /// Тест: мягкий срок разбора внутри процесса `ms` (`None` — 80 % `docs.timeout_ms`):
@@ -543,8 +590,18 @@ fn slot_loop(
                 None => break,
             }
         };
+        // вызывающий ушёл (запрос оборван), пока задание ждало слот: не выполнять — процесс
+        // свободен для следующего, разрешение задания снимается здесь же
+        if job.reply.is_closed() {
+            shared.jobs_skipped.fetch_add(1, Ordering::Relaxed);
+            tracing::debug!(slot, "пул документов: брошенное задание пропущено");
+            continue;
+        }
         let r = run_job(slot, &mut worker, &mut next_id, job.op, s, shared);
+        shared.jobs_run.fetch_add(1, Ordering::Relaxed);
         let _ = job.reply.send(r);
+        // разрешение — после задания: полоса занята, пока занят процесс
+        drop(job.hold);
     }
     drop(worker);
     lock(&shared.pids)[slot] = 0;
