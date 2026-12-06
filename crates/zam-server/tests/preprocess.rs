@@ -3,7 +3,9 @@
 //! модель (`common::mock_model`, `127.0.0.1`, `[works] allow_loopback = true`), поиск FTS-only.
 //!
 //! - настройки `preprocess.*`: `GET/PATCH /auth/settings` (типы, диапазоны, 403 по токену, 422
-//!   без подключения, умолчание не хранится), `POST /preprocess/model/test`;
+//!   без модели задачи `preprocess`, умолчание не хранится), `POST /models/test {task:
+//!   preprocess}` (M8.10 §17.6г: подключение справки — модель задачи `preprocess` списка
+//!   `models`);
 //! - `POST /recall {event: "prompt", deep: true}`: ключи и подзапросы без модели, выдержки,
 //!   вердикт модели — справка дословна, поле `preprocess`, `items`, `session_seen`, журнал работ
 //!   (`GET /works/calls`), тело запроса к модели (`response_format`, выключение размышлений,
@@ -20,13 +22,16 @@ use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
 use common::api::{Api, Resp, api, ok};
 use common::mock_model::{MockModel, MockReply};
+use common::models;
 use serde_json::{Value, json};
 use zam_core::{Id, TargetKind, TargetRef};
 use zam_store::{RECALL_PART, SeenKey, SeenTarget};
 
 const SETTINGS: &str = "/api/v1/auth/settings";
 const RECALL: &str = "/api/v1/recall";
-const TEST: &str = "/api/v1/preprocess/model/test";
+const TEST: &str = models::TEST;
+/// Имя своего подключения справки (только задача `preprocess`).
+const PRE_NAME: &str = "Справка";
 const PROMPT: &str = "квазарус сборкарус кэшрус каталогус";
 const NOTE: &str = "# Квазарус\n\nСборкарус квазарус идёт в каталоге target/q1. Кэшрус квазарус \
                     чистить раз в сутки.\n";
@@ -63,18 +68,23 @@ async fn patch(a: &Api, body: Value) -> Resp {
     a.adm(Method::PATCH, SETTINGS, Some(body), None).await
 }
 
-/// Своё подключение препроцессинга к подставной модели и выключатель (`extra` поверх: `enabled:
-/// null` — «как на сервере»); ответ `PATCH` — справка действует.
+/// Своё подключение препроцессинга к подставной модели (M8.10 §17.6г: подключение списка
+/// `models` «Справка», назначенное только задаче `preprocess`) и выключатель (`extra` поверх:
+/// `enabled: null` — «как на сервере»); ответ `PATCH` — справка действует (id подключения —
+/// `preprocess.effective.conn`).
 async fn connect(a: &Api, m: &MockModel, extra: Value) -> Value {
     vault_item(a, "llm-pre", &m.base_url()).await;
-    let mut pre = json!({
-        "enabled": true,
-        "model": {"protocol": "openai", "vault": "llm-pre", "model": "mock-model"},
-    });
+    let mut pre = json!({"enabled": true});
     if let (Some(p), Some(e)) = (pre.as_object_mut(), extra.as_object()) {
         p.extend(e.clone());
     }
-    let r = patch(a, json!({ "preprocess": pre })).await;
+    let conn = json!({"name": PRE_NAME, "protocol": "openai", "vault": "llm-pre",
+                      "model": "mock-model"});
+    let r = patch(
+        a,
+        json!({"models": {"add": conn, "for": {"preprocess": "new"}}, "preprocess": pre}),
+    )
+    .await;
     ok(&r, StatusCode::OK);
     let j = r.json();
     assert_eq!(j["preprocess"]["effective"]["on"], true, "{j}");
@@ -133,8 +143,9 @@ async fn admin_db(a: &Api) -> zam_store::Db {
 }
 
 /// §11: `GET` — умолчания; `PATCH` — типы (400), диапазоны (422), неизвестное поле (400), по
-/// токену — 403, `enabled: true` без подключения — 422; с подключением внутренних работ
-/// (`model: null`) — действует, `conn: works`; умолчание не хранится; проверка подключения.
+/// токену — 403, `enabled: true` без подключения — 422; с одним подключением у всех задач —
+/// действует, `conn` — его id; умолчание не хранится; проверка подключения (M8.10 §17.6г:
+/// `POST /models/test {id, task: preprocess}`).
 #[tokio::test]
 async fn settings_and_model_test() {
     let a = server("settings").await;
@@ -149,18 +160,19 @@ async fn settings_and_model_test() {
             &p["max_steps"],
             &p["out_tokens"],
             &p["min_prompt_chars"],
-            &p["model"]
         ),
         (
             &json!(true),
             &json!(30000),
             &json!(1),
             &json!(1200),
-            &json!(24),
-            &Value::Null
+            &json!(24)
         ),
         "{p}"
     );
+    // M8.10 §17.6г: подключения — поле `models`, у `preprocess` поля `model` нет
+    assert!(p.get("model").is_none(), "{p}");
+    assert_eq!(r.json()["models"]["list"], json!([]));
     // M8.10 §17.5: без своей строки — «как на сервере» (умолчание — включена); без подключения
     // модели не действует с прежней причиной
     assert_eq!(
@@ -267,19 +279,21 @@ async fn settings_and_model_test() {
         )
         .await;
     assert_eq!(r.status, StatusCode::FORBIDDEN);
-    let r = a.t(Method::POST, TEST, None).await;
+    let unknown = models::test_id(&Id::new().to_string(), "preprocess");
+    let r = a.t(Method::POST, TEST, Some(unknown.clone())).await;
     assert_eq!(r.status, StatusCode::FORBIDDEN);
-    // без подключения — 422
-    let r = a.adm(Method::POST, TEST, None, None).await;
+    // без подключения (неизвестный id) — 422
+    let r = a.adm(Method::POST, TEST, Some(unknown), None).await;
     assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.text());
-    // подключение внутренних работ — препроцессинг действует через него
+    // одно подключение у всех задач (как прежний `works.model`) — справка действует через него
     vault_item(&a, "llm", &m.base_url()).await;
     let r = patch(
         &a,
-        json!({"works": {"model": {"protocol": "openai", "vault": "llm", "model": "mock-model"}}}),
+        models::add_all(&json!({"protocol": "openai", "vault": "llm", "model": "mock-model"})),
     )
     .await;
     ok(&r, StatusCode::OK);
+    let works_id = models::first_id(&r.json()).unwrap();
     let r = patch(
         &a,
         json!({"preprocess": {"enabled": true, "max_steps": 5, "budget_ms": 30000}}),
@@ -289,7 +303,7 @@ async fn settings_and_model_test() {
     let p = &r.json()["preprocess"];
     assert_eq!(
         p["effective"],
-        json!({"on": true, "reason": null, "conn": "works"}),
+        json!({"on": true, "reason": null, "conn": works_id}),
         "{p}"
     );
     assert_eq!(p["max_steps"], 5);
@@ -309,27 +323,42 @@ async fn settings_and_model_test() {
             .any(|r| r.action == "user.settings.update" && r.details["key"] == "preprocess.enabled"),
         "аудит"
     );
-    // своё подключение: проверка — запрос к модели, строка журнала `test`
+    // своё подключение справки: проверка — запрос к модели, строка журнала `test`
     connect(&a, &m, json!({})).await;
     let r = a.adm(Method::GET, SETTINGS, None, None).await;
-    let p = &r.json()["preprocess"];
-    assert_eq!(p["effective"]["conn"], "own", "{p}");
+    let j = r.json();
+    let pre_id = j["models"]["for"]["preprocess"].clone();
+    assert!(pre_id.is_string() && pre_id != json!(works_id), "{j}");
+    assert_eq!(j["preprocess"]["effective"]["conn"], pre_id, "{j}");
+    let own = j["models"]["list"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == pre_id)
+        .cloned()
+        .unwrap();
     assert!(
-        p["model"]["host"].is_string() && p["model"].get("body_extra").is_some(),
-        "{p}"
+        own["host"].is_string() && own.get("body_extra").is_some() && own["name"] == PRE_NAME,
+        "{own}"
     );
-    let r = a.adm(Method::POST, TEST, None, None).await;
+    assert_eq!(own["tasks"], json!(["preprocess"]), "{own}");
+    let r = models::test(&a, "preprocess", None).await;
     ok(&r, StatusCode::OK);
     assert_eq!(r.json()["ok"], true, "{}", r.text());
     assert_eq!(m.count(), 1);
-    // своё подключение без модели: неверное имя записи — 422 с полем preprocess.model
+    // подключение с неверным именем записи — 422 с полем models.new.vault
     let r = patch(
         &a,
-        json!({"preprocess": {"model": {"protocol": "openai", "vault": "нет", "model": "x"}}}),
+        json!({"models": {"add": {"name": "Ещё", "protocol": "openai", "vault": "нет",
+                                  "model": "x"}}}),
     )
     .await;
     assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert!(r.text().contains("preprocess.model.vault"), "{}", r.text());
+    assert!(r.text().contains("models.new.vault"), "{}", r.text());
+    // прежнее поле `preprocess.model` — 400 «поле заменено на models»
+    let r = patch(&a, json!({"preprocess": {"model": null}})).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert!(r.text().contains("поле заменено на models"), "{}", r.text());
 }
 
 /// §9 п. 2: ключи и подзапросы без модели находят оба фрагмента, вердикт модели выбирает;
@@ -340,7 +369,7 @@ async fn settings_and_model_test() {
 async fn deep_select_verbatim() {
     let a = server("loop").await;
     let m = MockModel::start();
-    connect(&a, &m, json!({})).await;
+    let pre_id = connect(&a, &m, json!({})).await["preprocess"]["effective"]["conn"].clone();
     let (note, insight) = memory(&a).await;
     verdict_reply(&m);
     let j = recall(&a, "s-deep", deep(PROMPT)).await;
@@ -445,7 +474,13 @@ async fn deep_select_verbatim() {
         .unwrap();
     assert_eq!(c["preprocess"]["steps"], 1, "{c}");
     assert_eq!(c["preprocess"]["prompt"], PROMPT, "{c}");
-    assert_eq!(c["preprocess"]["conn"], "own", "{c}");
+    // M8.10 §17.6г: в сводке — id подключения задачи `preprocess`, в строке — его id и имя
+    assert_eq!(c["preprocess"]["conn"], pre_id, "{c}");
+    assert_eq!(
+        (&c["model_id"], &c["model_name"]),
+        (&pre_id, &json!(PRE_NAME)),
+        "{c}"
+    );
     assert!(c["run"].is_null(), "{c}");
     // та же сессия: выданные фрагменты не предлагаются — порог не пройден, модель не спрошена
     let j = recall(&a, "s-deep", deep(PROMPT)).await;

@@ -11,6 +11,7 @@ mod common;
 use axum::http::{Method, StatusCode};
 use common::api::{Api, Resp, api, api_with, ok};
 use common::mock_model::{MockModel, MockReply};
+use common::models;
 use serde_json::{Value, json};
 use zam_core::Id;
 use zam_server::config::ServerConfig;
@@ -90,9 +91,13 @@ async fn connect(a: &Api, url: &str) {
         .adm(
             Method::PATCH,
             SETTINGS,
-            Some(json!({"works": {"mode": "model", "model": {
-                "protocol": "openai", "vault": "llm", "model": "mock-model", "max_tokens": 4000,
-            }}})),
+            // M8.10 §17.6г: подключение — в списке `models`, назначено всем задачам
+            Some(models::with(
+                models::add_all(&json!({
+                    "protocol": "openai", "vault": "llm", "model": "mock-model", "max_tokens": 4000,
+                })),
+                json!({"works": {"mode": "model"}}),
+            )),
             None,
         )
         .await;
@@ -132,6 +137,14 @@ async fn works_of(a: &Api) -> Value {
     let r = a.adm(Method::GET, SETTINGS, None, None).await;
     ok(&r, StatusCode::OK);
     r.json()["works"].clone()
+}
+
+/// Подключение администратора для показа (M8.10 §17.6г: первое в `models.list` ответа `GET
+/// /auth/settings`; нет — `null`).
+async fn model_of(a: &Api) -> Value {
+    let r = a.adm(Method::GET, SETTINGS, None, None).await;
+    ok(&r, StatusCode::OK);
+    r.json()["models"]["list"][0].clone()
 }
 
 /// Решение 171: маршрут — только сессия администратора; токену (и администратора) и сессии
@@ -431,7 +444,7 @@ async fn preprocess_parallel_applies_without_restart() {
 
 /// Решение 173: администратор запретил адрес сохранённого подключения — подключение не
 /// удаляется, следующее обращение не уходит (ни запроса, ни паузы), в настройках пользователя —
-/// `model.blocked` и причина `blocked` действующего режима; разрешил снова — обращения идут без
+/// `blocked` подключения (`models.list`) и причина `blocked` действующего режима; разрешил снова — обращения идут без
 /// правки пользователя. Петля — `allow_loopback`, адрес вне LAN — `model_access = "lan"`,
 /// `off` — `model_access_off`.
 #[tokio::test]
@@ -440,13 +453,15 @@ async fn admin_works_settings_block_saved_connection() {
     let a = server("block", |_| {}).await;
     connect(&a, &m.base_url()).await;
     let w = works_of(&a).await;
-    assert!(w["model"]["blocked"].is_null(), "{w}");
+    let c = model_of(&a).await;
+    assert!(c["blocked"].is_null(), "{c}");
     assert_eq!(w["effective"]["probes"]["mode"], "model");
     // петля без `allow_loopback`
     set(&a, json!({"allow_loopback": false})).await;
     let w = works_of(&a).await;
-    assert!(w["model"].is_object(), "подключение на месте: {w}");
-    assert_eq!(w["model"]["blocked"], "loopback_requires_admin", "{w}");
+    let c = model_of(&a).await;
+    assert!(c.is_object(), "подключение на месте: {c}");
+    assert_eq!(c["blocked"], "loopback_requires_admin", "{c}");
     assert_eq!(
         w["effective"]["probes"],
         json!({"mode": "off", "reason": "blocked"})
@@ -461,12 +476,13 @@ async fn admin_works_settings_block_saved_connection() {
     // `model_access = "off"` — своя причина, раньше запрета адреса
     set(&a, json!({"allow_loopback": null, "model_access": "off"})).await;
     let w = works_of(&a).await;
-    assert_eq!(w["model"]["blocked"], "model_access_off", "{w}");
+    let c = model_of(&a).await;
+    assert_eq!(c["blocked"], "model_access_off", "{c}");
     assert_eq!(w["effective"]["probes"]["reason"], "model_access_off");
     // разрешил снова — обращение идёт без правки пользователя
     set(&a, json!({"model_access": null})).await;
-    let w = works_of(&a).await;
-    assert!(w["model"]["blocked"].is_null(), "{w}");
+    let c = model_of(&a).await;
+    assert!(c["blocked"].is_null(), "{c}");
     m.push(reply());
     run(&a).await.unwrap();
     assert_eq!(m.count(), 1);
@@ -474,11 +490,12 @@ async fn admin_works_settings_block_saved_connection() {
     // адрес вне LAN (литерал TEST-NET-3, соединения нет) и `model_access = "lan"`
     let b = server("block-lan", |c| c.works.allow_loopback = false).await;
     connect(&b, "https://203.0.113.10/v1").await;
-    assert!(works_of(&b).await["model"]["blocked"].is_null());
+    assert!(model_of(&b).await["blocked"].is_null());
     set(&b, json!({"model_access": "lan"})).await;
     let w = works_of(&b).await;
-    assert_eq!(w["model"]["blocked"], "model_access_lan", "{w}");
-    assert_eq!(w["model"]["external"], true);
+    let c = model_of(&b).await;
+    assert_eq!(c["blocked"], "model_access_lan", "{c}");
+    assert_eq!(c["external"], true);
     assert_eq!(w["effective"]["rules"]["reason"], "blocked");
     assert_eq!(run(&b).await.unwrap_err().class, CallClass::Blocked);
 }

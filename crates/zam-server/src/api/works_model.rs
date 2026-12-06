@@ -1,35 +1,37 @@
-//! Подключённая модель исполнителя (M7.3, спецификация §6.2 пп. 8, 9): проверка подключения и
+//! Локальные модели пользователя (M7.3 §6.2 пп. 8, 9; с M8.10 — §17.6г): проверка подключения и
 //! журнал отправок — только человеку (сессия WebUI пользователя или администратор; по токену —
-//! 403: агент не проверяет и не читает подключение владельца).
+//! 403: агент не проверяет и не читает подключения владельца).
 //!
-//! - `POST /works/model/test[?user=<id>]` → `{ok, ms, class?, hint?, thinking?, url?, models?,
-//!   total_slots}`: фиксированный запрос без данных памяти протоколом подключения
-//!   ([`crate::works::conn::test_connection`]; неудача после отправки — с полным адресом запроса
-//!   `url`, у `not_found` — имена моделей сервера `models`, M7.6 решение 169); строка журнала
-//!   `kind = test`; успешная проверка снимает паузу (кроме `vault_changed`). На паузе
-//!   `vault_changed` (и при адресе записи Vault, изменённом после сохранения) — 409 «адрес
-//!   изменён: был <хост> → стал <хост> — подтвердите» `{code: vault_changed, was, now}` **без
-//!   обращения** (подтверждение — `PATCH works.model {confirm_url}`); `[works] enabled =
-//!   false` и `model_access = "off"` — 409 `/problems/works-disabled` (один вид, как у ручных
-//!   запусков, решение 76; причина — в `detail`; финальное ревью M7.3, Minor 5); у пользователя
-//!   уже идёт обращение — 409 `code: model_busy`; нет подключения `works.model` — 422. С M8.10
-//!   (§3.1, §3.2) — слот фоновой полосы (`[works] max_parallel`) и `total_slots`: слотов у
-//!   сервера модели (`/props` llama-server; `null` — неизвестно или не спрашивали,
-//!   [`crate::works::props`]).
+//! - `POST /models/test[?user=<id>]` с телом `{id | conn, task}` (M8.10 §17.6г п. 6) → `{ok, ms,
+//!   class?, hint?, thinking?, url?, models?, total_slots}`: фиксированный запрос без данных
+//!   памяти протоколом подключения ([`crate::works::conn::test_with`]; неудача после отправки — с
+//!   полным адресом запроса `url`, у `not_found` — имена моделей сервера `models`, M7.6 решение
+//!   169); строка журнала `kind = test`. `id` — сохранённое подключение списка `models`; `conn` —
+//!   несохранённое (вход как у `models.add`, имя не нужно; ошибки входа — 422 с полем
+//!   `models.new.<поле>`, как у `PATCH`); ровно одно из них, иначе 400. `task` — задача перечня
+//!   (обязательна; неизвестная — 422): у `preprocess` — слот интерактивной полосы (`[works]
+//!   preprocess_parallel`, путь справки), у прочих — фоновой (`[works] max_parallel`, §3.1).
+//!   У подключения исполнителя (назначено видам работ) успешная проверка снимает паузу, которая
+//!   его касается (кроме `vault_changed`); на паузе `vault_changed` этого подключения (и при
+//!   адресе записи Vault, изменённом после сохранения) — 409 «адрес изменён: был <хост> → стал
+//!   <хост> — подтвердите» `{code: vault_changed, was, now}` **без обращения** (подтверждение —
+//!   `PATCH models.update {id, confirm_url}`). У прочих (только справка, несохранённое) пауза не
+//!   читается и не ставится (изменённый адрес — тот же 409 без паузы). Неизвестный `id` — 422;
+//!   `[works] enabled = false` и `model_access = "off"` — 409 `/problems/works-disabled` (один
+//!   вид, как у ручных запусков, решение 76; причина — в `detail`); у пользователя уже идёт
+//!   обращение — 409 `code: model_busy`. `total_slots` — слотов у сервера модели (`/props`
+//!   llama-server; `null` — неизвестно или не спрашивали, [`crate::works::props`]). Прежние `POST
+//!   /works/model/test` и `/preprocess/model/test` убраны (их звал только WebUI).
 //! - `GET /works/calls?days=&user=` → `{days, calls: […]}`: метаданные обращений за `days`
 //!   суток (1..=180, по умолчанию 7; не больше [`CALLS_LIMIT`] строк, новые первыми) — без
 //!   текста пакета и ответа; у строки ответа, не разобранного как JSON (работа `bad_json`), —
 //!   `json_error`: причина этой попытки без текста ответа (M7.7, признак `works_result_reasons`).
-//!
-//! - С M8.4 (локальный препроцессинг запроса): `POST /preprocess/model/test[?user=]` — та же
-//!   проверка подключения препроцессинга ([`preprocess_test`]): своё `preprocess.model` — без
-//!   паузы исполнителя ([`crate::works::conn::test_with`]), без своего — подключение внутренних
-//!   работ (как `POST /works/model/test`); ответы и отказы — те же (нет ни своего, ни
-//!   `works.model` — 422); с M8.10 — слот интерактивной полосы (`[works] preprocess_parallel`):
-//!   проверяется путь справки. Строки журнала `kind = preprocess` в `GET /works/calls` несут поле
-//!   `preprocess` — сводку запуска ([`crate::preprocess::client::RunSummary`]: `prompt` — первые
-//!   80 символов запроса, `steps`, `sources`, `selected`, `reason?`, `note_dropped`, `total_ms`,
-//!   `conn`), `run` у них — `null`.
+//!   С M8.10 (§17.6г п. 6) у строки — подключение `model_id`, `model_name` ([`call_model`];
+//!   `null` — не найдено в списке).
+//! - Строки журнала `kind = preprocess` несут поле `preprocess` — сводку запуска
+//!   ([`crate::preprocess::client::RunSummary`]: `prompt` — первые 80 символов запроса, `steps`,
+//!   `sources`, `selected`, `reason?`, `note_dropped`, `total_ms`, `conn` — id подключения; до
+//!   M8.10 — `own | works`), `run` у них — `null`.
 //!
 //! Пользователь запроса — как у очереди ([`super::works::works_user`]: `?user=` чужого — только
 //! администратору, без него — пользователь запроса, у администратора — `X-Zam-User` или он сам),
@@ -37,6 +39,7 @@
 use std::collections::HashMap;
 
 use axum::Json;
+use axum::body::Bytes;
 use axum::extract::rejection::QueryRejection;
 use axum::extract::{Query, State};
 use axum::http::HeaderMap;
@@ -45,13 +48,15 @@ use serde_json::{Value, json};
 use zam_core::Id;
 use zam_store::work_calls::{self, CallRow};
 
-use super::query;
+use super::{parse_body, parse_id, query};
 use crate::app::AppState;
 use crate::auth::{Client, Principal};
 use crate::error::ApiError;
 use crate::preprocess::client::RunSummary;
 use crate::works::NightCtx;
-use crate::works::conn::{self, TestRefusal};
+use crate::works::conn::{self, TestConn, TestRefusal};
+use crate::works::models::{ModelTask, UserModel, UserModels};
+use crate::works::slots::Lane;
 
 /// Строк журнала в ответе `GET /works/calls` — не больше.
 pub const CALLS_LIMIT: usize = 1000;
@@ -84,56 +89,79 @@ async fn target_user(
     super::works::works_user(st, p, headers, user).await
 }
 
-/// `POST /works/model/test[?user=]` → `{ok, ms, class?, hint?, thinking?, url?, models?}`.
+/// Тело `POST /models/test`: сохранённое подключение `id` или несохранённое `conn` и задача.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ModelTestBody {
+    id: Option<String>,
+    conn: Option<Value>,
+    task: String,
+}
+
+/// `POST /models/test[?user=]` `{id | conn, task}` → `{ok, ms, class?, hint?, thinking?, url?,
+/// models?, total_slots}` (см. модуль).
 pub async fn test(
     State(st): State<AppState>,
     client: Client,
     p: Principal,
     headers: HeaderMap,
     q: Result<Query<UserQuery>, QueryRejection>,
+    body: Bytes,
 ) -> Result<Json<Value>, ApiError> {
     let q = query(q)?;
     let user = target_user(&st, &p, &headers, q.user.as_deref()).await?;
+    let req: ModelTestBody = parse_body(&body)?;
+    let Some(task) = ModelTask::parse(req.task.trim()) else {
+        return Err(ApiError::Unprocessable(format!(
+            "task: неизвестная задача «{}» — {}",
+            req.task,
+            ModelTask::names()
+        )));
+    };
     // общий выключатель — тот же ответ, что у ручных запусков (решение координатора 76)
     if !st.works().enabled {
         return Err(ApiError::WorksDisabled(
             crate::api::works::WORKS_DISABLED_DETAIL.into(),
         ));
     }
-    let ctx = NightCtx::new(st.clone());
+    let actor = p.actor();
     let ip = client.ip.to_string();
-    refusal(conn::test_connection(&ctx, user, &p.actor(), Some(&ip)).await)
-}
-
-/// `POST /preprocess/model/test[?user=]` → как `POST /works/model/test` (см. модуль).
-pub async fn preprocess_test(
-    State(st): State<AppState>,
-    client: Client,
-    p: Principal,
-    headers: HeaderMap,
-    q: Result<Query<UserQuery>, QueryRejection>,
-) -> Result<Json<Value>, ApiError> {
-    let q = query(q)?;
-    let user = target_user(&st, &p, &headers, q.user.as_deref()).await?;
-    if !st.works().enabled {
-        return Err(ApiError::WorksDisabled(
-            crate::api::works::WORKS_DISABLED_DETAIL.into(),
-        ));
-    }
-    let (pre, _) = crate::preprocess::settings::load(&st.system, user).await?;
+    let t = match (req.id, req.conn) {
+        (Some(raw), None) => {
+            let works = crate::works::settings::load(&st.system, user).await?;
+            let m = raw
+                .trim()
+                .parse::<Id>()
+                .ok()
+                .and_then(|id| works.models.get(id))
+                .ok_or_else(|| {
+                    ApiError::Unprocessable(format!("id: нет подключения «{raw}» в списке models"))
+                })?;
+            TestConn {
+                conn: m.conn.clone(),
+                id: Some(m.id),
+                executor: works.models.executor(m.id),
+            }
+        }
+        (None, Some(raw)) => TestConn {
+            conn: super::user_settings::resolve_unsaved(&st, user, raw, (&actor, &ip)).await?,
+            id: None,
+            executor: false,
+        },
+        _ => {
+            return Err(ApiError::BadRequest(
+                "нужно одно из полей: id — сохранённое подключение или conn — несохранённое".into(),
+            ));
+        }
+    };
+    // полоса — по задаче (§3.1): справка — интерактивная, виды работ — фоновая
+    let lane = if task == ModelTask::Preprocess {
+        Lane::Interactive
+    } else {
+        Lane::Background
+    };
     let ctx = NightCtx::new(st.clone());
-    let ip = client.ip.to_string();
-    refusal(
-        conn::test_with(
-            &ctx,
-            user,
-            pre.model,
-            crate::works::slots::Lane::Interactive,
-            &p.actor(),
-            Some(&ip),
-        )
-        .await,
-    )
+    refusal(conn::test_with(&ctx, user, t, lane, &actor, Some(&ip)).await)
 }
 
 /// Ответ проверки подключения: итог — 200, отказ — код по виду отказа.
@@ -148,11 +176,6 @@ fn refusal(r: Result<conn::TestOutcome, TestRefusal>) -> Result<Json<Value>, Api
             "у пользователя уже идёт обращение к модели — повторите позже",
             &[],
         )),
-        Err(TestRefusal::NoConnection) => Err(ApiError::Unprocessable(
-            "нет подключения works.model: сохраните его в настройках (запись личного Vault и \
-             модель)"
-                .into(),
-        )),
         Err(TestRefusal::VaultChanged { was, now }) => Err(ApiError::conflict_code(
             "vault_changed",
             format!(
@@ -164,10 +187,26 @@ fn refusal(r: Result<conn::TestOutcome, TestRefusal>) -> Result<Json<Value>, Api
     }
 }
 
+/// Подключение строки журнала (M8.10 §17.6г п. 6): у справки — id подключения из сводки запуска
+/// (до M8.10 там `own | works` — тогда как у прочих), у прочих — запись списка с тем же хостом и
+/// моделью ([`UserModels::of_call`]; в журнале нет id подключения — без миграции схемы
+/// **[решение исполнителя M8.10]**).
+fn call_model<'a>(
+    c: &CallRow,
+    summary: Option<&RunSummary>,
+    models: &'a UserModels,
+) -> Option<&'a UserModel> {
+    summary
+        .and_then(|s| parse_id(&s.conn).ok())
+        .and_then(|id| models.get(id))
+        .or_else(|| models.of_call(&c.kind, &c.host, &c.model))
+}
+
 /// Строка журнала в ответе: работа — `j:<id>`, время — формат хранилища; `json_error` — у ответа,
 /// не разобранного как JSON (работа `bad_json`), причина этой попытки без текста ответа (M7.7,
-/// признак `works_result_reasons`): `{attempt, kind, line, column, detail}`; иначе `null`.
-fn call_json(c: &CallRow, bad: &HashMap<Id, Value>) -> Value {
+/// признак `works_result_reasons`): `{attempt, kind, line, column, detail}`; иначе `null`;
+/// `model_id`, `model_name` — подключение строки ([`call_model`]).
+fn call_json(c: &CallRow, bad: &HashMap<Id, Value>, models: &UserModels) -> Value {
     let ts = zam_store::time::fmt_ts(c.ts);
     let json_error = c
         .work_id
@@ -190,9 +229,12 @@ fn call_json(c: &CallRow, bad: &HashMap<Id, Value>) -> Value {
     } else {
         c.run.clone()
     };
+    let model = call_model(c, summary.as_ref(), models);
     json!({
         "json_error": json_error,
         "preprocess": summary,
+        "model_id": model.map(|m| m.id),
+        "model_name": model.map(|m| m.name.as_str()),
         "ts": zam_store::time::fmt_ts(c.ts),
         "work": c.work_id.map(|id| format!("j:{id}")),
         "kind": c.kind,
@@ -230,8 +272,9 @@ pub async fn calls(
     let rows = work_calls::list_calls(&db, since, CALLS_LIMIT).await?;
     // работа закрывается позже своих строк: окно итогов — с начала окна журнала
     let bad = zam_store::works::bad_json_results(&db, since).await?;
+    let models = crate::works::settings::load(&st.system, user).await?.models;
     Ok(Json(json!({
         "days": days,
-        "calls": rows.iter().map(|c| call_json(c, &bad)).collect::<Vec<_>>(),
+        "calls": rows.iter().map(|c| call_json(c, &bad, &models)).collect::<Vec<_>>(),
     })))
 }

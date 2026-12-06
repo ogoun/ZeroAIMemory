@@ -6,14 +6,15 @@
 //! - [`WORKS_MODE`] — `off | agent | model`; нет строки — `[works] default_mode` (выбор, равный
 //!   умолчанию сервера, не хранится);
 //! - [`WORKS_KIND_PREFIX`]`<вид>` — переопределение режима вида, `null` — снять;
-//! - [`WORKS_MODEL`] — подключение [`ModelConn`] (запись личного Vault по имени или `v:<id>`,
-//!   хранится id) или `null`; проверку адреса записи и закрепление [`ModelConn::pinned`]
-//!   добавляет клиент модели (задача 2 плана);
+//! - с M8.10 (§17.6г) подключения — список [`super::models`] (ключ `models`, модель у каждой
+//!   задачи); прежний ключ [`WORKS_MODEL`] не читается (только перенос при старте,
+//!   [`super::models::boot`]) и не удаляется — откат на 0.0.34 находит подключение прежним;
 //! - [`WORKS_LIMITS`] — `{daily_tokens, monthly_tokens}`, не больше потолков `[works]`;
 //! - [`WORKS_CHECK`] — `on | off` (нет строки — `on`): ночная проверка базы пользователя;
 //! - [`WORKS_PAUSE`] — пауза исполнителя: пишет **только сервер** ([`set_pause`]), `PATCH` — 400.
 //!
-//! Действующий режим вида — чистая функция [`effective_mode`].
+//! Действующий режим вида — чистая функция [`effective_mode`]: режим `model` — у вида, задаче
+//! которого назначена модель ([`UserWorks::model_for`]).
 
 use std::collections::BTreeMap;
 
@@ -24,6 +25,7 @@ use zam_core::Id;
 use zam_store::works::WorkKind;
 use zam_store::{StoreError, SystemStore};
 
+use super::models::{ModelTask, UserModel, UserModels};
 use crate::app::AppState;
 use crate::config::{ModelAccess, WorksMode, WorksSection};
 
@@ -31,7 +33,8 @@ use crate::config::{ModelAccess, WorksMode, WorksSection};
 pub const WORKS_MODE: &str = "works.mode";
 /// Префикс переопределения режима вида: `works.kind.probes`, `works.kind.rules`.
 pub const WORKS_KIND_PREFIX: &str = "works.kind.";
-/// Подключённая модель ([`ModelConn`]).
+/// Прежнее подключение работ ([`ModelConn`], до M8.10): читает только перенос в список
+/// подключений ([`super::models::migrate`]); `PATCH` — 400 «поле заменено на models».
 pub const WORKS_MODEL: &str = "works.model";
 /// Пределы токенов пользователя ([`Limits`]).
 pub const WORKS_LIMITS: &str = "works.limits";
@@ -44,7 +47,8 @@ pub const WORKS_PAUSE: &str = "works.pause";
 pub const OFF_DISABLED: &str = "disabled";
 /// Причина `off` режима `model`: `[works] model_access = "off"`.
 pub const OFF_MODEL_ACCESS: &str = "model_access_off";
-/// Причина `off` режима `model`: нет подключения `works.model`.
+/// Причина `off` режима `model`: задаче вида не назначена модель (M8.10 §17.6г; до него — нет
+/// подключения `works.model`).
 pub const OFF_NO_MODEL: &str = "no_model";
 /// Причина `off` режима `model`: исполнитель на паузе (§6.2 п. 5).
 pub const OFF_PAUSED: &str = "paused";
@@ -96,8 +100,9 @@ pub struct BaseUrl {
 /// Закреплённый при сохранении подключения адрес записи Vault (§6.2 п. 1).
 pub type PinnedAddr = BaseUrl;
 
-/// Подключение `works.model` (§6.2 п. 1). `vault` — id записи личного Vault (в JSON — `v:<id>`):
-/// адрес — её `data.url` (иначе `data.address`), ключ — её значение.
+/// Подключение к модели (§6.2 п. 1; с M8.10 — запись списка подключений пользователя
+/// [`super::models::UserModel`]). `vault` — id записи личного Vault (в JSON — `v:<id>`): адрес —
+/// её `data.url` (иначе `data.address`), ключ — её значение.
 ///
 /// Хранимый формат (строка `user_settings`) читается **без** `deny_unknown_fields`, как и
 /// [`BaseUrl`] и [`Limits`]: строку, которую записала более новая версия с лишним полем, сервер
@@ -132,8 +137,8 @@ pub struct ModelConn {
     /// Закреплённый адрес — вне LAN: класс маршрута при закреплении (`PATCH`, §6.2 п. 6; у имени —
     /// по его адресам на момент сохранения). `None` — подключение сохранено до поля: класс — по
     /// хосту без DNS ([`super::egress::assumed_external`]). Для WebUI — поле `external` ответа
-    /// настроек ([`UserWorks::to_json`]); при чтении настроек DNS не спрашивается (задача 8,
-    /// ревью r1, решение координатора).
+    /// настроек ([`conn_view`]); при чтении настроек DNS не спрашивается (задача 8, ревью r1,
+    /// решение координатора).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external: Option<bool>,
 }
@@ -193,7 +198,8 @@ pub struct UserWorks {
     pub mode: Option<WorksMode>,
     /// Переопределения режима по видам `works.kind.<вид>`.
     pub kinds: BTreeMap<WorkKind, WorksMode>,
-    pub model: Option<ModelConn>,
+    /// Подключения пользователя и модель у каждой задачи (M8.10 §17.6г, ключ `models`).
+    pub models: UserModels,
     pub limits: Option<Limits>,
     /// Ночная проверка базы пользователя (`works.check`; нет строки — `true`).
     pub check: bool,
@@ -205,7 +211,7 @@ impl Default for UserWorks {
         UserWorks {
             mode: None,
             kinds: BTreeMap::new(),
-            model: None,
+            models: UserModels::default(),
             limits: None,
             check: true,
             pause: None,
@@ -214,8 +220,8 @@ impl Default for UserWorks {
 }
 
 impl UserWorks {
-    /// Настройки из строк `user_settings` (ключи `works.*`; прочие — мимо). Нечитаемое значение
-    /// и неизвестный вид — как без строки.
+    /// Настройки из строк `user_settings` (ключи `works.*` и `models`; прочие — мимо, прежний
+    /// `works.model` — тоже). Нечитаемое значение и неизвестный вид — как без строки.
     pub fn from_rows(rows: &[(String, Value)]) -> UserWorks {
         let mut u = UserWorks::default();
         for (key, value) in rows {
@@ -230,7 +236,7 @@ impl UserWorks {
         let mode = || value.as_str().and_then(WorksMode::parse);
         match key {
             WORKS_MODE => self.mode = mode(),
-            WORKS_MODEL => self.model = serde_json::from_value(value.clone()).ok(),
+            super::models::MODELS => self.models = UserModels::from_value(value),
             WORKS_LIMITS => self.limits = serde_json::from_value(value.clone()).ok(),
             WORKS_PAUSE => self.pause = serde_json::from_value(value.clone()).ok(),
             WORKS_CHECK => self.check = value.as_str() != Some("off"),
@@ -262,12 +268,13 @@ impl UserWorks {
         u
     }
 
-    /// Действующее значение ключа `works.*` (JSON, как в строке настройки; нет — `null`): у
-    /// `works.mode` — с умолчанием сервера, у `works.check` — `on`/`off`.
+    /// Действующее значение ключа `works.*` и `models` (JSON, как в строке настройки; нет —
+    /// `null`, у `models` — пустой список): у `works.mode` — с умолчанием сервера, у `works.check`
+    /// — `on`/`off`.
     pub fn value(&self, key: &str, s: &WorksSection) -> Value {
         match key {
             WORKS_MODE => json!(self.mode.unwrap_or(s.default_mode).as_str()),
-            WORKS_MODEL => self.model.as_ref().map_or(Value::Null, |m| json!(m)),
+            super::models::MODELS => self.models.to_value(),
             WORKS_LIMITS => self.limits.map_or(Value::Null, |l| json!(l)),
             WORKS_PAUSE => self.pause.as_ref().map_or(Value::Null, |p| json!(p)),
             WORKS_CHECK => json!(if self.check { "on" } else { "off" }),
@@ -290,70 +297,24 @@ impl UserWorks {
             .collect()
     }
 
-    /// Подключение для ответа настроек: хранимые поля и для показа (не хранятся, в `PATCH` не
-    /// принимаются) — `host` (хост адреса, как в предупреждении `works_model_external`),
-    /// `external` (вне LAN), см. [`Self::model_reach`], и с M7.6 `blocked` — причина запрета
-    /// адреса политикой сервера ([`Self::model_blocked`]: `model_access_off`, `model_access_lan`,
-    /// `loopback_requires_admin`, `http_external`) или `null`. Нет подключения — `null`.
-    fn model_view(&self, s: &WorksSection) -> Value {
-        let Some(m) = &self.model else {
-            return Value::Null;
-        };
-        let mut v = json!(m);
-        let (host, external) = self.model_reach(m);
-        v["host"] = json!(host);
-        v["external"] = json!(external);
-        v["blocked"] = json!(
-            self.model_blocked(s)
-                .map(super::egress::BlockReason::as_str)
-        );
-        v
+    /// Подключение, назначенное задаче вида `kind` (M8.10 §17.6г); не назначено — `None`.
+    pub fn model_for(&self, kind: WorkKind) -> Option<&UserModel> {
+        self.models.for_task(ModelTask::of_kind(kind))
     }
 
-    /// Запрещает ли политика сервера `s` закреплённый адрес сохранённого подключения — без DNS
-    /// (M7.6 §9.9, решение 173: администратор сузил `model_access` или снял `allow_loopback`
-    /// после сохранения): класс — [`super::egress::assumed_reach`], проверка — та же
-    /// [`super::egress::check`], что перед обращением. Имя, которое теперь разрешается в
-    /// запрещённый адрес, ловит проверка маршрута обращения (пауза `blocked`). Подключения или
-    /// закреплённого адреса нет — `None`.
-    pub fn model_blocked(&self, s: &WorksSection) -> Option<super::egress::BlockReason> {
-        let m = self.model.as_ref()?;
-        let p = m.pinned.as_ref()?;
-        let reach = super::egress::assumed_reach(&p.host, m.external);
-        super::egress::check(reach, &p.scheme, super::egress::Policy::of(s)).err()
-    }
-
-    /// Хост и «вне LAN» подключения без DNS (WebUI: постоянная плашка «данные уходят за пределы
-    /// локальной сети», §6.9 п. 1): на паузе `vault_changed` — по «стал» (`pause.to`: после
-    /// подтверждения данные уйдут туда; имя — считается внешним, адреса не проверены), иначе — по
-    /// закреплённому адресу и классу, сохранённому при закреплении (`external`; нет — по хосту:
-    /// литерал — по диапазонам, `localhost` — нет, имя — да). Адреса нет — `(None, false)`.
-    pub fn model_reach(&self, m: &ModelConn) -> (Option<String>, bool) {
-        let changed = self
-            .pause
-            .as_ref()
-            .filter(|p| p.class == super::model::CallClass::VaultChanged.as_str())
-            .and_then(|p| p.to.as_deref())
-            .and_then(|to| super::egress::parse_base_url(to).ok());
-        if let Some(b) = changed {
-            return (
-                Some(super::egress::host_label(&b)),
-                super::egress::assumed_external(&b.host),
-            );
-        }
-        match &m.pinned {
-            Some(p) => (
-                Some(super::egress::host_label(p)),
-                m.external
-                    .unwrap_or_else(|| super::egress::assumed_external(&p.host)),
-            ),
-            None => (None, false),
-        }
+    /// Запрещает ли политика сервера `s` закреплённый адрес подключения задачи вида `kind` — без
+    /// DNS ([`conn_blocked`]). Подключения или закреплённого адреса нет — `None`.
+    pub fn model_blocked(
+        &self,
+        kind: WorkKind,
+        s: &WorksSection,
+    ) -> Option<super::egress::BlockReason> {
+        conn_blocked(&self.model_for(kind)?.conn, s)
     }
 
     /// Поле `works` ответа настроек: общий режим (с умолчанием сервера), переопределения видов,
-    /// подключение (с `host` и `external` для показа), пределы, проверка, пауза и действующий режим
-    /// каждого вида с причиной `off`.
+    /// пределы, проверка, пауза и действующий режим каждого вида с причиной `off`. Подключений
+    /// здесь нет (M8.10 §17.6г: поле `models` ответа, [`UserModels::to_json`]).
     pub fn to_json(&self, s: &WorksSection) -> Value {
         let kinds: Map<String, Value> = self
             .kinds
@@ -373,7 +334,6 @@ impl UserWorks {
         json!({
             "mode": self.value(WORKS_MODE, s),
             "kinds": kinds,
-            "model": self.model_view(s),
             "limits": self.value(WORKS_LIMITS, s),
             "check": self.value(WORKS_CHECK, s),
             "pause": self.value(WORKS_PAUSE, s),
@@ -382,11 +342,80 @@ impl UserWorks {
     }
 }
 
+/// Запрещает ли политика сервера `s` закреплённый адрес сохранённого подключения `m` — без DNS
+/// (M7.6 §9.9, решение 173: администратор сузил `model_access` или снял `allow_loopback` после
+/// сохранения): класс — [`super::egress::assumed_reach`], проверка — та же
+/// [`super::egress::check`], что перед обращением. Имя, которое теперь разрешается в запрещённый
+/// адрес, ловит проверка маршрута обращения (пауза `blocked`). Закреплённого адреса нет — `None`.
+pub fn conn_blocked(m: &ModelConn, s: &WorksSection) -> Option<super::egress::BlockReason> {
+    let p = m.pinned.as_ref()?;
+    let reach = super::egress::assumed_reach(&p.host, m.external);
+    super::egress::check(reach, &p.scheme, super::egress::Policy::of(s)).err()
+}
+
+/// Касается ли пауза исполнителя `p` подключения `m` (M8.10 §17.6г: подключений несколько, пауза
+/// — одна на пользователя): пауза любого класса, кроме `vault_changed`, — да; `vault_changed` —
+/// только подключения, чей закреплённый адрес — её «был» (`from`): его снимает только сохранение
+/// этого подключения с подтверждением адреса **[решение исполнителя M8.10]**.
+pub fn pause_concerns(p: &Pause, m: &ModelConn) -> bool {
+    if p.class != super::model::CallClass::VaultChanged.as_str() {
+        return true;
+    }
+    let was = m
+        .pinned
+        .as_ref()
+        .map_or_else(|| "не закреплён".to_string(), super::egress::address_label);
+    p.from.as_deref() == Some(was.as_str())
+}
+
+/// Хост и «вне LAN» подключения `m` без DNS (WebUI: постоянная плашка «данные уходят за пределы
+/// локальной сети», §6.9 п. 1): на паузе `vault_changed` этого подключения ([`pause_concerns`]) —
+/// по «стал» (`pause.to`: после подтверждения данные уйдут туда; имя — считается внешним, адреса
+/// не проверены), иначе — по закреплённому адресу и классу, сохранённому при закреплении
+/// (`external`; нет — по хосту: литерал — по диапазонам, `localhost` — нет, имя — да). Адреса нет
+/// — `(None, false)`.
+pub fn conn_reach(m: &ModelConn, pause: Option<&Pause>) -> (Option<String>, bool) {
+    let changed = pause
+        .filter(|p| p.class == super::model::CallClass::VaultChanged.as_str())
+        .filter(|p| pause_concerns(p, m))
+        .and_then(|p| p.to.as_deref())
+        .and_then(|to| super::egress::parse_base_url(to).ok());
+    if let Some(b) = changed {
+        return (
+            Some(super::egress::host_label(&b)),
+            super::egress::assumed_external(&b.host),
+        );
+    }
+    match &m.pinned {
+        Some(p) => (
+            Some(super::egress::host_label(p)),
+            m.external
+                .unwrap_or_else(|| super::egress::assumed_external(&p.host)),
+        ),
+        None => (None, false),
+    }
+}
+
+/// Подключение для ответа настроек: хранимые поля и для показа (не хранятся, в `PATCH` не
+/// принимаются) — `host` (хост адреса, как в предупреждении `models_external`), `external` (вне
+/// LAN, [`conn_reach`]) и с M7.6 `blocked` — причина запрета адреса политикой сервера
+/// ([`conn_blocked`]: `model_access_off`, `model_access_lan`, `loopback_requires_admin`,
+/// `http_external`) или `null`. Ключ записи Vault наружу не уходит — только ссылка `v:<id>`.
+pub fn conn_view(m: &ModelConn, pause: Option<&Pause>, s: &WorksSection) -> Value {
+    let mut v = json!(m);
+    let (host, external) = conn_reach(m, pause);
+    v["host"] = json!(host);
+    v["external"] = json!(external);
+    v["blocked"] = json!(conn_blocked(m, s).map(super::egress::BlockReason::as_str));
+    v
+}
+
 /// Действующий режим вида `kind` (§6.1 п. 2): вид пользователя → общий режим пользователя →
 /// `[works] default_mode`; `enabled = false` — `off` у всех; `model` при `model_access = "off"`,
-/// без подключения, при адресе подключения, запрещённом политикой сервера (M7.6, решение 173:
-/// [`UserWorks::model_blocked`], причина [`OFF_BLOCKED`]), или на паузе исполнителя — `off`.
-/// Второе — причина `off` (`None` — режим выбран или `off` выбран явно).
+/// без модели задачи вида (M8.10 §17.6г, [`UserWorks::model_for`]), при адресе её подключения,
+/// запрещённом политикой сервера (M7.6, решение 173: [`UserWorks::model_blocked`], причина
+/// [`OFF_BLOCKED`]), или на паузе исполнителя — `off`. Второе — причина `off` (`None` — режим
+/// выбран или `off` выбран явно).
 pub fn effective_mode(
     kind: WorkKind,
     u: &UserWorks,
@@ -407,10 +436,10 @@ pub fn effective_mode(
     if s.model_access == ModelAccess::Off {
         return (WorksMode::Off, Some(OFF_MODEL_ACCESS));
     }
-    if u.model.is_none() {
+    let Some(m) = u.model_for(kind) else {
         return (WorksMode::Off, Some(OFF_NO_MODEL));
-    }
-    if u.model_blocked(s).is_some() {
+    };
+    if conn_blocked(&m.conn, s).is_some() {
         return (WorksMode::Off, Some(OFF_BLOCKED));
     }
     if u.pause.is_some() {
@@ -503,14 +532,26 @@ mod tests {
         for k in WorkKind::ALL {
             assert_eq!(effective_mode(*k, &u, &disabled), (Off, Some(OFF_DISABLED)));
         }
-        // `model`: без подключения, при `model_access = off`, на паузе
+        // `model`: без модели задачи вида, при `model_access = off`, на паузе
         u.kinds.insert(WorkKind::Probes, Model);
         assert_eq!(
             effective_mode(WorkKind::Probes, &u, &s),
             (Off, Some(OFF_NO_MODEL))
         );
-        u.model = Some(conn());
+        u.models = UserModels::all_tasks(conn());
         assert_eq!(effective_mode(WorkKind::Probes, &u, &s), (Model, None));
+        // M8.10 §17.6г: модель назначена другой задаче — у этого вида `no_model`
+        let mut only_tidy = u.clone();
+        only_tidy.models.assign(ModelTask::Probes, None);
+        assert_eq!(
+            effective_mode(WorkKind::Probes, &only_tidy, &s),
+            (Off, Some(OFF_NO_MODEL))
+        );
+        only_tidy.kinds.insert(WorkKind::Tidy, Model);
+        assert_eq!(
+            effective_mode(WorkKind::Tidy, &only_tidy, &s),
+            (Model, None)
+        );
         let no_model = WorksSection {
             model_access: ModelAccess::Off,
             ..s.clone()
@@ -545,12 +586,14 @@ mod tests {
 
     /// Строки `user_settings` → [`UserWorks`] и обратно ([`UserWorks::value`]): `vault` — `v:<id>`;
     /// нечитаемые значения и неизвестный вид — как без строки; `works.check` — `on`, пока нет
-    /// `off`.
+    /// `off`. M8.10 §17.6г: подключения — строка `models`, прежний `works.model` не читается.
     #[test]
     fn rows_roundtrip_and_garbage() {
         let s = WorksSection::default();
         let c = conn();
+        let models = UserModels::all_tasks(c.clone());
         let rows = vec![
+            (super::super::models::MODELS.to_string(), models.to_value()),
             (WORKS_MODE.to_string(), json!("agent")),
             ("works.kind.probes".to_string(), json!("model")),
             ("works.kind.future".to_string(), json!("agent")),
@@ -570,7 +613,8 @@ mod tests {
             u.kinds,
             BTreeMap::from([(WorkKind::Probes, WorksMode::Model)])
         );
-        assert_eq!(u.model.as_ref(), Some(&c));
+        assert_eq!(u.model_for(WorkKind::Rules).map(|m| &m.conn), Some(&c));
+        assert_eq!(u.models, models);
         assert_eq!(
             u.limits,
             Some(Limits {
@@ -581,9 +625,12 @@ mod tests {
         assert!(!u.check);
         assert_eq!(u.pause, Some(pause()));
         assert_eq!(
-            u.value(WORKS_MODEL, &s)["vault"],
+            u.value(super::super::models::MODELS, &s)["list"][0]["vault"],
             json!(format!("v:{}", c.vault))
         );
+        // прежний ключ подключения не читается (только перенос при старте)
+        let old = UserWorks::from_rows(&[(WORKS_MODEL.to_string(), json!(c))]);
+        assert!(old.models.list.is_empty() && old.model_for(WorkKind::Rules).is_none());
         assert_eq!(u.value("works.kind.probes", &s), json!("model"));
         assert_eq!(u.value("works.kind.rules", &s), Value::Null);
         assert_eq!(
@@ -624,8 +671,13 @@ mod tests {
         let mut raw = json!(c);
         raw["future_field"] = json!({"x": 1});
         raw["pinned"]["ip"] = json!("192.0.2.10");
+        let mut models = UserModels::all_tasks(c.clone()).to_value();
+        let id = models["list"][0]["id"].clone();
+        raw["id"] = id;
+        raw["name"] = json!("Модель работ");
+        models["list"][0] = raw;
         let rows = vec![
-            (WORKS_MODEL.to_string(), raw),
+            (super::super::models::MODELS.to_string(), models),
             (
                 WORKS_LIMITS.to_string(),
                 json!({"daily_tokens": 1, "monthly_tokens": 2, "weekly_tokens": 3}),
@@ -636,7 +688,7 @@ mod tests {
             ),
         ];
         let u = UserWorks::from_rows(&rows);
-        assert_eq!(u.model, Some(c));
+        assert_eq!(u.model_for(WorkKind::Probes).map(|m| &m.conn), Some(&c));
         assert_eq!(
             u.limits,
             Some(Limits {
@@ -667,7 +719,7 @@ mod tests {
         use crate::config::ModelAccess::{Lan, Off};
         let u = |host: &str, scheme: &str, external: Option<bool>| UserWorks {
             mode: Some(WorksMode::Model),
-            model: Some(ModelConn {
+            models: UserModels::all_tasks(ModelConn {
                 pinned: Some(pinned(scheme, host, 8080)),
                 external,
                 ..conn()
@@ -679,7 +731,9 @@ mod tests {
             allow_loopback,
             ..WorksSection::default()
         };
-        let reason = |u: &UserWorks, s: &WorksSection| u.model_blocked(s).map(|r| r.as_str());
+        let reason = |u: &UserWorks, s: &WorksSection| {
+            u.model_blocked(WorkKind::Probes, s).map(|r| r.as_str())
+        };
         let any = WorksSection::default();
         // петля: литерал и `localhost` — только с `allow_loopback`
         for host in ["127.0.0.1", "localhost"] {
@@ -721,23 +775,19 @@ mod tests {
             effective_mode(WorkKind::Probes, &ext, &any),
             (WorksMode::Model, None)
         );
+        let view = |w: &UserWorks, s: &WorksSection| w.models.to_json(w.pause.as_ref(), s);
         assert_eq!(
-            ext.to_json(&s(Lan, false))["model"]["blocked"],
+            view(&ext, &s(Lan, false))["list"][0]["blocked"],
             json!("model_access_lan")
         );
-        assert_eq!(ext.to_json(&any)["model"]["blocked"], Value::Null);
+        assert_eq!(view(&ext, &any)["list"][0]["blocked"], Value::Null);
     }
 
     #[test]
     fn model_external_view_without_dns() {
         let s = WorksSection::default();
         let view = |c: ModelConn, pause: Option<Pause>| {
-            let u = UserWorks {
-                model: Some(c),
-                pause,
-                ..UserWorks::default()
-            };
-            let v = u.to_json(&s)["model"].clone();
+            let v = conn_view(&c, pause.as_ref(), &s);
             (v["host"].clone(), v["external"].clone())
         };
         let with = |p: PinnedAddr, external: Option<bool>| ModelConn {
@@ -766,7 +816,8 @@ mod tests {
             view(with(pinned("http", "localhost", 8080), None), None).1,
             json!(false)
         );
-        // пауза `vault_changed` — по «стал»
+        // пауза `vault_changed` этого подключения — по «стал»; другого (M8.10 §17.6г: «был» — не
+        // его адрес) — по закреплённому
         let changed = Pause {
             class: "vault_changed".into(),
             from: Some("http://192.168.1.20:8080/v1".into()),
@@ -776,9 +827,16 @@ mod tests {
         assert_eq!(
             view(
                 with(pinned("http", "192.168.1.20", 8080), Some(false)),
-                Some(changed)
+                Some(changed.clone())
             ),
             (json!("203.0.113.10"), json!(true))
+        );
+        assert_eq!(
+            view(
+                with(pinned("http", "192.168.1.21", 8080), Some(false)),
+                Some(changed)
+            ),
+            (json!("192.168.1.21:8080"), json!(false))
         );
         // пауза другого класса — по закреплённому
         assert_eq!(
@@ -791,15 +849,38 @@ mod tests {
         );
         // поля показа не хранятся: значение настройки (сравнение правки, аудит) — без них
         let u = UserWorks {
-            model: Some(with(pinned("http", "192.168.1.20", 8080), Some(false))),
+            models: UserModels::all_tasks(with(pinned("http", "192.168.1.20", 8080), Some(false))),
             ..UserWorks::default()
         };
-        let stored = u.value(WORKS_MODEL, &s);
+        let stored = &u.value(super::super::models::MODELS, &s)["list"][0];
         assert!(
             stored.get("host").is_none() && stored["external"] == json!(false),
             "{stored}"
         );
-        assert_eq!(u.to_json(&s)["model"]["host"], json!("192.168.1.20:8080"));
-        assert_eq!(UserWorks::default().to_json(&s)["model"], Value::Null);
+        assert_eq!(
+            u.models.to_json(None, &s)["list"][0]["host"],
+            json!("192.168.1.20:8080")
+        );
+        // M8.10 §17.6г: подключений в поле `works` ответа нет
+        assert!(u.to_json(&s).get("model").is_none());
+    }
+
+    /// M8.10 §17.6г: пауза любого класса, кроме `vault_changed`, касается всех подключений;
+    /// `vault_changed` — только того, чей закреплённый адрес — её «был».
+    #[test]
+    fn pause_concerns_connection() {
+        let c = |host: &str| ModelConn {
+            pinned: Some(pinned("http", host, 8080)),
+            ..conn()
+        };
+        assert!(pause_concerns(&pause(), &c("192.168.1.20")));
+        let changed = Pause {
+            class: "vault_changed".into(),
+            from: Some("http://192.168.1.20:8080/v1".into()),
+            to: Some("http://192.168.1.30:8080/v1".into()),
+            ..pause()
+        };
+        assert!(pause_concerns(&changed, &c("192.168.1.20")));
+        assert!(!pause_concerns(&changed, &c("192.168.1.21")));
     }
 }

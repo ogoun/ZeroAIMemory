@@ -15,10 +15,12 @@
 //!   `CallError::json`, затем в `result.json_errors` работы.
 //! - **Выполнение** ([`run_payload`]): окно ночи, «стоп до следующей ночи» по строкам журнала
 //!   **своего** запуска ([`RunKey`], столбец `work_calls.run`; решение координатора 77), второй
-//!   скан, подключение ([`super::conn::prepare`]), затем на **каждое** обращение: действующий
+//!   скан, подключение задачи вида ([`super::conn::prepare`]; M8.10 §17.6г — модель, назначенная
+//!   задаче вида, в момент вызова), затем на **каждое** обращение: действующий
 //!   режим вида и пауза (иначе `blocked` без запроса), пределы суток и месяца, слот фоновой
 //!   полосы (`max_parallel`; у пользователя — одно обращение, замок на весь пакет), аудит
-//!   `works.model.key_use` раз на запуск, вызов в отдельном потоке, строка журнала; повторы
+//!   `works.model.key_use {vault, host, model_id}` раз на запуск, вызов в отдельном потоке,
+//!   строка журнала; повторы
 //!   `rate`, `unavailable` и `timeout`, пауза `auth`/`not_found` ([`super::pause`]).
 //! - **Слоты** ([`super::slots`], M8.10 §3.1): фоновая полоса (`max_parallel`) — ночь, ручной
 //!   запуск, «Объяснить», проверка подключения работ; интерактивная (`preprocess_parallel`) —
@@ -844,7 +846,8 @@ impl Run<'_> {
                     None,
                     self.user,
                     "works.model.key_use",
-                    json!({"vault": format!("v:{}", self.p.conn.vault), "host": self.p.host}),
+                    json!({"vault": format!("v:{}", self.p.conn.vault), "host": self.p.host,
+                           "model_id": self.p.model_id}),
                 )
                 .await;
                 // ключ без следа в аудите наружу не уходит
@@ -930,9 +933,10 @@ impl Run<'_> {
     }
 }
 
-/// Выполняет пакет работы подключённой моделью (§6.2, §6.3 п. 7). Запроса нет вовсе (класс
-/// `blocked`, без паузы), если действующий режим вида не `model` (`[works] enabled = false`,
-/// режим `off`/`agent`, нет подключения, `model_access = "off"`, пауза) — и перед каждым
+/// Выполняет пакет работы подключённой моделью (§6.2, §6.3 п. 7; M8.10 §17.6г — моделью задачи
+/// вида). Запроса нет вовсе (класс `blocked`, без паузы), если действующий режим вида не `model`
+/// (`[works] enabled = false`, режим `off`/`agent`, модель задачи не выбрана, `model_access =
+/// "off"`, пауза) — и перед каждым
 /// обращением, а не только в начале; у ночи — вне её окна (`aborted`); после «стопа до следующей
 /// ночи» этого запуска (класс стопа); нулевой потолок и предел — `limit`. Второй скан
 /// выбрасывает элементы с находкой (`dropped`); после него пусто — запроса нет, `json = null`.
@@ -983,12 +987,12 @@ pub async fn run_payload(
         });
     }
     let items = u32::try_from(payload.items.len()).ok();
-    let p = match conn::prepare(ctx, user, &works, pause::SYSTEM, None).await {
+    let p = match conn::prepare(ctx, user, &works, kind, pause::SYSTEM, None).await {
         Ok(p) => p,
         Err(r) => {
             // имя не разрешилось — строка без отправки: три `unavailable` за запуск — стоп
             if r.error.class == CallClass::Unavailable
-                && let Some(c) = &works.model
+                && let Some(c) = works.model_for(kind).map(|m| &m.conn)
             {
                 let host = c.pinned.as_ref();
                 journal(

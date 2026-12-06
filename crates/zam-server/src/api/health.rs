@@ -130,6 +130,11 @@ pub const FEATURES: &[&str] = &[
     // (`GET/PATCH /admin/settings`), три положения пользователя `preprocess.enabled: true | false
     // | null`, поля `enabled_source` и `server_default`
     "preprocess_server_default",
+    // M8.10 §17.6г: локальные модели — список подключений `models` с моделью у каждой задачи в
+    // `GET/PATCH /auth/settings` и `/admin/users/{id}/settings`, `POST /models/test {id | conn,
+    // task}`, `model_id` и `model_name` у `GET /works/calls`; поля `works.model` и
+    // `preprocess.model` убраны (`PATCH` — 400), прежние подключения перенесены при старте
+    "local_models",
 ];
 
 /// Версии компонентов, которые узнаются один раз при старте (`AppState::components`).

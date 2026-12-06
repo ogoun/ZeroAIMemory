@@ -4,7 +4,8 @@
 //! исполнителя внутренних работ `works.*` ([`crate::works::settings`]), после аудита 0.0.21-m8 —
 //! пороги Rules `rules.warn_count` и `rules.warn_tokens` (предупреждение `rules_heavy`; число
 //! правил дайджеста — не меньше порога числа, [`UserFlags::rules_max`]), с M8.4 (§2, §11) —
-//! локальный препроцессинг запроса `preprocess.*` ([`crate::preprocess::settings`]).
+//! локальный препроцессинг запроса `preprocess.*` ([`crate::preprocess::settings`]), с M8.10
+//! (§17.6г) — подключения моделей и модель у каждой задачи `models` ([`crate::works::models`]).
 //!
 //! - Хранение — `system.db`, таблица `user_settings` (миграция 0007): настройка — часть учётной
 //!   записи, как пароль и токены, а не память; читается без открытия базы пользователя
@@ -22,30 +23,38 @@
 //!   `GET/PATCH /admin/users/{id}/settings` — администратор, любой пользователь.
 //! - `PATCH {hooks?: {<тип>: bool, …}, ideas?: {proactive?: bool, mode?: "review"|"propose"},
 //!   rules?: {warn_count?: int, warn_tokens?: int} (не целое — 400, вне диапазона — 422),
-//!   works?: {mode?, kinds?: {<вид>: режим | null}, model?: {…} | null, limits?: {…} | null,
-//!   check?: "on"|"off"}}`: неизвестный тип или поле, значение не того типа (в том числе `null`
-//!   там, где снимать нечего) и пустая правка — 400; строка `ideas.mode` не из `review |
-//!   propose` и строка режима или `works.check` не из своих значений — 422; `works.pause` — 400
-//!   (паузу пишет сервер); режим `model` без подключения или при `[works] model_access = "off"`,
-//!   пределы выше потолков `[works]`, неизвестная запись Vault подключения — 422. Подключение
-//!   (M7.3 §6.2 пп. 1, 6): протокол не `openai`, ключи сервера в `body_extra`, адрес записи Vault
-//!   с `userinfo`, `?` или `#`, `http` вне LAN, петля и свои адреса сервера без `[works]
-//!   allow_loopback`, вне LAN при `model_access = "lan"` — 422; адрес закрепляется (`pinned`),
-//!   вне LAN — `warnings: ["works_model_external: <хост>"]` и аудит `works.model.external`;
-//!   сохранение подключения (и без изменений) снимает паузу исполнителя любого класса. Ответ —
-//!   все настройки `{hooks: {…}, ideas: {proactive, mode}, works: {…}, warnings?}`. Аудит
-//!   `user.settings.update {key, from, to}` на каждое изменение (у `works.model` — без
-//!   `body_extra`). `PATCH`, сменивший действующий режим вида, зовёт снятие его открытых работ
+//!   works?: {mode?, kinds?: {<вид>: режим | null}, limits?: {…} | null, check?: "on"|"off"}}`:
+//!   неизвестный тип или поле, значение не того типа (в том числе `null` там, где снимать нечего)
+//!   и пустая правка — 400; строка `ideas.mode` не из `review | propose` и строка режима или
+//!   `works.check` не из своих значений — 422; `works.pause` — 400 (паузу пишет сервер);
+//!   `works.model` — 400 «поле заменено на models» (M8.10 §17.6г); режим `model` без модели
+//!   задачи вида или при `[works] model_access = "off"`, пределы выше потолков `[works]` — 422.
+//!   Ответ — все настройки `{hooks: {…}, ideas: {proactive, mode}, works: {…}, preprocess: {…},
+//!   models: {…}, warnings?}`. Аудит `user.settings.update {key, from, to}` на каждое изменение
+//!   (у `models` — записи списка без `body_extra`). `PATCH`, сменивший действующий режим вида (в
+//!   том числе правкой `models`), зовёт снятие его открытых работ
 //!   ([`crate::works::queue::on_mode_change`]).
-//! - `PATCH {preprocess?: {enabled?, model?, budget_ms?, max_steps?, out_tokens?,
-//!   min_prompt_chars?}}` (M8.4 §11): неизвестное поле и значение не того типа — 400, число вне
-//!   диапазона — 422; `model` — объект подключения с теми же проверками, что `works.model` (поле
-//!   ошибки — `preprocess.model.…`; изменённый адрес той же записи — 409 без паузы исполнителя,
-//!   вне LAN — `warnings: ["preprocess_model_external: <хост>"]` и аудит
-//!   `preprocess.model.external`), `null` — снять (подключение внутренних работ); `enabled: true`
-//!   без подключения (своего и `works.model`) или при `[works] model_access = "off"` — 422.
-//!   Значение, равное умолчанию, не хранится. Ответ — поле `preprocess` (значения, подключение
-//!   для показа, `effective {on, reason, conn}`).
+//! - `PATCH {models?: {add? | update? | remove?, for?}}` (M8.10 §17.6г п. 6): список подключений
+//!   пользователя (до 8; запись — подключение, `id` выдаёт сервер, `name` 1–60 символов,
+//!   уникально без учёта регистра) и назначения задачам `for: {<задача>: id | "new" | null}`
+//!   (`"new"` — подключение `add` этого же запроса). Одна операция над списком за запрос, не тот
+//!   тип, пустой `models` или `for` — 400; неизвестная задача или `id`, имя, больше 8 — 422.
+//!   Подключение (M7.3 §6.2 пп. 1, 6; поле ошибок — `models.<id|new>.<поле>`): протокол не
+//!   `openai | anthropic`, ключи сервера в `body_extra`, адрес записи Vault с `userinfo`, `?` или
+//!   `#`, `http` вне LAN, петля и свои адреса сервера без `[works] allow_loopback`, вне LAN при
+//!   `model_access = "lan"`, неизвестная запись Vault — 422; адрес закрепляется (`pinned`),
+//!   изменённый адрес той же записи — 409 с подтверждением `confirm_url` (у подключения
+//!   исполнителя — с паузой `vault_changed`), вне LAN — `warnings: ["models_external: <id>
+//!   <хост>"]` и аудит `models.external {id, host}`. Сохранение подключения исполнителя (и без
+//!   изменений) снимает паузу, которая его касается. Удаление подключения снимает его назначения
+//!   (п. 4). Правки списка — под замком `AppState::models_write`. Ответ — поле `models: {list,
+//!   for, tasks}` ([`UserModels::to_json`]).
+//! - `PATCH {preprocess?: {enabled?, budget_ms?, max_steps?, out_tokens?, min_prompt_chars?}}`
+//!   (M8.4 §11): неизвестное поле и значение не того типа — 400, число вне диапазона — 422;
+//!   `model` — 400 «поле заменено на models» (M8.10 §17.6г: подключение справки — модель задачи
+//!   `preprocess`); `enabled: true` без модели задачи `preprocess` или при `[works] model_access
+//!   = "off"` — 422. Значение, равное умолчанию, не хранится. Ответ — поле `preprocess`
+//!   (значения, `effective {on, reason, conn}`; `conn` — id подключения задачи `preprocess`).
 //! - Выбор, совпавший с действующим умолчанием, не сохраняется: такой пользователь пойдёт за
 //!   новым `[ideas] default_mode`, если администратор его сменит (как `hooks` — за `true`).
 //!   Переключение `ideas.mode` обратно на умолчание сервера удаляет сохранённую строку
@@ -83,6 +92,7 @@ use crate::config::{IdeasMode, ModelAccess, WorksMode, WorksSection};
 use crate::error::ApiError;
 use crate::works::egress;
 use crate::works::model::CallClass;
+use crate::works::models::{self, ModelTask, UserModel, UserModels};
 use crate::works::settings::{
     self as works_settings, BaseUrl, Limits, MAX_TOKENS_RANGE, MODEL_NAME_MAX, ModelAuth,
     ModelConn, TokenField, UserWorks, WORKS_CHECK, WORKS_KIND_PREFIX, WORKS_LIMITS, WORKS_MODE,
@@ -395,11 +405,20 @@ struct SettingsPatch {
     rules: Option<Map<String, Value>>,
     works: Option<Map<String, Value>>,
     preprocess: Option<Map<String, Value>>,
+    /// Подключения и назначения задачам (M8.10 §17.6г): разбор — [`parse_models`].
+    models: Option<Value>,
 }
 
-/// Правки из тела `PATCH`: `(ключ, значение)`. У `works.model` — вход как в теле (запись Vault по
-/// имени): подключение из него собирает [`resolve_model`].
-fn parse_patch(body: &Bytes) -> Result<Vec<(String, Value)>, ApiError> {
+/// Разобранное тело `PATCH`: правки ключей `user_settings` и правка списка подключений.
+#[derive(Debug, Clone, PartialEq, Default)]
+struct Patch {
+    edits: Vec<(String, Value)>,
+    models: Option<ModelsEdit>,
+}
+
+/// Правки из тела `PATCH`: `(ключ, значение)` и правка списка подключений `models` (подключение
+/// из входа собирает [`apply_models`]).
+fn parse_patch(body: &Bytes) -> Result<Patch, ApiError> {
     let req: SettingsPatch = parse_body(body)?;
     let hooks = req.hooks.unwrap_or_default();
     let ideas = req.ideas.unwrap_or_default();
@@ -411,15 +430,17 @@ fn parse_patch(body: &Bytes) -> Result<Vec<(String, Value)>, ApiError> {
         && works.is_empty()
         && rules.is_empty()
         && preprocess.is_empty()
+        && req.models.is_none()
     {
         return Err(ApiError::BadRequest(format!(
             "нужно поле hooks: {{{}: bool}}, ideas: {{proactive: bool, mode: review|propose}}, \
-             rules: {{warn_count, warn_tokens}}, works: {{mode, kinds, model, limits, check}} \
-             или preprocess: {{enabled, model, budget_ms, max_steps, out_tokens, \
-             min_prompt_chars}}",
+             rules: {{warn_count, warn_tokens}}, works: {{mode, kinds, limits, check}}, \
+             preprocess: {{enabled, budget_ms, max_steps, out_tokens, min_prompt_chars}} или \
+             models: {{add | update | remove, for}}",
             HOOK_KINDS.join("|")
         )));
     }
+    let models = req.models.map(parse_models).transpose()?;
     let mut out = Vec::with_capacity(hooks.len() + ideas.len() + works.len() + rules.len());
     parse_works(works, &mut out)?;
     parse_rules(rules, &mut out)?;
@@ -471,7 +492,339 @@ fn parse_patch(body: &Bytes) -> Result<Vec<(String, Value)>, ApiError> {
         };
         out.push((format!("{HOOKS_PREFIX}{k}"), Value::Bool(b)));
     }
-    Ok(out)
+    Ok(Patch {
+        edits: out,
+        models: models.filter(|m| *m != ModelsEdit::default()),
+    })
+}
+
+/// Отказ прежнему полю подключения (M8.10 §17.6г п. 6): `works.model`, `preprocess.model` — 400.
+fn replaced_by_models(field: &str) -> ApiError {
+    ApiError::BadRequest(format!(
+        "{field}: поле заменено на models — подключения и модель у каждой задачи (Локальные \
+         модели): models: {{add, update, remove, for}}"
+    ))
+}
+
+/// Операция над списком подключений `PATCH {models}` (M8.10 §17.6г п. 6) — одна за запрос.
+#[derive(Debug, Clone, PartialEq)]
+enum ModelsOp {
+    /// `add: {name, protocol, vault, model, …}`.
+    Add(Map<String, Value>),
+    /// `update: {id, name?, …поля подключения?, confirm_url?}`: id строкой (проверка — по списку)
+    /// и прочие поля.
+    Update(String, Map<String, Value>),
+    /// `remove: id`.
+    Remove(String),
+}
+
+/// Назначение задаче `models.for.<задача>`: подключение по id (строкой; проверка — по списку после
+/// операции), добавленное этим же запросом (`"new"`, **[решение исполнителя M8.10]**: id выдаёт
+/// сервер — иначе добавление и назначение шли бы двумя запросами) или «не выбрана» (`null`).
+#[derive(Debug, Clone, PartialEq)]
+enum Assign {
+    Id(String),
+    New,
+    Unset,
+}
+
+/// Правка списка подключений: операция и назначения задачам.
+#[derive(Debug, Clone, PartialEq, Default)]
+struct ModelsEdit {
+    op: Option<ModelsOp>,
+    assign: Vec<(ModelTask, Assign)>,
+}
+
+/// Значение «новое подключение» в `for` (то, что добавляет `add` этого запроса).
+const NEW_REF: &str = "new";
+
+/// Разбор `models` тела `PATCH` (§17.6г п. 6): не объект, пустой объект, неизвестное поле, больше
+/// одной операции (`add`, `update`, `remove`), операция или `for` не того типа (в том числе
+/// пустой `for`) — 400; неизвестная задача `for` — 422 (неизвестный `id` — 422 при применении,
+/// [`apply_models`]).
+fn parse_models(v: Value) -> Result<ModelsEdit, ApiError> {
+    let Value::Object(m) = v else {
+        return Err(ApiError::BadRequest(
+            "models: объект {add?, update?, remove?, for?}".into(),
+        ));
+    };
+    if m.is_empty() {
+        return Err(ApiError::BadRequest(
+            "models: пустой объект — нужна операция add, update, remove или назначения for".into(),
+        ));
+    }
+    let ops = ["add", "update", "remove"]
+        .iter()
+        .filter(|k| m.contains_key(**k))
+        .count();
+    if ops > 1 {
+        return Err(ApiError::BadRequest(
+            "models: одна операция над списком за запрос — add, update или remove".into(),
+        ));
+    }
+    let mut edit = ModelsEdit::default();
+    for (k, v) in m {
+        match k.as_str() {
+            "add" => {
+                let Value::Object(o) = v else {
+                    return Err(ApiError::BadRequest(
+                        "models.add: объект подключения {name, protocol, vault, model, …}".into(),
+                    ));
+                };
+                edit.op = Some(ModelsOp::Add(o));
+            }
+            "update" => {
+                let Value::Object(mut o) = v else {
+                    return Err(ApiError::BadRequest(
+                        "models.update: объект {id, name?, …поля подключения}".into(),
+                    ));
+                };
+                let Some(Value::String(id)) = o.remove("id") else {
+                    return Err(ApiError::BadRequest(
+                        "models.update.id: id подключения строкой".into(),
+                    ));
+                };
+                edit.op = Some(ModelsOp::Update(id, o));
+            }
+            "remove" => {
+                let Value::String(id) = v else {
+                    return Err(ApiError::BadRequest(
+                        "models.remove: id подключения строкой".into(),
+                    ));
+                };
+                edit.op = Some(ModelsOp::Remove(id));
+            }
+            "for" => {
+                let Value::Object(f) = v else {
+                    return Err(ApiError::BadRequest(
+                        "models.for: объект {<задача>: id | \"new\" | null}".into(),
+                    ));
+                };
+                if f.is_empty() {
+                    return Err(ApiError::BadRequest(
+                        "models.for: пустой объект — укажите задачу".into(),
+                    ));
+                }
+                for (task, a) in f {
+                    let Some(t) = ModelTask::parse(&task) else {
+                        return Err(ApiError::Unprocessable(format!(
+                            "models.for: неизвестная задача «{task}» — {}",
+                            ModelTask::names()
+                        )));
+                    };
+                    let a = match a {
+                        Value::Null => Assign::Unset,
+                        Value::String(s) if s == NEW_REF => Assign::New,
+                        Value::String(s) => Assign::Id(s),
+                        _ => {
+                            return Err(ApiError::BadRequest(format!(
+                                "models.for.{task}: id подключения, \"new\" или null"
+                            )));
+                        }
+                    };
+                    edit.assign.push((t, a));
+                }
+            }
+            _ => {
+                return Err(ApiError::BadRequest(format!(
+                    "models: неизвестное поле «{k}» — add, update, remove или for"
+                )));
+            }
+        }
+    }
+    Ok(edit)
+}
+
+/// Подключение списка по id строкой (`field` — для текста ошибки); нет такого (и id не id) — 422.
+fn find_model<'a>(
+    models: &'a UserModels,
+    raw: &str,
+    field: &str,
+) -> Result<&'a UserModel, ApiError> {
+    raw.trim()
+        .parse::<Id>()
+        .ok()
+        .and_then(|id| models.get(id))
+        .ok_or_else(|| {
+            ApiError::Unprocessable(format!("{field}: нет подключения «{raw}» в списке models"))
+        })
+}
+
+/// Имя подключения из входа (§17.6г п. 1): строка, 1–[`models::NAME_MAX`] символов после обрезки
+/// пробелов, уникальна у пользователя (кроме подключения `except`); нет (`None`) — 422 у
+/// добавления. Не строка — 400, длина и повтор — 422.
+fn model_name(
+    v: Option<Value>,
+    field: &str,
+    models: &UserModels,
+    except: Option<Id>,
+) -> Result<String, ApiError> {
+    let max = models::NAME_MAX;
+    let name = match v {
+        None => String::new(),
+        Some(Value::String(s)) => s.trim().to_string(),
+        Some(_) => {
+            return Err(ApiError::BadRequest(format!(
+                "{field}.name: имя подключения строкой"
+            )));
+        }
+    };
+    let n = name.chars().count();
+    if n == 0 || n > max {
+        return Err(ApiError::Unprocessable(format!(
+            "{field}.name: имя подключения, 1–{max} символов"
+        )));
+    }
+    if models.name_taken(&name, except) {
+        return Err(ApiError::Unprocessable(format!(
+            "{field}.name: подключение «{name}» уже есть — имя должно быть уникальным"
+        )));
+    }
+    Ok(name)
+}
+
+/// Вход подключения из сохранённого `m` (правка `update` поверх: поля, которых нет во входе, —
+/// прежние; запись Vault — `v:<id>`).
+fn conn_input(m: &ModelConn) -> Map<String, Value> {
+    let v = json!({
+        "protocol": m.protocol,
+        "vault": format!("v:{}", m.vault),
+        "model": m.model,
+        "auth": m.auth,
+        "max_tokens": m.max_tokens,
+        "token_field": m.token_field,
+        "body_extra": m.body_extra,
+    });
+    match v {
+        Value::Object(o) => o,
+        _ => Map::new(),
+    }
+}
+
+/// Итог правки списка: новый список, сохранённое подключение (`add` или `update` с полями
+/// подключения: id и хост, если адрес вне LAN) и снимает ли сохранение паузу исполнителя.
+struct ModelsApplied {
+    models: UserModels,
+    saved: Option<(Id, Option<String>)>,
+    clears_pause: bool,
+}
+
+/// Правка списка подключений (§17.6г пп. 1, 4, 6) поверх текущего `works.models`: `add` — не
+/// больше [`models::MODELS_MAX`], имя ([`model_name`]), подключение — те же проверки, что у
+/// прежнего `works.model` ([`resolve_model`], поле ошибок `models.new.…`), id выдаёт сервер;
+/// `update` — имя и (если есть) поля подключения поверх сохранённого (поле ошибок `models.<id>.…`,
+/// изменённый адрес той же записи Vault — 409 с подтверждением `confirm_url`, у подключения
+/// исполнителя — с паузой `vault_changed`, как у прежнего `works.model`); `remove` — с его
+/// назначениями (п. 4); затем назначения `for` (`"new"` — подключение этого `add`). Неизвестный
+/// `id` — 422. Ничего не пишет.
+///
+/// Пауза исполнителя (§6.2 п. 5) снимается сохранением подключения, которое после правки —
+/// подключение исполнителя (назначено видам работ), если пауза его касается
+/// ([`works_settings::pause_concerns`]: у `update` — по прежнему адресу, `vault_changed` «был»):
+/// сохранение только справочного подключения паузу не снимает, как прежнее своё
+/// `preprocess.model` **[решение исполнителя M8.10]**.
+async fn apply_models(
+    st: &AppState,
+    user: Id,
+    works: &UserWorks,
+    edit: ModelsEdit,
+    who: (&str, &str),
+) -> Result<ModelsApplied, ApiError> {
+    let mut list = works.models.clone();
+    let (mut added, mut saved, mut concern) = (None, None, None);
+    match edit.op {
+        Some(ModelsOp::Add(mut input)) => {
+            let field = "models.new";
+            if list.list.len() >= models::MODELS_MAX {
+                return Err(ApiError::Unprocessable(format!(
+                    "{field}: не больше {} подключений — удалите ненужное",
+                    models::MODELS_MAX
+                )));
+            }
+            let name = model_name(input.remove("name"), field, &list, None)?;
+            let slot = ConnSlot {
+                field,
+                current: None,
+                pause: None,
+                sets_pause: false,
+            };
+            let (conn, ext) = resolve_model(st, user, Value::Object(input), slot, who).await?;
+            let id = Id::new();
+            list.list.push(UserModel {
+                id,
+                name,
+                conn: conn.clone(),
+            });
+            added = Some(id);
+            saved = Some((id, ext));
+            concern = Some(conn);
+        }
+        Some(ModelsOp::Update(raw, mut fields)) => {
+            let old = find_model(&list, &raw, "models.update.id")?.clone();
+            let field = format!("models.{}", old.id);
+            let name = match fields.remove("name") {
+                Some(v) => Some(model_name(Some(v), &field, &list, Some(old.id))?),
+                None => None,
+            };
+            let conn = if fields.is_empty() {
+                // только имя: подключение не проверяется и паузу не снимает
+                None
+            } else {
+                let mut input = conn_input(&old.conn);
+                input.extend(fields);
+                let pause = works
+                    .pause
+                    .as_ref()
+                    .filter(|p| works_settings::pause_concerns(p, &old.conn));
+                let slot = ConnSlot {
+                    field: &field,
+                    current: Some(&old.conn),
+                    pause,
+                    sets_pause: list.executor(old.id),
+                };
+                Some(resolve_model(st, user, Value::Object(input), slot, who).await?)
+            };
+            if let Some(m) = list.list.iter_mut().find(|m| m.id == old.id) {
+                if let Some(n) = name {
+                    m.name = n;
+                }
+                if let Some((c, ext)) = conn {
+                    m.conn = c;
+                    saved = Some((old.id, ext));
+                    concern = Some(old.conn.clone());
+                }
+            }
+        }
+        Some(ModelsOp::Remove(raw)) => {
+            let id = find_model(&list, &raw, "models.remove")?.id;
+            list.remove(id);
+        }
+        None => {}
+    }
+    for (task, a) in edit.assign {
+        let field = format!("models.for.{}", task.as_str());
+        let id = match a {
+            Assign::Unset => None,
+            Assign::New => Some(added.ok_or_else(|| {
+                ApiError::Unprocessable(format!(
+                    "{field}: \"new\" — подключение, добавленное этим же запросом (models.add)"
+                ))
+            })?),
+            Assign::Id(raw) => Some(find_model(&list, &raw, &field)?.id),
+        };
+        list.assign(task, id);
+    }
+    let clears_pause = match (&saved, &concern, &works.pause) {
+        (Some((id, _)), Some(c), Some(p)) => {
+            list.executor(*id) && works_settings::pause_concerns(p, c)
+        }
+        _ => false,
+    };
+    Ok(ModelsApplied {
+        models: list,
+        saved,
+        clears_pause,
+    })
 }
 
 /// Правки порогов Rules `rules.warn_count` и `rules.warn_tokens` — в `out` ключами
@@ -505,9 +858,9 @@ fn parse_rules(rules: Map<String, Value>, out: &mut Vec<(String, Value)>) -> Res
 }
 
 /// Правки препроцессинга `preprocess.*` (M8.4 §11) — в `out` ключами `user_settings`:
-/// неизвестное поле, `enabled` не `bool`, `model` не объект и не `null`, число не целое (в том
-/// числе `null`) — 400, число вне диапазона — 422. Значение `preprocess.model` — вход без
-/// проверки (её делает [`resolve_model`]).
+/// неизвестное поле, `enabled` не `bool`, число не целое (в том числе `null`) — 400, число вне
+/// диапазона — 422; `model` — 400 «поле заменено на models» (M8.10 §17.6г: подключение справки —
+/// модель задачи `preprocess`).
 fn parse_preprocess(
     pre_edits: Map<String, Value>,
     out: &mut Vec<(String, Value)>,
@@ -523,23 +876,14 @@ fn parse_preprocess(
                 }
                 out.push((pre::PRE_ENABLED.to_string(), v));
             }
-            "model" => match v {
-                Value::Null | Value::Object(_) => out.push((pre::PRE_MODEL.to_string(), v)),
-                _ => {
-                    return Err(ApiError::BadRequest(
-                        "preprocess.model: объект подключения {protocol, vault, model, …} или \
-                         null (подключение внутренних работ)"
-                            .into(),
-                    ));
-                }
-            },
+            "model" => return Err(replaced_by_models(pre::PRE_MODEL)),
             _ => {
                 let Some((key, field, range, _)) =
                     pre::NUMBERS.iter().find(|(_, f, ..)| *f == k.as_str())
                 else {
                     return Err(ApiError::BadRequest(format!(
-                        "preprocess: неизвестное поле «{k}» — enabled, model, budget_ms, \
-                         max_steps, out_tokens или min_prompt_chars"
+                        "preprocess: неизвестное поле «{k}» — enabled, budget_ms, max_steps, \
+                         out_tokens или min_prompt_chars"
                     )));
                 };
                 let Some(n) = v.as_u64() else {
@@ -580,13 +924,13 @@ fn parse_mode(field: &str, v: &Value) -> Result<WorksMode, ApiError> {
     WorksMode::parse(s.trim()).ok_or_else(|| {
         ApiError::Unprocessable(format!(
             "{field}: off — работы нет, agent — работу делает агент в своей сессии, model — \
-             подключённая модель (works.model)"
+             модель задачи вида (models.for)"
         ))
     })
 }
 
-/// Правки `works` (M7.3 §6.1 п. 2) — в `out` ключами `user_settings`. Значение `works.model` — вход
-/// без проверки (её делает [`resolve_model`]); `works.pause` — 400: паузу пишет сервер.
+/// Правки `works` (M7.3 §6.1 п. 2) — в `out` ключами `user_settings`. `works.pause` — 400: паузу
+/// пишет сервер; `works.model` — 400 «поле заменено на models» (M8.10 §17.6г).
 fn parse_works(works: Map<String, Value>, out: &mut Vec<(String, Value)>) -> Result<(), ApiError> {
     for (k, v) in works {
         match k.as_str() {
@@ -624,15 +968,7 @@ fn parse_works(works: Map<String, Value>, out: &mut Vec<(String, Value)>) -> Res
                     out.push((key, value));
                 }
             }
-            "model" => match v {
-                Value::Null | Value::Object(_) => out.push((WORKS_MODEL.to_string(), v)),
-                _ => {
-                    return Err(ApiError::BadRequest(
-                        "works.model: объект подключения {protocol, vault, model, …} или null"
-                            .into(),
-                    ));
-                }
-            },
+            "model" => return Err(replaced_by_models(WORKS_MODEL)),
             "limits" => {
                 let value = match v {
                     Value::Null => Value::Null,
@@ -669,13 +1005,13 @@ fn parse_works(works: Map<String, Value>, out: &mut Vec<(String, Value)>) -> Res
             "pause" => {
                 return Err(ApiError::BadRequest(
                     "works.pause пишет только сервер (пауза исполнителя): её снимает сохранение \
-                     подключения works.model или успешная проверка подключения"
+                     подключения (models) или успешная проверка подключения"
                         .into(),
                 ));
             }
             _ => {
                 return Err(ApiError::BadRequest(format!(
-                    "works: неизвестное поле «{k}» — mode, kinds, model, limits или check"
+                    "works: неизвестное поле «{k}» — mode, kinds, limits или check"
                 )));
             }
         }
@@ -691,7 +1027,8 @@ struct LimitsInput {
     monthly_tokens: u64,
 }
 
-/// Вход `works.model` (§6.2 п. 1): запись личного Vault — имя или `v:<id>`.
+/// Вход подключения (§6.2 п. 1; M8.10 — `models.add`, `models.update`, `POST /models/test
+/// {conn}`): запись личного Vault — имя или `v:<id>`. Имя подключения `name` сюда не входит.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ModelInput {
@@ -721,31 +1058,29 @@ fn max_tokens_default() -> u32 {
     works_settings::MAX_TOKENS_DEFAULT
 }
 
-/// Подключение `works.model` из входа: форма, протокол (`openai` или `anthropic`; у `anthropic`
-/// поле предела — только `auto`, M7.6 §9.2 п. 1), пределы полей, `body_extra` без
-/// зарезервированных ключей протокола, запись личного Vault пользователя `user` по имени или
-/// `v:<id>` (хранится id) и её адрес (§6.2 пп. 1, 6): `data.url` (иначе `data.address`) без
-/// `userinfo`, `?` и `#`; `http` вне LAN, петля и свои адреса сервера без `[works]
-/// allow_loopback`, вне LAN при `model_access = "lan"`, имя без адресов — 422. Адрес
-/// закрепляется (`pinned`: схема, хост, порт, путь). Второе — хост, если адрес вне LAN
-/// (предупреждение `works_model_external`).
+/// Подключение из входа: форма, протокол (`openai` или `anthropic`; у `anthropic` поле предела —
+/// только `auto`, M7.6 §9.2 п. 1), пределы полей, `body_extra` без зарезервированных ключей
+/// протокола, запись личного Vault пользователя `user` по имени или `v:<id>` (хранится id) и её
+/// адрес (§6.2 пп. 1, 6): `data.url` (иначе `data.address`) без `userinfo`, `?` и `#`; `http` вне
+/// LAN, петля и свои адреса сервера без `[works] allow_loopback`, вне LAN при `model_access =
+/// "lan"`, имя без адресов — 422. Адрес закрепляется (`pinned`: схема, хост, порт, путь). Второе
+/// — хост, если адрес вне LAN (предупреждение `models_external`). Поле ошибок — `slot.field`
+/// (`models.new`, `models.<id>`).
 ///
-/// **Подтверждение адреса** (§6.2 п. 1; ревью r1 задачи 2, Important 1): та же запись Vault, а
-/// её адрес не совпал с закреплённым (или исполнитель на паузе `vault_changed`), — закрепляется
-/// только при `confirm_url`, равном текущему адресу записи («стал», который видел человек; вся
-/// нормализованная база). «Был → стал» — полные адреса; устаревшее «стал» паузы обновляется.
-/// Нет подтверждения или оно устарело — 409 `{code: vault_changed, was, now}`, ничего не
-/// записано, пауза `vault_changed` ставится (если её не было) и остаётся.
-///
-/// С M8.4 — и подключение препроцессинга `preprocess.model` ([`ConnSlot`]): те же проверки,
-/// поле ошибок — `preprocess.model.…`, изменённый адрес — 409 без паузы исполнителя.
+/// **Подтверждение адреса** (§6.2 п. 1; ревью r1 задачи 2, Important 1): та же запись Vault, что
+/// у сохранённого подключения `slot.current`, а её адрес не совпал с закреплённым (или исполнитель
+/// на паузе `vault_changed` этого подключения), — закрепляется только при `confirm_url`, равном
+/// текущему адресу записи («стал», который видел человек; вся нормализованная база). «Был → стал»
+/// — полные адреса; устаревшее «стал» паузы обновляется. Нет подтверждения или оно устарело — 409
+/// `{code: vault_changed, was, now}`, ничего не записано; у подключения исполнителя пауза
+/// `vault_changed` ставится (если её не было) и остаётся, у прочих — без паузы.
 async fn resolve_model(
     st: &AppState,
     user: Id,
     raw: Value,
     slot: ConnSlot<'_>,
     who: (&str, &str),
-) -> Result<(Value, Option<String>), ApiError> {
+) -> Result<(ModelConn, Option<String>), ApiError> {
     let field = slot.field;
     let input: ModelInput =
         serde_json::from_value(raw).map_err(|e| ApiError::BadRequest(format!("{field}: {e}")))?;
@@ -811,46 +1146,56 @@ async fn resolve_model(
         token_field: input.token_field,
         body_extra,
         pinned: Some(base),
-        // класс маршрута при закреплении — для показа без DNS (`works.model.external` ответа)
+        // класс маршрута при закреплении — для показа без DNS (`external` записи списка)
         external: Some(external.is_some()),
     };
-    Ok((json!(conn), external))
+    Ok((conn, external))
 }
 
-/// Сохраняемое подключение (M8.4): поле настроек для текстов ошибок, текущее подключение этого
-/// поля и пауза исполнителя (только у `works.model`: её ставит неподтверждённый адрес).
+/// Несохранённое подключение `POST /models/test {conn}` (M8.10 §17.6г п. 6): те же проверки
+/// входа и адреса, что у `models.add` (поле ошибок — `models.new.…`), без подтверждения адреса,
+/// паузы и записи; имя `name` входа не нужно и не проверяется. Не объект — 400.
+pub(crate) async fn resolve_unsaved(
+    st: &AppState,
+    user: Id,
+    raw: Value,
+    who: (&str, &str),
+) -> Result<ModelConn, ApiError> {
+    let Value::Object(mut input) = raw else {
+        return Err(ApiError::BadRequest(
+            "conn: объект подключения {protocol, vault, model, …}".into(),
+        ));
+    };
+    input.remove("name");
+    let slot = ConnSlot {
+        field: "models.new",
+        current: None,
+        pause: None,
+        sets_pause: false,
+    };
+    Ok(resolve_model(st, user, Value::Object(input), slot, who)
+        .await?
+        .0)
+}
+
+/// Сохраняемое подключение: поле для текстов ошибок, сохранённое подключение (у `update`; у
+/// добавления — нет), пауза исполнителя, которая его касается
+/// ([`works_settings::pause_concerns`]), и ставит ли неподтверждённый адрес паузу (у подключения
+/// исполнителя — да, как у прежнего `works.model`; у прочих — нет, как у прежнего своего
+/// `preprocess.model`).
 #[derive(Clone, Copy)]
 struct ConnSlot<'a> {
-    field: &'static str,
+    field: &'a str,
     current: Option<&'a ModelConn>,
     pause: Option<&'a works_settings::Pause>,
     sets_pause: bool,
 }
 
-impl<'a> ConnSlot<'a> {
-    fn works(w: &'a UserWorks) -> ConnSlot<'a> {
-        ConnSlot {
-            field: "works.model",
-            current: w.model.as_ref(),
-            pause: w.pause.as_ref(),
-            sets_pause: true,
-        }
-    }
-
-    fn preprocess(u: &'a UserPreprocess) -> ConnSlot<'a> {
-        ConnSlot {
-            field: "preprocess.model",
-            current: u.model.as_ref(),
-            pause: None,
-            sets_pause: false,
-        }
-    }
-}
-
 /// Подтверждение изменённого адреса (см. [`resolve_model`]): нужно, если сохраняется та же
 /// запись Vault, что у подключения, а её адрес `base` не совпал с закреплённым или исполнитель
-/// на паузе `vault_changed`. Новая запись Vault — новое подключение: подтверждение не нужно.
-/// Пауза `vault_changed` ставится только у `works.model` (`slot.sets_pause`).
+/// на паузе `vault_changed` этого подключения. Новая запись Vault — новое подключение:
+/// подтверждение не нужно. Пауза `vault_changed` ставится только у подключения исполнителя
+/// (`slot.sets_pause`).
 async fn confirm_address(
     st: &AppState,
     user: Id,
@@ -971,17 +1316,23 @@ fn check_limits(edits: &[(String, Value)], s: &WorksSection) -> Result<(), ApiEr
 }
 
 /// Правка, выбирающая режим `model` (общий или вида), — только при `[works] model_access` не
-/// `off` и с подключением после правки (§6.1 п. 2): иначе 422.
+/// `off` (§6.1 п. 2) и с моделью задачи каждого вида, который правка переводит в `model` (M8.10
+/// §17.6г п. 3: вид из `works.kinds` с `model`; при общем `works.mode = model` — виды без своего
+/// переопределения), после правки (`edits` — с ключом `models` этой же правки): иначе 422 с
+/// задачами без модели.
 fn check_model_mode(
     edits: &[(String, Value)],
     current: &UserWorks,
     s: &WorksSection,
 ) -> Result<(), ApiError> {
-    let sets_model = edits.iter().any(|(k, v)| {
-        (k == WORKS_MODE || k.starts_with(WORKS_KIND_PREFIX))
-            && v.as_str() == Some(WorksMode::Model.as_str())
-    });
-    if !sets_model {
+    let is_model = |v: &Value| v.as_str() == Some(WorksMode::Model.as_str());
+    let general = edits.iter().any(|(k, v)| k == WORKS_MODE && is_model(v));
+    let direct: Vec<WorkKind> = edits
+        .iter()
+        .filter(|(_, v)| is_model(v))
+        .filter_map(|(k, _)| k.strip_prefix(WORKS_KIND_PREFIX).and_then(WorkKind::parse))
+        .collect();
+    if !general && direct.is_empty() {
         return Ok(());
     }
     if s.model_access == ModelAccess::Off {
@@ -989,22 +1340,30 @@ fn check_model_mode(
             "works.mode: режим model выключен на сервере ([works] model_access = \"off\")".into(),
         ));
     }
-    if current.with_edits(edits).model.is_none() {
-        return Err(ApiError::Unprocessable(
-            "works.mode: режим model требует подключения works.model (запись личного Vault и \
-             модель)"
-                .into(),
-        ));
+    let after = current.with_edits(edits);
+    let missing: Vec<&str> = WorkKind::ALL
+        .iter()
+        .filter(|k| direct.contains(k) || (general && !after.kinds.contains_key(k)))
+        .filter(|k| after.model_for(**k).is_none())
+        .map(|k| ModelTask::of_kind(*k).as_str())
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
     }
-    Ok(())
+    Err(ApiError::Unprocessable(format!(
+        "works.mode: режим model требует модели задачи — не выбрана у {}: назначьте подключение \
+         в models.for (Локальные модели)",
+        missing.join(", ")
+    )))
 }
 
-/// Правка препроцессинга (M8.4 §11): после правки своё `preprocess.enabled = true` — нужны
-/// подключение (своё `preprocess.model` или `works.model`) и `[works] model_access` не `off`,
-/// иначе 422. Проверяется только у `PATCH` с ключами `preprocess.*`: правка `works.*`
-/// препроцессинг не блокирует (без подключения он просто не действует — `effective.reason`).
-/// «Как на сервере» (нет своей строки) — не ошибка и при включённом умолчании сервера (M8.10
-/// §17.5): иначе любая правка порога у пользователя без модели давала бы 422.
+/// Правка препроцессинга (M8.4 §11): после правки своё `preprocess.enabled = true` — нужны модель
+/// задачи `preprocess` (M8.10 §17.6г п. 3; после правки — `edits` с ключом `models` этой же
+/// правки) и `[works] model_access` не `off`, иначе 422. Проверяется только у `PATCH` с ключами
+/// `preprocess.*`: правка `works.*` и `models` справку не блокирует (без модели она просто не
+/// действует — `effective.reason`; удаление подключения — п. 4). «Как на сервере» (нет своей
+/// строки) — не ошибка и при включённом умолчании сервера (M8.10 §17.5): иначе любая правка
+/// порога у пользователя без модели давала бы 422.
 fn check_preprocess(
     edits: &[(String, Value)],
     pre_cur: &UserPreprocess,
@@ -1025,23 +1384,26 @@ fn check_preprocess(
                 .into(),
         ));
     }
-    if after.model.is_none() && works_cur.with_edits(edits).model.is_none() {
+    if works_cur
+        .with_edits(edits)
+        .models
+        .for_task(ModelTask::Preprocess)
+        .is_none()
+    {
         return Err(ApiError::Unprocessable(
-            "preprocess.enabled: нужно подключение модели — preprocess.model или подключение \
-             внутренних работ works.model (запись личного Vault и модель)"
+            "preprocess.enabled: нужна модель задачи «Справка к запросу агента» — назначьте \
+             подключение в models.for.preprocess (Локальные модели)"
                 .into(),
         ));
     }
     Ok(())
 }
 
-/// Значение для аудита: у `works.model` и `preprocess.model` — без `body_extra` (§6.1 п. 2: там
-/// особенности поставщика, им не место в журнале аудита).
-fn audit_value(key: &str, mut v: Value) -> Value {
-    if (key == WORKS_MODEL || key == pre::PRE_MODEL)
-        && let Some(o) = v.as_object_mut()
-    {
-        o.remove("body_extra");
+/// Значение для аудита: у `models` — записи списка без `body_extra` (§6.1 п. 2: там особенности
+/// поставщика, им не место в журнале аудита).
+fn audit_value(key: &str, v: Value) -> Value {
+    if key == models::MODELS {
+        return UserModels::audit_value(&v);
     }
     v
 }
@@ -1054,16 +1416,21 @@ async fn settings_json(st: &AppState, user: Id) -> Result<Value, ApiError> {
     let cfg = st.works();
     v["works"] = works.to_json(&cfg);
     v["preprocess"] = pre_u.to_json(&works, &cfg, st.preprocess_default());
+    v["models"] = works.models.to_json(works.pause.as_ref(), &cfg);
     Ok(v)
 }
 
 /// Сохраняет правки и пишет аудит каждого изменения. Правка сравнивается с действующим
 /// значением (нет строки — `true`, у `ideas.mode` и `works.mode` — умолчание сервера, у
-/// `works.check` — `on`, у прочих `works.*` — `null`): совпало — ни записи, ни аудита (fix round
-/// 1, I-2). `ideas.mode` и `works.mode`, равные умолчанию сервера, и `works.check = on` удаляют
-/// строку настройки (аудит — как у правки). Кэш — [`UserFlagsCache::invalidate`] (M6.6 §5.3):
-/// после записи, а у правки без изменений — после проверки пользователя. Правка, сменившая
-/// действующий режим вида работ, — [`crate::works::queue::on_mode_change`] со списком видов.
+/// `works.check` — `on`, у прочих `works.*` — `null`, у `models` — пустой список): совпало — ни
+/// записи, ни аудита (fix round 1, I-2). `ideas.mode` и `works.mode`, равные умолчанию сервера, и
+/// `works.check = on` удаляют строку настройки (аудит — как у правки); строка `models` не
+/// удаляется никогда (и пустая — признак переноса, M8.10 §17.6г п. 5). Кэш —
+/// [`UserFlagsCache::invalidate`] (M6.6 §5.3): после записи, а у правки без изменений — после
+/// проверки пользователя. Правка, сменившая действующий режим вида работ (в том числе правка
+/// `models`: удаление и переназначение подключения), — [`crate::works::queue::on_mode_change`]
+/// со списком видов. Правка `models` идёт под замком `AppState::models_write` (чтение, проверка
+/// подключения, запись).
 async fn apply(
     st: &AppState,
     actor: &str,
@@ -1071,32 +1438,29 @@ async fn apply(
     ip: &str,
     body: &Bytes,
 ) -> Result<Json<Value>, ApiError> {
-    let mut edits = parse_patch(body)?;
+    let Patch { mut edits, models } = parse_patch(body)?;
+    // правка списка подключений — чтение, проверка и запись под одним замком (M8.10 §17.6г)
+    let _models_lock = match &models {
+        Some(_) => Some(st.models_write.lock().await),
+        None => None,
+    };
     let current = user_flags(&st.system, user, st.cfg.ideas.default_mode).await?;
     let (pre_cur, works_cur) = pre::load(&st.system, user).await?;
     let works_cfg = &st.works();
-    // сохранение подключения снимает паузу любого класса (§6.2 п. 5); вне LAN — предупреждение
-    let (mut saved_model, mut external, mut pre_external) = (false, None, None);
-    for (k, v) in edits.iter_mut() {
-        if k == WORKS_MODEL && !v.is_null() {
-            let slot = ConnSlot::works(&works_cur);
-            let (conn, ext) = resolve_model(st, user, std::mem::take(v), slot, (actor, ip)).await?;
-            *v = conn;
-            saved_model = true;
-            external = ext;
-        } else if k == pre::PRE_MODEL && !v.is_null() {
-            // своё подключение препроцессинга (M8.4): паузы исполнителя не трогает
-            let slot = ConnSlot::preprocess(&pre_cur);
-            let (conn, ext) = resolve_model(st, user, std::mem::take(v), slot, (actor, ip)).await?;
-            *v = conn;
-            pre_external = ext;
-        }
+    // сохранение подключения снимает паузу, которая его касается (§6.2 п. 5); вне LAN —
+    // предупреждение
+    let (mut saved, mut clears_pause) = (None, false);
+    if let Some(m) = models {
+        let applied = apply_models(st, user, &works_cur, m, (actor, ip)).await?;
+        saved = applied.saved;
+        clears_pause = applied.clears_pause;
+        edits.push((models::MODELS.to_string(), applied.models.to_value()));
     }
     check_limits(&edits, works_cfg)?;
     check_model_mode(&edits, &works_cur, works_cfg)?;
     check_preprocess(&edits, &pre_cur, &works_cur, works_cfg)?;
     let value_of = |key: &str| {
-        if key.starts_with("works.") {
+        if key.starts_with("works.") || key == models::MODELS {
             works_cur.value(key, works_cfg)
         } else if key.starts_with(pre::PRE_PREFIX) {
             pre_cur.value(key)
@@ -1108,7 +1472,9 @@ async fn apply(
         .into_iter()
         .filter(|(key, v)| *v != value_of(key))
         .collect();
-    let works_touched = edits.iter().any(|(k, _)| k.starts_with("works."));
+    let works_touched = edits
+        .iter()
+        .any(|(k, _)| k.starts_with("works.") || k == models::MODELS);
     if !edits.is_empty() {
         // `ideas.mode` и `works.mode`, равные умолчанию сервера, и `works.check = on` не хранятся
         // (M6.5 §7, M7.3 §6.1 п. 2): правка на них снимает сохранённый выбор, и пользователь
@@ -1152,23 +1518,19 @@ async fn apply(
                     }),
                 )
                 .await?;
-            // подключение вне LAN (§6.2 п. 6): данные памяти уйдут за пределы локальной сети
-            let ext_audit = match key.as_str() {
-                WORKS_MODEL => external.as_ref().map(|h| ("works.model.external", h)),
-                pre::PRE_MODEL => pre_external
-                    .as_ref()
-                    .map(|h| ("preprocess.model.external", h)),
-                _ => None,
-            };
-            if let Some((action, host)) = ext_audit {
+            // подключение вне LAN (§6.2 п. 6; M8.10 §17.6г п. 1 — с id): данные памяти уйдут за
+            // пределы локальной сети
+            if key == models::MODELS
+                && let Some((id, Some(host))) = &saved
+            {
                 st.system
                     .audit(
                         actor,
                         Some(user),
-                        action,
+                        "models.external",
                         Some(&user.to_string()),
                         Some(ip),
-                        json!({ "host": host }),
+                        json!({"id": id, "host": host}),
                     )
                     .await?;
             }
@@ -1190,28 +1552,22 @@ async fn apply(
         // правка настроек — и способ самолечения кэша
         st.user_flags.invalidate(user);
     }
-    // и подключение без изменений: сохранение снимает паузу (у `vault_changed` сюда доходит
-    // только подтверждённое `confirm_url`, §6.2 п. 1); после снятия работ — пауза не режим вида
-    if saved_model {
+    // и подключение без изменений: сохранение подключения исполнителя снимает паузу, которая его
+    // касается (у `vault_changed` сюда доходит только подтверждённое `confirm_url`, §6.2 п. 1);
+    // после снятия работ — пауза не режим вида
+    if clears_pause {
         crate::works::pause::clear_pause(st, user, &works_cur, "save", actor, Some(ip)).await;
     }
     let mut out = settings_json(st, user).await?;
-    let mut warnings: Vec<String> = Vec::new();
-    if let Some(host) = external {
-        warnings.push(format!("works_model_external: {host}"));
-    }
-    if let Some(host) = pre_external {
-        warnings.push(format!("preprocess_model_external: {host}"));
-    }
-    if !warnings.is_empty() {
-        out["warnings"] = json!(warnings);
+    if let Some((id, Some(host))) = &saved {
+        out["warnings"] = json!([format!("models_external: {id} {host}")]);
     }
     Ok(Json(out))
 }
 
-/// После записи `works.*`: виды, у которых сменился действующий режим ([`UserWorks::effective`]
-/// до правки и по записанному), — [`crate::works::queue::on_mode_change`] (снятие их открытых
-/// работ, §6.1 п. 2).
+/// После записи `works.*` и `models`: виды, у которых сменился действующий режим
+/// ([`UserWorks::effective`] до правки и по записанному), — [`crate::works::queue::on_mode_change`]
+/// (снятие их открытых работ, §6.1 п. 2; M8.10 §17.6г п. 4 — и при удалении подключения).
 async fn notify_mode_change(st: &AppState, user: Id, before: &UserWorks) -> Result<(), ApiError> {
     let after = works_settings::load(&st.system, user).await?;
     let cfg = &st.works();
@@ -1308,7 +1664,8 @@ mod tests {
         let ok = parse_patch(&Bytes::from_static(
             br#"{"ideas":{"proactive":false},"hooks":{"prompt":true}}"#,
         ))
-        .unwrap();
+        .unwrap()
+        .edits;
         assert_eq!(
             ok,
             vec![
@@ -1320,9 +1677,13 @@ mod tests {
 
     #[test]
     fn patch_validation() {
-        let ok = parse_patch(&Bytes::from_static(br#"{"hooks":{"prompt":false}}"#)).unwrap();
+        let ok = parse_patch(&Bytes::from_static(br#"{"hooks":{"prompt":false}}"#))
+            .unwrap()
+            .edits;
         assert_eq!(ok, vec![("hooks.prompt".to_string(), Value::Bool(false))]);
-        let ok = parse_patch(&Bytes::from_static(br#"{"hooks":{"file_context":false}}"#)).unwrap();
+        let ok = parse_patch(&Bytes::from_static(br#"{"hooks":{"file_context":false}}"#))
+            .unwrap()
+            .edits;
         assert_eq!(
             ok,
             vec![("hooks.file_context".to_string(), Value::Bool(false))]
@@ -1349,7 +1710,8 @@ mod tests {
         let mut ok = parse_patch(&Bytes::from_static(
             br#"{"ideas":{"proactive":true,"mode":" propose "}}"#,
         ))
-        .unwrap();
+        .unwrap()
+        .edits;
         ok.sort_by(|a, b| a.0.cmp(&b.0));
         assert_eq!(
             ok,
@@ -1387,7 +1749,133 @@ mod tests {
 
     /// Правки `preprocess.*` из тела `PATCH`.
     fn pre_edits(body: &str) -> Vec<(String, Value)> {
-        parse_patch(&Bytes::from(body.to_string())).unwrap()
+        parse_patch(&Bytes::from(body.to_string())).unwrap().edits
+    }
+
+    fn conn() -> ModelConn {
+        ModelConn {
+            protocol: "openai".into(),
+            vault: Id::new(),
+            model: "qwen".into(),
+            auth: ModelAuth::Key,
+            max_tokens: works_settings::MAX_TOKENS_DEFAULT,
+            token_field: TokenField::Auto,
+            body_extra: Map::new(),
+            pinned: None,
+            external: None,
+        }
+    }
+
+    /// M8.10 §17.6г п. 6: разбор `models` — операция и назначения (`"new"`, `null`); пустой или не
+    /// объект, две операции, не тот тип, пустой `for` — 400; неизвестная задача — 422; прежние
+    /// поля `works.model` и `preprocess.model` (и `null`) — 400 «поле заменено на models».
+    #[test]
+    fn patch_models_parse() {
+        let p = parse_patch(&Bytes::from_static(
+            br#"{"models":{"add":{"name":"A","vault":"lan","model":"q"},
+                           "for":{"tidy":null,"explain":"new"}}}"#,
+        ))
+        .unwrap();
+        assert!(p.edits.is_empty());
+        let m = p.models.unwrap();
+        let Some(ModelsOp::Add(o)) = &m.op else {
+            panic!("{m:?}");
+        };
+        assert_eq!(o["name"], json!("A"));
+        let mut assign = m.assign.clone();
+        assign.sort_by_key(|(t, _)| t.as_str());
+        assert_eq!(
+            assign,
+            vec![
+                (ModelTask::Explain, Assign::New),
+                (ModelTask::Tidy, Assign::Unset)
+            ]
+        );
+        let p = parse_patch(&Bytes::from_static(
+            br#"{"models":{"update":{"id":"x1","name":"B"}},"works":{"mode":"agent"}}"#,
+        ))
+        .unwrap();
+        assert_eq!(p.edits, vec![(WORKS_MODE.to_string(), json!("agent"))]);
+        let Some(ModelsOp::Update(id, rest)) = p.models.unwrap().op else {
+            panic!("update");
+        };
+        assert_eq!((id.as_str(), rest.len()), ("x1", 1));
+        let p = parse_patch(&Bytes::from_static(
+            br#"{"models":{"remove":"x2","for":{"preprocess":"x3"}}}"#,
+        ))
+        .unwrap();
+        assert_eq!(
+            p.models,
+            Some(ModelsEdit {
+                op: Some(ModelsOp::Remove("x2".into())),
+                assign: vec![(ModelTask::Preprocess, Assign::Id("x3".into()))],
+            })
+        );
+        for bad in [
+            r#"{"models":[]}"#,
+            r#"{"models":{}}"#,
+            r#"{"models":{"add":{},"remove":"x"}}"#,
+            r#"{"models":{"add":"x"}}"#,
+            r#"{"models":{"update":{"name":"a"}}}"#,
+            r#"{"models":{"update":{"id":1}}}"#,
+            r#"{"models":{"remove":1}}"#,
+            r#"{"models":{"for":{}}}"#,
+            r#"{"models":{"for":[]}}"#,
+            r#"{"models":{"for":{"explain":1}}}"#,
+            r#"{"models":{"list":[]}}"#,
+        ] {
+            let e = parse_patch(&Bytes::from(bad.to_string())).unwrap_err();
+            assert!(matches!(e, ApiError::BadRequest(_)), "{bad}: {e:?}");
+        }
+        let e = parse_patch(&Bytes::from_static(
+            br#"{"models":{"for":{"summary":null}}}"#,
+        ))
+        .unwrap_err();
+        assert!(matches!(e, ApiError::Unprocessable(_)), "{e:?}");
+        for bad in [
+            r#"{"works":{"model":null}}"#,
+            r#"{"works":{"model":{"vault":"lan","model":"q"}}}"#,
+            r#"{"preprocess":{"model":null}}"#,
+            r#"{"preprocess":{"model":{"vault":"lan","model":"q"}}}"#,
+        ] {
+            let e = parse_patch(&Bytes::from(bad.to_string())).unwrap_err();
+            let ApiError::BadRequest(m) = &e else {
+                panic!("{bad}: {e:?}");
+            };
+            assert!(m.contains("поле заменено на models"), "{bad}: {m}");
+        }
+    }
+
+    /// M8.10 §17.6г п. 3: режим `model` — только у видов с моделью своей задачи (после правки,
+    /// в том числе правки `models` этого же запроса); общий режим `model` проверяет виды без
+    /// своего переопределения.
+    #[test]
+    fn model_mode_needs_task_model() {
+        let s = WorksSection::default();
+        let mut w = UserWorks::default();
+        w.models = UserModels::all_tasks(conn());
+        w.models.assign(ModelTask::Tidy, None);
+        let kind = |k: &str, m: &str| (format!("{WORKS_KIND_PREFIX}{k}"), json!(m));
+        assert!(check_model_mode(&[kind("probes", "model")], &w, &s).is_ok());
+        let e = check_model_mode(&[kind("tidy", "model")], &w, &s).unwrap_err();
+        let ApiError::Unprocessable(m) = &e else {
+            panic!("{e:?}");
+        };
+        assert!(m.contains("tidy") && !m.contains("probes"), "{m}");
+        let general = (WORKS_MODE.to_string(), json!("model"));
+        assert!(check_model_mode(std::slice::from_ref(&general), &w, &s).is_err());
+        // у `tidy` своё переопределение — общий `model` его не касается
+        let mut own = w.clone();
+        own.kinds.insert(WorkKind::Tidy, WorksMode::Agent);
+        assert!(check_model_mode(std::slice::from_ref(&general), &own, &s).is_ok());
+        // назначение этой же правкой
+        let mut fixed = w.models.clone();
+        fixed.assign(ModelTask::Tidy, Some(fixed.list[0].id));
+        let edits = vec![
+            kind("tidy", "model"),
+            (models::MODELS.to_string(), fixed.to_value()),
+        ];
+        assert!(check_model_mode(&edits, &w, &s).is_ok());
     }
 
     /// M8.10 §17.5: `enabled: null` — «как на сервере»: правка `null`, своё положение снимается
@@ -1502,6 +1990,20 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(e, ApiError::Unprocessable(_)), "{e:?}");
+        // M8.10 §17.6г п. 3: нужна модель задачи `preprocess` — у других задач не считается;
+        // назначение этой же правкой — считается
+        let mut works_only = UserWorks {
+            models: UserModels::all_tasks(conn()),
+            ..UserWorks::default()
+        };
+        works_only.models.assign(ModelTask::Preprocess, None);
+        let on = pre_edits(r#"{"preprocess":{"enabled":true}}"#);
+        assert!(check_preprocess(&on, &none, &works_only, &s).is_err());
+        let mut fixed = works_only.models.clone();
+        fixed.assign(ModelTask::Preprocess, Some(fixed.list[0].id));
+        let mut with_models = on.clone();
+        with_models.push((models::MODELS.to_string(), fixed.to_value()));
+        assert!(check_preprocess(&with_models, &none, &works_only, &s).is_ok());
     }
 
     /// M8.10 §17.5: поле `preprocess` ответа настроек — `enabled` действующее, `enabled_source`

@@ -445,7 +445,8 @@ pub(super) async fn run(
     };
     let cfg = st.works();
     let eff = pre::effective(&u, &w, &cfg, server_default);
-    let (Some(conn), Some(source)) = (eff.conn.clone(), eff.source) else {
+    // M8.10 §17.6г: подключение задачи `preprocess` — в момент вызова
+    let Some(model_conn) = eff.model.clone() else {
         let why = eff.reason.unwrap_or(pre::OFF_SETTING);
         return Deep::quiet(Outcome::Off, Some(format!("{WARN_OFF}: {why}")));
     };
@@ -463,7 +464,7 @@ pub(super) async fn run(
     let started = Instant::now();
     let mut summary = RunSummary {
         prompt: RunSummary::prompt_head(prompt),
-        conn: source.as_str().to_string(),
+        conn: model_conn.id.to_string(),
         ..RunSummary::default()
     };
     let db = match st.users.get(user).await {
@@ -505,8 +506,8 @@ pub(super) async fn run(
         WorksModel::open(
             &ctx,
             user,
-            &conn,
-            source,
+            &model_conn,
+            eff.executor,
             w.clone(),
             db.clone(),
             Duration::from_millis(limit)
@@ -648,6 +649,7 @@ pub(super) async fn run(
         Some("below_threshold".into())
     };
     summary.total_ms = started.elapsed().as_millis() as u64;
+    let conn = &model_conn.conn;
     let (host, model_name, external) = match &model {
         Some(m) => (m.host().to_string(), m.model().to_string(), m.external()),
         None => (

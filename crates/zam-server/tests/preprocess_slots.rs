@@ -1,6 +1,7 @@
 //! Слот модели препроцессинга (M8.10, спецификация `docs/specs/2026-12-05-m8.10-after-0.0.33.md`
 //! §3): подставная OpenAI-совместимая модель (`common::mock_model`, `127.0.0.1`, `[works]
-//! allow_loopback = true`), поиск FTS-only, подключение внутренних работ (`conn: works`).
+//! allow_loopback = true`), поиск FTS-only, одно подключение у всех задач (M8.10 §17.6г: и у
+//! справки, и у видов работ).
 //!
 //! - справка к запросу не ждёт ручной запуск: у неё своя, интерактивная полоса слотов;
 //! - интерактивная полоса занята (`preprocess_parallel = 1`) или сервер модели занят до своей
@@ -18,6 +19,7 @@ use std::time::{Duration, Instant};
 use axum::http::{Method, StatusCode};
 use common::api::{Api, api, ok};
 use common::mock_model::{Gate, MockModel, MockReply};
+use common::models;
 use serde_json::{Value, json};
 use zam_core::Id;
 use zam_server::app::AppState;
@@ -29,7 +31,6 @@ use zam_store::works::WorkKind;
 
 const SETTINGS: &str = "/api/v1/auth/settings";
 const RECALL: &str = "/api/v1/recall";
-const PRE_TEST: &str = "/api/v1/preprocess/model/test";
 const CALLS: &str = "/api/v1/works/calls";
 const PROMPT: &str = "квазарус сборкарус кэшрус каталогус";
 const NOTE: &str = "# Квазарус\n\nСборкарус квазарус идёт в каталоге target/q1. Кэшрус квазарус \
@@ -83,18 +84,20 @@ async fn connect(a: &Api, m: &MockModel) {
         )
         .await;
     ok(&r, StatusCode::CREATED);
+    let conn = json!({"protocol": "openai", "vault": "llm", "model": "mock-model"});
     let r = a
         .adm(
             Method::PATCH,
             SETTINGS,
-            Some(json!({"works": {
-                "model": {"protocol": "openai", "vault": "llm", "model": "mock-model"},
-                "mode": "model",
-            }})),
+            Some(models::with(
+                models::add_all(&conn),
+                json!({"works": {"mode": "model"}}),
+            )),
             None,
         )
         .await;
     ok(&r, StatusCode::OK);
+    let id = models::first_id(&r.json()).unwrap();
     let r = a
         .adm(
             Method::PATCH,
@@ -106,7 +109,7 @@ async fn connect(a: &Api, m: &MockModel) {
     ok(&r, StatusCode::OK);
     assert_eq!(
         r.json()["preprocess"]["effective"],
-        json!({"on": true, "reason": null, "conn": "works"}),
+        json!({"on": true, "reason": null, "conn": id}),
         "{}",
         r.text()
     );
@@ -254,9 +257,9 @@ async fn deep_not_blocked_by_manual_run() {
     let m = MockModel::start();
     connect(&a, &m).await;
     memory(&a).await;
-    // ёмкость точки — проверкой подключения препроцессинга (интерактивная полоса)
+    // ёмкость точки — проверкой подключения задачи справки (интерактивная полоса)
     m.set_total_slots(2);
-    let r = a.adm(Method::POST, PRE_TEST, None, None).await;
+    let r = models::test(&a, "preprocess", None).await;
     ok(&r, StatusCode::OK);
     assert_eq!(r.json()["total_slots"], 2, "{}", r.text());
     let gate = Gate::new();
@@ -316,7 +319,7 @@ async fn fail_fast_single_slot_known() {
     connect(&a, &m).await;
     memory(&a).await;
     m.set_total_slots(1);
-    let r = a.adm(Method::POST, PRE_TEST, None, None).await;
+    let r = models::test(&a, "preprocess", None).await;
     ok(&r, StatusCode::OK);
     assert_eq!(
         (r.json()["ok"].clone(), r.json()["total_slots"].clone()),

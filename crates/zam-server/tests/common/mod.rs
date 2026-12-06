@@ -9,6 +9,7 @@ pub mod fake_github;
 pub mod heavy;
 pub mod ml;
 pub mod mock_model;
+pub mod models;
 pub mod process;
 pub mod qdrant;
 pub mod read;

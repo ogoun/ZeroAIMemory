@@ -7,18 +7,19 @@
 //!   аудит `{from, to}`: токен, поправивший `data.url`, не уведёт пакеты и ключ), маршрут по
 //!   политике `[works]` (запрет — пауза `blocked`; имя не разрешилось — `unavailable` без
 //!   паузы), ключ.
-//! - [`test_connection`] — `POST /works/model/test`: фиксированный запрос без данных памяти
+//! - [`test_with`] — `POST /models/test` (M8.10 §17.6г): фиксированный запрос без данных памяти
 //!   протоколом подключения (M7.6 §9.2 п. 5), строка журнала `kind = test`, размышления
-//!   распознаются (подсказка — по протоколу), успешная проверка снимает паузу (кроме
-//!   `vault_changed`).
-//! - С M8.4 (локальный препроцессинг запроса, `crate::preprocess`) — своё подключение
-//!   `preprocess.model`: [`prepare_conn`] и [`test_with`] без паузы исполнителя — отказ до
+//!   распознаются (подсказка — по протоколу); у подключения исполнителя успешная проверка снимает
+//!   паузу (кроме `vault_changed`).
+//! - Подключение не исполнителя (только справка, несохранённое; с M8.4 — прежнее своё
+//!   `preprocess.model`): [`prepare_conn`] и [`test_with`] без паузы исполнителя — отказ до
 //!   отправки (запись Vault, адрес изменён, запрет политикой) запрос не отправляет, но
-//!   `works.pause` не ставит: подключение не исполнителя **[решение исполнителя M8.4]**.
-//! - С M8.10 (§3.1) проверка берёт слот своей полосы ([`Lane`]): `POST /works/model/test` —
-//!   фоновой, `POST /preprocess/model/test` — интерактивной (проверяет путь справки); обе
-//!   сообщают ёмкость сервера модели `total_slots` ([`super::props::refresh`]) **[решение
-//!   исполнителя M8.10]**.
+//!   `works.pause` не ставит **[решение исполнителя M8.4]**.
+//! - С M8.10 (§3.1) проверка берёт слот полосы своей задачи ([`Lane`]): у справки —
+//!   интерактивной (проверяет путь справки), у видов работ — фоновой; сообщает ёмкость сервера
+//!   модели `total_slots` ([`super::props::refresh`]) **[решение исполнителя M8.10]**.
+//! - Аудит ключа `works.model.key_use` — с id подключения `model_id` (M8.10 §17.6г п. 1; у
+//!   проверки несохранённого — `null`).
 
 use std::time::Duration;
 
@@ -34,8 +35,9 @@ use super::exec::{
 use super::model::{CallClass, CallError, ChatMessage, ModelConn, Protocol};
 use super::night::NightCtx;
 use super::pause;
-use super::settings::{self, ModelAuth, UserWorks};
+use super::settings::{self, ModelAuth, UserWorks, pause_concerns};
 use super::slots::Lane;
+use zam_store::works::WorkKind;
 
 /// Срок проверки подключения — не дольше этого (и не дольше `call_timeout_s`): 10 мин — запас на
 /// холодную загрузку весов локальной модели в GPU (M8.9 T11). Повтора по сроку у проверки нет.
@@ -76,6 +78,9 @@ pub(crate) fn internal(what: &str, e: impl std::fmt::Display) -> Refusal {
 /// Подключение, готовое к обращениям: настройки, проверенный маршрут, ключ (у `auth = "key"`).
 pub struct Prepared {
     pub conn: ModelConn,
+    /// Id подключения списка пользователя (M8.10 §17.6г; у несохранённого — `None`): аудит
+    /// `works.model.key_use`.
+    pub model_id: Option<Id>,
     pub route: Route,
     /// Хост для журнала и аудита (без пути).
     pub host: String,
@@ -98,6 +103,7 @@ impl Prepared {
     pub(crate) fn with_conn(&self, conn: ModelConn) -> Prepared {
         Prepared {
             conn,
+            model_id: self.model_id,
             route: self.route.clone(),
             host: self.host.clone(),
             key: self.key.clone(),
@@ -120,6 +126,7 @@ impl Prepared {
                 pinned: None,
                 external: Some(route.external),
             },
+            model_id: None,
             host: format!("{}:{}", route.base.host, route.base.port),
             route,
             key: None,
@@ -168,31 +175,34 @@ fn header_key(plain: &str) -> Option<String> {
     ok.then(|| k.to_string())
 }
 
-/// Подключение пользователя к обращению (§6.2 пп. 1, 6) — перед каждым пакетом и проверкой
-/// (см. модуль). Пауза ставится здесь: запрос не отправляется. `who` — кто действует (аудит
-/// паузы).
+/// Подключение задачи вида `kind` к обращению работы (§6.2 пп. 1, 6; M8.10 §17.6г — модель
+/// задачи вида) — перед каждым пакетом (см. модуль). Пауза ставится здесь: запрос не
+/// отправляется. `who` — кто действует (аудит паузы).
 pub async fn prepare(
     ctx: &NightCtx,
     user: Id,
     works: &UserWorks,
+    kind: WorkKind,
     actor: &str,
     ip: Option<&str>,
 ) -> Result<Prepared, Refusal> {
-    let Some(conn) = works.model.as_ref() else {
+    let Some(m) = works.model_for(kind) else {
         return Err(Refusal::new(
             CallClass::Blocked,
-            "нет подключения works.model",
+            "модель задачи не выбрана (Локальные модели)",
         ));
     };
-    prepare_conn(ctx, user, conn, Some((actor, ip))).await
+    prepare_conn(ctx, user, &m.conn, Some(m.id), Some((actor, ip))).await
 }
 
-/// [`prepare`] подключения `conn`: `who` есть — отказ ставит паузу исполнителя (`works.model`),
-/// `None` — своё подключение препроцессинга (M8.4): отказ без паузы.
+/// [`prepare`] подключения `conn` (`model_id` — его id в списке пользователя): `who` есть —
+/// отказ ставит паузу исполнителя (подключение исполнителя), `None` — подключение не исполнителя
+/// (только справка, несохранённое): отказ без паузы.
 pub async fn prepare_conn(
     ctx: &NightCtx,
     user: Id,
     conn: &ModelConn,
+    model_id: Option<Id>,
     who: Option<(&str, Option<&str>)>,
 ) -> Result<Prepared, Refusal> {
     let st = ctx.st();
@@ -321,6 +331,7 @@ pub async fn prepare_conn(
     let host = egress::host_label(&route.base);
     Ok(Prepared {
         conn,
+        model_id,
         route,
         host,
         key,
@@ -410,8 +421,6 @@ impl TestOutcome {
 pub enum TestRefusal {
     /// `[works] enabled = false` или `model_access = "off"` — 409.
     Disabled(&'static str),
-    /// Нет подключения `works.model` — 422.
-    NoConnection,
     /// Пауза `vault_changed` (или адрес изменён сейчас) — 409 «был → стал».
     VaultChanged { was: String, now: String },
     /// У пользователя идёт обращение к модели — 409.
@@ -473,38 +482,41 @@ fn bad_json_hint(p: Protocol) -> &'static str {
 pub const TEST_SYSTEM: &str = "Ты — проверка подключения. Ответь одним JSON-объектом.";
 pub const TEST_USER: &str = "ответь JSON {\"ok\": true}";
 
-/// Проверка подключения (§6.2 п. 9): фиксированный запрос без данных памяти; строка журнала
-/// `kind = test`; на паузе `vault_changed` (и при изменённом адресе) — без обращения;
-/// распознаёт размышления и советует `body_extra`; успешная — снимает паузу (кроме
-/// `vault_changed`). Сбой с ответом (`auth`, …) — `ok: false` с классом и подсказкой (у `auth`,
-/// `not_found` — и пауза). `actor`, `ip` — кто проверяет (аудит).
-pub async fn test_connection(
-    ctx: &NightCtx,
-    user: Id,
-    actor: &str,
-    ip: Option<&str>,
-) -> Result<TestOutcome, TestRefusal> {
-    test_with(ctx, user, None, Lane::Background, actor, ip).await
+/// Что проверяется (M8.10 §17.6г, `POST /models/test`): подключение, его id в списке (у
+/// несохранённого — `None`) и подключение ли исполнителя (назначено видам работ: пауза
+/// читается, ставится и снимается).
+#[derive(Debug, Clone)]
+pub struct TestConn {
+    pub conn: ModelConn,
+    pub id: Option<Id>,
+    pub executor: bool,
 }
 
-/// Проверка подключения: `own = None` — `works.model` исполнителя ([`test_connection`]: пауза
-/// читается, ставится и снимается); `Some(conn)` — своё подключение препроцессинга (M8.4,
-/// `POST /preprocess/model/test`): те же отказы, пределы, слот, аудит `key_use` и строка журнала
-/// `kind = test`, но пауза исполнителя не читается и не трогается, изменённый адрес — 409 «был →
-/// стал» без паузы. `lane` — полоса слота (M8.10 §3.1): у работ — фоновая, у препроцессинга —
-/// интерактивная. Вместе с запросом — `/props` сервера модели (после аудита `key_use`):
-/// `total_slots` ответа и кэш ёмкости точки.
+/// Проверка подключения (§6.2 п. 9): фиксированный запрос без данных памяти; строка журнала
+/// `kind = test`; распознаёт размышления и советует `body_extra`. У подключения исполнителя
+/// (`t.executor`) — на паузе `vault_changed` этого подключения (и при изменённом адресе) — без
+/// обращения, 409 «был → стал»; сбой `auth`, `not_found` — пауза; успешная — снимает паузу,
+/// которая его касается ([`pause_concerns`]; кроме `vault_changed`). У прочих (только справка,
+/// несохранённое) — те же отказы, пределы, слот, аудит `key_use` и строка журнала, но пауза
+/// исполнителя не читается и не трогается, изменённый адрес — 409 «был → стал» без паузы. `lane`
+/// — полоса слота (M8.10 §3.1): у справки — интерактивная, у видов работ — фоновая. Вместе с
+/// запросом — `/props` сервера модели (после аудита `key_use`): `total_slots` ответа и кэш ёмкости
+/// точки. `actor`, `ip` — кто проверяет (аудит).
 pub async fn test_with(
     ctx: &NightCtx,
     user: Id,
-    own: Option<ModelConn>,
+    t: TestConn,
     lane: Lane,
     actor: &str,
     ip: Option<&str>,
 ) -> Result<TestOutcome, TestRefusal> {
     let st = ctx.st();
     let cfg = &st.works();
-    let paused_mode = own.is_none();
+    let TestConn {
+        conn,
+        id: model_id,
+        executor: paused_mode,
+    } = t;
     if !cfg.enabled {
         return Err(TestRefusal::Disabled(
             "внутренние работы выключены ([works] enabled = false)",
@@ -523,19 +535,11 @@ pub async fn test_with(
         Ok(w) => w,
         Err(e) => return Ok(TestOutcome::refused(internal("настройки исполнителя", e))),
     };
-    let Some(conn) = own.or_else(|| works.model.clone()) else {
-        return Err(TestRefusal::NoConnection);
-    };
-    if let Some(p) = works
-        .pause
-        .as_ref()
-        .filter(|p| paused_mode && p.class == CallClass::VaultChanged.as_str())
-    {
+    if let Some(p) = works.pause.as_ref().filter(|p| {
+        paused_mode && p.class == CallClass::VaultChanged.as_str() && pause_concerns(p, &conn)
+    }) {
         // «стал» — актуальный: адрес сменили ещё раз — пауза обновляется (ревью r2 Minor 1)
-        let observed = match &works.model {
-            Some(c) => observed_change(st, user, c).await,
-            None => None,
-        };
+        let observed = observed_change(st, user, &conn).await;
         let (was, now) = match observed {
             Some((was, now)) => {
                 if p.to.as_deref() != Some(now.as_str()) {
@@ -559,7 +563,7 @@ pub async fn test_with(
         return Err(TestRefusal::VaultChanged { was, now });
     }
     let who = paused_mode.then_some((actor, ip));
-    let p = match prepare_conn(ctx, user, &conn, who).await {
+    let p = match prepare_conn(ctx, user, &conn, model_id, who).await {
         Ok(p) => p,
         Err(Refusal {
             change: Some(c), ..
@@ -615,7 +619,8 @@ pub async fn test_with(
             ip,
             user,
             "works.model.key_use",
-            json!({"vault": format!("v:{}", p.conn.vault), "host": p.host, "test": true}),
+            json!({"vault": format!("v:{}", p.conn.vault), "host": p.host, "test": true,
+                   "model_id": p.model_id}),
         )
         .await
     {
@@ -641,7 +646,13 @@ pub async fn test_with(
             let parsed = extract_json(&reply.text);
             match parsed {
                 Ok(_) => {
-                    if paused_mode {
+                    // пауза другого подключения (`vault_changed` чужого адреса) — не снимается
+                    if paused_mode
+                        && works
+                            .pause
+                            .as_ref()
+                            .is_some_and(|z| pause_concerns(z, &conn))
+                    {
                         pause::clear_pause(st, user, &works, "test", actor, ip).await;
                     }
                     TestOutcome {

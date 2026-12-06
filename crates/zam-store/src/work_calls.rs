@@ -20,7 +20,7 @@ use zam_core::Id;
 use crate::time::{fmt_ts, ts_at};
 use crate::{Db, StoreError};
 
-/// Вид строки проверки подключения (`POST /works/model/test`).
+/// Вид строки проверки подключения (`POST /models/test`; до M8.10 — `POST /works/model/test`).
 pub const KIND_TEST: &str = "test";
 /// Исход удачного обращения.
 pub const OUTCOME_OK: &str = "ok";

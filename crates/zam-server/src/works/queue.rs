@@ -472,10 +472,10 @@ async fn execute(
         .await?;
         return Ok(Step::Next);
     };
+    // автор итога — модель задачи вида (M8.10 §17.6г)
     let model_name = works
-        .model
-        .as_ref()
-        .map(|m| m.model.clone())
+        .model_for(plan.kind)
+        .map(|m| m.conn.model.clone())
         .unwrap_or_default();
     match exec::run_payload(ctx, plan.user, plan.run, payload, plan.kind, Some(w.id)).await {
         Ok(out) => {

@@ -19,6 +19,7 @@ use axum::http::{Method, StatusCode};
 use common::api::{Api, Resp, api, api_with, id, ok};
 use common::check::{Reset, SERIAL, space_of};
 use common::mock_model::{MockModel, MockReply};
+use common::models;
 use jiff::{SignedDuration, Timestamp, civil};
 use serde_json::{Value, json};
 use zam_core::Id;
@@ -117,9 +118,13 @@ async fn model_mode(a: &Api, m: &MockModel, tok: &str, user: Option<&str>) {
         )
         .await;
     ok(&r, StatusCode::CREATED);
-    let body = json!({"works": {"mode": "off", "kinds": {"probes": "model"},
-        "model": {"protocol": "openai", "vault": "llm", "model": "mock-model",
-                  "max_tokens": 4000}}});
+    // M8.10 §17.6г: подключение — в списке `models`, назначено всем задачам
+    let conn =
+        json!({"protocol": "openai", "vault": "llm", "model": "mock-model", "max_tokens": 4000});
+    let body = models::with(
+        models::add_all(&conn),
+        json!({"works": {"mode": "off", "kinds": {"probes": "model"}}}),
+    );
     let r = match user {
         None => patch(a, body).await,
         Some(u) => {

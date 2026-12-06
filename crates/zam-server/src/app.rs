@@ -100,6 +100,11 @@ pub struct AppState {
     /// /admin/settings` меняет его сразу ([`AppState::preprocess_default`],
     /// [`AppState::set_preprocess_default`]).
     preprocess_default: Arc<PreprocessDefault>,
+    /// Замок правки списка подключений пользователей (M8.10 §17.6г, строка `models`): `PATCH
+    /// {models}` читает список, проверяет подключение (Vault, DNS) и пишет весь список — две правки
+    /// одновременно (пользователь и администратор) не теряют одна другую. Правки редки: замок один
+    /// на сервер.
+    pub models_write: Arc<tokio::sync::Mutex<()>>,
     /// Разрешения на большие тела запросов (`POST /entries` с отчётом MCP, `/mcp`; M5.5).
     pub big_bodies: api::big_body::BigBodies,
     /// Версии компонентов `/health.components` (M7.4 §7.6 п. 4): версия внешнего Qdrant —
@@ -591,6 +596,9 @@ pub(crate) async fn finish(p: Prepared) -> anyhow::Result<(Router, AppState, Boo
     };
     // справка локальной модели (M8.10 §17.5): умолчание сервера и одноразовый шаг перехода
     let preprocess_default = preprocess_boot(&system).await;
+    // локальные модели (M8.10 §17.6г п. 5): прежние `works.model`, `preprocess.model` — в список
+    // подключений у пользователей без строки `models`
+    crate::works::models::boot(&system).await;
     // проверка выпусков (M8.9 §4): своя версия, платформа сборки, сборка комплекта по каталогу
     // `zam-server` (`deploy/cuda.toml` — gpu); не определилась — проверки отвечают ошибкой
     // (M8.10 §11, D07)
@@ -641,6 +649,7 @@ pub(crate) async fn finish(p: Prepared) -> anyhow::Result<(Router, AppState, Boo
         glossary: Arc::default(),
         user_flags: Arc::default(),
         preprocess_default: Arc::new(PreprocessDefault::new(preprocess_default)),
+        models_write: Arc::default(),
         code: Arc::default(),
         export_slots: Arc::new(tokio::sync::Semaphore::new(
             api::transfer::export::EXPORT_SLOTS,

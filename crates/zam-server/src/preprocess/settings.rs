@@ -7,9 +7,9 @@
 //!   `false` — «выключена», нет строки — «как на сервере» (умолчание сервера
 //!   [`PRE_DEFAULT_KEY`] в `settings`, нет строки — `true`; держит его `AppState`). Хранятся обе
 //!   логические величины, строку снимает только `null`;
-//! - [`PRE_MODEL`] — своё подключение [`ModelConn`] (тот же тип и проверки, что `works.model`:
-//!   запись личного Vault, закрепление адреса, политика `[works]`) или нет строки — подключение
-//!   внутренних работ `works.model`;
+//! - подключение — с M8.10 (§17.6г) модель задачи `preprocess` списка подключений пользователя
+//!   ([`crate::works::models`]); прежний ключ [`PRE_MODEL`] не читается (только перенос при
+//!   старте) и не удаляется;
 //! - [`PRE_BUDGET_MS`] — срок препроцессинга, мс ([`BUDGET_MS_RANGE`], по умолчанию 30 000);
 //! - [`PRE_MAX_STEPS`] — обращений к модели за запрос ([`MAX_STEPS_RANGE`], по умолчанию 1;
 //!   действует не больше [`super::CALLS_MAX`] — один вердикт по выдержкам);
@@ -18,17 +18,18 @@
 //!   ([`MIN_PROMPT_CHARS_RANGE`], по умолчанию 24).
 //!
 //! Действует препроцессинг ([`effective`]) при включённой настройке, `[works] enabled`,
-//! `model_access` не `off` и подключении (своём или `works.model`), адрес которого политика
-//! сервера не запрещает; у подключения внутренних работ — и без паузы исполнителя (пауза своего
-//! подключения не хранится — модуль [`super`]).
+//! `model_access` не `off` и модели задачи `preprocess`, адрес которой политика сервера не
+//! запрещает; у подключения исполнителя (назначено и видам работ,
+//! [`crate::works::models::UserModels::executor`]) — и без паузы исполнителя: только справочное
+//! подключение паузу не ставит и ею не останавливается, как прежнее своё `preprocess.model`.
 
 use serde_json::{Value, json};
 use zam_core::Id;
 use zam_store::{StoreError, SystemStore};
 
 use crate::config::{ModelAccess, WorksSection};
-use crate::works::egress;
-use crate::works::settings::{ModelConn, UserWorks};
+use crate::works::models::{ModelTask, UserModel};
+use crate::works::settings::{UserWorks, conn_blocked};
 
 /// Выключатель препроцессинга (нет строки — умолчание сервера [`PRE_DEFAULT_KEY`]).
 pub const PRE_ENABLED: &str = "preprocess.enabled";
@@ -42,7 +43,8 @@ pub const PRE_DEFAULT: bool = true;
 /// Отметка одноразового шага перехода (M8.10 §17.5): строки `preprocess.enabled = false`,
 /// записанные до трёх положений (тогда «выключено» было умолчанием), сняты — «как на сервере».
 pub const PRE_INHERIT_MARK: &str = "preprocess.inherit_v1";
-/// Своё подключение модели ([`ModelConn`]); нет строки — `works.model`.
+/// Прежнее своё подключение справки (до M8.10, `ModelConn`): читает только перенос в список
+/// подключений ([`crate::works::models::migrate`]); `PATCH` — 400 «поле заменено на models».
 pub const PRE_MODEL: &str = "preprocess.model";
 /// Срок, мс.
 pub const PRE_BUDGET_MS: &str = "preprocess.budget_ms";
@@ -100,30 +102,11 @@ pub const NUMBERS: [(&str, &str, std::ops::RangeInclusive<u64>, u64); 4] = [
 /// Причина «выключено» действующего препроцессинга: настройка пользователя выключена.
 pub const OFF_SETTING: &str = "off";
 
-/// Чьё подключение действует.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ConnSource {
-    /// Своё `preprocess.model`.
-    Own,
-    /// `works.model` внутренних работ.
-    Works,
-}
-
-impl ConnSource {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            ConnSource::Own => "own",
-            ConnSource::Works => "works",
-        }
-    }
-}
-
 /// Настройки препроцессинга пользователя (нет строки — умолчание).
 #[derive(Debug, Clone, PartialEq)]
 pub struct UserPreprocess {
     /// Своё положение выключателя; `None` — «как на сервере» ([`Self::enabled_with`]).
     pub enabled: Option<bool>,
-    pub model: Option<ModelConn>,
     pub budget_ms: u64,
     pub max_steps: u64,
     pub out_tokens: u64,
@@ -134,7 +117,6 @@ impl Default for UserPreprocess {
     fn default() -> Self {
         UserPreprocess {
             enabled: None,
-            model: None,
             budget_ms: BUDGET_MS_DEFAULT,
             max_steps: MAX_STEPS_DEFAULT,
             out_tokens: OUT_TOKENS_DEFAULT,
@@ -143,15 +125,18 @@ impl Default for UserPreprocess {
     }
 }
 
-/// Действующий препроцессинг: включён ли, причина «нет» и чьё подключение.
+/// Действующий препроцессинг: включён ли, причина «нет» и подключение задачи `preprocess`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Effective {
     pub on: bool,
     /// Причина `on = false`: [`OFF_SETTING`] или причины режима `model` внутренних работ
-    /// (`disabled`, `model_access_off`, `no_model`, `blocked`, `paused`).
+    /// (`disabled`, `model_access_off`, `no_model` — модель задачи не выбрана, `blocked`,
+    /// `paused`).
     pub reason: Option<&'static str>,
-    pub source: Option<ConnSource>,
-    pub conn: Option<ModelConn>,
+    /// Подключение задачи `preprocess` (только у `on`).
+    pub model: Option<UserModel>,
+    /// Подключение исполнителя (назначено и видам работ): отказ ставит паузу исполнителя.
+    pub executor: bool,
 }
 
 impl UserPreprocess {
@@ -174,7 +159,6 @@ impl UserPreprocess {
         match key {
             // `null` (снять) и нечитаемое — «как на сервере»
             PRE_ENABLED => self.enabled = value.as_bool(),
-            PRE_MODEL => self.model = serde_json::from_value(value.clone()).ok(),
             _ => {
                 if let Some((_, _, range, default)) = NUMBERS.iter().find(|(k, ..)| *k == key) {
                     let n = value
@@ -201,12 +185,11 @@ impl UserPreprocess {
         u
     }
 
-    /// Действующее значение ключа (как в строке настройки; умолчание — значением, у `model` без
-    /// своего подключения и у `enabled` «как на сервере» — `null`).
+    /// Действующее значение ключа (как в строке настройки; умолчание — значением, у `enabled`
+    /// «как на сервере» — `null`).
     pub fn value(&self, key: &str) -> Value {
         match key {
             PRE_ENABLED => self.enabled.map_or(Value::Null, Value::Bool),
-            PRE_MODEL => self.model.as_ref().map_or(Value::Null, |m| json!(m)),
             PRE_BUDGET_MS => json!(self.budget_ms),
             PRE_MAX_STEPS => json!(self.max_steps),
             PRE_OUT_TOKENS => json!(self.out_tokens),
@@ -226,25 +209,17 @@ impl UserPreprocess {
         }
     }
 
-    /// Поле `preprocess` ответа настроек: значения, подключение для показа (как у `works.model`:
-    /// хранимые поля и `host`, `external`, `blocked`) и действующий режим `effective {on,
-    /// reason, conn}` (`conn` — `own | works | null`). `enabled` — действующее положение (`bool`,
+    /// Поле `preprocess` ответа настроек: значения и действующий режим `effective {on, reason,
+    /// conn}` (`conn` — id подключения задачи `preprocess` или `null`; M8.10 §17.6г: подключения
+    /// — поле `models` ответа, поля `model` здесь нет). `enabled` — действующее положение (`bool`,
     /// как до M8.10: старый WebUI видит верное состояние), `enabled_source` — `own | server`,
     /// `server_default` — умолчание сервера `server_default` (M8.10 §17.5).
     pub fn to_json(&self, works: &UserWorks, s: &WorksSection, server_default: bool) -> Value {
-        let model = self.model.as_ref().map_or(Value::Null, |m| {
-            let view = UserWorks {
-                model: Some(m.clone()),
-                ..UserWorks::default()
-            };
-            view.to_json(s)["model"].clone()
-        });
         let e = effective(self, works, s, server_default);
         json!({
             "enabled": self.enabled_with(server_default),
             "enabled_source": if self.enabled.is_some() { "own" } else { "server" },
             "server_default": server_default,
-            "model": model,
             "budget_ms": self.budget_ms,
             "max_steps": self.max_steps,
             "out_tokens": self.out_tokens,
@@ -252,24 +227,16 @@ impl UserPreprocess {
             "effective": {
                 "on": e.on,
                 "reason": e.reason,
-                "conn": e.source.map(ConnSource::as_str),
+                "conn": e.model.as_ref().map(|m| m.id),
             },
         })
     }
 }
 
-/// Запрещает ли политика сервера `s` закреплённый адрес подключения `m` (без DNS, как
-/// [`UserWorks::model_blocked`]).
-fn conn_blocked(m: &ModelConn, s: &WorksSection) -> bool {
-    m.pinned.as_ref().is_some_and(|p| {
-        let reach = egress::assumed_reach(&p.host, m.external);
-        egress::check(reach, &p.scheme, egress::Policy::of(s)).is_err()
-    })
-}
-
 /// Действующий препроцессинг (см. модуль): настройка (своя, иначе умолчание сервера
-/// `server_default`) → `[works] enabled` → `model_access` → подключение (своё, иначе
-/// `works.model`) → запрет адреса политикой → пауза исполнителя (только у `works.model`).
+/// `server_default`) → `[works] enabled` → `model_access` → модель задачи `preprocess` (M8.10
+/// §17.6г) → запрет адреса политикой ([`conn_blocked`], без DNS) → пауза исполнителя (только у
+/// подключения исполнителя).
 pub fn effective(
     u: &UserPreprocess,
     w: &UserWorks,
@@ -282,8 +249,8 @@ pub fn effective(
     let off = |reason| Effective {
         on: false,
         reason: Some(reason),
-        source: None,
-        conn: None,
+        model: None,
+        executor: false,
     };
     if !u.enabled_with(server_default) {
         return off(OFF_SETTING);
@@ -294,22 +261,21 @@ pub fn effective(
     if s.model_access == ModelAccess::Off {
         return off(OFF_MODEL_ACCESS);
     }
-    let (conn, source) = match (&u.model, &w.model) {
-        (Some(m), _) => (m, ConnSource::Own),
-        (None, Some(m)) => (m, ConnSource::Works),
-        (None, None) => return off(OFF_NO_MODEL),
+    let Some(m) = w.models.for_task(ModelTask::Preprocess) else {
+        return off(OFF_NO_MODEL);
     };
-    if conn_blocked(conn, s) {
+    if conn_blocked(&m.conn, s).is_some() {
         return off(OFF_BLOCKED);
     }
-    if source == ConnSource::Works && w.pause.is_some() {
+    let executor = w.models.executor(m.id);
+    if executor && w.pause.is_some() {
         return off(OFF_PAUSED);
     }
     Effective {
         on: true,
         reason: None,
-        source: Some(source),
-        conn: Some(conn.clone()),
+        model: Some(m.clone()),
+        executor,
     }
 }
 
@@ -328,7 +294,10 @@ pub async fn load(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::works::settings::{BaseUrl, MAX_TOKENS_DEFAULT, ModelAuth, Pause, TokenField};
+    use crate::works::models::UserModels;
+    use crate::works::settings::{
+        BaseUrl, MAX_TOKENS_DEFAULT, ModelAuth, ModelConn, Pause, TokenField,
+    };
 
     fn conn(host: &str) -> ModelConn {
         ModelConn {
@@ -437,8 +406,8 @@ mod tests {
         assert_eq!(budget(300_001).budget_ms, 30_000);
     }
 
-    /// Действующий препроцессинг: настройка, `[works]`, подключение (своё раньше `works.model`),
-    /// запрет адреса, пауза — только у `works.model`.
+    /// Действующий препроцессинг: настройка, `[works]`, модель задачи `preprocess` (M8.10 §17.6г),
+    /// запрет адреса, пауза — только у подключения исполнителя (назначено и видам работ).
     #[test]
     fn effective_cases() {
         let s = WorksSection {
@@ -455,9 +424,16 @@ mod tests {
         assert_eq!(effective(&u, &w, &s).reason, Some(OFF_SETTING));
         u.enabled = Some(true);
         assert_eq!(effective(&u, &w, &s).reason, Some("no_model"));
-        w.model = Some(conn("192.168.1.5"));
+        // одно подключение у всех задач — подключение исполнителя
+        w.models = UserModels::all_tasks(conn("192.168.1.5"));
+        let works_id = w.models.list[0].id;
         let e = effective(&u, &w, &s);
-        assert!(e.on && e.source == Some(ConnSource::Works), "{e:?}");
+        assert!(e.on && e.executor, "{e:?}");
+        assert_eq!(e.model.as_ref().map(|m| m.id), Some(works_id));
+        // модель назначена другим задачам, а не справке — «нет подключения»
+        let mut other = w.clone();
+        other.models.assign(ModelTask::Preprocess, None);
+        assert_eq!(effective(&u, &other, &s).reason, Some("no_model"));
         w.pause = Some(Pause {
             class: "auth".into(),
             since: zam_store::time::now(),
@@ -465,9 +441,23 @@ mod tests {
             to: None,
         });
         assert_eq!(effective(&u, &w, &s).reason, Some("paused"));
-        u.model = Some(conn("192.168.1.6"));
+        // своё подключение справки (только задача `preprocess`) — пауза исполнителя не мешает
+        let own = UserModel {
+            id: zam_core::Id::new(),
+            name: "Справка".into(),
+            conn: conn("192.168.1.6"),
+        };
+        w.models.list.push(own.clone());
+        w.models.assign(ModelTask::Preprocess, Some(own.id));
         let e = effective(&u, &w, &s);
-        assert!(e.on && e.source == Some(ConnSource::Own), "{e:?}");
+        assert!(e.on && !e.executor, "{e:?}");
+        assert_eq!(e.model.as_ref().map(|m| m.id), Some(own.id));
+        assert_eq!(
+            u.to_json(&w, &s, true)["effective"]["conn"],
+            json!(own.id),
+            "conn — id подключения задачи"
+        );
+        assert!(u.to_json(&w, &s, true).get("model").is_none());
         let lan_only = WorksSection {
             model_access: ModelAccess::Off,
             ..s.clone()
@@ -477,7 +467,7 @@ mod tests {
             Some("model_access_off")
         );
         let no_loop = WorksSection::default();
-        u.model = Some(conn("127.0.0.1"));
+        w.models.list.last_mut().unwrap().conn = conn("127.0.0.1");
         assert_eq!(effective(&u, &w, &no_loop).reason, Some("blocked"));
         let disabled = WorksSection {
             enabled: false,
