@@ -1758,33 +1758,66 @@ fn recover_untrusted_record_exit_0() {
     assert!(job::read_status(&st.update_dir()).is_none());
 }
 
-/// Раунд 1 рецензии T5, Minor 5 (решение контроллера F3): Linux от root — отказ доверия до доводки
-/// (конфигурация с записью группе) — код 0 и строка «ошибка:», запись не тронута. Только от root
-/// (CI — не root: пропуск с сообщением; стенд — `sudo`).
+/// Раунд 1 рецензии T5, Minor 5 (решение контроллера F3), раунд 2 (N1): Linux от root —
+/// конфигурация с записью группе — отказ доверия до доводки: код 0, строка «ошибка:» с путём
+/// конфигурации и причиной «доступен на запись группе или прочим», запись не тронута. Сам файл
+/// `check_root_owned` проверяет первым (`Path::ancestors`), поэтому причина — конфигурация, даже
+/// если каталоги пути стенда не принадлежат root (`sudo` в копии пользователя). Контроль — та же
+/// конфигурация без записи группе доверие проходит: только если и каталоги пути принадлежат root
+/// и закрыты на запись (копия root), иначе пропуск контроля с причиной. Только от root (CI — не
+/// root: пропуск с сообщением; проверка — `sudo` на стенде).
 #[cfg(unix)]
 #[test]
 fn recover_trust_refusal_exit_0_as_root() {
+    // SAFETY: geteuid без аргументов и побочных эффектов
     if unsafe { libc::geteuid() } != 0 {
         eprintln!("пропуск: отказ доверия помощника проверяется только от root");
         return;
     }
     use std::os::unix::fs::PermissionsExt;
+    use zam_server::update::fsowner::check_root_owned;
+    const TRUST: &str = "помощник обновления от root доверяет конфигурации";
     let st = Stand::offline("recover-trust");
+    let mode = |p: &Path, m: u32| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m));
+    for d in [&st.root, &st.install] {
+        mode(d, 0o755).unwrap();
+    }
+    mode(&st.install.join(exe_name()), 0o755).unwrap();
     pending::write_pending(&st.work(), &record(Phase::Replacing, "job-r")).unwrap();
-    std::fs::set_permissions(&st.config, std::fs::Permissions::from_mode(0o664)).unwrap();
     let config = st.config.display().to_string();
-    let out = child_apply(
-        &st,
-        &["--config", &config, "--no-service", "--recover"],
-        &[],
-    );
-    let err = String::from_utf8_lossy(&out.stderr).into_owned();
-    assert_eq!(out.status.code(), Some(0), "{err}");
+    let run = || {
+        let out = child_apply(
+            &st,
+            &["--config", &config, "--no-service", "--recover"],
+            &[],
+        );
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        (out.status.code(), err)
+    };
+    mode(&st.config, 0o664).unwrap();
+    let (code, err) = run();
+    assert_eq!(code, Some(0), "{err}");
     assert!(
-        err.contains("ошибка: доводка прерванного обновления не выполнена"),
+        err.contains(&format!(
+            "ошибка: {config} доступен на запись группе или прочим (права 664)"
+        )) && err.contains(TRUST),
         "{err}"
     );
     assert!(st.work().join(pending::PENDING_FILE).exists());
+    // контроль: без записи группе отказ (если будет — например, каталог данных root) уже не о
+    // доверии; нужны каталоги пути root без записи группе и прочим
+    match check_root_owned(Path::new(env!("CARGO_TARGET_TMPDIR"))) {
+        Ok(()) => {
+            mode(&st.config, 0o644).unwrap();
+            let (code, err) = run();
+            assert_eq!(code, Some(0), "{err}");
+            assert!(!err.contains(TRUST), "{err}");
+            assert!(st.work().join(pending::PENDING_FILE).exists());
+        }
+        Err(why) => eprintln!("пропуск контроля: каталоги пути стенда не доверены ({why})"),
+    }
+    // от root стенд принадлежит root: не оставлять его в каталоге сборки пользователя
+    let _ = std::fs::remove_dir_all(&st.root);
 }
 
 /// §9.2.6: `serve` из консоли при доверенной записи о намерении и свободном замке не стартует —
