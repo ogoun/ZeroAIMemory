@@ -24,12 +24,15 @@
 //! Linux и `agent_start_ticks` — тики поля 22), имя исполняемого файла (`agent_exe`,
 //! [`procs::exe_name`]) и метка среды (`agent_host`, [`procs::host_id`]); агента в цепочке нет
 //! (родитель — оболочка, которая выйдет сразу после хука) — этих полей нет (рецензия T11а,
-//! Important 2). `session-start` сводит привязки проекта с процессами машины ([`local_sessions`])
-//! по правилу «только однозначная сверка» (решение контроллера M8.10,
-//! i:01M959GMN6E9K8XBDRH1X5CJWT): процесс агента тот же (pid, время создания, имя) и это его самая свежая сессия — сессия идёт;
-//! процесса нет или pid у процесса с другим временем создания — оборвана; всё прочее (другая
-//! среда, у живого процесса есть сессия новее, процесс не прочитался) — ни то, ни другое: сервер
-//! решает по прежнему правилу 10 мин. Список уходит серверу полем `local_sessions` в
+//! Important 2). Та же привязка пишется и в файл сессии ([`session_binding_path`]): файл по pid
+//! перезаписывает следующая сессия того же процесса, а последний старт сессии нужен сверке
+//! (рецензия T11а, N1). `session-start` сводит привязки проекта с процессами машины
+//! ([`local_sessions`]) по правилу «только однозначная сверка» (решение контроллера M8.10,
+//! i:01M959GMN6E9K8XBDRH1X5CJWT): решает процесс агента последнего старта сессии. Он тот же (pid,
+//! время создания, имя) и это его самая свежая сессия — сессия идёт; процесса нет или pid у
+//! процесса с другим временем создания — оборвана; всё прочее (другая среда, у живого процесса
+//! есть сессия новее, процесс не прочитался, агента не было) — ни то, ни другое: сервер решает по
+//! прежнему правилу 10 мин. Список уходит серверу полем `local_sessions` в
 //! `/recall(session_start)`. Привязки без новых полей (клиент до 0.0.35) в списки не идут.
 use std::collections::HashMap;
 use std::io;
@@ -58,7 +61,8 @@ pub const SAME_START_MS: u64 = 1000;
 #[cfg(debug_assertions)]
 pub const TEST_BINDING_AGENT_ENV: &str = "ZAM_TEST_BINDING_AGENT";
 
-/// Срок сбора `local_sessions` (снимок процессов и чтение привязок) у `session-start`.
+/// Срок сбора `local_sessions` у `session-start`: чтение привязок, ключ своего процесса и сверка
+/// процессов агентов по pid.
 pub const LOCAL_COLLECT: Duration = Duration::from_millis(50);
 /// Подмена срока сбора в отладочной сборке, мс (тесты процессом на занятой машине).
 #[cfg(debug_assertions)]
@@ -127,8 +131,21 @@ pub fn chain() -> Vec<Proc> {
     }
 }
 
-/// Пишет привязку сессии `session` на предков текущего процесса (см. модуль). Цепочка не
-/// прочиталась — ничего не пишется.
+/// Файл последней привязки сессии `session` (`agent-s-<имя>.json`, [`cache::session_file_part`];
+/// M8.10 §7 п. 6, рецензия T11а, N1): файлы по pid перезаписывает следующая сессия того же
+/// процесса, а этот — только следующий старт самой сессии. [`find_binding`] его не читает (он не
+/// по pid цепочки), [`local_sessions`] и уборка кэша — читают (префикс [`BINDING_PREFIX`]).
+pub fn session_binding_path(root: &Path, session: &str) -> PathBuf {
+    root.join(".zeroaimemory").join("cache").join(format!(
+        "{BINDING_PREFIX}s-{}.json",
+        cache::session_file_part(session)
+    ))
+}
+
+/// Пишет привязку сессии `session` на предков текущего процесса (см. модуль) и в файл сессии
+/// ([`session_binding_path`]). Цепочка не прочиталась — только файл сессии, без процесса
+/// (`agent_pid` 0, без полей): последний старт сессии не сверить, и прежняя привязка её старта
+/// уже не решает.
 pub fn write_binding(root: &Path, session: &str) -> io::Result<()> {
     // медленная цепочка или диск (тесты бюджета хука, M6 задача 5): только отладочная сборка
     // (бинарник интеграционных тестов) и фича `test-hooks`
@@ -140,14 +157,11 @@ pub fn write_binding(root: &Path, session: &str) -> io::Result<()> {
         std::thread::sleep(std::time::Duration::from_millis(ms));
     }
     let chain = chain();
-    let Some(agent) = chain.last() else {
-        return Ok(());
-    };
     // процесс агента для живости (M8.10 §7 п. 6): только агент, прочитанный целиком
     let key = procs::host_id().and_then(|h| agent_key(&chain, h));
     let b = Binding {
         session_id: session.to_string(),
-        agent_pid: agent.pid,
+        agent_pid: chain.last().map_or(0, |p| p.pid),
         started_at: cache::now_rfc3339(),
         agent_started_at: key.as_ref().map(|k| k.at),
         agent_start_ticks: key.as_ref().and_then(|k| k.ticks),
@@ -157,7 +171,8 @@ pub fn write_binding(root: &Path, session: &str) -> io::Result<()> {
     for p in &chain {
         cache::write_json_file(&binding_path(root, p.pid), &b)?;
     }
-    Ok(())
+    // последним — файл сессии: его время — время последнего старта сессии
+    cache::write_json_file(&session_binding_path(root, session), &b)
 }
 
 /// Самая свежая (по времени изменения файла; при равенстве — ближняя) подходящая привязка по
@@ -302,28 +317,32 @@ enum ProcState {
     Unknown,
 }
 
-/// Привязка проекта для живости: сессия, время изменения файла, процесс агента.
+/// Привязка проекта для живости: сессия, время изменения файла, процесс агента (`None` — полей
+/// нет, привязка другой среды: процесс этого старта сессии не сверить).
 struct Rec {
     session: String,
     mtime: SystemTime,
-    agent: AgentKey,
+    agent: Option<AgentKey>,
 }
 
 /// Свидетельство живости сессий проекта `root` (M8.10 §7 п. 6, см. модуль). `own` — своя сессия
 /// (не в списках), `own_key` — свой процесс агента ([`own_agent_key`]), `host` — метка этой среды,
 /// `probe` — процесс по pid ([`procs::probe`]: `None` — процесса нет). Берутся привязки
-/// `agent-*.json` не старше [`SESSION_TTL`] с полями процесса агента и меткой `host` (другая
-/// среда — мимо, рецензия T11а, Important 3). Сверка процесса — pid, время создания
-/// ([`AgentKey::same_start`]) и имя:
-/// - тот же процесс жив — `live`, если это его текущая сессия: нет привязки другой сессии того же
-///   процесса свежее и `own_key` — не он (иначе процесс ведёт уже другую сессию, а сколько сессий
-///   он держит одновременно, неизвестно, — ни в один список: рецензия T11а, Important 1);
+/// `agent-*.json` не старше [`SESSION_TTL`] — по pid цепочки и по сессии
+/// ([`session_binding_path`]). Решает **последний старт** сессии — её привязки с самым поздним
+/// временем файла (файл по сессии пишется каждым стартом; рецензия T11а, N1: файл по pid
+/// перезаписывает следующая сессия того же процесса). Его процесс агента:
+/// - полей нет, привязка другой среды (рецензия T11а, Important 3) — ни в один список;
+/// - тот же процесс жив (pid, время создания [`AgentKey::same_start`], имя) — `live`, если это его
+///   текущая сессия: нет привязки другой сессии того же процесса свежее и `own_key` — не он
+///   (иначе процесс ведёт уже другую сессию, а сколько сессий он держит одновременно, неизвестно,
+///   — ни в один список: рецензия T11а, Important 1);
 /// - процесса нет или время создания другое — `gone`;
 /// - не прочитался, имя другое при том же времени создания — ни в один список.
 ///
-/// Привязки одной сессии (файл на каждого предка) сводятся (Ruling F7): хоть одна `live` —
-/// `live`; нет, но есть нерешённая — сессии нет в списках; иначе `gone`. Вместе не больше
-/// [`LOCAL_SESSIONS_MAX`], свежие привязки первыми. Процессы спрашиваются по одному pid, срок
+/// Привязки последнего старта сводятся (Ruling F7; файл на каждого предка и по сессии): хоть одна
+/// `live` — `live`; нет, но есть нерешённая — сессии нет в списках; иначе `gone`. Вместе не
+/// больше [`LOCAL_SESSIONS_MAX`], свежие первыми. Процессы спрашиваются по одному pid, срок
 /// `until` проверяется перед каждым (рецензия T11а, Minor 3); срок вышел или нет каталога кэша —
 /// `None`: поля нет, действует прежнее правило сервера.
 pub fn local_sessions(
@@ -364,34 +383,45 @@ pub fn local_sessions(
             continue;
         };
         let id = b.session_id.trim();
-        let (Some(at), Some(exe), Some(h)) = (b.agent_started_at, b.agent_exe, b.agent_host) else {
-            continue;
-        };
-        if h != host || !valid_id(id) {
+        if !valid_id(id) {
             continue;
         }
-        recs.push(Rec {
-            session: id.to_string(),
-            mtime,
-            agent: AgentKey {
+        let agent = match (b.agent_started_at, b.agent_exe, b.agent_host) {
+            (Some(at), Some(exe), Some(h)) if h == host => Some(AgentKey {
                 pid: b.agent_pid,
                 at,
                 ticks: b.agent_start_ticks,
                 exe,
                 host: h,
-            },
+            }),
+            _ => None,
+        };
+        recs.push(Rec {
+            session: id.to_string(),
+            mtime,
+            agent,
         });
     }
+    // последний старт сессии — её привязки с самым поздним временем файла
+    let mut last: HashMap<&str, SystemTime> = HashMap::new();
+    for r in &recs {
+        let t = last.entry(r.session.as_str()).or_insert(r.mtime);
+        *t = (*t).max(r.mtime);
+    }
+    let latest: Vec<&Rec> = recs
+        .iter()
+        .filter(|r| r.session != own && last.get(r.session.as_str()) == Some(&r.mtime))
+        .collect();
     // процессы — по одному pid, со сроком между ними
     let mut seen: HashMap<u32, Option<ProcInfo>> = HashMap::new();
-    for r in recs.iter().filter(|r| r.session != own) {
-        if seen.contains_key(&r.agent.pid) {
+    for k in latest.iter().filter_map(|r| r.agent.as_ref()) {
+        if seen.contains_key(&k.pid) {
             continue;
         }
         if Instant::now() > until {
             return None;
         }
-        seen.insert(r.agent.pid, probe(r.agent.pid));
+        seen.insert(k.pid, probe(k.pid));
     }
     let state = |k: &AgentKey| {
         let Some(Some(p)) = seen.get(&k.pid) else {
@@ -406,24 +436,25 @@ pub fn local_sessions(
     };
     // текущая сессия процесса: нет привязки другой сессии того же процесса свежее, свой процесс —
     // не он
-    let current = |r: &Rec| {
-        own_key.is_none_or(|k| !k.same_process(&r.agent))
+    let current = |session: &str, mtime: SystemTime, k: &AgentKey| {
+        own_key.is_none_or(|o| !o.same_process(k))
             && !recs.iter().any(|o| {
-                o.session != r.session && o.mtime > r.mtime && o.agent.same_process(&r.agent)
+                o.session != session
+                    && o.mtime > mtime
+                    && o.agent.as_ref().is_some_and(|a| a.same_process(k))
             })
     };
     // сессия → (свежесть, есть live, есть нерешённая)
     let mut sessions: HashMap<&str, (SystemTime, bool, bool)> = HashMap::new();
-    for r in recs.iter().filter(|r| r.session != own) {
-        let (live, unknown) = match state(&r.agent) {
-            ProcState::Alive if current(r) => (true, false),
-            ProcState::Alive | ProcState::Unknown => (false, true),
-            ProcState::Gone => (false, false),
+    for r in latest {
+        let (live, unknown) = match r.agent.as_ref().map(|k| (state(k), k)) {
+            Some((ProcState::Alive, k)) if current(&r.session, r.mtime, k) => (true, false),
+            Some((ProcState::Gone, _)) => (false, false),
+            _ => (false, true),
         };
         let s = sessions
             .entry(r.session.as_str())
             .or_insert((r.mtime, false, false));
-        s.0 = s.0.max(r.mtime);
         s.1 |= live;
         s.2 |= unknown;
     }
@@ -516,10 +547,11 @@ mod tests {
         assert_eq!(read_binding(&root).as_deref(), Some("sess-3"));
         set_fake_ancestors(vec![p(66, "bash"), p(77, "claude")]);
         assert_eq!(read_binding(&root), None);
-        // цепочка не прочиталась — ни записи, ни чтения
+        // цепочка не прочиталась — ни записи по pid (только файл сессии без процесса), ни чтения
         set_fake_ancestors(Vec::new());
         write_binding(&root, "sess-4").unwrap();
         assert_eq!(read_binding(&root), None);
+        assert!(session_binding_path(&root, "sess-4").is_file());
         // битый и некорректный файл — как нет
         std::fs::write(binding_path(&root, 99), "{").unwrap();
         set_fake_ancestors(vec![p(99, "node")]);
@@ -605,35 +637,55 @@ mod tests {
         }
     }
 
-    /// Файл привязки `v` на `pid`; время файла — `age` секунд назад.
-    fn put_json(root: &Path, pid: u32, v: serde_json::Value, age: u64) {
-        let path = binding_path(root, pid);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, v.to_string()).unwrap();
-        set_age(root, pid, age);
+    /// Общая точка отсчёта времени файлов: одинаковый `age` — одинаковое время файла (привязки
+    /// одного старта).
+    fn base() -> SystemTime {
+        static BASE: std::sync::OnceLock<SystemTime> = std::sync::OnceLock::new();
+        *BASE.get_or_init(SystemTime::now)
     }
 
-    /// Привязка нового формата среды [`FAKE_HOST`] на `pid`: сессия и процесс агента (pid, время
-    /// создания, имя); время файла — `age` секунд назад.
-    fn put_agent(root: &Path, pid: u32, session: &str, agent: (u32, u64, &str), age: u64) {
-        let v = serde_json::json!({
+    /// Файл `v` по пути `path`; время файла — `age` секунд до [`base`].
+    fn write_at(path: &Path, v: serde_json::Value, age: u64) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, v.to_string()).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(base() - Duration::from_secs(age))
+            .unwrap();
+    }
+
+    /// Файл привязки `v` на `pid`; время файла — `age` секунд до [`base`].
+    fn put_json(root: &Path, pid: u32, v: serde_json::Value, age: u64) {
+        write_at(&binding_path(root, pid), v, age);
+    }
+
+    /// Привязка нового формата среды [`FAKE_HOST`]: сессия и процесс агента (pid, время создания,
+    /// имя).
+    fn agent_json(session: &str, agent: (u32, u64, &str)) -> serde_json::Value {
+        serde_json::json!({
             "session_id": session,
             "agent_pid": agent.0,
             "started_at": "2026-12-06T00:00:00Z",
             "agent_started_at": agent.1,
             "agent_exe": agent.2,
             "agent_host": FAKE_HOST,
-        });
-        put_json(root, pid, v, age);
+        })
     }
 
-    fn set_age(root: &Path, pid: u32, age: u64) {
-        std::fs::File::options()
-            .write(true)
-            .open(binding_path(root, pid))
-            .unwrap()
-            .set_modified(SystemTime::now() - Duration::from_secs(age))
-            .unwrap();
+    /// Привязка [`agent_json`] на `pid`; время файла — `age` секунд до [`base`].
+    fn put_agent(root: &Path, pid: u32, session: &str, agent: (u32, u64, &str), age: u64) {
+        put_json(root, pid, agent_json(session, agent), age);
+    }
+
+    /// Привязка [`agent_json`] в файле сессии ([`session_binding_path`]).
+    fn put_session(root: &Path, session: &str, agent: (u32, u64, &str), age: u64) {
+        write_at(
+            &session_binding_path(root, session),
+            agent_json(session, agent),
+            age,
+        );
     }
 
     fn until() -> Instant {
@@ -685,6 +737,11 @@ mod tests {
         assert_eq!(f["agent_exe"], long, "{f}");
         assert_eq!(f["agent_host"], FAKE_HOST, "{f}");
         assert!(f.get("agent_start_ticks").is_none(), "{f}");
+        // та же привязка — в файле сессии (N1)
+        let sf: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(session_binding_path(&root, "sess-w")).unwrap())
+                .unwrap();
+        assert_eq!(sf, f);
         let me = own_agent_key(FAKE_HOST).expect("свой процесс агента");
         assert_eq!(me, key(22, 1_765_000_000_123, long));
         let fake = procs::probe;
@@ -706,6 +763,8 @@ mod tests {
             assert!(f.get(k).is_none(), "{k}: {f}");
         }
         assert_eq!(own_agent_key(FAKE_HOST), None);
+        // файл сессии `sess-w` (её последний старт) не тронут
+        assert!(session_binding_path(&root, "sess-w").is_file());
     }
 
     /// Important 2 рецензии T11а: агента в цепочке нет (родитель — оболочка, которая выйдет сразу
@@ -733,9 +792,9 @@ mod tests {
     }
 
     /// Живые и оборванные сессии: процесс тот же — `live` (и длинное имя Linux без усечения,
-    /// F6); процесса нет — `gone`; привязки одной сессии сводятся (F7): хоть одна `live` — `live`,
-    /// нет `live`, но есть нерешённая (процесс не прочитался) — сессии нет в списках; свежие
-    /// первыми; повтор id (файл на каждого предка) — один раз.
+    /// F6); процесса нет — `gone`; привязки последнего старта сессии (одно время файла) сводятся
+    /// (F7): хоть одна `live` — `live`, нет `live`, но есть нерешённая (процесс не прочитался) —
+    /// сессии нет в списках; свежие первыми; повтор id (файл на каждого предка) — один раз.
     #[test]
     fn local_live_and_gone_merged() {
         let root = tmp("local-merged");
@@ -874,6 +933,28 @@ mod tests {
         put_agent(&root, 2, "me", (77, 1_000, "claude"), 0);
         put_agent(&root, 3, "dead", (78, 1_000, "claude"), 60);
         assert_eq!(run(&root, "me", None, &procs), ls(&[], &["dead"]));
+    }
+
+    /// N1 рецензии T11а: решает процесс последнего старта сессии. S начата в P1 (pid 10), P1
+    /// завершился; S возобновлена в P2 (pid 20); в P2 открыта T — файл P2 теперь о T, о «S в P2»
+    /// помнит только файл сессии S: S ни в один список (P2 жив, но ведёт T), а не `gone` по P1.
+    /// P2 тоже завершился — S `gone`. Последний старт U без процесса агента (агента не было) —
+    /// U ни в один список, хотя процесс её прежнего старта завершён.
+    #[test]
+    fn resumed_session_last_start_decides() {
+        let root = tmp("local-resumed");
+        put_agent(&root, 10, "S", (10, 1_000, "codex"), 300);
+        put_session(&root, "S", (20, 2_000, "codex"), 200);
+        put_agent(&root, 20, "T", (20, 2_000, "codex"), 100);
+        put_session(&root, "T", (20, 2_000, "codex"), 100);
+        put_agent(&root, 30, "U", (30, 3_000, "codex"), 60);
+        let no_agent = serde_json::json!({
+            "session_id": "U", "agent_pid": 31, "started_at": "2026-12-06T00:00:00Z",
+        });
+        write_at(&session_binding_path(&root, "U"), no_agent, 10);
+        let p2 = [pi(20, Some("codex"), Some(2_000))];
+        assert_eq!(run(&root, "own", None, &p2), ls(&["T"], &[]));
+        assert_eq!(run(&root, "own", None, &[]), ls(&[], &["T", "S"]));
     }
 
     /// Important 1 рецензии T11а: у живого процесса несколько сессий (после `/new` в том же
