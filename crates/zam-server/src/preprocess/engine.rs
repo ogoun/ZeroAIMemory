@@ -2,7 +2,9 @@
 //! [`SHOWN_MAX`] выдержек ([`super::prompts`]), ответ — номера нужных ([`super::plan`]). Модель
 //! — за типажом [`Model`] (на сервере — [`super::client::WorksModel`], в тестах — подставная).
 //!
-//! - Ответ не JSON — **один** повтор с текстом ошибки, второй сбой — `failed(bad_json)`.
+//! - Ответ не JSON — **один** повтор с текстом ошибки, второй сбой — `failed(bad_json)`. Повтор
+//!   не дождался слота модели (`busy`, M8.10 §3.1) — тоже `failed(bad_json)`: модель ответила, но
+//!   не по схеме, а `busy` — только когда обращения не было **[решение исполнителя M8.10]**.
 //! - Срок — жёсткий: вызов не дольше срока, ошибка у срока (или оборванный вызов) — `timed_out`.
 //! - Правило слияния с детерминированным выбором ([`merge`]): сильные выдержки
 //!   ([`super::rank::strong`], первая из них — и уверенный первый [`super::rank::confident`]) —
@@ -69,7 +71,12 @@ async fn ask_json<M: Model>(m: &M, msg: String, deadline: Instant) -> Result<Rep
     let mut convo = vec![ChatMessage::system(prompts::SYSTEM), ChatMessage::user(msg)];
     for attempt in 0..2 {
         let a = m.ask(convo.clone(), deadline).await;
-        let text = a.reply.map_err(Fail::Call)?;
+        let text = match a.reply {
+            Ok(t) => t,
+            // повтор не дождался слота: ответ модели так и остался не по схеме
+            Err(e) if attempt > 0 && e.class == CallClass::Busy => return Err(Fail::Json),
+            Err(e) => return Err(Fail::Call(e)),
+        };
         let parsed = crate::works::exec::extract_json(&text)
             .map_err(|f| f.message().to_string())
             .and_then(|v| plan::parse(&v));
@@ -150,7 +157,8 @@ pub async fn verdict<M: Model>(
             Output {
                 verdict,
                 chosen: Vec::new(),
-                // `busy` — запрос не уходил (M8.10 §3.1)
+                // `busy` — запрос не уходил (M8.10 §3.1): обращений к модели 0 **[решение
+                // исполнителя M8.10]**; `busy` повтора — `bad_json` ([`ask_json`])
                 calls: usize::from(verdict != Verdict::Failed(CallClass::Busy)),
             }
         }
@@ -227,6 +235,41 @@ mod tests {
                 ms: started.elapsed().as_millis() as u64,
             }
         }
+    }
+
+    /// Модель по списку итогов: текст или класс ошибки.
+    struct Sequence(Mutex<Vec<Result<String, CallClass>>>);
+
+    impl Model for Sequence {
+        async fn ask(&self, _convo: Vec<ChatMessage>, _until: Instant) -> Asked {
+            let next = self.0.lock().unwrap().remove(0);
+            Asked {
+                reply: next.map_err(CallError::new),
+                ms: 1,
+            }
+        }
+    }
+
+    /// M8.10 §3.1: `busy` первого обращения — `failed(busy)` без обращений; повтор разбора JSON
+    /// не дождался слота — `failed(bad_json)` с одним обращением: модель ответила, `busy` нет.
+    #[tokio::test]
+    async fn busy_first_vs_repair() {
+        let m = Sequence(Mutex::new(vec![Err(CallClass::Busy)]));
+        let out = verdict(&m, "задача", &shown(2), deadline(5_000)).await;
+        assert_eq!(
+            (out.verdict, out.calls),
+            (Verdict::Failed(CallClass::Busy), 0)
+        );
+        let m = Sequence(Mutex::new(vec![
+            Ok("не объект".to_string()),
+            Err(CallClass::Busy),
+        ]));
+        let out = verdict(&m, "задача", &shown(2), deadline(5_000)).await;
+        assert_eq!(
+            (out.verdict, out.calls),
+            (Verdict::Failed(CallClass::BadJson), 1)
+        );
+        assert!(m.0.lock().unwrap().is_empty(), "оба обращения сделаны");
     }
 
     fn shown(n: usize) -> Vec<(String, String)> {

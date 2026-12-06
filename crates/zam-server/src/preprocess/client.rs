@@ -20,12 +20,15 @@
 //!   исполнителя, как у работ.
 //! - **Слот** (M8.10 §3.1): ожидание — не дольше [`grace`] (2 с, но не больше 1/10 срока запроса
 //!   `/recall`). Сначала разрешение интерактивной полосы (`[works] preprocess_parallel`, ночные и
-//!   ручные работы его не занимают); затем, если ёмкость сервера модели известна
+//!   ручные работы его не занимают) — одно на запуск: повтор разбора JSON идёт в нём же и не ждёт
+//!   его заново (до конца запуска или до `busy`); затем, если ёмкость сервера модели известна
 //!   ([`crate::works::props`]) и идущих обращений к точке не меньше неё, — ожидание места на
 //!   точке. Не дождались — класс `busy`: запроса нет, токены не тратятся, `key_use` не пишется,
 //!   справка — страховка (`outcome` прежний: `fallback` или `model_error`, причина `busy` — в
-//!   журнале). Ёмкость неизвестна — запрос уходит сразу (бэкенд ставит его рядом с фоновым).
-//!   Устаревшая запись ёмкости обновляется в фоне после аудита `key_use` запуска.
+//!   журнале). Повтор разбора JSON не дождался места на точке — итог `bad_json`: модель
+//!   ответила, но не по схеме ([`super::engine`]). Ёмкость неизвестна — запрос уходит сразу
+//!   (бэкенд ставит его рядом с фоновым). Устаревшая запись ёмкости обновляется в фоне после
+//!   аудита `key_use` запуска.
 //! - **Журнал работ** ([`journal`]) — одна строка `work_calls` на запуск: `kind = preprocess`,
 //!   токены всех вызовов (расход — в пределах `works.limits`), `ms` — время модели, `outcome` —
 //!   итог `ok | fallback | timeout | model_error | empty`, `items` — выдано фрагментов, `run` —
@@ -112,6 +115,9 @@ pub struct WorksModel<'a> {
     stats: Mutex<Stats>,
     /// Ожидание слота ([`grace`]).
     grace: Duration,
+    /// Разрешение интерактивной полосы — на весь запуск (взято первым обращением): повтор разбора
+    /// JSON его заново не ждёт и `busy` после настоящего обращения не получает.
+    lane: Mutex<Option<exec::ModelSlot>>,
 }
 
 impl<'a> WorksModel<'a> {
@@ -139,6 +145,7 @@ impl<'a> WorksModel<'a> {
             source,
             stats: Mutex::new(Stats::default()),
             grace: grace(limit),
+            lane: Mutex::new(None),
         })
     }
 
@@ -190,19 +197,31 @@ impl Model for WorksModel<'_> {
                 return self.fail(CallClass::Aborted, started);
             }
         }
-        // M8.10 §3.1 пп. 1–3: интерактивное разрешение и место на точке — не дольше `grace`
+        // M8.10 §3.1 пп. 1–3: интерактивное разрешение и место на точке — не дольше `grace`;
+        // разрешение держится до конца запуска (повтор разбора JSON идёт в нём же)
         let wait_until = (started + self.grace).min(until);
         let calls = &st.model_calls;
-        let wait = wait_until.saturating_duration_since(Instant::now());
-        let Some(slot) = calls.interactive_within(wait).await else {
-            return self.fail(CallClass::Busy, started);
-        };
+        if self
+            .lane
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_none()
+        {
+            let wait = wait_until.saturating_duration_since(Instant::now());
+            let Some(slot) = calls.interactive_within(wait).await else {
+                return self.fail(CallClass::Busy, started);
+            };
+            *self.lane.lock().unwrap_or_else(|e| e.into_inner()) = Some(slot);
+        }
         let cap = props::capacity(st, &self.p);
         let point = match (exec::PointKey::of(&self.p), cap.slots) {
             (Some(k), Some(n)) => match calls.enter_within(&k, n, wait_until).await {
                 Some(g) => Some(g),
-                // разрешение полосы возвращается вместе с `slot`
-                None => return self.fail(CallClass::Busy, started),
+                None => {
+                    // справка кончается без модели — разрешение полосы свободно сразу
+                    drop(self.lane.lock().unwrap_or_else(|e| e.into_inner()).take());
+                    return self.fail(CallClass::Busy, started);
+                }
             },
             (Some(k), None) => Some(calls.enter(&k)),
             (None, _) => None,
@@ -239,7 +258,6 @@ impl Model for WorksModel<'_> {
             exec::call_in(self.ctx, &self.p, &convo, timeout, point),
         )
         .await;
-        drop(slot);
         let called = match called {
             Ok(c) => c,
             Err(_) => {

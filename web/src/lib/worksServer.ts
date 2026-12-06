@@ -157,7 +157,8 @@ export const fieldText = (key: string): ServerFieldText | undefined =>
   SERVER_GROUPS.flatMap((g) => g.fields).find((f) => f.key === key);
 
 /** Признак `/health.features`, с которым сервер знает ключ (M8.10 §3.2): без признака поле не
- * показывается — ни у старого сервера, ни пока признаки не получены. */
+ * показывается — ни у старого сервера, ни пока признаки не получены (ответ `/health` ещё не пришёл
+ * или не пришёл вовсе) **[решение исполнителя M8.10]**. */
 export const FIELD_FEATURE: Record<string, string> = { preprocess_parallel: 'preprocess_lanes' };
 
 /** Показывать ли поле при признаках сервера `features`. */

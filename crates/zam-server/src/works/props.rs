@@ -56,14 +56,41 @@ struct Entry {
     slots: Option<u32>,
     /// Когда получено; `None` — ещё не спрашивали.
     at: Option<Instant>,
-    /// Обновление идёт.
-    refreshing: bool,
+    /// Номер идущего обновления ([`PropsCache::begin`]); `None` — не идёт.
+    refreshing: Option<u64>,
+}
+
+/// Записи и счётчик номеров обновлений.
+#[derive(Debug, Default)]
+struct Inner {
+    map: HashMap<PointKey, Entry>,
+    next: u64,
 }
 
 /// Кэш ёмкости точек (общий у процесса — [`super::exec::CallSlots::props`]).
 #[derive(Debug, Clone, Default)]
 pub struct PropsCache {
-    entries: Arc<Mutex<HashMap<PointKey, Entry>>>,
+    inner: Arc<Mutex<Inner>>,
+}
+
+/// Идущее обновление точки ([`PropsCache::begin`]). Уничтожение без итога — проба брошена
+/// (вкладку закрыли), поток запроса упал — снимает флаг «обновление идёт»: следующая справка
+/// обновит ёмкость сама. Флаг более позднего обновления той же точки не трогает.
+struct Refreshing {
+    cache: PropsCache,
+    key: PointKey,
+    id: u64,
+}
+
+impl Drop for Refreshing {
+    fn drop(&mut self) {
+        let mut g = self.cache.lock();
+        if let Some(e) = g.map.get_mut(&self.key)
+            && e.refreshing == Some(self.id)
+        {
+            e.refreshing = None;
+        }
+    }
 }
 
 /// Ёмкость точки из кэша ([`capacity`]).
@@ -76,56 +103,62 @@ pub struct Capacity {
 }
 
 impl PropsCache {
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<PointKey, Entry>> {
-        self.entries.lock().unwrap_or_else(|e| e.into_inner())
+    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Ёмкость точки `key` на момент `now`.
     pub fn lookup_at(&self, key: &PointKey, now: Instant) -> Capacity {
-        match self.lock().get(key) {
+        match self.lock().map.get(key) {
             None => Capacity {
                 slots: None,
                 stale: true,
             },
             Some(e) => Capacity {
                 slots: e.slots,
-                stale: !e.refreshing
+                stale: e.refreshing.is_none()
                     && e.at
                         .is_none_or(|at| now.saturating_duration_since(at) >= PROPS_TTL),
             },
         }
     }
 
-    /// Начать обновление точки: `false` — уже идёт.
-    fn begin(&self, key: &PointKey) -> bool {
-        let mut m = self.lock();
-        let e = m.entry(key.clone()).or_insert(Entry {
+    /// Начать обновление точки: страж обновления; `None` — уже идёт.
+    fn begin(&self, key: &PointKey) -> Option<Refreshing> {
+        let mut g = self.lock();
+        let id = g.next;
+        g.next += 1;
+        let e = g.map.entry(key.clone()).or_insert(Entry {
             slots: None,
             at: None,
-            refreshing: false,
+            refreshing: None,
         });
-        if e.refreshing {
-            return false;
+        if e.refreshing.is_some() {
+            return None;
         }
-        e.refreshing = true;
-        true
+        e.refreshing = Some(id);
+        Some(Refreshing {
+            cache: self.clone(),
+            key: key.clone(),
+            id,
+        })
     }
 
     /// Итог запроса (`None` — неизвестно) на момент `now`; обновление закончено.
     pub fn store_at(&self, key: &PointKey, slots: Option<u32>, now: Instant) {
-        self.lock().insert(
+        self.lock().map.insert(
             key.clone(),
             Entry {
                 slots,
                 at: Some(now),
-                refreshing: false,
+                refreshing: None,
             },
         );
     }
 
     /// Записей в кэше (тесты).
     pub fn len(&self) -> usize {
-        self.lock().len()
+        self.lock().map.len()
     }
 
     /// Кэш пуст (тесты).
@@ -135,7 +168,9 @@ impl PropsCache {
 }
 
 /// Ёмкость точки подключения `p` из кэша процесса (без запроса): облако и не OpenAI —
-/// «не ограничена», без обновления.
+/// «не ограничена», без обновления. Без пользователя и без своего аудита: устаревшую запись
+/// вызывающий обновляет после аудита `key_use` своего запуска ([`refresh_later`]) **[решение
+/// исполнителя M8.10]**.
 pub fn capacity(st: &AppState, p: &Prepared) -> Capacity {
     match point(p) {
         None => Capacity {
@@ -171,25 +206,28 @@ fn spawn_fetch(p: &Prepared, done: impl FnOnce(Option<u32>) + Send + 'static) ->
 }
 
 /// Фоновое обновление ёмкости точки `p` (препроцессинг — после аудита `key_use` своего запуска):
-/// без ожидания; уже идёт или точка не спрашивается — ничего.
+/// без ожидания; уже идёт или точка не спрашивается — ничего. Поток не запустился или упал —
+/// страж снимает флаг, обновит следующая справка.
 pub fn refresh_later(cache: &PropsCache, p: &Prepared) {
     let Some(key) = point(p) else {
         return;
     };
-    if !cache.begin(&key) {
+    let Some(guard) = cache.begin(&key) else {
         return;
-    }
-    let (c, k) = (cache.clone(), key.clone());
-    if !spawn_fetch(p, move |slots| c.store_at(&k, slots, Instant::now())) {
-        cache.store_at(&key, None, Instant::now());
-    }
+    };
+    let c = cache.clone();
+    spawn_fetch(p, move |slots| {
+        c.store_at(&guard.key, slots, Instant::now());
+        drop(guard);
+    });
 }
 
 /// Обновление ёмкости точки `p` с ожиданием (проба подключения — после своего аудита
 /// `key_use`): итог запроса, он же — в кэше; точка не спрашивается — `None` без запроса.
 pub async fn refresh(cache: &PropsCache, p: &Prepared) -> Option<u32> {
     let key = point(p)?;
-    cache.begin(&key);
+    // проба брошена до итога — страж снимает флаг (идёт фоновое — проба спрашивает всё равно)
+    let _guard = cache.begin(&key);
     let (tx, rx) = tokio::sync::oneshot::channel();
     let slots = if spawn_fetch(p, move |slots| {
         let _ = tx.send(slots);
@@ -294,10 +332,11 @@ mod tests {
                 stale: true
             }
         );
-        assert!(cache.begin(&key));
-        assert!(!cache.begin(&key), "обновление уже идёт");
+        let guard = cache.begin(&key).expect("обновление начато");
+        assert!(cache.begin(&key).is_none(), "обновление уже идёт");
         assert!(!cache.lookup_at(&key, at(700)).stale);
         cache.store_at(&key, Some(4), at(700));
+        drop(guard);
         assert_eq!(
             cache.lookup_at(&key, at(1299)),
             Capacity {
@@ -330,5 +369,41 @@ mod tests {
             assert_eq!(refresh(&other, p).await, None);
         }
         assert!(other.is_empty());
+    }
+
+    /// Обновление брошено без итога (проба отменена, поток упал) — страж снимает флаг «идёт»:
+    /// запись снова устаревшая, следующая справка обновит сама. Страж старого обновления флаг
+    /// более позднего не снимает.
+    #[test]
+    fn abandoned_refresh_clears_flag() {
+        let cache = PropsCache::default();
+        let p = Prepared::for_test(
+            "openai",
+            "qwen",
+            route("192.168.0.117", "192.168.0.117:8080", false),
+        );
+        let key = point(&p).unwrap();
+        let t0 = Instant::now();
+        let g = cache.begin(&key).expect("первое обновление");
+        assert!(cache.begin(&key).is_none());
+        assert!(!cache.lookup_at(&key, t0).stale, "обновление идёт");
+        drop(g);
+        assert_eq!(
+            cache.lookup_at(&key, t0),
+            Capacity {
+                slots: None,
+                stale: true
+            },
+            "флаг снят"
+        );
+        // итог первого записан раньше его стража, второе уже идёт — страж первого его не снимает
+        let g1 = cache.begin(&key).unwrap();
+        cache.store_at(&key, Some(2), t0);
+        let g2 = cache.begin(&key).expect("после итога — новое обновление");
+        drop(g1);
+        assert!(cache.begin(&key).is_none(), "второе обновление ещё идёт");
+        assert_eq!(cache.lookup_at(&key, t0).slots, Some(2));
+        drop(g2);
+        assert!(cache.begin(&key).is_some());
     }
 }

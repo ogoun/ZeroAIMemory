@@ -39,8 +39,11 @@ const INSIGHT_BODY: &str = "Пульсарус слушает порт 7700 ря
 /// Начало первой строки справки-страховки при `busy` (M8.10 §3.2).
 const BUSY_HEAD: &str =
     "ZeroAIMemory: к запросу — лучшие совпадения поиска (модель занята другой работой;";
-/// Ожидание слота (`grace`) при `budget_ms = 30000` — 2 с; запас на ответ — 0,5 с.
-const BUSY_MAX: Duration = Duration::from_millis(2_500);
+/// Ожидание слота на сервере: `grace` при `budget_ms = 30000` — 2 с, запас на слияние — 0,5 с.
+const BUSY_WAIT_MAX: Duration = Duration::from_millis(2_500);
+/// Ответ `busy` по часам: 2 с ожидания, 1,5 с — путь `/recall` вне ожидания (обычные подсказки,
+/// настройки, сборка справки, журнал, отметки, HTTP) и 2 с запаса на загруженный CI (как D66).
+const BUSY_WALL_MAX: Duration = Duration::from_millis(2_000 + 1_500 + 2_000);
 
 /// Сервер теста с петлёй; окно ночи — через 12 ч от сейчас: режим `model` у подключения не
 /// должен запустить ночь посреди сценария (счёт запросов к модели).
@@ -219,11 +222,27 @@ async fn preprocess_key_use(a: &Api) -> usize {
         .count()
 }
 
-/// Время ожидания слота в ответе — без затравки (поиск идёт до ожидания).
-fn waited(j: &Value, took: Duration) -> Duration {
-    took.saturating_sub(Duration::from_millis(
-        j["preprocess"]["seed_ms"].as_u64().unwrap_or(0),
-    ))
+/// `busy` пришёл быстро (§14.1 «ответ ≤ 2,5 с» при `budget_ms = 30000`) **[решение исполнителя
+/// M8.10]**: ожидание мерится на сервере — `total_ms` строки журнала с причиной `busy` минус
+/// затравка `seed_ms` ответа (она идёт до ожидания): от 1,9 до 2,5 с, то есть справка ждала слот
+/// `grace`, а не отказала сразу и не ждала срок запроса. По часам — широкий предел
+/// [`BUSY_WALL_MAX`]: остальной путь `/recall` в 0,5 с на загруженном CI не уложится, а прежнее
+/// ожидание до срока (30 с) и этот предел отличает.
+async fn assert_busy_fast(a: &Api, j: &Value, took: Duration) {
+    assert!(took <= BUSY_WALL_MAX, "{took:?}: {j}");
+    let rows = preprocess_rows(a).await;
+    let busy: Vec<&Value> = rows
+        .iter()
+        .filter(|r| r["preprocess"]["reason"] == "busy")
+        .collect();
+    assert_eq!(busy.len(), 1, "{rows:?}");
+    let total = busy[0]["preprocess"]["total_ms"].as_u64().unwrap();
+    let seed = j["preprocess"]["seed_ms"].as_u64().unwrap();
+    let waited = Duration::from_millis(total.saturating_sub(seed));
+    assert!(
+        waited >= Duration::from_millis(1_900) && waited <= BUSY_WAIT_MAX,
+        "ожидание {waited:?} (total_ms {total}, seed_ms {seed}): {j}"
+    );
 }
 
 /// §3.1: у сервера модели 2 слота, ручной запуск держит ответ (фоновая полоса `max_parallel = 1`
@@ -278,7 +297,7 @@ async fn fail_fast_when_busy() {
     };
     let ((j1, _), (j2, took)) = tokio::join!(first, second);
     assert_eq!(j2["preprocess"]["outcome"], "fallback", "{j2}");
-    assert!(waited(&j2, took) <= BUSY_MAX, "{took:?}: {j2}");
+    assert_busy_fast(&a, &j2, took).await;
     let text = j2["text"].as_str().unwrap();
     assert!(text.starts_with(BUSY_HEAD), "{text}");
     assert_eq!(j2["preprocess"]["steps"], 0, "{j2}");
@@ -312,7 +331,7 @@ async fn fail_fast_single_slot_known() {
     assert_eq!(a.st.model_calls.available_interactive(), 2);
     let (j, took) = deep(&a, "s-single").await;
     assert_eq!(j["preprocess"]["outcome"], "fallback", "{j}");
-    assert!(waited(&j, took) <= BUSY_MAX, "{took:?}: {j}");
+    assert_busy_fast(&a, &j, took).await;
     assert!(j["text"].as_str().unwrap().starts_with(BUSY_HEAD), "{j}");
     assert_eq!(
         m.count(),
