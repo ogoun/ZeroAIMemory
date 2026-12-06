@@ -203,7 +203,8 @@ fn new_session(source: Option<&str>) -> bool {
 /// корня; M8.10 §17.6в п. 3 — без журнала строки нет). Одно условие и для места строки в канале
 /// ([`reserve`] в `output_limit`), и для запуска её подсчёта ([`spawn`]): строка, место которой
 /// не вычтено, не появляется (правка рецензии T13а, Important 1). Без сети и git — до `/recall`:
-/// чтение `.zeroaimemory/config.toml` и `stat` журнала.
+/// чтение `.zeroaimemory/config.toml` и `stat` журнала и ссылок на пути к нему только внутри
+/// корня (сетевой путь и цель ссылки вне корня отвергаются по тексту — проверка 3, G1).
 pub fn possible(env: &Env, source: Option<&str>) -> bool {
     new_session(source) && env.solution.is_some() && changelog_path(&env.root).is_some()
 }

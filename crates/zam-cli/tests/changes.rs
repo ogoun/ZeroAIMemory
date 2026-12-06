@@ -352,12 +352,12 @@ fn flush_write_idempotent_keeps_bom_crlf() {
     assert!(!p.read("CHANGELOG.md").contains(&format!("zam:c:{c}")));
 }
 
-/// Символическая ссылка (или точка соединения Windows — без прав администратора) `link` на
-/// каталог `target`.
-fn dir_link(target: &Path, link: &Path) -> bool {
+/// Символическая ссылка (или точка соединения Windows — без права на ссылки) `link` на каталог
+/// `target` (его может и не быть — висячая ссылка); не создана — причина.
+fn dir_link(target: &Path, link: &Path) -> Result<(), String> {
     #[cfg(unix)]
     {
-        std::os::unix::fs::symlink(target, link).is_ok()
+        std::os::unix::fs::symlink(target, link).map_err(|e| format!("symlink: {e}"))
     }
     #[cfg(windows)]
     {
@@ -370,21 +370,42 @@ fn dir_link(target: &Path, link: &Path) -> bool {
             let s = full.to_string_lossy().replace('/', "\\");
             s.strip_prefix(r"\\?\").map_or(s.clone(), str::to_string)
         };
-        std::os::windows::fs::symlink_dir(target, link).is_ok()
-            || std::process::Command::new("cmd")
-                .args(["/C", "mklink", "/J"])
-                .arg(win(link))
-                .arg(win(target))
-                .output()
-                .is_ok_and(|o| o.status.success())
+        let Err(e) = std::os::windows::fs::symlink_dir(target, link) else {
+            return Ok(());
+        };
+        let o = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(win(link))
+            .arg(win(target))
+            .output()
+            .map_err(|m| format!("symlink_dir: {e}; mklink /J: {m}"))?;
+        if o.status.success() {
+            Ok(())
+        } else {
+            Err(format!(
+                "symlink_dir: {e}; mklink /J: {:?}, {}",
+                o.status.code(),
+                String::from_utf8_lossy(&o.stderr).trim()
+            ))
+        }
     }
 }
 
-/// Проверка 2 M8.10 (F1, F2): `[changes] file` чужого `.zeroaimemory/config.toml` не уводит
-/// запись за пределы проекта — на Windows `\x` (от корня диска) и `C:x` (от текущего каталога
-/// диска), везде — каталог-ссылка внутри проекта, ведущий наружу (на Windows — точка
-/// соединения). `flush --write` без пути отказывает кодом 6 до запросов (сервер недоступен —
-/// иначе был бы код 2), файла вне проекта нет.
+/// Символическая ссылка `link` на файл `target` (на Windows — только с правом на ссылки); не
+/// создана — причина.
+fn file_link(target: &Path, link: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    let r = std::os::unix::fs::symlink(target, link);
+    #[cfg(windows)]
+    let r = std::os::windows::fs::symlink_file(target, link);
+    r.map_err(|e| format!("symlink: {e}"))
+}
+
+/// Проверки 2–3 M8.10 (F1, F2, G1): `[changes] file` чужого `.zeroaimemory/config.toml` не уводит
+/// запись за пределы проекта — на Windows `\x` (от корня диска), `C:x` (от текущего каталога
+/// диска), сетевые пути и путь устройства; везде — каталог-ссылка внутри проекта, ведущий наружу
+/// (на Windows — точка соединения). `flush --write` без пути отказывает кодом 6 до запросов
+/// (сервер недоступен — иначе был бы код 2), файла вне проекта нет.
 #[test]
 fn flush_refuses_remembered_path_escaping_root() {
     let p = Proj::new("escape", "http://127.0.0.1:9", "zam_test");
@@ -402,11 +423,19 @@ fn flush_refuses_remembered_path_escaping_root() {
             c,
             vec![PathBuf::from(format!(r"C:\{name}")), p.root.join(&name)],
         ));
+        // проверка 3 (G1): сетевые пути и путь устройства — отказ по тексту, без обращения к ним
+        for unc in [
+            r"\\127.0.0.1\zam-nope\",
+            "//127.0.0.1/zam-nope/",
+            r"\\?\UNC\127.0.0.1\zam-nope\",
+            r"\\.\pipe\",
+        ] {
+            cases.push((format!("{unc}{name}"), Vec::new()));
+        }
     }
-    if dir_link(&outside, &p.root.join("out")) {
-        cases.push((format!("out/{name}"), vec![outside.join(&name)]));
-    } else {
-        eprintln!("ссылка на каталог не создана — случай со ссылкой пропущен");
+    match dir_link(&outside, &p.root.join("out")) {
+        Ok(()) => cases.push((format!("out/{name}"), vec![outside.join(&name)])),
+        Err(e) => eprintln!("ссылка на каталог не создана ({e}) — случай со ссылкой пропущен"),
     }
     for (raw, targets) in &cases {
         // TOML-строка в одинарных кавычках — без экранирования `\`
@@ -421,6 +450,95 @@ fn flush_refuses_remembered_path_escaping_root() {
         for t in targets {
             assert!(!t.exists(), "{raw}: создан {}", t.display());
         }
+    }
+}
+
+/// Проверка 3 M8.10 (G2–G4): журнал по умолчанию `CHANGELOG.md` — ссылка наружу (на файл, на
+/// каталог) или висячая (наружу и внутрь проекта): `flush --write` отказывает кодом 6 до
+/// запросов; снаружи ничего не изменено и не создано, ссылка не заменена файлом.
+#[test]
+fn flush_refuses_default_changelog_link() {
+    let p = Proj::new("default-link", "http://127.0.0.1:9", "zam_test");
+    let outside = tmp("default-link-outside");
+    std::fs::write(outside.join("bashrc"), "export A=1\n").unwrap();
+    let link = p.root.join("CHANGELOG.md");
+    let cases = [
+        ("файл снаружи", outside.join("bashrc"), false),
+        ("каталог снаружи", outside.clone(), true),
+        ("висячая наружу", outside.join("nope"), true),
+        ("висячая внутрь", p.root.join("nowhere"), true),
+    ];
+    for (what, target, dir) in &cases {
+        let _ = std::fs::remove_file(&link).or_else(|_| std::fs::remove_dir(&link));
+        let made = if *dir {
+            dir_link(target, &link)
+        } else {
+            file_link(target, &link)
+        };
+        if let Err(e) = made {
+            eprintln!("{what}: ссылка не создана ({e}) — случай пропущен");
+            continue;
+        }
+        let o = p.zam(&["changes", "flush", "--write", "--no-docs"], b"");
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(o.status.code(), Some(6), "{what}: {err}");
+        assert!(
+            err.contains("CHANGELOG.md — путь вне проекта"),
+            "{what}: {err}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(outside.join("bashrc")).unwrap(),
+            "export A=1\n",
+            "{what}"
+        );
+        let names: Vec<String> = std::fs::read_dir(&outside)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["bashrc"], "{what}");
+        assert!(!p.root.join("nowhere").exists(), "{what}");
+        let m = std::fs::symlink_metadata(&link).unwrap();
+        assert!(m.file_type().is_symlink(), "{what}: ссылка заменена");
+    }
+}
+
+/// Проверка 3 M8.10: ссылка внутри проекта на место внутри проекта — не отказ. Запомненный путь
+/// через каталог-ссылку (на Windows — точку соединения) и `CHANGELOG.md`-ссылка по умолчанию
+/// пишут в свою цель, ссылка остаётся ссылкой.
+#[test]
+fn flush_writes_through_link_inside_root() {
+    let (url, tok) = start("inner-link");
+    let p = Proj::new("inner-link", &url, &tok);
+    let a = p.log("feat", "Первое", "", &[]);
+    let mark = format!("zam:c:{a}");
+    let is_link = |rel: &str| {
+        std::fs::symlink_metadata(p.root.join(rel)).is_ok_and(|m| m.file_type().is_symlink())
+    };
+    std::fs::create_dir_all(p.root.join("docs")).unwrap();
+    match dir_link(&p.root.join("docs"), &p.root.join("docs2")) {
+        Ok(()) => {
+            p.write(
+                ".zeroaimemory/config.toml",
+                "[changes]\nfile = 'docs2/CHANGES.md'\n",
+            );
+            ok(&p.zam(&["changes", "flush", "--write", "--no-docs"], b""));
+            assert!(p.read("docs/CHANGES.md").contains(&mark));
+            assert!(is_link("docs2"));
+            std::fs::remove_file(p.root.join(".zeroaimemory/config.toml")).unwrap();
+        }
+        Err(e) => eprintln!("ссылка на каталог не создана ({e}) — случай пропущен"),
+    }
+    p.write("docs/CHANGELOG.md", "# Журнал\n");
+    match file_link(
+        &p.root.join("docs/CHANGELOG.md"),
+        &p.root.join("CHANGELOG.md"),
+    ) {
+        Ok(()) => {
+            ok(&p.zam(&["changes", "flush", "--write", "--no-docs"], b""));
+            assert!(p.read("docs/CHANGELOG.md").contains(&mark));
+            assert!(is_link("CHANGELOG.md"));
+        }
+        Err(e) => eprintln!("ссылка на файл не создана ({e}) — случай пропущен"),
     }
 }
 

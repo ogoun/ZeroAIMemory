@@ -689,7 +689,9 @@ fn drop_local_url(
 /// только новый и с правами прежнего с самого создания (`zam_core::fsx::write_new_like`; M8.9,
 /// волна правок стыков, W3), затем rename (`zam_core::fsx::rename_over`: файл «только для
 /// чтения» заменяется и на Windows; 3 попытки через 50 мс: на Windows файл бывает занят
-/// антивирусом или редактором); не удалось — запись поверх файла. Ею же пишет журнал изменений
+/// антивирусом или редактором); не удалось — запись поверх обычного файла или на пустое место.
+/// Поверх ссылки (висячей, на каталог) и каталога — нет, ошибка замены: `std::fs::write` прошёл
+/// бы по ссылке и создал файл в её цели (M8.10 проверка 3, G3). Ею же пишет журнал изменений
 /// `zam changes flush --write` (M8.5).
 pub(crate) fn write_project_file(target: &Path, bytes: &[u8]) -> Result<(), CliError> {
     let fail = |e: std::io::Error| CliError::config(format!("запись {}: {e}", target.display()));
@@ -708,15 +710,20 @@ pub(crate) fn write_project_file(target: &Path, bytes: &[u8]) -> Result<(), CliE
     ));
     let meta = std::fs::metadata(target).ok().filter(|m| m.is_file());
     zam_core::fsx::write_new_like(&tmp, bytes, meta.as_ref()).map_err(fail)?;
+    let mut last = std::io::Error::other("замена не выполнена");
     for attempt in 0..3 {
-        if zam_core::fsx::rename_over(&tmp, target).is_ok() {
-            return Ok(());
+        match zam_core::fsx::rename_over(&tmp, target) {
+            Ok(()) => return Ok(()),
+            Err(e) => last = e,
         }
         if attempt < 2 {
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
     }
     let _ = std::fs::remove_file(&tmp);
+    if std::fs::symlink_metadata(target).is_ok_and(|m| !m.file_type().is_file()) {
+        return Err(fail(last));
+    }
     std::fs::write(target, bytes).map_err(fail)
 }
 
