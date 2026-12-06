@@ -10,6 +10,7 @@ use rusqlite::types::{FromSql, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicI64, Ordering};
 use zam_core::{Id, SolutionGuid, generate_token, hash_token};
 
 use crate::time::{conv_err, fmt_ts, ts_at, ts_opt};
@@ -312,6 +313,21 @@ pub(crate) fn renewed_expiry(
     }
     let next = idle.min(created_at.checked_add(SESSION_MAX).ok()?);
     (next > expires_at).then_some(next)
+}
+
+/// Последнее предупреждение о сбое записи продления веб-сессии (Unix-секунды).
+static RENEW_WARNED_AT: AtomicI64 = AtomicI64::new(i64::MIN);
+
+/// Пора ли предупредить о сбое записи продления: не чаще раза в [`SESSION_RENEW_EVERY`] на
+/// процесс, прочие — `debug`. Постоянный сбой (диск полон, база только на чтение) повторяется на
+/// каждом запросе каждой сессии: продление не записалось, следующий запрос пробует снова.
+fn renew_warn_due(now: Timestamp) -> bool {
+    let at = now.as_second();
+    let last = RENEW_WARNED_AT.load(Ordering::Relaxed);
+    at.saturating_sub(last) >= SESSION_RENEW_EVERY.as_secs()
+        && RENEW_WARNED_AT
+            .compare_exchange(last, at, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
 }
 
 /// Пишет запись аудита в транзакции вызывающего (действие и его аудит — атомарно).
@@ -859,7 +875,10 @@ impl SystemStore {
                     Ok(1) => ws.expires_at = next,
                     Ok(_) => {}
                     // сбой продления не отклоняет живую сессию: прежний срок ещё не прошёл
-                    Err(e) => tracing::warn!(error = %e, "продление веб-сессии не записано"),
+                    Err(e) if renew_warn_due(now) => {
+                        tracing::warn!(error = %e, "продление веб-сессии не записано")
+                    }
+                    Err(e) => tracing::debug!(error = %e, "продление веб-сессии не записано"),
                 }
                 Ok(Some(ws))
             }
@@ -1283,5 +1302,23 @@ impl SystemStore {
                 Ok(())
             })
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Сбой записи продления предупреждает не чаще раза в `SESSION_RENEW_EVERY` (рецензия T13б,
+    /// Minor 6): первая — `warn`, до 10 мин после неё — нет, ровно через 10 мин — снова.
+    #[test]
+    fn renew_warning_throttled() {
+        let t0: Timestamp = "2026-12-06T12:00:00Z".parse().unwrap();
+        let sec = SignedDuration::from_secs(1);
+        assert!(renew_warn_due(t0));
+        assert!(!renew_warn_due(t0));
+        assert!(!renew_warn_due(t0 + SESSION_RENEW_EVERY - sec));
+        assert!(renew_warn_due(t0 + SESSION_RENEW_EVERY));
+        assert!(!renew_warn_due(t0 + SESSION_RENEW_EVERY + sec));
     }
 }

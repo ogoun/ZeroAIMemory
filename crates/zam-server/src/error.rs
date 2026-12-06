@@ -9,7 +9,8 @@ use zam_store::StoreError;
 /// Тип problem «символа нет в карте кода» (M5.6 §9): MCP `memory_code` отличает его от прочих 404.
 pub const CODE_SYMBOL_NOT_FOUND: &str = "/problems/code-symbol-not-found";
 
-/// Тип problem отказа CSRF (M8.10 §17.6б п. 1): WebUI отличает его от нехватки прав (`about:blank`).
+/// Тип problem отказа CSRF (M8.10 §17.6б п. 1): WebUI отличает его от нехватки прав
+/// (`about:blank`).
 pub const CSRF_PROBLEM: &str = "/problems/csrf";
 /// `title` и `detail` отказа CSRF (M8.10 §17.6б п. 1, дословно).
 pub const CSRF_TITLE: &str = "Страница устарела: вход в этом браузере сменился — обновите страницу";
