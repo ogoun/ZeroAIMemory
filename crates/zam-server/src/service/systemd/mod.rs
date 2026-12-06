@@ -649,11 +649,11 @@ pub enum UninstallStep {
     /// обновление сервера — жду его итога, до N мин» (N — его `TimeoutStopSec`): помощник по
     /// SIGTERM доводит задачу до итога. Состояние не узнать — отказ (юниты не удаляются).
     StopIfActive(String),
-    /// Ждать, пока юнит не освободится ([`unit_busy`]: идёт или поставлен запуск), до
-    /// [`rescue_wait_limit`], с печатью «идёт доводка обновления — жду её итога, до N мин» — без
-    /// `stop`: остановка отменила бы поставленное `OnFailure` задание доводки, а идущую доводку
-    /// прервала бы (Ruling F12). Состояние не узнать сразу — отказ; посреди ожидания — опрос
-    /// продолжается.
+    /// Ждать, пока доводка не освободится ([`unit_busy`]: идёт или поставлен запуск), до
+    /// [`recovery_wait_limit`], с печатью «идёт доводка обновления — жду её итога, до N мин» —
+    /// без `stop`: остановка отменила бы поставленное задание доводки (`OnFailure` у `-rescue`,
+    /// запуск службы у `-recover`), а идущую доводку прервала бы (Ruling F12). Состояние не узнать
+    /// сразу — отказ; посреди ожидания — опрос продолжается.
     WaitInactive(String),
     /// `systemctl disable <юнит>`, если файл юнита есть: связь `RequiredBy` снимается до
     /// удаления файла.
@@ -668,14 +668,17 @@ pub enum UninstallStep {
 /// больше не запустит помощника) → помощник работает — `stop` (ждёт его итога за
 /// `TimeoutStopSec`) → ждать доводку `<имя>-update-rescue.service`: помощник, убитый по сроку,
 /// запускает её через `OnFailure` **[решение исполнителя M8.10, Ruling F12: ожидание, не
-/// `stop`]** → ещё раз `disable --now` путь-юнита → `disable` `-recover` → `disable --now`
-/// службы → удалить пять файлов юнитов (служба и четыре юнита помощника) → `daemon-reload`.
+/// `stop`]** → ждать доводку `<имя>-update-recover.service`: её запускает старт службы, если
+/// осталась запись о намерении → ещё раз `disable --now` путь-юнита → `disable` `-recover` →
+/// `disable --now` службы → удалить пять файлов юнитов (служба и четыре юнита помощника) →
+/// `daemon-reload`.
 ///
-/// Повтор выключения путь-юнита (Ruling контроллера, рецензия T6, Important 1): откат помощника
-/// и доводка `-rescue` возвращают прежние юниты (`service install` прежним бинарником) — тот
-/// снова включает и запускает путь-юнит, а заодно `-recover` и службу; всё, что включает
-/// `install`, выключается после ожидания — после `uninstall` не остаётся ни одного юнита.
-/// Чистая функция — тест без systemd.
+/// Повтор выключения путь-юнита и ожидание `-recover` (Ruling контроллера, рецензия T6,
+/// Important 1 и повторная рецензия, наблюдение 1): откат помощника и обе доводки (`-rescue`
+/// и `-recover`) возвращают прежние юниты (`service install` прежним бинарником) — тот снова
+/// включает и запускает путь-юнит, а заодно `-recover` и службу. Поэтому всё, что включает
+/// `install`, выключается после всех ожиданий, последними шагами перед удалением файлов, —
+/// после `uninstall` не остаётся ни одного юнита. Чистая функция — тест без systemd.
 pub fn uninstall_steps(name: &str) -> Vec<UninstallStep> {
     let [path_unit, helper_unit, recover_unit, rescue_unit] = update_unit_names(name);
     let [path, service, recover, rescue] = update_unit_paths(name);
@@ -683,6 +686,7 @@ pub fn uninstall_steps(name: &str) -> Vec<UninstallStep> {
         UninstallStep::DisableNow(path_unit.clone()),
         UninstallStep::StopIfActive(helper_unit),
         UninstallStep::WaitInactive(rescue_unit),
+        UninstallStep::WaitInactive(recover_unit.clone()),
         UninstallStep::DisableNow(path_unit),
         UninstallStep::Disable(recover_unit),
         UninstallStep::DisableNow(format!("{name}.service")),
@@ -721,11 +725,11 @@ pub fn need_daemon_reload(show: &str) -> bool {
     show.lines().any(|l| l.trim() == "NeedDaemonReload=yes")
 }
 
-/// Предел ожидания доводки `-rescue` в `service uninstall` по выводу `systemctl show -p
-/// TimeoutStartUSec -p TimeoutStopUSec` её юнита: запуск снимается по сроку запуска сигналом и
-/// длится ещё до срока остановки, плюс минута; срок не разобран — как у юнита при наибольшем
-/// `start_timeout_s`.
-pub fn rescue_wait_limit(show: &str) -> Duration {
+/// Предел ожидания доводки (`-rescue`, `-recover`) в `service uninstall` по выводу `systemctl
+/// show -p TimeoutStartUSec -p TimeoutStopUSec` её юнита: запуск снимается по сроку запуска
+/// сигналом и длится ещё до срока остановки, плюс минута; срок не разобран — как у `-rescue`
+/// при наибольшем `start_timeout_s` (дольше `-recover` с его 70 мин).
+pub fn recovery_wait_limit(show: &str) -> Duration {
     let fallback = update_stop_timeout(*crate::config::UpdateSection::START_TIMEOUT_S.end());
     let get = |key: &str| {
         show_value(show, key)
@@ -1020,9 +1024,9 @@ mod ops {
     }
 
     /// `service uninstall` по шагам [`uninstall_steps`] (M8.10 §9.3): путь-юнит; помощник
-    /// работает — остановка с ожиданием его итога; доводка `-rescue` идёт или поставлена —
-    /// ожидание её итога (без `stop`); путь-юнит ещё раз; `-recover`; служба; пять файлов
-    /// юнитов; `daemon-reload`.
+    /// работает — остановка с ожиданием его итога; доводки `-rescue` и `-recover` идут или
+    /// поставлены — ожидание их итога (без `stop`); путь-юнит ещё раз; `-recover`; служба; пять
+    /// файлов юнитов; `daemon-reload`.
     pub fn uninstall(name: &str) -> Result<(), ServiceError> {
         validate_name(name)?;
         require_root("удаление службы")?;
@@ -1088,9 +1092,10 @@ mod ops {
         ))
     }
 
-    /// Ждать, пока доводка `unit` не освободится ([`unit_busy`]), до [`rescue_wait_limit`] (Ruling
-    /// F12: без `stop`). Состояние не узнать сразу — отказ; посреди ожидания — «неизвестно», опрос
-    /// продолжается. Не дождались — отказ: юниты не удаляются, пока доводка идёт.
+    /// Ждать, пока доводка `unit` не освободится ([`unit_busy`]), до [`recovery_wait_limit`]
+    /// (Ruling F12: без `stop`). Состояние не узнать сразу — отказ; посреди ожидания —
+    /// «неизвестно», опрос продолжается. Не дождались — отказ: юниты не удаляются, пока доводка
+    /// идёт.
     fn wait_inactive(unit: &str) -> Result<(), ServiceError> {
         let props = ["ActiveState", "Job", "TimeoutStartUSec", "TimeoutStopUSec"];
         let state = show(&[unit], &props);
@@ -1099,7 +1104,7 @@ mod ops {
             Some(false) => return Ok(()),
             Some(true) => {}
         }
-        let limit = rescue_wait_limit(&state);
+        let limit = recovery_wait_limit(&state);
         println!(
             "идёт доводка обновления — жду её итога, до {} мин",
             minutes(limit)

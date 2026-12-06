@@ -205,7 +205,7 @@ pub async fn check_update_stop_timeout(
         let name = m
             .service
             .filter(|_| m.kind == ModeKind::Systemd && m.can_apply)?;
-        let unit = format!("{name}-update.service");
+        let [_, unit, _, _] = systemd::update_unit_names(&name);
         let actual = systemd::probe_unit_timeout(&unit);
         Some((
             unit,

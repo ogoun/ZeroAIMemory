@@ -546,9 +546,11 @@ pub struct Mode {
     pub reason: Option<String>,
 }
 
-/// Путь-юнит помощника обновления службы `name` (`service install`, §5.1).
+/// Путь-юнит помощника обновления службы `name` (`service install`, §5.1): первый из
+/// [`crate::service::systemd::update_unit_paths`].
 pub fn helper_path_unit(name: &str) -> PathBuf {
-    PathBuf::from(format!("/etc/systemd/system/{name}-update.path"))
+    let [path, ..] = crate::service::systemd::update_unit_paths(name);
+    path
 }
 
 /// Причина режима консоли: обновить вручную или командой `zam-server update apply`.
@@ -902,10 +904,13 @@ pub fn state_name(s: JobState) -> String {
 /// помощника.
 fn pickup_hint(mode: &Mode, setup: &Setup, dir: &Path) -> String {
     match (mode.kind, mode.service.as_deref()) {
-        (ModeKind::Systemd, Some(name)) => format!(
-            "проверьте systemctl status {name}-update.path и выполните {}",
-            setup.install_command(ModeKind::Systemd, name)
-        ),
+        (ModeKind::Systemd, Some(name)) => {
+            let [path_unit, ..] = crate::service::systemd::update_unit_names(name);
+            format!(
+                "проверьте systemctl status {path_unit} и выполните {}",
+                setup.install_command(ModeKind::Systemd, name)
+            )
+        }
         _ => format!("см. {}", dir.join(LOG_FILE).display()),
     }
 }

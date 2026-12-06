@@ -696,9 +696,9 @@ fn recover_and_rescue_units() {
     );
 }
 
-/// M8.10 §9.3 (D30): порядок `service uninstall` — путь-юнит, помощник, доводка `-rescue`,
-/// ещё раз путь-юнит (рецензия T6, Important 1), `-recover`, служба, пять файлов юнитов,
-/// `daemon-reload`.
+/// M8.10 §9.3 (D30): порядок `service uninstall` — путь-юнит, помощник, доводки `-rescue` и
+/// `-recover`, ещё раз путь-юнит (рецензия T6, Important 1 и наблюдение 1 повторной рецензии),
+/// `-recover`, служба, пять файлов юнитов, `daemon-reload`.
 #[test]
 fn uninstall_steps_order() {
     use UninstallStep::*;
@@ -709,6 +709,7 @@ fn uninstall_steps_order() {
             DisableNow("zam-x-update.path".into()),
             StopIfActive("zam-x-update.service".into()),
             WaitInactive("zam-x-update-rescue.service".into()),
+            WaitInactive("zam-x-update-recover.service".into()),
             DisableNow("zam-x-update.path".into()),
             Disable("zam-x-update-recover.service".into()),
             DisableNow("zam-x.service".into()),
@@ -798,12 +799,65 @@ fn uninstall_steps_wait_rescue() {
     }
     // предел ожидания — срок запуска, срок остановки и минута; не разобраны — наибольшие
     assert_eq!(
-        rescue_wait_limit("TimeoutStartUSec=1h 20min\nTimeoutStopUSec=1h 20min\n"),
+        recovery_wait_limit("TimeoutStartUSec=1h 20min\nTimeoutStopUSec=1h 20min\n"),
         Duration::from_secs(4800 * 2 + 60)
     );
     assert_eq!(
-        rescue_wait_limit(""),
+        recovery_wait_limit(""),
         update_stop_timeout(7200) * 2 + Duration::from_secs(60)
+    );
+}
+
+/// Наблюдение 1 повторной рецензии T6 (Ruling контроллера, раунд правок 2): `-recover`
+/// запускается стартом службы при записи о намерении и в откате тоже возвращает прежние юниты
+/// (`service install` снова включает путь-юнит, `-recover` и службу). uninstall ждёт и её — без
+/// `stop` и без `disable --now` до ожидания (Ruling F12) — после остановки помощника; путь-юнит,
+/// `-recover` и служба выключаются после всех ожиданий, последними шагами перед удалением
+/// файлов. Предел ожидания `-recover` — её 70 мин запуска, срок остановки и минута.
+#[test]
+fn uninstall_steps_wait_recover() {
+    use UninstallStep::*;
+    let steps = uninstall_steps("zam");
+    let at = |s: UninstallStep| steps.iter().position(|x| *x == s).expect("шаг");
+    let helper = at(StopIfActive("zam-update.service".into()));
+    let recover = at(WaitInactive("zam-update-recover.service".into()));
+    assert!(helper < recover, "{steps:?}");
+    let last_wait = steps
+        .iter()
+        .rposition(|s| matches!(s, WaitInactive(_)))
+        .expect("ожидание");
+    let remove = steps
+        .iter()
+        .position(|s| matches!(s, Remove(_)))
+        .expect("Remove");
+    // `-recover` до своего ожидания не останавливается и не выключается
+    for s in &steps[..recover] {
+        if let StopIfActive(u) | DisableNow(u) | Disable(u) = s {
+            assert!(!u.contains("recover"), "{s:?}");
+        }
+    }
+    // после последнего ожидания и до удаления файлов — ровно выключение того, что включает
+    // `service install`
+    let mut tail: Vec<&str> = steps[last_wait + 1..remove]
+        .iter()
+        .map(|s| match s {
+            DisableNow(u) | Disable(u) => u.as_str(),
+            other => panic!("после ожиданий — только выключение: {other:?}"),
+        })
+        .collect();
+    tail.sort_unstable();
+    assert_eq!(
+        tail,
+        [
+            "zam-update-recover.service",
+            "zam-update.path",
+            "zam.service"
+        ],
+        "{steps:?}"
+    );
+    assert_eq!(
+        recovery_wait_limit("TimeoutStartUSec=1h 10min\nTimeoutStopUSec=1min 30s\n"),
+        Duration::from_secs(4200 + 90 + 60)
     );
 }
 

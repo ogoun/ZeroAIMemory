@@ -1930,8 +1930,8 @@ impl Default for UpdateSection {
 }
 
 impl UpdateSection {
-    /// Допустимые `start_timeout_s`, с: проверка конфигурации и запасной срок доводки `-rescue` в
-    /// `service uninstall` (`service::systemd::rescue_wait_limit`, M8.10 §9.3).
+    /// Допустимые `start_timeout_s`, с: проверка конфигурации и запасной срок доводки в
+    /// `service uninstall` (`service::systemd::recovery_wait_limit`, M8.10 §9.3).
     pub const START_TIMEOUT_S: std::ops::RangeInclusive<u64> = 60..=7200;
 
     fn validate(&self) -> Result<(), ConfigError> {
