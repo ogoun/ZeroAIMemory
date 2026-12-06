@@ -116,8 +116,9 @@ impl Proj {
         std::fs::write(p, text).unwrap();
     }
 
+    #[track_caller]
     fn read(&self, rel: &str) -> String {
-        std::fs::read_to_string(self.root.join(rel)).unwrap()
+        std::fs::read_to_string(self.root.join(rel)).unwrap_or_else(|e| panic!("{rel}: {e}"))
     }
 
     /// `zam hook session-start` с `source` и щедрым бюджетом: текст дайджеста.

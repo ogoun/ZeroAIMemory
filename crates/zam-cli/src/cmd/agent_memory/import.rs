@@ -28,8 +28,9 @@
 //! - **Срок и ход** (M8.10, замер владельца 2026-12-06): проверка похожих на настоящих файлах
 //!   памяти идёт больше минуты (признак «единицы» сервера), а клиент рвал её по общим 60 с — все
 //!   пункты уходили в ошибки срока. Ответ проверки ждётся до [`SIMILAR_WAIT`]; в терминале — строка
-//!   хода `k/N` в stderr; [`TIMEOUTS_MAX`] сроков проверки подряд — перенос прерывается
-//!   ([`stopped_text`]), оставшееся не трогается, память агента не выключается.
+//!   хода `k/N` в stderr; [`TIMEOUTS_MAX`] сроков подряд (ответа проверки или соединения — текст
+//!   различает) — перенос прерывается ([`stopped_text`]): записи вне реестра не трогаются и идут
+//!   в счёт непройденных, память агента не выключается.
 use std::io::{IsTerminal, Write};
 use std::path::Path;
 use std::time::Duration;
@@ -47,12 +48,46 @@ pub const SIMILAR_WAIT: Duration = MCP_RECV_RESPONSE;
 /// Сроков проверки похожих подряд, после которых перенос прерывается.
 pub const TIMEOUTS_MAX: usize = 3;
 
-/// Строка итога, когда перенос прерван сроками проверки похожих: осталось `left` записей.
-pub fn stopped_text(left: usize) -> String {
+/// Ожидание ответа проверки похожих — [`SIMILAR_WAIT`]; отладочная сборка или фича `test-hooks`
+/// — `ZAM_TEST_SIMILAR_WAIT_MS` (тест прерывания переноса ждёт доли секунды, а не 10 мин).
+fn similar_wait() -> Duration {
+    #[cfg(any(feature = "test-hooks", debug_assertions))]
+    if let Some(ms) = std::env::var("ZAM_TEST_SIMILAR_WAIT_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+    {
+        return Duration::from_millis(ms);
+    }
+    SIMILAR_WAIT
+}
+
+/// Срок для человека: от минуты — минутами, короче (тестовая подмена) — миллисекундами.
+fn wait_text(d: Duration) -> String {
+    if d.as_secs() >= 60 {
+        format!("{} мин", d.as_secs() / 60)
+    } else {
+        format!("{} мс", d.as_millis())
+    }
+}
+
+/// Строка итога, когда перенос прерван [`TIMEOUTS_MAX`] сроками подряд: осталось `left` записей
+/// вне реестра. `connect` — среди сроков был срок соединения (сервер не принял соединение: это не
+/// срок проверки похожих `wait`).
+pub fn stopped_text(left: usize, connect: bool, wait: Duration) -> String {
+    let why = if connect {
+        format!(
+            "сервер не ответил вовремя {TIMEOUTS_MAX} раза подряд (в том числе не принял \
+             соединение)"
+        )
+    } else {
+        format!(
+            "проверка похожих не ответила {TIMEOUTS_MAX} раза подряд (срок {})",
+            wait_text(wait)
+        )
+    };
     format!(
-        "проверка похожих не ответила {TIMEOUTS_MAX} раза подряд (срок {} мин) — перенос прерван, \
-         не перенесено ещё {left}; повторите позже: zam agent-memory import",
-        SIMILAR_WAIT.as_secs() / 60
+        "{why} — перенос прерван, не перенесено ещё {left}; повторите позже: zam agent-memory \
+         import"
     )
 }
 
@@ -349,7 +384,7 @@ impl<'a> Checker<'a> {
         match self
             .ctx
             .client
-            .post_json_waiting(&path, &body, SIMILAR_WAIT)
+            .post_json_waiting(&path, &body, similar_wait())
             .and_then(read_json)
         {
             Ok(v) => {
@@ -418,9 +453,11 @@ pub fn run(
     let mut checker = Checker::new(ctx, guid, opts.min_score);
     let mut out = Vec::new();
     let mut progress = Progress::new();
-    // сроки проверки похожих подряд; на пределе — перенос прерван (`stop`), у каждого агента
-    // с непройденными записями — своя строка ошибки: его память не выключается
+    // сроки подряд (ответа проверки похожих или соединения — `connect`); на пределе — перенос
+    // прерван (`stop`), у каждого агента с непройденными записями — своя строка ошибки: его
+    // память не выключается
     let mut timeouts = 0usize;
+    let mut connect = false;
     let mut stop = false;
     for f in found {
         let Some(store) = &f.store else { continue };
@@ -448,11 +485,9 @@ pub fn run(
         let total = read.items.len();
         let mut left = 0usize;
         for (k, item) in read.items.iter().enumerate() {
-            if stop {
-                left += 1;
-                continue;
+            if !stop {
+                progress.show(a.title(), k + 1, total);
             }
-            progress.show(a.title(), k + 1, total);
             let h = hash(&item.raw);
             let (req, global) = request(env, (a.id(), a.title()), item);
             let source = env.show(&item.source);
@@ -467,13 +502,23 @@ pub fn run(
                 r.dups.push((done(id, Vec::new()), DupBy::Registry));
                 continue;
             }
+            // прерван: записи вне реестра (он — без сети, сверен выше) не пройдены
+            if stop {
+                left += 1;
+                continue;
+            }
             let near = match checker.similar(&similar_request(&req, item), global) {
                 Ok(n) => {
-                    timeouts = 0;
+                    (timeouts, connect) = (0, false);
                     n
                 }
                 Err(e) => {
-                    timeouts = if e.is_timeout() { timeouts + 1 } else { 0 };
+                    if e.is_timeout() {
+                        timeouts += 1;
+                        connect |= e.is_connect_timeout();
+                    } else {
+                        (timeouts, connect) = (0, false);
+                    }
                     r.errors.push((source.clone(), reason(&e), e.code));
                     stop = timeouts >= TIMEOUTS_MAX;
                     continue;
@@ -521,8 +566,8 @@ pub fn run(
             }
         }
         if left > 0 {
-            r.errors
-                .push(("-".into(), stopped_text(left), EXIT_UNREACHABLE));
+            let why = stopped_text(left, connect, similar_wait());
+            r.errors.push(("-".into(), why, EXIT_UNREACHABLE));
         }
         out.push(r);
     }
@@ -537,7 +582,9 @@ pub fn run(
 }
 
 /// Строка хода переноса в stderr (`\r`, одна строка): только в терминале — вывод в файл и
-/// тесты её не видят; [`Progress::clear`] стирает её перед итогом.
+/// тесты её не видят; [`Progress::clear`] стирает её перед итогом. Открытая строка отмечена
+/// ([`crate::client::set_status_line`]): строка повтора сети клиента начинается с перевода строки,
+/// а следующая строка хода — с нуля.
 struct Progress {
     tty: bool,
     /// Ширина последней строки, символов (`0` — строки нет).
@@ -559,20 +606,26 @@ impl Progress {
         }
         let line = format!("Перенос встроенной памяти {title}: {k}/{n}…");
         let w = line.chars().count();
+        // прежнюю строку закрыла строка повтора сети — новая строка, затирать нечего
+        if !crate::client::status_line_open() {
+            self.width = 0;
+        }
         let pad = self.width.saturating_sub(w);
         let mut e = std::io::stderr().lock();
         let _ = write!(e, "\r{line}{}", " ".repeat(pad));
         let _ = e.flush();
         self.width = w;
+        crate::client::set_status_line(true);
     }
 
     fn clear(&mut self) {
-        if self.tty && self.width > 0 {
+        if self.tty && self.width > 0 && crate::client::status_line_open() {
             let mut e = std::io::stderr().lock();
             let _ = write!(e, "\r{}\r", " ".repeat(self.width));
             let _ = e.flush();
-            self.width = 0;
         }
+        self.width = 0;
+        crate::client::set_status_line(false);
     }
 }
 
@@ -780,6 +833,23 @@ mod tests {
             source: PathBuf::from("x.md"),
             raw: body.into(),
         }
+    }
+
+    /// Строка прерывания переноса (проверка M8.10, цикл 1): сроки только ответа проверки похожих —
+    /// с её сроком; среди сроков — срок соединения — без срока проверки (это не он).
+    #[test]
+    fn stopped_text_by_stage() {
+        assert_eq!(
+            stopped_text(4, false, SIMILAR_WAIT),
+            "проверка похожих не ответила 3 раза подряд (срок 10 мин) — перенос прерван, не \
+             перенесено ещё 4; повторите позже: zam agent-memory import"
+        );
+        assert_eq!(
+            stopped_text(1, true, SIMILAR_WAIT),
+            "сервер не ответил вовремя 3 раза подряд (в том числе не принял соединение) — перенос \
+             прерван, не перенесено ещё 1; повторите позже: zam agent-memory import"
+        );
+        assert_eq!(wait_text(Duration::from_millis(300)), "300 мс");
     }
 
     /// Сопоставление типов §7.2.

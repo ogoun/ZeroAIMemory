@@ -10,7 +10,7 @@
 //! (`cache/hookstat-<YYYYMMDD>.jsonl`, [`crate::cmd::hook::stat`]; без сети, счётчика нет — строки
 //! нет). M8.7 §7.1: строка «Встроенная память <агент>: …» у каждого используемого в проекте агента
 //! — выключена (файл), включена (ключ выключения), по проекту не выключается (совет); без сети
-//! ([`super::agent_memory::cli::project_states`]). M8.9 §6.3: строка «Клиент: zam X» рядом с
+//! ([`super::agent_memory::cli::project_agents`]). M8.9 §6.3: строка «Клиент: zam X» рядом с
 //! версией сервера, сервер новее — «— доступна Y: zam update» (как `zam update --check`; в JSON —
 //! `client {version, update_available}`), на платформе без выпусков — «— доступна Y: обновите
 //! вручную» (как итог `zam update` там); сервер не ответил на `/health` — только версия клиента
@@ -133,8 +133,10 @@ pub fn run(flags: Flags, as_json: bool) -> u8 {
         field("git"),
     );
     rep.hooks = hook_stat(&cwd);
-    rep.agent_memory =
-        super::agent_memory::cli::project_states(&super::agent_memory::cli::env_here());
+    // агенты проекта — один обход: строка встроенной памяти и блоки инструкции
+    let (agent_ids, states) =
+        super::agent_memory::cli::project_agents(&super::agent_memory::cli::env_here());
+    rep.agent_memory = states;
 
     // 2. токен: /spaces
     let Some(token) = r.token else {
@@ -161,7 +163,7 @@ pub fn run(flags: Flags, as_json: bool) -> u8 {
                 ));
                 rep.registry_name = registry_name(&v, s);
             }
-            rep.block = block_versions(&http, &rep.url.value, &token.value, &cwd);
+            rep.block = block_versions(&http, &rep.url.value, &token.value, &cwd, &agent_ids);
             rep.print(as_json, None);
             0
         }
@@ -276,8 +278,8 @@ impl AgentBlock {
 }
 
 /// Агенты с блоком инструкции из используемых в проекте (`ids` адаптеров встроенной памяти,
-/// [`super::agent_memory::cli::used_agents`]): Claude Code, Codex, Kimi Code — в этом порядке;
-/// ни одного — Claude Code (как до M8.10).
+/// [`super::agent_memory::cli::project_agents`]): Claude Code, Codex, Kimi Code — в этом
+/// порядке; ни одного — Claude Code (как до M8.10).
 fn block_agents(ids: &[&str]) -> Vec<super::hook::Agent> {
     use super::hook::Agent;
     let all = [Agent::Claude, Agent::Codex, Agent::Kimi];
@@ -289,13 +291,14 @@ fn block_agents(ids: &[&str]) -> Vec<super::hook::Agent> {
     }
 }
 
-/// Блоки инструкции агентов проекта ([`block_agents`]; поиск — как у хука `session-start`) и
-/// версия сервера; сервер без `/agent-setup` (старый) — `None`.
+/// Блоки инструкции агентов проекта (`ids` — используемые, [`block_agents`]; поиск — как у хука
+/// `session-start`) и версия сервера; сервер без `/agent-setup` (старый) — `None`.
 fn block_versions(
     http: &Http<'_>,
     url: &str,
     token: &str,
     cwd: &Path,
+    ids: &[&str],
 ) -> Option<(Vec<AgentBlock>, u32)> {
     let (200, body) = http
         .get(&format!("{url}/api/v1/agent-setup"), Some(token))
@@ -305,8 +308,7 @@ fn block_versions(
     };
     let server = serde_json::from_str::<Value>(&body).ok()?["version"].as_u64()? as u32;
     let root = super::hook::project_root(cwd, &home_dir());
-    let ids = super::agent_memory::cli::used_agents(&super::agent_memory::cli::env_here());
-    let blocks = block_agents(&ids)
+    let blocks = block_agents(ids)
         .into_iter()
         .map(|agent| {
             let found = super::hook::session_start::block_file(cwd, &root, agent).map(|(p, v)| {

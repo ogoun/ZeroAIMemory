@@ -863,3 +863,135 @@ fn import_old_server_without_similar_check() {
     assert!(s.contains("обновите zam-server до 0.0.28"), "{s}");
     assert_eq!(asked(&seen), 2);
 }
+
+/// Проверка M8.10, цикл 1 (хотфикс 0b9390a9 без теста): 3 срока проверки похожих подряд прерывают
+/// перенос; ошибка не-срока (422) счёт сбрасывает; после прерывания запросов нет, запись вне
+/// реестра — в «не перенесено ещё N», а перенесённая прежде (реестр) — дубль, не в N; код выхода —
+/// первой ошибки (срок — 2). Срок проверки — подмена `ZAM_TEST_SIMILAR_WAIT_MS` (300 мс), ответ
+/// заглушки — через 3 с.
+#[test]
+fn import_stops_after_similar_timeouts() {
+    let p = Proj::new("stop", "http://127.0.0.1:9", "zam_test");
+    p.solution();
+    let mem = p.claude_mem();
+    let file = |n: u32| {
+        std::fs::write(
+            mem.join(format!("m{n}.md")),
+            format!(
+                "---\nname: m{n}\ndescription: Запись номер {n}\ntype: feedback\n---\nТекст {n}.\n"
+            ),
+        )
+        .unwrap();
+    };
+    let import = |url: &str| {
+        p.cmd()
+            .args([
+                "agent-memory",
+                "import",
+                "--url",
+                url,
+                "--token",
+                "zam_test",
+            ])
+            .env("ZAM_TEST_SIMILAR_WAIT_MS", "300")
+            .output()
+            .unwrap()
+    };
+    // m7 перенесена прежде — в реестре
+    file(7);
+    let (fast, _) = common::stub_body(std::sync::Arc::new(
+        |m: &str, path: &str, _: usize, _: &Value| {
+            let z = std::time::Duration::ZERO;
+            match (m, path) {
+                (_, p) if p.ends_with("/entries/similar") => {
+                    (200, r#"{"candidates":[]}"#.to_string(), z)
+                }
+                ("POST", p) if p.ends_with("/entries") => (
+                    201,
+                    r#"{"id":"01M9TIMEOUTS00000000000007","kind":"insight"}"#.to_string(),
+                    z,
+                ),
+                _ => (200, "{}".to_string(), z),
+            }
+        },
+    ));
+    let o = import(&fast);
+    assert!(o.status.success(), "{}", err(&o));
+    assert!(
+        out(&o).contains("перенесено 1, возможных дублей 0, дублей 0, пропущено 0, ошибок 0."),
+        "{}",
+        err(&o)
+    );
+    let reg = p.read(".zeroaimemory/agent-memory.json");
+    assert!(reg.contains("01M9TIMEOUTS00000000000007"), "{reg}");
+    for n in 1..=6 {
+        file(n);
+    }
+    // проверка похожих: m1 — срок, m2 — 422, m3–m5 — сроки (третий подряд — прерывание)
+    let (url, seen) = common::stub_body(std::sync::Arc::new(
+        |m: &str, path: &str, n: usize, _: &Value| {
+            let z = std::time::Duration::ZERO;
+            match (m, path) {
+                (_, p) if p.ends_with("/entries/similar") && n == 1 => (
+                    422,
+                    r#"{"type":"about:blank","title":"Unprocessable","status":422,"detail":"нет"}"#
+                        .to_string(),
+                    z,
+                ),
+                (_, p) if p.ends_with("/entries/similar") => (
+                    200,
+                    r#"{"candidates":[]}"#.to_string(),
+                    std::time::Duration::from_secs(3),
+                ),
+                ("POST", p) if p.ends_with("/entries") => (
+                    201,
+                    r#"{"id":"01M9TIMEOUTS00000000000001","kind":"insight"}"#.to_string(),
+                    z,
+                ),
+                _ => (200, "{}".to_string(), z),
+            }
+        },
+    ));
+    let o = import(&url);
+    assert_eq!(o.status.code(), Some(2), "{}", err(&o));
+    let s = out(&o);
+    assert!(
+        s.contains("перенесено 0, возможных дублей 0, дублей 1, пропущено 0, ошибок 6."),
+        "{s}"
+    );
+    assert!(
+        s.contains("— уже перенесено: i:01M9TIMEOUTS00000000000007\n"),
+        "{s}"
+    );
+    assert_eq!(
+        s.matches("m2.md — HTTP 422: нет (HTTP 422)\n").count(),
+        1,
+        "{s}"
+    );
+    assert!(
+        s.contains(
+            "  ошибка: - — проверка похожих не ответила 3 раза подряд (срок 300 мс) — перенос \
+             прерван, не перенесено ещё 1; повторите позже: zam agent-memory import\n"
+        ),
+        "{s}"
+    );
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("перенос не завершён: ошибок 6"),
+        "{}",
+        err(&o)
+    );
+    let calls = seen.lock().unwrap();
+    let similar = calls
+        .iter()
+        .filter(|(_, p, _)| p.ends_with("/entries/similar"))
+        .count();
+    assert_eq!(similar, 5, "m6 и m7 не спрашиваются");
+    assert!(
+        !calls
+            .iter()
+            .any(|(m, p, _)| m == "POST" && p.ends_with("/entries")),
+        "записей нет"
+    );
+    drop(calls);
+    assert_eq!(p.read(".zeroaimemory/agent-memory.json"), reg);
+}

@@ -11,8 +11,9 @@
 //! 30 с), неизвестно — 30 с (`UNKNOWN_DEFAULT_TIMEOUT_MS`). У `SessionEnd` Codex срок не больше
 //! его предела 3 с
 //! (`zam_core::agent_hooks::HookAgent::max_timeout_s`). У `pre-tool` и `post-tool` успеха бюджет
-//! свой (50 мс, без сети), файлы агента они не читают. Хук никогда не ждёт дольше, чем ждёт его
-//! агент.
+//! свой (50 мс, без сети; у Codex `post-tool` без строки кода выхода в журнале — дольше,
+//! `super::LOCAL_BUDGET_MS`), файлы агента они не читают. Хук никогда не ждёт дольше, чем ждёт
+//! его агент.
 //!
 //! **Старые сроки** ([`stale_hooks`]): на `session-start` срок каждой нашей записи в файлах агента
 //! сверяется с «полом» клиента — таблицей `zam_core::agent_hooks`, которой `zam init` поднимает
@@ -574,7 +575,8 @@ pub struct HookTime {
     pub start: Option<BTreeMap<String, Option<u64>>>,
 }
 
-/// Хук ходит в сеть на этом входе: всё, кроме `pre-tool` и `post-tool` успеха (без сети, 50 мс).
+/// Хук ходит в сеть на этом входе: всё, кроме `pre-tool` и `post-tool` успеха (без сети, 50 мс;
+/// у Codex `post-tool` без строки кода выхода в журнале — дольше, [`super::LOCAL_BUDGET_MS`]).
 pub fn networked(env: &Env, inp: &Input) -> bool {
     match env.kind {
         Kind::PreTool => false,

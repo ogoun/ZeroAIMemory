@@ -400,24 +400,32 @@ fn is_inside(rel: &str) -> bool {
             .any(|c| matches!(c, std::path::Component::ParentDir))
 }
 
-/// Путь `p` от корня проекта `/` (вне корня — как есть); файла может ещё не быть.
+/// Путь `p` от корня проекта `/` (вне корня — как есть); файла и его каталогов может ещё не быть.
 fn rel_to(root: &Path, p: &Path) -> String {
-    let abs = |x: &Path| {
-        std::fs::canonicalize(x)
-            .ok()
-            .or_else(|| {
-                Some(
-                    std::fs::canonicalize(x.parent()?)
-                        .ok()?
-                        .join(x.file_name()?),
-                )
-            })
-            .unwrap_or_else(|| x.to_path_buf())
-    };
-    let (r, f) = (abs(root), abs(p));
+    let (r, f) = (resolved(root), resolved(p));
     match f.strip_prefix(&r) {
         Ok(rel) => rel.to_string_lossy().replace('\\', "/"),
         Err(_) => p.display().to_string(),
+    }
+}
+
+/// Путь `x` в виде, сравнимом с каноническим корнем: канонический путь ближайшего существующего
+/// предка и остаток пути — каталогов `--write docs/new/CHANGES.md` может ещё не быть (иначе
+/// путь не сравнился бы с корнем и не запомнился). Остаток с `..` — `x` как есть (вне корня).
+fn resolved(x: &Path) -> PathBuf {
+    let mut tail = Vec::new();
+    let mut cur = x;
+    loop {
+        if let Ok(c) = std::fs::canonicalize(cur) {
+            return tail.iter().rev().fold(c, |p, n| p.join(n));
+        }
+        match (cur.parent(), cur.file_name()) {
+            (Some(up), Some(name)) => {
+                tail.push(name);
+                cur = up;
+            }
+            _ => return x.to_path_buf(),
+        }
     }
 }
 
@@ -913,5 +921,35 @@ mod tests {
         assert_eq!(changelog_path(&root), Some(root.join("CHANGELOG.md")));
         set("docs/CHANGES.md");
         assert!(check_remembered(&root).is_ok());
+    }
+
+    /// Проверка 1 (D5): путь журнала в каталогах, которых ещё нет (`--write docs/CHANGES.md` в
+    /// проекте без `docs/`), — от корня, как у существующих: иначе он не запоминался; `..` в
+    /// несуществующих каталогах — вне корня (путь как есть).
+    #[test]
+    fn rel_to_missing_dirs_inside_root() {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-tmp");
+        let root = base.join("zam-cli-changes-rel-to");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        assert_eq!(rel_to(&root, &root.join("CHANGELOG.md")), "CHANGELOG.md");
+        assert_eq!(
+            rel_to(&root, &root.join("docs/CHANGES.md")),
+            "docs/CHANGES.md"
+        );
+        assert_eq!(
+            rel_to(&root, &root.join("docs").join("new").join("CHANGES.md")),
+            "docs/new/CHANGES.md"
+        );
+        let out = root.join("nodir").join("..").join("..").join("x.md");
+        assert!(!is_inside(&rel_to(&root, &out)), "{}", rel_to(&root, &out));
+        let set = |v: &str| {
+            let t = format!("[changes]\nfile = {}\n", toml::Value::String(v.into()));
+            std::fs::create_dir_all(root.join(".zeroaimemory")).unwrap();
+            std::fs::write(root.join(PROJECT_CONFIG), t).unwrap();
+        };
+        let abs_new = root.join("notes").join("CHANGES.md");
+        set(abs_new.to_str().unwrap());
+        assert_eq!(remembered_file(&root), Some(Ok("notes/CHANGES.md".into())));
     }
 }

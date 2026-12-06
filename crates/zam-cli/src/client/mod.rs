@@ -224,6 +224,30 @@ pub enum Timeouts {
 /// сервера; импорт документов командой ждёт по числу файлов — `cmd::docs`).
 pub const MCP_RECV_RESPONSE: Duration = Duration::from_secs(10 * 60);
 
+/// Открыта ли в stderr строка хода без перевода строки (`\r`: перенос встроенной памяти): строка
+/// повтора сети ([`retry::notice`]) сначала её закрывает — иначе склеилась бы с ней.
+static STATUS_LINE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Отметить строку хода в stderr открытой (`true`, выведена без перевода строки) или стёртой.
+pub fn set_status_line(open: bool) {
+    STATUS_LINE.store(open, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Открыта ли строка хода ([`set_status_line`]); её закрыла сторонняя строка — `false`.
+pub fn status_line_open() -> bool {
+    STATUS_LINE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Перевод строки перед сторонней строкой stderr, если открыта строка хода (она закрывается);
+/// иначе пусто.
+fn status_line_break() -> &'static str {
+    if STATUS_LINE.swap(false, std::sync::atomic::Ordering::Relaxed) {
+        "\n"
+    } else {
+        ""
+    }
+}
+
 /// Запрос `rb` с ожиданием ответа `wait` вместо профильного; `None` — как есть.
 fn waiting<B>(rb: RequestBuilder<B>, wait: Option<Duration>) -> RequestBuilder<B> {
     match wait {
@@ -678,7 +702,7 @@ impl Client {
                     Ok(resp) => format!("HTTP {}", resp.status().as_u16()),
                     Err(e) => retry::cause(e),
                 };
-                eprintln!("{}", retry::notice(&cause, p));
+                eprintln!("{}{}", status_line_break(), retry::notice(&cause, p));
             }
             std::thread::sleep(p);
             n += 1;
