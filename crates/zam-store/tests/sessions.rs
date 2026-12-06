@@ -90,7 +90,7 @@ async fn touch_session_upsert() {
         1
     );
 
-    assert!(end_session(&db, "s1", true).await.unwrap());
+    assert!(end_session(&db, "s1", true, None).await.unwrap());
     assert!(
         get_session(&db, "s1")
             .await
@@ -99,7 +99,7 @@ async fn touch_session_upsert() {
             .ended_at
             .is_some()
     );
-    assert!(!end_session(&db, "нет", true).await.unwrap());
+    assert!(!end_session(&db, "нет", true, None).await.unwrap());
     assert_eq!(get_session(&db, "нет").await.unwrap(), None);
 
     // свежие — первыми (конец сессии — тоже обращение к ней)
@@ -525,7 +525,7 @@ async fn latest_session_by_machine_and_age() {
     );
     touch_session(&db, &on("b", "box-2")).await.unwrap();
     // завершённая сессия не подходит
-    assert!(end_session(&db, "b", true).await.unwrap());
+    assert!(end_session(&db, "b", true, None).await.unwrap());
     assert_eq!(
         id(latest_session(&db, None, None, since()).await.unwrap()).as_deref(),
         Some("a")
@@ -989,7 +989,7 @@ async fn register_session_reopens_ended() {
     // новой сессии снимать нечего
     assert!(!register_session(&db, &touch("s1")).await.unwrap());
     assert_eq!(ended_at("s1").await, None);
-    assert!(end_session(&db, "s1", true).await.unwrap());
+    assert!(end_session(&db, "s1", true, None).await.unwrap());
     let ended = ended_at("s1").await;
     assert!(ended.is_some());
     // хвост запросов после `SessionEnd`: отметка на месте
@@ -1018,7 +1018,7 @@ async fn register_session_reopens_ended() {
     assert!(!register_session(&db, &touch("s1")).await.unwrap());
     // чужую отметку регистрация не трогает
     touch_session(&db, &touch("s2")).await.unwrap();
-    assert!(end_session(&db, "s2", true).await.unwrap());
+    assert!(end_session(&db, "s2", true, None).await.unwrap());
     assert!(!register_session(&db, &touch("s1")).await.unwrap());
     assert!(ended_at("s2").await.is_some());
     assert!(register_session(&db, &touch("")).await.is_err());

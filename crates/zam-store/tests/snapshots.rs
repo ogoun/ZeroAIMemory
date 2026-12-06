@@ -6,7 +6,7 @@ use jiff::{SignedDuration, Timestamp};
 use zam_core::Id;
 use zam_core::snapshot::{SnapCommand, SnapStatus, SnapTrigger, SnapshotData};
 use zam_store::{
-    DataDir, Db, SessionTouch, SnapshotRow, StoreError, UserDbs, digest_snapshot, end_session,
+    DataDir, Db, SessionTouch, SnapshotRow, StoreError, UserDbs, digest_snapshots, end_session,
     gc_sessions, gc_snapshots, get_session, get_snapshot, put_snapshot, touch_session,
 };
 
@@ -256,15 +256,17 @@ async fn digest_snapshot_skips_ended_sessions() {
         put_snapshot(&db, &row(id, at, trigger)).await.unwrap();
     }
     for id in ["B", "E"] {
-        assert!(end_session(&db, id, true).await.unwrap());
+        assert!(end_session(&db, id, true, None).await.unwrap());
     }
     let since = ts("2026-11-04T00:00:00Z");
     let pick = |except: Option<&'static str>| {
         let db = db.clone();
         async move {
-            digest_snapshot(&db, guid, except, since)
+            digest_snapshots(&db, guid, except, since, 1)
                 .await
                 .unwrap()
+                .into_iter()
+                .next()
                 .map(|r| r.session_id)
         }
     };
@@ -274,12 +276,17 @@ async fn digest_snapshot_skips_ended_sessions() {
     assert_eq!(pick(Some("A")).await, None);
     // окно: снимки раньше `since` не выбираются
     let late = ts("2026-11-05T09:30:00Z");
-    assert_eq!(digest_snapshot(&db, guid, None, late).await.unwrap(), None);
+    assert!(
+        digest_snapshots(&db, guid, None, late, 1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     // отметка конца снята (сессию продолжили): E — обычная незавершённая, её снимок последний
-    assert!(end_session(&db, "E", false).await.unwrap());
+    assert!(end_session(&db, "E", false, None).await.unwrap());
     assert_eq!(pick(Some("C")).await.as_deref(), Some("E"));
     // у B отметка снята, но последний снимок — `session_end`: по-прежнему завершённая
-    assert!(end_session(&db, "B", false).await.unwrap());
+    assert!(end_session(&db, "B", false, None).await.unwrap());
     assert_eq!(pick(Some("E")).await.as_deref(), Some("A"));
     // D сняла снимок другого повода (работа продолжилась и оборвалась) — выбирается
     put_snapshot(&db, &row("D", "2026-11-05T11:30:00Z", SnapTrigger::Stop))

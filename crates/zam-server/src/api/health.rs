@@ -118,6 +118,11 @@ pub const FEATURES: &[&str] = &[
     // M8.10 §5.3: «Разобрать снова» — `POST /spaces/{space}/attachments/retry`, поле
     // `extract_partial` у `GET /nodes/{id}/attachments`
     "docs_retry",
+    // M8.10 §7 п. 2: `PATCH /sessions/{id} {ended, at?}` — момент конца сессии от клиента
+    "session_end_at",
+    // M8.10 §8: счётчик всех провалов прогона проверки памяти — `metrics.fail_counts`, поле
+    // `fail_counts` у `GET /check/status`
+    "check_fail_counts",
 ];
 
 /// Версии компонентов, которые узнаются один раз при старте (`AppState::components`).

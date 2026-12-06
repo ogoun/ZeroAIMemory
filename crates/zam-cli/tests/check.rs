@@ -1,5 +1,6 @@
 //! `zam check` (M7.3 §6.5 п. 7, задача 5): ручной прогон с ожиданием, `status`, `report --json`;
-//! сервер без признака `memory_check` — код 1 с подсказкой обновить `zam-server`.
+//! сервер без признака `memory_check` — код 1 с подсказкой обновить `zam-server`. Строка всех
+//! провалов `report` (M8.10 §8) — на заглушке `GET /check/status`.
 mod common;
 
 use std::net::SocketAddr;
@@ -326,4 +327,127 @@ fn check_old_server_code_1() {
             "{err}"
         );
     }
+}
+
+/// Ответ `GET /check/status` заглушки: прогон с вердиктом, `n` проваленных проб в `failing` и
+/// счётчик `fail_counts` (`None` — поля нет, сервер или прогон до M8.10).
+fn status_body(n: usize, fail_counts: Option<Value>) -> String {
+    let failing: Vec<Value> = (0..n)
+        .map(|i| {
+            serde_json::json!({
+                "probe": format!("x:01M8AAAAAAAAAAAAAAAAAAAA{i:02}"),
+                "question": format!("вопрос {i}"),
+                "target": "n:01M8BBBBBBBBBBBBBBBBBBBBBB",
+                "rank": null,
+                "advice": "term",
+                "advice_text": "в записи нет слов спрашивающего",
+            })
+        })
+        .collect();
+    let mut v = serde_json::json!({
+        "last": {
+            "run": "01M8CCCCCCCCCCCCCCCCCCCCCC",
+            "trigger": "manual",
+            "status": "done",
+            "started_at": "2026-12-06T01:00:00Z",
+            "verdict": {"kind": "ok", "base_of": 5},
+            "metrics": {},
+            "compared_with": {},
+        },
+        "running": null,
+        "trend": [],
+        "failing": failing,
+        "advice": [],
+        "probes": {"active": 30, "by_kind": {}, "by_split": {}},
+        "check": {"server": "on", "user": "on", "reason": null},
+    });
+    if let Some(fc) = fail_counts {
+        v["fail_counts"] = fc;
+    }
+    v.to_string()
+}
+
+/// Заглушка сервера: `/health` с признаками проверки, `GET /check/status` — `bodies[n]` по номеру
+/// запроса.
+fn status_stub(bodies: Vec<String>) -> String {
+    let (url, _) = common::stub_body(Arc::new(move |_: &str, p: &str, n: usize, _: &Value| {
+        match p {
+            "/api/v1/health" => (
+                200,
+                r#"{"status":"ok","version":"0.0.34-m8.10","features":["m6","memory_check","check_fail_counts"]}"#
+                    .to_string(),
+                Duration::ZERO,
+            ),
+            "/api/v1/check/status" => (200, bodies[n.min(bodies.len() - 1)].clone(), Duration::ZERO),
+            _ => (
+                404,
+                r#"{"type":"about:blank","title":"Not Found","status":404}"#.to_string(),
+                Duration::ZERO,
+            ),
+        }
+    }));
+    url
+}
+
+/// M8.10 §8: `zam check report` печатает строку всех провалов прогона перед списком проваленных
+/// проб — советы и виды проб словами, в постоянном порядке; «(в отчёте N)» — только когда в
+/// списке меньше, чем всего; неизвестные коды — как есть; ноль провалов — «провалов: 0».
+#[test]
+fn report_prints_fail_counts() {
+    let spec = serde_json::json!({
+        "total": 27,
+        "by_kind": {
+            "probe": {"term": 10, "ranking": 6, "neighbor": 4},
+            "cache": {"term": 2, "ranking": 3},
+            "negative": {"prompt_threshold": 2},
+        },
+    });
+    let unknown = serde_json::json!({
+        "total": 3,
+        "by_kind": {"probe": {"term": 1, "zzz_new": 2}, "future": {"term": 0}},
+    });
+    let zero = serde_json::json!({"total": 0, "by_kind": {}});
+    let url = status_stub(vec![
+        status_body(20, Some(spec)),
+        status_body(3, Some(unknown)),
+        status_body(0, Some(zero)),
+    ]);
+    let r = tmp("fail-counts-repo");
+    let text = ok(&zam(&url, "t", &r, &["check", "report"]));
+    let line = "провалов: 27 (в отчёте 20) — нет слов спрашивающего 12, ниже предела 9, соседняя \
+                запись 4, подсказки к постороннему 2; по видам: вопросы исполнителя 20, из кэша \
+                выжимок 5, посторонние 2\n";
+    let at = text.find(line).unwrap_or_else(|| panic!("{text}"));
+    let list = text
+        .find("проваленные пробы:\n")
+        .unwrap_or_else(|| panic!("{text}"));
+    assert!(at < list, "строка провалов — перед списком: {text}");
+    assert_eq!(text.matches("провалов:").count(), 1, "{text}");
+    // все провалы в списке — без «в отчёте»; неизвестный код — как есть, после известных
+    let text = ok(&zam(&url, "t", &r, &["check", "report"]));
+    assert!(
+        text.contains(
+            "провалов: 3 — нет слов спрашивающего 1, zzz_new 2; по видам: вопросы исполнителя 3\n"
+        ),
+        "{text}"
+    );
+    let text = ok(&zam(&url, "t", &r, &["check", "report"]));
+    assert!(text.contains("провалов: 0\n"), "{text}");
+    assert!(!text.contains("проваленные пробы:"), "{text}");
+}
+
+/// M8.10 §8: прогон без `fail_counts` (сервер или прогон до M8.10) — строки провалов нет,
+/// список проваленных проб — как раньше; `--json` — ответ сервера как есть.
+#[test]
+fn report_without_field_no_line() {
+    let url = status_stub(vec![status_body(2, None)]);
+    let r = tmp("no-fail-counts-repo");
+    let text = ok(&zam(&url, "t", &r, &["check", "report"]));
+    assert!(!text.contains("провалов:"), "{text}");
+    assert!(text.contains("проваленные пробы:\n"), "{text}");
+    assert!(text.contains("«вопрос 1»"), "{text}");
+    let v: Value =
+        serde_json::from_str(&ok(&zam(&url, "t", &r, &["check", "report", "--json"]))).unwrap();
+    assert!(v.get("fail_counts").is_none(), "{v}");
+    assert_eq!(v["failing"].as_array().map(Vec::len), Some(2), "{v}");
 }

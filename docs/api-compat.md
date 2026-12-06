@@ -126,6 +126,8 @@
 | `preprocess_lanes` | 0.0.35-m8.10 (M8.10 §3) | Слот модели препроцессинга: справка к запросу берёт интерактивную полосу слотов `[works] preprocess_parallel` (1–8, по умолчанию 2; переменная `ZAM_WORKS__PREPROCESS_PARALLEL`; ключ `preprocess_parallel` в `GET`/`PATCH /admin/works/settings`), ночные и ручные работы её не занимают; `[works] max_parallel` — только фоновые обращения. Слота не дождались (не дольше 2 с, но не больше 1/10 срока запроса) или сервер модели занят до своей ёмкости — причина `busy` (журнал работ `GET /works/calls`: `preprocess.reason = "busy"`; первая строка справки-страховки «модель занята другой работой»), `preprocess.outcome` — прежний (`fallback` или `model_error`), обращения к модели нет. Ответы `POST /works/model/test` и `POST /preprocess/model/test` — поле `total_slots: number | null` (слотов у сервера модели по `GET /props` llama-server). Серверу без флага ключ `preprocess_parallel` не передавать: он его не знает и не запустится. |
 | `recall_defer_ack` | 0.0.35-m8.10 (M8.10 §4.2) | Показ по факту доставки: `POST /recall {event: "post_tool", defer: true}` с сессией — `session_seen` и `usage(recall_shown)` при выдаче не пишутся, ответ с отметками несёт `defer_seen: "<токен>"` (непрозрачная строка до 8 КиБ, подписана ключом процесса сервера: сессия и до 16 отметок); `ack: ["<токен>", …]` у `/recall` любого события той же сессии — отметки и `usage(recall_shown, post_tool)` до отбора подсказок, каждый токен — не больше одного раза. Плохой или поддельный токен, токен другой сессии, выданный до перезапуска сервера или старше 48 ч, цель вне области запроса — пропуск (WARN в журнале сервера), ответ прежний; `defer` у другого события и без сессии молча не действует, больше 32 токенов — берутся последние 32 (раздел «Подсказки к ошибке» ниже). Старый сервер `defer` и `ack` пропускает (показ — при выдаче, `defer_seen` нет); клиенту отдельной проверки признака не нужно. |
 | `docs_retry` | 0.0.35-m8.10 (M8.10 §5.3) | «Разобрать снова»: `POST /spaces/{space}/attachments/retry {ids?: ["<id документа>" или "d:<id>", …]}` (строго: лишнее поле — 400; пустое тело — как `{}`; до 1000 `ids`; право — запись в пространство, токен только для чтения — 403; аудит `docs.retry {space, queued, ids?, owner?}`, `owner` — владелец базы, если пространство — решение другого пользователя) → `200 {queued, by_reason: {parse_timeout, parse_crash, parse_oom, blob_missing, partial, parse_error, unsupported}, skipped: [{id, reason}]}`. Без `ids` — живые документы пространства `failed` со сбоем процесса (`parse_timeout`, `parse_crash`, `parse_oom`), `blob_missing`, если файл вернулся, и разобранные не полностью по сроку (`partial`); с `ids` — ещё `parse_error` и `unsupported` (кэш неудачи разбора файла снимается). `too_large` не повторяется никогда; `skipped.reason` — `not_found` (нет в пространстве, чужой, неизвестный), `too_large`, `blob_missing` (файла всё ещё нет), `pending` (уже в очереди), `done` (разобран полностью) или иной код неудачи. Повтор идемпотентен. Поставленный документ — снова `pending`, его строка в `failed_items` `GET /index/status` снимается (так же при подъёме срока и при возврате pdfium). Строка `failed_items` документа вложения, кроме `attachment_id` и `reason`, несёт `node_id` заметки-владельца (её `path`; поле добавлено, у узла `node_id` — сам узел, у записи журнала — `entry_id`). `GET /nodes/{id}/attachments` — поле `extract_partial: bool` (разобран не полностью: не уложился в срок). Разбор, не уложившийся в срок `[docs] timeout_ms`, сервер с флагом сам повторяет со сроком ×2 и ×4, а при подъёме `timeout_ms` переразбирает упавшие по сроку и частичные документы при запуске. CLI: `zam docs retry [<id>…] [--space <пространство>] [--json]`. Старый сервер отвечает на маршрут 404 или 405 — клиенту без признака кнопку не показывать. |
+| `session_end_at` | 0.0.35-m8.10 (M8.10 §7 п. 2) | Момент конца сессии от клиента: `PATCH /sessions/{id} {ended, at?}` — `at` — момент RFC 3339 (`SessionEnd` у клиента; отложенная метка конца `endq-*` уходит позже, следующим `session-start`). Сервер сводит момент к `[started_at, сейчас]`: `ended_at` — этот момент (отметка уже стоит — не меняется), `last_seen_at` — не меньше него и не убывает; `ended: false` с `at` — отметка снята, `last_seen_at` — так же; без `at` — момент «сейчас», как раньше; `at` не RFC 3339 — 400. Старый сервер отвечает на поле 400 (лишнее поле) — клиент повторяет тот же запрос без `at`; проверки признака клиенту не нужно. |
+| `check_fail_counts` | 0.0.35-m8.10 (M8.10 §8) | Счётчик всех провалов прогона ночной проверки памяти: `metrics.fail_counts = {total, by_kind: {<вид пробы>: {<совет>: N}}}` (`GET /check/runs/{id}`, `last.metrics` статуса) — все провалы прогона, а не первые 20 из `failing`; виды — `probe`, `cache`, `manual` (советы `term`, `ranking`, `neighbor`) и `negative` (`prompt_threshold`), нулевые счётчики не пишутся (провалов нет — `{total: 0, by_kind: {}}`); неизвестные виды и советы клиент показывает кодом как есть. `GET /check/status` — то же полем верхнего уровня `fail_counts` (зеркало `last.metrics.fail_counts`, как `failing`). CLI `zam check report` печатает строку «провалов: N (в отчёте M) — …», WebUI «Проверка памяти» — «Провалов: N (показаны M)» над «Проваленные пробы». У прогона до обновления и у старого сервера поля нет — строки нет. |
 
 Правило для разработки сервера: задача, которая вводит возможность или ключ конфигурации,
 добавляет строку в `FEATURES` (`crates/zam-server/src/api/health.rs`) и строку в эту таблицу;
@@ -799,17 +801,18 @@ recall.timeout_ms)` (`recall.max_timeout_ms` по умолчанию — 30000) 
 выданного, и сравнивает с базой прежних ночей. Токену — вопросы проб с маской `‹secret›`,
 сессии WebUI — исходник.
 
-- **`GET /check/status`** → `{last, running, trend, failing, advice, probes, check}`: `last` —
-  последний законченный прогон `{run, trigger: nightly|manual, night, status: done|skipped|
-  timeout|failed, started_at, finished_at, fingerprint, fp_hash, context, metrics, verdict,
-  flags, episode, accepted_at, accepted_by, error, compared_with}` или `null`; `trend` — до 30
-  прогонов `{run, date, trigger, status, verdict, hit_search, hit_prompt, negatives_shown,
+- **`GET /check/status`** → `{last, running, trend, failing, fail_counts?, advice, probes,
+  check}`: `last` — последний законченный прогон `{run, trigger: nightly|manual, night, status:
+  done|skipped|timeout|failed, started_at, finished_at, fingerprint, fp_hash, context, metrics,
+  verdict, flags, episode, accepted_at, accepted_by, error, compared_with}` или `null`; `trend` —
+  до 30 прогонов `{run, date, trigger, status, verdict, hit_search, hit_prompt, negatives_shown,
   p95}` (`hit_*` — часть `test`); `failing` — до 20 проваленных проб `{probe, question, kind,
-  split, target, rank, advice, advice_text, neighbor?}` (у посторонних — `shown`); `advice` —
-  `[{code, text}]`; `probes` — `{active, by_kind, by_split}`; `check` — `{server: nightly|off,
-  user: on|off, reason}` (`reason` — почему сервер ночью не проверяет: `disabled` — `[works]
-  enabled = false`, `check_off` — `[works] check = "off"`; проверка идёт — `null`); та же форма —
-  в `GET /works/usage`.
+  split, target, rank, advice, advice_text, neighbor?}` (у посторонних — `shown`); `fail_counts`
+  — счётчик всех провалов последнего прогона `{total, by_kind}` (флаг `check_fail_counts`; у
+  прогона без счётчика поля нет); `advice` — `[{code, text}]`; `probes` — `{active, by_kind,
+  by_split}`; `check` — `{server: nightly|off, user: on|off, reason}` (`reason` — почему сервер
+  ночью не проверяет: `disabled` — `[works] enabled = false`, `check_off` — `[works] check =
+  "off"`; проверка идёт — `null`); та же форма — в `GET /works/usage`.
 - **Вердикт** (`verdict`) — `{kind: baseline|ok|regression|changed|degraded, flags: [{name:
   hit_search|hit_prompt|negatives_shown|p95|lost_steady|degraded, value?, median?, delta_pp?,
   lost?, steady?}], after_update, after_update_version?, few, episode?, base_n, base_of: 5,
@@ -818,7 +821,7 @@ recall.timeout_ms)` (`recall.max_timeout_ms` по умолчанию — 30000) 
   `name` клиент пропускает.
 - **`metrics`** — `{dev, test, all: {n, hit_search, mrr10, none, beyond, hit_prompt, prompt_n,
   hard, hard_n}, negatives_shown, negatives_n, search_p50_ms, search_p95_ms, prompt_p50_ms,
-  prompt_p95_ms, degraded, prompt_on, failing}`; доли — 0..=1, `null` — не считалось
+  prompt_p95_ms, degraded, prompt_on, failing, fail_counts}`; доли — 0..=1, `null` — не считалось
   (`hooks.prompt = false` у пользователя — `hit_prompt` и `negatives_shown`).
 - **`GET /check/runs?limit=&trigger=&status=`** → `{items: [прогон]}` новыми первыми (`limit`
   1..=365, 30): `trigger` — `nightly | manual`, `status` — `running | done | skipped | timeout |
@@ -1004,9 +1007,14 @@ recall.timeout_ms)` (`recall.max_timeout_ms` по умолчанию — 30000) 
 
 - `data.task_id` пишет сервер при `PUT`: задача решения сессии, захваченная этой сессией (любой
   срок захвата), со статусом `in_progress` или `blocked`, свежая по ревизии; присланный клиентом
-  `task_id` отбрасывается (и не id — тоже, снимок пишется). Показ снимка в дайджесте берёт задачу
-  по `task_id`, если поиск по сессии её не нашёл (захват снят или перехвачен), — с прежними
-  правилами скрытия (свежая ревизия, действующий чужой захват).
+  `task_id` отбрасывается (и не id — тоже, снимок пишется). Захвата у сессии нет (снят или
+  перехвачен другой сессией) — `task_id` остаётся от хранимого снимка этой сессии. Показ снимка в
+  дайджесте берёт задачу по `task_id`, если поиск по сессии её не нашёл (захват снят или
+  перехвачен), — с прежними правилами скрытия (свежая ревизия, действующий чужой захват).
+- Раздел «Последнее известное состояние» дайджеста перебирает до трёх свежих снимков других
+  незавершённых сессий решения и показывает первый, прошедший правила показа. Сессия снимка жива
+  (снимок не показывается), если она или её субагент любой глубины (`parent_id`) обращались к
+  серверу моложе 10 мин; то же правило даёт состояние «идёт» в «Прошлой работе».
 - `data.started_at`, `data.ended_at` — время первой строки журнала агента со временем (голова
   журнала до 64 КиБ) и последней строки хвоста; клиент шлёт RFC 3339 UTC, сервер хранит момент в
   UTC (`2026-11-10T08:00:00Z`), иное (не строка, не RFC 3339) — поле отбрасывается с WARN без
@@ -1017,9 +1025,10 @@ recall.timeout_ms)` (`recall.max_timeout_ms` по умолчанию — 30000) 
 
 Клиент (`zam` 0.0.19, без флага сервера): предел повторов «сессии нет» (404
 `/problems/session-not-found` — не больше 10 попыток `PUT`, счётчик `missing` очереди), метка
-отложенного конца сессии `endq-*` (повтор `PATCH /sessions/{id} {ended: true}` следующим
-`session-start`, до трёх за старт) и уборка кэша порцией (256 файлов и 30 мс за старт, курсор
-`.gc-cursor`) работают с любым сервером.
+отложенного конца сессии `endq-*` (повтор `PATCH /sessions/{id} {ended: true, at}` следующим
+`session-start`, до трёх за старт; `at` — момент конца из метки, старый сервер отвечает на поле
+400 — повтор без него, флаг `session_end_at`) и уборка кэша порцией (256 файлов и 30 мс за старт,
+курсор `.gc-cursor`) работают с любым сервером.
 
 ## Подключить локально (`agent_setup_local`)
 

@@ -1,6 +1,7 @@
 //! `zam check` — ночная проверка памяти (M7.3 §6.5 п. 7): `status` (последний вердикт, пробы,
-//! выключатели), `report [--json]` (вердикт, метрики к медиане базы, тренд, проваленные пробы с
-//! советами), `run [--no-wait]` (ручной прогон `POST /check/run`, ожидание конца). Время — UTC.
+//! выключатели), `report [--json]` (вердикт, метрики к медиане базы, тренд, строка всех провалов
+//! прогона по советам и видам проб — M8.10 §8, проваленные пробы с советами), `run [--no-wait]`
+//! (ручной прогон `POST /check/run`, ожидание конца). Время — UTC.
 //! Сервер без признака `memory_check` (`/health.features`) — код 1 с подсказкой обновить
 //! `zam-server`.
 //!
@@ -10,6 +11,7 @@
 //! токену 403 с подсказкой [`RETIRE_HUMAN`]). `add` и `retire` у сервера без признака
 //! `check_probes_manage` (0.0.16-m7.3: 405 и 404) — код 1 с подсказкой обновить `zam-server`.
 
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -118,6 +120,71 @@ fn verdict_line(v: &Value) -> String {
     s
 }
 
+/// Советы провала — словами строки провалов, в её порядке (M8.10 §8; как `FAIL_ADVICE_TEXT`
+/// WebUI).
+const FAIL_ADVICE: [(&str, &str); 4] = [
+    ("term", "нет слов спрашивающего"),
+    ("ranking", "ниже предела"),
+    ("neighbor", "соседняя запись"),
+    ("prompt_threshold", "подсказки к постороннему"),
+];
+/// Виды проб — словами строки провалов, в её порядке (как `PROBE_KIND_TEXT` WebUI).
+const FAIL_KINDS: [(&str, &str); 4] = [
+    ("probe", "вопросы исполнителя"),
+    ("cache", "из кэша выжимок"),
+    ("manual", "ручные"),
+    ("negative", "посторонние"),
+];
+
+/// Строка всех провалов прогона (`fail_counts` статуса, M8.10 §8): «провалов: 27 (в отчёте 20) —
+/// нет слов спрашивающего 12, …; по видам: вопросы исполнителя 20, …»; «в отчёте» — только если
+/// в списке провалов (`shown`) их меньше; известные коды — словами в постоянном порядке,
+/// неизвестные — кодом как есть, по алфавиту, после них; нулей нет. Поля нет (старый сервер или
+/// прогон до M8.10) — `None`, строки нет.
+fn fail_counts_line(fc: &Value, shown: usize) -> Option<String> {
+    let total = fc["total"].as_u64()?;
+    let mut by_advice: BTreeMap<&str, u64> = BTreeMap::new();
+    let mut by_kind: BTreeMap<&str, u64> = BTreeMap::new();
+    for (kind, codes) in fc["by_kind"].as_object().into_iter().flatten() {
+        for (code, n) in codes.as_object().into_iter().flatten() {
+            let n = n.as_u64().unwrap_or(0);
+            if n > 0 {
+                *by_advice.entry(code.as_str()).or_default() += n;
+                *by_kind.entry(kind.as_str()).or_default() += n;
+            }
+        }
+    }
+    let mut s = format!("провалов: {total}");
+    if u64::try_from(shown).is_ok_and(|n| n < total) {
+        s.push_str(&format!(" (в отчёте {shown})"));
+    }
+    let advice = count_words(&by_advice, &FAIL_ADVICE);
+    if !advice.is_empty() {
+        s.push_str(&format!(" — {advice}"));
+    }
+    let kinds = count_words(&by_kind, &FAIL_KINDS);
+    if !kinds.is_empty() {
+        s.push_str(&format!("; по видам: {kinds}"));
+    }
+    Some(s)
+}
+
+/// Счётчики строкой «слово N, …»: коды `known` — их словами и в их порядке, прочие — кодом как
+/// есть, по алфавиту, после них.
+fn count_words(counts: &BTreeMap<&str, u64>, known: &[(&str, &str)]) -> String {
+    let mut parts: Vec<String> = known
+        .iter()
+        .filter_map(|(code, word)| counts.get(code).map(|n| format!("{word} {n}")))
+        .collect();
+    parts.extend(
+        counts
+            .iter()
+            .filter(|(code, _)| !known.iter().any(|(k, _)| k == *code))
+            .map(|(code, n)| format!("{code} {n}")),
+    );
+    parts.join(", ")
+}
+
 /// `zam check status`.
 pub fn status(ctx: &Ctx) -> Result<(), CliError> {
     let v = status_json(ctx)?;
@@ -223,6 +290,10 @@ pub fn report(ctx: &Ctx) -> Result<(), CliError> {
         }
     }
     let failing = v["failing"].as_array().cloned().unwrap_or_default();
+    if let Some(line) = fail_counts_line(&v["fail_counts"], failing.len()) {
+        s.push_str(&line);
+        s.push('\n');
+    }
     if !failing.is_empty() {
         s.push_str("проваленные пробы:\n");
         for f in &failing {

@@ -6578,8 +6578,9 @@ fn old_server_three_attempts_then_queue() {
 
 /// M7.6 §9.4 п. 1: сервер с маршрутом, у которого сессии нет (404 `…/session-not-found`), — не
 /// больше 10 попыток `PUT`, затем снимок ждёт в очереди без попыток («сессии нет на сервере —
-/// снимок не отправлен» — один раз); счётчик старого сервера не растёт; исчерпанную очередь
-/// не шлёт и `session-start` другой сессии.
+/// снимок не отправлен» — один раз; M8.10 §7 п. 1: строка цельная — «попытка 10 из 10)» без
+/// лишних пробелов); счётчик старого сервера не растёт; исчерпанную очередь не шлёт и
+/// `session-start` другой сессии.
 #[test]
 fn snapshot_missing_session_attempts_limit() {
     let _g = serial();
@@ -6609,6 +6610,12 @@ fn snapshot_missing_session_attempts_limit() {
         "{log}"
     );
     assert!(log.contains("попытка 9 из 10"), "{log}");
+    let line = log
+        .lines()
+        .find(|l| l.contains("сессии нет на сервере — снимок не отправлен"))
+        .unwrap_or_else(|| panic!("{log}"));
+    assert!(line.contains("попытка 10 из 10)"), "{line}");
+    assert!(!line.contains("  "), "двойной пробел: {line}");
     assert!(!log.contains("старый сервер"), "{log}");
     let n = puts(&seen).len();
     let tb = transcript_path(&p, "ms-2");
@@ -6677,13 +6684,24 @@ fn end_stub(patch: u16) -> (String, common::Seen) {
     ))
 }
 
-/// `PATCH /sessions/<id>`, принятые заглушкой: id сессий по порядку.
+/// `PATCH /sessions/<id> {ended: true, at?}`, принятые заглушкой: id сессий по порядку.
 fn ended_patches(seen: &common::Seen) -> Vec<String> {
     seen.lock()
         .unwrap()
         .iter()
-        .filter(|(m, _, b)| m == "PATCH" && b == &json!({"ended": true}))
+        .filter(|(m, _, b)| m == "PATCH" && b["ended"] == true)
         .filter_map(|(_, p, _)| p.strip_prefix("/api/v1/sessions/").map(str::to_string))
+        .collect()
+}
+
+/// Тела `PATCH /sessions/<session>`, принятые заглушкой, по порядку.
+fn patch_bodies(seen: &common::Seen, session: &str) -> Vec<Value> {
+    let path = format!("/api/v1/sessions/{session}");
+    seen.lock()
+        .unwrap()
+        .iter()
+        .filter(|(m, p, _)| m == "PATCH" && *p == path)
+        .map(|(_, _, b)| b.clone())
         .collect()
 }
 
@@ -6797,6 +6815,62 @@ fn ended_mark_dropped_on_4xx() {
             p.log()
         );
     }
+}
+
+/// M8.10 §7 п. 2: метка отложенного конца уходит с моментом конца `at` — RFC 3339 из метки
+/// (`EndMark.at`), а не момент старта; старый сервер (`deny_unknown_fields`) отвечает на поле 400 —
+/// тот же запрос повторяется без `at`, метка снимается. Сервер с полем — один запрос с `at`.
+#[test]
+fn flush_end_marks_sends_at_and_retries_without() {
+    let _g = serial();
+    // старый сервер: `at` — неизвестное поле, 400; без него — 204
+    let (old, seen_old) = common::stub_body(std::sync::Arc::new(
+        |m: &str, path: &str, _: usize, b: &Value| {
+            if m == "PATCH" && path.starts_with("/api/v1/sessions/") {
+                if b.get("at").is_some() {
+                    let body = r#"{"status":400,"title":"Bad Request"}"#.to_string();
+                    (400, body, Duration::ZERO)
+                } else {
+                    (204, String::new(), Duration::ZERO)
+                }
+            } else if path == "/api/v1/recall" {
+                (200, r#"{"text":"D"}"#.to_string(), Duration::ZERO)
+            } else {
+                (200, "{}".to_string(), Duration::ZERO)
+            }
+        },
+    ));
+    let p = Proj::new("end-at", &old, "zam_x");
+    project_hooks(&p, "session_snapshot = false");
+    put_end_mark(&p, "m-at", 60);
+    let mark = snap_file(&p, "endq", "m-at").unwrap_or_else(|| panic!("нет метки: {}", p.log()));
+    let want = |m: &Value| {
+        let secs = i64::try_from(m["at"].as_u64().unwrap() / 1000).unwrap();
+        zam_core::time::rfc3339_from_secs(secs)
+    };
+    let at = want(&mark);
+    let ss = p.ev("SessionStart", "m-next", json!({"source": "startup"}));
+    context(&hook_to(&p, &old, "session-start", &ss), "SessionStart");
+    assert_eq!(
+        patch_bodies(&seen_old, "m-at"),
+        [json!({"ended": true, "at": at}), json!({"ended": true})],
+        "{}",
+        p.log()
+    );
+    assert!(snap_file(&p, "endq", "m-at").is_none(), "{}", p.log());
+    // сервер с полем: один запрос с моментом из метки
+    let (new, seen_new) = end_stub(204);
+    put_end_mark(&p, "m-at2", 60);
+    let at2 = want(&snap_file(&p, "endq", "m-at2").expect("метка"));
+    let ss = p.ev("SessionStart", "m-next2", json!({"source": "startup"}));
+    context(&hook_to(&p, &new, "session-start", &ss), "SessionStart");
+    assert_eq!(
+        patch_bodies(&seen_new, "m-at2"),
+        [json!({"ended": true, "at": at2})],
+        "{}",
+        p.log()
+    );
+    assert!(snap_file(&p, "endq", "m-at2").is_none(), "{}", p.log());
 }
 
 /// §8а: `hooks.session_snapshot = false` — журнал агента не открывается: нет `snapst-*`,

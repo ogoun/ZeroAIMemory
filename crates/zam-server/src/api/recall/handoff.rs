@@ -12,11 +12,13 @@
 //! - **Что** ([`part`]): до [`SESSIONS_MAX`] сессий этого пользователя в решении запроса (не
 //!   субагенты), обращавшихся за `recall.handoff_hours` часов (24), свежие первыми — каждая
 //!   блоком: заголовок (время последнего обращения UTC, агент, состояние: «эта сессия»,
-//!   «завершена», «идёт», «оборвана»), затем строки — «просили» (последние запросы человека из
-//!   снимка: у самой свежей сессии до [`PROMPTS_FIRST`], у прочих — один), «записано» (записи
-//!   `changelog` и `insight`, которые сессия создала или правила, — ссылкой и заголовком), «задачи»
-//!   (задачи с её ревизиями — со статусом), «не вышло» (команды снимка с ошибкой), «файлы»
-//!   (изменённые файлы снимка). Сессия без единой строки (новая, только что начатая) — без блока.
+//!   «завершена», «идёт», «оборвана»; «идёт» — сессия или её субагент обращались моложе 10 мин,
+//!   то же правило, что у раздела снимка, M8.10 §7 п. 4), затем строки — «просили» (последние
+//!   запросы человека из снимка: у самой свежей сессии до [`PROMPTS_FIRST`], у прочих — один),
+//!   «записано» (записи `changelog` и `insight`, которые сессия создала или правила, — ссылкой и
+//!   заголовком), «задачи» (задачи с её ревизиями — со статусом), «не вышло» (команды снимка с
+//!   ошибкой), «файлы» (изменённые файлы снимка). Сессия без единой строки (новая, только что
+//!   начатая) — без блока.
 //!   Задачи в работе с `next_step` — в разделе `### Задачи` дайджеста, здесь не повторяются.
 //! - **Субагенты** (M8.8 §4, признак `subagent_handoff`): после «задачи» — до
 //!   [`SUBAGENTS_PER_SESSION`] строк итогов прямых субагентов сессии (снимки дочерних сессий с
@@ -44,18 +46,20 @@
 //!   `session_seen`, ни `usage`; текст раздела входит в учёт выданного события. Контрольная группа
 //!   A/B получает пустой ответ, как весь дайджест.
 //! - Сбой чтения — WARN и без раздела, срок сбора вышел — без раздела (дайджест не валится).
+use std::collections::HashMap;
+
 use jiff::{SignedDuration, Timestamp};
 use zam_core::Id;
 use zam_core::snapshot::SnapshotData;
 use zam_search::recall::one_line;
 use zam_store::{
     HandoffSession, SessionRecord, SubagentSnapshot, budget_cap, handoff_sessions, session_records,
-    subagent_handoff,
+    subagent_handoff, tree_last_seen,
 };
 
 use super::super::snapshot::{
-    LIVE_MIN, NOTE, agent_time, block_cost, clip, command_text, field, list_line, plain_md,
-    remask_data, take,
+    NOTE, agent_time, block_cost, clip, command_text, field, list_line, plain_md, remask_data,
+    session_live, take,
 };
 use super::{Deadline, Event, RecallReq, hint_title};
 use crate::api::search::targets::SearchTarget;
@@ -158,6 +162,14 @@ pub(super) async fn part(
         return None;
     }
     let ids: Vec<String> = sessions.iter().map(|s| s.id.clone()).collect();
+    // живость сессии — по ней и её субагентам (M8.10 §7 п. 4); сбой — по самой сессии
+    let seen_tree = match deadline.step(tree_last_seen(own, &ids)).await? {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!(error = %e, "recall: живость субагентов для передачи дел не прочитана");
+            HashMap::new()
+        }
+    };
     let mut by_target: Vec<(usize, Vec<Id>)> = Vec::new();
     for &(i, sp) in spaces {
         match by_target.iter_mut().find(|(t, _)| *t == i) {
@@ -210,6 +222,7 @@ pub(super) async fn part(
         current: session,
         shown_snapshot,
         hours: cfg.handoff_hours,
+        seen_tree,
     };
     render(&view, sessions, &records, &subagents, cfg.handoff_tokens)
 }
@@ -222,6 +235,9 @@ pub(super) struct View<'a> {
     /// Сессия раздела «Последнее известное состояние»: её строки снимка не повторяются.
     pub shown_snapshot: Option<&'a str>,
     pub hours: u32,
+    /// Последнее обращение «дерева» сессий раздела (сессия и её субагенты,
+    /// [`zam_store::tree_last_seen`]); сессии нет — по её `last_seen_at`.
+    pub seen_tree: HashMap<String, Timestamp>,
 }
 
 /// Раздел в пределе `tokens` (см. модуль): сессии без строк пропускаются, не больше
@@ -298,14 +314,20 @@ pub(super) fn render(
     Some(Handoff { title, blocks })
 }
 
-/// Заголовок блока сессии: время последнего обращения (минуты, UTC), агент и состояние.
+/// Заголовок блока сессии: время последнего обращения самой сессии (минуты, UTC), агент и
+/// состояние; «идёт» — по живости её дерева ([`session_live`], то же правило, что у раздела
+/// «Последнее известное состояние»).
 fn header(v: &View<'_>, s: &HandoffSession) -> String {
     let at: String = agent_time(s.last_seen_at).chars().take(16).collect();
+    let seen = v
+        .seen_tree
+        .get(&s.id)
+        .map_or(s.last_seen_at, |t| (*t).max(s.last_seen_at));
     let state = if v.current == Some(s.id.as_str()) {
         "эта сессия"
     } else if s.ended_at.is_some() {
         "завершена"
-    } else if s.last_seen_at > v.now - SignedDuration::from_mins(LIVE_MIN) {
+    } else if session_live(seen, v.now) {
         "идёт"
     } else {
         "оборвана"
@@ -650,6 +672,7 @@ mod tests {
             current,
             shown_snapshot: shown,
             hours: 24,
+            seen_tree: HashMap::new(),
         }
     }
 

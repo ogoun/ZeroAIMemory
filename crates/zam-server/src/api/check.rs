@@ -5,16 +5,20 @@
 //! - `GET /check/status` → `{last: {run, trigger, night, status, started_at, finished_at,
 //!   verdict, flags, metrics, compared_with} | null, running: {run} | null, trend: [до 30: run,
 //!   date, trigger, status, verdict, hit_search, hit_prompt (test), negatives_shown, p95],
-//!   failing: [до 20: probe, question, target, rank, advice, advice_text, neighbor?], advice:
-//!   [{code, text}], probes: {active, by_kind, by_split}, check: {server, user, reason}}`
-//!   ([`check_json`]: `reason` — `disabled` | `check_off` | `null`); вердикт —
+//!   failing: [до 20: probe, question, target, rank, advice, advice_text, neighbor?],
+//!   fail_counts?: {total, by_kind: {<вид>: {<совет>: N}}}, advice: [{code, text}], probes:
+//!   {active, by_kind, by_split}, check: {server, user, reason}}` ([`check_json`]: `reason` —
+//!   `disabled` | `check_off` | `null`; `fail_counts` — все провалы последнего прогона, зеркало
+//!   `last.metrics.fail_counts`, M8.10 §8, признак `check_fail_counts`; у прогона до обновления
+//!   поля нет); вердикт —
 //!   `{kind, flags, after_update, after_update_version?, few, episode?, base_n, base_of: 5,
 //!   changed?, compared_with?}`.
 //! - `GET /check/runs?limit=&trigger=&status=` (1..=365, 30) → `{items}` — прогоны, новые первыми;
 //!   `trigger` — `nightly | manual`, `status` — `running | done | skipped | timeout | failed`
 //!   (последний законченный ночной прогон — `?trigger=nightly&status=done&limit=1`: по нему WebUI
 //!   решает, открыта ли регрессия, как строка дайджеста; задача 8, ревью r1).
-//! - `GET /check/runs/{id}` → прогон и `results` по пробам (вопрос, вид, часть, ранги, время).
+//! - `GET /check/runs/{id}` → прогон (`metrics.failing`, `metrics.fail_counts`) и `results` по
+//!   пробам (вопрос, вид, часть, ранги, время).
 //! - `POST /check/run` (человек или токен `rw`; `ro` — 403) → 202 `{run, status: "running"}`:
 //!   ручной прогон учтённым запуском раннера; у пользователя уже идёт прогон — 409
 //!   `/problems/check-running` (`run`); `[works] enabled = false` — 409 `/problems/works-disabled`
@@ -223,7 +227,13 @@ pub async fn status(
         let s = f["target"].as_str().and_then(|t| spaces.get(t).copied());
         filter.allows_opt(s)
     });
-    Ok(Json(json!({
+    // счётчик всех провалов (M8.10 §8) — зеркало `last.metrics.fail_counts`, как `failing`;
+    // прогон до обновления поля не имеет — поля нет
+    let fail_counts = last
+        .and_then(|r| r.metrics.as_ref())
+        .and_then(|m| m.get("fail_counts"))
+        .cloned();
+    let mut out = json!({
         "last": last_json,
         "running": running.map(|r| json!({"run": r.to_string()})),
         "trend": runs
@@ -240,7 +250,11 @@ pub async fn status(
             "by_split": counts_json(&counts.by_split),
         },
         "check": check_json(&st.works(), &works),
-    })))
+    });
+    if let Some(fc) = fail_counts {
+        out["fail_counts"] = fc;
+    }
+    Ok(Json(out))
 }
 
 /// Ночная проверка сервера и пользователя: `{server: nightly | off, user: on | off, reason}`;

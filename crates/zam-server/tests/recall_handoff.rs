@@ -1,7 +1,8 @@
 //! Передача дел — раздел «Прошлая работа» (M8.5 §3 п. 1, признак `fresh_context`): дайджест новой
 //! сессии (`startup`, `clear`), пакет восстановления (`compact`, `event: recovery`); не после
 //! `resume`; состав (запросы, записи, задачи, ошибки, файлы), маска секретов, окно часов, бюджет,
-//! предел канала Kimi Code с препроцессингом (3000 байт), контрольная группа A/B, выключатель.
+//! предел канала Kimi Code с препроцессингом (3000 байт), контрольная группа A/B, выключатель;
+//! состояние «идёт» по живости сессии и её субагентов (M8.10 §7 п. 4).
 //!
 //! Тесты замораживают часы (`freeze_now`): окно раздела и живость сессий считаются от них.
 mod common;
@@ -377,6 +378,56 @@ async fn abandoned_snapshot_not_repeated() {
     assert!(s.contains("«Начат парсер»"), "{s}");
     assert!(
         !s.contains("почини парсер") && !s.contains("src/parser.rs"),
+        "{s}"
+    );
+}
+
+/// M8.10 §7 п. 4: состояние сессии в «Прошлой работе» — по ней и её субагентам, то же правило,
+/// что у раздела «Последнее известное состояние»: сама сессия молчит больше 10 мин, а её субагент
+/// обращался моложе — «идёт»; время в заголовке — последнее обращение самой сессии; субагент тоже
+/// замолчал — «оборвана».
+#[tokio::test]
+async fn live_subagent_shows_running() {
+    let a = world("live-sub", |_| {}).await;
+    {
+        let _c = at("08:00");
+        register(&a, "main").await;
+        write(
+            &a,
+            "main",
+            json!({"kind": "changelog", "title": "Начат разбор", "data": {"kind": "feat"}}),
+        )
+        .await;
+    }
+    {
+        let _c = at("09:55");
+        let r = a
+            .t(
+                Method::POST,
+                "/api/v1/sessions",
+                Some(
+                    json!({"id": "main:sub", "agent": "claude-code", "solution": G,
+                            "parent_id": "main"}),
+                ),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    }
+    {
+        let _c = at("10:00");
+        let text = start(&a, "fresh", Some("startup")).await;
+        let s = section(&text).unwrap_or_else(|| panic!("нет раздела: {text}"));
+        assert!(
+            s.contains("Сессия 2026-11-30 08:00 UTC (claude-code, идёт):"),
+            "субагент обращался 5 мин назад: {s}"
+        );
+        assert!(s.contains("«Начат разбор»"), "{s}");
+    }
+    let _c = at("10:06");
+    let text = start(&a, "fresh-2", Some("startup")).await;
+    let s = section(&text).unwrap_or_else(|| panic!("нет раздела: {text}"));
+    assert!(
+        s.contains("Сессия 2026-11-30 08:00 UTC (claude-code, оборвана):"),
         "{s}"
     );
 }

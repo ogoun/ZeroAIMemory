@@ -22,9 +22,10 @@
 //!   прошлого прогона: деградация — не смена отпечатка), реранкер, режим Qdrant, `check_version`;
 //!   **контекст** — версия сервера и хэши секций `[search]`, `[recall]`.
 //! - **Провалы** (до [`FAILING_MAX`]) с советом «что чинить» — в `metrics.failing`: данные отчёта
-//!   и будущей уборки (M7.5).
+//!   и будущей уборки (M7.5). Счётчик **всех** провалов прогона по видам проб и советам —
+//!   `metrics.fail_counts` ([`FailCounts`], M8.10 §8): `FAILING_MAX` режет только список.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
@@ -67,6 +68,34 @@ pub const ADVICE_RANKING: &str = "ranking";
 pub const ADVICE_NEIGHBOR: &str = "neighbor";
 /// Совет: к постороннему вопросу показаны подсказки.
 pub const ADVICE_PROMPT_THRESHOLD: &str = "prompt_threshold";
+
+/// Счётчик провалов прогона (M8.10 §8): `{total, by_kind: {<вид пробы>: {<совет>: N}}}` — все
+/// провалы, а не первые [`FAILING_MAX`]; нулевые счётчики не пишутся (провалов нет — `by_kind`
+/// пуст). Виды — `probe`, `cache`, `manual` (советы `term`, `ranking`, `neighbor`) и `negative`
+/// (`prompt_threshold`).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct FailCounts {
+    total: u32,
+    by_kind: BTreeMap<&'static str, BTreeMap<&'static str, u32>>,
+}
+
+impl FailCounts {
+    /// Провал пробы вида `kind` с советом `advice`.
+    pub fn add(&mut self, kind: &'static str, advice: &'static str) {
+        self.total += 1;
+        *self
+            .by_kind
+            .entry(kind)
+            .or_default()
+            .entry(advice)
+            .or_default() += 1;
+    }
+
+    /// JSON `metrics.fail_counts`.
+    pub fn to_json(&self) -> Value {
+        json!({"total": self.total, "by_kind": self.by_kind})
+    }
+}
 
 /// Свойства пробы для исходов вердикта.
 #[derive(Debug, Clone, Copy)]
@@ -460,6 +489,7 @@ async fn body(
     let mut obs: Vec<ProbeObs> = Vec::new();
     let mut rows: Vec<CheckResult> = Vec::new();
     let mut failing: Vec<Value> = Vec::new();
+    let mut fail_counts = FailCounts::default();
     let mut info: HashMap<Id, Info> = HashMap::new();
     let mut solutions: BTreeSet<Id> = BTreeSet::new();
     for pr in probes.iter().filter(|p| p.kind != ProbeKind::Negative) {
@@ -551,12 +581,15 @@ async fn body(
             search_ms: as_u32(Some(search_ms)),
             prompt_ms: as_u32(prompt_ms),
         });
+        let advice = match (deep_rank, &near) {
+            (None, _) => ADVICE_TERM,
+            (Some(_), Some(_)) => ADVICE_NEIGHBOR,
+            (Some(_), None) => ADVICE_RANKING,
+        };
+        if rank.is_none() {
+            fail_counts.add(pr.kind.as_str(), advice);
+        }
         if rank.is_none() && failing.len() < FAILING_MAX {
-            let advice = match (deep_rank, &near) {
-                (None, _) => ADVICE_TERM,
-                (Some(_), Some(_)) => ADVICE_NEIGHBOR,
-                (Some(_), None) => ADVICE_RANKING,
-            };
             let mut f = json!({
                 "probe": pr.reference(),
                 "question": pr.question,
@@ -628,6 +661,9 @@ async fn body(
                     search_ms: None,
                     prompt_ms: as_u32(Some(ms)),
                 });
+                if n > 0 {
+                    fail_counts.add(np.kind.as_str(), ADVICE_PROMPT_THRESHOLD);
+                }
                 if n > 0 && failing.len() < FAILING_MAX {
                     failing.push(json!({
                         "probe": np.reference(),
@@ -649,6 +685,7 @@ async fn body(
     metrics["degraded"] = json!(degraded);
     metrics["prompt_on"] = json!(prompt_on);
     metrics["failing"] = json!(failing);
+    metrics["fail_counts"] = fail_counts.to_json();
     let mut flags = Vec::new();
     if backup_overlap {
         flags.push(FLAG_BACKUP_OVERLAP.to_string());

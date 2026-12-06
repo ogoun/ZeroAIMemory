@@ -3,6 +3,7 @@
 //! сессией, показ «последнего известного состояния» в дайджесте и пакете восстановления
 //! (только оборванная сессия — не завершённая и не живая по `last_seen_at`, условие «давно не
 //! обновлялась», признаки «работа продолжилась», квоты частей, выключатель, детерминизм).
+//! M8.10 §7 пп. 3–5: липкий `task_id`, живость по субагентам, перебор до трёх снимков.
 //!
 //! Все тесты файла замораживают часы (`freeze_now` держит блокировку тестовых точек): часы общие
 //! для процесса, и сроки (живость 10 мин, давность 30 мин, срок захвата) задаются ими. Повторный
@@ -1902,4 +1903,179 @@ async fn snapshot_bad_date_dropped() {
         assert_eq!(g["data"]["ended_at"], "2026-11-10T09:00:00Z", "{bad}: {g}");
         assert_eq!(g["data"]["files"], json!(["src/lib.rs"]), "{bad}: {g}");
     }
+}
+
+// ---- снимок сессии M8.10 (§7 пп. 3–5) ----
+
+/// Обращение сессии `id` к серверу (поиск с `X-Zam-Session`) — касание `last_seen_at`.
+async fn touch(a: &Api, id: &str) {
+    let r = a
+        .tok_h(
+            &a.token,
+            Method::POST,
+            "/api/v1/search",
+            Some(json!({"query": "парсер", "mode": "brief"})),
+            &[("x-zam-session", id)],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+}
+
+/// M8.10 §7 п. 3: `task_id` снимка липкий — захват сессии снимка перехвачен другой сессией (или
+/// снят), и новый снимок без захвата сохраняет задачу хранимого снимка; новый захват — его
+/// задача.
+#[tokio::test]
+async fn task_id_survives_takeover() {
+    let a = world("task-id-sticky", |_| {}).await;
+    // A: захват в 08:00 на 120 мин, снимок в 09:00 — с задачей
+    let task = abandoned(&a).await;
+    assert_eq!(snap_task_id(&a, "A").await.as_deref(), Some(task.as_str()));
+    // захват A истёк в 10:00 — C перехватывает задачу
+    {
+        let _c = at("10:01");
+        register(&a, "C", false, None).await;
+        claim_op(&a, "C", &task, "claim").await;
+    }
+    {
+        let _c = at("10:10");
+        put_ok(&a, "A", "10:10", data_files()).await;
+    }
+    assert_eq!(
+        snap_task_id(&a, "A").await.as_deref(),
+        Some(task.as_str()),
+        "перехват: задача хранимого снимка"
+    );
+    // новый захват A — его задача
+    let second = {
+        let _c = at("10:20");
+        task_of(&a, "A", "Вторая задача").await
+    };
+    {
+        let _c = at("10:30");
+        put_ok(&a, "A", "10:30", data_files()).await;
+    }
+    assert_eq!(
+        snap_task_id(&a, "A").await.as_deref(),
+        Some(second.as_str())
+    );
+    // захват снят — задача хранимого снимка остаётся
+    {
+        let _c = at("10:40");
+        claim_op(&a, "A", &second, "release").await;
+        put_ok(&a, "A", "10:40", data_files()).await;
+    }
+    assert_eq!(
+        snap_task_id(&a, "A").await.as_deref(),
+        Some(second.as_str()),
+        "снятый захват"
+    );
+}
+
+/// M8.10 §7 п. 4: живость сессии снимка — по ней и её субагентам (и их субагентам): сама A молчит
+/// с 08:00, но её субагент обращался моложе 10 мин — A жива, раздела нет; субагент замолчал —
+/// раздел есть. То же для субагента субагента.
+#[tokio::test]
+async fn live_subagent_hides_session() {
+    let a = world("live-sub", |_| {}).await;
+    abandoned(&a).await;
+    {
+        let _c = at("09:50");
+        register(&a, "A:sub", true, Some("A")).await;
+    }
+    {
+        let _c = at("09:55");
+        touch(&a, "A:sub").await;
+    }
+    {
+        let _c = at("10:00");
+        assert!(
+            section(&digest(&a, "B").await).is_none(),
+            "субагент обращался 5 мин назад — сессия жива"
+        );
+        let s = session_json(&a, "A").await;
+        let seen: jiff::Timestamp = s["last_seen_at"].as_str().unwrap().parse().unwrap();
+        assert_eq!(
+            seen,
+            t("08:00"),
+            "сама A молчит с 08:00 (PUT снимка last_seen_at не освежает): {s}"
+        );
+    }
+    {
+        let _c = at("10:06");
+        assert!(
+            section(&digest(&a, "B").await).is_some(),
+            "субагент молчит больше 10 мин"
+        );
+    }
+    {
+        let _c = at("10:10");
+        register(&a, "A:sub:deep", true, Some("A:sub")).await;
+    }
+    {
+        let _c = at("10:15");
+        assert!(
+            section(&digest(&a, "B").await).is_none(),
+            "субагент субагента обращался 5 мин назад"
+        );
+    }
+    let _c = at("10:21");
+    assert!(section(&digest(&a, "B").await).is_some());
+}
+
+/// M8.10 §7 п. 5: дайджест перебирает до трёх свежих снимков других незавершённых сессий —
+/// живая сессия с самым свежим снимком не заслоняет оборванную со снимком старше; три живых
+/// свежее — оборванная четвёртая уже не кандидат; все замолчали — самый свежий снимок.
+#[tokio::test]
+async fn live_latest_skipped_for_older_broken() {
+    let a = world("live-latest", |_| {}).await;
+    abandoned(&a).await;
+    {
+        let _c = at("09:30");
+        register(&a, "D", true, None).await;
+        put_ok(&a, "D", "09:30", data_files()).await;
+    }
+    {
+        let _c = at("09:58");
+        touch(&a, "D").await;
+    }
+    {
+        let _c = at("10:00");
+        let text = digest(&a, "B").await;
+        let sec = section(&text).unwrap_or_else(|| panic!("нет раздела: {text}"));
+        assert!(
+            sec.starts_with(
+                "### Последнее известное состояние (снимок 2026-11-10 09:00:00, извлечено автоматически)"
+            ),
+            "живая D пропущена, показана оборванная A: {sec}"
+        );
+        assert!(sec.contains("КОНСПЕКТ-МАРКЕР"), "{sec}");
+    }
+    for (id, hm) in [("E", "10:01"), ("F", "10:02")] {
+        let _c = at(hm);
+        register(&a, id, true, None).await;
+        put_ok(&a, id, hm, data_files()).await;
+    }
+    {
+        let _c = at("10:05");
+        for id in ["D", "E", "F"] {
+            touch(&a, id).await;
+        }
+    }
+    {
+        let _c = at("10:06");
+        let text = digest(&a, "B").await;
+        assert!(
+            section(&text).is_none(),
+            "три свежих снимка — живые, A — четвёртая: {text}"
+        );
+    }
+    let _c = at("10:20");
+    let text = digest(&a, "B").await;
+    let sec = section(&text).unwrap_or_else(|| panic!("нет раздела: {text}"));
+    assert!(
+        sec.starts_with(
+            "### Последнее известное состояние (снимок 2026-11-10 10:02:00, извлечено автоматически)"
+        ),
+        "{sec}"
+    );
 }

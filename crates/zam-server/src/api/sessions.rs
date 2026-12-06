@@ -33,8 +33,12 @@
 //!   субагента (`parent_id`) при регистрации наследует метку родителя — только в сторону `true`:
 //!   `holdout: false` у субагента контрольной группы метку не снимает (ответ — `holdout: true`);
 //!   после compact метка остаётся (та же сессия);
-//! - `PATCH /sessions/{id} {ended: true|false}` → 204 (`false` снимает отметку конца; её же
-//!   снимает регистрация `POST /sessions` — см. выше);
+//! - `PATCH /sessions/{id} {ended: true|false, at?}` → 204 (`false` снимает отметку конца; её же
+//!   снимает регистрация `POST /sessions` — см. выше). `at` (M8.10 §7 п. 2, признак
+//!   `session_end_at`) — момент события у клиента RFC 3339 (иначе 400), сводится к
+//!   `[started_at, сейчас]`: отметка конца — этот момент, `last_seen_at` не убывает
+//!   ([`zam_store::end_session`]); без `at` — «сейчас». Старый сервер отвечает на поле 400
+//!   (`deny_unknown_fields`), клиент повторяет без него;
 //! - `GET /sessions/{id}` → `{id, agent, solution, area, machine, parent_id, agent_type,
 //!   started_at, last_seen_at, ended_at, memory_writes, seen_epoch, claimed_tasks: [{id, title,
 //!   status, next_step?, updated_at}], session_tasks: [{id, title, status, next_step?,
@@ -423,13 +427,17 @@ pub async fn create(
     Ok((StatusCode::CREATED, Json(out)))
 }
 
+/// Тело `PATCH /sessions/{id}`: `at` — момент события у клиента (RFC 3339, M8.10 §7 п. 2).
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PatchSession {
     ended: bool,
+    #[serde(default)]
+    at: Option<String>,
 }
 
-/// `PATCH /sessions/{id}`.
+/// `PATCH /sessions/{id}`: `at` не RFC 3339 — 400; сводится к `[started_at, сейчас]`
+/// ([`end_session`]).
 pub async fn patch(
     State(st): State<AppState>,
     p: Principal,
@@ -438,8 +446,15 @@ pub async fn patch(
     body: Result<Bytes, BytesRejection>,
 ) -> Result<StatusCode, ApiError> {
     let req: PatchSession = json_body(body)?;
+    let at = match req.at.as_deref().map(str::trim) {
+        None => None,
+        Some(s) => Some(
+            s.parse::<jiff::Timestamp>()
+                .map_err(|_| ApiError::BadRequest("at: момент RFC 3339".into()))?,
+        ),
+    };
     let db = requester_db(&st, &p, &headers).await?;
-    if !end_session(&db, &id, req.ended).await? {
+    if !end_session(&db, &id, req.ended, at).await? {
         return Err(ApiError::NotFound);
     }
     Ok(StatusCode::NO_CONTENT)

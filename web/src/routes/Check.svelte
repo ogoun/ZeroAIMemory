@@ -3,7 +3,8 @@
   // последнего прогона — «в норме», «ухудшение: …», «ухудшение после обновления до …», «накопление
   // базы 3/5», «изменилось: другая модель …», «поиск без векторов» (`checkVerdict.ts`) — с
   // метриками к медиане базы и советами; проваленные пробы — вопрос, ожидаемая цель (ссылка),
-  // где нашлась, совет; число проб по видам; «Проверить сейчас» — сразу (правило Д §6.14, пока
+  // где нашлась, совет, над ними — «Провалов: N (показаны M)» и разбивка всех провалов прогона по
+  // советам и видам (M8.10 §8, `failCountsText`); число проб по видам; «Проверить сейчас» — сразу (правило Д §6.14, пока
   // прогон идёт — опрос раз в 3 с, скрытая вкладка не опрашивает); при открытой регрессии —
   // «Принять как норму» (окно-подтверждение: последний законченный ночной прогон эпизода, §6.5
   // п. 5; принимает только человек).
@@ -22,6 +23,7 @@
   import {
     PROBE_KIND_TEXT,
     acceptRun,
+    failCountsText,
     foundText,
     metricRows,
     openRegressionNote,
@@ -199,6 +201,8 @@
       ? [`Активных проб: ${st.probes.active}`, ...Object.entries(st.probes.by_kind).map(([k, n]) => `${PROBE_KIND_TEXT[k] ?? k}: ${n}`)].join(' · ')
       : '',
   );
+  /** «Провалов: 27 (показаны 20)» и разбивка (M8.10 §8); поля нет или провалов нет — `null`. */
+  let failCounts = $derived(st ? failCountsText(st.fail_counts, st.failing.length) : null);
 
   // ---- тренд (свой SVG, `trend.ts`) ----
 
@@ -502,6 +506,12 @@
 {#if st && last}
   <section class="panel block" aria-labelledby="check-failing-h">
     <h2 id="check-failing-h">Проваленные пробы</h2>
+    {#if failCounts}
+      <p class="fail-counts" data-testid="check-fail-counts">{failCounts.head}</p>
+      {#if failCounts.detail}
+        <p class="muted small" data-testid="check-fail-counts-detail">{failCounts.detail}</p>
+      {/if}
+    {/if}
     {#if !st.failing.length}
       <p class="muted">Проваленных проб нет.</p>
     {:else if phone}
@@ -729,6 +739,9 @@
   }
   .small {
     font-size: 13px;
+  }
+  .fail-counts {
+    margin: 0 0 2px;
   }
   h3 {
     margin: 16px 0 6px;
