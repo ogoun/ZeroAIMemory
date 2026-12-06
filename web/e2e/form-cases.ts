@@ -532,16 +532,15 @@ export const FORM_CASES: FormCase[] = [
     dialog: 'Подтвердить новый адрес подключения?',
     page: (c) => `#/u/${c.user}`,
     open: async (p) => {
-      await mockModels(p, (w) => ({
-        ...w,
-        pause: {
-          class: 'vault_changed',
-          since: new Date().toISOString(),
-          from: 'http://127.0.0.1:9/v1',
-          to: 'http://127.0.0.1:9/v2',
-          model_id: MOCK_MODEL_ID,
-        },
-      }));
+      // сервер отдаёт обе формы: `pauses` — все паузы, `pause` — первая; WebUI берёт `pauses`
+      const pause = {
+        class: 'vault_changed',
+        since: new Date().toISOString(),
+        from: 'http://127.0.0.1:9/v1',
+        to: 'http://127.0.0.1:9/v2',
+        model_id: MOCK_MODEL_ID,
+      };
+      await mockModels(p, (w) => ({ ...w, pause, pauses: [pause] }));
       await goHash(p, '#/models', 'Локальные модели');
       await press(p, 'Подтвердить адрес');
     },

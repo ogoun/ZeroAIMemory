@@ -972,10 +972,11 @@ trigger_too_broad: <шаблон> — совпадает с любой кома�
   — счётчик всех провалов последнего прогона `{total, by_kind}` (флаг `check_fail_counts`; у
   прогона без счётчика поля нет). Токену с ограниченной областью `failing` — только провалы с
   целью в его области, а `fail_counts`, как и весь `metrics`, — по всем пробам пользователя: «в
-  отчёте M» у такого токена может быть меньше и `total`, и 20; `advice` — `[{code, text}]`; `probes` — `{active, by_kind,
-  by_split}`; `check` — `{server: nightly|off, user: on|off, reason}` (`reason` — почему сервер
-  ночью не проверяет: `disabled` — `[works] enabled = false`, `check_off` — `[works] check =
-  "off"`; проверка идёт — `null`); та же форма — в `GET /works/usage`.
+  отчёте M» у такого токена может быть меньше и `total`, и 20; `advice` — `[{code, text}]`;
+  `probes` — `{active, by_kind, by_split}`; `check` — `{server: nightly|off, user: on|off,
+  reason}` (`reason` — почему сервер ночью не проверяет: `disabled` — `[works] enabled = false`,
+  `check_off` — `[works] check = "off"`; проверка идёт — `null`); та же форма — в
+  `GET /works/usage`.
 - **Вердикт** (`verdict`) — `{kind: baseline|ok|regression|changed|degraded, flags: [{name:
   hit_search|hit_prompt|negatives_shown|p95|lost_steady|degraded, value?, median?, delta_pp?,
   lost?, steady?}], after_update, after_update_version?, few, episode?, base_n, base_of: 5,
@@ -1773,15 +1774,16 @@ CLI `zam`, свой клиент) получает значения, похож�
 - **`GET /works?state=&kind=&limit=&user=`** → `{works: [{id: "j:<id>", kind, space, mode, origin,
   night, state, items: [{n, target, rev, kind, title}], claimed_session, claimed_until, attempts,
   created_at, started_at, finished_at, result, error_class}], modes: {<вид>: {mode, reason}},
-  paused?, pauses?}` (`pauses` — с флагом `local_models`: все паузы, `paused` — первая); `state` — `queued | running | done | failed | expired | cancelled`, `limit` 1..=200
-  (50). Человеку — исходник и пауза; токену — работы его пользователя с маской `‹secret›`, без
-  паузы. Строка неизвестного вида (уборка M7.5 на сервере новее) в ответ не входит. `?user=`
-  чужого пользователя — только администратору (иначе 403), без него — пользователь запроса
+  paused?, pauses?}` (`pauses` — с флагом `local_models`: все паузы, `paused` — первая);
+  `state` — `queued | running | done | failed | expired | cancelled`, `limit` 1..=200 (50).
+  Человеку — исходник и пауза; токену — работы его пользователя с маской `‹secret›`, без паузы.
+  Строка неизвестного вида (уборка M7.5 на сервере новее) в ответ не входит. `?user=` чужого
+  пользователя — только администратору (иначе 403), без него — пользователь запроса
   (`X-Zam-User` администратора).
 - **`GET /works/usage?user=`** → `{day: {tokens, limit}, month: {tokens, limit}, ceiling: {daily,
   monthly}, last_night, night: {at, tz, window_min}, modes, check: {server, user, reason},
-  paused?, pauses?}` — расход модели по журналу отправок, сутки и месяц UTC; `limit` — те же пределы, по
-  которым сервер отказывает (`works.limits`, не выше `ceiling`); `check` — как у `GET
+  paused?, pauses?}` — расход модели по журналу отправок, сутки и месяц UTC; `limit` — те же
+  пределы, по которым сервер отказывает (`works.limits`, не выше `ceiling`); `check` — как у `GET
   /check/status` (`server: off` — ночной проверки нет, выключатель пользователя не действует).
 - **Срок хранения**: закрытые работы (`done`, `cancelled`, `failed`, `expired`) удаляются через
   365 суток от `finished_at` (уход за базой); столько же итоги работ отсеивают кандидатов вида.
@@ -2033,11 +2035,11 @@ next}`, новые первыми; фильтры — запросом к сер
 администратора (токену и пользователю — 403) → `{users: [строка]}`, строка на каждого
 пользователя сервера (порядок — по id):
 
-- `{user, login, modes, paused?, pauses?, queued, running, failed_7d, last_night, tokens: {day, month},
-  check: {status, verdict}}`: `modes` — действующие режимы видов `{<вид>: {mode, reason}}`, как
-  у `GET /works`; `paused` — пауза исполнителя `{class, since, from, to}` (с флагом
-  `local_models` — ещё `model_id`, `paused` — первая пауза, `pauses` — все; нет паузы — полей
-  нет);
+- `{user, login, modes, paused?, pauses?, queued, running, failed_7d, last_night, tokens: {day,
+  month}, check: {status, verdict}}`: `modes` — действующие режимы видов `{<вид>: {mode,
+  reason}}`, как у `GET /works`; `paused` — пауза исполнителя `{class, since, from, to}` (с
+  флагом `local_models` — ещё `model_id`, `paused` — первая пауза, `pauses` — все; нет паузы —
+  полей нет);
   `queued`, `running` — работы очереди (истёкшие сроки сняты перед счётом, как у `GET /works`),
   `failed_7d` — упавшие за 7 суток (по `finished_at`); `last_night` — последняя ночь с ночной
   постановкой (`YYYY-MM-DD` или `null`); `tokens` — расход модели суток и месяца UTC, как

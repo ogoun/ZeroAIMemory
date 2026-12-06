@@ -450,7 +450,7 @@ test('stale_401_after_other_user_login_is_abandoned', async () => {
   assert.deepEqual(f.events, []);
   assert.equal(f.reloads(), 0);
   assert.equal(csrfToken(), 'c2');
-  // отправка мимо `send` (XHR), начатая u1 и отвергнутая CSRF после входа u2, — тоже отмена
+  // отправка мимо `send` (XHR), начатая u2 и отвергнутая CSRF после входа u3, — тоже отмена
   let runs = 0;
   const xhr = withCsrfRetry(async () => {
     runs++;
