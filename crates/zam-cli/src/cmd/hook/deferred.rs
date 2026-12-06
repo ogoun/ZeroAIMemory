@@ -1,4 +1,4 @@
-//! Отложенный вывод хуков Kimi Code (M8, решение координатора 2).
+//! Отложенный вывод хуков Kimi Code (M8, решение координатора 2; M8.10 §4.1–4.2).
 //!
 //! Kimi Code 2.7.3 доводит текст хука до модели только на `UserPromptSubmit`: ответ
 //! `SessionStart` не читается, `PreToolUse` умеет только блок, `PostToolUse*` запускаются без
@@ -7,34 +7,60 @@
 //! чтения) у Kimi не печатается, а ложится в очередь сессии `cache/defer-<сессия>.json`
 //! ([`push`]) и приходит со следующим `prompt` первым текстом вывода ([`take`]).
 //!
-//! - **Порядок**: дайджест старта — первым (новый старт сессии заменяет прежний дайджест), затем
-//!   подсказки по времени.
-//! - **Без повторов**: запись с тем же текстом той же команды не добавляется; строка, уже
-//!   выданная в этой выдаче более ранней записью, не повторяется.
+//! - **Классы** (M8.10 §4.1, [`Class`]): часть вывода, которую команда придержала
+//!   ([`hold_tag`]), — своей записью с классом и предметом: `digest` — дайджест старта, `error` —
+//!   подсказки к ошибке (предмет — `<инструмент>:<сигнатура ошибки>`), `trigger` — подсказка
+//!   триггера (id триггера), `file` — знание о файле (нормализованный путь); остаток вывода
+//!   (доставка с опозданием и прочее) — `other`. Запись без класса (файл 0.0.33) — `digest` у
+//!   `session-start`, иначе `other`.
+//! - **Склейка**: новый дайджест заменяет прежний; новая запись с тем же классом и предметом
+//!   заменяет прежнюю; запись без предмета с тем же текстом той же команды не добавляется.
+//! - **Порядок**: дайджест старта — первым, затем подсказки по времени.
+//! - **Без повторов**: строка, уже выданная в этой выдаче более ранней записью, не повторяется;
+//!   строка, все ссылки которой (`[a-z]:<ULID>`) уже выданы этой сессии (`cache/defer-ids-
+//!   <сессия>.json`, до [`IDS_MAX`] за сутки) или более ранней записью этой выдачи, не выдаётся,
+//!   даже если формулировка другая; внутри одной записи и у дайджеста фильтра по ссылкам нет.
+//!   Выданные ссылки забываются с новым стартом сессии и сжатием контекста **[решение исполнителя
+//!   M8.10]**: контекст агента потерян.
+//! - **Сводка файлов**: больше [`FILES_SUMMARY_FROM`] непустых записей `file` в выдаче — одна
+//!   строка «ZeroAIMemory: о файлах A, B, C и ещё N в памяти: <до 8 id>» на месте первой из них.
 //! - **Бюджет**: канал `prompt` ([`super::output::channel_max`]); подсказкам самого запроса
 //!   оставлено [`PROMPT_ROOM`] байт, если запрос будет, справке препроцессинга (M8.4, `deep`)
 //!   — [`DEEP_ROOM`] ([`room`]); дайджест старта сервер укладывает в канал без этого места
 //!   ([`kept`]). Остаток канала после выданного — место ответа запроса (`output_limit` запроса,
 //!   его соблюдает и справка). Не влезшее ждёт следующего `prompt`; первая запись больше всего
 //!   бюджета (старый сервер, препроцессинг включили после старта) — обрезается по целым строкам.
-//! - **Срок**: записи старше [`DEFER_TTL`] (сутки) отбрасываются; файл без изменений дольше
-//!   суток убирает уборка кэша.
+//! - **Срок и предел**: записи старше срока класса ([`Class::ttl`]: `file` — 2 ч, прочие — сутки)
+//!   отбрасываются; больше [`DEFER_MAX`] записей — уходят старейшие `file`, затем `other`, затем
+//!   `trigger` и `error` ([`Class::rank`]), дайджест — никогда. Файл без изменений дольше суток
+//!   убирает уборка кэша.
 //! - **Учёт выданного** (M4.5 §9.5) — по фактической выдаче: локальный вывод (`pre_tool`,
-//!   `post_tool_local`) хук придерживает при записи в очередь ([`hold_tokens`]) и ставит в
-//!   очередь учёта, только когда запись выдана `prompt`; выброшенное по сроку или повтор не
-//!   учитывается. Текст сервера (`session_start`, `post_tool`) сервер учитывает сам, когда его
+//!   `post_tool_local`) хук придерживает при записи в очередь ([`hold_tokens`], строка учёта с
+//!   текстом: запись получает долю по своим строкам) и ставит в очередь учёта, только когда запись
+//!   выдана `prompt` (строки одного вывода — одной строкой учёта); выброшенное по сроку, вытеснение
+//!   или повтор не учитывается. Текст сервера (`session_start`) сервер учитывает сам, когда его
 //!   отдаёт (`session_seen` нужен сразу: подсказки следующего `prompt` не повторяют дайджест).
+//! - **Показ по факту доставки** (M8.10 §4.2): подсказки к ошибке хук просит с `defer: true` —
+//!   сервер не отмечает их показанными, а отдаёт токен `defer_seen`; он лежит в записи (`ack`) и,
+//!   когда запись выдана с непустым текстом (не обрезанной), переходит в подтверждения
+//!   `cache/defer-ack-<сессия>.json` (до [`ACK_MAX`], старейшие сверх — отбрасываются со строкой
+//!   в журнале). Следующий `/recall` сессии несёт их полем `ack` ([`acks`]); 2xx — отправленное
+//!   снимается ([`clear_acks`]), сбой — ждёт следующего запроса. Выброшенное сроком или
+//!   вытеснением сервер не отмечает — `prompt` может выдать его снова.
 //! - Правка очереди — под замком файла (как очередь запусков субагентов): `pre-tool` ждёт его не
 //!   дольше [`PUSH_WAIT`], `prompt` — [`TAKE_WAIT`]; не взят — работа без замка (fail-open).
+//!   Выданные ссылки правятся под замком очереди, подтверждения — под своим.
 //! - **Сжатие посреди хода** (M8.5): `SessionStart compact` у Kimi нет — `checkpoint` на
 //!   `PreCompact`/`PostCompact` ставит метку `cache/kcompact-<сессия>.json` ([`mark_compacted`]),
 //!   и следующий `prompt` получает пакет восстановления (`/recall event=recovery`: задачи с
 //!   `next_step`, «Прошлая работа», решения) первым текстом — на месте отложенного вывода
 //!   ([`super::prompt`]); очередь ждёт следующего запроса. Метка снимается, когда сервер ответил.
+use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use super::cache::{self, TokenLine, file_lock, read_json_file, session_file_part};
@@ -44,8 +70,10 @@ use super::{Agent, Env, Kind};
 
 /// Префикс файла очереди в кэше проекта.
 pub const PREFIX: &str = "defer-";
-/// Срок записи очереди.
+/// Срок записи очереди (кроме `file`) и выданных ссылок.
 pub const DEFER_TTL: Duration = Duration::from_secs(24 * 3600);
+/// Срок записи `file` (M8.10 §4.1): знание о файле нужно, пока с файлом работают.
+pub const FILE_TTL: Duration = Duration::from_secs(2 * 3600);
 /// Место подсказок самого запроса в выводе `prompt`, байт (0–3 подсказки по 1–2 строки).
 pub const PROMPT_ROOM: usize = 1500;
 /// Место справки препроцессинга в выводе `prompt` (M8.4), байт **[решение исполнителя M8.4]**:
@@ -57,15 +85,80 @@ pub const PROMPT_ROOM: usize = 1500;
 /// старт сессии уже знал о препроцессинге ([`kept`]). В `kimi -p` (одна задача — один запрос)
 /// дайджест и справка приходят одним выводом — справка о самой задаче важнее хвоста дайджеста.
 pub const DEEP_ROOM: usize = 4500;
-/// Записей в очереди: больше — отбрасываются старейшие подсказки (дайджест старта остаётся).
+/// Записей в очереди: больше — вытесняются по ценности ([`Class::rank`]).
 pub const DEFER_MAX: usize = 32;
+/// Префикс файла выданных ссылок сессии (M8.10 §4.1).
+pub const IDS_PREFIX: &str = "defer-ids-";
+/// Выданных ссылок в файле: больше — забываются старейшие.
+pub const IDS_MAX: usize = 512;
+/// Префикс файла подтверждений показа сессии (M8.10 §4.2).
+pub const ACK_PREFIX: &str = "defer-ack-";
+/// Подтверждений в файле и в запросе `ack`: больше — отбрасываются старейшие.
+pub const ACK_MAX: usize = 32;
+/// Записей `file` в выдаче, больше которых — сводка одной строкой.
+pub const FILES_SUMMARY_FROM: usize = 3;
+/// Ссылок в строке сводки файлов.
+pub const SUMMARY_IDS_MAX: usize = 8;
 /// Ожидание замка очереди при записи (бюджет `pre-tool` — 50 мс): замок не взят — запись без
 /// него, и параллельная запись может затереть подсказку.
 const PUSH_WAIT: Duration = Duration::from_millis(20);
 /// Ожидание замка очереди у `prompt` (до запросов к серверу).
 const TAKE_WAIT: Duration = Duration::from_millis(20);
 
-/// Запись очереди: команда, момент, текст и придержанный учёт локального вывода.
+/// Ссылка на запись памяти в тексте подсказки: `i:<ULID>`, `n:<ULID>`, …
+static REF: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\b[a-z]:[0-9A-HJKMNP-TV-Z]{26}\b").expect("regex ссылки"));
+
+/// Класс записи очереди (M8.10 §4.1): срок ([`Class::ttl`]) и ценность при вытеснении
+/// ([`Class::rank`]) **[решение исполнителя M8.10]**.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Class {
+    /// Дайджест старта (`session-start`): один на сессию.
+    Digest,
+    /// Подсказки к ошибке (`post-tool`, сервер).
+    Error,
+    /// Подсказка триггера (`pre-tool`).
+    Trigger,
+    /// Знание о файле (`pre-tool`, `post-tool` после чтения).
+    File,
+    /// Прочее: доставка с опозданием, итог субагента, строки клиента.
+    Other,
+}
+
+impl Class {
+    /// Срок записи: `file` — [`FILE_TTL`], прочие — [`DEFER_TTL`] (дайджест заменяет новый
+    /// старт).
+    pub fn ttl(self) -> Duration {
+        match self {
+            Class::File => FILE_TTL,
+            _ => DEFER_TTL,
+        }
+    }
+
+    /// Ценность при вытеснении: меньше — уходит раньше (`file` → `other` → `trigger`/`error`;
+    /// дайджест — никогда).
+    pub fn rank(self) -> u8 {
+        match self {
+            Class::File => 0,
+            Class::Other => 1,
+            Class::Trigger | Class::Error => 2,
+            Class::Digest => u8::MAX,
+        }
+    }
+
+    /// Класс записи без поля `class` (файл очереди 0.0.33) по команде хука.
+    fn of_kind(kind: &str) -> Class {
+        if kind == Kind::SessionStart.as_str() {
+            Class::Digest
+        } else {
+            Class::Other
+        }
+    }
+}
+
+/// Запись очереди: команда, момент, текст, придержанный учёт локального вывода, класс и предмет
+/// (M8.10 §4.1), токен показа сервера (M8.10 §4.2).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Item {
     pub at: Timestamp,
@@ -74,18 +167,67 @@ pub struct Item {
     pub text: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tokens: Vec<TokenLine>,
+    /// Класс записи; нет (файл 0.0.33) — по команде ([`Item::class`]).
+    #[serde(default)]
+    pub class: Option<Class>,
+    /// Предмет: запись с тем же классом и предметом заменяет прежнюю.
+    #[serde(default)]
+    pub subject: Option<String>,
+    /// Токен `defer_seen` ответа сервера: после выдачи — в подтверждения.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ack: Option<String>,
 }
 
-/// Учёт локального вывода, придержанный до записи в очередь (процесс хука — одна команда).
-static HELD: Mutex<Vec<TokenLine>> = Mutex::new(Vec::new());
-
-/// Придерживает строку учёта локального вывода (вызывает [`cache::note_tokens`]).
-pub fn hold_tokens(line: TokenLine) {
-    HELD.lock().unwrap_or_else(|e| e.into_inner()).push(line);
+impl Item {
+    /// Класс записи (нет поля — по команде: дайджест у `session-start`, иначе `other`).
+    pub fn class(&self) -> Class {
+        self.class.unwrap_or_else(|| Class::of_kind(&self.kind))
+    }
 }
 
-fn take_held() -> Vec<TokenLine> {
-    std::mem::take(&mut *HELD.lock().unwrap_or_else(|e| e.into_inner()))
+/// Часть вывода команды со своим классом и предметом ([`hold_tag`]): в очередь — отдельной
+/// записью.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tag {
+    pub class: Class,
+    pub subject: Option<String>,
+    pub text: String,
+    pub ack: Option<String>,
+}
+
+/// Придержанное до записи в очередь (процесс хука — одна команда): строки учёта локального
+/// вывода с их текстом и части вывода с классом.
+#[derive(Default)]
+struct Held {
+    tokens: Vec<(TokenLine, String)>,
+    tags: Vec<Tag>,
+}
+
+static HELD: Mutex<Held> = Mutex::new(Held {
+    tokens: Vec::new(),
+    tags: Vec::new(),
+});
+
+fn held() -> std::sync::MutexGuard<'static, Held> {
+    HELD.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Придерживает строку учёта локального вывода `text` (вызывает [`cache::note_tokens`]): запись
+/// очереди получает её долю по своим строкам.
+pub fn hold_tokens(line: TokenLine, text: &str) {
+    held().tokens.push((line, text.to_string()));
+}
+
+/// Придерживает часть вывода команды с классом и предметом (M8.10 §4.1): [`push`] кладёт её
+/// отдельной записью. Пустой текст — ничего.
+pub fn hold_tag(tag: Tag) {
+    if !tag.text.trim().is_empty() {
+        held().tags.push(tag);
+    }
+}
+
+fn take_held() -> Held {
+    std::mem::take(&mut *held())
 }
 
 /// Место, оставленное в канале ответу первого `prompt` (дайджест старта Kimi Code): справке
@@ -114,7 +256,42 @@ pub fn path(env: &Env, session: &str) -> PathBuf {
         .join(format!("{PREFIX}{}.json", session_file_part(session)))
 }
 
-/// Очередь под замком: живые записи (моложе [`DEFER_TTL`], по времени) передаются `f`, итог
+/// Файл выданных ссылок сессии.
+pub fn ids_path(env: &Env, session: &str) -> PathBuf {
+    env.cache_dir()
+        .join(format!("{IDS_PREFIX}{}.json", session_file_part(session)))
+}
+
+/// Файл подтверждений показа сессии.
+pub fn ack_path(env: &Env, session: &str) -> PathBuf {
+    env.cache_dir()
+        .join(format!("{ACK_PREFIX}{}.json", session_file_part(session)))
+}
+
+/// Записи моложе `ttl` (момент `at`).
+fn fresh(at: Timestamp, ttl: Duration, now: u64) -> bool {
+    now.saturating_sub(at.0) <= ttl.as_millis() as u64
+}
+
+/// Пустой список — файл удаляется, иначе пишется; сбой — строка в журнал.
+fn write_or_remove<T: Serialize>(env: &Env, path: &std::path::Path, v: &[T], what: &str) {
+    let r = if v.is_empty() {
+        std::fs::remove_file(path).or_else(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                Ok(())
+            } else {
+                Err(e)
+            }
+        })
+    } else {
+        cache::write_json_file(path, &v)
+    };
+    if let Err(e) = r {
+        env.log(&format!("запись {what}: {e}"));
+    }
+}
+
+/// Очередь под замком: живые записи (моложе срока класса, по времени) передаются `f`, итог
 /// пишется обратно (пусто — файл удаляется).
 fn with_queue<T>(
     env: &Env,
@@ -136,64 +313,135 @@ fn with_queue<T>(
     };
     let before = q.clone();
     let now = Timestamp::now().0;
-    let ttl = DEFER_TTL.as_millis() as u64;
     let n = q.len();
-    q.retain(|i| now.saturating_sub(i.at.0) <= ttl);
+    q.retain(|i| fresh(i.at, i.class().ttl(), now));
     if q.len() < n {
         env.log(&format!(
-            "отложенный вывод: записей старше суток отброшено: {}",
+            "отложенный вывод: записей старше срока отброшено: {}",
             n - q.len()
         ));
     }
     q.sort_by_key(|i| i.at);
     let out = f(&mut q);
     if q != before || (q.is_empty() && path.exists()) {
-        let r = if q.is_empty() {
-            std::fs::remove_file(&path).or_else(|e| {
-                if e.kind() == std::io::ErrorKind::NotFound {
-                    Ok(())
-                } else {
-                    Err(e)
-                }
-            })
-        } else {
-            cache::write_json_file(&path, &q)
-        };
-        if let Err(e) = r {
-            env.log(&format!("запись очереди отложенного вывода: {e}"));
-        }
+        write_or_remove(env, &path, &q, "очереди отложенного вывода");
     }
     drop(lock);
     out
 }
 
+/// Строки текста без краёв пробелов, без пустых.
+fn lines_of(text: &str) -> impl Iterator<Item = &str> {
+    text.lines().map(str::trim).filter(|l| !l.is_empty())
+}
+
+/// Учёт записи с текстом `text` из придержанных строк учёта (строка, её текст): текст строки
+/// целиком в записи — строка как есть, частью — оценка общих строк, не входит — ничего.
+fn share(held: &[(TokenLine, String)], text: &str) -> Vec<TokenLine> {
+    let mine: HashSet<&str> = lines_of(text).collect();
+    held.iter()
+        .filter_map(|(line, t)| {
+            let all: Vec<&str> = lines_of(t).collect();
+            let common: Vec<&str> = all.iter().copied().filter(|l| mine.contains(l)).collect();
+            if common.is_empty() {
+                None
+            } else if common.len() == all.len() {
+                Some(line.clone())
+            } else {
+                Some(TokenLine {
+                    e: line.e.clone(),
+                    t: cache::estimate_tokens(&common.join("\n")),
+                })
+            }
+        })
+        .collect()
+}
+
+/// Записи одного вывода `text` команды `kind` (M8.10 §4.1): остаток вывода без придержанных
+/// частей — первой записью (`other`; частей нет — весь вывод записью класса команды), затем
+/// каждая часть ([`hold_tag`]) — своей; момент — общий, учёт — по строкам записи ([`share`]).
+fn split(kind: &str, text: &str, held: Held, at: Timestamp) -> Vec<Item> {
+    let Held { tokens, tags } = held;
+    let mut rest: Vec<&str> = text.lines().collect();
+    for tag in &tags {
+        for l in lines_of(&tag.text) {
+            if let Some(p) = rest.iter().position(|r| r.trim() == l) {
+                rest.remove(p);
+            }
+        }
+    }
+    let item = |text: &str, class: Class, subject: Option<String>, ack: Option<String>| Item {
+        at,
+        kind: kind.to_string(),
+        text: text.to_string(),
+        tokens: share(&tokens, text),
+        class: Some(class),
+        subject,
+        ack,
+    };
+    let mut items = Vec::new();
+    let rest = rest.join("\n");
+    if !rest.trim().is_empty() {
+        let class = if tags.is_empty() {
+            Class::of_kind(kind)
+        } else {
+            Class::Other
+        };
+        items.push(item(rest.trim(), class, None, None));
+    }
+    for t in tags {
+        items.push(item(t.text.trim(), t.class, t.subject, t.ack));
+    }
+    items
+}
+
+/// Запись `it` — в очередь с правилом склейки (см. модуль).
+fn add(q: &mut Vec<Item>, it: Item) {
+    let class = it.class();
+    if class == Class::Digest {
+        q.retain(|i| i.class() != Class::Digest);
+    } else if it.subject.is_some() {
+        q.retain(|i| !(i.class() == class && i.subject == it.subject));
+    } else if q.iter().any(|i| i.kind == it.kind && i.text == it.text) {
+        return;
+    }
+    q.push(it);
+}
+
+/// Больше [`DEFER_MAX`] записей — уходят наименее ценные ([`Class::rank`]), из них —
+/// старейшие; дайджест не вытесняется.
+fn evict(q: &mut Vec<Item>) {
+    while q.len() > DEFER_MAX {
+        let Some(i) = (0..q.len())
+            .filter(|&i| q[i].class() != Class::Digest)
+            .min_by_key(|&i| (q[i].class().rank(), q[i].at))
+        else {
+            break;
+        };
+        q.remove(i);
+    }
+}
+
 /// Вывод команды хука — в очередь сессии (см. модуль); пустой вывод или нет сессии — ничего
-/// (придержанный учёт отбрасывается: выдачи не будет).
+/// (придержанный учёт и части отбрасываются: выдачи не будет). Вывод `session-start` забывает
+/// выданные ссылки сессии.
 pub fn push(env: &Env, session: Option<&str>, out: &Output) {
-    let tokens = take_held();
+    let held = take_held();
     let (Some(id), Output::Context { text, .. }) = (session, out) else {
         return;
     };
-    let kind = env.kind.as_str();
+    let items = split(env.kind.as_str(), text, held, Timestamp::now());
+    if items.is_empty() {
+        return;
+    }
+    if env.kind == Kind::SessionStart {
+        clear_ids(env, id);
+    }
     with_queue(env, id, PUSH_WAIT, |q| {
-        // новый дайджест старта заменяет прежний (resume той же сессии)
-        if env.kind == Kind::SessionStart {
-            q.retain(|i| i.kind != kind);
+        for it in items {
+            add(q, it);
         }
-        if q.iter().any(|i| i.kind == kind && i.text == *text) {
-            return;
-        }
-        q.push(Item {
-            at: Timestamp::now(),
-            kind: kind.to_string(),
-            text: text.clone(),
-            tokens,
-        });
-        while q.len() > DEFER_MAX {
-            let start = Kind::SessionStart.as_str();
-            let i = q.iter().position(|i| i.kind != start).unwrap_or(0);
-            q.remove(i);
-        }
+        evict(q);
     });
 }
 
@@ -203,9 +451,243 @@ pub fn budget(agent: Agent, room: usize) -> usize {
     output::channel_max(agent).saturating_sub(room)
 }
 
+/// Ссылки на записи памяти в тексте по порядку (без повторов).
+fn refs(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for m in REF.find_iter(text) {
+        if !out.iter().any(|r| r == m.as_str()) {
+            out.push(m.as_str().to_string());
+        }
+    }
+    out
+}
+
+/// Часть выдачи: записи очереди `items` (у сводки файлов — все записи `file`) и её текст.
+struct Unit {
+    items: Vec<usize>,
+    text: String,
+    /// Фильтр строк по выданным ссылкам (у дайджеста и сводки — нет).
+    filter: bool,
+    /// Сводка файлов: учёт — оценкой строки.
+    summary: bool,
+}
+
+impl Unit {
+    fn one(q: &[Item], i: usize) -> Unit {
+        Unit {
+            items: vec![i],
+            text: q[i].text.clone(),
+            filter: q[i].class() != Class::Digest,
+            summary: false,
+        }
+    }
+
+    fn is_file(&self, q: &[Item]) -> bool {
+        !self.summary && q[self.items[0]].class() == Class::File
+    }
+}
+
+/// Тексты частей после фильтров (см. модуль), как если бы все прежние части выданы: строка,
+/// выданная прежней частью, и строка, все ссылки которой выданы (`known` или прежней частью).
+fn sift(units: &[Unit], known: &HashSet<String>) -> Vec<String> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut ids: HashSet<String> = known.clone();
+    units
+        .iter()
+        .map(|u| {
+            let kept: Vec<&str> = u
+                .text
+                .lines()
+                .filter(|l| {
+                    let t = l.trim();
+                    if t.is_empty() {
+                        return true;
+                    }
+                    if seen.contains(t) {
+                        return false;
+                    }
+                    let r = refs(t);
+                    !(u.filter && !r.is_empty() && r.iter().all(|x| ids.contains(x)))
+                })
+                .collect();
+            let text = kept.join("\n").trim().to_string();
+            seen.extend(lines_of(&text).map(str::to_string));
+            ids.extend(refs(&text));
+            text
+        })
+        .collect()
+}
+
+/// Части с записями `file` одной сводкой на месте первой непустой из них (`files` — номера
+/// непустых частей `file` в `units`, `texts` — их тексты после фильтров).
+fn summarize(
+    q: &[Item],
+    units: Vec<Unit>,
+    texts: &[String],
+    files: &[usize],
+    known: &HashSet<String>,
+) -> Vec<Unit> {
+    let names: Vec<&str> = files
+        .iter()
+        .filter_map(|&u| q[units[u].items[0]].subject.as_deref())
+        .collect();
+    let mut ids: Vec<String> = Vec::new();
+    for &u in files {
+        for r in refs(&texts[u]) {
+            if !known.contains(&r) && !ids.contains(&r) {
+                ids.push(r);
+            }
+        }
+    }
+    ids.truncate(SUMMARY_IDS_MAX);
+    let shown = names.len().min(FILES_SUMMARY_FROM);
+    let more = files.len() - shown;
+    let text = format!(
+        "ZeroAIMemory: о файлах {} и ещё {more} в памяти: {}",
+        names[..shown].join(", "),
+        ids.join(" ")
+    )
+    .trim_end()
+    .to_string();
+    let all: Vec<usize> = units
+        .iter()
+        .filter(|u| u.is_file(q))
+        .flat_map(|u| u.items.iter().copied())
+        .collect();
+    let first = files[0];
+    let mut out = Vec::new();
+    for (n, u) in units.into_iter().enumerate() {
+        if n == first {
+            out.push(Unit {
+                items: all.clone(),
+                text: text.clone(),
+                filter: false,
+                summary: true,
+            });
+        } else if !u.is_file(q) {
+            out.push(u);
+        }
+    }
+    out
+}
+
+/// Итог отбора выдачи.
+#[derive(Debug, Default, PartialEq)]
+struct Picked {
+    text: String,
+    /// Номера записей очереди, снятых выдачей (по возрастанию).
+    taken: Vec<usize>,
+    /// Учёт выданного: строки одного вывода (момент записи, событие) — одной строкой.
+    tokens: Vec<TokenLine>,
+    /// Токены показа выданных записей.
+    acks: Vec<String>,
+    /// Выданные ссылки.
+    ids: Vec<String>,
+}
+
+/// Учёт части `u` с выданным текстом `text`: у записи — её придержанный учёт, у сводки —
+/// оценка строки событием первой записи `file` с учётом.
+fn unit_tokens(q: &[Item], u: &Unit, text: &str) -> Vec<(Timestamp, TokenLine)> {
+    if u.summary {
+        return u
+            .items
+            .iter()
+            .find_map(|&i| q[i].tokens.first().map(|l| (q[i].at, l.e.clone())))
+            .map(|(at, e)| {
+                let t = cache::estimate_tokens(text);
+                vec![(at, TokenLine { e, t })]
+            })
+            .unwrap_or_default();
+    }
+    u.items
+        .iter()
+        .flat_map(|&i| q[i].tokens.iter().map(move |l| (q[i].at, l.clone())))
+        .collect()
+}
+
+/// Отбор выдачи из очереди `q` в `budget` единиц агента в порядке `key` (общее ядро выдачи, F32):
+/// фильтры строк ([`sift`]), сводка файлов ([`summarize`]), бюджет (см. модуль).
+fn pick<K: Ord>(
+    q: &[Item],
+    known: &HashSet<String>,
+    budget: usize,
+    agent: Agent,
+    key: &impl Fn(&Item) -> K,
+) -> Picked {
+    let mut order: Vec<usize> = (0..q.len()).collect();
+    order.sort_by_key(|&i| key(&q[i]));
+    let mut units: Vec<Unit> = order.iter().map(|&i| Unit::one(q, i)).collect();
+    let mut texts = sift(&units, known);
+    let files: Vec<usize> = (0..units.len())
+        .filter(|&u| units[u].is_file(q) && !texts[u].is_empty())
+        .collect();
+    if files.len() > FILES_SUMMARY_FROM {
+        units = summarize(q, units, &texts, &files, known);
+        texts = sift(&units, known);
+    }
+    let mut parts: Vec<String> = Vec::new();
+    let mut used = 0usize;
+    let mut p = Picked::default();
+    let mut tokens: Vec<(Timestamp, TokenLine)> = Vec::new();
+    for (u, text) in units.iter().zip(&texts) {
+        let sep = if parts.is_empty() { 0 } else { 2 };
+        let size = output::size_in(text, agent);
+        if !text.is_empty() && used + sep + size > budget {
+            // запись больше всего бюджета (старый сервер не уложил) — её начало, иначе она не
+            // вышла бы никогда; прочие ждут следующего `prompt`; обрезанная не подтверждается
+            if parts.is_empty() {
+                let cut = output::limit_within(text, budget, agent);
+                if !cut.is_empty() {
+                    p.taken.extend(&u.items);
+                    tokens.extend(unit_tokens(q, u, &cut));
+                    p.ids.extend(refs(&cut));
+                    parts.push(cut);
+                }
+            }
+            break;
+        }
+        p.taken.extend(&u.items);
+        if text.is_empty() {
+            // всё уже выдано — учёта и подтверждения нет
+            continue;
+        }
+        used += sep + size;
+        tokens.extend(unit_tokens(q, u, text));
+        p.acks
+            .extend(u.items.iter().filter_map(|&i| q[i].ack.clone()));
+        p.ids.extend(refs(text));
+        parts.push(text.clone());
+    }
+    p.taken.sort_unstable();
+    p.taken.dedup();
+    let mut ids: Vec<String> = Vec::new();
+    for r in std::mem::take(&mut p.ids) {
+        if !ids.contains(&r) {
+            ids.push(r);
+        }
+    }
+    p.ids = ids;
+    let mut merged: Vec<(Timestamp, TokenLine)> = Vec::new();
+    for (at, l) in tokens {
+        match merged.iter_mut().find(|(a, m)| *a == at && m.e == l.e) {
+            Some((_, m)) => m.t += l.t,
+            None => merged.push((at, l)),
+        }
+    }
+    p.tokens = merged.into_iter().map(|(_, l)| l).collect();
+    p.text = parts.join("\n\n");
+    p
+}
+
+/// Порядок выдачи `prompt`: дайджест старта — первым, затем по времени.
+fn prompt_key(i: &Item) -> (bool, Timestamp) {
+    (i.class() != Class::Digest, i.at)
+}
+
 /// Выдача очереди сессии для `prompt` в `budget` единиц агента (см. модуль): текст выданных
-/// записей через пустую строку; их придержанный учёт — в очередь учёта. Агент без отложенного
-/// вывода, нет сессии или очереди — пусто без чтения файлов.
+/// записей через пустую строку; их придержанный учёт — в очередь учёта, токены показа — в
+/// подтверждения, ссылки — в выданные. Агент без отложенного вывода, нет сессии или очереди —
+/// пусто без чтения файлов.
 pub fn take(env: &Env, session: Option<&str>, budget: usize) -> String {
     let Some(id) = session.filter(|_| env.agent == Agent::Kimi) else {
         return String::new();
@@ -213,64 +695,129 @@ pub fn take(env: &Env, session: Option<&str>, budget: usize) -> String {
     if !path(env, id).is_file() {
         return String::new();
     }
+    deliver(env, id, budget, prompt_key)
+}
+
+/// Общее ядро выдачи очереди (порядок — `key`): снятие выданного, выданные ссылки,
+/// подтверждения, учёт.
+fn deliver<K: Ord>(env: &Env, id: &str, budget: usize, key: impl Fn(&Item) -> K) -> String {
     let agent = env.agent;
-    let (text, tokens) = with_queue(env, id, TAKE_WAIT, |q| {
-        let start = Kind::SessionStart.as_str();
-        let mut order: Vec<usize> = (0..q.len()).collect();
-        order.sort_by_key(|&i| (q[i].kind != start, q[i].at));
-        let mut seen: Vec<String> = Vec::new();
-        let mut parts: Vec<String> = Vec::new();
-        let mut used = 0usize;
-        let mut taken: Vec<usize> = Vec::new();
-        let mut tokens: Vec<TokenLine> = Vec::new();
-        for i in order {
-            let lines: Vec<&str> = q[i]
-                .text
-                .lines()
-                .filter(|l| l.trim().is_empty() || !seen.iter().any(|s| s == l.trim()))
-                .collect();
-            let text = lines.join("\n").trim().to_string();
-            let sep = if parts.is_empty() { 0 } else { 2 };
-            let size = output::size_in(&text, agent);
-            if !text.is_empty() && used + sep + size > budget {
-                // запись больше всего бюджета (старый сервер не уложил) — её начало, иначе она
-                // не вышла бы никогда; прочие ждут следующего `prompt`
-                if parts.is_empty() {
-                    let cut = output::limit_within(&text, budget, agent);
-                    if !cut.is_empty() {
-                        parts.push(cut);
-                        taken.push(i);
-                        tokens.extend(q[i].tokens.iter().cloned());
-                    }
-                }
-                break;
-            }
-            taken.push(i);
-            if text.is_empty() {
-                // всё уже выдано более ранней записью — учёта нет
-                continue;
-            }
-            seen.extend(
-                text.lines()
-                    .map(str::trim)
-                    .filter(|l| !l.is_empty())
-                    .map(str::to_string),
-            );
-            used += sep + size;
-            parts.push(text);
-            tokens.extend(q[i].tokens.iter().cloned());
-        }
-        taken.sort_unstable();
-        for i in taken.into_iter().rev() {
+    let p = with_queue(env, id, TAKE_WAIT, |q| {
+        let known = read_ids(env, id);
+        let p = pick(q, &known, budget, agent, &key);
+        for &i in p.taken.iter().rev() {
             q.remove(i);
         }
-        (parts.join("\n\n"), tokens)
+        if !p.ids.is_empty() {
+            add_ids(env, id, &p.ids);
+        }
+        p
     });
-    // учёт по фактической выдаче (M4.5 §9.5)
-    if !text.is_empty() && !cache::is_holdout(env, id) {
-        cache::queue_token_lines(env, id, &tokens);
+    if !p.acks.is_empty() {
+        push_acks(env, id, &p.acks);
     }
-    text
+    // учёт по фактической выдаче (M4.5 §9.5)
+    if !p.text.is_empty() && !cache::is_holdout(env, id) {
+        cache::queue_token_lines(env, id, &p.tokens);
+    }
+    p.text
+}
+
+/// Выданная ссылка и момент выдачи.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct IdMark {
+    id: String,
+    at: Timestamp,
+}
+
+fn read_marks(env: &Env, session: &str) -> Vec<IdMark> {
+    let now = Timestamp::now().0;
+    read_json_file::<Vec<IdMark>>(&ids_path(env, session))
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|m| fresh(m.at, DEFER_TTL, now))
+        .collect()
+}
+
+/// Ссылки, выданные сессии за сутки.
+fn read_ids(env: &Env, session: &str) -> HashSet<String> {
+    read_marks(env, session).into_iter().map(|m| m.id).collect()
+}
+
+/// Выданные ссылки `new` — в файл сессии (не больше [`IDS_MAX`], старейшие уходят).
+fn add_ids(env: &Env, session: &str, new: &[String]) {
+    let mut v = read_marks(env, session);
+    let at = Timestamp::now();
+    v.retain(|m| !new.contains(&m.id));
+    v.extend(new.iter().map(|id| IdMark { id: id.clone(), at }));
+    let over = v.len().saturating_sub(IDS_MAX);
+    v.drain(..over);
+    write_or_remove(env, &ids_path(env, session), &v, "выданных ссылок");
+}
+
+/// Выданные ссылки сессии забываются (новый старт, сжатие контекста).
+pub fn clear_ids(env: &Env, session: &str) {
+    let _ = std::fs::remove_file(ids_path(env, session));
+}
+
+fn read_acks(env: &Env, path: &std::path::Path) -> Vec<String> {
+    read_json_file::<Vec<String>>(path)
+        .unwrap_or_else(|e| {
+            env.log(&format!("подтверждения показа битые, начаты заново: {e}"));
+            None
+        })
+        .unwrap_or_default()
+}
+
+/// Старейшие сверх [`ACK_MAX`] — отбрасываются со строкой в журнал.
+fn cap_acks(env: &Env, v: &mut Vec<String>) {
+    let over = v.len().saturating_sub(ACK_MAX);
+    if over > 0 {
+        v.drain(..over);
+        env.log(&format!(
+            "подтверждения показа: больше {ACK_MAX} — старейшие отброшены: {over}"
+        ));
+    }
+}
+
+/// Токены показа выданных записей — в подтверждения сессии (под замком файла).
+fn push_acks(env: &Env, session: &str, new: &[String]) {
+    let path = ack_path(env, session);
+    let _ = std::fs::create_dir_all(env.cache_dir());
+    let lock = file_lock(&path, TAKE_WAIT);
+    let mut v = read_acks(env, &path);
+    v.extend(new.iter().cloned());
+    cap_acks(env, &mut v);
+    write_or_remove(env, &path, &v, "подтверждений показа");
+    drop(lock);
+}
+
+/// Подтверждения показа сессии для поля `ack` запроса `/recall` (M8.10 §4.2): не больше
+/// [`ACK_MAX`], старейшие сверх — отброшены со строкой в журнал; нет файла — пусто.
+pub fn acks(env: &Env, session: &str) -> Vec<String> {
+    let path = ack_path(env, session);
+    if !path.is_file() {
+        return Vec::new();
+    }
+    let mut v = read_acks(env, &path);
+    cap_acks(env, &mut v);
+    v
+}
+
+/// Отправленные подтверждения `sent` (ответ 2xx) снимаются; добавленные после отправки
+/// остаются. Пусто — файл удаляется.
+pub fn clear_acks(env: &Env, session: &str, sent: &[String]) {
+    if sent.is_empty() {
+        return;
+    }
+    let path = ack_path(env, session);
+    let lock = file_lock(&path, TAKE_WAIT);
+    let mut v = read_acks(env, &path);
+    v.retain(|t| !sent.contains(t));
+    write_or_remove(env, &path, &v, "подтверждений показа");
+    drop(lock);
 }
 
 /// Префикс метки сжатия контекста сессии Kimi Code (M8.5): `cache/kcompact-<сессия>.json`.
@@ -286,7 +833,8 @@ pub fn compact_mark_path(env: &Env, session: &str) -> PathBuf {
 
 /// Метка «контекст Kimi Code сжат» (M8.5, `PreCompact`/`PostCompact` хука `checkpoint`): у Kimi
 /// нет `SessionStart compact`, пакет восстановления приходит со следующим `prompt`
-/// ([`compacted`]). Не Kimi — ничего; сбой записи — строка в журнал.
+/// ([`compacted`]); выданные ссылки сессии забываются (M8.10 §4.1: контекст потерян). Не Kimi —
+/// ничего; сбой записи — строка в журнал.
 pub fn mark_compacted(env: &Env, session: &str) {
     if env.agent != Agent::Kimi {
         return;
@@ -296,6 +844,7 @@ pub fn mark_compacted(env: &Env, session: &str) {
     if let Err(e) = cache::write_atomic(&compact_mark_path(env, session), body.as_bytes()) {
         env.log(&format!("метка сжатия Kimi: {e}"));
     }
+    clear_ids(env, session);
 }
 
 /// Сессия Kimi Code сжата и пакет восстановления ещё не выдан.
@@ -326,7 +875,7 @@ pub fn join(event: &str, pending: &str, out: Output) -> Output {
 mod tests {
     use super::*;
 
-    /// Тесты модуля — по одному: придержанный учёт ([`HELD`]) общий на процесс.
+    /// Тесты модуля — по одному: придержанное ([`HELD`]) общее на процесс.
     fn serial() -> std::sync::MutexGuard<'static, ()> {
         static LOCK: Mutex<()> = Mutex::new(());
         LOCK.lock().unwrap_or_else(|e| e.into_inner())
@@ -338,6 +887,8 @@ mod tests {
             .join(name);
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join(".zeroaimemory")).unwrap();
+        // придержанное прошлым тестом (паника до `push`) — не в этот
+        take_held();
         Env {
             kind,
             agent: Agent::Kimi,
@@ -360,6 +911,37 @@ mod tests {
 
     fn at(e: &Env, kind: Kind) -> Env {
         Env { kind, ..e.clone() }
+    }
+
+    /// Ссылка `<буква>:<ULID>` с номером `n` (26 знаков Crockford).
+    fn rf(letter: char, n: u32) -> String {
+        format!("{letter}:01M9{n:022}")
+    }
+
+    /// Команда хука, которая кладёт запись класса.
+    fn kind_of(class: Class) -> Kind {
+        match class {
+            Class::Digest => Kind::SessionStart,
+            Class::Error | Class::File => Kind::PostTool,
+            Class::Trigger | Class::Other => Kind::PreTool,
+        }
+    }
+
+    /// Вывод `text` — одной частью класса `class` с предметом `subject`.
+    fn put(e: &Env, class: Class, subject: Option<&str>, text: &str) {
+        hold_tag(Tag {
+            class,
+            subject: subject.map(str::to_string),
+            text: text.to_string(),
+            ack: None,
+        });
+        push(&at(e, kind_of(class)), Some("s"), &ctx(text));
+    }
+
+    fn queue(e: &Env) -> Vec<Item> {
+        read_json_file::<Vec<Item>>(&path(e, "s"))
+            .unwrap()
+            .unwrap_or_default()
     }
 
     /// Дайджест старта — первым и заменяет прежний; повтор той же подсказки не добавляется;
@@ -431,12 +1013,18 @@ mod tests {
                 e: cache::TOKENS_PRE_TOOL.into(),
                 t: 3,
             }],
+            class: None,
+            subject: None,
+            ack: None,
         };
         cache::write_json_file(&path(&e, "s"), &vec![old]).unwrap();
-        hold_tokens(TokenLine {
-            e: cache::TOKENS_PRE_TOOL.into(),
-            t: 7,
-        });
+        hold_tokens(
+            TokenLine {
+                e: cache::TOKENS_PRE_TOOL.into(),
+                t: 7,
+            },
+            "свежее",
+        );
         push(&e, Some("s"), &ctx("свежее"));
         let p = at(&e, Kind::Prompt);
         assert!(
@@ -454,6 +1042,446 @@ mod tests {
         push(&e, Some("s2"), &ctx("x"));
         assert_eq!(take(&claude, Some("s2"), 7000), "");
         assert!(path(&e, "s2").exists());
+    }
+
+    /// M8.10 §4.1: новая запись с тем же классом и предметом заменяет прежнюю (другой предмет и
+    /// другой класс — нет); дайджест — один; остаток вывода без частей — запись `other`; учёт
+    /// вывода делится по строкам частей.
+    #[test]
+    fn glue_by_subject() {
+        let _g = serial();
+        let e = env("glue", Kind::PreTool);
+        put(
+            &e,
+            Class::Trigger,
+            Some("t1"),
+            "ZeroAIMemory: для *.sh: LF v1",
+        );
+        put(
+            &e,
+            Class::Trigger,
+            Some("t2"),
+            "ZeroAIMemory: для *.ps1: BOM",
+        );
+        put(
+            &e,
+            Class::Trigger,
+            Some("t1"),
+            "ZeroAIMemory: для *.sh: LF v2",
+        );
+        put(
+            &e,
+            Class::File,
+            Some("a.rs"),
+            "ZeroAIMemory: о файле a.rs: v1",
+        );
+        // тот же предмет у другого класса — своя запись
+        put(
+            &e,
+            Class::Error,
+            Some("a.rs"),
+            "ZeroAIMemory: ошибка про a.rs",
+        );
+        put(
+            &e,
+            Class::File,
+            Some("a.rs"),
+            "ZeroAIMemory: о файле a.rs: v2",
+        );
+        put(&e, Class::Digest, None, "## Дайджест 1");
+        put(&e, Class::Digest, None, "## Дайджест 2");
+        // вывод с частью и остатком (доставка с опозданием): учёт — по строкам
+        hold_tokens(
+            TokenLine {
+                e: cache::TOKENS_PRE_TOOL.into(),
+                t: 100,
+            },
+            "опоздавшее\nZeroAIMemory: для *.md: заголовок",
+        );
+        hold_tag(Tag {
+            class: Class::Trigger,
+            subject: Some("t3".into()),
+            text: "ZeroAIMemory: для *.md: заголовок".into(),
+            ack: None,
+        });
+        push(
+            &e,
+            Some("s"),
+            &ctx("опоздавшее\nZeroAIMemory: для *.md: заголовок"),
+        );
+        let q = queue(&e);
+        let got: Vec<(Class, Option<&str>, &str)> = q
+            .iter()
+            .map(|i| (i.class(), i.subject.as_deref(), i.text.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (Class::Trigger, Some("t2"), "ZeroAIMemory: для *.ps1: BOM"),
+                (Class::Trigger, Some("t1"), "ZeroAIMemory: для *.sh: LF v2"),
+                (Class::Error, Some("a.rs"), "ZeroAIMemory: ошибка про a.rs"),
+                (Class::File, Some("a.rs"), "ZeroAIMemory: о файле a.rs: v2"),
+                (Class::Digest, None, "## Дайджест 2"),
+                (Class::Other, None, "опоздавшее"),
+                (
+                    Class::Trigger,
+                    Some("t3"),
+                    "ZeroAIMemory: для *.md: заголовок"
+                ),
+            ]
+        );
+        let other = &q[5];
+        let t3 = &q[6];
+        assert_eq!(other.at, t3.at, "части одного вывода — один момент");
+        assert_eq!(
+            other.tokens,
+            [TokenLine {
+                e: cache::TOKENS_PRE_TOOL.into(),
+                t: cache::estimate_tokens("опоздавшее"),
+            }]
+        );
+        assert_eq!(
+            t3.tokens,
+            [TokenLine {
+                e: cache::TOKENS_PRE_TOOL.into(),
+                t: cache::estimate_tokens("ZeroAIMemory: для *.md: заголовок"),
+            }]
+        );
+        // в файле — класс строкой snake_case, `ack` без значения не пишется
+        let raw = std::fs::read_to_string(path(&e, "s")).unwrap();
+        assert!(raw.contains(r#""class": "trigger""#), "{raw}");
+        assert!(!raw.contains("\"ack\""), "{raw}");
+        // выдача: строки одного вывода — одной строкой учёта
+        let p = at(&e, Kind::Prompt);
+        let t = take(&p, Some("s"), 7000);
+        assert!(t.starts_with("## Дайджест 2\n\n"), "{t}");
+        let lines = std::fs::read_to_string(cache::tokens_path(&p, "s")).unwrap();
+        let sum = cache::estimate_tokens("опоздавшее")
+            + cache::estimate_tokens("ZeroAIMemory: для *.md: заголовок");
+        assert_eq!(lines.trim(), format!(r#"{{"e":"pre_tool","t":{sum}}}"#));
+    }
+
+    /// M8.10 §4.1: строка, все ссылки которой уже выданы (более ранней записью этой выдачи или
+    /// прежней выдачей сессии), не выдаётся при любой формулировке; строка с новой ссылкой —
+    /// выдаётся; дайджест фильтра не знает; новый старт сессии забывает выданное.
+    #[test]
+    fn glue_by_seen_ids_any_wording() {
+        let _g = serial();
+        let e = env("ids", Kind::PreTool);
+        let (a, b, c, d) = (rf('i', 1), rf('i', 2), rf('n', 3), rf('i', 4));
+        put(
+            &e,
+            Class::Digest,
+            None,
+            &format!("## Дайджест\nZeroAIMemory: ловушка X [gotcha] {a}"),
+        );
+        put(
+            &e,
+            Class::Trigger,
+            Some("t1"),
+            &format!("ZeroAIMemory: для *.sh: ловушка X другими словами [gotcha·th] {a}"),
+        );
+        put(
+            &e,
+            Class::Trigger,
+            Some("t2"),
+            &format!("ZeroAIMemory: для *.sh: другое [gotcha·th] {b}"),
+        );
+        let p = at(&e, Kind::Prompt);
+        assert_eq!(
+            take(&p, Some("s"), 7000),
+            format!(
+                "## Дайджест\nZeroAIMemory: ловушка X [gotcha] {a}\n\n\
+                 ZeroAIMemory: для *.sh: другое [gotcha·th] {b}"
+            )
+        );
+        assert!(!path(&e, "s").exists(), "запись без строк снята с очереди");
+        // следующая выдача помнит выданное; внутри записи фильтра нет
+        put(
+            &e,
+            Class::Error,
+            Some("Bash:fp"),
+            &format!(
+                "ZeroAIMemory: к ошибке: снова про X {a}\nZeroAIMemory: новое {c}\n\
+                 ZeroAIMemory: то же новое иначе {c}\nZeroAIMemory: старое и новое {b} {d}"
+            ),
+        );
+        assert_eq!(
+            take(&p, Some("s"), 7000),
+            format!(
+                "ZeroAIMemory: новое {c}\nZeroAIMemory: то же новое иначе {c}\n\
+                 ZeroAIMemory: старое и новое {b} {d}"
+            )
+        );
+        let ids = read_ids(&p, "s");
+        for r in [&a, &b, &c, &d] {
+            assert!(ids.contains(r), "{r}: {ids:?}");
+        }
+        // новый старт сессии — выданное забыто
+        put(&e, Class::Digest, None, "## Дайджест 2");
+        assert!(!ids_path(&e, "s").exists());
+        put(
+            &e,
+            Class::Error,
+            Some("Bash:fp"),
+            &format!("ZeroAIMemory: к ошибке: снова про X {a}"),
+        );
+        assert_eq!(
+            take(&p, Some("s"), 7000),
+            format!("## Дайджест 2\n\nZeroAIMemory: к ошибке: снова про X {a}")
+        );
+    }
+
+    /// M8.10 §4.1: срок по классу — `file` 2 ч, прочие — сутки; запись без класса
+    /// (`session-start`) — дайджест.
+    #[test]
+    fn ttl_by_class() {
+        let _g = serial();
+        assert_eq!(Class::File.ttl(), Duration::from_secs(2 * 3600));
+        for c in [Class::Digest, Class::Error, Class::Trigger, Class::Other] {
+            assert_eq!(c.ttl(), Duration::from_secs(24 * 3600), "{c:?}");
+        }
+        let e = env("ttl-class", Kind::PreTool);
+        let hours = |h: u64| Timestamp(Timestamp::now().0 - h * 3600 * 1000);
+        let item = |h: u64, kind: &str, class: Option<Class>, text: &str| Item {
+            at: hours(h),
+            kind: kind.into(),
+            text: text.into(),
+            tokens: Vec::new(),
+            class,
+            subject: None,
+            ack: None,
+        };
+        let q = vec![
+            item(3, "post-tool", Some(Class::File), "файл 3 ч"),
+            item(1, "post-tool", Some(Class::File), "файл 1 ч"),
+            item(3, "pre-tool", Some(Class::Other), "прочее 3 ч"),
+            item(23, "pre-tool", Some(Class::Trigger), "триггер 23 ч"),
+            item(25, "post-tool", Some(Class::Error), "ошибка 25 ч"),
+            item(25, "session-start", Some(Class::Digest), "дайджест 25 ч"),
+            item(3, "session-start", None, "дайджест без класса 3 ч"),
+        ];
+        cache::write_json_file(&path(&e, "s"), &q).unwrap();
+        assert_eq!(
+            take(&at(&e, Kind::Prompt), Some("s"), 7000),
+            "дайджест без класса 3 ч\n\nтриггер 23 ч\n\nпрочее 3 ч\n\nфайл 1 ч"
+        );
+    }
+
+    /// M8.10 §4.1: сверх 32 записей уходят старейшие `file`, затем `other`, затем `trigger` и
+    /// `error`; дайджест — никогда.
+    #[test]
+    fn evict_by_value_digest_never() {
+        let _g = serial();
+        let e = env("evict", Kind::PreTool);
+        put(&e, Class::Digest, None, "дайджест");
+        for i in 0..4 {
+            put(
+                &e,
+                Class::File,
+                Some(format!("f{i}").as_str()),
+                &format!("файл {i}"),
+            );
+        }
+        for i in 0..8 {
+            put(&e, Class::Other, None, &format!("прочее {i}"));
+        }
+        for i in 0..10 {
+            put(
+                &e,
+                Class::Trigger,
+                Some(format!("t{i}").as_str()),
+                &format!("триггер {i}"),
+            );
+        }
+        for i in 0..10 {
+            put(
+                &e,
+                Class::Error,
+                Some(format!("e{i}").as_str()),
+                &format!("ошибка {i}"),
+            );
+        }
+        // 33-я запись: ушёл старейший файл
+        let q = queue(&e);
+        assert_eq!(q.len(), DEFER_MAX);
+        assert!(!q.iter().any(|i| i.text == "файл 0"));
+        assert!(q.iter().any(|i| i.text == "файл 1"));
+        // ещё 5 ошибок: три файла, затем два старейших «прочее»
+        for i in 10..15 {
+            put(
+                &e,
+                Class::Error,
+                Some(format!("e{i}").as_str()),
+                &format!("ошибка {i}"),
+            );
+        }
+        let q = queue(&e);
+        assert_eq!(q.len(), DEFER_MAX);
+        let count = |c: Class| q.iter().filter(|i| i.class() == c).count();
+        assert_eq!(count(Class::Digest), 1);
+        assert_eq!(count(Class::File), 0);
+        assert_eq!(count(Class::Other), 6);
+        assert_eq!(count(Class::Trigger), 10);
+        assert_eq!(count(Class::Error), 15);
+        assert!(
+            !q.iter()
+                .any(|i| i.text == "прочее 0" || i.text == "прочее 1")
+        );
+        assert!(q.iter().any(|i| i.text == "прочее 2"));
+        // одни ошибки и дайджест: уходят старейшие ошибки и триггеры, дайджест остаётся
+        for i in 15..60 {
+            put(
+                &e,
+                Class::Error,
+                Some(format!("e{i}").as_str()),
+                &format!("ошибка {i}"),
+            );
+        }
+        let q = queue(&e);
+        assert_eq!(q.len(), DEFER_MAX);
+        assert_eq!(q.iter().filter(|i| i.class() == Class::Digest).count(), 1);
+        assert!(q.iter().any(|i| i.text == "ошибка 59"));
+        assert!(!q.iter().any(|i| i.class() == Class::Trigger));
+    }
+
+    /// M8.10 §4.1: больше трёх непустых записей `file` в выдаче — одна строка сводки на месте
+    /// первой (до трёх имён, «и ещё N», до 8 новых ссылок); учёт — оценка строки; три — без
+    /// сводки.
+    #[test]
+    fn files_summary_over_three() {
+        let _g = serial();
+        let e = env("summary", Kind::PreTool);
+        let r = |n: u32| rf('i', n);
+        put(
+            &e,
+            Class::Trigger,
+            Some("t1"),
+            &format!("ZeroAIMemory: триггер {}", r(90)),
+        );
+        let names = ["a.rs", "b.rs", "c.rs", "d.rs", "e.rs"];
+        for (n, f) in names.into_iter().enumerate() {
+            let n = n as u32 * 2;
+            let text = format!(
+                "ZeroAIMemory: о файле {f} в памяти: Заголовок [gotcha] {}; Ещё [note] {}",
+                r(n),
+                r(n + 1)
+            );
+            hold_tokens(
+                TokenLine {
+                    e: cache::TOKENS_PRE_TOOL.into(),
+                    t: 50,
+                },
+                &text,
+            );
+            put(&e, Class::File, Some(f), &text);
+        }
+        put(&e, Class::Other, None, "ZeroAIMemory: прочее");
+        let p = at(&e, Kind::Prompt);
+        let summary = format!(
+            "ZeroAIMemory: о файлах a.rs, b.rs, c.rs и ещё 2 в памяти: {}",
+            (0..8).map(r).collect::<Vec<_>>().join(" ")
+        );
+        assert_eq!(
+            take(&p, Some("s"), 7000),
+            format!(
+                "ZeroAIMemory: триггер {}\n\n{summary}\n\nZeroAIMemory: прочее",
+                r(90)
+            )
+        );
+        assert!(!path(&e, "s").exists(), "записи файлов сняты сводкой");
+        let lines = std::fs::read_to_string(cache::tokens_path(&p, "s")).unwrap();
+        assert_eq!(
+            lines.trim(),
+            format!(
+                r#"{{"e":"pre_tool","t":{}}}"#,
+                cache::estimate_tokens(&summary)
+            )
+        );
+        // три записи `file` — каждая своей строкой
+        for f in ["x.rs", "y.rs", "z.rs"] {
+            put(
+                &e,
+                Class::File,
+                Some(f),
+                &format!("ZeroAIMemory: о файле {f}"),
+            );
+        }
+        assert_eq!(
+            take(&p, Some("s"), 7000),
+            "ZeroAIMemory: о файле x.rs\n\nZeroAIMemory: о файле y.rs\n\nZeroAIMemory: о файле z.rs"
+        );
+    }
+
+    /// Файл очереди 0.0.33 (записи без `class`, `subject`, `ack`) читается: `session-start` —
+    /// дайджест (первым), прочее — `other`; токен показа выданной записи — в подтверждения.
+    #[test]
+    fn reads_old_queue_file() {
+        let _g = serial();
+        let e = env("old", Kind::PreTool);
+        let now = Timestamp::now().0;
+        // ровно поля 0.0.33: без `class`, `subject`, `ack`
+        let raw = serde_json::json!([
+            {"at": now - 2000, "kind": "post-tool", "text": "ZeroAIMemory: ошибка",
+             "tokens": [{"e": "post_tool_local", "t": 4}]},
+            {"at": now - 1000, "kind": "session-start", "text": "## Дайджест"},
+        ])
+        .to_string();
+        std::fs::create_dir_all(e.cache_dir()).unwrap();
+        std::fs::write(path(&e, "s"), raw).unwrap();
+        let q = queue(&e);
+        assert_eq!(
+            q.iter().map(Item::class).collect::<Vec<_>>(),
+            [Class::Other, Class::Digest]
+        );
+        assert_eq!(
+            take(&at(&e, Kind::Prompt), Some("s"), 7000),
+            "## Дайджест\n\nZeroAIMemory: ошибка"
+        );
+        // запись нового формата с токеном показа: после выдачи — в подтверждения
+        hold_tag(Tag {
+            class: Class::Error,
+            subject: Some("Bash:fp".into()),
+            text: "ZeroAIMemory: к ошибке".into(),
+            ack: Some("tok-1".into()),
+        });
+        push(
+            &at(&e, Kind::PostTool),
+            Some("s"),
+            &ctx("ZeroAIMemory: к ошибке"),
+        );
+        assert!(acks(&e, "s").is_empty(), "до выдачи — не подтверждено");
+        assert_eq!(
+            take(&at(&e, Kind::Prompt), Some("s"), 7000),
+            "ZeroAIMemory: к ошибке"
+        );
+        assert_eq!(acks(&e, "s"), ["tok-1"]);
+    }
+
+    /// M8.10 §4.2: подтверждений не больше 32 (старейшие — со строкой в журнале); отправленные
+    /// снимаются, добавленные после отправки — остаются.
+    #[test]
+    fn acks_capped_and_cleared() {
+        let _g = serial();
+        let e = env("acks", Kind::Prompt);
+        let old: Vec<String> = (0..30).map(|i| format!("old-{i}")).collect();
+        push_acks(&e, "s", &old);
+        push_acks(&e, "s", &["n1".to_string(), "n2".into(), "n3".into()]);
+        let v = acks(&e, "s");
+        assert_eq!(v.len(), ACK_MAX);
+        assert_eq!(v[0], "old-1");
+        assert_eq!(v[31], "n3");
+        let log = std::fs::read_to_string(e.log_path()).unwrap();
+        assert!(log.contains("старейшие отброшены: 1"), "{log}");
+        clear_acks(&e, "s", &v[..20]);
+        let rest = acks(&e, "s");
+        assert_eq!(rest, v[20..]);
+        // добавленное во время отправки остаётся
+        push_acks(&e, "s", &["n4".to_string()]);
+        clear_acks(&e, "s", &rest);
+        assert_eq!(acks(&e, "s"), ["n4"]);
+        clear_acks(&e, "s", &["n4".to_string()]);
+        assert!(!ack_path(&e, "s").exists());
     }
 
     #[test]

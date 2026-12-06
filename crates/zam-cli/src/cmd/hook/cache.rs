@@ -1062,7 +1062,8 @@ pub fn estimate_tokens(text: &str) -> u64 {
 /// Отмечает локальный вывод хука в очереди учёта (пустой текст — ничего): одна строка одним
 /// `write` с append, без замка (параллельные хуки строк не смешивают). Вывод, который уйдёт в
 /// очередь отложенного вывода Kimi Code ([`super::Agent::defers`], M8), учитывается не здесь, а
-/// при выдаче с `prompt` ([`super::deferred`]): строка придерживается до записи в очередь.
+/// при выдаче с `prompt` ([`super::deferred`]): строка придерживается до записи в очередь вместе
+/// с текстом — запись очереди получает долю по своим строкам (M8.10 §4.1).
 pub fn note_tokens(env: &Env, session: &str, event: &str, text: &str) {
     // контрольная группа (M6 §12): вывода агенту нет — нет и учёта
     if text.trim().is_empty() || is_holdout(env, session) {
@@ -1073,7 +1074,7 @@ pub fn note_tokens(env: &Env, session: &str, event: &str, text: &str) {
         t: estimate_tokens(text.trim_end()),
     };
     if env.agent.defers(env.kind) {
-        super::deferred::hold_tokens(line);
+        super::deferred::hold_tokens(line, text);
         return;
     }
     queue_token_lines(env, session, std::slice::from_ref(&line));
@@ -1516,7 +1517,8 @@ fn gc_ttl(n: &str) -> Option<Duration> {
     if session_file {
         Some(SHOWN_TTL)
     } else if n.starts_with(super::deferred::PREFIX) && n.ends_with(".json") {
-        // отложенный вывод Kimi Code (M8): записи старше суток не выдаются
+        // отложенный вывод Kimi Code (M8): записи старше суток не выдаются; выданные ссылки
+        // (`defer-ids-`) и подтверждения показа (`defer-ack-`) — тот же срок (M8.10 §4.1–4.2)
         Some(super::deferred::DEFER_TTL)
     } else if n.starts_with("spawn-") && n.ends_with(".json") {
         Some(SPAWN_FILE_TTL)

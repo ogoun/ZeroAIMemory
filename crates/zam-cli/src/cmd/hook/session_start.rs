@@ -116,6 +116,17 @@ pub fn run(env: &Env, inp: &Input, s: &Settings) -> Output {
     let out = digest(env, inp, s);
     // итог фонового обновления `zam` (M8.9 §6.3) — человеку один раз
     let out = with_update_note(env, inp, s, out);
+    // Kimi Code (M8.10 §4.1): вывод старта — запись `digest` очереди (новая заменяет прежнюю)
+    if env.agent.defers(env.kind)
+        && let Some(text) = out.context_text()
+    {
+        super::deferred::hold_tag(super::deferred::Tag {
+            class: super::deferred::Class::Digest,
+            subject: None,
+            text: text.to_string(),
+            ack: None,
+        });
+    }
     // карта кода (M5.6 §5): фоновая синхронизация, если пора; хук её не ждёт (≤ 10 мс)
     crate::cmd::code::auto::maybe_spawn_sync(env, s);
     // обновление `zam` (M8.9 §6.3): версия сервера — из ответов запросов дайджеста выше; хук его

@@ -8547,7 +8547,9 @@ fn kimi_hooks_silent_in_project_without_memory() {
 /// (`PostToolUseFailure` с объектом ошибки Kimi) — не на stdout своих хуков, а первым текстом
 /// следующего `prompt` (простой текст, не JSON; дайджест — первым), без повтора во втором;
 /// учёт локального вывода `pre-tool` — при выдаче; напоминание `Stop` — блок Kimi
-/// (`permissionDecision: deny`).
+/// (`permissionDecision: deny`). M8.10 §4.1: строка `pre-tool` о записи, уже выданной дайджестом
+/// (`i:` ловушки LF), не повторяется; §4.2: подсказка к ошибке просится с `defer`, её
+/// подтверждение уходит с запросом `prompt` и снимается ответом сервера.
 #[test]
 fn kimi_deferred_output_comes_with_next_prompt() {
     let _g = serial();
@@ -8560,9 +8562,16 @@ fn kimi_deferred_output_comes_with_next_prompt() {
         "solution",
         &["file_glob:**/*.sh"],
     );
+    // не ловушки — не в дайджесте: их строки приходят из очереди
+    let dep = p.insight(
+        "deploy.sh — только через make",
+        "discovery",
+        "solution",
+        &["file_glob:deploy.sh"],
+    );
     let crlf = p.insight(
         "CRLF в shebang",
-        "failure",
+        "discovery",
         "global",
         &["error_regex:bad interpreter"],
     );
@@ -8625,15 +8634,26 @@ fn kimi_deferred_output_comes_with_next_prompt() {
             .unwrap_or_else(|| panic!("нет «{needle}»: {text}"))
     };
     let digest = at(&format!("Скрипты — только LF [gotcha·hyp] i:{lf}"));
-    let pre = at("для **/*.sh:");
+    let pre = at(&format!(
+        "для deploy.sh: deploy.sh — только через make [discovery·hyp] i:{dep}"
+    ));
     let err = at(&format!(
-        "эта ошибка уже разбиралась: CRLF в shebang [failure·hyp] i:{crlf}"
+        "эта ошибка уже разбиралась: CRLF в shebang [discovery·hyp] i:{crlf}"
     ));
     assert!(
         digest < pre && pre < err,
         "порядок: дайджест, pre-tool, ошибка: {text}"
     );
+    // M8.10 §4.1: ловушка LF уже выдана дайджестом — строка триггера о ней не повторяется
+    assert!(!text.contains("для **/*.sh:"), "{text}");
+    assert_eq!(text.matches(&format!("i:{lf}")).count(), 1, "{text}");
     assert!(defer().is_none(), "выданное снято с очереди");
+    // M8.10 §4.2: подтверждение показа ушло с этим же запросом и снято ответом сервера
+    assert!(
+        p.session_file("defer-ack", s, ".json").is_none(),
+        "{}",
+        p.log()
+    );
     let t = p.session(s)["tokens"].clone();
     assert_eq!(t["pre_tool"]["calls"], 1, "учёт pre-tool — по выдаче: {t}");
     let o = hook_kimi(&p, "prompt", &prompt("Ещё раз"), &kimi);

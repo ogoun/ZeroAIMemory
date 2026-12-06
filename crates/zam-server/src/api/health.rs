@@ -112,6 +112,9 @@ pub const FEATURES: &[&str] = &[
     // настроек сервера WebUI), причина `busy` справки препроцессинга, `total_slots` у проверок
     // подключения
     "preprocess_lanes",
+    // M8.10 §4.2: показ по факту доставки — `POST /recall` `defer` (`post_tool`), `ack`, ответ
+    // `defer_seen`
+    "recall_defer_ack",
 ];
 
 /// Версии компонентов, которые узнаются один раз при старте (`AppState::components`).

@@ -24,7 +24,7 @@
 //! не считает их предметом ошибки.
 //!
 //! **Успех** (M4.5 §6.3, §9.1; `PostToolUse` без ошибки; без сети, бюджет 50 мс):
-//! - `Read` — `Ev::Read` и знание о файле по `file-refs.json` ([`file_context_lines`], ключ
+//! - `Read` — `Ev::Read` и знание о файле по `file-refs.json` ([`file_context`], ключ
 //!   `file_context`): до 3 записей, раз за сессию на файл (`shown-<сессия>.json`, ключ
 //!   `file:<путь>`), ссылка `stale` — «возможно устарело», ссылка на символ называет его
 //!   ([`file_hint`], M5.6 §8);
@@ -61,6 +61,7 @@ use regex::RegexBuilder;
 use serde_json::{Value, json};
 
 use super::cache::{self, PathRefs, Shown, Trigger};
+use super::deferred::{self, Class, Tag};
 use super::input::Input;
 use super::journal::{self, Ev};
 use super::output::Output;
@@ -601,6 +602,11 @@ fn failure(env: &Env, inp: &Input, s: &Settings, error: &str) -> Output {
             "output_limit": super::output::output_limit(env.agent, ""),
             "path_words": path_words,
         });
+        // Kimi Code (M8.10 §4.2): показ — по факту доставки из очереди, токен — `defer_seen`
+        let mut body = body;
+        if env.agent.defers(Kind::PostTool) {
+            body["defer"] = json!(true);
+        }
         let session = inp.session_id.as_deref();
         std::thread::scope(|sc| {
             // очередь учёта локального вывода — параллельно, в том же бюджете (M4.5 §9.5)
@@ -669,7 +675,21 @@ fn failure(env: &Env, inp: &Input, s: &Settings, error: &str) -> Output {
         lines.push(line);
     }
     lines.extend(loop_line);
-    Output::context(&inp.event, &lines.join("\n"))
+    let text = lines.join("\n");
+    // Kimi Code (M8.10 §4.1–4.2): подсказки к ошибке — запись `error` очереди с предметом
+    // `<инструмент>:<сигнатура>` и токеном показа сервера
+    if env.agent.defers(env.kind) {
+        deferred::hold_tag(Tag {
+            class: Class::Error,
+            subject: Some(format!("{}:{fp}", tool.unwrap_or_default())),
+            text: text.clone(),
+            ack: remote
+                .as_ref()
+                .and_then(|v| v["defer_seen"].as_str())
+                .map(str::to_string),
+        });
+    }
+    Output::context(&inp.event, &text)
 }
 
 /// Повтор ошибки, с которого `post-tool` советует остановиться (§9.3).
@@ -801,10 +821,27 @@ fn success_own(env: &Env, inp: &Input, s: &Settings, tool: &str) -> Output {
                 return Output::Empty;
             }
             let mut shown = session.map(|id| cache::read_shown(env, id));
-            let lines = file_context_lines(env, shown.as_mut(), &rels);
-            if let (Some(id), Some(sh), false) = (session, shown.as_ref(), lines.is_empty()) {
+            let pairs = file_context(env, shown.as_mut(), &rels);
+            if let (Some(id), Some(sh), false) = (session, shown.as_ref(), pairs.is_empty()) {
                 cache::write_shown(env, id, sh);
             }
+            // Kimi Code (M8.10 §4.1, Ruling F16): знание о файле — запись `file` очереди, предмет —
+            // нормализованный путь
+            let defer = env.agent.defers(env.kind);
+            let lines: Vec<String> = pairs
+                .into_iter()
+                .map(|(path, line)| {
+                    if defer {
+                        deferred::hold_tag(Tag {
+                            class: Class::File,
+                            subject: Some(path),
+                            text: line.clone(),
+                            ack: None,
+                        });
+                    }
+                    line
+                })
+                .collect();
             let text = lines.join("\n");
             // вывод без сети — в очередь учёта (M4.5 §9.5)
             if let Some(id) = session {
@@ -950,11 +987,13 @@ fn edited(env: &Env, rel: &str, parse_until: Option<Instant>) -> Option<cache::C
 /// подсказок сервера и `Trigger::hint`: теги через «·», ссылка без « — »; M6 §4.3, решение
 /// координатора задачи 13a).
 /// `shown` задан — каждый файл раз за сессию (ключ `file:<путь>` добавляется в `shown`).
-pub fn file_context_lines(
+/// Каждая строка — с путём из `rels` (нормализованный путь от корня, `refs::ref_path`): предмет
+/// записи `file` очереди Kimi Code (M8.10 §4.1).
+pub fn file_context(
     env: &Env,
     mut shown: Option<&mut Shown>,
     rels: &[String],
-) -> Vec<String> {
+) -> Vec<(String, String)> {
     if rels.is_empty() {
         return Vec::new();
     }
@@ -974,7 +1013,7 @@ pub fn file_context_lines(
             }
             sh.shown.push(key);
         }
-        lines.push(file_hint(pr));
+        lines.push((rel.clone(), file_hint(pr)));
     }
     lines
 }

@@ -3,11 +3,19 @@
 //!
 //! ```text
 //! POST /recall {event, session_id?, solution?, area?, prompt?, error?, tool?, budget_tokens?,
-//!               agent_block_version?, task?, parent_id?, timeout_ms?, limit?, rules_in_budget?}
+//!               agent_block_version?, task?, parent_id?, timeout_ms?, limit?, rules_in_budget?,
+//!               defer?, ack?}
 //!   → 200 {text, items: [{id, kind, title, certainty, reason, age_days?}], tokens,
-//!          rules_tokens, timings, warnings, hooks?, ideas?, holdout?, agent_block?}
+//!          rules_tokens, timings, warnings, hooks?, ideas?, holdout?, agent_block?,
+//!          defer_seen?}
 //! ```
 //!
+//! - **показ по факту доставки** (M8.10 §4.2, признак `recall_defer_ack`, подмодуль
+//!   [`defer_ack`]): `post_tool` с `defer: true` и сессией (у прочих событий и без сессии поле
+//!   молча не действует, Ruling F17) — `session_seen` и `usage` при выдаче не пишутся (касание и
+//!   `session_tokens` — как обычно), ответ с отметками несёт токен `defer_seen`; `ack:
+//!   ["<токен>", …]` любого события (больше 32 — последние 32) — отметки подтверждённых показов
+//!   в эпоху сессии до новой эпохи этого запроса, до отбора подсказок;
 //! - **дисциплина задачи и протокол** (M8.7 §3.3, §5.2): у `session_start` (любой `source`) и
 //!   `recovery` — первыми в `### Задачи` до [`STALE_TASK_LINES_MAX`] строк-действий
 //!   [`stale_task_line`] о задачах сессии ([`zam_store::session_tasks`]) `in_progress`, чей
@@ -314,6 +322,8 @@
 //! [`idea_light_search`]: ideas::idea_light_search
 //! [`prompt_ideas`]: ideas::prompt_ideas
 pub(crate) mod deep;
+// показ по факту доставки: токен `defer_seen` и подтверждения `ack` (M8.10 §4.2)
+pub mod defer_ack;
 /// Резерв срока справки препроцессинга на сборку и учёт показа, мс ([`deep::RESERVE_MS`]): его
 /// копию держит клиент `zam` (`hook::DEEP_RESERVE_MS`, тест равенства — в клиенте).
 pub use deep::RESERVE_MS as DEEP_RESERVE_MS;
@@ -344,8 +354,8 @@ use zam_search::recall::{
 use zam_search::truncate_marked;
 use zam_store::{
     Certainty, Entry, EntryFilter, EntryKind, EntryStatus, FtsQuery, NodeKind, RECALL_PART,
-    SeenItem, SeenKey, SeenTarget, SpaceKind, StoreError, TargetFilter, TokenCount, TriggerKind,
-    UsageEvent, UsageKind, UsageSource, active_triggers, bump_epoch, count_tokens,
+    SeenItem, SeenKey, SeenTarget, SessionTouch, SpaceKind, StoreError, TargetFilter, TokenCount,
+    TriggerKind, UsageEvent, UsageKind, UsageSource, active_triggers, bump_epoch, count_tokens,
     insight_term_docs, list_children, list_entries, mark_seen_with_tokens, node_content,
     record_usages, search_fts_channels, seen_revs, seen_revs_any_epoch, session_holdout,
     touch_session,
@@ -639,6 +649,13 @@ pub struct RecallReq {
     /// Трасса отбора препроцессинга `preprocess.trace` (M8.4, офлайн-проверка потерь по
     /// стадиям): только вместе с `deep` (иначе — 400).
     trace: Option<bool>,
+    /// Показ по факту доставки (M8.10 §4.2): только `post_tool` с сессией — `session_seen` и
+    /// `usage` не пишутся при выдаче, ответ несёт `defer_seen`; у прочих событий и без сессии
+    /// молча не действует (Ruling F17).
+    defer: Option<bool>,
+    /// Подтверждения показа — токены `defer_seen` прежних ответов (M8.10 §4.2), любое событие;
+    /// больше [`defer_ack::ACK_MAX`] — последние (Ruling F17).
+    ack: Option<Vec<String>>,
 }
 
 /// Единица предела вывода: символы (Claude Code) или байты UTF-8 (Codex).
@@ -4515,6 +4532,8 @@ pub(crate) async fn recall_with(
         _ => None,
     };
     let block = block_state(&st, &req).await;
+    // эпоха сессии до новой эпохи этого запроса: в неё — подтверждённые показы (M8.10 §4.2)
+    let pre_epoch = session.as_ref().map(|s| s.touch.epoch);
     // новая эпоха не записалась (M6 §7.2): ответ без фильтра повторов текущей эпохи
     let mut epoch_failed = false;
     if let Some(s) = &mut session {
@@ -4659,6 +4678,23 @@ pub(crate) async fn recall_with(
         ..ScopeReq::default()
     };
     let (targets, warnings) = resolve_targets(&st, &p, &sh, &scope).await?;
+    // подтверждения показа (M8.10 §4.2) — до отбора подсказок (подсказка, которую выдал прежний
+    // ответ, не повторяется в этом) и в эпоху до новой эпохи запроса: подтверждённое ушло агенту
+    // в прежнем контексте
+    if let (Some(s), Some(acks)) = (&session, req.ack.as_deref())
+        && !acks.is_empty()
+    {
+        let prior = RequestSession {
+            touch: SessionTouch {
+                epoch: pre_epoch.unwrap_or(s.touch.epoch),
+                ..s.touch.clone()
+            },
+            db: s.db.clone(),
+            explicit: s.explicit,
+            via_mcp: s.via_mcp,
+        };
+        defer_ack::apply(&prior, user, &targets, acks).await;
+    }
     let mut health = Health::new(&targets, warnings);
     if task_truncated {
         health.warnings.push(WARN_TASK_TRUNCATED.into());
@@ -5026,6 +5062,10 @@ pub(crate) async fn recall_with(
     };
     let collect_ms = ms(t0);
 
+    // показ по факту доставки (M8.10 §4.2): отметки — токеном `defer_seen`, а не при выдаче; без
+    // сессии подтверждать некому — учёт при выдаче, как раньше
+    let defer = req.event == Event::PostTool && req.defer == Some(true) && session.is_some();
+    let mut defer_seen: Option<String> = None;
     // учёт показа — если полный срок ещё не вышел; иначе собранное отдаётся без учёта
     let rt = Instant::now();
     let record_ms = if req.record == Some(false) || !acc.records() {
@@ -5095,12 +5135,25 @@ pub(crate) async fn recall_with(
         {
             seen.extend(d.seen.iter().cloned());
         }
+        // `defer`: касание и выданные токены — сейчас, отметки и `usage` — по подтверждению
+        let shown_rec: &[&Cand] = if defer { &[] } else { &shown_now };
+        if defer {
+            if let Some(s) = &session
+                && !seen.is_empty()
+                && !holdout
+            {
+                let marks: Vec<(SeenKey, i64)> =
+                    seen.iter().map(|i| (i.key.clone(), i.rev)).collect();
+                defer_seen = Some(defer_ack::encode(&s.touch.id, &marks));
+            }
+            seen.clear();
+        }
         record(
             session.as_ref(),
             &targets,
             user,
             req.event,
-            &shown_now,
+            shown_rec,
             &seen,
             &tokens,
         )
@@ -5170,6 +5223,9 @@ pub(crate) async fn recall_with(
     }
     if holdout {
         out["holdout"] = json!(true);
+    }
+    if let Some(t) = defer_seen {
+        out["defer_seen"] = json!(t);
     }
     Ok(Json(out))
 }

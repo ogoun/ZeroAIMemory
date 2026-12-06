@@ -32,6 +32,10 @@
 //! M8.8: хук внутри субагента (во входе `agent_id`, Claude Code) — показы (`shown-*`) и учёт
 //! вывода в сессии субагента ([`super::journal_session`]): его контекст отдельный от родителя;
 //! маркер правок и очередь запусков — у родителя.
+//!
+//! M8.10 §4.1: у Kimi Code строка знания о файле — запись `file` очереди отложенного вывода
+//! (предмет — нормализованный путь), подсказка триггера — запись `trigger` (предмет — id
+//! триггера): новая запись того же предмета заменяет прежнюю ([`super::deferred`]).
 
 use regex::RegexBuilder;
 // пути из входа инструментов агента — общие с адаптерами снимка сессии (§8а)
@@ -39,6 +43,7 @@ pub use zam_core::toolpath::{glob_path, patch_files};
 use zam_search::triggers::glob_matches;
 
 use super::cache::{self, Trigger};
+use super::deferred::{self, Class, Tag};
 use super::input::Input;
 use super::output::Output;
 use super::{Env, Flag, Kind, Settings};
@@ -154,6 +159,19 @@ pub fn run(env: &Env, inp: &Input, s: &Settings) -> Output {
     }
     let mut dirty = shown.is_some();
     let mut lines: Vec<String> = Vec::new();
+    // Kimi Code (M8.10 §4.1): строки знания о файле и триггеров — записи очереди своего класса и
+    // предмета
+    let defer = env.agent.defers(env.kind);
+    let hold = |class: Class, subject: &str, line: &str| {
+        if defer {
+            deferred::hold_tag(Tag {
+                class,
+                subject: Some(subject.to_string()),
+                text: line.to_string(),
+                ack: None,
+            });
+        }
+    };
     // знание о файле (M4.5 §6.3) — перед триггерами `file_glob`, в общем пределе текста
     if is_edit_tool(tool) && s.flag_on(Flag::FileContext) {
         let rels: Vec<String> = files
@@ -161,11 +179,10 @@ pub fn run(env: &Env, inp: &Input, s: &Settings) -> Output {
             .filter_map(|f| crate::cmd::refs::ref_path(f, &env.cwd, &env.root).ok())
             .collect();
         let before = shown.as_ref().map_or(0, |sh| sh.shown.len());
-        lines.extend(super::post_tool::file_context_lines(
-            env,
-            shown.as_mut(),
-            &rels,
-        ));
+        for (path, line) in super::post_tool::file_context(env, shown.as_mut(), &rels) {
+            hold(Class::File, &path, &line);
+            lines.push(line);
+        }
         dirty |= shown.as_ref().map_or(0, |sh| sh.shown.len()) != before;
     }
     let server = env.server_url();
@@ -182,7 +199,9 @@ pub fn run(env: &Env, inp: &Input, s: &Settings) -> Output {
             {
                 continue;
             }
-            lines.push(t.hint(&lead));
+            let line = t.hint(&lead);
+            hold(Class::Trigger, &t.id, &line);
+            lines.push(line);
         }
     }
     if dirty && let (Some(id), Some(sh)) = (session, shown.as_ref()) {

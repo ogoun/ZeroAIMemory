@@ -110,6 +110,7 @@ pub mod tasks;
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -1025,10 +1026,53 @@ pub fn post_recall(env: &Env, client: &Client, body: &Value) -> Result<Value, Cl
     post_recall_with(env, client, body, RECALL_SLACK_MS)
 }
 
+/// Подтверждения показа Kimi Code (M8.10 §4.2) уже несёт запрос `/recall` этого процесса: у
+/// `prompt` пакет восстановления и подсказки запроса идут параллельно — подтверждения уходят
+/// одним из них.
+static ACKS_SENDING: AtomicBool = AtomicBool::new(false);
+
 /// [`post_recall`] с запасом `slack_ms` между `timeout_ms` и сроком клиента: справке
 /// препроцессинга — [`DEEP_RESERVE_MS`] + [`RECALL_SLACK_MS`] (сервер собирает справку до
 /// `timeout_ms`, а затем ещё собирает ответ).
+///
+/// Kimi Code (M8.10 §4.2): подтверждения показа сессии тела (`session_id`,
+/// [`deferred::acks`]) — полем `ack`; ответ 2xx снимает отправленные ([`deferred::clear_acks`]),
+/// сбой оставляет их следующему запросу. Хук сбоя не ждёт и не падает: подсказки — как без
+/// подтверждений.
 pub fn post_recall_with(
+    env: &Env,
+    client: &Client,
+    body: &Value,
+    slack_ms: u64,
+) -> Result<Value, CliError> {
+    let session = body["session_id"]
+        .as_str()
+        .filter(|_| env.agent == Agent::Kimi);
+    let sent = match session {
+        Some(id) if !ACKS_SENDING.swap(true, Ordering::SeqCst) => {
+            let a = deferred::acks(env, id);
+            if a.is_empty() {
+                ACKS_SENDING.store(false, Ordering::SeqCst);
+            }
+            a
+        }
+        _ => Vec::new(),
+    };
+    if sent.is_empty() {
+        return post_recall_raw(env, client, body, slack_ms);
+    }
+    let mut with_ack = body.clone();
+    with_ack["ack"] = serde_json::json!(sent);
+    let r = post_recall_raw(env, client, &with_ack, slack_ms);
+    if let (Ok(_), Some(id)) = (&r, session) {
+        deferred::clear_acks(env, id, &sent);
+    }
+    ACKS_SENDING.store(false, Ordering::SeqCst);
+    r
+}
+
+/// [`post_recall_with`] без подтверждений показа.
+fn post_recall_raw(
     env: &Env,
     client: &Client,
     body: &Value,
