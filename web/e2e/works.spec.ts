@@ -79,9 +79,13 @@ test('works_mode_needs_task_model_and_night', async ({ page }) => {
   await addModel(page, { vault: env('E2E_VAULT_LAN'), name: 'E2E пробы', tasks: ['probes'] });
   await page.reload();
   await expect(modelRadio).toBeEnabled();
-  await expect(page.locator('select[data-kind="probes"] option[value="model"]')).toBeEnabled();
-  await expect(page.locator('select[data-kind="tidy"] option[value="model"]')).toBeDisabled();
-  await modelRadio.check();
+  // `disabled` пункта — свойством: `toBeDisabled` у `<option>` внутри `<label>` Playwright
+  // проверяет у `select` метки (ретаргет «follow-label»), а он доступен
+  await expect(page.locator('select[data-kind="probes"] option[value="model"]')).toHaveJSProperty('disabled', false);
+  await expect(page.locator('select[data-kind="tidy"] option[value="model"]')).toHaveJSProperty('disabled', true);
+  // щелчок, а не `check()`: страница при отказе сервера сразу возвращает прежний выбор, и `check()`
+  // падал бы «did not change its state», если ответ успел раньше его сверки
+  await modelRadio.click();
   await expect(page.getByTestId('works-mode-error')).toContainText('модель не выбрана — Кандидаты в Rules, Уборка памяти, Объяснения в «Предложениях»');
   await expect(page.getByRole('radio', { name: /^выкл/ })).toBeChecked();
   await expect(modelRadio).not.toBeChecked();

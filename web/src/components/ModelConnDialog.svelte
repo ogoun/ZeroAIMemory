@@ -181,13 +181,15 @@
   }
 
   /** Имя окна: пустое у нового — по имени модели (занятое — с номером); ошибка — текстом окна,
-   * поле помечено. */
+   * поле помечено. Имя по модели в поле не пишется («Проверка» M8.10 цикл 1, e2e
+   * `forms_server_error_keeps_input`): после отказа сервера в окне — ровно набранное, и новое имя
+   * модели при повторе даёт новое имя подключения, а не прежнее. */
   function nameOf(): string {
-    if (!fName.trim() && !current) fName = suggestName(fModel, taken);
-    const err = nameError(fName, taken);
+    const name = !fName.trim() && !current ? suggestName(fModel, taken) : fName;
+    const err = nameError(name, taken);
     nameErr = err ?? '';
     if (err) throw new Error(err);
-    return fName.trim();
+    return name.trim();
   }
 
   /** Сохранить подключение и закрыть окно (отказ — исключением для окна). */

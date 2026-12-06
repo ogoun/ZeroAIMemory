@@ -174,7 +174,9 @@ test('models_add_check_assign_remove', async ({ page }) => {
   await expect(page.getByTestId('works-tokens-link').getByRole('link', { name: 'Локальные модели' })).toHaveAttribute('href', '#/models');
   const modelRadio = page.getByRole('radio', { name: /^модель/ });
   await expect(modelRadio).toBeEnabled();
-  await modelRadio.check();
+  // щелчок, а не `check()`: страница при отказе сервера сразу возвращает прежний выбор, и `check()`
+  // падал бы «did not change its state», если ответ успел раньше его сверки
+  await modelRadio.click();
   await expect(page.getByTestId('works-mode-error')).toHaveText(
     // порядок — видов сервера (`WorkKind::ALL`)
     'Режим «модель» — только у работ с моделью задачи: модель не выбрана — Кандидаты в Rules, Уборка памяти, Объяснения в «Предложениях». ' +
@@ -183,8 +185,10 @@ test('models_add_check_assign_remove', async ({ page }) => {
   await expect(modelRadio).not.toBeChecked();
   await expect(page.getByRole('radio', { name: /^выкл/ })).toBeChecked();
   const probes = page.locator('select[data-kind="probes"]');
-  await expect(probes.locator('option[value="model"]')).toBeEnabled();
-  await expect(page.locator('select[data-kind="rules"]').locator('option[value="model"]')).toBeDisabled();
+  // `disabled` пункта — свойством: `toBeDisabled` у `<option>` внутри `<label>` Playwright
+  // проверяет у `select` метки (ретаргет «follow-label»), а он доступен
+  await expect(probes.locator('option[value="model"]')).toHaveJSProperty('disabled', false);
+  await expect(page.locator('select[data-kind="rules"]').locator('option[value="model"]')).toHaveJSProperty('disabled', true);
   await probes.selectOption('model');
   await expect(page.getByTestId('works-effective-probes')).toHaveText('действует: модель');
 
@@ -719,7 +723,8 @@ test('models_preprocess_choices_and_rollback', async ({ page }) => {
         })
       : r.fallback(),
   );
-  await radio('Выключена').check();
+  // щелчок, а не `check()`: отказ (подставлен) возвращает прежний выбор сразу
+  await radio('Выключена').click();
   await expect(sec.locator('#pre-enabled-err')).toHaveText(
     'Включить нельзя: модель для справки не выбрана — выберите её в строке «Справка к запросу агента» на вкладке «Локальные модели».',
   );

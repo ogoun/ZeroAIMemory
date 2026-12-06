@@ -1029,7 +1029,13 @@ test.describe('настольный', () => {
     await expect(page.getByRole('button', { name: 'Показать дерево' })).toBeHidden();
     await expect(page.getByRole('button', { name: 'Выйти' })).toBeVisible();
     const sections = header(page).getByRole('navigation', { name: 'Разделы' });
-    await expect(sections.getByRole('link', { name: 'Администрирование' })).toHaveText('Администрирование', { useInnerText: true });
+    // подписи полосы — по замеру (ревью r1 задачи 8 M7.3, I2): полные, только если помещаются
+    // все разделы. С «Локальными моделями» (M8.10 §17.6г п. 7) девять полных подписей
+    // администратора (~1060 px) шире полосы на 1440 (~920 px) — все разделы в полосе короткими
+    // подписями, без «Ещё»; имя ссылки — по-прежнему полное
+    const adminLink = sections.getByRole('link', { name: 'Администрирование', exact: true });
+    await expect(adminLink).toHaveText('Админ', { useInnerText: true });
+    await expect(moreButton(page)).toHaveCount(0);
     // дерево 300 px с 1280, 260 px — на 1024–1279
     expect((await sidebar(page).boundingBox())!.width).toBe(300);
     await page.setViewportSize(VIEWPORTS.laptop);
