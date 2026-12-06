@@ -249,11 +249,14 @@ fn night_now(c: &mut ServerConfig) -> RunKey {
     RunKey::Night(night)
 }
 
+/// Пауза исполнителя (в этих тестах — не больше одной: одно подключение у всех задач).
 async fn pause_of(a: &Api) -> Option<Pause> {
     works_settings::load(&a.st.system, a.st.admin_id)
         .await
         .unwrap()
-        .pause
+        .pauses
+        .into_iter()
+        .next()
 }
 
 /// Пауза исполнителя мимо обращений — подключения задачи `probes` (M8.10 §17.6г: пауза помнит
@@ -2050,7 +2053,7 @@ async fn vault_confirm_requires_seen_host() {
         w.models.list[0].conn.pinned.as_ref().unwrap().port,
         ma.port()
     );
-    assert_eq!(w.pause.unwrap().class, "vault_changed");
+    assert_eq!(w.pauses[0].class, "vault_changed");
     ok(&save(&a, confirm(host(&mc))).await, StatusCode::OK);
     assert!(pause_of(&a).await.is_none());
     mc.push(json_reply(1, 1));

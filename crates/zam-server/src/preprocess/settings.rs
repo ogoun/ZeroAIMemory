@@ -20,8 +20,10 @@
 //! Действует препроцессинг ([`effective`]) при включённой настройке, `[works] enabled`,
 //! `model_access` не `off` и модели задачи `preprocess`, адрес которой политика сервера не
 //! запрещает; у подключения исполнителя (назначено и видам работ,
-//! [`crate::works::models::UserModels::executor`]) — и без паузы исполнителя: только справочное
-//! подключение паузу не ставит и ею не останавливается, как прежнее своё `preprocess.model`.
+//! [`crate::works::models::UserModels::executor`]) — и без паузы исполнителя **этого**
+//! подключения (M8.10 §17.6г п. 3, [`UserWorks::pause_for`]: пауза другого подключения справку не
+//! останавливает): только справочное подключение паузу не ставит и ею не останавливается, как
+//! прежнее своё `preprocess.model`.
 
 use serde_json::{Value, json};
 use zam_core::Id;
@@ -235,8 +237,9 @@ impl UserPreprocess {
 
 /// Действующий препроцессинг (см. модуль): настройка (своя, иначе умолчание сервера
 /// `server_default`) → `[works] enabled` → `model_access` → модель задачи `preprocess` (M8.10
-/// §17.6г) → запрет адреса политикой ([`conn_blocked`], без DNS) → пауза исполнителя (только у
-/// подключения исполнителя).
+/// §17.6г) → запрет адреса политикой ([`conn_blocked`], без DNS) → пауза исполнителя её
+/// подключения (только у подключения исполнителя; пауза другого подключения справку не
+/// останавливает).
 pub fn effective(
     u: &UserPreprocess,
     w: &UserWorks,
@@ -268,7 +271,7 @@ pub fn effective(
         return off(OFF_BLOCKED);
     }
     let executor = w.models.executor(m.id);
-    if executor && w.pause.is_some() {
+    if executor && w.pause_for(m.id).is_some() {
         return off(OFF_PAUSED);
     }
     Effective {
@@ -434,13 +437,17 @@ mod tests {
         let mut other = w.clone();
         other.models.assign(ModelTask::Preprocess, None);
         assert_eq!(effective(&u, &other, &s).reason, Some("no_model"));
-        w.pause = Some(Pause {
+        let paused = |id| Pause {
             class: "auth".into(),
             since: zam_store::time::now(),
             from: None,
             to: None,
-            model_id: Some(works_id),
-        });
+            model_id: Some(id),
+        };
+        // пауза другого подключения исполнителя справку на этом не останавливает (§17.6г п. 3)
+        w.pauses = vec![paused(zam_core::Id::new())];
+        assert!(effective(&u, &w, &s).on);
+        w.pauses = vec![paused(works_id)];
         assert_eq!(effective(&u, &w, &s).reason, Some("paused"));
         // своё подключение справки (только задача `preprocess`) — пауза исполнителя не мешает
         let own = UserModel {

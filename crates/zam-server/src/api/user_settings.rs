@@ -47,11 +47,13 @@
 //!   изменённый адрес той же записи — 409 с подтверждением `confirm_url` (у подключения
 //!   исполнителя — с паузой `vault_changed`), вне LAN — `warnings: ["models_external: <id>
 //!   <хост>"]` и аудит `models.external {id, host}`. Сохранение подключения исполнителя (и без
-//!   изменений) снимает его паузу (`model_id` паузы). Удаление подключения снимает его назначения
-//!   (п. 4); подключение паузы удалено или больше не назначено ни одному виду работ — пауза
-//!   снимается (`by: remove | reassign`). Правки списка — под замком `AppState::models_write`;
-//!   перенос, не записанный при старте, — первой правкой настроек ([`models::ensure`]). Ответ —
-//!   поле `models: {list, for, tasks}` ([`UserModels::to_json`]).
+//!   изменений) снимает его паузу (`model_id` паузы; паузы других подключений остаются).
+//!   Удаление подключения снимает его назначения (п. 4); подключение паузы удалено или больше не
+//!   назначено ни одному виду работ — его пауза снимается (`by: remove | reassign`), пауза без
+//!   подключения — любой правкой `models` (`by: remove`). Правки списка — под замком
+//!   пользователя `AppState::models_write` (правка другого пользователя его не ждёт, рецензия C
+//!   Minor 4); перенос, не записанный при старте, — первой правкой настроек ([`models::ensure`]).
+//!   Ответ — поле `models: {list, for, tasks}` ([`UserModels::to_json`]).
 //! - `PATCH {preprocess?: {enabled?, budget_ms?, max_steps?, out_tokens?, min_prompt_chars?}}`
 //!   (M8.4 §11): неизвестное поле и значение не того типа — 400, число вне диапазона — 422;
 //!   `model` — 400 «поле заменено на models» (M8.10 §17.6г: подключение справки — модель задачи
@@ -72,8 +74,9 @@
 //!   Точность без TTL: каждый принятый `PATCH` (свой и администратора, и без изменений) после
 //!   записи увеличивает поколение и удаляет запись пользователя; значение, прочитанное, пока шла
 //!   правка, в кэш не попадает.
-//!   Кроме `PATCH`, `user_settings` в процессе пишет только сервер — паузу исполнителя
-//!   `works.pause` ([`crate::works::settings::set_pause`], тот же сброс кэша после записи);
+//!   Кроме `PATCH`, `user_settings` в процессе пишет только сервер — паузы исполнителя
+//!   `works.pause` ([`crate::works::settings::put_pause`], [`crate::works::settings::drop_pause`],
+//!   тот же сброс кэша после записи);
 //!   `zam-server restore` переписывает `system.db` только при остановленном сервере (лок каталога
 //!   данных).
 
@@ -718,7 +721,8 @@ fn conn_input(m: &ModelConn) -> Map<String, Value> {
 struct ModelsApplied {
     models: UserModels,
     saved: Option<(Id, Option<String>)>,
-    clears_pause: Option<&'static str>,
+    /// Паузы, которые правка снимает, и причина (`by` аудита).
+    clears: Vec<(works_settings::Pause, &'static str)>,
 }
 
 /// Правка списка подключений (§17.6г пп. 1, 4, 6) поверх текущего `works.models`: `add` — не
@@ -780,10 +784,7 @@ async fn apply_models(
             } else {
                 let mut input = conn_input(&old.conn);
                 input.extend(fields);
-                let pause = works
-                    .pause
-                    .as_ref()
-                    .filter(|p| p.concerns(old.id, &works.models));
+                let pause = works.own_pause(old.id);
                 let slot = ConnSlot {
                     field: &field,
                     current: Some(&old.conn),
@@ -822,22 +823,26 @@ async fn apply_models(
         list.assign(task, id);
     }
     // подключение паузы — по списку до правки (прежняя пауза без `model_id` — «Модель работ»,
-    // которую эта правка могла переименовать)
-    let clears_pause = works
-        .pause
-        .as_ref()
-        .and_then(|p| match p.owner(&works.models) {
-            Some(id) if list.get(id).is_none() => Some(pause::BY_REMOVE),
-            Some(id) if !list.executor(id) => Some(pause::BY_REASSIGN),
-            Some(id) if saved.as_ref().is_some_and(|(s, _)| *s == id) => Some(pause::BY_SAVE),
-            Some(_) => None,
-            // пауза ничьего подключения (прежняя, «Модели работ» нет)
-            None => Some(pause::BY_REMOVE),
-        });
+    // которую эта правка могла переименовать); паузы других подключений остаются
+    let clears = works
+        .pauses
+        .iter()
+        .filter_map(|p| {
+            let by = match p.owner(&works.models) {
+                Some(id) if list.get(id).is_none() => pause::BY_REMOVE,
+                Some(id) if !list.executor(id) => pause::BY_REASSIGN,
+                Some(id) if saved.as_ref().is_some_and(|(s, _)| *s == id) => pause::BY_SAVE,
+                Some(_) => return None,
+                // пауза ничьего подключения (прежняя, «Модели работ» нет)
+                None => pause::BY_REMOVE,
+            };
+            Some((p.clone(), by))
+        })
+        .collect();
     Ok(ModelsApplied {
         models: list,
         saved,
-        clears_pause,
+        clears,
     })
 }
 
@@ -1433,7 +1438,7 @@ async fn settings_json(st: &AppState, user: Id) -> Result<Value, ApiError> {
     let cfg = st.works();
     v["works"] = works.to_json(&cfg);
     v["preprocess"] = pre_u.to_json(&works, &cfg, st.preprocess_default());
-    v["models"] = works.models.to_json(works.pause.as_ref(), &cfg);
+    v["models"] = works.models.to_json(&works.pauses, &cfg);
     Ok(v)
 }
 
@@ -1446,9 +1451,10 @@ async fn settings_json(st: &AppState, user: Id) -> Result<Value, ApiError> {
 /// [`UserFlagsCache::invalidate`] (M6.6 §5.3): после записи, а у правки без изменений — после
 /// проверки пользователя. Правка, сменившая действующий режим вида работ (в том числе правка
 /// `models`: удаление и переназначение подключения), — [`crate::works::queue::on_mode_change`]
-/// со списком видов. Правка `models` идёт под замком `AppState::models_write` (чтение, проверка
-/// подключения, запись); у пользователя без строки `models` (перенос при старте не записался) —
-/// сначала перенос ([`models::ensure`]) под тем же замком.
+/// со списком видов. Правка `models` идёт под замком пользователя `AppState::models_write`
+/// (чтение, проверка подключения с DNS, запись; правки других пользователей его не ждут); у
+/// пользователя без строки `models` (перенос при старте не записался) — сначала перенос
+/// ([`models::ensure`]) под тем же замком.
 async fn apply(
     st: &AppState,
     actor: &str,
@@ -1458,8 +1464,9 @@ async fn apply(
 ) -> Result<Json<Value>, ApiError> {
     let Patch { mut edits, models } = parse_patch(body)?;
     // правка списка подключений — чтение, проверка и запись под одним замком (M8.10 §17.6г)
+    let user_lock = st.models_write.user(user);
     let mut lock = match &models {
-        Some(_) => Some(st.models_write.lock().await),
+        Some(_) => Some(user_lock.clone().lock_owned().await),
         None => None,
     };
     // перенос, который при старте не записался (§17.6г п. 5; раунд правок 1 T13г, Minor 4), —
@@ -1473,7 +1480,7 @@ async fn apply(
         .any(|(k, _)| k == models::MODELS);
     if !migrated {
         if lock.is_none() {
-            lock = Some(st.models_write.lock().await);
+            lock = Some(user_lock.clone().lock_owned().await);
         }
         if let Some(u) = st.system.get_user(user).await?
             && models::ensure(&st.system, user, &u.name).await?
@@ -1487,11 +1494,11 @@ async fn apply(
     let works_cfg = &st.works();
     // сохранение подключения снимает паузу, которая его касается (§6.2 п. 5); вне LAN —
     // предупреждение
-    let (mut saved, mut clears_pause) = (None, None);
+    let (mut saved, mut clears) = (None, Vec::new());
     if let Some(m) = models {
         let applied = apply_models(st, user, &works_cur, m, (actor, ip)).await?;
         saved = applied.saved;
-        clears_pause = applied.clears_pause;
+        clears = applied.clears;
         edits.push((models::MODELS.to_string(), applied.models.to_value()));
     }
     check_limits(&edits, works_cfg)?;
@@ -1593,8 +1600,8 @@ async fn apply(
     // и подключение без изменений: сохранение подключения исполнителя снимает паузу, которая его
     // касается (у `vault_changed` сюда доходит только подтверждённое `confirm_url`, §6.2 п. 1);
     // после снятия работ — пауза не режим вида
-    if let Some(by) = clears_pause {
-        pause::clear_pause(st, user, &works_cur, by, actor, Some(ip)).await;
+    for (p, by) in &clears {
+        pause::clear_pause(st, user, p, by, actor, Some(ip)).await;
     }
     let mut out = settings_json(st, user).await?;
     if let Some((id, Some(host))) = &saved {

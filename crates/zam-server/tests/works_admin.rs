@@ -471,8 +471,8 @@ async fn admin_works_settings_block_saved_connection() {
     let pause = works_settings::load(&a.st.system, a.st.admin_id)
         .await
         .unwrap()
-        .pause;
-    assert!(pause.is_none(), "{pause:?}");
+        .pauses;
+    assert!(pause.is_empty(), "{pause:?}");
     // `model_access = "off"` — своя причина, раньше запрета адреса
     set(&a, json!({"allow_loopback": null, "model_access": "off"})).await;
     let w = works_of(&a).await;

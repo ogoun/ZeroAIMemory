@@ -11,7 +11,10 @@
 //!   [`super::models::boot`]) и не удаляется — откат на 0.0.34 находит подключение прежним;
 //! - [`WORKS_LIMITS`] — `{daily_tokens, monthly_tokens}`, не больше потолков `[works]`;
 //! - [`WORKS_CHECK`] — `on | off` (нет строки — `on`): ночная проверка базы пользователя;
-//! - [`WORKS_PAUSE`] — пауза исполнителя: пишет **только сервер** ([`set_pause`]), `PATCH` — 400.
+//! - [`WORKS_PAUSE`] — паузы исполнителя ([`Pause`], своя у каждого подключения — волна
+//!   исправлений M8.10): пишет **только сервер** ([`put_pause`], [`drop_pause`]), `PATCH` — 400.
+//!   Хранимый вид — одна пауза объектом (как до волны: сервер 0.0.34 после отката её читает),
+//!   две и больше — массивом ([`pauses_from`], [`pauses_value`]).
 //!
 //! Действующий режим вида — чистая функция [`effective_mode`]: режим `model` — у вида, задаче
 //! которого назначена модель ([`UserWorks::model_for`]).
@@ -40,7 +43,7 @@ pub const WORKS_MODEL: &str = "works.model";
 pub const WORKS_LIMITS: &str = "works.limits";
 /// Ночная проверка базы пользователя: `on | off`.
 pub const WORKS_CHECK: &str = "works.check";
-/// Пауза исполнителя ([`Pause`]); пишет только сервер.
+/// Паузы исполнителя ([`Pause`]); пишет только сервер.
 pub const WORKS_PAUSE: &str = "works.pause";
 
 /// Причина `off` действующего режима: `[works] enabled = false`.
@@ -50,7 +53,8 @@ pub const OFF_MODEL_ACCESS: &str = "model_access_off";
 /// Причина `off` режима `model`: задаче вида не назначена модель (M8.10 §17.6г; до него — нет
 /// подключения `works.model`).
 pub const OFF_NO_MODEL: &str = "no_model";
-/// Причина `off` режима `model`: исполнитель на паузе (§6.2 п. 5).
+/// Причина `off` режима `model`: подключение задачи вида на паузе исполнителя (§6.2 п. 5; M8.10
+/// §17.6г п. 3 — пауза своего подключения или пауза без подключения).
 pub const OFF_PAUSED: &str = "paused";
 /// Причина `off` режима `model`: администратор запретил адрес сохранённого подключения
 /// (`model_access`, `allow_loopback` изменены после сохранения; M7.6 §9.9, решение 173) —
@@ -206,12 +210,54 @@ impl Pause {
         })
     }
 
-    /// Касается ли пауза подключения `id` списка `models` ([`Pause::owner`]): снимают её
+    /// Своя ли это пауза подключения `id` списка `models` ([`Pause::owner`]): снимают её
     /// сохранение и успешная проверка только этого подключения, «был → стал» в ответе
-    /// настроек — только у него. Пауза по-прежнему одна на пользователя: на ней стоят все виды
-    /// в режиме `model` и справка на подключении исполнителя.
+    /// настроек — только у него.
     pub fn concerns(&self, id: Id, models: &UserModels) -> bool {
         self.owner(models) == Some(id)
+    }
+
+    /// Останавливает ли пауза задачи подключения `id` (M8.10 §17.6г п. 3): своя пауза
+    /// подключения и пауза ничьего подключения (`owner` — `None`: прежняя без «Модели работ»;
+    /// её снимает первая правка `models`).
+    pub fn stops(&self, id: Id, models: &UserModels) -> bool {
+        self.owner(models).is_none_or(|o| o == id)
+    }
+
+    /// Вид паузы в ответах (`works.pause`, `works.pauses`, `paused` у `GET /works`): хранимые поля
+    /// и `model_id` её подключения ([`Pause::owner`]; `null` — подключения нет).
+    pub fn view(&self, models: &UserModels) -> Value {
+        let mut v = json!(self);
+        v["model_id"] = json!(self.owner(models));
+        v
+    }
+}
+
+/// Паузы из хранимого значения [`WORKS_PAUSE`]: объект — одна (так пишут сервер до волны
+/// исправлений M8.10 и одна пауза сейчас), массив — несколько; нечитаемая пауза пропускается.
+pub fn pauses_from(value: &Value) -> Vec<Pause> {
+    match value {
+        Value::Array(a) => a
+            .iter()
+            .filter_map(|p| serde_json::from_value(p.clone()).ok())
+            .collect(),
+        Value::Object(_) => serde_json::from_value(value.clone())
+            .ok()
+            .into_iter()
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Хранимое значение [`WORKS_PAUSE`]: нет пауз — `null` (строка удаляется), одна — объектом
+/// (сервер 0.0.34 после отката её читает и останавливает работы, как раньше), несколько —
+/// массивом (0.0.34 его не читает — паузы нет, следующий отказ ставит её снова) **[решение
+/// исполнителя волны M8.10]**.
+pub fn pauses_value(pauses: &[Pause]) -> Value {
+    match pauses {
+        [] => Value::Null,
+        [p] => json!(p),
+        _ => json!(pauses),
     }
 }
 
@@ -232,7 +278,8 @@ pub struct UserWorks {
     pub limits: Option<Limits>,
     /// Ночная проверка базы пользователя (`works.check`; нет строки — `true`).
     pub check: bool,
-    pub pause: Option<Pause>,
+    /// Паузы исполнителя: не больше одной на подключение (`model_id`), старые первыми.
+    pub pauses: Vec<Pause>,
 }
 
 impl Default for UserWorks {
@@ -243,7 +290,7 @@ impl Default for UserWorks {
             models: UserModels::default(),
             limits: None,
             check: true,
-            pause: None,
+            pauses: Vec::new(),
         }
     }
 }
@@ -267,7 +314,7 @@ impl UserWorks {
             WORKS_MODE => self.mode = mode(),
             super::models::MODELS => self.models = UserModels::from_value(value),
             WORKS_LIMITS => self.limits = serde_json::from_value(value.clone()).ok(),
-            WORKS_PAUSE => self.pause = serde_json::from_value(value.clone()).ok(),
+            WORKS_PAUSE => self.pauses = pauses_from(value),
             WORKS_CHECK => self.check = value.as_str() != Some("off"),
             _ => {
                 let Some(kind) = key
@@ -305,7 +352,7 @@ impl UserWorks {
             WORKS_MODE => json!(self.mode.unwrap_or(s.default_mode).as_str()),
             super::models::MODELS => self.models.to_value(),
             WORKS_LIMITS => self.limits.map_or(Value::Null, |l| json!(l)),
-            WORKS_PAUSE => self.pause.as_ref().map_or(Value::Null, |p| json!(p)),
+            WORKS_PAUSE => pauses_value(&self.pauses),
             WORKS_CHECK => json!(if self.check { "on" } else { "off" }),
             _ => key
                 .strip_prefix(WORKS_KIND_PREFIX)
@@ -331,6 +378,18 @@ impl UserWorks {
         self.models.for_task(ModelTask::of_kind(kind))
     }
 
+    /// Своя пауза подключения `id` ([`Pause::concerns`]): её снимают сохранение и проверка
+    /// подключения, «был → стал» — у него.
+    pub fn own_pause(&self, id: Id) -> Option<&Pause> {
+        self.pauses.iter().find(|p| p.concerns(id, &self.models))
+    }
+
+    /// Пауза, которая останавливает задачи подключения `id` ([`Pause::stops`]): своя или
+    /// ничья; нет — `None`.
+    pub fn pause_for(&self, id: Id) -> Option<&Pause> {
+        self.pauses.iter().find(|p| p.stops(id, &self.models))
+    }
+
     /// Запрещает ли политика сервера `s` закреплённый адрес подключения задачи вида `kind` — без
     /// DNS ([`conn_blocked`]). Подключения или закреплённого адреса нет — `None`.
     pub fn model_blocked(
@@ -342,10 +401,11 @@ impl UserWorks {
     }
 
     /// Поле `works` ответа настроек: общий режим (с умолчанием сервера), переопределения видов,
-    /// пределы, проверка, пауза (с `model_id` её подключения — [`Pause::owner`]: у прежней паузы
-    /// без него — «Модель работ»; `null` — подключения нет) и действующий режим каждого вида с
-    /// причиной `off`. Подключений здесь нет (M8.10 §17.6г: поле `models` ответа,
-    /// [`UserModels::to_json`]).
+    /// пределы, проверка, паузы `pauses` (каждая с `model_id` своего подключения —
+    /// [`Pause::view`]: у прежней паузы без него — «Модель работ»; `null` — подключения нет),
+    /// `pause` — первая из них (`null` — пауз нет; клиенты до волны исправлений M8.10) и
+    /// действующий режим каждого вида с причиной `off`. Подключений здесь нет (M8.10 §17.6г: поле
+    /// `models` ответа, [`UserModels::to_json`]).
     pub fn to_json(&self, s: &WorksSection) -> Value {
         let kinds: Map<String, Value> = self
             .kinds
@@ -367,11 +427,8 @@ impl UserWorks {
             "kinds": kinds,
             "limits": self.value(WORKS_LIMITS, s),
             "check": self.value(WORKS_CHECK, s),
-            "pause": self.pause.as_ref().map_or(Value::Null, |p| {
-                let mut v = json!(p);
-                v["model_id"] = json!(p.owner(&self.models));
-                v
-            }),
+            "pause": self.pauses.first().map_or(Value::Null, |p| p.view(&self.models)),
+            "pauses": self.pauses.iter().map(|p| p.view(&self.models)).collect::<Vec<_>>(),
             "effective": effective,
         })
     }
@@ -434,8 +491,9 @@ pub fn conn_view(m: &ModelConn, pause: Option<&Pause>, s: &WorksSection) -> Valu
 /// `[works] default_mode`; `enabled = false` — `off` у всех; `model` при `model_access = "off"`,
 /// без модели задачи вида (M8.10 §17.6г, [`UserWorks::model_for`]), при адресе её подключения,
 /// запрещённом политикой сервера (M7.6, решение 173: [`UserWorks::model_blocked`], причина
-/// [`OFF_BLOCKED`]), или на паузе исполнителя — `off`. Второе — причина `off` (`None` — режим
-/// выбран или `off` выбран явно).
+/// [`OFF_BLOCKED`]), или на паузе её подключения (M8.10 §17.6г п. 3, [`UserWorks::pause_for`]:
+/// пауза другого подключения вид не останавливает) — `off`. Второе — причина `off` (`None` —
+/// режим выбран или `off` выбран явно).
 pub fn effective_mode(
     kind: WorkKind,
     u: &UserWorks,
@@ -462,7 +520,7 @@ pub fn effective_mode(
     if conn_blocked(&m.conn, s).is_some() {
         return (WorksMode::Off, Some(OFF_BLOCKED));
     }
-    if u.pause.is_some() {
+    if u.pause_for(m.id).is_some() {
         return (WorksMode::Off, Some(OFF_PAUSED));
     }
     (WorksMode::Model, None)
@@ -473,18 +531,61 @@ pub async fn load(system: &SystemStore, user: Id) -> Result<UserWorks, StoreErro
     Ok(UserWorks::from_rows(&system.user_settings(user).await?))
 }
 
-/// Ставит (`Some`) или снимает (`None`) паузу исполнителя пользователя — единственный писатель
-/// `works.pause` (`PATCH` её не принимает). После записи — сброс кэша настроек процесса
-/// (`AppState::user_flags`), как у `PATCH`.
+/// Заменяет все паузы исполнителя пользователя одной (`Some`) или снимает все (`None`) — сброс и
+/// подготовка тестов; сервер ставит и снимает паузы по одной ([`put_pause`], [`drop_pause`]).
+/// После записи — сброс кэша настроек процесса (`AppState::user_flags`), как у `PATCH`.
 pub async fn set_pause(st: &AppState, user: Id, pause: Option<Pause>) -> Result<(), StoreError> {
-    let value = pause.map_or(Value::Null, |p| json!(p));
+    let pauses: Vec<Pause> = pause.into_iter().collect();
     let written = st
         .system
-        .set_user_settings(user, vec![(WORKS_PAUSE.to_string(), value)])
+        .set_user_settings(user, vec![(WORKS_PAUSE.to_string(), pauses_value(&pauses))])
         .await;
     // и при ошибке: дошла ли запись до базы, неизвестно
     st.user_flags.invalidate(user);
     written.map(|_| ())
+}
+
+/// Ставит паузу `pause` (M8.10 §17.6г п. 3–4; волна исправлений — паузы по подключениям):
+/// заменяет паузу того же `model_id`, паузы других подключений остаются. Решение — по строкам
+/// настроек в транзакции записи (T13г N1): подключение `model_id` уже не исполнитель (удалено
+/// или снято со всех видов работ, пока шло обращение) — паузы нет, итог `false`. После записи —
+/// сброс кэша настроек процесса.
+pub async fn put_pause(st: &AppState, user: Id, pause: Pause) -> Result<bool, StoreError> {
+    let written = st
+        .system
+        .update_user_setting(user, WORKS_PAUSE, move |rows| {
+            let u = UserWorks::from_rows(rows);
+            if pause.model_id.is_some_and(|id| !u.models.executor(id)) {
+                return (None, false);
+            }
+            let mut pauses = u.pauses;
+            pauses.retain(|p| p.model_id != pause.model_id);
+            pauses.push(pause);
+            (Some(pauses_value(&pauses)), true)
+        })
+        .await;
+    st.user_flags.invalidate(user);
+    written
+}
+
+/// Снимает паузу, равную `expect` (снимок, по которому решили её снять), — по текущей строке
+/// в транзакции записи (рецензия C Minor 5): паузу, которую исполнитель поставил заново после
+/// снимка, не стирает. Итог — снята ли. После записи — сброс кэша настроек процесса.
+pub async fn drop_pause(st: &AppState, user: Id, expect: &Pause) -> Result<bool, StoreError> {
+    let expect = expect.clone();
+    let written = st
+        .system
+        .update_user_setting(user, WORKS_PAUSE, move |rows| {
+            let mut pauses = UserWorks::from_rows(rows).pauses;
+            let Some(i) = pauses.iter().position(|p| *p == expect) else {
+                return (None, false);
+            };
+            pauses.remove(i);
+            (Some(pauses_value(&pauses)), true)
+        })
+        .await;
+    st.user_flags.invalidate(user);
+    written
 }
 
 #[cfg(test)]
@@ -586,7 +687,7 @@ mod tests {
             ..s.clone()
         };
         assert_eq!(effective_mode(WorkKind::Probes, &u, &lan), (Model, None));
-        u.pause = Some(pause());
+        u.pauses = vec![pause()];
         assert_eq!(
             effective_mode(WorkKind::Probes, &u, &s),
             (Off, Some(OFF_PAUSED))
@@ -644,7 +745,7 @@ mod tests {
             })
         );
         assert!(!u.check);
-        assert_eq!(u.pause, Some(pause()));
+        assert_eq!(u.pauses, vec![pause()]);
         assert_eq!(
             u.value(super::super::models::MODELS, &s)["list"][0]["vault"],
             json!(format!("v:{}", c.vault))
@@ -717,7 +818,7 @@ mod tests {
                 monthly_tokens: 2
             })
         );
-        assert_eq!(u.pause, Some(pause()));
+        assert_eq!(u.pauses, vec![pause()]);
     }
 
     fn pinned(scheme: &str, host: &str, port: u16) -> PinnedAddr {
@@ -796,7 +897,7 @@ mod tests {
             effective_mode(WorkKind::Probes, &ext, &any),
             (WorksMode::Model, None)
         );
-        let view = |w: &UserWorks, s: &WorksSection| w.models.to_json(w.pause.as_ref(), s);
+        let view = |w: &UserWorks, s: &WorksSection| w.models.to_json(&w.pauses, s);
         assert_eq!(
             view(&ext, &s(Lan, false))["list"][0]["blocked"],
             json!("model_access_lan")
@@ -872,7 +973,7 @@ mod tests {
             "{stored}"
         );
         assert_eq!(
-            u.models.to_json(None, &s)["list"][0]["host"],
+            u.models.to_json(&[], &s)["list"][0]["host"],
             json!("192.168.1.20:8080")
         );
         // M8.10 §17.6г: подключений в поле `works` ответа нет
@@ -916,7 +1017,7 @@ mod tests {
             model_id: Some(b),
             ..pause()
         };
-        let j = models.to_json(Some(&changed), &WorksSection::default());
+        let j = models.to_json(std::slice::from_ref(&changed), &WorksSection::default());
         assert_eq!(j["list"][0]["host"], json!("192.168.1.20:8080"), "{j}");
         assert_eq!(
             (&j["list"][1]["host"], &j["list"][1]["external"]),
@@ -926,5 +1027,76 @@ mod tests {
         // хранимый вид: `model_id` есть — пишется, нет — поля нет (откат читает паузу)
         assert_eq!(json!(changed)["model_id"], json!(b));
         assert!(json!(pause()).get("model_id").is_none());
+    }
+
+    /// Волна исправлений M8.10 (§17.6г п. 3): пауза своя у подключения — останавливает только
+    /// виды, чья задача назначена её подключению; паузы двух подключений живут вместе; пауза без
+    /// подключения останавливает все виды в режиме `model`. Хранимый вид: одна — объектом (как до
+    /// волны), две — массивом; оба читаются.
+    #[test]
+    fn pauses_per_connection() {
+        use WorksMode::{Model, Off};
+        let s = WorksSection::default();
+        let mut u = UserWorks {
+            mode: Some(Model),
+            models: UserModels::all_tasks(conn()),
+            ..UserWorks::default()
+        };
+        u.models.list[0].name = "A".into();
+        let a = u.models.list[0].id;
+        let b = Id::new();
+        u.models.list.push(UserModel {
+            id: b,
+            name: "B".into(),
+            conn: conn(),
+        });
+        u.models.assign(ModelTask::Tidy, Some(b));
+        let of = |id: Id, class: &str| Pause {
+            class: class.into(),
+            model_id: Some(id),
+            ..pause()
+        };
+        // пауза A: стоят виды A, уборка (B) идёт
+        u.pauses = vec![of(a, "auth")];
+        assert_eq!(
+            effective_mode(WorkKind::Probes, &u, &s),
+            (Off, Some(OFF_PAUSED))
+        );
+        assert_eq!(effective_mode(WorkKind::Tidy, &u, &s), (Model, None));
+        assert_eq!(u.pause_for(b), None);
+        assert_eq!(u.own_pause(a), Some(&of(a, "auth")));
+        // паузы обоих: стоят все; своя у каждого
+        u.pauses.push(of(b, "not_found"));
+        assert_eq!(
+            effective_mode(WorkKind::Tidy, &u, &s),
+            (Off, Some(OFF_PAUSED))
+        );
+        assert_eq!(u.own_pause(b).map(|p| p.class.as_str()), Some("not_found"));
+        // хранимый вид: две — массивом, одна — объектом, нет — `null`; оба читаются
+        let two = pauses_value(&u.pauses);
+        assert!(two.is_array(), "{two}");
+        assert_eq!(pauses_from(&two), u.pauses);
+        let one = pauses_value(&u.pauses[..1]);
+        assert_eq!(one, json!(of(a, "auth")));
+        assert_eq!(pauses_from(&one), vec![of(a, "auth")]);
+        assert_eq!(pauses_value(&[]), Value::Null);
+        assert!(pauses_from(&Value::Null).is_empty());
+        // нечитаемая пауза массива пропускается
+        assert_eq!(
+            pauses_from(&json!([json!(of(b, "auth")), {"class": 1}])),
+            vec![of(b, "auth")]
+        );
+        // ответ: `pauses` — все с `model_id`, `pause` — первая
+        let j = u.to_json(&s);
+        assert_eq!(j["pauses"].as_array().map(Vec::len), Some(2), "{j}");
+        assert_eq!(j["pauses"][1]["model_id"], json!(b), "{j}");
+        assert_eq!(j["pause"]["model_id"], json!(a), "{j}");
+        // пауза без подключения («Модели работ» нет — ничья) останавливает все виды `model`
+        u.pauses = vec![pause()];
+        assert_eq!(pause().owner(&u.models), None);
+        for k in [WorkKind::Probes, WorkKind::Tidy] {
+            assert_eq!(effective_mode(k, &u, &s), (Off, Some(OFF_PAUSED)), "{k:?}");
+        }
+        assert_eq!(u.to_json(&s)["pause"]["model_id"], Value::Null);
     }
 }

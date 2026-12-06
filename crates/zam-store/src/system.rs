@@ -1207,6 +1207,64 @@ impl SystemStore {
             .await
     }
 
+    /// Правка настройки `key` пользователя по его текущим строкам одной транзакцией записи
+    /// (M8.10, паузы исполнителя по подключениям): `f` получает все строки пользователя (как
+    /// [`Self::user_settings`], в той же транзакции) и возвращает новое значение ключа
+    /// (`Some(null)` — удалить строку) или `None` — ничего не писать, и итог для вызывающего.
+    /// Значение, равное сохранённому, не пишется. Нет пользователя — `NotFound`.
+    pub async fn update_user_setting<R: Send + 'static>(
+        &self,
+        user: Id,
+        key: &str,
+        f: impl FnOnce(&[(String, serde_json::Value)]) -> (Option<serde_json::Value>, R)
+        + Send
+        + 'static,
+    ) -> Result<R, StoreError> {
+        let key = key.to_string();
+        self.db
+            .write(move |tx| {
+                let exists: Option<i64> = tx
+                    .query_row("SELECT 1 FROM users WHERE id = ?1", [user], |r| r.get(0))
+                    .optional()?;
+                if exists.is_none() {
+                    return Err(StoreError::NotFound);
+                }
+                let raw: Vec<(String, String)> = {
+                    let mut st = tx.prepare(
+                        "SELECT key, value FROM user_settings WHERE user_id = ?1 ORDER BY key",
+                    )?;
+                    st.query_map([user], |r| Ok((r.get(0)?, r.get(1)?)))?
+                        .collect::<Result<_, _>>()?
+                };
+                let rows = raw
+                    .into_iter()
+                    .map(|(k, v)| Ok((k, serde_json::from_str(&v).map_err(json_err)?)))
+                    .collect::<Result<Vec<(String, serde_json::Value)>, StoreError>>()?;
+                let old = rows.iter().find(|(k, _)| *k == key).map(|(_, v)| v.clone());
+                let (value, out) = f(&rows);
+                match value {
+                    None => {}
+                    Some(v) if Some(&v) == old.as_ref() => {}
+                    Some(v) if v.is_null() => {
+                        tx.execute(
+                            "DELETE FROM user_settings WHERE user_id = ?1 AND key = ?2",
+                            params![user, key],
+                        )?;
+                    }
+                    Some(v) => {
+                        let json = serde_json::to_string(&v).map_err(json_err)?;
+                        tx.execute(
+                            "INSERT INTO user_settings (user_id, key, value) VALUES (?1, ?2, ?3)
+                             ON CONFLICT(user_id, key) DO UPDATE SET value = excluded.value",
+                            params![user, key, json],
+                        )?;
+                    }
+                }
+                Ok(out)
+            })
+            .await
+    }
+
     /// Настройка `key` с проверкой прежнего значения одной транзакцией (M7.6, настройки сервера
     /// внутренних работ): пишет `value` (`None` — удаляет строку), только если сохранённое
     /// сейчас — `expected` (`None` — строки нет); иначе ничего не пишет и возвращает `false`:

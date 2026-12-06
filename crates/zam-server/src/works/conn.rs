@@ -543,10 +543,9 @@ pub async fn test_with(
         Err(e) => return Ok(TestOutcome::refused(internal("настройки исполнителя", e))),
     };
     // пауза этого подключения (M8.10 §17.6г: `model_id` паузы); у прочих — не читается
-    let own_pause = works
-        .pause
-        .as_ref()
-        .filter(|p| paused_mode && model_id.is_some_and(|id| p.concerns(id, &works.models)));
+    let own_pause = model_id
+        .filter(|_| paused_mode)
+        .and_then(|id| works.own_pause(id));
     if let Some(p) = own_pause.filter(|p| p.class == CallClass::VaultChanged.as_str()) {
         // «стал» — актуальный: адрес сменили ещё раз — пауза обновляется (ревью r2 Minor 1)
         let observed = observed_change(st, user, &conn).await;
@@ -658,8 +657,8 @@ pub async fn test_with(
             match parsed {
                 Ok(_) => {
                     // пауза другого подключения — не снимается (M8.10 §17.6г: `model_id` паузы)
-                    if own_pause.is_some() {
-                        pause::clear_pause(st, user, &works, pause::BY_TEST, actor, ip).await;
+                    if let Some(own) = own_pause {
+                        pause::clear_pause(st, user, own, pause::BY_TEST, actor, ip).await;
                     }
                     TestOutcome {
                         ok: true,

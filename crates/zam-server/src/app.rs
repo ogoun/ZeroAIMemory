@@ -100,11 +100,14 @@ pub struct AppState {
     /// /admin/settings` меняет его сразу ([`AppState::preprocess_default`],
     /// [`AppState::set_preprocess_default`]).
     preprocess_default: Arc<PreprocessDefault>,
-    /// Замок правки списка подключений пользователей (M8.10 §17.6г, строка `models`): `PATCH
-    /// {models}` читает список, проверяет подключение (Vault, DNS) и пишет весь список — две правки
-    /// одновременно (пользователь и администратор) не теряют одна другую. Правки редки: замок один
-    /// на сервер.
-    pub models_write: Arc<tokio::sync::Mutex<()>>,
+    /// Замки правки списка подключений (M8.10 §17.6г, строка `models`) — по пользователю:
+    /// `PATCH {models}` читает список, проверяет подключение (Vault, DNS) и пишет весь список —
+    /// две правки одного пользователя одновременно (он и администратор) не теряют одна другую, а
+    /// медленный DNS одного не задерживает правки других (рецензия C Minor 4).
+    pub models_write: Arc<crate::works::models::WriteLocks>,
+    /// Кэш векторов единиц проверки похожих (`POST /entries/similar`, волна исправлений M8.10):
+    /// по узлу и ревизии — соседние записи одного переноса памяти находят те же заметки и правила.
+    pub similar_units: Arc<api::similar::UnitCache>,
     /// Разрешения на большие тела запросов (`POST /entries` с отчётом MCP, `/mcp`; M5.5).
     pub big_bodies: api::big_body::BigBodies,
     /// Версии компонентов `/health.components` (M7.4 §7.6 п. 4): версия внешнего Qdrant —
@@ -650,6 +653,7 @@ pub(crate) async fn finish(p: Prepared) -> anyhow::Result<(Router, AppState, Boo
         user_flags: Arc::default(),
         preprocess_default: Arc::new(PreprocessDefault::new(preprocess_default)),
         models_write: Arc::default(),
+        similar_units: Arc::default(),
         code: Arc::default(),
         export_slots: Arc::new(tokio::sync::Semaphore::new(
             api::transfer::export::EXPORT_SLOTS,

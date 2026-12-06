@@ -1191,6 +1191,114 @@ async fn pause_follows_connection() {
     );
 }
 
+/// Волна исправлений M8.10 (§17.6г п. 3): пауза своя у подключения. Отказ ключа A ставит паузу
+/// A — виды A стоят (`paused`), уборка на B идёт и зовёт B; отказ B ставит вторую паузу, пауза A
+/// цела (`pauses` — обе, `pause` — первая); успешная проверка A снимает только паузу A. Отказ
+/// подключения, которое уже не исполнитель (T13г N1: только справка или удалено), паузы не
+/// ставит.
+#[tokio::test]
+async fn pauses_own_per_connection() {
+    let (ma, mb) = (MockModel::start(), MockModel::start());
+    let a = server("pauses-own").await;
+    vault(&a, "llm-a", &ma.base_url()).await;
+    vault(&a, "llm-b", &mb.base_url()).await;
+    let r = patch(
+        &a,
+        json!({"models": {"add": conn("A", "llm-a"),
+                          "for": models::assign(&["explain", "probes", "echo"], json!("new"))},
+               "works": {"mode": "model"}}),
+    )
+    .await;
+    ok(&r, StatusCode::OK);
+    let ida = id_of(&r.json(), "A");
+    let r = patch(
+        &a,
+        json!({"models": {"add": conn("B", "llm-b"),
+                          "for": models::assign(&["rules", "tidy"], json!("new"))}}),
+    )
+    .await;
+    ok(&r, StatusCode::OK);
+    let idb = id_of(&r.json(), "B");
+    let test = async |id: &str| {
+        a.adm(
+            Method::POST,
+            models::TEST,
+            Some(models::test_id(id, "probes")),
+            None,
+        )
+        .await
+    };
+    let owners = |s: &Value| -> Vec<Value> {
+        s["works"]["pauses"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["model_id"].clone())
+            .collect()
+    };
+    // пауза A: виды A стоят, уборка (B) идёт и зовёт B
+    ma.push(bad_key());
+    assert_eq!(test(&ida).await.json()["class"], "auth");
+    let s = settings(&a).await;
+    assert_eq!(owners(&s), [json!(ida)], "{s}");
+    assert_eq!(s["works"]["effective"]["probes"]["reason"], "paused", "{s}");
+    assert_eq!(
+        s["works"]["effective"]["tidy"],
+        json!({"mode": "model", "reason": null}),
+        "{s}"
+    );
+    mb.push(reply());
+    let n = mb.count();
+    run(&a, WorkKind::Tidy).await.expect("уборка на B идёт");
+    assert_eq!((mb.count(), ma.count()), (n + 1, 1));
+    assert_eq!(
+        run(&a, WorkKind::Probes).await.unwrap_err().class,
+        CallClass::Blocked
+    );
+    // пауза B — вторая, пауза A цела
+    mb.push(bad_key());
+    assert_eq!(test(&idb).await.json()["class"], "auth");
+    let s = settings(&a).await;
+    assert_eq!(owners(&s), [json!(ida), json!(idb)], "{s}");
+    assert_eq!(s["works"]["pause"]["model_id"], json!(ida), "{s}");
+    assert_eq!(s["works"]["effective"]["tidy"]["reason"], "paused", "{s}");
+    // успешная проверка A снимает только паузу A
+    ma.push(MockReply::chat("{\"ok\": true}"));
+    let r = test(&ida).await;
+    assert_eq!(r.json()["ok"], true, "{}", r.text());
+    let s = settings(&a).await;
+    assert_eq!(owners(&s), [json!(idb)], "{s}");
+    assert_eq!(
+        s["works"]["effective"]["probes"],
+        json!({"mode": "model", "reason": null}),
+        "{s}"
+    );
+    assert_eq!(cleared_by(&a).await, [json!("test")]);
+    // T13г N1: подключение уже не исполнитель (только справка; удалено) — паузы нет
+    let r = patch(
+        &a,
+        json!({"models": {"add": conn("C", "llm-a"), "for": {"preprocess": "new"}}}),
+    )
+    .await;
+    ok(&r, StatusCode::OK);
+    let idc: Id = id_of(&r.json(), "C").parse().unwrap();
+    for model in [Some(idc), Some(Id::new())] {
+        zam_server::works::pause::set_paused(
+            &a.st,
+            a.st.admin_id,
+            CallClass::Auth,
+            None,
+            model,
+            "system",
+            None,
+        )
+        .await;
+    }
+    let s = settings(&a).await;
+    assert_eq!(owners(&s), [json!(idb)], "{s}");
+    assert_eq!(audits(&a, "works.model.paused").await.len(), 2);
+}
+
 /// Раунд правок 1 T13г, Minor 3: подключение задачи сменили (удалили и назначили другое одной
 /// правкой — режим вида не сменился), пока работа ждала повтора: следующая попытка по прежнему
 /// подключению не идёт (`blocked`), к новому — тоже (подключение берёт следующий пакет).

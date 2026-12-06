@@ -2,21 +2,22 @@
 //! работы, пакет `/recall {event: "work"}`.
 //!
 //! - `GET /works?state=&kind=&limit=&user=` → `{works: […], modes: {<вид>: {mode, reason}},
-//!   paused?}` — очередь и последние работы с итогами, новые первыми (`limit` 1..=200, по
-//!   умолчанию 50). Человеку — исходник, пауза исполнителя; токену — работы его пользователя с
+//!   paused?, pauses?}` — очередь и последние работы с итогами, новые первыми (`limit` 1..=200,
+//!   по умолчанию 50). Человеку — исходник, паузы исполнителя (`pauses` — все, своя у каждого
+//!   подключения; `paused` — первая; волна исправлений M8.10); токену — работы его пользователя с
 //!   маской `‹secret›`, без паузы (снять её агент не может, §6.2 п. 5). Сначала — сроки работ
 //!   агента (истёкшие аренды, 7 суток без итога). `?user=` — чужой пользователь только
 //!   администратору (как `GET /works/calls`); без него — пользователь запроса (`X-Zam-User`
 //!   администратора).
 //! - `GET /works/usage?user=` → `{day: {tokens, limit}, month: {tokens, limit}, ceiling,
-//!   last_night, night, modes, check: {server, user, reason}, paused?}` — расход токенов модели
-//!   суток и месяца UTC по журналу отправок, пределы ([`crate::works::exec::token_limits`] — те
-//!   же, по которым сервер отказывает), ночная проверка сервера и пользователя (как у
-//!   `GET /check/status`).
+//!   last_night, night, modes, check: {server, user, reason}, paused?, pauses?}` — расход
+//!   токенов модели суток и месяца UTC по журналу отправок, пределы
+//!   ([`crate::works::exec::token_limits`] — те же, по которым сервер отказывает), ночная
+//!   проверка сервера и пользователя (как у `GET /check/status`).
 //! - `GET /admin/works` (M7.4 §7.6 п. 2, признак `admin_works`; только администратор) →
-//!   `{users: [{user, login, modes, paused?, queued, running, failed_7d, last_night, tokens:
-//!   {day, month}, check: {status, verdict}}]}` — сводка по всем пользователям тем же кодом, что
-//!   `GET /works/usage` и `GET /check/status` ([`admin_summary`]). С M7.6 (§9.9, признак
+//!   `{users: [{user, login, modes, paused?, pauses?, queued, running, failed_7d, last_night,
+//!   tokens: {day, month}, check: {status, verdict}}]}` — сводка по всем пользователям тем же
+//!   кодом, что `GET /works/usage` и `GET /check/status` ([`admin_summary`]). С M7.6 (§9.9, признак
 //!   `admin_works_settings`) в строке — личный предел `limits` (`works.limits` или `null`) и
 //!   действующий `limit: {daily, monthly}`, в ответе — потолки `ceiling: {daily, monthly}` и
 //!   действующие настройки сервера `settings` (как `GET /admin/works/settings`,
@@ -233,15 +234,21 @@ fn modes_json(u: &settings::UserWorks, st: &AppState) -> Value {
 
 /// Пауза исполнителя `{class, since, from, to, model_id}` (показ — только человеку; `model_id` —
 /// подключение паузы, M8.10 §17.6г, [`settings::Pause::owner`]).
-fn pause_json(u: &settings::UserWorks) -> Option<Value> {
-    u.pause.as_ref().map(|x| {
-        json!({"class": x.class, "since": zam_store::time::fmt_ts(x.since), "from": x.from,
-               "to": x.to, "model_id": x.owner(&u.models)})
-    })
+fn pause_one(x: &settings::Pause, u: &settings::UserWorks) -> Value {
+    json!({"class": x.class, "since": zam_store::time::fmt_ts(x.since), "from": x.from,
+           "to": x.to, "model_id": x.owner(&u.models)})
 }
 
-/// Пауза исполнителя для человека (`{class, since}`); агенту — нет.
-fn paused_json(p: &Principal, u: &settings::UserWorks) -> Option<Value> {
+/// Паузы исполнителя пользователя (волна исправлений M8.10: своя у каждого подключения):
+/// `paused` — первая (клиенты до волны), `pauses` — все; пауз нет — `None`.
+fn pause_json(u: &settings::UserWorks) -> Option<(Value, Value)> {
+    let first = u.pauses.first()?;
+    let all: Vec<Value> = u.pauses.iter().map(|x| pause_one(x, u)).collect();
+    Some((pause_one(first, u), Value::Array(all)))
+}
+
+/// Паузы исполнителя для человека ([`pause_json`]); агенту — нет.
+fn paused_json(p: &Principal, u: &settings::UserWorks) -> Option<(Value, Value)> {
     if !p.is_human() {
         return None;
     }
@@ -333,8 +340,9 @@ pub async fn list(
         "works": works.iter().map(|w| work_json(w, mask, &places)).collect::<Vec<_>>(),
         "modes": modes_json(&u, &st),
     });
-    if let Some(pz) = paused_json(&p, &u) {
-        out["paused"] = pz;
+    if let Some((first, all)) = paused_json(&p, &u) {
+        out["paused"] = first;
+        out["pauses"] = all;
     }
     Ok(Json(out))
 }
@@ -379,8 +387,9 @@ async fn admin_row(st: &AppState, u: &zam_store::User) -> Result<Value, ApiError
         "limit": {"daily": daily, "monthly": monthly},
         "check": super::check::last_brief(st, u.id, &db).await?,
     });
-    if let Some(pz) = pause_json(&w) {
-        row["paused"] = pz;
+    if let Some((first, all)) = pause_json(&w) {
+        row["paused"] = first;
+        row["pauses"] = all;
     }
     Ok(row)
 }
@@ -412,7 +421,8 @@ pub async fn admin_summary(
     })))
 }
 
-/// `GET /works/usage?user=` → `{day, month, ceiling, last_night, night, modes, check, paused?}`.
+/// `GET /works/usage?user=` → `{day, month, ceiling, last_night, night, modes, check, paused?,
+/// pauses?}`.
 pub async fn usage(
     State(st): State<AppState>,
     p: Principal,
@@ -439,8 +449,9 @@ pub async fn usage(
         // (финальное ревью M7.3, Minor 12; та же форма, что у `GET /check/status`)
         "check": super::check::check_json(cfg, &u),
     });
-    if let Some(pz) = paused_json(&p, &u) {
-        out["paused"] = pz;
+    if let Some((first, all)) = paused_json(&p, &u) {
+        out["paused"] = first;
+        out["pauses"] = all;
     }
     Ok(Json(out))
 }
