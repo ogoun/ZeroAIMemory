@@ -96,7 +96,7 @@
 //! `zam update --background`, если сервер в ответах этого хука новее своей версии
 //! ([`crate::cmd::update::auto::maybe_spawn`]; ≤ 10 мс, хук его не ждёт).
 //! M8.10 §7 п. 6: тело `/recall` несёт `local_sessions {live, gone}` — живость сессий проекта по
-//! процессам агента этой машины ([`binding::local_sessions`]: последний старт каждой сессии по
+//! процессам агента этой машины ([`binding::local_sessions`]: старты каждой сессии по
 //! привязкам `agent-<pid>.json` и файлу сессии [`binding::session_binding_path`], процессы
 //! агентов этой среды по pid, свой процесс агента — явным ключом
 //! [`binding::own_agent_key`]; срок сбора [`binding::LOCAL_COLLECT`] — 50 мс, не успели или ОС
