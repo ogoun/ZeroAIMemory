@@ -1664,9 +1664,12 @@ async fn supersede_without_data_inherits_kind() {
 async fn supersede_data_without_kind_inherits() {
     let w = world("supersede-data-no-kind", false).await;
     let old = w
-        .created(json!({"kind": "insight", "title": "Замер кэша", "body": "Кэш ускоряет.",
+        .created(
+            json!({"kind": "insight", "title": "Замер кэша", "body": "Кэш ускоряет.",
                         "data": {"kind": "experiment",
-                                 "experiment": {"hypothesis": "кэш ускоряет", "result": "confirmed"}}}))
+                                 "experiment": {"hypothesis": "кэш ускоряет",
+                                                "result": "confirmed"}}}),
+        )
         .await;
     let r = w
         .supersede(
