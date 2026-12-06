@@ -6641,7 +6641,8 @@ async fn update_entry_supersede_without_data() {
 /// Правка рецензии T13а (Important 2): `memory_log` с `supersedes_id` и меткой `‹secret-N›` без
 /// `supersedes_rev` — 428 REST: текст называет `supersedes_rev` и замещаемую запись (не
 /// `If-Match` и не общую подсказку о `rev`/`base_rev`), с хвостом о метках; `_meta` — из ответа.
-/// Ссылка — как у `memory_update_entry`: голый id — `e:<id>`.
+/// Ссылка — как у `memory_update_entry`: голый id — `e:<id>`. `supersedes_id` ссылкой (`i:<id>`,
+/// `e:<id>` из подсказки) REST получает голым id — тот же 428, а не 400 (рецензия T13а, Minor 2).
 #[tokio::test]
 async fn log_supersedes_marks_without_rev_names_supersedes_rev() {
     let a = api("mcp-428-log-supersedes", |_| {}).await;
@@ -6666,4 +6667,21 @@ async fn log_supersedes_marks_without_rev_names_supersedes_rev() {
     );
     assert!(!text.contains("If-Match"), "{text}");
     assert!(!text.contains("base_rev"), "{text}");
+    for sid in [format!("i:{eid}"), format!("e:{eid}")] {
+        let r = call_result(
+            &a,
+            "memory_log",
+            json!({"kind": "insight", "title": "Замена с меткой", "body": "token: ‹secret-1›",
+                   "data": {"kind": "gotcha"}, "supersedes_id": sid}),
+        )
+        .await;
+        assert_eq!(problem_meta(&r)["status"], 428, "{sid}: {r}");
+        let text = result_text(&r);
+        assert!(
+            text.contains(&format!(
+                ": нужен supersedes_rev — номер текущей ревизии {sid}:"
+            )),
+            "{text}"
+        );
+    }
 }

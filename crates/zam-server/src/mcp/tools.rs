@@ -1778,6 +1778,11 @@ async fn log(rest: &Rest, args: &mut JsonObject) -> Res {
         "supersedes_rev",
     ];
     let mut body = pick(args, &keys);
+    // `supersedes_id` — ссылкой (`i:<id>`, `e:<id>`, как в подсказке 428) или голым id: REST
+    // принимает только голый (рецензия T13а, Minor 2), как `id` у `memory_update_entry`
+    if let Some(Value::String(s)) = body.get_mut("supersedes_id") {
+        *s = entry_id(s).to_string();
+    }
     // замещение при записи: 428 REST (метки `‹secret-…›` без `supersedes_rev`) называет
     // `supersedes_rev` и замещаемую запись, а не `If-Match` (правка рецензии T13а, Important 2)
     let supersedes = args
