@@ -4,7 +4,7 @@
 //! ```text
 //! POST /recall {event, session_id?, solution?, area?, prompt?, error?, tool?, budget_tokens?,
 //!               agent_block_version?, task?, parent_id?, timeout_ms?, limit?, rules_in_budget?,
-//!               defer?, ack?}
+//!               defer?, ack?, local_sessions?}
 //!   → 200 {text, items: [{id, kind, title, certainty, reason, age_days?}], tokens,
 //!          rules_tokens, timings, warnings, hooks?, ideas?, holdout?, agent_block?,
 //!          defer_seen?}
@@ -17,6 +17,13 @@
 //!   ["<токен>", …]` любого события (больше 32 — последние 32) — отметки подтверждённых показов
 //!   в эпоху сессии до новой эпохи этого запроса, до отбора подсказок; токен подписан ключом
 //!   процесса и засчитывается один раз, цели — только в области запроса;
+//! - **живость по процессу агента** (M8.10 §7 п. 6, признак `snapshot_local_live`):
+//!   `local_sessions: {live: [id…], gone: [id…]}` у `session_start` (любой `source`; у прочих
+//!   событий молча не действует) — свидетельство клиента той же машины ([`local_evidence`]):
+//!   принимаются первые [`LOCAL_SESSIONS_MAX`] id (`live`, затем `gone`, повторы — по первому)
+//!   сессий пользователя запроса в решении запроса, прочее молча отбрасывается. `live` — сессия
+//!   жива при любом молчании (раздела «Последнее известное состояние» о ней нет, подпись «идёт»),
+//!   `gone` — оборвана сразу, без правила 10 мин; действует на этот ответ, не хранится;
 //! - **дисциплина задачи и протокол** (M8.7 §3.3, §5.2): у `session_start` (любой `source`) и
 //!   `recovery` — первыми в `### Задачи` до [`STALE_TASK_LINES_MAX`] строк-действий
 //!   [`stale_task_line`] о задачах сессии ([`zam_store::session_tasks`]) `in_progress`, чей
@@ -652,7 +659,26 @@ pub struct RecallReq {
     /// Подтверждения показа — токены `defer_seen` прежних ответов (M8.10 §4.2), любое событие;
     /// больше [`defer_ack::ACK_MAX`] — последние (Ruling F17).
     ack: Option<Vec<String>>,
+    /// Живость сессий по процессам агента машины клиента (M8.10 §7 п. 6): только
+    /// `session_start`, отбор — [`local_evidence`].
+    local_sessions: Option<LocalSessionsReq>,
 }
+
+/// Поле `local_sessions` запроса (M8.10 §7 п. 6): id сессий, чей процесс агента жив (`live`) и
+/// завершился (`gone`), свежие первыми.
+#[derive(Deserialize, Default)]
+struct LocalSessionsReq {
+    #[serde(default)]
+    live: Vec<String>,
+    #[serde(default)]
+    gone: Vec<String>,
+}
+
+/// Принятых id свидетельства `local_sessions` (M8.10 §7 п. 6; клиент шлёт не больше стольких).
+pub const LOCAL_SESSIONS_MAX: usize = 16;
+/// Сырых id `local_sessions`, которые сверяются с базой: лишнее (чужой или неисправный клиент) не
+/// стоит запроса к базе.
+const LOCAL_SCAN_MAX: usize = 64;
 
 /// Единица предела вывода: символы (Claude Code) или байты UTF-8 (Codex).
 #[derive(Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -1803,6 +1829,9 @@ async fn digest(
         }
     }
     let mut sections: Vec<(Option<&'static str>, Vec<Cand>)> = Vec::new();
+    // свидетельство живости клиента той же машины (M8.10 §7 п. 6): раздел снимка и «Прошлая
+    // работа»
+    let evidence = local_evidence(st, req, headers, targets, user, deadline).await;
 
     // задачи в работе — первыми после уведомлений (M4.5 §3): их ждёт агент, начавший сессию
     let sol = solution_space(targets);
@@ -1870,6 +1899,7 @@ async fn digest(
         recovery,
         user,
         &own.stale_ids,
+        &evidence,
         deadline,
     )
     .await;
@@ -1885,6 +1915,7 @@ async fn digest(
             session.as_deref(),
             snapshot.as_ref().map(|s| s.session.as_str()),
             user,
+            &evidence,
             deadline,
         )
         .await
@@ -2148,6 +2179,7 @@ async fn snapshot_part(
     recovery: bool,
     user: Id,
     skip_task_line: &HashSet<Id>,
+    evidence: &super::snapshot::LocalEvidence,
     deadline: &mut Deadline,
 ) -> Option<super::snapshot::Shown> {
     if st.cfg.recall.snapshot_tokens == 0 {
@@ -2183,6 +2215,7 @@ async fn snapshot_part(
         now: zam_store::time::now(),
         cfg: &st.cfg.recall,
         skip_task_line,
+        evidence,
     };
     match deadline.step(super::snapshot::last_state(q)).await? {
         Ok(v) => v,
@@ -2205,6 +2238,7 @@ async fn handoff_part(
     session: Option<&str>,
     shown_snapshot: Option<&str>,
     user: Id,
+    evidence: &super::snapshot::LocalEvidence,
     deadline: &mut Deadline,
 ) -> Option<handoff::Handoff> {
     if st.cfg.recall.handoff_tokens == 0 {
@@ -2226,9 +2260,81 @@ async fn handoff_part(
         spaces,
         session,
         shown_snapshot,
+        evidence,
         deadline,
     )
     .await
+}
+
+/// Свидетельство живости клиента той же машины (M8.10 §7 п. 6, поле `local_sessions`): только
+/// `session_start` в решении запроса. Просматриваются первые [`LOCAL_SCAN_MAX`] id (`live`,
+/// затем `gone`; повтор и пустой id — пропуск), из них принимаются сессии базы пользователя
+/// запроса `user` с решением запроса — первые [`LOCAL_SESSIONS_MAX`] по порядку; прочее молча
+/// отбрасывается. База недоступна, сбой чтения (WARN), срок сбора вышел — пустое свидетельство
+/// (прежнее правило).
+async fn local_evidence(
+    st: &AppState,
+    req: &RecallReq,
+    headers: &HeaderMap,
+    targets: &[SearchTarget],
+    user: Id,
+    deadline: &mut Deadline,
+) -> super::snapshot::LocalEvidence {
+    let mut ev = super::snapshot::LocalEvidence::default();
+    let Some(ls) = req
+        .local_sessions
+        .as_ref()
+        .filter(|_| req.event == Event::SessionStart)
+    else {
+        return ev;
+    };
+    let mut raw: Vec<(&str, bool)> = Vec::new();
+    let all = ls.live.iter().map(|i| (i, true));
+    for (id, live) in all.chain(ls.gone.iter().map(|i| (i, false))) {
+        if raw.len() >= LOCAL_SCAN_MAX {
+            break;
+        }
+        if !id.is_empty() && !raw.iter().any(|(x, _)| x == id) {
+            raw.push((id.as_str(), live));
+        }
+    }
+    if raw.is_empty() {
+        return ev;
+    }
+    let Some(guid) = scoped_solution(targets, req, headers) else {
+        return ev;
+    };
+    let own = match st.users.get(user).await {
+        Ok(db) => db,
+        Err(e) => {
+            tracing::warn!(error = %e, "recall: база сессий для local_sessions недоступна");
+            return ev;
+        }
+    };
+    let ids: Vec<String> = raw.iter().map(|(i, _)| i.to_string()).collect();
+    let known = match deadline
+        .step(zam_store::sessions_in_solution(&own, guid.as_str(), &ids))
+        .await
+    {
+        Some(Ok(v)) => v,
+        Some(Err(e)) => {
+            tracing::warn!(error = %e, "recall: сессии local_sessions не прочитаны");
+            return ev;
+        }
+        None => return ev,
+    };
+    for (id, live) in raw
+        .into_iter()
+        .filter(|(id, _)| known.contains(*id))
+        .take(LOCAL_SESSIONS_MAX)
+    {
+        if live {
+            ev.live.insert(id.to_string());
+        } else {
+            ev.gone.insert(id.to_string());
+        }
+    }
+    ev
 }
 
 /// Мест ловушек Knowledge среди первых `entries` мест раздела ловушек (M6.6 §4.1, решение

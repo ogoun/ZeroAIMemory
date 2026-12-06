@@ -33,7 +33,7 @@
 //!   ([`add_token_counts`]);
 //! - срок хранения — [`gc_sessions`]: сессии без обращений дольше срока удаляются вместе с
 //!   выданным им, учётом и снимком (воркер обслуживания сервера, раз в сутки, 30 дней).
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use jiff::Timestamp;
 use rusqlite::{OptionalExtension, params};
@@ -382,6 +382,35 @@ pub async fn tree_last_seen(
             Ok((r.get(0)?, ts_at(r, 1)?))
         })?;
         Ok(rows.collect::<Result<HashMap<_, _>, _>>()?)
+    })
+    .await
+}
+
+/// Сессии из `ids`, которые есть в этой базе и принадлежат решению `solution` (M8.10 §7 п. 6:
+/// свидетельство живости клиента принимается только о сессиях пользователя запроса в решении
+/// запроса). Повторы `ids` не мешают; пусто — пустой ответ без обращения к базе.
+pub async fn sessions_in_solution(
+    db: &Db,
+    solution: &str,
+    ids: &[String],
+) -> Result<HashSet<String>, StoreError> {
+    if ids.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let sql = format!(
+        "SELECT id FROM sessions WHERE solution_guid = ?1 AND id IN ({list})",
+        list = (2..ids.len() + 2)
+            .map(|i| format!("?{i}"))
+            .collect::<Vec<_>>()
+            .join(", "),
+    );
+    let mut params: Vec<String> = Vec::with_capacity(ids.len() + 1);
+    params.push(solution.to_string());
+    params.extend(ids.iter().cloned());
+    db.read(move |c| {
+        let mut st = c.prepare(&sql)?;
+        let rows = st.query_map(rusqlite::params_from_iter(params), |r| r.get(0))?;
+        Ok(rows.collect::<Result<HashSet<String>, _>>()?)
     })
     .await
 }

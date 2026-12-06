@@ -234,7 +234,9 @@ pub async fn digest_snapshots(
 }
 
 /// Писала ли в память после `after` другая сессия решения `solution` — не `session` и не её
-/// субагент (`parent_id`): `memory_writes > 0` и `last_seen_at > after` (§8а, признак (а)).
+/// потомок любой глубины по `parent_id` (субагенты и их субагенты, как [`crate::tree_last_seen`];
+/// M8.10, наблюдение рецензии T11): `memory_writes > 0` и `last_seen_at > after` (§8а, признак
+/// (а)). Самоссылка и цикл `parent_id` не зацикливают (`UNION`).
 pub async fn writes_after(
     db: &Db,
     solution: &str,
@@ -244,8 +246,13 @@ pub async fn writes_after(
     let (solution, session, after) = (solution.to_string(), session.to_string(), fmt_ts(after));
     db.read(move |c| {
         Ok(c.query_row(
-            "SELECT 1 FROM sessions
-             WHERE solution_guid = ?1 AND id <> ?2 AND coalesce(parent_id, '') <> ?2
+            "WITH RECURSIVE tree(id) AS (
+               SELECT ?2
+               UNION
+               SELECT s.id FROM sessions s JOIN tree t ON s.parent_id = t.id
+             )
+             SELECT 1 FROM sessions
+             WHERE solution_guid = ?1 AND id NOT IN (SELECT id FROM tree)
                AND memory_writes > 0 AND last_seen_at > ?3
              LIMIT 1",
             params![solution, session, after],

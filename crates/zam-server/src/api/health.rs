@@ -123,6 +123,9 @@ pub const FEATURES: &[&str] = &[
     // M8.10 §8: счётчик всех провалов прогона проверки памяти — `metrics.fail_counts`, поле
     // `fail_counts` у `GET /check/status`
     "check_fail_counts",
+    // M8.10 §7 п. 6: `POST /recall` `session_start` — поле `local_sessions {live, gone}`, живость
+    // сессии по процессу агента на машине клиента
+    "snapshot_local_live",
 ];
 
 /// Версии компонентов, которые узнаются один раз при старте (`AppState::components`).

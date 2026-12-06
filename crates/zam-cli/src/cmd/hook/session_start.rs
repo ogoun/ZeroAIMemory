@@ -90,6 +90,11 @@
 //! первой строкой дайджеста. После дайджеста (и запуска синхронизации карты) — запуск
 //! `zam update --background`, если сервер в ответах этого хука новее своей версии
 //! ([`crate::cmd::update::auto::maybe_spawn`]; ≤ 10 мс, хук его не ждёт).
+//! M8.10 §7 п. 6: тело `/recall` несёт `local_sessions {live, gone}` — живость сессий проекта по
+//! процессам агента этой машины ([`binding::local_sessions`]: привязки `agent-<pid>.json` и
+//! снимок процессов, срок сбора [`binding::LOCAL_COLLECT`] — 50 мс; не успели — поля нет; своя
+//! сессия — не в списках); только с сессией и решением проекта. Поле уходит и в отложенный
+//! `/recall` ([`late`]).
 //! M8.10 §4.3: у Kimi Code до запросов — версия Kimi ([`super::kimi_version::decide`]: проба
 //! `kimi --version` только при заданном пороге и смене бинарника, строка решения в `hooks.log`
 //! раз за сессию);
@@ -434,6 +439,12 @@ fn digest_net(
         && s.client.get(Flag::Recovery) == Some(false);
     // версия блока инструкции в файле агента (R2; M8.7 §4.5 — и для сообщения человеку)
     let local_block = block_version(&env.cwd, &env.root, env.agent);
+    // живость сессий проекта по процессам агента этой машины (M8.10 §7 п. 6): срок сбора — 50 мс
+    // вместе со снимком процессов, не успели — поля нет
+    let local_live = session.filter(|_| solution.is_some()).and_then(|id| {
+        let until = std::time::Instant::now() + binding::local_collect();
+        binding::local_sessions(&env.root, id, &super::procs::snapshot(), until)
+    });
     // тело `/recall` — и для доставки с опозданием (M8.7 §2.4)
     let recall_body = {
         let mut body = json!({
@@ -461,6 +472,9 @@ fn digest_net(
         }
         if let Some(v) = local_block {
             body["agent_block_version"] = json!(v);
+        }
+        if let Some(l) = &local_live {
+            body["local_sessions"] = json!(l);
         }
         body
     };

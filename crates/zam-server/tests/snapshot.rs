@@ -3,7 +3,8 @@
 //! сессией, показ «последнего известного состояния» в дайджесте и пакете восстановления
 //! (только оборванная сессия — не завершённая и не живая по `last_seen_at`, условие «давно не
 //! обновлялась», признаки «работа продолжилась», квоты частей, выключатель, детерминизм).
-//! M8.10 §7 пп. 3–5: липкий `task_id`, живость по субагентам, перебор до трёх снимков.
+//! M8.10 §7 пп. 3–6: липкий `task_id`, живость по субагентам, перебор до трёх снимков, живость
+//! по процессу агента на машине клиента (`local_sessions`).
 //!
 //! Все тесты файла замораживают часы (`freeze_now` держит блокировку тестовых точек): часы общие
 //! для процесса, и сроки (живость 10 мин, давность 30 мин, срок захвата) задаются ими. Повторный
@@ -2078,4 +2079,209 @@ async fn live_latest_skipped_for_older_broken() {
         ),
         "{sec}"
     );
+}
+
+// ---- живость по процессу агента (M8.10 §7 п. 6) ----
+
+/// Дайджест старта сессии `session` в решении `G` со свидетельством клиента `local_sessions`.
+async fn digest_local(a: &Api, session: &str, local: Value) -> String {
+    recall(
+        a,
+        session,
+        json!({"event": "session_start", "solution": G, "local_sessions": local}),
+    )
+    .await
+}
+
+/// M8.10 §7 п. 6: процесс агента сессии снимка на машине клиента жив (`local_sessions.live`) —
+/// раздела «Последнее известное состояние» нет при любом молчании (A молчит 30 мин), в «Прошлой
+/// работе» — «идёт»; без поля та же сессия — оборванная по правилу 10 мин.
+#[tokio::test]
+async fn digest_hides_local_live_session() {
+    let a = world("local-live", |_| {}).await;
+    abandoned(&a).await;
+    {
+        let _c = at("09:30");
+        touch(&a, "A").await;
+    }
+    let _c = at("10:00");
+    let text = digest_local(&a, "B", json!({"live": ["A"]})).await;
+    assert!(section(&text).is_none(), "процесс агента A жив: {text}");
+    assert!(text.contains("(claude-code, идёт):"), "{text}");
+    let text = digest(&a, "B").await;
+    assert!(section(&text).is_some(), "без поля — молчит 30 мин: {text}");
+    assert!(text.contains("(claude-code, оборвана):"), "{text}");
+}
+
+/// M8.10 §7 п. 6: процесс агента сессии завершился (`local_sessions.gone`) — сессия оборвана
+/// сразу, хотя обращалась минуту назад: раздел есть, в «Прошлой работе» — «оборвана»; без поля —
+/// живая по правилу 10 мин.
+#[tokio::test]
+async fn digest_shows_gone_session_within_live_min() {
+    let a = world("local-gone", |_| {}).await;
+    abandoned(&a).await;
+    {
+        let _c = at("09:59");
+        touch(&a, "A").await;
+    }
+    let _c = at("10:00");
+    let text = digest(&a, "B").await;
+    assert!(
+        section(&text).is_none(),
+        "без поля — обращалась минуту назад: {text}"
+    );
+    assert!(text.contains("(claude-code, идёт):"), "{text}");
+    let text = digest_local(&a, "B", json!({"gone": ["A"]})).await;
+    let sec = section(&text).unwrap_or_else(|| panic!("процесс агента A завершился: {text}"));
+    assert!(sec.contains("КОНСПЕКТ-МАРКЕР"), "{sec}");
+    assert!(text.contains("(claude-code, оборвана):"), "{text}");
+}
+
+/// M8.10 §7 п. 6: id, которых нет среди сессий пользователя запроса в решении запроса (сессия
+/// другого пользователя, сессия без решения, сессия другого решения, неизвестный и пустой id),
+/// молча отбрасываются и не занимают мест предела: A после семнадцати чужих принята — раздела
+/// нет; без A — раздел есть.
+#[tokio::test]
+async fn local_sessions_foreign_ids_ignored() {
+    let a = world("local-foreign", |_| {}).await;
+    abandoned(&a).await;
+    {
+        let _c = at("09:10");
+        let (_, boris) = a.new_user("Борис").await;
+        let r = a
+            .tok(
+                &boris,
+                Method::POST,
+                "/api/v1/sessions",
+                Some(json!({"id": "F", "agent": "claude-code"})),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+        register(&a, "N", false, None).await;
+        let other = "0192f1c4-7a1e-7c3b-9a55-2b1f6f0d9e19";
+        let r = a
+            .t(
+                Method::POST,
+                "/api/v1/solutions",
+                Some(json!({"agent_solution_id": other, "name": "Другое"})),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+        let r = a
+            .t(
+                Method::POST,
+                "/api/v1/sessions",
+                Some(json!({"id": "H", "agent": "claude-code", "solution": other})),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    }
+    let mut live: Vec<String> = ["F", "N", "H", "нет-такой", ""].map(String::from).to_vec();
+    live.extend((1..=12).map(|n| format!("u{n:02}")));
+    live.push("A".into());
+    assert_eq!(live.len(), 18);
+    let _c = at("10:00");
+    let text = digest_local(&a, "B", json!({"live": live})).await;
+    assert!(section(&text).is_none(), "чужие id не в счёт: {text}");
+    // для сравнения: без A — раздел есть
+    live.pop();
+    let text = digest_local(&a, "B", json!({"live": live})).await;
+    assert!(section(&text).is_some(), "{text}");
+}
+
+/// M8.10 §7 п. 6: принимаются первые 16 сессий свидетельства (`live`, затем `gone`; повтор — по
+/// первому): A семнадцатой не принята — раздел есть; повтор не занимает места — A шестнадцатой
+/// принята; в `gone` после шестнадцати `live` — не принята (A обращалась минуту назад — живая).
+#[tokio::test]
+async fn local_sessions_limit_16() {
+    let a = world("local-limit", |_| {}).await;
+    abandoned(&a).await;
+    let ids: Vec<String> = (1..=16).map(|n| format!("S{n:02}")).collect();
+    {
+        let _c = at("09:10");
+        for id in &ids {
+            register(&a, id, true, None).await;
+        }
+    }
+    {
+        let _c = at("10:00");
+        let mut live = ids.clone();
+        live.push("A".into());
+        let text = digest_local(&a, "B", json!({"live": live})).await;
+        assert!(section(&text).is_some(), "A — семнадцатая: {text}");
+        let mut live = ids[..15].to_vec();
+        live.push("S01".into());
+        live.push("A".into());
+        let text = digest_local(&a, "B", json!({"live": live})).await;
+        assert!(
+            section(&text).is_none(),
+            "повтор не в счёт, A — шестнадцатая: {text}"
+        );
+    }
+    {
+        let _c = at("10:29");
+        touch(&a, "A").await;
+    }
+    let _c = at("10:30");
+    let text = digest_local(&a, "B", json!({"live": ids, "gone": ["A"]})).await;
+    assert!(
+        section(&text).is_none(),
+        "A в gone семнадцатой — правило 10 мин: {text}"
+    );
+    let text = digest_local(&a, "B", json!({"gone": ["A"]})).await;
+    assert!(section(&text).is_some(), "{text}");
+}
+
+/// M8.10 §7 п. 6: клиент без поля, пустые списки, списки без сессии снимка и поле у события не
+/// `session_start` (пакет восстановления) — прежнее правило 10 мин: A обращалась 5 мин назад —
+/// живая, молчит 11 мин — оборванная; поле не того вида — 400.
+#[tokio::test]
+async fn old_client_rule_unchanged() {
+    let a = world("local-old", |_| {}).await;
+    abandoned(&a).await;
+    {
+        let _c = at("09:55");
+        touch(&a, "A").await;
+    }
+    let bodies = [
+        json!({"event": "session_start", "solution": G}),
+        json!({"event": "session_start", "solution": G, "local_sessions": {}}),
+        json!({"event": "session_start", "solution": G,
+               "local_sessions": {"live": [], "gone": []}}),
+        json!({"event": "session_start", "solution": G,
+               "local_sessions": {"live": ["X"], "gone": ["Y"]}}),
+    ];
+    {
+        let _c = at("10:00");
+        for b in &bodies {
+            let text = recall(&a, "B", b.clone()).await;
+            assert!(section(&text).is_none(), "{b}: {text}");
+            assert!(text.contains("(claude-code, идёт):"), "{b}: {text}");
+        }
+        // пакет восстановления: свидетельство не действует и на «Прошлую работу»
+        let text = recall(
+            &a,
+            "B",
+            json!({"event": "recovery", "solution": G, "local_sessions": {"gone": ["A"]}}),
+        )
+        .await;
+        assert!(text.contains("(claude-code, идёт):"), "{text}");
+    }
+    {
+        let _c = at("10:06");
+        for b in &bodies {
+            let text = recall(&a, "B", b.clone()).await;
+            assert!(section(&text).is_some(), "{b}: {text}");
+        }
+    }
+    let r = a
+        .tok_h(
+            &a.token,
+            Method::POST,
+            RECALL,
+            Some(json!({"event": "session_start", "solution": G, "local_sessions": "A"})),
+            &[("x-zam-session", "B")],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
 }

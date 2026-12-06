@@ -2,7 +2,8 @@
 //! сессии (`startup`, `clear`), пакет восстановления (`compact`, `event: recovery`); не после
 //! `resume`; состав (запросы, записи, задачи, ошибки, файлы), маска секретов, окно часов, бюджет,
 //! предел канала Kimi Code с препроцессингом (3000 байт), контрольная группа A/B, выключатель;
-//! состояние «идёт» по живости сессии и её субагентов (M8.10 §7 п. 4).
+//! состояние «идёт» по живости сессии и её субагентов (M8.10 §7 п. 4) и по свидетельству клиента
+//! той же машины (`local_sessions`, M8.10 §7 п. 6).
 //!
 //! Тесты замораживают часы (`freeze_now`): окно раздела и живость сессий считаются от них.
 mod common;
@@ -430,4 +431,55 @@ async fn live_subagent_shows_running() {
         s.contains("Сессия 2026-11-30 08:00 UTC (claude-code, оборвана):"),
         "{s}"
     );
+}
+
+/// M8.10 §7 п. 6: подпись «идёт/оборвана» учитывает свидетельство клиента той же машины
+/// (`local_sessions` у `session_start`) и у сессии без снимка: процесс агента жив — «идёт» при
+/// молчании 2 ч, завершился — «оборвана» через 2 мин после обращения; без поля — правило 10 мин.
+#[tokio::test]
+async fn local_sessions_label() {
+    let a = world("local", |_| {}).await;
+    {
+        let _c = at("08:00");
+        register(&a, "main").await;
+        write(
+            &a,
+            "main",
+            json!({"kind": "changelog", "title": "Начат разбор", "data": {"kind": "feat"}}),
+        )
+        .await;
+    }
+    let with =
+        |local: Value| json!({"event": "session_start", "solution": G, "local_sessions": local});
+    {
+        let _c = at("10:00");
+        let v = recall_json(&a, "fresh", with(json!({"live": ["main"]}))).await;
+        let text = v["text"].as_str().unwrap();
+        let s = section(text).unwrap_or_else(|| panic!("нет раздела: {text}"));
+        assert!(
+            s.contains("(claude-code, идёт):"),
+            "процесс агента жив: {s}"
+        );
+        let s = section(&start(&a, "fresh", None).await).unwrap();
+        assert!(s.contains("(claude-code, оборвана):"), "без поля: {s}");
+    }
+    {
+        let _c = at("10:10");
+        write(
+            &a,
+            "main",
+            json!({"kind": "changelog", "title": "Продолжен разбор", "data": {"kind": "feat"}}),
+        )
+        .await;
+    }
+    let _c = at("10:12");
+    let v = recall_json(&a, "fresh", with(json!({"gone": ["main"]}))).await;
+    let text = v["text"].as_str().unwrap();
+    let s = section(text).unwrap_or_else(|| panic!("нет раздела: {text}"));
+    assert!(
+        s.contains("(claude-code, оборвана):"),
+        "процесс агента завершился: {s}"
+    );
+    let s = section(&start(&a, "fresh", None).await).unwrap();
+    assert!(s.contains("(claude-code, идёт):"), "без поля: {s}");
 }

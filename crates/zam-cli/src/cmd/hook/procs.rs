@@ -13,6 +13,13 @@
 //!   — `QueryFullProcessImageNameW`, Linux — `/proc/<pid>/exe`; файл exe заменён или удалён после
 //!   запуска (Linux дописывает к цели ` (deleted)`) — суффикс срезается ([`strip_deleted`]): имя
 //!   процесса не меняется от обновления бинарника (M8.10, хвост задачи 9).
+//! - Живость сессии по процессу агента (M8.10 §7 п. 6): [`snapshot`] — все процессы машины,
+//!   [`info`] — один (агент привязки): [`ProcInfo`] — pid, имя и время создания. Имя — базовое имя
+//!   файла из [`exe_of`] ([`exe_name`]) и у привязки, и у сверки (Ruling F6: `comm` Linux усечён до
+//!   15 символов — смешение источников дало бы ложное «оборвана»); время создания
+//!   ([`started_at`]) — Windows `GetProcessTimes`, Linux — поле 22 `/proc/<pid>/stat` и `btime`
+//!   из `/proc/stat`. Завершившийся процесс (Windows — код выхода есть, Linux — зомби) в снимок не
+//!   идёт. Юнит-тесты (и фича `test-hooks`) — подмена списка (`set_fake_processes`, на поток).
 //!
 //! Здесь же — запуск фоновых процессов, которых хук не ждёт: [`detach`] и [`spawn_detached`].
 
@@ -59,6 +66,92 @@ fn strip_deleted(p: std::path::PathBuf) -> std::path::PathBuf {
     cut.map_or(p, std::path::PathBuf::from)
 }
 
+/// Имя процесса для «тот же процесс» (M8.10 §7 п. 6, Ruling F6): базовое имя файла пути exe
+/// ([`exe_of`]) по правилу [`norm_name`]; нет имени файла — `None`.
+pub fn exe_name(exe: &std::path::Path) -> Option<String> {
+    exe.file_name().map(|n| norm_name(&n.to_string_lossy()))
+}
+
+/// Процесс для живости сессии (M8.10 §7 п. 6): pid, имя ([`exe_name`] пути [`exe_of`]) и время
+/// создания (мс от эпохи, [`started_at`]); не прочиталось (нет прав, процесс другого
+/// пользователя) — `None`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcInfo {
+    pub pid: u32,
+    pub name: Option<String>,
+    pub started_at: Option<u64>,
+}
+
+/// Время создания процесса `pid`, мс от эпохи (M8.10 §7 п. 6): Windows — `GetProcessTimes`, Linux
+/// — поле 22 `/proc/<pid>/stat` (тики от загрузки) и `btime` из `/proc/stat` (точность `btime` —
+/// секунда, сверка — с допуском); процесса нет, он завершился, нет прав, прочие ОС — `None`.
+pub fn started_at(pid: u32) -> Option<u64> {
+    os::started_at(pid)
+}
+
+/// Процесс `pid` для привязки ([`ProcInfo`]: [`exe_of`] → [`exe_name`] и [`started_at`]; подмена
+/// — `set_fake_processes`); не прочиталось (нет прав, процесс завершился) — поле `None`.
+pub fn info(pid: u32) -> ProcInfo {
+    #[cfg(any(test, feature = "test-hooks"))]
+    if let Some(v) = FAKE_PROCS.with(|f| f.borrow().clone()) {
+        return v.into_iter().find(|p| p.pid == pid).unwrap_or(ProcInfo {
+            pid,
+            name: None,
+            started_at: None,
+        });
+    }
+    ProcInfo {
+        pid,
+        name: exe_of(pid).as_deref().and_then(exe_name),
+        started_at: started_at(pid),
+    }
+}
+
+/// Все живые процессы машины ([`ProcInfo`]; подмена — `set_fake_processes`). Сбой и прочие ОС —
+/// пустой список (живость по процессу тогда не свидетельствует, M8.10 §7 п. 6).
+pub fn snapshot() -> Vec<ProcInfo> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    if let Some(v) = FAKE_PROCS.with(|f| f.borrow().clone()) {
+        return v;
+    }
+    os::snapshot()
+}
+
+/// Время создания по FILETIME Windows (`high`, `low`: 100 нс от 1601-01-01) — мс от эпохи Unix;
+/// раньше эпохи — `None`.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn filetime_ms(high: u32, low: u32) -> Option<u64> {
+    /// 1601-01-01 → 1970-01-01, в единицах 100 нс.
+    const EPOCH_DIFF: u64 = 116_444_736_000_000_000;
+    ((u64::from(high) << 32) | u64::from(low))
+        .checked_sub(EPOCH_DIFF)
+        .map(|t| t / 10_000)
+}
+
+/// Тиков `/proc` в секунду (`USER_HZ`): 100 на всех архитектурах сборки `zam` (x86_64, aarch64) —
+/// ABI `/proc` от `CONFIG_HZ` ядра не зависит.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const USER_HZ: u64 = 100;
+
+/// `/proc/<pid>/stat` → состояние (поле 3) и время старта в тиках от загрузки (поле 22); `comm`
+/// (поле 2) может содержать пробелы и скобки — поля считаются от последней `)`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_stat_start(s: &str) -> Option<(char, u64)> {
+    let close = s.rfind(')')?;
+    let rest: Vec<&str> = s.get(close + 1..)?.split_whitespace().collect();
+    let state = rest.first()?.chars().next()?;
+    // после `comm` первым идёт поле 3: поле 22 — девятнадцатое за ним
+    let ticks = rest.get(19)?.parse().ok()?;
+    Some((state, ticks))
+}
+
+/// `btime` (секунды от эпохи — момент загрузки) из `/proc/stat`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_btime(s: &str) -> Option<u64> {
+    s.lines()
+        .find_map(|l| l.strip_prefix("btime ")?.trim().parse().ok())
+}
+
 /// Имена процессов агента (без расширения, нижний регистр): Codex, Claude Code (родной
 /// бинарник и Node.js), Kimi Code (`kimi.exe` 2.7.3 — родной бинарник, M8).
 pub const AGENT_PROC_NAMES: [&str; 4] = ["codex", "claude", "node", "kimi"];
@@ -90,6 +183,20 @@ thread_local! {
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn set_fake_ancestors(v: Vec<Proc>) {
     FAKE.with(|f| *f.borrow_mut() = Some(v));
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+thread_local! {
+    static FAKE_PROCS: std::cell::RefCell<Option<Vec<ProcInfo>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Подменяет процессы машины для [`snapshot`] и [`info`] в текущем потоке (юнит-тесты и фича
+/// `test-hooks`, M8.10 §7 п. 6).
+#[cfg(any(test, feature = "test-hooks"))]
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn set_fake_processes(v: Vec<ProcInfo>) {
+    FAKE_PROCS.with(|f| *f.borrow_mut() = Some(v));
 }
 
 /// Готовит команду к запуску **отсоединённым** процессом, которого хук не ждёт (M5.6 §5 —
@@ -205,19 +312,19 @@ fn walk(start: u32, max: usize, parent_of: impl Fn(u32) -> Option<(u32, String)>
 mod os {
     use std::collections::HashMap;
 
-    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
         TH32CS_SNAPPROCESS,
     };
 
     pub fn ancestors(me: u32, max: usize) -> Vec<super::Proc> {
-        let table = snapshot();
+        let table = table();
         super::walk(me, max, |pid| table.get(&pid).cloned())
     }
 
     /// Все процессы: pid → (ppid, имя файла). Сбой — пустая таблица.
-    fn snapshot() -> HashMap<u32, (u32, String)> {
+    fn table() -> HashMap<u32, (u32, String)> {
         let mut out = HashMap::new();
         // SAFETY: снимок закрывается ниже; `PROCESSENTRY32W` — POD с заданным `dwSize`.
         unsafe {
@@ -244,27 +351,122 @@ mod os {
         out
     }
 
+    /// Дескриптор процесса `pid` с правом `PROCESS_QUERY_LIMITED_INFORMATION` (его дают и
+    /// процессам с повышенными правами того же пользователя); закрывается при drop.
+    struct Handle(HANDLE);
+
+    impl Handle {
+        fn open(pid: u32) -> Option<Handle> {
+            use windows::Win32::System::Threading::{
+                OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+            };
+            // SAFETY: аргументы — значения; дескриптор закрывает `Drop` ровно один раз.
+            unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
+                .ok()
+                .map(Handle)
+        }
+
+        /// Путь exe (`QueryFullProcessImageNameW`, путь Win32); сбой — `None`. Сначала буфер
+        /// на 1024 символа (снимок всех процессов — без сотен больших выделений), не хватило —
+        /// на длинный путь (`\\?\`, до 32 767 символов).
+        fn image(&self) -> Option<std::path::PathBuf> {
+            self.image_in(1024).or_else(|| self.image_in(32_768))
+        }
+
+        fn image_in(&self, cap: usize) -> Option<std::path::PathBuf> {
+            use windows::Win32::System::Threading::{
+                PROCESS_NAME_WIN32, QueryFullProcessImageNameW,
+            };
+            use windows::core::PWSTR;
+            let mut buf = vec![0u16; cap];
+            let mut len = buf.len() as u32;
+            // SAFETY: буфер на `len` u16; Windows пишет не больше и возвращает длину без нуля.
+            unsafe {
+                QueryFullProcessImageNameW(
+                    self.0,
+                    PROCESS_NAME_WIN32,
+                    PWSTR(buf.as_mut_ptr()),
+                    &mut len,
+                )
+            }
+            .ok()?;
+            let len = (len as usize).min(buf.len());
+            (len > 0).then(|| String::from_utf16_lossy(&buf[..len]).into())
+        }
+
+        /// Процесс завершился: код выхода есть (не `STILL_ACTIVE`). Код не прочитался — не
+        /// завершился (решает снимок ToolHelp, где процесс есть).
+        fn exited(&self) -> bool {
+            use windows::Win32::Foundation::STILL_ACTIVE;
+            use windows::Win32::System::Threading::GetExitCodeProcess;
+            let mut code = 0u32;
+            // SAFETY: дескриптор открыт; `code` — u32 на стеке.
+            unsafe { GetExitCodeProcess(self.0, &mut code) }.is_ok()
+                && code != STILL_ACTIVE.0 as u32
+        }
+
+        /// Время создания, мс от эпохи (`GetProcessTimes`); сбой — `None`.
+        fn created(&self) -> Option<u64> {
+            use windows::Win32::Foundation::FILETIME;
+            use windows::Win32::System::Threading::GetProcessTimes;
+            let (mut c, mut e, mut k, mut u) = (
+                FILETIME::default(),
+                FILETIME::default(),
+                FILETIME::default(),
+                FILETIME::default(),
+            );
+            // SAFETY: дескриптор открыт; четыре FILETIME на стеке.
+            unsafe { GetProcessTimes(self.0, &mut c, &mut e, &mut k, &mut u) }.ok()?;
+            super::filetime_ms(c.dwHighDateTime, c.dwLowDateTime)
+        }
+    }
+
+    impl Drop for Handle {
+        fn drop(&mut self) {
+            // SAFETY: дескриптор получен из `OpenProcess` и закрывается один раз.
+            let _ = unsafe { CloseHandle(self.0) };
+        }
+    }
+
     /// Путь exe процесса `pid` (`QueryFullProcessImageNameW`, путь Win32); сбой — `None`.
     pub fn exe_of(pid: u32) -> Option<std::path::PathBuf> {
-        use windows::Win32::System::Threading::{
-            OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-            QueryFullProcessImageNameW,
+        Handle::open(pid)?.image()
+    }
+
+    /// Время создания процесса `pid`; завершился или сбой — `None`.
+    pub fn started_at(pid: u32) -> Option<u64> {
+        let h = Handle::open(pid)?;
+        if h.exited() {
+            return None;
+        }
+        h.created()
+    }
+
+    /// Процесс `pid` для снимка (один дескриптор на процесс): завершился — `None`; не открылся
+    /// (нет прав, процесс успел выйти) — поля `None` (сверка его не решает).
+    fn info(pid: u32) -> Option<super::ProcInfo> {
+        let Some(h) = Handle::open(pid) else {
+            return Some(super::ProcInfo {
+                pid,
+                name: None,
+                started_at: None,
+            });
         };
-        use windows::core::PWSTR;
-        // SAFETY: аргументы — значения; дескриптор закрывается ниже ровно один раз.
-        let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
-        // длинные пути (`\\?\`) — до 32 767 символов
-        let mut buf = vec![0u16; 32_768];
-        let mut len = buf.len() as u32;
-        // SAFETY: буфер на `len` u16; Windows пишет не больше и возвращает длину без нуля.
-        let r = unsafe {
-            QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len)
-        };
-        // SAFETY: дескриптор получен из `OpenProcess` выше и больше не используется.
-        let _ = unsafe { CloseHandle(h) };
-        r.ok()?;
-        let len = (len as usize).min(buf.len());
-        (len > 0).then(|| String::from_utf16_lossy(&buf[..len]).into())
+        if h.exited() {
+            return None;
+        }
+        Some(super::ProcInfo {
+            pid,
+            name: h.image().as_deref().and_then(super::exe_name),
+            started_at: h.created(),
+        })
+    }
+
+    /// Все живые процессы (pid — из снимка ToolHelp, имя и время — [`info`]); сбой — пусто.
+    pub fn snapshot() -> Vec<super::ProcInfo> {
+        let mut pids: Vec<u32> = table().into_keys().filter(|p| *p != 0).collect();
+        pids.sort_unstable();
+        pids.into_iter().filter_map(info).collect()
     }
 }
 
@@ -283,6 +485,52 @@ mod os {
             .ok()
             .map(super::strip_deleted)
     }
+
+    /// Момент загрузки, мс от эпохи (`btime` из `/proc/stat`).
+    fn boot_ms() -> Option<u64> {
+        let s = std::fs::read_to_string("/proc/stat").ok()?;
+        super::parse_btime(&s)?.checked_mul(1000)
+    }
+
+    /// `/proc/<pid>/stat`: процесса нет, зомби (`Z`) или мёртвый (`X`) — `None`; иначе время
+    /// создания, мс от эпохи (`boot` неизвестен — `None`).
+    fn alive_start(pid: u32, boot: Option<u64>) -> Option<Option<u64>> {
+        let s = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let (state, ticks) = super::parse_stat_start(&s)?;
+        if matches!(state, 'Z' | 'X') {
+            return None;
+        }
+        Some(boot.and_then(|b| b.checked_add(ticks.checked_mul(1000)? / super::USER_HZ)))
+    }
+
+    pub fn started_at(pid: u32) -> Option<u64> {
+        alive_start(pid, boot_ms())?
+    }
+
+    /// Процесс `pid` с моментом загрузки `boot`: `/proc/<pid>/stat` не прочитался (процесса нет)
+    /// или он завершился — `None`; путь exe закрыт (процесс другого пользователя) — `name: None`.
+    fn info_at(pid: u32, boot: Option<u64>) -> Option<super::ProcInfo> {
+        let started_at = alive_start(pid, boot)?;
+        Some(super::ProcInfo {
+            pid,
+            name: exe_of(pid).as_deref().and_then(super::exe_name),
+            started_at,
+        })
+    }
+
+    /// Все живые процессы по каталогам `/proc/<pid>`; `/proc` не читается — пусто.
+    pub fn snapshot() -> Vec<super::ProcInfo> {
+        let boot = boot_ms();
+        let Ok(dir) = std::fs::read_dir("/proc") else {
+            return Vec::new();
+        };
+        let mut out: Vec<super::ProcInfo> = dir
+            .filter_map(|e| e.ok()?.file_name().to_str()?.parse::<u32>().ok())
+            .filter_map(|pid| info_at(pid, boot))
+            .collect();
+        out.sort_unstable_by_key(|p| p.pid);
+        out
+    }
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
@@ -293,6 +541,14 @@ mod os {
 
     pub fn exe_of(_pid: u32) -> Option<std::path::PathBuf> {
         None
+    }
+
+    pub fn started_at(_pid: u32) -> Option<u64> {
+        None
+    }
+
+    pub fn snapshot() -> Vec<super::ProcInfo> {
+        Vec::new()
     }
 }
 
@@ -395,11 +651,97 @@ mod tests {
             PathBuf::from("/x/kimi (deleted)")
         );
         assert_eq!(s(" (deleted)"), PathBuf::from(" (deleted)"));
-        let kimi = s("/usr/bin/Kimi (deleted)");
         assert_eq!(
-            kimi.file_name().map(|n| norm_name(&n.to_string_lossy())),
-            Some("kimi".to_string())
+            exe_name(&s("/usr/bin/Kimi (deleted)")).as_deref(),
+            Some("kimi")
         );
+    }
+
+    /// Имя процесса для живости — базовое имя пути без усечения (Ruling F6).
+    #[test]
+    fn exe_name_full_basename() {
+        use std::path::Path;
+        assert_eq!(
+            exe_name(Path::new("/opt/codex/codex-x86_64-unknown-linux-musl")).as_deref(),
+            Some("codex-x86_64-unknown-linux-musl")
+        );
+        assert_eq!(
+            exe_name(Path::new("/opt/x/Codex.EXE")).as_deref(),
+            Some("codex")
+        );
+        assert_eq!(exe_name(Path::new("/")), None);
+    }
+
+    /// Разбор `/proc/<pid>/stat` (состояние, поле 22) и `btime`; FILETIME → мс эпохи.
+    #[test]
+    fn stat_start_btime_filetime() {
+        // поля 3..: S ppid pgrp session tty tpgid flags minflt cminflt majflt cmajflt utime
+        // stime cutime cstime priority nice threads itrealvalue starttime(22) vsize …
+        let stat = "77 (my (odd) proc) S 1 77 77 0 -1 4194560 10 0 0 0 1 2 0 0 20 0 1 0 \
+                    123456 1000 50";
+        assert_eq!(parse_stat_start(stat), Some(('S', 123_456)));
+        assert_eq!(
+            parse_stat_start("9 (z) Z 1 9 9 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 42 0 0"),
+            Some(('Z', 42))
+        );
+        assert_eq!(parse_stat_start("9 (short) S 1 2"), None);
+        assert_eq!(parse_stat_start("garbage"), None);
+        assert_eq!(
+            parse_btime("cpu  1 2 3\nintr 5\nbtime 1764979200\nprocesses 9\n"),
+            Some(1_764_979_200)
+        );
+        assert_eq!(parse_btime("cpu 1\n"), None);
+        // 2026-12-06T00:00:00Z = 1 796 515 200 с от эпохи
+        let ft = 116_444_736_000_000_000u64 + 1_796_515_200u64 * 10_000_000 + 1_234 * 10_000;
+        assert_eq!(
+            filetime_ms((ft >> 32) as u32, ft as u32),
+            Some(1_796_515_200_000 + 1_234)
+        );
+        assert_eq!(filetime_ms(0, 5), None);
+    }
+
+    fn now_ms() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+    }
+
+    /// Время создания своего процесса — недавнее (процесс тестов моложе 6 ч) и не в будущем;
+    /// несуществующий pid — `None`.
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn started_at_self_is_recent() {
+        let t = started_at(std::process::id()).expect("время создания своего процесса");
+        let now = now_ms();
+        assert!(t + 6 * 3_600_000 >= now, "{t} / {now}");
+        assert!(t <= now + 1_000, "{t} / {now}");
+        assert_eq!(started_at(u32::MAX - 1), None);
+    }
+
+    /// Свой процесс в настоящем снимке: имя — по пути exe (то же правило, что у привязки), не
+    /// усечённый `comm` (на Linux имя бинарника тестов `zam-<хеш>` длиннее 15 символов — F6).
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn snapshot_names_from_exe() {
+        let me = std::process::id();
+        let all = snapshot();
+        let p = all
+            .iter()
+            .find(|p| p.pid == me)
+            .expect("свой процесс в снимке");
+        let exe = std::env::current_exe().unwrap();
+        let want = norm_name(&exe.file_name().unwrap().to_string_lossy());
+        assert_eq!(p.name.as_deref(), Some(want.as_str()));
+        #[cfg(target_os = "linux")]
+        assert!(want.chars().count() > 15, "{want}");
+        let t = p.started_at.expect("время создания в снимке");
+        assert!(t.abs_diff(started_at(me).unwrap()) <= 1_000);
+        let one = info(me);
+        assert_eq!(one.name, p.name);
+        assert!(one.started_at.unwrap().abs_diff(t) <= 1_000);
+        // в снимке — только живые: несуществующего pid нет
+        assert!(all.iter().all(|p| p.pid != u32::MAX - 1));
     }
 
     /// Настоящая цепочка: у процесса тестов есть хотя бы родитель (cargo или оболочка).

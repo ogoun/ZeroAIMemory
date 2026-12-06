@@ -12,9 +12,11 @@
 //! - **Что** ([`part`]): до [`SESSIONS_MAX`] сессий этого пользователя в решении запроса (не
 //!   субагенты), обращавшихся за `recall.handoff_hours` часов (24), свежие первыми — каждая
 //!   блоком: заголовок (время последнего обращения UTC, агент, состояние: «эта сессия»,
-//!   «завершена», «идёт», «оборвана»; «идёт» — сессия или её субагент обращались моложе 10 мин,
-//!   то же правило, что у раздела снимка, M8.10 §7 п. 4), затем строки — «просили» (последние
-//!   запросы человека из снимка: у самой свежей сессии до [`PROMPTS_FIRST`], у прочих — один),
+//!   «завершена», «идёт», «оборвана»; «идёт» — сессия или её субагент обращались моложе 10 мин
+//!   или процесс её агента на машине клиента жив, «оборвана» — сразу, если он завершился: то же
+//!   правило, что у раздела снимка, [`session_live`], M8.10 §7 пп. 4, 6), затем строки —
+//!   «просили» (последние запросы человека из снимка: у самой свежей сессии до
+//!   [`PROMPTS_FIRST`], у прочих — один),
 //!   «записано» (записи `changelog` и `insight`, которые сессия создала или правила, — ссылкой и
 //!   заголовком), «задачи» (задачи с её ревизиями — со статусом), «не вышло» (команды снимка с
 //!   ошибкой), «файлы» (изменённые файлы снимка). Сессия без единой строки (новая, только что
@@ -58,8 +60,8 @@ use zam_store::{
 };
 
 use super::super::snapshot::{
-    NOTE, agent_time, block_cost, clip, command_text, field, list_line, plain_md, remask_data,
-    session_live, take,
+    LocalEvidence, NOTE, agent_time, block_cost, clip, command_text, field, list_line, plain_md,
+    remask_data, session_live, take,
 };
 use super::{Deadline, Event, RecallReq, hint_title};
 use crate::api::search::targets::SearchTarget;
@@ -130,7 +132,8 @@ pub(super) fn wanted(req: &RecallReq) -> bool {
 
 /// Раздел «Прошлая работа» решения `solution` или `None` (см. модуль): `own` — база сессий
 /// пользователя запроса; `spaces` — пространства записей (решение и личное Knowledge, индекс в
-/// `targets`); `session` — сессия запроса; `shown_snapshot` — сессия раздела снимка.
+/// `targets`); `session` — сессия запроса; `shown_snapshot` — сессия раздела снимка; `evidence` —
+/// свидетельство живости клиента (M8.10 §7 п. 6).
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn part(
     st: &AppState,
@@ -140,6 +143,7 @@ pub(super) async fn part(
     spaces: &[(usize, Id)],
     session: Option<&str>,
     shown_snapshot: Option<&str>,
+    evidence: &LocalEvidence,
     deadline: &mut Deadline,
 ) -> Option<Handoff> {
     let cfg = &st.cfg.recall;
@@ -223,6 +227,7 @@ pub(super) async fn part(
         shown_snapshot,
         hours: cfg.handoff_hours,
         seen_tree,
+        evidence,
     };
     render(&view, sessions, &records, &subagents, cfg.handoff_tokens)
 }
@@ -238,6 +243,8 @@ pub(super) struct View<'a> {
     /// Последнее обращение «дерева» сессий раздела (сессия и её субагенты,
     /// [`zam_store::tree_last_seen`]); сессии нет — по её `last_seen_at`.
     pub seen_tree: HashMap<String, Timestamp>,
+    /// Свидетельство живости клиента той же машины (M8.10 §7 п. 6).
+    pub evidence: &'a LocalEvidence,
 }
 
 /// Раздел в пределе `tokens` (см. модуль): сессии без строк пропускаются, не больше
@@ -315,8 +322,8 @@ pub(super) fn render(
 }
 
 /// Заголовок блока сессии: время последнего обращения самой сессии (минуты, UTC), агент и
-/// состояние; «идёт» — по живости её дерева ([`session_live`], то же правило, что у раздела
-/// «Последнее известное состояние»).
+/// состояние; «идёт» — по живости её дерева и свидетельству клиента ([`session_live`], то же
+/// правило, что у раздела «Последнее известное состояние»).
 fn header(v: &View<'_>, s: &HandoffSession) -> String {
     let at: String = agent_time(s.last_seen_at).chars().take(16).collect();
     let seen = v
@@ -327,7 +334,7 @@ fn header(v: &View<'_>, s: &HandoffSession) -> String {
         "эта сессия"
     } else if s.ended_at.is_some() {
         "завершена"
-    } else if session_live(seen, v.now) {
+    } else if session_live(&s.id, seen, v.now, v.evidence) {
         "идёт"
     } else {
         "оборвана"
@@ -673,6 +680,8 @@ mod tests {
             shown_snapshot: shown,
             hours: 24,
             seen_tree: HashMap::new(),
+            // без свидетельства клиента — прежнее правило
+            evidence: Box::leak(Box::default()),
         }
     }
 

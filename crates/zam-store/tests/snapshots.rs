@@ -400,3 +400,49 @@ async fn subagent_snapshots_by_parent_and_tree() {
         .collect();
     assert_eq!(ids, ["c2"]);
 }
+
+/// Признак (а) раздела снимка (§8а) — запись в память после снимка другой сессией решения — не
+/// считает записей потомков сессии снимка любой глубины (субагент субагента; M8.10, наблюдение
+/// рецензии T11: живость — по всему дереву, `writes_after` — тоже); чужая сессия решения — считает;
+/// сессия другого решения и запись раньше момента — нет.
+#[tokio::test]
+async fn writes_after_skips_whole_subagent_tree() {
+    use zam_store::{add_memory_write, writes_after};
+    let (_dd, db) = db("writes-after-tree").await;
+    let guid = "0192f1c4-7a1e-7c3b-9a55-2b1f6f0d9e18";
+    let touch = |id: &str, parent: Option<&str>, sol: Option<&str>| SessionTouch {
+        id: id.into(),
+        parent_id: parent.map(str::to_string),
+        solution_guid: sol.map(|g| g.parse().unwrap()),
+        ..SessionTouch::default()
+    };
+    let before = Timestamp::now() - SignedDuration::from_hours(1);
+    touch_session(&db, &touch("P", None, Some(guid)))
+        .await
+        .unwrap();
+    // субагент и его субагент пишут в память после момента снимка
+    add_memory_write(&db, &touch("P:c", Some("P"), Some(guid)))
+        .await
+        .unwrap();
+    add_memory_write(&db, &touch("P:g", Some("P:c"), Some(guid)))
+        .await
+        .unwrap();
+    assert!(!writes_after(&db, guid, "P", before).await.unwrap());
+    // сессия другого решения — не в счёт
+    add_memory_write(
+        &db,
+        &touch("Y", None, Some("0192f1c4-7a1e-7c3b-9a55-2b1f6f0d9e19")),
+    )
+    .await
+    .unwrap();
+    assert!(!writes_after(&db, guid, "P", before).await.unwrap());
+    // другая сессия решения — признак есть; запись раньше момента — нет
+    add_memory_write(&db, &touch("X", None, Some(guid)))
+        .await
+        .unwrap();
+    assert!(writes_after(&db, guid, "P", before).await.unwrap());
+    let later = Timestamp::now() + SignedDuration::from_hours(1);
+    assert!(!writes_after(&db, guid, "P", later).await.unwrap());
+    // для сессии X внук P — чужая работа
+    assert!(writes_after(&db, guid, "X", before).await.unwrap());
+}

@@ -201,7 +201,8 @@ pub use sessions::{
     check_session_id, end_session, gc_sessions, get_session, hint_shown, hints_shown_many,
     latest_session, list_sessions, mark_seen, mark_seen_with_tokens, register_session,
     review_queue_shown, seen_entry_ids, seen_revs, seen_revs_any_epoch, session_epoch,
-    session_holdout, session_tokens, sessions_tokens, set_holdout, touch_session, tree_last_seen,
+    session_holdout, session_tokens, sessions_in_solution, sessions_tokens, set_holdout,
+    touch_session, tree_last_seen,
 };
 pub use snapshots::{
     HandoffSession, SESSION_RECORD_KINDS, SessionRecord, SnapTask, SnapshotRow, SubagentSnapshot,
