@@ -2127,10 +2127,14 @@ fn main() -> ExitCode {
 /// Подсказка к несуществующим `zam task set` и `zam task update` (M8.10 §17.4): агенты пробуют
 /// их для статуса и шага. Не псевдонимы — неоднозначны (статус, шаг, захват). Код выхода —
 /// [`EXIT_INPUT`], как у прочих ошибок аргументов, а не 2 по спецификации: 2 в `zam` — «сервер
-/// недоступен», на коды опираются агенты **[решение исполнителя M8.10]**.
+/// недоступен», на коды опираются агенты **[решение исполнителя M8.10]**. Только у подкоманды
+/// `task` — первого аргумента (глобальных флагов у `zam` нет): `zam search task update` с ошибкой
+/// разбора по иной причине подсказки не получает (правка рецензии T13а, Minor A2).
 fn task_cmd_hint(args: &[String]) -> Option<String> {
-    let i = args.iter().skip(1).position(|a| a == "task")? + 1;
-    let sub = args.get(i + 1)?;
+    if args.get(1).map(String::as_str) != Some("task") {
+        return None;
+    }
+    let sub = args.get(2)?;
     ["set", "update"].contains(&sub.as_str()).then(|| {
         format!(
             "zam task {sub}: нет такой команды — статус и следующий шаг: zam task status <k:id> \

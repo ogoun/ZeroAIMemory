@@ -10,8 +10,9 @@
 //!    (`--no-hooks`, `--no-mcp` — пропуск). Состав событий задаёт сервер (с блока v3, M4.5 §11:
 //!    `PostToolUse` успеха и `SubagentStart`; M8.8 — `SubagentStop`); прежние обработчики `zam
 //!    hook` заменяются. Сроки наших хуков — не ниже таблицы клиента `zam_core::agent_hooks` и
-//!    прежнего срока того же хука в файле (пол M8.7, [`merge::floor_timeouts`], [`kimi::floor_timeouts`]): старый сервер не
-//!    пишет агенту сроки, которых не дождутся хуки нового клиента.
+//!    прежнего срока того же хука в файле (пол M8.7, [`merge::floor_timeouts`],
+//!    [`kimi::floor_timeouts`]): старый сервер не пишет агенту сроки, которых не дождутся хуки
+//!    нового клиента.
 //! 4. Пишет `.zeroaimemory/.gitignore` (`cache/`, `logs/`).
 //!
 //! Корень проекта — [`hook::project_root`]. Все файлы сначала разбираются и собираются в
@@ -996,6 +997,9 @@ pub fn run(o: Opts) -> Result<(), CliError> {
     let mut kimi_cfg: Option<KimiConfig> = None;
     // MCP памяти Codex уже в `config.toml` уровня пользователя — в проект не пишется (M8.10 §17.4)
     let mut codex_mcp_user = false;
+    // `.codex/config.toml` проекта не TOML (или `mcp_servers` не таблица) — MCP Codex пропущен с
+    // предупреждением, остальное подключение идёт (правка рецензии T13а, Minor A4)
+    let mut codex_mcp_skip: Option<String> = None;
     // порог сжатия (M8.5 §3 п. 2): без флага — не трогать
     let compact_tokens = o.compact.map(compact::Compact::tokens);
     for (agent, _, v) in &setups {
@@ -1054,8 +1058,12 @@ pub fn run(o: Opts) -> Result<(), CliError> {
                         let prompt = compact::codex_prompt(&o.lang);
                         text = Some(compact::codex_merge(text.as_deref(), n, prompt).map_err(err)?);
                     }
-                    if mcp && let Some(t) = codex_mcp::merge(text.as_deref()).map_err(err)? {
-                        text = Some(t);
+                    if mcp {
+                        match codex_mcp::merge(text.as_deref()) {
+                            Ok(Some(t)) => text = Some(t),
+                            Ok(None) => {}
+                            Err(e) => codex_mcp_skip = Some(format!("{}: {e}", rel(&root, &path))),
+                        }
                     }
                     if let Some(t) = text {
                         agent_plan.extend(Planned::new(path, old.as_deref(), t));
@@ -1410,14 +1418,19 @@ pub fn run(o: Opts) -> Result<(), CliError> {
     let uses_zam = agent_ok && ((!o.no_mcp && (claude || codex || o.agent.kimi())) || !o.no_hooks);
     if uses_zam && !in_path(std::env::var_os("PATH").as_deref()) {
         eprintln!(
-            "предупреждение: zam не найден в PATH — агент не запустит хуки и zam mcp \
-             (.mcp.json). Добавьте каталог zam в PATH и перезапустите агента."
+            "предупреждение: zam не найден в PATH — агент не запустит хуки и zam mcp. Добавьте \
+             каталог zam в PATH и перезапустите агента."
         );
     }
     // MCP Codex (M8.10 §17.4): в `.codex/config.toml` проекта; уже в файле пользователя — не
     // пишется
     if !o.no_mcp && codex && codex_mcp_user {
         println!("MCP Codex уже в ~/.codex/config.toml");
+    } else if let Some(why) = codex_mcp_skip.as_deref().filter(|_| !o.no_mcp && codex) {
+        eprintln!(
+            "предупреждение: MCP Codex не подключён — {why}; поправьте файл и повторите zam init \
+             --agent codex"
+        );
     } else if !o.no_mcp && codex && agent_ok {
         println!(
             "MCP Codex (.codex/config.toml) — stdio-прокси zam mcp; Codex читает файл проекта \

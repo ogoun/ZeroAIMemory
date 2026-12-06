@@ -278,7 +278,8 @@ fn init_creates_solution_block_hooks_mcp() {
         "cache/\nlogs/\nagent-memory.json\n"
     );
     // токен — в домашнем конфиге ключом своего адреса (M7 §4.4), адрес машины — `url` (новая
-    // машина, режим block: его не было); zam mcp берёт токен оттуда же — подсказки про ZAM_TOKEN нет
+    // машина, режим block: его не было); zam mcp берёт токен оттуда же — подсказки про ZAM_TOKEN
+    // нет
     let home: toml::Table =
         toml::from_str(&std::fs::read_to_string(p.home.join(".zeroaimemory/config.toml")).unwrap())
             .unwrap();
@@ -1153,8 +1154,8 @@ fn init_updates_pre_tool_matcher() {
     assert_eq!(p.snapshot(), before);
 }
 
-/// Хуки и блок M4 (v2) заменяются текущим набором (`AGENT_BLOCK_VERSION`): прежние обработчики `zam hook`
-/// удаляются, а не дублируются; чужие обработчики остаются на местах.
+/// Хуки и блок M4 (v2) заменяются текущим набором (`AGENT_BLOCK_VERSION`): прежние обработчики
+/// `zam hook` удаляются, а не дублируются; чужие обработчики остаются на местах.
 #[test]
 fn init_replaces_v2_handlers() {
     let (url, tok) = start("m45-v2");
@@ -3402,6 +3403,33 @@ fn codex_mcp_keeps_foreign_and_existing() {
     assert_eq!(q.read(".codex/config.toml"), own);
 }
 
+/// Правка рецензии T13а (Minor A4): `.codex/config.toml` проекта не TOML — `zam init --agent
+/// codex` не падает: MCP Codex пропущен с предупреждением (файл без изменений, строки «MCP Codex
+/// (.codex/config.toml) — …» нет), хуки Codex записаны, код 0.
+#[test]
+fn codex_mcp_bad_toml_warns_and_continues() {
+    let (url, tok) = start("codex-mcp-bad");
+    let p = Proj::new("codex-mcp-bad", &url, &tok);
+    std::fs::create_dir_all(p.repo.join(".codex")).unwrap();
+    let broken = "[broken\nmodel = \"gpt\"\n";
+    std::fs::write(p.repo.join(".codex/config.toml"), broken).unwrap();
+    let o = p.init(&["--agent", "codex", "--yes"], "");
+    ok(&o);
+    assert_eq!(p.read(".codex/config.toml"), broken);
+    assert!(p.repo.join(".codex/hooks.json").is_file(), "{}", out(&o));
+    let e = err(&o);
+    assert!(
+        e.contains("предупреждение: MCP Codex не подключён — .codex/config.toml: "),
+        "{e}"
+    );
+    assert!(e.contains("повторите zam init --agent codex"), "{e}");
+    assert!(
+        !out(&o).contains("MCP Codex (.codex/config.toml)"),
+        "{}",
+        out(&o)
+    );
+}
+
 /// `--compact` и MCP — одно слияние `.codex/config.toml`: ключи порога, `compact_prompt` и
 /// сервер в одном файле, чужое на месте.
 #[test]
@@ -3544,10 +3572,11 @@ fn task_add_alias_new() {
 }
 
 /// `zam task set` и `zam task update` — не псевдонимы: код неверного ввода (6) и подсказка о
-/// `zam task status` и `zam task new` (сервер не нужен). Имя теста — по спецификации; код — 6,
-/// а не 2: 2 в `zam` — «сервер недоступен» **[решение исполнителя M8.10]**.
+/// `zam task status` и `zam task new` (сервер не нужен). Код — 6, а не 2 спецификации: 2 в `zam`
+/// — «сервер недоступен» **[решение исполнителя M8.10]**; имя теста — по коду (правка рецензии
+/// T13а, Minor A3).
 #[test]
-fn task_set_hint_exit_2() {
+fn task_set_hint_exit_6() {
     let p = Proj::new("task-set-hint", "http://127.0.0.1:9", "t");
     for sub in ["set", "update"] {
         let o = p

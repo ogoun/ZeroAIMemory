@@ -491,7 +491,7 @@ fn digest_net(
                 env.agent,
                 &tail_pre,
                 super::deferred::kept(env, deep_next)
-                    + start_reserve(env, s, session, source, update_note),
+                    + start_reserve(env, s, &hook_lines, session, source, update_note),
             ),
         });
         // `recovery` выключен в клиенте — сервер не строит пакет (по `source` он его и
@@ -739,15 +739,17 @@ fn digest_net(
 
 /// Место своих строк старта перед текстом сервера в единицах канала агента (M8.10 §17.3; D55 —
 /// §11), каждая — с разделителем `\n`; итог — в `output_limit` `/recall` у всех агентов:
-/// - строки сроков хуков ([`agent_timeout::hooks_raised_line`],
-///   [`agent_timeout::hooks_stale_line`]) — известны до запроса;
+/// - строки сроков хуков `hook_lines` ([`agent_timeout::hooks_raised_line`],
+///   [`agent_timeout::hooks_stale_line`]) — известны до запроса; те же строки, что выводит
+///   [`digest_net`] (правка рецензии T13а, Minor 5: один источник);
 /// - строка срока препроцессинга — по кэшу настроек `s` ([`stale_prompt_line`]); появилась только
 ///   по ответу сервера (смена настроек между стартами) — срабатывает страховка клиента;
 /// - итог обновления `zam` `update_note` — у Codex и Kimi Code (у Claude Code он уходит в
 ///   `systemMessage` и места в контексте не занимает);
-/// - строка буфера изменений — если она возможна ([`crate::cmd::changes::note::possible`]):
-///   место её наибольшей формы ([`crate::cmd::changes::note::reserve`]), строку считает свой
-///   поток параллельно `/recall`; строки не оказалось — место пустует.
+/// - строка буфера изменений — если она возможна ([`crate::cmd::changes::note::possible`]: старт
+///   новой сессии проекта с решением — то же условие запускает её подсчёт): место её наибольшей
+///   формы ([`crate::cmd::changes::note::reserve`]), строку считает свой поток параллельно
+///   `/recall`; строки не оказалось — место пустует.
 ///
 /// Сервер укладывает текст в остаток — хвост дайджеста (сводка журнала, последние разделы) не
 /// режет страховочная обрезка клиента. Подпись шире брифа (`session`, `update_note`) **[решение
@@ -756,20 +758,14 @@ fn digest_net(
 pub(super) fn start_reserve(
     env: &Env,
     s: &Settings,
+    hook_lines: &[&str],
     session: Option<&str>,
     source: Option<&str>,
     update_note: Option<&str>,
 ) -> usize {
-    let raised = agent_timeout::hooks_raised_line(&env.raised);
-    let stale = agent_timeout::hooks_stale_line(&env.stale);
     let prompt = stale_prompt_line(env, session, source, s).map(|(line, _)| line);
     let update = update_note.filter(|_| env.agent != Agent::Claude);
-    let lines = raised
-        .as_deref()
-        .into_iter()
-        .chain(stale.as_deref())
-        .chain(prompt)
-        .chain(update);
+    let lines = hook_lines.iter().copied().chain(prompt).chain(update);
     let note = crate::cmd::changes::note::possible(env, source)
         .then(|| crate::cmd::changes::note::reserve(env.agent) + 1);
     lines_size(env.agent, lines) + note.unwrap_or_default()
@@ -1325,37 +1321,47 @@ mod tests {
         }
     }
 
-    /// M8.10 §17.3: место строк клиента до `/recall` — итог обновления `zam` (не у Claude Code:
-    /// там он в `systemMessage`); строка буфера изменений — только если возможна: решение
-    /// проекта, старт новой сессии (`startup`, `clear` или без `source`), `CHANGELOG.md` в корне.
+    /// M8.10 §17.3: место строк клиента до `/recall` — строки сроков хуков (те, что выведет
+    /// старт), итог обновления `zam` (не у Claude Code: там он в `systemMessage`); строка буфера
+    /// изменений — только если возможна: решение проекта и старт новой сессии (`startup`, `clear`
+    /// или без `source`); `CHANGELOG.md` не условие (правка рецензии T13а, Important 1).
     #[test]
     fn start_reserve_lines_and_note() {
         let root = tmp("start-reserve");
         let s = Settings::default();
         let note = "ZeroAIMemory: zam обновлён до 0.0.35";
+        let raised = "ZeroAIMemory: сроки хуков подняты";
         let mut env = start_env(&root, Agent::Codex);
-        assert_eq!(start_reserve(&env, &s, None, Some("startup"), None), 0);
+        assert_eq!(start_reserve(&env, &s, &[], None, Some("startup"), None), 0);
         assert_eq!(
-            start_reserve(&env, &s, None, Some("startup"), Some(note)),
+            start_reserve(&env, &s, &[], None, Some("startup"), Some(note)),
             note.len() + 1
+        );
+        assert_eq!(
+            start_reserve(&env, &s, &[raised], None, Some("startup"), Some(note)),
+            raised.len() + 1 + note.len() + 1
         );
         // нет решения — строки буфера нет и с `CHANGELOG.md`
         std::fs::write(root.join("CHANGELOG.md"), "# Журнал изменений\n").unwrap();
-        assert_eq!(start_reserve(&env, &s, None, Some("startup"), None), 0);
+        assert_eq!(start_reserve(&env, &s, &[], None, Some("startup"), None), 0);
         env.solution = Some(crate::target::Solution {
             id: "0192f1c4-7a1e-7c3b-9a55-2b1f6f0d9e77".into(),
             name: "Проект".into(),
         });
         let r = crate::cmd::changes::note::reserve(Agent::Codex) + 1;
         for src in [Some("startup"), Some("clear"), None] {
-            assert_eq!(start_reserve(&env, &s, None, src, None), r, "{src:?}");
+            assert_eq!(start_reserve(&env, &s, &[], None, src, None), r, "{src:?}");
         }
         assert_eq!(
-            start_reserve(&env, &s, None, Some("startup"), Some(note)),
+            start_reserve(&env, &s, &[], None, Some("startup"), Some(note)),
             r + note.len() + 1
         );
         for src in ["compact", "resume"] {
-            assert_eq!(start_reserve(&env, &s, None, Some(src), None), 0, "{src}");
+            assert_eq!(
+                start_reserve(&env, &s, &[], None, Some(src), None),
+                0,
+                "{src}"
+            );
         }
         // Claude Code: итог обновления места не занимает, строка буфера — в символах
         let claude = start_env(&root, Agent::Claude);
@@ -1364,12 +1370,12 @@ mod tests {
             ..claude
         };
         assert_eq!(
-            start_reserve(&claude, &s, None, Some("startup"), Some(note)),
+            start_reserve(&claude, &s, &[], None, Some("startup"), Some(note)),
             crate::cmd::changes::note::reserve(Agent::Claude) + 1
         );
-        // без `CHANGELOG.md` — снова 0
+        // без `CHANGELOG.md` строка тоже бывает (все записи буфера — «не в нём») — место то же
         std::fs::remove_file(root.join("CHANGELOG.md")).unwrap();
-        assert_eq!(start_reserve(&env, &s, None, Some("startup"), None), 0);
+        assert_eq!(start_reserve(&env, &s, &[], None, Some("startup"), None), r);
     }
 
     /// `holdout_pick("pin-0".."pin-7", 0.5)`.

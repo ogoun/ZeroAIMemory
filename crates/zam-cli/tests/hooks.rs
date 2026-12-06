@@ -9187,7 +9187,8 @@ fn prompt_old_agent_timeout_no_deep_and_digest_line() {
 /// M8.4: место справки — `output_limit` запроса `deep` (сервер укладывает справку в него): у
 /// Claude Code — весь канал (9000 символов); у Kimi Code — канал без отложенного вывода и
 /// разделителя, отложенному (дайджест старта) — не больше 7500 − 4500 байт, а старт сессии с
-/// препроцессингом в кэше просит сервер уложить дайджест в 3000 байт.
+/// препроцессингом в кэше просит сервер уложить дайджест в 3000 байт без места строки буфера
+/// изменений (M8.10 §17.3: старт новой сессии проекта с решением, около 358 байт).
 #[test]
 fn prompt_deep_room_in_output_limit() {
     let _g = serial();
@@ -9232,10 +9233,9 @@ fn prompt_deep_room_in_output_limit() {
         .find(|(m, p, b)| m == "POST" && p == "/api/v1/recall" && b["event"] == "session_start")
         .map(|(_, _, b)| b.clone())
         .unwrap();
-    assert_eq!(
-        start["output_limit"],
-        json!({"unit": "bytes", "max": 7500 - 4500})
-    );
+    assert_eq!(start["output_limit"]["unit"], "bytes", "{start}");
+    let note_room = 7500 - 4500 - start["output_limit"]["max"].as_u64().unwrap() as usize;
+    assert!((300..=400).contains(&note_room), "{note_room}: {start}");
     let text = json!([{"type": "text", "text": "почему квазар светит так ярко"}]);
     let pr = ev("UserPromptSubmit", json!({ "prompt": text }));
     let o = ok(&hook_kimi(&k, "prompt", &pr, &kimi));

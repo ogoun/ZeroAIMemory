@@ -989,7 +989,7 @@ fn scenario(p: &Proj, envs: &[(&str, &str)]) -> (Vec<String>, Vec<Value>) {
 /// §4.3, F13: Kimi 2.8.1 и версия «неизвестно» (нет кэша) при пороге 2.9.0 — вывод байт в байт
 /// как у Kimi ≥ порога с `ZAM_KIMI_INJECT=0` (как после задачи 8 без доставки): старт, `pre-tool`,
 /// ошибка и успех молчат, всё приходит с запросом — дайджест первым; старт оставляет место ответу
-/// запроса (`output_limit` 7500 − 1500).
+/// запроса (`output_limit` 7500 − 1500) и строке буфера изменений (M8.10 §17.3).
 #[test]
 fn kimi_281_unchanged() {
     let _g = serial();
@@ -1007,11 +1007,8 @@ fn kimi_281_unchanged() {
         at(&digest_ref()) < at(&line) && at(&line) < at(&hint(1)),
         "{text}"
     );
-    assert_eq!(
-        want_bodies[0]["output_limit"]["max"], 6000,
-        "{}",
-        want_bodies[0]
-    );
+    let room = reserved_note(6000, &want_bodies[0]["output_limit"]["max"]);
+    assert!(NOTE_ROOM.contains(&room), "{room}: {}", want_bodies[0]);
     assert_eq!(
         log_count(&base, "Kimi 2.9.0: подсказки — со следующим запросом"),
         1
@@ -1039,7 +1036,8 @@ fn kimi_281_unchanged() {
 }
 
 /// §4.3: Kimi ≥ порога — дайджест старта сразу полем `additionalContext` (JSON), без очереди и без
-/// места ответу первого запроса (`output_limit` старта — весь канал); запрос дайджест не несёт и
+/// места ответу первого запроса (`output_limit` старта — весь канал без места строки буфера
+/// изменений, M8.10 §17.3); запрос дайджест не несёт и
 /// отдаёт весь канал своему ответу; строка решения в `hooks.log` — раз за сессию (и при `resume`);
 /// кэш версии не переписан (ключ совпал — без пробы).
 #[test]
@@ -1076,12 +1074,9 @@ fn session_start_additional_context() {
     let ids = std::fs::read_to_string(ids).unwrap();
     assert!(ids.contains(&digest_ref()), "{ids}");
     let b = recalls(&seen, "session_start");
-    assert_eq!(
-        b[0]["output_limit"],
-        json!({"unit": "bytes", "max": 7500}),
-        "{}",
-        b[0]
-    );
+    assert_eq!(b[0]["output_limit"]["unit"], "bytes", "{}", b[0]);
+    let room = reserved_note(output_max_codex(), &b[0]["output_limit"]["max"]);
+    assert!(NOTE_ROOM.contains(&room), "{room}: {}", b[0]);
     let o = p.hook_env(
         &url,
         "prompt",
@@ -1392,7 +1387,9 @@ fn start_context(o: &Output) -> String {
 /// без страховочной обрезки клиента. Codex: итог первой строкой, затем строка подъёма срока
 /// `SessionStart` (5 с в `.codex/hooks.json`, как `hooks_m87.rs`); Kimi Code ≥ порога (дайджест
 /// сразу полем `additionalContext`) — итог первой строкой; Claude Code — итог в `systemMessage`,
-/// места в контексте не занимает. Итог отмечен показанным после вывода.
+/// места в контексте не занимает. Итог отмечен показанным после вывода. Место строки буфера
+/// изменений (M8.10 §17.3, старт новой сессии проекта с решением) вычтено у всех: заглушка
+/// записей не отдаёт, строки нет — место пустует.
 #[test]
 fn session_start_pending_note_within_output_limit() {
     let _g = serial();
@@ -1424,13 +1421,13 @@ fn session_start_pending_note_within_output_limit() {
     assert_eq!(lines[2], "## Память проекта", "{ctx}");
     assert!(ctx.ends_with(&format!("\n{DIGEST_END}")), "{ctx}");
     assert!(!ctx.contains(cut), "{ctx}");
-    assert_eq!(ctx.len(), output_max_codex(), "канал занят ровно");
     let b = starts(&seen);
+    let room = note_room(&b[0]["output_limit"]["max"], &[note, lines[1]]);
+    assert!(NOTE_ROOM.contains(&room), "{room}: {}", b[0]);
     assert_eq!(
-        b[0]["output_limit"]["max"],
-        output_max_codex() - (note.len() + 1) - (lines[1].len() + 1),
-        "{}",
-        b[0]
+        ctx.len(),
+        output_max_codex() - room,
+        "канал занят ровно, кроме места строки буфера"
     );
     assert!(!p.log().contains("обрезан клиентом"), "{}", p.log());
     assert_eq!(p.update_reported(), Some(true));
@@ -1455,10 +1452,9 @@ fn session_start_pending_note_within_output_limit() {
     );
     assert!(ctx.ends_with(&format!("\n{DIGEST_END}")), "{ctx}");
     assert!(!ctx.contains(cut), "{ctx}");
-    assert_eq!(
-        starts(&seen)[0]["output_limit"]["max"],
-        output_max_codex() - (kimi_note.len() + 1)
-    );
+    let b = starts(&seen);
+    let room = note_room(&b[0]["output_limit"]["max"], &[kimi_note]);
+    assert!(NOTE_ROOM.contains(&room), "{room}: {}", b[0]);
     assert!(!p.log().contains("обрезан клиентом"), "{}", p.log());
     assert_eq!(p.update_reported(), Some(true));
 
@@ -1470,10 +1466,10 @@ fn session_start_pending_note_within_output_limit() {
     let o = p.hook(&url, "session-start", "claude", &ev);
     let v: Value = serde_json::from_str(stdout(&o).trim()).unwrap();
     assert_eq!(v["systemMessage"], note, "{v}");
-    assert_eq!(
-        starts(&seen)[0]["output_limit"],
-        json!({"unit": "chars", "max": 9000})
-    );
+    let b = starts(&seen);
+    assert_eq!(b[0]["output_limit"]["unit"], "chars", "{}", b[0]);
+    let room = reserved_note(9000, &b[0]["output_limit"]["max"]);
+    assert!(NOTE_ROOM_CHARS.contains(&room), "{room}: {}", b[0]);
     assert!(start_context(&o).ends_with(DIGEST_END));
     assert_eq!(p.update_reported(), Some(true));
 }
@@ -1619,11 +1615,23 @@ impl Proj {
     }
 }
 
+/// Место строки буфера изменений наибольшей формы с разделителем (`changes::note::reserve`),
+/// байт: около 358.
+const NOTE_ROOM: std::ops::RangeInclusive<usize> = 300..=400;
+/// То же в символах (Claude Code): около 271.
+const NOTE_ROOM_CHARS: std::ops::RangeInclusive<usize> = 200..=330;
+
+/// Место строки буфера изменений в `output_limit` старта: предел `full` без неё минус `max` тела
+/// `/recall`.
+fn reserved_note(full: usize, max: &Value) -> usize {
+    full - max.as_u64().unwrap() as usize
+}
+
 /// Место строки буфера изменений в `output_limit`: предел канала минус известные строки
 /// `known` (каждая с разделителем) минус `max` тела `/recall`.
 fn note_room(max: &Value, known: &[&str]) -> usize {
     let lines: usize = known.iter().map(|l| l.len() + 1).sum();
-    output_max_codex() - lines - max.as_u64().unwrap() as usize
+    reserved_note(output_max_codex() - lines, max)
 }
 
 /// M8.10 §17.3: Codex — итог обновления `zam`, строка подъёма сроков (`SessionStart` 5 с и
@@ -1670,7 +1678,7 @@ fn codex_start_lines_within_7500() {
     // предел `/recall`: известные строки и место строки буфера наибольшей формы (≈ 358 байт)
     let b = recalls(&seen, "session_start");
     let room = note_room(&b[0]["output_limit"]["max"], &[note, lines[1], PRE_NEXT]);
-    assert!((300..=400).contains(&room), "{room}: {}", b[0]);
+    assert!(NOTE_ROOM.contains(&room), "{room}: {}", b[0]);
     assert!(lines[3].len() <= room, "{}", lines[3]);
     let log = p.log();
     assert!(!log.contains("обрезан"), "{log}");
@@ -1708,35 +1716,64 @@ fn kimi_start_lines_within_limit() {
     assert!(ctx.len() <= output_max_codex(), "{}", ctx.len());
     let b = recalls(&seen, "session_start");
     let room = note_room(&b[0]["output_limit"]["max"], &[note, PRE_STALE]);
-    assert!((300..=400).contains(&room), "{room}: {}", b[0]);
+    assert!(NOTE_ROOM.contains(&room), "{room}: {}", b[0]);
     assert!(!p.log().contains("обрезан"), "{}", p.log());
 }
 
-/// M8.10 §17.3: место строки буфера изменений вычитается, только если строка возможна —
-/// `CHANGELOG.md` в корне и старт новой сессии (`startup`, `clear`); без `CHANGELOG.md` и на
-/// `compact`/`resume` предел — весь канал.
+/// M8.10 §17.3: место строки буфера изменений вычитается, только если строка возможна — старт
+/// новой сессии (`startup`, `clear`) проекта с решением, с `CHANGELOG.md` в корне и без него
+/// (правка рецензии T13а, Important 1); на `compact`/`resume` и без решения предел — весь канал.
 #[test]
 fn start_reserve_note_only_when_possible() {
     let _g = serial();
-    let max = |p: &Proj, session: &str, source: &str| -> usize {
+    let max = |p: &Proj, session: &str, source: &str| -> Value {
         let (url, seen) = stub_exact();
         let ev = p.ev("SessionStart", session, json!({"source": source}));
         p.hook(&url, "session-start", "codex", &ev);
         let b = recalls(&seen, "session_start");
-        b[0]["output_limit"]["max"].as_u64().unwrap() as usize
+        b[0]["output_limit"]["max"].clone()
     };
     let p = Proj::new("reserve-note");
-    assert_eq!(
-        max(&p, "r1", "startup"),
-        output_max_codex(),
-        "без CHANGELOG.md"
-    );
+    let room = reserved_note(output_max_codex(), &max(&p, "r1", "startup"));
+    assert!(NOTE_ROOM.contains(&room), "без CHANGELOG.md: {room}");
     p.write_changelog();
     for (session, source) in [("r2", "startup"), ("r3", "clear")] {
-        let room = output_max_codex() - max(&p, session, source);
-        assert!((300..=400).contains(&room), "{source}: {room}");
+        assert_eq!(
+            reserved_note(output_max_codex(), &max(&p, session, source)),
+            room,
+            "{source}"
+        );
     }
     for (session, source) in [("r4", "compact"), ("r5", "resume")] {
         assert_eq!(max(&p, session, source), output_max_codex(), "{source}");
     }
+    // без решения проекта строки нет — и места под неё
+    std::fs::remove_file(p.repo.join(".zeroaimemory/solution.toml")).unwrap();
+    assert_eq!(max(&p, "r6", "startup"), output_max_codex(), "без решения");
+}
+
+/// Правка рецензии T13а (Important 1): проект без `CHANGELOG.md` с 25 записями буфера — строка
+/// буфера («ещё не в CHANGELOG.md») стоит перед дайджестом Codex, уложенным ровно в
+/// `output_limit.max`; её место вычтено заранее — вывод ≤ 7500 байт, хвост дайджеста цел,
+/// страховка не сработала.
+#[test]
+fn codex_note_without_changelog_within_7500() {
+    let _g = serial();
+    let p = Proj::new("note-no-changelog");
+    assert!(!p.repo.join("CHANGELOG.md").exists());
+    let (url, seen) = stub_exact_changes();
+    let ev = p.ev("SessionStart", "n1", json!({"source": "startup"}));
+    let o = p.hook(&url, "session-start", "codex", &ev);
+    let ctx = start_context(&o);
+    let lines: Vec<&str> = ctx.lines().collect();
+    assert!(lines[0].starts_with(CHANGES_25), "{ctx}");
+    assert_eq!(lines[1], "## Память проекта", "{ctx}");
+    assert!(ctx.ends_with(&format!("\n{DIGEST_END}")), "{ctx}");
+    assert!(!ctx.contains("подсказки ZeroAIMemory обрезаны"), "{ctx}");
+    assert!(ctx.len() <= output_max_codex(), "{}", ctx.len());
+    let b = recalls(&seen, "session_start");
+    let room = note_room(&b[0]["output_limit"]["max"], &[]);
+    assert!(NOTE_ROOM.contains(&room), "{room}: {}", b[0]);
+    assert!(lines[0].len() < room, "{}", lines[0]);
+    assert!(!p.log().contains("обрезан"), "{}", p.log());
 }

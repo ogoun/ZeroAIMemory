@@ -423,6 +423,9 @@ fn task_aliases_and_set_hint() {
         &["zam", "task"],
         &["zam", "insight", "set"],
         &["zam", "task", "list", "--status", "set"],
+        // `task` не подкомандой — подсказки нет (правка рецензии T13а, Minor A2)
+        &["zam", "search", "task", "update", "--bad"],
+        &["zam", "log", "task", "--title", "task", "set"],
     ] {
         assert_eq!(task_cmd_hint(&args(a)), None, "{a:?}");
     }

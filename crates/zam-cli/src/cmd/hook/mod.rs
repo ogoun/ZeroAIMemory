@@ -1036,9 +1036,20 @@ pub fn run(kind: Kind, agent: Agent, started: Instant) -> u8 {
             )),
         }
     });
-    // счётчик сетевых вызовов и срывов (M8.7 §2.6) — после вывода: агенту ответ не задерживает
+    // счётчик сетевых вызовов и срывов (M8.7 §2.6) — после вывода: агенту ответ не задерживает;
+    // паника записи — строка в журнал, код выхода остаётся 0 (вывод уже у агента; правка
+    // рецензии T13а, Minor A9 — как у действий «после вывода»)
     if let Some(env) = env.filter(|e| e.kind != Kind::Late) {
-        stat::record(&env, &crate::client::take_deadline_log());
+        let deadlines = crate::client::take_deadline_log();
+        let rec = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            stat::record(&env, &deadlines)
+        }));
+        if let Err(p) = rec {
+            env.log(&format!(
+                "паника после вывода: счётчик хуков: {}",
+                output::panic_text(p.as_ref())
+            ));
+        }
     }
     test_timing(kind, started);
     0
