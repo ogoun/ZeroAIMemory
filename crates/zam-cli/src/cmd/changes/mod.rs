@@ -20,8 +20,9 @@
 //!   корня запоминается в `.zeroaimemory/config.toml` проекта (`[changes] file`, от корня,
 //!   [`remember_file`]); без пути — запомненный журнал, иначе `CHANGELOG.md` корня. По нему же
 //!   сверяет метки строка дайджеста ([`note`]). Запомненный путь вне проекта (`..`, абсолютный
-//!   вне корня) не берётся: `flush` без явного `--write <файл>` — отказ, код 6, хуки — как без
-//!   ключа ([`remembered_file`], раунд правок 1).
+//!   вне корня, на Windows `\x` и `C:x`, ссылка или точка соединения наружу) не берётся: `flush`
+//!   без явного `--write <файл>` — отказ, код 6, хуки — как без ключа ([`remembered_file`], раунд
+//!   правок 1, проверка 2).
 //! - **Долг документации** ([`docs`]) — раздел «Документы к пересмотру» (`--no-docs` — без него,
 //!   `--all-docs` — и по документам-записям: планам, журналам этапов, ADR).
 //!
@@ -313,7 +314,10 @@ pub fn changelog_path(root: &Path) -> Option<PathBuf> {
 
 /// Путь журнала изменений `raw` из настроек от корня `root` (`/`): относительный без `..` или
 /// абсолютный внутри корня (M8.10 §17.6в п. 3, раунд правок 1: ручное `../x.md` или чужой
-/// абсолютный путь — запись вне проекта). Иначе — `None`.
+/// абсолютный путь — запись вне проекта). Относительный сверяется и по месту на диске
+/// ([`rel_to`] от `root.join(rel)`): каталог-ссылка, точка соединения или файл-ссылка внутри
+/// проекта, ведущие наружу, — тоже вне проекта (проверка 2, F2: запись шла бы по ссылке).
+/// Иначе — `None`.
 fn inside_root(root: &Path, raw: &str) -> Option<String> {
     let s = raw.trim().replace('\\', "/");
     let rel = if Path::new(raw.trim()).is_absolute() || s.starts_with('/') {
@@ -321,7 +325,7 @@ fn inside_root(root: &Path, raw: &str) -> Option<String> {
     } else {
         s.trim_start_matches("./").to_string()
     };
-    is_inside(&rel).then_some(rel)
+    (is_inside(&rel) && is_inside(&rel_to(root, &root.join(&rel)))).then_some(rel)
 }
 
 /// Отказ `flush` (код 6), если запомненный путь журнала изменений ведёт вне проекта
@@ -329,9 +333,9 @@ fn inside_root(root: &Path, raw: &str) -> Option<String> {
 fn check_remembered(root: &Path) -> Result<(), CliError> {
     match remembered_file(root) {
         Some(Err(raw)) => Err(CliError::input(format!(
-            "{PROJECT_CONFIG}: [{CONFIG_TABLE}] {CONFIG_KEY} = \"{raw}\" — путь вне проекта (`..` \
-             или абсолютный вне корня): журнал изменений — внутри проекта; исправьте или удалите \
-             ключ, либо передайте путь явно (--write <файл>)"
+            "{PROJECT_CONFIG}: [{CONFIG_TABLE}] {CONFIG_KEY} = \"{raw}\" — путь вне проекта (`..`, \
+             абсолютный вне корня, `\\x` или `C:x`, ссылка наружу): журнал изменений — внутри \
+             проекта; исправьте или удалите ключ, либо передайте путь явно (--write <файл>)"
         ))),
         _ => Ok(()),
     }
@@ -389,15 +393,15 @@ fn remember_file(root: &Path, rel: &str) {
     }
 }
 
-/// Путь `rel` ([`rel_to`]) — внутри корня: относительный, без `..`.
+/// Путь `rel` ([`rel_to`]) — внутри корня: только имена (и `.`), хотя бы одно имя. Без `..`,
+/// корня и префикса диска: на Windows `\x` (от корня диска) и `C:x` (от текущего каталога диска)
+/// — относительные для [`Path::is_relative`], но ведут вне проекта (проверка 2, F1).
 fn is_inside(rel: &str) -> bool {
+    use std::path::Component as C;
     let p = Path::new(rel);
-    !rel.is_empty()
-        && p.is_relative()
-        && !rel.starts_with('/')
-        && !p
-            .components()
-            .any(|c| matches!(c, std::path::Component::ParentDir))
+    p.components().any(|c| matches!(c, C::Normal(_)))
+        && p.components()
+            .all(|c| matches!(c, C::Normal(_) | C::CurDir))
 }
 
 /// Путь `p` от корня проекта `/` (вне корня — как есть); файла и его каталогов может ещё не быть.
@@ -887,7 +891,8 @@ mod tests {
 
     /// M8.10 §17.6в п. 3, раунд правок 1: `[changes] file` — относительный без `..` или
     /// абсолютный внутри корня; `../x.md` и абсолютный путь вне корня — `Err` (значение как
-    /// есть), `changelog_path` их не берёт (как будто ключа нет).
+    /// есть), `changelog_path` их не берёт (как будто ключа нет). Проверка 2 (F1): на Windows
+    /// `\x.md` и `C:x.md` — тоже `Err`.
     #[test]
     fn remembered_file_inside_root_only() {
         let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-tmp");
@@ -908,7 +913,13 @@ mod tests {
         let abs_in = root.join("docs").join("CHANGES.md");
         set(abs_in.to_str().unwrap());
         assert_eq!(remembered_file(&root), Some(Ok("docs/CHANGES.md".into())));
-        for bad in ["../x.md", "docs/../../x.md"] {
+        // проверка 2 (F1): на Windows `\x` — от корня диска, `C:x` — от текущего каталога диска;
+        // `.` — сам корень, не файл
+        let mut bads = vec!["../x.md", "docs/../../x.md", "/x.md", ".", "./"];
+        if cfg!(windows) {
+            bads.extend([r"\x.md", "C:x.md", r"C:docs\x.md"]);
+        }
+        for bad in bads {
             set(bad);
             assert_eq!(remembered_file(&root), Some(Err(bad.to_string())), "{bad}");
             assert_eq!(changelog_path(&root), None, "{bad}");

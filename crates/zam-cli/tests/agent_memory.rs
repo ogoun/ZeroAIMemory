@@ -867,8 +867,9 @@ fn import_old_server_without_similar_check() {
 /// Проверка M8.10, цикл 1 (хотфикс 0b9390a9 без теста): 3 срока проверки похожих подряд прерывают
 /// перенос; ошибка не-срока (422) счёт сбрасывает; после прерывания запросов нет, запись вне
 /// реестра — в «не перенесено ещё N», а перенесённая прежде (реестр) — дубль, не в N; код выхода —
-/// первой ошибки (срок — 2). Срок проверки — подмена `ZAM_TEST_SIMILAR_WAIT_MS` (300 мс), ответ
-/// заглушки — через 3 с.
+/// первой ошибки (срок — 2). Срок проверки — подмена `ZAM_TEST_SIMILAR_WAIT_MS` (1 с: 300 мс мало
+/// под нагрузкой параллельного прогона — проверка 2, F4), ответ заглушки — через 5 с. Тест идёт
+/// около 5 с: четыре срока по 1 с и два запуска `zam`.
 #[test]
 fn import_stops_after_similar_timeouts() {
     let p = Proj::new("stop", "http://127.0.0.1:9", "zam_test");
@@ -893,7 +894,7 @@ fn import_stops_after_similar_timeouts() {
                 "--token",
                 "zam_test",
             ])
-            .env("ZAM_TEST_SIMILAR_WAIT_MS", "300")
+            .env("ZAM_TEST_SIMILAR_WAIT_MS", "1000")
             .output()
             .unwrap()
     };
@@ -941,7 +942,7 @@ fn import_stops_after_similar_timeouts() {
                 (_, p) if p.ends_with("/entries/similar") => (
                     200,
                     r#"{"candidates":[]}"#.to_string(),
-                    std::time::Duration::from_secs(3),
+                    std::time::Duration::from_secs(5),
                 ),
                 ("POST", p) if p.ends_with("/entries") => (
                     201,
@@ -970,7 +971,7 @@ fn import_stops_after_similar_timeouts() {
     );
     assert!(
         s.contains(
-            "  ошибка: - — проверка похожих не ответила 3 раза подряд (срок 300 мс) — перенос \
+            "  ошибка: - — проверка похожих не ответила 3 раза подряд (срок 1000 мс) — перенос \
              прерван, не перенесено ещё 1; повторите позже: zam agent-memory import\n"
         ),
         "{s}"

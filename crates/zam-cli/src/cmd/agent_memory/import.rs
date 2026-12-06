@@ -49,7 +49,7 @@ pub const SIMILAR_WAIT: Duration = MCP_RECV_RESPONSE;
 pub const TIMEOUTS_MAX: usize = 3;
 
 /// Ожидание ответа проверки похожих — [`SIMILAR_WAIT`]; отладочная сборка или фича `test-hooks`
-/// — `ZAM_TEST_SIMILAR_WAIT_MS` (тест прерывания переноса ждёт доли секунды, а не 10 мин).
+/// — `ZAM_TEST_SIMILAR_WAIT_MS` (тест прерывания переноса ждёт секунду, а не 10 мин).
 fn similar_wait() -> Duration {
     #[cfg(any(feature = "test-hooks", debug_assertions))]
     if let Some(ms) = std::env::var("ZAM_TEST_SIMILAR_WAIT_MS")

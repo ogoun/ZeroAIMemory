@@ -352,6 +352,78 @@ fn flush_write_idempotent_keeps_bom_crlf() {
     assert!(!p.read("CHANGELOG.md").contains(&format!("zam:c:{c}")));
 }
 
+/// Символическая ссылка (или точка соединения Windows — без прав администратора) `link` на
+/// каталог `target`.
+fn dir_link(target: &Path, link: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link).is_ok()
+    }
+    #[cfg(windows)]
+    {
+        // `mklink` разбирает `/…` внутри пути как ключ — полный путь с `\`
+        let win = |p: &Path| {
+            let full = match (p.parent().map(std::fs::canonicalize), p.file_name()) {
+                (Some(Ok(dir)), Some(name)) => dir.join(name),
+                _ => p.to_path_buf(),
+            };
+            let s = full.to_string_lossy().replace('/', "\\");
+            s.strip_prefix(r"\\?\").map_or(s.clone(), str::to_string)
+        };
+        std::os::windows::fs::symlink_dir(target, link).is_ok()
+            || std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(win(link))
+                .arg(win(target))
+                .output()
+                .is_ok_and(|o| o.status.success())
+    }
+}
+
+/// Проверка 2 M8.10 (F1, F2): `[changes] file` чужого `.zeroaimemory/config.toml` не уводит
+/// запись за пределы проекта — на Windows `\x` (от корня диска) и `C:x` (от текущего каталога
+/// диска), везде — каталог-ссылка внутри проекта, ведущий наружу (на Windows — точка
+/// соединения). `flush --write` без пути отказывает кодом 6 до запросов (сервер недоступен —
+/// иначе был бы код 2), файла вне проекта нет.
+#[test]
+fn flush_refuses_remembered_path_escaping_root() {
+    let p = Proj::new("escape", "http://127.0.0.1:9", "zam_test");
+    let outside = tmp("escape-outside");
+    let name = format!("zam-escape-{}.md", std::process::id());
+    let mut cases: Vec<(String, Vec<PathBuf>)> = Vec::new();
+    #[cfg(windows)]
+    {
+        // корень диска — и пути проекта как есть, и канонического (target/tmp бывает ссылкой)
+        let drive = |r: &Path| r.components().take(2).collect::<PathBuf>().join(&name);
+        let canon = std::fs::canonicalize(&p.root).unwrap();
+        cases.push((format!(r"\{name}"), vec![drive(&p.root), drive(&canon)]));
+        let c = format!("C:{name}");
+        cases.push((
+            c,
+            vec![PathBuf::from(format!(r"C:\{name}")), p.root.join(&name)],
+        ));
+    }
+    if dir_link(&outside, &p.root.join("out")) {
+        cases.push((format!("out/{name}"), vec![outside.join(&name)]));
+    } else {
+        eprintln!("ссылка на каталог не создана — случай со ссылкой пропущен");
+    }
+    for (raw, targets) in &cases {
+        // TOML-строка в одинарных кавычках — без экранирования `\`
+        p.write(
+            ".zeroaimemory/config.toml",
+            &format!("[changes]\nfile = '{raw}'\n"),
+        );
+        let o = p.zam(&["changes", "flush", "--write", "--no-docs"], b"");
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(o.status.code(), Some(6), "{raw}: {err}");
+        assert!(err.contains("путь вне проекта"), "{raw}: {err}");
+        for t in targets {
+            assert!(!t.exists(), "{raw}: создан {}", t.display());
+        }
+    }
+}
+
 /// Долг документации на подставном проекте: документы, упоминающие изменённые файлы, и заметка
 /// памяти со ссылкой на изменённый файл — с причиной; журнал изменений и правленный в той же
 /// записи документ — мимо.

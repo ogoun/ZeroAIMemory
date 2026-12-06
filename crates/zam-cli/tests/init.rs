@@ -3595,10 +3595,11 @@ fn codex_mcp_skipped_when_user_config_has_it() {
     );
 }
 
-/// `--no-mcp` без `--compact` — сервера MCP в `.codex/config.toml` нет, строки MCP Codex нет:
-/// с `--keep-agent-memory` файл не создаётся, без него — только выключатель памяти Codex.
+/// `--no-mcp` без `--compact` — MCP в `.codex/config.toml` не пишется, строки MCP Codex нет: с
+/// `--keep-agent-memory` файла нет вовсе, без него в файле — только выключатель встроенной памяти
+/// Codex (M8.7 §7.2; имя теста — по сути, проверка 2, F5).
 #[test]
-fn codex_no_mcp_flag_writes_nothing() {
+fn codex_no_mcp_flag_writes_only_memory_switch() {
     let (url, tok) = start("codex-no-mcp");
     let p = Proj::new("codex-no-mcp", &url, &tok);
     let o = p.init(
