@@ -146,6 +146,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc  # master, 2026-11-29
         with:
           toolchain: 1.99.1
+      # как в ci.yml: на ubuntu-раннере ~14 ГБ свободно, target тестов workspace к этому подходит
+      # (стенды update_apply заполняли диск Linux) — убираем ненужные проекту SDK (~20 ГБ)
+      - name: освободить место (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2
       # Тот же кэш, что в ci.yml (ключ deps-models-v3 — хэш только манифестов зависимостей и
       # моделей, без deploy/config.example.toml; v3 — с токенизатором bge-m3, задача 11 M4): тег
@@ -168,10 +175,24 @@ jobs:
       - name: fetch-models
         run: cargo xtask fetch-models --test
       - name: test
-        # тесты zam-ml без ORT или MiniLM падают, а не пропускаются
+        # тесты zam-ml без ORT или MiniLM падают, а не пропускаются; причина падения — аннотацией,
+        # как в ci.yml (видна через публичный API без логов): совпадения ошибок, хвост журнала,
+        # место на диске и крупнейшие каталоги тестов
         env:
           ZAM_REQUIRE_ML: "1"
-        run: cargo test --locked --workspace --no-fail-fast
+        shell: bash
+        run: |
+          set -o pipefail
+          if ! cargo test --locked --workspace --no-fail-fast 2>&1 | tee target/test.log; then
+            summary=$( { grep -E -A12 "panicked at|^error(\[|:)|^---- .* stdout ----|FAILED|failures:" target/test.log || true; } | head -c 3000 || true)
+            summary="${summary}"$'\n'"--- tail ---"$'\n'"$(tail -c 600 target/test.log 2>/dev/null || true)"$'\n'"--- df ---"$'\n'"$(df -h / 2>/dev/null | tail -1 || true)"
+            summary="${summary}"$'\n'"--- du target/tmp ---"$'\n'"$(du -sh target/tmp/* 2>/dev/null | sort -h | tail -15 || true)"
+            summary=${summary//'%'/'%25'}
+            summary=${summary//$'\r'/}
+            summary=${summary//$'\n'/'%0A'}
+            echo "::error title=cargo test::${summary}"
+            exit 1
+          fi
 
   package:
     name: package
