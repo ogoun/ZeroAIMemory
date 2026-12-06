@@ -591,6 +591,8 @@
       .map((m) => ({ m, live: liveTasks(m, works?.effective ?? {}, pre?.effective.on ? (pre.effective.conn ?? null) : null) })),
   );
   let externalLive = $derived(externalUsed.some((x) => x.live.length));
+  /** Подключению вне сети задачи назначены, но ни одна не действует. */
+  const IDLE_EXT = ' — сейчас не уходят: задачи не действуют (пауза, режим не «модель» или справка выключена)';
 </script>
 
 <section class="panel models-page" aria-labelledby="models-h">
@@ -630,8 +632,7 @@
       </p>
       {#each externalUsed as { m, live } (m.id)}
         <p>
-          «{m.name}» — {m.host || 'адрес подключения'}: {tasksText(m.tasks, models?.tasks ?? [])}{#if !live.length}
-            — сейчас не уходят: задачи не действуют (пауза, режим не «модель» или справка выключена){/if}
+          «{m.name}» — {m.host || 'адрес подключения'}: {tasksText(m.tasks, models?.tasks ?? [])}{live.length ? '' : IDLE_EXT}
         </p>
       {/each}
       <p>
