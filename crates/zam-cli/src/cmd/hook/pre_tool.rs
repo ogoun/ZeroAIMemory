@@ -35,7 +35,10 @@
 //!
 //! M8.10 §4.1: у Kimi Code строка знания о файле — запись `file` очереди отложенного вывода
 //! (предмет — нормализованный путь), подсказка триггера — запись `trigger` (предмет — id
-//! триггера): новая запись того же предмета заменяет прежнюю ([`super::deferred`]).
+//! триггера): новая запись того же предмета заменяет прежнюю ([`super::deferred`]). Повтор
+//! подсказки через [`REPEAT_AFTER`] вызовов (M8.7 §4.3) очередь не гасит фильтром выданных
+//! ссылок: ссылка повтора забывается ([`super::deferred::forget_ids`]) **[решение контроллера
+//! M8.10, i:01M94WDZ94EAWARGXMTZ8XDQD6]**.
 
 use regex::RegexBuilder;
 // пути из входа инструментов агента — общие с адаптерами снимка сессии (§8а)
@@ -189,19 +192,30 @@ pub fn run(env: &Env, inp: &Input, s: &Settings) -> Output {
     if let Some(c) = cache::usable_triggers(env, server.as_deref()) {
         let found = matches(&c.triggers, tool, &files, command.as_deref(), env);
         let mut taken: Vec<&str> = Vec::new();
+        // повторы M8.7 §4.3: их ссылки очередь Kimi забывает — строка выдаётся снова
+        let mut again: Vec<String> = Vec::new();
         for (t, lead) in found {
             if taken.contains(&t.entry_id.as_str()) {
                 continue;
             }
             taken.push(&t.entry_id);
-            if let Some(sh) = shown.as_mut()
-                && !due(sh, &t.entry_id)
-            {
-                continue;
+            if let Some(sh) = shown.as_mut() {
+                let repeat = sh.shown.iter().any(|x| *x == t.entry_id);
+                if !due(sh, &t.entry_id) {
+                    continue;
+                }
+                if repeat {
+                    again.push(format!("i:{}", t.entry_id));
+                }
             }
             let line = t.hint(&lead);
             hold(Class::Trigger, &t.id, &line);
             lines.push(line);
+        }
+        // [решение контроллера M8.10, i:01M94WDZ94EAWARGXMTZ8XDQD6]: фильтр выданных ссылок
+        // очереди (§4.1) не гасит осознанный повтор
+        if defer && let Some(id) = session {
+            deferred::forget_ids(env, id, &again);
         }
     }
     if dirty && let (Some(id), Some(sh)) = (session, shown.as_ref()) {

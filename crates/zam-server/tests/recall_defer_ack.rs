@@ -2,18 +2,24 @@
 //! `session_seen` и `usage` при выдаче, токен `defer_seen`; `ack` следующего `/recall` сессии —
 //! отметки и `usage(recall_shown)` до отбора подсказок `prompt`; токен другой сессии и плохой
 //! токен — пропуск с WARN, ответ не портится; больше 32 подтверждений — последние 32 (Ruling
-//! F17); старый клиент без `defer` — отметки при выдаче, как раньше. WARN — subscriber потока
-//! теста (`#[tokio::test]` — однопоточный рантайм).
+//! F17); старый клиент без `defer` — отметки при выдаче, как раньше. Раунд правок 1 (review T8):
+//! поддельный токен не засчитывается, цель вне области запроса отбрасывается, повтор того же
+//! токена засчитывается один раз. WARN — subscriber потока теста (`#[tokio::test]` —
+//! однопоточный рантайм).
 mod common;
 
 use std::io::Write;
 use std::sync::{Arc, Mutex};
 
 use axum::http::{Method, StatusCode};
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use common::api::{Api, Resp, api};
 use serde_json::{Value, json};
 use tracing_subscriber::fmt::MakeWriter;
 use zam_core::{Id, TargetKind, TargetRef};
+use zam_server::api::recall::defer_ack;
+use zam_store::{RECALL_PART, SeenKey, SeenTarget};
 
 const RECALL: &str = "/api/v1/recall";
 const ERR: &str = "quasar failed at 0x1F";
@@ -293,4 +299,139 @@ async fn old_client_without_defer_marked_as_before() {
     );
     let j = ok(&a, &tok, Some("s1"), prompt(&[])).await;
     assert!(!ids(&j).contains(&me), "{j}");
+}
+
+/// Review T8 Important 1: поддельный токен не засчитывается — без подписи, с чужой подписью,
+/// с данными, изменёнными после подписи (другой номер); WARN «подпись не сходится», `usage`
+/// нет, следующий `prompt` выдаёт подсказку.
+#[tokio::test]
+async fn forged_token_not_counted() {
+    let (buf, _g) = capture();
+    let a = server("forged").await;
+    let (uid, tok, me, id) = quasar(&a).await;
+    let t = token(&a, &tok, "s1", &me).await;
+    let (payload, sig) = t.split_once('.').expect("токен с подписью");
+    let raw = URL_SAFE_NO_PAD.decode(payload).unwrap();
+    let mut v: Value = serde_json::from_slice(&raw).unwrap();
+    v["n"] = json!(format!("{:032x}", 1u128));
+    let forged = vec![
+        payload.to_string(),
+        format!("{payload}.{}", "A".repeat(sig.len())),
+        format!("{}.{sig}", URL_SAFE_NO_PAD.encode(v.to_string())),
+    ];
+    ok(
+        &a,
+        &tok,
+        Some("s1"),
+        json!({"event": "prompt", "prompt": "продолжай", "ack": forged}),
+    )
+    .await;
+    let log = buf.text();
+    assert!(log.contains("подпись не сходится"), "{log}");
+    assert!(log.contains("токен без подписи"), "{log}");
+    assert_eq!(shown(&a, &uid, &id).await, 0);
+    assert!(usage_rows(&a, &uid).await.is_empty());
+    let j = ok(&a, &tok, Some("s1"), prompt(&[])).await;
+    assert!(ids(&j).contains(&me), "не засчитано — выдаётся снова: {j}");
+}
+
+/// Решение `G` пользователя (не в области запроса без `X-Zam-Solution`).
+const G: &str = "0192f1c4-7a1e-7c3b-9a55-2b1f6f0d9e81";
+
+/// Отметка показа записи `entry` базы `owner` (часть — подсказка целиком).
+fn mark(owner: &str, entry: &str) -> (SeenKey, i64) {
+    (
+        SeenKey {
+            owner_id: owner.parse().unwrap(),
+            target: SeenTarget::Ref(TargetRef {
+                kind: TargetKind::Entry,
+                id: entry.parse().unwrap(),
+            }),
+            part: RECALL_PART.to_string(),
+        },
+        1,
+    )
+}
+
+/// Review T8 Important 1: подписанный токен (ключ процесса общий с тестом — подделкой не
+/// отличить) с целью вне области запроса — запись решения, которого нет в запросе, и
+/// неизвестная запись: отметки пропущены с WARN, `usage` нет; цель в области (Knowledge) из того
+/// же токена засчитана.
+#[tokio::test]
+async fn ack_outside_scope_dropped() {
+    let (buf, _g) = capture();
+    let a = server("scope").await;
+    let (uid, tok, _, id) = quasar(&a).await;
+    let r = a
+        .tok(
+            &tok,
+            Method::POST,
+            "/api/v1/solutions",
+            Some(json!({"agent_solution_id": G, "name": "Другое"})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    let r = a
+        .tok(
+            &tok,
+            Method::POST,
+            &format!("/api/v1/spaces/{G}/entries"),
+            Some(
+                json!({"kind": "insight", "title": "Чужая ловушка", "body": "Вне области.",
+                        "data": {"kind": "gotcha"}}),
+            ),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    let other = r.json()["id"].as_str().unwrap().to_string();
+    let unknown = Id::new().to_string();
+    let t = defer_ack::encode(
+        "s1",
+        &[mark(&uid, &other), mark(&uid, &unknown), mark(&uid, &id)],
+    );
+    ok(
+        &a,
+        &tok,
+        Some("s1"),
+        json!({"event": "prompt", "prompt": "продолжай", "ack": [t]}),
+    )
+    .await;
+    let log = buf.text();
+    assert!(
+        log.contains("пространство цели вне области запроса"),
+        "{log}"
+    );
+    assert!(log.contains("цель не найдена в базе владельца"), "{log}");
+    assert_eq!(shown(&a, &uid, &other).await, 0);
+    assert_eq!(shown(&a, &uid, &id).await, 1);
+    assert_eq!(
+        usage_rows(&a, &uid).await,
+        [(uid.clone(), Some("s1".into()), "post_tool".into())]
+    );
+}
+
+/// Review T8 Minor 4: тот же токен, присланный повторно (ответ до хука не дошёл), засчитывается
+/// один раз — одна строка `usage`, без WARN.
+#[tokio::test]
+async fn ack_repeat_counted_once() {
+    let (buf, _g) = capture();
+    let a = server("repeat").await;
+    let (uid, tok, me, id) = quasar(&a).await;
+    let t = token(&a, &tok, "s1", &me).await;
+    for _ in 0..3 {
+        ok(
+            &a,
+            &tok,
+            Some("s1"),
+            json!({"event": "prompt", "prompt": "продолжай", "ack": [t.clone()]}),
+        )
+        .await;
+    }
+    assert_eq!(shown(&a, &uid, &id).await, 1);
+    assert_eq!(usage_rows(&a, &uid).await.len(), 1);
+    assert!(
+        !buf.text().contains("подтверждение показа"),
+        "{}",
+        buf.text()
+    );
 }

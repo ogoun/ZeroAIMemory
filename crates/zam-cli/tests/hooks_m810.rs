@@ -5,7 +5,10 @@
 //! и хранит токен `defer_seen` в записи очереди; запись ушла с `prompt` — токен в подтверждениях
 //! `cache/defer-ack-<сессия>.json`; следующий `/recall` сессии несёт их полем `ack`, ответ 2xx
 //! снимает отправленное, сбой (5xx, сеть) — оставляет; больше 32 — старейшие отбрасываются со
-//! строкой в `hooks.log` (Review Focus 5). Хук при этом не ждёт и не падает.
+//! строкой в `hooks.log` (Review Focus 5). Хук при этом не ждёт и не падает. Раунд правок 1:
+//! повтор триггера через 30 вызовов у Kimi доходит до модели (решение контроллера,
+//! i:01M94WDZ94EAWARGXMTZ8XDQD6); ссылки ответа `prompt` — в выданных, снятая фильтром запись
+//! подтверждается; пакет восстановления подтверждений не несёт.
 mod common;
 use std::path::PathBuf;
 use std::process::Output;
@@ -334,5 +337,178 @@ fn ack_file_kept_on_failure_capped_32() {
     let (ok_url, ok_seen) = stub(200);
     p.hook(&ok_url, "prompt", "kimi", &p.prompt("k1", "Снова"));
     assert_eq!(recalls(&ok_seen, "prompt")[0]["ack"], json!(want));
+    assert!(p.acks("k1").is_none());
+}
+
+/// Кэш триггеров вручную: `command_regex` `^git push --force` записи `entry` (сервер `server`).
+fn write_triggers(p: &Proj, server: &str, entry: &str) {
+    let c = json!({
+        "etag": "e1", "fetched_at": "2026-12-06T00:00:00Z", "server": server, "solution": G,
+        "triggers": [{"id": "t1", "entry_id": entry, "type": "command_regex",
+                      "pattern": "^git push --force", "tools": null, "title": "Не форсить main",
+                      "insight_kind": "gotcha", "certainty": "theorem", "space": "knowledge"}],
+    });
+    std::fs::create_dir_all(p.cache()).unwrap();
+    std::fs::write(p.cache().join("triggers.json"), c.to_string()).unwrap();
+}
+
+/// `PreToolUse` Kimi Code: команда `cmd`.
+fn shell(p: &Proj, session: &str, cmd: &str) -> Value {
+    p.ev(
+        "PreToolUse",
+        session,
+        json!({"tool_name": "Bash", "tool_call_id": "t1", "tool_input": {"command": cmd}}),
+    )
+}
+
+/// Решение контроллера M8.10 (i:01M94WDZ94EAWARGXMTZ8XDQD6, review T8 Important 2): у Kimi
+/// напоминание о триггере через 30 вызовов `pre-tool` (M8.7 §4.3) доходит до модели, хотя
+/// ссылка уже выдана в сессии (фильтр §4.1); до срока повтора строки нет.
+#[test]
+fn kimi_trigger_repeat_after_30_calls_delivered() {
+    let _g = serial();
+    let p = Proj::new("repeat");
+    let entry = rf(7)[2..].to_string();
+    let line = format!("ZeroAIMemory: Не форсить main [gotcha·th] {}", rf(7));
+    write_triggers(&p, DEAD, &entry);
+    p.hook(
+        DEAD,
+        "pre-tool",
+        "kimi",
+        &shell(&p, "k1", "git push --force"),
+    );
+    assert_eq!(p.queue("k1").len(), 1, "{}", p.log());
+    let o = p.hook(DEAD, "prompt", "kimi", &p.prompt("k1", "Дальше"));
+    assert!(stdout(&o).contains(&line), "{}", stdout(&o));
+    // до срока повтора — строки нет: показ уже отмечен
+    p.hook(
+        DEAD,
+        "pre-tool",
+        "kimi",
+        &shell(&p, "k1", "git push --force"),
+    );
+    assert!(p.queue("k1").is_empty(), "{:?}", p.queue("k1"));
+    for _ in 0..28 {
+        p.hook(DEAD, "pre-tool", "kimi", &shell(&p, "k1", "ls"));
+    }
+    // 31-й вызов: с прошлого показа 30 вызовов — повтор, ссылка забыта, строка выдаётся снова
+    p.hook(
+        DEAD,
+        "pre-tool",
+        "kimi",
+        &shell(&p, "k1", "git push --force"),
+    );
+    assert_eq!(p.queue("k1").len(), 1, "{}", p.log());
+    let o = p.hook(DEAD, "prompt", "kimi", &p.prompt("k1", "Ещё"));
+    assert!(
+        stdout(&o).contains(&line),
+        "повтор M8.7 §4.3: {}",
+        stdout(&o)
+    );
+    assert!(p.queue("k1").is_empty());
+}
+
+/// Заглушка review T8: `/recall` `prompt` — подсказка со ссылкой [`rf`]`(5)`, `post_tool` —
+/// подсказка к ошибке с той же ссылкой (с `defer: true` — и токен `tok-p`), прочие события —
+/// пустой ответ; прочие пути — `200 {}`.
+fn stub_same_ref() -> (String, common::Seen) {
+    common::stub_body(Arc::new(|_: &str, path: &str, _: usize, b: &Value| {
+        if path != RECALL {
+            return (200, "{}".to_string(), Duration::ZERO);
+        }
+        let text = if b["event"] == "post_tool" {
+            format!(
+                "ZeroAIMemory: эта ошибка уже разбиралась: Квазар [gotcha·th] {}",
+                rf(5)
+            )
+        } else if b["event"] == "prompt" {
+            format!("ZeroAIMemory: Квазар коварен [gotcha·th] {}", rf(5))
+        } else {
+            String::new()
+        };
+        let mut v = json!({"text": text, "items": [], "warnings": []});
+        if b["defer"] == true {
+            v["defer_seen"] = json!("tok-p");
+        }
+        (200, v.to_string(), Duration::ZERO)
+    }))
+}
+
+/// Review T8 Minor 2 и Minor 1: ссылка из ответа самого `prompt` — в выданных сессии; подсказка
+/// к ошибке с той же ссылкой из очереди не повторяется, но её токен уходит в подтверждения: цель
+/// агент уже видел.
+#[test]
+fn prompt_output_ids_suppress_queue_and_ack_filtered() {
+    let _g = serial();
+    let p = Proj::new("prompt-ids");
+    let (url, _) = stub_same_ref();
+    let o = p.hook(
+        &url,
+        "prompt",
+        "kimi",
+        &p.prompt("k1", "Расскажи про квазар"),
+    );
+    assert!(stdout(&o).contains(&rf(5)), "{}", stdout(&o));
+    let ids = p
+        .session_file("defer-ids", "k1", ".json")
+        .map(|f| std::fs::read_to_string(f).unwrap())
+        .unwrap_or_default();
+    assert!(ids.contains(&rf(5)), "{ids}\n{}", p.log());
+    p.hook(
+        &url,
+        "post-tool",
+        "kimi",
+        &p.failure("kimi", "k1", "quasar failed"),
+    );
+    let q = p.queue("k1");
+    assert_eq!(q.len(), 1, "{q:?}");
+    assert_eq!(q[0]["ack"], "tok-p", "{}", q[0]);
+    let o = p.hook(DEAD, "prompt", "kimi", &p.prompt("k1", "Дальше"));
+    assert!(
+        !stdout(&o).contains("эта ошибка уже разбиралась"),
+        "{}",
+        stdout(&o)
+    );
+    assert!(
+        p.queue("k1").is_empty(),
+        "снятая фильтром запись — с очереди"
+    );
+    assert_eq!(p.acks("k1"), Some(vec!["tok-p".to_string()]));
+}
+
+/// Review T8 Minor 4: после сжатия `prompt` шлёт пакет восстановления и подсказки запроса
+/// параллельно — подтверждения уходят запросом `prompt`, не пакетом восстановления.
+#[test]
+fn recovery_does_not_carry_ack() {
+    let _g = serial();
+    let p = Proj::new("recovery-ack");
+    let (url, seen) = stub(200);
+    p.hook(
+        &url,
+        "post-tool",
+        "kimi",
+        &p.failure("kimi", "k1", "quasar failed"),
+    );
+    p.hook(DEAD, "prompt", "kimi", &p.prompt("k1", "Почини деплой"));
+    assert_eq!(p.acks("k1"), Some(vec!["tok-0".to_string()]));
+    // сжатие посреди хода: метка ставится без сети
+    p.hook(
+        DEAD,
+        "checkpoint",
+        "kimi",
+        &p.ev("PostCompact", "k1", json!({"trigger": "auto"})),
+    );
+    assert!(
+        p.session_file("kcompact", "k1", ".json").is_some(),
+        "{}",
+        p.log()
+    );
+    p.hook(&url, "prompt", "kimi", &p.prompt("k1", "Продолжай"));
+    let rec = recalls(&seen, "recovery");
+    assert_eq!(rec.len(), 1, "{rec:?}\n{}", p.log());
+    assert!(rec[0].get("ack").is_none(), "{}", rec[0]);
+    let r = recalls(&seen, "prompt");
+    assert_eq!(r.len(), 1, "{r:?}");
+    assert_eq!(r[0]["ack"], json!(["tok-0"]), "{}", r[0]);
     assert!(p.acks("k1").is_none());
 }

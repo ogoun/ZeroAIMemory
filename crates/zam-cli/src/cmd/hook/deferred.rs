@@ -20,8 +20,12 @@
 //!   строка, все ссылки которой (`[a-z]:<ULID>`) уже выданы этой сессии (`cache/defer-ids-
 //!   <сессия>.json`, до [`IDS_MAX`] за сутки) или более ранней записью этой выдачи, не выдаётся,
 //!   даже если формулировка другая; внутри одной записи и у дайджеста фильтра по ссылкам нет.
-//!   Выданные ссылки забываются с новым стартом сессии и сжатием контекста **[решение исполнителя
-//!   M8.10]**: контекст агента потерян.
+//!   Выданные ссылки — всё, что ушло агенту с `prompt`: выдача очереди и ответ самого запроса
+//!   ([`remember_ids`]). Забываются они с новым стартом сессии и сжатием контекста **[решение
+//!   исполнителя M8.10]**: контекст агента потерян. Повтор подсказки триггера через
+//!   `REPEAT_AFTER` вызовов `pre-tool` (M8.7 §4.3) — осознанный: `pre-tool` забывает ссылку
+//!   этой строки ([`forget_ids`]), и она выдаётся снова **[решение контроллера M8.10,
+//!   i:01M94WDZ94EAWARGXMTZ8XDQD6]**.
 //! - **Сводка файлов**: больше [`FILES_SUMMARY_FROM`] непустых записей `file` в выдаче — одна
 //!   строка «ZeroAIMemory: о файлах A, B, C и ещё N в памяти: <до 8 id>» на месте первой из них.
 //! - **Бюджет**: канал `prompt` ([`super::output::channel_max`]); подсказкам самого запроса
@@ -38,15 +42,19 @@
 //!   `post_tool_local`) хук придерживает при записи в очередь ([`hold_tokens`], строка учёта с
 //!   текстом: запись получает долю по своим строкам) и ставит в очередь учёта, только когда запись
 //!   выдана `prompt` (строки одного вывода — одной строкой учёта); выброшенное по сроку, вытеснение
-//!   или повтор не учитывается. Текст сервера (`session_start`) сервер учитывает сам, когда его
-//!   отдаёт (`session_seen` нужен сразу: подсказки следующего `prompt` не повторяют дайджест).
+//!   или повтор не учитывается. Текст сервера (`session_start`, `post_tool`) сервер учитывает сам,
+//!   когда его отдаёт (`session_tokens`); показ дайджеста отмечается тоже сразу (`session_seen`
+//!   нужен сразу: подсказки следующего `prompt` не повторяют дайджест), а подсказок к ошибке —
+//!   по подтверждению (ниже).
 //! - **Показ по факту доставки** (M8.10 §4.2): подсказки к ошибке хук просит с `defer: true` —
 //!   сервер не отмечает их показанными, а отдаёт токен `defer_seen`; он лежит в записи (`ack`) и,
-//!   когда запись выдана с непустым текстом (не обрезанной), переходит в подтверждения
-//!   `cache/defer-ack-<сессия>.json` (до [`ACK_MAX`], старейшие сверх — отбрасываются со строкой
-//!   в журнале). Следующий `/recall` сессии несёт их полем `ack` ([`acks`]); 2xx — отправленное
-//!   снимается ([`clear_acks`]), сбой — ждёт следующего запроса. Выброшенное сроком или
-//!   вытеснением сервер не отмечает — `prompt` может выдать его снова.
+//!   когда запись снята выдачей целиком (не обрезанной; и когда все её строки уже ушли агенту
+//!   другими строками — фильтром выше), переходит в подтверждения `cache/defer-ack-<сессия>.json`
+//!   (до [`ACK_MAX`], старейшие сверх — отбрасываются со строкой в журнале). Следующий `/recall`
+//!   сессии, кроме пакета восстановления (подтверждения нужны отбору самого `prompt`), несёт их
+//!   полем `ack` ([`acks`]); 2xx — отправленное снимается ([`clear_acks`]), сбой — ждёт
+//!   следующего запроса. Выброшенное сроком или вытеснением сервер не отмечает — `prompt` может
+//!   выдать его снова.
 //! - Правка очереди — под замком файла (как очередь запусков субагентов): `pre-tool` ждёт его не
 //!   дольше [`PUSH_WAIT`], `prompt` — [`TAKE_WAIT`]; не взят — работа без замка (fail-open).
 //!   Выданные ссылки правятся под замком очереди, подтверждения — под своим.
@@ -519,7 +527,8 @@ fn sift(units: &[Unit], known: &HashSet<String>) -> Vec<String> {
 }
 
 /// Части с записями `file` одной сводкой на месте первой непустой из них (`files` — номера
-/// непустых частей `file` в `units`, `texts` — их тексты после фильтров).
+/// непустых частей `file` в `units`, `texts` — их тексты после фильтров). В строке сводки нет
+/// ссылок из `known` и из частей перед сводкой: они уже выданы (review T8 Minor 8).
 fn summarize(
     q: &[Item],
     units: Vec<Unit>,
@@ -531,10 +540,12 @@ fn summarize(
         .iter()
         .filter_map(|&u| q[units[u].items[0]].subject.as_deref())
         .collect();
+    let first = files[0];
+    let before: HashSet<String> = texts[..first].iter().flat_map(|t| refs(t)).collect();
     let mut ids: Vec<String> = Vec::new();
     for &u in files {
         for r in refs(&texts[u]) {
-            if !known.contains(&r) && !ids.contains(&r) {
+            if !known.contains(&r) && !before.contains(&r) && !ids.contains(&r) {
                 ids.push(r);
             }
         }
@@ -554,7 +565,6 @@ fn summarize(
         .filter(|u| u.is_file(q))
         .flat_map(|u| u.items.iter().copied())
         .collect();
-    let first = files[0];
     let mut out = Vec::new();
     for (n, u) in units.into_iter().enumerate() {
         if n == first {
@@ -579,7 +589,7 @@ struct Picked {
     taken: Vec<usize>,
     /// Учёт выданного: строки одного вывода (момент записи, событие) — одной строкой.
     tokens: Vec<TokenLine>,
-    /// Токены показа выданных записей.
+    /// Токены показа выданных записей (и снятых фильтром: их строки агент уже видел).
     acks: Vec<String>,
     /// Выданные ссылки.
     ids: Vec<String>,
@@ -647,14 +657,15 @@ fn pick<K: Ord>(
             break;
         }
         p.taken.extend(&u.items);
+        // подтверждается и запись, снятая фильтром целиком: её цели агент видел другими строками
+        // (review T8 Minor 1); учёта у неё нет
+        p.acks
+            .extend(u.items.iter().filter_map(|&i| q[i].ack.clone()));
         if text.is_empty() {
-            // всё уже выдано — учёта и подтверждения нет
             continue;
         }
         used += sep + size;
         tokens.extend(unit_tokens(q, u, text));
-        p.acks
-            .extend(u.items.iter().filter_map(|&i| q[i].ack.clone()));
         p.ids.extend(refs(text));
         parts.push(text.clone());
     }
@@ -730,11 +741,14 @@ struct IdMark {
     at: Timestamp,
 }
 
+/// Выданные ссылки сессии за сутки; битый файл — строка в журнал, начинаются заново.
 fn read_marks(env: &Env, session: &str) -> Vec<IdMark> {
     let now = Timestamp::now().0;
     read_json_file::<Vec<IdMark>>(&ids_path(env, session))
-        .ok()
-        .flatten()
+        .unwrap_or_else(|e| {
+            env.log(&format!("выданные ссылки битые, начаты заново: {e}"));
+            None
+        })
         .unwrap_or_default()
         .into_iter()
         .filter(|m| fresh(m.at, DEFER_TTL, now))
@@ -760,6 +774,41 @@ fn add_ids(env: &Env, session: &str, new: &[String]) {
 /// Выданные ссылки сессии забываются (новый старт, сжатие контекста).
 pub fn clear_ids(env: &Env, session: &str) {
     let _ = std::fs::remove_file(ids_path(env, session));
+}
+
+/// Ссылки `ids` забываются (под замком очереди): строка с ними снова выдаётся. Повтор подсказки
+/// триггера через `REPEAT_AFTER` вызовов `pre-tool` (M8.7 §4.3) — осознанный **[решение
+/// контроллера M8.10, i:01M94WDZ94EAWARGXMTZ8XDQD6]**. Нет файла — ничего.
+pub fn forget_ids(env: &Env, session: &str, ids: &[String]) {
+    let file = ids_path(env, session);
+    if ids.is_empty() || !file.is_file() {
+        return;
+    }
+    let lock = file_lock(&path(env, session), PUSH_WAIT);
+    let mut v = read_marks(env, session);
+    let n = v.len();
+    v.retain(|m| !ids.contains(&m.id));
+    if v.len() != n {
+        write_or_remove(env, &file, &v, "выданных ссылок");
+    }
+    drop(lock);
+}
+
+/// Ссылки вывода `prompt` (`text`: выдача очереди, ответ запроса, пакет восстановления) — в
+/// выданные сессии (M8.10 §4.1 «выданы в этой сессии», review T8 Minor 2): очередь не повторит
+/// строку, все ссылки которой агент уже получил. Только Kimi Code; нет ссылок — ничего.
+pub fn remember_ids(env: &Env, session: &str, text: &str) {
+    if env.agent != Agent::Kimi {
+        return;
+    }
+    let ids = refs(text);
+    if ids.is_empty() {
+        return;
+    }
+    let _ = std::fs::create_dir_all(env.cache_dir());
+    let lock = file_lock(&path(env, session), TAKE_WAIT);
+    add_ids(env, session, &ids);
+    drop(lock);
 }
 
 fn read_acks(env: &Env, path: &std::path::Path) -> Vec<String> {
@@ -1482,6 +1531,152 @@ mod tests {
         assert_eq!(acks(&e, "s"), ["n4"]);
         clear_acks(&e, "s", &["n4".to_string()]);
         assert!(!ack_path(&e, "s").exists());
+    }
+
+    /// Review T8 Minor 1: запись, снятая фильтром целиком (её ссылка выдана дайджестом той же
+    /// выдачи), подтверждает свой токен; обрезанная первая запись — нет.
+    #[test]
+    fn filtered_entry_acked_cut_not() {
+        let _g = serial();
+        let e = env("filtered-ack", Kind::PreTool);
+        let a = rf('i', 1);
+        let digest = format!("## Дайджест\nZeroAIMemory: ловушка [gotcha] {a}");
+        put(&e, Class::Digest, None, &digest);
+        let hint = format!("ZeroAIMemory: эта ошибка уже разбиралась: ловушка [gotcha·th] {a}");
+        hold_tag(Tag {
+            class: Class::Error,
+            subject: Some("Bash:fp".into()),
+            text: hint.clone(),
+            ack: Some("tok-a".into()),
+        });
+        push(&at(&e, Kind::PostTool), Some("s"), &ctx(&hint));
+        let p = at(&e, Kind::Prompt);
+        assert_eq!(take(&p, Some("s"), 7000), digest);
+        assert!(
+            !path(&e, "s").exists(),
+            "снятая фильтром запись — с очереди"
+        );
+        assert_eq!(acks(&p, "s"), ["tok-a"]);
+        clear_acks(&p, "s", &["tok-a".to_string()]);
+        // обрезанная первая запись — без подтверждения
+        let long = format!("ZeroAIMemory: строка подсказки {}\n", rf('i', 2)).repeat(40);
+        hold_tag(Tag {
+            class: Class::Error,
+            subject: Some("Bash:fp2".into()),
+            text: long.clone(),
+            ack: Some("tok-cut".into()),
+        });
+        push(&at(&e, Kind::PostTool), Some("s"), &ctx(&long));
+        let t = take(&p, Some("s"), 200);
+        assert!(t.contains("обрезаны"), "{t}");
+        assert!(acks(&p, "s").is_empty(), "{:?}", acks(&p, "s"));
+    }
+
+    /// Review T8 Minor 8: строка сводки файлов не повторяет ссылку, выданную прежней частью этой
+    /// выдачи (дайджестом).
+    #[test]
+    fn files_summary_skips_ids_of_earlier_parts() {
+        let _g = serial();
+        let e = env("summary-ids", Kind::PreTool);
+        let r = |n: u32| rf('i', n);
+        let digest = format!("## Дайджест\nZeroAIMemory: ловушка [gotcha] {}", r(0));
+        put(&e, Class::Digest, None, &digest);
+        for (n, f) in ["a.rs", "b.rs", "c.rs", "d.rs"].into_iter().enumerate() {
+            put(
+                &e,
+                Class::File,
+                Some(f),
+                &format!(
+                    "ZeroAIMemory: о файле {f} в памяти: Ловушка [gotcha] {}; Своё [note] {}",
+                    r(0),
+                    r(n as u32 + 1)
+                ),
+            );
+        }
+        assert_eq!(
+            take(&at(&e, Kind::Prompt), Some("s"), 7000),
+            format!(
+                "{digest}\n\nZeroAIMemory: о файлах a.rs, b.rs, c.rs и ещё 1 в памяти: {} {} {} {}",
+                r(1),
+                r(2),
+                r(3),
+                r(4)
+            )
+        );
+    }
+
+    /// Решение контроллера M8.10 (i:01M94WDZ94EAWARGXMTZ8XDQD6): ссылка, забытая повтором
+    /// триггера, снова выдаётся; прочие выданные помнятся; без файла — ничего.
+    #[test]
+    fn forget_ids_lets_repeat_through() {
+        let _g = serial();
+        let e = env("forget", Kind::PreTool);
+        let (a, b) = (rf('i', 1), rf('i', 2));
+        let line = |x: &str| format!("ZeroAIMemory: для *.sh: ловушка [gotcha·th] {x}");
+        put(&e, Class::Trigger, Some("t1"), &line(&a));
+        put(&e, Class::Trigger, Some("t2"), &line(&b));
+        let p = at(&e, Kind::Prompt);
+        assert_eq!(
+            take(&p, Some("s"), 7000),
+            format!("{}\n\n{}", line(&a), line(&b))
+        );
+        // повтор без забывания — снят фильтром выданных ссылок
+        put(&e, Class::Trigger, Some("t1"), &line(&a));
+        assert_eq!(take(&p, Some("s"), 7000), "");
+        assert!(!path(&e, "s").exists());
+        // повтор M8.7 §4.3: ссылка забыта — строка выдаётся снова, `b` помнится
+        forget_ids(&e, "s", std::slice::from_ref(&a));
+        put(&e, Class::Trigger, Some("t1"), &line(&a));
+        put(&e, Class::Trigger, Some("t2"), &line(&b));
+        assert_eq!(take(&p, Some("s"), 7000), line(&a));
+        let ids = read_ids(&p, "s");
+        assert!(ids.contains(&a) && ids.contains(&b), "{ids:?}");
+        clear_ids(&e, "s");
+        forget_ids(&e, "s", std::slice::from_ref(&a));
+        assert!(!ids_path(&e, "s").exists());
+    }
+
+    /// Review T8 Minor 2: ссылки вывода `prompt` (ответ запроса) — в выданные: очередь не
+    /// повторит строку о них; не Kimi — ничего.
+    #[test]
+    fn remember_ids_from_prompt_output() {
+        let _g = serial();
+        let e = env("remember", Kind::Prompt);
+        let a = rf('i', 1);
+        remember_ids(
+            &e,
+            "s",
+            &format!("ZeroAIMemory: к запросу: ловушка [gotcha·th] {a}\nстрока без ссылок"),
+        );
+        assert!(read_ids(&e, "s").contains(&a));
+        put(
+            &e,
+            Class::Error,
+            Some("Bash:fp"),
+            &format!("ZeroAIMemory: эта ошибка уже разбиралась: ловушка [gotcha·th] {a}"),
+        );
+        assert_eq!(take(&e, Some("s"), 7000), "");
+        let claude = Env {
+            agent: Agent::Claude,
+            ..e.clone()
+        };
+        remember_ids(&claude, "s2", &rf('i', 2));
+        assert!(!ids_path(&e, "s2").exists());
+    }
+
+    /// Review T8 Minor 7: битый файл выданных ссылок — строка в журнал, ссылки начинаются заново.
+    #[test]
+    fn broken_ids_file_logged() {
+        let _g = serial();
+        let e = env("ids-broken", Kind::Prompt);
+        std::fs::create_dir_all(e.cache_dir()).unwrap();
+        std::fs::write(ids_path(&e, "s"), "{битый").unwrap();
+        assert!(read_ids(&e, "s").is_empty());
+        let log = std::fs::read_to_string(e.log_path()).unwrap_or_default();
+        assert!(
+            log.contains("выданные ссылки битые, начаты заново"),
+            "{log}"
+        );
     }
 
     #[test]

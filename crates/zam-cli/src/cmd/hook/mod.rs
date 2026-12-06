@@ -9,7 +9,8 @@
 //!   ([`deferred`]); `subagent-start` у Kimi — только журнал сессии.
 //! - **Fail-open:** любая ошибка, паника, тайм-аут, выключенный сервер, пустой или битый
 //!   stdin, чужое событие — пустой вывод и код 0. Ошибки — строкой в
-//!   `.zeroaimemory/logs/hooks.log` ([`log_line`]) без текста промптов, команд и содержимого файлов.
+//!   `.zeroaimemory/logs/hooks.log` ([`log_line`]) без текста промптов, команд и содержимого
+//!   файлов.
 //! - **Корень** — [`project_root`]: каталог с `.zeroaimemory/` вверх от `cwd` из stdin, иначе
 //!   корень git, иначе `cwd`; там `.zeroaimemory/cache/` ([`cache`]) и `.zeroaimemory/logs/`.
 //!   Решение — ближайший `solution.toml` вверх от `cwd`.
@@ -243,7 +244,7 @@ impl Kind {
     /// | `session-start`: `startup`, `clear` (и прочие) | 15 000 |
     /// | `session-start`: `compact`, `resume` | 30 000 |
     /// | `subagent-start`, `subagent-stop` (M8.8) | 15 000 |
-    /// | `prompt` (без препроцессинга) | [`zam_core::agent_hooks::PROMPT_HOOK_BUDGET_MS`] (10 000) |
+    /// | `prompt` без препроцессинга | [`zam_core::agent_hooks::PROMPT_HOOK_BUDGET_MS`] (10 000) |
     /// | `post-tool`, ошибка | 10 000 |
     /// | `checkpoint`: `Stop` | 10 000 |
     /// | `checkpoint`: `PreCompact`, `PostCompact`, `SessionEnd` | 20 000 |
@@ -560,8 +561,8 @@ impl Settings {
     }
 
     /// `hooks.context_hint_tokens` (M8.5 §3 п. 4): порог подсказки о контексте, не больше
-    /// [`context_hint::HINT_TOKENS_MAX`]; нет ключа или вне предела — [`context_hint::HINT_TOKENS`];
-    /// 0 — подсказки нет.
+    /// [`context_hint::HINT_TOKENS_MAX`]; нет ключа или вне предела —
+    /// [`context_hint::HINT_TOKENS`]; 0 — подсказки нет.
     pub fn context_hint_tokens(&self) -> u64 {
         self.keys
             .context_hint_tokens
@@ -1028,7 +1029,7 @@ pub fn post_recall(env: &Env, client: &Client, body: &Value) -> Result<Value, Cl
 
 /// Подтверждения показа Kimi Code (M8.10 §4.2) уже несёт запрос `/recall` этого процесса: у
 /// `prompt` пакет восстановления и подсказки запроса идут параллельно — подтверждения уходят
-/// одним из них.
+/// одним запросом (не пакетом восстановления, [`post_recall_with`]).
 static ACKS_SENDING: AtomicBool = AtomicBool::new(false);
 
 /// [`post_recall`] с запасом `slack_ms` между `timeout_ms` и сроком клиента: справке
@@ -1038,7 +1039,8 @@ static ACKS_SENDING: AtomicBool = AtomicBool::new(false);
 /// Kimi Code (M8.10 §4.2): подтверждения показа сессии тела (`session_id`,
 /// [`deferred::acks`]) — полем `ack`; ответ 2xx снимает отправленные ([`deferred::clear_acks`]),
 /// сбой оставляет их следующему запросу. Хук сбоя не ждёт и не падает: подсказки — как без
-/// подтверждений.
+/// подтверждений. Пакет восстановления (`event: recovery`) их не несёт: он идёт параллельно
+/// `/recall(prompt)`, а подтверждения нужны отбору подсказок самого запроса (review T8 Minor 4).
 pub fn post_recall_with(
     env: &Env,
     client: &Client,
@@ -1047,7 +1049,7 @@ pub fn post_recall_with(
 ) -> Result<Value, CliError> {
     let session = body["session_id"]
         .as_str()
-        .filter(|_| env.agent == Agent::Kimi);
+        .filter(|_| env.agent == Agent::Kimi && body["event"] != "recovery");
     let sent = match session {
         Some(id) if !ACKS_SENDING.swap(true, Ordering::SeqCst) => {
             let a = deferred::acks(env, id);
