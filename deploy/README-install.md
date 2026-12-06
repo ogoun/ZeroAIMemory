@@ -587,9 +587,14 @@ zam init --url http://<хост>:7700 --token <токен> --block-to local --ex
 подключать с `--block-to local --exclude-local` (вместе с «Подключить локально» — уже в команде).
 
 **Codex.** Хуки — `.codex/hooks.json` (Codex попросит подтвердить их в `/hooks`). MCP Codex
-читает из `config.toml`, `zam init` его не пишет. Рекомендуемый вариант (M6) — stdio-прокси
+читает из `config.toml`: `zam init --agent codex` (без `--no-mcp`) дописывает сервер памяти в
+`.codex/config.toml` проекта — Codex читает этот файл только в доверенном проекте. Чужие таблицы,
+комментарии, BOM и CRLF сохраняются; своя таблица `[mcp_servers.zeroaimemory]` уже есть — файл не
+меняется; сервер уже в `config.toml` уровня пользователя (`$CODEX_HOME`, иначе `~/.codex`) — в
+проект не пишется («MCP Codex уже в ~/.codex/config.toml»). Вариант (M6) — stdio-прокси
 `zam mcp`: адрес, токен и решение — как у остальных команд `zam`, сессия — из привязки хука
-`session-start`; пример для `~/.codex/config.toml` или `.codex/config.toml` доверенного проекта:
+`session-start`. Тот же текст вручную — для уровня пользователя (`~/.codex/config.toml`, все
+проекты):
 
 ```toml
 [mcp_servers.zeroaimemory]

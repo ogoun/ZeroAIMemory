@@ -828,11 +828,13 @@ enum TaskCmd {
         common: Common,
     },
     /// Новая задача (план — из --body-file или stdin)
+    // `add` и `create` — скрытые псевдонимы (M8.10 §17.4): агенты пробуют их первыми
+    #[command(alias = "add", alias = "create")]
     New {
         #[arg(long)]
         title: String,
         /// Следующий шаг
-        #[arg(long)]
+        #[arg(long, visible_alias = "next-step")]
         next: Option<String>,
         /// Кто ведёт задачу: agent или human
         #[arg(long, value_parser = ["agent", "human"])]
@@ -875,7 +877,7 @@ enum TaskCmd {
         #[arg(value_parser = ["open", "in_progress", "blocked", "done", "dropped"])]
         status: String,
         /// Следующий шаг
-        #[arg(long)]
+        #[arg(long, visible_alias = "next-step")]
         next: Option<String>,
         /// Что блокирует
         #[arg(long)]
@@ -2083,6 +2085,13 @@ fn main() -> ExitCode {
     let cli = match Cli::try_parse() {
         Ok(c) => c,
         Err(e) => {
+            // `zam task set|update` — не псевдонимы (неоднозначны): подсказка вместо разбора
+            // clap, код — как у прочих ошибок аргументов (M8.10 §17.4)
+            let args: Vec<String> = std::env::args().collect();
+            if let Some(hint) = task_cmd_hint(&args) {
+                eprintln!("{hint}");
+                return ExitCode::from(EXIT_INPUT);
+            }
             // --help и --version — успех; ошибка аргументов — неверный ввод (6), не 2;
             // у `zam hook …` — всегда 0: хук не блокирует агента (§10.3)
             let _ = e.print();
@@ -2113,6 +2122,21 @@ fn main() -> ExitCode {
             ExitCode::from(e.code)
         }
     }
+}
+
+/// Подсказка к несуществующим `zam task set` и `zam task update` (M8.10 §17.4): агенты пробуют
+/// их для статуса и шага. Не псевдонимы — неоднозначны (статус, шаг, захват). Код выхода —
+/// [`EXIT_INPUT`], как у прочих ошибок аргументов, а не 2 по спецификации: 2 в `zam` — «сервер
+/// недоступен», на коды опираются агенты **[решение исполнителя M8.10]**.
+fn task_cmd_hint(args: &[String]) -> Option<String> {
+    let i = args.iter().skip(1).position(|a| a == "task")? + 1;
+    let sub = args.get(i + 1)?;
+    ["set", "update"].contains(&sub.as_str()).then(|| {
+        format!(
+            "zam task {sub}: нет такой команды — статус и следующий шаг: zam task status <k:id> \
+             <статус> [--next-step …]; новая задача — zam task new"
+        )
+    })
 }
 
 fn task(c: TaskCmd) -> Result<(), CliError> {

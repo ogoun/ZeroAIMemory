@@ -460,7 +460,13 @@ fn init_codex_writes_codex_hooks() {
         !p.repo.join(".mcp.json").exists(),
         "Codex не читает .mcp.json"
     );
-    assert!(out(&o).contains("~/.codex/config.toml"), "{}", out(&o));
+    // MCP — в `.codex/config.toml` проекта (M8.10 §17.4), не подсказкой
+    assert!(
+        out(&o).contains("MCP Codex (.codex/config.toml) — stdio-прокси zam mcp"),
+        "{}",
+        out(&o)
+    );
+    assert!(!out(&o).contains("~/.codex/config.toml"), "{}", out(&o));
     let h = p.json(".codex/hooks.json");
     let cmd = |ev: &str| {
         h["hooks"][ev][0]["hooks"][0]["command"]
@@ -3333,4 +3339,231 @@ fn init_old_server_timeouts_raised_kimi() {
         out(&o)
     );
     assert_eq!(p.snapshot(), before);
+}
+
+// ---- M8.10 §17.4: MCP Codex в `.codex/config.toml` проекта, псевдонимы `zam task` ----
+
+/// Строки сервера MCP памяти в `.codex/config.toml`.
+const CODEX_MCP: &str = "[mcp_servers.zeroaimemory]\ncommand = \"zam\"\nargs = [\"mcp\"]\n";
+
+/// `zam init --agent codex`: `[mcp_servers.zeroaimemory]` (`zam mcp`) в `.codex/config.toml`
+/// проекта, строка печати вместо подсказки; файл — в `info/exclude` с `--exclude-local`; повтор
+/// ничего не меняет.
+#[test]
+fn codex_mcp_written_to_project_config() {
+    let (url, tok) = start("codex-mcp");
+    let p = Proj::new("codex-mcp", &url, &tok);
+    git_init(&p);
+    let o = p.init(&["--agent", "codex", "--exclude-local", "--yes"], "");
+    ok(&o);
+    let cfg = p.read(".codex/config.toml");
+    assert!(cfg.contains(CODEX_MCP), "{cfg}");
+    let doc: toml::Table = toml::from_str(&cfg).unwrap();
+    let srv = &doc["mcp_servers"]["zeroaimemory"];
+    assert_eq!(srv["command"].as_str(), Some("zam"), "{cfg}");
+    assert_eq!(srv["args"].as_array().unwrap().len(), 1, "{cfg}");
+    assert_eq!(srv["args"][0].as_str(), Some("mcp"), "{cfg}");
+    let stdout = out(&o);
+    assert!(
+        stdout.contains(
+            "MCP Codex (.codex/config.toml) — stdio-прокси zam mcp; Codex читает файл проекта \
+             только в доверенном проекте. Перезапустите агента."
+        ),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("~/.codex/config.toml"), "{stdout}");
+    assert!(git_ignored(&p, ".codex/config.toml"), "{}", exclude(&p));
+    let before = p.snapshot();
+    ok(&p.init(&["--agent", "codex", "--yes"], ""));
+    assert_eq!(p.snapshot(), before, "повтор без изменений");
+}
+
+/// Чужие таблицы, комментарии и CRLF `.codex/config.toml` — на месте, сервер дописан в конец;
+/// своя таблица `mcp_servers.zeroaimemory` (любая) — файл без изменений.
+#[test]
+fn codex_mcp_keeps_foreign_and_existing() {
+    let (url, tok) = start("codex-mcp-keep");
+    let p = Proj::new("codex-mcp-keep", &url, &tok);
+    std::fs::create_dir_all(p.repo.join(".codex")).unwrap();
+    let foreign = "# мой конфиг\r\nmodel = \"gpt-6.2-sol\"\r\n\r\n[mcp_servers.other]\r\n\
+                   command = \"other\" # чужой\r\n";
+    std::fs::write(p.repo.join(".codex/config.toml"), foreign).unwrap();
+    ok(&p.init(&["--agent", "codex", "--yes"], ""));
+    let cfg = p.read(".codex/config.toml");
+    assert!(cfg.starts_with(foreign), "{cfg:?}");
+    assert!(cfg.ends_with(&CODEX_MCP.replace('\n', "\r\n")), "{cfg:?}");
+    assert!(!cfg.replace("\r\n", "").contains('\n'), "{cfg:?}");
+
+    let q = Proj::new("codex-mcp-own", &url, &tok);
+    std::fs::create_dir_all(q.repo.join(".codex")).unwrap();
+    let own = "[mcp_servers.zeroaimemory]\ncommand = \"/opt/zam/zam\"\nargs = [\"mcp\", \"-v\"]\n";
+    std::fs::write(q.repo.join(".codex/config.toml"), own).unwrap();
+    ok(&q.init(&["--agent", "codex", "--yes"], ""));
+    assert_eq!(q.read(".codex/config.toml"), own);
+}
+
+/// `--compact` и MCP — одно слияние `.codex/config.toml`: ключи порога, `compact_prompt` и
+/// сервер в одном файле, чужое на месте.
+#[test]
+fn codex_mcp_with_compact_one_file() {
+    let (url, tok) = start("codex-mcp-compact");
+    let p = Proj::new("codex-mcp-compact", &url, &tok);
+    std::fs::create_dir_all(p.repo.join(".codex")).unwrap();
+    std::fs::write(
+        p.repo.join(".codex/config.toml"),
+        "# мой конфиг\nmodel = \"gpt-6.2-sol\"\n",
+    )
+    .unwrap();
+    let o = p.init(&["--agent", "codex", "--compact", "auto", "--yes"], "");
+    ok(&o);
+    let cfg = p.read(".codex/config.toml");
+    assert!(
+        cfg.starts_with("# мой конфиг\nmodel = \"gpt-6.2-sol\"\n"),
+        "{cfg}"
+    );
+    let doc: toml::Table = toml::from_str(&cfg).unwrap();
+    assert_eq!(
+        doc["model_auto_compact_token_limit"].as_integer(),
+        Some(150_000),
+        "{cfg}"
+    );
+    assert!(doc["compact_prompt"].as_str().is_some(), "{cfg}");
+    assert_eq!(
+        doc["mcp_servers"]["zeroaimemory"]["command"].as_str(),
+        Some("zam"),
+        "{cfg}"
+    );
+    assert!(out(&o).contains("Порог сжатия Codex:"), "{}", out(&o));
+    assert!(
+        out(&o).contains("MCP Codex (.codex/config.toml)"),
+        "{}",
+        out(&o)
+    );
+}
+
+/// Сервер MCP памяти уже в `config.toml` уровня пользователя (`$CODEX_HOME`, иначе
+/// `~/.codex`) — в проект не пишется, строка «MCP Codex уже в ~/.codex/config.toml».
+#[test]
+fn codex_mcp_skipped_when_user_config_has_it() {
+    let (url, tok) = start("codex-mcp-user");
+    let user = format!("# мой\n{CODEX_MCP}");
+    // `~/.codex/config.toml`
+    let p = Proj::new("codex-mcp-user", &url, &tok);
+    std::fs::create_dir_all(p.home.join(".codex")).unwrap();
+    std::fs::write(p.home.join(".codex/config.toml"), &user).unwrap();
+    let o = p.init(&["--agent", "codex", "--yes"], "");
+    ok(&o);
+    assert!(!p.repo.join(".codex/config.toml").exists());
+    assert!(
+        out(&o).contains("MCP Codex уже в ~/.codex/config.toml"),
+        "{}",
+        out(&o)
+    );
+    assert!(
+        !out(&o).contains("MCP Codex (.codex/config.toml)"),
+        "{}",
+        out(&o)
+    );
+    assert_eq!(
+        std::fs::read_to_string(p.home.join(".codex/config.toml")).unwrap(),
+        user
+    );
+    // `$CODEX_HOME`
+    let q = Proj::new("codex-mcp-codex-home", &url, &tok);
+    let ch = q.home.join("codex-home");
+    std::fs::create_dir_all(&ch).unwrap();
+    std::fs::write(ch.join("config.toml"), &user).unwrap();
+    let o = q
+        .cmd()
+        .env("CODEX_HOME", &ch)
+        .args(["init", "--url", &url, "--token", &tok])
+        .args(["--agent", "codex", "--yes"])
+        .output()
+        .unwrap();
+    ok(&o);
+    assert!(!q.repo.join(".codex/config.toml").exists());
+    assert!(
+        out(&o).contains("MCP Codex уже в ~/.codex/config.toml"),
+        "{}",
+        out(&o)
+    );
+}
+
+/// `--no-mcp` без `--compact` — `.codex/config.toml` не создаётся, строки MCP Codex нет.
+#[test]
+fn codex_no_mcp_flag_writes_nothing() {
+    let (url, tok) = start("codex-no-mcp");
+    let p = Proj::new("codex-no-mcp", &url, &tok);
+    let o = p.init(&["--agent", "codex", "--no-mcp", "--yes"], "");
+    ok(&o);
+    assert!(!p.repo.join(".codex/config.toml").exists());
+    assert!(p.repo.join(".codex/hooks.json").exists());
+    assert!(!out(&o).contains("MCP Codex"), "{}", out(&o));
+}
+
+/// `zam task add` и `zam task create` — та же `zam task new`: задача создаётся, видна в ленте;
+/// в справке `zam task --help` псевдонимов нет.
+#[test]
+fn task_add_alias_new() {
+    let (url, tok) = start("task-alias");
+    let p = Proj::new("task-alias", &url, &tok);
+    ok(&p.init(&["--yes"], ""));
+    let mut ids = Vec::new();
+    for sub in ["add", "create"] {
+        let o = p
+            .cmd()
+            .args(["task", sub, "--title", &format!("Задача {sub}")])
+            .args(["--next-step", "шаг"])
+            .write_stdin("План.")
+            .output()
+            .unwrap();
+        ok(&o);
+        ids.push(out(&o).trim().split('@').next().unwrap().to_string());
+    }
+    let o = p.cmd().args(["task", "list"]).output().unwrap();
+    ok(&o);
+    let list = out(&o);
+    for (id, sub) in ids.iter().zip(["add", "create"]) {
+        assert!(list.contains(id.as_str()), "{id}: {list}");
+        assert!(list.contains(&format!("Задача {sub}")), "{list}");
+    }
+    let o = p.cmd().args(["task", "--help"]).output().unwrap();
+    ok(&o);
+    let help = out(&o);
+    let subs: Vec<&str> = help
+        .lines()
+        .filter_map(|l| l.strip_prefix("  "))
+        .filter_map(|l| l.split_whitespace().next())
+        .collect();
+    assert!(subs.contains(&"new"), "{help}");
+    assert!(
+        !subs.contains(&"add") && !subs.contains(&"create"),
+        "{help}"
+    );
+    assert!(!help.contains("aliases"), "{help}");
+}
+
+/// `zam task set` и `zam task update` — не псевдонимы: код неверного ввода (6) и подсказка о
+/// `zam task status` и `zam task new` (сервер не нужен). Имя теста — по спецификации; код — 6,
+/// а не 2: 2 в `zam` — «сервер недоступен» **[решение исполнителя M8.10]**.
+#[test]
+fn task_set_hint_exit_2() {
+    let p = Proj::new("task-set-hint", "http://127.0.0.1:9", "t");
+    for sub in ["set", "update"] {
+        let o = p
+            .cmd()
+            .args(["task", sub, "k:01M0000000000000000000000", "done"])
+            .output()
+            .unwrap();
+        assert_eq!(o.status.code(), Some(6), "{sub}: {}", err(&o));
+        let e = err(&o);
+        assert!(
+            e.contains(&format!(
+                "zam task {sub}: нет такой команды — статус и следующий шаг: zam task status \
+                 <k:id> <статус> [--next-step …]; новая задача — zam task new"
+            )),
+            "{e}"
+        );
+        assert!(out(&o).is_empty(), "{}", out(&o));
+    }
 }

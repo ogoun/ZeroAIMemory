@@ -88,8 +88,10 @@
 //! M8.9 §6.3: итог фонового обновления `zam` (`update.json` с `reported: false`) — человеку один
 //! раз ([`with_update_note`]): у Claude Code — первой частью `systemMessage`, у Codex и Kimi —
 //! первой строкой дайджеста. M8.10 §11: итог читается до тела `/recall`, и его место (у Codex и
-//! Kimi) вместе со строкой подъёма сроков вычитается из `output_limit` ([`start_lines_reserve`],
-//! D55: хвост дайджеста не теряется); отметка «показан» — после записи вывода
+//! Kimi) вместе с прочими строками клиента перед текстом сервера — сроки хуков, срок
+//! препроцессинга, буфер изменений (M8.10 §17.3) — вычитается из `output_limit`
+//! ([`start_reserve`], D55: хвост дайджеста не теряется; страховка обрезки называет части вывода
+//! в `hooks.log`); отметка «показан» — после записи вывода
 //! (`output::on_emitted`, D50). После дайджеста (и запуска синхронизации карты) — запуск
 //! `zam update --background`, если сервер в ответах этого хука новее своей версии
 //! ([`crate::cmd::update::auto::maybe_spawn`]; ≤ 10 мс, хук его не ждёт).
@@ -310,7 +312,7 @@ fn best_effort(env: &Env, session: Option<&str>) {
 }
 
 /// Регистрация сессии, дайджест, кэши и очереди (см. модуль); `update_note` — строка итога
-/// обновления `zam`, которую старт поставит перед дайджестом (её место — [`start_lines_reserve`]).
+/// обновления `zam`, которую старт поставит перед дайджестом (её место — [`start_reserve`]).
 fn digest(env: &Env, inp: &Input, s: &Settings, update_note: Option<&str>) -> Output {
     let session = inp.session_id.as_deref();
     let source = inp.str("source");
@@ -483,12 +485,12 @@ fn digest_net(
             "code_map": s.client.get(Flag::CodeMap) != Some(false),
             // предел канала минус сводка журнала: весь текст укладывает сервер
             // у Kimi Code дайджест приходит с первым `prompt`: место его подсказкам (M8);
-            // свои строки перед текстом сервера, известные до запроса, — тоже (M8.10 §11, D55)
+            // свои строки клиента перед текстом сервера — тоже (M8.10 §17.3, D55)
             "output_limit": output::output_limit_kept(
                 env.agent,
                 &tail_pre,
                 super::deferred::kept(env, deep_next)
-                    + start_lines_reserve(env.agent, raised_line.as_deref(), update_note),
+                    + start_reserve(env, s, session, source, update_note),
             ),
         });
         // `recovery` выключен в клиенте — сервер не строит пакет (по `source` он его и
@@ -686,6 +688,7 @@ fn digest_net(
         summary(&now)
     };
     let text = v["text"].as_str().unwrap_or_default();
+    let server_size = output::size_in(text.trim(), env.agent);
     // M8.5 §3 п. 6: строка о буфере изменений — перед дайджестом сервера
     let text = crate::cmd::changes::note::with_note(changes_note, env, text);
     let text = text.as_str();
@@ -698,15 +701,33 @@ fn digest_net(
         l => format!("{l}\n{text}"),
     };
     let head = head.as_str();
-    let joined = if tail.trim().is_empty() {
-        head.to_string()
-    } else {
-        format!("{}\n\n{}", head.trim_end(), tail.trim())
+    // итог обновления `zam` у Codex и Kimi Code ставит первой строкой [`with_update_note`] —
+    // его место остаётся вне текста (M8.10 §17.3): иначе предел канала превысила бы она, и
+    // обрезка при выводе сняла бы сводку журнала без строки в `hooks.log`
+    let update = update_note.filter(|_| env.agent != Agent::Claude);
+    let joined = [update.unwrap_or_default(), head.trim_end()]
+        .into_iter()
+        .filter(|x| !x.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let tail_size = match tail.trim() {
+        "" => 0,
+        t => output::size_in(t, env.agent) + 2,
     };
-    if let Some(m) = output::overflow(&joined, env.agent) {
+    let joined = match tail.trim() {
+        "" => joined,
+        t => format!("{joined}\n\n{t}"),
+    };
+    let parts = output::Parts {
+        server: server_size,
+        client: output::size_in(&joined, env.agent).saturating_sub(server_size + tail_size),
+        tail: tail_size,
+    };
+    if let Some(m) = output::overflow(&joined, env.agent, parts) {
         env.log(&format!("session-start: {m}"));
     }
-    let text = output::with_tail(head, &tail, env.agent);
+    let max = output::channel_max(env.agent).saturating_sub(lines_size(env.agent, update));
+    let text = output::with_tail_within(head, &tail, max, env.agent);
     with_note(
         env.agent,
         &inp.event,
@@ -715,18 +736,48 @@ fn digest_net(
     )
 }
 
-/// Место своих строк старта перед текстом сервера, известных до `/recall`, в единицах канала
-/// агента (M8.10 §11, D55): строка подъёма сроков хуков `raised`
-/// ([`agent_timeout::hooks_raised_line`]) и итог обновления `zam` `update_note` — у Codex и Kimi
-/// Code (у Claude Code он уходит в `systemMessage` и места в контексте не занимает); каждая — с
-/// разделителем `\n`. Сервер укладывает текст в остаток, и хвост дайджеста (сводка журнала,
-/// последние разделы) не режет страховочная обрезка клиента. Одна функция на все такие строки:
-/// задача 13а (§12) расширит её до `start_reserve`.
-fn start_lines_reserve(agent: Agent, raised: Option<&str>, update_note: Option<&str>) -> usize {
-    let update = update_note.filter(|_| agent != Agent::Claude);
-    raised
+/// Место своих строк старта перед текстом сервера в единицах канала агента (M8.10 §17.3; D55 —
+/// §11), каждая — с разделителем `\n`; итог — в `output_limit` `/recall` у всех агентов:
+/// - строки сроков хуков ([`agent_timeout::hooks_raised_line`],
+///   [`agent_timeout::hooks_stale_line`]) — известны до запроса;
+/// - строка срока препроцессинга — по кэшу настроек `s` ([`stale_prompt_line`]); появилась только
+///   по ответу сервера (смена настроек между стартами) — срабатывает страховка клиента;
+/// - итог обновления `zam` `update_note` — у Codex и Kimi Code (у Claude Code он уходит в
+///   `systemMessage` и места в контексте не занимает);
+/// - строка буфера изменений — если она возможна ([`crate::cmd::changes::note::possible`]):
+///   место её наибольшей формы ([`crate::cmd::changes::note::reserve`]), строку считает свой
+///   поток параллельно `/recall`; строки не оказалось — место пустует.
+///
+/// Сервер укладывает текст в остаток — хвост дайджеста (сводка журнала, последние разделы) не
+/// режет страховочная обрезка клиента. Подпись шире брифа (`session`, `update_note`) **[решение
+/// исполнителя M8.10]**: срок хука запроса — закреплённый за сессией, итог обновления прочитан до
+/// запросов ([`run`]).
+pub(super) fn start_reserve(
+    env: &Env,
+    s: &Settings,
+    session: Option<&str>,
+    source: Option<&str>,
+    update_note: Option<&str>,
+) -> usize {
+    let raised = agent_timeout::hooks_raised_line(&env.raised);
+    let stale = agent_timeout::hooks_stale_line(&env.stale);
+    let prompt = stale_prompt_line(env, session, source, s).map(|(line, _)| line);
+    let update = update_note.filter(|_| env.agent != Agent::Claude);
+    let lines = raised
+        .as_deref()
         .into_iter()
-        .chain(update)
+        .chain(stale.as_deref())
+        .chain(prompt)
+        .chain(update);
+    let note = crate::cmd::changes::note::possible(env, source)
+        .then(|| crate::cmd::changes::note::reserve(env.agent) + 1);
+    lines_size(env.agent, lines) + note.unwrap_or_default()
+}
+
+/// Место строк `lines` в единицах канала `agent`, каждая — с разделителем `\n`.
+fn lines_size<'a>(agent: Agent, lines: impl IntoIterator<Item = &'a str>) -> usize {
+    lines
+        .into_iter()
         .map(|line| output::size_in(line, agent) + 1)
         .sum()
 }
@@ -809,6 +860,28 @@ fn stale_prompt_hook(
     source: Option<&str>,
     st: &Settings,
 ) -> Option<&'static str> {
+    let (line, ms) = stale_prompt_line(env, session, source, st)?;
+    env.log(&format!(
+        "препроцессинг: срок хука запроса у агента {} мс не вмещает ожидание справки — строка \
+         «{}» в дайджесте",
+        ms.map_or("неизвестен".to_string(), |m| m.to_string()),
+        if line == agent_timeout::STALE_NEXT_LINE {
+            "со следующей сессии"
+        } else {
+            "обновите хуки"
+        }
+    ));
+    Some(line)
+}
+
+/// Строка срока препроцессинга [`stale_prompt_hook`] без журнала и срок хука запроса у агента
+/// (мс, `None` — неизвестен): место строки до `/recall` — по кэшу настроек ([`start_reserve`]).
+fn stale_prompt_line(
+    env: &Env,
+    session: Option<&str>,
+    source: Option<&str>,
+    st: &Settings,
+) -> Option<(&'static str, Option<u64>)> {
     let p = st.preprocess.filter(|p| p.on && st.on(Kind::Prompt))?;
     let ms = agent_timeout::start_prompt(env, session, source);
     if agent_timeout::fits(ms, agent_timeout::deep_wait_ms(p.budget_ms)) {
@@ -821,21 +894,12 @@ fn stale_prompt_hook(
             .stale
             .iter()
             .any(|h| h.event == agent_timeout::PROMPT_EVENT && h.kind == Kind::Prompt.as_str());
-    env.log(&format!(
-        "препроцессинг: срок хука запроса у агента {} мс не вмещает ожидание справки — строка \
-         «{}» в дайджесте",
-        ms.map_or("неизвестен".to_string(), |m| m.to_string()),
-        if fixed {
-            "со следующей сессии"
-        } else {
-            "обновите хуки"
-        }
-    ));
-    Some(if fixed {
+    let line = if fixed {
         agent_timeout::STALE_NEXT_LINE
     } else {
         agent_timeout::STALE_LINE
-    })
+    };
+    Some((line, ms))
 }
 
 /// Срок `POST /sessions {id, holdout: true}` внутри бюджета `session-start`, мс (повторы при сбое
@@ -1215,38 +1279,96 @@ mod tests {
         assert!(!reported());
     }
 
-    /// M8.10 §11, D55: место своих строк старта в `output_limit` — строка подъёма сроков у всех
-    /// агентов, итог обновления — у Codex и Kimi (у Claude Code он в `systemMessage`); каждая — с
-    /// разделителем, в единицах канала агента (символы у Claude Code, байты у прочих).
+    /// M8.10 §11, D55: место своих строк старта в `output_limit` — каждая с разделителем, в
+    /// единицах канала агента (символы у Claude Code, байты у прочих).
     #[test]
-    fn start_lines_reserve_units() {
+    fn lines_size_units() {
         let raised = "ZeroAIMemory: сроки подняты";
         let note = "ZeroAIMemory: zam обновлён до 0.0.35";
-        let (r_chars, r_bytes) = (raised.chars().count() + 1, raised.len() + 1);
-        assert_eq!(start_lines_reserve(Agent::Claude, None, None), 0);
+        assert_eq!(lines_size(Agent::Claude, []), 0);
         assert_eq!(
-            start_lines_reserve(Agent::Claude, Some(raised), Some(note)),
-            r_chars
+            lines_size(Agent::Claude, [raised]),
+            raised.chars().count() + 1
         );
-        assert_eq!(start_lines_reserve(Agent::Claude, None, Some(note)), 0);
         for agent in [Agent::Codex, Agent::Kimi] {
             assert_eq!(
-                start_lines_reserve(agent, Some(raised), Some(note)),
-                r_bytes + note.len() + 1
+                lines_size(agent, [raised, note]),
+                raised.len() + 1 + note.len() + 1
             );
-            assert_eq!(start_lines_reserve(agent, None, Some(note)), note.len() + 1);
-            assert_eq!(start_lines_reserve(agent, Some(raised), None), r_bytes);
         }
         // в теле `/recall` — вычтено вместе с прочим
-        let max = output::output_limit_kept(
-            Agent::Codex,
-            "",
-            start_lines_reserve(Agent::Codex, Some(raised), Some(note)),
-        );
+        let max =
+            output::output_limit_kept(Agent::Codex, "", lines_size(Agent::Codex, [raised, note]));
         assert_eq!(
             max["max"],
-            output::CODEX_MAX_BYTES - (r_bytes + note.len() + 1)
+            output::CODEX_MAX_BYTES - (raised.len() + note.len() + 2)
         );
+    }
+
+    /// Окружение старта в каталоге `root` для [`start_reserve`].
+    fn start_env(root: &Path, agent: Agent) -> Env {
+        Env {
+            kind: Kind::SessionStart,
+            agent,
+            started: std::time::Instant::now(),
+            cwd: root.to_path_buf(),
+            root: root.to_path_buf(),
+            solution: None,
+            home: root.join("home"),
+            budget: Kind::SessionStart.default_budget_ms(),
+            agent_ms: None,
+            stale: Vec::new(),
+            raised: Vec::new(),
+            start_hooks: None,
+            inject: false,
+        }
+    }
+
+    /// M8.10 §17.3: место строк клиента до `/recall` — итог обновления `zam` (не у Claude Code:
+    /// там он в `systemMessage`); строка буфера изменений — только если возможна: решение
+    /// проекта, старт новой сессии (`startup`, `clear` или без `source`), `CHANGELOG.md` в корне.
+    #[test]
+    fn start_reserve_lines_and_note() {
+        let root = tmp("start-reserve");
+        let s = Settings::default();
+        let note = "ZeroAIMemory: zam обновлён до 0.0.35";
+        let mut env = start_env(&root, Agent::Codex);
+        assert_eq!(start_reserve(&env, &s, None, Some("startup"), None), 0);
+        assert_eq!(
+            start_reserve(&env, &s, None, Some("startup"), Some(note)),
+            note.len() + 1
+        );
+        // нет решения — строки буфера нет и с `CHANGELOG.md`
+        std::fs::write(root.join("CHANGELOG.md"), "# Журнал изменений\n").unwrap();
+        assert_eq!(start_reserve(&env, &s, None, Some("startup"), None), 0);
+        env.solution = Some(crate::target::Solution {
+            id: "0192f1c4-7a1e-7c3b-9a55-2b1f6f0d9e77".into(),
+            name: "Проект".into(),
+        });
+        let r = crate::cmd::changes::note::reserve(Agent::Codex) + 1;
+        for src in [Some("startup"), Some("clear"), None] {
+            assert_eq!(start_reserve(&env, &s, None, src, None), r, "{src:?}");
+        }
+        assert_eq!(
+            start_reserve(&env, &s, None, Some("startup"), Some(note)),
+            r + note.len() + 1
+        );
+        for src in ["compact", "resume"] {
+            assert_eq!(start_reserve(&env, &s, None, Some(src), None), 0, "{src}");
+        }
+        // Claude Code: итог обновления места не занимает, строка буфера — в символах
+        let claude = start_env(&root, Agent::Claude);
+        let claude = Env {
+            solution: env.solution.clone(),
+            ..claude
+        };
+        assert_eq!(
+            start_reserve(&claude, &s, None, Some("startup"), Some(note)),
+            crate::cmd::changes::note::reserve(Agent::Claude) + 1
+        );
+        // без `CHANGELOG.md` — снова 0
+        std::fs::remove_file(root.join("CHANGELOG.md")).unwrap();
+        assert_eq!(start_reserve(&env, &s, None, Some("startup"), None), 0);
     }
 
     /// `holdout_pick("pin-0".."pin-7", 0.5)`.

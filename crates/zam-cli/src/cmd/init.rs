@@ -26,8 +26,9 @@
 //! предупреждением), без него — предупреждение; после переноса из блока — совет сменить токен
 //! (fix round 1, I-6).
 //! MCP Claude Code (`.mcp.json`) — stdio-прокси `zam mcp` (M6 §7.1): токен, адрес и решение
-//! — те же, что у `zam`; для Codex — подсказка про `~/.codex/config.toml`. Файлы проекта пишутся атомарно, BOM и CRLF
-//! сохраняются. Повторный запуск идемпотентен.
+//! — те же, что у `zam`; Codex — `[mcp_servers.zeroaimemory]` в `.codex/config.toml` проекта
+//! ([`codex_mcp`], M8.10 §17.4; уже в `~/.codex/config.toml` — не пишется). Файлы проекта
+//! пишутся атомарно, BOM и CRLF сохраняются. Повторный запуск идемпотентен.
 //!
 //! **Адрес сервера** (M6.6 §10.1, замечание обкатки 1) — [`UrlTo`]: `block` (по умолчанию) —
 //! строкой `ZeroAIMemoryUrl=` в блоке; `home` и `local` — блок без этой строки (её вырезает
@@ -78,6 +79,8 @@ pub(crate) mod kimi;
 pub(crate) mod merge;
 // встроенная память агентов: перенос и выключение после хуков (M8.7 §7.2)
 mod memory;
+// MCP памяти Codex в `.codex/config.toml` проекта (M8.10 §17.4)
+mod codex_mcp;
 pub(crate) mod ojson;
 mod url;
 
@@ -260,7 +263,10 @@ fn local_items(
         (LOCAL_MD, claude),
         ("AGENTS.md", o.agent.agents_md().is_some()),
         (".codex/hooks.json", codex && !o.no_hooks),
-        (".codex/config.toml", codex && o.compact.is_some()),
+        (
+            ".codex/config.toml",
+            codex && (!o.no_mcp || o.compact.is_some()),
+        ),
         (KIMI_MCP, kimi && !o.no_mcp),
     ];
     for (f, want) in known {
@@ -988,6 +994,8 @@ pub fn run(o: Opts) -> Result<(), CliError> {
     // хуки Kimi Code — в пользовательский config.toml, не в файлы проекта (M8); порог сжатия
     // Kimi — туда же (M8.5)
     let mut kimi_cfg: Option<KimiConfig> = None;
+    // MCP памяти Codex уже в `config.toml` уровня пользователя — в проект не пишется (M8.10 §17.4)
+    let mut codex_mcp_user = false;
     // порог сжатия (M8.5 §3 п. 2): без флага — не трогать
     let compact_tokens = o.compact.map(compact::Compact::tokens);
     for (agent, _, v) in &setups {
@@ -1031,13 +1039,27 @@ pub fn run(o: Opts) -> Result<(), CliError> {
                         merge::merge_hooks(j, &f)
                     })?);
                 }
-                if let Some(n) = compact_tokens {
+                // `.codex/config.toml` проекта — одна запись плана (M8.10 §17.4): порог сжатия
+                // (`--compact`), затем MCP памяти по полученному тексту — две записи на один
+                // файл затёрли бы друг друга
+                codex_mcp_user =
+                    !o.no_mcp && codex_mcp::in_user_config(&codex_mcp::codex_home(&home));
+                let mcp = !o.no_mcp && !codex_mcp_user;
+                if compact_tokens.is_some() || mcp {
                     let path = root.join(".codex").join("config.toml");
                     let old = read_opt(&path)?;
-                    let text =
-                        compact::codex_merge(old.as_deref(), n, compact::codex_prompt(&o.lang))
-                            .map_err(|e| CliError::config(format!("{}: {e}", rel(&root, &path))))?;
-                    agent_plan.extend(Planned::new(path, old.as_deref(), text));
+                    let err = |e: String| CliError::config(format!("{}: {e}", rel(&root, &path)));
+                    let mut text = old.clone();
+                    if let Some(n) = compact_tokens {
+                        let prompt = compact::codex_prompt(&o.lang);
+                        text = Some(compact::codex_merge(text.as_deref(), n, prompt).map_err(err)?);
+                    }
+                    if mcp && let Some(t) = codex_mcp::merge(text.as_deref()).map_err(err)? {
+                        text = Some(t);
+                    }
+                    if let Some(t) = text {
+                        agent_plan.extend(Planned::new(path, old.as_deref(), t));
+                    }
                 }
             }
         }
@@ -1385,18 +1407,21 @@ pub fn run(o: Opts) -> Result<(), CliError> {
     }
     // хуки и `zam mcp` агент запускает по имени `zam` (абсолютный путь в файлы проекта не
     // пишется: они бывают общими для машин) — без него в PATH ни то, ни другое не заработает
-    let uses_zam = agent_ok && ((!o.no_mcp && (claude || o.agent.kimi())) || !o.no_hooks);
+    let uses_zam = agent_ok && ((!o.no_mcp && (claude || codex || o.agent.kimi())) || !o.no_hooks);
     if uses_zam && !in_path(std::env::var_os("PATH").as_deref()) {
         eprintln!(
             "предупреждение: zam не найден в PATH — агент не запустит хуки и zam mcp \
              (.mcp.json). Добавьте каталог zam в PATH и перезапустите агента."
         );
     }
-    if !o.no_mcp && codex {
+    // MCP Codex (M8.10 §17.4): в `.codex/config.toml` проекта; уже в файле пользователя — не
+    // пишется
+    if !o.no_mcp && codex && codex_mcp_user {
+        println!("MCP Codex уже в ~/.codex/config.toml");
+    } else if !o.no_mcp && codex && agent_ok {
         println!(
-            "MCP для Codex: [mcp_servers.zeroaimemory] (command = \"zam\", args = [\"mcp\"]) в \
-             ~/.codex/config.toml — пример в \
-             deploy/README-install.md («Подключение агента»)."
+            "MCP Codex (.codex/config.toml) — stdio-прокси zam mcp; Codex читает файл проекта \
+             только в доверенном проекте. Перезапустите агента."
         );
     }
     // встроенная память агентов (M8.7 §7.2): перенос, выключение, советы

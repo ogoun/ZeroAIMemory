@@ -281,16 +281,22 @@ fn max_of(agent: Agent) -> usize {
 /// и пометка), `tail` остаётся целым (M4.5 §9.2: сводка журнала после текста сервера). Пустой
 /// `head` — только `tail`, пустой `tail` — как [`limit`].
 pub fn with_tail(head: &str, tail: &str, agent: Agent) -> String {
+    with_tail_within(head, tail, max_of(agent), agent)
+}
+
+/// [`with_tail`] в пределе `max` единиц агента — меньше предела канала: остаток — строке, которую
+/// хук поставит перед текстом позже (итог обновления `zam` у Codex и Kimi Code, M8.10 §17.3).
+pub fn with_tail_within(head: &str, tail: &str, max: usize, agent: Agent) -> String {
     let (head, tail) = (head.trim_end(), tail.trim());
     if tail.is_empty() {
-        return limit(head, agent);
+        return limit_to(head, max, agent);
     }
     if head.trim().is_empty() {
-        return limit(tail, agent);
+        return limit_to(tail, max, agent);
     }
-    let room = max_of(agent).saturating_sub(size(tail, agent) + 2);
+    let room = max.saturating_sub(size(tail, agent) + 2);
     if room <= size(CUT_MARK, agent) {
-        return limit(tail, agent);
+        return limit_to(tail, max, agent);
     }
     format!("{}\n\n{tail}", limit_to(head, room, agent))
 }
@@ -339,15 +345,36 @@ pub fn limit_within(text: &str, max: usize, agent: Agent) -> String {
     limit_to(text, max, agent)
 }
 
-/// Сработает ли страховочная обрезка клиента на `text`: `Some(строка для hooks.log)` —
-/// текст длиннее предела агента (сервер не уложил: старый сервер или сбой).
-pub fn overflow(text: &str, agent: Agent) -> Option<String> {
+/// Части вывода хука для строки [`overflow`] (M8.10 §17.3), в единицах агента: текст сервера,
+/// свои строки клиента и сводка журнала после текста (с разделителями).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Parts {
+    pub server: usize,
+    pub client: usize,
+    pub tail: usize,
+}
+
+/// Сработает ли страховочная обрезка клиента на `text`: `Some(строка для hooks.log)` — текст
+/// длиннее предела агента (сервер не уложил: старый сервер, сбой или строка клиента, место которой
+/// не вычтено из предела) — с частями вывода: «вывод хука обрезан клиентом: N > M байт (сервер A,
+/// строки клиента B, сводка C)».
+pub fn overflow(text: &str, agent: Agent, parts: Parts) -> Option<String> {
     let (n, max) = (size(text.trim_end(), agent), max_of(agent));
     let unit = match agent {
         Agent::Claude => "символов",
         Agent::Codex | Agent::Kimi => "байт",
     };
-    (n > max).then(|| format!("вывод хука обрезан клиентом: {n} > {max} {unit}"))
+    let Parts {
+        server,
+        client,
+        tail,
+    } = parts;
+    (n > max).then(|| {
+        format!(
+            "вывод хука обрезан клиентом: {n} > {max} {unit} (сервер {server}, строки клиента \
+             {client}, сводка {tail})"
+        )
+    })
 }
 
 /// Текст в `max` единиц агента: целые строки и пометка обрезки.
@@ -396,11 +423,59 @@ mod tests {
             json!({"unit": "chars", "max": CLAUDE_MAX_CHARS - 6 - 2})
         );
         let fit = "я".repeat(CODEX_MAX_BYTES / 2);
-        assert_eq!(overflow(&fit, Agent::Codex), None);
-        assert!(overflow(&format!("{fit}я"), Agent::Codex).is_some());
+        assert_eq!(overflow(&fit, Agent::Codex, Parts::default()), None);
+        assert!(overflow(&format!("{fit}я"), Agent::Codex, Parts::default()).is_some());
         // текст в пределе — `render` его не режет
         let s = Output::context("SessionStart", &fit).render(Agent::Codex);
         assert!(!s.contains("обрезаны"), "{s}");
+    }
+
+    /// M8.10 §17.3: строка страховочной обрезки называет части вывода — сервер, строки клиента,
+    /// сводку (у Claude Code — символы); текст в пределе — `None`.
+    #[test]
+    fn overflow_names_parts() {
+        let parts = Parts {
+            server: 7000,
+            client: 600,
+            tail: 105,
+        };
+        let text = "x".repeat(7705);
+        assert_eq!(
+            overflow(&text, Agent::Codex, parts).as_deref(),
+            Some(
+                "вывод хука обрезан клиентом: 7705 > 7500 байт (сервер 7000, строки клиента 600, \
+                 сводка 105)"
+            )
+        );
+        assert_eq!(overflow(&text, Agent::Claude, parts), None);
+        let text = "я".repeat(CLAUDE_MAX_CHARS + 1);
+        assert_eq!(
+            overflow(&text, Agent::Claude, parts).as_deref(),
+            Some(
+                "вывод хука обрезан клиентом: 9001 > 9000 символов (сервер 7000, строки клиента \
+                 600, сводка 105)"
+            )
+        );
+        // хвост пробелов не считается
+        assert_eq!(
+            overflow(&format!("{}\n\n", "x".repeat(7500)), Agent::Codex, parts),
+            None
+        );
+    }
+
+    /// M8.10 §17.3: [`with_tail_within`] укладывает текст и сводку в заданный предел (меньше
+    /// канала), сводка целая; [`with_tail`] — в пределе канала.
+    #[test]
+    fn with_tail_within_room() {
+        let head = format!("{}\n{}", "a".repeat(60), "b".repeat(60));
+        let t = with_tail_within(&head, "сводка", 100, Agent::Codex);
+        assert!(t.len() <= 100, "{}", t.len());
+        assert!(t.ends_with("\n\nсводка") && t.contains(CUT_MARK), "{t}");
+        assert_eq!(with_tail_within("abc", "", 100, Agent::Codex), "abc");
+        assert_eq!(
+            with_tail(&head, "сводка", Agent::Codex),
+            format!("{head}\n\nсводка")
+        );
     }
 
     /// M8: Kimi Code — контекст простым текстом (не JSON: формат Claude Kimi выбрасывает), блок

@@ -156,7 +156,11 @@ pub fn run(env: &Env, inp: &Input, s: &Settings) -> Output {
         env.log(&format!("recall(brief): предупреждение сервера: {w}"));
     }
     let text = v["text"].as_str().unwrap_or_default();
-    if let Some(m) = super::output::overflow(text, env.agent) {
+    let parts = super::output::Parts {
+        server: super::output::size_in(text.trim_end(), env.agent),
+        ..Default::default()
+    };
+    if let Some(m) = super::output::overflow(text, env.agent, parts) {
         env.log(&format!("subagent-start: {m}"));
     }
     Output::context(&inp.event, text)

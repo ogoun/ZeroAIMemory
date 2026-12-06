@@ -20,13 +20,18 @@
 //! — строки нет (в `hooks.log` — только ответ сервера с ошибкой). Хук `session_start` вызывает
 //! [`spawn`] и [`with_note`] — отдельным разделом, чтобы правки дайджеста другими этапами не
 //! пересекались.
+//!
+//! **Место в канале** (M8.10 §17.3): строку считает свой поток параллельно `/recall`, ждать её до
+//! запроса нельзя — если она возможна ([`possible`]), хук вычитает из предела канала место её
+//! наибольшей формы ([`reserve`]); строки не оказалось — место пустует.
 use std::path::Path;
 use std::sync::mpsc::Receiver;
 
 use super::{CHANGELOG_FILE, Since, latest_release, live_after, read_changelog, render};
 use crate::client::{CliError, Client, read_json};
 use crate::cmd::code::scan;
-use crate::cmd::hook::Env;
+use crate::cmd::hook::output;
+use crate::cmd::hook::{Agent, Env};
 
 /// Записей в буфере, с которых строка появляется и без тега и слияния.
 pub const NOTE_MIN: usize = 20;
@@ -175,9 +180,49 @@ fn compute(env: &Env, guid: &str) -> Option<String> {
     Some(line(n, more, &since, &point))
 }
 
+/// Старт новой сессии: `source` — `startup` | `clear` или его нет.
+fn new_session(source: Option<&str>) -> bool {
+    matches!(source, None | Some("startup" | "clear"))
+}
+
+/// Возможна ли строка на этом старте (M8.10 §17.3): старт новой сессии, решение проекта есть,
+/// `CHANGELOG.md` в корне проекта есть. Без сети и git — до `/recall`. Строка бывает и без
+/// `CHANGELOG.md` (все записи буфера — «не в нём»): тогда её место не вычтено, хвост дайджеста
+/// режет страховка клиента — цена того, чтобы проекты без журнала изменений не теряли место
+/// канала на каждом старте.
+pub fn possible(env: &Env, source: Option<&str>) -> bool {
+    new_session(source) && env.solution.is_some() && env.root.join(CHANGELOG_FILE).is_file()
+}
+
+/// Метка выпуска наибольшей формы строки для [`reserve`]: до 64 символов (`data.version` записи
+/// `release`).
+const RESERVE_LABEL_CHARS: usize = 64;
+/// Число записей наибольшей формы строки для [`reserve`] («9999+»).
+const RESERVE_PENDING: usize = 9999;
+/// Тег на `HEAD` наибольшей формы строки для [`reserve`], знаков (`v0.0.35-m8.10.10`).
+const RESERVE_TAG_CHARS: usize = 16;
+
+/// Место строки [`line`] наибольшей формы в единицах канала `agent`, без разделителя (M8.10
+/// §17.3): «9999+» записей, выпуск с меткой из 64 знаков ASCII, ключевая точка — «записей не
+/// меньше …» или тег до 16 знаков (у Codex и Kimi — байты, наибольшая — первая, у Claude Code —
+/// символы, тег). Тег длиннее даёт строку длиннее — её срежет страховка клиента.
+pub fn reserve(agent: Agent) -> usize {
+    let since = Since {
+        by: "release",
+        label: "9".repeat(RESERVE_LABEL_CHARS),
+        at: None,
+        strict: true,
+    };
+    [Point::Many, Point::Tag("v".repeat(RESERVE_TAG_CHARS))]
+        .iter()
+        .map(|p| output::size_in(&line(RESERVE_PENDING, true, &since, p), agent))
+        .max()
+        .unwrap_or_default()
+}
+
 /// Запуск подсчёта в своём потоке (см. модуль): не старт новой сессии или нет решения — `None`.
 pub fn spawn(env: &Env, source: Option<&str>) -> Option<Receiver<Option<String>>> {
-    if !matches!(source, None | Some("startup" | "clear")) {
+    if !new_session(source) {
         return None;
     }
     let guid = env.solution.as_ref()?.id.clone();
@@ -265,5 +310,40 @@ mod tests {
         );
         let l = line(200, true, &Since::all(), &Point::Many);
         assert!(l.contains("200+ записей changelog, ещё не в"), "{l}");
+    }
+
+    /// M8.10 §17.3: место строки покрывает её формы — наибольшее число, длинная метка выпуска,
+    /// теги до 15 знаков, слияние; в единицах агента (байты у Codex и Kimi, символы у Claude).
+    #[test]
+    fn reserve_covers_longest_line() {
+        let rel = |v: &str| Since::of_release(&json!({"data": {"version": v}, "created_at": "x"}));
+        let long = rel(&"v".repeat(RESERVE_LABEL_CHARS));
+        let tag = Point::Tag("v".repeat(RESERVE_TAG_CHARS));
+        let forms = [
+            line(RESERVE_PENDING, true, &long, &Point::Many),
+            line(RESERVE_PENDING, true, &long, &tag),
+            line(
+                RESERVE_PENDING,
+                true,
+                &long,
+                &Point::Tag("v0.0.35-m8.10".into()),
+            ),
+            line(RESERVE_PENDING, true, &long, &Point::Merge("master".into())),
+            line(200, true, &Since::all(), &Point::Many),
+            line(3, false, &rel("0.0.24"), &Point::Merge("main".into())),
+        ];
+        for agent in [Agent::Codex, Agent::Kimi, Agent::Claude] {
+            let r = reserve(agent);
+            for f in &forms {
+                assert!(output::size_in(f, agent) <= r, "{agent:?}: {f}");
+            }
+            // наибольшая форма: у байтов — «записей не меньше …», у символов — тег
+            let top = if agent == Agent::Claude { 1 } else { 0 };
+            assert_eq!(r, output::size_in(&forms[top], agent), "{agent:?}");
+        }
+        // у Codex — около 350 байт: место строки не съедает канал
+        let codex = reserve(Agent::Codex);
+        assert!((300..=400).contains(&codex), "{codex}");
+        assert!(reserve(Agent::Claude) < codex);
     }
 }

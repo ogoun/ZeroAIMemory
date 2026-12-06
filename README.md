@@ -103,7 +103,7 @@ flowchart LR
 | Агент | `zam init --agent` | Блок | MCP | Хуки | Снимок сессии |
 |---|---|---|---|---|---|
 | Claude Code | `claude` | `CLAUDE.md` | `.mcp.json` | `.claude/settings.json` | да |
-| Codex | `codex` | `AGENTS.md` | `~/.codex/config.toml` (вручную) | `.codex/hooks.json` | да |
+| Codex | `codex` | `AGENTS.md` | `.codex/config.toml` | `.codex/hooks.json` | да |
 | Kimi Code | `kimi` | `AGENTS.md` | `.kimi-code/mcp.json` | `~/.kimi-code/config.toml` | да |
 | другие (Cursor, Copilot, …) | `codex --no-hooks` | `AGENTS.md` | по своей документации | — | `zam session snapshot` |
 

@@ -1555,3 +1555,188 @@ fn after_emit_panic_keeps_exit_0() {
     );
     assert!(log.contains("после паники"), "{log}");
 }
+
+// ---------- Задача 13а (§17.3): свои строки старта в пределе канала ----------
+
+/// Строка срока препроцессинга: срок закреплён за сессией, в файлах агента уже новый
+/// (`agent_timeout::STALE_NEXT_LINE`).
+const PRE_NEXT: &str = "ZeroAIMemory: препроцессинг включён, но срок хука запроса у агента старый в \
+                        этой сессии — новый срок уже в файлах агента и действует со следующей \
+                        сессии; пока — обычные подсказки.";
+/// Строка срока препроцессинга: срок старый или неизвестен (`agent_timeout::STALE_LINE`).
+const PRE_STALE: &str = "ZeroAIMemory: препроцессинг включён, но срок хука запроса у агента старый \
+                         — обновите хуки: `zam init` (с новой сессии агента); пока — обычные \
+                         подсказки.";
+/// Начало строки буфера изменений заглушки [`stub_exact_changes`] (25 записей без меток).
+const CHANGES_25: &str = "ZeroAIMemory: в буфере изменений 25 записей changelog, ещё не в \
+                          CHANGELOG.md (записей не меньше 20)";
+
+/// [`stub_exact`] с буфером изменений решения: записей `changelog` — 25 (строка буфера —
+/// «записей не меньше 20»: песочница без git), выпусков нет.
+fn stub_exact_changes() -> (String, common::Seen) {
+    let entries = format!("/api/v1/spaces/{G}/entries?");
+    common::stub_body(Arc::new(move |_: &str, path: &str, _: usize, b: &Value| {
+        let mut v = json!({"text": "", "items": [], "warnings": []});
+        if path == RECALL && b["event"] == "session_start" {
+            let max = b["output_limit"]["max"].as_u64().unwrap() as usize;
+            v["text"] = json!(exact_text(max));
+        } else if path.starts_with(&entries) && path.contains("kind=changelog") {
+            let items: Vec<Value> = (0..25)
+                .map(|i| {
+                    json!({"id": format!("01M9C{i:021}"), "kind": "changelog",
+                           "status": "active", "title": format!("Изменение {i}"),
+                           "created_at": format!("2026-12-06T00:00:{i:02}Z"),
+                           "deleted_at": null, "data": {"kind": "fix"}})
+                })
+                .collect();
+            v = json!({"items": items, "next_cursor": null});
+        }
+        (200, v.to_string(), Duration::ZERO)
+    }))
+}
+
+impl Proj {
+    /// Кэш настроек сервера с включённым препроцессингом запроса (`hooks.preprocess`, срок 5 с):
+    /// строка срока препроцессинга известна до `/recall`.
+    fn write_preprocess_on(&self, url: &str) {
+        std::fs::create_dir_all(self.cache()).unwrap();
+        std::fs::write(
+            self.cache().join("hooks.json"),
+            json!({"fetched_at": "2026-12-06T00:00:00Z", "server": url, "hooks": {},
+                   "preprocess": {"on": true, "budget_ms": 5000}})
+            .to_string(),
+        )
+        .unwrap();
+    }
+
+    /// `CHANGELOG.md` в корне проекта (без меток записей).
+    fn write_changelog(&self) {
+        std::fs::write(
+            self.repo.join("CHANGELOG.md"),
+            "# Журнал изменений\n\n## [Unreleased]\n",
+        )
+        .unwrap();
+    }
+}
+
+/// Место строки буфера изменений в `output_limit`: предел канала минус известные строки
+/// `known` (каждая с разделителем) минус `max` тела `/recall`.
+fn note_room(max: &Value, known: &[&str]) -> usize {
+    let lines: usize = known.iter().map(|l| l.len() + 1).sum();
+    output_max_codex() - lines - max.as_u64().unwrap() as usize
+}
+
+/// M8.10 §17.3: Codex — итог обновления `zam`, строка подъёма сроков (`SessionStart` 5 с и
+/// `UserPromptSubmit` 2 с в `.codex/hooks.json`), строка срока препроцессинга (кэш настроек:
+/// включён, срок 5 с не вмещается в закреплённые 2 с) и строка буфера изменений (25 записей,
+/// `CHANGELOG.md` в корне) стоят перед дайджестом сервера, уложенным ровно в `output_limit.max`:
+/// их место вычтено заранее — вывод ≤ 7500 байт, хвост дайджеста цел, страховка не сработала.
+#[test]
+fn codex_start_lines_within_7500() {
+    let _g = serial();
+    let note = "ZeroAIMemory: zam обновлён до 0.0.35";
+    let cut = "подсказки ZeroAIMemory обрезаны";
+    let p = Proj::new("start-lines-codex");
+    std::fs::create_dir_all(p.repo.join(".codex")).unwrap();
+    std::fs::write(
+        p.repo.join(".codex/hooks.json"),
+        json!({"hooks": {
+            "SessionStart": [{"hooks": [{"type": "command",
+                "command": "zam hook session-start --agent codex", "timeout": 5}]}],
+            "UserPromptSubmit": [{"hooks": [{"type": "command",
+                "command": "zam hook prompt --agent codex", "timeout": 2}]}]}})
+        .to_string(),
+    )
+    .unwrap();
+    p.write_update(true, json!({}));
+    p.write_changelog();
+    let (url, seen) = stub_exact_changes();
+    p.write_preprocess_on(&url);
+    let ev = p.ev("SessionStart", "c13", json!({"source": "startup"}));
+    let o = p.hook(&url, "session-start", "codex", &ev);
+    let ctx = start_context(&o);
+    let lines: Vec<&str> = ctx.lines().collect();
+    assert_eq!(lines[0], note, "{ctx}");
+    assert!(
+        common::is_raised_line(lines[1], ".codex/hooks.json", "codex-hooks.json."),
+        "{ctx}"
+    );
+    assert_eq!(lines[2], PRE_NEXT, "{ctx}");
+    assert!(lines[3].starts_with(CHANGES_25), "{ctx}");
+    assert_eq!(lines[4], "## Память проекта", "{ctx}");
+    assert!(ctx.ends_with(&format!("\n{DIGEST_END}")), "{ctx}");
+    assert!(!ctx.contains(cut), "{ctx}");
+    assert!(ctx.len() <= output_max_codex(), "{}", ctx.len());
+    // предел `/recall`: известные строки и место строки буфера наибольшей формы (≈ 358 байт)
+    let b = recalls(&seen, "session_start");
+    let room = note_room(&b[0]["output_limit"]["max"], &[note, lines[1], PRE_NEXT]);
+    assert!((300..=400).contains(&room), "{room}: {}", b[0]);
+    assert!(lines[3].len() <= room, "{}", lines[3]);
+    let log = p.log();
+    assert!(!log.contains("обрезан"), "{log}");
+}
+
+/// M8.10 §17.3: Kimi Code ≥ порога (дайджест сразу полем `additionalContext`, без места подсказкам
+/// первого запроса) — итог обновления, строка срока препроцессинга (срок хука запроса неизвестен:
+/// файла хуков Kimi нет) и строка буфера изменений перед дайджестом, уложенным ровно в предел, —
+/// вывод в пределе 7500 байт, хвост цел, страховка не сработала.
+#[test]
+fn kimi_start_lines_within_limit() {
+    let _g = serial();
+    let note = "ZeroAIMemory: zam обновлён до 0.0.35";
+    let p = Proj::new("start-lines-kimi");
+    kimi_version(&p, Some("2.9.0"));
+    p.write_update(true, json!({}));
+    p.write_changelog();
+    let (url, seen) = stub_exact_changes();
+    p.write_preprocess_on(&url);
+    let o = p.hook_env(
+        &url,
+        "session-start",
+        "kimi",
+        &start_ev(&p, "k13", "startup"),
+        INJECT,
+    );
+    let ctx = start_context(&o);
+    let lines: Vec<&str> = ctx.lines().collect();
+    assert_eq!(lines[0], note, "{ctx}");
+    assert_eq!(lines[1], PRE_STALE, "{ctx}");
+    assert!(lines[2].starts_with(CHANGES_25), "{ctx}");
+    assert_eq!(lines[3], "## Память проекта", "{ctx}");
+    assert!(ctx.ends_with(&format!("\n{DIGEST_END}")), "{ctx}");
+    assert!(!ctx.contains("подсказки ZeroAIMemory обрезаны"), "{ctx}");
+    assert!(ctx.len() <= output_max_codex(), "{}", ctx.len());
+    let b = recalls(&seen, "session_start");
+    let room = note_room(&b[0]["output_limit"]["max"], &[note, PRE_STALE]);
+    assert!((300..=400).contains(&room), "{room}: {}", b[0]);
+    assert!(!p.log().contains("обрезан"), "{}", p.log());
+}
+
+/// M8.10 §17.3: место строки буфера изменений вычитается, только если строка возможна —
+/// `CHANGELOG.md` в корне и старт новой сессии (`startup`, `clear`); без `CHANGELOG.md` и на
+/// `compact`/`resume` предел — весь канал.
+#[test]
+fn start_reserve_note_only_when_possible() {
+    let _g = serial();
+    let max = |p: &Proj, session: &str, source: &str| -> usize {
+        let (url, seen) = stub_exact();
+        let ev = p.ev("SessionStart", session, json!({"source": source}));
+        p.hook(&url, "session-start", "codex", &ev);
+        let b = recalls(&seen, "session_start");
+        b[0]["output_limit"]["max"].as_u64().unwrap() as usize
+    };
+    let p = Proj::new("reserve-note");
+    assert_eq!(
+        max(&p, "r1", "startup"),
+        output_max_codex(),
+        "без CHANGELOG.md"
+    );
+    p.write_changelog();
+    for (session, source) in [("r2", "startup"), ("r3", "clear")] {
+        let room = output_max_codex() - max(&p, session, source);
+        assert!((300..=400).contains(&room), "{source}: {room}");
+    }
+    for (session, source) in [("r4", "compact"), ("r5", "resume")] {
+        assert_eq!(max(&p, session, source), output_max_codex(), "{source}");
+    }
+}
