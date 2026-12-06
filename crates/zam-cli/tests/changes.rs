@@ -453,9 +453,10 @@ fn flush_refuses_remembered_path_escaping_root() {
     }
 }
 
-/// Проверка 3 M8.10 (G2–G4): журнал по умолчанию `CHANGELOG.md` — ссылка наружу (на файл, на
+/// Проверка 3 M8.10 (G2–G4, M1): журнал по умолчанию `CHANGELOG.md` — ссылка наружу (на файл, на
 /// каталог) или висячая (наружу и внутрь проекта): `flush --write` отказывает кодом 6 до
-/// запросов; снаружи ничего не изменено и не создано, ссылка не заменена файлом.
+/// запросов — и без пути, и явным путём к той же ссылке (`--write CHANGELOG.md`), совет — другой
+/// файл внутри проекта; снаружи ничего не изменено и не создано, ссылка не заменена файлом.
 #[test]
 fn flush_refuses_default_changelog_link() {
     let p = Proj::new("default-link", "http://127.0.0.1:9", "zam_test");
@@ -479,26 +480,37 @@ fn flush_refuses_default_changelog_link() {
             eprintln!("{what}: ссылка не создана ({e}) — случай пропущен");
             continue;
         }
-        let o = p.zam(&["changes", "flush", "--write", "--no-docs"], b"");
-        let err = String::from_utf8_lossy(&o.stderr);
-        assert_eq!(o.status.code(), Some(6), "{what}: {err}");
-        assert!(
-            err.contains("CHANGELOG.md — путь вне проекта"),
-            "{what}: {err}"
-        );
-        assert_eq!(
-            std::fs::read_to_string(outside.join("bashrc")).unwrap(),
-            "export A=1\n",
-            "{what}"
-        );
-        let names: Vec<String> = std::fs::read_dir(&outside)
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(names, ["bashrc"], "{what}");
-        assert!(!p.root.join("nowhere").exists(), "{what}");
-        let m = std::fs::symlink_metadata(&link).unwrap();
-        assert!(m.file_type().is_symlink(), "{what}: ссылка заменена");
+        // без пути и явным путём к той же ссылке (M1: совет отказа не ведёт к записи наружу)
+        for write in [None, Some("CHANGELOG.md"), Some("./docs/../CHANGELOG.md")] {
+            let mut args = vec!["changes", "flush", "--write"];
+            args.extend(write);
+            args.push("--no-docs");
+            let o = p.zam(&args, b"");
+            let err = String::from_utf8_lossy(&o.stderr);
+            assert_eq!(o.status.code(), Some(6), "{what} {write:?}: {err}");
+            assert!(
+                err.contains("CHANGELOG.md — путь вне проекта")
+                    && err.contains("укажите другой файл внутри проекта")
+                    && !err.contains("передайте путь явно"),
+                "{what} {write:?}: {err}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(outside.join("bashrc")).unwrap(),
+                "export A=1\n",
+                "{what} {write:?}"
+            );
+            let names: Vec<String> = std::fs::read_dir(&outside)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(names, ["bashrc"], "{what} {write:?}");
+            assert!(!p.root.join("nowhere").exists(), "{what} {write:?}");
+            let m = std::fs::symlink_metadata(&link).unwrap();
+            assert!(
+                m.file_type().is_symlink(),
+                "{what} {write:?}: ссылка заменена"
+            );
+        }
     }
 }
 
@@ -523,6 +535,13 @@ fn flush_writes_through_link_inside_root() {
             );
             ok(&p.zam(&["changes", "flush", "--write", "--no-docs"], b""));
             assert!(p.read("docs/CHANGES.md").contains(&mark));
+            assert!(is_link("docs2"));
+            // явный путь через ту же ссылку (M1: проверка явного пути внутри корня) — не отказ
+            ok(&p.zam(
+                &["changes", "flush", "--write", "docs2/NEW.md", "--no-docs"],
+                b"",
+            ));
+            assert!(p.read("docs/NEW.md").contains(&mark));
             assert!(is_link("docs2"));
             std::fs::remove_file(p.root.join(".zeroaimemory/config.toml")).unwrap();
         }

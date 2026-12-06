@@ -24,7 +24,9 @@
 //!   и записи ([`inside_root`], [`in_root`]; раунд правок 1, проверки 2–3): `..`, абсолютный вне
 //!   корня, на Windows `\x` и `C:x`, сетевой путь и путь устройства (отвергаются до обращения к
 //!   файловой системе), ссылка или точка соединения наружу, висячая ссылка. Такой путь не
-//!   берётся: `flush` без явного `--write <файл>` — отказ, код 6, хуки — как без журнала.
+//!   берётся: `flush` без явного `--write <файл>` — отказ, код 6, хуки — как без журнала. Явный
+//!   `--write <файл>` внутри корня по тексту проверяется так же (ссылка наружу — отказ, код 6),
+//!   вне корня по тексту — пишется куда указан ([`journal`], проверка 3, M1).
 //! - **Долг документации** ([`docs`]) — раздел «Документы к пересмотру» (`--no-docs` — без него,
 //!   `--all-docs` — и по документам-записям: планам, журналам этапов, ADR).
 //!
@@ -440,20 +442,73 @@ fn walk_in_root(
     inside(&cur).then_some(cur)
 }
 
-/// Отказ `flush` (код 6), если журнал изменений не из явного `--write <файл>` ведёт вне проекта:
+/// Журнал `flush` — до запросов (M8.10 §17.6в п. 3; проверка 3, G2, M1): путь сверки и записи и
+/// он же от корня (`own`), если журнал внутри корня по тексту, — такой пишется только через
+/// [`in_root`]:
+/// - явный `--write <файл>` (от текущего каталога `cwd`): вне корня по тексту — куда указан
+///   (намерение человека); внутри корня по тексту, а на диске наружу (ссылка, висячая ссылка) —
+///   отказ, код 6, как у `zam init` (иначе `--write CHANGELOG.md` писал бы по ссылке наружу);
+/// - без пути — запомненный журнал, иначе `CHANGELOG.md` корня ([`check_journal`]).
+fn journal(
+    cwd: &Path,
+    root: &Path,
+    write: Option<Option<&Path>>,
+) -> Result<(PathBuf, Option<String>), CliError> {
+    if let Some(Some(p)) = write {
+        let Some(rel) = rel_by_text(root, &cwd.join(p)) else {
+            return Ok((cwd.join(p), None));
+        };
+        if inside_root(root, &rel).is_none() {
+            return Err(outside(&p.display().to_string(), INSIDE_ADVICE));
+        }
+        return Ok((root.join(&rel), Some(rel)));
+    }
+    check_journal(root)?;
+    let rel = match remembered_file(root) {
+        Some(Ok(rel)) => rel,
+        _ => CHANGELOG_FILE.to_string(),
+    };
+    Ok((root.join(&rel), Some(rel)))
+}
+
+/// Путь `p` от корня `root` по тексту, без обращения к файловой системе (кроме канонизации самого
+/// корня): `.` и `..` — по частям; внутри корня (как есть или канонического, [`under`]) —
+/// остаток через `/`, иначе `None`.
+fn rel_by_text(root: &Path, p: &Path) -> Option<String> {
+    use std::path::Component as C;
+    let mut norm = PathBuf::new();
+    for c in p.components() {
+        match c {
+            C::CurDir => {}
+            C::ParentDir => {
+                norm.pop();
+            }
+            c => norm.push(c.as_os_str()),
+        }
+    }
+    let rest = under(&norm, root).or_else(|| under(&norm, &std::fs::canonicalize(root).ok()?))?;
+    Some(rest.to_string_lossy().replace('\\', "/"))
+}
+
+/// Совет отказа, когда журнал внутри корня по тексту, а на диске — ссылка наружу или висячая
+/// (проверка 3, M1: явный путь к той же ссылке тоже отказ — советовать его нельзя).
+const INSIDE_ADVICE: &str =
+    "замените ссылку обычным файлом или укажите другой файл внутри проекта (--write <файл>)";
+
+/// Отказ `flush` (код 6), если журнал изменений без явного `--write <файл>` ведёт вне проекта:
 /// запомненный путь ([`remembered_file`], раунд правок 1) или `CHANGELOG.md` корня — ссылка
 /// наружу или висячая ([`in_root`], проверка 3, G2). По нему писали бы и сверяли метки.
 fn check_journal(root: &Path) -> Result<(), CliError> {
     match remembered_file(root) {
         Some(Err(raw)) => Err(outside(
             &format!("{PROJECT_CONFIG}: [{CONFIG_TABLE}] {CONFIG_KEY} = \"{raw}\""),
-            "исправьте или удалите ключ",
+            "исправьте или удалите ключ, либо передайте путь явно (--write <файл>)",
         )),
         Some(Ok(_)) => Ok(()),
         None if std::fs::symlink_metadata(root.join(CHANGELOG_FILE)).is_ok()
             && in_root(root, CHANGELOG_FILE).is_none() =>
         {
-            Err(outside(CHANGELOG_FILE, "замените ссылку обычным файлом"))
+            Err(outside(CHANGELOG_FILE, INSIDE_ADVICE))
         }
         None => Ok(()),
     }
@@ -463,8 +518,7 @@ fn check_journal(root: &Path) -> Result<(), CliError> {
 fn outside(what: &str, fix: &str) -> CliError {
     CliError::input(format!(
         "{what} — путь вне проекта (`..`, абсолютный вне корня, `\\x` или `C:x`, сетевой путь, \
-         ссылка наружу или висячая): журнал изменений — внутри проекта; {fix}, либо передайте \
-         путь явно (--write <файл>)"
+         ссылка наружу или висячая): журнал изменений — внутри проекта; {fix}"
     ))
 }
 
@@ -565,10 +619,8 @@ pub fn flush(ctx: &Ctx, o: &Flush) -> Result<(), CliError> {
     let guid = solution_guid(ctx, o.solution)?;
     let cwd = std::env::current_dir().unwrap_or_default();
     let root = hook::project_root(&cwd, &home_dir());
-    // журнал не из `--write <файл>` вне проекта — отказ до запросов: по нему писали бы и сверяли
-    if !matches!(o.write, Some(Some(_))) {
-        check_journal(&root)?;
-    }
+    // журнал вне проекта — отказ до запросов: по нему писали бы и сверяли метки
+    let (file, own) = journal(&cwd, &root, o.write)?;
     let since = resolve_since(ctx, &guid, &root, o.since)?;
     let mut q: Vec<(&str, &str)> = vec![("kind", "changelog")];
     if let Some(at) = &since.at {
@@ -576,18 +628,6 @@ pub fn flush(ctx: &Ctx, o: &Flush) -> Result<(), CliError> {
     }
     let v = list_entries(ctx, &guid, &q, None, true)?;
     let entries = live_after(v["items"].as_array().map_or(&[][..], Vec::as_slice), &since);
-    // журнал: путь `--write` (от текущего каталога), иначе запомненный, иначе корневой; `own` —
-    // он же от корня, если не из `--write <файл>`: пишется только внутри проекта ([`in_root`])
-    let (file, own): (PathBuf, Option<String>) = match o.write {
-        Some(Some(p)) => (cwd.join(p), None),
-        _ => {
-            let rel = match remembered_file(&root) {
-                Some(Ok(rel)) => rel,
-                _ => CHANGELOG_FILE.to_string(),
-            };
-            (root.join(&rel), Some(rel))
-        }
-    };
     let file_rel = rel_to(&root, &file);
     let existing = read_changelog(&file)?;
     let have = existing
@@ -614,7 +654,8 @@ pub fn flush(ctx: &Ctx, o: &Flush) -> Result<(), CliError> {
                 Some(rel) => {
                     in_root(&root, rel).ok_or_else(|| outside(rel, "исправьте путь или ссылку"))?
                 }
-                // явный путь — куда указан; существующая ссылка остаётся ссылкой
+                // явный путь вне корня по тексту — куда указан (намерение человека); существующая
+                // ссылка остаётся ссылкой
                 None => std::fs::canonicalize(&file).unwrap_or_else(|_| file.clone()),
             };
             super::init::write_project_file(&target, r.text.as_bytes())?;
@@ -1121,6 +1162,14 @@ mod tests {
         } else {
             assert_eq!(u("/a/B/x.md", "/a/b"), None);
         }
+        // проверка 3 (M1): явный путь `--write` от корня по тексту — `.` и `..` по частям
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let t = |p: PathBuf| rel_by_text(root, &p);
+        assert_eq!(t(root.join("x.md")), Some("x.md".into()));
+        assert_eq!(t(root.join("./docs/../x.md")), Some("x.md".into()));
+        assert_eq!(t(root.join("docs").join("x.md")), Some("docs/x.md".into()));
+        assert_eq!(t(root.join("../x.md")), None);
+        assert_eq!(t(root.join("docs/../../x.md")), None);
     }
 
     /// Проверка 1 (D5): путь журнала в каталогах, которых ещё нет (`--write docs/CHANGES.md` в
