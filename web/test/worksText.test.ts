@@ -30,7 +30,9 @@ import {
   queueText,
   reachOfHost,
   rulesTokensText,
+  slotsText,
   tzOffsetMin,
+  withSlots,
   usageText,
   vaultAddress,
   windowText,
@@ -258,4 +260,19 @@ test('works_test_fail_text', () => {
     testFailText({ ok: false, ms: 5, class: 'bad_json', hint: 'модель ответила не JSON' }, 'm'),
     'Подключение не работает: ответ не JSON (bad_json). модель ответила не JSON.',
   );
+});
+
+test('preprocess_slots_text', () => {
+  // M8.10 §3.2: строка пробы о ёмкости сервера модели
+  assert.equal(slotsText(4), 'Слотов у сервера модели: 4.');
+  assert.equal(
+    slotsText(1),
+    'У сервера модели один слот: пока идёт ночная работа, справка к запросу будет без модели. Запустите llama-server с -np 2 или больше.',
+  );
+  assert.equal(slotsText(null), '');
+  assert.equal(slotsText(undefined), '');
+  assert.equal(slotsText(0), '');
+  assert.equal(outcomeText('busy', null), 'модель занята (busy)');
+  assert.equal(withSlots('Подключение работает: ответ за 5 мс.', 2), 'Подключение работает: ответ за 5 мс. Слотов у сервера модели: 2.');
+  assert.equal(withSlots('Подключение работает: ответ за 5 мс.', null), 'Подключение работает: ответ за 5 мс.');
 });

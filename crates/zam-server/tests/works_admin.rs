@@ -2,7 +2,8 @@
 //! `GET/PATCH /admin/works/settings` — только сессия администратора, проверка как у
 //! конфигурации, значение WebUI сильнее файла и «Вернуть к файлу», 409 по `rev`, аудит
 //! `admin.works.settings`, переживает перезапуск; действующие значения и пределы пользователей в
-//! `GET /admin/works`; применение без перезапуска (потолок токенов, `max_parallel`); запрет
+//! `GET /admin/works`; применение без перезапуска (потолок токенов, `max_parallel`, с M8.10 —
+//! `preprocess_parallel`, интерактивная полоса слотов); запрет
 //! адреса сохранённого подключения (`model_access`, `allow_loopback`) — подключение на месте,
 //! обращений нет, причина в настройках пользователя.
 mod common;
@@ -232,8 +233,9 @@ async fn admin_works_settings_override_and_reset() {
     );
     assert_eq!(f["model_access"]["options"], json!(["any", "lan", "off"]));
     assert_eq!(f["at"]["applies"], "next_night");
-    // M7.7: ещё `explain_daily` (§13.4) и `stale_fresh_hours` (§13.3)
-    assert_eq!(f.as_object().unwrap().len(), 16, "{f}");
+    // M7.7: ещё `explain_daily` (§13.4) и `stale_fresh_hours` (§13.3); M8.10 §3.2 —
+    // `preprocess_parallel`
+    assert_eq!(f.as_object().unwrap().len(), 17, "{f}");
     assert_eq!(f["explain_daily"]["max"], 1000);
     assert_eq!(f["stale_fresh_hours"]["value"], 24);
 
@@ -379,6 +381,52 @@ async fn admin_works_settings_apply_without_restart() {
     assert_eq!(a.st.model_calls.available(), 3);
     set(&a, json!({"max_parallel": null})).await;
     assert_eq!(a.st.model_calls.available(), 1);
+}
+
+/// M8.10 §3.2: `preprocess_parallel` — 1..=8, по умолчанию 2 из файла; из WebUI — слоты
+/// интерактивной полосы сразу, без перезапуска, фоновую (`max_parallel`) не трогает; «Вернуть к
+/// файлу» — снова 2; вне диапазона — 400 с ключом, слоты прежние.
+#[tokio::test]
+async fn preprocess_parallel_applies_without_restart() {
+    let a = server("pre-parallel", |_| {}).await;
+    let f = get(&a).await;
+    assert_eq!(
+        f["fields"]["preprocess_parallel"],
+        json!({"value": 2, "file": 2, "source": "config", "applies": "next_call",
+               "min": 1, "max": 8}),
+        "{f}"
+    );
+    let calls = &a.st.model_calls;
+    assert_eq!((calls.available(), calls.available_interactive()), (1, 2));
+    let v = set(&a, json!({"preprocess_parallel": 5})).await;
+    assert_eq!(v["fields"]["preprocess_parallel"]["source"], "webui");
+    assert_eq!(a.st.works().preprocess_parallel, 5);
+    assert_eq!((calls.available(), calls.available_interactive()), (1, 5));
+    assert_eq!(
+        audits(&a).await[0]["changes"]["preprocess_parallel"],
+        json!({"from": 2, "to": 5, "source": "webui"})
+    );
+    // фоновая полоса — своя
+    set(&a, json!({"max_parallel": 3})).await;
+    assert_eq!((calls.available(), calls.available_interactive()), (3, 5));
+    for bad in [0, 9] {
+        let rev = get(&a).await["rev"].as_u64().unwrap();
+        let r = put(&a, rev, json!({"preprocess_parallel": bad})).await;
+        ok(&r, StatusCode::BAD_REQUEST);
+        assert!(
+            r.text().contains("works.preprocess_parallel: от 1 до 8"),
+            "{bad}: {}",
+            r.text()
+        );
+    }
+    assert_eq!(calls.available_interactive(), 5);
+    set(
+        &a,
+        json!({"preprocess_parallel": null, "max_parallel": null}),
+    )
+    .await;
+    assert_eq!(a.st.works().preprocess_parallel, 2);
+    assert_eq!((calls.available(), calls.available_interactive()), (1, 2));
 }
 
 /// Решение 173: администратор запретил адрес сохранённого подключения — подключение не

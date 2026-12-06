@@ -96,7 +96,7 @@
     type PreprocessSettings,
   } from '../lib/preprocess';
   import { connInput, patchPreprocess, testPreprocessModel, type ModelConn, type ModelConnBody } from '../lib/worksApi';
-  import { blockedText, testFailText } from '../lib/worksText';
+  import { blockedText, testFailText, withSlots } from '../lib/worksText';
 
   let { me, users, onexpired }: { me: Me; users: User[]; onexpired: () => void } = $props();
 
@@ -642,7 +642,9 @@
       } catch {
         /* состояние обновится при следующей загрузке */
       }
-      return { text: r.ok ? `Подключение работает: ответ за ${r.ms ?? '?'} мс.` : testFailText(r, name), ok: r.ok };
+      // M8.10 §3.2: за итогом — слоты сервера модели (у одного слота — совет)
+      const text = r.ok ? `Подключение работает: ответ за ${r.ms ?? '?'} мс.` : testFailText(r, name);
+      return { text: withSlots(text, r.total_slots), ok: r.ok };
     } catch (e) {
       if (e instanceof ApiError && e.status === 401) {
         onexpired();

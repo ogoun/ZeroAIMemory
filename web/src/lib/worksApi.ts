@@ -177,6 +177,8 @@ export interface ModelTest {
   thinking?: boolean;
   url?: string;
   models?: string[];
+  /** Слотов у сервера модели (M8.10 §3.2; признак `preprocess_lanes`); `null` — неизвестно. */
+  total_slots?: number | null;
 }
 export const testModel = (user?: string | null) => call<ModelTest>('POST', `works/model/test${userQ(user, '?')}`);
 

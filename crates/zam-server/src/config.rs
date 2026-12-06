@@ -1680,8 +1680,13 @@ pub struct WorksSection {
     pub max_daily_tokens: u64,
     /// Потолок токенов модели на пользователя в месяц UTC (0..=10⁹, 30 000 000).
     pub max_monthly_tokens: u64,
-    /// Одновременных обращений к модели на сервер (1..=4, 1).
+    /// Одновременных фоновых обращений к модели на сервер (1..=4, 1): ночь, ручной запуск,
+    /// «Объяснить», проверка подключения работ (M8.10 §3.2 — справки препроцессинга не считает).
     pub max_parallel: u32,
+    /// Одновременных справок препроцессинга запроса на сервер (1..=8, 2; M8.10 §3.2):
+    /// интерактивная полоса слотов, ночные и ручные работы её не занимают.
+    #[serde(default = "default_preprocess_parallel")]
+    pub preprocess_parallel: u32,
     /// Срок одного обращения, с (10..=3600, 1800; M8.9 T11): локальная модель на медленном железе
     /// отвечает долго — срок щедрый. Не ответила в срок — один повтор с удвоенным сроком (не
     /// больше 3600 с), второй срок подряд — как `unavailable` (`works::exec`).
@@ -1704,6 +1709,10 @@ fn default_explain_daily() -> u32 {
     20
 }
 
+fn default_preprocess_parallel() -> u32 {
+    2
+}
+
 fn default_stale_fresh_hours() -> u32 {
     zam_store::tidy::FRESH_HOURS_DEFAULT
 }
@@ -1723,6 +1732,7 @@ impl Default for WorksSection {
             max_daily_tokens: 2_000_000,
             max_monthly_tokens: 30_000_000,
             max_parallel: 1,
+            preprocess_parallel: default_preprocess_parallel(),
             call_timeout_s: 1800,
             batch_records: 10,
             explain_daily: default_explain_daily(),
@@ -1772,6 +1782,7 @@ impl WorksSection {
             "max_daily_tokens" => self.max_daily_tokens,
             "max_monthly_tokens" => self.max_monthly_tokens,
             "max_parallel" => u64::from(self.max_parallel),
+            "preprocess_parallel" => u64::from(self.preprocess_parallel),
             "call_timeout_s" => u64::from(self.call_timeout_s),
             "batch_records" => u64::from(self.batch_records),
             "explain_daily" => u64::from(self.explain_daily),
@@ -1789,6 +1800,7 @@ pub const WORKS_RANGES: &[(&str, u64, u64)] = &[
     ("max_daily_tokens", 0, 1_000_000_000),
     ("max_monthly_tokens", 0, 1_000_000_000),
     ("max_parallel", 1, 4),
+    ("preprocess_parallel", 1, 8),
     ("call_timeout_s", 10, 3600),
     ("batch_records", 1, 50),
     ("explain_daily", 0, 1000),
@@ -3884,6 +3896,46 @@ master_key = \"x\"
             .unwrap_err()
             .to_string();
         assert!(e.contains("works.nightly"), "{e}");
+    }
+
+    /// M8.10 §3.2: `[works] preprocess_parallel` — 1..=8, по умолчанию 2 (нет ключа в файле —
+    /// тоже 2: старый файл конфигурации); 0 и 9 — ошибка с именем ключа.
+    #[test]
+    fn preprocess_parallel_range_default() {
+        let w = load(None, &[], &Default::default()).unwrap().works;
+        assert_eq!(w.preprocess_parallel, 2);
+        assert_eq!(w.number("preprocess_parallel"), Some(2));
+        let f = write_in_target(
+            "works_no_preprocess_parallel.toml",
+            "[works]\nmax_parallel = 2\n",
+        );
+        let w = load(Some(&f), &[], &Default::default()).unwrap().works;
+        assert_eq!((w.max_parallel, w.preprocess_parallel), (2, 2));
+        for v in ["0", "9"] {
+            let e = load(
+                None,
+                &[env("ZAM_WORKS__PREPROCESS_PARALLEL", v)],
+                &Default::default(),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(e.contains("works.preprocess_parallel"), "{v}: {e}");
+            assert!(e.contains("от 1 до 8"), "{v}: {e}");
+        }
+        for v in ["1", "8"] {
+            let w = load(
+                None,
+                &[env("ZAM_WORKS__PREPROCESS_PARALLEL", v)],
+                &Default::default(),
+            )
+            .unwrap()
+            .works;
+            assert_eq!(w.preprocess_parallel.to_string(), v);
+        }
+        assert!(
+            WORKS_RANGES.contains(&("preprocess_parallel", 1, 8)),
+            "строка диапазона — одна у файла и у настроек сервера WebUI"
+        );
     }
 
     #[test]

@@ -197,3 +197,27 @@ test('works_blocked_by_admin_banner', async ({ page }) => {
   await resetWorks(page);
   expect(problems, problems.join('\n')).toEqual([]);
 });
+
+// M8.10 §3.2: «Справок к запросу одновременно» — только у сервера с признаком `preprocess_lanes`
+test('preprocess_parallel_field_only_with_feature', async ({ page }) => {
+  const problems = watch(page);
+  await resetServer(page);
+  await page.goto(`${base()}#/admin/works`);
+  // признак есть — поле с умолчанием файла и пояснением про слоты сервера модели
+  await expect(meta(page, 'preprocess_parallel')).toContainText('Действует: 2 · файл конфигурации');
+  await expect(form(page).getByLabel('Справок к запросу одновременно', { exact: true })).toBeVisible();
+  await expect(form(page)).toContainText('Сервер модели должен принимать столько запросов одновременно (llama-server -np).');
+  await expect(form(page)).toContainText('справки к запросам агента не считаются');
+  // признака нет (старый сервер) — поля нет, прочие на месте
+  await page.route('**/api/v1/health', async (route) => {
+    const r = await route.fetch();
+    const j = await r.json();
+    j.features = (j.features ?? []).filter((f: string) => f !== 'preprocess_lanes');
+    await route.fulfill({ response: r, json: j });
+  });
+  await page.reload();
+  await expect(meta(page, 'max_parallel')).toBeVisible();
+  await expect(meta(page, 'preprocess_parallel')).toHaveCount(0);
+  await expect(form(page).getByLabel('Справок к запросу одновременно', { exact: true })).toHaveCount(0);
+  expect(problems, problems.join('\n')).toEqual([]);
+});

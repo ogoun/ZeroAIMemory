@@ -215,4 +215,11 @@ test('journal_row', () => {
   assert.equal(preprocessOutcomeText('model_error', 'auth', 401), 'ошибка модели: ключ не принят (auth, HTTP 401)');
   assert.equal(preprocessOutcomeText('model_error', null), 'ошибка модели');
   assert.equal(preprocessOutcomeText('model_error', 'unavailable'), 'ошибка модели: модель недоступна (unavailable)');
+  // M8.10 §3.1: слота модели не дождались — «модель занята» и у страховки, и у ошибки
+  assert.equal(preprocessOutcomeText('model_error', 'busy'), 'ошибка модели: модель занята (busy)');
+  assert.equal(
+    preprocessOutcomeText('fallback', 'busy'),
+    'справка без вердикта модели (лучшие совпадения поиска): модель занята (busy)',
+  );
+  assert.equal(preprocessOutcomeText('fallback', 'timeout'), 'справка без вердикта модели (лучшие совпадения поиска)');
 });

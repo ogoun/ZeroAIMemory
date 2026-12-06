@@ -597,7 +597,13 @@ async fn deep_model_down_and_slow() {
     let j = recall(&a, "s-slow", deep(PROMPT)).await;
     let took = started.elapsed();
     assert_eq!(j["preprocess"]["outcome"], "fallback", "{j}");
-    assert!(took < Duration::from_millis(32_000), "{took:?}");
+    // D66 (M8.10): срок `budget_ms` от приёма запроса, 1,5 с — сборка ответа и учёт после срока,
+    // и запас на медленную машину CI
+    let (budget_ms, after_ms, slack_ms) = (30_000, 1_500, 2_000);
+    assert!(
+        took < Duration::from_millis(budget_ms + after_ms + slack_ms),
+        "{took:?}"
+    );
     assert!(
         j["text"]
             .as_str()

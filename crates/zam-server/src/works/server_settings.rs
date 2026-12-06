@@ -11,7 +11,8 @@
 //! Держит действующую секцию [`LiveWorks`] процесса; читатели берут снимок
 //! [`crate::app::AppState::works`] на одно обращение. Новое значение действует без перезапуска:
 //! пределы токенов, доступ, параллельность, срок, пакет, выключатель — со следующего обращения
-//! или запуска ([`Applies::NextCall`]; параллельность — [`super::exec::CallSlots::resize`]),
+//! или запуска ([`Applies::NextCall`]; параллельность — [`super::exec::CallSlots::resize`], у
+//! `preprocess_parallel` — [`super::exec::CallSlots::resize_interactive`], M8.10 §3.2),
 //! `at`, `tz`, `window_min`, `check` — со следующего тика ночного исполнителя
 //! ([`Applies::NextNight`]).
 //!
@@ -38,6 +39,8 @@ pub const KEYS: &[&str] = &[
     "max_daily_tokens",
     "max_monthly_tokens",
     "max_parallel",
+    // M8.10 §3.2: интерактивная полоса слотов — справки препроцессинга запроса
+    "preprocess_parallel",
     "call_timeout_s",
     "batch_records",
     "at",

@@ -18,7 +18,10 @@
 //!   выдержкам и слияние ([`engine::merge`]): сильные выдержки ([`rank::strong`], уверенный
 //!   первый — среди них) модель не снимает — они первыми по счёту, добавленные моделью — за ними;
 //!   модель ничего не выбрала, не ответила или не уложилась — сильные выдержки,
-//!   справка-страховка `fallback` (причина — в её первой строке и в журнале работ).
+//!   справка-страховка `fallback` (причина — в её первой строке и в журнале работ). С M8.10
+//!   (§3.1) слот модели — интерактивная полоса с ожиданием не дольше
+//!   [`crate::preprocess::client::grace`] от срока `limit` этого запроса; не дождались — причина
+//!   `busy` («модель занята другой работой»), запроса к модели нет.
 //! - Справка — в `text` вместо обычных подсказок, выданные фрагменты — `items` с `reason:
 //!   preprocess` и отметки показа (`session_seen`: подсказка и листы фрагмента, `usage`). Размер
 //!   — не больше `preprocess.out_tokens` и места канала агента `output_limit` запроса хука
@@ -146,6 +149,8 @@ fn down_reason(outcome: Outcome, class: Option<CallClass>) -> &'static str {
         return "не уложился в срок";
     }
     match class {
+        // M8.10 §3.1: слота не дождались — запроса не было
+        Some(CallClass::Busy) => "модель занята другой работой",
         Some(CallClass::Unavailable | CallClass::Aborted) => "модель не отвечает",
         Some(CallClass::Auth) => "ключ не принят",
         Some(CallClass::NotFound) => "модель не найдена",
@@ -495,7 +500,15 @@ pub(super) async fn run(
     let rerank_until = (now + Duration::from_millis(RERANK_MS.min(span / 5))).min(seed_until);
     let found = idents::extract(prompt);
     let (opened, mut seed) = tokio::join!(
-        WorksModel::open(&ctx, user, &conn, source, w.clone(), db.clone()),
+        WorksModel::open(
+            &ctx,
+            user,
+            &conn,
+            source,
+            w.clone(),
+            db.clone(),
+            Duration::from_millis(limit)
+        ),
         tools.seed(prompt, &found, seed_until, rerank_until)
     );
     // выданное сессии — у агента уже есть: в отбор не идёт
@@ -780,6 +793,15 @@ mod tests {
         assert_eq!(
             verdict_reason(Verdict::NoneSelected).as_deref(),
             Some("none_selected")
+        );
+        // M8.10 §3.1: слота не дождались — первая строка страховки и причина журнала
+        assert_eq!(
+            fallback_why(Verdict::Failed(CallClass::Busy)),
+            "модель занята другой работой"
+        );
+        assert_eq!(
+            verdict_reason(Verdict::Failed(CallClass::Busy)).as_deref(),
+            Some("busy")
         );
     }
 }

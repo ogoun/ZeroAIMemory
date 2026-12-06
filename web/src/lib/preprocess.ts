@@ -347,7 +347,8 @@ export function preprocessOutcomeText(outcome: string, reason?: string | null, h
     case 'ok':
       return 'справка выдана';
     case 'fallback':
-      return 'справка без вердикта модели (лучшие совпадения поиска)';
+      // M8.10 §3.1: слота модели не дождались — причина видна и у страховки
+      return `справка без вердикта модели (лучшие совпадения поиска)${reason === 'busy' ? `: ${outcomeText(reason, null)}` : ''}`;
     case 'timeout':
       return 'не уложилась в срок';
     case 'empty':

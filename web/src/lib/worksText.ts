@@ -527,6 +527,8 @@ export const OUTCOME_TEXT: Record<string, string> = {
   limit: 'предел токенов',
   aborted: 'оборвано: остановка сервера или конец окна ночи',
   internal: 'сбой сервера',
+  // M8.10 §3.1: справка препроцессинга не дождалась слота модели — запроса не было
+  busy: 'модель занята',
 };
 
 /** Итог строки журнала: «ok», «ключ не принят (auth, HTTP 401)». */
@@ -545,6 +547,23 @@ export interface TestReply {
   hint?: string;
   url?: string;
   models?: string[];
+  /** Слотов у сервера модели (M8.10 §3.2, `/props` llama-server); `null` — неизвестно. */
+  total_slots?: number | null;
+}
+
+/** Строка пробы о ёмкости сервера модели (M8.10 §3.2): «Слотов у сервера модели: N.», у одного
+ * слота — совет запустить больше; неизвестно (`null`, старый сервер без поля) — пусто. */
+export function slotsText(n: number | null | undefined): string {
+  if (n == null || !Number.isInteger(n) || n < 1) return '';
+  if (n === 1)
+    return 'У сервера модели один слот: пока идёт ночная работа, справка к запросу будет без модели. Запустите llama-server с -np 2 или больше.';
+  return `Слотов у сервера модели: ${num(n)}.`;
+}
+
+/** Итог пробы и строка о слотах сервера модели ([`slotsText`]) через пробел. */
+export function withSlots(text: string, n: number | null | undefined): string {
+  const slots = slotsText(n);
+  return slots ? `${text} ${slots}` : text;
 }
 
 /** Неудачная проверка подключения — понятной причиной и полным адресом запроса (решение 169):

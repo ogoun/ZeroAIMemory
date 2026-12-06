@@ -2,8 +2,8 @@
 //! журнал отправок — только человеку (сессия WebUI пользователя или администратор; по токену —
 //! 403: агент не проверяет и не читает подключение владельца).
 //!
-//! - `POST /works/model/test[?user=<id>]` → `{ok, ms, class?, hint?, thinking?, url?, models?}`:
-//!   фиксированный запрос без данных памяти протоколом подключения
+//! - `POST /works/model/test[?user=<id>]` → `{ok, ms, class?, hint?, thinking?, url?, models?,
+//!   total_slots}`: фиксированный запрос без данных памяти протоколом подключения
 //!   ([`crate::works::conn::test_connection`]; неудача после отправки — с полным адресом запроса
 //!   `url`, у `not_found` — имена моделей сервера `models`, M7.6 решение 169); строка журнала
 //!   `kind = test`; успешная проверка снимает паузу (кроме `vault_changed`). На паузе
@@ -12,7 +12,10 @@
 //!   обращения** (подтверждение — `PATCH works.model {confirm_url}`); `[works] enabled =
 //!   false` и `model_access = "off"` — 409 `/problems/works-disabled` (один вид, как у ручных
 //!   запусков, решение 76; причина — в `detail`; финальное ревью M7.3, Minor 5); у пользователя
-//!   уже идёт обращение — 409 `code: model_busy`; нет подключения `works.model` — 422.
+//!   уже идёт обращение — 409 `code: model_busy`; нет подключения `works.model` — 422. С M8.10
+//!   (§3.1, §3.2) — слот фоновой полосы (`[works] max_parallel`) и `total_slots`: слотов у
+//!   сервера модели (`/props` llama-server; `null` — неизвестно или не спрашивали,
+//!   [`crate::works::props`]).
 //! - `GET /works/calls?days=&user=` → `{days, calls: […]}`: метаданные обращений за `days`
 //!   суток (1..=180, по умолчанию 7; не больше [`CALLS_LIMIT`] строк, новые первыми) — без
 //!   текста пакета и ответа; у строки ответа, не разобранного как JSON (работа `bad_json`), —
@@ -22,7 +25,8 @@
 //!   проверка подключения препроцессинга ([`preprocess_test`]): своё `preprocess.model` — без
 //!   паузы исполнителя ([`crate::works::conn::test_with`]), без своего — подключение внутренних
 //!   работ (как `POST /works/model/test`); ответы и отказы — те же (нет ни своего, ни
-//!   `works.model` — 422). Строки журнала `kind = preprocess` в `GET /works/calls` несут поле
+//!   `works.model` — 422); с M8.10 — слот интерактивной полосы (`[works] preprocess_parallel`):
+//!   проверяется путь справки. Строки журнала `kind = preprocess` в `GET /works/calls` несут поле
 //!   `preprocess` — сводку запуска ([`crate::preprocess::client::RunSummary`]: `prompt` — первые
 //!   80 символов запроса, `steps`, `sources`, `selected`, `reason?`, `note_dropped`, `total_ms`,
 //!   `conn`), `run` у них — `null`.
@@ -119,7 +123,17 @@ pub async fn preprocess_test(
     let (pre, _) = crate::preprocess::settings::load(&st.system, user).await?;
     let ctx = NightCtx::new(st.clone());
     let ip = client.ip.to_string();
-    refusal(conn::test_with(&ctx, user, pre.model, &p.actor(), Some(&ip)).await)
+    refusal(
+        conn::test_with(
+            &ctx,
+            user,
+            pre.model,
+            crate::works::exec::Lane::Interactive,
+            &p.actor(),
+            Some(&ip),
+        )
+        .await,
+    )
 }
 
 /// Ответ проверки подключения: итог — 200, отказ — код по виду отказа.

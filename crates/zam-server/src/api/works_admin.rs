@@ -14,9 +14,9 @@
 //!   settings_changed` с нынешним `rev` (набранное в форме не теряется, WebUI перечитывает
 //!   значения). Правка без изменений — 200 без записи и аудита. Иначе — запись строки
 //!   `works.server` (`system.db`, с проверкой прежней), новый `rev`, применение без перезапуска
-//!   (действующая секция процесса, слоты `max_parallel`) и аудит `admin.works.settings {rev,
-//!   changes: {<ключ>: {from, to, source}}}` — что было → стало (`source` — источник после
-//!   правки). Ответ — как у `GET`.
+//!   (действующая секция процесса, слоты `max_parallel` и, с M8.10, `preprocess_parallel`) и
+//!   аудит `admin.works.settings {rev, changes: {<ключ>: {from, to, source}}}` — что было →
+//!   стало (`source` — источник после правки). Ответ — как у `GET`.
 
 use axum::Json;
 use axum::body::Bytes;
@@ -118,9 +118,14 @@ pub async fn patch_settings(
         }
     }
     let rev = stored.rev;
-    let parallel = next.effective.max_parallel;
+    let (parallel, interactive) = (
+        next.effective.max_parallel,
+        next.effective.preprocess_parallel,
+    );
     if st.works_cfg.set(stored, next.effective) {
         st.model_calls.resize(parallel);
+        // M8.10 §3.2: интерактивная полоса — со следующей справки, без перезапуска
+        st.model_calls.resize_interactive(interactive);
     }
     st.system
         .audit(

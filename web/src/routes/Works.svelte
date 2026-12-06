@@ -90,6 +90,7 @@
     reasonText,
     testFailText,
     usageText,
+    withSlots,
     workResultText,
     type WorkKind,
     type WorksMode,
@@ -329,10 +330,10 @@
   }
 
   /** Итог проверки подключения — строкой; неудача — понятная причина и полный адрес запроса
-   * (решение 169). */
+   * (решение 169); за ним — слоты сервера модели (M8.10 §3.2). */
   function testText(r: Awaited<ReturnType<typeof testModel>>): string {
-    if (r.ok) return `Подключение работает: ответ за ${r.ms ?? '?'} мс.`;
-    return testFailText(r, settings?.model?.model ?? '');
+    const text = r.ok ? `Подключение работает: ответ за ${r.ms ?? '?'} мс.` : testFailText(r, settings?.model?.model ?? '');
+    return withSlots(text, r.total_slots);
   }
 
   /** «Проверить подключение»: на паузе `vault_changed` — 409 без обращения (сервер), страница

@@ -5,6 +5,11 @@
 //! пуста — ответ по умолчанию [`MockModel::set_default`]) и запоминает каждый запрос — метод,
 //! путь, заголовки, тело — на любом пути: перенаправление, если бы клиент ему последовал, тоже
 //! попало бы в журнал.
+//!
+//! Исключение — `GET /props` (ёмкость сервера модели, M8.10 §3.1): сервер спрашивает его в фоне,
+//! и в очередь ответов и журнал запросов он не попадает (прежние тесты считают запросы к модели).
+//! Ответ — [`MockModel::set_props`] (по умолчанию 404, как у сервера без `/props`), свой журнал —
+//! [`MockModel::props_requests`].
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -202,6 +207,9 @@ struct Shared {
     queue: Mutex<VecDeque<MockReply>>,
     default: Mutex<MockReply>,
     seen: Mutex<Vec<Seen>>,
+    /// Ответ `GET /props` (`None` — 404).
+    props: Mutex<Option<MockReply>>,
+    props_seen: Mutex<Vec<Seen>>,
 }
 
 /// Подставная модель; останавливается при сбросе.
@@ -219,6 +227,8 @@ impl MockModel {
             queue: Mutex::new(VecDeque::new()),
             default: Mutex::new(MockReply::chat(r#"{"ok": true}"#)),
             seen: Mutex::new(Vec::new()),
+            props: Mutex::new(None),
+            props_seen: Mutex::new(Vec::new()),
         });
         let (addr_tx, addr_rx) = std::sync::mpsc::channel();
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
@@ -285,6 +295,24 @@ impl MockModel {
         self.shared.seen.lock().unwrap().len()
     }
 
+    /// Ответ `GET /props` (M8.10 §3.1); `None` — 404 (по умолчанию).
+    pub fn set_props(&self, r: Option<MockReply>) {
+        *self.shared.props.lock().unwrap() = r;
+    }
+
+    /// Ответ `/props` llama-server с `total_slots = n`.
+    pub fn set_total_slots(&self, n: u32) {
+        self.set_props(Some(MockReply::json(
+            200,
+            json!({"total_slots": n, "default_generation_settings": {"n_ctx": 8192}}),
+        )));
+    }
+
+    /// Запросы `GET /props` по порядку (в [`MockModel::requests`] их нет).
+    pub fn props_requests(&self) -> Vec<Seen> {
+        self.shared.props_seen.lock().unwrap().clone()
+    }
+
     /// Последний запрос (нет — паника).
     pub fn last(&self) -> Seen {
         self.requests()
@@ -316,16 +344,30 @@ async fn handle(State(st): State<Arc<Shared>>, req: Request) -> Response {
             )
         })
         .collect();
-    st.seen.lock().unwrap().push(Seen {
+    let seen = Seen {
         method: parts.method.to_string(),
         path: parts.uri.path().to_string(),
         headers,
         body: String::from_utf8_lossy(&bytes).into_owned(),
-    });
+    };
+    if parts.method == axum::http::Method::GET && parts.uri.path() == "/props" {
+        st.props_seen.lock().unwrap().push(seen);
+        let reply = st.props.lock().unwrap().clone();
+        return respond(
+            reply.unwrap_or_else(|| MockReply::json(404, json!({"error": "not found"}))),
+        )
+        .await;
+    }
+    st.seen.lock().unwrap().push(seen);
     let reply = {
         let next = st.queue.lock().unwrap().pop_front();
         next.unwrap_or_else(|| st.default.lock().unwrap().clone())
     };
+    respond(reply).await
+}
+
+/// Ответ по заданному: «отпускание», задержка, код, заголовки, тело.
+async fn respond(reply: MockReply) -> Response {
     if let Some(g) = &reply.gate {
         g.0.notified().await;
     }

@@ -15,6 +15,10 @@
 //!   `preprocess.model`: [`prepare_conn`] и [`test_with`] без паузы исполнителя — отказ до
 //!   отправки (запись Vault, адрес изменён, запрет политикой) запрос не отправляет, но
 //!   `works.pause` не ставит: подключение не исполнителя **[решение исполнителя M8.4]**.
+//! - С M8.10 (§3.1) проверка берёт слот своей полосы ([`Lane`]): `POST /works/model/test` —
+//!   фоновой, `POST /preprocess/model/test` — интерактивной (проверяет путь справки); обе
+//!   сообщают ёмкость сервера модели `total_slots` ([`super::props::refresh`]) **[решение
+//!   исполнителя M8.10]**.
 
 use std::time::Duration;
 
@@ -24,7 +28,9 @@ use zam_store::work_calls;
 use zeroize::Zeroizing;
 
 use super::egress::{self, Policy, Route, RouteError};
-use super::exec::{Meta, call, call_timeout, estimate, extract_json, fits_limits, journal, slot};
+use super::exec::{
+    Lane, Meta, call, call_timeout, estimate, extract_json, fits_limits, journal, slot_in,
+};
 use super::model::{CallClass, CallError, ChatMessage, ModelConn, Protocol};
 use super::night::NightCtx;
 use super::pause;
@@ -94,6 +100,28 @@ impl Prepared {
             route: self.route.clone(),
             host: self.host.clone(),
             key: self.key.clone(),
+        }
+    }
+
+    /// Подключение без ключа на готовом маршруте — для модульных тестов (M8.10 §3.1: ключ точки,
+    /// ёмкость сервера модели).
+    #[cfg(test)]
+    pub(crate) fn for_test(protocol: &str, model: &str, route: Route) -> Prepared {
+        Prepared {
+            conn: ModelConn {
+                protocol: protocol.into(),
+                vault: Id::new(),
+                model: model.into(),
+                auth: ModelAuth::None,
+                max_tokens: settings::MAX_TOKENS_DEFAULT,
+                token_field: settings::TokenField::Auto,
+                body_extra: serde_json::Map::new(),
+                pinned: None,
+                external: Some(route.external),
+            },
+            host: format!("{}:{}", route.base.host, route.base.port),
+            route,
+            key: None,
         }
     }
 }
@@ -317,9 +345,11 @@ pub(crate) async fn observed_change(
     Some((was, now))
 }
 
-/// Итог проверки подключения (§6.2 п. 9): `{ok, ms, class?, hint?, thinking?, url?, models?}`.
-/// С M7.6 (решение 169) неудача после отправки несёт `url` — полный адрес запроса, а `not_found`
-/// — `models`, имена моделей сервера, если он их отдаёт (API по адресу есть, нет модели).
+/// Итог проверки подключения (§6.2 п. 9): `{ok, ms, class?, hint?, thinking?, url?, models?,
+/// total_slots}`. С M7.6 (решение 169) неудача после отправки несёт `url` — полный адрес запроса,
+/// а `not_found` — `models`, имена моделей сервера, если он их отдаёт (API по адресу есть, нет
+/// модели). С M8.10 (§3.2) — `total_slots`: слотов у сервера модели (`/props`), `null` —
+/// неизвестно, не спрашивали (облако, не OpenAI) или запрос не отправлен.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TestOutcome {
     pub ok: bool,
@@ -332,11 +362,13 @@ pub struct TestOutcome {
     pub url: Option<String>,
     /// Имена моделей сервера (только у `not_found`, если список получен).
     pub models: Option<Vec<String>>,
+    /// Слотов у сервера модели (M8.10 §3.2).
+    pub total_slots: Option<u32>,
 }
 
 impl TestOutcome {
     pub fn to_json(&self) -> Value {
-        let mut v = json!({"ok": self.ok, "ms": self.ms});
+        let mut v = json!({"ok": self.ok, "ms": self.ms, "total_slots": self.total_slots});
         if let Some(c) = self.class {
             v["class"] = json!(c.as_str());
         }
@@ -366,6 +398,7 @@ impl TestOutcome {
             thinking: false,
             url: None,
             models: None,
+            total_slots: None,
         }
     }
 }
@@ -449,18 +482,21 @@ pub async fn test_connection(
     actor: &str,
     ip: Option<&str>,
 ) -> Result<TestOutcome, TestRefusal> {
-    test_with(ctx, user, None, actor, ip).await
+    test_with(ctx, user, None, Lane::Background, actor, ip).await
 }
 
 /// Проверка подключения: `own = None` — `works.model` исполнителя ([`test_connection`]: пауза
 /// читается, ставится и снимается); `Some(conn)` — своё подключение препроцессинга (M8.4,
 /// `POST /preprocess/model/test`): те же отказы, пределы, слот, аудит `key_use` и строка журнала
 /// `kind = test`, но пауза исполнителя не читается и не трогается, изменённый адрес — 409 «был →
-/// стал» без паузы.
+/// стал» без паузы. `lane` — полоса слота (M8.10 §3.1): у работ — фоновая, у препроцессинга —
+/// интерактивная. Вместе с запросом — `/props` сервера модели (после аудита `key_use`):
+/// `total_slots` ответа и кэш ёмкости точки.
 pub async fn test_with(
     ctx: &NightCtx,
     user: Id,
     own: Option<ModelConn>,
+    lane: Lane,
     actor: &str,
     ip: Option<&str>,
 ) -> Result<TestOutcome, TestRefusal> {
@@ -564,7 +600,7 @@ pub async fn test_with(
         }
         Err(e) => return Ok(TestOutcome::refused(internal("расход токенов", e))),
     }
-    let Some(_permit) = slot(ctx).await else {
+    let Some(_permit) = slot_in(ctx, lane).await else {
         return Ok(TestOutcome::refused(Refusal::new(
             CallClass::Aborted,
             "сервер останавливается",
@@ -591,7 +627,11 @@ pub async fn test_with(
     // незнакомый протокол вызов не отправит (`bad_request`); подсказки — как у OpenAI
     let proto = p.conn.proto().unwrap_or(Protocol::OpenAi);
     let url = super::model::request_url(proto, &p.route.base);
-    let called = call(ctx, &p, &convo, timeout).await;
+    // ёмкость сервера модели — вместе с запросом проверки (`/props` слота не занимает)
+    let (called, total_slots) = tokio::join!(
+        call(ctx, &p, &convo, timeout),
+        super::props::refresh(st.model_calls.props(), &p)
+    );
     journal(&db, called.row(&p, &meta)).await;
     let ms = called.ms;
     let out = match called.result {
@@ -610,6 +650,7 @@ pub async fn test_with(
                         thinking: reply.reasoning,
                         url: None,
                         models: None,
+                        total_slots,
                     }
                 }
                 Err(_) => TestOutcome {
@@ -620,6 +661,7 @@ pub async fn test_with(
                     thinking: reply.reasoning,
                     url: Some(url),
                     models: None,
+                    total_slots,
                 },
             }
         }
@@ -649,6 +691,7 @@ pub async fn test_with(
                 thinking: e.class == CallClass::Thinking,
                 url: Some(url),
                 models,
+                total_slots,
             }
         }
     };

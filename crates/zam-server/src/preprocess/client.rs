@@ -12,12 +12,20 @@
 //!   системного сообщения, первый объект текста) **[решение исполнителя M8.4]**: принудительный
 //!   инструмент потребовал бы разбора блоков `tool_use` в общем клиенте.
 //! - **Каждый вызов** ([`WorksModel`]): пределы `works.limits` (оценка вызова плюс уже
-//!   израсходованное этим запуском — строка журнала пишется в конце), слот сервера `max_parallel`
-//!   до срока, аудит `works.model.key_use` раз на запуск, вызов в отвязанном потоке
-//!   ([`crate::works::exec::call`]) со сроком — остаток до срока запуска, но не дольше `[works]
+//!   израсходованное этим запуском — строка журнала пишется в конце), слот (M8.10 §3.1, ниже),
+//!   аудит `works.model.key_use` раз на запуск, вызов в отвязанном потоке
+//!   ([`crate::works::exec::call_in`]) со сроком — остаток до срока запуска, но не дольше `[works]
 //!   call_timeout_s`. Замок пользователя исполнителя не берётся: запрос агента не ждёт ночной
 //!   пакет **[решение исполнителя M8.4]**. `auth` и `not_found` у `works.model` — пауза
 //!   исполнителя, как у работ.
+//! - **Слот** (M8.10 §3.1): ожидание — не дольше [`grace`] (2 с, но не больше 1/10 срока запроса
+//!   `/recall`). Сначала разрешение интерактивной полосы (`[works] preprocess_parallel`, ночные и
+//!   ручные работы его не занимают); затем, если ёмкость сервера модели известна
+//!   ([`crate::works::props`]) и идущих обращений к точке не меньше неё, — ожидание места на
+//!   точке. Не дождались — класс `busy`: запроса нет, токены не тратятся, `key_use` не пишется,
+//!   справка — страховка (`outcome` прежний: `fallback` или `model_error`, причина `busy` — в
+//!   журнале). Ёмкость неизвестна — запрос уходит сразу (бэкенд ставит его рядом с фоновым).
+//!   Устаревшая запись ёмкости обновляется в фоне после аудита `key_use` запуска.
 //! - **Журнал работ** ([`journal`]) — одна строка `work_calls` на запуск: `kind = preprocess`,
 //!   токены всех вызовов (расход — в пределах `works.limits`), `ms` — время модели, `outcome` —
 //!   итог `ok | fallback | timeout | model_error | empty`, `items` — выдано фрагментов, `run` —
@@ -42,6 +50,7 @@ use crate::works::exec;
 use crate::works::model::{CallClass, CallError, ChatMessage, ModelConn, Protocol};
 use crate::works::night::NightCtx;
 use crate::works::pause;
+use crate::works::props;
 use crate::works::settings::UserWorks;
 
 /// Поля вызова препроцессинга поверх подключения (см. модуль).
@@ -58,6 +67,16 @@ pub fn call_conn(conn: &ModelConn, external: bool) -> ModelConn {
         }
     }
     c
+}
+
+/// Предел ожидания слота препроцессинга (M8.10 §3.1).
+pub const GRACE_MAX: Duration = Duration::from_secs(2);
+
+/// Ожидание слота препроцессинга при сроке запроса `limit` (M8.10 §3.1 п. 1): `min(2 с,
+/// limit / 10)`. При `budget_ms` ≥ 30 с — всегда 2 с; меньше — только у повтора хука с
+/// укороченным сроком.
+pub fn grace(limit: Duration) -> Duration {
+    GRACE_MAX.min(limit / 10)
 }
 
 /// Расход и исход вызовов одного запуска.
@@ -91,11 +110,14 @@ pub struct WorksModel<'a> {
     works: UserWorks,
     source: ConnSource,
     stats: Mutex<Stats>,
+    /// Ожидание слота ([`grace`]).
+    grace: Duration,
 }
 
 impl<'a> WorksModel<'a> {
     /// Подключение `conn` пользователя `user` (`source` — чьё: у `works` отказ ставит паузу
-    /// исполнителя). Отказ до отправки — `Err` (запроса нет).
+    /// исполнителя). Отказ до отправки — `Err` (запроса нет). `limit` — срок этого запроса
+    /// `/recall` (ожидание слота — [`grace`]).
     pub async fn open(
         ctx: &'a NightCtx,
         user: Id,
@@ -103,6 +125,7 @@ impl<'a> WorksModel<'a> {
         source: ConnSource,
         works: UserWorks,
         db: zam_store::Db,
+        limit: Duration,
     ) -> Result<WorksModel<'a>, Refusal> {
         let who = (source == ConnSource::Works).then_some((pause::SYSTEM, None));
         let p = conn::prepare_conn(ctx, user, conn, who).await?;
@@ -115,6 +138,7 @@ impl<'a> WorksModel<'a> {
             works,
             source,
             stats: Mutex::new(Stats::default()),
+            grace: grace(limit),
         })
     }
 
@@ -166,11 +190,22 @@ impl Model for WorksModel<'_> {
                 return self.fail(CallClass::Aborted, started);
             }
         }
-        // слот сервера — не дольше срока запуска
-        let slot = match tokio::time::timeout_at(until, exec::slot(self.ctx)).await {
-            Ok(Some(s)) => s,
-            Ok(None) => return self.fail(CallClass::Aborted, started),
-            Err(_) => return self.fail(CallClass::Unavailable, started),
+        // M8.10 §3.1 пп. 1–3: интерактивное разрешение и место на точке — не дольше `grace`
+        let wait_until = (started + self.grace).min(until);
+        let calls = &st.model_calls;
+        let wait = wait_until.saturating_duration_since(Instant::now());
+        let Some(slot) = calls.interactive_within(wait).await else {
+            return self.fail(CallClass::Busy, started);
+        };
+        let cap = props::capacity(st, &self.p);
+        let point = match (exec::PointKey::of(&self.p), cap.slots) {
+            (Some(k), Some(n)) => match calls.enter_within(&k, n, wait_until).await {
+                Some(g) => Some(g),
+                // разрешение полосы возвращается вместе с `slot`
+                None => return self.fail(CallClass::Busy, started),
+            },
+            (Some(k), None) => Some(calls.enter(&k)),
+            (None, _) => None,
         };
         if self.p.has_key() && !self.stats().key_used {
             let logged = pause::audit(
@@ -189,6 +224,10 @@ impl Model for WorksModel<'_> {
             }
             self.update(|s| s.key_used = true);
         }
+        // ёмкость устарела — обновление в фоне, после аудита ключа этого запуска
+        if cap.stale {
+            props::refresh_later(calls.props(), &self.p);
+        }
         let left = until.saturating_duration_since(Instant::now());
         let timeout = left.min(exec::call_timeout(&cfg));
         if timeout < Duration::from_millis(50) {
@@ -197,7 +236,7 @@ impl Model for WorksModel<'_> {
         // поток вызова доживёт до своего срока сам; ответ после срока запуска не ждём
         let called = tokio::time::timeout_at(
             until + Duration::from_millis(50),
-            exec::call(self.ctx, &self.p, &convo, timeout),
+            exec::call_in(self.ctx, &self.p, &convo, timeout, point),
         )
         .await;
         drop(slot);

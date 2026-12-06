@@ -85,11 +85,13 @@ async fn ask_json<M: Model>(m: &M, msg: String, deadline: Instant) -> Result<Rep
     Err(Fail::Json)
 }
 
-/// Неудача вызова → итог: ошибка у срока, срок ответа модели (`timeout`) или оборванный вызов —
-/// срок, иначе класс.
+/// Неудача вызова → итог: `busy` (M8.10 §3.1: слота не дождались, запроса не было) — всегда
+/// `busy`; ошибка у срока, срок ответа модели (`timeout`) или оборванный вызов — срок, иначе
+/// класс.
 fn verdict_of(f: Fail, deadline: Instant) -> Verdict {
     match f {
         Fail::Json => Verdict::Failed(CallClass::BadJson),
+        Fail::Call(e) if e.class == CallClass::Busy => Verdict::Failed(CallClass::Busy),
         Fail::Call(e)
             if e.class == CallClass::Aborted
                 || e.class == CallClass::Timeout
@@ -143,11 +145,15 @@ pub async fn verdict<M: Model>(
                 calls: 1,
             }
         }
-        Err(f) => Output {
-            verdict: verdict_of(f, deadline),
-            chosen: Vec::new(),
-            calls: 1,
-        },
+        Err(f) => {
+            let verdict = verdict_of(f, deadline);
+            Output {
+                verdict,
+                chosen: Vec::new(),
+                // `busy` — запрос не уходил (M8.10 §3.1)
+                calls: usize::from(verdict != Verdict::Failed(CallClass::Busy)),
+            }
+        }
     }
 }
 
@@ -287,6 +293,13 @@ mod tests {
             ),
             Verdict::TimedOut
         );
+        // M8.10 §3.1: `busy` — не срок и у самого срока
+        for ms in [60_000, 0] {
+            assert_eq!(
+                verdict_of(Fail::Call(CallError::new(CallClass::Busy)), deadline(ms)),
+                Verdict::Failed(CallClass::Busy)
+            );
+        }
     }
 
     /// Слияние: сильные — первыми по счёту (уверенный первый среди них), добавленные моделью —

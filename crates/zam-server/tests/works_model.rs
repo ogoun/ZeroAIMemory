@@ -2883,3 +2883,61 @@ async fn works_calls_user_session_foreign_403() {
         StatusCode::FORBIDDEN,
     );
 }
+
+/// M8.10 §3.1, §3.2: проверка подключения сообщает ёмкость сервера модели — `total_slots` из
+/// `GET <схема>://<хост>:<порт>/props` (корень, не `/v1/props`) тем же ключом после аудита
+/// `key_use` проверки (своего аудита у `/props` нет); `/props` нет (404) или поле не число —
+/// `null`, поле в ответе есть всегда; запросы к модели и журнал — прежние (`/props` не обращение).
+#[tokio::test]
+async fn model_test_reports_total_slots() {
+    let m = MockModel::start();
+    let a = server("total-slots", |_| {}).await;
+    connect(&a, &m).await;
+    // сервер без `/props` (Ollama, облака за прокси) — неизвестно
+    let v = a.adm(Method::POST, TEST, None, None).await.json();
+    assert_eq!(v["ok"], true, "{v}");
+    assert!(
+        v.as_object().unwrap().contains_key("total_slots") && v["total_slots"].is_null(),
+        "{v}"
+    );
+    let props = m.props_requests();
+    assert_eq!(props.len(), 1);
+    assert_eq!(
+        (props[0].method.as_str(), props[0].path.as_str()),
+        ("GET", "/props")
+    );
+    assert_eq!(
+        props[0].header("authorization"),
+        Some(format!("Bearer {}", key()).as_str())
+    );
+    // llama-server с четырьмя слотами, затем с одним
+    m.set_total_slots(4);
+    let v = a.adm(Method::POST, TEST, None, None).await.json();
+    assert_eq!(
+        (v["ok"].clone(), v["total_slots"].clone()),
+        (json!(true), json!(4))
+    );
+    m.set_total_slots(1);
+    let v = a.adm(Method::POST, TEST, None, None).await.json();
+    assert_eq!(v["total_slots"], 1, "{v}");
+    // не число — неизвестно
+    m.set_props(Some(MockReply::json(200, json!({"total_slots": "4"}))));
+    let v = a.adm(Method::POST, TEST, None, None).await.json();
+    assert!(v["total_slots"].is_null(), "{v}");
+    assert_eq!(m.props_requests().len(), 4);
+    // обращения к модели и журнал — только проверки; аудит ключа — раз на проверку
+    assert_eq!(m.count(), 4);
+    assert!(
+        m.requests()
+            .iter()
+            .all(|r| r.path == "/v1/chat/completions")
+    );
+    let rows = journal(&a).await;
+    assert_eq!(rows.len(), 4);
+    assert!(rows.iter().all(|r| r.kind == "test"));
+    let keys = audits(&a, "works.model.key_use").await;
+    assert_eq!(keys.len(), 4);
+    assert!(keys.iter().all(|d| d["test"] == true), "{keys:?}");
+    // кэш ёмкости точки заполнен последней проверкой
+    assert_eq!(a.st.model_calls.props().len(), 1);
+}

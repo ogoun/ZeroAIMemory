@@ -79,8 +79,10 @@ pub struct AppState {
     /// [`crate::works::NightRunner`]): создаётся до сборки состояния, запускается после неё;
     /// останавливается первым в [`AppState::shutdown`].
     pub night: Arc<crate::works::NightRunner>,
-    /// Слоты обращений к подключённой модели (M7.3 §6.2 п. 7): `[works] max_parallel` на
-    /// сервер, у пользователя — одно ([`crate::works::exec::CallSlots`]).
+    /// Слоты обращений к подключённой модели (M7.3 §6.2 п. 7; M8.10 §3.1): фоновая полоса
+    /// `[works] max_parallel` и интерактивная `[works] preprocess_parallel` на сервер, у
+    /// пользователя — одно обращение работ, реестр обращений по точке и кэш ёмкости сервера
+    /// модели ([`crate::works::exec::CallSlots`]).
     pub model_calls: Arc<crate::works::exec::CallSlots>,
     /// Копия в процессе сервера (M7 §5.6): замок, общий у страницы «Копии»
     /// (`POST /admin/backups`) и автокопии воркера обслуживания (клон — в `Maintenance::start`),
@@ -547,6 +549,7 @@ pub(crate) async fn finish(p: Prepared) -> anyhow::Result<(Router, AppState, Boo
         night,
         model_calls: Arc::new(crate::works::exec::CallSlots::new(
             works_cfg.get().max_parallel,
+            works_cfg.get().preprocess_parallel,
         )),
         works_cfg,
         backups,

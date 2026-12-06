@@ -123,6 +123,7 @@
 | `subagent_handoff` | 0.0.29-m8.8 (M8.8 §2–§6) | Итог субагента: поле `data.subagent` у `PUT`/`GET /sessions/{id}/snapshot`, `GET /sessions/{id}/subagents`, цель `s:<сессия>` у `POST /read` (MCP `memory_read`), строки субагентов в «Прошлой работе», строка порядка работы в пакете `brief`, matcher-ы инструментов делегирования и хук `SubagentStop` в `GET /agent-setup`; `recall.handoff_tokens` — 600 (раздел «Итог субагента» ниже). Сервер без флага поле `subagent` молча отбрасывает, на маршрут отвечает 404, цель `s:` у `/read` — путь пространства. |
 | `note_export` | 0.0.27-m8.6 (M8.6 §4, §5) | Экспорт заметки в файл: `GET /nodes/{id}/export?format=md\|pdf`, `GET /nodes/by-path/export?space=&path=&format=` и синоним `GET /notes/{id}/export`; ответ — `Content-Disposition: attachment; filename*=UTF-8''<имя заметки>.<md\|pdf>`, право — как у чтения узла. `md` — текст ревизии как сохранён (агенту по токену — с `‹secret›`), `pdf` — сборка на сервере (Typst, встроенные шрифты); пределы и ошибки — раздел «Экспорт заметки» ниже. Старый сервер — 404 на маршрут. |
 | `update` | 0.0.33-m8.9 (M8.9 §4–§6.1) | Обновление сервера: секция конфигурации `[update]` (`check`, `repo`, `api_url`, `interval_hours`, `backup`, `start_timeout_s`; переменные `ZAM_UPDATE__*`) и проверка выпусков репозитория на GitHub — фоновая (первая через 2 мин после запуска, дальше раз в `interval_hours`) и командой `zam-server update check [--json]`; `check = false` — сервер в сеть не ходит. Только сессии администратора WebUI (токену и пользователю — 403): `GET /admin/update` — версия, платформа, режим запуска и кнопка, итог проверки, доступный выпуск, ход задачи и версии клиентов `zam` по машинам; `POST /admin/update/check` — «Проверить сейчас» (чаще раза в 60 с — 429, `check = false` — 409 `/problems/update-check-disabled`); `POST /admin/update/apply {version}` → 202 `{job}` — копия каталога данных и запрос обновления помощнику (409 `/problems/update-running`, `/problems/update-unavailable`, `/problems/backup-running`; 400 — не та версия). Каждый ответ сервера несёт `X-Zam-Version`, `/downloads/zam/…` — `X-Zam-Sha256`; сервер помнит `X-Zam-Client` по `X-Zam-Machine` (раздел «Обновление сервера» ниже). Серверу без флага ключи `[update]` не передавать: он их не знает и не запустится; маршруты `/admin/update` — 404. |
+| `preprocess_lanes` | 0.0.35-m8.10 (M8.10 §3) | Слот модели препроцессинга: справка к запросу берёт интерактивную полосу слотов `[works] preprocess_parallel` (1–8, по умолчанию 2; переменная `ZAM_WORKS__PREPROCESS_PARALLEL`; ключ `preprocess_parallel` в `GET`/`PATCH /admin/works/settings`), ночные и ручные работы её не занимают; `[works] max_parallel` — только фоновые обращения. Слота не дождались (не дольше 2 с, но не больше 1/10 срока запроса) или сервер модели занят до своей ёмкости — причина `busy` (журнал работ `GET /works/calls`: `preprocess.reason = "busy"`; первая строка справки-страховки «модель занята другой работой»), `preprocess.outcome` — прежний (`fallback` или `model_error`), обращения к модели нет. Ответы `POST /works/model/test` и `POST /preprocess/model/test` — поле `total_slots: number | null` (слотов у сервера модели по `GET /props` llama-server). Серверу без флага ключ `preprocess_parallel` не передавать: он его не знает и не запустится. |
 
 Правило для разработки сервера: задача, которая вводит возможность или ключ конфигурации,
 добавляет строку в `FEATURES` (`crates/zam-server/src/api/health.rs`) и строку в эту таблицу;
@@ -740,6 +741,31 @@ recall.timeout_ms)` (`recall.max_timeout_ms` по умолчанию — 30000) 
   до 512 машин (дольше всех не обращавшаяся вытесняется); после перезапуска список наполняется
   заново. `zam` 0.0.33-m8.9 и новее шлёт `X-Zam-Client` в каждом запросе (в том числе `zam status`
   и `zam update`); старший не шлёт и в списке не виден.
+
+## Слот модели препроцессинга (`preprocess_lanes`)
+
+Введено в 0.0.35-m8.10 (спецификация `docs/specs/2026-12-05-m8.10-after-0.0.33.md` §3).
+
+- **Полосы слотов.** `[works] max_parallel` (1–4, 1) — фоновые обращения к модели на сервер:
+  ночь, ручной запуск, «Объяснить», `POST /works/model/test`. `[works] preprocess_parallel`
+  (1–8, 2; `ZAM_WORKS__PREPROCESS_PARALLEL`) — справки `POST /recall {event: "prompt", deep:
+  true}` и `POST /preprocess/model/test`; фоновые обращения её не занимают. Ключ
+  `preprocess_parallel` — в `GET`/`PATCH /admin/works/settings` (`applies: next_call`, без
+  перезапуска).
+- **Ёмкость сервера модели.** У OpenAI-совместимого подключения в LAN или на петле сервер
+  спрашивает `GET <схема>://<хост>:<порт>/props` (корень сервера, ключ записи Vault, срок 2 с) и
+  берёт `total_slots`; итог (и «неизвестно») хранится 10 мин на точку — схема, адрес и порт,
+  модель. Облако, Anthropic — не спрашиваются (ёмкость не ограничена).
+- **`busy`.** Справка ждёт слот не дольше `min(2 с, срок запроса / 10)`: сначала свою полосу,
+  затем — если ёмкость сервера модели известна и все его слоты заняты обращениями этого сервера
+  памяти — место на нём. Не дождалась — запроса к модели нет (токенов, `works.model.key_use` нет),
+  справка-страховка из сильных выдержек с первой строкой «ZeroAIMemory: к запросу — лучшие
+  совпадения поиска (модель занята другой работой; …)»; `preprocess.outcome` — `fallback` (или
+  `model_error`, если выдержек нет), `preprocess.steps` — 0, у строки журнала `GET /works/calls`
+  — `preprocess.reason: "busy"`, `ms: null`.
+- **Проверки подключения** `POST /works/model/test` и `POST /preprocess/model/test` — поле
+  `total_slots: number | null` (см. «Внутренние работы»).
+- Клиентам и хукам новое не нужно: справка приходит прежним полем `text`.
 
 ## Корзина журналов (`entries_trash`)
 
@@ -1430,7 +1456,13 @@ CLI `zam`, свой клиент) получает значения, похож�
   прежде у `model_access = "off"` был `code: works_disabled`); пауза `vault_changed` или адрес
   записи, изменённый после сохранения, — 409 `code: vault_changed` с полными адресами `{was,
   now}` (подтверждение — `PATCH works.model {confirm_url}`); у пользователя уже идёт обращение к
-  модели — 409 `code: model_busy`; нет подключения `works.model` — 422.
+  модели — 409 `code: model_busy`; нет подключения `works.model` — 422. С 0.0.35-m8.10 (флаг
+  `preprocess_lanes`) — поле `total_slots: number | null` всегда: слотов у сервера модели
+  (`total_slots` ответа `GET <схема>://<хост>:<порт>/props` llama-server — у OpenAI-совместимого
+  подключения в LAN или на петле, тем же ключом после аудита `works.model.key_use` проверки);
+  `null` — `/props` нет, ответ не число, облако, Anthropic или запрос не отправлен. Проверка
+  берёт слот фоновой полосы (`[works] max_parallel`); `POST /preprocess/model/test` — слот
+  интерактивной полосы (`[works] preprocess_parallel`).
 - **`GET /works/calls?days=&user=`** → `{days, calls: [{ts, work: "j:<id>" | null, kind, host,
   model, input_tokens, output_tokens, estimated, ms, outcome, http_status, external, items,
   run}]}` — журнал отправок, новые первыми, не больше 1000 строк, **без текста** пакета и
@@ -1746,7 +1778,8 @@ next}`, новые первыми; фильтры — запросом к сер
 - `GET /admin/works/settings` → `{rev, fields}`: `fields` — по ключу `[works]` (`enabled`,
   `default_mode`, `model_access`, `allow_loopback`, `max_daily_tokens`, `max_monthly_tokens`,
   `max_parallel`, `call_timeout_s`, `batch_records`, `at`, `tz`, `window_min`, `check`,
-  `check_max_min`; с 0.0.20-m7.7 — `explain_daily` и `stale_fresh_hours`) объект `{value, file,
+  `check_max_min`; с 0.0.20-m7.7 — `explain_daily` и `stale_fresh_hours`; с 0.0.35-m8.10, флаг
+  `preprocess_lanes`, — `preprocess_parallel` после `max_parallel`) объект `{value, file,
   source, applies, options?, min?, max?}`: действующее
   значение, значение конфигурации (файл, окружение), `source` — `webui` (задано в WebUI) или
   `config`, `applies` — `next_call` (со следующего обращения или запуска) или `next_night` (со

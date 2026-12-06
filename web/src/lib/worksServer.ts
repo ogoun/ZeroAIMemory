@@ -68,7 +68,14 @@ export const SERVER_GROUPS: { title: string; fields: ServerFieldText[] }[] = [
       {
         key: 'max_parallel',
         title: 'Одновременных обращений к модели',
-        note: 'На весь сервер: больше — ночь короче, но выше нагрузка на модель и риск отказов «слишком часто».',
+        note: 'Фоновые обращения на весь сервер — ночь, ручной запуск, «Объяснить» (справки к запросам агента не считаются): больше — ночь короче, но выше нагрузка на модель и риск отказов «слишком часто».',
+        kind: 'number',
+      },
+      {
+        // M8.10 §3.2: интерактивная полоса слотов — только у сервера с признаком `preprocess_lanes`
+        key: 'preprocess_parallel',
+        title: 'Справок к запросу одновременно',
+        note: 'Сколько справок к запросам агента идёт сразу, не дожидаясь ночных работ. Сервер модели должен принимать столько запросов одновременно (llama-server -np).',
         kind: 'number',
       },
       {
@@ -148,6 +155,16 @@ export const APPLIES_TITLE: Record<string, string> = {
 /** Поле по ключу. */
 export const fieldText = (key: string): ServerFieldText | undefined =>
   SERVER_GROUPS.flatMap((g) => g.fields).find((f) => f.key === key);
+
+/** Признак `/health.features`, с которым сервер знает ключ (M8.10 §3.2): без признака поле не
+ * показывается — ни у старого сервера, ни пока признаки не получены. */
+export const FIELD_FEATURE: Record<string, string> = { preprocess_parallel: 'preprocess_lanes' };
+
+/** Показывать ли поле при признаках сервера `features`. */
+export function fieldShown(key: string, features: readonly string[]): boolean {
+  const need = FIELD_FEATURE[key];
+  return !need || features.includes(need);
+}
 
 /** Значение для человека: «да/нет», перечисление по-русски, число с разрядами. */
 export function valueText(key: string, v: unknown): string {

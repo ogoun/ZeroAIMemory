@@ -8,11 +8,12 @@
   // конфигурации); 409 (другой администратор успел раньше) — значения перечитаны, тронутые поля
   // остаются набранными. «Пределы токенов пользователей» — расход суток и месяца, личный предел,
   // действующий и «Изменить» (окно «Предел токенов», не больше потолка). Таблица — `.table-wrap`,
-  // на телефоне — карточки (§5.1).
+  // на телефоне — карточки (§5.1). Поле, которому нужен признак сервера (`preprocess_parallel` —
+  // `preprocess_lanes`, M8.10 §3.2), — только при этом признаке `/health.features`.
   import { onMount } from 'svelte';
   import Notice from '../components/Notice.svelte';
   import WorksLimitDialog from '../components/WorksLimitDialog.svelte';
-  import { ApiError, errorText } from '../lib/api';
+  import { ApiError, errorText, serverFeatures } from '../lib/api';
   import { guardLeave } from '../lib/leaveEdit';
   import { viewport } from '../lib/viewport.svelte';
   import {
@@ -32,6 +33,7 @@
     changedValues,
     draftOf,
     errorKey,
+    fieldShown,
     fieldText,
     valueText,
     type ServerDraft,
@@ -51,6 +53,8 @@
   let badKey = $state<string | null>(null);
   let notice = $state('');
   let busy = $state(false);
+  /** Признаки сервера `/health.features` (не получены — пусто: поля с признаком скрыты). */
+  let features = $state<string[]>([]);
 
   let phone = $derived(viewport.current === 'phone');
   const touched = (k: string) => draft[k] !== base[k];
@@ -96,6 +100,10 @@
   // набранное — в стеке проверок ухода (правило А): согласие уйти — набранное отпущено
   onMount(() => {
     void load();
+    serverFeatures().then(
+      (f) => (features = f),
+      () => {},
+    );
     return guardLeave(dirty, () => {
       draft = { ...base };
     });
@@ -226,7 +234,7 @@
           <legend>{g.title}</legend>
           {#each g.fields as f (f.key)}
             {@const sf = fieldOf(f.key)}
-            {#if sf}
+            {#if sf && fieldShown(f.key, features)}
               <div class="field" class:changed={touched(f.key)} data-field={f.key}>
                 {#if f.kind === 'bool'}
                   <label class="opt">

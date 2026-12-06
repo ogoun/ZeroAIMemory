@@ -108,6 +108,10 @@ pub const FEATURES: &[&str] = &[
     // M8.9 §4: секция `[update]` и проверка выпусков на GitHub (`zam-server update check`);
     // замер (`xtask eval`) ставит серверу с флагом `update.check = false`
     "update",
+    // M8.10 §3.2: `[works] preprocess_parallel` (интерактивная полоса слотов модели, ключ
+    // настроек сервера WebUI), причина `busy` справки препроцессинга, `total_slots` у проверок
+    // подключения
+    "preprocess_lanes",
 ];
 
 /// Версии компонентов, которые узнаются один раз при старте (`AppState::components`).
