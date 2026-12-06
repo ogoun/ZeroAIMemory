@@ -12,6 +12,10 @@
 //! берёт его как инструкцию сводки сжатия), [`Output::ContextNote`] — контекст и строка человеку
 //! (`systemMessage` Claude Code; у Codex и Kimi — только контекст).
 //!
+//! M8.10 §4.3 (Kimi Code ≥ порога): [`Output::ToolOutput`] — замена результата инструмента
+//! `updatedToolOutput` (`PostToolUse`), [`Output::JsonContext`] — дайджест старта полем
+//! `additionalContext` JSON.
+//!
 //! Предел текста: Claude Code — [`CLAUDE_MAX_CHARS`] символов (запас к 10 000); Codex —
 //! около 2500 токенов (`additionalContextLimit`), поэтому [`CODEX_MAX_BYTES`] байт UTF-8: это
 //! ≈ 1900 токенов при оценке 4 байта на токен и ≈ 2500 при 3 байтах (код, пути, кириллица)
@@ -57,6 +61,21 @@ pub enum Output {
     Plain {
         text: String,
     },
+    /// Замена результата инструмента для модели (Kimi Code ≥ порога, `PostToolUse` успеха, M8.10
+    /// §4.3): `{"hookSpecificOutput": {"hookEventName": "PostToolUse", "updatedToolOutput":
+    /// "<text>"}}`; `text` — прежний вывод, пустая строка и подсказки, без обрезки (бюджет
+    /// подсказок соблюдает вставка).
+    ToolOutput {
+        text: String,
+    },
+    /// Контекст полем `additionalContext` JSON у любого агента (Kimi Code ≥ порога: дайджест
+    /// `SessionStart`, M8.10 §4.3; у Kimi [`Output::Context`] — простой текст):
+    /// `{"hookSpecificOutput": {"hookEventName": "<event>", "additionalContext": "<text>"}}`,
+    /// предел агента.
+    JsonContext {
+        event: String,
+        text: String,
+    },
 }
 
 impl Output {
@@ -81,6 +100,18 @@ impl Output {
         }
     }
 
+    /// Контекст `text` полем `additionalContext` ([`Output::JsonContext`]) или тишина, если текст
+    /// пуст.
+    pub fn json_context(event: &str, text: &str) -> Output {
+        if text.trim().is_empty() {
+            return Output::Empty;
+        }
+        Output::JsonContext {
+            event: event.to_string(),
+            text: text.trim_end().to_string(),
+        }
+    }
+
     /// Текст контекста (у [`Output::Context`] и [`Output::ContextNote`]).
     pub fn context_text(&self) -> Option<&str> {
         match self {
@@ -99,6 +130,18 @@ impl Output {
                 s.push('\n');
                 return s;
             }
+            Output::ToolOutput { text } => json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "PostToolUse",
+                    "updatedToolOutput": text,
+                }
+            }),
+            Output::JsonContext { event, text } => json!({
+                "hookSpecificOutput": {
+                    "hookEventName": event,
+                    "additionalContext": limit(text, agent),
+                }
+            }),
             Output::Context { text, .. } | Output::ContextNote { text, .. }
                 if agent == Agent::Kimi =>
             {
@@ -346,6 +389,40 @@ mod tests {
         assert!(v.get("systemMessage").is_none(), "{v}");
         assert_eq!(n.render(Agent::Kimi), "подсказка\nZeroAIMemory: контекст\n");
         assert_eq!(n.context_text(), Some("подсказка\nZeroAIMemory: контекст"));
+    }
+
+    /// M8.10 §4.3: Kimi ≥ порога — замена результата инструмента `updatedToolOutput` (без
+    /// обрезки) и дайджест полем `additionalContext` JSON (с пределом); вывод — одна строка JSON.
+    #[test]
+    fn render_kimi_inject_shapes() {
+        // порядок ключей не важен (`preserve_order` serde_json — по графу сборки): сверка значения
+        let one_line = |s: &str| -> serde_json::Value {
+            assert!(s.ends_with('\n') && s.matches('\n').count() == 1, "{s:?}");
+            serde_json::from_str(s).unwrap()
+        };
+        let text = "a.rs\n\"b\"\n\nZeroAIMemory: x i:01J";
+        let t = Output::ToolOutput { text: text.into() };
+        assert_eq!(
+            one_line(&t.render(Agent::Kimi)),
+            json!({"hookSpecificOutput": {"hookEventName": "PostToolUse",
+                                          "updatedToolOutput": text}})
+        );
+        let j = Output::json_context("SessionStart", "## Дайджест\nстрока\n");
+        assert_eq!(
+            one_line(&j.render(Agent::Kimi)),
+            json!({"hookSpecificOutput": {"hookEventName": "SessionStart",
+                                          "additionalContext": "## Дайджест\nстрока"}})
+        );
+        assert_eq!(j.context_text(), None);
+        assert_eq!(Output::json_context("SessionStart", " \n"), Output::Empty);
+        let long = "я".repeat(KIMI_MAX_BYTES);
+        let v: serde_json::Value =
+            serde_json::from_str(&Output::json_context("SessionStart", &long).render(Agent::Kimi))
+                .unwrap();
+        let ctx = v["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
+        assert!(ctx.len() <= KIMI_MAX_BYTES && ctx.contains("обрезаны"));
     }
 
     #[test]

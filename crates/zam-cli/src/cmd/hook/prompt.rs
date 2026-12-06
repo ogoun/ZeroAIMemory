@@ -122,7 +122,7 @@ pub fn run(env: &Env, inp: &Input, s: &Settings) -> Output {
     // отложенного вывода (новый дайджест старта при `resume` иначе занимал канал целиком, и
     // строка итога ждала запроса, которого в `kimi -p` нет)
     let subs = match session {
-        Some(id) if env.agent.defers(Kind::PostTool) => {
+        Some(id) if env.defers(Kind::PostTool) => {
             super::subagent_stop::take_lines(env, id, budget / 2)
         }
         _ => String::new(),

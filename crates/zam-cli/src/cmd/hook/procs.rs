@@ -9,6 +9,8 @@
 //! - Имя — без расширения `.exe`, в нижнем регистре ([`norm_name`]).
 //! - Юнит-тесты (и фича `test-hooks`) — подмена списка (`set_fake_ancestors`, на поток; без фичи
 //!   функции нет, поэтому без rustdoc-ссылки).
+//! - Путь exe процесса по pid ([`exe_of`], [`Proc::exe`]; M8.10 §4.3 — версия Kimi Code): Windows
+//!   — `QueryFullProcessImageNameW`, Linux — `/proc/<pid>/exe`.
 //!
 //! Здесь же — запуск фоновых процессов, которых хук не ждёт: [`detach`] и [`spawn_detached`].
 
@@ -17,6 +19,22 @@
 pub struct Proc {
     pub pid: u32,
     pub name: String,
+}
+
+impl Proc {
+    /// Полный путь исполняемого файла процесса ([`exe_of`]); снимок предков его не хранит —
+    /// запрос по pid только тому, кому путь нужен (версия Kimi Code, M8.10 §4.3).
+    pub fn exe(&self) -> Option<std::path::PathBuf> {
+        exe_of(self.pid)
+    }
+}
+
+/// Полный путь исполняемого файла процесса `pid` (M8.10 §4.3): Windows —
+/// `QueryFullProcessImageNameW` (право `PROCESS_QUERY_LIMITED_INFORMATION`, путь Win32), Linux —
+/// цель ссылки `/proc/<pid>/exe`; прочие ОС, нет прав, процесса нет — `None`. pid мог смениться
+/// владельцем после снимка предков — имя файла вызывающий сверяет сам.
+pub fn exe_of(pid: u32) -> Option<std::path::PathBuf> {
+    os::exe_of(pid)
 }
 
 /// Имена процессов агента (без расширения, нижний регистр): Codex, Claude Code (родной
@@ -203,6 +221,29 @@ mod os {
         }
         out
     }
+
+    /// Путь exe процесса `pid` (`QueryFullProcessImageNameW`, путь Win32); сбой — `None`.
+    pub fn exe_of(pid: u32) -> Option<std::path::PathBuf> {
+        use windows::Win32::System::Threading::{
+            OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+            QueryFullProcessImageNameW,
+        };
+        use windows::core::PWSTR;
+        // SAFETY: аргументы — значения; дескриптор закрывается ниже ровно один раз.
+        let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+        // длинные пути (`\\?\`) — до 32 767 символов
+        let mut buf = vec![0u16; 32_768];
+        let mut len = buf.len() as u32;
+        // SAFETY: буфер на `len` u16; Windows пишет не больше и возвращает длину без нуля.
+        let r = unsafe {
+            QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len)
+        };
+        // SAFETY: дескриптор получен из `OpenProcess` выше и больше не используется.
+        let _ = unsafe { CloseHandle(h) };
+        r.ok()?;
+        let len = (len as usize).min(buf.len());
+        (len > 0).then(|| String::from_utf16_lossy(&buf[..len]).into())
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -213,12 +254,21 @@ mod os {
             super::parse_stat(&s)
         })
     }
+
+    /// Цель ссылки `/proc/<pid>/exe`; сбой (нет прав, процесса нет) — `None`.
+    pub fn exe_of(pid: u32) -> Option<std::path::PathBuf> {
+        std::fs::read_link(format!("/proc/{pid}/exe")).ok()
+    }
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
 mod os {
     pub fn ancestors(_me: u32, _max: usize) -> Vec<super::Proc> {
         Vec::new()
+    }
+
+    pub fn exe_of(_pid: u32) -> Option<std::path::PathBuf> {
+        None
     }
 }
 
@@ -285,6 +335,23 @@ mod tests {
         assert_eq!(names(walk(10, 1, t)), ["bash"]);
         let z = |pid: u32| (pid == 5).then(|| (0, "x".to_string()));
         assert!(walk(5, 4, z).is_empty());
+    }
+
+    /// Путь exe своего процесса — тот же файл, что `current_exe`; несуществующий pid — `None`.
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn exe_of_self() {
+        let me = exe_of(std::process::id()).expect("путь своего exe");
+        let want = std::env::current_exe().unwrap();
+        assert!(me.is_absolute(), "{}", me.display());
+        assert_eq!(
+            me.file_name().map(|n| n.to_ascii_lowercase()),
+            want.file_name().map(|n| n.to_ascii_lowercase()),
+            "{} / {}",
+            me.display(),
+            want.display()
+        );
+        assert_eq!(exe_of(u32::MAX - 1), None);
     }
 
     /// Настоящая цепочка: у процесса тестов есть хотя бы родитель (cargo или оболочка).

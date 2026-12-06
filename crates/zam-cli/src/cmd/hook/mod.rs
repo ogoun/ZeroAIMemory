@@ -6,7 +6,9 @@
 //!   проектов), поэтому в проекте без памяти ([`has_memory`]) хук молчит без сети и без файлов;
 //!   текст хука Kimi доводит до модели только на `UserPromptSubmit` — вывод `session-start`,
 //!   `pre-tool` и `post-tool` уходит в очередь сессии и приходит со следующим `prompt`
-//!   ([`deferred`]); `subagent-start` у Kimi — только журнал сессии.
+//!   ([`deferred`]); `subagent-start` у Kimi — только журнал сессии. Kimi ≥ порога
+//!   ([`kimi_version`], M8.10 §4.3; до живой проверки порога нет): дайджест старта — сразу полем
+//!   `additionalContext`, подсказки — в короткий результат инструмента (`updatedToolOutput`).
 //! - **Fail-open:** любая ошибка, паника, тайм-аут, выключенный сервер, пустой или битый
 //!   stdin, чужое событие — пустой вывод и код 0. Ошибки — строкой в
 //!   `.zeroaimemory/logs/hooks.log` ([`log_line`]) без текста промптов, команд и содержимого
@@ -85,6 +87,8 @@ pub mod context_hint;
 pub mod deferred;
 pub mod input;
 pub mod journal;
+// версия Kimi Code и доставка подсказок с результатом инструмента (M8.10 §4.3)
+pub mod kimi_version;
 // доставка с опозданием: `zam hook late` и вывод следующим хуком (M8.7 §2.4)
 pub mod late;
 pub mod output;
@@ -189,13 +193,17 @@ impl Agent {
     /// Вывод команды `kind` агент до модели не доводит, и он уходит в очередь сессии до
     /// следующего `prompt` ([`deferred`]): у Kimi Code 2.7.3 текст хука берёт только
     /// `UserPromptSubmit` (ответ `SessionStart` не читается, `PreToolUse` — только блок,
-    /// `PostToolUse*` запускаются без ожидания ответа).
+    /// `PostToolUse*` запускаются без ожидания ответа). Это поведение агента без учёта версии;
+    /// решение хука с учётом доставки Kimi ≥ порога (M8.10 §4.3) — [`Env::defers`].
     pub fn defers(self, kind: Kind) -> bool {
         self == Agent::Kimi && matches!(kind, Kind::SessionStart | Kind::PreTool | Kind::PostTool)
     }
 }
 
-/// Корень данных Kimi Code: `KIMI_CODE_HOME` (непустая), иначе `<home>/.kimi-code`.
+/// Корень данных Kimi Code: `KIMI_CODE_HOME` (непустая), иначе `<home>/.kimi-code`. Там
+/// пользовательский `config.toml` с хуками, журналы сессий (`sessions/`) и, у установки
+/// Kimi Code в каталог пользователя, бинарник `bin/kimi[.exe]` — запасной путь версии Kimi, когда
+/// предка `kimi` у хука нет ([`kimi_version::locate`], M8.10 §4.3).
 pub fn kimi_home(home: &Path) -> PathBuf {
     std::env::var_os(zam_core::KIMI_HOME_ENV)
         .filter(|v| !v.is_empty())
@@ -683,6 +691,10 @@ pub struct Env {
     /// Сроки хуков `zam` у агента на старте сессии, прочитанные до автоподъёма
     /// ([`agent_timeout::start`]): их закрепляет и сверяет `session-start`; `None` — не читались.
     pub start_hooks: Option<std::collections::BTreeMap<String, Option<u64>>>,
+    /// Kimi Code ≥ порога доставки (M8.10 §4.3, [`kimi_version::decide`]): `post-tool` успеха
+    /// вставляет подсказки в результат инструмента, дайджест старта — полем `additionalContext`
+    /// сразу; у прочих агентов и хуков, до решения — `false`.
+    pub inject: bool,
 }
 
 impl Env {
@@ -702,6 +714,7 @@ impl Env {
             stale: Vec::new(),
             raised: Vec::new(),
             start_hooks: None,
+            inject: false,
         };
         if let Some(p) = sol_file {
             match target::load_solution(&p) {
@@ -710,6 +723,14 @@ impl Env {
             }
         }
         env
+    }
+
+    /// Вывод команды `kind` уходит в очередь сессии до следующего `prompt` ([`Agent::defers`]) с
+    /// учётом доставки Kimi ≥ порога (M8.10 §4.3, [`Env::inject`]): дайджест старта тогда идёт
+    /// сразу полем `additionalContext`; `pre-tool` и `post-tool` — по-прежнему в очередь (вставку
+    /// в короткий результат инструмента `post-tool` делает сам, [`output::Output::ToolOutput`]).
+    pub fn defers(&self, kind: Kind) -> bool {
+        self.agent.defers(kind) && !(self.inject && kind == Kind::SessionStart)
     }
 
     pub fn cache_dir(&self) -> PathBuf {
@@ -1156,6 +1177,9 @@ fn handle(kind: Kind, agent: Agent, started: Instant, raw: &input::Raw) -> (Outp
     env.stale = t.stale;
     env.raised = t.raised;
     env.start_hooks = t.start;
+    // Kimi Code ≥ порога (M8.10 §4.3): `session-start` сверяет версию Kimi (проба — только при
+    // смене бинарника), `post-tool` читает кэш версии
+    env.inject = kimi_version::decide(&env, inp.session_id.as_deref());
     let settings = env.settings();
     let out = match kind {
         Kind::SessionStart => session_start::run(&env, &inp, &settings),
@@ -1179,8 +1203,9 @@ fn handle(kind: Kind, agent: Agent, started: Instant, raw: &input::Raw) -> (Outp
     {
         return (Output::Empty, Some(env));
     }
-    // Kimi Code: вывод, который агент не берёт, — в очередь сессии до следующего `prompt` (M8)
-    if agent.defers(kind) {
+    // Kimi Code: вывод, который агент не берёт, — в очередь сессии до следующего `prompt` (M8);
+    // вставка в результат инструмента (M8.10 §4.3) уже выдана — её агент берёт
+    if env.defers(kind) && !matches!(out, Output::ToolOutput { .. }) {
         deferred::push(&env, inp.session_id.as_deref(), &out);
         return (Output::Empty, Some(env));
     }
@@ -1526,6 +1551,32 @@ mod tests {
         }
         for k in [Kind::Prompt, Kind::Checkpoint, Kind::SubagentStart] {
             assert!(!Agent::Kimi.defers(k), "{k:?}");
+        }
+    }
+
+    /// M8.10 §4.3: Kimi ≥ порога (`inject`) — дайджест старта не в очередь, `pre-tool` и
+    /// `post-tool` — по-прежнему; без `inject` — как [`Agent::defers`].
+    #[test]
+    fn env_defers_with_inject() {
+        let d = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-tmp/zam-cli-defers");
+        std::fs::create_dir_all(d.join(".zeroaimemory")).unwrap();
+        for kind in [
+            Kind::SessionStart,
+            Kind::PreTool,
+            Kind::PostTool,
+            Kind::Prompt,
+        ] {
+            let mut e = Env::new(kind, Agent::Kimi, Instant::now(), d.clone(), d.join("home"));
+            assert!(!e.inject);
+            assert_eq!(e.defers(kind), Agent::Kimi.defers(kind), "{kind:?}");
+            e.inject = true;
+            let want = matches!(kind, Kind::PreTool | Kind::PostTool);
+            assert_eq!(e.defers(kind), want, "{kind:?}");
+            let c = Env {
+                agent: Agent::Claude,
+                ..e
+            };
+            assert!(!c.defers(kind), "{kind:?}");
         }
     }
 

@@ -707,7 +707,7 @@ pub fn deliver(env: &Env, inp: &Input, s: &Settings, tool: &str) -> Option<Strin
     if !handoff && !has_queue {
         return None;
     }
-    let defer = env.agent.defers(Kind::PostTool);
+    let defer = env.defers(Kind::PostTool);
     let resp = if handoff { response(inp) } else { None };
     let want = resp
         .as_ref()
@@ -851,7 +851,7 @@ fn fallback(
         || !snap.data.commands.is_empty()
         || lines.contains('\n')
         || writes > 0;
-    let defer = env.agent.defers(Kind::PostTool);
+    let defer = env.defers(Kind::PostTool);
     let done = Done {
         key,
         agent_id,

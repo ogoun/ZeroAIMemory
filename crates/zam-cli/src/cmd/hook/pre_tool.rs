@@ -164,7 +164,7 @@ pub fn run(env: &Env, inp: &Input, s: &Settings) -> Output {
     let mut lines: Vec<String> = Vec::new();
     // Kimi Code (M8.10 §4.1): строки знания о файле и триггеров — записи очереди своего класса и
     // предмета
-    let defer = env.agent.defers(env.kind);
+    let defer = env.defers(env.kind);
     let hold = |class: Class, subject: &str, line: &str| {
         if defer {
             deferred::hold_tag(Tag {
@@ -381,6 +381,7 @@ mod tests {
             stale: Vec::new(),
             raised: Vec::new(),
             start_hooks: None,
+            inject: false,
         };
         let patterns = [
             "**/*.sh",

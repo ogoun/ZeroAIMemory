@@ -211,8 +211,9 @@ fn auto_enabled(env: &Env, var: Option<&str>) -> bool {
     }
 }
 
-/// Значение переменной выключает: `0`, `false`, `no`, `off` — без учёта регистра и пробелов.
-fn switched_off(v: &str) -> bool {
+/// Значение переменной выключает: `0`, `false`, `no`, `off` — без учёта регистра и пробелов (и
+/// у `ZAM_KIMI_INJECT`, M8.10 §4.3).
+pub(crate) fn switched_off(v: &str) -> bool {
     ["0", "false", "no", "off"]
         .iter()
         .any(|w| v.trim().eq_ignore_ascii_case(w))

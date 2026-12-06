@@ -10,6 +10,12 @@
 //! i:01M94WDZ94EAWARGXMTZ8XDQD6); ссылки ответа `prompt` — в выданных, снятая фильтром запись
 //! подтверждается; после сжатия подтверждения несёт пакет восстановления, а не `prompt` (review
 //! T8 N1).
+//!
+//! Задача 9 (§4.3, Kimi ≥ порога): порог подменяет `ZAM_TEST_KIMI_INJECT_MIN` (до живой проверки
+//! в сборке его нет), версию — готовый кэш `~/.zeroaimemory/kimi-version.json` с ключом
+//! бинарника-заглушки `<KIMI_CODE_HOME>/bin/kimi[.exe]`. Подсказки — в короткий результат
+//! инструмента (`updatedToolOutput`), дайджест старта — полем `additionalContext`; Kimi 2.8.1,
+//! версия «неизвестно» и `ZAM_KIMI_INJECT=0` — как в 0.0.33.
 mod common;
 use std::path::PathBuf;
 use std::process::Output;
@@ -60,8 +66,21 @@ impl Proj {
 
     /// `zam hook <kind> --agent <agent>` со щедрым бюджетом; код 0.
     fn hook(&self, url: &str, kind: &str, agent: &str, ev: &Value) -> Output {
+        self.hook_env(url, kind, agent, ev, &[])
+    }
+
+    /// [`Proj::hook`] с переменными `envs`.
+    fn hook_env(
+        &self,
+        url: &str,
+        kind: &str,
+        agent: &str,
+        ev: &Value,
+        envs: &[(&str, &str)],
+    ) -> Output {
         let mut c = common::zam_cmd();
-        c.env("ZAM_URL", url)
+        c.envs(envs.iter().copied())
+            .env("ZAM_URL", url)
             .env("ZAM_TOKEN", "zam_test_token")
             .env("HOME", &self.home)
             .env("USERPROFILE", &self.home)
@@ -541,4 +560,570 @@ fn recovery_carries_ack_after_compact() {
     assert_eq!(r[1]["ack"], json!(["tok-3"]), "{}", r[1]);
     assert!(p.acks("k1").is_none());
     assert!(p.session_file("kcompact", "k1", ".json").is_none());
+}
+
+// ---------- Задача 9 (§4.3): Kimi ≥ порога — подсказки с результатом инструмента ----------
+
+/// Порог доставки в отладочной сборке (`KIMI_INJECT_MIN` до живой проверки — `None`).
+const MIN_290: (&str, &str) = ("ZAM_TEST_KIMI_INJECT_MIN", "2.9.0");
+/// Kimi ≥ порога: подмена порога 2.9.0.
+const INJECT: &[(&str, &str)] = &[MIN_290];
+/// Порог 2.9.0 и `ZAM_KIMI_INJECT=0`.
+const INJECT_OFF: &[(&str, &str)] = &[MIN_290, ("ZAM_KIMI_INJECT", "0")];
+
+/// Бинарник-заглушка `<kimi_home>/bin/kimi[.exe]` и готовый кэш его версии `version` с его ключом
+/// (путь, размер, mtime): проба `kimi --version` не нужна; `None` — без кэша («неизвестно»).
+fn kimi_version(p: &Proj, version: Option<&str>) -> PathBuf {
+    let exe = p
+        .home
+        .join("kimi-home")
+        .join("bin")
+        .join(format!("kimi{}", std::env::consts::EXE_SUFFIX));
+    std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+    std::fs::write(&exe, b"not a real kimi").unwrap();
+    let cache = p.home.join(".zeroaimemory/kimi-version.json");
+    if let Some(v) = version {
+        let m = std::fs::metadata(&exe).unwrap();
+        let mtime = m
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let c = json!({"exe": exe, "size": m.len(), "mtime": mtime, "version": v,
+                       "checked_at": 1});
+        std::fs::write(&cache, c.to_string()).unwrap();
+    }
+    cache
+}
+
+/// `PostToolUse` Kimi Code (успех) инструмента `tool` с результатом `output`.
+fn ok_ev(p: &Proj, session: &str, tool: &str, input: Value, output: Value) -> Value {
+    p.ev(
+        "PostToolUse",
+        session,
+        json!({"tool_name": tool, "tool_call_id": "t9", "tool_input": input,
+               "tool_output": output}),
+    )
+}
+
+/// Короткий успешный `Bash` с результатом `output`.
+fn bash_ok(p: &Proj, session: &str, output: &str) -> Value {
+    ok_ev(p, session, "Bash", json!({"command": "ls"}), json!(output))
+}
+
+/// `updatedToolOutput` вывода `post-tool` (вывод — ровно одна строка JSON нужной формы).
+fn updated(o: &Output) -> String {
+    let s = stdout(o);
+    assert!(s.ends_with('\n') && s.matches('\n').count() == 1, "{s:?}");
+    let v: Value = serde_json::from_str(&s).unwrap();
+    let h = v["hookSpecificOutput"]
+        .as_object()
+        .expect("hookSpecificOutput");
+    assert_eq!(h.len(), 2, "{v}");
+    assert_eq!(h["hookEventName"], "PostToolUse", "{v}");
+    h["updatedToolOutput"].as_str().unwrap().to_string()
+}
+
+/// Ссылка `n:<ULID>` правила дайджеста заглушки.
+fn digest_ref() -> String {
+    format!("n:01M9{:022}", 99)
+}
+
+/// Дайджест старта заглушки [`stub_start`].
+fn digest() -> String {
+    format!(
+        "## Память проекта\nZeroAIMemory: правило проекта [rule·ax] {}",
+        digest_ref()
+    )
+}
+
+/// Заглушка с дайджестом: `/recall` `session_start` — [`digest`], `post_tool` — [`hint`]`(n)` (с
+/// `defer: true` — и токен `tok-<n>`), прочие события — пустой ответ; прочие пути — `200 {}`.
+fn stub_start() -> (String, common::Seen) {
+    common::stub_body(Arc::new(|_: &str, path: &str, n: usize, b: &Value| {
+        if path != RECALL {
+            return (200, "{}".to_string(), Duration::ZERO);
+        }
+        let mut v = json!({"text": "", "items": [], "warnings": []});
+        if b["event"] == "session_start" {
+            v["text"] = json!(digest());
+        } else if b["event"] == "post_tool" {
+            v = json!({"text": hint(n), "items": [{"id": rf(n), "kind": "insight"}],
+                       "warnings": []});
+            if b["defer"] == true {
+                v["defer_seen"] = json!(format!("tok-{n}"));
+            }
+        }
+        (200, v.to_string(), Duration::ZERO)
+    }))
+}
+
+/// `SessionStart` Kimi Code с `source`.
+fn start_ev(p: &Proj, session: &str, source: &str) -> Value {
+    p.ev(
+        "SessionStart",
+        session,
+        json!({"source": source, "model": "k3", "profile": "agent"}),
+    )
+}
+
+/// Строки `hooks.log` с текстом `needle`.
+fn log_count(p: &Proj, needle: &str) -> usize {
+    p.log().lines().filter(|l| l.contains(needle)).count()
+}
+
+/// §4.3: Kimi ≥ порога — короткий результат инструмента (`PostToolUse` успеха) несёт очередь
+/// сессии в `updatedToolOutput` (прежний вывод, пустая строка, подсказки) по ценности: ошибка
+/// раньше триггера, хотя триггер в очереди раньше; `pre-tool` и `PostToolUseFailure` — по-прежнему
+/// в очередь. Выданное снято с очереди, токен ошибки — в подтверждениях, учёт `pre-tool` — по
+/// выдаче; следующий запрос его не повторяет; вставлять нечего — результат не трогается.
+#[test]
+fn kimi_inject_short_output() {
+    let _g = serial();
+    let p = Proj::new("inject-short");
+    let cache = kimi_version(&p, Some("2.9.0"));
+    let before = std::fs::read_to_string(&cache).unwrap();
+    let (url, _) = stub(200);
+    let line = format!("ZeroAIMemory: Не форсить main [gotcha·th] {}", rf(7));
+    write_triggers(&p, DEAD, &rf(7)[2..]);
+    let o = p.hook_env(
+        DEAD,
+        "pre-tool",
+        "kimi",
+        &shell(&p, "k1", "git push --force"),
+        INJECT,
+    );
+    assert_eq!(stdout(&o), "", "pre-tool — в очередь");
+    let o = p.hook_env(
+        &url,
+        "post-tool",
+        "kimi",
+        &p.failure("kimi", "k1", "quasar failed"),
+        INJECT,
+    );
+    assert_eq!(stdout(&o), "", "PostToolUseFailure — в очередь");
+    let q = p.queue("k1");
+    assert_eq!(q.len(), 2, "{q:?}\n{}", p.log());
+    assert!(p.session_file("tokens", "k1", ".jsonl").is_none());
+    let o = p.hook_env(
+        DEAD,
+        "post-tool",
+        "kimi",
+        &bash_ok(&p, "k1", "ok\n"),
+        INJECT,
+    );
+    assert_eq!(
+        updated(&o),
+        format!("ok\n\n\n{}\n\n{line}", hint(0)),
+        "{}",
+        p.log()
+    );
+    assert!(p.queue("k1").is_empty(), "{:?}", p.queue("k1"));
+    assert_eq!(p.acks("k1"), Some(vec!["tok-0".to_string()]));
+    let tokens =
+        std::fs::read_to_string(p.session_file("tokens", "k1", ".jsonl").unwrap()).unwrap();
+    assert!(tokens.contains(r#""e":"pre_tool""#), "{tokens}");
+    let ids = std::fs::read_to_string(p.session_file("defer-ids", "k1", ".json").unwrap()).unwrap();
+    assert!(ids.contains(&rf(0)) && ids.contains(&rf(7)), "{ids}");
+    // следующий запрос выданное не повторяет
+    let o = p.hook_env(DEAD, "prompt", "kimi", &p.prompt("k1", "Дальше"), INJECT);
+    assert!(
+        !stdout(&o).contains(&hint(0)) && !stdout(&o).contains(&line),
+        "{}",
+        stdout(&o)
+    );
+    // вставлять нечего — результат не трогается
+    let o = p.hook_env(DEAD, "post-tool", "kimi", &bash_ok(&p, "k1", "ok"), INJECT);
+    assert_eq!(stdout(&o), "");
+    // прочие хуки кэш версии не пробуют и не переписывают
+    assert_eq!(std::fs::read_to_string(&cache).unwrap(), before);
+}
+
+/// §4.3: `tool_output` ровно 2000 единиц UTF-16 (мог быть обрезан Kimi) и длиннее — результат не
+/// трогается, очередь ждёт; 1999 единиц — вставка. Единицы UTF-16, а не символы и не байты:
+/// эмодзи — пара суррогатов, кириллица — одна единица и два байта.
+#[test]
+fn utf16_exactly_2000_untouched() {
+    let _g = serial();
+    let p = Proj::new("inject-2000");
+    kimi_version(&p, Some("2.9.0"));
+    let (url, _) = stub(200);
+    p.hook_env(
+        &url,
+        "post-tool",
+        "kimi",
+        &p.failure("kimi", "k1", "quasar failed"),
+        INJECT,
+    );
+    // 2000 единиц: 1500 символов, 4000 байт
+    let exact = format!("{}{}", "😀".repeat(500), "я".repeat(1000));
+    assert_eq!(exact.encode_utf16().count(), 2000);
+    // 2001 единица: 2000 символов
+    let over = format!("{}😀", "a".repeat(1999));
+    assert_eq!(over.chars().count(), 2000);
+    for out in [&exact, &over, &"я".repeat(2000)] {
+        let o = p.hook_env(DEAD, "post-tool", "kimi", &bash_ok(&p, "k1", out), INJECT);
+        assert_eq!(stdout(&o), "", "{}", out.encode_utf16().count());
+        assert_eq!(p.queue("k1").len(), 1, "очередь ждёт");
+    }
+    // 1999 единиц: 3998 байт
+    let short = format!("{}{}", "😀".repeat(500), "я".repeat(999));
+    assert_eq!(short.encode_utf16().count(), 1999);
+    let o = p.hook_env(
+        DEAD,
+        "post-tool",
+        "kimi",
+        &bash_ok(&p, "k1", &short),
+        INJECT,
+    );
+    assert_eq!(updated(&o), format!("{short}\n\n{}", hint(0)));
+    assert!(p.queue("k1").is_empty());
+}
+
+/// Индекс `file-refs.json`: `src/pool.rs` и `src/b.rs` — по ловушке.
+fn write_refs(p: &Proj, server: &str) {
+    let c = json!({
+        "etag": "f1", "fetched_at": "2026-12-06T00:00:00Z", "server": server, "solution": G,
+        "refs": [
+            {"path": "src/pool.rs", "items": [
+                {"id": rf(8), "kind": "gotcha", "title": "Пул течёт", "state": "ok"}]},
+            {"path": "src/b.rs", "items": [
+                {"id": rf(9), "kind": "gotcha", "title": "Б хрупкий", "state": "ok"}]},
+        ],
+    });
+    std::fs::create_dir_all(p.cache()).unwrap();
+    std::fs::write(p.cache().join("file-refs.json"), c.to_string()).unwrap();
+    std::fs::create_dir_all(p.repo.join("src")).unwrap();
+    std::fs::write(p.repo.join("src/pool.rs"), "fn pool() {}\n").unwrap();
+    std::fs::write(p.repo.join("src/b.rs"), "fn b() {}\n").unwrap();
+}
+
+/// `Read` Kimi Code файла `path` с результатом `output`.
+fn read_ok(p: &Proj, session: &str, path: &str, output: &str) -> Value {
+    ok_ev(p, session, "Read", json!({"path": path}), json!(output))
+}
+
+/// §4.3: длинный результат — свой вывод `post-tool` (знание о файле) в очередь, результат не
+/// трогается; следующий короткий результат несёт свой вывод первым, затем очередь по ценности
+/// (ошибка, затем знание о файле), без обрезки и без повторов.
+#[test]
+fn long_output_queued_next_short_delivers() {
+    let _g = serial();
+    let p = Proj::new("inject-long");
+    kimi_version(&p, Some("2.9.0"));
+    write_refs(&p, DEAD);
+    let (url, _) = stub(200);
+    p.hook_env(
+        &url,
+        "post-tool",
+        "kimi",
+        &p.failure("kimi", "k1", "quasar failed"),
+        INJECT,
+    );
+    let long = "x".repeat(3000);
+    let o = p.hook_env(
+        DEAD,
+        "post-tool",
+        "kimi",
+        &read_ok(&p, "k1", "src/pool.rs", &long),
+        INJECT,
+    );
+    assert_eq!(stdout(&o), "", "длинный результат не трогается");
+    let q = p.queue("k1");
+    assert_eq!(q.len(), 2, "{q:?}\n{}", p.log());
+    let pool = q
+        .iter()
+        .find(|i| i["class"] == "file")
+        .expect("знание о файле — в очереди");
+    assert_eq!(pool["subject"], "src/pool.rs", "{pool}");
+    let pool = pool["text"].as_str().unwrap().to_string();
+    assert!(pool.contains(&rf(8)), "{pool}");
+    let o = p.hook_env(
+        DEAD,
+        "post-tool",
+        "kimi",
+        &read_ok(&p, "k1", "src/b.rs", "fn b() {}\n"),
+        INJECT,
+    );
+    let text = updated(&o);
+    let own = format!(
+        "ZeroAIMemory: о файле src/b.rs в памяти: Б хрупкий [gotcha] {}",
+        rf(9)
+    );
+    assert_eq!(
+        text,
+        format!("fn b() {{}}\n\n\n{own}\n\n{}\n\n{pool}", hint(0)),
+        "{}",
+        p.log()
+    );
+    assert!(p.queue("k1").is_empty(), "{:?}", p.queue("k1"));
+    // учёт своего вывода — по выдаче (оба знания о файле — локальный вывод `post-tool`)
+    let tokens =
+        std::fs::read_to_string(p.session_file("tokens", "k1", ".jsonl").unwrap()).unwrap();
+    assert_eq!(
+        tokens.matches(r#""e":"post_tool_local""#).count(),
+        2,
+        "{tokens}"
+    );
+}
+
+/// §4.3: при Kimi ≥ порога `PostToolUseFailure` — в очередь (Kimi его не ждёт), и с ожидаемым
+/// кодом (`grep` с кодом 1 — исход, а не сбой): результат не переписывается; подсказка уходит со
+/// следующим коротким результатом.
+#[test]
+fn post_tool_failure_queued() {
+    let _g = serial();
+    let p = Proj::new("inject-failure");
+    kimi_version(&p, Some("2.9.0"));
+    let (url, seen) = stub(200);
+    let o = p.hook_env(
+        &url,
+        "post-tool",
+        "kimi",
+        &p.failure("kimi", "k1", "quasar failed"),
+        INJECT,
+    );
+    assert_eq!(stdout(&o), "");
+    let q = p.queue("k1");
+    assert_eq!(q.len(), 1, "{q:?}");
+    assert_eq!(
+        (q[0]["class"].as_str(), q[0]["ack"].as_str()),
+        (Some("error"), Some("tok-0"))
+    );
+    assert_eq!(recalls(&seen, "post_tool")[0]["defer"], true);
+    // ожидаемый код у `PostToolUseFailure` (с результатом в событии) — тоже без вставки
+    let grep = p.ev(
+        "PostToolUseFailure",
+        "k1",
+        json!({"tool_name": "Bash", "tool_call_id": "t3",
+               "tool_input": {"command": "grep zzz notes.txt"},
+               "tool_output": "", "error": {"name": "ToolError", "message": "Exit code 1"}}),
+    );
+    let o = p.hook_env(DEAD, "post-tool", "kimi", &grep, INJECT);
+    assert_eq!(stdout(&o), "");
+    assert_eq!(p.queue("k1").len(), 1);
+    let o = p.hook_env(
+        DEAD,
+        "post-tool",
+        "kimi",
+        &bash_ok(&p, "k1", "done"),
+        INJECT,
+    );
+    assert_eq!(updated(&o), format!("done\n\n{}", hint(0)));
+    assert!(p.queue("k1").is_empty());
+}
+
+/// Сценарий Kimi Code одной сессии: старт, `pre-tool` с триггером, ошибка, короткий успех,
+/// запрос; выводы хуков по порядку и тела `/recall` (`session_start`, `prompt`).
+fn scenario(p: &Proj, envs: &[(&str, &str)]) -> (Vec<String>, Vec<Value>) {
+    let (url, seen) = stub_start();
+    let mut outs = Vec::new();
+    let o = p.hook_env(
+        &url,
+        "session-start",
+        "kimi",
+        &start_ev(p, "k1", "startup"),
+        envs,
+    );
+    outs.push(stdout(&o));
+    write_triggers(p, DEAD, &rf(7)[2..]);
+    let o = p.hook_env(
+        DEAD,
+        "pre-tool",
+        "kimi",
+        &shell(p, "k1", "git push --force"),
+        envs,
+    );
+    outs.push(stdout(&o));
+    let o = p.hook_env(
+        &url,
+        "post-tool",
+        "kimi",
+        &p.failure("kimi", "k1", "quasar failed"),
+        envs,
+    );
+    outs.push(stdout(&o));
+    let o = p.hook_env(DEAD, "post-tool", "kimi", &bash_ok(p, "k1", "ok"), envs);
+    outs.push(stdout(&o));
+    let o = p.hook_env(
+        &url,
+        "prompt",
+        "kimi",
+        &p.prompt("k1", "Почини деплой"),
+        envs,
+    );
+    outs.push(stdout(&o));
+    let mut bodies = recalls(&seen, "session_start");
+    bodies.extend(recalls(&seen, "prompt"));
+    (outs, bodies)
+}
+
+/// §4.3, F13: Kimi 2.8.1 и версия «неизвестно» (нет кэша) при пороге 2.9.0 — вывод байт в байт
+/// как у Kimi ≥ порога с `ZAM_KIMI_INJECT=0` (поведение 0.0.33): старт, `pre-tool`, ошибка и успех
+/// молчат, всё приходит с запросом — дайджест первым; старт оставляет место ответу запроса
+/// (`output_limit` 7500 − 1500).
+#[test]
+fn kimi_281_unchanged() {
+    let _g = serial();
+    let base = Proj::new("inject-281-off");
+    kimi_version(&base, Some("2.9.0"));
+    let (want, want_bodies) = scenario(&base, INJECT_OFF);
+    assert_eq!(&want[..4], ["", "", "", ""], "{want:?}\n{}", base.log());
+    let text = &want[4];
+    let at = |needle: &str| {
+        text.find(needle)
+            .unwrap_or_else(|| panic!("нет «{needle}»: {text}"))
+    };
+    let line = format!("ZeroAIMemory: Не форсить main [gotcha·th] {}", rf(7));
+    assert!(
+        at(&digest_ref()) < at(&line) && at(&line) < at(&hint(1)),
+        "{text}"
+    );
+    assert_eq!(
+        want_bodies[0]["output_limit"]["max"], 6000,
+        "{}",
+        want_bodies[0]
+    );
+    assert_eq!(
+        log_count(&base, "Kimi 2.9.0: подсказки — со следующим запросом"),
+        1
+    );
+    for (name, version) in [("inject-281", Some("2.8.1")), ("inject-unknown", None)] {
+        let p = Proj::new(name);
+        kimi_version(&p, version);
+        let (got, bodies) = scenario(&p, INJECT);
+        assert_eq!(got, want, "{name}\n{}", p.log());
+        assert_eq!(bodies.len(), want_bodies.len(), "{name}");
+        for (b, w) in bodies.iter().zip(&want_bodies) {
+            assert_eq!(b["output_limit"], w["output_limit"], "{name}");
+        }
+        let ver = version.unwrap_or("(версия неизвестна)");
+        assert_eq!(
+            log_count(
+                &p,
+                &format!("Kimi {ver}: подсказки — со следующим запросом")
+            ),
+            1,
+            "{}",
+            p.log()
+        );
+    }
+}
+
+/// §4.3: Kimi ≥ порога — дайджест старта сразу полем `additionalContext` (JSON), без очереди и без
+/// места ответу первого запроса (`output_limit` старта — весь канал); запрос дайджест не несёт и
+/// отдаёт весь канал своему ответу; строка решения в `hooks.log` — раз за сессию (и при `resume`);
+/// кэш версии не переписан (ключ совпал — без пробы).
+#[test]
+fn session_start_additional_context() {
+    let _g = serial();
+    let p = Proj::new("inject-start");
+    let cache = kimi_version(&p, Some("2.9.0"));
+    let before = std::fs::read_to_string(&cache).unwrap();
+    let (url, seen) = stub_start();
+    let o = p.hook_env(
+        &url,
+        "session-start",
+        "kimi",
+        &start_ev(&p, "k1", "startup"),
+        INJECT,
+    );
+    let s = stdout(&o);
+    assert!(s.ends_with('\n') && s.matches('\n').count() == 1, "{s:?}");
+    let v: Value = serde_json::from_str(&s).unwrap();
+    let h = v["hookSpecificOutput"].as_object().unwrap();
+    assert_eq!(h.len(), 2, "{v}");
+    assert_eq!(h["hookEventName"], "SessionStart");
+    let ctx = h["additionalContext"].as_str().unwrap();
+    assert!(ctx.contains(&digest()), "{ctx}");
+    assert!(
+        p.queue("k1").is_empty(),
+        "дайджест не в очереди: {:?}",
+        p.queue("k1")
+    );
+    let b = recalls(&seen, "session_start");
+    assert_eq!(
+        b[0]["output_limit"],
+        json!({"unit": "bytes", "max": 7500}),
+        "{}",
+        b[0]
+    );
+    let o = p.hook_env(
+        &url,
+        "prompt",
+        "kimi",
+        &p.prompt("k1", "Почини деплой"),
+        INJECT,
+    );
+    assert!(!stdout(&o).contains(&digest_ref()), "{}", stdout(&o));
+    let r = recalls(&seen, "prompt");
+    assert_eq!(
+        r[0]["output_limit"],
+        json!({"unit": "bytes", "max": 7500}),
+        "{}",
+        r[0]
+    );
+    // повторный старт той же сессии — снова `additionalContext`, строка журнала — одна
+    let o = p.hook_env(
+        &url,
+        "session-start",
+        "kimi",
+        &start_ev(&p, "k1", "resume"),
+        INJECT,
+    );
+    assert!(stdout(&o).contains("additionalContext"), "{}", stdout(&o));
+    assert_eq!(
+        log_count(&p, "Kimi 2.9.0: подсказки — с результатом инструмента"),
+        1,
+        "{}",
+        p.log()
+    );
+    assert_eq!(std::fs::read_to_string(&cache).unwrap(), before);
+}
+
+/// §4.3: `ZAM_KIMI_INJECT=0` (и `off`) у Kimi ≥ порога — как у 2.8.1: дайджест и подсказки — в
+/// очередь, результат инструмента не трогается; в `hooks.log` — «со следующим запросом».
+#[test]
+fn kimi_inject_env_off() {
+    let _g = serial();
+    let p = Proj::new("inject-env-off");
+    kimi_version(&p, Some("2.9.0"));
+    let (url, _) = stub_start();
+    let o = p.hook_env(
+        &url,
+        "session-start",
+        "kimi",
+        &start_ev(&p, "k1", "startup"),
+        INJECT_OFF,
+    );
+    assert_eq!(stdout(&o), "");
+    let q = p.queue("k1");
+    assert_eq!(q.len(), 1, "{q:?}");
+    assert_eq!(q[0]["class"], "digest");
+    p.hook_env(
+        &url,
+        "post-tool",
+        "kimi",
+        &p.failure("kimi", "k1", "quasar failed"),
+        INJECT_OFF,
+    );
+    for off in ["0", "off"] {
+        let o = p.hook_env(
+            DEAD,
+            "post-tool",
+            "kimi",
+            &bash_ok(&p, "k1", "ok"),
+            &[MIN_290, ("ZAM_KIMI_INJECT", off)],
+        );
+        assert_eq!(stdout(&o), "", "{off}");
+    }
+    assert_eq!(p.queue("k1").len(), 2);
+    assert_eq!(
+        log_count(&p, "Kimi 2.9.0: подсказки — со следующим запросом"),
+        1,
+        "{}",
+        p.log()
+    );
+    assert_eq!(log_count(&p, "с результатом инструмента"), 0);
 }

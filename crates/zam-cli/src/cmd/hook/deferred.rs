@@ -51,10 +51,15 @@
 //!   когда запись снята выдачей целиком (не обрезанной; и когда все её строки уже ушли агенту
 //!   другими строками — фильтром выше), переходит в подтверждения `cache/defer-ack-<сессия>.json`
 //!   (до [`ACK_MAX`], старейшие сверх — отбрасываются со строкой в журнале). Следующий `/recall`
-//!   сессии, кроме пакета восстановления (подтверждения нужны отбору самого `prompt`), несёт их
-//!   полем `ack` ([`acks`]); 2xx — отправленное снимается ([`clear_acks`]), сбой — ждёт
+//!   сессии несёт их полем `ack` ([`acks`]; после сжатия, пока пакет восстановления не выдан, —
+//!   только он, review T8 N1); 2xx — отправленное снимается ([`clear_acks`]), сбой — ждёт
 //!   следующего запроса. Выброшенное сроком или вытеснением сервер не отмечает — `prompt` может
 //!   выдать его снова.
+//! - **Вставка в результат инструмента** (Kimi ≥ порога, M8.10 §4.3, [`take_for_inject`]):
+//!   `post-tool` успеха с коротким результатом выдаёт свой вывод и очередь сразу — в
+//!   `updatedToolOutput`, в [`INJECT_MAX`] байт, по ценности `error`, `trigger`, `other`, `file`
+//!   (дайджест ждёт `prompt`); учёт, подтверждения и выданные ссылки — как у выдачи `prompt`
+//!   (одно ядро — [`deliver`]). Дайджест старта у такого Kimi в очередь не идёт ([`kept`] = 0).
 //! - Правка очереди — под замком файла (как очередь запусков субагентов): `pre-tool` ждёт его не
 //!   дольше [`PUSH_WAIT`], `prompt` — [`TAKE_WAIT`]; не взят — работа без замка (fail-open).
 //!   Выданные ссылки правятся под замком очереди, подтверждения — под своим.
@@ -107,6 +112,9 @@ pub const ACK_MAX: usize = 32;
 pub const FILES_SUMMARY_FROM: usize = 3;
 /// Ссылок в строке сводки файлов.
 pub const SUMMARY_IDS_MAX: usize = 8;
+/// Бюджет вставки подсказок в результат инструмента, байт (Kimi ≥ порога, M8.10 §4.3)
+/// **[решение исполнителя M8.10]**: вставка удлиняет результат, который модель читает целиком.
+pub const INJECT_MAX: usize = 3000;
 /// Ожидание замка очереди при записи (бюджет `pre-tool` — 50 мс): замок не взят — запись без
 /// него, и параллельная запись может затереть подсказку.
 const PUSH_WAIT: Duration = Duration::from_millis(20);
@@ -239,9 +247,11 @@ fn take_held() -> Held {
 }
 
 /// Место, оставленное в канале ответу первого `prompt` (дайджест старта Kimi Code): справке
-/// препроцессинга (`deep`, M8.4) — [`DEEP_ROOM`], подсказкам — [`PROMPT_ROOM`].
-pub fn kept(agent: Agent, deep: bool) -> usize {
-    if agent.defers(Kind::SessionStart) {
+/// препроцессинга (`deep`, M8.4) — [`DEEP_ROOM`], подсказкам — [`PROMPT_ROOM`]. Дайджест не в
+/// очереди (не Kimi; Kimi ≥ порога — `additionalContext` сразу, M8.10 §4.3) — 0: `prompt` его
+/// не выдаёт, справке остаётся весь канал.
+pub fn kept(env: &Env, deep: bool) -> usize {
+    if env.defers(Kind::SessionStart) {
         room(true, deep)
     } else {
         0
@@ -616,16 +626,22 @@ fn unit_tokens(q: &[Item], u: &Unit, text: &str) -> Vec<(Timestamp, TokenLine)> 
 }
 
 /// Отбор выдачи из очереди `q` в `budget` единиц агента в порядке `key` (общее ядро выдачи, F32):
-/// фильтры строк ([`sift`]), сводка файлов ([`summarize`]), бюджет (см. модуль).
+/// фильтры строк ([`sift`]), сводка файлов ([`summarize`]), бюджет (см. модуль). `key` — по номеру
+/// и записи; `None` — запись не в этой выдаче (остаётся). `cut` — первую запись больше всего
+/// бюджета выдать началом (`prompt`); без него она ждёт выдачи с большим бюджетом (вставка §4.3).
 fn pick<K: Ord>(
     q: &[Item],
     known: &HashSet<String>,
     budget: usize,
     agent: Agent,
-    key: &impl Fn(&Item) -> K,
+    cut: bool,
+    key: &impl Fn(usize, &Item) -> Option<K>,
 ) -> Picked {
-    let mut order: Vec<usize> = (0..q.len()).collect();
-    order.sort_by_key(|&i| key(&q[i]));
+    let mut keyed: Vec<(K, usize)> = (0..q.len())
+        .filter_map(|i| key(i, &q[i]).map(|k| (k, i)))
+        .collect();
+    keyed.sort_by(|a, b| a.0.cmp(&b.0));
+    let order: Vec<usize> = keyed.into_iter().map(|(_, i)| i).collect();
     let mut units: Vec<Unit> = order.iter().map(|&i| Unit::one(q, i)).collect();
     let mut texts = sift(&units, known);
     let files: Vec<usize> = (0..units.len())
@@ -645,7 +661,7 @@ fn pick<K: Ord>(
         if !text.is_empty() && used + sep + size > budget {
             // запись больше всего бюджета (старый сервер не уложил) — её начало, иначе она не
             // вышла бы никогда; прочие ждут следующего `prompt`; обрезанная не подтверждается
-            if parts.is_empty() {
+            if cut && parts.is_empty() {
                 let cut = output::limit_within(text, budget, agent);
                 if !cut.is_empty() {
                     p.taken.extend(&u.items);
@@ -706,18 +722,83 @@ pub fn take(env: &Env, session: Option<&str>, budget: usize) -> String {
     if !path(env, id).is_file() {
         return String::new();
     }
-    deliver(env, id, budget, prompt_key)
+    deliver(env, id, budget, Vec::new(), true, |_, i| {
+        Some(prompt_key(i))
+    })
 }
 
-/// Общее ядро выдачи очереди (порядок — `key`): снятие выданного, выданные ссылки,
-/// подтверждения, учёт.
-fn deliver<K: Ord>(env: &Env, id: &str, budget: usize, key: impl Fn(&Item) -> K) -> String {
+/// Ценность записи во вставке в результат инструмента (M8.10 §4.3): `error`, `trigger`, `other`,
+/// `file`; дайджест старта во вставку не идёт — он ждёт `prompt` (больше бюджета вставки, а
+/// обрезка потеряла бы хвост) **[решение исполнителя M8.10]**.
+fn inject_rank(c: Class) -> Option<u8> {
+    match c {
+        Class::Error => Some(0),
+        Class::Trigger => Some(1),
+        Class::Other => Some(2),
+        Class::File => Some(3),
+        Class::Digest => None,
+    }
+}
+
+/// Вставка подсказок в результат инструмента (M8.10 §4.3; F32 — обёртка над ядром выдачи
+/// [`deliver`]): записи своего вывода команды `own` (с придержанными учётом и частями, как у
+/// [`push`]) — первыми, затем очередь сессии по ценности ([`inject_rank`]), внутри — по времени; в
+/// `budget` единиц агента, запись больше остатка не обрезается — ждёт. Своё не вошедшее — в
+/// очередь по правилам [`push`]; выданное снимается с очереди, учёт, подтверждения и выданные
+/// ссылки — как у [`take`]. Итог — текст выданного через пустую строку; не Kimi, нет сессии —
+/// пусто (придержанное отброшено).
+pub fn take_for_inject(env: &Env, session: Option<&str>, own: &Output, budget: usize) -> String {
+    let held = take_held();
+    let Some(id) = session.filter(|_| env.agent == Agent::Kimi) else {
+        return String::new();
+    };
+    let mine = match own {
+        Output::Context { text, .. } => split(env.kind.as_str(), text, held, Timestamp::now()),
+        _ => Vec::new(),
+    };
+    if mine.is_empty() && !path(env, id).is_file() {
+        return String::new();
+    }
+    let n = mine.len();
+    deliver(env, id, budget, mine, false, |i, it| {
+        Some((i >= n, inject_rank(it.class())?, it.at))
+    })
+}
+
+/// Общее ядро выдачи очереди: записи `own` (не из очереди, номера `0..own.len()`) и очередь — в
+/// порядке `key` ([`pick`], `cut`); снятие выданного (своё не выданное — в очередь), выданные
+/// ссылки, подтверждения, учёт.
+fn deliver<K: Ord>(
+    env: &Env,
+    id: &str,
+    budget: usize,
+    own: Vec<Item>,
+    cut: bool,
+    key: impl Fn(usize, &Item) -> Option<K>,
+) -> String {
     let agent = env.agent;
+    let n = own.len();
     let p = with_queue(env, id, TAKE_WAIT, |q| {
         let known = read_ids(env, id);
-        let p = pick(q, &known, budget, agent, &key);
-        for &i in p.taken.iter().rev() {
-            q.remove(i);
+        let mut all = own;
+        all.append(q);
+        let p = pick(&all, &known, budget, agent, cut, &key);
+        let mut left = Vec::new();
+        for (i, it) in all.into_iter().enumerate() {
+            if p.taken.binary_search(&i).is_ok() {
+                continue;
+            }
+            if i < n {
+                left.push(it);
+            } else {
+                q.push(it);
+            }
+        }
+        if !left.is_empty() {
+            for it in left {
+                add(q, it);
+            }
+            evict(q);
         }
         if !p.ids.is_empty() {
             add_ids(env, id, &p.ids);
@@ -951,6 +1032,7 @@ mod tests {
             stale: Vec::new(),
             raised: Vec::new(),
             start_hooks: None,
+            inject: false,
         }
     }
 
@@ -1681,6 +1763,8 @@ mod tests {
 
     #[test]
     fn join_puts_pending_first() {
+        // `env` сбрасывает придержанное ([`HELD`]) — по одному с прочими тестами модуля
+        let _g = serial();
         let o = join("UserPromptSubmit", "отложенное", ctx("подсказка"));
         assert_eq!(
             o,
@@ -1699,8 +1783,20 @@ mod tests {
         );
         // M8.4: справке препроцессинга — 4500 байт, отложенному — 3000
         assert_eq!(budget(Agent::Kimi, room(true, true)), 3000);
-        assert_eq!(kept(Agent::Claude, true), 0);
-        assert_eq!(kept(Agent::Kimi, false), PROMPT_ROOM);
-        assert_eq!(kept(Agent::Kimi, true), DEEP_ROOM);
+        let kimi = env("kept", Kind::SessionStart);
+        let claude = Env {
+            agent: Agent::Claude,
+            ..kimi.clone()
+        };
+        assert_eq!(kept(&claude, true), 0);
+        assert_eq!(kept(&kimi, false), PROMPT_ROOM);
+        assert_eq!(kept(&kimi, true), DEEP_ROOM);
+        // M8.10 §4.3: Kimi ≥ порога — дайджест не в очереди, место не держится
+        let inject = Env {
+            inject: true,
+            ..kimi.clone()
+        };
+        assert_eq!(kept(&inject, true), 0);
+        assert_eq!(kept(&inject, false), 0);
     }
 }

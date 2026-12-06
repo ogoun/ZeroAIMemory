@@ -1073,7 +1073,7 @@ pub fn note_tokens(env: &Env, session: &str, event: &str, text: &str) {
         e: event.to_string(),
         t: estimate_tokens(text.trim_end()),
     };
-    if env.agent.defers(env.kind) {
+    if env.defers(env.kind) {
         super::deferred::hold_tokens(line, text);
         return;
     }

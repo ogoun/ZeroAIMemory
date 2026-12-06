@@ -55,6 +55,11 @@
 //!   «ошибка → исправление» с советом записать ловушку; подсказки памяти — как у любой ошибки.
 //! - **Итог субагента родителю** — в режиме успеха строки невыданных итогов `subdone-*` и
 //!   запасной путь после инструмента делегирования ([`super::subagent_stop::deliver`]).
+//!
+//! M8.10 §4.3 (Kimi Code ≥ порога, `Env::inject`): успех с коротким `tool_output` (меньше
+//! [`KIMI_TOOL_OUTPUT_UTF16`] единиц UTF-16) — свой вывод и очередь сессии сразу в результат
+//! инструмента ([`inject`], `updatedToolOutput`); длинный результат, ошибка — в очередь, как у
+//! Kimi 2.8.1.
 use std::time::{Duration, Instant};
 
 use regex::RegexBuilder;
@@ -604,7 +609,7 @@ fn failure(env: &Env, inp: &Input, s: &Settings, error: &str) -> Output {
         });
         // Kimi Code (M8.10 §4.2): показ — по факту доставки из очереди, токен — `defer_seen`
         let mut body = body;
-        if env.agent.defers(Kind::PostTool) {
+        if env.defers(Kind::PostTool) {
             body["defer"] = json!(true);
         }
         let session = inp.session_id.as_deref();
@@ -678,7 +683,7 @@ fn failure(env: &Env, inp: &Input, s: &Settings, error: &str) -> Output {
     let text = lines.join("\n");
     // Kimi Code (M8.10 §4.1–4.2): подсказки к ошибке — запись `error` очереди с предметом
     // `<инструмент>:<сигнатура>` и токеном показа сервера
-    if env.agent.defers(env.kind) {
+    if env.defers(env.kind) {
         deferred::hold_tag(Tag {
             class: Class::Error,
             subject: Some(format!("{}:{fp}", tool.unwrap_or_default())),
@@ -784,16 +789,68 @@ fn success(env: &Env, inp: &Input, s: &Settings) -> Output {
     // итог субагента родителю (M8.8) — к выводу любого режима успеха
     let handoff = super::subagent_stop::deliver(env, inp, s, tool);
     let out = success_own(env, inp, s, tool);
-    let Some(h) = handoff else {
+    let out = match handoff {
+        None => out,
+        Some(h) => {
+            if let Some(id) = inp.session_id.as_deref() {
+                cache::note_tokens(env, id, cache::TOKENS_POST_TOOL_LOCAL, &h);
+            }
+            match out {
+                Output::Context { event, text } => Output::context(&event, &format!("{text}\n{h}")),
+                _ => Output::context(&inp.event, &h),
+            }
+        }
+    };
+    // Kimi Code ≥ порога (M8.10 §4.3): подсказки — в короткий результат инструмента
+    if env.inject {
+        return inject(env, inp, out);
+    }
+    out
+}
+
+/// Предел `tool_output` во входе хука Kimi Code, единиц UTF-16 (Kimi 2.9.0 передаёт хуку первые
+/// 2000, M8.10 §4.3): короче — результат целиком, ровно столько и больше — мог быть обрезан.
+pub const KIMI_TOOL_OUTPUT_UTF16: usize = 2000;
+
+/// Вставка подсказок в результат инструмента (Kimi Code ≥ порога, M8.10 §4.3): `tool_output` —
+/// строка короче [`KIMI_TOOL_OUTPUT_UTF16`] единиц UTF-16 — свой вывод `out` и очередь сессии
+/// ([`deferred::take_for_inject`], [`deferred::INJECT_MAX`] байт); есть что вставить —
+/// [`Output::ToolOutput`]: прежний результат, пустая строка, подсказки (пустой результат — только
+/// подсказки **[решение исполнителя M8.10]**), нечего — тишина. Не `PostToolUse` (ожидаемый код
+/// `PostToolUseFailure`: Kimi его не ждёт), результат не строка (картинки и прочее) или не короче
+/// предела, нет сессии, контрольная группа — `out` как есть: он уйдёт в очередь до следующего
+/// запроса.
+fn inject(env: &Env, inp: &Input, out: Output) -> Output {
+    if inp.event != "PostToolUse" {
+        return out;
+    }
+    let Some(result) = inp.v.get("tool_output").and_then(Value::as_str) else {
         return out;
     };
-    if let Some(id) = inp.session_id.as_deref() {
-        cache::note_tokens(env, id, cache::TOKENS_POST_TOOL_LOCAL, &h);
+    if result
+        .encode_utf16()
+        .nth(KIMI_TOOL_OUTPUT_UTF16 - 1)
+        .is_some()
+    {
+        return out;
     }
-    match out {
-        Output::Context { event, text } => Output::context(&event, &format!("{text}\n{h}")),
-        _ => Output::context(&inp.event, &h),
+    let Some(id) = inp
+        .session_id
+        .as_deref()
+        .filter(|id| !cache::is_holdout(env, id))
+    else {
+        return out;
+    };
+    let hints = deferred::take_for_inject(env, Some(id), &out, deferred::INJECT_MAX);
+    if hints.trim().is_empty() {
+        return Output::Empty;
     }
+    let text = if result.is_empty() {
+        hints
+    } else {
+        format!("{result}\n\n{hints}")
+    };
+    Output::ToolOutput { text }
 }
 
 /// Режим успеха без итогов субагентов.
@@ -827,7 +884,7 @@ fn success_own(env: &Env, inp: &Input, s: &Settings, tool: &str) -> Output {
             }
             // Kimi Code (M8.10 §4.1, Ruling F16): знание о файле — запись `file` очереди, предмет —
             // нормализованный путь
-            let defer = env.agent.defers(env.kind);
+            let defer = env.defers(env.kind);
             let lines: Vec<String> = pairs
                 .into_iter()
                 .map(|(path, line)| {
