@@ -1108,6 +1108,22 @@ async fn check_negatives_per_solution() {
         );
     }
     assert_eq!(j["metrics"]["negatives_n"], 2 * per);
+    // счётчик провалов (M8.10 §8; рецензия C, T11 Minor 3б): показанный подсказкой посторонний
+    // вопрос — провал `negative.prompt_threshold`, ровно столько, сколько строк с `prompt_rank > 0`
+    let shown = neg
+        .iter()
+        .filter(|r| r["prompt_rank"].as_u64().is_some_and(|n| n > 0))
+        .count() as u64;
+    let fc = &j["metrics"]["fail_counts"];
+    assert_eq!(
+        fc["by_kind"]["negative"]["prompt_threshold"]
+            .as_u64()
+            .unwrap_or(0),
+        shown,
+        "{fc}"
+    );
+    assert_eq!(by_kind_sum(fc), fc["total"].as_u64().unwrap(), "{fc}");
+    assert_eq!(j["metrics"]["prompt_on"], true, "подсказки включены");
     // без решений — посторонние вопросы без решения (`space` пуст)
     let (b, _) = fixture("check-neg-none", 1, |_| {}).await;
     let ctx = NightCtx::new(b.st.clone());

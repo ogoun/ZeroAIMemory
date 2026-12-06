@@ -45,13 +45,10 @@ pub enum RunBy {
 }
 
 impl RunBy {
-    /// Значение поля `by` (ответ, аудит, опись копии).
+    /// Значение поля `by` (ответ, аудит, опись копии) — то же, что у описи
+    /// ([`super::CopyBy::as_str`]): одна таблица строк (рецензия A, дубль `CopyBy`/`RunBy`).
     pub fn as_str(self) -> &'static str {
-        match self {
-            RunBy::WebUi => "webui",
-            RunBy::Schedule => "schedule",
-            RunBy::Update => "update",
-        }
+        super::CopyBy::from(self).as_str()
     }
 }
 

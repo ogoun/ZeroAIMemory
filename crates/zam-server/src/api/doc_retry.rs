@@ -130,8 +130,10 @@ mod tests {
 
     #[test]
     fn report_has_all_reasons() {
-        let mut r = RetryReport::default();
-        r.queued = 1;
+        let mut r = RetryReport {
+            queued: 1,
+            ..RetryReport::default()
+        };
         *r.by_reason.get_mut("partial").unwrap() = 1;
         let id = Id::new();
         r.skipped.push((id, "too_large".into()));

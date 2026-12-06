@@ -57,7 +57,9 @@
 //!   Неизвестный `source` (клиент новее сервера) — по умолчанию (`subagent_stop`) с WARN, а не 400
 //!   **[решение исполнителя M8.8]**. Изменённые файлы и команды субагента — в общих полях
 //!   `files`, `commands`.
-//! - **Общий предел размера** `snapshot.max_bytes` (тело после маскировки и `task_id` сервера):
+//! - **Общий предел размера** `snapshot.max_bytes` (тело после маскировки и `task_id` сервера;
+//!   без своей задачи — с запасом [`STICKY_TASK_BYTES`] на задачу хранимого снимка, которую
+//!   запись сохраняет, `zam_store::snapshots::put_snapshot`; рецензия C, T11 Minor 1):
 //!   снимок с итогом субагента, переросший предел (пустые поля по умолчанию, которых клиент не
 //!   прислал, `task_id`, маска длиннее секрета), сокращается
 //!   в однозначном порядке ([`fit_subagent`]) — факты итога (старые первыми), итог (начало и
@@ -185,6 +187,10 @@ const LIST_SCAN: usize = 32;
 /// Итог субагента при сокращении под предел размера снимка ([`fit_subagent`]) — не короче,
 /// символов.
 pub const RESULT_MIN_CHARS: usize = 200;
+/// Байт, которые добавит липкий `task_id` хранимого снимка (`,"task_id":"<ULID, 26 знаков>"`):
+/// снимок без своей задачи сверяется с пределом за вычетом их — запись может вернуть задачу
+/// прежнего снимка (`zam_store::snapshots::put_snapshot`).
+pub const STICKY_TASK_BYTES: usize = 39;
 
 /// Тело `PUT` (тело клиента `PutBody`, задача 17b). `data` — сырой JSON: даты и `task_id`
 /// разбираются отдельно ([`client_data`]), чтобы неверное поле не стоило снимка целиком.
@@ -651,9 +657,15 @@ pub async fn put(
         data,
     };
     // размер записи — всё тело в том виде, как его хранит сервер (после маскировки); итог
-    // субагента сверх предела сокращается (M8.8, [`fit_subagent`])
-    let bytes = fit_subagent(&mut row, max)?;
-    if bytes > max {
+    // субагента сверх предела сокращается (M8.8, [`fit_subagent`]); без своей задачи — запас на
+    // липкую задачу хранимого снимка
+    let limit = if row.data.task_id.is_none() {
+        max.saturating_sub(STICKY_TASK_BYTES)
+    } else {
+        max
+    };
+    let bytes = fit_subagent(&mut row, limit)?;
+    if bytes > limit {
         return Err(too_large());
     }
     row.bytes = u32::try_from(bytes).unwrap_or(u32::MAX);
@@ -1167,6 +1179,20 @@ fn summary_block(text: &str, cap: usize) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Запас на липкую задачу ровно равен приросту хранимого JSON снимка от `task_id` (T11
+    /// Minor 1): запись, вернувшая задачу прежнего снимка, не перерастает `snapshot.max_bytes`.
+    #[test]
+    fn sticky_task_reserve_matches_json() {
+        let mut d = SnapshotData {
+            prompts: vec!["запрос".into()],
+            ..SnapshotData::default()
+        };
+        let without = serde_json::to_vec(&d).unwrap().len();
+        d.task_id = Some(zam_core::Id::new());
+        let with = serde_json::to_vec(&d).unwrap().len();
+        assert_eq!(with - without, STICKY_TASK_BYTES);
+    }
 
     /// Выдержка без оформления Markdown (M8.8.3): заголовки, цитаты, `**`, пункты (`-`, `*`, `+`,
     /// `1.`, `2)`), разделители и пустые строки — прочь; код в обратных кавычках и `#` без

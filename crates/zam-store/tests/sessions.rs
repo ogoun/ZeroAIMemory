@@ -8,7 +8,7 @@ use zam_store::{
     DataDir, SeenItem, SeenKey, SeenTarget, SessionFilter, SessionTouch, UsageEvent, UsageKind,
     UsageSource, UserDbs, WHOLE_TARGET, add_memory_write, end_session, gc_sessions, get_session,
     latest_session, list_sessions, mark_seen, record_usage, register_session, seen_revs,
-    touch_session, usage_counts,
+    touch_session, tree_last_seen, usage_counts,
 };
 
 fn datadir(name: &str) -> DataDir {
@@ -1066,4 +1066,59 @@ async fn latest_session_skips_subagent_sessions() {
     .await
     .unwrap();
     assert_eq!(latest_session(&db2, None, None, since).await.unwrap(), None);
+}
+
+/// M8.10 §7 п. 4 (рецензия C, T11 Minor 3а): последнее обращение дерева — максимум самой сессии
+/// и потомков любой глубины (внук — глубина 2); самоссылка и цикл `x` ↔ `y` не зацикливают и не
+/// теряют сессию; сессии, которой нет, в ответе нет; пустой список — пустой ответ.
+#[tokio::test]
+async fn tree_last_seen_depth_loops() {
+    let (_dd, db) = db("tree-seen").await;
+    let sub = |id: &str, parent: &str| SessionTouch {
+        id: id.into(),
+        parent_id: Some(parent.into()),
+        ..SessionTouch::default()
+    };
+    for t in [
+        touch("s"),
+        sub("s:a1", "s"),
+        sub("s:a1:c1", "s:a1"),
+        sub("loop", "loop"),
+        sub("x", "y"),
+        sub("y", "x"),
+    ] {
+        touch_session(&db, &t).await.unwrap();
+    }
+    // обращения — заданные моменты: внук позже всех в дереве `s`, `y` позже `x`
+    let at = |m: i64| Timestamp::from_second(1_800_000_000 + m * 60).unwrap();
+    for (id, m) in [
+        ("s", 0),
+        ("s:a1", 1),
+        ("s:a1:c1", 5),
+        ("loop", 2),
+        ("x", 3),
+        ("y", 4),
+    ] {
+        let ts = zam_store::time::fmt_ts(at(m));
+        db.write(move |t| {
+            t.execute(
+                "UPDATE sessions SET last_seen_at = ?2 WHERE id = ?1",
+                rusqlite::params![id, ts],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+    let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let got = tree_last_seen(&db, &ids(&["s", "s:a1", "loop", "x", "нет"]))
+        .await
+        .unwrap();
+    assert_eq!(got.len(), 4, "{got:?}");
+    assert_eq!(got["s"], at(5), "внук — глубина 2");
+    assert_eq!(got["s:a1"], at(5));
+    assert_eq!(got["loop"], at(2), "самоссылка");
+    assert_eq!(got["x"], at(4), "цикл: потомок y позже");
+    assert!(!got.contains_key("нет"));
+    assert!(tree_last_seen(&db, &[]).await.unwrap().is_empty());
 }

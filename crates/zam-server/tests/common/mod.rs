@@ -17,12 +17,32 @@ pub mod reports;
 
 use zam_server::config::ServerConfig;
 
-/// Уникальный (по имени) пустой каталог внутри target.
+/// Уникальный (по имени) пустой каталог внутри target. Остаток прошлого прогона удаляется с
+/// повторами ([`remove_dir_retry`]); не удалился — паника с путём: тест на грязном стенде падал
+/// бы непонятно (рецензия A, T5: на Windows — занятый файл утёкшего процесса).
 pub fn tmp(name: &str) -> PathBuf {
     let d = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("boot-{name}"));
-    let _ = std::fs::remove_dir_all(&d);
+    if let Err(e) = remove_dir_retry(&d) {
+        panic!("каталог прошлого прогона {} не удалён: {e}", d.display());
+    }
     std::fs::create_dir_all(&d).unwrap();
     d
+}
+
+/// Удаляет каталог `dir` целиком: на Windows файл только что остановленного процесса теста
+/// (сервер, рабочий процесс разбора) может быть занят ещё мгновение — до 50 попыток через
+/// 100 мс. Каталога нет — успех; не удалился — последняя ошибка.
+pub fn remove_dir_retry(dir: &Path) -> std::io::Result<()> {
+    let mut last = None;
+    for _ in 0..50 {
+        match std::fs::remove_dir_all(dir) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => last = Some(e),
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    Err(last.unwrap_or_else(|| std::io::Error::other("каталог не удалён")))
 }
 
 /// Конфигурация теста в каталоге `dir`. Рабочий процесс разбора документов — бинарник пакета:

@@ -1897,8 +1897,10 @@ mod tests {
     #[test]
     fn model_mode_needs_task_model() {
         let s = WorksSection::default();
-        let mut w = UserWorks::default();
-        w.models = UserModels::all_tasks(conn());
+        let mut w = UserWorks {
+            models: UserModels::all_tasks(conn()),
+            ..UserWorks::default()
+        };
         w.models.assign(ModelTask::Tidy, None);
         let kind = |k: &str, m: &str| (format!("{WORKS_KIND_PREFIX}{k}"), json!(m));
         assert!(check_model_mode(&[kind("probes", "model")], &w, &s).is_ok());

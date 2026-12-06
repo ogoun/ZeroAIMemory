@@ -762,7 +762,7 @@ trigger_too_broad: <шаблон> — совпадает с любой кома�
     `newer_without_asset` — версия, вышедшая без комплекта для этой платформы, или `null`;
     `newer_missing` — чего в ней нет: `no_asset` (архива комплекта этой платформы и сборки) или
     `no_sums` (`SHA256SUMS`: архив проверить нечем — обновление кнопкой невозможно), у
-    `newer_without_asset = null` — `null` (с 0.0.35-m8.10; старший сервер поля не шлёт);
+    `newer_without_asset = null` — `null` (с 0.0.35-m8.10; старый сервер поля не шлёт);
   - `job` — ход задачи обновления (`<data_dir>/update/status.json`) или `null`: `{job, from, to,
     state, started_at, updated_at, message, error, backup?}`, `state` — `backup | requested |
     downloading | verifying | stopping | installing | starting | done | rolling_back |
@@ -967,7 +967,9 @@ trigger_too_broad: <шаблон> — совпадает с любой кома�
   p95}` (`hit_*` — часть `test`); `failing` — до 20 проваленных проб `{probe, question, kind,
   split, target, rank, advice, advice_text, neighbor?}` (у посторонних — `shown`); `fail_counts`
   — счётчик всех провалов последнего прогона `{total, by_kind}` (флаг `check_fail_counts`; у
-  прогона без счётчика поля нет); `advice` — `[{code, text}]`; `probes` — `{active, by_kind,
+  прогона без счётчика поля нет). Токену с ограниченной областью `failing` — только провалы с
+  целью в его области, а `fail_counts`, как и весь `metrics`, — по всем пробам пользователя: «в
+  отчёте M» у такого токена может быть меньше и `total`, и 20; `advice` — `[{code, text}]`; `probes` — `{active, by_kind,
   by_split}`; `check` — `{server: nightly|off, user: on|off, reason}` (`reason` — почему сервер
   ночью не проверяет: `disabled` — `[works] enabled = false`, `check_off` — `[works] check =
   "off"`; проверка идёт — `null`); та же форма — в `GET /works/usage`.

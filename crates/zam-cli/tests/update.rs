@@ -483,8 +483,9 @@ fn hold_lock(home: &Path) -> std::fs::File {
 /// M8.10 §11, D60: `--background` ждёт занятый замок (в выпуске — 10 с; здесь срок подменён
 /// `ZAM_TEST_UPDATE_LOCK_WAIT_MS`, только отладочная сборка). Не дождался — без вывода, код 0,
 /// клиент и `update.json` не тронуты, строка в `hooks.log` проекта каталога запуска и снятая
-/// отметка попытки на версию сервера (отметки других версий — на месте); замок освободился за
-/// срок — обновление идёт.
+/// отметка попытки на версию сервера (отметки других версий — на месте); каталог запуска без
+/// памяти — строка в `~/.zeroaimemory/logs/hooks.log`, `.zeroaimemory/` в нём не появляется
+/// (рецензия A, T12 Minor 8); замок освободился за срок — обновление идёт.
 #[tokio::test(flavor = "multi_thread")]
 async fn background_waits_lock_10s() {
     let root = tmp("bg-lock");
@@ -544,6 +545,26 @@ async fn background_waits_lock_10s() {
         left,
         serde_json::json!({"attempts": {"0.0.2": now}}),
         "снята только отметка версии сервера"
+    );
+
+    // каталог без памяти: строка — в домашнем `hooks.log`
+    let plain = root.join("plain");
+    std::fs::create_dir_all(&plain).unwrap();
+    let o = update_in(
+        &exe,
+        &root,
+        &plain,
+        &args,
+        &[("ZAM_TEST_UPDATE_LOCK_WAIT_MS", "300")],
+    )
+    .await;
+    assert!(o.status.success(), "{}", err(&o));
+    assert!(!plain.join(".zeroaimemory").exists(), "вне проекта");
+    let home_log =
+        std::fs::read_to_string(root.join(".zeroaimemory/logs/hooks.log")).unwrap_or_default();
+    assert!(
+        home_log.contains(&format!("фоновое обновление до {V} не выполнено")),
+        "{home_log}"
     );
 
     // замок освобождается за срок — обновление идёт

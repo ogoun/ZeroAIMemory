@@ -263,7 +263,7 @@ pub fn merge(env: &Env, inp: &Input, out: Output) -> Output {
     // вставка в результат инструмента (Kimi ≥ порога, M8.10 §4.3) — без записи с опозданием:
     // она ждёт следующего хука (иначе снятая запись пропала бы мимо вывода)
     if (stop && inp.v["stop_hook_active"].as_bool() == Some(true))
-        || matches!(out, Output::ToolOutput { .. })
+        || matches!(out, Output::ToolResult { .. })
     {
         return out;
     }

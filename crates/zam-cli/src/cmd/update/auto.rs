@@ -249,7 +249,7 @@ pub fn pending_note_at(home: &Path, now: u64) -> Option<(String, UpdateRecord)> 
         Some(class) => {
             if rec
                 .shown_at
-                .is_some_and(|t| now >= t && now - t < SAME_REASON_SECS)
+                .is_some_and(|t| state::within(now, t, SAME_REASON_SECS))
             {
                 return None;
             }

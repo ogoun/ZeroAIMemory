@@ -191,25 +191,19 @@ fn install_exe(dst: &Path) {
 }
 
 /// Удаляет каталог стенда `root`. Windows: образ только что остановленной службы стенда может
-/// быть занят ещё мгновение — несколько попыток; не удалён — предупреждение прямо в stderr
+/// быть занят ещё мгновение — несколько попыток (`common::remove_dir_retry`); не удалён —
+/// предупреждение прямо в stderr
 /// процесса (`writeln!`, не `eprintln!`: вывод макросов прошедшего теста libtest перехватывает),
 /// тест не падает. В `cargo test` (CI) строка видна всегда; nextest показывает stderr прошедших
 /// тестов только с `--success-output`.
 fn remove_stand(root: &Path) {
-    let mut last = None;
-    for _ in 0..50 {
-        match std::fs::remove_dir_all(root) {
-            Ok(()) => return,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
-            Err(e) => last = Some(e),
-        }
-        std::thread::sleep(Duration::from_millis(100));
+    if let Err(e) = common::remove_dir_retry(root) {
+        let _ = writeln!(
+            std::io::stderr(),
+            "предупреждение: стенд {} не удалён: {e}",
+            root.display()
+        );
     }
-    let _ = writeln!(
-        std::io::stderr(),
-        "предупреждение: стенд {} не удалён: {last:?}",
-        root.display()
-    );
 }
 
 /// Тест прошёл — стенд удаляется; упал (`panicking`) — остаётся для разбора. Тестовая служба

@@ -12,7 +12,7 @@
 //! берёт его как инструкцию сводки сжатия), [`Output::ContextNote`] — контекст и строка человеку
 //! (`systemMessage` Claude Code; у Codex и Kimi — только контекст).
 //!
-//! M8.10 §4.3 (Kimi Code ≥ порога): [`Output::ToolOutput`] — замена результата инструмента
+//! M8.10 §4.3 (Kimi Code ≥ порога): [`Output::ToolResult`] — замена результата инструмента
 //! `updatedToolOutput` (`PostToolUse`), [`Output::JsonContext`] — дайджест старта полем
 //! `additionalContext` JSON.
 //!
@@ -75,6 +75,13 @@ pub fn panic_text(p: &(dyn std::any::Any + Send)) -> String {
         .collect()
 }
 
+/// Действий [`on_emitted`] не ждёт ни одно: инвариант начала хука (`hook::run`, `debug_assert`):
+/// действие, оставшееся от прошлого вывода того же потока, выполнилось бы после чужого вывода
+/// (рецензия A, T12 Minor 3).
+pub fn none_pending() -> bool {
+    EMITTED.with(|e| e.borrow().is_empty())
+}
+
 /// Вывода нет или он не записан: действия [`on_emitted`] отбросить.
 pub fn drop_emitted() {
     EMITTED.with(|e| e.borrow_mut().clear());
@@ -135,7 +142,7 @@ pub enum Output {
     /// §4.3): `{"hookSpecificOutput": {"hookEventName": "PostToolUse", "updatedToolOutput":
     /// "<text>"}}`; `text` — прежний вывод, пустая строка и подсказки, без обрезки (бюджет
     /// подсказок соблюдает вставка).
-    ToolOutput {
+    ToolResult {
         text: String,
     },
     /// Контекст полем `additionalContext` JSON у любого агента (Kimi Code ≥ порога: дайджест
@@ -200,7 +207,7 @@ impl Output {
                 s.push('\n');
                 return s;
             }
-            Output::ToolOutput { text } => json!({
+            Output::ToolResult { text } => json!({
                 "hookSpecificOutput": {
                     "hookEventName": "PostToolUse",
                     "updatedToolOutput": text,
@@ -546,7 +553,7 @@ mod tests {
             serde_json::from_str(s).unwrap()
         };
         let text = "a.rs\n\"b\"\n\nZeroAIMemory: x i:01J";
-        let t = Output::ToolOutput { text: text.into() };
+        let t = Output::ToolResult { text: text.into() };
         assert_eq!(
             one_line(&t.render(Agent::Kimi)),
             json!({"hookSpecificOutput": {"hookEventName": "PostToolUse",

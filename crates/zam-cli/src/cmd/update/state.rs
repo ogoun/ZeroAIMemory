@@ -259,6 +259,13 @@ fn same_version(a: &str, b: &str) -> bool {
 /// (часы переведены назад). Отметки — по версиям (M8.10 §11, D52): попытка на другую версию
 /// отметку этой не сбрасывает. Пора — отметка `target → now` записывается сразу (проверка и
 /// отметка — один вызов; хранятся [`ATTEMPTS_KEPT`] последних, старейшие забываются), и ответ
+/// Отметка `at` (секунды Unix) моложе `secs` секунд к моменту `now`: окно частоты строк и
+/// попыток. Отметка «в будущем» (часы перевели назад) — не в окне: пора, а не ждать, пока часы
+/// догонят (рецензия A, T12 Minor 5: одно правило для трёх окон).
+pub fn within(now: u64, at: u64, secs: u64) -> bool {
+    now >= at && now - at < secs
+}
+
 /// `Ok(true)`; не пора — `Ok(false)`; отметку не записать — `Err` (ревью T6: вызывающий пишет её
 /// в `hooks.log`, а не молчит): без отметки частота не ограничена, а каталог, куда её не
 /// записать, не примет и `update.json` — обновление не запускается.
@@ -273,7 +280,7 @@ pub fn attempt_due(home: &Path, target: &str, now: u64) -> std::io::Result<bool>
         .filter(|(v, _)| same_version(v, target))
         .map(|(_, at)| *at)
         .max();
-    if last.is_some_and(|at| now >= at && now - at < ATTEMPT_INTERVAL_SECS) {
+    if last.is_some_and(|at| within(now, at, ATTEMPT_INTERVAL_SECS)) {
         return Ok(false);
     }
     attempts.retain(|v, _| !same_version(v, target));
@@ -311,7 +318,7 @@ pub fn forget_attempt(home: &Path, target: &str) -> std::io::Result<()> {
 pub fn unreleased_note_due(home: &Path, now: u64) -> std::io::Result<bool> {
     let path = dir(home).join(UNRELEASED_FILE);
     let last = read_small_text(&path, READ_MAX).and_then(|t| serde_json::from_str::<Note>(&t).ok());
-    if last.is_some_and(|n| now >= n.at && now - n.at < UNRELEASED_NOTE_SECS) {
+    if last.is_some_and(|n| within(now, n.at, UNRELEASED_NOTE_SECS)) {
         return Ok(false);
     }
     let bytes = serde_json::to_vec(&Note { at: now }).map_err(std::io::Error::other)?;
@@ -322,6 +329,18 @@ pub fn unreleased_note_due(home: &Path, now: u64) -> std::io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Окно частоты: внутри — `true`, на границе и дальше — `false`; отметка «в будущем» (часы
+    /// назад) — `false`: пора (рецензия A, T12 Minor 5).
+    #[test]
+    fn within_window_and_clock_back() {
+        assert!(within(1_000, 1_000, 60));
+        assert!(within(1_059, 1_000, 60));
+        assert!(!within(1_060, 1_000, 60));
+        assert!(!within(999, 1_000, 60), "часы назад — пора");
+        assert!(!within(0, u64::MAX, 60));
+        assert!(!within(5, 5, 0), "нулевое окно — всегда пора");
+    }
 
     fn tmp(name: &str) -> PathBuf {
         let d = Path::new(env!("CARGO_MANIFEST_DIR"))

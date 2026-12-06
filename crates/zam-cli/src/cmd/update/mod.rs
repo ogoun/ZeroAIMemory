@@ -422,8 +422,10 @@ fn bg_lock_wait() -> Duration {
 }
 
 /// Фон не дождался замка (D60): отметка попытки на версию `server` снимается (следующий старт
-/// сессии попробует снова, а не через час), строка — в `hooks.log` проекта текущего каталога
-/// (фон запускается в каталоге проекта хука).
+/// сессии попробует снова, а не через час), строка — в `hooks.log` проекта текущего каталога (фон
+/// от хука запускается в каталоге проекта хука); каталог без памяти (ручной `zam update
+/// --background` вне проекта) — в `~/.zeroaimemory/logs/hooks.log`, а не новый `.zeroaimemory/`
+/// в случайном каталоге (рецензия A, T12 Minor 8).
 fn background_busy(home: &Path, server: &str) {
     let mark = match state::forget_attempt(home, server) {
         Ok(()) => "отметка попытки снята".to_string(),
@@ -436,7 +438,11 @@ fn background_busy(home: &Path, server: &str) {
         format!("{} мс", wait.as_millis())
     };
     let cwd = std::env::current_dir().unwrap_or_default();
-    let root = crate::cmd::hook::project_root(&cwd, home);
+    let root = if crate::cmd::hook::has_memory(&cwd, home) {
+        crate::cmd::hook::project_root(&cwd, home)
+    } else {
+        home.to_path_buf()
+    };
     crate::cmd::hook::log_line(
         &root.join(".zeroaimemory").join("logs").join("hooks.log"),
         LOG_SOURCE,

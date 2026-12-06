@@ -200,7 +200,7 @@ pub fn run(env: &Env, inp: &Input, s: &Settings) -> Output {
             }
             taken.push(&t.entry_id);
             if let Some(sh) = shown.as_mut() {
-                let repeat = sh.shown.iter().any(|x| *x == t.entry_id);
+                let repeat = sh.shown.contains(&t.entry_id);
                 if !due(sh, &t.entry_id) {
                     continue;
                 }

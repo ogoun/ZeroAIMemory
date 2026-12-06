@@ -223,7 +223,7 @@ fn set_aside(
 /// Удалить отложенные копии прошлых обновлений рядом с `exe` (Windows: `zam.old.exe`,
 /// `zam.old-<n>.exe`); занятые (копия ещё работает) и прочие ошибки — молча пропустить: удалятся
 /// в следующий раз. На прочих ОС — ничего (см. модуль).
-pub fn cleanup_old(exe: &Path) {
+fn cleanup_old(exe: &Path) {
     #[cfg(windows)]
     {
         let Some(dir) = exe.parent() else {

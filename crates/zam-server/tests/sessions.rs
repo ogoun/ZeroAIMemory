@@ -1248,6 +1248,8 @@ async fn patch_end_at_clamped() {
             .await;
         assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
     }
+    // запас 1 мс — только на усечение момента до микросекунд при хранении (`fmt_ts`, `%6f`), а не
+    // на время ответа: «сейчас» сервера лежит между `before` и `after` по часам теста
     let ms = SignedDuration::from_millis(1);
     let day = SignedDuration::from_hours(24);
 

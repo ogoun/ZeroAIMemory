@@ -953,7 +953,8 @@ mod ops {
         d.as_secs().div_ceil(60)
     }
 
-    /// Период опроса доводки `-rescue` в `service uninstall`.
+    /// Период опроса доводки `-rescue` и `-recover` (`UninstallStep::WaitInactive`) в
+    /// `service uninstall`.
     const WAIT_POLL: Duration = Duration::from_secs(2);
 
     /// Записать юниты `files` ([`install_files`]: помощник и `-rescue` — до юнита службы) — только

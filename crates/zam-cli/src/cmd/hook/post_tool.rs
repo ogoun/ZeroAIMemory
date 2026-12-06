@@ -959,7 +959,7 @@ pub const KIMI_TOOL_OUTPUT_UTF16: usize = 2000;
 /// Вставка подсказок в результат инструмента (Kimi Code ≥ порога, M8.10 §4.3): `tool_output` —
 /// строка короче [`KIMI_TOOL_OUTPUT_UTF16`] единиц UTF-16 — свой вывод `out` и очередь сессии
 /// ([`deferred::take_for_inject`], [`deferred::INJECT_MAX`] байт); есть что вставить —
-/// [`Output::ToolOutput`]: прежний результат, пустая строка, подсказки (пустой результат — только
+/// [`Output::ToolResult`]: прежний результат, пустая строка, подсказки (пустой результат — только
 /// подсказки **[решение исполнителя M8.10]**), нечего — тишина. Не `PostToolUse` (ожидаемый код
 /// `PostToolUseFailure`: Kimi его не ждёт), результат не строка (картинки и прочее) или не короче
 /// предела, нет сессии, контрольная группа — `out` как есть: он уйдёт в очередь до следующего
@@ -994,7 +994,7 @@ fn inject(env: &Env, inp: &Input, out: Output) -> Output {
     } else {
         format!("{result}\n\n{hints}")
     };
-    Output::ToolOutput { text }
+    Output::ToolResult { text }
 }
 
 /// Режим успеха без итогов субагентов.

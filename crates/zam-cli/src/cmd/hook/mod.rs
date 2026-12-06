@@ -728,7 +728,7 @@ impl Env {
     /// Вывод команды `kind` уходит в очередь сессии до следующего `prompt` ([`Agent::defers`]) с
     /// учётом доставки Kimi ≥ порога (M8.10 §4.3, [`Env::inject`]): дайджест старта тогда идёт
     /// сразу полем `additionalContext`; `pre-tool` и `post-tool` — по-прежнему в очередь (вставку
-    /// в короткий результат инструмента `post-tool` делает сам, [`output::Output::ToolOutput`]).
+    /// в короткий результат инструмента `post-tool` делает сам, [`output::Output::ToolResult`]).
     pub fn defers(&self, kind: Kind) -> bool {
         self.agent.defers(kind) && !(self.inject && kind == Kind::SessionStart)
     }
@@ -1006,6 +1006,11 @@ pub fn journal_session(inp: &Input) -> Option<String> {
 pub fn run(kind: Kind, agent: Agent, started: Instant) -> u8 {
     // сообщение паники не должно уходить агенту в stderr
     std::panic::set_hook(Box::new(|_| {}));
+    // действия «после вывода» — в потоке хука (`thread_local`): к началу хука их нет
+    debug_assert!(
+        output::none_pending(),
+        "действия после вывода остались от прошлого хука"
+    );
     let raw = input::read_stdin();
     let res = std::panic::catch_unwind(|| handle(kind, agent, started, &raw));
     let (out, env) = match res {
@@ -1245,7 +1250,7 @@ fn handle(kind: Kind, agent: Agent, started: Instant, raw: &input::Raw) -> (Outp
     }
     // Kimi Code: вывод, который агент не берёт, — в очередь сессии до следующего `prompt` (M8);
     // вставка в результат инструмента (M8.10 §4.3) уже выдана — её агент берёт
-    if env.defers(kind) && !matches!(out, Output::ToolOutput { .. }) {
+    if env.defers(kind) && !matches!(out, Output::ToolResult { .. }) {
         // действия «после вывода» (D50) — после записи в очередь: её выдаст следующий `prompt`
         if deferred::push(&env, inp.session_id.as_deref(), &out) {
             output::run_emitted(|msg| env.log(&format!("паника после вывода: {msg}")));

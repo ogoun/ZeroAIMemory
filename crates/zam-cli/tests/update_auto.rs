@@ -304,6 +304,13 @@ fn newer_stub() -> String {
 /// классом «сервер» (D48, D53).
 #[test]
 fn dev_build_from_target_debug_no_spawn() {
+    // платформа без выпусков (`update::platform_released`: macOS, arm64 — `PLATFORM = "unknown"`)
+    // фон не запускает и у «установленной» копии — контролю нечего проверять (рецензия A, T12
+    // Minor 9)
+    if zam_core::version::PLATFORM == "unknown" {
+        eprintln!("платформа без выпусков zam — тест пропущен");
+        return;
+    }
     // условие теста: тестовый `zam` — в `target/{debug,release}` (сборка без `--target`)
     let built = Path::new(env!("CARGO_BIN_EXE_zam"));
     let name = |p: Option<&Path>| {
