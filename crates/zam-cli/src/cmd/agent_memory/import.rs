@@ -25,14 +25,36 @@
 //! - **Ошибки** записи и проверки (сеть, 403, 413, 422 …) — в итог с причиной; реестр сохраняется
 //!   с тем, что записано. Запись — тем же клиентским путём, что `zam log insight` ([`insight::post`]).
 //! - `--dry-run` — без записи на сервер и в реестр: что было бы перенесено, возможные дубли и дубли.
+//! - **Срок и ход** (M8.10, замер владельца 2026-12-06): проверка похожих на настоящих файлах
+//!   памяти идёт больше минуты (признак «единицы» сервера), а клиент рвал её по общим 60 с — все
+//!   пункты уходили в ошибки срока. Ответ проверки ждётся до [`SIMILAR_WAIT`]; в терминале — строка
+//!   хода `k/N` в stderr; [`TIMEOUTS_MAX`] сроков проверки подряд — перенос прерывается
+//!   ([`stopped_text`]), оставшееся не трогается, память агента не выключается.
+use std::io::{IsTerminal, Write};
 use std::path::Path;
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
 use super::super::init::{read_opt, write_project_file};
 use super::super::{Ctx, has_feature, insight};
 use super::{Env, Found, Item, Skipped};
-use crate::client::{CliError, read_json};
+use crate::client::{CliError, EXIT_UNREACHABLE, MCP_RECV_RESPONSE, read_json};
+
+/// Ожидание ответа проверки похожих: как у долгих инструментов MCP (решение владельца «сроки —
+/// предел, результат не терять», i:01M8ZW5RVWEVZBBY0QA6J3FWZD; замер: 64–73 с на файл памяти).
+pub const SIMILAR_WAIT: Duration = MCP_RECV_RESPONSE;
+/// Сроков проверки похожих подряд, после которых перенос прерывается.
+pub const TIMEOUTS_MAX: usize = 3;
+
+/// Строка итога, когда перенос прерван сроками проверки похожих: осталось `left` записей.
+pub fn stopped_text(left: usize) -> String {
+    format!(
+        "проверка похожих не ответила {TIMEOUTS_MAX} раза подряд (срок {} мин) — перенос прерван, \
+         не перенесено ещё {left}; повторите позже: zam agent-memory import",
+        SIMILAR_WAIT.as_secs() / 60
+    )
+}
 
 /// Реестр переноса от корня проекта.
 pub const REGISTRY: &str = ".zeroaimemory/agent-memory.json";
@@ -324,7 +346,12 @@ impl<'a> Checker<'a> {
             self.guid
         };
         let path = format!("/spaces/{space}/entries/similar");
-        match self.ctx.client.post_json(&path, &body).and_then(read_json) {
+        match self
+            .ctx
+            .client
+            .post_json_waiting(&path, &body, SIMILAR_WAIT)
+            .and_then(read_json)
+        {
             Ok(v) => {
                 if v["dedup"] == "degraded" {
                     self.check = Check::Degraded;
@@ -390,6 +417,11 @@ pub fn run(
     let mut reg = Registry::load(&env.root)?;
     let mut checker = Checker::new(ctx, guid, opts.min_score);
     let mut out = Vec::new();
+    let mut progress = Progress::new();
+    // сроки проверки похожих подряд; на пределе — перенос прерван (`stop`), у каждого агента
+    // с непройденными записями — своя строка ошибки: его память не выключается
+    let mut timeouts = 0usize;
+    let mut stop = false;
     for f in found {
         let Some(store) = &f.store else { continue };
         let a = f.adapter;
@@ -413,7 +445,14 @@ pub fn run(
                 .collect(),
             planned: Vec::new(),
         };
-        for item in &read.items {
+        let total = read.items.len();
+        let mut left = 0usize;
+        for (k, item) in read.items.iter().enumerate() {
+            if stop {
+                left += 1;
+                continue;
+            }
+            progress.show(a.title(), k + 1, total);
             let h = hash(&item.raw);
             let (req, global) = request(env, (a.id(), a.title()), item);
             let source = env.show(&item.source);
@@ -429,9 +468,14 @@ pub fn run(
                 continue;
             }
             let near = match checker.similar(&similar_request(&req, item), global) {
-                Ok(n) => n,
+                Ok(n) => {
+                    timeouts = 0;
+                    n
+                }
                 Err(e) => {
+                    timeouts = if e.is_timeout() { timeouts + 1 } else { 0 };
                     r.errors.push((source.clone(), reason(&e), e.code));
+                    stop = timeouts >= TIMEOUTS_MAX;
                     continue;
                 }
             };
@@ -476,8 +520,13 @@ pub fn run(
                 },
             }
         }
+        if left > 0 {
+            r.errors
+                .push(("-".into(), stopped_text(left), EXIT_UNREACHABLE));
+        }
         out.push(r);
     }
+    progress.clear();
     if !opts.dry_run {
         reg.save(&env.root)?;
     }
@@ -485,6 +534,46 @@ pub fn run(
         agents: out,
         check: checker.check,
     })
+}
+
+/// Строка хода переноса в stderr (`\r`, одна строка): только в терминале — вывод в файл и
+/// тесты её не видят; [`Progress::clear`] стирает её перед итогом.
+struct Progress {
+    tty: bool,
+    /// Ширина последней строки, символов (`0` — строки нет).
+    width: usize,
+}
+
+impl Progress {
+    fn new() -> Progress {
+        Progress {
+            tty: std::io::stderr().is_terminal(),
+            width: 0,
+        }
+    }
+
+    /// Запись `k` из `n` агента `title`.
+    fn show(&mut self, title: &str, k: usize, n: usize) {
+        if !self.tty {
+            return;
+        }
+        let line = format!("Перенос встроенной памяти {title}: {k}/{n}…");
+        let w = line.chars().count();
+        let pad = self.width.saturating_sub(w);
+        let mut e = std::io::stderr().lock();
+        let _ = write!(e, "\r{line}{}", " ".repeat(pad));
+        let _ = e.flush();
+        self.width = w;
+    }
+
+    fn clear(&mut self) {
+        if self.tty && self.width > 0 {
+            let mut e = std::io::stderr().lock();
+            let _ = write!(e, "\r{}\r", " ".repeat(self.width));
+            let _ = e.flush();
+            self.width = 0;
+        }
+    }
 }
 
 /// Ссылка в выводе: id записи — `i:<id>`; готовая ссылка (`n:<id>` правила или заметки из
