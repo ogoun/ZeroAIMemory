@@ -1198,20 +1198,20 @@ mod tests {
         // запись вывода не удалась — отметки нет
         let text = with();
         assert!(!reported(), "до записи вывода — не отмечен");
-        assert!(!output::emit_to(&mut Broken, &text));
+        assert!(!output::emit_to(&mut Broken, &text, |_| {}));
         assert!(!reported());
         // вывод записан — отмечен
         let text = with();
         let mut buf = Vec::new();
-        assert!(output::emit_to(&mut buf, &text));
+        assert!(output::emit_to(&mut buf, &text, |_| {}));
         assert_eq!(String::from_utf8(buf).unwrap(), text);
         let marked = state::read(&home).unwrap();
         assert_eq!((marked.reported, marked.shown), (true, 1), "{marked:?}");
         // отброшенное действие не выполняется со следующим выводом
         state::write(&home, &rec).unwrap();
         with();
-        assert!(!output::emit_to(&mut Vec::new(), ""), "вывода нет");
-        assert!(output::emit_to(&mut Vec::new(), "другой вывод\n"));
+        assert!(!output::emit_to(&mut Vec::new(), "", |_| {}), "вывода нет");
+        assert!(output::emit_to(&mut Vec::new(), "другой вывод\n", |_| {}));
         assert!(!reported());
     }
 

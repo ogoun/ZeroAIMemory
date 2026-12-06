@@ -207,7 +207,7 @@ pub fn run(env: &Env, inp: &Input) -> Output {
         text: text.to_string(),
         fetched_at: cache::now_rfc3339(),
     };
-    let _ = std::fs::create_dir_all(env.cache_dir());
+    let _ = super::cache::create_cache_dir(&env.cache_dir());
     match write_json_file(&path(env, session), &late) {
         Ok(()) => env.log(&format!(
             "доставка с опозданием: recall({event}) получен за {} мс",

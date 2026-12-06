@@ -50,12 +50,29 @@ pub fn on_emitted(f: impl FnOnce() + 'static) {
     EMITTED.with(|e| e.borrow_mut().push(Box::new(f)));
 }
 
-/// Вывод записан: выполнить действия [`on_emitted`] по порядку регистрации.
-pub fn run_emitted() {
+/// Вывод записан: выполнить действия [`on_emitted`] по порядку регистрации. Паника действия
+/// перехватывается, как паника хука (`hook::run`): вывод уже записан, и код выхода хука должен
+/// остаться 0 — иначе агент (Claude Code разбирает JSON только при коде 0) отбросил бы вывод;
+/// следующие действия выполняются, текст паники — в `on_panic` (вызывающий пишет его в
+/// `hooks.log`; правка рецензии T12, Minor 2).
+pub fn run_emitted(mut on_panic: impl FnMut(&str)) {
     let fs = EMITTED.with(|e| std::mem::take(&mut *e.borrow_mut()));
     for f in fs {
-        f();
+        if let Err(p) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+            on_panic(&panic_text(p.as_ref()));
+        }
     }
+}
+
+/// Текст паники (`&str` или `String`; иное — пусто), до 200 символов.
+pub fn panic_text(p: &(dyn std::any::Any + Send)) -> String {
+    p.downcast_ref::<&str>()
+        .map(|s| s.to_string())
+        .or_else(|| p.downcast_ref::<String>().cloned())
+        .unwrap_or_default()
+        .chars()
+        .take(200)
+        .collect()
 }
 
 /// Вывода нет или он не записан: действия [`on_emitted`] отбросить.
@@ -64,15 +81,15 @@ pub fn drop_emitted() {
 }
 
 /// Записать вывод `text` в `w` (stdout хука) и сбросить буфер: удалось — действия после вывода
-/// выполняются ([`run_emitted`]), `true`; текст пуст или запись не удалась — действия
-/// отбрасываются ([`drop_emitted`]), `false`.
-pub fn emit_to(w: &mut impl Write, text: &str) -> bool {
+/// выполняются ([`run_emitted`]; паника действия — в `on_panic`), `true`; текст пуст или запись
+/// не удалась — действия отбрасываются ([`drop_emitted`]), `false`.
+pub fn emit_to(w: &mut impl Write, text: &str, on_panic: impl FnMut(&str)) -> bool {
     let written = !text.is_empty()
         && w.write_all(text.as_bytes())
             .and_then(|()| w.flush())
             .is_ok();
     if written {
-        run_emitted();
+        run_emitted(on_panic);
     } else {
         drop_emitted();
     }
@@ -527,5 +544,23 @@ mod tests {
         );
         assert_eq!(with_tail("  ", tail, Agent::Claude), tail);
         assert_eq!(with_tail("сервер\n", "", Agent::Claude), "сервер");
+    }
+
+    /// Правка рецензии T12 (Minor 2): паника действия «после вывода» перехватывается — вывод
+    /// записан (`true`), следующее действие выполнено, текст паники — в `on_panic`.
+    #[test]
+    fn emitted_panic_caught() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+        let ran = Rc::new(Cell::new(false));
+        let r = ran.clone();
+        on_emitted(|| panic!("сбой отметки"));
+        on_emitted(move || r.set(true));
+        let mut out = Vec::new();
+        let mut msgs: Vec<String> = Vec::new();
+        assert!(emit_to(&mut out, "вывод\n", |m| msgs.push(m.to_string())));
+        assert_eq!(out, "вывод\n".as_bytes());
+        assert_eq!(msgs, ["сбой отметки"]);
+        assert!(ran.get());
     }
 }

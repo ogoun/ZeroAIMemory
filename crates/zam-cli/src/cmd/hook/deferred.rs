@@ -337,7 +337,7 @@ fn with_queue_saved<T>(
     f: impl FnOnce(&mut Vec<Item>) -> T,
 ) -> (T, bool) {
     let path = path(env, session);
-    let _ = std::fs::create_dir_all(env.cache_dir());
+    let _ = super::cache::create_cache_dir(&env.cache_dir());
     let lock = file_lock(&path, wait);
     let mut q: Vec<Item> = match read_json_file::<Vec<Item>>(&path) {
         Ok(v) => v.unwrap_or_default(),
@@ -974,7 +974,7 @@ pub fn remember_ids(env: &Env, session: &str, text: &str) {
     if ids.is_empty() {
         return;
     }
-    let _ = std::fs::create_dir_all(env.cache_dir());
+    let _ = super::cache::create_cache_dir(&env.cache_dir());
     let lock = file_lock(&path(env, session), TAKE_WAIT);
     add_ids(env, session, &ids);
     drop(lock);
@@ -1003,7 +1003,7 @@ fn cap_acks(env: &Env, v: &mut Vec<String>) {
 /// Токены показа выданных записей — в подтверждения сессии (под замком файла).
 fn push_acks(env: &Env, session: &str, new: &[String]) {
     let path = ack_path(env, session);
-    let _ = std::fs::create_dir_all(env.cache_dir());
+    let _ = super::cache::create_cache_dir(&env.cache_dir());
     let lock = file_lock(&path, TAKE_WAIT);
     let mut v = read_acks(env, &path);
     v.extend(new.iter().cloned());
@@ -1057,7 +1057,7 @@ pub fn mark_compacted(env: &Env, session: &str) {
     if env.agent != Agent::Kimi {
         return;
     }
-    let _ = std::fs::create_dir_all(env.cache_dir());
+    let _ = super::cache::create_cache_dir(&env.cache_dir());
     let body = format!("{{\"at\":{}}}", Timestamp::now().0);
     if let Err(e) = cache::write_atomic(&compact_mark_path(env, session), body.as_bytes()) {
         env.log(&format!("метка сжатия Kimi: {e}"));

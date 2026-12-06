@@ -171,7 +171,7 @@ pub fn save_task(env: &Env, child: &str, agent_type: &str, task: &str, title: Op
     if task.trim().is_empty() {
         return;
     }
-    let _ = std::fs::create_dir_all(env.cache_dir());
+    let _ = super::cache::create_cache_dir(&env.cache_dir());
     let t = SubTask {
         at: Timestamp::now(),
         agent_type: agent_type.to_string(),
@@ -578,7 +578,7 @@ pub fn handoff_lines(
 /// обратно (пусто — файл удаляется). Замок не взят за `wait` — работа без него (fail-open).
 fn with_done<T>(env: &Env, parent: &str, wait: Duration, f: impl FnOnce(&mut Vec<Done>) -> T) -> T {
     let path = done_path(env, parent);
-    let _ = std::fs::create_dir_all(env.cache_dir());
+    let _ = super::cache::create_cache_dir(&env.cache_dir());
     let lock = cache::file_lock(&path, wait);
     let mut q: Vec<Done> = cache::read_json_file::<Vec<Done>>(&path)
         .ok()

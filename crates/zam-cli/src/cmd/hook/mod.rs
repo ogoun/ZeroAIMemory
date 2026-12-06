@@ -1011,23 +1011,31 @@ pub fn run(kind: Kind, agent: Agent, started: Instant) -> u8 {
     let (out, env) = match res {
         Ok(o) => o,
         Err(p) => {
-            let msg = p
-                .downcast_ref::<&str>()
-                .map(|s| s.to_string())
-                .or_else(|| p.downcast_ref::<String>().cloned())
-                .unwrap_or_default();
             let cwd = std::env::current_dir().unwrap_or_default();
-            Env::new(kind, agent, started, cwd, super::home_dir()).log(&format!(
-                "паника: {}",
-                msg.chars().take(200).collect::<String>()
-            ));
+            Env::new(kind, agent, started, cwd, super::home_dir())
+                .log(&format!("паника: {}", output::panic_text(p.as_ref())));
             (Output::Empty, None)
         }
     };
+    #[cfg(debug_assertions)]
+    test_panic_after_emit();
     // действия «после вывода» (M8.10 §11, D50: отметка «итог обновления показан») — только
-    // после успешной записи stdout; вывода нет (тишина, очередь Kimi — там свои) — отбрасываются
+    // после успешной записи stdout; вывода нет (тишина, очередь Kimi — там свои) — отбрасываются.
+    // Паника действия — строка в журнал, код выхода остаётся 0 (вывод уже у агента)
     let text = out.render(agent);
-    output::emit_to(&mut std::io::stdout().lock(), &text);
+    output::emit_to(&mut std::io::stdout().lock(), &text, |msg| {
+        let log = |e: &Env| e.log(&format!("паника после вывода: {msg}"));
+        match &env {
+            Some(e) => log(e),
+            None => log(&Env::new(
+                kind,
+                agent,
+                started,
+                std::env::current_dir().unwrap_or_default(),
+                super::home_dir(),
+            )),
+        }
+    });
     // счётчик сетевых вызовов и срывов (M8.7 §2.6) — после вывода: агенту ответ не задерживает
     if let Some(env) = env.filter(|e| e.kind != Kind::Late) {
         stat::record(&env, &crate::client::take_deadline_log());
@@ -1148,6 +1156,27 @@ fn test_timing(kind: Kind, started: Instant) {
     let _ = (kind, started);
 }
 
+/// Тестовая подмена (только отладочная сборка — бинарник интеграционных тестов):
+/// `ZAM_TEST_PANIC_AFTER_EMIT` — действие «после вывода», которое паникует, и следующее за ним,
+/// которое дописывает строку `после паники` в `hooks.log` (правка рецензии T12, Minor 2: паника
+/// действия не меняет код выхода, остальные действия выполняются).
+#[cfg(debug_assertions)]
+fn test_panic_after_emit() {
+    if std::env::var_os("ZAM_TEST_PANIC_AFTER_EMIT").is_none() {
+        return;
+    }
+    output::on_emitted(|| panic!("проверка: паника после вывода"));
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let env = Env::new(
+        Kind::Prompt,
+        Agent::Claude,
+        Instant::now(),
+        cwd,
+        super::home_dir(),
+    );
+    output::on_emitted(move || env.log("после паники"));
+}
+
 /// Хук целиком: вывод и окружение (для счётчика вызовов после вывода; входа нет — `None`).
 fn handle(kind: Kind, agent: Agent, started: Instant, raw: &input::Raw) -> (Output, Option<Env>) {
     let Some(inp) = Input::parse(raw).map(|i| i.for_agent(agent)) else {
@@ -1208,7 +1237,7 @@ fn handle(kind: Kind, agent: Agent, started: Instant, raw: &input::Raw) -> (Outp
     if env.defers(kind) && !matches!(out, Output::ToolOutput { .. }) {
         // действия «после вывода» (D50) — после записи в очередь: её выдаст следующий `prompt`
         if deferred::push(&env, inp.session_id.as_deref(), &out) {
-            output::run_emitted();
+            output::run_emitted(|msg| env.log(&format!("паника после вывода: {msg}")));
         } else {
             output::drop_emitted();
         }

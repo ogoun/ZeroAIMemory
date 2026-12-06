@@ -262,6 +262,10 @@ fn project_backup(
     let dir = root.join(".zeroaimemory").join("cache").join(BACKUP_DIR);
     let real = init::resolve_in_root(root, &dir).map_err(|e| format!("копия: {}", e.msg))?;
     std::fs::create_dir_all(&real).map_err(|e| format!("копия {}: {e}", real.display()))?;
+    // копии — постоянные файлы кэша: `cache/.gitignore` (M8.10 §11, D92)
+    if let Some(cache) = real.parent() {
+        let _ = super::cache::create_cache_dir(cache);
+    }
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())

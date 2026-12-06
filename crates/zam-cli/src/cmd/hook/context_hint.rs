@@ -171,7 +171,7 @@ pub fn line(env: &Env, inp: &Input, s: &Settings, relayed: bool) -> Option<Strin
         None
     };
     let (next, shown) = state.decide(every, threshold, est);
-    let _ = std::fs::create_dir_all(env.cache_dir());
+    let _ = super::cache::create_cache_dir(&env.cache_dir());
     if let Err(e) = write_json_file(&file, &next) {
         env.log(&format!("запись счётчика подсказки о контексте: {e}"));
     }

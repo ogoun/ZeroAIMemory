@@ -1530,3 +1530,28 @@ fn kimi_update_note_via_queue() {
     assert_eq!(q.len(), 1, "{q:?}");
     assert_eq!(q[0]["text"].as_str().unwrap(), digest(), "{q:?}");
 }
+
+/// Правка рецензии T12 (Minor 2): паника действия «после вывода» (тестовая подмена
+/// `ZAM_TEST_PANIC_AFTER_EMIT` отладочной сборки) — код выхода хука 0 (проверяет `hook_env`),
+/// вывод записан целиком (JSON с текстом старта без сервера), в `hooks.log` — строка паники, и
+/// следующее действие выполнено.
+#[test]
+fn after_emit_panic_keeps_exit_0() {
+    let _g = serial();
+    let p = Proj::new("emit-panic");
+    let ev = p.ev("SessionStart", "e1", json!({"source": "startup"}));
+    let o = p.hook_env(
+        DEAD,
+        "session-start",
+        "claude",
+        &ev,
+        &[("ZAM_TEST_PANIC_AFTER_EMIT", "1")],
+    );
+    assert!(!start_context(&o).is_empty(), "{}", stdout(&o));
+    let log = p.log();
+    assert!(
+        log.contains("паника после вывода: проверка: паника после вывода"),
+        "{log}"
+    );
+    assert!(log.contains("после паники"), "{log}");
+}

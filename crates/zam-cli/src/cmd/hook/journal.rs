@@ -189,7 +189,7 @@ pub fn append_at(root: &Path, session: &str, ts: Timestamp, ev: &Ev) -> std::io:
     }
     let p = path(root, session);
     if let Some(dir) = p.parent() {
-        std::fs::create_dir_all(dir)?;
+        super::cache::create_cache_dir(dir)?;
     }
     let len = {
         let mut f = append_options().open(&p)?;

@@ -120,7 +120,7 @@ pub fn record(env: &Env, log: &[(String, bool)]) {
         let mut f = match o.open(&file) {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                std::fs::create_dir_all(env.cache_dir())?;
+                super::cache::create_cache_dir(&env.cache_dir())?;
                 o.open(&file)?
             }
             Err(e) => return Err(e),
@@ -233,6 +233,36 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    /// M8.10 §11, D92 (правка рецензии T12, Minor 1): первая строка счётчика в проекте без
+    /// каталога кэша — каталог создаётся вместе с `cache/.gitignore` (`*`), хотя до неё в кэш
+    /// никто не писал (старт без `session_id`, набор хуков без `SessionStart`).
+    #[test]
+    fn record_creates_cache_gitignore() {
+        use crate::cmd::hook::{Agent, Kind};
+        let d = tmp("gitignore");
+        let (repo, home) = (d.join("repo"), d.join("home"));
+        std::fs::create_dir_all(repo.join(".zeroaimemory")).unwrap();
+        let env = Env::new(
+            Kind::Prompt,
+            Agent::Claude,
+            std::time::Instant::now(),
+            repo.clone(),
+            home,
+        );
+        let cache = repo.join(".zeroaimemory/cache");
+        assert!(!cache.exists());
+        record(&env, &[("recall(prompt)".into(), false)]);
+        assert_eq!(
+            std::fs::read_to_string(cache.join(".gitignore")).unwrap(),
+            "*\n"
+        );
+        let counted = std::fs::read_dir(&cache)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with(PREFIX));
+        assert!(counted, "строка счётчика записана");
     }
 
     /// Строка вызова: без запросов — нет; срывы — `to: 1` и виды без повторов; формат строки.
