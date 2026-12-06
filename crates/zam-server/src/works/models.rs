@@ -15,24 +15,28 @@
 //!   ([`super::settings::UserWorks::model_for`]).
 //! - **Подключение исполнителя** ([`UserModels::executor`]) — назначенное хотя бы одному виду
 //!   работ: его отказы и ошибки `auth`, `not_found` ставят паузу исполнителя (`works.pause`,
-//!   одна на пользователя), справка на нём на паузе не действует — как у прежнего
-//!   `works.model`. Только справочное подключение паузу не ставит — как прежнее своё
-//!   `preprocess.model`.
-//! - **Перенос при старте** ([`boot`], чистая часть — [`migrate`]): у пользователя без строки
-//!   [`MODELS`] прежние `works.model` и `preprocess.model` становятся записями списка с
-//!   назначениями; признак переноса — сама строка (и пустая). Прежние ключи не удаляются и
-//!   больше не читаются: откат на 0.0.34 находит подключения такими, какими они были при переносе.
+//!   одна на пользователя, с `model_id` подключения — [`Pause::owner`]), справка на нём на
+//!   паузе не действует — как у прежнего `works.model`. Только справочное подключение паузу не
+//!   ставит — как прежнее своё `preprocess.model`. Пауза, подключение которой удалено или больше
+//!   не назначено ни одному виду работ, снимается ([`fix_pause`]: при старте и правкой `models`;
+//!   раунд правок 1 T13г, Critical 1) — иначе её нечем было бы снять.
+//! - **Перенос при старте** ([`boot`] → [`ensure`], чистая часть — [`migrate`]): у пользователя
+//!   без строки [`MODELS`] прежние `works.model` и `preprocess.model` становятся записями списка
+//!   с назначениями; признак переноса — сама строка (и пустая). Прежние ключи не удаляются и
+//!   больше не читаются: откат на 0.0.34 находит подключения такими, какими они были при
+//!   переносе. Перенос, который при старте не записался, делает первая правка настроек
+//!   пользователя ([`crate::api::user_settings`], под замком `models_write`).
 
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use zam_core::Id;
-use zam_store::SystemStore;
 use zam_store::works::WorkKind;
+use zam_store::{StoreError, SystemStore};
 
 use super::egress;
-use super::settings::{ModelConn, Pause, WORKS_MODEL, conn_view};
+use super::settings::{ModelConn, Pause, WORKS_MODEL, WORKS_PAUSE, conn_view};
 use crate::config::WorksSection;
 use crate::preprocess::settings::PRE_MODEL;
 
@@ -261,13 +265,14 @@ impl UserModels {
     /// Поле `models` ответа настроек: `{list: [{id, name, …подключение, host, external, blocked,
     /// tasks}], for: {<задача>: id | null} — все задачи перечня, tasks: [{key, title}]}`; у записи
     /// списка `tasks` — ключи задач, которым она назначена ([`conn_view`]: ключ записи Vault
-    /// наружу не уходит).
+    /// наружу не уходит; «стал» паузы `vault_changed` — только у её подключения).
     pub fn to_json(&self, pause: Option<&Pause>, s: &WorksSection) -> Value {
         let list: Vec<Value> = self
             .list
             .iter()
             .map(|m| {
-                let mut v = conn_view(&m.conn, pause, s);
+                let own = pause.filter(|p| p.concerns(m.id, self));
+                let mut v = conn_view(&m.conn, own, s);
                 v["id"] = json!(m.id);
                 v["name"] = json!(m.name);
                 v["tasks"] = json!(
@@ -329,15 +334,12 @@ impl UserModels {
     }
 }
 
-/// Прежние подключения совпадают (§17.6г п. 5): протокол, адрес, запись Vault и модель.
-fn same_conn(a: &ModelConn, b: &ModelConn) -> bool {
-    a.protocol == b.protocol && a.pinned == b.pinned && a.vault == b.vault && a.model == b.model
-}
-
 /// Перенос прежних подключений одного пользователя (§17.6г п. 5) по его строкам `user_settings`:
 /// `works.model` → «Модель работ», назначена видам работ (`explain`, `probes`, `rules`, `tidy`);
 /// своё `preprocess.model` → «Модель справки», назначена `preprocess` (совпадает с `works.model`
-/// по протоколу, адресу, записи Vault и модели — одно подключение «Модель работ»); без своего
+/// целиком — все поля подключения: предел ответа, `body_extra`, способ ключа, — одно подключение
+/// «Модель работ»; иначе два: собственные настройки справки не теряются — поправка спецификации
+/// 2026-12-06 по рецензии T13г); без своего
 /// `preprocess.model` при `works.model` — `preprocess` → «Модель работ». Записи Vault не
 /// копируются: подключения ссылаются на те же. Нечитаемое прежнее значение — как без строки. Нет
 /// ни одного — пусто. `new_id` — id новых записей.
@@ -362,7 +364,7 @@ pub fn migrate(rows: &[(String, Value)], mut new_id: impl FnMut() -> Id) -> User
         id
     });
     let pre_id = match (pre, works_id) {
-        (Some(p), Some(w)) if out.get(w).is_some_and(|m| same_conn(&m.conn, &p)) => Some(w),
+        (Some(p), Some(w)) if out.get(w).is_some_and(|m| m.conn == p) => Some(w),
         (Some(conn), _) => {
             let id = new_id();
             out.list.push(UserModel {
@@ -378,11 +380,126 @@ pub fn migrate(rows: &[(String, Value)], mut new_id: impl FnMut() -> Id) -> User
     out
 }
 
+/// Что сделать с паузой исполнителя (раунд правок 1 T13г, Critical 1) по списку подключений.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PauseFix {
+    /// Пауза касается подключения исполнителя и знает его — остаётся.
+    Keep,
+    /// Пауза без `model_id` (записана до M8.10) касается подключения исполнителя «Модель
+    /// работ» — дописать его id.
+    Attach(Id),
+    /// Подключения паузы нет (удалено, прежнего `works.model` не было — модель отключили во
+    /// время паузы в 0.0.34) или оно не назначено ни одному виду работ — снять: иначе паузу
+    /// нечем снять (её снимают только сохранение и проверка её подключения).
+    Clear,
+}
+
+/// Пауза `p` при списке `models` ([`Pause::owner`], [`UserModels::executor`]).
+pub fn fix_pause(p: &Pause, models: &UserModels) -> PauseFix {
+    match p.owner(models) {
+        Some(id) if models.executor(id) => match p.model_id {
+            Some(_) => PauseFix::Keep,
+            None => PauseFix::Attach(id),
+        },
+        _ => PauseFix::Clear,
+    }
+}
+
+/// Перенос одного пользователя (§17.6г п. 5): нет строки [`MODELS`] — [`migrate`] по его строкам
+/// и запись строки (и пустой: признак, что перенос был), INFO в журнал; затем пауза исполнителя
+/// ([`fix_pause`]): без `model_id` — дописать подключение «Модель работ» или снять, подключение
+/// паузы удалено или не исполнитель — снять (аудит `works.model.pause_cleared {class, by:
+/// "migrate", from?, to?}` от имени `system`). Идемпотентен: строка есть и пауза в порядке —
+/// ничего не пишет. Итог — писал ли (кэш настроек процесса сбрасывает вызывающий, если он есть).
+/// `login` — для журнала.
+pub async fn ensure(system: &SystemStore, user: Id, login: &str) -> Result<bool, StoreError> {
+    let rows = system.user_settings(user).await?;
+    let mut wrote = false;
+    let models = match rows.iter().find(|(k, _)| k == MODELS) {
+        Some((_, v)) => UserModels::from_value(v),
+        None => {
+            let models = migrate(&rows, Id::new);
+            system
+                .set_user_settings(user, vec![(MODELS.to_string(), models.to_value())])
+                .await?;
+            tracing::info!(
+                user = %user,
+                login,
+                connections = models.list.len(),
+                assigned = models.assigned.len(),
+                "локальные модели: прежние подключения перенесены в список"
+            );
+            wrote = true;
+            models
+        }
+    };
+    let Some(p) = rows
+        .iter()
+        .find(|(k, _)| k == WORKS_PAUSE)
+        .and_then(|(_, v)| serde_json::from_value::<Pause>(v.clone()).ok())
+    else {
+        return Ok(wrote);
+    };
+    match fix_pause(&p, &models) {
+        PauseFix::Keep => {}
+        PauseFix::Attach(id) => {
+            let fixed = Pause {
+                model_id: Some(id),
+                ..p
+            };
+            system
+                .set_user_settings(user, vec![(WORKS_PAUSE.to_string(), json!(fixed))])
+                .await?;
+            tracing::info!(
+                user = %user,
+                login,
+                model = %id,
+                "локальные модели: пауза исполнителя отнесена к подключению «Модель работ»"
+            );
+            wrote = true;
+        }
+        PauseFix::Clear => {
+            system
+                .set_user_settings(user, vec![(WORKS_PAUSE.to_string(), Value::Null)])
+                .await?;
+            let mut details = json!({"class": p.class, "by": super::pause::BY_MIGRATE});
+            if let (Some(from), Some(to)) = (&p.from, &p.to) {
+                details["from"] = json!(from);
+                details["to"] = json!(to);
+            }
+            let target = user.to_string();
+            if let Err(e) = system
+                .audit(
+                    super::pause::SYSTEM,
+                    Some(user),
+                    "works.model.pause_cleared",
+                    Some(&target),
+                    None,
+                    details,
+                )
+                .await
+            {
+                tracing::warn!(
+                    user = %user,
+                    error = %e,
+                    "локальные модели: аудит снятия паузы не записан"
+                );
+            }
+            tracing::info!(
+                user = %user,
+                login,
+                class = %p.class,
+                "локальные модели: пауза исполнителя без подключения-исполнителя снята"
+            );
+            wrote = true;
+        }
+    }
+    Ok(wrote)
+}
+
 /// Перенос при старте сервера (§17.6г п. 5; шаг, как переход §17.5, не миграция схемы — ручной
-/// откат выпуска возможен): каждому пользователю без строки [`MODELS`] — [`migrate`] и запись
-/// строки (и пустой: признак, что перенос был), строка INFO в журнал сервера на пользователя.
-/// Идемпотентен: строка есть — пользователь пропускается. Прежние ключи не удаляются. Сбой у
-/// пользователя — WARN, остальные переносятся, старт продолжается.
+/// откат выпуска возможен): [`ensure`] каждого пользователя. Сбой у пользователя — WARN,
+/// остальные переносятся, старт продолжается.
 pub async fn boot(system: &SystemStore) {
     let users = match system.list_users().await {
         Ok(u) => u,
@@ -392,37 +509,12 @@ pub async fn boot(system: &SystemStore) {
         }
     };
     for u in users {
-        let rows = match system.user_settings(u.id).await {
-            Ok(r) => r,
-            Err(e) => {
-                tracing::warn!(
-                    user = %u.id,
-                    error = %e,
-                    "локальные модели: настройки не прочитаны — перенос пропущен"
-                );
-                continue;
-            }
-        };
-        if rows.iter().any(|(k, _)| k == MODELS) {
-            continue;
-        }
-        let models = migrate(&rows, Id::new);
-        match system
-            .set_user_settings(u.id, vec![(MODELS.to_string(), models.to_value())])
-            .await
-        {
-            Ok(_) => tracing::info!(
-                user = %u.id,
-                login = %u.name,
-                connections = models.list.len(),
-                assigned = models.assigned.len(),
-                "локальные модели: прежние подключения перенесены в список"
-            ),
-            Err(e) => tracing::warn!(
+        if let Err(e) = ensure(system, u.id, &u.name).await {
+            tracing::warn!(
                 user = %u.id,
                 error = %e,
-                "локальные модели: перенос прежних подключений не записан"
-            ),
+                "локальные модели: перенос прежних подключений не выполнен"
+            );
         }
     }
 }
@@ -501,14 +593,40 @@ mod tests {
             assert_eq!(m.for_task(t).map(|x| x.id), Some(id[0]), "{t:?}");
         }
         assert!(m.executor(id[0]) && !m.executor(id[1]));
-        // одинаковые по протоколу, адресу, записи Vault и модели — одно подключение (предел
-        // ответа может отличаться)
-        let mut same = w.clone();
-        same.max_tokens = 1000;
+        // одинаковые целиком — одно подключение
         let (id, next) = ids();
-        let m = migrate(&[row(WORKS_MODEL, &w), row(PRE_MODEL, &same)], next);
+        let m = migrate(&[row(WORKS_MODEL, &w), row(PRE_MODEL, &w.clone())], next);
         assert_eq!(m.list.len(), 1);
         assert_eq!(m.for_task(ModelTask::Preprocess).map(|x| x.id), Some(id[0]));
+        // тот же адрес, запись Vault и модель, но свой предел ответа, `body_extra`, способ ключа
+        // или поле предела — два подключения: настройки справки не теряются (поправка §17.6г п. 5
+        // по рецензии T13г)
+        let mut own_limit = w.clone();
+        own_limit.max_tokens = 1000;
+        let mut own_extra = w.clone();
+        own_extra.body_extra.insert(
+            "chat_template_kwargs".into(),
+            json!({"enable_thinking": false}),
+        );
+        let own_auth = ModelConn {
+            auth: ModelAuth::None,
+            ..w.clone()
+        };
+        let own_field = ModelConn {
+            token_field: TokenField::MaxTokens,
+            ..w.clone()
+        };
+        for own in [own_limit, own_extra, own_auth, own_field] {
+            let (id, next) = ids();
+            let m = migrate(&[row(WORKS_MODEL, &w), row(PRE_MODEL, &own)], next);
+            assert_eq!(m.list.len(), 2, "{own:?}");
+            assert_eq!(
+                (m.list[1].name.as_str(), &m.list[1].conn),
+                (PRE_MODEL_NAME, &own)
+            );
+            assert_eq!(m.for_task(ModelTask::Preprocess).map(|x| x.id), Some(id[1]));
+            assert_eq!(m.for_task(ModelTask::Tidy).map(|x| x.id), Some(id[0]));
+        }
         // только своё preprocess.model: «Модель справки», виды работ — не выбраны
         let (id, next) = ids();
         let m = migrate(&[row(PRE_MODEL, &p)], next);
@@ -521,6 +639,42 @@ mod tests {
         let m = migrate(&[(WORKS_MODEL.into(), json!({"model": "x"}))], next);
         assert_eq!(m, UserModels::default());
         assert_eq!(m.to_value(), json!({"list": [], "for": {}}));
+    }
+
+    /// Раунд правок 1 T13г, Critical 1: пауза подключения исполнителя остаётся; прежняя (без
+    /// `model_id`) — к «Модели работ», если та исполнитель; подключения нет (удалено, прежнего
+    /// `works.model` не было), оно не исполнитель или «Модели работ» нет — снять.
+    #[test]
+    fn pause_fix_cases() {
+        let p = |model_id: Option<Id>| Pause {
+            class: "vault_changed".into(),
+            since: "2026-11-23T01:00:00Z".parse().unwrap(),
+            from: Some("http://192.168.1.5:8080/v1".into()),
+            to: Some("http://192.168.1.9:8080/v1".into()),
+            model_id,
+        };
+        let w = conn("192.168.1.5", "qwen");
+        // перенос с works.model: прежняя пауза — к «Модели работ»
+        let m = migrate(&[row(WORKS_MODEL, &w)], Id::new);
+        let a = m.list[0].id;
+        assert_eq!(fix_pause(&p(None), &m), PauseFix::Attach(a));
+        assert_eq!(fix_pause(&p(Some(a)), &m), PauseFix::Keep);
+        // перенос без works.model (модель отключили во время паузы) — снять
+        let empty = migrate(&[], Id::new);
+        assert_eq!(fix_pause(&p(None), &empty), PauseFix::Clear);
+        let only_pre = migrate(&[row(PRE_MODEL, &w)], Id::new);
+        assert_eq!(fix_pause(&p(None), &only_pre), PauseFix::Clear);
+        // подключение паузы удалено или больше не назначено видам работ — снять
+        assert_eq!(fix_pause(&p(Some(Id::new())), &m), PauseFix::Clear);
+        let mut unassigned = m.clone();
+        for t in work_tasks() {
+            unassigned.assign(t, None);
+        }
+        assert_eq!(fix_pause(&p(Some(a)), &unassigned), PauseFix::Clear);
+        // «Модель работ» переименована: прежней паузе некому принадлежать — снять
+        let mut renamed = m.clone();
+        renamed.list[0].name = "Своя".into();
+        assert_eq!(fix_pause(&p(None), &renamed), PauseFix::Clear);
     }
 
     /// Строка `models` читается без строгости: нечитаемая запись и id не строкой — мимо,

@@ -465,6 +465,7 @@ async fn works_pause_not_patchable_400() {
         since: zam_store::time::now(),
         from: None,
         to: None,
+        model_id: None,
     };
     set_pause(&a.st, a.st.admin_id, Some(pause)).await.unwrap();
     let r = a.adm(Method::GET, SETTINGS, None, None).await;

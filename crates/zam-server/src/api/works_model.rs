@@ -3,16 +3,19 @@
 //! 403: агент не проверяет и не читает подключения владельца).
 //!
 //! - `POST /models/test[?user=<id>]` с телом `{id | conn, task}` (M8.10 §17.6г п. 6) → `{ok, ms,
-//!   class?, hint?, thinking?, url?, models?, total_slots}`: фиксированный запрос без данных
-//!   памяти протоколом подключения ([`crate::works::conn::test_with`]; неудача после отправки — с
-//!   полным адресом запроса `url`, у `not_found` — имена моделей сервера `models`, M7.6 решение
-//!   169); строка журнала `kind = test`. `id` — сохранённое подключение списка `models`; `conn` —
+//!   class?, hint?, thinking?, url?, models?, total_slots, host, external}` (`host`, `external` —
+//!   куда идёт запрос: хост закреплённого адреса и «вне LAN», у несохранённого — по адресу
+//!   записи Vault сейчас; раунд правок 1 T13г): фиксированный запрос без данных памяти
+//!   протоколом подключения ([`crate::works::conn::test_with`]; неудача после отправки — с полным
+//!   адресом запроса `url`, у `not_found` — имена моделей сервера `models`, M7.6 решение 169);
+//!   строка журнала `kind = test`. `id` — сохранённое подключение списка `models`; `conn` —
 //!   несохранённое (вход как у `models.add`, имя не нужно; ошибки входа — 422 с полем
-//!   `models.new.<поле>`, как у `PATCH`); ровно одно из них, иначе 400. `task` — задача перечня
-//!   (обязательна; неизвестная — 422): у `preprocess` — слот интерактивной полосы (`[works]
-//!   preprocess_parallel`, путь справки), у прочих — фоновой (`[works] max_parallel`, §3.1).
-//!   У подключения исполнителя (назначено видам работ) успешная проверка снимает паузу, которая
-//!   его касается (кроме `vault_changed`); на паузе `vault_changed` этого подключения (и при
+//!   `models.new.<поле>`, как у `PATCH`); ровно одно из них, иначе 400 (форма тела проверяется
+//!   раньше задачи). `task` — задача перечня (обязательна; неизвестная — 422): у `preprocess` —
+//!   слот интерактивной полосы (`[works] preprocess_parallel`, путь справки), у прочих — фоновой
+//!   (`[works] max_parallel`, §3.1).
+//!   У подключения исполнителя (назначено видам работ) успешная проверка снимает его паузу
+//!   (`model_id` паузы; кроме `vault_changed`); на паузе `vault_changed` этого подключения (и при
 //!   адресе записи Vault, изменённом после сохранения) — 409 «адрес изменён: был <хост> → стал
 //!   <хост> — подтвердите» `{code: vault_changed, was, now}` **без обращения** (подтверждение —
 //!   `PATCH models.update {id, confirm_url}`). У прочих (только справка, несохранённое) пауза не
@@ -111,6 +114,17 @@ pub async fn test(
     let q = query(q)?;
     let user = target_user(&st, &p, &headers, q.user.as_deref()).await?;
     let req: ModelTestBody = parse_body(&body)?;
+    // форма тела — раньше задачи: `{task}` без `id` и `conn` — 400, а не 422 (раунд правок 1
+    // T13г, Minor 1)
+    let target = match (req.id, req.conn) {
+        (Some(raw), None) => Ok(raw),
+        (None, Some(raw)) => Err(raw),
+        _ => {
+            return Err(ApiError::BadRequest(
+                "нужно одно из полей: id — сохранённое подключение или conn — несохранённое".into(),
+            ));
+        }
+    };
     let Some(task) = ModelTask::parse(req.task.trim()) else {
         return Err(ApiError::Unprocessable(format!(
             "task: неизвестная задача «{}» — {}",
@@ -126,8 +140,8 @@ pub async fn test(
     }
     let actor = p.actor();
     let ip = client.ip.to_string();
-    let t = match (req.id, req.conn) {
-        (Some(raw), None) => {
+    let t = match target {
+        Ok(raw) => {
             let works = crate::works::settings::load(&st.system, user).await?;
             let m = raw
                 .trim()
@@ -143,16 +157,11 @@ pub async fn test(
                 executor: works.models.executor(m.id),
             }
         }
-        (None, Some(raw)) => TestConn {
+        Err(raw) => TestConn {
             conn: super::user_settings::resolve_unsaved(&st, user, raw, (&actor, &ip)).await?,
             id: None,
             executor: false,
         },
-        _ => {
-            return Err(ApiError::BadRequest(
-                "нужно одно из полей: id — сохранённое подключение или conn — несохранённое".into(),
-            ));
-        }
     };
     // полоса — по задаче (§3.1): справка — интерактивная, виды работ — фоновая
     let lane = if task == ModelTask::Preprocess {
@@ -160,8 +169,14 @@ pub async fn test(
     } else {
         Lane::Background
     };
+    // куда ушёл запрос: хост закреплённого адреса и «вне LAN» (у несохранённого — по адресу
+    // записи Vault сейчас; раунд правок 1 T13г, Minor 7: плашка WebUI и для проверки)
+    let (host, external) = crate::works::settings::conn_reach(&t.conn, None);
     let ctx = NightCtx::new(st.clone());
-    refusal(conn::test_with(&ctx, user, t, lane, &actor, Some(&ip)).await)
+    let Json(mut out) = refusal(conn::test_with(&ctx, user, t, lane, &actor, Some(&ip)).await)?;
+    out["host"] = json!(host);
+    out["external"] = json!(external);
+    Ok(Json(out))
 }
 
 /// Ответ проверки подключения: итог — 200, отказ — код по виду отказа.

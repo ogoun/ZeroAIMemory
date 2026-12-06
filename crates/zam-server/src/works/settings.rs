@@ -174,7 +174,8 @@ pub struct Limits {
 }
 
 /// Пауза исполнителя (§6.2 п. 5): класс ошибки и с какого момента; у `vault_changed` — хосты
-/// «был → стал» (подтверждает только человек).
+/// «был → стал» (подтверждает только человек). С M8.10 (§17.6г, раунд правок 1 T13г) —
+/// `model_id`: подключение списка `models`, отказ которого поставил паузу ([`Pause::owner`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Pause {
     pub class: String,
@@ -184,6 +185,34 @@ pub struct Pause {
     pub from: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to: Option<String>,
+    /// Подключение паузы (M8.10 §17.6г); нет — пауза записана до M8.10 (0.0.34, в том числе
+    /// после отката) и не исправлена переносом ([`super::models::fix_pause`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<Id>,
+}
+
+impl Pause {
+    /// Подключение, которого касается пауза: `model_id`; у паузы без него — подключение
+    /// [`super::models::WORKS_MODEL_NAME`] списка `models` (прежний `works.model` после переноса),
+    /// нет такого — `None` (пауза ничьего подключения: её снимает первая правка `models` и
+    /// следующий старт сервера).
+    pub fn owner(&self, models: &UserModels) -> Option<Id> {
+        self.model_id.or_else(|| {
+            models
+                .list
+                .iter()
+                .find(|m| m.name == super::models::WORKS_MODEL_NAME)
+                .map(|m| m.id)
+        })
+    }
+
+    /// Касается ли пауза подключения `id` списка `models` ([`Pause::owner`]): снимают её
+    /// сохранение и успешная проверка только этого подключения, «был → стал» в ответе
+    /// настроек — только у него. Пауза по-прежнему одна на пользователя: на ней стоят все виды
+    /// в режиме `model` и справка на подключении исполнителя.
+    pub fn concerns(&self, id: Id, models: &UserModels) -> bool {
+        self.owner(models) == Some(id)
+    }
 }
 
 fn de_ts<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Timestamp, D::Error> {
@@ -313,8 +342,10 @@ impl UserWorks {
     }
 
     /// Поле `works` ответа настроек: общий режим (с умолчанием сервера), переопределения видов,
-    /// пределы, проверка, пауза и действующий режим каждого вида с причиной `off`. Подключений
-    /// здесь нет (M8.10 §17.6г: поле `models` ответа, [`UserModels::to_json`]).
+    /// пределы, проверка, пауза (с `model_id` её подключения — [`Pause::owner`]: у прежней паузы
+    /// без него — «Модель работ»; `null` — подключения нет) и действующий режим каждого вида с
+    /// причиной `off`. Подключений здесь нет (M8.10 §17.6г: поле `models` ответа,
+    /// [`UserModels::to_json`]).
     pub fn to_json(&self, s: &WorksSection) -> Value {
         let kinds: Map<String, Value> = self
             .kinds
@@ -336,7 +367,11 @@ impl UserWorks {
             "kinds": kinds,
             "limits": self.value(WORKS_LIMITS, s),
             "check": self.value(WORKS_CHECK, s),
-            "pause": self.value(WORKS_PAUSE, s),
+            "pause": self.pause.as_ref().map_or(Value::Null, |p| {
+                let mut v = json!(p);
+                v["model_id"] = json!(p.owner(&self.models));
+                v
+            }),
             "effective": effective,
         })
     }
@@ -353,31 +388,15 @@ pub fn conn_blocked(m: &ModelConn, s: &WorksSection) -> Option<super::egress::Bl
     super::egress::check(reach, &p.scheme, super::egress::Policy::of(s)).err()
 }
 
-/// Касается ли пауза исполнителя `p` подключения `m` (M8.10 §17.6г: подключений несколько, пауза
-/// — одна на пользователя): пауза любого класса, кроме `vault_changed`, — да; `vault_changed` —
-/// только подключения, чей закреплённый адрес — её «был» (`from`): его снимает только сохранение
-/// этого подключения с подтверждением адреса **[решение исполнителя M8.10]**.
-pub fn pause_concerns(p: &Pause, m: &ModelConn) -> bool {
-    if p.class != super::model::CallClass::VaultChanged.as_str() {
-        return true;
-    }
-    let was = m
-        .pinned
-        .as_ref()
-        .map_or_else(|| "не закреплён".to_string(), super::egress::address_label);
-    p.from.as_deref() == Some(was.as_str())
-}
-
 /// Хост и «вне LAN» подключения `m` без DNS (WebUI: постоянная плашка «данные уходят за пределы
-/// локальной сети», §6.9 п. 1): на паузе `vault_changed` этого подключения ([`pause_concerns`]) —
-/// по «стал» (`pause.to`: после подтверждения данные уйдут туда; имя — считается внешним, адреса
-/// не проверены), иначе — по закреплённому адресу и классу, сохранённому при закреплении
-/// (`external`; нет — по хосту: литерал — по диапазонам, `localhost` — нет, имя — да). Адреса нет
-/// — `(None, false)`.
+/// локальной сети», §6.9 п. 1): `pause` — пауза **этого** подключения ([`Pause::concerns`],
+/// отбирает вызывающий); на паузе `vault_changed` — по «стал» (`pause.to`: после подтверждения
+/// данные уйдут туда; имя — считается внешним, адреса не проверены), иначе — по закреплённому
+/// адресу и классу, сохранённому при закреплении (`external`; нет — по хосту: литерал — по
+/// диапазонам, `localhost` — нет, имя — да). Адреса нет — `(None, false)`.
 pub fn conn_reach(m: &ModelConn, pause: Option<&Pause>) -> (Option<String>, bool) {
     let changed = pause
         .filter(|p| p.class == super::model::CallClass::VaultChanged.as_str())
-        .filter(|p| pause_concerns(p, m))
         .and_then(|p| p.to.as_deref())
         .and_then(|to| super::egress::parse_base_url(to).ok());
     if let Some(b) = changed {
@@ -398,9 +417,10 @@ pub fn conn_reach(m: &ModelConn, pause: Option<&Pause>) -> (Option<String>, bool
 
 /// Подключение для ответа настроек: хранимые поля и для показа (не хранятся, в `PATCH` не
 /// принимаются) — `host` (хост адреса, как в предупреждении `models_external`), `external` (вне
-/// LAN, [`conn_reach`]) и с M7.6 `blocked` — причина запрета адреса политикой сервера
-/// ([`conn_blocked`]: `model_access_off`, `model_access_lan`, `loopback_requires_admin`,
-/// `http_external`) или `null`. Ключ записи Vault наружу не уходит — только ссылка `v:<id>`.
+/// LAN, [`conn_reach`]; `pause` — пауза этого подключения) и с M7.6 `blocked` — причина запрета
+/// адреса политикой сервера ([`conn_blocked`]: `model_access_off`, `model_access_lan`,
+/// `loopback_requires_admin`, `http_external`) или `null`. Ключ записи Vault наружу не уходит —
+/// только ссылка `v:<id>`.
 pub fn conn_view(m: &ModelConn, pause: Option<&Pause>, s: &WorksSection) -> Value {
     let mut v = json!(m);
     let (host, external) = conn_reach(m, pause);
@@ -491,6 +511,7 @@ mod tests {
             since: "2026-11-23T01:00:00Z".parse().unwrap(),
             from: None,
             to: None,
+            model_id: None,
         }
     }
 
@@ -816,8 +837,8 @@ mod tests {
             view(with(pinned("http", "localhost", 8080), None), None).1,
             json!(false)
         );
-        // пауза `vault_changed` этого подключения — по «стал»; другого (M8.10 §17.6г: «был» — не
-        // его адрес) — по закреплённому
+        // пауза `vault_changed` этого подключения — по «стал» (чья пауза — отбирает вызывающий,
+        // [`pause_owner_and_view`])
         let changed = Pause {
             class: "vault_changed".into(),
             from: Some("http://192.168.1.20:8080/v1".into()),
@@ -827,16 +848,9 @@ mod tests {
         assert_eq!(
             view(
                 with(pinned("http", "192.168.1.20", 8080), Some(false)),
-                Some(changed.clone())
-            ),
-            (json!("203.0.113.10"), json!(true))
-        );
-        assert_eq!(
-            view(
-                with(pinned("http", "192.168.1.21", 8080), Some(false)),
                 Some(changed)
             ),
-            (json!("192.168.1.21:8080"), json!(false))
+            (json!("203.0.113.10"), json!(true))
         );
         // пауза другого класса — по закреплённому
         assert_eq!(
@@ -865,22 +879,52 @@ mod tests {
         assert!(u.to_json(&s).get("model").is_none());
     }
 
-    /// M8.10 §17.6г: пауза любого класса, кроме `vault_changed`, касается всех подключений;
-    /// `vault_changed` — только того, чей закреплённый адрес — её «был».
+    /// M8.10 §17.6г (раунд правок 1 T13г, Critical 1): пауза касается подключения своего
+    /// `model_id`; без него (записана до M8.10) — подключения «Модель работ», нет такого — ничьего.
+    /// В ответе настроек «стал» паузы `vault_changed` — только у её подключения.
     #[test]
-    fn pause_concerns_connection() {
+    fn pause_owner_and_view() {
         let c = |host: &str| ModelConn {
             pinned: Some(pinned("http", host, 8080)),
+            external: Some(false),
             ..conn()
         };
-        assert!(pause_concerns(&pause(), &c("192.168.1.20")));
-        let changed = Pause {
-            class: "vault_changed".into(),
-            from: Some("http://192.168.1.20:8080/v1".into()),
-            to: Some("http://192.168.1.30:8080/v1".into()),
+        let mut models = UserModels::all_tasks(c("192.168.1.20"));
+        let a = models.list[0].id;
+        let b = Id::new();
+        models.list.push(UserModel {
+            id: b,
+            name: "Вторая".into(),
+            conn: c("192.168.1.21"),
+        });
+        let own = Pause {
+            model_id: Some(b),
             ..pause()
         };
-        assert!(pause_concerns(&changed, &c("192.168.1.20")));
-        assert!(!pause_concerns(&changed, &c("192.168.1.21")));
+        assert_eq!(own.owner(&models), Some(b));
+        assert!(own.concerns(b, &models) && !own.concerns(a, &models));
+        // прежняя пауза — подключение «Модель работ» (`all_tasks` даёт это имя)
+        assert_eq!(pause().owner(&models), Some(a));
+        let mut renamed = models.clone();
+        renamed.list[0].name = "Своя".into();
+        assert_eq!(pause().owner(&renamed), None);
+        // «стал» — только у подключения паузы
+        let changed = Pause {
+            class: "vault_changed".into(),
+            from: Some("http://192.168.1.21:8080/v1".into()),
+            to: Some("https://203.0.113.10/v1".into()),
+            model_id: Some(b),
+            ..pause()
+        };
+        let j = models.to_json(Some(&changed), &WorksSection::default());
+        assert_eq!(j["list"][0]["host"], json!("192.168.1.20:8080"), "{j}");
+        assert_eq!(
+            (&j["list"][1]["host"], &j["list"][1]["external"]),
+            (&json!("203.0.113.10"), &json!(true)),
+            "{j}"
+        );
+        // хранимый вид: `model_id` есть — пишется, нет — поля нет (откат читает паузу)
+        assert_eq!(json!(changed)["model_id"], json!(b));
+        assert!(json!(pause()).get("model_id").is_none());
     }
 }

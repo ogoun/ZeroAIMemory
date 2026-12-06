@@ -231,10 +231,12 @@ fn modes_json(u: &settings::UserWorks, st: &AppState) -> Value {
     Value::Object(m)
 }
 
-/// Пауза исполнителя `{class, since, from, to}` (показ — только человеку).
+/// Пауза исполнителя `{class, since, from, to, model_id}` (показ — только человеку; `model_id` —
+/// подключение паузы, M8.10 §17.6г, [`settings::Pause::owner`]).
 fn pause_json(u: &settings::UserWorks) -> Option<Value> {
     u.pause.as_ref().map(|x| {
-        json!({"class": x.class, "since": zam_store::time::fmt_ts(x.since), "from": x.from, "to": x.to})
+        json!({"class": x.class, "since": zam_store::time::fmt_ts(x.since), "from": x.from,
+               "to": x.to, "model_id": x.owner(&u.models)})
     })
 }
 

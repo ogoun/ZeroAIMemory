@@ -4,14 +4,17 @@
 //! - **Пауза** (`works.pause`, пишет только сервер через [`super::settings::set_pause`]):
 //!   `auth`, `not_found` — после ответа модели; `blocked`, `vault`, `vault_changed` — запрос не
 //!   отправляется. Пауза одна на пользователя; с M8.10 (§17.6г) её ставят отказы подключения
-//!   исполнителя (назначенного видам работ), `vault_changed` касается только подключения, чей
-//!   закреплённый адрес — её «был» ([`super::settings::pause_concerns`]). Снимают человек
-//!   сохранением подключения исполнителя и успешная проверка подключения исполнителя; у
-//!   `vault_changed` — только сохранение **с подтверждением** адреса, который видел человек
-//!   (`PATCH models.update {id, confirm_url}`, ревью r1–r2 задачи 2). «Был → стал» в паузе —
-//!   полные адреса, в аудите `works.model.vault_changed` — хосты.
+//!   исполнителя (назначенного видам работ) и она помнит его id (`model_id`,
+//!   [`super::settings::Pause::owner`]). Снимают человек сохранением этого подключения и
+//!   успешная проверка этого подключения; у `vault_changed` — только сохранение **с
+//!   подтверждением** адреса, который видел человек (`PATCH models.update {id, confirm_url}`,
+//!   ревью r1–r2 задачи 2). Подключение паузы удалено или больше не назначено ни одному виду
+//!   работ — пауза снимается правкой `models` и при старте ([`super::models::fix_pause`], раунд
+//!   правок 1 T13г). «Был → стал» в паузе — полные адреса, в аудите `works.model.vault_changed`
+//!   — хосты.
 //! - **Аудит**: `works.model.paused {class}`, `works.model.vault_changed {from, to}`,
-//!   `works.model.pause_cleared {class, by, from?, to?}`, `works.model.key_use {vault, host,
+//!   `works.model.pause_cleared {class, by, from?, to?}` (`by` — [`BY_SAVE`], [`BY_TEST`],
+//!   [`BY_REMOVE`], [`BY_REASSIGN`], [`BY_MIGRATE`]), `works.model.key_use {vault, host,
 //!   model_id}` (имена действий — прежние: по ним ищут в журнале аудита).
 //!   Отказ записи аудита не глотается: WARN с действием и пользователем ([`audit`]); там, где без
 //!   записи действие идти не должно (`key_use` перед обращением с ключом), вызывающий не идёт
@@ -29,6 +32,17 @@ use crate::app::AppState;
 
 /// Автор действий сервера (ночь, исполнение пакета).
 pub const SYSTEM: &str = "system";
+
+/// Кто снял паузу (`works.model.pause_cleared {by}`): сохранение её подключения.
+pub const BY_SAVE: &str = "save";
+/// Успешная проверка её подключения.
+pub const BY_TEST: &str = "test";
+/// Её подключение удалено (или его нет в списке) правкой `models`.
+pub const BY_REMOVE: &str = "remove";
+/// Её подключение больше не назначено ни одному виду работ (правка `models.for`).
+pub const BY_REASSIGN: &str = "reassign";
+/// Перенос при старте: подключения паузы нет или оно не исполнитель.
+pub const BY_MIGRATE: &str = "migrate";
 
 /// Запись аудита пользователя `user`; отказ — WARN с действием и пользователем, итог —
 /// записалось ли.
@@ -60,12 +74,14 @@ pub async fn audit(
 }
 
 /// Ставит паузу исполнителя (§6.2 п. 5) с аудитом `works.model.paused {class}` (у
-/// `vault_changed` — и `works.model.vault_changed {from, to}`). Сбой записи — WARN.
+/// `vault_changed` — и `works.model.vault_changed {from, to}`); `model` — подключение списка,
+/// отказ которого её поставил (M8.10 §17.6г). Сбой записи — WARN.
 pub async fn set_paused(
     st: &AppState,
     user: Id,
     class: CallClass,
     change: Option<(String, String)>,
+    model: Option<Id>,
     actor: &str,
     ip: Option<&str>,
 ) {
@@ -75,6 +91,7 @@ pub async fn set_paused(
         since: zam_store::time::now(),
         from,
         to,
+        model_id: model,
     };
     if let Err(e) = settings::set_pause(st, user, Some(pause)).await {
         tracing::warn!(user = %user, class = class.as_str(), error = %e, "внутренние работы: пауза не записана");
@@ -108,7 +125,7 @@ fn host_of(label: &str) -> String {
 }
 
 /// Снимает паузу исполнителя (если есть) с аудитом `works.model.pause_cleared {class, by,
-/// from?, to?}`; `by` — `save` (сохранение подключения) или `test` (успешная проверка).
+/// from?, to?}`; `by` — [`BY_SAVE`], [`BY_TEST`], [`BY_REMOVE`] или [`BY_REASSIGN`].
 pub async fn clear_pause(
     st: &AppState,
     user: Id,

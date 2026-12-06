@@ -439,6 +439,7 @@ mod tests {
             since: zam_store::time::now(),
             from: None,
             to: None,
+            model_id: Some(works_id),
         });
         assert_eq!(effective(&u, &w, &s).reason, Some("paused"));
         // своё подключение справки (только задача `preprocess`) — пауза исполнителя не мешает

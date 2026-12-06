@@ -781,16 +781,17 @@ struct Run<'a> {
 
 impl Run<'_> {
     /// Одно обращение с повторами (§6.2 пп. 5, 7). Перед **каждой** попыткой: действующий режим
-    /// вида и пауза (выключил человек, пока шло ожидание повтора, — `blocked` без запроса; ревью
-    /// r1 Important 2), предел (не помещается — строка `limit`, запроса нет), слот сервера, аудит
-    /// `key_use` перед первым обращением запуска (не записался — обращения нет); строка журнала
-    /// на каждое обращение; `rate` с `retry-after` ≤ 60 с — ожидание и один повтор; `unavailable`
-    /// — до двух повторов (через 10 и 60 с), пока строк запуска меньше трёх; первый `timeout` —
-    /// сразу повтор с удвоенным сроком и аудит, следующий подряд — как `unavailable` (в журнале —
-    /// `unavailable`); `auth`, `not_found` — пауза. У ночи перед каждой попыткой и перед повтором по
-    /// сроку — окно ([`night_left`]): вне окна — `aborted` без запроса; срок попытки — не дольше
-    /// остатка окна ([`attempt_timeout`]), урезанный срок вышел — строка и класс `aborted` без
-    /// повтора (зависшая модель не держит ночь после окна).
+    /// вида, пауза и подключение задачи вида (выключил или сменил человек, пока шло ожидание
+    /// повтора, — `blocked` без запроса; ревью r1 Important 2), предел (не помещается — строка
+    /// `limit`, запроса нет), слот сервера, аудит `key_use` перед первым обращением запуска (не
+    /// записался — обращения нет); строка журнала на каждое обращение; `rate` с `retry-after` ≤ 60
+    /// с — ожидание и один повтор; `unavailable` — до двух повторов (через 10 и 60 с), пока строк
+    /// запуска меньше трёх; первый `timeout` — сразу повтор с удвоенным сроком и аудит, следующий
+    /// подряд — как `unavailable` (в журнале — `unavailable`); `auth`, `not_found` — пауза. У ночи
+    /// перед каждой попыткой и перед повтором по сроку — окно ([`night_left`]): вне окна —
+    /// `aborted` без запроса; срок попытки — не дольше остатка окна ([`attempt_timeout`]),
+    /// урезанный срок вышел — строка и класс `aborted` без повтора (зависшая модель не держит ночь
+    /// после окна).
     async fn send(&mut self, convo: &[ChatMessage]) -> Result<ModelReply, CallError> {
         let st = self.ctx.st();
         let mut timeout = call_timeout(&st.works());
@@ -810,6 +811,12 @@ impl Run<'_> {
                 .await
                 .map_err(|e| conn::internal("настройки исполнителя", e).error)?;
             if settings::effective_mode(self.kind, &works, cfg).0 != WorksMode::Model {
+                return Err(CallError::new(CallClass::Blocked));
+            }
+            // подключение задачи вида сменили, пока шло ожидание повтора (удалили и назначили
+            // другое одной правкой — режим не сменился): попытки по прежнему не идут (раунд
+            // правок 1 T13г, Minor 3); следующий пакет возьмёт новое подключение
+            if works.model_for(self.kind).map(|m| m.id) != self.p.model_id {
                 return Err(CallError::new(CallClass::Blocked));
             }
             let now = zam_store::time::now();
@@ -882,7 +889,16 @@ impl Run<'_> {
             };
             match e.class {
                 CallClass::Auth | CallClass::NotFound => {
-                    pause::set_paused(st, self.user, e.class, None, pause::SYSTEM, None).await;
+                    pause::set_paused(
+                        st,
+                        self.user,
+                        e.class,
+                        None,
+                        self.p.model_id,
+                        pause::SYSTEM,
+                        None,
+                    )
+                    .await;
                     return Err(e);
                 }
                 CallClass::Rate

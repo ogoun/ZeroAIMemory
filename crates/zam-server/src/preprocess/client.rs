@@ -298,7 +298,16 @@ impl Model for WorksModel<'_> {
                     s.last_error = Some(e.class);
                 });
                 if self.executor && matches!(e.class, CallClass::Auth | CallClass::NotFound) {
-                    pause::set_paused(st, self.user, e.class, None, pause::SYSTEM, None).await;
+                    pause::set_paused(
+                        st,
+                        self.user,
+                        e.class,
+                        None,
+                        self.p.model_id,
+                        pause::SYSTEM,
+                        None,
+                    )
+                    .await;
                 }
                 Asked {
                     reply: Err(e),

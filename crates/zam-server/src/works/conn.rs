@@ -35,7 +35,7 @@ use super::exec::{
 use super::model::{CallClass, CallError, ChatMessage, ModelConn, Protocol};
 use super::night::NightCtx;
 use super::pause;
-use super::settings::{self, ModelAuth, UserWorks, pause_concerns};
+use super::settings::{self, ModelAuth, UserWorks};
 use super::slots::Lane;
 use zam_store::works::WorkKind;
 
@@ -144,18 +144,23 @@ impl std::fmt::Debug for Prepared {
     }
 }
 
-/// Отказ до отправки; `who` — кто действует (аудит паузы): есть — пауза исполнителя ставится,
-/// `None` — своё подключение препроцессинга (M8.4): только отказ.
+/// Кто ставит паузу исполнителя при отказе: автор (аудит), адрес и подключение паузы
+/// (`model_id`, M8.10 §17.6г).
+type Pauser<'a> = (&'a str, Option<&'a str>, Option<Id>);
+
+/// Отказ до отправки; `who` — кто действует (аудит паузы) и чьё подключение: есть — пауза
+/// исполнителя ставится, `None` — подключение не исполнителя (только справка, несохранённое):
+/// только отказ.
 async fn refuse_paused(
     ctx: &NightCtx,
     user: Id,
     class: CallClass,
     detail: String,
     change: Option<(String, String)>,
-    who: Option<(&str, Option<&str>)>,
+    who: Option<Pauser<'_>>,
 ) -> Refusal {
-    if let Some((actor, ip)) = who {
-        pause::set_paused(ctx.st(), user, class, change.clone(), actor, ip).await;
+    if let Some((actor, ip, model)) = who {
+        pause::set_paused(ctx.st(), user, class, change.clone(), model, actor, ip).await;
     }
     Refusal {
         error: CallError::new(class),
@@ -206,6 +211,7 @@ pub async fn prepare_conn(
     who: Option<(&str, Option<&str>)>,
 ) -> Result<Prepared, Refusal> {
     let st = ctx.st();
+    let who = who.map(|(actor, ip)| (actor, ip, model_id));
     let conn = conn.clone();
     let db = st
         .users
@@ -495,10 +501,11 @@ pub struct TestConn {
 /// Проверка подключения (§6.2 п. 9): фиксированный запрос без данных памяти; строка журнала
 /// `kind = test`; распознаёт размышления и советует `body_extra`. У подключения исполнителя
 /// (`t.executor`) — на паузе `vault_changed` этого подключения (и при изменённом адресе) — без
-/// обращения, 409 «был → стал»; сбой `auth`, `not_found` — пауза; успешная — снимает паузу,
-/// которая его касается ([`pause_concerns`]; кроме `vault_changed`). У прочих (только справка,
-/// несохранённое) — те же отказы, пределы, слот, аудит `key_use` и строка журнала, но пауза
-/// исполнителя не читается и не трогается, изменённый адрес — 409 «был → стал» без паузы. `lane`
+/// обращения, 409 «был → стал»; сбой `auth`, `not_found` — пауза с `model_id` подключения;
+/// успешная — снимает паузу этого подключения ([`settings::Pause::concerns`]; кроме
+/// `vault_changed`). У прочих (только справка, несохранённое) — те же отказы, пределы, слот, аудит
+/// `key_use` и строка журнала, но пауза исполнителя не читается и не трогается, изменённый адрес
+/// — 409 «был → стал» без паузы. `lane`
 /// — полоса слота (M8.10 §3.1): у справки — интерактивная, у видов работ — фоновая. Вместе с
 /// запросом — `/props` сервера модели (после аудита `key_use`): `total_slots` ответа и кэш ёмкости
 /// точки. `actor`, `ip` — кто проверяет (аудит).
@@ -535,9 +542,12 @@ pub async fn test_with(
         Ok(w) => w,
         Err(e) => return Ok(TestOutcome::refused(internal("настройки исполнителя", e))),
     };
-    if let Some(p) = works.pause.as_ref().filter(|p| {
-        paused_mode && p.class == CallClass::VaultChanged.as_str() && pause_concerns(p, &conn)
-    }) {
+    // пауза этого подключения (M8.10 §17.6г: `model_id` паузы); у прочих — не читается
+    let own_pause = works
+        .pause
+        .as_ref()
+        .filter(|p| paused_mode && model_id.is_some_and(|id| p.concerns(id, &works.models)));
+    if let Some(p) = own_pause.filter(|p| p.class == CallClass::VaultChanged.as_str()) {
         // «стал» — актуальный: адрес сменили ещё раз — пауза обновляется (ревью r2 Minor 1)
         let observed = observed_change(st, user, &conn).await;
         let (was, now) = match observed {
@@ -548,6 +558,7 @@ pub async fn test_with(
                         user,
                         CallClass::VaultChanged,
                         Some((was.clone(), now.clone())),
+                        model_id,
                         actor,
                         ip,
                     )
@@ -646,14 +657,9 @@ pub async fn test_with(
             let parsed = extract_json(&reply.text);
             match parsed {
                 Ok(_) => {
-                    // пауза другого подключения (`vault_changed` чужого адреса) — не снимается
-                    if paused_mode
-                        && works
-                            .pause
-                            .as_ref()
-                            .is_some_and(|z| pause_concerns(z, &conn))
-                    {
-                        pause::clear_pause(st, user, &works, "test", actor, ip).await;
+                    // пауза другого подключения — не снимается (M8.10 §17.6г: `model_id` паузы)
+                    if own_pause.is_some() {
+                        pause::clear_pause(st, user, &works, pause::BY_TEST, actor, ip).await;
                     }
                     TestOutcome {
                         ok: true,
@@ -680,7 +686,7 @@ pub async fn test_with(
         }
         Err(e) => {
             if paused_mode && matches!(e.class, CallClass::Auth | CallClass::NotFound) {
-                pause::set_paused(st, user, e.class, None, actor, ip).await;
+                pause::set_paused(st, user, e.class, None, model_id, actor, ip).await;
             }
             // модель или адрес не найдены: список моделей сервера отличает «нет API по адресу» от
             // «нет такой модели» (решение 169)

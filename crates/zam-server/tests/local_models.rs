@@ -1,20 +1,24 @@
 //! Локальные модели (M8.10, спецификация `docs/specs/2026-12-05-m8.10-after-0.0.33.md` §17.6г):
 //! список подключений пользователя `models` и модель у каждой задачи.
 //!
-//! - перенос при старте (п. 5): четыре случая, повторный старт ничего не меняет, прежние ключи
-//!   `works.model`, `preprocess.model` целы;
+//! - перенос при старте (п. 5): четыре случая (слияние справки с работами — только при
+//!   совпадении всех полей), повторный старт ничего не меняет, прежние ключи `works.model`,
+//!   `preprocess.model` целы; прежняя пауза — к «Модели работ» или снимается; перенос, не
+//!   записанный при старте, — первой правкой;
+//! - пауза исполнителя помнит своё подключение: удаление и переназначение снимают её, чужое
+//!   сохранение — нет; повтор обращения по сменённому подключению не идёт;
 //! - разные модели у `explain` и `tidy` — работа зовёт конечную точку своей задачи (две
 //!   подставные модели — два адреса), журнал вызовов — `model_id`, `model_name`, аудит ключа — с
 //!   id; переназначение действует со следующего вызова;
 //! - справка к запросу — подключение задачи `preprocess`, не подключение работ;
 //! - удаление назначенного подключения (п. 4): назначения сняты, виды в режиме `model` — «нет
 //!   модели», снятие их работ;
-//! - проверки `PATCH models` (п. 6): имя, предел 8, неизвестные задача и id — 422, формы — 400,
-//!   прежние `works.model` и `preprocess.model` — 400 «поле заменено на models», режим `model` и
-//!   справка без модели задачи — 422;
+//! - проверки `PATCH models` (п. 6): имя (и управляющие символы), предел 8, неизвестные задача
+//!   и id — 422, формы — 400, прежние `works.model` и `preprocess.model` — 400 «поле заменено на
+//!   models», режим `model` и справка без модели задачи — 422;
 //! - `POST /models/test`: полоса по задаче (справка — интерактивная, виды работ — фоновая),
 //!   несохранённое подключение `{conn}` и только справочное — без паузы исполнителя, аудит ключа
-//!   с `model_id`;
+//!   с `model_id`, в ответе — `host` и `external`, форма тела — раньше задачи;
 //! - администратор правит подключения пользователя (`/admin/users/{id}/settings`) и проверяет
 //!   их (`?user=`).
 //!
@@ -32,9 +36,9 @@ use serde_json::{Value, json};
 use zam_core::Id;
 use zam_server::works::NightCtx;
 use zam_server::works::exec::{self, ModelOutcome, Payload, PayloadItem, RunKey};
-use zam_server::works::model::CallError;
+use zam_server::works::model::{CallClass, CallError};
 use zam_server::works::models::{ModelTask, PRE_MODEL_NAME, UserModels, WORKS_MODEL_NAME};
-use zam_server::works::settings::ModelConn;
+use zam_server::works::settings::{ModelConn, Pause};
 use zam_store::works::WorkKind;
 
 const SETTINGS: &str = models::SETTINGS;
@@ -225,10 +229,11 @@ fn conn_of(v: &Value) -> ModelConn {
 }
 
 /// §17.6г п. 5: перенос при старте — только `works.model` (одно подключение «Модель работ» у
-/// всех задач); своё `preprocess.model` (второе «Модель справки» — у справки); оба одинаковые по
-/// протоколу, адресу, записи Vault и модели — одно подключение; нет ни одного — пустой `models`.
-/// Повторный старт ничего не меняет, прежние ключи целы; первый старт пишет пустой список и
-/// администратору без подключений.
+/// всех задач); своё `preprocess.model` (второе «Модель справки» — у справки); оба одинаковые
+/// целиком — одно подключение; та же запись Vault, адрес и модель, но свой предел ответа — два
+/// (поправка §17.6г п. 5 по рецензии T13г: настройки справки не теряются); нет ни одного —
+/// пустой `models`. Повторный старт ничего не меняет, прежние ключи целы; первый старт пишет
+/// пустой список и администратору без подключений.
 #[tokio::test]
 async fn migrate_on_start_four_cases() {
     let cfg = common::cfg_in(common::tmp("local-models-migrate"));
@@ -239,14 +244,14 @@ async fn migrate_on_start_four_cases() {
         Some(json!({"list": [], "for": {}}))
     );
     let mut users = Vec::new();
-    for name in ["only-works", "own-pre", "same", "none"] {
+    for name in ["only-works", "own-pre", "same", "none", "own-limit"] {
         users.push(a.st.system.create_user(name, false).await.unwrap().id);
     }
     let w = old("192.168.1.5", "qwen");
     let p = old("192.168.1.6", "gemma");
-    // та же запись Vault, адрес и модель — другой предел ответа: одно подключение
-    let mut same = w.clone();
-    same["max_tokens"] = json!(1000);
+    // та же запись Vault, адрес и модель — другой предел ответа: два подключения
+    let mut own_limit = w.clone();
+    own_limit["max_tokens"] = json!(1000);
     let sys = &a.st.system;
     for (u, rows) in [
         (users[0], vec![("works.model", w.clone())]),
@@ -256,12 +261,16 @@ async fn migrate_on_start_four_cases() {
         ),
         (
             users[2],
-            vec![
-                ("works.model", w.clone()),
-                ("preprocess.model", same.clone()),
-            ],
+            vec![("works.model", w.clone()), ("preprocess.model", w.clone())],
         ),
         (users[3], vec![("works.mode", json!("agent"))]),
+        (
+            users[4],
+            vec![
+                ("works.model", w.clone()),
+                ("preprocess.model", own_limit.clone()),
+            ],
+        ),
     ] {
         let rows = rows.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
         sys.set_user_settings(u, rows).await.unwrap();
@@ -294,12 +303,28 @@ async fn migrate_on_start_four_cases() {
     for t in ModelTask::ALL.iter().filter(|t| t.kind().is_some()) {
         assert_eq!(m1.for_task(*t).map(|m| m.id), Some(m1.list[0].id), "{t:?}");
     }
-    // оба одинаковые — одно подключение
+    // оба одинаковые целиком — одно подключение
     let m2 = models_of(users[2]).await;
     assert_eq!(m2.list.len(), 1, "{m2:?}");
     assert_eq!(
         m2.for_task(ModelTask::Preprocess).map(|m| m.id),
         Some(m2.list[0].id)
+    );
+    // свой предел ответа справки — два подключения, у справки — её предел
+    let m4 = models_of(users[4]).await;
+    assert_eq!(m4.list.len(), 2, "{m4:?}");
+    assert_eq!(
+        (m4.list[1].name.as_str(), m4.list[1].conn.max_tokens),
+        (PRE_MODEL_NAME, 1000)
+    );
+    assert_eq!(m4.list[0].conn.max_tokens, 4000);
+    assert_eq!(
+        m4.for_task(ModelTask::Preprocess).map(|m| m.id),
+        Some(m4.list[1].id)
+    );
+    assert_eq!(
+        m4.for_task(ModelTask::Tidy).map(|m| m.id),
+        Some(m4.list[0].id)
     );
     // нет ни одного — пустой список
     assert_eq!(
@@ -309,7 +334,7 @@ async fn migrate_on_start_four_cases() {
     // прежние ключи не удалены и не изменены (откат на 0.0.34)
     assert_eq!(row(&b, users[0], "works.model").await, Some(w.clone()));
     assert_eq!(row(&b, users[1], "preprocess.model").await, Some(p.clone()));
-    assert_eq!(row(&b, users[2], "preprocess.model").await, Some(same));
+    assert_eq!(row(&b, users[4], "preprocess.model").await, Some(own_limit));
     // ответ настроек: подключения — поле `models`, прежних полей нет
     let r = b
         .adm(
@@ -653,6 +678,16 @@ async fn models_patch_validation() {
         (no_name, "нет"),
         (conn("   ", "llm"), "пусто"),
         (conn(&"я".repeat(61), "llm"), "61"),
+        // управляющие символы (раунд правок 1 T13г, Minor 2)
+        (
+            conn(
+                "Qwen
+вторая строка",
+                "llm",
+            ),
+            "перевод строки",
+        ),
+        (conn("Qwen	таб", "llm"), "табуляция"),
     ] {
         let r = patch(&a, json!({"models": {"add": c}})).await;
         ok(&r, StatusCode::UNPROCESSABLE_ENTITY);
@@ -833,11 +868,21 @@ async fn models_test_lane_and_pause() {
         ok(&r, StatusCode::OK);
         assert_eq!(r.json()["ok"], true, "{task}: {}", r.text());
         assert_eq!(seen, lanes, "{task}");
+        // куда ушёл запрос (раунд правок 1 T13г, Minor 7)
+        assert_eq!(
+            (&r.json()["host"], &r.json()["external"]),
+            (&json!(format!("127.0.0.1:{}", m.port())), &json!(false)),
+            "{task}: {}",
+            r.text()
+        );
     }
     assert_eq!((calls.available(), calls.available_interactive()), (1, 2));
-    // формы тела
+    // формы тела — раньше задачи (раунд правок 1 T13г, Minor 1: незнакомая задача без `id` и
+    // `conn` — тоже 400)
     for body in [
         json!({"task": "probes"}),
+        json!({"task": "summary"}),
+        json!({"id": id, "conn": input, "task": "summary"}),
         json!({"id": id, "conn": input, "task": "probes"}),
         json!({"id": id}),
         json!({"id": id, "task": "probes", "extra": 1}),
@@ -879,6 +924,12 @@ async fn models_test_lane_and_pause() {
     ok(&r, StatusCode::OK);
     assert_eq!(r.json()["ok"], true, "{}", r.text());
     assert_eq!(m.count(), n + 1);
+    assert_eq!(
+        (&r.json()["host"], &r.json()["external"]),
+        (&json!(format!("127.0.0.1:{}", m.port())), &json!(false)),
+        "{}",
+        r.text()
+    );
     let keys = audits(&a, "works.model.key_use").await;
     assert!(
         keys.iter()
@@ -995,6 +1046,357 @@ async fn admin_edits_foreign_models() {
         .await;
     ok(&r, StatusCode::OK);
     assert_eq!(r.json()["models"]["list"], json!([]));
+}
+
+/// Виды работ (задачи, у которых подключение — исполнитель; `echo` — тестовая сборка).
+const WORK_TASKS: [&str; 5] = ["explain", "probes", "rules", "tidy", "echo"];
+
+/// Ответ подставной модели: ключ не принят.
+fn bad_key() -> MockReply {
+    MockReply::json(401, json!({"error": {"message": "bad key"}}))
+}
+
+/// `by` строк аудита `works.model.pause_cleared` по порядку записи (аудит — новые первыми).
+async fn cleared_by(a: &Api) -> Vec<Value> {
+    let mut by: Vec<Value> = audits(a, "works.model.pause_cleared")
+        .await
+        .into_iter()
+        .map(|d| d["by"].clone())
+        .collect();
+    by.reverse();
+    by
+}
+
+/// Раунд правок 1 T13г, Critical 1: пауза исполнителя помнит своё подключение (`model_id`).
+/// Пауза `vault_changed` подключения A, A удалено — пауза снята (`by: remove`), новое
+/// подключение B — виды снова в режиме модели, проверка B идёт. Пауза `auth` подключения B:
+/// сохранение другого подключения её не снимает; все виды работ переназначены с B на C — B не
+/// исполнитель, пауза снята (`by: reassign`).
+#[tokio::test]
+async fn pause_follows_connection() {
+    let (ma, mb) = (MockModel::start(), MockModel::start());
+    let a = server("pause-owner").await;
+    let va = vault(&a, "llm-a", &ma.base_url()).await;
+    vault(&a, "llm-b", &mb.base_url()).await;
+    let r = patch(
+        &a,
+        json!({"models": {"add": conn("A", "llm-a"),
+                          "for": models::assign(&WORK_TASKS, json!("new"))},
+               "works": {"mode": "model"}}),
+    )
+    .await;
+    ok(&r, StatusCode::OK);
+    let ida = id_of(&r.json(), "A");
+    // адрес записи Vault подключения A сменили: проверка — 409, пауза `vault_changed` у A
+    let r = a
+        .t(
+            Method::PATCH,
+            &format!("/api/v1/vault/{va}"),
+            Some(json!({"data": {"type": "token", "url": mb.base_url()}})),
+        )
+        .await;
+    ok(&r, StatusCode::OK);
+    let r = a
+        .adm(
+            Method::POST,
+            models::TEST,
+            Some(models::test_id(&ida, "probes")),
+            None,
+        )
+        .await;
+    ok(&r, StatusCode::CONFLICT);
+    assert_eq!(r.json()["code"], "vault_changed", "{}", r.text());
+    let s = settings(&a).await;
+    assert_eq!(
+        (
+            &s["works"]["pause"]["class"],
+            &s["works"]["pause"]["model_id"]
+        ),
+        (&json!("vault_changed"), &json!(ida)),
+        "{s}"
+    );
+    assert_eq!(s["works"]["effective"]["probes"]["reason"], "paused", "{s}");
+    // «стал» — у подключения паузы
+    assert_eq!(
+        by_id(&s, &ida)["host"],
+        json!(format!("127.0.0.1:{}", mb.port())),
+        "{s}"
+    );
+    // A удалено: паузу больше нечем снять — снимается правкой
+    let r = patch(&a, json!({"models": {"remove": ida}})).await;
+    ok(&r, StatusCode::OK);
+    assert!(r.json()["works"]["pause"].is_null(), "{}", r.text());
+    assert_eq!(cleared_by(&a).await, [json!("remove")]);
+    // новое подключение B — виды в режиме модели, проверка B идёт, паузы нет
+    let r = patch(
+        &a,
+        json!({"models": {"add": conn("B", "llm-b"),
+                          "for": models::assign(&WORK_TASKS, json!("new"))}}),
+    )
+    .await;
+    ok(&r, StatusCode::OK);
+    let idb = id_of(&r.json(), "B");
+    assert_eq!(
+        r.json()["works"]["effective"]["probes"],
+        json!({"mode": "model", "reason": null})
+    );
+    let r = a
+        .adm(
+            Method::POST,
+            models::TEST,
+            Some(models::test_id(&idb, "probes")),
+            None,
+        )
+        .await;
+    ok(&r, StatusCode::OK);
+    assert_eq!(r.json()["ok"], true, "{}", r.text());
+    assert!(settings(&a).await["works"]["pause"].is_null());
+    // пауза `auth` у B; сохранение другого подключения (C — только справка) её не снимает
+    mb.push(bad_key());
+    let r = a
+        .adm(
+            Method::POST,
+            models::TEST,
+            Some(models::test_id(&idb, "probes")),
+            None,
+        )
+        .await;
+    assert_eq!(r.json()["class"], "auth", "{}", r.text());
+    let r = patch(
+        &a,
+        json!({"models": {"add": conn("C", "llm-b"), "for": {"preprocess": "new"}}}),
+    )
+    .await;
+    ok(&r, StatusCode::OK);
+    let idc = id_of(&r.json(), "C");
+    let p = &r.json()["works"]["pause"];
+    assert_eq!(
+        (&p["class"], &p["model_id"]),
+        (&json!("auth"), &json!(idb)),
+        "{p}"
+    );
+    // все виды работ — с B на C: B больше не исполнитель, пауза снята
+    let r = patch(
+        &a,
+        json!({"models": {"for": models::assign(&WORK_TASKS, json!(idc))}}),
+    )
+    .await;
+    ok(&r, StatusCode::OK);
+    assert!(r.json()["works"]["pause"].is_null(), "{}", r.text());
+    assert_eq!(by_id(&r.json(), &idb)["tasks"], json!([]));
+    assert_eq!(cleared_by(&a).await, [json!("remove"), json!("reassign")]);
+    assert_eq!(
+        r.json()["works"]["effective"]["tidy"],
+        json!({"mode": "model", "reason": null})
+    );
+}
+
+/// Раунд правок 1 T13г, Minor 3: подключение задачи сменили (удалили и назначили другое одной
+/// правкой — режим вида не сменился), пока работа ждала повтора: следующая попытка по прежнему
+/// подключению не идёт (`blocked`), к новому — тоже (подключение берёт следующий пакет).
+#[tokio::test]
+async fn retry_stops_when_connection_replaced() {
+    let (ma, mb) = (MockModel::start(), MockModel::start());
+    let a = server("retry-replaced").await;
+    vault(&a, "llm-a", &ma.base_url()).await;
+    vault(&a, "llm-b", &mb.base_url()).await;
+    let r = patch(
+        &a,
+        json!({"models": {"add": conn("A", "llm-a"),
+                          "for": models::assign(&WORK_TASKS, json!("new"))},
+               "works": {"mode": "model"}}),
+    )
+    .await;
+    ok(&r, StatusCode::OK);
+    let ida = id_of(&r.json(), "A");
+    let r = patch(&a, json!({"models": {"add": conn("B", "llm-b")}})).await;
+    ok(&r, StatusCode::OK);
+    let idb = id_of(&r.json(), "B");
+    // первая попытка — 429 с `retry-after: 1` (ответ держим до правки): повтор через 1 с
+    let gate = Gate::new();
+    ma.push(
+        MockReply::json(429, json!({"error": {"message": "x", "type": "t"}}))
+            .header("retry-after", "1")
+            .held(&gate),
+    );
+    let replace = async {
+        until("первая попытка у A", || ma.count() == 1).await;
+        let r = patch(
+            &a,
+            json!({"models": {"remove": ida, "for": models::assign(&WORK_TASKS, json!(idb))}}),
+        )
+        .await;
+        ok(&r, StatusCode::OK);
+        assert_eq!(
+            r.json()["works"]["effective"]["tidy"],
+            json!({"mode": "model", "reason": null})
+        );
+        gate.open();
+    };
+    let (res, ()) = tokio::join!(run(&a, WorkKind::Tidy), replace);
+    assert_eq!(res.unwrap_err().class, CallClass::Blocked);
+    assert_eq!((ma.count(), mb.count()), (1, 0));
+}
+
+/// Прежняя пауза (строка `works.pause` без `model_id`, сервер 0.0.34 или откат) при старте
+/// (раунд правок 1 T13г, Critical 1): перенос с `works.model` — пауза отнесена к «Модели
+/// работ»; без `works.model` (модель отключили во время паузы) и только со своим
+/// `preprocess.model` — снята (аудит `by: migrate`); строка `models` уже есть — к «Модели
+/// работ», если она исполнитель, иначе снята; пауза удалённого подключения — снята. Повторный
+/// старт ничего не меняет.
+#[tokio::test]
+async fn pause_on_start() {
+    let cfg = common::cfg_in(common::tmp("local-models-pause-start"));
+    let a = api_with(cfg.clone()).await;
+    let pause = |class: &str, model_id: Option<Id>| {
+        serde_json::to_value(Pause {
+            class: class.into(),
+            since: zam_store::time::now(),
+            from: Some("http://192.168.1.5:8080/v1".into()),
+            to: Some("http://192.168.1.9:8080/v1".into()),
+            model_id,
+        })
+        .unwrap()
+    };
+    let w = old("192.168.1.5", "qwen");
+    let works_models = UserModels::all_tasks(conn_of(&w));
+    let works_id = works_models.list[0].id;
+    let mut renamed = works_models.clone();
+    renamed.list[0].name = "Своя".into();
+    let names = [
+        "works",
+        "none",
+        "only-pre",
+        "row-works",
+        "row-renamed",
+        "row-stale",
+    ];
+    let mut users = Vec::new();
+    for name in names {
+        users.push(a.st.system.create_user(name, false).await.unwrap().id);
+    }
+    let rows: [Vec<(&str, Value)>; 6] = [
+        vec![
+            ("works.model", w.clone()),
+            ("works.pause", pause("vault_changed", None)),
+        ],
+        vec![("works.pause", pause("auth", None))],
+        vec![
+            ("preprocess.model", w.clone()),
+            ("works.pause", pause("auth", None)),
+        ],
+        vec![
+            ("models", works_models.to_value()),
+            ("works.pause", pause("not_found", None)),
+        ],
+        vec![
+            ("models", renamed.to_value()),
+            ("works.pause", pause("auth", None)),
+        ],
+        vec![
+            ("models", works_models.to_value()),
+            ("works.pause", pause("auth", Some(Id::new()))),
+        ],
+    ];
+    for (u, rows) in users.iter().zip(rows) {
+        let rows = rows.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+        a.st.system.set_user_settings(*u, rows).await.unwrap();
+    }
+    a.st.shutdown().await;
+    drop(a);
+
+    let b = api_with(cfg.clone()).await;
+    let pause_of = async |u: Id| row(&b, u, "works.pause").await;
+    // перенос с works.model: пауза — у «Модели работ»
+    let m0 = UserModels::from_value(&row(&b, users[0], "models").await.unwrap());
+    let p0 = pause_of(users[0]).await.expect("пауза осталась");
+    assert_eq!(
+        (&p0["class"], &p0["model_id"], &p0["from"]),
+        (
+            &json!("vault_changed"),
+            &json!(m0.list[0].id),
+            &json!("http://192.168.1.5:8080/v1")
+        ),
+        "{p0}"
+    );
+    // строка `models` есть — к «Модели работ»
+    let p3 = pause_of(users[3]).await.expect("пауза осталась");
+    assert_eq!(p3["model_id"], json!(works_id), "{p3}");
+    // без подключения-исполнителя — сняты
+    for (i, why) in [
+        (1, "нет works.model"),
+        (2, "только своё preprocess.model"),
+        (4, "«Модель работ» переименована"),
+        (5, "подключения паузы нет"),
+    ] {
+        assert_eq!(pause_of(users[i]).await, None, "{why}");
+    }
+    let cleared: Vec<Value> = audits(&b, "works.model.pause_cleared").await;
+    assert_eq!(cleared.len(), 4, "{cleared:?}");
+    assert!(cleared.iter().all(|d| d["by"] == "migrate"), "{cleared:?}");
+    // кто снял — сервер
+    let rows = b.st.system.list_audit(1000, None).await.unwrap();
+    assert!(
+        rows.iter()
+            .filter(|r| r.action == "works.model.pause_cleared")
+            .all(|r| r.actor == "system")
+    );
+    // повторный старт ничего не меняет
+    let before = all_rows(&b, &users).await;
+    b.st.shutdown().await;
+    drop(b);
+    let c = api_with(cfg).await;
+    assert_eq!(all_rows(&c, &users).await, before);
+    c.st.shutdown().await;
+}
+
+/// Раунд правок 1 T13г, Minor 4: перенос при старте не записался (строки `models` нет) —
+/// первая правка настроек сначала переносит прежнее `works.model`, потом применяет свою:
+/// «Модель работ» не теряется.
+#[tokio::test]
+async fn patch_migrates_when_boot_missed() {
+    let m = MockModel::start();
+    let a = server("late-migrate").await;
+    vault(&a, "llm", &m.base_url()).await;
+    let user = a.st.admin_id;
+    let w = old("192.168.1.5", "qwen");
+    a.st.system
+        .set_user_settings(
+            user,
+            vec![
+                ("models".into(), Value::Null),
+                ("works.model".into(), w.clone()),
+            ],
+        )
+        .await
+        .unwrap();
+    a.st.user_flags.invalidate(user);
+    assert_eq!(row(&a, user, "models").await, None);
+    let r = patch(
+        &a,
+        json!({"models": {"add": conn("Новая", "llm"), "for": {"preprocess": "new"}}}),
+    )
+    .await;
+    ok(&r, StatusCode::OK);
+    let j = r.json();
+    let names: Vec<&str> = j["models"]["list"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, [WORKS_MODEL_NAME, "Новая"], "{j}");
+    let works = id_of(&j, WORKS_MODEL_NAME);
+    assert_eq!(j["models"]["for"]["tidy"], json!(works), "{j}");
+    assert_eq!(
+        j["models"]["for"]["preprocess"],
+        json!(id_of(&j, "Новая")),
+        "{j}"
+    );
+    assert_eq!(
+        UserModels::from_value(&row(&a, user, "models").await.unwrap()).list[0].conn,
+        conn_of(&w)
+    );
 }
 
 /// §17.6г п. 6, §12: признак `local_models` — последней строкой `/health.features`.

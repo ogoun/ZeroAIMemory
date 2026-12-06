@@ -256,12 +256,18 @@ async fn pause_of(a: &Api) -> Option<Pause> {
         .pause
 }
 
+/// Пауза исполнителя мимо обращений — подключения задачи `probes` (M8.10 §17.6г: пауза помнит
+/// своё подключение, `model_id`).
 async fn set_pause(a: &Api, class: &str, change: Option<(&str, &str)>) {
+    let model_id = models::id_for(a, "probes")
+        .await
+        .map(|id| id.parse::<Id>().unwrap());
     let p = Pause {
         class: class.into(),
         since: zam_store::time::now(),
         from: change.map(|c| c.0.to_string()),
         to: change.map(|c| c.1.to_string()),
+        model_id,
     };
     works_settings::set_pause(&a.st, a.st.admin_id, Some(p))
         .await
@@ -1901,7 +1907,7 @@ async fn pause_cleared_by_patch_or_test() {
     assert_eq!(r.json()["ok"], true, "{}", r.text());
     assert!(pause_of(&a).await.is_none());
 
-    // M8.10 §17.6г: пауза `vault_changed` касается подключения, чей адрес — её «был»
+    // M8.10 §17.6г: пауза `vault_changed` своего подключения (`model_id` паузы)
     let base = m.base_url();
     set_pause(
         &a,
