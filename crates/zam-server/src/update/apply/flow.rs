@@ -90,27 +90,16 @@ pub(super) struct Helper<'a> {
     pub(super) pending: Mutex<Option<Pending>>,
 }
 
-/// Тестовый шов аварии ([`super::TEST_CRASH_ENV`], только отладочная сборка).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Crash {
-    /// `abort` после k-го заменённого файла.
-    Replacing(usize),
-    /// `abort` после записи шага `starting`.
-    Starting,
-}
-
-/// Шов аварии из окружения процесса; выпускная сборка — всегда `None`.
-fn crash_point() -> Option<Crash> {
+/// Тестовый шов аварии ([`super::TEST_CRASH_ENV`], только отладочная сборка): `abort` после
+/// k-го заменённого файла; выпускная сборка — всегда `None`.
+fn crash_point() -> Option<usize> {
     #[cfg(debug_assertions)]
     {
-        let v = std::env::var(super::TEST_CRASH_ENV).ok()?;
-        if v == "starting" {
-            return Some(Crash::Starting);
-        }
-        v.strip_prefix("replacing:")?
+        std::env::var(super::TEST_CRASH_ENV)
+            .ok()?
+            .strip_prefix("replacing:")?
             .parse()
             .ok()
-            .map(Crash::Replacing)
     }
     #[cfg(not(debug_assertions))]
     {
@@ -184,7 +173,15 @@ fn execute_in(
     // `--no-service`); файлы не согласованы — задача не начинается
     if pending::read_pending(&env.work) != pending::Read::None {
         let manage = !args.no_service;
-        let (out, _) = recover::run(&env, args, &log, ctl, health, t0, manage, false);
+        let cx = recover::Ctx {
+            env: &env,
+            args,
+            log: &log,
+            ctl,
+            health,
+            t0,
+        };
+        let (out, _) = recover::run(&cx, manage, false);
         if let Outcome::Recovered {
             message,
             consistent: false,
@@ -220,14 +217,10 @@ fn execute_in(
     let started_at = begun.started_at;
     let out = match std::panic::catch_unwind(AssertUnwindSafe(|| h.flow(target, &started_at))) {
         Ok(out) => out,
-        Err(p) => {
-            let what = p
-                .downcast_ref::<&str>()
-                .map(|s| (*s).to_string())
-                .or_else(|| p.downcast_ref::<String>().cloned())
-                .unwrap_or_else(|| "без описания".into());
-            h.abandon(format!("внутренняя ошибка помощника обновления: {what}"))
-        }
+        Err(p) => h.abandon(format!(
+            "внутренняя ошибка помощника обновления: {}",
+            super::panic_text(&*p)
+        )),
     };
     h.drop_pending();
     out
@@ -420,7 +413,7 @@ impl Helper<'_> {
                 &rollback_dir,
                 &|| {
                     // перед каждым файлом: заменено столько, сколько было вызовов до этого
-                    if crash == Some(Crash::Replacing(put.get())) {
+                    if crash == Some(put.get()) {
                         std::process::abort();
                     }
                     put.set(put.get() + 1);
@@ -428,7 +421,7 @@ impl Helper<'_> {
                 },
             )
         };
-        if overlaid.is_ok() && crash == Some(Crash::Replacing(put.get())) {
+        if overlaid.is_ok() && crash == Some(put.get()) {
             std::process::abort();
         }
         let manifest = match overlaid {
@@ -494,9 +487,6 @@ impl Helper<'_> {
         // шаг 6: запуск и /health; запись о намерении — до запуска новой версии
         if let Err(e) = self.phase(Phase::Starting) {
             return self.rollback(&target, Some(&manifest), e);
-        }
-        if crash == Some(Crash::Starting) {
-            std::process::abort();
         }
         if let Err(h) = self.step(
             JobState::Starting,

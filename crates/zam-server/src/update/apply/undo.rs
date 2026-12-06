@@ -62,7 +62,7 @@ impl Helper<'_> {
         self.log.line(&format!("работа прекращена: {why}"));
         if let Some(m) = manifest {
             self.phase_rolling_back();
-            let (ok, notes) = self.undo(Some(m), &self.installed.clone());
+            let (ok, notes) = self.undo(Some(m));
             self.log.line(&format!(
                 "откат без записи хода: {}{}",
                 if ok {
@@ -97,7 +97,7 @@ impl Helper<'_> {
             return self.foreign(why, manifest);
         }
         self.phase_rolling_back();
-        let (ok, notes) = self.undo(manifest, &installed);
+        let (ok, notes) = self.undo(manifest);
         let tail = join_notes(&notes);
         if ok {
             self.log.line(&format!(
@@ -122,11 +122,7 @@ impl Helper<'_> {
     /// Действия отката: остановка, базы (копии миграции этой задачи — новым бинарником), файлы по
     /// описи, прежние юниты, запуск и `/health` прежней версии. Итог — (прежняя версия отвечает
     /// или сервер не служба и файлы возвращены, заметки сбоев). Сигнал откат не прерывает.
-    fn undo(
-        &self,
-        manifest: Option<&RollbackManifest>,
-        installed: &Version,
-    ) -> (bool, Vec<String>) {
+    fn undo(&self, manifest: Option<&RollbackManifest>) -> (bool, Vec<String>) {
         self.progress().recovering = true;
         let mut notes = Vec::new();
         {
@@ -154,28 +150,37 @@ impl Helper<'_> {
         if let Err(e) = self.ctl.refresh_units(&self.env.exe()) {
             notes.push(format!("прежние юниты: {e}"));
         }
+        match self.start_prior() {
+            None => (files_ok, notes),
+            Some(Ok(())) => (true, notes),
+            Some(Err(e)) => {
+                notes.push(e);
+                (false, notes)
+            }
+        }
+    }
+
+    /// С управлением службой — запуск и `/health` прежней версии (откат и доводка): `None` — не
+    /// управляем, иначе итог (ошибка — текстом).
+    pub(super) fn start_prior(&self) -> Option<Result<(), String>> {
         if self.args.no_service {
-            return (files_ok, notes);
+            return None;
         }
         let started = {
             let _b = self.beat();
             self.ctl.start()
         };
         if let Err(e) = started {
-            notes.push(format!("запуск прежней версии: {e}"));
-            return (false, notes);
+            return Some(Err(format!("запуск прежней версии: {e}")));
         }
         let limit = self
             .start_timeout
             .min(self.remaining().saturating_sub(Duration::from_secs(60)))
             .max(Duration::from_secs(30));
-        match self.wait_healthy(installed, limit) {
-            Ok(()) => (true, notes),
-            Err(stop) => {
-                notes.push(stop.text());
-                (false, notes)
-            }
-        }
+        Some(
+            self.wait_healthy(&self.installed, limit)
+                .map_err(|s| s.text()),
+        )
     }
 
     /// Откат баз, если в эту задачу появились копии миграции (`users/*.db.bak-v<N>`,
@@ -301,7 +306,7 @@ impl Helper<'_> {
                 let message = format!("откат {to} → {}: {why}", self.installed);
                 let _ = self.job().write(JobState::RollingBack, Some(message), None);
                 self.phase_rolling_back();
-                let (ok, n) = self.undo(Some(&m), &self.installed.clone());
+                let (ok, n) = self.undo(Some(&m));
                 notes.extend(n);
                 notes.push(if ok {
                     "прежние файлы возвращены, прежняя версия отвечает".into()

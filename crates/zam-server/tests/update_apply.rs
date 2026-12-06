@@ -1723,6 +1723,70 @@ fn recover_exit_codes_never_block_start() {
     assert!(st.work().join(pending::PENDING_FILE).exists());
 }
 
+/// Раунд 1 рецензии T5, Minor 5 (решение контроллера F3): запись о намерении не доверена (Linux —
+/// запись группе и прочим, Windows — «Изменение» для «Пользователей»), — код 0, строка
+/// «предупреждение:», запись не тронута.
+#[test]
+fn recover_untrusted_record_exit_0() {
+    let st = Stand::offline("recover-untrusted");
+    let path = st.work().join(pending::PENDING_FILE);
+    pending::write_pending(&st.work(), &record(Phase::Replacing, "job-u")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        let me = zam_server::vault::acl::process_sid().unwrap();
+        zam_server::vault::acl::protect(&path, &format!("D:P(A;;FA;;;{me})(A;;FA;;;BU)"), false)
+            .unwrap();
+    }
+    let config = st.config.display().to_string();
+    let out = child_apply(
+        &st,
+        &["--config", &config, "--no-service", "--recover"],
+        &[],
+    );
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    assert!(
+        err.contains("предупреждение: ") && err.contains("не используется"),
+        "{err}"
+    );
+    assert!(path.exists());
+    assert!(job::read_status(&st.update_dir()).is_none());
+}
+
+/// Раунд 1 рецензии T5, Minor 5 (решение контроллера F3): Linux от root — отказ доверия до доводки
+/// (конфигурация с записью группе) — код 0 и строка «ошибка:», запись не тронута. Только от root
+/// (CI — не root: пропуск с сообщением; стенд — `sudo`).
+#[cfg(unix)]
+#[test]
+fn recover_trust_refusal_exit_0_as_root() {
+    if unsafe { libc::geteuid() } != 0 {
+        eprintln!("пропуск: отказ доверия помощника проверяется только от root");
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let st = Stand::offline("recover-trust");
+    pending::write_pending(&st.work(), &record(Phase::Replacing, "job-r")).unwrap();
+    std::fs::set_permissions(&st.config, std::fs::Permissions::from_mode(0o664)).unwrap();
+    let config = st.config.display().to_string();
+    let out = child_apply(
+        &st,
+        &["--config", &config, "--no-service", "--recover"],
+        &[],
+    );
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    assert!(
+        err.contains("ошибка: доводка прерванного обновления не выполнена"),
+        "{err}"
+    );
+    assert!(st.work().join(pending::PENDING_FILE).exists());
+}
+
 /// §9.2.6: `serve` из консоли при доверенной записи о намерении и свободном замке не стартует —
 /// текст называет шаг и команду `--recover`.
 #[test]

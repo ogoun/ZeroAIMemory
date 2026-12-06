@@ -770,6 +770,46 @@ async fn doctor_exit_codes() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("конфигурация не прочитана"));
 }
 
+/// Раунд 1 рецензии T5, Minor 5 (рецензия T4, раунд 2, M2): конфигурация закрыта от учётной
+/// записи процесса (Windows — запрет чтения данных своему SID, как у неповышенной консоли после
+/// `service install`; Linux — права 0200) — `doctor` без повышения: код 2, «конфигурация не
+/// прочитана» и подсказка о повышении. Повышенный процесс (root) — пропуск: подсказки у него нет.
+#[test]
+fn doctor_config_denied_hint_process() {
+    if zam_server::doctor::elevated() {
+        eprintln!("пропуск: подсказка о повышении — только у неповышенного процесса");
+        return;
+    }
+    let d = fresh_dir("dr-config-denied");
+    let conf = d.join("config.toml");
+    std::fs::write(&conf, "").unwrap();
+    #[cfg(windows)]
+    {
+        let me = zam_server::vault::acl::process_sid().unwrap();
+        let sddl = format!("D:P(D;;0x1;;;{me})(A;;FA;;;{me})");
+        zam_server::vault::acl::protect(&conf, &sddl, false).unwrap();
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&conf, std::fs::Permissions::from_mode(0o200)).unwrap();
+    }
+    assert!(std::fs::File::open(&conf).is_err(), "конфигурация читается");
+    let out = zam_server(&["doctor", "--config", &conf.to_string_lossy()]);
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(out.status.code(), Some(2), "{err}");
+    assert!(err.contains("ошибка: конфигурация не прочитана"), "{err}");
+    let hint = if cfg!(windows) {
+        "запустите zam-server doctor от имени администратора"
+    } else {
+        "запустите sudo zam-server doctor"
+    };
+    assert!(
+        err.contains("конфигурация закрыта правами службы") && err.contains(hint),
+        "{err}"
+    );
+}
+
 /// Каталог теста `<repo>/target/test-tmp/zam-server/<name>` (пересоздаётся), полный путь.
 fn fresh_dir(name: &str) -> PathBuf {
     let d = std::path::absolute(

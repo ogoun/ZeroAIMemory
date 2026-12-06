@@ -104,8 +104,8 @@ pub use probe::{probe_version, probe_version_until};
 #[cfg(windows)]
 pub use recover::at_service_start;
 pub use recover::{
-    EXIT_RECOVERED, RECOVER_START_LIMIT, RecoverAction, StartDecision, recover_plan, serve_block,
-    start_decision,
+    EXIT_RECOVERED, RECOVER_START_LIMIT, RecoverAction, ServeGate, StartDecision, recover_plan,
+    serve_block, serve_gate, start_decision,
 };
 pub use signals::signal_name;
 
@@ -117,9 +117,18 @@ use env::Env;
 
 /// Замок помощника в рабочем каталоге: один помощник на установку.
 pub const LOCK_FILE: &str = "apply.lock";
+
+/// Текст паники `p` (`catch_unwind`): `&str`, `String` или «без описания».
+fn panic_text(p: &(dyn std::any::Any + Send)) -> String {
+    p.downcast_ref::<&str>()
+        .map(|s| (*s).to_string())
+        .or_else(|| p.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "без описания".into())
+}
 /// Тестовый шов аварии помощника **[решение исполнителя M8.10]** (только отладочная сборка):
-/// `replacing:<k>` — `abort` после k-го заменённого файла (k = число файлов — после замены всех),
-/// `starting` — после записи шага `starting`, до запуска новой версии.
+/// `replacing:<k>` — `abort` после k-го заменённого файла (k = число файлов — после замены всех).
+/// Шага `starting` у шва нет: в тестах помощник идёт с `--no-service`, где шаг недостижим
+/// (раунд 1 рецензии T5, Minor 6); доводку с него проверяет запись этого шага.
 pub const TEST_CRASH_ENV: &str = "ZAM_TEST_UPDATE_CRASH";
 /// Срок пробы `zam-server --version`: 120 с (M8.9 T11, решение владельца «результат не терять из-за
 /// таймаута»): Защитник Windows проверяет только что распакованный exe (~190 МБ) при первом запуске

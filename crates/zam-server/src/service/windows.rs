@@ -869,6 +869,9 @@ fn serve(
                 write_start_error(Some(&data_dir), &msg);
                 return Err(1);
             }
+            StartDecision::Logged(msg) => {
+                write_start_error(Some(&data_dir), &format!("{msg} (служба запускается)"));
+            }
         }
     }
     let rt = match tokio::runtime::Builder::new_multi_thread()

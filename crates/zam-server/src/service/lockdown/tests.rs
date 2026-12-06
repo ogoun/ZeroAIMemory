@@ -952,6 +952,53 @@ fn key_foreign_owner_refused() {
     release(&inst);
 }
 
+/// Раунд 1 рецензии T5, Minor 5 (рецензия T4, раунд 2, M1): файл ключа с чужим владельцем
+/// («Пользователи») внутри каталога данных — обход каталога не меняет ни владельца, ни DACL
+/// ключа (своя политика обхода), `service install` — строка «ошибка: … владелец файла ключа …»;
+/// каталог данных закрыт. Чужого владельца ставит только повышенный процесс.
+#[test]
+fn key_in_data_foreign_owner_untouched() {
+    if !elevated() {
+        return;
+    }
+    let d = test_dir("lockdown-key-in-data");
+    bounded(&d);
+    let data = d.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("system.db"), b"db").unwrap();
+    let key = data.join("master.key");
+    std::fs::write(&key, b"k").unwrap();
+    acl::enable_privileges(&["SeTakeOwnershipPrivilege", "SeRestorePrivilege"]).unwrap();
+    acl::protect(&key, KEY_FILE_SDDL, false).unwrap();
+    acl::set_owner_for_test(&key, "S-1-5-32-545").unwrap();
+    let ts = vec![
+        Target {
+            part: Part::Data,
+            path: data.clone(),
+            sddl: Some(closed()),
+        },
+        Target {
+            part: Part::Key,
+            path: key.clone(),
+            sddl: None,
+        },
+    ];
+    let k0 = acl::sddl(&key).unwrap();
+    let lines = run(&ts, false, true, None).unwrap();
+    assert_eq!(acl::sddl(&key).unwrap(), k0, "{lines:?}");
+    let owner = acl::account_name("S-1-5-32-545");
+    assert!(
+        lines.iter().any(|l| l.starts_with("ошибка:")
+            && l.contains(&key.display().to_string())
+            && l.contains(&format!("владелец файла ключа {owner}"))),
+        "{lines:?}"
+    );
+    assert!(is_dacl(&data, closed()), "{}", dacl(&data));
+    assert_eq!(acl::security(&data).unwrap().owner, acl::SID_ADMINS);
+    acl::set_owner_admins(&key).unwrap();
+    release(&data);
+}
+
 /// Рецензия T4, N3: корень цели — ссылка: причина режима без кнопки и отказ помощника — текст о
 /// ссылке с действием, без команды `service install` (такой корень он не закрывает).
 #[test]

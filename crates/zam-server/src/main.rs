@@ -514,10 +514,13 @@ async fn async_main(cmd: Cmd) -> anyhow::Result<()> {
             let cfg = load(o)?;
             // M8.10 §9.2.6: прерванное обновление не доведено — консольный сервер не стартует
             // (под systemd доводку делает юнит `-recover` до старта службы)
-            if std::env::var_os("INVOCATION_ID").is_none()
-                && let Some(why) = zam_server::update::apply::serve_block(&cfg, config.as_deref())
-            {
-                anyhow::bail!(why);
+            if std::env::var_os("INVOCATION_ID").is_none() {
+                use zam_server::update::apply::{ServeGate, serve_block};
+                match serve_block(&cfg, config.as_deref()) {
+                    ServeGate::Start => {}
+                    ServeGate::Warn(w) => eprintln!("предупреждение: {w}"),
+                    ServeGate::Block(why) => anyhow::bail!(why),
+                }
             }
             let pw = std::env::var("ZAM_ADMIN_PASSWORD").ok();
             let opts = zam_server::RunOptions {

@@ -112,6 +112,10 @@ pub enum StartDecision {
     Restart(i32),
     /// Файлы не согласованы — `Stopped` с ошибкой, текст — в журнал ошибок службы.
     Failed(String),
+    /// Запускать сервер, но доводка не выполнена (отказ до неё: конфигурация, доверие, владелец
+    /// данных; испорченная или чужая запись) — её строку в журнал ошибок службы: консоли у службы
+    /// нет, а журнала помощника при отказе до `Env` нет (раунд 1 рецензии T5, Minor 2).
+    Logged(String),
 }
 
 /// Код `ServiceSpecific` службы, доведшей обновление и вернувшей прежний exe.
@@ -163,7 +167,9 @@ pub fn at_service_start(config: &Path, name: &str, data_dir: &Path) -> StartDeci
 
 /// Решение службы по итогу доводки (чистая часть [`at_service_start`]): файлы не согласованы —
 /// отказ; файлы возвращены, а своя версия `own` — не прежняя (`pending.from`: работает
-/// заменённый exe) — перезапуск прежним; иначе — запуск.
+/// заменённый exe) — перезапуск прежним; доводка не выполнена (итог без решения `plan`: отказ до
+/// неё, испорченная или чужая запись) — запуск со строкой в журнал ошибок службы
+/// ([`StartDecision::Logged`]); иначе — запуск.
 pub fn start_decision(
     own: &str,
     plan: Option<(&Pending, RecoverAction)>,
@@ -174,13 +180,14 @@ pub fn start_decision(
             consistent: false,
             message,
         } => StartDecision::Failed(message.clone()),
-        Outcome::Recovered { .. } => match plan {
+        Outcome::Recovered { message, .. } => match plan {
             Some((p, RecoverAction::RestoreFiles { .. } | RecoverAction::RollbackAll))
                 if !same_version(own, &p.from) =>
             {
                 StartDecision::Restart(EXIT_RECOVERED)
             }
-            _ => StartDecision::Proceed,
+            Some(_) => StartDecision::Proceed,
+            None => StartDecision::Logged(message.clone()),
         },
         _ => StartDecision::Proceed,
     }
@@ -194,36 +201,91 @@ fn same_version(a: &str, b: &str) -> bool {
     }
 }
 
-/// `serve` из консоли (§9.2.6): доверенная запись о намерении и свободный замок — отказ старта
-/// с командой `--recover` (текст); иначе `None`. Каталог установки — каталог своего exe, данные
-/// — `cfg.data_dir` (как у самого `serve`), `config` — файл конфигурации запуска.
-pub fn serve_block(cfg: &ServerConfig, config: Option<&Path>) -> Option<String> {
-    let exe = std::env::current_exe().ok()?;
-    let install = exe.parent()?;
-    let work = work_dir(install, &crate::update::update_dir(&cfg.data_dir));
-    let Read::Trusted(p) = pending::read_pending(&work) else {
-        return None;
+/// Что делать консольному `serve` с записью о намерении (§9.2.6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServeGate {
+    /// Запускать.
+    Start,
+    /// Запускать, но сначала — это предупреждение человеку (раунд 1 рецензии T5, Minor 10).
+    Warn(String),
+    /// Не запускать: текст с командой `--recover`.
+    Block(String),
+}
+
+/// `serve` из консоли (§9.2.6): каталог установки — каталог своего exe, данные — `cfg.data_dir`
+/// (как у самого `serve`), `config` — файл конфигурации запуска ([`serve_gate`]).
+pub fn serve_block(cfg: &ServerConfig, config: Option<&Path>) -> ServeGate {
+    let Some(exe) = std::env::current_exe().ok() else {
+        return ServeGate::Start;
     };
-    if !lock_free(&work) {
-        return None;
+    let Some(install) = exe.parent() else {
+        return ServeGate::Start;
+    };
+    let work = work_dir(install, &crate::update::update_dir(&cfg.data_dir));
+    serve_gate(&work, &exe, config)
+}
+
+/// Решение `serve` по записи о намерении рабочего каталога `work` (`exe` и `config` — для
+/// команды доводки): доверенная запись и свободный замок — отказ старта с командой `--recover`;
+/// запись испорчена или не доверена — запуск с предупреждением: путь записи и команда
+/// `--recover` (она отложит испорченную запись в `pending.json.bad`; раунд 1 рецензии T5,
+/// Minor 10); записи нет, она не видна (Linux: `.update` — только root, консоль не root) или
+/// помощник работает — запуск.
+pub fn serve_gate(work: &Path, exe: &Path, config: Option<&Path>) -> ServeGate {
+    let path = work.join(PENDING_FILE);
+    let p = match pending::read_pending(work) {
+        Read::None => return ServeGate::Start,
+        Read::Trusted(p) => p,
+        Read::Bad(why) => {
+            return ServeGate::Warn(format!(
+                "запись о прерванном обновлении {} испорчена ({why}): обновление могло \
+                 прерваться посреди замены файлов — проверьте файлы установки; доводка \
+                 (отложит запись): {}",
+                path.display(),
+                recover_hint(exe, config)
+            ));
+        }
+        // каталог записи закрыт (её не открыть и не увидеть) — запись не видна, не «чужая»
+        Read::Untrusted(_) if std::fs::symlink_metadata(&path).is_err() => {
+            return ServeGate::Start;
+        }
+        Read::Untrusted(why) => {
+            return ServeGate::Warn(format!(
+                "запись о прерванном обновлении {} не используется: {why} — проверьте, кто её \
+                 записал, и файлы установки; доводка: {}",
+                path.display(),
+                recover_hint(exe, config)
+            ));
+        }
+    };
+    if !lock_free(work) {
+        return ServeGate::Start;
     }
+    ServeGate::Block(format!(
+        "сервер не запущен: обновление {} → {} (задача {}) прервано на шаге {} — запись о \
+         намерении {}. Сначала доведите его: {} (служба — без --no-service, с --service <имя>; \
+         раздел «Если обновление прервалось» в README-install)",
+        job::shown(&p.from),
+        job::shown(&p.to),
+        job::shown(&p.job),
+        p.phase.name(),
+        path.display(),
+        recover_hint(exe, config),
+    ))
+}
+
+/// Команда доводки для консольного сервера: `<exe> update apply --config <config> --no-service
+/// --recover`.
+fn recover_hint(exe: &Path, config: Option<&Path>) -> String {
     let windows = cfg!(windows);
     let config = config.map_or_else(
         || "<config.toml>".to_string(),
         |c| job::quote_arg(&c.display().to_string(), windows),
     );
-    Some(format!(
-        "сервер не запущен: обновление {} → {} (задача {}) прервано на шаге {} — запись о \
-         намерении {}. Сначала доведите его: {} update apply --config {config} --no-service \
-         --recover (служба — без --no-service, с --service <имя>; раздел «Если обновление \
-         прервалось» в README-install)",
-        job::shown(&p.from),
-        job::shown(&p.to),
-        job::shown(&p.job),
-        p.phase.name(),
-        work.join(PENDING_FILE).display(),
-        job::quote_arg(&exe.display().to_string(), windows),
-    ))
+    format!(
+        "{} update apply --config {config} --no-service --recover",
+        job::quote_arg(&exe.display().to_string(), windows)
+    )
 }
 
 /// Записи о намерении нет.
@@ -290,17 +352,19 @@ pub(super) fn execute(
         }
     };
     let manage = restart && !args.no_service;
-    let res = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        run(&env, args, &log, ctl, health, t0, manage, force)
-    }));
+    let cx = Ctx {
+        env: &env,
+        args,
+        log: &log,
+        ctl,
+        health,
+        t0,
+    };
+    let res = std::panic::catch_unwind(AssertUnwindSafe(|| run(&cx, manage, force)));
     match res {
         Ok(r) => r,
         Err(p) => {
-            let what = p
-                .downcast_ref::<&str>()
-                .map(|s| (*s).to_string())
-                .or_else(|| p.downcast_ref::<String>().cloned())
-                .unwrap_or_else(|| "без описания".into());
+            let what = super::panic_text(&*p);
             let message = format!(
                 "внутренняя ошибка доводки: {what} — запись о намерении сохранена, файлы \
                  установки могут быть смешаны"
@@ -328,20 +392,34 @@ enum Record {
     Keep,
 }
 
+/// Окружение доводки ([`run`]): конфигурация, аргументы и журнал помощника, служба, проверка
+/// `/health`, начало работы помощника (срок задачи).
+#[derive(Clone, Copy)]
+pub(super) struct Ctx<'a> {
+    pub(super) env: &'a Env,
+    pub(super) args: &'a ApplyArgs,
+    pub(super) log: &'a Log,
+    pub(super) ctl: &'a dyn ServiceControl,
+    pub(super) health: &'a dyn Fn(&Version) -> bool,
+    pub(super) t0: Instant,
+}
+
 /// Доводка под замком (вызывающий его держит): запись, решение, действие, итог. `manage` —
 /// управлять службой (§9.2.4 `--restart`; обычный `update apply` без `--no-service`), `force` —
 /// `--force-rollback` (берёт и отложенную запись `pending.json.held`).
-#[allow(clippy::too_many_arguments)]
 pub(super) fn run(
-    env: &Env,
-    args: &ApplyArgs,
-    log: &Log,
-    ctl: &dyn ServiceControl,
-    health: &dyn Fn(&Version) -> bool,
-    t0: Instant,
+    cx: &Ctx<'_>,
     manage: bool,
     force: bool,
 ) -> (Outcome, Option<(Pending, RecoverAction)>) {
+    let Ctx {
+        env,
+        args,
+        log,
+        ctl,
+        health,
+        t0,
+    } = *cx;
     // `--force-rollback` берёт и отложенную запись: она возвращается на место `pending.json`,
     // дальше — общий путь (шаг `rolling_back` переписывает ту же запись)
     if force
@@ -413,6 +491,7 @@ pub(super) fn run(
     // запись проверена при чтении: версия и время разобраны
     let Some(installed) = version::parse(&p.from) else {
         let message = format!("версия «{}» записи не разобрана", job::shown(&p.from));
+        log.line(&format!("ошибка: {message}"));
         let out = Outcome::Recovered {
             message,
             consistent: true,
@@ -715,29 +794,6 @@ impl Helper<'_> {
         (message, true, Record::Remove)
     }
 
-    /// С управлением службой — запуск и `/health` прежней версии: `None` — не управляем, иначе
-    /// итог (ошибка — текстом).
-    fn start_prior(&self) -> Option<Result<(), String>> {
-        if self.args.no_service {
-            return None;
-        }
-        let started = {
-            let _b = self.beat();
-            self.ctl.start()
-        };
-        if let Err(e) = started {
-            return Some(Err(format!("запуск прежней версии: {e}")));
-        }
-        let limit = self
-            .start_timeout
-            .min(self.remaining().saturating_sub(Duration::from_secs(60)))
-            .max(Duration::from_secs(30));
-        Some(
-            self.wait_healthy(&self.installed, limit)
-                .map_err(|s| s.text()),
-        )
-    }
-
     /// [`Self::start_prior`] для файлов, которые не трогались: заметка сбоя или `None`.
     fn restart_prior(&self) -> Option<String> {
         self.start_prior().and_then(Result::err)
@@ -842,6 +898,42 @@ mod tests {
         );
     }
 
+    /// Раунд 1 рецензии T5, Minor 10: консольный `serve` — доверенная запись и свободный замок —
+    /// отказ с командой `--recover`; запись испорчена или не доверена — запуск с предупреждением
+    /// (путь записи и команда `--recover`); записи нет — запуск.
+    #[test]
+    fn serve_gate_warns_on_unusable_record() {
+        let work = crate::test_util::dir_in_target("update-serve-gate");
+        let exe = work.join("zam-server");
+        assert_eq!(serve_gate(&work, &exe, None), ServeGate::Start);
+        std::fs::write(work.join(PENDING_FILE), b"{ not json").unwrap();
+        match serve_gate(&work, &exe, None) {
+            ServeGate::Warn(w) => assert!(
+                w.contains(&work.join(PENDING_FILE).display().to_string())
+                    && w.contains("--no-service --recover"),
+                "{w}"
+            ),
+            other => panic!("{other:?}"),
+        }
+        pending::write_pending(&work, &rec(Phase::Replacing)).unwrap();
+        match serve_gate(&work, &exe, None) {
+            ServeGate::Block(t) => assert!(t.contains("--no-service --recover"), "{t}"),
+            other => panic!("{other:?}"),
+        }
+        // каталог записи закрыт (Linux: `.update` — только root, консоль не root): запись не
+        // видна — запуск без предупреждения
+        // SAFETY: geteuid без аргументов и побочных эффектов
+        #[cfg(unix)]
+        if unsafe { libc::geteuid() } != 0 {
+            use std::os::unix::fs::PermissionsExt;
+            let set = |m| std::fs::set_permissions(&work, std::fs::Permissions::from_mode(m));
+            set(0o000).unwrap();
+            let got = serve_gate(&work, &exe, None);
+            set(0o700).unwrap();
+            assert_eq!(got, ServeGate::Start);
+        }
+    }
+
     /// §9.2.6 (M8.10 F18): решение службы Windows по итогу доводки — файлы не согласованы —
     /// отказ; файлы возвращены, а работает заменённый exe (своя версия ≠ `from`) — перезапуск
     /// прежним; свой exe прежний, новая версия осталась, итог записан, записи не было, замок
@@ -895,8 +987,15 @@ mod tests {
             start_decision(new, None, &bad),
             StartDecision::Failed("копия повреждена".into())
         );
-        for out in [Outcome::Idle("помощник работает".into()), ok.clone()] {
-            assert_eq!(start_decision(new, None, &out), StartDecision::Proceed);
-        }
+        assert_eq!(
+            start_decision(new, None, &Outcome::Idle("помощник работает".into())),
+            StartDecision::Proceed
+        );
+        // раунд 1 рецензии T5, Minor 2: доводка не выполнена (отказ до неё) — запуск, а её ERROR
+        // — в журнал ошибок службы
+        assert_eq!(
+            start_decision(new, None, &ok),
+            StartDecision::Logged("m".into())
+        );
     }
 }
