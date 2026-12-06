@@ -10,7 +10,9 @@
 //! - Юнит-тесты (и фича `test-hooks`) — подмена списка (`set_fake_ancestors`, на поток; без фичи
 //!   функции нет, поэтому без rustdoc-ссылки).
 //! - Путь exe процесса по pid ([`exe_of`], [`Proc::exe`]; M8.10 §4.3 — версия Kimi Code): Windows
-//!   — `QueryFullProcessImageNameW`, Linux — `/proc/<pid>/exe`.
+//!   — `QueryFullProcessImageNameW`, Linux — `/proc/<pid>/exe`; файл exe заменён или удалён после
+//!   запуска (Linux дописывает к цели ` (deleted)`) — суффикс срезается ([`strip_deleted`]): имя
+//!   процесса не меняется от обновления бинарника (M8.10, хвост задачи 9).
 //!
 //! Здесь же — запуск фоновых процессов, которых хук не ждёт: [`detach`] и [`spawn_detached`].
 
@@ -31,10 +33,30 @@ impl Proc {
 
 /// Полный путь исполняемого файла процесса `pid` (M8.10 §4.3): Windows —
 /// `QueryFullProcessImageNameW` (право `PROCESS_QUERY_LIMITED_INFORMATION`, путь Win32), Linux —
-/// цель ссылки `/proc/<pid>/exe`; прочие ОС, нет прав, процесса нет — `None`. pid мог смениться
-/// владельцем после снимка предков — имя файла вызывающий сверяет сам.
+/// цель ссылки `/proc/<pid>/exe` без суффикса ` (deleted)` ([`strip_deleted`]); прочие ОС, нет
+/// прав, процесса нет — `None`. pid мог смениться владельцем после снимка предков — имя файла
+/// вызывающий сверяет сам.
 pub fn exe_of(pid: u32) -> Option<std::path::PathBuf> {
     os::exe_of(pid)
+}
+
+/// Суффикс цели `/proc/<pid>/exe` Linux, когда файл exe удалён или заменён после запуска.
+const DELETED_SUFFIX: &str = " (deleted)";
+
+/// Путь exe без суффикса [`DELETED_SUFFIX`] (M8.10, хвост задачи 9): после обновления бинарника на
+/// месте у живого процесса — прежний путь, а не `kimi (deleted)`. Байты пути, а не строка: путь
+/// Linux может быть не UTF-8.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn strip_deleted(p: std::path::PathBuf) -> std::path::PathBuf {
+    let cut = p
+        .as_os_str()
+        .as_encoded_bytes()
+        .strip_suffix(DELETED_SUFFIX.as_bytes())
+        .filter(|rest| !rest.is_empty())
+        // SAFETY: срезан целый суффикс из ASCII — граница допустима для
+        // `from_encoded_bytes_unchecked` (документация `OsStr::as_encoded_bytes`)
+        .map(|rest| unsafe { std::ffi::OsStr::from_encoded_bytes_unchecked(rest) }.to_owned());
+    cut.map_or(p, std::path::PathBuf::from)
 }
 
 /// Имена процессов агента (без расширения, нижний регистр): Codex, Claude Code (родной
@@ -255,9 +277,11 @@ mod os {
         })
     }
 
-    /// Цель ссылки `/proc/<pid>/exe`; сбой (нет прав, процесса нет) — `None`.
+    /// Цель ссылки `/proc/<pid>/exe` без ` (deleted)`; сбой (нет прав, процесса нет) — `None`.
     pub fn exe_of(pid: u32) -> Option<std::path::PathBuf> {
-        std::fs::read_link(format!("/proc/{pid}/exe")).ok()
+        std::fs::read_link(format!("/proc/{pid}/exe"))
+            .ok()
+            .map(super::strip_deleted)
     }
 }
 
@@ -352,6 +376,30 @@ mod tests {
             want.display()
         );
         assert_eq!(exe_of(u32::MAX - 1), None);
+    }
+
+    /// ` (deleted)` цели `/proc/<pid>/exe` срезается целиком и только в конце (хвост M8.10 T9).
+    #[test]
+    fn strip_deleted_suffix() {
+        use std::path::PathBuf;
+        let s = |p: &str| strip_deleted(PathBuf::from(p));
+        assert_eq!(s("/usr/bin/kimi (deleted)"), PathBuf::from("/usr/bin/kimi"));
+        assert_eq!(s("/usr/bin/kimi"), PathBuf::from("/usr/bin/kimi"));
+        assert_eq!(
+            s("/opt/a (deleted)/kimi"),
+            PathBuf::from("/opt/a (deleted)/kimi")
+        );
+        // один суффикс — один срез; пустой остаток — путь как есть
+        assert_eq!(
+            s("/x/kimi (deleted) (deleted)"),
+            PathBuf::from("/x/kimi (deleted)")
+        );
+        assert_eq!(s(" (deleted)"), PathBuf::from(" (deleted)"));
+        let kimi = s("/usr/bin/Kimi (deleted)");
+        assert_eq!(
+            kimi.file_name().map(|n| norm_name(&n.to_string_lossy())),
+            Some("kimi".to_string())
+        );
     }
 
     /// Настоящая цепочка: у процесса тестов есть хотя бы родитель (cargo или оболочка).

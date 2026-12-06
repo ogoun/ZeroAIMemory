@@ -11,16 +11,21 @@
 //!   смениться владельцем после снимка предков); иначе `<kimi_home>/bin/kimi[.exe]`
 //!   ([`super::kimi_home`]).
 //! - **Кэш** `~/.zeroaimemory/kimi-version.json` ([`KimiVersion`]): путь, размер, mtime (мс от
-//!   эпохи), версия, момент проверки (с от эпохи). Ключ — путь, размер и mtime.
-//! - **Проба** — только `session-start` ([`refresh`]): ключ не совпал — `kimi --version` со сроком
+//!   эпохи), версия, момент проверки (с от эпохи), пометка «проба не ответила в срок». Ключ —
+//!   путь, размер и mtime.
+//! - **Проба** — только `session-start` и только при заданном пороге ([`inject_min`]; порога нет
+//!   — версия из кэша без пробы, [`known`], для строки журнала; хвост M8.10 T9 N3
+//!   **[решение контроллера M8.10]**: до живой проверки §14.4 проба ничего не решает, а медленный
+//!   `kimi --version` стоил бы каждому старту). Ключ не совпал — `kimi --version` со сроком
 //!   [`PROBE_TIMEOUT`], но не дольше половины остатка срока HTTP хука (review T9 Minor 3:
 //!   зависшая проба не съедает бюджет дайджеста); версия — первое `X.Y.Z` вывода
-//!   ([`parse_first_xyz`]). Неуспешный выход, полный срок, нет `X.Y.Z` — кэш с пустой версией
-//!   («неизвестно», причина — в `hooks.log`); повтор пробы — после смены бинарника или через
-//!   [`UNKNOWN_RETRY`] **[решение исполнителя M8.10]**: иначе зависающая проба удлиняла бы каждый
-//!   старт сессии на 5 с. Срок, урезанный бюджетом хука, вышел (или его нет) — без кэша, повтор
-//!   на следующем старте **[решение исполнителя M8.10]**: первый запуск нового бинарника бывает
-//!   медленным (антивирус), сутки без доставки после каждого обновления Kimi — дороже.
+//!   ([`parse_first_xyz`]). Неуспешный выход, нет `X.Y.Z` — кэш с пустой версией («неизвестно»,
+//!   причина — в `hooks.log`), повтор пробы — после смены бинарника или через [`UNKNOWN_RETRY`]
+//!   **[решение исполнителя M8.10]**. Срок пробы вышел (полный или урезанный бюджетом хука) —
+//!   кэш с пустой версией и пометкой `timed_out`, повтор не раньше чем через [`TIMEOUT_RETRY`]
+//!   (N3 **[решение контроллера M8.10]**): зависающая проба не удлиняет каждый старт, а медленный
+//!   первый запуск нового бинарника (антивирус) не выключает доставку на сутки. Срока нет вовсе —
+//!   без пробы и без кэша, повтор на следующем старте.
 //! - **Прочие хуки** ([`known`]) — только чтение: ключ сверяется `stat` пути из кэша; бинарник
 //!   заменён — «неизвестно» до следующего старта.
 //! - **Включение** ([`inject_enabled`]): версия известна, порог задан, версия не ниже порога и
@@ -56,6 +61,8 @@ pub const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 pub const ANCESTORS_MAX: usize = 3;
 /// Через сколько повторить пробу, давшую «неизвестно», у того же бинарника.
 pub const UNKNOWN_RETRY: Duration = Duration::from_secs(24 * 3600);
+/// Через сколько повторить пробу, не ответившую в срок (хвост M8.10 T9 N3).
+pub const TIMEOUT_RETRY: Duration = Duration::from_secs(3600);
 
 /// Кэш версии Kimi Code (`~/.zeroaimemory/kimi-version.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,6 +77,9 @@ pub struct KimiVersion {
     pub version: String,
     /// Момент пробы, с от эпохи.
     pub checked_at: u64,
+    /// Проба не ответила в срок: повтор — через [`TIMEOUT_RETRY`], а не [`UNKNOWN_RETRY`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub timed_out: bool,
 }
 
 /// Версия `X.Y.Z` (порядок — по числам слева направо).
@@ -185,22 +195,29 @@ fn probe(exe: &Path, until: Instant) -> Result<String, ProbeError> {
     Ok(out)
 }
 
-/// Версия Kimi Code для `session-start` (см. модуль): ключ кэша совпал — версия из него, иначе
-/// проба `kimi --version` не дольше `limit` и новый кэш. Строки журнала — в `log`.
-pub fn refresh(home: &Path, limit: Duration, log: &dyn Fn(&str)) -> Option<Version> {
-    refresh_with(
-        home,
-        locate(home),
-        limit,
-        super::tasks::now_secs(),
-        &probe,
-        log,
-    )
+/// Версия Kimi Code для решения `session-start` (см. модуль): порог `min` не задан — без пробы и
+/// без поиска бинарника, версия из кэша ([`known`]); задан — [`refresh_with`] с бинарником
+/// `exe()`, моментом `now` (с от эпохи) и пробой `run` не дольше `limit`. Строки журнала — в
+/// `log`.
+fn start_version(
+    home: &Path,
+    min: Option<[u64; 3]>,
+    exe: &dyn Fn() -> Option<PathBuf>,
+    limit: Duration,
+    now: u64,
+    run: &dyn Fn(&Path, Instant) -> Result<String, ProbeError>,
+    log: &dyn Fn(&str),
+) -> Option<Version> {
+    if min.is_none() {
+        return known(home);
+    }
+    refresh_with(home, exe(), limit, now, run, log)
 }
 
-/// [`refresh`] с найденным бинарником `exe`, моментом `now` (с от эпохи) и пробой `run`. Срок
-/// `limit` короче [`PROBE_TIMEOUT`] урезан бюджетом хука: его срыв и нулевой срок — без кэша,
-/// повтор на следующем старте (см. модуль).
+/// Версия бинарника `exe` (см. модуль): ключ кэша совпал и срок повтора не вышел — версия из
+/// него, иначе проба `run` не дольше `limit` и новый кэш (момент `now`, с от эпохи). Срок пробы
+/// вышел (полный или урезанный бюджетом хука) — пометка `timed_out`, повтор через
+/// [`TIMEOUT_RETRY`]; нулевой срок — без пробы и без кэша.
 fn refresh_with(
     home: &Path,
     exe: Option<PathBuf>,
@@ -213,18 +230,24 @@ fn refresh_with(
     let (size, mtime) = key_of(&exe)?;
     if let Some(c) = read(home).filter(|c| c.exe == exe && (c.size, c.mtime) == (size, mtime)) {
         let v = parse_first_xyz(&c.version);
-        if v.is_some() || now.saturating_sub(c.checked_at) < UNKNOWN_RETRY.as_secs() {
+        let retry = if c.timed_out {
+            TIMEOUT_RETRY
+        } else {
+            UNKNOWN_RETRY
+        };
+        if v.is_some() || now.saturating_sub(c.checked_at) < retry.as_secs() {
             return v;
         }
     }
-    let again = "повтор на следующем старте";
     if limit.is_zero() {
         log(&format!(
-            "версия Kimi: на пробу «{} --version» не осталось срока хука — {again}",
+            "версия Kimi: на пробу «{} --version» не осталось срока хука — повтор на следующем \
+             старте",
             exe.display()
         ));
         return None;
     }
+    let mut timed_out = false;
     let version = match run(&exe, Instant::now() + limit) {
         Ok(out) => match parse_first_xyz(&out) {
             Some(v) => v.to_string(),
@@ -236,12 +259,19 @@ fn refresh_with(
                 String::new()
             }
         },
-        Err(e @ ProbeError::Timeout(_)) if limit < PROBE_TIMEOUT => {
+        Err(e @ ProbeError::Timeout(_)) => {
+            let capped = if limit < PROBE_TIMEOUT {
+                " (срок урезан бюджетом хука)"
+            } else {
+                ""
+            };
             log(&format!(
-                "версия Kimi: «{} --version» {e} (срок урезан бюджетом хука) — {again}",
-                exe.display()
+                "версия Kimi: «{} --version» {e}{capped} — повтор через {} мин",
+                exe.display(),
+                TIMEOUT_RETRY.as_secs() / 60
             ));
-            return None;
+            timed_out = true;
+            String::new()
         }
         Err(e) => {
             log(&format!("версия Kimi: «{} --version» {e}", exe.display()));
@@ -254,6 +284,7 @@ fn refresh_with(
         mtime,
         version,
         checked_at: now,
+        timed_out,
     };
     let p = path(home);
     let written = p
@@ -294,11 +325,11 @@ pub fn decide(env: &Env, session: Option<&str>) -> bool {
     decide_with(env, session, inject_min(), env_off())
 }
 
-/// [`decide`] с порогом `min` и выключателем `off`: только Kimi Code. `session-start` — проба
-/// версии ([`refresh`], и когда порога нет: кэш нужен проверке §14.4) не дольше половины
-/// остатка срока HTTP, решение — за сессией и строкой в `hooks.log` ([`pin`]); `post-tool` —
-/// решение сессии и [`known`] совпадают (порога нет, переменная выключает, нет сессии — без
-/// чтения файлов); прочие хуки — `false`.
+/// [`decide`] с порогом `min` и выключателем `off`: только Kimi Code. `session-start` — версия
+/// ([`start_version`]: порога нет — из кэша без пробы; есть — проба не дольше половины остатка
+/// срока HTTP), решение — за сессией и строкой в `hooks.log` ([`pin`]); `post-tool` — решение
+/// сессии и [`known`] совпадают (порога нет, переменная выключает, нет сессии — без чтения
+/// файлов); прочие хуки — `false`.
 fn decide_with(env: &Env, session: Option<&str>, min: Option<[u64; 3]>, off: bool) -> bool {
     if env.agent != Agent::Kimi {
         return false;
@@ -306,7 +337,15 @@ fn decide_with(env: &Env, session: Option<&str>, min: Option<[u64; 3]>, off: boo
     match env.kind {
         Kind::SessionStart => {
             let limit = PROBE_TIMEOUT.min(env.http_left().unwrap_or_default() / 2);
-            let v = refresh(&env.home, limit, &|m| env.log(m));
+            let v = start_version(
+                &env.home,
+                min,
+                &|| locate(&env.home),
+                limit,
+                super::tasks::now_secs(),
+                &probe,
+                &|m| env.log(m),
+            );
             let on = inject_enabled(v.as_ref(), min, off);
             if let Some(id) = session {
                 pin(env, id, v.as_ref(), on);
@@ -435,7 +474,14 @@ mod tests {
                 mtime,
                 version: "2.9.0".into(),
                 checked_at: 1000,
+                timed_out: false,
             }
+        );
+        // пометка `timed_out: false` в файл не пишется (старые клиенты читают кэш как прежде)
+        assert!(
+            !std::fs::read_to_string(path(&home))
+                .unwrap()
+                .contains("timed_out")
         );
         assert_eq!(r(), Some(v(2, 9, 0)));
         assert_eq!(calls.get(), 1, "ключ совпал — без пробы");
@@ -465,8 +511,8 @@ mod tests {
     }
 
     /// Бинарник заменён (размер и mtime другие) — `known` до старта говорит «неизвестно»,
-    /// `refresh` пробует снова и пишет новую версию; не разобранная версия — пусто в кэше, повтор
-    /// пробы — только через сутки или после новой замены; причина — в журнале.
+    /// `refresh_with` пробует снова и пишет новую версию; не разобранная версия — пусто в кэше,
+    /// повтор пробы — только через сутки или после новой замены; причина — в журнале.
     #[test]
     fn refresh_after_binary_change() {
         let d = dir("change");
@@ -497,38 +543,50 @@ mod tests {
         assert_eq!(r(200), Some(v(2, 9, 0)));
         assert_eq!(calls.get(), 2);
         assert_eq!(known(&home), Some(v(2, 9, 0)));
-        // проба не дала версии: кэш с пустой версией, строка в журнал; повтор — через сутки
+        // нет X.Y.Z: кэш с пустой версией, строка в журнал; повтор — через сутки
         std::fs::write(&exe, "broken").unwrap();
-        *out.borrow_mut() = Err(PROBE_TIMEOUT);
+        *out.borrow_mut() = Ok("help text without version".into());
         assert_eq!(r(300), None);
         assert_eq!(calls.get(), 3);
         let c: KimiVersion =
             serde_json::from_str(&std::fs::read_to_string(path(&home)).unwrap()).unwrap();
-        assert_eq!((c.version.as_str(), c.checked_at), ("", 300));
-        assert!(
-            logs.borrow()
-                .iter()
-                .any(|l| l.contains("--version» не ответил за 5 с")),
-            "{:?}",
-            logs.borrow()
+        assert_eq!(
+            (c.version.as_str(), c.checked_at, c.timed_out),
+            ("", 300, false)
         );
-        assert_eq!(r(300 + UNKNOWN_RETRY.as_secs() - 1), None);
-        assert_eq!(calls.get(), 3, "до суток — без пробы");
-        *out.borrow_mut() = Ok("help text without version".into());
-        assert_eq!(r(300 + UNKNOWN_RETRY.as_secs()), None);
-        assert_eq!(calls.get(), 4);
         assert!(
             logs.borrow().iter().any(|l| l.contains("нет X.Y.Z")),
             "{:?}",
             logs.borrow()
         );
+        assert_eq!(r(300 + UNKNOWN_RETRY.as_secs() - 1), None);
+        assert_eq!(calls.get(), 3, "до суток — без пробы");
+        // через сутки — проба снова; не ответила в срок — пометка `timed_out` и строка журнала
+        *out.borrow_mut() = Err(PROBE_TIMEOUT);
+        let later = 300 + UNKNOWN_RETRY.as_secs();
+        assert_eq!(r(later), None);
+        assert_eq!(calls.get(), 4);
+        let c: KimiVersion =
+            serde_json::from_str(&std::fs::read_to_string(path(&home)).unwrap()).unwrap();
+        assert_eq!(
+            (c.version.as_str(), c.checked_at, c.timed_out),
+            ("", later, true)
+        );
+        assert!(
+            logs.borrow()
+                .iter()
+                .any(|l| l.contains("--version» не ответил за 5 с — повтор через 60 мин")),
+            "{:?}",
+            logs.borrow()
+        );
     }
 
-    /// Review T9 Minor 3: срок, урезанный бюджетом хука, вышел — версия неизвестна, но кэш не
-    /// пишется (повтор на следующем старте, а не через сутки); нулевой срок — без пробы; успех
-    /// за урезанный срок — кэш как обычно; полный срок вышел — «неизвестно» в кэше.
+    /// Хвост M8.10 T9 N3: срок пробы вышел — урезанный бюджетом хука или полный — кэш с пустой
+    /// версией и пометкой `timed_out`; повтор не раньше чем через час ([`TIMEOUT_RETRY`]), а не
+    /// на каждом старте и не через сутки. Нулевой срок — без пробы и без кэша; успех за урезанный
+    /// срок — кэш как обычно.
     #[test]
-    fn capped_probe_timeout_retries_next_start() {
+    fn probe_timeout_retries_after_hour() {
         let d = dir("capped");
         let home = d.join("home");
         let exe = fake_exe(&d, "slow");
@@ -540,46 +598,98 @@ mod tests {
         };
         let logs = std::cell::RefCell::new(Vec::<String>::new());
         let log = |m: &str| logs.borrow_mut().push(m.to_string());
-        let r = |limit: Duration| refresh_with(&home, Some(exe.clone()), limit, 50, &run, &log);
-        let capped = Duration::from_millis(800);
-        assert_eq!(r(capped), None);
-        assert_eq!(calls.get(), 1);
-        assert!(!path(&home).exists(), "урезанный срок — без кэша");
-        assert!(
-            logs.borrow()
-                .iter()
-                .any(|l| l.contains("(срок урезан бюджетом хука) — повтор на следующем старте")),
-            "{:?}",
-            logs.borrow()
-        );
-        // нет срока — проба не запускается
-        assert_eq!(r(Duration::ZERO), None);
-        assert_eq!(calls.get(), 1);
+        let r = |limit: Duration, now: u64| {
+            refresh_with(&home, Some(exe.clone()), limit, now, &run, &log)
+        };
+        let cached = || -> KimiVersion {
+            serde_json::from_str(&std::fs::read_to_string(path(&home)).unwrap()).unwrap()
+        };
+        let hour = TIMEOUT_RETRY.as_secs();
+        assert_eq!(hour, 3600);
+        // нет срока — проба не запускается, кэша нет
+        assert_eq!(r(Duration::ZERO, 50), None);
+        assert_eq!(calls.get(), 0);
         assert!(!path(&home).exists());
         assert!(
             logs.borrow()
                 .iter()
-                .any(|l| l.contains("не осталось срока хука")),
+                .any(|l| l.contains("не осталось срока хука — повтор на следующем старте")),
             "{:?}",
             logs.borrow()
         );
-        // ответ уложился в урезанный срок — версия в кэше
+        // урезанный срок вышел — отрицательная запись с пометкой
+        let capped = Duration::from_millis(800);
+        assert_eq!(r(capped, 50), None);
+        assert_eq!(calls.get(), 1);
+        let c = cached();
+        assert_eq!(
+            (c.version.as_str(), c.checked_at, c.timed_out),
+            ("", 50, true)
+        );
+        assert!(
+            logs.borrow().iter().any(|l| l
+                .contains("не ответил за 1 с (срок урезан бюджетом хука) — повтор через 60 мин")),
+            "{:?}",
+            logs.borrow()
+        );
+        // до часа — без пробы (и с полным сроком)
+        assert_eq!(r(capped, 50 + hour - 1), None);
+        assert_eq!(r(full(), 50 + hour - 1), None);
+        assert_eq!(calls.get(), 1, "до часа — без пробы");
+        // через час — проба; ответ уложился в урезанный срок — версия в кэше, пометки нет
         *out.borrow_mut() = Ok("kimi 2.9.0".into());
-        assert_eq!(r(capped), Some(v(2, 9, 0)));
+        assert_eq!(r(capped, 50 + hour), Some(v(2, 9, 0)));
+        assert_eq!(calls.get(), 2);
+        assert!(!cached().timed_out);
         assert_eq!(known(&home), Some(v(2, 9, 0)));
-        // полный срок вышел — «неизвестно» в кэше (повтор через сутки)
+        // полный срок вышел у нового бинарника — так же: пометка, повтор через час
         std::fs::write(&exe, "hung, longer").unwrap();
         *out.borrow_mut() = Err(PROBE_TIMEOUT);
-        assert_eq!(r(full()), None);
+        assert_eq!(r(full(), 9000), None);
         assert_eq!(calls.get(), 3);
-        let c: KimiVersion =
-            serde_json::from_str(&std::fs::read_to_string(path(&home)).unwrap()).unwrap();
-        assert_eq!(c.version, "");
+        let c = cached();
+        assert_eq!(
+            (c.version.as_str(), c.checked_at, c.timed_out),
+            ("", 9000, true)
+        );
+        assert_eq!(r(full(), 9000 + hour - 1), None);
+        assert_eq!(calls.get(), 3);
+        assert_eq!(r(full(), 9000 + hour), None);
+        assert_eq!(calls.get(), 4);
     }
 
-    /// Пробу запускает только `refresh` (`session-start`): `known` при несовпавшем ключе кэш не
-    /// трогает и `kimi` не запускает (у него нет пробы вовсе); `decide` у прочих хуков (с порогом:
-    /// `post-tool` доходит до `known`, review T9 Minor 5) — без пробы и без записи кэша.
+    /// Хвост M8.10 T9 N3: порога нет — старт сессии не ищет бинарник и не запускает пробу,
+    /// версия для строки журнала — из кэша ([`known`]); порог задан — проба.
+    #[test]
+    fn no_threshold_no_probe() {
+        let d = dir("nomin");
+        let home = d.join("home");
+        let exe = fake_exe(&d, "kimi");
+        let calls = Cell::new(0);
+        let located = Cell::new(0);
+        let run = |_: &Path, _: Instant| {
+            calls.set(calls.get() + 1);
+            Ok("kimi 2.9.0".to_string())
+        };
+        let find = || {
+            located.set(located.get() + 1);
+            Some(exe.clone())
+        };
+        let s = |min: Option<[u64; 3]>| start_version(&home, min, &find, full(), 10, &run, &|_| {});
+        assert_eq!(s(None), None);
+        assert_eq!((calls.get(), located.get()), (0, 0));
+        assert!(!path(&home).exists(), "без пробы — без кэша");
+        // порог задан — бинарник ищется, проба идёт, кэш пишется
+        assert_eq!(s(Some([2, 9, 0])), Some(v(2, 9, 0)));
+        assert_eq!((calls.get(), located.get()), (1, 1));
+        // порога нет — версия из кэша, без пробы
+        assert_eq!(s(None), Some(v(2, 9, 0)));
+        assert_eq!((calls.get(), located.get()), (1, 1));
+    }
+
+    /// Пробу запускает только старт сессии (`refresh_with`): `known` при несовпавшем ключе кэш
+    /// не трогает и `kimi` не запускает (у него нет пробы вовсе); `decide` у прочих хуков (с
+    /// порогом: `post-tool` доходит до `known`, review T9 Minor 5) — без пробы и без записи кэша.
     #[test]
     fn only_session_start_probes() {
         let d = dir("probe");

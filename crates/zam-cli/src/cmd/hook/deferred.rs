@@ -659,7 +659,8 @@ fn unit_tokens(q: &[Item], u: &Unit, text: &str) -> Vec<(Timestamp, TokenLine)> 
 /// и записи; `None` — запись не в этой выдаче (остаётся). `cut` (`prompt`) — первую запись больше
 /// всего бюджета выдать началом, после не вошедшей записи ждут и все следующие (порядок времени);
 /// без него (вставка §4.3, порядок ценности) не вошедшая запись ждёт целиком, а следующие, что
-/// помещаются, выдаются.
+/// помещаются, выдаются; сводка файлов, стоящая за ней, собирается заново без неё (хвост M8.10
+/// T9 N1).
 fn pick<K: Ord>(
     q: &[Item],
     known: &HashSet<String>,
@@ -673,15 +674,26 @@ fn pick<K: Ord>(
         .collect();
     keyed.sort_by(|a, b| a.0.cmp(&b.0));
     let order: Vec<usize> = keyed.into_iter().map(|(_, i)| i).collect();
-    let mut units: Vec<Unit> = order.iter().map(|&i| Unit::one(q, i)).collect();
-    let mut texts = sift(&units, known);
-    let files: Vec<usize> = (0..units.len())
-        .filter(|&u| units[u].is_file(q) && !texts[u].is_empty())
-        .collect();
-    if files.len() > FILES_SUMMARY_FROM {
-        units = summarize(q, units, &texts, &files, known);
-        texts = sift(&units, known);
-    }
+    // части без записей `skip` (не вошедших во вставку): фильтры, сводка файлов, снова фильтры
+    let build = |skip: &HashSet<usize>| -> (Vec<Unit>, Vec<String>) {
+        let units: Vec<Unit> = order
+            .iter()
+            .filter(|&&i| !skip.contains(&i))
+            .map(|&i| Unit::one(q, i))
+            .collect();
+        let texts = sift(&units, known);
+        let files: Vec<usize> = (0..units.len())
+            .filter(|&u| units[u].is_file(q) && !texts[u].is_empty())
+            .collect();
+        if files.len() <= FILES_SUMMARY_FROM {
+            return (units, texts);
+        }
+        let units = summarize(q, units, &texts, &files, known);
+        let texts = sift(&units, known);
+        (units, texts)
+    };
+    let mut skip: HashSet<usize> = HashSet::new();
+    let (mut units, mut texts) = build(&skip);
     let mut parts: Vec<String> = Vec::new();
     let mut used = 0usize;
     let mut p = Picked::default();
@@ -696,8 +708,16 @@ fn pick<K: Ord>(
                 // вставка (§4.3): не вошедшая часть ждёт целиком, следующие идут без неё —
                 // фильтры пересчитываются: её строки и ссылки агенту не выданы (review T9
                 // Minor 1); тексты прежних частей от следующих не зависят
-                units.remove(n);
-                texts = sift(&units, known);
+                skip.extend(units[n].items.iter().copied());
+                if units[n..].iter().any(|u| u.summary) {
+                    // сводка файлов ещё впереди: её строка не повторяла ссылок этой части —
+                    // пересборка без неё, сводка их несёт (хвост M8.10 T9 N1); части до `n` —
+                    // те же (сводка стоит на месте первой непустой записи `file`)
+                    (units, texts) = build(&skip);
+                } else {
+                    units.remove(n);
+                    texts = sift(&units, known);
+                }
                 continue;
             }
             // запись больше всего бюджета (старый сервер не уложил) — её начало, иначе она не
@@ -1864,6 +1884,58 @@ mod tests {
         assert_eq!(q[0].class(), Class::Digest);
         let t = std::fs::read_to_string(cache::tokens_path(&e, "s")).unwrap();
         assert_eq!(t.trim(), r#"{"e":"post_tool_local","t":9}"#);
+    }
+
+    /// Хвост M8.10 T9 N1: часть перед сводкой файлов не вошла во вставку — сводка собирается без
+    /// неё и несёт ссылку, которую до того «выдавала» эта часть (и файл, чья строка из-за неё
+    /// была снята фильтром); ошибка ждёт целиком и выдаётся потом без строки с уже выданной
+    /// ссылкой.
+    #[test]
+    fn inject_summary_rebuilt_without_skipped_part() {
+        let _g = serial();
+        let e = env("inject-summary", Kind::PostTool);
+        let x = rf('i', 1);
+        let r = |n: u32| rf('i', n);
+        // ошибка (ранг 0) — 456 байт, больше бюджета 400
+        let big = format!("ZeroAIMemory: ошибка {x}\n{}", "д".repeat(200));
+        assert_eq!(big.len(), 456);
+        put(&e, Class::Error, Some("Bash:big"), &big);
+        // a.rs — только ссылка `x` (за ошибкой её строка снята бы фильтром), b–e.rs — r2–r5
+        put(
+            &e,
+            Class::File,
+            Some("a.rs"),
+            &format!("ZeroAIMemory: о файле a.rs в памяти: Ловушка [gotcha] {x}"),
+        );
+        for (n, f) in ["b.rs", "c.rs", "d.rs", "e.rs"].into_iter().enumerate() {
+            put(
+                &e,
+                Class::File,
+                Some(f),
+                &format!(
+                    "ZeroAIMemory: о файле {f} в памяти: Своё [note] {}",
+                    r(n as u32 + 2)
+                ),
+            );
+        }
+        let summary = format!(
+            "ZeroAIMemory: о файлах a.rs, b.rs, c.rs и ещё 2 в памяти: {x} {} {} {} {}",
+            r(2),
+            r(3),
+            r(4),
+            r(5)
+        );
+        assert_eq!(take_for_inject(&e, Some("s"), &Output::Empty, 400), summary);
+        let q = queue(&e);
+        assert_eq!(q.len(), 1, "{q:?}");
+        assert_eq!(q[0].text, big);
+        assert!(read_ids(&e, "s").contains(&x));
+        // бюджет шире — ошибка без строки с выданной ссылкой
+        assert_eq!(
+            take_for_inject(&e, Some("s"), &Output::Empty, 3000),
+            "д".repeat(200)
+        );
+        assert!(queue(&e).is_empty());
     }
 
     /// Review T9 Minor 2: сессия сжата, пакет восстановления не выдан — вставка выдаёт только свой
