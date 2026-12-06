@@ -9,9 +9,11 @@
 //! ([`super::refs::ref_path`]), в `data.refs.files` — тот же путь. Текст — из `--body-file`
 //! или stdin (если stdin не терминал). Успех → `<id>@<rev>`.
 //!
-//! Тело `zam log` и `zam write` (M8.10 §17.6в п. 2): испорченное кодировкой конвейера (только
-//! ASCII, серии «??», а в аргументах кириллица — [`mangled_body`]) — отказ, код 6; у insight
-//! видов [`BODY_REQUIRED_KINDS`] пустое тело — отказ ([`EMPTY_BODY`]).
+//! Тело записи (M8.10 §17.6в п. 2): испорченное кодировкой конвейера ([`mangled_body`]) — отказ,
+//! код 6, во всех командах с телом из stdin или файла ([`read_body`]: `zam log`, `zam task new`,
+//! `zam question ask`, `zam insight supersede|append`, `zam idea new|review`, `zam cache put`,
+//! `zam release add`; `zam write` и `zam report` читают сами и зовут [`check_mangled`]); у
+//! insight видов [`BODY_REQUIRED_KINDS`] пустое тело — отказ ([`EMPTY_BODY`]).
 //!
 //! `zam log term --title T --definition D [--alias A]… [--code C]… [--not-to-confuse N]…
 //! [--area A] [--solution GUID] [--key K] [--body-file F | stdin]` — термин словаря
@@ -112,31 +114,58 @@ pub const EMPTY_BODY: &str = "пустое тело: передайте --body-f
 /// без текста бесполезен. У `decision` суть — в `data.decision`, тело необязательно.
 pub const BODY_REQUIRED_KINDS: [&str; 4] = ["failure", "gotcha", "discovery", "experiment"];
 
-/// Серий «??» в теле, с которых оно считается испорченным кодировкой (M8.10 §17.6в п. 2).
-const MANGLED_RUNS: usize = 3;
+/// Наименьшая длина серии `?`, которая считается словом без кириллицы: `??` бывает в коде
+/// (`a ?? b`, `x ??= y` в C#, JS, PHP) и в английском тексте, `???` — почти только на месте слова.
+const MANGLED_WORD_LEN: usize = 3;
+/// Слов-серий ([`MANGLED_WORD_LEN`]) в теле, с которых оно испорчено, если в аргументах команды
+/// есть кириллица.
+const MANGLED_WORDS: usize = 2;
+/// То же без кириллицы в аргументах (`zam insight append`, `zam report` без `--title`): признак
+/// слабее — нужно больше слов.
+const MANGLED_WORDS_ALONE: usize = 5;
+/// Наименьшая доля `?` среди непробельных символов тела, %: английский текст с цитатой
+/// испорченного вывода консоли (`C:\Users\????\…`) испорченным не считается.
+const MANGLED_SHARE_PCT: usize = 25;
 
-/// Число серий из двух и более `?` подряд.
-fn question_runs(text: &str) -> usize {
-    let (mut runs, mut len) = (0, 0usize);
-    for c in text.chars().chain(std::iter::once('\0')) {
+/// Слов-серий `?` ([`MANGLED_WORD_LEN`] и длиннее), знаков `?` и непробельных символов в `text`.
+fn question_stats(text: &str) -> (usize, usize, usize) {
+    let (mut words, mut marks, mut visible, mut len) = (0, 0, 0, 0usize);
+    for c in text.chars().chain(std::iter::once(' ')) {
         if c == '?' {
             len += 1;
-            continue;
+            marks += 1;
+        } else {
+            if len >= MANGLED_WORD_LEN {
+                words += 1;
+            }
+            len = 0;
         }
-        if len >= 2 {
-            runs += 1;
+        if !c.is_whitespace() {
+            visible += 1;
         }
-        len = 0;
     }
-    runs
+    (words, marks, visible)
 }
 
 /// Тело испорчено кодировкой конвейера (M8.10 §17.6в п. 2: PowerShell 5.1 без `$OutputEncoding`
-/// заменяет кириллицу stdin на `?`): в теле нет символов вне ASCII, есть не меньше
-/// [`MANGLED_RUNS`] серий «??», а в аргументах команды (заголовок, флаги — они приходят в
-/// UTF-16 мимо конвейера) есть не-ASCII — `args_non_ascii`.
+/// заменяет кириллицу stdin на `?`): в теле нет символов вне ASCII, `?` — не меньше
+/// [`MANGLED_SHARE_PCT`] % непробельных символов, и слов-серий `???` не меньше
+/// [`MANGLED_WORDS`], когда в аргументах команды (заголовок, флаги — они приходят в UTF-16 мимо
+/// конвейера) есть не-ASCII (`args_non_ascii`), иначе — не меньше [`MANGLED_WORDS_ALONE`].
+/// Серии `??` (код C#/JS, английский текст) не считаются **[решение исполнителя M8.10, раунд
+/// правок 1]**: спецификация считала серии от двух `?`, и тело из кода с `??` при русском
+/// заголовке получало отказ.
 pub fn mangled_body(body: &str, args_non_ascii: bool) -> bool {
-    args_non_ascii && body.is_ascii() && question_runs(body) >= MANGLED_RUNS
+    if !body.is_ascii() {
+        return false;
+    }
+    let (words, marks, visible) = question_stats(body);
+    let need = if args_non_ascii {
+        MANGLED_WORDS
+    } else {
+        MANGLED_WORDS_ALONE
+    };
+    words >= need && marks * 100 >= visible * MANGLED_SHARE_PCT
 }
 
 /// В аргументах процесса (кроме имени программы) есть символ вне ASCII.
@@ -148,8 +177,9 @@ fn args_non_ascii() -> bool {
 
 /// Отказ на тело, испорченное кодировкой ([`mangled_body`]; M8.10 §17.6в п. 2), код 6: тело из
 /// stdin — совет `$OutputEncoding` или файл флагом `flag` (`--body-file`, у `zam write` —
-/// `--file`); из файла `file` — пересохранить файл в UTF-8 **[решение исполнителя M8.10]**:
-/// спецификация даёт текст для stdin, совет «передайте файл» тому, кто его передал, не поможет.
+/// `--file`); из файла `file` — записать файл заново в UTF-8: кириллица в нём уже заменена на `?`
+/// **[решение исполнителя M8.10]**: спецификация даёт текст для stdin, совет «передайте файл»
+/// тому, кто его передал, не поможет.
 /// Код 6 («неверный ввод»), а не 2 из спецификации: 2 у `zam` — «сервер недоступен»
 /// **[решение исполнителя M8.10]**.
 pub fn check_mangled(body: &str, file: Option<&Path>, flag: &str) -> Result<(), CliError> {
@@ -163,11 +193,20 @@ pub fn check_mangled(body: &str, file: Option<&Path>, flag: &str) -> Result<(), 
              `{flag}`"
         ),
         Some(p) => format!(
-            "тело из {} пришло без кириллицы (вместо неё „??“): файл сохранён не в UTF-8 — \
-             пересохраните его в UTF-8",
+            "тело из {} без кириллицы (вместо неё „??“): текст в файле уже испорчен — запишите \
+             файл заново в UTF-8",
             p.display()
         ),
     }))
+}
+
+/// Тело записи из файла `file` или stdin ([`read_text`]) с отказом на испорченное кодировкой
+/// ([`check_mangled`]; `flag` — флаг файла команды для совета): одна точка для всех команд с
+/// телом (M8.10 §17.6в п. 2, раунд правок 1).
+pub fn read_body(file: Option<&Path>, flag: &str) -> Result<String, CliError> {
+    let text = read_text(file)?;
+    check_mangled(&text, file, flag)?;
+    Ok(text)
 }
 
 /// Отказ на пустое тело ([`EMPTY_BODY`], код 6; M8.10 §17.6в п. 2).
@@ -225,8 +264,7 @@ pub fn changelog(ctx: &Ctx, o: &Changelog) -> Result<(), CliError> {
         );
     }
     let guid = solution_guid(ctx, o.solution)?;
-    let body = read_text(o.body_file)?;
-    check_mangled(&body, o.body_file, "--body-file")?;
+    let body = read_body(o.body_file, "--body-file")?;
     let mut req = json!({ "kind": "changelog", "title": o.title, "body": body, "data": data });
     if let Some(r) = refs {
         req["refs"] = r;
@@ -277,8 +315,7 @@ fn explain_term_conflict(e: CliError) -> CliError {
 /// `zam log term`.
 pub fn term(ctx: &Ctx, o: &Term) -> Result<(), CliError> {
     let guid = solution_guid(ctx, o.solution)?;
-    let body = read_text(o.body_file)?;
-    check_mangled(&body, o.body_file, "--body-file")?;
+    let body = read_body(o.body_file, "--body-file")?;
     let req = term_body(o, &body);
     post_entry(ctx, &guid, &req, o.key, o.area).map_err(explain_term_conflict)
 }
@@ -287,19 +324,30 @@ pub fn term(ctx: &Ctx, o: &Term) -> Result<(), CliError> {
 mod tests {
     use super::*;
 
-    /// M8.10 §17.6в п. 2: серии «??» считаются по два и более `?` подряд; испорченное тело —
-    /// только ASCII, не меньше 3 серий и не-ASCII в аргументах; кириллица в теле или одна-две
-    /// серии — не испорченное; пустое тело — отказ [`EMPTY_BODY`].
+    /// M8.10 §17.6в п. 2 (раунд правок 1): слово — серия от трёх `?`; испорченное тело —
+    /// только ASCII, `?` не меньше четверти непробельных и слов не меньше 2 при кириллице в
+    /// аргументах (без неё — 5); кириллица в теле, код с `??`, английский текст и цитата
+    /// испорченного пути — не испорченное; пустое тело — отказ [`EMPTY_BODY`].
     #[test]
     fn mangled_and_empty_body() {
-        assert_eq!(question_runs("?? ? ???? a?b ??"), 3);
-        assert_eq!(question_runs("Why? What?"), 0);
+        assert_eq!(question_stats("?? ? ???? a?b ???"), (2, 11, 13));
+        assert_eq!(question_stats("Why? What?").0, 0);
         let pwsh = "## ?????? ??????\n\n???? ?? ?????? CRLF.\n";
         assert!(mangled_body(pwsh, true));
-        assert!(!mangled_body(pwsh, false));
-        assert!(!mangled_body("Why?? It failed?? Twice??", false));
+        assert!(
+            !mangled_body(pwsh, false),
+            "4 слова без кириллицы в аргументах — мало"
+        );
+        let long = "???????? ?????? ?? ????????? ????? ???????? ????? CRLF.\n";
+        assert!(mangled_body(long, false));
+        assert!(!mangled_body("Why?? It failed?? Twice??", true));
         assert!(!mangled_body("Почему?? ?? ??", true));
         assert!(!mangled_body("Why?? It failed. Retry with -v??", true));
+        let code = "var name = user?.Name ?? \"guest\";\nopts ??= new Options();\nreturn a ?? b;\n";
+        assert!(!mangled_body(code, true));
+        let quote = "Python failed: C:\\Users\\????????\\AppData\\python.exe not found, see \
+                     ??????? in the log of the installer run on the build agent.\n";
+        assert!(!mangled_body(quote, true));
         assert!(
             require_body(" \n\t")
                 .is_err_and(|e| e.code == crate::client::EXIT_INPUT && e.msg == EMPTY_BODY)

@@ -22,7 +22,7 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
-use super::log::read_text;
+use super::log::read_body;
 use super::{
     Ctx, LIST_LIMIT_MAX, Paging, agent_time, emit, emit_json, has_feature, list_entries,
     post_entry, solution_guid,
@@ -353,7 +353,7 @@ pub fn new(ctx: &Ctx, o: &New) -> Result<(), CliError> {
     } else {
         solution_guid(ctx, o.solution)?
     };
-    let body = read_text(o.body_file)?;
+    let body = read_body(o.body_file, "--body-file")?;
     let req = json!({ "kind": "task", "title": o.title, "body": body, "data": new_data(o) });
     post_entry(ctx, &space, &req, o.key, o.area)
 }

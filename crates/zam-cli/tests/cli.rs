@@ -18,6 +18,11 @@ const NOTE: &str =
     "certainty: hypothesis (умолчание агента; проверено — --certainty theorem и доказательство)";
 /// Тело, которое PowerShell 5.1 без `$OutputEncoding` передаёт вместо кириллицы.
 const MANGLED: &str = "## ?????? ??????\n\n???? ?? ?????? CRLF ? shebang.\n";
+/// Длинное испорченное тело: его узнают и без кириллицы в аргументах (`zam insight append`).
+const MANGLED_LONG: &str =
+    "## ???????? ??????\n\n???????? ?????? ?? ????????? ????? ???????? ????? CRLF.\n";
+/// GUID решения для команд с `--solution`.
+const SOL: &str = "0192f1c4-7a1e-7c3b-9a55-2b1f6f0d9e5a";
 
 /// Заглушка записи журнала: `POST …/entries` — 201 с записью [`ID`] (`certainty: hypothesis`).
 fn entry_stub() -> (String, common::Seen) {
@@ -66,9 +71,9 @@ fn log_args<'a>(kind: &'a str, extra: &[&'a str]) -> Vec<&'a str> {
     a
 }
 
-/// M8.10 §17.6в п. 2: тело только из ASCII с сериями «??», а в заголовке кириллица — отказ, код
-/// 6, до запроса: из stdin — совет `$OutputEncoding` или `--body-file`, из файла — пересохранить
-/// его в UTF-8; то же у `zam log changelog` и `zam write` (флаг файла — `--file`).
+/// M8.10 §17.6в п. 2: тело только из ASCII с сериями «???», а в заголовке кириллица — отказ,
+/// код 6, до запроса: из stdin — совет `$OutputEncoding` или `--body-file`, из файла — записать
+/// его заново в UTF-8; то же у `zam log changelog` и `zam write` (флаг файла — `--file`).
 #[test]
 fn log_refuses_question_marks_body() {
     let (url, seen) = entry_stub();
@@ -93,8 +98,11 @@ fn log_refuses_question_marks_body() {
         b"",
     );
     assert_eq!(o.status.code(), Some(6), "{}", err(&o));
-    assert!(err(&o).contains("пересохраните его в UTF-8"), "{}", err(&o));
-    let sol = "0192f1c4-7a1e-7c3b-9a55-2b1f6f0d9e5a";
+    assert!(
+        err(&o).contains("запишите файл заново в UTF-8"),
+        "{}",
+        err(&o)
+    );
     let o = zam(
         &url,
         &d,
@@ -106,7 +114,7 @@ fn log_refuses_question_marks_body() {
             "--title",
             "Починка сборки",
             "--solution",
-            sol,
+            SOL,
         ],
         MANGLED.as_bytes(),
     );
@@ -270,4 +278,180 @@ fn read_bare_id_falls_back_to_entry() {
     let s = seen.lock().unwrap();
     assert_eq!(s.len(), before + 1, "{s:?}");
     assert!(!s[before].1.ends_with("/read"), "{s:?}");
+}
+
+/// Отказ на испорченное тело: код 6, текст про кириллицу, без запросов к серверу.
+fn assert_mangled(o: &Output, seen: &common::Seen, what: &str, text: &str) {
+    assert_eq!(o.status.code(), Some(6), "{what}: {}", err(o));
+    assert!(err(o).contains(text), "{what}: {}", err(o));
+    assert!(err(o).contains("без кириллицы"), "{what}: {}", err(o));
+    let s = seen.lock().unwrap();
+    assert!(s.is_empty(), "{what}: {s:?}");
+}
+
+/// M8.10 §17.6в п. 2, раунд правок 1: проверка испорченного тела — во всех командах, где тело
+/// приходит из stdin или файла: `task new`, `question ask`, `insight supersede`, `insight
+/// append` (без кириллицы в аргументах — длинное тело), `idea new --file`, `idea review
+/// --summary-file`, `report`, `cache put`, `release add --notes-file`; до запроса к серверу.
+#[test]
+fn every_body_command_refuses_mangled_body() {
+    let (url, seen) = entry_stub();
+    let d = common::sandbox("cli", "mangled-everywhere");
+    let f = d.join("body.md");
+    std::fs::write(&f, MANGLED).unwrap();
+    let long = d.join("long.md");
+    std::fs::write(&long, MANGLED_LONG).unwrap();
+    let (f, long) = (f.to_str().unwrap(), long.to_str().unwrap());
+    let (idea, source) = (format!("w:{ID}"), format!("n:{ID}"));
+    let stdin_text = "или передайте файл `--body-file`";
+    let file_text = "запишите файл заново в UTF-8";
+    let cases: [(&str, Vec<&str>, &[u8], &str); 10] = [
+        (
+            "task new",
+            vec!["task", "new", "--title", "Сборка", "--solution", SOL],
+            MANGLED.as_bytes(),
+            stdin_text,
+        ),
+        (
+            "question ask",
+            vec![
+                "question",
+                "ask",
+                "--title",
+                "Какой путь?",
+                "--solution",
+                SOL,
+            ],
+            MANGLED.as_bytes(),
+            stdin_text,
+        ),
+        (
+            "insight supersede",
+            vec![
+                "insight",
+                "supersede",
+                ID,
+                "--kind",
+                "gotcha",
+                "--title",
+                "Сборка документа",
+                "--body-file",
+                f,
+            ],
+            b"",
+            file_text,
+        ),
+        (
+            "insight append",
+            vec!["insight", "append", ID],
+            MANGLED_LONG.as_bytes(),
+            stdin_text,
+        ),
+        (
+            "insight append --body-file",
+            vec!["insight", "append", ID, "--body-file", long],
+            b"",
+            file_text,
+        ),
+        (
+            "idea new --file",
+            vec![
+                "idea", "new", "Идея", "--file", f, "--origin", "agent", "--global",
+            ],
+            b"",
+            file_text,
+        ),
+        (
+            "idea review --summary-file",
+            vec!["idea", "review", &idea, "--decline", "--summary-file", long],
+            b"",
+            file_text,
+        ),
+        (
+            "report",
+            vec!["report", f, "--title", "Отчёт о сборке", "--solution", SOL],
+            b"",
+            file_text,
+        ),
+        (
+            "cache put",
+            vec![
+                "cache",
+                "put",
+                "--query",
+                "Как собрать документ",
+                "--sources",
+                &source,
+            ],
+            MANGLED.as_bytes(),
+            "или передайте файл `--file`",
+        ),
+        (
+            "release add --notes-file",
+            vec![
+                "release",
+                "add",
+                "1.2.0",
+                "--notes-file",
+                long,
+                "--solution",
+                SOL,
+            ],
+            b"",
+            file_text,
+        ),
+    ];
+    for (what, args, stdin, text) in cases {
+        let o = zam(&url, &d, &args, stdin);
+        assert_mangled(&o, &seen, what, text);
+    }
+}
+
+/// M8.10 §17.6в п. 2, раунд правок 1: код с `??` и `??=` (C#, JS) при русском заголовке — не
+/// испорченное тело: серии из двух `?` не считаются, запись уходит как есть.
+#[test]
+fn log_accepts_code_body_with_null_coalescing() {
+    let (url, seen) = entry_stub();
+    let d = common::sandbox("cli", "code-questions");
+    let body = "```cs\nvar name = user?.Name ?? \"guest\";\ncache ??= new();\n\
+                var x = a ?? b ?? c;\n```\n";
+    let o = zam(&url, &d, &log_args("gotcha", &[]), body.as_bytes());
+    assert!(o.status.success(), "{}", err(&o));
+    let s = seen.lock().unwrap();
+    assert_eq!(s.len(), 1, "{s:?}");
+    assert_eq!(s[0].2["body"], body);
+}
+
+/// M8.10 §17.6в п. 4, раунд правок 1: предупреждения ответа записи (`warnings`) — строками
+/// «предупреждение: …» в stderr после строки записи; с `--json` — только в JSON.
+#[test]
+fn log_prints_entry_warnings() {
+    let warning = "trigger_too_broad: python — ловит любую команду программы";
+    let (url, _seen) = common::stub_body(Arc::new(move |_: &str, _: &str, _: usize, _: &Value| {
+        let e = json!({
+            "id": ID, "rev": 1, "kind": "insight", "certainty": "hypothesis",
+            "warnings": [warning],
+        });
+        (201, e.to_string(), Duration::ZERO)
+    }));
+    let d = common::sandbox("cli", "entry-warnings");
+    let args = log_args("gotcha", &["--trigger", "command_regex:python"]);
+    let o = zam(&url, &d, &args, "Разбор: CRLF ломает shebang.\n".as_bytes());
+    assert!(o.status.success(), "{}", err(&o));
+    assert_eq!(String::from_utf8_lossy(&o.stdout), format!("{ID}@1\n"));
+    assert!(
+        err(&o).contains(&format!("предупреждение: {warning}\n")),
+        "{}",
+        err(&o)
+    );
+    let mut args = args;
+    args.push("--json");
+    let o = zam(&url, &d, &args, "Разбор: CRLF ломает shebang.\n".as_bytes());
+    assert!(o.status.success(), "{}", err(&o));
+    assert!(!err(&o).contains("предупреждение:"), "{}", err(&o));
+    assert!(
+        String::from_utf8_lossy(&o.stdout).contains("trigger_too_broad"),
+        "{}",
+        String::from_utf8_lossy(&o.stdout)
+    );
 }

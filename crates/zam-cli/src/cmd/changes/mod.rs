@@ -19,7 +19,9 @@
 //! - **Журнал изменений** ([`changelog_path`], M8.10 §17.6в п. 3): путь `--write <файл>` внутри
 //!   корня запоминается в `.zeroaimemory/config.toml` проекта (`[changes] file`, от корня,
 //!   [`remember_file`]); без пути — запомненный журнал, иначе `CHANGELOG.md` корня. По нему же
-//!   сверяет метки строка дайджеста ([`note`]).
+//!   сверяет метки строка дайджеста ([`note`]). Запомненный путь вне проекта (`..`, абсолютный
+//!   вне корня) не берётся: `flush` без явного `--write <файл>` — отказ, код 6, хуки — как без
+//!   ключа ([`remembered_file`], раунд правок 1).
 //! - **Долг документации** ([`docs`]) — раздел «Документы к пересмотру» (`--no-docs` — без него,
 //!   `--all-docs` — и по документам-записям: планам, журналам этапов, ADR).
 //!
@@ -271,9 +273,17 @@ const CONFIG_KEY: &str = "file";
 const PROJECT_CONFIG_MAX: u64 = 1024 * 1024;
 
 /// Запомненный путь журнала изменений проекта `root` — `[changes] file` в
-/// `.zeroaimemory/config.toml` (от корня; M8.10 §17.6в п. 3, пишет [`remember_file`]). Нет
-/// файла, таблицы, ключа, значение пустое или файл не разобран — `None`.
-pub fn remembered_file(root: &Path) -> Option<String> {
+/// `.zeroaimemory/config.toml` (от корня; M8.10 §17.6в п. 3, пишет [`remember_file`]): `Ok` —
+/// путь от корня (`/`), `Err` — значение как есть, если оно ведёт вне проекта (`..`, абсолютный
+/// путь вне корня; раунд правок 1, [`inside_root`]). Нет файла, таблицы, ключа, значение пустое
+/// или файл не разобран — `None`.
+pub fn remembered_file(root: &Path) -> Option<Result<String, String>> {
+    let raw = remembered_raw(root)?;
+    Some(inside_root(root, &raw).ok_or(raw))
+}
+
+/// Значение `[changes] file` как записано (без пробелов по краям); см. [`remembered_file`].
+fn remembered_raw(root: &Path) -> Option<String> {
     let path = root.join(PROJECT_CONFIG);
     let meta = std::fs::metadata(&path).ok()?;
     if !meta.is_file() || meta.len() > PROJECT_CONFIG_MAX {
@@ -291,12 +301,40 @@ pub fn remembered_file(root: &Path) -> Option<String> {
 
 /// Журнал изменений проекта `root` для сверки меток (M8.10 §17.6в п. 3): запомненный путь
 /// ([`remembered_file`]), иначе `CHANGELOG.md` корня, если он есть; ни того, ни другого — `None`.
+/// Запомненный путь вне проекта — как будто ключа нет (хук молчит об ошибке настройки; `flush`
+/// отказывает сам, [`check_remembered`]).
 pub fn changelog_path(root: &Path) -> Option<PathBuf> {
-    if let Some(rel) = remembered_file(root) {
+    if let Some(Ok(rel)) = remembered_file(root) {
         return Some(root.join(rel));
     }
     let p = root.join(CHANGELOG_FILE);
     p.is_file().then_some(p)
+}
+
+/// Путь журнала изменений `raw` из настроек от корня `root` (`/`): относительный без `..` или
+/// абсолютный внутри корня (M8.10 §17.6в п. 3, раунд правок 1: ручное `../x.md` или чужой
+/// абсолютный путь — запись вне проекта). Иначе — `None`.
+fn inside_root(root: &Path, raw: &str) -> Option<String> {
+    let s = raw.trim().replace('\\', "/");
+    let rel = if Path::new(raw.trim()).is_absolute() || s.starts_with('/') {
+        rel_to(root, Path::new(raw.trim()))
+    } else {
+        s.trim_start_matches("./").to_string()
+    };
+    is_inside(&rel).then_some(rel)
+}
+
+/// Отказ `flush` (код 6), если запомненный путь журнала изменений ведёт вне проекта
+/// ([`remembered_file`], раунд правок 1): по нему писали бы и сверяли метки.
+fn check_remembered(root: &Path) -> Result<(), CliError> {
+    match remembered_file(root) {
+        Some(Err(raw)) => Err(CliError::input(format!(
+            "{PROJECT_CONFIG}: [{CONFIG_TABLE}] {CONFIG_KEY} = \"{raw}\" — путь вне проекта (`..` \
+             или абсолютный вне корня): журнал изменений — внутри проекта; исправьте или удалите \
+             ключ, либо передайте путь явно (--write <файл>)"
+        ))),
+        _ => Ok(()),
+    }
 }
 
 /// Текст `.zeroaimemory/config.toml` (`old`, нет — пусто) с `[changes] file = rel`: прочие
@@ -388,6 +426,10 @@ pub fn flush(ctx: &Ctx, o: &Flush) -> Result<(), CliError> {
     let guid = solution_guid(ctx, o.solution)?;
     let cwd = std::env::current_dir().unwrap_or_default();
     let root = hook::project_root(&cwd, &home_dir());
+    // запомненный путь вне проекта — отказ до запросов, если по нему писать или сверять
+    if !matches!(o.write, Some(Some(_))) {
+        check_remembered(&root)?;
+    }
     let since = resolve_since(ctx, &guid, &root, o.since)?;
     let mut q: Vec<(&str, &str)> = vec![("kind", "changelog")];
     if let Some(at) = &since.at {
@@ -510,8 +552,19 @@ pub struct Debt {
     changed: usize,
     /// Индекс ссылок не получен (ни сервер, ни кэш хуков).
     no_index: bool,
-    /// Обход и чтение документов остановлены по сроку ([`docs::SCAN_TIME`]): прочитано документов.
-    stopped: Option<usize>,
+    /// Обход или чтение документов остановлены по сроку ([`docs::SCAN_TIME`]).
+    stopped: Option<Stop>,
+}
+
+/// Остановка обхода документов по сроку (M8.10 §17.6в п. 5, раунд правок 1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stop {
+    /// Найдено документов обходом.
+    found: usize,
+    /// Прочитано из них.
+    checked: usize,
+    /// Обход каталогов закончен (срок вышел на чтении).
+    walk_done: bool,
 }
 
 /// Долг документации по записям `entries` (см. [`docs`]); `changelog` — путь журнала изменений от
@@ -535,9 +588,15 @@ fn doc_debt(
             stopped: None,
         };
     }
-    // обход и чтение документов — до срока (M8.10 §17.6в п. 5)
-    let until = std::time::Instant::now() + docs::SCAN_TIME;
-    let (files, walk_stopped) = docs::doc_files(root, records, until);
+    // обход и чтение документов — до срока (M8.10 §17.6в п. 5); обходу — до половины срока,
+    // остаток — чтению найденного: иначе обход, съевший срок, оставлял «0 файлов» (раунд правок 1)
+    let start = std::time::Instant::now();
+    let until = start + docs::SCAN_TIME;
+    // вне git — ещё и каталог журнала изменений (документы вложенного проекта, раунд правок 1)
+    let extra = is_inside(changelog)
+        .then(|| changelog.rsplit_once('/').map_or("", |(dir, _)| dir))
+        .filter(|d| !d.is_empty());
+    let (files, walk_stopped) = docs::doc_files(root, records, start + docs::SCAN_TIME / 2, extra);
     let scan = docs::scan_docs(
         root,
         &files,
@@ -548,7 +607,11 @@ fn doc_debt(
     );
     let index = super::refs::refs_index(ctx, guid, root);
     Debt {
-        stopped: (walk_stopped || scan.stopped).then_some(scan.checked),
+        stopped: (walk_stopped || scan.stopped).then_some(Stop {
+            found: files.len(),
+            checked: scan.checked,
+            walk_done: !walk_stopped,
+        }),
         files: scan.hits,
         memory: docs::memory_hits(index.as_ref(), &changed, entries),
         bare,
@@ -557,12 +620,26 @@ fn doc_debt(
     }
 }
 
-/// Строка остановки обхода документов по сроку (M8.10 §17.6в п. 5): `n` — прочитано документов.
-fn stopped_line(n: usize) -> String {
-    format!(
-        "обход документов остановлен по сроку: {n} {}",
-        zam_core::text::plural_ru(n as u64, "файл", "файла", "файлов")
-    )
+/// Строка остановки обхода документов по сроку (M8.10 §17.6в п. 5): срок вышел на чтении —
+/// «…: N файлов» (прочитано); на обходе каталогов — что обход не закончен, сколько найдено и
+/// прочитано (раунд правок 1).
+fn stopped_line(s: Stop) -> String {
+    let files = |n: usize| {
+        format!(
+            "{n} {}",
+            zam_core::text::plural_ru(n as u64, "файл", "файла", "файлов")
+        )
+    };
+    if s.walk_done {
+        format!("обход документов остановлен по сроку: {}", files(s.checked))
+    } else {
+        format!(
+            "обход документов остановлен по сроку: каталоги пройдены не все, прочитано {} из \
+             найденных {}",
+            files(s.checked),
+            s.found
+        )
+    }
 }
 
 /// `c:E1, c:E2 +N`.
@@ -658,8 +735,8 @@ impl Debt {
                 "Индекс ссылок памяти (`GET /file-refs`) не получен — записи памяти не сверены.\n",
             );
         }
-        if let Some(n) = self.stopped {
-            s.push_str(&stopped_line(n));
+        if let Some(st) = self.stopped {
+            s.push_str(&stopped_line(st));
             s.push('\n');
         }
         s
@@ -679,7 +756,8 @@ impl Debt {
             })).collect::<Vec<_>>(),
             "entries_without_files": self.bare,
             "index": !self.no_index,
-            "stopped_after": self.stopped,
+            "stopped_after": self.stopped.map(|s| s.checked),
+            "walk_complete": self.stopped.is_none_or(|s| s.walk_done),
         })
     }
 }
@@ -760,9 +838,15 @@ mod tests {
             "{r}"
         );
         assert!(r.contains("Записей без `refs.files`: 2"), "{r}");
+        assert_eq!(d.json()["walk_complete"], true);
         // M8.10 §17.6в п. 5: остановка по сроку — строка с числом прочитанных документов
+        let stop = |found, checked, walk_done| Stop {
+            found,
+            checked,
+            walk_done,
+        };
         let d = Debt {
-            stopped: Some(21),
+            stopped: Some(stop(40, 21, true)),
             ..d
         };
         let r = d.render();
@@ -771,9 +855,63 @@ mod tests {
             "{r}"
         );
         assert_eq!(d.json()["stopped_after"], 21);
+        assert_eq!(d.json()["walk_complete"], true);
         assert_eq!(
-            stopped_line(5),
+            stopped_line(stop(9, 5, true)),
             "обход документов остановлен по сроку: 5 файлов"
         );
+        // раунд правок 1: срок вышел на обходе — не «0 файлов», а что обход не закончен
+        let d = Debt {
+            stopped: Some(stop(12, 0, false)),
+            ..d
+        };
+        assert!(
+            d.render().ends_with(
+                "\nобход документов остановлен по сроку: каталоги пройдены не все, прочитано 0 \
+                 файлов из найденных 12\n"
+            ),
+            "{}",
+            d.render()
+        );
+        assert_eq!(d.json()["stopped_after"], 0);
+        assert_eq!(d.json()["walk_complete"], false);
+    }
+
+    /// M8.10 §17.6в п. 3, раунд правок 1: `[changes] file` — относительный без `..` или
+    /// абсолютный внутри корня; `../x.md` и абсолютный путь вне корня — `Err` (значение как
+    /// есть), `changelog_path` их не берёт (как будто ключа нет).
+    #[test]
+    fn remembered_file_inside_root_only() {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-tmp");
+        let root = base.join("zam-cli-changes-remembered");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".zeroaimemory")).unwrap();
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        let set = |v: &str| {
+            let t = format!("[changes]\nfile = {}\n", toml::Value::String(v.into()));
+            std::fs::write(root.join(PROJECT_CONFIG), t).unwrap();
+        };
+        assert_eq!(remembered_file(&root), None);
+        set("docs/CHANGES.md");
+        assert_eq!(remembered_file(&root), Some(Ok("docs/CHANGES.md".into())));
+        assert_eq!(changelog_path(&root), Some(root.join("docs/CHANGES.md")));
+        set("./sub\\CHANGELOG.md");
+        assert_eq!(remembered_file(&root), Some(Ok("sub/CHANGELOG.md".into())));
+        let abs_in = root.join("docs").join("CHANGES.md");
+        set(abs_in.to_str().unwrap());
+        assert_eq!(remembered_file(&root), Some(Ok("docs/CHANGES.md".into())));
+        for bad in ["../x.md", "docs/../../x.md"] {
+            set(bad);
+            assert_eq!(remembered_file(&root), Some(Err(bad.to_string())), "{bad}");
+            assert_eq!(changelog_path(&root), None, "{bad}");
+            assert!(check_remembered(&root).is_err_and(|e| e.code == crate::client::EXIT_INPUT));
+        }
+        let abs_out = base.join("elsewhere").join("CHANGELOG.md");
+        set(abs_out.to_str().unwrap());
+        assert!(matches!(remembered_file(&root), Some(Err(_))));
+        std::fs::write(root.join("CHANGELOG.md"), "# Журнал\n").unwrap();
+        assert_eq!(changelog_path(&root), Some(root.join("CHANGELOG.md")));
+        set("docs/CHANGES.md");
+        assert!(check_remembered(&root).is_ok());
     }
 }

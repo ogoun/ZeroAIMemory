@@ -1353,6 +1353,37 @@ fn post_tool_codex_exit_zero_ok() {
     );
 }
 
+/// M8.10 §17.6в п. 1, раунд правок 1: строки команды с `tool_use_id` нет в журнале Codex (и после
+/// повтора) — команда успешна, как прежде, а в `hooks.log` — строка «код выхода Codex не найден в
+/// журнале сессии (tool_use_id …)».
+#[test]
+fn post_tool_codex_exit_code_missing_logged() {
+    let _g = serial();
+    let p = Proj::new("post-codex-0174-missing", DEAD, "zam_x");
+    write_cache(&p, DEAD);
+    let mut ev = codex_0174_ev(&p, "post-tool-bash-fail.json");
+    let id = "exec-00000000-0000-4000-8000-000000000000";
+    ev["tool_use_id"] = json!(id);
+    empty(
+        &p.hook_content(DEAD, "post-tool", "codex", ev.to_string().as_bytes())
+            .0,
+    );
+    let log = p.log();
+    assert!(
+        log.contains(&format!(
+            "код выхода Codex не найден в журнале сессии (tool_use_id {id}) — команда считается \
+             успешной"
+        )),
+        "{log}"
+    );
+    let e = events(&p, CODEX_0174_SESSION);
+    assert_eq!(e.len(), 1, "{e:?}");
+    assert_eq!(
+        (e[0]["ev"].as_str(), e[0]["ok"].as_bool()),
+        (Some("cmd"), Some(true))
+    );
+}
+
 /// `checkpoint`: напоминание одно за сессию и только после правок без записи в память;
 /// `stop_hook_active` — тишина; запись через `zam` в сессии хуков снимает напоминание.
 #[test]

@@ -7,9 +7,10 @@
 //!   по рабочему каталогу **[решение исполнителя M8.5]**: документы [`DOC_EXTS`] из
 //!   `git ls-files --cached --others --exclude-standard` (исключения `.gitignore`); вне git — файлы
 //!   корня и каталог `docs/` без `.git`, `.zeroaimemory`, `target`, `node_modules`, `dist`,
-//!   `build` и скрытых (M8.10 §17.6в п. 5, [`walk`]). Обход и чтение — до [`SCAN_TIME`], дальше —
-//!   без ошибки, с числом прочитанных документов. Файл больше [`DOC_MAX`] байт, сам журнал
-//!   изменений и `.zeroaimemory/` — мимо.
+//!   `build` и скрытых (M8.10 §17.6в п. 5, [`walk`]), а также каталог журнала изменений проекта —
+//!   так же (раунд правок 1: документы вложенного проекта). Обход — до половины [`SCAN_TIME`],
+//!   чтение — до его конца; дальше — без ошибки, с числом прочитанных документов. Файл больше
+//!   [`DOC_MAX`] байт, сам журнал изменений и `.zeroaimemory/` — мимо.
 //!   Документы-записи своего времени ([`is_record`]: имя с даты или номера — планы, журналы
 //!   этапов, исследования, ADR; `CHANGELOG`, `HISTORY`, `NEWS`, `RELEASES`) задним числом не
 //!   правят — по умолчанию мимо (`--all-docs` — и они) **[решение исполнителя M8.5]**.
@@ -255,9 +256,14 @@ pub fn is_record(path: &str) -> bool {
 }
 
 /// Документы проекта: относительные пути `/` (см. модуль); `records` — и документы-записи
-/// ([`is_record`]). Вне git — обход ([`walk`]) до срока `until`; второе значение — обход
-/// остановлен по сроку (список неполный).
-pub fn doc_files(root: &Path, records: bool, until: Instant) -> (Vec<String>, bool) {
+/// ([`is_record`]). Вне git — обход ([`walk`]) до срока `until`, `extra` — ещё каталог журнала
+/// изменений (от корня, `/`); второе значение — обход остановлен по сроку (список неполный).
+pub fn doc_files(
+    root: &Path,
+    records: bool,
+    until: Instant,
+    extra: Option<&str>,
+) -> (Vec<String>, bool) {
     let is_doc = |p: &str| {
         Path::new(p)
             .extension()
@@ -288,7 +294,7 @@ pub fn doc_files(root: &Path, records: bool, until: Instant) -> (Vec<String>, bo
                 .collect(),
             false,
         ),
-        None => walk(root, &is_doc, until),
+        None => walk(root, &is_doc, until, extra),
     };
     files.retain(|p| !p.starts_with(".zeroaimemory/") && (records || !is_record(p)));
     files.sort();
@@ -302,10 +308,27 @@ pub fn doc_files(root: &Path, records: bool, until: Instant) -> (Vec<String>, bo
 /// проекта — тысячи `.txt` на сотни МБ — читался десятки секунд). Свой разбор `.gitignore` и
 /// `.ignore` не делается: крейта `ignore` в рабочем пространстве нет **[решение исполнителя
 /// M8.10]**, по спецификации — тогда только корень и `docs/`; поэтому и `.txt` — только оттуда.
-fn walk(root: &Path, is_doc: &dyn Fn(&str) -> bool, until: Instant) -> (Vec<String>, bool) {
+/// Каталог журнала изменений `extra` (от корня; раунд правок 1, решение контроллера: у проекта
+/// вне git документы бывают в `<вложенный проект>/docs`) — как корень: его файлы и его `docs/`
+/// целиком, а сам каталог с именем `docs` — целиком; внутри `docs/` корня — уже пройден.
+fn walk(
+    root: &Path,
+    is_doc: &dyn Fn(&str) -> bool,
+    until: Instant,
+    extra: Option<&str>,
+) -> (Vec<String>, bool) {
     let mut out = Vec::new();
-    let mut stack: Vec<(PathBuf, String)> = vec![(root.to_path_buf(), String::new())];
-    while let Some((dir, prefix)) = stack.pop() {
+    // (каталог, префикс пути от корня, обходить подкаталоги целиком)
+    let mut stack: Vec<(PathBuf, String, bool)> = vec![(root.to_path_buf(), String::new(), false)];
+    let docs_prefix = format!("{DOCS_DIR}/");
+    if let Some(dir) = extra
+        .map(|d| d.trim_matches('/'))
+        .filter(|d| !d.is_empty() && *d != DOCS_DIR && !d.starts_with(&docs_prefix))
+    {
+        let full = dir.rsplit('/').next() == Some(DOCS_DIR);
+        stack.push((root.join(dir), format!("{dir}/"), full));
+    }
+    while let Some((dir, prefix, full)) = stack.pop() {
         let Ok(rd) = std::fs::read_dir(&dir) else {
             continue;
         };
@@ -322,10 +345,11 @@ fn walk(root: &Path, is_doc: &dyn Fn(&str) -> bool, until: Instant) -> (Vec<Stri
             }
             let rel = format!("{prefix}{name}");
             if t.is_dir() {
-                // в корне — только `docs/`, ниже — все, кроме скрытых и служебных
-                let wanted = !prefix.is_empty() || name == DOCS_DIR;
+                // в корне и в каталоге журнала — только `docs/`, ниже — все, кроме скрытых и
+                // служебных
+                let wanted = full || name == DOCS_DIR;
                 if wanted && !name.starts_with('.') && !SKIP_DIRS.contains(&name.as_str()) {
-                    stack.push((e.path(), format!("{rel}/")));
+                    stack.push((e.path(), format!("{rel}/"), true));
                 }
             } else if t.is_file() && is_doc(&rel) {
                 out.push(rel);
@@ -666,7 +690,7 @@ mod tests {
         }
         w("corpus/sub/c.md", text);
         w("ZeroTranslator/docs/d.md", text);
-        let (docs, stopped) = doc_files(&root, false, later());
+        let (docs, stopped) = doc_files(&root, false, later(), None);
         assert!(!stopped);
         assert_eq!(docs, ["docs/a.txt", "docs/deep/b.md", "notes.txt"]);
         let es = [entry("E1", &["crates/a/src/x.rs"])];
@@ -674,10 +698,46 @@ mod tests {
         let scan = scan_docs(&root, &docs, &changed, &es, &[], later());
         assert_eq!((scan.hits.len(), scan.checked, scan.stopped), (3, 3, false));
         // срок вышел: обход — пустой список и признак остановки, чтение — ни одного документа
-        let (none, stopped) = doc_files(&root, false, Instant::now());
+        let (none, stopped) = doc_files(&root, false, Instant::now(), None);
         assert!(none.is_empty() && stopped, "{none:?}");
         let scan = scan_docs(&root, &docs, &changed, &es, &[], Instant::now());
         assert_eq!((scan.hits.len(), scan.checked, scan.stopped), (0, 0, true));
+    }
+
+    /// M8.10 §17.6в п. 5, раунд правок 1: вне git обход идёт и по каталогу журнала изменений —
+    /// `ZeroTranslator/docs` целиком (имя `docs`); каталог с другим именем — его файлы и его
+    /// `docs/`, корпус рядом мимо; каталог внутри `docs/` корня второй раз не обходится.
+    #[test]
+    fn doc_files_outside_git_walks_changelog_dir() {
+        let root = tmp("changelog-dir");
+        let w = |p: &str| {
+            let f = root.join(p);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, "См. crates/a/src/x.rs.\n").unwrap();
+        };
+        w("docs/a.md");
+        w("ZeroTranslator/docs/d.md");
+        w("ZeroTranslator/docs/plans/p.md");
+        w("ZeroTranslator/README.md");
+        w("ZeroTranslator/corpus/part1.txt");
+        w("Other/notes.md");
+        w("Other/docs/e.md");
+        w("Other/corpus/part2.txt");
+        let docs = |extra| doc_files(&root, false, later(), extra).0;
+        assert_eq!(docs(None), ["docs/a.md"]);
+        assert_eq!(
+            docs(Some("ZeroTranslator/docs")),
+            [
+                "ZeroTranslator/docs/d.md",
+                "ZeroTranslator/docs/plans/p.md",
+                "docs/a.md"
+            ]
+        );
+        assert_eq!(
+            docs(Some("Other")),
+            ["Other/docs/e.md", "Other/notes.md", "docs/a.md"]
+        );
+        assert_eq!(docs(Some("docs")), ["docs/a.md"]);
     }
 
     /// Подставной проект без git: документы обходом, упоминания путей и символов с причинами;
@@ -708,8 +768,8 @@ mod tests {
         let (changed, _) = changed_refs(&es);
         w("docs/plans/2026-11-30-plan.md", "crates/a/src/x.rs\n");
         w("docs/adr/0001-choice.md", "crates/a/src/x.rs\n");
-        assert_eq!(doc_files(&root, true, later()).0.len(), 7);
-        let (docs, stopped) = doc_files(&root, false, later());
+        assert_eq!(doc_files(&root, true, later(), None).0.len(), 7);
+        let (docs, stopped) = doc_files(&root, false, later(), None);
         assert!(!stopped);
         assert_eq!(
             docs,

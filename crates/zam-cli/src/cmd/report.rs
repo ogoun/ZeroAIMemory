@@ -73,6 +73,8 @@ pub fn report(ctx: &Ctx, a: &ReportArgs) -> Result<(), CliError> {
             a.file.display()
         )));
     }
+    // испорченный кодировкой файл — отказ до запроса (M8.10 §17.6в п. 2, раунд правок 1)
+    super::log::check_mangled(&md, Some(&a.file), "")?;
     let title = match a.title {
         Some(t) if !t.trim().is_empty() => t.trim().to_string(),
         Some(_) => return Err(CliError::input("--title: пустой заголовок")),

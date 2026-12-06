@@ -14,7 +14,7 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
-use super::log::read_text;
+use super::log::read_body;
 use super::{Ctx, agent_time, emit, emit_json};
 use crate::client::{CliError, read_json};
 
@@ -71,7 +71,7 @@ pub struct PutOpts<'a> {
 
 /// `zam cache put`.
 pub fn put(ctx: &Ctx, o: &PutOpts) -> Result<(), CliError> {
-    let summary = read_text(o.file)?;
+    let summary = read_body(o.file, "--file")?;
     if summary.trim().is_empty() {
         return Err(CliError::input("выжимка пуста: --file или stdin"));
     }

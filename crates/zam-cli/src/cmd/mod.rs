@@ -397,6 +397,19 @@ pub fn emit(bytes: &[u8]) -> Result<(), CliError> {
     }
 }
 
+/// Предупреждения ответа записи `e` (`warnings`: `trigger_too_broad`, `term_alias`,
+/// `decision_near_axiom`, `data_not_carried` …) — строками `предупреждение: …` в stderr после
+/// строки записи (M8.10 §17.6в, раунд правок 1): агент, который пишет через `zam`, иначе их не
+/// видит. С `--json` не печатаются — они в самом JSON.
+pub fn print_warnings(e: &Value) {
+    for w in e["warnings"].as_array().into_iter().flatten() {
+        match w.as_str() {
+            Some(s) => eprintln!("предупреждение: {s}"),
+            None => eprintln!("предупреждение: {w}"),
+        }
+    }
+}
+
 /// JSON в stdout (одна структура, с отступами, перевод строки в конце).
 pub fn emit_json(v: &Value) -> Result<(), CliError> {
     let mut s = serde_json::to_string_pretty(v).unwrap_or_default();
@@ -487,7 +500,9 @@ pub fn post_entry(
     if ctx.json {
         return emit_json(&json!({ "entry": e, "created": created }));
     }
-    emit(format!("{}@{}\n", e["id"].as_str().unwrap_or("?"), e["rev"]).as_bytes())
+    emit(format!("{}@{}\n", e["id"].as_str().unwrap_or("?"), e["rev"]).as_bytes())?;
+    print_warnings(&e);
+    Ok(())
 }
 
 #[cfg(test)]

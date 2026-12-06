@@ -14,6 +14,7 @@
 //! - Пустой ввод, не-JSON, не объект — `None` (тишина).
 use std::io::Read;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
 use serde_json::Value;
 
@@ -54,6 +55,10 @@ pub struct Input {
     pub cwd: Option<PathBuf>,
     /// Весь объект (после обрезки — только спасённые поля).
     pub v: Value,
+    /// Код выхода команды Codex из журнала сессии (`post-tool`, M8.10 §17.6в п. 1): поиск — один
+    /// раз на вход, его зовут и бюджет хука, и сам хук; задано и `None` — не найден
+    /// ([`super::post_tool::codex_exit_code_retry`]).
+    pub codex_exit: OnceLock<Option<i64>>,
 }
 
 impl Input {
@@ -80,6 +85,7 @@ impl Input {
             session_id,
             cwd,
             v,
+            codex_exit: OnceLock::new(),
         })
     }
 

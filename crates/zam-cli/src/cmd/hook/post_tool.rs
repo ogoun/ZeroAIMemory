@@ -119,6 +119,10 @@ pub const CODEX_TAIL: u64 = 4 * 1024 * 1024;
 /// Первое, короткое окно [`codex_exit_code`], байт: строка команды — последняя или почти
 /// последняя в журнале, большое окно читается, только если её здесь нет.
 const CODEX_TAIL_FIRST: u64 = 256 * 1024;
+/// Пауза перед единственным повтором поиска кода выхода в журнале Codex (M8.10 §17.6в п. 1,
+/// раунд правок 1): писатель журнала мог не успеть сбросить строку команды к запуску хука.
+/// Бюджет `post-tool` — 10 с, повтор с паузой в него укладывается.
+const CODEX_RETRY: Duration = Duration::from_millis(100);
 
 /// Ошибка команды Codex (`PostToolUse`; M8.10 §17.6в п. 1):
 /// - `tool_response` — объект (или строка JSON с объектом): код выхода — `exit_code`, `exitCode`,
@@ -133,8 +137,9 @@ const CODEX_TAIL_FIRST: u64 = 256 * 1024;
 /// `Exit code N` (вместе — до [`ERROR_SCAN_MAX`] байт): тот же вид, что у
 /// `PostToolUseFailure.error` Claude Code, поэтому ожидаемый код ([`expected_exit`]: `grep`,
 /// `diff`) и тривиальная ошибка ([`trivial_error`]) узнаются тем же правилом **[решение
-/// исполнителя M8.10]**. Кода нет (не найден в журнале, ответ без кода) — ошибка только по
-/// непустому `stderr`, как прежде.
+/// исполнителя M8.10]**. Кода нет (не найден в журнале и после повтора —
+/// [`codex_exit_code_retry`], итог запомнен во входе `Input::codex_exit`, строка в `hooks.log` —
+/// [`run`]; ответ без кода) — ошибка только по непустому `stderr`, как прежде.
 fn codex_error(inp: &Input) -> Option<String> {
     let tr = inp.v.get("tool_response")?;
     let parsed;
@@ -166,7 +171,9 @@ fn codex_error(inp: &Input) -> Option<String> {
             let path = inp
                 .str("transcript_path")
                 .filter(|p| !p.is_empty() && bash)?;
-            codex_exit_code(Path::new(path), inp.str("tool_use_id")?)
+            let id = inp.str("tool_use_id")?;
+            *inp.codex_exit
+                .get_or_init(|| codex_exit_code_retry(Path::new(path), id, CODEX_RETRY))
         });
     match code {
         Some(0) => None,
@@ -241,8 +248,29 @@ pub fn codex_exit_code(transcript: &Path, id: &str) -> Option<i64> {
     None
 }
 
+/// [`codex_exit_code`] с одним повтором после паузы `pause`, если журнал есть, а строки команды в
+/// нём нет (M8.10 §17.6в п. 1, раунд правок 1: гонка с писателем журнала Codex).
+pub fn codex_exit_code_retry(transcript: &Path, id: &str, pause: Duration) -> Option<i64> {
+    let code = codex_exit_code(transcript, id);
+    if code.is_some() || !transcript.is_file() {
+        return code;
+    }
+    std::thread::sleep(pause);
+    codex_exit_code(transcript, id)
+}
+
 pub fn run(env: &Env, inp: &Input, s: &Settings) -> Output {
-    match error_text(inp, env.agent) {
+    let error = error_text(inp, env.agent);
+    // код выхода Codex не нашёлся и после повтора — команда считается успешной; строка в журнал
+    // хуков делает долю таких команд измеримой (M8.10 §17.6в п. 1, раунд правок 1)
+    if inp.codex_exit.get() == Some(&None) {
+        env.log(&format!(
+            "код выхода Codex не найден в журнале сессии (tool_use_id {}) — команда считается \
+             успешной",
+            inp.str("tool_use_id").unwrap_or("?")
+        ));
+    }
+    match error {
         // ожидаемый ненулевой код (M7.1 §4.6 п. 1) — исход команды, а не сбой
         Some(error) if command_of(inp).is_some_and(|c| expected_exit(&c, &error)) => {
             success(env, inp, s)
@@ -1453,6 +1481,40 @@ mod tests {
             None
         );
         assert_eq!(codex_exit_code(&t.with_extension("missing"), fail), None);
+    }
+
+    /// M8.10 §17.6в п. 1, раунд правок 1: строки команды нет в журнале — один повтор после паузы
+    /// (нет журнала — без паузы); итог запомнен во входе: бюджет хука и сам хук ищут один раз,
+    /// `codex_exit == Some(None)` — признак строки в `hooks.log`.
+    #[test]
+    fn codex_exit_code_retry_once_and_memoized() {
+        let t = Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/codex-0.174/transcript.jsonl"
+        ));
+        let pause = Duration::from_millis(300);
+        let unknown = "exec-00000000-0000-4000-8000-000000000000";
+        let s = Instant::now();
+        assert_eq!(codex_exit_code_retry(t, unknown, pause), None);
+        assert!(s.elapsed() >= pause, "{:?}", s.elapsed());
+        let s = Instant::now();
+        let fail = "exec-6f1c2a9e-3b7d-4c11-9e2a-5d8f0b4c7a31";
+        assert_eq!(codex_exit_code_retry(t, fail, pause), Some(126));
+        let missing = t.with_extension("missing");
+        assert_eq!(codex_exit_code_retry(&missing, fail, pause), None);
+        assert!(s.elapsed() < pause, "{:?}", s.elapsed());
+        // вход с неизвестным id: ошибки нет, итог поиска «не найден» запомнен во входе (`OnceLock`
+        // второй раз не ищет)
+        let v = serde_json::json!({
+            "hook_event_name": "PostToolUse", "tool_name": "Bash",
+            "transcript_path": t, "tool_use_id": unknown,
+            "tool_input": {"command": "make"}, "tool_response": "error: x\n",
+        });
+        let i = inp(&v.to_string());
+        assert_eq!(i.codex_exit.get(), None);
+        assert_eq!(error_text(&i, Agent::Codex), None);
+        assert_eq!(i.codex_exit.get(), Some(&None));
+        assert_eq!(error_text(&i, Agent::Codex), None);
     }
 
     /// M8.10 §17.6в п. 1: `tool_response` Bash Codex 0.174 — простая строка вывода; код ≠ 0 из

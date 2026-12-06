@@ -308,7 +308,7 @@ mod tests {
         );
         std::fs::create_dir_all(root.join(".zeroaimemory")).unwrap();
         std::fs::write(root.join(".zeroaimemory/config.toml"), &cfg).unwrap();
-        assert_eq!(remembered_file(&root).as_deref(), Some(rel));
+        assert_eq!(remembered_file(&root), Some(Ok(rel.to_string())));
         assert_eq!(changelog_path(&root), Some(root.join(rel)));
         assert_eq!(unwritten(&items, &root), 1);
         // тот же путь — файл не меняется; не таблица `changes` — ошибка, файл не трогается

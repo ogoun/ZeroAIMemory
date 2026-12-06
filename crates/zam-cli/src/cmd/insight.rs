@@ -55,8 +55,8 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
-use super::log::read_text;
-use super::{Ctx, Paging, emit, emit_json, list_entries, solution_guid};
+use super::log::read_body;
+use super::{Ctx, Paging, emit, emit_json, list_entries, print_warnings, solution_guid};
 use crate::client::{CliError, EXIT_CONFLICT, read_json};
 use crate::target::Loc;
 
@@ -257,7 +257,7 @@ fn insight_body(f: &Fields, kind: &str) -> Result<Value, CliError> {
     let mut body = json!({
         "kind": "insight",
         "title": f.title,
-        "body": read_text(f.body_file)?,
+        "body": read_body(f.body_file, "--body-file")?,
         "data": data,
         "tags": f.tags,
         "triggers": triggers,
@@ -332,7 +332,9 @@ fn emit_entry(ctx: &Ctx, e: &Value, created: bool) -> Result<(), CliError> {
     if e["dedup"] == "degraded" {
         eprintln!("дубли проверены только по заголовку: векторный канал недоступен");
     }
-    emit(format!("{}@{}\n", e["id"].as_str().unwrap_or("?"), e["rev"]).as_bytes())
+    emit(format!("{}@{}\n", e["id"].as_str().unwrap_or("?"), e["rev"]).as_bytes())?;
+    print_warnings(e);
+    Ok(())
 }
 
 /// Новая запись insight в пространство `space` (GUID решения или `knowledge`; решение
@@ -375,12 +377,12 @@ pub fn log(ctx: &Ctx, o: &Log) -> Result<(), CliError> {
         .kind
         .ok_or_else(|| CliError::input("--kind: вид инсайта обязателен"))?;
     let mut body = insight_body(&o.fields, kind)?;
-    // тело: пустое у разборов и испорченное кодировкой — отказ до запросов (M8.10 §17.6в п. 2)
+    // пустое тело у разборов — отказ до запросов (M8.10 §17.6в п. 2); испорченное кодировкой
+    // отвергнуто при чтении ([`insight_body`] → [`read_body`])
     let text = body["body"].as_str().unwrap_or_default();
     if super::log::BODY_REQUIRED_KINDS.contains(&kind) {
         super::log::require_body(text)?;
     }
-    super::log::check_mangled(text, o.fields.body_file, "--body-file")?;
     let global = o.scope == Some("global");
     let space = if global {
         body["scope"] = json!("global");
@@ -626,7 +628,9 @@ pub fn triggers(ctx: &Ctx, id: &str, raw: &[String]) -> Result<(), CliError> {
         e["rev"]
     );
     out.push_str(&trigger_lines(&e));
-    emit(out.as_bytes())
+    emit(out.as_bytes())?;
+    print_warnings(&e);
+    Ok(())
 }
 
 /// `zam insight supersede <id>`: новая запись замещает старую (вид — у старой, если не задан).
@@ -670,7 +674,9 @@ pub fn supersede(ctx: &Ctx, id: &str, f: &Fields, rev: Option<i64>) -> Result<()
                 v["entry"]["rev"]
             )
             .as_bytes(),
-        )
+        )?;
+        print_warnings(&v["entry"]);
+        Ok(())
     })
 }
 
@@ -792,7 +798,7 @@ pub fn append(
     by: Option<&str>,
 ) -> Result<(), CliError> {
     let id = crate::target::bare_entry_id(id);
-    let text = read_text(body_file)?;
+    let text = read_body(body_file, "--body-file")?;
     if text.trim().is_empty() {
         return Err(CliError::input(
             "нечего дописывать: текст из --body-file или stdin",
