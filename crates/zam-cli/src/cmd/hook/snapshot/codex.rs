@@ -17,6 +17,10 @@
 //! - каталог путей патча — `cwd` последнего `turn_context` в окне, иначе `session_meta.payload.cwd`,
 //!   иначе корень решения.
 //!
+//! Сверка с живым журналом (M8.10 §17.7 п. 2) — тест `tests::live_journal` с `#[ignore]`: путь
+//! `rollout-*.jsonl` — в `ZAM_LIVE_CODEX_JOURNAL`, печатает виды строк и числа журнала, адаптера
+//! и снимка хука.
+//!
 //! Режим субагента (M8.8, журнал субагента — свой файл `rollout-*.jsonl`, путь из
 //! `agent_transcript_path` входа `SubagentStop`): сборщик итога ([`Collector`]) — каждый
 //! `function_call`/`custom_tool_call`/`local_shell_call` — действие; файлы Codex читает командами
@@ -465,4 +469,316 @@ fn exit_from_text(s: &str) -> Option<bool> {
             .or_else(|| l.strip_prefix("Process exited with code"))?;
         n.trim().parse::<i64>().ok().map(|c| c != 0)
     })
+}
+
+/// Живая сверка адаптера с журналом Codex (M8.10 §17.7 п. 2): `live_journal` с `#[ignore]`,
+/// путь `rollout-*.jsonl` — в `ZAM_LIVE_CODEX_JOURNAL`, без переменной — пропуск с сообщением.
+/// Журнал только читается, сервер не нужен; печатаются числа, виды строк и имена
+/// инструментов — без текста журнала (он в репозиторий и отчёты не копируется).
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, HashSet};
+    use std::time::Duration;
+
+    use zam_core::snapshot::SnapTrigger;
+
+    use super::super::{AgentKind, TakeOpts, take};
+    use super::*;
+
+    /// Путь к журналу `rollout-*.jsonl` живой сессии Codex.
+    const LIVE_ENV: &str = "ZAM_LIVE_CODEX_JOURNAL";
+    /// Хвост журнала у хука по умолчанию, КиБ (`hooks.snapshot_tail_kb`): модуль снимка от
+    /// остального клиента не зависит — число повторено.
+    const TAIL_KB: u32 = 2048;
+    /// Предел записи снимка, байт (`snapshot.max_bytes` сервера по умолчанию).
+    const MAX_BYTES: usize = 16 * 1024;
+
+    /// Числа по строкам журнала — разбором вида строки, без адаптера.
+    #[derive(Default)]
+    struct Raw {
+        lines: usize,
+        bad: usize,
+        /// `type` или `type/payload.type` → число строк.
+        kinds: BTreeMap<String, usize>,
+        /// `function_call:<имя>` и т. п. → число вызовов.
+        tools: BTreeMap<String, usize>,
+        session: Option<String>,
+        cwd: Option<String>,
+        cli_version: Option<String>,
+        prompts: usize,
+        compacted: usize,
+        commands: usize,
+        command_ids: HashSet<String>,
+        output_ids: HashSet<String>,
+        patches: usize,
+        /// `event_msg/exec_command_end` с полем `exit_code` — запасной источник исхода.
+        exec_end_codes: usize,
+        /// Codex 0.174 (i:01M942W6AJEK2V1TEF57KXGBBB): `event_msg/item_completed` с `item.type` —
+        /// `UserMessage` (запрос), `CommandExecution` (команда; с `exit_code`), `FileChange`.
+        item_prompts: usize,
+        item_commands: usize,
+        item_exit_codes: usize,
+        item_file_changes: usize,
+    }
+
+    impl Raw {
+        fn call(&mut self, p: &Value, cmd: Option<String>) {
+            match cmd {
+                Some(c) if c.trim_start().starts_with("apply_patch") => self.patches += 1,
+                Some(_) => {
+                    self.commands += 1;
+                    if let Some(id) = p.get("call_id").and_then(Value::as_str) {
+                        self.command_ids.insert(id.to_string());
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+
+    fn raw_counts(text: &str) -> Raw {
+        let mut r = Raw::default();
+        for line in text.lines().map(|l| l.trim_end_matches('\r')) {
+            if line.trim().is_empty() {
+                continue;
+            }
+            r.lines += 1;
+            let Ok(v) = serde_json::from_str::<Value>(line) else {
+                r.bad += 1;
+                continue;
+            };
+            let ty = v.get("type").and_then(Value::as_str).unwrap_or("?");
+            let p = v.get("payload").cloned().unwrap_or(Value::Null);
+            let pty = p.get("type").and_then(Value::as_str);
+            let item = p.pointer("/item/type").and_then(Value::as_str);
+            let key = match (pty, item) {
+                (Some(t), Some(i)) => format!("{ty}/{t}/{i}"),
+                (Some(t), None) => format!("{ty}/{t}"),
+                _ => ty.to_string(),
+            };
+            *r.kinds.entry(key).or_default() += 1;
+            let s = |k: &str| p.get(k).and_then(Value::as_str).map(str::to_string);
+            match item {
+                Some("UserMessage") => r.item_prompts += 1,
+                Some("CommandExecution") => {
+                    r.item_commands += 1;
+                    r.item_exit_codes += usize::from(p.pointer("/item/exit_code").is_some());
+                }
+                Some("FileChange") => r.item_file_changes += 1,
+                _ => {}
+            }
+            match (ty, pty) {
+                ("session_meta", _) if r.session.is_none() => {
+                    r.session = s("id");
+                    r.cwd = s("cwd");
+                    r.cli_version = s("cli_version");
+                }
+                ("event_msg", Some("user_message")) => {
+                    let m = s("message").unwrap_or_default();
+                    r.prompts += usize::from(!strip_tags(&m, &INSERT_TAGS).is_empty());
+                }
+                ("event_msg", Some("exec_command_end")) => {
+                    r.exec_end_codes += usize::from(p.get("exit_code").is_some());
+                }
+                ("compacted", _) => {
+                    r.compacted += usize::from(!s("message").unwrap_or_default().trim().is_empty());
+                }
+                ("response_item", Some(t @ ("function_call" | "custom_tool_call"))) => {
+                    let name = s("name").unwrap_or_else(|| "?".into());
+                    *r.tools.entry(format!("{t}:{name}")).or_default() += 1;
+                    let args = match p.get("arguments") {
+                        Some(Value::String(a)) => serde_json::from_str(a).unwrap_or(Value::Null),
+                        Some(a) => a.clone(),
+                        None => Value::Null,
+                    };
+                    if name == "apply_patch" {
+                        r.patches += 1;
+                    } else if SHELL_TOOLS.contains(&name.as_str()) {
+                        let cmd = args.get("command").or_else(|| args.get("cmd"));
+                        r.call(&p, cmd.and_then(command_text));
+                    }
+                }
+                ("response_item", Some("local_shell_call")) => {
+                    *r.tools.entry("local_shell_call".into()).or_default() += 1;
+                    r.call(&p, p.pointer("/action/command").and_then(command_text));
+                }
+                ("response_item", Some("function_call_output" | "custom_tool_call_output")) => {
+                    if let Some(id) = s("call_id") {
+                        r.output_ids.insert(id);
+                    }
+                }
+                _ => {}
+            }
+        }
+        r
+    }
+
+    fn table(m: &BTreeMap<String, usize>) -> String {
+        m.iter()
+            .map(|(k, n)| format!("  {k}: {n}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    #[ignore = "живой журнал Codex: путь — в ZAM_LIVE_CODEX_JOURNAL"]
+    fn live_journal() {
+        let Some(path) = std::env::var_os(LIVE_ENV).map(PathBuf::from) else {
+            eprintln!(
+                "live_journal пропущен: задайте {LIVE_ENV} — путь к rollout-*.jsonl живой сессии \
+                 Codex"
+            );
+            return;
+        };
+        let bytes =
+            std::fs::read(&path).unwrap_or_else(|e| panic!("{LIVE_ENV}: журнал не прочитан: {e}"));
+        let text = String::from_utf8_lossy(&bytes);
+        let raw = raw_counts(&text);
+        let root = raw
+            .cwd
+            .as_deref()
+            .map(PathBuf::from)
+            .or_else(|| path.parent().map(Path::to_path_buf))
+            .unwrap_or_default();
+
+        // весь журнал — адаптеру, как хуку: предфильтр, затем разбор строки
+        let mut a: Box<dyn TranscriptAdapter> = Box::new(CodexAdapter::new(&root));
+        for line in text.lines().map(|l| l.trim_end_matches('\r')) {
+            if PREFILTER.iter().any(|f| line.contains(f)) {
+                a.accept_line(line);
+            }
+        }
+        let skipped = a.skipped();
+        let hint = a.session_hint();
+        let data = a.finish();
+        let with_exit = data.commands.iter().filter(|c| c.failed.is_some()).count();
+        let with_output = raw.command_ids.intersection(&raw.output_ids).count();
+
+        // снимок тем же путём, что у хука: хвост TAIL_KB, срок, маскировка и предел записи
+        let opts = TakeOpts {
+            root: root.clone(),
+            agent: AgentKind::Codex,
+            session: String::new(),
+            trigger: SnapTrigger::Manual,
+            tail_kb: TAIL_KB,
+            deadline: Duration::from_secs(30),
+            max_bytes: MAX_BYTES,
+            summary: None,
+            min_len: None,
+            subagent: None,
+        };
+        let snap = take(&path, &opts).expect("take: снимок журнала не построен");
+
+        println!(
+            "Codex {}: строк {} (не JSON {}), байт {}\nвиды строк:\n{}\nинструменты:\n{}",
+            raw.cli_version.as_deref().unwrap_or("?"),
+            raw.lines,
+            raw.bad,
+            bytes.len(),
+            table(&raw.kinds),
+            table(&raw.tools)
+        );
+        println!(
+            "по журналу: user_message {}, вызовов оболочки {} (с ответом {}), apply_patch {}, \
+             compacted с текстом {}, exec_command_end с exit_code {}; item_completed — \
+             UserMessage {}, CommandExecution {} (с exit_code {}), FileChange {}",
+            raw.prompts,
+            raw.commands,
+            with_output,
+            raw.patches,
+            raw.compacted,
+            raw.exec_end_codes,
+            raw.item_prompts,
+            raw.item_commands,
+            raw.item_exit_codes,
+            raw.item_file_changes
+        );
+        println!(
+            "адаптер (весь журнал): запросов {}, команд {} (с исходом {}, неудачных {}), файлов \
+             патча {}, конспект {}, пропущено строк {}, сессия совпала {}",
+            data.prompts.len(),
+            data.commands.len(),
+            with_exit,
+            data.commands
+                .iter()
+                .filter(|c| c.failed == Some(true))
+                .count(),
+            data.files.len(),
+            data.compact_summary.is_some(),
+            skipped,
+            hint.is_some() && hint == raw.session
+        );
+        println!(
+            "снимок хука (хвост {TAIL_KB} КиБ): {:?}, запросов {}, команд {} (с исходом {}), \
+             файлов {}, конспект {}, пропущено {}, начало {:?}, конец {:?}",
+            snap.status,
+            snap.data.prompts.len(),
+            snap.data.commands.len(),
+            snap.data
+                .commands
+                .iter()
+                .filter(|c| c.failed.is_some())
+                .count(),
+            snap.data.files.len(),
+            snap.data.compact_summary.is_some(),
+            snap.skipped,
+            snap.data.started_at,
+            snap.data.ended_at
+        );
+
+        // ожидаемое — по тому виду строк, что есть в журнале: прежний (`user_message`, вызовы
+        // оболочки с ответом) или `item_completed` Codex 0.174; если есть оба — по большему
+        let prompts = raw.prompts.max(raw.item_prompts);
+        let commands = raw.commands.max(raw.item_commands);
+        let exits = with_output.max(raw.item_exit_codes);
+        let mut bad: Vec<String> = Vec::new();
+        let mut check = |ok: bool, what: String| {
+            if !ok {
+                bad.push(what);
+            }
+        };
+        check(
+            raw.session.is_some(),
+            "в журнале нет session_meta с payload.id".into(),
+        );
+        check(
+            hint.is_some() && hint == raw.session,
+            "id сессии адаптера ≠ session_meta.payload.id".into(),
+        );
+        check(skipped == 0, format!("адаптер пропустил строк: {skipped}"));
+        check(
+            data.prompts.len() == prompts,
+            format!("запросов: адаптер {}, журнал {prompts}", data.prompts.len()),
+        );
+        check(
+            data.commands.len() == commands,
+            format!("команд: адаптер {}, журнал {commands}", data.commands.len()),
+        );
+        check(
+            with_exit == exits,
+            format!("команд с кодом выхода: адаптер {with_exit}, журнал {exits}"),
+        );
+        check(
+            raw.patches + raw.item_file_changes == 0 || !data.files.is_empty(),
+            "правки файлов в журнале есть, файлов у адаптера нет".into(),
+        );
+        check(
+            data.compact_summary.is_some() == (raw.compacted > 0),
+            "конспект адаптера ≠ строкам compacted с текстом".into(),
+        );
+        check(
+            snap.data.ended_at.is_some(),
+            "у снимка хука нет времени последней строки".into(),
+        );
+        check(
+            prompts + commands == 0
+                || !snap.data.prompts.is_empty()
+                || !snap.data.commands.is_empty(),
+            "снимок хука пуст (хук не отправил бы его серверу)".into(),
+        );
+        assert!(
+            bad.is_empty(),
+            "формат журнала Codex разошёлся с адаптером: {bad:#?}"
+        );
+    }
 }
