@@ -94,7 +94,10 @@ export interface WorksSettings {
   kinds: Partial<Record<WorkKind, WorksMode>>;
   limits: WorksLimits | null;
   check: 'on' | 'off';
+  /** Первая пауза (сервер без `pauses` знает одну). */
   pause: WorksPause | null;
+  /** Все паузы — своя у каждого подключения (M8.10, волна исправлений; `pausesOf`). */
+  pauses?: WorksPause[];
   /** Действующий режим вида и причина `off`. */
   effective: Record<string, { mode: WorksMode; reason: string | null }>;
 }
@@ -208,6 +211,7 @@ export interface WorksList {
   works: Work[];
   modes: Record<string, { mode: WorksMode; reason: string | null }>;
   paused?: WorksPause;
+  pauses?: WorksPause[];
 }
 export const listWorks = (limit = 30, user?: string | null) => call<WorksList>('GET', `works?limit=${limit}${userQ(user, '&')}`);
 
@@ -224,6 +228,7 @@ export interface WorksUsage {
    * действует. */
   check: { server: 'nightly' | 'off'; user: 'on' | 'off'; reason: string | null };
   paused?: WorksPause;
+  pauses?: WorksPause[];
 }
 export const worksUsage = (user?: string | null) => call<WorksUsage>('GET', `works/usage${userQ(user, '?')}`);
 
@@ -300,6 +305,7 @@ export interface AdminWorksRow {
   error?: string;
   modes?: Record<string, { mode: WorksMode; reason: string | null }>;
   paused?: WorksPause;
+  pauses?: WorksPause[];
   queued?: number;
   running?: number;
   failed_7d?: number;

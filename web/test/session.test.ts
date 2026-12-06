@@ -3,8 +3,9 @@
 // каналом вкладок: повтор записи после 403 `/problems/csrf` (п. 3) — у `send` и у отправок мимо
 // него (`withCsrfRetry`), перезагрузка при входе другого пользователя (п. 3–5), сигнал `lost` на
 // 401 (п. 5) и забытый вход после выхода в другой вкладке (п. 4), повтор запроса, ушедшего до
-// нового входа, восстановление входа при старте — экран входа только на 401 (п. 6), сообщения
-// канала без секретов (п. 4).
+// нового входа (только того же пользователя: запрос прежнего входа другого — тихая отмена),
+// сверка CSRF перед долгой отправкой (`refreshCsrf`), восстановление входа при старте — экран
+// входа только на 401 (п. 6), сообщения канала без секретов (п. 4).
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { ApiError } from '../src/lib/apiError.ts';
@@ -15,6 +16,7 @@ import {
   csrfToken,
   forget,
   hasSession,
+  refreshCsrf,
   listen,
   onSessionChange,
   restore,
@@ -417,4 +419,77 @@ test('xhr_send_retries_once_on_csrf_problem', async () => {
   assert.equal(runs, 1);
   assert.equal(f.reloads(), 1);
   assert.equal(csrfToken(), 'c2');
+});
+
+/** Отмена запроса прежнего входа (`abandoned`): `AbortError`, не `ApiError`. */
+const isAbandoned = (e: unknown) => e instanceof DOMException && e.name === 'AbortError' && !(e instanceof ApiError);
+
+test('stale_401_after_other_user_login_is_abandoned', async () => {
+  // M8.10, рецензия D Important 1: запросы u1 (чтение и запись) ушли до выхода, их 401 и 403
+  // `/problems/csrf` пришли после входа u2 в этой вкладке — без повтора (он ушёл бы с cookie и CSRF
+  // u2), без перечитывания входа, без события `lost` и без перезагрузки; вкладка остаётся у u2
+  const gate = deferred();
+  let session = me('u1', 'c1');
+  const f = fake(async (c) => {
+    if (isMe(c)) return json(200, session);
+    if (c.url === 'api/v1/auth/login') return json(200, { csrf: session.csrf });
+    await gate.promise;
+    return c.method === 'GET' ? problem(401, 'about:blank', 'требуется аутентификация') : csrfProblem();
+  });
+  await restore();
+  const read = send('GET', 'spaces', { headers: {} }).catch((x: unknown) => x);
+  const put = send('POST', 'auth/tokens', write('{}')).catch((x: unknown) => x);
+  forget();
+  session = me('u2', 'c2');
+  assert.deepEqual(await signIn('u2', 'пароль'), me('u2', 'c2'));
+  const before = f.calls.length;
+  gate.resolve();
+  assert.ok(isAbandoned(await read), String(await read));
+  assert.ok(isAbandoned(await put), String(await put));
+  assert.equal(f.calls.length, before, 'ни повтора, ни auth/me');
+  assert.deepEqual(f.events, []);
+  assert.equal(f.reloads(), 0);
+  assert.equal(csrfToken(), 'c2');
+  // отправка мимо `send` (XHR), начатая u1 и отвергнутая CSRF после входа u2, — тоже отмена
+  let runs = 0;
+  const xhr = withCsrfRetry(async () => {
+    runs++;
+    if (runs === 1) {
+      forget();
+      session = me('u3', 'c3');
+      await signIn('u3', 'пароль');
+    }
+    throw new ApiError(403, CSRF_TEXT, { type: CSRF_PROBLEM, status: 403, detail: CSRF_TEXT });
+  }).catch((x: unknown) => x);
+  assert.ok(isAbandoned(await xhr));
+  assert.equal(runs, 1);
+  assert.equal(f.reloads(), 0);
+  assert.equal(csrfToken(), 'c3');
+});
+
+test('refresh_csrf_three_outcomes', async () => {
+  // M8.10, рецензия D Minor 1: сверка перед архивом и пакетом анализа — один `GET auth/me`
+  let session = me('u1', 'c1');
+  let lost = false;
+  const f = fake((c) => (lost ? problem(401, 'about:blank', 'требуется аутентификация') : json(200, session)));
+  await restore();
+  // тот же пользователь, вход в другой вкладке сменил токен — вкладка берёт новый
+  session = me('u1', 'c2');
+  await refreshCsrf();
+  assert.equal(csrfToken(), 'c2');
+  assert.deepEqual(f.seen(), ['GET api/v1/auth/me', 'GET api/v1/auth/me']);
+  assert.equal(f.reloads(), 0);
+  assert.deepEqual(f.events, []);
+  // другой пользователь — перезагрузка и отмена отправки; его токен вкладка не берёт
+  session = me('u2', 'c9');
+  const other = await refreshCsrf().catch((x: unknown) => x);
+  assert.ok(isAbandoned(other), String(other));
+  assert.equal(f.reloads(), 1);
+  assert.equal(csrfToken(), 'c2');
+  // сессии нет — событие `lost` и 401
+  lost = true;
+  const gone = await refreshCsrf().catch((x: unknown) => x);
+  assert.ok(gone instanceof ApiError && gone.status === 401);
+  assert.deepEqual(f.events, [{ type: 'lost', reason: 'expired' }]);
+  assert.equal(f.calls.length, 4);
 });

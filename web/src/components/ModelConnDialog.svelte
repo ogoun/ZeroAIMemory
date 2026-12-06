@@ -276,9 +276,11 @@
     <span class="field-note muted" id="{idPrefix}-name-note" aria-hidden="true">
       {current ? 'Как подключение называется в выборе модели у задач' : 'Пусто — по имени модели'}
     </span>
+    <!-- `maxlength` считает единицы UTF-16, сервер — символы: предел вдвое, чтобы эмодзи не
+         обрезались раньше; символы проверяет `nameError` (рецензия T13д, Minor 9) -->
     <input
       bind:value={fName}
-      maxlength={NAME_MAX}
+      maxlength={NAME_MAX * 2}
       data-autofocus
       placeholder="например, Qwen в LAN"
       aria-invalid={nameErr ? 'true' : undefined}

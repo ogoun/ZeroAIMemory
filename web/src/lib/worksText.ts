@@ -104,6 +104,28 @@ export const PAUSE_TITLE: Record<string, string> = {
   vault_changed: 'адрес подключения изменён',
 };
 
+/** Пауза исполнителя: класс, с какого времени, у `vault_changed` — адреса «был → стал»; `model_id`
+ * — её подключение (M8.10; `null` — подключения нет). */
+export interface PauseView {
+  class: string;
+  since: string;
+  from?: string;
+  to?: string;
+  model_id?: string | null;
+}
+
+/** Паузы исполнителя — своя у каждого подключения (M8.10, волна исправлений): `pauses` — все;
+ * сервер без поля знает одну — `pause` настроек или `paused` сводок (`GET /works`,
+ * `GET /works/usage`, `GET /admin/works`). */
+export function pausesOf(v: { pause?: PauseView | null; paused?: PauseView | null; pauses?: PauseView[] | null }): PauseView[] {
+  if (Array.isArray(v.pauses)) return v.pauses;
+  const one = v.pause ?? v.paused;
+  return one ? [one] : [];
+}
+
+/** Что случилось у пауз — одной строкой без повторов (сводка администратора). */
+export const pausesTitle = (ps: PauseView[]): string => [...new Set(ps.map((p) => PAUSE_TITLE[p.class] ?? p.class))].join('; ');
+
 /** Пауза: что делать. */
 export function pauseHint(cls: string): string {
   switch (cls) {

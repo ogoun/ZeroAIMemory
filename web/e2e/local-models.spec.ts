@@ -376,8 +376,15 @@ test('models_external_testnet', async ({ page }) => {
   await page.getByTestId('models-for-probes').selectOption({ label: 'E2E внешняя' });
   await expect(task(page, 'probes').getByRole('status')).toContainText('Модель задачи — «E2E внешняя».');
   const banner = page.getByTestId('models-external');
+  // задача назначена, но не действует (вид — «выкл»): «уйдут» (рецензия T13д, Minor 3)
+  await expect(banner).toContainText('Данные памяти уйдут за пределы локальной сети, когда задачи заработают');
+  await expect(banner).toContainText('«E2E внешняя» — 203.0.113.10: Пробные вопросы ночной проверки — сейчас не уходят');
+  // вид — в режиме «модель»: «уходят»
+  await human(page, 'PATCH', 'auth/settings', { works: { kinds: { probes: 'model' } } });
+  await page.reload();
   await expect(banner).toContainText('Данные памяти уходят за пределы локальной сети');
   await expect(banner).toContainText('«E2E внешняя» — 203.0.113.10: Пробные вопросы ночной проверки');
+  await expect(banner).not.toContainText('сейчас не уходят');
   await page.reload();
   await expect(page.getByTestId('models-external')).toContainText('«E2E внешняя» — 203.0.113.10');
   // справке — тоже: предупреждение в её блоке
@@ -794,6 +801,20 @@ test('models_admin_user_page', async ({ page }) => {
   expect(asked.filter((a) => a === 'GET auth/settings')).toEqual([]);
   // ссылка «Внутренние работы» у задач — тоже его
   await expect(page.getByTestId('models-mode-probes').getByRole('link')).toHaveAttribute('href', `#/works?user=${member}`);
+  // правка администратора — путём пользователя (`PATCH admin/users/{id}/settings` с `models`), свои
+  // настройки не трогаются (рецензия T13д, Minor 8): тот же выбор модели у задачи — одна правка
+  const edits: { path: string; body: unknown }[] = [];
+  page.on('request', (r) => {
+    const u = new URL(r.url());
+    if (r.method() === 'PATCH' && u.pathname.includes('/api/v1/')) edits.push({ path: u.pathname.replace(/^.*\/api\/v1\//, ''), body: r.postDataJSON() });
+  });
+  const tidy = page.getByTestId('models-for-tidy');
+  const was = await tidy.inputValue();
+  await tidy.selectOption(was);
+  await expect.poll(() => edits.length).toBe(1);
+  expect(edits[0]).toEqual({ path: `admin/users/${member}/settings`, body: { models: { for: { tidy: was || null } } } });
+  await expect(task(page, 'tidy').getByRole('status')).toContainText(was ? 'Модель задачи — «' : 'Модель задачи не выбрана.');
+  await expect(tidy).toHaveValue(was);
   // своя страница — по ссылке
   await page.getByRole('link', { name: 'Свои локальные модели', exact: true }).click();
   await expect(page).toHaveURL(/#\/models$/);

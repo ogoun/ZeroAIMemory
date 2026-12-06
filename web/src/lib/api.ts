@@ -1,6 +1,6 @@
 // Клиент REST API. Пути относительные: разрешаются от <base href>, который подставляет сервер.
 import { ApiError, apiError, messageOf } from './apiError';
-import { CSRF_PROBLEM, csrfToken, current, forget, send, signIn, withCsrfRetry, type Me } from './session';
+import { CSRF_PROBLEM, csrfToken, current, forget, refreshCsrf, send, signIn, withCsrfRetry, type Me } from './session';
 import { changesCounts } from './counts';
 import type { TokenScopeInfo, TokenScopeReq } from './tokenScope';
 export type { TokenScopeInfo, TokenScopeReq } from './tokenScope';
@@ -55,7 +55,7 @@ export const HIGHLIGHT_CSS = 'api/v1/render/highlight.css?v=2';
 
 // Сессия вкладки — `session.ts` (M8.10 §17.6б): CSRF-токен только в памяти, повтор записи после
 // смены входа в другой вкладке, канал вкладок, восстановление входа при старте.
-export { hasSession, isCsrfProblem, restore, withCsrfRetry, type Me } from './session';
+export { hasSession, isCsrfProblem, refreshCsrf, restore, withCsrfRetry, type Me } from './session';
 export {
   EXPIRED_TEXT,
   LOGGED_OUT_TEXT,
@@ -546,8 +546,10 @@ export interface ImportJob {
  * задания (`importJob`, пре-флайт N33). `signal` прерывает отправку до ответа (`x.abort()`):
  * промис отклоняется `DOMException` `AbortError` «отправка прервана» (`isImportAborted`), сервер
  * снимает резерв задания и пишет аудит `space.import.done` с `reason: client` — задания нет.
- * Отказ 403 `/problems/csrf` (вход сменился в другой вкладке) — CSRF вкладки восстанавливается и
- * архив уходит ещё раз, ровно один, ход — заново (`withCsrfRetry`, M8.10 §17.6б п. 3).
+ * Перед отправкой CSRF вкладки сверяется с сервером (`refreshCsrf`: обрыв большого тела прячет
+ * отказ CSRF); отказ 403 `/problems/csrf` (вход сменился в другой вкладке) — CSRF вкладки
+ * восстанавливается и архив уходит ещё раз, ровно один, ход — заново (`withCsrfRetry`, M8.10
+ * §17.6б п. 3).
  */
 export function importArchive(
   user: string,
@@ -561,7 +563,7 @@ export function importArchive(
   if (o.axioms === 'keep') p.set('axioms', 'keep');
   p.set('dry_run', String(o.dryRun));
   const aborted = () => new DOMException('отправка прервана', 'AbortError');
-  return withCsrfRetry(() => sendArchive(user, space, file, p, onprogress, aborted, signal));
+  return refreshCsrf().then(() => withCsrfRetry(() => sendArchive(user, space, file, p, onprogress, aborted, signal)));
 }
 
 /** Одна отправка архива `importArchive` (заголовок CSRF — текущий токен вкладки). */

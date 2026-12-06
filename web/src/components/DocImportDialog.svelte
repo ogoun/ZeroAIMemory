@@ -22,7 +22,7 @@
   // - Ход анализа, импорта и итог — живая область `role="status"` (есть в DOM заранее).
   import { onDestroy, tick } from 'svelte';
   import FormDialog from './FormDialog.svelte';
-  import { ApiError, call, errorText, isCsrfProblem, withCsrfRetry, xhrHeaders } from '../lib/api';
+  import { ApiError, call, errorText, isCsrfProblem, refreshCsrf, withCsrfRetry, xhrHeaders } from '../lib/api';
   import { apiError } from '../lib/apiError';
   import { bytesText } from '../lib/backups';
   import { formatCount } from '../lib/counts';
@@ -126,10 +126,24 @@
   const typeOf = (e: unknown) => (e instanceof ApiError && typeof e.problem?.type === 'string' ? e.problem.type : '');
   const has = (it: Item) => items.some((x) => x.key === it.key);
 
-  /** Один файл — на анализ (`XMLHttpRequest`: ход отправки); ответ — JSON. Отказ 403
-   * `/problems/csrf` (вход сменился в другой вкладке) — CSRF вкладки восстанавливается и файл
-   * уходит ещё раз, ровно один, ход — заново (`withCsrfRetry`, M8.10 §17.6б п. 3). */
-  const upload = (it: Item, f: File): Promise<unknown> => withCsrfRetry(() => uploadOnce(it, f));
+  /** Сверка CSRF вкладки на пакет анализа (`refreshCsrf`: обрыв большого тела прячет отказ CSRF,
+   * M8.10, рецензия D Minor 1) — одна на отправки, идущие разом; пакет кончился (`pump`) или
+   * сверка не удалась — следующая отправка сверит заново. */
+  let fresh: Promise<void> | null = null;
+  const freshCsrf = (): Promise<void> =>
+    (fresh ??= refreshCsrf().catch((e: unknown) => {
+      fresh = null;
+      throw e;
+    }));
+
+  /** Один файл — на анализ (`XMLHttpRequest`: ход отправки); ответ — JSON. Перед ним — сверка
+   * CSRF пакета (`freshCsrf`); отказ 403 `/problems/csrf` (вход сменился в другой вкладке) — CSRF
+   * вкладки восстанавливается и файл уходит ещё раз, ровно один, ход — заново (`withCsrfRetry`,
+   * M8.10 §17.6б п. 3). */
+  const upload = async (it: Item, f: File): Promise<unknown> => {
+    await freshCsrf();
+    return withCsrfRetry(() => uploadOnce(it, f));
+  };
 
   /** Одна отправка файла на анализ (заголовки CSRF и пользователя — текущие). */
   function uploadOnce(it: Item, f: File): Promise<unknown> {
@@ -199,7 +213,10 @@
         pump();
       });
     }
-    if (!active) for (const f of idle.splice(0)) f();
+    if (!active) {
+      fresh = null;
+      for (const f of idle.splice(0)) f();
+    }
   }
 
   /** Дождаться конца анализа (повторный анализ перед импортом). */
@@ -246,6 +263,8 @@
   }
 
   function retry(it: Item) {
+    // повтор — действие человека: сверка CSRF заново (обрыв без ответа мог быть устаревшим токеном)
+    fresh = null;
     requeue(it);
     pump();
   }

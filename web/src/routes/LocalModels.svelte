@@ -4,9 +4,12 @@
   // моделями пользователя, — в одном месте.
   // - «Подключения» — список (имя, хост, модель, «вне локальной сети», задачи), «Добавить»,
   //   «Изменить» (окно `ModelConnDialog` с полем имени), «Проверить» (ёмкость точки — слоты сервера
-  //   модели), «Удалить» (окно-подтверждение с перечнем задач, §17.6г п. 4). Пауза исполнителя — у
-  //   своего подключения (`works.pause.model_id`) с «Подтвердить адрес»; подключения паузы нет в
-  //   списке (гонка) — общим блоком.
+  //   модели), «Удалить» (окно-подтверждение с перечнем задач, §17.6г п. 4). Паузы исполнителя —
+  //   своя у каждого подключения (`works.pauses`, `model_id`; сервер без поля — одна `works.pause`)
+  //   с «Подтвердить адрес»; подключения паузы нет в списке (пауза до переноса, гонка правок) —
+  //   общим блоком с советом, что её снимет любая правка подключений или задач. Плашка «вне
+  //   локальной сети» различает «уходят» (задача подключения действует) и «уйдут» (пауза, режим
+  //   не «модель», справка выключена).
   // - «Задачи» — строка на задачу перечня сервера (группа «Саморефлексия памяти» — три строки под
   //   общим заголовком): выбор модели или «не выбрана» (сразу, правило Д §6.14), «Проверить» с
   //   задачей строки (полоса слотов сервера) [решение исполнителя M8.10]; у работ — действующий
@@ -40,7 +43,10 @@
     modelsError,
     newModelId,
     parseModels,
-    pauseOwner,
+    liveTasks,
+    pauseOf,
+    strayPauseText,
+    strayPauses,
     removePatch,
     removeText,
     taskGroups,
@@ -110,6 +116,7 @@
     num,
     outcomeText,
     pauseHint,
+    pausesOf,
     reasonText,
     testFailText,
     usageText,
@@ -175,7 +182,7 @@
     models = parseModels(s.models);
     hooksPrompt = s.hooks?.prompt ?? true;
     showPre(s, keepForm);
-    if (!target) attention.pause = s.works.pause?.class ?? null;
+    if (!target) attention.pause = pausesOf(s.works)[0]?.class ?? null;
   }
 
   async function loadSettings() {
@@ -273,7 +280,7 @@
     task: string | null,
   ): Promise<{ text: string; entry: ModelEntry | null } | null> {
     const before = models?.list ?? [];
-    const had = works?.pause ?? null;
+    const had = current ? pauseOf(pauses, current.id) : null;
     let patch: ModelsPatch;
     if (!current) patch = addPatch(name, body, task);
     else if (!fields && !body.confirm_url) patch = { update: { id: current.id, name } };
@@ -297,7 +304,7 @@
     const id = current?.id ?? newModelId(before, after, name);
     const entry = entryOf({ list: after }, id);
     const shown = entry?.name ?? name;
-    const lifted = had && !r.works.pause ? ', пауза снята' : '';
+    const lifted = had && current && !pauseOf(pausesOf(r.works), current.id) ? ', пауза снята' : '';
     const ext = extNote(id ? externalWarnings(r.warnings).get(id) : undefined);
     if (current) return { text: `Подключение «${shown}» сохранено${lifted}.${ext}`, entry };
     const to = task ? ` и выбрано для задачи «${taskTitle(task)}»` : '';
@@ -348,7 +355,7 @@
   async function removeConn() {
     const m = removing;
     if (!m) return;
-    const had = works?.pause ?? null;
+    const had = pauseOf(pauses, m.id);
     let r: SettingsSaved;
     try {
       r = await patchModels(removePatch(m.id), target);
@@ -358,28 +365,33 @@
     }
     apply(r);
     removing = null;
-    connNotice = `Подключение «${m.name}» удалено${had && !r.works.pause ? ', пауза снята' : ''}.`;
+    connNotice = `Подключение «${m.name}» удалено${had ? ', пауза снята' : ''}.`;
     void loadUsage();
   }
 
   // ---- пауза исполнителя: «Подтвердить адрес» (окно-подтверждение, `confirm_url` = «стал») ----
 
-  let pause = $derived(works?.pause ?? null);
-  /** Подключение паузы; нет в списке (или `model_id` нет) — пауза общим блоком. */
-  let pauseConn = $derived(models ? pauseOwner(pause, models) : null);
+  /** Паузы исполнителя — своя у каждого подключения. */
+  let pauses = $derived(works ? pausesOf(works) : []);
+  /** Паузы без подключения в списке — общим блоком. */
+  let stray = $derived(models ? strayPauses(pauses, models) : []);
   let confirmOpen = $state(false);
+  /** Подключение, чей новый адрес подтверждают. */
+  let confirmConn = $state<ModelEntry | null>(null);
   let confirmWas = $state('');
   let confirmNow = $state('');
 
-  function openConfirm() {
-    if (!pause) return;
-    confirmWas = pause.from ?? '';
-    confirmNow = pause.to ?? '';
+  function openConfirm(m: ModelEntry) {
+    const p = pauseOf(pauses, m.id);
+    if (!p) return;
+    confirmConn = m;
+    confirmWas = p.from ?? '';
+    confirmNow = p.to ?? '';
     confirmOpen = true;
   }
 
   async function confirmAddress() {
-    const m = pauseConn;
+    const m = confirmConn;
     if (!m) throw new Error('Подключения паузы нет в списке: добавьте подключение заново.');
     let r: SettingsSaved;
     try {
@@ -398,7 +410,7 @@
     }
     apply(r);
     confirmOpen = false;
-    connNotice = `Адрес подтверждён: ${confirmNow}.${r.works.pause ? '' : ' Пауза снята.'}`;
+    connNotice = `Адрес подтверждён: ${confirmNow}.${pauseOf(pausesOf(r.works), m.id) ? '' : ' Пауза снята.'}`;
   }
 
   // ---- задачи: модель у каждой (сразу, правило Д) ----
@@ -417,6 +429,9 @@
     try {
       const r = await patchModels(assignPatch(task, id), target);
       apply(r);
+      // модель справки выбрана — отказ выключателя «модель для справки не выбрана» больше не про
+      // неё (рецензия T13д, Minor 4; прежде его снимал выбор модели на «Подключении агента»)
+      if (task === PREPROCESS_TASK && id) preErrors = { ...preErrors, enabled: undefined };
       const m = id ? entryOf(models ?? { list: [] }, id) : null;
       const ext = extNote(id ? externalWarnings(r.warnings).get(id) : undefined);
       taskMsg = { ...taskMsg, [task]: { text: m ? `Модель задачи — «${m.name}».${ext}` : 'Модель задачи не выбрана.', ok: true } };
@@ -568,8 +583,14 @@
   /** Итог строки журнала: у справки к запросу (M8.4) — её итоги. */
   const callOutcome = (c: WorkCall) =>
     c.kind === PREPROCESS_KIND ? preprocessOutcomeText(c.outcome, c.preprocess?.reason, c.http_status) : outcomeText(c.outcome, c.http_status);
-  /** Подключения вне локальной сети, назначенные задачам: данные памяти им уходят. */
-  let externalUsed = $derived((models?.list ?? []).filter((m) => m.external && m.tasks.length));
+  /** Подключения вне локальной сети, назначенные задачам, и задачи, которым данные уходят сейчас
+   * (пусто — уйдут, когда задача заработает: пауза, режим не «модель», справка выключена). */
+  let externalUsed = $derived(
+    (models?.list ?? [])
+      .filter((m) => m.external && m.tasks.length)
+      .map((m) => ({ m, live: liveTasks(m, works?.effective ?? {}, pre?.effective.on ? (pre.effective.conn ?? null) : null) })),
+  );
+  let externalLive = $derived(externalUsed.some((x) => x.live.length));
 </script>
 
 <section class="panel models-page" aria-labelledby="models-h">
@@ -598,16 +619,20 @@
   </p>
   {#if modelsOk === false}
     <p class="warn" role="note" data-testid="models-old-server">
-      Сервер старее 0.0.35: локальных моделей на нём нет — подключение модели и справка к запросу агента у него на прежних
-      местах («Внутренние работы», «Подключение агента»).
+      Сервер старее 0.0.35: локальных моделей на нём нет — обновите сервер до 0.0.35 или новее.
     </p>
   {/if}
   {#if error}<p class="error" role="alert">Не удалось загрузить: {error}</p>{/if}
   {#if externalUsed.length}
     <div class="alert ext" role="note" aria-label="Данные вне локальной сети" data-testid="models-external">
-      <p class="alert-title">Данные памяти уходят за пределы локальной сети</p>
-      {#each externalUsed as m (m.id)}
-        <p>«{m.name}» — {m.host || 'адрес подключения'}: {tasksText(m.tasks, models?.tasks ?? [])}</p>
+      <p class="alert-title">
+        {externalLive ? 'Данные памяти уходят за пределы локальной сети' : 'Данные памяти уйдут за пределы локальной сети, когда задачи заработают'}
+      </p>
+      {#each externalUsed as { m, live } (m.id)}
+        <p>
+          «{m.name}» — {m.host || 'адрес подключения'}: {tasksText(m.tasks, models?.tasks ?? [])}{#if !live.length}
+            — сейчас не уходят: задачи не действуют (пауза, режим не «модель» или справка выключена){/if}
+        </p>
       {/each}
       <p>
         Внутренним работам вне локальной сети уходит маскированный пакет (без Human, Vault и записей участников); справке к
@@ -621,22 +646,24 @@
   {@const ms = models}
   <section class="panel block" aria-labelledby="models-conn-h" bind:this={connBox}>
     <h2 id="models-conn-h">Подключения</h2>
-    {#if pause && !pauseConn}
-      <!-- подключения паузы нет в списке (удалено, гонка правок) — пауза общим блоком -->
+    {#each stray as p, i (i)}
+      <!-- подключения паузы нет в списке (пауза до переноса, удалено, гонка правок) — общим блоком:
+           «Подтвердить адрес» не к чему, снимает её любая правка подключений или задач -->
       <div class="alert pause" role="note" aria-label="Исполнитель на паузе" data-testid="models-pause">
-        <p class="alert-title">Исполнитель на паузе с {localTime(pause.since)}: {PAUSE_TITLE[pause.class] ?? pause.class}</p>
-        <p>Подключения этой паузы нет в списке. {pauseHint(pause.class)}</p>
+        <p class="alert-title">Исполнитель на паузе с {localTime(p.since)}: {PAUSE_TITLE[p.class] ?? p.class}</p>
+        <p data-testid="models-pause-stray">{strayPauseText(p)}</p>
       </div>
-    {/if}
+    {/each}
     {#if ms.list.length}
       <ul class="conns" aria-label="Подключения">
         {#each ms.list as m (m.id)}
           {@const ext = externalHost(m)}
+          {@const pause = pauseOf(pauses, m.id)}
           <li class="conn" data-model={m.id}>
             <div class="conn-head">
               <b class="conn-name">{m.name}</b>
               {#if ext}<span class="tag ext-tag" data-testid="model-external">вне локальной сети</span>{/if}
-              {#if pauseConn?.id === m.id}<span class="tag pause-tag">на паузе</span>{/if}
+              {#if pause}<span class="tag pause-tag">на паузе</span>{/if}
             </div>
             <div class="small conn-sum" data-testid="model-summary">{connSummary(m)}</div>
             <div class="small" data-testid="model-tasks">Задачи: {tasksText(m.tasks, ms.tasks)}</div>
@@ -646,7 +673,7 @@
                 не уходят; когда адрес разрешат, обращения пойдут сами.
               </p>
             {/if}
-            {#if pause && pauseConn?.id === m.id}
+            {#if pause}
               <div class="alert pause" role="note" aria-label="Исполнитель на паузе" data-testid="models-pause">
                 <p class="alert-title">Исполнитель на паузе с {localTime(pause.since)}: {PAUSE_TITLE[pause.class] ?? pause.class}</p>
                 {#if pause.class === 'vault_changed'}
@@ -654,7 +681,7 @@
                 {/if}
                 <p>{pauseHint(pause.class)}</p>
                 {#if pause.class === 'vault_changed'}
-                  <button type="button" class="primary" onclick={openConfirm}>Подтвердить адрес</button>
+                  <button type="button" class="primary" onclick={() => openConfirm(m)}>Подтвердить адрес</button>
                 {/if}
               </div>
             {/if}

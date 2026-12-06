@@ -7,7 +7,9 @@
 // подключение паузы исполнителя.
 // Модуль без DOM и без runtime-импортов, кроме `.ts`: его читает `node --test`
 // (`web/test/localModels.test.ts`).
-import { PROTOCOL_TITLE, pinnedUrl, protocolOf } from './worksText.ts';
+import { PROTOCOL_TITLE, pinnedUrl, protocolOf, type PauseView } from './worksText.ts';
+
+export type { PauseView } from './worksText.ts';
 
 // ---- подключение ----
 
@@ -309,15 +311,31 @@ export function removeText(m: Pick<ModelEntry, 'name' | 'tasks'>, tasks: ModelTa
   return parts.join(' ');
 }
 
-/** Пауза исполнителя (`works.pause`) и её подключение (`model_id`; `null` — подключения нет). */
-export interface PauseView {
-  class: string;
-  since: string;
-  from?: string;
-  to?: string;
-  model_id?: string | null;
+/** Пауза подключения `id` из пауз исполнителя (`pausesOf`; `null` — подключение не на паузе). */
+export const pauseOf = (pauses: PauseView[], id: string): PauseView | null => pauses.find((p) => p.model_id === id) ?? null;
+
+/** Паузы, чьего подключения нет в списке: `model_id: null` (пауза до переноса подключений) или
+ * подключение удалено (гонка правок) — общим блоком над списком. */
+export const strayPauses = (pauses: PauseView[], s: Pick<ModelsSettings, 'list'>): PauseView[] =>
+  pauses.filter((p) => !entryOf(s, p.model_id));
+
+/** Что делать с паузой без подключения в списке (рецензия T13д, Minor 2): «Подтвердить адрес»
+ * здесь не к чему — такую паузу снимает любая правка подключений или задач (`PATCH {models}`).
+ * Без подключения пауза останавливает задачи всех подключений; подключение удалено — ничьих. */
+export function strayPauseText(p: PauseView): string {
+  const lift = 'Снимет её любая правка ниже: сохранение подключения, выбор модели у задачи или удаление подключения.';
+  return p.model_id
+    ? `Подключение этой паузы удалено — задачи других подключений она не останавливает. ${lift}`
+    : `Подключения у этой паузы нет — пока она стоит, задачи моделей не идут. ${lift}`;
 }
 
-/** Подключение паузы исполнителя (`null` — паузы нет или подключения нет в списке). */
-export const pauseOwner = (pause: PauseView | null | undefined, s: Pick<ModelsSettings, 'list'>): ModelEntry | null =>
-  pause ? entryOf(s, pause.model_id) : null;
+/** Задачи подключения `m`, которым данные уходят сейчас (рецензия T13д, Minor 3): вид работы — в
+ * действующем режиме «модель» (`works.effective`), справка — если действует и на этом
+ * подключении (`preConn` — подключение действующей справки, `null` — справка не действует). */
+export function liveTasks(
+  m: Pick<ModelEntry, 'id' | 'tasks'>,
+  effective: Record<string, { mode: string } | undefined>,
+  preConn: string | null,
+): string[] {
+  return m.tasks.filter((t) => (t === PREPROCESS_TASK ? preConn === m.id : isWorkTask(t) && effective[t]?.mode === 'model'));
+}

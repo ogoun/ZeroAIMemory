@@ -112,6 +112,16 @@ export const hasSession = (): boolean => csrf !== '';
 export const sameUser = (a: Pick<Me, 'kind' | 'user_id'> | null, b: Pick<Me, 'kind' | 'user_id'> | null): boolean =>
   a !== null && b !== null && a.kind === b.kind && a.user_id === b.user_id;
 
+/** Вкладка с начала запроса не сменила пользователя (оба без входа — тоже тот же). */
+const sameTab = (a: Pick<Me, 'kind' | 'user_id'> | null, b: Pick<Me, 'kind' | 'user_id'> | null): boolean =>
+  (a === null && b === null) || sameUser(a, b);
+
+/** Отмена запроса прежнего входа вкладки (начат до выхода, ответ пришёл после входа другого
+ * пользователя): не 401 и не 403 — оболочка, начавшая запрос, уже снята, а 401 открыл бы «Сессия
+ * истекла» над оболочкой нового входа; отмену (`AbortError`) окна и страницы глотают молча
+ * (M8.10, рецензия D Important 1). */
+export const abandoned = (): DOMException => new DOMException('запрос прежнего входа отменён', 'AbortError');
+
 /** Пауза перед `attempt`-й (с 0) повторной попыткой восстановить вход при старте: 1, 2, 4… с,
  * не больше 15 с (§17.6б п. 6). */
 export const bootRetryMs = (attempt: number): number => Math.min(1000 * 2 ** Math.max(0, attempt), 15_000);
@@ -205,15 +215,11 @@ export const isCsrfProblem = (e: unknown): e is ApiError =>
  * `/problems/csrf` и только один раз (§17.6б п. 3). */
 export const retryOnCsrf = (e: unknown, attempt: number): boolean => attempt === 0 && isCsrfProblem(e);
 
-/**
- * Восстановить CSRF вкладки после отказа `err` 403 `/problems/csrf` (§17.6б п. 3) — общий шаг
- * `send` и отправок мимо него (`XMLHttpRequest` с ходом загрузки, `withCsrfRetry`): `GET auth/me`
- * (одно на все отказы разом); тот же пользователь — новый токен; другой — перезагрузка страницы
- * и исключение `err` (токен чужого входа не принимается); 401 — событие `lost` и исключение 401;
- * сеть — исключение сети.
- */
-export async function recoverCsrf(err: ApiError): Promise<void> {
-  const prev = who;
+/** Сверить вход вкладки `prev` с сервером (`GET auth/me`, одно на все вызовы разом): тот же
+ * пользователь — его CSRF (поколение входа растёт, только если токен сменился); другой —
+ * перезагрузка страницы и исключение `other()` (токен чужого входа не принимается); 401 — событие
+ * `lost` и исключение 401; сеть — исключение сети. */
+async function reconcile(prev: Pick<Me, 'kind' | 'user_id'> | null, other: () => Error): Promise<void> {
   const check = await recheck();
   if ('lost' in check) {
     emit({ type: 'lost', reason: 'expired' });
@@ -221,19 +227,45 @@ export async function recoverCsrf(err: ApiError): Promise<void> {
   }
   if (!sameUser(prev, check.me)) {
     env.reload();
-    throw err;
+    throw other();
   }
-  adopt(check.me);
+  if (check.me.csrf !== csrf || !sameUser(who, check.me)) adopt(check.me);
+}
+
+/**
+ * Восстановить CSRF вкладки после отказа `err` 403 `/problems/csrf` (§17.6б п. 3) — общий шаг
+ * `send` и отправок мимо него (`XMLHttpRequest` с ходом загрузки, `withCsrfRetry`) для запроса,
+ * начатого входом `prev` (по умолчанию — нынешним): `GET auth/me` (одно на все отказы разом); тот
+ * же пользователь — новый токен; другой — перезагрузка страницы и исключение `err`; 401 — событие
+ * `lost` и исключение 401; сеть — исключение сети.
+ */
+export function recoverCsrf(err: ApiError, prev: Pick<Me, 'kind' | 'user_id'> | null = who): Promise<void> {
+  return reconcile(prev, () => err);
+}
+
+/**
+ * Сверить CSRF вкладки перед долгой отправкой мимо `send` (архив импорта, пакет анализа
+ * документов): у тела больше 16 МиБ или дольше 5 с сервер рвёт соединение, не ответив 403
+ * `/problems/csrf`, — устаревший токен (вход в другой вкладке, сообщение канала не дошло) повтор
+ * `withCsrfRetry` не заметил бы (M8.10, рецензия D Minor 1). `GET auth/me`: тот же пользователь —
+ * его CSRF; другой — перезагрузка страницы и отмена (`AbortError`, отправки нет); 401 — событие
+ * `lost` и исключение 401; сеть — исключение сети.
+ */
+export function refreshCsrf(): Promise<void> {
+  return reconcile(who, abandoned);
 }
 
 /** Отправка мимо `send` (`run` — одна попытка, заголовки CSRF — заново при каждом вызове) с тем же
- * правилом: 403 `/problems/csrf` — `recoverCsrf` и ровно одна повторная отправка. */
+ * правилом: 403 `/problems/csrf` — `recoverCsrf` от имени начавшего отправку и ровно одна
+ * повторная отправка; вкладка за время отправки сменила пользователя — отмена (`abandoned`). */
 export async function withCsrfRetry<T>(run: () => Promise<T>): Promise<T> {
+  const startedWho = who;
   try {
     return await run();
   } catch (e) {
     if (!retryOnCsrf(e, 0)) throw e;
-    await recoverCsrf(e as ApiError);
+    if (!sameTab(startedWho, who)) throw abandoned();
+    await recoverCsrf(e as ApiError, startedWho);
     return run();
   }
 }
@@ -249,7 +281,10 @@ const NOT_LOST = new Set(['auth/login', 'auth/logout']);
  * ошибка с текстом сервера); другой пользователь — перезагрузка страницы (вкладка не пишет от
  * чужого имени при своей шапке); 401 — как истечение сессии. Любой 401, кроме `NOT_LOST`, —
  * событие `lost` (вход поверх оболочки, поправка 2026-12-06 к п. 5); 401 запроса, ушедшего до
- * нового входа этой вкладки, сначала повторяется с новой cookie.
+ * нового входа этой вкладки, сначала повторяется с новой cookie — только если вошёл тот же
+ * пользователь. Запрос, начатый до выхода, а отвергнутый (401, 403 `/problems/csrf`) после входа
+ * другого пользователя, не повторяется и не будит окно входа: отмена `abandoned` (повтор ушёл бы
+ * с cookie и CSRF нового входа — запись от чужого имени, M8.10, рецензия D Important 1).
  */
 export async function send(method: string, path: string, init: SendInit): Promise<Response> {
   const attempt = () =>
@@ -261,18 +296,21 @@ export async function send(method: string, path: string, init: SendInit): Promis
       signal: init.signal,
     });
   const started = epoch;
+  const startedWho = who;
   let r = await attempt();
   if (r.ok) return r;
   let err = await failure(r);
   // 401 запроса, ушедшего до нового входа в этой вкладке (со старой cookie), — не конец новой
   // сессии: один повтор с ней (401 отдаёт проверка входа до обработчика — запрос ничего не сделал)
   if (err.status === 401 && epoch !== started && !NOT_LOST.has(path)) {
+    if (!sameTab(startedWho, who)) throw abandoned();
     r = await attempt();
     if (r.ok) return r;
     err = await failure(r);
   }
   if (method !== 'GET' && retryOnCsrf(err, 0)) {
-    await recoverCsrf(err);
+    if (!sameTab(startedWho, who)) throw abandoned();
+    await recoverCsrf(err, startedWho);
     r = await attempt();
     if (r.ok) return r;
     throw lostOn(path, await failure(r));

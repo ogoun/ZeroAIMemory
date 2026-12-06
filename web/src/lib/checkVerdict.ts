@@ -3,7 +3,8 @@
 // для правил страницы «Проверка памяти» и точки у «Проверка» в шапке. Вердикт — JSON задачи 5
 // (`crates/zam-server/src/check/verdict.rs`, `Verdict::to_json`): `{kind, flags, after_update,
 // after_update_version?, few, episode?, base_n, base_of, changed?, compared_with?}`. Счётчик всех
-// провалов прогона (`fail_counts`, M8.10 §8) — строкой над «Проваленные пробы» ([`failCountsText`]).
+// провалов прогона (`fail_counts`, M8.10 §8) — строкой над «Проваленные пробы»
+// ([`failCountsText`]).
 // Модуль без DOM и без runtime-импортов: его читает `node --test` (`web/test/checkVerdict.test.ts`,
 // `web/test/checkFailCounts.test.ts`).
 

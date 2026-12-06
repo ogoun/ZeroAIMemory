@@ -1,7 +1,8 @@
 <script lang="ts">
   // «Внутренние работы» (#/works; M7.3, спецификация §6.9 п. 1, §6.1–§6.3; ленивый чанк): режим
   // исполнителя — общий и по видам (выкл / агент / модель, с пояснением; меняется сразу, правило
-  // Д §6.14); пауза исполнителя — причина и ссылка на её подключение; ночь — время в поясе сервера
+  // Д §6.14); паузы исполнителя (своя у каждого подключения, M8.10) — причина и подключение строкой
+  // на паузу, снимают их на «Локальных моделях»; ночь — время в поясе сервера
   // и местное, окно, итог последней ночи по видам и выключатель ночной проверки (неактивен с
   // причиной, если сервер её не проводит — `usage.check`); очередь работ и «Запустить сейчас»
   // (окно-подтверждение; у модели — опрос очереди, пока работа идёт). Таблицы — `.table-wrap`, на
@@ -48,6 +49,7 @@
     MODE_TITLE,
     ORIGIN_TEXT,
     PAUSE_TITLE,
+    pausesOf,
     RUN_KINDS,
     STATE_TEXT,
     WORKS_MODES,
@@ -112,7 +114,7 @@
   function apply(s: SettingsSaved) {
     settings = s.works;
     models = parseModels(s.models);
-    if (!target) attention.pause = s.works.pause?.class ?? null;
+    if (!target) attention.pause = pausesOf(s.works)[0]?.class ?? null;
   }
 
   async function loadSettings() {
@@ -332,9 +334,10 @@
     return list.works.filter((w) => w.origin === 'nightly' && w.night === n);
   });
   const kindTitle = (k: string) => (KIND_TITLE as Record<string, string>)[k] ?? k;
-  let pause = $derived(settings?.pause ?? null);
-  /** Подключение паузы (нет в списке — без имени). */
-  let pauseConn = $derived(pause && models ? entryOf(models, pause.model_id) : null);
+  /** Паузы исполнителя и их подключения (нет в списке — без имени). */
+  let pauses = $derived(
+    (settings ? pausesOf(settings) : []).map((p) => ({ p, conn: models ? entryOf(models, p.model_id) : null })),
+  );
 </script>
 
 <section class="panel works-page" aria-labelledby="works-h">
@@ -352,17 +355,18 @@
   </p>
   {#if error}<p class="error" role="alert">Не удалось загрузить: {error}</p>{/if}
 
-  {#if pause}
-    <!-- пауза исполнителя (§6.2 п. 5): что случилось и где снять — у её подключения на вкладке
-         «Локальные модели» (M8.10 §17.6г п. 7) -->
+  {#if pauses.length}
+    <!-- паузы исполнителя (§6.2 п. 5; M8.10 — своя у каждого подключения, работы прочих
+         подключений идут): что случилось и где снять — у подключения на вкладке «Локальные
+         модели» (§17.6г п. 7) -->
     <div class="alert pause" role="note" aria-label="Исполнитель на паузе" data-testid="works-pause">
-      <p class="alert-title">
-        Исполнитель на паузе с {localTime(pause.since)}: {PAUSE_TITLE[pause.class] ?? pause.class}
-      </p>
-      <p>
-        {pauseConn ? `Подключение «${pauseConn.name}».` : ''} Снять паузу — у подключения на вкладке
-        <a href={modelsHref}>Локальные модели</a>.
-      </p>
+      {#each pauses as { p, conn }, i (i)}
+        <p class="alert-title">
+          Исполнитель на паузе с {localTime(p.since)}: {PAUSE_TITLE[p.class] ?? p.class}
+        </p>
+        {#if conn}<p>Подключение «{conn.name}».</p>{/if}
+      {/each}
+      <p>Снять паузу — у подключения на вкладке <a href={modelsHref}>Локальные модели</a>.</p>
     </div>
   {/if}
 </section>
@@ -406,8 +410,9 @@
               {#each WORKS_MODES as m (m)}<option value={m} disabled={m === 'model' && !hasModel(k)}>{MODE_TITLE[m]}</option>{/each}
             </select>
           </label>
+          <!-- у `no_model` причина — строкой ниже со ссылкой (рецензия T13д, Minor 6) -->
           <span class="muted small" data-testid="works-effective-{k}">
-            действует: {MODE_TITLE[eff?.mode ?? 'off']}{eff?.reason ? ` — ${reasonText(eff.reason)}` : ''}
+            действует: {MODE_TITLE[eff?.mode ?? 'off']}{eff?.reason && eff.reason !== 'no_model' ? ` — ${reasonText(eff.reason)}` : ''}
           </span>
           {#if eff?.reason === 'no_model'}
             <!-- режим «модель» у вида без модели его задачи (M8.10 §17.6г п. 7) -->

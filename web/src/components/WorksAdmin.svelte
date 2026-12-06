@@ -11,7 +11,7 @@
   import { href } from '../lib/router';
   import { viewport } from '../lib/viewport.svelte';
   import { adminWorks, type AdminWorksRow } from '../lib/worksApi';
-  import { PAUSE_TITLE, adminCheckText, modesSummary, num, queueText } from '../lib/worksText';
+  import { adminCheckText, modesSummary, num, pausesOf, pausesTitle, queueText } from '../lib/worksText';
 
   let {
     current,
@@ -62,7 +62,7 @@
         <li class="card" data-user={r.user}>
           <div class="card-head">
             <a href={link(r)} aria-current={r.user === current ? 'page' : undefined}><b>{r.login}</b></a>
-            {#if r.paused}<span class="tag pause">пауза: {PAUSE_TITLE[r.paused.class] ?? r.paused.class}</span>{/if}
+            {#if pausesOf(r).length}<span class="tag pause">пауза: {pausesTitle(pausesOf(r))}</span>{/if}
           </div>
           {#if r.error}
             <div class="small error">База не прочитана: {r.error}</div>
@@ -94,7 +94,7 @@
             <tr data-user={r.user} class:current={r.user === current}>
               <td>
                 <a href={link(r)} aria-current={r.user === current ? 'page' : undefined}>{r.login}</a>
-                {#if r.paused}<div><span class="tag pause">пауза: {PAUSE_TITLE[r.paused.class] ?? r.paused.class}</span></div>{/if}
+                {#if pausesOf(r).length}<div><span class="tag pause">пауза: {pausesTitle(pausesOf(r))}</span></div>{/if}
               </td>
               {#if r.error}
                 <td colspan="6" class="error">База не прочитана: {r.error}</td>

@@ -26,6 +26,8 @@ import {
   vaultChoiceLabel,
   outcomeText,
   parseBodyExtra,
+  pausesOf,
+  pausesTitle,
   proposalAuthorText,
   queueText,
   reachOfHost,
@@ -275,4 +277,20 @@ test('preprocess_slots_text', () => {
   assert.equal(outcomeText('busy', null), 'модель занята (busy)');
   assert.equal(withSlots('Подключение работает: ответ за 5 мс.', 2), 'Подключение работает: ответ за 5 мс. Слотов у сервера модели: 2.');
   assert.equal(withSlots('Подключение работает: ответ за 5 мс.', null), 'Подключение работает: ответ за 5 мс.');
+});
+
+test('pauses_of_settings_and_rows', () => {
+  // M8.10, волна исправлений: `pauses` — все паузы (своя у каждого подключения); сервер без поля —
+  // одна: `pause` настроек или `paused` сводок
+  const a = { class: 'auth', since: '2026-12-06T10:00:00Z', model_id: 'A' };
+  const b = { class: 'vault_changed', since: '2026-12-06T11:00:00Z', from: 'http://a/v1', to: 'http://b/v1', model_id: 'B' };
+  assert.deepEqual(pausesOf({ pause: a, pauses: [a, b] }), [a, b]);
+  assert.deepEqual(pausesOf({ pause: a }), [a]);
+  assert.deepEqual(pausesOf({ paused: b }), [b]);
+  assert.deepEqual(pausesOf({ pause: null }), []);
+  assert.deepEqual(pausesOf({}), []);
+  assert.deepEqual(pausesOf({ pause: null, pauses: [] }), []);
+  // сводка администратора — что случилось, без повторов
+  assert.equal(pausesTitle([a, b, { ...a, model_id: 'C' }]), 'модель не приняла ключ (HTTP 401/403); адрес подключения изменён');
+  assert.equal(pausesTitle([{ class: 'новое', since: '' }]), 'новое');
 });

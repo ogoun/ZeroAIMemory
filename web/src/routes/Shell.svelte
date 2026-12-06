@@ -8,7 +8,8 @@
   // (§7) — «Обновление» рядом с «Копии» (ленивый чанк) с отметкой, если доступна новая версия
   // сервера (`update.svelte.ts`: один запрос при загрузке оболочки администратора). «Подключение
   // агента», «Кэш выжимок» и «Сессии» (M6 §8) — у обоих (страницы грузятся лениво, §15.4; сбой
-  // загрузки — `LazyFail`).
+  // загрузки — `LazyFail`). С M8.10 «Индекс», «Настройки» и «Пользователи» администратора — тоже
+  // ленивыми чанками (статический старт — только то, что нужно обоим; окно входа — статическое).
   // Классы ширины (M7.2, §5.1, `layout.ts`): телефон — ☰, заголовок раздела, поиск и меню
   // аккаунта в шапке, разделы и дерево — в выдвижной панели; планшет — разделы в шапке короткими
   // подписями, дерево — в панели; настольный — дерево постоянное (260 px до 1279, 300 px дальше).
@@ -33,10 +34,7 @@
   import RechunkBanner from '../components/RechunkBanner.svelte';
   import BackupBanner from '../components/BackupBanner.svelte';
   import Account from './Account.svelte';
-  import IndexStatus from './IndexStatus.svelte';
-  import Settings from './Settings.svelte';
   import Solutions from './Solutions.svelte';
-  import Users from './Users.svelte';
   import {
     ApiError,
     errorText,
@@ -620,7 +618,15 @@
         {#if route.name === 'solutions'}
           <Solutions {onexpired} />
         {:else if route.name === 'settings'}
-          <Settings {onexpired} />
+          <!-- страницы только администратора — ленивыми чанками, как соседние (M8.10, рецензия D
+               Important 2: статический старт без них) -->
+          {#await import('./Settings.svelte')}
+            <p class="muted">Загрузка…</p>
+          {:then { default: Settings }}
+            <Settings {onexpired} />
+          {:catch e}
+            <LazyFail error={e} />
+          {/await}
         {:else if route.name === 'adminworks'}
           <!-- настройки сервера внутренних работ и пределы пользователей (M7.6 §9.9) — ленивый
                чанк -->
@@ -666,7 +672,13 @@
             <LazyFail error={e} />
           {/await}
         {:else}
-          <Users onExpired={onexpired} />
+          {#await import('./Users.svelte')}
+            <p class="muted">Загрузка…</p>
+          {:then { default: Users }}
+            <Users onExpired={onexpired} />
+          {:catch e}
+            <LazyFail error={e} />
+          {/await}
         {/if}
       </div>
     {:else if route.name === 'journal'}
@@ -825,7 +837,13 @@
       </div>
     {:else if route.name === 'index' && admin}
       <div class="admin">
-        <IndexStatus {users} self={me.user_id} {onexpired} />
+        {#await import('./IndexStatus.svelte')}
+          <p class="muted">Загрузка…</p>
+        {:then { default: IndexStatus }}
+          <IndexStatus {users} self={me.user_id} {onexpired} />
+        {:catch e}
+          <LazyFail error={e} />
+        {/await}
       </div>
     {:else if route.name === 'account'}
       <div class="admin">

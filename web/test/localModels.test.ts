@@ -2,7 +2,7 @@
 // «Локальные модели» (M8.10, спецификация §17.6г п. 7; API — `docs/api-compat.md` «Локальные
 // модели»): разбор поля `models` настроек, группы задач, тела `PATCH {models}`, новый id после
 // «Добавить», проверка имени до отправки, ошибки полей сервера, «вне локальной сети», текст
-// подтверждения удаления, подключение паузы исполнителя.
+// подтверждения удаления, паузы исполнителя по подключениям, задачи, которым данные уходят сейчас.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
@@ -24,7 +24,10 @@ import {
   nameError,
   newModelId,
   parseModels,
-  pauseOwner,
+  liveTasks,
+  pauseOf,
+  strayPauseText,
+  strayPauses,
   removePatch,
   removeText,
   suggestName,
@@ -248,13 +251,36 @@ test('remove_text', () => {
   assert.doesNotMatch(removeText(entry(A, 'Qwen 3', ['probes']), TASKS), /Справка к запросу агента перестанет/);
 });
 
-test('pause_owner', () => {
-  const s = { list: [entry(A, 'Qwen 3', ['probes'])] };
+test('pauses_per_connection', () => {
+  // M8.10, волна исправлений: пауза — своя у каждого подключения (`works.pauses`)
+  const s = { list: [entry(A, 'Qwen 3', ['probes']), entry(B, 'Kimi', ['tidy'])] };
   const pause = { class: 'vault_changed', since: '2026-12-06T10:00:00Z', from: 'http://a/v1', to: 'http://b/v1' };
-  assert.equal(pauseOwner(null, s), null);
-  assert.equal(pauseOwner({ ...pause, model_id: A }, s)?.name, 'Qwen 3');
-  // подключения паузы нет в списке (гонка правок) или его нет вовсе — пауза общим блоком
-  assert.equal(pauseOwner({ ...pause, model_id: B }, s), null);
-  assert.equal(pauseOwner({ ...pause, model_id: null }, s), null);
-  assert.equal(pauseOwner(pause, s), null);
+  const pa = { ...pause, model_id: A };
+  const pb = { class: 'auth', since: '2026-12-06T11:00:00Z', model_id: B };
+  assert.equal(pauseOf([], A), null);
+  assert.equal(pauseOf([pa, pb], A), pa);
+  assert.equal(pauseOf([pa, pb], B), pb);
+  assert.equal(pauseOf([pa], B), null);
+  assert.deepEqual(strayPauses([pa, pb], s), []);
+  // подключения паузы нет в списке (удалено, гонка правок) или его нет вовсе — общим блоком
+  const gone = { ...pause, model_id: '01M95P000000000000000000CC' };
+  const none = { ...pause, model_id: null };
+  assert.deepEqual(strayPauses([pa, gone, none, pause], s), [gone, none, pause]);
+  // совет общего блока — без «Подтвердить адрес»: снимет любая правка подключений или задач
+  // (рецензия T13д, Minor 2); без подключения пауза держит все задачи, с удалённым — ничьи
+  const lift = 'Снимет её любая правка ниже: сохранение подключения, выбор модели у задачи или удаление подключения.';
+  assert.equal(strayPauseText(none), `Подключения у этой паузы нет — пока она стоит, задачи моделей не идут. ${lift}`);
+  assert.equal(strayPauseText(pause), strayPauseText(none));
+  assert.equal(strayPauseText(gone), `Подключение этой паузы удалено — задачи других подключений она не останавливает. ${lift}`);
+});
+
+test('live_tasks_of_connection', () => {
+  // рецензия T13д, Minor 3: «уходят» — задача действует сейчас, иначе «уйдут»
+  const m = entry(A, 'Внешняя', ['preprocess', 'probes', 'tidy']);
+  const eff = { probes: { mode: 'model' }, tidy: { mode: 'off' } };
+  assert.deepEqual(liveTasks(m, eff, A), ['preprocess', 'probes']);
+  // справка действует на другом подключении или выключена; вид не в режиме «модель» (пауза)
+  assert.deepEqual(liveTasks(m, eff, B), ['probes']);
+  assert.deepEqual(liveTasks(m, { probes: { mode: 'off' } }, null), []);
+  assert.deepEqual(liveTasks(m, {}, null), []);
 });
