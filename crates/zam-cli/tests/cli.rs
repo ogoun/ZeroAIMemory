@@ -1,0 +1,273 @@
+//! Мелочи CLI `zam` под агентом без терминала (M8.10 §17.6в п. 2, 6) против заглушки HTTP:
+//! отказ на тело, испорченное кодировкой конвейера, и на пустое тело разбора — до запроса к
+//! серверу; голый id в `zam read` — одна попытка как записи журнала; строка умолчания
+//! `certainty` — после строки id, когда вывод не в терминал.
+mod common;
+
+use std::path::Path;
+use std::process::{Output, Stdio};
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+/// Id записи, которую отдаёт заглушка.
+const ID: &str = "01J0000000000000000000000E";
+/// Строка stderr об умолчании агента (как `DEFAULT_CERTAINTY_NOTE` клиента).
+const NOTE: &str =
+    "certainty: hypothesis (умолчание агента; проверено — --certainty theorem и доказательство)";
+/// Тело, которое PowerShell 5.1 без `$OutputEncoding` передаёт вместо кириллицы.
+const MANGLED: &str = "## ?????? ??????\n\n???? ?? ?????? CRLF ? shebang.\n";
+
+/// Заглушка записи журнала: `POST …/entries` — 201 с записью [`ID`] (`certainty: hypothesis`).
+fn entry_stub() -> (String, common::Seen) {
+    common::stub_body(Arc::new(|_: &str, _: &str, _: usize, _: &Value| {
+        let e = json!({"id": ID, "rev": 1, "kind": "insight", "certainty": "hypothesis"});
+        (201, e.to_string(), Duration::ZERO)
+    }))
+}
+
+/// `zam` в каталоге `dir` (он же «домашний») с адресом `url` и токеном.
+fn cmd(url: &str, dir: &Path) -> assert_cmd::Command {
+    let mut c = common::zam_cmd();
+    c.env("ZAM_URL", url)
+        .env("ZAM_TOKEN", "zam_x")
+        .env("HOME", dir)
+        .env("USERPROFILE", dir)
+        .current_dir(dir);
+    c
+}
+
+fn zam(url: &str, dir: &Path, args: &[&str], stdin: &[u8]) -> Output {
+    cmd(url, dir)
+        .args(args)
+        .write_stdin(stdin.to_vec())
+        .output()
+        .unwrap()
+}
+
+fn err(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stderr).into_owned()
+}
+
+/// `zam log insight` в Knowledge с видом `kind` и заголовком на кириллице.
+fn log_args<'a>(kind: &'a str, extra: &[&'a str]) -> Vec<&'a str> {
+    let mut a = vec![
+        "log",
+        "insight",
+        "--kind",
+        kind,
+        "--title",
+        "Сборка документа",
+        "--scope",
+        "global",
+    ];
+    a.extend_from_slice(extra);
+    a
+}
+
+/// M8.10 §17.6в п. 2: тело только из ASCII с сериями «??», а в заголовке кириллица — отказ, код
+/// 6, до запроса: из stdin — совет `$OutputEncoding` или `--body-file`, из файла — пересохранить
+/// его в UTF-8; то же у `zam log changelog` и `zam write` (флаг файла — `--file`).
+#[test]
+fn log_refuses_question_marks_body() {
+    let (url, seen) = entry_stub();
+    let d = common::sandbox("cli", "mangled-body");
+    let o = zam(&url, &d, &log_args("gotcha", &[]), MANGLED.as_bytes());
+    assert_eq!(o.status.code(), Some(6), "{}", err(&o));
+    let e = err(&o);
+    assert!(
+        e.contains(
+            "тело пришло без кириллицы (вместо неё „??“): PowerShell передал stdin не в UTF-8 — \
+             задайте `$OutputEncoding = [Text.UTF8Encoding]::new($false)` или передайте файл \
+             `--body-file`"
+        ),
+        "{e}"
+    );
+    let f = d.join("body.md");
+    std::fs::write(&f, MANGLED).unwrap();
+    let o = zam(
+        &url,
+        &d,
+        &log_args("gotcha", &["--body-file", f.to_str().unwrap()]),
+        b"",
+    );
+    assert_eq!(o.status.code(), Some(6), "{}", err(&o));
+    assert!(err(&o).contains("пересохраните его в UTF-8"), "{}", err(&o));
+    let sol = "0192f1c4-7a1e-7c3b-9a55-2b1f6f0d9e5a";
+    let o = zam(
+        &url,
+        &d,
+        &[
+            "log",
+            "changelog",
+            "--kind",
+            "fix",
+            "--title",
+            "Починка сборки",
+            "--solution",
+            sol,
+        ],
+        MANGLED.as_bytes(),
+    );
+    assert_eq!(o.status.code(), Some(6), "{}", err(&o));
+    assert!(err(&o).contains("`--body-file`"), "{}", err(&o));
+    let o = zam(
+        &url,
+        &d,
+        &["write", "knowledge:Сборка/Документы"],
+        MANGLED.as_bytes(),
+    );
+    assert_eq!(o.status.code(), Some(6), "{}", err(&o));
+    assert!(
+        err(&o).contains("или передайте файл `--file`"),
+        "{}",
+        err(&o)
+    );
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "{:?}",
+        seen.lock().unwrap()
+    );
+}
+
+/// M8.10 §17.6в п. 2: у `gotcha`, `failure`, `discovery`, `experiment` пустое тело (нет stdin и
+/// `--body-file`, одни пробелы) — отказ, код 6, до запроса; у `pattern` тело необязательно.
+#[test]
+fn log_refuses_empty_insight_body() {
+    let (url, seen) = entry_stub();
+    let d = common::sandbox("cli", "empty-body");
+    for kind in ["gotcha", "failure", "discovery", "experiment"] {
+        for stdin in [&b""[..], b" \n\t\n"] {
+            let o = zam(&url, &d, &log_args(kind, &[]), stdin);
+            assert_eq!(o.status.code(), Some(6), "{kind}: {}", err(&o));
+            assert!(
+                err(&o).contains("пустое тело: передайте --body-file <файл> или текст в stdin"),
+                "{kind}: {}",
+                err(&o)
+            );
+        }
+    }
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "{:?}",
+        seen.lock().unwrap()
+    );
+    let o = zam(&url, &d, &log_args("pattern", &[]), b"");
+    assert!(o.status.success(), "{}", err(&o));
+    assert_eq!(seen.lock().unwrap().len(), 1);
+}
+
+/// M8.10 §17.6в п. 2: английский текст с «??» в одном-двух местах при кириллице в заголовке —
+/// не испорченное тело: запись уходит как есть.
+#[test]
+fn log_accepts_ascii_body_with_questions() {
+    let (url, seen) = entry_stub();
+    let d = common::sandbox("cli", "ascii-questions");
+    let body = "Why?? The build failed on CI, retry with -v?? Fixed by LF.\n";
+    let o = zam(&url, &d, &log_args("gotcha", &[]), body.as_bytes());
+    assert!(o.status.success(), "{}", err(&o));
+    assert_eq!(String::from_utf8_lossy(&o.stdout), format!("{ID}@1\n"));
+    let s = seen.lock().unwrap();
+    assert_eq!(s.len(), 1, "{s:?}");
+    assert!(s[0].1.ends_with("/spaces/knowledge/entries"), "{s:?}");
+    assert_eq!(s[0].2["body"], body);
+}
+
+/// `std::process::Command` с программой, аргументами, окружением и каталогом `c` — чтобы
+/// направить stdout и stderr в один файл (у `assert_cmd::Command` своих потоков нет).
+fn to_std(c: &assert_cmd::Command) -> std::process::Command {
+    let mut s = std::process::Command::new(c.get_program());
+    s.args(c.get_args());
+    for (k, v) in c.get_envs() {
+        match v {
+            Some(v) => s.env(k, v),
+            None => s.env_remove(k),
+        };
+    }
+    if let Some(dir) = c.get_current_dir() {
+        s.current_dir(dir);
+    }
+    s
+}
+
+/// M8.10 §17.6в п. 6: stdout и stderr — один файл (не терминал, как у Codex): строка умолчания
+/// `certainty` идёт после строки id и отделена переводом строки — не склеивается с id.
+#[test]
+fn log_certainty_note_after_id_when_not_tty() {
+    let (url, _seen) = entry_stub();
+    let d = common::sandbox("cli", "certainty-order");
+    let body = d.join("body.md");
+    std::fs::write(&body, "Разбор: CRLF ломает shebang.\n").unwrap();
+    let mut c = cmd(&url, &d);
+    c.args(log_args("gotcha", &["--body-file", body.to_str().unwrap()]));
+    let out = d.join("out.txt");
+    let f = std::fs::File::create(&out).unwrap();
+    let status = to_std(&c)
+        .stdin(Stdio::null())
+        .stdout(f.try_clone().unwrap())
+        .stderr(f)
+        .status()
+        .unwrap();
+    let text = std::fs::read_to_string(&out).unwrap();
+    assert!(status.success(), "{text}");
+    assert_eq!(text, format!("{ID}@1\n\n{NOTE}\n"));
+}
+
+/// M8.10 §17.6в п. 6: `zam read <ULID>` без префикса — узла нет (404), id читается одной
+/// попыткой как запись журнала `e:<id>`; нет и записи — код 5 с подсказкой о префиксах; с
+/// `--section` попытки нет.
+#[test]
+fn read_bare_id_falls_back_to_entry() {
+    let missing = "01J0000000000000000000000Z";
+    let (url, seen) =
+        common::stub_body(Arc::new(move |_: &str, path: &str, _: usize, b: &Value| {
+            if path.contains("/nodes/") {
+                let p = json!({"type": "/problems/not-found", "title": "нет узла", "status": 404});
+                return (404, p.to_string(), Duration::ZERO);
+            }
+            let id = b["items"][0]["id"].as_str().unwrap_or_default().to_string();
+            let item = if id == format!("e:{ID}") {
+                json!({"id": id, "text": "# Запись\n\nТекст записи.\n"})
+            } else {
+                json!({"id": id, "error": "not_found"})
+            };
+            (200, json!({"items": [item]}).to_string(), Duration::ZERO)
+        }));
+    let d = common::sandbox("cli", "read-bare-id");
+    let o = zam(&url, &d, &["read", ID], b"");
+    assert!(o.status.success(), "{}", err(&o));
+    assert_eq!(
+        String::from_utf8_lossy(&o.stdout),
+        "# Запись\n\nТекст записи.\n"
+    );
+    {
+        let s = seen.lock().unwrap();
+        assert_eq!(s.len(), 2, "{s:?}");
+        assert!(s[0].1.contains(&format!("/nodes/{ID}")), "{s:?}");
+        assert!(s[1].1.ends_with("/read"), "{s:?}");
+        assert_eq!(s[1].2["items"][0]["id"], format!("e:{ID}"));
+    }
+    let o = zam(&url, &d, &["read", missing], b"");
+    assert_eq!(o.status.code(), Some(5), "{}", err(&o));
+    assert!(
+        err(&o).contains(&format!(
+            "{missing}: нет узла и записи журнала: укажите префикс: n: узел, i:/k:/c:… запись \
+             журнала"
+        )),
+        "{}",
+        err(&o)
+    );
+    // с `--section` — только узел
+    let before = seen.lock().unwrap().len();
+    let o = zam(&url, &d, &["read", ID, "--section", "Итоги"], b"");
+    assert_eq!(o.status.code(), Some(5), "{}", err(&o));
+    assert!(
+        err(&o).contains("нет заметки или секции «Итоги»"),
+        "{}",
+        err(&o)
+    );
+    let s = seen.lock().unwrap();
+    assert_eq!(s.len(), before + 1, "{s:?}");
+    assert!(!s[before].1.ends_with("/read"), "{s:?}");
+}

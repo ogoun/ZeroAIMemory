@@ -1721,8 +1721,9 @@ fn kimi_start_lines_within_limit() {
 }
 
 /// M8.10 §17.3: место строки буфера изменений вычитается, только если строка возможна — старт
-/// новой сессии (`startup`, `clear`) проекта с решением, с `CHANGELOG.md` в корне и без него
-/// (правка рецензии T13а, Important 1); на `compact`/`resume` и без решения предел — весь канал.
+/// новой сессии (`startup`, `clear`) проекта с решением и журналом изменений (`CHANGELOG.md` в
+/// корне; без журнала строки нет — M8.10 §17.6в п. 3); на `compact`/`resume` и без решения предел
+/// — весь канал.
 #[test]
 fn start_reserve_note_only_when_possible() {
     let _g = serial();
@@ -1734,16 +1735,19 @@ fn start_reserve_note_only_when_possible() {
         b[0]["output_limit"]["max"].clone()
     };
     let p = Proj::new("reserve-note");
-    let room = reserved_note(output_max_codex(), &max(&p, "r1", "startup"));
-    assert!(NOTE_ROOM.contains(&room), "без CHANGELOG.md: {room}");
+    assert_eq!(
+        max(&p, "r1", "startup"),
+        output_max_codex(),
+        "без CHANGELOG.md"
+    );
     p.write_changelog();
-    for (session, source) in [("r2", "startup"), ("r3", "clear")] {
-        assert_eq!(
-            reserved_note(output_max_codex(), &max(&p, session, source)),
-            room,
-            "{source}"
-        );
-    }
+    let room = reserved_note(output_max_codex(), &max(&p, "r2", "startup"));
+    assert!(NOTE_ROOM.contains(&room), "{room}");
+    assert_eq!(
+        reserved_note(output_max_codex(), &max(&p, "r3", "clear")),
+        room,
+        "clear"
+    );
     for (session, source) in [("r4", "compact"), ("r5", "resume")] {
         assert_eq!(max(&p, session, source), output_max_codex(), "{source}");
     }
@@ -1752,15 +1756,31 @@ fn start_reserve_note_only_when_possible() {
     assert_eq!(max(&p, "r6", "startup"), output_max_codex(), "без решения");
 }
 
-/// Правка рецензии T13а (Important 1): проект без `CHANGELOG.md` с 25 записями буфера — строка
-/// буфера («ещё не в CHANGELOG.md») стоит перед дайджестом Codex, уложенным ровно в
-/// `output_limit.max`; её место вычтено заранее — вывод ≤ 7500 байт, хвост дайджеста цел,
-/// страховка не сработала.
+/// M8.10 §17.6в п. 3: проект без `CHANGELOG.md` в корне и без запомненного журнала — строки
+/// буфера нет (25 записей буфера, ключевая точка есть); журнал по запомненному пути
+/// (`[changes] file` в `.zeroaimemory/config.toml`, файл без меток) — строка стоит перед
+/// дайджестом Codex, уложенным ровно в `output_limit.max`; её место вычтено заранее (правка
+/// рецензии T13а, Important 1) — вывод ≤ 7500 байт, хвост дайджеста цел, страховка не сработала.
 #[test]
-fn codex_note_without_changelog_within_7500() {
+fn codex_note_remembered_changelog_within_7500() {
     let _g = serial();
-    let p = Proj::new("note-no-changelog");
+    let p = Proj::new("note-remembered-changelog");
     assert!(!p.repo.join("CHANGELOG.md").exists());
+    let (url, _) = stub_exact_changes();
+    let ev = p.ev("SessionStart", "n0", json!({"source": "startup"}));
+    let ctx = start_context(&p.hook(&url, "session-start", "codex", &ev));
+    assert!(!ctx.contains("в буфере изменений"), "{ctx}");
+    std::fs::create_dir_all(p.repo.join("ZeroTranslator/docs")).unwrap();
+    std::fs::write(
+        p.repo.join("ZeroTranslator/docs/CHANGELOG.md"),
+        "# Журнал изменений\n\n## [Unreleased]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        p.repo.join(".zeroaimemory/config.toml"),
+        "[changes]\nfile = \"ZeroTranslator/docs/CHANGELOG.md\"\n",
+    )
+    .unwrap();
     let (url, seen) = stub_exact_changes();
     let ev = p.ev("SessionStart", "n1", json!({"source": "startup"}));
     let o = p.hook(&url, "session-start", "codex", &ev);

@@ -1,6 +1,8 @@
 //! `zam write <target> [--file f.md] [--message M] [--base-rev N] [--l0 TEXT]`.
 //!
-//! Текст — из `--file` или stdin (байты как есть, проверяется только UTF-8).
+//! Текст — из `--file` или stdin (байты как есть, проверяется только UTF-8; испорченный
+//! кодировкой конвейера — только ASCII с сериями «??» при кириллице в аргументах — отказ, код 6:
+//! [`super::log::check_mangled`], M8.10).
 //! Узла нет → `POST /nodes`; есть → `PUT` с `If-Match` (`--base-rev` или текущая
 //! ревизия). 409 → дифф `base → текущая` в stderr, код 4. Успех → `<id>@<rev>`.
 //! Перед записью в решение из `solution.toml` оно регистрируется (идемпотентно).
@@ -89,6 +91,8 @@ pub fn run(ctx: &Ctx, raw: &str, o: &Opts) -> Result<(), CliError> {
         return Err(CliError::input("не задан путь заметки"));
     }
     let mut text = content(o.file)?;
+    // испорченное кодировкой конвейера — отказ до запросов (M8.10 §17.6в п. 2)
+    super::log::check_mangled(&text, o.file, "--file")?;
     let local = if o.refs.is_empty() {
         Vec::new()
     } else {

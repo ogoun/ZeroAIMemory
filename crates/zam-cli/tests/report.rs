@@ -251,6 +251,23 @@ fn cli_report_no_title_error_input() {
     assert!(seen.lock().unwrap().is_empty(), "запрос к серверу");
 }
 
+/// M8.10 §17.6в п. 2: пустой файл отчёта (одни пробелы) — ошибка ввода «пустое тело» и с
+/// `--title`, до запроса к серверу.
+#[test]
+fn cli_report_empty_body_error_input() {
+    let (url, seen) = no_server();
+    let d = project("empty-body");
+    put(&d, "r.md", b" \n\n\t\n");
+    let e = input_err(&zam(
+        &url,
+        "zam_x",
+        &d,
+        &["report", "r.md", "--title", "Итоги"],
+    ));
+    assert!(e.contains("пустое тело: r.md пуст"), "{e}");
+    assert!(seen.lock().unwrap().is_empty(), "запрос к серверу");
+}
+
 #[test]
 fn cli_report_refs_tags_area() {
     let s = Srv::start("refs");

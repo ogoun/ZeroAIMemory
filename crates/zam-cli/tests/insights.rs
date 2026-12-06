@@ -435,8 +435,8 @@ fn insight_log_with_triggers_dedup_and_supersede() {
     let card = ok(&z(&["insight", "show", &first], b""));
     assert!(card.contains("[active] gotcha") && card.contains("триггер: file_glob:**/*.sh"));
 
-    // дубль: код 4, кандидаты и подсказки
-    let o = log(&[], b"");
+    // дубль: код 4, кандидаты и подсказки (тело есть: пустое у gotcha — код 6, M8.10)
+    let o = log(&[], "Снова про CRLF.\n".as_bytes());
     assert_eq!(o.status.code(), Some(4), "{}", err(&o));
     let e2 = err(&o);
     assert!(e2.contains(&first) && e2.contains("— title"), "{e2}");
@@ -962,16 +962,22 @@ fn decision_flags_need_kind_decision() {
     // замещение не-решения без --kind: вид старой записи — gotcha, код 6, запись не замещена
     let (url, tok) = start("decision-kind");
     let z = |args: &[&str]| zam(&url, &tok, &r, args, b"");
-    let id = id_of(&ok(&z(&[
-        "log",
-        "insight",
-        "--kind",
-        "gotcha",
-        "--title",
-        "LF в shell-скриптах",
-        "--scope",
-        "global",
-    ])));
+    let id = id_of(&ok(&zam(
+        &url,
+        &tok,
+        &r,
+        &[
+            "log",
+            "insight",
+            "--kind",
+            "gotcha",
+            "--title",
+            "LF в shell-скриптах",
+            "--scope",
+            "global",
+        ],
+        "CRLF ломает shebang.\n".as_bytes(),
+    )));
     let o = z(&[
         "insight",
         "supersede",
@@ -1031,8 +1037,12 @@ fn log_insight_evidence_flags() {
         "--evidence-result",
         "20 мин → 9 мин",
     ];
-    let id = id_of(&ok(&z(
-        &[&base[..], &["--certainty", "theorem"], &ev].concat()
+    let id = id_of(&ok(&zam(
+        &url,
+        &tok,
+        &r,
+        &[&base[..], &["--certainty", "theorem"], &ev].concat(),
+        "Замер на трёх сборках.\n".as_bytes(),
     )));
     let e = json(&z(&["insight", "show", &id, "--json"]));
     assert_eq!(e["certainty"], "theorem", "{e}");

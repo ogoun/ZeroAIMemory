@@ -328,6 +328,27 @@ fn flush_write_idempotent_keeps_bom_crlf() {
         "{fresh:?}"
     );
     assert!(fresh.contains(&format!("zam:c:{a}")) && fresh.contains(&format!("zam:c:{b}")));
+    // M8.10 §17.6в п. 3: путь `--write <файл>` запомнен — `flush` без пути сверяет и пишет его
+    assert!(
+        p.read(".zeroaimemory/config.toml")
+            .contains("[changes]\nfile = \"docs/CHANGES.md\"\n"),
+        "{}",
+        p.read(".zeroaimemory/config.toml")
+    );
+    let c = p.log("feat", "Третье", "", &[]);
+    let v = json_of(&p.zam(&["changes", "flush", "--json", "--no-docs"], b""));
+    assert_eq!(
+        (
+            v["file"].as_str(),
+            v["pending"].as_u64(),
+            v["already"].as_u64()
+        ),
+        (Some("docs/CHANGES.md"), Some(1), Some(2)),
+        "{v}"
+    );
+    ok(&p.zam(&["changes", "flush", "--write", "--no-docs"], b""));
+    assert!(p.read("docs/CHANGES.md").contains(&format!("zam:c:{c}")));
+    assert!(!p.read("CHANGELOG.md").contains(&format!("zam:c:{c}")));
 }
 
 /// Долг документации на подставном проекте: документы, упоминающие изменённые файлы, и заметка
@@ -422,8 +443,11 @@ fn session_start_note_at_key_points_only() {
     // обычный коммит основной ветки, 2 записи — тишина
     let c = p.session_start("s-1", "startup");
     assert!(!c.contains(marker), "{c}");
-    // тег на HEAD — строка
+    // тег на HEAD, но журнала изменений нет — тишина (M8.10 §17.6в п. 3)
     git(&p.root, &["tag", "v1"]);
+    assert!(!p.session_start("s-2a", "startup").contains(marker));
+    // журнал есть, тег на HEAD — строка
+    p.write("CHANGELOG.md", "# Журнал изменений\n");
     let c = p.session_start("s-2", "startup");
     assert!(
         c.contains("в буфере изменений 2 записи changelog, ещё не в CHANGELOG.md (на HEAD тег v1)"),

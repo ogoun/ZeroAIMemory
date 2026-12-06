@@ -229,12 +229,17 @@ pub struct Subtasks<'a> {
     pub top: bool,
 }
 
+/// Значение `--status`, которое значит «все статусы» (M8.10 §17.6в п. 6).
+const STATUS_ALL: &str = "all";
+
 /// Параметры ленты задач: `kind`, статусы (`status` или по умолчанию [`ACTIVE`]; с `--parent` —
 /// все статусы: продолжение карточки показывает и выполненные шаги **[решение исполнителя,
-/// задача 5 M7.2]**), `top_level`, `parent`.
+/// задача 5 M7.2]**; `--status all` — все статусы, без параметра, M8.10 §17.6в п. 6),
+/// `top_level`, `parent`.
 fn list_query<'a>(status: Option<&'a str>, sub: Subtasks<'a>) -> Vec<(&'static str, &'a str)> {
     let mut q = vec![("kind", "task")];
     match (status, sub.parent) {
+        (Some(s), _) if s.trim().eq_ignore_ascii_case(STATUS_ALL) => {}
         (Some(s), _) => q.push(("status", s)),
         (None, None) => q.push(("status", ACTIVE)),
         (None, Some(_)) => {}
@@ -560,6 +565,12 @@ mod tests {
         assert_eq!(
             list_query(None, kids),
             [("kind", "task"), ("parent", "01P")]
+        );
+        // M8.10 §17.6в п. 6: `--status all` — все статусы, без параметра `status`
+        assert_eq!(list_query(Some("all"), none), [("kind", "task")]);
+        assert_eq!(
+            list_query(Some("ALL"), top),
+            [("kind", "task"), ("top_level", "1")]
         );
     }
 

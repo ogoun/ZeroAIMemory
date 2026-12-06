@@ -15,8 +15,11 @@
 //!   (`--all-entries` — показать и их; `--write` их всё равно не дублирует).
 //! - **Раздел** ([`render`]) — Keep a Changelog, текст записей дословно, без модели; без
 //!   `--write` — Markdown в stdout, с `--write` — вставка в `## [Unreleased]` файла (по умолчанию
-//!   `CHANGELOG.md` в корне проекта; путь — от текущего каталога), в stdout — итог одной строкой.
-//!   Журнал изменений и без `--write` — `CHANGELOG.md` корня (сверка меток).
+//!   журнал проекта — см. ниже; путь — от текущего каталога), в stdout — итог одной строкой.
+//! - **Журнал изменений** ([`changelog_path`], M8.10 §17.6в п. 3): путь `--write <файл>` внутри
+//!   корня запоминается в `.zeroaimemory/config.toml` проекта (`[changes] file`, от корня,
+//!   [`remember_file`]); без пути — запомненный журнал, иначе `CHANGELOG.md` корня. По нему же
+//!   сверяет метки строка дайджеста ([`note`]).
 //! - **Долг документации** ([`docs`]) — раздел «Документы к пересмотру» (`--no-docs` — без него,
 //!   `--all-docs` — и по документам-записям: планам, журналам этапов, ADR).
 //!
@@ -258,6 +261,107 @@ fn read_changelog(path: &Path) -> Result<Option<String>, CliError> {
         .map_err(|_| CliError::input(format!("{}: не UTF-8", path.display())))
 }
 
+/// Файл настроек проекта (от корня), где [`remember_file`] хранит путь журнала изменений.
+const PROJECT_CONFIG: &str = ".zeroaimemory/config.toml";
+/// Таблица пути журнала изменений в [`PROJECT_CONFIG`].
+const CONFIG_TABLE: &str = "changes";
+/// Ключ пути журнала изменений (от корня, `/`) в таблице [`CONFIG_TABLE`].
+const CONFIG_KEY: &str = "file";
+/// Предел [`PROJECT_CONFIG`] при чтении пути, байт (как у настроек хуков).
+const PROJECT_CONFIG_MAX: u64 = 1024 * 1024;
+
+/// Запомненный путь журнала изменений проекта `root` — `[changes] file` в
+/// `.zeroaimemory/config.toml` (от корня; M8.10 §17.6в п. 3, пишет [`remember_file`]). Нет
+/// файла, таблицы, ключа, значение пустое или файл не разобран — `None`.
+pub fn remembered_file(root: &Path) -> Option<String> {
+    let path = root.join(PROJECT_CONFIG);
+    let meta = std::fs::metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() > PROJECT_CONFIG_MAX {
+        return None;
+    }
+    let text = std::fs::read_to_string(&path).ok()?;
+    let t: toml::Table = text
+        .strip_prefix('\u{feff}')
+        .unwrap_or(&text)
+        .parse()
+        .ok()?;
+    let f = t.get(CONFIG_TABLE)?.get(CONFIG_KEY)?.as_str()?.trim();
+    (!f.is_empty()).then(|| f.to_string())
+}
+
+/// Журнал изменений проекта `root` для сверки меток (M8.10 §17.6в п. 3): запомненный путь
+/// ([`remembered_file`]), иначе `CHANGELOG.md` корня, если он есть; ни того, ни другого — `None`.
+pub fn changelog_path(root: &Path) -> Option<PathBuf> {
+    if let Some(rel) = remembered_file(root) {
+        return Some(root.join(rel));
+    }
+    let p = root.join(CHANGELOG_FILE);
+    p.is_file().then_some(p)
+}
+
+/// Текст `.zeroaimemory/config.toml` (`old`, нет — пусто) с `[changes] file = rel`: прочие
+/// таблицы, комментарии, BOM и CRLF — на месте (`toml_edit`, как у `zam agent-memory`); уже
+/// записано — `None`; файл не разобран или `changes` — не таблица — ошибка.
+pub fn with_remembered(old: Option<&str>, rel: &str) -> Result<Option<String>, String> {
+    use super::init::merge;
+    let (bom, body, crlf) = merge::toml_split(old.unwrap_or(""));
+    let mut doc = merge::toml_parse(body)?;
+    if doc
+        .get(CONFIG_TABLE)
+        .and_then(|t| t.get(CONFIG_KEY))
+        .and_then(|v| v.as_str())
+        == Some(rel)
+    {
+        return Ok(None);
+    }
+    if doc.get(CONFIG_TABLE).is_none() {
+        doc.insert(
+            CONFIG_TABLE,
+            toml_edit::Item::Table(toml_edit::Table::new()),
+        );
+    }
+    let t = doc
+        .get_mut(CONFIG_TABLE)
+        .and_then(toml_edit::Item::as_table_like_mut)
+        .ok_or_else(|| format!("{CONFIG_TABLE} — не таблица TOML"))?;
+    t.insert(CONFIG_KEY, toml_edit::value(rel));
+    Ok(Some(merge::toml_join(bom, &doc, crlf)))
+}
+
+/// `--write <файл>` (M8.10 §17.6в п. 3): путь `rel` (от корня `root`, `/`) запоминается в
+/// `[changes] file` файла `.zeroaimemory/config.toml` проекта — по нему сверяет метки строка
+/// дайджеста ([`note::pending`]) и `flush` без пути. Сбой записи — предупреждение в stderr:
+/// журнал уже записан, команда успешна.
+fn remember_file(root: &Path, rel: &str) {
+    let path = root.join(PROJECT_CONFIG);
+    let r = super::init::read_opt(&path)
+        .map_err(|e| e.msg)
+        .and_then(|old| with_remembered(old.as_deref(), rel))
+        .and_then(|text| match text {
+            None => Ok(()),
+            Some(t) => super::init::resolve_in_root(root, &path)
+                .and_then(|target| super::init::write_project_file(&target, t.as_bytes()))
+                .map_err(|e| e.msg),
+        });
+    if let Err(e) = r {
+        eprintln!(
+            "предупреждение: путь журнала изменений не запомнен в {PROJECT_CONFIG} ({e}) — \
+             задайте [{CONFIG_TABLE}] {CONFIG_KEY} = \"{rel}\" вручную"
+        );
+    }
+}
+
+/// Путь `rel` ([`rel_to`]) — внутри корня: относительный, без `..`.
+fn is_inside(rel: &str) -> bool {
+    let p = Path::new(rel);
+    !rel.is_empty()
+        && p.is_relative()
+        && !rel.starts_with('/')
+        && !p
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+}
+
 /// Путь `p` от корня проекта `/` (вне корня — как есть); файла может ещё не быть.
 fn rel_to(root: &Path, p: &Path) -> String {
     let abs = |x: &Path| {
@@ -291,9 +395,10 @@ pub fn flush(ctx: &Ctx, o: &Flush) -> Result<(), CliError> {
     }
     let v = list_entries(ctx, &guid, &q, None, true)?;
     let entries = live_after(v["items"].as_array().map_or(&[][..], Vec::as_slice), &since);
+    // журнал: путь `--write` (от текущего каталога), иначе запомненный, иначе корневой
     let file: PathBuf = match o.write {
         Some(Some(p)) => cwd.join(p),
-        _ => root.join(CHANGELOG_FILE),
+        _ => changelog_path(&root).unwrap_or_else(|| root.join(CHANGELOG_FILE)),
     };
     let file_rel = rel_to(&root, &file);
     let existing = read_changelog(&file)?;
@@ -317,6 +422,10 @@ pub fn flush(ctx: &Ctx, o: &Flush) -> Result<(), CliError> {
         let r = render::insert(existing.as_deref(), &pend);
         if !r.added.is_empty() {
             write_file(&file, r.text.as_bytes())?;
+        }
+        // путь `--write <файл>` внутри корня — запомнить для дайджеста и `flush` без пути
+        if matches!(o.write, Some(Some(_))) && is_inside(&file_rel) {
+            remember_file(&root, &file_rel);
         }
         written = Some(json!({"path": file_rel, "added": r.added.len()}));
     }
@@ -401,6 +510,8 @@ pub struct Debt {
     changed: usize,
     /// Индекс ссылок не получен (ни сервер, ни кэш хуков).
     no_index: bool,
+    /// Обход и чтение документов остановлены по сроку ([`docs::SCAN_TIME`]): прочитано документов.
+    stopped: Option<usize>,
 }
 
 /// Долг документации по записям `entries` (см. [`docs`]); `changelog` — путь журнала изменений от
@@ -421,18 +532,37 @@ fn doc_debt(
             bare,
             changed: 0,
             no_index: false,
+            stopped: None,
         };
     }
-    let files = docs::doc_files(root, records);
-    let hits = docs::scan_docs(root, &files, &changed, entries, &[changelog.to_string()]);
+    // обход и чтение документов — до срока (M8.10 §17.6в п. 5)
+    let until = std::time::Instant::now() + docs::SCAN_TIME;
+    let (files, walk_stopped) = docs::doc_files(root, records, until);
+    let scan = docs::scan_docs(
+        root,
+        &files,
+        &changed,
+        entries,
+        &[changelog.to_string()],
+        until,
+    );
     let index = super::refs::refs_index(ctx, guid, root);
     Debt {
-        files: hits,
+        stopped: (walk_stopped || scan.stopped).then_some(scan.checked),
+        files: scan.hits,
         memory: docs::memory_hits(index.as_ref(), &changed, entries),
         bare,
         changed: changed.len(),
         no_index: index.is_none(),
     }
+}
+
+/// Строка остановки обхода документов по сроку (M8.10 §17.6в п. 5): `n` — прочитано документов.
+fn stopped_line(n: usize) -> String {
+    format!(
+        "обход документов остановлен по сроку: {n} {}",
+        zam_core::text::plural_ru(n as u64, "файл", "файла", "файлов")
+    )
 }
 
 /// `c:E1, c:E2 +N`.
@@ -528,6 +658,10 @@ impl Debt {
                 "Индекс ссылок памяти (`GET /file-refs`) не получен — записи памяти не сверены.\n",
             );
         }
+        if let Some(n) = self.stopped {
+            s.push_str(&stopped_line(n));
+            s.push('\n');
+        }
         s
     }
 
@@ -545,6 +679,7 @@ impl Debt {
             })).collect::<Vec<_>>(),
             "entries_without_files": self.bare,
             "index": !self.no_index,
+            "stopped_after": self.stopped,
         })
     }
 }
@@ -612,8 +747,10 @@ mod tests {
             bare: 2,
             changed: 1,
             no_index: false,
+            stopped: None,
         };
         let r = d.render();
+        assert!(!r.contains("по сроку"), "{r}");
         assert!(
             r.contains("- `docs/a.md` — упоминает `src/x.rs` (как `x.rs`; c:E1, c:E2, c:E3 +1)\n"),
             "{r}"
@@ -623,5 +760,20 @@ mod tests {
             "{r}"
         );
         assert!(r.contains("Записей без `refs.files`: 2"), "{r}");
+        // M8.10 §17.6в п. 5: остановка по сроку — строка с числом прочитанных документов
+        let d = Debt {
+            stopped: Some(21),
+            ..d
+        };
+        let r = d.render();
+        assert!(
+            r.ends_with("\nобход документов остановлен по сроку: 21 файл\n"),
+            "{r}"
+        );
+        assert_eq!(d.json()["stopped_after"], 21);
+        assert_eq!(
+            stopped_line(5),
+            "обход документов остановлен по сроку: 5 файлов"
+        );
     }
 }

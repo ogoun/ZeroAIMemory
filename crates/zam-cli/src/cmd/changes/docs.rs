@@ -5,9 +5,11 @@
 //!   `zam log changelog --ref` кладёт туда нормализованные пути ссылок).
 //! - **Файлы проекта** ([`scan_docs`]) — сервер файлов проекта не видит, поэтому поиск — в `zam`
 //!   по рабочему каталогу **[решение исполнителя M8.5]**: документы [`DOC_EXTS`] из
-//!   `git ls-files --cached --others --exclude-standard` (исключения `.gitignore`); вне git — обход
-//!   каталогов без `.git`, `.zeroaimemory`, `target`, `node_modules`, `dist`, `build` и скрытых.
-//!   Файл больше [`DOC_MAX`] байт, сам журнал изменений и `.zeroaimemory/` — мимо.
+//!   `git ls-files --cached --others --exclude-standard` (исключения `.gitignore`); вне git — файлы
+//!   корня и каталог `docs/` без `.git`, `.zeroaimemory`, `target`, `node_modules`, `dist`,
+//!   `build` и скрытых (M8.10 §17.6в п. 5, [`walk`]). Обход и чтение — до [`SCAN_TIME`], дальше —
+//!   без ошибки, с числом прочитанных документов. Файл больше [`DOC_MAX`] байт, сам журнал
+//!   изменений и `.zeroaimemory/` — мимо.
 //!   Документы-записи своего времени ([`is_record`]: имя с даты или номера — планы, журналы
 //!   этапов, исследования, ADR; `CHANGELOG`, `HISTORY`, `NEWS`, `RELEASES`) задним числом не
 //!   правят — по умолчанию мимо (`--all-docs` — и они) **[решение исполнителя M8.5]**.
@@ -24,6 +26,7 @@
 //!   уже несёт, а потребители символов — код, не документы **[решение исполнителя M8.5]**.
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -37,6 +40,11 @@ pub const DOC_EXTS: [&str; 6] = ["md", "markdown", "mdx", "rst", "adoc", "txt"];
 pub const DOC_MAX: u64 = 4 * 1024 * 1024;
 /// Предел числа документов обхода вне git.
 const WALK_MAX: usize = 20_000;
+/// Каталог документов, который обход вне git проходит целиком ([`walk`]).
+const DOCS_DIR: &str = "docs";
+/// Срок обхода и чтения документов долга документации (M8.10 §17.6в п. 5): дальше — без ошибки,
+/// строка «обход документов остановлен по сроку: N файлов».
+pub const SCAN_TIME: Duration = Duration::from_secs(2);
 /// Каталоги, которые обход вне git пропускает (и скрытые — с `.`), как у карты кода.
 const SKIP_DIRS: [&str; 6] = [
     ".git",
@@ -247,8 +255,9 @@ pub fn is_record(path: &str) -> bool {
 }
 
 /// Документы проекта: относительные пути `/` (см. модуль); `records` — и документы-записи
-/// ([`is_record`]).
-pub fn doc_files(root: &Path, records: bool) -> Vec<String> {
+/// ([`is_record`]). Вне git — обход ([`walk`]) до срока `until`; второе значение — обход
+/// остановлен по сроку (список неполный).
+pub fn doc_files(root: &Path, records: bool, until: Instant) -> (Vec<String>, bool) {
     let is_doc = |p: &str| {
         Path::new(p)
             .extension()
@@ -270,23 +279,30 @@ pub fn doc_files(root: &Path, records: bool) -> Vec<String> {
     let listed = listed.ok().filter(|z| {
         z.iter().any(|&b| b != 0) || scan::git_run(root, &["check-ignore", "-q", "."]).is_err()
     });
-    let mut files: Vec<String> = match listed {
-        Some(z) => z
-            .split(|&b| b == 0)
-            .filter_map(|p| std::str::from_utf8(p).ok())
-            .filter(|p| !p.is_empty() && is_doc(p))
-            .map(str::to_string)
-            .collect(),
-        None => walk(root, &is_doc),
+    let (mut files, stopped): (Vec<String>, bool) = match listed {
+        Some(z) => (
+            z.split(|&b| b == 0)
+                .filter_map(|p| std::str::from_utf8(p).ok())
+                .filter(|p| !p.is_empty() && is_doc(p))
+                .map(str::to_string)
+                .collect(),
+            false,
+        ),
+        None => walk(root, &is_doc, until),
     };
     files.retain(|p| !p.starts_with(".zeroaimemory/") && (records || !is_record(p)));
     files.sort();
     files.dedup();
-    files
+    (files, stopped)
 }
 
-/// Обход вне git (стек каталогов, без символических ссылок) до [`WALK_MAX`] документов.
-fn walk(root: &Path, is_doc: &dyn Fn(&str) -> bool) -> Vec<String> {
+/// Обход вне git (стек каталогов, без символических ссылок) до [`WALK_MAX`] документов и срока
+/// `until` (второе значение — остановлен по сроку): файлы корня без его подкаталогов и каталог
+/// [`DOCS_DIR`] целиком (M8.10 §17.6в п. 5: без git исключений `.gitignore` нет, а корпус текстов
+/// проекта — тысячи `.txt` на сотни МБ — читался десятки секунд). Свой разбор `.gitignore` и
+/// `.ignore` не делается: крейта `ignore` в рабочем пространстве нет **[решение исполнителя
+/// M8.10]**, по спецификации — тогда только корень и `docs/`; поэтому и `.txt` — только оттуда.
+fn walk(root: &Path, is_doc: &dyn Fn(&str) -> bool, until: Instant) -> (Vec<String>, bool) {
     let mut out = Vec::new();
     let mut stack: Vec<(PathBuf, String)> = vec![(root.to_path_buf(), String::new())];
     while let Some((dir, prefix)) = stack.pop() {
@@ -294,6 +310,9 @@ fn walk(root: &Path, is_doc: &dyn Fn(&str) -> bool) -> Vec<String> {
             continue;
         };
         for e in rd.flatten() {
+            if Instant::now() >= until {
+                return (out, true);
+            }
             let (Ok(t), Some(name)) = (e.file_type(), e.file_name().to_str().map(str::to_string))
             else {
                 continue;
@@ -303,33 +322,46 @@ fn walk(root: &Path, is_doc: &dyn Fn(&str) -> bool) -> Vec<String> {
             }
             let rel = format!("{prefix}{name}");
             if t.is_dir() {
-                if !name.starts_with('.') && !SKIP_DIRS.contains(&name.as_str()) {
+                // в корне — только `docs/`, ниже — все, кроме скрытых и служебных
+                let wanted = !prefix.is_empty() || name == DOCS_DIR;
+                if wanted && !name.starts_with('.') && !SKIP_DIRS.contains(&name.as_str()) {
                     stack.push((e.path(), format!("{rel}/")));
                 }
             } else if t.is_file() && is_doc(&rel) {
                 out.push(rel);
                 if out.len() >= WALK_MAX {
-                    return out;
+                    return (out, false);
                 }
             }
         }
     }
-    out
+    (out, false)
+}
+
+/// Итог [`scan_docs`]: документы к пересмотру, сколько документов прочитано и остановлен ли
+/// просмотр по сроку.
+#[derive(Debug, Default)]
+pub struct Scan {
+    pub hits: Vec<DocHit>,
+    pub checked: usize,
+    pub stopped: bool,
 }
 
 /// Документы проекта `docs` (пути от `root`), упоминающие изменённое `changed` (см. модуль);
 /// `exclude` — пути, которые не смотреть (сам журнал изменений). `entries` — записи буфера (их
-/// `refs.files` — правленные в той же работе документы).
+/// `refs.files` — правленные в той же работе документы). Срок `until` (M8.10 §17.6в п. 5) —
+/// проверка перед каждым документом: дальше — остановка без ошибки, найденное остаётся.
 pub fn scan_docs(
     root: &Path,
     docs: &[String],
     changed: &[Changed],
     entries: &[Value],
     exclude: &[String],
-) -> Vec<DocHit> {
+    until: Instant,
+) -> Scan {
     let ns = needles(changed);
     if ns.is_empty() {
-        return Vec::new();
+        return Scan::default();
     }
     let pattern = ns
         .iter()
@@ -340,7 +372,7 @@ pub fn scan_docs(
         .size_limit(64 * 1024 * 1024)
         .build()
     else {
-        return Vec::new();
+        return Scan::default();
     };
     let by_text: HashMap<&str, Vec<&Needle>> = ns.iter().fold(HashMap::new(), |mut m, n| {
         m.entry(n.text.as_str()).or_default().push(n);
@@ -355,10 +387,14 @@ pub fn scan_docs(
                 .or_insert_with(|| files_of_entry(entries, id));
         }
     }
-    let mut out = Vec::new();
+    let mut out = Scan::default();
     for doc in docs {
         if exclude.iter().any(|x| same_path(x, doc)) {
             continue;
+        }
+        if Instant::now() >= until {
+            out.stopped = true;
+            break;
         }
         let full = root.join(doc);
         if !std::fs::metadata(&full).is_ok_and(|m| m.is_file() && m.len() <= DOC_MAX) {
@@ -367,6 +403,7 @@ pub fn scan_docs(
         let Ok(bytes) = std::fs::read(&full) else {
             continue;
         };
+        out.checked += 1;
         let text = String::from_utf8_lossy(&bytes);
         // (изменённое, форма) → записи
         let mut found: BTreeMap<(usize, String), Vec<String>> = BTreeMap::new();
@@ -414,7 +451,7 @@ pub fn scan_docs(
             }
         }
         if !found.is_empty() {
-            out.push(DocHit {
+            out.hits.push(DocHit {
                 path: doc.clone(),
                 reasons: reasons_of(changed, found),
             });
@@ -604,6 +641,45 @@ mod tests {
         d
     }
 
+    /// Срок, которого тест не достигнет.
+    fn later() -> Instant {
+        Instant::now() + Duration::from_secs(3600)
+    }
+
+    /// M8.10 §17.6в п. 5: вне git обход берёт файлы корня и `docs/` — корпус `.txt` и документы
+    /// прочих каталогов мимо; срок вышел — обход и чтение останавливаются без ошибки, найденное
+    /// до срока остаётся.
+    #[test]
+    fn scan_docs_outside_git_skips_txt_corpus() {
+        let root = tmp("txt-corpus");
+        let w = |p: &str, t: &str| {
+            let f = root.join(p);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, t).unwrap();
+        };
+        let text = "См. crates/a/src/x.rs.\n";
+        w("notes.txt", text);
+        w("docs/a.txt", text);
+        w("docs/deep/b.md", text);
+        for i in 0..50 {
+            w(&format!("corpus/part{i}.txt"), text);
+        }
+        w("corpus/sub/c.md", text);
+        w("ZeroTranslator/docs/d.md", text);
+        let (docs, stopped) = doc_files(&root, false, later());
+        assert!(!stopped);
+        assert_eq!(docs, ["docs/a.txt", "docs/deep/b.md", "notes.txt"]);
+        let es = [entry("E1", &["crates/a/src/x.rs"])];
+        let (changed, _) = changed_refs(&es);
+        let scan = scan_docs(&root, &docs, &changed, &es, &[], later());
+        assert_eq!((scan.hits.len(), scan.checked, scan.stopped), (3, 3, false));
+        // срок вышел: обход — пустой список и признак остановки, чтение — ни одного документа
+        let (none, stopped) = doc_files(&root, false, Instant::now());
+        assert!(none.is_empty() && stopped, "{none:?}");
+        let scan = scan_docs(&root, &docs, &changed, &es, &[], Instant::now());
+        assert_eq!((scan.hits.len(), scan.checked, scan.stopped), (0, 0, true));
+    }
+
     /// Подставной проект без git: документы обходом, упоминания путей и символов с причинами;
     /// документ из `refs.files` той же записи и сам журнал изменений — мимо.
     #[test]
@@ -632,8 +708,9 @@ mod tests {
         let (changed, _) = changed_refs(&es);
         w("docs/plans/2026-11-30-plan.md", "crates/a/src/x.rs\n");
         w("docs/adr/0001-choice.md", "crates/a/src/x.rs\n");
-        assert_eq!(doc_files(&root, true).len(), 7);
-        let docs = doc_files(&root, false);
+        assert_eq!(doc_files(&root, true, later()).0.len(), 7);
+        let (docs, stopped) = doc_files(&root, false, later());
+        assert!(!stopped);
         assert_eq!(
             docs,
             [
@@ -643,7 +720,16 @@ mod tests {
                 "docs/other.md"
             ]
         );
-        let hits = scan_docs(&root, &docs, &changed, &es, &["CHANGELOG.md".into()]);
+        let scan = scan_docs(
+            &root,
+            &docs,
+            &changed,
+            &es,
+            &["CHANGELOG.md".into()],
+            later(),
+        );
+        assert_eq!((scan.checked, scan.stopped), (4, false));
+        let hits = scan.hits;
         let paths: Vec<&str> = hits.iter().map(|h| h.path.as_str()).collect();
         assert_eq!(
             paths,

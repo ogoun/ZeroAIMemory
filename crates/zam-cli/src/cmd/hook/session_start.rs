@@ -1323,8 +1323,9 @@ mod tests {
 
     /// M8.10 §17.3: место строк клиента до `/recall` — строки сроков хуков (те, что выведет
     /// старт), итог обновления `zam` (не у Claude Code: там он в `systemMessage`); строка буфера
-    /// изменений — только если возможна: решение проекта и старт новой сессии (`startup`, `clear`
-    /// или без `source`); `CHANGELOG.md` не условие (правка рецензии T13а, Important 1).
+    /// изменений — только если возможна: решение проекта, старт новой сессии (`startup`, `clear`
+    /// или без `source`) и журнал изменений — `CHANGELOG.md` корня или запомненный `[changes]
+    /// file` (M8.10 §17.6в п. 3: без журнала строки нет — и места нет).
     #[test]
     fn start_reserve_lines_and_note() {
         let root = tmp("start-reserve");
@@ -1373,8 +1374,16 @@ mod tests {
             start_reserve(&claude, &s, &[], None, Some("startup"), Some(note)),
             crate::cmd::changes::note::reserve(Agent::Claude) + 1
         );
-        // без `CHANGELOG.md` строка тоже бывает (все записи буфера — «не в нём») — место то же
+        // без журнала изменений строки нет (M8.10 §17.6в п. 3) — и места нет
         std::fs::remove_file(root.join("CHANGELOG.md")).unwrap();
+        assert_eq!(start_reserve(&env, &s, &[], None, Some("startup"), None), 0);
+        // журнал по запомненному пути `[changes] file` — место снова есть
+        std::fs::create_dir_all(root.join(".zeroaimemory")).unwrap();
+        std::fs::write(
+            root.join(".zeroaimemory/config.toml"),
+            "[changes]\nfile = \"docs/CHANGELOG.md\"\n",
+        )
+        .unwrap();
         assert_eq!(start_reserve(&env, &s, &[], None, Some("startup"), None), r);
     }
 

@@ -1,0 +1,15 @@
+{
+  "session_id": "019af2c1-0000-7000-8000-0000000000c2",
+  "turn_id": "019af2c1-0000-7000-8000-0000000000d1",
+  "transcript_path": "@TRANSCRIPT@",
+  "cwd": "@ROOT@",
+  "hook_event_name": "PostToolUse",
+  "model": "gpt-5.1-codex",
+  "permission_mode": "default",
+  "tool_name": "Bash",
+  "tool_input": {
+    "command": "./deploy.sh"
+  },
+  "tool_response": "./deploy.sh: line 1: /bin/bash^M: bad interpreter: No such file or directory\n",
+  "tool_use_id": "exec-6f1c2a9e-3b7d-4c11-9e2a-5d8f0b4c7a31"
+}

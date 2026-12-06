@@ -371,6 +371,23 @@ fn task_status_empty_next_accepted() {
     assert_eq!((status.as_str(), next.as_deref()), ("done", Some("")));
 }
 
+/// M8.10 §17.6в п. 6: `zam search --limit N` — скрытый синоним `--top-k` (в справке не виден),
+/// предел 1–100 тот же.
+#[test]
+fn search_limit_alias_of_top_k() {
+    for flag in ["--top-k", "--limit"] {
+        let Ok(Cli {
+            cmd: Cmd::Search { top_k, .. },
+        }) = parse(&["search", "запрос", flag, "7"])
+        else {
+            panic!("search {flag} 7");
+        };
+        assert_eq!(top_k, Some(7), "{flag}");
+    }
+    assert!(parse(&["search", "запрос", "--limit", "101"]).is_err());
+    assert!(arg_help(&["search"], "top-k").1.is_empty());
+}
+
 /// M8.10 §17.4: `task add` и `task create` — скрытые псевдонимы `new` (в справке не видны);
 /// `--next-step` — видимый синоним `--next` у `new` и `status`; `task set|update` — ошибка
 /// разбора с подсказкой ([`task_cmd_hint`]), прочие команды подсказки не дают.

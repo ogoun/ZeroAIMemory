@@ -219,7 +219,8 @@ enum Cmd {
         #[arg(long, default_value = "brief", value_parser = ["brief", "chunks", "notes"])]
         mode: String,
         /// Число результатов (1–100)
-        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=100))]
+        // `--limit` — скрытый синоним (M8.10 §17.6в п. 6): так называется флаг лент `zam`
+        #[arg(long, alias = "limit", value_parser = clap::value_parser!(u32).range(1..=100))]
         top_k: Option<u32>,
         /// Серверный реранк первых кандидатов (медленнее, точнее порядок; нужна модель
         /// реранкера: zam-server models fetch --reranker)
@@ -799,7 +800,7 @@ impl InsightArgs {
 enum TaskCmd {
     /// Лента задач (по умолчанию open, in_progress, blocked; страница — 200)
     List {
-        /// Статусы через запятую: open, in_progress, blocked, done, dropped
+        /// Статусы через запятую: open, in_progress, blocked, done, dropped; all — все статусы
         #[arg(long)]
         status: Option<String>,
         /// Knowledge вместо решения

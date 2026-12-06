@@ -1268,6 +1268,91 @@ fn post_tool_codex_stderr_hint() {
     empty(&o);
 }
 
+/// Сессия входов хука Codex 0.174 из фикстур `fixtures/codex-0.174/`.
+const CODEX_0174_SESSION: &str = "019af2c1-0000-7000-8000-0000000000c2";
+
+/// Вход хука Codex 0.174 из фикстуры `tests/fixtures/codex-0.174/<name>` (форма входа и строк
+/// журнала — по исходникам тега `rust-v0.174.0`: `PostToolUseCommandInput`,
+/// `ExecCommandToolOutput::post_tool_use_response` — `tool_response` только строка вывода):
+/// журнал сессии `transcript.jsonl` того же каталога — копией в проект, `transcript_path` и
+/// `cwd` — пути проекта.
+fn codex_0174_ev(p: &Proj, name: &str) -> Value {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/codex-0.174");
+    let t = p.repo.join("t.jsonl");
+    std::fs::copy(dir.join("transcript.jsonl"), &t).unwrap();
+    let mut v: Value = serde_json::from_slice(&std::fs::read(dir.join(name)).unwrap()).unwrap();
+    v["transcript_path"] = json!(t);
+    v["cwd"] = json!(p.repo);
+    v
+}
+
+/// M8.10 §17.6в п. 1: у Codex 0.174 `tool_response` Bash — строка вывода без кода; код 126 — из
+/// журнала сессии: ошибка по выводу — подсказка `error_regex` из кэша (сервер выключен), событие
+/// `error` и `cmd {ok: false}`.
+#[test]
+fn post_tool_codex_exit_code_output_is_error() {
+    let _g = serial();
+    let p = Proj::new("post-codex-0174", DEAD, "zam_x");
+    write_cache(&p, DEAD);
+    let ev = codex_0174_ev(&p, "post-tool-bash-fail.json");
+    assert!(ev["tool_response"].is_string(), "{ev}");
+    let (o, _) = p.hook_content(DEAD, "post-tool", "codex", ev.to_string().as_bytes());
+    let c = context(&o, "PostToolUse");
+    assert!(
+        c.contains("ZeroAIMemory: эта ошибка уже разбиралась: CRLF в shebang [gotcha·th] i:E3"),
+        "{c}"
+    );
+    let e = events(&p, CODEX_0174_SESSION);
+    assert_eq!(e.len(), 2, "{e:?}");
+    assert_eq!(
+        (e[0]["ev"].as_str(), e[0]["tool"].as_str()),
+        (Some("error"), Some("Bash"))
+    );
+    assert!(
+        e[0]["text"].as_str().unwrap().contains("bad interpreter"),
+        "{e:?}"
+    );
+    assert_eq!(
+        (
+            e[1]["ev"].as_str(),
+            e[1]["exe"].as_str(),
+            e[1]["ok"].as_bool()
+        ),
+        (Some("cmd"), Some("deploy.sh"), Some(false))
+    );
+}
+
+/// M8.10 §17.6в п. 1: код 0 в журнале Codex 0.174 — успех, хотя в выводе есть текст
+/// `error_regex` («bad interpreter»): тишина и `cmd {ok: true}`.
+#[test]
+fn post_tool_codex_exit_zero_ok() {
+    let _g = serial();
+    let p = Proj::new("post-codex-0174-ok", DEAD, "zam_x");
+    write_cache(&p, DEAD);
+    let ev = codex_0174_ev(&p, "post-tool-bash-ok.json");
+    assert!(
+        ev["tool_response"]
+            .as_str()
+            .unwrap()
+            .contains("bad interpreter"),
+        "{ev}"
+    );
+    empty(
+        &p.hook_content(DEAD, "post-tool", "codex", ev.to_string().as_bytes())
+            .0,
+    );
+    let e = events(&p, CODEX_0174_SESSION);
+    assert_eq!(e.len(), 1, "{e:?}");
+    assert_eq!(
+        (
+            e[0]["ev"].as_str(),
+            e[0]["exe"].as_str(),
+            e[0]["ok"].as_bool()
+        ),
+        (Some("cmd"), Some("make"), Some(true))
+    );
+}
+
 /// `checkpoint`: напоминание одно за сессию и только после правок без записи в память;
 /// `stop_hook_active` — тишина; запись через `zam` в сессии хуков снимает напоминание.
 #[test]
@@ -3174,7 +3259,8 @@ fn session_start_flushes_before_file_refs() {
 
 /// §9.3: пара «ошибка → исправление» и правки — единственное напоминание `Stop` содержит
 /// «запиши gotcha/failure с триггерами: error_regex — после ошибки «…», command_regex на `<exe>`
-/// — предупредит до команды» (M8.7 §4.3), второго на ту же пару нет.
+/// вместе с подкомандой, скриптом или ключом (…) — предупредит до команды» (M8.7 §4.3, M8.10
+/// §17.6в п. 4), второго на ту же пару нет.
 #[test]
 fn checkpoint_reminds_fix_once() {
     let _g = serial();
@@ -3200,7 +3286,10 @@ fn checkpoint_reminds_fix_once() {
         .unwrap_or_else(|| panic!("нет строки пары: {r}"));
     assert!(
         line.contains("cannot find value")
-            && line.contains("command_regex на `cargo` — предупредит до команды")
+            && line.contains(
+                "command_regex на `cargo` вместе с подкомандой, скриптом или ключом \
+                 (`python\\s+build_docx\\.py`, не голое имя) — предупредит до команды"
+            )
             && line.contains("(правки: src/a.rs)"),
         "{line}"
     );

@@ -584,12 +584,14 @@ fn fix_line(events: &[(Timestamp, Ev)]) -> Option<String> {
 
 /// Текст напоминания о паре (M8.7 §4.3): оба триггера — `error_regex` на текст ошибки
 /// (подскажет после неё) и `command_regex` на команду, которая к ней привела (предупредит до
-/// команды).
+/// команды). Шаблон команды — программа вместе с подкомандой, скриптом или ключом, не голое имя
+/// (M8.10 §17.6в п. 4: триггер на голый `python` срабатывал на любой команде python).
 fn fix_text(fix: &journal::Fix) -> String {
     format!(
         "ZeroAIMemory: запиши gotcha/failure с триггерами: error_regex — после ошибки «{}», \
-         command_regex на `{}` — предупредит до команды (правки: {}) — `zam log insight` (MCP: \
-         memory_log).",
+         command_regex на `{}` вместе с подкомандой, скриптом или ключом \
+         (`python\\s+build_docx\\.py`, не голое имя) — предупредит до команды (правки: {}) — \
+         `zam log insight` (MCP: memory_log).",
         journal::fix_error(fix),
         fix.exe,
         fix.files.join(", ")
@@ -1174,6 +1176,30 @@ mod tests {
         assert!(p.no_task);
     }
 
+    /// M8.10 §17.6в п. 4: совет `command_regex` — программа вместе с подкомандой, скриптом или
+    /// ключом с примером `python\s+build_docx\.py`, а не голое имя программы.
+    #[test]
+    fn fix_text_suggests_program_with_subcommand() {
+        let fix = journal::Fix {
+            error: "ModuleNotFoundError: No module named 'docx'".into(),
+            files: vec!["build_docx.py".into()],
+            exe: "python".into(),
+        };
+        let t = fix_text(&fix);
+        assert!(
+            t.contains(
+                "command_regex на `python` вместе с подкомандой, скриптом или ключом \
+                 (`python\\s+build_docx\\.py`, не голое имя) — предупредит до команды"
+            ),
+            "{t}"
+        );
+        assert!(
+            !t.contains("command_regex на `python` — предупредит"),
+            "{t}"
+        );
+        assert!(t.contains("(правки: build_docx.py)"), "{t}");
+    }
+
     /// Вид 3: `REMINDER` — один раз за сессию при правках и `memory_writes == 0`; старый сервер
     /// (задача без `updated_at`) — прежняя строка задачи; пара «ошибка → исправление» — один раз
     /// на пару, с обоими триггерами.
@@ -1228,8 +1254,9 @@ mod tests {
         assert_eq!(
             line,
             "ZeroAIMemory: запиши gotcha/failure с триггерами: error_regex — после ошибки «bad \
-             interpreter», command_regex на `python` — предупредит до команды (правки: a.sh) — \
-             `zam log insight` (MCP: memory_log)."
+             interpreter», command_regex на `python` вместе с подкомандой, скриптом или ключом \
+             (`python\\s+build_docx\\.py`, не голое имя) — предупредит до команды (правки: a.sh) \
+             — `zam log insight` (MCP: memory_log)."
         );
         let p = plan_t("s", cache::Shown::default(), ev.clone(), false, now).unwrap();
         let (lines, sh) = reminder_lines(&json!({"memory_writes": 5}), p, now);

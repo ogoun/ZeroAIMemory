@@ -1,8 +1,10 @@
 //! `zam hook post-tool` — два режима.
 //!
 //! **Ошибка** (бюджет — 10 000 мс, не больше срока хука у агента минус 1000 мс;
-//! `timeout_ms` по остатку срока, §2.3): `PostToolUseFailure.error` (Claude Code) или непустой
-//! `PostToolUse.tool_response.stderr` (Codex, Bash). Сначала локальный `error_regex` по кэшу
+//! `timeout_ms` по остатку срока, §2.3): `PostToolUseFailure.error` (Claude Code) или у Codex
+//! `PostToolUse` с кодом выхода ≠ 0 — `stderr` или хвост вывода (M8.10 §17.6в п. 1: у Codex 0.174
+//! `tool_response` — только вывод, код — из журнала сессии; [`codex_error`]), без кода — непустой
+//! `stderr`. Сначала локальный `error_regex` по кэшу
 //! триггеров (первые [`ERROR_SCAN_MAX`] байт), затем `/recall(post_tool)`. Сервер сам
 //! проверяет `error_regex`, поэтому при ответе сервера локальные подсказки добавляются только
 //! для записей, которых нет в его `items`; сервер недоступен — остаются локальные. Повторы не
@@ -60,6 +62,8 @@
 //! [`KIMI_TOOL_OUTPUT_UTF16`] единиц UTF-16) — свой вывод и очередь сессии сразу в результат
 //! инструмента ([`inject`], `updatedToolOutput`); длинный результат, ошибка — в очередь, как у
 //! Kimi 2.8.1.
+use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use regex::RegexBuilder;
@@ -94,36 +98,147 @@ const LEAD: &str = "эта ошибка уже разбиралась: ";
 /// Текст ошибки из stdin (fix round 1, I-1): у Claude Code и Kimi Code (M8: объект ошибки Kimi
 /// разобран в строку `error.message`, [`super::input::kimi_normalize`]) — только
 /// `PostToolUseFailure.error` (успешный Bash со stderr — успех: предупреждения компиляторов и
-/// прогресс идут в stderr); у
-/// Codex — непустой `PostToolUse.tool_response.stderr` (`tool_response` бывает строкой JSON — она
-/// разбирается), а если в ответе есть код выхода (`exit_code`, `exitCode`, `metadata.exit_code`),
-/// — только при ненулевом.
+/// прогресс идут в stderr); у Codex — `PostToolUse` по коду выхода ([`codex_error`]).
 pub fn error_text(inp: &Input, agent: Agent) -> Option<String> {
     let s = if inp.event == "PostToolUseFailure" {
         inp.str("error").map(str::to_string)
     } else if agent == Agent::Codex {
-        let tr = inp.v.get("tool_response")?;
-        let parsed;
-        let obj = match tr {
-            Value::String(t) => {
-                parsed = serde_json::from_str::<Value>(t).ok()?;
-                &parsed
-            }
-            v => v,
-        };
-        let code = ["/exit_code", "/exitCode", "/metadata/exit_code"]
-            .iter()
-            .find_map(|p| obj.pointer(p).and_then(Value::as_i64));
-        if code == Some(0) {
-            return None;
-        }
-        obj.get("stderr")
-            .and_then(Value::as_str)
-            .map(str::to_string)
+        codex_error(inp)
     } else {
         None
     };
     s.filter(|e| !e.trim().is_empty())
+}
+
+/// Пути кода выхода в объекте `tool_response` Codex.
+const EXIT_CODE_POINTERS: [&str; 3] = ["/exit_code", "/exitCode", "/metadata/exit_code"];
+/// Хвост журнала Codex, где [`codex_exit_code`] ищет код выхода команды, байт: вывод команды
+/// Codex собирает до 1 МиБ (`UNIFIED_EXEC_OUTPUT_MAX_BYTES`), с экранированием JSON строка
+/// `item_completed` команды обычно целиком в окне.
+pub const CODEX_TAIL: u64 = 4 * 1024 * 1024;
+/// Первое, короткое окно [`codex_exit_code`], байт: строка команды — последняя или почти
+/// последняя в журнале, большое окно читается, только если её здесь нет.
+const CODEX_TAIL_FIRST: u64 = 256 * 1024;
+
+/// Ошибка команды Codex (`PostToolUse`; M8.10 §17.6в п. 1):
+/// - `tool_response` — объект (или строка JSON с объектом): код выхода — `exit_code`, `exitCode`,
+///   `metadata.exit_code`; вывод — `output` (stdout и stderr вместе), иначе `stdout`;
+/// - `tool_response` — простая строка: у `Bash` Codex 0.174 это только вывод команды, stdout и
+///   stderr вместе, без кода (`ExecCommandToolOutput::post_tool_use_response`,
+///   `codex-rs/core/src/tools/context.rs`, тег `rust-v0.174.0`) — код берётся из журнала агента
+///   ([`codex_exit_code`]) **[решение исполнителя M8.10]**: спецификация ждала код в
+///   `tool_response`, исходники 0.174 его туда не кладут.
+///
+/// Код 0 — успех. Код ≠ 0 — непустой `stderr`, а без него — хвост вывода за строкой
+/// `Exit code N` (вместе — до [`ERROR_SCAN_MAX`] байт): тот же вид, что у
+/// `PostToolUseFailure.error` Claude Code, поэтому ожидаемый код ([`expected_exit`]: `grep`,
+/// `diff`) и тривиальная ошибка ([`trivial_error`]) узнаются тем же правилом **[решение
+/// исполнителя M8.10]**. Кода нет (не найден в журнале, ответ без кода) — ошибка только по
+/// непустому `stderr`, как прежде.
+fn codex_error(inp: &Input) -> Option<String> {
+    let tr = inp.v.get("tool_response")?;
+    let parsed;
+    let (obj, plain) = match tr {
+        Value::String(t) => match serde_json::from_str::<Value>(t) {
+            Ok(v) if v.is_object() => {
+                parsed = v;
+                (Some(&parsed), None)
+            }
+            _ => (None, Some(t.as_str())),
+        },
+        v if v.is_object() => (Some(v), None),
+        _ => return None,
+    };
+    let field = |k: &str| {
+        obj.and_then(|o| o.get(k))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+    };
+    let code = obj
+        .and_then(|o| {
+            EXIT_CODE_POINTERS
+                .iter()
+                .find_map(|p| o.pointer(p).and_then(Value::as_i64))
+        })
+        .or_else(|| {
+            // простой вывод `Bash` (Codex 0.174) — код из журнала сессии
+            let bash = plain.is_some() && inp.str("tool_name") == Some("Bash");
+            let path = inp
+                .str("transcript_path")
+                .filter(|p| !p.is_empty() && bash)?;
+            codex_exit_code(Path::new(path), inp.str("tool_use_id")?)
+        });
+    match code {
+        Some(0) => None,
+        Some(n) => Some(match field("stderr") {
+            Some(e) => e.to_string(),
+            None => {
+                let head = format!("Exit code {n}\n");
+                let out = plain
+                    .or_else(|| field("output"))
+                    .or_else(|| field("stdout"));
+                let tail = tail_bytes(out.unwrap_or(""), ERROR_SCAN_MAX - head.len());
+                format!("{head}{tail}")
+            }
+        }),
+        None => field("stderr").map(str::to_string),
+    }
+}
+
+/// Последние не больше `max` байт `s` на границе символа.
+fn tail_bytes(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut start = s.len() - max;
+    while !s.is_char_boundary(start) {
+        start += 1;
+    }
+    &s[start..]
+}
+
+/// Код выхода команды Codex ≥ 0.174 по журналу сессии `transcript` (M8.10 §17.6в п. 1): последняя
+/// строка `{"type": "event_msg", "payload": {"type": "item_completed", "item": {"type":
+/// "CommandExecution", "id": <id>, "exit_code": N, …}}}` с `id` — `tool_use_id` входа хука
+/// (`exec-<uuid>`). Codex пишет её до хука: `emit_exec_end_for_unified_exec` ждёт записи события,
+/// затем ответ инструмента уходит хукам `PostToolUse` (`core/src/unified_exec/process_manager.rs`,
+/// `tools/registry.rs`, `rust-v0.174.0`); писатель журнала сбрасывает файл на каждой пачке строк.
+/// Читается хвост журнала: [`CODEX_TAIL_FIRST`] байт, нет строки — [`CODEX_TAIL`] (как оценка
+/// контекста, [`super::context_hint::estimate`]). Нет журнала, строки или кода — `None`: ошибка
+/// тогда — только по `stderr`, как до M8.10.
+pub fn codex_exit_code(transcript: &Path, id: &str) -> Option<i64> {
+    let mut f = std::fs::File::open(transcript).ok()?;
+    let len = f.metadata().ok()?.len();
+    let needle = serde_json::to_string(id).ok()?;
+    for window in [CODEX_TAIL_FIRST, CODEX_TAIL] {
+        let from = len.saturating_sub(window);
+        f.seek(SeekFrom::Start(from)).ok()?;
+        let mut buf = Vec::with_capacity((len - from) as usize);
+        (&mut f).take(window).read_to_end(&mut buf).ok()?;
+        let text = String::from_utf8_lossy(&buf);
+        let mut lines = text.split('\n');
+        // первая строка окна обрезана, если окно — не весь файл
+        if from > 0 {
+            lines.next();
+        }
+        let code = lines.rev().filter(|l| l.contains(&needle)).find_map(|l| {
+            let v: Value = serde_json::from_str(l).ok()?;
+            let (p, item) = (&v["payload"], &v["payload"]["item"]);
+            let ours = v["type"] == "event_msg"
+                && p["type"] == "item_completed"
+                && item["type"] == "CommandExecution"
+                && item["id"] == id;
+            if ours {
+                item["exit_code"].as_i64()
+            } else {
+                None
+            }
+        });
+        if code.is_some() || from == 0 {
+            return code;
+        }
+    }
+    None
 }
 
 pub fn run(env: &Env, inp: &Input, s: &Settings) -> Output {
@@ -154,7 +269,8 @@ const DIAG_WORDS: [&str; 9] = [
 /// и без stderr. Код — первая строка `error` `Exit code 1` (Claude Code; stdout и stderr идут за
 /// ней одним текстом), поэтому stderr — строки-диагностики после неё ([`has_diagnostics`])
 /// **[решение исполнителя, задача 8 M7.1]**; разница `diff`, счётчик `grep -c` и «a b differ»
-/// `cmp` — stdout. У Codex `error` — сам непустой stderr без строки кода: не ожидаемый.
+/// `cmp` — stdout. У Codex со stderr `error` — сам stderr без строки кода: не ожидаемый; без
+/// stderr — строка `Exit code N` и хвост вывода, как у Claude Code ([`codex_error`], M8.10).
 pub fn expected_exit(cmd: &str, error: &str) -> bool {
     let (head, body) = error.split_once('\n').unwrap_or((error, ""));
     if !head.trim().eq_ignore_ascii_case("exit code 1") || !zam_core::shell::is_simple(cmd) {
@@ -1304,6 +1420,88 @@ mod tests {
             r#"{"hook_event_name":"PostToolUse","tool_response":{"stderr":"e","metadata":{"exit_code":2}}}"#,
         );
         assert_eq!(error_text(&n, cx).as_deref(), Some("e"));
+        // код ≠ 0 без stderr — строка кода и вывод (`output`, иначе `stdout`)
+        let o = inp(
+            r#"{"hook_event_name":"PostToolUse","tool_response":{"output":"no match\n","exit_code":1}}"#,
+        );
+        assert_eq!(
+            error_text(&o, cx).as_deref(),
+            Some("Exit code 1\nno match\n")
+        );
+        let so =
+            inp(r#"{"hook_event_name":"PostToolUse","tool_response":{"stdout":"x","exitCode":3}}"#);
+        assert_eq!(error_text(&so, cx).as_deref(), Some("Exit code 3\nx"));
+    }
+
+    /// Журнал Codex 0.174 (`tests/fixtures/codex-0.174/transcript.jsonl`, форма строк сверена с
+    /// тегом `rust-v0.174.0`): код выхода — из строки `item_completed` `CommandExecution` с
+    /// `id` команды; строка `function_call` с тем же id — не она; чужой id, нет файла — `None`.
+    #[test]
+    fn codex_exit_code_from_transcript() {
+        let t = Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/codex-0.174/transcript.jsonl"
+        ));
+        let fail = "exec-6f1c2a9e-3b7d-4c11-9e2a-5d8f0b4c7a31";
+        assert_eq!(codex_exit_code(t, fail), Some(126));
+        assert_eq!(
+            codex_exit_code(t, "exec-0b8e4d27-91a3-4f6c-b5e2-7c1d9a3f6e04"),
+            Some(0)
+        );
+        assert_eq!(
+            codex_exit_code(t, "exec-00000000-0000-4000-8000-000000000000"),
+            None
+        );
+        assert_eq!(codex_exit_code(&t.with_extension("missing"), fail), None);
+    }
+
+    /// M8.10 §17.6в п. 1: `tool_response` Bash Codex 0.174 — простая строка вывода; код ≠ 0 из
+    /// журнала — ошибка `Exit code N` с хвостом вывода, код 0 — успех; без журнала, у другого
+    /// инструмента и без `tool_use_id` — успех, как прежде.
+    #[test]
+    fn codex_plain_output_error_by_transcript() {
+        let t = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/codex-0.174/transcript.jsonl"
+        );
+        let ev = |tool: &str, id: Option<&str>, path: &str, out: &str| {
+            let mut v = serde_json::json!({
+                "hook_event_name": "PostToolUse", "tool_name": tool, "transcript_path": path,
+                "tool_input": {"command": "./deploy.sh"}, "tool_response": out,
+            });
+            if let Some(id) = id {
+                v["tool_use_id"] = serde_json::json!(id);
+            }
+            inp(&v.to_string())
+        };
+        let out = "./deploy.sh: line 1: /bin/bash^M: bad interpreter: No such file or directory\n";
+        let fail = Some("exec-6f1c2a9e-3b7d-4c11-9e2a-5d8f0b4c7a31");
+        assert_eq!(
+            error_text(&ev("Bash", fail, t, out), Agent::Codex),
+            Some(format!("Exit code 126\n{out}"))
+        );
+        let ok = Some("exec-0b8e4d27-91a3-4f6c-b5e2-7c1d9a3f6e04");
+        assert_eq!(
+            error_text(&ev("Bash", ok, t, "error: x\n"), Agent::Codex),
+            None
+        );
+        assert_eq!(error_text(&ev("Bash", fail, "", out), Agent::Codex), None);
+        assert_eq!(error_text(&ev("Bash", None, t, out), Agent::Codex), None);
+        assert_eq!(
+            error_text(&ev("apply_patch", fail, t, out), Agent::Codex),
+            None
+        );
+        // у Claude Code `PostToolUse` — не ошибка и с журналом
+        assert_eq!(error_text(&ev("Bash", fail, t, out), Agent::Claude), None);
+        // длинный вывод — хвост, вместе со строкой кода не больше `ERROR_SCAN_MAX`
+        let long = format!("{}{out}", "я".repeat(ERROR_SCAN_MAX));
+        let e = error_text(&ev("Bash", fail, t, &long), Agent::Codex).unwrap();
+        assert!(
+            e.len() <= ERROR_SCAN_MAX && e.starts_with("Exit code 126\n"),
+            "{}",
+            e.len()
+        );
+        assert!(e.ends_with(out), "{e}");
     }
 
     /// M7.1 §4.6 п. 1: код 1 простой команды из списка без stderr — ожидаемый; иначе — ошибка.
