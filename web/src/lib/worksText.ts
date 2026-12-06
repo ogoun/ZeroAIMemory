@@ -58,7 +58,8 @@ export function reasonText(reason: string | null | undefined): string {
     case 'model_access_off':
       return 'обращения к модели запрещены на сервере (настройка администратора)';
     case 'no_model':
-      return 'нет подключения модели';
+      // M8.10 §17.6г: модель — у каждой задачи, на вкладке «Локальные модели»
+      return 'модель задачи не выбрана';
     case 'paused':
       return 'исполнитель на паузе';
     case 'blocked':
@@ -113,7 +114,7 @@ export function pauseHint(cls: string): string {
     case 'not_found':
       return 'Проверьте имя модели и адрес записи Vault (с /v1, как у поставщика), затем сохраните подключение или проверьте его.';
     case 'blocked':
-      return 'Адрес запрещён настройками сервера: куда можно отправлять данные и адреса машины сервера решает администратор. Когда он разрешит адрес, нажмите «Проверить подключение» — пауза снимется; или подключите другой адрес.';
+      return 'Адрес запрещён настройками сервера: куда можно отправлять данные и адреса машины сервера решает администратор. Когда он разрешит адрес, нажмите «Проверить» у подключения — пауза снимется; или выберите задачам другое подключение.';
     case 'vault':
       return 'Выберите запись личного Vault заново и сохраните подключение.';
     default:
@@ -539,7 +540,7 @@ export function outcomeText(outcome: string, http: number | null | undefined): s
   return t ? `${t} (${code})` : code;
 }
 
-/** Итог проверки подключения (`POST /works/model/test`; M7.6, решение 169 — `url` и `models`). */
+/** Итог проверки подключения (`POST /models/test`, M8.10; решение 169 — `url` и `models`). */
 export interface TestReply {
   ok: boolean;
   ms: number | null;

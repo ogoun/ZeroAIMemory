@@ -135,7 +135,7 @@ test('пользователь: вход, обязательная смена п
   // полосы и меню по порядку
   await expect
     .poll(() => sectionNames(page))
-    .toEqual(['Заметки', 'Мои решения', 'Аккаунт', 'Подключение агента', 'Кэш выжимок', 'Сессии', 'Проверка', 'Предложения']);
+    .toEqual(['Заметки', 'Мои решения', 'Аккаунт', 'Подключение агента', 'Локальные модели', 'Кэш выжимок', 'Сессии', 'Проверка', 'Предложения']);
   const nav = page.getByRole('navigation', { name: 'Разделы' });
   await expect(page.getByRole('link', { name: 'Администрирование' })).toHaveCount(0);
   await expect(page.getByRole('link', { name: 'Индекс' })).toHaveCount(0);

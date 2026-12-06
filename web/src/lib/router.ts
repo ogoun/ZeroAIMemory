@@ -11,6 +11,8 @@
 // - `#/account` — свой аккаунт (смена пароля, свои токены); `#/my/solutions` — «Мои решения»:
 //   доступ к своим решениям (у пользователя, не администратора, §15.1);
 // - `#/agent-setup` — «Подключение агента» (§15.5); `#/cache` — «Кэш выжимок» (§15.4);
+// - `#/models` — «Локальные модели»: подключения, модель у каждой задачи, справка к запросу агента,
+//   токены и журнал вызовов (M8.10 §17.6г п. 7); `#/models?user=<id>` — у администратора чужие;
 // - `#/sessions[/<id сессии>]` — «Сессии»: сессии агентов и выданное им по событию (M6 §8),
 //   необязательно — открытая сессия (M7.2: на узкой области карточка вместо списка);
 // - `#/works` — «Внутренние работы», `#/check` — «Проверка памяти», `#/proposals[/<o:id>]` —
@@ -27,7 +29,8 @@
 //   `questions`, `vault`), необязательно — открытая запись (у `reports` — страница отчёта, у `code` —
 //   карточка символа: `путь#qual` в percent-encoding, M5.6).
 // Пустой или неизвестный адрес — `home` без пользователя (Shell выбирает своего).
-import { createGuards, type Guard } from './guards';
+// Импорт — с `.ts`: разбор адреса проверяет `node --test` (`web/test/router.test.ts`).
+import { createGuards, type Guard } from './guards.ts';
 
 /** Журналы пространства: у решения — все, у Knowledge — без Changelog, Releases, Отчётов и
  * Кода (`code` — страница карты кода решения, M5.6). */
@@ -72,6 +75,7 @@ export type Route =
   | { name: 'cache' }
   | { name: 'sessions'; session?: string | null }
   | { name: 'works'; user?: string | null }
+  | { name: 'models'; user?: string | null }
   | { name: 'check' }
   | { name: 'proposals'; proposal: string | null }
   | { name: 'journal'; user: string; space: string; journal: Journal; entry: string | null }
@@ -106,8 +110,8 @@ export function parse(hash: string): Route {
     anchor = h.slice(cut + 1) || null;
     h = h.slice(0, cut);
   }
-  // параметры адреса (`?user=` у «Внутренних работ»); прочие маршруты их не читают — `?` в
-  // сегментах кодируется (`enc`)
+  // параметры адреса (`?user=` у «Внутренних работ» и «Локальных моделей»); прочие маршруты их
+  // не читают — `?` в сегментах кодируется (`enc`)
   let query: URLSearchParams | null = null;
   const qi = h.indexOf('?');
   if (qi >= 0) {
@@ -123,6 +127,7 @@ export function parse(hash: string): Route {
     return { name: 'sessions', session: parts[1] ? dec(parts[1]) : null };
   }
   if (parts.length === 1 && parts[0] === 'works') return { name: 'works', user: query?.get('user') || null };
+  if (parts.length === 1 && parts[0] === 'models') return { name: 'models', user: query?.get('user') || null };
   if (parts.length === 1 && parts[0] === 'check') return { name: 'check' };
   if ((parts.length === 1 || parts.length === 2) && parts[0] === 'proposals') {
     return { name: 'proposals', proposal: parts[1] ? dec(parts[1]) : null };
@@ -203,6 +208,8 @@ export function href(r: Route): string {
       return '#/sessions' + (r.session ? `/${enc(r.session)}` : '');
     case 'works':
       return '#/works' + (r.user ? `?user=${enc(r.user)}` : '');
+    case 'models':
+      return '#/models' + (r.user ? `?user=${enc(r.user)}` : '');
     case 'check':
       return '#/check';
     case 'proposals':

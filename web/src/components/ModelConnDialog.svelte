@@ -1,10 +1,9 @@
 <script lang="ts">
-  // Окно подключения модели (M7.3 §6.9 п. 1, правило Б; M7.6 §9.2 п. 6, решения 166–169) — одно
-  // для подключения внутренних работ (`works.model`, страница «Внутренние работы») и своего
-  // подключения локального препроцессинга запроса (`preprocess.model`, «Подключение агента», M8.4
-  // §2): вынесено из «Внутренних работ», поля и проверки — те же. Владелец открывает окно `show()`,
-  // сохраняет подключение (`save` — свой `PATCH`, итог — текстом, ошибка — исключением) и
-  // проверяет его (`test` — свой `POST …/model/test`).
+  // Окно подключения модели (M7.3 §6.9 п. 1, правило Б; M7.6 §9.2 п. 6, решения 166–169). С M8.10
+  // (§17.6г п. 7) — окно «Добавить» и «Изменить» вкладки «Локальные модели»: подключение списка
+  // `models` с именем (1–60 символов, уникально у пользователя; пусто у нового — по имени модели).
+  // Владелец открывает окно `show(подключение | null, задача?)`, сохраняет (`save` — свой `PATCH
+  // {models}`, итог — текстом, ошибка — исключением) и проверяет (`test` — `POST /models/test`).
   // - «Протокол» — OpenAI-совместимый или Anthropic Messages (у Anthropic «Поле предела» скрыто,
   //   рецепты и подсказка адреса — свои). Запись личного Vault — по id (`v:<id>`); в выборе —
   //   только записи с адресом API (`http(s)://`), пункт «<имя> — <адрес>»; адрес выбранной записи,
@@ -13,13 +12,25 @@
   // - «Новая запись…», «Изменить запись», «Исправить адрес» — окно записи Vault `VaultForm`
   //   (ленивый чанк) поверх окна; после сохранения запись выбрана; свой новый адрес записи
   //   сохранённого подключения подтверждается при сохранении (`confirm_url`, решение 167).
-  // - «Проверить подключение»: набранное, но не сохранённое (или подключения ещё нет), сначала
-  //   сохраняется — сервер проверяет сохранённое.
+  // - «Проверить подключение»: сохранённое без правок — по id; набранное (или новое) — без
+  //   сохранения, входом окна (`conn`; сервер проверяет его по нынешнему адресу записи Vault)
+  //   [решение исполнителя M8.10]. Задача проверки (полоса слотов) — первая назначенная, иначе
+  //   задача строки, откуда открыто окно.
   import FormDialog from './FormDialog.svelte';
   import type { VaultItem } from '../lib/api';
   import { messageOf } from '../lib/apiError';
   import { isDirty } from '../lib/formDraft';
-  import type { ModelConn, ModelConnBody } from '../lib/worksApi';
+  import {
+    NAME_MAX,
+    connInput,
+    nameError,
+    suggestName,
+    testTaskOf,
+    type ModelConn,
+    type ModelConnBody,
+    type ModelEntry,
+    type ModelTestBody,
+  } from '../lib/localModels';
   import {
     PROTOCOLS,
     PROTOCOL_TITLE,
@@ -39,8 +50,8 @@
   } from '../lib/worksText';
 
   interface Props {
-    /** Сохранённое подключение: поля окна при открытии; по нему же — «своя» ли запись Vault. */
-    current: ModelConn | null;
+    /** Подключения пользователя: имена прочих — проверка уникальности имени до отправки. */
+    list: ModelEntry[];
     /** Записи личного Vault пользователя (`knowledge`) и причина блокировки Vault. */
     vault: VaultItem[];
     vaultLocked?: string;
@@ -51,11 +62,18 @@
     title?: string;
     /** Префикс `id` и `data-testid` подписей окна (`works-address`, `pre-address`, …). */
     idPrefix?: string;
-    /** Сохранить подключение: итог для человека; `null` — сессия истекла (тихо); отказ —
-     * исключением с текстом для окна. */
-    save: (body: ModelConnBody) => Promise<string | null>;
-    /** Проверить сохранённое подключение: итог строкой. */
-    test: () => Promise<{ text: string; ok: boolean }>;
+    /** Сохранить подключение (`current` — `null` у нового; `task` — задача строки, откуда открыто
+     * окно; `fields` — поля подключения изменены, а не только имя): итог для человека; `null` —
+     * сессия истекла (тихо); отказ — исключением с текстом для окна. */
+    save: (
+      current: ModelEntry | null,
+      name: string,
+      body: ModelConnBody,
+      fields: boolean,
+      task: string | null,
+    ) => Promise<{ text: string; entry: ModelEntry | null } | null>;
+    /** Проверить подключение (по id или входом окна): итог строкой. */
+    test: (body: ModelTestBody) => Promise<{ text: string; ok: boolean }>;
     /** Список записей Vault — заново (после окна записи). */
     reloadVault: () => Promise<void>;
     /** Окно закрыто сохранением — итог на страницу. */
@@ -64,7 +82,7 @@
   }
 
   let {
-    current,
+    list,
     vault,
     vaultLocked = '',
     user,
@@ -79,6 +97,11 @@
   }: Props = $props();
 
   let open = $state(false);
+  /** Сохранённое подключение окна (`null` — новое) и задача строки, откуда открыто окно. */
+  let current = $state<ModelEntry | null>(null);
+  let task = $state<string | null>(null);
+  let fName = $state('');
+  let nameErr = $state('');
   let fProto = $state<Protocol>('openai');
   let fVault = $state('');
   let fModel = $state('');
@@ -93,10 +116,16 @@
   let dlgError = $state('');
   let dlgTesting = $state(false);
   type Fields = Record<string, unknown>;
-  /** Поля при открытии окна (или после сохранения в окне) — с ними сравнивается набранное. */
+  /** Поля подключения и имя при открытии окна — с ними сравнивается набранное. */
   let base = $state.raw<Fields>({});
-  const fieldsNow = (): Fields => ({ proto: fProto, vault: fVault, model: fModel, auth: fAuth, max: fMax, field: fField, extra: fExtra, confirm: fConfirm });
-  const connDirty = () => open && isDirty(fieldsNow(), base);
+  let baseName = $state('');
+  /** Поля подключения (без имени): по ним — правка «с полями» и проверка по id или входом окна. */
+  const connNow = (): Fields => ({ proto: fProto, vault: fVault, model: fModel, auth: fAuth, max: fMax, field: fField, extra: fExtra, confirm: fConfirm });
+  const connDirty = () => open && (isDirty(connNow(), base) || fName !== baseName);
+  /** Поля подключения набраны иначе, чем сохранены (или подключения ещё нет). */
+  const connChanged = () => !current || isDirty(connNow(), base);
+  /** Имена прочих подключений. */
+  let taken = $derived(list.filter((m) => m.id !== current?.id).map((m) => m.name));
 
   /** Записи личного Vault с адресом API (`http(s)://…`) — выбор подключения (§6.9 п. 1; решение
    * 166: описания хостов вроде «192.0.2.10 (SSH…)» не показываются). */
@@ -110,9 +139,14 @@
   let extraCheck = $derived(parseBodyExtra(fExtra, fProto));
   let extraError = $derived('error' in extraCheck ? extraCheck.error : '');
 
-  /** Открыть окно с полями сохранённого подключения. */
-  export function show() {
-    const m = current;
+  /** Открыть окно: `entry` — сохранённое подключение (`null` — новое); `from` — задача строки,
+   * откуда открыто окно (у нового — назначается ей при сохранении). */
+  export function show(entry: ModelEntry | null, from: string | null = null) {
+    current = entry;
+    task = from;
+    const m: ModelConn | null = entry;
+    fName = entry?.name ?? '';
+    nameErr = '';
     const id = m?.vault.replace(/^v:/, '') ?? '';
     fProto = protocolOf(m?.protocol);
     fVault = id || choices[0]?.id || '';
@@ -122,7 +156,8 @@
     fField = m?.token_field ?? 'auto';
     fExtra = bodyExtraText(m?.body_extra);
     fConfirm = '';
-    base = fieldsNow();
+    base = connNow();
+    baseName = fName;
     dlgNotice = '';
     dlgError = '';
     open = true;
@@ -145,27 +180,26 @@
     return { protocol: fProto, vault: `v:${fVault}`, model, auth: fAuth, max_tokens: max, token_field, body_extra: extra.value, ...confirm };
   }
 
-  /** Сохранить подключение; `close` — закрыть окно после удачи (отказ — исключением для окна). */
-  async function saveConn(close: boolean): Promise<boolean> {
+  /** Имя окна: пустое у нового — по имени модели (занятое — с номером); ошибка — текстом окна,
+   * поле помечено. */
+  function nameOf(): string {
+    if (!fName.trim() && !current) fName = suggestName(fModel, taken);
+    const err = nameError(fName, taken);
+    nameErr = err ?? '';
+    if (err) throw new Error(err);
+    return fName.trim();
+  }
+
+  /** Сохранить подключение и закрыть окно (отказ — исключением для окна). */
+  async function saveConn(): Promise<void> {
     dlgError = '';
     dlgNotice = '';
-    let text: string | null;
-    try {
-      text = await save(connBody());
-    } catch (e) {
-      const msg = messageOf(e, String(e));
-      if (close) throw new Error(msg);
-      dlgError = msg;
-      return false;
-    }
-    if (text === null) return false;
+    const name = nameOf();
+    const r = await save(current, name, connBody(), connChanged(), task);
+    if (r === null) return;
     fConfirm = '';
-    base = fieldsNow();
-    if (close) {
-      open = false;
-      onsaved?.(text);
-    } else dlgNotice = text;
-    return true;
+    open = false;
+    onsaved?.(r.text);
   }
 
   function addRecipe(v: Record<string, unknown>) {
@@ -173,16 +207,23 @@
     if (t !== null) fExtra = t;
   }
 
-  /** «Проверить подключение» в окне: набранное сначала сохраняется (проверяется сохранённое). */
+  /** «Проверить подключение» в окне: сохранённое без правок — по id, набранное — входом окна без
+   * сохранения. */
   async function testInDialog() {
+    dlgError = '';
+    dlgNotice = '';
+    let body: ModelTestBody;
+    try {
+      const t = testTaskOf(current, task);
+      body = current && !connChanged() ? { id: current.id, task: t } : { conn: connInput(connBody()), task: t };
+    } catch (e) {
+      dlgError = messageOf(e, String(e));
+      return;
+    }
     dlgTesting = true;
     try {
-      // набранное не сохранено или подключения ещё нет — сначала сохранить (сервер проверяет
-      // сохранённое)
-      if ((!current || isDirty(fieldsNow(), base)) && !(await saveConn(false))) return;
-      dlgError = '';
-      const r = await test();
-      if (r.ok) dlgNotice = `${dlgNotice ? `${dlgNotice} ` : ''}${r.text}`;
+      const r = await test(body);
+      if (r.ok) dlgNotice = r.text;
       else dlgError = r.text;
     } finally {
       dlgTesting = false;
@@ -219,18 +260,32 @@
 <FormDialog
   {open}
   {title}
-  description="Адрес API модели и ключ доступа — запись {whose}; ключ в окне не показывается."
+  description="Имя — для выбора модели у задач. Адрес API модели и ключ доступа — запись {whose}; ключ в окне не показывается."
   submit="Сохранить"
   wide
   busy={dlgTesting}
   error={dlgError}
   notice={dlgNotice}
   dirty={connDirty}
-  onsubmit={async () => {
-    await saveConn(true);
-  }}
+  onsubmit={saveConn}
   onclose={() => (open = false)}
 >
+  <!-- имя — первым полем: по нему подключение выбирают у задач (§17.6г п. 7) -->
+  <label>
+    Имя подключения
+    <span class="field-note muted" id="{idPrefix}-name-note" aria-hidden="true">
+      {current ? 'Как подключение называется в выборе модели у задач' : 'Пусто — по имени модели'}
+    </span>
+    <input
+      bind:value={fName}
+      maxlength={NAME_MAX}
+      data-autofocus
+      placeholder="например, Qwen в LAN"
+      aria-invalid={nameErr ? 'true' : undefined}
+      aria-describedby="{idPrefix}-name-note"
+      oninput={() => (nameErr = '')}
+    />
+  </label>
   <label>
     Протокол
     <select bind:value={fProto}>
@@ -252,7 +307,7 @@
         {#if view?.reach === 'external' && !view.problem}<span class="warn note-ext">Данные памяти уйдут за пределы локальной сети: {view.host}</span>{/if}
         {#if reqUrl}<span class="muted req-url" data-testid="{idPrefix}-request-url">запрос уйдёт на <code class="path">{reqUrl}</code></span>{/if}
       </span>
-      <select bind:value={fVault} data-autofocus aria-describedby="{idPrefix}-vault-note {idPrefix}-addr">
+      <select bind:value={fVault} aria-describedby="{idPrefix}-vault-note {idPrefix}-addr">
         {#each choices as v (v.id)}<option value={v.id}>{vaultChoiceLabel(v.title, vaultAddress(v.data))}</option>{/each}
       </select>
     </label>
@@ -318,11 +373,8 @@
     {#each recipesOf(fProto) as r (r.name)}<button type="button" class="small-btn" onclick={() => addRecipe(r.value)}>{r.title}</button>{/each}
   </div>
   {#snippet extra()}
-    <!-- без сохранённого подключения проверять нечего: сначала сохранить (сервер проверяет
-         сохранённое) -->
-    <button type="button" disabled={dlgTesting || !choices.length} onclick={testInDialog}>
-      {open && (!current || isDirty(fieldsNow(), base)) ? 'Сохранить и проверить' : 'Проверить подключение'}
-    </button>
+    <!-- набранное проверяется без сохранения (`conn`), сохранённое без правок — по id -->
+    <button type="button" disabled={dlgTesting || !choices.length} onclick={testInDialog}>Проверить подключение</button>
   {/snippet}
 </FormDialog>
 

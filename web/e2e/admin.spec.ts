@@ -206,8 +206,8 @@ test.describe('аудит', () => {
 });
 
 // M8.10 §17.5: «Настройки» — умолчание справки локальной модели у пользователей
-// (`preprocess.default_enabled`, признак `preprocess_server_default`) и ссылка на «Подключение
-// агента»; без признака флажка нет.
+// (`preprocess.default_enabled`, признак `preprocess_server_default`) и ссылка на вкладку «Локальные
+// модели» (M8.10 §17.6г п. 7); без признака флажка нет.
 test.describe('справка по умолчанию', () => {
   test.use({ storageState: ADMIN_STATE });
 
@@ -228,8 +228,10 @@ test.describe('справка по умолчанию', () => {
     try {
       const note = page.getByTestId('pre-default-note');
       await expect(note).toContainText('Действует у тех, кто не выбрал сам.');
-      await expect(note).toContainText('Без подключения модели справки нет.');
-      await expect(note.getByRole('link', { name: 'Подключение агента' })).toHaveAttribute('href', '#/agent-setup');
+      await expect(note).toContainText('Без выбранной модели справка не действует.');
+      // M8.10 §17.6г п. 7: свой выбор справки — на вкладке «Локальные модели»
+      await expect(note).toContainText('«Справка к запросу агента»');
+      await expect(note.getByRole('link', { name: 'Локальные модели' })).toHaveAttribute('href', '#/models');
       await box.uncheck();
       await expect(page.getByText('Справка локальной модели по умолчанию выключена.')).toBeVisible();
       await page.reload();

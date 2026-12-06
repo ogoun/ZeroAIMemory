@@ -1,7 +1,8 @@
 // Запуск: npm run test:build (node --test, встроенная поддержка TypeScript).
 // Локальный препроцессинг запроса (M8.4 §2, §11): разбор поля `preprocess` настроек, секунды
-// бюджета ↔ мс API, проверка полей и отказ сервера по полю, состояние `effective` словами, облачный
-// адрес, строки `kind: "preprocess"` журнала отправок.
+// бюджета ↔ мс API, проверка полей и отказ сервера по полю, состояние `effective` словами, строки
+// `kind: "preprocess"` журнала вызовов. M8.10 (§17.6г): модель справки — модель задачи
+// `preprocess` («Локальные модели»), `effective.conn` — id подключения.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
@@ -12,11 +13,9 @@ import {
   choiceNotice,
   choiceOf,
   choicePatch,
-  connSummary,
   defaultsText,
   durationText,
   effectiveText,
-  externalHost,
   fieldError,
   formOf,
   hasChoices,
@@ -28,50 +27,48 @@ import {
   preprocessOutcomeText,
   preprocessSummaryText,
   secondsToMs,
-  warningHost,
 } from '../src/lib/preprocess.ts';
 import { KIND_SHORT, num } from '../src/lib/worksText.ts';
-
-const conn = { protocol: 'openai', vault: 'v:01', model: 'qwen', host: '192.168.0.117:8000', external: false, blocked: null };
 
 test('parse_settings', () => {
   // старый сервер — поля нет: блока нет
   assert.equal(parsePreprocess(undefined), null);
   assert.equal(parsePreprocess(null), null);
   assert.equal(parsePreprocess([1]), null);
+  // `effective.conn` — id подключения задачи `preprocess` (M8.10 §17.6г п. 6); прежнего поля
+  // `model` у справки нет — его в разборе не остаётся
   const s = parsePreprocess({
     enabled: true,
-    model: conn,
+    model: { protocol: 'openai', vault: 'v:01', model: 'qwen' },
     budget_ms: 45_500,
     max_steps: 6,
     out_tokens: 2000,
     min_prompt_chars: 0,
-    effective: { on: true, reason: null, conn: 'own' },
+    effective: { on: true, reason: null, conn: '01M95P000000000000000000AA' },
   });
   assert.deepEqual(s, {
     enabled: true,
     enabled_source: null,
     server_default: null,
-    model: conn,
     budget_ms: 45_500,
     max_steps: 6,
     out_tokens: 2000,
     min_prompt_chars: 0,
-    effective: { on: true, reason: null, conn: 'own' },
+    effective: { on: true, reason: null, conn: '01M95P000000000000000000AA' },
   });
-  // мусор и вне диапазона — умолчания; `model` не объект — подключение внутренних работ; нет
-  // `effective` — по выключателю
-  const d = parsePreprocess({ enabled: 'да', model: 'qwen', budget_ms: 29_999, max_steps: 2.5, out_tokens: '1200' });
+  // мусор и вне диапазона — умолчания; нет `effective` — по выключателю
+  const d = parsePreprocess({ enabled: 'да', budget_ms: 29_999, max_steps: 2.5, out_tokens: '1200' });
   assert.deepEqual(d, {
     enabled: false,
     enabled_source: null,
     server_default: null,
-    model: null,
     ...PRE_DEFAULTS,
     effective: { on: false, reason: 'off', conn: null },
   });
   assert.deepEqual(parsePreprocess({ enabled: true })?.effective, { on: false, reason: null, conn: null });
-  assert.equal(parsePreprocess({ effective: { on: true, conn: 'чужое' } })?.effective.conn, null);
+  // `conn` не строка или пусто — подключения нет
+  assert.equal(parsePreprocess({ effective: { on: true, conn: 5 } })?.effective.conn, null);
+  assert.equal(parsePreprocess({ effective: { on: true, conn: '' } })?.effective.conn, null);
 });
 
 test('budget_seconds', () => {
@@ -146,30 +143,38 @@ test('server_field_error', () => {
     field: 'out_tokens',
     text: `Размер справки — целое число, от 300 до ${num(4000)} токенов.`,
   });
-  // 422 включения
+  // 422 включения без модели задачи `preprocess` (текст сервера M8.10 §17.6г п. 3)
+  const noModel =
+    'Включить нельзя: модель для справки не выбрана — выберите её в строке «Справка к запросу агента» на вкладке «Локальные модели».';
   assert.equal(
-    fieldError('preprocess.enabled: нужно подключение модели — preprocess.model или подключение внутренних работ')?.text,
-    'Включить нельзя: нет подключения модели — укажите своё подключение ниже или подключите модель на странице «Внутренние работы».',
+    fieldError(
+      'preprocess.enabled: нужна модель задачи «Справка к запросу агента» — назначьте подключение в models.for.preprocess (Локальные модели)',
+    )?.text,
+    noModel,
   );
+  // прежний текст сервера до 0.0.35 — то же
+  assert.equal(fieldError('preprocess.enabled: нужно подключение модели — preprocess.model или подключение внутренних работ')?.text, noModel);
   assert.equal(
     fieldError('preprocess.enabled: обращения к модели выключены на сервере ([works] model_access = "off")')?.text,
     'Включить нельзя: обращения к модели выключены на сервере (настройка администратора).',
   );
-  // ошибки подключения — поле `model`, текст сервера
-  assert.deepEqual(fieldError('preprocess.model.vault: в личном Vault нет записи «x» — имя записи или v:<id>'), {
-    field: 'model',
-    text: 'preprocess.model.vault: в личном Vault нет записи «x» — имя записи или v:<id>',
-  });
+  // поля `preprocess.model` больше нет (400 «поле заменено на models») — не про поле формы
+  assert.equal(fieldError('preprocess.model: поле заменено на models — подключения и модели задач в models'), null);
   // не про поле препроцессинга
   assert.equal(fieldError('preprocess: неизвестное поле «x» — enabled, model, budget_ms, max_steps, out_tokens или min_prompt_chars'), null);
   assert.equal(fieldError('works.mode: off, agent или model'), null);
 });
 
 test('effective_text', () => {
-  const on = (conn: 'own' | 'works') => ({ enabled: true, effective: { on: true, reason: null, conn } });
-  assert.equal(effectiveText(on('own')), 'Работает: своё подключение.');
-  assert.equal(effectiveText(on('works')), 'Работает: подключение внутренних работ.');
-  assert.match(effectiveText(on('works'), false), /подсказки к запросу выключены выше/);
+  const on = { enabled: true, effective: { on: true, reason: null, conn: '01M95P000000000000000000AA' } };
+  // имя модели справки — по `effective.conn` (страница находит его в списке подключений)
+  assert.equal(effectiveText(on, true, 'Qwen в LAN'), 'Работает: модель «Qwen в LAN».');
+  assert.equal(effectiveText(on), 'Работает.');
+  assert.equal(
+    effectiveText(on, false, 'Qwen в LAN'),
+    'Включён (модель «Qwen в LAN»), но подсказки к запросу выключены на странице «Подключение агента» — препроцессинг не запускается.',
+  );
+  assert.match(effectiveText(on, false), /^Включён, но подсказки к запросу выключены/);
   assert.equal(
     effectiveText({ enabled: false, effective: { on: false, reason: 'off', conn: null } }),
     'Выключен: запрос уходит агенту сразу, с обычными подсказками.',
@@ -177,29 +182,15 @@ test('effective_text', () => {
   const off = (reason: string) => effectiveText({ enabled: true, effective: { on: false, reason, conn: null } });
   assert.equal(off('disabled'), 'Включён, но не действует: внутренние работы выключены на сервере (настройка администратора).');
   assert.equal(off('model_access_off'), 'Включён, но не действует: обращения к модели выключены на сервере (настройка администратора).');
-  assert.match(off('no_model'), /нет подключения модели/);
+  assert.equal(
+    off('no_model'),
+    'Включён, но не действует: модель для справки не выбрана — выберите её в строке «Справка к запросу агента» на вкладке «Локальные модели».',
+  );
   assert.match(off('blocked'), /администратор запретил отправку/);
-  assert.match(off('paused'), /на паузе/);
+  assert.match(off('paused'), /на паузе.*вкладке «Локальные модели»/);
   // каждая причина сервера — своими словами, не ключом
   for (const r of ['disabled', 'model_access_off', 'no_model', 'blocked', 'paused']) assert.notEqual(offReasonText(r), r);
   assert.equal(offReasonText('новая'), 'новая');
-});
-
-test('external_host', () => {
-  const cloud = { ...conn, host: 'api.example.com', external: true };
-  assert.equal(externalHost({ model: cloud }, null), 'api.example.com');
-  assert.equal(externalHost({ model: conn }, cloud), null);
-  // «как у внутренних работ» — по их подключению
-  assert.equal(externalHost({ model: null }, cloud), 'api.example.com');
-  assert.equal(externalHost({ model: null }, { external: true, host: null }), 'адрес подключения');
-  assert.equal(externalHost({ model: null }, null), null);
-  assert.equal(warningHost(['works_model_external: a.example', 'preprocess_model_external: b.example:8443']), 'b.example:8443');
-  assert.equal(warningHost(undefined), null);
-  assert.equal(
-    connSummary({ ...conn, pinned: { scheme: 'http', host: '192.168.0.117', port: 8000, path: '/v1' } }),
-    'OpenAI-совместимый (Chat Completions) · http://192.168.0.117:8000/v1 · модель qwen',
-  );
-  assert.equal(connSummary({ ...conn, protocol: 'anthropic', host: null }), 'Anthropic Messages · адрес не закреплён · модель qwen');
 });
 
 test('journal_row', () => {
@@ -217,6 +208,11 @@ test('journal_row', () => {
   assert.equal(
     preprocessSummaryText({ ...sum, prompt: '', conn: 'works', note_dropped: true, total_ms: 900 }),
     'обращений к модели 2 · найдено 9, выбрано 3 · 900 мс · подключение внутренних работ · пояснение модели отброшено проверкой',
+  );
+  // M8.10: подключение строки — id (имя — в столбце «Модель»): в сводке его нет
+  assert.equal(
+    preprocessSummaryText({ ...sum, conn: '01M95P000000000000000000AA' }),
+    '«почему падает сборка web» · обращений к модели 2 · найдено 9, выбрано 3 · 4,2 с',
   );
   assert.equal(preprocessSummaryText(null), '');
   assert.equal(preprocessOutcomeText('ok'), 'справка выдана');

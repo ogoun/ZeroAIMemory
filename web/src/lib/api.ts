@@ -5,7 +5,7 @@ import { changesCounts } from './counts';
 import type { TokenScopeInfo, TokenScopeReq } from './tokenScope';
 export type { TokenScopeInfo, TokenScopeReq } from './tokenScope';
 // только тип: REST страниц M7.3 — ленивый модуль `worksApi.ts`, в стартовую загрузку он не идёт
-import type { ModelConn, WorksSettings } from './worksApi';
+import type { WorksSettings } from './worksApi';
 import type { PreprocessSettings } from './preprocess';
 
 export interface User {
@@ -2096,9 +2096,12 @@ export interface UserSettings {
   rules?: RulesSettings;
   /** Исполнитель внутренних работ (M7.3 §6.1 п. 2; страница «Внутренние работы», `worksApi.ts`). */
   works?: WorksSettings;
-  /** Локальный препроцессинг запроса (M8.4 §11; блок «Подключения агента», разбор —
-   * `preprocess.ts`). Сервер старше 0.0.25-m8.4 поля не шлёт. */
-  preprocess?: PreprocessSettings<ModelConn>;
+  /** Справка к запросу агента — локальный препроцессинг (M8.4 §11; вкладка «Локальные модели»,
+   * разбор — `preprocess.ts`). Сервер старше 0.0.25-m8.4 поля не шлёт. */
+  preprocess?: PreprocessSettings;
+  /** Подключения моделей и модель у каждой задачи (M8.10 §17.6г, признак `local_models`; разбор —
+   * `parseModels` из `localModels.ts`). Сервер без признака поля не шлёт. */
+  models?: unknown;
 }
 
 /** Свои настройки (`own`) или пользователя `userId` (администратор). */

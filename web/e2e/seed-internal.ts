@@ -42,27 +42,69 @@ export async function human<T = Record<string, unknown>>(page: Page, method: str
   return (r.status() === 204 ? {} : await r.json()) as T;
 }
 
-/** Исполнитель своего пользователя — в исходное состояние: режим «выкл», без видов и подключения. */
+/** Подключение списка «Локальных моделей» в ответе настроек (M8.10 §17.6г). */
+export interface E2eModel {
+  id: string;
+  name: string;
+  model: string;
+  vault: string;
+  host: string | null;
+  external: boolean;
+  blocked: string | null;
+  tasks: string[];
+}
+
+/** Поле `models` настроек (своих или пользователя `user` у администратора). */
+export async function modelsOf(page: Page, user: string | null = null): Promise<{ list: E2eModel[]; for: Record<string, string | null> }> {
+  const s = await human<{ models: { list: E2eModel[]; for: Record<string, string | null> } }>(page, 'GET', user ? `admin/users/${user}/settings` : 'auth/settings');
+  return s.models;
+}
+
+/** Исполнитель своего пользователя — в исходное состояние: режим «выкл», без видов и без
+ * подключений моделей (M8.10: удаление снимает и назначения задачам; одна операция за запрос). */
 export async function resetWorks(page: Page): Promise<void> {
-  const s = await human<{ works: { mode: string; kinds: Record<string, string>; model: unknown; check: string } }>(page, 'GET', 'auth/settings');
+  const s = await human<{ works: { mode: string; kinds: Record<string, string>; check: string }; models?: { list: { id: string }[] } }>(
+    page,
+    'GET',
+    'auth/settings',
+  );
   const w: Record<string, unknown> = {};
   if (s.works.mode !== 'off') w.mode = 'off';
   const kinds = Object.fromEntries(Object.keys(s.works.kinds).map((k) => [k, null]));
   if (Object.keys(kinds).length) w.kinds = kinds;
-  if (s.works.model) w.model = null;
   if (s.works.check !== 'on') w.check = 'on';
   if (Object.keys(w).length) await human(page, 'PATCH', 'auth/settings', { works: w });
+  for (const m of s.models?.list ?? []) await human(page, 'PATCH', 'auth/settings', { models: { remove: m.id } });
 }
 
-/** «Объяснить» (M7.7 §13.4) подставной моделью: подключение к записи Vault «модель в LAN» и режим
- * «модель» только у вида `explain` (ночь и прочие виды — выкл). Вернуть — `resetWorks`. */
+/** Подключение подставной модели по REST (сессия человека): запись Vault `vault`, имя `name`,
+ * сразу назначено задачам `tasks`; `works` — поля исполнителя той же правкой (режим «модель»
+ * требует модели задачи вида). Ответ — id нового подключения. */
+export async function addModel(
+  page: Page,
+  opts: { vault: string; name?: string; model?: string; tasks?: string[]; works?: Record<string, unknown>; user?: string | null },
+): Promise<string> {
+  const name = opts.name ?? `E2E модель ${Date.now().toString(36)}`;
+  const add = { name, protocol: 'openai', vault: `v:${opts.vault}`, model: opts.model ?? 'e2e-mock', auth: 'key', max_tokens: 4000 };
+  const forTasks = Object.fromEntries((opts.tasks ?? []).map((t) => [t, 'new']));
+  const body: Record<string, unknown> = { models: { add, ...(opts.tasks?.length ? { for: forTasks } : {}) } };
+  if (opts.works) body.works = opts.works;
+  const path = opts.user ? `admin/users/${opts.user}/settings` : 'auth/settings';
+  const r = await human<{ models: { list: E2eModel[] } }>(page, 'PATCH', path, body);
+  const m = r.models.list.find((x) => x.name === name);
+  if (!m) throw new Error(`подключение «${name}» не найдено в ответе`);
+  return m.id;
+}
+
+/** Задачи внутренних работ — все виды с моделью (модель исполнителя). */
+export const WORK_TASKS = ['explain', 'probes', 'rules', 'tidy'];
+
+/** «Объяснить» (M7.7 §13.4) подставной моделью: подключение к записи Vault «модель в LAN» — модель
+ * задачи `explain` — и режим «модель» только у вида `explain` (ночь и прочие виды — выкл). Вернуть
+ * — `resetWorks`. */
 export async function explainByModel(page: Page): Promise<void> {
-  await human(page, 'PATCH', 'auth/settings', {
-    works: {
-      model: { protocol: 'openai', vault: `v:${envOf('E2E_VAULT_LAN')}`, model: 'e2e-mock', auth: 'key', max_tokens: 4000 },
-      kinds: { explain: 'model' },
-    },
-  });
+  await resetWorks(page);
+  await addModel(page, { vault: envOf('E2E_VAULT_LAN'), name: 'E2E модель объяснений', tasks: ['explain'], works: { kinds: { explain: 'model' } } });
 }
 
 /** Запросы «Объяснить» к подставной модели (сколько было). */

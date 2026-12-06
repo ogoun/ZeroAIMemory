@@ -1,102 +1,68 @@
 <script lang="ts">
   // «Внутренние работы» (#/works; M7.3, спецификация §6.9 п. 1, §6.1–§6.3; ленивый чанк): режим
   // исполнителя — общий и по видам (выкл / агент / модель, с пояснением; меняется сразу, правило
-  // Д §6.14); подключённая модель — окно формы `FormDialog` (правило Б): запись личного Vault по
-  // имени (уходит как `v:<id>`, её адрес и класс — LAN, вне LAN, петля — видны до сохранения),
-  // модель, ключ, предел ответа, `body_extra` с рецептами и «Проверить подключение» в окне; плашка
-  // «данные памяти уходят за пределы локальной сети» при подключении вне LAN (поле сервера
-  // `works.model.external`: по закреплённому адресу, без DNS; ревью r1, I1) и «Отключить модель»;
-  // пауза — причина,
-  // подсказка и у `vault_changed` «был → стал» с «Подтвердить адрес» (окно-подтверждение, шлёт
-  // `confirm_url` = «стал»; 409 — новые «был → стал» в том же окне); ночь — время в поясе сервера
+  // Д §6.14); пауза исполнителя — причина и ссылка на её подключение; ночь — время в поясе сервера
   // и местное, окно, итог последней ночи по видам и выключатель ночной проверки (неактивен с
-  // причиной, если сервер её не проводит — `usage.check`); очередь работ и
-  // «Запустить сейчас» (окно-подтверждение; у модели — опрос очереди, пока работа идёт); журнал
-  // отправок (метаданные, без текста); токены суток и месяца к пределам. Таблицы — `.table-wrap`,
-  // на телефоне — карточки (§5.1).
+  // причиной, если сервер её не проводит — `usage.check`); очередь работ и «Запустить сейчас»
+  // (окно-подтверждение; у модели — опрос очереди, пока работа идёт). Таблицы — `.table-wrap`, на
+  // телефоне — карточки (§5.1).
   // M7.4 (§7.7 п. 2): у администратора — блок «Все пользователи» (сводка `GET /admin/works`,
   // `WorksAdmin.svelte`); имя пользователя ведёт на его вид страницы (`#/works?user=<id>`): та же
-  // страница по его настройкам (`/admin/users/{id}/settings`), очереди, токенам, журналу и
-  // Vault, правки — от имени администратора (аудит). Точку паузы в шапке ставит только своя
-  // страница. Смену пользователя страница не переживает — оболочка монтирует её заново (`{#key}`).
-  // M7.6 (§9.2 п. 6; решения 166–170): «Протокол» — OpenAI-совместимый или Anthropic Messages (у
-  // Anthropic «Поле предела» скрыто, рецепты и подсказка адреса — свои); в выборе записи — только
-  // записи с адресом API (`http(s)://`), пункт «<имя> — <адрес>»; «Новая запись…», «Изменить
-  // запись» и «Исправить адрес» — окно записи Vault `VaultForm` (ленивый чанк) поверх окна
-  // подключения, после сохранения запись выбрана; куда уйдёт запрос — под выбором, адрес без /v1
-  // — предупреждение; неудачная проверка — понятная причина и полный адрес запроса.
-  // M7.6 (§9.9, решения 172–173): «Токены модели» — свой предел (окно «Предел токенов», не больше
-  // потолка сервера); адрес подключения, запрещённый администратором (`works.model.blocked`), —
-  // плашка «Администратор запретил отправку на этот адрес»: подключение на месте, данные не уходят.
-  // M8.4: окно подключения — общий компонент `ModelConnDialog` (им же правится своё подключение
-  // препроцессинга запроса на «Подключении агента»); строки препроцессинга в журнале отправок —
-  // начало запроса, шаги, найдено и выбрано, время и итог (`lib/preprocess.ts`).
+  // страница по его настройкам (`/admin/users/{id}/settings`) и очереди, правки — от имени
+  // администратора (аудит). Точку паузы в шапке ставит только своя страница. Смену пользователя
+  // страница не переживает — оболочка монтирует её заново (`{#key}`).
+  // M8.10 (§17.6г п. 7): подключения моделей, модель у каждой задачи, токены и журнал вызовов — на
+  // вкладке «Локальные модели» (`LocalModels.svelte`). Режим «модель» — у вида с моделью его задачи
+  // (общий — если модель есть хоть у одного вида; вид без модели сервер назовёт в отказе 422);
+  // режим «модель» у вида без модели — строка «Модель для задачи не выбрана» со ссылкой на вкладку;
+  // пауза — плашкой со ссылкой туда же («Подтвердить адрес» — у её подключения на вкладке).
   import { onMount } from 'svelte';
   import FormDialog from '../components/FormDialog.svelte';
-  import ModelConnDialog from '../components/ModelConnDialog.svelte';
   import Notice from '../components/Notice.svelte';
   import WorksAdmin from '../components/WorksAdmin.svelte';
   import WorkDetails from '../components/WorkDetails.svelte';
-  import WorksLimitDialog from '../components/WorksLimitDialog.svelte';
-  import { ApiError, errorText, isAdminSession, listVault, type Me, type User, type VaultItem } from '../lib/api';
+  import { ApiError, errorText, isAdminSession, type Me, type User } from '../lib/api';
   import { attention } from '../lib/attention.svelte';
+  import { entryOf, modeErrorText, modelFor, parseModels, type ModelsSettings } from '../lib/localModels';
+  import { href } from '../lib/router';
   import { spaceLabel } from '../lib/spaceNames';
   import { localTime } from '../lib/time';
   import { viewport } from '../lib/viewport.svelte';
   import {
-    connInput,
     listWorks,
     patchWorks,
     runWorks,
-    testModel,
-    workCalls,
     worksRunState,
     worksSettings,
     worksUsage,
-    type ModelConnBody,
+    type SettingsSaved,
     type Work,
-    type WorkCall,
     type WorksList,
-    type WorksLimits,
     type WorksPatch,
     type WorksSettings,
     type WorksUsage,
   } from '../lib/worksApi';
   import {
-    CALL_NO_MS_HINT,
-    KIND_SHORT,
     KIND_TITLE,
     MODE_NOTE,
     MODE_TITLE,
     ORIGIN_TEXT,
     PAUSE_TITLE,
-    PROTOCOL_TITLE,
     RUN_KINDS,
     STATE_TEXT,
     WORKS_MODES,
     WORK_KINDS,
-    blockedText,
-    callDurationText,
-    callMsText,
-    callTokensText,
+    KIND_SHORT,
     checkOffText,
     nightText,
-    num,
     outcomeText,
-    limitsText,
-    pauseHint,
-    pinnedUrl,
     protocolOf,
     reasonText,
-    testFailText,
-    usageText,
-    withSlots,
     workResultText,
     type WorkKind,
     type WorksMode,
   } from '../lib/worksText';
-  import { badJsonHint, jsonFaultText, runOutcomeText } from '../lib/worksOutcome';
-  import { PREPROCESS_KIND, preprocessOutcomeText, preprocessSummaryText } from '../lib/preprocess';
+  import { badJsonHint, runOutcomeText } from '../lib/worksOutcome';
 
   let {
     me,
@@ -118,21 +84,14 @@
   let targetName = $derived(target ? (users.find((u) => u.id === target)?.name ?? target) : '');
 
   let settings = $state<WorksSettings | null>(null);
+  /** Подключения и модели задач (M8.10 §17.6г): у вида — модель его задачи. */
+  let models = $state<ModelsSettings | null>(null);
   let usage = $state<WorksUsage | null>(null);
   let list = $state<WorksList | null>(null);
-  let calls = $state<WorkCall[]>([]);
-  let days = $state(7);
-  let vault = $state<VaultItem[]>([]);
-  let vaultLocked = $state('');
   let error = $state('');
-  let callsError = $state('');
   /** Итог действия страницы и его ошибка (строка у кнопок, правило Д). */
   let modeNotice = $state('');
   let modeError = $state('');
-  let connNotice = $state('');
-  /** Итог раздела подключения: после «Подтвердить адрес» кнопка уходит вместе с паузой — фокус сюда. */
-  let connBox = $state<HTMLElement | null>(null);
-  let connError = $state('');
   let runNotice = $state('');
   let busy = $state(false);
   /** Время ответа: «у вас 04:30» — от него. */
@@ -148,15 +107,16 @@
     return false;
   }
 
-  /** Точка паузы в шапке — по своему исполнителю: чужая страница её не трогает. */
-  function markPause(s: WorksSettings) {
-    if (!target) attention.pause = s.pause?.class ?? null;
+  /** Ответ настроек — на страницу; точка паузы в шапке — по своему исполнителю: чужая страница её
+   * не трогает. */
+  function apply(s: SettingsSaved) {
+    settings = s.works;
+    models = parseModels(s.models);
+    if (!target) attention.pause = s.works.pause?.class ?? null;
   }
 
   async function loadSettings() {
-    const s = await worksSettings(target);
-    settings = s.works;
-    markPause(s.works);
+    apply(await worksSettings(target));
   }
 
   async function loadQueue() {
@@ -166,31 +126,10 @@
     now = Date.now();
   }
 
-  async function loadCalls() {
-    callsError = '';
-    try {
-      calls = (await workCalls(days, target)).calls;
-    } catch (e) {
-      if (expired(e)) return;
-      callsError = errorText(e);
-    }
-  }
-
-  async function loadVault() {
-    try {
-      const v = await listVault(target ?? me.user_id, 'knowledge');
-      vault = v.items;
-      vaultLocked = v.locked ? (v.reason ?? 'Vault заблокирован') : '';
-    } catch (e) {
-      if (expired(e)) return;
-      vault = [];
-    }
-  }
-
   async function load() {
     error = '';
     try {
-      await Promise.all([loadSettings(), loadQueue(), loadCalls(), loadVault()]);
+      await Promise.all([loadSettings(), loadQueue()]);
     } catch (e) {
       if (expired(e)) return;
       error = errorText(e);
@@ -218,7 +157,7 @@
     if (alive && working() && !document.hidden) {
       timer = setTimeout(async () => {
         try {
-          await Promise.all([loadQueue(), loadCalls(), checkRun()]);
+          await Promise.all([loadQueue(), checkRun()]);
         } catch (e) {
           if (expired(e)) return;
         }
@@ -240,15 +179,31 @@
     };
   });
 
-  /** Правка настроек: ответ — все настройки (у подключения — `external` и `host` для плашки). */
+  /** Правка настроек: ответ — все настройки. */
   async function save(patch: WorksPatch) {
     const r = await patchWorks(patch, target);
-    settings = r.works;
-    markPause(r.works);
+    apply(r);
     return r;
   }
 
   // ---- режим (правило Д: сразу) ----
+
+  /** Выбор не принят (например, 422: режим «модель» у вида без модели его задачи, §17.6г п. 3):
+   * переключатели, списки видов и выключатель ночи — снова по сохранённым настройкам. `checked={…}`
+   * и `value={…}` с тем же значением узел не возвращают (i:01M95GH1FDEPNRRJ0X5QQGKANE) — узлы
+   * выставляются явно. */
+  function resetInputs() {
+    const s = settings;
+    if (!s) return;
+    for (const el of document.querySelectorAll<HTMLInputElement>('input[name="works-mode"]')) el.checked = el.value === s.mode;
+    for (const el of document.querySelectorAll<HTMLSelectElement>('select[data-kind]')) el.value = s.kinds[el.dataset.kind as WorkKind] ?? '';
+    const box = document.querySelector<HTMLInputElement>('input[name="works-check"]');
+    if (box) box.checked = s.check === 'on';
+  }
+
+  /** Отказ смены режима текстом для человека: без модели задачи — какие задачи и где выбрать. */
+  const modeFail = (e: unknown) =>
+    (e instanceof ApiError && e.status === 422 ? modeErrorText(e.message, models?.tasks ?? []) : null) ?? errorText(e);
 
   async function setMode(m: WorksMode) {
     modeNotice = '';
@@ -259,10 +214,9 @@
       modeNotice = `Общий режим: ${MODE_TITLE[m]}.`;
       await loadQueue();
     } catch (e) {
+      resetInputs();
       if (expired(e)) return;
-      modeError = errorText(e);
-      // выбор не принят: переключатели и списки — снова по сохранённым настройкам
-      if (settings) settings = { ...settings };
+      modeError = modeFail(e);
     } finally {
       busy = false;
     }
@@ -277,10 +231,9 @@
       modeNotice = v === '' ? `${KIND_TITLE[k]}: как общий режим.` : `${KIND_TITLE[k]}: ${MODE_TITLE[v as WorksMode]}.`;
       await loadQueue();
     } catch (e) {
+      resetInputs();
       if (expired(e)) return;
-      modeError = errorText(e);
-      // выбор не принят: переключатели и списки — снова по сохранённым настройкам
-      if (settings) settings = { ...settings };
+      modeError = modeFail(e);
     } finally {
       busy = false;
     }
@@ -300,103 +253,8 @@
     } catch (e) {
       if (expired(e)) return;
       nightError = errorText(e);
-      // выбор не принят: выключатель — снова по сохранённой настройке
-      if (settings) settings = { ...settings };
+      resetInputs();
     }
-  }
-
-  // ---- подключение модели (окно формы `ModelConnDialog`, правило Б) ----
-
-  let connDlg = $state<ModelConnDialog>();
-
-  /** 409 `vault_changed` при сохранении: адрес записи изменили после закрепления. */
-  function changedText(e: unknown): string | null {
-    if (!(e instanceof ApiError) || e.status !== 409 || e.problem?.code !== 'vault_changed') return null;
-    return `Адрес записи изменён после сохранения: был ${String(e.problem.was ?? '?')} → стал ${String(e.problem.now ?? '?')}. Подтвердите новый адрес на странице («Подтвердить адрес») или верните прежний в записи Vault.`;
-  }
-
-  /** Сохранить подключение из окна: итог — текстом; 409 «адрес изменён» — пауза на странице. */
-  async function saveModel(body: ModelConnBody): Promise<string | null> {
-    const had = settings?.pause;
-    try {
-      await save({ model: body });
-    } catch (e) {
-      if (expired(e)) return null;
-      const changed = changedText(e);
-      if (changed) void loadSettings();
-      throw new Error(changed ?? errorText(e));
-    }
-    return `Подключение сохранено${had ? ', пауза снята' : ''}.`;
-  }
-
-  /** Итог проверки подключения — строкой; неудача — понятная причина и полный адрес запроса
-   * (решение 169); за ним — слоты сервера модели (M8.10 §3.2). */
-  function testText(r: Awaited<ReturnType<typeof testModel>>): string {
-    const text = r.ok ? `Подключение работает: ответ за ${r.ms ?? '?'} мс.` : testFailText(r, settings?.model?.model ?? '');
-    return withSlots(text, r.total_slots);
-  }
-
-  /** «Проверить подключение»: на паузе `vault_changed` — 409 без обращения (сервер), страница
-   * показывает «был → стал». */
-  async function runTest(): Promise<{ text: string; ok: boolean }> {
-    try {
-      const r = await testModel(target);
-      await loadSettings();
-      void loadCalls();
-      return { text: testText(r), ok: r.ok };
-    } catch (e) {
-      if (expired(e)) return { text: '', ok: false };
-      if (e instanceof ApiError && e.problem?.code === 'vault_changed') {
-        await loadSettings();
-        return { text: 'Адрес подключения изменён — подтвердите его (плашка выше), проверка на новый адрес не идёт.', ok: false };
-      }
-      return { text: errorText(e), ok: false };
-    }
-  }
-
-  async function testFromPage() {
-    connNotice = '';
-    connError = '';
-    busy = true;
-    const r = await runTest();
-    busy = false;
-    if (r.ok) connNotice = r.text;
-    else connError = r.text;
-  }
-
-  // ---- «Подтвердить адрес» (окно-подтверждение, `confirm_url` = «стал») ----
-
-  let confirmOpen = $state(false);
-  let confirmWas = $state('');
-  let confirmNow = $state('');
-
-  function openConfirm() {
-    const p = settings?.pause;
-    if (!p) return;
-    confirmWas = p.from ?? '';
-    confirmNow = p.to ?? '';
-    confirmOpen = true;
-  }
-
-  async function confirmAddress() {
-    const m = settings?.model;
-    if (!m) throw new Error('Подключения нет: сохраните его заново.');
-    try {
-      // только поля входа: `pinned`, `host`, `external` ответа сервер в `PATCH` не принимает
-      await save({ model: { ...connInput(m), confirm_url: confirmNow } });
-    } catch (e) {
-      if (expired(e)) return;
-      if (e instanceof ApiError && e.status === 409 && e.problem?.code === 'vault_changed') {
-        // адрес сменили ещё раз, пока окно было открыто: новые «был → стал», подтверждать — их
-        confirmWas = String(e.problem.was ?? confirmWas);
-        confirmNow = String(e.problem.now ?? confirmNow);
-        void loadSettings();
-        throw new Error(`Адрес снова изменился: был ${confirmWas} → стал ${confirmNow}. Проверьте новый адрес и подтвердите ещё раз.`);
-      }
-      throw new Error(errorText(e));
-    }
-    confirmOpen = false;
-    connNotice = `Адрес подтверждён: ${confirmNow}. Пауза снята.`;
   }
 
   // ---- «Запустить сейчас» (окно-подтверждение) ----
@@ -423,7 +281,7 @@
       if (r.run) pendingRun = { run: r.run, kind: k };
     }
     runNotice = runOutcomeText(KIND_TITLE[k], r.mode === 'model' ? { mode: 'model', state: 'running' } : { ...r, mode: 'agent' });
-    await Promise.all([loadQueue(), loadCalls()]);
+    await loadQueue();
     plan();
   }
 
@@ -452,54 +310,21 @@
   /** Пространство работы по-человечески (решение 184): имя решения, «Knowledge», «Rules». */
   const workSpace = (w: Work) => spaceLabel({ kind: w.space_kind, name: w.space_name });
 
-  /** Подсказка к `bad_json` на карточке работы: рецепт «Ответ — JSON-объект», если его нет. */
-  const hintOf = (w: Work) =>
-    w.error_class === 'bad_json' ? badJsonHint(protocolOf(settings?.model?.protocol), settings?.model?.body_extra) : '';
-
-  // ---- «Отключить модель» (окно-подтверждение, необратимо: подключение придётся вводить заново) ----
-
-  let disconnectOpen = $state(false);
-
-  async function disconnect() {
-    try {
-      await save({ model: null });
-    } catch (e) {
-      if (expired(e)) return;
-      throw new Error(errorText(e));
-    }
-    disconnectOpen = false;
-    connNotice = 'Модель отключена: данные памяти ей больше не уходят. Режим «модель» не действует, пока не подключите её снова.';
-    await loadQueue();
+  /** Подсказка к `bad_json` на карточке работы: рецепт «Ответ — JSON-объект», если его нет у модели
+   * задачи вида (M8.10 §17.6г). */
+  function hintOf(w: Work): string {
+    if (w.error_class !== 'bad_json') return '';
+    const m = models ? modelFor(models, w.kind) : null;
+    return badJsonHint(protocolOf(m?.protocol), m?.body_extra);
   }
 
-  // ---- свой предел токенов (окно, решение 172) ----
+  /** У вида выбрана модель его задачи («Локальные модели»). */
+  const hasModel = (k: WorkKind) => !!(models && modelFor(models, k));
+  /** Хоть у одного вида модель есть — общий режим «модель» доступен (вид без модели сервер
+   * назовёт в отказе 422). */
+  let anyModel = $derived(WORK_KINDS.some(hasModel));
+  let modelsHref = $derived(href({ name: 'models', user: target }));
 
-  let limitOpen = $state(false);
-  let limitNotice = $state('');
-
-  async function limitSaved(l: WorksLimits | null) {
-    limitOpen = false;
-    limitNotice = l ? `Предел сохранён: ${limitsText(l)}.` : 'Личного предела нет — действует потолок сервера.';
-    await Promise.all([loadSettings(), loadQueue()]);
-  }
-
-  let pause = $derived(settings?.pause ?? null);
-  /** Адрес подключения запрещён администратором (решение 173): причина. */
-  let blocked = $derived(settings?.model?.blocked ?? null);
-  /** Хост подключения вне LAN — только по полю сервера (`external`, без DNS при чтении). */
-  let external = $derived(settings?.model?.external ? settings.model.host || 'адрес подключения' : null);
-  /** Какой-нибудь вид работает в режиме «модель» сейчас (действующий режим) — данные уходят. */
-  let modelActive = $derived(Object.values(settings?.effective ?? {}).some((e) => e.mode === 'model'));
-  /** Режим «модель» выбран человеком (общий или у вида) — на паузе действующий режим «выкл», но
-   * данные уйдут, как только пауза снимется (ревью r2 задачи 8, N1). */
-  let modelChosen = $derived(
-    settings?.mode === 'model' || Object.values(settings?.kinds ?? {}).some((m) => m === 'model'),
-  );
-  /** Почему выбранная «модель» сейчас не действует (не пауза): причина первого вида. */
-  let modelOffReason = $derived(
-    Object.values(settings?.effective ?? {}).find((e) => e.mode === 'off' && e.reason && e.reason !== 'paused')?.reason ?? null,
-  );
-  let modelVault = $derived(settings?.model ? vault.find((v) => `v:${v.id}` === settings!.model!.vault) ?? null : null);
   /** Итог последней ночи по видам. */
   let lastNight = $derived.by(() => {
     const n = usage?.last_night;
@@ -507,10 +332,9 @@
     return list.works.filter((w) => w.origin === 'nightly' && w.night === n);
   });
   const kindTitle = (k: string) => (KIND_TITLE as Record<string, string>)[k] ?? k;
-  /** Итог строки журнала отправок: у препроцессинга запроса (M8.4) — его итоги (справка выдана, не
-   * уложилась в срок, ошибка модели с классом, ничего не нашлось). */
-  const callOutcome = (c: WorkCall) =>
-    c.kind === PREPROCESS_KIND ? preprocessOutcomeText(c.outcome, c.preprocess?.reason, c.http_status) : outcomeText(c.outcome, c.http_status);
+  let pause = $derived(settings?.pause ?? null);
+  /** Подключение паузы (нет в списке — без имени). */
+  let pauseConn = $derived(pause && models ? entryOf(models, pause.model_id) : null);
 </script>
 
 <section class="panel works-page" aria-labelledby="works-h">
@@ -528,49 +352,17 @@
   </p>
   {#if error}<p class="error" role="alert">Не удалось загрузить: {error}</p>{/if}
 
-  {#if external}
-    <div class="alert ext" role="note" aria-label="Данные вне локальной сети" data-testid="works-external">
-      <!-- текст — по выбранному режиму и паузе: действующий режим на паузе «выкл» (ревью r2, N1) -->
-      {#if modelActive}
-        <p class="alert-title">Данные памяти уходят за пределы локальной сети: {external}</p>
-      {:else if modelChosen && pause?.class === 'vault_changed'}
-        <p class="alert-title">
-          Данные памяти уйдут за пределы локальной сети на <code>{pause.to ?? external}</code> сразу после «Подтвердить адрес»
-        </p>
-      {:else if modelChosen && pause}
-        <p class="alert-title">Данные памяти уйдут за пределы локальной сети, как только пауза снимется: {external}</p>
-      {:else if modelChosen && modelOffReason}
-        <p class="alert-title">Подключённая модель — вне локальной сети: {external}</p>
-        <p>Сейчас данные не уходят: {reasonText(modelOffReason)}.</p>
-      {:else}
-        <p class="alert-title">Подключённая модель — вне локальной сети: {external}</p>
-        <p>Данные памяти уйдут за пределы локальной сети, когда вид работ будет в режиме «модель».</p>
-      {/if}
-      <p>Модели вне локальной сети уходит маскированный пакет работ (без Human, Vault и записей участников).</p>
-    </div>
-  {/if}
-  {#if blocked && !pause}
-    <div class="alert pause" role="note" aria-label="Отправка запрещена администратором" data-testid="works-blocked">
-      <p class="alert-title">Администратор запретил отправку на этот адрес{settings?.model?.host ? `: ${settings.model.host}` : ''}</p>
-      <p>{blockedText(blocked)}</p>
-      <p>
-        Подключение сохранено, данные памяти модели не уходят. Когда администратор разрешит адрес снова, обращения пойдут
-        сами; или подключите модель по другому адресу.
-      </p>
-    </div>
-  {/if}
   {#if pause}
+    <!-- пауза исполнителя (§6.2 п. 5): что случилось и где снять — у её подключения на вкладке
+         «Локальные модели» (M8.10 §17.6г п. 7) -->
     <div class="alert pause" role="note" aria-label="Исполнитель на паузе" data-testid="works-pause">
       <p class="alert-title">
         Исполнитель на паузе с {localTime(pause.since)}: {PAUSE_TITLE[pause.class] ?? pause.class}
       </p>
-      {#if pause.class === 'vault_changed'}
-        <p data-testid="works-pause-change">Был <code>{pause.from ?? '?'}</code> → стал <code>{pause.to ?? '?'}</code></p>
-      {/if}
-      <p>{pauseHint(pause.class)}</p>
-      {#if pause.class === 'vault_changed' && settings?.model}
-        <button type="button" class="primary" onclick={openConfirm}>Подтвердить адрес</button>
-      {/if}
+      <p>
+        {pauseConn ? `Подключение «${pauseConn.name}».` : ''} Снять паузу — у подключения на вкладке
+        <a href={modelsHref}>Локальные модели</a>.
+      </p>
     </div>
   {/if}
 </section>
@@ -593,11 +385,13 @@
             name="works-mode"
             value={m}
             checked={s.mode === m}
-            disabled={busy || (m === 'model' && !s.model)}
+            disabled={busy || (m === 'model' && !anyModel)}
             onchange={() => setMode(m)}
           />
           <span><b>{MODE_TITLE[m]}</b> — <span class="muted">{MODE_NOTE[m]}</span>
-            {#if m === 'model' && !s.model}<span class="muted"> Сначала подключите модель (ниже).</span>{/if}</span>
+            {#if m === 'model' && !anyModel}<span class="muted">
+                Сначала выберите модели задач на вкладке <a href={modelsHref}>Локальные модели</a>.</span
+              >{/if}</span>
         </label>
       {/each}
     </fieldset>
@@ -607,50 +401,25 @@
         <div class="kind">
           <label>
             {KIND_TITLE[k]}
-            <select value={s.kinds[k] ?? ''} disabled={busy} onchange={(e) => setKind(k, e.currentTarget.value)}>
+            <select value={s.kinds[k] ?? ''} data-kind={k} disabled={busy} onchange={(e) => setKind(k, e.currentTarget.value)}>
               <option value="">как общий ({MODE_TITLE[s.mode]})</option>
-              {#each WORKS_MODES as m (m)}<option value={m} disabled={m === 'model' && !s.model}>{MODE_TITLE[m]}</option>{/each}
+              {#each WORKS_MODES as m (m)}<option value={m} disabled={m === 'model' && !hasModel(k)}>{MODE_TITLE[m]}</option>{/each}
             </select>
           </label>
           <span class="muted small" data-testid="works-effective-{k}">
             действует: {MODE_TITLE[eff?.mode ?? 'off']}{eff?.reason ? ` — ${reasonText(eff.reason)}` : ''}
           </span>
+          {#if eff?.reason === 'no_model'}
+            <!-- режим «модель» у вида без модели его задачи (M8.10 §17.6г п. 7) -->
+            <span class="small no-model" data-testid="works-no-model-{k}">
+              Модель для задачи не выбрана — на вкладке <a href={modelsHref}>Локальные модели</a>
+            </span>
+          {/if}
         </div>
       {/each}
     </div>
     <Notice text={modeNotice} />
-    {#if modeError}<p class="error" role="alert">{modeError}</p>{/if}
-  </section>
-
-  <section class="panel block" aria-labelledby="works-model-h">
-    <h2 id="works-model-h">Подключённая модель</h2>
-    {#if s.model}
-      {@const m = s.model}
-      <dl class="facts">
-        <div><dt>Протокол</dt><dd>{PROTOCOL_TITLE[protocolOf(m.protocol)]}</dd></div>
-        <div><dt>Запись Vault</dt><dd title={m.vault}>{modelVault?.title ?? 'запись личного Vault'}</dd></div>
-        <div><dt>Адрес</dt><dd><code class="path">{m.pinned ? pinnedUrl(m.pinned) : 'не закреплён'}</code></dd></div>
-        <div><dt>Модель</dt><dd>{m.model}</dd></div>
-        <div><dt>Ключ</dt><dd>{m.auth === 'key' ? 'значение записи Vault' : 'без ключа'}</dd></div>
-        <div><dt>Предел ответа</dt><dd>{num(m.max_tokens)} токенов{m.token_field !== 'auto' && m.protocol !== 'anthropic' ? ` (${m.token_field})` : ''}</dd></div>
-        <div><dt>body_extra</dt><dd>{Object.keys(m.body_extra).length ? Object.keys(m.body_extra).join(', ') : 'нет'}</dd></div>
-      </dl>
-    {:else}
-      <p class="muted">
-        Модель не подключена. Протокол — OpenAI-совместимый Chat Completions (OpenAI, Qwen, Kimi, DeepSeek, OpenRouter,
-        Ollama, llama.cpp, vLLM, LM Studio) или Anthropic Messages (Anthropic и локальные серверы с таким входом): адрес
-        API и ключ доступа — запись вашего личного Vault.
-      </p>
-    {/if}
-    <div class="row actions">
-      <button type="button" class="primary" onclick={() => connDlg?.show()}>{s.model ? 'Изменить подключение' : 'Подключить модель'}</button>
-      {#if s.model}
-        <button type="button" disabled={busy} onclick={testFromPage}>Проверить подключение</button>
-        <button type="button" class="danger" disabled={busy} onclick={() => (disconnectOpen = true)}>Отключить модель</button>
-      {/if}
-    </div>
-    <div bind:this={connBox}><Notice text={connNotice} /></div>
-    {#if connError}<p class="error" role="alert">{connError}</p>{/if}
+    {#if modeError}<p class="error" role="alert" data-testid="works-mode-error">{modeError}</p>{/if}
   </section>
 {/if}
 
@@ -681,6 +450,7 @@
       <label class="opt">
         <input
           type="checkbox"
+          name="works-check"
           checked={settings.check === 'on'}
           disabled={serverOff}
           aria-describedby={serverOff ? 'works-check-off' : undefined}
@@ -758,153 +528,10 @@
     {/if}
   </section>
 
-  <section class="panel block" aria-labelledby="works-tokens-h">
-    <h2 id="works-tokens-h">Токены модели</h2>
-    <dl class="facts">
-      <div>
-        <dt>Сутки (UTC)</dt>
-        <dd data-testid="works-day">{usageText(u.day.tokens, u.day.limit)}</dd>
-        {#if u.day.limit > 0}<meter min="0" max={u.day.limit} value={u.day.tokens} aria-label="Токены суток"></meter>{/if}
-      </div>
-      <div>
-        <dt>Месяц (UTC)</dt>
-        <dd data-testid="works-month">{usageText(u.month.tokens, u.month.limit)}</dd>
-        {#if u.month.limit > 0}<meter min="0" max={u.month.limit} value={u.month.tokens} aria-label="Токены месяца"></meter>{/if}
-      </div>
-    </dl>
-    <p class="muted small">
-      Вход и выход модели по журналу отправок. Потолок сервера — {num(u.ceiling.daily)} в сутки и {num(u.ceiling.monthly)}
-      в месяц (настройка администратора сервера); не помещается — запрос не отправляется до следующей ночи.
-    </p>
-    {#if settings}
-      <div class="row limit">
-        <span data-testid="works-limit">{target ? 'Предел пользователя' : 'Мой предел'}: {limitsText(settings.limits)}</span>
-        <button type="button" onclick={() => (limitOpen = true)}>Изменить предел</button>
-      </div>
-      <Notice text={limitNotice} />
-    {/if}
-  </section>
-  <WorksLimitDialog
-    open={limitOpen}
-    user={target}
-    who={targetName}
-    limits={settings?.limits ?? null}
-    ceiling={u.ceiling}
-    onsaved={limitSaved}
-    onclose={() => (limitOpen = false)}
-    {onexpired}
-  />
-{/if}
-
-<section class="panel block" aria-labelledby="works-calls-h">
-  <h2 id="works-calls-h">Журнал отправок</h2>
-  <p class="muted small">
-    Обращения к модели — время, вид, модель, токены, итог; текста пакета и ответа в журнале нет. У препроцессинга запроса —
-    начало запроса (80 символов), шаги поиска, найдено и выбрано источников, время; не уложилась в срок или ошибка модели —
-    агент получил обычные подсказки. Хранится 180 суток.
+  <p class="muted small block-note" data-testid="works-tokens-link">
+    Токены моделей, предел и журнал вызовов — на вкладке <a href={modelsHref}>Локальные модели</a>.
   </p>
-  <label class="row">
-    За
-    <select bind:value={days} onchange={loadCalls} aria-label="Период журнала">
-      <option value={1}>сутки</option>
-      <option value={7}>7 суток</option>
-      <option value={30}>30 суток</option>
-      <option value={180}>180 суток</option>
-    </select>
-  </label>
-  {#if callsError}<p class="error" role="alert">{callsError}</p>{/if}
-  {#if !calls.length}
-    <p class="muted">Обращений не было.</p>
-  {:else if phone}
-    <ul class="cards" aria-label="Журнал отправок">
-      {#each calls as c, i (i)}
-        <li class="card" data-call={c.kind}>
-          <div class="card-head"><b>{KIND_SHORT[c.kind] ?? c.kind}</b> <span>{callOutcome(c)}</span></div>
-          {#if c.preprocess}<div class="small pre-sum" data-testid="call-preprocess">{preprocessSummaryText(c.preprocess)}</div>{/if}
-          <div class="small">{localTime(c.ts)} · {c.model} · {c.host}{c.external ? ' · вне LAN' : ''}</div>
-          <div class="small">токены {callTokensText(c)} · {callDurationText(c.ms)}{c.items != null && !c.preprocess ? ` · записей ${c.items}` : ''}</div>
-          {#if c.json_error}<div class="small json-error" data-testid="call-json-error">ответ не JSON: {jsonFaultText(c.json_error)}</div>{/if}
-        </li>
-      {/each}
-    </ul>
-  {:else}
-    <div class="table-wrap">
-      <table aria-label="Журнал отправок">
-        <thead><tr><th>Время</th><th>Вид</th><th>Модель</th><th>Хост</th><th>Токены</th><th>мс</th><th>Итог</th></tr></thead>
-        <tbody>
-          {#each calls as c, i (i)}
-            <tr data-call={c.kind}>
-              <td class="nowrap">{localTime(c.ts)}</td>
-              <td>
-                {KIND_SHORT[c.kind] ?? c.kind}{c.items != null && !c.preprocess ? ` · ${c.items}` : ''}
-                <!-- препроцессинг запроса (M8.4): сводка запуска — под видом -->
-                {#if c.preprocess}<div class="small muted pre-sum" data-testid="call-preprocess">{preprocessSummaryText(c.preprocess)}</div>{/if}
-              </td>
-              <td>{c.model}</td>
-              <td>{c.host}{#if c.external}<span class="tag ext-tag">вне LAN</span>{/if}</td>
-              <td class="num">{callTokensText(c)}</td>
-              <!-- длительности нет — ответа не было: «—» с подсказкой, а не «0» (финальное ревью M7.3, Minor 2) -->
-              <td class="num" data-testid="call-ms" title={c.ms == null ? CALL_NO_MS_HINT : undefined}>{callMsText(c.ms)}</td>
-              <td>
-                {callOutcome(c)}
-                {#if c.json_error}<div class="small json-error" data-testid="call-json-error">ответ не JSON: {jsonFaultText(c.json_error)}</div>{/if}
-              </td>
-            </tr>
-          {/each}
-        </tbody>
-      </table>
-    </div>
-  {/if}
-</section>
-
-<ModelConnDialog
-  bind:this={connDlg}
-  current={settings?.model ?? null}
-  {vault}
-  {vaultLocked}
-  user={target ?? me.user_id}
-  whose={target ? `личного Vault пользователя ${targetName}` : 'вашего личного Vault'}
-  save={saveModel}
-  test={runTest}
-  reloadVault={loadVault}
-  onsaved={(t) => (connNotice = t)}
-  {onexpired}
-/>
-
-<!-- фокус по умолчанию — на «Отмена» (`cautious`, как у опасных подтверждений, APG alertdialog):
-     Enter не отправляет ключ и пакеты на новый адрес без сверки «был / стал» (финальное ревью M7.3,
-     Minor 10) -->
-<FormDialog
-  open={confirmOpen}
-  confirm
-  cautious
-  title="Подтвердить новый адрес подключения?"
-  description="После подтверждения сервер будет отправлять пакеты работ и ключ на новый адрес. Если адрес меняли не вы — отмените и верните прежний адрес в записи Vault."
-  submit="Подтвердить адрес"
-  refocus={() => connBox?.querySelector('[role="status"]')}
-  onsubmit={confirmAddress}
-  onclose={() => (confirmOpen = false)}
->
-  <!-- адреса — моноширинно, каждый своей строкой: сверка «был / стал» — последний рубеж против подмены -->
-  <dl class="addr-change" data-testid="works-confirm-change">
-    <dt>Был</dt>
-    <dd><code data-testid="works-confirm-was">{confirmWas}</code></dd>
-    <dt>Стал</dt>
-    <dd><code data-testid="works-confirm-now">{confirmNow}</code></dd>
-  </dl>
-</FormDialog>
-
-<FormDialog
-  open={disconnectOpen}
-  confirm
-  danger
-  title="Отключить модель?"
-  description="Подключение удалится: модель больше не получит данных памяти, режим «модель» перестанет действовать — и препроцессинг запроса, если он берёт это подключение. Запись Vault останется; подключить можно заново."
-  submit="Отключить"
-  refocus={() => connBox?.querySelector('[role="status"]')}
-  onsubmit={disconnect}
-  onclose={() => (disconnectOpen = false)}
-/>
+{/if}
 
 <FormDialog
   open={runKind !== null}
@@ -953,6 +580,13 @@
   .alert.pause {
     border-color: var(--danger);
   }
+  .block-note {
+    margin: 16px 0 0;
+  }
+  .no-model {
+    flex-basis: 100%;
+    overflow-wrap: anywhere;
+  }
   .modes {
     display: grid;
     gap: 8px;
@@ -995,58 +629,14 @@
       gap: 4px;
     }
   }
-  .addr-change {
-    display: grid;
-    grid-template-columns: auto 1fr;
-    gap: 4px 12px;
-    margin: 0;
-  }
-  .addr-change dt {
-    color: var(--muted);
-  }
-  .addr-change dd {
-    margin: 0;
-    overflow-wrap: anywhere;
-  }
   .actions {
     margin: 12px 0 8px;
-  }
-  .limit {
-    justify-content: space-between;
-    margin-top: 8px;
-    overflow-wrap: anywhere;
-  }
-  .facts {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-    gap: 12px 24px;
-    margin: 0 0 4px;
-  }
-  .facts dt {
-    font-size: 12px;
-    color: var(--muted);
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
-  }
-  .facts dd {
-    margin: 2px 0 0;
-    overflow-wrap: anywhere;
-  }
-  .facts meter {
-    width: 100%;
-  }
-  .path {
-    overflow-wrap: anywhere;
   }
   .night-list {
     margin: 4px 0 8px;
     padding-left: 20px;
   }
   .nowrap {
-    white-space: nowrap;
-  }
-  .num {
-    font-variant-numeric: tabular-nums;
     white-space: nowrap;
   }
   .result {
@@ -1056,31 +646,6 @@
   .work-space {
     font-weight: 600;
     overflow-wrap: anywhere;
-  }
-  .json-error {
-    color: var(--danger);
-    overflow-wrap: anywhere;
-  }
-  /* сводка препроцессинга: начало запроса до 80 символов — переносится, столбец не раздувает */
-  .pre-sum {
-    min-width: 200px;
-    max-width: 420px;
-    overflow-wrap: anywhere;
-  }
-  .card .pre-sum {
-    min-width: 0;
-    max-width: none;
-  }
-  .tag {
-    margin-left: 6px;
-    font-size: 11px;
-    padding: 0 6px;
-    border-radius: 8px;
-    background: var(--chip);
-  }
-  .ext-tag {
-    background: var(--warn-bg);
-    color: var(--warn-text);
   }
   .cards {
     list-style: none;

@@ -301,6 +301,7 @@
       mysolutions: 'Мои решения',
       account: 'Аккаунт',
       agentsetup: 'Подключение агента',
+      models: 'Локальные модели',
       cache: 'Кэш выжимок',
       sessions: 'Сессии',
       works: 'Внутренние работы',
@@ -335,6 +336,8 @@
     }
     list.push(
       { key: 'agentsetup', to: { name: 'agentsetup' }, label: 'Подключение агента', short: 'Агент', current: r.name === 'agentsetup' },
+      // M8.10 §17.6г п. 7: подключения моделей и модель у каждой задачи — сразу после «Подключения агента»
+      { key: 'models', to: { name: 'models' }, label: 'Локальные модели', short: 'Модели', current: r.name === 'models' },
       { key: 'cache', to: { name: 'cache' }, label: 'Кэш выжимок', short: 'Кэш', current: r.name === 'cache' },
       { key: 'sessions', to: { name: 'sessions' }, label: 'Сессии', current: r.name === 'sessions' },
       { key: 'check', to: { name: 'check' }, label: 'Проверка', current: r.name === 'check' },
@@ -834,6 +837,20 @@
           <p class="muted">Загрузка…</p>
         {:then { default: AgentSetup }}
           <AgentSetup {me} {users} {onexpired} />
+        {:catch e}
+          <LazyFail error={e} />
+        {/await}
+      </div>
+    {:else if route.name === 'models'}
+      <!-- «Локальные модели» (M8.10 §17.6г п. 7) — ленивым чанком; пользователь страницы
+           (администратор, `?user=`) сменился — страница заново, как «Внутренние работы» -->
+      <div class="admin">
+        {#await import('./LocalModels.svelte')}
+          <p class="muted">Загрузка…</p>
+        {:then { default: LocalModels }}
+          {#key route.user ?? ''}
+            <LocalModels {me} {users} user={route.user ?? null} {onexpired} />
+          {/key}
         {:catch e}
           <LazyFail error={e} />
         {/await}

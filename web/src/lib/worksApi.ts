@@ -9,6 +9,8 @@
 // (`user` у функций очереди и настроек: чтение — `?user=`, запуск — `X-Zam-User`, настройки —
 // `/admin/users/{id}/settings`), набор проб — список, ручная проба и снятие. M7.5 (§8.8 п. 1):
 // «Предложения» — кандидаты в Rules и уборки (`type=tidy`: список, «Применить», «Отклонить»).
+// M8.10 (§17.6г): «Локальные модели» — подключения и модель у каждой задачи (`PATCH {models}`),
+// проверка `POST /models/test`, справка к запросу агента (`PATCH {preprocess}`).
 import { call, getEntry, getNode, listSpaces, spaceRef, type Space, type UserSettings } from './api';
 import type { CheckRun, CheckStatus } from './checkVerdict';
 import { JOURNAL_OF_KIND } from './journals';
@@ -17,6 +19,7 @@ import { spaceRights } from './spaceAccess.svelte';
 import { spaceLabelMap } from './spaceNames';
 import type { TidyFields } from './tidyCard';
 import type { JsonFault } from './worksOutcome';
+import type { ModelsPatch, ModelTestBody } from './localModels';
 import type { PreprocessPatch, PreprocessSummary } from './preprocess';
 import type { WorkKind, WorksMode } from './worksText';
 
@@ -67,65 +70,28 @@ export async function refRoute(user: string, ref: string): Promise<Route | null>
   return s && journal ? { name: 'journal', user, space: spaceRef(s), journal, entry: e.id } : null;
 }
 
-// ---- настройки исполнителя (§6.1 п. 2, §6.2 п. 1) ----
+// ---- настройки исполнителя (§6.1 п. 2, §6.2 п. 1) и локальные модели (M8.10 §17.6г) ----
 
-/** Вход подключения `works.model` (`PATCH`): запись личного Vault — `v:<id>` (адрес — её
- * `data.url`, ключ — её значение); протокол — OpenAI-совместимый или Anthropic Messages (M7.6
- * §9.2; у `anthropic` поле предела — только `auto`). */
-export interface ModelConnInput {
-  protocol: 'openai' | 'anthropic';
-  vault: string;
-  model: string;
-  auth: 'key' | 'none';
-  max_tokens: number;
-  token_field: 'auto' | 'max_tokens' | 'max_completion_tokens';
-  body_extra: Record<string, unknown>;
-}
+// Подключения моделей — список `models` («Локальные модели»): типы и тела правок — `localModels.ts`
+// (модуль без DOM, его читает `node --test`); здесь — REST.
+export type { ModelConn, ModelConnBody, ModelConnInput, ModelEntry, ModelsPatch, ModelTestBody } from './localModels';
 
-/** Подключение в ответе настроек: вход, закреплённый при сохранении адрес (`pinned`) и поля для
- * показа — `host` и `external` («вне LAN» по закреплённому адресу и классу, сохранённому при
- * закреплении, а на паузе «адрес изменён» — по «стал»; сервер считает без DNS, задача 8, ревью
- * r1). Поля показа и `pinned` в `PATCH` не отправляются (вход сервера строгий). */
-export interface ModelConn extends ModelConnInput {
-  pinned?: { scheme: string; host: string; port: number; path: string };
-  host?: string | null;
-  external?: boolean;
-  /** M7.6 (§9.9, решение 173): адрес запрещён администратором — причина
-   * (`model_access_off`, `model_access_lan`, `loopback_requires_admin`, `http_external`),
-   * подключение сохранено, обращений нет; `null` — разрешён. Сервер считает без DNS. */
-  blocked?: string | null;
-}
-
-/** Подключение в `PATCH` (`works.model`, `preprocess.model`): вход и подтверждение нового адреса
- * записи Vault (`confirm_url` = «стал»). */
-export type ModelConnBody = ModelConnInput & { confirm_url?: string };
-
-/** Вход для `PATCH` из подключения ответа — только поля входа. */
-export const connInput = (m: ModelConnInput): ModelConnInput => ({
-  protocol: m.protocol,
-  vault: m.vault,
-  model: m.model,
-  auth: m.auth,
-  max_tokens: m.max_tokens,
-  token_field: m.token_field,
-  body_extra: m.body_extra,
-});
-
-/** Пауза исполнителя (`{class, since}`; у `vault_changed` — полные адреса «был → стал»). */
+/** Пауза исполнителя (`{class, since}`; у `vault_changed` — полные адреса «был → стал»);
+ * `model_id` — её подключение (M8.10 §17.6г п. 4; `null` — подключения нет). */
 export interface WorksPause {
   class: string;
   since: string;
   from?: string;
   to?: string;
+  model_id?: string | null;
 }
 
-/** Поле `works` настроек пользователя. */
+/** Поле `works` настроек пользователя (подключения модели здесь нет с M8.10 — список `models`). */
 export interface WorksSettings {
   /** Общий режим (с умолчанием сервера). */
   mode: WorksMode;
   /** Переопределения видов. */
   kinds: Partial<Record<WorkKind, WorksMode>>;
-  model: ModelConn | null;
   limits: WorksLimits | null;
   check: 'on' | 'off';
   pause: WorksPause | null;
@@ -137,7 +103,6 @@ export interface WorksSettings {
 export interface WorksPatch {
   mode?: WorksMode;
   kinds?: Partial<Record<WorkKind, WorksMode | null>>;
-  model?: ModelConnBody | null;
   check?: 'on' | 'off';
   /** Личный предел токенов (не больше потолков сервера); `null` — снять (M7.6 §9.9). */
   limits?: WorksLimits | null;
@@ -149,7 +114,7 @@ export interface WorksLimits {
   monthly_tokens: number;
 }
 
-/** Ответ `PATCH`: все настройки и предупреждения (`works_model_external: <хост>`). */
+/** Ответ `PATCH`: все настройки и предупреждения (`models_external: <id> <хост>`). */
 export type SettingsSaved = UserSettings & { works: WorksSettings; warnings?: string[] };
 
 /** Настройки пользователя: свои — `GET /auth/settings`; чужие (администратор, `user`) —
@@ -165,10 +130,15 @@ export const worksSettings = (user?: string | null) => call<UserSettings & { wor
  * администратора). */
 export const patchWorks = (works: WorksPatch, user?: string | null) => call<SettingsSaved>('PATCH', settingsPath(user), { works });
 
+/** Правка подключений и моделей задач (`PATCH {models}`, M8.10 §17.6г п. 6): одна операция над
+ * списком за запрос и назначения; ошибки полей — 400/422 `models.<id|new>.<поле>: …`, изменённый
+ * адрес записи Vault — 409 `{code: vault_changed, was, now}`, вне LAN — `warnings`. */
+export const patchModels = (models: ModelsPatch, user?: string | null) => call<SettingsSaved>('PATCH', settingsPath(user), { models });
+
 /** Проверка подключения (§6.2 п. 9): фиксированный запрос без данных памяти. На паузе
  * `vault_changed` — 409 `{code: vault_changed, was, now}` без обращения. Неудача после отправки —
  * с полным адресом запроса `url`, у `not_found` — имена моделей сервера `models`, если он их
- * отдаёт (M7.6, решение 169). */
+ * отдаёт (M7.6, решение 169); `host`, `external` — куда ушёл запрос (M8.10). */
 export interface ModelTest {
   ok: boolean;
   ms: number | null;
@@ -179,22 +149,22 @@ export interface ModelTest {
   models?: string[];
   /** Слотов у сервера модели (M8.10 §3.2; признак `preprocess_lanes`); `null` — неизвестно. */
   total_slots?: number | null;
+  host?: string | null;
+  external?: boolean;
 }
-export const testModel = (user?: string | null) => call<ModelTest>('POST', `works/model/test${userQ(user, '?')}`);
 
-// ---- локальный препроцессинг запроса (M8.4 §11; блок «Подключения агента») ----
+/** `POST /models/test` (M8.10 §17.6г п. 6): сохранённое подключение — `{id, task}`, несохранённое
+ * — `{conn, task}`; `task` — полоса слотов сервера (у `preprocess` — интерактивная). Успешная
+ * проверка подключения паузы снимает её (кроме `vault_changed`). */
+export const testModel = (body: ModelTestBody, user?: string | null) => call<ModelTest>('POST', `models/test${userQ(user, '?')}`, body);
+
+// ---- справка к запросу агента (M8.4 §11, M8.10 §17.5; задача `preprocess` «Локальных моделей») ----
 
 /** Правка `preprocess` (`PATCH /auth/settings {preprocess}`; `user` — чужой пользователь
- * администратора): не того типа — 400, вне диапазонов и `enabled: true` без подключения — 422 с
- * полем в `detail` (`preprocess.<поле>: …`); `model: null` — подключение внутренних работ; вне LAN
- * — `warnings: ["preprocess_model_external: <хост>"]`. */
-export const patchPreprocess = (preprocess: PreprocessPatch<ModelConnBody>, user?: string | null) =>
+ * администратора): не того типа — 400, вне диапазонов и `enabled: true` без модели задачи
+ * `preprocess` — 422 с полем в `detail` (`preprocess.<поле>: …`). */
+export const patchPreprocess = (preprocess: PreprocessPatch, user?: string | null) =>
   call<SettingsSaved>('PATCH', settingsPath(user), { preprocess });
-
-/** Проверка подключения препроцессинга (своё `preprocess.model`, без него — подключение внутренних
- * работ): ответы и отказы — как у `testModel`. */
-export const testPreprocessModel = (user?: string | null) =>
-  call<ModelTest>('POST', `preprocess/model/test${userQ(user, '?')}`);
 
 // ---- очередь, токены, журнал (§6.2 пп. 7–8, §6.3) ----
 
@@ -311,6 +281,10 @@ export interface WorkCall {
   json_error?: JsonFault | null;
   /** Строка `kind: "preprocess"` (M8.4): сводка запуска препроцессинга; у прочих — `null`. */
   preprocess?: PreprocessSummary | null;
+  /** Подключение строки (M8.10 §17.6г п. 6): id и имя из списка `models`; не найдено (удалено или
+   * изменено) — `null`. */
+  model_id?: string | null;
+  model_name?: string | null;
 }
 export const workCalls = (days: number, user?: string | null) =>
   call<{ days: number; calls: WorkCall[] }>('GET', `works/calls?days=${days}${userQ(user, '&')}`);
