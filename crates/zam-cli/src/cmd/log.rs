@@ -121,27 +121,40 @@ const MANGLED_WORD_LEN: usize = 3;
 /// есть кириллица.
 const MANGLED_WORDS: usize = 2;
 /// То же без кириллицы в аргументах (`zam insight append`, `zam report` без `--title`): признак
-/// слабее — нужно больше слов.
+/// слабее — нужно больше слов (или доля `?` от [`MANGLED_SHARE_ALONE_PCT`]).
 const MANGLED_WORDS_ALONE: usize = 5;
 /// Наименьшая доля `?` среди непробельных символов тела, %: английский текст с цитатой
 /// испорченного вывода консоли (`C:\Users\????\…`) испорченным не считается.
 const MANGLED_SHARE_PCT: usize = 25;
+/// Доля `?`, %, с которой тело без кириллицы в аргументах испорчено уже при [`MANGLED_WORDS`]
+/// словах (рецензия T13в N3: короткая дописка `insight append` «????????? ????????? ?? 0.0.35» —
+/// 77 %; английский текст с цитатой испорченного пути — 25–46 %).
+const MANGLED_SHARE_ALONE_PCT: usize = 50;
 
-/// Слов-серий `?` ([`MANGLED_WORD_LEN`] и длиннее), знаков `?` и непробельных символов в `text`.
+/// Слов-серий `?` ([`MANGLED_WORD_LEN`] и длиннее, кроме масок), знаков `?` и непробельных
+/// символов в `text`. Маска — серия, соединённая `-` с другой серией `?`: даты в шаблонах путей
+/// `????-??-??`, `?-?` (рецензия T13в N2: тело из двух масок путей при русском заголовке получало
+/// отказ) **[решение исполнителя волны]**: испорченное слово через дефис («что-то» → `???-??`) тоже
+/// не в счёт — прочих слов в испорченном тексте хватает.
 fn question_stats(text: &str) -> (usize, usize, usize) {
-    let (mut words, mut marks, mut visible, mut len) = (0, 0, 0, 0usize);
-    for c in text.chars().chain(std::iter::once(' ')) {
-        if c == '?' {
-            len += 1;
-            marks += 1;
-        } else {
-            if len >= MANGLED_WORD_LEN {
-                words += 1;
-            }
-            len = 0;
+    let c: Vec<char> = text.chars().collect();
+    let is = |i: Option<usize>, ch: char| i.and_then(|i| c.get(i)) == Some(&ch);
+    let marks = c.iter().filter(|&&x| x == '?').count();
+    let visible = c.iter().filter(|x| !x.is_whitespace()).count();
+    let (mut words, mut i) = (0, 0);
+    while i < c.len() {
+        if c[i] != '?' {
+            i += 1;
+            continue;
         }
-        if !c.is_whitespace() {
-            visible += 1;
+        let start = i;
+        while is(Some(i), '?') {
+            i += 1;
+        }
+        let mask = (is(Some(i), '-') && is(Some(i + 1), '?'))
+            || (is(start.checked_sub(1), '-') && is(start.checked_sub(2), '?'));
+        if i - start >= MANGLED_WORD_LEN && !mask {
+            words += 1;
         }
     }
     (words, marks, visible)
@@ -149,9 +162,11 @@ fn question_stats(text: &str) -> (usize, usize, usize) {
 
 /// Тело испорчено кодировкой конвейера (M8.10 §17.6в п. 2: PowerShell 5.1 без `$OutputEncoding`
 /// заменяет кириллицу stdin на `?`): в теле нет символов вне ASCII, `?` — не меньше
-/// [`MANGLED_SHARE_PCT`] % непробельных символов, и слов-серий `???` не меньше
-/// [`MANGLED_WORDS`], когда в аргументах команды (заголовок, флаги — они приходят в UTF-16 мимо
-/// конвейера) есть не-ASCII (`args_non_ascii`), иначе — не меньше [`MANGLED_WORDS_ALONE`].
+/// [`MANGLED_SHARE_PCT`] % непробельных символов, и слов-серий `???` ([`question_stats`], маски
+/// не в счёт) не меньше [`MANGLED_WORDS`], когда в аргументах команды (заголовок, флаги — они
+/// приходят в UTF-16 мимо конвейера) есть не-ASCII (`args_non_ascii`); иначе — не меньше
+/// [`MANGLED_WORDS_ALONE`] или не меньше [`MANGLED_WORDS`] при доле `?` от
+/// [`MANGLED_SHARE_ALONE_PCT`] % (рецензия T13в N3).
 /// Серии `??` (код C#/JS, английский текст) не считаются **[решение исполнителя M8.10, раунд
 /// правок 1]**: спецификация считала серии от двух `?`, и тело из кода с `??` при русском
 /// заголовке получало отказ.
@@ -160,12 +175,13 @@ pub fn mangled_body(body: &str, args_non_ascii: bool) -> bool {
         return false;
     }
     let (words, marks, visible) = question_stats(body);
-    let need = if args_non_ascii {
-        MANGLED_WORDS
+    let share = |pct: usize| marks * 100 >= visible * pct;
+    if args_non_ascii {
+        words >= MANGLED_WORDS && share(MANGLED_SHARE_PCT)
     } else {
-        MANGLED_WORDS_ALONE
-    };
-    words >= need && marks * 100 >= visible * MANGLED_SHARE_PCT
+        (words >= MANGLED_WORDS_ALONE && share(MANGLED_SHARE_PCT))
+            || (words >= MANGLED_WORDS && share(MANGLED_SHARE_ALONE_PCT))
+    }
 }
 
 /// В аргументах процесса (кроме имени программы) есть символ вне ASCII.
@@ -324,20 +340,35 @@ pub fn term(ctx: &Ctx, o: &Term) -> Result<(), CliError> {
 mod tests {
     use super::*;
 
-    /// M8.10 §17.6в п. 2 (раунд правок 1): слово — серия от трёх `?`; испорченное тело —
-    /// только ASCII, `?` не меньше четверти непробельных и слов не меньше 2 при кириллице в
-    /// аргументах (без неё — 5); кириллица в теле, код с `??`, английский текст и цитата
+    /// M8.10 §17.6в п. 2 (раунд правок 1): слово — серия от трёх `?`, маски `????-??-??` и
+    /// `?-?` — не слова (T13в N2); испорченное тело — только ASCII, `?` не меньше четверти
+    /// непробельных и слов не меньше 2 при кириллице в аргументах; без неё — 5 слов или 2 при
+    /// доле `?` от половины (T13в N3); кириллица в теле, код с `??`, английский текст и цитата
     /// испорченного пути — не испорченное; пустое тело — отказ [`EMPTY_BODY`].
     #[test]
     fn mangled_and_empty_body() {
         assert_eq!(question_stats("?? ? ???? a?b ???"), (2, 11, 13));
         assert_eq!(question_stats("Why? What?").0, 0);
+        // маски дат и шаблоны `?-?` — не слова; знаки `?` в них считаются
+        assert_eq!(question_stats("????-??-?? ???-? ?-??? ????"), (1, 20, 24));
+        let masks = "docs/plans/????-??-??-*.md docs/research/????-??-??-*.md\n";
+        assert!(
+            !mangled_body(masks, true),
+            "маски путей при русском заголовке"
+        );
+        assert!(!mangled_body(masks, false));
         let pwsh = "## ?????? ??????\n\n???? ?? ?????? CRLF.\n";
         assert!(mangled_body(pwsh, true));
         assert!(
-            !mangled_body(pwsh, false),
-            "4 слова без кириллицы в аргументах — мало"
+            mangled_body(pwsh, false),
+            "4 слова без кириллицы в аргументах, доля `?` 77 % — испорчено"
         );
+        // короткая дописка без кириллицы в аргументах: 2 слова, 77 %
+        assert!(mangled_body("????????? ????????? ?? 0.0.35", false));
+        // 2 слова при доле ниже половины — мало без кириллицы в аргументах
+        let half = "?????? ?????? run cargo test --workspace again\n";
+        assert!(mangled_body(half, true));
+        assert!(!mangled_body(half, false));
         let long = "???????? ?????? ?? ????????? ????? ???????? ????? CRLF.\n";
         assert!(mangled_body(long, false));
         assert!(!mangled_body("Why?? It failed?? Twice??", true));

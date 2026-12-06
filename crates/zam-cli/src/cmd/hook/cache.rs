@@ -1558,7 +1558,9 @@ fn gc_ttl(n: &str) -> Option<Duration> {
         // M8.7: доставка с опозданием (выводится не старше 2 ч), задачи сессии, счётчик хуков
         || (n.starts_with(super::late::PREFIX) && n.ends_with(".json"))
         || (n.starts_with(super::tasks::PREFIX) && n.ends_with(".json"))
-        || (n.starts_with(super::stat::PREFIX) && n.ends_with(super::stat::EXT));
+        || (n.starts_with(super::stat::PREFIX) && n.ends_with(super::stat::EXT))
+        // промахи поиска кода выхода Codex (M8.10, рецензия B Important 1)
+        || (n.starts_with(super::post_tool::CODEX_EXIT_PREFIX) && n.ends_with(".json"));
     if session_file {
         Some(SHOWN_TTL)
     } else if n.starts_with(super::deferred::PREFIX) && n.ends_with(".json") {
@@ -1586,7 +1588,8 @@ fn gc_ttl(n: &str) -> Option<Duration> {
 /// `tokens-*.jsonl`, снимок сессии `snapst-*.json` и `snapq-*.json`, метки отложенного конца
 /// `endq-*.json`, срок хука запроса `hookto-*.json`, счётчик подсказки о контексте
 /// `ctxhint-*.json`, метка сжатия Kimi `kcompact-*.json`, доставка с опозданием `late-*.json`,
-/// задачи сессии `sessinfo-*.json`, счётчик хуков `hookstat-*.jsonl` — M8.7) и привязки
+/// задачи сессии `sessinfo-*.json`, счётчик хуков `hookstat-*.jsonl` — M8.7, промахи поиска
+/// кода выхода Codex `codexexit-*.json` — M8.10) и привязки
 /// `agent-*.json` (M6 §7.1) старше [`SHOWN_TTL`], задачи и итоги субагентов `subtask-*.json`,
 /// `subdone-*.json` (M8.8) старше суток, очереди `spawn-*.json`
 /// старше [`SPAWN_FILE_TTL`] и временные `.*.tmp` и замки старше [`TMP_TTL`]. Смотрит только

@@ -1353,34 +1353,61 @@ fn post_tool_codex_exit_zero_ok() {
     );
 }
 
-/// M8.10 §17.6в п. 1, раунд правок 1: строки команды с `tool_use_id` нет в журнале Codex (и после
-/// повтора) — команда успешна, как прежде, а в `hooks.log` — строка «код выхода Codex не найден в
-/// журнале сессии (tool_use_id …)».
+/// M8.10 §17.6в п. 1, рецензия B Important 1: строки команды с `tool_use_id` нет в журнале Codex
+/// (и после повтора) — команда успешна, как прежде; промахи сессии считаются в
+/// `cache/codexexit-<сессия>.json`, на третьем подряд — одна строка `hooks.log` за сессию «код
+/// выхода Codex не находится в журнале сессии …», четвёртый промах строки не добавляет.
 #[test]
 fn post_tool_codex_exit_code_missing_logged() {
     let _g = serial();
     let p = Proj::new("post-codex-0174-missing", DEAD, "zam_x");
     write_cache(&p, DEAD);
-    let mut ev = codex_0174_ev(&p, "post-tool-bash-fail.json");
-    let id = "exec-00000000-0000-4000-8000-000000000000";
-    ev["tool_use_id"] = json!(id);
-    empty(
-        &p.hook_content(DEAD, "post-tool", "codex", ev.to_string().as_bytes())
-            .0,
-    );
+    let ids: Vec<String> = (1..=4)
+        .map(|i| format!("exec-00000000-0000-4000-8000-00000000000{i}"))
+        .collect();
+    for id in &ids {
+        let mut ev = codex_0174_ev(&p, "post-tool-bash-fail.json");
+        ev["tool_use_id"] = json!(id);
+        empty(
+            &p.hook_content(DEAD, "post-tool", "codex", ev.to_string().as_bytes())
+                .0,
+        );
+    }
     let log = p.log();
+    let lines: Vec<&str> = log
+        .lines()
+        .filter(|l| l.contains("код выхода Codex"))
+        .collect();
+    assert_eq!(lines.len(), 1, "{log}");
     assert!(
-        log.contains(&format!(
-            "код выхода Codex не найден в журнале сессии (tool_use_id {id}) — команда считается \
-             успешной"
+        lines[0].contains(&format!(
+            "код выхода Codex не находится в журнале сессии (промахов подряд: 3, последний \
+             tool_use_id {}; всего промахов 3, найден 0) — дальше без повтора и без окна 4 МБ, \
+             команды без кода считаются успешными; счёт — ",
+            ids[2]
         )),
         "{log}"
     );
-    let e = events(&p, CODEX_0174_SESSION);
-    assert_eq!(e.len(), 1, "{e:?}");
+    let file = std::fs::read_dir(p.cache())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|f| {
+            f.file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with("codexexit-"))
+        })
+        .expect("codexexit-<сессия>.json");
+    let c: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
     assert_eq!(
-        (e[0]["ev"].as_str(), e[0]["ok"].as_bool()),
-        (Some("cmd"), Some(true))
+        (&c["misses"], &c["missed"], &c["found"], &c["noted"]),
+        (&json!(4), &json!(4), &json!(0), &json!(true)),
+        "{c}"
+    );
+    let e = events(&p, CODEX_0174_SESSION);
+    assert_eq!(e.len(), 4, "{e:?}");
+    assert!(
+        e.iter()
+            .all(|e| e["ev"].as_str() == Some("cmd") && e["ok"].as_bool() == Some(true)),
+        "{e:?}"
     );
 }
 
@@ -9307,8 +9334,9 @@ fn prompt_old_agent_timeout_no_deep_and_digest_line() {
 /// M8.4: место справки — `output_limit` запроса `deep` (сервер укладывает справку в него): у
 /// Claude Code — весь канал (9000 символов); у Kimi Code — канал без отложенного вывода и
 /// разделителя, отложенному (дайджест старта) — не больше 7500 − 4500 байт, а старт сессии с
-/// препроцессингом в кэше просит сервер уложить дайджест в 3000 байт без места строки буфера
-/// изменений (M8.10 §17.3: старт новой сессии проекта с решением, около 358 байт).
+/// препроцессингом в кэше просит сервер уложить дайджест ровно в 3000 байт: журнала изменений в
+/// проекте нет — места строки буфера нет (M8.10 §17.3, §17.6в п. 3; рецензия T13а, Minor 1 —
+/// равенство вместо диапазона).
 #[test]
 fn prompt_deep_room_in_output_limit() {
     let _g = serial();
@@ -9355,7 +9383,7 @@ fn prompt_deep_room_in_output_limit() {
         .unwrap();
     assert_eq!(start["output_limit"]["unit"], "bytes", "{start}");
     let note_room = 7500 - 4500 - start["output_limit"]["max"].as_u64().unwrap() as usize;
-    assert!((300..=400).contains(&note_room), "{note_room}: {start}");
+    assert_eq!(note_room, 0, "{start}");
     let text = json!([{"type": "text", "text": "почему квазар светит так ярко"}]);
     let pr = ev("UserPromptSubmit", json!({ "prompt": text }));
     let o = ok(&hook_kimi(&k, "prompt", &pr, &kimi));

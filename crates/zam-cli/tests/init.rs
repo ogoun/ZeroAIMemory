@@ -313,7 +313,9 @@ fn init_creates_solution_block_hooks_mcp() {
     let o = p.cmd().arg("status").output().unwrap();
     ok(&o);
     assert!(
-        out(&o).contains(&format!("Блок инструкции: v{V} (актуален)")),
+        out(&o).contains(&format!(
+            "Блок инструкции Claude Code: v{V} в CLAUDE.md (актуален)"
+        )),
         "{}",
         out(&o)
     );
@@ -544,7 +546,8 @@ fn status_warns_outdated_block() {
     let s = out(&o);
     assert_eq!(
         s.matches(&format!(
-            "Блок ZeroAIMemory устарел (v1 → v{V}): обнови через `zam init` или WebUI"
+            "Блок ZeroAIMemory устарел у Claude Code (CLAUDE.md: v1 → v{V}): обнови через \
+             `zam init --agent claude` или WebUI"
         ))
         .count(),
         1,
@@ -556,6 +559,45 @@ fn status_warns_outdated_block() {
     assert_eq!(
         j["agent_block"],
         json!({"version": 1, "current": V, "outdated": true})
+    );
+    assert_eq!(
+        j["agent_blocks"],
+        json!([{"agent": "claude", "file": "CLAUDE.md", "version": 1, "current": V,
+                "outdated": true}])
+    );
+
+    // M8.10 (наблюдение владельца 2026-12-06): проект только с Codex — блок сверяется в AGENTS.md
+    // как у Codex, строки о Claude Code нет; Kimi Code в том же проекте — своя строка
+    std::fs::remove_file(p.repo.join("CLAUDE.md")).unwrap();
+    std::fs::create_dir_all(p.repo.join(".codex")).unwrap();
+    std::fs::write(
+        p.repo.join("AGENTS.md"),
+        format!(
+            "<!-- zeroaimemory:begin v{V} -->\nZeroAIMemoryUrl={url}\n<!-- zeroaimemory:end -->\n"
+        ),
+    )
+    .unwrap();
+    let o = p.cmd().arg("status").output().unwrap();
+    ok(&o);
+    let s = out(&o);
+    assert!(
+        s.contains(&format!(
+            "Блок инструкции Codex: v{V} в AGENTS.md (актуален)"
+        )),
+        "{s}"
+    );
+    assert!(!s.contains("Блок инструкции Claude Code"), "{s}");
+    assert!(!s.contains("устарел"), "{s}");
+    std::fs::create_dir_all(p.repo.join(".kimi-code")).unwrap();
+    let o = p.cmd().args(["status", "--json"]).output().unwrap();
+    ok(&o);
+    let j: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(
+        j["agent_blocks"],
+        json!([
+            {"agent": "codex", "file": "AGENTS.md", "version": V, "current": V, "outdated": false},
+            {"agent": "kimi", "file": "AGENTS.md", "version": V, "current": V, "outdated": false},
+        ])
     );
 }
 
@@ -1550,7 +1592,9 @@ fn init_url_home_block_without_url() {
     assert!(s.contains(&format!("Сервер:   {url}")), "{s}");
     assert!(s.contains("Источник: ~/.zeroaimemory/config.toml"), "{s}");
     assert!(
-        s.contains(&format!("Блок инструкции: v{V} (актуален)")),
+        s.contains(&format!(
+            "Блок инструкции Claude Code: v{V} в CLAUDE.md (актуален)"
+        )),
         "{s}"
     );
 }
@@ -2356,7 +2400,9 @@ fn init_block_to_local_writes_claude_local() {
     let s = out(&o);
     assert!(s.contains(&format!("Сервер:   {url}")), "{s}");
     assert!(
-        s.contains(&format!("Блок инструкции: v{V} (актуален)")),
+        s.contains(&format!(
+            "Блок инструкции Claude Code: v{V} в CLAUDE.local.md (актуален)"
+        )),
         "версия блока — из CLAUDE.local.md: {s}"
     );
 }

@@ -504,7 +504,7 @@ pub fn start_delivered(env: &Env, session: &str, text: &str) {
 /// `digest` снимается (её заменит новый дайджест — записью очереди или выдачей сразу); ссылки
 /// дайджеста `delivered`, выданного сразу, — в выданные.
 fn new_start(env: &Env, id: &str, q: &mut Vec<Item>, delivered: Option<&str>) {
-    clear_ids(env, id);
+    clear_ids_held(env, id);
     q.retain(|i| i.class() != Class::Digest);
     let ids = delivered.map(refs).unwrap_or_default();
     if !ids.is_empty() {
@@ -940,8 +940,17 @@ fn add_ids(env: &Env, session: &str, new: &[String]) {
     write_or_remove(env, &ids_path(env, session), &v, "выданных ссылок");
 }
 
-/// Выданные ссылки сессии забываются (новый старт, сжатие контекста).
+/// Выданные ссылки сессии забываются (сжатие контекста) — под замком очереди, как прочие правки
+/// ссылок (рецензия B Minor 1: параллельный `post-tool`, дописывающий ссылки под замком, иначе
+/// мог вернуть прочитанный до удаления список); замок не взят за [`PUSH_WAIT`] — без него.
 pub fn clear_ids(env: &Env, session: &str) {
+    let lock = file_lock(&path(env, session), PUSH_WAIT);
+    clear_ids_held(env, session);
+    drop(lock);
+}
+
+/// [`clear_ids`], когда замок очереди уже взят вызывающим (новый старт, [`new_start`]).
+fn clear_ids_held(env: &Env, session: &str) {
     let _ = std::fs::remove_file(ids_path(env, session));
 }
 
@@ -1806,6 +1815,33 @@ mod tests {
         clear_ids(&e, "s");
         forget_ids(&e, "s", std::slice::from_ref(&a));
         assert!(!ids_path(&e, "s").exists());
+    }
+
+    /// Рецензия B Minor 1: `clear_ids` (сжатие Kimi) ждёт замок очереди, как `forget_ids`:
+    /// замок занят — ждёт не меньше [`PUSH_WAIT`] и (fail-open) удаляет файл ссылок без него;
+    /// замок свободен — удаляет, и замок после него снят.
+    #[test]
+    fn clear_ids_takes_queue_lock() {
+        let _g = serial();
+        let e = env("clear-ids-lock", Kind::Checkpoint);
+        let _ = cache::create_cache_dir(&e.cache_dir());
+        let ids = ids_path(&e, "s");
+        let lock_file = path(&e, "s").with_file_name(format!(
+            ".{}.lock",
+            path(&e, "s").file_name().unwrap().to_string_lossy()
+        ));
+        std::fs::write(&ids, "[]").unwrap();
+        let held = file_lock(&path(&e, "s"), PUSH_WAIT).expect("замок свободен");
+        assert!(lock_file.is_file());
+        let t = std::time::Instant::now();
+        clear_ids(&e, "s");
+        assert!(t.elapsed() >= PUSH_WAIT, "{:?}", t.elapsed());
+        assert!(!ids.exists());
+        drop(held);
+        assert!(!lock_file.exists());
+        std::fs::write(&ids, "[]").unwrap();
+        clear_ids(&e, "s");
+        assert!(!ids.exists() && !lock_file.exists());
     }
 
     /// Review T8 Minor 2: ссылки вывода `prompt` (ответ запроса) — в выданные: очередь не

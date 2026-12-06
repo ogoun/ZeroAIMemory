@@ -1,18 +1,21 @@
 //! `zam status`: сервер, токен, пользователь, решение (имя и GUID из solution.toml, имя реестра
 //! при переименовании — M6.6 §9, замечание 23), роль в решении, число ожидающих запросов доступа
-//! к решениям пользователя (M0, холодный старт ≤ 20 мс) и версия блока инструкции в
-//! CLAUDE.md/AGENTS.md против версии сервера (`GET /agent-setup`, §15.5): устарел — одно
-//! напоминание. M8.7 §2.6: строка «Хуки за 24 ч: вызовов N, срывов по сроку M (x %)» с самыми
-//! частыми видами срывов — по счётчику хуков проекта (`cache/hookstat-<YYYYMMDD>.jsonl`,
-//! [`crate::cmd::hook::stat`]; без сети, счётчика нет — строки нет). M8.7 §7.1: строка
-//! «Встроенная память <агент>: …» у каждого используемого в проекте агента — выключена (файл),
-//! включена (ключ выключения), по проекту не выключается (совет); без сети
+//! к решениям пользователя (M0, холодный старт ≤ 20 мс) и версия блока инструкции против версии
+//! сервера (`GET /agent-setup`, §15.5) — у каждого агента проекта, у которого `zam init` пишет
+//! блок (Claude Code — CLAUDE.local.md/CLAUDE.md, Codex и Kimi Code — AGENTS.md; агент
+//! используется — как у строки «Встроенная память»; ни одного — Claude Code), строкой с именем
+//! файла ([`AgentBlock`], M8.10: проект только с Codex или Kimi Code раньше сверялся как Claude
+//! Code); устарел — одно напоминание на агента. M8.7 §2.6: строка «Хуки за 24 ч: вызовов N, срывов
+//! по сроку M (x %)» с самыми частыми видами срывов — по счётчику хуков проекта
+//! (`cache/hookstat-<YYYYMMDD>.jsonl`, [`crate::cmd::hook::stat`]; без сети, счётчика нет — строки
+//! нет). M8.7 §7.1: строка «Встроенная память <агент>: …» у каждого используемого в проекте агента
+//! — выключена (файл), включена (ключ выключения), по проекту не выключается (совет); без сети
 //! ([`super::agent_memory::cli::project_states`]). M8.9 §6.3: строка «Клиент: zam X» рядом с
 //! версией сервера, сервер новее — «— доступна Y: zam update» (как `zam update --check`; в JSON —
 //! `client {version, update_available}`), на платформе без выпусков — «— доступна Y: обновите
 //! вручную» (как итог `zam update` там); сервер не ответил на `/health` — только версия клиента
-//! (текстом, перед причиной в stderr). M8.10 §11, D48: имя машины для `X-Zam-Machine` —
-//! один раз за команду ([`Http`]).
+//! (текстом, перед причиной в stderr). M8.10 §11, D48: имя машины для `X-Zam-Machine` — один раз за
+//! команду ([`Http`]).
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
@@ -218,14 +221,82 @@ fn registry_name(spaces: &Value, s: &Solution) -> Option<String> {
         .map(String::from)
 }
 
-/// Версия блока ближайшего CLAUDE.local.md/CLAUDE.md/AGENTS.md (как у хука `session-start`) и
+/// Блок инструкции агента проекта: агент, файл с маркером (от корня проекта) и версия; маркера
+/// нет — `found: None`.
+struct AgentBlock {
+    agent: super::hook::Agent,
+    found: Option<(String, u32)>,
+}
+
+impl AgentBlock {
+    /// Название агента для строки.
+    fn title(&self) -> &'static str {
+        match self.agent {
+            super::hook::Agent::Claude => "Claude Code",
+            super::hook::Agent::Codex => "Codex",
+            super::hook::Agent::Kimi => "Kimi Code",
+        }
+    }
+
+    /// Файл блока, если его нет: что ищется.
+    fn wanted(&self) -> &'static str {
+        match self.agent {
+            super::hook::Agent::Claude => "CLAUDE.md",
+            _ => "AGENTS.md",
+        }
+    }
+
+    /// Строка `zam status` при версии сервера `server`.
+    fn line(&self, server: u32) -> String {
+        let (title, arg) = (self.title(), self.agent.arg());
+        match &self.found {
+            Some((file, v)) if *v < server => format!(
+                "Блок ZeroAIMemory устарел у {title} ({file}: v{v} → v{server}): обнови через \
+                 `zam init --agent {arg}` или WebUI"
+            ),
+            Some((file, v)) => format!("Блок инструкции {title}: v{v} в {file} (актуален)"),
+            None => format!(
+                "Блок инструкции {title}: не найден в {} (zam init --agent {arg})",
+                self.wanted()
+            ),
+        }
+    }
+
+    /// Поле `agent_blocks[]` JSON.
+    fn json(&self, server: u32) -> Value {
+        let version = self.found.as_ref().map(|(_, v)| *v);
+        json!({
+            "agent": self.agent.arg(),
+            "file": self.found.as_ref().map(|(f, _)| f),
+            "version": version,
+            "current": server,
+            "outdated": version.is_some_and(|v| v < server),
+        })
+    }
+}
+
+/// Агенты с блоком инструкции из используемых в проекте (`ids` адаптеров встроенной памяти,
+/// [`super::agent_memory::cli::used_agents`]): Claude Code, Codex, Kimi Code — в этом порядке;
+/// ни одного — Claude Code (как до M8.10).
+fn block_agents(ids: &[&str]) -> Vec<super::hook::Agent> {
+    use super::hook::Agent;
+    let all = [Agent::Claude, Agent::Codex, Agent::Kimi];
+    let used: Vec<Agent> = all.into_iter().filter(|a| ids.contains(&a.arg())).collect();
+    if used.is_empty() {
+        vec![Agent::Claude]
+    } else {
+        used
+    }
+}
+
+/// Блоки инструкции агентов проекта ([`block_agents`]; поиск — как у хука `session-start`) и
 /// версия сервера; сервер без `/agent-setup` (старый) — `None`.
 fn block_versions(
     http: &Http<'_>,
     url: &str,
     token: &str,
     cwd: &Path,
-) -> Option<(Option<u32>, u32)> {
+) -> Option<(Vec<AgentBlock>, u32)> {
     let (200, body) = http
         .get(&format!("{url}/api/v1/agent-setup"), Some(token))
         .ok()?
@@ -234,8 +305,18 @@ fn block_versions(
     };
     let server = serde_json::from_str::<Value>(&body).ok()?["version"].as_u64()? as u32;
     let root = super::hook::project_root(cwd, &home_dir());
-    let local = super::hook::session_start::block_version(cwd, &root, super::hook::Agent::Claude);
-    Some((local, server))
+    let ids = super::agent_memory::cli::used_agents(&super::agent_memory::cli::env_here());
+    let blocks = block_agents(&ids)
+        .into_iter()
+        .map(|agent| {
+            let found = super::hook::session_start::block_file(cwd, &root, agent).map(|(p, v)| {
+                let rel = p.strip_prefix(&root).unwrap_or(&p);
+                (rel.display().to_string().replace('\\', "/"), v)
+            });
+            AgentBlock { agent, found }
+        })
+        .collect();
+    Some((blocks, server))
 }
 
 fn str_of(v: &Value) -> String {
@@ -307,8 +388,8 @@ struct Report {
     role: Option<String>,
     /// Ожидающие запросы доступа к решениям пользователя.
     pending: Option<u64>,
-    /// Версия блока инструкции: (в файле, на сервере).
-    block: Option<(Option<u32>, u32)>,
+    /// Блоки инструкции агентов проекта и версия сервера.
+    block: Option<(Vec<AgentBlock>, u32)>,
     /// Хуки за последние 24 ч (M8.7 §2.6).
     hooks: Option<super::hook::stat::Summary>,
     /// Встроенная память используемых в проекте агентов (M8.7 §7.1): название и состояние.
@@ -372,11 +453,18 @@ impl Report {
                 "solution_error": self.sol.as_ref().and_then(|r| r.as_ref().err()),
                 "solution_role": self.role,
                 "access_requests_pending": self.pending,
-                "agent_block": self.block.map(|(local, server)| json!({
-                    "version": local,
-                    "current": server,
-                    "outdated": local.is_some_and(|l| l < server),
-                })),
+                // прежнее поле — первый блок (у Claude Code, если он в проекте)
+                "agent_block": self.block.as_ref().and_then(|(b, server)| {
+                    let v = b.first()?.json(*server);
+                    Some(json!({
+                        "version": v["version"],
+                        "current": v["current"],
+                        "outdated": v["outdated"],
+                    }))
+                }),
+                "agent_blocks": self.block.as_ref().map(|(b, server)| {
+                    b.iter().map(|x| x.json(*server)).collect::<Vec<_>>()
+                }),
                 "hooks_24h": self.hooks.as_ref().map(|h| json!({
                     "calls": h.calls,
                     "timeouts": h.timeouts,
@@ -442,13 +530,10 @@ impl Report {
         if let Some(n) = self.pending.filter(|n| *n > 0) {
             println!("Ожидают подтверждения доступа: {n} (zam solution access requests)");
         }
-        match self.block {
-            Some((Some(l), s)) if l < s => println!(
-                "Блок ZeroAIMemory устарел (v{l} → v{s}): обнови через `zam init` или WebUI"
-            ),
-            Some((Some(l), _)) => println!("Блок инструкции: v{l} (актуален)"),
-            Some((None, _)) => println!("Блок инструкции: не найден (zam init)"),
-            None => {}
+        if let Some((blocks, server)) = &self.block {
+            for b in blocks {
+                println!("{}", b.line(*server));
+            }
         }
         if let Some(h) = &self.hooks {
             println!("{}", h.line());
@@ -536,6 +621,46 @@ mod tests {
         assert_eq!(
             client_line("0.0.33", None, "unknown"),
             "Клиент:   zam 0.0.33"
+        );
+    }
+
+    /// M8.10 (наблюдение владельца 2026-12-06): блок сверяется у каждого агента проекта с блоком
+    /// (порядок — Claude Code, Codex, Kimi Code; прочие агенты блока не имеют), ни одного —
+    /// Claude Code, как раньше; строка называет агента и файл.
+    #[test]
+    fn agent_blocks_per_agent() {
+        use crate::cmd::hook::Agent;
+        assert_eq!(block_agents(&[]), [Agent::Claude]);
+        assert_eq!(block_agents(&["qwen", "gemini"]), [Agent::Claude]);
+        assert_eq!(
+            block_agents(&["kimi", "codex"]),
+            [Agent::Codex, Agent::Kimi]
+        );
+        assert_eq!(
+            block_agents(&["codex", "claude", "qwen"]),
+            [Agent::Claude, Agent::Codex]
+        );
+        let b = |agent, found: Option<(&str, u32)>| AgentBlock {
+            agent,
+            found: found.map(|(f, v)| (f.to_string(), v)),
+        };
+        assert_eq!(
+            b(Agent::Codex, Some(("AGENTS.md", 9))).line(11),
+            "Блок ZeroAIMemory устарел у Codex (AGENTS.md: v9 → v11): обнови через `zam init \
+             --agent codex` или WebUI"
+        );
+        assert_eq!(
+            b(Agent::Claude, Some(("CLAUDE.local.md", 11))).line(11),
+            "Блок инструкции Claude Code: v11 в CLAUDE.local.md (актуален)"
+        );
+        assert_eq!(
+            b(Agent::Kimi, None).line(11),
+            "Блок инструкции Kimi Code: не найден в AGENTS.md (zam init --agent kimi)"
+        );
+        assert_eq!(
+            b(Agent::Kimi, None).json(11),
+            json!({"agent": "kimi", "file": null, "version": null, "current": 11,
+                   "outdated": false})
         );
     }
 }

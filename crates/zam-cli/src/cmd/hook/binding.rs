@@ -378,10 +378,8 @@ pub fn local_sessions(
             continue;
         }
         let path = e.path();
-        let Some(mtime) = std::fs::metadata(&path)
-            .ok()
-            .and_then(|m| m.modified().ok())
-        else {
+        // `DirEntry::metadata`: на Windows — из записи каталога, без второго обращения к файлу
+        let Some(mtime) = e.metadata().ok().and_then(|m| m.modified().ok()) else {
             continue;
         };
         if now.duration_since(mtime).unwrap_or(Duration::ZERO) > SESSION_TTL {

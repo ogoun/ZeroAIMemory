@@ -578,7 +578,7 @@ pub struct HookTime {
 pub fn networked(env: &Env, inp: &Input) -> bool {
     match env.kind {
         Kind::PreTool => false,
-        Kind::PostTool => super::post_tool::error_text(inp, env.agent).is_some(),
+        Kind::PostTool => super::post_tool::error_text(env, inp).is_some(),
         _ => true,
     }
 }

@@ -108,7 +108,7 @@
 //! Kimi ≥ порога — дайджест сразу полем `additionalContext` ([`Output::JsonContext`]), без очереди
 //! и без места ответу первого `prompt` в `output_limit` ([`super::deferred::kept`] = 0); учёт
 //! ссылок — как у дайджеста из очереди ([`super::deferred::start_delivered`]).
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -1008,6 +1008,12 @@ fn set_holdout(env: &Env, client: &crate::client::Client, id: &str) -> bool {
 /// сначала AGENTS.md, CLAUDE.local.md — нет; Kimi Code — только AGENTS.md). Нет маркера или
 /// версии — `None`.
 pub fn block_version(cwd: &Path, root: &Path, agent: super::Agent) -> Option<u32> {
+    block_file(cwd, root, agent).map(|(_, v)| v)
+}
+
+/// [`block_version`] вместе с файлом, где найден маркер (`zam status`: строка блока у каждого
+/// агента проекта — с именем файла).
+pub fn block_file(cwd: &Path, root: &Path, agent: super::Agent) -> Option<(PathBuf, u32)> {
     // блок Claude Code бывает в CLAUDE.local.md (`zam init --block-to local`, M7.6 §9.5 п. 1) —
     // в порядке поиска адреса (§11.4 п. 3); Codex его не читает
     // Kimi Code читает AGENTS.md (CLAUDE.md — не подтверждено, M8)
@@ -1023,8 +1029,9 @@ pub fn block_version(cwd: &Path, root: &Path, agent: super::Agent) -> Option<u32
     };
     for dir in crate::locate::ancestors(cwd) {
         for n in names {
-            if let Some(v) = marker_version(&dir.join(n)) {
-                return Some(v);
+            let p = dir.join(n);
+            if let Some(v) = marker_version(&p) {
+                return Some((p, v));
             }
         }
         if stop == Some(dir) {

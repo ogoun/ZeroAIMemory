@@ -146,6 +146,16 @@ pub fn status(agent: Option<&str>, as_json: bool) -> Result<(), CliError> {
     Ok(())
 }
 
+/// Агенты, используемые в проекте (`id` адаптеров; признак тот же, что у [`project_states`]):
+/// `zam status` проверяет блок инструкции у каждого из них.
+pub fn used_agents(env: &Env) -> Vec<&'static str> {
+    survey(env, &[], None)
+        .into_iter()
+        .filter(|f| f.used)
+        .map(|f| f.adapter.id())
+        .collect()
+}
+
 /// Состояния встроенной памяти используемых в проекте агентов для `zam status` (без заглушек).
 pub fn project_states(env: &Env) -> Vec<(&'static str, State)> {
     survey(env, &[], None)
