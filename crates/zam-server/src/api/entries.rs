@@ -45,7 +45,9 @@
 //! У insight `GET`/`PATCH` отдают и `triggers`; `PATCH` принимает `status: active | revisit`
 //! (из `superseded`/`retracted` и в них — 422 **[решение исполнителя]**: замещение и отзыв —
 //! отдельные операции, возврата нет), `triggers` (набор заменяется целиком, ошибка — 422
-//! `triggers[i]: …`) и `certainty` (`null` — снять) с `reason` — по матрице прав §7.5
+//! `triggers[i]: …`; `command_regex` на любую команду частой программы — 200 с `warnings`
+//! `trigger_too_broad: …`, M8.10 §17.6в п. 4) и `certainty` (`null` — снять) с `reason` — по
+//! матрице прав §7.5
 //! ([`crate::certainty`]): агенту смена статуса — с `reason`, `→ theorem` — ещё и с
 //! доказательством (иначе 422); человеку в WebUI причина необязательна.
 //! Доступ — как у узлов: участник общего решения работает в базе владельца только с
@@ -80,7 +82,7 @@ use zam_store::{
 };
 
 use super::agent_view;
-use super::insights::{entry_card_json, entry_json, parse_triggers};
+use super::insights::{entry_card_json, entry_json, parse_triggers, trigger_warnings};
 use super::nodes::{audit_node, write::if_match};
 use super::opened::{self, ReadTarget};
 use super::render::Viewer;
@@ -1317,6 +1319,11 @@ pub async fn patch(
         Some(raw) => Some(parse_triggers(raw)?),
         None => None,
     };
+    // широкий `command_regex` — предупреждение, правка проходит (M8.10 §17.6в п. 4)
+    let broad = triggers
+        .as_deref()
+        .map(trigger_warnings)
+        .unwrap_or_default();
     // release: поля, не указанные в PATCH, сохраняются (слияние на верхнем уровне);
     // changelog: data заменяется целиком
     let data = match (&req.data, sc.entry.kind) {
@@ -1437,6 +1444,7 @@ pub async fn patch(
     } else if term_data {
         super::glossary::attach_warnings(&mut v, super::glossary::broad_alias_warnings(&e.data));
     }
+    super::glossary::attach_warnings(&mut v, broad);
     agent_view::view_json(&p, &mut v, &["warnings"]);
     secret_restore::attach_kept(&mut v, kept);
     secret_restore::attach_from_rev(&mut v, &from);

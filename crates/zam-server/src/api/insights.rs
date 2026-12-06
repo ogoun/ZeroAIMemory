@@ -32,6 +32,9 @@
 //!   неизвестный ключ — 422; запись агента (токен: создание, замещение) сверяется с действующими
 //!   аксиомами-решениями той же области (пространство записи и Knowledge) —
 //!   `warnings: ["decision_near_axiom: i:<id> «…»"]` ([`decision_warnings`]), без отказа записи;
+//! - `command_regex`, совпадающий с любой командой частой программы (`python`, `git`, …), —
+//!   `warnings: ["trigger_too_broad: <шаблон> — …"]` ([`trigger_warnings`], M8.10 §17.6в п. 4),
+//!   без отказа записи; так же при замещении и `PATCH` триггеров;
 //!
 //! Ответ — запись, её `triggers` и `dedup` (`full` | `degraded` | `skipped` при `force`,
 //! `supersedes_id` и повторе по ключу) **[решение исполнителя]**; при замещении — ещё
@@ -61,8 +64,8 @@ use zam_core::{Id, TargetKind, TargetRef};
 use zam_index::{VectorFilter, VectorScope};
 use zam_store::{
     AnswerBy, Certainty, DEDUP_CANDIDATES_MAX, Db, DedupCandidate, EdgeType, Entry, EntryKind,
-    EntryStatus, NewEntry, NewTrigger, REASON_MAX_CHARS, SpaceKind, TRIGGERS_MAX, check_term,
-    create_entry, entry_by_idempotency_key, entry_triggers, get_entry, normalize_area,
+    EntryStatus, NewEntry, NewTrigger, REASON_MAX_CHARS, SpaceKind, TRIGGERS_MAX, TriggerKind,
+    check_term, create_entry, entry_by_idempotency_key, entry_triggers, get_entry, normalize_area,
     retract_entry, supersede_entry, title_duplicates, validate_trigger,
 };
 
@@ -302,6 +305,30 @@ impl DecisionData {
             revisit_if: opt("revisit_if")?,
         })
     }
+}
+
+/// Предупреждение о `command_regex`, который ловит любую команду частой программы (M8.10 §17.6в
+/// п. 4).
+pub const TRIGGER_TOO_BROAD: &str = "trigger_too_broad";
+
+/// Предупреждения [`TRIGGER_TOO_BROAD`] к триггерам `ts` записи (M8.10 §17.6в п. 4): шаблон
+/// `command_regex` совпадает с любой командой программы из [`zam_store::BROAD_PROGRAMS`]
+/// ([`zam_store::broad_command_program`]) — запись проходит, агенту — совет сузить шаблон: такая
+/// ловушка всплывает перед каждой командой программы и учит её не читать. Создание, замещение и
+/// `PATCH` триггеров.
+pub fn trigger_warnings(ts: &[NewTrigger]) -> Vec<String> {
+    ts.iter()
+        .filter(|t| t.kind == TriggerKind::CommandRegex)
+        .filter_map(|t| {
+            zam_store::broad_command_program(&t.pattern).map(|prog| {
+                format!(
+                    "{TRIGGER_TOO_BROAD}: {} — совпадает с любой командой {prog}; добавьте \
+                     подкоманду или скрипт",
+                    t.pattern
+                )
+            })
+        })
+        .collect()
 }
 
 /// Сырые триггеры → проверенные: не больше [`TRIGGERS_MAX`]; ошибка — 422 `triggers[i]: …`.
@@ -1016,6 +1043,7 @@ pub async fn create(
         _ => (req, (0, Vec::new())),
     };
     let triggers = check_request(st, &mut req, kind)?;
+    let broad = trigger_warnings(&triggers);
     let raw_links = req.links.take().unwrap_or_default();
     let links = insight_links(
         st, p, headers, &sc.db, sc.owner, &sc.space, sc.role, raw_links,
@@ -1075,6 +1103,7 @@ pub async fn create(
         } else if kind == EntryKind::Term {
             attach_warnings(&mut v, broad_alias_warnings(&n.data));
         }
+        attach_warnings(&mut v, broad);
         agent_view::view_json(p, &mut v, &["warnings"]);
         // повтор по ключу — без предупреждения (круг правок 1, M9)
         if !repeat {
@@ -1150,6 +1179,7 @@ pub async fn create(
     } else if kind == EntryKind::Term {
         attach_warnings(&mut v, broad_alias_warnings(&e.data));
     }
+    attach_warnings(&mut v, broad);
     agent_view::view_json(p, &mut v, &["warnings"]);
     secret_restore::attach_kept(&mut v, kept);
     let status = if created {
@@ -1255,6 +1285,7 @@ pub async fn supersede(
         Vec::new()
     };
     let triggers = check_request(&st, &mut req, kind)?;
+    let broad = trigger_warnings(&triggers);
     let raw_links = req.links.take().unwrap_or_default();
     let links = insight_links(
         &st, &p, &headers, &sc.db, sc.owner, &sc.space, sc.role, raw_links,
@@ -1317,6 +1348,7 @@ pub async fn supersede(
     } else if kind == EntryKind::Term {
         attach_warnings(&mut entry, broad_alias_warnings(&n.data));
     }
+    attach_warnings(&mut entry, broad);
     agent_view::view_json(&p, &mut entry, &["warnings"]);
     // повтор по ключу — без предупреждения (круг правок 1, M9)
     if !repeat {
@@ -1477,5 +1509,45 @@ mod tests {
             }
         }
         assert!(parse_triggers(vec![json!({"type": "keyword", "pattern": "x"}); 33]).is_err());
+    }
+
+    /// M8.10 §17.6в п. 4: `command_regex` на любую команду частой программы — предупреждение с
+    /// именем программы (из нескольких — названная в шаблоне: `py`, а не `python`); с
+    /// подкомандой, скриптом или ключом, `^python$` и триггеры других видов — без него.
+    #[test]
+    fn trigger_warnings_name_program() {
+        let t = |kind, p: &str| NewTrigger {
+            kind,
+            pattern: p.into(),
+            tools: None,
+        };
+        let w = trigger_warnings(&[
+            t(TriggerKind::CommandRegex, "python"),
+            t(TriggerKind::CommandRegex, r"^git\b"),
+            t(TriggerKind::CommandRegex, "py"),
+            t(TriggerKind::CommandRegex, "(?i)PowerShell"),
+            t(TriggerKind::CommandRegex, r"python\s+build_docx\.py"),
+            t(TriggerKind::CommandRegex, r"^git\s+push\b"),
+            t(TriggerKind::CommandRegex, r"cargo\s+(test|nextest)"),
+            t(TriggerKind::CommandRegex, "^python$"),
+            t(TriggerKind::Keyword, "python"),
+            t(TriggerKind::ErrorRegex, "python"),
+            t(TriggerKind::FileGlob, "**/*.py"),
+        ]);
+        let msg = |pat: &str, prog: &str| {
+            format!(
+                "trigger_too_broad: {pat} — совпадает с любой командой {prog}; добавьте \
+                 подкоманду или скрипт"
+            )
+        };
+        assert_eq!(
+            w,
+            [
+                msg("python", "python"),
+                msg(r"^git\b", "git"),
+                msg("py", "py"),
+                msg("(?i)PowerShell", "powershell"),
+            ]
+        );
     }
 }

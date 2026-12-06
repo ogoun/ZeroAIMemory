@@ -1755,3 +1755,103 @@ async fn supersede_term_unchanged() {
     assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.text());
     assert!(r.text().contains("definition"), "{}", r.text());
 }
+
+// ---- M8.10 §17.6в п. 4: слишком широкий `command_regex` ----
+
+/// Предупреждения `trigger_too_broad` записи `e`.
+fn too_broad(e: &Value) -> Vec<String> {
+    e["warnings"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|w| w.starts_with("trigger_too_broad"))
+        .map(str::to_string)
+        .collect()
+}
+
+/// `command_regex` на голое имя частой программы (`python`, `^git\b`, `cargo`) — запись
+/// проходит (201, 200), в ответе создания, замещения и `PATCH` триггеров — `warnings`
+/// `trigger_too_broad: <шаблон> — совпадает с любой командой <программа>; …`.
+#[tokio::test]
+async fn trigger_bare_interpreter_warns() {
+    let w = world("trigger-too-broad", false).await;
+    let e = w
+        .created(with(
+            insight("Сборка docx падает без модуля", "Поставить python-docx."),
+            "triggers",
+            json!([{"type": "command_regex", "pattern": "python"},
+                   {"type": "error_regex", "pattern": "No module named 'docx'"}]),
+        ))
+        .await;
+    assert_eq!(e["triggers"].as_array().unwrap().len(), 2, "{e}");
+    assert_eq!(
+        too_broad(&e),
+        [
+            "trigger_too_broad: python — совпадает с любой командой python; добавьте подкоманду \
+          или скрипт"
+        ],
+        "{e}"
+    );
+    let r = w
+        .supersede(
+            &id_of(&e),
+            json!({"title": "Сборка docx падает без модуля python-docx",
+                   "body": "Поставить python-docx в окружение.",
+                   "triggers": [{"type": "command_regex", "pattern": "^git\\b"}]}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    let j = r.json();
+    assert_eq!(
+        too_broad(&j["entry"]),
+        [
+            "trigger_too_broad: ^git\\b — совпадает с любой командой git; добавьте подкоманду \
+          или скрипт"
+        ],
+        "{j}"
+    );
+    let r = w
+        .patch(
+            &id_of(&j["entry"]),
+            json!({"triggers": [{"type": "command_regex", "pattern": "cargo"}]}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let p = r.json();
+    assert_eq!(
+        too_broad(&p),
+        [
+            "trigger_too_broad: cargo — совпадает с любой командой cargo; добавьте подкоманду или \
+          скрипт"
+        ],
+        "{p}"
+    );
+    assert_eq!(p["triggers"][0]["pattern"], "cargo", "{p}");
+}
+
+/// Шаблон с подкомандой, скриптом или ключом (`python\s+build_docx\.py`, `^git\s+push\b`) —
+/// без `trigger_too_broad` при создании и `PATCH`.
+#[tokio::test]
+async fn trigger_with_script_no_warning() {
+    let w = world("trigger-narrow", false).await;
+    let e = w
+        .created(with(
+            insight("build_docx.py без python-docx", "Поставить python-docx."),
+            "triggers",
+            json!([{"type": "command_regex", "pattern": "python\\s+build_docx\\.py"}]),
+        ))
+        .await;
+    assert!(too_broad(&e).is_empty(), "{e}");
+    let r = w
+        .patch(
+            &id_of(&e),
+            json!({"triggers": [{"type": "command_regex", "pattern": "^git\\s+push\\b"},
+                                {"type": "keyword", "pattern": "python"}]}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let p = r.json();
+    assert!(too_broad(&p).is_empty(), "{p}");
+    assert_eq!(p["triggers"].as_array().unwrap().len(), 2, "{p}");
+}

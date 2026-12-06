@@ -512,6 +512,24 @@ data.decision, data.experiment не перенесены — передайте 
 `certainty: theorem` агента без `data.evidence` — 422 `evidence-required`, как раньше. У термина
 — без изменений: `data.definition` обязательно.
 
+## Предупреждение о слишком широком `command_regex`
+
+С 0.0.35-m8.10 создание insight (`POST /spaces/{space}/entries`), замещение (`supersedes_id`,
+`POST /entries/{id}/supersede`) и `PATCH /entries/{id}` с `triggers` добавляют в `warnings`
+ответа (у замещения — новой записи) строку на каждый `command_regex`, который совпадает с любой
+командой частой программы — `python`, `python3`, `py`, `node`, `npm`, `cargo`, `git`, `bash`,
+`sh`, `pwsh`, `powershell`, `cmd`, `uv`, `pip`:
+
+```
+trigger_too_broad: <шаблон> — совпадает с любой командой <программа>; добавьте подкоманду или скрипт
+```
+
+Широким считается шаблон, который находит программу с любым аргументом (`python`, `^git\b`,
+`cargo`); шаблон с подкомандой, скриптом или ключом (`python\s+build_docx\.py`,
+`^git\s+push\b`) и `^python$` — нет. Запись проходит как раньше (201 / 200), признака нет:
+старый сервер строки не даёт. MCP показывает её как есть (`> warning: …`, у `action=triggers` —
+в той же строке).
+
 ## Отказ CSRF и срок сессии WebUI
 
 С 0.0.35-m8.10 (M8.10 §17.6б); признака нет — поле `type` ошибки клиент обязан понимать и так.
