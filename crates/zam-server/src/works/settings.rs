@@ -390,6 +390,16 @@ impl UserWorks {
         self.pauses.iter().find(|p| p.stops(id, &self.models))
     }
 
+    /// Пауза, которая останавливает справку подключения `id` (`executor` — оно назначено и видам
+    /// работ): своя — только у исполнителя (справочное подключение паузу не ставит), ничья
+    /// ([`Pause::owner`] — `None`) — у любого: она касается всех задач (решение контроллера,
+    /// «Проверка» M8.10 цикл 1).
+    pub fn pause_for_preprocess(&self, id: Id, executor: bool) -> Option<&Pause> {
+        self.pauses
+            .iter()
+            .find(|p| p.owner(&self.models).is_none_or(|o| executor && o == id))
+    }
+
     /// Запрещает ли политика сервера `s` закреплённый адрес подключения задачи вида `kind` — без
     /// DNS ([`conn_blocked`]). Подключения или закреплённого адреса нет — `None`.
     pub fn model_blocked(

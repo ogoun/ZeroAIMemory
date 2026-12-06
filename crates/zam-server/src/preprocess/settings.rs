@@ -21,9 +21,11 @@
 //! `model_access` не `off` и модели задачи `preprocess`, адрес которой политика сервера не
 //! запрещает; у подключения исполнителя (назначено и видам работ,
 //! [`crate::works::models::UserModels::executor`]) — и без паузы исполнителя **этого**
-//! подключения (M8.10 §17.6г п. 3, [`UserWorks::pause_for`]: пауза другого подключения справку не
-//! останавливает): только справочное подключение паузу не ставит и ею не останавливается, как
-//! прежнее своё `preprocess.model`.
+//! подключения (M8.10 §17.6г п. 3, [`UserWorks::pause_for_preprocess`]: пауза другого
+//! подключения справку не останавливает): только справочное подключение паузу не ставит и своей
+//! не останавливается, как прежнее своё `preprocess.model`. Пауза без подключения
+//! ([`crate::works::settings::Pause::owner`] — `None`) останавливает справку любого подключения:
+//! она касается всех задач.
 
 use serde_json::{Value, json};
 use zam_core::Id;
@@ -237,9 +239,9 @@ impl UserPreprocess {
 
 /// Действующий препроцессинг (см. модуль): настройка (своя, иначе умолчание сервера
 /// `server_default`) → `[works] enabled` → `model_access` → модель задачи `preprocess` (M8.10
-/// §17.6г) → запрет адреса политикой ([`conn_blocked`], без DNS) → пауза исполнителя её
-/// подключения (только у подключения исполнителя; пауза другого подключения справку не
-/// останавливает).
+/// §17.6г) → запрет адреса политикой ([`conn_blocked`], без DNS) → пауза
+/// ([`UserWorks::pause_for_preprocess`]): своя — только у подключения исполнителя, ничья — у
+/// любого; пауза другого подключения справку не останавливает.
 pub fn effective(
     u: &UserPreprocess,
     w: &UserWorks,
@@ -271,7 +273,7 @@ pub fn effective(
         return off(OFF_BLOCKED);
     }
     let executor = w.models.executor(m.id);
-    if executor && w.pause_for(m.id).is_some() {
+    if w.pause_for_preprocess(m.id, executor).is_some() {
         return off(OFF_PAUSED);
     }
     Effective {
@@ -410,7 +412,8 @@ mod tests {
     }
 
     /// Действующий препроцессинг: настройка, `[works]`, модель задачи `preprocess` (M8.10 §17.6г),
-    /// запрет адреса, пауза — только у подключения исполнителя (назначено и видам работ).
+    /// запрет адреса, пауза — своя только у подключения исполнителя (назначено и видам работ),
+    /// ничья — у любого.
     #[test]
     fn effective_cases() {
         let s = WorksSection {
@@ -466,6 +469,21 @@ mod tests {
             "conn — id подключения задачи"
         );
         assert!(u.to_json(&w, &s, true).get("model").is_none());
+        // своя пауза справочного подключения его не останавливает
+        w.pauses = vec![paused(own.id)];
+        assert!(effective(&u, &w, &s).on);
+        // пауза без `model_id` при «Модели работ» — её: справочное подключение идёт
+        let stray = Pause {
+            model_id: None,
+            ..paused(works_id)
+        };
+        w.pauses = vec![stray];
+        assert!(effective(&u, &w, &s).on);
+        // ничья пауза (и «Модели работ» нет) касается всех задач — справки тоже («Проверка» 1)
+        let mut nameless = w.clone();
+        nameless.models.list[0].name = "Другое".into();
+        let e = effective(&u, &nameless, &s);
+        assert_eq!((e.on, e.reason), (false, Some("paused")));
         let lan_only = WorksSection {
             model_access: ModelAccess::Off,
             ..s.clone()

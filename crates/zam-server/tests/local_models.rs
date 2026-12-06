@@ -1205,16 +1205,17 @@ async fn pauses_own_per_connection() {
     let r = patch(
         &a,
         json!({"models": {"add": conn("A", "llm-a"),
-                          "for": models::assign(&["explain", "probes", "echo"], json!("new"))},
-               "works": {"mode": "model"}}),
+                          "for": models::assign(&["explain", "probes", "echo"], json!("new"))}}),
     )
     .await;
     ok(&r, StatusCode::OK);
     let ida = id_of(&r.json(), "A");
+    // режим `model` — когда у всех видов работ есть модель (`check_model_mode`)
     let r = patch(
         &a,
         json!({"models": {"add": conn("B", "llm-b"),
-                          "for": models::assign(&["rules", "tidy"], json!("new"))}}),
+                          "for": models::assign(&["rules", "tidy"], json!("new"))},
+               "works": {"mode": "model"}}),
     )
     .await;
     ok(&r, StatusCode::OK);
