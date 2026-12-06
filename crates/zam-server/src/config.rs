@@ -1930,6 +1930,10 @@ impl Default for UpdateSection {
 }
 
 impl UpdateSection {
+    /// Допустимые `start_timeout_s`, с: проверка конфигурации и запасной срок доводки `-rescue` в
+    /// `service uninstall` (`service::systemd::rescue_wait_limit`, M8.10 §9.3).
+    pub const START_TIMEOUT_S: std::ops::RangeInclusive<u64> = 60..=7200;
+
     fn validate(&self) -> Result<(), ConfigError> {
         let bad = |key: &str, message: &str| ConfigError::Invalid {
             key: format!("update.{key}"),
@@ -1964,8 +1968,15 @@ impl UpdateSection {
         if !(1..=168).contains(&self.interval_hours) {
             return Err(bad("interval_hours", "от 1 до 168"));
         }
-        if !(60..=7200).contains(&self.start_timeout_s) {
-            return Err(bad("start_timeout_s", "от 60 до 7200"));
+        if !Self::START_TIMEOUT_S.contains(&self.start_timeout_s) {
+            return Err(bad(
+                "start_timeout_s",
+                &format!(
+                    "от {} до {}",
+                    Self::START_TIMEOUT_S.start(),
+                    Self::START_TIMEOUT_S.end()
+                ),
+            ));
         }
         Ok(())
     }

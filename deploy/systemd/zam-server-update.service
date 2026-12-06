@@ -18,7 +18,8 @@
 # /home, /root или /run/user. CAP_SYS_ADMIN нужен systemd до 256 (Debian 12, Ubuntu 22.04/24.04,
 # RHEL 9): без него systemctl из помощника получит «Access denied»; `service install` по
 # `systemctl --version` ставит его только там (версия не определена — тоже ставит). Сломается
-# дочерний процесс на своей системе — сначала уберите MemoryDenyWriteExecute, затем AF_NETLINK.
+# дочерний процесс на своей системе — сначала уберите MemoryDenyWriteExecute, затем ограничение
+# семейств адресов (пустая строка RestrictAddressFamilies= в дополнении юнита его снимает).
 [Unit]
 Description=ZeroAIMemory: обновление сервера
 OnFailure=zam-server-update-rescue.service

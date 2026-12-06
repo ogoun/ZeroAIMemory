@@ -161,7 +161,11 @@ fn systemd_unit_timeout_from_config() {
                     "{unit}\n{stdout}"
                 );
             }
-            let inst = bin.parent().unwrap().display().to_string();
+            // каталог установки сервер берёт из `current_exe()` — путь без ссылок
+            let inst = std::fs::canonicalize(bin.parent().unwrap())
+                .unwrap()
+                .display()
+                .to_string();
             let data = d.join("data").display().to_string();
             for want in [
                 "OnFailure=zam-server-update-rescue.service".to_string(),

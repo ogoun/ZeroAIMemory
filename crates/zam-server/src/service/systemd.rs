@@ -267,18 +267,24 @@ pub const UPDATE_RECOVER_TEMPLATE: &str =
 pub const UPDATE_RESCUE_TEMPLATE: &str =
     include_str!("../../../../deploy/systemd/zam-server-update-rescue.service");
 
-/// Пути юнитов помощника обновления службы `name`: путь-юнит `<имя>-update.path`, помощник
-/// `<имя>-update.service`, доводка `<имя>-update-recover.service` и `<имя>-update-rescue.service`.
-/// Путь-юнит — тот, по которому сервер видит, что помощник установлен
-/// (`update::job::helper_path_unit`).
-pub fn update_unit_paths(name: &str) -> [PathBuf; 4] {
+/// Имена юнитов помощника обновления службы `name` — одно место для путей, подстановок шаблонов,
+/// `install` и `uninstall`: путь-юнит `<имя>-update.path`, помощник `<имя>-update.service`,
+/// доводка `<имя>-update-recover.service` и `<имя>-update-rescue.service`.
+pub fn update_unit_names(name: &str) -> [String; 4] {
     [
         "update.path",
         "update.service",
         "update-recover.service",
         "update-rescue.service",
     ]
-    .map(|unit| PathBuf::from(format!("{UNIT_DIR}/{name}-{unit}")))
+    .map(|unit| format!("{name}-{unit}"))
+}
+
+/// Пути юнитов помощника обновления службы `name` ([`update_unit_names`] в [`UNIT_DIR`]).
+/// Путь-юнит — тот, по которому сервер видит, что помощник установлен
+/// (`update::job::helper_path_unit`).
+pub fn update_unit_paths(name: &str) -> [PathBuf; 4] {
+    update_unit_names(name).map(|unit| PathBuf::from(format!("{UNIT_DIR}/{unit}")))
 }
 
 /// Запас срока остановки помощника сверх ожидания `/health` и отката баз — на возврат файлов по
@@ -479,7 +485,10 @@ fn render_template(
 /// - `<имя>-update-rescue.service` — помощник погиб (`OnFailure`): то же условие, `--recover
 ///   --restart`, сроки запуска и остановки — как `TimeoutStopSec` помощника, `KillMode=mixed`.
 ///   Без `Before=<имя>.service`: доводка с `--restart` сама запускает службу, порядок запуска
-///   после неё ждал бы её конца — взаимная блокировка **[решение исполнителя M8.10]**.
+///   после неё ждал бы её конца — взаимная блокировка **[решение исполнителя M8.10]**. С
+///   `RequiresMountsFor=<установка> <данные>`, как у помощника и `-recover`: условие и доводка
+///   читают те же каталоги (спецификация его у `-rescue` не называет) **[решение исполнителя
+///   M8.10]**.
 ///
 /// У помощника, `-recover` и `-rescue` — один блок песочницы [`sandbox_block`]. `WorkingDirectory`
 /// — каталог exe, как у службы: относительный `data_dir` конфигурации помощник разрешает так же.
@@ -508,6 +517,10 @@ pub fn render_update_units(p: &HelperParams) -> Result<HelperUnits, ServiceError
     );
     let block = sandbox_block(p);
     let stop = update_stop_timeout(p.start_timeout_s).as_secs();
+    let [_, helper_unit, _, rescue_unit] = update_unit_names(name);
+    // файлы шаблонов комплекта названы по службе по умолчанию
+    let [path_file, service_file, recover_file, rescue_file] =
+        update_unit_names(super::DEFAULT_NAME);
     let exec = |tail: &str| {
         format!(
             "ExecStart={} update apply --config {} --service {name} {tail}",
@@ -526,22 +539,17 @@ pub fn render_update_units(p: &HelperParams) -> Result<HelperUnits, ServiceError
         "ConditionPathExists" => Some(format!("ConditionPathExists={}", spec(&pending))),
         _ => None,
     };
-    let path = render_template(
-        UPDATE_PATH_TEMPLATE,
-        "zam-server-update.path",
-        &[],
-        &|key| match key {
-            "PathExists" => Some(format!("PathExists={}", spec(&request))),
-            "Unit" => Some(format!("Unit={name}-update.service")),
-            _ => None,
-        },
-    );
+    let path = render_template(UPDATE_PATH_TEMPLATE, &path_file, &[], &|key| match key {
+        "PathExists" => Some(format!("PathExists={}", spec(&request))),
+        "Unit" => Some(format!("Unit={helper_unit}")),
+        _ => None,
+    });
     let service = render_template(
         UPDATE_SERVICE_TEMPLATE,
-        "zam-server-update.service",
+        &service_file,
         &block,
         &|key| match key {
-            "OnFailure" => Some(format!("OnFailure={name}-update-rescue.service")),
+            "OnFailure" => Some(format!("OnFailure={rescue_unit}")),
             "ExecStart" => Some(exec("--request")),
             "TimeoutStopSec" => Some(format!("TimeoutStopSec={stop}")),
             _ => common(key),
@@ -549,10 +557,10 @@ pub fn render_update_units(p: &HelperParams) -> Result<HelperUnits, ServiceError
     );
     let recover = render_template(
         UPDATE_RECOVER_TEMPLATE,
-        "zam-server-update-recover.service",
+        &recover_file,
         &block,
         &|key| match key {
-            "Before" => Some(format!("Before={name}.service {name}-update.service")),
+            "Before" => Some(format!("Before={name}.service {helper_unit}")),
             "ExecStart" => Some(exec("--recover")),
             "TimeoutStartSec" => Some(format!(
                 "TimeoutStartSec={}min",
@@ -564,7 +572,7 @@ pub fn render_update_units(p: &HelperParams) -> Result<HelperUnits, ServiceError
     );
     let rescue = render_template(
         UPDATE_RESCUE_TEMPLATE,
-        "zam-server-update-rescue.service",
+        &rescue_file,
         &block,
         &|key| match key {
             "ExecStart" => Some(exec("--recover --restart")),
@@ -639,12 +647,13 @@ pub enum UninstallStep {
     DisableNow(String),
     /// Юнит занят ([`unit_busy`]: oneshot идёт — `activating`) — `systemctl stop` с печатью «идёт
     /// обновление сервера — жду его итога, до N мин» (N — его `TimeoutStopSec`): помощник по
-    /// SIGTERM доводит задачу до итога.
+    /// SIGTERM доводит задачу до итога. Состояние не узнать — отказ (юниты не удаляются).
     StopIfActive(String),
     /// Ждать, пока юнит не освободится ([`unit_busy`]: идёт или поставлен запуск), до
     /// [`rescue_wait_limit`], с печатью «идёт доводка обновления — жду её итога, до N мин» — без
     /// `stop`: остановка отменила бы поставленное `OnFailure` задание доводки, а идущую доводку
-    /// прервала бы (Ruling F12).
+    /// прервала бы (Ruling F12). Состояние не узнать сразу — отказ; посреди ожидания — опрос
+    /// продолжается.
     WaitInactive(String),
     /// `systemctl disable <юнит>`, если файл юнита есть: связь `RequiredBy` снимается до
     /// удаления файла.
@@ -659,15 +668,23 @@ pub enum UninstallStep {
 /// больше не запустит помощника) → помощник работает — `stop` (ждёт его итога за
 /// `TimeoutStopSec`) → ждать доводку `<имя>-update-rescue.service`: помощник, убитый по сроку,
 /// запускает её через `OnFailure` **[решение исполнителя M8.10, Ruling F12: ожидание, не
-/// `stop`]** → `disable` `-recover` → `disable --now` службы → удалить пять файлов юнитов (служба
-/// и четыре юнита помощника) → `daemon-reload`. Чистая функция — тест без systemd.
+/// `stop`]** → ещё раз `disable --now` путь-юнита → `disable` `-recover` → `disable --now`
+/// службы → удалить пять файлов юнитов (служба и четыре юнита помощника) → `daemon-reload`.
+///
+/// Повтор выключения путь-юнита (Ruling контроллера, рецензия T6, Important 1): откат помощника
+/// и доводка `-rescue` возвращают прежние юниты (`service install` прежним бинарником) — тот
+/// снова включает и запускает путь-юнит, а заодно `-recover` и службу; всё, что включает
+/// `install`, выключается после ожидания — после `uninstall` не остаётся ни одного юнита.
+/// Чистая функция — тест без systemd.
 pub fn uninstall_steps(name: &str) -> Vec<UninstallStep> {
+    let [path_unit, helper_unit, recover_unit, rescue_unit] = update_unit_names(name);
     let [path, service, recover, rescue] = update_unit_paths(name);
     vec![
-        UninstallStep::DisableNow(format!("{name}-update.path")),
-        UninstallStep::StopIfActive(format!("{name}-update.service")),
-        UninstallStep::WaitInactive(format!("{name}-update-rescue.service")),
-        UninstallStep::Disable(format!("{name}-update-recover.service")),
+        UninstallStep::DisableNow(path_unit.clone()),
+        UninstallStep::StopIfActive(helper_unit),
+        UninstallStep::WaitInactive(rescue_unit),
+        UninstallStep::DisableNow(path_unit),
+        UninstallStep::Disable(recover_unit),
         UninstallStep::DisableNow(format!("{name}.service")),
         UninstallStep::Remove(vec![unit_path(name), path, service, recover, rescue]),
         UninstallStep::DaemonReload,
@@ -683,25 +700,33 @@ fn show_value<'a>(show: &'a str, key: &str) -> Option<&'a str> {
 
 /// Юнит занят по выводу `systemctl show -p ActiveState -p Job`: работает, запускается (oneshot
 /// идёт — `activating`), останавливается или перезагружается, или у него стоит задание
-/// (`Job=<номер>`: запуск по `OnFailure` поставлен, но ещё не начат). `inactive` и `failed` без
-/// задания, пустой вывод — свободен.
-pub fn unit_busy(show: &str) -> bool {
-    matches!(
-        show_value(show, "ActiveState"),
-        Some("active" | "activating" | "deactivating" | "reloading" | "refreshing")
-    ) || show_value(show, "Job").is_some_and(|j| !j.is_empty() && j != "0")
+/// (`Job=<номер>`: запуск по `OnFailure` поставлен, но ещё не начат) — `Some(true)`; `inactive` и
+/// `failed` без задания — `Some(false)`. Нет `ActiveState` — `None`, состояние не известно:
+/// `systemctl show` и для несуществующего юнита печатает `ActiveState=inactive`, так что пустой
+/// вывод — сбой самого `systemctl`, а не «свободен».
+pub fn unit_busy(show: &str) -> Option<bool> {
+    let state = show_value(show, "ActiveState")?;
+    Some(
+        matches!(
+            state,
+            "active" | "activating" | "deactivating" | "reloading" | "refreshing"
+        ) || show_value(show, "Job").is_some_and(|j| !j.is_empty() && j != "0"),
+    )
 }
 
-/// Верх `[update] start_timeout_s` (проверка конфигурации — 60..=7200): запасной срок доводки,
-/// если сроки её юнита не разобраны.
-const START_TIMEOUT_MAX_S: u64 = 7200;
+/// Нужен `daemon-reload` по выводу `systemctl show -p NeedDaemonReload <юниты…>`: хоть у одного
+/// `NeedDaemonReload=yes` — файл на диске новее загруженного в PID 1 (прошлый `install` записал
+/// юниты и прервался до `daemon-reload`).
+pub fn need_daemon_reload(show: &str) -> bool {
+    show.lines().any(|l| l.trim() == "NeedDaemonReload=yes")
+}
 
 /// Предел ожидания доводки `-rescue` в `service uninstall` по выводу `systemctl show -p
 /// TimeoutStartUSec -p TimeoutStopUSec` её юнита: запуск снимается по сроку запуска сигналом и
 /// длится ещё до срока остановки, плюс минута; срок не разобран — как у юнита при наибольшем
 /// `start_timeout_s`.
 pub fn rescue_wait_limit(show: &str) -> Duration {
-    let fallback = update_stop_timeout(START_TIMEOUT_MAX_S);
+    let fallback = update_stop_timeout(*crate::config::UpdateSection::START_TIMEOUT_S.end());
     let get = |key: &str| {
         show_value(show, key)
             .and_then(parse_timespan)
@@ -891,14 +916,14 @@ mod ops {
             })
     }
 
-    /// Вывод `systemctl show -p <свойства> <юнит>`; `systemctl` не ответил — пусто.
-    fn show(unit: &str, props: &[&str]) -> String {
+    /// Вывод `systemctl show -p <свойства> <юниты…>`; `systemctl` не ответил — пусто.
+    fn show(units: &[&str], props: &[&str]) -> String {
         let mut cmd = Command::new("systemctl");
         cmd.arg("show");
         for p in props {
             cmd.args(["-p", p]);
         }
-        cmd.arg(unit);
+        cmd.args(units);
         super::super::prepare_child(&mut cmd);
         cmd.output()
             .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
@@ -930,11 +955,12 @@ mod ops {
     /// Записать юниты `files` ([`install_files`]: помощник и `-rescue` — до юнита службы) — только
     /// изменённые ([`plan_writes`]); включить службу, `-recover` (`RequiredBy=<имя>.service`) и
     /// путь-юнит — `enable --no-reload` только тех, что ещё не включены; `daemon-reload` — только
-    /// если что-то записано или включено; затем запустить путь-юнит (вместе с `enable` — то же,
-    /// что `enable --now`). Повторный `install` без изменений systemd не перезагружает (M8.10
-    /// §9.2.5: доводка при загрузке идёт внутри задания запуска службы) **[решение исполнителя
-    /// M8.10: `systemctl enable` без `--no-reload` сам делает `daemon-reload`]**. Пользователь
-    /// должен существовать.
+    /// если что-то записано или включено либо PID 1 держит устаревшие юниты
+    /// ([`need_daemon_reload`]: прошлый `install` прервался до `daemon-reload`); затем запустить
+    /// путь-юнит (вместе с `enable` — то же, что `enable --now`). Повторный `install` без
+    /// изменений systemd не перезагружает (M8.10 §9.2.5: доводка при загрузке идёт внутри задания
+    /// запуска службы) **[решение исполнителя M8.10: `systemctl enable` без `--no-reload` сам
+    /// делает `daemon-reload`]**. Пользователь должен существовать.
     pub fn install(
         name: &str,
         files: &[(PathBuf, String)],
@@ -955,20 +981,27 @@ mod ops {
         for (path, text) in &writes {
             write_unit(path, text)?;
         }
-        for unit in [
-            format!("{name}.service"),
-            format!("{name}-update-recover.service"),
-            format!("{name}-update.path"),
-        ] {
-            if !is_enabled(&unit) {
-                systemctl(&["enable", "--no-reload", &unit])?;
+        let service_unit = format!("{name}.service");
+        let [path_unit, helper_unit, recover_unit, rescue_unit] = update_unit_names(name);
+        for unit in [&service_unit, &recover_unit, &path_unit] {
+            if !is_enabled(unit) {
+                systemctl(&["enable", "--no-reload", unit])?;
                 reload = true;
             }
         }
+        let all = [
+            service_unit.as_str(),
+            &path_unit,
+            &helper_unit,
+            &recover_unit,
+            &rescue_unit,
+        ];
+        // записали или включили — перезагрузка и так нужна, спрашивать PID 1 незачем
+        reload = reload || need_daemon_reload(&show(&all, &["NeedDaemonReload"]));
         if reload {
             systemctl(&["daemon-reload"])?;
         }
-        systemctl(&["start", &format!("{name}-update.path")])?;
+        systemctl(&["start", &path_unit])?;
         for (path, _) in &writes {
             println!("юнит записан: {}", path.display());
         }
@@ -988,7 +1021,8 @@ mod ops {
 
     /// `service uninstall` по шагам [`uninstall_steps`] (M8.10 §9.3): путь-юнит; помощник
     /// работает — остановка с ожиданием его итога; доводка `-rescue` идёт или поставлена —
-    /// ожидание её итога (без `stop`); `-recover`; служба; пять файлов юнитов; `daemon-reload`.
+    /// ожидание её итога (без `stop`); путь-юнит ещё раз; `-recover`; служба; пять файлов
+    /// юнитов; `daemon-reload`.
     pub fn uninstall(name: &str) -> Result<(), ServiceError> {
         validate_name(name)?;
         require_root("удаление службы")?;
@@ -1007,14 +1041,18 @@ mod ops {
                     }
                 }
                 UninstallStep::StopIfActive(unit) => {
-                    let state = show(&unit, &["ActiveState", "Job", "TimeoutStopUSec"]);
-                    if unit_busy(&state) {
-                        let bound = show_value(&state, "TimeoutStopUSec")
-                            .and_then(parse_timespan)
-                            .map(|d| format!(", до {} мин", minutes(d)))
-                            .unwrap_or_default();
-                        println!("идёт обновление сервера — жду его итога{bound}");
-                        systemctl(&["stop", &unit])?;
+                    let state = show(&[&unit], &["ActiveState", "Job", "TimeoutStopUSec"]);
+                    match unit_busy(&state) {
+                        None => return Err(state_unknown(&unit)),
+                        Some(false) => {}
+                        Some(true) => {
+                            let bound = show_value(&state, "TimeoutStopUSec")
+                                .and_then(parse_timespan)
+                                .map(|d| format!(", до {} мин", minutes(d)))
+                                .unwrap_or_default();
+                            println!("идёт обновление сервера — жду его итога{bound}");
+                            systemctl(&["stop", &unit])?;
+                        }
                     }
                 }
                 UninstallStep::WaitInactive(unit) => wait_inactive(&unit)?,
@@ -1041,13 +1079,25 @@ mod ops {
         Ok(())
     }
 
+    /// Состояние юнита `unit` не узнать (`systemctl show` не ответил): `uninstall` прерывается,
+    /// юниты не удаляются.
+    fn state_unknown(unit: &str) -> ServiceError {
+        ServiceError::failed(format!(
+            "состояние {unit} не определено (systemctl show не ответил): юниты не удалены — \
+             повторите service uninstall"
+        ))
+    }
+
     /// Ждать, пока доводка `unit` не освободится ([`unit_busy`]), до [`rescue_wait_limit`] (Ruling
-    /// F12: без `stop`). Не дождались — отказ: юниты не удаляются, пока доводка идёт.
+    /// F12: без `stop`). Состояние не узнать сразу — отказ; посреди ожидания — «неизвестно», опрос
+    /// продолжается. Не дождались — отказ: юниты не удаляются, пока доводка идёт.
     fn wait_inactive(unit: &str) -> Result<(), ServiceError> {
         let props = ["ActiveState", "Job", "TimeoutStartUSec", "TimeoutStopUSec"];
-        let state = show(unit, &props);
-        if !unit_busy(&state) {
-            return Ok(());
+        let state = show(&[unit], &props);
+        match unit_busy(&state) {
+            None => return Err(state_unknown(unit)),
+            Some(false) => return Ok(()),
+            Some(true) => {}
         }
         let limit = rescue_wait_limit(&state);
         println!(
@@ -1057,12 +1107,12 @@ mod ops {
         let started = std::time::Instant::now();
         while started.elapsed() < limit {
             std::thread::sleep(WAIT_POLL);
-            if !unit_busy(&show(unit, &props[..2])) {
+            if unit_busy(&show(&[unit], &props[..2])) == Some(false) {
                 return Ok(());
             }
         }
         Err(ServiceError::failed(format!(
-            "доводка обновления {unit} не завершилась за {} мин: служба не удалена; ход — \
+            "доводка обновления {unit} не завершилась за {} мин: юниты не удалены; ход — \
              journalctl -u {unit}",
             minutes(limit)
         )))
@@ -1323,6 +1373,20 @@ mod tests {
             u.path
         );
         assert!(!u.service.contains("Шаблон помощника"), "{}", u.service);
+        // одно место имён (рецензия T6, Minor 5): пути, подстановки, install и uninstall
+        assert_eq!(
+            update_unit_names("zam-x"),
+            [
+                "zam-x-update.path",
+                "zam-x-update.service",
+                "zam-x-update-recover.service",
+                "zam-x-update-rescue.service",
+            ]
+        );
+        assert_eq!(
+            line_of(&u.service, "OnFailure"),
+            Some("OnFailure=zam-x-update-rescue.service")
+        );
         assert_eq!(
             update_unit_paths("zam-x"),
             [
@@ -1662,8 +1726,10 @@ mod tests {
     /// M8.10 §9.2.5: файлы комплекта `deploy/systemd/*` — рендер путей по умолчанию (служба
     /// `zam-server`, `/opt/zeroaimemory`, `/etc/zeroaimemory/config.toml`,
     /// `/var/lib/zeroaimemory`, `start_timeout_s` 900; версия systemd не известна — с
-    /// `CAP_SYS_ADMIN`, годится любой systemd) **[решение исполнителя M8.10]**; других шаблонов в
-    /// каталоге нет.
+    /// `CAP_SYS_ADMIN`, годится любой systemd) **[решение исполнителя M8.10]**; каждый юнит
+    /// каталога сверён с рендером, других юнитов в нём нет. Сверяются только файлы юнитов (по
+    /// типу systemd в расширении): посторонние файлы рабочей копии (`.orig`, резервные копии
+    /// редактора) тест не роняют (рецензия T6, Minor 4).
     #[test]
     fn templates_match_render() {
         let u = render_update_units(&HelperParams {
@@ -1671,43 +1737,49 @@ mod tests {
             ..helper(None)
         })
         .unwrap();
-        for (file, template, text) in [
-            ("zam-server-update.path", UPDATE_PATH_TEMPLATE, &u.path),
-            (
-                "zam-server-update.service",
-                UPDATE_SERVICE_TEMPLATE,
-                &u.service,
-            ),
-            (
-                "zam-server-update-recover.service",
-                UPDATE_RECOVER_TEMPLATE,
-                &u.recover,
-            ),
-            (
-                "zam-server-update-rescue.service",
-                UPDATE_RESCUE_TEMPLATE,
-                &u.rescue,
-            ),
-        ] {
+        let [path_file, service_file, recover_file, rescue_file] =
+            update_unit_names(super::super::DEFAULT_NAME);
+        let unit = render_unit(&params(None, "/var/lib/zeroaimemory")).unwrap();
+        let checked = [
+            (path_file, UPDATE_PATH_TEMPLATE, &u.path),
+            (service_file, UPDATE_SERVICE_TEMPLATE, &u.service),
+            (recover_file, UPDATE_RECOVER_TEMPLATE, &u.recover),
+            (rescue_file, UPDATE_RESCUE_TEMPLATE, &u.rescue),
+            ("zam-server.service".to_string(), TEMPLATE, &unit),
+        ];
+        for (file, template, text) in &checked {
             assert_eq!(body(template), body(text), "{file}");
         }
-        let unit = render_unit(&params(None, "/var/lib/zeroaimemory")).unwrap();
-        assert_eq!(body(TEMPLATE), body(&unit), "zam-server.service");
+        const UNIT_TYPES: [&str; 11] = [
+            "service",
+            "socket",
+            "device",
+            "mount",
+            "automount",
+            "swap",
+            "target",
+            "path",
+            "timer",
+            "slice",
+            "scope",
+        ];
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/systemd");
-        let mut names: Vec<String> = std::fs::read_dir(&dir)
+        let mut units: Vec<String> = std::fs::read_dir(&dir)
             .unwrap()
-            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .map(|e| e.unwrap().path())
+            .filter(|p| {
+                p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| UNIT_TYPES.contains(&e))
+            })
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
             .collect();
-        names.sort();
+        units.sort();
+        let mut want: Vec<String> = checked.iter().map(|(f, _, _)| f.clone()).collect();
+        want.sort();
         assert_eq!(
-            names,
-            [
-                "zam-server-update-recover.service",
-                "zam-server-update-rescue.service",
-                "zam-server-update.path",
-                "zam-server-update.service",
-                "zam-server.service",
-            ]
+            units, want,
+            "юниты deploy/systemd без сверки с рендером или без файла"
         );
     }
 
@@ -1787,7 +1859,8 @@ mod tests {
     }
 
     /// M8.10 §9.3 (D30): порядок `service uninstall` — путь-юнит, помощник, доводка `-rescue`,
-    /// `-recover`, служба, пять файлов юнитов, `daemon-reload`.
+    /// ещё раз путь-юнит (рецензия T6, Important 1), `-recover`, служба, пять файлов юнитов,
+    /// `daemon-reload`.
     #[test]
     fn uninstall_steps_order() {
         use UninstallStep::*;
@@ -1798,6 +1871,7 @@ mod tests {
                 DisableNow("zam-x-update.path".into()),
                 StopIfActive("zam-x-update.service".into()),
                 WaitInactive("zam-x-update-rescue.service".into()),
+                DisableNow("zam-x-update.path".into()),
                 Disable("zam-x-update-recover.service".into()),
                 DisableNow("zam-x.service".into()),
                 Remove(vec![unit_path("zam-x"), path, service, recover, rescue]),
@@ -1808,8 +1882,11 @@ mod tests {
 
     /// Review Focus 3, Ruling F12: помощник убит по `TimeoutStopSec`, `OnFailure` поставил
     /// `-rescue` — uninstall ждёт доводку (не `stop`: остановка отменила бы её задание) после
-    /// остановки помощника и до `disable --now` службы; потом удаляются все юниты. Доводка занята
-    /// и тогда, когда её запуск только поставлен (`Job=`).
+    /// остановки помощника и до `disable --now` службы; потом удаляются все юниты. Откат
+    /// помощника и доводка возвращают прежние юниты (`service install` снова включает путь-юнит,
+    /// `-recover` и службу) — каждый из них выключается шагом после ожидания и до удаления
+    /// файлов: после uninstall не остаётся ни одного юнита (рецензия T6, Important 1). Доводка
+    /// занята и тогда, когда её запуск только поставлен (`Job=`); состояние не узнать — `None`.
     #[test]
     fn uninstall_steps_wait_rescue() {
         use UninstallStep::*;
@@ -1826,6 +1903,29 @@ mod tests {
             helper < rescue && rescue < service && service < remove,
             "{steps:?}"
         );
+        // путь-юнит: первый `disable --now` — до остановки помощника (D30), последний — после
+        // ожидания доводки
+        let path_unit = DisableNow("zam-update.path".into());
+        assert!(at(path_unit.clone()) < helper, "{steps:?}");
+        let last_path = steps
+            .iter()
+            .rposition(|x| *x == path_unit)
+            .expect("путь-юнит");
+        assert!(rescue < last_path && last_path < remove, "{steps:?}");
+        // всё, что включает `service install`, выключается после ожидания доводки
+        for unit in [
+            "zam-update.path",
+            "zam-update-recover.service",
+            "zam.service",
+        ] {
+            let off = steps
+                .iter()
+                .rposition(|s| matches!(s, DisableNow(u) | Disable(u) if u.as_str() == unit));
+            assert!(
+                off.is_some_and(|i| rescue < i && i < remove),
+                "{unit}: {steps:?}"
+            );
+        }
         for s in &steps {
             if let StopIfActive(u) | DisableNow(u) | Disable(u) = s {
                 assert!(!u.contains("rescue"), "{s:?}");
@@ -1841,17 +1941,20 @@ mod tests {
         }
         assert_eq!(files.len(), 5);
         assert_eq!(steps.last(), Some(&DaemonReload));
-        // занята: идёт (oneshot — activating), поставлен запуск, останавливается
+        // занята: идёт (oneshot — activating), поставлен запуск, останавливается; без
+        // `ActiveState` (systemctl show не ответил) — не известно, а не «свободна»
         for (show, busy) in [
-            ("ActiveState=activating\nJob=\n", true),
-            ("ActiveState=inactive\nJob=42\n", true),
-            ("Job=7\nActiveState=inactive", true),
-            ("ActiveState=deactivating\n", true),
-            ("ActiveState=active\n", true),
-            ("ActiveState=inactive\nJob=\n", false),
-            ("ActiveState=failed\nJob=\n", false),
-            ("ActiveState=inactive\n", false),
-            ("", false),
+            ("ActiveState=activating\nJob=\n", Some(true)),
+            ("ActiveState=inactive\nJob=42\n", Some(true)),
+            ("Job=7\nActiveState=inactive", Some(true)),
+            ("ActiveState=deactivating\n", Some(true)),
+            ("ActiveState=active\n", Some(true)),
+            ("ActiveState=inactive\nJob=\n", Some(false)),
+            ("ActiveState=failed\nJob=\n", Some(false)),
+            ("ActiveState=inactive\n", Some(false)),
+            ("", None),
+            ("Job=7\n", None),
+            ("TimeoutStopUSec=1h 20min\n", None),
         ] {
             assert_eq!(unit_busy(show), busy, "{show:?}");
         }
@@ -1914,6 +2017,21 @@ mod tests {
         let (w, reload) = plan_writes(&older, &disk);
         assert_eq!(w.len(), 3, "{w:?}");
         assert!(reload);
+    }
+
+    /// Рецензия T6, Minor 1: файлы на диске не изменились, но прошлый `install` прервался до
+    /// `daemon-reload` — PID 1 держит старые юниты (`NeedDaemonReload=yes` хоть у одного из
+    /// пяти), перезагрузка нужна; у всех `no`, пустой вывод — не нужна (решают записи и `enable`).
+    #[test]
+    fn need_daemon_reload_from_show() {
+        let all_no = "NeedDaemonReload=no\n\nNeedDaemonReload=no\n\nNeedDaemonReload=no\n";
+        assert!(!need_daemon_reload(all_no));
+        assert!(!need_daemon_reload(""));
+        assert!(need_daemon_reload(
+            "NeedDaemonReload=no\n\nNeedDaemonReload=yes\n\nNeedDaemonReload=no\n"
+        ));
+        assert!(need_daemon_reload("  NeedDaemonReload=yes  \n"));
+        assert!(!need_daemon_reload("NeedDaemonReload=yesterday\n"));
     }
 
     /// M8.10 §9.2.5: `--print` — все пять юнитов под строками с путями (служба, путь-юнит,
