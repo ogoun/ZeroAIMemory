@@ -38,6 +38,8 @@ zam-docs = { path = "../zam-docs", features = ["pdfium", "images"] }
 jiff.workspace = true
 # `raw_value`: файлы `PUT /code/files` разбираются по одному без промежуточного `Value`
 serde_json = { workspace = true, features = ["raw_value"] }
+# путь поля в ошибке разбора тела (M8.10 §17.2; MIT OR Apache-2.0, уже в дереве через axum)
+serde_path_to_error.workspace = true
 # ETag кэша триггеров (§10.3)
 blake3.workspace = true
 # ключ имён архива экспорта без учёта регистра и формы Unicode (NFC; MIT OR Apache-2.0, уже у zam-store)

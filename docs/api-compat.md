@@ -31,7 +31,10 @@
   журналов разбираются строго: неизвестный параметр — 400 «неизвестный параметр: <имя>»; прочие
   маршруты лишний параметр пока молча пропускают — новый параметр шлите, убедившись по
   `features`, что сервер его знает.
-- **Ошибки** — `application/problem+json` с `type`, `title`, `status`, `detail`.
+- **Ошибки** — `application/problem+json` с `type`, `title`, `status`, `detail`. Ошибка разбора
+  JSON-тела — 400 с `detail` «некорректное тело: <путь>: <сообщение>»: путь поля —
+  `scope.include_knowledge`, `items[0].id` (с 0.0.35-m8.10); ошибка в корне тела (не JSON, не
+  объект, лишнее после тела) — без пути, с позицией «at line N column M».
 - **Ответы MCP** — Markdown для агента; стабильный контракт — у REST и у `format: "json"` MCP
   (JSON ответа REST в тексте).
 
@@ -1188,7 +1191,24 @@ WebUI — как раньше (тело не нужно, `by: human`, `channel: 
   `X-Zam-Session` — 400) — его статус и `about:blank`;
 - неверные аргументы — 400 `about:blank`; сбой внутреннего вызова — 500 `about:blank`.
 
-Текст ошибки (`content`) прежний. Успешный результат `_meta` не несёт. Тип problem у REST
+Текст ошибки (`content`) прежний. Успешный результат `_meta` не несёт.
+
+`memory_update_entry` с 0.0.35-m8.10: `revisit`, `certify`, `append`, `status`, `triggers` без
+`rev` — отказ инструмента до запроса, 428 `about:blank`; ответ REST 428 (замещение с метками
+`‹secret-…›` без ревизии) — `_meta` из ответа. Текст обоих называет параметр `rev` и запись, как её
+передал агент (голый id — `e:<id>`): «нужен rev — номер текущей ревизии <ссылка>: memory_read
+<ссылка> (поле rev) и повтор с rev»; у прочих инструментов при 428 `detail` REST с заголовком HTTP
+(`If-Match`) не выводится — его заменяет подсказка о `rev`/`base_rev`.
+
+`scope` и `filters` у `memory_search` с 0.0.35-m8.10 — схемы с полями: `scope` — `solution`
+(GUID), `include_knowledge`, `include_rules`, `all_solutions` (boolean), `path_prefix`, `area`;
+`filters` — `kinds`, `certainty`, `insight_kinds` (массивы из перечней), `status` (массив строк),
+`decided_by` (`human | agent`), `file`; прочие поля проходят в REST как есть. До REST (и у
+`memory_cache_put`) логические поля `scope` строками `"true" | "false"` приводятся, поле-список
+`filters` строкой — список из одного элемента, иной вид — 400 `about:blank` с путём поля
+(«scope.include_knowledge: ожидается true или false», «filters.kinds: список строк, например
+["insight"]»); `scope.solution` не GUID — «scope.solution — GUID решения, не имя; текущее решение —
+без поля». Тип problem у REST
 прежний: у 400/401/403/404 без своего типа — `about:blank` (по RFC 9457 — «только статус»):
 статус уже различает «нет записи» (404), «нет доступа» (403), «заблокирован» (503
 `/problems/vault-locked`) и «неверный запрос» (400).

@@ -361,7 +361,7 @@ const NO_INSIGHT_KIND: &str = "-";
 
 /// Допустимые виды целей `filters.kinds` (с M4.5 — `term`, `task`, `question`, спецификация
 /// M4.5 §1.3; с M5.7 — `idea`, только явным `kinds`, как `task`).
-const KINDS: [&str; 10] = [
+pub(crate) const KINDS: [&str; 10] = [
     "note",
     "insight",
     "changelog",
