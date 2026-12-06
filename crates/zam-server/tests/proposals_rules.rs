@@ -1607,7 +1607,8 @@ async fn rules_secret_dropped_not_reoffered() {
             "/api/v1/auth/settings",
             // M8.10 §17.6г: подключение — в списке `models`, назначено всем задачам
             Some(models::with(
-                models::add_all(&json!({"protocol": "openai", "vault": "llm", "model": "mock-model", "max_tokens": 4000})),
+                models::add_all(&json!({"protocol": "openai", "vault": "llm",
+                                        "model": "mock-model", "max_tokens": 4000})),
                 json!({"works": {"mode": "model", "kinds": {"probes": "off", "echo": "off"}}}),
             )),
             None,

@@ -444,9 +444,9 @@ async fn preprocess_parallel_applies_without_restart() {
 
 /// Решение 173: администратор запретил адрес сохранённого подключения — подключение не
 /// удаляется, следующее обращение не уходит (ни запроса, ни паузы), в настройках пользователя —
-/// `blocked` подключения (`models.list`) и причина `blocked` действующего режима; разрешил снова — обращения идут без
-/// правки пользователя. Петля — `allow_loopback`, адрес вне LAN — `model_access = "lan"`,
-/// `off` — `model_access_off`.
+/// `blocked` подключения (`models.list`) и причина `blocked` действующего режима; разрешил снова —
+/// обращения идут без правки пользователя. Петля — `allow_loopback`, адрес вне LAN —
+/// `model_access = "lan"`, `off` — `model_access_off`.
 #[tokio::test]
 async fn admin_works_settings_block_saved_connection() {
     let m = MockModel::start();
