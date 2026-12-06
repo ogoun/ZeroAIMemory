@@ -16,7 +16,9 @@
 //! 2. **Работа без задачи** ([`R_NO_TASK`]): сервер прислал `session_tasks` (M8.7), задач сессии в
 //!    работе нет, работа идёт не меньше [`NO_TASK_MIN`] мин и в журнале не меньше
 //!    [`NO_TASK_EVENTS`] событий работы — [`NO_TASK_LINE`], один раз за сессию (старый сервер
-//!    знает только захваченные задачи — без этого вида).
+//!    знает только захваченные задачи — без этого вида). Окно (M8.10 §17.6а) — от последней
+//!    правки задачи в журнале (`Ev::MemoryWrite {kind: task}`), без правок — от первой работы:
+//!    закрыла задачу и вскоре остановилась — ни строки, ни запроса.
 //! 3. **Прежние**: [`REMINDER`] — в сессии были правки (маркер `edits-<сессия>`, пишет
 //!    `pre-tool`), а `memory_writes == 0`, один раз за сессию (`Shown::reminded`); сервер без
 //!    `updated_at` у задач (до M8.7) — и прежняя строка «обнови next_step задачи k:<id>»
@@ -102,8 +104,10 @@ pub const R_NO_TASK: &str = "no_task";
 /// Ключ напоминания о паре «ошибка → исправление» в `Shown::remind` (момент пары).
 pub const R_FIX: &str = "fix";
 /// Строка вида «работа без задачи» (M8.7 §4.2).
+/// M8.10 §17.6а: форма для CLI, как у [`REMINDER`] — у Codex без MCP подсказка не ведёт к
+/// инструменту, которого нет.
 pub const NO_TASK_LINE: &str = "ZeroAIMemory: долгая многошаговая работа без задачи памяти — заведи \
-task (memory_log kind=task) с next_step и веди статус на вехах.";
+задачу (`zam task new`; MCP: `memory_log kind=task`) с next_step и веди статус на вехах.";
 /// Файлов во входе влияния.
 pub const IMPACT_FILES_MAX: usize = 20;
 /// Строк влияния в напоминании.
@@ -533,10 +537,16 @@ pub fn plan_at(
     let fresh_write = task_write.is_some_and(|t| now.saturating_sub(t) < min_ms(TASK_REMIND_MIN));
     let since = last.max(task_write).unwrap_or(0);
     let task = cooled && !fresh_write && work_after(&events, since) >= TASK_REMIND_EVENTS;
-    let first = events.iter().find(|(_, e)| is_work(e)).map(|(t, _)| t.0);
+    // вид 2 (M8.10 §17.6а): окно — от последней правки задачи в журнале (закрыла задачу и вскоре
+    // остановилась — не «работа без задачи»), без правок — от начала журнала
+    let from = task_write.unwrap_or(0);
+    let first = events
+        .iter()
+        .find(|(t, e)| t.0 > from && is_work(e))
+        .map(|(t, _)| t.0);
     let no_task = !sh.remind.contains_key(R_NO_TASK)
         && first.is_some_and(|f| now.saturating_sub(f) >= min_ms(NO_TASK_MIN))
-        && work_after(&events, 0) >= NO_TASK_EVENTS;
+        && work_after(&events, from) >= NO_TASK_EVENTS;
     (edits || fix.is_some() || task || no_task).then_some(Plan {
         session,
         sh,
@@ -1055,6 +1065,12 @@ mod tests {
         assert!(p.no_task);
         let (lines, sh) = reminder_lines(&none, p, now);
         assert_eq!(lines, [NO_TASK_LINE]);
+        // M8.10 §17.6а: форма для CLI и MCP
+        assert_eq!(
+            lines[0],
+            "ZeroAIMemory: долгая многошаговая работа без задачи памяти — заведи задачу \
+             (`zam task new`; MCP: `memory_log kind=task`) с next_step и веди статус на вехах."
+        );
         assert!(sh.remind.contains_key(R_NO_TASK));
         // один раз за сессию
         let p = plan_t("s", sh, events.clone(), false, now + 5 * h);
@@ -1083,6 +1099,77 @@ mod tests {
             plan_t("s", cache::Shown::default(), work(49, t0, 1000), false, now)
                 .is_none_or(|p| !p.no_task)
         );
+    }
+
+    /// Правка задачи в журнале (`zam task status`, MCP) в момент `at`.
+    fn task_write(at: u64) -> (Timestamp, Ev) {
+        (
+            Timestamp(at),
+            Ev::MemoryWrite {
+                kind: "task".into(),
+            },
+        )
+    }
+
+    /// M8.10 §17.6а: сессия 66 мин и 304 события вела задачи и закрыла последнюю за 60 с до
+    /// `Stop` (`session_tasks: []`) — вида 2 нет, ни строки, ни запроса.
+    #[test]
+    fn stop_no_task_silent_after_task_closed() {
+        let t0 = 1_790_000_000_000u64;
+        let now = t0 + 66 * 60_000;
+        let mut events = work(304, t0, 13_000);
+        for i in 0..16 {
+            events.push(task_write(t0 + i * 240_000));
+        }
+        events.push(task_write(now - 60_000));
+        events.sort_by_key(|(t, _)| t.0);
+        let p = plan_t("s", cache::Shown::default(), events.clone(), false, now);
+        assert!(p.is_none(), "без запроса");
+        // запрос по другому виду (правки без записи) — строки вида 2 всё равно нет
+        let none = json!({"memory_writes": 0, "session_tasks": []});
+        let p = plan_t("s", cache::Shown::default(), events, true, now).unwrap();
+        assert!(!p.no_task);
+        let (lines, _) = reminder_lines(&none, p, now);
+        assert!(!lines.iter().any(|l| l == NO_TASK_LINE), "{lines:?}");
+    }
+
+    /// M8.10 §17.6а: окно вида 2 — от последней правки задачи: после неё 50 событий за 61 мин —
+    /// строка; 49 событий или 59 мин — нет (работа до правки не считается).
+    #[test]
+    fn stop_no_task_counts_from_last_task_write() {
+        let t0 = 1_790_000_000_000u64;
+        let before = work(100, t0 - 2 * 3_600_000, 60_000);
+        let with = |n: usize| {
+            let mut e = before.clone();
+            e.push(task_write(t0));
+            e.extend(work(n, t0 + 1000, 60_000));
+            e
+        };
+        let none = json!({"memory_writes": 2, "session_tasks": []});
+        let now = t0 + 61 * 60_000;
+        let p = plan_t("s", cache::Shown::default(), with(50), false, now).unwrap();
+        assert!(p.no_task);
+        let (lines, sh) = reminder_lines(&none, p, now);
+        assert_eq!(lines, [NO_TASK_LINE]);
+        assert!(sh.remind.contains_key(R_NO_TASK));
+        // 49 событий после правки — нет (до правки их 100)
+        assert!(
+            plan_t("s", cache::Shown::default(), with(49), false, now).is_none_or(|p| !p.no_task)
+        );
+        // 59 мин от первой работы после правки — нет
+        assert!(
+            plan_t(
+                "s",
+                cache::Shown::default(),
+                with(50),
+                false,
+                t0 + 59 * 60_000
+            )
+            .is_none_or(|p| !p.no_task)
+        );
+        // без правок задачи — от первой работы, как раньше
+        let p = plan_t("s", cache::Shown::default(), before.clone(), false, t0).unwrap();
+        assert!(p.no_task);
     }
 
     /// Вид 3: `REMINDER` — один раз за сессию при правках и `memory_writes == 0`; старый сервер
