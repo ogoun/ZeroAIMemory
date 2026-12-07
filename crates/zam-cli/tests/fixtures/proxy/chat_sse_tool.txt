@@ -1,0 +1,14 @@
+data: {"id":"chatcmpl-fx-2","object":"chat.completion.chunk","created":1765000000,"model":"kimi-fixture","choices":[{"index":0,"delta":{"role":"assistant","content":"Смотрю."},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-fx-2","object":"chat.completion.chunk","created":1765000000,"model":"kimi-fixture","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_fx_k1","type":"function","function":{"name":"ReadFile","arguments":""}}]},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-fx-2","object":"chat.completion.chunk","created":1765000000,"model":"kimi-fixture","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"path\":"}}]},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-fx-2","object":"chat.completion.chunk","created":1765000000,"model":"kimi-fixture","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"a.rs\"}"}}]},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-fx-2","object":"chat.completion.chunk","created":1765000000,"model":"kimi-fixture","choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"call_fx_k2","type":"function","function":{"name":"Shell","arguments":"{\"command\":\"ls\"}"}}]},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-fx-2","object":"chat.completion.chunk","created":1765000000,"model":"kimi-fixture","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":900,"completion_tokens":40,"total_tokens":940,"prompt_tokens_details":{}}}
+
+data: [DONE]
+

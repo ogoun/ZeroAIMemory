@@ -6,6 +6,8 @@
 //!   маршруты агентов; [`control`] — ключ установки, `run.json`, `/_zam/*`; [`route`] — путь →
 //!   агент и вышестоящий адрес; [`agents_file`] — `agents.json`; [`upstream`] — передача к API
 //!   модели потоком; [`net`] — прокси агентов и `NO_PROXY`; [`log`] — журнал.
+//! - [`classify`] — сессия, ход и класс запроса; [`tap`] — разбор копии ответа трёх протоколов
+//!   (текст, вызовы, usage, квота); [`decode`] — распаковка копии тела для разбора.
 //! - Посредник работает на потоках, без tokio: холодный старт остальных команд `zam` не меняется.
 //! - Порт — `[proxy] port` в `~/.zeroaimemory/config.toml` ([`crate::locate::home_proxy_port`],
 //!   7811), флаг `--port` сильнее.
@@ -13,13 +15,31 @@
 //!   1 — порт занят или не читаются настройки; 4 — посредник уже запущен (`serve.lock`).
 //!   Остальные подкоманды появятся в следующих задачах M9.1, пока — код 6 «ещё не реализовано».
 pub mod agents_file;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "потребитель — задача 5: конвейер разбора шагов")
+)]
+pub mod classify;
 pub mod control;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "потребитель — задача 5: конвейер разбора шагов")
+)]
+pub mod decode;
 pub mod http;
 pub mod listen;
 pub mod log;
 pub mod net;
 pub mod paths;
 pub mod route;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "потребитель — задача 5: отвод ProtoTap в передаче"
+    )
+)]
+pub mod tap;
 pub mod upstream;
 
 use std::net::{Ipv4Addr, SocketAddr};

@@ -1,0 +1,14 @@
+data: {"id":"chatcmpl-fx-1","object":"chat.completion.chunk","created":1765000000,"model":"kimi-fixture","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-fx-1","object":"chat.completion.chunk","created":1765000000,"model":"kimi-fixture","choices":[{"index":0,"delta":{"reasoning_content":"Складываю числа."},"finish_reason":null}]}
+
+: keep-alive
+
+data: {"id":"chatcmpl-fx-1","object":"chat.completion.chunk","created":1765000000,"model":"kimi-fixture","choices":[{"index":0,"delta":{"content":"Итого "},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-fx-1","object":"chat.completion.chunk","created":1765000000,"model":"kimi-fixture","choices":[{"index":0,"delta":{"content":"16."},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-fx-1","object":"chat.completion.chunk","created":1765000000,"model":"kimi-fixture","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":8000,"completion_tokens":500,"total_tokens":8500,"cached_tokens":6000}}
+
+data: [DONE]
+

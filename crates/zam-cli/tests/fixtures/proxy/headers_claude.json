@@ -1,0 +1,53 @@
+[
+  {
+    "case": "основной запрос",
+    "headers": {
+      "X-Claude-Code-Session-Id": "sess-claude-fx-1",
+      "x-claude-code-prompt-id": "prompt-fx-1",
+      "x-claude-code-request-class": "main",
+      "anthropic-version": "2023-06-01",
+      "content-type": "application/json"
+    },
+    "body": {"model": "claude-fixture-1", "stream": true, "messages": [{"role": "user", "content": "посчитай строки"}]},
+    "expect": {"session_id": "sess-claude-fx-1", "turn_key": "prompt-fx-1", "class": "main", "sub_id": null, "parent_session": null, "model": "claude-fixture-1", "compaction": false}
+  },
+  {
+    "case": "субагент",
+    "headers": {
+      "x-claude-code-session-id": "sess-claude-fx-1",
+      "x-claude-code-prompt-id": "prompt-fx-1",
+      "x-claude-code-request-class": "subagent",
+      "x-claude-code-agent-id": "agent-fx-7"
+    },
+    "body": {"model": "claude-fixture-2", "messages": []},
+    "expect": {"session_id": "sess-claude-fx-1", "turn_key": "prompt-fx-1", "class": "subagent", "sub_id": "agent-fx-7", "parent_session": null, "model": "claude-fixture-2", "compaction": false}
+  },
+  {
+    "case": "сжатие",
+    "headers": {
+      "x-claude-code-session-id": "sess-claude-fx-1",
+      "x-claude-code-prompt-id": "prompt-fx-2",
+      "X-CLAUDE-CODE-REQUEST-CLASS": "compaction"
+    },
+    "body": {"model": "claude-fixture-1", "messages": []},
+    "expect": {"session_id": "sess-claude-fx-1", "turn_key": "prompt-fx-2", "class": "compaction", "sub_id": null, "parent_session": null, "model": "claude-fixture-1", "compaction": true}
+  },
+  {
+    "case": "незнакомый класс",
+    "headers": {
+      "x-claude-code-session-id": "sess-claude-fx-1",
+      "x-claude-code-request-class": "session_title"
+    },
+    "body": {"model": "claude-fixture-3", "messages": []},
+    "expect": {"session_id": "sess-claude-fx-1", "turn_key": null, "class": "session_title", "sub_id": null, "parent_session": null, "model": "claude-fixture-3", "compaction": false}
+  },
+  {
+    "case": "без заголовков класса",
+    "headers": {
+      "x-claude-code-session-id": "sess-claude-fx-2",
+      "x-claude-code-agent-id": "agent-fx-8"
+    },
+    "body": {"messages": []},
+    "expect": {"session_id": "sess-claude-fx-2", "turn_key": null, "class": "subagent", "sub_id": "agent-fx-8", "parent_session": null, "model": null, "compaction": false}
+  }
+]
