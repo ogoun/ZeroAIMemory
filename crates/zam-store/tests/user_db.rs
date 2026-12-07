@@ -219,6 +219,9 @@ const TABLES_0027: [&str; 7] = [
     "works",
 ];
 
+/// Три таблицы миграции 0028 (M9.1): следующая миграция, в сравнении объектов 0027 не участвуют.
+const TABLES_0028: [&str; 3] = ["agent_quota", "model_usage_daily", "session_steps"];
+
 /// Объекты `sqlite_master` (тип, имя, таблица, SQL без лишних пробелов) по порядку.
 fn master(c: &rusqlite::Connection) -> Vec<(String, String, String, String)> {
     let mut st = c
@@ -258,9 +261,9 @@ fn v26_db(name: &str) -> (DataDir, Id, PathBuf) {
     (dd, user, path)
 }
 
-/// M7.3 §6 «Общее»: база версии 26 открывается схемой 0027 — копия `bak-v26`, версия 27, семь
-/// новых таблиц есть, а таблицы, индексы и триггеры прежних таблиц (`sqlite_master`, кроме
-/// новых) не изменились; строки прежних таблиц на месте.
+/// M7.3 §6 «Общее»: база версии 26 открывается схемой 0027 (и следом 0028, M9.1) — копия
+/// `bak-v26`, версия 28, семь новых таблиц есть, а таблицы, индексы и триггеры прежних таблиц
+/// (`sqlite_master`, кроме новых таблиц 0027 и 0028) не изменились; строки прежних таблиц на месте.
 #[tokio::test]
 async fn migrate_v26_to_v27_new_tables_only() {
     let (dd, user, path) = v26_db("mig-v27");
@@ -278,7 +281,7 @@ async fn migrate_v26_to_v27_new_tables_only() {
         })
         .await
         .unwrap();
-    assert_eq!(ver, 27);
+    assert_eq!(ver, 28);
     assert_eq!(ver, zam_store::USER_MIGRATIONS.len() as u32);
     assert!(
         !zam_store::USER_MIGRATIONS[26].rebuild,
@@ -293,7 +296,7 @@ async fn migrate_v26_to_v27_new_tables_only() {
     assert_eq!(tables, TABLES_0027);
     let old: Vec<_> = after
         .iter()
-        .filter(|o| !TABLES_0027.contains(&o.2.as_str()))
+        .filter(|o| !TABLES_0027.contains(&o.2.as_str()) && !TABLES_0028.contains(&o.2.as_str()))
         .cloned()
         .collect();
     assert_eq!(old, before, "объекты прежних таблиц не изменились");

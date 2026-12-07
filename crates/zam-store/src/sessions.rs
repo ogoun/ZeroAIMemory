@@ -32,7 +32,8 @@
 //!   ([`mark_seen_with_tokens`]), хуки с локальным выводом — пачкой через `POST /sessions`
 //!   ([`add_token_counts`]);
 //! - срок хранения — [`gc_sessions`]: сессии без обращений дольше срока удаляются вместе с
-//!   выданным им, учётом и снимком (воркер обслуживания сервера, раз в сутки, 30 дней).
+//!   выданным им, учётом, снимком и шагами посредника памяти (`session_steps`, M9.1 §8.3;
+//!   воркер обслуживания сервера, раз в сутки, 30 дней).
 use std::collections::{HashMap, HashSet};
 
 use jiff::Timestamp;
@@ -941,10 +942,16 @@ pub(crate) fn queue_shown_in(
 }
 
 /// Таблицы с `session_id → sessions(id)` без каскада: [`gc_sessions`] чистит их до сессий.
-const SESSION_CHILDREN: [&str; 3] = ["session_seen", "session_tokens", "session_snapshots"];
+/// `session_steps` — шаги посредника памяти (M9.1 §8.3).
+const SESSION_CHILDREN: [&str; 4] = [
+    "session_steps",
+    "session_seen",
+    "session_tokens",
+    "session_snapshots",
+];
 
-/// Удаляет сессии без обращений с `cutoff` (`last_seen_at < cutoff`) и выданное им (отметки,
-/// учёт, снимок — [`SESSION_CHILDREN`]); число удалённых сессий.
+/// Удаляет сессии без обращений с `cutoff` (`last_seen_at < cutoff`) и выданное им (шаги,
+/// отметки, учёт, снимок — [`SESSION_CHILDREN`]); число удалённых сессий.
 pub async fn gc_sessions(db: &Db, cutoff: Timestamp) -> Result<u64, StoreError> {
     let cutoff = fmt_ts(cutoff);
     db.write(move |t| {

@@ -93,16 +93,30 @@ pub const TABLES_0027: [&str; 7] = [
     "works",
 ];
 
+/// Три таблицы миграции 0028 базы пользователя (M9.1, посредник памяти): только новые.
+pub const TABLES_0028: [&str; 3] = ["agent_quota", "model_usage_daily", "session_steps"];
+
 /// Объекты 0027 базы `db` — `(тип, имя)` таблиц миграции и их индексов (тесты миграций старых
 /// баз сверяют прежние объекты схемы без них; эталон 0027 —
 /// `zam-store/tests/migrate_rebuild.rs::objects_0027`).
 pub async fn objects_0027(db: &zam_store::Db) -> Vec<(String, String)> {
-    db.read(|c| {
+    objects_of(db, &TABLES_0027).await
+}
+
+/// Объекты 0028 базы `db` — как [`objects_0027`] (эталон —
+/// `zam-store/tests/migrate_rebuild.rs::objects_0028`).
+pub async fn objects_0028(db: &zam_store::Db) -> Vec<(String, String)> {
+    objects_of(db, &TABLES_0028).await
+}
+
+/// `(тип, имя)` объектов `sqlite_master` таблиц `tables` базы `db` по порядку.
+async fn objects_of(db: &zam_store::Db, tables: &[&str]) -> Vec<(String, String)> {
+    let list = serde_json::to_string(tables).unwrap();
+    db.read(move |c| {
         let mut st = c.prepare(
             "SELECT type, name FROM sqlite_master WHERE tbl_name IN
                (SELECT value FROM json_each(?1)) ORDER BY type, name",
         )?;
-        let list = serde_json::to_string(&TABLES_0027).unwrap();
         let rows = st
             .query_map([list], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))

@@ -135,6 +135,9 @@ pub const FEATURES: &[&str] = &[
     // task}`, `model_id` и `model_name` у `GET /works/calls`; поля `works.model` и
     // `preprocess.model` убраны (`PATCH` — 400), прежние подключения перенесены при старте
     "local_models",
+    // M9.1 §8.3: посредник памяти — `POST|GET /sessions/{id}/steps`, `POST|GET /usage/models`,
+    // `GET /usage/quota`
+    "memory_proxy",
 ];
 
 /// Версии компонентов, которые узнаются один раз при старте (`AppState::components`).

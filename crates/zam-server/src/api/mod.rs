@@ -25,6 +25,7 @@ pub mod nodes;
 pub mod opened;
 pub mod previews;
 pub mod proposals;
+pub mod proxy_steps;
 pub mod purge;
 pub mod questions;
 pub mod read;
@@ -445,6 +446,19 @@ fn service_routes(cfg: &ServerConfig) -> Router<AppState> {
         )
         // итоги субагентов сессии (M8.8 §6): снимки потомков с `data.subagent`, только чтение
         .route("/api/v1/sessions/{id}/subagents", get(subagents::list))
+        // посредник памяти (M9.1 §8.3): шаги сессии, расход моделей, квота агентов — служебный
+        // учёт, не запись в память: вне `memory_routes`
+        .route(
+            "/api/v1/sessions/{id}/steps",
+            get(proxy_steps::list)
+                .post(proxy_steps::add)
+                .layer(DefaultBodyLimit::max(proxy_steps::STEPS_BODY_MAX)),
+        )
+        .route(
+            "/api/v1/usage/models",
+            get(proxy_steps::usage).post(proxy_steps::add_usage),
+        )
+        .route("/api/v1/usage/quota", get(proxy_steps::quota))
         .route("/api/v1/agent-setup", get(agent_setup::setup))
         .route("/api/v1/agent-guide", get(agent_setup::guide))
         .route(
