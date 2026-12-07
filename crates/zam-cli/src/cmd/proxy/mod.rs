@@ -11,7 +11,7 @@
 //! - [`pipeline`] — поток разбора шагов после передачи: [`history`] — дельта истории, [`step`] —
 //!   шаг сессии с маскировкой и пределами, [`state`] — состояние сессии на диске.
 //! - [`project`] — регистрации сессий (пишет хук `session-start`, читает посредник); [`record`] —
-//!   запись шагов и расхода на сервер zam со спулом на диске.
+//!   запись шагов и расхода на сервер zam со спулом на диске ([`spool`]).
 //! - Посредник работает на потоках, без tokio: холодный старт остальных команд `zam` не меняется.
 //! - Порт — `[proxy] port` в `~/.zeroaimemory/config.toml` ([`crate::locate::home_proxy_port`],
 //!   7811), флаг `--port` сильнее.
@@ -32,6 +32,7 @@ pub mod pipeline;
 pub mod project;
 pub mod record;
 pub mod route;
+pub mod spool;
 pub mod state;
 pub mod step;
 pub mod tap;

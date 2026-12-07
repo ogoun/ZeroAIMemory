@@ -59,8 +59,9 @@
 //! сроке `SNAPSHOT_PUT_START_MS`, и при выключенном снимке; своя метка (сессия снова идёт)
 //! снимается.
 //! M9.1 §5.1: после ответа `/recall` — регистрация сессии у посредника памяти
-//! ([`super::proxy::register_with`]: режимы проекта `hooks.proxy.modes`, сервер ответа; агент не
-//! включён в `agents.json` — ничего), до проверки контрольной группы.
+//! ([`super::proxy::register`]: режимы проекта `hooks.proxy.modes`, сервер ответа, признак
+//! контрольной группы — как у маркера сессии; агент не включён в `agents.json` — ничего), до
+//! проверки контрольной группы.
 //! M8.4 §3: `hooks.preprocess {on, budget_ms}` ответа — в `hooks.json` рядом с `hooks`; при
 //! включённом препроцессинге (и подсказках запроса) хук сверяет срок своего `UserPromptSubmit`
 //! у агента, закреплённый за сессией, и, если срок не вмещает ожидание справки, ставит первой
@@ -627,13 +628,14 @@ fn digest_net(
         Ok(Err(e)) => env.log(&format!("кэш триггеров не обновлён ({})", e.reason())),
         Err(_) => env.log("кэш триггеров: паника"),
     }
-    let v: Value = match recall {
+    let (v, holdout): (Value, bool) = match recall {
         Ok((Ok(v), held)) => {
             // маркер контрольной группы (M6 §12): по метке и по ответу сервера
+            let holdout = held || v["holdout"].as_bool() == Some(true);
             if let Some(id) = session {
-                cache::mark_holdout(env, id, held || v["holdout"].as_bool() == Some(true));
+                cache::mark_holdout(env, id, holdout);
             }
-            v
+            (v, holdout)
         }
         Ok((Err(e), held)) => {
             if let (Some(id), true) = (session, held) {
@@ -667,14 +669,18 @@ fn digest_net(
         server = h;
         preprocess = pre;
     }
-    // регистрация сессии у посредника памяти (M9.1 §5.1): агент не включён — ничего
+    // регистрация сессии у посредника памяти (M9.1 §5.1): агент не включён — ничего; признак
+    // контрольной группы — тот же, что у маркера сессии [решение контроллера M9.1]
     if let Some(id) = session {
-        super::proxy::register_with(
+        super::proxy::register(
             env,
             env.agent,
             id,
-            cache::proxy_modes(&v),
-            Some(client.base().to_string()),
+            super::proxy::Extra {
+                modes: cache::proxy_modes(&v),
+                server: Some(client.base().to_string()),
+                holdout,
+            },
         );
     }
     let now = Settings {

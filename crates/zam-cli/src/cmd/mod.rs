@@ -240,14 +240,25 @@ pub fn connect(c: &Common) -> Result<Ctx, CliError> {
     Ok(ctx)
 }
 
-/// [`connect`] с поиском настроек и `solution.toml` от каталога `cwd`, без сессии агента:
-/// посредник памяти находит сервер корня проекта зарегистрированной сессии (M9.1 §5.3).
+/// [`connect`] с поиском настроек и `solution.toml` от каталога `cwd`, без сессии агента.
 pub fn connect_at(c: &Common, cwd: &std::path::Path) -> Result<Ctx, CliError> {
+    connect_env(c, &zam_env(), cwd, &home_dir())
+}
+
+/// [`connect_at`] с переменными `ZAM_URL`, `ZAM_TOKEN` из `env` вместо окружения процесса и
+/// домашним каталогом `home`: посредник памяти ищет сервер корня проекта без адреса из окружения
+/// `serve` (M9.1 §5.3, [`proxy::record`]).
+pub fn connect_env(
+    c: &Common,
+    env: &[(String, String)],
+    cwd: &std::path::Path,
+    home: &std::path::Path,
+) -> Result<Ctx, CliError> {
     let flags = Flags {
         url: c.url.clone(),
         token: c.token.clone(),
     };
-    let r = locate::resolve(&flags, &zam_env(), cwd, &home_dir()).map_err(CliError::config)?;
+    let r = locate::resolve(&flags, env, cwd, home).map_err(CliError::config)?;
     let url = r.url.ok_or_else(|| CliError::config(NO_URL))?;
     locate::check_url(&url.value).map_err(CliError::config)?;
     let elsewhere = r.other_server_keys;

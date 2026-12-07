@@ -2,17 +2,22 @@
 //! `~/.zeroaimemory/proxy/reg/<hex16>.json` ([`crate::cmd::proxy::project`]) — по ней посредник
 //! узнаёт проект сессии и пишет её шаги на сервер проекта.
 //!
-//! - Пишет `session-start` после ответа `/recall(session_start)`: режимы проекта —
-//!   `hooks.proxy.modes` ответа ([`super::cache::proxy_modes`]), адрес — сервер ответа. Пишет и
-//!   `prompt` ([`ensure_registered`]), если файла регистрации нет (`session-start` не дошёл до
-//!   сервера, посредник включён посреди сессии): режимы — из кэша `hooks.json`.
+//! - Пишет `session-start` после ответа `/recall(session_start)` ([`register`]): режимы проекта —
+//!   `hooks.proxy.modes` ответа ([`super::cache::proxy_modes`]), адрес — сервер ответа, признак
+//!   контрольной группы A/B — как у маркера сессии. Пишет и `prompt` ([`ensure_registered`]), если
+//!   файла регистрации нет (`session-start` не дошёл до сервера, посредник включён посреди
+//!   сессии): режимы — из кэша `hooks.json`, признак — маркер сессии в кэше.
 //! - Каталог вне подключённого проекта (нет `solution.toml`) или агент не включён в `agents.json`
 //!   (нет файла, нет записи, `enabled: false`) — ничего: ни файла, ни строки в журнал. Без
 //!   регистрации посредник пишет только расход (§5.3).
-//! - Сбой (`agents.json` не читается, файл регистрации не записан) — строка в `hooks.log`; хук не
-//!   падает.
-//! - Токена в файле нет: сервер и токен посредник находит по `root` тем же поиском настроек, что и
-//!   CLI.
+//! - `prompt`: файл регистрации есть — ничего; нет — `agents.json`, и только у включённого агента
+//!   — кэш `hooks.json`, маркер и адрес сервера **[решение контроллера M9.1]**: по умолчанию
+//!   посредник выключен, холодный старт хука запроса не растёт (П13).
+//! - Сбой (`agents.json` не читается, файл регистрации не записан) — строка в `hooks.log` (у
+//!   `prompt` сбой чтения `agents.json` — молча: строку пишет `session-start`, а не каждый
+//!   запрос); хук не падает.
+//! - Токена в файле нет: сервер и токен посредник находит по `root` поиском настроек проекта, а
+//!   адрес регистрации лишь сверяет с найденным ([`crate::cmd::proxy::record`]).
 use zam_core::proxy::ProjectModes;
 
 use super::{Agent, Env, cache};
@@ -20,65 +25,83 @@ use crate::cmd::proxy::agents_file::read_agents;
 use crate::cmd::proxy::paths::ProxyPaths;
 use crate::cmd::proxy::project::{Registration, reg_path, write_registration};
 
-/// Записать регистрацию сессии `session_id` агента `agent` с режимами проекта `modes`, если
-/// проект подключён и агент включён в `agents.json` (модуль); адрес сервера — из настроек
-/// проекта.
-pub fn register(env: &Env, agent: Agent, session_id: &str, modes: Option<ProjectModes>) {
-    register_with(env, agent, session_id, modes, env.server_url());
+/// Сведения регистрации сверх сведений проекта.
+#[derive(Debug, Clone, Default)]
+pub struct Extra {
+    /// Режимы проекта (`hooks.proxy.modes`).
+    pub modes: Option<ProjectModes>,
+    /// Адрес сервера (без токена).
+    pub server: Option<String>,
+    /// Сессия в контрольной группе A/B (M6 §12).
+    pub holdout: bool,
 }
 
-/// [`register`] с адресом сервера `server` (у `session-start` — сервер ответа).
-pub fn register_with(
-    env: &Env,
-    agent: Agent,
-    session_id: &str,
-    modes: Option<ProjectModes>,
-    server: Option<String>,
-) {
-    // каталог вне проектов zam — без регистрации: посредник пишет только расход (§5.3)
+/// Записать регистрацию сессии `session_id` агента `agent` со сведениями `extra`, если проект
+/// подключён и агент включён в `agents.json` (модуль).
+pub fn register(env: &Env, agent: Agent, session_id: &str, extra: Extra) {
     let Some(solution) = env.solution.as_ref() else {
         return;
     };
     let paths = ProxyPaths::new(&env.home);
-    let enabled = match read_agents(&paths) {
-        Ok(f) => f.agents.get(agent.name()).is_some_and(|a| a.enabled),
-        Err(e) => {
-            env.log(&format!(
-                "посредник памяти: регистрация сессии пропущена: {e}"
-            ));
-            return;
-        }
+    if enabled(env, &paths, agent, true) {
+        write(env, &paths, agent, session_id, &solution.id, extra);
+    }
+}
+
+/// Регистрация сессии `session_id` агента хука, если проект подключён, файла регистрации нет и
+/// агент включён (хук `prompt`): режимы — из кэша `hooks.json`, адрес — из настроек проекта,
+/// признак контрольной группы — маркер сессии в кэше.
+pub fn ensure_registered(env: &Env, session_id: &str) {
+    let Some(solution) = env.solution.as_ref() else {
+        return;
     };
-    if !enabled {
+    let paths = ProxyPaths::new(&env.home);
+    if reg_path(&paths, env.agent.name(), session_id).exists()
+        || !enabled(env, &paths, env.agent, false)
+    {
         return;
     }
+    let extra = Extra {
+        modes: cache::read_proxy_modes(env),
+        server: env.server_url(),
+        holdout: cache::is_holdout(env, session_id),
+    };
+    write(env, &paths, env.agent, session_id, &solution.id, extra);
+}
+
+/// Агент `agent` включён в `agents.json`; сбой чтения — `false` и строка в `hooks.log`, если
+/// `loud`.
+fn enabled(env: &Env, paths: &ProxyPaths, agent: Agent, loud: bool) -> bool {
+    match read_agents(paths) {
+        Ok(f) => f.agents.get(agent.name()).is_some_and(|a| a.enabled),
+        Err(e) => {
+            if loud {
+                env.log(&format!(
+                    "посредник памяти: регистрация сессии пропущена: {e}"
+                ));
+            }
+            false
+        }
+    }
+}
+
+/// Файл регистрации; сбой — строка в `hooks.log`.
+fn write(env: &Env, paths: &ProxyPaths, agent: Agent, session_id: &str, solution: &str, x: Extra) {
     let r = Registration {
         agent: agent.name().to_string(),
         session_id: session_id.to_string(),
         cwd: env.cwd.to_string_lossy().into_owned(),
         root: env.root.to_string_lossy().into_owned(),
-        solution: Some(solution.id.clone()),
-        server,
-        modes,
+        solution: Some(solution.to_string()),
+        server: x.server,
+        modes: x.modes,
+        holdout: x.holdout,
         at: cache::now_rfc3339(),
     };
-    if let Err(e) = write_registration(&paths, &r) {
+    if let Err(e) = write_registration(paths, &r) {
         env.log(&format!(
             "посредник памяти: регистрация сессии не записана ({:?})",
             e.kind()
         ));
     }
-}
-
-/// Регистрация сессии `session_id` агента хука, если её файла нет (хук `prompt`): режимы — из
-/// кэша `hooks.json`. Файл есть — ничего (без чтения `agents.json`).
-pub fn ensure_registered(env: &Env, session_id: &str) {
-    if env.solution.is_none() {
-        return;
-    }
-    let paths = ProxyPaths::new(&env.home);
-    if reg_path(&paths, env.agent.name(), session_id).exists() {
-        return;
-    }
-    register(env, env.agent, session_id, cache::read_proxy_modes(env));
 }

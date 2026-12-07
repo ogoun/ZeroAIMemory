@@ -1,12 +1,22 @@
 //! Запись шагов и расхода на сервер zam (M9.1 §5.3, §8.2, §12): получатель итогов потока разбора
-//! ([`sink`]) и поток записи ([`spawn_recorder`]) со спулом на диске.
+//! ([`sink`]) и поток записи ([`spawn_recorder`]) со спулом на диске ([`super::spool`]).
 //!
 //! - **Что пишется.** Шаг сессии с регистрацией ([`super::project`]) — [`Record::Step`]: пачками
-//!   `POST /sessions/{id}/steps` на сервер проекта; адрес и токен — поиском настроек от `root`
-//!   регистрации ([`crate::cmd::connect_at`]). Сессия без регистрации и запрос без id сессии
-//!   (решение контроллера M9.1) — [`Record::Usage`]: только числа расхода (агент, модель, класс,
-//!   usage, `errors` при статусе от 400, день UTC по началу шага), `POST /usage/models` на сервер
-//!   по умолчанию — поиском настроек от домашнего каталога, «вне проекта».
+//!   `POST /sessions/{id}/steps` на сервер проекта. Сессия без регистрации, запрос без id сессии
+//!   (решение контроллера M9.1) и id, который сервер не примет (пустой, длиннее
+//!   [`NAME_MAX`] символов, с управляющими символами, зарезервированный), — [`Record::Usage`]:
+//!   только числа расхода (агент, модель, класс, usage, `errors` при статусе от 400, день UTC по
+//!   началу шага), `POST /usage/models` на сервер по умолчанию — настройками домашнего каталога,
+//!   «вне проекта». Имя модели до отправки — без управляющих символов, не длиннее [`NAME_MAX`]
+//!   символов (решение контроллера M9.1): иначе сервер отказывает всей пачке.
+//! - **Сервер записи** (решение контроллера M9.1). Адрес — поиском настроек проекта от `root`
+//!   регистрации (файлы `CLAUDE.md`/`AGENTS.md` вверх от корня, `~/.zeroaimemory/config.toml`)
+//!   **без** `ZAM_URL` окружения `serve`: посредник запущен из окружения одного агента, а пишет
+//!   сессии всех проектов. Пара `ZAM_URL` + `ZAM_TOKEN` окружения — только для сервера с адресом,
+//!   равным `ZAM_URL` после нормализации ([`normalize_url`]): токен окружения на другой адрес не
+//!   уходит. Адрес сессии (`server` регистрации, у строки спула — её `server`) после нормализации
+//!   (хвостовой `/`, регистр схемы и хоста) не равен найденному — записи не отправляются
+//!   (`dropped`), строка в журнал одна на корень. Сервер и токен корня помнятся [`TARGET_TTL`].
 //! - **Пачки.** Шаги — по сессии, до `batch_max` (64) шагов и [`BATCH_BYTES`] байт тела **[решение
 //!   исполнителя M9.1]** (сервер принимает до 16 МиБ, а 413 — окончательный отказ) или раз в
 //!   `flush_every` (2 с). Расход — суммами по (день, агент, модель, класс) раз в `flush_every`.
@@ -14,7 +24,7 @@
 //!   пачки сервер не прибавляет второй раз (решение контроллера M9.1).
 //! - **К серверу zam — напрямую** (решение контроллера M9.1): клиент [`crate::client`] собран с
 //!   `proxy(None)` — прокси агентов и окружения посредника запись не касаются. Повторов внутри
-//!   клиента нет ([`Retry::Off`]): повторяет спул. Сервер и токен корня помнятся [`TARGET_TTL`].
+//!   клиента нет ([`Retry::Off`]): повторяет спул.
 //! - **Признак сервера.** Перед первой отправкой на сервер — `GET /health`: нужен признак
 //!   `memory_proxy` (кэш [`FEATURE_TTL`], 10 мин). Нет признака — записи на этот сервер
 //!   отбрасываются, одна строка в журнал на сервер.
@@ -25,20 +35,24 @@
 //!     одна на сессию; отправки без `solution` нет;
 //!   - прочие ответы 4xx (400, 403, 404, 413, 422; так же 401, 405, 415 **[решение исполнителя
 //!     M9.1]**) — окончательный отказ: без повтора и без спула, строка в журнал со статусом и
-//!     `detail` (обрезан, значения в кавычках скрыты), без текстов шага; счётчик `rejected`;
+//!     `detail` (обрезан, значения в кавычках скрыты), без текстов шага — одна на пару (сессия, а
+//!     у расхода — сервер; статус), как у 409; счётчик `rejected`;
+//!   - ответ сервера — успех, окончательный отказ или 409 — снимает паузу сервера;
 //!   - ответ шагов с `renumbered > 0` — строка в журнал; `warnings: ["secrets_masked"]` — строка
 //!     предупреждения; обе без текстов.
-//! - **Спул** `spool/`: шаги — `<hex16>.jsonl`, строка на шаг (время, сессия, агент, корень,
-//!   решение, шаг); расход — `usage.jsonl`, строка на пачку с её `batch_id`. Пока у сессии есть
-//!   файл спула, её новые шаги дописываются туда же: порядок номеров сохраняется. Досылка — при
-//!   запуске и по окончании паузы сервера. Пачка расхода старше [`USAGE_KEEP`] (7 дней — столько
-//!   сервер помнит ключи) при досылке отбрасывается со строкой в журнал. Сверх `spool_max`
-//!   (64 МиБ) удаляются старейшие строки: файлы — по времени первой строки; счётчик `dropped`.
-//!   Строка, которая не разбирается, отбрасывается.
+//! - **Спул** `spool/` ([`super::spool`]): шаги — `<hex16>.jsonl`, строка на шаг (время, сессия,
+//!   агент, корень, решение, сервер, шаг); расход — `usage.jsonl`, строка на пачку с её
+//!   `batch_id` и сервером. Досылка — только на сервер строки. Пока у сессии есть файл спула, её
+//!   новые шаги дописываются туда же: порядок номеров сохраняется. Досылка — при запуске и по
+//!   окончании паузы сервера. Пачка расхода старше [`USAGE_KEEP`] (7 дней — столько сервер
+//!   помнит ключи) при досылке отбрасывается со строкой в журнал. Предел `spool_max` (64 МиБ)
+//!   соблюдается до записи: старейшие строки удаляются раньше, чем дописываются новые; счётчик
+//!   `dropped`. Строка, которая не разбирается, отбрасывается.
 //! - **Диск полон** (сбой записи спула): запись выключается до перезапуска `serve`, одна строка в
 //!   журнал, `recording: false`; передача агентам идёт как прежде.
-//! - **Закрытие** — очередь закрыта (поток разбора остановлен): несобранные пачки отправляются или
-//!   ложатся в спул, затем поток выходит ([`RecordStats::finished`]).
+//! - **Закрытие** — очередь закрыта (поток разбора остановлен): несобранные пачки ложатся в спул
+//!   без отправки (решение контроллера M9.1) — закрытие `serve` не ждёт сеть; досылка — при
+//!   следующем запуске. Затем поток выходит ([`RecordStats::finished`]).
 //! - **Счётчики** [`RecordStats`] — в `/_zam/status` объектом `record` (`recording`, `sent`,
 //!   `dropped`, `rejected`, `spool_bytes`, `last_error`) **[решение исполнителя M9.1]**: ключ
 //!   `rejected` верхнего уровня уже занят отказами 503 приёма. `sent`, `dropped`, `rejected` —
@@ -47,7 +61,7 @@
 //!   ([`super::step`]).
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
-use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader};
 use std::ops::Range;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
@@ -55,7 +69,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -65,9 +79,11 @@ use super::log::log;
 use super::paths::{ProxyPaths, hex16};
 use super::pipeline::{PipelineOut, step_line};
 use super::project::{Projects, Registration};
+use super::spool::{Spool, line_records, trim_eol, unix_now};
 use crate::client::{CliError, Client, Retry, read_json};
-use crate::cmd::hook::cache::{now_rfc3339, private_options};
+use crate::cmd::hook::cache::now_rfc3339;
 use crate::cmd::hook::encode_segment;
+use crate::locate::{Flags, URL_ENV, normalize_url};
 
 /// Предел спула по умолчанию, байт (§8.2).
 pub const SPOOL_MAX: u64 = 64 * 1024 * 1024;
@@ -91,6 +107,11 @@ const USAGE_ROWS_MAX: usize = 256;
 const USAGE_STEM: &str = "usage";
 /// Предел текста сбоя в журнале и `last_error`, символов.
 const DETAIL_MAX: usize = 160;
+/// Предел имени модели и id сессии на сервере, символов (`zam_store`: `NAME_MAX_CHARS`,
+/// `SESSION_ID_MAX_CHARS`).
+pub const NAME_MAX: usize = 128;
+/// Id сессии, занятые путями REST сервера (`zam_store::RESERVED_SESSION_IDS`).
+const RESERVED_SESSION_IDS: [&str; 1] = ["unattributed"];
 /// Наименьший промежуток между строками журнала о переполнении спула.
 const TRIM_LOG_EVERY: Duration = Duration::from_secs(600);
 /// Пределы шага ожидания очереди.
@@ -164,7 +185,8 @@ pub struct RecordStats {
     pub recording: AtomicBool,
     /// Принято сервером: шагов и строк расхода.
     pub sent: AtomicU64,
-    /// Отброшено у себя: переполнение спула, сервер без признака или без настроек, сбой записи.
+    /// Отброшено у себя: переполнение спула, сервер без признака, без настроек или не сервер
+    /// сессии, сбой записи.
     pub dropped: AtomicU64,
     /// Окончательный отказ сервера (4xx, сессия другого решения).
     pub rejected: AtomicU64,
@@ -172,7 +194,7 @@ pub struct RecordStats {
     pub spool_bytes: AtomicU64,
     /// Последний сбой отправки (без текстов шагов).
     pub last_error: Mutex<Option<String>>,
-    /// Поток записи вышел (несобранное отправлено или в спуле).
+    /// Поток записи вышел (несобранное в спуле).
     pub finished: AtomicBool,
 }
 
@@ -234,13 +256,31 @@ fn day_of(at: &str) -> String {
     }
 }
 
-/// Строка расхода шага (§5.3): агент, модель, класс, usage, один запрос, ошибка при статусе от
-/// 400; день UTC по началу шага.
+/// Имя модели для сервера (решение контроллера M9.1): без управляющих символов, первые
+/// [`NAME_MAX`] символов — сервер иначе отказывает всей пачке (400).
+fn clean_name(s: &str) -> String {
+    s.chars()
+        .filter(|c| !c.is_control())
+        .take(NAME_MAX)
+        .collect()
+}
+
+/// Id сессии, который сервер примет: непустой, до [`NAME_MAX`] символов, без управляющих, не
+/// из [`RESERVED_SESSION_IDS`] (как `zam_store::check_session_id`).
+fn session_ok(id: &str) -> bool {
+    !id.trim().is_empty()
+        && id.chars().count() <= NAME_MAX
+        && !id.chars().any(char::is_control)
+        && !RESERVED_SESSION_IDS.contains(&id.trim())
+}
+
+/// Строка расхода шага (§5.3): агент, модель ([`clean_name`]), класс, usage, один запрос,
+/// ошибка при статусе от 400; день UTC по началу шага.
 pub fn usage_row(step: &Step) -> UsageRow {
     UsageRow {
         day: day_of(&step.started_at),
         agent: step.agent.clone(),
-        model: step.model.clone().unwrap_or_default(),
+        model: clean_name(step.model.as_deref().unwrap_or("")),
         class: step.class.clone(),
         requests: 1,
         errors: u64::from(step.status >= 400),
@@ -248,20 +288,29 @@ pub fn usage_row(step: &Step) -> UsageRow {
     }
 }
 
-/// Запись по итогу разбора: шаг сессии с регистрацией — [`Record::Step`]; без регистрации или
-/// без id сессии (`session_hex` пустой) — [`Record::Usage`].
+/// Запись по итогу разбора: шаг сессии с регистрацией и id, который сервер примет
+/// ([`session_ok`]), — [`Record::Step`] с моделью [`clean_name`]; иначе — [`Record::Usage`].
 pub fn to_record(projects: &Projects, out: PipelineOut) -> Record {
-    let reg = if out.session_hex.is_empty() {
-        None
-    } else {
-        projects.lookup_for(&out.info)
-    };
-    match (reg, out.info.session_id) {
-        (Some(reg), Some(session_id)) => Record::Step {
-            reg,
-            session_id,
-            step: out.step,
-        },
+    let id = out
+        .info
+        .session_id
+        .as_deref()
+        .filter(|id| !out.session_hex.is_empty() && session_ok(id));
+    let reg = id.and_then(|_| projects.lookup_for(&out.info));
+    match (reg, id) {
+        (Some(reg), Some(id)) => {
+            let mut step = out.step;
+            step.model = step
+                .model
+                .as_deref()
+                .map(clean_name)
+                .filter(|m| !m.is_empty());
+            Record::Step {
+                reg,
+                session_id: id.to_string(),
+                step,
+            }
+        }
         _ => Record::Usage {
             row: usage_row(&out.step),
         },
@@ -298,10 +347,22 @@ struct Target {
 /// Поиск сервера и токена по корню проекта.
 type Connect = Box<dyn FnMut(&Path) -> Result<Target, String> + Send>;
 
-/// Сервер и токен корня `root` — как у CLI ([`crate::cmd::connect_at`]); без повторов и без
-/// сессии агента. Сбой — текст для журнала.
-fn connect_root(root: &Path) -> Result<Target, String> {
-    let ctx = crate::cmd::connect_at(&crate::cmd::Common::default(), root).map_err(|e| e.msg)?;
+/// Сервер и токен корня `root` (модуль, решение контроллера M9.1): адрес — настройками проекта
+/// от `root` и домашнего каталога `home` без окружения; пара `ZAM_URL` + `ZAM_TOKEN` из `env`
+/// (окружение `serve`) — только если `ZAM_URL` после нормализации — этот адрес. Без повторов и
+/// без сессии агента. Сбой — текст для журнала.
+fn connect_root(root: &Path, env: &[(String, String)], home: &Path) -> Result<Target, String> {
+    let own = crate::locate::resolve(&Flags::default(), &[], root, home)?;
+    let same = |u: &str| {
+        env.iter()
+            .any(|(k, v)| k == URL_ENV && normalize_url(v) == u)
+    };
+    let pair: &[(String, String)] = match own.url {
+        Some(u) if same(&u.value) => env,
+        _ => &[],
+    };
+    let common = crate::cmd::Common::default();
+    let ctx = crate::cmd::connect_env(&common, pair, root, home).map_err(|e| e.msg)?;
     let mut client = ctx.client;
     client.set_retry(Retry::Off);
     client.set_session(None);
@@ -312,14 +373,17 @@ fn connect_root(root: &Path) -> Result<Target, String> {
 }
 
 /// Запустить поток записи (модуль): записи — в возвращённую очередь; поток выходит, когда все её
-/// отправители удалены.
+/// отправители удалены. `home` — домашний каталог: настройки серверов и корень расхода.
 pub fn spawn_recorder(
     paths: ProxyPaths,
     home: PathBuf,
     opts: RecorderOpts,
     stats: Arc<RecordStats>,
 ) -> Sender<Record> {
-    spawn_with(paths, home, opts, stats, Box::new(connect_root)).0
+    let env = crate::cmd::zam_env();
+    let h = home.clone();
+    let connect: Connect = Box::new(move |root: &Path| connect_root(root, &env, &h));
+    spawn_with(paths, home, opts, stats, connect).0
 }
 
 /// [`spawn_recorder`] с поиском сервера `connect`; поток — для тестов.
@@ -377,14 +441,20 @@ enum Sent {
     Ok(Value),
     /// Повтор позже: сеть, 5xx, 429 или пауза сервера.
     Retry,
-    /// Окончательный отказ.
-    Final { status: u16, detail: String },
-    /// 409: сессия другого решения.
-    Conflict,
+    /// Окончательный отказ сервера `base`.
+    Final {
+        base: String,
+        status: u16,
+        detail: String,
+    },
+    /// 409 сервера `base`: сессия другого решения.
+    Conflict { base: String },
     /// У сервера нет признака `memory_proxy`.
     NoFeature,
     /// Сервер для корня не найден.
     NoConfig,
+    /// Сервер настроек корня — не сервер сессии или строки спула.
+    Mismatch,
 }
 
 /// Что делать с остатком после пачки.
@@ -408,6 +478,24 @@ struct Pending {
     since: Instant,
 }
 
+/// Куда пачка шагов: сессия, её корень, решение и сервер.
+struct Dest<'a> {
+    hex: &'a str,
+    root: &'a str,
+    agent: &'a str,
+    session_id: &'a str,
+    solution: Option<&'a str>,
+    /// Сервер сессии; `None` — без сверки с сервером настроек корня.
+    server: Option<&'a str>,
+}
+
+/// Корень, решение и сервер пачки сессии.
+struct Route {
+    root: String,
+    solution: Option<String>,
+    server: Option<String>,
+}
+
 /// Строка спула шага (запись).
 #[derive(Serialize)]
 struct SpoolStepOut<'a> {
@@ -416,6 +504,7 @@ struct SpoolStepOut<'a> {
     agent: &'a str,
     root: &'a str,
     solution: Option<&'a str>,
+    server: Option<&'a str>,
     step: &'a Step,
 }
 
@@ -427,6 +516,8 @@ struct SpoolStepIn {
     root: String,
     #[serde(default)]
     solution: Option<String>,
+    #[serde(default)]
+    server: Option<String>,
     step: Step,
 }
 
@@ -434,238 +525,10 @@ struct SpoolStepIn {
 #[derive(Serialize, Deserialize)]
 struct SpoolUsage {
     t: u64,
+    /// Сервер, на который пачка досылается; `None` — сервер по умолчанию без сверки.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    server: Option<String>,
     batch: UsageBatch,
-}
-
-/// Время строки спула.
-#[derive(Deserialize)]
-struct LineT {
-    #[serde(default)]
-    t: u64,
-}
-
-/// Секунды UNIX сейчас.
-fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
-}
-
-/// Строка без перевода строки в конце.
-fn trim_eol(line: &[u8]) -> &[u8] {
-    let line = line.strip_suffix(b"\n").unwrap_or(line);
-    line.strip_suffix(b"\r").unwrap_or(line)
-}
-
-/// Время первой строки файла спула; нет или не разбирается — 0 (удаляется первой).
-fn first_line_t(path: &Path) -> u64 {
-    let Ok(f) = File::open(path) else {
-        return 0;
-    };
-    let mut line = Vec::new();
-    if BufReader::new(f).read_until(b'\n', &mut line).is_err() {
-        return 0;
-    }
-    serde_json::from_slice::<LineT>(trim_eol(&line)).map_or(0, |l| l.t)
-}
-
-/// Записей в строке спула: у пачки расхода — её строки, у шага и неразобранной строки — одна.
-fn line_records(line: &[u8]) -> u64 {
-    serde_json::from_slice::<Value>(trim_eol(line))
-        .ok()
-        .and_then(|v| v["batch"]["rows"].as_array().map(|a| a.len() as u64))
-        .unwrap_or(1)
-}
-
-/// Открытие файла спула для дописывания (на Unix — права 0600).
-fn append_options() -> std::fs::OpenOptions {
-    let mut o = std::fs::OpenOptions::new();
-    o.append(true).create(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        o.mode(0o600);
-    }
-    o
-}
-
-/// Файл спула в оглавлении.
-struct SpoolFile {
-    bytes: u64,
-    /// Время первой строки (порядок удаления при переполнении).
-    first_t: u64,
-}
-
-/// Спул `spool/`: оглавление файлов и их объём.
-struct Spool {
-    dir: PathBuf,
-    files: BTreeMap<String, SpoolFile>,
-    total: u64,
-}
-
-impl Spool {
-    /// Оглавление каталога `dir`: файлы `*.jsonl`; пустые и временные `.*.tmp` удаляются.
-    fn open(dir: PathBuf) -> Spool {
-        let mut s = Spool {
-            dir,
-            files: BTreeMap::new(),
-            total: 0,
-        };
-        let Ok(rd) = std::fs::read_dir(&s.dir) else {
-            return s;
-        };
-        for e in rd.flatten() {
-            let name = e.file_name().to_string_lossy().into_owned();
-            let path = e.path();
-            if name.starts_with('.') && name.ends_with(".tmp") {
-                let _ = std::fs::remove_file(&path);
-                continue;
-            }
-            let Some(stem) = name.strip_suffix(".jsonl") else {
-                continue;
-            };
-            let Some(len) = e.metadata().ok().filter(|m| m.is_file()).map(|m| m.len()) else {
-                continue;
-            };
-            if len == 0 {
-                let _ = std::fs::remove_file(&path);
-                continue;
-            }
-            s.set(stem, len, first_line_t(&path));
-        }
-        s
-    }
-
-    fn path(&self, stem: &str) -> PathBuf {
-        self.dir.join(format!("{stem}.jsonl"))
-    }
-
-    fn has(&self, stem: &str) -> bool {
-        self.files.contains_key(stem)
-    }
-
-    fn is_empty(&self) -> bool {
-        self.files.is_empty()
-    }
-
-    /// Файлы по времени первой строки.
-    fn by_age(&self) -> Vec<String> {
-        let mut v: Vec<(&String, u64)> = self.files.iter().map(|(k, f)| (k, f.first_t)).collect();
-        v.sort_by_key(|(_, t)| *t);
-        v.into_iter().map(|(k, _)| k.clone()).collect()
-    }
-
-    fn set(&mut self, stem: &str, bytes: u64, first_t: u64) {
-        self.forget(stem);
-        self.total += bytes;
-        self.files
-            .insert(stem.to_string(), SpoolFile { bytes, first_t });
-    }
-
-    fn forget(&mut self, stem: &str) {
-        if let Some(f) = self.files.remove(stem) {
-            self.total = self.total.saturating_sub(f.bytes);
-        }
-    }
-
-    /// Дописать строки `lines` (время `t`) в файл `stem` (каталог создаётся).
-    fn append(&mut self, stem: &str, lines: &[String], t: u64) -> std::io::Result<()> {
-        std::fs::create_dir_all(&self.dir)?;
-        let mut buf = Vec::new();
-        for l in lines {
-            buf.extend_from_slice(l.as_bytes());
-            buf.push(b'\n');
-        }
-        append_options().open(self.path(stem))?.write_all(&buf)?;
-        let n = buf.len() as u64;
-        let f = self.files.entry(stem.to_string()).or_insert(SpoolFile {
-            bytes: 0,
-            first_t: t,
-        });
-        f.bytes += n;
-        self.total += n;
-        Ok(())
-    }
-
-    /// Убрать из файла `stem` первые `from` байт (целые строки): остаток — новым файлом рядом и
-    /// переименованием; всё — файл удаляется.
-    fn cut_head(&mut self, stem: &str, from: u64) -> std::io::Result<()> {
-        let path = self.path(stem);
-        let len = match std::fs::metadata(&path) {
-            Ok(m) => m.len(),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                self.forget(stem);
-                return Ok(());
-            }
-            Err(e) => return Err(e),
-        };
-        if from >= len {
-            self.forget(stem);
-            return match std::fs::remove_file(&path) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-                _ => Ok(()),
-            };
-        }
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.subsec_nanos());
-        let tmp = self
-            .dir
-            .join(format!(".{stem}.jsonl.{}.{nanos}.tmp", std::process::id()));
-        let copied = (|| {
-            let mut src = File::open(&path)?;
-            src.seek(SeekFrom::Start(from))?;
-            let mut dst = private_options().open(&tmp)?;
-            std::io::copy(&mut src, &mut dst)?;
-            dst.flush()
-        })();
-        let moved = copied.and_then(|()| zam_core::fsx::rename_over(&tmp, &path));
-        if moved.is_err() {
-            let _ = std::fs::remove_file(&tmp);
-            return moved;
-        }
-        self.set(stem, len - from, first_line_t(&path));
-        Ok(())
-    }
-
-    /// Сверх `max` байт — старейшие строки (файлы по времени первой строки); итог — число
-    /// отброшенных записей ([`line_records`]).
-    fn trim(&mut self, max: u64) -> u64 {
-        let mut dropped = 0;
-        while self.total > max {
-            let Some(stem) = self.by_age().into_iter().next() else {
-                break;
-            };
-            let need = self.total - max;
-            let path = self.path(&stem);
-            let head = (|| -> std::io::Result<(u64, u64)> {
-                let mut r = BufReader::new(File::open(&path)?);
-                let (mut cut, mut records) = (0u64, 0u64);
-                let mut line = Vec::new();
-                while cut < need {
-                    line.clear();
-                    let n = r.read_until(b'\n', &mut line)?;
-                    if n == 0 {
-                        break;
-                    }
-                    cut += n as u64;
-                    records += line_records(&line);
-                }
-                Ok((cut, records))
-            })();
-            match head {
-                Ok((cut, records)) if self.cut_head(&stem, cut).is_ok() => dropped += records,
-                // файл не читается или не переписывается — удаляется целиком (оглавление в любом
-                // случае его забывает: цикл не крутится на месте)
-                other => {
-                    let _ = std::fs::remove_file(&path);
-                    self.forget(&stem);
-                    dropped += other.map_or(1, |(_, r)| r.max(1));
-                }
-            }
-        }
-        dropped
-    }
 }
 
 /// Поток записи (модуль).
@@ -679,6 +542,8 @@ struct Recorder {
     targets: HashMap<PathBuf, (Instant, Result<Arc<Target>, String>)>,
     /// Корни без сервера, о которых уже строка в журнале.
     no_config: HashSet<PathBuf>,
+    /// Корни, у которых сервер сессии не совпал с сервером настроек (строка в журнале — одна).
+    mismatch: HashSet<PathBuf>,
     /// Серверы по адресу.
     servers: HashMap<String, Server>,
     /// Несобранные пачки шагов по `hex16` сессии.
@@ -688,6 +553,8 @@ struct Recorder {
     usage_since: Option<Instant>,
     /// Сессии с отказом 409 (решение контроллера M9.1).
     conflicts: HashSet<String>,
+    /// Пары (сессия или сервер расхода, статус) окончательного отказа со строкой в журнале.
+    refused: HashSet<(String, u16)>,
     spool: Spool,
     /// Досылка спула не раньше.
     next_resend: Option<Instant>,
@@ -715,11 +582,13 @@ impl Recorder {
             connect,
             targets: HashMap::new(),
             no_config: HashSet::new(),
+            mismatch: HashSet::new(),
             servers: HashMap::new(),
             pending: BTreeMap::new(),
             usage: BTreeMap::new(),
             usage_since: None,
             conflicts: HashSet::new(),
+            refused: HashSet::new(),
             next_resend: None,
             spool,
             trim_logged: None,
@@ -736,7 +605,7 @@ impl Recorder {
     }
 
     /// Цикл: записи из очереди, по шагу — отправка созревших пачек и досылка; очередь закрыта —
-    /// несобранное отправляется или ложится в спул.
+    /// несобранное в спул без отправки ([`Recorder::park`]).
     fn run(&mut self, rx: &Receiver<Record>) {
         let tick = (self.opts.flush_every / 4).clamp(TICK_MIN, TICK_MAX);
         loop {
@@ -748,11 +617,7 @@ impl Recorder {
             self.tick(Instant::now());
         }
         if self.recording {
-            let all: Vec<String> = self.pending.keys().cloned().collect();
-            for hex in all {
-                self.flush_session(&hex);
-            }
-            self.flush_usage();
+            self.park();
         }
     }
 
@@ -842,11 +707,28 @@ impl Recorder {
         }
     }
 
+    /// Закрытие (решение контроллера M9.1): несобранные пачки шагов и расхода — в спул без
+    /// отправки; досылка — при следующем запуске.
+    fn park(&mut self) {
+        let all: Vec<String> = self.pending.keys().cloned().collect();
+        for hex in all {
+            if let Some(p) = self.pending.remove(&hex) {
+                let r = self.route(&p.reg);
+                let d = dest(&hex, &p, &r);
+                self.spool_steps(&d, &p.steps);
+            }
+        }
+        if let Some(batch) = self.take_usage() {
+            self.spool_usage(batch);
+        }
+    }
+
     fn server(&mut self, base: &str) -> &mut Server {
         self.servers.entry(base.to_string()).or_default()
     }
 
-    /// Сервер и решение корня `root` (помнятся [`TARGET_TTL`]).
+    /// Сервер и решение корня `root` (помнятся [`TARGET_TTL`]); поиск — по настройкам, без
+    /// сети.
     fn target(&mut self, root: &Path, now: Instant) -> Result<Arc<Target>, String> {
         if let Some((t, r)) = self.targets.get(root)
             && now.duration_since(*t) < TARGET_TTL
@@ -859,6 +741,31 @@ impl Recorder {
         }
         self.targets.insert(root.to_path_buf(), (now, r.clone()));
         r
+    }
+
+    /// Адрес сервера корня `root`; не найден — `None`.
+    fn target_base(&mut self, root: &Path) -> Option<String> {
+        self.target(root, Instant::now())
+            .ok()
+            .map(|t| t.client.base().to_string())
+    }
+
+    /// Корень, решение и сервер пачки сессии с регистрацией `reg`: решение — регистрации, нет
+    /// его там — `solution.toml` корня; сервер — регистрации, нет его там — сервер настроек
+    /// корня (строка спула досылается только на него).
+    fn route(&mut self, reg: &Registration) -> Route {
+        let root = PathBuf::from(&reg.root);
+        let solution = reg.solution.clone().or_else(|| {
+            self.target(&root, Instant::now())
+                .ok()
+                .and_then(|t| t.solution.clone())
+        });
+        let server = reg.server.clone().or_else(|| self.target_base(&root));
+        Route {
+            root: reg.root.clone(),
+            solution,
+            server,
+        }
     }
 
     /// Пауза сервера `base` после сбоя `e`: 2 с, дальше вдвое до `backoff_max`.
@@ -886,7 +793,7 @@ impl Recorder {
         self.stats.set_error(why);
     }
 
-    /// Сервер `base` ответил: паузы больше нет.
+    /// Сервер `base` ответил (успех или окончательный отказ): паузы больше нет.
     fn resume(&mut self, base: &str) {
         let s = self.server(base);
         if !s.pause.is_zero() {
@@ -899,8 +806,9 @@ impl Recorder {
         }
     }
 
-    /// Отправка `body` на путь `path` сервера корня `root`: признак сервера, пауза, исход.
-    fn post(&mut self, root: &Path, path: &str, body: &Value) -> Sent {
+    /// Отправка `body` на путь `path` сервера корня `root`: сверка с сервером сессии `server`,
+    /// признак сервера, пауза, исход.
+    fn post(&mut self, root: &Path, server: Option<&str>, path: &str, body: &Value) -> Sent {
         let now = Instant::now();
         let target = match self.target(root, now) {
             Ok(t) => t,
@@ -920,6 +828,22 @@ impl Recorder {
             }
         };
         let base = target.client.base().to_string();
+        if let Some(want) = server
+            && normalize_url(want) != normalize_url(&base)
+        {
+            if self.mismatch.insert(root.to_path_buf()) {
+                log(
+                    &self.paths,
+                    &format!(
+                        "сервер сессии {} — не сервер настроек {base} для {}: записи сессий \
+                         этого корня с другим сервером не отправляются",
+                        clean(want),
+                        root.display()
+                    ),
+                );
+            }
+            return Sent::Mismatch;
+        }
         let (paused, known) = {
             let s = self.server(&base);
             let known = s
@@ -971,12 +895,20 @@ impl Recorder {
                 self.resume(&base);
                 Sent::Ok(read_json(resp).unwrap_or(Value::Null))
             }
+            // ответ сервера — не сбой связи: пауза снимается, как после успеха
             Err(e) => match e.http_status() {
-                Some(409) => Sent::Conflict,
-                Some(status) if !retryable(&e) => Sent::Final {
-                    status,
-                    detail: detail_of(&e),
-                },
+                Some(409) => {
+                    self.resume(&base);
+                    Sent::Conflict { base }
+                }
+                Some(status) if !retryable(&e) => {
+                    self.resume(&base);
+                    Sent::Final {
+                        base,
+                        status,
+                        detail: detail_of(&e),
+                    }
+                }
                 _ => {
                     self.pause(&base, &e, now);
                     Sent::Retry
@@ -985,47 +917,42 @@ impl Recorder {
         }
     }
 
-    /// Пачка шагов `steps` сессии `session_id` (`hex`) на сервер корня `root`: исход учтён в
-    /// счётчиках и журнале. `from_spool` — пачка из спула: сервер не найден — остаток ждёт в
-    /// спуле, а не отбрасывается.
-    #[allow(clippy::too_many_arguments)]
-    fn deliver_steps<S: Serialize>(
-        &mut self,
-        hex: &str,
-        root: &Path,
-        agent: &str,
-        session_id: &str,
-        solution: Option<&str>,
-        steps: &[S],
-        from_spool: bool,
-    ) -> Flow {
-        let n = steps.len();
+    /// Окончательный отказ `status` для `key` (сессия или сервер расхода): строка `line` в журнал
+    /// — только первая на пару (`key`, `status`).
+    fn refuse(&mut self, key: &str, status: u16, detail: &str, line: String) {
+        if self.refused.insert((key.to_string(), status)) {
+            log(&self.paths, &line);
+        }
+        self.stats.set_error(format!("HTTP {status}: {detail}"));
+    }
+
+    /// Пачка шагов `steps` сессии `d` на сервер её корня: исход учтён в счётчиках и журнале.
+    /// `from_spool` — пачка из спула: сервер не найден — остаток ждёт в спуле, а не отбрасывается.
+    fn deliver_steps<S: Serialize>(&mut self, d: &Dest<'_>, steps: &[S], from_spool: bool) -> Flow {
+        let (hex, n) = (d.hex, steps.len());
         if self.conflicts.contains(hex) {
             add(&self.stats.rejected, n);
             return Flow::Next;
         }
-        let body = json!({"agent": agent, "solution": solution, "steps": steps});
-        let path = format!("/sessions/{}/steps", encode_segment(session_id));
-        match self.post(root, &path, &body) {
+        let body = json!({"agent": d.agent, "solution": d.solution, "steps": steps});
+        let path = format!("/sessions/{}/steps", encode_segment(d.session_id));
+        match self.post(Path::new(d.root), d.server, &path, &body) {
             Sent::Ok(v) => {
                 add(&self.stats.sent, n);
                 self.steps_reply(hex, &v);
                 Flow::Next
             }
             Sent::Retry => Flow::Stop,
-            Sent::Final { status, detail } => {
+            Sent::Final { status, detail, .. } => {
                 add(&self.stats.rejected, n);
-                log(
-                    &self.paths,
-                    &format!(
-                        "шаги сессии {hex}: сервер отказал {status} ({detail}) — пачка из {n} \
-                         отброшена"
-                    ),
+                let line = format!(
+                    "шаги сессии {hex}: сервер отказал {status} ({detail}) — пачка из {n} \
+                     отброшена; следующие отказы {status} этой сессии — без строки в журнал"
                 );
-                self.stats.set_error(format!("HTTP {status}: {detail}"));
+                self.refuse(hex, status, &detail, line);
                 Flow::Next
             }
-            Sent::Conflict => {
+            Sent::Conflict { .. } => {
                 add(&self.stats.rejected, n);
                 if self.conflicts.insert(hex.to_string()) {
                     log(
@@ -1039,7 +966,7 @@ impl Recorder {
                 Flow::Next
             }
             Sent::NoConfig if from_spool => Flow::Stop,
-            Sent::NoFeature | Sent::NoConfig => {
+            Sent::NoFeature | Sent::NoConfig | Sent::Mismatch => {
                 add(&self.stats.dropped, n);
                 Flow::Next
             }
@@ -1068,32 +995,41 @@ impl Recorder {
         }
     }
 
-    /// Пачка расхода на сервер по умолчанию (домашний каталог); `from_spool` — как у
-    /// [`Recorder::deliver_steps`].
-    fn deliver_usage(&mut self, batch: &UsageBatch, from_spool: bool) -> Flow {
+    /// Пачка расхода на сервер по умолчанию (домашний каталог); `server` — сервер строки спула
+    /// (сверка), `from_spool` — как у [`Recorder::deliver_steps`].
+    fn deliver_usage(
+        &mut self,
+        batch: &UsageBatch,
+        server: Option<&str>,
+        from_spool: bool,
+    ) -> Flow {
         let n = batch.rows.len();
         let body = serde_json::to_value(batch).unwrap_or(Value::Null);
         let home = self.home.clone();
-        let (status, detail) = match self.post(&home, "/usage/models", &body) {
+        let (base, status, detail) = match self.post(&home, server, "/usage/models", &body) {
             Sent::Ok(_) => {
                 add(&self.stats.sent, n);
                 return Flow::Next;
             }
             Sent::Retry => return Flow::Stop,
             Sent::NoConfig if from_spool => return Flow::Stop,
-            Sent::NoFeature | Sent::NoConfig => {
+            Sent::NoFeature | Sent::NoConfig | Sent::Mismatch => {
                 add(&self.stats.dropped, n);
                 return Flow::Next;
             }
-            Sent::Final { status, detail } => (status, detail),
-            Sent::Conflict => (409, String::new()),
+            Sent::Final {
+                base,
+                status,
+                detail,
+            } => (base, status, detail),
+            Sent::Conflict { base } => (base, 409, String::new()),
         };
         add(&self.stats.rejected, n);
-        log(
-            &self.paths,
-            &format!("расход: сервер отказал {status} ({detail}) — пачка из {n} строк отброшена"),
+        let line = format!(
+            "расход: сервер {base} отказал {status} ({detail}) — пачка из {n} строк отброшена; \
+             следующие отказы {status} этого сервера — без строки в журнал"
         );
-        self.stats.set_error(format!("HTTP {status}: {detail}"));
+        self.refuse(&base, status, &detail, line);
         Flow::Next
     }
 
@@ -1103,90 +1039,83 @@ impl Recorder {
         let Some(p) = self.pending.remove(hex) else {
             return;
         };
+        let r = self.route(&p.reg);
+        let d = dest(hex, &p, &r);
         if self.spool.has(hex) {
-            self.spool_steps(hex, &p.reg, &p.session_id, &p.agent, &p.steps);
+            self.spool_steps(&d, &p.steps);
             return;
         }
-        let root = PathBuf::from(&p.reg.root);
-        // решение — регистрации, нет его там — `solution.toml` корня
-        let solution = p.reg.solution.clone().or_else(|| {
-            self.target(&root, Instant::now())
-                .ok()
-                .and_then(|t| t.solution.clone())
-        });
-        for r in chunks(&p.sizes, self.opts.batch_max) {
-            let batch = &p.steps[r.clone()];
-            let flow = self.deliver_steps(
-                hex,
-                &root,
-                &p.agent,
-                &p.session_id,
-                solution.as_deref(),
-                batch,
-                false,
-            );
-            if flow == Flow::Stop {
-                self.spool_steps(hex, &p.reg, &p.session_id, &p.agent, &p.steps[r.start..]);
+        for range in chunks(&p.sizes, self.opts.batch_max) {
+            if self.deliver_steps(&d, &p.steps[range.clone()], false) == Flow::Stop {
+                self.spool_steps(&d, &p.steps[range.start..]);
                 return;
             }
         }
     }
 
-    /// Суммы расхода — пачкой с новым `batch_id`; повтор — пачка в спул.
-    fn flush_usage(&mut self) {
+    /// Суммы расхода пачкой с новым `batch_id`; нет — `None`.
+    fn take_usage(&mut self) -> Option<UsageBatch> {
         self.usage_since = None;
         if self.usage.is_empty() {
-            return;
+            return None;
         }
-        let batch = UsageBatch {
+        Some(UsageBatch {
             rows: std::mem::take(&mut self.usage).into_values().collect(),
             batch_id: Some(zam_core::Id::new().as_uuid().to_string()),
-        };
-        if self.deliver_usage(&batch, false) == Flow::Stop {
-            let t = unix_now();
-            let line = serde_json::to_string(&SpoolUsage { t, batch }).unwrap_or_default();
-            let rows = line_records(line.as_bytes());
-            self.spool_lines(USAGE_STEM, &[line], t, rows);
+        })
+    }
+
+    /// Суммы расхода — пачкой с новым `batch_id`; повтор — пачка в спул.
+    fn flush_usage(&mut self) {
+        if let Some(batch) = self.take_usage()
+            && self.deliver_usage(&batch, None, false) == Flow::Stop
+        {
+            self.spool_usage(batch);
         }
     }
 
-    /// Шаги `steps` сессии в её файл спула.
-    fn spool_steps(
-        &mut self,
-        hex: &str,
-        reg: &Registration,
-        session_id: &str,
-        agent: &str,
-        steps: &[Step],
-    ) {
+    /// Пачка расхода в спул с сервером по умолчанию.
+    fn spool_usage(&mut self, batch: UsageBatch) {
+        let home = self.home.clone();
+        let server = self.target_base(&home);
+        let t = unix_now();
+        let line = serde_json::to_string(&SpoolUsage { t, server, batch }).unwrap_or_default();
+        let rows = line_records(line.as_bytes());
+        self.spool_lines(USAGE_STEM, &[line], t, rows);
+    }
+
+    /// Шаги `steps` сессии `d` в её файл спула.
+    fn spool_steps(&mut self, d: &Dest<'_>, steps: &[Step]) {
         let t = unix_now();
         let lines: Vec<String> = steps
             .iter()
             .filter_map(|step| {
                 serde_json::to_string(&SpoolStepOut {
                     t,
-                    session_id,
-                    agent,
-                    root: &reg.root,
-                    solution: reg.solution.as_deref(),
+                    session_id: d.session_id,
+                    agent: d.agent,
+                    root: d.root,
+                    solution: d.solution,
+                    server: d.server,
                     step,
                 })
                 .ok()
             })
             .collect();
-        self.spool_lines(hex, &lines, t, steps.len() as u64);
+        self.spool_lines(d.hex, &lines, t, steps.len() as u64);
     }
 
-    /// Строки в файл спула `stem` (`records` — записей в них): сверх предела — старейшие
-    /// удаляются; сбой записи — запись выключается.
+    /// Строки в файл спула `stem` (`records` — записей в них) в пределе `spool_max`: место
+    /// освобождается до записи; сбой записи — запись выключается.
     fn spool_lines(&mut self, stem: &str, lines: &[String], t: u64, records: u64) {
         let now = Instant::now();
-        if let Err(e) = self.spool.append(stem, lines, t) {
-            self.disable(&e, records);
-            return;
+        match self.spool.append(stem, lines, t, self.opts.spool_max) {
+            Ok(cut) => self.note_trim(cut, now),
+            Err(e) => {
+                self.disable(&e, records);
+                return;
+            }
         }
-        let cut = self.spool.trim(self.opts.spool_max);
-        self.note_trim(cut, now);
         self.sync_spool();
         self.reschedule(now);
     }
@@ -1235,12 +1164,13 @@ impl Recorder {
             ),
         );
         self.stats.set_error(why);
+        self.sync_spool();
     }
 
     fn sync_spool(&self) {
         self.stats
             .spool_bytes
-            .store(self.spool.total, Ordering::Relaxed);
+            .store(self.spool.total(), Ordering::Relaxed);
     }
 
     /// Следующая досылка: спул пуст — нет; иначе — конец ближайшей паузы сервера, а без пауз
@@ -1277,8 +1207,8 @@ impl Recorder {
         self.reschedule(now);
     }
 
-    /// Досылка файла спула шагов `stem` пачками (подряд идущие строки одной сессии и корня);
-    /// повтор — остаток остаётся.
+    /// Досылка файла спула шагов `stem` пачками (подряд идущие строки одной сессии, корня и
+    /// сервера); повтор — остаток остаётся.
     fn resend_steps(&mut self, stem: &str) {
         let path = self.spool.path(stem);
         let file = match File::open(&path) {
@@ -1320,6 +1250,7 @@ impl Recorder {
                     && b.agent == s.agent
                     && b.root == s.root
                     && b.solution == s.solution
+                    && b.server == s.server
             });
             let fits = same
                 && batch.len() < self.opts.batch_max
@@ -1336,10 +1267,8 @@ impl Recorder {
             batch.push(s);
             sizes.push(n);
         }
-        if !stopped {
-            if batch.is_empty() || self.resend_batch(&batch) == Flow::Next {
-                done = pos;
-            }
+        if !stopped && (batch.is_empty() || self.resend_batch(&batch) == Flow::Next) {
+            done = pos;
         }
         drop(r);
         let lost = bad.iter().filter(|end| **end <= done).count();
@@ -1353,30 +1282,24 @@ impl Recorder {
         self.finish_file(stem, done);
     }
 
-    /// Пачка строк спула одной сессии.
+    /// Пачка строк спула одной сессии — на сервер строки.
     fn resend_batch(&mut self, batch: &[SpoolStepIn]) -> Flow {
         let first = &batch[0];
         let hex = hex16(&first.agent, &first.session_id);
         let steps: Vec<&Step> = batch.iter().map(|s| &s.step).collect();
-        let (agent, session_id, root) = (
-            first.agent.clone(),
-            first.session_id.clone(),
-            PathBuf::from(&first.root),
-        );
-        let solution = first.solution.clone();
-        self.deliver_steps(
-            &hex,
-            &root,
-            &agent,
-            &session_id,
-            solution.as_deref(),
-            &steps,
-            true,
-        )
+        let d = Dest {
+            hex: &hex,
+            root: &first.root,
+            agent: &first.agent,
+            session_id: &first.session_id,
+            solution: first.solution.as_deref(),
+            server: first.server.as_deref(),
+        };
+        self.deliver_steps(&d, &steps, true)
     }
 
-    /// Досылка спула расхода: пачка на строку с её `batch_id`; старше [`USAGE_KEEP`] —
-    /// отбрасывается.
+    /// Досылка спула расхода: пачка на строку с её `batch_id` — на сервер строки; старше
+    /// [`USAGE_KEEP`] — отбрасывается.
     fn resend_usage(&mut self) {
         let path = self.spool.path(USAGE_STEM);
         let file = match File::open(&path) {
@@ -1405,7 +1328,7 @@ impl Recorder {
                     add(&self.stats.dropped, u.batch.rows.len());
                 }
                 Ok(u) => {
-                    if self.deliver_usage(&u.batch, true) == Flow::Stop {
+                    if self.deliver_usage(&u.batch, u.server.as_deref(), true) == Flow::Stop {
                         break;
                     }
                 }
@@ -1445,6 +1368,18 @@ impl Recorder {
             );
         }
         self.sync_spool();
+    }
+}
+
+/// Пачка сессии `hex` (`p`) по пути `r`.
+fn dest<'a>(hex: &'a str, p: &'a Pending, r: &'a Route) -> Dest<'a> {
+    Dest {
+        hex,
+        root: &r.root,
+        agent: &p.agent,
+        session_id: &p.session_id,
+        solution: r.solution.as_deref(),
+        server: r.server.as_deref(),
     }
 }
 
@@ -1523,7 +1458,7 @@ mod tests {
     use super::*;
     use crate::cmd::hook::Agent;
     use crate::cmd::proxy::classify::classify_headers;
-    use std::io::Read;
+    use std::io::{Read, Write};
     use zam_core::proxy::{ProxyMode, Quota, RequestClass, Usage};
 
     fn tmp(name: &str) -> PathBuf {
@@ -1535,8 +1470,17 @@ mod tests {
         d
     }
 
-    /// Принятые заглушкой запросы: метод, путь, тело.
-    type Seen = Arc<Mutex<Vec<(String, String, Value)>>>;
+    /// Запрос, принятый заглушкой: метод, путь, тело, заголовок `Authorization`.
+    #[derive(Clone)]
+    struct Req {
+        m: String,
+        p: String,
+        v: Value,
+        auth: String,
+    }
+
+    /// Принятые заглушкой запросы.
+    type Seen = Arc<Mutex<Vec<Req>>>;
     /// Ответ заглушки на (метод, путь, номер запроса с этим путём с 0): статус и тело; `None` —
     /// ответ «потерян» (запрос прочитан, соединение закрыто без ответа).
     type Script = dyn Fn(&str, &str, usize) -> Option<(u16, String)> + Send + Sync;
@@ -1559,16 +1503,19 @@ mod tests {
                     let mut parts = line.split_whitespace();
                     let m = parts.next().unwrap_or("").to_string();
                     let p = parts.next().unwrap_or("").to_string();
-                    let mut len = 0usize;
+                    let (mut len, mut auth) = (0usize, String::new());
                     loop {
                         let mut h = String::new();
                         if r.read_line(&mut h).is_err() || h.trim().is_empty() {
                             break;
                         }
-                        if let Some((k, v)) = h.split_once(':')
-                            && k.eq_ignore_ascii_case("content-length")
-                        {
-                            len = v.trim().parse().unwrap_or(0);
+                        if let Some((k, v)) = h.split_once(':') {
+                            if k.eq_ignore_ascii_case("content-length") {
+                                len = v.trim().parse().unwrap_or(0);
+                            }
+                            if k.eq_ignore_ascii_case("authorization") {
+                                auth = v.trim().to_string();
+                            }
                         }
                     }
                     let mut b = vec![0u8; len];
@@ -1576,9 +1523,9 @@ mod tests {
                     let v = serde_json::from_slice(&b).unwrap_or(Value::Null);
                     let reply = {
                         let mut s = seen.lock().unwrap();
-                        let n = s.iter().filter(|(_, q, _)| *q == p).count();
+                        let n = s.iter().filter(|q| q.p == p).count();
                         let out = script(&m, &p, n);
-                        s.push((m, p, v));
+                        s.push(Req { m, p, v, auth });
                         out
                     };
                     let mut c = conn;
@@ -1609,10 +1556,39 @@ mod tests {
         ))
     }
 
-    /// Поток записи с заглушкой `url` (пауза сервера — до 100 мс, пачка — раз в 50 мс).
+    /// Сервер с признаком, принимающий всё.
+    fn accept_all(_: &str, p: &str, _: usize) -> Option<(u16, String)> {
+        if p.starts_with("/api/v1/health") {
+            return health();
+        }
+        Some((
+            200,
+            r#"{"accepted":1,"duplicates":0,"renumbered":0}"#.to_string(),
+        ))
+    }
+
+    /// Параметры тестов: пауза сервера — до 100 мс, пачка — раз в 50 мс.
+    fn fast() -> RecorderOpts {
+        RecorderOpts {
+            flush_every: Duration::from_millis(50),
+            backoff_max: Duration::from_millis(100),
+            ..RecorderOpts::default()
+        }
+    }
+
+    /// Поток записи с заглушкой `url` и параметрами [`fast`].
     fn recorder(
         home: &Path,
         url: &str,
+    ) -> (Sender<Record>, JoinHandle<()>, Arc<RecordStats>, ProxyPaths) {
+        recorder_with(home, url, fast())
+    }
+
+    /// Поток записи с заглушкой `url` (токен `zam_test_token`) и параметрами `opts`.
+    fn recorder_with(
+        home: &Path,
+        url: &str,
+        opts: RecorderOpts,
     ) -> (Sender<Record>, JoinHandle<()>, Arc<RecordStats>, ProxyPaths) {
         let paths = ProxyPaths::new(home);
         let stats = Arc::new(RecordStats::default());
@@ -1625,11 +1601,6 @@ mod tests {
                 solution: None,
             })
         });
-        let opts = RecorderOpts {
-            flush_every: Duration::from_millis(50),
-            backoff_max: Duration::from_millis(100),
-            ..RecorderOpts::default()
-        };
         let (tx, h) = spawn_with(
             paths.clone(),
             home.to_path_buf(),
@@ -1665,17 +1636,23 @@ mod tests {
         }
     }
 
-    fn reg(session: &str) -> Arc<Registration> {
+    /// Регистрация сессии `session` Codex с корнем `root` и сервером `server`.
+    fn reg_at(session: &str, root: &str, server: Option<&str>) -> Arc<Registration> {
         Arc::new(Registration {
             agent: "codex".to_string(),
             session_id: session.to_string(),
-            cwd: "/srv/app".to_string(),
-            root: "/srv/app".to_string(),
+            cwd: root.to_string(),
+            root: root.to_string(),
             solution: Some("0b3c2a8e-6f1d-4c5e-9a7b-1d2e3f405162".to_string()),
-            server: None,
+            server: server.map(String::from),
             modes: None,
+            holdout: false,
             at: String::new(),
         })
+    }
+
+    fn reg(session: &str) -> Arc<Registration> {
+        reg_at(session, "/srv/app", None)
     }
 
     fn rec(session: &str, seq: u64, prompt: &str) -> Record {
@@ -1683,6 +1660,15 @@ mod tests {
             reg: reg(session),
             session_id: session.to_string(),
             step: step(seq, prompt),
+        }
+    }
+
+    /// Шаг `seq` сессии регистрации `reg`.
+    fn rec_at(reg: Arc<Registration>, seq: u64) -> Record {
+        Record::Step {
+            session_id: reg.session_id.clone(),
+            reg,
+            step: step(seq, "a"),
         }
     }
 
@@ -1698,12 +1684,37 @@ mod tests {
         }
     }
 
-    fn posts(seen: &Seen, path: &str) -> Vec<Value> {
+    fn count(c: &AtomicU64) -> u64 {
+        c.load(Ordering::Relaxed)
+    }
+
+    /// Запросы `POST` на путь `path`.
+    fn posts_of(seen: &Seen, path: &str) -> Vec<Req> {
         seen.lock()
             .unwrap()
             .iter()
-            .filter(|(m, p, _)| m == "POST" && p == path)
-            .map(|(_, _, v)| v.clone())
+            .filter(|r| r.m == "POST" && r.p == path)
+            .cloned()
+            .collect()
+    }
+
+    /// Тела запросов `POST` на путь `path`.
+    fn posts(seen: &Seen, path: &str) -> Vec<Value> {
+        posts_of(seen, path).into_iter().map(|r| r.v).collect()
+    }
+
+    /// Номера шагов в телах пачек по порядку.
+    fn seqs(bodies: &[Value]) -> Vec<u64> {
+        bodies
+            .iter()
+            .flat_map(|v| {
+                v["steps"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|s| s["seq"].as_u64().unwrap())
+                    .collect::<Vec<_>>()
+            })
             .collect()
     }
 
@@ -1715,6 +1726,12 @@ mod tests {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    /// Строк журнала посредника с `needle`.
+    fn log_lines(paths: &ProxyPaths, needle: &str) -> usize {
+        let log = std::fs::read_to_string(paths.log()).unwrap_or_default();
+        log.lines().filter(|l| l.contains(needle)).count()
     }
 
     /// §5.3, решение контроллера M9.1: шаг без id сессии и шаг без регистрации — строка расхода
@@ -1765,8 +1782,62 @@ mod tests {
         assert_eq!(day_of("вчера"), &now_rfc3339()[..10]);
     }
 
+    /// Решение контроллера M9.1: имя модели — без управляющих символов и не длиннее 128
+    /// символов (шаг и расход); id сессии, который сервер не примет, — строка расхода, даже если
+    /// регистрация с ним есть.
+    #[test]
+    fn names_and_session_ids_cleaned() {
+        let home = tmp("proxy-record-names");
+        let paths = ProxyPaths::new(&home);
+        let mut s = step(1, "вопрос");
+        s.model = Some(format!("мод\u{7}ель\t-{}", "я".repeat(200)));
+        let row = usage_row(&s);
+        assert_eq!(row.model.chars().count(), NAME_MAX);
+        assert!(row.model.starts_with("модель-я"), "{}", row.model);
+        assert!(!row.model.chars().any(char::is_control));
+        let long = "x".repeat(NAME_MAX + 1);
+        let good = "sess-names-fx";
+        for id in ["unattributed", long.as_str(), good] {
+            crate::cmd::proxy::project::write_registration(&paths, &reg(id)).unwrap();
+        }
+        let projects = Projects::new(paths);
+        let info = classify_headers(Agent::Codex, &[]);
+        let out = |id: &str, step: &Step| {
+            let mut info = info.clone();
+            info.session_id = Some(id.to_string());
+            PipelineOut {
+                session_hex: hex16("codex", id),
+                info,
+                step: step.clone(),
+            }
+        };
+        for id in [
+            "",
+            "  ",
+            "id\nс переводом строки",
+            long.as_str(),
+            "unattributed",
+        ] {
+            assert!(
+                matches!(to_record(&projects, out(id, &s)), Record::Usage { .. }),
+                "{id:?}"
+            );
+        }
+        match to_record(&projects, out(good, &s)) {
+            Record::Step { step, .. } => assert_eq!(step.model.as_deref(), Some(&*row.model)),
+            Record::Usage { .. } => panic!("ожидался шаг"),
+        }
+        // модель из одних управляющих символов — шаг без модели
+        s.model = Some("\u{1}\u{2}".to_string());
+        match to_record(&projects, out(good, &s)) {
+            Record::Step { step, .. } => assert_eq!(step.model, None),
+            Record::Usage { .. } => panic!("ожидался шаг"),
+        }
+    }
+
     /// Решение контроллера M9.1: окончательный отказ (422) — без повтора и без спула, `rejected`,
-    /// строка в журнал со статусом и `detail` без значений в кавычках и без текстов шага.
+    /// строка в журнал со статусом и `detail` без значений в кавычках и без текстов шага — одна
+    /// на пару (сессия, статус), сколько бы пачек ни отказали.
     #[test]
     fn final_rejection_not_spooled() {
         let home = tmp("proxy-record-final");
@@ -1779,18 +1850,19 @@ mod tests {
         }));
         let (tx, h, stats, paths) = recorder(&home, &url);
         tx.send(rec("sess-final-fx", 1, "текст шага fx")).unwrap();
+        wait("первый отказ", || count(&stats.rejected) == 1);
         tx.send(rec("sess-final-fx", 2, "текст шага fx")).unwrap();
+        wait("второй отказ", || count(&stats.rejected) == 2);
         drop(tx);
         h.join().unwrap();
         let p = posts(&seen, "/api/v1/sessions/sess-final-fx/steps");
-        let total: usize = p.iter().map(|v| v["steps"].as_array().unwrap().len()).sum();
-        assert_eq!(total, 2, "без повтора: {p:?}");
+        assert_eq!(seqs(&p), vec![1, 2], "без повтора: {p:?}");
+        assert_eq!(p.len(), 2, "две пачки");
         assert_eq!(p[0]["solution"], "0b3c2a8e-6f1d-4c5e-9a7b-1d2e3f405162");
         assert!(spool_files(&paths).is_empty(), "{:?}", spool_files(&paths));
-        assert_eq!(stats.rejected.load(Ordering::Relaxed), 2);
-        assert_eq!(stats.sent.load(Ordering::Relaxed), 0);
+        assert_eq!(count(&stats.sent), 0);
         let log = std::fs::read_to_string(paths.log()).unwrap();
-        assert!(log.contains("отказал 422"), "{log}");
+        assert_eq!(log_lines(&paths, "отказал 422"), 1, "{log}");
         assert!(log.contains("steps[0].seq"), "{log}");
         assert!(
             !log.contains("секрет-fx") && !log.contains("текст шага"),
@@ -1799,23 +1871,50 @@ mod tests {
         assert!(stats.finished.load(Ordering::SeqCst));
     }
 
+    /// Решение контроллера M9.1: окончательный отказ — ответ сервера, его пауза снимается, как
+    /// после успеха: шаг из спула отклонён, следующий шаг уходит сразу.
+    #[test]
+    fn final_rejection_resumes_server() {
+        let home = tmp("proxy-record-final-resume");
+        let (url, seen) = stub(Arc::new(|_: &str, p: &str, n: usize| {
+            if p.starts_with("/api/v1/health") {
+                return health();
+            }
+            if n == 0 {
+                return Some((503, r#"{"status":503,"detail":"занят"}"#.to_string()));
+            }
+            Some((422, r#"{"status":422,"detail":"неверный шаг"}"#.to_string()))
+        }));
+        let (tx, h, stats, paths) = recorder(&home, &url);
+        tx.send(rec("sess-resume-fx", 1, "a")).unwrap();
+        wait("отказ шага из спула", || {
+            count(&stats.rejected) == 1
+        });
+        wait("спул пуст", || spool_files(&paths).is_empty());
+        assert_eq!(log_lines(&paths, "снова принимает записи"), 1);
+        tx.send(rec("sess-resume-fx", 2, "a")).unwrap();
+        wait("отказ второго шага", || {
+            count(&stats.rejected) == 2
+        });
+        drop(tx);
+        h.join().unwrap();
+        let p = posts(&seen, "/api/v1/sessions/sess-resume-fx/steps");
+        assert_eq!(seqs(&p), vec![1, 1, 2], "{p:?}");
+        assert_eq!(log_lines(&paths, "отказал 422"), 1);
+        assert_eq!(count(&stats.sent), 0);
+    }
+
     /// Решение контроллера M9.1: 409 закрепляется за сессией — следующие её шаги не уходят,
     /// строка в журнал одна; другая сессия пишется как обычно.
     #[test]
     fn conflict_pins_session() {
         let home = tmp("proxy-record-409");
-        let (url, seen) = stub(Arc::new(|_: &str, p: &str, _: usize| {
-            if p.starts_with("/api/v1/health") {
-                return health();
-            }
+        let (url, seen) = stub(Arc::new(|m: &str, p: &str, n: usize| {
             if p.contains("sess-409-fx") {
                 let detail = "solution: сессия уже принадлежит другому решению";
                 return Some((409, json!({"status": 409, "detail": detail}).to_string()));
             }
-            Some((
-                200,
-                r#"{"accepted":1,"duplicates":0,"renumbered":0}"#.to_string(),
-            ))
+            accept_all(m, p, n)
         }));
         let (tx, h, stats, paths) = recorder(&home, &url);
         let a = "/api/v1/sessions/sess-409-fx/steps";
@@ -1824,14 +1923,16 @@ mod tests {
         tx.send(rec("sess-409-fx", 2, "a")).unwrap();
         tx.send(rec("sess-409-fx", 3, "a")).unwrap();
         tx.send(rec("sess-ok-fx", 1, "b")).unwrap();
+        wait("шаг другой сессии", || {
+            count(&stats.sent) == 1
+        });
         drop(tx);
         h.join().unwrap();
         assert_eq!(posts(&seen, a).len(), 1);
         assert_eq!(posts(&seen, "/api/v1/sessions/sess-ok-fx/steps").len(), 1);
-        assert_eq!(stats.rejected.load(Ordering::Relaxed), 3);
-        assert_eq!(stats.sent.load(Ordering::Relaxed), 1);
-        let log = std::fs::read_to_string(paths.log()).unwrap();
+        assert_eq!(count(&stats.rejected), 3);
         let hex = hex16("codex", "sess-409-fx");
+        let log = std::fs::read_to_string(paths.log()).unwrap();
         assert_eq!(
             log.lines()
                 .filter(|l| l.contains(&hex) && l.contains("409"))
@@ -1873,8 +1974,8 @@ mod tests {
         assert_eq!(p[0]["rows"][0]["requests"], 1);
         assert_eq!(p[0]["rows"][0]["usage"]["output"], 3);
         assert!(!p[0].to_string().contains("вопрос"), "без текстов");
-        assert_eq!(stats.sent.load(Ordering::Relaxed), 1);
-        assert_eq!(stats.spool_bytes.load(Ordering::Relaxed), 0);
+        assert_eq!(count(&stats.sent), 1);
+        assert_eq!(count(&stats.spool_bytes), 0);
         let log = std::fs::read_to_string(paths.log()).unwrap();
         assert!(log.contains("снова принимает записи"), "{log}");
     }
@@ -1895,41 +1996,33 @@ mod tests {
         let (tx, h, stats, paths) = recorder(&home, &url);
         tx.send(rec("sess-reply-fx", 1, "текст шага fx")).unwrap();
         tx.send(rec("sess-reply-fx", 2, "текст шага fx")).unwrap();
+        wait("два шага приняты", || count(&stats.sent) == 2);
         drop(tx);
         h.join().unwrap();
-        assert_eq!(stats.sent.load(Ordering::Relaxed), 2);
         // строка — на пачку (обычно одна пачка из двух шагов)
         let batches = posts(&seen, "/api/v1/sessions/sess-reply-fx/steps").len();
         assert!(batches >= 1);
-        let log = std::fs::read_to_string(paths.log()).unwrap();
-        let count = |needle: &str| log.lines().filter(|l| l.contains(needle)).count();
-        assert_eq!(count("под новыми номерами"), batches, "{log}");
+        assert_eq!(log_lines(&paths, "под новыми номерами"), batches);
         assert_eq!(
-            count("предупреждение: сервер замаскировал секреты"),
-            batches,
-            "{log}"
+            log_lines(&paths, "предупреждение: сервер замаскировал секреты"),
+            batches
         );
-        assert!(!log.contains("текст шага"), "{log}");
+        assert_eq!(log_lines(&paths, "текст шага"), 0);
     }
 
-    /// §8.2: сервер отвечает 503 — шаги в спуле `spool/<hex16>.jsonl`; следующий шаг той же
-    /// сессии ложится туда же (порядок); сервер поднялся — спул дослан по порядку и удалён.
+    /// §8.2: сервер отвечает 503 — шаги в спуле `spool/<hex16>.jsonl` с сервером сессии (у
+    /// регистрации без сервера — сервер настроек корня); следующий шаг той же сессии ложится туда
+    /// же (порядок); сервер поднялся — спул дослан по порядку и удалён.
     #[test]
     fn spool_then_resend_in_order() {
         let home = tmp("proxy-record-spool");
         let down = Arc::new(AtomicBool::new(true));
         let d2 = Arc::clone(&down);
-        let (url, seen) = stub(Arc::new(move |_: &str, p: &str, _: usize| {
+        let (url, seen) = stub(Arc::new(move |m: &str, p: &str, n: usize| {
             if d2.load(Ordering::SeqCst) {
                 return Some((503, r#"{"status":503,"detail":"занят"}"#.to_string()));
             }
-            if p.starts_with("/api/v1/health") {
-                return health();
-            }
-            Some((
-                200,
-                r#"{"accepted":1,"duplicates":0,"renumbered":0}"#.to_string(),
-            ))
+            accept_all(m, p, n)
         }));
         let (tx, h, stats, paths) = recorder(&home, &url);
         let hex = hex16("codex", "sess-spool-fx");
@@ -1940,67 +2033,159 @@ mod tests {
         wait("второй шаг в спуле", || {
             std::fs::read_to_string(&file).is_ok_and(|t| t.lines().count() == 2)
         });
-        assert!(stats.spool_bytes.load(Ordering::Relaxed) > 0);
+        let text = std::fs::read_to_string(&file).unwrap();
+        for l in text.lines() {
+            let v: Value = serde_json::from_str(l).unwrap();
+            assert_eq!(v["server"], url.as_str(), "{l}");
+        }
+        assert!(count(&stats.spool_bytes) > 0);
         down.store(false, Ordering::SeqCst);
         wait("досылка", || !file.exists());
         drop(tx);
         h.join().unwrap();
         // пока сервер лежит, `/health` отвечает 503 — шаги не уходят; досланы по порядку
-        let path = "/api/v1/sessions/sess-spool-fx/steps";
-        let sent: Vec<u64> = posts(&seen, path)
-            .into_iter()
-            .flat_map(|v| {
-                v["steps"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|s| s["seq"].as_u64().unwrap())
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-        assert_eq!(sent, vec![1, 2]);
-        assert_eq!(stats.sent.load(Ordering::Relaxed), 2);
-        assert_eq!(stats.spool_bytes.load(Ordering::Relaxed), 0);
+        let sent = posts(&seen, "/api/v1/sessions/sess-spool-fx/steps");
+        assert_eq!(seqs(&sent), vec![1, 2]);
+        assert_eq!(count(&stats.sent), 2);
+        assert_eq!(count(&stats.spool_bytes), 0);
         assert!(stats.last_error.lock().unwrap().is_some());
     }
 
-    /// §8.2: спул сверх предела — удаляются старейшие строки (файлы по времени первой строки),
-    /// счёт — в записях (у пачки расхода — её строки); остаток не больше предела.
+    /// Решение контроллера M9.1: закрытие — несобранные шаг и расход ложатся в спул без
+    /// отправки (ни одного запроса); следующий запуск их досылает и очищает спул.
     #[test]
-    fn spool_trim_oldest() {
-        let home = tmp("proxy-record-trim");
-        let mut s = Spool::open(ProxyPaths::new(&home).spool_dir());
-        let line = |t: u64, i: usize| format!(r#"{{"t":{t},"i":{i},"pad":"{}"}}"#, "x".repeat(80));
-        let old: Vec<String> = (0..3).map(|i| line(100, i)).collect();
-        let new: Vec<String> = (3..6).map(|i| line(200, i)).collect();
-        s.append("bbbb", &new, 200).unwrap();
-        s.append("aaaa", &old, 100).unwrap();
-        let usage = serde_json::to_string(&SpoolUsage {
-            t: 300,
-            batch: UsageBatch {
-                rows: vec![usage_row(&step(1, "")), usage_row(&step(2, ""))],
-                batch_id: Some("b1".to_string()),
-            },
+    fn close_parks_then_resends_on_start() {
+        let home = tmp("proxy-record-park");
+        let (url, seen) = stub(Arc::new(accept_all));
+        let slow = RecorderOpts {
+            flush_every: Duration::from_secs(30),
+            ..fast()
+        };
+        let (tx, h, stats, paths) = recorder_with(&home, &url, slow);
+        tx.send(rec("sess-park-fx", 1, "a")).unwrap();
+        tx.send(Record::Usage {
+            row: usage_row(&step(1, "")),
         })
         .unwrap();
-        s.append(USAGE_STEM, std::slice::from_ref(&usage), 300)
+        drop(tx);
+        h.join().unwrap();
+        assert!(stats.finished.load(Ordering::SeqCst));
+        assert_eq!(seen.lock().unwrap().len(), 0, "закрытие — без сети");
+        let hex = hex16("codex", "sess-park-fx");
+        let steps_file = paths.spool_dir().join(format!("{hex}.jsonl"));
+        let text = std::fs::read_to_string(&steps_file).unwrap();
+        assert_eq!(text.lines().count(), 1, "{text}");
+        let line: Value = serde_json::from_str(text.trim_end()).unwrap();
+        assert_eq!(line["server"], url.as_str(), "{line}");
+        let usage = std::fs::read_to_string(paths.spool_dir().join("usage.jsonl")).unwrap();
+        assert_eq!(usage.lines().count(), 1, "{usage}");
+        assert_eq!(count(&stats.spool_bytes), (text.len() + usage.len()) as u64);
+        // следующий запуск — досылка спула
+        let (tx, h, stats, _) = recorder(&home, &url);
+        wait("спул дослан", || spool_files(&paths).is_empty());
+        drop(tx);
+        h.join().unwrap();
+        let sent = posts(&seen, "/api/v1/sessions/sess-park-fx/steps");
+        assert_eq!(seqs(&sent), vec![1]);
+        assert_eq!(posts(&seen, "/api/v1/usage/models").len(), 1);
+        assert_eq!(count(&stats.sent), 2);
+    }
+
+    /// Решение контроллера M9.1: сервер записи — настройками корня без `ZAM_URL` окружения
+    /// `serve` (на сервер `ZAM_URL` — ни одного запроса, токен окружения — не на сервер
+    /// настроек); сервер сессии — не сервер настроек: записи не уходят, строка в журнал одна на
+    /// корень; `ZAM_URL` — тот же адрес в другой записи: пара окружения — для него.
+    #[test]
+    fn server_from_settings_not_env() {
+        let base = tmp("proxy-record-server");
+        let (a, seen_a) = stub(Arc::new(accept_all));
+        let (b, seen_b) = stub(Arc::new(accept_all));
+        let home = base.join("home");
+        let root = base.join("repo");
+        std::fs::create_dir_all(home.join(".zeroaimemory")).unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+        let tok_a = ["tok-", "a-", "fx"].concat();
+        let tok_env = ["tok-", "env-", "fx"].concat();
+        std::fs::write(
+            home.join(".zeroaimemory/config.toml"),
+            format!("url = \"{a}\"\n\n[servers.\"{a}\"]\ntoken = \"{tok_a}\"\n"),
+        )
+        .unwrap();
+        let root_s = root.to_string_lossy().into_owned();
+        let paths = ProxyPaths::new(&home);
+        let start = |zam_url: &str| {
+            let env = vec![
+                (URL_ENV.to_string(), zam_url.to_string()),
+                ("ZAM_TOKEN".to_string(), tok_env.clone()),
+            ];
+            let h = home.clone();
+            let connect: Connect = Box::new(move |r: &Path| connect_root(r, &env, &h));
+            let stats = Arc::new(RecordStats::default());
+            let (tx, jh) = spawn_with(
+                paths.clone(),
+                home.clone(),
+                fast(),
+                Arc::clone(&stats),
+                connect,
+            );
+            (tx, jh.unwrap(), stats)
+        };
+        let steps_of = |sess: &str| posts_of(&seen_a, &format!("/api/v1/sessions/{sess}/steps"));
+        // `ZAM_URL` — другой сервер: шаг и расход — на сервер настроек с его токеном
+        let (tx, h, stats) = start(&b);
+        tx.send(rec_at(reg_at("sess-a-fx", &root_s, Some(a.as_str())), 1))
             .unwrap();
-        let line_len = old[0].len() as u64 + 1;
-        let max = s.total - 4 * line_len;
-        assert_eq!(s.trim(max), 4);
-        assert!(s.total <= max);
-        assert!(!s.has("aaaa"));
-        let rest = std::fs::read_to_string(s.path("bbbb")).unwrap();
-        assert_eq!(rest.lines().count(), 2);
-        assert!(rest.lines().next().unwrap().contains(r#""i":4"#), "{rest}");
-        // остаток: две строки шагов и пачка расхода из двух строк — четыре записи
-        assert_eq!(s.trim(0), 4);
-        assert!(s.is_empty());
-        // оглавление после перезапуска — с диска
-        s.append("cccc", &old, 100).unwrap();
-        let again = Spool::open(s.dir.clone());
-        assert_eq!(again.total, s.total);
-        assert_eq!(again.files["cccc"].first_t, 100);
+        tx.send(Record::Usage {
+            row: usage_row(&step(1, "")),
+        })
+        .unwrap();
+        wait(
+            "шаг и расход на сервере настроек",
+            || count(&stats.sent) == 2,
+        );
+        // сервер сессии — сервер `ZAM_URL`, а не настроек: не отправляется
+        tx.send(rec_at(reg_at("sess-b1-fx", &root_s, Some(b.as_str())), 1))
+            .unwrap();
+        tx.send(rec_at(reg_at("sess-b2-fx", &root_s, Some(b.as_str())), 1))
+            .unwrap();
+        wait("два шага отброшены", || {
+            count(&stats.dropped) == 2
+        });
+        drop(tx);
+        h.join().unwrap();
+        assert_eq!(
+            seen_b.lock().unwrap().len(),
+            0,
+            "на сервер ZAM_URL — ничего"
+        );
+        assert_eq!(steps_of("sess-a-fx").len(), 1);
+        assert_eq!(posts(&seen_a, "/api/v1/usage/models").len(), 1);
+        assert!(steps_of("sess-b1-fx").is_empty() && steps_of("sess-b2-fx").is_empty());
+        let bearer_a = format!("Bearer {tok_a}");
+        assert!(
+            seen_a.lock().unwrap().iter().all(|r| r.auth == bearer_a),
+            "токен окружения не уходит на другой адрес"
+        );
+        assert_eq!(log_lines(&paths, "не сервер настроек"), 1);
+        let log = std::fs::read_to_string(paths.log()).unwrap();
+        assert!(!log.contains(&tok_a) && !log.contains(&tok_env), "{log}");
+        // `ZAM_URL` — адрес настроек (другой регистр схемы, хвостовой `/`): токен окружения
+        let a_alt = format!("{}/", a.replace("http://", "HTTP://"));
+        let (tx, h, stats) = start(&a_alt);
+        tx.send(rec_at(
+            reg_at("sess-env-fx", &root_s, Some(a_alt.as_str())),
+            1,
+        ))
+        .unwrap();
+        wait("шаг с токеном окружения", || {
+            count(&stats.sent) == 1
+        });
+        drop(tx);
+        h.join().unwrap();
+        let got = steps_of("sess-env-fx");
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].auth, format!("Bearer {tok_env}"));
+        assert_eq!(seen_b.lock().unwrap().len(), 0);
     }
 
     /// §5.3: расход суммируется по (день, агент, модель, класс); сервер для домашнего каталога не
@@ -2035,7 +2220,7 @@ mod tests {
             now,
         );
         r.flush_usage();
-        assert_eq!(stats.dropped.load(Ordering::Relaxed), 3);
+        assert_eq!(count(&stats.dropped), 3);
         let log = std::fs::read_to_string(ProxyPaths::new(&home).log()).unwrap();
         assert_eq!(log.matches("не найден").count(), 1, "{log}");
     }

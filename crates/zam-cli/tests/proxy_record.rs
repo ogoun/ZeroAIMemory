@@ -1,19 +1,21 @@
 //! Регистрация сессий хуком и запись шагов и расхода посредником памяти (M9.1 §5, §8.2; задача 6).
 //!
 //! - Хук: `zam hook session-start --agent codex` пишет `~/.zeroaimemory/proxy/reg/<hex16>.json`
-//!   (решение, режимы `hooks.proxy.modes` ответа, сервер), только если Codex включён в
-//!   `agents.json`; `prompt` дописывает регистрацию, если её нет. Прирост холодного старта —
-//!   замер `registration_cold_start`.
+//!   (решение, режимы `hooks.proxy.modes` ответа, сервер, признак контрольной группы), только
+//!   если Codex включён в `agents.json`; `prompt` дописывает регистрацию, если её нет. Прирост
+//!   холодного старта — замер `registration_cold_start`.
 //! - Посредник — процесс `zam proxy serve` ([`common::proxy`]), API модели — заглушка
-//!   ([`common::upstream`]), сервер zam — заглушка ([`common::stub_body`]) или сервер в процессе
-//!   теста ([`common::docs_server`]). Сервер и токен посредник находит по настройкам: адрес и
-//!   токен — в `~/.zeroaimemory/config.toml` песочницы.
+//!   ([`common::upstream`]), сервер zam — заглушка ([`common::stub_body`], с заголовками —
+//!   [`common::upstream`]) или сервер в процессе теста ([`common::docs_server`]). Сервер и токен
+//!   посредник находит по настройкам: адрес и токен — в `~/.zeroaimemory/config.toml` песочницы;
+//!   `ZAM_URL` и `ZAM_TOKEN` окружения `serve` — только для того же адреса.
 //! - Решения контроллера M9.1: к серверу zam — напрямую (прокси окружения посредника мёртвый, а
 //!   шаги доходят); пачка расхода досылается с тем же ключом (`batch_id`), суммы на сервере не
-//!   удваиваются.
-//! - Секреты (П4, П12): значения заголовков, пароль прокси из `.env` Codex и ключ API в тексте
-//!   запроса — склейкой во время выполнения; их нет ни в `proxy.log`, ни в `spool/`, `sessions/`,
-//!   `reg/`, ни в телах запросов к серверу zam.
+//!   удваиваются; спул не больше предела ни при каком чтении; диск полон — запись выключена,
+//!   передача идёт.
+//! - Секреты (П4, П12): значения заголовков, пароль прокси из `.env` Codex, ключ API в тексте
+//!   запроса и токен окружения — склейкой во время выполнения; их и токена сервера zam нет ни в
+//!   `proxy.log`, ни в `spool/`, `sessions/`, `reg/`, ни в телах запросов к серверу zam.
 mod common;
 
 use std::io::{BufRead, BufReader, Read, Write};
@@ -103,13 +105,18 @@ impl Sandbox {
         std::fs::write(self.home.join(".zeroaimemory/config.toml"), text).unwrap();
     }
 
-    /// Регистрация сессии `session` Codex (как её пишет хук).
+    /// Регистрация сессии `session` Codex (как её пишет хук) без адреса сервера.
     fn register(&self, session: &str) {
+        self.register_at(session, None);
+    }
+
+    /// Регистрация сессии `session` Codex с адресом сервера `server`.
+    fn register_at(&self, session: &str, server: Option<&str>) {
         let dir = proxy_dir(&self.home).join("reg");
         std::fs::create_dir_all(&dir).unwrap();
         let repo = self.repo.to_string_lossy();
         let r = json!({"agent": "codex", "session_id": session, "cwd": repo, "root": repo,
-                       "solution": G, "server": null, "modes": {"default": "normal"},
+                       "solution": G, "server": server, "modes": {"default": "normal"},
                        "at": "2026-12-07T10:00:00Z"});
         std::fs::write(
             dir.join(format!("{}.json", hex16("codex", session))),
@@ -338,6 +345,7 @@ fn hook_registers_when_enabled() {
     assert_eq!(r["solution"], G, "{r}");
     assert_eq!(r["modes"]["default"], "normal", "{r}");
     assert_eq!(r["server"], url.as_str(), "{r}");
+    assert_eq!(r["holdout"], false, "{r}");
     let root = PathBuf::from(r["root"].as_str().unwrap());
     assert_eq!(
         root.canonicalize().unwrap(),
@@ -369,6 +377,39 @@ fn hook_registers_when_enabled() {
     assert_eq!(r["modes"]["default"], "normal", "{r}");
     assert_eq!(r["solution"], G, "{r}");
     assert_eq!(r["server"], url.as_str(), "{r}");
+}
+
+/// Решение контроллера M9.1: сессия в контрольной группе A/B (`holdout: true` в ответе
+/// `/recall`) — регистрация с `holdout: true`; `prompt` дописывает регистрацию с признаком по
+/// маркеру сессии в кэше.
+#[test]
+fn hook_registers_holdout() {
+    const HELD: &str = r#"{"text":"","items":[],"warnings":[],"holdout":true,
+        "hooks":{"proxy":{"modes":{"default":"normal"},"available":["normal"]}}}"#;
+    let _g = serial();
+    let s = Sandbox::new("hook-holdout");
+    s.agents(true, "http://127.0.0.1:9");
+    let (url, _) = common::stub(200, HELD, Duration::ZERO);
+    let sess = "sess-held-fx";
+    s.hook(
+        &url,
+        "session-start",
+        &s.ev("SessionStart", sess, json!({"source": "startup"})),
+    );
+    let r = s
+        .reg(sess)
+        .unwrap_or_else(|| panic!("нет регистрации:\n{}", s.hooks_log()));
+    assert_eq!(r["holdout"], true, "{r}");
+    let reg_file = proxy_dir(&s.home)
+        .join("reg")
+        .join(format!("{}.json", hex16("codex", sess)));
+    std::fs::remove_file(&reg_file).unwrap();
+    let prompt = s.ev("UserPromptSubmit", sess, json!({"prompt": "вопрос"}));
+    s.hook(&url, "prompt", &prompt);
+    let r = s
+        .reg(sess)
+        .unwrap_or_else(|| panic!("нет регистрации:\n{}", s.hooks_log()));
+    assert_eq!(r["holdout"], true, "{r}");
 }
 
 /// §5.1: без `agents.json` и с выключенным Codex регистрации нет и строки в `hooks.log` о ней
@@ -572,7 +613,9 @@ fn proxy_unregistered_usage_only() {
 }
 
 /// §8.2 (П11): сервер zam отвечает 503 — шаги в `spool/<hex16>.jsonl`, `spool_bytes` в
-/// `/_zam/status`; сервер поднялся — шаги досланы по порядку, спул пуст.
+/// `/_zam/status`; сервер поднялся — шаги досланы по порядку, спул пуст. Решение контроллера
+/// M9.1: у `serve` в окружении мёртвые `HTTPS_PROXY` и `HTTP_PROXY` — запись и досылка на
+/// сервер zam идут мимо них.
 #[test]
 fn proxy_spool_when_server_down() {
     let _g = serial();
@@ -594,9 +637,14 @@ fn proxy_spool_when_server_down() {
     s.write_config(Some((&url, TOKEN)));
     let (base, _) = model_api();
     s.agents(true, &base);
+    s.codex_env("HTTPS_PROXY=\nHTTP_PROXY=\n");
     let sess = "sess-down-fx";
     s.register(sess);
-    let p = Proxy::start(s.home.clone(), &[]);
+    let p = Proxy::start_env(
+        s.home.clone(),
+        &[],
+        &[("HTTPS_PROXY", DEAD_PROXY), ("HTTP_PROXY", DEAD_PROXY)],
+    );
     let first = user("вопрос при лежащем сервере");
     assert_eq!(
         codex(&p, sess, "turn-1", std::slice::from_ref(&first), ""),
@@ -637,8 +685,10 @@ fn proxy_spool_when_server_down() {
     assert!(log.contains("снова принимает записи"), "{log}");
 }
 
-/// §8.2: предел спула (`ZAM_TEST_PROXY_SPOOL_MAX=4096`) — старейшие строки удаляются, остаток
-/// не больше предела, в нём последние шаги; `record.dropped > 0` в `/_zam/status`.
+/// §8.2: предел спула (`ZAM_TEST_PROXY_SPOOL_MAX=4096`) — старейшие строки удаляются раньше,
+/// чем дописываются новые (решение контроллера M9.1): файл спула ни при каком чтении не больше
+/// предела, все его строки разбираются, в нём последние шаги; `record.dropped > 0` в
+/// `/_zam/status`.
 #[test]
 fn proxy_spool_cap() {
     let _g = serial();
@@ -651,23 +701,29 @@ fn proxy_spool_cap() {
     s.register(sess);
     let p = Proxy::start_env(s.home.clone(), &[], &[("ZAM_TEST_PROXY_SPOOL_MAX", "4096")]);
     let n = 12u64;
+    let spool = proxy_dir(&s.home)
+        .join("spool")
+        .join(format!("{}.jsonl", hex16("codex", sess)));
+    // наибольший размер файла спула за все чтения
+    let mut largest = 0u64;
     let mut input = Vec::new();
     for i in 1..=n {
         input.push(user(&format!("{i}: {}", "длинный вопрос ".repeat(60))));
         assert_eq!(codex(&p, sess, &format!("turn-{i}"), &input, ""), 200);
+        largest = largest.max(std::fs::metadata(&spool).map_or(0, |m| m.len()));
     }
-    let spool = proxy_dir(&s.home)
-        .join("spool")
-        .join(format!("{}.jsonl", hex16("codex", sess)));
+    let last = format!(r#""seq":{n},"#);
     let text = wait_for(
         "последний шаг в спуле",
         RECORD_WAIT,
         || {
-            std::fs::read_to_string(&spool)
-                .ok()
-                .filter(|t| t.contains(&format!(r#""seq":{n},"#)))
+            let t = std::fs::read_to_string(&spool).ok()?;
+            largest = largest.max(t.len() as u64);
+            let whole = t.lines().all(|l| serde_json::from_str::<Value>(l).is_ok());
+            (whole && t.ends_with('\n') && t.contains(&last)).then_some(t)
         },
     );
+    assert!(largest <= 4096, "файл спула вырос до {largest} байт");
     assert!(text.len() <= 4096, "{}", text.len());
     let kept: Vec<u64> = text
         .lines()
@@ -732,8 +788,9 @@ fn proxy_old_server_without_feature() {
 
 /// П4, П12: значения `Authorization`, `x-api-key`, `cookie`, `chatgpt-account-id`,
 /// `x-codex-turn-state`, пароль прокси из `.env` Codex и ключ API в тексте запроса (всё —
-/// склейкой) не попадают ни в `proxy.log`, ни в `spool/` (первая отправка шагов получает 503 —
-/// спул появляется), ни в `sessions/`, `reg/`, ни в тела запросов к серверу zam.
+/// склейкой), а также токен сервера zam не попадают ни в `proxy.log`, ни в `spool/` (первая
+/// отправка шагов получает 503 — спул появляется), ни в `sessions/`, `reg/`, ни в тела запросов
+/// к серверу zam.
 #[test]
 fn proxy_secrets_never_logged_or_sent() {
     let _g = serial();
@@ -813,23 +870,135 @@ fn proxy_secrets_never_logged_or_sent() {
         );
     }
     places.extend(bodies.into_iter().map(|b| ("сервер zam".to_string(), b)));
+    // и токен сервера zam (`Authorization` записи) — ни в журнале, ни в файлах посредника
     for secret in [
-        &bearer,
+        bearer.as_str(),
         &api_key,
         &cookie,
         &account,
         &turn_state,
         &pw,
         &sk_ant,
+        TOKEN,
     ] {
         for (place, t) in &places {
-            assert!(!t.contains(secret.as_str()), "значение в {place}:\n{t}");
+            assert!(!t.contains(secret), "значение в {place}:\n{t}");
         }
     }
     // шаг дошёл, ключ в тексте — замаскирован
     let sent = posts(&seen, &path);
     let prompt = sent[1]["steps"][0]["prompt"].as_str().unwrap_or_default();
     assert!(prompt.starts_with("проверь ключ"), "{prompt}");
+}
+
+/// Решение контроллера M9.1: сервер записи — настройками проекта, а не `ZAM_URL` окружения
+/// `serve`. У `serve` `ZAM_URL` — сервер B с токеном окружения (склейкой), в настройках —
+/// сервер A: шаг сессии с сервером A и расход — на A с токеном настроек, токен окружения на A не
+/// уходит; шаг сессии с сервером B не уходит никуда (строка в журнал одна); на B — ни одного
+/// запроса.
+#[test]
+fn proxy_server_from_settings_not_env() {
+    let _g = serial();
+    let s = Sandbox::new("server-settings");
+    let body = br#"{"status":"ok","features":["memory_proxy"],"accepted":1,"duplicates":0,
+        "renumbered":0}"#;
+    let (a, seen_a) = upstream(vec![ok_json(body)]);
+    let (b, seen_b) = upstream(vec![ok_json(body)]);
+    s.write_config(Some((&a, TOKEN)));
+    let (base, _) = model_api();
+    s.agents(true, &base);
+    s.register_at("sess-srv-a", Some(&a));
+    s.register_at("sess-srv-b", Some(&b));
+    let env_token = ["zam_", "env_", "token_", "fx"].concat();
+    let p = Proxy::start_env(
+        s.home.clone(),
+        &[],
+        &[("ZAM_URL", b.as_str()), ("ZAM_TOKEN", env_token.as_str())],
+    );
+    assert_eq!(codex(&p, "sess-srv-a", "turn-1", &[user("а")], ""), 200);
+    assert_eq!(codex(&p, "sess-srv-b", "turn-1", &[user("б")], ""), 200);
+    assert_eq!(codex(&p, "sess-srv-free", "turn-1", &[user("в")], ""), 200);
+    let path_a = "/api/v1/sessions/sess-srv-a/steps";
+    wait_for(
+        "шаг и расход на сервере настроек",
+        RECORD_WAIT,
+        || {
+            let seen = seen_a.lock().unwrap();
+            let has = |path: &str| seen.iter().any(|r| r.method == "POST" && r.path == path);
+            (has(path_a) && has("/api/v1/usage/models")).then_some(())
+        },
+    );
+    wait_for(
+        "шаг сессии с сервером B отброшен",
+        RECORD_WAIT,
+        || (status(&p)["record"]["dropped"].as_u64() >= Some(1)).then_some(()),
+    );
+    assert!(
+        seen_b.lock().unwrap().is_empty(),
+        "на сервер ZAM_URL — ни одного запроса"
+    );
+    let bearer = format!("Bearer {TOKEN}");
+    for r in seen_a.lock().unwrap().iter() {
+        assert_eq!(
+            r.header("authorization"),
+            Some(bearer.as_str()),
+            "{}",
+            r.path
+        );
+        assert!(!r.path.contains("sess-srv-b"), "{}", r.path);
+    }
+    let log = p.log();
+    assert_eq!(
+        log.lines()
+            .filter(|l| l.contains("не сервер настроек"))
+            .count(),
+        1,
+        "{log}"
+    );
+    assert!(!log.contains(&env_token), "{log}");
+}
+
+/// §8.2: диск полон (спул не записать: на месте каталога `spool` — файл) — запись выключается
+/// до перезапуска: `recording: false`, строка в журнал одна, следующие шаги отброшены; передача
+/// агенту идёт как прежде.
+#[test]
+fn proxy_disk_full_keeps_forwarding() {
+    let _g = serial();
+    let s = Sandbox::new("disk-full");
+    let (url, _) = common::stub(503, r#"{"status":503}"#, Duration::ZERO);
+    s.write_config(Some((&url, TOKEN)));
+    let (base, seen) = model_api();
+    s.agents(true, &base);
+    let sess = "sess-full-fx";
+    s.register(sess);
+    std::fs::write(proxy_dir(&s.home).join("spool"), "не каталог").unwrap();
+    let p = Proxy::start(s.home.clone(), &[]);
+    let mut input = vec![user("вопрос 1")];
+    assert_eq!(codex(&p, sess, "turn-1", &input, ""), 200);
+    let st = wait_for("recording: false", RECORD_WAIT, || {
+        let st = status(&p);
+        (st["record"]["recording"] == false).then_some(st)
+    });
+    assert!(st["record"]["last_error"].is_string(), "{st}");
+    for i in 2..=3 {
+        input.push(user(&format!("вопрос {i}")));
+        assert_eq!(codex(&p, sess, &format!("turn-{i}"), &input, ""), 200);
+    }
+    wait_for(
+        "шаги после выключения отброшены",
+        RECORD_WAIT,
+        || (status(&p)["record"]["dropped"].as_u64() >= Some(3)).then_some(()),
+    );
+    assert_eq!(seen.lock().unwrap().len(), 3, "все запросы дошли до модели");
+    let log = p.log();
+    assert_eq!(
+        log.lines()
+            .filter(|l| l.contains("спул не записан"))
+            .count(),
+        1,
+        "{log}"
+    );
+    assert_eq!(status(&p)["record"]["recording"], false);
 }
 
 /// Пересылающая заглушка перед сервером `target`: запрос уходит туда как есть (с
