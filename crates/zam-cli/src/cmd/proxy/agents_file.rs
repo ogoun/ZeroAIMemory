@@ -2,18 +2,32 @@
 //! значения изменённых ключей их настроек, вышестоящие адреса. Здесь — чтение; запись — `zam proxy
 //! enable|disable` (задача 9).
 //!
-//! - [`read_agents`]: нет файла — пустой [`AgentsFile`]; файл больше [`AGENTS_MAX`], не читается
-//!   или не разбирается — тоже пустой, со строкой в журнале посредника (без содержимого файла).
+//! - [`read_agents`] **[решение исполнителя M9.1]** различает «нет файла» и «сбой»: нет файла —
+//!   `Ok` с пустым [`AgentsFile`] (агенты не включены, маршруты — по умолчанию); файл есть, но
+//!   больше [`AGENTS_MAX`], не читается или не разбирается — [`AgentsError`] с видом сбоя без
+//!   содержимого файла. Сбой нельзя подменять пустым значением: маршрут ушёл бы на адрес по
+//!   умолчанию вместо сохранённого шлюза пользователя — вместе с его учётными данными.
+//! - Контракт для записи (задача 9): файл пишется целиком во временный рядом и ставится на место
+//!   переименованием — недописанный файл посредник прочтёт как сбой; `Err` из [`read_agents`] у
+//!   `enable|disable` — отказ команды, а не запись поверх пустого значения: пропали бы `saved`
+//!   (прежние значения настроек агентов пользователя).
 //! - Поля — с `#[serde(default)]`: файл другой версии `zam` (меньше или больше полей) читается.
 //! - `Debug` ([`AgentEntry`]) не печатает значения: в `ours` — адреса с ключом установки, в
 //!   `upstream` и `saved` — адреса пользователя.
 //! - [`AgentsCache`] — для приёма: файл перечитывается, только когда изменились его время или
 //!   размер (`enable` и `disable` правят его при работающем посреднике).
+//!   - Сбой чтения не запоминается: следующий запрос читает файл снова. До тех пор — последнее
+//!     содержимое, прочитанное из файла; его нет — [`AgentsError`] (маршрут агента отвечает 502).
+//!   - Файла не стало — прежнее содержимое забывается **[решение исполнителя M9.1]**: испорченный
+//!     файл после этого — тоже 502, а не умолчания и не устаревший адрес.
+//!   - Сбой пишется в журнал посредника один раз, пока не сменится его вид; восстановление —
+//!     строкой «agents.json снова читается».
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
+use serde_json::error::Category;
 
 use super::log::log;
 use super::paths::ProxyPaths;
@@ -79,61 +93,139 @@ impl std::fmt::Debug for AgentEntry {
     }
 }
 
-/// `agents.json` из каталога посредника (см. модуль): нет файла или он негоден — пустой.
-pub fn read_agents(p: &ProxyPaths) -> AgentsFile {
-    match load(p) {
-        Ok(af) => af,
-        Err(why) => {
-            log(
-                p,
-                &format!("agents.json не прочитан ({why}): маршруты — по умолчанию"),
-            );
-            AgentsFile::default()
-        }
+/// Сбой чтения `agents.json`: файл есть, но не читается или не разбирается (модуль).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentsError {
+    /// Вид сбоя без содержимого файла: вид ошибки ввода-вывода, «больше … КиБ» или вид и место
+    /// ошибки разбора.
+    pub why: String,
+}
+
+impl std::fmt::Display for AgentsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "~/.zeroaimemory/proxy/agents.json не читается ({})",
+            self.why
+        )
     }
 }
 
-/// Чтение и разбор `agents.json`; ошибка — причина без содержимого файла.
-fn load(p: &ProxyPaths) -> Result<AgentsFile, String> {
+impl std::error::Error for AgentsError {}
+
+/// `agents.json` из каталога посредника (см. модуль): нет файла — пустой, сбой — [`AgentsError`].
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "потребитель — задача 9: zam proxy enable|disable")
+)]
+pub fn read_agents(p: &ProxyPaths) -> Result<AgentsFile, AgentsError> {
+    load(p).map(Option::unwrap_or_default)
+}
+
+/// Чтение и разбор `agents.json`: нет файла — `None`.
+fn load(p: &ProxyPaths) -> Result<Option<AgentsFile>, AgentsError> {
+    let why = |why: String| AgentsError { why };
     let path = p.agents();
     let len = match std::fs::metadata(&path) {
         Ok(m) => m.len(),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(AgentsFile::default()),
-        Err(e) => return Err(format!("{:?}", e.kind())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(why(format!("{:?}", e.kind()))),
     };
     if len > AGENTS_MAX {
-        return Err(format!("больше {} КиБ", AGENTS_MAX / 1024));
+        return Err(why(format!("больше {} КиБ", AGENTS_MAX / 1024)));
     }
-    let bytes = std::fs::read(&path).map_err(|e| format!("{:?}", e.kind()))?;
+    let bytes = match std::fs::read(&path) {
+        Ok(b) => b,
+        // удалён между проверкой и чтением
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(why(format!("{:?}", e.kind()))),
+    };
     let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
-    serde_json::from_slice(bytes)
-        .map_err(|e| format!("строка {}, столбец {}", e.line(), e.column()))
+    serde_json::from_slice(bytes).map(Some).map_err(|e| {
+        // текст ошибки serde_json может цитировать значения файла — только вид и место
+        let kind = match e.classify() {
+            Category::Eof => "JSON оборван",
+            Category::Syntax => "не JSON",
+            Category::Data => "не тот формат",
+            Category::Io => "чтение",
+        };
+        why(format!(
+            "{kind}: строка {}, столбец {}",
+            e.line(),
+            e.column()
+        ))
+    })
 }
 
 /// Отметка файла: время изменения и размер; нет файла — `None`.
 type Stamp = Option<(Option<SystemTime>, u64)>;
 
-/// `agents.json` для приёма: перечитывается, только когда изменилась отметка файла (модуль).
+/// Отметка `agents.json`; не определить (сбой, кроме «нет файла») — `None`: читать заново.
+fn stamp(p: &ProxyPaths) -> Option<Stamp> {
+    match std::fs::metadata(p.agents()) {
+        Ok(m) => Some(Some((m.modified().ok(), m.len()))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(None),
+        Err(_) => None,
+    }
+}
+
+/// `agents.json` для приёма (модуль): перечитывается, когда изменилась отметка файла; сбой
+/// чтения — последнее содержимое из файла или [`AgentsError`].
 #[derive(Default)]
 pub struct AgentsCache {
-    cur: Mutex<Option<(Stamp, Arc<AgentsFile>)>>,
+    cur: Mutex<CacheState>,
+}
+
+/// Состояние [`AgentsCache`].
+#[derive(Default)]
+struct CacheState {
+    /// Последнее удачное чтение (нет файла — тоже удача) под отметкой файла, взятой до чтения;
+    /// отметки не было — `None`, следующий запрос читает снова. Сбой чтения его не меняет.
+    last: Option<(Stamp, Arc<AgentsFile>)>,
+    /// Последнее содержимое, прочитанное из существующего файла, — замена при сбое чтения.
+    /// Файла не стало — сбрасывается: прежнее содержимое устарело.
+    good: Option<Arc<AgentsFile>>,
+    /// Вид сбоя, уже записанный в журнал (повтор — без новой строки).
+    failed: Option<String>,
 }
 
 impl AgentsCache {
-    /// Текущее содержимое `agents.json`.
-    pub fn get(&self, p: &ProxyPaths) -> Arc<AgentsFile> {
-        let stamp: Stamp = std::fs::metadata(p.agents())
-            .ok()
-            .map(|m| (m.modified().ok(), m.len()));
-        let mut cur = self.cur.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some((s, af)) = cur.as_ref()
-            && *s == stamp
+    /// Текущее содержимое `agents.json` (модуль); сбой чтения без прежнего содержимого из файла —
+    /// [`AgentsError`].
+    pub fn get(&self, p: &ProxyPaths) -> Result<Arc<AgentsFile>, AgentsError> {
+        // отметка — до чтения: файл, изменённый во время чтения, перечитается следующим запросом
+        let stamp = stamp(p);
+        let mut st = self.cur.lock().unwrap_or_else(PoisonError::into_inner);
+        if let (Some(now), Some((was, af))) = (&stamp, &st.last)
+            && now == was
         {
-            return Arc::clone(af);
+            return Ok(Arc::clone(af));
         }
-        let af = Arc::new(read_agents(p));
-        *cur = Some((stamp, Arc::clone(&af)));
-        af
+        match load(p) {
+            Ok(read) => {
+                let from_file = read.is_some();
+                let af = Arc::new(read.unwrap_or_default());
+                st.good = from_file.then(|| Arc::clone(&af));
+                st.last = stamp.map(|s| (s, Arc::clone(&af)));
+                if st.failed.take().is_some() {
+                    log(p, "agents.json снова читается");
+                }
+                Ok(af)
+            }
+            Err(e) => {
+                let fallback = st.good.clone();
+                if st.failed.as_deref() != Some(e.why.as_str()) {
+                    let then = if fallback.is_some() {
+                        "маршруты — по прежнему содержимому файла"
+                    } else {
+                        "маршруты агентов отвечают 502"
+                    };
+                    log(p, &format!("{e}: {then}"));
+                    st.failed = Some(e.why.clone());
+                }
+                fallback.ok_or(e)
+            }
+        }
     }
 }
 
@@ -141,6 +233,7 @@ impl AgentsCache {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+    use std::time::Duration;
 
     fn tmp(name: &str) -> PathBuf {
         let d = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -151,17 +244,49 @@ mod tests {
         d
     }
 
-    /// Нет файла — пусто; файл с BOM и неизвестным полем читается; негодный — пусто и строка в
-    /// журнале без содержимого файла; кэш перечитывает файл после правки.
+    /// Файл `agents.json` с содержимым `text`.
+    fn put(p: &ProxyPaths, text: &str) {
+        std::fs::create_dir_all(&p.root).unwrap();
+        std::fs::write(p.agents(), text).unwrap();
+    }
+
+    /// Файл `agents.json` с содержимым `text` и временем изменения `T0 + secs` с: отметку кэша
+    /// задаёт тест, а не часы файловой системы (у грубых часов две записи подряд — то же время).
+    fn put_at(p: &ProxyPaths, text: &str, secs: u64) {
+        put(p, text);
+        std::fs::File::options()
+            .write(true)
+            .open(p.agents())
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(T0 + secs))
+            .unwrap();
+    }
+
+    /// Начало времён изменения файлов в тестах кэша, с от эпохи Unix.
+    const T0: u64 = 1_700_000_000;
+
+    /// Содержимое с сохранённым вышестоящим адресом Claude `upstream`.
+    fn with_upstream(upstream: &str) -> String {
+        let claude = serde_json::json!({"enabled": true, "upstream": upstream});
+        serde_json::json!({"v": 1, "agents": {"claude-code": claude}}).to_string()
+    }
+
+    /// Испорченный файл `text`, дополненный пробелами до `len` байт: отметка (время, размер) — как
+    /// у исправленного файла длины `len`.
+    fn padded(text: &str, len: usize) -> String {
+        format!("{text}{}", " ".repeat(len - text.len()))
+    }
+
+    /// Нет файла — пусто, не сбой; файл с BOM и неизвестным полем читается; негодный (не JSON,
+    /// больше 1 МиБ, каталог на месте файла) — [`AgentsError`] без содержимого файла.
     #[test]
     fn read_agents_forms() {
         let p = ProxyPaths::new(&tmp("proxy-agents-file"));
-        assert_eq!(read_agents(&p), AgentsFile::default());
-        std::fs::create_dir_all(&p.root).unwrap();
+        assert_eq!(read_agents(&p), Ok(AgentsFile::default()));
         let text = r#"{"v":1,"port":7811,"future":true,"agents":{"kimi-code":{"enabled":true,
             "kimi_hosts":{"api.kimi.com":"https://api.kimi.com"},"ours":{"base_url":"секрет-1"}}}}"#;
-        std::fs::write(p.agents(), format!("\u{feff}{text}")).unwrap();
-        let af = read_agents(&p);
+        put(&p, &format!("\u{feff}{text}"));
+        let af = read_agents(&p).unwrap();
         assert_eq!((af.v, af.port), (1, 7811));
         let kimi = &af.agents["kimi-code"];
         assert!(kimi.enabled);
@@ -172,12 +297,96 @@ mod tests {
             dbg.contains("base_url") && !dbg.contains("секрет-1"),
             "{dbg}"
         );
+        put(&p, "{\"agents\": [секрет-2");
+        let e = read_agents(&p).unwrap_err();
+        assert!(e.to_string().contains("agents.json не читается"), "{e}");
+        assert!(!e.to_string().contains("секрет-2"), "{e}");
+        put(&p, &" ".repeat(AGENTS_MAX as usize + 1));
+        let e = read_agents(&p).unwrap_err();
+        assert!(e.why.contains("КиБ"), "{e}");
+        std::fs::remove_file(p.agents()).unwrap();
+        std::fs::create_dir(p.agents()).unwrap();
+        assert!(read_agents(&p).is_err());
+    }
+
+    /// Рецензия задачи 2: файл испорчен — кэш отдаёт прежнее содержимое (сохранённый адрес
+    /// пользователя, а не умолчание), сбой в журнале один раз и без содержимого файла; файл
+    /// исправлен — новое содержимое, даже под той же отметкой, что у испорченного (сбой не
+    /// запомнен).
+    #[test]
+    fn cache_keeps_good_on_read_failure() {
+        let p = ProxyPaths::new(&tmp("proxy-agents-cache-good"));
         let cache = AgentsCache::default();
-        assert_eq!(*cache.get(&p), af);
-        std::fs::write(p.agents(), "{\"agents\": [секрет-2").unwrap();
-        assert_eq!(*cache.get(&p), AgentsFile::default());
+        put_at(&p, &with_upstream("https://gw-1.example"), 0);
+        let first = cache.get(&p).unwrap();
+        assert_eq!(
+            first.agents["claude-code"].upstream.as_deref(),
+            Some("https://gw-1.example")
+        );
+        let fixed = with_upstream("https://gw-2.example.org");
+        let secret = ["секрет", "-", "3"].concat();
+        let broken = format!("{{\"agents\": {{\"claude-code\": \"{secret}");
+        put_at(&p, &padded(&broken, fixed.len()), 1);
+        for _ in 0..3 {
+            assert_eq!(cache.get(&p), Ok(Arc::clone(&first)), "прежнее содержимое");
+        }
         let log = std::fs::read_to_string(p.log()).unwrap();
-        assert!(log.contains("agents.json не прочитан"), "{log}");
-        assert!(!log.contains("секрет-2"), "{log}");
+        assert_eq!(log.matches("agents.json не читается").count(), 1, "{log}");
+        assert!(log.contains("по прежнему содержимому"), "{log}");
+        assert!(!log.contains(&secret), "{log}");
+        put_at(&p, &fixed, 1);
+        let got = cache.get(&p).unwrap();
+        assert_eq!(
+            got.agents["claude-code"].upstream.as_deref(),
+            Some("https://gw-2.example.org")
+        );
+        let log = std::fs::read_to_string(p.log()).unwrap();
+        assert!(log.contains("agents.json снова читается"), "{log}");
+    }
+
+    /// Рецензия задачи 2: файл испорчен, а прежнего содержимого из файла нет (с запуска, после
+    /// «нет файла», после удаления файла) — [`AgentsError`], не пустое значение и не умолчания;
+    /// исправленный файл под той же отметкой читается со следующего запроса.
+    #[test]
+    fn cache_failure_without_good() {
+        let p = ProxyPaths::new(&tmp("proxy-agents-cache-bad"));
+        let cache = AgentsCache::default();
+        assert_eq!(cache.get(&p), Ok(Arc::default()), "нет файла — пусто");
+        let fixed = with_upstream("https://gw.example");
+        put_at(&p, &padded("{\"agents\": ", fixed.len()), 0);
+        for _ in 0..2 {
+            let e = cache.get(&p).unwrap_err();
+            assert!(e.to_string().contains("agents.json не читается"), "{e}");
+        }
+        let log = std::fs::read_to_string(p.log()).unwrap();
+        assert_eq!(
+            log.matches("маршруты агентов отвечают 502").count(),
+            1,
+            "{log}"
+        );
+        put_at(&p, &fixed, 0);
+        assert!(cache.get(&p).unwrap().agents.contains_key("claude-code"));
+        // файла не стало — пусто; затем испорченный файл — сбой, а не прежнее содержимое
+        std::fs::remove_file(p.agents()).unwrap();
+        assert_eq!(cache.get(&p), Ok(Arc::default()));
+        put_at(&p, "[", 1);
+        assert!(cache.get(&p).is_err());
+        assert!(AgentsCache::default().get(&p).is_err(), "с запуска — сбой");
+    }
+
+    /// Рецензия задачи 2: нет файла — пустое значение, не сбой (маршруты по умолчанию, журнал
+    /// пуст); файла не стало — тоже пусто, а не прежнее содержимое.
+    #[test]
+    fn cache_missing_file_is_empty() {
+        let p = ProxyPaths::new(&tmp("proxy-agents-cache-missing"));
+        let cache = AgentsCache::default();
+        for _ in 0..2 {
+            assert_eq!(cache.get(&p), Ok(Arc::default()));
+        }
+        put_at(&p, &with_upstream("https://gw.example"), 0);
+        assert!(cache.get(&p).unwrap().agents.contains_key("claude-code"));
+        std::fs::remove_file(p.agents()).unwrap();
+        assert_eq!(cache.get(&p), Ok(Arc::default()));
+        assert!(!p.log().exists(), "нет файла — не сбой: журнал пуст");
     }
 }

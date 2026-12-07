@@ -1,6 +1,7 @@
 //! Передача вверх посредника памяти (M9.1 §7.1, §7.2, §10.1; задача 2): побайтная передача SSE,
-//! сжатых ответов и тел запросов, фильтр hop-by-hop, 426, 403 для чужого хоста Kimi, обрыв
-//! клиента посреди потока (Review Focus 1), добавка ко времени первого байта (П3).
+//! сжатых ответов и тел запросов, фильтр hop-by-hop, 426, 403 для чужого хоста Kimi, 502 при
+//! нечитаемом `agents.json`, обрыв клиента посреди потока (Review Focus 1), добавка ко времени
+//! первого байта (П3).
 //!
 //! Посредник — процесс `zam proxy serve` ([`common::proxy`]), вышестоящий API — заглушка в
 //! процессе теста ([`common::upstream`]). `agents.json` песочницы направляет `upstream` Claude и
@@ -394,6 +395,50 @@ fn proxy_websocket_426() {
     assert_eq!(r.status, 426, "{}", r.text());
     assert!(r.text().contains("\"zam\":\"proxy\""), "{}", r.text());
     assert!(seen.lock().unwrap().is_empty());
+}
+
+/// Рецензия задачи 2: `agents.json` есть, но не разбирается, а прежнего содержимого у посредника
+/// нет — маршрут агента отвечает 502 «agents.json не читается», а не уходит на адрес по умолчанию;
+/// содержимого файла нет ни в ответе, ни в журнале. Файл исправлен — передача на сохранённый
+/// адрес со следующего запроса.
+#[test]
+fn proxy_agents_file_unreadable_502() {
+    let (base, seen) = upstream(vec![ok_json(br#"{"ok":true}"#)]);
+    let home = common::sandbox("proxy-forward", "agents-unreadable");
+    let dir = common::proxy::proxy_dir(&home);
+    std::fs::create_dir_all(&dir).unwrap();
+    let secret = ["gw-", "секрет-", "7"].concat();
+    std::fs::write(
+        dir.join("agents.json"),
+        format!("{{\"v\": 1, \"agents\": {{\"claude-code\": {{\"upstream\": \"{secret}"),
+    )
+    .unwrap();
+    let p = Proxy::start(home.clone(), &[]);
+    let key = p.key();
+    let line = format!("POST /k/{key}/claude/v1/messages HTTP/1.1");
+    let r = send(p.port, &line, b"{}");
+    assert_eq!(r.status, 502, "{}", r.text());
+    let body: Value = serde_json::from_slice(&r.body).unwrap();
+    assert_eq!(body["zam"], "proxy", "{body}");
+    assert_eq!(body["error"], "agents_file", "{body}");
+    assert!(
+        body["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("agents.json не читается")),
+        "{body}"
+    );
+    assert!(!r.text().contains(&secret), "{}", r.text());
+    assert!(seen.lock().unwrap().is_empty(), "запрос ушёл вверх");
+    let log = log_with(&p, "/k/***/claude/v1/messages: 502 agents_file");
+    assert!(log.contains("маршруты агентов отвечают 502"), "{log}");
+    assert!(!log.contains(&secret) && !log.contains(&key), "{log}");
+    write_agents(
+        &home,
+        &json!({"v": 1, "agents": {"claude-code": {"enabled": true, "upstream": base}}}),
+    );
+    let r = send(p.port, &line, b"{}");
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(seen.lock().unwrap().len(), 1);
 }
 
 /// §7.1: хост Kimi не из `agents.json` — 403, вверх ничего не уходит; хост из `kimi_hosts` —

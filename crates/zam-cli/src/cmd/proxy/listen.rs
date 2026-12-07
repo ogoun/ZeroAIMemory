@@ -9,8 +9,8 @@
 //!   в [`Stats`](super::control::Stats): прибавляет только поток приёма, убавляет поток
 //!   соединения при выходе.
 //! - Запрос: заголовки и тело ([`super::http`]), затем `/_zam/*` — [`super::control`], прочее —
-//!   [`Handler`]: маршруты агентов ([`AgentRoutes`]) — 403, 404, 426 или передача вверх
-//!   ([`super::upstream`]).
+//!   [`Handler`]: маршруты агентов ([`AgentRoutes`]) — 403, 404, 426, 502 (`agents.json` не
+//!   читается) или передача вверх ([`super::upstream`]).
 //! - **Закрытие приёма** (`/_zam/drain`, [`ServeHandle::drain`]): поток приёма будится
 //!   соединением к себе, закрывает слушающий сокет и отпускает `serve.lock` — новый `serve`
 //!   занимает порт сразу (§9.5); в stdout — строка `drained`. Открытые соединения дообслуживают
@@ -96,9 +96,10 @@ pub(crate) trait Handler: Send + Sync {
 }
 
 /// Маршруты агентов (§7.1, §7.2): путь → агент и вышестоящий адрес ([`route`]); неверный ключ и
-/// хост Kimi не из `agents.json` — 403, неизвестный префикс — 404, WebSocket — 426; иначе передача
-/// вверх ([`upstream::forward`]) с отводом [`NullTap`] (разбор копии — задача 4). Строка журнала
-/// на запрос — агент, метод, маска пути, статус, время; без значений заголовков и тел.
+/// хост Kimi не из `agents.json` — 403, неизвестный префикс — 404, WebSocket — 426, `agents.json`
+/// не читается и прежнего содержимого нет ([`AgentsCache`]) — 502; иначе передача вверх
+/// ([`upstream::forward`]) с отводом [`NullTap`] (разбор копии — задача 4). Строка журнала на
+/// запрос — агент, метод, маска пути, статус, время; без значений заголовков и тел.
 struct AgentRoutes {
     key: String,
     paths: ProxyPaths,
@@ -157,7 +158,13 @@ impl Handler for AgentRoutes {
             let msg = "посредник памяти не передаёт WebSocket — нужен HTTP (SSE)";
             return deny(out, 426, "websocket", msg);
         }
-        let base = match route::upstream_base(&self.agents.get(&self.paths), &kind) {
+        let agents = match self.agents.get(&self.paths) {
+            Ok(af) => af,
+            // сбой чтения без прежнего содержимого — не умолчания: запрос с учётными данными
+            // пользователя ушёл бы не на его шлюз
+            Err(e) => return deny(out, 502, "agents_file", &e.to_string()),
+        };
+        let base = match route::upstream_base(&agents, &kind) {
             Ok(b) => b,
             Err(e) => {
                 let msg = "хост Kimi не из ~/.zeroaimemory/proxy/agents.json — посредник не \
