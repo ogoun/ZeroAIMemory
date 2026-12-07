@@ -1912,13 +1912,19 @@ mod tests {
         assert_eq!(std::fs::read(&q).unwrap(), body, "очередь на месте");
         let got = log();
         assert_eq!(got.lines().count(), 1, "{got}");
-        assert!(
-            got.contains(
-                "checkpoint files/changed: очередь не отправлена — остаток бюджета меньше 15 мс \
-                 (прошло 5"
-            ),
-            "{got}"
-        );
+        // прошло не меньше 5 с; под нагрузкой и 6128 мс (i:01M8VEAZRYEJDB6RFC4ZNG6NVM)
+        let head = "checkpoint files/changed: очередь не отправлена — остаток бюджета меньше 15 мс \
+                    (прошло ";
+        let tail = got
+            .split_once(head)
+            .map(|(_, t)| t)
+            .unwrap_or_else(|| panic!("{got}"));
+        let ms: u64 = tail
+            .split(" мс")
+            .next()
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_else(|| panic!("{got}"));
+        assert!(ms >= 5_000, "{got}");
     }
 
     fn line(path: &str, symbols: usize) -> Changed {
