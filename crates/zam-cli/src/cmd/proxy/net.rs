@@ -18,22 +18,30 @@
 //!   как нет) — из того же окружения `env`, что и ключи **[решение исполнителя M9.1]**: правило
 //!   [`kimi_home`] и `init::codex_mcp::codex_home`, но без чтения окружения процесса — источник
 //!   проверяется тестами в песочнице. Окружение посредника снимает [`process_env`].
-//!
-//! [`kimi_home`]: crate::cmd::hook::kimi_home
 //! - **[`proxy_for`]:** `https://` — `HTTPS_PROXY`, иначе `ALL_PROXY`; `http://` — `HTTP_PROXY`,
-//!   иначе `ALL_PROXY` (как curl, reqwest, httpx). Хост из `NO_PROXY` — напрямую: `*` — всё;
-//!   `example.com`, `.example.com` и `*.example.com` — сам домен и его поддомены (как reqwest и
-//!   curl ≥ 7.86); `хост:порт` — только этот порт (без порта в адресе — 80 или 443); IP — точно;
-//!   подсеть `10.0.0.0/8` — адреса IP из неё **[решение исполнителя M9.1]**. Регистр не важен.
+//!   иначе `ALL_PROXY` (как curl, reqwest у Codex, httpx у Kimi Code). Хост из `NO_PROXY` —
+//!   напрямую: `*` — всё; `example.com`, `.example.com` и `*.example.com` — сам домен и его
+//!   поддомены (как reqwest и curl ≥ 7.86); `хост:порт` — только этот порт (без порта в адресе —
+//!   80 или 443); IP — точно; подсеть `10.0.0.0/8` — адреса IP из неё **[решение исполнителя
+//!   M9.1]**. Регистр не важен.
+//! - **Claude Code и `HTTP_PROXY`** **[решение контроллера M9.1]**: Claude Code — Node; по его
+//!   документации о корпоративном прокси («Corporate proxy configuration», Claude Code docs:
+//!   `HTTPS_PROXY`, а `HTTP_PROXY` — если HTTPS недоступен) и как `EnvHttpProxyAgent` в undici,
+//!   к `https://` он идёт через `HTTP_PROXY`, когда `HTTPS_PROXY` не задан. Поэтому у Claude
+//!   [`AgentNet`] для `https` — `HTTPS_PROXY`, иначе `HTTP_PROXY` (затем `ALL_PROXY`, как у всех);
+//!   `NO_PROXY` действует так же.
 //! - **`NO_PROXY` Claude Code** содержит и добавку `zam proxy enable` (`127.0.0.1,localhost`,
-//!   §4.1): §4.3 велит брать его «без нашего `NO_PROXY`», но отличить добавку от своих значений
-//!   пользователя по файлу нельзя (прежнее значение — в `agents.json`, формат — задача 9). Добавка
-//!   остаётся **[решение исполнителя M9.1]**: она касается только вышестоящего адреса на петле, а
-//!   туда прямой путь верен — удалённый прокси до петли пользователя не дотянется.
-//! - **Только HTTP(S)-прокси** (`http://`, `https://`, без схемы — `http`; CONNECT, §10.1). SOCKS
-//!   (ureq собран без него) и неразбираемый адрес — отказ [`NetError`], маршрут отвечает 502
-//!   **[решение исполнителя M9.1]**: запрос не уходит к API в обход прокси агента — прямой путь из
-//!   сети, где агент ходит через прокси, раскрыл бы API настоящий адрес пользователя.
+//!   §4.1); §4.3 велит брать его «без нашего `NO_PROXY`». Пока добавка остаётся: по одному файлу
+//!   её не отличить от своих значений пользователя, а касается она только вышестоящего адреса на
+//!   петле, куда прямой путь верен — удалённый прокси до петли пользователя не дотянется.
+//!   TODO(M9.1 T9): вычитать добавку по прежнему значению `NO_PROXY` из `saved` в `agents.json`
+//!   (формат ключей `saved` задаёт `zam proxy enable`, решение контроллера M9.1).
+//! - **Только HTTP(S)-прокси** (`http://`, `https://`, без схемы — `http`). ureq ходит через
+//!   HTTP-прокси туннелем `CONNECT` и к `https://`, и к `http://` (абсолютной формы запроса у ureq
+//!   нет; §10.1). SOCKS (ureq собран без него) и неразбираемый адрес — отказ [`NetError`], маршрут
+//!   отвечает 502 **[решение исполнителя M9.1, принято контроллером]**: запрос не уходит к API в
+//!   обход прокси агента — прямой путь из сети, где агент ходит через прокси, раскрыл бы API
+//!   настоящий адрес пользователя.
 //! - **[`NetCache`]** — для приёма: агент ureq ([`upstream::upstream_agent`]) на пару (агент,
 //!   прокси), прокси — по вышестоящему адресу запроса.
 //!   - Источник агента перечитывается, когда изменилась его отметка (время изменения, размер) и
@@ -51,6 +59,8 @@
 //!     дорабатывают на своих), в журнал — признаки «задано/нет».
 //! - **Значения прокси не пишутся никуда:** `Debug` [`AgentNet`] — только «задано/нет», журнал и
 //!   [`NetError`] — виды сбоев и пути файлов.
+//!
+//! [`kimi_home`]: crate::cmd::hook::kimi_home
 use std::collections::HashMap;
 use std::io::Read;
 use std::net::IpAddr;
@@ -77,7 +87,8 @@ pub const SOURCE_MAX: u64 = 1024 * 1024;
 /// запас не доказывает, что после него файл не переписан под той же отметкой (модуль).
 pub const MTIME_SLACK: Duration = Duration::from_secs(2);
 
-/// Прокси агента: значения ключей (пустые — как нет). `Debug` — без значений (модуль).
+/// Действующий прокси агента: значения ключей (пустые — как нет; у Claude Code `https` без
+/// `HTTPS_PROXY` — из `HTTP_PROXY`). `Debug` — без значений (модуль).
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct AgentNet {
     https: Option<String>,
@@ -156,8 +167,9 @@ fn pick<'a>(vars: &'a [(String, String)], key: &str) -> Option<&'a str> {
         .map(|(_, v)| v.as_str())
 }
 
-/// Прокси агента из пар его файла `file` и окружения `env` (модуль).
-fn resolve(file: &[(String, String)], env: &[(String, String)]) -> AgentNet {
+/// Действующий прокси агента `agent` из пар его файла `file` и окружения `env` (модуль): у Claude
+/// Code `https` без `HTTPS_PROXY` — `HTTP_PROXY` **[решение контроллера M9.1]**.
+fn resolve(agent: Agent, file: &[(String, String)], env: &[(String, String)]) -> AgentNet {
     let get = |key: &str| {
         pick(file, key)
             .or_else(|| pick(env, key))
@@ -165,9 +177,14 @@ fn resolve(file: &[(String, String)], env: &[(String, String)]) -> AgentNet {
             .filter(|v| !v.is_empty())
             .map(str::to_string)
     };
+    let http = get("HTTP_PROXY");
+    let mut https = get("HTTPS_PROXY");
+    if agent == Agent::Claude && https.is_none() {
+        https.clone_from(&http);
+    }
     AgentNet {
-        https: get("HTTPS_PROXY"),
-        http: get("HTTP_PROXY"),
+        https,
+        http,
         all: get("ALL_PROXY"),
         no_proxy: get("NO_PROXY"),
     }
@@ -246,7 +263,7 @@ pub fn agent_net(agent: Agent, home: &Path, env: &[(String, String)]) -> AgentNe
         .ok()
         .flatten()
         .unwrap_or_default();
-    resolve(&file, env)
+    resolve(agent, &file, env)
 }
 
 /// Пары `ключ=значение` файла `.env` по порядку (как dotenv у Codex):
@@ -591,7 +608,7 @@ impl NetCache {
                 src.good.clone().unwrap_or_default()
             }
         };
-        let net = resolve(&file, &self.env);
+        let net = resolve(agent, &file, &self.env);
         if src.net.as_ref() != Some(&net) {
             if src.net.is_some() {
                 st.agents.retain(|(a, _), _| *a != agent.name());
@@ -777,6 +794,28 @@ mod tests {
             dbg.contains("https: задано") && dbg.contains("http: нет"),
             "{dbg}"
         );
+    }
+
+    /// Решение контроллера M9.1 (Claude Code — Node, документация «corporate proxy»): у Claude с
+    /// одним `HTTP_PROXY` адрес `https://` идёт через прокси, у Codex (и Kimi) — напрямую;
+    /// `HTTPS_PROXY` у Claude сильнее `HTTP_PROXY`; `NO_PROXY` действует и здесь.
+    #[test]
+    fn claude_https_falls_back_to_http_proxy() {
+        let home = tmp("proxy-net-claude-http");
+        let api = "https://api.anthropic.com/v1/messages";
+        let only_http = kv(&[("HTTP_PROXY", "http://h:1")]);
+        let claude = agent_net(Agent::Claude, &home, &only_http);
+        assert_eq!(proxy_for(&claude, api), Some("http://h:1".into()));
+        for agent in [Agent::Codex, Agent::Kimi] {
+            let net = agent_net(agent, &home, &only_http);
+            assert_eq!(proxy_for(&net, api), None, "{}", agent.name());
+        }
+        let both = kv(&[("HTTP_PROXY", "http://h:1"), ("HTTPS_PROXY", "http://s:2")]);
+        let claude = agent_net(Agent::Claude, &home, &both);
+        assert_eq!(proxy_for(&claude, api), Some("http://s:2".into()));
+        let bypass = kv(&[("HTTP_PROXY", "http://h:1"), ("NO_PROXY", ".anthropic.com")]);
+        let claude = agent_net(Agent::Claude, &home, &bypass);
+        assert_eq!(proxy_for(&claude, api), None);
     }
 
     /// §4.3: источники агентов и окружение — по ключу; каталог из `CLAUDE_CONFIG_DIR`,
