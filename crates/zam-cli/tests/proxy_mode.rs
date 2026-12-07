@@ -1,13 +1,15 @@
 //! Режим контекста проекта у посредника памяти (M9.1 §6.2, задача 8): новый режим — только на
-//! границе хода, режимы с сервера — лишь у запроса, который открывает ход; команда
-//! `zam proxy mode`.
+//! границе хода, режимы с сервера обновляются вне потока разбора; команда `zam proxy mode`.
 //!
 //! - Посредник — процесс `zam proxy serve` ([`common::proxy`]), API модели — заглушка
 //!   ([`common::upstream`]), сервер zam — заглушка ([`common::stub_body`]): `GET
-//!   /proxy/settings` отдаёт режимы, которые тест переключает посреди хода. Срок кэша режимов —
-//!   0 (`ZAM_TEST_PROXY_MODES_TTL_MS`): каждый запрос режимов виден заглушке.
+//!   /proxy/settings` отдаёт режимы, которые тест переключает. Срок кэша режимов — 0
+//!   (`ZAM_TEST_PROXY_MODES_TTL_MS`): обновление заказывает каждая граница хода, если прежнее
+//!   закончено.
 //! - Граница хода (решение контроллера M9.1) — как у шагов: Codex — новый `turn_id`; Kimi Code —
 //!   `step_reason=turn_start`, в том числе при прежнем `user_input_id`.
+//! - Обновление идёт в своём потоке (решение контроллера M9.1): ответ сервера действует с
+//!   границы хода после его прихода. Поэтому тест ждёт его повтором новых ходов, а не сном.
 //! - На этапе 1 доступен только «Обычный»: режим `limit` с сервера на новом ходу — шаги
 //!   `mode: normal` и одна строка журнала на сессию.
 mod common;
@@ -23,8 +25,10 @@ use common::proxy::{IO_WAIT, Proxy, proxy_dir, read_body, read_head, write_agent
 use common::upstream::{Scripted, upstream};
 use serde_json::{Value, json};
 
-/// GUID решения песочницы.
+/// GUID решения песочницы (проект Codex).
 const G: &str = "0192f1c4-7a1e-7c3b-9a55-2b1f6f0d9e62";
+/// GUID второго решения (проект Kimi Code): свой корень и свой счёт запросов режимов.
+const G2: &str = "0192f1c4-7a1e-7c3b-9a55-2b1f6f0d9e63";
 /// Токен заглушки сервера zam.
 const TOKEN: &str = "zam_test_token";
 /// Путь Codex к модели (после `/codex`).
@@ -33,6 +37,8 @@ const CODEX_MODEL: &str = "/backend-api/codex/responses";
 const KIMI_HOST: &str = "api.kimi.test";
 /// Срок ожидания разбора и записи шагов.
 const WAIT: Duration = Duration::from_secs(60);
+/// Наибольшее число ходов, которыми тест ждёт обновления режимов.
+const TURNS_MAX: u32 = 40;
 /// Строка журнала о режиме вне доступных.
 const UNSUPPORTED: &str = "не поддерживается этой версией";
 /// Совет на отказ `PUT` токену.
@@ -55,30 +61,38 @@ fn wait_for<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> T {
     }
 }
 
-/// Песочница: проект с решением [`G`] и домашний каталог.
+/// Песочница: проекты с решениями [`G`] (`repo`) и [`G2`] (`repo2`) и домашний каталог.
 struct Sandbox {
     repo: PathBuf,
+    repo2: PathBuf,
     home: PathBuf,
 }
 
 impl Sandbox {
     fn new(name: &str) -> Sandbox {
         let w = common::sandbox("proxy-mode", name);
-        let repo = w.join("repo");
         let home = w.join("home");
-        std::fs::create_dir_all(repo.join(".zeroaimemory")).unwrap();
         std::fs::create_dir_all(home.join(".zeroaimemory")).unwrap();
-        std::fs::write(
-            repo.join(".zeroaimemory/solution.toml"),
-            format!("agent_solution_id = \"{G}\"\nname = \"Посредник\"\n"),
-        )
-        .unwrap();
         std::fs::write(
             home.join(".zeroaimemory/config.toml"),
             "[code]\nauto = false\n",
         )
         .unwrap();
-        Sandbox { repo, home }
+        let project = |dir: &str, guid: &str| {
+            let repo = w.join(dir);
+            std::fs::create_dir_all(repo.join(".zeroaimemory")).unwrap();
+            std::fs::write(
+                repo.join(".zeroaimemory/solution.toml"),
+                format!("agent_solution_id = \"{guid}\"\nname = \"Посредник\"\n"),
+            )
+            .unwrap();
+            repo
+        };
+        Sandbox {
+            repo: project("repo", G),
+            repo2: project("repo2", G2),
+            home,
+        }
     }
 
     /// `~/.zeroaimemory/config.toml`: адрес сервера zam `url` и токен [`TOKEN`].
@@ -89,13 +103,14 @@ impl Sandbox {
         std::fs::write(self.home.join(".zeroaimemory/config.toml"), text).unwrap();
     }
 
-    /// Регистрация сессии `session` агента `agent` (как её пишет хук) с режимами «Обычный».
-    fn register(&self, agent: &str, session: &str) {
+    /// Регистрация сессии `session` агента `agent` (как её пишет хук) в проекте `root` с решением
+    /// `guid` и режимами «Обычный».
+    fn register(&self, agent: &str, session: &str, root: &std::path::Path, guid: &str) {
         let dir = proxy_dir(&self.home).join("reg");
         std::fs::create_dir_all(&dir).unwrap();
-        let repo = self.repo.to_string_lossy();
-        let r = json!({"agent": agent, "session_id": session, "cwd": repo, "root": repo,
-                       "solution": G, "modes": {"default": "normal"},
+        let root = root.to_string_lossy();
+        let r = json!({"agent": agent, "session_id": session, "cwd": root, "root": root,
+                       "solution": guid, "modes": {"default": "normal"},
                        "at": "2026-12-08T10:00:00Z"});
         std::fs::write(
             dir.join(format!("{}.json", hex16(agent, session))),
@@ -176,13 +191,33 @@ fn kimi(p: &Proxy, session: &str, step: &str, input: &str, trigger: &str) {
     assert_eq!(send(p, &path, &extra, &body), 200);
 }
 
-/// Число запросов `GET /proxy/settings` к заглушке сервера zam.
-fn settings_gets(seen: &common::Seen) -> usize {
+/// Число запросов `GET /proxy/settings` решения `guid` к заглушке сервера zam.
+fn settings_gets(seen: &common::Seen, guid: &str) -> usize {
+    let path = format!("/api/v1/proxy/settings?solution={guid}");
     seen.lock()
         .unwrap()
         .iter()
-        .filter(|(m, p, _)| m == "GET" && p.starts_with("/api/v1/proxy/settings"))
+        .filter(|(m, p, _)| m == "GET" && *p == path)
         .count()
+}
+
+/// Ждать не дольше `max`, пока запросов режимов решения `guid` станет не меньше `n`.
+fn gets_reach(seen: &common::Seen, guid: &str, n: usize, max: Duration) -> bool {
+    let t0 = Instant::now();
+    loop {
+        if settings_gets(seen, guid) >= n {
+            return true;
+        }
+        if t0.elapsed() >= max {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Сколько раз в журнале посредника `p` строка `line`.
+fn lines(p: &Proxy, line: &str) -> usize {
+    p.log().matches(line).count()
 }
 
 /// Шаги, принятые заглушкой сервера zam для сессии `session`.
@@ -204,34 +239,42 @@ fn settings_body(mode: &str) -> String {
     .to_string()
 }
 
-/// П10, §6.2 (решения контроллера M9.1): заглушка переключает режим проекта на `limit` посреди
-/// хода — запрос того же хода режимы не спрашивает и строки в журнал нет; новый ход спрашивает
-/// режимы (один `GET` на ход), `limit` недоступен — «Обычный» и одна строка журнала на сессию.
-/// Kimi Code: `tool_results` — не граница, `turn_start` при том же `user_input_id` — граница. Все
-/// шаги — `mode: normal`.
+/// Заглушка сервера zam: `/health` с признаком посредника, `GET /proxy/settings` — режим `limit`
+/// или `normal` по флагу после задержки `delay`, пачки шагов — приняты.
+fn zam_stub(limit: Arc<AtomicBool>, delay: Duration) -> (String, common::Seen) {
+    common::stub_body(Arc::new(move |_: &str, path: &str, _: usize, v: &Value| {
+        if path == "/api/v1/health" {
+            let h = json!({"status": "ok", "features": ["memory_proxy"]});
+            return (200, h.to_string(), Duration::ZERO);
+        }
+        if path.starts_with("/api/v1/proxy/settings") {
+            let mode = if limit.load(Ordering::SeqCst) {
+                "limit"
+            } else {
+                "normal"
+            };
+            return (200, settings_body(mode), delay);
+        }
+        let n = v["steps"].as_array().map_or(0, Vec::len);
+        let ok = json!({"accepted": n, "duplicates": 0, "renumbered": 0});
+        (200, ok.to_string(), Duration::ZERO)
+    }))
+}
+
+/// П10, §6.2 (решения контроллера M9.1): режимы проекта обновляются только по границе хода и
+/// действуют с границы хода после ответа сервера.
+/// - Codex: ход t1 заказывает обновление («Обычный»); режим проекта становится `limit`, новые
+///   ходы заказывают его снова. Запросы того же хода обновлений не заказывают и строки в журнал
+///   не дают, даже когда `limit` уже известен. Следующая граница хода — «Обычный» (`limit`
+///   недоступен) и одна строка журнала на сессию.
+/// - Kimi Code (свой проект): `tool_results` — не граница; `turn_start` при том же
+///   `user_input_id` — граница: строка журнала и новый запрос режимов.
+/// - Все шаги — `mode: normal`.
 #[test]
 fn mode_changes_only_at_turn_boundary() {
     let s = Sandbox::new("turn-boundary");
     let limit = Arc::new(AtomicBool::new(false));
-    let l2 = Arc::clone(&limit);
-    let (url, seen) =
-        common::stub_body(Arc::new(move |_: &str, path: &str, _: usize, v: &Value| {
-            if path == "/api/v1/health" {
-                let h = json!({"status": "ok", "features": ["memory_proxy"]});
-                return (200, h.to_string(), Duration::ZERO);
-            }
-            if path.starts_with("/api/v1/proxy/settings") {
-                let mode = if l2.load(Ordering::SeqCst) {
-                    "limit"
-                } else {
-                    "normal"
-                };
-                return (200, settings_body(mode), Duration::ZERO);
-            }
-            let n = v["steps"].as_array().map_or(0, Vec::len);
-            let ok = json!({"accepted": n, "duplicates": 0, "renumbered": 0});
-            (200, ok.to_string(), Duration::ZERO)
-        }));
+    let (url, seen) = zam_stub(Arc::clone(&limit), Duration::ZERO);
     s.server(&url);
     let (base, _) = upstream(vec![ok_json(br#"{"ok":true}"#)]);
     write_agents(
@@ -242,78 +285,176 @@ fn mode_changes_only_at_turn_boundary() {
         }}),
     );
     let (cx, km) = ("sess-mode-codex-fx", "sess-mode-kimi-fx");
-    s.register("codex", cx);
-    s.register("kimi-code", km);
+    s.register("codex", cx, &s.repo, G);
+    s.register("kimi-code", km, &s.repo2, G2);
     let p = Proxy::start_env(s.home.clone(), &[], &[("ZAM_TEST_PROXY_MODES_TTL_MS", "0")]);
-
-    // Codex: ход t1 — режимы спрошены один раз
-    codex(&p, cx, "t1", "первый вопрос");
-    s.wait_seq("codex", cx, 1);
-    assert_eq!(settings_gets(&seen), 1);
-    // посреди хода t1 режим проекта стал `limit` — запрос того же хода режимы не спрашивает
-    limit.store(true, Ordering::SeqCst);
-    codex(&p, cx, "t1", "тот же ход");
-    s.wait_seq("codex", cx, 2);
-    assert_eq!(
-        settings_gets(&seen),
-        1,
-        "посреди хода — без запроса режимов"
-    );
-    assert!(!p.log().contains(UNSUPPORTED), "{}", p.log());
-    // новый ход t2: режимы спрошены, `limit` недоступен — «Обычный» и строка в журнал
-    codex(&p, cx, "t2", "второй ход");
-    s.wait_seq("codex", cx, 3);
-    assert_eq!(settings_gets(&seen), 2);
-    let line = format!("сессия {}: режим «limit» {UNSUPPORTED}", hex16("codex", cx));
-    assert_eq!(p.log().matches(&line).count(), 1, "{}", p.log());
-    // следующий ход — запрос режимов, но строка на сессию одна
-    codex(&p, cx, "t3", "третий ход");
-    s.wait_seq("codex", cx, 4);
-    assert_eq!(settings_gets(&seen), 3);
-    assert_eq!(p.log().matches(&line).count(), 1, "{}", p.log());
-
-    // Kimi Code: начало хода in-1 при режиме «Обычный»
-    limit.store(false, Ordering::SeqCst);
-    kimi(&p, km, "turn_start", "in-1", "user");
-    s.wait_seq("kimi-code", km, 1);
-    assert_eq!(settings_gets(&seen), 4);
-    limit.store(true, Ordering::SeqCst);
-    // результаты инструментов того же хода — не граница
-    kimi(&p, km, "tool_results", "in-1", "user");
-    s.wait_seq("kimi-code", km, 2);
-    assert_eq!(
-        settings_gets(&seen),
-        4,
-        "tool_results — без запроса режимов"
-    );
-    // ход, начатый системой с прежним user_input_id, — граница
-    kimi(&p, km, "turn_start", "in-1", "goal_continuation");
-    s.wait_seq("kimi-code", km, 3);
-    assert_eq!(
-        settings_gets(&seen),
-        5,
-        "turn_start при том же ключе — граница хода"
-    );
+    let cline = format!("сессия {}: режим «limit» {UNSUPPORTED}", hex16("codex", cx));
     let kline = format!(
         "сессия {}: режим «limit» {UNSUPPORTED}",
         hex16("kimi-code", km)
     );
-    assert_eq!(p.log().matches(&kline).count(), 1, "{}", p.log());
 
-    // режимы спрошены для решения проекта; все шаги — «Обычный»
-    for (m, path, _) in seen.lock().unwrap().iter() {
-        if m == "GET" && path.starts_with("/api/v1/proxy/settings") {
-            assert!(path.contains(&format!("solution={G}")), "{path}");
+    // Codex: ход t1 заказывает обновление — сервер отвечает «Обычный»
+    codex(&p, cx, "t1", "первый вопрос");
+    let mut seq = 1;
+    s.wait_seq("codex", cx, seq);
+    assert!(gets_reach(&seen, G, 1, WAIT), "нет запроса режимов");
+    // режим проекта стал `limit`: новые ходы, пока не уйдёт второй запрос (первый мог быть ещё в
+    // полёте — тогда граница хода нового не заказывает)
+    limit.store(true, Ordering::SeqCst);
+    let mut turn = 1;
+    loop {
+        turn += 1;
+        assert!(
+            turn <= TURNS_MAX,
+            "второй запрос режимов не ушёл за {TURNS_MAX} ходов"
+        );
+        codex(&p, cx, &format!("t{turn}"), "новый ход");
+        seq += 1;
+        s.wait_seq("codex", cx, seq);
+        if gets_reach(&seen, G, 2, Duration::from_secs(1)) {
+            break;
         }
     }
-    let all = wait_for("семь шагов на сервере", || {
-        let mut a = steps(&seen, cx);
-        a.extend(steps(&seen, km));
-        (a.len() >= 7).then_some(a)
+    // запросы того же хода: обновлений не заказывают и строки не дают — и когда ответ `limit` уже
+    // пришёл (паузы дают ему время); обычно строки ещё нет: ответ `limit` пришёл после границы
+    let before = lines(&p, &cline);
+    for _ in 0..5 {
+        std::thread::sleep(Duration::from_millis(100));
+        codex(&p, cx, &format!("t{turn}"), "тот же ход");
+        seq += 1;
+        s.wait_seq("codex", cx, seq);
+    }
+    assert_eq!(
+        settings_gets(&seen, G),
+        2,
+        "посреди хода — без запроса режимов"
+    );
+    assert_eq!(
+        lines(&p, &cline),
+        before,
+        "посреди хода режим не меняется: {}",
+        p.log()
+    );
+    // новые ходы — до строки о недоступном `limit`; строка на сессию одна
+    while lines(&p, &cline) == 0 {
+        turn += 1;
+        assert!(
+            turn <= 2 * TURNS_MAX,
+            "нет строки о режиме «limit»: {}",
+            p.log()
+        );
+        std::thread::sleep(Duration::from_millis(100));
+        codex(&p, cx, &format!("t{turn}"), "новый ход");
+        seq += 1;
+        s.wait_seq("codex", cx, seq);
+    }
+    turn += 1;
+    codex(&p, cx, &format!("t{turn}"), "ещё ход");
+    seq += 1;
+    s.wait_seq("codex", cx, seq);
+    assert_eq!(lines(&p, &cline), 1, "{}", p.log());
+    let boundaries = usize::try_from(turn).unwrap();
+    assert!(
+        settings_gets(&seen, G) <= boundaries,
+        "запросов режимов больше границ хода"
+    );
+
+    // Kimi Code: начало хода in-1 — режимы регистрации («Обычный»), заказано обновление (`limit`)
+    kimi(&p, km, "turn_start", "in-1", "user");
+    let mut kseq = 1;
+    s.wait_seq("kimi-code", km, kseq);
+    assert!(
+        gets_reach(&seen, G2, 1, WAIT),
+        "нет запроса режимов Kimi Code"
+    );
+    // результаты инструментов того же хода — не граница
+    for _ in 0..5 {
+        std::thread::sleep(Duration::from_millis(100));
+        kimi(&p, km, "tool_results", "in-1", "user");
+        kseq += 1;
+        s.wait_seq("kimi-code", km, kseq);
+    }
+    assert_eq!(
+        settings_gets(&seen, G2),
+        1,
+        "tool_results — без запроса режимов"
+    );
+    assert_eq!(lines(&p, &kline), 0, "{}", p.log());
+    // ход, начатый системой с прежним user_input_id, — граница: строка и новый запрос
+    let mut starts = 0;
+    while lines(&p, &kline) == 0 {
+        starts += 1;
+        assert!(
+            starts <= TURNS_MAX,
+            "нет строки о режиме «limit»: {}",
+            p.log()
+        );
+        std::thread::sleep(Duration::from_millis(100));
+        kimi(&p, km, "turn_start", "in-1", "goal_continuation");
+        kseq += 1;
+        s.wait_seq("kimi-code", km, kseq);
+    }
+    assert!(
+        gets_reach(&seen, G2, 2, WAIT),
+        "turn_start при том же ключе — граница хода"
+    );
+    assert_eq!(lines(&p, &kline), 1, "{}", p.log());
+
+    // все шаги — «Обычный»
+    let all = wait_for("все шаги на сервере", || {
+        let (a, b) = (steps(&seen, cx), steps(&seen, km));
+        let done = a.len() as u64 >= seq && b.len() as u64 >= kseq;
+        done.then(|| a.into_iter().chain(b).collect::<Vec<_>>())
     });
     for st in &all {
         assert_eq!(st["mode"], "normal", "{st}");
     }
+}
+
+/// Решение контроллера M9.1: сервер молчит на `GET /proxy/settings` (заглушка отвечает через
+/// 30 с) — поток разбора его не ждёт. 70 ходов подряд (больше очереди разбора — 64 задания)
+/// разобраны все и быстрее одного ответа сервера, отброшенных заданий нет; на корень — один
+/// запрос режимов в полёте.
+#[test]
+fn mode_refresh_never_blocks_pipeline() {
+    let s = Sandbox::new("no-wait");
+    let (url, seen) = zam_stub(Arc::new(AtomicBool::new(false)), Duration::from_secs(30));
+    s.server(&url);
+    let (base, _) = upstream(vec![ok_json(br#"{"ok":true}"#)]);
+    write_agents(
+        &s.home,
+        &json!({"v": 1, "agents": {"codex": {"enabled": true, "upstream": base}}}),
+    );
+    let cx = "sess-mode-nowait-fx";
+    s.register("codex", cx, &s.repo, G);
+    let p = Proxy::start_env(s.home.clone(), &[], &[("ZAM_TEST_PROXY_MODES_TTL_MS", "0")]);
+    let t0 = Instant::now();
+    let hang = Duration::from_secs(25);
+    for i in 1..=70 {
+        codex(&p, cx, &format!("t{i}"), "ход без ожидания сервера");
+    }
+    while s.seq("codex", cx) < 70 {
+        assert!(
+            t0.elapsed() < hang,
+            "разбор ждал сервер: шаг {} из 70 за {hang:?}\n{}",
+            s.seq("codex", cx),
+            p.log()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let log = p.log();
+    assert!(!log.contains("задание разбора отброшено"), "{log}");
+    assert!(gets_reach(&seen, G, 1, WAIT), "нет запроса режимов");
+    assert!(
+        t0.elapsed() < Duration::from_secs(30),
+        "ответ сервера мог прийти"
+    );
+    assert_eq!(
+        settings_gets(&seen, G),
+        1,
+        "на корень — один запрос в полёте"
+    );
 }
 
 /// `zam proxy mode`: без аргументов — режимы проекта текущего каталога (`GET /proxy/settings`

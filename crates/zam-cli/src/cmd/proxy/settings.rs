@@ -2,17 +2,22 @@
 //! режимы проекта ([`ModeSource`]), когда новый режим вступает в силу ([`mode_at_turn`]), подмена
 //! запроса режимом ([`intercept`]) и команда `zam proxy mode` ([`run_mode`]).
 //!
-//! - **Источник режимов** ([`ModeSource`], §6.2): режимы из регистрации сессии (`modes`, их
-//!   пишет хук по ответу `/recall(session_start)`), затем свежие — `GET /proxy/settings` с кэшем
-//!   [`MODES_TTL`] (60 с) на корень и решение. К серверу — тем же путём, что запись шагов
+//! - **Источник режимов** ([`ModeSource`], §6.2) отвечает сразу, без сети: последний ответ
+//!   сервера, его нет — режимы регистрации сессии (`modes`, их пишет хук по ответу
+//!   `/recall(session_start)`), их нет — «Обычный». Ответ сервера новее регистрации: она записана
+//!   в начале сессии, а выбор в WebUI мог смениться **[решение исполнителя M9.1]**.
+//! - **Обновление с сервера — вне потока разбора** **[решение контроллера M9.1]**: поток разбора
+//!   сети не ждёт (его очередь — [`super::pipeline::QUEUE_JOBS`] заданий, лишние отбрасываются).
+//!   Обновлением занят свой поток с очередью запросов ([`REFRESH_QUEUE`]): `GET /proxy/settings`
+//!   не чаще раза в [`MODES_TTL`] (60 с) на корень и решение, на корень — не больше одного запроса
+//!   в полёте. К серверу — тем же путём и с теми же сроками, что запись шагов
 //!   ([`super::record::session_client`]) **[решение контроллера M9.1]**: сервер и токен —
-//!   настройками корня регистрации с проверкой сервера сессии, напрямую, без прокси агента.
-//!   Сервер не ответил — последний известный ответ, его нет — режимы регистрации, их нет —
-//!   «Обычный»; строка в журнал одна на череду сбоев корня. Сессия контрольной группы
+//!   настройками корня регистрации с проверкой сервера сессии, напрямую, без прокси агента, без
+//!   повторов. Новый ответ действует с первой границы хода после его прихода; сбой — прежнее
+//!   значение и строка в журнал одна на череду сбоев корня. Сессия контрольной группы
 //!   (`holdout`) — всегда «Обычный» без запроса **[решение контроллера M9.1]**.
-//! - **Запрос режимов — только на границе хода**: поток разбора спрашивает [`ModeSource`] лишь у
-//!   запроса, который открывает ход ([`super::step::new_turn`]), — посреди хода к серверу не
-//!   ходит.
+//! - **Режимы — только на границе хода**: поток разбора спрашивает [`ModeSource`] лишь у запроса,
+//!   который открывает ход ([`super::step::new_turn`]); посреди хода обновление не заказывается.
 //! - **Граница хода** ([`mode_at_turn`]) — та же, что у шагов **[решение контроллера M9.1]**:
 //!   запрос главной ветки с новым ключом хода или с признаком начала хода (Kimi Code
 //!   `step_reason=turn_start` и при прежнем `user_input_id`). Посреди хода и у субагентов режим
@@ -24,11 +29,13 @@
 //!   уходит вверх как пришло.
 //! - **`zam proxy mode [агент режим]`** ([`run_mode`]) — режимы проекта текущего каталога
 //!   (`GET /proxy/settings`); с агентом и режимом — правка замены агента (`PUT
-//!   /solutions/{guid}/proxy` со всем выбором). Менять режим может только человек: токену сервер
-//!   отвечает 403 — совет про WebUI и код 3.
+//!   /solutions/{guid}/proxy` со всем выбором). Менять режим — только в WebUI: правку сервер
+//!   принимает лишь из сессии WebUI, токену отвечает 403 — команда печатает подсказку, код 3.
 use std::collections::{BTreeMap, HashMap};
+use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -42,51 +49,74 @@ use super::project::{Projects, Registration};
 use super::record;
 use super::state::SessionState;
 use super::step::new_turn;
-use crate::client::{CliError, EXIT_TOKEN, Retry, Timeouts, read_json};
+use crate::client::{CliError, EXIT_TOKEN, read_json};
 use crate::cmd::{Common, Ctx, connect, emit_json, old_server, solution_guid};
 
 /// Срок свежести режимов проекта с сервера (§6.2).
 pub const MODES_TTL: Duration = Duration::from_secs(60);
-/// Предел числа запомненных корней **[решение исполнителя M9.1]**: сверх — память очищается.
+/// Предел числа запомненных корней **[решение исполнителя M9.1]**: сверх — забываются все, кроме
+/// корней с запросом в полёте.
 const KNOWN_MAX: usize = 1024;
+/// Предел очереди запросов обновления **[решение исполнителя M9.1]**: полна — запрос не ставится,
+/// следующая граница хода закажет его снова.
+pub const REFRESH_QUEUE: usize = 64;
 /// Совет на отказ `PUT` токену (тот же текст отдаёт сервер).
 pub const PUT_HINT: &str = "менять режим — в WebUI: Решения → Контекст агентов";
 
-/// Запрос режимов проекта с сервера для сессии с регистрацией; сбой — текст для журнала.
+/// Запрос режимов проекта с сервера для сессии с регистрацией; сбой — текст для журнала. Работает
+/// в потоке обновления, не в потоке разбора.
 pub type Fetch = Box<dyn FnMut(&Registration) -> Result<ProjectModes, String> + Send>;
 
 /// Режимы проекта запроса для потока разбора ([`super::pipeline::spawn_pipeline`]).
 pub type ModesFn = Box<dyn FnMut(&ReqInfo) -> ProjectModes + Send>;
 
+/// Ключ режимов — корень и решение регистрации **[решение исполнителя M9.1]**: у корней одного
+/// решения могут быть разные настройки сервера и токена.
+type Key = (String, Option<String>);
+
 /// Что известно о режимах корня.
+#[derive(Default)]
 struct Known {
-    /// Момент последнего запроса к серверу.
-    at: Instant,
+    /// Конец последнего запроса к серверу (ответ или сбой); не было — `None`.
+    at: Option<Instant>,
     /// Последний ответ сервера.
     modes: Option<ProjectModes>,
     /// Идёт череда сбоев: строка о ней в журнале уже есть.
     failing: bool,
+    /// Запрос в очереди или в полёте: второй не заказывается.
+    in_flight: bool,
 }
 
-/// Источник режимов проекта посредника (модуль).
+/// Известное о режимах всех корней: пишет поток обновления, читает поток разбора.
+type KnownMap = Arc<Mutex<HashMap<Key, Known>>>;
+
+/// Источник режимов проекта посредника (модуль): ответ — сразу из памяти, обновление — потоком
+/// `zam-proxy-modes`. Поток выходит, когда источник удалён (очередь закрыта) и текущий запрос
+/// закончен; выхода `serve` он не держит.
 pub struct ModeSource {
-    paths: ProxyPaths,
-    fetch: Fetch,
     ttl: Duration,
-    /// Ключ — корень и решение регистрации **[решение исполнителя M9.1]**: у корней одного решения
-    /// могут быть разные настройки сервера и токена.
-    known: HashMap<(String, Option<String>), Known>,
+    known: KnownMap,
+    /// Очередь потока обновления.
+    tx: SyncSender<(Key, Registration)>,
 }
 
 impl ModeSource {
-    /// Источник с запросом `fetch` и сроком свежести `ttl`.
+    /// Источник с запросом `fetch` (в своём потоке) и сроком свежести `ttl`; поток не запущен —
+    /// строка в журнал `paths`, режимы — из регистрации.
     pub fn new(paths: ProxyPaths, fetch: Fetch, ttl: Duration) -> ModeSource {
-        ModeSource {
-            paths,
-            fetch,
-            ttl,
-            known: HashMap::new(),
+        let known: KnownMap = Arc::default();
+        let (tx, rx) = sync_channel(REFRESH_QUEUE);
+        let (k2, p2) = (Arc::clone(&known), paths.clone());
+        let spawned = std::thread::Builder::new()
+            .name("zam-proxy-modes".into())
+            .spawn(move || refresh_loop(&p2, fetch, &rx, &k2));
+        if let Err(e) = spawned {
+            log(
+                &paths,
+                &format!("поток обновления режимов проекта не запущен: {e}"),
+            );
         }
+        ModeSource { ttl, known, tx }
     }
 
     /// Источник `serve`: запрос к серверу — [`fetch_modes`] с окружением процесса и домашним
@@ -98,64 +128,38 @@ impl ModeSource {
         ModeSource::new(paths, fetch, test_ttl().unwrap_or(MODES_TTL))
     }
 
-    /// Режимы проекта сессии с регистрацией `reg` (модуль).
-    pub fn modes(&mut self, reg: &Registration) -> ProjectModes {
+    /// Режимы проекта сессии с регистрацией `reg` (модуль) — сразу, без сети: последний ответ
+    /// сервера, режимы регистрации, «Обычный». Срок прошёл и запроса в полёте нет — обновление
+    /// ставится в очередь потока без ожидания.
+    pub fn modes(&self, reg: &Registration) -> ProjectModes {
         // [решение контроллера M9.1] контрольная группа A/B — всегда «Обычный», без запроса
         if reg.holdout {
             return ProjectModes::default();
         }
         let key = (reg.root.clone(), reg.solution.clone());
         let now = Instant::now();
-        let fresh = self
-            .known
-            .get(&key)
-            .is_some_and(|k| now.duration_since(k.at) < self.ttl);
-        if !fresh {
-            let got = (self.fetch)(reg);
-            if self.known.len() >= KNOWN_MAX && !self.known.contains_key(&key) {
-                self.known.clear();
-            }
-            let k = self.known.entry(key.clone()).or_insert(Known {
-                at: now,
-                modes: None,
-                failing: false,
-            });
-            k.at = now;
-            match got {
-                Ok(m) => {
-                    if k.failing {
-                        log(
-                            &self.paths,
-                            &format!("режимы проекта {} снова получены с сервера", reg.root),
-                        );
-                    }
-                    k.failing = false;
-                    k.modes = Some(m);
-                }
-                Err(why) if !k.failing => {
-                    k.failing = true;
-                    log(
-                        &self.paths,
-                        &format!(
-                            "режимы проекта {} не получены с сервера ({why}): действует последний \
-                             известный режим",
-                            reg.root
-                        ),
-                    );
-                }
-                Err(_) => {}
-            }
+        let mut g = self.known.lock().unwrap_or_else(PoisonError::into_inner);
+        if g.len() >= KNOWN_MAX && !g.contains_key(&key) {
+            g.retain(|_, k| k.in_flight);
         }
-        self.known
-            .get(&key)
-            .and_then(|k| k.modes.clone())
+        let k = g.entry(key.clone()).or_default();
+        let out = k
+            .modes
+            .clone()
             .or_else(|| reg.modes.clone())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        let due = !k.in_flight && k.at.is_none_or(|t| now.duration_since(t) >= self.ttl);
+        if due {
+            // [решение контроллера M9.1] поток разбора не ждёт: очередь полна или поток
+            // обновления не работает — запрос не ставится, следующая граница хода закажет его
+            k.in_flight = self.tx.try_send((key, reg.clone())).is_ok();
+        }
+        out
     }
 
     /// Режимы проекта запроса `info` (модуль): регистрация сессии из `projects`; её нет —
     /// «Обычный».
-    pub fn modes_for(&mut self, projects: &Projects, info: &ReqInfo) -> ProjectModes {
+    pub fn modes_for(&self, projects: &Projects, info: &ReqInfo) -> ProjectModes {
         match projects.lookup_for(info) {
             Some(reg) => self.modes(&reg),
             None => ProjectModes::default(),
@@ -163,10 +167,53 @@ impl ModeSource {
     }
 }
 
+/// Поток обновления режимов: запросы очереди `rx` по порядку, итог — в `known`, строки о сбоях и
+/// восстановлении — в журнал `paths`. Паника запроса — сбой, поток работает дальше.
+fn refresh_loop(
+    paths: &ProxyPaths,
+    mut fetch: Fetch,
+    rx: &Receiver<(Key, Registration)>,
+    known: &Mutex<HashMap<Key, Known>>,
+) {
+    for (key, reg) in rx {
+        let got = std::panic::catch_unwind(AssertUnwindSafe(|| fetch(&reg)))
+            .unwrap_or_else(|_| Err("запрос режимов упал".into()));
+        let mut g = known.lock().unwrap_or_else(PoisonError::into_inner);
+        let k = g.entry(key.clone()).or_default();
+        k.at = Some(Instant::now());
+        let line = match got {
+            Ok(m) => {
+                let back = std::mem::replace(&mut k.failing, false);
+                k.modes = Some(m);
+                back.then(|| format!("режимы проекта {} снова получены с сервера", reg.root))
+            }
+            Err(why) if !k.failing => {
+                k.failing = true;
+                Some(format!(
+                    "режимы проекта {} не получены с сервера ({why}): действует последний \
+                     известный режим",
+                    reg.root
+                ))
+            }
+            Err(_) => None,
+        };
+        drop(g);
+        // журнал — вне замка (поток разбора замок не ждёт), но до снятия отметки «в полёте»:
+        // ждущий конца обновления видит и строку
+        if let Some(l) = line {
+            log(paths, &l);
+        }
+        let mut g = known.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(k) = g.get_mut(&key) {
+            k.in_flight = false;
+        }
+    }
+}
+
 /// Режимы проекта для потока разбора `serve`: источник [`ModeSource::for_serve`], регистрации —
 /// общие с получателем итогов.
 pub fn modes_fn(paths: ProxyPaths, projects: Arc<Projects>, home: PathBuf) -> ModesFn {
-    let mut src = ModeSource::for_serve(paths, home);
+    let src = ModeSource::for_serve(paths, home);
     Box::new(move |info: &ReqInfo| src.modes_for(&projects, info))
 }
 
@@ -182,18 +229,17 @@ fn test_ttl() -> Option<Duration> {
     None
 }
 
-/// Режимы проекта сессии `reg` с сервера (модуль): `GET /proxy/settings?solution=<guid>` клиентом
-/// [`record::session_client`] (окружение `env` — пара `ZAM_URL` + `ZAM_TOKEN` для своего адреса,
-/// домашний каталог `home`), срок запроса — как у `zam status` (10 с), без повторов.
+/// Режимы проекта сессии `reg` с сервера (модуль, поток обновления): `GET
+/// /proxy/settings?solution=<guid>` клиентом [`record::session_client`] (окружение `env` — пара
+/// `ZAM_URL` + `ZAM_TOKEN` для своего адреса, домашний каталог `home`) — сроки те же, что у
+/// записи шагов, без повторов.
 pub fn fetch_modes(
     reg: &Registration,
     env: &[(String, String)],
     home: &Path,
 ) -> Result<ProjectModes, String> {
-    let (mut client, solution) = record::session_client(reg, env, home)?;
+    let (client, solution) = record::session_client(reg, env, home)?;
     let guid = solution.ok_or("у сессии нет решения")?;
-    client.set_timeouts(Timeouts::Probe);
-    client.set_retry(Retry::Off);
     let v = client
         .get("/proxy/settings", &[("solution", &guid)])
         .and_then(read_json)
@@ -415,7 +461,7 @@ mod tests {
     use super::*;
     use crate::cmd::hook::Agent;
     use crate::cmd::proxy::classify::{classify_body, classify_headers};
-    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn tmp(name: &str) -> PathBuf {
         let d = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -549,64 +595,101 @@ mod tests {
         assert_eq!(st.mode_unsupported, Some(ProxyMode::Limit));
     }
 
-    /// Источник режимов (§6.2): свежий ответ сервера живёт срок кэша; сервер не ответил —
-    /// последний ответ, его нет — режимы регистрации, их нет — «Обычный»; строка в журнал одна на
-    /// череду сбоев и одна о восстановлении. Решение контроллера M9.1: контрольная группа — всегда
+    /// Ждать конца обновлений источника `src` (не дольше 10 с).
+    fn wait_idle(src: &ModeSource) {
+        let t0 = Instant::now();
+        while src.known.lock().unwrap().values().any(|k| k.in_flight) {
+            assert!(
+                t0.elapsed() < Duration::from_secs(10),
+                "обновление не закончилось"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Ждать, пока счётчик `n` дойдёт до `want` (не дольше 10 с).
+    fn wait_calls(n: &AtomicUsize, want: usize) {
+        let t0 = Instant::now();
+        while n.load(Ordering::SeqCst) < want {
+            assert!(t0.elapsed() < Duration::from_secs(10), "нет запроса {want}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Решение контроллера M9.1: источник отвечает сразу, пока запрос к серверу висит, — режимы
+    /// регистрации, на корень один запрос в полёте; пришёл ответ — он новее регистрации и живёт
+    /// срок кэша без новых запросов. Регистрации без режимов — «Обычный»; контрольная группа —
     /// «Обычный» без запроса.
     #[test]
-    fn mode_source_cache_and_fallbacks() {
-        let home = tmp("proxy-settings-source");
-        let paths = ProxyPaths::new(&home);
-        let calls = Arc::new(Mutex::new(0usize));
+    fn mode_source_never_waits_for_server() {
+        let paths = ProxyPaths::new(&tmp("proxy-settings-nowait"));
+        let (go, wait) = std::sync::mpsc::channel::<Result<ProjectModes, String>>();
+        let calls = Arc::new(AtomicUsize::new(0));
         let c2 = Arc::clone(&calls);
         let fetch: Fetch = Box::new(move |_: &Registration| {
-            *c2.lock().unwrap() += 1;
-            Err("сервер молчит".into())
+            c2.fetch_add(1, Ordering::SeqCst);
+            wait.recv().unwrap_or_else(|_| Err("закрыто".into()))
         });
-        let mut src = ModeSource::new(paths.clone(), fetch, Duration::from_secs(3600));
+        let src = ModeSource::new(paths, fetch, Duration::from_secs(3600));
         let from_reg = codex_mode(ProxyMode::Memory);
         let r = reg("/repo-a", Some(from_reg.clone()), false);
-        // сервер не ответил — режимы регистрации; второй раз — из кэша, без запроса
+        let t0 = Instant::now();
+        for _ in 0..100 {
+            assert_eq!(src.modes(&r), from_reg);
+        }
+        assert!(t0.elapsed() < Duration::from_secs(2), "без ожидания сети");
+        wait_calls(&calls, 1);
         assert_eq!(src.modes(&r), from_reg);
-        assert_eq!(src.modes(&r), from_reg);
-        assert_eq!(*calls.lock().unwrap(), 1);
-        // без регистрационных режимов — «Обычный»
-        let bare = reg("/repo-b", None, false);
-        assert_eq!(src.modes(&bare), ProjectModes::default());
-        // контрольная группа — без запроса
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "один запрос в полёте");
+        go.send(Ok(codex_mode(ProxyMode::Limit))).unwrap();
+        wait_idle(&src);
+        assert_eq!(src.modes(&r), codex_mode(ProxyMode::Limit));
         let held = reg("/repo-c", Some(from_reg.clone()), true);
         assert_eq!(src.modes(&held), ProjectModes::default());
-        assert_eq!(*calls.lock().unwrap(), 2);
-
-        // срок 0: каждый раз — запрос; ответ, затем сбой — последний ответ
-        let never: Fetch = Box::new(|_: &Registration| Err("нет".into()));
-        let mut src = ModeSource::new(paths.clone(), never, Duration::ZERO);
+        let bare = reg("/repo-b", None, false);
         assert_eq!(src.modes(&bare), ProjectModes::default());
-        let calls = Arc::new(Mutex::new(0usize));
-        let c3 = Arc::clone(&calls);
-        let fetch: Fetch = Box::new(move |_: &Registration| {
-            let mut n = c3.lock().unwrap();
-            *n += 1;
-            match *n {
-                1 => Ok(codex_mode(ProxyMode::Limit)),
-                2 | 3 => Err("сервер молчит".into()),
-                _ => Ok(ProjectModes::default()),
-            }
-        });
-        let mut src = ModeSource::new(paths.clone(), fetch, Duration::ZERO);
-        let r = reg("/repo-d", Some(from_reg), false);
-        assert_eq!(src.modes(&r), codex_mode(ProxyMode::Limit));
+        wait_calls(&calls, 2);
+        go.send(Err("сервер молчит".into())).unwrap();
+        wait_idle(&src);
+        assert_eq!(src.modes(&bare), ProjectModes::default());
         assert_eq!(
-            src.modes(&r),
-            codex_mode(ProxyMode::Limit),
-            "последний известный"
+            calls.load(Ordering::SeqCst),
+            2,
+            "срок не прошёл, контрольная группа — без запроса"
         );
-        assert_eq!(src.modes(&r), codex_mode(ProxyMode::Limit));
-        assert_eq!(src.modes(&r), ProjectModes::default());
+    }
+
+    /// §6.2: сбой сервера — последний ответ; строка в журнал одна на череду сбоев и одна о
+    /// восстановлении (срок кэша 0 — обновление на каждый вызов после конца прежнего).
+    #[test]
+    fn mode_source_failure_streak() {
+        let paths = ProxyPaths::new(&tmp("proxy-settings-streak"));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c2 = Arc::clone(&calls);
+        let fetch: Fetch =
+            Box::new(
+                move |_: &Registration| match c2.fetch_add(1, Ordering::SeqCst) + 1 {
+                    1 => Ok(codex_mode(ProxyMode::Limit)),
+                    2 | 3 => Err("сервер молчит".into()),
+                    _ => Ok(ProjectModes::default()),
+                },
+            );
+        let src = ModeSource::new(paths.clone(), fetch, Duration::ZERO);
+        let from_reg = codex_mode(ProxyMode::Memory);
+        let r = reg("/repo-d", Some(from_reg.clone()), false);
+        // ответа ещё нет — режимы регистрации
+        assert_eq!(src.modes(&r), from_reg);
+        let limit = codex_mode(ProxyMode::Limit);
+        for (i, want) in [&limit, &limit, &limit, &ProjectModes::default()]
+            .into_iter()
+            .enumerate()
+        {
+            wait_idle(&src);
+            assert_eq!(&src.modes(&r), want, "вызов {}", i + 2);
+        }
         let log = std::fs::read_to_string(paths.log()).unwrap();
-        let fails = log.matches("/repo-d не получены").count();
-        assert_eq!(fails, 1, "{log}");
-        assert!(log.contains("/repo-d снова получены"), "{log}");
+        assert_eq!(log.matches("/repo-d не получены").count(), 1, "{log}");
+        assert_eq!(log.matches("/repo-d снова получены").count(), 1, "{log}");
     }
 
     /// Ответ `GET /proxy/settings` → режимы: `modes` — замены по агентам, `default`,
