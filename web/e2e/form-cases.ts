@@ -634,8 +634,12 @@ export const FORM_CASES: FormCase[] = [
     name: 'Снять пробу',
     dialog: 'Снять пробу?',
     page: () => '#/check',
-    // проба строки — ручная проба агента (`E2E_FORMS_PROBE`, `seedForms`); снимает только человек
-    open: (p) => p.locator(`[data-probe-set="${process.env.E2E_FORMS_PROBE}"]`).getByRole('button', { name: /^Снять пробу «/ }).click(),
+    // проба строки — ручная проба агента (`E2E_FORMS_PROBE`, `seedForms`); снимает только человек.
+    // Список набора свёрнут по умолчанию — сначала раскрыть
+    open: async (p) => {
+      await p.getByTestId('check-probe-list').locator('summary').click();
+      await p.locator(`[data-probe-set="${process.env.E2E_FORMS_PROBE}"]`).getByRole('button', { name: /^Снять пробу «/ }).click();
+    },
     first: 'Причина снятия',
     fill: (p) => type(p, 'Снять пробу?', 'Причина снятия', 'вопрос не о записи-цели'),
     route: { method: 'DELETE', url: /\/api\/v1\/check\/probes\/[^/?]+$/ },
