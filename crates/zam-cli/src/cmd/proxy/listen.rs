@@ -122,10 +122,9 @@ pub(crate) trait Handler: Send + Sync {
 /// ответа); до передачи — место подмены тела режимом сессии ([`settings::intercept`], этап 2;
 /// на этапе 1 тело уходит как пришло); после передачи — в том числе оборванной клиентом —
 /// запрос и итог разбора уходят заданием в поток разбора ([`pipeline`]) без ожидания. Итоги
-/// разбора получает
-/// [`record::sink`]: шаг или расход — в поток записи на сервер zam ([`record`]). Прочие запросы —
-/// с [`NullTap`], без шага. Строка журнала на запрос — агент, метод, маска пути, статус, время,
-/// признак прокси; без значений заголовков, тел и прокси.
+/// разбора получает [`record::sink`]: шаг или расход — в поток записи на сервер zam
+/// ([`record`]). Прочие запросы — с [`NullTap`], без шага. Строка журнала на запрос — агент,
+/// метод, маска пути, статус, время, признак прокси; без значений заголовков, тел и прокси.
 struct AgentRoutes {
     key: String,
     paths: ProxyPaths,
@@ -139,16 +138,19 @@ impl AgentRoutes {
     /// Маршруты с ключом установки `key`; прокси агентов — от домашнего каталога `home` и
     /// окружения посредника; поток разбора шагов и поток записи (счётчики — `record`).
     fn new(key: &str, paths: &ProxyPaths, home: &Path, record: Arc<RecordStats>) -> AgentRoutes {
+        // признак серверов zam — общий у записи и режимов проекта (решение контроллера M9.1)
+        let features = record::Features::default();
         let tx = record::spawn_recorder(
             paths.clone(),
             home.to_path_buf(),
             RecorderOpts::from_env(),
             record,
+            features.clone(),
         );
         // регистрации сессий — общие у режимов проекта и получателя итогов
         let projects = Arc::new(Projects::new(paths.clone()));
         let sink = record::sink(paths.clone(), Arc::clone(&projects), tx);
-        let modes = settings::modes_fn(paths.clone(), projects, home.to_path_buf());
+        let modes = settings::modes_fn(paths.clone(), projects, home.to_path_buf(), features);
         AgentRoutes {
             key: key.to_string(),
             paths: paths.clone(),

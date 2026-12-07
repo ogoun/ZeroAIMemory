@@ -4,12 +4,14 @@
 //! - Посредник — процесс `zam proxy serve` ([`common::proxy`]), API модели — заглушка
 //!   ([`common::upstream`]), сервер zam — заглушка ([`common::stub_body`]): `GET
 //!   /proxy/settings` отдаёт режимы, которые тест переключает. Срок кэша режимов — 0
-//!   (`ZAM_TEST_PROXY_MODES_TTL_MS`): обновление заказывает каждая граница хода, если прежнее
+//!   (`ZAM_TEST_PROXY_MODES_TTL_MS`): обновление заказывает каждый запрос сессии, если прежнее
 //!   закончено.
 //! - Граница хода (решение контроллера M9.1) — как у шагов: Codex — новый `turn_id`; Kimi Code —
 //!   `step_reason=turn_start`, в том числе при прежнем `user_input_id`.
-//! - Обновление идёт в своём потоке (решение контроллера M9.1): ответ сервера действует с
-//!   границы хода после его прихода. Поэтому тест ждёт его повтором новых ходов, а не сном.
+//! - Обновление идёт в своём потоке (решения контроллера M9.1), новый режим — на ближайшей
+//!   границе хода после ответа сервера. Конец обновления тест узнаёт по следующему запросу к
+//!   заглушке: на корень один запрос в полёте.
+//! - Сервер без признака `memory_proxy` или с ответом 404 — режимов нет, молча «Обычный».
 //! - На этапе 1 доступен только «Обычный»: режим `limit` с сервера на новом ходу — шаги
 //!   `mode: normal` и одна строка журнала на сессию.
 mod common;
@@ -37,7 +39,7 @@ const CODEX_MODEL: &str = "/backend-api/codex/responses";
 const KIMI_HOST: &str = "api.kimi.test";
 /// Срок ожидания разбора и записи шагов.
 const WAIT: Duration = Duration::from_secs(60);
-/// Наибольшее число ходов, которыми тест ждёт обновления режимов.
+/// Наибольшее число запросов, которыми тест ждёт обновления режимов.
 const TURNS_MAX: u32 = 40;
 /// Строка журнала о режиме вне доступных.
 const UNSUPPORTED: &str = "не поддерживается этой версией";
@@ -239,15 +241,44 @@ fn settings_body(mode: &str) -> String {
     .to_string()
 }
 
+/// Число запросов `GET /health` к заглушке сервера zam (запись и режимы проекта).
+fn health_gets(seen: &common::Seen) -> usize {
+    seen.lock()
+        .unwrap()
+        .iter()
+        .filter(|(m, p, _)| m == "GET" && p == "/api/v1/health")
+        .count()
+}
+
 /// Заглушка сервера zam: `/health` с признаком посредника, `GET /proxy/settings` — режим `limit`
 /// или `normal` по флагу после задержки `delay`, пачки шагов — приняты.
 fn zam_stub(limit: Arc<AtomicBool>, delay: Duration) -> (String, common::Seen) {
+    zam_stub_with(limit, delay, true, 200)
+}
+
+/// [`zam_stub`] с признаком `memory_proxy` в `/health` (`feature`) и статусом ответа
+/// `GET /proxy/settings` (`status`; не 200 — тело задачи без режимов).
+fn zam_stub_with(
+    limit: Arc<AtomicBool>,
+    delay: Duration,
+    feature: bool,
+    status: u16,
+) -> (String, common::Seen) {
     common::stub_body(Arc::new(move |_: &str, path: &str, _: usize, v: &Value| {
         if path == "/api/v1/health" {
-            let h = json!({"status": "ok", "features": ["memory_proxy"]});
+            let features: Vec<&str> = if feature {
+                vec!["memory_proxy"]
+            } else {
+                vec![]
+            };
+            let h = json!({"status": "ok", "features": features});
             return (200, h.to_string(), Duration::ZERO);
         }
         if path.starts_with("/api/v1/proxy/settings") {
+            if status != 200 {
+                let p = json!({"type": "about:blank", "title": "Not Found", "status": status});
+                return (status, p.to_string(), delay);
+            }
             let mode = if limit.load(Ordering::SeqCst) {
                 "limit"
             } else {
@@ -261,14 +292,14 @@ fn zam_stub(limit: Arc<AtomicBool>, delay: Duration) -> (String, common::Seen) {
     }))
 }
 
-/// П10, §6.2 (решения контроллера M9.1): режимы проекта обновляются только по границе хода и
-/// действуют с границы хода после ответа сервера.
-/// - Codex: ход t1 заказывает обновление («Обычный»); режим проекта становится `limit`, новые
-///   ходы заказывают его снова. Запросы того же хода обновлений не заказывают и строки в журнал
-///   не дают, даже когда `limit` уже известен. Следующая граница хода — «Обычный» (`limit`
-///   недоступен) и одна строка журнала на сессию.
-/// - Kimi Code (свой проект): `tool_results` — не граница; `turn_start` при том же
-///   `user_input_id` — граница: строка журнала и новый запрос режимов.
+/// П10, §6.2 (решения контроллера M9.1): обновление режимов заказывает любой запрос сессии (срок
+/// кэша прошёл), новый режим применяется только на границе хода — ближайшей после ответа сервера.
+/// - Codex: ход t1 при «Обычном»; режим проекта стал `limit`. Запросы того же хода заказывают
+///   обновления (число `GET` растёт от снятого перед ними), но посреди хода режим не применён:
+///   строки в журнал нет, хотя `limit` уже получен. Ближайшая граница хода t2 — новый режим:
+///   `limit` недоступен — «Обычный» и строка журнала; дальше строка на сессию одна.
+/// - Kimi Code (свой проект): `tool_results` — не граница, режим не применён; `turn_start` при
+///   том же `user_input_id` — граница: строка журнала сразу.
 /// - Все шаги — `mode: normal`.
 #[test]
 fn mode_changes_only_at_turn_boundary() {
@@ -294,70 +325,52 @@ fn mode_changes_only_at_turn_boundary() {
         hex16("kimi-code", km)
     );
 
-    // Codex: ход t1 заказывает обновление — сервер отвечает «Обычный»
+    // Codex: ход t1 — режимы регистрации, заказано обновление (сервер отвечает «Обычный»)
     codex(&p, cx, "t1", "первый вопрос");
     let mut seq = 1;
     s.wait_seq("codex", cx, seq);
     assert!(gets_reach(&seen, G, 1, WAIT), "нет запроса режимов");
-    // режим проекта стал `limit`: новые ходы, пока не уйдёт второй запрос (первый мог быть ещё в
-    // полёте — тогда граница хода нового не заказывает)
+    // режим проекта стал `limit`; запросы того же хода заказывают обновления. На корень один
+    // запрос в полёте: второй `GET` от снятого числа уходит после ответа первого — тогда `limit`
+    // уже получен
     limit.store(true, Ordering::SeqCst);
-    let mut turn = 1;
-    loop {
-        turn += 1;
+    let before = settings_gets(&seen, G);
+    let mut mid = 0;
+    while settings_gets(&seen, G) < before + 2 {
+        mid += 1;
         assert!(
-            turn <= TURNS_MAX,
-            "второй запрос режимов не ушёл за {TURNS_MAX} ходов"
+            mid <= TURNS_MAX,
+            "запросы того же хода не заказывают обновления"
         );
-        codex(&p, cx, &format!("t{turn}"), "новый ход");
-        seq += 1;
-        s.wait_seq("codex", cx, seq);
-        if gets_reach(&seen, G, 2, Duration::from_secs(1)) {
-            break;
-        }
-    }
-    // запросы того же хода: обновлений не заказывают и строки не дают — и когда ответ `limit` уже
-    // пришёл (паузы дают ему время); обычно строки ещё нет: ответ `limit` пришёл после границы
-    let before = lines(&p, &cline);
-    for _ in 0..5 {
         std::thread::sleep(Duration::from_millis(100));
-        codex(&p, cx, &format!("t{turn}"), "тот же ход");
+        codex(&p, cx, "t1", "тот же ход");
         seq += 1;
         s.wait_seq("codex", cx, seq);
     }
-    assert_eq!(
-        settings_gets(&seen, G),
-        2,
-        "посреди хода — без запроса режимов"
-    );
     assert_eq!(
         lines(&p, &cline),
-        before,
-        "посреди хода режим не меняется: {}",
+        0,
+        "посреди хода режим не применён: {}",
         p.log()
     );
-    // новые ходы — до строки о недоступном `limit`; строка на сессию одна
-    while lines(&p, &cline) == 0 {
-        turn += 1;
-        assert!(
-            turn <= 2 * TURNS_MAX,
-            "нет строки о режиме «limit»: {}",
-            p.log()
-        );
-        std::thread::sleep(Duration::from_millis(100));
-        codex(&p, cx, &format!("t{turn}"), "новый ход");
-        seq += 1;
-        s.wait_seq("codex", cx, seq);
-    }
-    turn += 1;
-    codex(&p, cx, &format!("t{turn}"), "ещё ход");
+    // ближайшая граница хода — новый режим: `limit` недоступен — «Обычный» и строка
+    codex(&p, cx, "t2", "второй ход");
+    seq += 1;
+    s.wait_seq("codex", cx, seq);
+    assert_eq!(
+        lines(&p, &cline),
+        1,
+        "режим — с ближайшей границы хода: {}",
+        p.log()
+    );
+    codex(&p, cx, "t3", "третий ход");
     seq += 1;
     s.wait_seq("codex", cx, seq);
     assert_eq!(lines(&p, &cline), 1, "{}", p.log());
-    let boundaries = usize::try_from(turn).unwrap();
+    let requests = usize::try_from(seq).unwrap();
     assert!(
-        settings_gets(&seen, G) <= boundaries,
-        "запросов режимов больше границ хода"
+        settings_gets(&seen, G) <= requests,
+        "на запрос — не больше одного обновления"
     );
 
     // Kimi Code: начало хода in-1 — режимы регистрации («Обычный»), заказано обновление (`limit`)
@@ -368,38 +381,33 @@ fn mode_changes_only_at_turn_boundary() {
         gets_reach(&seen, G2, 1, WAIT),
         "нет запроса режимов Kimi Code"
     );
-    // результаты инструментов того же хода — не граница
-    for _ in 0..5 {
+    // результаты инструментов того же хода — не граница: заказывают обновления, режим прежний
+    let kbefore = settings_gets(&seen, G2);
+    let mut mid = 0;
+    while settings_gets(&seen, G2) < kbefore + 1 {
+        mid += 1;
+        assert!(mid <= TURNS_MAX, "tool_results не заказывают обновления");
         std::thread::sleep(Duration::from_millis(100));
         kimi(&p, km, "tool_results", "in-1", "user");
         kseq += 1;
         s.wait_seq("kimi-code", km, kseq);
     }
     assert_eq!(
-        settings_gets(&seen, G2),
+        lines(&p, &kline),
+        0,
+        "tool_results — режим не применён: {}",
+        p.log()
+    );
+    // ход, начатый системой с прежним user_input_id, — граница: строка сразу
+    kimi(&p, km, "turn_start", "in-1", "goal_continuation");
+    kseq += 1;
+    s.wait_seq("kimi-code", km, kseq);
+    assert_eq!(
+        lines(&p, &kline),
         1,
-        "tool_results — без запроса режимов"
+        "turn_start при том же ключе — граница хода: {}",
+        p.log()
     );
-    assert_eq!(lines(&p, &kline), 0, "{}", p.log());
-    // ход, начатый системой с прежним user_input_id, — граница: строка и новый запрос
-    let mut starts = 0;
-    while lines(&p, &kline) == 0 {
-        starts += 1;
-        assert!(
-            starts <= TURNS_MAX,
-            "нет строки о режиме «limit»: {}",
-            p.log()
-        );
-        std::thread::sleep(Duration::from_millis(100));
-        kimi(&p, km, "turn_start", "in-1", "goal_continuation");
-        kseq += 1;
-        s.wait_seq("kimi-code", km, kseq);
-    }
-    assert!(
-        gets_reach(&seen, G2, 2, WAIT),
-        "turn_start при том же ключе — граница хода"
-    );
-    assert_eq!(lines(&p, &kline), 1, "{}", p.log());
 
     // все шаги — «Обычный»
     let all = wait_for("все шаги на сервере", || {
@@ -412,10 +420,59 @@ fn mode_changes_only_at_turn_boundary() {
     }
 }
 
+/// Решение контроллера M9.1: у сервера режимов нет — молча «Обычный», без строк о режимах в
+/// журнале и без холостых запросов (срок кэша 0, ходы подряд).
+/// - Сервер без признака `memory_proxy` в `/health` — ни одного `GET /proxy/settings`.
+/// - Сервер с признаком, `GET /proxy/settings` — 404: один запрос, повтор — не раньше срока
+///   признака.
+#[test]
+fn mode_server_without_modes_quiet() {
+    for (name, feature, want) in [("no-feature", false, 0), ("settings-404", true, 1)] {
+        let s = Sandbox::new(name);
+        let (url, seen) = zam_stub_with(
+            Arc::new(AtomicBool::new(false)),
+            Duration::ZERO,
+            feature,
+            404,
+        );
+        s.server(&url);
+        let (base, _) = upstream(vec![ok_json(br#"{"ok":true}"#)]);
+        write_agents(
+            &s.home,
+            &json!({"v": 1, "agents": {"codex": {"enabled": true, "upstream": base}}}),
+        );
+        let cx = format!("sess-mode-{name}-fx");
+        s.register("codex", &cx, &s.repo, G);
+        let p = Proxy::start_env(s.home.clone(), &[], &[("ZAM_TEST_PROXY_MODES_TTL_MS", "0")]);
+        codex(&p, &cx, "t1", "первый вопрос");
+        s.wait_seq("codex", &cx, 1);
+        // признак спрошен; у сервера с признаком — и режимы
+        wait_for(&format!("{name}: признак сервера"), || {
+            (health_gets(&seen) >= 1).then_some(())
+        });
+        if want > 0 {
+            assert!(
+                gets_reach(&seen, G, want, WAIT),
+                "{name}: нет запроса режимов"
+            );
+        }
+        // ещё ходы: каждый — повод заказать обновление, будь срок пройден
+        for i in 2..=11u64 {
+            std::thread::sleep(Duration::from_millis(100));
+            codex(&p, &cx, &format!("t{i}"), "новый ход");
+            s.wait_seq("codex", &cx, i);
+        }
+        assert_eq!(settings_gets(&seen, G), want, "{name}: холостые запросы");
+        let log = p.log();
+        assert!(!log.contains("режимы проекта"), "{name}: {log}");
+        assert!(!log.contains(UNSUPPORTED), "{name}: {log}");
+    }
+}
+
 /// Решение контроллера M9.1: сервер молчит на `GET /proxy/settings` (заглушка отвечает через
-/// 30 с) — поток разбора его не ждёт. 70 ходов подряд (больше очереди разбора — 64 задания)
-/// разобраны все и быстрее одного ответа сервера, отброшенных заданий нет; на корень — один
-/// запрос режимов в полёте.
+/// 30 с, срок обновления — 10 с) — поток разбора его не ждёт. 70 ходов подряд (больше очереди
+/// разбора — 64 задания) разобраны все быстрее срока обновления, отброшенных заданий нет; на
+/// корень — один запрос режимов в полёте.
 #[test]
 fn mode_refresh_never_blocks_pipeline() {
     let s = Sandbox::new("no-wait");
@@ -430,7 +487,8 @@ fn mode_refresh_never_blocks_pipeline() {
     s.register("codex", cx, &s.repo, G);
     let p = Proxy::start_env(s.home.clone(), &[], &[("ZAM_TEST_PROXY_MODES_TTL_MS", "0")]);
     let t0 = Instant::now();
-    let hang = Duration::from_secs(25);
+    // меньше срока обновления (10 с): ждущий сервер разбор не уложился бы
+    let hang = Duration::from_secs(9);
     for i in 1..=70 {
         codex(&p, cx, &format!("t{i}"), "ход без ожидания сервера");
     }
@@ -445,16 +503,14 @@ fn mode_refresh_never_blocks_pipeline() {
     }
     let log = p.log();
     assert!(!log.contains("задание разбора отброшено"), "{log}");
-    assert!(gets_reach(&seen, G, 1, WAIT), "нет запроса режимов");
+    assert!(gets_reach(&seen, G, 1, hang), "нет запроса режимов");
+    // число — до замера времени: пока срок первого запроса не вышел, второго нет
+    let gets = settings_gets(&seen, G);
     assert!(
-        t0.elapsed() < Duration::from_secs(30),
-        "ответ сервера мог прийти"
+        t0.elapsed() < Duration::from_secs(10),
+        "срок первого запроса мог выйти"
     );
-    assert_eq!(
-        settings_gets(&seen, G),
-        1,
-        "на корень — один запрос в полёте"
-    );
+    assert_eq!(gets, 1, "на корень — один запрос в полёте");
 }
 
 /// `zam proxy mode`: без аргументов — режимы проекта текущего каталога (`GET /proxy/settings`

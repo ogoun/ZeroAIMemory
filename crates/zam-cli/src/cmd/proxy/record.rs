@@ -31,8 +31,8 @@
 //!   `proxy(None)` — прокси агентов и окружения посредника запись не касаются. Повторов внутри
 //!   клиента нет ([`Retry::Off`]): повторяет спул.
 //! - **Признак сервера.** Перед первой отправкой на сервер — `GET /health`: нужен признак
-//!   `memory_proxy` (кэш [`FEATURE_TTL`], 10 мин). Нет признака — записи на этот сервер
-//!   отбрасываются, одна строка в журнал на сервер.
+//!   `memory_proxy` (кэш [`FEATURE_TTL`], 10 мин — [`Features`], общий с обновлением режимов
+//!   проекта). Нет признака — записи на этот сервер отбрасываются, одна строка в журнал на сервер.
 //! - **Исходы отправки** (решения контроллера M9.1):
 //!   - сеть, 5xx, 429 — повтор: пачка в спул, пауза сервера 2 с ×2 до `backoff_max` (5 мин);
 //!   - 409 у шагов — сессия уже принадлежит другому решению: пачка отбрасывается, сессия
@@ -106,7 +106,7 @@ const BACKOFF_START: Duration = Duration::from_secs(2);
 /// Предел тела пачки шагов, байт (модуль).
 const BATCH_BYTES: usize = 4 * 1024 * 1024;
 /// Срок признака сервера `memory_proxy` (§8.2).
-const FEATURE_TTL: Duration = Duration::from_secs(600);
+pub const FEATURE_TTL: Duration = Duration::from_secs(600);
 /// Срок найденных сервера и токена корня **[решение исполнителя M9.1]**.
 const TARGET_TTL: Duration = Duration::from_secs(600);
 /// Пачка расхода в спуле старше этого срока отбрасывается: сервер помнит ключи пачек 7 дней.
@@ -443,13 +443,54 @@ pub fn session_client(
     Ok((t.client, reg.solution.clone().or(t.solution)))
 }
 
+/// Признак `memory_proxy` серверов zam по адресу и момент проверки (кэш [`FEATURE_TTL`]) — общий
+/// у потока записи и потока обновления режимов проекта ([`super::settings`]) **[решение
+/// контроллера M9.1]**: один `GET /health` на сервер в срок. Сеть — без замка.
+#[derive(Clone, Default)]
+pub struct Features(Arc<Mutex<HashMap<String, (Instant, bool)>>>);
+
+impl Features {
+    /// Признак у сервера клиента `client` на момент `now`: из кэша или `GET /health` (ответ без
+    /// признака или ответ 4xx — сервер без признака). Сеть, 5xx, 429 — `Err` ([`retryable`]), кэш
+    /// не меняется.
+    pub fn check(&self, client: &Client, now: Instant) -> Result<bool, CliError> {
+        let base = client.base().to_string();
+        let known = self
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&base)
+            .copied();
+        if let Some((t, f)) = known
+            && now.duration_since(t) < FEATURE_TTL
+        {
+            return Ok(f);
+        }
+        let f = match client.get("/health", &[]).and_then(read_json) {
+            Ok(v) => v["features"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|x| x.as_str() == Some(FEATURE))),
+            Err(e) if retryable(&e) => return Err(e),
+            // ответ сервера без `/health` — сервер без признака
+            Err(_) => false,
+        };
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(base, (now, f));
+        Ok(f)
+    }
+}
+
 /// Запустить поток записи (модуль): записи — в возвращённую очередь; поток выходит, когда все её
-/// отправители удалены. `home` — домашний каталог: настройки серверов и корень расхода.
+/// отправители удалены. `home` — домашний каталог: настройки серверов и корень расхода;
+/// `features` — кэш признака серверов, общий с режимами проекта.
 pub fn spawn_recorder(
     paths: ProxyPaths,
     home: PathBuf,
     opts: RecorderOpts,
     stats: Arc<RecordStats>,
+    features: Features,
 ) -> Sender<Record> {
     let env = crate::cmd::zam_env();
     let url = env_url(&env);
@@ -459,6 +500,7 @@ pub fn spawn_recorder(
     let servers = Servers {
         connect,
         env_url: url,
+        features,
     };
     spawn_with(paths, home, opts, stats, servers).0
 }
@@ -469,6 +511,8 @@ struct Servers {
     /// `ZAM_URL` окружения `serve` после нормализации ([`env_url`]): сервер расхода вне
     /// проектов и ключ кэша серверов (корень, пара окружения).
     env_url: Option<String>,
+    /// Признак серверов ([`Features`]).
+    features: Features,
 }
 
 /// [`spawn_recorder`] с поиском серверов `servers`; поток — для тестов.
@@ -507,11 +551,9 @@ fn spawn_with(
     }
 }
 
-/// Состояние сервера zam.
+/// Состояние сервера zam (признак — [`Features`]).
 #[derive(Default)]
 struct Server {
-    /// Признак `memory_proxy` и момент проверки.
-    feature: Option<(Instant, bool)>,
     /// Текущая пауза после сбоев; ноль — сбоев нет.
     pause: Duration,
     /// Отправка не раньше.
@@ -637,6 +679,8 @@ struct Recorder {
     mismatch: HashSet<TargetKey>,
     /// Серверы по адресу.
     servers: HashMap<String, Server>,
+    /// Признак серверов ([`Features`]).
+    features: Features,
     /// Несобранные пачки шагов по `hex16` сессии.
     pending: BTreeMap<String, Pending>,
     /// Суммы расхода по (день, агент, модель, класс).
@@ -674,6 +718,7 @@ impl Recorder {
             stats,
             connect: servers.connect,
             env_url: servers.env_url,
+            features: servers.features,
             targets: HashMap::new(),
             no_config: HashSet::new(),
             mismatch: HashSet::new(),
@@ -985,37 +1030,15 @@ impl Recorder {
             }
             return Sent::Mismatch;
         }
-        let (paused, known) = {
-            let s = self.server(&base);
-            let known = s
-                .feature
-                .filter(|(t, _)| now.duration_since(*t) < FEATURE_TTL)
-                .map(|(_, f)| f);
-            (s.until.is_some_and(|u| now < u), known)
-        };
-        if paused {
+        if self.server(&base).until.is_some_and(|u| now < u) {
             return Sent::Retry;
         }
-        let feature = match known {
-            Some(f) => f,
-            None => match target.client.get("/health", &[]).and_then(read_json) {
-                Ok(v) => {
-                    let f = v["features"]
-                        .as_array()
-                        .is_some_and(|a| a.iter().any(|x| x.as_str() == Some(FEATURE)));
-                    self.server(&base).feature = Some((now, f));
-                    f
-                }
-                Err(e) if retryable(&e) => {
-                    self.pause(&base, &e, now);
-                    return Sent::Retry;
-                }
-                // ответ сервера без `/health` — сервер без признака
-                Err(_) => {
-                    self.server(&base).feature = Some((now, false));
-                    false
-                }
-            },
+        let feature = match self.features.check(&target.client, now) {
+            Ok(f) => f,
+            Err(e) => {
+                self.pause(&base, &e, now);
+                return Sent::Retry;
+            }
         };
         if !feature {
             let s = self.server(&base);
@@ -1761,6 +1784,7 @@ mod tests {
         let servers = Servers {
             connect,
             env_url: None,
+            features: Features::default(),
         };
         let (tx, h) = spawn_with(
             paths.clone(),
@@ -2274,6 +2298,7 @@ mod tests {
         let servers = Servers {
             connect,
             env_url: url,
+            features: Features::default(),
         };
         let stats = Arc::new(RecordStats::default());
         let (tx, jh) = spawn_with(
@@ -2438,6 +2463,7 @@ mod tests {
         let servers = Servers {
             connect,
             env_url: None,
+            features: Features::default(),
         };
         let paths = ProxyPaths::new(&home);
         let mut r = Recorder::new(
@@ -2600,6 +2626,7 @@ mod tests {
         let servers = Servers {
             connect,
             env_url: None,
+            features: Features::default(),
         };
         let mut r = Recorder::new(
             ProxyPaths::new(&home),

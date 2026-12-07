@@ -286,6 +286,40 @@ async fn put_limit_400_stage2_text() {
     assert!(audits(&a).await.is_empty());
 }
 
+/// Решение контроллера M9.1: тело `PUT` — весь выбор, разбор строгий. Незнакомое поле (опечатка
+/// `agent` вместо `agents`, поля ответа `GET` вроде `rev` и `modes`) — 400 с именем поля, выбор и
+/// `rev` прежние, аудита нет.
+#[tokio::test]
+async fn put_unknown_field_400_keeps_choice() {
+    let a = server("put-strict").await;
+    let want = json!({"default": "normal", "agents": {"codex": "normal"}});
+    let r = a
+        .adm(Method::PUT, &put_uri(), Some(want.clone()), None)
+        .await;
+    ok(&r, StatusCode::OK);
+    assert_eq!(r.json()["rev"], 1);
+    for (body, field) in [
+        (json!({"agent": {"codex": "normal"}}), "agent"),
+        (json!({"default": "normal", "rev": 1}), "rev"),
+        (
+            json!({"default": "normal", "modes": {"codex": "normal"}}),
+            "modes",
+        ),
+    ] {
+        let r = a
+            .adm(Method::PUT, &put_uri(), Some(body.clone()), None)
+            .await;
+        ok(&r, StatusCode::BAD_REQUEST);
+        let text = r.text();
+        assert!(text.contains("некорректное тело"), "{body}: {text}");
+        assert!(text.contains(&format!("`{field}`")), "{body}: {text}");
+    }
+    let j = get_settings(&a, &a.token, G).await.json();
+    assert_eq!(j["rev"], 1, "{j}");
+    assert_eq!(j["agents"], json!({"codex": "normal"}), "{j}");
+    assert_eq!(audits(&a).await.len(), 1);
+}
+
 /// Решение исполнителя M9.1 (§11.4: любой токен — агентский): `PUT` токеном — 403 с советом
 /// про WebUI, значение не меняется.
 #[tokio::test]

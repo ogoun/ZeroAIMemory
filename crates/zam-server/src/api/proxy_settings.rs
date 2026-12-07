@@ -17,8 +17,9 @@
 //!   - только человек — сессия WebUI ([`Principal::is_human`]); токен — 403: с M4 (§11.4) любой
 //!     токен — агентский, столбец `tokens.human` не читается **[решение исполнителя M9.1]**;
 //!   - доступ к решению — как у `GET` (чужое решение — 404, запрос доступа не одобрен — 403);
-//!   - тело — [`ProjectModes::validate`]: режим вне [`AVAILABLE`] или незнакомый агент — 400 с
-//!     текстом;
+//!   - тело — весь выбор, разбор строгий ([`PutBody`]) **[решение контроллера M9.1]**: незнакомое
+//!     поле — 400 (опечатка `{"agent": …}` иначе молча стёрла бы замены); затем
+//!     [`ProjectModes::validate`]: режим вне [`AVAILABLE`] или незнакомый агент — 400 с текстом;
 //!   - запись — чтение прежнего значения и запись с `rev` + 1 одной транзакцией
 //!     (`update_user_setting`, а не `set_user_settings`) **[решение исполнителя M9.1]**: два
 //!     одновременных `PUT` не получат один `rev`. Тот же выбор — без записи и аудита (нечитаемая
@@ -31,9 +32,11 @@ use axum::body::Bytes;
 use axum::extract::rejection::QueryRejection;
 use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
+use std::collections::BTreeMap;
+
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use zam_core::proxy::{AGENTS, AVAILABLE, PROJECT_KEY_PREFIX, ProjectModes};
+use zam_core::proxy::{AGENTS, AVAILABLE, PROJECT_KEY_PREFIX, ProjectModes, ProxyMode};
 use zam_core::{Id, SolutionGuid};
 
 use super::scope::{Mode, space_scope};
@@ -165,6 +168,29 @@ pub async fn get(
     Ok(Json(settings_json(&guid, &m, rev)))
 }
 
+/// Тело `PUT /solutions/{guid}/proxy` — весь выбор, поля строго **[решение контроллера M9.1]**:
+/// тело заменяет выбор целиком, и незнакомое поле (опечатка) — 400, а не молча пустой выбор.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PutBody {
+    #[serde(default)]
+    default: ProxyMode,
+    #[serde(default)]
+    agents: BTreeMap<String, ProxyMode>,
+    #[serde(default)]
+    limit_tokens: BTreeMap<String, u64>,
+}
+
+impl From<PutBody> for ProjectModes {
+    fn from(b: PutBody) -> ProjectModes {
+        ProjectModes {
+            default: b.default,
+            agents: b.agents,
+            limit_tokens: b.limit_tokens,
+        }
+    }
+}
+
 /// Исход записи: действующие режимы, `rev` и, если строка изменилась, прежнее и новое значения
 /// для аудита.
 type Written = (ProjectModes, u64, Option<(Option<Value>, Value)>);
@@ -185,7 +211,7 @@ pub async fn put(
     let guid: SolutionGuid = guid.trim().parse().map_err(|_| ApiError::NotFound)?;
     let scope = space_scope(&st, &p, &headers, guid.as_str(), Mode::Read).await?;
     let user = scope.user.id;
-    let want: ProjectModes = parse_body(&body)?;
+    let want: ProjectModes = parse_body::<PutBody>(&body)?.into();
     want.validate(AVAILABLE).map_err(ApiError::BadRequest)?;
     let k = key(&guid);
     let kk = k.clone();
