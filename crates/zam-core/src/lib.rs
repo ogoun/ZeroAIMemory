@@ -5,6 +5,7 @@ pub mod fsx;
 pub mod id;
 pub mod link;
 pub mod probe;
+pub mod proxy;
 pub mod shell;
 pub mod snapshot;
 pub mod solution;
