@@ -488,7 +488,7 @@ CLI (`crates/zam-cli/src/locate.rs:410`, `780`). Токен не передаё�
 | Маршрут | Что делает |
 |---|---|
 | `POST /api/v1/sessions/{id}/steps` | `{agent, solution?, steps:[…]}` → `{accepted, duplicates}`. Создаёт сессию, если её нет, как `POST /sessions`. Доступен токену агента |
-| `POST /api/v1/usage/models` | числа расхода сессий «вне проекта»: `{agent, rows:[{day, model, class, usage…}]}` |
+| `POST /api/v1/usage/models` | числа расхода сессий «вне проекта»: `{rows:[{day, agent, model, class, requests, errors, usage}]}` — агент в каждой строке, одна пачка несёт строки разных агентов (поправка 2026-12-07, M9.1 T0) |
 | `GET /api/v1/sessions/{id}/steps?since_seq=&limit=` | шаги сессии |
 | `GET /api/v1/usage/models?from=&to=&agent=&solution=&group=day\|model\|solution\|session` | расход моделей агентов |
 | `GET /api/v1/usage/quota` | последние наблюдения квоты |
