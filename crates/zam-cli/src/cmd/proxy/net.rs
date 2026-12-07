@@ -11,25 +11,29 @@
 //!   ключи файлов не берутся и не хранятся. Каждый ключ — из файла агента, нет его там — из
 //!   окружения посредника. Ключ в файле с пустым значением — «без прокси», окружение не смотрится:
 //!   файл агента ставит переменную поверх окружения (Codex — `.env`, Claude Code — `env`).
-//! - **Регистр [решение исполнителя M9.1]:** оба вида ключа в одном источнике — сильнее верхний
-//!   (`HTTPS_PROXY` над `https_proxy`), как у reqwest (Codex) и ureq; повтор ключа в `.env` —
-//!   сильнее последний (так ставит переменные Codex).
+//! - **Регистр у Codex и Kimi Code [решение исполнителя M9.1]:** оба вида ключа в одном источнике —
+//!   сильнее верхний (`HTTPS_PROXY` над `https_proxy`), как у reqwest (Codex) и ureq; повтор ключа
+//!   в `.env` — сильнее последний (так ставит переменные Codex).
+//! - **Claude Code [решение контроллера M9.1]** — по документации Claude Code «Network
+//!   configuration» (<https://code.claude.com/docs/en/network-config>, проверена 2026-12-07):
+//!   - прокси один для всех адресов (`https://` и `http://`) — первое непустое значение в порядке
+//!     `https_proxy`, `HTTPS_PROXY`, `http_proxy`, `HTTP_PROXY`; `ALL_PROXY` не учитывается
+//!     (в документации его нет — Claude Code с одним `ALL_PROXY`, например SOCKS от клиента вроде
+//!     Clash, ходит напрямую, и посредник тоже);
+//!   - `NO_PROXY` — `no_proxy`, затем `NO_PROXY` (первое непустое);
+//!   - каждый ключ — из `env` настроек (имя — точно), нет там — из окружения посредника (имя —
+//!     как у `std::env::var`: на Windows без учёта регистра, там это одна переменная).
 //! - **Каталоги агентов** (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `KIMI_CODE_HOME`; пустое значение —
 //!   как нет) — из того же окружения `env`, что и ключи **[решение исполнителя M9.1]**: правило
 //!   [`kimi_home`] и `init::codex_mcp::codex_home`, но без чтения окружения процесса — источник
 //!   проверяется тестами в песочнице. Окружение посредника снимает [`process_env`].
 //! - **[`proxy_for`]:** `https://` — `HTTPS_PROXY`, иначе `ALL_PROXY`; `http://` — `HTTP_PROXY`,
-//!   иначе `ALL_PROXY` (как curl, reqwest у Codex, httpx у Kimi Code). Хост из `NO_PROXY` —
-//!   напрямую: `*` — всё; `example.com`, `.example.com` и `*.example.com` — сам домен и его
-//!   поддомены (как reqwest и curl ≥ 7.86); `хост:порт` — только этот порт (без порта в адресе —
-//!   80 или 443); IP — точно; подсеть `10.0.0.0/8` — адреса IP из неё **[решение исполнителя
-//!   M9.1]**. Регистр не важен.
-//! - **Claude Code и `HTTP_PROXY`** **[решение контроллера M9.1]**: Claude Code — Node; по его
-//!   документации о корпоративном прокси («Corporate proxy configuration», Claude Code docs:
-//!   `HTTPS_PROXY`, а `HTTP_PROXY` — если HTTPS недоступен) и как `EnvHttpProxyAgent` в undici,
-//!   к `https://` он идёт через `HTTP_PROXY`, когда `HTTPS_PROXY` не задан. Поэтому у Claude
-//!   [`AgentNet`] для `https` — `HTTPS_PROXY`, иначе `HTTP_PROXY` (затем `ALL_PROXY`, как у всех);
-//!   `NO_PROXY` действует так же.
+//!   иначе `ALL_PROXY` (как curl, reqwest у Codex, httpx у Kimi Code; у Claude Code [`AgentNet`]
+//!   несёт один прокси в обоих ключах и без `ALL_PROXY`). Хост из `NO_PROXY` — напрямую: `*` —
+//!   всё; `example.com`, `.example.com` и `*.example.com` — сам домен и его поддомены (как
+//!   reqwest и curl ≥ 7.86); `хост:порт` — только этот порт (без порта в адресе — 80 или 443);
+//!   IP — точно; подсеть `10.0.0.0/8` — адреса IP из неё **[решение исполнителя M9.1]**; элементы
+//!   — через запятую или пробел. Регистр не важен.
 //! - **`NO_PROXY` Claude Code** содержит и добавку `zam proxy enable` (`127.0.0.1,localhost`,
 //!   §4.1); §4.3 велит брать его «без нашего `NO_PROXY`». Пока добавка остаётся: по одному файлу
 //!   её не отличить от своих значений пользователя, а касается она только вышестоящего адреса на
@@ -87,8 +91,8 @@ pub const SOURCE_MAX: u64 = 1024 * 1024;
 /// запас не доказывает, что после него файл не переписан под той же отметкой (модуль).
 pub const MTIME_SLACK: Duration = Duration::from_secs(2);
 
-/// Действующий прокси агента: значения ключей (пустые — как нет; у Claude Code `https` без
-/// `HTTPS_PROXY` — из `HTTP_PROXY`). `Debug` — без значений (модуль).
+/// Действующий прокси агента: значения ключей (пустые — как нет; у Claude Code — один прокси в
+/// `https` и `http`, `all` нет). `Debug` — без значений (модуль).
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct AgentNet {
     https: Option<String>,
@@ -167,9 +171,17 @@ fn pick<'a>(vars: &'a [(String, String)], key: &str) -> Option<&'a str> {
         .map(|(_, v)| v.as_str())
 }
 
-/// Действующий прокси агента `agent` из пар его файла `file` и окружения `env` (модуль): у Claude
-/// Code `https` без `HTTPS_PROXY` — `HTTP_PROXY` **[решение контроллера M9.1]**.
+/// Порядок ключей прокси Claude Code (модуль; документация Claude Code «Network configuration»).
+const CLAUDE_PROXY_ORDER: [&str; 4] = ["https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY"];
+/// Порядок ключей `NO_PROXY` Claude Code (модуль).
+const CLAUDE_NO_PROXY_ORDER: [&str; 2] = ["no_proxy", "NO_PROXY"];
+
+/// Действующий прокси агента `agent` из пар его файла `file` и окружения `env` (модуль); Claude
+/// Code — [`resolve_claude`].
 fn resolve(agent: Agent, file: &[(String, String)], env: &[(String, String)]) -> AgentNet {
+    if agent == Agent::Claude {
+        return resolve_claude(file, env);
+    }
     let get = |key: &str| {
         pick(file, key)
             .or_else(|| pick(env, key))
@@ -177,16 +189,36 @@ fn resolve(agent: Agent, file: &[(String, String)], env: &[(String, String)]) ->
             .filter(|v| !v.is_empty())
             .map(str::to_string)
     };
-    let http = get("HTTP_PROXY");
-    let mut https = get("HTTPS_PROXY");
-    if agent == Agent::Claude && https.is_none() {
-        https.clone_from(&http);
-    }
     AgentNet {
-        https,
-        http,
+        https: get("HTTPS_PROXY"),
+        http: get("HTTP_PROXY"),
         all: get("ALL_PROXY"),
         no_proxy: get("NO_PROXY"),
+    }
+}
+
+/// Действующий прокси Claude Code **[решение контроллера M9.1]** (модуль, документация Claude
+/// Code «Network configuration»): один прокси для `https` и `http` — первое непустое значение в
+/// порядке [`CLAUDE_PROXY_ORDER`], без `ALL_PROXY`; `NO_PROXY` — первое непустое в порядке
+/// [`CLAUDE_NO_PROXY_ORDER`]. Ключ — из `env` настроек `file` (имя — точно; есть там, пусть и
+/// пустой, — окружение для него не смотрится), иначе из окружения `env` ([`env_var`]).
+fn resolve_claude(file: &[(String, String)], env: &[(String, String)]) -> AgentNet {
+    let value = |key: &str| {
+        file.iter()
+            .rev()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+            .or_else(|| env_var(env, key))
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+    };
+    let first = |order: &[&str]| order.iter().find_map(|k| value(k)).map(str::to_string);
+    let proxy = first(&CLAUDE_PROXY_ORDER);
+    AgentNet {
+        https: proxy.clone(),
+        http: proxy,
+        all: None,
+        no_proxy: first(&CLAUDE_NO_PROXY_ORDER),
     }
 }
 
@@ -796,9 +828,10 @@ mod tests {
         );
     }
 
-    /// Решение контроллера M9.1 (Claude Code — Node, документация «corporate proxy»): у Claude с
-    /// одним `HTTP_PROXY` адрес `https://` идёт через прокси, у Codex (и Kimi) — напрямую;
-    /// `HTTPS_PROXY` у Claude сильнее `HTTP_PROXY`; `NO_PROXY` действует и здесь.
+    /// Решение контроллера M9.1 (документация Claude Code «Network configuration»): у Claude
+    /// прокси — первое из `https_proxy`, `HTTPS_PROXY`, `http_proxy`, `HTTP_PROXY`, один для
+    /// `https://` и `http://`; у Codex и Kimi с одним `HTTP_PROXY` адрес `https://` — напрямую;
+    /// `NO_PROXY` действует и у Claude.
     #[test]
     fn claude_https_falls_back_to_http_proxy() {
         let home = tmp("proxy-net-claude-http");
@@ -818,9 +851,62 @@ mod tests {
         assert_eq!(proxy_for(&claude, api), None);
     }
 
+    /// Рецензия задачи 3, ⚠️ 4 (решение контроллера M9.1, документация Claude Code «Network
+    /// configuration»): у Claude
+    /// 1. один `ALL_PROXY` (SOCKS, как у клиентов вроде Clash) — прокси нет: напрямую, не 502;
+    /// 2. `http_proxy` и `HTTPS_PROXY` — `HTTPS_PROXY`, он раньше по порядку;
+    /// 3. `https_proxy` и `HTTPS_PROXY` в настройках — `https_proxy`;
+    /// 4. адрес `http://` при одном `HTTPS_PROXY` — через прокси;
+    ///
+    /// а `no_proxy` в настройках сильнее `NO_PROXY`.
+    #[test]
+    fn claude_proxy_order() {
+        let home = tmp("proxy-net-claude-order");
+        let api = "https://api.anthropic.com/v1/messages";
+        // 1: через кэш приёма — агент ureq без прокси, а не отказ
+        let socks = ["socks5://", "h", ":1"].concat();
+        let c = cache(&home, kv(&[("ALL_PROXY", socks.as_str())]));
+        let a = c.agent_for(Agent::Claude, api).unwrap();
+        assert_eq!(proxy_port(&a), None);
+        let net = agent_net(Agent::Claude, &home, &kv(&[("ALL_PROXY", socks.as_str())]));
+        assert_eq!(net, AgentNet::default());
+        // 2: окружение (на Windows это одна переменная без учёта регистра — итог тот же)
+        let e = kv(&[
+            ("http_proxy", "http://low:1"),
+            ("HTTPS_PROXY", "http://up:2"),
+        ]);
+        let net = agent_net(Agent::Claude, &home, &e);
+        assert_eq!(proxy_for(&net, api), Some("http://up:2".into()));
+        // 4: один прокси и для http://
+        let e = kv(&[("HTTPS_PROXY", "http://up:2")]);
+        let net = agent_net(Agent::Claude, &home, &e);
+        assert_eq!(
+            proxy_for(&net, "http://127.0.0.2:4000/v1"),
+            Some("http://up:2".into())
+        );
+        // 3 и no_proxy: настройки Claude (имена — точно, на любой системе)
+        let settings = serde_json::json!({"env": {
+            "HTTPS_PROXY": "http://up:2",
+            "https_proxy": "http://low:3",
+            "NO_PROXY": "x.test",
+            "no_proxy": ".anthropic.com",
+        }});
+        put(
+            &home.join(".claude").join("settings.json"),
+            &settings.to_string(),
+            past(0),
+        );
+        let net = agent_net(Agent::Claude, &home, &[]);
+        assert_eq!(
+            proxy_for(&net, "https://chatgpt.com/x"),
+            Some("http://low:3".into())
+        );
+        assert_eq!(proxy_for(&net, api), None, "no_proxy раньше NO_PROXY");
+    }
+
     /// §4.3: источники агентов и окружение — по ключу; каталог из `CLAUDE_CONFIG_DIR`,
     /// `CODEX_HOME`, `KIMI_CODE_HOME`; пустое значение в файле — без прокси, окружение не
-    /// смотрится; верхний регистр сильнее; прочие ключи файла не берутся.
+    /// смотрится; у Codex верхний регистр сильнее; прочие ключи файла не берутся.
     #[test]
     fn agent_net_sources() {
         let home = tmp("proxy-net-sources");
@@ -838,8 +924,8 @@ mod tests {
         assert_eq!(net.https.as_deref(), Some("http://c:1"));
         assert_eq!(
             net.http.as_deref(),
-            Some("http://e:2"),
-            "нет в файле — окружение"
+            Some("http://c:1"),
+            "Claude: один прокси, https_proxy раньше HTTP_PROXY"
         );
         assert_eq!(
             net.no_proxy.as_deref(),
@@ -851,12 +937,12 @@ mod tests {
         let cfg = home.join("claude-cfg");
         put(
             &cfg.join("settings.json"),
-            r#"{"env":{"ALL_PROXY":"http://cfg:3"}}"#,
+            r#"{"env":{"HTTPS_PROXY":"http://cfg:3"}}"#,
             past(0),
         );
         let e = kv(&[("CLAUDE_CONFIG_DIR", cfg.to_str().unwrap())]);
         assert_eq!(
-            agent_net(Agent::Claude, &home, &e).all.as_deref(),
+            agent_net(Agent::Claude, &home, &e).https.as_deref(),
             Some("http://cfg:3")
         );
         // Codex: CODEX_HOME; пустое HTTPS_PROXY в .env сильнее окружения; оба регистра
