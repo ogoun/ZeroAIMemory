@@ -11,7 +11,8 @@
 //! - Запрос: заголовки и тело ([`super::http`]), затем `/_zam/*` — [`super::control`], прочее —
 //!   [`Handler`]: маршруты агентов ([`AgentRoutes`]) — 403, 404, 426, 502 (`agents.json` не
 //!   читается, прокси агента не HTTP(S)) или передача вверх ([`super::upstream`]) через прокси
-//!   агента ([`super::net`]) или напрямую.
+//!   агента ([`super::net`]) или напрямую. Запрос к модели после передачи уходит заданием в поток
+//!   разбора шагов ([`super::pipeline`]); передача его не ждёт.
 //! - **Закрытие приёма** (`/_zam/drain`, [`ServeHandle::drain`]): поток приёма будится
 //!   соединением к себе, закрывает слушающий сокет и отпускает `serve.lock` — новый `serve`
 //!   занимает порт сразу (§9.5); в stdout — строка `drained`. Открытые соединения дообслуживают
@@ -37,12 +38,15 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use super::agents_file::AgentsCache;
+use super::classify;
 use super::control::{self, RunInfo, Stats, VERSION, bump, write_run};
 use super::http::{self, BODY_MAX, HttpError, ReqHead, error_json};
 use super::log::log;
 use super::net::{self, NetCache};
 use super::paths::{ProxyPaths, try_lock_file};
+use super::pipeline::{self, Job, PipelineTx};
 use super::route::{self, Route, RouteError};
+use super::tap::{self, ProtoTap};
 use super::upstream::{self, NullTap};
 use crate::client::{CliError, EXIT_CONFIG, EXIT_CONFLICT};
 
@@ -101,7 +105,11 @@ pub(crate) trait Handler: Send + Sync {
 /// ключ и хост Kimi не из `agents.json` — 403, неизвестный префикс — 404, WebSocket — 426,
 /// `agents.json` не читается и прежнего содержимого нет ([`AgentsCache`]) — 502, прокси агента не
 /// HTTP(S) ([`NetCache`]) — 502; иначе передача вверх ([`upstream::forward`]) через прокси агента
-/// или напрямую с отводом [`NullTap`] (разбор копии — `tap::ProtoTap`, подключает задача 5).
+/// или напрямую.
+///
+/// Запрос к модели ([`pipeline::is_model_call`]) идёт с отводом [`ProtoTap`] (разбор копии
+/// ответа); после передачи — в том числе оборванной клиентом — запрос и итог разбора уходят
+/// заданием в поток разбора ([`pipeline`]) без ожидания. Прочие запросы — с [`NullTap`], без шага.
 /// Строка журнала на запрос — агент, метод, маска пути, статус, время, признак прокси; без
 /// значений заголовков, тел и прокси.
 struct AgentRoutes {
@@ -109,17 +117,20 @@ struct AgentRoutes {
     paths: ProxyPaths,
     agents: AgentsCache,
     net: NetCache,
+    /// Очередь потока разбора шагов.
+    pipeline: PipelineTx,
 }
 
 impl AgentRoutes {
     /// Маршруты с ключом установки `key`; прокси агентов — от домашнего каталога `home` и
-    /// окружения посредника.
+    /// окружения посредника; поток разбора шагов (итоги — в журнал до задачи 6).
     fn new(key: &str, paths: &ProxyPaths, home: &Path) -> AgentRoutes {
         AgentRoutes {
             key: key.to_string(),
             paths: paths.clone(),
             agents: AgentsCache::default(),
             net: NetCache::new(home, net::process_env(), paths),
+            pipeline: pipeline::spawn_pipeline(paths.clone(), pipeline::log_sink(paths.clone())),
         }
     }
 }
@@ -185,7 +196,25 @@ impl Handler for AgentRoutes {
             Err(e) => return deny(out, 502, "agent_proxy", &e.to_string()),
         };
         let via_proxy = ua.config().proxy().is_some();
-        let fw = upstream::forward(&ua, &url, &head, &body, out, &mut NullTap, !keep)?;
+        let fw = if pipeline::is_model_call(agent, &head.method, &rest) {
+            let info = classify::classify_headers(agent, &head.headers);
+            let started_at = crate::cmd::hook::cache::now_rfc3339();
+            let t0 = Instant::now();
+            let mut tap = ProtoTap::new(agent, tap::COPY_MAX);
+            let sent = upstream::forward(&ua, &url, &head, &body, out, &mut tap, !keep);
+            self.pipeline.send(Job {
+                agent,
+                head_headers: pipeline::job_headers(&head.headers),
+                body,
+                info,
+                tap: tap.finish(),
+                started_at,
+                ms: u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX),
+            });
+            sent?
+        } else {
+            upstream::forward(&ua, &url, &head, &body, out, &mut NullTap, !keep)?
+        };
         let mut line = format!(
             "{} {} {}: {}, первый байт {} мс, всего {} мс",
             agent.name(),

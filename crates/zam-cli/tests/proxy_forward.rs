@@ -2,7 +2,9 @@
 //! сжатых ответов и тел запросов, фильтр hop-by-hop, 426, 403 для чужого хоста Kimi, 502 при
 //! нечитаемом `agents.json`, обрыв клиента посреди потока (Review Focus 1), добавка ко времени
 //! первого байта (П3). Прокси агента (§4.3; задача 3): прокси из `.env` Codex и `env` настроек
-//! Claude Code — через подставной HTTP-прокси ([`fake_proxy`]).
+//! Claude Code — через подставной HTTP-прокси ([`fake_proxy`]). Поток разбора шагов (§7.5, §10.1;
+//! задача 5): огромное тело Codex в zstd и бомба распаковки не задерживают передачу
+//! (Review Focus 3).
 //!
 //! Посредник — процесс `zam proxy serve` ([`common::proxy`]), вышестоящий API — заглушка в
 //! процессе теста ([`common::upstream`]). `agents.json` песочницы направляет `upstream` Claude и
@@ -778,4 +780,158 @@ fn proxy_connect_via_agent_proxy() {
     let log = log_with(&p, "/k/***/claude/v1/messages: 502");
     assert!(log.contains("прокси агента"), "{log}");
     assert!(!log.contains(&auth) && !log.contains(&key), "{log}");
+}
+
+/// Срок появления строки шага в журнале: разбор десятков МиБ в отладочной сборке идёт секунды.
+const STEP_WAIT: Duration = Duration::from_secs(120);
+
+/// Имя файла сессии посредника: первые 16 hex-символов `blake3("<агент>:<сессия>")`.
+fn session_hex(agent: &str, session: &str) -> String {
+    blake3::hash(format!("{agent}:{session}").as_bytes()).to_hex()[..16].to_string()
+}
+
+/// Строка журнала посредника с `needle`, когда она появилась (не дольше [`STEP_WAIT`]).
+fn log_line(p: &Proxy, needle: &str) -> String {
+    let t0 = Instant::now();
+    loop {
+        if let Some(l) = p.log().lines().find(|l| l.contains(needle)) {
+            return l.to_string();
+        }
+        assert!(
+            t0.elapsed() < STEP_WAIT,
+            "нет «{needle}» в журнале:\n{}",
+            p.log()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Кадр zstd с данными `data`.
+fn zframe(data: &[u8]) -> Vec<u8> {
+    zstd::encode_all(data, 1).unwrap()
+}
+
+/// Запрос Codex к модели сессии `session` с телом `body` в zstd: момент конца отправки, время от
+/// него до заголовков ответа и ответ целиком.
+fn codex_zstd(p: &Proxy, session: &str, body: &[u8]) -> (Instant, Duration, Resp) {
+    let meta = json!({"session_id": session, "turn_id": "turn-fx-1"}).to_string();
+    let head = format!(
+        "POST /k/{}/codex/backend-api/codex/responses HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+         Content-Type: application/json\r\nContent-Encoding: zstd\r\n\
+         x-codex-turn-metadata: {meta}\r\nContent-Length: {}\r\n\r\n",
+        p.key(),
+        body.len()
+    );
+    let s = TcpStream::connect(("127.0.0.1", p.port)).unwrap();
+    s.set_read_timeout(Some(IO_WAIT)).unwrap();
+    (&s).write_all(head.as_bytes()).unwrap();
+    (&s).write_all(body).unwrap();
+    let t0 = Instant::now();
+    let mut r = BufReader::new(s);
+    let (status, headers) = read_head(&mut r).unwrap();
+    let ttfb = t0.elapsed();
+    let body = read_body(&mut r, &headers).unwrap();
+    (
+        t0,
+        ttfb,
+        Resp {
+            status,
+            headers,
+            body,
+        },
+    )
+}
+
+/// Review Focus 3 (задача 5, §7.5, §10.1): тело Codex больше 40 МиБ в zstd (кадры случайного
+/// base64, распакованно ~54 МиБ истории) — ответ заглушки (сразу) доходит до клиента раньше, чем
+/// готов шаг этого запроса: разбор идёт в своём потоке после передачи, и малый запрос следом не
+/// ждёт его. Шаг огромного запроса — с запросом пользователя, без `partial`; состояние сессии на
+/// диске. Бомба распаковки (300 МиБ нулей в 30 КиБ zstd) — передана побайтно и целиком, шаг
+/// `partial` без содержимого. В журнале нет текста запроса. Печать `ZAM_TIMING proxy_huge_zstd`.
+#[test]
+fn proxy_huge_zstd_body_partial_not_blocking() {
+    let (p, _, seen) = setup("huge-zstd", vec![ok_json(br#"{"ok":true}"#)]);
+    // случайный base64 (xorshift): zstd его почти не сжимает
+    let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+    let abc = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let noise: String = (0..1usize << 20)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            char::from(abc[(x & 63) as usize])
+        })
+        .collect();
+    let item = json!({"type": "message", "role": "user",
+                      "content": [{"type": "input_text", "text": noise}]});
+    let question = "последний вопрос о длинной истории";
+    let last = json!({"type": "message", "role": "user",
+                      "content": [{"type": "input_text", "text": question}]});
+    let item_frame = zframe(format!("{item},").as_bytes());
+    let n = (40usize << 20) / item_frame.len() + 1;
+    let mut huge = zframe(br#"{"model":"gpt-x","input":["#);
+    for _ in 0..n {
+        huge.extend_from_slice(&item_frame);
+    }
+    huge.extend_from_slice(&zframe(format!("{last}]}}").as_bytes()));
+    assert!(huge.len() >= 40 << 20, "{}", huge.len());
+    let small = zframe(br#"{"model":"gpt-x","input":[]}"#);
+    let bomb = zframe(&vec![0u8; 1 << 20]).repeat(300);
+    assert!(bomb.len() < 256 * 1024, "{}", bomb.len());
+
+    let (t_huge, ttfb_huge, r) = codex_zstd(&p, "sess-huge-fx", &huge);
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(r.body, br#"{"ok":true}"#);
+    let (_, ttfb_small, r) = codex_zstd(&p, "sess-small-fx", &small);
+    assert_eq!(r.status, 200, "{}", r.text());
+    let (_, _, r) = codex_zstd(&p, "sess-bomb-fx", &bomb);
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(r.body, br#"{"ok":true}"#, "передача бомбы завершена");
+    {
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 3);
+        assert_eq!(seen[0].body_sha256, sha256_hex(&huge), "тело — побайтно");
+        assert_eq!(seen[2].body_sha256, sha256_hex(&bomb), "бомба — побайтно");
+    }
+
+    let huge_hex = session_hex("codex", "sess-huge-fx");
+    let huge_line = log_line(&p, &format!("шаг codex {huge_hex}: "));
+    let step_after = t_huge.elapsed();
+    assert!(
+        huge_line.contains("№1, класс main, статус 200"),
+        "{huge_line}"
+    );
+    assert!(huge_line.contains(", запрос"), "{huge_line}");
+    assert!(!huge_line.contains("partial"), "{huge_line}");
+    assert!(
+        ttfb_huge < step_after,
+        "первый байт {ttfb_huge:?} — не раньше готового шага {step_after:?}"
+    );
+    assert!(
+        ttfb_small < Duration::from_secs(2),
+        "малый запрос ждал разбора: {ttfb_small:?}"
+    );
+    let bomb_hex = session_hex("codex", "sess-bomb-fx");
+    let bomb_line = log_line(&p, &format!("шаг codex {bomb_hex}: "));
+    assert!(bomb_line.contains("partial"), "{bomb_line}");
+    assert!(!bomb_line.contains(", запрос"), "{bomb_line}");
+    let state: Value = serde_json::from_slice(
+        &std::fs::read(
+            common::proxy::proxy_dir(&p.home)
+                .join("sessions")
+                .join(format!("{huge_hex}.json")),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(state["v"], 1, "{state}");
+    assert_eq!(state["seq"], 1, "{state}");
+    assert_eq!(state["branches"]["main"]["count"], n + 1, "{state}");
+    let log = p.log();
+    assert!(!log.contains(question), "текст запроса в журнале:\n{log}");
+    eprintln!(
+        "ZAM_TIMING proxy_huge_zstd: тело {:.1} МиБ в zstd; первый байт {ttfb_huge:?}, малый \
+         запрос следом {ttfb_small:?}; шаг огромного запроса готов через {step_after:?}",
+        huge.len() as f64 / f64::from(1 << 20)
+    );
 }

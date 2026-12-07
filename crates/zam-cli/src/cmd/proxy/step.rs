@@ -1,0 +1,471 @@
+//! Шаг сессии посредника (M9.1 §7.5, §8.1, §11): [`build_step`] собирает [`Step`] из сведений о
+//! запросе, дельты истории и разбора ответа и ведёт [`SessionState`].
+//!
+//! - **Содержимое** (`prompt`, `calls`, `answer`) — только у запросов [`is_content`]: класс `main`
+//!   или `subagent` и не запрос сжатия **[решение контроллера M9.1]** — у сжатия промпт агента, а
+//!   не запрос пользователя. Остальным — метаданные и usage.
+//! - `prompt` — последний [`Item::User`] новой части истории без блоков `<system-reminder>`.
+//! - Вызов из ответа ([`TapResult::calls`]) ждёт результата в [`SessionState::pending`] (не больше
+//!   [`PENDING_MAX`]); результат в следующем запросе с тем же id — полный [`Call`] в шаг этого
+//!   запроса: начало и конец результата, полная длина, первые 16 hex-символов sha256.
+//! - `answer` — текст ответа, только если в ответе нет вызовов: итог хода — реплика после
+//!   последнего вызова, реплика перед вызовом — вводная (§7.5).
+//! - **Маскировка и пределы** (§8.1, как снимок `hook::snapshot::mask_and_limit`): у каждого
+//!   текста — окно на [`MASK_MARGIN`] больше предела, `zam_secrets::mask_text`, у аргументов
+//!   команд оболочки ([`SHELL_TOOLS`]) ещё `zam_secrets::mask_flags`; затем предел — по границе
+//!   символа UTF-8 (`limits` ядра).
+//! - **Ход** ([`new_turn`]) **[решение контроллера M9.1]**: меняют только запросы главной ветки
+//!   (нет `sub_id`) — при новом `turn_key` или признаке начала хода (Kimi Code — и с прежним
+//!   ключом). Запрос без ключа хода ход не меняет **[решение исполнителя M9.1]**: иначе служебный
+//!   запрос без ключа сбрасывал бы счётчик сжатий. Новый ход сбрасывает
+//!   [`SessionState::compactions_in_turn`]; запрос сжатия (`info.compaction`) прибавляет единицу.
+use sha2::{Digest, Sha256};
+use zam_core::proxy::limits::{ANSWER_MAX, ARGS_MAX, PROMPT_MAX, RESULT_EDGE};
+use zam_core::proxy::{Call, ProxyMode, RequestClass, Step};
+
+use super::classify::ReqInfo;
+use super::history::{Delta, Item, strip_reminders};
+use super::state::{PendingCall, SessionState};
+use super::tap::TapResult;
+use crate::cmd::hook::snapshot::MASK_MARGIN;
+
+/// Инструменты оболочки: их аргументы маскируются ещё и правилами флагов командной строки.
+pub const SHELL_TOOLS: [&str; 5] = ["Bash", "shell", "local_shell_call", "exec_command", "Shell"];
+/// Наибольшее число вызовов без результата в состоянии сессии; сверх — забываются старые
+/// **[решение исполнителя M9.1]**: результат прерванного вызова не придёт никогда.
+pub const PENDING_MAX: usize = 256;
+
+/// Начало `s` не длиннее `max` байт по границе символа.
+fn head(s: &str, max: usize) -> &str {
+    &s[..s.floor_char_boundary(max)]
+}
+
+/// Конец `s` не длиннее `max` байт по границе символа.
+fn tail(s: &str, max: usize) -> &str {
+    &s[s.ceil_char_boundary(s.len().saturating_sub(max))..]
+}
+
+/// Начало текста `s` до `max` байт, замаскированное (модуль).
+fn masked(s: &str, max: usize) -> String {
+    head(&zam_secrets::mask_text(head(s, max + MASK_MARGIN)), max).to_string()
+}
+
+/// Аргументы вызова `name` до [`ARGS_MAX`] байт, замаскированные (модуль).
+fn masked_args(name: &str, args: &str) -> String {
+    let mut m = zam_secrets::mask_text(head(args, ARGS_MAX + MASK_MARGIN));
+    if SHELL_TOOLS.contains(&name) {
+        m = zam_secrets::mask_flags(&m);
+    }
+    head(&m, ARGS_MAX).to_string()
+}
+
+/// Первые 16 hex-символов sha256 `b`.
+fn sha16(b: &[u8]) -> String {
+    Sha256::digest(b)
+        .iter()
+        .take(8)
+        .map(|x| format!("{x:02x}"))
+        .collect()
+}
+
+/// Полный вызов: ожидавший вызов `p` и его результат `text` (модуль). Конец результата — байты
+/// после начала, не больше [`RESULT_EDGE`]: начало и конец не перекрываются.
+fn joined_call(p: PendingCall, text: &str, is_error: bool) -> Call {
+    let len = text.len();
+    let keep = len.saturating_sub(RESULT_EDGE).min(RESULT_EDGE);
+    let result_tail = if keep == 0 {
+        String::new()
+    } else {
+        tail(
+            &zam_secrets::mask_text(tail(text, keep + MASK_MARGIN)),
+            keep,
+        )
+        .to_string()
+    };
+    Call {
+        name: p.name,
+        args: p.args,
+        result_head: masked(text, RESULT_EDGE),
+        result_tail,
+        result_len: len as u64,
+        result_sha16: sha16(text.as_bytes()),
+        is_error,
+    }
+}
+
+/// Запрос несёт содержимое шага: класс `main` или `subagent` и не сжатие (модуль).
+pub fn is_content(info: &ReqInfo) -> bool {
+    matches!(info.class, RequestClass::Main | RequestClass::Subagent) && !info.compaction
+}
+
+/// Запрос `info` открывает новый ход сессии `st` (модуль).
+pub fn new_turn(st: &SessionState, info: &ReqInfo) -> bool {
+    info.sub_id.is_none()
+        && (info.turn_start
+            || info
+                .turn_key
+                .as_ref()
+                .is_some_and(|k| st.turn_key.as_ref() != Some(k)))
+}
+
+/// Шаг запроса `info` с дельтой истории `d` и разбором ответа `tap`; состояние `st` — номер
+/// шага, ход, счётчик сжатий, режим, вызовы без результата (модуль). Ветку истории (`d.next`)
+/// сохраняет вызывающий. `mode` — действующий режим (до задачи 8 — всегда `normal`).
+pub fn build_step(
+    info: &ReqInfo,
+    d: &Delta,
+    tap: &TapResult,
+    st: &mut SessionState,
+    mode: ProxyMode,
+    started_at: &str,
+    ms: u64,
+) -> Step {
+    if new_turn(st, info) {
+        if let Some(k) = &info.turn_key {
+            st.turn_key = Some(k.clone());
+        }
+        st.compactions_in_turn = 0;
+    }
+    // [решение контроллера M9.1] счётчик — по признаку сжатия, а не только по классу
+    if info.compaction {
+        st.compactions_in_turn = st.compactions_in_turn.saturating_add(1);
+    }
+    st.mode = mode;
+    st.seq += 1;
+    st.last_at = started_at.to_string();
+    let mut step = Step {
+        seq: st.seq,
+        agent: info.agent.name().to_string(),
+        class: info.class.clone(),
+        sub_id: info.sub_id.clone(),
+        turn_key: info.turn_key.clone(),
+        mode,
+        model: info.model.clone(),
+        started_at: started_at.to_string(),
+        ms,
+        status: tap.status,
+        partial: tap.partial,
+        prompt: None,
+        calls: Vec::new(),
+        answer: None,
+        history_reset: false,
+        usage: tap.usage,
+        quota: tap.quota.clone(),
+    };
+    // [решение контроллера M9.1] содержимое — только у `main` и `subagent` и не у сжатия
+    if !is_content(info) {
+        return step;
+    }
+    step.history_reset = d.reset;
+    step.prompt = d
+        .new
+        .iter()
+        .rev()
+        .find_map(|i| match i {
+            Item::User(t) => Some(strip_reminders(t)).filter(|t| !t.is_empty()),
+            _ => None,
+        })
+        .map(|t| masked(&t, PROMPT_MAX))
+        .filter(|t| !t.is_empty());
+    for item in &d.new {
+        if let Item::ToolResult { id, text, is_error } = item
+            && let Some(pos) = st.pending.iter().position(|p| &p.id == id)
+        {
+            let p = st.pending.remove(pos);
+            step.calls.push(joined_call(p, text, *is_error));
+        }
+    }
+    for c in &tap.calls {
+        st.pending.retain(|p| p.id != c.id);
+        st.pending.push(PendingCall {
+            id: c.id.clone(),
+            name: c.name.clone(),
+            args: masked_args(&c.name, &c.args),
+        });
+    }
+    let over = st.pending.len().saturating_sub(PENDING_MAX);
+    st.pending.drain(..over);
+    if tap.calls.is_empty() {
+        step.answer = tap
+            .text
+            .as_deref()
+            .map(|t| masked(t, ANSWER_MAX))
+            .filter(|t| !t.is_empty());
+    }
+    step
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cmd::hook::Agent;
+    use crate::cmd::proxy::tap::ToolCallOut;
+    use zam_core::proxy::{Quota, Usage};
+
+    /// Запрос агента `agent` класса `class` в ходу `turn`.
+    fn info(agent: Agent, class: RequestClass, turn: &str) -> ReqInfo {
+        ReqInfo {
+            agent,
+            session_id: Some("sess-fx-1".to_string()),
+            turn_key: Some(turn.to_string()),
+            turn_start: false,
+            compaction: class == RequestClass::Compaction,
+            class,
+            sub_id: None,
+            model: Some("model-x".to_string()),
+            parent_session: None,
+        }
+    }
+
+    /// Ответ с текстом `text`, вызовами `calls` и расходом.
+    fn tap(text: Option<&str>, calls: Vec<ToolCallOut>) -> TapResult {
+        TapResult {
+            text: text.map(str::to_string),
+            calls,
+            usage: Usage {
+                input_fresh: 10,
+                output: 5,
+                ..Usage::default()
+            },
+            quota: Quota::from([("x-codex-plan-type".to_string(), "plus".to_string())]),
+            stop: None,
+            partial: false,
+            status: 200,
+        }
+    }
+
+    /// Новое в истории — `items`.
+    fn fresh(items: Vec<Item>) -> Delta {
+        Delta {
+            new: items,
+            ..Delta::default()
+        }
+    }
+
+    /// §8.1: фиктивный ключ API (склейкой) в запросе и в ответе — их нет ни в `prompt`, ни в
+    /// `answer`; блоки `<system-reminder>` из запроса убраны; пароль в флаге команды оболочки —
+    /// замаскирован и в ожидающем вызове состояния.
+    #[test]
+    fn secret_masked_in_prompt() {
+        let key = ["sk-", "ant-", "api03-", &"A".repeat(40)].concat();
+        let pw = ["hunter", "2-prod-", "q7"].concat();
+        let prompt =
+            format!("<system-reminder>память</system-reminder>\nпроверь ключ {key} пожалуйста");
+        let mut st = SessionState::default();
+        let call = ToolCallOut {
+            id: "toolu_fx_1".to_string(),
+            name: "Bash".to_string(),
+            args: format!(r#"{{"command":"mysql -p{pw} -e 'select 1'"}}"#),
+        };
+        let step = build_step(
+            &info(Agent::Claude, RequestClass::Main, "t1"),
+            &fresh(vec![Item::User(prompt)]),
+            &tap(Some(&format!("ключ {key}")), vec![call]),
+            &mut st,
+            ProxyMode::Normal,
+            "2026-12-07T10:00:00Z",
+            12,
+        );
+        let p = step.prompt.expect("запрос");
+        assert!(!p.contains(&key), "{p}");
+        assert!(p.starts_with("проверь ключ"), "{p}");
+        assert!(!p.contains("system-reminder"), "{p}");
+        assert_eq!(step.answer, None, "в ответе есть вызов — итога нет");
+        assert_eq!(st.pending.len(), 1);
+        assert!(!st.pending[0].args.contains(&pw), "{}", st.pending[0].args);
+        let mut st2 = SessionState::default();
+        let step = build_step(
+            &info(Agent::Claude, RequestClass::Main, "t1"),
+            &fresh(vec![]),
+            &tap(Some(&format!("ключ {key}")), vec![]),
+            &mut st2,
+            ProxyMode::Normal,
+            "2026-12-07T10:00:00Z",
+            12,
+        );
+        let a = step.answer.expect("итог");
+        assert!(!a.contains(&key), "{a}");
+    }
+
+    /// §8.1: запрос из 40 КиБ кириллицы — `prompt` не длиннее 32 КиБ и валидный UTF-8 (обрезка по
+    /// границе символа); длинный результат вызова — начало и конец по 2 КиБ, полная длина, sha.
+    #[test]
+    fn limits_cut_on_char_boundary() {
+        let text = "ж".repeat(20 * 1024 + 7);
+        assert!(text.len() > 40 * 1024);
+        let mut st = SessionState::default();
+        let step = build_step(
+            &info(Agent::Codex, RequestClass::Main, "t1"),
+            &fresh(vec![Item::User(text.clone())]),
+            &tap(None, vec![]),
+            &mut st,
+            ProxyMode::Normal,
+            "2026-12-07T10:00:00Z",
+            1,
+        );
+        let p = step.prompt.unwrap();
+        assert!(
+            p.len() <= PROMPT_MAX && p.len() > PROMPT_MAX - 4,
+            "{}",
+            p.len()
+        );
+        assert!(text.starts_with(&p));
+        st.pending.push(PendingCall {
+            id: "call_fx_1".to_string(),
+            name: "shell".to_string(),
+            args: "{}".to_string(),
+        });
+        let step = build_step(
+            &info(Agent::Codex, RequestClass::Main, "t1"),
+            &fresh(vec![Item::ToolResult {
+                id: "call_fx_1".to_string(),
+                text: text.clone(),
+                is_error: false,
+            }]),
+            &tap(None, vec![]),
+            &mut st,
+            ProxyMode::Normal,
+            "2026-12-07T10:00:01Z",
+            1,
+        );
+        let c = &step.calls[0];
+        assert!(c.result_head.len() <= RESULT_EDGE && text.starts_with(&c.result_head));
+        assert!(c.result_tail.len() <= RESULT_EDGE && text.ends_with(&c.result_tail));
+        assert!(c.result_tail.len() > RESULT_EDGE - 4);
+        assert_eq!(c.result_len, text.len() as u64);
+        assert_eq!(c.result_sha16.len(), 16);
+        // короткий результат — целиком в начале, конца нет
+        let short = joined_call(
+            PendingCall {
+                id: "call_fx_2".to_string(),
+                name: "shell".to_string(),
+                args: String::new(),
+            },
+            "ok",
+            true,
+        );
+        assert_eq!(
+            (short.result_head.as_str(), short.result_tail.as_str()),
+            ("ok", "")
+        );
+        assert_eq!((short.result_len, short.is_error), (2, true));
+    }
+
+    /// §8.1: класс `auxiliary` — без `prompt`, `calls`, `answer` (и без ожидающих вызовов), но с
+    /// usage, квотой, статусом и номером шага; дельту не читает.
+    #[test]
+    fn auxiliary_has_no_content() {
+        let mut st = SessionState::default();
+        st.pending.push(PendingCall {
+            id: "call_fx_1".to_string(),
+            name: "shell".to_string(),
+            args: "{}".to_string(),
+        });
+        let call = ToolCallOut {
+            id: "call_fx_2".to_string(),
+            name: "shell".to_string(),
+            args: "{}".to_string(),
+        };
+        let step = build_step(
+            &info(Agent::Codex, RequestClass::Auxiliary, "t1"),
+            &fresh(vec![
+                Item::User("подсказка".to_string()),
+                Item::ToolResult {
+                    id: "call_fx_1".to_string(),
+                    text: "ok".to_string(),
+                    is_error: false,
+                },
+            ]),
+            &tap(Some("текст"), vec![call]),
+            &mut st,
+            ProxyMode::Normal,
+            "2026-12-07T10:00:00Z",
+            3,
+        );
+        assert_eq!(step.prompt, None);
+        assert!(step.calls.is_empty());
+        assert_eq!(step.answer, None);
+        assert!(!step.history_reset);
+        assert_eq!(step.usage.input_fresh, 10);
+        assert_eq!(step.usage.output, 5);
+        assert_eq!(step.quota.len(), 1);
+        assert_eq!((step.seq, step.status, step.ms), (1, 200, 3));
+        assert_eq!(step.class, RequestClass::Auxiliary);
+        assert_eq!(st.pending.len(), 1, "ожидающие вызовы не тронуты");
+    }
+
+    /// §11, решения контроллера M9.1: два запроса сжатия в одном ходу — 2 (и запрос `main` с
+    /// признаком сжатия считается, а содержимого не несёт); новый `turn_key` — 0; запрос
+    /// субагента с новым ключом ход не меняет; запрос без ключа — тоже; Kimi Code
+    /// `turn_start` с прежним ключом — новый ход.
+    #[test]
+    fn compactions_counted_per_turn() {
+        let mut st = SessionState::default();
+        let step = |st: &mut SessionState, i: &ReqInfo| {
+            build_step(
+                i,
+                &fresh(vec![Item::User("сожми".to_string())]),
+                &tap(Some("сводка"), vec![]),
+                st,
+                ProxyMode::Normal,
+                "2026-12-07T10:00:00Z",
+                1,
+            )
+        };
+        step(&mut st, &info(Agent::Claude, RequestClass::Main, "t1"));
+        assert_eq!(st.turn_key.as_deref(), Some("t1"));
+        step(
+            &mut st,
+            &info(Agent::Claude, RequestClass::Compaction, "t1"),
+        );
+        let mut flagged = info(Agent::Claude, RequestClass::Main, "t1");
+        flagged.compaction = true;
+        let s = step(&mut st, &flagged);
+        assert_eq!(st.compactions_in_turn, 2);
+        assert_eq!(
+            (s.prompt, s.answer),
+            (None, None),
+            "сжатие — без содержимого"
+        );
+        let mut sub = info(Agent::Claude, RequestClass::Subagent, "t-sub");
+        sub.sub_id = Some("agent-fx-1".to_string());
+        step(&mut st, &sub);
+        let mut no_key = info(Agent::Claude, RequestClass::Auxiliary, "x");
+        no_key.turn_key = None;
+        step(&mut st, &no_key);
+        assert_eq!(
+            st.compactions_in_turn, 2,
+            "субагент и запрос без ключа ход не меняют"
+        );
+        assert_eq!(st.turn_key.as_deref(), Some("t1"));
+        step(&mut st, &info(Agent::Claude, RequestClass::Main, "t2"));
+        assert_eq!(st.compactions_in_turn, 0);
+        assert_eq!(st.turn_key.as_deref(), Some("t2"));
+        assert_eq!(st.seq, 6);
+        // Kimi Code: начало хода с прежним `user_input_id`
+        let mut st = SessionState::default();
+        step(
+            &mut st,
+            &info(Agent::Kimi, RequestClass::Compaction, "in-1"),
+        );
+        assert_eq!(st.compactions_in_turn, 1);
+        let mut start = info(Agent::Kimi, RequestClass::Main, "in-1");
+        start.turn_start = true;
+        step(&mut st, &start);
+        assert_eq!(
+            st.compactions_in_turn, 0,
+            "turn_start с прежним ключом — новый ход"
+        );
+        let mut sub_start = info(Agent::Kimi, RequestClass::Compaction, "in-1");
+        sub_start.sub_id = Some("subagent".to_string());
+        step(&mut st, &sub_start);
+        sub_start.class = RequestClass::Subagent;
+        sub_start.compaction = false;
+        sub_start.turn_start = true;
+        step(&mut st, &sub_start);
+        assert_eq!(
+            st.compactions_in_turn, 1,
+            "turn_start субагента ход не открывает"
+        );
+    }
+}

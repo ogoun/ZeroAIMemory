@@ -69,7 +69,6 @@ impl ProxyPaths {
     }
 
     /// Состояние сессий `sessions/<hex16>.json`.
-    #[cfg_attr(not(test), expect(dead_code, reason = "потребитель — задача 5"))]
     pub fn sessions_dir(&self) -> PathBuf {
         self.root.join("sessions")
     }
@@ -91,7 +90,6 @@ impl ProxyPaths {
 }
 
 /// Имя файла сессии: первые 16 hex-символов `blake3("<агент>:<id сессии>")` (M9.1 §10.3).
-#[cfg_attr(not(test), expect(dead_code, reason = "потребитель — задачи 5 и 6"))]
 pub fn hex16(agent: &str, session_id: &str) -> String {
     blake3::hash(format!("{agent}:{session_id}").as_bytes()).to_hex()[..16].to_string()
 }
