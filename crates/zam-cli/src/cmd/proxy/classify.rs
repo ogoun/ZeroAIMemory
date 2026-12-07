@@ -1,13 +1,26 @@
 //! Классификация запроса агента (M9.1 §5.2, §7.3): сессия, ход, класс запроса, субагент, модель.
 //!
-//! - **Claude Code** — заголовки: сессия `x-claude-code-session-id`, ход
-//!   `x-claude-code-prompt-id`, класс `x-claude-code-request-class` (сжатие — `compaction`),
-//!   субагент `x-claude-code-agent-id`.
+//! - **Claude Code** — заголовки (документация протокола шлюза Claude Code): сессия
+//!   `x-claude-code-session-id`, ход `x-claude-code-prompt-id`, класс
+//!   `x-claude-code-request-class`, субагент `x-claude-code-agent-id`.
+//!   - Класс `workflow` (агент внутри workflow) — `subagent` **[решение контроллера M9.1]**: его
+//!     содержимое пишется, как у субагента (§8.1 пишет только `main` и `subagent`).
+//!   - Сжатие — класс `compaction` или заголовок `x-claude-code-compaction` (`auto`, `manual`,
+//!     `reactive`): он ставит признак сжатия всегда, а класс `compaction` — если заголовка класса
+//!     нет **[решение контроллера M9.1]**.
 //! - **Codex** — JSON заголовка `x-codex-turn-metadata`: сессия `session_id`, ход `turn_id`, класс
 //!   `request_kind` (сжатие — `compaction`), родитель `parent_thread_id`; субагент —
 //!   `x-openai-subagent`; сжатие — ещё и `{"type": "compaction_trigger"}` последним в `input` тела.
-//! - **Kimi Code** — сессия `prompt_cache_key` тела; JSON заголовка `x-msh-client-metadata`: ход
-//!   `user_input_id`, сжатие `step_reason=compact`, субагент — `agent_role` не основного агента.
+//! - **Kimi Code** — сессия `prompt_cache_key` тела; JSON заголовка `x-msh-client-metadata`
+//!   (исходник Kimi Code `requestMetadata.ts`, i:01M98RECAGEQK94NSX25T87CFB):
+//!   - `step_reason` — `turn_start | tool_results | compact`; есть только у шагов хода и у сжатия;
+//!   - `agent_role` — `main | btw | tower_worker | swarm_member | subagent | other`; `main` —
+//!     только у главного агента;
+//!   - ход — `user_input_id`.
+//!
+//!   Класс: `step_reason=compact` — `compaction`; метаданные есть, `step_reason` нет (служебная
+//!   операция, например подсказка следующего запроса) — `auxiliary`; роль не `main` — `subagent`
+//!   (`sub_id` — роль); иначе `main`. Метаданных нет совсем — `main`.
 //!
 //! - [`classify_headers`] — всё, что видно по заголовкам до передачи (Claude Code, Codex). У Kimi
 //!   Code id сессии есть только в теле, поэтому его метаданные (`x-msh-client-metadata`) разбирает
@@ -18,8 +31,10 @@
 //!   `turn` — `main` (с `x-openai-subagent` — `subagent`), `compaction` — `compaction`, прочие
 //!   (`prewarm`, `memory`) — исходной строкой **[решение исполнителя M9.1]**. Нет сведений о
 //!   классе — `main` (у Claude Code с `x-claude-code-agent-id` — `subagent`).
-//! - Ход Kimi Code — `user_input_id`: один у всех шагов хода, новый ход начинается с
-//!   `step_reason=turn_start`.
+//! - **Новый ход** **[решение контроллера M9.1]**: у Claude Code и Codex — смена `turn_key`
+//!   ([`ReqInfo::turn_start`] всегда `false`). У Kimi Code — [`ReqInfo::turn_start`]
+//!   (`step_reason=turn_start`), даже при прежнем `turn_key`: ход, начатый системой
+//!   (`goal_continuation`, `cron`, `background_task`), несёт `user_input_id` прошлого хода.
 //! - Значения длиннее [`ID_MAX`] байт или с управляющими символами отбрасываются
 //!   **[решение исполнителя M9.1]**: id уходят в шаги на сервер и в ключ файлов сессии.
 //!   Заголовки авторизации не читаются.
@@ -30,8 +45,7 @@ use crate::cmd::hook::Agent;
 
 /// Наибольшая длина id и имени класса, байт (модуль).
 const ID_MAX: usize = 256;
-/// `agent_role` основного агента Kimi Code; другая роль — субагент **[решение исполнителя M9.1:
-/// значение проверить живой пробой — §7.3 «проверить при реализации»]**.
+/// `agent_role` главного агента Kimi Code (`agentId === MAIN_AGENT_ID`); другая роль — субагент.
 const KIMI_MAIN_ROLE: &str = "main";
 
 /// Сведения о запросе агента (§7.3).
@@ -43,6 +57,9 @@ pub struct ReqInfo {
     pub session_id: Option<String>,
     /// Ключ хода: новый — новый запрос пользователя.
     pub turn_key: Option<String>,
+    /// Запрос открывает новый ход и при прежнем `turn_key` (Kimi Code: `step_reason=turn_start`);
+    /// у Claude Code и Codex — всегда `false` (модуль).
+    pub turn_start: bool,
     /// Класс запроса.
     pub class: RequestClass,
     /// Субагент: id (Claude Code), вид (Codex) или роль (Kimi Code).
@@ -62,6 +79,7 @@ impl ReqInfo {
             agent,
             session_id: None,
             turn_key: None,
+            turn_start: false,
             class: RequestClass::Main,
             sub_id: None,
             model: None,
@@ -107,8 +125,11 @@ pub fn classify_headers(agent: Agent, headers: &[(String, Vec<u8>)]) -> ReqInfo 
             info.session_id = id(header(headers, "x-claude-code-session-id"));
             info.turn_key = id(header(headers, "x-claude-code-prompt-id"));
             info.sub_id = id(header(headers, "x-claude-code-agent-id"));
-            info.class = match id(header(headers, "x-claude-code-request-class")) {
-                Some(c) => RequestClass::from_wire(&c),
+            info.compaction = id(header(headers, "x-claude-code-compaction")).is_some();
+            info.class = match id(header(headers, "x-claude-code-request-class")).as_deref() {
+                Some("workflow") => RequestClass::Subagent,
+                Some(c) => RequestClass::from_wire(c),
+                None if info.compaction => RequestClass::Compaction,
                 None if info.sub_id.is_some() => RequestClass::Subagent,
                 None => RequestClass::Main,
             };
@@ -130,7 +151,7 @@ pub fn classify_headers(agent: Agent, headers: &[(String, Vec<u8>)]) -> ReqInfo 
         // id сессии — только в теле: метаданные разбирает `classify_body` (модуль)
         Agent::Kimi => {}
     }
-    info.compaction = info.class == RequestClass::Compaction;
+    info.compaction |= info.class == RequestClass::Compaction;
     info
 }
 
@@ -167,27 +188,31 @@ pub fn classify_body(info: &mut ReqInfo, headers: &[(String, Vec<u8>)], body: &V
                 info.turn_key = Some(t);
             }
             let sub = field(meta, "agent_role").filter(|r| r != KIMI_MAIN_ROLE);
-            info.class = if field(meta, "step_reason").as_deref() == Some("compact") {
-                RequestClass::Compaction
-            } else if sub.is_some() {
-                RequestClass::Subagent
-            } else {
-                RequestClass::Main
+            let step = field(meta, "step_reason");
+            info.turn_start = step.as_deref() == Some("turn_start");
+            info.class = match step.as_deref() {
+                Some("compact") => RequestClass::Compaction,
+                // метаданные есть, а шага нет — служебная операция (модуль)
+                None if meta.is_some() => RequestClass::Auxiliary,
+                _ if sub.is_some() => RequestClass::Subagent,
+                _ => RequestClass::Main,
             };
             info.sub_id = sub;
         }
     }
-    info.compaction = info.class == RequestClass::Compaction;
+    info.compaction |= info.class == RequestClass::Compaction;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// §5.2, §7.3: заголовки и тела трёх агентов из `headers_*.json` → сессия, ход, класс,
-    /// субагент, родитель, модель, признак сжатия: `compaction` у Claude Code,
+    /// §5.2, §7.3: заголовки и тела трёх агентов из `headers_*.json` → сессия, ход, начало хода,
+    /// класс, субагент, родитель, модель, признак сжатия: класс `compaction` и заголовок
+    /// `x-claude-code-compaction` у Claude Code (класс `workflow` — `subagent`),
     /// `request_kind: "compaction"` и `compaction_trigger` у Codex, `step_reason: "compact"` у
-    /// Kimi Code. Регистр имён заголовков не важен; `authorization` в сведения не попадает.
+    /// Kimi Code (метаданные без `step_reason` — `auxiliary`). Регистр имён заголовков не важен;
+    /// `authorization` в сведения не попадает. Нет `turn_start` в ожидании — `false`.
     #[test]
     fn classify_tables() {
         let tables = [
@@ -225,6 +250,8 @@ mod tests {
                 assert_eq!(info.agent, agent, "{name}");
                 assert_eq!(info.session_id, s("session_id"), "{name}");
                 assert_eq!(info.turn_key, s("turn_key"), "{name}");
+                let turn_start = e["turn_start"].as_bool().unwrap_or(false);
+                assert_eq!(info.turn_start, turn_start, "{name}");
                 let class = RequestClass::from_wire(e["class"].as_str().unwrap());
                 assert_eq!(info.class, class, "{name}");
                 assert_eq!(info.sub_id, s("sub_id"), "{name}");
@@ -251,5 +278,39 @@ mod tests {
         assert_eq!(id(Some(" s\u{7}x ")), None);
         assert_eq!(id(Some("  ")), None);
         assert_eq!(id(Some(" sess-1 ")).as_deref(), Some("sess-1"));
+    }
+
+    /// Решение контроллера M9.1: новый ход Kimi Code — по `step_reason=turn_start`, а не по смене
+    /// `user_input_id`. Два хода с одним `user_input_id` (второй начат системой —
+    /// `goal_continuation`) — оба `turn_start`; шаг `tool_results` — нет; ключ хода — тот же.
+    #[test]
+    fn kimi_turn_start_by_step_reason() {
+        let req = |trigger: &str, step: &str| {
+            let meta = serde_json::json!({
+                "agent_role": "main",
+                "turn_trigger": trigger,
+                "step_reason": step,
+                "user_input_id": "input-fx-1"
+            });
+            let h = vec![(
+                "x-msh-client-metadata".to_string(),
+                meta.to_string().into_bytes(),
+            )];
+            let body = serde_json::json!({"prompt_cache_key": "sess-kimi-fx-1"});
+            let mut info = classify_headers(Agent::Kimi, &h);
+            classify_body(&mut info, &h, &body);
+            info
+        };
+        let first = req("user", "turn_start");
+        let second = req("goal_continuation", "turn_start");
+        let tools = req("user", "tool_results");
+        for (info, start) in [(&first, true), (&second, true), (&tools, false)] {
+            assert_eq!(info.turn_start, start, "{info:?}");
+            assert_eq!(info.turn_key.as_deref(), Some("input-fx-1"));
+            assert_eq!(info.class, RequestClass::Main);
+        }
+        for agent in [Agent::Claude, Agent::Codex] {
+            assert!(!classify_headers(agent, &[]).turn_start);
+        }
     }
 }

@@ -49,5 +49,36 @@
     },
     "body": {"messages": []},
     "expect": {"session_id": "sess-claude-fx-2", "turn_key": null, "class": "subagent", "sub_id": "agent-fx-8", "parent_session": null, "model": null, "compaction": false}
+  },
+  {
+    "case": "агент внутри workflow",
+    "headers": {
+      "x-claude-code-session-id": "sess-claude-fx-1",
+      "x-claude-code-prompt-id": "prompt-fx-3",
+      "x-claude-code-request-class": "workflow",
+      "x-claude-code-agent-id": "agent-fx-9"
+    },
+    "body": {"model": "claude-fixture-2", "messages": []},
+    "expect": {"session_id": "sess-claude-fx-1", "turn_key": "prompt-fx-3", "class": "subagent", "sub_id": "agent-fx-9", "parent_session": null, "model": "claude-fixture-2", "compaction": false}
+  },
+  {
+    "case": "сжатие по заголовку x-claude-code-compaction без класса",
+    "headers": {
+      "x-claude-code-session-id": "sess-claude-fx-1",
+      "X-Claude-Code-Compaction": "manual"
+    },
+    "body": {"model": "claude-fixture-1", "messages": []},
+    "expect": {"session_id": "sess-claude-fx-1", "turn_key": null, "class": "compaction", "sub_id": null, "parent_session": null, "model": "claude-fixture-1", "compaction": true}
+  },
+  {
+    "case": "заголовок сжатия при классе субагента",
+    "headers": {
+      "x-claude-code-session-id": "sess-claude-fx-1",
+      "x-claude-code-request-class": "subagent",
+      "x-claude-code-agent-id": "agent-fx-7",
+      "x-claude-code-compaction": "auto"
+    },
+    "body": {"model": "claude-fixture-2", "messages": []},
+    "expect": {"session_id": "sess-claude-fx-1", "turn_key": null, "class": "subagent", "sub_id": "agent-fx-7", "parent_session": null, "model": "claude-fixture-2", "compaction": true}
   }
 ]
