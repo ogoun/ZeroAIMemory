@@ -157,7 +157,7 @@
 | Агент | Файл | Что пишется | Проверено |
 |---|---|---|---|
 | Claude Code | `~/.claude/settings.json`, ключ `env` | `ANTHROPIC_BASE_URL=http://127.0.0.1:7811/k/<ключ>/claude`; `CLAUDE_CODE_GATEWAY_HINT_HEADERS=1`; к `NO_PROXY` добавляется `127.0.0.1,localhost` | адрес из `env` настроек работает при входе по подписке (пробы P1–P11, pf-claude); `env` настроек перекрывает окружение процесса (`claude/docs/cc_env-vars.md:99-107`) |
-| Codex | `CODEX_HOME/config.toml` (по умолчанию `~/.codex/config.toml`) | `openai_base_url = "http://127.0.0.1:7811/k/<ключ>/codex"` | вход ChatGPT идёт через `openai_base_url` (i:01M9882RKPE30VD3RP25YV5CQJ) |
+| Codex | `CODEX_HOME/config.toml` (по умолчанию `~/.codex/config.toml`) | вход ChatGPT — `openai_base_url = "http://127.0.0.1:7811/k/<ключ>/codex/backend-api/codex"`; вход по ключу API — `…/k/<ключ>/codex/v1` | вход ChatGPT идёт через `openai_base_url` (i:01M9882RKPE30VD3RP25YV5CQJ); штатные маршруты подписки Codex включает, только если адрес оканчивается на `/backend-api/codex` (`model-provider-info/src/lib.rs:716-722`) |
 | Kimi Code | `<KIMI_CODE_HOME>/config.toml` (`hook::kimi_home`, `cmd/hook/mod.rs:211`) | провайдер `zam-kimi`, алиасы `zam/<модель>`; `default_model` → `zam/<прежняя модель>` | раздел 6.2 отчёта; проба K6 (i:01M9877RRNE8V879JX9FY4YBBH) |
 
 **Почему для агента целиком, а не для проекта** — решение владельца. Для двух агентов из трёх иначе и нельзя:
@@ -175,8 +175,11 @@
   - Свой `openai_base_url` пользователя сохраняется как вышестоящий адрес.
   - Если выбран собственный провайдер (`model_provider` ≠ встроенного), `openai_base_url` на него не действует.
     `enable` об этом предупреждает.
-  - Вышестоящий адрес посредник выбирает по заголовку `chatgpt-account-id`: есть — `https://chatgpt.com/backend-api/codex`,
-    нет — `https://api.openai.com/v1`.
+  - Вид входа `enable` узнаёт командой `codex login status`: ищет в её выводе строку «Logged in using ChatGPT»
+    (`cli/src/login.rs:556`). Сам вывод не печатается и не пишется в журнал: при входе по ключу там есть часть ключа.
+    `auth.json` не читается. По виду входа выбирается окончание адреса: `/backend-api/codex` или `/v1`. Посредник отображает путь однозначно:
+    `…/codex/backend-api/codex/*` → `https://chatgpt.com/backend-api/codex/*`, `…/codex/v1/*` →
+    `https://api.openai.com/v1/*`. Если пользователь потом сменит вид входа, `zam proxy enable codex` переписывает адрес.
   - `CODEX_HOME/.env` перекрывает окружение процесса (`codex-rs/arg0/src/lib.rs:272-300`). Если `.env` задаёт прокси,
     а его `NO_PROXY` не содержит петлю, `enable codex` останавливается и объясняет, какую строку добавить: файл
     содержит секреты, и zam его не правит.
@@ -338,8 +341,9 @@
 | Путь у посредника | Куда идёт запрос |
 |---|---|
 | `/k/<ключ>/claude/...` | `https://api.anthropic.com/...` или сохранённый вышестоящий адрес пользователя |
-| `/k/<ключ>/codex/...` | с заголовком `chatgpt-account-id` — `https://chatgpt.com/backend-api/codex/...`, без него — `https://api.openai.com/v1/...`; или сохранённый адрес пользователя |
-| `/k/<ключ>/kimi/<хост>/...` | `https://<хост>/...` |
+| `/k/<ключ>/codex/backend-api/codex/...` | `https://chatgpt.com/backend-api/codex/...` или сохранённый адрес пользователя |
+| `/k/<ключ>/codex/v1/...` | `https://api.openai.com/v1/...` или сохранённый адрес пользователя |
+| `/k/<ключ>/kimi/<хост>/...` | `https://<хост>/...`; хост должен совпадать с сохранённым при включении в `agents.json`, иначе 403 — посредник не пересылает запросы на произвольные хосты |
 | `/_zam/health`, `/_zam/status`, `/_zam/drain` | управление; только с заголовком `X-Zam-Proxy-Key` |
 
 Ключ установки — 128 бит, `~/.zeroaimemory/proxy/key`. Неверный ключ — 403, неизвестный префикс — 404. Неизвестный
@@ -489,7 +493,9 @@ CLI (`crates/zam-cli/src/locate.rs:410`, `780`). Токен не передаё�
 | `GET /api/v1/usage/models?from=&to=&agent=&solution=&group=day\|model\|solution\|session` | расход моделей агентов |
 | `GET /api/v1/usage/quota` | последние наблюдения квоты |
 
-Признак `proxy-steps` добавляется в `FEATURES` (`api/health.rs:31`).
+Признак `memory_proxy` (флаги `features` пишутся через подчёркивание) добавляется в `FEATURES` (`api/health.rs:31`)
+и в таблицу `docs/api-compat.md`. Он покрывает все маршруты этапа: шаги, расход, квоту, режимы проекта,
+`proxy.default_enabled`.
 
 ### 8.4 Снимок из записей посредника
 
@@ -528,7 +534,7 @@ CLI (`crates/zam-cli/src/locate.rs:410`, `780`). Токен не передаё�
 |---|---|
 | Windows | значение `zam-proxy` в `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`: `zam proxy run --background`. Окно консоли не показывается: [проверить при реализации — `conhost.exe --headless` или перезапуск себя через `procs::detach` с `CREATE_NO_WINDOW`] |
 | Linux | пользовательская служба systemd `~/.config/systemd/user/zam-proxy.service` (`Restart=always`), `systemctl --user enable --now`. Без systemd — только проверка хуками (раздел 9.3) |
-| macOS | `~/Library/LaunchAgents/net.zeroaimemory.proxy.plist` (`RunAtLoad`, `KeepAlive`), `launchctl bootstrap gui/<uid>` |
+| macOS | на этапе 1 нет: `zam` для macOS не выпускается (`zam_core::version::PLATFORM = "unknown"`), в CI macOS нет. Надзирателя поднимают хуки (раздел 9.3) |
 
 Служебный код сервера (`zam-server service …`: Windows SCM, systemd) не подходит: он ставит системную службу и
 требует прав администратора. Посредник — процесс пользователя.
@@ -615,7 +621,7 @@ CLI (`crates/zam-cli/src/locate.rs:410`, `780`). Токен не передаё�
 | `cmd/proxy/record.rs` | очередь отправки, спул, сервер и токен по `root` |
 | `cmd/proxy/state.rs` | состояние сессий на диске (заделы этапа 2) |
 | `cmd/proxy/supervise.rs` | надзиратель, блокировки, `failed.json` |
-| `cmd/proxy/autostart.rs` | автозапуск: Run, systemd user, LaunchAgent |
+| `cmd/proxy/autostart.rs` | автозапуск: Run, systemd user |
 | `cmd/proxy/agents/{claude,codex,kimi}.rs` | `enable`/`disable`: правка настроек агентов, `agents.json` |
 | `cmd/hook/proxy.rs` | хук: регистрация сессии, проверка надзирателя, аварийный возврат |
 
@@ -837,7 +843,7 @@ CLI (`crates/zam-cli/src/locate.rs:410`, `780`). Токен не передаё�
 | 7 | Сервер: миграция 0028, `POST/GET steps`, `usage/models`, `usage/quota`, `FEATURES` | 0 | 1,8 |
 | 8 | Режим проекта: `proxy.project.*`, `GET /proxy/settings`, `PUT /solutions/{guid}/proxy`, `hooks.proxy`, `proxy.default_enabled` в `/admin/settings` и `/agent-setup`; применение режима посредником на границе хода; `zam proxy mode` | 6, 7 | 1,0 |
 | 9 | `zam proxy enable\|disable` трёх агентов: правка настроек, `agents.json`, побайтный возврат, проверка `.env` Codex; `zam init --proxy` | 1, 3 | 1,6 |
-| 10 | Надзор: `zam proxy run`, блокировки, проверка здоровья, автозапуск (Windows, systemd user, LaunchAgent), проверка хуками, `failed.json` и аварийный возврат, перезапуск при `zam update` | 1, 9 | 1,6 |
+| 10 | Надзор: `zam proxy run`, блокировки, проверка здоровья, автозапуск (Windows, systemd user), проверка хуками, `failed.json` и аварийный возврат, перезапуск при `zam update` | 1, 9 | 1,6 |
 | 11 | `zam proxy status\|stop\|restart`, `zam usage` | 6, 7 | 0,6 |
 | 12 | WebUI: «Контекст агентов» в «Решениях», умолчание администратора, подсказки в «Подключении агента», расход в сессии и по агентам | 7, 8 | 0,9 |
 | 13 | Снимок из записей посредника (раздел 8.4) — линия отсечения | 7 | 0,8 |
