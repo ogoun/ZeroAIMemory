@@ -7,22 +7,28 @@
 //! | Codex | `<CODEX_HOME или ~/.codex>/.env` |
 //! | Kimi Code | `<KIMI_CODE_HOME или ~/.kimi-code>/.env` (как [`kimi_home`]) |
 //!
-//! - **Ключи** — `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, `NO_PROXY` в любом регистре; другие
-//!   ключи файлов не берутся и не хранятся. Каждый ключ — из файла агента, нет его там — из
-//!   окружения посредника. Ключ в файле с пустым значением — «без прокси», окружение не смотрится:
-//!   файл агента ставит переменную поверх окружения (Codex — `.env`, Claude Code — `env`).
+//! - **Ключи Codex и Kimi Code** — `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, `NO_PROXY` в любом
+//!   регистре; другие ключи файла не берутся и не хранятся. Каждый ключ — из `.env` агента, нет
+//!   его там — из окружения посредника. Ключ в `.env` с пустым значением — «без прокси»,
+//!   окружение не смотрится: `.env` ставит переменную поверх окружения.
 //! - **Регистр у Codex и Kimi Code [решение исполнителя M9.1]:** оба вида ключа в одном источнике —
 //!   сильнее верхний (`HTTPS_PROXY` над `https_proxy`), как у reqwest (Codex) и ureq; повтор ключа
 //!   в `.env` — сильнее последний (так ставит переменные Codex).
 //! - **Claude Code [решение контроллера M9.1]** — по документации Claude Code «Network
 //!   configuration» (<https://code.claude.com/docs/en/network-config>, проверена 2026-12-07):
+//!   - берутся только `https_proxy`, `HTTPS_PROXY`, `http_proxy`, `HTTP_PROXY`, `no_proxy`,
+//!     `NO_PROXY`; `ALL_PROXY` не используется (в документации его нет — Claude Code с одним
+//!     `ALL_PROXY`, например SOCKS от клиента вроде Clash, ходит напрямую, и посредник тоже);
 //!   - прокси один для всех адресов (`https://` и `http://`) — первое непустое значение в порядке
-//!     `https_proxy`, `HTTPS_PROXY`, `http_proxy`, `HTTP_PROXY`; `ALL_PROXY` не учитывается
-//!     (в документации его нет — Claude Code с одним `ALL_PROXY`, например SOCKS от клиента вроде
-//!     Clash, ходит напрямую, и посредник тоже);
-//!   - `NO_PROXY` — `no_proxy`, затем `NO_PROXY` (первое непустое);
-//!   - каждый ключ — из `env` настроек (имя — точно), нет там — из окружения посредника (имя —
-//!     как у `std::env::var`: на Windows без учёта регистра, там это одна переменная).
+//!     `https_proxy`, `HTTPS_PROXY`, `http_proxy`, `HTTP_PROXY`; `NO_PROXY` — первое непустое из
+//!     `no_proxy`, `NO_PROXY`;
+//!   - каждый ключ — из `env` настроек, нет его там — из окружения посредника; есть в `env`, пусть
+//!     и пустой, — окружение для него не смотрится: Claude Code ставит `env` поверх окружения;
+//!   - имена ключей в `env` и в окружении сравниваются как у переменных окружения ОС: в Linux и
+//!     macOS — точно; в Windows — без учёта регистра, и из записей `env` с одним именем в разном
+//!     регистре действует последняя в файле (Claude Code применяет `env` по порядку, и на Windows
+//!     последняя затирает прежние). Поэтому на Windows порядок сводится к `HTTPS_PROXY`, затем
+//!     `HTTP_PROXY`; `env` читается в порядке файла.
 //! - **Каталоги агентов** (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `KIMI_CODE_HOME`; пустое значение —
 //!   как нет) — из того же окружения `env`, что и ключи **[решение исполнителя M9.1]**: правило
 //!   [`kimi_home`] и `init::codex_mcp::codex_home`, но без чтения окружения процесса — источник
@@ -147,9 +153,10 @@ pub fn process_env() -> Vec<(String, String)> {
         .collect()
 }
 
-/// Переменная `name` окружения `env`: имя — как у `std::env::var` (на Windows без учёта регистра).
-fn env_var<'a>(env: &'a [(String, String)], name: &str) -> Option<&'a str> {
-    env.iter()
+/// Переменная `name` среди пар `vars` (окружение или `env` настроек Claude Code — модуль): имя —
+/// как у `std::env::var` (на Windows без учёта регистра); из нескольких совпадений — последнее.
+fn env_var<'a>(vars: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    vars.iter()
         .rev()
         .find(|(k, _)| {
             if cfg!(windows) {
@@ -200,14 +207,12 @@ fn resolve(agent: Agent, file: &[(String, String)], env: &[(String, String)]) ->
 /// Действующий прокси Claude Code **[решение контроллера M9.1]** (модуль, документация Claude
 /// Code «Network configuration»): один прокси для `https` и `http` — первое непустое значение в
 /// порядке [`CLAUDE_PROXY_ORDER`], без `ALL_PROXY`; `NO_PROXY` — первое непустое в порядке
-/// [`CLAUDE_NO_PROXY_ORDER`]. Ключ — из `env` настроек `file` (имя — точно; есть там, пусть и
-/// пустой, — окружение для него не смотрится), иначе из окружения `env` ([`env_var`]).
+/// [`CLAUDE_NO_PROXY_ORDER`]. Ключ — из `env` настроек `file` (пары в порядке файла), иначе из
+/// окружения `env`; есть в `file`, пусть и пустой, — окружение для него не смотрится. Имя в
+/// обоих — одним правилом [`env_var`]: Claude Code ставит `env` настроек в окружение процесса.
 fn resolve_claude(file: &[(String, String)], env: &[(String, String)]) -> AgentNet {
     let value = |key: &str| {
-        file.iter()
-            .rev()
-            .find(|(k, _)| k == key)
-            .map(|(_, v)| v.as_str())
+        env_var(file, key)
             .or_else(|| env_var(env, key))
             .map(str::trim)
             .filter(|v| !v.is_empty())
@@ -268,16 +273,103 @@ fn read_source(agent: Agent, path: &Path) -> Result<Option<Vec<(String, String)>
     ))
 }
 
-/// Строковые значения объекта `env` настроек Claude Code `text`; нет объекта — пусто.
+/// Строковые значения объекта `env` настроек Claude Code `text` в порядке файла: на Windows из
+/// записей одного имени в разном регистре действует последняя ([`resolve_claude`]). Нет объекта —
+/// пусто; повтор `env` — последний; повтор имени точно — как `JSON.parse` (место первого,
+/// значение последнего); значение не строка — имени нет.
 fn claude_env(text: &str) -> Result<Vec<(String, String)>, String> {
-    let v: serde_json::Value = serde_json::from_str(text).map_err(|e| json_why(&e))?;
-    let Some(env) = v.get("env").and_then(serde_json::Value::as_object) else {
-        return Ok(Vec::new());
+    let top: JsonObject<SettingsEnv> = serde_json::from_str(text).map_err(|e| json_why(&e))?;
+    let pairs = match top {
+        JsonObject::Object(SettingsEnv(pairs)) => pairs,
+        JsonObject::Other(_) => Vec::new(),
     };
-    Ok(env
-        .iter()
-        .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string())))
+    Ok(pairs
+        .into_iter()
+        .filter_map(|(k, v)| Some((k, v?)))
         .collect())
+}
+
+/// Значение JSON: объект — разбором `T` с ключами в порядке файла, иное — `Other`. Порядок нужен
+/// [`claude_env`]: `serde_json::Map` в сборке zam-cli (без `preserve_order`) сортирует ключи, а
+/// `untagged` буферизует объект в исходном порядке.
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum JsonObject<T> {
+    Object(T),
+    Other(serde::de::IgnoredAny),
+}
+
+/// Пары `env` настроек Claude Code в порядке файла: имя и значение (`None` — не строка).
+type EnvPairs = Vec<(String, Option<String>)>;
+
+/// Объект настроек Claude Code: пары последнего `env` (не объект — пусто).
+struct SettingsEnv(EnvPairs);
+
+/// Объект `env` настроек Claude Code.
+struct EnvObject(EnvPairs);
+
+impl<'de> serde::Deserialize<'de> for SettingsEnv {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = SettingsEnv;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("объект настроек")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut m: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut env = Vec::new();
+                while let Some(key) = m.next_key::<String>()? {
+                    if key == "env" {
+                        env = match m.next_value::<JsonObject<EnvObject>>()? {
+                            JsonObject::Object(EnvObject(pairs)) => pairs,
+                            JsonObject::Other(_) => Vec::new(),
+                        };
+                    } else {
+                        m.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                Ok(SettingsEnv(env))
+            }
+        }
+        d.deserialize_map(V)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for EnvObject {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = EnvObject;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("объект env")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut m: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut pairs: EnvPairs = Vec::new();
+                let mut at: HashMap<String, usize> = HashMap::new();
+                while let Some((key, value)) = m.next_entry::<String, serde_json::Value>()? {
+                    let value = match value {
+                        serde_json::Value::String(s) => Some(s),
+                        _ => None,
+                    };
+                    match at.get(&key) {
+                        Some(&i) => pairs[i].1 = value,
+                        None => {
+                            at.insert(key.clone(), pairs.len());
+                            pairs.push((key, value));
+                        }
+                    }
+                }
+                Ok(EnvObject(pairs))
+            }
+        }
+        d.deserialize_map(V)
+    }
 }
 
 /// Прокси агента `agent` разово, без кэша (модуль): файл агента под домашним каталогом `home` (или
@@ -855,10 +947,9 @@ mod tests {
     /// configuration»): у Claude
     /// 1. один `ALL_PROXY` (SOCKS, как у клиентов вроде Clash) — прокси нет: напрямую, не 502;
     /// 2. `http_proxy` и `HTTPS_PROXY` — `HTTPS_PROXY`, он раньше по порядку;
-    /// 3. `https_proxy` и `HTTPS_PROXY` в настройках — `https_proxy`;
-    /// 4. адрес `http://` при одном `HTTPS_PROXY` — через прокси;
+    /// 4. адрес `http://` при одном `HTTPS_PROXY` — через прокси.
     ///
-    /// а `no_proxy` в настройках сильнее `NO_PROXY`.
+    /// Случай 3 — `claude_exact_names` (Linux, macOS) и `claude_last_in_file` (Windows).
     #[test]
     fn claude_proxy_order() {
         let home = tmp("proxy-net-claude-order");
@@ -884,16 +975,19 @@ mod tests {
             proxy_for(&net, "http://127.0.0.2:4000/v1"),
             Some("http://up:2".into())
         );
-        // 3 и no_proxy: настройки Claude (имена — точно, на любой системе)
-        let settings = serde_json::json!({"env": {
-            "HTTPS_PROXY": "http://up:2",
-            "https_proxy": "http://low:3",
-            "NO_PROXY": "x.test",
-            "no_proxy": ".anthropic.com",
-        }});
+    }
+
+    /// Случай 3 рецензии в Linux и macOS (имена — точно): `https_proxy` и `HTTPS_PROXY` в
+    /// настройках с разными значениями — `https_proxy`; `no_proxy` раньше `NO_PROXY`.
+    #[cfg(not(windows))]
+    #[test]
+    fn claude_exact_names() {
+        let home = tmp("proxy-net-claude-exact");
+        let api = "https://api.anthropic.com/v1/messages";
         put(
             &home.join(".claude").join("settings.json"),
-            &settings.to_string(),
+            r#"{"env":{"HTTPS_PROXY":"http://up:2","https_proxy":"http://low:3",
+                "NO_PROXY":"x.test","no_proxy":".anthropic.com"}}"#,
             past(0),
         );
         let net = agent_net(Agent::Claude, &home, &[]);
@@ -902,6 +996,106 @@ mod tests {
             Some("http://low:3".into())
         );
         assert_eq!(proxy_for(&net, api), None, "no_proxy раньше NO_PROXY");
+    }
+
+    /// Случай 3 рецензии в Windows (решение контроллера M9.1, раунд 3): имена — без учёта
+    /// регистра, из записей `env` одного имени в разном регистре действует последняя в файле —
+    /// в обоих порядках; так же `NO_PROXY`.
+    #[cfg(windows)]
+    #[test]
+    fn claude_last_in_file() {
+        let home = tmp("proxy-net-claude-last");
+        let path = home.join(".claude").join("settings.json");
+        let api = "https://api.anthropic.com/v1/messages";
+        let other = "https://chatgpt.com/x";
+        put(
+            &path,
+            r#"{"env":{"https_proxy":"http://low:3","HTTPS_PROXY":"http://up:2",
+                "no_proxy":"x.test","NO_PROXY":".anthropic.com"}}"#,
+            past(0),
+        );
+        let net = agent_net(Agent::Claude, &home, &[]);
+        assert_eq!(proxy_for(&net, other), Some("http://up:2".into()));
+        assert_eq!(proxy_for(&net, api), None, "последний — NO_PROXY");
+        put(
+            &path,
+            r#"{"env":{"HTTPS_PROXY":"http://up:2","https_proxy":"http://low:3",
+                "NO_PROXY":".anthropic.com","no_proxy":"x.test"}}"#,
+            past(0),
+        );
+        let net = agent_net(Agent::Claude, &home, &[]);
+        assert_eq!(proxy_for(&net, other), Some("http://low:3".into()));
+        assert_eq!(
+            proxy_for(&net, api),
+            Some("http://low:3".into()),
+            "последний — no_proxy"
+        );
+    }
+
+    /// Рецензия задачи 3, раунд 3 (Important): `env` настроек Claude сильнее окружения
+    /// посредника и в Windows, где имена — без учёта регистра:
+    /// 1. `HTTPS_PROXY` в настройках и другой `HTTPS_PROXY` в окружении — из настроек;
+    /// 2. `NO_PROXY` — из настроек;
+    /// 3. в Windows и `https_proxy` окружения (другой регистр) настроек не перекрывает; в Linux и
+    ///    macOS это отдельная переменная, раньше по порядку, — берётся она, как у Claude Code;
+    /// 4. пустой `HTTPS_PROXY` в настройках — без прокси, окружение для него не смотрится.
+    #[test]
+    fn claude_settings_over_env() {
+        let home = tmp("proxy-net-claude-over-env");
+        let path = home.join(".claude").join("settings.json");
+        let api = "https://api.anthropic.com/v1/messages";
+        let other = "https://chatgpt.com/x";
+        let sys = kv(&[("HTTPS_PROXY", "http://sys:9"), ("NO_PROXY", "x.test")]);
+        put(
+            &path,
+            r#"{"env":{"HTTPS_PROXY":"http://set:1","NO_PROXY":".anthropic.com"}}"#,
+            past(0),
+        );
+        let net = agent_net(Agent::Claude, &home, &sys);
+        assert_eq!(proxy_for(&net, other), Some("http://set:1".into()));
+        assert_eq!(proxy_for(&net, api), None, "NO_PROXY из настроек");
+        let low = kv(&[("https_proxy", "http://sys:9")]);
+        let want = if cfg!(windows) {
+            "http://set:1"
+        } else {
+            "http://sys:9"
+        };
+        let net = agent_net(Agent::Claude, &home, &low);
+        assert_eq!(proxy_for(&net, other), Some(want.into()));
+        put(&path, r#"{"env":{"HTTPS_PROXY":""}}"#, past(0));
+        let net = agent_net(Agent::Claude, &home, &sys);
+        assert_eq!(proxy_for(&net, other), None, "пустой в настройках");
+    }
+
+    /// `env` настроек Claude — в порядке файла (раунд 3; `serde_json::Map` без `preserve_order`
+    /// сортировал бы ключи): повтор имени — место первого, значение последнего; не строка —
+    /// имени нет; повтор `env` — последний; `env` или весь документ не объект — пусто; не
+    /// JSON — сбой.
+    #[test]
+    fn claude_env_keeps_file_order() {
+        let text = r#"{"env":{"b":"1","A":"2","b":"3","N":5,"a":"4"},"x":[1,{"y":2}]}"#;
+        assert_eq!(
+            claude_env(text).unwrap(),
+            kv(&[("b", "3"), ("A", "2"), ("a", "4")])
+        );
+        let none: Vec<(String, String)> = Vec::new();
+        assert_eq!(claude_env(r#"{"env":{"A":"1"},"env":[1]}"#).unwrap(), none);
+        assert_eq!(
+            claude_env(r#"{"env":[1],"env":{"A":"1"}}"#).unwrap(),
+            kv(&[("A", "1")])
+        );
+        for text in [
+            "[]",
+            "\"s\"",
+            "null",
+            "5",
+            r#"{"env":"s"}"#,
+            r#"{"env":null}"#,
+        ] {
+            assert_eq!(claude_env(text).unwrap(), none, "{text}");
+        }
+        assert!(claude_env("{").is_err());
+        assert!(claude_env(r#"{"env":{}} x"#).is_err());
     }
 
     /// §4.3: источники агентов и окружение — по ключу; каталог из `CLAUDE_CONFIG_DIR`,
