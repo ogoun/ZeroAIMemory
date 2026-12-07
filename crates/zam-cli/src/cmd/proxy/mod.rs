@@ -2,19 +2,24 @@
 //! (спецификация M9.1 §3, §9.1, §10).
 //!
 //! - [`paths`] — каталог `~/.zeroaimemory/proxy/` и журнал `proxy.log`; [`http`] — разбор запроса
-//!   HTTP/1.1 и ответы; [`listen`] — приём на `127.0.0.1`, пределы, keep-alive, закрытие приёма;
-//!   [`control`] — ключ установки, `run.json`, `/_zam/*`; [`log`] — журнал.
+//!   HTTP/1.1 и ответы; [`listen`] — приём на `127.0.0.1`, пределы, keep-alive, закрытие приёма,
+//!   маршруты агентов; [`control`] — ключ установки, `run.json`, `/_zam/*`; [`route`] — путь →
+//!   агент и вышестоящий адрес; [`agents_file`] — `agents.json`; [`upstream`] — передача к API
+//!   модели потоком; [`log`] — журнал.
 //! - Посредник работает на потоках, без tokio: холодный старт остальных команд `zam` не меняется.
 //! - Порт — `[proxy] port` в `~/.zeroaimemory/config.toml` ([`crate::locate::home_proxy_port`],
 //!   7811), флаг `--port` сильнее.
 //! - Коды выхода `zam proxy serve`: 0 — приём закрыт (`/_zam/drain`) и соединения дообслужены;
 //!   1 — порт занят или не читаются настройки; 4 — посредник уже запущен (`serve.lock`).
 //!   Остальные подкоманды появятся в следующих задачах M9.1, пока — код 6 «ещё не реализовано».
+pub mod agents_file;
 pub mod control;
 pub mod http;
 pub mod listen;
 pub mod log;
 pub mod paths;
+pub mod route;
+pub mod upstream;
 
 use std::net::{Ipv4Addr, SocketAddr};
 

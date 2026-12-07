@@ -30,7 +30,6 @@ impl ProxyPaths {
     }
 
     /// Включённые агенты и прежние значения их настроек.
-    #[cfg_attr(not(test), expect(dead_code, reason = "потребитель — задача 2"))]
     pub fn agents(&self) -> PathBuf {
         self.root.join("agents.json")
     }

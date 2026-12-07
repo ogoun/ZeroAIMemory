@@ -86,7 +86,7 @@ impl ReqHead {
 
     /// Элементы списка заголовка `name` через запятую по всем его строкам: без пробелов по краям,
     /// в нижнем регистре, пустые пропущены.
-    fn tokens(&self, name: &str) -> Vec<String> {
+    pub(crate) fn tokens(&self, name: &str) -> Vec<String> {
         self.headers_all(name)
             .flat_map(|v| v.split(|b| *b == b','))
             .map(|t| String::from_utf8_lossy(t.trim_ascii()).to_ascii_lowercase())

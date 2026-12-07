@@ -17,7 +17,12 @@
 //!   `.zeroaimemory/` внутри `w` по-прежнему ближе. git в таком каталоге без своего репозитория
 //!   отвечает ошибкой, как вне репозитория.
 //! - [`repo_root`] и [`REPO_LITTER`] — для теста-сторожа чистоты корня репозитория.
+//! - [`proxy`] — посредник памяти `zam proxy serve` процессом; [`upstream`] — заглушка
+//!   вышестоящего API модели (M9.1).
 #![allow(dead_code)]
+
+pub mod proxy;
+pub mod upstream;
 
 use std::path::{Path, PathBuf};
 

@@ -10,6 +10,7 @@
 //!   ключом — 403 на любой путь `/_zam/…`. `GET /_zam/health` — `{"zam":"proxy","version","pid"}`,
 //!   `GET /_zam/status` — счётчики [`Stats`], `POST /_zam/drain` — 202 и закрытие приёма.
 use std::io::{Read, Write};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use serde::{Deserialize, Serialize};
@@ -29,6 +30,8 @@ pub const PREFIX: &str = "/_zam/";
 const KEY_LEN: usize = 32;
 /// Предел читаемого `run.json`, байт.
 const RUN_MAX: u64 = 64 * 1024;
+/// Срок ожидания ключа, который создаёт другой процесс по запасному пути [`ensure_key`].
+const KEY_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// `run.json`: процесс `serve`, его надзиратель, порт, версия, время запуска (RFC 3339 UTC).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,9 +61,18 @@ pub fn read_run(p: &ProxyPaths) -> Option<RunInfo> {
 /// ключ одновременно, получают один и тот же: новый ключ пишется во временный файл и
 /// связывается с `key` жёсткой ссылкой, которая не заменяет существующий файл
 /// **[решение исполнителя M9.1]** (`rename` заменил бы ключ, уже выданный другому процессу).
-/// Файл не из 32 hex-символов — `InvalidData`: молча сменить ключ значило бы отрезать агентов,
-/// в настройках которых записан прежний.
+/// ФС без жёстких ссылок (FAT, часть сетевых) — запасной путь: файл ключа создаётся сразу
+/// (`create_new`, тоже без замены). Файл не из 32 hex-символов — `InvalidData`: молча сменить ключ
+/// значило бы отрезать агентов, в настройках которых записан прежний.
 pub fn ensure_key(p: &ProxyPaths) -> std::io::Result<String> {
+    ensure_key_with(p, |from, to| std::fs::hard_link(from, to))
+}
+
+/// [`ensure_key`] со связыванием временного файла с `key` функцией `link`.
+fn ensure_key_with(
+    p: &ProxyPaths,
+    link: impl Fn(&Path, &Path) -> std::io::Result<()>,
+) -> std::io::Result<String> {
     if let Some(k) = read_key(p)? {
         return Ok(k);
     }
@@ -73,31 +85,73 @@ pub fn ensure_key(p: &ProxyPaths) -> std::io::Result<String> {
     let tmp = p
         .root
         .join(format!(".key.{}.{nanos}.tmp", std::process::id()));
-    let linked = (|| {
+    let written = (|| {
         let mut f = private_options().open(&tmp)?;
         f.write_all(key.as_bytes())?;
-        f.sync_all()?;
-        drop(f);
-        std::fs::hard_link(&tmp, p.key())
+        f.sync_all()
     })();
+    let linked = written.and_then(|()| link(&tmp, &p.key()));
     let _ = std::fs::remove_file(&tmp);
     match linked {
         Ok(()) => Ok(key),
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            read_key(p)?.ok_or_else(|| bad_key(p))
-        }
-        Err(e) => Err(e),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => read_existing(p),
+        // жёсткой ссылки нет (или временный файл не записался) — файл ключа напрямую
+        Err(_) => create_key_file(p, &key),
     }
 }
 
-/// Ключ установки из файла: нет файла — `None`; не 32 hex-символа — `InvalidData`.
+/// Запасной путь [`ensure_key`]: файл ключа создаётся без замены существующего (`create_new`);
+/// запись не удалась — файл удаляется (иначе следующий запуск счёл бы ключ повреждённым).
+fn create_key_file(p: &ProxyPaths, key: &str) -> std::io::Result<String> {
+    let mut o = private_options();
+    o.create_new(true);
+    let mut f = match o.open(p.key()) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return read_existing(p),
+        Err(e) => return Err(e),
+    };
+    match f.write_all(key.as_bytes()).and_then(|()| f.sync_all()) {
+        Ok(()) => Ok(key.to_string()),
+        Err(e) => {
+            drop(f);
+            let _ = std::fs::remove_file(p.key());
+            Err(e)
+        }
+    }
+}
+
+/// Ключ, который создал другой процесс: по запасному пути файл появляется пустым и дописывается —
+/// неверный формат перечитывается до [`KEY_WAIT`].
+fn read_existing(p: &ProxyPaths) -> std::io::Result<String> {
+    let until = std::time::Instant::now() + KEY_WAIT;
+    loop {
+        match read_key(p) {
+            Ok(Some(k)) => return Ok(k),
+            Ok(None) => return Err(bad_key(p)),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::InvalidData
+                    && std::time::Instant::now() < until =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Ключ установки из файла: нет файла — `None`; не UTF-8 или не 32 hex-символа — `InvalidData`
+/// «повреждён»; прочие ошибки ввода-вывода — как есть.
 fn read_key(p: &ProxyPaths) -> std::io::Result<Option<String>> {
     let mut text = String::new();
     match std::fs::File::open(p.key()) {
         Ok(f) => {
-            f.take(1024)
-                .read_to_string(&mut text)
-                .map_err(|_| bad_key(p))?;
+            f.take(1024).read_to_string(&mut text).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::InvalidData {
+                    bad_key(p)
+                } else {
+                    e
+                }
+            })?;
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
@@ -296,6 +350,54 @@ mod tests {
         let e = ensure_key(&p).unwrap_err();
         assert_eq!(e.kind(), std::io::ErrorKind::InvalidData);
         assert_eq!(std::fs::read_to_string(p.key()).unwrap(), "short");
+    }
+
+    /// Рецензия задачи 1, п. 5: ФС без жёстких ссылок — ключ создаётся напрямую (без замены
+    /// существующего); следующие вызовы читают тот же; временных файлов не остаётся.
+    #[test]
+    fn ensure_key_without_hard_links() {
+        let p = ProxyPaths::new(&tmp("proxy-key-nolink"));
+        let no_link = |_: &Path, _: &Path| -> std::io::Result<()> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "жёстких ссылок нет",
+            ))
+        };
+        let k = ensure_key_with(&p, no_link).unwrap();
+        assert_eq!(k.len(), 32);
+        assert!(k.bytes().all(|b| b.is_ascii_hexdigit()), "{k}");
+        assert_eq!(std::fs::read_to_string(p.key()).unwrap(), k);
+        assert_eq!(ensure_key_with(&p, no_link).unwrap(), k);
+        assert_eq!(ensure_key(&p).unwrap(), k);
+        let left: Vec<_> = std::fs::read_dir(&p.root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left, vec![std::ffi::OsString::from("key")]);
+        // создание по запасному пути не заменяет существующий ключ
+        std::fs::remove_file(p.key()).unwrap();
+        std::fs::write(p.key(), "0123456789abcdef0123456789abcdef").unwrap();
+        assert_eq!(
+            create_key_file(&p, "fedcba9876543210fedcba9876543210").unwrap(),
+            "0123456789abcdef0123456789abcdef"
+        );
+    }
+
+    /// Рецензия задачи 1, п. 5: «повреждён» — только не UTF-8 и неверный формат; прочие ошибки
+    /// ввода-вывода (каталог на месте файла ключа) — как есть, без совета удалить файл.
+    #[test]
+    fn read_key_errors_kept() {
+        let p = ProxyPaths::new(&tmp("proxy-key-errors"));
+        std::fs::create_dir_all(&p.root).unwrap();
+        std::fs::write(p.key(), [0xff, 0xfe, 0x00, 0x41]).unwrap();
+        let e = ensure_key(&p).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::InvalidData);
+        assert!(e.to_string().contains("повреждён"), "{e}");
+        std::fs::remove_file(p.key()).unwrap();
+        std::fs::create_dir(p.key()).unwrap();
+        let e = ensure_key(&p).unwrap_err();
+        assert_ne!(e.kind(), std::io::ErrorKind::InvalidData, "{e}");
+        assert!(!e.to_string().contains("повреждён"), "{e}");
     }
 
     /// Ключ: точное совпадение, пробелы по краям допустимы; другой, короче, пустой, без

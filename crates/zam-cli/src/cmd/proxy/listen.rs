@@ -1,37 +1,48 @@
-//! Приём HTTP/1.1 посредника (M9.1 §9.1, §10.1): `std::net::TcpListener` только на
-//! `127.0.0.1`, поток на соединение, keep-alive, пределы приёма.
+//! Приём HTTP/1.1 посредника (M9.1 §7.1, §9.1, §10.1): `std::net::TcpListener` только на
+//! `127.0.0.1`, поток на соединение, keep-alive, пределы приёма, маршруты агентов.
 //!
 //! - [`start`] — `serve.lock` (занят — код 4), ключ установки, порт (занят — код 1 с советом
 //!   сменить `[proxy] port`), поток приёма. [`serve`] — то же для `zam proxy serve`: `run.json`,
-//!   строка `ready <порт>` в stdout, ожидание закрытия приёма и потоков соединений.
+//!   строка `ready <порт>` в stdout, ожидание закрытия приёма и потоков соединений; поток приёма
+//!   упал — код 1.
 //! - Соединений не больше [`MAX_CONN`] (256): сверх — 503 и закрытие. Счётчик — `AtomicUsize`
 //!   в [`Stats`](super::control::Stats): прибавляет только поток приёма, убавляет поток
 //!   соединения при выходе.
 //! - Запрос: заголовки и тело ([`super::http`]), затем `/_zam/*` — [`super::control`], прочее —
-//!   [`Handler`] (маршруты агентов — задача 2; пока — 404).
+//!   [`Handler`]: маршруты агентов ([`AgentRoutes`]) — 403, 404, 426 или передача вверх
+//!   ([`super::upstream`]).
 //! - **Закрытие приёма** (`/_zam/drain`, [`ServeHandle::drain`]): поток приёма будится
 //!   соединением к себе, закрывает слушающий сокет и отпускает `serve.lock` — новый `serve`
 //!   занимает порт сразу (§9.5); в stdout — строка `drained`. Открытые соединения дообслуживают
-//!   текущий запрос и закрываются; простаивающие keep-alive закрываются за [`IDLE_POLL`].
-//!   `serve` после этого ждёт потоков соединений до 10 мин и выходит с кодом 0.
-//! - Сроки чтения **[решение исполнителя M9.1]**: ожидание следующего запроса соединения —
-//!   без срока (keep-alive агентов), но с проверкой закрытия приёма каждые [`IDLE_POLL`];
-//!   заголовки и тело запроса — [`READ_IDLE`] без новых байт; на время ответа срока нет (потоки
-//!   SSE идут минутами).
+//!   текущий запрос (поток SSE — до конца) и закрываются сразу после ответа; простаивающие
+//!   keep-alive закрываются за [`IDLE_POLL`]. `serve` после этого ждёт потоков соединений до
+//!   10 мин и выходит с кодом 0.
+//! - Сроки **[решение исполнителя M9.1]**: ожидание следующего запроса соединения — без срока
+//!   (keep-alive агентов), но с проверкой закрытия приёма каждые [`IDLE_POLL`]; заголовки и тело
+//!   запроса — [`READ_IDLE`] без новых байт; на время ответа общего срока нет (потоки SSE идут
+//!   минутами), но каждая запись клиенту — не дольше [`WRITE_IDLE`] (клиент перестал читать, не
+//!   закрыв сокет, — соединение закрывается).
+//! - **Мягкое закрытие** ([`close_gently`]): после ответа с закрытием (в том числе отказов 400,
+//!   413, 431, 503) — `shutdown(Write)` и дочитывание входа клиента, не дольше [`LINGER_WAIT`] и
+//!   не больше [`LINGER_BYTES`]: закрытие с непрочитанными байтами — RST, и клиент получил бы
+//!   сбой соединения вместо ответа.
 use std::fs::File;
-use std::io::{BufReader, Write};
+use std::io::{BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use super::agents_file::AgentsCache;
 use super::control::{self, RunInfo, Stats, VERSION, bump, write_run};
 use super::http::{self, BODY_MAX, HttpError, ReqHead, error_json};
 use super::log::log;
 use super::paths::{ProxyPaths, try_lock_file};
-use crate::client::{CliError, EXIT_CONFLICT};
+use super::route::{self, Route, RouteError};
+use super::upstream::{self, NullTap};
+use crate::client::{CliError, EXIT_CONFIG, EXIT_CONFLICT};
 
 /// Наибольшее число открытых соединений (§10.1).
 pub const MAX_CONN: usize = 256;
@@ -43,6 +54,17 @@ const DRAIN_WAIT: Duration = Duration::from_secs(600);
 const IDLE_POLL: Duration = Duration::from_millis(250);
 /// Срок чтения заголовков и тела запроса без новых байт.
 const READ_IDLE: Duration = Duration::from_secs(60);
+/// Срок одной записи клиенту (решение контроллера M9.1, задача 2).
+const WRITE_IDLE: Duration = Duration::from_secs(60);
+/// Мягкое закрытие: срок дочитывания входа клиента (решение контроллера M9.1, задача 2).
+const LINGER_WAIT: Duration = Duration::from_secs(2);
+/// Мягкое закрытие: предел дочитываемого входа клиента, байт (решение контроллера M9.1).
+const LINGER_BYTES: usize = 1024 * 1024;
+/// Наибольшее число потоков отказа 503 сразу **[решение исполнителя M9.1]**: сверх — 503 без
+/// ожидания входа клиента (поток приёма не ждёт).
+const REJECT_THREADS: usize = 32;
+/// Срок записи ответа 503.
+const REJECT_WRITE: Duration = Duration::from_secs(1);
 /// Срок соединения потока приёма к себе (пробуждение при закрытии).
 const WAKE_TIMEOUT: Duration = Duration::from_secs(2);
 /// Пауза после сбоя `accept` (нехватка дескрипторов не превращается в горячий цикл).
@@ -52,24 +74,123 @@ const WAIT_STEP: Duration = Duration::from_millis(20);
 /// Буфер чтения соединения.
 const READ_BUF: usize = 16 * 1024;
 
-/// Обработчик запроса вне `/_zam/`: пишет ответ целиком в `out`. Соединение остаётся открытым,
-/// если запрос это допускает ([`ReqHead::keep_alive`]) и приём не закрывается, — ответ обязан
-/// иметь границу (`Content-Length` или `chunked`). Ошибка — соединение закрывается.
+/// Обработчик запроса вне `/_zam/`: пишет ответ целиком в `out`.
+///
+/// - `keep` — запрос допускает keep-alive ([`ReqHead::keep_alive`]) и приём не закрывается: без
+///   него ответ несёт `Connection: close`. Ответ обязан иметь границу (`Content-Length` или
+///   `chunked`).
+/// - `Ok(true)` — соединение можно держать дальше; `Ok(false)` — закрыть после ответа (ответ
+///   с `Connection: close` или оборван). Приём сверх того закрывает соединение, если за время
+///   ответа начал закрываться.
+/// - `Err` — ответ не отправлен (клиент закрыл соединение, срок записи): соединение закрывается,
+///   сбой считается в `errors`.
+/// - Из `out` можно только `peek`, читать нельзя: байты следующего запроса принадлежат приёму.
 pub(crate) trait Handler: Send + Sync {
-    fn handle(&self, head: ReqHead, body: Vec<u8>, out: &mut TcpStream) -> std::io::Result<()>;
+    fn handle(
+        &self,
+        head: ReqHead,
+        body: Vec<u8>,
+        out: &mut TcpStream,
+        keep: bool,
+    ) -> std::io::Result<bool>;
 }
 
-/// Маршрутов агентов ещё нет (задача 2): всё вне `/_zam/` — 404.
-struct NotFound;
+/// Маршруты агентов (§7.1, §7.2): путь → агент и вышестоящий адрес ([`route`]); неверный ключ и
+/// хост Kimi не из `agents.json` — 403, неизвестный префикс — 404, WebSocket — 426; иначе передача
+/// вверх ([`upstream::forward`]) с отводом [`NullTap`] (разбор копии — задача 4). Строка журнала
+/// на запрос — агент, метод, маска пути, статус, время; без значений заголовков и тел.
+struct AgentRoutes {
+    key: String,
+    paths: ProxyPaths,
+    agents: AgentsCache,
+    upstream: ureq::Agent,
+}
 
-impl Handler for NotFound {
-    fn handle(&self, head: ReqHead, _body: Vec<u8>, out: &mut TcpStream) -> std::io::Result<()> {
-        http::write_json(
+impl AgentRoutes {
+    fn new(key: &str, paths: &ProxyPaths) -> AgentRoutes {
+        AgentRoutes {
+            key: key.to_string(),
+            paths: paths.clone(),
+            agents: AgentsCache::default(),
+            upstream: upstream::upstream_agent(None),
+        }
+    }
+}
+
+impl Handler for AgentRoutes {
+    fn handle(
+        &self,
+        head: ReqHead,
+        body: Vec<u8>,
+        out: &mut TcpStream,
+        keep: bool,
+    ) -> std::io::Result<bool> {
+        let deny = |out: &mut TcpStream, status: u16, code: &str, msg: &str| {
+            log(
+                &self.paths,
+                &format!("{} {}: {status} {code}", head.method, head.masked_target()),
+            );
+            http::write_json(out, status, &error_json(code, msg), !keep).map(|()| keep)
+        };
+        let not_found = "неизвестный путь посредника";
+        let (agent, kind, rest) = match route::parse_route(&head.target, &self.key) {
+            Ok(Route::Agent {
+                agent,
+                upstream_path,
+                rest,
+            }) => (agent, upstream_path, rest),
+            Ok(Route::Control(path)) => {
+                // управляющие пути отвечает приём до обработчика (conn_loop)
+                log(
+                    &self.paths,
+                    &format!("{path}: управляющий путь у обработчика"),
+                );
+                return deny(out, 404, "not_found", not_found);
+            }
+            Err(RouteError::NotFound) => return deny(out, 404, "not_found", not_found),
+            Err(RouteError::Forbidden) => {
+                let msg = "неверный ключ установки в адресе посредника (~/.zeroaimemory/proxy/key)";
+                return deny(out, 403, "forbidden", msg);
+            }
+        };
+        if upstream::is_websocket(&head) {
+            let msg = "посредник памяти не передаёт WebSocket — нужен HTTP (SSE)";
+            return deny(out, 426, "websocket", msg);
+        }
+        let base = match route::upstream_base(&self.agents.get(&self.paths), &kind) {
+            Ok(b) => b,
+            Err(e) => {
+                let msg = "хост Kimi не из ~/.zeroaimemory/proxy/agents.json — посредник не \
+                           пересылает запросы на другие хосты";
+                return deny(out, e.status(), "forbidden", msg);
+            }
+        };
+        let fw = upstream::forward(
+            &self.upstream,
+            &format!("{base}{rest}"),
+            &head,
+            &body,
             out,
-            404,
-            &error_json("not_found", "неизвестный путь посредника"),
-            !head.keep_alive(),
-        )
+            &mut NullTap,
+            !keep,
+        )?;
+        let mut line = format!(
+            "{} {} {}: {}, первый байт {} мс, всего {} мс",
+            agent.name(),
+            head.method,
+            head.masked_target(),
+            fw.status,
+            fw.ttfb_ms,
+            fw.total_ms
+        );
+        if let Some(e) = &fw.upstream_error {
+            line.push_str(&format!(", ответ посредника ({e})"));
+        }
+        if !fw.complete {
+            line.push_str(", тело сверху оборвалось");
+        }
+        log(&self.paths, &line);
+        Ok(keep && fw.complete)
     }
 }
 
@@ -81,7 +202,8 @@ pub struct ServeOpts {
     /// Домашний каталог пользователя.
     #[expect(
         dead_code,
-        reason = "потребитель — задачи 6 и 8: регистрации и сервер zam по домашнему каталогу"
+        reason = "потребитель — задачи 3, 6 и 8: прокси агентов, регистрации и сервер zam по \
+                  домашнему каталогу"
     )]
     pub home: PathBuf,
     /// Строки `ready <порт>` и `drained` в stdout (их читает надзиратель).
@@ -106,6 +228,8 @@ struct Shared {
     drain: AtomicBool,
     /// `serve.lock`: отпускается вместе с портом.
     lock: Mutex<Option<File>>,
+    /// Потоки отказа 503 ([`reject`]).
+    rejecting: AtomicUsize,
 }
 
 impl Shared {
@@ -169,7 +293,7 @@ impl ServeHandle {
     )]
     pub fn drain(&self) {
         self.shared.close(true);
-        self.join_accept();
+        let _ = self.join_accept();
     }
 
     /// Остановить: закрыть приём и дождаться потоков соединений, не дольше 5 с.
@@ -182,19 +306,23 @@ impl ServeHandle {
     )]
     pub fn stop(self) {
         self.shared.close(false);
-        self.join_accept();
+        let _ = self.join_accept();
         self.shared.wait_idle(STOP_WAIT);
     }
 
-    /// Дождаться выхода потока приёма (после закрытия приёма).
-    fn join_accept(&self) {
+    /// Дождаться выхода потока приёма (после закрытия приёма); поток упал — ошибка с кодом 1.
+    fn join_accept(&self) -> Result<(), CliError> {
         let t = self
             .accept
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
-        if let Some(t) = t {
-            let _ = t.join();
+        match t.map(JoinHandle::join) {
+            Some(Err(_)) => Err(CliError::new(
+                EXIT_CONFIG,
+                "поток приёма посредника памяти упал (подробности — в выводе ошибок процесса)",
+            )),
+            _ => Ok(()),
         }
     }
 }
@@ -204,17 +332,13 @@ impl Drop for ServeHandle {
     /// без ожидания соединений; после `drain`, `stop` и [`serve`] — без действия.
     fn drop(&mut self) {
         self.shared.close(false);
-        self.join_accept();
+        let _ = self.join_accept();
     }
 }
 
-/// Запустить приём: `serve.lock`, ключ установки, порт, поток приёма.
+/// Запустить приём: `serve.lock`, ключ установки, порт, поток приёма; запросы вне `/_zam/` —
+/// маршруты агентов ([`AgentRoutes`]).
 pub fn start(opts: ServeOpts) -> Result<ServeHandle, CliError> {
-    start_with(opts, Box::new(NotFound))
-}
-
-/// [`start`] с обработчиком запросов вне `/_zam/`.
-fn start_with(opts: ServeOpts, handler: Box<dyn Handler>) -> Result<ServeHandle, CliError> {
     let paths = opts.paths;
     let lock_path = paths.serve_lock();
     let lock = match try_lock_file(&lock_path) {
@@ -239,6 +363,7 @@ fn start_with(opts: ServeOpts, handler: Box<dyn Handler>) -> Result<ServeHandle,
     let addr = listener
         .local_addr()
         .map_err(|e| CliError::config(format!("адрес приёма посредника: {e}")))?;
+    let handler = Box::new(AgentRoutes::new(&key, &paths));
     let shared = Arc::new(Shared {
         stats: Stats::default(),
         key,
@@ -250,6 +375,7 @@ fn start_with(opts: ServeOpts, handler: Box<dyn Handler>) -> Result<ServeHandle,
         closing: AtomicBool::new(false),
         drain: AtomicBool::new(false),
         lock: Mutex::new(Some(lock)),
+        rejecting: AtomicUsize::new(0),
     });
     let sh = Arc::clone(&shared);
     let accept = std::thread::Builder::new()
@@ -271,7 +397,7 @@ fn start_with(opts: ServeOpts, handler: Box<dyn Handler>) -> Result<ServeHandle,
 }
 
 /// `zam proxy serve`: приём, `run.json`, `ready <порт>`; затем ожидание закрытия приёма
-/// (`/_zam/drain`) и потоков соединений (до 10 мин). Сбой записи `run.json` посредник не
+/// (`/_zam/drain`) и потоков соединений ([`wait_closed`]). Сбой записи `run.json` посредник не
 /// останавливает — только строка в журнале **[решение исполнителя M9.1]**: агенты важнее
 /// сведений для `zam proxy status`.
 pub fn serve(opts: ServeOpts) -> Result<(), CliError> {
@@ -292,7 +418,17 @@ pub fn serve(opts: ServeOpts) -> Result<(), CliError> {
     if sh.announce {
         say(&format!("ready {port}"));
     }
-    h.join_accept();
+    wait_closed(&h)
+}
+
+/// Дождаться закрытия приёма, затем потоков соединений (до 10 мин). Поток приёма упал — сразу
+/// ошибка с кодом 1: приёма больше нет, надзиратель поднимет новый `serve`.
+fn wait_closed(h: &ServeHandle) -> Result<(), CliError> {
+    let sh = &h.shared;
+    if let Err(e) = h.join_accept() {
+        log(&sh.paths, "поток приёма упал: выход с кодом 1");
+        return Err(e);
+    }
     let left = sh.wait_idle(DRAIN_WAIT);
     log(
         &sh.paths,
@@ -356,11 +492,11 @@ impl Drop for Active {
 fn admit(sh: &Arc<Shared>, s: TcpStream) {
     if sh.stats.active.load(Ordering::SeqCst) >= MAX_CONN {
         bump(&sh.stats.rejected);
-        reject(s);
         log(
             &sh.paths,
             &format!("отказ 503: открыто {MAX_CONN} соединений"),
         );
+        reject(sh, s);
         return;
     }
     sh.stats.active.fetch_add(1, Ordering::SeqCst);
@@ -377,19 +513,42 @@ fn admit(sh: &Arc<Shared>, s: TcpStream) {
     }
 }
 
-/// 503 соединению сверх предела: уже пришедшие байты запроса вычитываются без ожидания (иначе
-/// закрытие с непрочитанными данными сбросило бы соединение до ответа), ответ — с закрытием.
-fn reject(mut s: TcpStream) {
-    if s.set_nonblocking(true).is_ok() {
-        let _ = std::io::copy(
-            &mut std::io::Read::take(&s, http::HEAD_MAX as u64),
-            &mut std::io::sink(),
-        );
-        let _ = s.set_nonblocking(false);
+/// Поток отказа 503: убавляет счётчик [`Shared::rejecting`] при выходе (и когда не запустился).
+struct Rejecting(Arc<Shared>);
+
+impl Drop for Rejecting {
+    fn drop(&mut self) {
+        self.0.rejecting.fetch_sub(1, Ordering::SeqCst);
     }
-    let _ = s.set_write_timeout(Some(Duration::from_secs(1)));
+}
+
+/// 503 соединению сверх предела и мягкое закрытие — в коротком потоке: поток приёма не ждёт
+/// клиента. Таких потоков не больше [`REJECT_THREADS`]; сверх — 503 и дочитывание только уже
+/// пришедшего входа, без ожидания.
+fn reject(sh: &Arc<Shared>, s: TcpStream) {
+    if sh.rejecting.fetch_add(1, Ordering::SeqCst) >= REJECT_THREADS {
+        sh.rejecting.fetch_sub(1, Ordering::SeqCst);
+        busy(&s, Duration::ZERO);
+        return;
+    }
+    let guard = Rejecting(Arc::clone(sh));
+    let spawned = std::thread::Builder::new()
+        .name("zam-proxy-reject".into())
+        .spawn(move || {
+            let _g = guard;
+            busy(&s, LINGER_WAIT);
+        });
+    if let Err(e) = spawned {
+        log(&sh.paths, &format!("поток отказа 503 не запущен: {e}"));
+    }
+}
+
+/// Ответ 503 с закрытием и мягкое закрытие с ожиданием входа не дольше `wait`.
+fn busy(s: &TcpStream, wait: Duration) {
+    let _ = s.set_write_timeout(Some(REJECT_WRITE));
+    let mut w = s;
     let _ = http::write_json(
-        &mut s,
+        &mut w,
         503,
         &error_json(
             "busy",
@@ -397,7 +556,36 @@ fn reject(mut s: TcpStream) {
         ),
         true,
     );
+    close_gently(s, wait);
+}
+
+/// Мягкое закрытие (модуль): `shutdown(Write)`, затем вход клиента дочитывается и отбрасывается до
+/// его закрытия, не дольше `wait` и не больше [`LINGER_BYTES`]; `wait` = 0 — только уже
+/// пришедшее, без ожидания.
+fn close_gently(s: &TcpStream, wait: Duration) {
     let _ = s.shutdown(Shutdown::Write);
+    let now_only = wait.is_zero();
+    if now_only && s.set_nonblocking(true).is_err() {
+        return;
+    }
+    let until = Instant::now() + wait;
+    let mut left = LINGER_BYTES;
+    let mut buf = [0u8; 8192];
+    let mut r = s;
+    while left > 0 {
+        if !now_only {
+            let now = Instant::now();
+            if now >= until || s.set_read_timeout(Some(until - now)).is_err() {
+                break;
+            }
+        }
+        match r.read(&mut buf[..left.min(8192)]) {
+            Ok(0) => break,
+            Ok(n) => left -= n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
 }
 
 /// Ждать начала следующего запроса соединения: `true` — байты есть; `false` — клиент закрыл
@@ -432,10 +620,16 @@ fn wait_request(r: &BufReader<TcpStream>, sh: &Shared) -> bool {
     }
 }
 
+/// Сокет нового соединения: без задержки Нейгла (куски SSE — сразу), срок записи [`WRITE_IDLE`].
+fn prepare(s: &TcpStream) {
+    let _ = s.set_nodelay(true);
+    let _ = s.set_write_timeout(Some(WRITE_IDLE));
+}
+
 /// Поток соединения: запросы по порядку, пока соединение живо, допускает keep-alive и приём
 /// открыт.
 fn conn_loop(sh: &Shared, stream: TcpStream) {
-    let _ = stream.set_nodelay(true);
+    prepare(&stream);
     let mut out = match stream.try_clone() {
         Ok(o) => o,
         Err(e) => {
@@ -471,24 +665,33 @@ fn conn_loop(sh: &Shared, stream: TcpStream) {
         };
         let _ = r.get_ref().set_read_timeout(None);
         let keep = head.keep_alive() && !sh.closing();
+        let what = format!("{} {}", head.method, head.masked_target());
         let sent = if control::is_control(head.path()) {
-            control_reply(sh, &head, &mut out, !keep)
+            control_reply(sh, &head, &mut out, keep)
         } else {
-            sh.handler.handle(head, body, &mut out)
+            sh.handler.handle(head, body, &mut out, keep)
         };
-        if let Err(e) = sent {
-            bump(&sh.stats.errors);
-            log(&sh.paths, &format!("ответ не отправлен: {}", e.kind()));
-            return;
-        }
-        if !keep {
-            let _ = out.shutdown(Shutdown::Write);
-            return;
+        match sent {
+            Err(e) => {
+                bump(&sh.stats.errors);
+                log(
+                    &sh.paths,
+                    &format!("ответ не отправлен ({what}): {}", e.kind()),
+                );
+                return;
+            }
+            // приём мог начать закрываться за время ответа (поток SSE): тогда — закрыть
+            Ok(kept) if kept && keep && !sh.closing() => {}
+            Ok(_) => {
+                close_gently(&out, LINGER_WAIT);
+                return;
+            }
         }
     }
 }
 
-/// Ответ на неверный или неполученный запрос (`what` — что читалось, без значений) и закрытие.
+/// Ответ на неверный или неполученный запрос (`what` — что читалось, без значений) и мягкое
+/// закрытие.
 fn refuse(sh: &Shared, out: &mut TcpStream, e: &HttpError, what: &str) {
     bump(&sh.stats.errors);
     let (code, msg) = match e {
@@ -506,16 +709,17 @@ fn refuse(sh: &Shared, out: &mut TcpStream, e: &HttpError, what: &str) {
     let status = e.status().unwrap_or(400);
     log(&sh.paths, &format!("отказ {status} ({what}): {msg}"));
     let _ = http::write_json(out, status, &error_json(code, msg), true);
-    let _ = out.shutdown(Shutdown::Write);
+    close_gently(out, LINGER_WAIT);
 }
 
-/// Ответ управляющего пути; `/_zam/drain` — после ответа закрытие приёма.
+/// Ответ управляющего пути; `/_zam/drain` — после ответа закрытие приёма и этого соединения.
+/// Итог — как у [`Handler::handle`]: можно ли держать соединение.
 fn control_reply(
     sh: &Shared,
     head: &ReqHead,
     out: &mut TcpStream,
-    close: bool,
-) -> std::io::Result<()> {
+    keep: bool,
+) -> std::io::Result<bool> {
     let info = control::Info {
         stats: &sh.stats,
         port: sh.addr.port(),
@@ -525,25 +729,19 @@ fn control_reply(
     let reply = control::route(head, &sh.key, &info);
     let body = serde_json::to_vec(&reply.body).unwrap_or_default();
     let allow: Vec<(&str, &str)> = reply.allow.map(|m| ("Allow", m)).into_iter().collect();
-    let sent = http::write_response(
-        out,
-        reply.status,
-        "application/json",
-        &allow,
-        &body,
-        close || reply.drain,
-    );
+    let close = !keep || reply.drain;
+    let sent = http::write_response(out, reply.status, "application/json", &allow, &body, close);
     if reply.drain {
         log(&sh.paths, "drain: закрытие приёма по /_zam/drain");
         sh.close(true);
     }
-    sent
+    sent.map(|()| !close)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{BufRead, Read};
+    use std::io::BufRead;
 
     fn tmp(name: &str) -> PathBuf {
         let d = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -564,12 +762,13 @@ mod tests {
         }
     }
 
-    /// Статус ответа и тело (по `Content-Length`).
-    fn response(r: &mut BufReader<TcpStream>) -> (u16, String) {
+    /// Статус ответа, `Connection: close` и тело (по `Content-Length`).
+    fn response_full(r: &mut BufReader<TcpStream>) -> (u16, bool, String) {
         let mut line = String::new();
         r.read_line(&mut line).unwrap();
         let status = line.split(' ').nth(1).unwrap().parse().unwrap();
         let mut len = 0usize;
+        let mut close = false;
         loop {
             let mut h = String::new();
             r.read_line(&mut h).unwrap();
@@ -577,15 +776,24 @@ mod tests {
             if h.is_empty() {
                 break;
             }
-            if let Some((k, v)) = h.split_once(':')
-                && k.eq_ignore_ascii_case("content-length")
-            {
-                len = v.trim().parse().unwrap();
+            if let Some((k, v)) = h.split_once(':') {
+                if k.eq_ignore_ascii_case("content-length") {
+                    len = v.trim().parse().unwrap();
+                }
+                if k.eq_ignore_ascii_case("connection") && v.trim().eq_ignore_ascii_case("close") {
+                    close = true;
+                }
             }
         }
         let mut body = vec![0u8; len];
         r.read_exact(&mut body).unwrap();
-        (status, String::from_utf8(body).unwrap())
+        (status, close, String::from_utf8(body).unwrap())
+    }
+
+    /// Статус ответа и тело (по `Content-Length`).
+    fn response(r: &mut BufReader<TcpStream>) -> (u16, String) {
+        let (status, _, body) = response_full(r);
+        (status, body)
     }
 
     /// §9.5: закрытие приёма отпускает порт и `serve.lock` сразу — второй экземпляр на тот же
@@ -623,5 +831,92 @@ mod tests {
         assert_eq!(a.shared.wait_idle(Duration::from_secs(5)), 0);
         a.stop();
         b.stop();
+    }
+
+    /// Контракт ответа (рецензия задачи 1, п. 1): ответ на `POST /_zam/drain` несёт
+    /// `Connection: close`, и соединение закрывается сразу — запрос, присланный следом в том же
+    /// соединении, не обслуживается.
+    #[test]
+    fn drain_reply_closes_connection() {
+        let home = tmp("proxy-drain-close");
+        let a = start(opts(&home, 0)).unwrap();
+        let key = std::fs::read_to_string(ProxyPaths::new(&home).key()).unwrap();
+        let s = TcpStream::connect(a.addr()).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut w = s.try_clone().unwrap();
+        let mut r = BufReader::new(s);
+        write!(
+            w,
+            "POST /_zam/drain HTTP/1.1\r\nX-Zam-Proxy-Key: {key}\r\nContent-Length: 0\r\n\r\n\
+             GET /_zam/health HTTP/1.1\r\nX-Zam-Proxy-Key: {key}\r\n\r\n"
+        )
+        .unwrap();
+        let (status, close, body) = response_full(&mut r);
+        assert_eq!(status, 202, "{body}");
+        assert!(close, "ответ drain — с Connection: close");
+        let mut rest = Vec::new();
+        let _ = r.read_to_end(&mut rest);
+        assert!(rest.is_empty(), "{}", String::from_utf8_lossy(&rest));
+        assert_eq!(a.shared.wait_idle(Duration::from_secs(5)), 0);
+        a.stop();
+    }
+
+    /// Рецензия задачи 1, п. 4: паника потока приёма — ошибка ожидания `serve` с кодом 1, а не
+    /// штатный выход.
+    #[test]
+    fn accept_panic_exits_1() {
+        let home = tmp("proxy-accept-panic");
+        let h = start(opts(&home, 0)).unwrap();
+        h.shared.close(false);
+        h.join_accept().expect("поток приёма вышел штатно");
+        *h.accept.lock().unwrap() = Some(std::thread::spawn(|| {
+            panic!("проба: паника потока приёма");
+        }));
+        let e = wait_closed(&h).expect_err("паника потока приёма — ошибка");
+        assert_eq!(e.code, EXIT_CONFIG);
+        assert!(h.join_accept().is_ok(), "поток уже собран");
+        h.stop();
+    }
+
+    /// Рецензия задачи 1, п. 2: у сокета соединения — срок записи 60 с (клиент перестал читать,
+    /// не закрыв сокет, — поток не висит вечно) и выключен алгоритм Нейгла.
+    #[test]
+    fn conn_socket_write_deadline() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let _c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (s, _) = l.accept().unwrap();
+        prepare(&s);
+        assert_eq!(WRITE_IDLE, Duration::from_secs(60));
+        assert_eq!(s.write_timeout().unwrap(), Some(WRITE_IDLE));
+        assert!(s.nodelay().unwrap());
+    }
+
+    /// Мягкое закрытие: вход клиента после ответа дочитывается (клиент читает ответ целиком, без
+    /// сброса соединения), не больше 1 МиБ; клиент закрыл — закрытие сразу.
+    #[test]
+    fn close_gently_reads_input() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (s, _) = l.accept().unwrap();
+        let mut cw = c.try_clone().unwrap();
+        let writer = std::thread::spawn(move || {
+            let chunk = vec![b'z'; 64 * 1024];
+            for _ in 0..8 {
+                if cw.write_all(&chunk).is_err() {
+                    break;
+                }
+            }
+        });
+        (&s).write_all(b"answer").unwrap();
+        let t0 = Instant::now();
+        let closer = std::thread::spawn(move || close_gently(&s, LINGER_WAIT));
+        writer.join().unwrap();
+        let mut got = String::new();
+        c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        (&c).read_to_string(&mut got).unwrap();
+        assert_eq!(got, "answer");
+        drop(c);
+        closer.join().unwrap();
+        assert!(t0.elapsed() < LINGER_WAIT + Duration::from_secs(1));
     }
 }

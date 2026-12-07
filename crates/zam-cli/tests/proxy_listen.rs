@@ -1,6 +1,7 @@
-//! Приём посредника памяти `zam proxy serve` (M9.1 §7.1, §9.1, §10.1, §10.3; задача 1): ключ
+//! Приём посредника памяти `zam proxy serve` (M9.1 §7.1, §9.1, §10.1, §10.3; задачи 1–2): ключ
 //! управляющих путей, 404, keep-alive, предел соединений, единственный экземпляр, занятый порт,
-//! `run.json`, закрытие приёма.
+//! `run.json`, закрытие приёма, мягкое закрытие при отказах, закрытие соединения после ответа
+//! при drain.
 //!
 //! Посредник — процесс `zam proxy serve --port 0` с домашним каталогом-песочницей (`HOME`,
 //! `USERPROFILE`): порт — из строки `ready <порт>` в stdout. [`Proxy`] убивает процесс в `Drop`,
@@ -9,107 +10,24 @@ mod common;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
-use std::path::PathBuf;
-use std::process::{Child, Stdio};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 
-use serde_json::Value;
+use common::proxy::{IO_WAIT, Proxy, READY_WAIT, write_agents};
+use common::upstream::{Scripted, sha256_hex, upstream};
+use serde_json::{Value, json};
 
-/// Срок строки `ready <порт>` от запуска.
-const READY_WAIT: Duration = Duration::from_secs(30);
-/// Срок ответа посредника и выхода процесса.
-const IO_WAIT: Duration = Duration::from_secs(10);
 /// Предел соединений посредника (§10.1).
 const MAX_CONN: usize = 256;
 
-/// Запущенный `zam proxy serve`; процесс убивается в `Drop`.
-struct Proxy {
-    child: Child,
-    port: u16,
-    home: PathBuf,
-    /// Строки stdout после `ready`.
-    lines: Receiver<String>,
+/// Посредник в новой песочнице `name` с дополнительными аргументами `extra`.
+fn start(name: &str, extra: &[&str]) -> Proxy {
+    Proxy::start(common::sandbox("proxy-listen", name), extra)
 }
 
 impl Proxy {
-    /// Посредник в новой песочнице `name` с дополнительными аргументами `extra`.
-    fn start(name: &str, extra: &[&str]) -> Proxy {
-        let home = common::sandbox("proxy-listen", name);
-        let mut child = common::zam_std()
-            .env("HOME", &home)
-            .env("USERPROFILE", &home)
-            .current_dir(&home)
-            .args(["proxy", "serve", "--port", "0"])
-            .args(extra)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let out = child.stdout.take().unwrap();
-        let (tx, rx) = channel();
-        std::thread::spawn(move || {
-            for line in BufReader::new(out).lines() {
-                let Ok(line) = line else { break };
-                if tx.send(line).is_err() {
-                    break;
-                }
-            }
-        });
-        let mut p = Proxy {
-            child,
-            port: 0,
-            home,
-            lines: rx,
-        };
-        let line = match p.lines.recv_timeout(READY_WAIT) {
-            Ok(l) => l,
-            Err(e) => panic!("нет строки ready ({e:?}): {}", p.stderr()),
-        };
-        p.port = line
-            .strip_prefix("ready ")
-            .and_then(|s| s.parse().ok())
-            .unwrap_or_else(|| panic!("ожидалась строка «ready <порт>»: {line}"));
-        p
-    }
-
-    /// stderr процесса (процесс убивается).
-    fn stderr(&mut self) -> String {
-        let _ = self.child.kill();
-        let mut s = String::new();
-        if let Some(mut e) = self.child.stderr.take() {
-            let _ = e.read_to_string(&mut s);
-        }
-        s
-    }
-
-    /// Ключ установки из `~/.zeroaimemory/proxy/key` песочницы.
-    fn key(&self) -> String {
-        std::fs::read_to_string(self.home.join(".zeroaimemory").join("proxy").join("key")).unwrap()
-    }
-
     fn conn(&self) -> Conn {
         Conn::open(self.port)
-    }
-
-    /// Код выхода процесса, не дольше [`IO_WAIT`].
-    fn exit_code(&mut self) -> Option<i32> {
-        let t0 = Instant::now();
-        loop {
-            if let Some(s) = self.child.try_wait().unwrap() {
-                return s.code();
-            }
-            assert!(t0.elapsed() < IO_WAIT, "посредник не вышел за {IO_WAIT:?}");
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    }
-}
-
-impl Drop for Proxy {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
     }
 }
 
@@ -191,7 +109,7 @@ fn other_key(key: &str) -> String {
 /// `{"zam":"proxy","version","pid"}`.
 #[test]
 fn proxy_health_requires_key() {
-    let p = Proxy::start("health-key", &[]);
+    let p = start("health-key", &[]);
     let key = p.key();
     assert_eq!(key.len(), 32, "{key}");
     let (status, body) = p.conn().get("/_zam/health", None);
@@ -210,7 +128,7 @@ fn proxy_health_requires_key() {
 /// управляющий путь с ключом — тоже 404.
 #[test]
 fn proxy_unknown_prefix_404() {
-    let p = Proxy::start("unknown-404", &[]);
+    let p = start("unknown-404", &[]);
     let mut c = p.conn();
     let (status, body) = c.get("/v1/messages", None);
     assert_eq!(status, 404, "{body}");
@@ -223,7 +141,7 @@ fn proxy_unknown_prefix_404() {
 /// одно принятое соединение и три запроса.
 #[test]
 fn proxy_keepalive_two_requests() {
-    let p = Proxy::start("keepalive", &[]);
+    let p = start("keepalive", &[]);
     let key = p.key();
     let mut c = p.conn();
     for i in 0..2 {
@@ -239,11 +157,29 @@ fn proxy_keepalive_two_requests() {
     assert_eq!(v["requests"], 3, "{body}");
 }
 
-/// §10.1: 256 открытых соединений обслуживаются, 257-е получает 503 и закрытие; соединение
-/// закрылось — место освобождается.
+/// Отправить `head` и вслед `tail` байт мусора в отдельном потоке (посредник их не читает) и
+/// прочитать ответ до закрытия соединения. Без мягкого закрытия посредник сбросил бы соединение
+/// с непрочитанным входом (RST), и ответ мог не дойти (рецензия задачи 1, п. 3).
+fn answer_with_unread_input(port: u16, head: Vec<u8>, tail: usize) -> String {
+    let s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.set_read_timeout(Some(IO_WAIT)).unwrap();
+    let mut w = s.try_clone().unwrap();
+    let writer = std::thread::spawn(move || {
+        let _ = w.write_all(&head);
+        let _ = w.write_all(&vec![b'z'; tail]);
+    });
+    let mut text = String::new();
+    let _ = (&s).read_to_string(&mut text);
+    writer.join().unwrap();
+    text
+}
+
+/// §10.1: 256 открытых соединений обслуживаются, 257-е получает 503 и закрытие — и когда шлёт
+/// запрос с телом, которое посредник не читает (мягкое закрытие); соединение закрылось — место
+/// освобождается.
 #[test]
 fn proxy_conn_limit_503() {
-    let p = Proxy::start("conn-limit", &[]);
+    let p = start("conn-limit", &[]);
     let key = p.key();
     let mut open = Vec::with_capacity(MAX_CONN);
     for i in 0..MAX_CONN {
@@ -252,10 +188,12 @@ fn proxy_conn_limit_503() {
         assert_eq!(status, 200, "соединение {i}: {body}");
         open.push(c);
     }
-    let mut extra = TcpStream::connect(("127.0.0.1", p.port)).unwrap();
-    extra.set_read_timeout(Some(IO_WAIT)).unwrap();
-    let mut text = String::new();
-    let _ = extra.read_to_string(&mut text);
+    let tail = 256 * 1024;
+    let head = format!(
+        "POST /k/{key}/claude/v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+         Content-Length: {tail}\r\n\r\n"
+    );
+    let text = answer_with_unread_input(p.port, head.into_bytes(), tail);
     assert!(text.starts_with("HTTP/1.1 503 "), "{text}");
     assert!(text.contains("Connection: close"), "{text}");
     drop(open.pop());
@@ -274,7 +212,7 @@ fn proxy_conn_limit_503() {
 /// §9.1: второй `zam proxy serve` с тем же домашним каталогом — код 4, первый работает дальше.
 #[test]
 fn proxy_second_serve_conflict() {
-    let p = Proxy::start("second-serve", &[]);
+    let p = start("second-serve", &[]);
     let o = common::zam_cmd()
         .env("HOME", &p.home)
         .env("USERPROFILE", &p.home)
@@ -329,7 +267,7 @@ fn proxy_foreign_port_busy() {
 /// скрытого `--supervisor-pid`, время запуска UTC.
 #[test]
 fn proxy_run_json_written() {
-    let p = Proxy::start("run-json", &["--supervisor-pid", "4242"]);
+    let p = start("run-json", &["--supervisor-pid", "4242"]);
     let text = std::fs::read_to_string(p.home.join(".zeroaimemory").join("proxy").join("run.json"))
         .unwrap();
     let v: Value = serde_json::from_str(&text).unwrap();
@@ -347,7 +285,7 @@ fn proxy_run_json_written() {
 /// `serve` выходит с кодом 0. `GET` на drain — 405.
 #[test]
 fn proxy_drain_prints_drained_and_exits() {
-    let mut p = Proxy::start("drain", &[]);
+    let mut p = start("drain", &[]);
     let key = p.key();
     let (status, body) = p.conn().get("/_zam/drain", Some(&key));
     assert_eq!(status, 405, "{body}");
@@ -362,5 +300,108 @@ fn proxy_drain_prints_drained_and_exits() {
     let again = std::net::TcpListener::bind(("127.0.0.1", p.port));
     assert!(again.is_ok(), "{again:?}");
     drop(again);
+    assert_eq!(p.exit_code(), Some(0), "{}", p.stderr());
+}
+
+/// Рецензия задачи 1, п. 3: отказы 413, 431 и 400 доходят до клиента, который ещё шлёт данные:
+/// посредник дочитывает вход перед закрытием (не дольше 2 с и 1 МиБ), а не сбрасывает соединение.
+#[test]
+fn proxy_refusals_close_gently() {
+    let p = start("refuse-gently", &[]);
+    let key = p.key();
+    let huge = 300u64 * 1024 * 1024;
+    let cases: [(u16, String); 3] = [
+        (
+            413,
+            format!(
+                "POST /k/{key}/claude/v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+                 Content-Length: {huge}\r\n\r\n"
+            ),
+        ),
+        (
+            431,
+            format!(
+                "GET /k/{key}/claude/v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Pad: {}\r\n\r\n",
+                "a".repeat(80 * 1024)
+            ),
+        ),
+        (400, "BROKEN\r\n\r\n".to_string()),
+    ];
+    for (want, head) in cases {
+        let text = answer_with_unread_input(p.port, head.into_bytes(), 512 * 1024);
+        assert!(
+            text.starts_with(&format!("HTTP/1.1 {want} ")),
+            "{want}: {text}"
+        );
+        assert!(text.contains("Connection: close"), "{want}: {text}");
+        assert!(text.contains("\"zam\":\"proxy\""), "{want}: {text}");
+    }
+}
+
+/// Рецензия задачи 1, п. 1: drain во время потока SSE — поток доходит до конца без потерь, а
+/// соединение закрывается сразу после ответа: запрос, присланный следом, не обслуживается;
+/// `serve` печатает `drained` и выходит с кодом 0.
+#[test]
+fn proxy_drain_mid_stream_closes_after_response() {
+    use common::proxy::{header, read_chunk, read_head};
+    let chunks = (0..4)
+        .map(|i| {
+            let pause = Duration::from_millis(if i == 0 { 0 } else { 300 });
+            (
+                format!("event: e\ndata: {{\"n\":{i}}}\n\n").into_bytes(),
+                pause,
+            )
+        })
+        .collect();
+    let script = Scripted {
+        status: 200,
+        headers: vec![("Content-Type".into(), "text/event-stream".into())],
+        chunks,
+        content_length: false,
+    };
+    let want = sha256_hex(&script.body());
+    let (base, _seen) = upstream(vec![script]);
+    let home = common::sandbox("proxy-listen", "drain-mid-stream");
+    write_agents(
+        &home,
+        &json!({"v": 1, "agents": {"claude-code": {"enabled": true, "upstream": base}}}),
+    );
+    let mut p = Proxy::start(home, &[]);
+    let key = p.key();
+    let s = TcpStream::connect(("127.0.0.1", p.port)).unwrap();
+    s.set_read_timeout(Some(IO_WAIT)).unwrap();
+    let mut w = s.try_clone().unwrap();
+    let mut r = BufReader::new(s);
+    write!(
+        w,
+        "POST /k/{key}/claude/v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+         Content-Length: 2\r\n\r\n{{}}"
+    )
+    .unwrap();
+    let (status, headers) = read_head(&mut r).unwrap();
+    assert_eq!(status, 200, "{headers:?}");
+    assert_eq!(header(&headers, "transfer-encoding"), Some("chunked"));
+    assert_eq!(header(&headers, "connection"), None, "drain ещё не было");
+    let mut got = read_chunk(&mut r).unwrap().expect("первый кусок");
+    // поток идёт — закрыть приём
+    let (st, body) = p.conn().send("POST", "/_zam/drain", Some(&key)).unwrap();
+    assert_eq!(st, 202, "{body}");
+    while let Some(c) = read_chunk(&mut r).unwrap() {
+        got.extend_from_slice(&c);
+    }
+    assert_eq!(sha256_hex(&got), want, "поток дошёл без потерь");
+    // ответ окончен: соединение закрыто сразу — следующий запрос не обслуживается
+    let _ = write!(
+        w,
+        "GET /_zam/health HTTP/1.1\r\nX-Zam-Proxy-Key: {key}\r\n\r\n"
+    );
+    let mut rest = Vec::new();
+    let _ = r.read_to_end(&mut rest);
+    assert!(rest.is_empty(), "{}", String::from_utf8_lossy(&rest));
+    drop((w, r));
+    match p.lines.recv_timeout(IO_WAIT) {
+        Ok(line) => assert_eq!(line, "drained"),
+        Err(e) => panic!("нет строки drained ({e:?}): {}", p.stderr()),
+    }
     assert_eq!(p.exit_code(), Some(0), "{}", p.stderr());
 }
