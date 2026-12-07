@@ -704,3 +704,35 @@ async fn usage_batch_retry_not_doubled() {
     }
     assert!(day("2026-12-04").await.is_empty());
 }
+
+/// Раунд исправлений 2 (решение контроллера M9.1): точный дубль внутри одной пачки (спул слил
+/// одну запись дважды) — повтор, а не второй шаг: `[A(3), A(3)]` даёт `(1, 1, 0)` и один шаг в
+/// суммах дня; так же, когда номер 3 занят другим шагом, — `(1, 1, 1)`.
+#[tokio::test]
+async fn insert_exact_duplicate_in_batch() {
+    let (_dd, db) = db("dup-in-batch").await;
+    session(&db, "s1", None).await;
+    let a = step(3, "2026-12-07T10:00:00Z", 5);
+    let r = insert_steps(&db, "s1", None, &batch(vec![a.clone(), a]))
+        .await
+        .unwrap();
+    assert_eq!((r.accepted, r.duplicates, r.renumbered), (1, 1, 0));
+    let steps = list_steps(&db, "s1", 0, 100).await.unwrap();
+    assert_eq!(steps.iter().map(|s| s.seq).collect::<Vec<_>>(), [3]);
+    let day = usage_models(&db, &window("2026-12-07", UsageGroup::Day))
+        .await
+        .unwrap();
+    assert_eq!((day[0].requests, day[0].usage.output), (1, 5));
+    // номер 3 занят другим шагом: первая копия — новый номер, вторая — повтор
+    let b = step(3, "2026-12-07T11:00:00Z", 7);
+    let r = insert_steps(&db, "s1", None, &batch(vec![b.clone(), b]))
+        .await
+        .unwrap();
+    assert_eq!((r.accepted, r.duplicates, r.renumbered), (1, 1, 1));
+    let steps = list_steps(&db, "s1", 0, 100).await.unwrap();
+    assert_eq!(steps.iter().map(|s| s.seq).collect::<Vec<_>>(), [3, 4]);
+    let day = usage_models(&db, &window("2026-12-07", UsageGroup::Day))
+        .await
+        .unwrap();
+    assert_eq!((day[0].requests, day[0].usage.output), (2, 12));
+}
