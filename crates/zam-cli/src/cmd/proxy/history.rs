@@ -5,10 +5,11 @@
 //!   - Claude Code — `messages`: у пользователя текст блоков `text` — [`Item::User`], блоки
 //!     `tool_result` — [`Item::ToolResult`] по `tool_use_id`;
 //!   - Codex — `input`: `message` с `role: "user"`, `function_call_output` и
-//!     `custom_tool_call_output` по `call_id`. Текст пользователя — без вставок Codex
-//!     (`<environment_context>`, `<user_instructions>`, блок `AGENTS.md`, `<turn_aborted>`,
-//!     `<subagent_notification>`, сводка сжатия и др.) **[решение контроллера M9.1]**; фильтр —
-//!     единый со снимком сессии ([`strip_inserts`]). Сообщение из одних вставок — [`Item::Other`];
+//!     `custom_tool_call_output` по `call_id`. Текст пользователя — без частей-вставок Codex
+//!     целиком (`<environment_context>`, блок `AGENTS.md`, `<turn_aborted>`,
+//!     `<subagent_notification>`, сводка сжатия и др.) **[решение контроллера M9.1]**; правило —
+//!     самого Codex, единое со снимком сессии ([`user_text`]): упоминание метки внутри текста
+//!     человека остаётся. Сообщение из одних вставок — [`Item::Other`];
 //!   - Kimi Code — `messages`: `role: "user"`, `role: "tool"` по `tool_call_id`.
 //! - **Директивы Claude Code** `{role: "system", content: []}` (смена уровня рассуждений,
 //!   i:01M9864VFVEH9RXPN0S4RNSA3C, п. 5) — не элементы истории. Бриф пропускает хвостовые; здесь
@@ -30,7 +31,7 @@
 use serde_json::Value;
 
 use crate::cmd::hook::Agent;
-use crate::cmd::hook::snapshot::codex::strip_inserts;
+use crate::cmd::hook::snapshot::codex::user_text;
 
 /// Ключ главной ветки сессии.
 pub const MAIN_BRANCH: &str = "main";
@@ -164,10 +165,19 @@ fn user_or_other(text: String) -> Item {
     }
 }
 
-/// Текст пользователя Codex: без вставок Codex ([`strip_inserts`] снимка сессии); из одних
-/// вставок — прочее **[решение контроллера M9.1]**.
-fn codex_user(text: &str) -> Item {
-    user_or_other(strip_inserts(text))
+/// Сообщение пользователя Codex с содержимым `content` (строка — одна часть, массив — части с
+/// `text`): части-вставки Codex сняты целиком ([`user_text`] снимка сессии); из одних вставок —
+/// прочее **[решение контроллера M9.1]**.
+fn codex_user(content: Option<&Value>) -> Item {
+    let parts: Vec<&str> = match content {
+        Some(Value::String(s)) => vec![s.as_str()],
+        Some(Value::Array(a)) => a
+            .iter()
+            .filter_map(|p| p.get("text").and_then(Value::as_str))
+            .collect(),
+        _ => Vec::new(),
+    };
+    user_or_other(user_text(parts))
 }
 
 /// Строковое поле `key` элемента.
@@ -259,7 +269,7 @@ fn codex_items(input: Option<&Value>) -> Vec<(Item, Vec<u8>)> {
     let arr = match input {
         Some(Value::String(s)) => {
             let v = Value::String(s.clone());
-            return vec![(codex_user(s), canon(&v))];
+            return vec![(codex_user(Some(&v)), canon(&v))];
         }
         Some(Value::Array(a)) => a.as_slice(),
         _ => return Vec::new(),
@@ -269,9 +279,7 @@ fn codex_items(input: Option<&Value>) -> Vec<(Item, Vec<u8>)> {
             let kind = it.get("type").and_then(Value::as_str);
             let role = it.get("role").and_then(Value::as_str);
             let item = match (kind, role) {
-                (Some("message") | None, Some("user")) => {
-                    codex_user(&parts_text(it.get("content")))
-                }
+                (Some("message") | None, Some("user")) => codex_user(it.get("content")),
                 (Some("message") | None, Some("assistant")) => Item::Assistant,
                 (Some("function_call_output" | "custom_tool_call_output"), _) => Item::ToolResult {
                     id: str_field(it, "call_id"),
@@ -572,6 +580,39 @@ mod tests {
         assert_eq!(ka, branch_key(Some("subagent"), &a2));
         assert_ne!(ka, branch_key(Some("subagent"), &b1));
         assert_eq!(branch_key(None, &a1), MAIN_BRANCH);
+    }
+
+    /// Решение контроллера M9.1 (раунд исправлений 2): вставка Codex — часть целиком, по правилу
+    /// самого Codex. Текст человека, где метка вставки лишь упомянута (незакрытый `<skill>`,
+    /// `<skill …>` с атрибутами, «# AGENTS.md instructions» и начало сводки сжатия посреди
+    /// текста), — [`Item::User`] полностью; часть-вставка рядом снимается целиком, строка `input`
+    /// — одна часть.
+    #[test]
+    fn codex_user_text_mentioning_tags_kept() {
+        let kept = [
+            "Вопрос про <skill>: как его закрыть?",
+            "пример: <skill level=\"3\">Rust</skill> — что не так?",
+            "Смотри раздел\n# AGENTS.md instructions for /srv\nв документации",
+            "Начни так: Another language model started to solve this problem — фраза Codex",
+        ];
+        let body = codex_body(&kept);
+        let items: Vec<Item> = history_items(Agent::Codex, &body)
+            .into_iter()
+            .map(|(i, _)| i)
+            .collect();
+        let want: Vec<Item> = kept.iter().map(|t| Item::User(t.to_string())).collect();
+        assert_eq!(items, want);
+        let env = "<environment_context>\n  <cwd>/srv</cwd>\n</environment_context>";
+        let mixed = json!({"input": [{"type": "message", "role": "user", "content": [
+            {"type": "input_text", "text": env},
+            {"type": "input_text", "text": kept[2]},
+        ]}]});
+        let (item, _) = history_items(Agent::Codex, &mixed).remove(0);
+        assert_eq!(item, Item::User(kept[2].to_string()));
+        let (item, _) = history_items(Agent::Codex, &json!({"input": kept[0]})).remove(0);
+        assert_eq!(item, Item::User(kept[0].to_string()));
+        let (item, _) = history_items(Agent::Codex, &json!({"input": env})).remove(0);
+        assert_eq!(item, Item::Other);
     }
 
     /// Вставки: блоки `<system-reminder>` убираются, незакрытый тег остаётся текстом.

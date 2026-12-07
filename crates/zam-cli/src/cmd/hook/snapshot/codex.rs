@@ -10,8 +10,9 @@
 //! - запрос человека — `type: "event_msg"` с `payload.type: "user_message"` (`payload.message`);
 //!   Codex 0.174 — `event_msg` `item_completed` с `payload.item.type: "UserMessage"` (текст частей
 //!   `content[]` вида `text`). `response_item` с `role: "user"` не берутся: в них
-//!   `<environment_context>` и `<user_instructions>` (правила проекта не копируются, §2); вставки
-//!   Codex в тексте запроса снимает [`strip_inserts`] — общий с посредником памяти (M9.1);
+//!   `<environment_context>` и `<user_instructions>` (правила проекта не копируются, §2). Части
+//!   запроса — вставки Codex целиком снимает [`user_text`] по правилу самого Codex
+//!   ([`is_insert`]; общий с посредником памяти, M9.1);
 //! - команда — `response_item` `function_call` с именем `shell`/`shell_command`/`exec_command`
 //!   (`arguments` — JSON-строка: `command` строкой или массивом, `cmd`) или `local_shell_call`
 //!   (`action.command`); исход — `function_call_output` с тем же `call_id` (`metadata.exit_code`
@@ -50,8 +51,8 @@ use serde_json::Value;
 use zam_core::snapshot::{SnapCommand, SnapshotData};
 use zam_core::toolpath::{glob_path, patch_files};
 
+use super::TranscriptAdapter;
 use super::subagent::{Collector, SubOpts, value_text};
-use super::{TranscriptAdapter, strip_tags};
 
 /// Признаки строк, которые стоит разбирать: §8а и вызовы инструментов Codex (`"function_call`
 /// без закрывающей кавычки покрывает и `function_call_output`), `item_completed` Codex 0.174.
@@ -81,52 +82,95 @@ pub const PREFILTER_SUB: [&str; 11] = [
     "\"mcp_tool_call_end\"",
 ];
 
-/// Вставки Codex в сообщения пользователя — теги `<тег>…</тег>` и `<тег атрибуты…>…</тег>`: правила
-/// и окружение, навыки, команда `!` пользователя, прерванный ход, итог субагента, подсказки
-/// плагинов и цели, внутренний контекст, продолжение от хука. Перечень — по сохраняемым формам
-/// Codex (`codex-rs/thread-store/src/local/rollout_migration/rollback.rs`,
-/// `is_known_contextual_user_text`; `core/src/context/*.rs`), сверено 2026-12-07 (M9.1 T5).
-const INSERT_TAGS: [&str; 10] = [
-    "user_instructions",
-    "environment_context",
-    "skill",
-    "user_shell_command",
-    "turn_aborted",
-    "subagent_notification",
-    "recommended_plugins",
-    "goal_context",
-    "codex_internal_context",
-    "hook_prompt",
+/// Вставки Codex в сообщения пользователя: начало и конец части целиком **[решение контроллера
+/// M9.1]**. Правило и перечень — Codex 0.174.0, `codex-rs/thread-store/src/local/
+/// rollout_migration/rollback.rs`, `is_known_contextual_user_text` (сохраняемые формы:
+/// правила `AGENTS.md`, окружение, навык, команда `!` пользователя, прерванный ход, итог
+/// субагента, подсказки плагинов, цель); плюс прежняя форма правил `<user_instructions>`
+/// (Codex до правил `AGENTS.md`, снимок M6).
+const INSERT_PAIRS: [(&str, &str); 9] = [
+    ("# AGENTS.md instructions", "</INSTRUCTIONS>"),
+    ("<environment_context>", "</environment_context>"),
+    ("<skill>", "</skill>"),
+    ("<user_shell_command>", "</user_shell_command>"),
+    ("<turn_aborted>", "</turn_aborted>"),
+    ("<subagent_notification>", "</subagent_notification>"),
+    ("<recommended_plugins>", "</recommended_plugins>"),
+    ("<goal_context>", "</goal_context>"),
+    ("<user_instructions>", "</user_instructions>"),
 ];
 
-/// Блок правил `AGENTS.md`: «# AGENTS.md instructions for <каталог>» … `</INSTRUCTIONS>`.
-const AGENTS_MD: (&str, &str) = ("# AGENTS.md instructions", "</INSTRUCTIONS>");
+/// Предупреждения Codex с ролью `user` (тот же источник): по началу части.
+const WARN_HEADS: [&str; 2] = [
+    "Warning: The maximum number of unified exec processes you can keep open is",
+    "Warning: Your account was flagged for potentially high-risk cyber activity",
+];
 
-/// Начало сводки сжатия Codex (`SUMMARY_PREFIX`, `codex-rs/prompts/templates/compact/`
-/// `summary_prefix.md`): сводка идёт до конца сообщения.
-const SUMMARY_HEAD: &str =
-    "Another language model started to solve this problem and produced a summary";
+/// Предупреждение об `apply_patch` через `exec_command` (тот же источник): начало и конец части.
+const WARN_APPLY_PATCH: (&str, &str) = (
+    "Warning: apply_patch was requested via ",
+    "Use the apply_patch tool instead of exec_command.",
+);
 
-/// Текст сообщения пользователя Codex без вставок Codex ([`INSERT_TAGS`], блок [`AGENTS_MD`],
-/// сводка сжатия [`SUMMARY_HEAD`] — до конца текста); пробелы по краям сняты. Единый источник
-/// для снимка сессии и посредника памяти (`cmd::proxy::history`, M9.1). Незакрытая вставка
-/// вырезается до конца текста, как в [`strip_tags`].
-pub fn strip_inserts(text: &str) -> String {
-    // без `<` и `#` вставок нет: длинная история посредника не проходит поиск каждого тега
-    if !text.contains(['<', '#']) && !text.contains(SUMMARY_HEAD) {
-        return text.trim().to_string();
-    }
-    let mut s = text.to_string();
-    while let Some(i) = s.find(AGENTS_MD.0) {
-        let end = s[i..]
-            .find(AGENTS_MD.1)
-            .map_or(s.len(), |k| i + k + AGENTS_MD.1.len());
-        s.replace_range(i..end, "");
-    }
-    if let Some(i) = s.find(SUMMARY_HEAD) {
-        s.truncate(i);
-    }
-    strip_tags(&s, &INSERT_TAGS)
+/// Начало сводки сжатия Codex (`SUMMARY_PREFIX`, `codex-rs/prompts/src/compact.rs`; так же
+/// узнаёт её `core/tests/common/context_snapshot/normalize.rs`): часть, начинающаяся с него, —
+/// сводка.
+const SUMMARY_HEAD: &str = "Another language model started to solve this problem";
+
+/// Продолжение от хука Codex (`codex-rs/protocol/src/items.rs`, `parse_hook_prompt_fragment`):
+/// `<hook_prompt hook_run_id="…">…</hook_prompt>` с непустым `hook_run_id`.
+fn is_hook_prompt(t: &str) -> bool {
+    let Some(rest) = t.strip_prefix("<hook_prompt") else {
+        return false;
+    };
+    let Some((attrs, _)) = rest.split_once('>') else {
+        return false;
+    };
+    attrs.starts_with(char::is_whitespace)
+        && t.ends_with("</hook_prompt>")
+        && attrs
+            .split_once("hook_run_id=")
+            .and_then(|(_, v)| v.trim_start().strip_prefix(['"', '\'']))
+            .is_some_and(|v| {
+                v.split(['"', '\''])
+                    .next()
+                    .is_some_and(|id| !id.trim().is_empty())
+            })
+}
+
+/// Часть `text` сообщения пользователя Codex — вставка Codex целиком (модуль; единый источник для
+/// снимка сессии и посредника памяти `cmd::proxy::history`, M9.1): после снятия пробелов по
+/// краям начинается открывающей меткой и кончается закрывающей ([`INSERT_PAIRS`],
+/// `<external_<ключ>>…</external_<ключ>>`, `<codex_internal_context…>`, продолжение от хука),
+/// предупреждение Codex ([`WARN_HEADS`], [`WARN_APPLY_PATCH`]) или сводка сжатия
+/// ([`SUMMARY_HEAD`]). Упоминание метки внутри текста человека — не вставка.
+pub fn is_insert(text: &str) -> bool {
+    let t = text.trim();
+    is_hook_prompt(t)
+        || INSERT_PAIRS
+            .iter()
+            .any(|(start, end)| t.starts_with(start) && t.ends_with(end))
+        || (t.starts_with("<external_")
+            && t.split_once('>')
+                .and_then(|(start, _)| start.strip_prefix("<external_"))
+                .is_some_and(|key| t.ends_with(&format!("</external_{key}>"))))
+        || (t.starts_with("<codex_internal_context") && t.ends_with("</codex_internal_context>"))
+        || WARN_HEADS.iter().any(|h| t.starts_with(h))
+        || (t.starts_with(WARN_APPLY_PATCH.0) && t.ends_with(WARN_APPLY_PATCH.1))
+        || t.starts_with(SUMMARY_HEAD)
+}
+
+/// Текст сообщения пользователя Codex из частей `parts` (строка сообщения — одна часть): части-
+/// вставки ([`is_insert`]) сняты целиком, остальные — через перевод строки, пробелы по краям
+/// сняты. Только вставки — пусто.
+pub fn user_text<'a>(parts: impl IntoIterator<Item = &'a str>) -> String {
+    parts
+        .into_iter()
+        .filter(|p| !is_insert(p))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_string()
 }
 
 /// Инструменты оболочки Codex.
@@ -249,9 +293,10 @@ impl CodexAdapter {
         self.data.commands.push(SnapCommand { cmd, failed: None });
     }
 
-    /// Запрос человека; тот же текст сразу после запроса другого вида — повтор, не берётся.
-    fn prompt(&mut self, text: &str, from: PromptFrom) {
-        let m = strip_inserts(text);
+    /// Запрос человека из частей `parts` без частей-вставок Codex ([`user_text`]); тот же текст
+    /// сразу после запроса другого вида — повтор, не берётся.
+    fn prompt(&mut self, parts: &[&str], from: PromptFrom) {
+        let m = user_text(parts.iter().copied());
         if m.is_empty() {
             return;
         }
@@ -278,7 +323,7 @@ impl CodexAdapter {
                     .filter(|x| x.get("type").and_then(Value::as_str) == Some("text"))
                     .filter_map(|x| x.get("text").and_then(Value::as_str))
                     .collect();
-                self.prompt(&text.join("\n"), PromptFrom::Item);
+                self.prompt(&text, PromptFrom::Item);
             }
             Some("CommandExecution") => {
                 let failed = item
@@ -471,7 +516,7 @@ impl TranscriptAdapter for CodexAdapter {
             }
             Some("event_msg") if p.kind.as_deref() == Some("user_message") => {
                 if let Some(m) = p.message.as_ref().and_then(Value::as_str) {
-                    self.prompt(m, PromptFrom::Event);
+                    self.prompt(&[m], PromptFrom::Event);
                 }
             }
             Some("event_msg") if p.kind.as_deref() == Some("item_completed") => {
@@ -753,7 +798,7 @@ mod tests {
                         .filter(|x| x.get("type").and_then(Value::as_str) == Some("text"))
                         .filter_map(|x| x.get("text").and_then(Value::as_str))
                         .collect();
-                    let text = strip_inserts(&text.join("\n"));
+                    let text = user_text(text);
                     r.item_prompts += usize::from(!text.is_empty());
                 }
                 // исход — `exit_code`, без него — `status` `failed`/`completed`
@@ -777,7 +822,7 @@ mod tests {
                 }
                 ("event_msg", Some("user_message")) => {
                     let m = s("message").unwrap_or_default();
-                    r.prompts += usize::from(!strip_inserts(&m).is_empty());
+                    r.prompts += usize::from(!user_text([m.as_str()]).is_empty());
                 }
                 ("event_msg", Some("exec_command_end")) => {
                     r.exec_end_codes += usize::from(p.get("exit_code").is_some());

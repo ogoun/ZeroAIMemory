@@ -92,31 +92,41 @@ fn mask_command(text: &str) -> String {
 }
 
 /// Аргументы вызова оболочки (JSON-объект) с полями команды ([`COMMAND_FIELDS`]) строкой,
-/// уже замаскированной ([`mask_command`]). Не объект или команды нет — `None`.
+/// уже замаскированной ([`mask_command`]); прочие строковые поля верхнего уровня — тоже под
+/// [`mask_command`] (раунд исправлений 2: правила флагов — по разобранной строке, не по JSON).
+/// Не JSON-объект — `None`.
 fn shell_args(args: &str) -> Option<String> {
     let mut v: Value = serde_json::from_str(args).ok()?;
     let obj = v.as_object_mut()?;
-    let mut found = false;
-    for f in COMMAND_FIELDS {
-        if let Some(line) = obj.get(f).and_then(command_line) {
-            obj.insert(f.to_string(), Value::String(mask_command(&line)));
-            found = true;
+    for (k, val) in obj.iter_mut() {
+        let line = if COMMAND_FIELDS.contains(&k.as_str()) {
+            command_line(val)
+        } else {
+            val.as_str().map(str::to_string)
+        };
+        if let Some(line) = line {
+            *val = Value::String(mask_command(&line));
         }
     }
-    found.then(|| v.to_string())
+    Some(v.to_string())
 }
 
 /// Аргументы вызова `name` до [`ARGS_MAX`] байт, замаскированные (модуль). У инструментов
-/// оболочки ([`SHELL_TOOLS`]) команда маскируется в виде для оболочки ([`shell_args`]); не
-/// разобрались — текст, где границы элементов массива JSON — пробелы; затем `mask_flags` и по всему
-/// тексту.
+/// оболочки ([`SHELL_TOOLS`]) команда маскируется в виде для оболочки ([`shell_args`]), а JSON
+/// целиком — только `mask_text`: правила флагов по JSON видят экранированную кавычку `\"` как
+/// значение и ломали бы JSON (раунд исправлений 2). Не разобрались — текст, где границы
+/// элементов массива JSON — пробелы, под [`mask_command`].
 fn masked_args(name: &str, args: &str) -> String {
     if !SHELL_TOOLS.contains(&name) {
         return masked(args, ARGS_MAX);
     }
-    let text =
-        shell_args(args).unwrap_or_else(|| args.replace("\",\"", " ").replace("\", \"", " "));
-    head(&mask_command(&text), ARGS_MAX).to_string()
+    match shell_args(args) {
+        Some(json) => masked(&json, ARGS_MAX),
+        None => {
+            let text = args.replace("\",\"", " ").replace("\", \"", " ");
+            head(&mask_command(&text), ARGS_MAX).to_string()
+        }
+    }
 }
 
 /// Первые 16 hex-символов sha256 `b`.
@@ -403,6 +413,34 @@ mod tests {
         // не оболочка — правила флагов не применяются, JSON как есть
         let other = json!({"query": "select 1"}).to_string();
         assert_eq!(masked_args("Read", &other), other);
+    }
+
+    /// §8.1, решение контроллера M9.1 (раунд исправлений 2): пароль (склейкой) в параметрах
+    /// PowerShell Claude Code — `-Password X`, `-Token:X`, `-ApiKey 'X'`, `-AccessToken`,
+    /// `-ClientSecret`, `ConvertTo-SecureString X -AsPlainText`, `-String X` — замаскирован в
+    /// аргументах вызова; обычные параметры (`-Path`, `-Force`) и описание на месте.
+    #[test]
+    fn powershell_secret_params_masked() {
+        use serde_json::json;
+        let pw = ["Sx9", "kQ2", "vLm", "7Rt"].concat();
+        for cmd in [
+            format!("New-LocalUser -Name u -Password {pw} -Force"),
+            format!("Connect-Api -token:{pw} -Path C:\\srv"),
+            format!("Invoke-Api -ApiKey '{pw}' -Uri https://h"),
+            format!("Connect-Graph -AccessToken {pw} -ClientSecret \"{pw}\""),
+            format!("$s = ConvertTo-SecureString '{pw}' -AsPlainText -Force"),
+            format!("ConvertTo-SecureString -String {pw} -AsPlainText -Force"),
+        ] {
+            let args = json!({"command": cmd, "description": "проверка"}).to_string();
+            let m = masked_args("PowerShell", &args);
+            assert!(!m.contains(&pw), "{m}");
+            assert!(m.contains(zam_secrets::SECRET_MARK), "{m}");
+            let v: Value = serde_json::from_str(&m).unwrap();
+            assert_eq!(v["description"], "проверка");
+        }
+        let plain = json!({"command": "Get-ChildItem -Path C:\\srv -Force"}).to_string();
+        let v: Value = serde_json::from_str(&masked_args("PowerShell", &plain)).unwrap();
+        assert_eq!(v["command"], "Get-ChildItem -Path C:\\srv -Force");
     }
 
     /// §8.1: запрос из 40 КиБ кириллицы — `prompt` не длиннее 32 КиБ и валидный UTF-8 (обрезка по
