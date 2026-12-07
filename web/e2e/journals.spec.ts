@@ -1327,3 +1327,31 @@ test('changelog_focused_entry_close', async ({ page }) => {
   expect(await page.evaluate(() => history.length)).toBe(len);
   expect(problems, problems.join('\n')).toEqual([]);
 });
+
+test('journals_split_card_fits_window', async ({ page }) => {
+  // замечание владельца 2026-12-07: идея с длинным текстом рядом с коротким списком — низ карточки
+  // не уходит за край окна, пока карточка ещё не прилипла (над ней шапка журнала, вкладки и чипы);
+  // конец текста виден своей прокруткой карточки, без прокрутки страницы (`--jsplit-fit`)
+  const problems = watch(page);
+  await page.setViewportSize({ width: 1280, height: 800 });
+  const guid = await newSolution('длинная карточка');
+  const lines = Array.from({ length: 120 }, (_, i) => `Абзац ${i + 1}: текст идеи, который не помещается в окно.`);
+  const idea = await agentApi<Rec>('POST', `spaces/${guid}/entries`, {
+    kind: 'idea',
+    title: 'Длинная идея',
+    body: lines.join('\n\n'),
+    data: { origin: 'agent' },
+  });
+  const c = await pageCtx(page);
+  await page.goto(`${base()}#/u/${c.user}/s/${guid}/j/ideas/${idea.id}`);
+  await expect(page.locator('.jsplit')).toHaveAttribute('data-layout', 'split');
+  const card = page.getByRole('article', { name: 'Карточка идеи' });
+  await expect(card.getByRole('heading', { level: 2 })).toBeFocused();
+  const detail = page.locator('.jsplit-detail');
+  // своя прокрутка карточки есть: текст выше видимой высоты
+  expect(await detail.evaluate((el) => el.scrollHeight > el.clientHeight)).toBe(true);
+  await expect.poll(async () => detail.evaluate((el) => el.getBoundingClientRect().bottom)).toBeLessThanOrEqual(800.5);
+  await detail.evaluate((el) => (el.scrollTop = el.scrollHeight));
+  await expect.poll(async () => card.evaluate((a) => a.getBoundingClientRect().bottom)).toBeLessThanOrEqual(800.5);
+  expect(problems, problems.join('\n')).toEqual([]);
+});
