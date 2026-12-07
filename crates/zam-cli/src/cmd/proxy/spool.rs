@@ -12,9 +12,14 @@
 //!   файла, переписанный рядом до переименования). Строки, которым не хватит места и в пустом
 //!   спуле, отбрасываются сразу — старейшие из них.
 //! - Отброшенное считается в записях ([`line_records`]): у пачки расхода — её строки, у шага и
-//!   строки, которая не разбирается, — одна.
-//! - Замка на каталог нет: спул пишет один `serve` (`serve.lock`).
-use std::collections::BTreeMap;
+//!   строки, которая не разбирается, — одна. Запись не удалась после того, как место уже
+//!   освобождено, — отброшенное всё равно в итоге ([`Appended`]).
+//! - **Пересмотр** (решение контроллера M9.1): замка на каталог нет (задачи 10–11), а прежний
+//!   `serve` при закрытии (§9.5 — до 10 мин после запуска нового) кладёт несобранное в спул.
+//!   [`Spool::rescan`] вносит в оглавление незнакомые файлы и берёт размер известных с диска,
+//!   забывает исчезнувшие; [`Spool::adopt`] — то же для одного файла. Хвост без `\n` здесь не
+//!   отрезается: его, возможно, ещё пишут.
+use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -108,6 +113,15 @@ fn append_options() -> std::fs::OpenOptions {
         o.mode(0o600);
     }
     o
+}
+
+/// Итог [`Spool::append`].
+pub struct Appended {
+    /// Отброшено записей: старейшие строки спула (освобождено место) и строки, которым места нет
+    /// и в пустом спуле.
+    pub dropped: u64,
+    /// Запись не удалась: сбой и число записей в незаписанных строках.
+    pub failed: Option<(std::io::Error, u64)>,
 }
 
 /// Файл спула в оглавлении.
@@ -212,16 +226,74 @@ impl Spool {
         }
     }
 
+    /// Файл `stem` с диска — в оглавление (размер и время первой строки); нет его или он пуст —
+    /// `false`, оглавление прежнее.
+    pub fn adopt(&mut self, stem: &str) -> bool {
+        let path = self.path(stem);
+        match std::fs::metadata(&path) {
+            Ok(m) if m.is_file() && m.len() > 0 => {
+                self.set(stem, m.len(), first_line_t(&path));
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Пересмотр каталога (модуль): незнакомые `*.jsonl` — в оглавление, размер известных — с
+    /// диска, исчезнувшие и опустевшие — забыты. Итог — появился новый файл или известный вырос
+    /// (их дописал другой процесс).
+    pub fn rescan(&mut self) -> bool {
+        let rd = match std::fs::read_dir(&self.dir) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                self.files.clear();
+                self.total = 0;
+                return false;
+            }
+            Err(_) => return false,
+        };
+        let mut seen = HashSet::new();
+        let mut fresh = false;
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let Some(stem) = name
+                .strip_suffix(".jsonl")
+                .filter(|_| !name.starts_with('.'))
+            else {
+                continue;
+            };
+            let Some(len) = e.metadata().ok().filter(|m| m.is_file()).map(|m| m.len()) else {
+                continue;
+            };
+            if len == 0 {
+                continue;
+            }
+            seen.insert(stem.to_string());
+            let known = self.files.get(stem).map(|f| f.bytes);
+            if known != Some(len) {
+                fresh |= known.is_none_or(|b| len > b);
+                self.set(stem, len, first_line_t(&e.path()));
+            }
+        }
+        let gone: Vec<String> = self
+            .files
+            .keys()
+            .filter(|k| !seen.contains(*k))
+            .cloned()
+            .collect();
+        for k in gone {
+            self.forget(&k);
+        }
+        fresh
+    }
+
     /// Дописать строки `lines` (время `t`) в файл `stem` в пределе `max` байт (модуль): сначала
-    /// место — старейшие строки спула удаляются, затем запись (каталог создаётся). Итог — число
-    /// отброшенных записей, включая строки `lines`, которым места нет и в пустом спуле.
-    pub fn append(
-        &mut self,
-        stem: &str,
-        lines: &[String],
-        t: u64,
-        max: u64,
-    ) -> std::io::Result<u64> {
+    /// место — старейшие строки спула удаляются, затем запись (каталог создаётся). Файл есть на
+    /// диске, а в оглавлении нет — сперва входит в оглавление ([`Spool::adopt`]).
+    pub fn append(&mut self, stem: &str, lines: &[String], t: u64, max: u64) -> Appended {
+        if !self.has(stem) {
+            self.adopt(stem);
+        }
         let sizes: Vec<u64> = lines.iter().map(|l| l.len() as u64 + 1).collect();
         let mut need: u64 = sizes.iter().sum();
         let (mut skip, mut dropped) = (0, 0);
@@ -232,23 +304,38 @@ impl Spool {
         }
         let lines = &lines[skip..];
         if lines.is_empty() {
-            return Ok(dropped);
+            return Appended {
+                dropped,
+                failed: None,
+            };
         }
         dropped += self.trim(max - need);
-        std::fs::create_dir_all(&self.dir)?;
         let mut buf = Vec::with_capacity(usize::try_from(need).unwrap_or(0));
         for l in lines {
             buf.extend_from_slice(l.as_bytes());
             buf.push(b'\n');
         }
-        append_options().open(self.path(stem))?.write_all(&buf)?;
+        let written = std::fs::create_dir_all(&self.dir)
+            .and_then(|()| append_options().open(self.path(stem)))
+            .and_then(|mut f| f.write_all(&buf));
+        // место уже освобождено — отброшенное старое в итоге и при сбое записи
+        if let Err(e) = written {
+            let lost = lines.iter().map(|l| line_records(l.as_bytes())).sum();
+            return Appended {
+                dropped,
+                failed: Some((e, lost)),
+            };
+        }
         let f = self.files.entry(stem.to_string()).or_insert(SpoolFile {
             bytes: 0,
             first_t: t,
         });
         f.bytes += need;
         self.total += need;
-        Ok(dropped)
+        Appended {
+            dropped,
+            failed: None,
+        }
     }
 
     /// Убрать из файла `stem` первые `from` байт (целые строки): остаток — новым файлом рядом и
@@ -347,6 +434,75 @@ mod tests {
 
     fn line(t: u64, i: usize) -> String {
         format!(r#"{{"t":{t},"i":{i},"pad":"{}"}}"#, "x".repeat(80))
+    }
+
+    impl Appended {
+        /// Отброшенное; запись не удалась — паника.
+        fn unwrap(self) -> u64 {
+            if let Some((e, _)) = self.failed {
+                panic!("запись спула не удалась: {e}");
+            }
+            self.dropped
+        }
+    }
+
+    /// Решение контроллера M9.1: место освобождено, а запись не удалась — отброшенное старое
+    /// всё равно в итоге, незаписанные строки — отдельно.
+    #[test]
+    fn spool_append_failure_keeps_trim_count() {
+        let home = tmp("proxy-spool-fail");
+        let mut s = Spool::open(home.join("spool"));
+        let line_len = line(1, 0).len() as u64 + 1;
+        let max = 3 * line_len;
+        let old: Vec<String> = (0..3).map(|i| line(1, i)).collect();
+        s.append("aaaa", &old, 1, max).unwrap();
+        // на месте файла — каталог: открыть на дописывание нельзя
+        std::fs::create_dir_all(s.path("bbbb")).unwrap();
+        let done = s.append("bbbb", &[line(2, 9)], 2, max);
+        assert_eq!(done.dropped, 1, "старейшая строка убрана до записи");
+        let (_, lost) = done.failed.expect("запись не удалась");
+        assert_eq!(lost, 1);
+        assert!(!s.has("bbbb"));
+        assert_eq!(s.total, 2 * line_len);
+    }
+
+    /// Решение контроллера M9.1: пересмотр — файл другого процесса входит в оглавление, рост
+    /// известного замечен, исчезнувший забыт; `adopt` — один файл; служебные файлы не в счёт.
+    #[test]
+    fn spool_rescan_sees_foreign_files() {
+        let home = tmp("proxy-spool-rescan");
+        let dir = home.join("spool");
+        let mut s = Spool::open(dir.clone());
+        assert!(!s.rescan(), "каталога ещё нет");
+        s.append("aaaa", &[line(5, 0)], 5, u64::MAX).unwrap();
+        assert!(!s.rescan(), "своё — без изменений");
+        let foreign = format!("{}\n", line(3, 1));
+        std::fs::write(dir.join("bbbb.jsonl"), &foreign).unwrap();
+        std::fs::write(dir.join(".bbbb.jsonl.1.2.tmp"), "остаток").unwrap();
+        std::fs::write(dir.join("cccc.jsonl"), "").unwrap();
+        assert!(s.rescan());
+        assert!(s.has("bbbb") && !s.has("cccc"));
+        assert_eq!(s.files["bbbb"].first_t, 3);
+        assert_eq!(s.by_age()[0], "bbbb");
+        assert!(!s.rescan(), "второй раз — ничего нового");
+        // известный файл дописали со стороны
+        let mut f = append_options().open(dir.join("aaaa.jsonl")).unwrap();
+        writeln!(f, "{}", line(6, 2)).unwrap();
+        drop(f);
+        assert!(s.rescan());
+        let on_disk = |n: &str| std::fs::metadata(dir.join(n)).unwrap().len();
+        assert_eq!(s.total, on_disk("aaaa.jsonl") + on_disk("bbbb.jsonl"));
+        // исчезнувший — забыт
+        std::fs::remove_file(dir.join("bbbb.jsonl")).unwrap();
+        assert!(!s.rescan());
+        assert!(!s.has("bbbb"));
+        assert_eq!(s.total, on_disk("aaaa.jsonl"));
+        // один файл: есть на диске — в оглавлении, нет — `false`
+        std::fs::write(dir.join("dddd.jsonl"), &foreign).unwrap();
+        assert!(s.adopt("dddd"));
+        assert_eq!(s.files["dddd"].bytes, foreign.len() as u64);
+        assert!(!s.adopt("eeee"));
+        assert!(!s.has("eeee"));
     }
 
     /// §8.2: спул сверх предела — удаляются старейшие строки (файлы по времени первой строки),

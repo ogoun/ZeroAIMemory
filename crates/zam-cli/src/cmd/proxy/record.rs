@@ -12,11 +12,16 @@
 //! - **Сервер записи** (решение контроллера M9.1). Адрес — поиском настроек проекта от `root`
 //!   регистрации (файлы `CLAUDE.md`/`AGENTS.md` вверх от корня, `~/.zeroaimemory/config.toml`)
 //!   **без** `ZAM_URL` окружения `serve`: посредник запущен из окружения одного агента, а пишет
-//!   сессии всех проектов. Пара `ZAM_URL` + `ZAM_TOKEN` окружения — только для сервера с адресом,
-//!   равным `ZAM_URL` после нормализации ([`normalize_url`]): токен окружения на другой адрес не
-//!   уходит. Адрес сессии (`server` регистрации, у строки спула — её `server`) после нормализации
-//!   (хвостовой `/`, регистр схемы и хоста) не равен найденному — записи не отправляются
-//!   (`dropped`), строка в журнал одна на корень. Сервер и токен корня помнятся [`TARGET_TTL`].
+//!   сессии всех проектов. Пара `ZAM_URL` + `ZAM_TOKEN` окружения — для сервера, чей адрес и есть
+//!   `ZAM_URL` после нормализации ([`normalize_url`]; [`use_env`]): у корня свой адрес — только
+//!   если он равен `ZAM_URL`; своего адреса нет — если `ZAM_URL` — сервер сессии (`server`
+//!   регистрации: хук, записавший её, видел тот же сервер) или это расход вне проектов (там
+//!   только числа). Токен окружения на другой адрес не уходит; нет ни адреса, ни подходящей пары
+//!   — записи корня отбрасываются, строка в журнал одна. Адрес сессии (`server` регистрации, у
+//!   строки спула — её `server`) после нормализации (хвостовой `/`, регистр схемы и хоста) не
+//!   равен найденному — записи не отправляются (`dropped`), строка в журнал одна на корень; после
+//!   правки настроек (найден другой адрес) — снова строка. Сервер и токен корня помнятся
+//!   [`TARGET_TTL`] по ключу (корень, пара окружения).
 //! - **Пачки.** Шаги — по сессии, до `batch_max` (64) шагов и [`BATCH_BYTES`] байт тела **[решение
 //!   исполнителя M9.1]** (сервер принимает до 16 МиБ, а 413 — окончательный отказ) или раз в
 //!   `flush_every` (2 с). Расход — суммами по (день, агент, модель, класс) раз в `flush_every`.
@@ -43,11 +48,16 @@
 //! - **Спул** `spool/` ([`super::spool`]): шаги — `<hex16>.jsonl`, строка на шаг (время, сессия,
 //!   агент, корень, решение, сервер, шаг); расход — `usage.jsonl`, строка на пачку с её
 //!   `batch_id` и сервером. Досылка — только на сервер строки. Пока у сессии есть файл спула, её
-//!   новые шаги дописываются туда же: порядок номеров сохраняется. Досылка — при запуске и по
-//!   окончании паузы сервера. Пачка расхода старше [`USAGE_KEEP`] (7 дней — столько сервер
-//!   помнит ключи) при досылке отбрасывается со строкой в журнал. Предел `spool_max` (64 МиБ)
-//!   соблюдается до записи: старейшие строки удаляются раньше, чем дописываются новые; счётчик
-//!   `dropped`. Строка, которая не разбирается, отбрасывается.
+//!   новые шаги дописываются туда же: порядок номеров сохраняется; файл сессии проверяется и на
+//!   диске — его мог оставить прежний `serve`. Досылка — при запуске и по окончании паузы
+//!   сервера. Каталог спула пересматривается раз в `rescan_every` (30 с), в том числе при пустом
+//!   оглавлении (решение контроллера M9.1): прежний `serve` при закрытии (§9.5 — до 10 мин после
+//!   запуска нового) кладёт несобранное в спул; незнакомые файлы входят в оглавление и
+//!   досылаются, размер известных — по диску. Строка без `\n` в конце файла — её ещё пишут:
+//!   досылка останавливается перед ней. Пачка расхода старше [`USAGE_KEEP`] (7 дней — столько
+//!   сервер помнит ключи) при досылке отбрасывается со строкой в журнал. Предел `spool_max`
+//!   (64 МиБ) соблюдается до записи: старейшие строки удаляются раньше, чем дописываются новые;
+//!   счётчик `dropped`. Строка, которая не разбирается, отбрасывается.
 //! - **Диск полон** (сбой записи спула): запись выключается до перезапуска `serve`, одна строка в
 //!   журнал, `recording: false`; передача агентам идёт как прежде.
 //! - **Закрытие** — очередь закрыта (поток разбора остановлен): несобранные пачки ложатся в спул
@@ -79,7 +89,7 @@ use super::log::log;
 use super::paths::{ProxyPaths, hex16};
 use super::pipeline::{PipelineOut, step_line};
 use super::project::{Projects, Registration};
-use super::spool::{Spool, line_records, trim_eol, unix_now};
+use super::spool::{Spool, trim_eol, unix_now};
 use crate::client::{CliError, Client, Retry, read_json};
 use crate::cmd::hook::cache::now_rfc3339;
 use crate::cmd::hook::encode_segment;
@@ -114,6 +124,8 @@ pub const NAME_MAX: usize = 128;
 const RESERVED_SESSION_IDS: [&str; 1] = ["unattributed"];
 /// Наименьший промежуток между строками журнала о переполнении спула.
 const TRIM_LOG_EVERY: Duration = Duration::from_secs(600);
+/// Пересмотр каталога спула по умолчанию (решение контроллера M9.1).
+pub const RESCAN_EVERY: Duration = Duration::from_secs(30);
 /// Пределы шага ожидания очереди.
 const TICK_MIN: Duration = Duration::from_millis(10);
 const TICK_MAX: Duration = Duration::from_millis(500);
@@ -142,6 +154,8 @@ pub struct RecorderOpts {
     pub flush_every: Duration,
     /// Наибольшая пауза сервера после сбоев (5 мин).
     pub backoff_max: Duration,
+    /// Пересмотр каталога спула (30 с).
+    pub rescan_every: Duration,
 }
 
 impl Default for RecorderOpts {
@@ -151,6 +165,7 @@ impl Default for RecorderOpts {
             batch_max: limits::BATCH_MAX,
             flush_every: FLUSH_EVERY,
             backoff_max: BACKOFF_MAX,
+            rescan_every: RESCAN_EVERY,
         }
     }
 }
@@ -344,22 +359,47 @@ struct Target {
     solution: Option<String>,
 }
 
-/// Поиск сервера и токена по корню проекта.
-type Connect = Box<dyn FnMut(&Path) -> Result<Target, String> + Send>;
+/// Поиск сервера и токена по корню проекта и серверу сессии (у расхода вне проектов —
+/// `ZAM_URL`).
+type Connect = Box<dyn FnMut(&Path, Option<&str>) -> Result<Target, String> + Send>;
 
-/// Сервер и токен корня `root` (модуль, решение контроллера M9.1): адрес — настройками проекта
-/// от `root` и домашнего каталога `home` без окружения; пара `ZAM_URL` + `ZAM_TOKEN` из `env`
-/// (окружение `serve`) — только если `ZAM_URL` после нормализации — этот адрес. Без повторов и
-/// без сессии агента. Сбой — текст для журнала.
-fn connect_root(root: &Path, env: &[(String, String)], home: &Path) -> Result<Target, String> {
-    let own = crate::locate::resolve(&Flags::default(), &[], root, home)?;
-    let same = |u: &str| {
-        env.iter()
-            .any(|(k, v)| k == URL_ENV && normalize_url(v) == u)
-    };
-    let pair: &[(String, String)] = match own.url {
-        Some(u) if same(&u.value) => env,
-        _ => &[],
+/// `ZAM_URL` окружения `env` после нормализации; нет или пусто — `None`.
+fn env_url(env: &[(String, String)]) -> Option<String> {
+    env.iter()
+        .find(|(k, _)| k == URL_ENV)
+        .map(|(_, v)| normalize_url(v))
+        .filter(|u| !u.is_empty())
+}
+
+/// Пара `ZAM_URL` + `ZAM_TOKEN` окружения — для сервера, чей адрес и есть `ZAM_URL` (`env_url`)
+/// **[решение контроллера M9.1]**: у корня свой адрес `own` — только если он равен `ZAM_URL`;
+/// своего нет — если `ZAM_URL` — сервер сессии `want` (хук, записавший регистрацию, видел тот же
+/// сервер; у расхода вне проектов `want` — сам `ZAM_URL`).
+fn use_env(own: Option<&str>, env_url: Option<&str>, want: Option<&str>) -> bool {
+    match (own, env_url) {
+        (Some(own), Some(e)) => own == e,
+        (None, Some(e)) => want.is_some_and(|w| normalize_url(w) == e),
+        _ => false,
+    }
+}
+
+/// Сервер и токен корня `root` для сервера сессии `want` (модуль, решение контроллера M9.1):
+/// адрес — настройками проекта от `root` и домашнего каталога `home` без окружения; пара
+/// `ZAM_URL` + `ZAM_TOKEN` из `env` (окружение `serve`) — по [`use_env`]. Без повторов и без
+/// сессии агента. Сбой — текст для журнала.
+fn connect_root(
+    root: &Path,
+    want: Option<&str>,
+    env: &[(String, String)],
+    home: &Path,
+) -> Result<Target, String> {
+    let own = crate::locate::resolve(&Flags::default(), &[], root, home)?
+        .url
+        .map(|u| u.value);
+    let pair: &[(String, String)] = if use_env(own.as_deref(), env_url(env).as_deref(), want) {
+        env
+    } else {
+        &[]
     };
     let common = crate::cmd::Common::default();
     let ctx = crate::cmd::connect_env(&common, pair, root, home).map_err(|e| e.msg)?;
@@ -381,18 +421,32 @@ pub fn spawn_recorder(
     stats: Arc<RecordStats>,
 ) -> Sender<Record> {
     let env = crate::cmd::zam_env();
+    let url = env_url(&env);
     let h = home.clone();
-    let connect: Connect = Box::new(move |root: &Path| connect_root(root, &env, &h));
-    spawn_with(paths, home, opts, stats, connect).0
+    let connect: Connect =
+        Box::new(move |root: &Path, want: Option<&str>| connect_root(root, want, &env, &h));
+    let servers = Servers {
+        connect,
+        env_url: url,
+    };
+    spawn_with(paths, home, opts, stats, servers).0
 }
 
-/// [`spawn_recorder`] с поиском сервера `connect`; поток — для тестов.
+/// Поиск серверов потока записи.
+struct Servers {
+    connect: Connect,
+    /// `ZAM_URL` окружения `serve` после нормализации ([`env_url`]): сервер расхода вне
+    /// проектов и ключ кэша серверов (корень, пара окружения).
+    env_url: Option<String>,
+}
+
+/// [`spawn_recorder`] с поиском серверов `servers`; поток — для тестов.
 fn spawn_with(
     paths: ProxyPaths,
     home: PathBuf,
     opts: RecorderOpts,
     stats: Arc<RecordStats>,
-    connect: Connect,
+    servers: Servers,
 ) -> (Sender<Record>, Option<JoinHandle<()>>) {
     let (tx, rx) = channel();
     let (p, st) = (paths.clone(), Arc::clone(&stats));
@@ -400,7 +454,7 @@ fn spawn_with(
         .name("zam-proxy-record".into())
         .spawn(move || {
             let run = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                Recorder::new(p.clone(), home, opts, Arc::clone(&st), connect).run(&rx);
+                Recorder::new(p.clone(), home, opts, Arc::clone(&st), servers).run(&rx);
             }));
             if run.is_err() {
                 st.recording.store(false, Ordering::SeqCst);
@@ -531,6 +585,9 @@ struct SpoolUsage {
     batch: UsageBatch,
 }
 
+/// Ключ кэша серверов: корень и пара окружения (сервер сессии — `ZAM_URL`).
+type TargetKey = (PathBuf, bool);
+
 /// Поток записи (модуль).
 struct Recorder {
     paths: ProxyPaths,
@@ -538,12 +595,15 @@ struct Recorder {
     opts: RecorderOpts,
     stats: Arc<RecordStats>,
     connect: Connect,
+    /// `ZAM_URL` окружения `serve` ([`Servers::env_url`]).
+    env_url: Option<String>,
     /// Сервер и решение корня с моментом поиска.
-    targets: HashMap<PathBuf, (Instant, Result<Arc<Target>, String>)>,
-    /// Корни без сервера, о которых уже строка в журнале.
-    no_config: HashSet<PathBuf>,
-    /// Корни, у которых сервер сессии не совпал с сервером настроек (строка в журнале — одна).
-    mismatch: HashSet<PathBuf>,
+    targets: HashMap<TargetKey, (Instant, Result<Arc<Target>, String>)>,
+    /// Корни без сервера, о которых уже строка в журнале; снимается, когда сервер нашёлся.
+    no_config: HashSet<TargetKey>,
+    /// Корни, у которых сервер сессии не совпал с сервером настроек (строка в журнале — одна);
+    /// снимается, когда поиск нашёл другой адрес (настройки поправили).
+    mismatch: HashSet<TargetKey>,
     /// Серверы по адресу.
     servers: HashMap<String, Server>,
     /// Несобранные пачки шагов по `hex16` сессии.
@@ -558,6 +618,8 @@ struct Recorder {
     spool: Spool,
     /// Досылка спула не раньше.
     next_resend: Option<Instant>,
+    /// Следующий пересмотр каталога спула.
+    next_rescan: Instant,
     /// Последняя строка о переполнении спула и отброшенное с неё.
     trim_logged: Option<Instant>,
     trimmed: u64,
@@ -570,7 +632,7 @@ impl Recorder {
         home: PathBuf,
         opts: RecorderOpts,
         stats: Arc<RecordStats>,
-        connect: Connect,
+        servers: Servers,
     ) -> Recorder {
         let spool = Spool::open(paths.spool_dir());
         let now = Instant::now();
@@ -579,7 +641,8 @@ impl Recorder {
             home,
             opts,
             stats,
-            connect,
+            connect: servers.connect,
+            env_url: servers.env_url,
             targets: HashMap::new(),
             no_config: HashSet::new(),
             mismatch: HashSet::new(),
@@ -590,6 +653,7 @@ impl Recorder {
             conflicts: HashSet::new(),
             refused: HashSet::new(),
             next_resend: None,
+            next_rescan: now + opts.rescan_every,
             spool,
             trim_logged: None,
             trimmed: 0,
@@ -681,10 +745,14 @@ impl Recorder {
         }
     }
 
-    /// Созревшие пачки (ждут `flush_every`) и досылка спула, если пора.
+    /// Пересмотр каталога спула (если пора), созревшие пачки (ждут `flush_every`) и досылка
+    /// спула, если пора.
     fn tick(&mut self, now: Instant) {
         if !self.recording {
             return;
+        }
+        if now >= self.next_rescan {
+            self.rescan(now);
         }
         if self.next_resend.is_some_and(|t| now >= t) {
             self.resend(now);
@@ -723,29 +791,62 @@ impl Recorder {
         }
     }
 
+    /// Пересмотр каталога спула (решение контроллера M9.1): файлы, которых нет в оглавлении
+    /// (их оставил прежний `serve` при закрытии), досылаются сразу; размеры — по диску.
+    fn rescan(&mut self, now: Instant) {
+        self.next_rescan = now + self.opts.rescan_every;
+        let fresh = self.spool.rescan();
+        // вместе с чужими файлами спул мог выйти за предел — как при запуске
+        let cut = self.spool.trim(self.opts.spool_max);
+        self.note_trim(cut, now);
+        if fresh && !self.spool.is_empty() {
+            self.next_resend = Some(now);
+        } else if self.spool.is_empty() {
+            self.next_resend = None;
+        }
+        self.sync_spool();
+    }
+
     fn server(&mut self, base: &str) -> &mut Server {
         self.servers.entry(base.to_string()).or_default()
     }
 
-    /// Сервер и решение корня `root` (помнятся [`TARGET_TTL`]); поиск — по настройкам, без
-    /// сети.
-    fn target(&mut self, root: &Path, now: Instant) -> Result<Arc<Target>, String> {
-        if let Some((t, r)) = self.targets.get(root)
-            && now.duration_since(*t) < TARGET_TTL
-        {
-            return r.clone();
+    /// Ключ кэша серверов корня `root` для сервера сессии `want`: пара окружения — если `want`
+    /// и есть `ZAM_URL` (иначе от `want` поиск не зависит, [`use_env`]).
+    fn key(&self, root: &Path, want: Option<&str>) -> TargetKey {
+        let env = want.is_some_and(|w| self.env_url.as_deref() == Some(normalize_url(w).as_str()));
+        (root.to_path_buf(), env)
+    }
+
+    /// Сервер и решение корня `root` для сервера сессии `want` (помнятся [`TARGET_TTL`] по
+    /// [`Recorder::key`]); поиск — по настройкам, без сети. Сервер нашёлся — снимается строка
+    /// «не найден»; нашёлся другой адрес, чем прежде, — строка о несовпадении.
+    fn target(
+        &mut self,
+        root: &Path,
+        want: Option<&str>,
+        now: Instant,
+    ) -> Result<Arc<Target>, String> {
+        let key = self.key(root, want);
+        let before = match self.targets.get(&key) {
+            Some((t, r)) if now.duration_since(*t) < TARGET_TTL => return r.clone(),
+            Some((_, Ok(t))) => Some(t.client.base().to_string()),
+            _ => None,
+        };
+        let r = (self.connect)(root, want).map(Arc::new);
+        if let Ok(t) = &r {
+            self.no_config.remove(&key);
+            if before.as_deref() != Some(t.client.base()) {
+                self.mismatch.remove(&key);
+            }
         }
-        let r = (self.connect)(root).map(Arc::new);
-        if r.is_ok() {
-            self.no_config.remove(root);
-        }
-        self.targets.insert(root.to_path_buf(), (now, r.clone()));
+        self.targets.insert(key, (now, r.clone()));
         r
     }
 
-    /// Адрес сервера корня `root`; не найден — `None`.
-    fn target_base(&mut self, root: &Path) -> Option<String> {
-        self.target(root, Instant::now())
+    /// Адрес сервера корня `root` для сервера сессии `want`; не найден — `None`.
+    fn target_base(&mut self, root: &Path, want: Option<&str>) -> Option<String> {
+        self.target(root, want, Instant::now())
             .ok()
             .map(|t| t.client.base().to_string())
     }
@@ -755,12 +856,13 @@ impl Recorder {
     /// корня (строка спула досылается только на него).
     fn route(&mut self, reg: &Registration) -> Route {
         let root = PathBuf::from(&reg.root);
+        let want = reg.server.as_deref();
         let solution = reg.solution.clone().or_else(|| {
-            self.target(&root, Instant::now())
+            self.target(&root, want, Instant::now())
                 .ok()
                 .and_then(|t| t.solution.clone())
         });
-        let server = reg.server.clone().or_else(|| self.target_base(&root));
+        let server = reg.server.clone().or_else(|| self.target_base(&root, None));
         Route {
             root: reg.root.clone(),
             solution,
@@ -806,14 +908,22 @@ impl Recorder {
         }
     }
 
-    /// Отправка `body` на путь `path` сервера корня `root`: сверка с сервером сессии `server`,
-    /// признак сервера, пауза, исход.
-    fn post(&mut self, root: &Path, server: Option<&str>, path: &str, body: &Value) -> Sent {
+    /// Отправка `body` на путь `path` сервера корня `root` для сервера сессии `want`: сверка с
+    /// ним (`check`), признак сервера, пауза, исход.
+    fn post(
+        &mut self,
+        root: &Path,
+        want: Option<&str>,
+        check: bool,
+        path: &str,
+        body: &Value,
+    ) -> Sent {
         let now = Instant::now();
-        let target = match self.target(root, now) {
+        let key = self.key(root, want);
+        let target = match self.target(root, want, now) {
             Ok(t) => t,
             Err(why) => {
-                if self.no_config.insert(root.to_path_buf()) {
+                if self.no_config.insert(key) {
                     log(
                         &self.paths,
                         &format!(
@@ -828,10 +938,10 @@ impl Recorder {
             }
         };
         let base = target.client.base().to_string();
-        if let Some(want) = server
+        if let Some(want) = want.filter(|_| check)
             && normalize_url(want) != normalize_url(&base)
         {
-            if self.mismatch.insert(root.to_path_buf()) {
+            if self.mismatch.insert(key) {
                 log(
                     &self.paths,
                     &format!(
@@ -936,7 +1046,7 @@ impl Recorder {
         }
         let body = json!({"agent": d.agent, "solution": d.solution, "steps": steps});
         let path = format!("/sessions/{}/steps", encode_segment(d.session_id));
-        match self.post(Path::new(d.root), d.server, &path, &body) {
+        match self.post(Path::new(d.root), d.server, true, &path, &body) {
             Sent::Ok(v) => {
                 add(&self.stats.sent, n);
                 self.steps_reply(hex, &v);
@@ -995,8 +1105,9 @@ impl Recorder {
         }
     }
 
-    /// Пачка расхода на сервер по умолчанию (домашний каталог); `server` — сервер строки спула
-    /// (сверка), `from_spool` — как у [`Recorder::deliver_steps`].
+    /// Пачка расхода на сервер по умолчанию (домашний каталог; своего адреса нет — `ZAM_URL` с
+    /// парой окружения, [`use_env`]); `server` — сервер строки спула (сверка), `from_spool` —
+    /// как у [`Recorder::deliver_steps`].
     fn deliver_usage(
         &mut self,
         batch: &UsageBatch,
@@ -1006,7 +1117,15 @@ impl Recorder {
         let n = batch.rows.len();
         let body = serde_json::to_value(batch).unwrap_or(Value::Null);
         let home = self.home.clone();
-        let (base, status, detail) = match self.post(&home, server, "/usage/models", &body) {
+        let want = server.map(String::from).or_else(|| self.env_url.clone());
+        let sent = self.post(
+            &home,
+            want.as_deref(),
+            server.is_some(),
+            "/usage/models",
+            &body,
+        );
+        let (base, status, detail) = match sent {
             Sent::Ok(_) => {
                 add(&self.stats.sent, n);
                 return Flow::Next;
@@ -1034,11 +1153,15 @@ impl Recorder {
     }
 
     /// Пачка шагов сессии `hex`: есть файл спула — дописывается туда (порядок); иначе отправка
-    /// частями, повтор — остаток в спул.
+    /// частями, повтор — остаток в спул. Файла нет в оглавлении, а на диске он есть (его оставил
+    /// прежний `serve`, решение контроллера M9.1) — входит в оглавление и досылается сразу.
     fn flush_session(&mut self, hex: &str) {
         let Some(p) = self.pending.remove(hex) else {
             return;
         };
+        if !self.spool.has(hex) && self.spool.adopt(hex) {
+            self.next_resend = Some(Instant::now());
+        }
         let r = self.route(&p.reg);
         let d = dest(hex, &p, &r);
         if self.spool.has(hex) {
@@ -1076,12 +1199,11 @@ impl Recorder {
 
     /// Пачка расхода в спул с сервером по умолчанию.
     fn spool_usage(&mut self, batch: UsageBatch) {
-        let home = self.home.clone();
-        let server = self.target_base(&home);
+        let (home, want) = (self.home.clone(), self.env_url.clone());
+        let server = self.target_base(&home, want.as_deref());
         let t = unix_now();
         let line = serde_json::to_string(&SpoolUsage { t, server, batch }).unwrap_or_default();
-        let rows = line_records(line.as_bytes());
-        self.spool_lines(USAGE_STEM, &[line], t, rows);
+        self.spool_lines(USAGE_STEM, &[line], t);
     }
 
     /// Шаги `steps` сессии `d` в её файл спула.
@@ -1102,19 +1224,19 @@ impl Recorder {
                 .ok()
             })
             .collect();
-        self.spool_lines(d.hex, &lines, t, steps.len() as u64);
+        self.spool_lines(d.hex, &lines, t);
     }
 
-    /// Строки в файл спула `stem` (`records` — записей в них) в пределе `spool_max`: место
-    /// освобождается до записи; сбой записи — запись выключается.
-    fn spool_lines(&mut self, stem: &str, lines: &[String], t: u64, records: u64) {
+    /// Строки в файл спула `stem` в пределе `spool_max`: место освобождается до записи
+    /// (отброшенное — в `dropped`, и когда запись затем не удалась); сбой записи — запись
+    /// выключается.
+    fn spool_lines(&mut self, stem: &str, lines: &[String], t: u64) {
         let now = Instant::now();
-        match self.spool.append(stem, lines, t, self.opts.spool_max) {
-            Ok(cut) => self.note_trim(cut, now),
-            Err(e) => {
-                self.disable(&e, records);
-                return;
-            }
+        let done = self.spool.append(stem, lines, t, self.opts.spool_max);
+        self.note_trim(done.dropped, now);
+        if let Some((e, lost)) = done.failed {
+            self.disable(&e, lost);
+            return;
         }
         self.sync_spool();
         self.reschedule(now);
@@ -1230,7 +1352,9 @@ impl Recorder {
         loop {
             line.clear();
             let n = match r.read_until(b'\n', &mut line) {
+                // строка без `\n` в конце — её ещё дописывают: досылка — до неё
                 Ok(0) => break,
+                Ok(_) if !line.ends_with(b"\n") => break,
                 Ok(n) => n,
                 Err(_) => {
                     stopped = true;
@@ -1319,6 +1443,8 @@ impl Recorder {
             line.clear();
             let n = match r.read_until(b'\n', &mut line) {
                 Ok(0) | Err(_) => break,
+                // строка без `\n` в конце — её ещё дописывают
+                Ok(_) if !line.ends_with(b"\n") => break,
                 Ok(n) => n as u64,
             };
             match serde_json::from_slice::<SpoolUsage>(trim_eol(&line)) {
@@ -1593,7 +1719,7 @@ mod tests {
         let paths = ProxyPaths::new(home);
         let stats = Arc::new(RecordStats::default());
         let url = url.to_string();
-        let connect: Connect = Box::new(move |_: &Path| {
+        let connect: Connect = Box::new(move |_: &Path, _: Option<&str>| {
             let mut client = Client::new(&url, "zam_test_token", None);
             client.set_retry(Retry::Off);
             Ok(Target {
@@ -1601,12 +1727,16 @@ mod tests {
                 solution: None,
             })
         });
+        let servers = Servers {
+            connect,
+            env_url: None,
+        };
         let (tx, h) = spawn_with(
             paths.clone(),
             home.to_path_buf(),
             opts,
             Arc::clone(&stats),
-            connect,
+            servers,
         );
         (tx, h.unwrap(), stats, paths)
     }
@@ -2091,6 +2221,40 @@ mod tests {
         assert_eq!(count(&stats.sent), 2);
     }
 
+    /// Окружение `serve`: `ZAM_URL` — `url`, `ZAM_TOKEN` — `token`.
+    fn env_of(url: &str, token: &str) -> Vec<(String, String)> {
+        vec![
+            (URL_ENV.to_string(), url.to_string()),
+            ("ZAM_TOKEN".to_string(), token.to_string()),
+        ]
+    }
+
+    /// Поток записи с поиском сервера [`connect_root`] от домашнего каталога `home` и
+    /// окружением `serve` `env`; параметры [`fast`].
+    fn recorder_env(
+        paths: &ProxyPaths,
+        home: &Path,
+        env: Vec<(String, String)>,
+    ) -> (Sender<Record>, JoinHandle<()>, Arc<RecordStats>) {
+        let url = env_url(&env);
+        let h = home.to_path_buf();
+        let connect: Connect =
+            Box::new(move |r: &Path, w: Option<&str>| connect_root(r, w, &env, &h));
+        let servers = Servers {
+            connect,
+            env_url: url,
+        };
+        let stats = Arc::new(RecordStats::default());
+        let (tx, jh) = spawn_with(
+            paths.clone(),
+            home.to_path_buf(),
+            fast(),
+            Arc::clone(&stats),
+            servers,
+        );
+        (tx, jh.unwrap(), stats)
+    }
+
     /// Решение контроллера M9.1: сервер записи — настройками корня без `ZAM_URL` окружения
     /// `serve` (на сервер `ZAM_URL` — ни одного запроса, токен окружения — не на сервер
     /// настроек); сервер сессии — не сервер настроек: записи не уходят, строка в журнал одна на
@@ -2113,23 +2277,7 @@ mod tests {
         .unwrap();
         let root_s = root.to_string_lossy().into_owned();
         let paths = ProxyPaths::new(&home);
-        let start = |zam_url: &str| {
-            let env = vec![
-                (URL_ENV.to_string(), zam_url.to_string()),
-                ("ZAM_TOKEN".to_string(), tok_env.clone()),
-            ];
-            let h = home.clone();
-            let connect: Connect = Box::new(move |r: &Path| connect_root(r, &env, &h));
-            let stats = Arc::new(RecordStats::default());
-            let (tx, jh) = spawn_with(
-                paths.clone(),
-                home.clone(),
-                fast(),
-                Arc::clone(&stats),
-                connect,
-            );
-            (tx, jh.unwrap(), stats)
-        };
+        let start = |zam_url: &str| recorder_env(&paths, &home, env_of(zam_url, &tok_env));
         let steps_of = |sess: &str| posts_of(&seen_a, &format!("/api/v1/sessions/{sess}/steps"));
         // `ZAM_URL` — другой сервер: шаг и расход — на сервер настроек с его токеном
         let (tx, h, stats) = start(&b);
@@ -2188,19 +2336,246 @@ mod tests {
         assert_eq!(seen_b.lock().unwrap().len(), 0);
     }
 
+    /// Решение контроллера M9.1: у корня и дома своего адреса нет, `ZAM_URL` — A — пара
+    /// окружения только для сессий, чей сервер — A (и для расхода вне проектов); сессия с
+    /// сервером B — ни на A, ни на B; сессия без сервера — сервер не найден, строка одна.
+    #[test]
+    fn env_pair_only_for_its_server() {
+        let base = tmp("proxy-record-envpair");
+        let (a, seen_a) = stub(Arc::new(accept_all));
+        let (b, seen_b) = stub(Arc::new(accept_all));
+        let home = base.join("home");
+        let root = base.join("repo");
+        std::fs::create_dir_all(home.join(".zeroaimemory")).unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+        let root_s = root.to_string_lossy().into_owned();
+        let paths = ProxyPaths::new(&home);
+        let tok_env = ["tok-", "env-", "pair-", "fx"].concat();
+        let (tx, h, stats) = recorder_env(&paths, &home, env_of(&a, &tok_env));
+        tx.send(rec_at(reg_at("sess-pa-fx", &root_s, Some(a.as_str())), 1))
+            .unwrap();
+        tx.send(Record::Usage {
+            row: usage_row(&step(1, "")),
+        })
+        .unwrap();
+        wait("шаг и расход на A", || count(&stats.sent) == 2);
+        tx.send(rec_at(reg_at("sess-pb-fx", &root_s, Some(b.as_str())), 1))
+            .unwrap();
+        tx.send(rec_at(reg_at("sess-pn-fx", &root_s, None), 1))
+            .unwrap();
+        wait("шаги без сервера отброшены", || {
+            count(&stats.dropped) == 2
+        });
+        drop(tx);
+        h.join().unwrap();
+        let got = posts_of(&seen_a, "/api/v1/sessions/sess-pa-fx/steps");
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].auth, format!("Bearer {tok_env}"));
+        let usage = posts_of(&seen_a, "/api/v1/usage/models");
+        assert_eq!(usage.len(), 1);
+        assert_eq!(usage[0].auth, format!("Bearer {tok_env}"));
+        let a_paths: Vec<String> = seen_a.lock().unwrap().iter().map(|r| r.p.clone()).collect();
+        assert!(
+            a_paths
+                .iter()
+                .all(|p| !p.contains("sess-pb-fx") && !p.contains("sess-pn-fx")),
+            "{a_paths:?}"
+        );
+        assert_eq!(seen_b.lock().unwrap().len(), 0, "на B — ничего");
+        assert_eq!(count(&stats.sent), 2);
+        assert_eq!(log_lines(&paths, "не найден"), 1);
+        let log = std::fs::read_to_string(paths.log()).unwrap();
+        assert!(!log.contains(&tok_env), "{log}");
+    }
+
+    /// Решение контроллера M9.1: несовпадение сервера сессии с сервером настроек — строка в
+    /// журнал одна; настройки поправили (поиск нашёл другой адрес) — снова строка.
+    #[test]
+    fn mismatch_logged_again_after_settings_change() {
+        let home = tmp("proxy-record-mismatch");
+        let stats = Arc::new(RecordStats::default());
+        let found = Arc::new(Mutex::new("http://a.invalid".to_string()));
+        let f2 = Arc::clone(&found);
+        let connect: Connect = Box::new(move |_: &Path, _: Option<&str>| {
+            let mut client = Client::new(&f2.lock().unwrap(), "zam_test_token", None);
+            client.set_retry(Retry::Off);
+            Ok(Target {
+                client,
+                solution: None,
+            })
+        });
+        let servers = Servers {
+            connect,
+            env_url: None,
+        };
+        let paths = ProxyPaths::new(&home);
+        let mut r = Recorder::new(
+            paths.clone(),
+            home.clone(),
+            fast(),
+            Arc::clone(&stats),
+            servers,
+        );
+        let root = Path::new("/srv/app");
+        let want = Some("http://b.invalid");
+        let body = json!({});
+        for _ in 0..2 {
+            assert!(matches!(
+                r.post(root, want, true, "/x", &body),
+                Sent::Mismatch
+            ));
+        }
+        assert_eq!(log_lines(&paths, "не сервер настроек"), 1);
+        // срок найденного вышел, настройки поправили: другой адрес — строка снова
+        *found.lock().unwrap() = "http://c.invalid".to_string();
+        let later = Instant::now() + TARGET_TTL + Duration::from_secs(1);
+        assert!(r.target(root, want, later).is_ok());
+        assert!(matches!(
+            r.post(root, want, true, "/x", &body),
+            Sent::Mismatch
+        ));
+        assert_eq!(log_lines(&paths, "не сервер настроек"), 2);
+    }
+
+    /// Решение контроллера M9.1: файл спула, записанный вне потока записи (прежний `serve` при
+    /// закрытии), досылается без перезапуска — пересмотром каталога; строка без `\n` в конце —
+    /// её ещё пишут — ждёт, пока её не допишут.
+    #[test]
+    fn foreign_spool_file_resent_without_restart() {
+        let home = tmp("proxy-record-rescan");
+        let (url, seen) = stub(Arc::new(accept_all));
+        let opts = RecorderOpts {
+            rescan_every: Duration::from_millis(50),
+            ..fast()
+        };
+        let (tx, h, stats, paths) = recorder_with(&home, &url, opts);
+        // поток записи уже открыл спул (иначе файлы ниже прочитал бы запуск)
+        tx.send(rec("sess-live-fx", 1, "a")).unwrap();
+        wait("поток записи работает", || {
+            count(&stats.sent) == 1
+        });
+        let hex = hex16("codex", "sess-old-fx");
+        let line_of = |seq: u64| {
+            let st = step(seq, "a");
+            serde_json::to_string(&SpoolStepOut {
+                t: unix_now(),
+                session_id: "sess-old-fx",
+                agent: "codex",
+                root: "/srv/app",
+                solution: Some("0b3c2a8e-6f1d-4c5e-9a7b-1d2e3f405162"),
+                server: Some(url.as_str()),
+                step: &st,
+            })
+            .unwrap()
+        };
+        let (l1, l2) = (line_of(1), line_of(2));
+        let (head, tail) = l2.split_at(l2.len() / 2);
+        std::fs::create_dir_all(paths.spool_dir()).unwrap();
+        let file = paths.spool_dir().join(format!("{hex}.jsonl"));
+        std::fs::write(&file, format!("{l1}\n{head}")).unwrap();
+        let usage = serde_json::to_string(&SpoolUsage {
+            t: unix_now(),
+            server: Some(url.clone()),
+            batch: UsageBatch {
+                rows: vec![usage_row(&step(1, ""))],
+                batch_id: Some("b-old-fx".to_string()),
+            },
+        })
+        .unwrap();
+        std::fs::write(paths.spool_dir().join("usage.jsonl"), format!("{usage}\n")).unwrap();
+        let steps_path = "/api/v1/sessions/sess-old-fx/steps";
+        wait(
+            "первая строка и расход досланы",
+            || {
+                seqs(&posts(&seen, steps_path)) == vec![1]
+                    && posts(&seen, "/api/v1/usage/models").len() == 1
+            },
+        );
+        wait(
+            "досланное убрано, хвост ждёт",
+            || std::fs::read_to_string(&file).is_ok_and(|t| t == head),
+        );
+        assert_eq!(seqs(&posts(&seen, steps_path)), vec![1]);
+        // строку дописали — досылается без перезапуска
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&file)
+            .unwrap();
+        writeln!(f, "{tail}").unwrap();
+        drop(f);
+        wait("дописанная строка дослана", || {
+            seqs(&posts(&seen, steps_path)) == vec![1, 2]
+        });
+        wait("спул пуст", || spool_files(&paths).is_empty());
+        drop(tx);
+        h.join().unwrap();
+        assert_eq!(count(&stats.sent), 4);
+        assert_eq!(count(&stats.dropped), 0);
+    }
+
+    /// Решение контроллера M9.1: у сессии на диске файл спула, которого нет в оглавлении, — её
+    /// новый шаг дописывается туда, номера уходят по порядку (без пересмотра каталога).
+    #[test]
+    fn live_step_joins_foreign_spool_file() {
+        let home = tmp("proxy-record-adopt");
+        let (url, seen) = stub(Arc::new(accept_all));
+        let opts = RecorderOpts {
+            rescan_every: Duration::from_secs(3600),
+            ..fast()
+        };
+        let (tx, h, stats, paths) = recorder_with(&home, &url, opts);
+        tx.send(rec("sess-live-fx", 1, "a")).unwrap();
+        wait("поток записи работает", || {
+            count(&stats.sent) == 1
+        });
+        let st = step(1, "a");
+        let line = serde_json::to_string(&SpoolStepOut {
+            t: unix_now(),
+            session_id: "sess-join-fx",
+            agent: "codex",
+            root: "/srv/app",
+            solution: Some("0b3c2a8e-6f1d-4c5e-9a7b-1d2e3f405162"),
+            server: Some(url.as_str()),
+            step: &st,
+        })
+        .unwrap();
+        let hex = hex16("codex", "sess-join-fx");
+        std::fs::create_dir_all(paths.spool_dir()).unwrap();
+        std::fs::write(
+            paths.spool_dir().join(format!("{hex}.jsonl")),
+            format!("{line}\n"),
+        )
+        .unwrap();
+        tx.send(rec("sess-join-fx", 2, "b")).unwrap();
+        let steps_path = "/api/v1/sessions/sess-join-fx/steps";
+        wait("оба шага досланы", || {
+            seqs(&posts(&seen, steps_path)).len() == 2
+        });
+        assert_eq!(seqs(&posts(&seen, steps_path)), vec![1, 2]);
+        wait("спул пуст", || spool_files(&paths).is_empty());
+        drop(tx);
+        h.join().unwrap();
+        assert_eq!(count(&stats.sent), 3);
+    }
+
     /// §5.3: расход суммируется по (день, агент, модель, класс); сервер для домашнего каталога не
     /// найден — пачка отброшена (`dropped` — в строках), строка в журнал одна.
     #[test]
     fn usage_aggregated_by_key() {
         let home = tmp("proxy-record-agg");
         let stats = Arc::new(RecordStats::default());
-        let connect: Connect = Box::new(|_: &Path| Err("не задан адрес сервера".to_string()));
+        let connect: Connect =
+            Box::new(|_: &Path, _: Option<&str>| Err("не задан адрес сервера".to_string()));
+        let servers = Servers {
+            connect,
+            env_url: None,
+        };
         let mut r = Recorder::new(
             ProxyPaths::new(&home),
             home.clone(),
             RecorderOpts::default(),
             Arc::clone(&stats),
-            connect,
+            servers,
         );
         let now = Instant::now();
         let row = usage_row(&step(1, "вопрос"));
