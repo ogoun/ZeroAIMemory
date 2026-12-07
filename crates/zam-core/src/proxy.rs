@@ -3,6 +3,11 @@
 //! типы у посредника (`zam-cli`), сервера (`zam-server`) и хранилища (`zam-store`): проводные имена
 //! полей и значений — часть API (`POST /sessions/{id}/steps`, `POST /usage/models`,
 //! `GET /proxy/settings`), их только добавляют, не переименовывают.
+//!
+//! **Прямая совместимость** (спул `spool/<hex16>.jsonl` прежней версии `zam`, старый клиент с
+//! новым сервером): новые поля [`Step`], [`Call`], [`Usage`], [`StepsBatch`], [`UsageRow`] и
+//! [`UsageBatch`] добавляются только как `Option` или с `#[serde(default)]`; незнакомые поля при
+//! разборе пропускаются, `deny_unknown_fields` не ставить.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -154,8 +159,9 @@ impl<'de> Deserialize<'de> for RequestClass {
 }
 
 /// Единый расход токенов одного запроса или суммы запросов (§7.4). Поля, которых нет у
-/// провайдера, равны 0.
+/// провайдера, равны 0; при разборе отсутствующее поле — тоже 0.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Usage {
     /// Свежий вход; у OpenAI Responses и Chat Completions — `input` минус `cached`.
     pub input_fresh: u64,
@@ -446,6 +452,45 @@ mod tests {
         assert_eq!(v["class"], "main");
         assert_eq!(v["mode"], "normal");
         assert_eq!(serde_json::from_value::<Step>(v).unwrap(), step);
+    }
+
+    #[test]
+    fn step_unknown_fields_ignored() {
+        // шаг будущей версии: лишние поля у шага, вызова и расхода, в `usage` — не все поля
+        let json = r#"{"seq": 1, "agent": "codex", "class": "main", "sub_id": null,
+            "turn_key": null, "mode": "normal", "model": null,
+            "started_at": "2026-12-07T10:00:00Z", "ms": 5, "status": 200, "partial": false,
+            "prompt": null, "answer": null, "history_reset": false, "quota": {},
+            "calls": [{"name": "shell", "args": "{}", "result_head": "", "result_tail": "",
+                "result_len": 0, "result_sha16": "", "is_error": false, "future_call": 1}],
+            "usage": {"output": 3, "future_usage": 9}, "future_field": [1, 2]}"#;
+        let step: Step = serde_json::from_str(json).unwrap();
+        assert_eq!(step.seq, 1);
+        assert_eq!(step.calls.len(), 1);
+        assert_eq!(
+            step.usage,
+            Usage {
+                output: 3,
+                ..Usage::default()
+            }
+        );
+    }
+
+    #[test]
+    fn usage_missing_fields_are_zero() {
+        let u: Usage = serde_json::from_str(r#"{"input_fresh": 10, "output": 2}"#).unwrap();
+        assert_eq!(
+            u,
+            Usage {
+                input_fresh: 10,
+                output: 2,
+                ..Usage::default()
+            }
+        );
+        assert_eq!(
+            serde_json::from_str::<Usage>("{}").unwrap(),
+            Usage::default()
+        );
     }
 
     #[test]
