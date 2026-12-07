@@ -1,14 +1,17 @@
 //! Шаги сессий посредника памяти, расход моделей по дням и квота агентов (M9.1 §8.3, задача 7):
-//! повтор пачки и занятый номер, суммы дня, группа «сессия», последняя квота, уборка шагов вместе
-//! с сессией.
+//! проверка пачки, повтор пачки и занятый номер, пределы текстов, решение сессии, суммы дня и
+//! ключ пачки расхода, группа «сессия», последняя квота, уборка шагов вместе с сессией.
 use std::path::PathBuf;
 
 use jiff::{SignedDuration, Timestamp};
 use zam_core::Id;
-use zam_core::proxy::{Call, ProxyMode, Quota, RequestClass, Step, StepsBatch, Usage};
+use zam_core::proxy::{
+    Call, ProxyMode, Quota, RequestClass, Step, StepsBatch, Usage, UsageBatch, UsageRow, limits,
+};
 use zam_store::{
-    DataDir, SessionTouch, StepsInsert, StoreError, UsageGroup, UsageQuery, gc_sessions,
-    get_session, insert_steps, list_steps, quotas, touch_session, usage_models,
+    DataDir, SessionTouch, StepsInsert, StoreError, UsageGroup, UsageInsert, UsageQuery,
+    add_usage_rows, check_steps, gc_sessions, get_session, insert_steps, list_steps, quotas,
+    touch_session, usage_models,
 };
 
 fn datadir(name: &str) -> DataDir {
@@ -446,4 +449,258 @@ async fn gc_deletes_steps() {
         .unwrap();
     assert_eq!(day[0].requests, 1);
     assert_eq!(quotas(&db).await.unwrap().len(), 1);
+}
+
+/// Раунд исправлений 1 (решение контроллера M9.1): свободный номер — новый шаг. Два одинаковых по
+/// полям шага одной секунды (быстрые повторы 5xx у Codex) с номерами 5 и 6 — оба записаны; повтор
+/// пачки — повторы. Двойники на занятых номерах — оба с новыми номерами (номер, записанный этой
+/// же пачкой, повтором не считается), повтор такой пачки — тоже повторы.
+#[tokio::test]
+async fn insert_same_second_twins_accepted() {
+    let (_dd, db) = db("twins").await;
+    session(&db, "s1", None).await;
+    let twin = |seq: u64| {
+        let mut s = step(seq, "2026-12-07T10:00:00Z", 0);
+        s.status = 529;
+        s.usage = Usage::default();
+        s
+    };
+    let b = batch(vec![twin(5), twin(6)]);
+    let r = insert_steps(&db, "s1", None, &b).await.unwrap();
+    assert_eq!((r.accepted, r.duplicates, r.renumbered), (2, 0, 0));
+    let r = insert_steps(&db, "s1", None, &b).await.unwrap();
+    assert_eq!((r.accepted, r.duplicates, r.renumbered), (0, 2, 0));
+    // номера 5 и 6 заняты прежними шагами, двойники — другой секунды
+    let later = |seq: u64| {
+        let mut s = twin(seq);
+        s.started_at = "2026-12-07T10:00:07Z".into();
+        s
+    };
+    let b = batch(vec![later(5), later(6)]);
+    let r = insert_steps(&db, "s1", None, &b).await.unwrap();
+    assert_eq!((r.accepted, r.duplicates, r.renumbered), (2, 0, 2));
+    let r = insert_steps(&db, "s1", None, &b).await.unwrap();
+    assert_eq!((r.accepted, r.duplicates, r.renumbered), (0, 2, 0));
+    let steps = list_steps(&db, "s1", 0, 100).await.unwrap();
+    assert_eq!(
+        steps.iter().map(|s| s.seq).collect::<Vec<_>>(),
+        [5, 6, 7, 8]
+    );
+    let day = usage_models(&db, &window("2026-12-07", UsageGroup::Day))
+        .await
+        .unwrap();
+    assert_eq!((day[0].requests, day[0].errors), (4, 4));
+}
+
+/// Проверка пачки до записи (решение контроллера M9.1): `seq = 0`, больше 64 шагов, пустой агент,
+/// неверный момент — 400 ([`StoreError::BadInput`]), шаги не пишутся.
+#[tokio::test]
+async fn check_steps_rejects() {
+    let (_dd, db) = db("check").await;
+    session(&db, "s1", None).await;
+    assert!(check_steps(&batch(vec![step(1, "2026-12-07T10:00:00Z", 1)])).is_ok());
+    let mut no_agent = step(2, "2026-12-07T10:00:00Z", 1);
+    no_agent.agent = " ".into();
+    let many: Vec<Step> = (1..=65)
+        .map(|i| step(i, "2026-12-07T10:00:00Z", 1))
+        .collect();
+    for bad in [
+        batch(vec![step(0, "2026-12-07T10:00:00Z", 1)]),
+        batch(many),
+        batch(vec![no_agent]),
+        batch(vec![step(3, "вчера", 1)]),
+    ] {
+        assert!(
+            matches!(check_steps(&bad), Err(StoreError::BadInput(_))),
+            "{:?}",
+            bad.steps.first().map(|s| s.seq)
+        );
+        assert!(matches!(
+            insert_steps(&db, "s1", None, &bad).await,
+            Err(StoreError::BadInput(_))
+        ));
+    }
+    assert!(list_steps(&db, "s1", 0, 100).await.unwrap().is_empty());
+}
+
+/// Пределы текстов на сервере (решение контроллера M9.1): `prompt` 100 КиБ хранится не длиннее
+/// `PROMPT_MAX`, `answer`, аргументы и начало результата — свои пределы с начала, конец
+/// результата — с конца; режется по границе символа. Повтор той же пачки — повтор.
+#[tokio::test]
+async fn insert_truncates_texts() {
+    let (_dd, db) = db("limits").await;
+    session(&db, "s1", None).await;
+    let mut s = step(1, "2026-12-07T10:00:00Z", 1);
+    s.prompt = Some("ж".repeat(51_200));
+    s.answer = Some(format!("a{}", "я".repeat(20_000)));
+    s.calls[0].args = format!("b{}", "ё".repeat(2_000));
+    s.calls[0].result_head = "h".repeat(3_000);
+    s.calls[0].result_tail = format!("{}end", "щ".repeat(1_500));
+    let b = batch(vec![s]);
+    assert_eq!(b.steps[0].prompt.as_ref().unwrap().len(), 100 * 1024);
+    insert_steps(&db, "s1", None, &b).await.unwrap();
+    let got = &list_steps(&db, "s1", 0, 10).await.unwrap()[0];
+    let prompt = got.prompt.as_deref().unwrap();
+    assert_eq!(prompt.len(), limits::PROMPT_MAX);
+    assert!(prompt.chars().all(|c| c == 'ж'));
+    let answer = got.answer.as_deref().unwrap();
+    assert!(answer.len() <= limits::ANSWER_MAX && answer.len() > limits::ANSWER_MAX - 2);
+    assert!(answer.starts_with('a'));
+    let c = &got.calls[0];
+    assert!(c.args.len() <= limits::ARGS_MAX && c.args.len() > limits::ARGS_MAX - 2);
+    assert!(c.args.starts_with('b'));
+    assert_eq!(c.result_head.len(), limits::RESULT_EDGE);
+    assert!(c.result_tail.len() <= limits::RESULT_EDGE);
+    assert!(c.result_tail.len() > limits::RESULT_EDGE - 2);
+    assert!(c.result_tail.ends_with("end"));
+    let r = insert_steps(&db, "s1", None, &b).await.unwrap();
+    assert_eq!((r.accepted, r.duplicates), (0, 1));
+}
+
+/// Решение сессии (решение контроллера M9.1): сессия без решения получает решение пачки, пачка
+/// без решения пишется в решение сессии, другое решение — [`StoreError::Conflict`] без записи.
+#[tokio::test]
+async fn session_solution_bound() {
+    let (_dd, db) = db("bind").await;
+    let g = "0b3c2a8e-6f1d-4c5e-9a7b-1d2e3f405162";
+    let other = "0b3c2a8e-6f1d-4c5e-9a7b-1d2e3f405163";
+    session(&db, "s1", None).await;
+    insert_steps(
+        &db,
+        "s1",
+        Some(g),
+        &batch(vec![step(1, "2026-12-07T10:00:00Z", 1)]),
+    )
+    .await
+    .unwrap();
+    let s = get_session(&db, "s1").await.unwrap().unwrap();
+    assert_eq!(s.solution_guid.as_deref(), Some(g));
+    insert_steps(
+        &db,
+        "s1",
+        None,
+        &batch(vec![step(2, "2026-12-07T10:00:05Z", 1)]),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        insert_steps(
+            &db,
+            "s1",
+            Some(other),
+            &batch(vec![step(3, "2026-12-07T10:00:09Z", 1)]),
+        )
+        .await,
+        Err(StoreError::Conflict(_))
+    ));
+    assert_eq!(list_steps(&db, "s1", 0, 10).await.unwrap().len(), 2);
+    let sol = usage_models(&db, &window("2026-12-07", UsageGroup::Solution))
+        .await
+        .unwrap();
+    assert_eq!(sol.len(), 1, "{sol:?}");
+    assert_eq!((sol[0].key.as_str(), sol[0].requests), (g, 2));
+}
+
+/// Строка расхода «вне проекта» дня `day` агента `codex`.
+fn usage_row(day: &str) -> UsageRow {
+    UsageRow {
+        day: day.into(),
+        agent: "codex".into(),
+        model: "gpt-5".into(),
+        class: RequestClass::Auxiliary,
+        requests: 2,
+        errors: 1,
+        usage: Usage {
+            output: 10,
+            ..Usage::default()
+        },
+    }
+}
+
+/// Ключ пачки расхода (решение контроллера M9.1): повтор пачки с тем же `batch_id` — `{accepted:
+/// 0, duplicate: true}`, суммы не меняются; без ключа каждая пачка прибавляется; ключ старше 7
+/// дней удаляется при приёме следующей пачки и снова принимается; пустой ключ — 400.
+#[tokio::test]
+async fn usage_batch_retry_not_doubled() {
+    let (_dd, db) = db("usage-batch").await;
+    let keyed = UsageBatch {
+        rows: vec![usage_row("2026-12-01")],
+        batch_id: Some("b-1".into()),
+    };
+    assert_eq!(
+        add_usage_rows(&db, &keyed).await.unwrap(),
+        UsageInsert {
+            accepted: 1,
+            duplicate: false
+        }
+    );
+    assert_eq!(
+        add_usage_rows(&db, &keyed).await.unwrap(),
+        UsageInsert {
+            accepted: 0,
+            duplicate: true
+        }
+    );
+    let day = |d: &'static str| {
+        let db = db.clone();
+        async move {
+            let rows = usage_models(&db, &window(d, UsageGroup::Day))
+                .await
+                .unwrap();
+            rows.iter()
+                .map(|a| (a.requests, a.errors, a.usage.output))
+                .collect::<Vec<_>>()
+        }
+    };
+    assert_eq!(day("2026-12-01").await, [(2, 1, 10)]);
+    // без ключа — прибавляется каждый раз
+    let plain = UsageBatch {
+        rows: vec![usage_row("2026-12-02")],
+        batch_id: None,
+    };
+    for _ in 0..2 {
+        let r = add_usage_rows(&db, &plain).await.unwrap();
+        assert_eq!((r.accepted, r.duplicate), (1, false));
+    }
+    assert_eq!(day("2026-12-02").await, [(4, 2, 20)]);
+    // ключ старше 7 дней уходит при приёме следующей пачки
+    db.write(|t| {
+        t.execute(
+            "INSERT INTO usage_batches (id, at) VALUES ('old', '2026-01-01T00:00:00.000000Z')",
+            [],
+        )?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let next = UsageBatch {
+        rows: vec![usage_row("2026-12-03")],
+        batch_id: Some("b-2".into()),
+    };
+    add_usage_rows(&db, &next).await.unwrap();
+    let keys: Vec<String> = db
+        .read(|c| {
+            let mut st = c.prepare("SELECT id FROM usage_batches ORDER BY id")?;
+            let rows = st.query_map([], |r| r.get(0))?;
+            Ok(rows.collect::<Result<_, _>>()?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(keys, ["b-1", "b-2"]);
+    let again = UsageBatch {
+        rows: vec![usage_row("2026-12-03")],
+        batch_id: Some("old".into()),
+    };
+    assert!(!add_usage_rows(&db, &again).await.unwrap().duplicate);
+    for bad in ["", "  ", "a\u{7}b"] {
+        let b = UsageBatch {
+            rows: vec![usage_row("2026-12-04")],
+            batch_id: Some(bad.into()),
+        };
+        assert!(matches!(
+            add_usage_rows(&db, &b).await,
+            Err(StoreError::BadInput(_))
+        ));
+    }
+    assert!(day("2026-12-04").await.is_empty());
 }

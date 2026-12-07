@@ -15,7 +15,8 @@
 //! (`zam_migrations`), открытие без изменений и сверка схемы с эталоном ([`inspect`]; M7.4),
 //! сборщик мусора блобов и замок блобов пользователя ([`blob_gc`]; M7.4), очистка истории
 //! администратором ([`purge`]; M8.2), шаги сессий посредника памяти, расход моделей по дням и
-//! квота агентов (`session_steps`, `model_usage_daily`, `agent_quota`, [`proxy_steps`]; M9.1).
+//! квота агентов (`session_steps`, `model_usage_daily`, `usage_batches`, `agent_quota`,
+//! [`proxy_steps`]; M9.1).
 
 pub mod access;
 pub mod archive;
@@ -179,8 +180,8 @@ pub use nodes::{
 pub use nodes::{apply_ops, apply_ops_tracking, patch_note_prepared, patch_replayed};
 pub use paths::{NodePath, path_ancestors};
 pub use proxy_steps::{
-    StepsInsert, UsageAgg, UsageGroup, UsageQuery, add_usage_rows, insert_steps, list_steps,
-    quotas, usage_models,
+    StepsInsert, UsageAgg, UsageGroup, UsageInsert, UsageQuery, add_usage_rows, check_steps,
+    insert_steps, list_steps, quotas, usage_models,
 };
 pub use purge::{
     PURGE_AUDIT_ACTION, PURGE_BATCH_ROWS, PurgeCond, PurgeCounts, PurgeKind, purge, purge_audit,

@@ -8,37 +8,45 @@
 //!   шага, агенту, модели (нет — `''`), классу и решению (`''` — «вне проекта»): шаги пишут их в
 //!   той же транзакции ([`insert_steps`]), строки сессий вне проектов — [`add_usage_rows`];
 //!   чтение по группам — [`usage_models`];
+//! - `usage_batches` — ключи `batch_id` принятых пачек расхода (7 дней, [`add_usage_rows`]);
 //! - `agent_quota` — последнее наблюдение квоты по агенту ([`quotas`]).
 //!
-//! **Время.** `started_at` шага — момент RFC 3339 (иначе [`StoreError::BadInput`]); хранится в
-//! формате [`crate::time`] (UTC, шесть знаков долей) — как все `*_at` базы; день — дата UTC
-//! **[решение исполнителя M9.1]**: порядок строк — хронологический, окно `group = session` берёт
-//! индекс.
+//! **Проверка пачки** — [`check_steps`], до записи и до регистрации сессии (сервер): до
+//! [`limits::BATCH_MAX`] шагов, `seq` от 1, имена, `started_at` — момент RFC 3339; иначе
+//! [`StoreError::BadInput`], пачка не пишется.
 //!
-//! **Повтор и занятый номер** ([`insert_steps`]) — по порядку для каждого шага пачки:
-//! 1. в сессии уже есть **тот же шаг** — повтор (`duplicates`), не пишется: посредник шлёт пачку
-//!    снова, если ответ сервера не дошёл. Тот же — совпадают `started_at`, агент, класс, режим,
-//!    субагент, ключ хода, модель, длительность, код ответа, признаки `partial` и
-//!    `history_reset` и шесть полей расхода; номер не сравнивается;
-//! 2. номер свободен — шаг пишется со своим `seq`;
-//! 3. номер занят другим шагом — шаг пишется с `seq = max(seq сессии) + 1` (`renumbered`; входят
-//!    и в `accepted`) **[решение контроллера M9.1]**: после сбоя состояния сессии посредник
-//!    начинает номера заново, при перезапуске пишут два процесса посредника, и отбросить такой шаг
-//!    как повтор значило бы молча его потерять.
+//! **Время.** `started_at` хранится в формате [`crate::time`] (UTC, шесть знаков долей) — как все
+//! `*_at` базы; день — дата UTC **[решение исполнителя M9.1]**: порядок строк — хронологический,
+//! окно `group = session` берёт индекс.
 //!
-//! Правило контроллера называет повтором занятый номер с тем же `started_at`; здесь повтор
-//! узнаётся по шагу целиком и по всей сессии **[решение исполнителя M9.1]**: посредник пишет
-//! `started_at` с точностью до секунды, и два разных запроса одной секунды с одним номером (два
-//! процесса) иначе слились бы, а повтор пачки с перенумерованным шагом (его номер так и занят
-//! прежним шагом) записал бы его второй раз и удвоил расход дня.
+//! **Тексты** (`prompt`, `answer`, аргументы и края результата вызовов) обрезаются по границе
+//! символа до пределов [`limits`] **[решение контроллера M9.1]**: посредник режет их сам, но
+//! сервер не полагается на клиента. Секреты маскирует сервер до вызова [`insert_steps`].
+//!
+//! **Повтор и занятый номер** ([`insert_steps`]) — по порядку для каждого шага пачки
+//! **[решение контроллера M9.1]**:
+//! 1. номер свободен — новый шаг, пишется со своим `seq`. Два разных шага одной секунды с равными
+//!    полями (быстрые повторы 5xx у Codex; `started_at` посредника — до секунды) не сливаются;
+//! 2. номер занят, а в сессии есть **тот же шаг**, записанный не этой пачкой, — повтор
+//!    (`duplicates`), не пишется: посредник шлёт пачку снова, если ответ сервера не дошёл. Тот же
+//!    — совпадают все поля, кроме номера: принятый шаг лежит на своём номере или перенумерован
+//!    из-за занятого, а удаляются шаги только вместе с сессией;
+//! 3. номер занят другим шагом — шаг пишется со следующим номером сессии (`renumbered`; входят и в
+//!    `accepted`): после сбоя состояния посредник начинает номера заново, при перезапуске пишут
+//!    два его процесса, и отбросить такой шаг значило бы молча его потерять. Следующий номер —
+//!    после наибольшего из записанных и из номеров пачки: шаг не занимает номер шага той же пачки.
 //!
 //! Расход дня и квота — только у записанных шагов: повтор не считается.
+//!
+//! **Решение сессии** **[решение контроллера M9.1]**: сессия без решения получает решение пачки
+//! (иначе шаги проекта лежали бы в сессии «без проекта» и их читал бы токен любой области); у
+//! сессии другое решение — [`StoreError::Conflict`] (409), пачка не пишется.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use jiff::civil::Date;
 use jiff::tz::TimeZone;
-use jiff::{Span, Timestamp};
+use jiff::{SignedDuration, Span, Timestamp};
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -52,6 +60,10 @@ use crate::{Db, StoreError};
 
 /// Предел имени агента, модели и класса запроса, символов (как у полей сессии).
 pub const NAME_MAX_CHARS: usize = 128;
+/// Предел ключа пачки расхода `batch_id`, символов.
+pub const BATCH_ID_MAX_CHARS: usize = 128;
+/// Сколько дней помнится ключ пачки расхода (`usage_batches`).
+pub const USAGE_BATCH_TTL_DAYS: i64 = 7;
 
 /// Итог [`insert_steps`]; в JSON — ответ `POST /sessions/{id}/steps`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
@@ -62,6 +74,15 @@ pub struct StepsInsert {
     pub duplicates: u64,
     /// Записано с новым номером: свой номер был занят другим шагом (входят в `accepted`).
     pub renumbered: u64,
+}
+
+/// Итог [`add_usage_rows`]; в JSON — ответ `POST /usage/models`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct UsageInsert {
+    /// Прибавлено строк.
+    pub accepted: u64,
+    /// Пачка с этим `batch_id` уже принята: суммы не менялись.
+    pub duplicate: bool,
 }
 
 /// Группа сумм [`usage_models`]: `day` | `model` | `solution` | `session`.
@@ -152,20 +173,35 @@ fn parse_day(what: &str, s: &str) -> Result<Date, StoreError> {
     }
 }
 
-/// Шаг, приведённый к виду хранения.
-struct Prepared {
-    /// `started_at` в формате [`crate::time`].
-    started_at: String,
-    /// День UTC начала шага.
-    day: String,
-    calls: String,
-    quota: String,
+/// Начало `s` не длиннее `max` байт по границе символа.
+fn cut_head(s: &mut String, max: usize) {
+    if s.len() > max {
+        let mut i = max;
+        while !s.is_char_boundary(i) {
+            i -= 1;
+        }
+        s.truncate(i);
+    }
 }
 
-/// Проверка шага `i` пачки и вид хранения.
-fn prepare(i: usize, s: &Step) -> Result<Prepared, StoreError> {
+/// Конец `s` не длиннее `max` байт по границе символа.
+fn cut_tail(s: &mut String, max: usize) {
+    if s.len() > max {
+        let mut i = s.len() - max;
+        while !s.is_char_boundary(i) {
+            i += 1;
+        }
+        s.drain(..i);
+    }
+}
+
+/// Проверка шага `i` пачки (модуль): момент начала.
+fn check_step(i: usize, s: &Step) -> Result<Timestamp, StoreError> {
     let bad = |m: &str| StoreError::BadInput(format!("steps[{i}].{m}"));
-    i64::try_from(s.seq).map_err(|_| bad("seq: до 2^63 − 1"))?;
+    // [решение контроллера M9.1] номера шагов — с 1: 0 посредник не выдаёт
+    if s.seq == 0 || i64::try_from(s.seq).is_err() {
+        return Err(bad("seq: от 1 до 2^63 − 1"));
+    }
     check_name(&format!("steps[{i}].agent"), &s.agent, false)?;
     check_name(&format!("steps[{i}].class"), s.class.as_str(), false)?;
     check_name(
@@ -173,29 +209,77 @@ fn prepare(i: usize, s: &Step) -> Result<Prepared, StoreError> {
         s.model.as_deref().unwrap_or(""),
         true,
     )?;
-    let at: Timestamp = s
-        .started_at
+    s.started_at
         .trim()
         .parse()
-        .map_err(|_| bad("started_at: момент RFC 3339"))?;
-    // [решение контроллера M9.1] `calls` — JSON-массив `Call` как есть: `args` внутри — текст для
-    // чтения (посредник пересобирает аргументы команд и режет их до 2 КиБ), не JSON
+        .map_err(|_| bad("started_at: момент RFC 3339"))
+}
+
+/// Проверка пачки шагов (модуль): до [`limits::BATCH_MAX`] шагов, каждый — `seq` от 1, имена
+/// агента, класса и модели, `started_at` — момент RFC 3339. Иначе [`StoreError::BadInput`].
+/// Сервер зовёт её до регистрации сессии: неверная пачка сессию не создаёт.
+pub fn check_steps(b: &StepsBatch) -> Result<(), StoreError> {
+    if b.steps.len() > limits::BATCH_MAX {
+        return Err(StoreError::BadInput(format!(
+            "steps: до {} шагов в пачке",
+            limits::BATCH_MAX
+        )));
+    }
+    for (i, s) in b.steps.iter().enumerate() {
+        check_step(i, s)?;
+    }
+    Ok(())
+}
+
+/// Шаг, приведённый к виду хранения.
+struct Prepared {
+    /// `started_at` в формате [`crate::time`].
+    started_at: String,
+    /// День UTC начала шага.
+    day: String,
+    /// Тексты, обрезанные по [`limits`].
+    prompt: Option<String>,
+    answer: Option<String>,
+    calls: String,
+    quota: String,
+}
+
+/// Проверка шага `i` пачки и вид хранения: время в UTC, тексты по пределам [`limits`].
+fn prepare(i: usize, s: &Step) -> Result<Prepared, StoreError> {
+    let at = check_step(i, s)?;
+    let cut = |t: &Option<String>, max: usize| {
+        t.clone().map(|mut t| {
+            cut_head(&mut t, max);
+            t
+        })
+    };
+    // [решение контроллера M9.1] пределы текстов — на сервере тоже; `calls` — JSON-массив `Call`:
+    // `args` внутри — текст для чтения (посредник пересобирает аргументы команд), не JSON
+    let mut calls = s.calls.clone();
+    for c in &mut calls {
+        cut_head(&mut c.args, limits::ARGS_MAX);
+        cut_head(&mut c.result_head, limits::RESULT_EDGE);
+        cut_tail(&mut c.result_tail, limits::RESULT_EDGE);
+    }
     let json = |e: serde_json::Error| StoreError::BadInput(format!("steps[{i}]: {e}"));
     Ok(Prepared {
         started_at: fmt_ts(at),
         day: at.to_zoned(TimeZone::UTC).date().to_string(),
-        calls: serde_json::to_string(&s.calls).map_err(json)?,
+        prompt: cut(&s.prompt, limits::PROMPT_MAX),
+        answer: cut(&s.answer, limits::ANSWER_MAX),
+        calls: serde_json::to_string(&calls).map_err(json)?,
         quota: serde_json::to_string(&s.quota).map_err(json)?,
     })
 }
 
-/// Тот же шаг в сессии (правило 1 модуля): номер любого совпавшего шага.
+/// Тот же шаг в сессии (правило 2 модуля): номера всех шагов, у которых совпадают все поля,
+/// кроме номера (тексты — в виде хранения).
 const SAME_STEP_SQL: &str = "SELECT seq FROM session_steps
      WHERE session_id = ?1 AND started_at = ?2 AND agent = ?3 AND class = ?4 AND mode = ?5
        AND sub_id IS ?6 AND turn_key IS ?7 AND model IS ?8 AND ms = ?9 AND status = ?10
        AND partial = ?11 AND history_reset = ?12 AND input_fresh = ?13 AND cache_read = ?14
        AND cache_write_5m = ?15 AND cache_write_1h = ?16 AND output = ?17 AND reasoning = ?18
-     LIMIT 1";
+       AND prompt IS ?19 AND answer IS ?20 AND calls = ?21 AND quota = ?22";
 
 const INSERT_STEP_SQL: &str = "INSERT INTO session_steps (session_id, seq, agent, class, mode,
        sub_id, turn_key, model, prompt, answer, started_at, ms, status, partial, history_reset,
@@ -224,11 +308,11 @@ const QUOTA_SQL: &str = "INSERT INTO agent_quota (agent, at, quota) VALUES (?1, 
      ON CONFLICT (agent) DO UPDATE SET at = excluded.at, quota = excluded.quota
      WHERE excluded.at >= agent_quota.at";
 
-/// Пачка шагов сессии `session_id` (правило повтора и номера — в описании модуля); в той же
-/// транзакции — суммы дня (`model_usage_daily`, решение `solution`, нет — `''`) и квота агента
-/// (последний по `started_at` записанный шаг с непустой квотой). Шагов больше
-/// [`limits::BATCH_MAX`], некорректное поле — [`StoreError::BadInput`]; сессии нет —
-/// [`StoreError::NotFound`].
+/// Пачка шагов сессии `session_id` (проверка, правило повтора и номера, решение сессии — в
+/// описании модуля); в той же транзакции — суммы дня (`model_usage_daily`; решение — `solution`
+/// пачки, нет — решение сессии, нет и его — `''`) и квота агента (последний по `started_at`
+/// записанный шаг с непустой квотой). Некорректная пачка — [`StoreError::BadInput`]; сессии нет
+/// — [`StoreError::NotFound`]; у сессии другое решение — [`StoreError::Conflict`].
 pub async fn insert_steps(
     db: &Db,
     session_id: &str,
@@ -236,14 +320,14 @@ pub async fn insert_steps(
     b: &StepsBatch,
 ) -> Result<StepsInsert, StoreError> {
     check_session_id(session_id)?;
-    if b.steps.len() > limits::BATCH_MAX {
-        return Err(StoreError::BadInput(format!(
-            "steps: до {} шагов в пачке",
-            limits::BATCH_MAX
-        )));
+    check_steps(b)?;
+    let solution = solution
+        .map(str::trim)
+        .filter(|g| !g.is_empty())
+        .map(str::to_string);
+    if let Some(g) = &solution {
+        check_name("solution", g, false)?;
     }
-    let solution = solution.unwrap_or("").to_string();
-    check_name("solution", &solution, true)?;
     let prepared = b
         .steps
         .iter()
@@ -254,30 +338,60 @@ pub async fn insert_steps(
         return Ok(StepsInsert::default());
     }
     let (id, steps) = (session_id.to_string(), b.steps.clone());
-    db.write(move |t| insert_tx(t, &id, &solution, &steps, &prepared))
+    db.write(move |t| insert_tx(t, &id, solution.as_deref(), &steps, &prepared))
         .await
+}
+
+/// Решение шагов сессии `session` (модуль): решение пачки `solution` или сессии; сессия без
+/// решения получает решение пачки.
+fn steps_solution(
+    t: &Transaction,
+    session: &str,
+    solution: Option<&str>,
+) -> Result<String, StoreError> {
+    let current: Option<String> = t
+        .query_row(
+            "SELECT solution_guid FROM sessions WHERE id = ?1",
+            [session],
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or(StoreError::NotFound)?;
+    match (solution, current) {
+        (Some(g), None) => {
+            // [решение контроллера M9.1] сессия без решения получает решение пачки: иначе шаги
+            // проекта лежали бы в сессии «без проекта» и их читал бы токен любой области
+            t.execute(
+                "UPDATE sessions SET solution_guid = ?2 WHERE id = ?1 AND solution_guid IS NULL",
+                params![session, g],
+            )?;
+            Ok(g.to_string())
+        }
+        // [решение контроллера M9.1] сессия уже в другом решении — 409: пачка верна, но
+        // противоречит сессии; молча перенести сессию или записать шаги не в её решение нельзя
+        (Some(g), Some(c)) if g != c => Err(StoreError::Conflict(
+            "solution: сессия уже принадлежит другому решению".into(),
+        )),
+        (Some(g), Some(_)) => Ok(g.to_string()),
+        (None, c) => Ok(c.unwrap_or_default()),
+    }
 }
 
 fn insert_tx(
     t: &Transaction,
     session: &str,
-    solution: &str,
+    solution: Option<&str>,
     steps: &[Step],
     prepared: &[Prepared],
 ) -> Result<StepsInsert, StoreError> {
-    let exists: bool = t.query_row(
-        "SELECT EXISTS (SELECT 1 FROM sessions WHERE id = ?1)",
-        [session],
-        |r| r.get(0),
-    )?;
-    if !exists {
-        return Err(StoreError::NotFound);
-    }
-    let mut max: i64 = t.query_row(
+    let solution = steps_solution(t, session, solution)?;
+    let stored_max: i64 = t.query_row(
         "SELECT coalesce(max(seq), 0) FROM session_steps WHERE session_id = ?1",
         [session],
         |r| r.get(0),
     )?;
+    // следующий номер — после записанных и после номеров пачки (правило 3 модуля)
+    let mut max = steps.iter().map(|s| big(s.seq)).fold(stored_max, i64::max);
     let mut same = t.prepare_cached(SAME_STEP_SQL)?;
     let mut taken = t.prepare_cached(
         "SELECT EXISTS (SELECT 1 FROM session_steps WHERE session_id = ?1 AND seq = ?2)",
@@ -285,43 +399,49 @@ fn insert_tx(
     let mut insert = t.prepare_cached(INSERT_STEP_SQL)?;
     let mut daily = t.prepare_cached(DAILY_SQL)?;
     let mut out = StepsInsert::default();
+    // номера, записанные этой пачкой: её шаги друг другу не повторы
+    let mut written: HashSet<i64> = HashSet::new();
     // агент → (момент, квота) последнего записанного шага пачки с квотой
     let mut quota: BTreeMap<&str, (&str, &str)> = BTreeMap::new();
     for (s, p) in steps.iter().zip(prepared) {
         let u = &s.usage;
-        let found: Option<i64> = same
-            .query_row(
-                params![
-                    session,
-                    p.started_at,
-                    s.agent,
-                    s.class.as_str(),
-                    s.mode.as_str(),
-                    s.sub_id,
-                    s.turn_key,
-                    s.model,
-                    big(s.ms),
-                    i64::from(s.status),
-                    s.partial,
-                    s.history_reset,
-                    big(u.input_fresh),
-                    big(u.cache_read),
-                    big(u.cache_write_5m),
-                    big(u.cache_write_1h),
-                    big(u.output),
-                    big(u.reasoning)
-                ],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if found.is_some() {
-            out.duplicates += 1;
-            continue;
-        }
         let mut seq = big(s.seq);
+        // [решение контроллера M9.1] свободный номер — новый шаг; занятый — повтор, если в сессии
+        // есть тот же шаг не из этой пачки, иначе следующий номер сессии
         if taken.query_row(params![session, seq], |r| r.get::<_, bool>(0))? {
-            // [решение контроллера M9.1] номер занят другим шагом — следующий номер сессии, а
-            // не отказ: иначе шаг молча потерялся бы
+            let twins = same
+                .query_map(
+                    params![
+                        session,
+                        p.started_at,
+                        s.agent,
+                        s.class.as_str(),
+                        s.mode.as_str(),
+                        s.sub_id,
+                        s.turn_key,
+                        s.model,
+                        big(s.ms),
+                        i64::from(s.status),
+                        s.partial,
+                        s.history_reset,
+                        big(u.input_fresh),
+                        big(u.cache_read),
+                        big(u.cache_write_5m),
+                        big(u.cache_write_1h),
+                        big(u.output),
+                        big(u.reasoning),
+                        p.prompt,
+                        p.answer,
+                        p.calls,
+                        p.quota
+                    ],
+                    |r| r.get::<_, i64>(0),
+                )?
+                .collect::<Result<Vec<_>, _>>()?;
+            if twins.iter().any(|x| !written.contains(x)) {
+                out.duplicates += 1;
+                continue;
+            }
             seq = max
                 .checked_add(1)
                 .ok_or_else(|| StoreError::BadInput("seq: номера сессии исчерпаны".into()))?;
@@ -336,8 +456,8 @@ fn insert_tx(
             s.sub_id,
             s.turn_key,
             s.model,
-            s.prompt,
-            s.answer,
+            p.prompt,
+            p.answer,
             p.started_at,
             big(s.ms),
             i64::from(s.status),
@@ -352,6 +472,7 @@ fn insert_tx(
             big(u.output),
             big(u.reasoning)
         ])?;
+        written.insert(seq);
         max = max.max(seq);
         out.accepted += 1;
         daily.execute(params![
@@ -385,19 +506,51 @@ fn insert_tx(
 }
 
 /// Строки расхода сессий «вне проекта» (`POST /usage/models`): прибавляются к суммам дня с
-/// решением `''`. Некорректный день или имя — [`StoreError::BadInput`]. Число принятых строк.
-pub async fn add_usage_rows(db: &Db, b: &UsageBatch) -> Result<u64, StoreError> {
+/// решением `''`. С ключом `batch_id` — один раз **[решение контроллера M9.1]**: ключ уже принят
+/// (повтор пачки после потерянного ответа, досылка спула) — `{accepted: 0, duplicate: true}`,
+/// суммы не меняются; ключи старше [`USAGE_BATCH_TTL_DAYS`] дней удаляются здесь же. Без ключа
+/// каждая пачка прибавляется. Некорректный день, имя или ключ — [`StoreError::BadInput`].
+pub async fn add_usage_rows(db: &Db, b: &UsageBatch) -> Result<UsageInsert, StoreError> {
     for (i, r) in b.rows.iter().enumerate() {
         parse_day(&format!("rows[{i}].day"), &r.day)?;
         check_name(&format!("rows[{i}].agent"), &r.agent, false)?;
         check_name(&format!("rows[{i}].model"), &r.model, true)?;
         check_name(&format!("rows[{i}].class"), r.class.as_str(), false)?;
     }
+    let key = match b.batch_id.as_deref().map(str::trim) {
+        None => None,
+        Some(k)
+            if k.is_empty()
+                || k.chars().count() > BATCH_ID_MAX_CHARS
+                || k.chars().any(char::is_control) =>
+        {
+            return Err(StoreError::BadInput(format!(
+                "batch_id: от 1 до {BATCH_ID_MAX_CHARS} печатных символов"
+            )));
+        }
+        Some(k) => Some(k.to_string()),
+    };
     if b.rows.is_empty() {
-        return Ok(0);
+        return Ok(UsageInsert::default());
     }
+    let now = crate::time::now();
+    let at = fmt_ts(now);
+    let expired = fmt_ts(now - SignedDuration::from_hours(24 * USAGE_BATCH_TTL_DAYS));
     let rows = b.rows.clone();
     db.write(move |t| {
+        t.execute("DELETE FROM usage_batches WHERE at < ?1", [&expired])?;
+        if let Some(k) = &key {
+            let fresh = t.execute(
+                "INSERT OR IGNORE INTO usage_batches (id, at) VALUES (?1, ?2)",
+                params![k, at],
+            )?;
+            if fresh == 0 {
+                return Ok(UsageInsert {
+                    accepted: 0,
+                    duplicate: true,
+                });
+            }
+        }
         let mut st = t.prepare_cached(DAILY_SQL)?;
         for r in &rows {
             let u = &r.usage;
@@ -417,7 +570,10 @@ pub async fn add_usage_rows(db: &Db, b: &UsageBatch) -> Result<u64, StoreError> 
                 big(u.reasoning)
             ])?;
         }
-        Ok(rows.len() as u64)
+        Ok(UsageInsert {
+            accepted: rows.len() as u64,
+            duplicate: false,
+        })
     })
     .await
 }

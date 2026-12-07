@@ -219,8 +219,13 @@ const TABLES_0027: [&str; 7] = [
     "works",
 ];
 
-/// Три таблицы миграции 0028 (M9.1): следующая миграция, в сравнении объектов 0027 не участвуют.
-const TABLES_0028: [&str; 3] = ["agent_quota", "model_usage_daily", "session_steps"];
+/// Четыре таблицы миграции 0028 (M9.1): следующая миграция, в сравнении объектов 0027 не участвуют.
+const TABLES_0028: [&str; 4] = [
+    "agent_quota",
+    "model_usage_daily",
+    "session_steps",
+    "usage_batches",
+];
 
 /// Объекты `sqlite_master` (тип, имя, таблица, SQL без лишних пробелов) по порядку.
 fn master(c: &rusqlite::Connection) -> Vec<(String, String, String, String)> {

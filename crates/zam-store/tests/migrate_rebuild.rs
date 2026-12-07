@@ -1517,10 +1517,15 @@ fn objects_0027(dir: &Path) -> BTreeSet<MasterObject> {
     objs
 }
 
-/// Три таблицы миграции 0028 (M9.1, посредник памяти): только новые, прежние не меняются.
-const TABLES_0028: [&str; 3] = ["agent_quota", "model_usage_daily", "session_steps"];
+/// Четыре таблицы миграции 0028 (M9.1, посредник памяти): только новые, прежние не меняются.
+const TABLES_0028: [&str; 4] = [
+    "agent_quota",
+    "model_usage_daily",
+    "session_steps",
+    "usage_batches",
+];
 
-/// Объекты 0028 — три таблицы, их индексы и автоиндексы — у чистой базы последней схемой; SQL
+/// Объекты 0028 — четыре таблицы, их индексы и автоиндексы — у чистой базы последней схемой; SQL
 /// таблиц — SQL миграции ([`create_in`]).
 fn objects_0028(dir: &Path) -> BTreeSet<MasterObject> {
     let objs: BTreeSet<MasterObject> = fresh_schema(dir, USER_MIGRATIONS)
@@ -1535,10 +1540,12 @@ fn objects_0028(dir: &Path) -> BTreeSet<MasterObject> {
             .unwrap_or_else(|| panic!("нет таблицы {t}"));
         assert_eq!(o.3, create_in(USER_MIGRATIONS[27].sql, t), "{t}");
     }
-    assert!(
-        objs.iter()
-            .any(|o| o.0 == "index" && o.1 == "session_steps_started")
-    );
+    for index in ["session_steps_started", "usage_batches_at"] {
+        assert!(
+            objs.iter().any(|o| o.0 == "index" && o.1 == index),
+            "нет индекса {index}"
+        );
+    }
     objs
 }
 
@@ -1793,7 +1800,7 @@ async fn migrate_0026_from_m6_db() {
     }
     assert!(!counts_after.keys().any(|t| t.ends_with("_new")));
     // схема — как у чистой базы; от прежней отличается только SQL таблицы `entries` и
-    // объектами 0027 (M7.3: семь новых таблиц и их индексы) и 0028 (M9.1: три новые таблицы и
+    // объектами 0027 (M7.3: семь новых таблиц и их индексы) и 0028 (M9.1: четыре новые таблицы и
     // их индексы)
     assert_eq!(objects_after, fresh_schema(&dir, USER_MIGRATIONS));
     let mut added = objects_0027(&dir);
