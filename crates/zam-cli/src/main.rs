@@ -506,6 +506,11 @@ enum Cmd {
         #[command(subcommand)]
         cmd: cmd::code::CodeCmd,
     },
+    /// Посредник памяти между агентами и API модели (127.0.0.1, порт [proxy] port — 7811)
+    Proxy {
+        #[command(subcommand)]
+        cmd: cmd::proxy::ProxyCmd,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2549,6 +2554,7 @@ fn dispatch(c: Cmd) -> Result<(), CliError> {
             cmd: TriggersCmd::Sync { common },
         } => cmd::hook::cache::sync(&cmd::connect(&common)?),
         Cmd::Code { cmd } => cmd::code::run(cmd),
+        Cmd::Proxy { cmd } => cmd::proxy::run(cmd),
         Cmd::Refs {
             cmd:
                 RefsCmd::Check {

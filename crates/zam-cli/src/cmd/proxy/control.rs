@@ -1,0 +1,373 @@
+//! Управление посредником (M9.1 §7.1, §9.1, §10.3): ключ установки, `run.json`, счётчики и
+//! управляющие пути `/_zam/*`.
+//!
+//! - Ключ установки [`ensure_key`] — 32 hex-символа (128 бит, `zam_core::token::random_hex`) в
+//!   `~/.zeroaimemory/proxy/key`; на Unix права `0600`, на Windows — ACL профиля по умолчанию.
+//!   Ключ сравнивается за постоянное время ([`key_matches`]).
+//! - `run.json` ([`RunInfo`]) пишет `serve` после захвата порта; читают надзиратель и
+//!   `zam proxy status` (задачи 10, 11).
+//! - Управляющие пути ([`route`]) — только с заголовком `X-Zam-Proxy-Key`: без него или с чужим
+//!   ключом — 403 на любой путь `/_zam/…`. `GET /_zam/health` — `{"zam":"proxy","version","pid"}`,
+//!   `GET /_zam/status` — счётчики [`Stats`], `POST /_zam/drain` — 202 и закрытие приёма.
+use std::io::{Read, Write};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use super::http::{ReqHead, error_json};
+use super::paths::ProxyPaths;
+use crate::cmd::hook::cache::{private_options, write_atomic};
+
+/// Версия посредника в `/_zam/health` и `run.json`.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Заголовок ключа установки управляющих путей.
+pub const KEY_HEADER: &str = "X-Zam-Proxy-Key";
+/// Префикс управляющих путей.
+pub const PREFIX: &str = "/_zam/";
+/// Длина ключа установки, hex-символов.
+const KEY_LEN: usize = 32;
+/// Предел читаемого `run.json`, байт.
+const RUN_MAX: u64 = 64 * 1024;
+
+/// `run.json`: процесс `serve`, его надзиратель, порт, версия, время запуска (RFC 3339 UTC).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunInfo {
+    pub serve_pid: u32,
+    pub supervisor_pid: Option<u32>,
+    pub port: u16,
+    pub version: String,
+    pub started_at: String,
+}
+
+/// Записать `run.json` атомарно (временный файл рядом и `rename`; каталог создаётся).
+pub fn write_run(p: &ProxyPaths, r: &RunInfo) -> std::io::Result<()> {
+    let mut bytes = serde_json::to_vec_pretty(r).map_err(std::io::Error::other)?;
+    bytes.push(b'\n');
+    write_atomic(&p.run_json(), &bytes)
+}
+
+/// `run.json`; нет файла, он больше 64 КиБ или не разбирается — `None`.
+#[cfg_attr(not(test), expect(dead_code, reason = "потребитель — задачи 10 и 11"))]
+pub fn read_run(p: &ProxyPaths) -> Option<RunInfo> {
+    let text = zam_core::fsx::read_small_text(&p.run_json(), RUN_MAX)?;
+    serde_json::from_str(&text).ok()
+}
+
+/// Ключ установки: есть — прочитать, нет — создать (`random_hex(16)`). Два процесса, создающие
+/// ключ одновременно, получают один и тот же: новый ключ пишется во временный файл и
+/// связывается с `key` жёсткой ссылкой, которая не заменяет существующий файл
+/// **[решение исполнителя M9.1]** (`rename` заменил бы ключ, уже выданный другому процессу).
+/// Файл не из 32 hex-символов — `InvalidData`: молча сменить ключ значило бы отрезать агентов,
+/// в настройках которых записан прежний.
+pub fn ensure_key(p: &ProxyPaths) -> std::io::Result<String> {
+    if let Some(k) = read_key(p)? {
+        return Ok(k);
+    }
+    std::fs::create_dir_all(&p.root)?;
+    let key = zam_core::token::random_hex(KEY_LEN / 2);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    let tmp = p
+        .root
+        .join(format!(".key.{}.{nanos}.tmp", std::process::id()));
+    let linked = (|| {
+        let mut f = private_options().open(&tmp)?;
+        f.write_all(key.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::hard_link(&tmp, p.key())
+    })();
+    let _ = std::fs::remove_file(&tmp);
+    match linked {
+        Ok(()) => Ok(key),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            read_key(p)?.ok_or_else(|| bad_key(p))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Ключ установки из файла: нет файла — `None`; не 32 hex-символа — `InvalidData`.
+fn read_key(p: &ProxyPaths) -> std::io::Result<Option<String>> {
+    let mut text = String::new();
+    match std::fs::File::open(p.key()) {
+        Ok(f) => {
+            f.take(1024)
+                .read_to_string(&mut text)
+                .map_err(|_| bad_key(p))?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    let k = text.trim();
+    if k.len() == KEY_LEN && k.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Ok(Some(k.to_string()))
+    } else {
+        Err(bad_key(p))
+    }
+}
+
+fn bad_key(p: &ProxyPaths) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        format!(
+            "{} повреждён: нужно 32 hex-символа (удалите файл и включите агентов снова: zam proxy \
+             enable)",
+            p.key().display()
+        ),
+    )
+}
+
+/// Равенство байт за постоянное время (длина ключа не секрет: при разной длине — сразу `false`).
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let diff = a.iter().zip(b).fold(0u8, |d, (x, y)| d | (x ^ y));
+    std::hint::black_box(diff) == 0
+}
+
+/// Присланный ключ `sent` (пробелы по краям отброшены) совпадает с ключом установки `key`.
+pub(crate) fn key_matches(sent: Option<&[u8]>, key: &str) -> bool {
+    sent.is_some_and(|s| ct_eq(s.trim_ascii(), key.as_bytes()))
+}
+
+/// Счётчики посредника для `/_zam/status`.
+#[derive(Debug, Default)]
+pub struct Stats {
+    /// Открытые соединения (предел — 256), включая соединение запроса `/_zam/status`.
+    pub active: AtomicUsize,
+    /// Принятые соединения с запуска.
+    pub connections: AtomicU64,
+    /// Соединения сверх предела, получившие 503.
+    pub rejected: AtomicU64,
+    /// Запросы с разобранными заголовками.
+    pub requests: AtomicU64,
+    /// Сбои обработки: неверный запрос (400, 413, 431), обрыв или срок чтения, ответ не
+    /// отправлен. Ответы 403 и 404 — не сбои.
+    pub errors: AtomicU64,
+}
+
+impl Stats {
+    /// Счётчики JSON-объектом.
+    pub fn json(&self) -> Value {
+        json!({
+            "connections": self.active.load(Ordering::SeqCst),
+            "connections_total": self.connections.load(Ordering::Relaxed),
+            "rejected": self.rejected.load(Ordering::Relaxed),
+            "requests": self.requests.load(Ordering::Relaxed),
+            "errors": self.errors.load(Ordering::Relaxed),
+        })
+    }
+}
+
+/// Добавить единицу к счётчику.
+pub(crate) fn bump(c: &AtomicU64) {
+    c.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Сведения процесса для `/_zam/status`.
+pub(crate) struct Info<'a> {
+    pub stats: &'a Stats,
+    pub port: u16,
+    pub started_at: &'a str,
+    pub draining: bool,
+}
+
+/// Ответ управляющего пути.
+#[derive(Debug)]
+pub(crate) struct Reply {
+    pub status: u16,
+    pub body: Value,
+    /// Заголовок `Allow` ответа 405.
+    pub allow: Option<&'static str>,
+    /// После ответа закрыть приём (`/_zam/drain`).
+    pub drain: bool,
+}
+
+impl Reply {
+    fn new(status: u16, body: Value) -> Reply {
+        Reply {
+            status,
+            body,
+            allow: None,
+            drain: false,
+        }
+    }
+}
+
+/// Путь `path` — управляющий (`/_zam/…`).
+pub(crate) fn is_control(path: &str) -> bool {
+    path.starts_with(PREFIX) || path == "/_zam"
+}
+
+/// `{"zam":"proxy","version","pid"}`.
+fn health() -> Value {
+    json!({ "zam": "proxy", "version": VERSION, "pid": std::process::id() })
+}
+
+/// Ответ на управляющий запрос `head` (путь — [`is_control`]): ключ, путь, метод.
+pub(crate) fn route(head: &ReqHead, key: &str, info: &Info) -> Reply {
+    if !key_matches(head.header(KEY_HEADER), key) {
+        return Reply::new(
+            403,
+            error_json(
+                "forbidden",
+                "нужен заголовок X-Zam-Proxy-Key с ключом установки (~/.zeroaimemory/proxy/key)",
+            ),
+        );
+    }
+    let (method, mut reply) = match head.path() {
+        "/_zam/health" => ("GET", Reply::new(200, health())),
+        "/_zam/status" => {
+            let mut v = health();
+            v["port"] = json!(info.port);
+            v["started_at"] = json!(info.started_at);
+            v["draining"] = json!(info.draining);
+            if let (Some(o), Value::Object(s)) = (v.as_object_mut(), info.stats.json()) {
+                o.extend(s);
+            }
+            ("GET", Reply::new(200, v))
+        }
+        "/_zam/drain" => (
+            "POST",
+            Reply::new(202, json!({ "zam": "proxy", "draining": true })),
+        ),
+        _ => {
+            return Reply::new(
+                404,
+                error_json("not_found", "неизвестный управляющий путь посредника"),
+            );
+        }
+    };
+    if head.method != method {
+        return Reply {
+            allow: Some(method),
+            ..Reply::new(
+                405,
+                error_json("method_not_allowed", &format!("нужен метод {method}")),
+            )
+        };
+    }
+    reply.drain = head.path() == "/_zam/drain";
+    reply
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn tmp(name: &str) -> PathBuf {
+        let d = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-tmp/zam-cli")
+            .join(name);
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn head(raw: &str) -> ReqHead {
+        super::super::http::read_head(&mut raw.as_bytes())
+            .unwrap()
+            .unwrap()
+    }
+
+    /// §7.1: ключ создаётся один раз (32 hex-символа) и дальше читается тот же; повреждённый
+    /// файл — ошибка, ключ не подменяется.
+    #[test]
+    fn ensure_key_once_and_stable() {
+        let p = ProxyPaths::new(&tmp("proxy-key"));
+        let k = ensure_key(&p).unwrap();
+        assert_eq!(k.len(), 32);
+        assert!(k.bytes().all(|b| b.is_ascii_hexdigit()), "{k}");
+        assert_eq!(ensure_key(&p).unwrap(), k);
+        assert_eq!(std::fs::read_to_string(p.key()).unwrap(), k);
+        // временных файлов не остаётся
+        let left: Vec<_> = std::fs::read_dir(&p.root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left, vec![std::ffi::OsString::from("key")]);
+        std::fs::write(p.key(), "short").unwrap();
+        let e = ensure_key(&p).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(std::fs::read_to_string(p.key()).unwrap(), "short");
+    }
+
+    /// Ключ: точное совпадение, пробелы по краям допустимы; другой, короче, пустой, без
+    /// заголовка — нет.
+    #[test]
+    fn key_matches_exact() {
+        let key = "0123456789abcdef0123456789abcdef";
+        assert!(key_matches(Some(key.as_bytes()), key));
+        assert!(key_matches(Some(format!(" {key} ").as_bytes()), key));
+        assert!(!key_matches(Some(b"0123456789abcdef0123456789abcdee"), key));
+        assert!(!key_matches(Some(&key.as_bytes()[..31]), key));
+        assert!(!key_matches(Some(b""), key));
+        assert!(!key_matches(None, key));
+    }
+
+    /// §7.1: без ключа — 403 на любой `/_zam/…`; с ключом — health, status, drain по методам;
+    /// неизвестный путь — 404, чужой метод — 405 с `Allow`.
+    #[test]
+    fn control_routes() {
+        let key = "0123456789abcdef0123456789abcdef";
+        let stats = Stats::default();
+        let info = Info {
+            stats: &stats,
+            port: 7811,
+            started_at: "2026-12-07T00:00:00Z",
+            draining: false,
+        };
+        let r = route(&head("GET /_zam/health HTTP/1.1\r\n\r\n"), key, &info);
+        assert_eq!(r.status, 403);
+        let r = route(&head("GET /_zam/nope HTTP/1.1\r\n\r\n"), key, &info);
+        assert_eq!(r.status, 403);
+        let with = |m: &str, path: &str| {
+            route(
+                &head(&format!(
+                    "{m} {path} HTTP/1.1\r\nx-zam-proxy-key: {key}\r\n\r\n"
+                )),
+                key,
+                &info,
+            )
+        };
+        let r = with("GET", "/_zam/health?x=1");
+        assert_eq!(r.status, 200);
+        assert_eq!(r.body["zam"], "proxy");
+        assert_eq!(r.body["version"], VERSION);
+        assert_eq!(r.body["pid"], std::process::id());
+        assert!(!r.drain);
+        let r = with("GET", "/_zam/status");
+        assert_eq!(r.status, 200);
+        assert_eq!(r.body["port"], 7811);
+        assert_eq!(r.body["connections"], 0);
+        assert_eq!(r.body["requests"], 0);
+        assert_eq!(r.body["errors"], 0);
+        let r = with("GET", "/_zam/drain");
+        assert_eq!((r.status, r.allow, r.drain), (405, Some("POST"), false));
+        let r = with("POST", "/_zam/drain");
+        assert_eq!((r.status, r.drain), (202, true));
+        assert_eq!(with("GET", "/_zam/nope").status, 404);
+    }
+
+    /// `run.json`: запись и чтение того же; нет файла — `None`.
+    #[test]
+    fn run_json_roundtrip() {
+        let p = ProxyPaths::new(&tmp("proxy-run"));
+        assert_eq!(read_run(&p), None);
+        let r = RunInfo {
+            serve_pid: 42,
+            supervisor_pid: Some(7),
+            port: 7811,
+            version: VERSION.to_string(),
+            started_at: "2026-12-07T00:00:00Z".to_string(),
+        };
+        write_run(&p, &r).unwrap();
+        assert_eq!(read_run(&p), Some(r));
+    }
+}

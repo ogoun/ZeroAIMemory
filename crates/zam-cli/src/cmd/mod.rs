@@ -17,6 +17,7 @@ pub mod link;
 pub mod log;
 pub mod mcp;
 pub mod note_export;
+pub mod proxy;
 pub mod question;
 pub mod read;
 pub mod refs;

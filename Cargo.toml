@@ -48,6 +48,9 @@ subtle = "2.6"
 cookie = "0.18"
 memory-serve = "2.4"
 ureq = { version = "3", default-features = false, features = ["rustls"] }
+# M9.1: разбор заголовков запроса приёма посредника памяти `zam proxy serve` — MIT OR Apache-2.0,
+# без зависимостей; уже в дереве (1.10.1 через ureq-proto)
+httparse = "1"
 assert_cmd = "2"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 # M5: потоковый разбор XML DOCX/PPTX (zam-docs) — MIT, чистый Rust; >= 0.41 обязательно

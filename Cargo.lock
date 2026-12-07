@@ -8511,7 +8511,9 @@ dependencies = [
  "axum",
  "blake3",
  "clap",
+ "flate2",
  "globset",
+ "httparse",
  "jiff",
  "regex",
  "rpassword",
@@ -8532,6 +8534,7 @@ dependencies = [
  "zam-server",
  "zam-store",
  "zip",
+ "zstd",
 ]
 
 [[package]]

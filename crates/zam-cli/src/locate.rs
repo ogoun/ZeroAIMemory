@@ -281,7 +281,7 @@ fn parse_md_parts(text: &str) -> (Pair, Pair) {
 /// своего; токены — по адресу сервера `[servers."<адрес>"]`. Прежний `token` верхнего уровня
 /// принадлежит `url` верхнего уровня, а без `url` (ключ без адреса) — любому адресу, пока записей
 /// `[servers]` с токеном нет (как в 0.0.13-m6.6). Прочие секции файла (`[hooks]`, `[code]`) читают
-/// свои модули; `[update]` — [`home_update_auto`].
+/// свои модули; `[update]` — [`home_update_auto`], `[proxy]` — [`home_proxy_port`].
 #[derive(serde::Deserialize, Default)]
 struct HomeConfig {
     url: Option<String>,
@@ -384,6 +384,35 @@ struct UpdateSection {
 /// чтение этого ключа, а не команды `zam`.
 pub fn home_update_auto(home: &Path) -> Result<Option<bool>, String> {
     read_home_config::<HomeUpdate>(&home_config_path(home)).map(|c| c.update.auto)
+}
+
+/// Порт посредника памяти по умолчанию (M9.1 §10.3).
+pub const PROXY_PORT_DEFAULT: u16 = 7811;
+
+/// Секция `[proxy]` домашнего конфига (M9.1 §10.3).
+#[derive(serde::Deserialize, Default)]
+struct HomeProxy {
+    #[serde(default)]
+    proxy: ProxySection,
+}
+
+#[derive(serde::Deserialize, Default)]
+struct ProxySection {
+    /// Порт приёма посредника на `127.0.0.1`.
+    port: Option<u16>,
+}
+
+/// `[proxy] port` в `~/.zeroaimemory/config.toml` (M9.1 §10.3): нет файла, секции или ключа —
+/// [`PROXY_PORT_DEFAULT`]; файл не читается или не разбирается (в том числе `port` — не число
+/// 0–65535) — ошибка с путём. Порт 0 — тоже ошибка: адрес посредника записан в настройки агентов
+/// и не может меняться от запуска к запуску **[решение исполнителя M9.1]**.
+pub fn home_proxy_port(home: &Path) -> Result<u16, String> {
+    let path = home_config_path(home);
+    match read_home_config::<HomeProxy>(&path)?.proxy.port {
+        None => Ok(PROXY_PORT_DEFAULT),
+        Some(0) => Err(format!("{}: [proxy] port — от 1 до 65535", path.display())),
+        Some(p) => Ok(p),
+    }
 }
 
 /// Адрес сервера для сравнения и ключа `[servers."<адрес>"]` домашнего конфига (M7 §4.4): без
@@ -1036,6 +1065,27 @@ mod tests {
         let (_, home, cfg) = home_with("upd-broken", "[update\n");
         let e = home_update_auto(&home).unwrap_err();
         assert!(e.contains(&cfg.display().to_string()), "{e}");
+    }
+
+    /// M9.1 §10.3: `[proxy] port` — 7811 без файла, секции или ключа; свой порт; 0 и не порт —
+    /// ошибка с путём; поиск адреса сервера ошибка секции не ломает.
+    #[test]
+    fn home_proxy_port_section() {
+        assert_eq!(home_proxy_port(&tmp("proxy-none").join("home")), Ok(7811));
+        let (_, home, _) = home_with("proxy-nosec", "url = \"http://h\"\n");
+        assert_eq!(home_proxy_port(&home), Ok(PROXY_PORT_DEFAULT));
+        let (_, home, _) = home_with("proxy-port", "\u{feff}[proxy]\nport = 17811\n");
+        assert_eq!(home_proxy_port(&home), Ok(17811));
+        for bad in ["port = 0", "port = 70000", "port = \"x\""] {
+            let (root, home, cfg) = home_with(
+                "proxy-bad",
+                &format!("url = \"http://h\"\n[proxy]\n{bad}\n"),
+            );
+            let e = home_proxy_port(&home).unwrap_err();
+            assert!(e.contains(&cfg.display().to_string()), "{bad}: {e}");
+            let r = resolve(&Flags::default(), &[], &root, &home).unwrap();
+            assert_eq!(r.url.unwrap().value, "http://h");
+        }
     }
 
     #[test]

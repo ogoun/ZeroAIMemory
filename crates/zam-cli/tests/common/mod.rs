@@ -1,7 +1,8 @@
 //! Общее для тестов `zam-cli` (fix round 1 задачи 8 M4.5, инцидент полного прогона): запуск
 //! дочернего `zam` с чистым окружением и временные каталоги с маркером проекта.
 //!
-//! - [`zam_cmd`] — `zam` без системного прокси, без переменных агента
+//! - [`zam_cmd`] (долгоживущий процесс с трубами — [`zam_std`]) — `zam` без системного прокси,
+//!   без переменных агента
 //!   ([`zam_core::AGENT_ENV_VARS`]: `CLAUDECODE`, `CLAUDE_CODE_SESSION_ID`, переменные Codex),
 //!   без клиентских (все [`zam_core::CLIENT_ENV_VARS`]) и
 //!   без любых других `ZAM_*` процесса тестов; нужные значения тест задаёт сам после вызова.
@@ -37,6 +38,20 @@ pub const PROXY_VARS: [&str; 8] = [
 /// `zam` с чистым окружением (см. модуль).
 pub fn zam_cmd() -> Command {
     clean_env(Command::cargo_bin("zam").unwrap())
+}
+
+/// `zam` долгоживущим процессом (`spawn` с трубами — посредник `zam proxy serve`, M9.1):
+/// std-команда с той же программой и тем же чистым окружением, что у [`zam_cmd`].
+pub fn zam_std() -> std::process::Command {
+    let c = zam_cmd();
+    let mut s = std::process::Command::new(c.get_program());
+    for (k, v) in c.get_envs() {
+        match v {
+            Some(v) => s.env(k, v),
+            None => s.env_remove(k),
+        };
+    }
+    s
 }
 
 /// `zam` по пути `exe` (копия «установленного» клиента — тесты `zam update`, M8.9 §6.2) с тем же
