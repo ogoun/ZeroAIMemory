@@ -14,14 +14,16 @@
 //!   `taken_at` и поля нейтрального снимка `zam_core::snapshot`); неизвестные поля
 //!   игнорируются (клиент бывает новее сервера) **[решение исполнителя]**; не JSON — 400;
 //!   неизвестный `trigger`/`status`, `taken_at` не RFC 3339, `agent` не вида
-//!   `[a-z0-9_-]{1,32}` — 422 (список форматов сервер не ведёт: ядро не знает агентов, §8а). Всё тело больше `snapshot.max_bytes` — 413 (и до разбора, и
-//!   после повторной маскировки). Клиент на 400/413/422 снимок отбрасывает.
+//!   `[a-z0-9_-]{1,32}` — 422 (список форматов сервер не ведёт: ядро не знает агентов, §8а).
+//!   Всё тело больше `snapshot.max_bytes` — 413 (и до разбора, и после повторной маскировки).
+//!   Клиент на 400/413/422 снимок отбрасывает.
 //! - **Пределы полей** ([`zam_core::snapshot::limits`], §8а): лишнее не отвергается, а
 //!   **усекается** — остаются последние запросы, файлы и команды, хвост конспекта, начало
-//!   длинного запроса и команды, хвост длинного пути с «…» **[решение исполнителя]**: 422 клиент отбрасывает, и чужой или старый
-//!   клиент с другими пределами терял бы снимок целиком. Число элементов ограничивается до скана
-//!   секретов (работа до ответа — не больше 36 полей), длина — после него (скан видит поле
-//!   целиком). Из текста убираются управляющие и невидимые символы направления ([`strip_hidden`]).
+//!   длинного запроса и команды, хвост длинного пути с «…» **[решение исполнителя]**: 422 клиент
+//!   отбрасывает, и чужой или старый клиент с другими пределами терял бы снимок целиком. Число
+//!   элементов ограничивается до скана секретов (работа до ответа — не больше 36 полей), длина —
+//!   после него (скан видит поле целиком). Из текста убираются управляющие и невидимые символы
+//!   направления ([`strip_hidden`]).
 //! - **Сессии нет** в базе пользователя запроса — 404 `/problems/session-not-found`
 //!   **[решение исполнителя]**: снимок не регистрирует сессию — регистрация освежила бы
 //!   `last_seen_at`, и оборванная сессия выглядела бы живой (§8а).
@@ -35,9 +37,11 @@
 //!   приходят почти одновременно, частичный не должен затирать полный).
 //! - **Задача и даты сессии** (M7.6 §9.4 пп. 4–5, признак `snapshot_m76`): `data.task_id` пишет
 //!   сервер — задача, захваченная этой сессией (`in_progress`/`blocked`, свежая по ревизии,
-//!   только в решении сессии; [`claimed_task`]), `task_id` клиента отбрасывается; `started_at`,
-//!   `ended_at` клиента — моменты RFC 3339, хранятся в UTC, иное — поле отбрасывается с WARN без
-//!   значения, снимок пишется ([`client_data`]). `GET` отдаёт их; снимки без них — как 0.0.18.
+//!   только в решении сессии; [`claimed_task`]); захвата нет (снят или перехвачен) — остаётся
+//!   задача хранимого снимка (M8.10 §7 п. 3, [`put_snapshot`]); `task_id` клиента
+//!   отбрасывается; `started_at`, `ended_at` клиента — моменты RFC 3339, хранятся в UTC, иное —
+//!   поле отбрасывается с WARN без значения, снимок пишется ([`client_data`]). `GET` отдаёт их;
+//!   снимки без них — как 0.0.18.
 //! - **Маскировка**: сервер повторяет `scan_secrets` для каждого текстового поля `data`; при
 //!   находке маскирует сам, отвечает `warnings: ["secrets_masked"]` и пишет WARN без текста и без
 //!   id сессии; упор сканера в предел повторов — ещё `secrets_scan_depth`. Правила флагов команд
@@ -53,7 +57,9 @@
 //!   Неизвестный `source` (клиент новее сервера) — по умолчанию (`subagent_stop`) с WARN, а не 400
 //!   **[решение исполнителя M8.8]**. Изменённые файлы и команды субагента — в общих полях
 //!   `files`, `commands`.
-//! - **Общий предел размера** `snapshot.max_bytes` (тело после маскировки и `task_id` сервера):
+//! - **Общий предел размера** `snapshot.max_bytes` (тело после маскировки и `task_id` сервера;
+//!   без своей задачи — с запасом [`STICKY_TASK_BYTES`] на задачу хранимого снимка, которую
+//!   запись сохраняет, `zam_store::snapshots::put_snapshot`; рецензия C, T11 Minor 1):
 //!   снимок с итогом субагента, переросший предел (пустые поля по умолчанию, которых клиент не
 //!   прислал, `task_id`, маска длиннее секрета), сокращается
 //!   в однозначном порядке ([`fit_subagent`]) — факты итога (старые первыми), итог (начало и
@@ -74,19 +80,28 @@
 //!
 //! **Показ** ([`last_state`]) — раздел
 //! `### Последнее известное состояние (снимок <время>, извлечено автоматически)`:
-//! - **дайджест** (`session_start` без восстановления) — последний снимок **других оборванных**
-//!   сессий этого пользователя в этом решении за `recall.snapshot_digest_days` суток UTC (от
-//!   начала текущих). Оборванная — не завершённая и не живая (решение владельца 2026-11-10: после
-//!   обычного конца сессии и после `/clear` раздела нет, снимок остаётся в базе и в WebUI):
+//! - **дайджест** (`session_start` без восстановления) — снимок **других оборванных** сессий
+//!   этого пользователя в этом решении за `recall.snapshot_digest_days` суток UTC (от начала
+//!   текущих): кандидаты — до [`DIGEST_CANDIDATES`] последних снимков, свежие первыми
+//!   ([`digest_snapshots`]); показывается первый, прошедший все правила ниже (M8.10 §7 п. 5:
+//!   живая последняя сессия не скрывает раздел о более ранней оборванной). Оборванная — не
+//!   завершённая и не живая (решение владельца 2026-11-10: после обычного конца сессии и после
+//!   `/clear` раздела нет, снимок остаётся в базе и в WebUI):
 //!   - завершённые сессии — с `ended_at` (`SessionEnd`, в том числе `/clear`) или со снимком
 //!     повода `session_end` (отметка `ended_at` не дошла, но агент о конце сообщил) — не
-//!     выбираются вовсе: отбор в запросе [`digest_snapshot`], поэтому снимок завершённой сессии
+//!     выбираются вовсе: отбор в запросе [`digest_snapshots`], поэтому снимок завершённой сессии
 //!     не заслоняет более ранний снимок оборванной. Завершённую сессию, которую продолжили
 //!     (`resume`), снова делает незавершённой её регистрация `POST /sessions`
 //!     ([`super::sessions`]); `PUT` снимка и прочие обращения — нет;
-//!   - живая (`last_seen_at` моложе [`LIVE_MIN`] минут) — раздела нет;
-//!   - работа после снимка продолжилась (другая сессия решения, не субагент сессии снимка, писала
-//!     в память позже снимка; действующий чужой захват выбранной задачи) — раздела нет;
+//!   - живая — сама сессия или её субагент (`parent_id`, рекурсивно) обращались моложе
+//!     [`LIVE_MIN`] минут ([`session_live`], M8.10 §7 п. 4) — этот кандидат не показывается;
+//!     свидетельство клиента той же машины ([`LocalEvidence`], поле `local_sessions` у
+//!     `session_start`, M8.10 §7 п. 6) сильнее: процесс агента сессии жив (`live`) — живая при
+//!     любом молчании, процесс завершился (`gone`) — оборванная сразу, без [`LIVE_MIN`];
+//!     сессии других компьютеров — по прежнему правилу;
+//!   - работа после снимка продолжилась (другая сессия решения, не субагент сессии снимка любой
+//!     глубины ([`writes_after`]), писала в память позже снимка; действующий чужой захват
+//!     выбранной задачи) — этот кандидат не показывается;
 //! - **пакет восстановления** (после сжатия контекста, `resume`) — снимок своей сессии, без
 //!   конспекта (он уже в контексте агента), без отбора завершённых и без проверок живости;
 //! - **момент снимка** для этих сравнений и в заголовке раздела — `taken_at`; у догоняющего
@@ -128,8 +143,9 @@ use zam_core::snapshot::{
 use zam_search::recall::{HINT_PREFIX, one_line};
 use zam_search::truncate_marked;
 use zam_store::{
-    Db, SnapshotRow, StoreError, budget_cap, count_tokens, digest_snapshot, get_session,
-    get_snapshot, put_snapshot, session_claimed_task, snapshot_task, snapshot_tasks, writes_after,
+    Db, SnapshotRow, StoreError, budget_cap, count_tokens, digest_snapshots, get_session,
+    get_snapshot, put_snapshot, session_claimed_task, snapshot_task, snapshot_tasks,
+    tree_last_seen, writes_after,
 };
 
 use super::parse_body;
@@ -171,6 +187,10 @@ const LIST_SCAN: usize = 32;
 /// Итог субагента при сокращении под предел размера снимка ([`fit_subagent`]) — не короче,
 /// символов.
 pub const RESULT_MIN_CHARS: usize = 200;
+/// Байт, которые добавит липкий `task_id` хранимого снимка (`,"task_id":"<ULID, 26 знаков>"`):
+/// снимок без своей задачи сверяется с пределом за вычетом их — запись может вернуть задачу
+/// прежнего снимка (`zam_store::snapshots::put_snapshot`).
+pub const STICKY_TASK_BYTES: usize = 39;
 
 /// Тело `PUT` (тело клиента `PutBody`, задача 17b). `data` — сырой JSON: даты и `task_id`
 /// разбираются отдельно ([`client_data`]), чтобы неверное поле не стоило снимка целиком.
@@ -637,9 +657,15 @@ pub async fn put(
         data,
     };
     // размер записи — всё тело в том виде, как его хранит сервер (после маскировки); итог
-    // субагента сверх предела сокращается (M8.8, [`fit_subagent`])
-    let bytes = fit_subagent(&mut row, max)?;
-    if bytes > max {
+    // субагента сверх предела сокращается (M8.8, [`fit_subagent`]); без своей задачи — запас на
+    // липкую задачу хранимого снимка
+    let limit = if row.data.task_id.is_none() {
+        max.saturating_sub(STICKY_TASK_BYTES)
+    } else {
+        max
+    };
+    let bytes = fit_subagent(&mut row, limit)?;
+    if bytes > limit {
         return Err(too_large());
     }
     row.bytes = u32::try_from(bytes).unwrap_or(u32::MAX);
@@ -710,6 +736,8 @@ pub(crate) struct ShowReq<'a> {
     /// Задачи со строкой-действием о застое раздела `### Задачи` (M8.7 §3.3): строку `задача
     /// k:… не обновлялась с …` для них раздел снимка не повторяет (остальное — как обычно).
     pub skip_task_line: &'a std::collections::HashSet<Id>,
+    /// Свидетельство живости клиента той же машины (M8.10 §7 п. 6; пусто — прежнее правило).
+    pub evidence: &'a LocalEvidence,
 }
 
 /// Раздел снимка: заголовок и блоки (пометка, строка задачи, конспект, запросы, файлы, команды).
@@ -721,25 +749,87 @@ pub(crate) struct Shown {
     pub session: String,
 }
 
-/// Раздел «Последнее известное состояние» или `None` (см. модуль).
+/// Кандидатов раздела в дайджесте (M8.10 §7 п. 5): живая последняя сессия не скрывает раздел о
+/// более ранней оборванной; дальше третьего — старое состояние, его заслоняет «Прошлая работа».
+pub const DIGEST_CANDIDATES: usize = 3;
+
+// ---- живость сессии (M8.10 §7 пп. 4, 6) ----
+
+/// Свидетельство живости сессий от клиента той же машины (M8.10 §7 п. 6): поле `local_sessions`
+/// у `/recall(session_start)` после отбора (сессии того же пользователя и решения, не больше 16,
+/// `recall::local_evidence`). Действует на один ответ, не хранится; пусто — прежнее правило.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct LocalEvidence {
+    /// Процесс агента сессии жив, и это его текущая сессия.
+    pub live: std::collections::HashSet<String>,
+    /// Процесс агента сессии завершился (или перешёл к другой сессии).
+    pub gone: std::collections::HashSet<String>,
+}
+
+/// Жива ли сессия `id`: в `ev.live` — жива; в `ev.gone` — нет, сразу (правило [`LIVE_MIN`] не
+/// применяется, M8.10 §7 п. 6); иначе `seen_tree` — последнее обращение её «дерева» (сама сессия
+/// и субагенты, [`zam_store::tree_last_seen`]) моложе [`LIVE_MIN`] минут к `now`. Одно правило для
+/// раздела «Последнее известное состояние» ([`last_state`]) и подписи «идёт/оборвана» в «Прошлой
+/// работе» (`recall::handoff`): субагент, работающий дольше 10 минут, родителя «оборванной» не
+/// делает.
+pub(crate) fn session_live(
+    id: &str,
+    seen_tree: Timestamp,
+    now: Timestamp,
+    ev: &LocalEvidence,
+) -> bool {
+    if ev.live.contains(id) {
+        return true;
+    }
+    if ev.gone.contains(id) {
+        return false;
+    }
+    seen_tree > now - SignedDuration::from_mins(LIVE_MIN)
+}
+
+/// Раздел «Последнее известное состояние» или `None` (см. модуль): в дайджесте — первый из
+/// кандидатов ([`digest_snapshots`], до [`DIGEST_CANDIDATES`] свежих), прошедший все правила
+/// показа; срок — общий срок сбора `/recall` (шаг `Deadline` вызывающего).
 pub(crate) async fn last_state(q: ShowReq<'_>) -> Result<Option<Shown>, StoreError> {
     if q.cfg.snapshot_tokens == 0 {
         return Ok(None);
     }
-    let snap = if q.recovery {
-        match q.session {
+    if q.recovery {
+        let snap = match q.session {
             Some(s) => get_snapshot(q.own, s).await?,
             None => None,
-        }
-    } else {
-        let days = i64::from(q.cfg.snapshot_digest_days.max(1)) - 1;
-        let since = zam_store::time::day_start_utc(q.now) - SignedDuration::from_hours(24 * days);
-        // только незавершённые сессии: снимок завершённой в дайджест не идёт
-        digest_snapshot(q.own, q.solution, q.session, since).await?
-    };
-    let Some(snap) = snap else {
+        };
+        return match snap {
+            Some(snap) => candidate(&q, snap, None).await,
+            None => Ok(None),
+        };
+    }
+    let days = i64::from(q.cfg.snapshot_digest_days.max(1)) - 1;
+    let since = zam_store::time::day_start_utc(q.now) - SignedDuration::from_hours(24 * days);
+    // только незавершённые сессии: снимок завершённой в дайджест не идёт
+    let cands = digest_snapshots(q.own, q.solution, q.session, since, DIGEST_CANDIDATES).await?;
+    if cands.is_empty() {
         return Ok(None);
-    };
+    }
+    let ids: Vec<String> = cands.iter().map(|c| c.session_id.clone()).collect();
+    let trees = tree_last_seen(q.own, &ids).await?;
+    for snap in cands {
+        let seen = trees.get(&snap.session_id).copied();
+        if let Some(shown) = candidate(&q, snap, seen).await? {
+            return Ok(Some(shown));
+        }
+    }
+    Ok(None)
+}
+
+/// Раздел о снимке `snap` или `None` — не прошёл правила показа (см. модуль); `seen_tree` —
+/// последнее обращение дерева сессии снимка (дайджест; `None` — у восстановления и если сессии
+/// нет).
+async fn candidate(
+    q: &ShowReq<'_>,
+    snap: SnapshotRow,
+    seen_tree: Option<Timestamp>,
+) -> Result<Option<Shown>, StoreError> {
     // сессия снимка: живость (дайджест) и момент обрыва (догоняющий снимок)
     let session = if !q.recovery || snap.trigger == SnapTrigger::CatchUp {
         get_session(q.own, &snap.session_id).await?
@@ -750,8 +840,10 @@ pub(crate) async fn last_state(q: ShowReq<'_>) -> Result<Option<Shown>, StoreErr
         let Some(s) = &session else {
             return Ok(None);
         };
-        // незавершённая (отбор запроса) и недавно обращалась — жива, а не оборвана
-        if s.last_seen_at > q.now - SignedDuration::from_mins(LIVE_MIN) {
+        // незавершённая (отбор запроса) и недавно обращалась она или её субагент — жива, а не
+        // оборвана
+        let seen = seen_tree.map_or(s.last_seen_at, |t| t.max(s.last_seen_at));
+        if session_live(&snap.session_id, seen, q.now, q.evidence) {
             return Ok(None);
         }
     }
@@ -1087,6 +1179,20 @@ fn summary_block(text: &str, cap: usize) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Запас на липкую задачу ровно равен приросту хранимого JSON снимка от `task_id` (T11
+    /// Minor 1): запись, вернувшая задачу прежнего снимка, не перерастает `snapshot.max_bytes`.
+    #[test]
+    fn sticky_task_reserve_matches_json() {
+        let mut d = SnapshotData {
+            prompts: vec!["запрос".into()],
+            ..SnapshotData::default()
+        };
+        let without = serde_json::to_vec(&d).unwrap().len();
+        d.task_id = Some(zam_core::Id::new());
+        let with = serde_json::to_vec(&d).unwrap().len();
+        assert_eq!(with - without, STICKY_TASK_BYTES);
+    }
 
     /// Выдержка без оформления Markdown (M8.8.3): заголовки, цитаты, `**`, пункты (`-`, `*`, `+`,
     /// `1.`, `2)`), разделители и пустые строки — прочь; код в обратных кавычках и `#` без

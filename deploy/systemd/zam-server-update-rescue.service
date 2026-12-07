@@ -1,0 +1,48 @@
+# Шаблон доводки обновления после гибели помощника (M8.10 §9.2.5): oneshot от root, его
+# запускает OnFailure= помощника zam-server-update.service, когда тот погиб посреди задачи в
+# той же загрузке (SIGKILL по TimeoutStopSec, сбой) и запись о намерении
+# <каталог установки>/.update/pending.json осталась. Останавливает службу, возвращает прежние
+# файлы (при необходимости — базы и прежние юниты), запускает службу и ждёт /health прежней
+# версии (`--recover --restart`). Обычный неуспешный итог помощника тоже запускает этот юнит, но
+# записи к тому времени нет — условие не выполнено. Журнал — `journalctl -u
+# zam-server-update-rescue` и <data_dir>/update/update.log.
+# `zam-server service install` подставляет ConditionPathExists и RequiresMountsFor (каталоги
+# установки и данных), WorkingDirectory и ExecStart, TimeoutStartSec и TimeoutStopSec — как
+# TimeoutStopSec помощника (здесь 4800 с для start_timeout_s 900), блок песочницы — как у
+# помощника. Before=zam-server.service здесь нет: доводка сама запускает службу и не должна её
+# ждать. [Install] нет — юнит не включается.
+[Unit]
+Description=ZeroAIMemory: доводка обновления после сбоя помощника
+ConditionPathExists=/opt/zeroaimemory/.update/pending.json
+RequiresMountsFor=/opt/zeroaimemory /var/lib/zeroaimemory
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/zeroaimemory
+ExecStart=/opt/zeroaimemory/zam-server update apply --config /etc/zeroaimemory/config.toml --service zam-server --recover --restart
+TimeoutStartSec=4800
+TimeoutStopSec=4800
+KillMode=mixed
+UMask=0022
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/opt/zeroaimemory /var/lib/zeroaimemory /etc/systemd/system
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_KILL CAP_CHOWN CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_FOWNER CAP_SYS_ADMIN

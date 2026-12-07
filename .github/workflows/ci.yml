@@ -121,9 +121,12 @@ jobs:
           set -o pipefail
           if ! cargo test --locked --workspace --no-fail-fast 2>&1 | tee target/test.log; then
             # bash шага идёт с -e: grep без совпадений или с ошибкой не должен обрывать шаг
-            # до аннотации; хвост журнала и место на диске — на случай падения не в тесте
+            # до аннотации; хвост журнала и место на диске — на случай падения не в тесте;
+            # крупнейшие каталоги тестов (CARGO_TARGET_TMPDIR) — кто съел место (run 47587665624:
+            # стенды update_apply заполнили диск Linux)
             summary=$( { grep -E -A12 "panicked at|^error(\[|:)|^---- .* stdout ----|FAILED|failures:" target/test.log || true; } | head -c 3000 || true)
             summary="${summary}"$'\n'"--- tail ---"$'\n'"$(tail -c 600 target/test.log 2>/dev/null || true)"$'\n'"--- df ---"$'\n'"$(df -h / 2>/dev/null | tail -1 || true)"
+            summary="${summary}"$'\n'"--- du target/tmp ---"$'\n'"$(du -sh target/tmp/* 2>/dev/null | sort -h | tail -15 || true)"
             summary=${summary//'%'/'%25'}
             summary=${summary//$'\r'/}
             summary=${summary//$'\n'/'%0A'}

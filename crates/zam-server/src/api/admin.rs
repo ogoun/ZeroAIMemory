@@ -661,7 +661,8 @@ pub async fn list_audit(
 
 // ---- настройки ----
 
-/// `{rules: {agent_write}, agent_setup: {version, templates: {"<agent>.<lang>": {text, custom}}}}`.
+/// `{rules: {agent_write}, preprocess: {default_enabled}, agent_setup: {version, templates:
+/// {"<agent>.<lang>": {text, custom}}}}`.
 async fn settings_json(st: &AppState) -> Result<Value, ApiError> {
     let agent_write = st
         .system
@@ -681,6 +682,8 @@ async fn settings_json(st: &AppState) -> Result<Value, ApiError> {
     }
     Ok(json!({
         "rules": { "agent_write": agent_write },
+        // умолчание справки локальной модели у пользователей без своего выбора (M8.10 §17.5)
+        "preprocess": { "default_enabled": st.preprocess_default() },
         "agent_setup": {
             "version": agent_setup::current_version(&st.system).await?,
             "templates": templates,
@@ -702,6 +705,13 @@ struct RulesPatch {
     agent_write: Option<bool>,
 }
 
+/// `preprocess` правки настроек сервера (M8.10 §17.5).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PreprocessPatch {
+    default_enabled: Option<bool>,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AgentSetupPatch {
@@ -714,6 +724,7 @@ struct AgentSetupPatch {
 #[serde(deny_unknown_fields)]
 struct SettingsPatch {
     rules: Option<RulesPatch>,
+    preprocess: Option<PreprocessPatch>,
     agent_setup: Option<AgentSetupPatch>,
 }
 
@@ -747,9 +758,11 @@ fn template_edits(p: &AgentSetupPatch) -> Result<Vec<(AgentKind, Lang, Option<St
     Ok(out)
 }
 
-/// `PATCH /admin/settings {rules?: {agent_write}, agent_setup?: {templates}}`; аудит
-/// `settings.update` на каждое изменение. Сохранение шаблона, которое меняет его текст
-/// (в том числе сброс своего), увеличивает версию блока на 1 — одну на запрос (§15.5).
+/// `PATCH /admin/settings {rules?: {agent_write}, preprocess?: {default_enabled}, agent_setup?:
+/// {templates}}`; аудит `settings.update` на каждое изменение. Сохранение шаблона, которое меняет
+/// его текст (в том числе сброс своего), увеличивает версию блока на 1 — одну на запрос (§15.5).
+/// Умолчание справки локальной модели (M8.10 §17.5) действует сразу: `AppState` меняется после
+/// записи; кэш настроек пользователей не сбрасывается — в нём своё значение без умолчания.
 pub async fn patch_settings(
     _: AdminOnly,
     State(st): State<AppState>,
@@ -758,13 +771,15 @@ pub async fn patch_settings(
 ) -> Result<Json<Value>, ApiError> {
     let req: SettingsPatch = parse_body(&body)?;
     let rules_to = req.rules.as_ref().and_then(|r| r.agent_write);
+    let pre_to = req.preprocess.as_ref().and_then(|p| p.default_enabled);
     let edits = match &req.agent_setup {
         Some(p) => template_edits(p)?,
         None => Vec::new(),
     };
-    if rules_to.is_none() && edits.is_empty() {
+    if rules_to.is_none() && pre_to.is_none() && edits.is_empty() {
         return Err(ApiError::BadRequest(
-            "нужно поле rules.agent_write или agent_setup.templates".into(),
+            "нужно поле rules.agent_write, preprocess.default_enabled или agent_setup.templates"
+                .into(),
         ));
     }
     let ip = client.ip.to_string();
@@ -784,6 +799,23 @@ pub async fn patch_settings(
                     Some(RULES_AGENT_WRITE),
                     Some(&ip),
                     json!({ "key": RULES_AGENT_WRITE, "from": from, "to": to }),
+                )
+                .await?;
+        }
+    }
+    if let Some(to) = pre_to {
+        use crate::preprocess::settings::PRE_DEFAULT_KEY;
+        // строка и значение в памяти — под одним замком (`AppState::set_preprocess_default`)
+        let from = st.set_preprocess_default(to).await?;
+        if from != to {
+            st.system
+                .audit(
+                    ACTOR,
+                    None,
+                    "settings.update",
+                    Some(PRE_DEFAULT_KEY),
+                    Some(&ip),
+                    json!({ "key": PRE_DEFAULT_KEY, "from": from, "to": to }),
                 )
                 .await?;
         }

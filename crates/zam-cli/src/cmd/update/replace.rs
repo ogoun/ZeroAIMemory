@@ -15,7 +15,9 @@
 //!   (4) отложенная копия обратно на место, загрузка удаляется. Сбой и (4) — `zam.exe` нет:
 //!   ни отложенная копия, ни загрузка не удаляются, причина называет, что переименовать
 //!   ([`ReplaceError`]). Отложенные копии удаляет [`cleanup_old`] при следующем `zam update`,
-//!   дошедшем до сервера (и автообновлении — оно тоже `zam update`). Только на Windows и только
+//!   дошедшем до сервера (и автообновлении — оно тоже `zam update`), под замком обновления
+//!   ([`cleanup_old_locked`], M8.10 §11, D49: копию идущего обновления ждёт откат). Только на
+//!   Windows и только
 //!   `*.exe`: на Linux `zam.old*` обновление не создаёт, а уборка при каждом вызове удаляла бы
 //!   ручную копию человека (`mv zam zam.old`) — решение контроллера, ревью задачи 5.
 //!
@@ -221,7 +223,7 @@ fn set_aside(
 /// Удалить отложенные копии прошлых обновлений рядом с `exe` (Windows: `zam.old.exe`,
 /// `zam.old-<n>.exe`); занятые (копия ещё работает) и прочие ошибки — молча пропустить: удалятся
 /// в следующий раз. На прочих ОС — ничего (см. модуль).
-pub fn cleanup_old(exe: &Path) {
+fn cleanup_old(exe: &Path) {
     #[cfg(windows)]
     {
         let Some(dir) = exe.parent() else {
@@ -242,9 +244,24 @@ pub fn cleanup_old(exe: &Path) {
     let _ = exe;
 }
 
-/// Удалить брошенные загрузки прерванных обновлений рядом с `exe` (`<имя>.new.<pid>[.ready][.exe]`,
-/// кроме своей — `own_pid`) старше [`STALE_DOWNLOAD`] на момент `now`; моложе, занятые и прочие
-/// ошибки — молча пропустить. Все ОС.
+/// [`cleanup_old`] под замком обновления `~/.zeroaimemory/update.lock` домашнего каталога `home`
+/// (M8.10 §11, D49): идущее обновление другого процесса держит свою отложенную копию для отката
+/// (сбой постановки загрузки — копия возвращается на место), удалять её посреди замены нельзя.
+/// Замок занят или не открывается — уборки нет до следующего `zam update`; `true` — уборка
+/// прошла. Замок отпускается сразу после уборки.
+pub fn cleanup_old_locked(home: &Path, exe: &Path) -> bool {
+    match super::state::try_lock(home) {
+        Ok(Some(_lock)) => {
+            cleanup_old(exe);
+            true
+        }
+        Ok(None) | Err(_) => false,
+    }
+}
+
+/// Удалить брошенные загрузки прерванных обновлений рядом с `exe`
+/// (`<имя>.new.<pid>[.ready][.exe]`, кроме своей — `own_pid`) старше [`STALE_DOWNLOAD`] на момент
+/// `now`; моложе, занятые и прочие ошибки — молча пропустить. Все ОС.
 pub fn cleanup_downloads(exe: &Path, own_pid: u32, now: SystemTime) {
     let Some(dir) = exe.parent() else {
         return;
@@ -538,6 +555,37 @@ mod tests {
         for n in &kept {
             assert!(d.join(n).exists(), "{n}");
         }
+    }
+
+    /// M8.10 §11, D49: уборка отложенных копий — под замком обновления. Замок держит идущее
+    /// обновление — копии целы (их ждёт откат), `false`; замок не открывается (на его месте —
+    /// каталог) — тоже без уборки; замок свободен — уборка (на Windows копии удалены, на прочих
+    /// ОС уборка ничего не делает) и замок после неё снова свободен.
+    #[test]
+    fn cleanup_old_under_lock() {
+        use super::super::state;
+        let d = tmp("cleanup-locked");
+        let home = d.join("home");
+        let bin = d.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let exe = bin.join(EXE);
+        std::fs::write(&exe, "x").unwrap();
+        let old = bin.join("zam.old.exe");
+        std::fs::write(&old, "old").unwrap();
+        let held = state::try_lock(&home).unwrap().expect("замок свободен");
+        assert!(!cleanup_old_locked(&home, &exe), "замок занят");
+        assert!(old.exists(), "копия для отката цела");
+        drop(held);
+        assert!(cleanup_old_locked(&home, &exe));
+        assert_eq!(!old.exists(), cfg!(windows), "уборка — только на Windows");
+        assert!(state::try_lock(&home).unwrap().is_some(), "замок отпущен");
+        // замок не открывается — без уборки
+        std::fs::write(&old, "old").unwrap();
+        let bad = d.join("bad-home");
+        std::fs::create_dir_all(state::lock_path(&bad)).unwrap();
+        assert!(!cleanup_old_locked(&bad, &exe));
+        assert!(old.exists());
+        assert_eq!(text(&exe), "x");
     }
 
     /// Уборка на Linux — ничего: обновление `zam.old*` не создаёт, а `zam.old` рядом — ручная

@@ -6308,3 +6308,380 @@ async fn mcp_link_space_path() {
     assert!(d.contains("[[пространство:путь]]"), "{d}");
     assert!(d.chars().count() <= 300, "{}", d.chars().count());
 }
+
+// ---- M8.10 §17.1–17.2: 428 называет rev, типизированные scope и filters ----
+
+/// Запись insight через MCP — её id.
+async fn mcp_insight(a: &Api, title: &str) -> String {
+    let o = ok(
+        a,
+        &a.token,
+        &sess(),
+        "memory_log",
+        json!({"kind": "insight", "title": title, "body": "текст записи",
+               "data": {"kind": "gotcha"}}),
+    )
+    .await;
+    ref_id(&o, "i")
+}
+
+/// Текст результата `tools/call`.
+fn result_text(r: &Value) -> String {
+    r["content"][0]["text"].as_str().unwrap_or("").to_string()
+}
+
+/// M8.10 §17.1: `revisit` без `rev` — отказ до запроса: «нужен rev», ссылка, как её передал агент
+/// (`i:<id>`; голый id — `e:<id>`), `memory_read`, без «If-Match»; `_meta` — 428 `about:blank`;
+/// запрос не уходил — ревизия записи прежняя.
+#[tokio::test]
+async fn update_entry_without_rev_names_rev_and_ref() {
+    let a = api("mcp-428-rev-ref", |_| {}).await;
+    let eid = mcp_insight(&a, "Правка без ревизии").await;
+    let r = call_result(
+        &a,
+        "memory_update_entry",
+        json!({"id": format!("i:{eid}"), "action": "revisit"}),
+    )
+    .await;
+    assert_eq!(
+        problem_meta(&r),
+        json!({"status": 428, "type": "about:blank"}),
+        "{r}"
+    );
+    let text = result_text(&r);
+    assert!(text.starts_with("Ошибка 428 "), "{text}");
+    assert!(
+        text.contains(&format!(
+            "нужен rev — номер текущей ревизии i:{eid}: memory_read i:{eid} (поле rev) и повтор \
+             с rev"
+        )),
+        "{text}"
+    );
+    assert!(!text.contains("If-Match"), "{text}");
+    // голый id — `e:<id>`
+    let r = call_result(
+        &a,
+        "memory_update_entry",
+        json!({"id": eid, "action": "append", "body": "дописано"}),
+    )
+    .await;
+    assert_eq!(problem_meta(&r)["status"], 428, "{r}");
+    let text = result_text(&r);
+    assert!(
+        text.contains(&format!("текущей ревизии e:{eid}: memory_read e:{eid}")),
+        "{text}"
+    );
+    assert!(!text.contains("If-Match"), "{text}");
+    let v = a
+        .t(Method::GET, &format!("/api/v1/entries/{eid}"), None)
+        .await;
+    assert_eq!(v.status, StatusCode::OK, "{}", v.text());
+    assert_eq!(v.json()["rev"], 1, "{}", v.text());
+    assert!(
+        !v.json()["body"].as_str().unwrap_or("").contains("дописано"),
+        "{}",
+        v.text()
+    );
+}
+
+/// M8.10 §17.1: замещение с меткой `‹secret-N›` без `rev` — 428 REST: текст инструмента вместо
+/// `detail` REST (без «If-Match») с хвостом о метках; `_meta` — из ответа REST.
+#[tokio::test]
+async fn update_entry_supersede_marks_without_rev_text() {
+    let a = api("mcp-428-supersede-marks", |_| {}).await;
+    let eid = mcp_insight(&a, "Замещение с меткой").await;
+    let r = call_result(
+        &a,
+        "memory_update_entry",
+        json!({"id": format!("i:{eid}"), "action": "supersede", "title": "Замещение с меткой",
+               "body": "token: ‹secret-1›", "data": {"kind": "gotcha"}}),
+    )
+    .await;
+    let meta = problem_meta(&r);
+    assert_eq!(meta["status"], 428, "{r}");
+    assert_eq!(meta["type"], "/problems/precondition-required", "{r}");
+    let text = result_text(&r);
+    assert!(
+        text.contains(&format!(
+            ": нужен rev — номер текущей ревизии i:{eid}: memory_read i:{eid} (поле rev) и \
+             повтор с rev (метки ‹secret-…› нового текста — по виду замещаемой записи)"
+        )),
+        "{text}"
+    );
+    assert!(!text.contains("If-Match"), "{text}");
+    // без общей подсказки 428 и подсказки инструмента: текст уже называет rev и запись
+    assert!(!text.contains("base_rev"), "{text}");
+}
+
+/// M8.10 §17.2: логические поля `scope` строками `"true" | "false"` приводятся — поиск проходит.
+#[tokio::test]
+async fn search_scope_string_bool_accepted() {
+    let a = api("mcp-scope-string-bool", |_| {}).await;
+    let n = a
+        .note(
+            "knowledge",
+            "Сборка/Кэш cargo",
+            "# Кэш cargo\n\nCARGO_TARGET_DIR общий для всех веток ускоряет сборку.\n",
+        )
+        .await;
+    let id = n["id"].as_str().unwrap();
+    let o = ok(
+        &a,
+        &a.token,
+        &[],
+        "memory_search",
+        json!({"query": "CARGO_TARGET_DIR сборка",
+               "scope": {"include_knowledge": "true", "include_rules": "false",
+                         "all_solutions": "false"}}),
+    )
+    .await;
+    assert!(o.text.contains(&format!("n:{id}")), "{}", o.text);
+}
+
+/// M8.10 §17.2: логическое поле `scope` иного вида — ошибка с путём поля до REST; поле, которое
+/// MCP не проверяет (`include_human`), — путь поля из ошибки разбора REST, без «line 1 column».
+#[tokio::test]
+async fn search_scope_bad_type_names_field() {
+    let a = api("mcp-scope-bad-type", |_| {}).await;
+    let o = tool(
+        &a,
+        &a.token,
+        &[],
+        "memory_search",
+        json!({"query": "x", "scope": {"include_knowledge": "yes"}}),
+    )
+    .await;
+    assert!(o.is_error, "{}", o.text);
+    assert!(
+        o.text
+            .contains("Ошибка аргументов: scope.include_knowledge: ожидается true или false"),
+        "{}",
+        o.text
+    );
+    let o = tool(
+        &a,
+        &a.token,
+        &[],
+        "memory_search",
+        json!({"query": "x", "scope": {"include_human": "true"}}),
+    )
+    .await;
+    assert!(o.is_error, "{}", o.text);
+    assert!(
+        o.text.contains(
+            "некорректное тело: scope.include_human: invalid type: string \"true\", expected a \
+             boolean"
+        ),
+        "{}",
+        o.text
+    );
+    assert!(!o.text.contains("line 1 column"), "{}", o.text);
+}
+
+/// M8.10 §17.2: `scope.solution` — имя решения или не строка — подсказка, что поле не нужно.
+#[tokio::test]
+async fn search_scope_solution_name_hint() {
+    let a = api("mcp-scope-solution-name", |_| {}).await;
+    for solution in [json!("TheLes"), json!(true)] {
+        let o = tool(
+            &a,
+            &a.token,
+            &[],
+            "memory_search",
+            json!({"query": "x", "scope": {"solution": solution}}),
+        )
+        .await;
+        assert!(o.is_error, "{}", o.text);
+        assert!(
+            o.text
+                .contains("scope.solution — GUID решения, не имя; текущее решение — без поля"),
+            "{}",
+            o.text
+        );
+    }
+}
+
+/// M8.10 §17.2: поле-список `filters` строкой — список из одного элемента: фильтр действует.
+#[tokio::test]
+async fn search_filters_kinds_string_as_list() {
+    let a = api("mcp-filters-kinds-string", |_| {}).await;
+    let n = a
+        .note(
+            "knowledge",
+            "Сборка/Кэш cargo",
+            "# Кэш cargo\n\nCARGO_TARGET_DIR общий для всех веток ускоряет сборку.\n",
+        )
+        .await;
+    let id = n["id"].as_str().unwrap();
+    let search = async |kinds: &str| {
+        ok(
+            &a,
+            &a.token,
+            &[],
+            "memory_search",
+            json!({"query": "CARGO_TARGET_DIR сборка", "filters": {"kinds": kinds}}),
+        )
+        .await
+    };
+    let o = search("note").await;
+    assert!(o.text.contains(&format!("n:{id}")), "{}", o.text);
+    let o = search("insight").await;
+    assert!(!o.text.contains(&format!("n:{id}")), "{}", o.text);
+}
+
+/// M8.10 §17.2: `memory_cache_put` — те же правила `scope` и `filters`: строки приводятся,
+/// иной вид — ошибка с путём поля.
+#[tokio::test]
+async fn cache_put_scope_same_rules() {
+    let a = api("mcp-cache-put-scope", |_| {}).await;
+    let n = a
+        .note(
+            "knowledge",
+            "Сборка/Кэш cargo",
+            "# Кэш cargo\n\nCARGO_TARGET_DIR общий для всех веток ускоряет сборку.\n",
+        )
+        .await;
+    let id = n["id"].as_str().unwrap();
+    let put = |scope: Value, filters: Value| {
+        json!({"query": "как ускорить сборку cargo",
+               "summary": "Общий CARGO_TARGET_DIR для веток ускоряет сборку.",
+               "sources": [{"id": format!("n:{id}"), "rev": 1}],
+               "scope": scope, "filters": filters})
+    };
+    let o = tool(
+        &a,
+        &a.token,
+        &sess(),
+        "memory_cache_put",
+        put(json!({"include_knowledge": "yes"}), json!({})),
+    )
+    .await;
+    assert!(o.is_error, "{}", o.text);
+    assert!(
+        o.text
+            .contains("Ошибка аргументов: scope.include_knowledge: ожидается true или false"),
+        "{}",
+        o.text
+    );
+    let o = tool(
+        &a,
+        &a.token,
+        &sess(),
+        "memory_cache_put",
+        put(json!({}), json!({"kinds": 1})),
+    )
+    .await;
+    assert!(o.is_error, "{}", o.text);
+    assert!(
+        o.text
+            .contains("filters.kinds: список строк, например [\"insight\"]"),
+        "{}",
+        o.text
+    );
+    let o = ok(
+        &a,
+        &a.token,
+        &sess(),
+        "memory_cache_put",
+        put(
+            json!({"include_knowledge": "true"}),
+            json!({"kinds": "note"}),
+        ),
+    )
+    .await;
+    assert!(o.text.contains("c_"), "{}", o.text);
+}
+
+/// M8.10 §17.6: `supersede` insight без `data` — запись создана с видом прежней (было 422
+/// «data.kind: …»); у решения `data.decision` не перенесено — строка предупреждения в ответе.
+#[tokio::test]
+async fn update_entry_supersede_without_data() {
+    let a = api("mcp-supersede-no-data", |_| {}).await;
+    let o = ok(
+        &a,
+        &a.token,
+        &sess(),
+        "memory_log",
+        json!({"kind": "insight", "title": "Очередь — SQLite", "body": "Выбрали SQLite.",
+               "data": {"kind": "decision",
+                        "decision": {"options": ["Redis"], "chosen": "SQLite",
+                                     "rationale": "без службы", "decided_by": "agent"}}}),
+    )
+    .await;
+    let old = ref_id(&o, "i");
+    let o = ok(
+        &a,
+        &a.token,
+        &sess(),
+        "memory_update_entry",
+        json!({"id": format!("i:{old}"), "action": "supersede", "rev": 1,
+               "title": "Очередь — SQLite в WAL", "body": "Выбрали SQLite в WAL."}),
+    )
+    .await;
+    assert!(o.text.starts_with("Новая i:"), "{}", o.text);
+    assert!(
+        o.text.contains(
+            "warning: вид взят из прежней записи; data.decision не перенесено — передайте его, \
+             если оно то же"
+        ),
+        "{}",
+        o.text
+    );
+    assert!(!o.text.contains("data_not_carried"), "{}", o.text);
+    let new = ref_id(&o, "i");
+    assert_ne!(new, old, "{}", o.text);
+    let e = a
+        .t(Method::GET, &format!("/api/v1/entries/{new}"), None)
+        .await
+        .json();
+    assert_eq!(e["data"]["kind"], "decision", "{e}");
+    assert_eq!(e["supersedes_id"], json!(old), "{e}");
+}
+
+/// Правка рецензии T13а (Important 2): `memory_log` с `supersedes_id` и меткой `‹secret-N›` без
+/// `supersedes_rev` — 428 REST: текст называет `supersedes_rev` и замещаемую запись (не
+/// `If-Match` и не общую подсказку о `rev`/`base_rev`), с хвостом о метках; `_meta` — из ответа.
+/// Ссылка — как у `memory_update_entry`: голый id — `e:<id>`. `supersedes_id` ссылкой (`i:<id>`,
+/// `e:<id>` из подсказки) REST получает голым id — тот же 428, а не 400 (рецензия T13а, Minor 2).
+#[tokio::test]
+async fn log_supersedes_marks_without_rev_names_supersedes_rev() {
+    let a = api("mcp-428-log-supersedes", |_| {}).await;
+    let eid = mcp_insight(&a, "Запись под замену с меткой").await;
+    let r = call_result(
+        &a,
+        "memory_log",
+        json!({"kind": "insight", "title": "Замена с меткой", "body": "token: ‹secret-1›",
+               "data": {"kind": "gotcha"}, "supersedes_id": &eid}),
+    )
+    .await;
+    let meta = problem_meta(&r);
+    assert_eq!(meta["status"], 428, "{r}");
+    let text = result_text(&r);
+    assert!(
+        text.contains(&format!(
+            ": нужен supersedes_rev — номер текущей ревизии e:{eid}: memory_read e:{eid} (поле \
+             rev) и повтор с supersedes_rev (метки ‹secret-…› нового текста — по виду \
+             замещаемой записи)"
+        )),
+        "{text}"
+    );
+    assert!(!text.contains("If-Match"), "{text}");
+    assert!(!text.contains("base_rev"), "{text}");
+    for sid in [format!("i:{eid}"), format!("e:{eid}")] {
+        let r = call_result(
+            &a,
+            "memory_log",
+            json!({"kind": "insight", "title": "Замена с меткой", "body": "token: ‹secret-1›",
+                   "data": {"kind": "gotcha"}, "supersedes_id": sid}),
+        )
+        .await;
+        assert_eq!(problem_meta(&r)["status"], 428, "{sid}: {r}");
+        let text = result_text(&r);
+        assert!(
+            text.contains(&format!(
+                ": нужен supersedes_rev — номер текущей ревизии {sid}:"
+            )),
+            "{text}"
+        );
+    }
+}

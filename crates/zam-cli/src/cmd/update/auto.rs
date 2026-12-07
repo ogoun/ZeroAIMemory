@@ -5,13 +5,15 @@
 //!   1. версия сервера — `X-Zam-Version` ответов этого процесса
 //!      ([`client::server_version_seen`]); ответов не было (офлайн) — не запускать;
 //!   2. она новее своей ([`client::client_version`]; [`super::newer_version`]);
-//!   3. автообновление не выключено ([`auto_enabled`]: `ZAM_AUTO_UPDATE` = `0 | false | no |
+//!   3. не сборка разработчика ([`super::is_dev_build`]; `--force` автозапуск не передаёт) — до
+//!      чтения конфигурации (M8.10 §11, D57): хук из каталога сборки не пишет в `hooks.log`
+//!      ничего о настройке автообновления;
+//!   4. автообновление не выключено ([`auto_enabled`]: `ZAM_AUTO_UPDATE` = `0 | false | no |
 //!      off` или `[update] auto = false` в `~/.zeroaimemory/config.toml` — любой из двух);
-//!   4. для этой платформы сборки `zam` выпускаются ([`super::platform_released`]); не
+//!   5. для этой платформы сборки `zam` выпускаются ([`super::platform_released`]); не
 //!      выпускаются (macOS, arm64 — `PLATFORM = unknown`) — без запуска и без строки человеку
 //!      (фону нечего ставить), строка в `hooks.log` — не чаще раза в сутки
 //!      ([`state::unreleased_note_due`]);
-//!   5. не сборка разработчика ([`super::is_dev_build`]; `--force` автозапуск не передаёт);
 //!   6. замок `update.lock` свободен ([`state::try_lock`]); занят — идёт обновление другой
 //!      сессии, молча и без траты попытки; не открывается — строка в `hooks.log`;
 //!   7. адрес сервера известен ([`Env::server_url`] — тот же поиск, что у клиента хука);
@@ -23,29 +25,34 @@
 //!   два старта разом — один запуск, второй видит замок занятым или отметку первого (ревью T6).
 //!
 //!   Запуск — `<current_exe> update --background` отсоединённым процессом в `env.cwd`
-//!   ([`crate::cmd::hook::procs::detach`], как `zam code sync --background`) с адресом сервера в
-//!   окружении `ZAM_URL` (не в командной строке: адрес может содержать имя и пароль, а командную
-//!   строку видят другие пользователи машины): фон обращается к тому же серверу, чью версию видел
-//!   хук; токен не передаётся (обновлению он не нужен). Бюджет — ≤ 10 мс к хуку (как у карты
-//!   кода); время по частям (проверки, отметка попытки, создание процесса) — строкой в
+//!   ([`crate::cmd::hook::procs::spawn_detached`], как `zam code sync --background`) с адресом
+//!   сервера в окружении `ZAM_URL` (не в командной строке: адрес может содержать имя и пароль, а
+//!   командную строку видят другие пользователи машины): фон обращается к тому же серверу, чью
+//!   версию видел хук; токен не передаётся (обновлению он не нужен). Бюджет — ≤ 10 мс к хуку (как
+//!   у карты кода); время по частям (проверки, отметка попытки, создание процесса) — строкой в
 //!   `hooks.log`. Fail-open: любая ошибка — строка в `hooks.log`, хук продолжает работу. Уборку
 //!   `zam.old*.exe` и брошенных загрузок прошлых обновлений делает сам фон (`zam update` доходит
 //!   до `/health`).
 //! - **Итог человеку** ([`pending_note`], [`mark_reported`]): `update.json` с `reported: false`
 //!   (его пишет только фоновый запуск) → строка один раз — «ZeroAIMemory: zam обновлён до Y» или
 //!   «ZeroAIMemory: не удалось обновить zam до Y (<класс причины>) — zam update» (класс —
-//!   [`super::error_class`]: сеть, контрольная сумма, версия, замена файла, прочее; полный текст
-//!   — в `update.json`). Куда строка идёт, решает `session_start` (Claude Code — `systemMessage`,
-//!   Codex и Kimi Code — строка дайджеста); `reported = true` пишется после того, как строка
-//!   попала в вывод хука, и только поверх того же итога под замком — итог, записанный фоном
-//!   после показа, не теряется **[решение исполнителя M8.9]**.
+//!   [`super::ErrorClass`] из поля `class` итога, у записи прежней версии — по тексту причины:
+//!   сеть, сервер, контрольная сумма, версия, замена файла, прочее; полный текст — в
+//!   `update.json`). Куда строка идёт, решает `session_start` (Claude Code — `systemMessage`,
+//!   Codex и Kimi Code — строка дайджеста); `reported = true` пишется после того, как вывод хука
+//!   записан (M8.10 §11, D50: колбэк `output::on_emitted`; у Kimi — после записи в очередь), и
+//!   только поверх того же итога под замком — итог, записанный фоном после показа, не теряется
+//!   **[решение исполнителя M8.9]**. M8.10 §11: отказ той же причины, что уже показан, —
+//!   строка не чаще раза в сутки ([`SAME_REASON_SECS`], D53); каждый показ считается полем
+//!   `shown`, и после [`SHOWN_MAX`] показов строки нет, даже если отметка «показан» так и не
+//!   записалась (D54).
 //!
 //! Тестовый шов (решение контроллера задачи 6): [`maybe_spawn_with`] получает версии, платформу,
 //! путь exe, значение `ZAM_AUTO_UPDATE`, время и запускатель параметрами; публичная
-//! [`maybe_spawn`] передаёт настоящие. Тесты процессом `zam` из `target/debug` до запуска не доходят: это сборка
-//! разработчика.
+//! [`maybe_spawn`] передаёт настоящие (запускатель — `procs::spawn_detached`). Тесты процессом
+//! `zam` из `target/debug` до запуска не доходят: это сборка разработчика.
+use std::ffi::OsStr;
 use std::path::Path;
-use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use zam_core::AUTO_UPDATE_ENV;
@@ -57,6 +64,10 @@ use crate::locate;
 
 /// Начало строк `hooks.log` автообновления.
 const LOG: &str = "обновление zam";
+/// Показов строки итога без отметки «показан» — не больше (M8.10 §11, D54).
+pub const SHOWN_MAX: u32 = 3;
+/// Строка об отказе той же причины, что уже показан, — не чаще, с (D53).
+pub const SAME_REASON_SECS: u64 = 24 * 3600;
 
 /// Что решение о запуске берёт у процесса хука (шов тестов, см. модуль).
 struct Inputs<'a> {
@@ -105,21 +116,23 @@ pub fn maybe_spawn(env: &Env) -> bool {
         now: crate::cmd::hook::tasks::now_secs(),
         started,
     };
-    maybe_spawn_with(env, &i, spawn)
+    maybe_spawn_with(env, &i, crate::cmd::hook::procs::spawn_detached)
 }
 
-/// Окружение фонового запуска: переменная и значение.
-type Vars<'a> = [(&'a str, &'a str)];
-
-/// [`maybe_spawn`] со входами `i` и запускателем `spawn(exe, cwd, args, env)`.
+/// [`maybe_spawn`] со входами `i` и запускателем `spawn(exe, args, cwd, vars)` — как
+/// [`crate::cmd::hook::procs::spawn_detached`].
 fn maybe_spawn_with(
     env: &Env,
     i: &Inputs<'_>,
-    spawn: impl FnOnce(&Path, &Path, &[String], &Vars<'_>) -> std::io::Result<()>,
+    spawn: impl FnOnce(&Path, &[&OsStr], &Path, &[(&str, &OsStr)]) -> std::io::Result<()>,
 ) -> bool {
     let Some(seen) = i.seen.filter(|s| super::newer_version(s, i.own).is_some()) else {
         return false;
     };
+    // сборка разработчика — до чтения конфигурации (D57): без строк о настройке в `hooks.log`
+    if super::is_dev_build(i.exe) {
+        return false;
+    }
     if !auto_enabled(env, i.var) {
         return false;
     }
@@ -132,9 +145,6 @@ fn maybe_spawn_with(
                 i.platform
             ));
         }
-        return false;
-    }
-    if super::is_dev_build(i.exe) {
         return false;
     }
     // Замок держится от проверки до отметки попытки и отпускается перед запуском (фон берёт его
@@ -173,8 +183,9 @@ fn maybe_spawn_with(
     }
     drop(lock);
     let marked = i.started.elapsed();
-    let args = ["update", "--background"].map(String::from);
-    if let Err(e) = spawn(i.exe, &env.cwd, &args, &[(locate::URL_ENV, url.as_str())]) {
+    let args = ["update", "--background"].map(OsStr::new);
+    let vars = [(locate::URL_ENV, OsStr::new(&url))];
+    if let Err(e) = spawn(i.exe, &args, &env.cwd, &vars) {
         env.log(&format!(
             "{LOG}: фоновое обновление до {seen} не запущено: {e}"
         ));
@@ -212,63 +223,79 @@ fn auto_enabled(env: &Env, var: Option<&str>) -> bool {
     }
 }
 
-/// Значение переменной выключает: `0`, `false`, `no`, `off` — без учёта регистра и пробелов.
-fn switched_off(v: &str) -> bool {
+/// Значение переменной выключает: `0`, `false`, `no`, `off` — без учёта регистра и пробелов (и
+/// у `ZAM_KIMI_INJECT`, M8.10 §4.3).
+pub(crate) fn switched_off(v: &str) -> bool {
     ["0", "false", "no", "off"]
         .iter()
         .any(|w| v.trim().eq_ignore_ascii_case(w))
 }
 
-/// `<exe> <args>` в каталоге `cwd` с переменными `vars`, без окна консоли и без ожидания
-/// (отсоединённый процесс — [`crate::cmd::hook::procs::detach`], как фоновая синхронизация карты
-/// кода).
-fn spawn(exe: &Path, cwd: &Path, args: &[String], vars: &Vars<'_>) -> std::io::Result<()> {
-    let mut c = Command::new(exe);
-    c.args(args)
-        .envs(vars.iter().copied())
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    crate::cmd::hook::procs::detach(&mut c);
-    // процесс не ждётся: `Child` без `wait` (unix — после выхода хука его подберёт init)
-    c.spawn().map(drop)
+/// Итог фонового обновления, ещё не показанный человеку (`update.json` с `reported: false`):
+/// строка §6.3 и сам итог (для [`mark_reported`]); см. [`pending_note_at`] — сейчас.
+pub fn pending_note(home: &Path) -> Option<(String, UpdateRecord)> {
+    pending_note_at(home, crate::cmd::hook::tasks::now_secs())
 }
 
-/// Итог фонового обновления, ещё не показанный человеку (`update.json` с `reported: false`):
-/// строка §6.3 и сам итог (для [`mark_reported`]); нет файла, итог показан или файл не
-/// разбирается — `None`.
-pub fn pending_note(home: &Path) -> Option<(String, UpdateRecord)> {
-    let rec = state::read(home).filter(|r| !r.reported)?;
-    let text = if rec.ok {
-        format!("ZeroAIMemory: zam обновлён до {}", rec.to)
-    } else {
-        format!(
-            "ZeroAIMemory: не удалось обновить zam до {} ({}) — zam update",
-            rec.to,
-            super::error_class(rec.error.as_deref().unwrap_or(""))
-        )
+/// [`pending_note`] в момент `now` (секунды Unix). `None` — нет файла, файл не разбирается, итог
+/// показан (`reported`), строку уже показали [`SHOWN_MAX`] раз (D54: отметка не ставится —
+/// строка не повторяется без конца) или это отказ той же причины, что показан меньше
+/// [`SAME_REASON_SECS`] назад (D53: `shown_at` перенесён из прежнего итога; часы назад —
+/// показать).
+pub fn pending_note_at(home: &Path, now: u64) -> Option<(String, UpdateRecord)> {
+    let rec = state::read(home).filter(|r| !r.reported && r.shown < SHOWN_MAX)?;
+    let text = match rec.class() {
+        None => format!("ZeroAIMemory: zam обновлён до {}", rec.to),
+        Some(class) => {
+            if rec
+                .shown_at
+                .is_some_and(|t| state::within(now, t, SAME_REASON_SECS))
+            {
+                return None;
+            }
+            format!(
+                "ZeroAIMemory: не удалось обновить zam до {} ({}) — zam update",
+                rec.to,
+                class.text()
+            )
+        }
     };
     Some((text, rec))
 }
 
-/// Отметить показанный итог `shown` (`reported = true`) — под замком обновления и только если в
-/// `update.json` всё ещё он: `Ok(false)` — замок занят (идёт обновление, его итог заменит запись)
-/// или фон уже записал другой итог (его покажет следующий старт); ошибка открытия замка или
-/// записи — `Err` (строка повторится на следующем старте).
+/// Отметить показанный итог `shown` (`reported = true`, счётчик показов `shown` + 1, время
+/// показа — сейчас) — под замком обновления и только если в `update.json` всё ещё он; см.
+/// [`mark_reported_at`].
 pub fn mark_reported(home: &Path, shown: &UpdateRecord) -> std::io::Result<bool> {
-    let Some(_lock) = state::try_lock(home)? else {
-        return Ok(false);
+    mark_reported_at(home, shown, crate::cmd::hook::tasks::now_secs())
+}
+
+/// [`mark_reported`] в момент `now`: `Ok(true)` — отмечен; `Ok(false)` — замок занят (идёт
+/// обновление, его итог заменит запись) или фон уже записал другой итог (его покажет следующий
+/// старт). Замок не открывается — `Err` (строка в `hooks.log`), но показ всё равно считается: поле
+/// `shown` и время показа пишутся без замка, если в `update.json` всё ещё тот же итог (D54: после
+/// [`SHOWN_MAX`] показов строки нет) **[решение исполнителя M8.10]**: фон без того же замка
+/// итог не пишет, гонки с ним нет. Ошибка записи — `Err` (строка повторится на следующем старте).
+pub fn mark_reported_at(home: &Path, shown: &UpdateRecord, now: u64) -> std::io::Result<bool> {
+    let counted = |cur: UpdateRecord, reported: bool| UpdateRecord {
+        reported,
+        shown: cur.shown.saturating_add(1),
+        shown_at: Some(now),
+        ..cur
+    };
+    let _lock = match state::try_lock(home) {
+        Ok(Some(lock)) => lock,
+        Ok(None) => return Ok(false),
+        Err(e) => {
+            if let Some(cur) = state::read(home).filter(|cur| cur == shown) {
+                state::write(home, &counted(cur, false))?;
+            }
+            return Err(e);
+        }
     };
     match state::read(home) {
         Some(cur) if cur == *shown => {
-            state::write(
-                home,
-                &UpdateRecord {
-                    reported: true,
-                    ..cur
-                },
-            )?;
+            state::write(home, &counted(cur, true))?;
             Ok(true)
         }
         _ => Ok(false),
@@ -354,14 +381,13 @@ mod tests {
     type Calls = RefCell<Vec<(PathBuf, PathBuf, Vec<String>, Vec<(String, String)>)>>;
 
     fn run(env: &Env, i: &Inputs<'_>, calls: &Calls) -> bool {
-        maybe_spawn_with(env, i, |exe, cwd, args, vars| {
-            let vars = vars
-                .iter()
-                .map(|(k, v)| (k.to_string(), v.to_string()))
-                .collect();
+        maybe_spawn_with(env, i, |exe, args, cwd, vars| {
+            let text = |s: &OsStr| s.to_string_lossy().into_owned();
+            let args = args.iter().map(|a| text(a)).collect();
+            let vars = vars.iter().map(|(k, v)| (k.to_string(), text(v))).collect();
             calls
                 .borrow_mut()
-                .push((exe.to_path_buf(), cwd.to_path_buf(), args.to_vec(), vars));
+                .push((exe.to_path_buf(), cwd.to_path_buf(), args, vars));
             Ok(())
         })
     }
@@ -686,6 +712,7 @@ mod tests {
         );
     }
 
+    /// Итог без поля `class` (запись прежней версии: класс — по тексту причины).
     fn record(ok: bool, to: &str, error: Option<&str>, reported: bool) -> UpdateRecord {
         UpdateRecord {
             from: "0.0.33".into(),
@@ -694,7 +721,29 @@ mod tests {
             ok,
             error: error.map(String::from),
             reported,
+            class: None,
+            shown: 0,
+            shown_at: None,
         }
+    }
+
+    /// Фоновый отказ класса `class` в момент `now` поверх прежнего итога в `home` — как его
+    /// пишет `zam update --background` ([`UpdateRecord::finished`]).
+    fn bg_fail(home: &Path, class: super::super::ErrorClass, now: u64) -> UpdateRecord {
+        let f = super::super::Failure {
+            class,
+            text: "текст причины".into(),
+        };
+        let rec = UpdateRecord::finished(
+            "0.0.33".into(),
+            "0.0.35".into(),
+            now,
+            Some(&f),
+            true,
+            state::read(home).as_ref(),
+        );
+        state::write(home, &rec).unwrap();
+        rec
     }
 
     /// Строка итога — один раз: успех, отказ с классом причины; показанный и чужой (изменился
@@ -723,6 +772,8 @@ mod tests {
                 "не удалось заменить zam.exe: отказано в доступе",
                 "замена файла",
             ),
+            ("сервер ответил HTTP 502 на загрузку zam", "сервер"),
+            ("на сервере нет zam для linux-x64", "сервер"),
             ("что-то иное", "прочее"),
         ] {
             state::write(&home, &record(false, "0.0.35", Some(error), false)).unwrap();
@@ -743,5 +794,139 @@ mod tests {
         assert!(!mark_reported(&home, &newer).unwrap());
         drop(held);
         assert!(mark_reported(&home, &newer).unwrap());
+        let marked = state::read(&home).unwrap();
+        assert_eq!((marked.reported, marked.shown), (true, 1));
+        assert!(marked.shown_at.is_some());
+    }
+
+    /// M8.10 §11, D59: класс «версия» — у отказа пробы и сравнения версий (по тексту записи
+    /// прежней версии) и у записи с полем `class: "version"` (текст тогда не важен).
+    #[test]
+    fn version_class() {
+        let home = tmp("version-class");
+        let line = "ZeroAIMemory: не удалось обновить zam до 0.0.35 (версия) — zam update";
+        for error in [
+            "новый zam не ответил на --version за 120 с",
+            "новый zam завершился с ошибкой (код 1)",
+            "версия нового zam (0.0.33) не новее этой (0.0.33)",
+        ] {
+            state::write(&home, &record(false, "0.0.35", Some(error), false)).unwrap();
+            assert_eq!(pending_note(&home).unwrap().0, line, "{error}");
+        }
+        let rec = UpdateRecord {
+            class: Some("version".into()),
+            ..record(false, "0.0.35", Some("что-то иное"), false)
+        };
+        state::write(&home, &rec).unwrap();
+        assert_eq!(pending_note(&home).unwrap().0, line);
+        // неизвестный код (запись новой версии) — класс по тексту
+        let rec = UpdateRecord {
+            class: Some("disk".into()),
+            ..record(
+                false,
+                "0.0.35",
+                Some("новый zam не запускается: нет"),
+                false,
+            )
+        };
+        state::write(&home, &rec).unwrap();
+        assert_eq!(pending_note(&home).unwrap().0, line);
+    }
+
+    /// M8.10 §11, D53: отказ той же причины, что уже показан, — строка не чаще раза в сутки
+    /// (время показа переносится в новый итог фоном); другая причина — строка сразу; через сутки
+    /// — снова; часы назад — показать.
+    #[test]
+    fn same_reason_once_a_day() {
+        use super::super::ErrorClass;
+        let home = tmp("same-reason");
+        let t0 = 1_800_000_000;
+        let first = bg_fail(&home, ErrorClass::Server, t0);
+        let (text, rec) = pending_note_at(&home, t0 + 1).expect("первый отказ — строка");
+        assert!(text.contains("(сервер)"), "{text}");
+        assert_eq!(rec, first);
+        assert!(mark_reported_at(&home, &rec, t0 + 1).unwrap());
+        // фон через час — та же причина: строки нет до суток с показа
+        bg_fail(&home, ErrorClass::Server, t0 + 3600);
+        let again = state::read(&home).unwrap();
+        assert_eq!((again.reported, again.shown_at), (false, Some(t0 + 1)));
+        assert!(pending_note_at(&home, t0 + 3601).is_none());
+        assert!(pending_note_at(&home, t0 + SAME_REASON_SECS).is_none());
+        // сутки с показа прошли — строка
+        let (text, rec) = pending_note_at(&home, t0 + 1 + SAME_REASON_SECS).expect("через сутки");
+        assert!(text.contains("(сервер)"), "{text}");
+        // часы назад — показать
+        assert!(pending_note_at(&home, t0).is_some());
+        assert!(mark_reported_at(&home, &rec, t0 + 1 + SAME_REASON_SECS).unwrap());
+        // другая причина — сразу
+        bg_fail(&home, ErrorClass::Net, t0 + 2 + SAME_REASON_SECS);
+        let (text, _) = pending_note_at(&home, t0 + 3 + SAME_REASON_SECS).expect("другая причина");
+        assert!(text.contains("(сеть)"), "{text}");
+    }
+
+    /// M8.10 §11, D54: замок не открывается (на его месте — каталог) — отметка «показан» не
+    /// ставится, но показ считается: после трёх показов строки нет; итог сменился — счёт заново.
+    #[test]
+    fn shown_counter_max_3() {
+        let home = tmp("shown-max");
+        std::fs::create_dir_all(state::lock_path(&home)).unwrap();
+        let t0 = 1_800_000_000;
+        state::write(&home, &record(true, "0.0.35", None, false)).unwrap();
+        for n in 1..=SHOWN_MAX {
+            let (text, rec) = pending_note_at(&home, t0).unwrap_or_else(|| panic!("показ {n}"));
+            assert_eq!(text, "ZeroAIMemory: zam обновлён до 0.0.35");
+            assert!(
+                mark_reported_at(&home, &rec, t0).is_err(),
+                "замок не открыть"
+            );
+            let cur = state::read(&home).unwrap();
+            assert_eq!(
+                (cur.reported, cur.shown, cur.shown_at),
+                (false, n, Some(t0))
+            );
+        }
+        assert!(pending_note_at(&home, t0).is_none(), "после трёх показов");
+        assert!(pending_note_at(&home, t0 + 10 * SAME_REASON_SECS).is_none());
+        // новый итог — новый счёт
+        state::write(&home, &record(true, "0.0.36", None, false)).unwrap();
+        assert!(pending_note_at(&home, t0).is_some());
+        // показанный итог сменился до отметки — счётчик нового не трогается
+        let (_, stale) = pending_note_at(&home, t0).unwrap();
+        state::write(&home, &record(true, "0.0.37", None, false)).unwrap();
+        assert!(mark_reported_at(&home, &stale, t0).is_err());
+        assert_eq!(state::read(&home).unwrap().shown, 0);
+    }
+
+    /// M8.10 §11, D57: сборка разработчика проверяется до конфигурации — конфиг не разбирается,
+    /// а строки «считается включённым» в `hooks.log` нет; установленная копия при том же конфиге
+    /// её пишет (контроль).
+    #[test]
+    fn dev_build_checked_before_config() {
+        let d = tmp("dev-config");
+        let (env, exe) = setup(&d);
+        std::fs::write(
+            env.home.join(".zeroaimemory/config.toml"),
+            "[update]\nauto = \"нет\"\n",
+        )
+        .unwrap();
+        let calls = Calls::default();
+        let dev = d.join("target").join("debug").join(EXE);
+        assert!(!run(
+            &env,
+            &inputs(Some("0.0.34"), &dev, None, now()),
+            &calls
+        ));
+        assert!(calls.borrow().is_empty());
+        assert!(!log(&env).contains("считается включённым"), "{}", log(&env));
+        assert!(run(
+            &env,
+            &inputs(Some("0.0.34"), &exe, None, now()),
+            &calls
+        ));
+        assert!(
+            log(&env).contains("автообновление считается включённым"),
+            "{}",
+            log(&env)
+        );
     }
 }

@@ -352,9 +352,10 @@ struct Authed {
     must_change_password: bool,
 }
 
-/// Принципал по bearer-токену или cookie-сессии (с CSRF на изменяющих запросах). Сессия
-/// пользователя проверяется на каждом запросе: отключённый пользователь или закрытый вход
-/// (пароль стёрт) — 401.
+/// Принципал по bearer-токену или cookie-сессии (с CSRF на изменяющих запросах: нет токена или
+/// чужой — 403 `/problems/csrf`). Сессия пользователя проверяется на каждом запросе: отключённый
+/// пользователь или закрытый вход (пароль стёрт) — 401. Срок живой сессии продлевает
+/// `get_web_session` (M8.10 §17.6б п. 2).
 async fn authenticate(parts: &mut Parts, st: &AppState) -> Result<Authed, ApiError> {
     let Ok(client) = Client::from_request_parts(parts, st).await;
     if let Some(token) = bearer(&parts.headers) {
@@ -377,7 +378,9 @@ async fn authenticate(parts: &mut Parts, st: &AppState) -> Result<Authed, ApiErr
             .unwrap_or_default();
         if !ct_eq(sent, ws.csrf_token.as_bytes()) {
             tracing::warn!(ip = %client.ip, "запрос по cookie-сессии без верного CSRF-токена");
-            return Err(ApiError::Forbidden);
+            // отличимый отказ (M8.10 §17.6б п. 1): WebUI берёт токен из `GET /auth/me` и
+            // повторяет запрос; нехватка прав — по-прежнему `about:blank`
+            return Err(ApiError::Csrf);
         }
     }
     let Some(user_id) = ws.user_id else {

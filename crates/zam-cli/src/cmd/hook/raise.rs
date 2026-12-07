@@ -262,6 +262,10 @@ fn project_backup(
     let dir = root.join(".zeroaimemory").join("cache").join(BACKUP_DIR);
     let real = init::resolve_in_root(root, &dir).map_err(|e| format!("копия: {}", e.msg))?;
     std::fs::create_dir_all(&real).map_err(|e| format!("копия {}: {e}", real.display()))?;
+    // копии — постоянные файлы кэша: `cache/.gitignore` (M8.10 §11, D92)
+    if let Some(cache) = real.parent() {
+        let _ = super::cache::create_cache_dir(cache);
+    }
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -408,8 +412,9 @@ mod tests {
     /// без срока — по умолчанию агента (I3): `UserPromptSubmit` (30 с) — дописан 330,
     /// `PreCompact` (600 с) — не тронут; выше «пола» (`Stop` 90) и чужой хук — как есть. Правка
     /// точечная (m2): кроме чисел срока и дописанного члена — байт в байт (BOM, CRLF, встроенные
-    /// массивы, `\u` в строке). Копия (I2) — в `.zeroaimemory/cache/backups/claude-settings.json.<метка>`
-    /// с прежним текстом, рядом с файлом `.bak-zam` нет; повтор ничего не пишет.
+    /// массивы, `\u` в строке). Копия (I2) — в
+    /// `.zeroaimemory/cache/backups/claude-settings.json.<метка>` с прежним текстом, рядом с файлом
+    /// `.bak-zam` нет; повтор ничего не пишет.
     #[test]
     fn claude_raised_point_edit_backup_in_cache() {
         let d = dir("claude");
@@ -927,9 +932,9 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&c).unwrap(), "старый текст");
     }
 
-    /// I1, Kimi Code: `config.toml` — ссылка на файл (общий конфиг в репозитории настроек) — поднята
-    /// цель, ссылка осталась ссылкой; `config.toml.bak-zam` — ссылка на файл вне каталога: не
-    /// изменён, копия — `config.toml.bak-zam-<метка>`.
+    /// I1, Kimi Code: `config.toml` — ссылка на файл (общий конфиг в репозитории настроек) —
+    /// поднята цель, ссылка осталась ссылкой; `config.toml.bak-zam` — ссылка на файл вне каталога:
+    /// не изменён, копия — `config.toml.bak-zam-<метка>`.
     #[test]
     fn kimi_link_target_raised_backup_not_through_link() {
         let base = dir("kimilink");

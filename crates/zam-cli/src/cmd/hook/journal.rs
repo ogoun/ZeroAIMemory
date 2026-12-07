@@ -60,8 +60,9 @@ pub enum Ev {
     /// Правка файла (путь относительно корня).
     Edit { path: String },
     /// Команда: первое слово без пути; `err_fp` — отпечаток ошибки; `trivial` — тривиальная
-    /// ошибка (M8.8: чтение несуществующего файла, поиск без совпадений; `post_tool::trivial_error`)
-    /// — пару «ошибка → исправление» не открывает, `Ev::Error` к ней не пишется.
+    /// ошибка (M8.8: чтение несуществующего файла, поиск без совпадений;
+    /// `post_tool::trivial_error`) — пару «ошибка → исправление» не открывает, `Ev::Error` к ней
+    /// не пишется.
     Cmd {
         exe: String,
         ok: bool,
@@ -189,7 +190,7 @@ pub fn append_at(root: &Path, session: &str, ts: Timestamp, ev: &Ev) -> std::io:
     }
     let p = path(root, session);
     if let Some(dir) = p.parent() {
-        std::fs::create_dir_all(dir)?;
+        super::cache::create_cache_dir(dir)?;
     }
     let len = {
         let mut f = append_options().open(&p)?;

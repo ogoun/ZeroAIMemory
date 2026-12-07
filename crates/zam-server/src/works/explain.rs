@@ -772,10 +772,10 @@ async fn execute(parent: &NightCtx, ctx: &NightCtx, user: Id, id: Id) -> Result<
         return Ok(());
     };
     let works = settings::load(&st.system, user).await?;
+    // автор объяснения — модель задачи `explain` (M8.10 §17.6г)
     let model = works
-        .model
-        .as_ref()
-        .map(|m| m.model.clone())
+        .model_for(WorkKind::Explain)
+        .map(|m| m.conn.model.clone())
         .unwrap_or_default();
     let fail = |class: &str, result: Value| {
         let class = class.to_string();
@@ -927,7 +927,11 @@ pub async fn state(st: &AppState, user: Id, db: &Db, x: &Proposal) -> Result<Val
     let used = used_today(db).await?;
     let w = store::explain_of(db, &format!("o:{}", x.id)).await?;
     let model = (m == WorksMode::Model)
-        .then(|| works.model.as_ref().map(|c| c.model.clone()))
+        .then(|| {
+            works
+                .model_for(WorkKind::Explain)
+                .map(|c| c.conn.model.clone())
+        })
         .flatten();
     Ok(json!({
         "mode": m.as_str(),

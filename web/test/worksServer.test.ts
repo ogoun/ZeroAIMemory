@@ -5,7 +5,7 @@
 // окно предела — пустое поле — потолок, оба пустые — без предела, выше потолка — ошибка.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { SERVER_GROUPS, changedValues, draftOf, errorKey, fieldText, valueText } from '../src/lib/worksServer.ts';
+import { SERVER_GROUPS, changedValues, draftOf, errorKey, fieldShown, fieldText, valueText } from '../src/lib/worksServer.ts';
 import { limitsText, parseLimits } from '../src/lib/worksText.ts';
 
 /** Ключи секции `[works]` (как `KEYS` сервера, `works/server_settings.rs`). */
@@ -17,6 +17,8 @@ const KEYS = [
   'max_daily_tokens',
   'max_monthly_tokens',
   'max_parallel',
+  // M8.10 §3.2: интерактивная полоса слотов
+  'preprocess_parallel',
   'call_timeout_s',
   'batch_records',
   'at',
@@ -39,6 +41,16 @@ test('у каждого ключа [works] — подпись и одна стр
     assert.ok(!/[a-z]+_[a-z]+/.test(f.note), `${k}: ${f.note}`);
   }
   assert.match(fieldText('model_access')!.note, /куда угодно \/ только в локальную сеть \/ никуда/);
+});
+
+test('поле preprocess_parallel — только при признаке preprocess_lanes', () => {
+  assert.equal(fieldShown('preprocess_parallel', ['works', 'preprocess_lanes']), true);
+  assert.equal(fieldShown('preprocess_parallel', ['works', 'update']), false);
+  assert.equal(fieldShown('preprocess_parallel', []), false);
+  // прочие поля — без признака
+  assert.equal(fieldShown('max_parallel', []), true);
+  assert.equal(fieldText('preprocess_parallel')!.title, 'Справок к запросу одновременно');
+  assert.match(fieldText('max_parallel')!.note, /справки к запросам агента не считаются/);
 });
 
 test('значения для человека', () => {

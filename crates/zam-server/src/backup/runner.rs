@@ -7,12 +7,12 @@
 //!   снимает [`RunGuard`] — при итоге ([`RunGuard::run`], [`RunGuard::release`]) или при
 //!   уничтожении (паника потока копии, задача снята при остановке): итог тогда — ошибка
 //!   «прервана»;
-//! - [`RunGuard::run`] — копия тем же [`super::backup`] с [`super::BackupOpts::default`] в
-//!   блокирующем потоке (обработчики запросов на CPU-сервере не ждут её), после успеха при
-//!   `schedule = "daily"` — ротация `keep` ([`super::schedule::prune_list`], как у автокопии;
-//!   при `off` — без ротации, решение координатора 24), аудит `server.backup {by, ok, name, bytes,
-//!   ms, error}` и итог в [`RunState::last`]. Замок держится, пока поток копии жив: снятая задача
-//!   (остановка сервера) не отпускает его раньше конца копии;
+//! - [`RunGuard::run`] — копия тем же [`super::backup`] (каталог копий; кто держит замок — `by`
+//!   описи, M8.10 §11 M7) в блокирующем потоке (обработчики запросов на CPU-сервере не ждут её),
+//!   после успеха при `schedule = "daily"` — ротация `keep` ([`super::schedule::prune_list`], как
+//!   у автокопии; при `off` — без ротации, решение координатора 24), аудит `server.backup {by,
+//!   ok, name, bytes, ms, error}` и итог в [`RunState::last`]. Замок держится, пока поток копии
+//!   жив: снятая задача (остановка сервера) не отпускает его раньше конца копии;
 //! - [`BackupRunner::state`] — лёгкое чтение для опроса страницы раз в 3 с.
 //!
 //! Путь копии в аудите и ответе — только имя каталога копии; тексты ошибок — без путей каталога
@@ -45,13 +45,10 @@ pub enum RunBy {
 }
 
 impl RunBy {
-    /// Значение поля `by` (ответ, аудит).
+    /// Значение поля `by` (ответ, аудит, опись копии) — то же, что у описи
+    /// ([`super::CopyBy::as_str`]): одна таблица строк (рецензия A, дубль `CopyBy`/`RunBy`).
     pub fn as_str(self) -> &'static str {
-        match self {
-            RunBy::WebUi => "webui",
-            RunBy::Schedule => "schedule",
-            RunBy::Update => "update",
-        }
+        super::CopyBy::from(self).as_str()
     }
 }
 
@@ -280,7 +277,11 @@ impl RunGuard {
         // замок — в потоке копии: снятая задача не отпускает его раньше конца копии, паника
         // копии снимает его с итогом «прервана»
         let joined = tokio::task::spawn_blocking(move || {
-            let r = super::backup(&c, &BackupOpts::default());
+            let opts = BackupOpts {
+                by: Some(by.into()),
+                ..BackupOpts::default()
+            };
+            let r = super::backup(&c, &opts);
             let mut pruned = 0;
             if rotate_keep && r.is_ok() {
                 pruned = rotate(&self.removal, &c.backup.dir(&c.data_dir), c.backup.keep);

@@ -204,8 +204,13 @@ enum UpdateCmd {
     /// Помощник обновления (§5.3): скачать и проверить комплект выпуска, остановить службу,
     /// заменить файлы, запустить и дождаться /health; сбой — откат. Обычно его запускает сервер
     /// (кнопка «Обновить»: Linux — systemd по файлу запроса, Windows — копия exe); вручную —
-    /// с --to <версия>. Коды выхода: 0 — обновлено (или запроса нет), 1 — прочее
-    #[command(group(clap::ArgGroup::new("source").required(true).args(["request", "to"])))]
+    /// с --to <версия>; доводка прерванного обновления — --recover. Коды выхода: 0 — обновлено
+    /// (или запроса нет; доводка — файлы установки согласованы), 1 — прочее
+    #[command(group(
+        clap::ArgGroup::new("source")
+            .required(true)
+            .args(["request", "to", "recover"])
+    ))]
     Apply {
         /// Конфигурация сервера (та же, что у службы)
         #[arg(long)]
@@ -225,6 +230,17 @@ enum UpdateCmd {
         /// Сервер запущен не службой: он должен быть остановлен, помощник его не запускает
         #[arg(long)]
         no_service: bool,
+        /// Довести прерванное обновление по записи о намерении pending.json (код 1 — только
+        /// если файлы установки не приведены в согласованное состояние)
+        #[arg(long)]
+        recover: bool,
+        /// С --recover: остановить службу, довести и запустить её с ожиданием /health
+        #[arg(long, requires = "recover")]
+        restart: bool,
+        /// С --recover: откатить и задачу, после которой новая версия уже работала (базы
+        /// вернутся к копиям миграции — данные после обновления потеряются)
+        #[arg(long, requires = "recover")]
+        force_rollback: bool,
     },
     /// Ход последней задачи обновления (<data_dir>/update/status.json); коды выхода: 0 — есть
     /// задача или задач не было, 1 — ошибка
@@ -411,11 +427,18 @@ fn main() -> anyhow::Result<()> {
                 request,
                 to,
                 no_service,
+                recover,
+                restart,
+                force_rollback,
             },
     } = cmd
     {
         use zam_server::update::apply;
         let source = match to {
+            _ if recover => apply::Source::Recover {
+                restart,
+                force_rollback,
+            },
             Some(t) if !request => {
                 let bare = t.strip_prefix('v').unwrap_or(&t);
                 match zam_core::version::parse(bare) {
@@ -435,7 +458,6 @@ fn main() -> anyhow::Result<()> {
             source,
             no_service,
             start_timeout: None,
-            env: None,
             interrupt: None,
         }));
     }
@@ -490,6 +512,16 @@ async fn async_main(cmd: Cmd) -> anyhow::Result<()> {
                 .as_deref()
                 .and_then(|p| std::path::absolute(p).ok());
             let cfg = load(o)?;
+            // M8.10 §9.2.6: прерванное обновление не доведено — консольный сервер не стартует
+            // (под systemd доводку делает юнит `-recover` до старта службы)
+            if std::env::var_os("INVOCATION_ID").is_none() {
+                use zam_server::update::apply::{ServeGate, serve_block};
+                match serve_block(&cfg, config.as_deref()) {
+                    ServeGate::Start => {}
+                    ServeGate::Warn(w) => eprintln!("предупреждение: {w}"),
+                    ServeGate::Block(why) => anyhow::bail!(why),
+                }
+            }
             let pw = std::env::var("ZAM_ADMIN_PASSWORD").ok();
             let opts = zam_server::RunOptions {
                 config,
@@ -525,7 +557,11 @@ async fn async_main(cmd: Cmd) -> anyhow::Result<()> {
             json,
         } => {
             let cfg = load(opts)?;
-            let bo = zam_server::backup::BackupOpts { dir, zip };
+            let bo = zam_server::backup::BackupOpts {
+                dir,
+                zip,
+                by: Some(zam_server::backup::CopyBy::Console),
+            };
             let c = cfg.clone();
             let res =
                 tokio::task::spawn_blocking(move || zam_server::backup::backup(&c, &bo)).await?;
@@ -614,18 +650,60 @@ async fn async_main(cmd: Cmd) -> anyhow::Result<()> {
             fix,
             json,
         } => {
+            // M8.10 §10.2: права установки — у службы этого exe (SCM или юнит systemd); без
+            // `--config` — конфигурация службы из её командной строки, настройки — из неё же
+            // (рецензия T4, Minor 10 и N2)
+            let exe = std::env::current_exe().ok();
+            let install_dir = exe.as_deref().and_then(|e| e.parent()).map(PathBuf::from);
+            let installed = exe.as_deref().and_then(zam_server::service::installed_for);
+            let config = zam_server::doctor::service_config(
+                opts.config.as_deref(),
+                installed.as_ref().and_then(|i| i.config.as_deref()),
+                install_dir.as_deref(),
+            );
+            // конфигурация службы: относительные пути в ней — от каталога установки, как у
+            // службы (её рабочий каталог — каталог exe) **[решение исполнителя M8.10]**
+            if opts.config.is_none()
+                && config.is_some()
+                && let Some(d) = &install_dir
+            {
+                let _ = std::env::set_current_dir(d);
+            }
+            let service = installed.map(|i| i.name);
             // конфигурация не прочитана — код 2 (M7.4 §7.5 п. 4)
-            let cfg = match load(opts) {
+            let cfg = match load(Opts {
+                config: config.clone(),
+                ..opts
+            }) {
                 Ok(c) => c,
                 Err(e) => {
                     eprintln!("ошибка: конфигурация не прочитана: {e:#}");
+                    // рецензия T4, раунд 2, M2: конфигурация службы закрыта её правами
+                    let hint = config
+                        .as_deref()
+                        .and_then(|p| std::fs::File::open(p).err())
+                        .and_then(|io| {
+                            zam_server::doctor::config_denied_hint(
+                                io.kind(),
+                                zam_server::doctor::elevated(),
+                            )
+                        });
+                    if let Some(h) = hint {
+                        eprintln!("{h}");
+                    }
                     std::process::exit(2);
                 }
             };
             let env = std::env::var(zam_server::vault::keys::MASTER_KEY_ENV)
                 .ok()
                 .map(zeroize::Zeroizing::new);
-            let opts = zam_server::doctor::DoctorOpts { full, fix };
+            let opts = zam_server::doctor::DoctorOpts {
+                full,
+                fix,
+                config,
+                install_dir,
+                service,
+            };
             let env = env.as_deref().map(String::as_str);
             match zam_server::doctor::run(&cfg, opts, env).await {
                 Ok(rep) => {
@@ -657,9 +735,14 @@ async fn update_cmd(cmd: UpdateCmd) -> anyhow::Result<()> {
         UpdateCmd::Check { opts, json } => {
             // каталог данных не нужен: только `[update]`
             let cfg = load_config(opts)?;
-            let flavor = update::flavor(&zam_server::qdrant::exe_dir()?);
             let platform = zam_core::version::PLATFORM;
-            let checker = UpdateChecker::for_running(&cfg.update, version(), platform, flavor);
+            let checker = UpdateChecker::for_running(
+                &cfg.update,
+                version(),
+                platform,
+                update::running_flavor(),
+            );
+            let flavor = checker.flavor().to_string();
             let view = match checker.check_now().await {
                 Ok(v) => v,
                 Err(e) => {
@@ -670,7 +753,7 @@ async fn update_cmd(cmd: UpdateCmd) -> anyhow::Result<()> {
             if json {
                 println!("{}", serde_json::to_string(&view)?);
             } else {
-                println!("{}", view.text(version(), platform, flavor));
+                println!("{}", view.text(version(), platform, &flavor));
             }
             if view.error.is_some() {
                 std::process::exit(1);

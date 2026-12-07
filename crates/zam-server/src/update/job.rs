@@ -23,18 +23,27 @@
 //!   `request.json` и `status.json` читаются не больше [`FILE_MAX`] байт (ссылка на `/dev/zero`
 //!   или огромный файл не съедает память).
 //! - **Режим запуска** ([`detect_mode`], §5.1): служба Windows (SCM) с `--config` — кнопка
-//!   есть, без него — причина с полной командой `service install`; служба
+//!   есть, без него — причина с полной командой `service install`; установка, данные или
+//!   конфигурация доступны на запись не только администраторам, профиль пользователя, том без
+//!   прав — причина M8.10 §10.3 (`service::lockdown::no_button_reason`, итог кэшируется на
+//!   [`ACL_CACHE`]: страница опрашивает раз в 3 с); служба
 //!   systemd (`INVOCATION_ID` и юнит из `/proc/self/cgroup`, как проверка таймаута остановки) —
 //!   кнопка есть, если установлен помощник (`/etc/systemd/system/<имя>-update.path`), иначе
 //!   причина с полной командой `sudo <exe> service install --name … --user … --config …`
 //!   ([`Setup::install_command`]); консоль, NSSM и прочее — нет, причина с командой
 //!   `zam-server update apply`.
 //! - **Итог задачи в аудите** ([`audit_result`]): `server.update.result {from, to, state, error,
-//!   backup}`
-//!   за итоговый `status.json`, ещё не записанный в аудит, — ровно один раз между перезапусками
-//!   (метка `audited-<задача>` в рабочем каталоге); пишут старт сервера ([`boot`]), опрос
+//!   backup}` за итоговый `status.json`, ещё не записанный в аудит, — ровно один раз между
+//!   перезапусками (метка `audited-<задача>` в рабочем каталоге — JSON `{state, at}`: `pending`
+//!   до записи аудита, `done` после; M8.10 §11, D12; появляется сразу с телом — жёсткая ссылка на
+//!   записанный временный файл, [`claim_audit`]; без жёстких ссылок — см. [`Publish::New`]);
+//!   пишут старт сервера ([`boot`]), опрос
 //!   `GET /admin/update`, `POST /admin/update/apply` (итог прошлой задачи) и сбой задачи на
-//!   сервере. `backup` при старте — копия брошена прежним процессом, задача — `failed`.
+//!   сервере. Метка `pending` старше [`PENDING_RETRY_MIN`] мин (процесс упал между меткой и
+//!   записью) — повтор аудита при старте. Пустая или неразборная метка (так писал 0.0.33) —
+//!   «записано». После записи удаляются метки только задач старше своей (D19). `backup` при
+//!   старте — копия брошена прежним процессом, задача — `failed`; во время работы — копия в этом
+//!   процессе не идёт дольше [`BACKUP_IDLE_S`] с ([`expire_backup`], D23).
 //! - **Зависшая задача** ([`stale`], [`expire_stale`]; решение координатора, ревью T3): помощник
 //!   не взял запрос (`requested`, `request.json` на месте) дольше [`PICKUP_TIMEOUT_MIN`] мин или
 //!   шаг помощника (`requested` без файла запроса, `downloading` … `rolling_back`) без хода
@@ -44,9 +53,9 @@
 //!   Проверка — при
 //!   старте, в `GET /admin/update` и в `POST /admin/update/apply` перед отказом 409: зависшая
 //!   задача не держит кнопку вечно; в `detail` отказа — когда задачу сочтут зависшей
-//!   ([`running_detail`]). `backup` не судится: копию снимает сам сервер, брошенную снимает
-//!   [`boot`].
-//! - **Помощник на Windows** ([`spawn_helper`], §5.3 п. 3): копия своего exe в
+//!   ([`running_detail`]). `backup` здесь не судится: брошенную копию снимают старт ([`boot`]),
+//!   опрос и кнопка ([`expire_backup`], D23).
+//! - **Помощник на Windows** (`spawn_helper`, только Windows; §5.3 п. 3): копия своего exe в
 //!   `<update_dir>\bin\zam-server.exe` (каталог `bin` — новый, с DACL «SYSTEM, администраторы,
 //!   создатель», M8.9 §5.2) и запуск `update apply … --request` отсоединённым процессом. На Linux
 //!   помощника запускает systemd по файлу запроса. Сам помощник — `super::apply`.
@@ -67,6 +76,9 @@ use crate::RunMode;
 pub const REQUEST_FILE: &str = "request.json";
 /// Файл хода задачи в рабочем каталоге.
 pub const STATUS_FILE: &str = "status.json";
+/// Замок записи `status.json` в рабочем каталоге (M8.10 T5, раунд 1 рецензии): сервер и
+/// помощник пишут ход только под ним.
+pub const STATUS_LOCK_FILE: &str = "status.lock";
 /// Журнал помощника в рабочем каталоге (§5.3).
 pub const LOG_FILE: &str = "update.log";
 /// Предел `request.json` и `status.json`, байт: больше — файл не читается.
@@ -75,6 +87,12 @@ pub const FILE_MAX: u64 = 64 << 10;
 pub const SHOWN_MAX: usize = 300;
 /// Префикс метки «итог задачи записан в аудит».
 const AUDITED_PREFIX: &str = "audited-";
+/// Метка аудита `pending` старше этого (мин) — процесс упал между меткой и записью аудита: старт
+/// сервера ([`boot`]) пишет итог снова (M8.10 §11, D12).
+pub const PENDING_RETRY_MIN: i64 = 10;
+/// Задача `backup`, а копия в этом процессе не идёт дольше этого (с) — копию бросили:
+/// [`expire_backup`] (M8.10 §11, D23).
+pub const BACKUP_IDLE_S: i64 = 60;
 /// Срок, за который помощник берёт запрос (`requested`, файл запроса на месте), мин.
 pub const PICKUP_TIMEOUT_MIN: i64 = 10;
 /// Запас сверх `start_timeout_s` для шага помощника без хода, ч.
@@ -160,9 +178,116 @@ pub fn read_status(dir: &Path) -> Option<JobStatus> {
     }
 }
 
-/// Пишет `status.json` каталога `dir` атомарно (каталог создаётся).
+/// Пишет `status.json` каталога `dir` атомарно (каталог создаётся) под замком
+/// [`STATUS_LOCK_FILE`].
 pub fn write_status(dir: &Path, status: &JobStatus) -> io::Result<()> {
+    let _lock = lock_status(dir)?;
     write_json(dir, STATUS_FILE, status)
+}
+
+/// Предел ожидания замка `status.json`: запись хода — чтение и запись с `sync_all` (итог — с
+/// повтором `rename` до 10 с); дольше — другой писатель завис.
+const STATUS_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Замок записи `status.json` каталога `dir` (M8.10 T5, раунд 1 рецензии): исключительный замок
+/// (`flock`, `LockFileEx`) файла [`STATUS_LOCK_FILE`] — файл создаётся пустым; ссылка или не
+/// обычный файл на его месте — ошибка, как у прочих файлов каталога. Занят — ожидание до
+/// [`STATUS_LOCK_WAIT`], затем `TimedOut`. Снимается закрытием файла (и гибелью процесса).
+/// Сервер и помощник берут его на каждую запись хода; сверка и запись ([`update_status`]) — под
+/// одним замком: запись другого процесса между ними невозможна.
+fn lock_status(dir: &Path) -> io::Result<File> {
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join(STATUS_LOCK_FILE);
+    let f = open_regular(
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false),
+        &path,
+        false,
+    )?;
+    let t0 = std::time::Instant::now();
+    let mut pause = std::time::Duration::from_millis(2);
+    loop {
+        match f.try_lock() {
+            Ok(()) => return Ok(f),
+            Err(std::fs::TryLockError::WouldBlock) if t0.elapsed() < STATUS_LOCK_WAIT => {
+                std::thread::sleep(pause);
+                pause = (pause * 2).min(std::time::Duration::from_millis(50));
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!(
+                        "замок {} занят дольше {} с",
+                        path.display(),
+                        STATUS_LOCK_WAIT.as_secs()
+                    ),
+                ));
+            }
+            Err(std::fs::TryLockError::Error(e)) => return Err(e),
+        }
+    }
+}
+
+/// Сверка и запись хода под одним замком [`STATUS_LOCK_FILE`] (M8.10 T5, раунд 1 рецензии):
+/// `decide` получает ход на диске (нет или испорчен — `None`) и решает, что записать (`None` —
+/// ничего) и что вернуть. Итог (`done | rolled_back | failed`) — с повтором `rename` на
+/// занятость, как [`write_final_status`].
+pub fn update_status<T>(
+    dir: &Path,
+    decide: impl FnOnce(Option<JobStatus>) -> (Option<JobStatus>, T),
+) -> io::Result<T> {
+    let _lock = lock_status(dir)?;
+    let (next, out) = decide(read_status(dir));
+    if let Some(s) = next {
+        let publish = if s.state.terminal() {
+            Publish::ReplaceRetry
+        } else {
+            Publish::Replace
+        };
+        write_json_with(dir, STATUS_FILE, &s, publish)?;
+    }
+    Ok(out)
+}
+
+/// Подмена хода (сравнение с подменой под замком, [`update_status`]): на диске всё ещё
+/// `expected` (`None` — файла нет) — пишется `new`, `Ok(Ok(()))`; иначе ничего не пишется,
+/// `Ok(Err(ход на диске))`.
+pub fn replace_status_if(
+    dir: &Path,
+    expected: Option<&JobStatus>,
+    new: &JobStatus,
+) -> io::Result<Result<(), Option<JobStatus>>> {
+    update_status(dir, |disk| {
+        if disk.as_ref() == expected {
+            (Some(new.clone()), Ok(()))
+        } else {
+            (None, Err(disk))
+        }
+    })
+}
+
+/// Снятие задачи `was` ходом `failed` ([`replace_status_if`]): записано — `failed`; ход на диске
+/// изменился после чтения (помощник записал ход, задача началась) — он, без записи; сбой — WARN
+/// `what` и прежний `was`.
+fn expire_to(dir: &Path, was: JobStatus, failed: JobStatus, what: &str) -> JobStatus {
+    match replace_status_if(dir, Some(&was), &failed) {
+        Ok(Ok(())) => {
+            let error = failed.error.as_deref().unwrap_or("");
+            tracing::warn!(job = %was.job, error = %error, "{what}: failed");
+            failed
+        }
+        Ok(Err(disk)) => {
+            tracing::info!(job = %was.job, "{what}: ход изменился после чтения — не снимается");
+            disk.unwrap_or(was)
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "{what}: итог failed не записан");
+            was
+        }
+    }
 }
 
 /// Пишет `request.json` каталога `dir` атомарно (каталог создаётся).
@@ -230,7 +355,8 @@ pub fn open_task_file(o: &mut std::fs::OpenOptions, path: &Path) -> io::Result<F
 }
 
 /// Файл каталога данных на чтение — только обычный файл, без зависания на канале; ссылка
-/// разыменуется, как у самого сервера (замок `.zam.lock` и его дубль — `zam_store::lock_mark_with`).
+/// разыменуется, как у самого сервера (замок `.zam.lock` и его дубль —
+/// `zam_store::lock_mark_with`).
 pub fn open_data_file(path: &Path) -> io::Result<File> {
     open_regular(std::fs::OpenOptions::new().read(true), path, true)
 }
@@ -296,20 +422,50 @@ pub fn shown(s: &str) -> String {
 /// от 50 мс, в сумме до 10 с): итог — последняя запись помощника, без повтора она пропала бы, и
 /// задача осталась бы на последнем шаге до снятия зависшей.
 pub fn write_final_status(dir: &Path, status: &JobStatus) -> io::Result<()> {
-    write_json_with(dir, STATUS_FILE, status, true)
+    let _lock = lock_status(dir)?;
+    write_json_with(dir, STATUS_FILE, status, Publish::ReplaceRetry)
 }
 
 /// JSON через временный файл в том же каталоге, `sync_all` и `rename` поверх прежнего (ссылка на
 /// месте файла заменяется, её цель не трогается).
 fn write_json(dir: &Path, name: &str, value: &impl Serialize) -> io::Result<()> {
-    write_json_with(dir, name, value, false)
+    write_json_with(dir, name, value, Publish::Replace)
 }
 
-/// [`write_json`]; `retry` — `rename` с повтором на занятость ([`write_final_status`]).
-fn write_json_with(dir: &Path, name: &str, value: &impl Serialize, retry: bool) -> io::Result<()> {
+/// Как [`write_json_with`] ставит записанный временный файл на место.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Publish {
+    /// `rename` поверх прежнего.
+    Replace,
+    /// `rename` поверх прежнего с повтором на занятость ([`write_final_status`]).
+    ReplaceRetry,
+    /// Только новый файл ([`claim_audit`]): жёсткая ссылка на временный файл (`link`,
+    /// `CreateHardLinkW`) — файл появляется сразу с телом, на месте уже есть файл или ссылка —
+    /// `AlreadyExists`, как у `create_new`; временный файл затем удаляется. Файловая система без
+    /// жёстких ссылок (FAT, часть сетевых) — `create_new` и запись тела: там окно пустого файла
+    /// остаётся **[решение исполнителя M8.10]** — `rename` без замены есть не везде
+    /// (`renameat2` с `RENAME_NOREPLACE` — не на всех файловых системах Linux, в std его нет).
+    New,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Тест: «процесс падает» (паника) после записи временного файла, до того как он встал на
+    /// место ([`write_json_with`]).
+    static CRASH_BEFORE_PUBLISH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// [`write_json`] со способом публикации `publish` ([`Publish`]).
+fn write_json_with(
+    dir: &Path,
+    name: &str,
+    value: &impl Serialize,
+    publish: Publish,
+) -> io::Result<()> {
     std::fs::create_dir_all(dir)?;
     let body = serde_json::to_vec_pretty(value).map_err(io::Error::other)?;
     let tmp = dir.join(format!(".{name}.{:016x}.tmp", rand::random::<u64>()));
+    let path = dir.join(name);
     let res = (|| {
         // только новый файл: подложенный заранее (и ссылка) — ошибка
         let mut f = guarded(
@@ -320,16 +476,51 @@ fn write_json_with(dir: &Path, name: &str, value: &impl Serialize, retry: bool) 
         f.write_all(&body)?;
         f.sync_all()?;
         drop(f);
-        if retry {
-            zam_core::fsx::rename_retry(&tmp, &dir.join(name), |_, _, _| {})
-        } else {
-            std::fs::rename(&tmp, dir.join(name))
+        #[cfg(test)]
+        assert!(
+            !CRASH_BEFORE_PUBLISH.get(),
+            "тест: сбой до публикации {name}"
+        );
+        match publish {
+            Publish::Replace => std::fs::rename(&tmp, &path),
+            Publish::ReplaceRetry => zam_core::fsx::rename_retry(&tmp, &path, |_, _, _| {}),
+            Publish::New => link_new(&tmp, &path, &body),
         }
     })();
-    if res.is_err() {
+    if res.is_err() || publish == Publish::New {
         let _ = std::fs::remove_file(&tmp);
     }
     res
+}
+
+/// [`Publish::New`]: `path` — жёсткая ссылка на готовый `tmp`; без жёстких ссылок —
+/// `create_new` и `body` (не записано — созданный файл удаляется: пустой остался бы навсегда).
+/// Переход на запасной путь — WARN (раунд 1 рецензии T3, Minor 1): гарантия «метка сразу с
+/// телом» на такой файловой системе ослаблена, а метку берут один раз на задачу — шума нет.
+fn link_new(tmp: &Path, path: &Path, body: &[u8]) -> io::Result<()> {
+    match std::fs::hard_link(tmp, path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(e),
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                path = %path.display(),
+                "жёсткая ссылка не создана: метка пишется create_new — упавший посреди записи \
+                 процесс оставит пустую метку"
+            );
+            let mut f = guarded(
+                std::fs::OpenOptions::new().write(true).create_new(true),
+                false,
+            )
+            .open(path)?;
+            let written = f.write_all(body).and_then(|()| f.sync_all());
+            if written.is_err() {
+                drop(f);
+                let _ = std::fs::remove_file(path);
+            }
+            written
+        }
+    }
 }
 
 /// Вид режима запуска для API (`mode.kind`).
@@ -355,9 +546,11 @@ pub struct Mode {
     pub reason: Option<String>,
 }
 
-/// Путь-юнит помощника обновления службы `name` (`service install`, §5.1).
+/// Путь-юнит помощника обновления службы `name` (`service install`, §5.1): первый из
+/// [`crate::service::systemd::update_unit_paths`].
 pub fn helper_path_unit(name: &str) -> PathBuf {
-    PathBuf::from(format!("/etc/systemd/system/{name}-update.path"))
+    let [path, ..] = crate::service::systemd::update_unit_paths(name);
+    path
 }
 
 /// Причина режима консоли: обновить вручную или командой `zam-server update apply`.
@@ -396,20 +589,7 @@ impl Setup {
     /// и особыми символами — в кавычках ([`quote_arg`]).
     pub fn install_command(&self, kind: ModeKind, name: &str) -> String {
         let windows = kind == ModeKind::Windows;
-        let exe = self.exe.clone().unwrap_or_else(|| {
-            PathBuf::from(if windows {
-                "zam-server.exe"
-            } else {
-                "zam-server"
-            })
-        });
-        let config = self.config.clone().unwrap_or_else(|| {
-            if windows {
-                exe.parent().unwrap_or(Path::new("")).join("config.toml")
-            } else {
-                PathBuf::from("/etc/zeroaimemory/config.toml")
-            }
-        });
+        let (exe, config) = self.exe_and_config(windows);
         let q = |p: &Path| quote_arg(&p.display().to_string(), windows);
         if windows {
             let exe = q(&exe);
@@ -430,6 +610,54 @@ impl Setup {
                 quote_arg(&user, false),
                 q(&config)
             )
+        }
+    }
+
+    /// Свой exe и файл конфигурации; неизвестные — значения по умолчанию `service install`
+    /// (systemd — `/etc/zeroaimemory/config.toml`, Windows — `config.toml` рядом с exe).
+    fn exe_and_config(&self, windows: bool) -> (PathBuf, PathBuf) {
+        let exe = self.exe.clone().unwrap_or_else(|| {
+            PathBuf::from(if windows {
+                "zam-server.exe"
+            } else {
+                "zam-server"
+            })
+        });
+        let config = self.config.clone().unwrap_or_else(|| {
+            if windows {
+                exe.parent().unwrap_or(Path::new("")).join("config.toml")
+            } else {
+                PathBuf::from("/etc/zeroaimemory/config.toml")
+            }
+        });
+        (exe, config)
+    }
+
+    /// Команда доводки прерванного обновления (M8.10 §9.2.4) по режиму `kind` службы `service`:
+    /// systemd — `sudo <exe> update apply --config <c> --service <имя> --recover --restart`,
+    /// служба Windows — то же без `sudo`, из консоли администратора; консоль (и служба без
+    /// имени) — `<exe> update apply --config <c> --no-service --recover` после остановки
+    /// сервера. Пути — как у [`Self::install_command`].
+    pub fn recover_command(&self, kind: ModeKind, service: Option<&str>) -> String {
+        // консоль — по своей ОС; служба — по своему виду
+        let windows = match kind {
+            ModeKind::Windows => true,
+            ModeKind::Systemd => false,
+            ModeKind::Console => cfg!(windows),
+        };
+        let (exe, config) = self.exe_and_config(windows);
+        let q = |p: &Path| quote_arg(&p.display().to_string(), windows);
+        let head = format!("{} update apply --config {}", q(&exe), q(&config));
+        match (kind, service) {
+            (ModeKind::Systemd, Some(name)) => format!(
+                "sudo {head} --service {} --recover --restart",
+                quote_arg(name, false)
+            ),
+            (ModeKind::Windows, Some(name)) => format!(
+                "{head} --service {} --recover --restart (из консоли администратора)",
+                quote_arg(name, true)
+            ),
+            _ => format!("{head} --no-service --recover (после остановки сервера)"),
         }
     }
 
@@ -461,12 +689,52 @@ pub fn quote_arg(s: &str, windows: bool) -> String {
     }
 }
 
-/// Режим запуска процесса `run` (§5.1); `setup` — для команды `service install` в причине.
-/// Проверяет окружение и файлы при каждом вызове: помощник, поставленный `service install` без
-/// перезапуска сервера, виден сразу. Служба Windows без файла конфигурации (`setup.config` —
-/// `None`) — без кнопки: помощнику нужен `--config`; причина — с полной командой
-/// `service install` ([`Setup::install_command`]).
-pub fn detect_mode(run: &RunMode, setup: &Setup) -> Mode {
+/// Срок кэша проверки прав Windows в [`detect_mode`] (M8.10 §10.2) **[решение исполнителя
+/// M8.10]**.
+pub const ACL_CACHE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Причина режима без кнопки по правам Windows (M8.10 §10.2–§10.3) службы `name`: установка
+/// (каталог `setup.exe`), данные `cfg.data_dir`, конфигурация `setup.config`; итог — из кэша на
+/// [`ACL_CACHE`] по этим путям. Нет exe или конфигурации — `None` (проверять нечего). Не
+/// Windows — всегда `None`.
+pub fn acl_reason(setup: &Setup, cfg: &crate::config::ServerConfig, name: &str) -> Option<String> {
+    #[cfg(windows)]
+    {
+        use std::sync::Mutex;
+        use std::time::Instant;
+        type Entry = (Instant, (PathBuf, PathBuf, PathBuf, String), Option<String>);
+        static CACHE: Mutex<Option<Entry>> = Mutex::new(None);
+        let exe_dir = setup.exe.as_deref()?.parent()?.to_path_buf();
+        let config = setup.config.clone()?;
+        let key = (exe_dir, config, cfg.data_dir.clone(), name.to_string());
+        let mut c = CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((at, k, r)) = c.as_ref()
+            && *k == key
+            && at.elapsed() < ACL_CACHE
+        {
+            return r.clone();
+        }
+        let r = crate::service::lockdown::no_button_reason(&key.0, &key.1, cfg, name);
+        *c = Some((Instant::now(), key, r.clone()));
+        r
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (setup, cfg, name);
+        None
+    }
+}
+
+/// Режим запуска процесса `run` (§5.1); `setup` — для команды `service install` в причине,
+/// `cfg` — каталог данных для проверки прав Windows ([`acl_reason`]). Проверяет окружение и
+/// файлы при каждом вызове (права Windows — не чаще [`ACL_CACHE`]): помощник, поставленный
+/// `service install` без перезапуска сервера, виден сразу. Служба Windows без файла
+/// конфигурации (`setup.config` — `None`) — без кнопки: помощнику нужен `--config`; причина — с
+/// полной командой `service install` ([`Setup::install_command`]); установка, данные или
+/// конфигурация открыты на запись — без кнопки с причиной M8.10 §10.3.
+pub fn detect_mode(run: &RunMode, setup: &Setup, cfg: &crate::config::ServerConfig) -> Mode {
     match run {
         RunMode::WindowsService { name } if setup.config.is_none() => Mode {
             kind: ModeKind::Windows,
@@ -477,12 +745,15 @@ pub fn detect_mode(run: &RunMode, setup: &Setup) -> Mode {
                 setup.install_command(ModeKind::Windows, name)
             )),
         },
-        RunMode::WindowsService { name } => Mode {
-            kind: ModeKind::Windows,
-            service: Some(name.clone()),
-            can_apply: true,
-            reason: None,
-        },
+        RunMode::WindowsService { name } => {
+            let reason = acl_reason(setup, cfg, name);
+            Mode {
+                kind: ModeKind::Windows,
+                service: Some(name.clone()),
+                can_apply: reason.is_none(),
+                reason,
+            }
+        }
         RunMode::Console => systemd_mode(setup).unwrap_or_else(|| Mode {
             kind: ModeKind::Console,
             service: None,
@@ -633,10 +904,13 @@ pub fn state_name(s: JobState) -> String {
 /// помощника.
 fn pickup_hint(mode: &Mode, setup: &Setup, dir: &Path) -> String {
     match (mode.kind, mode.service.as_deref()) {
-        (ModeKind::Systemd, Some(name)) => format!(
-            "проверьте systemctl status {name}-update.path и выполните {}",
-            setup.install_command(ModeKind::Systemd, name)
-        ),
+        (ModeKind::Systemd, Some(name)) => {
+            let [path_unit, ..] = crate::service::systemd::update_unit_names(name);
+            format!(
+                "проверьте systemctl status {path_unit} и выполните {}",
+                setup.install_command(ModeKind::Systemd, name)
+            )
+        }
         _ => format!("см. {}", dir.join(LOG_FILE).display()),
     }
 }
@@ -691,26 +965,23 @@ pub fn expire_stale(
                     )
                 })
                 .unwrap_or_default();
+            // M8.10 §9.2.4: помощник мог погибнуть посреди замены — команда доводки
             format!(
                 "задача обновления прервана: помощник не сообщал о ходе с {}; проверьте службу и \
-                 {}{manifest}",
+                 {}{manifest}; если обновление прервано посреди замены файлов — доведите его: {}",
                 status.updated_at,
-                dir.join(LOG_FILE).display()
+                dir.join(LOG_FILE).display(),
+                setup.recover_command(mode.kind, mode.service.as_deref())
             )
         }
     };
-    tracing::warn!(job = %status.job, error = %error, "задача обновления зависла: failed");
     let failed = JobStatus {
         state: JobState::Failed,
         updated_at: fmt_ts(now),
         error: Some(error),
         ..status.clone()
     };
-    if let Err(e) = write_status(dir, &failed) {
-        tracing::warn!(error = %e, "зависшая задача обновления не отмечена как failed");
-        return status;
-    }
-    failed
+    expire_to(dir, status, failed, "задача обновления зависла")
 }
 
 /// Шаги задачи при старте сервера (см. модуль): брошенная копия (`backup`) — `failed`; зависшая
@@ -728,53 +999,260 @@ pub async fn boot(
     };
     let now = zam_store::time::now();
     if status.state == JobState::Backup {
-        status.state = JobState::Failed;
-        status.updated_at = fmt_ts(now);
-        status.error = Some(
-            "копия перед обновлением прервана: сервер перезапущен во время копии; обновление не \
-             начато"
-                .into(),
+        let failed = JobStatus {
+            state: JobState::Failed,
+            updated_at: fmt_ts(now),
+            error: Some(
+                "копия перед обновлением прервана: сервер перезапущен во время копии; обновление \
+                 не начато"
+                    .into(),
+            ),
+            ..status.clone()
+        };
+        status = expire_to(
+            dir,
+            status,
+            failed,
+            "задача обновления: копия брошена при старте",
         );
-        if let Err(e) = write_status(dir, &status) {
-            tracing::warn!(error = %e, "брошенная задача обновления не отмечена как failed");
+        if status.state == JobState::Backup {
             return;
         }
     }
     let status = expire_stale(dir, status, mode, setup, start_timeout_s, now);
-    audit_result(dir, system, &status).await;
+    sweep_audit_tmp(dir, now);
+    // повтор `pending` — только здесь: опрос страницы мог застать аудит, идущий в этом же процессе
+    if let Some(claim) = claim_audit(dir, &status, true, now) {
+        write_claimed(system, &status, claim).await;
+    }
+}
+
+/// Уборка временных файлов меток аудита `.audited-<задача>.<n>.tmp` (раунд 1 рецензии T3,
+/// Minor 3): процесс, упавший между записью и публикацией, оставляет такой файл навсегда (уборка
+/// меток берёт только `audited-`). Удаляются только старше [`PENDING_RETRY_MIN`] мин на `now`:
+/// запись метки столько не длится — записываемый сейчас файл не трогается. Сбои — без ошибки.
+fn sweep_audit_tmp(dir: &Path, now: Timestamp) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let limit = std::time::Duration::from_secs(u64::try_from(PENDING_RETRY_MIN).unwrap_or(0) * 60);
+    let now = std::time::SystemTime::from(now);
+    for e in rd.flatten() {
+        let n = e.file_name().to_string_lossy().into_owned();
+        if !(n.starts_with(&format!(".{AUDITED_PREFIX}")) && n.ends_with(".tmp")) {
+            continue;
+        }
+        let old = e
+            .metadata()
+            .ok()
+            .filter(std::fs::Metadata::is_file)
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| now.duration_since(t).ok())
+            .is_some_and(|age| age > limit);
+        if old {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
+/// Задача `backup`, а копия в этом процессе не идёт (`copy_running` — замок копий занят) дольше
+/// [`BACKUP_IDLE_S`] с от `updated_at` задачи и конца последней копии процесса (`last_finished`)
+/// — копию бросила задача, упавшая на сервере: `failed` «копия перед обновлением прервана»
+/// (M8.10 §11, D23). Итог — новый ход задачи либо прежний (не брошена или итог не записан —
+/// WARN). Аудит итога — у вызывающего. Вызывающий держит замок начала задачи.
+pub fn expire_backup(
+    dir: &Path,
+    status: JobStatus,
+    copy_running: bool,
+    last_finished: Option<Timestamp>,
+    now: Timestamp,
+) -> JobStatus {
+    if status.state != JobState::Backup || copy_running {
+        return status;
+    }
+    let quiet_from = [parse_ts(&status.updated_at).ok(), last_finished]
+        .into_iter()
+        .flatten()
+        .max();
+    let Some(from) = quiet_from else {
+        return status;
+    };
+    if now.duration_since(from) <= SignedDuration::from_secs(BACKUP_IDLE_S) {
+        return status;
+    }
+    let error = format!(
+        "копия перед обновлением прервана: копия не идёт дольше {} мин; обновление не начато",
+        BACKUP_IDLE_S / 60
+    );
+    let failed = JobStatus {
+        state: JobState::Failed,
+        updated_at: fmt_ts(now),
+        error: Some(error),
+        ..status.clone()
+    };
+    expire_to(dir, status, failed, "задача обновления: копия брошена")
 }
 
 /// Аудит `server.update.result {from, to, state, error, backup}` итоговой задачи (`backup` — имя
-/// копии перед обновлением или `null`) — ровно один раз:
-/// задача не итоговая или уже записана — ничего. Метка `audited-<задача>` берётся атомарно
-/// (`create_new`) **до** записи: одновременные вызовы (старт, опрос `GET /admin/update`, сбой
-/// задачи на сервере) пишут аудит один раз; сбой записи аудита снимает метку (повтор при
-/// следующем вызове), метку не создать — аудит не пишется (иначе — повтор на каждом опросе).
-/// Прежние метки удаляются.
+/// копии перед обновлением или `null`) — ровно один раз: задача не итоговая или уже записана —
+/// ничего ([`claim_audit`] без повтора `pending`, затем [`write_claimed`]).
 ///
 /// Зовётся при старте ([`boot`]) и при каждом `GET /admin/update`: помощник пишет `done` уже
 /// после того, как новый сервер ответил на `/health`, — при старте нового сервера задача ещё
 /// `starting`, её итог записывает опрос страницы (или следующий старт).
 pub async fn audit_result(dir: &Path, system: &SystemStore, status: &JobStatus) {
-    if !status.state.terminal() {
-        return;
-    }
-    let marker = dir.join(audited_marker(&status.job));
-    if marker.exists() {
-        return;
-    }
-    match std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&marker)
-    {
-        Ok(_) => {}
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return,
+    let (d, s) = (dir.to_path_buf(), status.clone());
+    let now = zam_store::time::now();
+    let claim = match tokio::task::spawn_blocking(move || claim_audit(&d, &s, false, now)).await {
+        Ok(c) => c,
         Err(e) => {
-            tracing::warn!(error = %e, "метка аудита итога обновления не записана: аудит отложен");
+            tracing::warn!(error = %e, "метка аудита итога обновления не проверена");
+            None
+        }
+    };
+    if let Some(claim) = claim {
+        write_claimed(system, status, claim).await;
+    }
+}
+
+/// Метка аудита итога (`audited-<задача>`, M8.10 §11, D12).
+#[derive(Debug, Serialize, Deserialize)]
+struct AuditMark {
+    state: MarkState,
+    at: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum MarkState {
+    /// Аудит начат: метка поставлена, запись ещё не подтверждена.
+    Pending,
+    /// `server.update.result` записан.
+    Done,
+}
+
+/// Что метка говорит об аудите задачи.
+enum Marked {
+    /// Метки нет.
+    Free,
+    /// `pending` с этого момента.
+    Pending(Timestamp),
+    /// Записано: `done`, а также пустая, не JSON, неизвестное состояние или время (метки 0.0.33
+    /// — пустой файл, M8.10 F26) и метка, которую не прочитать.
+    Done,
+}
+
+fn read_mark(path: &Path) -> Marked {
+    let bytes = match read_small(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Marked::Free,
+        Err(_) => return Marked::Done,
+    };
+    match serde_json::from_slice::<AuditMark>(&bytes) {
+        Ok(AuditMark {
+            state: MarkState::Pending,
+            at,
+        }) => parse_ts(&at).map_or(Marked::Done, Marked::Pending),
+        _ => Marked::Done,
+    }
+}
+
+/// Право записать итог задачи в аудит ([`claim_audit`]): метка `pending` поставлена; итог —
+/// [`AuditClaim::done`] или [`AuditClaim::release`].
+#[derive(Debug)]
+pub struct AuditClaim {
+    dir: PathBuf,
+    name: String,
+}
+
+impl AuditClaim {
+    /// Аудит записан: метка — `done` (атомарно); удаляются метки только задач старше своей
+    /// (порядок id — порядок создания, M8.10 §11, D19): метку новой задачи, итог которой пишется
+    /// одновременно, уборка не трогает.
+    pub fn done(self) {
+        let mark = AuditMark {
+            state: MarkState::Done,
+            at: fmt_ts(zam_store::time::now()),
+        };
+        if let Err(e) = write_json(&self.dir, &self.name, &mark) {
+            tracing::warn!(error = %e, "метка аудита итога обновления не отмечена done");
+        }
+        let Ok(rd) = std::fs::read_dir(&self.dir) else {
             return;
+        };
+        for e in rd.flatten() {
+            let n = e.file_name().to_string_lossy().into_owned();
+            if n.starts_with(AUDITED_PREFIX) && n < self.name {
+                let _ = std::fs::remove_file(e.path());
+            }
         }
     }
+
+    /// Аудит не записан: метка снимается — повтор при следующем вызове.
+    pub fn release(self) {
+        let _ = std::fs::remove_file(self.dir.join(&self.name));
+    }
+}
+
+/// Блокирующая часть [`audit_result`]: итоговую задачу `status` нужно записать в аудит — метка
+/// `pending` поставлена этим вызовом (только новый файл, [`Publish::New`] — одновременные вызовы
+/// берут её один раз). Метка `done` или неразборная — ничего; `pending` — только при
+/// `retry_pending` (старт сервера) и старше [`PENDING_RETRY_MIN`] мин на `now`. Метку не создать
+/// — WARN, ничего (иначе — повтор на каждом опросе). Метка появляется сразу с телом (жёсткая
+/// ссылка на записанный временный файл): упавший посреди записи процесс не оставляет пустой
+/// метки, которая читалась бы как «записано» (раунд 1 рецензии T3, Minor 2) — при жёстких
+/// ссылках; без них — см. [`Publish::New`] (переход на запасной путь — WARN).
+pub fn claim_audit(
+    dir: &Path,
+    status: &JobStatus,
+    retry_pending: bool,
+    now: Timestamp,
+) -> Option<AuditClaim> {
+    if !status.state.terminal() {
+        return None;
+    }
+    let name = audited_marker(&status.job);
+    let path = dir.join(&name);
+    let pending = AuditMark {
+        state: MarkState::Pending,
+        at: fmt_ts(now),
+    };
+    let claim = || AuditClaim {
+        dir: dir.to_path_buf(),
+        name: name.clone(),
+    };
+    match read_mark(&path) {
+        Marked::Done => None,
+        Marked::Pending(at) => {
+            let old = now.duration_since(at) > SignedDuration::from_mins(PENDING_RETRY_MIN);
+            if !(retry_pending && old) {
+                return None;
+            }
+            tracing::warn!(job = %status.job, "аудит итога обновления не подтверждён прежним процессом — повтор");
+            match write_json(dir, &name, &pending) {
+                Ok(()) => Some(claim()),
+                Err(e) => {
+                    tracing::warn!(error = %e, "метка аудита итога обновления не записана");
+                    None
+                }
+            }
+        }
+        Marked::Free => match write_json_with(dir, &name, &pending, Publish::New) {
+            Ok(()) => Some(claim()),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => None,
+            Err(e) => {
+                tracing::warn!(error = %e, "метка аудита итога обновления не записана: аудит отложен");
+                None
+            }
+        },
+    }
+}
+
+/// Запись `server.update.result` по метке `claim` ([`claim_audit`]): успех — метка `done`, сбой —
+/// метка снимается (WARN). Файлы меток — в блокирующем потоке. Обработчик запроса зовёт
+/// [`claim_audit`] и её не сам, а в задаче tokio (`tokio::spawn`): обработчик, снятый обрывом
+/// соединения, бросил бы метку `pending` до перезапуска (раунд 1 рецензии T3, Minor 1).
+pub async fn write_claimed(system: &SystemStore, status: &JobStatus, claim: AuditClaim) {
     let details = json!({
         "from": status.from,
         "to": status.to,
@@ -794,18 +1272,10 @@ pub async fn audit_result(dir: &Path, system: &SystemStore, status: &JobStatus) 
         .await
     {
         tracing::warn!(error = %e, "аудит server.update.result не записан");
-        let _ = std::fs::remove_file(&marker);
+        let _ = tokio::task::spawn_blocking(move || claim.release()).await;
         return;
     }
-    let own = marker.file_name().map(std::ffi::OsStr::to_os_string);
-    if let Ok(rd) = std::fs::read_dir(dir) {
-        for e in rd.flatten() {
-            let n = e.file_name();
-            if n.to_string_lossy().starts_with(AUDITED_PREFIX) && Some(&n) != own.as_ref() {
-                let _ = std::fs::remove_file(e.path());
-            }
-        }
-    }
+    let _ = tokio::task::spawn_blocking(move || claim.done()).await;
 }
 
 /// Имя метки задачи `job`: символы вне `[A-Za-z0-9_-]` — `_`, не длиннее 64.
@@ -836,18 +1306,46 @@ fn audited_marker(job: &str) -> String {
 /// службы.
 #[cfg(windows)]
 pub fn spawn_helper(dir: &Path, config: &Path, service: &str) -> io::Result<()> {
-    spawn_helper_from(&std::env::current_exe()?, dir, config, service)
+    spawn_helper_from(
+        &std::env::current_exe()?,
+        dir,
+        config,
+        service,
+        &["--request"],
+    )
 }
 
-/// [`spawn_helper`] с копией `exe` (тест — безвредный системный exe вместо самого теста).
+/// Доводка прерванного обновления сторожем службы Windows (M8.10 §9.2.6): тот же запуск, что
+/// у [`spawn_helper`], с ключами `--recover --restart` вместо `--request`.
 #[cfg(windows)]
-fn spawn_helper_from(exe: &Path, dir: &Path, config: &Path, service: &str) -> io::Result<()> {
+pub fn spawn_recover(dir: &Path, config: &Path, service: &str) -> io::Result<()> {
+    spawn_helper_from(
+        &std::env::current_exe()?,
+        dir,
+        config,
+        service,
+        &["--recover", "--restart"],
+    )
+}
+
+/// [`spawn_helper`] с копией `exe` (тест — безвредный системный exe вместо самого теста) и
+/// аргументами режима помощника `mode_args` после общих (`--request`; M8.10 F21 — общий запуск
+/// для других режимов). Прежний `bin` занят (помощник ещё работает: Windows не удаляет открытый
+/// exe, [`helper_busy`]) — ошибка с текстом для человека (M8.10 §11, D16), ошибка ОС — в WARN;
+/// прочий отказ удалить `bin` — с путём и исходным текстом ОС.
+#[cfg(windows)]
+pub(crate) fn spawn_helper_from(
+    exe: &Path,
+    dir: &Path,
+    config: &Path,
+    service: &str,
+    mode_args: &[&str],
+) -> io::Result<()> {
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
     const DETACHED_PROCESS: u32 = 0x0000_0008;
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
     const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
-    const ERROR_ACCESS_DENIED: i32 = 5;
     let install = exe
         .parent()
         .ok_or_else(|| io::Error::other("каталог zam-server не найден"))?;
@@ -858,13 +1356,28 @@ fn spawn_helper_from(exe: &Path, dir: &Path, config: &Path, service: &str) -> io
     // (помощник ещё работает) — ошибка, задача не начинается.
     std::fs::create_dir_all(dir)?;
     let bin = dir.join("bin");
+    let helper = bin.join("zam-server.exe");
     match std::fs::remove_dir_all(&bin) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
+        Err(e) if helper_busy(&e, &helper) => {
+            tracing::warn!(error = %e, bin = %bin.display(), "помощник обновления: прежний каталог bin занят");
+            return Err(io::Error::new(
+                e.kind(),
+                format!(
+                    "прежний помощник ещё работает ({} занят); дождитесь его итога",
+                    bin.display()
+                ),
+            ));
+        }
+        Err(e) => {
+            return Err(io::Error::new(
+                e.kind(),
+                format!("прежний каталог помощника {} не удалён: {e}", bin.display()),
+            ));
+        }
     }
     crate::vault::acl::create_private_dir(&bin)?;
-    let helper = bin.join("zam-server.exe");
     std::fs::copy(exe, &helper)?;
     let spawn = |flags: u32| {
         Command::new(&helper)
@@ -874,7 +1387,7 @@ fn spawn_helper_from(exe: &Path, dir: &Path, config: &Path, service: &str) -> io
             .arg(service)
             .arg("--install-dir")
             .arg(install)
-            .arg("--request")
+            .args(mode_args)
             .current_dir(install)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -890,6 +1403,31 @@ fn spawn_helper_from(exe: &Path, dir: &Path, config: &Path, service: &str) -> io
             spawn(base).map(drop)
         }
         Err(e) => Err(e),
+    }
+}
+
+/// Код Windows `ERROR_ACCESS_DENIED`.
+#[cfg(windows)]
+const ERROR_ACCESS_DENIED: i32 = 5;
+/// Код Windows `ERROR_SHARING_VIOLATION`.
+#[cfg(windows)]
+const ERROR_SHARING_VIOLATION: i32 = 32;
+
+/// Отказ `e` удалить каталог `bin` — занятость прежним помощником (раунд 1 рецензии T3, Minor 4;
+/// коды — пробой на Windows 11): файл в `bin` открыт другим процессом без общего удаления —
+/// `ERROR_SHARING_VIOLATION` (32); exe работающего процесса Windows не удаляет с
+/// `ERROR_ACCESS_DENIED` (5), но тот же код даёт и запрет DACL — поэтому 5 — занятость, только
+/// если exe помощника `helper` не открыть на запись с кодом 32 (образ работающего процесса;
+/// при запрете DACL — снова 5) **[решение исполнителя M8.10]**. Прочее — не занятость.
+#[cfg(windows)]
+fn helper_busy(e: &io::Error, helper: &Path) -> bool {
+    match e.raw_os_error() {
+        Some(ERROR_SHARING_VIOLATION) => true,
+        Some(ERROR_ACCESS_DENIED) => std::fs::OpenOptions::new()
+            .write(true)
+            .open(helper)
+            .is_err_and(|w| w.raw_os_error() == Some(ERROR_SHARING_VIOLATION)),
+        _ => false,
     }
 }
 
@@ -1177,8 +1715,10 @@ mod tests {
         );
         assert!(!d.join(REQUEST_FILE).exists());
         assert_eq!(read_status(&d).unwrap(), got);
-        // (a) служба Windows — журнал помощника
+        // (a) служба Windows — журнал помощника; снимается ход, прочитанный с диска (раунд 1
+        // рецензии T5: сравнение с подменой)
         write_request(&d, &req).unwrap();
+        write_status(&d, &old).unwrap();
         let e = expire_stale(&d, old, &svc(ModeKind::Windows, "zam-x"), &setup, 900, now)
             .error
             .unwrap();
@@ -1186,13 +1726,16 @@ mod tests {
         assert!(!d.join(REQUEST_FILE).exists());
         // (b) шаг помощника без хода: до замены файлов — без описи отката
         let late = ts("2026-12-03T13:01:01Z");
+        write_status(&d, &job_at(Downloading, AT)).unwrap();
         let got = expire_stale(&d, job_at(Downloading, AT), &systemd, &setup, 60, late);
         assert_eq!(got.state, Failed);
+        let recover = setup.recover_command(ModeKind::Systemd, Some("zam-x"));
         assert_eq!(
             got.error.unwrap(),
             format!(
                 "задача обновления прервана: помощник не сообщал о ходе с {AT}; проверьте службу \
-                 и {log}"
+                 и {log}; если обновление прервано посреди замены файлов — доведите его: \
+                 {recover}"
             )
         );
         assert_eq!(read_status(&d).unwrap().state, Failed);
@@ -1200,12 +1743,13 @@ mod tests {
         let manifest = setup.rollback_manifest(&d, "0.0.33").unwrap();
         assert!(manifest.ends_with(Path::new("rollback-0.0.33").join("rollback.json")));
         for s in [Installing, Starting, RollingBack] {
+            write_status(&d, &job_at(s, AT)).unwrap();
             let e = expire_stale(&d, job_at(s, AT), &systemd, &setup, 60, late)
                 .error
                 .unwrap();
             assert!(
-                e.ends_with(&format!(
-                    "; замена файлов могла начаться — прежние файлы и их опись: {}",
+                e.contains(&format!(
+                    "; замена файлов могла начаться — прежние файлы и их опись: {}; ",
                     manifest.display()
                 )),
                 "{s:?}: {e}"
@@ -1213,6 +1757,91 @@ mod tests {
         }
         // exe неизвестен — без описи
         assert_eq!(Setup::default().rollback_manifest(&d, "0.0.33"), None);
+    }
+
+    /// M8.10 §9.2.4: причина зависшей задачи (`Silent`) дополняется командой доводки по режиму:
+    /// systemd — через `sudo` с `--service <имя> --recover --restart`, служба Windows — из
+    /// консоли администратора, консоль — `--no-service --recover` после остановки сервера.
+    #[test]
+    fn expire_stale_reason_has_recover_command() {
+        let d = crate::test_util::dir_in_target("update-expire-recover");
+        let late = ts("2026-12-03T13:01:01Z");
+        let setup = setup();
+        let mode = |kind, service: Option<&str>| Mode {
+            kind,
+            service: service.map(str::to_string),
+            can_apply: kind != ModeKind::Console,
+            reason: None,
+        };
+        let head = |windows: bool| {
+            let (exe, config) = setup.exe_and_config(windows);
+            let q = |p: &Path| quote_arg(&p.display().to_string(), windows);
+            format!("{} update apply --config {}", q(&exe), q(&config))
+        };
+        assert!(head(false).starts_with("'/opt/zam dir/zam-server' update apply"));
+        for (m, want) in [
+            (
+                mode(ModeKind::Systemd, Some("zam-x")),
+                format!("sudo {} --service zam-x --recover --restart", head(false)),
+            ),
+            (
+                mode(ModeKind::Windows, Some("zam-x")),
+                format!(
+                    "{} --service zam-x --recover --restart (из консоли администратора)",
+                    head(true)
+                ),
+            ),
+            (
+                mode(ModeKind::Console, None),
+                format!(
+                    "{} --no-service --recover (после остановки сервера)",
+                    head(cfg!(windows))
+                ),
+            ),
+        ] {
+            // снимается ход, прочитанный с диска (раунд 1 рецензии T5: сравнение с подменой)
+            write_status(&d, &job_at(Installing, AT)).unwrap();
+            let e = expire_stale(&d, job_at(Installing, AT), &m, &setup, 60, late)
+                .error
+                .unwrap();
+            assert!(
+                e.ends_with(&format!(
+                    "; если обновление прервано посреди замены файлов — доведите его: {want}"
+                )),
+                "{e}"
+            );
+            assert!(e.contains("--recover"), "{e}");
+        }
+    }
+
+    /// Раунд 1 рецензии T3, Minor 3: брошенные временные файлы меток аудита старше
+    /// `PENDING_RETRY_MIN` удаляются при старте, свежие (запись идёт) и прочие файлы — нет.
+    #[test]
+    fn audit_tmp_swept_by_age() {
+        let d = crate::test_util::dir_in_target("update-audit-tmp-sweep");
+        let now = ts("2026-12-03T10:30:00Z");
+        let at = |s: &str| std::time::SystemTime::from(ts(s));
+        let files = [
+            (".audited-j1.00ab.tmp", "2026-12-03T10:00:00Z", false),
+            (".audited-j2.00cd.tmp", "2026-12-03T10:25:00Z", true),
+            ("audited-j1", "2026-12-03T10:00:00Z", true),
+            (".status.json.00ef.tmp", "2026-12-03T10:00:00Z", true),
+        ];
+        for (name, mtime, _) in files {
+            let p = d.join(name);
+            std::fs::write(&p, b"{}").unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&p)
+                .unwrap()
+                .set_modified(at(mtime))
+                .unwrap();
+        }
+        sweep_audit_tmp(&d, now);
+        for (name, _, kept) in files {
+            assert_eq!(d.join(name).exists(), kept, "{name}");
+        }
+        sweep_audit_tmp(&d.join("нет"), now);
     }
 
     /// Итог задачи пишется так же, как ход (с повтором `rename` на занятость — Windows).
@@ -1227,6 +1856,7 @@ mod tests {
         let names: Vec<String> = std::fs::read_dir(&d)
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n != STATUS_LOCK_FILE)
             .collect();
         assert_eq!(names, [STATUS_FILE], "{names:?}");
     }
@@ -1275,12 +1905,423 @@ mod tests {
         let d = crate::test_util::dir_in_target("update-helper-spawn");
         let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
         let src = PathBuf::from(root).join("System32").join("whoami.exe");
-        spawn_helper_from(&src, &d, Path::new("C:\\zam\\config.toml"), "zam-test").unwrap();
+        spawn_helper_from(
+            &src,
+            &d,
+            Path::new("C:\\zam\\config.toml"),
+            "zam-test",
+            &["--request"],
+        )
+        .unwrap();
         let copy = d.join("bin").join("zam-server.exe");
         assert_eq!(
             std::fs::metadata(&copy).unwrap().len(),
             std::fs::metadata(&src).unwrap().len()
         );
+    }
+
+    /// M8.10 §11, D16: прежний помощник ещё работает — файл в `<dir>\bin` открыт без общего
+    /// доступа (`ERROR_SHARING_VIOLATION`, 32; работающий exe — `running_helper_bin_text`):
+    /// новый помощник не запускается, причина — человеческим текстом с путём `bin`, а не ошибкой
+    /// ОС; файл не тронут.
+    #[cfg(windows)]
+    #[test]
+    fn busy_helper_bin_text() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let d = crate::test_util::dir_in_target("update-helper-busy");
+        let bin = d.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let held = bin.join("zam-server.exe");
+        std::fs::write(&held, b"old helper").unwrap();
+        let open = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&held)
+            .unwrap();
+        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+        let src = PathBuf::from(root).join("System32").join("whoami.exe");
+        let e = spawn_helper_from(
+            &src,
+            &d,
+            Path::new("C:\\zam\\config.toml"),
+            "zam-test",
+            &["--request"],
+        )
+        .unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            format!(
+                "прежний помощник ещё работает ({} занят); дождитесь его итога",
+                bin.display()
+            )
+        );
+        drop(open);
+        assert_eq!(std::fs::read(&held).unwrap(), b"old helper");
+    }
+
+    /// Процесс теста, снимаемый при выходе из области (и при панике).
+    #[cfg(windows)]
+    struct Killed(std::process::Child);
+
+    #[cfg(windows)]
+    impl Drop for Killed {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// D16 с настоящим процессом (раунд 1 рецензии T3, Minor 4): exe работающего помощника
+    /// Windows не удаляет с `ERROR_ACCESS_DENIED` (5), а не 32, как у открытого файла, — текст
+    /// тот же. Вместо помощника — копия `PING.EXE` (живёт ~30 с; снимается после проверки).
+    #[cfg(windows)]
+    #[test]
+    fn running_helper_bin_text() {
+        let d = crate::test_util::dir_in_target("update-helper-running");
+        let bin = d.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let old = bin.join("zam-server.exe");
+        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+        let sys32 = PathBuf::from(root).join("System32");
+        std::fs::copy(sys32.join("PING.EXE"), &old).unwrap();
+        let running = Killed(
+            std::process::Command::new(&old)
+                .args(["-n", "30", "127.0.0.1"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        // код ОС — тот, ради которого проверка: работающий exe не удаляется с кодом 5
+        assert_eq!(
+            std::fs::remove_file(&old).unwrap_err().raw_os_error(),
+            Some(ERROR_ACCESS_DENIED)
+        );
+        let e = spawn_helper_from(
+            &sys32.join("whoami.exe"),
+            &d,
+            Path::new("C:\\zam\\config.toml"),
+            "zam-test",
+            &["--request"],
+        )
+        .unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            format!(
+                "прежний помощник ещё работает ({} занят); дождитесь его итога",
+                bin.display()
+            )
+        );
+        drop(running);
+        assert!(old.exists(), "exe прежнего помощника не тронут");
+    }
+
+    /// Отказ удалить `bin` не от занятости (раунд 1 рецензии T3, Minor 4): DACL запрещает
+    /// удаление (тот же `ERROR_ACCESS_DENIED`, 5, что у работающего exe), помощник не запущен —
+    /// ошибка с путём и исходным текстом ОС, а не «прежний помощник ещё работает». Запрет
+    /// снимается и при панике.
+    #[cfg(windows)]
+    #[test]
+    fn bin_denied_keeps_os_error() {
+        /// `icacls <путь> <аргументы>`: успех — иначе паника.
+        fn icacls(path: &Path, args: &[&str]) {
+            let st = std::process::Command::new("icacls")
+                .arg(path)
+                .args(args)
+                .stdout(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert!(st.success(), "icacls {} {args:?}: {st}", path.display());
+        }
+        /// Снимает запреты «Все» с путей (каталог — первым).
+        struct Undeny(Vec<PathBuf>);
+        impl Drop for Undeny {
+            fn drop(&mut self) {
+                for p in &self.0 {
+                    let _ = std::process::Command::new("icacls")
+                        .arg(p)
+                        .args(["/remove:d", "*S-1-1-0"])
+                        .stdout(std::process::Stdio::null())
+                        .status();
+                }
+            }
+        }
+        let d = crate::test_util::dir_in_target("update-helper-denied");
+        let bin = d.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let old = bin.join("zam-server.exe");
+        std::fs::write(&old, b"old helper").unwrap();
+        let _undo = Undeny(vec![bin.clone(), old.clone()]);
+        // «Все»: удалять файл и удалять в каталоге запрещено
+        icacls(&old, &["/deny", "*S-1-1-0:(D)"]);
+        icacls(&bin, &["/deny", "*S-1-1-0:(DC)"]);
+        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+        let src = PathBuf::from(root).join("System32").join("whoami.exe");
+        let e = spawn_helper_from(
+            &src,
+            &d,
+            Path::new("C:\\zam\\config.toml"),
+            "zam-test",
+            &["--request"],
+        )
+        .unwrap_err();
+        let t = e.to_string();
+        assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{t}");
+        let head = format!("прежний каталог помощника {} не удалён: ", bin.display());
+        assert!(t.starts_with(&head), "{t}");
+        assert!(t.ends_with("(os error 5)"), "{t}");
+    }
+
+    /// Метка аудита итога задачи `job` в каталоге `d`: её JSON (`None` — метки нет).
+    fn marker_of(d: &Path, job: &str) -> Option<serde_json::Value> {
+        let raw = std::fs::read(d.join(audited_marker(job))).ok()?;
+        Some(serde_json::from_slice(&raw).unwrap_or(serde_json::Value::Null))
+    }
+
+    /// Хранилище аудита в каталоге `d` и записи `server.update.result` по задаче `job`.
+    async fn results(sys: &SystemStore, job: &str) -> usize {
+        sys.list_audit(100, None)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.action == "server.update.result" && r.target.as_deref() == Some(job))
+            .count()
+    }
+
+    /// Итоговая задача `job` (`done`).
+    fn done_job(job: &str) -> JobStatus {
+        JobStatus {
+            job: job.into(),
+            state: Done,
+            ..sample_status()
+        }
+    }
+
+    /// M8.10 §11, D12 (и F26): метка — JSON `{state, at}`; `pending` ставится до записи аудита,
+    /// `done` — после; `pending` — повтор только при старте и только старше 10 мин; пустая или
+    /// не JSON метка (0.0.33) — `done`, повтора нет.
+    #[tokio::test]
+    async fn audit_marker_pending_done_and_boot_retry() {
+        let d = crate::test_util::dir_in_target("update-audit-marker");
+        let dd = zam_store::DataDir::open(&d.join("data")).unwrap();
+        let sys = SystemStore::open(&dd).unwrap();
+        let upd = d.join("update");
+        let j = done_job("01JOBDONE0000000000000000A");
+        write_status(&upd, &j).unwrap();
+        // обычный аудит: одна запись, метка — done
+        audit_result(&upd, &sys, &j).await;
+        audit_result(&upd, &sys, &j).await;
+        assert_eq!(results(&sys, &j.job).await, 1);
+        let m = marker_of(&upd, &j.job).unwrap();
+        assert_eq!(m["state"], "done", "{m}");
+        assert!(parse_ts(m["at"].as_str().unwrap()).is_ok(), "{m}");
+
+        // процесс упал между меткой и записью аудита: метка pending
+        let k = done_job("01JOBPEND0000000000000000B");
+        write_status(&upd, &k).unwrap();
+        let pending = |at: Timestamp| {
+            let body = json!({"state": "pending", "at": fmt_ts(at)}).to_string();
+            std::fs::write(upd.join(audited_marker(&k.job)), body).unwrap();
+        };
+        let now = zam_store::time::now();
+        // опрос страницы pending не повторяет: аудит, возможно, идёт в этом процессе
+        pending(now - SignedDuration::from_mins(30));
+        audit_result(&upd, &sys, &k).await;
+        assert_eq!(results(&sys, &k.job).await, 0);
+        // старт: pending моложе 10 мин — не повторяется
+        let (mode, setup) = (
+            Mode {
+                kind: ModeKind::Console,
+                service: None,
+                can_apply: false,
+                reason: None,
+            },
+            Setup::default(),
+        );
+        pending(now - SignedDuration::from_mins(9));
+        boot(&upd, &sys, &mode, &setup, 900).await;
+        assert_eq!(results(&sys, &k.job).await, 0);
+        assert_eq!(marker_of(&upd, &k.job).unwrap()["state"], "pending");
+        // старт: старше 10 мин — повтор, метка done; следующий старт — без записи
+        pending(now - SignedDuration::from_mins(11));
+        boot(&upd, &sys, &mode, &setup, 900).await;
+        assert_eq!(results(&sys, &k.job).await, 1);
+        assert_eq!(marker_of(&upd, &k.job).unwrap()["state"], "done");
+        boot(&upd, &sys, &mode, &setup, 900).await;
+        assert_eq!(results(&sys, &k.job).await, 1);
+
+        // метки 0.0.33 — пустой файл; не JSON — тоже «записано»: повтора нет ни при старте, ни
+        // в опросе
+        for (i, body) in ["", "не json", "[1]"].into_iter().enumerate() {
+            let old = done_job(&format!("01JOBOLD{i}00000000000000000C"));
+            write_status(&upd, &old).unwrap();
+            std::fs::write(upd.join(audited_marker(&old.job)), body).unwrap();
+            boot(&upd, &sys, &mode, &setup, 900).await;
+            audit_result(&upd, &sys, &old).await;
+            assert_eq!(results(&sys, &old.job).await, 0, "{body:?}");
+        }
+    }
+
+    /// Раунд 1 рецензии T3, Minor 2: метка аудита появляется сразу с телом. Процесс, упавший
+    /// посреди её записи, не оставляет пустой метки (по F26 — «записано», итог потерян бы
+    /// навсегда): метки нет, следующий вызов берёт право записи. Одновременные вызовы берут право
+    /// один раз, и читатель ни разу не видит метку пустой или неполной.
+    #[test]
+    fn audit_marker_never_empty() {
+        let d = crate::test_util::dir_in_target("update-audit-no-empty");
+        let now = zam_store::time::now();
+        let j = done_job("01JOBCRASH000000000000000D");
+        CRASH_BEFORE_PUBLISH.set(true);
+        let crashed = std::panic::catch_unwind(|| claim_audit(&d, &j, false, now));
+        CRASH_BEFORE_PUBLISH.set(false);
+        assert!(crashed.is_err(), "сбой до публикации не сработал");
+        assert!(marker_of(&d, &j.job).is_none(), "пустой метки нет");
+        let claim = claim_audit(&d, &j, false, now).expect("метки нет — право записи");
+        assert_eq!(marker_of(&d, &j.job).unwrap()["state"], "pending");
+        assert!(claim_audit(&d, &j, false, now).is_none());
+        claim.done();
+        assert_eq!(marker_of(&d, &j.job).unwrap()["state"], "done");
+
+        // гонка: 4 вызова на задачу, читатель метки — всё время записи
+        for i in 0..20 {
+            let j = done_job(&format!("01JOBRACE{i:02}0000000000000000E"));
+            let path = d.join(audited_marker(&j.job));
+            let stop = std::sync::atomic::AtomicBool::new(false);
+            let won = std::thread::scope(|s| {
+                let reader = s.spawn(|| {
+                    while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                        if let Ok(b) = std::fs::read(&path) {
+                            let m: serde_json::Value = serde_json::from_slice(&b)
+                                .unwrap_or_else(|e| panic!("метка {b:?}: {e}"));
+                            assert!(m["state"].is_string(), "{m}");
+                        }
+                    }
+                });
+                let claims: Vec<_> = (0..4)
+                    .map(|_| s.spawn(|| claim_audit(&d, &j, false, now)))
+                    .collect();
+                let joined: Vec<_> = claims.into_iter().map(|c| c.join()).collect();
+                // читатель останавливается до разбора итогов: паника вызова не вешает тест
+                stop.store(true, std::sync::atomic::Ordering::SeqCst);
+                assert!(reader.join().is_ok(), "читатель видел неполную метку");
+                joined
+                    .into_iter()
+                    .filter_map(|c| c.unwrap())
+                    .collect::<Vec<_>>()
+            });
+            assert_eq!(won.len(), 1, "право записи — одно ({i})");
+            assert_eq!(marker_of(&d, &j.job).unwrap()["state"], "pending");
+        }
+        let left: Vec<_> = std::fs::read_dir(&d)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".tmp"))
+            .collect();
+        // временный файл упавшего вызова остаётся (как у прочих файлов задачи), остальные удалены
+        assert_eq!(left.len(), 1, "{left:?}");
+    }
+
+    /// M8.10 §11, D19: после записи итога удаляются только метки задач старше своей (порядок
+    /// id — порядок создания): метка новой задачи, итог которой пишется одновременно, остаётся —
+    /// второго `server.update.result` по ней нет.
+    #[tokio::test]
+    async fn audited_sweep_keeps_newer_jobs() {
+        let d = crate::test_util::dir_in_target("update-audit-sweep");
+        let dd = zam_store::DataDir::open(&d.join("data")).unwrap();
+        let sys = SystemStore::open(&dd).unwrap();
+        let upd = d.join("update");
+        let (older, mid, newer) = (
+            "01AAAAAAAAAAAAAAAAAAAAAAAA",
+            "01BBBBBBBBBBBBBBBBBBBBBBBB",
+            "01CCCCCCCCCCCCCCCCCCCCCCCC",
+        );
+        std::fs::create_dir_all(&upd).unwrap();
+        for j in [older, newer] {
+            let body = json!({"state": "done", "at": fmt_ts(zam_store::time::now())});
+            std::fs::write(upd.join(audited_marker(j)), body.to_string()).unwrap();
+        }
+        audit_result(&upd, &sys, &done_job(mid)).await;
+        assert_eq!(results(&sys, mid).await, 1);
+        assert!(marker_of(&upd, older).is_none(), "старшая метка удалена");
+        assert_eq!(marker_of(&upd, newer).unwrap()["state"], "done");
+        assert_eq!(marker_of(&upd, mid).unwrap()["state"], "done");
+        // итог новой задачи не пишется второй раз
+        audit_result(&upd, &sys, &done_job(newer)).await;
+        assert_eq!(results(&sys, newer).await, 0);
+    }
+
+    /// M8.10 §11, D23: задача `backup`, а копия в этом процессе не идёт дольше минуты (замок
+    /// копий свободен) — `failed` «копия перед обновлением прервана»; копия идёт или кончилась
+    /// меньше минуты назад — задача не трогается.
+    #[test]
+    fn expire_backup_when_copy_idle() {
+        let d = crate::test_util::dir_in_target("update-expire-backup");
+        let job = job_at(Backup, AT);
+        let now = ts("2026-12-03T10:01:01Z");
+        // копия идёт — не трогается, как бы давно ни было
+        assert_eq!(expire_backup(&d, job.clone(), true, None, now), job);
+        // копия кончилась 30 с назад — ещё нет
+        let recent = Some(ts("2026-12-03T10:00:31Z"));
+        assert_eq!(expire_backup(&d, job.clone(), false, recent, now), job);
+        assert!(read_status(&d).is_none(), "ничего не записано");
+        // ровно минута от начала — ещё нет
+        let edge = ts("2026-12-03T10:01:00Z");
+        assert_eq!(expire_backup(&d, job.clone(), false, None, edge), job);
+        // копий в процессе не было, задача — дольше минуты (снимается ход, прочитанный с диска)
+        write_status(&d, &job).unwrap();
+        let got = expire_backup(&d, job.clone(), false, None, now);
+        assert_eq!(got.state, Failed);
+        assert_eq!(got.updated_at, "2026-12-03T10:01:01.000000Z");
+        let e = got.error.clone().unwrap();
+        assert!(e.starts_with("копия перед обновлением прервана"), "{e}");
+        assert_eq!(read_status(&d), Some(got));
+        // копия кончилась дольше минуты назад
+        write_status(&d, &job).unwrap();
+        let old = Some(ts("2026-12-03T10:00:00Z"));
+        assert_eq!(
+            expire_backup(&d, job.clone(), false, old, now).state,
+            Failed
+        );
+        // не `backup` — не трогается
+        let req = job_at(Requested, AT);
+        assert_eq!(expire_backup(&d, req.clone(), false, None, now), req);
+    }
+
+    /// Раунд 1 рецензии T5 (гонка `touch`): зависшая задача снимается, только если на диске всё
+    /// ещё тот ход, по которому её сочли зависшей. Ход, записанный помощником после чтения, не
+    /// затирается: сравнение с подменой под замком `status.json`; итог — ход на диске.
+    #[test]
+    fn expire_keeps_status_changed_since_read() {
+        let d = crate::test_util::dir_in_target("update-expire-cas");
+        let mode = Mode {
+            kind: ModeKind::Systemd,
+            service: Some("zam-x".into()),
+            can_apply: true,
+            reason: None,
+        };
+        let late = ts("2026-12-03T13:01:01Z");
+        // помощник молчал, но после чтения сервером записал ход
+        let stale = job_at(Installing, AT);
+        let touched = job_at(Installing, "2026-12-03T13:01:00.000000Z");
+        write_status(&d, &touched).unwrap();
+        let got = expire_stale(&d, stale, &mode, &setup(), 60, late);
+        assert_eq!(read_status(&d), Some(touched.clone()), "ход не затёрт");
+        assert_eq!(got, touched);
+        // копия перед обновлением: то же
+        let idle = job_at(Backup, AT);
+        let moved = job_at(Backup, "2026-12-03T13:01:00.000000Z");
+        write_status(&d, &moved).unwrap();
+        let got = expire_backup(&d, idle, false, None, late);
+        assert_eq!(read_status(&d), Some(moved.clone()), "ход не затёрт");
+        assert_eq!(got, moved);
+        // на диске тот же ход — снимается
+        let stale = job_at(Installing, AT);
+        write_status(&d, &stale).unwrap();
+        let got = expire_stale(&d, stale, &mode, &setup(), 60, late);
+        assert_eq!(got.state, Failed);
+        assert_eq!(read_status(&d), Some(got));
     }
 
     fn sample_status() -> JobStatus {
@@ -1331,14 +2372,7 @@ mod tests {
 
         // журнал: ссылка — ошибка, цель без изменений
         symlink(&victim, upd.join(LOG_FILE)).unwrap();
-        assert!(
-            append_log(
-                &upd,
-                "строка
-"
-            )
-            .is_err()
-        );
+        assert!(append_log(&upd, "строка\n").is_err());
         assert_eq!(std::fs::read(&victim).unwrap(), body);
         // ротация ссылку не трогает (она не файл журнала)
         rotate_log(&upd, 0);
@@ -1407,5 +2441,57 @@ mod tests {
         // замок каталога данных с открытием помощника — «не открылся», а не ожидание писателя
         assert_eq!(zam_store::lock_mark_with(&d, open_data_file), None);
         assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+    }
+
+    /// M8.10 §10.2–§10.3: служба Windows, каталог установки доступен на запись «Прошедшим
+    /// проверку» — режим без кнопки с причиной и командой `service install` (exe — в кавычках);
+    /// итог кэшируется: второй вызов в пределах 60 с ACL не читает.
+    #[cfg(windows)]
+    #[test]
+    fn detect_mode_windows_foreign_write_no_button() {
+        use crate::vault::acl;
+        let inst = std::path::absolute(crate::test_util::dir_in_target("job-acl-mode")).unwrap();
+        let me = acl::process_sid().unwrap();
+        acl::protect(
+            &inst,
+            &format!("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{me})(A;OICI;0x1301bf;;;AU)"),
+            false,
+        )
+        .unwrap();
+        let config = inst.join("config.toml");
+        std::fs::write(&config, b"").unwrap();
+        let exe = inst.join("zam-server.exe");
+        let setup = Setup {
+            exe: Some(exe.clone()),
+            config: Some(config.clone()),
+            user: None,
+        };
+        let cfg = crate::config::ServerConfig {
+            data_dir: PathBuf::from("data"),
+            ..crate::config::ServerConfig::default()
+        };
+        let svc = RunMode::WindowsService {
+            name: "zam-test".into(),
+        };
+        let reads = || acl::SD_READS.with(|c| c.get());
+        let m = detect_mode(&svc, &setup, &cfg);
+        assert_eq!(m.kind, ModeKind::Windows);
+        assert!(!m.can_apply);
+        let r = m.reason.unwrap();
+        assert!(
+            r.starts_with(
+                "каталог установки, данных или файл конфигурации доступны на запись не только \
+                 администраторам: выполните в консоли администратора"
+            ) && r.contains(&format!(
+                "\"{}\" service install --name zam-test",
+                exe.display()
+            )),
+            "{r}"
+        );
+        let n = reads();
+        assert!(n > 0);
+        let m2 = detect_mode(&svc, &setup, &cfg);
+        assert_eq!(m2.reason.as_deref(), Some(r.as_str()));
+        assert_eq!(reads(), n, "второй вызов — из кэша, ACL не читается");
     }
 }

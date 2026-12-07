@@ -2,8 +2,11 @@
 // прогона, метрики к медиане базы, провалы проб и правила кнопки «Принять как норму» — одно место
 // для правил страницы «Проверка памяти» и точки у «Проверка» в шапке. Вердикт — JSON задачи 5
 // (`crates/zam-server/src/check/verdict.rs`, `Verdict::to_json`): `{kind, flags, after_update,
-// after_update_version?, few, episode?, base_n, base_of, changed?, compared_with?}`.
-// Модуль без DOM и без runtime-импортов: его читает `node --test` (`web/test/checkVerdict.test.ts`).
+// after_update_version?, few, episode?, base_n, base_of, changed?, compared_with?}`. Счётчик всех
+// провалов прогона (`fail_counts`, M8.10 §8) — строкой над «Проваленные пробы»
+// ([`failCountsText`]).
+// Модуль без DOM и без runtime-импортов: его читает `node --test` (`web/test/checkVerdict.test.ts`,
+// `web/test/checkFailCounts.test.ts`).
 
 /** Вид вердикта прогона. */
 export type VerdictKind = 'baseline' | 'ok' | 'regression' | 'changed' | 'degraded';
@@ -69,6 +72,8 @@ export interface CheckMetrics {
   prompt_p95_ms?: number | null;
   degraded?: boolean;
   prompt_on?: boolean;
+  /** Все провалы прогона по видам и советам (M8.10 §8); у прогона до M8.10 поля нет. */
+  fail_counts?: FailCounts;
 }
 
 export type RunStatus = 'running' | 'done' | 'skipped' | 'timeout' | 'failed';
@@ -130,6 +135,9 @@ export interface CheckStatus {
   running: { run: string } | null;
   trend: TrendRow[];
   failing: FailingProbe[];
+  /** Все провалы последнего прогона — зеркало `last.metrics.fail_counts` (M8.10 §8, признак
+   * `check_fail_counts`); сервер или прогон до M8.10 его не несёт. */
+  fail_counts?: FailCounts;
   advice: { code: string; text: string }[];
   probes: { active: number; by_kind: Record<string, number>; by_split: Record<string, number> };
   /** `reason` — почему сервер ночную проверку не проводит (`disabled` | `check_off`, иначе
@@ -340,3 +348,56 @@ export const PROBE_KIND_TEXT: Record<string, string> = {
   negative: 'посторонние',
   manual: 'ручные',
 };
+
+/** Счётчик всех провалов прогона (M8.10 §8): `{total, by_kind: {<вид пробы>: {<совет>: N}}}`;
+ * нулевые счётчики сервер не пишет. */
+export interface FailCounts {
+  total: number;
+  by_kind: Record<string, Record<string, number>>;
+}
+
+/** Советы провала — короткими словами строки счётчика, в её порядке (M8.10 §8; те же слова у
+ * `zam check report`). */
+export const FAIL_ADVICE_TEXT: Record<string, string> = {
+  term: 'нет слов спрашивающего',
+  ranking: 'ниже предела',
+  neighbor: 'соседняя запись',
+  prompt_threshold: 'подсказки к постороннему',
+};
+
+/** Порядок видов проб в разбивке счётчика (как у `zam check report`). */
+const FAIL_KIND_ORDER = ['probe', 'cache', 'manual', 'negative'];
+
+/** «слово N, …»: коды `order` — словами `words` в этом порядке, прочие — кодом как есть, по
+ * алфавиту, после них; нули пропускаются. */
+function countWords(counts: Map<string, number>, order: string[], words: Record<string, string>): string {
+  const known = order.filter((k) => counts.has(k)).map((k) => `${words[k] ?? k} ${counts.get(k)}`);
+  const rest = [...counts.keys()]
+    .filter((k) => !order.includes(k))
+    .sort()
+    .map((k) => `${k} ${counts.get(k)}`);
+  return [...known, ...rest].join(', ');
+}
+
+/** Строка счётчика провалов над «Проваленные пробы» (M8.10 §8): `head` — «Провалов: 27 (показаны
+ * 20)» («показаны» — только когда в списке `shown` меньше, чем всего), `detail` — разбивка мелкой
+ * строкой теми же словами, что у `zam check report`: «нет слов спрашивающего 12, …; по видам:
+ * вопросы исполнителя 20, …». Поля нет (старый сервер или прогон) или провалов нет — `null`,
+ * строки нет. */
+export function failCountsText(fc: FailCounts | null | undefined, shown: number): { head: string; detail: string } | null {
+  if (!fc || !(fc.total > 0)) return null;
+  const byAdvice = new Map<string, number>();
+  const byKind = new Map<string, number>();
+  for (const [kind, codes] of Object.entries(fc.by_kind ?? {})) {
+    for (const [code, n] of Object.entries(codes ?? {})) {
+      if (!(n > 0)) continue;
+      byAdvice.set(code, (byAdvice.get(code) ?? 0) + n);
+      byKind.set(kind, (byKind.get(kind) ?? 0) + n);
+    }
+  }
+  const head = `Провалов: ${fc.total}` + (shown < fc.total ? ` (показаны ${shown})` : '');
+  const advice = countWords(byAdvice, Object.keys(FAIL_ADVICE_TEXT), FAIL_ADVICE_TEXT);
+  const kinds = countWords(byKind, FAIL_KIND_ORDER, PROBE_KIND_TEXT);
+  const detail = [advice, kinds ? `по видам: ${kinds}` : ''].filter(Boolean).join('; ');
+  return { head, detail };
+}

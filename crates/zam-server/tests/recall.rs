@@ -3554,6 +3554,114 @@ async fn digest_fits_output_limit_codex_and_claude() {
     assert_eq!(text.matches(SHORT_NOTE).count(), 1, "{text}");
 }
 
+/// M8.10 §17.3: дайджест старта с длинными разделами кириллицей — 20 правил, задачи с длинным
+/// шагом, «Прошлая работа» (записи сессии P), «Последнее известное состояние» (снимок A снят
+/// после записей P; процесс агента A завершился — `local_sessions.gone`; сессия снимка в «Прошлой
+/// работе» не повторяется), строки идей, ловушки, карта кода — укладывается в предел канала Codex
+/// за вычетом строк клиента: 7000 байт, `text.len() ≤ max`. Без предела те же разделы есть: мир
+/// их несёт. Часы не замораживаются (окна — от «сейчас»).
+#[tokio::test]
+async fn session_start_text_within_output_limit_bytes() {
+    let (a, ids) = heavy_rules_world("limit-7000", 20).await;
+    let long = "длинное описание шага с подробностями о проверке изменений на стенде и записи \
+                решения в журнал задачи "
+        .repeat(3);
+    for id in ["A", "P"] {
+        let r = a
+            .t(
+                Method::POST,
+                "/api/v1/sessions",
+                Some(json!({"id": id, "agent": "claude-code", "solution": G})),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    }
+    // записи прошлой сессии P
+    for i in 0..6 {
+        let r = a
+            .tok_h(
+                &a.token,
+                Method::POST,
+                &format!("/api/v1/spaces/{G}/entries"),
+                Some(
+                    json!({"kind": "insight", "title": format!("Находка сессии номер {i}"),
+                            "body": long, "data": {"kind": "discovery"}, "force": true}),
+                ),
+                &[("x-zam-session", "P")],
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    }
+    // задачи с длинным шагом
+    for i in 0..5 {
+        entry(
+            &a,
+            &a.token,
+            G,
+            json!({"kind": "task", "title": format!("Задача переноса модуля номер {i}"),
+                   "data": {"next_step": long}}),
+        )
+        .await;
+    }
+    // идеи человека
+    for t in [
+        "Кэш миниатюр страниц",
+        "Экспорт отчётов в таблицы",
+        "Тёмная тема интерфейса",
+    ] {
+        let r = a
+            .t(
+                Method::POST,
+                &format!("/api/v1/spaces/{G}/entries"),
+                Some(json!({"kind": "idea", "title": t, "body": long,
+                            "data": {"origin": "human", "priority": "high"}})),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    }
+    // снимок A — после записей P: запись другой сессии решения позже снимка скрывает раздел
+    // (`writes_after`, M6 §8а: работа после снимка продолжилась)
+    let taken = jiff::Timestamp::now().to_string();
+    let r = a
+        .tok_h(
+            &a.token,
+            Method::PUT,
+            "/api/v1/sessions/A/snapshot",
+            Some(
+                json!({"taken_at": taken, "trigger": "stop", "agent": "claude",
+                        "status": "complete", "skipped": 0,
+                        "data": {"compact_summary": format!("Текущая работа: {long}"),
+                                 "prompts": [format!("почини разбор: {long}")],
+                                 "files": ["src/разбор/парсер.rs", "src/разбор/лексер.rs"],
+                                 "commands": [{"cmd": "cargo test -p парсер", "failed": true}]}}),
+            ),
+            &[("x-zam-session", "A")],
+        )
+        .await;
+    assert!(r.status.is_success(), "{}: {}", r.status, r.text());
+    let body = |max: usize| {
+        json!({"event": "session_start", "solution": G, "source": "startup", "code_map": true,
+               "output_limit": {"unit": "bytes", "max": max},
+               "local_sessions": {"gone": ["A"]}})
+    };
+    // без тесного предела — все разделы мира
+    let full = ok(&a, &a.token, Some("B-full"), body(200_000)).await;
+    let full = full["text"].as_str().unwrap();
+    for s in [
+        "### Прошлая работа",
+        "### Последнее известное состояние",
+        "### Ловушки и сбои",
+    ] {
+        assert!(full.contains(s), "{s}: {full}");
+    }
+    let max = 7000;
+    assert!(full.len() > max, "мир длиннее предела: {}", full.len());
+    let j = ok(&a, &a.token, Some("B"), body(max)).await;
+    let text = j["text"].as_str().unwrap();
+    assert!(text.len() <= max, "{} > {max}: {text}", text.len());
+    assert_rules_accounted("7000", text, &ids);
+}
+
 /// Ревью 8a, C1: хук старого клиента (есть `source`/`code_map`, нет `output_limit`) —
 /// консервативные 7500 байт; восстановление с местом под сводку журнала — в своём пределе.
 #[tokio::test]

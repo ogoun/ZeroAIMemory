@@ -1,9 +1,11 @@
 // Запуск: npm run test:build (node --test, встроенная поддержка TypeScript).
 // Копии сервера в WebUI (M7.2, спецификация M7 §5.6): плашка `no_recent_backup`, расписание с
-// местным временем, строка итога копии, давность — общее правило `ageText`.
+// местным временем, строка итога копии, давность — общее правило `ageText`; кем снята копия —
+// колонка «Кем» (M8.10 §11 M7).
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { bannerText, bytesText, msText, reportLine, scheduleText, sinceText } from '../src/lib/backups.ts';
+import { madeByText } from '../src/lib/backupsBy.ts';
 import { ageText } from '../src/lib/time.ts';
 
 const DAY = 86_400_000;
@@ -50,4 +52,15 @@ test('age_text_shared', () => {
     [30, 120, 7200, 172_799, 172_800, 9 * 86_400].map(ageText),
     ['только что', '2 мин назад', '2 ч назад', '47 ч назад', '2 дн. назад', '9 дн. назад'],
   );
+});
+
+test('backup_made_by_text', () => {
+  // M8.10 §11 M7: колонка «Кем» и строка карточки «Готовых копий» — по полю `by` описи копии
+  assert.deepEqual(
+    ['webui', 'schedule', 'update', 'console'].map((by) => madeByText(by)),
+    ['WebUI', 'по расписанию', 'перед обновлением', 'из консоли'],
+  );
+  // копия до 0.0.35-m8.10 (поля нет, сервер отдаёт `null`) и значение, незнакомое WebUI, — «—»
+  for (const by of [undefined, null, '', 'api', 'toString', 'WebUI']) assert.equal(madeByText(by), '—', String(by));
+  assert.equal(madeByText(), '—');
 });

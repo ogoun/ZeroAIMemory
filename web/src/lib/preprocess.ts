@@ -2,38 +2,33 @@
 // `docs/specs/2026-11-30-m8.4-prompt-preprocess.md` §2, §11): разбор поля `preprocess` настроек
 // пользователя (`GET/PATCH /auth/settings`, `/admin/users/{id}/settings`), перевод бюджета времени
 // (секунды в интерфейсе, мс в API), проверка полей формы до отправки и разбор отказа сервера по
-// полю (`preprocess.<поле>: …`), состояние `effective` словами для человека, облачный адрес
-// подключения и строки `kind: "preprocess"` журнала отправок (`GET /works/calls`).
+// полю (`preprocess.<поле>: …`), состояние `effective` словами для человека и строки
+// `kind: "preprocess"` журнала вызовов (`GET /works/calls`). С M8.10 (§17.6г) модель справки —
+// модель задачи `preprocess` на вкладке «Локальные модели» (`localModels.ts`): своего поля `model`
+// у справки нет, `effective.conn` — id подключения задачи.
 // Пределы и умолчания — как у сервера (`crates/zam-server/src/preprocess/settings.rs`).
 // Модуль без DOM и без runtime-импортов, кроме `.ts`: его читает `node --test`
 // (`web/test/preprocess.test.ts`).
 import { plural } from './plural.ts';
-import { PROTOCOL_TITLE, num, outcomeText, pinnedUrl, protocolOf } from './worksText.ts';
-
-/** Подключение модели в ответе настроек (как `works.model`, поля для показа — `host`, `external`,
- * `blocked`). Структурно — подмножество `ModelConn` из `worksApi.ts`. */
-export interface PreprocessModel {
-  protocol: string;
-  vault: string;
-  model: string;
-  pinned?: { scheme: string; host: string; port: number; path: string };
-  host?: string | null;
-  external?: boolean;
-  blocked?: string | null;
-}
+import { num, outcomeText } from './worksText.ts';
 
 /** Действующий препроцессинг: включён ли; почему нет (`off | disabled | model_access_off | no_model
- * | blocked | paused`); чьё подключение — своё (`own`) или внутренних работ (`works`). */
+ * | blocked | paused`); подключение — id модели задачи `preprocess` (M8.10 §17.6г п. 6). */
 export interface PreprocessEffective {
   on: boolean;
   reason: string | null;
-  conn: 'own' | 'works' | null;
+  conn: string | null;
 }
 
-/** Поле `preprocess` настроек пользователя. `model: null` — подключение внутренних работ. */
-export interface PreprocessSettings<M extends PreprocessModel = PreprocessModel> {
+/** Поле `preprocess` настроек пользователя. */
+export interface PreprocessSettings {
+  /** Действующее положение выключателя (своё или умолчание сервера). */
   enabled: boolean;
-  model: M | null;
+  /** Чьё положение действует (M8.10 §17.5): своё (`own`) или умолчание сервера (`server`);
+   * `null` — сервер без трёх положений (признака `preprocess_server_default` нет). */
+  enabled_source: 'own' | 'server' | null;
+  /** Умолчание сервера; `null` — сервер его не шлёт. */
+  server_default: boolean | null;
   budget_ms: number;
   max_steps: number;
   out_tokens: number;
@@ -45,10 +40,10 @@ export interface PreprocessSettings<M extends PreprocessModel = PreprocessModel>
 export type PreprocessNumber = 'budget_ms' | 'max_steps' | 'out_tokens' | 'min_prompt_chars';
 export const PRE_NUMBERS: PreprocessNumber[] = ['budget_ms', 'max_steps', 'out_tokens', 'min_prompt_chars'];
 
-/** Правка `PATCH {preprocess: {…}}`: только переданные поля. */
-export interface PreprocessPatch<C = unknown> {
-  enabled?: boolean;
-  model?: C | null;
+/** Правка `PATCH {preprocess: {…}}`: только переданные поля (модель справки — `PATCH {models}`). */
+export interface PreprocessPatch {
+  /** `null` — «как на сервере» (M8.10 §17.5). */
+  enabled?: boolean | null;
   budget_ms?: number;
   max_steps?: number;
   out_tokens?: number;
@@ -85,22 +80,23 @@ function numberOf(raw: Record<string, unknown>, k: PreprocessNumber): number {
 
 /**
  * Поле `preprocess` ответа настроек → настройки формы. Нет поля или не объект (сервер старше
- * 0.0.25-m8.4) — `null`: блока на странице нет. Числа не того вида — умолчания; `model` не объект —
- * `null` (подключение внутренних работ); `effective` нет — выводится из `enabled` (`off`, если
- * выключено).
+ * 0.0.25-m8.4) — `null`: блока на странице нет. Числа не того вида — умолчания; `effective` нет —
+ * выводится из `enabled` (`off`, если выключено); `effective.conn` не строка — `null`.
  */
-export function parsePreprocess<M extends PreprocessModel = PreprocessModel>(raw: unknown): PreprocessSettings<M> | null {
+export function parsePreprocess(raw: unknown): PreprocessSettings | null {
   if (!isObj(raw)) return null;
   const enabled = raw.enabled === true;
-  const model = isObj(raw.model) ? (raw.model as unknown as M) : null;
+  const enabled_source = raw.enabled_source === 'own' || raw.enabled_source === 'server' ? raw.enabled_source : null;
+  const server_default = typeof raw.server_default === 'boolean' ? raw.server_default : null;
   const e = isObj(raw.effective) ? raw.effective : null;
-  const conn = e?.conn === 'own' || e?.conn === 'works' ? e.conn : null;
+  const conn = typeof e?.conn === 'string' && e.conn ? e.conn : null;
   const effective: PreprocessEffective = e
     ? { on: e.on === true, reason: typeof e.reason === 'string' ? e.reason : null, conn }
     : { on: false, reason: enabled ? null : 'off', conn: null };
   return {
     enabled,
-    model,
+    enabled_source,
+    server_default,
     budget_ms: numberOf(raw, 'budget_ms'),
     max_steps: numberOf(raw, 'max_steps'),
     out_tokens: numberOf(raw, 'out_tokens'),
@@ -140,8 +136,8 @@ export interface PreprocessForm {
   min_prompt_chars: number | string | null;
 }
 
-/** Поле формы для ошибки: числовое (`budget_ms` — поле секунд), выключатель или подключение. */
-export type PreprocessField = PreprocessNumber | 'enabled' | 'model';
+/** Поле формы для ошибки: числовое (`budget_ms` — поле секунд) или выключатель. */
+export type PreprocessField = PreprocessNumber | 'enabled';
 
 /** Название поля в тексте ошибки. */
 export const PRE_FIELD_TITLE: Record<PreprocessNumber, string> = {
@@ -228,15 +224,14 @@ export function numbersPatch(
 
 /**
  * Отказ сервера на правку (`detail` 400/422, `preprocess.<поле>: …`) → поле формы и текст для
- * человека: у бюджета — секунды вместо мс сервера; ошибки подключения (`preprocess.model.…`) — поле
- * `model`. Не про поле — `null` (текст — общей ошибкой блока).
+ * человека: у бюджета — секунды вместо мс сервера. Не про поле — `null` (текст — общей ошибкой
+ * блока).
  */
 export function fieldError(detail: string): { field: PreprocessField; text: string } | null {
   const m = /^preprocess\.([a-z_]+)(?:\.[a-z_]+)?:\s*([\s\S]*)$/.exec(detail.trim());
   if (!m) return null;
   const [, key, rest] = m;
   if (key === 'enabled') return { field: 'enabled', text: enabledErrorText(rest) };
-  if (key === 'model') return { field: 'model', text: detail.trim() };
   if (!(PRE_NUMBERS as string[]).includes(key)) return null;
   const k = key as PreprocessNumber;
   if (/^от \d+ до \d+/.test(rest)) return { field: k, text: `${PRE_FIELD_TITLE[k]} — ${rangeText(k)}.` };
@@ -246,13 +241,62 @@ export function fieldError(detail: string): { field: PreprocessField; text: stri
   return { field: k, text: `${PRE_FIELD_TITLE[k]}: ${rest}` };
 }
 
-/** Отказ включения (422) — понятными словами: нет подключения или обращения к модели выключены. */
+/** Отказ включения (422) — понятными словами: модель справки не выбрана или обращения к модели
+ * выключены. */
 function enabledErrorText(rest: string): string {
   if (/model_access/.test(rest)) return 'Включить нельзя: обращения к модели выключены на сервере (настройка администратора).';
-  if (/подключение/.test(rest)) {
-    return 'Включить нельзя: нет подключения модели — укажите своё подключение ниже или подключите модель на странице «Внутренние работы».';
-  }
+  if (/подключени|модел[иь] задачи/.test(rest)) return `Включить нельзя: ${NO_MODEL}.`;
   return rest;
+}
+
+/** Модели справки нет (`no_model`): где её выбрать. */
+const NO_MODEL = 'модель для справки не выбрана — выберите её в строке «Справка к запросу агента» на вкладке «Локальные модели»';
+
+// ---- три положения выключателя (M8.10 §17.5) ----
+
+/** Положение выключателя: «как на сервере», «включена», «выключена». */
+export type PreChoice = 'server' | 'on' | 'off';
+
+/** Положения в порядке показа и их подписи. */
+export const PRE_CHOICES: readonly { value: PreChoice; title: string }[] = [
+  { value: 'server', title: 'Как на сервере' },
+  { value: 'on', title: 'Включена' },
+  { value: 'off', title: 'Выключена' },
+];
+
+/** Три положения показываются: сервер с признаком `preprocess_server_default` прислал источник
+ * положения. Иначе — прежний флажок. */
+export const hasChoices = (s: Pick<PreprocessSettings, 'enabled_source'>, feature: boolean): boolean =>
+  feature && s.enabled_source !== null;
+
+/** Выбранное положение по ответу сервера. */
+export function choiceOf(s: Pick<PreprocessSettings, 'enabled' | 'enabled_source'>): PreChoice {
+  if (s.enabled_source === 'server') return 'server';
+  return s.enabled ? 'on' : 'off';
+}
+
+/** Положение → значение `PATCH {preprocess: {enabled}}`: `null` — «как на сервере». */
+export function choicePatch(c: PreChoice): boolean | null {
+  return c === 'server' ? null : c === 'on';
+}
+
+/** Подпись действующего значения под положениями: «Сейчас: включена (как на сервере)»,
+ * «Сейчас: выключена (как на сервере)», «Сейчас: включена», «Сейчас: выключена». */
+export function nowText(s: Pick<PreprocessSettings, 'enabled' | 'enabled_source'>): string {
+  const state = s.enabled ? 'включена' : 'выключена';
+  return s.enabled_source === 'server' ? `Сейчас: ${state} (как на сервере)` : `Сейчас: ${state}`;
+}
+
+/** Итог смены положения строкой статуса. */
+export function choiceNotice(c: PreChoice): string {
+  switch (c) {
+    case 'server':
+      return 'Препроцессинг запроса — как на сервере.';
+    case 'on':
+      return 'Препроцессинг запроса включён.';
+    default:
+      return 'Препроцессинг запроса выключен.';
+  }
 }
 
 // ---- состояние словами ----
@@ -265,53 +309,30 @@ export function offReasonText(reason: string | null | undefined): string {
     case 'model_access_off':
       return 'обращения к модели выключены на сервере (настройка администратора)';
     case 'no_model':
-      return 'нет подключения модели — укажите своё ниже или подключите модель на странице «Внутренние работы»';
+      return NO_MODEL;
     case 'blocked':
       return 'администратор запретил отправку на адрес подключения';
     case 'paused':
-      return 'подключение внутренних работ на паузе — снимите паузу на странице «Внутренние работы» или укажите своё подключение';
+      return 'исполнитель внутренних работ на паузе, а модель справки — его подключение: снимите паузу на вкладке «Локальные модели» или выберите для справки другую модель';
     default:
       return reason ?? 'причина неизвестна';
   }
 }
 
-/** Состояние блока одной фразой: «Работает: своё подключение.», «Выключен.», «Включён, но не
- * действует: <причина>.»; `promptHook` — подсказки к запросу (`hooks.prompt`) у пользователя. */
-export function effectiveText(s: Pick<PreprocessSettings, 'enabled' | 'effective'>, promptHook = true): string {
+/** Состояние блока одной фразой: «Работает: модель «Qwen».», «Выключен.», «Включён, но не
+ * действует: <причина>.»; `promptHook` — подсказки к запросу (`hooks.prompt`) у пользователя,
+ * `conn` — имя подключения `effective.conn` (не нашлось — без имени). */
+export function effectiveText(s: Pick<PreprocessSettings, 'enabled' | 'effective'>, promptHook = true, conn: string | null = null): string {
   const e = s.effective;
   if (e.on) {
-    const whose = e.conn === 'own' ? 'своё подключение' : 'подключение внутренних работ';
-    if (!promptHook) return `Включён (${whose}), но подсказки к запросу выключены выше — препроцессинг не запускается.`;
-    return `Работает: ${whose}.`;
+    const whose = conn ? `модель «${conn}»` : '';
+    if (!promptHook) {
+      return `Включён${whose ? ` (${whose})` : ''}, но подсказки к запросу выключены на странице «Подключение агента» — препроцессинг не запускается.`;
+    }
+    return whose ? `Работает: ${whose}.` : 'Работает.';
   }
   if (!s.enabled || e.reason === 'off') return 'Выключен: запрос уходит агенту сразу, с обычными подсказками.';
   return `Включён, но не действует: ${offReasonText(e.reason)}.`;
-}
-
-/** Подключение одной строкой: «OpenAI-совместимый (Chat Completions) · http://192.168.0.117:8000/v1 ·
- * модель qwen» (адрес — закреплённый при сохранении). */
-export function connSummary(m: PreprocessModel): string {
-  const addr = m.pinned ? pinnedUrl(m.pinned) : m.host || 'адрес не закреплён';
-  return `${PROTOCOL_TITLE[protocolOf(m.protocol)]} · ${addr} · модель ${m.model}`;
-}
-
-/** Хост подключения вне локальной сети, которому уйдёт текст памяти: своё подключение — его;
- * `model: null` — подключения внутренних работ `works`. В LAN или подключения нет — `null`. */
-export function externalHost(
-  s: Pick<PreprocessSettings, 'model'>,
-  works: { host?: string | null; external?: boolean } | null | undefined,
-): string | null {
-  const m = s.model ?? works ?? null;
-  return m?.external ? m.host || 'адрес подключения' : null;
-}
-
-/** Хост из предупреждения ответа `PATCH` (`preprocess_model_external: <хост>`). */
-export function warningHost(warnings: string[] | null | undefined): string | null {
-  for (const w of warnings ?? []) {
-    const m = /^preprocess_model_external:\s*(.+)$/.exec(w);
-    if (m) return m[1].trim();
-  }
-  return null;
 }
 
 // ---- журнал отправок: строки `kind: "preprocess"` ----
@@ -332,7 +353,8 @@ export interface PreprocessSummary {
   note_dropped: boolean;
   /** Время запуска целиком, мс. */
   total_ms: number;
-  /** Чьё подключение: `own | works`. */
+  /** Подключение: id модели задачи `preprocess` (M8.10; имя — `model_name` строки журнала); у
+   * строк до 0.0.35 — `own` (своё) или `works` (внутренних работ). */
   conn: string;
 }
 
@@ -347,7 +369,10 @@ export function preprocessOutcomeText(outcome: string, reason?: string | null, h
     case 'ok':
       return 'справка выдана';
     case 'fallback':
-      return 'справка без вердикта модели (лучшие совпадения поиска)';
+      // M8.10 §3.1: слота модели не дождались — причина видна и у страховки (§3.2: «модель
+      // занята»; прочие причины страховки строка, как прежде, не показывает)
+      // [решение исполнителя M8.10]
+      return `справка без вердикта модели (лучшие совпадения поиска)${reason === 'busy' ? `: ${outcomeText(reason, null)}` : ''}`;
     case 'timeout':
       return 'не уложилась в срок';
     case 'empty':
@@ -361,7 +386,8 @@ export function preprocessOutcomeText(outcome: string, reason?: string | null, h
 }
 
 /** Сводка строки для человека: ««запрос…» · шагов 2 · найдено 9, выбрано 3 · 4,2 с»; связка
- * отброшена — пометкой; подключение — «своё» / «внутренних работ». */
+ * отброшена — пометкой; у строк до 0.0.35 — подключение «своё» / «внутренних работ» (у новых —
+ * имя модели в столбце «Модель» строки). */
 export function preprocessSummaryText(s: PreprocessSummary | null | undefined): string {
   if (!s) return '';
   const parts: string[] = [];

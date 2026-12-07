@@ -71,6 +71,9 @@ pub enum FetchError {
     /// Неверный манифест или архив (нет файла, не обычный файл, недопустимое имя).
     #[error("{0}")]
     Invalid(String),
+    /// Загрузка остановлена флагом вызывающего ([`download_with_retry`]: сигнал или срок).
+    #[error("загрузка остановлена")]
+    Stopped,
 }
 
 impl FetchError {
@@ -105,7 +108,9 @@ impl FetchError {
             },
             FetchError::Invalid(m) => FetchError::Invalid(format!("{ctx}: {m}")),
             // в URL уже видно, что качалось; согласие — о модели целиком
-            e @ (FetchError::Http { .. } | FetchError::LicenseNotAccepted { .. }) => e,
+            e @ (FetchError::Http { .. }
+            | FetchError::LicenseNotAccepted { .. }
+            | FetchError::Stopped) => e,
         }
     }
 

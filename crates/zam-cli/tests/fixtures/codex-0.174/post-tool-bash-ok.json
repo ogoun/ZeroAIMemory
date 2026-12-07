@@ -1,0 +1,15 @@
+{
+  "session_id": "019af2c1-0000-7000-8000-0000000000c2",
+  "turn_id": "019af2c1-0000-7000-8000-0000000000d1",
+  "transcript_path": "@TRANSCRIPT@",
+  "cwd": "@ROOT@",
+  "hook_event_name": "PostToolUse",
+  "model": "gpt-5.1-codex",
+  "permission_mode": "default",
+  "tool_name": "Bash",
+  "tool_input": {
+    "command": "make check"
+  },
+  "tool_response": "warning: bad interpreter path in vendor/x.sh (ignored)\nall checks passed\n",
+  "tool_use_id": "exec-0b8e4d27-91a3-4f6c-b5e2-7c1d9a3f6e04"
+}

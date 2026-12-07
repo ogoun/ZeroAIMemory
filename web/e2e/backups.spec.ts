@@ -2,6 +2,7 @@
 // (копия в процессе сервера, ход и итог, список, удаление с подтверждением), плашка
 // `no_recent_backup` над страницами администратора и блок «Копии» на «Индексе» (у пользователя —
 // нет), «Администрирование → Аудит» (лента по 100, «Показать ещё», фильтры по загруженному).
+// Колонка «Кем» готовых копий — по описи (M8.10 §11 M7).
 // Каталог копий сервера E2E — `<data>/backups`: сценарии начинают с пустого (готовые копии прежних
 // прогонов удаляются через API) и оставляют его пустым.
 import { expect, test, type APIRequestContext, type Browser, type Page } from '@playwright/test';
@@ -172,7 +173,9 @@ test('admin_backups_run_list_delete', async ({ page }) => {
   await expect(page.getByRole('button', { name: 'Снять копию сейчас' })).toBeEnabled();
   const row = page.locator(`tr[data-backup="${name}"]`);
   await expect(row).toBeVisible();
-  await expect(row.getByRole('cell').nth(5)).toHaveText('нет');
+  // «Кем» — из описи копии (M8.10 §11 M7): сервер записал `by: "webui"`
+  await expect(row.getByRole('cell').nth(1)).toHaveText('WebUI');
+  await expect(row.getByRole('cell').nth(6)).toHaveText('нет');
   await expect(page.getByTestId('backup-last')).toContainText(/\((только что|\d+ мин назад)\)/);
   await expect(page.getByText(/no_recent_backup/)).toHaveCount(0);
 
@@ -192,6 +195,63 @@ test('admin_backups_run_list_delete', async ({ page }) => {
   const run = audit.items.find((r) => r.action === 'server.backup' && r.target === name);
   expect(run?.details).toMatchObject({ by: 'webui', ok: true, name });
   expect(audit.items.find((r) => r.action === 'server.backup.delete')?.details).toEqual({ name });
+  expect(problems, problems.join('\n')).toEqual([]);
+});
+
+test('admin_backups_made_by_column', async ({ page }) => {
+  // M8.10 §11 M7: «Готовые копии» — колонка «Кем» по полю `by` описи: страница «Копии»,
+  // расписание, перед обновлением, `zam-server backup` из консоли; копия до 0.0.35-m8.10 (поля нет
+  // или `null`) — «—»; на телефоне — строкой карточки. Копии — подменой ответа: снимать четыре
+  // настоящие долго, запись `by` в опись проверяет `tests/backup.rs`
+  // (`manifest_by_recorded_and_old_manifest_dash`), настоящую копию из WebUI — сценарий выше
+  const problems = watch(page);
+  const copy = (name: string, by?: string | null) => ({
+    name,
+    created_at: '2026-12-01T03:30:00Z',
+    server_version: '0.0.35-m8.10',
+    bytes: 4096,
+    files: 3,
+    dbs: 2,
+    blobs: 0,
+    drift: [],
+    ...(by === undefined ? {} : { by }),
+  });
+  const items = [
+    copy('2026-12-05_101500', 'webui'),
+    copy('2026-12-04_033000', 'schedule'),
+    copy('2026-12-03_120000', 'update'),
+    copy('2026-12-02_090000', 'console'),
+    copy('2026-12-01_033000', null),
+    copy('2026-11-30_033000'),
+  ];
+  const want = ['WebUI', 'по расписанию', 'перед обновлением', 'из консоли', '—', '—'];
+  await page.route(/\/api\/v1\/admin\/backups$/, async (route) => {
+    if (route.request().method() !== 'GET') return route.fallback();
+    const r = await route.fetch();
+    const j = (await r.json()) as { items: unknown[] };
+    j.items = items;
+    await route.fulfill({ response: r, json: j });
+  });
+  await open(page, '#/admin/backups');
+  await expect(page.locator('.backups-page thead th')).toHaveText([
+    'Дата',
+    'Кем',
+    'Размер',
+    'Баз',
+    'Блобов',
+    'Версия',
+    'Расхождения',
+    'Действия',
+  ]);
+  for (const [i, c] of items.entries()) {
+    await expect(page.locator(`tr[data-backup="${c.name}"]`).getByRole('cell').nth(1)).toHaveText(want[i]);
+  }
+  // телефон: строки — карточками, «кем: …» — строкой карточки
+  await page.setViewportSize({ width: 390, height: 844 });
+  for (const [i, c] of items.entries()) {
+    await expect(page.locator(`li[data-backup="${c.name}"]`)).toContainText(`кем: ${want[i]}`);
+  }
+  await expect(page.locator('tr[data-backup]')).toHaveCount(0);
   expect(problems, problems.join('\n')).toEqual([]);
 });
 

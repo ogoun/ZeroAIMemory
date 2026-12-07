@@ -38,6 +38,8 @@ zam-docs = { path = "../zam-docs", features = ["pdfium", "images"] }
 jiff.workspace = true
 # `raw_value`: файлы `PUT /code/files` разбираются по одному без промежуточного `Value`
 serde_json = { workspace = true, features = ["raw_value"] }
+# путь поля в ошибке разбора тела (M8.10 §17.2; MIT OR Apache-2.0, уже в дереве через axum)
+serde_path_to_error.workspace = true
 # ETag кэша триггеров (§10.3)
 blake3.workspace = true
 # ключ имён архива экспорта без учёта регистра и формы Unicode (NFC; MIT OR Apache-2.0, уже у zam-store)
@@ -90,7 +92,7 @@ fs4.workspace = true
 # Vault: DACL файла мастер-ключа (только владелец, SYSTEM, администраторы);
 # служба: таймаут Preshutdown (ChangeServiceConfig2W / QueryServiceConfig2W)
 [target.'cfg(windows)'.dependencies]
-windows = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_System_Services"] }
+windows = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_System_Services", "Win32_System_Registry"] }
 # служба Windows (SCM, §13.3): диспетчер, обработчик команд, регистрация
 windows-service.workspace = true
 
@@ -101,8 +103,9 @@ libc.workspace = true
 [features]
 # Тестовые точки (заглушка реранкера `RerankSlot::install`, точка остановки поиска после
 # каналов `AppState::search_hold` на `zam_index::test_hooks::Hold`; M7.3 — тик и функции ночи
-# `works::night::test_hooks`, тестовый вид работ `echo` хранилища) — только интеграционным
-# тестам пакета через dev-зависимость на себя; в сборке сервера и релизе их нет.
+# `works::night::test_hooks`, тестовый вид работ `echo` хранилища; M8.10 — помощник обновления
+# со своим окружением слоя `ZAM_*` `update::apply::execute_with_env` и `run_with_env`) — только
+# интеграционным тестам пакета через dev-зависимость на себя; в сборке сервера и релизе их нет.
 test-hooks = ["zam-index/test-hooks", "zam-store/test-hooks"]
 
 [build-dependencies]
@@ -113,7 +116,7 @@ memory-serve.workspace = true
 zam-index = { path = "../zam-index", features = ["test-hooks"] }
 # задержка фоновой перенарезки при открытии базы (tests/index_rechunk.rs, ход `rechunk`)
 zam-store = { path = "../zam-store", features = ["test-hooks"] }
-# тестовые точки самого сервера (tests/search_rerank_boosts.rs)
+# тестовые точки самого сервера (tests/search_rerank_boosts.rs, tests/update_apply.rs)
 zam-server = { path = ".", features = ["test-hooks"] }
 # PDF-фикстуры тестов рабочего процесса (tests/doc_worker.rs)
 zam-docs = { path = "../zam-docs", features = ["pdfium", "test-pdf", "images"] }

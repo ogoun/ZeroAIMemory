@@ -2,7 +2,11 @@
 // поиска к месту документа (страница PDF, абзац DOCX, диапазон листа, слайд), изоляция
 // недоверенного DOCX и PDF (Review Focus 5), список вложений и открепление, CSP главной
 // страницы. Данные — seed-docs.ts (global-setup).
+import { existsSync, readdirSync, writeFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { expect, test, type Frame, type Page } from '@playwright/test';
+import JSZip from 'jszip';
+import { makeBrokenDocx, makeDocx } from './docs-fixtures';
 import { ADMIN_STATE } from './session';
 import { DOCX_SECTION, FILES, WORDS, XLSX_ROW } from './seed-docs';
 
@@ -397,4 +401,94 @@ test('main_csp_unchanged', async ({ page, request }) => {
   await page.goto(base());
   const resp = await page.request.get(base());
   expect(resp.headers()['content-security-policy']).not.toContain('wasm-unsafe-eval');
+});
+
+/** Каталог данных сервера E2E (global-setup: `<repo>/.tmp/e2e/data`). */
+const DATA_DIR = fileURLToPath(new URL('../../.tmp/e2e/data/', import.meta.url));
+
+/** Файл блоба `sha` на диске сервера: `blobs/<пользователь>/<sha[0..2]>/<sha>`. */
+function blobFile(sha: string): string {
+  const root = `${DATA_DIR}blobs/`;
+  for (const user of readdirSync(root)) {
+    const p = `${root}${user}/${sha.slice(0, 2)}/${sha}`;
+    if (existsSync(p)) return p;
+  }
+  throw new Error(`нет файла блоба ${sha}`);
+}
+
+interface AttDoc {
+  id: string;
+  filename: string;
+  extract_state: string;
+  extract_error: string | null;
+  extract_partial?: boolean;
+}
+
+test('retry_parse_error_and_labels', async ({ page }) => {
+  // M8.10 §5.3: «Разобрать снова» у документа с ошибкой разбора — после исправления файла на
+  // сервере повтор извлекает текст; частичный по сроку — своя метка и кнопка; `too_large` —
+  // «повтор не поможет» без кнопки
+  test.setTimeout(120_000);
+  const problems = watch(page);
+  const me = await login(page);
+  const auth = { Authorization: `Bearer ${env('E2E_ADMIN_TOKEN')}` };
+  const api = async <T>(method: string, path: string, init: RequestInit = {}): Promise<T> => {
+    const r = await fetch(`${base()}api/v1/${path}`, { ...init, method, headers: { ...auth, ...(init.headers ?? {}) } });
+    if (!r.ok) throw new Error(`${method} ${path}: HTTP ${r.status} ${await r.text()}`);
+    return (await r.json()) as T;
+  };
+  const stamp = `${Date.now()}`;
+  const note = (
+    await api<{ id: string }>('POST', 'nodes', {
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ space: 'knowledge', path: `E2E/Повтор ${stamp}`, kind: 'note', content: '# Повтор\n\nТекст.\n' }),
+    })
+  ).id;
+  // уникальный битый DOCX (свой sha: кэш неудачи общий у одинаковых файлов)
+  const zip = await JSZip.loadAsync(await makeBrokenDocx());
+  zip.file('docProps/e2e-stamp.txt', stamp);
+  const broken = await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
+  const name = `повтор-${stamp}.docx`;
+  const form = new FormData();
+  form.append('node', note);
+  form.append('file', new Blob([new Uint8Array(broken)], { type: 'application/octet-stream' }), name);
+  const sha = (await api<{ sha256: string }>('POST', 'blobs', { body: form })).sha256;
+  const docOf = async () => (await api<AttDoc[]>('GET', `nodes/${note}/attachments`)).find((d) => d.filename === name)!;
+  await expect.poll(async () => (await docOf()).extract_state, { timeout: 60_000 }).toBe('failed');
+  expect((await docOf()).extract_error ?? '').toMatch(/^parse_error/);
+
+  await page.goto(`${base()}#/u/${me}/s/knowledge/n/${note}`);
+  await page.getByRole('tab', { name: /^Вложения/ }).click();
+  const list = page.getByRole('list', { name: 'Вложения заметки' });
+  const row = list.getByRole('listitem').filter({ has: page.getByRole('link', { name, exact: true }) });
+  await expect(row).toContainText('текст не извлечён: файл повреждён или не соответствует формату');
+  // файл исправлен на сервере (тот же sha: содержимое не перепроверяется) — повтор извлечёт текст
+  writeFileSync(blobFile(sha), await makeDocx([`Исправленный документ повтор${stamp}`]));
+  await row.getByRole('button', { name: `Разобрать снова ${name}` }).click();
+  await expect(row.getByRole('status')).toHaveText('В очереди на разбор');
+  await expect(row.getByRole('button', { name: `Разобрать снова ${name}` })).toHaveCount(0);
+  await expect.poll(async () => (await docOf()).extract_state, { timeout: 60_000 }).toBe('done');
+  await page.reload();
+  await page.getByRole('tab', { name: /^Вложения/ }).click();
+  await expect(row).toContainText('текст извлечён');
+  await expect(row.getByRole('button', { name: /^Разобрать снова/ })).toHaveCount(0);
+
+  // частичный по сроку и слишком большой — ответ сервера подменён
+  let variant: Partial<AttDoc> = { extract_state: 'done', extract_error: null, extract_partial: true };
+  await page.route(`**/api/v1/nodes/${note}/attachments`, async (route) => {
+    const r = await route.fetch();
+    const body = (await r.json()) as AttDoc[];
+    for (const d of body) if (d.filename === name) Object.assign(d, variant);
+    await route.fulfill({ response: r, json: body });
+  });
+  await page.reload();
+  await page.getByRole('tab', { name: /^Вложения/ }).click();
+  await expect(row).toContainText('разобран не полностью: не уложился в срок');
+  await expect(row.getByRole('button', { name: `Разобрать снова ${name}` })).toBeVisible();
+  variant = { extract_state: 'failed', extract_error: 'too_large', extract_partial: false };
+  await page.reload();
+  await page.getByRole('tab', { name: /^Вложения/ }).click();
+  await expect(row).toContainText('повтор не поможет');
+  await expect(row.getByRole('button', { name: /^Разобрать снова/ })).toHaveCount(0);
+  expect(problems).toEqual([]);
 });

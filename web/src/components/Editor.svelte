@@ -16,6 +16,7 @@
     ApiError,
     conflictOf,
     getNode,
+    messageOf,
     needsCertaintyReason,
     renderPreview,
     replaceNode,
@@ -107,7 +108,6 @@
   /** Клавиатура вкладок (`lib/tabs.ts`): ←/→ по кругу, Home, End; выбор следует за фокусом. */
   const ontabkey = (e: KeyboardEvent, i: number) => onTabKey(e, i, PANES.length, tabEls, (j) => (pane = PANES[j]));
 
-  const message = (e: unknown) => (e instanceof Error ? e.message : 'Ошибка');
   const isDirty = () => cm !== null && cm.text() !== saved;
 
   function expired(e: unknown): boolean {
@@ -136,7 +136,7 @@
         cm.focus();
         schedulePreview(0);
       } catch (e) {
-        if (alive && !expired(e)) error = `Не удалось открыть редактор: ${message(e)}`;
+        if (alive && !expired(e)) error = `Не удалось открыть редактор: ${messageOf(e)}`;
       }
     })();
 
@@ -185,7 +185,7 @@
       preview = r;
     } catch (e) {
       if (my !== previewSeq || expired(e)) return;
-      previewNote = `Предпросмотр не обновлён: ${message(e)}`;
+      previewNote = `Предпросмотр не обновлён: ${messageOf(e)}`;
     }
   }
 
@@ -236,7 +236,7 @@
         error =
           e instanceof ApiError && e.status === 413
             ? `Заметка больше предела: ${e.message}`
-            : `Не сохранено: ${message(e)}`;
+            : `Не сохранено: ${messageOf(e)}`;
       }
       return false;
     } finally {
@@ -304,7 +304,7 @@
       status = `Ваш текст в буфере обмена; открыта текущая ревизия ${rev}`;
       schedulePreview(0);
     } catch (e) {
-      if (!expired(e)) conflictError = message(e);
+      if (!expired(e)) conflictError = messageOf(e);
     } finally {
       conflictBusy = false;
     }
@@ -353,7 +353,7 @@
           error =
             err instanceof ApiError && err.status === 413
               ? `Файл «${file.name}» не загружен: файл больше лимита.`
-              : `Файл «${file.name}» не загружен: ${message(err)}`;
+              : `Файл «${file.name}» не загружен: ${messageOf(err)}`;
         }
       }
     } finally {

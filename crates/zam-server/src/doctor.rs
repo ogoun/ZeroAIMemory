@@ -17,8 +17,11 @@
 //! `error` (и отказ `--fix`), 2 — конфигурация не прочитана (`main.rs`).
 //!
 //! **Проверки:** `data_dir` (каталог, лок, признаки незавершённого восстановления и отката,
-//! копии, остатки сборки), `disk` (свободное место тома), `db:system` и `db:<user>` (открытие,
-//! `quick_check`, версия, суммы, сверка схемы, FTS5, `-wal`/`-shm` без базы, копии `bak-v*`),
+//! копии, остатки сборки), права установки у службы (M8.10 §10.2: Windows — `acl:install`,
+//! `acl:config`, `acl:data`, `acl:models`, `acl:backups`, `acl:key`; Linux — `perm:install`,
+//! `perm:config`, `perm:data`; не служба — `info`), `disk` (свободное место тома), `db:system`
+//! и `db:<user>` (открытие, `quick_check`, версия, суммы, сверка схемы, FTS5, `-wal`/`-shm` без
+//! базы, копии `bak-v*`),
 //! `vault_key`, `qdrant`, `models`, `backup` (условие `no_recent_backup`), по пользователю —
 //! `blobs:<user>`, `links:<user>`, `check:<user>`.
 
@@ -113,12 +116,66 @@ impl Report {
 }
 
 /// Режимы `doctor`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DoctorOpts {
-    /// `integrity_check` вместо `quick_check`, SHA-256 моделей.
+    /// `integrity_check` вместо `quick_check`, SHA-256 моделей; обход дерева в `acl:*`.
     pub full: bool,
     /// Безопасные исправления на остановленном сервере.
     pub fix: bool,
+    /// Файл конфигурации (`--config`) — для `acl:config`/`perm:config` (M8.10 §10.2).
+    pub config: Option<PathBuf>,
+    /// Каталог установки (каталог exe) — для `acl:install`/`perm:install`.
+    pub install_dir: Option<PathBuf>,
+    /// Установленная служба этого exe (SCM или юнит systemd, `service::installed_for`); `None` —
+    /// не служба: проверки прав пропускаются строкой `info`.
+    pub service: Option<String>,
+}
+
+/// Конфигурация `doctor` (M8.10 §10.2; рецензия T4, Minor 10 и N2): явный `--config`; без него
+/// — `--config` службы этого exe `service` (`service::Installed::config`; относительный — от
+/// каталога установки `install_dir`, рабочего каталога службы). Из неё читаются и настройки
+/// (`data_dir` и прочие), не только путь для `acl:config`/`perm:config`.
+pub fn service_config(
+    explicit: Option<&Path>,
+    service: Option<&Path>,
+    install_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(e) = explicit {
+        return Some(e.to_path_buf());
+    }
+    let s = service?;
+    Some(match install_dir {
+        Some(d) => crate::service::absolute_in(d, s),
+        None => s.to_path_buf(),
+    })
+}
+
+/// Подсказка к отказу чтения конфигурации `doctor` (рецензия T4, раунд 2, M2): отказано в
+/// доступе (`kind`) и процесс не повышен (`elevated`) — конфигурация закрыта правами службы
+/// (`CONFIG_SDDL`: только SYSTEM и администраторы с повышением; Linux — root), иначе `None`.
+pub fn config_denied_hint(kind: std::io::ErrorKind, elevated: bool) -> Option<&'static str> {
+    if kind != std::io::ErrorKind::PermissionDenied || elevated {
+        return None;
+    }
+    Some(if cfg!(windows) {
+        "конфигурация закрыта правами службы — запустите zam-server doctor от имени \
+         администратора (PowerShell «Запуск от имени администратора»)"
+    } else {
+        "конфигурация закрыта правами службы — запустите sudo zam-server doctor"
+    })
+}
+
+/// Процесс повышен: Windows — токен администратора с повышением, Linux — euid 0.
+pub fn elevated() -> bool {
+    #[cfg(windows)]
+    {
+        crate::vault::acl::is_elevated()
+    }
+    #[cfg(unix)]
+    {
+        // SAFETY: geteuid без аргументов и побочных эффектов
+        unsafe { libc::geteuid() == 0 }
+    }
 }
 
 /// Отказ `doctor`.
@@ -189,7 +246,9 @@ pub async fn run(
     if lock.is_some() {
         fix(cfg, now, &mut fixes).await;
     }
-    if data_dir(cfg, lock.is_some(), &mut out) {
+    let has_data = data_dir(cfg, lock.is_some(), &mut out);
+    perms(cfg, &opts, &mut out);
+    if has_data {
         disk(root, &mut out);
         let sys = root.join("system.db");
         let users = user_dbs(root);
@@ -234,6 +293,169 @@ pub async fn run(
         warnings,
         ms: t0.elapsed().as_millis(),
     })
+}
+
+// ---------- права установки (M8.10 §10.2) ----------
+
+/// Права установки службы: Windows — `acl:*` (`service::lockdown::check`), Linux от root —
+/// `perm:*` (проверки помощника обновления). Не служба (`opts.service` — `None`) — одна строка
+/// `info` «не служба — пропуск»; Linux не от root — `info` «не от root — пропуск».
+fn perms(cfg: &ServerConfig, opts: &DoctorOpts, out: &mut Out) {
+    let code = if cfg!(windows) {
+        "acl:install"
+    } else {
+        "perm:install"
+    };
+    let (Some(name), Some(install)) = (&opts.service, &opts.install_dir) else {
+        out.push(
+            Level::Info,
+            code,
+            "не служба — пропуск: права установки проверяются у службы, поставленной \
+             zam-server service install",
+            json!({}),
+        );
+        return;
+    };
+    #[cfg(windows)]
+    acl_checks(cfg, opts, name, install, out);
+    #[cfg(not(windows))]
+    perm_checks(cfg, opts, name, install, out);
+}
+
+/// Windows (§10.2): чужая запись или недоверенный владелец — `error`, чужое чтение конфигурации,
+/// данных, копий и ключа — `warn`; часть без замечаний — `ok`. Предок с чужой записью — строка
+/// с путём предка и действием (`service install` предков не меняет); корень-ссылка, файл ключа
+/// за ссылкой или с чужим владельцем — строка с действием (рецензия T4, N1 и N3); команда
+/// `service install` — одной строкой `info`, только если есть ошибки, которые он исправит
+/// ([`lockdown::Fix::Install`](crate::service::lockdown::Fix)). Без повышения права закрытых
+/// каталогов не читаются: такие объекты — одной строкой `info` с просьбой запустить `doctor`
+/// в консоли администратора (рецензия T4, Minor 10).
+#[cfg(windows)]
+fn acl_checks(cfg: &ServerConfig, opts: &DoctorOpts, name: &str, install: &Path, out: &mut Out) {
+    use crate::service::lockdown;
+    let config = opts
+        .config
+        .clone()
+        .unwrap_or_else(|| install.join("config.toml"));
+    let config = crate::service::absolute_in(install, &config);
+    let targets = lockdown::targets(install, &config, cfg);
+    let elevated = crate::vault::acl::is_elevated();
+    let (denied, findings): (Vec<_>, Vec<_>) = lockdown::check(&targets, opts.full)
+        .into_iter()
+        .partition(|f| f.denied && !elevated);
+    let fix = lockdown::write_text(
+        &install.join(crate::update::apply::exe_name()),
+        &config,
+        name,
+    );
+    for t in &targets {
+        let code = t.part.code();
+        let mine: Vec<&lockdown::Finding> = findings.iter().filter(|f| f.part == t.part).collect();
+        if mine.is_empty() && !denied.iter().any(|f| f.part == t.part) {
+            let (level, text) = if t.path.exists() {
+                (Level::Ok, "запись — только SYSTEM и администраторам")
+            } else {
+                (Level::Info, "нет")
+            };
+            out.push(
+                level,
+                code,
+                format!("{} {}: {text}", t.part.noun(), t.path.display()),
+                json!({ "path": t.path }),
+            );
+        }
+        for f in mine {
+            let text = if f.fix == lockdown::Fix::Ancestor {
+                f.text.clone()
+            } else {
+                format!("{}: {}", f.path.display(), f.text)
+            };
+            out.push(
+                if f.error { Level::Error } else { Level::Warn },
+                code,
+                text,
+                json!({ "path": f.path }),
+            );
+        }
+    }
+    if let Some(first) = denied.first() {
+        let paths: Vec<String> = denied
+            .iter()
+            .map(|f| f.path.display().to_string())
+            .collect();
+        out.push(
+            Level::Info,
+            first.part.code(),
+            format!(
+                "права не прочитаны без повышения ({}): после service install каталоги закрыты \
+                 от пользователей — запустите zam-server doctor в PowerShell «от имени \
+                 администратора»",
+                paths.join(", ")
+            ),
+            json!({ "paths": paths }),
+        );
+    }
+    if findings
+        .iter()
+        .any(|f| f.error && f.fix == lockdown::Fix::Install)
+    {
+        out.push(Level::Info, "acl:install", fix, json!({}));
+    }
+}
+
+/// Linux от root (§10.2 **[решение исполнителя M8.10]**): проверки помощника обновления —
+/// установка, `zam-server` и конфигурация принадлежат root и закрыты на запись группе и прочим
+/// (`fsowner::check_root_owned`, с каталогами пути), каталог данных — не root и пользователя
+/// службы (`fsowner::check_data_dir_owner`).
+#[cfg(not(windows))]
+fn perm_checks(cfg: &ServerConfig, opts: &DoctorOpts, name: &str, install: &Path, out: &mut Out) {
+    use crate::update::fsowner;
+    if !fsowner::is_root() {
+        out.push(
+            Level::Info,
+            "perm:install",
+            "не от root — пропуск: права установки службы проверяет doctor от root (sudo)",
+            json!({}),
+        );
+        return;
+    }
+    let mut push = |code: &str, path: &Path, r: Result<(), String>| match r {
+        Ok(()) => out.push(
+            Level::Ok,
+            code,
+            format!("{}: как требует помощник обновления", path.display()),
+            json!({ "path": path }),
+        ),
+        Err(e) => out.push(Level::Error, code, e, json!({ "path": path })),
+    };
+    #[cfg(unix)]
+    {
+        let exe = install.join(crate::update::apply::exe_name());
+        push(
+            "perm:install",
+            install,
+            fsowner::check_root_owned(install).and_then(|()| fsowner::check_root_owned(&exe)),
+        );
+        let config = opts
+            .config
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("/etc/zeroaimemory/config.toml"));
+        let config = std::path::absolute(&config).unwrap_or(config);
+        push("perm:config", &config, fsowner::check_root_owned(&config));
+    }
+    let data = crate::service::absolute_in(install, &cfg.data_dir);
+    #[cfg(unix)]
+    let user = crate::service::systemd::service_user(name);
+    #[cfg(not(unix))]
+    let user = {
+        let _ = (name, opts);
+        None
+    };
+    push(
+        "perm:data",
+        &data,
+        fsowner::check_data_dir_owner(&data, user),
+    );
 }
 
 // ---------- каталог и диск ----------
@@ -1339,4 +1561,27 @@ async fn fix_blobs(
         restored,
         ..Default::default()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Рецензия T4, раунд 2, M2: отказ в доступе к конфигурации без повышения — подсказка
+    /// запустить `doctor` повышенным; с повышением или по другой причине — без подсказки.
+    #[test]
+    fn config_denied_hint_only_without_elevation() {
+        use std::io::ErrorKind;
+        let h = config_denied_hint(ErrorKind::PermissionDenied, false).unwrap();
+        assert!(
+            h.starts_with("конфигурация закрыта правами службы — запустите "),
+            "{h}"
+        );
+        assert!(h.contains("zam-server doctor"), "{h}");
+        if cfg!(windows) {
+            assert!(h.contains("от имени администратора"), "{h}");
+        }
+        assert_eq!(config_denied_hint(ErrorKind::PermissionDenied, true), None);
+        assert_eq!(config_denied_hint(ErrorKind::NotFound, false), None);
+    }
 }

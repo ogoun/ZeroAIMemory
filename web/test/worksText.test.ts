@@ -26,11 +26,15 @@ import {
   vaultChoiceLabel,
   outcomeText,
   parseBodyExtra,
+  pausesOf,
+  pausesTitle,
   proposalAuthorText,
   queueText,
   reachOfHost,
   rulesTokensText,
+  slotsText,
   tzOffsetMin,
+  withSlots,
   usageText,
   vaultAddress,
   windowText,
@@ -258,4 +262,35 @@ test('works_test_fail_text', () => {
     testFailText({ ok: false, ms: 5, class: 'bad_json', hint: 'модель ответила не JSON' }, 'm'),
     'Подключение не работает: ответ не JSON (bad_json). модель ответила не JSON.',
   );
+});
+
+test('preprocess_slots_text', () => {
+  // M8.10 §3.2: строка пробы о ёмкости сервера модели
+  assert.equal(slotsText(4), 'Слотов у сервера модели: 4.');
+  assert.equal(
+    slotsText(1),
+    'У сервера модели один слот: пока идёт ночная работа, справка к запросу будет без модели. Запустите llama-server с -np 2 или больше.',
+  );
+  assert.equal(slotsText(null), '');
+  assert.equal(slotsText(undefined), '');
+  assert.equal(slotsText(0), '');
+  assert.equal(outcomeText('busy', null), 'модель занята (busy)');
+  assert.equal(withSlots('Подключение работает: ответ за 5 мс.', 2), 'Подключение работает: ответ за 5 мс. Слотов у сервера модели: 2.');
+  assert.equal(withSlots('Подключение работает: ответ за 5 мс.', null), 'Подключение работает: ответ за 5 мс.');
+});
+
+test('pauses_of_settings_and_rows', () => {
+  // M8.10, волна исправлений: `pauses` — все паузы (своя у каждого подключения); сервер без поля —
+  // одна: `pause` настроек или `paused` сводок
+  const a = { class: 'auth', since: '2026-12-06T10:00:00Z', model_id: 'A' };
+  const b = { class: 'vault_changed', since: '2026-12-06T11:00:00Z', from: 'http://a/v1', to: 'http://b/v1', model_id: 'B' };
+  assert.deepEqual(pausesOf({ pause: a, pauses: [a, b] }), [a, b]);
+  assert.deepEqual(pausesOf({ pause: a }), [a]);
+  assert.deepEqual(pausesOf({ paused: b }), [b]);
+  assert.deepEqual(pausesOf({ pause: null }), []);
+  assert.deepEqual(pausesOf({}), []);
+  assert.deepEqual(pausesOf({ pause: null, pauses: [] }), []);
+  // сводка администратора — что случилось, без повторов
+  assert.equal(pausesTitle([a, b, { ...a, model_id: 'C' }]), 'модель не приняла ключ (HTTP 401/403); адрес подключения изменён');
+  assert.equal(pausesTitle([{ class: 'новое', since: '' }]), 'новое');
 });

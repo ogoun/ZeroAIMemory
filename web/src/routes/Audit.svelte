@@ -31,8 +31,10 @@
   let periodError = $state('');
   let seq = 0;
 
+  /** 401 — сессия кончилась (вход поверх оболочки); 403 — настоящий отказ: отказ CSRF повторяет
+   * `send` (M8.10 §17.6б п. 3), повторный вход его не лечит — показывается текстом. */
   function expired(e: unknown): boolean {
-    if (e instanceof ApiError && (e.status === 401 || e.status === 403)) {
+    if (e instanceof ApiError && e.status === 401) {
       onexpired();
       return true;
     }

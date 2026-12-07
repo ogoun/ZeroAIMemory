@@ -1,8 +1,10 @@
 //! `zam hook post-tool` — два режима.
 //!
 //! **Ошибка** (бюджет — 10 000 мс, не больше срока хука у агента минус 1000 мс;
-//! `timeout_ms` по остатку срока, §2.3): `PostToolUseFailure.error` (Claude Code) или непустой
-//! `PostToolUse.tool_response.stderr` (Codex, Bash). Сначала локальный `error_regex` по кэшу
+//! `timeout_ms` по остатку срока, §2.3): `PostToolUseFailure.error` (Claude Code) или у Codex
+//! `PostToolUse` с кодом выхода ≠ 0 — `stderr` или хвост вывода (M8.10 §17.6в п. 1: у Codex 0.174
+//! `tool_response` — только вывод, код — из журнала сессии; [`codex_error`]), без кода — непустой
+//! `stderr`. Сначала локальный `error_regex` по кэшу
 //! триггеров (первые [`ERROR_SCAN_MAX`] байт), затем `/recall(post_tool)`. Сервер сам
 //! проверяет `error_regex`, поэтому при ответе сервера локальные подсказки добавляются только
 //! для записей, которых нет в его `items`; сервер недоступен — остаются локальные. Повторы не
@@ -24,7 +26,7 @@
 //! не считает их предметом ошибки.
 //!
 //! **Успех** (M4.5 §6.3, §9.1; `PostToolUse` без ошибки; без сети, бюджет 50 мс):
-//! - `Read` — `Ev::Read` и знание о файле по `file-refs.json` ([`file_context_lines`], ключ
+//! - `Read` — `Ev::Read` и знание о файле по `file-refs.json` ([`file_context`], ключ
 //!   `file_context`): до 3 записей, раз за сессию на файл (`shown-<сессия>.json`, ключ
 //!   `file:<путь>`), ссылка `stale` — «возможно устарело», ссылка на символ называет его
 //!   ([`file_hint`], M5.6 §8);
@@ -55,12 +57,20 @@
 //!   «ошибка → исправление» с советом записать ловушку; подсказки памяти — как у любой ошибки.
 //! - **Итог субагента родителю** — в режиме успеха строки невыданных итогов `subdone-*` и
 //!   запасной путь после инструмента делегирования ([`super::subagent_stop::deliver`]).
+//!
+//! M8.10 §4.3 (Kimi Code ≥ порога, `Env::inject`): успех с коротким `tool_output` (меньше
+//! [`KIMI_TOOL_OUTPUT_UTF16`] единиц UTF-16) — свой вывод и очередь сессии сразу в результат
+//! инструмента ([`inject`], `updatedToolOutput`); длинный результат, ошибка — в очередь, как у
+//! Kimi 2.8.1.
+use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use regex::RegexBuilder;
 use serde_json::{Value, json};
 
 use super::cache::{self, PathRefs, Shown, Trigger};
+use super::deferred::{self, Class, Tag};
 use super::input::Input;
 use super::journal::{self, Ev};
 use super::output::Output;
@@ -88,40 +98,315 @@ const LEAD: &str = "эта ошибка уже разбиралась: ";
 /// Текст ошибки из stdin (fix round 1, I-1): у Claude Code и Kimi Code (M8: объект ошибки Kimi
 /// разобран в строку `error.message`, [`super::input::kimi_normalize`]) — только
 /// `PostToolUseFailure.error` (успешный Bash со stderr — успех: предупреждения компиляторов и
-/// прогресс идут в stderr); у
-/// Codex — непустой `PostToolUse.tool_response.stderr` (`tool_response` бывает строкой JSON — она
-/// разбирается), а если в ответе есть код выхода (`exit_code`, `exitCode`, `metadata.exit_code`),
-/// — только при ненулевом.
-pub fn error_text(inp: &Input, agent: Agent) -> Option<String> {
+/// прогресс идут в stderr); у Codex — `PostToolUse` по коду выхода ([`codex_error`]; поиск кода в
+/// журнале — с учётом промахов сессии, [`codex_exit_tracked`]).
+pub fn error_text(env: &Env, inp: &Input) -> Option<String> {
+    error_of(inp, env.agent, Some(env))
+}
+
+/// [`error_text`] без кэша проекта: код выхода Codex ищется полным поиском, промахи не
+/// считаются (юнит-тесты).
+#[cfg(test)]
+pub fn error_text_of(inp: &Input, agent: Agent) -> Option<String> {
+    error_of(inp, agent, None)
+}
+
+fn error_of(inp: &Input, agent: Agent, env: Option<&Env>) -> Option<String> {
     let s = if inp.event == "PostToolUseFailure" {
         inp.str("error").map(str::to_string)
     } else if agent == Agent::Codex {
-        let tr = inp.v.get("tool_response")?;
-        let parsed;
-        let obj = match tr {
-            Value::String(t) => {
-                parsed = serde_json::from_str::<Value>(t).ok()?;
-                &parsed
-            }
-            v => v,
-        };
-        let code = ["/exit_code", "/exitCode", "/metadata/exit_code"]
-            .iter()
-            .find_map(|p| obj.pointer(p).and_then(Value::as_i64));
-        if code == Some(0) {
-            return None;
-        }
-        obj.get("stderr")
-            .and_then(Value::as_str)
-            .map(str::to_string)
+        codex_error(inp, env)
     } else {
         None
     };
     s.filter(|e| !e.trim().is_empty())
 }
 
+/// Пути кода выхода в объекте `tool_response` Codex.
+const EXIT_CODE_POINTERS: [&str; 3] = ["/exit_code", "/exitCode", "/metadata/exit_code"];
+/// Хвост журнала Codex, где [`codex_exit_code`] ищет код выхода команды, байт: вывод команды
+/// Codex собирает до 1 МиБ (`UNIFIED_EXEC_OUTPUT_MAX_BYTES`), с экранированием JSON строка
+/// `item_completed` команды обычно целиком в окне.
+pub const CODEX_TAIL: u64 = 4 * 1024 * 1024;
+/// Первое, короткое окно [`codex_exit_code`], байт: строка команды — последняя или почти
+/// последняя в журнале, большое окно читается, только если её здесь нет.
+const CODEX_TAIL_FIRST: u64 = 256 * 1024;
+/// Пауза перед единственным повтором поиска кода выхода в журнале Codex (M8.10 §17.6в п. 1,
+/// раунд правок 1): писатель журнала мог не успеть сбросить строку команды к запуску хука.
+/// Бюджет `post-tool` — 10 с, повтор с паузой в него укладывается.
+const CODEX_RETRY: Duration = Duration::from_millis(100);
+/// Промахов поиска кода выхода Codex подряд в сессии, после которых поиск короткий — только окно
+/// [`CODEX_TAIL_FIRST`], без повтора и без окна [`CODEX_TAIL`] (M8.10, рецензия B Important 1):
+/// раз строк команд в журнале нет (формат не тот — id вызова и записи `CommandExecution` разные),
+/// каждая команда платила бы паузой [`CODEX_RETRY`] и чтением 4 МБ. Попадание возвращает полный
+/// поиск.
+pub const CODEX_MISSES_MAX: u32 = 3;
+/// Префикс файла промахов поиска кода выхода Codex в кэше проекта: `codexexit-<сессия>.json`.
+pub const CODEX_EXIT_PREFIX: &str = "codexexit-";
+
+/// Поиск кода выхода Codex в сессии: файл `cache/codexexit-<сессия>.json` ([`codex_exit_tracked`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CodexExits {
+    /// Промахов подряд (кода нет); попадание сбрасывает.
+    pub misses: u32,
+    /// Всех промахов сессии — доля команд без кода видна по файлу.
+    #[serde(default)]
+    pub missed: u64,
+    /// Попаданий сессии.
+    #[serde(default)]
+    pub found: u64,
+    /// Строка `hooks.log` о коротком поиске записана — одна за сессию.
+    #[serde(default)]
+    pub noted: bool,
+}
+
+impl CodexExits {
+    /// Поиск короткий: [`CODEX_MISSES_MAX`] промахов подряд.
+    pub fn short(self) -> bool {
+        self.misses >= CODEX_MISSES_MAX
+    }
+
+    /// Счёт после поиска с итогом `code`; `true` — пора строка `hooks.log` о коротком поиске
+    /// (промахов подряд стало [`CODEX_MISSES_MAX`], строки в сессии ещё не было).
+    pub fn after(self, code: Option<i64>) -> (CodexExits, bool) {
+        if code.is_some() {
+            let next = CodexExits {
+                misses: 0,
+                found: self.found.saturating_add(1),
+                ..self
+            };
+            return (next, false);
+        }
+        let mut next = CodexExits {
+            misses: self.misses.saturating_add(1),
+            missed: self.missed.saturating_add(1),
+            ..self
+        };
+        let note = next.short() && !next.noted;
+        next.noted |= note;
+        (next, note)
+    }
+}
+
+/// Файл промахов поиска кода выхода Codex сессии `session`.
+pub fn codex_exits_path(env: &Env, session: &str) -> std::path::PathBuf {
+    env.cache_dir().join(format!(
+        "{CODEX_EXIT_PREFIX}{}.json",
+        cache::session_file_part(session)
+    ))
+}
+
+/// Ожидание замка файла промахов: дольше — запись без замка (счёт может потерять единицу).
+const CODEX_EXITS_LOCK_WAIT: Duration = Duration::from_millis(20);
+
+/// Ошибка команды Codex (`PostToolUse`; M8.10 §17.6в п. 1):
+/// - `tool_response` — объект (или строка JSON с объектом): код выхода — `exit_code`, `exitCode`,
+///   `metadata.exit_code`; вывод — `output` (stdout и stderr вместе), иначе `stdout`;
+/// - `tool_response` — простая строка: у `Bash` Codex 0.174 это только вывод команды, stdout и
+///   stderr вместе, без кода (`ExecCommandToolOutput::post_tool_use_response`,
+///   `codex-rs/core/src/tools/context.rs`, тег `rust-v0.174.0`) — код берётся из журнала агента
+///   ([`codex_exit_code`]) **[решение исполнителя M8.10]**: спецификация ждала код в
+///   `tool_response`, исходники 0.174 его туда не кладут.
+///
+/// Код 0 — успех. Код ≠ 0 — непустой `stderr`, а без него — хвост вывода за строкой
+/// `Exit code N` (вместе — до [`ERROR_SCAN_MAX`] байт): тот же вид, что у
+/// `PostToolUseFailure.error` Claude Code, поэтому ожидаемый код ([`expected_exit`]: `grep`,
+/// `diff`) и тривиальная ошибка ([`trivial_error`]) узнаются тем же правилом **[решение
+/// исполнителя M8.10]**. Кода нет (не найден в журнале и после повтора — [`codex_exit_tracked`],
+/// без `env` — [`codex_exit_code_retry`]; итог запомнен во входе `Input::codex_exit`; ответ без
+/// кода) — ошибка только по непустому `stderr`, как прежде.
+fn codex_error(inp: &Input, env: Option<&Env>) -> Option<String> {
+    let tr = inp.v.get("tool_response")?;
+    let parsed;
+    let (obj, plain) = match tr {
+        Value::String(t) => match serde_json::from_str::<Value>(t) {
+            Ok(v) if v.is_object() => {
+                parsed = v;
+                (Some(&parsed), None)
+            }
+            _ => (None, Some(t.as_str())),
+        },
+        v if v.is_object() => (Some(v), None),
+        _ => return None,
+    };
+    let field = |k: &str| {
+        obj.and_then(|o| o.get(k))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+    };
+    let code = obj
+        .and_then(|o| {
+            EXIT_CODE_POINTERS
+                .iter()
+                .find_map(|p| o.pointer(p).and_then(Value::as_i64))
+        })
+        .or_else(|| {
+            // простой вывод `Bash` (Codex 0.174) — код из журнала сессии
+            let bash = plain.is_some() && inp.str("tool_name") == Some("Bash");
+            let path = inp
+                .str("transcript_path")
+                .filter(|p| !p.is_empty() && bash)?;
+            let id = inp.str("tool_use_id")?;
+            let path = Path::new(path);
+            *inp.codex_exit.get_or_init(|| match env {
+                Some(env) => codex_exit_tracked(env, inp.session_id.as_deref(), path, id),
+                None => codex_exit_code_retry(path, id, CODEX_RETRY),
+            })
+        });
+    match code {
+        Some(0) => None,
+        Some(n) => Some(match field("stderr") {
+            Some(e) => e.to_string(),
+            None => {
+                let head = format!("Exit code {n}\n");
+                let out = plain
+                    .or_else(|| field("output"))
+                    .or_else(|| field("stdout"));
+                let tail = tail_bytes(out.unwrap_or(""), ERROR_SCAN_MAX - head.len());
+                format!("{head}{tail}")
+            }
+        }),
+        None => field("stderr").map(str::to_string),
+    }
+}
+
+/// Последние не больше `max` байт `s` на границе символа.
+fn tail_bytes(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut start = s.len() - max;
+    while !s.is_char_boundary(start) {
+        start += 1;
+    }
+    &s[start..]
+}
+
+/// Код выхода команды Codex ≥ 0.174 по журналу сессии `transcript` (M8.10 §17.6в п. 1): последняя
+/// строка `{"type": "event_msg", "payload": {"type": "item_completed", "item": {"type":
+/// "CommandExecution", "id": <id>, "exit_code": N, …}}}` с `id` — `tool_use_id` входа хука
+/// (`exec-<uuid>`). Codex пишет её до хука: `emit_exec_end_for_unified_exec` ждёт записи события,
+/// затем ответ инструмента уходит хукам `PostToolUse` (`core/src/unified_exec/process_manager.rs`,
+/// `tools/registry.rs`, `rust-v0.174.0`); писатель журнала сбрасывает файл на каждой пачке строк.
+/// Читается хвост журнала: [`CODEX_TAIL_FIRST`] байт, нет строки — [`CODEX_TAIL`] (как оценка
+/// контекста, [`super::context_hint::estimate`]). Нет журнала, строки или кода — `None`: ошибка
+/// тогда — только по `stderr`, как до M8.10.
+pub fn codex_exit_code(transcript: &Path, id: &str) -> Option<i64> {
+    codex_exit_code_in(transcript, id, &[CODEX_TAIL_FIRST, CODEX_TAIL])
+}
+
+/// [`codex_exit_code`] по окнам хвоста `windows` (байт, по возрастанию): следующее читается,
+/// только если в прежнем строки нет, а файл длиннее окна.
+fn codex_exit_code_in(transcript: &Path, id: &str, windows: &[u64]) -> Option<i64> {
+    let mut f = std::fs::File::open(transcript).ok()?;
+    let len = f.metadata().ok()?.len();
+    let needle = serde_json::to_string(id).ok()?;
+    for &window in windows {
+        let from = len.saturating_sub(window);
+        f.seek(SeekFrom::Start(from)).ok()?;
+        let mut buf = Vec::with_capacity((len - from) as usize);
+        (&mut f).take(window).read_to_end(&mut buf).ok()?;
+        let text = String::from_utf8_lossy(&buf);
+        let mut lines = text.split('\n');
+        // первая строка окна обрезана, если окно — не весь файл
+        if from > 0 {
+            lines.next();
+        }
+        let code = lines.rev().filter(|l| l.contains(&needle)).find_map(|l| {
+            let v: Value = serde_json::from_str(l).ok()?;
+            let (p, item) = (&v["payload"], &v["payload"]["item"]);
+            let ours = v["type"] == "event_msg"
+                && p["type"] == "item_completed"
+                && item["type"] == "CommandExecution"
+                && item["id"] == id;
+            if ours {
+                item["exit_code"].as_i64()
+            } else {
+                None
+            }
+        });
+        if code.is_some() || from == 0 {
+            return code;
+        }
+    }
+    None
+}
+
+/// [`codex_exit_code`] с одним повтором после паузы `pause`, если журнал есть, а строки команды в
+/// нём нет (M8.10 §17.6в п. 1, раунд правок 1: гонка с писателем журнала Codex).
+pub fn codex_exit_code_retry(transcript: &Path, id: &str, pause: Duration) -> Option<i64> {
+    let code = codex_exit_code(transcript, id);
+    if code.is_some() || !transcript.is_file() {
+        return code;
+    }
+    std::thread::sleep(pause);
+    codex_exit_code(transcript, id)
+}
+
+/// Код выхода команды `id` по журналу `transcript` с учётом промахов сессии `session` (M8.10,
+/// рецензия B Important 1; [`CodexExits`] в [`codex_exits_path`]): до [`CODEX_MISSES_MAX`]
+/// промахов подряд — [`codex_exit_code_retry`], дальше — короткий поиск (окно
+/// [`CODEX_TAIL_FIRST`], без паузы); попадание сбрасывает счёт подряд. На
+/// [`CODEX_MISSES_MAX`]-м промахе подряд — одна строка `hooks.log` за сессию (с числом промахов и
+/// попаданий). Без `session_id` — полный поиск и строка на каждый промах. Файл читается до поиска
+/// без замка, итог пишется под замком поверх перечитанного.
+pub fn codex_exit_tracked(
+    env: &Env,
+    session: Option<&str>,
+    transcript: &Path,
+    id: &str,
+) -> Option<i64> {
+    let Some(session) = session else {
+        let code = codex_exit_code_retry(transcript, id, CODEX_RETRY);
+        if code.is_none() {
+            env.log(&format!(
+                "код выхода Codex не найден в журнале (tool_use_id {id}, сессии нет) — команда \
+                 считается успешной"
+            ));
+        }
+        return code;
+    };
+    let path = codex_exits_path(env, session);
+    let read = || match cache::read_json_file::<CodexExits>(&path) {
+        Ok(v) => v.unwrap_or_default(),
+        Err(e) => {
+            env.log(&format!(
+                "счётчик промахов кода выхода Codex начат заново: {e}"
+            ));
+            CodexExits::default()
+        }
+    };
+    let code = if read().short() {
+        codex_exit_code_in(transcript, id, &[CODEX_TAIL_FIRST])
+    } else {
+        codex_exit_code_retry(transcript, id, CODEX_RETRY)
+    };
+    let _ = cache::create_cache_dir(&env.cache_dir());
+    let lock = cache::file_lock(&path, CODEX_EXITS_LOCK_WAIT);
+    let (next, note) = read().after(code);
+    if let Err(e) = cache::write_json_file(&path, &next) {
+        env.log(&format!("запись счётчика промахов кода выхода Codex: {e}"));
+    }
+    drop(lock);
+    if note {
+        env.log(&format!(
+            "код выхода Codex не находится в журнале сессии (промахов подряд: {}, последний \
+             tool_use_id {id}; всего промахов {}, найден {}) — дальше без повтора и без окна 4 МБ, \
+             команды без кода считаются успешными; счёт — {}",
+            next.misses,
+            next.missed,
+            next.found,
+            path.display()
+        ));
+    }
+    code
+}
+
 pub fn run(env: &Env, inp: &Input, s: &Settings) -> Output {
-    match error_text(inp, env.agent) {
+    // код выхода Codex не нашёлся — команда считается успешной; промахи сессии считает
+    // `codex_exit_tracked` (файл `codexexit-<сессия>.json`, одна строка `hooks.log` за сессию)
+    let error = error_text(env, inp);
+    match error {
         // ожидаемый ненулевой код (M7.1 §4.6 п. 1) — исход команды, а не сбой
         Some(error) if command_of(inp).is_some_and(|c| expected_exit(&c, &error)) => {
             success(env, inp, s)
@@ -148,7 +433,8 @@ const DIAG_WORDS: [&str; 9] = [
 /// и без stderr. Код — первая строка `error` `Exit code 1` (Claude Code; stdout и stderr идут за
 /// ней одним текстом), поэтому stderr — строки-диагностики после неё ([`has_diagnostics`])
 /// **[решение исполнителя, задача 8 M7.1]**; разница `diff`, счётчик `grep -c` и «a b differ»
-/// `cmp` — stdout. У Codex `error` — сам непустой stderr без строки кода: не ожидаемый.
+/// `cmp` — stdout. У Codex со stderr `error` — сам stderr без строки кода: не ожидаемый; без
+/// stderr — строка `Exit code N` и хвост вывода, как у Claude Code ([`codex_error`], M8.10).
 pub fn expected_exit(cmd: &str, error: &str) -> bool {
     let (head, body) = error.split_once('\n').unwrap_or((error, ""));
     if !head.trim().eq_ignore_ascii_case("exit code 1") || !zam_core::shell::is_simple(cmd) {
@@ -601,6 +887,11 @@ fn failure(env: &Env, inp: &Input, s: &Settings, error: &str) -> Output {
             "output_limit": super::output::output_limit(env.agent, ""),
             "path_words": path_words,
         });
+        // Kimi Code (M8.10 §4.2): показ — по факту доставки из очереди, токен — `defer_seen`
+        let mut body = body;
+        if env.defers(Kind::PostTool) {
+            body["defer"] = json!(true);
+        }
         let session = inp.session_id.as_deref();
         std::thread::scope(|sc| {
             // очередь учёта локального вывода — параллельно, в том же бюджете (M4.5 §9.5)
@@ -669,7 +960,21 @@ fn failure(env: &Env, inp: &Input, s: &Settings, error: &str) -> Output {
         lines.push(line);
     }
     lines.extend(loop_line);
-    Output::context(&inp.event, &lines.join("\n"))
+    let text = lines.join("\n");
+    // Kimi Code (M8.10 §4.1–4.2): подсказки к ошибке — запись `error` очереди с предметом
+    // `<инструмент>:<сигнатура>` и токеном показа сервера
+    if env.defers(env.kind) {
+        deferred::hold_tag(Tag {
+            class: Class::Error,
+            subject: Some(format!("{}:{fp}", tool.unwrap_or_default())),
+            text: text.clone(),
+            ack: remote
+                .as_ref()
+                .and_then(|v| v["defer_seen"].as_str())
+                .map(str::to_string),
+        });
+    }
+    Output::context(&inp.event, &text)
 }
 
 /// Повтор ошибки, с которого `post-tool` советует остановиться (§9.3).
@@ -764,16 +1069,68 @@ fn success(env: &Env, inp: &Input, s: &Settings) -> Output {
     // итог субагента родителю (M8.8) — к выводу любого режима успеха
     let handoff = super::subagent_stop::deliver(env, inp, s, tool);
     let out = success_own(env, inp, s, tool);
-    let Some(h) = handoff else {
+    let out = match handoff {
+        None => out,
+        Some(h) => {
+            if let Some(id) = inp.session_id.as_deref() {
+                cache::note_tokens(env, id, cache::TOKENS_POST_TOOL_LOCAL, &h);
+            }
+            match out {
+                Output::Context { event, text } => Output::context(&event, &format!("{text}\n{h}")),
+                _ => Output::context(&inp.event, &h),
+            }
+        }
+    };
+    // Kimi Code ≥ порога (M8.10 §4.3): подсказки — в короткий результат инструмента
+    if env.inject {
+        return inject(env, inp, out);
+    }
+    out
+}
+
+/// Предел `tool_output` во входе хука Kimi Code, единиц UTF-16 (Kimi 2.9.0 передаёт хуку первые
+/// 2000, M8.10 §4.3): короче — результат целиком, ровно столько и больше — мог быть обрезан.
+pub const KIMI_TOOL_OUTPUT_UTF16: usize = 2000;
+
+/// Вставка подсказок в результат инструмента (Kimi Code ≥ порога, M8.10 §4.3): `tool_output` —
+/// строка короче [`KIMI_TOOL_OUTPUT_UTF16`] единиц UTF-16 — свой вывод `out` и очередь сессии
+/// ([`deferred::take_for_inject`], [`deferred::INJECT_MAX`] байт); есть что вставить —
+/// [`Output::ToolResult`]: прежний результат, пустая строка, подсказки (пустой результат — только
+/// подсказки **[решение исполнителя M8.10]**), нечего — тишина. Не `PostToolUse` (ожидаемый код
+/// `PostToolUseFailure`: Kimi его не ждёт), результат не строка (картинки и прочее) или не короче
+/// предела, нет сессии, контрольная группа — `out` как есть: он уйдёт в очередь до следующего
+/// запроса.
+fn inject(env: &Env, inp: &Input, out: Output) -> Output {
+    if inp.event != "PostToolUse" {
+        return out;
+    }
+    let Some(result) = inp.v.get("tool_output").and_then(Value::as_str) else {
         return out;
     };
-    if let Some(id) = inp.session_id.as_deref() {
-        cache::note_tokens(env, id, cache::TOKENS_POST_TOOL_LOCAL, &h);
+    if result
+        .encode_utf16()
+        .nth(KIMI_TOOL_OUTPUT_UTF16 - 1)
+        .is_some()
+    {
+        return out;
     }
-    match out {
-        Output::Context { event, text } => Output::context(&event, &format!("{text}\n{h}")),
-        _ => Output::context(&inp.event, &h),
+    let Some(id) = inp
+        .session_id
+        .as_deref()
+        .filter(|id| !cache::is_holdout(env, id))
+    else {
+        return out;
+    };
+    let hints = deferred::take_for_inject(env, Some(id), &out, deferred::INJECT_MAX);
+    if hints.trim().is_empty() {
+        return Output::Empty;
     }
+    let text = if result.is_empty() {
+        hints
+    } else {
+        format!("{result}\n\n{hints}")
+    };
+    Output::ToolResult { text }
 }
 
 /// Режим успеха без итогов субагентов.
@@ -801,10 +1158,27 @@ fn success_own(env: &Env, inp: &Input, s: &Settings, tool: &str) -> Output {
                 return Output::Empty;
             }
             let mut shown = session.map(|id| cache::read_shown(env, id));
-            let lines = file_context_lines(env, shown.as_mut(), &rels);
-            if let (Some(id), Some(sh), false) = (session, shown.as_ref(), lines.is_empty()) {
+            let pairs = file_context(env, shown.as_mut(), &rels);
+            if let (Some(id), Some(sh), false) = (session, shown.as_ref(), pairs.is_empty()) {
                 cache::write_shown(env, id, sh);
             }
+            // Kimi Code (M8.10 §4.1, Ruling F16): знание о файле — запись `file` очереди, предмет —
+            // нормализованный путь
+            let defer = env.defers(env.kind);
+            let lines: Vec<String> = pairs
+                .into_iter()
+                .map(|(path, line)| {
+                    if defer {
+                        deferred::hold_tag(Tag {
+                            class: Class::File,
+                            subject: Some(path),
+                            text: line.clone(),
+                            ack: None,
+                        });
+                    }
+                    line
+                })
+                .collect();
             let text = lines.join("\n");
             // вывод без сети — в очередь учёта (M4.5 §9.5)
             if let Some(id) = session {
@@ -950,11 +1324,13 @@ fn edited(env: &Env, rel: &str, parse_until: Option<Instant>) -> Option<cache::C
 /// подсказок сервера и `Trigger::hint`: теги через «·», ссылка без « — »; M6 §4.3, решение
 /// координатора задачи 13a).
 /// `shown` задан — каждый файл раз за сессию (ключ `file:<путь>` добавляется в `shown`).
-pub fn file_context_lines(
+/// Каждая строка — с путём из `rels` (нормализованный путь от корня, `refs::ref_path`): предмет
+/// записи `file` очереди Kimi Code (M8.10 §4.1).
+pub fn file_context(
     env: &Env,
     mut shown: Option<&mut Shown>,
     rels: &[String],
-) -> Vec<String> {
+) -> Vec<(String, String)> {
     if rels.is_empty() {
         return Vec::new();
     }
@@ -974,7 +1350,7 @@ pub fn file_context_lines(
             }
             sh.shown.push(key);
         }
-        lines.push(file_hint(pr));
+        lines.push((rel.clone(), file_hint(pr)));
     }
     lines
 }
@@ -1188,26 +1564,246 @@ mod tests {
     fn error_from_failure_and_stderr() {
         let (cl, cx) = (Agent::Claude, Agent::Codex);
         let f = inp(r#"{"hook_event_name":"PostToolUseFailure","error":"Exit code 1\nbad"}"#);
-        assert_eq!(error_text(&f, cl).as_deref(), Some("Exit code 1\nbad"));
+        assert_eq!(error_text_of(&f, cl).as_deref(), Some("Exit code 1\nbad"));
         let c = inp(
             r#"{"hook_event_name":"PostToolUse","tool_response":{"stdout":"","stderr":"boom"}}"#,
         );
-        assert_eq!(error_text(&c, cx).as_deref(), Some("boom"));
+        assert_eq!(error_text_of(&c, cx).as_deref(), Some("boom"));
         // у Claude Code stderr успешной команды — не ошибка
-        assert_eq!(error_text(&c, cl), None);
+        assert_eq!(error_text_of(&c, cl), None);
         let st = inp(r#"{"hook_event_name":"PostToolUse","tool_response":"{\"stderr\":\"x\"}"}"#);
-        assert_eq!(error_text(&st, cx).as_deref(), Some("x"));
+        assert_eq!(error_text_of(&st, cx).as_deref(), Some("x"));
         let ok = inp(r#"{"hook_event_name":"PostToolUse","tool_response":{"stderr":"  "}}"#);
-        assert_eq!(error_text(&ok, cx), None);
+        assert_eq!(error_text_of(&ok, cx), None);
         // код выхода 0 — успех и со stderr, ненулевой — ошибка
         let z = inp(
             r#"{"hook_event_name":"PostToolUse","tool_response":{"stderr":"warn","exit_code":0}}"#,
         );
-        assert_eq!(error_text(&z, cx), None);
+        assert_eq!(error_text_of(&z, cx), None);
         let n = inp(
             r#"{"hook_event_name":"PostToolUse","tool_response":{"stderr":"e","metadata":{"exit_code":2}}}"#,
         );
-        assert_eq!(error_text(&n, cx).as_deref(), Some("e"));
+        assert_eq!(error_text_of(&n, cx).as_deref(), Some("e"));
+        // код ≠ 0 без stderr — строка кода и вывод (`output`, иначе `stdout`)
+        let o = inp(
+            r#"{"hook_event_name":"PostToolUse","tool_response":{"output":"no match\n","exit_code":1}}"#,
+        );
+        assert_eq!(
+            error_text_of(&o, cx).as_deref(),
+            Some("Exit code 1\nno match\n")
+        );
+        let so =
+            inp(r#"{"hook_event_name":"PostToolUse","tool_response":{"stdout":"x","exitCode":3}}"#);
+        assert_eq!(error_text_of(&so, cx).as_deref(), Some("Exit code 3\nx"));
+    }
+
+    /// Журнал Codex 0.174 (`tests/fixtures/codex-0.174/transcript.jsonl`, форма строк сверена с
+    /// тегом `rust-v0.174.0`): код выхода — из строки `item_completed` `CommandExecution` с
+    /// `id` команды; строка `function_call` с тем же id — не она; чужой id, нет файла — `None`.
+    #[test]
+    fn codex_exit_code_from_transcript() {
+        let t = Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/codex-0.174/transcript.jsonl"
+        ));
+        let fail = "exec-6f1c2a9e-3b7d-4c11-9e2a-5d8f0b4c7a31";
+        assert_eq!(codex_exit_code(t, fail), Some(126));
+        assert_eq!(
+            codex_exit_code(t, "exec-0b8e4d27-91a3-4f6c-b5e2-7c1d9a3f6e04"),
+            Some(0)
+        );
+        assert_eq!(
+            codex_exit_code(t, "exec-00000000-0000-4000-8000-000000000000"),
+            None
+        );
+        assert_eq!(codex_exit_code(&t.with_extension("missing"), fail), None);
+    }
+
+    /// M8.10 §17.6в п. 1, раунд правок 1: строки команды нет в журнале — один повтор после паузы
+    /// (нет журнала — без паузы); итог запомнен во входе: бюджет хука и сам хук ищут один раз,
+    /// `codex_exit == Some(None)` — признак строки в `hooks.log`.
+    #[test]
+    fn codex_exit_code_retry_once_and_memoized() {
+        let t = Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/codex-0.174/transcript.jsonl"
+        ));
+        let pause = Duration::from_millis(300);
+        let unknown = "exec-00000000-0000-4000-8000-000000000000";
+        let s = Instant::now();
+        assert_eq!(codex_exit_code_retry(t, unknown, pause), None);
+        assert!(s.elapsed() >= pause, "{:?}", s.elapsed());
+        // найденная строка и нет журнала — без паузы: пауза 2 с, оба поиска быстрее неё (рецензия
+        // T13в N1: запас на планировщик — на порядки больше самих поисков)
+        let long = Duration::from_secs(2);
+        let s = Instant::now();
+        let fail = "exec-6f1c2a9e-3b7d-4c11-9e2a-5d8f0b4c7a31";
+        assert_eq!(codex_exit_code_retry(t, fail, long), Some(126));
+        let missing = t.with_extension("missing");
+        assert_eq!(codex_exit_code_retry(&missing, fail, long), None);
+        assert!(s.elapsed() < long, "{:?}", s.elapsed());
+        // вход с неизвестным id: ошибки нет, итог поиска «не найден» запомнен во входе (`OnceLock`
+        // второй раз не ищет)
+        let v = serde_json::json!({
+            "hook_event_name": "PostToolUse", "tool_name": "Bash",
+            "transcript_path": t, "tool_use_id": unknown,
+            "tool_input": {"command": "make"}, "tool_response": "error: x\n",
+        });
+        let i = inp(&v.to_string());
+        assert_eq!(i.codex_exit.get(), None);
+        assert_eq!(error_text_of(&i, Agent::Codex), None);
+        assert_eq!(i.codex_exit.get(), Some(&None));
+        assert_eq!(error_text_of(&i, Agent::Codex), None);
+    }
+
+    /// Рецензия B Important 1: промахи поиска кода выхода Codex считаются в
+    /// `codexexit-<сессия>.json`; после [`CODEX_MISSES_MAX`] промахов подряд поиск короткий —
+    /// строка дальше окна 256 КБ уже не находится (окна 4 МБ нет); на третьем промахе подряд —
+    /// одна строка `hooks.log` за сессию, после попадания и новых промахов второй нет; попадание
+    /// возвращает полный поиск. Без сессии — полный поиск и строка на каждый промах.
+    #[test]
+    fn codex_exit_tracked_short_after_misses() {
+        let root =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-tmp/zam-cli-codex-exits");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".zeroaimemory")).unwrap();
+        let env = Env::new(
+            Kind::PostTool,
+            Agent::Codex,
+            Instant::now(),
+            root.clone(),
+            root.join("home"),
+        );
+        let line = |id: &str, code: i64| {
+            let item = json!({"type": "CommandExecution", "id": id, "exit_code": code});
+            let v =
+                json!({"type": "event_msg", "payload": {"type": "item_completed", "item": item}});
+            format!("{v}\n")
+        };
+        let pad = format!(
+            "{}\n",
+            json!({"type": "response_item", "pad": "x".repeat(1000)})
+        );
+        let t = root.join("rollout.jsonl");
+        std::fs::write(&t, line("exec-far", 2) + &pad.repeat(300)).unwrap();
+        assert!(std::fs::metadata(&t).unwrap().len() > CODEX_TAIL_FIRST + 1000);
+        let s = Some("s1");
+        let state = || -> CodexExits {
+            let f = std::fs::read_to_string(codex_exits_path(&env, "s1")).unwrap();
+            serde_json::from_str(&f).unwrap()
+        };
+        let lines = |needle: &str| {
+            let log = std::fs::read_to_string(env.log_path()).unwrap_or_default();
+            log.lines().filter(|l| l.contains(needle)).count()
+        };
+        let notes = || lines("код выхода Codex не находится в журнале сессии");
+
+        // полный поиск: строка дальше первого окна находится окном 4 МБ
+        assert_eq!(codex_exit_tracked(&env, s, &t, "exec-far"), Some(2));
+        assert_eq!(
+            state(),
+            CodexExits {
+                misses: 0,
+                missed: 0,
+                found: 1,
+                noted: false
+            }
+        );
+        for i in 1..=CODEX_MISSES_MAX {
+            let id = format!("exec-miss-{i}");
+            assert_eq!(codex_exit_tracked(&env, s, &t, &id), None);
+            assert_eq!(notes(), usize::from(i == CODEX_MISSES_MAX), "промах {i}");
+        }
+        // короткий поиск: та же строка уже не находится — промах, второй строки нет
+        assert_eq!(codex_exit_tracked(&env, s, &t, "exec-far"), None);
+        assert_eq!(
+            state(),
+            CodexExits {
+                misses: CODEX_MISSES_MAX + 1,
+                missed: u64::from(CODEX_MISSES_MAX + 1),
+                found: 1,
+                noted: true
+            }
+        );
+        assert_eq!(notes(), 1);
+
+        // попадание в первом окне сбрасывает счёт подряд — снова полный поиск
+        let mut f = std::fs::OpenOptions::new().append(true).open(&t).unwrap();
+        std::io::Write::write_all(&mut f, line("exec-near", 0).as_bytes()).unwrap();
+        drop(f);
+        assert_eq!(codex_exit_tracked(&env, s, &t, "exec-near"), Some(0));
+        assert_eq!(codex_exit_tracked(&env, s, &t, "exec-far"), Some(2));
+        let st = state();
+        assert_eq!((st.misses, st.found, st.noted), (0, 3, true));
+        // новые промахи подряд: строка за сессию уже была
+        for i in 1..=CODEX_MISSES_MAX {
+            let id = format!("exec-again-{i}");
+            assert_eq!(codex_exit_tracked(&env, s, &t, &id), None);
+        }
+        assert_eq!(notes(), 1);
+        assert_eq!(state().missed, u64::from(2 * CODEX_MISSES_MAX + 1));
+
+        // без сессии: полный поиск, строка на каждый промах
+        assert_eq!(codex_exit_tracked(&env, None, &t, "exec-far"), Some(2));
+        assert_eq!(codex_exit_tracked(&env, None, &t, "exec-x"), None);
+        assert_eq!(codex_exit_tracked(&env, None, &t, "exec-y"), None);
+        assert_eq!(lines("сессии нет) — команда считается успешной"), 2);
+        assert_eq!(notes(), 1);
+    }
+
+    /// M8.10 §17.6в п. 1: `tool_response` Bash Codex 0.174 — простая строка вывода; код ≠ 0 из
+    /// журнала — ошибка `Exit code N` с хвостом вывода, код 0 — успех; без журнала, у другого
+    /// инструмента и без `tool_use_id` — успех, как прежде.
+    #[test]
+    fn codex_plain_output_error_by_transcript() {
+        let t = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/codex-0.174/transcript.jsonl"
+        );
+        let ev = |tool: &str, id: Option<&str>, path: &str, out: &str| {
+            let mut v = serde_json::json!({
+                "hook_event_name": "PostToolUse", "tool_name": tool, "transcript_path": path,
+                "tool_input": {"command": "./deploy.sh"}, "tool_response": out,
+            });
+            if let Some(id) = id {
+                v["tool_use_id"] = serde_json::json!(id);
+            }
+            inp(&v.to_string())
+        };
+        let out = "./deploy.sh: line 1: /bin/bash^M: bad interpreter: No such file or directory\n";
+        let fail = Some("exec-6f1c2a9e-3b7d-4c11-9e2a-5d8f0b4c7a31");
+        assert_eq!(
+            error_text_of(&ev("Bash", fail, t, out), Agent::Codex),
+            Some(format!("Exit code 126\n{out}"))
+        );
+        let ok = Some("exec-0b8e4d27-91a3-4f6c-b5e2-7c1d9a3f6e04");
+        assert_eq!(
+            error_text_of(&ev("Bash", ok, t, "error: x\n"), Agent::Codex),
+            None
+        );
+        assert_eq!(
+            error_text_of(&ev("Bash", fail, "", out), Agent::Codex),
+            None
+        );
+        assert_eq!(error_text_of(&ev("Bash", None, t, out), Agent::Codex), None);
+        assert_eq!(
+            error_text_of(&ev("apply_patch", fail, t, out), Agent::Codex),
+            None
+        );
+        // у Claude Code `PostToolUse` — не ошибка и с журналом
+        assert_eq!(
+            error_text_of(&ev("Bash", fail, t, out), Agent::Claude),
+            None
+        );
+        // длинный вывод — хвост, вместе со строкой кода не больше `ERROR_SCAN_MAX`
+        let long = format!("{}{out}", "я".repeat(ERROR_SCAN_MAX));
+        let e = error_text_of(&ev("Bash", fail, t, &long), Agent::Codex).unwrap();
+        assert!(
+            e.len() <= ERROR_SCAN_MAX && e.starts_with("Exit code 126\n"),
+            "{}",
+            e.len()
+        );
+        assert!(e.ends_with(out), "{e}");
     }
 
     /// M7.1 §4.6 п. 1: код 1 простой команды из списка без stderr — ожидаемый; иначе — ошибка.

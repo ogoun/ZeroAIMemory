@@ -15,8 +15,18 @@
 //!   (`--all-entries` — показать и их; `--write` их всё равно не дублирует).
 //! - **Раздел** ([`render`]) — Keep a Changelog, текст записей дословно, без модели; без
 //!   `--write` — Markdown в stdout, с `--write` — вставка в `## [Unreleased]` файла (по умолчанию
-//!   `CHANGELOG.md` в корне проекта; путь — от текущего каталога), в stdout — итог одной строкой.
-//!   Журнал изменений и без `--write` — `CHANGELOG.md` корня (сверка меток).
+//!   журнал проекта — см. ниже; путь — от текущего каталога), в stdout — итог одной строкой.
+//! - **Журнал изменений** ([`changelog_path`], M8.10 §17.6в п. 3): путь `--write <файл>` внутри
+//!   корня запоминается в `.zeroaimemory/config.toml` проекта (`[changes] file`, от корня,
+//!   [`remember_file`]); без пути — запомненный журнал, иначе `CHANGELOG.md` корня. По нему же
+//!   сверяет метки строка дайджеста ([`note`]). Путь журнала не из явного `--write <файл>` (и
+//!   запомненный, и `CHANGELOG.md` по умолчанию) — только внутри корня; проверка одна для чтения
+//!   и записи ([`inside_root`], [`in_root`]; раунд правок 1, проверки 2–3): `..`, абсолютный вне
+//!   корня, на Windows `\x` и `C:x`, сетевой путь и путь устройства (отвергаются до обращения к
+//!   файловой системе), ссылка или точка соединения наружу, висячая ссылка. Такой путь не
+//!   берётся: `flush` без явного `--write <файл>` — отказ, код 6, хуки — как без журнала. Явный
+//!   `--write <файл>` внутри корня по тексту проверяется так же (ссылка наружу — отказ, код 6),
+//!   вне корня по тексту — пишется куда указан ([`journal`], проверка 3, M1).
 //! - **Долг документации** ([`docs`]) — раздел «Документы к пересмотру» (`--no-docs` — без него,
 //!   `--all-docs` — и по документам-записям: планам, журналам этапов, ADR).
 //!
@@ -258,24 +268,349 @@ fn read_changelog(path: &Path) -> Result<Option<String>, CliError> {
         .map_err(|_| CliError::input(format!("{}: не UTF-8", path.display())))
 }
 
-/// Путь `p` от корня проекта `/` (вне корня — как есть); файла может ещё не быть.
-fn rel_to(root: &Path, p: &Path) -> String {
-    let abs = |x: &Path| {
-        std::fs::canonicalize(x)
-            .ok()
-            .or_else(|| {
-                Some(
-                    std::fs::canonicalize(x.parent()?)
-                        .ok()?
-                        .join(x.file_name()?),
-                )
-            })
-            .unwrap_or_else(|| x.to_path_buf())
+/// Файл настроек проекта (от корня), где [`remember_file`] хранит путь журнала изменений.
+const PROJECT_CONFIG: &str = ".zeroaimemory/config.toml";
+/// Таблица пути журнала изменений в [`PROJECT_CONFIG`].
+const CONFIG_TABLE: &str = "changes";
+/// Ключ пути журнала изменений (от корня, `/`) в таблице [`CONFIG_TABLE`].
+const CONFIG_KEY: &str = "file";
+/// Предел [`PROJECT_CONFIG`] при чтении пути, байт (как у настроек хуков).
+const PROJECT_CONFIG_MAX: u64 = 1024 * 1024;
+
+/// Запомненный путь журнала изменений проекта `root` — `[changes] file` в
+/// `.zeroaimemory/config.toml` (от корня; M8.10 §17.6в п. 3, пишет [`remember_file`]): `Ok` —
+/// путь от корня (`/`), `Err` — значение как есть, если оно ведёт вне проекта ([`inside_root`]).
+/// Нет файла, таблицы, ключа, значение пустое или файл не разобран — `None`.
+pub fn remembered_file(root: &Path) -> Option<Result<String, String>> {
+    let raw = remembered_raw(root)?;
+    Some(inside_root(root, &raw).ok_or(raw))
+}
+
+/// Значение `[changes] file` как записано (без пробелов по краям); см. [`remembered_file`].
+fn remembered_raw(root: &Path) -> Option<String> {
+    let path = root.join(PROJECT_CONFIG);
+    let meta = std::fs::metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() > PROJECT_CONFIG_MAX {
+        return None;
+    }
+    let text = std::fs::read_to_string(&path).ok()?;
+    let t: toml::Table = text
+        .strip_prefix('\u{feff}')
+        .unwrap_or(&text)
+        .parse()
+        .ok()?;
+    let f = t.get(CONFIG_TABLE)?.get(CONFIG_KEY)?.as_str()?.trim();
+    (!f.is_empty()).then(|| f.to_string())
+}
+
+/// Журнал изменений проекта `root` для сверки меток (M8.10 §17.6в п. 3): запомненный путь
+/// ([`remembered_file`]), иначе `CHANGELOG.md` корня, если он есть и внутри проекта ([`in_root`]:
+/// ссылка наружу или висячая — как будто файла нет; проверка 3, G2); ни того, ни другого — `None`.
+/// Запомненный путь вне проекта — как будто ключа нет (хук молчит об ошибке настройки; `flush`
+/// отказывает сам, [`check_journal`]).
+pub fn changelog_path(root: &Path) -> Option<PathBuf> {
+    if let Some(Ok(rel)) = remembered_file(root) {
+        return Some(root.join(rel));
+    }
+    let p = root.join(CHANGELOG_FILE);
+    (std::fs::symlink_metadata(&p).is_ok()
+        && in_root(root, CHANGELOG_FILE).is_some()
+        && p.is_file())
+    .then_some(p)
+}
+
+/// Путь журнала изменений `raw` из настроек от корня `root` (`/`) — внутри проекта, иначе `None`
+/// (M8.10 §17.6в п. 3; раунд правок 1, проверки 2–3). Сначала по тексту, без обращения к
+/// файловой системе: относительный — только имена ([`is_inside`]); абсолютный — только на диске и
+/// по частям под корнем ([`under`]: корень как есть или канонический). Так сетевой путь
+/// (`\\host\share\x`, `//host/share/x`, `\\?\UNC\…`), путь устройства (`\\.\…`), `\x` и `C:x`
+/// отвергаются до `canonicalize` (проверка 3, G1: иначе SMB-сессия с NTLM-ответом пользователя
+/// прямо из хука старта сессии). Затем по диску — [`in_root`].
+fn inside_root(root: &Path, raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    let p = Path::new(raw);
+    let prefixed = matches!(p.components().next(), Some(std::path::Component::Prefix(_)));
+    let rel = if prefixed || p.has_root() || raw.starts_with(['/', '\\']) {
+        if !p.is_absolute() {
+            // Windows: `\x` и `/x` — от корня текущего диска, `C:x` — от его текущего каталога
+            return None;
+        }
+        let rest = under(p, root).or_else(|| under(p, &std::fs::canonicalize(root).ok()?))?;
+        rest.to_string_lossy().replace('\\', "/")
+    } else {
+        raw.replace('\\', "/").trim_start_matches("./").to_string()
     };
-    let (r, f) = (abs(root), abs(p));
+    (is_inside(&rel) && in_root(root, &rel).is_some()).then_some(rel)
+}
+
+/// Остаток пути `p` под `base` — по частям, без обращения к файловой системе (проверка 3, G1):
+/// диск `C:` и `\\?\C:` — одно, на Windows буквы и имена — без учёта регистра. Не под `base` —
+/// `None`; сам `base` — пустой остаток.
+fn under(p: &Path, base: &Path) -> Option<PathBuf> {
+    let mut parts = p.components();
+    base.components()
+        .all(|b| parts.next().is_some_and(|c| same_part(c, b)))
+        .then(|| parts.as_path().to_path_buf())
+}
+
+/// Одна и та же часть пути для [`under`].
+fn same_part(a: std::path::Component, b: std::path::Component) -> bool {
+    use std::path::{Component as C, Prefix as P};
+    match (a, b) {
+        (C::Prefix(x), C::Prefix(y)) => match (x.kind(), y.kind()) {
+            (P::Disk(d) | P::VerbatimDisk(d), P::Disk(e) | P::VerbatimDisk(e)) => {
+                d.eq_ignore_ascii_case(&e)
+            }
+            _ => x.as_os_str().eq_ignore_ascii_case(y.as_os_str()),
+        },
+        (C::Normal(x), C::Normal(y)) if cfg!(windows) => {
+            x.to_string_lossy().to_lowercase() == y.to_string_lossy().to_lowercase()
+        }
+        _ => a == b,
+    }
+}
+
+/// Предел переходов по ссылкам на пути журнала изменений (как `MAXSYMLINKS` в Linux).
+const LINK_HOPS: usize = 40;
+
+#[cfg(test)]
+thread_local! {
+    /// Проверок по диску ([`in_root`]) в потоке: тест G1 — сетевой путь отвергается до них.
+    static DISK_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Где на диске журнал изменений `rel` проекта `root` (`rel` — только имена, [`is_inside`]) —
+/// одна точка проверки для сверки меток и записи журнала (проверка 3, G1–G3):
+/// - ссылки и точки соединения по пути проходятся вручную ([`walk_in_root`]): цель вне корня
+///   (наружу, сетевой путь, путь устройства) отвергается до обращения к ней;
+/// - затем `init::resolve_in_root`: висячая ссылка — отказ (запись заменила бы ссылку или ушла
+///   бы в её цель), итог сверяется с каноническим корнем.
+///
+/// `Some` — путь записи: у ссылки внутри проекта — её цель, ссылка остаётся ссылкой.
+fn in_root(root: &Path, rel: &str) -> Option<PathBuf> {
+    #[cfg(test)]
+    DISK_CHECKS.set(DISK_CHECKS.get() + 1);
+    let croot = std::fs::canonicalize(root).ok()?;
+    let mut hops = 0;
+    walk_in_root(
+        &[root, croot.as_path()],
+        root.to_path_buf(),
+        Path::new(rel),
+        &mut hops,
+    )?;
+    super::init::resolve_in_root(root, &root.join(rel)).ok()
+}
+
+/// Путь `rest` от `cur` по частям, как его проходит система, но цель каждой ссылки читается
+/// (`read_link`, без перехода) до того, как по ней пойти: часть пути вне корня (`roots` — корень
+/// как есть и канонический) — `None` без обращения к ней; предки корня и сам корень не
+/// опрашиваются. Итог — путь без ссылок, по частям внутри корня.
+fn walk_in_root(
+    roots: &[&Path],
+    mut cur: PathBuf,
+    rest: &Path,
+    hops: &mut usize,
+) -> Option<PathBuf> {
+    use std::path::Component as C;
+    let inside = |p: &Path| roots.iter().any(|r| under(p, r).is_some());
+    for c in rest.components() {
+        match c {
+            C::Prefix(_) | C::RootDir => cur.push(c.as_os_str()),
+            C::CurDir => {}
+            C::ParentDir => {
+                cur.pop();
+            }
+            C::Normal(name) => {
+                cur.push(name);
+                if roots.iter().any(|r| under(r, &cur).is_some()) {
+                    continue; // предок корня или сам корень — не опрашивается
+                }
+                if !inside(&cur) {
+                    return None; // вне корня — без обращения к нему
+                }
+                if std::fs::symlink_metadata(&cur).is_ok_and(|m| m.file_type().is_symlink()) {
+                    *hops += 1;
+                    let target = std::fs::read_link(&cur)
+                        .ok()
+                        .filter(|_| *hops <= LINK_HOPS)?;
+                    cur.pop();
+                    cur = walk_in_root(roots, cur, &target, hops)?;
+                }
+            }
+        }
+    }
+    inside(&cur).then_some(cur)
+}
+
+/// Журнал `flush` — до запросов (M8.10 §17.6в п. 3; проверка 3, G2, M1): путь сверки и записи и
+/// он же от корня (`own`), если журнал внутри корня по тексту, — такой пишется только через
+/// [`in_root`]:
+/// - явный `--write <файл>` (от текущего каталога `cwd`): вне корня по тексту — куда указан
+///   (намерение человека); внутри корня по тексту, а на диске наружу (ссылка, висячая ссылка) —
+///   отказ, код 6, как у `zam init` (иначе `--write CHANGELOG.md` писал бы по ссылке наружу);
+/// - без пути — запомненный журнал, иначе `CHANGELOG.md` корня ([`check_journal`]).
+fn journal(
+    cwd: &Path,
+    root: &Path,
+    write: Option<Option<&Path>>,
+) -> Result<(PathBuf, Option<String>), CliError> {
+    if let Some(Some(p)) = write {
+        let Some(rel) = rel_by_text(root, &cwd.join(p)) else {
+            return Ok((cwd.join(p), None));
+        };
+        if inside_root(root, &rel).is_none() {
+            return Err(outside(&p.display().to_string(), INSIDE_ADVICE));
+        }
+        return Ok((root.join(&rel), Some(rel)));
+    }
+    check_journal(root)?;
+    let rel = match remembered_file(root) {
+        Some(Ok(rel)) => rel,
+        _ => CHANGELOG_FILE.to_string(),
+    };
+    Ok((root.join(&rel), Some(rel)))
+}
+
+/// Путь `p` от корня `root` по тексту, без обращения к файловой системе (кроме канонизации самого
+/// корня): `.` и `..` — по частям; внутри корня (как есть или канонического, [`under`]) —
+/// остаток через `/`, иначе `None`.
+fn rel_by_text(root: &Path, p: &Path) -> Option<String> {
+    use std::path::Component as C;
+    let mut norm = PathBuf::new();
+    for c in p.components() {
+        match c {
+            C::CurDir => {}
+            C::ParentDir => {
+                norm.pop();
+            }
+            c => norm.push(c.as_os_str()),
+        }
+    }
+    let rest = under(&norm, root).or_else(|| under(&norm, &std::fs::canonicalize(root).ok()?))?;
+    Some(rest.to_string_lossy().replace('\\', "/"))
+}
+
+/// Совет отказа, когда журнал внутри корня по тексту, а на диске — ссылка наружу или висячая
+/// (проверка 3, M1: явный путь к той же ссылке тоже отказ — советовать его нельзя).
+const INSIDE_ADVICE: &str =
+    "замените ссылку обычным файлом или укажите другой файл внутри проекта (--write <файл>)";
+
+/// Отказ `flush` (код 6), если журнал изменений без явного `--write <файл>` ведёт вне проекта:
+/// запомненный путь ([`remembered_file`], раунд правок 1) или `CHANGELOG.md` корня — ссылка
+/// наружу или висячая ([`in_root`], проверка 3, G2). По нему писали бы и сверяли метки.
+fn check_journal(root: &Path) -> Result<(), CliError> {
+    match remembered_file(root) {
+        Some(Err(raw)) => Err(outside(
+            &format!("{PROJECT_CONFIG}: [{CONFIG_TABLE}] {CONFIG_KEY} = \"{raw}\""),
+            "исправьте или удалите ключ, либо передайте путь явно (--write <файл>)",
+        )),
+        Some(Ok(_)) => Ok(()),
+        None if std::fs::symlink_metadata(root.join(CHANGELOG_FILE)).is_ok()
+            && in_root(root, CHANGELOG_FILE).is_none() =>
+        {
+            Err(outside(CHANGELOG_FILE, INSIDE_ADVICE))
+        }
+        None => Ok(()),
+    }
+}
+
+/// Ошибка «путь журнала изменений `what` вне проекта» (код 6) с советом `fix`.
+fn outside(what: &str, fix: &str) -> CliError {
+    CliError::input(format!(
+        "{what} — путь вне проекта (`..`, абсолютный вне корня, `\\x` или `C:x`, сетевой путь, \
+         ссылка наружу или висячая): журнал изменений — внутри проекта; {fix}"
+    ))
+}
+
+/// Текст `.zeroaimemory/config.toml` (`old`, нет — пусто) с `[changes] file = rel`: прочие
+/// таблицы, комментарии, BOM и CRLF — на месте (`toml_edit`, как у `zam agent-memory`); уже
+/// записано — `None`; файл не разобран или `changes` — не таблица — ошибка.
+pub fn with_remembered(old: Option<&str>, rel: &str) -> Result<Option<String>, String> {
+    use super::init::merge;
+    let (bom, body, crlf) = merge::toml_split(old.unwrap_or(""));
+    let mut doc = merge::toml_parse(body)?;
+    if doc
+        .get(CONFIG_TABLE)
+        .and_then(|t| t.get(CONFIG_KEY))
+        .and_then(|v| v.as_str())
+        == Some(rel)
+    {
+        return Ok(None);
+    }
+    if doc.get(CONFIG_TABLE).is_none() {
+        doc.insert(
+            CONFIG_TABLE,
+            toml_edit::Item::Table(toml_edit::Table::new()),
+        );
+    }
+    let t = doc
+        .get_mut(CONFIG_TABLE)
+        .and_then(toml_edit::Item::as_table_like_mut)
+        .ok_or_else(|| format!("{CONFIG_TABLE} — не таблица TOML"))?;
+    t.insert(CONFIG_KEY, toml_edit::value(rel));
+    Ok(Some(merge::toml_join(bom, &doc, crlf)))
+}
+
+/// `--write <файл>` (M8.10 §17.6в п. 3): путь `rel` (от корня `root`, `/`) запоминается в
+/// `[changes] file` файла `.zeroaimemory/config.toml` проекта — по нему сверяет метки строка
+/// дайджеста ([`note::pending`]) и `flush` без пути. Сбой записи — предупреждение в stderr:
+/// журнал уже записан, команда успешна.
+fn remember_file(root: &Path, rel: &str) {
+    let path = root.join(PROJECT_CONFIG);
+    let r = super::init::read_opt(&path)
+        .map_err(|e| e.msg)
+        .and_then(|old| with_remembered(old.as_deref(), rel))
+        .and_then(|text| match text {
+            None => Ok(()),
+            Some(t) => super::init::resolve_in_root(root, &path)
+                .and_then(|target| super::init::write_project_file(&target, t.as_bytes()))
+                .map_err(|e| e.msg),
+        });
+    if let Err(e) = r {
+        eprintln!(
+            "предупреждение: путь журнала изменений не запомнен в {PROJECT_CONFIG} ({e}) — \
+             задайте [{CONFIG_TABLE}] {CONFIG_KEY} = \"{rel}\" вручную"
+        );
+    }
+}
+
+/// Путь `rel` ([`rel_to`]) — внутри корня: только имена (и `.`), хотя бы одно имя. Без `..`,
+/// корня и префикса диска: на Windows `\x` (от корня диска) и `C:x` (от текущего каталога диска)
+/// — относительные для [`Path::is_relative`], но ведут вне проекта (проверка 2, F1).
+fn is_inside(rel: &str) -> bool {
+    use std::path::Component as C;
+    let p = Path::new(rel);
+    p.components().any(|c| matches!(c, C::Normal(_)))
+        && p.components()
+            .all(|c| matches!(c, C::Normal(_) | C::CurDir))
+}
+
+/// Путь `p` от корня проекта `/` (вне корня — как есть); файла и его каталогов может ещё не быть.
+fn rel_to(root: &Path, p: &Path) -> String {
+    let (r, f) = (resolved(root), resolved(p));
     match f.strip_prefix(&r) {
         Ok(rel) => rel.to_string_lossy().replace('\\', "/"),
         Err(_) => p.display().to_string(),
+    }
+}
+
+/// Путь `x` в виде, сравнимом с каноническим корнем: канонический путь ближайшего существующего
+/// предка и остаток пути — каталогов `--write docs/new/CHANGES.md` может ещё не быть (иначе
+/// путь не сравнился бы с корнем и не запомнился). Остаток с `..` — `x` как есть (вне корня).
+fn resolved(x: &Path) -> PathBuf {
+    let mut tail = Vec::new();
+    let mut cur = x;
+    loop {
+        if let Ok(c) = std::fs::canonicalize(cur) {
+            return tail.iter().rev().fold(c, |p, n| p.join(n));
+        }
+        match (cur.parent(), cur.file_name()) {
+            (Some(up), Some(name)) => {
+                tail.push(name);
+                cur = up;
+            }
+            _ => return x.to_path_buf(),
+        }
     }
 }
 
@@ -284,6 +619,8 @@ pub fn flush(ctx: &Ctx, o: &Flush) -> Result<(), CliError> {
     let guid = solution_guid(ctx, o.solution)?;
     let cwd = std::env::current_dir().unwrap_or_default();
     let root = hook::project_root(&cwd, &home_dir());
+    // журнал вне проекта — отказ до запросов: по нему писали бы и сверяли метки
+    let (file, own) = journal(&cwd, &root, o.write)?;
     let since = resolve_since(ctx, &guid, &root, o.since)?;
     let mut q: Vec<(&str, &str)> = vec![("kind", "changelog")];
     if let Some(at) = &since.at {
@@ -291,10 +628,6 @@ pub fn flush(ctx: &Ctx, o: &Flush) -> Result<(), CliError> {
     }
     let v = list_entries(ctx, &guid, &q, None, true)?;
     let entries = live_after(v["items"].as_array().map_or(&[][..], Vec::as_slice), &since);
-    let file: PathBuf = match o.write {
-        Some(Some(p)) => cwd.join(p),
-        _ => root.join(CHANGELOG_FILE),
-    };
     let file_rel = rel_to(&root, &file);
     let existing = read_changelog(&file)?;
     let have = existing
@@ -316,7 +649,21 @@ pub fn flush(ctx: &Ctx, o: &Flush) -> Result<(), CliError> {
         let pend: Vec<Item> = pending.iter().map(|e| item_of(e)).collect();
         let r = render::insert(existing.as_deref(), &pend);
         if !r.added.is_empty() {
-            write_file(&file, r.text.as_bytes())?;
+            let target = match &own {
+                // проверка 3 (G3): та же точка, что у сверки, — и в момент записи
+                Some(rel) => {
+                    in_root(&root, rel).ok_or_else(|| outside(rel, "исправьте путь или ссылку"))?
+                }
+                // явный путь вне корня по тексту — куда указан (намерение человека); существующая
+                // ссылка остаётся ссылкой
+                None => std::fs::canonicalize(&file).unwrap_or_else(|_| file.clone()),
+            };
+            super::init::write_project_file(&target, r.text.as_bytes())?;
+        }
+        // путь `--write <файл>` внутри корня — запомнить для дайджеста и `flush` без пути (только
+        // тот, что потом будет принят, [`inside_root`])
+        if matches!(o.write, Some(Some(_))) && inside_root(&root, &file_rel).is_some() {
+            remember_file(&root, &file_rel);
         }
         written = Some(json!({"path": file_rel, "added": r.added.len()}));
     }
@@ -384,13 +731,6 @@ pub fn flush(ctx: &Ctx, o: &Flush) -> Result<(), CliError> {
     emit(s.as_bytes())
 }
 
-/// Запись журнала изменений: существующий путь — через `canonicalize` (символическая ссылка
-/// остаётся ссылкой), атомарно, как файлы проекта у `zam init`.
-fn write_file(path: &Path, bytes: &[u8]) -> Result<(), CliError> {
-    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    super::init::write_project_file(&target, bytes)
-}
-
 /// Долг документации: документы проекта и записи памяти.
 pub struct Debt {
     files: Vec<docs::DocHit>,
@@ -401,6 +741,19 @@ pub struct Debt {
     changed: usize,
     /// Индекс ссылок не получен (ни сервер, ни кэш хуков).
     no_index: bool,
+    /// Обход или чтение документов остановлены по сроку ([`docs::SCAN_TIME`]).
+    stopped: Option<Stop>,
+}
+
+/// Остановка обхода документов по сроку (M8.10 §17.6в п. 5, раунд правок 1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stop {
+    /// Найдено документов обходом.
+    found: usize,
+    /// Прочитано из них.
+    checked: usize,
+    /// Обход каталогов закончен (срок вышел на чтении).
+    walk_done: bool,
 }
 
 /// Долг документации по записям `entries` (см. [`docs`]); `changelog` — путь журнала изменений от
@@ -421,17 +774,60 @@ fn doc_debt(
             bare,
             changed: 0,
             no_index: false,
+            stopped: None,
         };
     }
-    let files = docs::doc_files(root, records);
-    let hits = docs::scan_docs(root, &files, &changed, entries, &[changelog.to_string()]);
+    // обход и чтение документов — до срока (M8.10 §17.6в п. 5); обходу — до половины срока,
+    // остаток — чтению найденного: иначе обход, съевший срок, оставлял «0 файлов» (раунд правок 1)
+    let start = std::time::Instant::now();
+    let until = start + docs::SCAN_TIME;
+    // вне git — ещё и каталог журнала изменений (документы вложенного проекта, раунд правок 1)
+    let extra = is_inside(changelog)
+        .then(|| changelog.rsplit_once('/').map_or("", |(dir, _)| dir))
+        .filter(|d| !d.is_empty());
+    let (files, walk_stopped) = docs::doc_files(root, records, start + docs::SCAN_TIME / 2, extra);
+    let scan = docs::scan_docs(
+        root,
+        &files,
+        &changed,
+        entries,
+        &[changelog.to_string()],
+        until,
+    );
     let index = super::refs::refs_index(ctx, guid, root);
     Debt {
-        files: hits,
+        stopped: (walk_stopped || scan.stopped).then_some(Stop {
+            found: files.len(),
+            checked: scan.checked,
+            walk_done: !walk_stopped,
+        }),
+        files: scan.hits,
         memory: docs::memory_hits(index.as_ref(), &changed, entries),
         bare,
         changed: changed.len(),
         no_index: index.is_none(),
+    }
+}
+
+/// Строка остановки обхода документов по сроку (M8.10 §17.6в п. 5): срок вышел на чтении —
+/// «…: N файлов» (прочитано); на обходе каталогов — что обход не закончен, сколько найдено и
+/// прочитано (раунд правок 1).
+fn stopped_line(s: Stop) -> String {
+    let files = |n: usize| {
+        format!(
+            "{n} {}",
+            zam_core::text::plural_ru(n as u64, "файл", "файла", "файлов")
+        )
+    };
+    if s.walk_done {
+        format!("обход документов остановлен по сроку: {}", files(s.checked))
+    } else {
+        format!(
+            "обход документов остановлен по сроку: каталоги пройдены не все, прочитано {} из \
+             найденных {}",
+            files(s.checked),
+            s.found
+        )
     }
 }
 
@@ -528,6 +924,10 @@ impl Debt {
                 "Индекс ссылок памяти (`GET /file-refs`) не получен — записи памяти не сверены.\n",
             );
         }
+        if let Some(st) = self.stopped {
+            s.push_str(&stopped_line(st));
+            s.push('\n');
+        }
         s
     }
 
@@ -545,6 +945,8 @@ impl Debt {
             })).collect::<Vec<_>>(),
             "entries_without_files": self.bare,
             "index": !self.no_index,
+            "stopped_after": self.stopped.map(|s| s.checked),
+            "walk_complete": self.stopped.is_none_or(|s| s.walk_done),
         })
     }
 }
@@ -612,8 +1014,10 @@ mod tests {
             bare: 2,
             changed: 1,
             no_index: false,
+            stopped: None,
         };
         let r = d.render();
+        assert!(!r.contains("по сроку"), "{r}");
         assert!(
             r.contains("- `docs/a.md` — упоминает `src/x.rs` (как `x.rs`; c:E1, c:E2, c:E3 +1)\n"),
             "{r}"
@@ -623,5 +1027,178 @@ mod tests {
             "{r}"
         );
         assert!(r.contains("Записей без `refs.files`: 2"), "{r}");
+        assert_eq!(d.json()["walk_complete"], true);
+        // M8.10 §17.6в п. 5: остановка по сроку — строка с числом прочитанных документов
+        let stop = |found, checked, walk_done| Stop {
+            found,
+            checked,
+            walk_done,
+        };
+        let d = Debt {
+            stopped: Some(stop(40, 21, true)),
+            ..d
+        };
+        let r = d.render();
+        assert!(
+            r.ends_with("\nобход документов остановлен по сроку: 21 файл\n"),
+            "{r}"
+        );
+        assert_eq!(d.json()["stopped_after"], 21);
+        assert_eq!(d.json()["walk_complete"], true);
+        assert_eq!(
+            stopped_line(stop(9, 5, true)),
+            "обход документов остановлен по сроку: 5 файлов"
+        );
+        // раунд правок 1: срок вышел на обходе — не «0 файлов», а что обход не закончен
+        let d = Debt {
+            stopped: Some(stop(12, 0, false)),
+            ..d
+        };
+        assert!(
+            d.render().ends_with(
+                "\nобход документов остановлен по сроку: каталоги пройдены не все, прочитано 0 \
+                 файлов из найденных 12\n"
+            ),
+            "{}",
+            d.render()
+        );
+        assert_eq!(d.json()["stopped_after"], 0);
+        assert_eq!(d.json()["walk_complete"], false);
+    }
+
+    /// M8.10 §17.6в п. 3, раунд правок 1: `[changes] file` — относительный без `..` или
+    /// абсолютный внутри корня; `../x.md` и абсолютный путь вне корня — `Err` (значение как
+    /// есть), `changelog_path` их не берёт (как будто ключа нет). Проверка 2 (F1): на Windows
+    /// `\x.md` и `C:x.md` — тоже `Err`.
+    #[test]
+    fn remembered_file_inside_root_only() {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-tmp");
+        let root = base.join("zam-cli-changes-remembered");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".zeroaimemory")).unwrap();
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        let set = |v: &str| {
+            let t = format!("[changes]\nfile = {}\n", toml::Value::String(v.into()));
+            std::fs::write(root.join(PROJECT_CONFIG), t).unwrap();
+        };
+        assert_eq!(remembered_file(&root), None);
+        set("docs/CHANGES.md");
+        assert_eq!(remembered_file(&root), Some(Ok("docs/CHANGES.md".into())));
+        assert_eq!(changelog_path(&root), Some(root.join("docs/CHANGES.md")));
+        set("./sub\\CHANGELOG.md");
+        assert_eq!(remembered_file(&root), Some(Ok("sub/CHANGELOG.md".into())));
+        let abs_in = root.join("docs").join("CHANGES.md");
+        set(abs_in.to_str().unwrap());
+        assert_eq!(remembered_file(&root), Some(Ok("docs/CHANGES.md".into())));
+        // проверка 2 (F1): на Windows `\x` — от корня диска, `C:x` — от текущего каталога диска;
+        // `.` — сам корень, не файл
+        let mut bads = vec!["../x.md", "docs/../../x.md", "/x.md", ".", "./"];
+        if cfg!(windows) {
+            bads.extend([r"\x.md", "C:x.md", r"C:docs\x.md"]);
+        }
+        for bad in bads {
+            set(bad);
+            assert_eq!(remembered_file(&root), Some(Err(bad.to_string())), "{bad}");
+            assert_eq!(changelog_path(&root), None, "{bad}");
+            assert!(check_journal(&root).is_err_and(|e| e.code == crate::client::EXIT_INPUT));
+        }
+        let abs_out = base.join("elsewhere").join("CHANGELOG.md");
+        set(abs_out.to_str().unwrap());
+        assert!(matches!(remembered_file(&root), Some(Err(_))));
+        std::fs::write(root.join("CHANGELOG.md"), "# Журнал\n").unwrap();
+        assert_eq!(changelog_path(&root), Some(root.join("CHANGELOG.md")));
+        set("docs/CHANGES.md");
+        assert!(check_journal(&root).is_ok());
+    }
+
+    /// Проверка 3 (G1): сетевой путь, путь устройства и абсолютный путь вне корня в
+    /// `[changes] file` отвергаются по тексту — до проверки по диску ([`in_root`] не вызывается,
+    /// счётчик [`DISK_CHECKS`] не растёт): иначе `canonicalize` открыл бы SMB-сессию с
+    /// NTLM-ответом пользователя прямо из хука старта сессии.
+    #[test]
+    fn journal_network_path_refused_before_disk() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-tmp")
+            .join("zam-cli-changes-unc");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut bads = vec!["//127.0.0.1/zam-nope/x.md", "/elsewhere/x.md"];
+        if cfg!(windows) {
+            bads.extend([
+                r"\\127.0.0.1\zam-nope\x.md",
+                r"\\?\UNC\127.0.0.1\zam-nope\x.md",
+                r"\\.\pipe\zam-nope",
+                r"\\?\Volume{00000000-0000-0000-0000-000000000000}\x.md",
+                r"\x.md",
+                "C:x.md",
+            ]);
+        }
+        let before = DISK_CHECKS.get();
+        for bad in bads {
+            assert_eq!(inside_root(&root, bad), None, "{bad}");
+            assert_eq!(DISK_CHECKS.get(), before, "{bad}");
+        }
+        // путь внутри корня — проверка по диску есть
+        assert_eq!(inside_root(&root, "docs/x.md"), Some("docs/x.md".into()));
+        assert_eq!(DISK_CHECKS.get(), before + 1);
+    }
+
+    /// Проверка 3: [`under`] — по частям, без файловой системы; на Windows диск и имена — без
+    /// учёта регистра, `C:` и `\\?\C:` — одно.
+    #[test]
+    fn under_by_parts() {
+        let u = |p: &str, b: &str| under(Path::new(p), Path::new(b));
+        assert_eq!(u("/a/b/x.md", "/a/b"), Some(PathBuf::from("x.md")));
+        assert_eq!(u("/a/b", "/a/b"), Some(PathBuf::new()));
+        assert_eq!(u("/a/bc/x.md", "/a/b"), None);
+        assert_eq!(u("/a", "/a/b"), None);
+        if cfg!(windows) {
+            assert_eq!(
+                u(r"\\?\c:\A\b\x.md", r"C:\a\B"),
+                Some(PathBuf::from("x.md"))
+            );
+            assert_eq!(u(r"\\h\s\a\x.md", r"C:\a"), None);
+            assert_eq!(u(r"D:\a\x.md", r"C:\a"), None);
+        } else {
+            assert_eq!(u("/a/B/x.md", "/a/b"), None);
+        }
+        // проверка 3 (M1): явный путь `--write` от корня по тексту — `.` и `..` по частям
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let t = |p: PathBuf| rel_by_text(root, &p);
+        assert_eq!(t(root.join("x.md")), Some("x.md".into()));
+        assert_eq!(t(root.join("./docs/../x.md")), Some("x.md".into()));
+        assert_eq!(t(root.join("docs").join("x.md")), Some("docs/x.md".into()));
+        assert_eq!(t(root.join("../x.md")), None);
+        assert_eq!(t(root.join("docs/../../x.md")), None);
+    }
+
+    /// Проверка 1 (D5): путь журнала в каталогах, которых ещё нет (`--write docs/CHANGES.md` в
+    /// проекте без `docs/`), — от корня, как у существующих: иначе он не запоминался; `..` в
+    /// несуществующих каталогах — вне корня (путь как есть).
+    #[test]
+    fn rel_to_missing_dirs_inside_root() {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-tmp");
+        let root = base.join("zam-cli-changes-rel-to");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        assert_eq!(rel_to(&root, &root.join("CHANGELOG.md")), "CHANGELOG.md");
+        assert_eq!(
+            rel_to(&root, &root.join("docs/CHANGES.md")),
+            "docs/CHANGES.md"
+        );
+        assert_eq!(
+            rel_to(&root, &root.join("docs").join("new").join("CHANGES.md")),
+            "docs/new/CHANGES.md"
+        );
+        let out = root.join("nodir").join("..").join("..").join("x.md");
+        assert!(!is_inside(&rel_to(&root, &out)), "{}", rel_to(&root, &out));
+        let set = |v: &str| {
+            let t = format!("[changes]\nfile = {}\n", toml::Value::String(v.into()));
+            std::fs::create_dir_all(root.join(".zeroaimemory")).unwrap();
+            std::fs::write(root.join(PROJECT_CONFIG), t).unwrap();
+        };
+        let abs_new = root.join("notes").join("CHANGES.md");
+        set(abs_new.to_str().unwrap());
+        assert_eq!(remembered_file(&root), Some(Ok("notes/CHANGES.md".into())));
     }
 }

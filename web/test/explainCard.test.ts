@@ -55,7 +55,11 @@ test('кнопка: «Объяснить» / «Объяснить заново»
   assert.equal(explainView(st({ explanation }), true, true, false)!.button!.label, 'Объяснить заново');
   const off = explainView(st({ mode: 'off', reason: 'no_model', model: null }), true, true, false)!.button!;
   assert.equal(off.disabled, true);
-  assert.match(off.hint, /Нет подключения модели/);
+  // M8.10 §17.6г: у «Объяснений» своя модель — на вкладке «Локальные модели»
+  assert.equal(
+    off.hint,
+    'Модель для объяснений не выбрана: выберите её на вкладке «Локальные модели» или во «Внутренних работах» выберите исполнителем агента.',
+  );
   assert.match(explainView(st({ mode: 'off', reason: null }), true, true, false)!.button!.hint, /выберите исполнителя/);
   assert.equal(offHint('explain_off'), 'Объяснения выключены администратором сервера.');
   const lim = explainView(st({ daily: { used: 20, limit: 20 } }), true, true, false)!.button!;

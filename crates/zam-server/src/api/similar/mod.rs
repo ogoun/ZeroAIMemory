@@ -17,15 +17,18 @@
 //!      пространства записи и второго пространства (Knowledge при записи в решение, решение пути
 //!      при `scope: global`) с dense-косинусом (лучший по точкам цели) от [`GEN_DENSE_MIN`]
 //!      ([`super::insights::InsightNear`], [`super::insights::best_dense`]); лексические — FTS
-//!      ослабленным запросом из сильнейших ключей записи ([`crate::preprocess::keys`]: основы и пары
-//!      с IDF по словарю FTS5, частые — 0, идентификаторы — MUST), до [`LEX_TOP`] на пространство;
-//!      тот же нормализованный заголовок; **все** правила Rules пользователя
+//!      ослабленным запросом из сильнейших ключей записи ([`crate::preprocess::keys`]: основы и
+//!      пары с IDF по словарю FTS5, частые — 0, идентификаторы — MUST), до [`LEX_TOP`] на
+//!      пространство; тот же нормализованный заголовок; **все** правила Rules пользователя
 //!      ([`crate::works::rules::rules_all`]: их мало, их читает каждый дайджест).
 //!   2. Признаки ([`features::Features`]): dense целиком; у правил и заметок — лучший dense по
 //!      единицам (заголовок, предложения, пункты, строки — [`features::units`]; вектор единицы —
-//!      `embed_query`, LRU-кэш эмбеддера: правила повторяются от записи к записи); покрытие веса
-//!      ключей записи кандидатом и наоборот, MUST ([`crate::preprocess::rank::coverage`]); Jaccard
-//!      3-шинглов ([`crate::preprocess::rank::jaccard`]).
+//!      `embed_query`, кэш по узлу и ревизии [`units::UnitCache`]: правила и заметки повторяются
+//!      от записи к записи; срок признака — [`units::UNITS_BUDGET`], по сроку у оставшихся
+//!      кандидатов признака нет и `checks` без `units`; брошенный запрос не досчитывается —
+//!      волна исправлений M8.10); покрытие веса ключей записи кандидатом и наоборот, MUST
+//!      ([`crate::preprocess::rank::coverage`]); Jaccard 3-шинглов
+//!      ([`crate::preprocess::rank::jaccard`]).
 //!   3. Кросс-энкодер реранкера — только по запросу (`rerank: true`; модель — как у поиска с
 //!      `rerank: on`), по [`RERANK_TOP`] сильнейшим кандидатам в пределах [`RERANK_MS`]; балл —
 //!      признак для человека, в вердикт не входит (калибровка — [`features`]); нет модели, сбой или
@@ -40,6 +43,9 @@
 //!   и слова.
 //!   Заголовки и единицы агенту — с маской секретов.
 mod features;
+mod units;
+
+pub use units::UnitCache;
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -129,6 +135,8 @@ struct Cand {
     insight_kind: Option<String>,
     /// Текст для признаков.
     text: String,
+    /// Ревизия узла (правило, заметка) — ключ кэша векторов единиц; у insight — нет.
+    rev: Option<i64>,
     /// Insight пространства записи: его тот же заголовок — 409 при записи.
     blocks: bool,
     /// Откуда взят: `title`, `vector`, `words`, `rules`.
@@ -243,6 +251,7 @@ fn insight_cand(e: &Entry, pl: &Place, blocks: bool) -> Cand {
             .and_then(Value::as_str)
             .map(str::to_string),
         text: cut(&format!("{}\n{}", e.title, e.body)),
+        rev: None,
         blocks,
         from: Vec::new(),
         f: Features::default(),
@@ -310,6 +319,7 @@ fn note_cand(n: zam_store::Node, text: String, label: &'static str) -> Cand {
         status: None,
         certainty: n.certainty,
         insight_kind: None,
+        rev: Some(n.current_rev),
         text,
         blocks: false,
         from: Vec::new(),
@@ -368,20 +378,32 @@ async fn weigh_all(dbs: &[&Db], texts: &[&str]) -> Vec<Vec<Key>> {
         .collect()
 }
 
-/// Векторы единиц `texts` (`embed_query`, LRU-кэш эмбеддера); `None` — модели нет или сбой.
-async fn embed_units(st: &AppState, texts: Vec<String>) -> Option<HashMap<String, Vec<f32>>> {
+/// Векторы единиц заданий `jobs` ([`units::unit_vectors`]: кэш по узлу и ревизии, `embed_query`
+/// недостающих в пределах [`units::UNITS_BUDGET`], брошенный запрос — `stop`); `None` — модели
+/// нет или сбой.
+async fn embed_units(
+    st: &AppState,
+    jobs: Vec<units::UnitJob>,
+    stop: units::Abandon,
+) -> Option<units::UnitsOut> {
     st.index.vector_available().ok()?;
     let emb = st.index.embedder.clone()?;
+    let cache = st.similar_units.clone();
+    let until = Instant::now() + units::UNITS_BUDGET;
     let run = move || {
-        let mut out = HashMap::new();
-        for t in texts {
-            let e = emb.embed_query(&t)?;
-            out.insert(t, e.dense);
-        }
-        Ok::<_, zam_ml::MlError>(out)
+        let mut embed = |t: &str| emb.embed_query(t).map(|e| e.dense);
+        units::unit_vectors(&jobs, &cache, &mut embed, until, &stop)
     };
     match tokio::task::spawn_blocking(run).await {
-        Ok(Ok(m)) => Some(m),
+        Ok(Ok(m)) => {
+            if !m.complete {
+                tracing::info!(
+                    embedded = m.embedded,
+                    "проверка похожих: срок признака единиц вышел — часть кандидатов без него"
+                );
+            }
+            Some(m)
+        }
         Ok(Err(e)) => {
             tracing::warn!(error = %e, "эмбеддинги единиц для проверки похожих не удались");
             None
@@ -405,6 +427,9 @@ pub async fn similar(
     body: Result<Bytes, BytesRejection>,
 ) -> Result<Json<Value>, ApiError> {
     let req: SimilarReq = json_body(body)?;
+    // клиент оборвал запрос — счёт единиц в блокирующем потоке останавливается (страж — до конца
+    // обработчика)
+    let (abandon, _abandon_guard) = units::Abandon::new();
     let sc = target_scope(&st, &p, &headers, &space, req.scope.as_deref()).await?;
     check_title(&req.title)?;
     check_size(&st, &req.body)?;
@@ -634,6 +659,7 @@ pub async fn similar(
                 status: None,
                 certainty: x.node.certainty,
                 insight_kind: None,
+                rev: Some(x.node.current_rev),
                 text,
                 blocks: false,
                 from: Vec::new(),
@@ -662,32 +688,35 @@ pub async fn similar(
         c.f.jaccard = rank::jaccard(&record, &c.text);
     }
     // единицы: лучший dense по заголовку и единицам правила или заметки (многопунктовые тексты;
-    // у insight — одна мысль, его сходство целиком не ниже лучшего по единицам — калибровка)
+    // у insight — одна мысль, его сходство целиком не ниже лучшего по единицам — калибровка);
+    // сильнейшие кандидаты — первыми: срок признака достаётся им
     if let Some(d) = &dense {
-        let per: Vec<Vec<String>> = pool
-            .items
+        let mut order: Vec<usize> = (0..pool.items.len())
+            .filter(|i| pool.items[*i].rev.is_some())
+            .collect();
+        order.sort_by(|a, b| pool.items[*b].prelim().total_cmp(&pool.items[*a].prelim()));
+        let jobs: Vec<units::UnitJob> = order
             .iter()
-            .map(|c| match c.kind {
-                "insight" => Vec::new(),
-                _ => features::units(&c.title, &c.text),
+            .map(|i| {
+                let c = &pool.items[*i];
+                units::UnitJob {
+                    node: (c.id, c.rev.unwrap_or_default()),
+                    units: features::units(&c.title, &c.text),
+                }
             })
             .collect();
-        let mut uniq: Vec<String> = Vec::new();
-        for u in per.iter().flatten() {
-            if !uniq.contains(u) {
-                uniq.push(u.clone());
-            }
-        }
-        match embed_units(&st, uniq).await {
-            Some(vecs) => {
-                checks.push("units");
-                for (c, us) in pool.items.iter_mut().zip(per) {
-                    let best = us
-                        .into_iter()
-                        .filter_map(|u| vecs.get(&u).map(|v| (features::cosine(d, v), u)))
-                        .max_by(|a, b| a.0.total_cmp(&b.0));
-                    if let Some((s, u)) = best {
-                        c.f.unit = Some(s);
+        match embed_units(&st, jobs, abandon).await {
+            Some(out) => {
+                if out.complete {
+                    checks.push("units");
+                }
+                for (i, vecs) in order.into_iter().zip(out.vecs) {
+                    let best = vecs.into_iter().flatten().max_by(|a, b| {
+                        features::cosine(d, &a.1).total_cmp(&features::cosine(d, &b.1))
+                    });
+                    if let Some((u, v)) = best {
+                        let c = &mut pool.items[i];
+                        c.f.unit = Some(features::cosine(d, &v));
                         c.f.unit_text = Some(u);
                     }
                 }

@@ -10,6 +10,7 @@ pub mod check;
 pub mod code;
 pub mod doc_import;
 pub mod doc_locator;
+pub mod doc_retry;
 pub mod downloads;
 pub mod entries;
 pub mod feedback;
@@ -274,12 +275,8 @@ fn service_routes(cfg: &ServerConfig) -> Router<AppState> {
             "/api/v1/auth/settings",
             get(user_settings::get_own).patch(user_settings::patch_own),
         )
-        // подключённая модель исполнителя (M7.3 §6.2 пп. 8, 9): только человек, токену — 403
-        .route("/api/v1/works/model/test", post(works_model::test))
-        .route(
-            "/api/v1/preprocess/model/test",
-            post(works_model::preprocess_test),
-        )
+        // локальные модели (M7.3 §6.2 пп. 8, 9; M8.10 §17.6г): только человек, токену — 403
+        .route("/api/v1/models/test", post(works_model::test))
         .route("/api/v1/works/calls", get(works_model::calls))
         // очередь внутренних работ (M7.3 §6.3): итог — пробы и предложения, не знания (вне
         // `memory_routes`); ручной запуск — только человек
@@ -406,6 +403,11 @@ fn service_routes(cfg: &ServerConfig) -> Router<AppState> {
         )
         .route("/api/v1/previews/{sha256}", get(previews::preview))
         .route("/api/v1/nodes/{id}/attachments", get(blobs::list))
+        // «Разобрать снова» (M8.10 §5.3): повтор разбора документов, не запись памяти
+        .route(
+            "/api/v1/spaces/{space}/attachments/retry",
+            post(doc_retry::retry),
+        )
         .route("/api/v1/search", post(search::search))
         .route("/api/v1/read", post(read::read))
         // подсказки пишут только `usage` и `session_seen`, не память (R12)
@@ -507,9 +509,39 @@ pub(crate) fn parse_id(s: &str) -> Result<Id, ApiError> {
         .map_err(|_| ApiError::BadRequest("некорректный идентификатор".into()))
 }
 
-/// Тело JSON (тип может заимствовать из `b`, например `&RawValue`); ошибка — 400.
+/// Тело JSON (тип может заимствовать из `b`, например `&RawValue`); ошибка — 400 «некорректное
+/// тело: <путь>: <сообщение serde>» (M8.10 §17.2: путь поля — `scope.include_knowledge`,
+/// `items[0].id`; без «at line N column M» — по пути поле видно и так). Ошибка в корне (не тот тип
+/// тела) и ошибка синтаксиса (не JSON, обрыв, лишнее после тела) — как прежде, с позицией
+/// **[решение исполнителя M8.10]**: путь у них не про поле.
 pub(crate) fn parse_body<'a, T: serde::Deserialize<'a>>(b: &'a Bytes) -> Result<T, ApiError> {
-    serde_json::from_slice(b).map_err(|e| ApiError::BadRequest(format!("некорректное тело: {e}")))
+    let bad = |m: String| ApiError::BadRequest(format!("некорректное тело: {m}"));
+    let mut de = serde_json::Deserializer::from_slice(b);
+    let v = serde_path_to_error::deserialize(&mut de).map_err(|e| {
+        let path = e.path().to_string();
+        let inner = e.into_inner();
+        if path == "." || !inner.is_data() {
+            return bad(inner.to_string());
+        }
+        bad(format!("{path}: {}", without_position(&inner.to_string())))
+    })?;
+    de.end().map_err(|e| bad(e.to_string()))?;
+    Ok(v)
+}
+
+/// Сообщение serde без хвоста « at line N column M».
+fn without_position(msg: &str) -> &str {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    match msg.rsplit_once(" at line ") {
+        Some((head, tail))
+            if tail
+                .split_once(" column ")
+                .is_some_and(|(l, c)| digits(l) && digits(c)) =>
+        {
+            head
+        }
+        _ => msg,
+    }
 }
 
 /// Тело запроса с пределом размера: превышение → 413 problem+json
@@ -542,4 +574,65 @@ pub(crate) fn query<T>(q: Result<Query<T>, QueryRejection>) -> Result<T, ApiErro
 fn unknown_param(text: &str) -> Option<&str> {
     let rest = &text[text.find("unknown field `")? + "unknown field `".len()..];
     Some(&rest[..rest.find('`')?])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(serde::Deserialize, Debug)]
+    #[allow(dead_code)]
+    struct Outer {
+        scope: Inner,
+        #[serde(default)]
+        items: Vec<Inner>,
+    }
+
+    #[derive(serde::Deserialize, Debug)]
+    #[allow(dead_code)]
+    struct Inner {
+        include_knowledge: bool,
+    }
+
+    fn err(body: &str) -> String {
+        match parse_body::<Outer>(&Bytes::from(body.to_string())) {
+            Err(ApiError::BadRequest(m)) => m,
+            other => panic!("{body}: {other:?}"),
+        }
+    }
+
+    /// M8.10 §17.2: ошибка разбора тела называет путь поля (вложенное поле, элемент списка) без
+    /// «at line N column M»; ошибка в корне (не тот тип тела, не JSON, лишнее после тела) — как
+    /// прежде, с позицией.
+    #[test]
+    fn parse_body_names_field_path() {
+        let m = err(r#"{"scope": {"include_knowledge": "true"}}"#);
+        assert_eq!(
+            m,
+            "некорректное тело: scope.include_knowledge: invalid type: string \"true\", \
+             expected a boolean"
+        );
+        let m =
+            err(r#"{"scope": {"include_knowledge": true}, "items": [{"include_knowledge": 1}]}"#);
+        assert!(
+            m.starts_with("некорректное тело: items[0].include_knowledge: invalid type: integer"),
+            "{m}"
+        );
+        assert!(!m.contains("line 1 column"), "{m}");
+        // корень — прежний текст serde целиком
+        for body in [
+            "1",
+            "{",
+            r#"{"scope": {"include_knowledge": "#,
+            r#"{"scope": {"include_knowledge": true}} x"#,
+        ] {
+            let before = serde_json::from_slice::<Outer>(body.as_bytes()).unwrap_err();
+            assert_eq!(err(body), format!("некорректное тело: {before}"), "{body}");
+        }
+        let ok: Outer = parse_body(&Bytes::from_static(
+            br#"{"scope": {"include_knowledge": false}}"#,
+        ))
+        .unwrap();
+        assert!(!ok.scope.include_knowledge);
+    }
 }

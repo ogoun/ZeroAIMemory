@@ -4,9 +4,10 @@
   // «выключено» с подсказкой ключа, `no_recent_backup` текстом; «Снять копию сейчас» — копия в
   // процессе сервера (`POST /admin/backups`, подтверждение; пока идёт — «идёт с ЧЧ:ММ», опрос
   // `GET /admin/backups` раз в 3 с, скрытая вкладка не опрашивает; итог — строкой отчёта); список
-  // готовых копий каталога копий (дата, размер, баз, блобов, версия сервера, расхождения снимков)
-  // с «Удалить» (подтверждение); на телефоне — карточками строк. Блок «Восстановление» — порядок
-  // из руководства: восстановления и скачивания копии из WebUI нет (решение координатора 24).
+  // готовых копий каталога копий (дата, кем снята — по описи, M8.10 §11 M7, размер, баз, блобов,
+  // версия сервера, расхождения снимков) с «Удалить» (подтверждение); на телефоне — карточками
+  // строк. Блок «Восстановление» — порядок из руководства: восстановления и скачивания копии из
+  // WebUI нет (решение координатора 24).
   // Подтверждения «Снять копию сейчас» и «Удалить копию» — окна на общем каркасе `FormDialog`
   // (M7.3, §6.14 п. 1): порядок кнопок, телефон, фокус («Удалить» — `danger`, фокус на «Отмена»),
   // ошибка сервера — в окне, окно открыто; «копия уже идёт» (409) и «копии уже нет» (404) — итог
@@ -14,17 +15,8 @@
   import { onMount } from 'svelte';
   import FormDialog from '../components/FormDialog.svelte';
   import { ApiError, deleteBackup, errorText, listBackups, startBackup, type BackupCopy, type Backups } from '../lib/api';
-  import {
-    BACKUP_POLL_MS,
-    bannerText,
-    byText,
-    bytesText,
-    dateTime,
-    hhmm,
-    reportLine,
-    scheduleText,
-    sinceText,
-  } from '../lib/backups';
+  import { BACKUP_POLL_MS, bannerText, bytesText, dateTime, hhmm, reportLine, scheduleText, sinceText } from '../lib/backups';
+  import { byText, madeByText } from '../lib/backupsBy';
   import { viewport } from '../lib/viewport.svelte';
 
   let { onexpired }: { onexpired: () => void } = $props();
@@ -44,8 +36,10 @@
   let timer: ReturnType<typeof setTimeout> | undefined;
   let alive = true;
 
+  /** 401 — сессия кончилась (вход поверх оболочки); 403 — настоящий отказ: отказ CSRF повторяет
+   * `send` (M8.10 §17.6б п. 3), повторный вход его не лечит — показывается текстом. */
   function expired(e: unknown): boolean {
-    if (e instanceof ApiError && (e.status === 401 || e.status === 403)) {
+    if (e instanceof ApiError && e.status === 401) {
       onexpired();
       return true;
     }
@@ -212,6 +206,7 @@
         {#each st.items as c (c.name)}
           <li class="card" data-backup={c.name}>
             <div class="card-head"><b>{dateTime(c.created_at)}</b> <span class="muted">{bytesText(c.bytes)}</span></div>
+            <div class="small">кем: {madeByText(c.by)}</div>
             <div class="small">баз {c.dbs} · блобов {c.blobs} · версия {c.server_version}</div>
             <div class="small">расхождения снимков: {driftText(c)}</div>
             <div class="small muted"><code>{c.name}</code></div>
@@ -225,12 +220,13 @@
       <div class="table-wrap">
         <table>
           <thead>
-            <tr><th>Дата</th><th>Размер</th><th>Баз</th><th>Блобов</th><th>Версия</th><th>Расхождения</th><th><span class="sr">Действия</span></th></tr>
+            <tr><th>Дата</th><th>Кем</th><th>Размер</th><th>Баз</th><th>Блобов</th><th>Версия</th><th>Расхождения</th><th><span class="sr">Действия</span></th></tr>
           </thead>
           <tbody>
             {#each st.items as c (c.name)}
               <tr data-backup={c.name}>
                 <td>{dateTime(c.created_at)}<div class="muted small"><code>{c.name}</code></div></td>
+                <td class="by">{madeByText(c.by)}</td>
                 <td class="num">{bytesText(c.bytes)}</td>
                 <td class="num">{c.dbs}</td>
                 <td class="num">{c.blobs}</td>
@@ -275,8 +271,9 @@
   {/if}
 </section>
 
-<!-- подтверждения — окна на общем каркасе (§6.14 п. 1): на телефоне — во всю ширину, не во весь экран;
-     при автокопиях снятие удаляет старшие копии сверх `keep` — необратимо: `danger`, фокус на «Отмена» -->
+<!-- подтверждения — окна на общем каркасе (§6.14 п. 1): на телефоне — во всю ширину, не во весь
+     экран; при автокопиях снятие удаляет старшие копии сверх `keep` — необратимо: `danger`, фокус
+     на «Отмена» -->
 <FormDialog
   open={confirmRun}
   confirm
@@ -375,6 +372,9 @@
   .drift {
     overflow-wrap: anywhere;
     min-width: 120px;
+  }
+  .by {
+    white-space: nowrap;
   }
   .sr {
     position: absolute;

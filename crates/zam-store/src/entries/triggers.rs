@@ -176,6 +176,57 @@ pub fn validate_trigger(t: &NewTrigger) -> Result<(), String> {
     Ok(())
 }
 
+/// Частые программы, `command_regex` на голое имя которых срабатывает на любой их команде
+/// (M8.10 §17.6в п. 4: ловушка с триггером `python` всплывала перед каждой командой python).
+pub const BROAD_PROGRAMS: [&str; 14] = [
+    "python",
+    "python3",
+    "py",
+    "node",
+    "npm",
+    "cargo",
+    "git",
+    "bash",
+    "sh",
+    "pwsh",
+    "powershell",
+    "cmd",
+    "uv",
+    "pip",
+];
+
+/// Аргументы-пробы [`broad_command_program`]: шаблон, нашедший программу с каждым из них, не
+/// требует после неё ничего своего — ни подкоманды, ни скрипта, ни ключа.
+const BROAD_PROBES: [&str; 2] = ["zam-probe-7f3a", "--zam-probe-7f3a"];
+
+/// Программа из [`BROAD_PROGRAMS`], с любой командой которой совпадает `command_regex`
+/// `pattern` (M8.10 §17.6в п. 4): шаблон находит `<программа> <проба>` для каждой из
+/// [`BROAD_PROBES`]; сопоставление то же, что у хука `pre-tool`, с учётом регистра. Голое имя
+/// без аргументов не проверяется: `^python$` ловит только запуск без аргументов
+/// **[решение исполнителя M8.10]**. Из нескольких программ — первая по списку из встречающихся
+/// в тексте шаблона (`py` — `py`, а не `python`), иначе первая по списку. Неверный шаблон —
+/// `None` (его отвергает [`validate_trigger`]).
+pub fn broad_command_program(pattern: &str) -> Option<&'static str> {
+    let re = regex::RegexBuilder::new(pattern)
+        .size_limit(REGEX_SIZE_LIMIT)
+        .dfa_size_limit(REGEX_SIZE_LIMIT)
+        .build()
+        .ok()?;
+    let hits: Vec<&'static str> = BROAD_PROGRAMS
+        .into_iter()
+        .filter(|p| {
+            BROAD_PROBES
+                .iter()
+                .all(|a| re.is_match(&format!("{p} {a}")))
+        })
+        .collect();
+    let text = pattern.to_lowercase();
+    hits.iter()
+        .copied()
+        .find(|p| text.contains(p))
+        .or_else(|| hits.first().copied())
+}
+
 /// Набор триггеров: каждый проверен (`triggers[i]: …`), не больше [`TRIGGERS_MAX`];
 /// ключевое слово и имена инструментов — без пробелов по краям, пустой список инструментов
 /// — `None`.

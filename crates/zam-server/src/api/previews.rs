@@ -29,7 +29,11 @@
 //!
 //! Неудача построения (422) помнится: свойство файла (`parse_error`, `too_large`, `unsupported`)
 //! — 5 мин, сбой процесса (`parse_timeout`, `parse_crash`, `parse_oom`) — 45 с
-//! ([`crate::docs::preview::failure_ttl`]); повтор отвечает сразу, без нового процесса. Испорченный файл кэша удаляется и строится заново.
+//! ([`crate::docs::preview::failure_ttl`]); повтор отвечает сразу, без нового процесса.
+//! Испорченный файл кэша удаляется и строится заново. Построение идёт отдельной задачей, она же
+//! кладёт итог в кэш: брошенный запрос (окно закрыли, страницу перезагрузили) построенное не
+//! теряет — повторное открытие берёт его из кэша, а не разбирает файл второй раз рядом с первым
+//! (волна исправлений M8.10, рецензия C Important 1).
 //!
 //! **Права — как у скачивания блоба:** пара (sha, узел) в доступном принципалу пространстве
 //! (по токену — без Human; участник решения — только пространство решения; `?user=` —
@@ -152,6 +156,7 @@ fn key_of(q: &PreviewQuery) -> Result<PreviewKey, ApiError> {
 }
 
 /// Файл блоба, доступный принципалу.
+#[derive(Clone)]
 struct Located {
     owner: Id,
     db: Db,
@@ -401,20 +406,37 @@ pub async fn preview(
             if let Some(detail) = svc.failed_recently(loc.owner, &sha, &name) {
                 return Err(ApiError::Unprocessable(detail));
             }
-            let _permit = svc.permit().await;
-            match build(&st, &loc, &path, &key, masked).await {
-                Ok(b) => b,
-                Err(ApiError::Unprocessable(detail)) => {
-                    svc.remember_failure(loc.owner, &sha, &name, detail.clone());
-                    return Err(ApiError::Unprocessable(detail));
+            // своя задача: брошенный запрос не бросает построение, итог — в кэш
+            let task = tokio::spawn({
+                let (st, loc, path, sha, name) = (
+                    st.clone(),
+                    loc.clone(),
+                    path.clone(),
+                    sha.clone(),
+                    name.clone(),
+                );
+                async move {
+                    let svc = st.previews.clone();
+                    let _permit = svc.permit().await;
+                    let r = build(&st, &loc, &path, &key, masked).await;
+                    match &r {
+                        Ok(b) if b.cache => {
+                            svc.cache().put(loc.owner, &sha, &name, b.data.clone());
+                        }
+                        Err(ApiError::Unprocessable(detail)) => {
+                            svc.remember_failure(loc.owner, &sha, &name, detail.clone());
+                        }
+                        _ => {}
+                    }
+                    r
                 }
-                Err(e) => return Err(e),
+            });
+            match task.await {
+                Ok(r) => r?,
+                Err(e) => return Err(ApiError::aborted("построение превью", &e)),
             }
         }
     };
-    if built.cache {
-        svc.cache().put(loc.owner, &sha, &name, built.data.clone());
-    }
     match key {
         PreviewKey::Sheet { no, .. } => {
             let page: WireSheetPage = serde_json::from_slice(&built.data)
@@ -531,7 +553,7 @@ async fn build(
                 }
                 let bytes = read_all(path).await?;
                 let x = pool
-                    .extract(DocKind::Pptx, bytes)
+                    .extract(DocKind::Pptx, bytes, pool.timeout())
                     .await
                     .map_err(|f| failed(st, f, false))?;
                 let mut v = slides_json(x);

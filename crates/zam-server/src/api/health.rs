@@ -108,6 +108,33 @@ pub const FEATURES: &[&str] = &[
     // M8.9 §4: секция `[update]` и проверка выпусков на GitHub (`zam-server update check`);
     // замер (`xtask eval`) ставит серверу с флагом `update.check = false`
     "update",
+    // M8.10 §3.2: `[works] preprocess_parallel` (интерактивная полоса слотов модели, ключ
+    // настроек сервера WebUI), причина `busy` справки препроцессинга, `total_slots` у проверок
+    // подключения
+    "preprocess_lanes",
+    // M8.10 §4.2: показ по факту доставки — `POST /recall` `defer` (`post_tool`), `ack`, ответ
+    // `defer_seen`
+    "recall_defer_ack",
+    // M8.10 §5.3: «Разобрать снова» — `POST /spaces/{space}/attachments/retry`, поле
+    // `extract_partial` у `GET /nodes/{id}/attachments`
+    "docs_retry",
+    // M8.10 §7 п. 2: `PATCH /sessions/{id} {ended, at?}` — момент конца сессии от клиента
+    "session_end_at",
+    // M8.10 §7 п. 6: `POST /recall` `session_start` — поле `local_sessions {live, gone}`, живость
+    // сессии по процессу агента на машине клиента
+    "snapshot_local_live",
+    // M8.10 §8: счётчик всех провалов прогона проверки памяти — `metrics.fail_counts`, поле
+    // `fail_counts` у `GET /check/status`
+    "check_fail_counts",
+    // M8.10 §17.5: справка локальной модели — умолчание сервера `preprocess.default_enabled`
+    // (`GET/PATCH /admin/settings`), три положения пользователя `preprocess.enabled: true | false
+    // | null`, поля `enabled_source` и `server_default`
+    "preprocess_server_default",
+    // M8.10 §17.6г: локальные модели — список подключений `models` с моделью у каждой задачи в
+    // `GET/PATCH /auth/settings` и `/admin/users/{id}/settings`, `POST /models/test {id | conn,
+    // task}`, `model_id` и `model_name` у `GET /works/calls`; поля `works.model` и
+    // `preprocess.model` убраны (`PATCH` — 400), прежние подключения перенесены при старте
+    "local_models",
 ];
 
 /// Версии компонентов, которые узнаются один раз при старте (`AppState::components`).

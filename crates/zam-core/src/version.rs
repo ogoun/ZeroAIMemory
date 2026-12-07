@@ -2,10 +2,11 @@
 //! (проверка выпусков, `X-Zam-Version`, учёт клиентов) и клиента `zam` (`X-Zam-Client`,
 //! самообновление); без внешних зависимостей.
 //!
-//! - **Разбор** ([`parse`]) — `X.Y.Z[-pre][ (sha)]`: ведущее `v` тега выпуска снимается, хвост в
-//!   скобках (`zam --version` — `0.0.33-m8.9 (abc123)`) отбрасывается и в сравнении не
-//!   участвует. Ядро — три числа из цифр ASCII; `pre` — непустые части через `.` из букв и цифр
-//!   ASCII и `-` (как у semver); прочее — `None`.
+//! - **Разбор** ([`parse`]) — `X.Y.Z[-pre][ (sha)]`: ведущее `v` тега выпуска снимается, хвост —
+//!   git-хэш в скобках из `[0-9a-f]` (`zam --version` — `0.0.33-m8.9 (abc123)`) или `(unknown)`
+//!   сборки без git (запасной хвост `build.rs`) — отбрасывается и в сравнении не участвует. Ядро —
+//!   три числа из цифр ASCII; `pre` — непустые части через `.` из букв и цифр ASCII и `-` (как у
+//!   semver); прочее — `None`.
 //! - **Порядок** ([`Version`]: `Ord`) — ядро числами; версия без `pre` старше той же с `pre`;
 //!   `pre` — по частям через `.`, при равном начале больше частей — старше; часть — естественным
 //!   порядком: `m10` > `m9`, `m8.10` > `m8.9`, часть без числа — строкой (`rc` > `beta`).
@@ -92,15 +93,20 @@ impl fmt::Display for Version {
 }
 
 /// Версия из `X.Y.Z[-pre][ (sha)]` с необязательным ведущим `v`; пробелы по краям допустимы.
-/// `None` — не версия: нет трёх чисел ядра, пустой или неверный `pre`, `+build`, хвост не в
-/// скобках.
+/// `None` — не версия: нет трёх чисел ядра, пустой или неверный `pre`, `+build`, хвост — не
+/// git-хэш в скобках (`(` + `[0-9a-f]+` + `)`, D01 M8.10 §11) и не `(unknown)` — хвост сборки без
+/// git и `ZAM_GIT_SHA` (`build.rs` сервера и клиента; решение контроллера M8.10, задача 2).
 pub fn parse(s: &str) -> Option<Version> {
     let s = s.trim();
     let s = s.strip_prefix('v').unwrap_or(s);
     let (head, tail) = s.split_once(' ').unwrap_or((s, ""));
     let tail = tail.trim();
-    if !tail.is_empty() && !(tail.starts_with('(') && tail.ends_with(')')) {
-        return None;
+    if !tail.is_empty() {
+        let sha = tail.strip_prefix('(')?.strip_suffix(')')?;
+        let hex = !sha.is_empty() && sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        if !hex && sha != "unknown" {
+            return None;
+        }
     }
     let (core, pre) = match head.split_once('-') {
         Some((core, pre)) => (core, Some(pre)),
@@ -184,7 +190,7 @@ fn pre_natural(a: &str, b: &str) -> Ordering {
 /// Версия работающей программы: `pkg_version` вызывающего (`env!("CARGO_PKG_VERSION")`).
 ///
 /// Решение R1 этапа: в отладочной сборке — подмена для тестов обновления (одна сборка играет
-/// «старую» и «новую» версию): [`TEST_VERSION_ENV`], если не пустая, иначе первая строка
+/// «старую» и «новую» версию): [`TEST_VERSION_ENV`], если это версия, иначе первая строка
 /// файла-спутника `<current_exe>.test-version` (`zam-server.exe.test-version`). Подмена читается
 /// один раз на процесс, строка утекает один раз. В выпускной сборке — всегда `pkg_version`, без
 /// чтения окружения и файлов.
@@ -205,23 +211,23 @@ pub fn running(pkg_version: &'static str) -> &'static str {
 }
 
 /// Подмена версии отладочной сборки: переменная [`TEST_VERSION_ENV`] из `get`, иначе первая
-/// строка `<exe>.test-version`; пробелы по краям и BOM отбрасываются, пустое — как нет.
+/// строка `<exe>.test-version`; BOM отбрасывается, значение проверяется [`parse`] (D01 M8.10
+/// §11): пустое или «не версия» — как нет. Итог — канонический вид [`Version`] (без `v` и хвоста
+/// в скобках) **[решение исполнителя M8.10]**: `zam --version` и `X-Zam-Client` подмены
+/// разбираются так же, как у выпуска.
 #[cfg(debug_assertions)]
 fn test_override(
     get: impl Fn(&str) -> Option<String>,
     exe: Option<&std::path::Path>,
 ) -> Option<String> {
-    let nonempty = |s: &str| {
-        let s = s.trim_start_matches('\u{feff}').trim();
-        (!s.is_empty()).then(|| s.to_string())
-    };
-    if let Some(v) = get(TEST_VERSION_ENV).as_deref().and_then(nonempty) {
+    let valid = |s: &str| parse(s.trim_start_matches('\u{feff}')).map(|v| v.to_string());
+    if let Some(v) = get(TEST_VERSION_ENV).as_deref().and_then(valid) {
         return Some(v);
     }
     let mut side = exe?.as_os_str().to_owned();
     side.push(".test-version");
     let text = std::fs::read_to_string(side).ok()?;
-    nonempty(text.lines().next()?)
+    valid(text.lines().next()?)
 }
 
 /// Значение [`CLIENT_HEADER`]: `zam/<версия> (<платформа сборки>)`.
@@ -239,7 +245,7 @@ pub fn parse_client_header(v: &str) -> Option<(String, String)> {
     let (version, platform) = v.strip_prefix("zam/")?.split_once(' ')?;
     let platform = platform.strip_prefix('(')?.strip_suffix(')')?;
     let platform_ok = !platform.is_empty()
-        && platform.len() <= PLATFORM_MAX_CHARS
+        && platform.chars().count() <= PLATFORM_MAX_CHARS
         && platform
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_');
@@ -427,14 +433,55 @@ mod tests {
         assert_eq!(SHA256_HEADER, "x-zam-sha256");
     }
 
+    /// D01 (M8.10 §11): хвост версии — только git-хэш в скобках, `(` + `[0-9a-f]+` + `)`, или
+    /// запасной хвост сборки без git `(unknown)` (решение контроллера M8.10, задача 2).
+    #[test]
+    fn version_tail_only_hex_in_parens() {
+        assert_eq!(v("0.0.33 (abc)").to_string(), "0.0.33");
+        assert_eq!(v("0.0.33-m8.9 (0123456789ab)").to_string(), "0.0.33-m8.9");
+        assert_eq!(v("0.0.33 (unknown)").to_string(), "0.0.33");
+        for s in [
+            "0.0.33 (Unknown)",
+            "0.0.33 (unknownx)",
+            "0.0.33 (xyz)",
+            "0.0.33 abc",
+            "0.0.33 ()",
+            "0.0.33 (a b)",
+            "0.0.33 (ABC)",
+            "0.0.33 (abc) (def)",
+            "0.0.33 (abc",
+        ] {
+            assert_eq!(parse(s), None, "{s:?}");
+        }
+    }
+
+    /// D01 (M8.10 §11): длина значения и платформы — одной мерой, символами.
+    #[test]
+    fn client_header_lengths_in_chars() {
+        let p = "x".repeat(PLATFORM_MAX_CHARS);
+        assert!(parse_client_header(&format!("zam/0.0.33 ({p})")).is_some());
+        let p = "x".repeat(PLATFORM_MAX_CHARS + 1);
+        assert!(parse_client_header(&format!("zam/0.0.33 ({p})")).is_none());
+        let pre = "a".repeat(CLIENT_HEADER_MAX_CHARS - "zam/0.0.33- (x)".len());
+        let h = format!("zam/0.0.33-{pre} (x)");
+        assert_eq!(h.chars().count(), CLIENT_HEADER_MAX_CHARS);
+        assert!(parse_client_header(&h).is_some());
+        assert!(parse_client_header(&format!("zam/0.0.33-{pre}a (x)")).is_none());
+    }
+
     /// Признак дочернего процесса [`running_env_override`].
     const CHILD_ENV: &str = "ZAM_TEST_VERSION_CHILD";
 
-    /// Дочерняя половина [`running_env_override`]: без [`CHILD_ENV`] ничего не проверяет.
+    /// Дочерняя половина [`running_env_override`]: запускает её только родитель (с [`CHILD_ENV`]
+    /// и `--ignored`); без признака — явное падение, а не пустой успех (D01, M8.10 §11).
     #[test]
+    #[ignore = "дочерняя половина running_env_override"]
     fn running_env_override_child() {
         if std::env::var_os(CHILD_ENV).is_none() {
-            return;
+            panic!(
+                "дочерняя половина running_env_override: без {CHILD_ENV} не запускается — её \
+                 запускает running_env_override"
+            );
         }
         let want = if cfg!(debug_assertions) {
             "9.9.9-test"
@@ -451,12 +498,14 @@ mod tests {
     }
 
     /// `running` в отладочной сборке берёт `ZAM_TEST_VERSION`, в выпуске — нет. Переменная
-    /// ставится дочернему процессу (этот же тестовый exe), окружение тестов не меняется.
+    /// ставится дочернему процессу (этот же тестовый exe, только его пропускаемая половина —
+    /// `--ignored --exact`), окружение тестов не меняется; неуспех — с выводом ребёнка.
     #[test]
     fn running_env_override() {
         let out = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "version::tests::running_env_override_child",
+                "--ignored",
                 "--exact",
                 "--nocapture",
                 "--test-threads=1",
@@ -466,10 +515,15 @@ mod tests {
             .output()
             .unwrap();
         let text = String::from_utf8_lossy(&out.stdout);
-        assert!(out.status.success(), "дочерний процесс: {text}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success(),
+            "дочерний процесс: {}\n{text}\n{err}",
+            out.status
+        );
         assert!(
             text.contains("1 passed"),
-            "дочерний тест не запущен: {text}"
+            "дочерний тест не запущен:\n{text}\n{err}"
         );
     }
 
@@ -516,8 +570,34 @@ mod tests {
             test_override(env("  "), Some(&exe)).as_deref(),
             Some("0.0.41-m9.1")
         );
-        // пустой файл — как нет его
+        // пустая первая строка файла — подмены нет (следующие строки не читаются)
         std::fs::write(&side, " \n0.0.42\n").unwrap();
         assert_eq!(test_override(no_env, Some(&exe)), None);
+    }
+
+    /// D01 (M8.10 §11): подмена проверяется [`parse`] — «не версия» игнорируется (переменная —
+    /// как нет её, дальше файл-спутник), годная — в каноническом виде [`Version`].
+    #[cfg(debug_assertions)]
+    #[test]
+    fn test_override_checked_by_parse() {
+        let no_env = |_: &str| None;
+        let env =
+            |val: &'static str| move |k: &str| (k == TEST_VERSION_ENV).then(|| val.to_string());
+        let d = tmp("checked");
+        let exe = d.join("zam.exe");
+        let side = d.join("zam.exe.test-version");
+        assert_eq!(test_override(env("мусор"), Some(&exe)), None);
+        assert_eq!(test_override(env("0.0.40 x"), Some(&exe)), None);
+        std::fs::write(&side, "0.0.41\n").unwrap();
+        assert_eq!(
+            test_override(env("latest"), Some(&exe)).as_deref(),
+            Some("0.0.41")
+        );
+        std::fs::write(&side, "не версия\n").unwrap();
+        assert_eq!(test_override(no_env, Some(&exe)), None);
+        assert_eq!(
+            test_override(env(" v0.0.40-m9 (abc123) "), Some(&exe)).as_deref(),
+            Some("0.0.40-m9")
+        );
     }
 }

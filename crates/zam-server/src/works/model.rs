@@ -158,9 +158,12 @@ pub enum CallClass {
     Limit,
     /// Вызов оборван остановкой сервера.
     Aborted,
+    /// Препроцессинг запроса (M8.10 §3.1): нет интерактивного слота или точка сервера модели
+    /// заполнена до срока ожидания — запрос не отправлен, справка без модели.
+    Busy,
 }
 
-const ALL_CLASSES: [CallClass; 18] = [
+const ALL_CLASSES: [CallClass; 19] = [
     CallClass::Auth,
     CallClass::NotFound,
     CallClass::BadRequest,
@@ -179,6 +182,7 @@ const ALL_CLASSES: [CallClass; 18] = [
     CallClass::VaultChanged,
     CallClass::Limit,
     CallClass::Aborted,
+    CallClass::Busy,
 ];
 
 impl CallClass {
@@ -202,6 +206,7 @@ impl CallClass {
             CallClass::VaultChanged => "vault_changed",
             CallClass::Limit => "limit",
             CallClass::Aborted => "aborted",
+            CallClass::Busy => "busy",
         }
     }
 
@@ -746,6 +751,44 @@ pub fn list_models_blocking(
 /// Предел длины имени модели в списке сервера (как у `works.model.model`).
 const MODEL_ID_MAX: usize = 200;
 
+/// Предел тела `/props`, байт (у llama-server — несколько КиБ с шаблоном чата).
+const MAX_PROPS_BYTES: u64 = 1 << 20;
+
+/// Свойства сервера модели (M8.10 §3.1): `GET <схема>://<хост>:<порт>/props` — корень сервера,
+/// путь базы не учитывается (llama-server отдаёт `/props` рядом с `/v1`). Тот же маршрут и ключ,
+/// без данных памяти и токенов; не 2xx, не JSON, сбой соединения — `None`. Разбор числа слотов —
+/// [`super::props::parse_total_slots`].
+pub fn props_blocking(
+    req: &ModelConn,
+    route: &Route,
+    key: Option<&str>,
+    timeout: Duration,
+) -> Option<Value> {
+    let proto = req.proto()?;
+    let root = BaseUrl {
+        path: String::new(),
+        ..route.base.clone()
+    };
+    let mut rb = agent(route, timeout)
+        .get(endpoint(&root, "/props"))
+        .header("accept", "application/json");
+    if let (ModelAuth::Key, Some(k)) = (req.auth, key) {
+        let (name, v) = auth_header(proto, k).ok()?;
+        rb = rb.header(name, v);
+    }
+    let resp = rb.call().ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let bytes = resp
+        .into_body()
+        .with_config()
+        .limit(MAX_PROPS_BYTES)
+        .read_to_vec()
+        .ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
 /// Вызов с системным и пользовательским сообщением (§6.2 п. 2) — [`call_chat_blocking`].
 pub fn call_blocking(
     req: &ModelConn,
@@ -883,7 +926,8 @@ mod tests {
         parse_response(200, None, body.to_string().as_bytes(), &sent())
     }
 
-    /// Семнадцать классов таблицы §6.2 п. 5: имена уникальны, `parse` — обратное `as_str`.
+    /// Классы таблицы §6.2 п. 5 и `busy` (M8.10 §3.1): имена уникальны, `parse` — обратное
+    /// `as_str`.
     #[test]
     fn call_class_names_roundtrip() {
         let mut names: Vec<&str> = ALL_CLASSES.iter().map(|c| c.as_str()).collect();
@@ -892,7 +936,8 @@ mod tests {
         }
         names.sort_unstable();
         names.dedup();
-        assert_eq!(names.len(), 18);
+        assert_eq!(names.len(), 19);
+        assert_eq!(CallClass::parse("busy"), Some(CallClass::Busy));
         assert_eq!(CallClass::parse("ok"), None);
         assert_eq!(CallClass::parse("timeout"), Some(CallClass::Timeout));
         assert!(CallClass::Thinking.hint().unwrap().contains("body_extra"));

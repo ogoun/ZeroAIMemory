@@ -1,8 +1,9 @@
 //! Обращения к модели препроцессинга (M8.4 §5) клиентом внутренних работ и строка журнала работ.
 //!
-//! - **Подключение** — [`crate::works::conn::prepare_conn`]: запись личного Vault, закреплённый
-//!   адрес, маршрут по политике `[works]`, ключ. У подключения `works.model` отказ ставит паузу
-//!   исполнителя (как у работ), у своего `preprocess.model` — нет (модуль [`super::settings`]).
+//! - **Подключение** — модель задачи `preprocess` (M8.10 §17.6г),
+//!   [`crate::works::conn::prepare_conn`]: запись личного Vault, закреплённый адрес, маршрут по
+//!   политике `[works]`, ключ. У подключения исполнителя (назначено и видам работ) отказ ставит
+//!   паузу исполнителя (как у работ), у только справочного — нет (модуль [`super::settings`]).
 //! - **Поля вызова** ([`call_conn`]): у OpenAI-совместимого — `response_format: json_schema`
 //!   ([`super::plan::response_format`]; llama.cpp `llama-server`, LM Studio, Ollama, vLLM) и у
 //!   адреса в LAN или на петле — `chat_template_kwargs: {"enable_thinking": false}` (размышления
@@ -12,12 +13,24 @@
 //!   системного сообщения, первый объект текста) **[решение исполнителя M8.4]**: принудительный
 //!   инструмент потребовал бы разбора блоков `tool_use` в общем клиенте.
 //! - **Каждый вызов** ([`WorksModel`]): пределы `works.limits` (оценка вызова плюс уже
-//!   израсходованное этим запуском — строка журнала пишется в конце), слот сервера `max_parallel`
-//!   до срока, аудит `works.model.key_use` раз на запуск, вызов в отвязанном потоке
-//!   ([`crate::works::exec::call`]) со сроком — остаток до срока запуска, но не дольше `[works]
+//!   израсходованное этим запуском — строка журнала пишется в конце), слот (M8.10 §3.1, ниже),
+//!   аудит `works.model.key_use {vault, host, preprocess, model_id}` раз на запуск, вызов в
+//!   отвязанном потоке
+//!   ([`crate::works::exec::call_in`]) со сроком — остаток до срока запуска, но не дольше `[works]
 //!   call_timeout_s`. Замок пользователя исполнителя не берётся: запрос агента не ждёт ночной
-//!   пакет **[решение исполнителя M8.4]**. `auth` и `not_found` у `works.model` — пауза
-//!   исполнителя, как у работ.
+//!   пакет **[решение исполнителя M8.4]**. `auth` и `not_found` у подключения исполнителя —
+//!   пауза исполнителя, как у работ.
+//! - **Слот** (M8.10 §3.1): ожидание — не дольше [`grace`] (2 с, но не больше 1/10 срока запроса
+//!   `/recall`). Сначала разрешение интерактивной полосы (`[works] preprocess_parallel`, ночные и
+//!   ручные работы его не занимают) — одно на запуск: повтор разбора JSON идёт в нём же и не ждёт
+//!   его заново (до конца запуска или до `busy`); затем, если ёмкость сервера модели известна
+//!   ([`crate::works::props`]) и идущих обращений к точке не меньше неё, — ожидание места на
+//!   точке. Не дождались — класс `busy`: запроса нет, токены не тратятся, `key_use` не пишется,
+//!   справка — страховка (`outcome` прежний: `fallback` или `model_error`, причина `busy` — в
+//!   журнале). Повтор разбора JSON не дождался места на точке — итог `bad_json`: модель
+//!   ответила, но не по схеме ([`super::engine`]). Ёмкость неизвестна — запрос уходит сразу
+//!   (бэкенд ставит его рядом с фоновым). Устаревшая запись ёмкости обновляется в фоне после
+//!   аудита `key_use` запуска.
 //! - **Журнал работ** ([`journal`]) — одна строка `work_calls` на запуск: `kind = preprocess`,
 //!   токены всех вызовов (расход — в пределах `works.limits`), `ms` — время модели, `outcome` —
 //!   итог `ok | fallback | timeout | model_error | empty`, `items` — выдано фрагментов, `run` —
@@ -35,14 +48,16 @@ use zam_core::Id;
 use zam_store::work_calls::CallRow;
 
 use super::engine::{Asked, Model};
-use super::settings::ConnSource;
 use super::{JOURNAL_KIND, JOURNAL_PROMPT_CHARS, JOURNAL_RUN_PREFIX, Outcome};
 use crate::works::conn::{self, Prepared, Refusal};
 use crate::works::exec;
 use crate::works::model::{CallClass, CallError, ChatMessage, ModelConn, Protocol};
+use crate::works::models::UserModel;
 use crate::works::night::NightCtx;
 use crate::works::pause;
+use crate::works::props;
 use crate::works::settings::UserWorks;
+use crate::works::slots::{ModelSlot, PointKey};
 
 /// Поля вызова препроцессинга поверх подключения (см. модуль).
 pub fn call_conn(conn: &ModelConn, external: bool) -> ModelConn {
@@ -58,6 +73,16 @@ pub fn call_conn(conn: &ModelConn, external: bool) -> ModelConn {
         }
     }
     c
+}
+
+/// Предел ожидания слота препроцессинга (M8.10 §3.1).
+pub const GRACE_MAX: Duration = Duration::from_secs(2);
+
+/// Ожидание слота препроцессинга при сроке запроса `limit` (M8.10 §3.1 п. 1): `min(2 с,
+/// limit / 10)`. При `budget_ms` ≥ 30 с — всегда 2 с; меньше — только у повтора хука с
+/// укороченным сроком.
+pub fn grace(limit: Duration) -> Duration {
+    GRACE_MAX.min(limit / 10)
 }
 
 /// Расход и исход вызовов одного запуска.
@@ -89,23 +114,31 @@ pub struct WorksModel<'a> {
     p: Prepared,
     db: zam_store::Db,
     works: UserWorks,
-    source: ConnSource,
+    /// Подключение исполнителя (назначено и видам работ): `auth`, `not_found` — пауза.
+    executor: bool,
     stats: Mutex<Stats>,
+    /// Ожидание слота ([`grace`]).
+    grace: Duration,
+    /// Разрешение интерактивной полосы — на весь запуск (взято первым обращением): повтор разбора
+    /// JSON его заново не ждёт и `busy` после настоящего обращения не получает.
+    lane: Mutex<Option<ModelSlot>>,
 }
 
 impl<'a> WorksModel<'a> {
-    /// Подключение `conn` пользователя `user` (`source` — чьё: у `works` отказ ставит паузу
-    /// исполнителя). Отказ до отправки — `Err` (запроса нет).
+    /// Подключение `model` пользователя `user` (`executor` — подключение исполнителя: отказ
+    /// ставит паузу исполнителя). Отказ до отправки — `Err` (запроса нет). `limit` — срок этого
+    /// запроса `/recall` (ожидание слота — [`grace`]).
     pub async fn open(
         ctx: &'a NightCtx,
         user: Id,
-        conn: &ModelConn,
-        source: ConnSource,
+        model: &UserModel,
+        executor: bool,
         works: UserWorks,
         db: zam_store::Db,
+        limit: Duration,
     ) -> Result<WorksModel<'a>, Refusal> {
-        let who = (source == ConnSource::Works).then_some((pause::SYSTEM, None));
-        let p = conn::prepare_conn(ctx, user, conn, who).await?;
+        let who = executor.then_some((pause::SYSTEM, None));
+        let p = conn::prepare_conn(ctx, user, &model.conn, Some(model.id), who).await?;
         let call = call_conn(&p.conn, p.route.external);
         Ok(WorksModel {
             ctx,
@@ -113,8 +146,10 @@ impl<'a> WorksModel<'a> {
             p: p.with_conn(call),
             db,
             works,
-            source,
+            executor,
             stats: Mutex::new(Stats::default()),
+            grace: grace(limit),
+            lane: Mutex::new(None),
         })
     }
 
@@ -166,11 +201,34 @@ impl Model for WorksModel<'_> {
                 return self.fail(CallClass::Aborted, started);
             }
         }
-        // слот сервера — не дольше срока запуска
-        let slot = match tokio::time::timeout_at(until, exec::slot(self.ctx)).await {
-            Ok(Some(s)) => s,
-            Ok(None) => return self.fail(CallClass::Aborted, started),
-            Err(_) => return self.fail(CallClass::Unavailable, started),
+        // M8.10 §3.1 пп. 1–3: интерактивное разрешение и место на точке — не дольше `grace`;
+        // разрешение держится до конца запуска (повтор разбора JSON идёт в нём же)
+        let wait_until = (started + self.grace).min(until);
+        let calls = &st.model_calls;
+        if self
+            .lane
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_none()
+        {
+            let wait = wait_until.saturating_duration_since(Instant::now());
+            let Some(slot) = calls.interactive_within(wait).await else {
+                return self.fail(CallClass::Busy, started);
+            };
+            *self.lane.lock().unwrap_or_else(|e| e.into_inner()) = Some(slot);
+        }
+        let cap = props::capacity(st, &self.p);
+        let point = match (PointKey::of(&self.p), cap.slots) {
+            (Some(k), Some(n)) => match calls.enter_within(&k, n, wait_until).await {
+                Some(g) => Some(g),
+                None => {
+                    // справка кончается без модели — разрешение полосы свободно сразу
+                    drop(self.lane.lock().unwrap_or_else(|e| e.into_inner()).take());
+                    return self.fail(CallClass::Busy, started);
+                }
+            },
+            (Some(k), None) => Some(calls.enter(&k)),
+            (None, _) => None,
         };
         if self.p.has_key() && !self.stats().key_used {
             let logged = pause::audit(
@@ -180,7 +238,7 @@ impl Model for WorksModel<'_> {
                 self.user,
                 "works.model.key_use",
                 json!({"vault": format!("v:{}", self.p.conn.vault), "host": self.p.host,
-                       "preprocess": true}),
+                       "preprocess": true, "model_id": self.p.model_id}),
             )
             .await;
             // ключ без следа в аудите наружу не уходит
@@ -188,6 +246,10 @@ impl Model for WorksModel<'_> {
                 return self.fail(CallClass::Aborted, started);
             }
             self.update(|s| s.key_used = true);
+        }
+        // ёмкость устарела — обновление в фоне, после аудита ключа этого запуска
+        if cap.stale {
+            props::refresh_later(calls.props(), &self.p);
         }
         let left = until.saturating_duration_since(Instant::now());
         let timeout = left.min(exec::call_timeout(&cfg));
@@ -197,10 +259,9 @@ impl Model for WorksModel<'_> {
         // поток вызова доживёт до своего срока сам; ответ после срока запуска не ждём
         let called = tokio::time::timeout_at(
             until + Duration::from_millis(50),
-            exec::call(self.ctx, &self.p, &convo, timeout),
+            exec::call_in(self.ctx, &self.p, &convo, timeout, point),
         )
         .await;
-        drop(slot);
         let called = match called {
             Ok(c) => c,
             Err(_) => {
@@ -236,10 +297,17 @@ impl Model for WorksModel<'_> {
                     s.http_status = e.http_status.or(s.http_status);
                     s.last_error = Some(e.class);
                 });
-                if self.source == ConnSource::Works
-                    && matches!(e.class, CallClass::Auth | CallClass::NotFound)
-                {
-                    pause::set_paused(st, self.user, e.class, None, pause::SYSTEM, None).await;
+                if self.executor && matches!(e.class, CallClass::Auth | CallClass::NotFound) {
+                    pause::set_paused(
+                        st,
+                        self.user,
+                        e.class,
+                        None,
+                        self.p.model_id,
+                        pause::SYSTEM,
+                        None,
+                    )
+                    .await;
                 }
                 Asked {
                     reply: Err(e),
@@ -270,7 +338,7 @@ pub struct RunSummary {
     pub note_dropped: bool,
     /// Время запуска целиком, мс.
     pub total_ms: u64,
-    /// Чьё подключение: `own | works`.
+    /// Id подключения задачи `preprocess` (M8.10 §17.6г; до него — `own | works`).
     pub conn: String,
 }
 

@@ -1268,6 +1268,149 @@ fn post_tool_codex_stderr_hint() {
     empty(&o);
 }
 
+/// Сессия входов хука Codex 0.174 из фикстур `fixtures/codex-0.174/`.
+const CODEX_0174_SESSION: &str = "019af2c1-0000-7000-8000-0000000000c2";
+
+/// Вход хука Codex 0.174 из фикстуры `tests/fixtures/codex-0.174/<name>` (форма входа и строк
+/// журнала — по исходникам тега `rust-v0.174.0`: `PostToolUseCommandInput`,
+/// `ExecCommandToolOutput::post_tool_use_response` — `tool_response` только строка вывода):
+/// журнал сессии `transcript.jsonl` того же каталога — копией в проект, `transcript_path` и
+/// `cwd` — пути проекта.
+fn codex_0174_ev(p: &Proj, name: &str) -> Value {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/codex-0.174");
+    let t = p.repo.join("t.jsonl");
+    std::fs::copy(dir.join("transcript.jsonl"), &t).unwrap();
+    let mut v: Value = serde_json::from_slice(&std::fs::read(dir.join(name)).unwrap()).unwrap();
+    v["transcript_path"] = json!(t);
+    v["cwd"] = json!(p.repo);
+    v
+}
+
+/// M8.10 §17.6в п. 1: у Codex 0.174 `tool_response` Bash — строка вывода без кода; код 126 — из
+/// журнала сессии: ошибка по выводу — подсказка `error_regex` из кэша (сервер выключен), событие
+/// `error` и `cmd {ok: false}`.
+#[test]
+fn post_tool_codex_exit_code_output_is_error() {
+    let _g = serial();
+    let p = Proj::new("post-codex-0174", DEAD, "zam_x");
+    write_cache(&p, DEAD);
+    let ev = codex_0174_ev(&p, "post-tool-bash-fail.json");
+    assert!(ev["tool_response"].is_string(), "{ev}");
+    let (o, _) = p.hook_content(DEAD, "post-tool", "codex", ev.to_string().as_bytes());
+    let c = context(&o, "PostToolUse");
+    assert!(
+        c.contains("ZeroAIMemory: эта ошибка уже разбиралась: CRLF в shebang [gotcha·th] i:E3"),
+        "{c}"
+    );
+    let e = events(&p, CODEX_0174_SESSION);
+    assert_eq!(e.len(), 2, "{e:?}");
+    assert_eq!(
+        (e[0]["ev"].as_str(), e[0]["tool"].as_str()),
+        (Some("error"), Some("Bash"))
+    );
+    assert!(
+        e[0]["text"].as_str().unwrap().contains("bad interpreter"),
+        "{e:?}"
+    );
+    assert_eq!(
+        (
+            e[1]["ev"].as_str(),
+            e[1]["exe"].as_str(),
+            e[1]["ok"].as_bool()
+        ),
+        (Some("cmd"), Some("deploy.sh"), Some(false))
+    );
+}
+
+/// M8.10 §17.6в п. 1: код 0 в журнале Codex 0.174 — успех, хотя в выводе есть текст
+/// `error_regex` («bad interpreter»): тишина и `cmd {ok: true}`.
+#[test]
+fn post_tool_codex_exit_zero_ok() {
+    let _g = serial();
+    let p = Proj::new("post-codex-0174-ok", DEAD, "zam_x");
+    write_cache(&p, DEAD);
+    let ev = codex_0174_ev(&p, "post-tool-bash-ok.json");
+    assert!(
+        ev["tool_response"]
+            .as_str()
+            .unwrap()
+            .contains("bad interpreter"),
+        "{ev}"
+    );
+    empty(
+        &p.hook_content(DEAD, "post-tool", "codex", ev.to_string().as_bytes())
+            .0,
+    );
+    let e = events(&p, CODEX_0174_SESSION);
+    assert_eq!(e.len(), 1, "{e:?}");
+    assert_eq!(
+        (
+            e[0]["ev"].as_str(),
+            e[0]["exe"].as_str(),
+            e[0]["ok"].as_bool()
+        ),
+        (Some("cmd"), Some("make"), Some(true))
+    );
+}
+
+/// M8.10 §17.6в п. 1, рецензия B Important 1: строки команды с `tool_use_id` нет в журнале Codex
+/// (и после повтора) — команда успешна, как прежде; промахи сессии считаются в
+/// `cache/codexexit-<сессия>.json`, на третьем подряд — одна строка `hooks.log` за сессию «код
+/// выхода Codex не находится в журнале сессии …», четвёртый промах строки не добавляет.
+#[test]
+fn post_tool_codex_exit_code_missing_logged() {
+    let _g = serial();
+    let p = Proj::new("post-codex-0174-missing", DEAD, "zam_x");
+    write_cache(&p, DEAD);
+    let ids: Vec<String> = (1..=4)
+        .map(|i| format!("exec-00000000-0000-4000-8000-00000000000{i}"))
+        .collect();
+    for id in &ids {
+        let mut ev = codex_0174_ev(&p, "post-tool-bash-fail.json");
+        ev["tool_use_id"] = json!(id);
+        empty(
+            &p.hook_content(DEAD, "post-tool", "codex", ev.to_string().as_bytes())
+                .0,
+        );
+    }
+    let log = p.log();
+    let lines: Vec<&str> = log
+        .lines()
+        .filter(|l| l.contains("код выхода Codex"))
+        .collect();
+    assert_eq!(lines.len(), 1, "{log}");
+    assert!(
+        lines[0].contains(&format!(
+            "код выхода Codex не находится в журнале сессии (промахов подряд: 3, последний \
+             tool_use_id {}; всего промахов 3, найден 0) — дальше без повтора и без окна 4 МБ, \
+             команды без кода считаются успешными; счёт — ",
+            ids[2]
+        )),
+        "{log}"
+    );
+    let file = std::fs::read_dir(p.cache())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|f| {
+            f.file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with("codexexit-"))
+        })
+        .expect("codexexit-<сессия>.json");
+    let c: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(
+        (&c["misses"], &c["missed"], &c["found"], &c["noted"]),
+        (&json!(4), &json!(4), &json!(0), &json!(true)),
+        "{c}"
+    );
+    let e = events(&p, CODEX_0174_SESSION);
+    assert_eq!(e.len(), 4, "{e:?}");
+    assert!(
+        e.iter()
+            .all(|e| e["ev"].as_str() == Some("cmd") && e["ok"].as_bool() == Some(true)),
+        "{e:?}"
+    );
+}
+
 /// `checkpoint`: напоминание одно за сессию и только после правок без записи в память;
 /// `stop_hook_active` — тишина; запись через `zam` в сессии хуков снимает напоминание.
 #[test]
@@ -3174,7 +3317,8 @@ fn session_start_flushes_before_file_refs() {
 
 /// §9.3: пара «ошибка → исправление» и правки — единственное напоминание `Stop` содержит
 /// «запиши gotcha/failure с триггерами: error_regex — после ошибки «…», command_regex на `<exe>`
-/// — предупредит до команды» (M8.7 §4.3), второго на ту же пару нет.
+/// вместе с подкомандой, скриптом или ключом (…) — предупредит до команды» (M8.7 §4.3, M8.10
+/// §17.6в п. 4), второго на ту же пару нет.
 #[test]
 fn checkpoint_reminds_fix_once() {
     let _g = serial();
@@ -3200,7 +3344,10 @@ fn checkpoint_reminds_fix_once() {
         .unwrap_or_else(|| panic!("нет строки пары: {r}"));
     assert!(
         line.contains("cannot find value")
-            && line.contains("command_regex на `cargo` — предупредит до команды")
+            && line.contains(
+                "command_regex на `cargo` вместе с подкомандой, скриптом или ключом \
+                 (`python\\s+build_docx\\.py`, не голое имя) — предупредит до команды"
+            )
             && line.contains("(правки: src/a.rs)"),
         "{line}"
     );
@@ -6578,8 +6725,9 @@ fn old_server_three_attempts_then_queue() {
 
 /// M7.6 §9.4 п. 1: сервер с маршрутом, у которого сессии нет (404 `…/session-not-found`), — не
 /// больше 10 попыток `PUT`, затем снимок ждёт в очереди без попыток («сессии нет на сервере —
-/// снимок не отправлен» — один раз); счётчик старого сервера не растёт; исчерпанную очередь
-/// не шлёт и `session-start` другой сессии.
+/// снимок не отправлен» — один раз; M8.10 §7 п. 1: строка цельная — «попытка 10 из 10)» без
+/// лишних пробелов); счётчик старого сервера не растёт; исчерпанную очередь не шлёт и
+/// `session-start` другой сессии.
 #[test]
 fn snapshot_missing_session_attempts_limit() {
     let _g = serial();
@@ -6609,6 +6757,12 @@ fn snapshot_missing_session_attempts_limit() {
         "{log}"
     );
     assert!(log.contains("попытка 9 из 10"), "{log}");
+    let line = log
+        .lines()
+        .find(|l| l.contains("сессии нет на сервере — снимок не отправлен"))
+        .unwrap_or_else(|| panic!("{log}"));
+    assert!(line.contains("попытка 10 из 10)"), "{line}");
+    assert!(!line.contains("  "), "двойной пробел: {line}");
     assert!(!log.contains("старый сервер"), "{log}");
     let n = puts(&seen).len();
     let tb = transcript_path(&p, "ms-2");
@@ -6677,13 +6831,24 @@ fn end_stub(patch: u16) -> (String, common::Seen) {
     ))
 }
 
-/// `PATCH /sessions/<id>`, принятые заглушкой: id сессий по порядку.
+/// `PATCH /sessions/<id> {ended: true, at?}`, принятые заглушкой: id сессий по порядку.
 fn ended_patches(seen: &common::Seen) -> Vec<String> {
     seen.lock()
         .unwrap()
         .iter()
-        .filter(|(m, _, b)| m == "PATCH" && b == &json!({"ended": true}))
+        .filter(|(m, _, b)| m == "PATCH" && b["ended"] == true)
         .filter_map(|(_, p, _)| p.strip_prefix("/api/v1/sessions/").map(str::to_string))
+        .collect()
+}
+
+/// Тела `PATCH /sessions/<session>`, принятые заглушкой, по порядку.
+fn patch_bodies(seen: &common::Seen, session: &str) -> Vec<Value> {
+    let path = format!("/api/v1/sessions/{session}");
+    seen.lock()
+        .unwrap()
+        .iter()
+        .filter(|(m, p, _)| m == "PATCH" && *p == path)
+        .map(|(_, _, b)| b.clone())
         .collect()
 }
 
@@ -6797,6 +6962,62 @@ fn ended_mark_dropped_on_4xx() {
             p.log()
         );
     }
+}
+
+/// M8.10 §7 п. 2: метка отложенного конца уходит с моментом конца `at` — RFC 3339 из метки
+/// (`EndMark.at`), а не момент старта; старый сервер (`deny_unknown_fields`) отвечает на поле 400 —
+/// тот же запрос повторяется без `at`, метка снимается. Сервер с полем — один запрос с `at`.
+#[test]
+fn flush_end_marks_sends_at_and_retries_without() {
+    let _g = serial();
+    // старый сервер: `at` — неизвестное поле, 400; без него — 204
+    let (old, seen_old) = common::stub_body(std::sync::Arc::new(
+        |m: &str, path: &str, _: usize, b: &Value| {
+            if m == "PATCH" && path.starts_with("/api/v1/sessions/") {
+                if b.get("at").is_some() {
+                    let body = r#"{"status":400,"title":"Bad Request"}"#.to_string();
+                    (400, body, Duration::ZERO)
+                } else {
+                    (204, String::new(), Duration::ZERO)
+                }
+            } else if path == "/api/v1/recall" {
+                (200, r#"{"text":"D"}"#.to_string(), Duration::ZERO)
+            } else {
+                (200, "{}".to_string(), Duration::ZERO)
+            }
+        },
+    ));
+    let p = Proj::new("end-at", &old, "zam_x");
+    project_hooks(&p, "session_snapshot = false");
+    put_end_mark(&p, "m-at", 60);
+    let mark = snap_file(&p, "endq", "m-at").unwrap_or_else(|| panic!("нет метки: {}", p.log()));
+    let want = |m: &Value| {
+        let secs = i64::try_from(m["at"].as_u64().unwrap() / 1000).unwrap();
+        zam_core::time::rfc3339_from_secs(secs)
+    };
+    let at = want(&mark);
+    let ss = p.ev("SessionStart", "m-next", json!({"source": "startup"}));
+    context(&hook_to(&p, &old, "session-start", &ss), "SessionStart");
+    assert_eq!(
+        patch_bodies(&seen_old, "m-at"),
+        [json!({"ended": true, "at": at}), json!({"ended": true})],
+        "{}",
+        p.log()
+    );
+    assert!(snap_file(&p, "endq", "m-at").is_none(), "{}", p.log());
+    // сервер с полем: один запрос с моментом из метки
+    let (new, seen_new) = end_stub(204);
+    put_end_mark(&p, "m-at2", 60);
+    let at2 = want(&snap_file(&p, "endq", "m-at2").expect("метка"));
+    let ss = p.ev("SessionStart", "m-next2", json!({"source": "startup"}));
+    context(&hook_to(&p, &new, "session-start", &ss), "SessionStart");
+    assert_eq!(
+        patch_bodies(&seen_new, "m-at2"),
+        [json!({"ended": true, "at": at2})],
+        "{}",
+        p.log()
+    );
+    assert!(snap_file(&p, "endq", "m-at2").is_none(), "{}", p.log());
 }
 
 /// §8а: `hooks.session_snapshot = false` — журнал агента не открывается: нет `snapst-*`,
@@ -8547,7 +8768,9 @@ fn kimi_hooks_silent_in_project_without_memory() {
 /// (`PostToolUseFailure` с объектом ошибки Kimi) — не на stdout своих хуков, а первым текстом
 /// следующего `prompt` (простой текст, не JSON; дайджест — первым), без повтора во втором;
 /// учёт локального вывода `pre-tool` — при выдаче; напоминание `Stop` — блок Kimi
-/// (`permissionDecision: deny`).
+/// (`permissionDecision: deny`). M8.10 §4.1: строка `pre-tool` о записи, уже выданной дайджестом
+/// (`i:` ловушки LF), не повторяется; §4.2: подсказка к ошибке просится с `defer`, её
+/// подтверждение уходит с запросом `prompt` и снимается ответом сервера.
 #[test]
 fn kimi_deferred_output_comes_with_next_prompt() {
     let _g = serial();
@@ -8560,9 +8783,16 @@ fn kimi_deferred_output_comes_with_next_prompt() {
         "solution",
         &["file_glob:**/*.sh"],
     );
+    // не ловушки — не в дайджесте: их строки приходят из очереди
+    let dep = p.insight(
+        "deploy.sh — только через make",
+        "discovery",
+        "solution",
+        &["file_glob:deploy.sh"],
+    );
     let crlf = p.insight(
         "CRLF в shebang",
-        "failure",
+        "discovery",
         "global",
         &["error_regex:bad interpreter"],
     );
@@ -8625,15 +8855,26 @@ fn kimi_deferred_output_comes_with_next_prompt() {
             .unwrap_or_else(|| panic!("нет «{needle}»: {text}"))
     };
     let digest = at(&format!("Скрипты — только LF [gotcha·hyp] i:{lf}"));
-    let pre = at("для **/*.sh:");
+    let pre = at(&format!(
+        "для deploy.sh: deploy.sh — только через make [discovery·hyp] i:{dep}"
+    ));
     let err = at(&format!(
-        "эта ошибка уже разбиралась: CRLF в shebang [failure·hyp] i:{crlf}"
+        "эта ошибка уже разбиралась: CRLF в shebang [discovery·hyp] i:{crlf}"
     ));
     assert!(
         digest < pre && pre < err,
         "порядок: дайджест, pre-tool, ошибка: {text}"
     );
+    // M8.10 §4.1: ловушка LF уже выдана дайджестом — строка триггера о ней не повторяется
+    assert!(!text.contains("для **/*.sh:"), "{text}");
+    assert_eq!(text.matches(&format!("i:{lf}")).count(), 1, "{text}");
     assert!(defer().is_none(), "выданное снято с очереди");
+    // M8.10 §4.2: подтверждение показа ушло с этим же запросом и снято ответом сервера
+    assert!(
+        p.session_file("defer-ack", s, ".json").is_none(),
+        "{}",
+        p.log()
+    );
     let t = p.session(s)["tokens"].clone();
     assert_eq!(t["pre_tool"]["calls"], 1, "учёт pre-tool — по выдаче: {t}");
     let o = hook_kimi(&p, "prompt", &prompt("Ещё раз"), &kimi);
@@ -9093,7 +9334,9 @@ fn prompt_old_agent_timeout_no_deep_and_digest_line() {
 /// M8.4: место справки — `output_limit` запроса `deep` (сервер укладывает справку в него): у
 /// Claude Code — весь канал (9000 символов); у Kimi Code — канал без отложенного вывода и
 /// разделителя, отложенному (дайджест старта) — не больше 7500 − 4500 байт, а старт сессии с
-/// препроцессингом в кэше просит сервер уложить дайджест в 3000 байт.
+/// препроцессингом в кэше просит сервер уложить дайджест ровно в 3000 байт: журнала изменений в
+/// проекте нет — места строки буфера нет (M8.10 §17.3, §17.6в п. 3; рецензия T13а, Minor 1 —
+/// равенство вместо диапазона).
 #[test]
 fn prompt_deep_room_in_output_limit() {
     let _g = serial();
@@ -9138,10 +9381,9 @@ fn prompt_deep_room_in_output_limit() {
         .find(|(m, p, b)| m == "POST" && p == "/api/v1/recall" && b["event"] == "session_start")
         .map(|(_, _, b)| b.clone())
         .unwrap();
-    assert_eq!(
-        start["output_limit"],
-        json!({"unit": "bytes", "max": 7500 - 4500})
-    );
+    assert_eq!(start["output_limit"]["unit"], "bytes", "{start}");
+    let note_room = 7500 - 4500 - start["output_limit"]["max"].as_u64().unwrap() as usize;
+    assert_eq!(note_room, 0, "{start}");
     let text = json!([{"type": "text", "text": "почему квазар светит так ярко"}]);
     let pr = ev("UserPromptSubmit", json!({ "prompt": text }));
     let o = ok(&hook_kimi(&k, "prompt", &pr, &kimi));

@@ -24,12 +24,16 @@
 //! кэш [`extract_cached`] или разбор, [`put_extract`], [`replace_attachment_chunks`] (нарезка
 //! единиц, сканер секретов, `done`). Новая нарезка ставит `upsert` ради точек — его выполняет
 //! воркер векторного индекса по [`attachment_chunks_for_index`]. Неудача — `failed` с причиной
-//! ([`error_code`]); повтор — reindex ([`reindex_docs`]). Отпечаток нарезки вложений
-//! ([`rechunk_docs_if_stale`], `meta.chunker_attachments`) включает [`EXTRACTOR_VERSION`]: при
-//! расхождении документы снова `pending` (кэш той же версии — без разбора).
+//! ([`error_code`]); повтор — reindex ([`reindex_docs`]), подъём срока разбора
+//! ([`sync_docs_timeout`]) и «Разобрать снова» ([`retry_docs`], M8.10 §5). Отпечаток нарезки
+//! вложений ([`rechunk_docs_if_stale`], `meta.chunker_attachments`) включает
+//! [`EXTRACTOR_VERSION`]: при расхождении документы снова `pending` (кэш той же версии — без
+//! разбора).
 //!
 //! Типы извлечения — из `zam-docs` ([`Extracted`], [`Unit`], [`Locator`], [`DocKind`]);
 //! [`ExtractState`] — состояние строки базы, поэтому здесь.
+
+use std::collections::{BTreeMap, HashSet};
 
 use jiff::Timestamp;
 use rusqlite::types::{FromSql, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
@@ -387,8 +391,33 @@ pub struct AttachmentDoc {
     pub extract_error: Option<String>,
     /// Есть страницы без текстового слоя (OCR — вне M5).
     pub ocr_needed: bool,
+    /// Разобран не полностью: не уложился в срок (`done` без годной строки кэша текущей версии
+    /// извлечения — частичный по сроку итог не кэшируется, [`put_extract`]; M8.10 §5.3).
+    pub extract_partial: bool,
     #[serde(serialize_with = "crate::time::ser_ts")]
     pub created_at: Timestamp,
+}
+
+/// Условие SQL «документ `d` разобран не полностью по сроку»: `done`, а строки кэша текущей
+/// версии извлечения без `truncated: timeout_ms` нет (частичный итог не кэшируется; прежние
+/// версии кэшировали и такой). Обрезанные лимитом (`truncated: max_chars` …) строку имеют:
+/// отпечаток лимитов не сверяется ([`stale_done_sql`] с `NULL`).
+fn partial_sql() -> String {
+    stale_done_sql(&EXTRACTOR_VERSION.to_string(), "NULL")
+}
+
+/// Условие SQL «документ `d` — `done` без годной строки кэша» версии извлечения `version` при
+/// отпечатке лимитов `fp` (выражения SQL: литерал или `?N`; [`fresh_row_sql`]). Общее у
+/// частичного по сроку ([`partial_sql`]) и устаревшего при других лимитах
+/// ([`repend_stale_docs`]).
+fn stale_done_sql(version: &str, fp: &str) -> String {
+    format!(
+        "(d.extract_state = 'done'
+          AND NOT EXISTS (SELECT 1 FROM blob_extract x
+                          WHERE x.blob_sha256 = d.blob_sha256
+                            AND x.extractor_version = {version} AND {}))",
+        fresh_row_sql(fp)
+    )
 }
 
 /// Имя вида документа для `blob_extract.kind`.
@@ -426,9 +455,10 @@ pub(crate) fn enqueue_doc(c: &Connection, id: Id, op: JobOp, now: &str) -> Resul
     )
 }
 
-/// Повторное извлечение документа `id` (разностная перепроверка секретов, [`crate::secrets_delta`]).
-/// Сначала сохранённые чанки документа маскируются **на месте** текущими правилами (`text`,
-/// `heading_path`, `context_prefix`, `text_hash`, `embed_key`; FTS — триггером `chunks_au`):
+/// Повторное извлечение документа `id` (разностная перепроверка секретов,
+/// [`crate::secrets_delta`]). Сначала сохранённые чанки документа маскируются **на месте**
+/// текущими правилами (`text`, `heading_path`, `context_prefix`, `text_hash`, `embed_key`; FTS —
+/// триггером `chunks_au`):
 /// значение уходит из `chunks` и FTS сразу, даже если повторное извлечение не удастся. Затем —
 /// `extract_state = 'pending'` и задание извлечения у живого, как в [`rechunk_docs_if_stale`]:
 /// извлечение из кэша `blob_extract` лишь уточнит границы чанков. `false` — документ не в `done`
@@ -755,15 +785,16 @@ pub(crate) fn mark_job_failed(c: &Connection, id: Id) -> Result<(), StoreError> 
 /// Живые документы вложений узла `node` (по времени привязки).
 pub async fn list_attachments(db: &Db, node: Id) -> Result<Vec<AttachmentDoc>, StoreError> {
     db.read(move |c| {
-        let mut st = c.prepare_cached(
+        let mut st = c.prepare_cached(&format!(
             "SELECT d.id, d.node_id, d.blob_sha256, d.filename, d.mime, coalesce(a.size, 0),
-                    d.extract_state, d.extract_error, d.ocr_needed, d.created_at
+                    d.extract_state, d.extract_error, d.ocr_needed, d.created_at, {}
              FROM attachment_docs d
              LEFT JOIN attachments a ON a.node_id = d.node_id AND a.blob_sha256 = d.blob_sha256
                                     AND a.filename = d.filename
              WHERE d.node_id = ?1 AND d.deleted_at IS NULL
              ORDER BY d.created_at, d.filename",
-        )?;
+            partial_sql()
+        ))?;
         let rows = st.query_map([node], |r| {
             Ok(AttachmentDoc {
                 id: r.get(0)?,
@@ -776,6 +807,7 @@ pub async fn list_attachments(db: &Db, node: Id) -> Result<Vec<AttachmentDoc>, S
                 extract_error: r.get(7)?,
                 ocr_needed: r.get(8)?,
                 created_at: ts_at(r, 9)?,
+                extract_partial: r.get(10)?,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -977,14 +1009,14 @@ pub async fn put_extract(
 /// Предупреждение частичного по сроку разбора (`zam_docs`: `truncated: timeout_ms`).
 const TRUNCATED_TIMEOUT: &str = "truncated: timeout_ms";
 
-/// Условие SQL «строка кэша `x` годна документу при отпечатке лимитов `?{fp}`» (NULL —
-/// отпечаток неизвестен: лимиты не сверяются): не частичная по сроку и, если обрезана лимитом,
-/// получена при тех же лимитах. Вид не сверяется (его сверяет [`cached_extract`] по
-/// `src_kind`): здесь — решение «извлечь ли документ заново» при reindex.
-fn fresh_row_sql(fp: usize) -> String {
+/// Условие SQL «строка кэша `x` годна документу при отпечатке лимитов `fp`» (выражение SQL:
+/// `?N` или литерал; NULL — отпечаток неизвестен: лимиты не сверяются): не частичная по сроку
+/// и, если обрезана лимитом, получена при тех же лимитах. Вид не сверяется (его сверяет
+/// [`cached_extract`] по `src_kind`): здесь — решение «извлечь ли документ заново».
+fn fresh_row_sql(fp: &str) -> String {
     format!(
         "x.warnings NOT LIKE '%{TRUNCATED_TIMEOUT}%'
-         AND (?{fp} IS NULL OR x.warnings NOT LIKE '%\"truncated:%' OR x.limits_fp = ?{fp})"
+         AND ({fp} IS NULL OR x.warnings NOT LIKE '%\"truncated:%' OR x.limits_fp = {fp})"
     )
 }
 
@@ -1748,16 +1780,13 @@ fn repend_stale_docs(
          WHERE d.deleted_at IS NULL
            AND d.node_id IN (SELECT id FROM nodes
                              WHERE deleted_at IS NULL AND (?1 IS NULL OR space_id = ?1))
-           AND ((d.extract_state = 'done'
-                 AND NOT EXISTS (SELECT 1 FROM blob_extract x
-                                 WHERE x.blob_sha256 = d.blob_sha256
-                                   AND x.extractor_version = ?2 AND {}))
+           AND ({}
                 OR (d.extract_state = 'failed' AND d.extract_error = ?4 AND ?5 IS NOT NULL
                     AND (SELECT a.size FROM attachments a
                          WHERE a.node_id = d.node_id AND a.blob_sha256 = d.blob_sha256
                            AND a.filename = d.filename) <= ?5))
          RETURNING id",
-        fresh_row_sql(3)
+        stale_done_sql("?2", "?3")
     );
     let ids = tx
         .prepare_cached(&sql)?
@@ -1834,25 +1863,295 @@ pub async fn has_failed_with(db: &Db, code: &str) -> Result<bool, StoreError> {
     .await
 }
 
+/// Документ `id` снова в очереди на разбор: задание извлечения; прежние неудавшиеся задания
+/// документа снимаются — строка «Неудавшиеся задания» уходит, документ ждёт разбора
+/// **[решение исполнителя M8.10]** (§5.3). Состояние `pending` ставит вызывающий.
+fn queue_reparse(tx: &Connection, id: Id, now: &str) -> Result<(), StoreError> {
+    tx.prepare_cached(
+        "DELETE FROM index_jobs
+         WHERE target_kind = 'attachment' AND target_id = ?1 AND state = 'failed'",
+    )?
+    .execute([id])?;
+    enqueue_doc(tx, id, JobOp::Upsert, now)
+}
+
+/// Живые документы по условию `cond` (SQL над `d`, параметры `params`) — снова `pending`, с
+/// заданием ([`queue_reparse`]). Общее у [`requeue_failed_with`] и [`sync_docs_timeout`].
+fn requeue_docs_where(
+    tx: &Connection,
+    cond: &str,
+    params: impl rusqlite::Params,
+) -> Result<Vec<Id>, StoreError> {
+    let ids: Vec<Id> = tx
+        .prepare_cached(&format!(
+            "UPDATE attachment_docs AS d SET extract_state = 'pending', extract_error = NULL
+             WHERE d.deleted_at IS NULL
+               AND d.node_id IN (SELECT id FROM nodes WHERE deleted_at IS NULL)
+               AND ({cond})
+             RETURNING id"
+        ))?
+        .query_map(params, |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    let now = fmt_ts(crate::time::now());
+    for id in &ids {
+        queue_reparse(tx, *id, &now)?;
+    }
+    Ok(ids)
+}
+
 /// Живые документы `failed` с кодом причины `code` — снова `pending` с заданием (причина
-/// устранена: например, pdfium теперь загружается). Возвращает их число.
+/// устранена: например, pdfium теперь загружается; [`requeue_docs_where`]). Возвращает их
+/// число.
 pub async fn requeue_failed_with(db: &Db, code: &str) -> Result<u64, StoreError> {
     let like = format!("{code}%");
     db.write(move |tx| {
-        let now = fmt_ts(crate::time::now());
-        let ids: Vec<Id> = tx
-            .prepare_cached(
-                "UPDATE attachment_docs SET extract_state = 'pending', extract_error = NULL
-                 WHERE extract_state = 'failed' AND deleted_at IS NULL AND extract_error LIKE ?1
-                   AND node_id IN (SELECT id FROM nodes WHERE deleted_at IS NULL)
-                 RETURNING id",
-            )?
-            .query_map([like], |r| r.get(0))?
-            .collect::<Result<_, _>>()?;
-        for id in &ids {
-            enqueue_doc(tx, *id, JobOp::Upsert, &now)?;
+        let cond = "d.extract_state = 'failed' AND d.extract_error LIKE ?1";
+        Ok(requeue_docs_where(tx, cond, [like])?.len() as u64)
+    })
+    .await
+}
+
+/// Ключ `meta`: срок разбора `[docs] timeout_ms`, с которым работал конвейер документов этой
+/// базы ([`sync_docs_timeout`], M8.10 §5.1).
+pub const DOCS_TIMEOUT_KEY: &str = "docs_timeout_ms";
+
+/// Запуск конвейера документов (первое открытие базы): срок разбора `timeout_ms` больше
+/// записанного в `meta.docs_timeout_ms` — живые документы `failed: parse_timeout` и разобранные
+/// не полностью по сроку ([`partial_sql`]) снова `pending` с заданием, их неудавшиеся задания
+/// сняты ([`requeue_docs_where`]); обрезанные лимитами (`max_chars` …) и `too_large` не
+/// трогаются. Затем срок записывается; меньший или равный — только записывается. Ключа нет
+/// (база до 0.0.35) — записанным считается 0 **[решение исполнителя M8.10]**: первый старт сам
+/// переразберёт упавшее при прежнем сроке.
+/// Возвращает число документов.
+pub async fn sync_docs_timeout(db: &Db, timeout_ms: u64) -> Result<u64, StoreError> {
+    db.write(move |tx| {
+        let stored: u64 = tx
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                [DOCS_TIMEOUT_KEY],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let mut ids: Vec<Id> = Vec::new();
+        if timeout_ms > stored {
+            let cond = format!(
+                "(d.extract_state = 'failed' AND d.extract_error LIKE ?1) OR {}",
+                partial_sql()
+            );
+            ids = requeue_docs_where(tx, &cond, [format!("{PARSE_TIMEOUT}%")])?;
         }
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+            params![DOCS_TIMEOUT_KEY, timeout_ms.to_string()],
+        )?;
         Ok(ids.len() as u64)
+    })
+    .await
+}
+
+/// Причина `failed`: срок разбора истёк без частичного итога на последней попытке.
+const PARSE_TIMEOUT: &str = "parse_timeout";
+
+/// Ключи `by_reason` отчёта «Разобрать снова» ([`RetryReport`], M8.10 §5.3): сбои процесса,
+/// вернувшийся файл, частичный по сроку итог (`partial`) и — только по `ids` — ошибка разбора и
+/// неподдерживаемый вид.
+pub const RETRY_REASONS: [&str; 7] = [
+    PARSE_TIMEOUT,
+    "parse_crash",
+    "parse_oom",
+    BLOB_MISSING,
+    "partial",
+    "parse_error",
+    "unsupported",
+];
+
+/// Итог «Разобрать снова» ([`retry_docs`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetryReport {
+    /// Документов снова `pending` с заданием.
+    pub queued: u64,
+    /// Поставленных по причине: все ключи [`RETRY_REASONS`] (без поставленных — 0).
+    pub by_reason: BTreeMap<&'static str, u64>,
+    /// Не поставленные из `ids`: `(id, причина)` — `not_found` (нет в пространстве, скрыт,
+    /// чужой или неизвестный), `too_large` (повтор не поможет), `blob_missing` (файла всё ещё
+    /// нет), `pending` (уже в очереди), `done` (разобран полностью), иначе — код `failed`
+    /// (`pdfium_unavailable`, `index_failed`).
+    pub skipped: Vec<(Id, String)>,
+}
+
+impl Default for RetryReport {
+    fn default() -> Self {
+        RetryReport {
+            queued: 0,
+            by_reason: RETRY_REASONS.iter().map(|r| (*r, 0)).collect(),
+            skipped: Vec::new(),
+        }
+    }
+}
+
+/// Причина повтора документа (ключ [`RETRY_REASONS`]) или почему он не повторяется.
+/// `by_id` — документ назван явно (повторяются ещё `parse_error` и `unsupported`), `file_back` —
+/// файл блоба на диске (для `blob_missing`), `partial` — [`partial_sql`].
+fn retry_reason(
+    state: ExtractState,
+    error: Option<&str>,
+    partial: bool,
+    by_id: bool,
+    file_back: bool,
+) -> Result<&'static str, String> {
+    let reason = |code: &str| RETRY_REASONS.iter().copied().find(|r| *r == code);
+    match state {
+        ExtractState::Pending => Err("pending".into()),
+        ExtractState::Done if partial => Ok("partial"),
+        ExtractState::Done => Err("done".into()),
+        ExtractState::Unsupported if by_id => Ok("unsupported"),
+        ExtractState::Unsupported => Err("unsupported".into()),
+        ExtractState::Failed => {
+            let code = error_code(error.unwrap_or(""));
+            match code {
+                PARSE_TIMEOUT | "parse_crash" | "parse_oom" => {
+                    Ok(reason(code).unwrap_or(PARSE_TIMEOUT))
+                }
+                BLOB_MISSING if file_back => Ok(BLOB_MISSING),
+                "parse_error" if by_id => Ok("parse_error"),
+                "" => Err("failed".into()),
+                other => Err(other.to_string()),
+            }
+        }
+    }
+}
+
+/// «Разобрать снова» (M8.10 §5.3): живые документы пространства `space` снова `pending` с
+/// заданием. Без `ids` — `failed` со сбоем процесса (`parse_timeout`, `parse_crash`,
+/// `parse_oom`), `blob_missing`, если файл вернулся в хранилище `blobs`, и разобранные не
+/// полностью по сроку. С `ids` — эти документы, а также `parse_error` и `unsupported`: строка
+/// кэша неудачи их блоба снимается (как в [`reindex_docs`]). `too_large` не повторяется
+/// никогда; чужие, неизвестные и прочие — в `skipped`. Прежние неудавшиеся задания
+/// поставленного документа снимаются: строка «Неудавшиеся задания» уходит, документ — в очереди
+/// **[решение исполнителя M8.10]**. Повтор идемпотентен: поставленные уже `pending` и второй раз
+/// не ставятся (по `ids` — `skipped: pending`).
+pub async fn retry_docs(
+    db: &Db,
+    blobs: &crate::BlobStore,
+    space: Id,
+    ids: Option<&[Id]>,
+) -> Result<RetryReport, StoreError> {
+    let mut wanted: Vec<Id> = Vec::new();
+    if let Some(ids) = ids {
+        let mut seen = HashSet::new();
+        wanted = ids.iter().copied().filter(|id| seen.insert(*id)).collect();
+    }
+    // файлы `blob_missing` пространства — до транзакции (чтение диска не держит писателя)
+    let missing: Vec<String> = db
+        .read(move |c| {
+            Ok(c.prepare_cached(
+                "SELECT DISTINCT d.blob_sha256 FROM attachment_docs d
+                 JOIN nodes n ON n.id = d.node_id
+                 WHERE n.space_id = ?1 AND d.deleted_at IS NULL AND n.deleted_at IS NULL
+                   AND d.extract_state = 'failed' AND d.extract_error = ?2",
+            )?
+            .query_map(params![space, BLOB_MISSING], |r| r.get(0))?
+            .collect::<Result<_, _>>()?)
+        })
+        .await?;
+    let paths: Vec<(String, std::path::PathBuf)> = missing
+        .into_iter()
+        .map(|sha| {
+            let p = blobs.path_of(&sha);
+            (sha, p)
+        })
+        .collect();
+    let back: HashSet<String> = tokio::task::spawn_blocking(move || {
+        paths
+            .into_iter()
+            .filter(|(_, p)| p.is_file())
+            .map(|(sha, _)| sha)
+            .collect()
+    })
+    .await
+    .map_err(|e| std::io::Error::other(e.to_string()))?;
+    let by_id = ids.is_some();
+    db.write(move |tx| {
+        let now = fmt_ts(crate::time::now());
+        let partial = partial_sql();
+        // (id, состояние, причина, блоб, частичный, живой в пространстве)
+        type Row = (Id, ExtractState, Option<String>, String, bool, bool);
+        let read_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<Row> {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
+        };
+        let rows: Vec<Row> = if by_id {
+            let mut st = tx.prepare_cached(&format!(
+                "SELECT d.id, d.extract_state, d.extract_error, d.blob_sha256, {partial},
+                        n.space_id = ?2 AND d.deleted_at IS NULL AND n.deleted_at IS NULL
+                 FROM attachment_docs d JOIN nodes n ON n.id = d.node_id WHERE d.id = ?1"
+            ))?;
+            let mut out = Vec::with_capacity(wanted.len());
+            for id in &wanted {
+                // неизвестный (в том числе чужой: его документа в этой базе нет) — не живой
+                let row = st.query_row(params![id, space], read_row).optional()?;
+                out.push(row.unwrap_or((
+                    *id,
+                    ExtractState::Pending,
+                    None,
+                    String::new(),
+                    false,
+                    false,
+                )));
+            }
+            out
+        } else {
+            tx.prepare_cached(&format!(
+                "SELECT d.id, d.extract_state, d.extract_error, d.blob_sha256, {partial}, 1
+                 FROM attachment_docs d JOIN nodes n ON n.id = d.node_id
+                 WHERE n.space_id = ?1 AND d.deleted_at IS NULL AND n.deleted_at IS NULL
+                   AND (d.extract_state = 'failed' OR {partial})
+                 ORDER BY d.id"
+            ))?
+            .query_map(params![space], read_row)?
+            .collect::<Result<_, _>>()?
+        };
+        let mut report = RetryReport::default();
+        let mut requeue = tx.prepare_cached(
+            "UPDATE attachment_docs SET extract_state = 'pending', extract_error = NULL
+             WHERE id = ?1",
+        )?;
+        let mut drop_cached = tx.prepare_cached(&format!(
+            "DELETE FROM blob_extract
+             WHERE blob_sha256 = ?1 AND kind IN ('{KIND_FAILED}', '{KIND_UNSUPPORTED}')"
+        ))?;
+        for (id, state, error, sha, part, live) in rows {
+            if !live {
+                report.skipped.push((id, "not_found".into()));
+                continue;
+            }
+            let reason =
+                match retry_reason(state, error.as_deref(), part, by_id, back.contains(&sha)) {
+                    Ok(r) => r,
+                    Err(why) => {
+                        if by_id {
+                            report.skipped.push((id, why));
+                        }
+                        continue;
+                    }
+                };
+            if matches!(reason, "parse_error" | "unsupported") {
+                drop_cached.execute([&sha])?;
+            }
+            requeue.execute([id])?;
+            queue_reparse(tx, id, &now)?;
+            report.queued += 1;
+            *report.by_reason.entry(reason).or_insert(0) += 1;
+        }
+        Ok(report)
     })
     .await
 }
@@ -1930,6 +2229,72 @@ pub async fn rechunk_docs_if_stale(db: &Db) -> Result<u64, StoreError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// M8.10 §5.3: что повторяет «Разобрать снова» — без `ids` сбои процесса, вернувшийся файл и
+    /// частичный; по `ids` ещё `parse_error` и `unsupported`; `too_large` — никогда.
+    #[test]
+    fn retry_reason_matrix() {
+        use ExtractState::{Done, Failed, Pending, Unsupported};
+        let r = |st, err: Option<&str>, partial, by_id, back| {
+            retry_reason(st, err, partial, by_id, back)
+        };
+        for by_id in [false, true] {
+            assert_eq!(
+                r(Failed, Some("parse_timeout"), false, by_id, false),
+                Ok("parse_timeout")
+            );
+            assert_eq!(
+                r(Failed, Some("parse_crash"), false, by_id, false),
+                Ok("parse_crash")
+            );
+            assert_eq!(
+                r(Failed, Some("parse_oom"), false, by_id, false),
+                Ok("parse_oom")
+            );
+            assert_eq!(
+                r(Failed, Some("blob_missing"), false, by_id, true),
+                Ok("blob_missing")
+            );
+            assert_eq!(
+                r(Failed, Some("blob_missing"), false, by_id, false),
+                Err("blob_missing".into())
+            );
+            assert_eq!(r(Done, None, true, by_id, false), Ok("partial"));
+            assert_eq!(r(Done, None, false, by_id, false), Err("done".into()));
+            assert_eq!(r(Pending, None, false, by_id, false), Err("pending".into()));
+            assert_eq!(
+                r(Failed, Some("too_large"), false, by_id, true),
+                Err("too_large".into())
+            );
+            assert_eq!(
+                r(Failed, Some("pdfium_unavailable"), false, by_id, false),
+                Err("pdfium_unavailable".into())
+            );
+        }
+        assert_eq!(
+            r(
+                Failed,
+                Some("parse_error: xml (word/document.xml)"),
+                false,
+                true,
+                false
+            ),
+            Ok("parse_error")
+        );
+        assert_eq!(
+            r(Failed, Some("parse_error: xml"), false, false, false),
+            Err("parse_error".into())
+        );
+        assert_eq!(r(Unsupported, None, false, true, false), Ok("unsupported"));
+        assert_eq!(
+            r(Unsupported, None, false, false, false),
+            Err("unsupported".into())
+        );
+        assert_eq!(r(Failed, None, false, true, false), Err("failed".into()));
+        let d = RetryReport::default();
+        assert_eq!(d.by_reason.len(), RETRY_REASONS.len());
+        assert!(d.by_reason.values().all(|v| *v == 0));
+    }
 
     #[test]
     fn chunk_id_deterministic_and_distinct() {

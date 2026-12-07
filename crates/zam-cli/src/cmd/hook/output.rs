@@ -12,15 +12,96 @@
 //! берёт его как инструкцию сводки сжатия), [`Output::ContextNote`] — контекст и строка человеку
 //! (`systemMessage` Claude Code; у Codex и Kimi — только контекст).
 //!
+//! M8.10 §4.3 (Kimi Code ≥ порога): [`Output::ToolResult`] — замена результата инструмента
+//! `updatedToolOutput` (`PostToolUse`), [`Output::JsonContext`] — дайджест старта полем
+//! `additionalContext` JSON.
+//!
 //! Предел текста: Claude Code — [`CLAUDE_MAX_CHARS`] символов (запас к 10 000); Codex —
 //! около 2500 токенов (`additionalContextLimit`), поэтому [`CODEX_MAX_BYTES`] байт UTF-8: это
 //! ≈ 1900 токенов при оценке 4 байта на токен и ≈ 2500 при 3 байтах (код, пути, кириллица)
 //! **[решение исполнителя]**; Kimi Code — как у Codex ([`KIMI_MAX_BYTES`]: своего предела в
 //! документации нет, решение координатора M8). Длиннее — обрезка по последней целой строке и
 //! пометка.
+//!
+//! M8.10 §11, D50: действия «после вывода» ([`on_emitted`]) — то, что верно только когда вывод
+//! хука дошёл до агента (отметка «итог обновления показан»): выполняются после успешной записи
+//! stdout ([`emit_to`]) или записи в очередь Kimi Code ([`run_emitted`]); вывода нет или запись
+//! не удалась — отбрасываются ([`drop_emitted`]).
+use std::cell::RefCell;
+use std::io::Write;
+
 use serde_json::json;
 
 use super::Agent;
+
+/// Действие после вывода хука ([`on_emitted`]).
+type Emitted = Box<dyn FnOnce()>;
+
+thread_local! {
+    /// Действия после вывода, ждущие записи вывода. Свои у потока **[решение исполнителя
+    /// M8.10]**: вывод пишет поток хука, тот же, что строит его (`hook::run` → `handle`), а
+    /// модульные тесты параллельных потоков не видят чужих действий.
+    static EMITTED: RefCell<Vec<Emitted>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Выполнить `f` после того, как вывод хука записан (stdout или очередь Kimi Code), — не раньше
+/// (M8.10 §11, D50); вывод не записан — `f` не выполнится. Вызывать из потока хука.
+pub fn on_emitted(f: impl FnOnce() + 'static) {
+    EMITTED.with(|e| e.borrow_mut().push(Box::new(f)));
+}
+
+/// Вывод записан: выполнить действия [`on_emitted`] по порядку регистрации. Паника действия
+/// перехватывается, как паника хука (`hook::run`): вывод уже записан, и код выхода хука должен
+/// остаться 0 — иначе агент (Claude Code разбирает JSON только при коде 0) отбросил бы вывод;
+/// следующие действия выполняются, текст паники — в `on_panic` (вызывающий пишет его в
+/// `hooks.log`; правка рецензии T12, Minor 2).
+pub fn run_emitted(mut on_panic: impl FnMut(&str)) {
+    let fs = EMITTED.with(|e| std::mem::take(&mut *e.borrow_mut()));
+    for f in fs {
+        if let Err(p) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+            on_panic(&panic_text(p.as_ref()));
+        }
+    }
+}
+
+/// Текст паники (`&str` или `String`; иное — пусто), до 200 символов.
+pub fn panic_text(p: &(dyn std::any::Any + Send)) -> String {
+    p.downcast_ref::<&str>()
+        .map(|s| s.to_string())
+        .or_else(|| p.downcast_ref::<String>().cloned())
+        .unwrap_or_default()
+        .chars()
+        .take(200)
+        .collect()
+}
+
+/// Действий [`on_emitted`] не ждёт ни одно: инвариант начала хука (`hook::run`, `debug_assert`):
+/// действие, оставшееся от прошлого вывода того же потока, выполнилось бы после чужого вывода
+/// (рецензия A, T12 Minor 3).
+pub fn none_pending() -> bool {
+    EMITTED.with(|e| e.borrow().is_empty())
+}
+
+/// Вывода нет или он не записан: действия [`on_emitted`] отбросить.
+pub fn drop_emitted() {
+    EMITTED.with(|e| e.borrow_mut().clear());
+}
+
+/// Записать вывод `text` в `w` (stdout хука) и сбросить буфер: удалось — действия после вывода
+/// выполняются ([`run_emitted`]; паника действия — в `on_panic`), `true`; текст пуст или запись
+/// не удалась — действия отбрасываются ([`drop_emitted`]), `false`.
+pub fn emit_to(w: &mut impl Write, text: &str, on_panic: impl FnMut(&str)) -> bool {
+    let written = !text.is_empty()
+        && w.write_all(text.as_bytes())
+            .and_then(|()| w.flush())
+            .is_ok();
+    if written {
+        run_emitted(on_panic);
+    } else {
+        drop_emitted();
+    }
+    written
+}
 
 /// Предел текста для Claude Code, символов (§10.3).
 pub const CLAUDE_MAX_CHARS: usize = 9000;
@@ -57,6 +138,21 @@ pub enum Output {
     Plain {
         text: String,
     },
+    /// Замена результата инструмента для модели (Kimi Code ≥ порога, `PostToolUse` успеха, M8.10
+    /// §4.3): `{"hookSpecificOutput": {"hookEventName": "PostToolUse", "updatedToolOutput":
+    /// "<text>"}}`; `text` — прежний вывод, пустая строка и подсказки, без обрезки (бюджет
+    /// подсказок соблюдает вставка).
+    ToolResult {
+        text: String,
+    },
+    /// Контекст полем `additionalContext` JSON у любого агента (Kimi Code ≥ порога: дайджест
+    /// `SessionStart`, M8.10 §4.3; у Kimi [`Output::Context`] — простой текст):
+    /// `{"hookSpecificOutput": {"hookEventName": "<event>", "additionalContext": "<text>"}}`,
+    /// предел агента.
+    JsonContext {
+        event: String,
+        text: String,
+    },
 }
 
 impl Output {
@@ -81,6 +177,18 @@ impl Output {
         }
     }
 
+    /// Контекст `text` полем `additionalContext` ([`Output::JsonContext`]) или тишина, если текст
+    /// пуст.
+    pub fn json_context(event: &str, text: &str) -> Output {
+        if text.trim().is_empty() {
+            return Output::Empty;
+        }
+        Output::JsonContext {
+            event: event.to_string(),
+            text: text.trim_end().to_string(),
+        }
+    }
+
     /// Текст контекста (у [`Output::Context`] и [`Output::ContextNote`]).
     pub fn context_text(&self) -> Option<&str> {
         match self {
@@ -99,6 +207,18 @@ impl Output {
                 s.push('\n');
                 return s;
             }
+            Output::ToolResult { text } => json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "PostToolUse",
+                    "updatedToolOutput": text,
+                }
+            }),
+            Output::JsonContext { event, text } => json!({
+                "hookSpecificOutput": {
+                    "hookEventName": event,
+                    "additionalContext": limit(text, agent),
+                }
+            }),
             Output::Context { text, .. } | Output::ContextNote { text, .. }
                 if agent == Agent::Kimi =>
             {
@@ -168,16 +288,22 @@ fn max_of(agent: Agent) -> usize {
 /// и пометка), `tail` остаётся целым (M4.5 §9.2: сводка журнала после текста сервера). Пустой
 /// `head` — только `tail`, пустой `tail` — как [`limit`].
 pub fn with_tail(head: &str, tail: &str, agent: Agent) -> String {
+    with_tail_within(head, tail, max_of(agent), agent)
+}
+
+/// [`with_tail`] в пределе `max` единиц агента — меньше предела канала: остаток — строке, которую
+/// хук поставит перед текстом позже (итог обновления `zam` у Codex и Kimi Code, M8.10 §17.3).
+pub fn with_tail_within(head: &str, tail: &str, max: usize, agent: Agent) -> String {
     let (head, tail) = (head.trim_end(), tail.trim());
     if tail.is_empty() {
-        return limit(head, agent);
+        return limit_to(head, max, agent);
     }
     if head.trim().is_empty() {
-        return limit(tail, agent);
+        return limit_to(tail, max, agent);
     }
-    let room = max_of(agent).saturating_sub(size(tail, agent) + 2);
+    let room = max.saturating_sub(size(tail, agent) + 2);
     if room <= size(CUT_MARK, agent) {
-        return limit(tail, agent);
+        return limit_to(tail, max, agent);
     }
     format!("{}\n\n{tail}", limit_to(head, room, agent))
 }
@@ -226,15 +352,36 @@ pub fn limit_within(text: &str, max: usize, agent: Agent) -> String {
     limit_to(text, max, agent)
 }
 
-/// Сработает ли страховочная обрезка клиента на `text`: `Some(строка для hooks.log)` —
-/// текст длиннее предела агента (сервер не уложил: старый сервер или сбой).
-pub fn overflow(text: &str, agent: Agent) -> Option<String> {
+/// Части вывода хука для строки [`overflow`] (M8.10 §17.3), в единицах агента: текст сервера,
+/// свои строки клиента и сводка журнала после текста (с разделителями).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Parts {
+    pub server: usize,
+    pub client: usize,
+    pub tail: usize,
+}
+
+/// Сработает ли страховочная обрезка клиента на `text`: `Some(строка для hooks.log)` — текст
+/// длиннее предела агента (сервер не уложил: старый сервер, сбой или строка клиента, место которой
+/// не вычтено из предела) — с частями вывода: «вывод хука обрезан клиентом: N > M байт (сервер A,
+/// строки клиента B, сводка C)».
+pub fn overflow(text: &str, agent: Agent, parts: Parts) -> Option<String> {
     let (n, max) = (size(text.trim_end(), agent), max_of(agent));
     let unit = match agent {
         Agent::Claude => "символов",
         Agent::Codex | Agent::Kimi => "байт",
     };
-    (n > max).then(|| format!("вывод хука обрезан клиентом: {n} > {max} {unit}"))
+    let Parts {
+        server,
+        client,
+        tail,
+    } = parts;
+    (n > max).then(|| {
+        format!(
+            "вывод хука обрезан клиентом: {n} > {max} {unit} (сервер {server}, строки клиента \
+             {client}, сводка {tail})"
+        )
+    })
 }
 
 /// Текст в `max` единиц агента: целые строки и пометка обрезки.
@@ -283,11 +430,59 @@ mod tests {
             json!({"unit": "chars", "max": CLAUDE_MAX_CHARS - 6 - 2})
         );
         let fit = "я".repeat(CODEX_MAX_BYTES / 2);
-        assert_eq!(overflow(&fit, Agent::Codex), None);
-        assert!(overflow(&format!("{fit}я"), Agent::Codex).is_some());
+        assert_eq!(overflow(&fit, Agent::Codex, Parts::default()), None);
+        assert!(overflow(&format!("{fit}я"), Agent::Codex, Parts::default()).is_some());
         // текст в пределе — `render` его не режет
         let s = Output::context("SessionStart", &fit).render(Agent::Codex);
         assert!(!s.contains("обрезаны"), "{s}");
+    }
+
+    /// M8.10 §17.3: строка страховочной обрезки называет части вывода — сервер, строки клиента,
+    /// сводку (у Claude Code — символы); текст в пределе — `None`.
+    #[test]
+    fn overflow_names_parts() {
+        let parts = Parts {
+            server: 7000,
+            client: 600,
+            tail: 105,
+        };
+        let text = "x".repeat(7705);
+        assert_eq!(
+            overflow(&text, Agent::Codex, parts).as_deref(),
+            Some(
+                "вывод хука обрезан клиентом: 7705 > 7500 байт (сервер 7000, строки клиента 600, \
+                 сводка 105)"
+            )
+        );
+        assert_eq!(overflow(&text, Agent::Claude, parts), None);
+        let text = "я".repeat(CLAUDE_MAX_CHARS + 1);
+        assert_eq!(
+            overflow(&text, Agent::Claude, parts).as_deref(),
+            Some(
+                "вывод хука обрезан клиентом: 9001 > 9000 символов (сервер 7000, строки клиента \
+                 600, сводка 105)"
+            )
+        );
+        // хвост пробелов не считается
+        assert_eq!(
+            overflow(&format!("{}\n\n", "x".repeat(7500)), Agent::Codex, parts),
+            None
+        );
+    }
+
+    /// M8.10 §17.3: [`with_tail_within`] укладывает текст и сводку в заданный предел (меньше
+    /// канала), сводка целая; [`with_tail`] — в пределе канала.
+    #[test]
+    fn with_tail_within_room() {
+        let head = format!("{}\n{}", "a".repeat(60), "b".repeat(60));
+        let t = with_tail_within(&head, "сводка", 100, Agent::Codex);
+        assert!(t.len() <= 100, "{}", t.len());
+        assert!(t.ends_with("\n\nсводка") && t.contains(CUT_MARK), "{t}");
+        assert_eq!(with_tail_within("abc", "", 100, Agent::Codex), "abc");
+        assert_eq!(
+            with_tail(&head, "сводка", Agent::Codex),
+            format!("{head}\n\nсводка")
+        );
     }
 
     /// M8: Kimi Code — контекст простым текстом (не JSON: формат Claude Kimi выбрасывает), блок
@@ -348,6 +543,40 @@ mod tests {
         assert_eq!(n.context_text(), Some("подсказка\nZeroAIMemory: контекст"));
     }
 
+    /// M8.10 §4.3: Kimi ≥ порога — замена результата инструмента `updatedToolOutput` (без
+    /// обрезки) и дайджест полем `additionalContext` JSON (с пределом); вывод — одна строка JSON.
+    #[test]
+    fn render_kimi_inject_shapes() {
+        // порядок ключей не важен (`preserve_order` serde_json — по графу сборки): сверка значения
+        let one_line = |s: &str| -> serde_json::Value {
+            assert!(s.ends_with('\n') && s.matches('\n').count() == 1, "{s:?}");
+            serde_json::from_str(s).unwrap()
+        };
+        let text = "a.rs\n\"b\"\n\nZeroAIMemory: x i:01J";
+        let t = Output::ToolResult { text: text.into() };
+        assert_eq!(
+            one_line(&t.render(Agent::Kimi)),
+            json!({"hookSpecificOutput": {"hookEventName": "PostToolUse",
+                                          "updatedToolOutput": text}})
+        );
+        let j = Output::json_context("SessionStart", "## Дайджест\nстрока\n");
+        assert_eq!(
+            one_line(&j.render(Agent::Kimi)),
+            json!({"hookSpecificOutput": {"hookEventName": "SessionStart",
+                                          "additionalContext": "## Дайджест\nстрока"}})
+        );
+        assert_eq!(j.context_text(), None);
+        assert_eq!(Output::json_context("SessionStart", " \n"), Output::Empty);
+        let long = "я".repeat(KIMI_MAX_BYTES);
+        let v: serde_json::Value =
+            serde_json::from_str(&Output::json_context("SessionStart", &long).render(Agent::Kimi))
+                .unwrap();
+        let ctx = v["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
+        assert!(ctx.len() <= KIMI_MAX_BYTES && ctx.contains("обрезаны"));
+    }
+
     #[test]
     fn render_shapes() {
         assert_eq!(Output::context("X", "  \n").render(Agent::Claude), "");
@@ -397,5 +626,23 @@ mod tests {
         );
         assert_eq!(with_tail("  ", tail, Agent::Claude), tail);
         assert_eq!(with_tail("сервер\n", "", Agent::Claude), "сервер");
+    }
+
+    /// Правка рецензии T12 (Minor 2): паника действия «после вывода» перехватывается — вывод
+    /// записан (`true`), следующее действие выполнено, текст паники — в `on_panic`.
+    #[test]
+    fn emitted_panic_caught() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+        let ran = Rc::new(Cell::new(false));
+        let r = ran.clone();
+        on_emitted(|| panic!("сбой отметки"));
+        on_emitted(move || r.set(true));
+        let mut out = Vec::new();
+        let mut msgs: Vec<String> = Vec::new();
+        assert!(emit_to(&mut out, "вывод\n", |m| msgs.push(m.to_string())));
+        assert_eq!(out, "вывод\n".as_bytes());
+        assert_eq!(msgs, ["сбой отметки"]);
+        assert!(ran.get());
     }
 }

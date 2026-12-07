@@ -3,8 +3,9 @@
 //! и синхронным (процесс `zam-server`, помощник обновления). Останавливается при сбросе.
 //!
 //! Маршруты (владелец и имя репозитория в пути — любые):
-//! - `GET /repos/{owner}/{repo}/releases` — заданные выпуски по порядку [`FakeGithub::set_releases`]
-//!   (черновики тоже, как у владельца репозитория; `?per_page` не читается) с `ETag` — хэшем тела:
+//! - `GET /repos/{owner}/{repo}/releases` — заданные выпуски по порядку
+//!   [`FakeGithub::set_releases`] (черновики тоже, как у владельца репозитория; `?per_page` не
+//!   читается) с `ETag` — хэшем тела:
 //!   `If-None-Match` с ним — `304` без тела (новый набор выпусков — новый `ETag`);
 //! - `GET /repos/{owner}/{repo}/releases/tags/{tag}` — выпуск; черновик и неизвестный — `404`;
 //! - `GET /dl/{tag}/{name}` — файл выпуска из байтов теста; ссылки `browser_download_url` в JSON
@@ -14,10 +15,12 @@
 //! Ответ API (кроме `/dl/`) подменяется: [`FakeGithub::rate_limit`] — лимит GitHub (403/429,
 //! `x-ratelimit-remaining: 0`, `x-ratelimit-reset`), [`FakeGithub::set_override`] — любой код,
 //! заголовки и тело; [`FakeGithub::push_reply`] — разовый ответ следующему запросу API (очередь,
-//! раньше подмены). Каждый запрос запоминается: [`FakeGithub::requests`], [`FakeGithub::count`].
+//! раньше подмены); [`FakeGithub::set_delay`] — медленный GitHub: ответ API позже на заданное
+//! время. Каждый запрос запоминается: [`FakeGithub::requests`], [`FakeGithub::count`].
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::extract::{Request, State};
@@ -149,6 +152,8 @@ struct Shared {
     api_reply: Mutex<Option<FakeReply>>,
     /// Разовые ответы API по очереди (раньше `api_reply`).
     queue: Mutex<VecDeque<FakeReply>>,
+    /// Задержка ответа API (`/dl/` — без неё).
+    delay: Mutex<Duration>,
     seen: Mutex<Vec<Seen>>,
 }
 
@@ -191,6 +196,7 @@ impl FakeGithub {
             releases: Mutex::new(Vec::new()),
             api_reply: Mutex::new(None),
             queue: Mutex::new(VecDeque::new()),
+            delay: Mutex::new(Duration::ZERO),
             seen: Mutex::new(Vec::new()),
         });
         shared_tx.send(shared.clone()).unwrap();
@@ -229,6 +235,11 @@ impl FakeGithub {
     /// `/dl/` не затрагивает.
     pub fn push_reply(&self, reply: FakeReply) {
         self.shared.queue.lock().unwrap().push_back(reply);
+    }
+
+    /// Медленный GitHub: каждый ответ API — через `delay` (M8.10 §11, D88); `/dl/` — сразу.
+    pub fn set_delay(&self, delay: Duration) {
+        *self.shared.delay.lock().unwrap() = delay;
     }
 
     /// Лимит GitHub на запросы API: `status` (403 или 429), `x-ratelimit-remaining: 0`,
@@ -348,9 +359,20 @@ async fn handle(State(st): State<Arc<Shared>>, req: Request) -> Response {
             .collect(),
         status: 0,
     };
+    // запрос учтён сразу (код — после ответа): медленный ответ ([`FakeGithub::set_delay`]) уже
+    // виден в `count()`
+    let at = {
+        let mut all = st.seen.lock().unwrap();
+        all.push(seen.clone());
+        all.len() - 1
+    };
+    let delay = *st.delay.lock().unwrap();
+    if !delay.is_zero() && path.starts_with("/repos/") {
+        tokio::time::sleep(delay).await;
+    }
     let resp = route(&st, &path, &seen);
     seen.status = resp.status().as_u16();
-    st.seen.lock().unwrap().push(seen);
+    st.seen.lock().unwrap()[at] = seen;
     resp
 }
 

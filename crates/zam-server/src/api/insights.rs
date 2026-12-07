@@ -32,6 +32,9 @@
 //!   неизвестный ключ — 422; запись агента (токен: создание, замещение) сверяется с действующими
 //!   аксиомами-решениями той же области (пространство записи и Knowledge) —
 //!   `warnings: ["decision_near_axiom: i:<id> «…»"]` ([`decision_warnings`]), без отказа записи;
+//! - `command_regex`, совпадающий с любой командой частой программы (`python`, `git`, …), —
+//!   `warnings: ["trigger_too_broad: <шаблон> — …"]` ([`trigger_warnings`], M8.10 §17.6в п. 4),
+//!   без отказа записи; так же при замещении и `PATCH` триггеров;
 //!
 //! Ответ — запись, её `triggers` и `dedup` (`full` | `degraded` | `skipped` при `force`,
 //! `supersedes_id` и повторе по ключу) **[решение исполнителя]**; при замещении — ещё
@@ -61,8 +64,8 @@ use zam_core::{Id, TargetKind, TargetRef};
 use zam_index::{VectorFilter, VectorScope};
 use zam_store::{
     AnswerBy, Certainty, DEDUP_CANDIDATES_MAX, Db, DedupCandidate, EdgeType, Entry, EntryKind,
-    EntryStatus, NewEntry, NewTrigger, REASON_MAX_CHARS, SpaceKind, TRIGGERS_MAX, check_term,
-    create_entry, entry_by_idempotency_key, entry_triggers, get_entry, normalize_area,
+    EntryStatus, NewEntry, NewTrigger, REASON_MAX_CHARS, SpaceKind, TRIGGERS_MAX, TriggerKind,
+    check_term, create_entry, entry_by_idempotency_key, entry_triggers, get_entry, normalize_area,
     retract_entry, supersede_entry, title_duplicates, validate_trigger,
 };
 
@@ -302,6 +305,30 @@ impl DecisionData {
             revisit_if: opt("revisit_if")?,
         })
     }
+}
+
+/// Предупреждение о `command_regex`, который ловит любую команду частой программы (M8.10 §17.6в
+/// п. 4).
+pub const TRIGGER_TOO_BROAD: &str = "trigger_too_broad";
+
+/// Предупреждения [`TRIGGER_TOO_BROAD`] к триггерам `ts` записи (M8.10 §17.6в п. 4): шаблон
+/// `command_regex` совпадает с любой командой программы из [`zam_store::BROAD_PROGRAMS`]
+/// ([`zam_store::broad_command_program`]) — запись проходит, агенту — совет сузить шаблон: такая
+/// ловушка всплывает перед каждой командой программы и учит её не читать. Создание, замещение и
+/// `PATCH` триггеров.
+pub fn trigger_warnings(ts: &[NewTrigger]) -> Vec<String> {
+    ts.iter()
+        .filter(|t| t.kind == TriggerKind::CommandRegex)
+        .filter_map(|t| {
+            zam_store::broad_command_program(&t.pattern).map(|prog| {
+                format!(
+                    "{TRIGGER_TOO_BROAD}: {} — совпадает с любой командой {prog}; добавьте \
+                     подкоманду или скрипт",
+                    t.pattern
+                )
+            })
+        })
+        .collect()
 }
 
 /// Сырые триггеры → проверенные: не больше [`TRIGGERS_MAX`]; ошибка — 422 `triggers[i]: …`.
@@ -1016,6 +1043,7 @@ pub async fn create(
         _ => (req, (0, Vec::new())),
     };
     let triggers = check_request(st, &mut req, kind)?;
+    let broad = trigger_warnings(&triggers);
     let raw_links = req.links.take().unwrap_or_default();
     let links = insight_links(
         st, p, headers, &sc.db, sc.owner, &sc.space, sc.role, raw_links,
@@ -1075,6 +1103,7 @@ pub async fn create(
         } else if kind == EntryKind::Term {
             attach_warnings(&mut v, broad_alias_warnings(&n.data));
         }
+        attach_warnings(&mut v, broad);
         agent_view::view_json(p, &mut v, &["warnings"]);
         // повтор по ключу — без предупреждения (круг правок 1, M9)
         if !repeat {
@@ -1150,6 +1179,7 @@ pub async fn create(
     } else if kind == EntryKind::Term {
         attach_warnings(&mut v, broad_alias_warnings(&e.data));
     }
+    attach_warnings(&mut v, broad);
     agent_view::view_json(p, &mut v, &["warnings"]);
     secret_restore::attach_kept(&mut v, kept);
     let status = if created {
@@ -1171,9 +1201,51 @@ fn live_insight(p: &Principal, sc: &EntryScope) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// Предупреждение замещения insight, взявшего вид прежней записи (M8.10 §17.6): поля её `data`,
+/// кроме `kind`, которых нет в теле, не перенесены — `data_not_carried: decision, experiment`.
+pub const DATA_NOT_CARRIED: &str = "data_not_carried";
+
+/// Вид замещающего insight (M8.10 §17.6): тело без `data` (или `data: null`) или без `data.kind`
+/// берёт `kind` замещаемой записи `old` — как CLI `zam insight supersede` без `--kind` и как
+/// `changelog` без вида (M8.3): лишний ход агента на 422 дороже. Остальное `data` прежней
+/// ревизии не переносится (`decided_by: human` перешёл бы к записи агента, `evidence`
+/// подтверждала бы чужой текст; уверенность не наследуется — `theorem` без `data.evidence` —
+/// 422, как раньше) **[решение исполнителя M8.10]**: возвращаются имена таких полей, которых нет
+/// в теле. Ключи ADR верхнего уровня записи до M6 ([`DECISION_TOP_LEVEL`]) называются `decision`:
+/// в новой записи их место — `data.decision`, на верхнем уровне они дали бы 422 (правка рецензии
+/// T13а, Minor B4). Вид в теле есть или у прежней записи его нет — `data` без изменений, пусто.
+fn inherit_kind(data: &mut Value, old: &Value) -> Vec<String> {
+    if data.is_null() {
+        *data = empty_object();
+    }
+    let (Some(o), Some(kind)) = (
+        data.as_object_mut(),
+        old.get("kind").filter(|k| k.is_string()),
+    ) else {
+        return Vec::new();
+    };
+    if o.get("kind").is_some_and(|k| !k.is_null()) {
+        return Vec::new();
+    }
+    o.insert("kind".into(), kind.clone());
+    let mut left: Vec<String> = Vec::new();
+    for (k, v) in old.as_object().into_iter().flat_map(|m| m.iter()) {
+        let k = if DECISION_TOP_LEVEL.contains(&k.as_str()) {
+            "decision"
+        } else {
+            k.as_str()
+        };
+        if k != "kind" && !v.is_null() && !o.contains_key(k) && !left.iter().any(|x| x == k) {
+            left.push(k.to_string());
+        }
+    }
+    left
+}
+
 /// `POST /entries/{id}/supersede {новая запись}` → 201 `{entry, superseded}` (повтор по
 /// `Idempotency-Key` — 200); старая — `superseded`, новая — со ссылкой на неё; ничего не
-/// удаляется. Уже `superseded`/`retracted` → 409. Аудит `entry.supersede`.
+/// удаляется. Уже `superseded`/`retracted` → 409. Аудит `entry.supersede`. Insight без `data.kind`
+/// — вид прежней записи ([`inherit_kind`], M8.10 §17.6).
 pub async fn supersede(
     State(st): State<AppState>,
     p: Principal,
@@ -1205,7 +1277,15 @@ pub async fn supersede(
     }
     let (mut req, (kept, from)) = restore_for(&st, &sc.db, &p, &sc.entry, rev, req).await?;
     let kind = sc.entry.kind;
+    // insight без `data` или без `data.kind` — вид замещаемой записи (M8.10 §17.6); прочее её
+    // `data` не переносится — предупреждением
+    let not_carried = if kind == EntryKind::Insight {
+        inherit_kind(&mut req.data, &sc.entry.data)
+    } else {
+        Vec::new()
+    };
     let triggers = check_request(&st, &mut req, kind)?;
+    let broad = trigger_warnings(&triggers);
     let raw_links = req.links.take().unwrap_or_default();
     let links = insight_links(
         &st, &p, &headers, &sc.db, sc.owner, &sc.space, sc.role, raw_links,
@@ -1247,6 +1327,12 @@ pub async fn supersede(
     if kind == EntryKind::Insight {
         let w = alias_warnings(&st, &sc.db, sc.space.id, &n.title, &n.body).await?;
         attach_warnings(&mut entry, w);
+        if !not_carried.is_empty() {
+            attach_warnings(
+                &mut entry,
+                vec![format!("{DATA_NOT_CARRIED}: {}", not_carried.join(", "))],
+            );
+        }
         if !repeat {
             attach_decision_warnings(
                 &st,
@@ -1262,6 +1348,7 @@ pub async fn supersede(
     } else if kind == EntryKind::Term {
         attach_warnings(&mut entry, broad_alias_warnings(&n.data));
     }
+    attach_warnings(&mut entry, broad);
     agent_view::view_json(&p, &mut entry, &["warnings"]);
     // повтор по ключу — без предупреждения (круг правок 1, M9)
     if !repeat {
@@ -1341,6 +1428,35 @@ pub async fn retract(
 mod tests {
     use super::*;
 
+    /// M8.10 §17.6: вид — из прежней записи, если в теле его нет; поля прежней, не переданные
+    /// телом, — в списке «не перенесено»; вид в теле — `data` без изменений.
+    #[test]
+    fn inherit_kind_cases() {
+        let old = json!({"kind": "decision", "decision": {"chosen": "a"}, "evidence": null});
+        let mut d = Value::Null;
+        assert_eq!(inherit_kind(&mut d, &old), ["decision"]);
+        assert_eq!(d, json!({"kind": "decision"}));
+        let mut d = json!({"decision": {"chosen": "b"}});
+        assert!(inherit_kind(&mut d, &old).is_empty());
+        assert_eq!(d["kind"], "decision");
+        let mut d = json!({"kind": "gotcha"});
+        assert!(inherit_kind(&mut d, &old).is_empty());
+        assert_eq!(d, json!({"kind": "gotcha"}));
+        let mut d = json!({"kind": null});
+        assert_eq!(inherit_kind(&mut d, &old), ["decision"]);
+        assert_eq!(d["kind"], "decision");
+        // ADR-ключи верхнего уровня записи до M6 — одним `decision`
+        let legacy = json!({"kind": "decision", "options": ["a"], "chosen": "a", "rationale": "r"});
+        let mut d = Value::Null;
+        assert_eq!(inherit_kind(&mut d, &legacy), ["decision"]);
+        let mut d = json!({"decision": {"chosen": "a"}});
+        assert!(inherit_kind(&mut d, &legacy).is_empty());
+        // у прежней вида нет — тело как есть (422 «data.kind» — у check_insight_data)
+        let mut d = json!({});
+        assert!(inherit_kind(&mut d, &json!({})).is_empty());
+        assert_eq!(d, json!({}));
+    }
+
     #[test]
     fn insight_data_rules() {
         assert!(check_insight_data(&json!({"kind": "gotcha"})).is_ok());
@@ -1393,5 +1509,45 @@ mod tests {
             }
         }
         assert!(parse_triggers(vec![json!({"type": "keyword", "pattern": "x"}); 33]).is_err());
+    }
+
+    /// M8.10 §17.6в п. 4: `command_regex` на любую команду частой программы — предупреждение с
+    /// именем программы (из нескольких — названная в шаблоне: `py`, а не `python`); с
+    /// подкомандой, скриптом или ключом, `^python$` и триггеры других видов — без него.
+    #[test]
+    fn trigger_warnings_name_program() {
+        let t = |kind, p: &str| NewTrigger {
+            kind,
+            pattern: p.into(),
+            tools: None,
+        };
+        let w = trigger_warnings(&[
+            t(TriggerKind::CommandRegex, "python"),
+            t(TriggerKind::CommandRegex, r"^git\b"),
+            t(TriggerKind::CommandRegex, "py"),
+            t(TriggerKind::CommandRegex, "(?i)PowerShell"),
+            t(TriggerKind::CommandRegex, r"python\s+build_docx\.py"),
+            t(TriggerKind::CommandRegex, r"^git\s+push\b"),
+            t(TriggerKind::CommandRegex, r"cargo\s+(test|nextest)"),
+            t(TriggerKind::CommandRegex, "^python$"),
+            t(TriggerKind::Keyword, "python"),
+            t(TriggerKind::ErrorRegex, "python"),
+            t(TriggerKind::FileGlob, "**/*.py"),
+        ]);
+        let msg = |pat: &str, prog: &str| {
+            format!(
+                "trigger_too_broad: {pat} — совпадает с любой командой {prog}; добавьте \
+                 подкоманду или скрипт"
+            )
+        };
+        assert_eq!(
+            w,
+            [
+                msg("python", "python"),
+                msg(r"^git\b", "git"),
+                msg("py", "py"),
+                msg("(?i)PowerShell", "powershell"),
+            ]
+        );
     }
 }

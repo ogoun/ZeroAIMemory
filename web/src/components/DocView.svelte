@@ -23,6 +23,7 @@
     getNodeHtml,
     listAttachments,
     listSpaces,
+    messageOf,
     spaceMatches,
     spaceRef,
     type Attachment,
@@ -64,7 +65,8 @@
   let info = $state<NodeInfo | null>(null);
   let rendered = $state<RenderedNode | null>(null);
   let spaceName = $state('');
-  /** GUID решения, если заметка в пространстве решения (у прочих пространств индекса ссылок нет). */
+  /** GUID решения, если заметка в пространстве решения (у прочих пространств индекса ссылок
+   * нет). */
   let solutionGuid = $state('');
   let error = $state('');
   let notice = $state('');
@@ -148,9 +150,7 @@
     error =
       e instanceof ApiError && e.status === 404
         ? 'Заметка не найдена: возможно, она удалена или перемещена.'
-        : e instanceof Error
-          ? e.message
-          : 'Ошибка загрузки';
+        : messageOf(e, 'Ошибка загрузки');
   }
 
   // Оживление после вставки нового HTML.
@@ -254,7 +254,8 @@
     const v = info?.frontmatter?.verified_at;
     return typeof v === 'string' ? v : '';
   });
-  /** Ссылки заметки на файлы: состояние — из индекса решения, иначе пути из `refs:` без состояния. */
+  /** Ссылки заметки на файлы: состояние — из индекса решения, иначе пути из `refs:` без
+   * состояния. */
   let fileRefs = $state<RefState[]>([]);
   $effect(() => {
     const i = info;
@@ -413,7 +414,8 @@
             </details>
           {/if}
           {#key rendered}
-            <!-- HTML ответа сервера: санитизирован ammonia ({@html} — только здесь и в предпросмотре редактора) -->
+            <!-- HTML ответа сервера: санитизирован ammonia ({@html} — только здесь и в
+                 предпросмотре редактора) -->
             <div class="doc" bind:this={body}>{@html rendered.html}</div>
           {/key}
         </div>

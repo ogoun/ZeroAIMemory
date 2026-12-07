@@ -6,7 +6,7 @@ use jiff::{SignedDuration, Timestamp};
 use zam_core::Id;
 use zam_core::snapshot::{SnapCommand, SnapStatus, SnapTrigger, SnapshotData};
 use zam_store::{
-    DataDir, Db, SessionTouch, SnapshotRow, StoreError, UserDbs, digest_snapshot, end_session,
+    DataDir, Db, SessionTouch, SnapshotRow, StoreError, UserDbs, digest_snapshots, end_session,
     gc_sessions, gc_snapshots, get_session, get_snapshot, put_snapshot, touch_session,
 };
 
@@ -256,15 +256,17 @@ async fn digest_snapshot_skips_ended_sessions() {
         put_snapshot(&db, &row(id, at, trigger)).await.unwrap();
     }
     for id in ["B", "E"] {
-        assert!(end_session(&db, id, true).await.unwrap());
+        assert!(end_session(&db, id, true, None).await.unwrap());
     }
     let since = ts("2026-11-04T00:00:00Z");
     let pick = |except: Option<&'static str>| {
         let db = db.clone();
         async move {
-            digest_snapshot(&db, guid, except, since)
+            digest_snapshots(&db, guid, except, since, 1)
                 .await
                 .unwrap()
+                .into_iter()
+                .next()
                 .map(|r| r.session_id)
         }
     };
@@ -274,12 +276,17 @@ async fn digest_snapshot_skips_ended_sessions() {
     assert_eq!(pick(Some("A")).await, None);
     // окно: снимки раньше `since` не выбираются
     let late = ts("2026-11-05T09:30:00Z");
-    assert_eq!(digest_snapshot(&db, guid, None, late).await.unwrap(), None);
+    assert!(
+        digest_snapshots(&db, guid, None, late, 1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     // отметка конца снята (сессию продолжили): E — обычная незавершённая, её снимок последний
-    assert!(end_session(&db, "E", false).await.unwrap());
+    assert!(end_session(&db, "E", false, None).await.unwrap());
     assert_eq!(pick(Some("C")).await.as_deref(), Some("E"));
     // у B отметка снята, но последний снимок — `session_end`: по-прежнему завершённая
-    assert!(end_session(&db, "B", false).await.unwrap());
+    assert!(end_session(&db, "B", false, None).await.unwrap());
     assert_eq!(pick(Some("E")).await.as_deref(), Some("A"));
     // D сняла снимок другого повода (работа продолжилась и оборвалась) — выбирается
     put_snapshot(&db, &row("D", "2026-11-05T11:30:00Z", SnapTrigger::Stop))
@@ -392,4 +399,50 @@ async fn subagent_snapshots_by_parent_and_tree() {
         .map(|s| s.session.id)
         .collect();
     assert_eq!(ids, ["c2"]);
+}
+
+/// Признак (а) раздела снимка (§8а) — запись в память после снимка другой сессией решения — не
+/// считает записей потомков сессии снимка любой глубины (субагент субагента; M8.10, наблюдение
+/// рецензии T11: живость — по всему дереву, `writes_after` — тоже); чужая сессия решения — считает;
+/// сессия другого решения и запись раньше момента — нет.
+#[tokio::test]
+async fn writes_after_skips_whole_subagent_tree() {
+    use zam_store::{add_memory_write, writes_after};
+    let (_dd, db) = db("writes-after-tree").await;
+    let guid = "0192f1c4-7a1e-7c3b-9a55-2b1f6f0d9e18";
+    let touch = |id: &str, parent: Option<&str>, sol: Option<&str>| SessionTouch {
+        id: id.into(),
+        parent_id: parent.map(str::to_string),
+        solution_guid: sol.map(|g| g.parse().unwrap()),
+        ..SessionTouch::default()
+    };
+    let before = Timestamp::now() - SignedDuration::from_hours(1);
+    touch_session(&db, &touch("P", None, Some(guid)))
+        .await
+        .unwrap();
+    // субагент и его субагент пишут в память после момента снимка
+    add_memory_write(&db, &touch("P:c", Some("P"), Some(guid)))
+        .await
+        .unwrap();
+    add_memory_write(&db, &touch("P:g", Some("P:c"), Some(guid)))
+        .await
+        .unwrap();
+    assert!(!writes_after(&db, guid, "P", before).await.unwrap());
+    // сессия другого решения — не в счёт
+    add_memory_write(
+        &db,
+        &touch("Y", None, Some("0192f1c4-7a1e-7c3b-9a55-2b1f6f0d9e19")),
+    )
+    .await
+    .unwrap();
+    assert!(!writes_after(&db, guid, "P", before).await.unwrap());
+    // другая сессия решения — признак есть; запись раньше момента — нет
+    add_memory_write(&db, &touch("X", None, Some(guid)))
+        .await
+        .unwrap();
+    assert!(writes_after(&db, guid, "P", before).await.unwrap());
+    let later = Timestamp::now() + SignedDuration::from_hours(1);
+    assert!(!writes_after(&db, guid, "P", later).await.unwrap());
+    // для сессии X внук P — чужая работа
+    assert!(writes_after(&db, guid, "X", before).await.unwrap());
 }

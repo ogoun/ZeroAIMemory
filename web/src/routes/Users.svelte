@@ -16,6 +16,7 @@
     ApiError,
     clearUserPassword,
     createUser,
+    errorText,
     issueToken,
     listTokens,
     listUsers,
@@ -48,14 +49,15 @@
   let notice = $state('');
   let ask = $state<Ask | null>(null);
 
-  // 401/403 означает потерю сессии, остальные ошибки показываем.
+  // 401 — сессия кончилась (вход поверх оболочки); 403 и прочие ошибки показываем: отказ CSRF
+  // повторяет `send` (M8.10 §17.6б п. 3), повторный вход настоящий 403 не лечит.
   async function guard(fn: () => Promise<void>) {
     error = '';
     try {
       await fn();
     } catch (e) {
-      if (e instanceof ApiError && (e.status === 401 || e.status === 403)) return onExpired();
-      error = e instanceof Error ? e.message : 'Ошибка';
+      if (e instanceof ApiError && e.status === 401) return onExpired();
+      error = errorText(e);
     }
   }
 
@@ -108,7 +110,7 @@
         try {
           await revokeToken(t.id);
         } catch (e) {
-          if (e instanceof ApiError && (e.status === 401 || e.status === 403)) return onExpired();
+          if (e instanceof ApiError && e.status === 401) return onExpired();
           throw e;
         }
         notice = `Токен «${t.name}» пользователя «${u.name}» отозван.`;
@@ -189,7 +191,8 @@
   {#if error}<p class="error" role="alert">{error}</p>{/if}
   <p class="muted notice" role="status" tabindex="-1" data-testid="users-notice">{notice}</p>
 
-  <!-- таблица (и раскрытые строки) — в `.table-wrap` (§5.1 п. 6): прокрутка внутри, страница — нет -->
+  <!-- таблица (и раскрытые строки) — в `.table-wrap` (§5.1 п. 6): прокрутка внутри, страница —
+       нет -->
   <div class="table-wrap" style="margin-top: 12px;">
     <table aria-label="Пользователи">
       <thead><tr><th>Имя</th><th>Токенов</th><th>Статус</th><th>Вход в WebUI</th><th></th></tr></thead>
@@ -224,7 +227,8 @@
                 {#if !u.disabled_at}
                   <form class="token-form" onsubmit={(e) => addToken(e, u.id)} novalidate aria-label="Выпуск токена">
                     <TokenNameField bind:value={tokenName} bind:input={nameInput} error={nameError} oninput={() => (nameError = '')} />
-                    <!-- блок «Доступ» — ленивым чанком: страница в стартовой загрузке, блок — нет -->
+                    <!-- блок «Доступ» — ленивым чанком: страница в стартовой загрузке, блок —
+                         нет -->
                     {#await import('../components/TokenScopeField.svelte') then { default: TokenScopeField }}
                       <TokenScopeField bind:this={scopeField} bind:scope={tokenScope} user={u.id} />
                     {:catch e}

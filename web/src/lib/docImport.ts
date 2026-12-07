@@ -15,6 +15,7 @@
 import { bytesText } from './backups.ts';
 import { formatCount } from './counts.ts';
 import { plural } from './plural.ts';
+import { CSRF_PROBLEM } from './session.ts';
 
 /** Файлов в окне — не больше (пакет, спецификация §2). */
 export const MAX_FILES = 50;
@@ -478,8 +479,14 @@ const WARNING: Record<string, string> = {
 
 export const warningText = (w: string): string => WARNING[w.trim()] ?? w;
 
-/** Отказ анализа файла по коду ответа (`status` 0 — нет ответа): текст и стоит ли повторять. */
-export function previewFailText(status: number, detail: string): { text: string; retry: boolean } {
+/** Отказ CSRF без текста сервера (сервер текст шлёт всегда — запасной). */
+const CSRF_FALLBACK = 'вход в этом браузере сменился — обновите страницу';
+
+/** Отказ анализа файла по коду ответа (`status` 0 — нет ответа) и типу problem `type`: текст и
+ * стоит ли повторять. Отказ CSRF (вход сменился в другой вкладке, повтор отправки не помог —
+ * M8.10 §17.6б п. 3) — текст сервера и повтор, а не «нет права записи». */
+export function previewFailText(status: number, detail: string, type = ''): { text: string; retry: boolean } {
+  if (type === CSRF_PROBLEM) return { text: detail || CSRF_FALLBACK, retry: true };
   switch (status) {
     case 0:
       return { text: detail || 'нет связи с сервером или он прервал приём файла', retry: true };
@@ -505,8 +512,10 @@ export function previewFailText(status: number, detail: string): { text: string;
 /** Текст устаревшего анализа (commit — 404, после повторного анализа — снова). */
 export const EXPIRED_TEXT = 'анализ устарел — добавьте файлы снова';
 
-/** Отказ commit группы по коду ответа (кроме 401 и 404 — их окно обрабатывает само). */
-export function commitFailText(status: number, detail: string): string {
+/** Отказ commit группы по коду ответа и типу problem `type` (кроме 401 и 404 — их окно
+ * обрабатывает само); отказ CSRF — текст сервера, не «нет права записи». */
+export function commitFailText(status: number, detail: string, type = ''): string {
+  if (type === CSRF_PROBLEM) return detail || CSRF_FALLBACK;
   switch (status) {
     case 0:
       return 'нет связи с сервером — импортируйте ещё раз';

@@ -472,10 +472,10 @@ async fn execute(
         .await?;
         return Ok(Step::Next);
     };
+    // автор итога — модель задачи вида (M8.10 §17.6г)
     let model_name = works
-        .model
-        .as_ref()
-        .map(|m| m.model.clone())
+        .model_for(plan.kind)
+        .map(|m| m.conn.model.clone())
         .unwrap_or_default();
     match exec::run_payload(ctx, plan.user, plan.run, payload, plan.kind, Some(w.id)).await {
         Ok(out) => {
@@ -535,12 +535,16 @@ async fn execute(
     }
 }
 
-/// Итог неудачного обращения (§6.2 п. 5): режим не `model` без паузы — работа `cancelled`
-/// (`mode_changed`); пауза, стоп до следующей ночи, остановка и сбой хранилища (`aborted`) —
-/// снова `queued`, запуск вида закончен; находка в постоянном тексте пакета — `failed`, запуск
-/// закончен; прочие (`bad_request`, `thinking`, `max_tokens`, `refused`, `bad_response`,
-/// `bad_json`) — `failed`, запуск идёт дальше. У `bad_json` в `result.json_errors` — причины
-/// разбора обеих попыток без текста ответа (M7.7, [`super::exec::JsonFault`]).
+/// Итог неудачного обращения (§6.2 п. 5): `blocked` — по действующему режиму вида сейчас:
+/// режим не `model` и не пауза подключения вида — работа `cancelled` (`mode_changed`); пауза
+/// подключения вида (M8.10 §17.6г п. 3: пауза другого подключения вид не держит) и режим
+/// `model` (сменилось подключение задачи, пока шло ожидание повтора, — T13г N2: следующий запуск
+/// возьмёт новое) — снова `queued`; пауза, стоп до следующей ночи, остановка и сбой хранилища
+/// (`aborted`) — снова `queued`, запуск вида закончен; находка в постоянном тексте пакета —
+/// `failed`, запуск закончен; прочие (`bad_request`, `thinking`, `max_tokens`, `refused`,
+/// `bad_response`, `bad_json`) — `failed`, запуск идёт дальше. У `bad_json` в
+/// `result.json_errors` — причины разбора обеих попыток без текста ответа (M7.7,
+/// [`super::exec::JsonFault`]).
 async fn failed_call(
     st: &crate::app::AppState,
     db: &Db,
@@ -551,8 +555,9 @@ async fn failed_call(
     let class = e.class;
     match class {
         CallClass::Blocked => {
-            let paused = settings::load(&st.system, plan.user).await?.pause.is_some();
-            if paused {
+            let works = settings::load(&st.system, plan.user).await?;
+            let (mode, why) = settings::effective_mode(plan.kind, &works, &st.works());
+            if mode == WorksMode::Model || why == Some(OFF_PAUSED) {
                 store::release(db, w.id).await?;
             } else {
                 store::finish(

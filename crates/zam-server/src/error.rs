@@ -9,6 +9,12 @@ use zam_store::StoreError;
 /// Тип problem «символа нет в карте кода» (M5.6 §9): MCP `memory_code` отличает его от прочих 404.
 pub const CODE_SYMBOL_NOT_FOUND: &str = "/problems/code-symbol-not-found";
 
+/// Тип problem отказа CSRF (M8.10 §17.6б п. 1): WebUI отличает его от нехватки прав
+/// (`about:blank`).
+pub const CSRF_PROBLEM: &str = "/problems/csrf";
+/// `title` и `detail` отказа CSRF (M8.10 §17.6б п. 1, дословно).
+pub const CSRF_TITLE: &str = "Страница устарела: вход в этом браузере сменился — обновите страницу";
+
 #[derive(Debug, thiserror::Error)]
 pub enum ApiError {
     #[error("{0}")]
@@ -20,6 +26,12 @@ pub enum ApiError {
     /// 403 с пояснением (например, запись участником с режимом `ro`).
     #[error("{0}")]
     Denied(String),
+    /// 403 [`CSRF_PROBLEM`] (M8.10 §17.6б п. 1): изменяющий запрос по cookie-сессии без
+    /// `X-CSRF-Token` или с чужим — вход в браузере сменился (повторный вход в другой вкладке).
+    /// Проверка идёт до обработчика: запрос ничего не изменил, его можно повторить с токеном из
+    /// `GET /auth/me`. Ожидаемый токен в ответ не попадает.
+    #[error("{}", CSRF_TITLE)]
+    Csrf,
     /// 403 `/problems/password-change-required` (§11.4): пользователь входит с паролем,
     /// заданным администратором, и обязан сменить его (`POST /auth/password`).
     #[error("смените пароль, заданный администратором: POST /auth/password")]
@@ -293,6 +305,8 @@ impl ApiError {
             ApiError::Forbidden | ApiError::Denied(_) => {
                 (StatusCode::FORBIDDEN, "about:blank", "Forbidden")
             }
+            // `title` — текст для человека, как его задаёт §17.6б п. 1 (у прочих — фраза статуса)
+            ApiError::Csrf => (StatusCode::FORBIDDEN, CSRF_PROBLEM, CSRF_TITLE),
             ApiError::PasswordChangeRequired => (
                 StatusCode::FORBIDDEN,
                 "/problems/password-change-required",

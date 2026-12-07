@@ -79,9 +79,11 @@ pub struct AppState {
     /// [`crate::works::NightRunner`]): создаётся до сборки состояния, запускается после неё;
     /// останавливается первым в [`AppState::shutdown`].
     pub night: Arc<crate::works::NightRunner>,
-    /// Слоты обращений к подключённой модели (M7.3 §6.2 п. 7): `[works] max_parallel` на
-    /// сервер, у пользователя — одно ([`crate::works::exec::CallSlots`]).
-    pub model_calls: Arc<crate::works::exec::CallSlots>,
+    /// Слоты обращений к подключённой модели (M7.3 §6.2 п. 7; M8.10 §3.1): фоновая полоса
+    /// `[works] max_parallel` и интерактивная `[works] preprocess_parallel` на сервер, у
+    /// пользователя — одно обращение работ, реестр обращений по точке и кэш ёмкости сервера
+    /// модели ([`crate::works::slots::CallSlots`]).
+    pub model_calls: Arc<crate::works::slots::CallSlots>,
     /// Копия в процессе сервера (M7 §5.6): замок, общий у страницы «Копии»
     /// (`POST /admin/backups`) и автокопии воркера обслуживания (клон — в `Maintenance::start`),
     /// идущая копия, последний итог и кэш сводок описей.
@@ -93,6 +95,19 @@ pub struct AppState {
     /// Кэш настроек пользователей (M6.6 §5.3, [`api::user_settings::UserFlagsCache`]): `/recall`
     /// и режим идей владельца базы; `PATCH` настроек сбрасывает запись пользователя.
     pub user_flags: Arc<api::user_settings::UserFlagsCache>,
+    /// Умолчание справки локальной модели у пользователей без своего выбора (M8.10 §17.5,
+    /// [`crate::preprocess::settings::PRE_DEFAULT_KEY`]): читается при старте, `PATCH
+    /// /admin/settings` меняет его сразу ([`AppState::preprocess_default`],
+    /// [`AppState::set_preprocess_default`]).
+    preprocess_default: Arc<PreprocessDefault>,
+    /// Замки правки списка подключений (M8.10 §17.6г, строка `models`) — по пользователю:
+    /// `PATCH {models}` читает список, проверяет подключение (Vault, DNS) и пишет весь список —
+    /// две правки одного пользователя одновременно (он и администратор) не теряют одна другую, а
+    /// медленный DNS одного не задерживает правки других (рецензия C Minor 4).
+    pub models_write: Arc<crate::works::models::WriteLocks>,
+    /// Кэш векторов единиц проверки похожих (`POST /entries/similar`, волна исправлений M8.10):
+    /// по узлу и ревизии — соседние записи одного переноса памяти находят те же заметки и правила.
+    pub similar_units: Arc<api::similar::UnitCache>,
     /// Разрешения на большие тела запросов (`POST /entries` с отчётом MCP, `/mcp`; M5.5).
     pub big_bodies: api::big_body::BigBodies,
     /// Версии компонентов `/health.components` (M7.4 §7.6 п. 4): версия внешнего Qdrant —
@@ -162,6 +177,31 @@ impl AppState {
     /// WebUI администратора, M7.6 §9.9): новое значение действует со следующего снимка.
     pub fn works(&self) -> Arc<crate::config::WorksSection> {
         self.works_cfg.get()
+    }
+
+    /// Умолчание справки локальной модели у пользователей без своего выбора (M8.10 §17.5).
+    pub fn preprocess_default(&self) -> bool {
+        self.preprocess_default
+            .on
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Новое умолчание справки (`PATCH /admin/settings`): строка `settings` и значение в памяти —
+    /// под одним замком, «записать → выставить» (правка рецензии T13а, Minor B3: два одновременных
+    /// `PATCH` не разводят их до перезапуска). Возвращает прежнее значение; не изменилось — без
+    /// записи. Ошибка записи — значение в памяти прежнее.
+    pub async fn set_preprocess_default(&self, to: bool) -> Result<bool, zam_store::StoreError> {
+        let _write = self.preprocess_default.write.lock().await;
+        let from = self.preprocess_default();
+        if from != to {
+            self.system
+                .set_setting(crate::preprocess::settings::PRE_DEFAULT_KEY, &to)
+                .await?;
+            self.preprocess_default
+                .on
+                .store(to, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(from)
     }
 
     /// Штатная остановка фоновых частей. Фоновые задачи, держащие `Db` (соединения SQLite), и как
@@ -318,6 +358,23 @@ pub async fn os_stop_signals() {
     tokio::select! { _ = ctrl_c => {}, _ = term => {} }
 }
 
+/// Умолчание справки локальной модели (M8.10 §17.5): значение — для чтения без замка (`/recall`),
+/// замок — для записи строки `settings` вместе со значением ([`AppState::set_preprocess_default`]).
+#[derive(Debug, Default)]
+pub struct PreprocessDefault {
+    on: std::sync::atomic::AtomicBool,
+    write: tokio::sync::Mutex<()>,
+}
+
+impl PreprocessDefault {
+    fn new(on: bool) -> PreprocessDefault {
+        PreprocessDefault {
+            on: std::sync::atomic::AtomicBool::new(on),
+            write: tokio::sync::Mutex::new(()),
+        }
+    }
+}
+
 // Вручную: хэш пароля и пути не должны попадать в отладочный вывод.
 /// Счётчик идущих задач ([`TaskCount::enter`] — на время задачи).
 #[derive(Debug, Default)]
@@ -415,6 +472,41 @@ fn open_system(dd: &DataDir) -> anyhow::Result<SystemStore> {
     })
 }
 
+/// Справка локальной модели при старте (M8.10 §17.5): шаг перехода — строки
+/// `preprocess.enabled = false`, записанные до трёх положений (тогда «выключено» было умолчанием и
+/// от выбора не отличалось), снимаются один раз под отметкой
+/// [`crate::preprocess::settings::PRE_INHERIT_MARK`] — такие пользователи идут за умолчанием
+/// сервера; не миграция схемы **[решение исполнителя M8.10]**: новая версия `system.db` закрыла бы
+/// ручной откат выпуска. Возвращает умолчание сервера (нет строки или не прочитано —
+/// [`crate::preprocess::settings::PRE_DEFAULT`]). Сбой — WARN, старт продолжается.
+async fn preprocess_boot(system: &SystemStore) -> bool {
+    use crate::preprocess::settings as pre;
+    match system
+        .once_delete_user_settings(
+            pre::PRE_INHERIT_MARK,
+            pre::PRE_ENABLED,
+            &serde_json::Value::Bool(false),
+        )
+        .await
+    {
+        Ok(Some(n)) if n > 0 => tracing::info!(
+            rows = n,
+            "справка локальной модели: явные «выключено» прежних выпусков сняты — эти пользователи \
+             идут за умолчанием сервера"
+        ),
+        Ok(_) => {}
+        Err(e) => tracing::warn!(error = %e, "справка локальной модели: шаг перехода не выполнен"),
+    }
+    system
+        .get_setting::<bool>(pre::PRE_DEFAULT_KEY)
+        .await
+        .unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "умолчание справки локальной модели не прочитано: включена");
+            None
+        })
+        .unwrap_or(pre::PRE_DEFAULT)
+}
+
 /// Фаза 2: система, администратор, роутер.
 pub(crate) async fn finish(p: Prepared) -> anyhow::Result<(Router, AppState, BootReport)> {
     let Prepared {
@@ -505,16 +597,19 @@ pub(crate) async fn finish(p: Prepared) -> anyhow::Result<(Router, AppState, Boo
             Stored::from_row(row.as_ref()),
         ))
     };
+    // справка локальной модели (M8.10 §17.5): умолчание сервера и одноразовый шаг перехода
+    let preprocess_default = preprocess_boot(&system).await;
+    // локальные модели (M8.10 §17.6г п. 5): прежние `works.model`, `preprocess.model` — в список
+    // подключений у пользователей без строки `models`
+    crate::works::models::boot(&system).await;
     // проверка выпусков (M8.9 §4): своя версия, платформа сборки, сборка комплекта по каталогу
-    // `zam-server` (`deploy/cuda.toml` — gpu)
+    // `zam-server` (`deploy/cuda.toml` — gpu); не определилась — проверки отвечают ошибкой
+    // (M8.10 §11, D07)
     let version = zam_core::version::running(env!("CARGO_PKG_VERSION"));
-    let flavor = match crate::qdrant::exe_dir() {
-        Ok(d) => crate::update::flavor(&d),
-        Err(e) => {
-            tracing::warn!(error = %e, "каталог zam-server не найден: сборка комплекта — cpu");
-            "cpu"
-        }
-    };
+    let flavor = crate::update::running_flavor();
+    if let Err(e) = &flavor {
+        tracing::warn!(error = %e, "сборка комплекта (cpu/gpu) не определена: проверка выпусков — с ошибкой");
+    }
     let update = crate::update::checker::UpdateChecker::for_running(
         &cfg.update,
         version,
@@ -524,10 +619,17 @@ pub(crate) async fn finish(p: Prepared) -> anyhow::Result<(Router, AppState, Boo
     // итог задачи обновления (M8.9 §5.3): `server.update.result` один раз между перезапусками,
     // брошенная копия перед обновлением и зависшая задача — `failed` (режим — для подсказки)
     let setup = crate::update::job::Setup::running(config_file.as_deref());
+    // M8.10 §10.2: служба Windows с установкой, данными или конфигурацией, открытыми на запись
+    // не только администраторам, — одна строка WARN (итог проверки — в кэше `detect_mode`)
+    if let crate::RunMode::WindowsService { name } = &run_mode
+        && let Some(reason) = crate::update::job::acl_reason(&setup, &cfg, name)
+    {
+        tracing::warn!("{reason}");
+    }
     crate::update::job::boot(
         &crate::update::update_dir(data_dir.root()),
         &system,
-        &crate::update::job::detect_mode(&run_mode, &setup),
+        &crate::update::job::detect_mode(&run_mode, &setup, &cfg),
         &setup,
         cfg.update.start_timeout_s,
     )
@@ -540,14 +642,18 @@ pub(crate) async fn finish(p: Prepared) -> anyhow::Result<(Router, AppState, Boo
         clients: Arc::default(),
         maintenance,
         night,
-        model_calls: Arc::new(crate::works::exec::CallSlots::new(
+        model_calls: Arc::new(crate::works::slots::CallSlots::new(
             works_cfg.get().max_parallel,
+            works_cfg.get().preprocess_parallel,
         )),
         works_cfg,
         backups,
         purge: Arc::default(),
         glossary: Arc::default(),
         user_flags: Arc::default(),
+        preprocess_default: Arc::new(PreprocessDefault::new(preprocess_default)),
+        models_write: Arc::default(),
+        similar_units: Arc::default(),
         code: Arc::default(),
         export_slots: Arc::new(tokio::sync::Semaphore::new(
             api::transfer::export::EXPORT_SLOTS,

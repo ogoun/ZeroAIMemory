@@ -101,7 +101,25 @@ pub const DOWNLOAD_RETRY_PAUSES: [Duration; 3] = [
 /// после загрузки ([`FetchError::SizeMismatch`]). При ошибке частичный `dest` остаётся — его
 /// удаляет вызывающий.
 pub fn download(url: &str, dest: &Path, size: Option<u64>) -> Result<(), FetchError> {
-    download_once(url, dest, size, DOWNLOAD_TOTAL).map_err(|f| f.error)
+    download_once(url, dest, size, DOWNLOAD_TOTAL, &|| false).map_err(|f| f.error)
+}
+
+/// Шаг опроса флага остановки в паузе перед повтором [`download_with_retry`].
+const STOP_POLL: Duration = Duration::from_millis(100);
+
+/// Пауза `d` кусками по [`STOP_POLL`] с опросом `stop`: `false` — прервана флагом.
+fn pause_unless(d: Duration, stop: &dyn Fn() -> bool) -> bool {
+    let end = Instant::now() + d;
+    loop {
+        if stop() {
+            return false;
+        }
+        let now = Instant::now();
+        if now >= end {
+            return true;
+        }
+        std::thread::sleep((end - now).min(STOP_POLL));
+    }
 }
 
 /// [`download`] с повторами (M8.9 T11, комплект сервера): сбой соединения (отказ, имя не
@@ -111,17 +129,25 @@ pub fn download(url: &str, dest: &Path, size: Option<u64>) -> Result<(), FetchEr
 /// 4xx и прочие коды, тело длиннее `size`, ошибка записи файла, общий срок. [`DOWNLOAD_TOTAL`]
 /// — на все попытки вместе с паузами: пауза, после которой срока не останется, не начинается.
 /// Итог — ошибка последней попытки.
+///
+/// `stop` — флаг остановки вызывающего (M8.10 §11, D29: сигнал или срок помощника обновления):
+/// проверяется перед каждой попыткой, в паузах (раз в 100 мс) и между блоками тела; поднят —
+/// [`FetchError::Stopped`] без новых попыток (частичный `dest` удаляет вызывающий).
 pub fn download_with_retry(
     url: &str,
     dest: &Path,
     size: Option<u64>,
     pauses: &[Duration],
+    stop: &dyn Fn() -> bool,
 ) -> Result<(), FetchError> {
     let t0 = Instant::now();
     let mut i = 0;
     loop {
+        if stop() {
+            return Err(FetchError::Stopped);
+        }
         let left = DOWNLOAD_TOTAL.saturating_sub(t0.elapsed());
-        let f = match download_once(url, dest, size, left) {
+        let f = match download_once(url, dest, size, left, stop) {
             Ok(()) => return Ok(()),
             Err(f) => f,
         };
@@ -131,7 +157,9 @@ pub fn download_with_retry(
         if t0.elapsed().saturating_add(p) >= DOWNLOAD_TOTAL {
             return Err(f.error);
         }
-        std::thread::sleep(p);
+        if !pause_unless(p, stop) {
+            return Err(FetchError::Stopped);
+        }
         i += 1;
     }
 }
@@ -166,12 +194,13 @@ fn transient_read(e: &io::Error) -> bool {
     }
 }
 
-/// Одна попытка [`download`] с общим сроком `global`.
+/// Одна попытка [`download`] с общим сроком `global`; `stop` — между блоками тела.
 fn download_once(
     url: &str,
     dest: &Path,
     size: Option<u64>,
     global: Duration,
+    stop: &dyn Fn() -> bool,
 ) -> Result<(), Failed> {
     let mut cfg = ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(30)))
@@ -213,6 +242,9 @@ fn download_once(
                 return Err(Failed::new(http(e.to_string()), retry));
             }
         };
+        if stop() {
+            return Err(Failed::new(FetchError::Stopped, false));
+        }
         got = got.saturating_add(n as u64);
         // прочитано больше max — сколько всего, неизвестно
         if let Some(max) = size
@@ -1430,6 +1462,8 @@ mod tests {
         Cut(usize),
         /// `200` и тело целиком.
         Full,
+        /// `200` с полным `Content-Length`, тело — по байту раз в 50 мс.
+        Slow,
     }
 
     /// Локальный HTTP-сервер по сценарию: `i`-й запрос — `script[i]` (дальше — последний);
@@ -1458,7 +1492,7 @@ mod tests {
                 let (status, sent) = match step {
                     Scripted::Status(c) => (c, &body[..0]),
                     Scripted::Cut(n) => (200, &body[..n]),
-                    Scripted::Full => (200, body),
+                    Scripted::Full | Scripted::Slow => (200, body),
                 };
                 let len = if matches!(step, Scripted::Status(_)) {
                     0
@@ -1469,6 +1503,15 @@ mod tests {
                     "HTTP/1.1 {status} X\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
                 );
                 let _ = s.write_all(head.as_bytes());
+                if matches!(step, Scripted::Slow) {
+                    for b in sent.chunks(1) {
+                        if s.write_all(b).and_then(|()| s.flush()).is_err() {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    continue;
+                }
                 let _ = s.write_all(sent);
                 let _ = s.flush();
             }
@@ -1504,7 +1547,7 @@ mod tests {
         ] {
             let (url, hits) = serve_script(BUNDLE, script);
             let dest = d.join(format!("{name}.zip"));
-            download_with_retry(&url, &dest, size, &PAUSES_MS).unwrap();
+            download_with_retry(&url, &dest, size, &PAUSES_MS, &|| false).unwrap();
             assert_eq!(std::fs::read(&dest).unwrap(), BUNDLE, "{name}");
             assert_eq!(
                 hits.load(Ordering::SeqCst),
@@ -1521,15 +1564,18 @@ mod tests {
         let d = tmp("download_retry_fail");
         let size = Some(BUNDLE.len() as u64);
         let (url, hits) = serve_script(BUNDLE, vec![Scripted::Status(503)]);
-        let e = download_with_retry(&url, &d.join("a.zip"), size, &PAUSES_MS).unwrap_err();
+        let e =
+            download_with_retry(&url, &d.join("a.zip"), size, &PAUSES_MS, &|| false).unwrap_err();
         assert!(e.to_string().contains("503"), "{e}");
         assert_eq!(hits.load(Ordering::SeqCst), 4);
         let (url, hits) = serve_script(BUNDLE, vec![Scripted::Status(404)]);
-        let e = download_with_retry(&url, &d.join("b.zip"), size, &PAUSES_MS).unwrap_err();
+        let e =
+            download_with_retry(&url, &d.join("b.zip"), size, &PAUSES_MS, &|| false).unwrap_err();
         assert!(e.to_string().contains("404"), "{e}");
         assert_eq!(hits.load(Ordering::SeqCst), 1);
         let (url, hits) = serve_script(BUNDLE, vec![Scripted::Full]);
-        let e = download_with_retry(&url, &d.join("c.zip"), Some(4), &PAUSES_MS).unwrap_err();
+        let e = download_with_retry(&url, &d.join("c.zip"), Some(4), &PAUSES_MS, &|| false)
+            .unwrap_err();
         assert!(matches!(e, FetchError::SizeExceeded { .. }), "{e}");
         assert_eq!(hits.load(Ordering::SeqCst), 1);
         assert_eq!(
@@ -1540,5 +1586,58 @@ mod tests {
                 Duration::from_secs(10)
             ]
         );
+    }
+
+    /// M8.10 §11, D29: флаг остановки прерывает загрузку с повторами — до первой попытки, в паузе
+    /// перед повтором и между блоками тела; итог — [`FetchError::Stopped`] без новых попыток.
+    #[test]
+    fn download_with_retry_stops_on_flag() {
+        use std::sync::atomic::AtomicBool;
+        let d = tmp("download_retry_stop");
+        let size = Some(BUNDLE.len() as u64);
+        // до первой попытки — в сеть не ходит
+        let (url, hits) = serve_script(BUNDLE, vec![Scripted::Full]);
+        let e =
+            download_with_retry(&url, &d.join("a.zip"), size, &PAUSES_MS, &|| true).unwrap_err();
+        assert!(matches!(e, FetchError::Stopped), "{e}");
+        assert_eq!(e.to_string(), "загрузка остановлена");
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        // флаг, поднятый через `after`
+        let raised = |after: Duration| {
+            let flag = std::sync::Arc::new(AtomicBool::new(false));
+            let f = flag.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(after);
+                f.store(true, Ordering::SeqCst);
+            });
+            flag
+        };
+        // в паузе перед повтором (10 с) — сразу, а не после паузы
+        let (url, hits) = serve_script(BUNDLE, vec![Scripted::Status(503)]);
+        let flag = raised(Duration::from_millis(300));
+        let long = [Duration::from_secs(10), Duration::from_secs(10)];
+        let t = Instant::now();
+        let e = download_with_retry(&url, &d.join("b.zip"), size, &long, &|| {
+            flag.load(Ordering::SeqCst)
+        })
+        .unwrap_err();
+        assert!(matches!(e, FetchError::Stopped), "{e}");
+        assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        // между блоками тела: медленный ответ (по байту в 50 мс — ~1,2 с на всё тело)
+        let (url, hits) = serve_script(BUNDLE, vec![Scripted::Slow]);
+        let flag = raised(Duration::from_millis(300));
+        let t = Instant::now();
+        let e = download_with_retry(&url, &d.join("c.zip"), size, &long, &|| {
+            flag.load(Ordering::SeqCst)
+        })
+        .unwrap_err();
+        assert!(matches!(e, FetchError::Stopped), "{e}");
+        assert!(
+            t.elapsed() < Duration::from_millis(1000),
+            "{:?}",
+            t.elapsed()
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
     }
 }

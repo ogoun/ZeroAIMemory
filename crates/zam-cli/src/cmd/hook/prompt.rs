@@ -35,7 +35,14 @@
 //! сети и при выключенных подсказках запроса; `/recall(prompt)` получает остаток канала. M8.8:
 //! за ним — невыданные строки итогов субагентов (очередь `subdone-*`,
 //! [`super::subagent_stop::take_lines`]) — им место до половины остатка канала отводится раньше
-//! отложенного вывода, иначе дайджест старта при `resume` занимал канал целиком.
+//! отложенного вывода, иначе дайджест старта при `resume` занимал канал целиком. M8.10 §4.2:
+//! очередь берётся до запросов к серверу — подтверждения показа выданных ею подсказок к ошибке
+//! уходят полем `ack` этого же `/recall(prompt)` ([`super::post_recall_with`]), и сервер не
+//! повторяет их в ответе; после сжатия их несёт пакет восстановления (эпоха до сжатия), а
+//! `/recall(prompt)` — нет; пакет восстановления выключен — метка сжатия снимается сразу (ждать
+//! нечего, подтверждения не застревают). M8.10 §4.1: ссылки всего вывода (очередь, ответ
+//! запроса, пакет восстановления) — в выданные сессии ([`deferred::remember_ids`]): очередь не
+//! повторит строку, все ссылки которой агент уже получил.
 //!
 //! M8.4 §3 (локальный препроцессинг запроса): `hooks.preprocess.on` в кэше `hooks.json`
 //! ([`super::Settings::preprocess`]) — `/recall` с `deep: true`, промпт до [`PROMPT_DEEP_MAX`]
@@ -115,7 +122,7 @@ pub fn run(env: &Env, inp: &Input, s: &Settings) -> Output {
     // отложенного вывода (новый дайджест старта при `resume` иначе занимал канал целиком, и
     // строка итога ждала запроса, которого в `kimi -p` нет)
     let subs = match session {
-        Some(id) if env.agent.defers(Kind::PostTool) => {
+        Some(id) if env.defers(Kind::PostTool) => {
             super::subagent_stop::take_lines(env, id, budget / 2)
         }
         _ => String::new(),
@@ -127,8 +134,14 @@ pub fn run(env: &Env, inp: &Input, s: &Settings) -> Output {
     };
     // Kimi Code (M8.5): контекст сжат посреди хода — пакет восстановления на месте отложенного
     // вывода (очередь ждёт следующего запроса)
-    let recover = (deferred::compacted(env, session) && s.flag_on(Flag::Recovery))
-        .then(|| budget.saturating_sub(RECOVERY_SEP));
+    let compacted = deferred::compacted(env, session);
+    let recover =
+        (compacted && s.flag_on(Flag::Recovery)).then(|| budget.saturating_sub(RECOVERY_SEP));
+    // пакет восстановления выключен — метке ждать нечего, а с ней подтверждения показа не ушли
+    // бы ни с одним запросом (review T8 N1)
+    if let Some(id) = session.filter(|_| compacted && recover.is_none()) {
+        deferred::clear_compacted(env, id);
+    }
     let queued = if recover.is_some() {
         String::new()
     } else {
@@ -145,7 +158,12 @@ pub fn run(env: &Env, inp: &Input, s: &Settings) -> Output {
         Some(r) => join_parts(late.as_deref().unwrap_or(""), &join_parts(&r, &subs)),
         None => pending,
     };
-    with_hint(&inp.event, deferred::join(&inp.event, &first, out), hint)
+    let out = with_hint(&inp.event, deferred::join(&inp.event, &first, out), hint);
+    // Kimi Code (M8.10 §4.1): ссылки всего вывода — в выданные сессии, очередь их не повторит
+    if let (Some(id), Some(text)) = (session, out.context_text()) {
+        deferred::remember_ids(env, id, text);
+    }
+    out
 }
 
 /// Запас на разделитель между пакетом восстановления и подсказками запроса, байт.

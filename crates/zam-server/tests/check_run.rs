@@ -2,7 +2,8 @@
 //! глубокий поиск вне бюджета; вердикт к базе на сервере (ночные прогоны за дату через
 //! `check::run_night` с замороженными часами); принятие нормы; копия, переиндексация, предел,
 //! прерванный прогон; подсказки выключены; посторонние вопросы по решениям; строка дайджеста;
-//! ручной прогон (409, остановка), срок хранения, выключатели, маска для токена.
+//! ручной прогон (409, остановка), срок хранения, выключатели, маска для токена; счётчик всех
+//! провалов прогона `metrics.fail_counts` (M8.10 §8).
 //!
 //! Сервер без модели — поиск без векторов (`degraded`); тесты вердикта по FTS ставят тестовую
 //! точку «с векторами» (`set_degraded(Some(false))`). Тесты с моделью (MiniLM, Qdrant) без
@@ -50,13 +51,25 @@ fn question(i: usize) -> String {
 
 /// Проба вида `probe` части `test` о цели `target`.
 async fn add_probe(a: &Api, user: Id, space: Id, q: &str, target: &str) -> Id {
+    add_kind_probe(a, user, space, q, target, ProbeKind::Probe).await
+}
+
+/// Проба вида `kind` части `test` о цели `target`.
+async fn add_kind_probe(
+    a: &Api,
+    user: Id,
+    space: Id,
+    q: &str,
+    target: &str,
+    kind: ProbeKind,
+) -> Id {
     let db = a.st.users.get(user).await.unwrap();
     let out = zam_store::probes::insert_probe(
         &db,
         NewProbe {
             space: Some(space),
             question: q.into(),
-            kind: ProbeKind::Probe,
+            kind,
             targets: vec![ProbeTarget {
                 target: target.into(),
                 rev: 1,
@@ -1095,6 +1108,22 @@ async fn check_negatives_per_solution() {
         );
     }
     assert_eq!(j["metrics"]["negatives_n"], 2 * per);
+    // счётчик провалов (M8.10 §8; рецензия C, T11 Minor 3б): показанный подсказкой посторонний
+    // вопрос — провал `negative.prompt_threshold`, ровно столько, сколько строк с `prompt_rank > 0`
+    let shown = neg
+        .iter()
+        .filter(|r| r["prompt_rank"].as_u64().is_some_and(|n| n > 0))
+        .count() as u64;
+    let fc = &j["metrics"]["fail_counts"];
+    assert_eq!(
+        fc["by_kind"]["negative"]["prompt_threshold"]
+            .as_u64()
+            .unwrap_or(0),
+        shown,
+        "{fc}"
+    );
+    assert_eq!(by_kind_sum(fc), fc["total"].as_u64().unwrap(), "{fc}");
+    assert_eq!(j["metrics"]["prompt_on"], true, "подсказки включены");
     // без решений — посторонние вопросы без решения (`space` пуст)
     let (b, _) = fixture("check-neg-none", 1, |_| {}).await;
     let ctx = NightCtx::new(b.st.clone());
@@ -1873,4 +1902,117 @@ mod ml {
             "{r}"
         );
     }
+}
+
+/// Подсказки к запросу выключены у пользователя (посторонние вопросы не идут, пробы — только
+/// поиском).
+async fn prompt_off(a: &Api) {
+    let r = a
+        .adm(
+            Method::PATCH,
+            &format!("/api/v1/admin/users/{}/settings", a.admin_id()),
+            Some(json!({"hooks": {"prompt": false}})),
+            None,
+        )
+        .await;
+    ok(&r, StatusCode::OK);
+}
+
+/// Сумма счётчиков `fail_counts.by_kind` по видам и советам.
+fn by_kind_sum(fc: &Value) -> u64 {
+    fc["by_kind"]
+        .as_object()
+        .unwrap_or_else(|| panic!("{fc}"))
+        .values()
+        .flat_map(|c| c.as_object().unwrap().values())
+        .map(|n| n.as_u64().unwrap())
+        .sum()
+}
+
+/// M8.10 §8: `metrics.fail_counts` — все провалы прогона, а не первые 20: 23 провала трёх видов
+/// (18 вопросов исполнителя, 3 ручные, 2 из кэша выжимок; слов вопросов нет нигде — совет
+/// `term`) — в `failing` 20, `total` 23, сумма по видам и советам равна `total`; у
+/// `GET /check/status` — то же поле верхнего уровня (зеркало `last.metrics`), список — 20;
+/// признак `check_fail_counts`.
+#[tokio::test]
+async fn fail_counts_all_failures() {
+    let _serial = SERIAL.lock().await;
+    let _reset = Reset;
+    quick();
+    let (a, notes) = fixture("check-fail-counts", 1, |_| {}).await;
+    prompt_off(&a).await;
+    let kn = space_of(&a, a.st.admin_id, SpaceKind::Knowledge).await;
+    let target = format!("n:{}", notes[0]);
+    for (kind, n) in [
+        (ProbeKind::Probe, 18),
+        (ProbeKind::Manual, 3),
+        (ProbeKind::Cache, 2),
+    ] {
+        let k = kind.as_str();
+        for i in 0..n {
+            let q = format!("{k}absent{i} {k}missing{i}");
+            add_kind_probe(&a, a.st.admin_id, kn, &q, &target, kind).await;
+        }
+    }
+    let ctx = NightCtx::new(a.st.clone());
+    let run = check::run_now(&ctx, a.st.admin_id, Trigger::Manual)
+        .await
+        .unwrap();
+    let j = run_json(&a, &run.to_string()).await;
+    let m = &j["metrics"];
+    assert_eq!(
+        m["failing"].as_array().map(Vec::len),
+        Some(check::run::FAILING_MAX),
+        "{m}"
+    );
+    let fc = &m["fail_counts"];
+    assert_eq!(
+        fc,
+        &json!({"total": 23, "by_kind": {
+            "probe": {"term": 18}, "manual": {"term": 3}, "cache": {"term": 2},
+        }}),
+        "{m}"
+    );
+    assert_eq!(by_kind_sum(fc), fc["total"].as_u64().unwrap(), "{fc}");
+    // пробы, которые нашлись, в счётчик не входят
+    let found = j["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["search_rank"].is_u64())
+        .count();
+    assert_eq!(found, 1, "{j}");
+    let s = a.t(Method::GET, "/api/v1/check/status", None).await.json();
+    assert_eq!(&s["fail_counts"], fc, "{s}");
+    assert_eq!(s["failing"].as_array().map(Vec::len), Some(20), "{s}");
+    let h = a.t(Method::GET, "/api/v1/health", None).await.json();
+    assert!(
+        h["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f == "check_fail_counts"),
+        "{h}"
+    );
+}
+
+/// M8.10 §8: все пробы нашлись — `fail_counts = {total: 0, by_kind: {}}` (нулевые счётчики не
+/// пишутся), у статуса — то же.
+#[tokio::test]
+async fn fail_counts_zero_without_kinds() {
+    let _serial = SERIAL.lock().await;
+    let _reset = Reset;
+    quick();
+    let (a, _) = fixture("check-fail-counts-zero", 3, |_| {}).await;
+    prompt_off(&a).await;
+    let ctx = NightCtx::new(a.st.clone());
+    let run = check::run_now(&ctx, a.st.admin_id, Trigger::Manual)
+        .await
+        .unwrap();
+    let j = run_json(&a, &run.to_string()).await;
+    let m = &j["metrics"];
+    assert_eq!(m["failing"], json!([]), "{m}");
+    assert_eq!(m["fail_counts"], json!({"total": 0, "by_kind": {}}), "{m}");
+    let s = a.t(Method::GET, "/api/v1/check/status", None).await.json();
+    assert_eq!(s["fail_counts"], json!({"total": 0, "by_kind": {}}), "{s}");
 }

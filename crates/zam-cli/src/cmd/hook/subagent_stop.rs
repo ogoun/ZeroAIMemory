@@ -25,11 +25,12 @@
 //!    `shown-*` сессии субагента) — `{"decision": "block", "reason": …}` и **больше ничего**:
 //!    снимок, очередь и итог родителю — при следующем `SubagentStop` этого субагента.
 //! 5. Иначе: снимок — `PUT /sessions/<родитель>:<agent_id>/snapshot` через очередь `snapq-*` с
-//!    регистрацией сессии (`POST /sessions` с `parent_id`; [`super::snapshot_queue::store_subagent`])
-//!    в сроке [`PUT_MS`]; очередь учёта вывода сессии субагента (подсказки его хуков) — тем же
-//!    клиентом; строки итога ([`handoff_lines`]) — в очередь `subdone-<родитель>.json` ([`Done`],
-//!    ключ — `agent_id`, без него — хэш задачи и итога; повтор ключа не пишется, кроме записи
-//!    запасного пути — её итог `SubagentStop` заменяет, [`push_done`]).
+//!    регистрацией сессии (`POST /sessions` с `parent_id`;
+//!    [`super::snapshot_queue::store_subagent`]) в сроке [`PUT_MS`]; очередь учёта вывода сессии
+//!    субагента (подсказки его хуков) — тем же клиентом; строки итога ([`handoff_lines`]) — в
+//!    очередь `subdone-<родитель>.json` ([`Done`], ключ — `agent_id`, без него — хэш задачи и
+//!    итога; повтор ключа не пишется, кроме записи запасного пути — её итог `SubagentStop`
+//!    заменяет, [`push_done`]).
 //!
 //! **Родителю** ([`deliver`], `post-tool` родителя — вход без `agent_id`, в режиме успеха):
 //! невыданные записи `subdone-*` (сначала — субагент этого инструмента делегирования по `agentId`
@@ -171,7 +172,7 @@ pub fn save_task(env: &Env, child: &str, agent_type: &str, task: &str, title: Op
     if task.trim().is_empty() {
         return;
     }
-    let _ = std::fs::create_dir_all(env.cache_dir());
+    let _ = super::cache::create_cache_dir(&env.cache_dir());
     let t = SubTask {
         at: Timestamp::now(),
         agent_type: agent_type.to_string(),
@@ -578,7 +579,7 @@ pub fn handoff_lines(
 /// обратно (пусто — файл удаляется). Замок не взят за `wait` — работа без него (fail-open).
 fn with_done<T>(env: &Env, parent: &str, wait: Duration, f: impl FnOnce(&mut Vec<Done>) -> T) -> T {
     let path = done_path(env, parent);
-    let _ = std::fs::create_dir_all(env.cache_dir());
+    let _ = super::cache::create_cache_dir(&env.cache_dir());
     let lock = cache::file_lock(&path, wait);
     let mut q: Vec<Done> = cache::read_json_file::<Vec<Done>>(&path)
         .ok()
@@ -707,7 +708,7 @@ pub fn deliver(env: &Env, inp: &Input, s: &Settings, tool: &str) -> Option<Strin
     if !handoff && !has_queue {
         return None;
     }
-    let defer = env.agent.defers(Kind::PostTool);
+    let defer = env.defers(Kind::PostTool);
     let resp = if handoff { response(inp) } else { None };
     let want = resp
         .as_ref()
@@ -851,7 +852,7 @@ fn fallback(
         || !snap.data.commands.is_empty()
         || lines.contains('\n')
         || writes > 0;
-    let defer = env.agent.defers(Kind::PostTool);
+    let defer = env.defers(Kind::PostTool);
     let done = Done {
         key,
         agent_id,

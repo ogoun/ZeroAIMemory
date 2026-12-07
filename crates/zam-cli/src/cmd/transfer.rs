@@ -56,7 +56,7 @@ pub struct ExportArgs<'a> {
 }
 
 /// Пространство экспорта (см. модуль).
-fn space_of(ctx: &Ctx, flag: Option<&str>) -> Result<String, CliError> {
+pub(super) fn space_of(ctx: &Ctx, flag: Option<&str>) -> Result<String, CliError> {
     match flag.map(str::trim) {
         Some("solution") => ctx.solution.as_ref().map(|s| s.id.clone()).ok_or_else(|| {
             CliError::config(

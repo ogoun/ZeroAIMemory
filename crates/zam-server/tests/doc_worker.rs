@@ -62,6 +62,7 @@ async fn worker_roundtrip_extract() {
         .extract(
             DocKind::Text,
             Bytes::from_static("строка текста".as_bytes()),
+            pool.timeout(),
         )
         .await
         .unwrap();
@@ -75,7 +76,7 @@ async fn worker_roundtrip_extract() {
         Page::default().line(72.0, 700.0, "Second page").image(),
     ]);
     let x = pool
-        .extract(DocKind::Pdf, Bytes::from(pdf.clone()))
+        .extract(DocKind::Pdf, Bytes::from(pdf.clone()), pool.timeout())
         .await
         .unwrap();
     assert_eq!(x.kind, DocKind::Pdf);
@@ -95,7 +96,11 @@ async fn worker_roundtrip_extract() {
     assert!(png.starts_with(b"\x89PNG"));
     // повреждённый PDF — ошибка документа, процесс жив
     let e = pool
-        .extract(DocKind::Pdf, Bytes::from_static(b"%PDF-1.4 garbage"))
+        .extract(
+            DocKind::Pdf,
+            Bytes::from_static(b"%PDF-1.4 garbage"),
+            pool.timeout(),
+        )
         .await
         .unwrap_err();
     assert!(
@@ -190,7 +195,7 @@ async fn missing_pdfium_unsupported() {
     );
     let pdf = build(&[Page::default().line(72.0, 700.0, "x")]);
     let e = pool
-        .extract(DocKind::Pdf, Bytes::from(pdf))
+        .extract(DocKind::Pdf, Bytes::from(pdf), pool.timeout())
         .await
         .unwrap_err();
     assert_eq!(e, ParseFailure::Doc(DocError::Unsupported));
@@ -199,7 +204,11 @@ async fn missing_pdfium_unsupported() {
     assert_eq!(pool.ping().await.unwrap(), Some(why));
     // прочие виды — работают
     let x = pool
-        .extract(DocKind::Csv, Bytes::from_static(b"a,b\n1,2\n"))
+        .extract(
+            DocKind::Csv,
+            Bytes::from_static(b"a,b\n1,2\n"),
+            pool.timeout(),
+        )
         .await
         .unwrap();
     assert!(!x.units.is_empty());
@@ -215,7 +224,11 @@ async fn too_large_rejected_before_worker() {
         exe(),
     );
     let e = pool
-        .extract(DocKind::Text, Bytes::from_static(b"01234567890"))
+        .extract(
+            DocKind::Text,
+            Bytes::from_static(b"01234567890"),
+            pool.timeout(),
+        )
         .await
         .unwrap_err();
     assert_eq!(e, ParseFailure::Doc(DocError::TooLarge));
@@ -334,4 +347,25 @@ async fn worker_long_reason_capped() {
         "{}",
         why.len()
     );
+}
+
+/// Волна исправлений M8.10 (рецензия C Important 1): задание, которое вызывающий бросил, пока
+/// оно ждало слот, слот не выполняет — счётчик выполненных его не видит, пропущенных — видит.
+#[tokio::test]
+async fn abandoned_queued_job_skipped() {
+    let pool = DocPool::with_program(&cfg(), exe());
+    pool.test_op(TestOp::Sleep(1)).await.unwrap();
+    assert_eq!(pool.jobs(), (1, 0));
+    let busy = pool.test_op(TestOp::Sleep(1500));
+    let abandon = async {
+        // единственный слот занят: задание ждёт в очереди и брошено по сроку ожидания
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let r =
+            tokio::time::timeout(Duration::from_millis(200), pool.test_op(TestOp::Sleep(1))).await;
+        assert!(r.is_err(), "слот занят — ответа нет");
+    };
+    let (r, ()) = tokio::join!(busy, abandon);
+    r.unwrap();
+    pool.test_op(TestOp::Sleep(1)).await.unwrap();
+    assert_eq!(pool.jobs(), (3, 1), "брошенное задание пропущено");
 }

@@ -207,7 +207,7 @@ pub fn run(env: &Env, inp: &Input) -> Output {
         text: text.to_string(),
         fetched_at: cache::now_rfc3339(),
     };
-    let _ = std::fs::create_dir_all(env.cache_dir());
+    let _ = super::cache::create_cache_dir(&env.cache_dir());
     match write_json_file(&path(env, session), &late) {
         Ok(()) => env.log(&format!(
             "доставка с опозданием: recall({event}) получен за {} мс",
@@ -260,7 +260,11 @@ pub fn merge(env: &Env, inp: &Input, out: Output) -> Output {
     if !(stop || matches!(env.kind, Kind::PreTool | Kind::PostTool)) {
         return out;
     }
-    if stop && inp.v["stop_hook_active"].as_bool() == Some(true) {
+    // вставка в результат инструмента (Kimi ≥ порога, M8.10 §4.3) — без записи с опозданием:
+    // она ждёт следующего хука (иначе снятая запись пропала бы мимо вывода)
+    if (stop && inp.v["stop_hook_active"].as_bool() == Some(true))
+        || matches!(out, Output::ToolResult { .. })
+    {
         return out;
     }
     let Some(late) = take(env, inp.session_id.as_deref()) else {

@@ -2,9 +2,11 @@
 //! одна строка, в остальное время — тишина.
 //!
 //! **Правило** **[решение исполнителя M8.5]**: строка — только на старте новой сессии (`source`
-//! `startup` | `clear` или его нет) проекта с решением, если в буфере (записи `changelog` с
+//! `startup` | `clear` или его нет) проекта с решением и журналом изменений (запомненный
+//! `--write <файл>` — `[changes] file` в `.zeroaimemory/config.toml`, иначе `CHANGELOG.md` корня;
+//! нет ни того, ни другого — строки нет, M8.10 §17.6в п. 3), если в буфере (записи `changelog` с
 //! последнего релиза решения, как у `zam changes flush` без `--since`) есть записи без метки в
-//! `CHANGELOG.md` корня проекта, и сейчас ключевая точка ([`key_point`]):
+//! этом журнале ([`unwritten`]), и сейчас ключевая точка ([`key_point`]):
 //! - на `HEAD` стоит git-тег — выпуск;
 //! - `HEAD` — коммит слияния (два родителя и больше) на основной ветке (`main`, `master`) —
 //!   ветку только что слили;
@@ -15,18 +17,28 @@
 //! обход документов проекта слишком дорог для хука старта — его даёт сама команда.
 //!
 //! **Стоимость**: свой поток параллельно запросам старта — два запроса ленты (последний релиз;
-//! записи буфера — одна страница до 200, больше — «N+»), чтение меток `CHANGELOG.md` и, если в
+//! записи буфера — одна страница до 200, больше — «N+»), чтение меток журнала изменений и, если в
 //! буфере есть записи, `git log -1` (один процесс). Не успел к концу бюджета HTTP хука или сбой
 //! — строки нет (в `hooks.log` — только ответ сервера с ошибкой). Хук `session_start` вызывает
 //! [`spawn`] и [`with_note`] — отдельным разделом, чтобы правки дайджеста другими этапами не
 //! пересекались.
+//!
+//! **Место в канале** (M8.10 §17.3): строку считает свой поток параллельно `/recall`, ждать её до
+//! запроса нельзя — если она возможна ([`possible`]; то же условие запускает поток в [`spawn`]),
+//! хук вычитает из предела канала место её наибольшей формы ([`reserve`]); строки не оказалось —
+//! место пустует.
 use std::path::Path;
 use std::sync::mpsc::Receiver;
 
-use super::{CHANGELOG_FILE, Since, latest_release, live_after, read_changelog, render};
+use serde_json::Value;
+
+use super::{
+    CHANGELOG_FILE, Since, changelog_path, latest_release, live_after, read_changelog, render,
+};
 use crate::client::{CliError, Client, read_json};
 use crate::cmd::code::scan;
-use crate::cmd::hook::Env;
+use crate::cmd::hook::output;
+use crate::cmd::hook::{Agent, Env};
 
 /// Записей в буфере, с которых строка появляется и без тега и слияния.
 pub const NOTE_MIN: usize = 20;
@@ -129,8 +141,9 @@ pub fn line(pending: usize, more: bool, since: &Since, point: &Point) -> String 
     )
 }
 
-/// Записи буфера без метки в `CHANGELOG.md` корня `root`: число, есть ли ещё за страницей (и все
-/// на ней — без метки), точка отсчёта.
+/// Записи буфера без метки в журнале изменений проекта `root` ([`changelog_path`]: запомненный
+/// `[changes] file` или `CHANGELOG.md` корня, M8.10 §17.6в п. 3): число, есть ли ещё за
+/// страницей (и все на ней — без метки), точка отсчёта.
 pub fn pending(client: &Client, guid: &str, root: &Path) -> Result<(usize, bool, Since), CliError> {
     let since = latest_release(client, guid)?.map_or_else(Since::all, |e| Since::of_release(&e));
     let mut q: Vec<(&str, &str)> = vec![("kind", "changelog"), ("limit", PAGE)];
@@ -140,17 +153,22 @@ pub fn pending(client: &Client, guid: &str, root: &Path) -> Result<(usize, bool,
     let v = read_json(client.get(&format!("/spaces/{guid}/entries"), &q)?)?;
     let page = v["items"].as_array().map_or(&[][..], Vec::as_slice);
     let items = live_after(page, &since);
-    let have = read_changelog(&root.join(CHANGELOG_FILE))
-        .ok()
-        .flatten()
-        .map(|t| render::written_ids(&t))
-        .unwrap_or_default();
-    let n = items
-        .iter()
-        .filter(|e| !e["id"].as_str().is_some_and(|id| have.contains(id)))
-        .count();
+    let n = unwritten(&items, root);
     let more = !v["next_cursor"].is_null() && n == items.len() && n > 0;
     Ok((n, more, since))
+}
+
+/// Записи `items` без метки `<!-- zam:c:<id> -->` в журнале изменений проекта `root`
+/// ([`changelog_path`]); журнала нет или он не прочитан — все.
+pub fn unwritten(items: &[Value], root: &Path) -> usize {
+    let have = changelog_path(root)
+        .and_then(|p| read_changelog(&p).ok().flatten())
+        .map(|t| render::written_ids(&t))
+        .unwrap_or_default();
+    items
+        .iter()
+        .filter(|e| !e["id"].as_str().is_some_and(|id| have.contains(id)))
+        .count()
 }
 
 /// Строка для сессии (см. модуль) или `None`. Бюджет вышел, срок запроса, сеть — молча (это
@@ -175,9 +193,52 @@ fn compute(env: &Env, guid: &str) -> Option<String> {
     Some(line(n, more, &since, &point))
 }
 
-/// Запуск подсчёта в своём потоке (см. модуль): не старт новой сессии или нет решения — `None`.
+/// Старт новой сессии: `source` — `startup` | `clear` или его нет.
+fn new_session(source: Option<&str>) -> bool {
+    matches!(source, None | Some("startup" | "clear"))
+}
+
+/// Возможна ли строка на этом старте (M8.10 §17.3): старт новой сессии, решение проекта есть и
+/// есть журнал изменений ([`changelog_path`]: запомненный `[changes] file` или `CHANGELOG.md`
+/// корня; M8.10 §17.6в п. 3 — без журнала строки нет). Одно условие и для места строки в канале
+/// ([`reserve`] в `output_limit`), и для запуска её подсчёта ([`spawn`]): строка, место которой
+/// не вычтено, не появляется (правка рецензии T13а, Important 1). Без сети и git — до `/recall`:
+/// чтение `.zeroaimemory/config.toml` и `stat` журнала и ссылок на пути к нему только внутри
+/// корня (сетевой путь и цель ссылки вне корня отвергаются по тексту — проверка 3, G1).
+pub fn possible(env: &Env, source: Option<&str>) -> bool {
+    new_session(source) && env.solution.is_some() && changelog_path(&env.root).is_some()
+}
+
+/// Метка выпуска наибольшей формы строки для [`reserve`]: до 64 символов (`data.version` записи
+/// `release`).
+const RESERVE_LABEL_CHARS: usize = 64;
+/// Число записей наибольшей формы строки для [`reserve`] («9999+»).
+const RESERVE_PENDING: usize = 9999;
+/// Тег на `HEAD` наибольшей формы строки для [`reserve`], знаков (`v0.0.35-m8.10.10`).
+const RESERVE_TAG_CHARS: usize = 16;
+
+/// Место строки [`line`] наибольшей формы в единицах канала `agent`, без разделителя (M8.10
+/// §17.3): «9999+» записей, выпуск с меткой из 64 знаков ASCII, ключевая точка — «записей не
+/// меньше …» или тег до 16 знаков (у Codex и Kimi — байты, наибольшая — первая, у Claude Code —
+/// символы, тег). Тег длиннее даёт строку длиннее — её срежет страховка клиента.
+pub fn reserve(agent: Agent) -> usize {
+    let since = Since {
+        by: "release",
+        label: "9".repeat(RESERVE_LABEL_CHARS),
+        at: None,
+        strict: true,
+    };
+    [Point::Many, Point::Tag("v".repeat(RESERVE_TAG_CHARS))]
+        .iter()
+        .map(|p| output::size_in(&line(RESERVE_PENDING, true, &since, p), agent))
+        .max()
+        .unwrap_or_default()
+}
+
+/// Запуск подсчёта в своём потоке (см. модуль): строка невозможна ([`possible`]: не старт новой
+/// сессии или нет решения) — `None`.
 pub fn spawn(env: &Env, source: Option<&str>) -> Option<Receiver<Option<String>>> {
-    if !matches!(source, None | Some("startup" | "clear")) {
+    if !possible(env, source) {
         return None;
     }
     let guid = env.solution.as_ref()?.id.clone();
@@ -205,8 +266,56 @@ pub fn with_note(rx: Option<Receiver<Option<String>>>, env: &Env, text: &str) ->
 
 #[cfg(test)]
 mod tests {
+    use super::super::{remembered_file, with_remembered};
     use super::*;
     use serde_json::json;
+
+    fn tmp(name: &str) -> std::path::PathBuf {
+        let d = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-tmp/zam-cli-changes-note")
+            .join(name);
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// M8.10 §17.6в п. 3: метки сверяются с журналом из `[changes] file` (запись пути —
+    /// слиянием, чужие таблицы, комментарий и CRLF на месте), а не с `CHANGELOG.md` корня; без
+    /// запомненного пути — корневой; нет ни того, ни другого — журнала нет (и строки нет).
+    #[test]
+    fn pending_uses_remembered_changelog_path() {
+        let root = tmp("remembered");
+        let items = [
+            json!({"id": "01A"}),
+            json!({"id": "01B"}),
+            json!({"id": "01C"}),
+        ];
+        let m = render::marker;
+        assert_eq!(changelog_path(&root), None);
+        assert_eq!(unwritten(&items, &root), 3);
+        std::fs::write(root.join("CHANGELOG.md"), format!("- a {}\n", m("01A"))).unwrap();
+        assert_eq!(changelog_path(&root), Some(root.join("CHANGELOG.md")));
+        assert_eq!(unwritten(&items, &root), 2);
+        // запомненный путь сильнее корневого журнала
+        let rel = "ZeroTranslator/docs/CHANGELOG.md";
+        std::fs::create_dir_all(root.join("ZeroTranslator/docs")).unwrap();
+        let text = format!("- a {}\n- b {}\n", m("01A"), m("01B"));
+        std::fs::write(root.join(rel), text).unwrap();
+        let old = "# свои настройки\r\n[hooks]\r\nsession_start = true\r\n";
+        let cfg = with_remembered(Some(old), rel).unwrap().unwrap();
+        assert!(
+            cfg.starts_with(old) && cfg.contains(&format!("[changes]\r\nfile = \"{rel}\"\r\n")),
+            "{cfg:?}"
+        );
+        std::fs::create_dir_all(root.join(".zeroaimemory")).unwrap();
+        std::fs::write(root.join(".zeroaimemory/config.toml"), &cfg).unwrap();
+        assert_eq!(remembered_file(&root), Some(Ok(rel.to_string())));
+        assert_eq!(changelog_path(&root), Some(root.join(rel)));
+        assert_eq!(unwritten(&items, &root), 1);
+        // тот же путь — файл не меняется; не таблица `changes` — ошибка, файл не трогается
+        assert_eq!(with_remembered(Some(&cfg), rel), Ok(None));
+        assert!(with_remembered(Some("changes = 1\n"), rel).is_err());
+    }
 
     #[test]
     fn head_parsed() {
@@ -265,5 +374,40 @@ mod tests {
         );
         let l = line(200, true, &Since::all(), &Point::Many);
         assert!(l.contains("200+ записей changelog, ещё не в"), "{l}");
+    }
+
+    /// M8.10 §17.3: место строки покрывает её формы — наибольшее число, длинная метка выпуска,
+    /// теги до 16 знаков, слияние; в единицах агента (байты у Codex и Kimi, символы у Claude).
+    #[test]
+    fn reserve_covers_longest_line() {
+        let rel = |v: &str| Since::of_release(&json!({"data": {"version": v}, "created_at": "x"}));
+        let long = rel(&"v".repeat(RESERVE_LABEL_CHARS));
+        let tag = Point::Tag("v".repeat(RESERVE_TAG_CHARS));
+        let forms = [
+            line(RESERVE_PENDING, true, &long, &Point::Many),
+            line(RESERVE_PENDING, true, &long, &tag),
+            line(
+                RESERVE_PENDING,
+                true,
+                &long,
+                &Point::Tag("v0.0.35-m8.10".into()),
+            ),
+            line(RESERVE_PENDING, true, &long, &Point::Merge("master".into())),
+            line(200, true, &Since::all(), &Point::Many),
+            line(3, false, &rel("0.0.24"), &Point::Merge("main".into())),
+        ];
+        for agent in [Agent::Codex, Agent::Kimi, Agent::Claude] {
+            let r = reserve(agent);
+            for f in &forms {
+                assert!(output::size_in(f, agent) <= r, "{agent:?}: {f}");
+            }
+            // наибольшая форма: у байтов — «записей не меньше …», у символов — тег
+            let top = if agent == Agent::Claude { 1 } else { 0 };
+            assert_eq!(r, output::size_in(&forms[top], agent), "{agent:?}");
+        }
+        // у Codex — около 350 байт: место строки не съедает канал
+        let codex = reserve(Agent::Codex);
+        assert!((300..=400).contains(&codex), "{codex}");
+        assert!(reserve(Agent::Claude) < codex);
     }
 }

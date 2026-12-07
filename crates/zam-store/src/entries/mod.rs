@@ -61,8 +61,9 @@ pub use reports::{
     first_images, report_blob_meta_by_sha,
 };
 pub use triggers::{
-    KEYWORD_MAX_CHARS, NewTrigger, PATTERN_MAX_CHARS, TOOLS_MAX, TRIGGERS_MAX, Trigger,
-    TriggerKind, TriggerRow, active_triggers, entry_triggers, set_triggers, validate_trigger,
+    BROAD_PROGRAMS, KEYWORD_MAX_CHARS, NewTrigger, PATTERN_MAX_CHARS, TOOLS_MAX, TRIGGERS_MAX,
+    Trigger, TriggerKind, TriggerRow, active_triggers, broad_command_program, entry_triggers,
+    set_triggers, validate_trigger,
 };
 pub(crate) use triggers::{check_triggers, replace_triggers, same_triggers, tools_col};
 pub(crate) use write::{

@@ -11,6 +11,7 @@ use std::time::Duration;
 use axum::http::{Method, StatusCode};
 use common::api::{Api, Resp, api, ok};
 use common::mock_model::{Gate, MockModel, MockReply};
+use common::models;
 use serde_json::{Value, json};
 use zam_core::Id;
 use zam_server::config::ServerConfig;
@@ -73,11 +74,12 @@ async fn connect(a: &Api, m: &MockModel) {
         .adm(
             Method::PATCH,
             SETTINGS,
-            Some(
-                json!({"works": {"model": {"protocol": "openai", "vault": "llm",
-                                            "model": "mock-model", "max_tokens": 4000},
-                                  "mode": "model"}}),
-            ),
+            // M8.10 §17.6г: подключение — в списке `models`, назначено всем задачам
+            Some(models::with(
+                models::add_all(&json!({"protocol": "openai", "vault": "llm",
+                                        "model": "mock-model", "max_tokens": 4000})),
+                json!({"works": {"mode": "model"}}),
+            )),
             None,
         )
         .await;

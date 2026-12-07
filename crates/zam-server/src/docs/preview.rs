@@ -10,6 +10,14 @@
 //! строится не больше `2 × preview_workers` превью ([`Previews::permit`]): ожидающий запрос файл
 //! в память не читает.
 //!
+//! **Полоса импорта (M8.10 §6).** Анализ импорта документов (`api::doc_import`) разбирает каждый
+//! файл под своим разрешением [`Previews::import_permit`] — семафор на `max(1, preview_workers −
+//! 1)`: импорт держит не больше `preview_workers − 1` процессов, один всегда свободен для
+//! интерактивных превью WebUI (при `preview_workers = 1` импорт и превью делят процесс). Порядок
+//! ожидания импортов — FIFO семафора (честный между пользователями). Разрешение уходит в пул с
+//! заданием и снимается, когда процесс разобрал файл, а не когда запрос анализа оборван (волна
+//! исправлений M8.10, рецензия C Important 1): брошенный анализ не отнимает процесс у превью.
+//!
 //! **Кэш** — `previews/<владелец>/<sha256>/<ключ>.<json|png>`: путь собирается только из id
 //! владельца, hex sha256 (проверен) и чисел параметров ([`PreviewKey::file_name`]) — строки
 //! запроса (имя листа, имя файла) в путь не попадают. Ключ содержит параметры,
@@ -24,7 +32,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-use tokio::sync::{Semaphore, SemaphorePermit};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit};
 use zam_core::Id;
 use zam_docs::Limits;
 use zam_store::blobs::is_sha256;
@@ -53,10 +61,10 @@ pub enum PreviewKey {
 }
 
 impl PreviewKey {
-    /// Имя файла кэша: вид, числа параметров, версии, отпечаток лимитов `tag` (8 hex) и — у листа
-    /// и текста — 8 hex blake3 расширения имени файла `filename` в нижнем регистре: вид CSV/текст и
-    /// синтаксис подсветки выбираются по нему (один файл под `.csv` и `.txt`, `.rs` и `.py` — разные
-    /// превью; ревью, M-2). Миниатюра от имени не зависит (вид — по сигнатуре).
+    /// Имя файла кэша: вид, числа параметров, версии, отпечаток лимитов `tag` (8 hex) и — у
+    /// листа и текста — 8 hex blake3 расширения имени файла `filename` в нижнем регистре: вид
+    /// CSV/текст и синтаксис подсветки выбираются по нему (один файл под `.csv` и `.txt`, `.rs` и
+    /// `.py` — разные превью; ревью, M-2). Миниатюра от имени не зависит (вид — по сигнатуре).
     pub fn file_name(&self, tag: &str, filename: &str) -> String {
         let v = format!("v{}.{PREVIEW_VERSION}-{tag}", zam_docs::EXTRACTOR_VERSION);
         let ext = filename
@@ -103,6 +111,8 @@ pub struct Previews {
     pool: DocPool,
     cache: PreviewCache,
     builds: Semaphore,
+    /// Полоса анализа импорта: `max(1, preview_workers − 1)` файлов одновременно.
+    imports: Arc<Semaphore>,
     limits: Limits,
     /// Отпечаток лимитов разбора в ключе кэша.
     tag: String,
@@ -135,6 +145,7 @@ impl Previews {
             pool,
             cache: PreviewCache::new(dir, cfg.preview_cache_mb * 1024 * 1024),
             builds: Semaphore::new(2 * pc.workers),
+            imports: Arc::new(Semaphore::new(import_lane(pc.workers))),
             limits,
             tag,
             failures: Mutex::default(),
@@ -207,6 +218,29 @@ impl Previews {
             .await
             .expect("семафор превью не закрывается")
     }
+
+    /// Разрешение на разбор одного файла анализа импорта (M8.10 §6): не больше
+    /// `max(1, preview_workers − 1)` одновременно, ожидание — по очереди (FIFO семафора).
+    /// Передаётся в пул с заданием ([`DocPool::markdown`]): снимается после разбора.
+    pub async fn import_permit(&self) -> OwnedSemaphorePermit {
+        self.imports
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("семафор импорта не закрывается")
+    }
+
+    /// Свободных мест полосы импорта (тест: сколько файлов анализа разбирается сейчас).
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn import_lane_free(&self) -> usize {
+        self.imports.available_permits()
+    }
+}
+
+/// Ширина полосы импорта при `workers` процессах превью: `max(1, workers − 1)`.
+fn import_lane(workers: usize) -> usize {
+    workers.saturating_sub(1).max(1)
 }
 
 /// Кэш превью на диске с ограничением размера.
@@ -396,6 +430,13 @@ fn read_dirs(dir: &Path) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// M8.10 §6: полоса импорта оставляет превью хотя бы один процесс, но не меньше одного места.
+    #[test]
+    fn import_lane_leaves_one_process() {
+        let got: Vec<usize> = (0..=5).map(import_lane).collect();
+        assert_eq!(got, vec![1, 1, 1, 2, 3, 4]);
+    }
 
     #[test]
     fn file_names_are_numbers_and_versions() {

@@ -1,6 +1,7 @@
 //! Настройки исполнителя внутренних работ `works.*` (M7.3 §6.1 п. 2, задача 1): `GET/PATCH
 //! /auth/settings {works}`, умолчания сервера, аудит, 403 по токену, 422 режима `model` без
-//! подключения и пределов выше потолка, 400 `works.pause`, вызов снятия работ при смене режима.
+//! модели задачи вида и пределов выше потолка, 400 `works.pause`, вызов снятия работ при смене
+//! режима. С M8.10 (§17.6г) подключение — список `models` (`common::models`).
 mod common;
 
 use axum::http::{Method, StatusCode};
@@ -10,6 +11,7 @@ use zam_server::config::{ModelAccess, WorksMode};
 use zam_store::works::WorkKind;
 
 use common::api::{Api, api, ok};
+use common::models;
 
 const SETTINGS: &str = "/api/v1/auth/settings";
 
@@ -22,8 +24,16 @@ async fn patch(a: &Api, body: Value) -> common::api::Resp {
     a.adm(Method::PATCH, SETTINGS, Some(body), None).await
 }
 
+/// Строки `user_settings` администратора, кроме `models`: её (и пустую — признак переноса, M8.10
+/// §17.6г п. 5) пишет шаг переноса при старте.
 async fn stored(a: &Api) -> Vec<(String, Value)> {
-    a.st.system.user_settings(a.st.admin_id).await.unwrap()
+    a.st.system
+        .user_settings(a.st.admin_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|(k, _)| k != "models")
+        .collect()
 }
 
 async fn audit_details(a: &Api) -> Vec<Value> {
@@ -38,7 +48,7 @@ async fn audit_details(a: &Api) -> Vec<Value> {
 }
 
 /// Запись личного Vault администратора с адресом модели (RFC 5737; вне LAN — `https`: `http`
-/// вне LAN `PATCH works.model` отвергает, задача 2); id записи.
+/// вне LAN `PATCH models` отвергает, задача 2); id записи.
 async fn vault_item(a: &Api, title: &str) -> String {
     // фиктивный ключ — склейкой (push protection)
     let secret = format!("{}{}", "sk-test-", "Zm9vYmFyYmF6cXV4");
@@ -57,7 +67,7 @@ async fn vault_item(a: &Api, title: &str) -> String {
     r.json()["id"].as_str().unwrap().to_string()
 }
 
-/// Подключение `works.model` к записи `vault` (имя или `v:<id>`).
+/// Вход подключения к записи `vault` (имя или `v:<id>`).
 fn conn(vault: &str) -> Value {
     json!({
         "protocol": "openai",
@@ -71,7 +81,7 @@ fn conn(vault: &str) -> Value {
 /// §6.1 п. 2: `GET` — умолчания (`mode` = `[works] default_mode`, `check = on`, без подключения и
 /// пределов); `PATCH {works: {mode: "agent"}}` — `works.mode = "agent"` в ответе, строка в
 /// `user_settings`, аудит `{key, from, to}`; выбор, равный `default_mode`, не хранится (строка
-/// снимается); подключение — по имени записи Vault, хранится id, аудит `works.model` — без
+/// снимается); подключение — по имени записи Vault, хранится id, аудит `models` — без
 /// `body_extra`.
 #[tokio::test]
 async fn works_settings_patch_and_defaults() {
@@ -82,7 +92,9 @@ async fn works_settings_patch_and_defaults() {
     assert_eq!(w["mode"], "off", "{w}");
     assert_eq!(w["check"], "on", "{w}");
     assert_eq!(w["kinds"], json!({}), "{w}");
-    assert!(w["model"].is_null() && w["limits"].is_null() && w["pause"].is_null());
+    assert!(w.get("model").is_none() && w["limits"].is_null() && w["pause"].is_null());
+    // M8.10 §17.6г: подключений нет, перенос записал пустой список
+    assert_eq!(r.json()["models"]["list"], json!([]));
     assert_eq!(
         w["effective"]["probes"],
         json!({"mode": "off", "reason": null})
@@ -156,9 +168,11 @@ async fn works_settings_patch_and_defaults() {
 
     // подключение по имени записи Vault: хранится id, ответ — `v:<id>`
     let vid = vault_item(&a, "llm-test").await;
-    let r = patch(&a, json!({"works": {"model": conn("llm-test")}})).await;
+    let r = patch(&a, models::add_all(&conn("llm-test"))).await;
     ok(&r, StatusCode::OK);
-    let m = &r.json()["works"]["model"];
+    let m = &r.json()["models"]["list"][0];
+    let id = m["id"].as_str().unwrap().to_string();
+    assert_eq!(m["name"], models::NAME, "{m}");
     assert_eq!(m["vault"], format!("v:{vid}"), "{m}");
     assert_eq!(m["model"], "qwen3-32b");
     assert_eq!(m["max_tokens"], 4000);
@@ -172,16 +186,17 @@ async fn works_settings_patch_and_defaults() {
     let row = audit_details(&a)
         .await
         .into_iter()
-        .find(|d| d["key"] == "works.model")
-        .expect("аудит works.model");
-    assert!(row["from"].is_null(), "{row}");
-    assert_eq!(row["to"]["model"], "qwen3-32b", "{row}");
-    assert!(row["to"].get("body_extra").is_none(), "{row}");
+        .find(|d| d["key"] == "models")
+        .expect("аудит models");
+    assert_eq!(row["from"]["list"], json!([]), "{row}");
+    assert_eq!(row["to"]["list"][0]["model"], "qwen3-32b", "{row}");
+    assert_eq!(row["to"]["list"][0]["id"], json!(id), "{row}");
+    assert!(row["to"]["list"][0].get("body_extra").is_none(), "{row}");
     assert!(!row.to_string().contains("enable_thinking"), "{row}");
     // `v:<id>` — то же подключение; без изменений — без аудита
     let n = audit_details(&a).await.len();
     ok(
-        &patch(&a, json!({"works": {"model": conn(&format!("v:{vid}"))}})).await,
+        &patch(&a, models::update(&id, &conn(&format!("v:{vid}")))).await,
         StatusCode::OK,
     );
     assert_eq!(audit_details(&a).await.len(), n);
@@ -192,13 +207,19 @@ async fn works_settings_patch_and_defaults() {
         r.json()["works"]["effective"]["probes"],
         json!({"mode": "model", "reason": null})
     );
-    // неизвестная запись Vault — 422; неизвестное поле или вид, не тот тип — 400
-    ok(
-        &patch(&a, json!({"works": {"model": conn("нет-такой")}})).await,
-        StatusCode::UNPROCESSABLE_ENTITY,
+    // неизвестная запись Vault — 422; неизвестное поле или вид, не тот тип, прежнее поле
+    // `works.model` — 400
+    let r = patch(&a, models::update(&id, &conn("нет-такой"))).await;
+    ok(&r, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        r.text().contains(&format!("models.{id}.vault")),
+        "{}",
+        r.text()
     );
     for bad in [
         json!({"works": {}}),
+        json!({"works": {"model": null}}),
+        json!({"works": {"model": conn("llm-test")}}),
         json!({"works": {"auto": true}}),
         json!({"works": {"mode": 1}}),
         json!({"works": {"kinds": {"future": "agent"}}}),
@@ -233,49 +254,64 @@ async fn works_settings_patch_and_defaults() {
         .await
         .unwrap();
     assert_eq!(u.mode, Some(WorksMode::Model));
-    assert_eq!(u.model.as_ref().unwrap().vault.to_string(), vid);
+    assert_eq!(u.models.list[0].conn.vault.to_string(), vid);
     assert!(u.check);
 }
 
 /// §6.2 п. 1 (ревью r1, Minor 2): пределы полей подключения — 422 с именем поля на каждой
 /// границе, значения на границе принимаются: `model` — 1..=200 символов (пусто и из пробелов —
 /// 422), `max_tokens` — 256..=32000, `body_extra` — JSON-объект не больше 4096 байт; лишнее поле
-/// входа `works.model` и `works.limits` — 400 (строгость входа).
+/// входа подключения (`models.add`) и `works.limits` — 400 (строгость входа). M8.10 §17.6г: поле
+/// ошибок — `models.new.<поле>`.
 #[tokio::test]
 async fn works_model_field_bounds_422() {
     let a = setup("bounds", |_| {}).await;
     vault_item(&a, "llm").await;
-    let with = |field: &str, v: Value| {
+    let with = |name: &str, field: &str, v: Value| {
         let mut c = conn("llm");
         c[field] = v;
-        json!({"works": {"model": c}})
+        json!({"models": {"add": models::named(&c, name)}})
     };
     // `{"k":"<n символов>"}` — 8 + n байт
     let extra = |n: usize| json!({ "k": "x".repeat(n) });
     for (body, field) in [
-        (with("model", json!("")), "works.model.model"),
-        (with("model", json!("   ")), "works.model.model"),
-        (with("model", json!("м".repeat(201))), "works.model.model"),
-        (with("max_tokens", json!(255)), "works.model.max_tokens"),
-        (with("max_tokens", json!(32_001)), "works.model.max_tokens"),
+        (with("M", "model", json!("")), "models.new.model"),
+        (with("M", "model", json!("   ")), "models.new.model"),
         (
-            with("body_extra", json!("строка")),
-            "works.model.body_extra",
+            with("M", "model", json!("м".repeat(201))),
+            "models.new.model",
         ),
-        (with("body_extra", json!([1, 2])), "works.model.body_extra"),
-        (with("body_extra", extra(4089)), "works.model.body_extra"),
+        (with("M", "max_tokens", json!(255)), "models.new.max_tokens"),
+        (
+            with("M", "max_tokens", json!(32_001)),
+            "models.new.max_tokens",
+        ),
+        (
+            with("M", "body_extra", json!("строка")),
+            "models.new.body_extra",
+        ),
+        (
+            with("M", "body_extra", json!([1, 2])),
+            "models.new.body_extra",
+        ),
+        (
+            with("M", "body_extra", extra(4089)),
+            "models.new.body_extra",
+        ),
     ] {
         let r = patch(&a, body.clone()).await;
         ok(&r, StatusCode::UNPROCESSABLE_ENTITY);
         assert!(r.text().contains(field), "{field}: {}", r.text());
     }
     assert!(stored(&a).await.is_empty(), "отказы ничего не пишут");
+    let r = a.adm(Method::GET, SETTINGS, None, None).await;
+    assert_eq!(r.json()["models"]["list"], json!([]), "{}", r.text());
     for body in [
-        with("model", json!("м".repeat(200))),
-        with("max_tokens", json!(256)),
-        with("max_tokens", json!(32_000)),
-        with("body_extra", extra(4088)),
-        with("body_extra", json!(null)),
+        with("M1", "model", json!("м".repeat(200))),
+        with("M2", "max_tokens", json!(256)),
+        with("M3", "max_tokens", json!(32_000)),
+        with("M4", "body_extra", extra(4088)),
+        with("M5", "body_extra", json!(null)),
     ] {
         ok(&patch(&a, body).await, StatusCode::OK);
     }
@@ -283,7 +319,7 @@ async fn works_model_field_bounds_422() {
     let mut c = conn("llm");
     c["temperature"] = json!(0.2);
     ok(
-        &patch(&a, json!({"works": {"model": c}})).await,
+        &patch(&a, json!({"models": {"add": models::named(&c, "M6")}})).await,
         StatusCode::BAD_REQUEST,
     );
     ok(
@@ -317,8 +353,8 @@ async fn works_settings_token_403() {
     assert!(stored(&a).await.is_empty());
 }
 
-/// §6.1 п. 2: `mode: "model"` (общий или вида) без `works.model` — 422; при `[works]
-/// model_access = "off"` — 422 и с подключением.
+/// §6.1 п. 2: `mode: "model"` (общий или вида) без модели задачи вида (M8.10 §17.6г п. 3) —
+/// 422; при `[works] model_access = "off"` — 422 и с подключением.
 #[tokio::test]
 async fn works_model_mode_requires_connection_422() {
     let a = setup("model-422", |_| {}).await;
@@ -328,14 +364,17 @@ async fn works_model_mode_requires_connection_422() {
     ] {
         let r = patch(&a, body).await;
         ok(&r, StatusCode::UNPROCESSABLE_ENTITY);
-        assert!(r.text().contains("works.model"), "{}", r.text());
+        assert!(r.text().contains("models.for"), "{}", r.text());
     }
     assert!(stored(&a).await.is_empty());
     // подключение и режим одной правкой — можно
     vault_item(&a, "llm").await;
     let r = patch(
         &a,
-        json!({"works": {"model": conn("llm"), "mode": "model"}}),
+        models::with(
+            models::add_all(&conn("llm")),
+            json!({"works": {"mode": "model"}}),
+        ),
     )
     .await;
     ok(&r, StatusCode::OK);
@@ -344,7 +383,7 @@ async fn works_model_mode_requires_connection_422() {
     let b = setup("model-off", |c| c.works.model_access = ModelAccess::Off).await;
     vault_item(&b, "llm").await;
     ok(
-        &patch(&b, json!({"works": {"model": conn("llm")}})).await,
+        &patch(&b, models::add_all(&conn("llm"))).await,
         StatusCode::OK,
     );
     let r = patch(&b, json!({"works": {"mode": "model"}})).await;
@@ -413,7 +452,10 @@ async fn works_pause_not_patchable_400() {
     ok(
         &patch(
             &a,
-            json!({"works": {"model": conn("llm"), "mode": "model"}}),
+            models::with(
+                models::add_all(&conn("llm")),
+                json!({"works": {"mode": "model"}}),
+            ),
         )
         .await,
         StatusCode::OK,
@@ -423,6 +465,7 @@ async fn works_pause_not_patchable_400() {
         since: zam_store::time::now(),
         from: None,
         to: None,
+        model_id: None,
     };
     set_pause(&a.st, a.st.admin_id, Some(pause)).await.unwrap();
     let r = a.adm(Method::GET, SETTINGS, None, None).await;

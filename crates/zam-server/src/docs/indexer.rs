@@ -27,15 +27,26 @@
 //! `parse_timeout`, `parse_oom`, `parse_error: <область>`, `pdfium_unavailable`, `too_large`,
 //! `blob_missing`; без подробностей разборщика и путей сервера), задание — сразу `failed`
 //! (одной транзакцией с состоянием документа; одна строка `failed_items` на документ), повтор —
-//! reindex. Детерминированные неудачи (`parse_error`, вид не поддерживается разборщиком)
-//! кэшируются по (`sha256`, версия извлечения): падающий файл в N заметках разбирается один
-//! раз; документы одного блоба разбираются по очереди (захват блоба). PDF без pdfium — `failed`, а не `unsupported`: вид поддерживается, недоступна
-//! библиотека; при запуске с pdfium такие документы извлекаются снова. Временные ошибки (база,
+//! reindex или «Разобрать снова» (M8.10 §5.3). Детерминированные неудачи (`parse_error`, вид не
+//! поддерживается разборщиком) кэшируются по (`sha256`, версия извлечения): падающий файл в N
+//! заметках разбирается один раз; документы одного блоба разбираются по очереди (захват блоба).
+//! PDF без pdfium — `failed`, а не `unsupported`: вид поддерживается, недоступна библиотека; при
+//! запуске с pdfium такие документы извлекаются снова. Временные ошибки (база,
 //! чтение файла) — повтор с backoff. Неподдерживаемый вид — `unsupported`, без неудачи.
+//!
+//! **Срок разбора (M8.10 §5.2).** Попытка с `attempts = a` прошлых неудач задания получает срок
+//! [`attempt_timeout`] = `min(docs.timeout_ms × 2^a, 4 × docs.timeout_ms)`. Срок истёк без
+//! частичного итога (`parse_timeout`) — повтор задания с отсрочкой ([`fail_job`]), а не `failed`
+//! сразу; попытка со сроком-потолком — последняя: всего три (×1, ×2, ×4), итог —
+//! `failed: parse_timeout`. Частичный по сроку итог (`truncated: timeout_ms`) — `done`, его
+//! повторяют подъём срока ([`zam_store::sync_docs_timeout`]) и «Разобрать снова». Попытки
+//! считаются по заданию (`job.attempts`), включая временные сбои (чтение файла, база): после двух
+//! таких сбоев первая же попытка разбора получает срок-потолок и становится последней.
 //!
 //! **Запуск.** При первом открытии базы: задания извлечения, оставшиеся `running` после аварии, —
 //! снова в очередь; документам `pending` без задания (дозаполнение миграции 0019, задания,
-//! закрытые воркером до задачи 5) — задание.
+//! закрытые воркером до задачи 5) — задание; срок `docs.timeout_ms` вырос против записанного в
+//! базе — `parse_timeout` и частичные по сроку разбираются заново (M8.10 §5.1).
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -53,7 +64,7 @@ use zam_store::{
     JobOutcome, PDFIUM_UNAVAILABLE, StoreError, SystemStore, TOO_LARGE, UserDbs, cached_extract,
     claim_extract_jobs, complete_job, defer_job, ensure_extract_jobs, extract_target, fail_job,
     finish_extract, has_failed_with, put_extract, put_extract_failure, requeue_failed_with,
-    requeue_running_extract, sync_doc_limits,
+    requeue_running_extract, sync_doc_limits, sync_docs_timeout,
 };
 
 use super::pool::{DocPool, ParseFailure};
@@ -97,6 +108,8 @@ struct Inner {
     limits: Limits,
     /// Отпечаток `limits` ([`super::limits_fingerprint`]): ключ годности кэша извлечения.
     limits_fp: String,
+    /// `docs.timeout_ms`: база срока попытки ([`attempt_timeout`]) и ключ `meta.docs_timeout_ms`.
+    timeout_ms: u64,
     workers: usize,
     system: SystemStore,
     users: UserDbs,
@@ -146,6 +159,7 @@ impl DocIndexer {
             pool,
             limits_fp: super::limits_fingerprint(&cfg.limits()),
             limits: cfg.limits(),
+            timeout_ms: cfg.timeout_ms,
             workers: cfg.workers.max(1),
             system,
             users,
@@ -341,6 +355,15 @@ async fn startup(inner: &Inner, user: Id, db: &Db) {
         Ok(_) => {}
         Err(e) => tracing::warn!(user = %user, error = %e, "лимиты разбора базы"),
     }
+    match sync_docs_timeout(db, inner.timeout_ms).await {
+        Ok(n) if n > 0 => tracing::info!(
+            user = %user,
+            docs = n,
+            "срок разбора документов вырос: {n} документов разбираются заново"
+        ),
+        Ok(_) => {}
+        Err(e) => tracing::warn!(user = %user, error = %e, "срок разбора базы"),
+    }
     match requeue_running_extract(db).await {
         Ok(n) if n > 0 => {
             tracing::info!(user = %user, jobs = n, "задания извлечения после остановки снова в очереди")
@@ -384,7 +407,8 @@ enum Step {
     Skip,
     /// Итог для базы: чанки, `unsupported` или `failed` — одной транзакцией с заданием.
     End(ExtractEnd),
-    /// Временная ошибка (база, чтение файла): повтор с backoff.
+    /// Временная ошибка (база, чтение файла) или срок разбора истёк не на последней попытке
+    /// ([`attempt_timeout`]): повтор с backoff.
     Retry(String),
 }
 
@@ -398,7 +422,7 @@ impl From<StoreError> for Step {
 /// транзакцией, [`zam_store::finish_extract`]).
 async fn process(inner: &Inner, user: Id, db: &Db, job: Job) {
     let att = job.target_id;
-    let outcome = match extract_doc(inner, user, db, att).await {
+    let outcome = match extract_doc(inner, user, db, att, job.attempts).await {
         Step::Skip => complete_job(db, job.id, job.claim_gen).await,
         Step::End(end) => {
             if let ExtractEnd::Failed(reason) = &end {
@@ -484,8 +508,30 @@ impl DocIndexer {
     }
 }
 
-/// Извлечение документа `att` пользователя `user`.
-async fn extract_doc(inner: &Inner, user: Id, db: &Db, att: Id) -> Step {
+/// Попыток разбора со сроком, кончившихся сроком (×1, ×2, ×4): потолок срока — множитель
+/// `2^(TIMEOUT_ATTEMPTS − 1)`. **[решение исполнителя M8.10]** Четвёртая попытка с тем же
+/// сроком-потолком ничего не добавила бы, а слот разбора занят часами.
+const TIMEOUT_ATTEMPTS: i64 = 3;
+
+/// Срок попытки разбора с `attempts` прошлыми неудачами задания (M8.10 §5.2):
+/// `min(base × 2^attempts, 4 × base)`.
+pub(crate) fn attempt_timeout(base: Duration, attempts: i64) -> Duration {
+    let cap = 1u32 << (TIMEOUT_ATTEMPTS - 1);
+    let a = u32::try_from(attempts.clamp(0, TIMEOUT_ATTEMPTS - 1)).unwrap_or(0);
+    base.saturating_mul((1u32 << a).min(cap))
+}
+
+/// Срок истёк без частичного итога: процесс убит пулом или разборщик вернул `Timeout`.
+fn is_timeout(f: &ParseFailure) -> bool {
+    matches!(
+        f,
+        ParseFailure::Timeout | ParseFailure::Doc(DocError::Timeout)
+    )
+}
+
+/// Извлечение документа `att` пользователя `user`; `attempts` — прошлых неудач задания (срок
+/// попытки — [`attempt_timeout`]).
+async fn extract_doc(inner: &Inner, user: Id, db: &Db, att: Id, attempts: i64) -> Step {
     let t = match extract_target(db, att).await {
         Ok(Some(t)) => t,
         Ok(None) => return Step::Skip,
@@ -532,8 +578,24 @@ async fn extract_doc(inner: &Inner, user: Id, db: &Db, att: Id) -> Step {
     };
     inner.extracted.fetch_add(1, Ordering::SeqCst);
     let started = Instant::now();
-    let x = match inner.pool.extract(kind, bytes).await {
+    let timeout = attempt_timeout(Duration::from_millis(inner.timeout_ms), attempts);
+    let x = match inner.pool.extract(kind, bytes, timeout).await {
         Ok(x) => x,
+        // срок истёк не на последней попытке — повтор с удвоенным сроком (M8.10 §5.2)
+        Err(f) if is_timeout(&f) && attempts < TIMEOUT_ATTEMPTS - 1 => {
+            tracing::info!(
+                user = %user,
+                attachment = %att,
+                timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+                attempt = attempts + 1,
+                "разбор не уложился в срок: повтор с удвоенным сроком"
+            );
+            return Step::Retry(format!(
+                "parse_timeout: попытка {} со сроком {} мс",
+                attempts + 1,
+                timeout.as_millis()
+            ));
+        }
         Err(f) => {
             let (end, cache) = failure(inner, kind, f);
             if cache {
@@ -605,7 +667,8 @@ fn classify(f: ParseFailure) -> (ExtractEnd, bool) {
             true,
         ),
         ParseFailure::Doc(DocError::TooLarge) => (ExtractEnd::Failed(TOO_LARGE.into()), false),
-        // срок истёк без частичного результата — сбой, а не свойство файла
+        // срок истёк без частичного результата на последней попытке ([`attempt_timeout`]) —
+        // сбой, а не свойство файла; прежние попытки повторяет [`extract_doc`]
         ParseFailure::Doc(DocError::Timeout) => (ExtractEnd::Failed("parse_timeout".into()), false),
         ParseFailure::Doc(DocError::Internal(_)) => (
             ExtractEnd::Failed(ParseFailure::Crash.reason().into()),
@@ -662,5 +725,25 @@ mod tests {
             "parse_error"
         );
         assert_eq!(zam_store::error_code("parse_crash"), "parse_crash");
+    }
+
+    /// M8.10 §5.2: срок попытки — ×1, ×2, ×4 и дальше потолок ×4; отрицательные попытки — как 0;
+    /// повтор по сроку — только до последней (третьей) попытки.
+    #[test]
+    fn attempt_timeout_doubles_to_cap() {
+        let base = Duration::from_millis(60_000);
+        let got: Vec<u64> = [-1, 0, 1, 2, 3, 4, 40]
+            .into_iter()
+            .map(|a| u64::try_from(attempt_timeout(base, a).as_millis()).unwrap())
+            .collect();
+        assert_eq!(
+            got,
+            [60_000, 60_000, 120_000, 240_000, 240_000, 240_000, 240_000]
+        );
+        assert_eq!(TIMEOUT_ATTEMPTS, 3);
+        assert!(is_timeout(&ParseFailure::Timeout));
+        assert!(is_timeout(&ParseFailure::Doc(DocError::Timeout)));
+        assert!(!is_timeout(&ParseFailure::Crash));
+        assert!(!is_timeout(&ParseFailure::Oom));
     }
 }

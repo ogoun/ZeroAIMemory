@@ -25,7 +25,9 @@
 //! запись журнала (`w:` — идея, M5.7), как их печатают `zam search` и `/read`. Запись журнала
 //! и без пачки читается через `POST /read` (одна цель, без бюджета): печатается текст уровня
 //! (`L2` — тело), с `--json` — элемент ответа сервера **[решение исполнителя]**. `--rev` к записи
-//! неприменим.
+//! неприменим. Голый id (ULID без префикса, без `--section` и `--rev`), которого нет среди узлов
+//! (404), читается одной попыткой как запись журнала `e:<id>`; нет и её — код 5 с подсказкой
+//! «укажите префикс: n: узел, i:/k:/c:… запись журнала» (M8.10 §17.6в п. 6).
 //!
 //! **Снимок сессии** (M8.8): `s:<сессия>` (в том числе сессии субагента `<сессия>:<agent_id>`, на
 //! неё ссылаются строки итога субагента) — без пачки `GET /sessions/{id}/snapshot` и текст, как у
@@ -57,7 +59,7 @@ use crate::client::{
     CliError, EXIT_INPUT, EXIT_NOT_FOUND, EXIT_TOKEN, EXIT_UNREACHABLE, into_reader, read_json,
     read_text,
 };
-use crate::target::{Loc, doc_ref, entry_ref, session_ref};
+use crate::target::{Loc, doc_ref, entry_ref, is_node_id, session_ref};
 
 /// Параметры чтения.
 pub struct Opts<'a> {
@@ -149,13 +151,33 @@ fn one(ctx: &Ctx, raw: &str, o: &Opts) -> Result<Out, CliError> {
     if let Some(id) = session_ref(raw) {
         return one_session(ctx, id, o);
     }
-    one_node(ctx, raw, o).map_err(|e| match o.section {
+    let r = one_node(ctx, raw, o);
+    // голый id: узла нет — одна попытка как записи журнала (M8.10 §17.6в п. 6)
+    if let Err(e) = &r
+        && e.code == EXIT_NOT_FOUND
+        && o.section.is_none()
+        && o.rev.is_none()
+        && is_node_id(raw)
+    {
+        return one_entry(ctx, &format!("e:{raw}"), o).map_err(|e| {
+            if e.code == EXIT_NOT_FOUND {
+                e.context(format!("нет узла и записи журнала: {BARE_ID_HINT}"))
+            } else {
+                e
+            }
+        });
+    }
+    r.map_err(|e| match o.section {
         Some(s) if e.code == EXIT_NOT_FOUND => e.context(format!(
             "нет заметки или секции «{s}» (секция — путь заголовков от верхнего «A > B» или его однозначный хвост)"
         )),
         _ => e,
     })
 }
+
+/// Подсказка к голому id, которого нет ни среди узлов, ни среди записей журнала (M8.10 §17.6в
+/// п. 6).
+const BARE_ID_HINT: &str = "укажите префикс: n: узел, i:/k:/c:… запись журнала";
 
 /// Запись журнала `i:|c:|e:|r:|t:|k:|q:|p:|w:<id>`: одна цель `POST /read` без бюджета.
 fn one_entry(ctx: &Ctx, raw: &str, o: &Opts) -> Result<Out, CliError> {

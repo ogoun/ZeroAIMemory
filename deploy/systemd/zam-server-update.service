@@ -3,20 +3,55 @@
 # комплект (размер, SHA-256, --version), останавливает службу, заменяет файлы каталога установки
 # с описью отката, запускает службу и ждёт /health новой версии; сбой — откат. Ход — в
 # <data_dir>/update/status.json, журнал — <data_dir>/update/update.log.
-# `zam-server service install` подставляет WorkingDirectory и ExecStart (exe, конфиг, имя службы).
+# `zam-server service install` подставляет WorkingDirectory и ExecStart (exe, конфиг, имя службы),
+# RequiresMountsFor и ReadWritePaths (каталоги установки и данных, каталог мастер-ключа вне данных
+# с «-»), OnFailure (имя службы).
 # Остановка помощника (systemctl stop, выключение системы): SIGTERM получает только он сам
 # (KillMode=mixed — дочерние systemctl и zam-server rollback доработают), помощник доводит
 # задачу до итога — откат по описи и запуск прежней версии с ожиданием /health до
 # [update] start_timeout_s, откат баз (zam-server rollback) до 60 мин — за TimeoutStopSec, потом
 # SIGKILL. `service install` подставляет start_timeout_s + 60 мин + 5 мин запаса в секундах;
-# здесь — 80 мин для start_timeout_s 900 (по умолчанию).
+# здесь — 4800 с (80 мин) для start_timeout_s 900 (по умолчанию). Помощник погиб посреди задачи —
+# OnFailure запускает доводку zam-server-update-rescue.service (M8.10 §9.2.5).
+# Песочница (M8.10 §9.1): запись — только каталоги установки и данных, каталог ключа и
+# /etc/systemd/system (юниты при замене). ProtectHome=read-only, если какой-то путь помощника в
+# /home, /root или /run/user. CAP_SYS_ADMIN нужен systemd до 256 (Debian 12, Ubuntu 22.04/24.04,
+# RHEL 9): без него systemctl из помощника получит «Access denied»; `service install` по
+# `systemctl --version` ставит его только там (версия не определена — тоже ставит). Сломается
+# дочерний процесс на своей системе — сначала уберите MemoryDenyWriteExecute, затем ограничение
+# семейств адресов (пустая строка RestrictAddressFamilies= в дополнении юнита его снимает).
 [Unit]
 Description=ZeroAIMemory: обновление сервера
+OnFailure=zam-server-update-rescue.service
+RequiresMountsFor=/opt/zeroaimemory /var/lib/zeroaimemory
 
 [Service]
 Type=oneshot
 WorkingDirectory=/opt/zeroaimemory
 ExecStart=/opt/zeroaimemory/zam-server update apply --config /etc/zeroaimemory/config.toml --service zam-server --request
 TimeoutStartSec=3h
-TimeoutStopSec=80min
+TimeoutStopSec=4800
 KillMode=mixed
+UMask=0022
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/opt/zeroaimemory /var/lib/zeroaimemory /etc/systemd/system
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_KILL CAP_CHOWN CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_FOWNER CAP_SYS_ADMIN

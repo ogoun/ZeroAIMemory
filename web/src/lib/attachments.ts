@@ -85,6 +85,18 @@ const ERROR_TEXT: Record<string, string> = {
 /** Код причины (`parse_error: xml (…)` → `parse_error`). */
 export const errorCode = (e: string): string => e.split(':')[0].trim();
 
+/** Почему «Разобрать снова» не поставило документ (`skipped.reason` ответа, M8.10 §5.3). */
+const SKIP_TEXT: Record<string, string> = {
+  not_found: 'вложение не найдено',
+  too_large: 'файл больше предела разбора — повтор не поможет',
+  blob_missing: 'файла всё ещё нет в хранилище',
+  done: 'текст уже извлечён полностью',
+  pending: 'уже в очереди на разбор',
+};
+
+/** Причина пропуска повтора по-русски: свои тексты, затем причины неудачи, иначе код как есть. */
+export const skipText = (reason: string): string => SKIP_TEXT[reason] ?? ERROR_TEXT[reason] ?? reason;
+
 /** Состояние извлечения вложения по-русски (с причиной неудачи и «нужно распознавание»). */
 export function stateText(a: Pick<Attachment, 'extract_state' | 'extract_error' | 'ocr_needed'>): string {
   let s = STATE_TEXT[a.extract_state] ?? a.extract_state;

@@ -8,7 +8,8 @@
   // (§7) — «Обновление» рядом с «Копии» (ленивый чанк) с отметкой, если доступна новая версия
   // сервера (`update.svelte.ts`: один запрос при загрузке оболочки администратора). «Подключение
   // агента», «Кэш выжимок» и «Сессии» (M6 §8) — у обоих (страницы грузятся лениво, §15.4; сбой
-  // загрузки — `LazyFail`).
+  // загрузки — `LazyFail`). С M8.10 «Индекс», «Настройки» и «Пользователи» администратора — тоже
+  // ленивыми чанками (статический старт — только то, что нужно обоим; окно входа — статическое).
   // Классы ширины (M7.2, §5.1, `layout.ts`): телефон — ☰, заголовок раздела, поиск и меню
   // аккаунта в шапке, разделы и дерево — в выдвижной панели; планшет — разделы в шапке короткими
   // подписями, дерево — в панели; настольный — дерево постоянное (260 px до 1279, 300 px дальше).
@@ -33,16 +34,14 @@
   import RechunkBanner from '../components/RechunkBanner.svelte';
   import BackupBanner from '../components/BackupBanner.svelte';
   import Account from './Account.svelte';
-  import IndexStatus from './IndexStatus.svelte';
-  import Settings from './Settings.svelte';
   import Solutions from './Solutions.svelte';
-  import Users from './Users.svelte';
   import {
     ApiError,
     errorText,
     isAdminSession,
     listSpaces,
     listUsers,
+    messageOf,
     serverVersion,
     spaceMatches,
     spaceRef,
@@ -113,7 +112,7 @@
       ];
     } catch (e) {
       if (e instanceof ApiError && e.status === 401) return onexpired();
-      usersError = e instanceof Error ? e.message : 'Ошибка';
+      usersError = messageOf(e);
     }
   }
 
@@ -208,8 +207,8 @@
     }
   }
 
-  /** Разделы администрирования (подменю «Пользователи», «Решения», «Настройки», «Внутренние работы»,
-   * «Копии», «Обновление», «Аудит», «Очистка»). */
+  /** Разделы администрирования (подменю «Пользователи», «Решения», «Настройки», «Внутренние
+   * работы», «Копии», «Обновление», «Аудит», «Очистка»). */
   const isAdmin = (r: Route) =>
     r.name === 'admin' ||
     r.name === 'solutions' ||
@@ -252,7 +251,8 @@
   });
   /** Право сессии в пространстве открытого журнала (M7.7 §13.6): у `ro` — метка «только чтение». */
   let journalRight = $derived(route.name === 'journal' && journalSpace ? rightIn(route.user, route.space) : null);
-  /** Открытый журнал «пользователь | пространство | журнал» (без записи: карточка числа не меняет). */
+  /** Открытый журнал «пользователь | пространство | журнал» (без записи: карточка числа не
+   * меняет). */
   let journalKey = $derived(
     route.name === 'journal' && journalSpace ? `${route.user}|${spaceRef(journalSpace)}|${route.journal}` : '',
   );
@@ -265,7 +265,8 @@
   let journalCounts = $derived(
     route.name === 'journal' && journalSpace ? counts.get(route.user, spaceRef(journalSpace)) : null,
   );
-  /** Измеренная рамка числа (и «без ответа N») каждого журнала полосы: ссылка оставляет под неё поле. */
+  /** Измеренная рамка числа (и «без ответа N») каждого журнала полосы: ссылка оставляет под неё
+   * поле. */
   let stripOver = $state<Record<string, DOMRectReadOnly | undefined>>({});
 
   /** Пользователь, в заметках которого ищет Ctrl+K: открытый, иначе свой. */
@@ -298,6 +299,7 @@
       mysolutions: 'Мои решения',
       account: 'Аккаунт',
       agentsetup: 'Подключение агента',
+      models: 'Локальные модели',
       cache: 'Кэш выжимок',
       sessions: 'Сессии',
       works: 'Внутренние работы',
@@ -332,6 +334,8 @@
     }
     list.push(
       { key: 'agentsetup', to: { name: 'agentsetup' }, label: 'Подключение агента', short: 'Агент', current: r.name === 'agentsetup' },
+      // M8.10 §17.6г п. 7: подключения моделей и модель у каждой задачи — сразу после «Подключения агента»
+      { key: 'models', to: { name: 'models' }, label: 'Локальные модели', short: 'Модели', current: r.name === 'models' },
       { key: 'cache', to: { name: 'cache' }, label: 'Кэш выжимок', short: 'Кэш', current: r.name === 'cache' },
       { key: 'sessions', to: { name: 'sessions' }, label: 'Сессии', current: r.name === 'sessions' },
       { key: 'check', to: { name: 'check' }, label: 'Проверка', current: r.name === 'check' },
@@ -491,9 +495,9 @@
     {#if candidates}<span id="nav-candidates" hidden>предложений ждут решения: {formatCount(candidates)}</span>{/if}
   </nav>
   {#if !rows}
-    <!-- скрытая копия для замера: все разделы полными и короткими подписями и кнопка «Ещё» в четырёх
-         видах — без признаков, с точкой, с числом, с обоими (ширина — по признакам тех разделов,
-         что уходят в меню; ревью r2, N4) — те же правила стиля, что у полосы -->
+    <!-- скрытая копия для замера: все разделы полными и короткими подписями и кнопка «Ещё» в
+         четырёх видах — без признаков, с точкой, с числом, с обоими (ширина — по признакам тех
+         разделов, что уходят в меню; ревью r2, N4) — те же правила стиля, что у полосы -->
     <div class="nav-measure" aria-hidden="true" inert>
       <div class="topnav" bind:this={measureEl}>
         {#each sectionList as x (x.key)}<span class="item" data-full>{x.label}{@render sectionBadges(x.key, true)}</span>{/each}
@@ -583,7 +587,8 @@
   <div class="scrim" onclick={() => (drawer = false)}></div>
 
   <main class="content">
-    <!-- перенарезка: у пользователя — своя база, у администратора — все (на «Индексе» — его статус) -->
+    <!-- перенарезка: у пользователя — своя база, у администратора — все (на «Индексе» — его
+         статус) -->
     {#if !admin}
       <RechunkBanner userId={me.user_id} {onexpired} />
     {:else if route.name !== 'index'}
@@ -613,9 +618,18 @@
         {#if route.name === 'solutions'}
           <Solutions {onexpired} />
         {:else if route.name === 'settings'}
-          <Settings {onexpired} />
+          <!-- страницы только администратора — ленивыми чанками, как соседние (M8.10, рецензия D
+               Important 2: статический старт без них) -->
+          {#await import('./Settings.svelte')}
+            <p class="muted">Загрузка…</p>
+          {:then { default: Settings }}
+            <Settings {onexpired} />
+          {:catch e}
+            <LazyFail error={e} />
+          {/await}
         {:else if route.name === 'adminworks'}
-          <!-- настройки сервера внутренних работ и пределы пользователей (M7.6 §9.9) — ленивый чанк -->
+          <!-- настройки сервера внутренних работ и пределы пользователей (M7.6 §9.9) — ленивый
+               чанк -->
           {#await import('./AdminWorks.svelte')}
             <p class="muted">Загрузка…</p>
           {:then { default: AdminWorks }}
@@ -658,7 +672,13 @@
             <LazyFail error={e} />
           {/await}
         {:else}
-          <Users onExpired={onexpired} />
+          {#await import('./Users.svelte')}
+            <p class="muted">Загрузка…</p>
+          {:then { default: Users }}
+            <Users onExpired={onexpired} />
+          {:catch e}
+            <LazyFail error={e} />
+          {/await}
         {/if}
       </div>
     {:else if route.name === 'journal'}
@@ -668,7 +688,8 @@
           <div class="crumbs muted">
             {userName ? `${userName} / ` : ''}{journalSpace?.name ?? r.space}
             {#if journalSpace?.role === 'member' && journalRight === 'ro'}
-              <!-- участник `ro` (M7.7 §13.6): действий записи нет, подсказка — у кого просить запись -->
+              <!-- участник `ro` (M7.7 §13.6): действий записи нет, подсказка — у кого просить
+                   запись -->
               <span class="tag ro" data-testid="read-only" title={readOnlyHint(journalSpace.owner?.name)}
                 >только чтение · владелец {journalSpace.owner?.name ?? '?'}</span
               >
@@ -689,9 +710,9 @@
               {@const steps = j === 'tasks' ? (journalCounts?.task_steps ?? 0) : 0}
               {@const ow = stripOver[j]?.width}
               {@const w = n === undefined ? undefined : ow ? `${ow}px` : `${formatCount(n).length}ch`}
-              <!-- число и «без ответа N» — отдельный элемент поверх правого поля ссылки (вне её имени и
-                   текста, N3): место под него ссылка оставляет полем по его измеренной ширине, перенос
-                   строки их не разделяет -->
+              <!-- число и «без ответа N» — отдельный элемент поверх правого поля ссылки (вне её
+                   имени и текста, N3): место под него ссылка оставляет полем по его измеренной
+                   ширине, перенос строки их не разделяет -->
               <a
                 href={href({ name: 'journal', user: r.user, space: r.space, journal: j, entry: null })}
                 class:counted={n !== undefined}
@@ -722,7 +743,8 @@
             Knowledge (Insights, Словарь, Задачи, Идеи, Вопросы, Vault).
           </p>
         {:else if r.journal === 'changelog'}
-          <!-- журналы — ленивыми чанками (M7.3, ревью r2 задачи 10a, N2): стартовая загрузка их не несёт -->
+          <!-- журналы — ленивыми чанками (M7.3, ревью r2 задачи 10a, N2): стартовая загрузка их не
+               несёт -->
           {#await import('../components/ChangelogView.svelte')}
             <p class="muted">Загрузка…</p>
           {:then { default: ChangelogView }}
@@ -740,7 +762,8 @@
             <LazyFail error={e} />
           {/await}
         {:else if r.journal === 'reports'}
-          <!-- отчёты — ленивым чанком (страница, лента, корзина); удаляет только владелец решения -->
+          <!-- отчёты — ленивым чанком (страница, лента, корзина); удаляет только владелец
+               решения -->
           {#await import('../components/ReportsView.svelte')}
             <p class="muted">Загрузка…</p>
           {:then { default: ReportsView }}
@@ -790,7 +813,8 @@
         {:else if r.journal === 'tasks'}
           <TasksView user={r.user} space={r.space} entry={r.entry} {onexpired} />
         {:else if r.journal === 'ideas'}
-          <!-- идеи — ленивым чанком (M5.7); пространства — для выбора решения задачи идеи Knowledge -->
+          <!-- идеи — ленивым чанком (M5.7); пространства — для выбора решения задачи идеи
+               Knowledge -->
           {#await import('../components/IdeasView.svelte')}
             <p class="muted">Загрузка…</p>
           {:then { default: IdeasView }}
@@ -813,7 +837,13 @@
       </div>
     {:else if route.name === 'index' && admin}
       <div class="admin">
-        <IndexStatus {users} {onexpired} />
+        {#await import('./IndexStatus.svelte')}
+          <p class="muted">Загрузка…</p>
+        {:then { default: IndexStatus }}
+          <IndexStatus {users} self={me.user_id} {onexpired} />
+        {:catch e}
+          <LazyFail error={e} />
+        {/await}
       </div>
     {:else if route.name === 'account'}
       <div class="admin">
@@ -825,6 +855,20 @@
           <p class="muted">Загрузка…</p>
         {:then { default: AgentSetup }}
           <AgentSetup {me} {users} {onexpired} />
+        {:catch e}
+          <LazyFail error={e} />
+        {/await}
+      </div>
+    {:else if route.name === 'models'}
+      <!-- «Локальные модели» (M8.10 §17.6г п. 7) — ленивым чанком; пользователь страницы
+           (администратор, `?user=`) сменился — страница заново, как «Внутренние работы» -->
+      <div class="admin">
+        {#await import('./LocalModels.svelte')}
+          <p class="muted">Загрузка…</p>
+        {:then { default: LocalModels }}
+          {#key route.user ?? ''}
+            <LocalModels {me} {users} user={route.user ?? null} {onexpired} />
+          {/key}
         {:catch e}
           <LazyFail error={e} />
         {/await}
@@ -851,7 +895,8 @@
         {/await}
       </div>
     {:else if route.name === 'works'}
-      <!-- «Внутренние работы», «Проверка памяти», «Кандидаты в Rules» (M7.3 §6.9) — ленивыми чанками -->
+      <!-- «Внутренние работы», «Проверка памяти», «Кандидаты в Rules» (M7.3 §6.9) — ленивыми
+           чанками -->
       <div class="admin">
         {#await import('./Works.svelte')}
           <p class="muted">Загрузка…</p>

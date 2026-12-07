@@ -45,7 +45,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
-use super::log::read_text;
+use super::log::read_body;
 use super::{
     Ctx, LIST_LIMIT_MAX, Paging, emit, emit_json, list_entries, post_entry, solution_guid,
 };
@@ -273,7 +273,7 @@ pub fn new_body(o: &New, body: &str, origin: &str) -> Result<Value, CliError> {
 pub fn new(ctx: &Ctx, o: &New, origin: &str) -> Result<(), CliError> {
     let body = match (o.body, o.file) {
         (Some(b), _) => b.to_string(),
-        (None, Some(f)) => read_text(Some(f))?,
+        (None, Some(f)) => read_body(Some(f), "--file")?,
         (None, None) => String::new(),
     };
     let req = new_body(o, &body, origin)?;
@@ -445,11 +445,11 @@ fn review_line(id: &str, outcome: &str, v: &Value) -> String {
 /// старого сервера ([`old_server`]).
 pub fn review(ctx: &Ctx, o: ReviewOpts) -> Result<(), CliError> {
     let id = idea_id(&o.id)?;
-    let summary = read_text(Some(&o.summary_file))?;
+    let summary = read_body(Some(&o.summary_file), "--summary-file")?;
     let task_body = o
         .task_body_file
         .as_deref()
-        .map(|f| read_text(Some(f)))
+        .map(|f| read_body(Some(f), "--task-body-file"))
         .transpose()?;
     let body = review_body(&o, &summary, task_body.as_deref())?;
     let headers: Vec<(&str, &str)> = o

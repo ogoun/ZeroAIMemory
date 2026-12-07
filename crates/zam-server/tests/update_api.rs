@@ -2,7 +2,8 @@
 //! ответа, версии клиентов `zam` по машинам (`X-Zam-Client`, `X-Zam-Machine`), `X-Zam-Sha256` у
 //! `/downloads`, `GET /admin/update` (поддельный API выпусков `common::fake_github`),
 //! «Проверить сейчас» (429, 409), `POST /admin/update/apply` (409 режимов и идущей задачи, 400
-//! версии; копия, файл запроса и `status.json`), аудит итога задачи при старте — один раз.
+//! версии; копия, файл запроса и `status.json`), аудит итога задачи при старте — один раз и при
+//! снятом опросе — тоже.
 //!
 //! Режим запуска в тестах задаётся явно — тестовой подменой `AppState::update_mode_override`
 //! (фича `test-hooks`, не ключ конфигурации): консоль ([`console_mode`]) или «кнопка доступна»
@@ -141,17 +142,40 @@ async fn version_header_on_every_response() {
         assert_eq!(r.header("x-zam-version"), want, "{uri}");
         seen += 1;
     }
-    // статический ресурс WebUI (если WebUI собран)
-    let r = anon(&a, "/favicon.ico").await;
-    if r.status == StatusCode::OK {
-        assert_eq!(r.header("x-zam-version"), want);
-        seen += 1;
-    }
     // запрос с токеном
     let r = a.t(Method::GET, "/api/v1/spaces", None).await;
     ok(&r, StatusCode::OK);
     assert_eq!(r.header("x-zam-version"), want);
-    assert!(seen >= 5);
+    assert_eq!(seen, 5);
+}
+
+/// M8.10 §11, D18 (в): статический ресурс WebUI — тоже с `X-Zam-Version`. Без собранного WebUI
+/// (`web/dist` не было при сборке сервера) ресурса нет: пропуск — явный, с сообщением, а не
+/// молча; иной ответ — ошибка.
+#[tokio::test]
+async fn static_webui_or_explicit_skip() {
+    let a = api("upd-ver-static", |_| {}).await;
+    let r = anon(&a, "/favicon.ico").await;
+    match r.status {
+        StatusCode::OK => {
+            assert_eq!(r.header("x-zam-version"), a.st.version);
+            assert!(
+                r.header("content-type").starts_with("image/"),
+                "{}",
+                r.header("content-type")
+            );
+        }
+        StatusCode::NOT_FOUND => {
+            eprintln!(
+                "ПРОПУСК static_webui_or_explicit_skip: WebUI не встроен в сервер (web/dist не было \
+                 при сборке) — X-Zam-Version статики не проверен; соберите WebUI: cd web && npm \
+                 run build"
+            );
+            // и у 404 версия есть
+            assert_eq!(r.header("x-zam-version"), a.st.version);
+        }
+        s => panic!("/favicon.ico: {s} {}", r.text()),
+    }
 }
 
 #[tokio::test]
@@ -392,6 +416,7 @@ async fn admin_update_view_shape() {
             "flavor",
             "job",
             "mode",
+            "newer_missing",
             "newer_without_asset",
             "platform"
         ]
@@ -437,7 +462,7 @@ async fn admin_update_view_shape() {
     assert_eq!(av["published_at"], "2026-12-01T10:00:00.000000Z");
     assert_eq!(av["notes"], "## Что нового");
     assert_eq!(av["asset"]["size"], 6);
-    assert!(j["newer_without_asset"].is_null());
+    assert!(j["newer_without_asset"].is_null() && j["newer_missing"].is_null());
     // GET видит итог
     let g = a
         .adm(Method::GET, "/api/v1/admin/update", None, None)
@@ -451,7 +476,9 @@ async fn admin_update_view_shape() {
         .adm(Method::POST, "/api/v1/admin/update/check", None, None)
         .await;
     problem(&r, StatusCode::TOO_MANY_REQUESTS, "rate-limited");
-    assert!(r.headers.get(header::RETRY_AFTER).is_some());
+    // M8.10 §11, D65: `Retry-After` — остаток секунд до разрешённой проверки, не всегда 60
+    let after: u64 = r.header("retry-after").parse().unwrap();
+    assert!((1..=60).contains(&after), "{after}");
     // причина — машинным кодом: «была меньше минуты назад», а не «идёт другая проверка»
     assert_eq!(r.json()["code"], "update_check_recent");
     assert_eq!(gh.count(), 1);
@@ -834,6 +861,110 @@ async fn stale_job_lifts_update_running() {
     ok(&apply(&a, NEXT).await, StatusCode::ACCEPTED);
 }
 
+/// M8.10 §11, D23: задача в `backup`, а копия в этом процессе не идёт (замок копий свободен)
+/// дольше минуты — копию бросила упавшая задача сервера: `GET` и `POST /admin/update/apply`
+/// снимают её (`failed` «копия перед обновлением прервана», итог в аудите один раз), кнопка снова
+/// доступна; пока замок копий занят — задача не трогается.
+#[tokio::test]
+async fn apply_fails_stuck_backup() {
+    use jiff::SignedDuration;
+    let gh = github_with_next();
+    let stuck = |a: &Api, job: &str| {
+        let at = zam_store::time::fmt_ts(zam_store::time::now() - SignedDuration::from_mins(2));
+        let s = JobStatus {
+            job: job.into(),
+            from: a.st.version.to_string(),
+            to: NEXT.into(),
+            state: JobState::Backup,
+            started_at: at.clone(),
+            updated_at: at,
+            message: None,
+            error: None,
+            backup: None,
+        };
+        job::write_status(&update_dir(a.st.data_dir.root()), &s).unwrap();
+        s
+    };
+    // копия идёт (замок занят) — задача `backup` остаётся, кнопка — 409
+    let a = api_gh("upd-stuck-busy", &gh).await;
+    check_next(&a).await;
+    set_mode(&a, Some(can_apply_mode()));
+    let guard = a.st.backups.try_start(RunBy::WebUi).unwrap();
+    let s = stuck(&a, "job-busy");
+    let g = a
+        .adm(Method::GET, "/api/v1/admin/update", None, None)
+        .await
+        .json();
+    assert_eq!(g["job"]["state"], "backup", "{g}");
+    assert_eq!(job::read_status(&update_dir(a.st.data_dir.root())), Some(s));
+    problem(
+        &apply(&a, NEXT).await,
+        StatusCode::CONFLICT,
+        "update-running",
+    );
+    drop(guard);
+
+    // копий в этом процессе нет: опрос снимает задачу
+    let b = api_gh("upd-stuck-idle", &gh).await;
+    check_next(&b).await;
+    set_mode(&b, Some(can_apply_mode()));
+    stuck(&b, "job-stuck");
+    let g = b
+        .adm(Method::GET, "/api/v1/admin/update", None, None)
+        .await
+        .json();
+    assert_eq!(g["job"]["state"], "failed", "{g}");
+    let err = g["job"]["error"].as_str().unwrap();
+    assert!(err.starts_with("копия перед обновлением прервана"), "{err}");
+    let res: Vec<_> = audit(&b, "server.update.result")
+        .await
+        .into_iter()
+        .filter(|r| r.target.as_deref() == Some("job-stuck"))
+        .collect();
+    assert_eq!(res.len(), 1);
+    assert_eq!(res[0].details["state"], "failed");
+    // кнопка снимает такую же задачу сама и начинает новую
+    stuck(&b, "job-stuck-2");
+    let r = apply(&b, NEXT).await;
+    ok(&r, StatusCode::ACCEPTED);
+    assert_ne!(r.json()["job"]["job"], "job-stuck-2");
+    let res = audit(&b, "server.update.result").await;
+    assert!(
+        res.iter()
+            .any(|r| r.target.as_deref() == Some("job-stuck-2") && r.details["state"] == "failed"),
+        "{res:?}"
+    );
+}
+
+/// M8.10 §11, D88: «Проверить сейчас», пока идёт другая проверка (медленный GitHub держит её
+/// дольше 5 с), — 429 с `code` `update_check_running` и `Retry-After`; первая проверка
+/// заканчивается своим итогом.
+#[tokio::test]
+async fn check_429_running_with_slow_github() {
+    let gh = github_with_next();
+    gh.set_delay(Duration::from_secs(7));
+    let a = api_gh("upd-check-running", &gh).await;
+    let post = || a.adm(Method::POST, "/api/v1/admin/update/check", None, None);
+    let t0 = Instant::now();
+    let (first, second) = tokio::join!(post(), async {
+        // вторая — когда первая уже держит замок проверок
+        while gh.count() == 0 {
+            assert!(
+                t0.elapsed() < Duration::from_secs(5),
+                "первая проверка не пошла"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        post().await
+    });
+    problem(&second, StatusCode::TOO_MANY_REQUESTS, "rate-limited");
+    assert_eq!(second.json()["code"], "update_check_running");
+    assert!(second.headers.get(header::RETRY_AFTER).is_some());
+    ok(&first, StatusCode::OK);
+    assert_eq!(first.json()["available"]["version"], NEXT);
+    assert_eq!(gh.count(), 1, "вторая в сеть не ходила");
+}
+
 /// Готовый `status.json` (`done`) — одна запись `server.update.result` после двух перезапусков;
 /// брошенная копия перед обновлением (`backup` при старте) — `failed` и тоже одна запись.
 #[tokio::test]
@@ -889,6 +1020,87 @@ async fn boot_audits_finished_job_once() {
         a.st.shutdown().await;
         drop(a);
     }
+}
+
+/// Раунд 1 рецензии T3, Minor 1: опрос `GET /admin/update` снят (обрыв соединения: WebUI
+/// опрашивает с `AbortSignal`), когда он уже ждёт `status.json` под замком начала задачи, — итог
+/// задачи всё равно попадает в аудит один раз, метка — `done`, а не `pending` до перезапуска.
+/// Замок держит поток теста; опрос, снятый раньше, чем дошёл до замка (метки нет), — повтор с
+/// паузой дольше.
+#[tokio::test]
+async fn cancelled_poll_still_audits_result() {
+    use tower::ServiceExt;
+    let a = api("upd-poll-cancel", |_| {}).await;
+    let dir = update_dir(a.st.data_dir.root());
+    let marker = dir.join("audited-job-poll-cancel");
+    let done = JobStatus {
+        job: "job-poll-cancel".into(),
+        from: "0.0.33".into(),
+        to: "0.0.34".into(),
+        state: JobState::Done,
+        started_at: "2026-12-03T10:00:00.000000Z".into(),
+        updated_at: "2026-12-03T10:03:00.000000Z".into(),
+        message: None,
+        error: None,
+        backup: None,
+    };
+    job::write_status(&dir, &done).unwrap();
+    let mut pause = Duration::from_millis(100);
+    loop {
+        // замок начала задачи — в отдельном потоке (не через `.await` теста)
+        let lock = a.st.update_apply.clone();
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let _one = lock.lock().unwrap();
+            locked_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+        });
+        locked_rx.recv().unwrap();
+        let poll = tokio::spawn(
+            a.app.clone().oneshot(
+                req(Method::GET, "/api/v1/admin/update", None)
+                    .header(header::COOKIE, &a.cookie)
+                    .header("x-csrf-token", &a.csrf)
+                    .body(Body::empty())
+                    .unwrap(),
+            ),
+        );
+        tokio::time::sleep(pause).await;
+        poll.abort();
+        assert!(poll.await.unwrap_err().is_cancelled(), "опрос ждал замка");
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        // метка появляется, как только опрос, дошедший до замка, его получает
+        let until = Instant::now() + Duration::from_secs(2);
+        while !marker.exists() && Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        if marker.exists() {
+            break;
+        }
+        assert!(pause < Duration::from_secs(3), "опрос не дошёл до замка");
+        pause *= 2;
+    }
+    // запись итога — в задаче, пережившей обработчик: метка `done`, в аудите одна запись
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        let m = std::fs::read(&marker)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+        if m.as_ref().is_some_and(|m| m["state"] == "done") {
+            break;
+        }
+        assert!(Instant::now() < until, "метка не стала done: {m:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let r: Vec<_> = audit(&a, "server.update.result")
+        .await
+        .into_iter()
+        .filter(|x| x.target.as_deref() == Some("job-poll-cancel"))
+        .collect();
+    assert_eq!(r.len(), 1);
+    assert_eq!(r[0].details["state"], "done");
 }
 
 /// Файлы задачи: запись атомарна (без временных файлов), лишние поля запроса не мешают,
@@ -950,6 +1162,7 @@ fn job_files_roundtrip() {
     let names: Vec<String> = std::fs::read_dir(&dir)
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n != job::STATUS_LOCK_FILE)
         .collect();
     assert_eq!(names, [job::STATUS_FILE], "{names:?}");
     // испорченный `status.json` — как нет задачи
@@ -961,9 +1174,10 @@ fn job_files_roundtrip() {
 /// кнопка, без него — причина с полной командой `service install` (помощнику нужен `--config`).
 #[test]
 fn detect_mode_console_and_windows() {
+    let cfg = zam_server::config::ServerConfig::default();
     // под systemd (стенд Linux, `INVOCATION_ID`) консольный режим теста не проверить
     if std::env::var_os("INVOCATION_ID").is_none() {
-        let m = job::detect_mode(&zam_server::RunMode::Console, &job::Setup::default());
+        let m = job::detect_mode(&zam_server::RunMode::Console, &job::Setup::default(), &cfg);
         assert_eq!(m.kind, ModeKind::Console);
         assert!(!m.can_apply && m.service.is_none());
         assert!(m.reason.unwrap().contains("zam-server update apply"));
@@ -975,7 +1189,7 @@ fn detect_mode_console_and_windows() {
         config: Some(r"C:\ZeroAIMemory\config.toml".into()),
         ..job::Setup::default()
     };
-    let m = job::detect_mode(&svc, &with_config);
+    let m = job::detect_mode(&svc, &with_config, &cfg);
     assert_eq!(m.kind, ModeKind::Windows);
     assert_eq!(m.service.as_deref(), Some("zam-test"));
     assert!(m.can_apply && m.reason.is_none());
@@ -991,6 +1205,7 @@ fn detect_mode_console_and_windows() {
             exe: Some(exe),
             ..job::Setup::default()
         },
+        &cfg,
     );
     assert_eq!(m.kind, ModeKind::Windows);
     assert_eq!(m.service.as_deref(), Some("zam-test"));

@@ -166,7 +166,8 @@ async fn login_sets_strict_httponly_cookie() {
     assert!(sc.contains("HttpOnly"), "{sc}");
     assert!(sc.contains("SameSite=Strict"), "{sc}");
     assert!(sc.contains("Path=/"), "{sc}");
-    assert!(sc.contains("Max-Age=43200"), "{sc}");
+    // срок cookie — абсолютный предел сессии (30 суток, M8.10 §17.6б п. 2)
+    assert!(sc.contains("Max-Age=2592000"), "{sc}");
     assert!(!sc.contains("Secure"), "{sc}");
     let csrf = body_json(r).await["csrf"].as_str().unwrap().to_string();
     assert!(!csrf.is_empty());

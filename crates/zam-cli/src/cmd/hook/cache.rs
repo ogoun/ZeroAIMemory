@@ -58,6 +58,12 @@
 //!
 //! Запись — временный файл в том же каталоге и rename (атомарно); на unix файлы кэша — с правами
 //! 0600 (fix round 1, m-8).
+//!
+//! M8.10 §11, D92: каталог кэша создаётся и до `zam init` (хуки проекта с адресом в CLAUDE.md,
+//! привязка `zam mcp`), когда `.zeroaimemory/.gitignore` ещё нет, — тогда кэш кладёт свой
+//! `cache/.gitignore` с `*` ([`create_cache_dir`], и при каждой записи [`write_atomic`] в каталог
+//! кэша): id сессий и заголовки записей не попадают в git. Есть `.zeroaimemory/.gitignore` (его
+//! пишет `zam init`) или свой `cache/.gitignore` — ничего не трогается.
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -177,6 +183,12 @@ pub struct Shown {
     /// миллисекунды Unix (у `fix` — момент закрытой пары «ошибка → исправление»).
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub remind: BTreeMap<String, u64>,
+    /// Kimi Code (M8.10 §4.3): версия Kimi, при которой `session-start` этой сессии включил
+    /// доставку подсказок с результатом инструмента (выключил — нет); `post-tool` вставляет,
+    /// только если кэш версии говорит то же ([`super::kimi_version::decide`]). Сброс показанного
+    /// после `compact`/`clear` поле не трогает.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kimi_inject: Option<String>,
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -190,10 +202,11 @@ struct CurrentSession {
     agent: String,
 }
 
-/// Атомарная запись: временный файл в том же каталоге и rename.
+/// Атомарная запись: временный файл в том же каталоге и rename. Каталог создаётся; каталог кэша
+/// проекта — с `cache/.gitignore`, если игнора нет ([`create_cache_dir`], D92).
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
-    std::fs::create_dir_all(dir)?;
+    create_cache_dir(dir)?;
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("cache");
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -208,6 +221,38 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     std::fs::rename(&tmp, path).inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
     })
+}
+
+/// Содержимое `cache/.gitignore`, которое кладёт сам кэш (D92): игнорировать всё в каталоге.
+const CACHE_GITIGNORE: &[u8] = b"*\n";
+
+/// Создать каталог `dir` (с предками). Каталог кэша проекта (`<корень>/.zeroaimemory/cache`) без
+/// игнора — ни `.zeroaimemory/.gitignore`, ни `cache/.gitignore` — получает `cache/.gitignore` с
+/// `*` (M8.10 §11, D92) **[решение исполнителя M8.10]**: проверка — при каждом создании и
+/// записи, а не только при первом создании каталога: его создают и другие (привязка `zam mcp`,
+/// очереди), а игнор не должен зависеть от того, кто был первым. Файл — только новый (свой
+/// `.gitignore` человека не переписывается); не записался — молча: кэш работает и без него.
+pub fn create_cache_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let is_cache = dir.file_name().is_some_and(|n| n == "cache")
+        && dir
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|n| n == ".zeroaimemory");
+    if !is_cache {
+        return Ok(());
+    }
+    let own = dir.join(".gitignore");
+    let root = dir.parent().map(|d| d.join(".gitignore"));
+    if own.exists() || root.is_some_and(|r| r.exists()) {
+        return Ok(());
+    }
+    let _ = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&own)
+        .and_then(|mut f| std::io::Write::write_all(&mut f, CACHE_GITIGNORE));
+    Ok(())
 }
 
 /// Создание файла кэша: на unix — права 0600 (в кэше — id сессий и заголовки записей).
@@ -710,7 +755,7 @@ pub fn queue_changed(env: &Env, session: &str, files: &[Changed]) {
         return;
     }
     let path = changed_path(env, session);
-    if let Err(e) = std::fs::create_dir_all(env.cache_dir()) {
+    if let Err(e) = create_cache_dir(&env.cache_dir()) {
         env.log(&format!("очередь изменённых файлов: {e}"));
         return;
     }
@@ -1062,7 +1107,8 @@ pub fn estimate_tokens(text: &str) -> u64 {
 /// Отмечает локальный вывод хука в очереди учёта (пустой текст — ничего): одна строка одним
 /// `write` с append, без замка (параллельные хуки строк не смешивают). Вывод, который уйдёт в
 /// очередь отложенного вывода Kimi Code ([`super::Agent::defers`], M8), учитывается не здесь, а
-/// при выдаче с `prompt` ([`super::deferred`]): строка придерживается до записи в очередь.
+/// при выдаче с `prompt` ([`super::deferred`]): строка придерживается до записи в очередь вместе
+/// с текстом — запись очереди получает долю по своим строкам (M8.10 §4.1).
 pub fn note_tokens(env: &Env, session: &str, event: &str, text: &str) {
     // контрольная группа (M6 §12): вывода агенту нет — нет и учёта
     if text.trim().is_empty() || is_holdout(env, session) {
@@ -1072,8 +1118,8 @@ pub fn note_tokens(env: &Env, session: &str, event: &str, text: &str) {
         e: event.to_string(),
         t: estimate_tokens(text.trim_end()),
     };
-    if env.agent.defers(env.kind) {
-        super::deferred::hold_tokens(line);
+    if env.defers(env.kind) {
+        super::deferred::hold_tokens(line, text);
         return;
     }
     queue_token_lines(env, session, std::slice::from_ref(&line));
@@ -1101,7 +1147,7 @@ pub fn queue_token_lines(env: &Env, session: &str, lines: &[TokenLine]) {
         ));
         return;
     }
-    let r = std::fs::create_dir_all(env.cache_dir()).and_then(|_| {
+    let r = create_cache_dir(&env.cache_dir()).and_then(|_| {
         use std::io::Write;
         append_options().open(&path)?.write_all(&buf)
     });
@@ -1249,7 +1295,7 @@ pub fn mark_edits(env: &Env, session: &str) {
     if path.exists() {
         return;
     }
-    let r = std::fs::create_dir_all(env.cache_dir()).and_then(|_| private_options().open(&path));
+    let r = create_cache_dir(&env.cache_dir()).and_then(|_| private_options().open(&path));
     if let Err(e) = r {
         env.log(&format!("маркер правок сессии: {e}"));
     }
@@ -1270,7 +1316,7 @@ pub fn holdout_path(env: &Env, session: &str) -> PathBuf {
 pub fn mark_holdout(env: &Env, session: &str, on: bool) {
     let path = holdout_path(env, session);
     let r = if on {
-        std::fs::create_dir_all(env.cache_dir()).and_then(|_| write_atomic(&path, b""))
+        write_atomic(&path, b"")
     } else {
         match std::fs::remove_file(&path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -1419,7 +1465,7 @@ fn with_spawns<T>(
     f: impl FnOnce(&mut Vec<Spawn>) -> T,
 ) -> T {
     let path = spawn_path(env, session);
-    let _ = std::fs::create_dir_all(env.cache_dir());
+    let _ = create_cache_dir(&env.cache_dir());
     let lock = file_lock(&path, wait);
     let mut q: Vec<Spawn> = match read_json_file::<Vec<Spawn>>(&path) {
         Ok(v) => v.unwrap_or_default(),
@@ -1512,11 +1558,14 @@ fn gc_ttl(n: &str) -> Option<Duration> {
         // M8.7: доставка с опозданием (выводится не старше 2 ч), задачи сессии, счётчик хуков
         || (n.starts_with(super::late::PREFIX) && n.ends_with(".json"))
         || (n.starts_with(super::tasks::PREFIX) && n.ends_with(".json"))
-        || (n.starts_with(super::stat::PREFIX) && n.ends_with(super::stat::EXT));
+        || (n.starts_with(super::stat::PREFIX) && n.ends_with(super::stat::EXT))
+        // промахи поиска кода выхода Codex (M8.10, рецензия B Important 1)
+        || (n.starts_with(super::post_tool::CODEX_EXIT_PREFIX) && n.ends_with(".json"));
     if session_file {
         Some(SHOWN_TTL)
     } else if n.starts_with(super::deferred::PREFIX) && n.ends_with(".json") {
-        // отложенный вывод Kimi Code (M8): записи старше суток не выдаются
+        // отложенный вывод Kimi Code (M8): записи старше суток не выдаются; выданные ссылки
+        // (`defer-ids-`) и подтверждения показа (`defer-ack-`) — тот же срок (M8.10 §4.1–4.2)
         Some(super::deferred::DEFER_TTL)
     } else if n.starts_with("spawn-") && n.ends_with(".json") {
         Some(SPAWN_FILE_TTL)
@@ -1539,7 +1588,8 @@ fn gc_ttl(n: &str) -> Option<Duration> {
 /// `tokens-*.jsonl`, снимок сессии `snapst-*.json` и `snapq-*.json`, метки отложенного конца
 /// `endq-*.json`, срок хука запроса `hookto-*.json`, счётчик подсказки о контексте
 /// `ctxhint-*.json`, метка сжатия Kimi `kcompact-*.json`, доставка с опозданием `late-*.json`,
-/// задачи сессии `sessinfo-*.json`, счётчик хуков `hookstat-*.jsonl` — M8.7) и привязки
+/// задачи сессии `sessinfo-*.json`, счётчик хуков `hookstat-*.jsonl` — M8.7, промахи поиска
+/// кода выхода Codex `codexexit-*.json` — M8.10) и привязки
 /// `agent-*.json` (M6 §7.1) старше [`SHOWN_TTL`], задачи и итоги субагентов `subtask-*.json`,
 /// `subdone-*.json` (M8.8) старше суток, очереди `spawn-*.json`
 /// старше [`SPAWN_FILE_TTL`] и временные `.*.tmp` и замки старше [`TMP_TTL`]. Смотрит только
@@ -1717,6 +1767,49 @@ mod tests {
             (e.code, e.to_string()),
             (EXIT_UNREACHABLE, "запись x: отказ".into())
         );
+    }
+
+    /// M8.10 §11, D92: каталог кэша без игнора (нет ни `.zeroaimemory/.gitignore`, ни
+    /// `cache/.gitignore`) — запись в кэш кладёт `cache/.gitignore` с `*`; есть игнор
+    /// `.zeroaimemory` (`zam init`) — ничего; свой `cache/.gitignore` человека не переписывается;
+    /// каталог не кэша проекта (`~/.zeroaimemory`, прочие) — без `.gitignore`.
+    #[test]
+    fn cache_gitignore_when_root_has_none() {
+        let dir =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp/zam-cli-cache-gi");
+        let _ = std::fs::remove_dir_all(&dir);
+        // без игнора: запись создаёт каталог и `cache/.gitignore`
+        let bare = dir.join("bare/.zeroaimemory/cache");
+        write_atomic(&bare.join("session.json"), b"{}").unwrap();
+        assert_eq!(std::fs::read(bare.join(".gitignore")).unwrap(), b"*\n");
+        // каталог уже есть (создан без игнора другим) — следующая запись докладывает игнор
+        let other = dir.join("other/.zeroaimemory/cache");
+        std::fs::create_dir_all(&other).unwrap();
+        write_atomic(&other.join("hooks.json"), b"{}").unwrap();
+        assert_eq!(std::fs::read(other.join(".gitignore")).unwrap(), b"*\n");
+        // `zam init` уже положил `.zeroaimemory/.gitignore` — ничего
+        let init = dir.join("init/.zeroaimemory");
+        std::fs::create_dir_all(&init).unwrap();
+        std::fs::write(init.join(".gitignore"), "cache/\nlogs/\n").unwrap();
+        create_cache_dir(&init.join("cache")).unwrap();
+        write_atomic(&init.join("cache/session.json"), b"{}").unwrap();
+        assert!(!init.join("cache/.gitignore").exists());
+        // свой `cache/.gitignore` — как был
+        let own = dir.join("own/.zeroaimemory/cache");
+        std::fs::create_dir_all(&own).unwrap();
+        std::fs::write(own.join(".gitignore"), "*.json\n").unwrap();
+        write_atomic(&own.join("session.json"), b"{}").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(own.join(".gitignore")).unwrap(),
+            "*.json\n"
+        );
+        // не кэш проекта — без игнора
+        let home = dir.join("home/.zeroaimemory");
+        write_atomic(&home.join("update.json"), b"{}").unwrap();
+        assert!(!home.join(".gitignore").exists());
+        let plain = dir.join("plain/cache");
+        write_atomic(&plain.join("x.json"), b"{}").unwrap();
+        assert!(!plain.join(".gitignore").exists());
     }
 
     /// Ревью задачи 9A, M1: замок, перехваченный другим процессом (токен в файле чужой), при

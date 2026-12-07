@@ -6,10 +6,13 @@
 //!   проектов), поэтому в проекте без памяти ([`has_memory`]) хук молчит без сети и без файлов;
 //!   текст хука Kimi доводит до модели только на `UserPromptSubmit` — вывод `session-start`,
 //!   `pre-tool` и `post-tool` уходит в очередь сессии и приходит со следующим `prompt`
-//!   ([`deferred`]); `subagent-start` у Kimi — только журнал сессии.
+//!   ([`deferred`]); `subagent-start` у Kimi — только журнал сессии. Kimi ≥ порога
+//!   ([`kimi_version`], M8.10 §4.3; до живой проверки порога нет): дайджест старта — сразу полем
+//!   `additionalContext`, подсказки — в короткий результат инструмента (`updatedToolOutput`).
 //! - **Fail-open:** любая ошибка, паника, тайм-аут, выключенный сервер, пустой или битый
 //!   stdin, чужое событие — пустой вывод и код 0. Ошибки — строкой в
-//!   `.zeroaimemory/logs/hooks.log` ([`log_line`]) без текста промптов, команд и содержимого файлов.
+//!   `.zeroaimemory/logs/hooks.log` ([`log_line`]) без текста промптов, команд и содержимого
+//!   файлов.
 //! - **Корень** — [`project_root`]: каталог с `.zeroaimemory/` вверх от `cwd` из stdin, иначе
 //!   корень git, иначе `cwd`; там `.zeroaimemory/cache/` ([`cache`]) и `.zeroaimemory/logs/`.
 //!   Решение — ближайший `solution.toml` вверх от `cwd`.
@@ -39,7 +42,8 @@
 //!   `subagent_handoff` (итог субагента родителю); нет ключа — `true` (старый `hooks.json` и
 //!   старый сервер новое не выключают).
 //! - **`post-tool`** — два режима: ошибка (как M4: `/recall(post_tool)`, бюджет 10 000 мс) и
-//!   успех (M4.5: журнал, знание о файле, очередь изменённых — без сети, 50 мс).
+//!   успех (M4.5: журнал, знание о файле, очередь изменённых — без сети, 50 мс; у Codex без
+//!   строки кода выхода в журнале — дольше, [`LOCAL_BUDGET_MS`]).
 //! - **`subagent-start`** (M4.5 §9.4, событие `SubagentStart` Claude и Codex, 15 000 мс) —
 //!   сессия субагента и пакет под задачу ([`subagent_start`]).
 //! - **`subagent-stop`** (M8.8, событие `SubagentStop` Claude, Codex и Kimi, 15 000 мс) — итог
@@ -84,6 +88,8 @@ pub mod context_hint;
 pub mod deferred;
 pub mod input;
 pub mod journal;
+// версия Kimi Code и доставка подсказок с результатом инструмента (M8.10 §4.3)
+pub mod kimi_version;
 // доставка с опозданием: `zam hook late` и вывод следующим хуком (M8.7 §2.4)
 pub mod late;
 pub mod output;
@@ -110,6 +116,7 @@ pub mod tasks;
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -123,7 +130,10 @@ use output::Output;
 
 /// Резерв бюджета хука на запуск процесса и вывод: тайм-аут HTTP — бюджет минус он (§10.3).
 pub const HTTP_RESERVE_MS: u64 = 30;
-/// Бюджет хуков без сети — `pre-tool` и `post-tool` успеха, мс (M4.5 §9.1; M8.7 §2.1).
+/// Бюджет хуков без сети — `pre-tool` и `post-tool` успеха, мс (M4.5 §9.1; M8.7 §2.1). У Codex
+/// 0.174 `post-tool` Bash сначала ищет код выхода в журнале сессии: строки нет — повтор через
+/// 100 мс, хук дольше бюджета (до [`post_tool::CODEX_MISSES_MAX`] промахов подряд в сессии,
+/// дальше — без повтора; рецензия T13в N5).
 pub const LOCAL_BUDGET_MS: u64 = 50;
 /// Запас `timeout_ms` тела `POST /recall` до срока клиента, мс (M8.7 §2.3): сервер отдаёт
 /// собранное раньше, чем хук перестанет ждать ответ.
@@ -187,13 +197,17 @@ impl Agent {
     /// Вывод команды `kind` агент до модели не доводит, и он уходит в очередь сессии до
     /// следующего `prompt` ([`deferred`]): у Kimi Code 2.7.3 текст хука берёт только
     /// `UserPromptSubmit` (ответ `SessionStart` не читается, `PreToolUse` — только блок,
-    /// `PostToolUse*` запускаются без ожидания ответа).
+    /// `PostToolUse*` запускаются без ожидания ответа). Это поведение агента без учёта версии;
+    /// решение хука с учётом доставки Kimi ≥ порога (M8.10 §4.3) — [`Env::defers`].
     pub fn defers(self, kind: Kind) -> bool {
         self == Agent::Kimi && matches!(kind, Kind::SessionStart | Kind::PreTool | Kind::PostTool)
     }
 }
 
-/// Корень данных Kimi Code: `KIMI_CODE_HOME` (непустая), иначе `<home>/.kimi-code`.
+/// Корень данных Kimi Code: `KIMI_CODE_HOME` (непустая), иначе `<home>/.kimi-code`. Там
+/// пользовательский `config.toml` с хуками, журналы сессий (`sessions/`) и, у установки
+/// Kimi Code в каталог пользователя, бинарник `bin/kimi[.exe]` — запасной путь версии Kimi, когда
+/// предка `kimi` у хука нет ([`kimi_version::locate`], M8.10 §4.3).
 pub fn kimi_home(home: &Path) -> PathBuf {
     std::env::var_os(zam_core::KIMI_HOME_ENV)
         .filter(|v| !v.is_empty())
@@ -242,11 +256,11 @@ impl Kind {
     /// | `session-start`: `startup`, `clear` (и прочие) | 15 000 |
     /// | `session-start`: `compact`, `resume` | 30 000 |
     /// | `subagent-start`, `subagent-stop` (M8.8) | 15 000 |
-    /// | `prompt` (без препроцессинга) | [`zam_core::agent_hooks::PROMPT_HOOK_BUDGET_MS`] (10 000) |
+    /// | `prompt` без препроцессинга | [`zam_core::agent_hooks::PROMPT_HOOK_BUDGET_MS`] (10 000) |
     /// | `post-tool`, ошибка | 10 000 |
     /// | `checkpoint`: `Stop` | 10 000 |
     /// | `checkpoint`: `PreCompact`, `PostCompact`, `SessionEnd` | 20 000 |
-    /// | `pre-tool` и `post-tool` успеха | 50 |
+    /// | `pre-tool` и `post-tool` успеха ([`LOCAL_BUDGET_MS`]) | 50 |
     /// | `late` (процесс доставки с опозданием) | 300 000 |
     pub fn budget_ms(self, case: Option<&str>) -> u64 {
         match self {
@@ -559,8 +573,8 @@ impl Settings {
     }
 
     /// `hooks.context_hint_tokens` (M8.5 §3 п. 4): порог подсказки о контексте, не больше
-    /// [`context_hint::HINT_TOKENS_MAX`]; нет ключа или вне предела — [`context_hint::HINT_TOKENS`];
-    /// 0 — подсказки нет.
+    /// [`context_hint::HINT_TOKENS_MAX`]; нет ключа или вне предела —
+    /// [`context_hint::HINT_TOKENS`]; 0 — подсказки нет.
     pub fn context_hint_tokens(&self) -> u64 {
         self.keys
             .context_hint_tokens
@@ -681,6 +695,10 @@ pub struct Env {
     /// Сроки хуков `zam` у агента на старте сессии, прочитанные до автоподъёма
     /// ([`agent_timeout::start`]): их закрепляет и сверяет `session-start`; `None` — не читались.
     pub start_hooks: Option<std::collections::BTreeMap<String, Option<u64>>>,
+    /// Kimi Code ≥ порога доставки (M8.10 §4.3, [`kimi_version::decide`]): `post-tool` успеха
+    /// вставляет подсказки в результат инструмента, дайджест старта — полем `additionalContext`
+    /// сразу; у прочих агентов и хуков, до решения — `false`.
+    pub inject: bool,
 }
 
 impl Env {
@@ -700,6 +718,7 @@ impl Env {
             stale: Vec::new(),
             raised: Vec::new(),
             start_hooks: None,
+            inject: false,
         };
         if let Some(p) = sol_file {
             match target::load_solution(&p) {
@@ -708,6 +727,14 @@ impl Env {
             }
         }
         env
+    }
+
+    /// Вывод команды `kind` уходит в очередь сессии до следующего `prompt` ([`Agent::defers`]) с
+    /// учётом доставки Kimi ≥ порога (M8.10 §4.3, [`Env::inject`]): дайджест старта тогда идёт
+    /// сразу полем `additionalContext`; `pre-tool` и `post-tool` — по-прежнему в очередь (вставку
+    /// в короткий результат инструмента `post-tool` делает сам, [`output::Output::ToolResult`]).
+    pub fn defers(&self, kind: Kind) -> bool {
+        self.agent.defers(kind) && !(self.inject && kind == Kind::SessionStart)
     }
 
     pub fn cache_dir(&self) -> PathBuf {
@@ -908,7 +935,8 @@ impl Env {
 }
 
 /// Строка `<время> <источник> <текст>` в журнал хуков `path` (ротация по [`LOG_MAX`]); сбой
-/// журнала молча игнорируется. Пишут хуки ([`Env::log`]) и фоновая `zam code sync`.
+/// журнала молча игнорируется. Пишут хуки ([`Env::log`]), фоновая `zam code sync` и фоновый
+/// `zam update` (замок занят дольше срока, M8.10 §11, D60).
 pub fn log_line(path: &Path, source: &str, msg: &str) {
     let _ = (|| -> std::io::Result<()> {
         if let Some(dir) = path.parent() {
@@ -982,32 +1010,55 @@ pub fn journal_session(inp: &Input) -> Option<String> {
 pub fn run(kind: Kind, agent: Agent, started: Instant) -> u8 {
     // сообщение паники не должно уходить агенту в stderr
     std::panic::set_hook(Box::new(|_| {}));
+    // действия «после вывода» — в потоке хука (`thread_local`): к началу хука их нет
+    debug_assert!(
+        output::none_pending(),
+        "действия после вывода остались от прошлого хука"
+    );
     let raw = input::read_stdin();
     let res = std::panic::catch_unwind(|| handle(kind, agent, started, &raw));
     let (out, env) = match res {
         Ok(o) => o,
         Err(p) => {
-            let msg = p
-                .downcast_ref::<&str>()
-                .map(|s| s.to_string())
-                .or_else(|| p.downcast_ref::<String>().cloned())
-                .unwrap_or_default();
             let cwd = std::env::current_dir().unwrap_or_default();
-            Env::new(kind, agent, started, cwd, super::home_dir()).log(&format!(
-                "паника: {}",
-                msg.chars().take(200).collect::<String>()
-            ));
+            Env::new(kind, agent, started, cwd, super::home_dir())
+                .log(&format!("паника: {}", output::panic_text(p.as_ref())));
             (Output::Empty, None)
         }
     };
+    #[cfg(debug_assertions)]
+    test_panic_after_emit();
+    // действия «после вывода» (M8.10 §11, D50: отметка «итог обновления показан») — только
+    // после успешной записи stdout; вывода нет (тишина, очередь Kimi — там свои) — отбрасываются.
+    // Паника действия — строка в журнал, код выхода остаётся 0 (вывод уже у агента)
     let text = out.render(agent);
-    if !text.is_empty() {
-        let mut so = std::io::stdout().lock();
-        let _ = so.write_all(text.as_bytes()).and_then(|_| so.flush());
-    }
-    // счётчик сетевых вызовов и срывов (M8.7 §2.6) — после вывода: агенту ответ не задерживает
+    output::emit_to(&mut std::io::stdout().lock(), &text, |msg| {
+        let log = |e: &Env| e.log(&format!("паника после вывода: {msg}"));
+        match &env {
+            Some(e) => log(e),
+            None => log(&Env::new(
+                kind,
+                agent,
+                started,
+                std::env::current_dir().unwrap_or_default(),
+                super::home_dir(),
+            )),
+        }
+    });
+    // счётчик сетевых вызовов и срывов (M8.7 §2.6) — после вывода: агенту ответ не задерживает;
+    // паника записи — строка в журнал, код выхода остаётся 0 (вывод уже у агента; правка
+    // рецензии T13а, Minor A9 — как у действий «после вывода»)
     if let Some(env) = env.filter(|e| e.kind != Kind::Late) {
-        stat::record(&env, &crate::client::take_deadline_log());
+        let deadlines = crate::client::take_deadline_log();
+        let rec = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            stat::record(&env, &deadlines)
+        }));
+        if let Err(p) = rec {
+            env.log(&format!(
+                "паника после вывода: счётчик хуков: {}",
+                output::panic_text(p.as_ref())
+            ));
+        }
     }
     test_timing(kind, started);
     0
@@ -1025,10 +1076,58 @@ pub fn post_recall(env: &Env, client: &Client, body: &Value) -> Result<Value, Cl
     post_recall_with(env, client, body, RECALL_SLACK_MS)
 }
 
+/// Подтверждения показа Kimi Code (M8.10 §4.2) уже несёт запрос `/recall` этого процесса: у
+/// `prompt` пакет восстановления и подсказки запроса идут параллельно — подтверждения уходят
+/// одним запросом (после сжатия — пакетом восстановления, [`post_recall_with`]).
+static ACKS_SENDING: AtomicBool = AtomicBool::new(false);
+
 /// [`post_recall`] с запасом `slack_ms` между `timeout_ms` и сроком клиента: справке
 /// препроцессинга — [`DEEP_RESERVE_MS`] + [`RECALL_SLACK_MS`] (сервер собирает справку до
 /// `timeout_ms`, а затем ещё собирает ответ).
+///
+/// Kimi Code (M8.10 §4.2): подтверждения показа сессии тела (`session_id`,
+/// [`deferred::acks`]) — полем `ack`; ответ 2xx снимает отправленные ([`deferred::clear_acks`]),
+/// сбой оставляет их следующему запросу. Хук сбоя не ждёт и не падает: подсказки — как без
+/// подтверждений. Сессия сжата и пакет восстановления не выдан ([`deferred::compacted`]) — их
+/// несёт только `event: recovery` (сервер пишет их в эпоху до сжатия), а параллельный
+/// `/recall(prompt)` и прочие запросы — нет: подсказки, потерянные вместе с контекстом, не
+/// считаются показанными в новом (review T8 N1). Метка снимается после ответа пакету
+/// восстановления, когда отправленное уже снято.
 pub fn post_recall_with(
+    env: &Env,
+    client: &Client,
+    body: &Value,
+    slack_ms: u64,
+) -> Result<Value, CliError> {
+    let session = body["session_id"].as_str().filter(|id| {
+        env.agent == Agent::Kimi
+            && (body["event"] == "recovery" || !deferred::compacted(env, Some(id)))
+    });
+    let sent = match session {
+        Some(id) if !ACKS_SENDING.swap(true, Ordering::SeqCst) => {
+            let a = deferred::acks(env, id);
+            if a.is_empty() {
+                ACKS_SENDING.store(false, Ordering::SeqCst);
+            }
+            a
+        }
+        _ => Vec::new(),
+    };
+    if sent.is_empty() {
+        return post_recall_raw(env, client, body, slack_ms);
+    }
+    let mut with_ack = body.clone();
+    with_ack["ack"] = serde_json::json!(sent);
+    let r = post_recall_raw(env, client, &with_ack, slack_ms);
+    if let (Ok(_), Some(id)) = (&r, session) {
+        deferred::clear_acks(env, id, &sent);
+    }
+    ACKS_SENDING.store(false, Ordering::SeqCst);
+    r
+}
+
+/// [`post_recall_with`] без подтверждений показа.
+fn post_recall_raw(
     env: &Env,
     client: &Client,
     body: &Value,
@@ -1077,6 +1176,27 @@ fn test_timing(kind: Kind, started: Instant) {
     let _ = (kind, started);
 }
 
+/// Тестовая подмена (только отладочная сборка — бинарник интеграционных тестов):
+/// `ZAM_TEST_PANIC_AFTER_EMIT` — действие «после вывода», которое паникует, и следующее за ним,
+/// которое дописывает строку `после паники` в `hooks.log` (правка рецензии T12, Minor 2: паника
+/// действия не меняет код выхода, остальные действия выполняются).
+#[cfg(debug_assertions)]
+fn test_panic_after_emit() {
+    if std::env::var_os("ZAM_TEST_PANIC_AFTER_EMIT").is_none() {
+        return;
+    }
+    output::on_emitted(|| panic!("проверка: паника после вывода"));
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let env = Env::new(
+        Kind::Prompt,
+        Agent::Claude,
+        Instant::now(),
+        cwd,
+        super::home_dir(),
+    );
+    output::on_emitted(move || env.log("после паники"));
+}
+
 /// Хук целиком: вывод и окружение (для счётчика вызовов после вывода; входа нет — `None`).
 fn handle(kind: Kind, agent: Agent, started: Instant, raw: &input::Raw) -> (Output, Option<Env>) {
     let Some(inp) = Input::parse(raw).map(|i| i.for_agent(agent)) else {
@@ -1106,6 +1226,9 @@ fn handle(kind: Kind, agent: Agent, started: Instant, raw: &input::Raw) -> (Outp
     env.stale = t.stale;
     env.raised = t.raised;
     env.start_hooks = t.start;
+    // Kimi Code ≥ порога (M8.10 §4.3): `session-start` сверяет версию Kimi (проба — только при
+    // смене бинарника), `post-tool` читает кэш версии
+    env.inject = kimi_version::decide(&env, inp.session_id.as_deref());
     let settings = env.settings();
     let out = match kind {
         Kind::SessionStart => session_start::run(&env, &inp, &settings),
@@ -1129,9 +1252,15 @@ fn handle(kind: Kind, agent: Agent, started: Instant, raw: &input::Raw) -> (Outp
     {
         return (Output::Empty, Some(env));
     }
-    // Kimi Code: вывод, который агент не берёт, — в очередь сессии до следующего `prompt` (M8)
-    if agent.defers(kind) {
-        deferred::push(&env, inp.session_id.as_deref(), &out);
+    // Kimi Code: вывод, который агент не берёт, — в очередь сессии до следующего `prompt` (M8);
+    // вставка в результат инструмента (M8.10 §4.3) уже выдана — её агент берёт
+    if env.defers(kind) && !matches!(out, Output::ToolResult { .. }) {
+        // действия «после вывода» (D50) — после записи в очередь: её выдаст следующий `prompt`
+        if deferred::push(&env, inp.session_id.as_deref(), &out) {
+            output::run_emitted(|msg| env.log(&format!("паника после вывода: {msg}")));
+        } else {
+            output::drop_emitted();
+        }
         return (Output::Empty, Some(env));
     }
     (out, Some(env))
@@ -1476,6 +1605,32 @@ mod tests {
         }
         for k in [Kind::Prompt, Kind::Checkpoint, Kind::SubagentStart] {
             assert!(!Agent::Kimi.defers(k), "{k:?}");
+        }
+    }
+
+    /// M8.10 §4.3: Kimi ≥ порога (`inject`) — дайджест старта не в очередь, `pre-tool` и
+    /// `post-tool` — по-прежнему; без `inject` — как [`Agent::defers`].
+    #[test]
+    fn env_defers_with_inject() {
+        let d = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-tmp/zam-cli-defers");
+        std::fs::create_dir_all(d.join(".zeroaimemory")).unwrap();
+        for kind in [
+            Kind::SessionStart,
+            Kind::PreTool,
+            Kind::PostTool,
+            Kind::Prompt,
+        ] {
+            let mut e = Env::new(kind, Agent::Kimi, Instant::now(), d.clone(), d.join("home"));
+            assert!(!e.inject);
+            assert_eq!(e.defers(kind), Agent::Kimi.defers(kind), "{kind:?}");
+            e.inject = true;
+            let want = matches!(kind, Kind::PreTool | Kind::PostTool);
+            assert_eq!(e.defers(kind), want, "{kind:?}");
+            let c = Env {
+                agent: Agent::Claude,
+                ..e
+            };
+            assert!(!c.defers(kind), "{kind:?}");
         }
     }
 

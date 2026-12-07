@@ -17,6 +17,7 @@ use std::time::Duration;
 use axum::http::{Method, StatusCode};
 use common::api::{Api, Resp, api, ok, problem};
 use common::mock_model::{MockModel, MockReply};
+use common::models;
 use jiff::SignedDuration;
 use serde_json::{Value, json};
 use zam_core::{Id, TargetKind, TargetRef};
@@ -1604,11 +1605,12 @@ async fn rules_secret_dropped_not_reoffered() {
         .adm(
             Method::PATCH,
             "/api/v1/auth/settings",
-            Some(
-                json!({"works": {"mode": "model", "kinds": {"probes": "off", "echo": "off"},
-                "model": {"protocol": "openai", "vault": "llm", "model": "mock-model",
-                "max_tokens": 4000}}}),
-            ),
+            // M8.10 §17.6г: подключение — в списке `models`, назначено всем задачам
+            Some(models::with(
+                models::add_all(&json!({"protocol": "openai", "vault": "llm",
+                                        "model": "mock-model", "max_tokens": 4000})),
+                json!({"works": {"mode": "model", "kinds": {"probes": "off", "echo": "off"}}}),
+            )),
             None,
         )
         .await;

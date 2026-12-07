@@ -12,7 +12,7 @@ use std::process::Command;
 
 use serde_json::{Value, json};
 
-use super::log::read_text;
+use super::log::read_body;
 use super::{Ctx, Paging, emit, emit_json, list_entries, more_hint, post_entry, solution_guid};
 use crate::client::{CliError, EXIT_CONFIG, EXIT_NOT_FOUND, read_json};
 
@@ -128,7 +128,7 @@ pub fn add(ctx: &Ctx, o: &Add) -> Result<(), CliError> {
         data["commits"] = json!(commits_from_git(spec)?);
     }
     let notes = match o.notes_file {
-        Some(p) => read_text(Some(p))?,
+        Some(p) => read_body(Some(p), "--notes-file")?,
         None => String::new(),
     };
     let req = json!({

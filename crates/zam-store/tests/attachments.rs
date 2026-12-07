@@ -1534,3 +1534,527 @@ async fn extract_cache_key_kind_limits_timeout() {
         .unwrap();
     assert_eq!(left, 0);
 }
+
+// ---- M8.10 §5: подъём срока разбора и «Разобрать снова» ----
+
+/// Значение ключа `meta` базы.
+async fn meta_of(db: &Db, key: &'static str) -> Option<String> {
+    db.read(move |c| {
+        use rusqlite::OptionalExtension;
+        Ok(
+            c.query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
+                .optional()?,
+        )
+    })
+    .await
+    .unwrap()
+}
+
+/// Снимает задания `queued` и `running` (неудавшиеся остаются — строки `failed_items`).
+async fn drop_active_jobs(db: &Db) {
+    db.write(|t| {
+        t.execute(
+            "DELETE FROM index_jobs WHERE state IN ('queued', 'running')",
+            [],
+        )?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
+/// Задания извлечения документов заметки `n` завершаются итогами `ends` (имя файла → итог),
+/// как их завершает конвейер документов (`finish_extract`: состояние и задание одной
+/// транзакцией); прочие задания снимаются.
+async fn finish_all(env: &Env, n: Id, ends: Vec<(&str, zam_store::ExtractEnd)>) {
+    let docs = list_attachments(&env.db, n).await.unwrap();
+    let jobs = claim_extract_jobs(&env.db, 100, jiff::Timestamp::now())
+        .await
+        .unwrap();
+    for (name, end) in ends {
+        let d = doc_of(&docs, name);
+        let j = jobs
+            .iter()
+            .find(|j| j.target_id == d.id)
+            .unwrap_or_else(|| panic!("нет задания извлечения {name}: {jobs:?}"));
+        zam_store::finish_extract(&env.db, j.id, j.claim_gen, d.id, end)
+            .await
+            .unwrap();
+    }
+    drop_active_jobs(&env.db).await;
+}
+
+/// Извлечение вида CSV из одной строки с предупреждениями `warnings`.
+fn csv_extract(warnings: &[&str]) -> Extracted {
+    Extracted {
+        kind: DocKind::Csv,
+        units: units(&[("", "строка")]),
+        warnings: warnings.iter().map(|w| w.to_string()).collect(),
+        ocr_needed: false,
+    }
+}
+
+/// Заметка `n` с документами для подъёма срока: `slow.csv` — `failed: parse_timeout`,
+/// `part.csv` — `done` без строки кэша (частичный по сроку), `cut.csv` — `done`, обрезан
+/// `max_chars` (строка кэша есть), `crash.csv` — `failed: parse_crash`, `big.txt` — `too_large`.
+async fn timeout_docs(env: &Env) -> Id {
+    use zam_store::ExtractEnd;
+    let n = note(&env.db, env.k, "срок", "текст").await;
+    put_attach(env, n, b"slow;1", "slow.csv", Some(DocKind::Csv)).await;
+    put_attach(env, n, b"part;1", "part.csv", Some(DocKind::Csv)).await;
+    let cut = put_attach(env, n, b"cut;1", "cut.csv", Some(DocKind::Csv)).await;
+    put_attach(env, n, b"crash;1", "crash.csv", Some(DocKind::Csv)).await;
+    put_attach_max(env, n, b"0123456789", "big.txt", Some(DocKind::Text), 4).await;
+    assert!(
+        put_extract(&env.db, &cut, &csv_extract(&["truncated: max_chars"]), "A")
+            .await
+            .unwrap()
+    );
+    let one = || units(&[("", "строка")]);
+    finish_all(
+        env,
+        n,
+        vec![
+            ("slow.csv", ExtractEnd::Failed("parse_timeout".into())),
+            ("part.csv", ExtractEnd::Units(one())),
+            ("cut.csv", ExtractEnd::Units(one())),
+            ("crash.csv", ExtractEnd::Failed("parse_crash".into())),
+        ],
+    )
+    .await;
+    n
+}
+
+/// Состояние и причина документа `name` заметки `n`.
+async fn doc_state(env: &Env, n: Id, name: &str) -> (ExtractState, Option<String>) {
+    let d = doc_of(&list_attachments(&env.db, n).await.unwrap(), name);
+    (d.extract_state, d.extract_error)
+}
+
+/// M8.10 §5.1: срок поднят 60 000 → 600 000 мс — `parse_timeout` и частичный по сроку снова
+/// `pending` с заданием, строка неудавшегося задания снята; обрезанный `max_chars` (строка кэша
+/// есть), `parse_crash` и `too_large` — нет; новый срок записан в `meta.docs_timeout_ms`.
+#[tokio::test]
+async fn sync_docs_timeout_requeues_timeout_and_partial() {
+    use zam_store::{DOCS_TIMEOUT_KEY, sync_docs_timeout};
+    let env = setup("timeout-raise").await;
+    // прежний срок базы — 60 000 (пустая база: ставить нечего)
+    assert_eq!(sync_docs_timeout(&env.db, 60_000).await.unwrap(), 0);
+    let n = timeout_docs(&env).await;
+    let part = doc_of(&list_attachments(&env.db, n).await.unwrap(), "part.csv");
+    assert!(part.extract_partial, "{part:?}");
+    assert!(!doc_of(&list_attachments(&env.db, n).await.unwrap(), "cut.csv").extract_partial);
+    let failed_of = async |name: &str| {
+        let d = doc_of(&list_attachments(&env.db, n).await.unwrap(), name);
+        zam_store::failed_jobs(&env.db, 100)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|f| f.node_id == d.id)
+            .count()
+    };
+    assert_eq!(failed_of("slow.csv").await, 1);
+    assert_eq!(failed_of("crash.csv").await, 1);
+    assert_eq!(sync_docs_timeout(&env.db, 600_000).await.unwrap(), 2);
+    // рецензия T10, Minor 2: строка неудачи переставленного документа снята, как у
+    // «Разобрать снова»; у нетронутого — осталась
+    assert_eq!(failed_of("slow.csv").await, 0);
+    assert_eq!(failed_of("crash.csv").await, 1);
+    assert_eq!(
+        meta_of(&env.db, DOCS_TIMEOUT_KEY).await.as_deref(),
+        Some("600000")
+    );
+    let docs = list_attachments(&env.db, n).await.unwrap();
+    for name in ["slow.csv", "part.csv"] {
+        let d = doc_of(&docs, name);
+        assert_eq!(
+            (d.extract_state, d.extract_error.as_deref()),
+            (ExtractState::Pending, None),
+            "{name}"
+        );
+        assert_eq!(
+            active_job(&env.db, "attachment", d.id).await.as_deref(),
+            Some("upsert"),
+            "{name}"
+        );
+    }
+    assert_eq!(doc_state(&env, n, "cut.csv").await.0, ExtractState::Done);
+    assert_eq!(
+        doc_state(&env, n, "crash.csv").await,
+        (ExtractState::Failed, Some("parse_crash".into()))
+    );
+    assert_eq!(
+        doc_state(&env, n, "big.txt").await,
+        (ExtractState::Failed, Some("too_large".into()))
+    );
+    for name in ["cut.csv", "crash.csv", "big.txt"] {
+        let d = doc_of(&docs, name);
+        assert_eq!(
+            active_job(&env.db, "attachment", d.id).await,
+            None,
+            "{name}"
+        );
+    }
+}
+
+/// M8.10 §5.1 **[решение исполнителя M8.10]**: ключа `docs_timeout_ms` нет (база до 0.0.35) —
+/// записанным считается 0: первый же срок — подъём, упавшее по сроку разбирается заново.
+#[tokio::test]
+async fn sync_docs_timeout_missing_key_is_zero() {
+    use zam_store::{DOCS_TIMEOUT_KEY, sync_docs_timeout};
+    let env = setup("timeout-nokey").await;
+    let n = timeout_docs(&env).await;
+    assert_eq!(meta_of(&env.db, DOCS_TIMEOUT_KEY).await, None);
+    assert_eq!(sync_docs_timeout(&env.db, 1000).await.unwrap(), 2);
+    assert_eq!(
+        doc_state(&env, n, "slow.csv").await.0,
+        ExtractState::Pending
+    );
+    assert_eq!(
+        doc_state(&env, n, "part.csv").await.0,
+        ExtractState::Pending
+    );
+    assert_eq!(
+        meta_of(&env.db, DOCS_TIMEOUT_KEY).await.as_deref(),
+        Some("1000")
+    );
+}
+
+/// M8.10 §5.1: срок равен записанному или меньше — документы не трогаются, срок записывается.
+#[tokio::test]
+async fn sync_docs_timeout_equal_or_lower_only_records() {
+    use zam_store::{DOCS_TIMEOUT_KEY, sync_docs_timeout};
+    let env = setup("timeout-same").await;
+    assert_eq!(sync_docs_timeout(&env.db, 600_000).await.unwrap(), 0);
+    let n = timeout_docs(&env).await;
+    for (ms, stored) in [(600_000, "600000"), (60_000, "60000"), (60_000, "60000")] {
+        assert_eq!(sync_docs_timeout(&env.db, ms).await.unwrap(), 0, "{ms}");
+        assert_eq!(
+            meta_of(&env.db, DOCS_TIMEOUT_KEY).await.as_deref(),
+            Some(stored)
+        );
+        assert_eq!(
+            doc_state(&env, n, "slow.csv").await,
+            (ExtractState::Failed, Some("parse_timeout".into()))
+        );
+        assert_eq!(doc_state(&env, n, "part.csv").await.0, ExtractState::Done);
+        let docs = list_attachments(&env.db, n).await.unwrap();
+        for d in &docs {
+            assert_eq!(active_job(&env.db, "attachment", d.id).await, None, "{d:?}");
+        }
+    }
+}
+
+/// M8.10 Review Focus 4: подъём срока ставит документы заново **один раз** — если и при новом
+/// сроке разбор не уложился, следующие запуски с тем же сроком его не повторяют (нет петли
+/// «запуск — переразбор — неудача»); новый подъём — снова повтор.
+#[tokio::test]
+async fn docs_timeout_requeue_once_per_raise() {
+    use zam_store::{ExtractEnd, sync_docs_timeout};
+    let env = setup("timeout-once").await;
+    assert_eq!(sync_docs_timeout(&env.db, 60_000).await.unwrap(), 0);
+    let n = timeout_docs(&env).await;
+    assert_eq!(sync_docs_timeout(&env.db, 600_000).await.unwrap(), 2);
+    // при 600 000 мс оба снова не уложились: неудача и частичный итог
+    let one = units(&[("", "строка")]);
+    finish_all(
+        &env,
+        n,
+        vec![
+            ("slow.csv", ExtractEnd::Failed("parse_timeout".into())),
+            ("part.csv", ExtractEnd::Units(one)),
+        ],
+    )
+    .await;
+    for _ in 0..3 {
+        assert_eq!(sync_docs_timeout(&env.db, 600_000).await.unwrap(), 0);
+        assert_eq!(doc_state(&env, n, "slow.csv").await.0, ExtractState::Failed);
+        assert_eq!(doc_state(&env, n, "part.csv").await.0, ExtractState::Done);
+    }
+    assert_eq!(sync_docs_timeout(&env.db, 1_200_000).await.unwrap(), 2);
+}
+
+/// M8.10 §5.3: «Разобрать снова» без `ids` — сбои процесса (`parse_timeout`, `parse_crash`,
+/// `parse_oom`), `blob_missing` с файлом на месте и частичные по сроку пространства; не
+/// трогаются `parse_error`, `unsupported`, `too_large`, `pdfium_unavailable`, полностью
+/// разобранные и документы другого пространства. Поставленный документ теряет строку
+/// неудавшегося задания. С `ids` — ещё `parse_error` и `unsupported` (кэш неудачи блоба
+/// снимается); `too_large`, разобранный, уже ждущий, неизвестный, чужого пространства — в
+/// `skipped` по порядку `ids` без повторов. Повтор идемпотентен.
+#[tokio::test]
+async fn retry_docs_by_reason_and_skipped() {
+    use zam_store::{
+        CachedExtract, ExtractEnd, RETRY_REASONS, cached_extract, failed_jobs, put_extract_failure,
+        retry_docs,
+    };
+    let env = setup("retry").await;
+    let n = note(&env.db, env.k, "повтор", "текст").await;
+    let h = note(&env.db, env.h, "личное", "текст").await;
+    for f in [
+        "t.csv", "c.csv", "o.csv", "p.csv", "m.csv", "full.csv", "pdf.csv", "e.csv", "u.csv",
+    ] {
+        put_attach(&env, n, f.as_bytes(), f, Some(DocKind::Csv)).await;
+    }
+    put_attach_max(&env, n, b"0123456789", "big.txt", Some(DocKind::Text), 4).await;
+    put_attach(&env, h, b"human;1", "h.csv", Some(DocKind::Csv)).await;
+    let docs = list_attachments(&env.db, n).await.unwrap();
+    let sha = |name: &str| doc_of(&docs, name).blob_sha256;
+    let (e_sha, u_sha, full_sha) = (sha("e.csv"), sha("u.csv"), sha("full.csv"));
+    put_extract(&env.db, &full_sha, &csv_extract(&[]), "A")
+        .await
+        .unwrap();
+    put_extract_failure(&env.db, &e_sha, DocKind::Csv, Some("parse_error: csv"), "A")
+        .await
+        .unwrap();
+    put_extract_failure(&env.db, &u_sha, DocKind::Csv, None, "A")
+        .await
+        .unwrap();
+    let one = || units(&[("", "строка")]);
+    let hd = doc_of(&list_attachments(&env.db, h).await.unwrap(), "h.csv");
+    let jobs = claim_extract_jobs(&env.db, 100, jiff::Timestamp::now())
+        .await
+        .unwrap();
+    let hj = jobs.iter().find(|j| j.target_id == hd.id).unwrap();
+    zam_store::finish_extract(
+        &env.db,
+        hj.id,
+        hj.claim_gen,
+        hd.id,
+        ExtractEnd::Failed("parse_timeout".into()),
+    )
+    .await
+    .unwrap();
+    for (name, end) in [
+        ("t.csv", ExtractEnd::Failed("parse_timeout".into())),
+        ("c.csv", ExtractEnd::Failed("parse_crash".into())),
+        ("o.csv", ExtractEnd::Failed("parse_oom".into())),
+        ("p.csv", ExtractEnd::Units(one())),
+        ("m.csv", ExtractEnd::Failed("blob_missing".into())),
+        ("full.csv", ExtractEnd::Units(one())),
+        ("pdf.csv", ExtractEnd::Failed("pdfium_unavailable".into())),
+        ("e.csv", ExtractEnd::Failed("parse_error: csv".into())),
+        ("u.csv", ExtractEnd::Unsupported),
+    ] {
+        let d = doc_of(&docs, name);
+        let j = jobs.iter().find(|j| j.target_id == d.id).unwrap();
+        zam_store::finish_extract(&env.db, j.id, j.claim_gen, d.id, end)
+            .await
+            .unwrap();
+    }
+    drop_active_jobs(&env.db).await;
+    let id = |name: &str| doc_of(&docs, name).id;
+    let failed_of = async |d: Id| {
+        failed_jobs(&env.db, 100)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|f| f.node_id == d)
+            .count()
+    };
+    assert_eq!(failed_of(id("t.csv")).await, 1);
+
+    // без `ids`: сбои, вернувшийся файл (`m.csv` на месте), частичный
+    let r = retry_docs(&env.db, &env.bs, env.k, None).await.unwrap();
+    assert_eq!(r.queued, 5, "{r:?}");
+    let want: std::collections::BTreeMap<&str, u64> = RETRY_REASONS
+        .iter()
+        .map(|k| {
+            let n = u64::from(matches!(
+                *k,
+                "parse_timeout" | "parse_crash" | "parse_oom" | "blob_missing" | "partial"
+            ));
+            (*k, n)
+        })
+        .collect();
+    assert_eq!(r.by_reason, want);
+    assert!(r.skipped.is_empty(), "{r:?}");
+    for name in ["t.csv", "c.csv", "o.csv", "p.csv", "m.csv"] {
+        assert_eq!(
+            doc_state(&env, n, name).await,
+            (ExtractState::Pending, None),
+            "{name}"
+        );
+        assert_eq!(
+            active_job(&env.db, "attachment", id(name)).await.as_deref(),
+            Some("upsert"),
+            "{name}"
+        );
+    }
+    assert_eq!(failed_of(id("t.csv")).await, 0, "строка неудачи снята");
+    for (name, state) in [
+        ("e.csv", ExtractState::Failed),
+        ("u.csv", ExtractState::Unsupported),
+        ("big.txt", ExtractState::Failed),
+        ("pdf.csv", ExtractState::Failed),
+        ("full.csv", ExtractState::Done),
+    ] {
+        assert_eq!(doc_state(&env, n, name).await.0, state, "{name}");
+        assert_eq!(
+            active_job(&env.db, "attachment", id(name)).await,
+            None,
+            "{name}"
+        );
+    }
+    // Human — другое пространство
+    let hs = doc_of(&list_attachments(&env.db, h).await.unwrap(), "h.csv");
+    assert_eq!(hs.extract_state, ExtractState::Failed);
+    // повтор — ничего нового
+    let again = retry_docs(&env.db, &env.bs, env.k, None).await.unwrap();
+    assert_eq!(again.queued, 0, "{again:?}");
+    assert!(again.by_reason.values().all(|v| *v == 0), "{again:?}");
+
+    // с `ids`: ошибка разбора и неподдерживаемый — снова, их кэш неудачи снят
+    let unknown = Id::new();
+    let ids = [
+        id("e.csv"),
+        id("u.csv"),
+        id("big.txt"),
+        id("full.csv"),
+        id("pdf.csv"),
+        id("t.csv"),
+        unknown,
+        hd.id,
+        id("e.csv"),
+    ];
+    let r = retry_docs(&env.db, &env.bs, env.k, Some(&ids))
+        .await
+        .unwrap();
+    assert_eq!(r.queued, 2, "{r:?}");
+    assert_eq!(r.by_reason["parse_error"], 1);
+    assert_eq!(r.by_reason["unsupported"], 1);
+    assert_eq!(
+        r.skipped,
+        vec![
+            (id("big.txt"), "too_large".to_string()),
+            (id("full.csv"), "done".to_string()),
+            (id("pdf.csv"), "pdfium_unavailable".to_string()),
+            (id("t.csv"), "pending".to_string()),
+            (unknown, "not_found".to_string()),
+            (hd.id, "not_found".to_string()),
+        ]
+    );
+    for name in ["e.csv", "u.csv"] {
+        assert_eq!(
+            doc_state(&env, n, name).await,
+            (ExtractState::Pending, None),
+            "{name}"
+        );
+    }
+    assert_eq!(
+        cached_extract(&env.db, &e_sha, DocKind::Csv, "A")
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        cached_extract(&env.db, &u_sha, DocKind::Csv, "A")
+            .await
+            .unwrap(),
+        None::<CachedExtract>
+    );
+    // повтор с теми же `ids` — уже ждут
+    let again = retry_docs(&env.db, &env.bs, env.k, Some(&ids))
+        .await
+        .unwrap();
+    assert_eq!(again.queued, 0, "{again:?}");
+    assert!(
+        again
+            .skipped
+            .iter()
+            .any(|(d, why)| *d == id("e.csv") && why == "pending"),
+        "{again:?}"
+    );
+}
+
+/// M8.10 §5.3 (F30): `blob_missing` повторяется, только если файл вернулся в хранилище: файла
+/// нет — без `ids` документ не ставится, по `ids` — `skipped: blob_missing`; файл на месте —
+/// снова `pending` с заданием.
+#[tokio::test]
+async fn retry_docs_blob_missing_only_if_file_back() {
+    use zam_store::{ExtractEnd, retry_docs};
+    let env = setup("retry-missing").await;
+    let n = note(&env.db, env.k, "файл", "текст").await;
+    let sha = put_attach(&env, n, b"gone;1", "gone.csv", Some(DocKind::Csv)).await;
+    finish_all(
+        &env,
+        n,
+        vec![("gone.csv", ExtractEnd::Failed("blob_missing".into()))],
+    )
+    .await;
+    let path = env.bs.path_of(&sha);
+    let bytes = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let d = doc_of(&list_attachments(&env.db, n).await.unwrap(), "gone.csv");
+    let r = retry_docs(&env.db, &env.bs, env.k, None).await.unwrap();
+    assert_eq!(r.queued, 0, "{r:?}");
+    let r = retry_docs(&env.db, &env.bs, env.k, Some(&[d.id]))
+        .await
+        .unwrap();
+    assert_eq!(r.queued, 0, "{r:?}");
+    assert_eq!(r.skipped, vec![(d.id, "blob_missing".to_string())]);
+    assert_eq!(
+        doc_state(&env, n, "gone.csv").await,
+        (ExtractState::Failed, Some("blob_missing".into()))
+    );
+    // файл вернулся
+    std::fs::write(&path, bytes).unwrap();
+    let r = retry_docs(&env.db, &env.bs, env.k, None).await.unwrap();
+    assert_eq!(r.queued, 1, "{r:?}");
+    assert_eq!(r.by_reason["blob_missing"], 1);
+    assert_eq!(
+        doc_state(&env, n, "gone.csv").await,
+        (ExtractState::Pending, None)
+    );
+    assert_eq!(
+        active_job(&env.db, "attachment", d.id).await.as_deref(),
+        Some("upsert")
+    );
+}
+
+/// Рецензия T10, Minor 2–3: `requeue_failed_with` (pdfium вернулся) идёт тем же помощником, что
+/// подъём срока, — документ снова `pending` с заданием, строка неудавшегося задания снята;
+/// документ с другой причиной не тронут.
+#[tokio::test]
+async fn requeue_failed_with_drops_failed_rows() {
+    use zam_store::{ExtractEnd, PDFIUM_UNAVAILABLE, failed_jobs, requeue_failed_with};
+    let env = setup("requeue-pdfium").await;
+    let n = note(&env.db, env.k, "pdfium", "текст").await;
+    put_attach(&env, n, b"pdf;1", "p.csv", Some(DocKind::Csv)).await;
+    put_attach(&env, n, b"err;1", "e.csv", Some(DocKind::Csv)).await;
+    finish_all(
+        &env,
+        n,
+        vec![
+            ("p.csv", ExtractEnd::Failed(PDFIUM_UNAVAILABLE.into())),
+            ("e.csv", ExtractEnd::Failed("parse_error: csv".into())),
+        ],
+    )
+    .await;
+    let docs = list_attachments(&env.db, n).await.unwrap();
+    let (p, e) = (doc_of(&docs, "p.csv").id, doc_of(&docs, "e.csv").id);
+    let rows = async |d: Id| {
+        failed_jobs(&env.db, 100)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|f| f.node_id == d)
+            .count()
+    };
+    assert_eq!((rows(p).await, rows(e).await), (1, 1));
+    assert_eq!(
+        requeue_failed_with(&env.db, PDFIUM_UNAVAILABLE)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        doc_state(&env, n, "p.csv").await,
+        (ExtractState::Pending, None)
+    );
+    assert_eq!(
+        active_job(&env.db, "attachment", p).await.as_deref(),
+        Some("upsert")
+    );
+    assert_eq!((rows(p).await, rows(e).await), (0, 1));
+    assert_eq!(doc_state(&env, n, "e.csv").await.0, ExtractState::Failed);
+}

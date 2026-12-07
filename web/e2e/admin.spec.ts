@@ -204,3 +204,63 @@ test.describe('аудит', () => {
     expect(problems, problems.join('\n')).toEqual([]);
   });
 });
+
+// M8.10 §17.5: «Настройки» — умолчание справки локальной модели у пользователей
+// (`preprocess.default_enabled`, признак `preprocess_server_default`) и ссылка на вкладку «Локальные
+// модели» (M8.10 §17.6г п. 7); без признака флажка нет.
+test.describe('справка по умолчанию', () => {
+  test.use({ storageState: ADMIN_STATE });
+
+  const openSettings = async (page: import('@playwright/test').Page) => {
+    await page.goto(`${base()}#/admin/settings`);
+    await expect(page.getByRole('heading', { level: 2, name: 'Настройки' })).toBeVisible();
+  };
+
+  test('preprocess_default_checkbox_and_link', async ({ page }) => {
+    const problems: string[] = [];
+    page.on('pageerror', (e) => problems.push(e.message));
+    page.on('response', (r) => {
+      if (r.status() >= 400 && new URL(r.url()).pathname.includes('/api/v1/')) problems.push(`HTTP ${r.status()} ${r.url()}`);
+    });
+    await openSettings(page);
+    const box = page.getByRole('checkbox', { name: /Справка локальной модели у пользователей по умолчанию/ });
+    await expect(box).toBeChecked();
+    try {
+      const note = page.getByTestId('pre-default-note');
+      await expect(note).toContainText('Действует у тех, кто не выбрал сам.');
+      await expect(note).toContainText('Без выбранной модели справка не действует.');
+      // M8.10 §17.6г п. 7: свой выбор справки — на вкладке «Локальные модели»
+      await expect(note).toContainText('«Справка к запросу агента»');
+      await expect(note.getByRole('link', { name: 'Локальные модели' })).toHaveAttribute('href', '#/models');
+      await box.uncheck();
+      await expect(page.getByText('Справка локальной модели по умолчанию выключена.')).toBeVisible();
+      await page.reload();
+      await expect(box).not.toBeChecked();
+      await box.check();
+      await expect(page.getByText('Справка локальной модели по умолчанию включена.')).toBeVisible();
+      await page.reload();
+      await expect(box).toBeChecked();
+    } finally {
+      // сервер e2e общий: умолчание — снова «включена» и при падении посередине (иначе ложно
+      // красным станет «Справка: три положения» в agent-setup.spec.ts) — запросом, не страницей
+      const me = (await (await page.request.get(`${base()}api/v1/auth/me`)).json()) as { csrf: string };
+      await page.request.patch(`${base()}api/v1/admin/settings`, {
+        headers: { 'X-CSRF-Token': me.csrf },
+        data: { preprocess: { default_enabled: true } },
+      });
+    }
+    expect(problems, problems.join('\n')).toEqual([]);
+  });
+
+  test('preprocess_default_hidden_without_feature', async ({ page }) => {
+    await page.route('**/api/v1/health', async (route) => {
+      const r = await route.fetch();
+      const j = await r.json();
+      j.features = (j.features ?? []).filter((f: string) => f !== 'preprocess_server_default');
+      await route.fulfill({ response: r, json: j });
+    });
+    await openSettings(page);
+    await expect(page.getByRole('checkbox', { name: /Агенты могут писать в Rules/ })).toBeVisible();
+    await expect(page.getByRole('checkbox', { name: /Справка локальной модели/ })).toHaveCount(0);
+  });
+});

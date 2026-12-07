@@ -7,16 +7,21 @@
 //!    `Authorization`.
 //! 2. Версия сервера — `GET /api/v1/health`. Ответ получен — отложенные копии прошлых обновлений
 //!    (Windows, `zam.old*.exe`) и брошенные загрузки старше часа (все ОС, `zam.new.<pid>…`)
-//!    удаляются молча при любом исходе дальше ([`replace::cleanup_old`],
+//!    удаляются молча при любом исходе дальше ([`replace::cleanup_old_locked`],
 //!    [`replace::cleanup_downloads`]: §6.2 п. 6 — «при следующем `zam update`», а он чаще всего
-//!    застаёт «актуален»). Не новее своей ([`client::client_version`], [`newer_version`]) — «zam X
-//!    актуален (сервер Y)», код 0: клиент новее сервера не понижается. Платформа без выпусков
-//!    ([`platform_released`]: macOS, arm64 — `PLATFORM = unknown`) — «для этой платформы сборки
-//!    zam не выпускаются — обновите вручную», код 0. `--check` на этом заканчивается: есть новая —
-//!    «доступна Y: zam update», код 0 ([`early_outcome`]).
+//!    застаёт «актуален»); отложенные копии — под замком обновления (M8.10 §11, D49), замок занят
+//!    — уборка ждёт следующего запуска. Не новее своей ([`client::client_version`],
+//!    [`newer_version`]) — «zam X актуален (сервер Y)», код 0: клиент новее сервера не
+//!    понижается. Платформа без выпусков ([`platform_released`]: macOS, arm64 — `PLATFORM =
+//!    unknown`) — «для этой платформы сборки zam не выпускаются — обновите вручную», код 0.
+//!    `--check` на этом заканчивается: есть новая — «доступна Y: zam update», код 0
+//!    ([`early_outcome`]).
 //! 3. Сборка разработчика ([`is_dev_build`]) — отказ, код 1; `--force` — обновить всё равно.
 //! 4. Замок `~/.zeroaimemory/update.lock` ([`state::try_lock`]); занят — «обновление уже идёт», код
-//!    0.
+//!    0. `--background` ждёт замок до [`BG_LOCK_WAIT`] (10 с, M8.10 §11, D60: хук другой сессии
+//!    держит его миллисекунды); не дождался — строка в `hooks.log` проекта и снятие отметки
+//!    попытки на эту версию ([`state::forget_attempt`]): следующий старт сессии попробует снова,
+//!    а не через час.
 //! 5. `GET /downloads/zam/<платформа>` → `<каталог exe>/zam.new.<pid>[.exe]`
 //!    ([`replace::new_path`]: своё имя у каждого процесса — замок обновления лежит в домашнем
 //!    каталоге, и два процесса с разными домашними каталогами не пишут один файл; файл — только
@@ -31,8 +36,9 @@
 //!
 //! Любой отказ после взятия замка — загрузка удалена, старый `zam` на месте (кроме двойного сбоя
 //! замены на Windows: тогда обе копии остаются, причина называет, что переименовать),
-//! `update.json` `ok: false` с причиной простыми словами, код 1. Сбой до версии сервера (нет адреса, сервер
-//! недоступен) — обычные коды `zam` (1, 2) без `update.json`: цели обновления ещё нет.
+//! `update.json` `ok: false` с причиной простыми словами, код 1. Сбой до версии сервера (нет
+//! адреса, сервер недоступен) — обычные коды `zam` (1, 2) без `update.json`: цели обновления ещё
+//! нет.
 //!
 //! Режимы: `--json` — итог одним объектом `{status, client, server, to?, error?}` (`status`:
 //! `up_to_date`, `available`, `unsupported`, `updated`, `busy`, `dev_build`, `failed`; код 1 —
@@ -41,21 +47,24 @@
 //! `update.json` с `reported: false` (строку человеку покажет хук); у запуска человеком
 //! `reported: true` — итог он видел сам **[решение исполнителя M8.9]**.
 //!
-//! Классы причин для строки хука «не удалось обновить zam до Y (<класс>)» — [`error_class`] по
-//! началу текста причины; тексты причин строит этот модуль из констант `E_*`. Запуск фона из
+//! Класс причины для строки хука «не удалось обновить zam до Y (<класс>)» — [`ErrorClass`]: его
+//! знает место отказа ([`Failure`]), и он пишется полем `class` итога (M8.10 §11, D48); по началу
+//! текста причины ([`error_class`]) — только у записей прежних версий. Коды ответа HTTP — класс
+//! «сервер», не «сеть» (D53). Тексты причин строит этот модуль из констант `E_*`. Запуск фона из
 //! хука `session-start` и строка итога человеку — [`auto`] (§6.3).
 pub mod auto;
 pub mod replace;
 pub mod state;
 
+use std::ffi::OsStr;
 use std::io::{Read, Write};
 use std::path::Path;
-use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use ureq::RequestBuilder;
+use zam_core::probe::{self, ProbeError};
 use zam_core::version::{self, PLATFORM, SHA256_HEADER, TEST_VERSION_ENV, Version};
 
 use super::{NO_URL, emit, emit_json, home_dir, zam_env};
@@ -81,18 +90,17 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(120);
 #[cfg(debug_assertions)]
 const TEST_PROBE_VERSION_ENV: &str = "ZAM_TEST_PROBE_VERSION";
 
-/// Предел читаемого вывода пробы, байт (строка версии — десятки байт).
-const PROBE_OUT_MAX: u64 = 4096;
-
 /// Предел тела `/health`, байт.
 const HEALTH_MAX: u64 = 1024 * 1024;
 
 /// Код выхода сбоя обновления и отказа сборке разработчика (решение контроллера задачи 5 M8.9).
 const EXIT_FAILED: u8 = 1;
 
-/// Начала текстов причин отказа ([`error_class`]): сеть.
+/// Начала текстов причин отказа (класс записей прежних версий — по ним, [`error_class`]): сеть.
 const E_NET: &str = "нет связи с сервером";
+/// Сервер: ответ с кодом HTTP (M8.10 §11, D53).
 const E_HTTP: &str = "сервер ответил HTTP";
+const E_MISSING: &str = "на сервере нет zam для";
 /// Контрольная сумма.
 const E_NO_SUM: &str = "сервер не сообщил контрольную сумму";
 const E_SUM: &str = "контрольная сумма загруженного zam не совпала с сообщённой сервером";
@@ -102,6 +110,97 @@ const E_NOT_NEWER: &str = "версия нового zam";
 /// Замена файла.
 const E_WRITE: &str = "не удалось записать";
 const E_REPLACE: &str = "не удалось заменить";
+
+/// Срок ожидания замка обновления у `--background` (M8.10 §11, D60): хук другой сессии держит
+/// его на время проверок и отметки попытки (миллисекунды), а без ожидания фон молча тратил
+/// попытку на час.
+pub const BG_LOCK_WAIT: Duration = Duration::from_secs(10);
+
+/// Отладочная сборка: срок ожидания замка фоном, мс, вместо [`BG_LOCK_WAIT`] — тесты не ждут
+/// 10 с. В выпускной сборке не читается.
+#[cfg(debug_assertions)]
+const TEST_LOCK_WAIT_ENV: &str = "ZAM_TEST_UPDATE_LOCK_WAIT_MS";
+
+/// Источник строк фонового `zam update` в `hooks.log` проекта.
+const LOG_SOURCE: &str = "zam-update";
+
+/// Класс причины отказа обновления для строки человеку (хук `session-start`, §6.3): поле `class`
+/// итога `update.json` — код [`ErrorClass::code`], в строке — [`ErrorClass::text`] (M8.10 §11,
+/// D48: класс знает место отказа, а не начало текста; D53: коды ответа HTTP — «сервер»).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErrorClass {
+    /// Нет ответа: соединение, срок, обрыв загрузки.
+    Net,
+    /// Ответ с кодом HTTP (404 раздачи, 5xx после повторов, прочие).
+    Server,
+    /// Сумма не сообщена или не совпала.
+    Sum,
+    /// Проба `--version` загрузки и её версия.
+    Version,
+    /// Запись загрузки и замена файла.
+    Replace,
+    /// Прочее: размер больше предела, платформа без выпусков.
+    Other,
+}
+
+impl ErrorClass {
+    const ALL: [ErrorClass; 6] = [
+        ErrorClass::Net,
+        ErrorClass::Server,
+        ErrorClass::Sum,
+        ErrorClass::Version,
+        ErrorClass::Replace,
+        ErrorClass::Other,
+    ];
+
+    /// Код поля `class` в `update.json` **[решение исполнителя M8.10]**: код, а не текст строки —
+    /// формулировка может измениться, а сравнение причин (D53) — нет.
+    pub fn code(self) -> &'static str {
+        match self {
+            ErrorClass::Net => "net",
+            ErrorClass::Server => "server",
+            ErrorClass::Sum => "sum",
+            ErrorClass::Version => "version",
+            ErrorClass::Replace => "replace",
+            ErrorClass::Other => "other",
+        }
+    }
+
+    /// Класс в строке человеку: «сеть», «сервер», «контрольная сумма», «версия», «замена
+    /// файла», «прочее».
+    pub fn text(self) -> &'static str {
+        match self {
+            ErrorClass::Net => "сеть",
+            ErrorClass::Server => "сервер",
+            ErrorClass::Sum => "контрольная сумма",
+            ErrorClass::Version => "версия",
+            ErrorClass::Replace => "замена файла",
+            ErrorClass::Other => "прочее",
+        }
+    }
+
+    /// Класс по коду поля `class`; неизвестный код (запись новой версии) — `None`.
+    pub fn from_code(code: &str) -> Option<ErrorClass> {
+        ErrorClass::ALL.into_iter().find(|c| c.code() == code)
+    }
+}
+
+/// Отказ обновления: класс причины и её текст простыми словами (полный текст — в
+/// `update.json`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failure {
+    pub class: ErrorClass,
+    pub text: String,
+}
+
+impl Failure {
+    fn new(class: ErrorClass, text: impl Into<String>) -> Failure {
+        Failure {
+            class,
+            text: text.into(),
+        }
+    }
+}
 
 /// Флаги `zam update`.
 #[derive(Debug, Clone)]
@@ -237,10 +336,11 @@ fn outcome(a: &UpdateArgs) -> Result<Outcome, CliError> {
     })?;
     let server = net.server_version()?;
     // §6.2 п. 6: отложенные копии — при каждом `zam update`, дошедшем до сервера (решение
-    // контроллера, ревью задачи 5); путь exe неизвестен — уборки нет, обновление ниже откажет
+    // контроллера, ревью задачи 5), под замком обновления (M8.10 §11, D49); путь exe неизвестен —
+    // уборки нет, обновление ниже откажет
     let exe = std::env::current_exe();
     if let Ok(exe) = &exe {
-        replace::cleanup_old(exe);
+        replace::cleanup_old_locked(&home, exe);
         replace::cleanup_downloads(exe, std::process::id(), SystemTime::now());
     }
     let (client_s, server_s) = (own.to_string(), server.to_string());
@@ -254,31 +354,39 @@ fn outcome(a: &UpdateArgs) -> Result<Outcome, CliError> {
             server: server_s,
         });
     }
-    let lock = state::try_lock(&home).map_err(|e| {
+    // фон ждёт замок (D60): хук другой сессии держит его миллисекунды
+    let lock = if a.background {
+        state::lock_within(&home, bg_lock_wait())
+    } else {
+        state::try_lock(&home)
+    };
+    let lock = lock.map_err(|e| {
         CliError::config(format!(
             "замок обновления {} не открывается: {e}",
             state::lock_path(&home).display()
         ))
     })?;
     let Some(_lock) = lock else {
+        if a.background {
+            background_busy(&home, &server_s);
+        }
         return Ok(Outcome::Busy {
             client: client_s,
             server: server_s,
         });
     };
     let res = net.install(&exe, &own);
-    let rec = state::UpdateRecord {
-        from: client_s.clone(),
-        to: res
-            .as_ref()
+    // класс причины — полем при записи (D48); прежний итог — для времени показа той же причины
+    // (D53, [`state::UpdateRecord::finished`])
+    let rec = state::UpdateRecord::finished(
+        client_s.clone(),
+        res.as_ref()
             .map_or_else(|_| server_s.clone(), Version::to_string),
-        at: zam_core::time::rfc3339_from_secs(
-            i64::try_from(crate::cmd::hook::tasks::now_secs()).unwrap_or(i64::MAX),
-        ),
-        ok: res.is_ok(),
-        error: res.as_ref().err().cloned(),
-        reported: !a.background,
-    };
+        crate::cmd::hook::tasks::now_secs(),
+        res.as_ref().err(),
+        a.background,
+        state::read(&home).as_ref(),
+    );
     if let Err(e) = state::write(&home, &rec)
         && !a.background
     {
@@ -293,12 +401,57 @@ fn outcome(a: &UpdateArgs) -> Result<Outcome, CliError> {
             server: server_s,
             to: to.to_string(),
         },
-        Err(error) => Outcome::Failed {
+        Err(f) => Outcome::Failed {
             client: client_s,
             server: server_s,
-            error,
+            error: f.text,
         },
     })
+}
+
+/// Срок ожидания замка фоном: [`BG_LOCK_WAIT`]; отладочная сборка — [`TEST_LOCK_WAIT_ENV`], мс.
+fn bg_lock_wait() -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(ms) = std::env::var(TEST_LOCK_WAIT_ENV)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+    {
+        return Duration::from_millis(ms);
+    }
+    BG_LOCK_WAIT
+}
+
+/// Фон не дождался замка (D60): отметка попытки на версию `server` снимается (следующий старт
+/// сессии попробует снова, а не через час), строка — в `hooks.log` проекта текущего каталога (фон
+/// от хука запускается в каталоге проекта хука); каталог без памяти (ручной `zam update
+/// --background` вне проекта) — в `~/.zeroaimemory/logs/hooks.log`, а не новый `.zeroaimemory/`
+/// в случайном каталоге (рецензия A, T12 Minor 8).
+fn background_busy(home: &Path, server: &str) {
+    let mark = match state::forget_attempt(home, server) {
+        Ok(()) => "отметка попытки снята".to_string(),
+        Err(e) => format!("отметку попытки не снять: {e}"),
+    };
+    let wait = bg_lock_wait();
+    let wait = if wait.subsec_millis() == 0 {
+        format!("{} с", wait.as_secs())
+    } else {
+        format!("{} мс", wait.as_millis())
+    };
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let root = if crate::cmd::hook::has_memory(&cwd, home) {
+        crate::cmd::hook::project_root(&cwd, home)
+    } else {
+        home.to_path_buf()
+    };
+    crate::cmd::hook::log_line(
+        &root.join(".zeroaimemory").join("logs").join("hooks.log"),
+        LOG_SOURCE,
+        &format!(
+            "обновление zam: замок {} занят дольше {wait} — фоновое обновление до {server} не \
+             выполнено, {mark}",
+            state::lock_path(home).display()
+        ),
+    );
 }
 
 /// Итог до загрузки (§6.2 п. 2): сервер `server` не новее своей `client` — «актуален»;
@@ -348,24 +501,25 @@ pub fn is_dev_build(exe: &Path) -> bool {
     is(dir, &["debug", "release"]) && is(dir.and_then(Path::parent), &["target"])
 }
 
-/// Класс причины отказа обновления для строки человеку (хук `session-start`, §6.3): «сеть»,
-/// «контрольная сумма», «версия», «замена файла» или «прочее» — по началу текста `error` из
-/// `update.json`.
-pub fn error_class(error: &str) -> &'static str {
-    const CLASSES: [(&str, &str); 8] = [
-        (E_NET, "сеть"),
-        (E_HTTP, "сеть"),
-        (E_NO_SUM, "контрольная сумма"),
-        (E_SUM, "контрольная сумма"),
-        (E_NOT_NEWER, "версия"),
-        (E_PROBE, "версия"),
-        (E_WRITE, "замена файла"),
-        (E_REPLACE, "замена файла"),
+/// Класс причины отказа записи `update.json` прежней версии (без поля `class`, M8.10 §11, D48) —
+/// по началу текста `error`; коды ответа HTTP и 404 раздачи — «сервер» (D53). Новые записи
+/// несут класс полем ([`state::UpdateRecord::class`]).
+pub fn error_class(error: &str) -> ErrorClass {
+    const CLASSES: [(&str, ErrorClass); 9] = [
+        (E_NET, ErrorClass::Net),
+        (E_HTTP, ErrorClass::Server),
+        (E_MISSING, ErrorClass::Server),
+        (E_NO_SUM, ErrorClass::Sum),
+        (E_SUM, ErrorClass::Sum),
+        (E_NOT_NEWER, ErrorClass::Version),
+        (E_PROBE, ErrorClass::Version),
+        (E_WRITE, ErrorClass::Replace),
+        (E_REPLACE, ErrorClass::Replace),
     ];
     CLASSES
         .iter()
         .find(|(p, _)| error.starts_with(p))
-        .map_or("прочее", |(_, c)| c)
+        .map_or(ErrorClass::Other, |(_, c)| *c)
 }
 
 /// Сервер обновления: адрес без `/` в конце, токен (если найден) и имя машины.
@@ -434,20 +588,26 @@ impl Net {
             })
     }
 
-    /// Загрузка, сверка и замена (§6.2 пп. 5–6): версия поставленного `zam`; отказ — причина
-    /// простыми словами, загрузка удалена, `exe` не тронут.
-    fn install(&self, exe: &Path, own: &Version) -> Result<Version, String> {
+    /// Загрузка, сверка и замена (§6.2 пп. 5–6): версия поставленного `zam`; отказ — класс и
+    /// причина простыми словами ([`Failure`]), загрузка удалена, `exe` не тронут.
+    fn install(&self, exe: &Path, own: &Version) -> Result<Version, Failure> {
         let new = replace::new_path(exe, std::process::id());
         // двойной сбой замены (Windows): клиента на месте нет — загрузку не удалять
         let mut lost = false;
         let res = self.fetch(&new).and_then(|()| {
-            let got = probe_version(&new)?;
+            let version = |t: String| Failure::new(ErrorClass::Version, t);
+            let got = probe_version(&new).map_err(version)?;
             if got <= *own {
-                return Err(format!("{E_NOT_NEWER} ({got}) не новее этой ({own})"));
+                return Err(version(format!(
+                    "{E_NOT_NEWER} ({got}) не новее этой ({own})"
+                )));
             }
             replace::install_new(exe, &new).map_err(|e| {
                 lost = e.lost.is_some();
-                format!("{E_REPLACE} {}: {e}", exe.display())
+                Failure::new(
+                    ErrorClass::Replace,
+                    format!("{E_REPLACE} {}: {e}", exe.display()),
+                )
             })?;
             Ok(got)
         });
@@ -465,15 +625,18 @@ impl Net {
     /// ответы, расхождение суммы, предел размера и запись файла — без повтора. Перед повтором
     /// частичная загрузка удаляется, сумма считается заново; у запуска человеком — строка в stderr
     /// ([`client::retry::notice`]). Отладочная сборка: `ZAM_TEST_NET_RETRY=0` — без повторов.
-    fn fetch(&self, dest: &Path) -> Result<(), String> {
+    fn fetch(&self, dest: &Path) -> Result<(), Failure> {
         if !platform_released(PLATFORM) {
-            return Err("для этой платформы zam не выпускается".into());
+            return Err(Failure::new(
+                ErrorClass::Other,
+                "для этой платформы zam не выпускается",
+            ));
         }
         self.fetch_with(dest, &FETCH_RETRY_PAUSES)
     }
 
     /// [`Net::fetch`] с паузами повторов `pauses` (тесты — короткие).
-    fn fetch_with(&self, dest: &Path, pauses: &[Duration]) -> Result<(), String> {
+    fn fetch_with(&self, dest: &Path, pauses: &[Duration]) -> Result<(), Failure> {
         let mut pauses = pauses.iter();
         loop {
             match self.fetch_once(dest) {
@@ -485,47 +648,51 @@ impl Net {
                         }
                         std::thread::sleep(*p);
                     }
-                    None => return Err(e.msg),
+                    None => return Err(e.fail),
                 },
-                Err(Fetch::Again(Again { msg, .. }) | Fetch::Fail(msg)) => return Err(msg),
+                Err(Fetch::Again(Again { fail, .. }) | Fetch::Fail(fail)) => return Err(fail),
                 Ok(()) => return Ok(()),
             }
         }
     }
 
     /// Одна попытка [`Net::fetch`]: сбой, после которого загрузку стоит повторить, —
-    /// [`Fetch::Again`].
+    /// [`Fetch::Again`]. Класс причины — по месту сбоя: нет ответа — «сеть», ответ с кодом HTTP
+    /// (и 5xx после повторов) — «сервер» (M8.10 §11, D53).
     fn fetch_once(&self, dest: &Path) -> Result<(), Fetch> {
         let agent = client::agent(Timeouts::Transfer);
         let resp = self
             .request(agent.get(&format!("{}/downloads/zam/{PLATFORM}", self.url)))
             .call()
             .map_err(|e| {
-                let msg = format!("{E_NET} {}: {e}", self.url);
+                let fail = Failure::new(ErrorClass::Net, format!("{E_NET} {}: {e}", self.url));
                 if net_again(&e) {
                     let err = client::net_error(&self.url, e);
-                    Fetch::again(client::retry::cause(&err), msg)
+                    Fetch::again(client::retry::cause(&err), fail)
                 } else {
-                    Fetch::Fail(msg)
+                    Fetch::Fail(fail)
                 }
             })?;
         client::note_server_version(&resp);
+        let server = |t: String| Failure::new(ErrorClass::Server, t);
         match resp.status().as_u16() {
             200 => {}
-            404 => return Err(Fetch::Fail(format!("на сервере нет zam для {PLATFORM}"))),
+            404 => {
+                return Err(Fetch::Fail(server(format!("{E_MISSING} {PLATFORM}"))));
+            }
             s => {
-                let msg = format!("{E_HTTP} {s} на загрузку zam");
+                let fail = server(format!("{E_HTTP} {s} на загрузку zam"));
                 return Err(if (500..600).contains(&s) {
-                    Fetch::again(format!("HTTP {s}"), msg)
+                    Fetch::again(format!("HTTP {s}"), fail)
                 } else {
-                    Fetch::Fail(msg)
+                    Fetch::Fail(fail)
                 });
             }
         }
         let too_big = || {
-            Fetch::Fail(format!(
-                "файл zam на сервере больше {} МиБ",
-                DOWNLOAD_MAX >> 20
+            Fetch::Fail(Failure::new(
+                ErrorClass::Other,
+                format!("файл zam на сервере больше {} МиБ", DOWNLOAD_MAX >> 20),
             ))
         };
         let len = resp
@@ -542,10 +709,14 @@ impl Net {
             .and_then(|v| v.to_str().ok())
             .map(|v| v.trim().to_ascii_lowercase())
             .filter(|v| !v.is_empty())
-            .ok_or_else(|| Fetch::Fail(E_NO_SUM.to_string()))?;
+            .ok_or_else(|| Fetch::Fail(Failure::new(ErrorClass::Sum, E_NO_SUM)))?;
         remove_quietly(dest);
-        let write_err =
-            |e: std::io::Error| Fetch::Fail(format!("{E_WRITE} {}: {e}", dest.display()));
+        let write_err = |e: std::io::Error| {
+            Fetch::Fail(Failure::new(
+                ErrorClass::Replace,
+                format!("{E_WRITE} {}: {e}", dest.display()),
+            ))
+        };
         let mut file = new_file(dest).map_err(write_err)?;
         let mut hash = Sha256::new();
         let mut body = resp.into_body().into_reader();
@@ -555,7 +726,10 @@ impl Net {
             Err(CopyFail::Read(e)) => {
                 return Err(Fetch::again(
                     "загрузка оборвалась".into(),
-                    format!("{E_NET} {}: загрузка оборвалась: {e}", self.url),
+                    Failure::new(
+                        ErrorClass::Net,
+                        format!("{E_NET} {}: загрузка оборвалась: {e}", self.url),
+                    ),
                 ));
             }
             Err(CopyFail::Write(e)) => return Err(write_err(e)),
@@ -565,8 +739,9 @@ impl Net {
         executable(dest).map_err(write_err)?;
         let got = format!("{:x}", hash.finalize());
         if got != want {
-            return Err(Fetch::Fail(format!(
-                "{E_SUM} (получено {got}, сервер — {want})"
+            return Err(Fetch::Fail(Failure::new(
+                ErrorClass::Sum,
+                format!("{E_SUM} (получено {got}, сервер — {want})"),
             )));
         }
         Ok(())
@@ -595,23 +770,24 @@ fn net_again(e: &ureq::Error) -> bool {
 }
 
 /// Сбой попытки загрузки, после которого её стоит повторить: причина для строки повтора
-/// (`cause`) и текст отказа, если повторов больше нет (`msg`).
+/// (`cause`) и отказ, если повторов больше нет (`fail`).
 #[derive(Debug)]
 struct Again {
     cause: String,
-    msg: String,
+    fail: Failure,
 }
 
-/// Неудача попытки загрузки ([`Net::fetch`]): повторить или нет; текст — причина простыми словами.
+/// Неудача попытки загрузки ([`Net::fetch`]): повторить или нет; отказ — класс и причина
+/// простыми словами.
 #[derive(Debug)]
 enum Fetch {
     Again(Again),
-    Fail(String),
+    Fail(Failure),
 }
 
 impl Fetch {
-    fn again(cause: String, msg: String) -> Fetch {
-        Fetch::Again(Again { cause, msg })
+    fn again(cause: String, fail: Failure) -> Fetch {
+        Fetch::Again(Again { cause, fail })
     }
 }
 
@@ -694,62 +870,39 @@ fn copy_limited(
 
 /// Версия загруженного `zam`: `exe --version` («zam X (sha)»: первое слово — имя программы, оно
 /// должно быть `zam`) без тестовой подмены версии вызывающего ([`TEST_VERSION_ENV`]), срок
-/// [`PROBE_TIMEOUT`]; как `probe_version` помощника обновления сервера. На Windows — без окна
-/// консоли (`CREATE_NO_WINDOW`: фоновый запуск хука консоли не имеет).
+/// [`PROBE_TIMEOUT`]. Проба — общая с помощником обновления сервера (`zam_core::probe`, M8.10 §11,
+/// M8): на Windows — без окна консоли (фоновый запуск хука консоли не имеет); срок или сбой
+/// ожидания выхода — процесс убит (D44). Тексты отказа — [`probe_text`].
 fn probe_version(exe: &Path) -> Result<Version, String> {
-    let mut cmd = Command::new(exe);
-    cmd.arg("--version").env_remove(TEST_VERSION_ENV);
     #[cfg(debug_assertions)]
-    if let Some(v) = std::env::var_os(TEST_PROBE_VERSION_ENV) {
-        cmd.env(TEST_VERSION_ENV, v);
-    }
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    if let Some(d) = exe.parent() {
-        cmd.current_dir(d);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("{E_PROBE} не запускается: {e}"))?;
-    let mut out = child.stdout.take();
-    let reader = std::thread::spawn(move || {
-        let mut s = String::new();
-        if let Some(o) = out.as_mut() {
-            let _ = o.take(PROBE_OUT_MAX).read_to_string(&mut s);
-        }
-        s
-    });
-    let t0 = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break st,
-            Ok(None) if t0.elapsed() >= PROBE_TIMEOUT => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!(
-                    "{E_PROBE} не ответил на --version за {} с",
-                    PROBE_TIMEOUT.as_secs()
-                ));
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-            Err(e) => return Err(format!("{E_PROBE} не запускается: {e}")),
-        }
-    };
-    let text = reader.join().unwrap_or_default();
-    if !status.success() {
-        return Err(format!("{E_PROBE} завершился с ошибкой ({status})"));
-    }
-    parse_version_line(&text).ok_or_else(|| {
-        let line: String = text.lines().next().unwrap_or("").chars().take(80).collect();
+    let sub = std::env::var_os(TEST_PROBE_VERSION_ENV);
+    #[cfg(not(debug_assertions))]
+    let sub: Option<std::ffi::OsString> = None;
+    let envs: Vec<(&str, &OsStr)> = sub
+        .iter()
+        .map(|v| (TEST_VERSION_ENV, v.as_os_str()))
+        .collect();
+    let line = probe::version_until(exe, &envs, Instant::now() + PROBE_TIMEOUT, &|| false)
+        .map_err(probe_text)?;
+    parse_version_line(&line).ok_or_else(|| {
+        let line: String = line.chars().take(80).collect();
         format!("{E_PROBE} сообщил не версию: «{line}»")
     })
+}
+
+/// Текст отказа пробы для человека (класс причины — «версия»; у записей прежних версий —
+/// [`error_class`] по началу [`E_PROBE`]): «не запускается», «не ответил на --version за 120 с»,
+/// «завершился с ошибкой (…)». Флага остановки у пробы клиента нет (`&|| false`): `Stopped` не
+/// возникает и отдельного текста не имеет.
+fn probe_text(e: ProbeError) -> String {
+    match e {
+        ProbeError::Spawn(e) | ProbeError::Wait(e) => format!("{E_PROBE} не запускается: {e}"),
+        ProbeError::Timeout(_) | ProbeError::Stopped => format!(
+            "{E_PROBE} не ответил на --version за {} с",
+            PROBE_TIMEOUT.as_secs()
+        ),
+        ProbeError::Exit(st) => format!("{E_PROBE} завершился с ошибкой ({st})"),
+    }
 }
 
 /// Версия из вывода `zam --version`: первая строка «zam X (sha)»; имя программы — `zam`.
@@ -827,6 +980,34 @@ mod tests {
         }
     }
 
+    /// M8.10 §11 (M8, D44): проба общая (`zam_core::probe`), тексты отказа и их класс «версия»
+    /// — прежние; сбой ожидания выхода — как сбой запуска (процесс при этом убит).
+    #[test]
+    fn probe_texts_keep_wording() {
+        let io = || std::io::Error::other("нет");
+        for (e, text) in [
+            (ProbeError::Spawn(io()), "новый zam не запускается: нет"),
+            (ProbeError::Wait(io()), "новый zam не запускается: нет"),
+            (
+                ProbeError::Timeout(Duration::from_millis(119_990)),
+                "новый zam не ответил на --version за 120 с",
+            ),
+        ] {
+            let got = probe_text(e);
+            assert_eq!(got, text);
+            assert_eq!(error_class(&got), ErrorClass::Version, "{got}");
+        }
+        let missing = std::env::current_exe()
+            .unwrap()
+            .with_file_name("no-such-zam");
+        let e = probe_version(&missing).unwrap_err();
+        assert!(e.starts_with("новый zam не запускается: "), "{e}");
+        // программа без `--version` (сам тестовый бинарник) — код выхода, а не версия
+        let e = probe_version(&std::env::current_exe().unwrap()).unwrap_err();
+        assert!(e.starts_with("новый zam завершился с ошибкой ("), "{e}");
+        assert_eq!(error_class(&e), ErrorClass::Version);
+    }
+
     /// C5: «сервер новее» — одно сравнение разобранных версий; не разбирается — нет.
     #[test]
     fn newer_version_compares_parsed() {
@@ -885,12 +1066,15 @@ mod tests {
         assert!(!platform_released("unknown"));
     }
 
-    /// Классы причин §6.3 — по текстам, которые строит модуль.
+    /// Классы причин записей прежних версий (без поля `class`) — по текстам, которые строит
+    /// модуль; коды ответа HTTP и 404 раздачи — «сервер» (M8.10 §11, D53). Код поля и текст
+    /// строки — пары одного класса; неизвестный код — нет класса.
     #[test]
     fn error_classes_follow_messages() {
         for (msg, class) in [
             (format!("{E_NET} http://x:7700: обрыв"), "сеть"),
-            (format!("{E_HTTP} 502 на загрузку zam"), "сеть"),
+            (format!("{E_HTTP} 502 на загрузку zam"), "сервер"),
+            ("на сервере нет zam для linux-x64".to_string(), "сервер"),
             (E_NO_SUM.to_string(), "контрольная сумма"),
             (
                 format!("{E_SUM} (получено a, сервер — b)"),
@@ -909,10 +1093,57 @@ mod tests {
                 format!("{E_REPLACE} /x/zam: отказано в доступе"),
                 "замена файла",
             ),
-            ("на сервере нет zam для linux-x64".to_string(), "прочее"),
             ("файл zam на сервере больше 64 МиБ".to_string(), "прочее"),
         ] {
-            assert_eq!(error_class(&msg), class, "{msg}");
+            assert_eq!(error_class(&msg).text(), class, "{msg}");
+        }
+        for c in ErrorClass::ALL {
+            assert_eq!(ErrorClass::from_code(c.code()), Some(c));
+        }
+        assert_eq!(
+            ErrorClass::ALL.map(ErrorClass::code),
+            ["net", "server", "sum", "version", "replace", "other"]
+        );
+        assert_eq!(ErrorClass::from_code("disk"), None);
+    }
+
+    /// M8.10 §11, D53: ответ с кодом HTTP — класс «сервер» (404 раздачи и 403 — сразу, 502 —
+    /// после повторов), нет ответа (соединение закрыто без ответа) — «сеть»; текст — прежний.
+    #[test]
+    fn http_codes_class_server() {
+        let body = b"zam".to_vec();
+        let sum = format!("{:x}", Sha256::digest(&body));
+        for (status, text) in [
+            (404, format!("на сервере нет zam для {PLATFORM}")),
+            (403, format!("{E_HTTP} 403 на загрузку zam")),
+            (502, format!("{E_HTTP} 502 на загрузку zam")),
+        ] {
+            let path = dest(&format!("http-{status}"));
+            let (url, _) = stub(vec![reply(status, b"", 0, &sum)], path.clone());
+            let f = net(&url).fetch_with(&path, &PAUSES).unwrap_err();
+            assert_eq!(f, Failure::new(ErrorClass::Server, text), "{status}");
+            assert_eq!(error_class(&f.text), ErrorClass::Server, "{status}");
+        }
+        // соединение закрыто без ответа — сеть (повторы — те же 20 мс)
+        let path = dest("http-none");
+        let (url, _) = stub(vec![Vec::new()], path.clone());
+        let f = net(&url).fetch_with(&path, &PAUSES).unwrap_err();
+        assert_eq!(f.class, ErrorClass::Net, "{f:?}");
+        assert!(f.text.starts_with(E_NET), "{f:?}");
+        assert_eq!(error_class(&f.text), ErrorClass::Net);
+    }
+
+    /// M8.10 §11, D60: фон ждёт замок [`BG_LOCK_WAIT`] — 10 с (тестовая подмена — только
+    /// отладочной сборке).
+    #[test]
+    fn background_lock_wait_is_10s() {
+        assert_eq!(BG_LOCK_WAIT, Duration::from_secs(10));
+        #[cfg(debug_assertions)]
+        let sub = std::env::var_os(TEST_LOCK_WAIT_ENV).is_some();
+        #[cfg(not(debug_assertions))]
+        let sub = false;
+        if !sub {
+            assert_eq!(bg_lock_wait(), BG_LOCK_WAIT);
         }
     }
 
@@ -1025,12 +1256,13 @@ mod tests {
         let path = dest("missing");
         let (url, seen) = stub(vec![reply(404, b"", 0, &sum)], path.clone());
         let e = net(&url).fetch_with(&path, &PAUSES).unwrap_err();
-        assert!(e.starts_with("на сервере нет zam"), "{e}");
+        assert!(e.text.starts_with("на сервере нет zam"), "{e:?}");
         assert_eq!(seen.lock().unwrap().len(), 1);
         let path = dest("sum");
         let (url, seen) = stub(vec![reply(200, &body, 3, &"0".repeat(64))], path.clone());
         let e = net(&url).fetch_with(&path, &PAUSES).unwrap_err();
-        assert!(e.starts_with(E_SUM), "{e}");
+        assert!(e.text.starts_with(E_SUM), "{e:?}");
+        assert_eq!(e.class, ErrorClass::Sum);
         assert_eq!(seen.lock().unwrap().len(), 1);
     }
 

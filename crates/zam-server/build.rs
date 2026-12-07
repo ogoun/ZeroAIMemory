@@ -1,6 +1,8 @@
-//! Сборочные шаги сервера: git-хэш (`ZAM_GIT_SHA` из окружения, иначе `git rev-parse --short=12 HEAD`,
-//! иначе "unknown") и подготовка ассетов WebUI из `web/dist` (см. `prepare_web`): страницы
-//! `index.html` и `viewer-pdf.html` — отдельно от ассетов (см. `PAGES`).
+//! Сборочные шаги сервера: git-хэш (`ZAM_GIT_SHA` из окружения, иначе `git rev-parse
+//! --short=12 HEAD`, иначе `unknown`; значение берётся, только если оно из `[0-9a-f]` после
+//! `trim`, в нижнем регистре, первые 12 символов, — иначе как нет его: [`git_sha`], M8.10 T2) и
+//! подготовка ассетов WebUI из `web/dist` (см. `prepare_web`): страницы `index.html` и
+//! `viewer-pdf.html` — отдельно от ассетов (см. `PAGES`).
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -30,7 +32,8 @@ const STUB_INDEX: &str = concat!(
     "<body><p>WebUI не собран: выполните npm run build в web/.</p></body></html>\n"
 );
 
-/// Копирует `dir` в `dst` без корневых страниц [`PAGES`] (их отдаёт `web.rs` с подстановкой base href).
+/// Копирует `dir` в `dst` без корневых страниц [`PAGES`] (их отдаёт `web.rs` с подстановкой base
+/// href).
 fn copy_assets(dir: &Path, dst: &Path, root: bool) {
     std::fs::create_dir_all(dst).expect("создать каталог ассетов");
     for e in std::fs::read_dir(dir)
@@ -94,6 +97,16 @@ fn prepare_web() {
     memory_serve::load_directory_with_embed(&assets, true);
 }
 
+/// Git-хэш для хвоста `--version` (M8.10 T2): строка после `trim` в нижнем регистре только из
+/// `[0-9a-f]` — её первые 12 символов; иное (пусто, `local`, не hex) — `None`, как нет значения.
+/// `zam_core::version::parse` принимает хвост только `(hex)` или `(unknown)`: иначе проба
+/// `--version` при обновлении отвергла бы такую сборку как «не версия».
+fn git_sha(s: &str) -> Option<String> {
+    let s = s.trim().to_ascii_lowercase();
+    (!s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| s.chars().take(12).collect())
+}
+
 fn main() {
     prepare_web();
     println!("cargo:rerun-if-env-changed=ZAM_GIT_SHA");
@@ -111,8 +124,7 @@ fn main() {
     }
     let sha = std::env::var("ZAM_GIT_SHA")
         .ok()
-        .map(|s| s.trim().chars().take(12).collect::<String>())
-        .filter(|s| !s.is_empty())
+        .and_then(|s| git_sha(&s))
         .or_else(|| {
             Command::new("git")
                 .args(["rev-parse", "--short=12", "HEAD"])
@@ -120,8 +132,7 @@ fn main() {
                 .ok()
                 .filter(|o| o.status.success())
                 .and_then(|o| String::from_utf8(o.stdout).ok())
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
+                .and_then(|s| git_sha(&s))
         })
         .unwrap_or_else(|| "unknown".into());
     println!("cargo:rustc-env=ZAM_GIT_SHA={sha}");

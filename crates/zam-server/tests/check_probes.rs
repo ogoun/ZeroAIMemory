@@ -662,7 +662,7 @@ async fn probes_in_backup() {
     let cfg = (*a.st.cfg).clone();
     let opts = zam_server::backup::BackupOpts {
         dir: Some(dest.clone()),
-        zip: None,
+        ..Default::default()
     };
     let rep = tokio::task::spawn_blocking(move || zam_server::backup::backup(&cfg, &opts))
         .await

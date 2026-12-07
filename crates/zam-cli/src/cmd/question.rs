@@ -17,7 +17,7 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
-use super::log::read_text;
+use super::log::read_body;
 use super::{
     Ctx, LIST_LIMIT_MAX, Paging, emit, emit_json, list_entries, post_entry, solution_guid,
 };
@@ -192,7 +192,7 @@ pub fn ask(ctx: &Ctx, o: &Ask) -> Result<(), CliError> {
     } else {
         solution_guid(ctx, o.solution)?
     };
-    let body = read_text(o.body_file)?;
+    let body = read_body(o.body_file, "--body-file")?;
     let req = ask_body(o, &body)?;
     post_entry(ctx, &space, &req, o.key, o.area).map_err(explain_duplicate)
 }

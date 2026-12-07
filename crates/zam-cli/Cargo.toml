@@ -43,9 +43,14 @@ zam-secrets = { path = "../zam-secrets" }
 zam-search = { path = "../zam-search" }
 
 # цепочка предков процесса (привязка `zam mcp` к сессии, M6 §7.1): ToolHelp32 (MIT OR
-# Apache-2.0, крейт workspace, уже у xtask)
+# Apache-2.0, крейт workspace, уже у xtask); путь exe процесса (`QueryFullProcessImageNameW`,
+# версия Kimi Code, M8.10 §4.3) — `Win32_System_Threading`
 [target.'cfg(windows)'.dependencies]
-windows = { workspace = true, features = ["Win32_Foundation", "Win32_System_Diagnostics_ToolHelp"] }
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Threading",
+] }
 
 [features]
 # точки подмены для тестов (цепочка предков процесса `hook::procs`; задержка записи привязки

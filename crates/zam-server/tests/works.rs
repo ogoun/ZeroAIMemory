@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 use axum::http::{Method, StatusCode};
 use common::api::{Api, Resp, api, api_with, ok, problem};
 use common::mock_model::{MockModel, MockReply};
+use common::models;
 use jiff::{SignedDuration, Timestamp, civil};
 use serde_json::{Value, json};
 use zam_core::Id;
@@ -116,11 +117,15 @@ async fn connect(a: &Api, m: &MockModel) {
         )
         .await;
     ok(&r, StatusCode::CREATED);
+    // M8.10 §17.6г: подключение — в списке `models`, назначено всем задачам
+    let conn = json!({"protocol": "openai", "vault": "llm", "model": "mock-model",
+                      "max_tokens": 4000});
     let r = patch(
         a,
-        json!({"works": {"mode": "model", "kinds": {"probes": "off", "rules": "off"},
-               "model": {"protocol": "openai", "vault": "llm", "model": "mock-model",
-                         "max_tokens": 4000}}}),
+        models::with(
+            models::add_all(&conn),
+            json!({"works": {"mode": "model", "kinds": {"probes": "off", "rules": "off"}}}),
+        ),
     )
     .await;
     ok(&r, StatusCode::OK);
@@ -1800,9 +1805,7 @@ async fn works_disabled_manual_409() {
         .adm(Method::POST, RUN, Some(json!({"kind": "echo"})), None)
         .await;
     problem(&r, StatusCode::CONFLICT, "works-disabled");
-    let r = a
-        .adm(Method::POST, "/api/v1/works/model/test", None, None)
-        .await;
+    let r = models::test(&a, "echo", None).await;
     problem(&r, StatusCode::CONFLICT, "works-disabled");
     let r = a.adm(Method::POST, "/api/v1/check/run", None, None).await;
     problem(&r, StatusCode::CONFLICT, "works-disabled");

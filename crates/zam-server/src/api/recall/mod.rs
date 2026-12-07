@@ -3,11 +3,28 @@
 //!
 //! ```text
 //! POST /recall {event, session_id?, solution?, area?, prompt?, error?, tool?, budget_tokens?,
-//!               agent_block_version?, task?, parent_id?, timeout_ms?, limit?, rules_in_budget?}
+//!               agent_block_version?, task?, parent_id?, timeout_ms?, limit?, rules_in_budget?,
+//!               defer?, ack?, local_sessions?}
 //!   → 200 {text, items: [{id, kind, title, certainty, reason, age_days?}], tokens,
-//!          rules_tokens, timings, warnings, hooks?, ideas?, holdout?, agent_block?}
+//!          rules_tokens, timings, warnings, hooks?, ideas?, holdout?, agent_block?,
+//!          defer_seen?}
 //! ```
 //!
+//! - **показ по факту доставки** (M8.10 §4.2, признак `recall_defer_ack`, подмодуль
+//!   [`defer_ack`]): `post_tool` с `defer: true` и сессией (у прочих событий и без сессии поле
+//!   молча не действует, Ruling F17) — `session_seen` и `usage` при выдаче не пишутся (касание и
+//!   `session_tokens` — как обычно), ответ с отметками несёт токен `defer_seen`; `ack:
+//!   ["<токен>", …]` любого события (больше 32 — последние 32) — отметки подтверждённых показов
+//!   в эпоху сессии до новой эпохи этого запроса, до отбора подсказок; токен подписан ключом
+//!   процесса и засчитывается один раз, цели — только в области запроса;
+//! - **живость по процессу агента** (M8.10 §7 п. 6, признак `snapshot_local_live`):
+//!   `local_sessions: {live: [id…], gone: [id…]}` у `session_start` (любой `source`; у прочих
+//!   событий молча не действует) — свидетельство клиента той же машины ([`local_evidence`]; не
+//!   нужен ни раздел снимка, ни «Прошлая работа» — не читается): принимаются первые
+//!   [`LOCAL_SESSIONS_MAX`] (16) id (`live`, затем `gone`, повторы — по первому) сессий
+//!   пользователя запроса в решении запроса, прочее молча отбрасывается. `live` — сессия жива при
+//!   любом молчании (раздела «Последнее известное состояние» о ней нет, подпись «идёт»), `gone` —
+//!   оборвана сразу, без правила 10 мин; действует на этот ответ, не хранится;
 //! - **дисциплина задачи и протокол** (M8.7 §3.3, §5.2): у `session_start` (любой `source`) и
 //!   `recovery` — первыми в `### Задачи` до [`STALE_TASK_LINES_MAX`] строк-действий
 //!   [`stale_task_line`] о задачах сессии ([`zam_store::session_tasks`]) `in_progress`, чей
@@ -59,55 +76,50 @@
 //!   [`RULES_MAX`], текст каждой до [`RULE_L1_TOKENS`], длиннее — с «…», не вытесняются),
 //!   остальное — не больше `budget_tokens` (по умолчанию `recall.digest_tokens` = 1500) по
 //!   приоритету — порядку разделов (уведомления, задачи, ответы и идеи — первыми, их не
-//!   вытесняют индексы; проверка — `budget_cap`, M6 §4.2); детерминирован (M6 §8: порядок не зависит от `usage` и показов
-//!   других сессий, окна — от начала суток UTC, в тексте нет возраста): напоминание об
-//!   устаревшем блоке инструкции
-//!   (`agent_block_version` меньше версии сервера [`crate::agent_setup::current_version`] —
-//!   `max(AGENT_BLOCK_VERSION, версия шаблонов)`; с M8.7 — и раздел действующего протокола,
-//!   см. выше), ожидающие запросы доступа к решениям
+//!   вытесняют индексы; проверка — `budget_cap`, M6 §4.2); детерминирован (M6 §8: порядок не
+//!   зависит от `usage` и показов других сессий, окна — от начала суток UTC, в тексте нет
+//!   возраста): напоминание об устаревшем блоке инструкции (`agent_block_version` меньше версии
+//!   сервера [`crate::agent_setup::current_version`] — `max(AGENT_BLOCK_VERSION, версия шаблонов)`;
+//!   с M8.7 — и раздел действующего протокола, см. выше), ожидающие запросы доступа к решениям
 //!   пользователя (`access_requests_pending`), `### Задачи` (M4.5 §3: задачи `in_progress` и
 //!   `blocked` решения и Knowledge и `open` с живым захватом `claim` (задача 8a), до
 //!   `recall.digest_entries` (5), захваченные сессией запроса — первыми, затем `in_progress` и
-//!   `blocked`, затем `open`, захваченные другими; внутри — недавно менявшиеся; строка
-//!   `[<статус>] <заголовок> — далее: … — k:<id>`, у `open` — `[open · захвачена этой сессией]`
-//!   или `[open · захвачена другой сессией]`, у `blocked` — ещё ` — блокер: …`;
-//!   `reason: task`; за ними — строка `Открыто задач: N — «…», «…», «…»` (M6.6 §4.2: `N` — все
-//!   живые `open` решения и Knowledge, до [`OPEN_TASKS_TITLES`] заголовков незахваченных,
-//!   `priority`, затем новые; не подсказка записи; раздел появляется и без строк задач; снимается
-//!   пределом канала раньше обязательных строк), `### Ответы человека` (M4.5 §4: вопросы,
-//!   отвеченные за [`ANSWERS_DAYS`]
-//!   суток от начала текущих суток UTC и ещё не показанные этой сессии — `session_seen`; строка
-//!   `ZeroAIMemory: ответ на «<вопрос>»: <ответ> — q:<id> → i:<решение>`, `reason: answer`) и
-//!   `### Открытые вопросы` (`N открытых: «…», «…», «…»`, до [`OPEN_QUESTIONS_TITLES`]
-//!   заголовков, не подсказка записи), `### Окружение` (M4.5 §8: до [`ENVIRONMENT_MAX`] записей
-//!   Vault `host`/`environment`, `<имя> — <purpose>; <address>; ограничения: … — v:<id>`, части —
-//!   без хвостовых `.`, `;`, `,` (M6.6 §4.3); без учёта показа; в `recovery` и `brief` нет),
-//!   Rules (текст каждой заметки, до
+//!   `blocked`, затем `open`, захваченные другими; внутри — недавно менявшиеся; строка `[<статус>]
+//!   <заголовок> — далее: … — k:<id>`, у `open` — `[open · захвачена этой сессией]` или `[open ·
+//!   захвачена другой сессией]`, у `blocked` — ещё ` — блокер: …`; `reason: task`; за ними — строка
+//!   `Открыто задач: N — «…», «…», «…»` (M6.6 §4.2: `N` — все живые `open` решения и Knowledge, до
+//!   [`OPEN_TASKS_TITLES`] заголовков незахваченных, `priority`, затем новые; не подсказка записи;
+//!   раздел появляется и без строк задач; снимается пределом канала раньше обязательных строк),
+//!   `### Ответы человека` (M4.5 §4: вопросы, отвеченные за [`ANSWERS_DAYS`] суток от начала
+//!   текущих суток UTC и ещё не показанные этой сессии — `session_seen`; строка `ZeroAIMemory:
+//!   ответ на «<вопрос>»: <ответ> — q:<id> → i:<решение>`, `reason: answer`) и `### Открытые
+//!   вопросы` (`N открытых: «…», «…», «…»`, до [`OPEN_QUESTIONS_TITLES`] заголовков, не подсказка
+//!   записи), `### Окружение` (M4.5 §8: до [`ENVIRONMENT_MAX`] записей Vault `host`/`environment`,
+//!   `<имя> — <purpose>; <address>; ограничения: … — v:<id>`, части — без хвостовых `.`, `;`, `,`
+//!   (M6.6 §4.3); без учёта показа; в `recovery` и `brief` нет), Rules (текст каждой заметки, до
 //!   [`RULES_MAX`] заметок, текст — до [`RULE_L1_TOKENS`] токенов), «L1 решения» — корневые узлы
 //!   пространства решения, строка на корень — путь и L0 до [`SOLUTION_ROOT_L0_TOKENS`] (до
 //!   [`SOLUTION_ROOT_MAX`]; M7.5 §8.9 п. 1: корневые заметки — раньше папок, срезанные — строка
 //!   [`solution_roots_more`] последней в разделе), действующие (`active`) `gotcha`/`failure`
-//!   решения и Knowledge (M6.6 §4.1: ловушки решения — первыми, одно место из `recall.digest_entries` — самой новой
-//!   ловушке Knowledge, [`DIGEST_KNOWLEDGE_TRAPS`]; внутри области — новые первыми; строка —
-//!   заголовок, без фрагмента), записи `revisit` и последние записи
-//!   changelog решения — индексы `<ссылка> «<заголовок>» · Nt` (M6 §8; разделов — до
-//!   `recall.digest_entries`); сразу после правил — строка
-//!   `Словарь: N терминов — memory_search kinds=[term]` (N > 0, термины решения и Knowledge;
-//!   слово согласовано с числом — «1 термин», «74 термина») и
-//!   строка `Проверенные команды: <путь> (проверено <verified_at>)[; …]` — до
-//!   [`VERIFIED_COMMANDS_MAX`] заметок пространства решения с `verified_at`, новые проверки
-//!   первыми (M4.5 §7, решение владельца 2026-10-28), за ней — строка карты кода решения
-//!   (M5.6 §10, [`super::code::code_line`]: размер, дата снимка UTC, центральные символы;
-//!   ≤ 80 токенов; нет карты или `code.enabled = false` — строки нет; у хуков (`session_start`
-//!   и запрос с полем `code_map`) её гасят и `hooks.code_map`, и `code_map: false` клиента;
-//!   так же в пакете восстановления), при `recall.digest_code_map_tokens > 0` — мини-карта
-//!   `### Карта кода` (центральные символы в пределах ключа; по умолчанию 0 — нет).
-//!   Ответ несёт `hooks: {session_start, prompt, pre_tool, post_tool, checkpoint,
-//!   subagent_start, file_context, session_journal, recovery}` — настройки типов подсказок
-//!   пользователя `hooks.<тип>` (R5, [`super::user_settings`], задача 13). Тип запроса выключен у
-//!   пользователя на сервере — пустой `text` без сбора и без учёта показа (`session_seen`,
-//!   `usage`; сессия касается), у `session_start` — с `hooks` (N4); у `recovery` и `brief` гейта
-//!   нет;
+//!   решения и Knowledge (M6.6 §4.1: ловушки решения — первыми, одно место из
+//!   `recall.digest_entries` — самой новой ловушке Knowledge, [`DIGEST_KNOWLEDGE_TRAPS`]; внутри
+//!   области — новые первыми; строка — заголовок, без фрагмента), записи `revisit` и последние
+//!   записи changelog решения — индексы `<ссылка> «<заголовок>» · Nt` (M6 §8; разделов — до
+//!   `recall.digest_entries`); сразу после правил — строка `Словарь: N терминов — memory_search
+//!   kinds=[term]` (N > 0, термины решения и Knowledge; слово согласовано с числом — «1 термин»,
+//!   «74 термина») и строка `Проверенные команды: <путь> (проверено <verified_at>)[; …]` — до
+//!   [`VERIFIED_COMMANDS_MAX`] заметок пространства решения с `verified_at`, новые проверки первыми
+//!   (M4.5 §7, решение владельца 2026-10-28), за ней — строка карты кода решения (M5.6 §10,
+//!   [`super::code::code_line`]: размер, дата снимка UTC, центральные символы; ≤ 80 токенов; нет
+//!   карты или `code.enabled = false` — строки нет; у хуков (`session_start` и запрос с полем
+//!   `code_map`) её гасят и `hooks.code_map`, и `code_map: false` клиента; так же в пакете
+//!   восстановления), при `recall.digest_code_map_tokens > 0` — мини-карта `### Карта кода`
+//!   (центральные символы в пределах ключа; по умолчанию 0 — нет). Ответ несёт `hooks:
+//!   {session_start, prompt, pre_tool, post_tool, checkpoint, subagent_start, file_context,
+//!   session_journal, recovery}` — настройки типов подсказок пользователя `hooks.<тип>` (R5,
+//!   [`super::user_settings`], задача 13). Тип запроса выключен у пользователя на сервере — пустой
+//!   `text` без сбора и без учёта показа (`session_seen`, `usage`; сессия касается), у
+//!   `session_start` — с `hooks` (N4); у `recovery` и `brief` гейта нет;
 //! - **`prompt`** — поиск `mode=brief` (без реранка, без кэша выжимок, `skip_seen: false`) по
 //!   первым 512 символам `prompt` в Knowledge, Rules и решении; из выдачи — только insight и
 //!   заметки Rules с баллом ≥ `recall.prompt_min_score` (0,6; поиск только FTS —
@@ -177,8 +189,8 @@
 //!   [`strip_exit_header`], M7.1 §4.6 п. 3): строгий запрос (все слова) — как есть,
 //!   ослабленный (любое слово) — если запись покрывает достаточно **предметных** слов ошибки
 //!   ([`CoverageQuery::subject`], правило `recall.post_tool_coverage`, M6 §9 и M7.1 §4.6 п. 3:
-//!   без фразы «No such file or directory», имён каталогов из команды `path_words` и частых в insight
-//!   области слов — `subject_cover`; одного совпадения кода ошибки достаточно). При
+//!   без фразы «No such file or directory», имён каталогов из команды `path_words` и частых в
+//!   insight области слов — `subject_cover`; одного совпадения кода ошибки достаточно). При
 //!   `recall.post_tool_diag_words` (M7.5 §8.3 п. 4) покрытие — только по словам строк-диагностик
 //!   ([`diagnostic_lines`]), если они есть, и к строгой выдаче (после неё, до ослабленной)
 //!   присоединяются записи, найденные по коду ошибки ([`is_error_code`]) целиком. Не больше
@@ -212,8 +224,8 @@
 //!   только до полного срока: вышел — собранное отдаётся без `session_seen` и `usage`
 //!   (`timings.record_ms: null`) и с тем же предупреждением. Поле тела `timeout_ms` (M6 §16 п. 19,
 //!   CR-7) задаёт срок этого запроса вместо умолчания: 1..=`max(recall.max_timeout_ms,
-//!   recall.timeout_ms)`, больше — урезается (M8.8.1), 0 — 400. Сбой внутреннего поиска `prompt` — тишина и
-//!   `warnings: ["recall search failed"]`;
+//!   recall.timeout_ms)`, больше — урезается (M8.8.1), 0 — 400. Сбой внутреннего поиска `prompt` —
+//!   тишина и `warnings: ["recall search failed"]`;
 //! - `record: false` (по умолчанию `true`) — ответ без учёта: ни `session_seen`, ни `usage`,
 //!   `timings.record_ms: null` (хук `session-start` с выключенным в клиенте дайджестом берёт
 //!   только `hooks`; задача 10, fix round 2);
@@ -314,6 +326,8 @@
 //! [`idea_light_search`]: ideas::idea_light_search
 //! [`prompt_ideas`]: ideas::prompt_ideas
 pub(crate) mod deep;
+// показ по факту доставки: токен `defer_seen` и подтверждения `ack` (M8.10 §4.2)
+pub mod defer_ack;
 /// Резерв срока справки препроцессинга на сборку и учёт показа, мс ([`deep::RESERVE_MS`]): его
 /// копию держит клиент `zam` (`hook::DEEP_RESERVE_MS`, тест равенства — в клиенте).
 pub use deep::RESERVE_MS as DEEP_RESERVE_MS;
@@ -335,6 +349,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::time::Instant;
 use zam_core::shell::PATH_WORDS_MAX;
+use zam_core::snapshot::LOCAL_SESSIONS_MAX;
 use zam_core::{AGENT_BLOCK_VERSION, Id, SolutionGuid, TargetKind, TargetRef};
 use zam_search::recall::{
     CoverageQuery, CoverageRule, HINT_PREFIX, Section, diagnostic_lines, error_regex_matches,
@@ -344,8 +359,8 @@ use zam_search::recall::{
 use zam_search::truncate_marked;
 use zam_store::{
     Certainty, Entry, EntryFilter, EntryKind, EntryStatus, FtsQuery, NodeKind, RECALL_PART,
-    SeenItem, SeenKey, SeenTarget, SpaceKind, StoreError, TargetFilter, TokenCount, TriggerKind,
-    UsageEvent, UsageKind, UsageSource, active_triggers, bump_epoch, count_tokens,
+    SeenItem, SeenKey, SeenTarget, SessionTouch, SpaceKind, StoreError, TargetFilter, TokenCount,
+    TriggerKind, UsageEvent, UsageKind, UsageSource, active_triggers, bump_epoch, count_tokens,
     insight_term_docs, list_children, list_entries, mark_seen_with_tokens, node_content,
     record_usages, search_fts_channels, seen_revs, seen_revs_any_epoch, session_holdout,
     touch_session,
@@ -613,11 +628,11 @@ pub struct RecallReq {
     /// клиент режет только страховочно. Нет у хука (старый клиент) — [`HOOK_OUTPUT_LIMIT`].
     output_limit: Option<OutputLimit>,
     /// Срок сбора этого запроса, мс (M6 §16 п. 19, CR-7): 1..=`max(recall.max_timeout_ms,
-    /// recall.timeout_ms)`, больше — урезается, 0 — 400; нет — у хука `recall.timeout_ms`, у явного вызова (MCP;
-    /// `recovery`, `brief`, `idea_review` без `code_map`) — верхний предел ([`collect_timeout`],
-    /// M6.6 §5.1). С `deep: true` — срок справки препроцессинга (не больше `preprocess.budget_ms`
-    /// минус резерв, поле не урезается пределом `recall.max_timeout_ms`), а обычные подсказки —
-    /// в срок хука, не дольше поля (M8.9, волна правок стыков, W1).
+    /// recall.timeout_ms)`, больше — урезается, 0 — 400; нет — у хука `recall.timeout_ms`, у явного
+    /// вызова (MCP; `recovery`, `brief`, `idea_review` без `code_map`) — верхний предел
+    /// ([`collect_timeout`], M6.6 §5.1). С `deep: true` — срок справки препроцессинга (не больше
+    /// `preprocess.budget_ms` минус резерв, поле не урезается пределом `recall.max_timeout_ms`), а
+    /// обычные подсказки — в срок хука, не дольше поля (M8.9, волна правок стыков, W1).
     timeout_ms: Option<u64>,
     /// Идей в пакете `idea_review` (M6.5 §7): 1..=[`IDEA_REVIEW_LIMIT_MAX`], иначе 400; нет —
     /// [`IDEA_REVIEW_LIMIT`]. У прочих событий не действует.
@@ -639,7 +654,31 @@ pub struct RecallReq {
     /// Трасса отбора препроцессинга `preprocess.trace` (M8.4, офлайн-проверка потерь по
     /// стадиям): только вместе с `deep` (иначе — 400).
     trace: Option<bool>,
+    /// Показ по факту доставки (M8.10 §4.2): только `post_tool` с сессией — `session_seen` и
+    /// `usage` не пишутся при выдаче, ответ несёт `defer_seen`; у прочих событий и без сессии
+    /// молча не действует (Ruling F17).
+    defer: Option<bool>,
+    /// Подтверждения показа — токены `defer_seen` прежних ответов (M8.10 §4.2), любое событие;
+    /// больше [`defer_ack::ACK_MAX`] — последние (Ruling F17).
+    ack: Option<Vec<String>>,
+    /// Живость сессий по процессам агента машины клиента (M8.10 §7 п. 6): только
+    /// `session_start`, отбор — [`local_evidence`].
+    local_sessions: Option<LocalSessionsReq>,
 }
+
+/// Поле `local_sessions` запроса (M8.10 §7 п. 6): id сессий, чей процесс агента жив (`live`) и
+/// завершился (`gone`), свежие первыми.
+#[derive(Deserialize, Default)]
+struct LocalSessionsReq {
+    #[serde(default)]
+    live: Vec<String>,
+    #[serde(default)]
+    gone: Vec<String>,
+}
+
+/// Сырых id `local_sessions`, которые сверяются с базой: лишнее (чужой или неисправный клиент) не
+/// стоит запроса к базе.
+const LOCAL_SCAN_MAX: usize = 64;
 
 /// Единица предела вывода: символы (Claude Code) или байты UTF-8 (Codex).
 #[derive(Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -1470,7 +1509,8 @@ async fn question_cands(
         ANSWERS_DAYS,
     );
     let mut answered: Vec<(usize, Entry, zam_store::Answer)> = Vec::new();
-    // заголовки открытых вопросов всех баз с временем создания: берутся новейшие по общей сортировке
+    // заголовки открытых вопросов всех баз с временем создания: берутся новейшие по общей
+    // сортировке
     let (mut open_n, mut titles) = (0usize, Vec::<(jiff::Timestamp, String)>::new());
     for (i, db, ids) in live_targets(health, |i, _| spaces_of(spaces, i)) {
         let Some(r) = deadline
@@ -1789,6 +1829,9 @@ async fn digest(
         }
     }
     let mut sections: Vec<(Option<&'static str>, Vec<Cand>)> = Vec::new();
+    // свидетельство живости клиента той же машины (M8.10 §7 п. 6): раздел снимка и «Прошлая
+    // работа»
+    let evidence = local_evidence(st, req, headers, targets, user, recovery, deadline).await;
 
     // задачи в работе — первыми после уведомлений (M4.5 §3): их ждёт агент, начавший сессию
     let sol = solution_space(targets);
@@ -1856,6 +1899,7 @@ async fn digest(
         recovery,
         user,
         &own.stale_ids,
+        &evidence,
         deadline,
     )
     .await;
@@ -1871,6 +1915,7 @@ async fn digest(
             session.as_deref(),
             snapshot.as_ref().map(|s| s.session.as_str()),
             user,
+            &evidence,
             deadline,
         )
         .await
@@ -2121,8 +2166,8 @@ async fn digest(
 }
 
 /// Раздел «Последнее известное состояние» (M6 §8а, [`super::snapshot::last_state`]): дайджест —
-/// только в решении запроса и только снимок оборванной сессии; сбой чтения — WARN и без раздела (дайджест не валится), срок сбора
-/// вышел — без раздела.
+/// только в решении запроса и только снимок оборванной сессии; сбой чтения — WARN и без раздела
+/// (дайджест не валится), срок сбора вышел — без раздела.
 #[allow(clippy::too_many_arguments)]
 async fn snapshot_part(
     st: &AppState,
@@ -2134,6 +2179,7 @@ async fn snapshot_part(
     recovery: bool,
     user: Id,
     skip_task_line: &HashSet<Id>,
+    evidence: &super::snapshot::LocalEvidence,
     deadline: &mut Deadline,
 ) -> Option<super::snapshot::Shown> {
     if st.cfg.recall.snapshot_tokens == 0 {
@@ -2169,6 +2215,7 @@ async fn snapshot_part(
         now: zam_store::time::now(),
         cfg: &st.cfg.recall,
         skip_task_line,
+        evidence,
     };
     match deadline.step(super::snapshot::last_state(q)).await? {
         Ok(v) => v,
@@ -2191,6 +2238,7 @@ async fn handoff_part(
     session: Option<&str>,
     shown_snapshot: Option<&str>,
     user: Id,
+    evidence: &super::snapshot::LocalEvidence,
     deadline: &mut Deadline,
 ) -> Option<handoff::Handoff> {
     if st.cfg.recall.handoff_tokens == 0 {
@@ -2212,9 +2260,88 @@ async fn handoff_part(
         spaces,
         session,
         shown_snapshot,
+        evidence,
         deadline,
     )
     .await
+}
+
+/// Свидетельство живости клиента той же машины (M8.10 §7 п. 6, поле `local_sessions`): только
+/// `session_start` в решении запроса и только если оно нужно — раздел снимка дайджеста
+/// (`snapshot_tokens > 0`, не пакет восстановления `recovery`) или «Прошлая работа»
+/// (`handoff_tokens > 0`, [`handoff::wanted`]); иначе база не читается (наблюдение рецензии
+/// T11а, Minor 4). Просматриваются первые [`LOCAL_SCAN_MAX`] id (`live`,
+/// затем `gone`; повтор и пустой id — пропуск), из них принимаются сессии базы пользователя
+/// запроса `user` с решением запроса — первые [`LOCAL_SESSIONS_MAX`] по порядку; прочее молча
+/// отбрасывается. База недоступна, сбой чтения (WARN), срок сбора вышел — пустое свидетельство
+/// (прежнее правило).
+async fn local_evidence(
+    st: &AppState,
+    req: &RecallReq,
+    headers: &HeaderMap,
+    targets: &[SearchTarget],
+    user: Id,
+    recovery: bool,
+    deadline: &mut Deadline,
+) -> super::snapshot::LocalEvidence {
+    let mut ev = super::snapshot::LocalEvidence::default();
+    let cfg = &st.cfg.recall;
+    let needed =
+        (cfg.snapshot_tokens > 0 && !recovery) || (cfg.handoff_tokens > 0 && handoff::wanted(req));
+    let Some(ls) = req
+        .local_sessions
+        .as_ref()
+        .filter(|_| req.event == Event::SessionStart && needed)
+    else {
+        return ev;
+    };
+    let mut raw: Vec<(&str, bool)> = Vec::new();
+    let all = ls.live.iter().map(|i| (i, true));
+    for (id, live) in all.chain(ls.gone.iter().map(|i| (i, false))) {
+        if raw.len() >= LOCAL_SCAN_MAX {
+            break;
+        }
+        if !id.is_empty() && !raw.iter().any(|(x, _)| x == id) {
+            raw.push((id.as_str(), live));
+        }
+    }
+    if raw.is_empty() {
+        return ev;
+    }
+    let Some(guid) = scoped_solution(targets, req, headers) else {
+        return ev;
+    };
+    let own = match st.users.get(user).await {
+        Ok(db) => db,
+        Err(e) => {
+            tracing::warn!(error = %e, "recall: база сессий для local_sessions недоступна");
+            return ev;
+        }
+    };
+    let ids: Vec<String> = raw.iter().map(|(i, _)| i.to_string()).collect();
+    let known = match deadline
+        .step(zam_store::sessions_in_solution(&own, guid.as_str(), &ids))
+        .await
+    {
+        Some(Ok(v)) => v,
+        Some(Err(e)) => {
+            tracing::warn!(error = %e, "recall: сессии local_sessions не прочитаны");
+            return ev;
+        }
+        None => return ev,
+    };
+    for (id, live) in raw
+        .into_iter()
+        .filter(|(id, _)| known.contains(*id))
+        .take(LOCAL_SESSIONS_MAX)
+    {
+        if live {
+            ev.live.insert(id.to_string());
+        } else {
+            ev.gone.insert(id.to_string());
+        }
+    }
+    ev
 }
 
 /// Мест ловушек Knowledge среди первых `entries` мест раздела ловушек (M6.6 §4.1, решение
@@ -3716,8 +3843,8 @@ async fn code_hits(
 
 /// Покрытие `post_tool` по предметным словам ошибки (M7.1 §4.6 п. 3,
 /// [`CoverageQuery::subject`]): слова `normalized` без служебных фраз
-/// ([`subject_error_terms`]), без имён каталогов из команды (`path_words` запроса) и без частых слов —
-/// [`common_terms`]; коды ошибок не снимаются.
+/// ([`subject_error_terms`]), без имён каталогов из команды (`path_words` запроса) и без частых
+/// слов — [`common_terms`]; коды ошибок не снимаются.
 async fn subject_cover(
     req: &RecallReq,
     rule: &CoverageRule,
@@ -3834,7 +3961,10 @@ async fn shown(
     match r.await {
         Ok(m) => m.into_keys().collect(),
         Err(e) => {
-            tracing::warn!(error = %e, "recall: показанное сессии не прочитано, без фильтра повторов");
+            tracing::warn!(
+                error = %e,
+                "recall: показанное сессии не прочитано, без фильтра повторов"
+            );
             HashSet::new()
         }
     }
@@ -4515,6 +4645,8 @@ pub(crate) async fn recall_with(
         _ => None,
     };
     let block = block_state(&st, &req).await;
+    // эпоха сессии до новой эпохи этого запроса: в неё — подтверждённые показы (M8.10 §4.2)
+    let pre_epoch = session.as_ref().map(|s| s.touch.epoch);
     // новая эпоха не записалась (M6 §7.2): ответ без фильтра повторов текущей эпохи
     let mut epoch_failed = false;
     if let Some(s) = &mut session {
@@ -4659,6 +4791,23 @@ pub(crate) async fn recall_with(
         ..ScopeReq::default()
     };
     let (targets, warnings) = resolve_targets(&st, &p, &sh, &scope).await?;
+    // подтверждения показа (M8.10 §4.2) — до отбора подсказок (подсказка, которую выдал прежний
+    // ответ, не повторяется в этом) и в эпоху до новой эпохи запроса: подтверждённое ушло агенту
+    // в прежнем контексте
+    if let (Some(s), Some(acks)) = (&session, req.ack.as_deref())
+        && !acks.is_empty()
+    {
+        let prior = RequestSession {
+            touch: SessionTouch {
+                epoch: pre_epoch.unwrap_or(s.touch.epoch),
+                ..s.touch.clone()
+            },
+            db: s.db.clone(),
+            explicit: s.explicit,
+            via_mcp: s.via_mcp,
+        };
+        defer_ack::apply(&prior, user, &targets, acks).await;
+    }
     let mut health = Health::new(&targets, warnings);
     if task_truncated {
         health.warnings.push(WARN_TASK_TRUNCATED.into());
@@ -5026,6 +5175,10 @@ pub(crate) async fn recall_with(
     };
     let collect_ms = ms(t0);
 
+    // показ по факту доставки (M8.10 §4.2): отметки — токеном `defer_seen`, а не при выдаче; без
+    // сессии подтверждать некому — учёт при выдаче, как раньше
+    let defer = req.event == Event::PostTool && req.defer == Some(true) && session.is_some();
+    let mut defer_seen: Option<String> = None;
     // учёт показа — если полный срок ещё не вышел; иначе собранное отдаётся без учёта
     let rt = Instant::now();
     let record_ms = if req.record == Some(false) || !acc.records() {
@@ -5095,12 +5248,25 @@ pub(crate) async fn recall_with(
         {
             seen.extend(d.seen.iter().cloned());
         }
+        // `defer`: касание и выданные токены — сейчас, отметки и `usage` — по подтверждению
+        let shown_rec: &[&Cand] = if defer { &[] } else { &shown_now };
+        if defer {
+            if let Some(s) = &session
+                && !seen.is_empty()
+                && !holdout
+            {
+                let marks: Vec<(SeenKey, i64)> =
+                    seen.iter().map(|i| (i.key.clone(), i.rev)).collect();
+                defer_seen = Some(defer_ack::encode(&s.touch.id, &marks));
+            }
+            seen.clear();
+        }
         record(
             session.as_ref(),
             &targets,
             user,
             req.event,
-            &shown_now,
+            shown_rec,
             &seen,
             &tokens,
         )
@@ -5170,6 +5336,9 @@ pub(crate) async fn recall_with(
     }
     if holdout {
         out["holdout"] = json!(true);
+    }
+    if let Some(t) = defer_seen {
+        out["defer_seen"] = json!(t);
     }
     Ok(Json(out))
 }

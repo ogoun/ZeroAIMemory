@@ -582,6 +582,7 @@ async fn backup_immutable_only_under_own_lock() {
     let opts = BackupOpts {
         dir: Some(out_dir.join("copies")),
         zip: None,
+        ..BackupOpts::default()
     };
     assert!(matches!(
         run_backup(&cfg, opts.clone()).await,
@@ -1566,6 +1567,7 @@ async fn backup_zip_and_restore_from_zip() {
         BackupOpts {
             dir: None,
             zip: Some(zip.clone()),
+            ..BackupOpts::default()
         },
     )
     .await
@@ -2140,6 +2142,7 @@ async fn backup_zip_space_and_tmp_cleanup() {
     let opts = BackupOpts {
         dir: None,
         zip: Some(zip.clone()),
+        ..BackupOpts::default()
     };
     // места хватает каталогу, но не сборке и архиву вместе
     test_hooks::set_free_space(&cfg.data_dir, Some(1));
@@ -2369,6 +2372,7 @@ async fn backup_cleans_only_own_partials() {
         BackupOpts {
             dir: None,
             zip: Some(out.join("copy.bin")),
+            ..BackupOpts::default()
         },
     )
     .await
@@ -2529,6 +2533,7 @@ async fn backup_zip_refuses_when_stage_busy() {
     let opts = BackupOpts {
         dir: None,
         zip: Some(zip.clone()),
+        ..BackupOpts::default()
     };
     let r = run_backup(&cfg, opts.clone()).await;
     assert!(matches!(r, Err(BackupError::StageBusy(_))), "{r:?}");
@@ -3220,6 +3225,7 @@ async fn backup_api_delete_only_ready_copies() {
             BackupOpts {
                 dir: None,
                 zip: Some(z.clone()),
+                ..BackupOpts::default()
             },
         )
         .await
@@ -3232,6 +3238,7 @@ async fn backup_api_delete_only_ready_copies() {
         BackupOpts {
             dir: Some(other.clone()),
             zip: None,
+            ..BackupOpts::default()
         },
     )
     .await
@@ -3577,5 +3584,80 @@ async fn backup_api_busy_by_schedule_and_stopping() {
     assert_eq!(b["running"], Value::Null, "{b}");
     assert_eq!(b["last_run"]["by"], "schedule", "копия не начиналась: {b}");
     assert_eq!(zam_server::backup::list_copies(&dir).len(), 1);
+    stop(a).await;
+}
+
+// ---------------------------------------------------------------- M8.10 §11 M7: кто снял копию
+
+/// M8.10 §11 M7: опись копии пишет, кто её снял (`by`): копия в процессе сервера — кто держит
+/// замок (`webui` — страница «Копии», `schedule` и `update` — тот же `RunGuard::run`), `zam-server
+/// backup` из консоли — `console`; `GET /admin/backups` отдаёт `by` каждой копии. Опись без поля
+/// (копии до 0.0.35-m8.10) читается — `Manifest::parse` и список копий, `by` — `null` (в WebUI —
+/// «—»).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn manifest_by_recorded_and_old_manifest_dash() {
+    use zam_server::backup::runner::RunBy;
+    let _g = CHUNKER.read().await;
+    let (a, _) = seeded("bk-by").await;
+    let cfg = cfg_of(&a);
+    let dir = cfg.backup.dir(&cfg.data_dir);
+    let name_of = |p: &Path| p.file_name().unwrap().to_str().unwrap().to_string();
+    let raw = |name: &str| -> Value {
+        serde_json::from_str(&std::fs::read_to_string(dir.join(name).join(MANIFEST_FILE)).unwrap())
+            .unwrap()
+    };
+    // страница «Копии»
+    let b = copy_via_api(&a).await;
+    let mut want = vec![(
+        b["last_run"]["report"]["name"]
+            .as_str()
+            .unwrap()
+            .to_string(),
+        "webui",
+    )];
+    // автокопия по расписанию и копия перед обновлением — тот же замок и `RunGuard::run`
+    for by in [RunBy::Schedule, RunBy::Update] {
+        let guard = a.st.backups.try_start(by).unwrap();
+        let run = guard.run(&cfg, &a.st.system, None).await;
+        want.push((name_of(&run.result.unwrap().path), by.as_str()));
+    }
+    // `zam-server backup` из консоли: сервер работает — копия без его остановки
+    let conf = write_conf(&common::tmp("bk-by-conf"), &cfg);
+    let out = zam_server(&["backup", "--config", &conf, "--json"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let rep: Value = serde_json::from_slice(&out.stdout).unwrap();
+    want.push((name_of(Path::new(rep["path"].as_str().unwrap())), "console"));
+    for (name, by) in &want {
+        assert_eq!(
+            read_manifest(&dir.join(name)).by.as_deref(),
+            Some(*by),
+            "{name}"
+        );
+        assert_eq!(raw(name)["by"], *by, "{name}");
+    }
+
+    // копия без `by` в параметрах — опись без поля, как у копий до 0.0.35-m8.10: читается
+    let old = name_of(&run_backup(&cfg, BackupOpts::default()).await.unwrap().path);
+    let text = std::fs::read_to_string(dir.join(&old).join(MANIFEST_FILE)).unwrap();
+    assert!(raw(&old).get("by").is_none(), "{text}");
+    assert_eq!(Manifest::parse(&text).unwrap().by, None);
+
+    let b = backups(&a).await;
+    let items = b["items"].as_array().unwrap();
+    assert_eq!(items.len(), want.len() + 1, "{b}");
+    let item = |n: &str| {
+        items
+            .iter()
+            .find(|i| i["name"] == n)
+            .unwrap_or_else(|| panic!("копии {n} нет в списке: {b}"))
+    };
+    for (name, by) in &want {
+        assert_eq!(item(name)["by"], *by, "{name}");
+    }
+    assert_eq!(item(&old)["by"], Value::Null, "{b}");
     stop(a).await;
 }

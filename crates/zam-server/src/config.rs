@@ -19,7 +19,9 @@ use zam_search::recall::CoverageRule;
 /// клиента (`crates/zam-cli/tests/env_literals.rs`, M7.4 §7.6 п. 7). Подмена версии отладочной
 /// сборки [`zam_core::version::TEST_VERSION_ENV`] (M8.9, решение R1) — здесь, а не в
 /// `CLIENT_ENV_VARS`: иначе тест старта с переменными клиента подменял бы серверу версию.
-pub const RESERVED_ENV: [&str; 10] = [
+/// Шов аварии помощника обновления `crate::update::apply::TEST_CRASH_ENV` (M8.10 §9.2, F2) —
+/// тоже здесь: тест передаёт его дочернему `update apply`.
+pub const RESERVED_ENV: [&str; 11] = [
     "ZAM_ADMIN_PASSWORD",
     "ZAM_URL",
     "ZAM_TOKEN",
@@ -30,6 +32,7 @@ pub const RESERVED_ENV: [&str; 10] = [
     "ZAM_VCRUNTIME_DLL",
     "ZAM_VC_CRT_DIR",
     zam_core::version::TEST_VERSION_ENV,
+    crate::update::apply::TEST_CRASH_ENV,
 ];
 
 /// `ZAM_*` (в верхнем регистре) — не ключ конфигурации, а секрет, сборочная переменная или
@@ -592,8 +595,9 @@ pub struct SearchSection {
     pub attach_prefetch: usize,
     /// Множители слитого балла (§9.2 п. 4) для insight вида `gotcha` и `failure` и для узлов и
     /// записей текущей области (`X-Zam-Area`). По умолчанию 1,05 / 1,05 / 1,0. Буст вида — сетка
-    /// eval задачи 18 M3: буст вида должен быть ниже буста `theorem` (1,10), иначе гипотеза `gotcha` обходит
-    /// противоречащую ей теорему (при 1,15 и 1,10 `reliable_first` 0,857, при 1,05 — 1,000);
+    /// eval задачи 18 M3: буст вида должен быть ниже буста `theorem` (1,10), иначе гипотеза
+    /// `gotcha` обходит противоречащую ей теорему (при 1,15 и 1,10 `reliable_first` 0,857, при
+    /// 1,05 — 1,000);
     /// 1,05 против 1,0 — Δ nDCG@10 −0,001 [−0,004…+0,003] и сохраняет подъём `failure`-записи над
     /// заметками (`s-29`). Буст области 1,0 (без буста) — сетка задачи 11 M6 по набору областей
     /// (`eval/area-queries.toml`, решение контролёра): при 1,10 запросы с ответом без области
@@ -916,8 +920,8 @@ pub struct RecallSection {
     /// поиска частое и в покрытие не идёт; 100 — выключено ([`CoverageRule::M71`]).
     pub post_tool_coverage: CoverageRule,
     /// Правило покрытия подсказок `prompt` без модели (M7.5 §8.3 п. 1): только когда поиск
-    /// подсказок к запросу деградировал до FTS (`degraded`), карточка проходит, если предметных слов
-    /// запроса (`zam_search::recall::prompt_subject_words` по первым 512 символам) покрыто в
+    /// подсказок к запросу деградировал до FTS (`degraded`), карточка проходит, если предметных
+    /// слов запроса (`zam_search::recall::prompt_subject_words` по первым 512 символам) покрыто в
     /// заголовке и фрагменте не меньше `need(n)`; `common_pct` < 100 — частые в insight слова в
     /// покрытие не идут, как у `post_tool_coverage`. Поля и диапазоны — как у
     /// `post_tool_coverage`, незаданное поле — из его умолчания. Нет ключа — выключено, как 0.0.17.
@@ -950,8 +954,8 @@ pub struct RecallSection {
     /// 0 — только строка-указатель карты (M6 §8, решение 16; включение — по A/B).
     pub digest_code_map_tokens: usize,
     /// Раздел «Последнее известное состояние» (снимок сессии, M6 §8а) в дайджесте (только
-    /// оборванная сессия) и пакете восстановления, токенов (0..=2000, 400), внутри `digest_tokens`/`recovery_tokens`;
-    /// 0 — не показывать (снимок хранится).
+    /// оборванная сессия) и пакете восстановления, токенов (0..=2000, 400), внутри
+    /// `digest_tokens`/`recovery_tokens`; 0 — не показывать (снимок хранится).
     pub snapshot_tokens: usize,
     /// Задача снимка «давно не обновлялась», если её последняя ревизия старше снимка на столько
     /// минут (0..=1440, 30; M6 §8а).
@@ -1074,11 +1078,14 @@ pub struct DocsSection {
     /// Job Object / `RLIMIT_AS`.
     pub worker_memory_mb: u64,
     /// Срок разбора файла, мс (100..=3600000, 600000; M8.9 T11 — большой PDF на медленном диске);
-    /// по истечении процесс убивается (`failed: parse_timeout`). От зависания по-прежнему защищают
-    /// убийство процесса по сроку и предел памяти `worker_memory_mb`.
+    /// по истечении процесс убивается, разбор повторяется со сроком ×2 и ×4, затем
+    /// `failed: parse_timeout` (M8.10 §5.2). От зависания по-прежнему защищают убийство процесса
+    /// по сроку и предел памяти `worker_memory_mb`.
     pub timeout_ms: u64,
-    /// Рабочих процессов превью (1..=16, 1): свой пул, чтобы долгий разбор индексации не
-    /// задерживал первый экран листа (ТЗ §17); лимиты памяти и срок — те же.
+    /// Рабочих процессов превью (1..=16, 2 — M8.10 §6): свой пул, чтобы долгий разбор индексации
+    /// не задерживал первый экран листа (ТЗ §17); лимиты памяти и срок — те же. Анализ импорта
+    /// документов занимает не больше `max(1, preview_workers − 1)` из них: один — интерактивным
+    /// превью (при `preview_workers = 1` импорт и превью делят процесс).
     pub preview_workers: usize,
     /// Предел кэша превью `previews/`, МиБ (1..=1048576, 1024): сверх него старые файлы
     /// вытесняются.
@@ -1115,7 +1122,7 @@ impl Default for DocsSection {
             worker_jobs: 200,
             worker_memory_mb: 2048,
             timeout_ms: DOCS_TIMEOUT_MS_DEFAULT,
-            preview_workers: 1,
+            preview_workers: 2,
             preview_cache_mb: 1024,
             max_bytes: l.max_bytes,
             max_unpacked: l.max_unpacked,
@@ -1677,8 +1684,13 @@ pub struct WorksSection {
     pub max_daily_tokens: u64,
     /// Потолок токенов модели на пользователя в месяц UTC (0..=10⁹, 30 000 000).
     pub max_monthly_tokens: u64,
-    /// Одновременных обращений к модели на сервер (1..=4, 1).
+    /// Одновременных фоновых обращений к модели на сервер (1..=4, 1): ночь, ручной запуск,
+    /// «Объяснить», проверка подключения работ (M8.10 §3.2 — справки препроцессинга не считает).
     pub max_parallel: u32,
+    /// Одновременных справок препроцессинга запроса на сервер (1..=8, 2; M8.10 §3.2):
+    /// интерактивная полоса слотов, ночные и ручные работы её не занимают.
+    #[serde(default = "default_preprocess_parallel")]
+    pub preprocess_parallel: u32,
     /// Срок одного обращения, с (10..=3600, 1800; M8.9 T11): локальная модель на медленном железе
     /// отвечает долго — срок щедрый. Не ответила в срок — один повтор с удвоенным сроком (не
     /// больше 3600 с), второй срок подряд — как `unavailable` (`works::exec`).
@@ -1701,6 +1713,10 @@ fn default_explain_daily() -> u32 {
     20
 }
 
+fn default_preprocess_parallel() -> u32 {
+    2
+}
+
 fn default_stale_fresh_hours() -> u32 {
     zam_store::tidy::FRESH_HOURS_DEFAULT
 }
@@ -1720,6 +1736,7 @@ impl Default for WorksSection {
             max_daily_tokens: 2_000_000,
             max_monthly_tokens: 30_000_000,
             max_parallel: 1,
+            preprocess_parallel: default_preprocess_parallel(),
             call_timeout_s: 1800,
             batch_records: 10,
             explain_daily: default_explain_daily(),
@@ -1769,6 +1786,7 @@ impl WorksSection {
             "max_daily_tokens" => self.max_daily_tokens,
             "max_monthly_tokens" => self.max_monthly_tokens,
             "max_parallel" => u64::from(self.max_parallel),
+            "preprocess_parallel" => u64::from(self.preprocess_parallel),
             "call_timeout_s" => u64::from(self.call_timeout_s),
             "batch_records" => u64::from(self.batch_records),
             "explain_daily" => u64::from(self.explain_daily),
@@ -1786,6 +1804,7 @@ pub const WORKS_RANGES: &[(&str, u64, u64)] = &[
     ("max_daily_tokens", 0, 1_000_000_000),
     ("max_monthly_tokens", 0, 1_000_000_000),
     ("max_parallel", 1, 4),
+    ("preprocess_parallel", 1, 8),
     ("call_timeout_s", 10, 3600),
     ("batch_records", 1, 50),
     ("explain_daily", 0, 1000),
@@ -1915,6 +1934,10 @@ impl Default for UpdateSection {
 }
 
 impl UpdateSection {
+    /// Допустимые `start_timeout_s`, с: проверка конфигурации и запасной срок доводки в
+    /// `service uninstall` (`service::systemd::recovery_wait_limit`, M8.10 §9.3).
+    pub const START_TIMEOUT_S: std::ops::RangeInclusive<u64> = 60..=7200;
+
     fn validate(&self) -> Result<(), ConfigError> {
         let bad = |key: &str, message: &str| ConfigError::Invalid {
             key: format!("update.{key}"),
@@ -1949,8 +1972,15 @@ impl UpdateSection {
         if !(1..=168).contains(&self.interval_hours) {
             return Err(bad("interval_hours", "от 1 до 168"));
         }
-        if !(60..=7200).contains(&self.start_timeout_s) {
-            return Err(bad("start_timeout_s", "от 60 до 7200"));
+        if !Self::START_TIMEOUT_S.contains(&self.start_timeout_s) {
+            return Err(bad(
+                "start_timeout_s",
+                &format!(
+                    "от {} до {}",
+                    Self::START_TIMEOUT_S.start(),
+                    Self::START_TIMEOUT_S.end()
+                ),
+            ));
         }
         Ok(())
     }
@@ -3883,6 +3913,46 @@ master_key = \"x\"
         assert!(e.contains("works.nightly"), "{e}");
     }
 
+    /// M8.10 §3.2: `[works] preprocess_parallel` — 1..=8, по умолчанию 2 (нет ключа в файле —
+    /// тоже 2: старый файл конфигурации); 0 и 9 — ошибка с именем ключа.
+    #[test]
+    fn preprocess_parallel_range_default() {
+        let w = load(None, &[], &Default::default()).unwrap().works;
+        assert_eq!(w.preprocess_parallel, 2);
+        assert_eq!(w.number("preprocess_parallel"), Some(2));
+        let f = write_in_target(
+            "works_no_preprocess_parallel.toml",
+            "[works]\nmax_parallel = 2\n",
+        );
+        let w = load(Some(&f), &[], &Default::default()).unwrap().works;
+        assert_eq!((w.max_parallel, w.preprocess_parallel), (2, 2));
+        for v in ["0", "9"] {
+            let e = load(
+                None,
+                &[env("ZAM_WORKS__PREPROCESS_PARALLEL", v)],
+                &Default::default(),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(e.contains("works.preprocess_parallel"), "{v}: {e}");
+            assert!(e.contains("от 1 до 8"), "{v}: {e}");
+        }
+        for v in ["1", "8"] {
+            let w = load(
+                None,
+                &[env("ZAM_WORKS__PREPROCESS_PARALLEL", v)],
+                &Default::default(),
+            )
+            .unwrap()
+            .works;
+            assert_eq!(w.preprocess_parallel.to_string(), v);
+        }
+        assert!(
+            WORKS_RANGES.contains(&("preprocess_parallel", 1, 8)),
+            "строка диапазона — одна у файла и у настроек сервера WebUI"
+        );
+    }
+
     #[test]
     fn export_section_defaults_and_ranges() {
         let e = load(None, &[], &Default::default()).unwrap().export;
@@ -4218,7 +4288,8 @@ master_key = \"x\"
             (2, 200, 2048)
         );
         assert_eq!(d.timeout_ms, 600_000);
-        assert_eq!((d.preview_workers, d.preview_cache_mb), (1, 1024));
+        // M8.10 §6: второй процесс превью — интерактивным превью при импорте
+        assert_eq!((d.preview_workers, d.preview_cache_mb), (2, 1024));
         assert_eq!(d.limits(), zam_docs::Limits::default());
         // 3 × 100 МиБ + 64 МиБ = 364 МиБ > 256
         let e = load(

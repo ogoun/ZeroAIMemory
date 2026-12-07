@@ -254,7 +254,10 @@ fn list_parses_github_json() {
         format!("/repos/{REPO}/releases/tags/v0.0.34")
     );
     match releases::by_tag(&api, REPO, &v("0.0.99")) {
-        Err(ReleasesError::Http(m)) => assert!(m.contains("404"), "{m}"),
+        Err(e @ ReleasesError::NoRelease { .. }) => assert_eq!(
+            e.to_string(),
+            "выпуска v0.0.99 на GitHub нет (код 404) — проверьте версию и [update] repo"
+        ),
         other => panic!("ожидалась ошибка 404: {other:?}"),
     }
     // не 2xx (5xx — после трёх повторов)
@@ -265,7 +268,7 @@ fn list_parses_github_json() {
     }));
     let before = gh.count();
     match releases::list(&api, REPO, None) {
-        Err(ReleasesError::Http(m)) => assert!(m.contains("500"), "{m}"),
+        Err(ReleasesError::Status { code: 500, text }) => assert_eq!(text, "Server Error"),
         other => panic!("ожидалась ошибка 500: {other:?}"),
     }
     assert_eq!(gh.count() - before, 4, "запрос и три повтора");
@@ -344,6 +347,7 @@ async fn check_now_lists_and_uses_etag() {
             "checked_at",
             "enabled",
             "error",
+            "newer_missing",
             "newer_without_asset",
             "next_at"
         ]
@@ -561,7 +565,7 @@ fn list_retries_transient_failures() {
         gh.push_reply(status_reply(s, &[]));
         assert!(matches!(
             releases::list(&api, REPO, None),
-            Err(ReleasesError::Http(_))
+            Err(ReleasesError::Status { code, .. }) if code == s
         ));
     }
     assert_eq!(gh.count(), 12);
@@ -572,7 +576,7 @@ fn list_retries_transient_failures() {
     };
     assert!(matches!(
         releases::list(&closed, REPO, None),
-        Err(ReleasesError::Http(_))
+        Err(ReleasesError::Net(_))
     ));
 }
 
@@ -610,10 +614,97 @@ fn list_round_capped() {
         Duration::from_secs(2),
     );
     let took = t.elapsed();
-    assert!(matches!(r, Err(ReleasesError::Http(_))), "{r:?}");
+    assert!(matches!(r, Err(ReleasesError::Net(_))), "{r:?}");
     assert!(took < Duration::from_secs(10), "{took:?}");
     assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 1);
     hold.join().unwrap();
+}
+
+/// M8.10 §11, D03: сброс лимита GitHub дальше часа от ответа (`x-ratelimit-reset` через 5 ч —
+/// зеркало с неверными часами) ждётся не дольше часа: время в ошибке — через час, до него
+/// проверки в сеть не ходят, после — ходят.
+#[tokio::test]
+async fn rate_reset_capped_to_hour() {
+    fast_retries();
+    let gh = FakeGithub::start();
+    gh.set_releases(vec![
+        FakeRelease::new("v0.0.34-m9")
+            .bundle(PLATFORM, "cpu", "zip")
+            .with_sums(),
+    ]);
+    let checker = UpdateChecker::new(&cfg(&gh), v(CUR), PLATFORM, "cpu");
+    gh.rate_limit(403, at(5 * 3600).as_second());
+    let limited = {
+        let _clock = freeze_now(t0());
+        checker.check_now().await.unwrap()
+    };
+    let e = limited.error.expect("ошибка лимита");
+    assert!(
+        e.contains("2026-12-03 11:00 UTC"),
+        "через час, а не через 5 ч: {e}"
+    );
+    // до часа — без запроса (следующая попытка — не раньше чем через 60 с)
+    {
+        let _clock = freeze_now(at(3500));
+        checker.check_now().await.unwrap();
+    }
+    assert_eq!(gh.count(), 1);
+    gh.set_override(None);
+    let after = {
+        let _clock = freeze_now(at(3600));
+        checker.check_now().await.unwrap()
+    };
+    assert_eq!((gh.count(), after.error), (2, None));
+}
+
+/// M8.10 §11, D03: прокси из окружения (`HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`) — мёртвый порт;
+/// запрос к API на петле идёт мимо него (`zam-server update check`, процесс: окружение — только
+/// его).
+#[test]
+fn check_bypasses_dead_https_proxy() {
+    let gh = FakeGithub::start();
+    gh.set_releases(vec![
+        FakeRelease::new("v0.0.34-m9")
+            .bundle(PLATFORM, "cpu", "zip")
+            .with_sums(),
+    ]);
+    let dir = common::tmp("update-dead-proxy");
+    let conf = dir.join("config.toml");
+    std::fs::write(
+        &conf,
+        format!(
+            "data_dir = '{}'\n\n[update]\napi_url = \"{}\"\n",
+            dir.join("data").display(),
+            gh.api_url()
+        ),
+    )
+    .unwrap();
+    let dead = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        format!("http://{}", l.local_addr().unwrap())
+    };
+    let mut c = common::process::command();
+    c.args(["update", "check", "--json", "--config"])
+        .arg(&conf)
+        .env(TEST_VERSION_ENV, CUR);
+    for k in [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ] {
+        c.env(k, &dead);
+    }
+    for k in ["NO_PROXY", "no_proxy"] {
+        c.env_remove(k);
+    }
+    let o = c.output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let j: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(j["available"]["version"], "0.0.34-m9", "{j}");
+    assert_eq!(gh.count(), 1);
 }
 
 /// Проверка по кнопке не чаще раза в 60 с (`CheckError::TooSoon`, в API — 429); выключенная
@@ -629,12 +720,13 @@ async fn check_now_too_soon() {
         // выпуск без комплекта платформы — строка «вышла X, комплекта нет»
         assert_eq!(view.available, None);
         assert_eq!(view.newer_without_asset.as_deref(), Some("0.0.34-m9"));
+        assert_eq!(view.newer_missing, Some("no_asset"));
     }
     {
         let _clock = freeze_now(at(59));
         assert!(matches!(
             checker.check_now().await,
-            Err(CheckError::TooSoon)
+            Err(CheckError::TooSoon { .. })
         ));
     }
     assert_eq!(gh.count(), 1);
@@ -674,7 +766,7 @@ async fn own_version_unparsable_is_check_error() {
             .bundle(PLATFORM, "cpu", "zip")
             .with_sums(),
     ]);
-    let checker = UpdateChecker::for_running(&cfg(&gh), "сборка разработчика", PLATFORM, "cpu");
+    let checker = UpdateChecker::for_running(&cfg(&gh), "сборка разработчика", PLATFORM, Ok("cpu"));
     let view = checker.check_now().await.unwrap();
     let e = view.error.expect("ошибка версии");
     assert!(e.contains("сборка разработчика"), "{e}");
@@ -784,7 +876,7 @@ fn cli_update_check_and_version() {
     );
     assert_eq!(o.status.code(), Some(1), "{}", text(&o.stderr));
     assert!(
-        text(&o.stdout).contains("ошибка: GitHub не ответил"),
+        text(&o.stdout).contains("ошибка: нет связи с GitHub: "),
         "{}",
         text(&o.stdout)
     );

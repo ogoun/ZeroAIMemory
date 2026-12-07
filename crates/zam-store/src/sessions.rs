@@ -33,7 +33,7 @@
 //!   ([`add_token_counts`]);
 //! - срок хранения — [`gc_sessions`]: сессии без обращений дольше срока удаляются вместе с
 //!   выданным им, учётом и снимком (воркер обслуживания сервера, раз в сутки, 30 дней).
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use jiff::Timestamp;
 use rusqlite::{OptionalExtension, params};
@@ -305,18 +305,112 @@ pub async fn register_session(db: &Db, s: &SessionTouch) -> Result<bool, StoreEr
     .await
 }
 
-/// Конец сессии (`ended: true` — сейчас, `false` — снять отметку). `false` — сессии нет.
-pub async fn end_session(db: &Db, id: &str, ended: bool) -> Result<bool, StoreError> {
+/// Конец сессии (`PATCH /sessions/{id}`): `ended: true` — отметка конца, если её ещё нет,
+/// `false` — снять отметку. `false` в ответе — сессии нет.
+///
+/// Без `at` — момент «сейчас»: `ended_at = coalesce(ended_at, now)`, `last_seen_at = now`. С `at`
+/// (M8.10 §7 п. 2: момент `SessionEnd` у клиента, отложенная метка `endq-*` дошла позже) —
+/// момент сводится к `[started_at, now]`: `ended_at = coalesce(ended_at, clamp(at))`,
+/// `last_seen_at = max(last_seen_at, clamp(at))` — давно закончившаяся сессия не выглядит
+/// свежей, а время последнего обращения не убывает.
+pub async fn end_session(
+    db: &Db,
+    id: &str,
+    ended: bool,
+    at: Option<Timestamp>,
+) -> Result<bool, StoreError> {
     let id = id.to_string();
     db.write(move |t| {
-        let now = fmt_ts(crate::time::now());
-        let n = t.execute(
+        let now = crate::time::now();
+        let Some((started, seen)) = t
+            .query_row(
+                "SELECT started_at, last_seen_at FROM sessions WHERE id = ?1",
+                [&id],
+                |r| Ok((ts_at(r, 0)?, ts_at(r, 1)?)),
+            )
+            .optional()?
+        else {
+            return Ok(false);
+        };
+        let (end, seen) = match at {
+            None => (now, now),
+            // нижняя граница — не позже «сейчас»: `clamp` требует `min <= max`
+            Some(at) => {
+                let at = at.clamp(started.min(now), now);
+                (at, seen.max(at))
+            }
+        };
+        t.execute(
             "UPDATE sessions SET ended_at = CASE WHEN ?2 THEN coalesce(ended_at, ?3) END,
-                                 last_seen_at = ?3
+                                 last_seen_at = ?4
              WHERE id = ?1",
-            params![id, ended, now],
+            params![id, ended, fmt_ts(end), fmt_ts(seen)],
         )?;
-        Ok(n > 0)
+        Ok(true)
+    })
+    .await
+}
+
+/// Последнее обращение «дерева» каждой сессии `ids` (M8.10 §7 п. 4): `max(last_seen_at)` самой
+/// сессии и всех её потомков по `parent_id` (субагенты и их субагенты, как
+/// [`crate::subagent_snapshots`]; самоссылка и цикл не зацикливают). Сессии, которой нет, в
+/// ответе нет.
+pub async fn tree_last_seen(
+    db: &Db,
+    ids: &[String],
+) -> Result<HashMap<String, Timestamp>, StoreError> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    // `UNION` отбрасывает повторы пар (корень, сессия) — цикл конечен; `parent_id = t.id` берёт
+    // частичный индекс `sessions_parent`
+    let sql = format!(
+        "WITH RECURSIVE tree(root, id) AS (
+           SELECT id, id FROM sessions WHERE id IN ({list})
+           UNION
+           SELECT t.root, s.id FROM sessions s JOIN tree t ON s.parent_id = t.id
+         )
+         SELECT t.root, max(s.last_seen_at)
+         FROM tree t JOIN sessions s ON s.id = t.id
+         GROUP BY t.root",
+        list = crate::questions::in_list(ids.len()),
+    );
+    let ids = ids.to_vec();
+    db.read(move |c| {
+        let mut st = c.prepare(&sql)?;
+        let rows = st.query_map(rusqlite::params_from_iter(ids), |r| {
+            Ok((r.get(0)?, ts_at(r, 1)?))
+        })?;
+        Ok(rows.collect::<Result<HashMap<_, _>, _>>()?)
+    })
+    .await
+}
+
+/// Сессии из `ids`, которые есть в этой базе и принадлежат решению `solution` (M8.10 §7 п. 6:
+/// свидетельство живости клиента принимается только о сессиях пользователя запроса в решении
+/// запроса). Повторы `ids` не мешают; пусто — пустой ответ без обращения к базе.
+pub async fn sessions_in_solution(
+    db: &Db,
+    solution: &str,
+    ids: &[String],
+) -> Result<HashSet<String>, StoreError> {
+    if ids.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let sql = format!(
+        "SELECT id FROM sessions WHERE solution_guid = ?1 AND id IN ({list})",
+        list = (2..ids.len() + 2)
+            .map(|i| format!("?{i}"))
+            .collect::<Vec<_>>()
+            .join(", "),
+    );
+    let mut params: Vec<String> = Vec::with_capacity(ids.len() + 1);
+    params.push(solution.to_string());
+    params.extend(ids.iter().cloned());
+    db.read(move |c| {
+        let mut st = c.prepare(&sql)?;
+        let rows = st.query_map(rusqlite::params_from_iter(params), |r| r.get(0))?;
+        Ok(rows.collect::<Result<HashSet<String>, _>>()?)
     })
     .await
 }

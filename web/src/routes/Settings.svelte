@@ -2,7 +2,9 @@
   // Администрирование → «Настройки»: rules.agent_write — разрешить запись в Rules по токенам
   // rw (агентам); «Шаблон инструкции» (§15.5) — правка блока для CLAUDE.md / AGENTS.md с
   // предпросмотром (`POST /admin/agent-setup/preview`), сбросом к умолчанию и номером версии.
-  // Изменения записываются в аудит (settings.update).
+  // Изменения записываются в аудит (settings.update). M8.10 §17.5 (признак
+  // `preprocess_server_default`): флажок «Справка локальной модели у пользователей по умолчанию»
+  // (`preprocess.default_enabled`) — действует у тех, кто не выбрал сам; без признака его нет.
   //
   // M7.3 (спецификация §6.14, правила А и Д): шаблон — поле на виду, правится на месте; набранное
   // (в поле и в черновиках других агентов и языков) — в стеке проверок ухода: уход по адресу
@@ -19,6 +21,8 @@
     previewTemplate,
     saveTemplate,
     setAgentWrite,
+    setPreprocessDefault,
+    serverFeatures,
     type TemplateAgent,
     type Lang,
     type Settings,
@@ -32,6 +36,9 @@
   let error = $state('');
   let busy = $state(false);
   let saved = $state('');
+  /** Сервер с умолчанием справки локальной модели (`preprocess_server_default`, M8.10 §17.5). */
+  let preServerOk = $state(false);
+  let preSaved = $state('');
 
   function fail(e: unknown) {
     if (e instanceof ApiError && e.status === 401) return onexpired();
@@ -55,6 +62,24 @@
     try {
       settings = await setAgentWrite(on);
       saved = on ? 'Запись в Rules по токенам rw разрешена.' : 'Запись в Rules — только из WebUI.';
+    } catch (err) {
+      fail(err);
+      await load();
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function togglePreDefault(e: Event) {
+    const on = (e.currentTarget as HTMLInputElement).checked;
+    busy = true;
+    error = '';
+    preSaved = '';
+    try {
+      settings = await setPreprocessDefault(on);
+      preSaved = on
+        ? 'Справка локальной модели по умолчанию включена.'
+        : 'Справка локальной модели по умолчанию выключена.';
     } catch (err) {
       fail(err);
       await load();
@@ -187,6 +212,10 @@
   }
 
   load();
+  serverFeatures().then(
+    (f) => (preServerOk = f.includes('preprocess_server_default')),
+    () => (preServerOk = false),
+  );
 </script>
 
 <section class="panel">
@@ -204,6 +233,26 @@
       </span>
     </label>
     {#if saved}<p class="muted" role="status">{saved}</p>{/if}
+    {#if preServerOk && settings.preprocess}
+      <label class="opt pre-default">
+        <input
+          type="checkbox"
+          checked={settings.preprocess.default_enabled}
+          disabled={busy}
+          aria-describedby="pre-default-note"
+          onchange={togglePreDefault}
+        />
+        <span>
+          <strong>Справка локальной модели у пользователей по умолчанию</strong>
+          <code>preprocess.default_enabled</code>
+          <span class="muted small" id="pre-default-note" data-testid="pre-default-note">
+            Действует у тех, кто не выбрал сам. Каждый меняет у себя: <a href={'#/models'}>Локальные модели</a> →
+            «Справка к запросу агента». Без выбранной модели справка не действует.
+          </span>
+        </span>
+      </label>
+      {#if preSaved}<p class="muted" role="status">{preSaved}</p>{/if}
+    {/if}
   {:else if !error}
     <p class="muted">Загрузка…</p>
   {/if}
@@ -264,6 +313,9 @@
   .opt > span {
     display: grid;
     gap: 2px;
+  }
+  .pre-default {
+    margin-top: 16px;
   }
   .small {
     font-size: 12px;

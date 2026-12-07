@@ -1,9 +1,10 @@
 // Копии сервера в WebUI (M7.2, спецификация M7 §5.6): тексты страницы «Администрирование →
 // Копии», блока «Копии» на «Индексе» и плашки `no_recent_backup` над страницами администратора —
 // одно место для правил. Давность — `ageText` (`time.ts`, общее правило WebUI, пре-флайт N17).
+// Кем снята копия — `backupsBy.ts` (только страница «Копии», не стартовый чанк).
 // Модуль без runtime-импортов, кроме `.ts`: его читает `node --test` (`web/test/backups.test.ts`).
 import { ageText, localTime } from './time.ts';
-import type { BackupBy, BackupReport, BackupStatus } from './api';
+import type { BackupReport, BackupStatus } from './api';
 
 /** Опрос страницы «Копии», пока идёт копия (§5.6 п. 2). */
 export const BACKUP_POLL_MS = 3000;
@@ -50,10 +51,6 @@ export function scheduleText(schedule: BackupStatus['schedule'], at: string, now
   const utc = `${m[1].padStart(2, '0')}:${m[2]}`;
   return `ежедневно в ${utc} UTC (${hhmm(new Date(slot).toISOString(), timeZone)} по вашему времени)`;
 }
-
-/** Кто снимает копию — для «идёт с ЧЧ:ММ (…)»; копия перед обновлением сервера — M8.9 §5.3 п. 2. */
-export const byText = (by: BackupBy | undefined): string =>
-  by === 'schedule' ? 'по расписанию' : by === 'update' ? 'перед обновлением' : 'из WebUI';
 
 const BYTES = new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 1 });
 

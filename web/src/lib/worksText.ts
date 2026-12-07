@@ -58,7 +58,8 @@ export function reasonText(reason: string | null | undefined): string {
     case 'model_access_off':
       return 'обращения к модели запрещены на сервере (настройка администратора)';
     case 'no_model':
-      return 'нет подключения модели';
+      // M8.10 §17.6г: модель — у каждой задачи, на вкладке «Локальные модели»
+      return 'модель задачи не выбрана';
     case 'paused':
       return 'исполнитель на паузе';
     case 'blocked':
@@ -103,6 +104,28 @@ export const PAUSE_TITLE: Record<string, string> = {
   vault_changed: 'адрес подключения изменён',
 };
 
+/** Пауза исполнителя: класс, с какого времени, у `vault_changed` — адреса «был → стал»; `model_id`
+ * — её подключение (M8.10; `null` — подключения нет). */
+export interface PauseView {
+  class: string;
+  since: string;
+  from?: string;
+  to?: string;
+  model_id?: string | null;
+}
+
+/** Паузы исполнителя — своя у каждого подключения (M8.10, волна исправлений): `pauses` — все;
+ * сервер без поля знает одну — `pause` настроек или `paused` сводок (`GET /works`,
+ * `GET /works/usage`, `GET /admin/works`). */
+export function pausesOf(v: { pause?: PauseView | null; paused?: PauseView | null; pauses?: PauseView[] | null }): PauseView[] {
+  if (Array.isArray(v.pauses)) return v.pauses;
+  const one = v.pause ?? v.paused;
+  return one ? [one] : [];
+}
+
+/** Что случилось у пауз — одной строкой без повторов (сводка администратора). */
+export const pausesTitle = (ps: PauseView[]): string => [...new Set(ps.map((p) => PAUSE_TITLE[p.class] ?? p.class))].join('; ');
+
 /** Пауза: что делать. */
 export function pauseHint(cls: string): string {
   switch (cls) {
@@ -113,7 +136,7 @@ export function pauseHint(cls: string): string {
     case 'not_found':
       return 'Проверьте имя модели и адрес записи Vault (с /v1, как у поставщика), затем сохраните подключение или проверьте его.';
     case 'blocked':
-      return 'Адрес запрещён настройками сервера: куда можно отправлять данные и адреса машины сервера решает администратор. Когда он разрешит адрес, нажмите «Проверить подключение» — пауза снимется; или подключите другой адрес.';
+      return 'Адрес запрещён настройками сервера: куда можно отправлять данные и адреса машины сервера решает администратор. Когда он разрешит адрес, нажмите «Проверить» у подключения — пауза снимется; или выберите задачам другое подключение.';
     case 'vault':
       return 'Выберите запись личного Vault заново и сохраните подключение.';
     default:
@@ -527,6 +550,8 @@ export const OUTCOME_TEXT: Record<string, string> = {
   limit: 'предел токенов',
   aborted: 'оборвано: остановка сервера или конец окна ночи',
   internal: 'сбой сервера',
+  // M8.10 §3.1: справка препроцессинга не дождалась слота модели — запроса не было
+  busy: 'модель занята',
 };
 
 /** Итог строки журнала: «ok», «ключ не принят (auth, HTTP 401)». */
@@ -537,7 +562,7 @@ export function outcomeText(outcome: string, http: number | null | undefined): s
   return t ? `${t} (${code})` : code;
 }
 
-/** Итог проверки подключения (`POST /works/model/test`; M7.6, решение 169 — `url` и `models`). */
+/** Итог проверки подключения (`POST /models/test`, M8.10; решение 169 — `url` и `models`). */
 export interface TestReply {
   ok: boolean;
   ms: number | null;
@@ -545,6 +570,23 @@ export interface TestReply {
   hint?: string;
   url?: string;
   models?: string[];
+  /** Слотов у сервера модели (M8.10 §3.2, `/props` llama-server); `null` — неизвестно. */
+  total_slots?: number | null;
+}
+
+/** Строка пробы о ёмкости сервера модели (M8.10 §3.2): «Слотов у сервера модели: N.», у одного
+ * слота — совет запустить больше; неизвестно (`null`, старый сервер без поля) — пусто. */
+export function slotsText(n: number | null | undefined): string {
+  if (n == null || !Number.isInteger(n) || n < 1) return '';
+  if (n === 1)
+    return 'У сервера модели один слот: пока идёт ночная работа, справка к запросу будет без модели. Запустите llama-server с -np 2 или больше.';
+  return `Слотов у сервера модели: ${num(n)}.`;
+}
+
+/** Итог пробы и строка о слотах сервера модели ([`slotsText`]) через пробел. */
+export function withSlots(text: string, n: number | null | undefined): string {
+  const slots = slotsText(n);
+  return slots ? `${text} ${slots}` : text;
 }
 
 /** Неудачная проверка подключения — понятной причиной и полным адресом запроса (решение 169):

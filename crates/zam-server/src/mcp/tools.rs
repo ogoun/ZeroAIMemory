@@ -189,9 +189,8 @@ impl ToolName {
                 json!({
                     "query": {"type": "string", "description": "запрос, до 512 символов"},
                     "mode": {"type": "string", "enum": ["brief", "chunks", "notes"]},
-                    "scope": {"type": "object", "description":
-                        "solution, include_knowledge, include_rules, all_solutions, path_prefix, area"},
-                    "filters": {"type": "object", "description": "kinds, status, certainty, insight_kinds (виды insight: gotcha, failure, experiment…), decided_by, file (путь файла)"},
+                    "scope": scope_schema(),
+                    "filters": filters_schema(),
                     "top_k": {"type": "integer", "minimum": 1, "maximum": 100},
                     "budget_tokens": {"type": "integer", "minimum": 1},
                     "expand": {"type": "string", "enum": ["none", "section", "neighbors", "graph"]},
@@ -566,6 +565,44 @@ fn session_id() -> Value {
         "явная сессия учёта и отметок; по умолчанию — X-Zam-Session, с ним не расходится (иначе 400)"})
 }
 
+/// Схема `scope` `memory_search` (M8.10 §17.2): поля с типами — без них модели угадывали тип
+/// (`include_knowledge: "true"`, `solution: true`, имя решения вместо GUID) и получали 400.
+/// `additionalProperties` открыт: REST знает ещё `spaces`, `include_human`.
+///
+/// Только у `memory_search` **[решение исполнителя M8.10]**: прирост `tools/list` ограничен 300
+/// токенами (§17.2), пара схем стоит ≈ 290 (bge-m3), вторая копия у `memory_cache_put` его
+/// удвоила бы; `memory_cache_put` ссылается на `memory_search` описанием, приведение и ошибки с
+/// путём поля у него те же ([`scope_filters`]). Числа — тест `scope_filters_schema_typed`.
+fn scope_schema() -> Value {
+    json!({"type": "object", "properties": {
+        "solution": {"type": "string",
+                     "description": "GUID решения; по умолчанию — текущее, поле не нужно"},
+        "include_knowledge": {"type": "boolean"},
+        "include_rules": {"type": "boolean"},
+        "all_solutions": {"type": "boolean"},
+        "path_prefix": {"type": "string"},
+        "area": {"type": "string"},
+    }})
+}
+
+/// Схема `filters` `memory_search` (M8.10 §17.2): списки — массивы (виды целей, надёжность,
+/// виды insight — перечнями REST, статусы — строки), `decided_by` — `human | agent`, `file` —
+/// путь файла. Перечень без `"type": "string"` — тип задаёт сам перечень (JSON Schema), так
+/// дешевле в `tools/list` ([`scope_schema`]).
+fn filters_schema() -> Value {
+    use crate::api::insights::INSIGHT_KINDS;
+    use crate::api::search::KINDS;
+    let list = |values: &[&str]| json!({"type": "array", "items": {"enum": values}});
+    json!({"type": "object", "properties": {
+        "kinds": list(&KINDS),
+        "status": {"type": "array", "items": {"type": "string"}},
+        "certainty": list(&["axiom", "theorem", "hypothesis"]),
+        "insight_kinds": list(&INSIGHT_KINDS),
+        "decided_by": {"enum": ["human", "agent"]},
+        "file": {"type": "string"},
+    }})
+}
+
 /// Определения инструментов (собираются один раз).
 pub fn definitions() -> &'static [Tool] {
     static DEFS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
@@ -703,10 +740,12 @@ enum Done {
 
 /// Неуспех инструмента — результат `isError: true`.
 enum Fail {
-    /// Ответ REST с ошибкой и подсказка инструмента.
+    /// Ответ REST с ошибкой и подсказка инструмента; `detail` — текст вместо `detail` REST (428
+    /// у `memory_update_entry`, M8.10 §17.1), `_meta` — по-прежнему из ответа.
     Rest {
         reply: Box<Reply>,
         hint: Option<String>,
+        detail: Option<String>,
     },
     /// Отказ самого инструмента с семантикой HTTP (секрет не найден — 404, имя
     /// неоднозначно — 409): тот же вид текста, что у problem REST.
@@ -720,9 +759,10 @@ enum Fail {
 impl Fail {
     fn hint(self, h: impl Into<String>) -> Fail {
         match self {
-            Fail::Rest { reply, .. } => Fail::Rest {
+            Fail::Rest { reply, detail, .. } => Fail::Rest {
                 reply,
                 hint: Some(h.into()),
+                detail,
             },
             f => f,
         }
@@ -825,8 +865,12 @@ fn fail_text(f: &Fail) -> String {
             status.canonical_reason().unwrap_or("Error")
         ),
         Fail::Internal(m) => format!("Внутренняя ошибка MCP: {m}"),
-        Fail::Rest { reply, hint } => {
-            let mut s = problem_text(reply);
+        Fail::Rest {
+            reply,
+            hint,
+            detail,
+        } => {
+            let mut s = problem_text(reply, detail.as_deref());
             if let Some(h) = hint {
                 s.push('\n');
                 s.push_str(h);
@@ -836,7 +880,10 @@ fn fail_text(f: &Fail) -> String {
     }
 }
 
-fn problem_text(reply: &Reply) -> String {
+/// Текст ответа REST с ошибкой: «Ошибка <код> <title>: <detail>» и что делать дальше; `own` —
+/// текст инструмента вместо `detail` REST (M8.10 §17.1). У 428 `detail` REST с заголовком HTTP
+/// (`If-Match`) агенту не выводится — его заменяет подсказка о `rev`/`base_rev`.
+fn problem_text(reply: &Reply, own: Option<&str>) -> String {
     let p = reply.json();
     let status = reply.status;
     let title = p["title"]
@@ -844,7 +891,10 @@ fn problem_text(reply: &Reply) -> String {
         .map(str::to_string)
         .unwrap_or_else(|| status.canonical_reason().unwrap_or("Error").to_string());
     let mut s = format!("Ошибка {} {title}", status.as_u16());
-    match p["detail"].as_str() {
+    let http_only = |d: &str| status == StatusCode::PRECONDITION_REQUIRED && d.contains("If-Match");
+    match own.or_else(|| p["detail"].as_str()) {
+        Some(d) if own.is_some() => s.push_str(&format!(": {d}")),
+        Some(d) if http_only(d) => {}
         Some(d) if !d.is_empty() => s.push_str(&format!(": {d}")),
         _ if p.is_null() && !reply.body.is_empty() => {
             s.push_str(&format!(": {}", truncate(&reply.text(), 500)));
@@ -888,7 +938,8 @@ fn problem_text(reply: &Reply) -> String {
                 ));
             }
         }
-        StatusCode::PRECONDITION_REQUIRED => s.push_str(
+        // свой текст инструмента (`memory_update_entry`) уже называет `rev` и запись
+        StatusCode::PRECONDITION_REQUIRED if own.is_none() => s.push_str(
             "\nНужна текущая ревизия: rev у записи журнала, base_rev у заметки — её даёт \
              memory_read (или карточка memory_search).",
         ),
@@ -952,6 +1003,81 @@ fn opt_int(args: &JsonObject, key: &str) -> Result<Option<i64>, Fail> {
         Some(Value::String(s)) if s.trim().parse::<i64>().is_ok() => Ok(s.trim().parse().ok()),
         Some(_) => Err(Fail::Invalid(format!("{key}: целое число"))),
     }
+}
+
+/// Логические поля `scope` ([`scope_filters`]).
+const SCOPE_BOOLS: [&str; 3] = ["include_knowledge", "include_rules", "all_solutions"];
+/// Поля-списки `filters` и пример значения для текста ошибки ([`scope_filters`]).
+const FILTER_LISTS: [(&str, &str); 4] = [
+    ("kinds", "insight"),
+    ("status", "active"),
+    ("certainty", "theorem"),
+    ("insight_kinds", "gotcha"),
+];
+
+/// `scope` и `filters` `memory_search` и `memory_cache_put` до REST (M8.10 §17.2): логические
+/// поля `scope` — `true | false` или строки `"true" | "false"` (приводятся); поле-список
+/// `filters` строкой — список из одного элемента **[решение исполнителя M8.10]**; иной тип —
+/// [`Fail::Invalid`] с путём поля; `scope.solution` не GUID — подсказка, что поле не нужно;
+/// `null` и неизвестные поля уходят в REST как есть (их проверяет он: ошибка разбора называет
+/// путь поля). Нет поля — `None`.
+fn scope_filters(args: &JsonObject) -> Result<(Option<Value>, Option<Value>), Fail> {
+    let object = |key: &str| -> Result<Option<Map<String, Value>>, Fail> {
+        match args.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::Object(o)) => Ok(Some(o.clone())),
+            Some(_) => Err(Fail::Invalid(format!("{key}: объект {{…}}"))),
+        }
+    };
+    let scope = object("scope")?
+        .map(|mut o| -> Result<Value, Fail> {
+            for k in SCOPE_BOOLS {
+                let v = match o.get(k) {
+                    None | Some(Value::Null | Value::Bool(_)) => continue,
+                    Some(Value::String(s)) if s.trim() == "true" => true,
+                    Some(Value::String(s)) if s.trim() == "false" => false,
+                    Some(_) => {
+                        return Err(Fail::Invalid(format!(
+                            "scope.{k}: ожидается true или false"
+                        )));
+                    }
+                };
+                o.insert(k.into(), Value::Bool(v));
+            }
+            let guid = |v: &Value| {
+                v.as_str()
+                    .is_some_and(|s| s.trim().parse::<zam_core::SolutionGuid>().is_ok())
+            };
+            if o.get("solution").is_some_and(|v| !v.is_null() && !guid(v)) {
+                return Err(Fail::Invalid(
+                    "scope.solution — GUID решения, не имя; текущее решение — без поля".into(),
+                ));
+            }
+            Ok(Value::Object(o))
+        })
+        .transpose()?;
+    let filters = object("filters")?
+        .map(|mut o| -> Result<Value, Fail> {
+            for (k, example) in FILTER_LISTS {
+                let bad = || {
+                    Fail::Invalid(format!(
+                        "filters.{k}: список строк, например [\"{example}\"]"
+                    ))
+                };
+                match o.get(k) {
+                    None | Some(Value::Null) => {}
+                    Some(Value::String(s)) => {
+                        let one = json!([s]);
+                        o.insert(k.into(), one);
+                    }
+                    Some(Value::Array(a)) if a.iter().all(Value::is_string) => {}
+                    Some(_) => return Err(bad()),
+                }
+            }
+            Ok(Value::Object(o))
+        })
+        .transpose()?;
+    Ok((scope, filters))
 }
 
 /// Поля `keys`, заданные в аргументах (без `null`), — тело запроса REST.
@@ -1024,6 +1150,7 @@ async fn call_rest(
         Err(Fail::Rest {
             reply: Box::new(r),
             hint: None,
+            detail: None,
         })
     }
 }
@@ -1050,16 +1177,42 @@ fn done(f: Fmt, reply: &Reply, md: impl FnOnce(&Value) -> String) -> Res {
     })
 }
 
+/// Текст предупреждения ответа для агента: `data_not_carried: decision, experiment` замещения
+/// insight (M8.10 §17.6) — строкой «вид взят из прежней записи; data.decision, data.experiment
+/// не перенесены — передайте их, если они те же» (одно поле — «data.decision не перенесено —
+/// передайте его, если оно то же», правка рецензии T13а, Minor B9); прочие — как есть.
+fn warning_text(x: &Value) -> String {
+    let Some(s) = x.as_str() else {
+        return x.to_string();
+    };
+    match s
+        .strip_prefix(crate::api::insights::DATA_NOT_CARRIED)
+        .and_then(|r| r.strip_prefix(": "))
+    {
+        Some(fields) => {
+            let fields: Vec<String> = fields
+                .split(", ")
+                .filter(|f| !f.is_empty())
+                .map(|f| format!("data.{f}"))
+                .collect();
+            let tail = if fields.len() == 1 {
+                "не перенесено — передайте его, если оно то же"
+            } else {
+                "не перенесены — передайте их, если они те же"
+            };
+            format!("вид взят из прежней записи; {} {tail}", fields.join(", "))
+        }
+        None => s.to_string(),
+    }
+}
+
 /// Строки `> warning: …` по массиву `warnings` ответа.
 fn warnings_md(v: &Value) -> String {
     v["warnings"]
         .as_array()
         .map(|w| {
             w.iter()
-                .map(|x| match x.as_str() {
-                    Some(s) => format!("\n> warning: {s}"),
-                    None => format!("\n> warning: {x}"),
-                })
+                .map(|x| format!("\n> warning: {}", warning_text(x)))
                 .collect()
         })
         .unwrap_or_default()
@@ -1070,11 +1223,7 @@ fn warnings_md(v: &Value) -> String {
 fn warnings_inline(v: &Value) -> String {
     let items: Vec<String> = v["warnings"]
         .as_array()
-        .map(|w| {
-            w.iter()
-                .map(|x| x.as_str().map_or_else(|| x.to_string(), str::to_string))
-                .collect()
-        })
+        .map(|w| w.iter().map(warning_text).collect())
         .unwrap_or_default();
     if items.is_empty() {
         String::new()
@@ -1085,16 +1234,24 @@ fn warnings_inline(v: &Value) -> String {
 
 // ---- инструменты ----
 
+/// `scope` и `filters` после [`scope_filters`] — в тело запроса.
+fn put_scope_filters(body: &mut Map<String, Value>, sf: (Option<Value>, Option<Value>)) {
+    for (k, v) in [("scope", sf.0), ("filters", sf.1)] {
+        if let Some(v) = v {
+            body.insert(k.into(), v);
+        }
+    }
+}
+
 async fn search(rest: &Rest, args: &JsonObject) -> Res {
     req_str(args, "query")?;
     let f = fmt(args)?;
+    let sf = scope_filters(args)?;
     let mut body = pick(
         args,
         &[
             "query",
             "mode",
-            "scope",
-            "filters",
             "top_k",
             "budget_tokens",
             "expand",
@@ -1103,6 +1260,7 @@ async fn search(rest: &Rest, args: &JsonObject) -> Res {
             "skip_seen",
         ],
     );
+    put_scope_filters(&mut body, sf);
     body.insert("format".into(), json!(fmt_str(f)));
     let r = call_rest(
         rest,
@@ -1159,18 +1317,13 @@ async fn cache_put(rest: &Rest, args: &JsonObject) -> Res {
     req_str(args, "query")?;
     req_str(args, "summary")?;
     let f = fmt(args)?;
-    let body = pick(
+    // те же правила `scope` и `filters`, что у `memory_search` (M8.10 §17.2)
+    let sf = scope_filters(args)?;
+    let mut body = pick(
         args,
-        &[
-            "query",
-            "summary",
-            "sources",
-            "promote",
-            "scope",
-            "filters",
-            "include_history",
-        ],
+        &["query", "summary", "sources", "promote", "include_history"],
     );
+    put_scope_filters(&mut body, sf);
     let r = call_rest(
         rest,
         Method::POST,
@@ -1625,6 +1778,17 @@ async fn log(rest: &Rest, args: &mut JsonObject) -> Res {
         "supersedes_rev",
     ];
     let mut body = pick(args, &keys);
+    // `supersedes_id` — ссылкой (`i:<id>`, `e:<id>`, как в подсказке 428) или голым id: REST
+    // принимает только голый (рецензия T13а, Minor 2), как `id` у `memory_update_entry`
+    if let Some(Value::String(s)) = body.get_mut("supersedes_id") {
+        *s = entry_id(s).to_string();
+    }
+    // замещение при записи: 428 REST (метки `‹secret-…›` без `supersedes_rev`) называет
+    // `supersedes_rev` и замещаемую запись, а не `If-Match` (правка рецензии T13а, Important 2)
+    let supersedes = args
+        .get("supersedes_id")
+        .and_then(Value::as_str)
+        .map(entry_ref_arg);
     if report {
         // у отчёта прочие поля REST отклонит 400 (неизвестное поле) — агент увидит причину;
         // `images` (base64 до `reports.mcp_max_bytes`) переносится без копии
@@ -1641,6 +1805,12 @@ async fn log(rest: &Rest, args: &mut JsonObject) -> Res {
         &extra,
     )
     .await
+    .map_err(|e| match &supersedes {
+        Some(r) => match rev_fail_in(e, "supersedes_rev", r) {
+            Ok(f) | Err(f) => f,
+        },
+        None => e,
+    })
     .map_err(|e| if report { report_hint(e) } else { e })?;
     if report {
         // отчёт — для человека: агенту только ссылка (тела и `p:` нет, спецификация §7)
@@ -1745,12 +1915,82 @@ fn report_hint(e: Fail) -> Fail {
     }
 }
 
+/// Действия `memory_update_entry`, у которых REST требует `If-Match` (все идут `PATCH
+/// /entries/{id}`): без `rev` — 428 без запроса (M8.10 §17.1). `supersede` и `retract` не
+/// проверяются: у REST `If-Match` для них необязателен.
+const REV_ACTIONS: [&str; 5] = ["revisit", "certify", "append", "status", "triggers"];
+
+/// Ссылка записи, как её передал агент (`k:<id>`, `i:<id>`, …); голый id и `entry:<id>` —
+/// `e:<id>`.
+fn entry_ref_arg(raw: &str) -> String {
+    let t = raw.trim();
+    match t.split_once(':') {
+        Some((p, _)) if p != "e" && zam_store::is_entry_ref_letter(p) => t.to_string(),
+        _ => format!("e:{}", entry_id(t)),
+    }
+}
+
+/// Текст 428 `memory_update_entry` (M8.10 §17.1): нужен `rev` записи `r` — где его взять и что
+/// сделать. Текущую ревизию в ответ не кладём: защита `If-Match` от потери чужой правки потеряла
+/// бы смысл.
+fn rev_required(r: &str) -> String {
+    rev_required_in("rev", r)
+}
+
+/// Текст 428: нужен параметр `field` — ревизия записи `r` ([`rev_required`]; у `memory_log` с
+/// `supersedes_id` — `supersedes_rev`, правка рецензии T13а, Important 2).
+fn rev_required_in(field: &str, r: &str) -> String {
+    format!(
+        "нужен {field} — номер текущей ревизии {r}: memory_read {r} (поле rev) и повтор с {field}"
+    )
+}
+
+/// Ответ 428 REST с ревизией записи `reference` в параметре `field` (замещение с метками
+/// `‹secret-…›` без ревизии и иные) — текст [`rev_required_in`] вместо `detail` REST (у меток —
+/// хвост о них), `_meta` — из ответа; иная ошибка — `Err` с ней же.
+fn rev_fail_in(e: Fail, field: &str, reference: &str) -> Result<Fail, Fail> {
+    match e {
+        Fail::Rest { reply, .. } if reply.status == StatusCode::PRECONDITION_REQUIRED => {
+            let marks = reply.json()["detail"]
+                .as_str()
+                .is_some_and(|d| d.contains("‹secret-"));
+            let mut detail = rev_required_in(field, reference);
+            if marks {
+                detail.push_str(" (метки ‹secret-…› нового текста — по виду замещаемой записи)");
+            }
+            Ok(Fail::Rest {
+                reply,
+                hint: None,
+                detail: Some(detail),
+            })
+        }
+        e => Err(e),
+    }
+}
+
+/// Ошибка правки записи: ответ 428 REST — [`rev_fail_in`] с `rev`; прочие — с подсказкой о
+/// ревизии, как раньше.
+fn rev_fail(e: Fail, reference: &str) -> Fail {
+    rev_fail_in(e, "rev", reference).unwrap_or_else(|e| {
+        e.hint("Ревизию записи (rev) даёт memory_read её id или карточка memory_search.")
+    })
+}
+
 async fn update_entry(rest: &Rest, args: &JsonObject) -> Res {
     let f = fmt(args)?;
-    let raw_id = entry_id(req_str(args, "id")?);
+    let raw_ref = req_str(args, "id")?;
+    let reference = entry_ref_arg(raw_ref);
+    let raw_id = entry_id(raw_ref);
     let id = enc(raw_id);
     let action = req_str(args, "action")?;
     let rev = opt_int(args, "rev")?;
+    // без `rev` такая правка заведомо не пройдёт: запрос не уходит (M8.10 §17.1)
+    if rev.is_none() && REV_ACTIONS.contains(&action) {
+        return Err(Fail::Problem {
+            status: StatusCode::PRECONDITION_REQUIRED,
+            detail: rev_required(&reference),
+        });
+    }
     let extra: Vec<(HeaderName, String)> = rev.map(if_match).into_iter().collect();
     let entry = format!("/api/v1/entries/{id}");
     let (method, uri, body) = match action {
@@ -1971,9 +2211,7 @@ async fn update_entry(rest: &Rest, args: &JsonObject) -> Res {
     };
     let r = call_rest(rest, method, &uri, Some(&Value::Object(body)), &extra)
         .await
-        .map_err(|e| {
-            e.hint("Ревизию записи (rev) даёт memory_read её id или карточка memory_search.")
-        })?;
+        .map_err(|e| rev_fail(e, &reference))?;
     done(f, &r, |v| changed_line(action, v))
 }
 
@@ -3180,6 +3418,158 @@ mod tests {
         // решение M5.7 — прежняя строка со значением статуса
         let v = json!({"entry": {"id": "01C", "status": "accepted"}, "task": {"id": "01T"}});
         assert_eq!(idea_outcome(&v), "Идея w:01C: accepted → задача k:01T");
+    }
+
+    /// M8.10 §17.2: `scope` и `filters` `memory_search` — поля с типами (перечни — из REST),
+    /// `additionalProperties` открыт; у `memory_cache_put` — прежняя ссылка на `memory_search`
+    /// **[решение исполнителя M8.10]**; прирост `tools/list` против прежних описаний — не больше
+    /// 300 токенов (`count_tokens`: bge-m3 — 102 → 394, оценка без модели — 102 → 357).
+    #[test]
+    fn scope_filters_schema_typed() {
+        let search = ToolName::Search.schema();
+        let p = &search["properties"];
+        assert_eq!(p["scope"], scope_schema());
+        assert_eq!(p["filters"], filters_schema());
+        let s = &p["scope"]["properties"];
+        for k in SCOPE_BOOLS {
+            assert_eq!(s[k]["type"], "boolean", "{k}");
+        }
+        for k in ["solution", "path_prefix", "area"] {
+            assert_eq!(s[k]["type"], "string", "{k}");
+        }
+        assert_eq!(
+            s["solution"]["description"],
+            "GUID решения; по умолчанию — текущее, поле не нужно"
+        );
+        let f = &p["filters"]["properties"];
+        for k in ["kinds", "status", "certainty", "insight_kinds"] {
+            assert_eq!(f[k]["type"], "array", "{k}");
+        }
+        assert_eq!(
+            f["kinds"]["items"]["enum"],
+            json!(crate::api::search::KINDS)
+        );
+        assert_eq!(
+            f["insight_kinds"]["items"]["enum"],
+            json!(crate::api::insights::INSIGHT_KINDS)
+        );
+        assert_eq!(
+            f["certainty"]["items"]["enum"],
+            json!(["axiom", "theorem", "hypothesis"])
+        );
+        assert_eq!(f["status"]["items"]["type"], "string");
+        assert_eq!(f["decided_by"]["enum"], json!(["human", "agent"]));
+        assert_eq!(f["file"]["type"], "string");
+        for k in ["scope", "filters"] {
+            assert_eq!(p[k]["type"], "object", "{k}");
+            assert!(p[k].get("additionalProperties").is_none(), "{k}");
+        }
+        // прирост `tools/list`: прежние описания полей против схем
+        let before = json!({
+            "scope": {"type": "object", "description":
+                "solution, include_knowledge, include_rules, all_solutions, path_prefix, area"},
+            "filters": {"type": "object", "description":
+                "kinds, status, certainty, insight_kinds (виды insight: gotcha, failure, \
+                 experiment…), decided_by, file (путь файла)"},
+        });
+        let after = json!({"scope": p["scope"], "filters": p["filters"]});
+        let n = |v: &Value| zam_store::count_tokens(&v.to_string());
+        let grow = n(&after).saturating_sub(n(&before));
+        assert!(grow <= 300, "прирост tools/list {grow} токенов");
+        let put = ToolName::CachePut.schema();
+        for k in ["scope", "filters"] {
+            assert_eq!(
+                put["properties"][k],
+                json!({"type": "object", "description": "как у memory_search"}),
+                "{k}"
+            );
+        }
+    }
+
+    /// Текст ошибки аргументов [`scope_filters`].
+    fn sf_err(args: Value) -> String {
+        let Value::Object(o) = args else {
+            unreachable!()
+        };
+        match scope_filters(&o) {
+            Err(Fail::Invalid(m)) => m,
+            Err(_) => panic!("не Fail::Invalid"),
+            Ok(v) => panic!("принято: {v:?}"),
+        }
+    }
+
+    /// M8.10 §17.2: приведение `"true" | "false"` и строки-списка, ошибки с путём поля,
+    /// неизвестные поля и `null` — как есть.
+    #[test]
+    fn scope_filters_coerce_and_name_field() {
+        let Value::Object(o) = json!({
+            "scope": {"include_knowledge": "true", "include_rules": " false ", "all_solutions": true,
+                      "spaces": ["knowledge"], "area": null, "solution": G},
+            "filters": {"kinds": "insight", "status": ["active"], "certainty": null,
+                        "decided_by": "human", "extra": 1},
+        }) else {
+            unreachable!()
+        };
+        let (scope, filters) = scope_filters(&o).unwrap_or_else(|_| panic!("отказ"));
+        assert_eq!(
+            scope,
+            Some(
+                json!({"include_knowledge": true, "include_rules": false, "all_solutions": true,
+                        "spaces": ["knowledge"], "area": null, "solution": G})
+            )
+        );
+        assert_eq!(
+            filters,
+            Some(
+                json!({"kinds": ["insight"], "status": ["active"], "certainty": null,
+                        "decided_by": "human", "extra": 1})
+            )
+        );
+        assert!(matches!(
+            scope_filters(&JsonObject::new()),
+            Ok((None, None))
+        ));
+        assert_eq!(
+            sf_err(json!({"scope": {"include_knowledge": "yes"}})),
+            "scope.include_knowledge: ожидается true или false"
+        );
+        assert_eq!(
+            sf_err(json!({"scope": {"all_solutions": 1}})),
+            "scope.all_solutions: ожидается true или false"
+        );
+        assert_eq!(
+            sf_err(json!({"filters": {"kinds": [1]}})),
+            "filters.kinds: список строк, например [\"insight\"]"
+        );
+        assert_eq!(
+            sf_err(json!({"filters": {"certainty": {"a": 1}}})),
+            "filters.certainty: список строк, например [\"theorem\"]"
+        );
+        for solution in [json!("TheLes"), json!(true)] {
+            assert_eq!(
+                sf_err(json!({"scope": {"solution": solution}})),
+                "scope.solution — GUID решения, не имя; текущее решение — без поля"
+            );
+        }
+        assert_eq!(sf_err(json!({"scope": "все"})), "scope: объект {…}");
+    }
+
+    /// Решение для [`scope_filters_coerce_and_name_field`].
+    const G: &str = "0192f1c4-7a1e-7c3b-9a55-2b1f6f0d9e77";
+
+    /// M8.10 §17.1: ссылка в тексте 428 — как её передал агент; голый id и `entry:` — `e:`.
+    #[test]
+    fn rev_required_names_ref() {
+        assert_eq!(entry_ref_arg("i:01ABC"), "i:01ABC");
+        assert_eq!(entry_ref_arg(" k:01ABC "), "k:01ABC");
+        assert_eq!(entry_ref_arg("01ABC"), "e:01ABC");
+        assert_eq!(entry_ref_arg("entry:01ABC"), "e:01ABC");
+        assert_eq!(entry_ref_arg("e:01ABC"), "e:01ABC");
+        assert_eq!(
+            rev_required("i:01ABC"),
+            "нужен rev — номер текущей ревизии i:01ABC: memory_read i:01ABC (поле rev) и повтор \
+             с rev"
+        );
     }
 
     #[test]

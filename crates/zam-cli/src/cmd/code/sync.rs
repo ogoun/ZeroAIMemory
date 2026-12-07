@@ -228,7 +228,7 @@ impl SyncLock {
     pub fn acquire(root: &Path) -> Result<Option<SyncLock>, CliError> {
         let dir = cache_dir(root);
         let path = dir.join("code-sync.lock");
-        std::fs::create_dir_all(&dir)
+        crate::cmd::hook::cache::create_cache_dir(&dir)
             .map_err(|e| CliError::config(format!("{}: {e}", dir.display())))?;
         let mut o = std::fs::OpenOptions::new();
         o.read(true).write(true).create(true).truncate(false);

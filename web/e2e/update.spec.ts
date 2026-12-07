@@ -5,10 +5,10 @@
 // `/health`). Состояния, которых настоящий сервер e2e дать не может (доступная версия, текст
 // выпуска, подтверждение, ход задачи с опросом раз в 3 с, «сервер перезапускается…», сервер
 // недоступен при открытии страницы, повисший опрос, подсказка после 20 мин недоступности (часы
-// страницы — `page.clock`), итог с именем копии, отметки в меню и шапке, отказы 409 и 429), — подменой
-// ответов `page.route` (`update-fixtures.ts`,
-// решение контроллера задачи 7). Копия перед обновлением на «Копиях» — подписью «перед
-// обновлением».
+// страницы — `page.clock`), итог с именем копии, отметки в меню и шапке, отказы 409 и 429), —
+// подменой ответов `page.route` (`update-fixtures.ts`, решение контроллера задачи 7). Копия перед
+// обновлением на «Копиях» — подписью «перед обновлением». M8.10 §11: уход со страницы
+// останавливает опрос и многоточие ячеек клиентов (D64), сбой связи — по-русски (D62).
 import { expect, test, type Page } from '@playwright/test';
 import { sectionItem } from './nav';
 import { ADMIN_STATE } from './session';
@@ -304,6 +304,17 @@ test('update_no_button_mode_with_release', async ({ page }) => {
   expect(problems, problems.join('\n')).toEqual([]);
 });
 
+test('update_release_without_sums', async ({ page }) => {
+  // M8.10 §11, D06: архив своей платформы в выпуске есть, SHA256SUMS нет — своя строка
+  const problems = watch(page);
+  await routeUpdate(page, () => fixView({ newer_without_asset: '0.1.0', newer_missing: 'no_sums' }));
+  await open(page, '#/admin/update');
+  await expect(page.getByTestId('update-without-asset')).toHaveText(
+    'Вышла 0.1.0: в выпуске нет SHA256SUMS — обновление кнопкой невозможно.',
+  );
+  expect(problems, problems.join('\n')).toEqual([]);
+});
+
 test('update_menu_badge', async ({ page }) => {
   // отметка пункта «Обновление» (§7): оболочка спрашивает `GET /admin/update` один раз при
   // загрузке; проверка на странице без новой версии снимает отметку (общее состояние)
@@ -441,5 +452,95 @@ test('backups_by_update_label', async ({ page }) => {
   });
   await open(page, '#/admin/backups');
   await expect(page.getByTestId('backup-running')).toContainText(/Копия идёт с \d\d:\d\d \(перед обновлением\)/);
+  expect(problems, problems.join('\n')).toEqual([]);
+});
+
+test('leaving_page_stops_polling', async ({ page }) => {
+  // M8.10 §11, D64: опрос `GET /admin/update` раз в 3 с идёт, пока задача не итоговая; уход со
+  // страницы переходом по меню (без перезагрузки) его останавливает: ни таймер, ни возврат на
+  // вкладку (`visibilitychange`) новых запросов не дают. Часы страницы — `page.clock`
+  const problems = watch(page);
+  await page.clock.install();
+  const gets = await routeUpdate(page, () => fixView({ job: fixJob('installing') }));
+  await open(page, '#/admin/update');
+  const job = page.getByTestId('update-job');
+  await expect(job).toBeVisible();
+  // на странице опрос идёт: через 3 с — следующий запрос
+  let n = gets();
+  await page.clock.fastForward(3_100);
+  await expect.poll(gets, { timeout: 8_000 }).toBeGreaterThan(n);
+  await subnav(page).getByRole('link', { name: 'Копии' }).click();
+  await expect(page).toHaveURL(/#\/admin\/backups$/);
+  await expect(page.getByRole('heading', { name: 'Копии', exact: true })).toBeVisible();
+  await expect(job).toHaveCount(0);
+  // запрос, ушедший до перехода, успевает дойти до подмены: ждём затишья счётчика (за 300 мс
+  // новых запросов нет), а не фиксированную паузу
+  await expect
+    .poll(async () => {
+      const a = gets();
+      await page.waitForTimeout(300);
+      return gets() - a;
+    })
+    .toBe(0);
+  n = gets();
+  await page.clock.fastForward(10_000);
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+  await page.clock.fastForward(10_000);
+  await page.waitForTimeout(1_000);
+  expect(gets(), 'опрос после ухода со страницы').toBe(n);
+  expect(problems, problems.join('\n')).toEqual([]);
+});
+
+test('cell_ellipsis_has_title', async ({ page }) => {
+  // M8.10 §11, D64: длинные имя машины, версия и платформа клиента (чужие значения заголовков)
+  // обрезаются многоточием — текст шире ячейки (`scrollWidth > clientWidth`, `text-overflow:
+  // ellipsis`), полное значение — в `title` ячейки; короткие — целиком
+  const problems = watch(page);
+  const long = (head: string) => `${head}-${'x'.repeat(120)}`;
+  const cut = { machine: long('e2e-machine'), version: long('0.0.1-e2e'), platform: long('linux-x64'), last_seen: ago(1) };
+  const short = { machine: 'e2e-short', version: FIX_CURRENT, platform: 'linux-x64', last_seen: ago(2) };
+  await routeUpdate(page, () => fixView({ clients: [cut, short] }));
+  await open(page, '#/admin/update');
+  const cells = (machine: string) => page.locator(`tr[data-client="${machine}"]`).getByRole('cell');
+  await expect(cells(cut.machine)).toHaveCount(4);
+  for (const [i, v] of [cut.machine, cut.version, cut.platform].entries()) {
+    const cell = cells(cut.machine).nth(i);
+    await expect(cell).toHaveAttribute('title', v);
+    const clip = cell.locator('.clip');
+    await expect(clip).toHaveText(v);
+    expect(await clip.evaluate((e) => getComputedStyle(e).textOverflow), v).toBe('ellipsis');
+    expect(await clip.evaluate((e) => e.scrollWidth > e.clientWidth), `${v}: обрезано многоточием`).toBe(true);
+  }
+  for (const [i, v] of [short.machine, short.version, short.platform].entries()) {
+    const cell = cells(short.machine).nth(i);
+    await expect(cell).toHaveAttribute('title', v);
+    expect(await cell.locator('.clip').evaluate((e) => e.scrollWidth > e.clientWidth), `${v}: целиком`).toBe(false);
+  }
+  expect(problems, problems.join('\n')).toEqual([]);
+});
+
+test('network_error_text_russian', async ({ page }) => {
+  // M8.10 §11, D62 (e2e текстов): запрос не дошёл до сервера — «Нет связи с сервером», а не
+  // «Failed to fetch» браузера, на всех страницах (`errorText` и `messageOf`): строка «Проверить
+  // сейчас» на «Обновлении», ошибка загрузки «Копий» и поиск оболочки — он есть на каждой
+  // странице
+  const problems = watch(page);
+  await routeUpdate(page, () => fixView());
+  await page.route(/\/api\/v1\/admin\/update\/check$/, (r) => r.abort('connectionrefused'));
+  await open(page, '#/admin/update');
+  await expect(page.getByTestId('update-available')).toBeVisible();
+  await page.getByRole('button', { name: 'Проверить сейчас' }).click();
+  await expect(page.getByTestId('update-check-msg')).toHaveText('Нет связи с сервером');
+
+  await page.route(/\/api\/v1\/admin\/backups$/, (r) => r.abort('connectionrefused'));
+  await subnav(page).getByRole('link', { name: 'Копии' }).click();
+  await expect(page.locator('.backups-page').getByRole('alert')).toHaveText('Не удалось получить копии: Нет связи с сервером');
+
+  await page.route(/\/api\/v1\/search$/, (r) => r.abort('connectionrefused'));
+  await page.getByRole('button', { name: 'Поиск', exact: true }).click();
+  const box = page.getByRole('combobox', { name: 'Поиск по заметкам' });
+  await box.fill('связь');
+  const search = page.getByRole('dialog').filter({ has: box });
+  await expect(search.getByRole('alert')).toHaveText('Нет связи с сервером');
   expect(problems, problems.join('\n')).toEqual([]);
 });

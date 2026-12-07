@@ -3,12 +3,17 @@
 //! модель» и ночная часть сервера.
 //!
 //! - [`settings`] — настройки пользователя `works.*` и действующий режим вида;
+//! - [`models`] — локальные модели пользователя (M8.10 §17.6г): список подключений, модель у
+//!   каждой задачи (справка и виды работ), перенос прежних `works.model`, `preprocess.model`;
 //! - [`schedule`] — «пора ли» ночи на окне с часовым поясом;
 //! - [`night`] — ночной исполнитель [`NightRunner`] и контекст ночи [`NightCtx`];
 //! - [`queue`] — очередь работ (постановка ночи, снятие при смене режима, возврат при старте);
 //! - [`egress`], [`model`], [`conn`], [`exec`], [`pause`] — клиент подключённой модели (задача 2):
 //!   адреса и данные наружу, протокол, подключение и проверка, выполнение пакета, пауза и аудит;
-//!   [`anthropic`] — родной протокол Anthropic Messages (M7.6 §9.2) поверх того же клиента.
+//!   [`anthropic`] — родной протокол Anthropic Messages (M7.6 §9.2) поверх того же клиента;
+//!   [`slots`] — слоты обращений к модели: фоновая и интерактивная полосы, реестр идущих
+//!   обращений по конечной точке (M8.10 §3.1); [`props`] — ёмкость сервера модели (`total_slots`
+//!   из `/props`, M8.10 §3.1).
 //! - [`kinds`], [`package`] — виды работ (сборщик, инструкция, схема, проверка элемента) и
 //!   построитель пакета с общей проверкой текста итога (задача 3).
 //! - [`probes`] — вид `probes`: сборщик кандидатов по слоям, инструкция, проверка пробного
@@ -29,15 +34,18 @@ pub mod exec;
 pub mod explain;
 pub mod kinds;
 pub mod model;
+pub mod models;
 pub mod night;
 pub mod package;
 pub mod pause;
 pub mod probes;
+pub mod props;
 pub mod queue;
 pub mod rules;
 pub mod schedule;
 pub mod server_settings;
 pub mod settings;
+pub mod slots;
 pub mod tidy;
 
 pub use night::{NightCtx, NightRunner, Stopping};

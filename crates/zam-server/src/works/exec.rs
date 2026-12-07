@@ -15,11 +15,18 @@
 //!   `CallError::json`, затем в `result.json_errors` работы.
 //! - **Выполнение** ([`run_payload`]): окно ночи, «стоп до следующей ночи» по строкам журнала
 //!   **своего** запуска ([`RunKey`], столбец `work_calls.run`; решение координатора 77), второй
-//!   скан, подключение ([`super::conn::prepare`]), затем на **каждое** обращение: действующий
-//!   режим вида и пауза (иначе `blocked` без запроса), пределы суток и месяца, слот сервера
-//!   (`max_parallel`; у пользователя — одно обращение, замок на весь пакет), аудит
-//!   `works.model.key_use` раз на запуск, вызов в отдельном потоке, строка журнала; повторы
+//!   скан, подключение задачи вида ([`super::conn::prepare`]; M8.10 §17.6г — модель, назначенная
+//!   задаче вида, в момент вызова), затем на **каждое** обращение: действующий
+//!   режим вида и пауза (иначе `blocked` без запроса), пределы суток и месяца, слот фоновой
+//!   полосы (`max_parallel`; у пользователя — одно обращение, замок на весь пакет), аудит
+//!   `works.model.key_use {vault, host, model_id}` раз на запуск, вызов в отдельном потоке,
+//!   строка журнала; повторы
 //!   `rate`, `unavailable` и `timeout`, пауза `auth`/`not_found` ([`super::pause`]).
+//! - **Слоты** ([`super::slots`], M8.10 §3.1): фоновая полоса (`max_parallel`) — ночь, ручной
+//!   запуск, «Объяснить», проверка подключения работ; интерактивная (`preprocess_parallel`) —
+//!   справка препроцессинга запроса и проверка его подключения; реестр идущих обращений по
+//!   конечной точке ([`PointKey`]) — у обращений обеих полос: слот — [`slot`], [`slot_in`],
+//!   запись в реестре — [`call`], [`call_in`].
 //! - **Срок ответа** (M8.9 T11, решение владельца: результат не теряется из-за срока): первый
 //!   `timeout` обращения — строка `timeout`, аудит `works.model.timeout_retry` и сразу один повтор
 //!   с удвоенным сроком ([`timeout_retry`], не больше [`TIMEOUT_RETRY_MAX`]); следующий срок подряд
@@ -37,8 +44,7 @@
 //! Поток вызова получает только данные запроса (подключение, маршрут, ключ, беседу) — ни `Db`, ни
 //! `AppState` (решение координатора 56); остановка — `ctx.stopping()`/`ctx.stopped()`.
 
-use std::collections::{BTreeSet, HashMap};
-use std::sync::{Arc, Mutex};
+use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 use jiff::{SignedDuration, Timestamp, civil};
@@ -52,6 +58,7 @@ use super::model::{self, CallClass, CallError, ChatMessage, ModelConn, ModelRepl
 use super::night::NightCtx;
 use super::pause;
 use super::settings::{self, UserWorks};
+use super::slots::{Lane, ModelSlot, PointGuard, PointKey};
 use crate::config::{WorksMode, WorksSection};
 
 /// Разделитель элементов пользовательского сообщения.
@@ -494,98 +501,6 @@ pub struct ModelOutcome {
     pub dropped: Vec<usize>,
 }
 
-/// Слоты обращений к модели (§6.2 п. 7): не больше `max_parallel` на сервер, у пользователя —
-/// одно (замок держится всё выполнение пакета или проверку подключения).
-/// Предел меняет администратор без перезапуска ([`CallSlots::resize`], M7.6 §9.9): рост —
-/// новые разрешения сразу, снижение — свободные изымаются сразу, занятые — когда их вернут
-/// идущие обращения (долг [`SlotsCap::debt`]).
-pub struct CallSlots {
-    server: Arc<tokio::sync::Semaphore>,
-    cap: Arc<Mutex<SlotsCap>>,
-    users: Mutex<HashMap<Id, Arc<tokio::sync::Mutex<()>>>>,
-}
-
-/// Действующий предел слотов сервера и долг снижения.
-#[derive(Debug, Default)]
-struct SlotsCap {
-    /// Предел `max_parallel`.
-    cap: usize,
-    /// Разрешений ещё изъять: были заняты, когда предел снизили.
-    debt: usize,
-}
-
-/// Слот обращения к модели ([`slot`]): возврат разрешения — с учётом долга снижения предела.
-pub(crate) struct ModelSlot {
-    permit: Option<tokio::sync::OwnedSemaphorePermit>,
-    cap: Arc<Mutex<SlotsCap>>,
-}
-
-impl Drop for ModelSlot {
-    fn drop(&mut self) {
-        let Some(p) = self.permit.take() else {
-            return;
-        };
-        let mut c = self.cap.lock().unwrap_or_else(|e| e.into_inner());
-        if c.debt > 0 {
-            c.debt -= 1;
-            p.forget();
-        }
-    }
-}
-
-impl CallSlots {
-    pub fn new(max_parallel: u32) -> CallSlots {
-        let n = usize::try_from(max_parallel.max(1)).unwrap_or(1);
-        CallSlots {
-            server: Arc::new(tokio::sync::Semaphore::new(n)),
-            cap: Arc::new(Mutex::new(SlotsCap { cap: n, debt: 0 })),
-            users: Mutex::new(HashMap::new()),
-        }
-    }
-
-    /// Новый предел слотов сервера (`max_parallel` из WebUI администратора): со следующего
-    /// обращения; идущие обращения дорабатывают.
-    pub fn resize(&self, max_parallel: u32) {
-        let n = usize::try_from(max_parallel.max(1)).unwrap_or(1);
-        let mut c = self.cap.lock().unwrap_or_else(|e| e.into_inner());
-        if n > c.cap {
-            // рост гасит долг, остаток — новые разрешения
-            let mut add = n - c.cap;
-            let pay = add.min(c.debt);
-            c.debt -= pay;
-            add -= pay;
-            self.server.add_permits(add);
-        } else if n < c.cap {
-            let cut = c.cap - n;
-            let forgot = self.server.forget_permits(cut);
-            c.debt += cut - forgot;
-        }
-        c.cap = n;
-    }
-
-    /// Свободных слотов сервера сейчас (тесты и отладка).
-    pub fn available(&self) -> usize {
-        self.server.available_permits()
-    }
-
-    pub(crate) fn user(&self, user: Id) -> Arc<tokio::sync::Mutex<()>> {
-        self.users
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .entry(user)
-            .or_default()
-            .clone()
-    }
-}
-
-impl std::fmt::Debug for CallSlots {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CallSlots")
-            .field("server_free", &self.server.available_permits())
-            .finish_non_exhaustive()
-    }
-}
-
 /// Срок одного обращения: `[works] call_timeout_s` (тестовая точка — в миллисекундах).
 pub fn call_timeout(s: &WorksSection) -> Duration {
     #[cfg(feature = "test-hooks")]
@@ -726,18 +641,18 @@ pub(crate) fn estimate(conn: &ModelConn, convo: &[ChatMessage]) -> u64 {
     (zam_store::count_tokens(&joined.join("\n")) as u64).saturating_add(u64::from(conn.max_tokens))
 }
 
-/// Слот сервера (`max_parallel`); остановка сервера раньше — `None`.
+/// Слот фоновой полосы (`max_parallel`); остановка сервера раньше — `None`.
 pub(crate) async fn slot(ctx: &NightCtx) -> Option<ModelSlot> {
-    let calls = &ctx.st().model_calls;
-    let slots = calls.server.clone();
-    let permit = tokio::select! {
-        p = slots.acquire_owned() => p.ok(),
+    slot_in(ctx, Lane::Background).await
+}
+
+/// Слот полосы `lane` без предела ожидания (проверка подключения, работы); остановка сервера
+/// раньше — `None`.
+pub(crate) async fn slot_in(ctx: &NightCtx, lane: Lane) -> Option<ModelSlot> {
+    tokio::select! {
+        s = ctx.st().model_calls.acquire(lane) => s,
         () = ctx.stopped() => None,
-    }?;
-    Some(ModelSlot {
-        permit: Some(permit),
-        cap: calls.cap.clone(),
-    })
+    }
 }
 
 /// Итог одного обращения: ответ или ошибка, длительность (есть — ответ получен) и «сбой сервера
@@ -780,12 +695,26 @@ impl Called {
 /// выход процесса он не держит); поток получает только данные запроса. Остановка сервера
 /// (`ctx.stopped()`) — `aborted` без длительности, вызов брошен (поток доживёт до срока `ureq` и
 /// ответ выбросит); поток не запустился или кончился без ответа — `aborted` вызывающему, в
-/// журнал — `internal`.
+/// журнал — `internal`. Обращение записано в реестре точек ([`super::slots::CallSlots::enter`],
+/// M8.10 §3.1), пока поток ждёт ответ.
 pub(crate) async fn call(
     ctx: &NightCtx,
     p: &Prepared,
     convo: &[ChatMessage],
     timeout: Duration,
+) -> Called {
+    let point = PointKey::of(p).map(|k| ctx.st().model_calls.enter(&k));
+    call_in(ctx, p, convo, timeout, point).await
+}
+
+/// [`call`] с уже сделанной записью в реестре точек `point` (препроцессинг — после ожидания места
+/// на точке, M8.10 §3.1 п. 3): запись уходит в поток вызова и снимается, когда запрос кончился.
+pub(crate) async fn call_in(
+    ctx: &NightCtx,
+    p: &Prepared,
+    convo: &[ChatMessage],
+    timeout: Duration,
+    point: Option<PointGuard>,
 ) -> Called {
     let (conn, route, key) = (p.conn.clone(), p.route.clone(), p.key_clone());
     let convo = convo.to_vec();
@@ -801,6 +730,7 @@ pub(crate) async fn call(
                 &convo,
                 timeout,
             );
+            drop(point);
             let _ = tx.send(r);
         });
     let aborted = || Err(CallError::new(CallClass::Aborted));
@@ -851,16 +781,17 @@ struct Run<'a> {
 
 impl Run<'_> {
     /// Одно обращение с повторами (§6.2 пп. 5, 7). Перед **каждой** попыткой: действующий режим
-    /// вида и пауза (выключил человек, пока шло ожидание повтора, — `blocked` без запроса; ревью
-    /// r1 Important 2), предел (не помещается — строка `limit`, запроса нет), слот сервера, аудит
-    /// `key_use` перед первым обращением запуска (не записался — обращения нет); строка журнала
-    /// на каждое обращение; `rate` с `retry-after` ≤ 60 с — ожидание и один повтор; `unavailable`
-    /// — до двух повторов (через 10 и 60 с), пока строк запуска меньше трёх; первый `timeout` —
-    /// сразу повтор с удвоенным сроком и аудит, следующий подряд — как `unavailable` (в журнале —
-    /// `unavailable`); `auth`, `not_found` — пауза. У ночи перед каждой попыткой и перед повтором по
-    /// сроку — окно ([`night_left`]): вне окна — `aborted` без запроса; срок попытки — не дольше
-    /// остатка окна ([`attempt_timeout`]), урезанный срок вышел — строка и класс `aborted` без
-    /// повтора (зависшая модель не держит ночь после окна).
+    /// вида, пауза и подключение задачи вида (выключил или сменил человек, пока шло ожидание
+    /// повтора, — `blocked` без запроса; ревью r1 Important 2), предел (не помещается — строка
+    /// `limit`, запроса нет), слот сервера, аудит `key_use` перед первым обращением запуска (не
+    /// записался — обращения нет); строка журнала на каждое обращение; `rate` с `retry-after` ≤ 60
+    /// с — ожидание и один повтор; `unavailable` — до двух повторов (через 10 и 60 с), пока строк
+    /// запуска меньше трёх; первый `timeout` — сразу повтор с удвоенным сроком и аудит, следующий
+    /// подряд — как `unavailable` (в журнале — `unavailable`); `auth`, `not_found` — пауза. У ночи
+    /// перед каждой попыткой и перед повтором по сроку — окно ([`night_left`]): вне окна —
+    /// `aborted` без запроса; срок попытки — не дольше остатка окна ([`attempt_timeout`]),
+    /// урезанный срок вышел — строка и класс `aborted` без повтора (зависшая модель не держит ночь
+    /// после окна).
     async fn send(&mut self, convo: &[ChatMessage]) -> Result<ModelReply, CallError> {
         let st = self.ctx.st();
         let mut timeout = call_timeout(&st.works());
@@ -880,6 +811,13 @@ impl Run<'_> {
                 .await
                 .map_err(|e| conn::internal("настройки исполнителя", e).error)?;
             if settings::effective_mode(self.kind, &works, cfg).0 != WorksMode::Model {
+                return Err(CallError::new(CallClass::Blocked));
+            }
+            // подключение задачи вида сменили, пока шло ожидание повтора (удалили и назначили
+            // другое одной правкой — режим не сменился): попытки по прежнему не идут (раунд
+            // правок 1 T13г, Minor 3); работа возвращается в очередь (`queue::failed_call`:
+            // режим `model` — `queued`, T13г N2), следующий запуск возьмёт новое подключение
+            if works.model_for(self.kind).map(|m| m.id) != self.p.model_id {
                 return Err(CallError::new(CallClass::Blocked));
             }
             let now = zam_store::time::now();
@@ -916,7 +854,8 @@ impl Run<'_> {
                     None,
                     self.user,
                     "works.model.key_use",
-                    json!({"vault": format!("v:{}", self.p.conn.vault), "host": self.p.host}),
+                    json!({"vault": format!("v:{}", self.p.conn.vault), "host": self.p.host,
+                           "model_id": self.p.model_id}),
                 )
                 .await;
                 // ключ без следа в аудите наружу не уходит
@@ -951,7 +890,16 @@ impl Run<'_> {
             };
             match e.class {
                 CallClass::Auth | CallClass::NotFound => {
-                    pause::set_paused(st, self.user, e.class, None, pause::SYSTEM, None).await;
+                    pause::set_paused(
+                        st,
+                        self.user,
+                        e.class,
+                        None,
+                        self.p.model_id,
+                        pause::SYSTEM,
+                        None,
+                    )
+                    .await;
                     return Err(e);
                 }
                 CallClass::Rate
@@ -1002,9 +950,10 @@ impl Run<'_> {
     }
 }
 
-/// Выполняет пакет работы подключённой моделью (§6.2, §6.3 п. 7). Запроса нет вовсе (класс
-/// `blocked`, без паузы), если действующий режим вида не `model` (`[works] enabled = false`,
-/// режим `off`/`agent`, нет подключения, `model_access = "off"`, пауза) — и перед каждым
+/// Выполняет пакет работы подключённой моделью (§6.2, §6.3 п. 7; M8.10 §17.6г — моделью задачи
+/// вида). Запроса нет вовсе (класс `blocked`, без паузы), если действующий режим вида не `model`
+/// (`[works] enabled = false`, режим `off`/`agent`, модель задачи не выбрана, `model_access =
+/// "off"`, пауза) — и перед каждым
 /// обращением, а не только в начале; у ночи — вне её окна (`aborted`); после «стопа до следующей
 /// ночи» этого запуска (класс стопа); нулевой потолок и предел — `limit`. Второй скан
 /// выбрасывает элементы с находкой (`dropped`); после него пусто — запроса нет, `json = null`.
@@ -1055,12 +1004,12 @@ pub async fn run_payload(
         });
     }
     let items = u32::try_from(payload.items.len()).ok();
-    let p = match conn::prepare(ctx, user, &works, pause::SYSTEM, None).await {
+    let p = match conn::prepare(ctx, user, &works, kind, pause::SYSTEM, None).await {
         Ok(p) => p,
         Err(r) => {
             // имя не разрешилось — строка без отправки: три `unavailable` за запуск — стоп
             if r.error.class == CallClass::Unavailable
-                && let Some(c) = &works.model
+                && let Some(c) = works.model_for(kind).map(|m| &m.conn)
             {
                 let host = c.pinned.as_ref();
                 journal(
@@ -1218,38 +1167,6 @@ pub mod test_hooks {
 mod tests {
     use super::*;
     use serde_json::json;
-
-    /// `max_parallel` без перезапуска (M7.6 §9.9): рост — разрешения сразу; снижение при занятых
-    /// слотах — свободные изымаются сразу, занятые — при возврате (долг), рост гасит долг.
-    #[tokio::test]
-    async fn call_slots_resize() {
-        let s = CallSlots::new(2);
-        let take = |s: &CallSlots| ModelSlot {
-            permit: Some(s.server.clone().try_acquire_owned().unwrap()),
-            cap: s.cap.clone(),
-        };
-        s.resize(4);
-        assert_eq!(s.available(), 4);
-        let (a, b, c) = (take(&s), take(&s), take(&s));
-        // 3 заняты, 1 свободен: снижение до 1 — свободный изъят, долг 2
-        s.resize(1);
-        assert_eq!(s.available(), 0);
-        drop(a);
-        drop(b);
-        assert_eq!(s.available(), 0, "возвращённые в долг не идут");
-        drop(c);
-        assert_eq!(s.available(), 1);
-        let d = take(&s);
-        s.resize(3);
-        assert_eq!(s.available(), 2);
-        // снижение при одном занятом гасится возвратом, рост до прежнего — без лишних
-        s.resize(1);
-        assert_eq!(s.available(), 0);
-        s.resize(2);
-        assert_eq!(s.available(), 1);
-        drop(d);
-        assert_eq!(s.available(), 2);
-    }
 
     fn item(n: usize, text: &str) -> PayloadItem {
         PayloadItem {

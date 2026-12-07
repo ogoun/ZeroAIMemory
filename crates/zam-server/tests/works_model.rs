@@ -3,10 +3,11 @@
 //! решение координатора §6.2 «Проверка»), классы ошибок по таблице §6.2 п. 5, редиректы, тело
 //! ответов 4xx, JSON с одним повтором, адреса и политика доступа (§6.2 п. 6; «вне LAN» —
 //! литерал TEST-NET-3 `203.0.113.10` без соединения, имена — подменённым резолвером
-//! `test-hooks`), второй скан пакета; проводка (этап 2): `PATCH works.model` (422,
-//! предупреждение «вне LAN», закрепление адреса), выполнение пакета `run_payload` (режим, окно
-//! ночи, пределы, стоп по журналу, пауза, аудит `key_use`), журнал отправок `work_calls`,
-//! `POST /works/model/test`, `GET /works/calls`, срок хранения журнала. M7.6 (§9.2): родной
+//! `test-hooks`), второй скан пакета; проводка (этап 2): сохранение подключения (с M8.10 §17.6г —
+//! `PATCH models`, `common::models`: 422, предупреждение «вне LAN», закрепление адреса),
+//! выполнение пакета `run_payload` (режим, окно ночи, пределы, стоп по журналу, пауза, аудит
+//! `key_use`), журнал отправок `work_calls`, `POST /models/test` (задача `probes` — фоновая
+//! полоса), `GET /works/calls`, срок хранения журнала. M7.6 (§9.2): родной
 //! протокол Anthropic Messages на той же подставной модели — заголовки и тело, адрес с `/v1` и
 //! без, зарезервированные ключи, поле предела, классы ошибок, повтор JSON, проверка подключения.
 //!
@@ -20,6 +21,7 @@ use std::time::Duration;
 use axum::http::{Method, StatusCode};
 use common::api::{Api, Resp, api, ok};
 use common::mock_model::{MockModel, MockReply};
+use common::models;
 use serde_json::{Value, json};
 use zam_core::Id;
 use zam_server::config::ServerConfig;
@@ -100,7 +102,6 @@ fn keys(v: &Value) -> Vec<String> {
 // ---------- помощники проводки (этап 2) ----------
 
 const SETTINGS: &str = "/api/v1/auth/settings";
-const TEST: &str = "/api/v1/works/model/test";
 const CALLS: &str = "/api/v1/works/calls";
 
 /// Короткие сроки исполнения: обращение — 20 с (дольше задержки модели в
@@ -135,7 +136,7 @@ async fn vault_item(a: &Api, title: &str, url: &str, secret: &str) -> String {
     r.json()["id"].as_str().unwrap().to_string()
 }
 
-/// Вход `works.model` к записи `vault`.
+/// Вход подключения к записи `vault`.
 fn conn_input(vault: &str) -> Value {
     json!({"protocol": "openai", "vault": vault, "model": "mock-model", "max_tokens": 4000})
 }
@@ -144,20 +145,53 @@ async fn patch(a: &Api, body: Value) -> Resp {
     a.adm(Method::PATCH, SETTINGS, Some(body), None).await
 }
 
-/// `PATCH works.model` к записи с адресом `url` (422 — тело ответа в ошибке).
+/// Сохранить подключение `c`, как прежний `PATCH works.model` (M8.10 §17.6г: список пуст —
+/// добавить и назначить всем задачам, иначе — правка первого, `models.update`).
+async fn save(a: &Api, c: Value) -> Resp {
+    models::save(a, &c, json!({})).await
+}
+
+/// [`save`] с прочими полями тела `extra` (например `works`).
+async fn save_with(a: &Api, c: Value, extra: Value) -> Resp {
+    models::save(a, &c, extra).await
+}
+
+/// Подключение ответа настроек `j` для показа (единственное — первое в `models.list`).
+fn model_of(j: &Value) -> Value {
+    j["models"]["list"][0].clone()
+}
+
+/// Поле ошибки входа подключения `f` в тексте ответа: `models.new.<f>` (добавление) или
+/// `models.<id>.<f>` (правка).
+fn has_field(text: &str, f: &str) -> bool {
+    text.split("models.").skip(1).any(|t| {
+        t.split_once('.')
+            .is_some_and(|(_, rest)| rest.starts_with(f))
+    })
+}
+
+/// Предупреждение «вне LAN» ответа `PATCH` `j` (M8.10 §17.6г: с id подключения).
+fn external_warning(j: &Value, host: &str) -> Value {
+    let id = j["models"]["list"][0]["id"].as_str().unwrap();
+    json!([format!("models_external: {id} {host}")])
+}
+
+/// Проверка подключения видов работ (M8.10 §17.6г: `POST /models/test {id, task: probes}` —
+/// фоновая полоса, как прежний `POST /works/model/test`).
+async fn test(a: &Api) -> Resp {
+    models::test(a, "probes", None).await
+}
+
+/// Сохранить подключение к записи с адресом `url` (422 — тело ответа в ошибке).
 async fn patch_url(a: &Api, title: &str, url: &str) -> Resp {
     vault_item(a, title, url, &key()).await;
-    patch(a, json!({"works": {"model": conn_input(title)}})).await
+    save(a, conn_input(title)).await
 }
 
 /// Подключение администратора к подставной модели и режим `model`; id записи Vault.
 async fn connect(a: &Api, m: &MockModel) -> String {
     let id = vault_item(a, "llm", &m.base_url(), &key()).await;
-    let r = patch(
-        a,
-        json!({"works": {"model": conn_input("llm"), "mode": "model"}}),
-    )
-    .await;
+    let r = save_with(a, conn_input("llm"), json!({"works": {"mode": "model"}})).await;
     ok(&r, StatusCode::OK);
     id
 }
@@ -215,19 +249,28 @@ fn night_now(c: &mut ServerConfig) -> RunKey {
     RunKey::Night(night)
 }
 
+/// Пауза исполнителя (в этих тестах — не больше одной: одно подключение у всех задач).
 async fn pause_of(a: &Api) -> Option<Pause> {
     works_settings::load(&a.st.system, a.st.admin_id)
         .await
         .unwrap()
-        .pause
+        .pauses
+        .into_iter()
+        .next()
 }
 
+/// Пауза исполнителя мимо обращений — подключения задачи `probes` (M8.10 §17.6г: пауза помнит
+/// своё подключение, `model_id`).
 async fn set_pause(a: &Api, class: &str, change: Option<(&str, &str)>) {
+    let model_id = models::id_for(a, "probes")
+        .await
+        .map(|id| id.parse::<Id>().unwrap());
     let p = Pause {
         class: class.into(),
         since: zam_store::time::now(),
         from: change.map(|c| c.0.to_string()),
         to: change.map(|c| c.1.to_string()),
+        model_id,
     };
     works_settings::set_pause(&a.st, a.st.admin_id, Some(p))
         .await
@@ -696,7 +739,7 @@ fn usage_missing_estimated_client() {
 
 /// Петля (`127.0.0.1`, `0.0.0.0`, `::ffff:127.0.0.1`, `::1`, `localhost`), link-local
 /// (`169.254.169.254`, `fe80::1`) — `blocked` без `allow_loopback`, с ним — можно; запрос к
-/// подставной модели без него не уходит; `PATCH works.model` с таким адресом без него — 422.
+/// подставной модели без него не уходит; сохранение подключения с таким адресом без него — 422.
 #[tokio::test]
 async fn loopback_requires_admin() {
     for url in [
@@ -741,7 +784,7 @@ async fn loopback_requires_admin() {
     ok(&r, StatusCode::OK);
     assert!(r.json().get("warnings").is_none(), "{}", r.text());
     assert_eq!(
-        r.json()["works"]["model"]["pinned"],
+        model_of(&r.json())["pinned"],
         json!({"scheme": "http", "host": "127.0.0.1", "port": m.port(), "path": "/v1"})
     );
     assert_eq!(m.count(), 0);
@@ -785,7 +828,7 @@ async fn own_address_is_self() {
 /// LAN — по **всем** адресам имени (подменённый резолвер): частные сети, CGNAT, ULA, IPv4-в-IPv6;
 /// хотя бы один адрес вне LAN — «вне LAN»; адрес петли среди прочих — `blocked`. `PATCH`: имя
 /// LAN по `http` — без предупреждения; имя с адресом вне LAN по `http` — 422, по `https` —
-/// предупреждение `works_model_external`.
+/// предупреждение `models_external`.
 #[tokio::test]
 async fn lan_check_cases() {
     let cases: &[(&str, &[&str], Reach, bool)] = &[
@@ -879,7 +922,7 @@ async fn lan_check_cases() {
     ok(&r, StatusCode::OK);
     assert_eq!(
         r.json()["warnings"],
-        json!(["works_model_external: mixed-patch.example.com"])
+        external_warning(&r.json(), "mixed-patch.example.com")
     );
     let r = patch_url(&a, "empty", "https://empty.example.com/v1").await;
     ok(&r, StatusCode::UNPROCESSABLE_ENTITY);
@@ -893,7 +936,7 @@ async fn lan_check_cases() {
     }
 }
 
-/// Задача 8, ревью r1 (I1, решение координатора): `GET /auth/settings` отдаёт у `works.model`
+/// Задача 8, ревью r1 (I1, решение координатора): `GET /auth/settings` отдаёт у подключения
 /// `external` и `host` — по закреплённому адресу и классу, сохранённому при закреплении, без DNS
 /// при чтении: литерал LAN — нет, литерал TEST-NET-3 — да, имя, закреплённое во внешний адрес, —
 /// да (и когда резолвер имени больше не знает), имя в LAN — нет; на паузе `vault_changed` — по
@@ -904,14 +947,14 @@ async fn model_external_field_in_settings() {
     let view = || async {
         let r = a.adm(Method::GET, SETTINGS, None, None).await;
         ok(&r, StatusCode::OK);
-        let m = r.json()["works"]["model"].clone();
+        let m = model_of(&r.json()).clone();
         (m["host"].clone(), m["external"].clone())
     };
     // литерал LAN
     let r = patch_url(&a, "lan-lit", "http://192.168.1.20:8080/v1").await;
     ok(&r, StatusCode::OK);
     assert_eq!(
-        r.json()["works"]["model"]["external"],
+        model_of(&r.json())["external"],
         json!(false),
         "{}",
         r.text()
@@ -920,12 +963,7 @@ async fn model_external_field_in_settings() {
     // литерал вне LAN (TEST-NET-3): ответ `PATCH` и чтение — одно
     let r = patch_url(&a, "ext-lit", "https://203.0.113.10/v1").await;
     ok(&r, StatusCode::OK);
-    assert_eq!(
-        r.json()["works"]["model"]["external"],
-        json!(true),
-        "{}",
-        r.text()
-    );
+    assert_eq!(model_of(&r.json())["external"], json!(true), "{}", r.text());
     assert_eq!(view().await, (json!("203.0.113.10"), json!(true)));
     // имя, закреплённое во внешний адрес: класс — с закрепления, резолвер при чтении не нужен
     test_hooks::set_host("ext-field.example.com", &[ip("203.0.113.10")]);
@@ -957,14 +995,15 @@ async fn model_external_field_in_settings() {
     for (k, v) in [("external", json!(false)), ("host", json!("203.0.113.10"))] {
         let mut input = conn_input("lan-name");
         input[k] = v;
-        let r = patch(&a, json!({"works": {"model": input}})).await;
+        let r = save(&a, input).await;
         ok(&r, StatusCode::BAD_REQUEST);
     }
 }
 
 /// `http://` вне LAN запрещён и с `allow_loopback` (литерал TEST-NET-3, без соединения);
-/// `https://` — можно, с признаком «вне LAN». `PATCH works.model`: `http` вне LAN — 422,
-/// `https` — сохраняется с предупреждением, аудитом `works.model.external` и закреплённым адресом.
+/// `https://` — можно, с признаком «вне LAN». Сохранение подключения: `http` вне LAN — 422,
+/// `https` — сохраняется с предупреждением, аудитом `models.external` (с id подключения) и
+/// закреплённым адресом.
 #[tokio::test]
 async fn http_external_refused() {
     let base = egress::parse_base_url("http://203.0.113.10/v1").unwrap();
@@ -983,7 +1022,7 @@ async fn http_external_refused() {
     let r = patch_url(&a, "ext-http", "http://203.0.113.10/v1").await;
     ok(&r, StatusCode::UNPROCESSABLE_ENTITY);
     assert!(
-        r.text().contains("works.model.vault") && r.text().contains("https://"),
+        has_field(&r.text(), "vault") && r.text().contains("https://"),
         "{}",
         r.text()
     );
@@ -1004,23 +1043,21 @@ async fn http_external_refused() {
     let r = patch_url(&a, "ext-https", "https://203.0.113.10:8443/v1/").await;
     ok(&r, StatusCode::OK);
     let v = r.json();
+    assert_eq!(v["warnings"], external_warning(&v, "203.0.113.10:8443"));
     assert_eq!(
-        v["warnings"],
-        json!(["works_model_external: 203.0.113.10:8443"])
-    );
-    assert_eq!(
-        v["works"]["model"]["pinned"],
+        model_of(&v)["pinned"],
         json!({"scheme": "https", "host": "203.0.113.10", "port": 8443, "path": "/v1"})
     );
+    // M8.10 §17.6г п. 1: аудит — с id подключения
     assert_eq!(
-        audits(&a, "works.model.external").await,
-        vec![json!({"host": "203.0.113.10:8443"})]
+        audits(&a, "models.external").await,
+        vec![json!({"id": model_of(&v)["id"], "host": "203.0.113.10:8443"})]
     );
     // то же подключение повторно — предупреждение есть, аудита изменения нет
-    let r = patch(&a, json!({"works": {"model": conn_input("ext-https")}})).await;
+    let r = save(&a, conn_input("ext-https")).await;
     ok(&r, StatusCode::OK);
     assert!(r.json()["warnings"].is_array());
-    assert_eq!(audits(&a, "works.model.external").await.len(), 1);
+    assert_eq!(audits(&a, "models.external").await.len(), 1);
 }
 
 /// `model_access = "lan"` — вне LAN обращений нет (`blocked`), LAN — можно; `PATCH` адреса вне
@@ -1084,11 +1121,7 @@ async fn url_query_userinfo_422() {
     {
         let r = patch_url(&a, &format!("bad-{i}"), bad).await;
         ok(&r, StatusCode::UNPROCESSABLE_ENTITY);
-        assert!(
-            r.text().contains("works.model.vault"),
-            "{bad}: {}",
-            r.text()
-        );
+        assert!(has_field(&r.text(), "vault"), "{bad}: {}", r.text());
     }
     // без адреса — 422; `data.address` вместо `url` — годится
     for (title, data, status) in [
@@ -1111,7 +1144,7 @@ async fn url_query_userinfo_422() {
             )
             .await;
         ok(&r, StatusCode::CREATED);
-        let r = patch(&a, json!({"works": {"model": conn_input(title)}})).await;
+        let r = save(&a, conn_input(title)).await;
         ok(&r, status);
     }
 }
@@ -1125,20 +1158,17 @@ async fn body_extra_reserved_keys_422() {
     for k in model::RESERVED_BODY_KEYS {
         let mut c = conn_input("llm");
         c["body_extra"] = json!({ k: 1 });
-        let r = patch(&a, json!({"works": {"model": c}})).await;
+        let r = save(&a, c).await;
         ok(&r, StatusCode::UNPROCESSABLE_ENTITY);
         assert!(
-            r.text().contains("works.model.body_extra") && r.text().contains(k),
+            has_field(&r.text(), "body_extra") && r.text().contains(k),
             "{k}: {}",
             r.text()
         );
     }
     let mut c = conn_input("llm");
     c["body_extra"] = json!({"chat_template_kwargs": {"enable_thinking": false}});
-    ok(
-        &patch(&a, json!({"works": {"model": c}})).await,
-        StatusCode::OK,
-    );
+    ok(&save(&a, c).await, StatusCode::OK);
     tokio::task::spawn_blocking(body_extra_client)
         .await
         .unwrap();
@@ -1189,19 +1219,19 @@ async fn protocol_unknown_422_lists_both() {
     vault_item(&a, "llm", "https://203.0.113.10/v1", &key()).await;
     let mut c = conn_input("llm");
     c["protocol"] = json!("gemini");
-    let r = patch(&a, json!({"works": {"model": c}})).await;
+    let r = save(&a, c).await;
     ok(&r, StatusCode::UNPROCESSABLE_ENTITY);
     let t = r.text();
     assert!(
-        t.contains("works.model.protocol") && t.contains("openai") && t.contains("anthropic"),
+        has_field(&t, "protocol") && t.contains("openai") && t.contains("anthropic"),
         "{t}"
     );
     // `anthropic` — принимается и хранится как есть
     let mut c = conn_input("llm");
     c["protocol"] = json!("anthropic");
-    let r = patch(&a, json!({"works": {"model": c}})).await;
+    let r = save(&a, c).await;
     ok(&r, StatusCode::OK);
-    assert_eq!(r.json()["works"]["model"]["protocol"], "anthropic");
+    assert_eq!(model_of(&r.json())["protocol"], "anthropic");
 }
 
 // ---------- Anthropic Messages (M7.6, спецификация §9.2) ----------
@@ -1354,13 +1384,10 @@ async fn anthropic_body_extra_reserved_422() {
     for k in model::ANTHROPIC_RESERVED_BODY_KEYS {
         let mut c = aconn_input("claude");
         c["body_extra"] = json!({ k: 1 });
-        let r = patch(&a, json!({"works": {"model": c}})).await;
+        let r = save(&a, c).await;
         ok(&r, StatusCode::UNPROCESSABLE_ENTITY);
         let t = r.text();
-        assert!(
-            t.contains("works.model.body_extra") && t.contains(k),
-            "{k}: {t}"
-        );
+        assert!(has_field(&t, "body_extra") && t.contains(k), "{k}: {t}");
         if ["temperature", "top_p", "top_k"].contains(&k) {
             assert!(t.contains("2026-10-21"), "{k}: {t}");
         }
@@ -1371,24 +1398,15 @@ async fn anthropic_body_extra_reserved_422() {
     ] {
         let mut c = aconn_input("claude");
         c["body_extra"] = recipe;
-        ok(
-            &patch(&a, json!({"works": {"model": c}})).await,
-            StatusCode::OK,
-        );
+        ok(&save(&a, c).await, StatusCode::OK);
     }
     // у `openai` — как в 0.0.18: `system` и `temperature` не зарезервированы
     let mut c = conn_input("llm");
     c["body_extra"] = json!({"system": "x", "temperature": 0.2});
-    ok(
-        &patch(&a, json!({"works": {"model": c}})).await,
-        StatusCode::OK,
-    );
+    ok(&save(&a, c).await, StatusCode::OK);
     let mut c = aconn_input("claude");
     c["body_extra"] = json!({"max_completion_tokens": 1});
-    ok(
-        &patch(&a, json!({"works": {"model": c}})).await,
-        StatusCode::OK,
-    );
+    ok(&save(&a, c).await, StatusCode::OK);
     // проверка клиента — та же
     let mut m = serde_json::Map::new();
     m.insert("top_p".into(), json!(0.9));
@@ -1411,27 +1429,21 @@ async fn anthropic_token_field_non_auto_422() {
     for tf in ["max_tokens", "max_completion_tokens"] {
         let mut c = aconn_input("claude");
         c["token_field"] = json!(tf);
-        let r = patch(&a, json!({"works": {"model": c}})).await;
+        let r = save(&a, c).await;
         ok(&r, StatusCode::UNPROCESSABLE_ENTITY);
         let t = r.text();
         assert!(
-            t.contains("works.model.token_field")
+            has_field(&t, "token_field")
                 && t.contains("у протокола anthropic предел — всегда max_tokens"),
             "{tf}: {t}"
         );
     }
     let mut c = aconn_input("claude");
     c["token_field"] = json!("auto");
-    ok(
-        &patch(&a, json!({"works": {"model": c}})).await,
-        StatusCode::OK,
-    );
+    ok(&save(&a, c).await, StatusCode::OK);
     let mut c = conn_input("llm");
     c["token_field"] = json!("max_completion_tokens");
-    ok(
-        &patch(&a, json!({"works": {"model": c}})).await,
-        StatusCode::OK,
-    );
+    ok(&save(&a, c).await, StatusCode::OK);
     assert!(model::check_token_field(Protocol::Anthropic, TokenField::Auto).is_ok());
     assert!(model::check_token_field(Protocol::Anthropic, TokenField::MaxTokens).is_err());
     assert!(model::check_token_field(Protocol::OpenAi, TokenField::MaxTokens).is_ok());
@@ -1544,7 +1556,7 @@ fn anthropic_json_retry_conversation() {
     );
 }
 
-/// §9.2 п. 5: проверка подключения (`POST /works/model/test`) — тот же фиксированный запрос
+/// §9.2 п. 5: проверка подключения (`POST /models/test`) — тот же фиксированный запрос
 /// протоколом подключения: `/v1/messages`, `x-api-key`, без данных памяти; размышления —
 /// подсказка про `effort`, а не про `chat_template_kwargs`; `auth` — пауза; строки журнала —
 /// `kind = test`.
@@ -1553,17 +1565,18 @@ async fn anthropic_connection_test() {
     let m = MockModel::start();
     let a = server("anthropic-test", |_| {}).await;
     vault_item(&a, "claude", &m.root_url(), &key()).await;
-    let r = patch(
+    let r = save_with(
         &a,
-        json!({"works": {"model": aconn_input("claude"), "mode": "model"}}),
+        aconn_input("claude"),
+        json!({"works": {"mode": "model"}}),
     )
     .await;
     ok(&r, StatusCode::OK);
-    assert_eq!(r.json()["works"]["model"]["protocol"], "anthropic");
-    assert_eq!(r.json()["works"]["model"]["token_field"], "auto");
+    assert_eq!(model_of(&r.json())["protocol"], "anthropic");
+    assert_eq!(model_of(&r.json())["token_field"], "auto");
 
     m.push(MockReply::messages("{\"ok\": true}"));
-    let v = a.adm(Method::POST, TEST, None, None).await.json();
+    let v = test(&a).await.json();
     assert_eq!(v["ok"], true, "{v}");
     assert!(
         v.get("hint").is_none() && v.get("thinking").is_none(),
@@ -1585,7 +1598,7 @@ async fn anthropic_connection_test() {
         json!([{"type": "thinking", "thinking": "", "signature": "sig"}]),
         "max_tokens",
     ));
-    let v = a.adm(Method::POST, TEST, None, None).await.json();
+    let v = test(&a).await.json();
     assert_eq!(
         (v["ok"].clone(), v["class"].clone(), v["thinking"].clone()),
         (json!(false), json!("thinking"), json!(true)),
@@ -1603,7 +1616,7 @@ async fn anthropic_connection_test() {
                {"type": "text", "text": "{\"ok\": true}"}]),
         "end_turn",
     ));
-    let v = a.adm(Method::POST, TEST, None, None).await.json();
+    let v = test(&a).await.json();
     assert_eq!(
         (v["ok"].clone(), v["thinking"].clone()),
         (json!(true), json!(true)),
@@ -1613,7 +1626,7 @@ async fn anthropic_connection_test() {
 
     // ключ не принят — `auth` и пауза
     m.push(MockReply::anthropic_error(401, "authentication_error"));
-    let v = a.adm(Method::POST, TEST, None, None).await.json();
+    let v = test(&a).await.json();
     assert_eq!(
         (v["ok"].clone(), v["class"].clone()),
         (json!(false), json!("auth"))
@@ -1650,7 +1663,7 @@ async fn model_test_failure_url_and_models() {
         json!({"error": {"code": "model_not_found"}}),
     ));
     m.push(models());
-    let v = a.adm(Method::POST, TEST, None, None).await.json();
+    let v = test(&a).await.json();
     assert_eq!(v["class"], "not_found", "{v}");
     assert_eq!(v["url"], format!("{}/chat/completions", m.base_url()));
     assert_eq!(v["models"], json!(["qwen3-30b", "llama-3"]));
@@ -1667,7 +1680,7 @@ async fn model_test_failure_url_and_models() {
     // 404 и списка нет — подсказка про адрес, без `models`
     m.push(MockReply::json(404, json!({"error": "not found"})));
     m.push(MockReply::json(404, json!({"error": "not found"})));
-    let v = a.adm(Method::POST, TEST, None, None).await.json();
+    let v = test(&a).await.json();
     assert!(v.get("models").is_none(), "{v}");
     assert!(v["hint"].as_str().unwrap().contains("/v1"), "{v}");
     // ключ не подошёл — адрес есть, списка не спрашивали
@@ -1676,24 +1689,21 @@ async fn model_test_failure_url_and_models() {
         401,
         json!({"error": {"message": "bad key"}}),
     ));
-    let v = a.adm(Method::POST, TEST, None, None).await.json();
+    let v = test(&a).await.json();
     assert_eq!((v["class"].clone(), v.get("models")), (json!("auth"), None));
     assert_eq!(v["url"], format!("{}/chat/completions", m.base_url()));
     assert_eq!(m.count(), n + 1);
     // удача — без адреса
-    let v = a.adm(Method::POST, TEST, None, None).await.json();
+    let v = test(&a).await.json();
     assert_eq!(v["ok"], true, "{v}");
     assert!(v.get("url").is_none() && v.get("models").is_none(), "{v}");
 
     // Anthropic: список — `/v1/models` с `x-api-key` и `anthropic-version`
     vault_item(&a, "claude", &m.root_url(), &key()).await;
-    ok(
-        &patch(&a, json!({"works": {"model": aconn_input("claude")}})).await,
-        StatusCode::OK,
-    );
+    ok(&save(&a, aconn_input("claude")).await, StatusCode::OK);
     m.push(MockReply::anthropic_error(404, "not_found_error"));
     m.push(models());
-    let v = a.adm(Method::POST, TEST, None, None).await.json();
+    let v = test(&a).await.json();
     assert_eq!(v["url"], format!("{}/v1/messages", m.root_url()));
     assert_eq!(v["models"], json!(["qwen3-30b", "llama-3"]));
     let seen = m.last();
@@ -1885,7 +1895,7 @@ async fn pause_cleared_by_patch_or_test() {
     set_pause(&a, "auth", None).await;
     let r = a.adm(Method::GET, SETTINGS, None, None).await;
     assert_eq!(r.json()["works"]["pause"]["class"], "auth");
-    let r = patch(&a, json!({"works": {"model": conn_input("llm")}})).await;
+    let r = save(&a, conn_input("llm")).await;
     ok(&r, StatusCode::OK);
     assert!(r.json()["works"]["pause"].is_null(), "{}", r.text());
     assert!(pause_of(&a).await.is_none());
@@ -1895,29 +1905,33 @@ async fn pause_cleared_by_patch_or_test() {
     );
 
     set_pause(&a, "not_found", None).await;
-    let r = a.adm(Method::POST, TEST, None, None).await;
+    let r = test(&a).await;
     ok(&r, StatusCode::OK);
     assert_eq!(r.json()["ok"], true, "{}", r.text());
     assert!(pause_of(&a).await.is_none());
 
-    set_pause(&a, "vault_changed", Some(("127.0.0.1:1", "127.0.0.1:2"))).await;
+    // M8.10 §17.6г: пауза `vault_changed` своего подключения (`model_id` паузы)
+    let base = m.base_url();
+    set_pause(
+        &a,
+        "vault_changed",
+        Some((base.as_str(), "http://127.0.0.1:2/v1")),
+    )
+    .await;
     let n = m.count();
-    let r = a.adm(Method::POST, TEST, None, None).await;
+    let r = test(&a).await;
     ok(&r, StatusCode::CONFLICT);
     assert_eq!(r.json()["code"], "vault_changed");
     assert_eq!(m.count(), n);
     assert_eq!(pause_of(&a).await.unwrap().class, "vault_changed");
     // вслепую не подтвердить: сохранение без подтверждения — 409, пауза остаётся
-    let r = patch(&a, json!({"works": {"model": conn_input("llm")}})).await;
+    let r = save(&a, conn_input("llm")).await;
     ok(&r, StatusCode::CONFLICT);
     assert_eq!(r.json()["code"], "vault_changed");
     assert_eq!(pause_of(&a).await.unwrap().class, "vault_changed");
     let mut c = conn_input("llm");
     c["confirm_url"] = json!(m.base_url());
-    ok(
-        &patch(&a, json!({"works": {"model": c}})).await,
-        StatusCode::OK,
-    );
+    ok(&save(&a, c).await, StatusCode::OK);
     assert!(pause_of(&a).await.is_none());
     // кто снял паузу — человек (вход администратора), а не система
     let rows = a.st.system.list_audit(1000, None).await.unwrap();
@@ -1971,10 +1985,10 @@ async fn vault_url_change_by_token_pauses() {
     // подтверждение человека — сохранение подключения с адресом, который он видел
     let mut c = conn_input("llm");
     c["confirm_url"] = json!(now);
-    let r = patch(&a, json!({"works": {"model": c}})).await;
+    let r = save(&a, c).await;
     ok(&r, StatusCode::OK);
-    assert_eq!(r.json()["works"]["model"]["pinned"]["port"], other.port());
-    assert!(r.json()["works"]["model"].get("confirm_url").is_none());
+    assert_eq!(model_of(&r.json())["pinned"]["port"], other.port());
+    assert!(model_of(&r.json()).get("confirm_url").is_none());
     other.push(json_reply(1, 1));
     run(&a, manual(), &["з"]).await.unwrap();
     assert_eq!((m.count(), other.count()), (0, 1));
@@ -2013,7 +2027,7 @@ async fn vault_confirm_requires_seen_host() {
     set_url(mc.base_url()).await;
     // пауза уже стоит (A → B), адрес сменили ещё раз: проверка подключения — 409 со «стал» C,
     // пауза обновлена
-    let r = a.adm(Method::POST, TEST, None, None).await;
+    let r = test(&a).await;
     ok(&r, StatusCode::CONFLICT);
     assert_eq!(
         (r.json()["was"].clone(), r.json()["now"].clone()),
@@ -2023,9 +2037,9 @@ async fn vault_confirm_requires_seen_host() {
     let confirm = |h: String| {
         let mut c = conn_input("llm");
         c["confirm_url"] = json!(h);
-        json!({"works": {"model": c}})
+        c
     };
-    let r = patch(&a, confirm(host(&mb))).await;
+    let r = save(&a, confirm(host(&mb))).await;
     ok(&r, StatusCode::CONFLICT);
     let v = r.json();
     assert_eq!(
@@ -2035,9 +2049,12 @@ async fn vault_confirm_requires_seen_host() {
     let w = works_settings::load(&a.st.system, a.st.admin_id)
         .await
         .unwrap();
-    assert_eq!(w.model.unwrap().pinned.unwrap().port, ma.port());
-    assert_eq!(w.pause.unwrap().class, "vault_changed");
-    ok(&patch(&a, confirm(host(&mc))).await, StatusCode::OK);
+    assert_eq!(
+        w.models.list[0].conn.pinned.as_ref().unwrap().port,
+        ma.port()
+    );
+    assert_eq!(w.pauses[0].class, "vault_changed");
+    ok(&save(&a, confirm(host(&mc))).await, StatusCode::OK);
     assert!(pause_of(&a).await.is_none());
     mc.push(json_reply(1, 1));
     run(&a, manual(), &["з"]).await.unwrap();
@@ -2047,7 +2064,7 @@ async fn vault_confirm_requires_seen_host() {
     set_url(mb.base_url()).await;
     let mut c = conn_input("llm");
     c["model"] = json!("другая-модель");
-    let r = patch(&a, json!({"works": {"model": c}})).await;
+    let r = save(&a, c).await;
     ok(&r, StatusCode::CONFLICT);
     assert_eq!(r.json()["now"], host(&mb));
     let p = pause_of(&a).await.unwrap();
@@ -2092,10 +2109,10 @@ async fn vault_confirm_full_address() {
     let confirm = |u: String| {
         let mut c = conn_input("llm");
         c["confirm_url"] = json!(u);
-        json!({"works": {"model": c}})
+        c
     };
     for stale in [format!("127.0.0.1:{}", m.port()), m.base_url()] {
-        let r = patch(&a, confirm(stale.clone())).await;
+        let r = save(&a, confirm(stale.clone())).await;
         ok(&r, StatusCode::CONFLICT);
         assert_eq!(
             (r.json()["was"].clone(), r.json()["now"].clone()),
@@ -2103,9 +2120,9 @@ async fn vault_confirm_full_address() {
             "{stale}"
         );
     }
-    let r = patch(&a, confirm(format!("{v2}/"))).await;
+    let r = save(&a, confirm(format!("{v2}/"))).await;
     ok(&r, StatusCode::OK);
-    assert_eq!(r.json()["works"]["model"]["pinned"]["path"], "/v2");
+    assert_eq!(model_of(&r.json())["pinned"]["path"], "/v2");
     assert!(pause_of(&a).await.is_none());
 }
 
@@ -2151,7 +2168,7 @@ async fn model_test_409_on_vault_changed() {
         StatusCode::OK,
     );
     for _ in 0..2 {
-        let r = a.adm(Method::POST, TEST, None, None).await;
+        let r = test(&a).await;
         ok(&r, StatusCode::CONFLICT);
         let v = r.json();
         assert_eq!(v["code"], "vault_changed");
@@ -2278,7 +2295,7 @@ async fn off_mode_zero_requests() {
         run(&b, manual(), &["з"]).await.unwrap_err().class,
         CallClass::Blocked
     );
-    let r = b.adm(Method::POST, TEST, None, None).await;
+    let r = test(&b).await;
     // как у ручных запусков (задача 3, решение 76)
     common::api::problem(&r, StatusCode::CONFLICT, "works-disabled");
     // нулевой потолок сервера
@@ -2336,6 +2353,16 @@ async fn work_calls_no_text() {
     let text = resp.text();
     assert_eq!(resp.json()["calls"].as_array().unwrap().len(), 1, "{text}");
     assert_eq!(resp.json()["calls"][0]["outcome"], "ok");
+    // M8.10 §17.6г п. 6: подключение строки — id и имя (по хосту и модели задачи строки)
+    let id = models::id_for(&a, "probes").await.unwrap();
+    assert_eq!(
+        (
+            resp.json()["calls"][0]["model_id"].clone(),
+            resp.json()["calls"][0]["model_name"].clone()
+        ),
+        (json!(id), json!(models::NAME)),
+        "{text}"
+    );
     for needle in ["текст-пакета-уникальный-9Xw", "ответ-модели-уникальный-7Qz"]
     {
         assert!(!text.contains(needle) && !format!("{rows:?}").contains(needle));
@@ -2358,7 +2385,7 @@ async fn model_test_detects_thinking() {
     let a = server("test-thinking", |_| {}).await;
     connect(&a, &m).await;
     m.push(MockReply::thinking());
-    let r = a.adm(Method::POST, TEST, None, None).await;
+    let r = test(&a).await;
     ok(&r, StatusCode::OK);
     let v = r.json();
     assert_eq!(
@@ -2372,7 +2399,7 @@ async fn model_test_detects_thinking() {
         json!({"choices": [{"message": {"content": "{\"ok\": true}", "reasoning_content": "думаю"},
                             "finish_reason": "stop"}]}),
     ));
-    let v = a.adm(Method::POST, TEST, None, None).await.json();
+    let v = test(&a).await.json();
     assert_eq!(
         (v["ok"].clone(), v["thinking"].clone()),
         (json!(true), json!(true))
@@ -2381,7 +2408,7 @@ async fn model_test_detects_thinking() {
         v["hint"].as_str().unwrap().contains("enable_thinking"),
         "{v}"
     );
-    let v = a.adm(Method::POST, TEST, None, None).await.json();
+    let v = test(&a).await.json();
     assert_eq!(v["ok"], true);
     assert!(
         v.get("thinking").is_none() && v.get("hint").is_none(),
@@ -2400,8 +2427,9 @@ async fn model_test_detects_thinking() {
     assert_eq!(rows[2].outcome, "thinking");
 }
 
-/// Аудит `works.model.key_use {vault, host}` — раз на запуск (§6.2 п. 6): два пакета одной
-/// ночи — одна строка, новый запуск — ещё одна; ключ в аудит не попадает.
+/// Аудит `works.model.key_use {vault, host, model_id}` — раз на запуск (§6.2 п. 6; M8.10 §17.6г
+/// п. 1 — с id подключения): два пакета одной ночи — одна строка, новый запуск — ещё одна; ключ в
+/// аудит не попадает.
 #[tokio::test]
 async fn key_use_audit_once_per_night() {
     let m = MockModel::start();
@@ -2413,9 +2441,13 @@ async fn key_use_audit_once_per_night() {
     run(&a, night, &["з"]).await.unwrap();
     run(&a, night, &["з"]).await.unwrap();
     let rows = audits(&a, "works.model.key_use").await;
+    let model_id = models::id_for(&a, "probes").await.unwrap();
     assert_eq!(
         rows,
-        vec![json!({"vault": format!("v:{id}"), "host": format!("127.0.0.1:{}", m.port())})]
+        vec![
+            json!({"vault": format!("v:{id}"), "host": format!("127.0.0.1:{}", m.port()),
+                    "model_id": model_id})
+        ]
     );
     run(&a, manual(), &["з"]).await.unwrap();
     assert_eq!(audits(&a, "works.model.key_use").await.len(), 2);
@@ -2424,19 +2456,21 @@ async fn key_use_audit_once_per_night() {
     assert_eq!(m.count(), 3);
 }
 
-/// Проверка подключения — только человеку: по токену 403, обращений нет; без подключения — 422.
+/// Проверка подключения — только человеку: по токену 403, обращений нет; без подключения
+/// (неизвестный id) — 422.
 #[tokio::test]
 async fn model_test_token_403() {
     let m = MockModel::start();
     let a = server("test-403", |_| {}).await;
     connect(&a, &m).await;
-    ok(&a.t(Method::POST, TEST, None).await, StatusCode::FORBIDDEN);
+    let body = models::test_id(&models::id_for(&a, "probes").await.unwrap(), "probes");
+    ok(
+        &a.t(Method::POST, models::TEST, Some(body)).await,
+        StatusCode::FORBIDDEN,
+    );
     assert_eq!(m.count(), 0);
     let b = server("test-422", |_| {}).await;
-    ok(
-        &b.adm(Method::POST, TEST, None, None).await,
-        StatusCode::UNPROCESSABLE_ENTITY,
-    );
+    ok(&test(&b).await, StatusCode::UNPROCESSABLE_ENTITY);
 }
 
 /// Журнал отправок — только человеку: по токену 403; администратор читает журнал пользователя
@@ -2644,10 +2678,7 @@ async fn vault_record_problems_pause() {
     assert_eq!(pause_of(&a).await.unwrap().class, "vault");
     // перенесена в решение
     let id = vault_item(&a, "llm-2", &m.base_url(), &key()).await;
-    ok(
-        &patch(&a, json!({"works": {"model": conn_input("llm-2")}})).await,
-        StatusCode::OK,
-    );
+    ok(&save(&a, conn_input("llm-2")).await, StatusCode::OK);
     let r = a
         .t(
             Method::POST,
@@ -2679,10 +2710,7 @@ async fn vault_record_problems_pause() {
         )
         .await;
     ok(&r, StatusCode::CREATED);
-    ok(
-        &patch(&a, json!({"works": {"model": conn_input("llm-host")}})).await,
-        StatusCode::OK,
-    );
+    ok(&save(&a, conn_input("llm-host")).await, StatusCode::OK);
     assert!(pause_of(&a).await.is_none());
     assert_eq!(
         run(&a, manual(), &["з"]).await.unwrap_err().class,
@@ -2702,11 +2730,7 @@ async fn address_now_blocked_pauses() {
     test_hooks::set_host(host, &[ip("10.203.113.7")]);
     vault_item(&a, "llm", &format!("http://{host}:{}/v1", m.port()), &key()).await;
     ok(
-        &patch(
-            &a,
-            json!({"works": {"model": conn_input("llm"), "mode": "model"}}),
-        )
-        .await,
+        &save_with(&a, conn_input("llm"), json!({"works": {"mode": "model"}})).await,
         StatusCode::OK,
     );
     test_hooks::set_host(host, &[ip("127.0.0.1")]);
@@ -2774,11 +2798,7 @@ async fn run_key_isolation() {
     test_hooks::set_host(host, &[ip("203.0.113.10")]);
     vault_item(&b, "llm", &format!("https://{host}/v1"), &key()).await;
     ok(
-        &patch(
-            &b,
-            json!({"works": {"model": conn_input("llm"), "mode": "model"}}),
-        )
-        .await,
+        &save_with(&b, conn_input("llm"), json!({"works": {"mode": "model"}})).await,
         StatusCode::OK,
     );
     test_hooks::set_host(host, &[]);
@@ -2800,15 +2820,12 @@ async fn model_access_off_zero_requests() {
     let m = MockModel::start();
     let a = server("access-off", |c| c.works.model_access = ModelAccess::Off).await;
     vault_item(&a, "llm", &m.base_url(), &key()).await;
-    ok(
-        &patch(&a, json!({"works": {"model": conn_input("llm")}})).await,
-        StatusCode::OK,
-    );
+    ok(&save(&a, conn_input("llm")).await, StatusCode::OK);
     assert_eq!(
         run(&a, manual(), &["з"]).await.unwrap_err().class,
         CallClass::Blocked
     );
-    let r = a.adm(Method::POST, TEST, None, None).await;
+    let r = test(&a).await;
     common::api::problem(&r, StatusCode::CONFLICT, "works-disabled");
     assert!(
         r.json()["detail"]
@@ -2882,4 +2899,68 @@ async fn works_calls_user_session_foreign_403() {
             .await,
         StatusCode::FORBIDDEN,
     );
+}
+
+/// M8.10 §3.1, §3.2: проверка подключения сообщает ёмкость сервера модели — `total_slots` из
+/// `GET <схема>://<хост>:<порт>/props` (корень, не `/v1/props`) тем же ключом после аудита
+/// `key_use` проверки (своего аудита у `/props` нет); `/props` нет (404) или поле не число —
+/// `null`, поле в ответе есть всегда; запросы к модели и журнал — прежние (`/props` не обращение).
+#[tokio::test]
+async fn model_test_reports_total_slots() {
+    let m = MockModel::start();
+    let a = server("total-slots", |_| {}).await;
+    connect(&a, &m).await;
+    // сервер без `/props` (Ollama, облака за прокси) — неизвестно
+    let v = test(&a).await.json();
+    assert_eq!(v["ok"], true, "{v}");
+    assert!(
+        v.as_object().unwrap().contains_key("total_slots") && v["total_slots"].is_null(),
+        "{v}"
+    );
+    let props = m.props_requests();
+    assert_eq!(props.len(), 1);
+    assert_eq!(
+        (props[0].method.as_str(), props[0].path.as_str()),
+        ("GET", "/props")
+    );
+    assert_eq!(
+        props[0].header("authorization"),
+        Some(format!("Bearer {}", key()).as_str())
+    );
+    // llama-server с четырьмя слотами, затем с одним
+    m.set_total_slots(4);
+    let v = test(&a).await.json();
+    assert_eq!(
+        (v["ok"].clone(), v["total_slots"].clone()),
+        (json!(true), json!(4))
+    );
+    m.set_total_slots(1);
+    let v = test(&a).await.json();
+    assert_eq!(v["total_slots"], 1, "{v}");
+    // не число — неизвестно
+    m.set_props(Some(MockReply::json(200, json!({"total_slots": "4"}))));
+    let v = test(&a).await.json();
+    assert!(v["total_slots"].is_null(), "{v}");
+    assert_eq!(m.props_requests().len(), 4);
+    // обращения к модели и журнал — только проверки; аудит ключа — раз на проверку
+    assert_eq!(m.count(), 4);
+    assert!(
+        m.requests()
+            .iter()
+            .all(|r| r.path == "/v1/chat/completions")
+    );
+    let rows = journal(&a).await;
+    assert_eq!(rows.len(), 4);
+    assert!(rows.iter().all(|r| r.kind == "test"));
+    let keys = audits(&a, "works.model.key_use").await;
+    assert_eq!(keys.len(), 4);
+    // M8.10 §17.6г п. 1: аудит ключа проверки — с id проверенного подключения
+    let id = models::id_for(&a, "probes").await.unwrap();
+    assert!(
+        keys.iter()
+            .all(|d| d["test"] == true && d["model_id"] == json!(id)),
+        "{keys:?}"
+    );
+    // кэш ёмкости точки заполнен последней проверкой
+    assert_eq!(a.st.model_calls.props().len(), 1);
 }

@@ -1,10 +1,11 @@
 // Клиент REST API. Пути относительные: разрешаются от <base href>, который подставляет сервер.
-import { ApiError, apiError } from './apiError';
+import { ApiError, apiError, messageOf } from './apiError';
+import { CSRF_PROBLEM, csrfToken, current, forget, refreshCsrf, send, signIn, withCsrfRetry, type Me } from './session';
 import { changesCounts } from './counts';
 import type { TokenScopeInfo, TokenScopeReq } from './tokenScope';
 export type { TokenScopeInfo, TokenScopeReq } from './tokenScope';
 // только тип: REST страниц M7.3 — ленивый модуль `worksApi.ts`, в стартовую загрузку он не идёт
-import type { ModelConn, WorksSettings } from './worksApi';
+import type { WorksSettings } from './worksApi';
 import type { PreprocessSettings } from './preprocess';
 
 export interface User {
@@ -43,7 +44,7 @@ export interface IssuedToken {
 }
 
 // Отказ API — `apiError.ts` (без runtime-импортов: модульный тест разбора `Retry-After`).
-export { ApiError };
+export { ApiError, messageOf };
 
 /**
  * Стили подсветки кода сервера. Кэш — проверкой (`render.rs`, M7.2): `ETag` по хэшу содержимого
@@ -52,10 +53,19 @@ export { ApiError };
  */
 export const HIGHLIGHT_CSS = 'api/v1/render/highlight.css?v=2';
 
-// CSRF-токен живёт только в памяти (приходит в ответе на вход).
-let csrf = '';
-
-export const hasSession = (): boolean => csrf !== '';
+// Сессия вкладки — `session.ts` (M8.10 §17.6б): CSRF-токен только в памяти, повтор записи после
+// смены входа в другой вкладке, канал вкладок, восстановление входа при старте.
+export { hasSession, isCsrfProblem, refreshCsrf, restore, withCsrfRetry, type Me } from './session';
+export {
+  EXPIRED_TEXT,
+  LOGGED_OUT_TEXT,
+  UNREACHABLE_TEXT,
+  bootRetryMs,
+  bootRetryable,
+  listen as listenSession,
+  onSessionChange,
+  type SessionEvent,
+} from './session';
 
 /** Заголовок выбора пользователя: администратор действует от имени `user`. */
 const USER_HEADER = 'X-Zam-User';
@@ -90,10 +100,11 @@ function notifyEntriesChanged(user: string | undefined): void {
   for (const cb of entriesChanged) cb(user);
 }
 
-/** Запрос к API: CSRF для изменяющих методов, выбор пользователя, разбор problem+json; успешный
- * запрос, меняющий числа разделов (`changesCounts`, `counts.ts`), помечает их устаревшими. Экспорт —
- * для ленивых модулей, которым нужен сам ответ (файл экспорта заметки и его `Content-Disposition`,
- * M8.6). */
+/** Запрос к API: выбор пользователя, тело JSON или `FormData`; CSRF, разбор problem+json и повтор
+ * после смены входа в другой вкладке (403 `/problems/csrf`) — `send` (`session.ts`, M8.10
+ * §17.6б п. 3). Успешный запрос, меняющий числа разделов (`changesCounts`, `counts.ts`), помечает
+ * их устаревшими. Экспорт — для ленивых модулей, которым нужен сам ответ (файл экспорта заметки и
+ * его `Content-Disposition`, M8.6). */
 export async function request(method: string, path: string, r: Req = {}): Promise<Response> {
   const headers: Record<string, string> = { ...r.headers };
   let body: BodyInit | undefined;
@@ -104,24 +115,8 @@ export async function request(method: string, path: string, r: Req = {}): Promis
     headers['Content-Type'] = 'application/json';
     body = JSON.stringify(r.body);
   }
-  if (method !== 'GET' && csrf) headers['X-CSRF-Token'] = csrf;
   if (r.user) headers[USER_HEADER] = r.user;
-  const resp = await fetch(`api/v1/${path}`, {
-    method,
-    headers,
-    credentials: 'same-origin',
-    body,
-    signal: r.signal,
-  });
-  if (!resp.ok) {
-    let text = '';
-    try {
-      text = await resp.text();
-    } catch {
-      /* тело оборвано */
-    }
-    throw apiError(resp.status, resp.statusText, text, resp.headers.get('Retry-After'));
-  }
+  const resp = await send(method, path, { headers, body, signal: r.signal });
   if (changesCounts(method, path)) notifyEntriesChanged(r.user);
   return resp;
 }
@@ -140,54 +135,32 @@ export async function call<T>(
   return (await resp.json()) as T;
 }
 
-export async function login(loginName: string, password: string): Promise<void> {
-  const r = await call<{ csrf: string }>('POST', 'auth/login', { login: loginName, password });
-  csrf = r.csrf;
-}
+/** Вход в WebUI: сессия вкладки и кто вошёл (`signIn`, `session.ts`); остальные вкладки узнают о
+ * входе по каналу `zam-session`. */
+export const login = (loginName: string, password: string): Promise<Me> => signIn(loginName, password);
 
+/** Выход: сессия на сервере закрыта, вкладка забывает CSRF, остальные вкладки узнают по каналу. */
 export async function logout(): Promise<void> {
   try {
     await call<void>('POST', 'auth/logout');
   } finally {
-    csrf = '';
+    forget();
   }
-}
-
-export interface Me {
-  /** `admin` — администратор из конфигурации, `user` — пользователь (§11.4). */
-  kind: 'admin' | 'user';
-  /** Чем входили: логин администратора или имя пользователя. */
-  login: string;
-  /** Имя пользователя базы. */
-  name: string;
-  user_id: string;
-  /** Пароль задал администратор: до смены доступна только смена пароля. */
-  must_change_password: boolean;
-  csrf: string;
 }
 
 /** Сессия администратора (разделы «Пользователи», «Настройки», полный «Индекс»). */
 export const isAdminSession = (m: Me): boolean => m.kind !== 'user';
 
-export const me = () => call<Me>('GET', 'auth/me');
-
-/** Восстанавливает вход по живой cookie-сессии (после F5); `null` — нужен экран входа. */
-export async function restore(): Promise<Me | null> {
-  try {
-    const r = await me();
-    csrf = r.csrf;
-    return r;
-  } catch (e) {
-    if (e instanceof ApiError && e.status === 401) return null;
-    throw e;
-  }
-}
+/** Текущий вход с принятием его CSRF-токена (`current`, `session.ts`). Восстановление входа при
+ * старте — `restore`: `null` только на 401, сеть и 5xx — исключение (M8.10 §17.6б п. 6). */
+export const me = (): Promise<Me> => current();
 export const listUsers = () => call<User[]>('GET', 'admin/users');
 export const listTokens = (userId: string) =>
   call<TokenInfo[]>('GET', `admin/users/${userId}/tokens`);
 export const createUser = (name: string) =>
   call<{ user: User; token: IssuedToken }>('POST', 'admin/users', { name });
-/** Выпуск токена пользователю `userId`; `scope` — область (M8.2), `null` — «всё» (поле не уходит). */
+/** Выпуск токена пользователю `userId`; `scope` — область (M8.2), `null` — «всё» (поле не
+ * уходит). */
 export const issueToken = (userId: string, name: string, access: Access, scope: TokenScopeReq | null = null) =>
   call<IssuedToken>('POST', `admin/users/${userId}/tokens`, scope ? { name, access, scope } : { name, access });
 export const revokeToken = (id: string) => call<void>('DELETE', `admin/tokens/${id}`);
@@ -315,8 +288,9 @@ export interface SpaceCounts {
   open: { questions: number; tasks: number };
   /** Живые заметки без папок. */
   notes: number;
-  /** Шаги планов — подзадачи `part_of` среди `journals.tasks` (без них — задачи верхнего уровня доски,
-   * `top_level=1`); признак `space_counts_steps` (M7.3 §6.14 п. 10). Старый сервер поля не отдаёт. */
+  /** Шаги планов — подзадачи `part_of` среди `journals.tasks` (без них — задачи верхнего уровня
+   * доски, `top_level=1`); признак `space_counts_steps` (M7.3 §6.14 п. 10). Старый сервер поля не
+   * отдаёт. */
   task_steps?: number;
 }
 export const spaceCounts = (user: string, space: string) =>
@@ -431,6 +405,11 @@ export interface Attachment {
   extract_error: string | null;
   /** Текста нет (скан): нужно распознавание. */
   ocr_needed: boolean;
+  /**
+   * Разобран не полностью: не уложился в срок (M8.10 §5.3, признак `docs_retry`; у старого
+   * сервера поля нет).
+   */
+  extract_partial?: boolean;
   /** Ссылка для Markdown (`_attachments/<sha>/<имя>`). */
   link: string;
   created_at: string;
@@ -438,6 +417,29 @@ export interface Attachment {
 
 export const listAttachments = (user: string, node: string) =>
   call<Attachment[]>('GET', `nodes/${q(node)}/attachments`, undefined, user);
+
+/** Итог «Разобрать снова» (`POST /spaces/{space}/attachments/retry`, M8.10 §5.3). */
+export interface RetryReport {
+  queued: number;
+  /** Поставленных по причине: `parse_timeout`, `parse_crash`, `parse_oom`, `blob_missing`,
+   * `partial`, `parse_error`, `unsupported`. */
+  by_reason: Record<string, number>;
+  /** Не поставленные из `ids`: `not_found`, `too_large`, `blob_missing`, `pending`, `done` или
+   * иной код неудачи. */
+  skipped: { id: string; reason: string }[];
+}
+
+/**
+ * «Разобрать снова» (признак `docs_retry`): документы `ids` пространства `space` (без `ids` —
+ * все сбои и частичные пространства) снова в очереди на разбор. Право записи в пространство.
+ */
+export const retryAttachments = (user: string, space: string, ids?: string[]) =>
+  call<RetryReport>(
+    'POST',
+    `spaces/${q(space)}/attachments/retry`,
+    ids ? { ids } : {},
+    user,
+  );
 
 /** Открепление вложения от заметки (право записи). */
 export const detachAttachment = (user: string, node: string, sha: string, filename: string) =>
@@ -518,7 +520,8 @@ export interface ImportReport {
   remapped_total: number;
 }
 
-/** Состояние задания (`GET /spaces/{space}/imports/{job}`); итог живёт на сервере час (ТЗ §16.4). */
+/** Состояние задания (`GET /spaces/{space}/imports/{job}`); итог живёт на сервере час (ТЗ
+ * §16.4). */
 export interface ImportJob {
   job: string;
   state: 'running' | 'done' | 'failed';
@@ -543,6 +546,10 @@ export interface ImportJob {
  * задания (`importJob`, пре-флайт N33). `signal` прерывает отправку до ответа (`x.abort()`):
  * промис отклоняется `DOMException` `AbortError` «отправка прервана» (`isImportAborted`), сервер
  * снимает резерв задания и пишет аудит `space.import.done` с `reason: client` — задания нет.
+ * Перед отправкой CSRF вкладки сверяется с сервером (`refreshCsrf`: обрыв большого тела прячет
+ * отказ CSRF); отказ 403 `/problems/csrf` (вход сменился в другой вкладке) — CSRF вкладки
+ * восстанавливается и архив уходит ещё раз, ровно один, ход — заново (`withCsrfRetry`, M8.10
+ * §17.6б п. 3).
  */
 export function importArchive(
   user: string,
@@ -556,6 +563,19 @@ export function importArchive(
   if (o.axioms === 'keep') p.set('axioms', 'keep');
   p.set('dry_run', String(o.dryRun));
   const aborted = () => new DOMException('отправка прервана', 'AbortError');
+  return refreshCsrf().then(() => withCsrfRetry(() => sendArchive(user, space, file, p, onprogress, aborted, signal)));
+}
+
+/** Одна отправка архива `importArchive` (заголовок CSRF — текущий токен вкладки). */
+function sendArchive(
+  user: string,
+  space: string,
+  file: File,
+  p: URLSearchParams,
+  onprogress: (sent: number, total: number) => void,
+  aborted: () => DOMException,
+  signal?: AbortSignal,
+): Promise<ImportStarted> {
   if (signal?.aborted) return Promise.reject(aborted());
   return new Promise((resolve, reject) => {
     const x = new XMLHttpRequest();
@@ -566,6 +586,7 @@ export function importArchive(
     x.open('POST', `api/v1/spaces/${q(space)}/import?${p}`);
     x.setRequestHeader('Content-Type', 'application/zip');
     x.setRequestHeader('X-Zam-Expected-Bytes', String(file.size));
+    const csrf = csrfToken();
     if (csrf) x.setRequestHeader('X-CSRF-Token', csrf);
     if (user) x.setRequestHeader(USER_HEADER, user);
     x.upload.onprogress = (e) => onprogress(e.loaded, e.lengthComputable ? e.total : file.size);
@@ -595,7 +616,7 @@ export function importArchive(
 /** Заголовки CSRF и выбора пользователя — как у `request` — для `XMLHttpRequest` ленивых окон с
  * ходом отправки (анализ документов импорта, M8.6). */
 export const xhrHeaders = (user: string): Record<string, string> => ({
-  ...(csrf && { 'X-CSRF-Token': csrf }),
+  ...(csrfToken() && { 'X-CSRF-Token': csrfToken() }),
   ...(user && { [USER_HEADER]: user }),
 });
 
@@ -603,7 +624,8 @@ export const xhrHeaders = (user: string): Record<string, string> => ({
 export const isImportAborted = (e: unknown): boolean => e instanceof DOMException && e.name === 'AbortError';
 
 /** Состояние задания импорта; итог без `dry_run` (готово или ошибка — запись могла начаться)
- * помечает числа разделов пользователя устаревшими — та же точка, что у `request` (пре-флайт N33). */
+ * помечает числа разделов пользователя устаревшими — та же точка, что у `request` (пре-флайт
+ * N33). */
 export async function importJob(user: string, space: string, job: string): Promise<ImportJob> {
   const j = await call<ImportJob>('GET', `spaces/${q(space)}/imports/${q(job)}`, undefined, user);
   if (j.state !== 'running' && !j.dry_run) notifyEntriesChanged(user);
@@ -813,7 +835,17 @@ export interface IndexStatus {
     /** Id задания: у одного узла неудавшихся заданий может быть несколько. */
     id: number;
     user_id: string;
-    node_id: string;
+    /**
+     * Узел: цель-узел или заметка-владелец документа вложения (её `path`). Нет у записи журнала и
+     * у документа, чья заметка удалена насовсем.
+     */
+    node_id?: string;
+    /** Цель — запись журнала (пути нет). */
+    entry_id?: string;
+    /** Цель — документ вложения (M8.10 §5.3: «Разобрать снова» по `ids`); путь — заметки. */
+    attachment_id?: string;
+    /** Код причины неудачи документа вложения (`parse_timeout`, `too_large`…). */
+    reason?: string | null;
     /** Пространство и путь узла; `null` — узел удалён насовсем. */
     space_id: string | null;
     path: string | null;
@@ -876,6 +908,10 @@ export interface BackupStatus {
  * сервера (M8.9 §5.3 п. 2). */
 export type BackupBy = 'webui' | 'schedule' | 'update';
 
+/** Кем снята готовая копия — поле `by` описи (M8.10 §11 M7): кто держал замок копии в процессе
+ * сервера (`BackupBy`) или `zam-server backup` из консоли. */
+export type CopyBy = BackupBy | 'console';
+
 /** Итог копии без пути: имя каталога копии и числа отчёта. */
 export interface BackupReport {
   name: string;
@@ -899,6 +935,8 @@ export interface BackupCopy {
   dbs: number;
   blobs: number;
   drift: string[];
+  /** Кем снята; опись без поля (копии до 0.0.35-m8.10) — `null`. */
+  by?: CopyBy | null;
 }
 
 /** `GET /admin/backups`: `dir` — каталог копий (только администратору), `at` — `HH:MM` UTC;
@@ -1024,7 +1062,8 @@ export interface UpdateCheck {
   error: string | null;
 }
 
-/** Доступный выпуск: `notes` — текст выпуска (Markdown GitHub, чужое содержимое — только текстом). */
+/** Доступный выпуск: `notes` — текст выпуска (Markdown GitHub, чужое содержимое — только
+ * текстом). */
 export interface UpdateRelease {
   version: string;
   published_at: string | null;
@@ -1042,7 +1081,8 @@ export interface ClientSeen {
 }
 
 /** `GET /admin/update`: версия, платформа и сборка сервера, режим, проверка выпусков, доступная
- * версия, выпуск без комплекта своей платформы, ход задачи и клиенты (недавние первыми). */
+ * версия, выпуск без комплекта своей платформы (`newer_missing` — чего в нём нет: `no_asset` —
+ * архива, `no_sums` — `SHA256SUMS`; M8.10), ход задачи и клиенты (недавние первыми). */
 export interface UpdateView {
   current: string;
   platform: string;
@@ -1051,6 +1091,7 @@ export interface UpdateView {
   check: UpdateCheck;
   available: UpdateRelease | null;
   newer_without_asset: string | null;
+  newer_missing?: 'no_asset' | 'no_sums' | null;
   job: UpdateJob | null;
   clients: ClientSeen[];
 }
@@ -1335,7 +1376,8 @@ export function listEntries(user: string, space: string, f: EntryQuery) {
 }
 
 /** Число живых записей вида по статусам с фильтрами ленты (`GET …/entries/counts`, M6.5 §9):
- * все статусы вида, нулевые тоже; `topLevel` — задачи без подзадач (вкладки доски, M7 §5.5 п. 4). */
+ * все статусы вида, нулевые тоже; `topLevel` — задачи без подзадач (вкладки доски, M7 §5.5
+ * п. 4). */
 export function entryCounts(
   user: string,
   space: string,
@@ -1474,7 +1516,8 @@ export interface ReportQuery {
   limit?: number;
 }
 
-/** Лента отчётов решения (новые — первыми; в корзине — по времени удаления), курсор — `next_cursor`. */
+/** Лента отчётов решения (новые — первыми; в корзине — по времени удаления), курсор —
+ * `next_cursor`. */
 export function listReports(user: string, space: string, f: ReportQuery) {
   const p = new URLSearchParams({ kind: 'report' });
   if (f.tag) p.set('tag', f.tag);
@@ -1859,7 +1902,8 @@ export const solutionAccess = (guid: string) =>
   );
 export const approveAccess = (guid: string, user: string, access: Access) =>
   call<AccessEntry>('POST', `solutions/${q(guid)}/access/${q(user)}/approve`, { access });
-/** Только смена режима одобренного участника: не одобренный — 409 (отозванного снова не одобряет). */
+/** Только смена режима одобренного участника: не одобренный — 409 (отозванного снова не
+ * одобряет). */
 export const changeAccessMode = (guid: string, user: string, access: Access) =>
   call<AccessEntry>('POST', `solutions/${q(guid)}/access/${q(user)}/mode`, { access });
 export const rejectAccess = (guid: string, user: string, reason: string) =>
@@ -1873,7 +1917,8 @@ export const revokeAccess = (guid: string, user: string) =>
 
 // ---- настройки сервера (администратор) ----
 
-/** Агент со своим шаблоном блока (§15.5): Claude Code, AGENTS.md (Codex, Cursor и др.), Codex с хуками. */
+/** Агент со своим шаблоном блока (§15.5): Claude Code, AGENTS.md (Codex, Cursor и др.), Codex с
+ * хуками. */
 export type TemplateAgent = 'claude' | 'agents' | 'codex';
 /** Агент «Подключения агента»: шаблонные и Kimi Code (M8: блок — шаблон Codex, хуки Kimi). */
 export type AgentKind = TemplateAgent | 'kimi';
@@ -1886,6 +1931,9 @@ export const LANGS: Lang[] = ['ru', 'en'];
 
 export interface Settings {
   rules: { agent_write: boolean };
+  /** Умолчание справки локальной модели у пользователей без своего выбора (M8.10 §17.5, признак
+   * `preprocess_server_default`); сервер старше поля не шлёт. */
+  preprocess?: { default_enabled: boolean };
   /** Шаблоны блока инструкции: ключ `<agent>.<lang>`, `custom` — свой (не по умолчанию). */
   agent_setup: { version: number; templates: Record<string, { text: string; custom: boolean }> };
 }
@@ -1893,7 +1941,11 @@ export interface Settings {
 export const getSettings = () => call<Settings>('GET', 'admin/settings');
 export const setAgentWrite = (on: boolean) =>
   call<Settings>('PATCH', 'admin/settings', { rules: { agent_write: on } });
-/** Сохранить шаблон (`text`) или сбросить к умолчанию (`null`); версия растёт, если текст изменился. */
+/** Умолчание справки локальной модели у пользователей (M8.10 §17.5). */
+export const setPreprocessDefault = (on: boolean) =>
+  call<Settings>('PATCH', 'admin/settings', { preprocess: { default_enabled: on } });
+/** Сохранить шаблон (`text`) или сбросить к умолчанию (`null`); версия растёт, если текст
+ * изменился. */
 export const saveTemplate = (key: string, text: string | null) =>
   call<Settings>('PATCH', 'admin/settings', { agent_setup: { templates: { [key]: text } } });
 
@@ -2046,9 +2098,12 @@ export interface UserSettings {
   rules?: RulesSettings;
   /** Исполнитель внутренних работ (M7.3 §6.1 п. 2; страница «Внутренние работы», `worksApi.ts`). */
   works?: WorksSettings;
-  /** Локальный препроцессинг запроса (M8.4 §11; блок «Подключения агента», разбор — `preprocess.ts`).
-   * Сервер старше 0.0.25-m8.4 поля не шлёт. */
-  preprocess?: PreprocessSettings<ModelConn>;
+  /** Справка к запросу агента — локальный препроцессинг (M8.4 §11; вкладка «Локальные модели»,
+   * разбор — `preprocess.ts`). Сервер старше 0.0.25-m8.4 поля не шлёт. */
+  preprocess?: PreprocessSettings;
+  /** Подключения моделей и модель у каждой задачи (M8.10 §17.6г, признак `local_models`; разбор —
+   * `parseModels` из `localModels.ts`). Сервер без признака поля не шлёт. */
+  models?: unknown;
 }
 
 /** Свои настройки (`own`) или пользователя `userId` (администратор). */
@@ -2351,9 +2406,10 @@ const ACCESS_TEXT: Record<string, string> = {
   revoked: 'доступ к решению отозван владельцем',
 };
 
-/** Ошибка → текст для человека: известные `type`/`code` problem+json — по-русски. */
+/** Ошибка → текст для человека: сбой связи (`messageOf` → `netErrorText`: нет ответа, истёк срок
+ * — M8.10 §11, D62) и известные `type`/`code` problem+json — по-русски. */
 export function errorText(e: unknown): string {
-  if (!(e instanceof ApiError)) return e instanceof Error ? e.message : 'Ошибка';
+  if (!(e instanceof ApiError)) return messageOf(e);
   const p = e.problem;
   const type = typeof p?.type === 'string' ? p.type : '';
   const code = typeof p?.code === 'string' ? p.code : '';
@@ -2362,6 +2418,8 @@ export function errorText(e: unknown): string {
     const st = typeof p?.state === 'string' ? p.state : '';
     return `Нет доступа: ${ACCESS_TEXT[st] ?? 'доступа к решению нет'}.`;
   }
+  // вход в браузере сменился, повтор не помог (`send`, M8.10 §17.6б п. 3): текст сервера
+  if (type === CSRF_PROBLEM) return e.message;
   if (type === '/problems/vault-locked') return e.message;
   if (type === '/problems/term-conflict') return e.message;
   if (type === '/problems/task-claimed') return 'Задача захвачена другой сессией.';

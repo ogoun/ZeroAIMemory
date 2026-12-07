@@ -59,8 +59,12 @@ async fn main_csp_unchanged() {
 
 #[tokio::test]
 async fn viewer_pdf_has_own_csp_and_base_href() {
-    for (base, uri) in [("/memory", "/memory/viewer/pdf"), ("", "/viewer/pdf")] {
-        let app = app("web-viewer", base).await;
+    // у каждого сервера свой каталог: база первого ещё открыта его фоновыми задачами
+    for (name, base, uri) in [
+        ("web-viewer-base", "/memory", "/memory/viewer/pdf"),
+        ("web-viewer-root", "", "/viewer/pdf"),
+    ] {
+        let app = app(name, base).await;
         let (st, h, body) = get(&app, uri).await;
         assert_eq!(st, StatusCode::OK, "{uri}");
         assert!(ctype(&h).starts_with("text/html"), "{}", ctype(&h));

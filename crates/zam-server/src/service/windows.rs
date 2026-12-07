@@ -87,6 +87,8 @@ pub struct InstallPlan {
     /// Предел запуска по конфигу ([`super::start_limit`]) — для описания `--print`.
     pub start_limit: Duration,
     pub logs_dir: PathBuf,
+    /// Строки прав каталогов «было → стало» (M8.10 §10.1; `--print` — план) — в описание.
+    pub acl: Vec<String>,
 }
 
 impl InstallPlan {
@@ -99,9 +101,14 @@ impl InstallPlan {
         ]
     }
 
-    /// Описание для `--print`: что будет зарегистрировано.
+    /// Описание для `--print`: что будет зарегистрировано; права каталогов — строками
+    /// `права: …` (M8.10 §10.1).
     pub fn describe(&self) -> String {
-        format!(
+        let mut acl = String::new();
+        for l in &self.acl {
+            acl.push_str(&format!("права: {l}\n"));
+        }
+        acl + &format!(
             "служба: {name} ({display})\n\
              binPath: \"{exe}\" service run --config \"{cfg}\"\n\
              запуск: автоматически, учётная запись LocalSystem, тип OwnProcess\n\
@@ -392,6 +399,136 @@ pub fn stopped(name: &str) -> Result<bool, ServiceError> {
     Ok(st.current_state == ServiceState::Stopped)
 }
 
+/// Служба `name` зарегистрирована в SCM (M8.10 §10.2: помощник обновления проверяет права
+/// установки только при установленной службе). Нет такой службы — `false`; прочие ошибки SCM —
+/// `true`: проверка прав не пропускается из-за сбоя запроса.
+pub fn installed(name: &str) -> bool {
+    if validate_name(name).is_err() {
+        return false;
+    }
+    match ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
+        .and_then(|m| m.open_service(name, ServiceAccess::QUERY_STATUS))
+    {
+        Ok(_) => true,
+        Err(e) => os_err(&e) != Some(DOES_NOT_EXIST),
+    }
+}
+
+/// Первое слово командной строки `binPath` службы: путь в кавычках или до пробела.
+fn bin_exe(bin_path: &str) -> &str {
+    let s = bin_path.trim_start();
+    match s.strip_prefix('"') {
+        Some(rest) => rest.split('"').next().unwrap_or(rest),
+        None => s.split(' ').next().unwrap_or(s),
+    }
+}
+
+/// Путь после `--config` в командной строке `binPath` (в кавычках или до пробела).
+fn bin_config(bin_path: &str) -> Option<PathBuf> {
+    let rest = bin_path.split_once(" --config ")?.1.trim_start();
+    let word = match rest.strip_prefix('"') {
+        Some(q) => q.split('"').next().unwrap_or(q),
+        None => rest.split(' ').next().unwrap_or(rest),
+    };
+    (!word.is_empty()).then(|| PathBuf::from(word))
+}
+
+/// Служба SCM, чей `binPath` запускает `exe` (M8.10 §10.2: `doctor acl:*` — только у
+/// установленной службы), с `--config` её `binPath`. Перечисление служб Win32
+/// (`EnumServicesStatusExW`) и их `binPath` (`QueryServiceConfigW`); не нашлась или SCM
+/// недоступен — `None`.
+pub fn installed_for(exe: &Path) -> Option<super::Installed> {
+    use windows::Win32::System::Services::{
+        CloseServiceHandle, ENUM_SERVICE_STATUS_PROCESSW, EnumServicesStatusExW, OpenSCManagerW,
+        OpenServiceW, QUERY_SERVICE_CONFIGW, QueryServiceConfigW, SC_ENUM_PROCESS_INFO,
+        SC_MANAGER_CONNECT, SC_MANAGER_ENUMERATE_SERVICE, SERVICE_QUERY_CONFIG, SERVICE_STATE_ALL,
+        SERVICE_WIN32,
+    };
+    use windows::core::PCWSTR;
+    let want = exe.to_string_lossy().to_lowercase();
+    // SAFETY: дескрипторы SCM и служб закрываются CloseServiceHandle; буферы — `u64` (выравнивание
+    // структур), размеры — из первого вызова; строки структур указывают внутрь буферов и
+    // читаются до их освобождения
+    unsafe {
+        let scm = OpenSCManagerW(
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SC_MANAGER_CONNECT | SC_MANAGER_ENUMERATE_SERVICE,
+        )
+        .ok()?;
+        let mut names: Vec<Vec<u16>> = Vec::new();
+        let mut resume = 0u32;
+        loop {
+            let (mut need, mut count) = (0u32, 0u32);
+            let _ = EnumServicesStatusExW(
+                scm,
+                SC_ENUM_PROCESS_INFO,
+                SERVICE_WIN32,
+                SERVICE_STATE_ALL,
+                None,
+                &mut need,
+                &mut count,
+                Some(&mut resume),
+                PCWSTR::null(),
+            );
+            if need == 0 {
+                break;
+            }
+            let mut buf = vec![0u64; (need as usize).div_ceil(8)];
+            let bytes =
+                std::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<u8>(), buf.len() * 8);
+            let r = EnumServicesStatusExW(
+                scm,
+                SC_ENUM_PROCESS_INFO,
+                SERVICE_WIN32,
+                SERVICE_STATE_ALL,
+                Some(bytes),
+                &mut need,
+                &mut count,
+                Some(&mut resume),
+                PCWSTR::null(),
+            );
+            let list = std::slice::from_raw_parts(
+                buf.as_ptr().cast::<ENUM_SERVICE_STATUS_PROCESSW>(),
+                count as usize,
+            );
+            for e in list {
+                let mut w = e.lpServiceName.as_wide().to_vec();
+                w.push(0);
+                names.push(w);
+            }
+            if r.is_ok() || resume == 0 {
+                break;
+            }
+        }
+        let mut found = None;
+        for n in &names {
+            let Ok(h) = OpenServiceW(scm, PCWSTR(n.as_ptr()), SERVICE_QUERY_CONFIG) else {
+                continue;
+            };
+            let mut need = 0u32;
+            let _ = QueryServiceConfigW(h, None, 0, &mut need);
+            let mut buf = vec![0u64; (need as usize).div_ceil(8).max(1)];
+            let cfg = buf.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>();
+            let ok = QueryServiceConfigW(h, Some(cfg), (buf.len() * 8) as u32, &mut need).is_ok();
+            let _ = CloseServiceHandle(h);
+            if !ok || (*cfg).lpBinaryPathName.is_null() {
+                continue;
+            }
+            let bin = (*cfg).lpBinaryPathName.to_string().unwrap_or_default();
+            if bin_exe(&bin).to_lowercase() == want {
+                found = Some(super::Installed {
+                    name: String::from_utf16_lossy(&n[..n.len() - 1]),
+                    config: bin_config(&bin),
+                });
+                break;
+            }
+        }
+        let _ = CloseServiceHandle(scm);
+        found
+    }
+}
+
 pub fn status(name: &str) -> Result<(), ServiceError> {
     validate_name(name)?;
     let what = "состояние службы";
@@ -503,6 +640,14 @@ impl Progress {
         Some((to, 1))
     }
 
+    /// `StartPending` — часы с `now` и предел `start_limit`; прочие состояния — только предел.
+    fn rearm(&mut self, now: Instant, start_limit: Duration) {
+        self.start_limit = start_limit;
+        if self.state == ServiceState::StartPending {
+            self.since = now;
+        }
+    }
+
     fn tick(&mut self, now: Instant) -> Tick {
         let limit = match self.state {
             ServiceState::Stopped => return Tick::Done,
@@ -573,6 +718,12 @@ impl Reporter {
     /// Предел запуска — по конфигу ([`super::start_limit`]; до его чтения — [`START_LIMIT`]).
     fn set_start_limit(&self, limit: Duration) {
         self.lock().start_limit = limit;
+    }
+
+    /// После доводки обновления (M8.10 §9.2.6): предел запуска `limit` и его часы — с этого
+    /// момента (доводка не съедает срок запуска сервера).
+    fn rearm(&self, limit: Duration) {
+        self.lock().rearm(Instant::now(), limit);
     }
 
     fn watchdog(self: &Arc<Self>) {
@@ -656,19 +807,21 @@ fn service_main(arguments: Vec<OsString>) {
     reporter.watchdog();
     let code = match serve(&name, args, signal, &reporter) {
         Ok(()) => ServiceExitCode::NO_ERROR,
-        Err(()) => ServiceExitCode::ServiceSpecific(1),
+        Err(code) => ServiceExitCode::ServiceSpecific(code),
     };
     reporter.set(ServiceState::Stopped, code);
 }
 
-/// Конфиг, рабочий каталог (каталог exe — как `WorkingDirectory` юнита), сервер до общего
-/// сигнала остановки. Ошибка — в журнал сервера или в [`START_ERROR_FILE`].
+/// Конфиг, рабочий каталог (каталог exe — как `WorkingDirectory` юнита), доводка прерванного
+/// обновления (M8.10 §9.2.6), сервер до общего сигнала остановки. Ошибка — в журнал сервера или
+/// в [`START_ERROR_FILE`]; `Err` — код `ServiceSpecific` (1 — сбой, доводка вернула прежний exe —
+/// `update::apply::EXIT_RECOVERED`).
 fn serve(
     name: &str,
     args: RunArgs,
     signal: ShutdownSignal,
     reporter: &Arc<Reporter>,
-) -> Result<(), ()> {
+) -> Result<(), u32> {
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf));
@@ -679,14 +832,47 @@ fn serve(
         Ok(c) => c,
         Err(e) => {
             write_start_error(None, &e.message);
-            return Err(());
+            return Err(1);
         }
     };
     let data_dir = cfg.data_dir.clone();
+    let start_limit = super::start_limit(cfg.update.start_timeout_s);
     reporter.set_stop_limit(super::stop_timeout(cfg.qdrant.shutdown_flush_wait_ms));
-    reporter.set_start_limit(super::start_limit(cfg.update.start_timeout_s));
+    reporter.set_start_limit(start_limit);
     if let Ok(mut d) = reporter.data_dir.lock() {
         *d = Some(data_dir.clone());
+    }
+    // M8.10 §9.2.6: доводка прерванного обновления — до сервера, без управления службой (служба —
+    // этот процесс); долгий откат баз — под пределом `StartPending` не меньше
+    // `RECOVER_START_LIMIT`, после — часы запуска сервера заново
+    if let Some(config) = args
+        .config
+        .as_deref()
+        .and_then(|p| std::path::absolute(p).ok())
+    {
+        use crate::update::apply::{RECOVER_START_LIMIT, StartDecision, at_service_start};
+        reporter.set_start_limit(start_limit.max(RECOVER_START_LIMIT));
+        let decision = at_service_start(&config, name, &data_dir);
+        reporter.rearm(start_limit);
+        match decision {
+            StartDecision::Proceed => {}
+            StartDecision::Restart(code) => {
+                write_start_error(
+                    Some(&data_dir),
+                    "обновление было прервано: прежние файлы возвращены, служба остановлена, \
+                     чтобы менеджер служб запустил её прежней версией (журнал — \
+                     data_dir\\update\\update.log)",
+                );
+                return Err(u32::try_from(code).unwrap_or(1));
+            }
+            StartDecision::Failed(msg) => {
+                write_start_error(Some(&data_dir), &msg);
+                return Err(1);
+            }
+            StartDecision::Logged(msg) => {
+                write_start_error(Some(&data_dir), &format!("{msg} (служба запускается)"));
+            }
+        }
     }
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -695,7 +881,7 @@ fn serve(
         Ok(rt) => rt,
         Err(e) => {
             write_start_error(Some(&data_dir), &format!("runtime: {e}"));
-            return Err(());
+            return Err(1);
         }
     };
     let pw = std::env::var("ZAM_ADMIN_PASSWORD").ok();
@@ -724,6 +910,7 @@ fn serve(
     res.map_err(|e| {
         tracing::error!(error = %format!("{e:#}"), "служба остановлена с ошибкой");
         write_start_error(Some(&data_dir), &format!("{e:#}"));
+        1
     })
 }
 
@@ -751,6 +938,39 @@ fn write_start_error(data_dir: Option<&Path>, msg: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// M8.10 §9.2.6: доводка обновления в `StartPending` — под пределом не меньше
+    /// `RECOVER_START_LIMIT` (70 мин), после неё предел запуска и его часы — заново.
+    #[test]
+    fn watchdog_rearm_after_recovery() {
+        use crate::update::apply::RECOVER_START_LIMIT;
+        let t0 = Instant::now();
+        let s = |n: u64| t0 + Duration::from_secs(n);
+        let limit = super::super::start_limit(900);
+        let mut p = Progress::new(t0, limit.max(RECOVER_START_LIMIT), Duration::from_secs(60));
+        // долгий откат баз: дольше обычного предела запуска, но в пределе доводки
+        let done = limit.as_secs() + 600;
+        assert!(done < RECOVER_START_LIMIT.as_secs());
+        assert!(matches!(
+            p.tick(s(done)),
+            Tick::Report(ServiceState::StartPending, _)
+        ));
+        p.rearm(s(done), limit);
+        let last = done + limit.as_secs();
+        assert!(matches!(
+            p.tick(s(last)),
+            Tick::Report(ServiceState::StartPending, _)
+        ));
+        assert_eq!(
+            p.tick(s(last + 1)),
+            Tick::Expired(ServiceState::StartPending)
+        );
+        // не `StartPending` — часы не трогаются
+        let mut q = Progress::new(t0, limit, Duration::from_secs(60));
+        q.transition(ServiceState::Running, s(1));
+        q.rearm(s(500), limit);
+        assert_eq!(q.since, s(1));
+    }
 
     /// Сторожевой таймер: `checkpoint` растёт в состояниях ожидания до предела, после — истечение
     /// и `Stopped`; переходы назад не допускаются (I-3).
@@ -840,9 +1060,34 @@ mod tests {
             timeout: super::super::stop_timeout(14_000),
             start_limit: super::super::start_limit(900),
             logs_dir: PathBuf::from(r"C:\ZeroAIMemory\data\logs"),
+            acl: vec![r"каталог установки C:\ZeroAIMemory: уже закрыт, обход не нужен".into()],
         };
         let d = p.describe();
+        assert!(
+            d.starts_with(r"права: каталог установки C:\ZeroAIMemory: уже закрыт"),
+            "{d}"
+        );
         assert!(d.contains("пределы: запуск 1800 с"), "{d}");
+        // первое слово binPath — путь exe (в кавычках или до пробела)
+        assert_eq!(
+            bin_exe(r#""C:\Program Files\Z\zam-server.exe" service run --config "C:\c.toml""#),
+            r"C:\Program Files\Z\zam-server.exe"
+        );
+        assert_eq!(bin_exe(r"C:\Windows\x.exe -k netsvcs"), r"C:\Windows\x.exe");
+        // рецензия T4, Minor 10: `doctor` без `--config` берёт конфигурацию службы
+        assert_eq!(
+            bin_config(
+                r#""C:\Program Files\Z\zam-server.exe" service run --config "C:\a b\c.toml""#
+            ),
+            Some(PathBuf::from(r"C:\a b\c.toml"))
+        );
+        assert_eq!(
+            bin_config(r"C:\Z\zam-server.exe service run --config C:\c.toml"),
+            Some(PathBuf::from(r"C:\c.toml"))
+        );
+        assert_eq!(bin_config(r"C:\Windows\x.exe -k netsvcs"), None);
+        assert!(installed_for(Path::new(r"C:\нет\zam-server.exe")).is_none());
+        assert!(!installed("zam-server-test-not-registered"));
         assert!(
             d.contains(r#"binPath: "C:\ZeroAIMemory\zam-server.exe" service run --config "C:\ZeroAIMemory\config.toml""#),
             "{d}"

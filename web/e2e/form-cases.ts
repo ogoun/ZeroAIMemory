@@ -15,7 +15,9 @@
 // модели — сценарии `works.spec.ts`: строки перечня рассчитаны на одно окно над страницей); M7.6
 // задачи 6 — форма «Настройки сервера» на странице «Администрирование → Внутренние работы» и окно
 // «Предел токенов» (своя страница и таблица администратора); M7.7 задачи 6б — окно смены режима
-// участника решения (строка — рядом с прочими окнами доступа).
+// участника решения (строка — рядом с прочими окнами доступа). M8.10 T13д (§17.6г п. 7): окно
+// подключения, «Подтвердить адрес», «Удалить подключение» и «Предел токенов» — на вкладке «Локальные
+// модели» (`#/models`; «Отключить модель» стало «Удалить»).
 // Задачи дописывают
 // свои строки — перед последним элементом массива (не в хвост: параллельные задачи иначе правят
 // одну строку). Данные строк — `E2E_FORMS_*` (наполнение — `seedForms` в `forms.spec.ts`) и `E2E_*`
@@ -175,8 +177,13 @@ async function mockWorks(p: Page, patch: (w: Record<string, unknown>) => Record<
   });
 }
 
-/** Подключение для подмены паузы: запись Vault «модель в LAN» (`seed-internal.ts`). */
+/** Подключение «Локальных моделей» для подмены (M8.10 §17.6г): запись Vault «модель в LAN»
+ * (`seed-internal.ts`), назначено пробам. */
+const MOCK_MODEL_ID = '01KQ00000000000000000E2EMC';
+const MOCK_MODEL_NAME = 'E2E модель форм';
 const mockModel = () => ({
+  id: MOCK_MODEL_ID,
+  name: MOCK_MODEL_NAME,
   protocol: 'openai',
   vault: `v:${process.env.E2E_VAULT_LAN}`,
   model: 'e2e-mock',
@@ -185,7 +192,25 @@ const mockModel = () => ({
   token_field: 'auto',
   body_extra: {},
   pinned: { scheme: 'http', host: '127.0.0.1', port: 9, path: '/v1' },
+  host: '127.0.0.1:9',
+  external: false,
+  blocked: null,
+  tasks: ['probes'],
 });
+
+/** Подменить в `GET /auth/settings` поле `models` — одно подключение [`mockModel`] пробам, и
+ * `works` (`patch`; пауза — с `model_id` этого подключения). Перечень задач — настоящий. */
+async function mockModels(p: Page, patch: (w: Record<string, unknown>) => Record<string, unknown> = (w) => w): Promise<void> {
+  await p.route(SETTINGS, async (route) => {
+    if (route.request().method() !== 'GET') return route.fallback();
+    const resp = await route.fetch();
+    const body = (await resp.json()) as { works?: Record<string, unknown>; models?: { tasks?: { key: string }[] } };
+    const tasks = body.models?.tasks ?? [];
+    const assigned = Object.fromEntries(tasks.map((t) => [t.key, t.key === 'probes' ? MOCK_MODEL_ID : null]));
+    const models = { list: [mockModel()], for: assigned, tasks };
+    return route.fulfill({ response: resp, json: { ...body, models, works: patch(body.works ?? {}) } });
+  });
+}
 
 export const FORM_CASES: FormCase[] = [
   // ---- Задачи (задача 10a) ----
@@ -486,31 +511,37 @@ export const FORM_CASES: FormCase[] = [
     after: 'notice',
     inline: { scope: (p) => p.getByRole('form', { name: 'Правка идеи' }), submit: 'Сохранить', focus: true },
   },
-  // ---- страницы M7.3 (задача 8): подключение модели, «Подтвердить адрес», «Отключить модель»,
-  // «Запустить сейчас», «Принять как норму», «Принять» и «Отклонить» кандидата ----
+  // ---- страницы M7.3 (задача 8): подключение модели, «Подтвердить адрес», «Удалить подключение»
+  // (M8.10 — на вкладке «Локальные модели»), «Запустить сейчас», «Принять как норму», «Принять» и
+  // «Отклонить» кандидата ----
   {
-    id: 'works-model',
+    id: 'models-add',
     name: 'Подключение модели',
-    page: () => '#/works',
-    open: (p) => p.getByRole('button', { name: /^(Подключить модель|Изменить подключение)$/ }).click(),
-    first: 'Запись Vault',
+    page: () => '#/models',
+    open: (p) => press(p, 'Добавить подключение'),
+    // имя — первым полем: по нему подключение выбирают у задач (M8.10 §17.6г п. 7)
+    first: 'Имя подключения',
     fill: (p) => type(p, 'Подключение модели', 'Имя модели', `e2e-forms-${stamp()}`),
     route: { method: 'PATCH', url: SETTINGS },
     after: 'notice',
     added: true,
   },
   {
-    id: 'works-confirm-address',
+    id: 'models-confirm-address',
     name: 'Подтвердить адрес',
     dialog: 'Подтвердить новый адрес подключения?',
     page: (c) => `#/u/${c.user}`,
     open: async (p) => {
-      await mockWorks(p, (w) => ({
-        ...w,
-        model: w.model ?? mockModel(),
-        pause: { class: 'vault_changed', since: new Date().toISOString(), from: 'http://127.0.0.1:9/v1', to: 'http://127.0.0.1:9/v2' },
-      }));
-      await goHash(p, '#/works', 'Внутренние работы');
+      // сервер отдаёт обе формы: `pauses` — все паузы, `pause` — первая; WebUI берёт `pauses`
+      const pause = {
+        class: 'vault_changed',
+        since: new Date().toISOString(),
+        from: 'http://127.0.0.1:9/v1',
+        to: 'http://127.0.0.1:9/v2',
+        model_id: MOCK_MODEL_ID,
+      };
+      await mockModels(p, (w) => ({ ...w, pause, pauses: [pause] }));
+      await goHash(p, '#/models', 'Локальные модели');
       await press(p, 'Подтвердить адрес');
     },
     route: { method: 'PATCH', url: SETTINGS },
@@ -521,21 +552,22 @@ export const FORM_CASES: FormCase[] = [
     danger: true,
     added: true,
     kept: async (p) => {
-      // пауза на месте: «Подтвердить адрес» по-прежнему на странице
-      await expect(p.getByTestId('works-pause')).toBeVisible();
+      // пауза на месте — у своего подключения: «Подтвердить адрес» по-прежнему на странице
+      await expect(p.locator(`li[data-model="${MOCK_MODEL_ID}"]`).getByTestId('models-pause')).toBeVisible();
       await expect(p.getByRole('button', { name: 'Подтвердить адрес', exact: true })).toBeVisible();
     },
   },
   {
     // ревью r1 задачи 8, Minor 7: подключение убирается из интерфейса — опасное подтверждение
-    id: 'works-disconnect',
-    name: 'Отключить модель',
-    dialog: 'Отключить модель?',
+    // (M8.10: «Отключить модель» → «Удалить» у подключения, с перечнем его задач)
+    id: 'models-remove',
+    name: 'Удалить подключение',
+    dialog: `Удалить подключение «${MOCK_MODEL_NAME}»?`,
     page: (c) => `#/u/${c.user}`,
     open: async (p) => {
-      await mockWorks(p, (w) => ({ ...w, model: w.model ?? mockModel() }));
-      await goHash(p, '#/works', 'Внутренние работы');
-      await press(p, 'Отключить модель');
+      await mockModels(p);
+      await goHash(p, '#/models', 'Локальные модели');
+      await press(p, `Удалить: ${MOCK_MODEL_NAME}`);
     },
     route: { method: 'PATCH', url: SETTINGS },
     after: 'notice',
@@ -543,9 +575,9 @@ export const FORM_CASES: FormCase[] = [
     danger: true,
     added: true,
     kept: async (p) => {
-      // подключение на месте: сводка и кнопка «Отключить модель» видны
-      await expect(p.getByRole('button', { name: 'Отключить модель', exact: true })).toBeVisible();
-      await expect(p.getByRole('button', { name: 'Изменить подключение', exact: true })).toBeVisible();
+      // подключение на месте: карточка и её кнопки видны
+      await expect(p.locator(`li[data-model="${MOCK_MODEL_ID}"]`)).toBeVisible();
+      await expect(p.getByRole('button', { name: `Изменить: ${MOCK_MODEL_NAME}`, exact: true })).toBeVisible();
     },
   },
   {
@@ -1295,7 +1327,8 @@ export const FORM_CASES: FormCase[] = [
   {
     id: 'works-limit',
     name: 'Предел токенов',
-    page: () => '#/works',
+    // M8.10 §17.6г п. 7: «Токены моделей» — на вкладке «Локальные модели»
+    page: () => '#/models',
     open: (p) => press(p, 'Изменить предел'),
     first: 'В сутки (UTC), токенов',
     fill: (p) => type(p, 'Предел токенов', 'В сутки (UTC), токенов', '1000'),

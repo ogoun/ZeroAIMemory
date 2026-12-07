@@ -2,7 +2,7 @@
 // API — §5.4 и `docs/api-compat.md`, раздел «Обновление сервера»): тексты и правила страницы
 // «Администрирование → Обновление» — одно место. Время — помощники «Копий» (`backups.ts`).
 // Модуль без runtime-импортов, кроме `.ts`: его читает `node --test` (`web/test/update.test.ts`).
-import { ApiError } from './apiError.ts';
+import { ApiError, timedOut } from './apiError.ts';
 import { dateTime, hhmm } from './backups.ts';
 import { localTime } from './time.ts';
 import type { ClientSeen, UpdateCheck, UpdateJob, UpdateJobState, UpdateMode } from './api';
@@ -54,7 +54,8 @@ const STATE_TEXT: Partial<Record<UpdateJobState, string>> = {
 /** Текст состояния задачи: идущей — что делается, итоговой — итог (`resultText`). */
 export const stateText = (j: UpdateJob): string => STATE_TEXT[j.state] ?? resultText(j);
 
-/** Итог задачи для строки «Последнее обновление»: «готово», «откат: причина», «не удалось: причина». */
+/** Итог задачи для строки «Последнее обновление»: «готово», «откат: причина», «не удалось:
+ * причина». */
 export function resultText(j: UpdateJob): string {
   const why = j.error ?? 'причина не известна';
   if (j.state === 'done') return 'готово';
@@ -88,7 +89,8 @@ export function checkLine(c: UpdateCheck, now: number, timeZone?: string): strin
 export const dateOnly = (iso: string, timeZone?: string): string =>
   localTime(iso, { year: 'numeric', month: '2-digit', day: '2-digit', ...(timeZone ? { timeZone } : {}) });
 
-/** Ссылка на страницу выпуска — только `https://` (адрес приходит из ответа GitHub через сервер). */
+/** Ссылка на страницу выпуска — только `https://` (адрес приходит из ответа GitHub через
+ * сервер). */
 export const releaseUrl = (u: string): string | null => (u.startsWith('https://') ? u : null);
 
 /** `code` тела 429 «Проверить сейчас»: идёт другая проверка (обычно фоновая) — сервер ждал её
@@ -107,10 +109,9 @@ export const rateText = (retryAfter: number | null, code: unknown = null): strin
  * появлялась бы. */
 export const UPDATE_REQUEST_MS = 15_000;
 
-/** Запрос прерван сроком (`AbortController` опроса): `TimeoutError` — причина, переданная в
- * `abort`, `AbortError` — браузер без причины прерывания. */
-export const timedOut = (e: unknown): boolean =>
-  typeof e === 'object' && e !== null && 'name' in e && (e.name === 'TimeoutError' || e.name === 'AbortError');
+/** Запрос прерван сроком — правило одно с текстом ошибки «Сервер не ответил вовремя»
+ * (`netErrorText`), поэтому живёт в `apiError.ts`. */
+export { timedOut };
 
 /** Сервер недоступен (перезапуск при обновлении): сетевой сбой `fetch`, истёкший срок опроса
  * (`timedOut`) или 502–504 прокси и останавливающегося сервера. */
@@ -118,6 +119,47 @@ export const unreachable = (e: unknown): boolean =>
   e instanceof ApiError
     ? e.status === 502 || e.status === 503 || e.status === 504
     : e instanceof TypeError || timedOut(e);
+
+/** Плашки страницы после неудачного опроса: на странице — ровно одна из них. */
+export interface PollPlates {
+  /** Момент первого неудачного опроса подряд (мс) — срок недоступности для подсказки
+   * (`stuckHint`). Снимает его только ответ сервера, не смена плашки: чередование отказов
+   * (500 прокси, обрыв, 500…) отсчёт заново не начинает. */
+  downSince: number;
+  /** Плашка «Сервер перезапускается…» (или «Сервер недоступен, жду…» до первого ответа) с
+   * момента `downSince`; `null` — её нет. */
+  restarting: number | null;
+  /** Текст плашки ошибки опроса; пусто — её нет. */
+  error: string;
+}
+
+/**
+ * Неудачный опрос страницы «Обновление» → плашки (M8.10 §11, D63: одна плашка). Сервер
+ * недоступен (`unreachable`), а ждать есть чего (`waiting`: идёт задача, сервер уже
+ * перезапускается или вида ещё нет) — «Сервер перезапускается…», ошибки нет; прочий отказ —
+ * ошибка `text`, а «перезапускается…» снимается. Момент первого сбоя (`downSince`, иначе `now`)
+ * сохраняется при любом исходе. Опрос после прочего отказа — по `pollNeeded`.
+ */
+export function pollFailed(
+  downSince: number | null,
+  e: unknown,
+  waiting: boolean,
+  now: number,
+  text: string,
+): PollPlates {
+  const since = downSince ?? now;
+  if (unreachable(e) && waiting) return { downSince: since, restarting: since, error: '' };
+  return { downSince: since, restarting: null, error: text };
+}
+
+/**
+ * Опрос страницы «Обновление» нужен (§7; M8.10 §11, D63): задача не итоговая, сервер
+ * перезапускается (`restarting`) или вида ещё нет (`view === null`: страница открыта, а сервер
+ * не ответил ни разу). Последнее — и после прочего отказа (500, не-JSON прокси): ошибка на
+ * странице, а опрос идёт дальше, и страница поднимается сама, когда сервер ответит.
+ */
+export const pollNeeded = (restarting: number | null, view: { job: UpdateJob | null } | null): boolean =>
+  restarting !== null || view === null || (!!view.job && !isTerminal(view.job.state));
 
 /** Срок недоступности сервера, после которого страница подсказывает, где смотреть: обычный
  * перезапуск — 1–3 мин, долгие миграции баз — дольше, но не 20 мин. */
@@ -196,7 +238,8 @@ function cmpRuns(a: (bigint | string)[], b: (bigint | string)[]): number {
   return sign(a.length, b.length);
 }
 
-/** Естественный порядок `pre`: части через `.` по очереди, при равном начале больше частей — старше. */
+/** Естественный порядок `pre`: части через `.` по очереди, при равном начале больше частей —
+ * старше. */
 function cmpPre(a: string, b: string): number {
   const [pa, pb] = [a.split('.'), b.split('.')];
   for (let i = 0; i < Math.min(pa.length, pb.length); i++) {

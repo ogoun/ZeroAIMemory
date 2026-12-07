@@ -3,13 +3,14 @@
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use jiff::{Span, Timestamp};
+use jiff::{SignedDuration, Span, Timestamp};
 use rand::TryRngCore;
 use rand::rngs::OsRng;
 use rusqlite::types::{FromSql, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicI64, Ordering};
 use zam_core::{Id, SolutionGuid, generate_token, hash_token};
 
 use crate::time::{conv_err, fmt_ts, ts_at, ts_opt};
@@ -68,8 +69,14 @@ pub struct SkippedIndex {
     pub skipped_at: Timestamp,
 }
 
-/// Срок жизни веб-сессии.
-const SESSION_TTL_HOURS: i64 = 12;
+/// Срок простоя веб-сессии WebUI (M8.10 §17.6б п. 2): сессия кончается после 7 суток без запросов.
+pub const SESSION_IDLE: SignedDuration = SignedDuration::from_hours(7 * 24);
+/// Абсолютный предел веб-сессии от входа (30 суток): продление его не превышает. Его же берёт
+/// `Max-Age` cookie сессии (`zam-server`, `auth/admin.rs`).
+pub const SESSION_MAX: SignedDuration = SignedDuration::from_hours(30 * 24);
+/// Продление срока веб-сессии ([`SystemStore::get_web_session`]) — не чаще раза в 10 мин на
+/// сессию, по образцу `LAST_USED_THROTTLE_SECS` у токенов.
+pub const SESSION_RENEW_EVERY: SignedDuration = SignedDuration::from_mins(10);
 /// Не чаще одного обновления `last_used_at`/`last_ip` на токен.
 const LAST_USED_THROTTLE_SECS: i64 = 60;
 
@@ -284,6 +291,43 @@ fn random_b64() -> String {
         .try_fill_bytes(&mut b)
         .expect("источник случайности ОС");
     URL_SAFE_NO_PAD.encode(b)
+}
+
+/// Новый срок живой веб-сессии при запросе в `now` (M8.10 §17.6б п. 2):
+/// `min(now + SESSION_IDLE, created_at + SESSION_MAX)`, если с прошлого продления прошло не
+/// меньше [`SESSION_RENEW_EVERY`] и срок от этого растёт; иначе `None`. Момент прошлого
+/// продления — `expires_at - SESSION_IDLE` (у сессии прежнего выпуска, 12 ч от входа, он в
+/// прошлом дальше, чем на 10 мин: продлевается первым же запросом). Истёкшую сессию
+/// (`expires_at <= now`) не продлевает; дальше `created_at + SESSION_MAX` — никогда.
+pub(crate) fn renewed_expiry(
+    created_at: Timestamp,
+    expires_at: Timestamp,
+    now: Timestamp,
+) -> Option<Timestamp> {
+    if expires_at <= now {
+        return None;
+    }
+    let idle = now.checked_add(SESSION_IDLE).ok()?;
+    if idle.duration_since(expires_at) < SESSION_RENEW_EVERY {
+        return None;
+    }
+    let next = idle.min(created_at.checked_add(SESSION_MAX).ok()?);
+    (next > expires_at).then_some(next)
+}
+
+/// Последнее предупреждение о сбое записи продления веб-сессии (Unix-секунды).
+static RENEW_WARNED_AT: AtomicI64 = AtomicI64::new(i64::MIN);
+
+/// Пора ли предупредить о сбое записи продления: не чаще раза в [`SESSION_RENEW_EVERY`] на
+/// процесс, прочие — `debug`. Постоянный сбой (диск полон, база только на чтение) повторяется на
+/// каждом запросе каждой сессии: продление не записалось, следующий запрос пробует снова.
+fn renew_warn_due(now: Timestamp) -> bool {
+    let at = now.as_second();
+    let last = RENEW_WARNED_AT.load(Ordering::Relaxed);
+    at.saturating_sub(last) >= SESSION_RENEW_EVERY.as_secs()
+        && RENEW_WARNED_AT
+            .compare_exchange(last, at, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
 }
 
 /// Пишет запись аудита в транзакции вызывающего (действие и его аудит — атомарно).
@@ -762,8 +806,9 @@ impl SystemStore {
         self.db
             .write(move |tx| {
                 let now = crate::time::now();
+                // простой меньше абсолютного предела: срок новой сессии — `now + SESSION_IDLE`
                 let exp = now
-                    .checked_add(Span::new().hours(SESSION_TTL_HOURS))
+                    .checked_add(SESSION_IDLE)
                     .map_err(|e| StoreError::Corrupt(e.to_string()))?;
                 tx.execute(
                     "DELETE FROM web_sessions WHERE expires_at <= ?1",
@@ -780,7 +825,10 @@ impl SystemStore {
         Ok((id, csrf))
     }
 
-    /// Живая сессия по открытому id; просроченная удаляется и не возвращается.
+    /// Живая сессия по открытому id; просроченная удаляется и не возвращается. Живой сдвигается
+    /// срок (M8.10 §17.6б п. 2): `expires_at = min(now + SESSION_IDLE, created_at + SESSION_MAX)`
+    /// не чаще раза в [`SESSION_RENEW_EVERY`] (правило — `renewed_expiry`). Сессии прежних
+    /// выпусков (12 ч от входа) продлеваются им же с первого запроса: схема не менялась.
     pub async fn get_web_session(&self, id: &str) -> Result<Option<WebSession>, StoreError> {
         let key = hash_token(id);
         let k = key.clone();
@@ -804,8 +852,36 @@ impl SystemStore {
                 .optional()?)
             })
             .await?;
+        let now = crate::time::now();
         match row {
-            Some(ws) if ws.expires_at > crate::time::now() => Ok(Some(ws)),
+            Some(mut ws) if ws.expires_at > now => {
+                let Some(next) = renewed_expiry(ws.created_at, ws.expires_at, now) else {
+                    return Ok(Some(ws));
+                };
+                let (at, to) = (fmt_ts(now), fmt_ts(next));
+                // только живая строка и только вперёд: истёкшую не воскрешает, удалённую (выход,
+                // смена пароля) не создаёт, срок не укорачивает (параллельный запрос)
+                let renewed = self
+                    .db
+                    .write(move |tx| {
+                        Ok(tx.execute(
+                            "UPDATE web_sessions SET expires_at = ?2
+                             WHERE id = ?1 AND expires_at > ?3 AND expires_at < ?2",
+                            params![key, to, at],
+                        )?)
+                    })
+                    .await;
+                match renewed {
+                    Ok(1) => ws.expires_at = next,
+                    Ok(_) => {}
+                    // сбой продления не отклоняет живую сессию: прежний срок ещё не прошёл
+                    Err(e) if renew_warn_due(now) => {
+                        tracing::warn!(error = %e, "продление веб-сессии не записано")
+                    }
+                    Err(e) => tracing::debug!(error = %e, "продление веб-сессии не записано"),
+                }
+                Ok(Some(ws))
+            }
             Some(_) => {
                 self.db
                     .write(move |tx| {
@@ -1131,6 +1207,64 @@ impl SystemStore {
             .await
     }
 
+    /// Правка настройки `key` пользователя по его текущим строкам одной транзакцией записи
+    /// (M8.10, паузы исполнителя по подключениям): `f` получает все строки пользователя (как
+    /// [`Self::user_settings`], в той же транзакции) и возвращает новое значение ключа
+    /// (`Some(null)` — удалить строку) или `None` — ничего не писать, и итог для вызывающего.
+    /// Значение, равное сохранённому, не пишется. Нет пользователя — `NotFound`.
+    pub async fn update_user_setting<R: Send + 'static>(
+        &self,
+        user: Id,
+        key: &str,
+        f: impl FnOnce(&[(String, serde_json::Value)]) -> (Option<serde_json::Value>, R)
+        + Send
+        + 'static,
+    ) -> Result<R, StoreError> {
+        let key = key.to_string();
+        self.db
+            .write(move |tx| {
+                let exists: Option<i64> = tx
+                    .query_row("SELECT 1 FROM users WHERE id = ?1", [user], |r| r.get(0))
+                    .optional()?;
+                if exists.is_none() {
+                    return Err(StoreError::NotFound);
+                }
+                let raw: Vec<(String, String)> = {
+                    let mut st = tx.prepare(
+                        "SELECT key, value FROM user_settings WHERE user_id = ?1 ORDER BY key",
+                    )?;
+                    st.query_map([user], |r| Ok((r.get(0)?, r.get(1)?)))?
+                        .collect::<Result<_, _>>()?
+                };
+                let rows = raw
+                    .into_iter()
+                    .map(|(k, v)| Ok((k, serde_json::from_str(&v).map_err(json_err)?)))
+                    .collect::<Result<Vec<(String, serde_json::Value)>, StoreError>>()?;
+                let old = rows.iter().find(|(k, _)| *k == key).map(|(_, v)| v.clone());
+                let (value, out) = f(&rows);
+                match value {
+                    None => {}
+                    Some(v) if Some(&v) == old.as_ref() => {}
+                    Some(v) if v.is_null() => {
+                        tx.execute(
+                            "DELETE FROM user_settings WHERE user_id = ?1 AND key = ?2",
+                            params![user, key],
+                        )?;
+                    }
+                    Some(v) => {
+                        let json = serde_json::to_string(&v).map_err(json_err)?;
+                        tx.execute(
+                            "INSERT INTO user_settings (user_id, key, value) VALUES (?1, ?2, ?3)
+                             ON CONFLICT(user_id, key) DO UPDATE SET value = excluded.value",
+                            params![user, key, json],
+                        )?;
+                    }
+                }
+                Ok(out)
+            })
+            .await
+    }
+
     /// Настройка `key` с проверкой прежнего значения одной транзакцией (M7.6, настройки сервера
     /// внутренних работ): пишет `value` (`None` — удаляет строку), только если сохранённое
     /// сейчас — `expected` (`None` — строки нет); иначе ничего не пишет и возвращает `false`:
@@ -1173,6 +1307,42 @@ impl SystemStore {
             .await
     }
 
+    /// Одноразовый шаг данных под отметкой `mark` в `settings` (M8.10 §17.5, не миграция схемы:
+    /// версия `system.db` не растёт, ручной откат выпуска возможен): удаляет строки
+    /// `user_settings` с ключом `key` и значением `value` (JSON) и ставит отметку — одной
+    /// транзакцией. Отметка уже есть — ничего не делает и возвращает `None`; иначе — число
+    /// удалённых строк.
+    pub async fn once_delete_user_settings(
+        &self,
+        mark: &str,
+        key: &str,
+        value: &serde_json::Value,
+    ) -> Result<Option<usize>, StoreError> {
+        let (mark, key) = (mark.to_string(), key.to_string());
+        let json = serde_json::to_string(value).map_err(json_err)?;
+        self.db
+            .write(move |tx| {
+                let done: Option<i64> = tx
+                    .query_row("SELECT 1 FROM settings WHERE key = ?1", [&mark], |r| {
+                        r.get(0)
+                    })
+                    .optional()?;
+                if done.is_some() {
+                    return Ok(None);
+                }
+                let n = tx.execute(
+                    "DELETE FROM user_settings WHERE key = ?1 AND value = ?2",
+                    params![key, json],
+                )?;
+                tx.execute(
+                    "INSERT INTO settings (key, value) VALUES (?1, 'true')",
+                    [&mark],
+                )?;
+                Ok(Some(n))
+            })
+            .await
+    }
+
     pub async fn set_setting<T: Serialize + ?Sized>(
         &self,
         key: &str,
@@ -1190,5 +1360,23 @@ impl SystemStore {
                 Ok(())
             })
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Сбой записи продления предупреждает не чаще раза в `SESSION_RENEW_EVERY` (рецензия T13б,
+    /// Minor 6): первая — `warn`, до 10 мин после неё — нет, ровно через 10 мин — снова.
+    #[test]
+    fn renew_warning_throttled() {
+        let t0: Timestamp = "2026-12-06T12:00:00Z".parse().unwrap();
+        let sec = SignedDuration::from_secs(1);
+        assert!(renew_warn_due(t0));
+        assert!(!renew_warn_due(t0));
+        assert!(!renew_warn_due(t0 + SESSION_RENEW_EVERY - sec));
+        assert!(renew_warn_due(t0 + SESSION_RENEW_EVERY));
+        assert!(!renew_warn_due(t0 + SESSION_RENEW_EVERY + sec));
     }
 }

@@ -371,6 +371,83 @@ fn task_status_empty_next_accepted() {
     assert_eq!((status.as_str(), next.as_deref()), ("done", Some("")));
 }
 
+/// M8.10 §17.6в п. 6: `zam search --limit N` — скрытый синоним `--top-k` (в справке не виден),
+/// предел 1–100 тот же.
+#[test]
+fn search_limit_alias_of_top_k() {
+    for flag in ["--top-k", "--limit"] {
+        let Ok(Cli {
+            cmd: Cmd::Search { top_k, .. },
+        }) = parse(&["search", "запрос", flag, "7"])
+        else {
+            panic!("search {flag} 7");
+        };
+        assert_eq!(top_k, Some(7), "{flag}");
+    }
+    assert!(parse(&["search", "запрос", "--limit", "101"]).is_err());
+    assert!(arg_help(&["search"], "top-k").1.is_empty());
+}
+
+/// M8.10 §17.4: `task add` и `task create` — скрытые псевдонимы `new` (в справке не видны);
+/// `--next-step` — видимый синоним `--next` у `new` и `status`; `task set|update` — ошибка
+/// разбора с подсказкой ([`task_cmd_hint`]), прочие команды подсказки не дают.
+#[test]
+fn task_aliases_and_set_hint() {
+    for sub in ["new", "add", "create"] {
+        let Ok(Cli {
+            cmd: Cmd::Task {
+                cmd: TaskCmd::New { title, next, .. },
+            },
+        }) = parse(&["task", sub, "--title", "Т", "--next-step", "шаг"])
+        else {
+            panic!("task {sub}");
+        };
+        assert_eq!((title.as_str(), next.as_deref()), ("Т", Some("шаг")));
+    }
+    let Ok(Cli {
+        cmd: Cmd::Task {
+            cmd: TaskCmd::Status { next, .. },
+        },
+    }) = parse(&["task", "status", "k:1", "open", "--next-step", "шаг"])
+    else {
+        panic!("task status --next-step");
+    };
+    assert_eq!(next.as_deref(), Some("шаг"));
+    assert_eq!(arg_help(&["task", "new"], "next").1, ["next-step"]);
+    assert_eq!(arg_help(&["task", "status"], "next").1, ["next-step"]);
+    let visible = big_stack(|| {
+        let c = Cli::command();
+        let t = c.find_subcommand("task").unwrap();
+        let new = t.find_subcommand("new").unwrap();
+        new.get_visible_aliases()
+            .map(String::from)
+            .collect::<Vec<_>>()
+    });
+    assert!(visible.is_empty(), "{visible:?}");
+    let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    for sub in ["set", "update"] {
+        assert!(parse(&["task", sub, "k:1", "done"]).is_err(), "{sub}");
+        let hint = task_cmd_hint(&args(&["zam", "task", sub, "k:1", "done"])).unwrap();
+        assert!(
+            hint.starts_with(&format!("zam task {sub}: нет такой команды")),
+            "{hint}"
+        );
+        assert!(hint.contains("zam task status <k:id> <статус>"), "{hint}");
+        assert!(hint.ends_with("новая задача — zam task new"), "{hint}");
+    }
+    for a in [
+        &["zam", "task", "show"][..],
+        &["zam", "task"],
+        &["zam", "insight", "set"],
+        &["zam", "task", "list", "--status", "set"],
+        // `task` не подкомандой — подсказки нет (правка рецензии T13а, Minor A2)
+        &["zam", "search", "task", "update", "--bad"],
+        &["zam", "log", "task", "--title", "task", "set"],
+    ] {
+        assert_eq!(task_cmd_hint(&args(a)), None, "{a:?}");
+    }
+}
+
 /// M7.5 §8.9 п. 4: `zam sessions snapshot --tail-kb N` — в диапазоне ключа `hooks.snapshot_tail_kb`
 /// (64..=16384), вне — ошибка разбора; без флага — `None` (ключ клиента); `zam sessions show <id>`.
 #[test]

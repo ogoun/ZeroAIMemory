@@ -267,7 +267,8 @@ pub(crate) async fn sniff_blob(
 }
 
 /// `GET /nodes/{id}/attachments` → `[{id, sha256, filename, mime, size, extract_state,
-/// extract_error, ocr_needed, link, created_at}]` живой заметки.
+/// extract_error, ocr_needed, extract_partial, link, created_at}]` живой заметки;
+/// `extract_partial` — разобран не полностью: не уложился в срок (M8.10 §5.3).
 pub async fn list(
     State(st): State<AppState>,
     p: Principal,
@@ -290,6 +291,7 @@ fn doc_json(d: &AttachmentDoc) -> Value {
         "extract_state": d.extract_state,
         "extract_error": d.extract_error,
         "ocr_needed": d.ocr_needed,
+        "extract_partial": d.extract_partial,
         "link": zam_store::attachment_link(&d.blob_sha256, &d.filename),
         "created_at": zam_store::time::fmt_ts(d.created_at),
     })

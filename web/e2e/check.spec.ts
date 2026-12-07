@@ -243,6 +243,40 @@ test('check_trend_svg', async ({ page }) => {
   expect(problems, problems.join('\n')).toEqual([]);
 });
 
+// M8.10 §8: счётчик всех провалов прогона над «Проваленные пробы» — на подставленном ответе
+// `GET /check/status` (больше 20 провалов на release-сборке не подготовить): в списке 20 из 27,
+// разбивка — словами советов и видов; прогон без поля (сервер до M8.10) — строки нет.
+test('check_fail_counts', async ({ page }) => {
+  const problems = watch(page);
+  const f = checkFixture();
+  const one = (f.status.failing as Record<string, unknown>[])[0];
+  const failing = Array.from({ length: 20 }, (_, i) => ({
+    ...one,
+    probe: `x:01KQ00000000000000000E2F${String(i).padStart(2, '0')}`,
+    question: `Проваленный вопрос ${i + 1}`,
+  }));
+  const fail_counts = {
+    total: 27,
+    by_kind: { probe: { term: 10, ranking: 6, neighbor: 4 }, cache: { term: 2, ranking: 3 }, negative: { prompt_threshold: 2 } },
+  };
+  let withCounts = true;
+  await page.route(/\/api\/v1\/check\/status$/, (r) => r.fulfill({ json: withCounts ? { ...f.status, failing, fail_counts } : f.status }));
+  await page.route(/\/api\/v1\/check\/runs(\?.*)?$/, (r) => r.fulfill({ json: runsReply(r.request().url(), f.runs) }));
+  await page.goto(`${base()}#/check`);
+  await expect(page.getByTestId('check-fail-counts')).toHaveText('Провалов: 27 (показаны 20)');
+  await expect(page.getByTestId('check-fail-counts-detail')).toHaveText(
+    'нет слов спрашивающего 12, ниже предела 9, соседняя запись 4, подсказки к постороннему 2; ' +
+      'по видам: вопросы исполнителя 20, из кэша выжимок 5, посторонние 2',
+  );
+  await expect(page.getByRole('table', { name: 'Проваленные пробы' }).locator('tbody tr')).toHaveCount(20);
+  withCounts = false;
+  await page.reload();
+  await expect(page.getByRole('table', { name: 'Проваленные пробы' }).locator('tbody tr')).toHaveCount(1);
+  await expect(page.getByTestId('check-fail-counts')).toHaveCount(0);
+  await expect(page.getByTestId('check-fail-counts-detail')).toHaveCount(0);
+  expect(problems, problems.join('\n')).toEqual([]);
+});
+
 /** Страница шире окна — самые глубокие элементы за правым краем (вне прокручиваемого предка). */
 function wideOf(page: Page): Promise<string[]> {
   return page.evaluate(() => {

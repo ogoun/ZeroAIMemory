@@ -6,12 +6,14 @@
 //!   и полноту `status` присылает клиент, предел размера проверяет сервер.
 //! - Удаление: вместе с сессией ([`crate::gc_sessions`], каскада нет) и по сроку
 //!   `snapshot.keep_days` ([`gc_snapshots`], воркер обслуживания).
-//! - Показ «последнего известного состояния» (§8а, задача 17c): последний снимок других
-//!   **оборванных** сессий решения ([`digest_snapshot`]), запись в память другой сессией после снимка
-//!   ([`writes_after`]), задачи сессии снимка ([`snapshot_tasks`], по `task_id` снимка —
-//!   [`snapshot_task`]); моменты снимков списка сессий — [`snapshot_times`].
+//! - Показ «последнего известного состояния» (§8а, задача 17c): кандидаты — последние снимки
+//!   других **оборванных** сессий решения, до трёх свежих (M8.10 §7 п. 5, [`digest_snapshots`]),
+//!   запись в память другой сессией после снимка ([`writes_after`]), задачи сессии снимка
+//!   ([`snapshot_tasks`], по `task_id` снимка — [`snapshot_task`]); моменты снимков списка сессий
+//!   — [`snapshot_times`].
 //! - Задача снимка `task_id` (M7.6 §9.4) — захваченная сессией задача `in_progress`/`blocked`,
-//!   свежая по ревизии ([`session_claimed_task`]): её пишет сервер при `PUT`.
+//!   свежая по ревизии ([`session_claimed_task`]): её пишет сервер при `PUT`; захвата нет —
+//!   остаётся задача хранимого снимка (M8.10 §7 п. 3, [`put_snapshot`]).
 //! - Передача дел (M8.5 §3 п. 1, раздел «Прошлая работа» дайджеста): недавние сессии решения со
 //!   снимками ([`handoff_sessions`]) и записи, которые они писали ([`session_records`]).
 //! - Итог субагента (M8.8 §2.3): снимок дочерней сессии `<родитель>:<agent_id>` с полем
@@ -82,10 +84,16 @@ fn snapshot_row_at(r: &rusqlite::Row, o: usize) -> rusqlite::Result<SnapshotRow>
 /// (`data.subagent.source = post_tool`, только ответ инструмента делегирования) не заменяет итог
 /// `SubagentStop` (журнал субагента; M8.8) и более новым — тоже `false`: у Kimi Code оба приходят
 /// почти одновременно. Сессии нет — [`StoreError::NotFound`].
+///
+/// **Липкий `task_id`** (M8.10 §7 п. 3): нет его в новом снимке (захвата сейчас нет — снят или
+/// перехвачен) — в той же транзакции берётся `task_id` хранимого снимка этой сессии; `bytes`
+/// растёт на длину добавленного поля.
 pub async fn put_snapshot(db: &Db, row: &SnapshotRow) -> Result<bool, StoreError> {
-    let data = serde_json::to_string(&row.data)
-        .map_err(|e| StoreError::BadInput(format!("данные снимка: {e}")))?;
-    let row = row.clone();
+    let encode = |d: &SnapshotData| {
+        serde_json::to_string(d).map_err(|e| StoreError::BadInput(format!("данные снимка: {e}")))
+    };
+    let mut data = encode(&row.data)?;
+    let mut row = row.clone();
     db.write(move |t| {
         let exists = t
             .query_row(
@@ -97,6 +105,24 @@ pub async fn put_snapshot(db: &Db, row: &SnapshotRow) -> Result<bool, StoreError
             .is_some();
         if !exists {
             return Err(StoreError::NotFound);
+        }
+        if row.data.task_id.is_none() {
+            let kept: Option<String> = t
+                .query_row(
+                    "SELECT json_extract(data, '$.task_id') FROM session_snapshots
+                     WHERE session_id = ?1",
+                    [&row.session_id],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .flatten();
+            if let Some(id) = kept.and_then(|s| s.parse::<Id>().ok()) {
+                row.data.task_id = Some(id);
+                let with = encode(&row.data)?;
+                let grown = u32::try_from(with.len().saturating_sub(data.len())).unwrap_or(0);
+                row.bytes = row.bytes.saturating_add(grown);
+                data = with;
+            }
         }
         let n = t.execute(
             "INSERT INTO session_snapshots (session_id, taken_at, trigger_kind, agent, status,
@@ -154,8 +180,11 @@ pub async fn gc_snapshots(db: &Db, cutoff: Timestamp) -> Result<u64, StoreError>
     .await
 }
 
-/// Последний снимок **незавершённых** сессий решения `solution` кроме `except`, снятый не раньше
-/// `since` (по `taken_at`, затем по id сессии — порядок однозначен); нет — `None`.
+/// Кандидаты раздела «Последнее известное состояние» (M8.10 §7 п. 5): снимки **незавершённых**
+/// сессий решения `solution` кроме `except`, снятые не раньше `since`, свежие первыми (по
+/// `taken_at`, затем по id сессии — порядок однозначен), до `limit`. Показ проверяет их по
+/// очереди: живая последняя сессия не скрывает раздел о более ранней оборванной. История снимков
+/// внутри сессии не хранится — у сессии один снимок.
 ///
 /// Завершённая сессия (§8а, решение владельца 2026-11-10: в дайджесте — только оборванные) не
 /// выбирается вовсе, поэтому её снимок не заслоняет более ранний снимок оборванной. Завершена —
@@ -164,35 +193,50 @@ pub async fn gc_snapshots(db: &Db, cutoff: Timestamp) -> Result<u64, StoreError>
 /// недоступен, снимок пришёл позже из очереди клиента). Сессии субагентов (`parent_id`) не
 /// выбираются: их снимок — итог субагента (M8.8), отметки конца у них нет, и без отбора он
 /// выходил «последним известным состоянием» оборванной работы человека.
-pub async fn digest_snapshot(
+pub async fn digest_snapshots(
     db: &Db,
     solution: &str,
     except: Option<&str>,
     since: Timestamp,
-) -> Result<Option<SnapshotRow>, StoreError> {
-    let (solution, except, since) = (
+    limit: usize,
+) -> Result<Vec<SnapshotRow>, StoreError> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let (solution, except, since, limit) = (
         solution.to_string(),
         except.unwrap_or_default().to_string(),
         fmt_ts(since),
+        i64::try_from(limit).unwrap_or(i64::MAX),
     );
     db.read(move |c| {
-        Ok(c.query_row(
+        let mut st = c.prepare(
             "SELECT p.session_id, p.taken_at, p.trigger_kind, p.agent, p.status, p.skipped,
                     p.bytes, p.data
              FROM session_snapshots p JOIN sessions s ON s.id = p.session_id
              WHERE s.solution_guid = ?1 AND p.session_id <> ?2 AND p.taken_at >= ?3
                AND s.ended_at IS NULL AND p.trigger_kind <> ?4 AND s.parent_id IS NULL
-             ORDER BY p.taken_at DESC, p.session_id DESC LIMIT 1",
-            params![solution, except, since, SnapTrigger::SessionEnd.as_str()],
+             ORDER BY p.taken_at DESC, p.session_id DESC LIMIT ?5",
+        )?;
+        let rows = st.query_map(
+            params![
+                solution,
+                except,
+                since,
+                SnapTrigger::SessionEnd.as_str(),
+                limit
+            ],
             snapshot_row,
-        )
-        .optional()?)
+        )?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
     })
     .await
 }
 
 /// Писала ли в память после `after` другая сессия решения `solution` — не `session` и не её
-/// субагент (`parent_id`): `memory_writes > 0` и `last_seen_at > after` (§8а, признак (а)).
+/// потомок любой глубины по `parent_id` (субагенты и их субагенты, как [`crate::tree_last_seen`];
+/// M8.10, наблюдение рецензии T11): `memory_writes > 0` и `last_seen_at > after` (§8а, признак
+/// (а)). Самоссылка и цикл `parent_id` не зацикливают (`UNION`).
 pub async fn writes_after(
     db: &Db,
     solution: &str,
@@ -202,8 +246,13 @@ pub async fn writes_after(
     let (solution, session, after) = (solution.to_string(), session.to_string(), fmt_ts(after));
     db.read(move |c| {
         Ok(c.query_row(
-            "SELECT 1 FROM sessions
-             WHERE solution_guid = ?1 AND id <> ?2 AND coalesce(parent_id, '') <> ?2
+            "WITH RECURSIVE tree(id) AS (
+               SELECT ?2
+               UNION
+               SELECT s.id FROM sessions s JOIN tree t ON s.parent_id = t.id
+             )
+             SELECT 1 FROM sessions
+             WHERE solution_guid = ?1 AND id NOT IN (SELECT id FROM tree)
                AND memory_writes > 0 AND last_seen_at > ?3
              LIMIT 1",
             params![solution, session, after],
@@ -618,4 +667,84 @@ pub async fn snapshot_times(
         Ok(rows.collect::<Result<HashMap<_, _>, _>>()?)
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{SessionTouch, UserDbs, end_session, touch_session};
+
+    /// Снимок сессии `id`, снятый в `at` (RFC 3339).
+    fn snap(id: &str, at: &str) -> SnapshotRow {
+        SnapshotRow {
+            session_id: id.into(),
+            taken_at: at.parse().unwrap(),
+            trigger: SnapTrigger::Stop,
+            agent: Some("claude".into()),
+            status: SnapStatus::Complete,
+            skipped: 0,
+            bytes: 10,
+            data: SnapshotData::default(),
+        }
+    }
+
+    /// M8.10 §7 п. 5: кандидаты раздела снимка — свежие первыми (`taken_at`, при равенстве — id
+    /// сессии по убыванию), не больше `limit` (3); своя сессия (`except`), завершённая, сессия
+    /// субагента и снимок раньше `since` кандидатами не бывают.
+    #[tokio::test]
+    async fn digest_snapshots_order_limit_3() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/unit-tmp/zam-store-digest-snapshots");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = UserDbs::new(dir).get(Id::new()).await.unwrap();
+        let guid = "0192f1c4-7a1e-7c3b-9a55-2b1f6f0d9e17";
+        for (id, parent) in [
+            ("A", None),
+            ("B", None),
+            ("C", None),
+            ("D", None),
+            ("E", None),
+            ("F", None),
+            ("own", None),
+            ("A:sub", Some("A")),
+        ] {
+            let s = SessionTouch {
+                id: id.into(),
+                solution_guid: Some(guid.parse().unwrap()),
+                parent_id: parent.map(str::to_string),
+                ..SessionTouch::default()
+            };
+            touch_session(&db, &s).await.unwrap();
+        }
+        for (id, at) in [
+            ("A", "2026-11-05T09:00:00Z"),
+            ("B", "2026-11-05T10:00:00Z"),
+            ("C", "2026-11-05T10:00:00Z"),
+            ("D", "2026-11-05T11:00:00Z"),
+            ("E", "2026-11-05T08:00:00Z"),
+            ("F", "2026-11-05T11:30:00Z"),
+            ("own", "2026-11-05T12:00:00Z"),
+            ("A:sub", "2026-11-05T12:30:00Z"),
+        ] {
+            assert!(put_snapshot(&db, &snap(id, at)).await.unwrap(), "{id}");
+        }
+        assert!(end_session(&db, "F", true, None).await.unwrap());
+        let since: Timestamp = "2026-11-05T08:30:00Z".parse().unwrap();
+        let pick = |limit: usize| {
+            let db = db.clone();
+            async move {
+                digest_snapshots(&db, guid, Some("own"), since, limit)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|r| r.session_id)
+                    .collect::<Vec<_>>()
+            }
+        };
+        assert_eq!(pick(3).await, ["D", "C", "B"]);
+        assert_eq!(pick(1).await, ["D"]);
+        assert_eq!(pick(10).await, ["D", "C", "B", "A"]);
+        assert!(pick(0).await.is_empty());
+    }
 }

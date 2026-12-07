@@ -5,7 +5,7 @@ members = ["crates/*", "xtask"]
 exclude = ["crates/zam-markdown/fuzz", "crates/zam-code/fuzz"]
 
 [workspace.package]
-version = "0.0.34-m8.9.1"
+version = "0.0.35-m8.10"
 edition = "2024"
 license = "MIT"
 rust-version = "1.92"
@@ -17,6 +17,9 @@ rand = "0.9"
 sha2 = "0.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# путь поля в ошибке разбора тела REST (M8.10 §17.2: «некорректное тело: <путь>: …») — MIT OR
+# Apache-2.0, уже в дереве через axum (0.1.20), новых крейтов нет
+serde_path_to_error = "0.1"
 rusqlite = { version = "0.41", features = ["bundled"] }
 toml = "0.8"
 # правка `config.toml` Kimi Code с сохранением оформления (`zam init --agent kimi`, M8) — MIT OR

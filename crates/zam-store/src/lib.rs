@@ -68,15 +68,15 @@ pub mod works;
 pub use access::{AccessDecision, AccessEntry, AccessState, SolutionInfo, SolutionRole};
 pub use attachments::{
     AttachmentDoc, BLOB_MISSING, CHUNK_REF_LETTER, CHUNKER_ATTACHMENTS_KEY, CachedExtract,
-    DOCS_LIMITS_KEY, DocChunkHead, DocFound, DocIntake, DocLimitsKey, DocLookup, ExtractEnd,
-    ExtractState, ExtractTarget, PDFIUM_UNAVAILABLE, ReindexAttachment, TOO_LARGE,
-    attachment_chunk_owner, attachment_chunker_fingerprint, attachment_chunks_for_index,
-    attachment_pieces, blob_sheet_locators, cached_extract, chunk_ref, detach, doc_chunk_heads,
-    doc_chunk_texts, doc_sheet_locators, enqueue_attachment_upserts, ensure_extract_jobs,
-    error_code, extract_cached, extract_target, find_docs, finish_extract, has_attachment_chunks,
-    has_failed_with, list_attachments, put_extract, put_extract_failure, rechunk_docs_if_stale,
-    reindex_attachments_page, reindex_docs, replace_attachment_chunks, requeue_failed_with,
-    set_extract_state, sync_doc_limits,
+    DOCS_LIMITS_KEY, DOCS_TIMEOUT_KEY, DocChunkHead, DocFound, DocIntake, DocLimitsKey, DocLookup,
+    ExtractEnd, ExtractState, ExtractTarget, PDFIUM_UNAVAILABLE, RETRY_REASONS, ReindexAttachment,
+    RetryReport, TOO_LARGE, attachment_chunk_owner, attachment_chunker_fingerprint,
+    attachment_chunks_for_index, attachment_pieces, blob_sheet_locators, cached_extract, chunk_ref,
+    detach, doc_chunk_heads, doc_chunk_texts, doc_sheet_locators, enqueue_attachment_upserts,
+    ensure_extract_jobs, error_code, extract_cached, extract_target, find_docs, finish_extract,
+    has_attachment_chunks, has_failed_with, list_attachments, put_extract, put_extract_failure,
+    rechunk_docs_if_stale, reindex_attachments_page, reindex_docs, replace_attachment_chunks,
+    requeue_failed_with, retry_docs, set_extract_state, sync_doc_limits, sync_docs_timeout,
 };
 pub use backup::{
     BACKUP_FLAG_FILE, BackupFlag, BackupFlagHold, Chunkers, OpenMode, backup_flag_active,
@@ -111,18 +111,18 @@ pub use embeddings::{
     gc_embeddings, get_embeddings, prune_owned_embeddings, put_embeddings, put_owned_embeddings,
 };
 pub use entries::{
-    AREA_MAX_CHARS, AuthorView, CHANGELOG_BETWEEN_MAX, Certainty, DEDUP_CANDIDATES_MAX,
-    DedupCandidate, ENTRY_REF_LETTERS, Entry, EntryAttachment, EntryFilter, EntryKind, EntryPatch,
-    EntryRevision, EntryStatus, KEYWORD_MAX_CHARS, NewEntry, NewReportFile, NewTrigger,
-    PATTERN_MAX_CHARS, REASON_MAX_CHARS, ReindexEntry, TITLE_MAX_CHARS, TOOLS_MAX, TRIGGERS_MAX,
-    Trigger, TriggerKind, TriggerRow, active_triggers, allowed_statuses, changelog_between,
-    count_by_status, create_entry, create_report, delete_entry, enqueue_entry_upserts,
-    entry_attachment, entry_attachments, entry_by_idempotency_key, entry_chunks_for_index,
-    entry_revisions, entry_revisions_at, entry_triggers, find_release_by_version,
-    finish_entries_reindexed, first_images, get_entry, has_certainty, initial_status,
-    is_entry_ref_letter, list_entries, live_entries_by_ids, normalize_area, normalize_title,
-    reindex_entries_page, report_blob_meta_by_sha, restore_entry, retract_entry, set_triggers,
-    supersede_entry, title_duplicates, update_entry, validate_trigger,
+    AREA_MAX_CHARS, AuthorView, BROAD_PROGRAMS, CHANGELOG_BETWEEN_MAX, Certainty,
+    DEDUP_CANDIDATES_MAX, DedupCandidate, ENTRY_REF_LETTERS, Entry, EntryAttachment, EntryFilter,
+    EntryKind, EntryPatch, EntryRevision, EntryStatus, KEYWORD_MAX_CHARS, NewEntry, NewReportFile,
+    NewTrigger, PATTERN_MAX_CHARS, REASON_MAX_CHARS, ReindexEntry, TITLE_MAX_CHARS, TOOLS_MAX,
+    TRIGGERS_MAX, Trigger, TriggerKind, TriggerRow, active_triggers, allowed_statuses,
+    broad_command_program, changelog_between, count_by_status, create_entry, create_report,
+    delete_entry, enqueue_entry_upserts, entry_attachment, entry_attachments,
+    entry_by_idempotency_key, entry_chunks_for_index, entry_revisions, entry_revisions_at,
+    entry_triggers, find_release_by_version, finish_entries_reindexed, first_images, get_entry,
+    has_certainty, initial_status, is_entry_ref_letter, list_entries, live_entries_by_ids,
+    normalize_area, normalize_title, reindex_entries_page, report_blob_meta_by_sha, restore_entry,
+    retract_entry, set_triggers, supersede_entry, title_duplicates, update_entry, validate_trigger,
 };
 pub use export::{
     EntryDump, ExportSelect, NodeRevision, NoteAttachment, RefRow, SpaceReader, export_space,
@@ -201,11 +201,12 @@ pub use sessions::{
     check_session_id, end_session, gc_sessions, get_session, hint_shown, hints_shown_many,
     latest_session, list_sessions, mark_seen, mark_seen_with_tokens, register_session,
     review_queue_shown, seen_entry_ids, seen_revs, seen_revs_any_epoch, session_epoch,
-    session_holdout, session_tokens, sessions_tokens, set_holdout, touch_session,
+    session_holdout, session_tokens, sessions_in_solution, sessions_tokens, set_holdout,
+    touch_session, tree_last_seen,
 };
 pub use snapshots::{
     HandoffSession, SESSION_RECORD_KINDS, SessionRecord, SnapTask, SnapshotRow, SubagentSnapshot,
-    digest_snapshot, gc_snapshots, get_snapshot, handoff_sessions, put_snapshot,
+    digest_snapshots, gc_snapshots, get_snapshot, handoff_sessions, put_snapshot,
     session_claimed_task, session_records, snapshot_task, snapshot_tasks, snapshot_times,
     subagent_handoff, subagent_snapshots, writes_after,
 };

@@ -158,7 +158,7 @@ pub fn save(env: &Env, session: &str, v: &Value) {
             c[k] = v[k].clone();
         }
     }
-    let _ = std::fs::create_dir_all(env.cache_dir());
+    let _ = super::cache::create_cache_dir(&env.cache_dir());
     if let Err(e) = write_json_file(&path(env, session), &c) {
         env.log(&format!("кэш задач сессии: {e}"));
     }

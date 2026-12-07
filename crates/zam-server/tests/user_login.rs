@@ -1326,3 +1326,135 @@ async fn user_settings_new_hook_keys() {
     assert_eq!(r.json()["hooks"]["file_context"], false, "{}", r.text());
     assert_eq!(r.json()["hooks"]["recovery"], true, "{}", r.text());
 }
+
+// ---------- M8.10 §17.6б: отказ CSRF, нехватка прав, сессия после перезапуска ----------
+
+/// Заметка Knowledge `path` (тело `POST /nodes`).
+fn note_body(path: &str) -> Value {
+    json!({"space": "knowledge", "path": path, "kind": "note", "content": format!("# {path}")})
+}
+
+/// `POST /nodes` по cookie сессии `w` с CSRF-токеном `csrf` (`None` — без заголовка).
+async fn post_note(a: &Api, w: &Web, csrf: Option<&str>, path: &str) -> Resp {
+    let body = note_body(path);
+    let mut b = req(Method::POST, "/api/v1/nodes", Some(&body)).header(header::COOKIE, &w.cookie);
+    if let Some(c) = csrf {
+        b = b.header("x-csrf-token", c);
+    }
+    a.send(with_ip(
+        b.body(Body::from(body.to_string())).unwrap(),
+        &w.ip,
+    ))
+    .await
+}
+
+/// Повторный вход того же пользователя (другая вкладка того же браузера): cookie сменилась, CSRF
+/// вкладки — от прежнего входа. Запись со старым CSRF и без него — 403 `/problems/csrf` с текстом
+/// §17.6б п. 1 (не `about:blank` нехватки прав), без ожидаемого токена в ответе и без записи;
+/// чтение с той же cookie — 200; токен из `GET /auth/me` — запись проходит. Прежняя сессия жива:
+/// вход сессии не вытесняет.
+#[tokio::test]
+async fn csrf_stale_after_relogin_is_problem_csrf() {
+    let a = api("ul-csrf-stale", |_| {}).await;
+    let (_, _, first) = ready_user(&a, "gleb", "10.17.0.1").await;
+    let second = login_ok(&a, "gleb", NEW_PASS, "10.17.0.1").await;
+    assert_ne!(first.csrf, second.csrf);
+    let tab = Web {
+        cookie: second.cookie.clone(),
+        csrf: first.csrf.clone(),
+        ip: second.ip.clone(),
+    };
+    for csrf in [Some(first.csrf.as_str()), None] {
+        let r = post_note(&a, &tab, csrf, "stale").await;
+        ok(&r, StatusCode::FORBIDDEN);
+        assert_eq!(r.header("content-type"), "application/problem+json");
+        let p = r.json();
+        assert_eq!(p["type"], "/problems/csrf", "{p}");
+        assert_eq!(
+            p["title"],
+            "Страница устарела: вход в этом браузере сменился — обновите страницу"
+        );
+        assert_eq!(p["detail"], p["title"]);
+        assert_eq!(p["status"], 403);
+        assert!(
+            !r.text().contains(&second.csrf),
+            "ожидаемый токен не раскрыт"
+        );
+    }
+    let me = web(&a, &tab, Method::GET, "/api/v1/auth/me", None).await;
+    ok(&me, StatusCode::OK);
+    let fresh = me.json()["csrf"].as_str().unwrap().to_string();
+    assert_eq!(fresh, second.csrf);
+    // отказ — до обработчика: заметки «stale» нет, та же запись с новым токеном — 201, а не 409
+    ok(
+        &post_note(&a, &tab, Some(&fresh), "stale").await,
+        StatusCode::CREATED,
+    );
+    ok(
+        &web(&a, &first, Method::GET, "/api/v1/auth/me", None).await,
+        StatusCode::OK,
+    );
+}
+
+/// Нехватка прав — прежний 403 `about:blank`, не `/problems/csrf`: сессия пользователя с верным
+/// CSRF на маршруте администратора и токен `ro` на записи.
+#[tokio::test]
+async fn forbidden_role_still_about_blank() {
+    let a = api("ul-forbidden-blank", |_| {}).await;
+    let (uid, _, w) = ready_user(&a, "hanna", "10.18.0.1").await;
+    let r = web(
+        &a,
+        &w,
+        Method::POST,
+        "/api/v1/admin/users",
+        Some(json!({"name": "x"})),
+    )
+    .await;
+    ok(&r, StatusCode::FORBIDDEN);
+    assert_eq!(r.json()["type"], "about:blank", "{}", r.text());
+    assert_eq!(r.json()["detail"], "только администратору");
+    let ro = a.issue(&uid, "ro").await;
+    let r = a
+        .tok(&ro, Method::POST, "/api/v1/nodes", Some(note_body("ro")))
+        .await;
+    ok(&r, StatusCode::FORBIDDEN);
+    assert_eq!(r.json()["type"], "about:blank", "{}", r.text());
+}
+
+/// Перезапуск службы сессию WebUI не теряет (сессии — в `system.db`): после повторного старта по
+/// той же cookie чтение — 200, запись с прежним CSRF — 201. Cookie входа — на 30 суток
+/// (`Max-Age` = `SESSION_MAX`): срок простоя решает сервер.
+#[tokio::test]
+async fn session_survives_restart_read_and_write() {
+    use common::api::api_with;
+    let cfg = common::cfg_in(common::tmp("ul-restart"));
+    let a = api_with(cfg.clone()).await;
+    let (_, _, w) = ready_user(&a, "ilya", "10.19.0.1").await;
+    let r = login(&a, "ilya", NEW_PASS, "10.19.0.1").await;
+    ok(&r, StatusCode::OK);
+    assert_eq!(zam_store::system::SESSION_MAX.as_secs(), 30 * 24 * 3600);
+    assert!(
+        r.header("set-cookie").contains("Max-Age=2592000"),
+        "{}",
+        r.header("set-cookie")
+    );
+    a.st.shutdown().await;
+    drop(a);
+    let b = api_with(cfg).await;
+    ok(
+        &web(&b, &w, Method::GET, "/api/v1/auth/me", None).await,
+        StatusCode::OK,
+    );
+    ok(
+        &web(
+            &b,
+            &w,
+            Method::POST,
+            "/api/v1/nodes",
+            Some(note_body("after-restart")),
+        )
+        .await,
+        StatusCode::CREATED,
+    );
+    b.st.shutdown().await;
+}

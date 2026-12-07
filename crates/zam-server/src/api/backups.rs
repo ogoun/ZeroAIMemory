@@ -4,11 +4,13 @@
 //! - `GET /admin/backups` → `{dir, schedule, at, keep, warn_days, last_at, warning, running,
 //!   last_run, items}`: `dir` — каталог копий (путь — только здесь и только администратору; в
 //!   `/index/status` путей нет), `last_at`/`warning` — из [`crate::backup::status_json`],
-//!   `running {started_at, by: "webui" | "schedule"} | null`, `last_run {finished_at, by, ok,
-//!   error, report} | null` (`report` — итог без пути: имя копии и числа), `items` — готовые
-//!   копии каталога копий по описи, новые первыми: `{name, created_at, server_version, bytes,
-//!   files, dbs, blobs, drift}` (`bytes` — сумма размеров описи, без обхода диска). Опрос раз в
-//!   3 с лёгкий: опись читается один раз на копию ([`BackupRunner::summaries`]).
+//!   `running {started_at, by: "webui" | "schedule" | "update"} | null`, `last_run {finished_at,
+//!   by, ok, error, report} | null` (`report` — итог без пути: имя копии и числа), `items` —
+//!   готовые копии каталога копий по описи, новые первыми: `{name, created_at, server_version,
+//!   bytes, files, dbs, blobs, drift, by}` (`bytes` — сумма размеров описи, без обхода диска;
+//!   `by` — кто снял копию, `"console"` у `zam-server backup`, у описи без поля — `null`, M8.10
+//!   §11 M7). Опрос раз в 3 с лёгкий: опись читается один раз на копию
+//!   ([`BackupRunner::summaries`]).
 //! - `POST /admin/backups` → 202 `{started_at}`: копия в процессе сервера тем же
 //!   [`crate::backup::backup`] в блокирующем потоке под замком, общим с автокопией
 //!   ([`crate::backup::runner`]); занято — 409 `/problems/backup-running` с `running`; сервер

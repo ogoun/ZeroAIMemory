@@ -11,7 +11,7 @@
   import { untrack } from 'svelte';
   import CertaintyBadge from './CertaintyBadge.svelte';
   import { spaceLabel } from '../lib/spaceNames';
-  import { ApiError, getOutline, listSpaces, search, spaceRef, type SearchItem } from '../lib/api';
+  import { ApiError, getOutline, listSpaces, messageOf, search, spaceRef, type SearchItem } from '../lib/api';
   import { reasonText, warningText } from '../lib/indexing';
   import { JOURNAL_OF_KIND, entryStatusText } from '../lib/journals';
   import { staleText } from '../lib/fileRefs';
@@ -150,13 +150,14 @@
       items = [];
       searched = false;
       if (c.signal.aborted) return;
-      error = e instanceof Error ? e.message : 'Ошибка';
+      error = messageOf(e);
     } finally {
       if (my === seq) busy = false;
     }
   }
 
-  /** Якорь раздела по `heading_path` (оглавление сервера: точный путь, иначе последний заголовок). */
+  /** Якорь раздела по `heading_path` (оглавление сервера: точный путь, иначе последний
+   * заголовок). */
   async function anchorFor(it: SearchItem): Promise<string | null> {
     if (!it.heading_path || !it.node_id) return null;
     try {

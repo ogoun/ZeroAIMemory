@@ -11,28 +11,44 @@
 //! - **Замена** ([`overlay`]) — поверх каталога установки, как распаковка вручную (§8 «Обновление
 //!   файлов поверх»): файлы не из комплекта (`config.toml`, `data/`, модели, библиотеки CUDA) не
 //!   трогаются. Сначала каждый заменяемый файл копируется в `rollback_dir` под тем же
-//!   относительным путём, затем пишется опись [`MANIFEST_FILE`] (`{replaced, added}`), и только
-//!   потом файлы кладутся на место: копия во временный `.<имя>.zam-new-<n>` рядом с целью,
-//!   `sync_all`, `rename` поверх. Есть опись — замена могла начаться ([`load_manifest`]); нет —
-//!   каталог установки не тронут. Перед каждым файлом — проверка сигнала остановки помощника
-//!   (прервано — [`InstallError::Interrupted`], возврат по описи).
+//!   относительным путём (SHA-256 и размер — за тот же проход), затем пишется опись
+//!   [`MANIFEST_FILE`] (`{replaced, added, format, sums}`), и только потом файлы кладутся на
+//!   место: копия во временный `.<имя>.zam-new-<n>` рядом с целью, `sync_all`, `rename` поверх.
+//!   Описи нет — каталог установки не тронут; есть — замена могла начаться; не прочитана или не
+//!   разобрана — тоже могла, файлы установки могут быть смешаны ([`read_manifest`]).
+//!   Перед каждым файлом — проверка сигнала остановки помощника (прервано —
+//!   [`InstallError::Interrupted`], возврат по описи).
+//! - **Долговечность (M8.10 §9.2.1).** Копия прежнего файла — `sync_all`; созданные подкаталоги
+//!   копии и сам каталог копий — `fsync` до описи; после `rename` описи — `fsync` каталога копий;
+//!   после замены и возврата — `fsync` затронутых каталогов установки (`zam_core::fsx::sync_dir`;
+//!   Windows — только `sync_all`, NTFS журналирует метаданные сама). `zam-server(.exe)` кладётся
+//!   **последним**, а возвращается **первым**: пока замена не кончилась, на месте прежний exe —
+//!   тот, что писал запись о намерении и умеет доводку (`super::apply::pending`).
+//! - **Опись v2** ([`RollbackManifest::format`] = [`MANIFEST_FORMAT`], [`RollbackManifest::sums`]
+//!   — размер и SHA-256 каждой копии): старый читатель разбирает файл как раньше (полей
+//!   `deny_unknown_fields` нет), опись v1 (без `sums`) возвращается без сверки.
 //! - **Windows, занятый файл** (запущенный exe, открытая библиотека): `rename` поверх него
 //!   запрещён, а переименовать его можно — он уходит в `<имя>.old-<n>`, новый ложится на место
 //!   **[решение исполнителя M8.9]**. Остатки `*.old-<n>` удаляет [`sweep_old`] при следующей
 //!   замене и в конце задачи.
-//! - **Возврат** ([`restore`]) — добавленные файлы удаляются, заменённые возвращаются из копий
-//!   тем же способом (временный файл и `rename`); сбой одного файла не останавливает остальные,
-//!   ошибка перечисляет все.
+//! - **Возврат** ([`restore`]) — опись v2: сначала сверка размера и SHA-256 **всех** копий; не
+//!   сошлось — ни один файл не тронут, [`InstallError::Corrupt`]. Затем заменённые возвращаются
+//!   из копий тем же способом (временный файл и `rename`; exe — первым), добавленные удаляются;
+//!   сбой одного файла не останавливает остальные, ошибка перечисляет все.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::io::{self, BufReader, Read};
+use std::io::{self, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 /// Опись отката в каталоге копии прежних файлов.
 pub const MANIFEST_FILE: &str = "rollback.json";
+/// Формат описи с суммами копий (M8.10 §9.2.1, **[решение исполнителя M8.10]**); опись без поля
+/// `format` (0.0.33–0.0.34) — v1.
+pub const MANIFEST_FORMAT: u32 = 2;
 
 /// Ошибка распаковки, замены или возврата файлов; текст — для журнала и `status.json`.
 #[derive(Debug, thiserror::Error)]
@@ -54,6 +70,16 @@ pub enum InstallError {
     /// заменена — опись отката уже записана.
     #[error("замена файлов прервана")]
     Interrupted,
+    /// Копия прежнего файла (путь в каталоге копий) не сходится с описью v2 по размеру или
+    /// SHA-256 (M8.10 §9.2.1): возврат не начат, ни один файл им не тронут. Каковы файлы установки,
+    /// текст не говорит (проверка 2, F3): после прерванной замены и в доводке они могут быть уже
+    /// смешаны; о базах говорит вызывающий (откат и доводка сверяют копии до отката баз).
+    #[error(
+        "копия {} повреждена: возврат файлов не начат, файлы установки им не тронуты — сервер не \
+         запускать",
+        .0.display()
+    )]
+    Corrupt(PathBuf),
 }
 
 fn io_err(context: impl Into<String>) -> impl FnOnce(io::Error) -> InstallError {
@@ -61,32 +87,123 @@ fn io_err(context: impl Into<String>) -> impl FnOnce(io::Error) -> InstallError 
     move |source| InstallError::Io { context, source }
 }
 
+/// Размер и SHA-256 (hex) копии прежнего файла (опись v2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileSum {
+    pub size: u64,
+    pub sha256: String,
+}
+
 /// Опись отката (`rollback.json`): пути относительно каталога установки. `replaced` — файлы,
 /// которые были и заменены (их копии — в [`RollbackManifest::dir`] под тем же путём), `added` —
-/// файлы комплекта, которых не было (при возврате удаляются).
+/// файлы комплекта, которых не было (при возврате удаляются). v2 ([`MANIFEST_FORMAT`]) — ещё
+/// `format` и `sums` (размер и SHA-256 каждой копии `replaced`); у v1 их нет (0 и пусто).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RollbackManifest {
     pub replaced: Vec<PathBuf>,
     pub added: Vec<PathBuf>,
+    /// Формат описи: v1 — поля нет (0), v2 — [`MANIFEST_FORMAT`].
+    #[serde(default)]
+    pub format: u32,
+    /// Суммы копий по пути (v2).
+    #[serde(default)]
+    pub sums: BTreeMap<PathBuf, FileSum>,
     /// Каталог копий (в файл не пишется: это каталог самой описи).
     #[serde(skip)]
     pub dir: PathBuf,
 }
 
-/// Опись каталога копий `dir`; нет или не разобрана — `None`.
-pub fn load_manifest(dir: &Path) -> Option<RollbackManifest> {
-    let bytes = fs::read(dir.join(MANIFEST_FILE)).ok()?;
-    let mut m: RollbackManifest = serde_json::from_slice(&bytes).ok()?;
+/// Опись каталога копий `dir` (раунд 1 рецензии T5, Minor 1): файла нет — `Ok(None)` (опись
+/// пишется до первой замены: замена не начиналась); файл есть, но не прочитан, не разобран или
+/// путь в нём ведёт наружу — `Err(причина)`: замена могла начаться, файлы установки могут быть
+/// смешаны (порча носителя — та же, от которой защищают суммы копий).
+pub fn read_manifest(dir: &Path) -> Result<Option<RollbackManifest>, String> {
+    let bytes = match fs::read(dir.join(MANIFEST_FILE)) {
+        Ok(b) => b,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("не прочитана: {e}")),
+    };
+    let mut m: RollbackManifest =
+        serde_json::from_slice(&bytes).map_err(|e| format!("не разобрана: {e}"))?;
     // опись пишет только помощник, но путь из неё всё равно не должен вести наружу
     let safe = |p: &PathBuf| {
         p.components()
             .all(|c| matches!(c, std::path::Component::Normal(_)))
     };
-    if !m.replaced.iter().chain(&m.added).all(safe) {
-        return None;
+    if !m
+        .replaced
+        .iter()
+        .chain(&m.added)
+        .chain(m.sums.keys())
+        .all(safe)
+    {
+        return Err("не разобрана: путь в ней ведёт за каталог установки".into());
     }
     m.dir = dir.to_path_buf();
-    Some(m)
+    Ok(Some(m))
+}
+
+/// `zam-server(.exe)` в корне каталога установки — кладётся последним, возвращается первым.
+fn is_server_exe(rel: &Path) -> bool {
+    rel == Path::new(super::apply::exe_name())
+}
+
+/// Порядок замены: файлы как есть, `zam-server(.exe)` — последним (M8.10 §9.2.1).
+fn exe_last(files: &[PathBuf]) -> Vec<&PathBuf> {
+    let (exe, rest): (Vec<_>, Vec<_>) = files.iter().partition(|r| is_server_exe(r));
+    rest.into_iter().chain(exe).collect()
+}
+
+/// Порядок возврата: `zam-server(.exe)` — первым, прочие как есть (M8.10 §9.2.1).
+fn exe_first(files: &[PathBuf]) -> Vec<&PathBuf> {
+    let (exe, rest): (Vec<_>, Vec<_>) = files.iter().partition(|r| is_server_exe(r));
+    exe.into_iter().chain(rest).collect()
+}
+
+/// SHA-256 (hex) и размер файла `path` одним проходом.
+fn file_sum(path: &Path) -> io::Result<FileSum> {
+    let (sha256, size) = crate::backup::manifest::sha256_file(path)?;
+    Ok(FileSum { size, sha256 })
+}
+
+/// Копия `from` в новый файл `to` с SHA-256 и размером за тот же проход (M8.10 §9.2.1); права —
+/// как у `from` (как `fs::copy`: Unix — режим, исполняемый exe остаётся исполняемым); `sync_all`.
+fn copy_hashed(from: &Path, to: &Path) -> Result<FileSum, InstallError> {
+    let ctx = || format!("копия прежнего {} в {}", from.display(), to.display());
+    let res = (|| {
+        let mut src = File::open(from)?;
+        let mut dst = File::create(to)?;
+        let mut h = Sha256::new();
+        let mut buf = vec![0u8; 1 << 20];
+        let mut size = 0u64;
+        loop {
+            let n = src.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            h.update(&buf[..n]);
+            dst.write_all(&buf[..n])?;
+            size += n as u64;
+        }
+        dst.set_permissions(src.metadata()?.permissions())?;
+        dst.sync_all()?;
+        Ok(FileSum {
+            size,
+            sha256: crate::backup::manifest::hex(&h.finalize()),
+        })
+    })();
+    res.map_err(|source| InstallError::Io {
+        context: ctx(),
+        source,
+    })
+}
+
+/// `fsync` каталогов `dirs` (Windows — ничего, `zam_core::fsx::sync_dir`); сбой — ошибка с путём.
+fn sync_dirs<'a>(dirs: impl IntoIterator<Item = &'a Path>) -> Result<(), InstallError> {
+    for d in dirs {
+        zam_core::fsx::sync_dir(d).map_err(io_err(format!("fsync каталога {}", d.display())))?;
+    }
+    Ok(())
 }
 
 /// Формат архива по имени файла.
@@ -351,8 +468,8 @@ fn old_name(to: &Path) -> PathBuf {
 /// Кладёт файлы `files` из `stage` в `install_dir`; прежние — копией в `rollback_dir` (прежнее
 /// содержимое удаляется, сам каталог остаётся) с описью [`MANIFEST_FILE`], записанной до первой
 /// замены. Каталог (или иное не-файл) на месте файла комплекта — отказ до копий и описи. Перед
-/// каждым файлом — `interrupted()` (сигнал остановки помощника): `true` — [`InstallError::Interrupted`],
-/// файл не трогается; возврат — по описи ([`restore`]).
+/// каждым файлом — `interrupted()` (сигнал остановки помощника): `true` —
+/// [`InstallError::Interrupted`], файл не трогается; возврат — по описи ([`restore`]).
 pub fn overlay(
     stage: &Path,
     files: &[PathBuf],
@@ -392,56 +509,107 @@ pub fn overlay(
     }
     manifest.replaced.sort();
     manifest.added.sort();
-    clear_dir(rollback_dir)?;
+    manifest.format = MANIFEST_FORMAT;
+    empty_dir(rollback_dir, Existing::Keep).map_err(io_err(format!(
+        "каталог копии прежних файлов {}",
+        rollback_dir.display()
+    )))?;
+    // копии с суммами; созданные подкаталоги — с `fsync` записи в родителе, каталоги копий — до
+    // описи (M8.10 §9.2.1)
+    let mut copy_dirs: BTreeSet<PathBuf> = BTreeSet::from([rollback_dir.to_path_buf()]);
     for rel in &manifest.replaced {
         let (from, copy) = (install_dir.join(rel), rollback_dir.join(rel));
         if let Some(parent) = copy.parent() {
-            fs::create_dir_all(parent).map_err(io_err(format!("каталог {}", parent.display())))?;
+            zam_core::fsx::create_dir_all_synced(parent)
+                .map_err(io_err(format!("каталог {}", parent.display())))?;
+            copy_dirs.insert(parent.to_path_buf());
         }
-        fs::copy(&from, &copy).map_err(io_err(format!(
-            "копия прежнего {} в {}",
-            from.display(),
-            copy.display()
-        )))?;
+        let sum = copy_hashed(&from, &copy)?;
+        manifest.sums.insert(rel.clone(), sum);
     }
+    sync_dirs(copy_dirs.iter().map(PathBuf::as_path))?;
     write_manifest(&manifest)?;
     sweep_old(install_dir, files);
-    for rel in files {
+    // exe — последним: до конца замены на месте прежний, умеющий доводку
+    let mut touched: BTreeSet<PathBuf> = BTreeSet::new();
+    for rel in exe_last(files) {
         if interrupted() {
             return Err(InstallError::Interrupted);
         }
-        put_file(&stage.join(rel), &install_dir.join(rel))?;
+        let to = install_dir.join(rel);
+        put_file(&stage.join(rel), &to)?;
+        if let Some(parent) = to.parent() {
+            touched.insert(parent.to_path_buf());
+        }
     }
+    sync_dirs(touched.iter().map(PathBuf::as_path))?;
     Ok(manifest)
 }
 
-/// Пустой каталог `dir`: есть — удаляется содержимое (сам каталог и его права остаются: на
-/// Windows помощник создаёт его с защищённым DACL), нет — создаётся.
-fn clear_dir(dir: &Path) -> Result<(), InstallError> {
-    match fs::symlink_metadata(dir) {
-        Ok(m) if m.is_dir() => {
-            let rd = fs::read_dir(dir).map_err(io_err(format!("чтение {}", dir.display())))?;
-            for e in rd {
-                let e = e.map_err(io_err(format!("чтение {}", dir.display())))?;
-                let p = e.path();
-                let res = if e.file_type().is_ok_and(|t| t.is_dir()) {
-                    fs::remove_dir_all(&p)
-                } else {
-                    fs::remove_file(&p)
-                };
-                res.map_err(io_err(format!("удаление {}", p.display())))?;
+/// Что [`empty_dir`] делает с уже существующим каталогом.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Existing {
+    /// Удалить и создать заново тем же способом, что и новый: прежний каталог (каталог загрузки,
+    /// копия прежних файлов от прошлой задачи) мог остаться со слабыми правами.
+    Recreate,
+    /// Оставить сам каталог и его права, удалить содержимое; не каталог (файл, ссылка) — ошибка
+    /// (копия прежних файлов в [`overlay`]: каталог уже создан помощником).
+    Keep,
+}
+
+/// Пустой каталог `dir` (M8.10 §11: прежние `apply::fresh_dir` и `install::clear_dir`). Нет
+/// каталога — создаётся с родителями; Windows — сразу с защищённым DACL
+/// (`vault::acl::create_private_dir`): помощник LocalSystem выполняет из каталога загрузки exe
+/// (`stage`) и возвращает файлы из копии прежних. Есть — по `existing` ([`Existing`]). Сам путь
+/// `dir` в текст ошибки не входит — его называет вызывающий.
+pub(crate) fn empty_dir(dir: &Path, existing: Existing) -> io::Result<()> {
+    match existing {
+        Existing::Recreate => match fs::remove_dir_all(dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        },
+        Existing::Keep => match fs::symlink_metadata(dir) {
+            Ok(m) if m.is_dir() => {
+                for e in fs::read_dir(dir)? {
+                    let e = e?;
+                    let p = e.path();
+                    let res = if e.file_type().is_ok_and(|t| t.is_dir()) {
+                        fs::remove_dir_all(&p)
+                    } else {
+                        fs::remove_file(&p)
+                    };
+                    res.map_err(|e| {
+                        io::Error::new(e.kind(), format!("удаление {}: {e}", p.display()))
+                    })?;
+                }
+                return Ok(());
             }
-            Ok(())
-        }
-        Ok(_) => Err(InstallError::Unsafe(format!(
-            "{} — не каталог",
-            dir.display()
-        ))),
-        Err(_) => fs::create_dir_all(dir).map_err(io_err(format!("создание {}", dir.display()))),
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotADirectory,
+                    "не каталог (файл или ссылка)",
+                ));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        },
+    }
+    if let Some(p) = dir.parent() {
+        fs::create_dir_all(p)?;
+    }
+    #[cfg(windows)]
+    {
+        crate::vault::acl::create_private_dir(dir)
+    }
+    #[cfg(not(windows))]
+    {
+        fs::create_dir(dir)
     }
 }
 
-/// Опись в `<dir>/rollback.json` (через временный файл, `sync_all`, `rename`).
+/// Опись в `<dir>/rollback.json` (через временный файл, `sync_all`, `rename`, затем `fsync`
+/// каталога копий — M8.10 §9.2.1).
 fn write_manifest(m: &RollbackManifest) -> Result<(), InstallError> {
     let path = m.dir.join(MANIFEST_FILE);
     let tmp = temp_beside(&path);
@@ -451,10 +619,11 @@ fn write_manifest(m: &RollbackManifest) -> Result<(), InstallError> {
     })?;
     let res = (|| {
         let mut f = File::create(&tmp)?;
-        io::Write::write_all(&mut f, &body)?;
+        f.write_all(&body)?;
         f.sync_all()?;
         drop(f);
-        fs::rename(&tmp, &path)
+        fs::rename(&tmp, &path)?;
+        zam_core::fsx::sync_dir(&m.dir)
     })();
     if res.is_err() {
         let _ = fs::remove_file(&tmp);
@@ -462,29 +631,70 @@ fn write_manifest(m: &RollbackManifest) -> Result<(), InstallError> {
     res.map_err(io_err(format!("запись {}", path.display())))
 }
 
-/// Возвращает каталог установки по описи `manifest`: добавленные файлы удаляются (нет — не
-/// ошибка), заменённые возвращаются из копий. Сбой одного файла не останавливает прочие; ошибка
+/// Опись v2: размер и SHA-256 каждой копии `replaced` сходятся с [`RollbackManifest::sums`]
+/// (суммы нет — тоже не сходится). Первая несошедшаяся копия — [`InstallError::Corrupt`] с её
+/// путём. Опись v1 — без сверки. Откат помощника и доводка зовут сверку и до отката баз: копия
+/// повреждена — не трогаются ни базы, ни файлы (§9.2.1; волна исправлений M8.10).
+pub(crate) fn verify_copies(manifest: &RollbackManifest) -> Result<(), InstallError> {
+    if manifest.format < MANIFEST_FORMAT {
+        return Ok(());
+    }
+    for rel in &manifest.replaced {
+        let copy = manifest.dir.join(rel);
+        let ok = match (manifest.sums.get(rel), fs::metadata(&copy)) {
+            (Some(want), Ok(m)) if m.is_file() && m.len() == want.size => {
+                file_sum(&copy).is_ok_and(|got| got == *want)
+            }
+            _ => false,
+        };
+        if !ok {
+            return Err(InstallError::Corrupt(copy));
+        }
+    }
+    Ok(())
+}
+
+/// Возвращает каталог установки по описи `manifest`. Опись v2 — сначала сверка всех копий
+/// (`verify_copies`): не сошлось — ни один файл не тронут, [`InstallError::Corrupt`]
+/// **[решение исполнителя M8.10: сверка до первого возврата, а не по файлу — иначе часть файлов
+/// вернулась бы, а повреждённый остался новым]**. Затем заменённые возвращаются из копий
+/// (`zam-server(.exe)` — первым: с этого момента на месте прежний exe, умеющий доводку;
+/// Windows, exe занят — он уходит в `<имя>.old-<n>`), добавленные удаляются (нет — не ошибка);
+/// после — `fsync` затронутых каталогов. Сбой одного файла не останавливает прочие; ошибка
 /// перечисляет все.
 pub fn restore(manifest: &RollbackManifest, install_dir: &Path) -> Result<(), InstallError> {
+    verify_copies(manifest)?;
     let mut problems = Vec::new();
+    let mut touched: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut note_dir = |p: &Path| {
+        if let Some(d) = p.parent() {
+            touched.insert(d.to_path_buf());
+        }
+    };
+    for rel in exe_first(&manifest.replaced) {
+        let to = install_dir.join(rel);
+        match put_file(&manifest.dir.join(rel), &to) {
+            Ok(()) => note_dir(&to),
+            Err(e) => problems.push(e.to_string()),
+        }
+    }
     for rel in &manifest.added {
         let p = install_dir.join(rel);
         match fs::remove_file(&p) {
-            Ok(()) => {}
+            Ok(()) => note_dir(&p),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => {
                 // занятый новый файл (Windows) — в сторону: на его месте файла быть не должно
                 if cfg!(windows) && p.is_file() && fs::rename(&p, old_name(&p)).is_ok() {
+                    note_dir(&p);
                     continue;
                 }
                 problems.push(format!("удаление {}: {e}", p.display()));
             }
         }
     }
-    for rel in &manifest.replaced {
-        if let Err(e) = put_file(&manifest.dir.join(rel), &install_dir.join(rel)) {
-            problems.push(e.to_string());
-        }
+    if let Err(e) = sync_dirs(touched.iter().map(PathBuf::as_path)) {
+        problems.push(e.to_string());
     }
     if problems.is_empty() {
         Ok(())
@@ -824,7 +1034,7 @@ mod tests {
         );
         assert_eq!(std::fs::read(rb.join("zam-server")).unwrap(), b"old exe");
         assert!(!rb.join("stale.txt").exists());
-        assert_eq!(load_manifest(&rb).as_ref(), Some(&m));
+        assert_eq!(read_manifest(&rb).unwrap().as_ref(), Some(&m));
         // временных файлов замены не осталось
         let leftovers: Vec<_> = std::fs::read_dir(&inst)
             .unwrap()
@@ -850,7 +1060,7 @@ mod tests {
         restore(&m, &inst).unwrap();
         assert_eq!(std::fs::read(inst.join("zam-server")).unwrap(), b"old exe");
         // нет описи — None
-        assert!(load_manifest(&w.join("nope")).is_none());
+        assert!(read_manifest(&w.join("nope")).unwrap().is_none());
     }
 
     /// Каталог на месте файла комплекта — отказ до замены (опись не пишется).
@@ -862,7 +1072,7 @@ mod tests {
         std::fs::create_dir_all(&st).unwrap();
         std::fs::write(st.join("zam-server"), b"new").unwrap();
         assert!(overlay(&st, &[rel("zam-server")], &inst, &rb, &|| false).is_err());
-        assert!(load_manifest(&rb).is_none());
+        assert!(read_manifest(&rb).unwrap().is_none());
     }
 
     /// Сигнал между файлами (S4): замена останавливается перед следующим файлом, опись уже на
@@ -891,7 +1101,9 @@ mod tests {
         assert_eq!(std::fs::read(inst.join("added")).unwrap(), b"new added");
         assert_eq!(std::fs::read(inst.join(rel("lib/a"))).unwrap(), b"new a");
         assert_eq!(std::fs::read(inst.join(rel("lib/b"))).unwrap(), b"old b");
-        let m = load_manifest(&rb).expect("опись записана до первой замены");
+        let m = read_manifest(&rb)
+            .unwrap()
+            .expect("опись записана до первой замены");
         restore(&m, &inst).unwrap();
         assert!(!inst.join("added").exists());
         for f in ["a", "b", "c"] {
@@ -900,5 +1112,175 @@ mod tests {
                 format!("old {f}").as_bytes()
             );
         }
+    }
+
+    /// Каталог установки `inst` и комплект `st` с exe и двумя файлами; `files` — порядок комплекта
+    /// (exe — первым по имени, как `stage` отдаёт его после `LICENSES/…` и `README…`).
+    fn exe_stand(name: &str) -> (PathBuf, PathBuf, PathBuf, Vec<PathBuf>) {
+        let w = work(name);
+        let (inst, st, rb) = (w.join("install"), w.join("stage"), w.join("rollback"));
+        let exe = super::super::apply::exe_name();
+        for (root, tag) in [(&inst, "old"), (&st, "new")] {
+            std::fs::create_dir_all(root.join("lib")).unwrap();
+            std::fs::write(root.join(exe), format!("{tag} exe")).unwrap();
+            std::fs::write(root.join("README-install.md"), format!("{tag} readme")).unwrap();
+            std::fs::write(root.join("lib").join("a"), format!("{tag} a")).unwrap();
+        }
+        let files = vec![rel(exe), rel("README-install.md"), rel("lib/a")];
+        (inst, st, rb, files)
+    }
+
+    /// M8.10 §9.2.1: `overlay` кладёт `zam-server(.exe)` последним — прерывание на n−1-м файле
+    /// (n−1 файлов заменены) оставляет прежний exe; `restore` возвращает exe первым, опись v2
+    /// несёт размер и SHA-256 каждой копии.
+    #[test]
+    fn overlay_exe_last_restore_first() {
+        let (inst, st, rb, files) = exe_stand("exe-order");
+        let exe = rel(super::super::apply::exe_name());
+        let n = files.len();
+        let calls = std::cell::Cell::new(0);
+        let stop = || {
+            calls.set(calls.get() + 1);
+            calls.get() == n
+        };
+        let e = overlay(&st, &files, &inst, &rb, &stop).unwrap_err();
+        assert!(matches!(e, InstallError::Interrupted), "{e}");
+        assert_eq!(std::fs::read(inst.join(&exe)).unwrap(), b"old exe");
+        assert_eq!(
+            std::fs::read(inst.join("README-install.md")).unwrap(),
+            b"new readme"
+        );
+        assert_eq!(std::fs::read(inst.join(rel("lib/a"))).unwrap(), b"new a");
+        let m = read_manifest(&rb).unwrap().unwrap();
+        assert_eq!(m.format, MANIFEST_FORMAT);
+        assert_eq!(
+            m.sums.get(&exe),
+            Some(&FileSum {
+                size: 7,
+                sha256: crate::backup::manifest::hex(&Sha256::digest(b"old exe")),
+            })
+        );
+        assert_eq!(m.sums.len(), n);
+        // порядок: замена — exe последним, возврат — первым
+        assert_eq!(exe_last(&files).last(), Some(&&exe));
+        assert_eq!(exe_first(&m.replaced).first(), Some(&&exe));
+        restore(&m, &inst).unwrap();
+        for (p, b) in [
+            (exe.clone(), &b"old exe"[..]),
+            (rel("README-install.md"), b"old readme"),
+            (rel("lib/a"), b"old a"),
+        ] {
+            assert_eq!(std::fs::read(inst.join(&p)).unwrap(), b, "{}", p.display());
+        }
+        // без прерывания exe тоже заменён
+        let m = overlay(&st, &files, &inst, &rb, &|| false).unwrap();
+        assert_eq!(std::fs::read(inst.join(&exe)).unwrap(), b"new exe");
+        restore(&m, &inst).unwrap();
+        assert_eq!(std::fs::read(inst.join(&exe)).unwrap(), b"old exe");
+    }
+
+    /// M8.10 §9.2.1: копия не сходится с описью v2 (содержимое или размер) — возврат не начат:
+    /// ни один файл установки не тронут, ошибка «копия <путь> повреждена: возврат файлов не начат,
+    /// файлы установки им не тронуты — сервер не запускать».
+    #[test]
+    fn manifest_v2_sum_mismatch_refuses() {
+        let (inst, st, rb, files) = exe_stand("sum-mismatch");
+        let m = overlay(&st, &files, &inst, &rb, &|| false).unwrap();
+        let copy = rb.join(rel("lib/a"));
+        for bad in [&b"old b"[..], b"old a, but longer"] {
+            std::fs::write(&copy, bad).unwrap();
+            let e = restore(&m, &inst).unwrap_err();
+            assert!(matches!(&e, InstallError::Corrupt(p) if *p == copy), "{e}");
+            assert_eq!(
+                e.to_string(),
+                format!(
+                    "копия {} повреждена: возврат файлов не начат, файлы установки им не тронуты \
+                     — сервер не запускать",
+                    copy.display()
+                )
+            );
+            for f in &files {
+                let want = std::fs::read(st.join(f)).unwrap();
+                assert_eq!(
+                    std::fs::read(inst.join(f)).unwrap(),
+                    want,
+                    "{}",
+                    f.display()
+                );
+            }
+        }
+        // копии нет — тоже повреждена
+        std::fs::remove_file(&copy).unwrap();
+        assert!(matches!(restore(&m, &inst), Err(InstallError::Corrupt(_))));
+    }
+
+    /// Опись v1 (0.0.33–0.0.34: без `format` и `sums`) читается и возвращается без сверки; поля
+    /// v2 старый читатель пропускает (без `deny_unknown_fields`).
+    #[test]
+    fn manifest_v1_restores_without_sums() {
+        let (inst, st, rb, files) = exe_stand("manifest-v1");
+        let m = overlay(&st, &files, &inst, &rb, &|| false).unwrap();
+        let v1 = serde_json::json!({ "replaced": m.replaced, "added": m.added });
+        std::fs::write(rb.join(MANIFEST_FILE), serde_json::to_vec(&v1).unwrap()).unwrap();
+        // копия изменена — у v1 сверять не с чем, возврат идёт
+        std::fs::write(rb.join(rel("lib/a")), b"edited copy").unwrap();
+        let v1m = read_manifest(&rb).unwrap().unwrap();
+        assert_eq!((v1m.format, v1m.sums.len()), (0, 0));
+        restore(&v1m, &inst).unwrap();
+        assert_eq!(
+            std::fs::read(inst.join(rel("lib/a"))).unwrap(),
+            b"edited copy"
+        );
+        assert_eq!(
+            std::fs::read(inst.join("README-install.md")).unwrap(),
+            b"old readme"
+        );
+        // опись v2 — разбор старым читателем (только `replaced`, `added`)
+        #[derive(serde::Deserialize)]
+        struct OldManifest {
+            replaced: Vec<PathBuf>,
+            added: Vec<PathBuf>,
+        }
+        let body = serde_json::to_vec(&m).unwrap();
+        let old: OldManifest = serde_json::from_slice(&body).unwrap();
+        assert_eq!((old.replaced, old.added), (m.replaced, m.added));
+    }
+
+    /// M8.10 §11 (F11): `empty_dir` — каталога нет — создаётся (с родителями) в обоих режимах;
+    /// есть — пустеет; `Recreate` пересоздаёт его (Windows: прежний слабый DACL — открыт
+    /// пользователям — сменяется защищённым), `Keep` оставляет сам каталог с его правами; не
+    /// каталог при `Keep` — `NotADirectory`, файл не тронут.
+    #[test]
+    fn empty_dir_recreate_and_keep() {
+        let d = crate::test_util::dir_in_target("update-install-empty-dir");
+        let is_empty_dir = |p: &Path| p.is_dir() && fs::read_dir(p).unwrap().next().is_none();
+        for mode in [Existing::Recreate, Existing::Keep] {
+            let dir = d.join(format!("{mode:?}")).join("x");
+            empty_dir(&dir, mode).unwrap();
+            assert!(is_empty_dir(&dir), "{mode:?}: создан");
+            fs::create_dir(dir.join("sub")).unwrap();
+            fs::write(dir.join("sub").join("f"), b"x").unwrap();
+            fs::write(dir.join("f"), b"x").unwrap();
+            // прежний каталог со слабыми правами (каталог данных 0.0.33 открыт пользователям)
+            #[cfg(windows)]
+            {
+                use crate::vault::acl;
+                acl::set_dacl_for_test(&dir, "D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;BU)");
+                assert!(!acl::foreign_readers(&dir).unwrap().is_empty());
+            }
+            empty_dir(&dir, mode).unwrap();
+            assert!(is_empty_dir(&dir), "{mode:?}: пуст");
+            #[cfg(windows)]
+            assert_eq!(
+                crate::vault::acl::foreign_readers(&dir).unwrap().is_empty(),
+                mode == Existing::Recreate,
+                "{mode:?}: Recreate — защищённый DACL, Keep — прежний"
+            );
+        }
+        let file = d.join("file");
+        fs::write(&file, b"x").unwrap();
+        let e = empty_dir(&file, Existing::Keep).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::NotADirectory, "{e}");
+        assert_eq!(fs::read(&file).unwrap(), b"x");
     }
 }

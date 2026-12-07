@@ -548,3 +548,28 @@ test('Шаблон инструкции: предпросмотр, сохран�
   await page.screenshot({ path: `${screens}settings-template.png`, fullPage: true });
   expect(problems, problems.join('\n')).toEqual([]);
 });
+
+// M8.10 §17.6г п. 7: справка к запросу агента — на вкладке «Локальные модели» (три положения,
+// модель и пределы — `local-models.spec.ts`); здесь на её месте одна строка со ссылкой.
+test('Справка: строка со ссылкой на «Локальные модели»', async ({ page }) => {
+  const problems = watch(page);
+  await page.goto(`${base()}#/agent-setup`);
+  const sec = page.locator('#setup-preprocess');
+  await expect(sec).toBeVisible();
+  const line = sec.getByTestId('setup-models-link');
+  await expect(line).toHaveText('Справка к запросу агента, её модель и пределы, подключения моделей — на вкладке Локальные модели.');
+  await expect(line.getByRole('link', { name: 'Локальные модели' })).toHaveAttribute('href', '#/models');
+  // прежних полей справки здесь нет
+  await expect(sec.getByRole('radio')).toHaveCount(0);
+  await expect(sec.getByRole('checkbox')).toHaveCount(0);
+  await expect(sec.getByTestId('pre-now')).toHaveCount(0);
+  // раздел «Внутренние работы» — ссылки на обе страницы
+  const works = page.getByRole('region', { name: 'Внутренние работы' });
+  await expect(works.getByRole('link', { name: 'Внутренние работы' })).toHaveAttribute('href', '#/works');
+  await expect(works.getByRole('link', { name: 'Локальные модели' })).toHaveAttribute('href', '#/models');
+  // переход по ссылке — вкладка «Локальные модели»
+  await line.getByRole('link', { name: 'Локальные модели' }).click();
+  await expect(page).toHaveURL(/#\/models$/);
+  await expect(page.getByRole('heading', { name: 'Локальные модели', exact: true, level: 2 })).toBeVisible();
+  expect(problems, problems.join('\n')).toEqual([]);
+});

@@ -16,8 +16,11 @@
 //!   замена файлов с описью отката и возврат по ней; [`control`] — служба (systemd, SCM, без
 //!   службы); [`fsowner`] — помощник от root и файлы пользователя службы (права владельца
 //!   каталога данных, доверие к конфигурации и каталогу установки).
+//! - [`watch`] — сторож прерванного обновления службы Windows (M8.10 §9.2.6): помощник погиб,
+//!   запись о намерении на месте — доводка `update apply --recover --restart`.
 //!
-//! Платформа — [`zam_core::version::PLATFORM`]; сборка комплекта — [`flavor`] каталога установки.
+//! Платформа — [`zam_core::version::PLATFORM`]; сборка комплекта — [`flavor`] каталога установки
+//! (работающего сервера — [`running_flavor`]).
 //! Рабочий каталог обновления — [`update_dir`].
 
 pub mod apply;
@@ -28,6 +31,7 @@ pub mod fsowner;
 pub mod install;
 pub mod job;
 pub mod releases;
+pub mod watch;
 
 use std::path::{Path, PathBuf};
 
@@ -39,6 +43,15 @@ pub fn flavor(install_dir: &Path) -> &'static str {
     } else {
         "cpu"
     }
+}
+
+/// Сборка работающего сервера — [`flavor`] каталога его exe; одна для проверки в процессе
+/// сервера и `zam-server update check` (M8.10 §11, D07). Каталог не найден — причина: проверка
+/// выпусков тогда отвечает ошибкой, а не предлагает чужую сборку.
+pub fn running_flavor() -> Result<&'static str, String> {
+    crate::qdrant::exe_dir()
+        .map(|d| flavor(&d))
+        .map_err(|e| format!("каталог zam-server не найден: {e}"))
 }
 
 /// Рабочий каталог обновления: `<data_dir>/update` (загрузка комплекта, ход задачи, опись

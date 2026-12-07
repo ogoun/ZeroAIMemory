@@ -1,5 +1,5 @@
 <script lang="ts" module>
-  import { call, serverFeatures, type SolutionItem, type TokenScopeReq } from '../lib/api';
+  import { call, messageOf, serverFeatures, type SolutionItem, type TokenScopeReq } from '../lib/api';
 
   let scopeFlag: Promise<boolean> | null = null;
   /** Сервер умеет токены по проектам (`token_scope`, M8.2): один запрос `/health` на страницу;
@@ -67,7 +67,7 @@
         picked = picked.filter((g) => projects.some((s) => s.agent_solution_id === g));
       })
       .catch((e) => {
-        if (live) loadError = e instanceof Error ? e.message : 'Ошибка';
+        if (live) loadError = messageOf(e);
       });
     return () => {
       live = false;

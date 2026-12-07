@@ -13,7 +13,10 @@
 //!   Успех → `<id>@<rev>`; проверка только по заголовку (нет модели) — пометка в stderr.
 //!   `--certainty axiom` — только по прямому указанию пользователя и только с `--reason`
 //!   (иначе код 6 до запроса); `--reason` уходит сообщением ревизии (`message`) (стенд M4).
-//!   Без `--certainty` сервер ставит агенту `hypothesis` — об этом строка в stderr (M6.6 §9).
+//!   Без `--certainty` сервер ставит агенту `hypothesis` — об этом строка в stderr (M6.6 §9;
+//!   вывод не в терминал — после строки id, с переводом строки перед собой, M8.10). Пустое тело
+//!   у `failure`, `gotcha`, `discovery`, `experiment` и тело, испорченное кодировкой
+//!   ([`super::log::check_mangled`]), — код 6 до запроса (M8.10 §17.6в п. 2).
 //!   Доказательство без файла — `--evidence-checked C --evidence-method M --evidence-result R`
 //!   (все три вместе, не с `--evidence-file`). Поля решения `data.decision` (ADR) — `--context`,
 //!   `--option` (до 8), `--chosen`, `--rationale`, `--consequences`, `--decided-by
@@ -47,12 +50,13 @@
 //! `log insight` с `--trigger` или `--supersedes`, `insight supersede` и `insight triggers` после
 //! записи помечают кэш триггеров проекта устаревшим (`fetched_at` — начало эпохи): ближайший хук
 //! `prompt` сверит его с сервером (M7.5 §8.9 п. 3).
+use std::io::IsTerminal;
 use std::path::Path;
 
 use serde_json::{Value, json};
 
-use super::log::read_text;
-use super::{Ctx, Paging, emit, emit_json, list_entries, solution_guid};
+use super::log::read_body;
+use super::{Ctx, Paging, emit, emit_json, list_entries, print_warnings, solution_guid};
 use crate::client::{CliError, EXIT_CONFLICT, read_json};
 use crate::target::Loc;
 
@@ -253,7 +257,7 @@ fn insight_body(f: &Fields, kind: &str) -> Result<Value, CliError> {
     let mut body = json!({
         "kind": "insight",
         "title": f.title,
-        "body": read_text(f.body_file)?,
+        "body": read_body(f.body_file, "--body-file")?,
         "data": data,
         "tags": f.tags,
         "triggers": triggers,
@@ -328,7 +332,9 @@ fn emit_entry(ctx: &Ctx, e: &Value, created: bool) -> Result<(), CliError> {
     if e["dedup"] == "degraded" {
         eprintln!("дубли проверены только по заголовку: векторный канал недоступен");
     }
-    emit(format!("{}@{}\n", e["id"].as_str().unwrap_or("?"), e["rev"]).as_bytes())
+    emit(format!("{}@{}\n", e["id"].as_str().unwrap_or("?"), e["rev"]).as_bytes())?;
+    print_warnings(e);
+    Ok(())
 }
 
 /// Новая запись insight в пространство `space` (GUID решения или `knowledge`; решение
@@ -371,6 +377,12 @@ pub fn log(ctx: &Ctx, o: &Log) -> Result<(), CliError> {
         .kind
         .ok_or_else(|| CliError::input("--kind: вид инсайта обязателен"))?;
     let mut body = insight_body(&o.fields, kind)?;
+    // пустое тело у разборов — отказ до запросов (M8.10 §17.6в п. 2); испорченное кодировкой
+    // отвергнуто при чтении ([`insight_body`] → [`read_body`])
+    let text = body["body"].as_str().unwrap_or_default();
+    if super::log::BODY_REQUIRED_KINDS.contains(&kind) {
+        super::log::require_body(text)?;
+    }
     let global = o.scope == Some("global");
     let space = if global {
         body["scope"] = json!("global");
@@ -399,8 +411,7 @@ pub fn log(ctx: &Ctx, o: &Log) -> Result<(), CliError> {
     if !o.fields.triggers.is_empty() || o.supersedes.is_some() {
         triggers_changed();
     }
-    note_default_certainty(&o.fields, &e);
-    emit_entry(ctx, &e, created)
+    with_certainty_note(&o.fields, &e, || emit_entry(ctx, &e, created))
 }
 
 /// Набор действующих триггеров изменился записью через `zam` (`log insight` с `--trigger` или
@@ -413,13 +424,27 @@ fn triggers_changed() {
     super::hook::cache::mark_triggers_stale(&root);
 }
 
-/// Строка [`DEFAULT_CERTAINTY_NOTE`] в stderr (и с `--json`): `--certainty` не задан, а сервер
-/// поставил записи `e` умолчание агента `hypothesis` — агент узнаёт, что запись не `theorem`
-/// (M6.6 §9). stdout `<id>@<rev>` не меняется: его разбирают тесты и скрипты.
-fn note_default_certainty(f: &Fields, e: &Value) {
-    if f.certainty.is_none() && e["certainty"] == "hypothesis" {
+/// Печать записи `print` и строки [`DEFAULT_CERTAINTY_NOTE`] в stderr (и с `--json`):
+/// `--certainty` не задан, а сервер поставил записи `e` умолчание агента `hypothesis` — агент
+/// узнаёт, что запись не `theorem` (M6.6 §9). stdout `<id>@<rev>` не меняется: его разбирают
+/// тесты и скрипты. stdout и stderr — терминал: строка до печати записи, как прежде; иначе
+/// (агент, конвейер — у Codex оба потока в одном выводе) — после неё и с переводом строки перед
+/// собой, чтобы не склеиться со строкой id (M8.10 §17.6в п. 6).
+fn with_certainty_note(
+    f: &Fields,
+    e: &Value,
+    print: impl FnOnce() -> Result<(), CliError>,
+) -> Result<(), CliError> {
+    let note = f.certainty.is_none() && e["certainty"] == "hypothesis";
+    let tty = std::io::stdout().is_terminal() && std::io::stderr().is_terminal();
+    if note && tty {
         eprintln!("{DEFAULT_CERTAINTY_NOTE}");
     }
+    print()?;
+    if note && !tty {
+        eprint!("\n{DEFAULT_CERTAINTY_NOTE}\n");
+    }
+    Ok(())
 }
 
 /// Пространство ленты: `knowledge` при `--global`, иначе решение.
@@ -603,7 +628,9 @@ pub fn triggers(ctx: &Ctx, id: &str, raw: &[String]) -> Result<(), CliError> {
         e["rev"]
     );
     out.push_str(&trigger_lines(&e));
-    emit(out.as_bytes())
+    emit(out.as_bytes())?;
+    print_warnings(&e);
+    Ok(())
 }
 
 /// `zam insight supersede <id>`: новая запись замещает старую (вид — у старой, если не задан).
@@ -634,20 +661,23 @@ pub fn supersede(ctx: &Ctx, id: &str, f: &Fields, rev: Option<i64>) -> Result<()
     ctx.note_write("insight");
     // у замещённой записи триггеры больше не действуют, у новой — свои
     triggers_changed();
-    note_default_certainty(f, &v["entry"]);
-    if ctx.json {
-        return emit_json(
-            &json!({ "entry": v["entry"], "superseded": v["superseded"], "created": created }),
-        );
-    }
-    emit(
-        format!(
-            "{}@{} (замещает {id})\n",
-            v["entry"]["id"].as_str().unwrap_or("?"),
-            v["entry"]["rev"]
-        )
-        .as_bytes(),
-    )
+    with_certainty_note(f, &v["entry"], || {
+        if ctx.json {
+            return emit_json(
+                &json!({ "entry": v["entry"], "superseded": v["superseded"], "created": created }),
+            );
+        }
+        emit(
+            format!(
+                "{}@{} (замещает {id})\n",
+                v["entry"]["id"].as_str().unwrap_or("?"),
+                v["entry"]["rev"]
+            )
+            .as_bytes(),
+        )?;
+        print_warnings(&v["entry"]);
+        Ok(())
+    })
 }
 
 /// Печать изменённой записи: `<id>@<rev> <status>` или JSON.
@@ -768,7 +798,7 @@ pub fn append(
     by: Option<&str>,
 ) -> Result<(), CliError> {
     let id = crate::target::bare_entry_id(id);
-    let text = read_text(body_file)?;
+    let text = read_body(body_file, "--body-file")?;
     if text.trim().is_empty() {
         return Err(CliError::input(
             "нечего дописывать: текст из --body-file или stdin",

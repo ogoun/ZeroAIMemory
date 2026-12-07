@@ -1,5 +1,6 @@
 //! Сессии агентов, `session_seen` в поиске и оценки полезности (§6.3, §9.3, §10.5, §12;
-//! задача 5 M4). Сервер без моделей (поиск — FTS).
+//! задача 5 M4); момент конца `at` у `PATCH /sessions/{id}` (M8.10 §7 п. 2). Сервер без моделей
+//! (поиск — FTS).
 //!
 //! Пользователи общего решения: A — владелец, B — участник, C — посторонний.
 mod common;
@@ -1214,4 +1215,135 @@ async fn holdout_empty_text_and_inherited() {
         )
         .await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
+}
+
+/// Момент поля `k` ответа сессии.
+fn ts_of(v: &Value, k: &str) -> Timestamp {
+    v[k].as_str()
+        .unwrap_or_else(|| panic!("{k}: {v}"))
+        .parse()
+        .unwrap()
+}
+
+/// `PATCH /sessions/{id}` с телом `b`; статус ответа.
+async fn patch_end(a: &Api, id: &str, b: Value) -> StatusCode {
+    let r = a
+        .t(Method::PATCH, &format!("/api/v1/sessions/{id}"), Some(b))
+        .await;
+    r.status
+}
+
+/// M8.10 §7 п. 2: `PATCH /sessions/{id} {ended: true, at}` — отметка конца моментом клиента,
+/// сведённым к `[started_at, сейчас]`: раньше начала — начало, позже «сейчас» — «сейчас», внутри —
+/// сам момент; `last_seen_at` не убывает (момент раньше последнего обращения его не двигает);
+/// отметка уже стоит — не меняется; без `at` — как было («сейчас»); `ended: false` с `at` —
+/// отметка снята; `at` не RFC 3339 — 400, отметки нет. Часы не замораживаются (прочие тесты файла
+/// идут на настоящем времени) — моменты считаются от `started_at` сессии.
+#[tokio::test]
+async fn patch_end_at_clamped() {
+    let a = api("sessions-end-at", |_| {}).await;
+    for id in ["e-early", "e-late", "e-mid", "e-none", "e-bad"] {
+        let r = a
+            .t(Method::POST, "/api/v1/sessions", Some(json!({"id": id})))
+            .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    }
+    // запас 1 мс — только на усечение момента до микросекунд при хранении (`fmt_ts`, `%6f`), а не
+    // на время ответа: «сейчас» сервера лежит между `before` и `after` по часам теста
+    let ms = SignedDuration::from_millis(1);
+    let day = SignedDuration::from_hours(24);
+
+    // раньше начала — начало; last_seen_at не меняется
+    let s = session(&a, &a.token, "e-early").await.json();
+    let started = ts_of(&s, "started_at");
+    let at = (started - day).to_string();
+    assert_eq!(
+        patch_end(&a, "e-early", json!({"ended": true, "at": at})).await,
+        StatusCode::NO_CONTENT
+    );
+    let j = session(&a, &a.token, "e-early").await.json();
+    assert_eq!(ts_of(&j, "ended_at"), started, "{j}");
+    assert_eq!(ts_of(&j, "last_seen_at"), ts_of(&s, "last_seen_at"), "{j}");
+    // отметка уже стоит — новый момент её не двигает
+    let now = Timestamp::now().to_string();
+    assert_eq!(
+        patch_end(&a, "e-early", json!({"ended": true, "at": now})).await,
+        StatusCode::NO_CONTENT
+    );
+    let j = session(&a, &a.token, "e-early").await.json();
+    assert_eq!(ts_of(&j, "ended_at"), started, "{j}");
+
+    // позже «сейчас» — «сейчас»; last_seen_at — тот же момент
+    let before = Timestamp::now();
+    let at = (before + day).to_string();
+    assert_eq!(
+        patch_end(&a, "e-late", json!({"ended": true, "at": at})).await,
+        StatusCode::NO_CONTENT
+    );
+    let after = Timestamp::now();
+    let j = session(&a, &a.token, "e-late").await.json();
+    let end = ts_of(&j, "ended_at");
+    assert!(end >= before - ms && end <= after + ms, "{j}");
+    assert_eq!(ts_of(&j, "last_seen_at"), end, "{j}");
+    // `ended: false` с `at` — отметка снята, last_seen_at не убывает
+    assert_eq!(
+        patch_end(
+            &a,
+            "e-late",
+            json!({"ended": false, "at": started.to_string()})
+        )
+        .await,
+        StatusCode::NO_CONTENT
+    );
+    let j = session(&a, &a.token, "e-late").await.json();
+    assert!(j["ended_at"].is_null(), "{j}");
+    assert_eq!(ts_of(&j, "last_seen_at"), end, "{j}");
+
+    // внутри [started_at, сейчас] — сам момент; позднее обращение сессии не откатывается
+    let s = session(&a, &a.token, "e-mid").await.json();
+    let mid_start = ts_of(&s, "started_at");
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let r = a
+        .tok_h(
+            &a.token,
+            Method::POST,
+            SEARCH,
+            Some(json!({"query": "ничего"})),
+            &sess("e-mid"),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let seen = ts_of(&session(&a, &a.token, "e-mid").await.json(), "last_seen_at");
+    let at = mid_start + SignedDuration::from_millis(10);
+    assert!(seen > at, "обращение после момента конца: {seen} > {at}");
+    assert_eq!(
+        patch_end(&a, "e-mid", json!({"ended": true, "at": at.to_string()})).await,
+        StatusCode::NO_CONTENT
+    );
+    let j = session(&a, &a.token, "e-mid").await.json();
+    assert_eq!(ts_of(&j, "ended_at"), at, "{j}");
+    assert_eq!(ts_of(&j, "last_seen_at"), seen, "{j}");
+
+    // без `at` — «сейчас», как было
+    let before = Timestamp::now();
+    assert_eq!(
+        patch_end(&a, "e-none", json!({"ended": true})).await,
+        StatusCode::NO_CONTENT
+    );
+    let after = Timestamp::now();
+    let j = session(&a, &a.token, "e-none").await.json();
+    let end = ts_of(&j, "ended_at");
+    assert!(end >= before - ms && end <= after + ms, "{j}");
+    assert_eq!(ts_of(&j, "last_seen_at"), end, "{j}");
+
+    // не RFC 3339 — 400, отметки нет
+    for bad in ["вчера", "2026-12-01", ""] {
+        assert_eq!(
+            patch_end(&a, "e-bad", json!({"ended": true, "at": bad})).await,
+            StatusCode::BAD_REQUEST,
+            "{bad}"
+        );
+    }
+    let j = session(&a, &a.token, "e-bad").await.json();
+    assert!(j["ended_at"].is_null(), "{j}");
 }
