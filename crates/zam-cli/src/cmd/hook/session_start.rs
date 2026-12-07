@@ -58,6 +58,9 @@
 //! конца сессий (`endq-*`: `PATCH {ended: true}` у `SessionEnd` не удался) — до трёх за старт в
 //! сроке `SNAPSHOT_PUT_START_MS`, и при выключенном снимке; своя метка (сессия снова идёт)
 //! снимается.
+//! M9.1 §5.1: после ответа `/recall` — регистрация сессии у посредника памяти
+//! ([`super::proxy::register_with`]: режимы проекта `hooks.proxy.modes`, сервер ответа; агент не
+//! включён в `agents.json` — ничего), до проверки контрольной группы.
 //! M8.4 §3: `hooks.preprocess {on, budget_ms}` ответа — в `hooks.json` рядом с `hooks`; при
 //! включённом препроцессинге (и подсказках запроса) хук сверяет срок своего `UserPromptSubmit`
 //! у агента, закреплённый за сессией, и, если срок не вмещает ожидание справки, ставит первой
@@ -664,6 +667,16 @@ fn digest_net(
         server = h;
         preprocess = pre;
     }
+    // регистрация сессии у посредника памяти (M9.1 §5.1): агент не включён — ничего
+    if let Some(id) = session {
+        super::proxy::register_with(
+            env,
+            env.agent,
+            id,
+            cache::proxy_modes(&v),
+            Some(client.base().to_string()),
+        );
+    }
     let now = Settings {
         client: s.client,
         server,
@@ -782,8 +795,9 @@ fn lines_size<'a>(agent: Agent, lines: impl IntoIterator<Item = &'a str>) -> usi
 }
 
 /// Запоминает настройки сервера из ответа `/recall(session_start)` (R5; M8.4 §3 —
-/// `hooks.preprocess`, старый сервер поля не шлёт — препроцессинга нет): кэш `hooks.json`. Нет
-/// объекта `hooks` — `None`. Пишут `session-start` и процесс доставки с опозданием (M8.7 §2.4).
+/// `hooks.preprocess`, старый сервер поля не шлёт — препроцессинга нет; M9.1 §6.2 —
+/// `hooks.proxy.modes`, [`cache::proxy_modes`]): кэш `hooks.json`. Нет объекта `hooks` — `None`.
+/// Пишут `session-start` и процесс доставки с опозданием (M8.7 §2.4).
 pub(super) fn remember_server_hooks(
     env: &Env,
     base: &str,
@@ -795,7 +809,7 @@ pub(super) fn remember_server_hooks(
     let h = serde_json::from_value::<HookFlags>(v["hooks"].clone()).ok()?;
     let pre =
         serde_json::from_value::<cache::PreprocessHook>(v["hooks"]["preprocess"].clone()).ok();
-    cache::write_server_hooks(env, base, h, pre);
+    cache::write_server_hooks(env, base, h, pre, cache::proxy_modes(v));
     Some((h, pre))
 }
 

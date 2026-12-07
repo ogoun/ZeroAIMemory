@@ -63,7 +63,6 @@ impl ProxyPaths {
     }
 
     /// Регистрации сессий `reg/<hex16>.json`.
-    #[cfg_attr(not(test), expect(dead_code, reason = "потребитель — задача 6"))]
     pub fn reg_dir(&self) -> PathBuf {
         self.root.join("reg")
     }
@@ -73,8 +72,7 @@ impl ProxyPaths {
         self.root.join("sessions")
     }
 
-    /// Неотправленные шаги `spool/<hex16>.jsonl`.
-    #[cfg_attr(not(test), expect(dead_code, reason = "потребитель — задача 6"))]
+    /// Неотправленные шаги `spool/<hex16>.jsonl` и расход `spool/usage.jsonl`.
     pub fn spool_dir(&self) -> PathBuf {
         self.root.join("spool")
     }

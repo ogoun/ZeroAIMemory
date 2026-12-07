@@ -1,0 +1,969 @@
+//! Регистрация сессий хуком и запись шагов и расхода посредником памяти (M9.1 §5, §8.2; задача 6).
+//!
+//! - Хук: `zam hook session-start --agent codex` пишет `~/.zeroaimemory/proxy/reg/<hex16>.json`
+//!   (решение, режимы `hooks.proxy.modes` ответа, сервер), только если Codex включён в
+//!   `agents.json`; `prompt` дописывает регистрацию, если её нет. Прирост холодного старта —
+//!   замер `registration_cold_start`.
+//! - Посредник — процесс `zam proxy serve` ([`common::proxy`]), API модели — заглушка
+//!   ([`common::upstream`]), сервер zam — заглушка ([`common::stub_body`]) или сервер в процессе
+//!   теста ([`common::docs_server`]). Сервер и токен посредник находит по настройкам: адрес и
+//!   токен — в `~/.zeroaimemory/config.toml` песочницы.
+//! - Решения контроллера M9.1: к серверу zam — напрямую (прокси окружения посредника мёртвый, а
+//!   шаги доходят); пачка расхода досылается с тем же ключом (`batch_id`), суммы на сервере не
+//!   удваиваются.
+//! - Секреты (П4, П12): значения заголовков, пароль прокси из `.env` Codex и ключ API в тексте
+//!   запроса — склейкой во время выполнения; их нет ни в `proxy.log`, ни в `spool/`, `sessions/`,
+//!   `reg/`, ни в телах запросов к серверу zam.
+mod common;
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::process::Output;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use common::proxy::{IO_WAIT, Proxy, proxy_dir, read_body, read_head, write_agents};
+use common::upstream::{Scripted, SeenReqs, upstream};
+use serde_json::{Value, json};
+
+/// GUID решения песочницы.
+const G: &str = "0192f1c4-7a1e-7c3b-9a55-2b1f6f0d9e61";
+/// Токен заглушки сервера zam.
+const TOKEN: &str = "zam_test_token";
+/// Путь Codex к модели (после `/codex`).
+const CODEX_MODEL: &str = "/backend-api/codex/responses";
+/// Адрес без сервера: прокси окружения посредника, через который ничего не дойдёт.
+const DEAD_PROXY: &str = "http://127.0.0.1:9";
+/// Щедрый бюджет хука ради содержимого.
+const ROOMY: (&str, &str) = ("ZAM_TEST_HOOK_BUDGET_MS", "10000");
+/// Срок записи на сервер: пачка ждёт до 2 с, пауза сервера после сбоя — 2 с, затем 4 с.
+const RECORD_WAIT: Duration = Duration::from_secs(60);
+/// Ответ `/recall` с режимами проекта посредника.
+const START_BODY: &str = r#"{"text":"","items":[],"warnings":[],
+    "hooks":{"proxy":{"modes":{"default":"normal"},"available":["normal"]}}}"#;
+
+/// Тесты файла — по одному: замер холодного старта и сроки записи не делят машину.
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Имя файла сессии посредника: первые 16 hex-символов `blake3("<агент>:<сессия>")`.
+fn hex16(agent: &str, session: &str) -> String {
+    blake3::hash(format!("{agent}:{session}").as_bytes()).to_hex()[..16].to_string()
+}
+
+/// Ждать значение `f` не дольше `max`.
+fn wait_for<T>(what: &str, max: Duration, mut f: impl FnMut() -> Option<T>) -> T {
+    let t0 = Instant::now();
+    loop {
+        if let Some(v) = f() {
+            return v;
+        }
+        assert!(t0.elapsed() < max, "не дождались за {max:?}: {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Песочница: проект с решением [`G`] и домашний каталог (без фоновой `zam code sync`).
+struct Sandbox {
+    repo: PathBuf,
+    home: PathBuf,
+}
+
+impl Sandbox {
+    fn new(name: &str) -> Sandbox {
+        let w = common::sandbox("proxy-record", name);
+        let repo = w.join("repo");
+        let home = w.join("home");
+        std::fs::create_dir_all(repo.join(".zeroaimemory")).unwrap();
+        std::fs::create_dir_all(home.join(".zeroaimemory")).unwrap();
+        std::fs::write(
+            repo.join(".zeroaimemory/solution.toml"),
+            format!("agent_solution_id = \"{G}\"\nname = \"Посредник\"\n"),
+        )
+        .unwrap();
+        let s = Sandbox { repo, home };
+        s.write_config(None);
+        s
+    }
+
+    /// `~/.zeroaimemory/config.toml`: адрес сервера zam и его токен (`server`), без фоновой
+    /// `zam code sync`.
+    fn write_config(&self, server: Option<(&str, &str)>) {
+        let text = match server {
+            Some((url, token)) => format!(
+                "url = \"{url}\"\n\n[code]\nauto = false\n\n[servers.\"{url}\"]\ntoken = \
+                 \"{token}\"\n"
+            ),
+            None => "[code]\nauto = false\n".to_string(),
+        };
+        std::fs::write(self.home.join(".zeroaimemory/config.toml"), text).unwrap();
+    }
+
+    /// Регистрация сессии `session` Codex (как её пишет хук).
+    fn register(&self, session: &str) {
+        let dir = proxy_dir(&self.home).join("reg");
+        std::fs::create_dir_all(&dir).unwrap();
+        let repo = self.repo.to_string_lossy();
+        let r = json!({"agent": "codex", "session_id": session, "cwd": repo, "root": repo,
+                       "solution": G, "server": null, "modes": {"default": "normal"},
+                       "at": "2026-12-07T10:00:00Z"});
+        std::fs::write(
+            dir.join(format!("{}.json", hex16("codex", session))),
+            r.to_string(),
+        )
+        .unwrap();
+    }
+
+    /// `agents.json`: Codex включён (`enabled`) с вышестоящим адресом `upstream`.
+    fn agents(&self, enabled: bool, upstream: &str) {
+        write_agents(
+            &self.home,
+            &json!({"v": 1, "agents": {"codex": {"enabled": enabled, "upstream": upstream}}}),
+        );
+    }
+
+    /// `.env` Codex песочницы.
+    fn codex_env(&self, text: &str) {
+        let d = self.home.join(".codex");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join(".env"), text).unwrap();
+    }
+
+    /// Регистрация сессии `session` в `reg/` (нет — `None`).
+    fn reg(&self, session: &str) -> Option<Value> {
+        let path = proxy_dir(&self.home)
+            .join("reg")
+            .join(format!("{}.json", hex16("codex", session)));
+        let text = std::fs::read_to_string(path).ok()?;
+        Some(serde_json::from_str(&text).unwrap())
+    }
+
+    /// Команда `zam hook <kind> --agent codex` с событием `ev` к серверу `url`.
+    fn hook_cmd(&self, url: &str, kind: &str, ev: &Value) -> assert_cmd::Command {
+        let mut c = common::zam_cmd();
+        c.env("ZAM_URL", url)
+            .env("ZAM_TOKEN", TOKEN)
+            .env("HOME", &self.home)
+            .env("USERPROFILE", &self.home)
+            .env(zam_core::KIMI_HOME_ENV, self.home.join("kimi-home"))
+            .env(ROOMY.0, ROOMY.1)
+            .current_dir(&self.repo)
+            .args(["hook", kind, "--agent", "codex"])
+            .write_stdin(ev.to_string().into_bytes());
+        c
+    }
+
+    /// `zam hook <kind>` с замером; код 0.
+    fn hook(&self, url: &str, kind: &str, ev: &Value) -> (Output, common::HookTimes) {
+        let (o, t) = common::hook_timed(self.hook_cmd(url, kind, ev), kind);
+        assert_eq!(
+            o.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        (o, t)
+    }
+
+    /// Событие хука сессии `session`.
+    fn ev(&self, event: &str, session: &str, extra: Value) -> Value {
+        let mut v = json!({"session_id": session, "cwd": self.repo, "hook_event_name": event});
+        for (k, x) in extra.as_object().unwrap() {
+            v[k] = x.clone();
+        }
+        v
+    }
+
+    fn hooks_log(&self) -> String {
+        std::fs::read_to_string(self.repo.join(".zeroaimemory/logs/hooks.log")).unwrap_or_default()
+    }
+
+    /// Файлы каталога посредника `sub` (`spool`, `sessions`, `reg`): имя и содержимое.
+    fn files(&self, sub: &str) -> Vec<(String, String)> {
+        let Ok(rd) = std::fs::read_dir(proxy_dir(&self.home).join(sub)) else {
+            return Vec::new();
+        };
+        rd.flatten()
+            .filter_map(|e| {
+                let text = std::fs::read(e.path()).ok()?;
+                Some((
+                    e.file_name().to_string_lossy().into_owned(),
+                    String::from_utf8_lossy(&text).into_owned(),
+                ))
+            })
+            .collect()
+    }
+}
+
+/// Ответ JSON вышестоящего API.
+fn ok_json(body: &[u8]) -> Scripted {
+    Scripted {
+        status: 200,
+        headers: vec![("Content-Type".into(), "application/json".into())],
+        chunks: vec![(body.to_vec(), Duration::ZERO)],
+        content_length: true,
+    }
+}
+
+/// Заглушка API модели: на всё — `{"ok":true}`.
+fn model_api() -> (String, SeenReqs) {
+    upstream(vec![ok_json(br#"{"ok":true}"#)])
+}
+
+/// Сообщение пользователя в `input` Responses API.
+fn user(text: &str) -> Value {
+    json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]})
+}
+
+/// Запрос Codex к модели через посредник: сессия `session` (в `x-codex-turn-metadata`), ход
+/// `turn`, история `input`, свои строки заголовков `extra` (каждая с `\r\n`); код ответа.
+fn codex(p: &Proxy, session: &str, turn: &str, input: &[Value], extra: &str) -> u16 {
+    let body = json!({"model": "gpt-x", "input": input}).to_string();
+    let meta = json!({"session_id": session, "turn_id": turn});
+    let raw = format!(
+        "POST /k/{}/codex{CODEX_MODEL} HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+         Content-Type: application/json\r\nConnection: close\r\n\
+         x-codex-turn-metadata: {meta}\r\n{extra}Content-Length: {}\r\n\r\n{body}",
+        p.key(),
+        body.len()
+    );
+    let s = TcpStream::connect(("127.0.0.1", p.port)).unwrap();
+    s.set_read_timeout(Some(IO_WAIT)).unwrap();
+    (&s).write_all(raw.as_bytes()).unwrap();
+    let mut r = BufReader::new(s);
+    let (status, headers) = read_head(&mut r).unwrap();
+    let _ = read_body(&mut r, &headers).unwrap();
+    status
+}
+
+/// Запрос `method path` к серверу `url` (127.0.0.1) с токеном и телом JSON: статус и ответ.
+fn api(url: &str, token: &str, method: &str, path: &str, body: Option<&Value>) -> (u16, Value) {
+    let addr = url.strip_prefix("http://").unwrap();
+    let body = body.map(Value::to_string).unwrap_or_default();
+    let s = TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(IO_WAIT)).unwrap();
+    write!(
+        &s,
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\n\
+         Content-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut r = BufReader::new(s);
+    let (status, headers) = read_head(&mut r).unwrap();
+    let b = read_body(&mut r, &headers).unwrap();
+    (status, serde_json::from_slice(&b).unwrap_or(Value::Null))
+}
+
+/// `/_zam/status` посредника.
+fn status(p: &Proxy) -> Value {
+    let (code, v) = {
+        let s = TcpStream::connect(("127.0.0.1", p.port)).unwrap();
+        s.set_read_timeout(Some(IO_WAIT)).unwrap();
+        write!(
+            &s,
+            "GET /_zam/status HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\
+             X-Zam-Proxy-Key: {}\r\n\r\n",
+            p.key()
+        )
+        .unwrap();
+        let mut r = BufReader::new(s);
+        let (code, headers) = read_head(&mut r).unwrap();
+        let b = read_body(&mut r, &headers).unwrap();
+        (code, serde_json::from_slice::<Value>(&b).unwrap())
+    };
+    assert_eq!(code, 200, "{v}");
+    v
+}
+
+/// POST к заглушке сервера zam на путь, начинающийся с `prefix`: тела по порядку.
+fn posts(seen: &common::Seen, prefix: &str) -> Vec<Value> {
+    seen.lock()
+        .unwrap()
+        .iter()
+        .filter(|(m, p, _)| m == "POST" && p.starts_with(prefix))
+        .map(|(_, _, v)| v.clone())
+        .collect()
+}
+
+/// Номера шагов в телах пачек `bodies` по порядку.
+fn seqs(bodies: &[Value]) -> Vec<u64> {
+    bodies
+        .iter()
+        .flat_map(|b| {
+            b["steps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|s| s["seq"].as_u64().unwrap())
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// Ответ `/health` сервера с признаком посредника.
+fn health(features: &[&str]) -> String {
+    json!({"status": "ok", "features": features}).to_string()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Хук: регистрация сессии
+// ---------------------------------------------------------------------------------------------
+
+/// §5.1: Codex включён в `agents.json` — `session-start` пишет `reg/<hex16>.json`: агент, сессия,
+/// корень проекта, решение из `solution.toml`, режимы из `hooks.proxy.modes` ответа `/recall`,
+/// сервер ответа; токена в файле нет. Файла нет — `prompt` пишет его снова с режимами из кэша
+/// `hooks.json`; файл есть — `prompt` его не трогает.
+#[test]
+fn hook_registers_when_enabled() {
+    let _g = serial();
+    let s = Sandbox::new("hook-enabled");
+    s.agents(true, "http://127.0.0.1:9");
+    let (url, _) = common::stub(200, START_BODY, Duration::ZERO);
+    let sess = "sess-hook-fx";
+    s.hook(
+        &url,
+        "session-start",
+        &s.ev("SessionStart", sess, json!({"source": "startup"})),
+    );
+    let r = s
+        .reg(sess)
+        .unwrap_or_else(|| panic!("нет регистрации:\n{}", s.hooks_log()));
+    assert_eq!(r["agent"], "codex", "{r}");
+    assert_eq!(r["session_id"], sess, "{r}");
+    assert_eq!(r["solution"], G, "{r}");
+    assert_eq!(r["modes"]["default"], "normal", "{r}");
+    assert_eq!(r["server"], url.as_str(), "{r}");
+    let root = PathBuf::from(r["root"].as_str().unwrap());
+    assert_eq!(
+        root.canonicalize().unwrap(),
+        s.repo.canonicalize().unwrap(),
+        "{r}"
+    );
+    assert!(
+        !r.to_string().contains(TOKEN),
+        "токена в регистрации нет: {r}"
+    );
+    let reg_file = proxy_dir(&s.home)
+        .join("reg")
+        .join(format!("{}.json", hex16("codex", sess)));
+    // `prompt`: файл есть — не переписывается
+    let before = std::fs::metadata(&reg_file).unwrap().modified().unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    let prompt = s.ev("UserPromptSubmit", sess, json!({"prompt": "вопрос"}));
+    s.hook(&url, "prompt", &prompt);
+    assert_eq!(
+        std::fs::metadata(&reg_file).unwrap().modified().unwrap(),
+        before
+    );
+    // файла нет — `prompt` регистрирует с режимами из кэша `hooks.json`
+    std::fs::remove_file(&reg_file).unwrap();
+    s.hook(&url, "prompt", &prompt);
+    let r = s
+        .reg(sess)
+        .unwrap_or_else(|| panic!("нет регистрации:\n{}", s.hooks_log()));
+    assert_eq!(r["modes"]["default"], "normal", "{r}");
+    assert_eq!(r["solution"], G, "{r}");
+    assert_eq!(r["server"], url.as_str(), "{r}");
+}
+
+/// §5.1: без `agents.json` и с выключенным Codex регистрации нет и строки в `hooks.log` о ней
+/// нет; испорченный `agents.json` — строка в `hooks.log`, хук отвечает как обычно. Каталог вне
+/// подключённого проекта (нет `solution.toml`) — без регистрации и при включённом Codex (§5.3).
+#[test]
+fn hook_skips_when_not_enabled() {
+    let _g = serial();
+    let s = Sandbox::new("hook-disabled");
+    let (url, _) = common::stub(200, START_BODY, Duration::ZERO);
+    let start = |sess: &str| {
+        s.hook(
+            &url,
+            "session-start",
+            &s.ev("SessionStart", sess, json!({"source": "startup"})),
+        )
+    };
+    start("sess-off-1");
+    assert!(s.reg("sess-off-1").is_none());
+    assert!(!proxy_dir(&s.home).join("reg").exists());
+    s.agents(false, "http://127.0.0.1:9");
+    start("sess-off-2");
+    assert!(s.reg("sess-off-2").is_none());
+    assert!(
+        !s.hooks_log().contains("посредник памяти"),
+        "{}",
+        s.hooks_log()
+    );
+    std::fs::write(proxy_dir(&s.home).join("agents.json"), "{битый").unwrap();
+    start("sess-off-3");
+    assert!(s.reg("sess-off-3").is_none());
+    let log = s.hooks_log();
+    assert!(
+        log.contains("посредник памяти: регистрация сессии пропущена"),
+        "{log}"
+    );
+    s.agents(true, "http://127.0.0.1:9");
+    std::fs::remove_file(s.repo.join(".zeroaimemory/solution.toml")).unwrap();
+    start("sess-off-4");
+    assert!(s.reg("sess-off-4").is_none());
+}
+
+/// §5.1, П-замер: прирост холодного старта `session-start` от регистрации (Codex включён) к
+/// старту без `agents.json` — не больше 2 мс по медиане из 10 (время внутри процесса, вызовы
+/// чередуются). Печать `ZAM_TIMING registration_cold_start`.
+#[test]
+fn registration_cold_start() {
+    let _g = serial();
+    let s = Sandbox::new("cold-start");
+    let (url, _) = common::stub(200, START_BODY, Duration::ZERO);
+    let agents = proxy_dir(&s.home).join("agents.json");
+    let run = |sess: &str| {
+        let (_, t) = s.hook(
+            &url,
+            "session-start",
+            &s.ev("SessionStart", sess, json!({"source": "startup"})),
+        );
+        t.hook()
+    };
+    // прогрев: кэши проекта, каталоги посредника
+    s.agents(true, "http://127.0.0.1:9");
+    run("sess-cold-warm-on");
+    let _ = std::fs::remove_file(&agents);
+    run("sess-cold-warm-off");
+    let (mut off, mut on) = (Vec::new(), Vec::new());
+    for i in 0..10 {
+        let _ = std::fs::remove_file(&agents);
+        off.push(run(&format!("sess-cold-off-{i}")));
+        s.agents(true, "http://127.0.0.1:9");
+        let sess = format!("sess-cold-on-{i}");
+        on.push(run(&sess));
+        assert!(s.reg(&sess).is_some(), "{}", s.hooks_log());
+    }
+    let (m_off, m_on) = (common::quantile(&off, 50), common::quantile(&on, 50));
+    let delta = m_on.saturating_sub(m_off);
+    eprintln!(
+        "ZAM_TIMING registration_cold_start: без agents.json {}; с регистрацией {}; прирост \
+         медиан {:.2} мс",
+        common::stats(&off),
+        common::stats(&on),
+        delta.as_secs_f64() * 1000.0
+    );
+    assert!(
+        delta <= Duration::from_millis(2),
+        "прирост {delta:?} (медианы {m_off:?} → {m_on:?})"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Посредник: запись на сервер
+// ---------------------------------------------------------------------------------------------
+
+/// §5.3, §8.2: шаги зарегистрированной сессии доходят до сервера zam (сервер в процессе теста):
+/// `GET /sessions/<id>/steps` — два шага, `seq` 1 и 2, с решением [`G`]. Решение контроллера
+/// M9.1: у `serve` в окружении мёртвые `HTTPS_PROXY` и `HTTP_PROXY` (у Codex в `.env` — пустые:
+/// запрос к модели идёт напрямую), а запись на сервер zam идёт мимо прокси и доходит.
+#[test]
+fn proxy_records_steps_for_registered_session() {
+    let _g = serial();
+    let Some(worker) = common::docs_worker("proxy_records_steps_for_registered_session") else {
+        return;
+    };
+    let s = Sandbox::new("steps-docs");
+    let data = common::sandbox("proxy-record", "steps-docs-data");
+    let (url, token) = common::docs_server(data, worker);
+    let (code, v) = api(
+        &url,
+        &token,
+        "POST",
+        "/api/v1/solutions",
+        Some(&json!({"agent_solution_id": G, "name": "Посредник"})),
+    );
+    assert!((200..300).contains(&code), "{code} {v}");
+    s.write_config(Some((&url, &token)));
+    let (base, seen) = model_api();
+    s.agents(true, &base);
+    s.codex_env("HTTPS_PROXY=\nHTTP_PROXY=\n");
+    let sess = "sess-steps-fx";
+    s.register(sess);
+    let p = Proxy::start_env(
+        s.home.clone(),
+        &[],
+        &[("HTTPS_PROXY", DEAD_PROXY), ("HTTP_PROXY", DEAD_PROXY)],
+    );
+    let first = user("первый вопрос посредника");
+    assert_eq!(
+        codex(&p, sess, "turn-1", std::slice::from_ref(&first), ""),
+        200
+    );
+    let second = user("второй вопрос посредника");
+    assert_eq!(codex(&p, sess, "turn-2", &[first, second], ""), 200);
+    assert_eq!(seen.lock().unwrap().len(), 2, "запросы к модели — напрямую");
+    let path = format!("/api/v1/sessions/{sess}/steps");
+    let items = wait_for("два шага на сервере", RECORD_WAIT, || {
+        let (code, v) = api(&url, &token, "GET", &path, None);
+        let items = v["items"].as_array().cloned().unwrap_or_default();
+        (code == 200 && items.len() >= 2).then_some(items)
+    });
+    let got: Vec<u64> = items.iter().map(|i| i["seq"].as_u64().unwrap()).collect();
+    assert_eq!(got, vec![1, 2], "{items:?}");
+    assert_eq!(items[0]["agent"], "codex");
+    assert!(
+        items[0]["prompt"]
+            .as_str()
+            .is_some_and(|t| t.contains("первый вопрос")),
+        "{items:?}"
+    );
+    let (_, sv) = api(
+        &url,
+        &token,
+        "GET",
+        &format!("/api/v1/sessions/{sess}"),
+        None,
+    );
+    assert_eq!(sv["solution"], G, "{sv}");
+    let st = wait_for("record.sent = 2", RECORD_WAIT, || {
+        let st = status(&p);
+        (st["record"]["sent"] == 2).then_some(st)
+    });
+    assert_eq!(st["record"]["recording"], true, "{st}");
+    assert_eq!(st["record"]["rejected"], 0, "{st}");
+    assert!(!p.log().contains("не удалась"), "{}", p.log());
+}
+
+/// §5.3: сессия без регистрации — на сервер уходит только `POST /usage/models` (агент, модель,
+/// класс, один запрос, день UTC, ключ пачки), без текста запроса и без `prompt`; шагов нет.
+#[test]
+fn proxy_unregistered_usage_only() {
+    let _g = serial();
+    let s = Sandbox::new("usage-only");
+    let (url, seen) = common::stub_body(Arc::new(|_: &str, path: &str, _: usize, _: &Value| {
+        if path == "/api/v1/health" {
+            return (200, health(&["memory_proxy"]), Duration::ZERO);
+        }
+        let ok = r#"{"accepted":1,"duplicate":false}"#.to_string();
+        (200, ok, Duration::ZERO)
+    }));
+    s.write_config(Some((&url, TOKEN)));
+    let (base, _) = model_api();
+    s.agents(true, &base);
+    let p = Proxy::start(s.home.clone(), &[]);
+    let text = "вопрос без регистрации fx";
+    assert_eq!(codex(&p, "sess-unreg-fx", "turn-1", &[user(text)], ""), 200);
+    let bodies = wait_for("POST /usage/models", RECORD_WAIT, || {
+        let b = posts(&seen, "/api/v1/usage/models");
+        (!b.is_empty()).then_some(b)
+    });
+    let b = &bodies[0];
+    let rows = b["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{b}");
+    assert_eq!(rows[0]["agent"], "codex", "{b}");
+    assert_eq!(rows[0]["model"], "gpt-x", "{b}");
+    assert_eq!(rows[0]["class"], "main", "{b}");
+    assert_eq!(rows[0]["requests"], 1, "{b}");
+    assert_eq!(rows[0]["errors"], 0, "{b}");
+    assert_eq!(rows[0]["day"].as_str().unwrap().len(), 10, "{b}");
+    assert_eq!(b["batch_id"].as_str().unwrap().len(), 36, "{b}");
+    let all = b.to_string();
+    assert!(!all.contains(text) && !all.contains("prompt"), "{all}");
+    assert!(posts(&seen, "/api/v1/sessions/").is_empty());
+}
+
+/// §8.2 (П11): сервер zam отвечает 503 — шаги в `spool/<hex16>.jsonl`, `spool_bytes` в
+/// `/_zam/status`; сервер поднялся — шаги досланы по порядку, спул пуст.
+#[test]
+fn proxy_spool_when_server_down() {
+    let _g = serial();
+    let s = Sandbox::new("spool-down");
+    let down = Arc::new(AtomicBool::new(true));
+    let d2 = Arc::clone(&down);
+    let (url, seen) =
+        common::stub_body(Arc::new(move |_: &str, path: &str, _: usize, _: &Value| {
+            if d2.load(Ordering::SeqCst) {
+                let b = r#"{"status":503,"detail":"сервер занят"}"#.to_string();
+                return (503, b, Duration::ZERO);
+            }
+            if path == "/api/v1/health" {
+                return (200, health(&["memory_proxy"]), Duration::ZERO);
+            }
+            let ok = r#"{"accepted":1,"duplicates":0,"renumbered":0}"#.to_string();
+            (200, ok, Duration::ZERO)
+        }));
+    s.write_config(Some((&url, TOKEN)));
+    let (base, _) = model_api();
+    s.agents(true, &base);
+    let sess = "sess-down-fx";
+    s.register(sess);
+    let p = Proxy::start(s.home.clone(), &[]);
+    let first = user("вопрос при лежащем сервере");
+    assert_eq!(
+        codex(&p, sess, "turn-1", std::slice::from_ref(&first), ""),
+        200
+    );
+    assert_eq!(codex(&p, sess, "turn-2", &[first, user("ещё")], ""), 200);
+    let spool = proxy_dir(&s.home)
+        .join("spool")
+        .join(format!("{}.jsonl", hex16("codex", sess)));
+    wait_for("два шага в спуле", RECORD_WAIT, || {
+        std::fs::read_to_string(&spool)
+            .ok()
+            .filter(|t| t.lines().count() == 2)
+    });
+    let st = status(&p);
+    assert!(st["record"]["spool_bytes"].as_u64().unwrap() > 0, "{st}");
+    assert!(st["record"]["last_error"].is_string(), "{st}");
+    down.store(false, Ordering::SeqCst);
+    wait_for("спул пуст", RECORD_WAIT, || {
+        (!spool.exists()).then_some(())
+    });
+    let path = format!("/api/v1/sessions/{sess}/steps");
+    let accepted: Vec<Value> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(m, p, _)| m == "POST" && *p == path)
+        .map(|(_, _, v)| v.clone())
+        .collect();
+    // пока сервер лежал, `/health` отвечал 503 — шаги до него не уходили
+    assert_eq!(seqs(&accepted), vec![1, 2], "{accepted:?}");
+    assert_eq!(accepted[0]["solution"], G);
+    let st = status(&p);
+    assert_eq!(st["record"]["spool_bytes"], 0, "{st}");
+    assert_eq!(st["record"]["sent"], 2, "{st}");
+    let log = p.log();
+    assert!(log.contains("записи — в спул"), "{log}");
+    assert!(log.contains("снова принимает записи"), "{log}");
+}
+
+/// §8.2: предел спула (`ZAM_TEST_PROXY_SPOOL_MAX=4096`) — старейшие строки удаляются, остаток
+/// не больше предела, в нём последние шаги; `record.dropped > 0` в `/_zam/status`.
+#[test]
+fn proxy_spool_cap() {
+    let _g = serial();
+    let s = Sandbox::new("spool-cap");
+    let (url, _) = common::stub(503, r#"{"status":503}"#, Duration::ZERO);
+    s.write_config(Some((&url, TOKEN)));
+    let (base, _) = model_api();
+    s.agents(true, &base);
+    let sess = "sess-cap-fx";
+    s.register(sess);
+    let p = Proxy::start_env(s.home.clone(), &[], &[("ZAM_TEST_PROXY_SPOOL_MAX", "4096")]);
+    let n = 12u64;
+    let mut input = Vec::new();
+    for i in 1..=n {
+        input.push(user(&format!("{i}: {}", "длинный вопрос ".repeat(60))));
+        assert_eq!(codex(&p, sess, &format!("turn-{i}"), &input, ""), 200);
+    }
+    let spool = proxy_dir(&s.home)
+        .join("spool")
+        .join(format!("{}.jsonl", hex16("codex", sess)));
+    let text = wait_for(
+        "последний шаг в спуле",
+        RECORD_WAIT,
+        || {
+            std::fs::read_to_string(&spool)
+                .ok()
+                .filter(|t| t.contains(&format!(r#""seq":{n},"#)))
+        },
+    );
+    assert!(text.len() <= 4096, "{}", text.len());
+    let kept: Vec<u64> = text
+        .lines()
+        .map(|l| {
+            serde_json::from_str::<Value>(l).unwrap()["step"]["seq"]
+                .as_u64()
+                .unwrap()
+        })
+        .collect();
+    assert!(!kept.is_empty() && kept[0] > 1, "{kept:?}");
+    assert_eq!(kept.last(), Some(&n), "{kept:?}");
+    let st = status(&p);
+    assert!(st["record"]["dropped"].as_u64().unwrap() > 0, "{st}");
+    assert!(
+        st["record"]["spool_bytes"].as_u64().unwrap() <= 4096,
+        "{st}"
+    );
+    assert!(p.log().contains("спул больше 4096 байт"), "{}", p.log());
+}
+
+/// §8.2: сервер без признака `memory_proxy` (`/health` без него) — ни одного `POST`: шаг и
+/// расход отброшены (`dropped`), строка в журнал одна.
+#[test]
+fn proxy_old_server_without_feature() {
+    let _g = serial();
+    let s = Sandbox::new("old-server");
+    let (url, seen) = common::stub_body(Arc::new(|_: &str, path: &str, _: usize, _: &Value| {
+        if path == "/api/v1/health" {
+            return (200, health(&["local_models"]), Duration::ZERO);
+        }
+        (200, "{}".to_string(), Duration::ZERO)
+    }));
+    s.write_config(Some((&url, TOKEN)));
+    let (base, _) = model_api();
+    s.agents(true, &base);
+    s.register("sess-old-reg");
+    let p = Proxy::start(s.home.clone(), &[]);
+    assert_eq!(codex(&p, "sess-old-reg", "turn-1", &[user("а")], ""), 200);
+    assert_eq!(codex(&p, "sess-old-free", "turn-1", &[user("б")], ""), 200);
+    wait_for(
+        "шаг и расход отброшены",
+        RECORD_WAIT,
+        || (status(&p)["record"]["dropped"].as_u64() >= Some(2)).then_some(()),
+    );
+    let posted: Vec<String> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(m, _, _)| m == "POST")
+        .map(|(_, p, _)| p.clone())
+        .collect();
+    assert!(posted.is_empty(), "{posted:?}");
+    let log = p.log();
+    assert_eq!(
+        log.lines()
+            .filter(|l| l.contains("без признака memory_proxy"))
+            .count(),
+        1,
+        "{log}"
+    );
+}
+
+/// П4, П12: значения `Authorization`, `x-api-key`, `cookie`, `chatgpt-account-id`,
+/// `x-codex-turn-state`, пароль прокси из `.env` Codex и ключ API в тексте запроса (всё —
+/// склейкой) не попадают ни в `proxy.log`, ни в `spool/` (первая отправка шагов получает 503 —
+/// спул появляется), ни в `sessions/`, `reg/`, ни в тела запросов к серверу zam.
+#[test]
+fn proxy_secrets_never_logged_or_sent() {
+    let _g = serial();
+    let s = Sandbox::new("secrets");
+    let (url, seen) = common::stub_body(Arc::new(|_: &str, path: &str, n: usize, _: &Value| {
+        if path == "/api/v1/health" {
+            return (200, health(&["memory_proxy"]), Duration::ZERO);
+        }
+        if path.starts_with("/api/v1/sessions/") && n == 0 {
+            let b = r#"{"status":503,"detail":"занят"}"#.to_string();
+            return (503, b, Duration::ZERO);
+        }
+        let ok = r#"{"accepted":1,"duplicates":0,"renumbered":0}"#.to_string();
+        (200, ok, Duration::ZERO)
+    }));
+    s.write_config(Some((&url, TOKEN)));
+    let (base, upstream_seen) = model_api();
+    s.agents(true, &base);
+    let pw = ["pr0xy-", "Pa55-", "fx"].concat();
+    let proxy_url = format!("http://zam-user:{pw}@127.0.0.1:9");
+    s.codex_env(&format!(
+        "HTTPS_PROXY={proxy_url}\nHTTP_PROXY={proxy_url}\nNO_PROXY=127.0.0.1\n"
+    ));
+    let sess = "sess-secret-fx";
+    s.register(sess);
+    let p = Proxy::start(s.home.clone(), &[]);
+    let bearer = ["eyJ", "hbGciOi", "JSUzI1NiJ9", ".fx-bearer"].concat();
+    let api_key = ["sk-", "proj-", "XyZ", "fx-api-key-0042"].concat();
+    let cookie = ["__Secure-", "next-auth=", "fx-cookie-", "77"].concat();
+    let account = ["acct-", "fx-", "5150"].concat();
+    let turn_state = ["ts-", "fx-", "opaque-", "9001"].concat();
+    let sk_ant = ["sk-", "ant-", "api03-", &"A".repeat(40)].concat();
+    let extra = format!(
+        "Authorization: Bearer {bearer}\r\nx-api-key: {api_key}\r\nCookie: {cookie}\r\n\
+         chatgpt-account-id: {account}\r\nx-codex-turn-state: {turn_state}\r\n"
+    );
+    let text = format!("проверь ключ {sk_ant} пожалуйста");
+    assert_eq!(codex(&p, sess, "turn-1", &[user(&text)], &extra), 200);
+    {
+        let up = upstream_seen.lock().unwrap();
+        assert_eq!(up.len(), 1);
+        assert_eq!(
+            up[0].header("authorization"),
+            Some(format!("Bearer {bearer}").as_str()),
+            "запрос к модели — как есть"
+        );
+    }
+    // спул читается, пока он есть: вторая отправка шагов (после паузы сервера) его снимает
+    let mut spooled: Vec<String> = Vec::new();
+    let path = format!("/api/v1/sessions/{sess}/steps");
+    wait_for(
+        "досылка шагов после 503",
+        RECORD_WAIT,
+        || {
+            for (_, t) in s.files("spool") {
+                if !t.is_empty() {
+                    spooled.push(t);
+                }
+            }
+            (posts(&seen, &path).len() >= 2).then_some(())
+        },
+    );
+    assert!(!spooled.is_empty(), "спул не появился:\n{}", p.log());
+    let bodies: Vec<String> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(m, p, v)| format!("{m} {p} {v}"))
+        .collect();
+    let mut places: Vec<(String, String)> = vec![("proxy.log".into(), p.log())];
+    places.extend(spooled.into_iter().map(|t| ("spool/".to_string(), t)));
+    for sub in ["spool", "sessions", "reg"] {
+        places.extend(
+            s.files(sub)
+                .into_iter()
+                .map(|(n, t)| (format!("{sub}/{n}"), t)),
+        );
+    }
+    places.extend(bodies.into_iter().map(|b| ("сервер zam".to_string(), b)));
+    for secret in [
+        &bearer,
+        &api_key,
+        &cookie,
+        &account,
+        &turn_state,
+        &pw,
+        &sk_ant,
+    ] {
+        for (place, t) in &places {
+            assert!(!t.contains(secret.as_str()), "значение в {place}:\n{t}");
+        }
+    }
+    // шаг дошёл, ключ в тексте — замаскирован
+    let sent = posts(&seen, &path);
+    let prompt = sent[1]["steps"][0]["prompt"].as_str().unwrap_or_default();
+    assert!(prompt.starts_with("проверь ключ"), "{prompt}");
+}
+
+/// Пересылающая заглушка перед сервером `target`: запрос уходит туда как есть (с
+/// `Connection: close`), ответ — обратно клиенту; ответ на первый `POST /api/v1/usage/models`
+/// «теряется»: сервер запрос принял, а соединение с клиентом закрывается без ответа. Адрес и
+/// принятые запросы (метод, путь, тело).
+fn forwarder(target: &str) -> (String, common::Seen) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", l.local_addr().unwrap());
+    let target = target.strip_prefix("http://").unwrap().to_string();
+    let seen = common::Seen::default();
+    let s2 = Arc::clone(&seen);
+    std::thread::spawn(move || {
+        for conn in l.incoming().flatten() {
+            let (seen, target) = (Arc::clone(&s2), target.clone());
+            std::thread::spawn(move || forward_one(conn, &target, &seen));
+        }
+    });
+    (url, seen)
+}
+
+/// Одно соединение пересылающей заглушки ([`forwarder`]).
+fn forward_one(conn: TcpStream, target: &str, seen: &common::Seen) {
+    let _ = conn.set_read_timeout(Some(IO_WAIT));
+    let mut r = BufReader::new(conn.try_clone().unwrap());
+    let mut line = String::new();
+    if r.read_line(&mut line).is_err() || line.trim().is_empty() {
+        return;
+    }
+    let mut parts = line.split_whitespace();
+    let (m, p) = (
+        parts.next().unwrap_or("").to_string(),
+        parts.next().unwrap_or("").to_string(),
+    );
+    let mut head = vec![line.trim_end().to_string()];
+    let mut len = 0usize;
+    loop {
+        let mut h = String::new();
+        if r.read_line(&mut h).is_err() || h.trim().is_empty() {
+            break;
+        }
+        let h = h.trim_end().to_string();
+        if let Some((k, v)) = h.split_once(':') {
+            if k.eq_ignore_ascii_case("content-length") {
+                len = v.trim().parse().unwrap_or(0);
+            }
+            if k.eq_ignore_ascii_case("connection") {
+                continue;
+            }
+        }
+        head.push(h);
+    }
+    let mut body = vec![0u8; len];
+    if r.read_exact(&mut body).is_err() {
+        return;
+    }
+    let lose = {
+        let mut s = seen.lock().unwrap();
+        let n = s.iter().filter(|(mm, pp, _)| *mm == m && *pp == p).count();
+        let v = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        s.push((m.clone(), p.clone(), v));
+        m == "POST" && p == "/api/v1/usage/models" && n == 0
+    };
+    head.push("Connection: close".to_string());
+    let mut req = head.join("\r\n").into_bytes();
+    req.extend_from_slice(b"\r\n\r\n");
+    req.extend_from_slice(&body);
+    let Ok(mut up) = TcpStream::connect(target) else {
+        return;
+    };
+    let _ = up.set_read_timeout(Some(IO_WAIT));
+    if up.write_all(&req).is_err() {
+        return;
+    }
+    let mut resp = Vec::new();
+    let _ = up.read_to_end(&mut resp);
+    let mut c = conn;
+    if lose {
+        let _ = c.shutdown(Shutdown::Both);
+        return;
+    }
+    let _ = c.write_all(&resp);
+    let _ = c.shutdown(Shutdown::Write);
+}
+
+/// Решение контроллера M9.1: ответ на пачку расхода потерян (сервер её принял, соединение
+/// закрыто без ответа) — пачка из спула досылается с тем же `batch_id`, сервер в процессе теста
+/// её не прибавляет второй раз: сумма запросов за день — ровно число запросов к модели.
+#[test]
+fn proxy_usage_lost_response_not_doubled() {
+    let _g = serial();
+    let Some(worker) = common::docs_worker("proxy_usage_lost_response_not_doubled") else {
+        return;
+    };
+    let s = Sandbox::new("usage-lost");
+    let data = common::sandbox("proxy-record", "usage-lost-data");
+    let (server, token) = common::docs_server(data, worker);
+    let (url, seen) = forwarder(&server);
+    s.write_config(Some((&url, &token)));
+    let (base, _) = model_api();
+    s.agents(true, &base);
+    let p = Proxy::start(s.home.clone(), &[]);
+    let n = 3;
+    for i in 0..n {
+        let sess = format!("sess-lost-{i}");
+        assert_eq!(codex(&p, &sess, "turn-1", &[user("вопрос")], ""), 200);
+    }
+    let usage = wait_for(
+        "досылка пачки расхода",
+        RECORD_WAIT,
+        || {
+            let b = posts(&seen, "/api/v1/usage/models");
+            (b.len() >= 2).then_some(b)
+        },
+    );
+    assert_eq!(usage[0]["batch_id"], usage[1]["batch_id"], "{usage:?}");
+    assert!(usage[0]["batch_id"].is_string(), "{usage:?}");
+    wait_for("спул пуст", RECORD_WAIT, || {
+        let st = status(&p);
+        (st["record"]["spool_bytes"] == 0 && st["record"]["sent"].as_u64() >= Some(1)).then_some(())
+    });
+    let (code, v) = api(
+        &server,
+        &token,
+        "GET",
+        "/api/v1/usage/models?group=day&agent=codex&solution=",
+        None,
+    );
+    assert_eq!(code, 200, "{v}");
+    let total: u64 = v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["requests"].as_u64().unwrap())
+        .sum();
+    assert_eq!(total, n, "{v}");
+}

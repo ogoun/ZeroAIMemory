@@ -8,7 +8,8 @@
 //!   `zam proxy status` (задачи 10, 11).
 //! - Управляющие пути ([`route`]) — только с заголовком `X-Zam-Proxy-Key`: без него или с чужим
 //!   ключом — 403 на любой путь `/_zam/…`. `GET /_zam/health` — `{"zam":"proxy","version","pid"}`,
-//!   `GET /_zam/status` — счётчики [`Stats`], `POST /_zam/drain` — 202 и закрытие приёма.
+//!   `GET /_zam/status` — счётчики [`Stats`] и объект `record` потока записи
+//!   ([`RecordStats`]), `POST /_zam/drain` — 202 и закрытие приёма.
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -18,6 +19,7 @@ use serde_json::{Value, json};
 
 use super::http::{ReqHead, error_json};
 use super::paths::ProxyPaths;
+use super::record::RecordStats;
 use crate::cmd::hook::cache::{private_options, write_atomic};
 
 /// Версия посредника в `/_zam/health` и `run.json`.
@@ -226,6 +228,8 @@ pub(crate) fn bump(c: &AtomicU64) {
 /// Сведения процесса для `/_zam/status`.
 pub(crate) struct Info<'a> {
     pub stats: &'a Stats,
+    /// Счётчики потока записи — объект `record` ([`super::record`]); нет — без него.
+    pub record: Option<&'a RecordStats>,
     pub port: u16,
     pub started_at: &'a str,
     pub draining: bool,
@@ -283,6 +287,9 @@ pub(crate) fn route(head: &ReqHead, key: &str, info: &Info) -> Reply {
             v["draining"] = json!(info.draining);
             if let (Some(o), Value::Object(s)) = (v.as_object_mut(), info.stats.json()) {
                 o.extend(s);
+            }
+            if let Some(r) = info.record {
+                v["record"] = r.json();
             }
             ("GET", Reply::new(200, v))
         }
@@ -419,8 +426,10 @@ mod tests {
     fn control_routes() {
         let key = "0123456789abcdef0123456789abcdef";
         let stats = Stats::default();
+        let record = RecordStats::default();
         let info = Info {
             stats: &stats,
+            record: Some(&record),
             port: 7811,
             started_at: "2026-12-07T00:00:00Z",
             draining: false,
@@ -450,6 +459,9 @@ mod tests {
         assert_eq!(r.body["connections"], 0);
         assert_eq!(r.body["requests"], 0);
         assert_eq!(r.body["errors"], 0);
+        assert_eq!(r.body["record"]["recording"], true);
+        assert_eq!(r.body["record"]["dropped"], 0);
+        assert_eq!(r.body["record"]["last_error"], Value::Null);
         let r = with("GET", "/_zam/drain");
         assert_eq!((r.status, r.allow, r.drain), (405, Some("POST"), false));
         let r = with("POST", "/_zam/drain");

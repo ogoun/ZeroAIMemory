@@ -48,7 +48,7 @@ use crate::locate::{self, Flags};
 use crate::target::{self, Loc, Solution};
 
 /// Общие флаги команд.
-#[derive(Args, Debug, Clone)]
+#[derive(Args, Debug, Clone, Default)]
 pub struct Common {
     /// Адрес сервера (иначе ZAM_URL, CLAUDE.md/AGENTS.md, ~/.zeroaimemory/config.toml)
     #[arg(long)]
@@ -230,21 +230,31 @@ pub struct Ctx {
 /// Адрес сервера не найден ни в одном источнике настроек.
 pub const NO_URL: &str = "не задан адрес сервера: флаг --url, ZAM_URL, блок ZeroAIMemory в CLAUDE.md/AGENTS.md или ~/.zeroaimemory/config.toml";
 
-/// URL и токен (`locate` M0), `solution.toml` — и клиент API.
+/// URL и токен (`locate` M0), `solution.toml` — и клиент API; поиск — от текущего каталога
+/// ([`connect_at`]), сессия агента — [`agent_session`].
 pub fn connect(c: &Common) -> Result<Ctx, CliError> {
     let cwd = std::env::current_dir().unwrap_or_default();
+    let mut ctx = connect_at(c, &cwd)?;
+    ctx.session = agent_session(&cwd);
+    ctx.client.set_session(ctx.session.clone());
+    Ok(ctx)
+}
+
+/// [`connect`] с поиском настроек и `solution.toml` от каталога `cwd`, без сессии агента:
+/// посредник памяти находит сервер корня проекта зарегистрированной сессии (M9.1 §5.3).
+pub fn connect_at(c: &Common, cwd: &std::path::Path) -> Result<Ctx, CliError> {
     let flags = Flags {
         url: c.url.clone(),
         token: c.token.clone(),
     };
-    let r = locate::resolve(&flags, &zam_env(), &cwd, &home_dir()).map_err(CliError::config)?;
+    let r = locate::resolve(&flags, &zam_env(), cwd, &home_dir()).map_err(CliError::config)?;
     let url = r.url.ok_or_else(|| CliError::config(NO_URL))?;
     locate::check_url(&url.value).map_err(CliError::config)?;
     let elsewhere = r.other_server_keys;
     let token = r
         .token
         .ok_or_else(|| missing_token(&url.value, elsewhere))?;
-    let solution = match locate::find_solution(&cwd) {
+    let solution = match locate::find_solution(cwd) {
         Some(p) => Some(target::load_solution(&p)?),
         None => None,
     };
@@ -253,7 +263,12 @@ pub fn connect(c: &Common) -> Result<Ctx, CliError> {
         &token.value,
         solution.as_ref().map(|s| s.id.clone()),
     );
-    Ok(ctx_for(client, solution, c.json))
+    Ok(Ctx {
+        client,
+        solution,
+        json: c.json,
+        session: None,
+    })
 }
 
 /// Подключение для клиента `client` и решения `solution` с сессией агента текущего каталога

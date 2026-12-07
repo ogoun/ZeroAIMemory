@@ -12,13 +12,15 @@
 //!   [`Handler`]: маршруты агентов ([`AgentRoutes`]) — 403, 404, 426, 502 (`agents.json` не
 //!   читается, прокси агента не HTTP(S)) или передача вверх ([`super::upstream`]) через прокси
 //!   агента ([`super::net`]) или напрямую. Запрос к модели после передачи уходит заданием в поток
-//!   разбора шагов ([`super::pipeline`]); передача его не ждёт.
+//!   разбора шагов ([`super::pipeline`]); передача его не ждёт. Итог разбора — в поток записи на
+//!   сервер zam ([`super::record`]).
 //! - **Закрытие приёма** (`/_zam/drain`, [`ServeHandle::drain`]): поток приёма будится
 //!   соединением к себе, закрывает слушающий сокет и отпускает `serve.lock` — новый `serve`
 //!   занимает порт сразу (§9.5); в stdout — строка `drained`. Открытые соединения дообслуживают
 //!   текущий запрос (поток SSE — до конца) и закрываются сразу после ответа; простаивающие
 //!   keep-alive закрываются за [`IDLE_POLL`]. `serve` после этого ждёт потоков соединений до
-//!   10 мин и выходит с кодом 0.
+//!   10 мин, затем закрывает очередь разбора и ждёт поток записи до 15 с (несобранные шаги — на
+//!   сервер или в спул) и выходит с кодом 0.
 //! - Сроки **[решение исполнителя M9.1]**: ожидание следующего запроса соединения — без срока
 //!   (keep-alive агентов), но с проверкой закрытия приёма каждые [`IDLE_POLL`]; заголовки и тело
 //!   запроса — [`READ_IDLE`] без новых байт; на время ответа общего срока нет (потоки SSE идут
@@ -33,7 +35,7 @@ use std::io::{BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -45,6 +47,8 @@ use super::log::log;
 use super::net::{self, NetCache};
 use super::paths::{ProxyPaths, try_lock_file};
 use super::pipeline::{self, Job, PipelineTx};
+use super::project::Projects;
+use super::record::{self, RecordStats, RecorderOpts};
 use super::route::{self, Route, RouteError};
 use super::tap::{self, ProtoTap};
 use super::upstream::{self, NullTap};
@@ -56,6 +60,8 @@ pub const MAX_CONN: usize = 256;
 const STOP_WAIT: Duration = Duration::from_secs(5);
 /// Срок `serve` на потоки соединений после закрытия приёма (§9.5).
 const DRAIN_WAIT: Duration = Duration::from_secs(600);
+/// Срок `serve` на поток записи после соединений ([`wait_closed`]).
+const RECORD_WAIT: Duration = Duration::from_secs(15);
 /// Шаг проверки закрытия приёма простаивающим соединением.
 const IDLE_POLL: Duration = Duration::from_millis(250);
 /// Срок чтения заголовков и тела запроса без новых байт.
@@ -99,6 +105,10 @@ pub(crate) trait Handler: Send + Sync {
         out: &mut TcpStream,
         keep: bool,
     ) -> std::io::Result<bool>;
+
+    /// Приём закрыт и соединения дообслужены ([`serve`]): фоновая работа обработчика может
+    /// завершаться. По умолчанию — ничего.
+    fn close(&self) {}
 }
 
 /// Маршруты агентов (§7.1, §7.2, §4.3): путь → агент и вышестоящий адрес ([`route`]); неверный
@@ -109,28 +119,36 @@ pub(crate) trait Handler: Send + Sync {
 ///
 /// Запрос к модели ([`pipeline::is_model_call`]) идёт с отводом [`ProtoTap`] (разбор копии
 /// ответа); после передачи — в том числе оборванной клиентом — запрос и итог разбора уходят
-/// заданием в поток разбора ([`pipeline`]) без ожидания. Прочие запросы — с [`NullTap`], без шага.
-/// Строка журнала на запрос — агент, метод, маска пути, статус, время, признак прокси; без
-/// значений заголовков, тел и прокси.
+/// заданием в поток разбора ([`pipeline`]) без ожидания. Итоги разбора получает
+/// [`record::sink`]: шаг или расход — в поток записи на сервер zam ([`record`]). Прочие запросы —
+/// с [`NullTap`], без шага. Строка журнала на запрос — агент, метод, маска пути, статус, время,
+/// признак прокси; без значений заголовков, тел и прокси.
 struct AgentRoutes {
     key: String,
     paths: ProxyPaths,
     agents: AgentsCache,
     net: NetCache,
-    /// Очередь потока разбора шагов.
-    pipeline: PipelineTx,
+    /// Очередь потока разбора шагов; `None` — закрыта ([`Handler::close`]).
+    pipeline: RwLock<Option<PipelineTx>>,
 }
 
 impl AgentRoutes {
     /// Маршруты с ключом установки `key`; прокси агентов — от домашнего каталога `home` и
-    /// окружения посредника; поток разбора шагов (итоги — в журнал до задачи 6).
-    fn new(key: &str, paths: &ProxyPaths, home: &Path) -> AgentRoutes {
+    /// окружения посредника; поток разбора шагов и поток записи (счётчики — `record`).
+    fn new(key: &str, paths: &ProxyPaths, home: &Path, record: Arc<RecordStats>) -> AgentRoutes {
+        let tx = record::spawn_recorder(
+            paths.clone(),
+            home.to_path_buf(),
+            RecorderOpts::from_env(),
+            record,
+        );
+        let sink = record::sink(paths.clone(), Projects::new(paths.clone()), tx);
         AgentRoutes {
             key: key.to_string(),
             paths: paths.clone(),
             agents: AgentsCache::default(),
             net: NetCache::new(home, net::process_env(), paths),
-            pipeline: pipeline::spawn_pipeline(paths.clone(), pipeline::log_sink(paths.clone())),
+            pipeline: RwLock::new(Some(pipeline::spawn_pipeline(paths.clone(), sink))),
         }
     }
 }
@@ -202,7 +220,7 @@ impl Handler for AgentRoutes {
             let t0 = Instant::now();
             let mut tap = ProtoTap::new(agent, tap::COPY_MAX);
             let sent = upstream::forward(&ua, &url, &head, &body, out, &mut tap, !keep);
-            self.pipeline.send(Job {
+            let job = Job {
                 agent,
                 head_headers: pipeline::job_headers(&head.headers),
                 body,
@@ -210,7 +228,16 @@ impl Handler for AgentRoutes {
                 tap: tap.finish(),
                 started_at,
                 ms: u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX),
-            });
+            };
+            // постановка в очередь не ждёт (`try_send`); закрытая очередь — шаг не пишется
+            if let Some(q) = self
+                .pipeline
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_ref()
+            {
+                q.send(job);
+            }
             sent?
         } else {
             upstream::forward(&ua, &url, &head, &body, out, &mut NullTap, !keep)?
@@ -236,6 +263,17 @@ impl Handler for AgentRoutes {
         log(&self.paths, &line);
         Ok(keep && fw.complete)
     }
+
+    /// Очередь разбора закрывается: поток разбора дорабатывает принятые задания и выходит, за ним
+    /// — поток записи (несобранное — на сервер или в спул).
+    fn close(&self) {
+        drop(
+            self.pipeline
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take(),
+        );
+    }
 }
 
 /// Параметры приёма.
@@ -254,6 +292,8 @@ pub struct ServeOpts {
 /// Общее состояние приёма и потоков соединений.
 struct Shared {
     stats: Stats,
+    /// Счётчики потока записи (`record` в `/_zam/status`).
+    record: Arc<RecordStats>,
     key: String,
     paths: ProxyPaths,
     /// Занятый адрес (порт 0 в [`ServeOpts::bind`] — уже настоящий).
@@ -402,9 +442,16 @@ pub fn start(opts: ServeOpts) -> Result<ServeHandle, CliError> {
     let addr = listener
         .local_addr()
         .map_err(|e| CliError::config(format!("адрес приёма посредника: {e}")))?;
-    let handler = Box::new(AgentRoutes::new(&key, &paths, &opts.home));
+    let record = Arc::new(RecordStats::default());
+    let handler = Box::new(AgentRoutes::new(
+        &key,
+        &paths,
+        &opts.home,
+        Arc::clone(&record),
+    ));
     let shared = Arc::new(Shared {
         stats: Stats::default(),
+        record,
         key,
         paths,
         addr,
@@ -460,8 +507,10 @@ pub fn serve(opts: ServeOpts) -> Result<(), CliError> {
     wait_closed(&h)
 }
 
-/// Дождаться закрытия приёма, затем потоков соединений (до 10 мин). Поток приёма упал — сразу
-/// ошибка с кодом 1: приёма больше нет, надзиратель поднимет новый `serve`.
+/// Дождаться закрытия приёма, затем потоков соединений (до 10 мин), затем потока записи (до
+/// [`RECORD_WAIT`]): несобранные шаги уходят на сервер или в спул, а не теряются с процессом
+/// **[решение исполнителя M9.1]**. Поток приёма упал — сразу ошибка с кодом 1: приёма больше нет,
+/// надзиратель поднимет новый `serve`.
 fn wait_closed(h: &ServeHandle) -> Result<(), CliError> {
     let sh = &h.shared;
     if let Err(e) = h.join_accept() {
@@ -469,9 +518,19 @@ fn wait_closed(h: &ServeHandle) -> Result<(), CliError> {
         return Err(e);
     }
     let left = sh.wait_idle(DRAIN_WAIT);
+    sh.handler.close();
+    let until = Instant::now() + RECORD_WAIT;
+    while !sh.record.finished.load(Ordering::SeqCst) && Instant::now() < until {
+        std::thread::sleep(WAIT_STEP);
+    }
+    let record = if sh.record.finished.load(Ordering::SeqCst) {
+        "запись завершена"
+    } else {
+        "запись не завершилась за 15 с"
+    };
     log(
         &sh.paths,
-        &format!("остановлен: незавершённых соединений {left}"),
+        &format!("остановлен: незавершённых соединений {left}, {record}"),
     );
     Ok(())
 }
@@ -761,6 +820,7 @@ fn control_reply(
 ) -> std::io::Result<bool> {
     let info = control::Info {
         stats: &sh.stats,
+        record: Some(&sh.record),
         port: sh.addr.port(),
         started_at: &sh.started_at,
         draining: sh.closing(),

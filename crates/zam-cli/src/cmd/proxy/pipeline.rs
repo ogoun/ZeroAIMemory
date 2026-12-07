@@ -22,8 +22,8 @@
 //!   содержимого из временного состояния, `session_hex` пустой (получатель запишет только расход)
 //!   **[решение исполнителя M9.1]**.
 //! - Сбой разбора одного задания (паника) не останавливает поток: строка в журнал, дальше.
-//! - [`log_sink`] — получатель до задачи 6: строка формы шага в `proxy.log` (номер, класс,
-//!   статус, признаки), без текстов.
+//! - Получатель итогов — [`super::record::sink`]: строка формы шага ([`step_line`]: номер,
+//!   класс, статус, признаки, без текстов) в `proxy.log` и запись шага или расхода на сервер.
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -67,7 +67,7 @@ pub struct Job {
     pub ms: u64,
 }
 
-/// Итог разбора задания (получатель — задача 6).
+/// Итог разбора задания (получатель — [`super::record::sink`]).
 #[derive(Debug, Clone)]
 pub struct PipelineOut {
     /// `hex16` сессии; нет id сессии — пусто.
@@ -259,7 +259,7 @@ fn process(paths: &ProxyPaths, job: Job, sink: &mut dyn FnMut(PipelineOut)) {
 }
 
 /// Строка формы шага для журнала: без текстов запроса и ответа.
-fn step_line(out: &PipelineOut) -> String {
+pub fn step_line(out: &PipelineOut) -> String {
     let s = &out.step;
     let session = if out.session_hex.is_empty() {
         "без сессии"
@@ -289,12 +289,6 @@ fn step_line(out: &PipelineOut) -> String {
         line.push_str(&format!(", вызовов {}", s.calls.len()));
     }
     line
-}
-
-/// Получатель итогов до задачи 6 **[решение исполнителя M9.1]**: строка формы шага в
-/// `proxy.log`.
-pub fn log_sink(paths: ProxyPaths) -> Box<dyn FnMut(PipelineOut) + Send> {
-    Box::new(move |out: PipelineOut| log(&paths, &step_line(&out)))
 }
 
 #[cfg(test)]

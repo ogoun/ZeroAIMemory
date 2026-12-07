@@ -115,10 +115,7 @@ impl std::fmt::Display for AgentsError {
 impl std::error::Error for AgentsError {}
 
 /// `agents.json` из каталога посредника (см. модуль): нет файла — пустой, сбой — [`AgentsError`].
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "потребитель — задача 9: zam proxy enable|disable")
-)]
+/// Читают регистрация сессии хуком ([`crate::cmd::hook::proxy`]) и `zam proxy enable|disable`.
 pub fn read_agents(p: &ProxyPaths) -> Result<AgentsFile, AgentsError> {
     load(p).map(Option::unwrap_or_default)
 }

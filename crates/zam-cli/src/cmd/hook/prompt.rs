@@ -68,6 +68,9 @@
 //! месте отложенного вывода (канал минус место ответа запроса: при `deep` справке остаётся
 //! `DEEP_ROOM`), очередь отложенного ждёт следующего запроса. Ключ `recovery` выключен — пакета
 //! нет. Сервер не ответил — метка остаётся до следующего запроса.
+//!
+//! M9.1 §5.1: нет файла регистрации сессии у посредника памяти — регистрация с режимами из кэша
+//! `hooks.json` ([`super::proxy::ensure_registered`]; агент не включён — ничего), без сети.
 use std::time::Duration;
 
 use serde_json::json;
@@ -95,6 +98,8 @@ pub fn run(env: &Env, inp: &Input, s: &Settings) -> Output {
     let relayed = zam_core::text::is_relayed_message(raw);
     if let Some(id) = session {
         cache::write_current_session(env, id);
+        // регистрация у посредника памяти, если `session-start` её не записал (M9.1 §5.1)
+        super::proxy::ensure_registered(env, id);
         if s.flag_on(Flag::SessionJournal) && !relayed {
             let len = raw.chars().count();
             journal::note(env, id, &Ev::Prompt { len });

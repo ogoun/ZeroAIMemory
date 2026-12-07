@@ -97,6 +97,8 @@ pub mod post_tool;
 pub mod pre_tool;
 pub mod procs;
 pub mod prompt;
+// регистрация сессии у посредника памяти: `reg/<hex16>.json` (M9.1 §5.1)
+pub mod proxy;
 // автоподъём сроков своих хуков в файлах агента на `session-start` (M8.9 T12)
 pub mod raise;
 // метка недоступности сервера: одна попытка, пока хост молчит (M8.9 T10)

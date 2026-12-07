@@ -2,8 +2,9 @@
 //! у `zam-cli` нет цели lib, поэтому посредник в процессе теста не поднять.
 //!
 //! - [`Proxy::start`] — `zam proxy serve --port 0` с домашним каталогом `home` (`HOME`,
-//!   `USERPROFILE`) и чистым окружением [`super::zam_std`]; порт — из строки `ready <порт>` в
-//!   stdout. Процесс убивается в `Drop`: после теста он не остаётся.
+//!   `USERPROFILE`) и чистым окружением [`super::zam_std`] ([`Proxy::start_env`] — с добавками);
+//!   порт — из строки `ready <порт>` в stdout. Процесс убивается в `Drop`: после теста он не
+//!   остаётся.
 //! - [`write_agents`] — `agents.json` посредника в домашнем каталоге теста (до запуска или во
 //!   время работы: посредник перечитывает файл при изменении).
 use std::io::{BufRead, BufReader, Read};
@@ -41,7 +42,14 @@ pub struct Proxy {
 impl Proxy {
     /// Посредник с домашним каталогом `home` и дополнительными аргументами `extra`.
     pub fn start(home: PathBuf, extra: &[&str]) -> Proxy {
+        Proxy::start_env(home, extra, &[])
+    }
+
+    /// [`Proxy::start`] с переменными окружения `envs` поверх чистого (прокси окружения,
+    /// тестовые подмены `ZAM_TEST_*`).
+    pub fn start_env(home: PathBuf, extra: &[&str], envs: &[(&str, &str)]) -> Proxy {
         let mut child = super::zam_std()
+            .envs(envs.iter().copied())
             .env("HOME", &home)
             .env("USERPROFILE", &home)
             .current_dir(&home)

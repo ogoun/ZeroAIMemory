@@ -4,7 +4,8 @@
 //!
 //! - Формат — с полем `v` ([`STATE_V`]). Нет файла, он больше [`STATE_MAX`], не разбирается или
 //!   другой версии — новое состояние: посредник работает дальше, сессия начинается заново.
-//!   Незнакомые поля пропускаются, недостающие — по умолчанию.
+//!   Сброс файла, который есть, — строка в журнал с `hex16` и причиной (решение контроллера
+//!   M9.1). Незнакомые поля пропускаются, недостающие — по умолчанию.
 //! - Запись — атомарно: временный файл рядом (права — только владелец) и
 //!   [`zam_core::fsx::rename_over`].
 //! - В файле нет текстов запросов: аргументы вызовов без результата ([`PendingCall`]) уже
@@ -18,6 +19,7 @@ use serde_json::Value;
 use zam_core::proxy::ProxyMode;
 
 use super::history::BranchState;
+use super::log::log;
 use super::paths::ProxyPaths;
 use crate::cmd::hook::cache::private_options;
 
@@ -83,18 +85,32 @@ fn state_path(p: &ProxyPaths, hex16: &str) -> PathBuf {
 }
 
 impl SessionState {
-    /// Состояние сессии `hex16`; нет или не годится (модуль) — новое.
+    /// Состояние сессии `hex16`; нет файла — новое; не годится (модуль) — новое и строка в журнал
+    /// с `hex16` и причиной (решение контроллера M9.1).
     pub fn load(p: &ProxyPaths, hex16: &str) -> SessionState {
-        let Some(text) = zam_core::fsx::read_small_text(&state_path(p, hex16), STATE_MAX) else {
-            return SessionState::default();
-        };
-        let Ok(raw) = serde_json::from_str::<Value>(&text) else {
-            return SessionState::default();
-        };
-        if raw.get("v").and_then(Value::as_u64) != Some(u64::from(STATE_V)) {
+        let path = state_path(p, hex16);
+        if std::fs::metadata(&path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
             return SessionState::default();
         }
-        serde_json::from_value(raw).unwrap_or_default()
+        let reset = |why: &str| {
+            log(
+                p,
+                &format!("состояние сессии {hex16} сброшено: {why}, сессия начата заново"),
+            );
+            SessionState::default()
+        };
+        let Some(text) = zam_core::fsx::read_small_text(&path, STATE_MAX) else {
+            return reset("файл не читается, не UTF-8 или больше 4 МиБ");
+        };
+        let Ok(raw) = serde_json::from_str::<Value>(&text) else {
+            return reset("файл не JSON");
+        };
+        match raw.get("v").and_then(Value::as_u64) {
+            Some(v) if v == u64::from(STATE_V) => {}
+            Some(v) => return reset(&format!("версия формата {v}, нужна {STATE_V}")),
+            None => return reset("нет версии формата"),
+        }
+        serde_json::from_value(raw).unwrap_or_else(|_| reset("поля другой формы"))
     }
 
     /// Записать состояние сессии `hex16` атомарно (модуль; каталог создаётся).
@@ -140,6 +156,10 @@ mod tests {
         let p = ProxyPaths::new(&tmp("proxy-state"));
         let hex = "0123456789abcdef";
         assert_eq!(SessionState::load(&p, hex), SessionState::default());
+        assert!(
+            !p.log().exists(),
+            "нет файла — не сброс, без строки в журнал"
+        );
         let st = SessionState {
             seq: 7,
             branches: BTreeMap::from([
@@ -192,6 +212,17 @@ mod tests {
                 "{bad}"
             );
         }
+        // решение контроллера M9.1: сброс — строка с `hex16` и причиной на каждый файл
+        let log = std::fs::read_to_string(p.log()).unwrap();
+        let resets: Vec<&str> = log
+            .lines()
+            .filter(|l| l.contains(&format!("состояние сессии {hex} сброшено")))
+            .collect();
+        assert_eq!(resets.len(), 5, "{log}");
+        assert!(resets[0].contains("версия формата 99, нужна 1"), "{log}");
+        assert!(resets[2].contains("не JSON"), "{log}");
+        assert!(resets[3].contains("поля другой формы"), "{log}");
+        assert!(resets[4].contains("нет версии формата"), "{log}");
         // незнакомые поля пропускаются, недостающие — по умолчанию
         std::fs::write(&file, r#"{"v": 1, "seq": 4, "future": true}"#).unwrap();
         let st = SessionState::load(&p, hex);
