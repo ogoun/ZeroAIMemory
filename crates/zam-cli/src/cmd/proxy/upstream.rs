@@ -3,11 +3,17 @@
 //! - **Агент ureq** ([`upstream_agent`]): соединение — 30 с, общего срока на ответ нет (потоки
 //!   SSE идут минутами), перенаправления выключены, статус не превращается в ошибку. ureq собран
 //!   без фич распаковки: байты ответа идут как пришли. Свои заголовки ureq не добавляет
-//!   (`User-Agent`, `Accept`, `Accept-Encoding` — только от клиента).
+//!   (`User-Agent`, `Accept`, `Accept-Encoding` — только от клиента). Прокси агента (CONNECT, в том
+//!   числе для `http://`) и `NO_PROXY` выбирает [`super::net`].
+//! - **Срок отправки** **[решение исполнителя M9.1]** (рецензия задачи 2, M1): каждая запись вверх
+//!   (заголовки, кусок тела) — не дольше [`SEND_IDLE`] (60 с, как запись клиенту в приёме), то есть
+//!   срок простоя, а не общий: общий срок на тело (`timeout_send_body` ureq) оборвал бы длинное
+//!   тело Codex (десятки МиБ, до 256 МиБ) на медленном канале. API или прокси перестал принимать
+//!   байты — передача прерывается, клиенту 502.
 //! - **Запрос** ([`forward`]): заголовки как есть, кроме hop-by-hop (`Connection` и названные в
 //!   нём, `Keep-Alive`, `Proxy-*`, `TE`, `Trailer`, `Transfer-Encoding`, `Upgrade`); `Host` —
-//!   вышестоящий, `Content-Length` пересчитывается, `Expect` не передаётся (`100 Continue` уже ответил приём).
-//!   Тело — побайтно, включая zstd у Codex.
+//!   вышестоящий, `Content-Length` пересчитывается, `Expect` не передаётся (`100 Continue` уже
+//!   ответил приём). Тело — побайтно, включая zstd у Codex.
 //! - **Ответ**: статус и заголовки как есть, кроме hop-by-hop; тело — потоком: каждый прочитанный
 //!   кусок сразу уходит клиенту (с `Content-Length` вверху — тем же `Content-Length`, иначе
 //!   `chunked`), затем его копия — отводу [`Tap`] (разбор — задача 4; здесь [`NullTap`]).
@@ -38,6 +44,8 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Шаг проверки соединения клиента, пока ureq ждёт байтов сверху **[решение исполнителя M9.1]**:
 /// обрыв клиента закрывает соединение вверх не позже чем через ~0,2 с (Review Focus 1: ≤ 1 с).
 pub const WATCH_POLL: Duration = Duration::from_millis(200);
+/// Срок одной записи вверх (модуль) **[решение исполнителя M9.1]**: как `WRITE_IDLE` приёма.
+pub const SEND_IDLE: Duration = Duration::from_secs(60);
 /// Буфер чтения тела ответа.
 const READ_BUF: usize = 32 * 1024;
 
@@ -75,8 +83,9 @@ pub struct Forwarded {
     pub upstream_error: Option<String>,
 }
 
-/// Агент ureq для передачи вверх (модуль): `proxy` — прокси агента (задача 3), `None` — напрямую
-/// (явно: умолчание ureq — прокси из окружения).
+/// Агент ureq для передачи вверх (модуль): `proxy` — HTTP(S)-прокси агента ([`super::net`]),
+/// `None` — напрямую (явно: умолчание ureq — прокси из окружения). Прокси SOCKS сюда не передавать:
+/// ureq собран без него и на заданном вручную прокси SOCKS паникует.
 pub fn upstream_agent(proxy: Option<ureq::Proxy>) -> ureq::Agent {
     let config = ureq::Agent::config_builder()
         .timeout_resolve(Some(CONNECT_TIMEOUT))
@@ -157,6 +166,8 @@ fn failure_kind(e: &ureq::Error) -> String {
         ureq::Error::Io(io) => format!("ввод-вывод: {:?}", io.kind()),
         ureq::Error::Tls(_) | ureq::Error::Rustls(_) => "TLS".into(),
         ureq::Error::ConnectionFailed => "соединение не установлено".into(),
+        // текст ureq — только статус ответа прокси на CONNECT или «не ответил», без адресов
+        ureq::Error::ConnectProxyFailed(why) => format!("прокси агента: {why}"),
         _ => "протокол".into(),
     }
 }
@@ -447,6 +458,17 @@ fn peer_closed(s: &TcpStream) -> bool {
     }
 }
 
+/// Срок записи вверх ([`WatchTransport`]): срок ureq, но не больше [`SEND_IDLE`] (модуль).
+fn send_deadline(timeout: NextTimeout) -> NextTimeout {
+    match timeout.after {
+        time::Duration::Exact(d) if d <= SEND_IDLE => timeout,
+        _ => NextTimeout {
+            after: time::Duration::Exact(SEND_IDLE),
+            reason: timeout.reason,
+        },
+    }
+}
+
 /// Соединитель ureq: транспорт по умолчанию (TCP, прокси, TLS) в обёртке [`WatchTransport`].
 #[derive(Debug)]
 struct WatchConnector(DefaultConnector);
@@ -475,7 +497,7 @@ impl Transport for WatchTransport {
     }
 
     fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), ureq::Error> {
-        self.0.transmit_output(amount, timeout)
+        self.0.transmit_output(amount, send_deadline(timeout))
     }
 
     fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
@@ -578,6 +600,23 @@ mod tests {
             "GET / HTTP/1.1\r\nUpgrade: h2c\r\n\r\n"
         )));
         assert!(!is_websocket(&head("GET / HTTP/1.1\r\n\r\n")));
+    }
+
+    /// Рецензия задачи 2, M1: срок записи вверх — срок ureq, но не больше 60 с; без срока ureq —
+    /// 60 с (простой, а не общий срок тела).
+    #[test]
+    fn send_idle_caps_upstream_writes() {
+        assert_eq!(SEND_IDLE, Duration::from_secs(60));
+        let t = |after| NextTimeout {
+            after,
+            reason: ureq::Timeout::SendBody,
+        };
+        let short = t(time::Duration::Exact(Duration::from_secs(5)));
+        assert_eq!(send_deadline(short), short);
+        let capped = t(time::Duration::Exact(SEND_IDLE));
+        assert_eq!(send_deadline(t(time::Duration::NotHappening)), capped);
+        let long = t(time::Duration::Exact(Duration::from_secs(600)));
+        assert_eq!(send_deadline(long), capped);
     }
 
     /// Пара соединённых сокетов: (клиент, сторона посредника).

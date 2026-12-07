@@ -1,0 +1,1019 @@
+//! Прокси агентов для передачи вверх (M9.1 §4.3, §10.1): посредник выходит к API через прокси
+//! того агента, чей это запрос (решение владельца i:01M982E7M6EP4A0DJ6ZCFW1X45 rev2).
+//!
+//! | Агент | Источник |
+//! |---|---|
+//! | Claude Code | `env` в `<CLAUDE_CONFIG_DIR или ~/.claude>/settings.json` |
+//! | Codex | `<CODEX_HOME или ~/.codex>/.env` |
+//! | Kimi Code | `<KIMI_CODE_HOME или ~/.kimi-code>/.env` (как [`kimi_home`]) |
+//!
+//! - **Ключи** — `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, `NO_PROXY` в любом регистре; другие
+//!   ключи файлов не берутся и не хранятся. Каждый ключ — из файла агента, нет его там — из
+//!   окружения посредника. Ключ в файле с пустым значением — «без прокси», окружение не смотрится:
+//!   файл агента ставит переменную поверх окружения (Codex — `.env`, Claude Code — `env`).
+//! - **Регистр [решение исполнителя M9.1]:** оба вида ключа в одном источнике — сильнее верхний
+//!   (`HTTPS_PROXY` над `https_proxy`), как у reqwest (Codex) и ureq; повтор ключа в `.env` —
+//!   сильнее последний (так ставит переменные Codex).
+//! - **Каталоги агентов** (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `KIMI_CODE_HOME`; пустое значение —
+//!   как нет) — из того же окружения `env`, что и ключи **[решение исполнителя M9.1]**: правило
+//!   [`kimi_home`] и `init::codex_mcp::codex_home`, но без чтения окружения процесса — источник
+//!   проверяется тестами в песочнице. Окружение посредника снимает [`process_env`].
+//!
+//! [`kimi_home`]: crate::cmd::hook::kimi_home
+//! - **[`proxy_for`]:** `https://` — `HTTPS_PROXY`, иначе `ALL_PROXY`; `http://` — `HTTP_PROXY`,
+//!   иначе `ALL_PROXY` (как curl, reqwest, httpx). Хост из `NO_PROXY` — напрямую: `*` — всё;
+//!   `example.com`, `.example.com` и `*.example.com` — сам домен и его поддомены (как reqwest и
+//!   curl ≥ 7.86); `хост:порт` — только этот порт (без порта в адресе — 80 или 443); IP — точно;
+//!   подсеть `10.0.0.0/8` — адреса IP из неё **[решение исполнителя M9.1]**. Регистр не важен.
+//! - **`NO_PROXY` Claude Code** содержит и добавку `zam proxy enable` (`127.0.0.1,localhost`,
+//!   §4.1): §4.3 велит брать его «без нашего `NO_PROXY`», но отличить добавку от своих значений
+//!   пользователя по файлу нельзя (прежнее значение — в `agents.json`, формат — задача 9). Добавка
+//!   остаётся **[решение исполнителя M9.1]**: она касается только вышестоящего адреса на петле, а
+//!   туда прямой путь верен — удалённый прокси до петли пользователя не дотянется.
+//! - **Только HTTP(S)-прокси** (`http://`, `https://`, без схемы — `http`; CONNECT, §10.1). SOCKS
+//!   (ureq собран без него) и неразбираемый адрес — отказ [`NetError`], маршрут отвечает 502
+//!   **[решение исполнителя M9.1]**: запрос не уходит к API в обход прокси агента — прямой путь из
+//!   сети, где агент ходит через прокси, раскрыл бы API настоящий адрес пользователя.
+//! - **[`NetCache`]** — для приёма: агент ureq ([`upstream::upstream_agent`]) на пару (агент,
+//!   прокси), прокси — по вышестоящему адресу запроса.
+//!   - Источник агента перечитывается, когда изменилась его отметка (время изменения, размер) и
+//!     пока прошлое чтение было не позже [`MTIME_SLACK`] после времени изменения файла: запись той
+//!     же длины в пределах грубого времени файловой системы отметку не меняет (рецензия задачи 2,
+//!     M3; смена порта прокси — та же длина). Отметка берётся до чтения и не запоминается, если
+//!     наличие файла по ней и при чтении разошлось (M11).
+//!   - Нет файла — не сбой: значения из окружения. Сбой чтения (файл есть, но не читается,
+//!     больше [`SOURCE_MAX`], не UTF-8, `settings.json` — не JSON) не запоминается: следующий
+//!     запрос читает файл снова, до тех пор — последние значения, прочитанные из файла; их нет —
+//!     только окружение, как без файла, **[решение исполнителя M9.1 по решению контроллера M9.1
+//!     (задача 3): без ответа 502]**. Сбой — строка в журнале посредника один раз, пока не
+//!     сменится его вид; восстановление — строкой «снова читается».
+//!   - Значения прокси агента изменились — его прежние агенты ureq отбрасываются (идущие запросы
+//!     дорабатывают на своих), в журнал — признаки «задано/нет».
+//! - **Значения прокси не пишутся никуда:** `Debug` [`AgentNet`] — только «задано/нет», журнал и
+//!   [`NetError`] — виды сбоев и пути файлов.
+use std::collections::HashMap;
+use std::io::Read;
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, SystemTime};
+
+use ureq::ProxyProtocol;
+use ureq::http::Uri;
+
+use super::agents_file::{Stamp, file_stamp, json_why};
+use super::log::log;
+use super::paths::ProxyPaths;
+use super::upstream;
+use crate::cmd::hook::Agent;
+
+/// Ключи прокси (верхний регистр); в источниках — в любом регистре.
+const KEYS: [&str; 4] = ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY"];
+/// Переменные каталогов настроек агентов.
+const DIR_VARS: [&str; 3] = ["CLAUDE_CONFIG_DIR", "CODEX_HOME", zam_core::KIMI_HOME_ENV];
+/// Предел читаемого файла источника, байт (как `agents.json`).
+pub const SOURCE_MAX: u64 = 1024 * 1024;
+/// Запас на грубое время изменения файлов (FAT — 2 с): чтение раньше времени изменения файла плюс
+/// запас не доказывает, что после него файл не переписан под той же отметкой (модуль).
+pub const MTIME_SLACK: Duration = Duration::from_secs(2);
+
+/// Прокси агента: значения ключей (пустые — как нет). `Debug` — без значений (модуль).
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct AgentNet {
+    https: Option<String>,
+    http: Option<String>,
+    all: Option<String>,
+    no_proxy: Option<String>,
+}
+
+impl std::fmt::Debug for AgentNet {
+    /// Только признаки «задано/нет»: в значениях бывают учётные данные прокси.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let set = |v: &Option<String>| {
+            if v.is_some() {
+                "задано"
+            } else {
+                "нет"
+            }
+        };
+        f.debug_struct("AgentNet")
+            .field("https", &format_args!("{}", set(&self.https)))
+            .field("http", &format_args!("{}", set(&self.http)))
+            .field("all", &format_args!("{}", set(&self.all)))
+            .field("no_proxy", &format_args!("{}", set(&self.no_proxy)))
+            .finish()
+    }
+}
+
+/// Отказ передачи через прокси агента (модуль): текст для ответа 502 и журнала, без значений.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetError {
+    pub why: String,
+}
+
+impl std::fmt::Display for NetError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.why)
+    }
+}
+
+impl std::error::Error for NetError {}
+
+/// Окружение посредника для [`NetCache`]: ключи прокси (любой регистр) и каталоги агентов;
+/// переменные не в UTF-8 пропускаются.
+pub fn process_env() -> Vec<(String, String)> {
+    std::env::vars_os()
+        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+        .filter(|(k, _)| {
+            KEYS.iter()
+                .chain(DIR_VARS.iter())
+                .any(|n| k.eq_ignore_ascii_case(n))
+        })
+        .collect()
+}
+
+/// Переменная `name` окружения `env`: имя — как у `std::env::var` (на Windows без учёта регистра).
+fn env_var<'a>(env: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    env.iter()
+        .rev()
+        .find(|(k, _)| {
+            if cfg!(windows) {
+                k.eq_ignore_ascii_case(name)
+            } else {
+                k == name
+            }
+        })
+        .map(|(_, v)| v.as_str())
+}
+
+/// Значение ключа прокси `key` (верхний регистр) среди пар `vars` (модуль: верхний регистр сильнее,
+/// среди равных — последний); `None` — ключа нет, `Some("")` — задан пустым.
+fn pick<'a>(vars: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    vars.iter()
+        .rev()
+        .find(|(k, _)| k == key)
+        .or_else(|| vars.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case(key)))
+        .map(|(_, v)| v.as_str())
+}
+
+/// Прокси агента из пар его файла `file` и окружения `env` (модуль).
+fn resolve(file: &[(String, String)], env: &[(String, String)]) -> AgentNet {
+    let get = |key: &str| {
+        pick(file, key)
+            .or_else(|| pick(env, key))
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+    };
+    AgentNet {
+        https: get("HTTPS_PROXY"),
+        http: get("HTTP_PROXY"),
+        all: get("ALL_PROXY"),
+        no_proxy: get("NO_PROXY"),
+    }
+}
+
+/// Файл источника прокси агента (модуль); каталог — из переменной окружения `env` (пустая — как
+/// нет), иначе под домашним каталогом `home`.
+fn source_path(agent: Agent, home: &Path, env: &[(String, String)]) -> PathBuf {
+    let dir = |var: &str, default: &str| {
+        env_var(env, var)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(default))
+    };
+    match agent {
+        Agent::Claude => dir("CLAUDE_CONFIG_DIR", ".claude").join("settings.json"),
+        Agent::Codex => dir("CODEX_HOME", ".codex").join(".env"),
+        Agent::Kimi => dir(zam_core::KIMI_HOME_ENV, ".kimi-code").join(".env"),
+    }
+}
+
+/// Пары ключей прокси из файла источника `path` агента: нет файла — `Ok(None)`; файл есть, но не
+/// читается, больше [`SOURCE_MAX`], не UTF-8 или (`settings.json`) не JSON — вид сбоя без
+/// содержимого файла.
+fn read_source(agent: Agent, path: &Path) -> Result<Option<Vec<(String, String)>>, String> {
+    let f = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{:?}", e.kind())),
+    };
+    let mut bytes = Vec::new();
+    f.take(SOURCE_MAX + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("{:?}", e.kind()))?;
+    if bytes.len() as u64 > SOURCE_MAX {
+        return Err(format!("больше {} КиБ", SOURCE_MAX / 1024));
+    }
+    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+    let text = std::str::from_utf8(bytes).map_err(|_| "не UTF-8".to_string())?;
+    let pairs = match agent {
+        Agent::Claude => claude_env(text)?,
+        Agent::Codex | Agent::Kimi => parse_dotenv(text),
+    };
+    Ok(Some(
+        pairs
+            .into_iter()
+            .filter(|(k, _)| KEYS.iter().any(|n| k.eq_ignore_ascii_case(n)))
+            .collect(),
+    ))
+}
+
+/// Строковые значения объекта `env` настроек Claude Code `text`; нет объекта — пусто.
+fn claude_env(text: &str) -> Result<Vec<(String, String)>, String> {
+    let v: serde_json::Value = serde_json::from_str(text).map_err(|e| json_why(&e))?;
+    let Some(env) = v.get("env").and_then(serde_json::Value::as_object) else {
+        return Ok(Vec::new());
+    };
+    Ok(env
+        .iter()
+        .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string())))
+        .collect())
+}
+
+/// Прокси агента `agent` разово, без кэша (модуль): файл агента под домашним каталогом `home` (или
+/// каталогом из `env`), затем окружение `env`. Нет файла или сбой чтения — только окружение.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "приём читает источник через NetCache (сбой чтения — отдельно); разовое чтение — \
+                  для проверок вне приёма (zam proxy enable, задача 9)"
+    )
+)]
+pub fn agent_net(agent: Agent, home: &Path, env: &[(String, String)]) -> AgentNet {
+    let file = read_source(agent, &source_path(agent, home, env))
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    resolve(&file, env)
+}
+
+/// Пары `ключ=значение` файла `.env` по порядку (как dotenv у Codex):
+/// - BOM в начале и `\r` в конце строки (CRLF) отбрасываются;
+/// - пустые строки и строки с `#` в начале пропускаются, как и строки без `=` и с неверным ключом
+///   (буквы, цифры, `_`, `.`);
+/// - `export ` перед ключом отбрасывается;
+/// - значение в `"…"` — с экранированием (`\n`, `\r`, `\t`, `\"`, `\\`, `\$`) и может занимать
+///   несколько строк; в `'…'` — как есть; после закрывающей кавычки — комментарий;
+///   незакрытая кавычка — пара пропускается, следующие строки читаются как обычно;
+/// - без кавычек — до комментария (`#` в начале или после пробела), без пробелов по краям.
+pub fn parse_dotenv(text: &str) -> Vec<(String, String)> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut out = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        let (line, tail) = rest.split_once('\n').unwrap_or((rest, ""));
+        rest = tail;
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        let s = line.trim_start();
+        if s.is_empty() || s.starts_with('#') {
+            continue;
+        }
+        let s = s
+            .strip_prefix("export")
+            .filter(|r| r.starts_with([' ', '\t']))
+            .map_or(s, str::trim_start);
+        let Some((key, value)) = s.split_once('=') else {
+            continue;
+        };
+        let key = key.trim_end();
+        let key_ok = !key.is_empty()
+            && key
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.');
+        if !key_ok {
+            continue;
+        }
+        let value = value.trim_start_matches([' ', '\t']);
+        let parsed = match value.chars().next() {
+            Some(q @ ('"' | '\'')) => match quoted(&value[1..], rest, q) {
+                Some((v, after)) => {
+                    rest = after;
+                    v
+                }
+                None => continue,
+            },
+            _ => unquoted(value),
+        };
+        out.push((key.to_string(), parsed));
+    }
+    out
+}
+
+/// Значение в кавычках `q` ([`parse_dotenv`]): `first` — остаток строки после открывающей
+/// кавычки, `rest` — текст после строки. Итог — значение и текст после строки с закрывающей
+/// кавычкой; незакрытая — `None`.
+fn quoted<'a>(first: &'a str, mut rest: &'a str, q: char) -> Option<(String, &'a str)> {
+    let mut v = String::new();
+    let mut cur = first;
+    loop {
+        let mut chars = cur.chars();
+        while let Some(c) = chars.next() {
+            if c == q {
+                return Some((v, rest));
+            }
+            if c != '\\' || q != '"' {
+                v.push(c);
+                continue;
+            }
+            match chars.next() {
+                Some('n') => v.push('\n'),
+                Some('r') => v.push('\r'),
+                Some('t') => v.push('\t'),
+                Some(e @ ('"' | '\\' | '$')) => v.push(e),
+                Some(e) => {
+                    v.push('\\');
+                    v.push(e);
+                }
+                None => v.push('\\'),
+            }
+        }
+        // строка кончилась без закрывающей кавычки — значение продолжается на следующей
+        if rest.is_empty() {
+            return None;
+        }
+        let (line, tail) = rest.split_once('\n').unwrap_or((rest, ""));
+        rest = tail;
+        v.push('\n');
+        cur = line.strip_suffix('\r').unwrap_or(line);
+    }
+}
+
+/// Значение без кавычек ([`parse_dotenv`]).
+fn unquoted(v: &str) -> String {
+    let b = v.as_bytes();
+    let end = v
+        .char_indices()
+        .find(|&(i, c)| c == '#' && (i == 0 || matches!(b[i - 1], b' ' | b'\t')))
+        .map_or(v.len(), |(i, _)| i);
+    v[..end].trim_end().to_string()
+}
+
+/// Прокси для вышестоящего адреса `url` по прокси агента `net` с учётом `NO_PROXY` (модуль);
+/// `None` — напрямую.
+pub fn proxy_for(net: &AgentNet, url: &str) -> Option<String> {
+    let uri = url.parse::<Uri>().ok()?;
+    let scheme = uri.scheme_str()?.to_ascii_lowercase();
+    let host = uri.host()?;
+    let (own, port) = match scheme.as_str() {
+        "https" => (&net.https, uri.port_u16().unwrap_or(443)),
+        "http" => (&net.http, uri.port_u16().unwrap_or(80)),
+        _ => return None,
+    };
+    if net
+        .no_proxy
+        .as_deref()
+        .is_some_and(|list| no_proxy_matches(list, host, port))
+    {
+        return None;
+    }
+    own.as_ref().or(net.all.as_ref()).cloned()
+}
+
+/// Хост `host` с портом `port` подходит под список `NO_PROXY` `list` (модуль).
+fn no_proxy_matches(list: &str, host: &str, port: u16) -> bool {
+    let host = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    let ip = host.parse::<IpAddr>().ok();
+    list.split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|e| !e.is_empty())
+        .any(|e| entry_matches(&e.to_ascii_lowercase(), &host, ip, port))
+}
+
+/// Элемент `NO_PROXY` `e` (в нижнем регистре) подходит хосту `host` (IP — `ip`) с портом `port`.
+fn entry_matches(e: &str, host: &str, ip: Option<IpAddr>, port: u16) -> bool {
+    if e == "*" {
+        return true;
+    }
+    if let Some((net, bits)) = e.split_once('/') {
+        return ip.is_some_and(|ip| in_subnet(ip, net, bits));
+    }
+    let (pat, pat_port) = split_host_port(e);
+    if pat_port.is_some_and(|p| p != port) {
+        return false;
+    }
+    if let Some(ip) = ip {
+        // адрес IP — только точно, без суффиксов
+        return pat.parse::<IpAddr>().is_ok_and(|p| p == ip);
+    }
+    let pat = pat
+        .trim_start_matches('*')
+        .trim_start_matches('.')
+        .trim_end_matches('.');
+    !pat.is_empty() && (host == pat || host.strip_suffix(pat).is_some_and(|sub| sub.ends_with('.')))
+}
+
+/// Элемент `NO_PROXY` → хост и порт: `[v6]:порт`, `хост:порт`; IPv6 без скобок — без порта.
+fn split_host_port(e: &str) -> (&str, Option<u16>) {
+    if let Some((h, after)) = e.strip_prefix('[').and_then(|r| r.split_once(']')) {
+        return (h, after.strip_prefix(':').and_then(|p| p.parse().ok()));
+    }
+    match e.rsplit_once(':') {
+        Some((h, p)) if !h.contains(':') => match p.parse() {
+            Ok(p) => (h, Some(p)),
+            Err(_) => (e, None),
+        },
+        _ => (e, None),
+    }
+}
+
+/// Адрес `ip` — в подсети `net`/`bits`.
+fn in_subnet(ip: IpAddr, net: &str, bits: &str) -> bool {
+    let (Ok(net), Ok(bits)) = (net.parse::<IpAddr>(), bits.parse::<u32>()) else {
+        return false;
+    };
+    match (ip, net) {
+        (IpAddr::V4(a), IpAddr::V4(n)) if bits <= 32 => {
+            let m = u32::MAX.checked_shl(32 - bits).unwrap_or(0);
+            u32::from(a) & m == u32::from(n) & m
+        }
+        (IpAddr::V6(a), IpAddr::V6(n)) if bits <= 128 => {
+            let m = u128::MAX.checked_shl(128 - bits).unwrap_or(0);
+            u128::from(a) & m == u128::from(n) & m
+        }
+        _ => false,
+    }
+}
+
+/// Агент ureq для агента `agent` и прокси `proxy` (`None` — напрямую); прокси не HTTP(S) или не
+/// разбирается — [`NetError`] (модуль). `source` — файл источника прокси агента (для текста).
+fn build(agent: Agent, proxy: Option<&str>, source: &Path) -> Result<ureq::Agent, NetError> {
+    let Some(p) = proxy else {
+        return Ok(upstream::upstream_agent(None));
+    };
+    let what = match ureq::Proxy::new(p) {
+        Ok(px) if matches!(px.protocol(), ProxyProtocol::Http | ProxyProtocol::Https) => {
+            return Ok(upstream::upstream_agent(Some(px)));
+        }
+        Ok(_) => "SOCKS, а посредник памяти ходит к API только через HTTP(S)-прокси",
+        Err(_) => "не разбирается как адрес HTTP(S)-прокси",
+    };
+    Err(NetError {
+        why: format!(
+            "прокси агента {} ({} или окружение посредника) — {what}: запрос не отправлен, в \
+             обход прокси агента посредник к API не ходит",
+            agent.name(),
+            source.display()
+        ),
+    })
+}
+
+/// Агенты ureq передачи вверх по агенту и прокси (модуль).
+pub struct NetCache {
+    home: PathBuf,
+    /// Окружение посредника ([`process_env`]).
+    env: Vec<(String, String)>,
+    /// Каталог посредника (журнал).
+    paths: ProxyPaths,
+    state: Mutex<NetState>,
+}
+
+/// Состояние [`NetCache`].
+#[derive(Default)]
+struct NetState {
+    /// Источник прокси агента по имени ([`Agent::name`]).
+    sources: HashMap<&'static str, Source>,
+    /// Агент ureq по агенту и прокси (`None` — напрямую); прокси не годится — отказ.
+    agents: HashMap<(&'static str, Option<String>), Result<ureq::Agent, NetError>>,
+}
+
+/// Источник прокси агента в [`NetCache`].
+#[derive(Default)]
+struct Source {
+    /// Отметка файла (взята до чтения) и время начала чтения — у последнего удачного чтения;
+    /// `None` — следующий запрос читает файл снова.
+    stamp: Option<(Stamp, SystemTime)>,
+    /// Пары ключей прокси, последними прочитанные из существующего файла, — замена при сбое
+    /// чтения; файла не стало — `None`.
+    good: Option<Vec<(String, String)>>,
+    /// Текущие значения (файл и окружение); `None` — ещё не определялись.
+    net: Option<AgentNet>,
+    /// Вид сбоя чтения, уже записанный в журнал (повтор — без новой строки).
+    failed: Option<String>,
+}
+
+/// Значения файла под отметкой `stamp`, прочитанного в `read_at`, можно брать без чтения: файла
+/// нет, или чтение началось не раньше времени изменения плюс [`MTIME_SLACK`] (модуль). Время
+/// изменения неизвестно — читать каждый раз.
+fn settled(stamp: &Stamp, read_at: SystemTime) -> bool {
+    match stamp {
+        None => true,
+        Some((Some(m), _)) => m
+            .checked_add(MTIME_SLACK)
+            .is_some_and(|ready| read_at >= ready),
+        Some((None, _)) => false,
+    }
+}
+
+impl NetCache {
+    /// Кэш для домашнего каталога `home` и окружения посредника `env`; журнал — в `paths`.
+    pub fn new(home: &Path, env: Vec<(String, String)>, paths: &ProxyPaths) -> NetCache {
+        NetCache {
+            home: home.to_path_buf(),
+            env,
+            paths: paths.clone(),
+            state: Mutex::new(NetState::default()),
+        }
+    }
+
+    /// Агент ureq для запроса агента `agent` по вышестоящему адресу `url`: через прокси агента
+    /// (с учётом `NO_PROXY`) или напрямую; прокси агента не годится — [`NetError`] (модуль).
+    pub fn agent_for(&self, agent: Agent, url: &str) -> Result<ureq::Agent, NetError> {
+        let source = source_path(agent, &self.home, &self.env);
+        // время и отметка — до чтения: файл, изменённый во время чтения, перечитается
+        let now = SystemTime::now();
+        let stamp = file_stamp(&source);
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let net = self.refresh(&mut st, agent, &source, now, stamp);
+        let key = (agent.name(), proxy_for(&net, url));
+        if let Some(made) = st.agents.get(&key) {
+            return made.clone();
+        }
+        let made = build(agent, key.1.as_deref(), &source);
+        if let Err(e) = &made {
+            log(&self.paths, &e.why);
+        }
+        st.agents.insert(key, made.clone());
+        made
+    }
+
+    /// Текущие значения прокси агента `agent` (источник `source`, отметка `stamp`, взятая в `now`):
+    /// из кэша или чтением файла (модуль).
+    fn refresh(
+        &self,
+        st: &mut NetState,
+        agent: Agent,
+        source: &Path,
+        now: SystemTime,
+        stamp: Option<Stamp>,
+    ) -> AgentNet {
+        let src = st.sources.entry(agent.name()).or_default();
+        if let (Some(net), Some(cur), Some((was, read_at))) = (&src.net, &stamp, &src.stamp)
+            && cur == was
+            && settled(was, *read_at)
+        {
+            return net.clone();
+        }
+        let file = match read_source(agent, source) {
+            Ok(found) => {
+                // M11: отметка — только когда наличие файла по ней и при чтении совпало
+                src.stamp = stamp
+                    .filter(|s| s.is_some() == found.is_some())
+                    .map(|s| (s, now));
+                if src.failed.take().is_some() {
+                    let name = agent.name();
+                    let msg = format!("прокси {name}: {} снова читается", source.display());
+                    log(&self.paths, &msg);
+                }
+                src.good.clone_from(&found);
+                found.unwrap_or_default()
+            }
+            Err(why) => {
+                src.stamp = None;
+                if src.failed.as_deref() != Some(why.as_str()) {
+                    let then = if src.good.is_some() {
+                        "прокси — по прежнему содержимому файла"
+                    } else {
+                        "прокси — из окружения посредника, как без файла"
+                    };
+                    let msg = format!(
+                        "прокси {}: {} не читается ({why}): {then}",
+                        agent.name(),
+                        source.display()
+                    );
+                    log(&self.paths, &msg);
+                    src.failed = Some(why);
+                }
+                src.good.clone().unwrap_or_default()
+            }
+        };
+        let net = resolve(&file, &self.env);
+        if src.net.as_ref() != Some(&net) {
+            if src.net.is_some() {
+                st.agents.retain(|(a, _), _| *a != agent.name());
+            }
+            log(&self.paths, &format!("прокси {}: {net:?}", agent.name()));
+            src.net = Some(net.clone());
+        }
+        net
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp(name: &str) -> PathBuf {
+        let d = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-tmp/zam-cli")
+            .join(name);
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// Пары `(ключ, значение)`: окружение и ожидаемый разбор `.env`.
+    fn kv(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    /// Файл `path` с содержимым `text` (каталоги создаются) и временем изменения `mtime`.
+    fn put(path: &Path, text: &str, mtime: SystemTime) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+    }
+
+    /// Давнее время изменения `T0 + secs` с: файл устоялся (чтение позже запаса).
+    fn past(secs: u64) -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000 + secs)
+    }
+
+    /// Прокси с учётными данными — склейкой во время выполнения.
+    fn secret_proxy() -> String {
+        ["http://", "us", "er:", "pa", "ss@h:1"].concat()
+    }
+
+    /// Кэш для домашнего каталога `home` с окружением `env`.
+    fn cache(home: &Path, env: Vec<(String, String)>) -> NetCache {
+        NetCache::new(home, env, &ProxyPaths::new(home))
+    }
+
+    /// Порт прокси агента ureq; `None` — напрямую.
+    fn proxy_port(a: &ureq::Agent) -> Option<u16> {
+        a.config().proxy().map(ureq::Proxy::port)
+    }
+
+    /// Порт прокси агента ureq кэша `c` для Codex и адреса `url`.
+    fn codex_port(c: &NetCache, url: &str) -> Option<u16> {
+        proxy_port(&c.agent_for(Agent::Codex, url).unwrap())
+    }
+
+    fn log_of(home: &Path) -> String {
+        std::fs::read_to_string(ProxyPaths::new(home).log()).unwrap_or_default()
+    }
+
+    /// §4.3: BOM, `export`, кавычки, комментарий и CRLF — две пары; формы значений `.env`.
+    #[test]
+    fn dotenv_forms() {
+        let text = "\u{feff}# комментарий\r\nexport HTTPS_PROXY=\"http://h:1\"\r\n\r\n\
+                    NO_PROXY=localhost,127.0.0.1 # петля\r\n";
+        assert_eq!(
+            parse_dotenv(text),
+            kv(&[
+                ("HTTPS_PROXY", "http://h:1"),
+                ("NO_PROXY", "localhost,127.0.0.1")
+            ])
+        );
+        let text = "A='x # y' # c\n  B = \"a\\\"b\\nc\"\nC=\"l1\r\nl2\"\nnot a pair\nD=\n\
+                    E=v#keep\nexport=1\nbad key=2\nF=last\nF=again";
+        assert_eq!(
+            parse_dotenv(text),
+            kv(&[
+                ("A", "x # y"),
+                ("B", "a\"b\nc"),
+                ("C", "l1\nl2"),
+                ("D", ""),
+                ("E", "v#keep"),
+                ("export", "1"),
+                ("F", "last"),
+                ("F", "again"),
+            ])
+        );
+        // незакрытая кавычка — пара пропускается, следующие строки читаются
+        assert_eq!(parse_dotenv("A=\"open\nB=2\n"), kv(&[("B", "2")]));
+    }
+
+    /// §4.3: `NO_PROXY` — `*`, суффиксы домена, ведущая точка, хост с портом, IP и подсеть; схема
+    /// выбирает ключ, `ALL_PROXY` — запасной.
+    #[test]
+    fn no_proxy_matching() {
+        let proxy = "http://proxy.test:3128";
+        let net = |no: &str| AgentNet {
+            https: Some(proxy.into()),
+            http: Some(proxy.into()),
+            all: None,
+            no_proxy: Some(no.into()),
+        };
+        let via = Some(proxy.to_string());
+        let table: [(&str, &str, Option<String>); 17] = [
+            (
+                ".anthropic.com",
+                "https://api.anthropic.com/v1/messages",
+                None,
+            ),
+            (".anthropic.com", "https://anthropic.com/v1", None),
+            (".anthropic.com", "https://notanthropic.com/v1", via.clone()),
+            (
+                "localhost,127.0.0.1",
+                "https://chatgpt.com/backend-api/codex/responses",
+                via.clone(),
+            ),
+            ("localhost,127.0.0.1", "http://127.0.0.1:4000/v1", None),
+            ("*", "https://chatgpt.com/backend-api/codex", None),
+            ("*", "https://api.anthropic.com/v1", None),
+            ("anthropic.com", "https://api.anthropic.com/v1", None),
+            ("*.kimi.com", "https://api.kimi.com/coding/v1", None),
+            ("api.openai.com:443", "https://api.openai.com/v1", None),
+            (
+                "api.openai.com:8443",
+                "https://api.openai.com/v1",
+                via.clone(),
+            ),
+            ("gw.corp:8443", "https://gw.corp:8443/v1", None),
+            ("10.0.0.0/8", "http://10.1.2.3:4000/v1", None),
+            ("10.0.0.0/8", "http://11.1.2.3:4000/v1", via.clone()),
+            (
+                " API.Anthropic.COM , x.test ",
+                "https://api.anthropic.com/",
+                None,
+            ),
+            ("[::1]", "http://[::1]:4000/v1", None),
+            // адрес IP — без суффиксов
+            ("0.0.1", "http://127.0.0.1/v1", via),
+        ];
+        for (no, url, want) in table {
+            assert_eq!(proxy_for(&net(no), url), want, "NO_PROXY={no:?} {url}");
+        }
+        let n = AgentNet {
+            https: Some("http://s:1".into()),
+            http: None,
+            all: Some("http://a:2".into()),
+            no_proxy: None,
+        };
+        assert_eq!(proxy_for(&n, "https://x.test/"), Some("http://s:1".into()));
+        assert_eq!(proxy_for(&n, "http://x.test/"), Some("http://a:2".into()));
+        assert_eq!(proxy_for(&AgentNet::default(), "https://x.test/"), None);
+    }
+
+    /// §4.3, §12: значение прокси с учётными данными и `NO_PROXY` не попадают в `Debug`.
+    #[test]
+    fn agent_net_debug_hides_values() {
+        let home = tmp("proxy-net-debug");
+        let secret = secret_proxy();
+        let no = ["corp", ".internal"].concat();
+        put(
+            &home.join(".codex").join(".env"),
+            &format!("HTTPS_PROXY={secret}\nNO_PROXY={no}\n"),
+            past(0),
+        );
+        let net = agent_net(Agent::Codex, &home, &[]);
+        assert_eq!(net.https.as_deref(), Some(secret.as_str()));
+        let dbg = format!("{net:?}");
+        assert!(!dbg.contains(&secret) && !dbg.contains(&no), "{dbg}");
+        assert!(
+            dbg.contains("https: задано") && dbg.contains("http: нет"),
+            "{dbg}"
+        );
+    }
+
+    /// §4.3: источники агентов и окружение — по ключу; каталог из `CLAUDE_CONFIG_DIR`,
+    /// `CODEX_HOME`, `KIMI_CODE_HOME`; пустое значение в файле — без прокси, окружение не
+    /// смотрится; верхний регистр сильнее; прочие ключи файла не берутся.
+    #[test]
+    fn agent_net_sources() {
+        let home = tmp("proxy-net-sources");
+        let settings = serde_json::json!({
+            "model": "m",
+            "env": {"https_proxy": "http://c:1", "ANTHROPIC_BASE_URL": "http://gw", "NO_PROXY": 5}
+        });
+        put(
+            &home.join(".claude").join("settings.json"),
+            &format!("\u{feff}{settings}"),
+            past(0),
+        );
+        let e = kv(&[("HTTP_PROXY", "http://e:2"), ("no_proxy", "localhost")]);
+        let net = agent_net(Agent::Claude, &home, &e);
+        assert_eq!(net.https.as_deref(), Some("http://c:1"));
+        assert_eq!(
+            net.http.as_deref(),
+            Some("http://e:2"),
+            "нет в файле — окружение"
+        );
+        assert_eq!(
+            net.no_proxy.as_deref(),
+            Some("localhost"),
+            "не строка — как нет"
+        );
+        assert_eq!(net.all, None);
+        // свой каталог настроек Claude — файл оттуда
+        let cfg = home.join("claude-cfg");
+        put(
+            &cfg.join("settings.json"),
+            r#"{"env":{"ALL_PROXY":"http://cfg:3"}}"#,
+            past(0),
+        );
+        let e = kv(&[("CLAUDE_CONFIG_DIR", cfg.to_str().unwrap())]);
+        assert_eq!(
+            agent_net(Agent::Claude, &home, &e).all.as_deref(),
+            Some("http://cfg:3")
+        );
+        // Codex: CODEX_HOME; пустое HTTPS_PROXY в .env сильнее окружения; оба регистра
+        let codex = home.join("codex-home");
+        put(
+            &codex.join(".env"),
+            "HTTPS_PROXY=\nhttp_proxy=http://low:4\nHTTP_PROXY=http://up:5\n",
+            past(0),
+        );
+        let e = kv(&[
+            ("CODEX_HOME", codex.to_str().unwrap()),
+            ("HTTPS_PROXY", "http://e:6"),
+        ]);
+        let net = agent_net(Agent::Codex, &home, &e);
+        assert_eq!(net.https, None, "пустое значение файла — без прокси");
+        assert_eq!(
+            net.http.as_deref(),
+            Some("http://up:5"),
+            "верхний регистр сильнее"
+        );
+        // Kimi: KIMI_CODE_HOME; нет файла — только окружение
+        let kimi = home.join("kimi-home");
+        put(
+            &kimi.join(".env"),
+            "export ALL_PROXY='http://k:7'\n",
+            past(0),
+        );
+        let e = kv(&[(zam_core::KIMI_HOME_ENV, kimi.to_str().unwrap())]);
+        assert_eq!(
+            agent_net(Agent::Kimi, &home, &e).all.as_deref(),
+            Some("http://k:7")
+        );
+        let e = kv(&[("ALL_PROXY", "http://e:8")]);
+        assert_eq!(
+            agent_net(Agent::Kimi, &home, &e).all.as_deref(),
+            Some("http://e:8")
+        );
+    }
+
+    /// §4.3: агент ureq на пару (агент, прокси): прокси агента, `NO_PROXY` — напрямую, другой агент
+    /// без прокси — напрямую; файл изменён — новый прокси, прежние агенты ureq этого агента
+    /// отброшены; в журнале — признаки без значений.
+    #[test]
+    fn net_cache_agent_per_proxy() {
+        let home = tmp("proxy-net-cache-agents");
+        let dotenv = home.join(".codex").join(".env");
+        put(
+            &dotenv,
+            "HTTPS_PROXY=http://127.0.0.1:1111\nNO_PROXY=.direct.test\n",
+            past(0),
+        );
+        let c = cache(&home, Vec::new());
+        assert_eq!(
+            codex_port(&c, "https://chatgpt.com/backend-api/codex"),
+            Some(1111)
+        );
+        assert_eq!(codex_port(&c, "https://gw.direct.test/v1"), None);
+        let claude = c
+            .agent_for(Agent::Claude, "https://api.anthropic.com/v1")
+            .unwrap();
+        assert_eq!(proxy_port(&claude), None);
+        assert_eq!(c.state.lock().unwrap().agents.len(), 3);
+        put(&dotenv, "HTTPS_PROXY=http://127.0.0.1:22222\n", past(10));
+        assert_eq!(
+            codex_port(&c, "https://chatgpt.com/backend-api/codex"),
+            Some(22222)
+        );
+        let st = c.state.lock().unwrap();
+        assert!(
+            !st.agents
+                .keys()
+                .any(|(a, p)| *a == "codex" && p.as_deref() == Some("http://127.0.0.1:1111")),
+            "прежний прокси Codex отброшен"
+        );
+        assert!(st.agents.keys().any(|(a, _)| *a == "claude-code"));
+        drop(st);
+        let log = log_of(&home);
+        assert!(
+            log.contains("прокси codex: AgentNet { https: задано"),
+            "{log}"
+        );
+        assert!(!log.contains("1111") && !log.contains("22222"), "{log}");
+    }
+
+    /// Рецензия задачи 2, M3: запись той же длины под тем же временем изменения замечается, пока
+    /// файл не устоялся (время изменения позже чтения минус запас); устоявшийся файл без смены
+    /// отметки не перечитывается.
+    #[test]
+    fn net_cache_rereads_same_length_rewrite() {
+        let home = tmp("proxy-net-cache-m3");
+        let dotenv = home.join(".codex").join(".env");
+        let fresh = SystemTime::now() + Duration::from_secs(3600);
+        put(&dotenv, "HTTPS_PROXY=http://127.0.0.1:1111\n", fresh);
+        let c = cache(&home, Vec::new());
+        assert_eq!(codex_port(&c, "https://chatgpt.com/x"), Some(1111));
+        put(&dotenv, "HTTPS_PROXY=http://127.0.0.1:2222\n", fresh);
+        assert_eq!(
+            codex_port(&c, "https://chatgpt.com/x"),
+            Some(2222),
+            "та же отметка, файл не устоялся — перечитан"
+        );
+        put(&dotenv, "HTTPS_PROXY=http://127.0.0.1:3333\n", past(0));
+        assert_eq!(codex_port(&c, "https://chatgpt.com/x"), Some(3333));
+        put(&dotenv, "HTTPS_PROXY=http://127.0.0.1:4444\n", past(0));
+        assert_eq!(
+            codex_port(&c, "https://chatgpt.com/x"),
+            Some(3333),
+            "устоявшийся файл под той же отметкой — из кэша"
+        );
+    }
+
+    /// Рецензия задачи 2 (перенос в задачу 3): файл не читается — прежние значения из файла, сбой в
+    /// журнале один раз и без значений; файл исправлен — новые значения со следующего запроса.
+    #[test]
+    fn net_cache_keeps_good_on_read_failure() {
+        let home = tmp("proxy-net-cache-good");
+        let dotenv = home.join(".codex").join(".env");
+        put(&dotenv, "HTTPS_PROXY=http://127.0.0.1:1111\n", past(0));
+        let c = cache(&home, kv(&[("HTTPS_PROXY", "http://127.0.0.1:3333")]));
+        assert_eq!(codex_port(&c, "https://chatgpt.com/x"), Some(1111));
+        // каталог на месте файла: файл есть, но не читается
+        std::fs::remove_file(&dotenv).unwrap();
+        std::fs::create_dir(&dotenv).unwrap();
+        for _ in 0..3 {
+            assert_eq!(codex_port(&c, "https://chatgpt.com/x"), Some(1111));
+        }
+        let log = log_of(&home);
+        assert_eq!(log.matches("не читается").count(), 1, "{log}");
+        assert!(log.contains("по прежнему содержимому файла"), "{log}");
+        std::fs::remove_dir(&dotenv).unwrap();
+        put(&dotenv, "HTTPS_PROXY=http://127.0.0.1:2222\n", past(1));
+        assert_eq!(codex_port(&c, "https://chatgpt.com/x"), Some(2222));
+        let log = log_of(&home);
+        assert!(log.contains(".env снова читается"), "{log}");
+        assert!(!log.contains("1111") && !log.contains("3333"), "{log}");
+    }
+
+    /// Решение контроллера M9.1 (задача 3): файл не разбирается с запуска — прокси только из
+    /// окружения, как без файла, а не отказ; сбой в журнале один раз и без содержимого файла; нет
+    /// файла — не сбой.
+    #[test]
+    fn net_cache_failure_without_good_uses_env() {
+        let home = tmp("proxy-net-cache-bad");
+        let settings = home.join(".claude").join("settings.json");
+        let secret = secret_proxy();
+        put(
+            &settings,
+            &format!("{{\"env\": {{\"HTTPS_PROXY\": \"{secret}"),
+            past(0),
+        );
+        let c = cache(&home, kv(&[("HTTPS_PROXY", "http://127.0.0.1:3333")]));
+        let url = "https://api.anthropic.com/v1/messages";
+        for _ in 0..2 {
+            let a = c.agent_for(Agent::Claude, url).unwrap();
+            assert_eq!(proxy_port(&a), Some(3333));
+        }
+        let log = log_of(&home);
+        assert_eq!(
+            log.matches("из окружения посредника, как без файла")
+                .count(),
+            1,
+            "{log}"
+        );
+        assert!(
+            log.contains("settings.json не читается (JSON оборван"),
+            "{log}"
+        );
+        assert!(!log.contains(&secret), "{log}");
+        std::fs::remove_file(&settings).unwrap();
+        let a = c.agent_for(Agent::Claude, url).unwrap();
+        assert_eq!(proxy_port(&a), Some(3333));
+        assert_eq!(log_of(&home).matches("не читается").count(), 1);
+    }
+
+    /// Модуль: SOCKS и неразбираемый адрес прокси — отказ без значения, а не прямой путь; в
+    /// журнале — строка на прокси, не на запрос.
+    #[test]
+    fn net_cache_refuses_unsupported_proxy() {
+        let home = tmp("proxy-net-cache-socks");
+        let dotenv = home.join(".codex").join(".env");
+        let socks = ["socks5://", "us", "er:pa", "ss@h:1080"].concat();
+        put(&dotenv, &format!("ALL_PROXY={socks}\n"), past(0));
+        let c = cache(&home, Vec::new());
+        for _ in 0..2 {
+            let e = c
+                .agent_for(Agent::Codex, "https://chatgpt.com/x")
+                .unwrap_err();
+            assert!(e.why.contains("SOCKS") && !e.why.contains(&socks), "{e}");
+        }
+        put(&dotenv, "ALL_PROXY=ftp://h:21\n", past(1));
+        let e = c
+            .agent_for(Agent::Codex, "https://chatgpt.com/x")
+            .unwrap_err();
+        assert!(e.why.contains("не разбирается"), "{e}");
+        let log = log_of(&home);
+        assert_eq!(log.matches("SOCKS").count(), 1, "{log}");
+        assert!(!log.contains(&socks) && !log.contains("ftp://"), "{log}");
+    }
+}

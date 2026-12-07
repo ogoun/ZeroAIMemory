@@ -23,6 +23,7 @@
 //!   - Сбой пишется в журнал посредника один раз, пока не сменится его вид; восстановление —
 //!     строкой «agents.json снова читается».
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::SystemTime;
 
@@ -141,28 +142,29 @@ fn load(p: &ProxyPaths) -> Result<Option<AgentsFile>, AgentsError> {
         Err(e) => return Err(why(format!("{:?}", e.kind()))),
     };
     let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
-    serde_json::from_slice(bytes).map(Some).map_err(|e| {
-        // текст ошибки serde_json может цитировать значения файла — только вид и место
-        let kind = match e.classify() {
-            Category::Eof => "JSON оборван",
-            Category::Syntax => "не JSON",
-            Category::Data => "не тот формат",
-            Category::Io => "чтение",
-        };
-        why(format!(
-            "{kind}: строка {}, столбец {}",
-            e.line(),
-            e.column()
-        ))
-    })
+    serde_json::from_slice(bytes)
+        .map(Some)
+        .map_err(|e| why(json_why(&e)))
+}
+
+/// Вид и место ошибки разбора JSON без текста файла: текст ошибки serde_json может цитировать
+/// значения файла (здесь и у настроек агентов, [`super::net`]).
+pub(super) fn json_why(e: &serde_json::Error) -> String {
+    let kind = match e.classify() {
+        Category::Eof => "JSON оборван",
+        Category::Syntax => "не JSON",
+        Category::Data => "не тот формат",
+        Category::Io => "чтение",
+    };
+    format!("{kind}: строка {}, столбец {}", e.line(), e.column())
 }
 
 /// Отметка файла: время изменения и размер; нет файла — `None`.
-type Stamp = Option<(Option<SystemTime>, u64)>;
+pub(super) type Stamp = Option<(Option<SystemTime>, u64)>;
 
-/// Отметка `agents.json`; не определить (сбой, кроме «нет файла») — `None`: читать заново.
-fn stamp(p: &ProxyPaths) -> Option<Stamp> {
-    match std::fs::metadata(p.agents()) {
+/// Отметка файла `path`; не определить (сбой, кроме «нет файла») — `None`: читать заново.
+pub(super) fn file_stamp(path: &Path) -> Option<Stamp> {
+    match std::fs::metadata(path) {
         Ok(m) => Some(Some((m.modified().ok(), m.len()))),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(None),
         Err(_) => None,
@@ -194,7 +196,7 @@ impl AgentsCache {
     /// [`AgentsError`].
     pub fn get(&self, p: &ProxyPaths) -> Result<Arc<AgentsFile>, AgentsError> {
         // отметка — до чтения: файл, изменённый во время чтения, перечитается следующим запросом
-        let stamp = stamp(p);
+        let stamp = file_stamp(&p.agents());
         let mut st = self.cur.lock().unwrap_or_else(PoisonError::into_inner);
         if let (Some(now), Some((was, af))) = (&stamp, &st.last)
             && now == was

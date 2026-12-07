@@ -1,15 +1,17 @@
 //! Передача вверх посредника памяти (M9.1 §7.1, §7.2, §10.1; задача 2): побайтная передача SSE,
 //! сжатых ответов и тел запросов, фильтр hop-by-hop, 426, 403 для чужого хоста Kimi, 502 при
 //! нечитаемом `agents.json`, обрыв клиента посреди потока (Review Focus 1), добавка ко времени
-//! первого байта (П3).
+//! первого байта (П3). Прокси агента (§4.3; задача 3): прокси из `.env` Codex и `env` настроек
+//! Claude Code — через подставной HTTP-прокси ([`fake_proxy`]).
 //!
 //! Посредник — процесс `zam proxy serve` ([`common::proxy`]), вышестоящий API — заглушка в
 //! процессе теста ([`common::upstream`]). `agents.json` песочницы направляет `upstream` Claude и
 //! Codex и хост Kimi [`KIMI_HOST`] на адрес заглушки.
 mod common;
 
-use std::io::{BufReader, Read, Write};
-use std::net::TcpStream;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use common::proxy::{IO_WAIT, Proxy, header, read_body, read_chunk, read_head, write_agents};
@@ -592,4 +594,188 @@ fn proxy_ttfb_overhead() {
         p50 <= d50 + Duration::from_millis(50),
         "медиана через посредник {p50:?} > прямо {d50:?} + 50 мс"
     );
+}
+
+/// Строки заголовков запросов к подставному прокси по порядку (у туннеля — только запрос
+/// `CONNECT`, байты внутри туннеля сюда не попадают).
+type ProxyLines = Arc<Mutex<Vec<String>>>;
+
+/// Подставной HTTP-прокси агента в фоновом потоке: порт и строки принятых запросов. `CONNECT` при
+/// `tunnel` — ответ 200 и туннель к цели (байты в обе стороны до закрытия); иначе и на прочие
+/// запросы — 502 и закрытие.
+fn fake_proxy(tunnel: bool) -> (u16, ProxyLines) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let lines = ProxyLines::default();
+    let l2 = Arc::clone(&lines);
+    std::thread::spawn(move || {
+        for conn in l.incoming() {
+            let Ok(conn) = conn else { break };
+            let lines = Arc::clone(&l2);
+            std::thread::spawn(move || proxy_conn(conn, tunnel, &lines));
+        }
+    });
+    (port, lines)
+}
+
+/// Соединение с подставным прокси ([`fake_proxy`]).
+fn proxy_conn(conn: TcpStream, tunnel: bool, lines: &Mutex<Vec<String>>) {
+    let _ = conn.set_read_timeout(Some(IO_WAIT));
+    let mut r = BufReader::new(conn.try_clone().unwrap());
+    let mut head = Vec::new();
+    loop {
+        let mut line = String::new();
+        match r.read_line(&mut line) {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {}
+        }
+        let line = line.trim_end().to_string();
+        if line.is_empty() {
+            break;
+        }
+        head.push(line);
+    }
+    lines.lock().unwrap().extend(head.iter().cloned());
+    let target = head
+        .first()
+        .and_then(|l| l.strip_prefix("CONNECT "))
+        .and_then(|l| l.split(' ').next());
+    let up = match target {
+        Some(t) if tunnel => TcpStream::connect(t).ok(),
+        _ => None,
+    };
+    let mut w = conn;
+    let Some(up) = up else {
+        let _ = w.write_all(
+            b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        let _ = w.shutdown(Shutdown::Write);
+        return;
+    };
+    if w.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+        .is_err()
+    {
+        return;
+    }
+    let mut up_r = up.try_clone().unwrap();
+    let mut down_w = w.try_clone().unwrap();
+    let down = std::thread::spawn(move || {
+        let _ = std::io::copy(&mut up_r, &mut down_w);
+        let _ = down_w.shutdown(Shutdown::Write);
+    });
+    let mut up_w = up;
+    let _ = std::io::copy(&mut r, &mut up_w);
+    let _ = up_w.shutdown(Shutdown::Write);
+    let _ = down.join();
+}
+
+/// §4.3: прокси из `.env` Codex (BOM, `export`, кавычки, CRLF) — запрос к `http://`-заглушке идёт
+/// через него: прокси получил `CONNECT` к адресу заглушки с учётными данными из адреса прокси,
+/// заглушка — сам запрос, клиент — её ответ. ureq 3 ходит через HTTP-прокси туннелем `CONNECT` и к
+/// `http://` (абсолютной формы запроса у него нет) **[решение исполнителя M9.1: проверка — по
+/// `CONNECT`]**. Значение прокси не попадает в журнал посредника.
+#[test]
+fn proxy_uses_agent_http_proxy() {
+    let (base, seen) = upstream(vec![ok_json(br#"{"ok":true}"#)]);
+    let (proxy_port, lines) = fake_proxy(true);
+    let home = common::sandbox("proxy-forward", "agent-http-proxy");
+    write_agents(
+        &home,
+        &json!({"v": 1, "agents": {"codex": {"enabled": true, "upstream": base}}}),
+    );
+    // учётные данные прокси — склейкой во время выполнения
+    let user_pass = ["zam-", "user:", "pa", "ss-1"].concat();
+    let proxy_url = format!("http://{user_pass}@127.0.0.1:{proxy_port}");
+    let codex = home.join(".codex");
+    std::fs::create_dir_all(&codex).unwrap();
+    std::fs::write(
+        codex.join(".env"),
+        format!("\u{feff}# прокси Codex\r\nexport HTTP_PROXY=\"{proxy_url}\"\r\n"),
+    )
+    .unwrap();
+    let p = Proxy::start(home, &[]);
+    let key = p.key();
+    let r = send(
+        p.port,
+        &format!("POST /k/{key}/codex/v1/responses HTTP/1.1"),
+        b"{}",
+    );
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(r.body, br#"{"ok":true}"#);
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].path, "/responses");
+    let lines = lines.lock().unwrap();
+    let authority = base.strip_prefix("http://").unwrap();
+    assert_eq!(
+        lines.first().map(String::as_str),
+        Some(format!("CONNECT {authority} HTTP/1.1").as_str()),
+        "{lines:?}"
+    );
+    assert!(
+        lines.iter().any(|l| l
+            .to_ascii_lowercase()
+            .starts_with("proxy-authorization: basic ")),
+        "учётные данные из адреса прокси: {lines:?}"
+    );
+    let log = log_with(&p, "/k/***/codex/v1/responses");
+    assert!(log.contains("через прокси агента"), "{log}");
+    assert!(
+        !log.contains(&user_pass) && !log.contains(&proxy_url),
+        "{log}"
+    );
+}
+
+/// §4.3, §10.1: прокси из `env` настроек Claude Code (ключ в нижнем регистре; `NO_PROXY` с
+/// добавкой `enable` петлю не затрагивает) и вышестоящий `https://upstream.invalid` — прокси
+/// получил `CONNECT upstream.invalid:443` (имя разрешает прокси, не посредник), ответил 502 —
+/// клиент получил 502 посредника; `Authorization` клиента до прокси не дошёл (он — внутри
+/// туннеля) и не попал в журнал.
+#[test]
+fn proxy_connect_via_agent_proxy() {
+    let (proxy_port, lines) = fake_proxy(false);
+    let home = common::sandbox("proxy-forward", "agent-connect");
+    write_agents(
+        &home,
+        &json!({
+            "v": 1,
+            "agents": {"claude-code": {"enabled": true, "upstream": "https://upstream.invalid"}}
+        }),
+    );
+    let claude = home.join(".claude");
+    std::fs::create_dir_all(&claude).unwrap();
+    let settings = json!({
+        "env": {
+            "https_proxy": format!("http://127.0.0.1:{proxy_port}"),
+            "NO_PROXY": "127.0.0.1,localhost",
+        }
+    });
+    std::fs::write(claude.join("settings.json"), settings.to_string()).unwrap();
+    let p = Proxy::start(home, &[]);
+    let key = p.key();
+    let auth = ["Bearer ", "sk-ant-", "fake-", "4242"].concat();
+    let r = send(
+        p.port,
+        &format!("POST /k/{key}/claude/v1/messages HTTP/1.1\r\nAuthorization: {auth}"),
+        b"{}",
+    );
+    assert_eq!(r.status, 502, "{}", r.text());
+    let body: Value = serde_json::from_slice(&r.body).unwrap();
+    assert_eq!(body["zam"], "proxy", "{body}");
+    assert_eq!(body["error"], "upstream", "{body}");
+    let lines = lines.lock().unwrap();
+    assert_eq!(
+        lines.first().map(String::as_str),
+        Some("CONNECT upstream.invalid:443 HTTP/1.1"),
+        "{lines:?}"
+    );
+    assert!(
+        !lines
+            .iter()
+            .any(|l| l.to_ascii_lowercase().starts_with("authorization:") || l.contains(&auth)),
+        "Authorization у прокси: {lines:?}"
+    );
+    let log = log_with(&p, "/k/***/claude/v1/messages: 502");
+    assert!(log.contains("прокси агента"), "{log}");
+    assert!(!log.contains(&auth) && !log.contains(&key), "{log}");
 }

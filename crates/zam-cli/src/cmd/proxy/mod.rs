@@ -5,7 +5,7 @@
 //!   HTTP/1.1 и ответы; [`listen`] — приём на `127.0.0.1`, пределы, keep-alive, закрытие приёма,
 //!   маршруты агентов; [`control`] — ключ установки, `run.json`, `/_zam/*`; [`route`] — путь →
 //!   агент и вышестоящий адрес; [`agents_file`] — `agents.json`; [`upstream`] — передача к API
-//!   модели потоком; [`log`] — журнал.
+//!   модели потоком; [`net`] — прокси агентов и `NO_PROXY`; [`log`] — журнал.
 //! - Посредник работает на потоках, без tokio: холодный старт остальных команд `zam` не меняется.
 //! - Порт — `[proxy] port` в `~/.zeroaimemory/config.toml` ([`crate::locate::home_proxy_port`],
 //!   7811), флаг `--port` сильнее.
@@ -17,6 +17,7 @@ pub mod control;
 pub mod http;
 pub mod listen;
 pub mod log;
+pub mod net;
 pub mod paths;
 pub mod route;
 pub mod upstream;

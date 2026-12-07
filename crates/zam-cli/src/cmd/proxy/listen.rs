@@ -10,7 +10,8 @@
 //!   соединения при выходе.
 //! - Запрос: заголовки и тело ([`super::http`]), затем `/_zam/*` — [`super::control`], прочее —
 //!   [`Handler`]: маршруты агентов ([`AgentRoutes`]) — 403, 404, 426, 502 (`agents.json` не
-//!   читается) или передача вверх ([`super::upstream`]).
+//!   читается, прокси агента не HTTP(S)) или передача вверх ([`super::upstream`]) через прокси
+//!   агента ([`super::net`]) или напрямую.
 //! - **Закрытие приёма** (`/_zam/drain`, [`ServeHandle::drain`]): поток приёма будится
 //!   соединением к себе, закрывает слушающий сокет и отпускает `serve.lock` — новый `serve`
 //!   занимает порт сразу (§9.5); в stdout — строка `drained`. Открытые соединения дообслуживают
@@ -29,7 +30,7 @@
 use std::fs::File;
 use std::io::{BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
@@ -39,6 +40,7 @@ use super::agents_file::AgentsCache;
 use super::control::{self, RunInfo, Stats, VERSION, bump, write_run};
 use super::http::{self, BODY_MAX, HttpError, ReqHead, error_json};
 use super::log::log;
+use super::net::{self, NetCache};
 use super::paths::{ProxyPaths, try_lock_file};
 use super::route::{self, Route, RouteError};
 use super::upstream::{self, NullTap};
@@ -95,25 +97,28 @@ pub(crate) trait Handler: Send + Sync {
     ) -> std::io::Result<bool>;
 }
 
-/// Маршруты агентов (§7.1, §7.2): путь → агент и вышестоящий адрес ([`route`]); неверный ключ и
-/// хост Kimi не из `agents.json` — 403, неизвестный префикс — 404, WebSocket — 426, `agents.json`
-/// не читается и прежнего содержимого нет ([`AgentsCache`]) — 502; иначе передача вверх
-/// ([`upstream::forward`]) с отводом [`NullTap`] (разбор копии — задача 4). Строка журнала на
-/// запрос — агент, метод, маска пути, статус, время; без значений заголовков и тел.
+/// Маршруты агентов (§7.1, §7.2, §4.3): путь → агент и вышестоящий адрес ([`route`]); неверный
+/// ключ и хост Kimi не из `agents.json` — 403, неизвестный префикс — 404, WebSocket — 426,
+/// `agents.json` не читается и прежнего содержимого нет ([`AgentsCache`]) — 502, прокси агента не
+/// HTTP(S) ([`NetCache`]) — 502; иначе передача вверх ([`upstream::forward`]) через прокси агента
+/// или напрямую с отводом [`NullTap`] (разбор копии — задача 4). Строка журнала на запрос — агент,
+/// метод, маска пути, статус, время, признак прокси; без значений заголовков, тел и прокси.
 struct AgentRoutes {
     key: String,
     paths: ProxyPaths,
     agents: AgentsCache,
-    upstream: ureq::Agent,
+    net: NetCache,
 }
 
 impl AgentRoutes {
-    fn new(key: &str, paths: &ProxyPaths) -> AgentRoutes {
+    /// Маршруты с ключом установки `key`; прокси агентов — от домашнего каталога `home` и
+    /// окружения посредника.
+    fn new(key: &str, paths: &ProxyPaths, home: &Path) -> AgentRoutes {
         AgentRoutes {
             key: key.to_string(),
             paths: paths.clone(),
             agents: AgentsCache::default(),
-            upstream: upstream::upstream_agent(None),
+            net: NetCache::new(home, net::process_env(), paths),
         }
     }
 }
@@ -172,15 +177,14 @@ impl Handler for AgentRoutes {
                 return deny(out, e.status(), "forbidden", msg);
             }
         };
-        let fw = upstream::forward(
-            &self.upstream,
-            &format!("{base}{rest}"),
-            &head,
-            &body,
-            out,
-            &mut NullTap,
-            !keep,
-        )?;
+        let url = format!("{base}{rest}");
+        let ua = match self.net.agent_for(agent, &url) {
+            Ok(a) => a,
+            // прокси агента не годится — не в обход него (net.rs)
+            Err(e) => return deny(out, 502, "agent_proxy", &e.to_string()),
+        };
+        let via_proxy = ua.config().proxy().is_some();
+        let fw = upstream::forward(&ua, &url, &head, &body, out, &mut NullTap, !keep)?;
         let mut line = format!(
             "{} {} {}: {}, первый байт {} мс, всего {} мс",
             agent.name(),
@@ -190,6 +194,9 @@ impl Handler for AgentRoutes {
             fw.ttfb_ms,
             fw.total_ms
         );
+        if via_proxy {
+            line.push_str(", через прокси агента");
+        }
         if let Some(e) = &fw.upstream_error {
             line.push_str(&format!(", ответ посредника ({e})"));
         }
@@ -206,12 +213,7 @@ pub struct ServeOpts {
     /// Адрес приёма: `127.0.0.1:<порт>` (порт 0 — любой свободный).
     pub bind: SocketAddr,
     pub paths: ProxyPaths,
-    /// Домашний каталог пользователя.
-    #[expect(
-        dead_code,
-        reason = "потребитель — задачи 3, 6 и 8: прокси агентов, регистрации и сервер zam по \
-                  домашнему каталогу"
-    )]
+    /// Домашний каталог пользователя: источники прокси агентов ([`NetCache`]).
     pub home: PathBuf,
     /// Строки `ready <порт>` и `drained` в stdout (их читает надзиратель).
     pub announce: bool,
@@ -370,7 +372,7 @@ pub fn start(opts: ServeOpts) -> Result<ServeHandle, CliError> {
     let addr = listener
         .local_addr()
         .map_err(|e| CliError::config(format!("адрес приёма посредника: {e}")))?;
-    let handler = Box::new(AgentRoutes::new(&key, &paths));
+    let handler = Box::new(AgentRoutes::new(&key, &paths, &opts.home));
     let shared = Arc::new(Shared {
         stats: Stats::default(),
         key,
