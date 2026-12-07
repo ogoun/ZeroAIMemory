@@ -336,7 +336,7 @@ pub fn to_record(projects: &Projects, out: PipelineOut) -> Record {
 /// регистраций (раз в час), запись — в поток записи `tx`.
 pub fn sink(
     paths: ProxyPaths,
-    projects: Projects,
+    projects: Arc<Projects>,
     tx: Sender<Record>,
 ) -> Box<dyn FnMut(PipelineOut) + Send> {
     let mut stopped = false;
@@ -410,6 +410,37 @@ fn connect_root(
         client,
         solution: ctx.solution.map(|s| s.id),
     })
+}
+
+/// Адреса `a` и `b` — один сервер: равны после [`normalize_url`] (хвостовой `/`, регистр схемы и
+/// хоста).
+pub fn same_server(a: &str, b: &str) -> bool {
+    normalize_url(a) == normalize_url(b)
+}
+
+/// Клиент сервера zam сессии с регистрацией `reg` и GUID её решения — тем же путём, что запись
+/// (решение контроллера M9.1; читатель — [`super::settings::ModeSource`]): сервер и токен —
+/// настройками корня регистрации ([`connect_root`]: без `ZAM_URL` окружения `env`, пара
+/// окружения — только для своего адреса); сервер сессии (`server` регистрации) не равен
+/// найденному — отказ, как у записи; к серверу — напрямую, без повторов. Решение — регистрации,
+/// нет его там — `solution.toml` корня. Сбой — текст для журнала без значений в кавычках.
+pub fn session_client(
+    reg: &Registration,
+    env: &[(String, String)],
+    home: &Path,
+) -> Result<(Client, Option<String>), String> {
+    let want = reg.server.as_deref();
+    let t = connect_root(Path::new(&reg.root), want, env, home).map_err(|e| clean(&e))?;
+    if let Some(w) = want
+        && !same_server(w, t.client.base())
+    {
+        return Err(format!(
+            "сервер сессии {} — не сервер настроек {}",
+            clean(w),
+            t.client.base()
+        ));
+    }
+    Ok((t.client, reg.solution.clone().or(t.solution)))
 }
 
 /// Запустить поток записи (модуль): записи — в возвращённую очередь; поток выходит, когда все её
@@ -939,7 +970,7 @@ impl Recorder {
         };
         let base = target.client.base().to_string();
         if let Some(want) = want.filter(|_| check)
-            && normalize_url(want) != normalize_url(&base)
+            && !same_server(want, &base)
         {
             if self.mismatch.insert(key) {
                 log(
@@ -1546,7 +1577,7 @@ fn detail_of(e: &CliError) -> String {
 
 /// Текст сбоя для журнала и `last_error`: значения в кавычках («…», "…", `…`) скрыты, секреты
 /// замаскированы, переводы строк — пробелы, не длиннее [`DETAIL_MAX`] символов.
-fn clean(s: &str) -> String {
+pub(super) fn clean(s: &str) -> String {
     let mut hidden = String::with_capacity(s.len());
     let mut close: Option<char> = None;
     for c in s.chars() {

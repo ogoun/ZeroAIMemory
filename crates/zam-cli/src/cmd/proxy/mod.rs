@@ -11,12 +11,14 @@
 //! - [`pipeline`] — поток разбора шагов после передачи: [`history`] — дельта истории, [`step`] —
 //!   шаг сессии с маскировкой и пределами, [`state`] — состояние сессии на диске.
 //! - [`project`] — регистрации сессий (пишет хук `session-start`, читает посредник); [`record`] —
-//!   запись шагов и расхода на сервер zam со спулом на диске ([`spool`]).
+//!   запись шагов и расхода на сервер zam со спулом на диске ([`spool`]); [`settings`] — режим
+//!   контекста проекта (смена на границе хода) и `zam proxy mode`.
 //! - Посредник работает на потоках, без tokio: холодный старт остальных команд `zam` не меняется.
 //! - Порт — `[proxy] port` в `~/.zeroaimemory/config.toml` ([`crate::locate::home_proxy_port`],
 //!   7811), флаг `--port` сильнее.
 //! - Коды выхода `zam proxy serve`: 0 — приём закрыт (`/_zam/drain`) и соединения дообслужены;
 //!   1 — порт занят или не читаются настройки; 4 — посредник уже запущен (`serve.lock`).
+//!   `zam proxy mode` — коды команд сервера; 3 — менять режим может только человек (WebUI).
 //!   Остальные подкоманды появятся в следующих задачах M9.1, пока — код 6 «ещё не реализовано».
 pub mod agents_file;
 pub mod classify;
@@ -32,6 +34,7 @@ pub mod pipeline;
 pub mod project;
 pub mod record;
 pub mod route;
+pub mod settings;
 pub mod spool;
 pub mod state;
 pub mod step;
@@ -42,7 +45,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 
 use clap::Subcommand;
 
-use super::home_dir;
+use super::{Common, home_dir};
 use crate::client::CliError;
 
 /// Подкоманды `zam proxy`.
@@ -85,13 +88,15 @@ pub enum ProxyCmd {
         #[arg(value_enum)]
         agent: Option<AgentArg>,
     },
-    /// Режимы контекста проекта текущего каталога; с агентом и режимом — сменить (этап 1:
-    /// normal)
+    /// Режимы контекста проекта текущего каталога; с агентом и режимом — сменить замену агента
+    /// (этап 1: normal; менять может только человек — токену сервер отвечает 403)
     Mode {
-        /// Агент: claude-code, codex, kimi-code
+        /// Агент: claude-code (claude), codex, kimi-code (kimi)
         agent: Option<String>,
-        /// Режим: normal
+        /// Режим: normal (limit и memory — с этапа 2)
         mode: Option<String>,
+        #[command(flatten)]
+        common: Common,
     },
 }
 
@@ -115,15 +120,19 @@ pub fn run(c: ProxyCmd) -> Result<(), CliError> {
             port,
             supervisor_pid,
         } => serve(port, supervisor_pid),
-        // подкоманды следующих задач M9.1 (9 — enable, disable; 8 — mode; 10 — run;
-        // 11 — stop, restart, status)
+        ProxyCmd::Mode {
+            agent,
+            mode,
+            common,
+        } => settings::run_mode(agent, mode, &common),
+        // подкоманды следующих задач M9.1 (9 — enable, disable; 10 — run; 11 — stop, restart,
+        // status)
         ProxyCmd::Run { .. }
         | ProxyCmd::Stop
         | ProxyCmd::Restart
         | ProxyCmd::Status { .. }
         | ProxyCmd::Enable { .. }
-        | ProxyCmd::Disable { .. }
-        | ProxyCmd::Mode { .. } => Err(CliError::input("ещё не реализовано")),
+        | ProxyCmd::Disable { .. } => Err(CliError::input("ещё не реализовано")),
     }
 }
 

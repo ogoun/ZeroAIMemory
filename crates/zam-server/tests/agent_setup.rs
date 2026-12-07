@@ -1987,6 +1987,8 @@ async fn agent_setup_migration_prompt() {
             "install",
             "lang",
             "mcp_json",
+            // M9.1 §6.1: умолчание посредника памяти администратора
+            "proxy",
             "solution",
             "solution_toml",
             "template_custom",

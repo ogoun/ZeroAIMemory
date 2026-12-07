@@ -25,6 +25,7 @@ pub mod nodes;
 pub mod opened;
 pub mod previews;
 pub mod proposals;
+pub mod proxy_settings;
 pub mod proxy_steps;
 pub mod purge;
 pub mod questions;
@@ -61,7 +62,7 @@ use axum::extract::Query;
 use axum::extract::rejection::{BytesRejection, QueryRejection};
 use axum::http::StatusCode;
 use axum::middleware::from_fn_with_state;
-use axum::routing::{delete, get, patch, post};
+use axum::routing::{delete, get, patch, post, put};
 use serde::de::DeserializeOwned;
 use zam_core::Id;
 
@@ -362,6 +363,9 @@ fn service_routes(cfg: &ServerConfig) -> Router<AppState> {
             "/api/v1/solutions/{guid}/access/{user}/revoke",
             post(solutions::revoke),
         )
+        // режим контекста проекта посредника памяти (M9.1 §6.1): выбор пользователя — правит
+        // человек в WebUI, читает любой токен с доступом к решению
+        .route("/api/v1/solutions/{guid}/proxy", put(proxy_settings::put))
         .route("/api/v1/nodes/by-path", get(nodes::read::by_path))
         // экспорт заметки в .md и .pdf (M8.6 §4): чтение, не запись памяти; `/notes/{id}/export` —
         // синоним пути из контракта спецификации
@@ -459,6 +463,7 @@ fn service_routes(cfg: &ServerConfig) -> Router<AppState> {
             get(proxy_steps::usage).post(proxy_steps::add_usage),
         )
         .route("/api/v1/usage/quota", get(proxy_steps::quota))
+        .route("/api/v1/proxy/settings", get(proxy_settings::get))
         .route("/api/v1/agent-setup", get(agent_setup::setup))
         .route("/api/v1/agent-guide", get(agent_setup::guide))
         .route(

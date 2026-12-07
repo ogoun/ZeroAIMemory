@@ -5325,6 +5325,16 @@ pub(crate) async fn recall_with(
         out["hooks"] = hooks.to_json();
         // M8.4 §3: препроцессинг пользователя для хука `prompt` (кэш `hooks.json`)
         out["hooks"]["preprocess"] = deep::hooks_json(&st, user, &flags).await;
+        // M9.1 §5.1, §6.1: режимы проекта посредника памяти — в регистрацию сессии (решение тела
+        // проверено выше); сбой чтения — поля нет
+        if let Some(g) = req
+            .solution
+            .as_deref()
+            .and_then(|g| g.trim().parse::<zam_core::SolutionGuid>().ok())
+            && let Some(v) = super::proxy_settings::hooks_json(&st, user, &g).await
+        {
+            out["hooks"]["proxy"] = v;
+        }
         // режим идей владельца базы решения (M7.6 §9.3 п. 6): уже прочитан — тот же, иначе
         // одним чтением (своё решение — без чтения)
         let mode = if ideas_on || plan_on {

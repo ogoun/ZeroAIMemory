@@ -21,6 +21,11 @@
 //!   ([`SessionState`]) читается и пишется на каждый шаг. Запрос без id сессии — шаг без
 //!   содержимого из временного состояния, `session_hex` пустой (получатель запишет только расход)
 //!   **[решение исполнителя M9.1]**.
+//! - **Режим проекта** ([`super::settings`], M9.1 §6.2) — только на границе хода
+//!   ([`super::step::new_turn`]): лишь у запроса, который открывает ход, поток спрашивает режимы
+//!   проекта ([`ModesFn`]: регистрация, `GET /proxy/settings` с кэшем) и выбирает режим
+//!   ([`mode_at_turn`]); посреди хода и у субагентов — режим сессии. Режим вне
+//!   [`zam_core::proxy::AVAILABLE`] — «Обычный» и одна строка в журнал на сессию.
 //! - Сбой разбора одного задания (паника) не останавливает поток: строка в журнал, дальше.
 //! - Получатель итогов — [`super::record::sink`]: строка формы шага ([`step_line`]: номер,
 //!   класс, статус, признаки, без текстов) в `proxy.log` и запись шага или расхода на сервер.
@@ -30,15 +35,16 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 
 use serde_json::Value;
-use zam_core::proxy::{ProxyMode, Step};
+use zam_core::proxy::{ProjectModes, Step};
 
 use super::classify::{ReqInfo, classify_body};
 use super::decode;
 use super::history::{Delta, branch_key, delta, history_items};
 use super::log::log;
 use super::paths::{ProxyPaths, hex16};
+use super::settings::{ModesFn, mode_at_turn, unsupported_line};
 use super::state::SessionState;
-use super::step::{build_step, is_content};
+use super::step::{build_step, is_content, new_turn};
 use super::tap::TapResult;
 use crate::cmd::hook::Agent;
 
@@ -136,10 +142,12 @@ impl PipelineTx {
     }
 }
 
-/// Запустить поток разбора (модуль): итоги — получателю `sink`. Поток завершается, когда очередь
-/// закрыта (все [`PipelineTx`] удалены) и разобрана.
+/// Запустить поток разбора (модуль): режимы проекта на границе хода — от `modes`, итоги —
+/// получателю `sink`. Поток завершается, когда очередь закрыта (все [`PipelineTx`] удалены) и
+/// разобрана.
 pub fn spawn_pipeline(
     paths: ProxyPaths,
+    mut modes: ModesFn,
     mut sink: Box<dyn FnMut(PipelineOut) + Send>,
 ) -> PipelineTx {
     let (tx, rx) = sync_channel(QUEUE_JOBS);
@@ -148,7 +156,7 @@ pub fn spawn_pipeline(
     let p = paths.clone();
     let spawned = std::thread::Builder::new()
         .name("zam-proxy-pipeline".into())
-        .spawn(move || run(&p, &rx, &q, &mut *sink));
+        .spawn(move || run(&p, &rx, &q, &mut *modes, &mut *sink));
     if let Err(e) = spawned {
         // очередь без потока: задания отбрасываются в `send` со строкой в журнал
         log(&paths, &format!("поток разбора не запущен: {e}"));
@@ -167,11 +175,14 @@ fn run(
     paths: &ProxyPaths,
     rx: &Receiver<Job>,
     queued: &AtomicUsize,
+    modes: &mut dyn FnMut(&ReqInfo) -> ProjectModes,
     sink: &mut dyn FnMut(PipelineOut),
 ) {
     for job in rx {
         queued.fetch_sub(job.body.len(), Ordering::SeqCst);
-        let done = std::panic::catch_unwind(AssertUnwindSafe(|| process(paths, job, &mut *sink)));
+        let done = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            process(paths, job, &mut *modes, &mut *sink)
+        }));
         if done.is_err() {
             log(paths, "разбор шага упал: шаг пропущен");
         }
@@ -192,8 +203,9 @@ fn parse_body(headers: &[(String, Vec<u8>)], body: &[u8]) -> Option<Value> {
     serde_json::from_slice(&plain).ok()
 }
 
-/// Шаг запроса `info` с телом `body` (JSON; `None` — без дельты) и разбором ответа `tap`;
-/// ветка истории сохраняется в `st` (модуль).
+/// Шаг запроса `info` с телом `body` (JSON; `None` — без дельты) и разбором ответа `tap` в
+/// режиме сессии `st.mode` (его выбирает [`mode_at_turn`] до вызова); ветка истории сохраняется
+/// в `st` (модуль).
 fn advance(
     st: &mut SessionState,
     info: &ReqInfo,
@@ -212,12 +224,18 @@ fn advance(
         }
         _ => Delta::default(),
     };
-    // режим проекта — задача 8; до неё всегда «Обычный»
-    build_step(info, &d, tap, st, ProxyMode::Normal, started_at, ms)
+    let mode = st.mode;
+    build_step(info, &d, tap, st, mode, started_at, ms)
 }
 
-/// Разбор задания (модуль): тело, сведения, состояние сессии, шаг — получателю.
-fn process(paths: &ProxyPaths, job: Job, sink: &mut dyn FnMut(PipelineOut)) {
+/// Разбор задания (модуль): тело, сведения, состояние сессии, режим на границе хода (режимы
+/// проекта — от `modes`, только у запроса, который открывает ход), шаг — получателю.
+fn process(
+    paths: &ProxyPaths,
+    job: Job,
+    modes: &mut dyn FnMut(&ReqInfo) -> ProjectModes,
+    sink: &mut dyn FnMut(PipelineOut),
+) {
     let Job {
         agent,
         head_headers,
@@ -240,6 +258,18 @@ fn process(paths: &ProxyPaths, job: Job, sink: &mut dyn FnMut(PipelineOut)) {
         None => SessionState::default(),
     };
     let body = json.as_ref().filter(|_| session_hex.is_some());
+    // режим проекта — только на границе хода: посреди хода к серверу не ходим (§6.2)
+    let warned = st.mode_unsupported;
+    if new_turn(&st, &info) {
+        let m = modes(&info);
+        mode_at_turn(&mut st, &info, &m);
+    }
+    if warned.is_none()
+        && let Some(m) = st.mode_unsupported
+    {
+        let hex = session_hex.as_deref().unwrap_or("без сессии");
+        log(paths, &unsupported_line(hex, m));
+    }
     let mut step = advance(&mut st, &info, body, &tap, &started_at, ms);
     step.partial |= json.is_none();
     drop(json);
@@ -619,6 +649,7 @@ mod tests {
         let g = Arc::clone(&got);
         let tx = spawn_pipeline(
             paths.clone(),
+            Box::new(|_: &ReqInfo| ProjectModes::default()),
             Box::new(move |out: PipelineOut| g.lock().unwrap().push(out)),
         );
         let body = json!({"model": "gpt-x", "input": [

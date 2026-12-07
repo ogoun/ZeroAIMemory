@@ -50,6 +50,7 @@ use super::pipeline::{self, Job, PipelineTx};
 use super::project::Projects;
 use super::record::{self, RecordStats, RecorderOpts};
 use super::route::{self, Route, RouteError};
+use super::settings;
 use super::tap::{self, ProtoTap};
 use super::upstream::{self, NullTap};
 use crate::client::{CliError, EXIT_CONFIG, EXIT_CONFLICT};
@@ -118,8 +119,10 @@ pub(crate) trait Handler: Send + Sync {
 /// или напрямую.
 ///
 /// Запрос к модели ([`pipeline::is_model_call`]) идёт с отводом [`ProtoTap`] (разбор копии
-/// ответа); после передачи — в том числе оборванной клиентом — запрос и итог разбора уходят
-/// заданием в поток разбора ([`pipeline`]) без ожидания. Итоги разбора получает
+/// ответа); до передачи — место подмены тела режимом сессии ([`settings::intercept`], этап 2;
+/// на этапе 1 тело уходит как пришло); после передачи — в том числе оборванной клиентом —
+/// запрос и итог разбора уходят заданием в поток разбора ([`pipeline`]) без ожидания. Итоги
+/// разбора получает
 /// [`record::sink`]: шаг или расход — в поток записи на сервер zam ([`record`]). Прочие запросы —
 /// с [`NullTap`], без шага. Строка журнала на запрос — агент, метод, маска пути, статус, время,
 /// признак прокси; без значений заголовков, тел и прокси.
@@ -142,13 +145,16 @@ impl AgentRoutes {
             RecorderOpts::from_env(),
             record,
         );
-        let sink = record::sink(paths.clone(), Projects::new(paths.clone()), tx);
+        // регистрации сессий — общие у режимов проекта и получателя итогов
+        let projects = Arc::new(Projects::new(paths.clone()));
+        let sink = record::sink(paths.clone(), Arc::clone(&projects), tx);
+        let modes = settings::modes_fn(paths.clone(), projects, home.to_path_buf());
         AgentRoutes {
             key: key.to_string(),
             paths: paths.clone(),
             agents: AgentsCache::default(),
             net: NetCache::new(home, net::process_env(), paths),
-            pipeline: RwLock::new(Some(pipeline::spawn_pipeline(paths.clone(), sink))),
+            pipeline: RwLock::new(Some(pipeline::spawn_pipeline(paths.clone(), modes, sink))),
         }
     }
 }
@@ -219,7 +225,11 @@ impl Handler for AgentRoutes {
             let started_at = crate::cmd::hook::cache::now_rfc3339();
             let t0 = Instant::now();
             let mut tap = ProtoTap::new(agent, tap::COPY_MAX);
-            let sent = upstream::forward(&ua, &url, &head, &body, out, &mut tap, !keep);
+            // подмена запроса режимом сессии (этап 2); при «Обычном» — тело как пришло
+            let swapped = settings::intercept_state(&self.paths, &info)
+                .and_then(|(st, mode)| settings::intercept(&head, &body, &st, mode));
+            let up = swapped.as_deref().unwrap_or(&body);
+            let sent = upstream::forward(&ua, &url, &head, up, out, &mut tap, !keep);
             let job = Job {
                 agent,
                 head_headers: pipeline::job_headers(&head.headers),

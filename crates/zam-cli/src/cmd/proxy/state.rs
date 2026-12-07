@@ -53,8 +53,12 @@ pub struct SessionState {
     pub pending: Vec<PendingCall>,
     /// Ключ текущего хода главной ветки.
     pub turn_key: Option<String>,
-    /// Действующий режим проекта.
+    /// Действующий режим проекта; меняется только на границе хода
+    /// ([`super::settings::mode_at_turn`]).
     pub mode: ProxyMode,
+    /// Режим проекта вне [`zam_core::proxy::AVAILABLE`], впервые встреченный в сессии: сессия
+    /// работает как «Обычный», строка в журнал о нём уже есть (одна на сессию, M9.1 §6.1).
+    pub mode_unsupported: Option<ProxyMode>,
     /// Запросы сжатия в текущем ходу — задел стража цикла этапа 2 (§11).
     pub compactions_in_turn: u32,
     /// Время начала последнего шага, RFC 3339 UTC.
@@ -72,6 +76,7 @@ impl Default for SessionState {
             pending: Vec::new(),
             turn_key: None,
             mode: ProxyMode::Normal,
+            mode_unsupported: None,
             compactions_in_turn: 0,
             last_at: String::new(),
             epoch: None,

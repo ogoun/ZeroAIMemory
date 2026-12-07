@@ -135,7 +135,7 @@
 | `check_fail_counts` | 0.0.35-m8.10 (M8.10 §8) | Счётчик всех провалов прогона ночной проверки памяти: `metrics.fail_counts = {total, by_kind: {<вид пробы>: {<совет>: N}}}` (`GET /check/runs/{id}`, `last.metrics` статуса) — все провалы прогона, а не первые 20 из `failing`; виды — `probe`, `cache`, `manual` (советы `term`, `ranking`, `neighbor`) и `negative` (`prompt_threshold`), нулевые счётчики не пишутся (провалов нет — `{total: 0, by_kind: {}}`); неизвестные виды и советы клиент показывает кодом как есть. `GET /check/status` — то же полем верхнего уровня `fail_counts` (зеркало `last.metrics.fail_counts`, как `failing`). CLI `zam check report` печатает строку «провалов: N (в отчёте M) — …», WebUI «Проверка памяти» — «Провалов: N (показаны M)» над «Проваленные пробы». У прогона до обновления и у старого сервера поля нет — строки нет. |
 | `preprocess_server_default` | 0.0.35-m8.10 (M8.10 §17.5) | Справка локальной модели по умолчанию. Умолчание сервера — строка `settings` `preprocess.default_enabled` (нет — `true`): `GET /admin/settings` — `preprocess: {default_enabled: bool}`, `PATCH /admin/settings {preprocess: {default_enabled: bool}}` (только администратор, `deny_unknown_fields`, аудит `settings.update {key, from, to}`; действует сразу). Пользователь — три положения `preprocess.enabled` в `GET/PATCH /auth/settings` и `/admin/users/{id}/settings`: `PATCH` `true` — «включена», `false` — «выключена», `null` — «как на сервере» (строка снимается; раньше — 400). Ответ: `enabled` — действующее значение (`bool`, как раньше: старый WebUI видит верное состояние), `enabled_source: "own" \| "server"`, `server_default: bool`. 422 «нужно подключение модели» — только когда своё значение после правки «включена»; «как на сервере» без подключения — не ошибка, справка не действует с `effective.reason = no_model`. `POST /recall` (`hooks.preprocess`, справка к `prompt`) — своё значение, иначе умолчание сервера. Переход: при первом старте строки `preprocess.enabled = false` снимаются один раз (отметка `settings` `preprocess.inherit_v1`; схема `system.db` не меняется). Старые клиенты с `true\|false` работают — это своё значение. Без признака WebUI показывает прежний флажок. |
 | `local_models` | 0.0.35-m8.10 (M8.10 §17.6г) | Локальные модели: у пользователя список подключений к моделям (до 8, `id` выдаёт сервер, имя 1–60 символов без управляющих, уникально без учёта регистра) и модель у каждой задачи — `preprocess`, `explain`, `probes`, `rules`, `tidy`. `GET/PATCH /auth/settings` и `/admin/users/{id}/settings` — поле `models: {list: [{id, name, …подключение, host, external, blocked, tasks}], for: {<задача>: id \| null}, tasks: [{key, title}]}`; правка — `PATCH {models: {add \| update \| remove, for?}}` (`for: {<задача>: id \| "new" \| null}`, `"new"` — подключение `add` этого запроса; удаление снимает назначения — виды в режиме `model` получают `off` с причиной `no_model`); прежние поля `works.model` и `preprocess.model` в ответе убраны, в `PATCH` — 400 «поле заменено на models»; предупреждение `models_external: <id> <хост>`, аудит `models.external {id, host}`, `works.model.key_use` — ещё `model_id`; паузы исполнителя — своя у каждого подключения (`works.pauses`, у каждой `model_id`; `works.pause` — первая), пауза останавливает только задачи своего подключения и снимается и удалением или переназначением его (`works.model.pause_cleared {by: remove \| reassign}`). Проверка — `POST /models/test[?user=] {id \| conn, task}` (полоса слота — по задаче; в ответе — `host`, `external`); прежние `POST /works/model/test` и `POST /preprocess/model/test` убраны (404). `GET /works/calls` — поля `model_id`, `model_name` у строки. Переход: при старте прежние `works.model` и `preprocess.model` переносятся в список один раз (строки не удаляются), прежняя пауза относится к «Модели работ» или снимается (раздел «Локальные модели» ниже). Без флага — прежние поля и маршруты. |
-| `memory_proxy` | 0.0.36-m9.1 (M9.1 §8.3) | Посредник памяти `zam proxy`: шаги сессии `POST /sessions/{id}/steps {agent, solution?, steps}` → `{accepted, duplicates, renumbered, warnings?}` (до 64 шагов, тело до 16 МиБ; сессии нет — регистрируется; тексты маскирует и обрезает сервер) и `GET /sessions/{id}/steps?since_seq=&limit=`; расход моделей агентов по дням — `POST /usage/models {rows, batch_id?}` → `{accepted, duplicate}` (сессии «вне проекта»; повтор пачки с тем же `batch_id` не прибавляется) и `GET /usage/models?from=&to=&agent=&solution=&group=day\|model\|solution\|session`; последняя квота агентов — `GET /usage/quota` (раздел «Посредник памяти» ниже). Сервер без флага отвечает на маршруты 404 — посредник без признака шаги не пишет. |
+| `memory_proxy` | 0.0.36-m9.1 (M9.1 §8.3) | Посредник памяти `zam proxy`: шаги сессии `POST /sessions/{id}/steps {agent, solution?, steps}` → `{accepted, duplicates, renumbered, warnings?}` (до 64 шагов, тело до 16 МиБ; сессии нет — регистрируется; тексты маскирует и обрезает сервер) и `GET /sessions/{id}/steps?since_seq=&limit=`; расход моделей агентов по дням — `POST /usage/models {rows, batch_id?}` → `{accepted, duplicate}` (сессии «вне проекта»; повтор пачки с тем же `batch_id` не прибавляется) и `GET /usage/models?from=&to=&agent=&solution=&group=day\|model\|solution\|session`; последняя квота агентов — `GET /usage/quota`; режимы контекста проекта — `GET /proxy/settings?solution=` и `PUT /solutions/{guid}/proxy` (только сессия WebUI), поле `hooks.proxy` у `/recall` (`session_start`); умолчание администратора `proxy.default_enabled` — в `GET/PATCH /admin/settings` и `GET /agent-setup` (раздел «Посредник памяти» ниже). Сервер без флага отвечает на маршруты 404 — посредник без признака шаги не пишет. |
 
 Правило для разработки сервера: задача, которая вводит возможность или ключ конфигурации,
 добавляет строку в `FEATURES` (`crates/zam-server/src/api/health.rs`) и строку в эту таблицу;
@@ -252,11 +252,54 @@ requests, errors, usage}]}`:
 начало шага (UTC), `quota` — объект «имя заголовка — значение». Наблюдение берётся из последнего
 по `started_at` шага с непустой `quota`; шаг старше хранимого наблюдения его не заменяет.
 
+### Режим проекта
+
+Режим контекста проекта — выбор пользователя для проекта и агента: у каждого участника решения
+свой. Режимы: `normal` — «Обычный», `limit` — «Сжатие по лимиту токенов», `memory` — «Чистая
+память»; этой версии доступен только `normal` (поле `available`). Нет выбора — `normal` у всех
+агентов. Выбор хранится в настройках пользователя ключом `proxy.project.<guid>`; значение, которое
+сервер не разбирает (например, после отката с будущей версии), читается как «нет выбора».
+
+`GET /proxy/settings?solution=<guid>` → `200 {solution, default, agents, modes, limit_tokens,
+available, rev}`:
+- `modes` — действующий режим каждого агента `claude-code`, `codex`, `kimi-code`: замена из
+  `agents`, иначе `default`;
+- `default`, `agents` (замены по агентам), `limit_tokens` (лимит режима `limit` по агентам) —
+  сохранённый выбор; `rev` — число его изменений, нет выбора — 0;
+- читает любой токен пользователя с доступом к решению, в том числе токен агента и ограниченный
+  токен с этим решением;
+- без `solution`, не GUID или незнакомый параметр — 400; решения нет или к нему нет доступа — 404;
+  запрос доступа не одобрен — 403 `/problems/solution-access`; решение вне области токена — 403
+  `/problems/token-scope`.
+
+`PUT /solutions/{guid}/proxy {default?, agents?, limit_tokens?}` → `200`, тело — как у `GET`:
+- менять может только человек — сессия WebUI; любой токен — 403 «менять режим — в WebUI: Решения →
+  Контекст агентов»;
+- доступ к решению — как у `GET`; не GUID в пути — 404;
+- тело — весь выбор: незаданное поле — пусто (`default` — `normal`), незнакомые поля пропускаются;
+- режим вне `available` — 400 «режим «limit» появится на этапе 2»; агент не из трёх в `agents` или
+  `limit_tokens` — 400 «незнакомый агент …»; незнакомое имя режима — 400;
+- тот же выбор — без записи, `rev` прежний; иначе `rev` + 1 и аудит `user.settings.update {key,
+  from, to}`.
+
+`POST /recall` с `event: session_start` и `solution` — поле `hooks.proxy {modes: {default, agents,
+limit_tokens}, available}`: выбор пользователя для регистрации сессии у посредника. Без решения
+поля нет; не прочитано — поля нет.
+
+Умолчание администратора `proxy.default_enabled` — «включать посредник при подключении проекта»,
+bool, нет строки — `false`:
+- `GET /admin/settings` — поле `proxy: {default_enabled}`;
+- `PATCH /admin/settings {proxy: {default_enabled}}` — действует сразу; незнакомое поле, не bool
+  или пустой `proxy` без других полей — 400; аудит `settings.update {key: "proxy.default_enabled",
+  from, to}`, только при изменении;
+- `GET /agent-setup` — поле `proxy: {default_enabled}`.
+
 ### Совместимость
 
 - Старый сервер (без флага) отвечает на маршруты 404: посредник передаёт запросы агента, ничего не
-  записывает и пишет одну строку в свой журнал.
-- Старый клиент с новым сервером работает как прежде: маршруты только добавлены.
+  записывает и пишет одну строку в свой журнал. Режимы проекта посредник берёт из регистрации
+  сессии, их нет — `normal`.
+- Старый клиент с новым сервером работает как прежде: маршруты и поля только добавлены.
 
 
 ## Итог субагента (`subagent_handoff`)
