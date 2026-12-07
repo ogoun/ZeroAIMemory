@@ -35,7 +35,7 @@
 //! (`tests/snapshot.rs`).
 
 mod claude;
-mod codex;
+pub mod codex;
 pub mod kimi;
 pub mod subagent;
 

@@ -10,7 +10,8 @@
 //! - запрос человека — `type: "event_msg"` с `payload.type: "user_message"` (`payload.message`);
 //!   Codex 0.174 — `event_msg` `item_completed` с `payload.item.type: "UserMessage"` (текст частей
 //!   `content[]` вида `text`). `response_item` с `role: "user"` не берутся: в них
-//!   `<environment_context>` и `<user_instructions>` (правила проекта не копируются, §2);
+//!   `<environment_context>` и `<user_instructions>` (правила проекта не копируются, §2); вставки
+//!   Codex в тексте запроса снимает [`strip_inserts`] — общий с посредником памяти (M9.1);
 //! - команда — `response_item` `function_call` с именем `shell`/`shell_command`/`exec_command`
 //!   (`arguments` — JSON-строка: `command` строкой или массивом, `cmd`) или `local_shell_call`
 //!   (`action.command`); исход — `function_call_output` с тем же `call_id` (`metadata.exit_code`
@@ -80,8 +81,53 @@ pub const PREFILTER_SUB: [&str; 11] = [
     "\"mcp_tool_call_end\"",
 ];
 
-/// Обёртки окружения и правил проекта — не слова человека.
-const INSERT_TAGS: [&str; 2] = ["user_instructions", "environment_context"];
+/// Вставки Codex в сообщения пользователя — теги `<тег>…</тег>` и `<тег атрибуты…>…</тег>`: правила
+/// и окружение, навыки, команда `!` пользователя, прерванный ход, итог субагента, подсказки
+/// плагинов и цели, внутренний контекст, продолжение от хука. Перечень — по сохраняемым формам
+/// Codex (`codex-rs/thread-store/src/local/rollout_migration/rollback.rs`,
+/// `is_known_contextual_user_text`; `core/src/context/*.rs`), сверено 2026-12-07 (M9.1 T5).
+const INSERT_TAGS: [&str; 10] = [
+    "user_instructions",
+    "environment_context",
+    "skill",
+    "user_shell_command",
+    "turn_aborted",
+    "subagent_notification",
+    "recommended_plugins",
+    "goal_context",
+    "codex_internal_context",
+    "hook_prompt",
+];
+
+/// Блок правил `AGENTS.md`: «# AGENTS.md instructions for <каталог>» … `</INSTRUCTIONS>`.
+const AGENTS_MD: (&str, &str) = ("# AGENTS.md instructions", "</INSTRUCTIONS>");
+
+/// Начало сводки сжатия Codex (`SUMMARY_PREFIX`, `codex-rs/prompts/templates/compact/`
+/// `summary_prefix.md`): сводка идёт до конца сообщения.
+const SUMMARY_HEAD: &str =
+    "Another language model started to solve this problem and produced a summary";
+
+/// Текст сообщения пользователя Codex без вставок Codex ([`INSERT_TAGS`], блок [`AGENTS_MD`],
+/// сводка сжатия [`SUMMARY_HEAD`] — до конца текста); пробелы по краям сняты. Единый источник
+/// для снимка сессии и посредника памяти (`cmd::proxy::history`, M9.1). Незакрытая вставка
+/// вырезается до конца текста, как в [`strip_tags`].
+pub fn strip_inserts(text: &str) -> String {
+    // без `<` и `#` вставок нет: длинная история посредника не проходит поиск каждого тега
+    if !text.contains(['<', '#']) && !text.contains(SUMMARY_HEAD) {
+        return text.trim().to_string();
+    }
+    let mut s = text.to_string();
+    while let Some(i) = s.find(AGENTS_MD.0) {
+        let end = s[i..]
+            .find(AGENTS_MD.1)
+            .map_or(s.len(), |k| i + k + AGENTS_MD.1.len());
+        s.replace_range(i..end, "");
+    }
+    if let Some(i) = s.find(SUMMARY_HEAD) {
+        s.truncate(i);
+    }
+    strip_tags(&s, &INSERT_TAGS)
+}
 
 /// Инструменты оболочки Codex.
 const SHELL_TOOLS: [&str; 4] = ["shell", "shell_command", "exec_command", "container.exec"];
@@ -205,7 +251,7 @@ impl CodexAdapter {
 
     /// Запрос человека; тот же текст сразу после запроса другого вида — повтор, не берётся.
     fn prompt(&mut self, text: &str, from: PromptFrom) {
-        let m = strip_tags(text, &INSERT_TAGS);
+        let m = strip_inserts(text);
         if m.is_empty() {
             return;
         }
@@ -707,7 +753,7 @@ mod tests {
                         .filter(|x| x.get("type").and_then(Value::as_str) == Some("text"))
                         .filter_map(|x| x.get("text").and_then(Value::as_str))
                         .collect();
-                    let text = strip_tags(&text.join("\n"), &INSERT_TAGS);
+                    let text = strip_inserts(&text.join("\n"));
                     r.item_prompts += usize::from(!text.is_empty());
                 }
                 // исход — `exit_code`, без него — `status` `failed`/`completed`
@@ -731,7 +777,7 @@ mod tests {
                 }
                 ("event_msg", Some("user_message")) => {
                     let m = s("message").unwrap_or_default();
-                    r.prompts += usize::from(!strip_tags(&m, &INSERT_TAGS).is_empty());
+                    r.prompts += usize::from(!strip_inserts(&m).is_empty());
                 }
                 ("event_msg", Some("exec_command_end")) => {
                     r.exec_end_codes += usize::from(p.get("exit_code").is_some());

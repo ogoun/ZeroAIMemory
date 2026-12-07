@@ -5,7 +5,10 @@
 //!   - Claude Code — `messages`: у пользователя текст блоков `text` — [`Item::User`], блоки
 //!     `tool_result` — [`Item::ToolResult`] по `tool_use_id`;
 //!   - Codex — `input`: `message` с `role: "user"`, `function_call_output` и
-//!     `custom_tool_call_output` по `call_id`;
+//!     `custom_tool_call_output` по `call_id`. Текст пользователя — без вставок Codex
+//!     (`<environment_context>`, `<user_instructions>`, блок `AGENTS.md`, `<turn_aborted>`,
+//!     `<subagent_notification>`, сводка сжатия и др.) **[решение контроллера M9.1]**; фильтр —
+//!     единый со снимком сессии ([`strip_inserts`]). Сообщение из одних вставок — [`Item::Other`];
 //!   - Kimi Code — `messages`: `role: "user"`, `role: "tool"` по `tool_call_id`.
 //! - **Директивы Claude Code** `{role: "system", content: []}` (смена уровня рассуждений,
 //!   i:01M9864VFVEH9RXPN0S4RNSA3C, п. 5) — не элементы истории. Бриф пропускает хвостовые; здесь
@@ -19,11 +22,15 @@
 //!   каждом запросе, и с ними префикс расходился бы на каждом шаге.
 //! - [`delta`] — новое после сохранённого числа элементов ветки; префикс — первые 16 hex-символов
 //!   blake3 канонических элементов (каждый — длина и байты). Префикс не совпал (сжатие клиентом,
-//!   `/rewind`, `/resume` на другой машине) — `reset` и только последнее [`Item::User`].
+//!   `/rewind`, `/resume` на другой машине, очистка старых результатов Claude Code) — `reset`,
+//!   последнее [`Item::User`] и все [`Item::ToolResult`] истории **[решение контроллера M9.1]**:
+//!   результаты вызовов текущего шага при сбросе не теряются, шаг сопоставляет их по id с
+//!   ожидающими вызовами.
 //! - [`branch_key`] — ветка сессии **[решение контроллера M9.1]**.
 use serde_json::Value;
 
 use crate::cmd::hook::Agent;
+use crate::cmd::hook::snapshot::codex::strip_inserts;
 
 /// Ключ главной ветки сессии.
 pub const MAIN_BRANCH: &str = "main";
@@ -34,7 +41,8 @@ const REMINDER_CLOSE: &str = "</system-reminder>";
 /// Элемент истории запроса.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Item {
-    /// Запрос пользователя — текст как пришёл (со вставками агента).
+    /// Запрос пользователя — текст как пришёл (со вставками `<system-reminder>`; у Codex — без
+    /// вставок Codex).
     User(String),
     /// Результат вызова инструмента по id вызова.
     ToolResult {
@@ -60,7 +68,8 @@ pub struct BranchState {
 /// Новое в истории запроса.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Delta {
-    /// Новые элементы; при `reset` — только последнее [`Item::User`].
+    /// Новые элементы; при `reset` — последнее [`Item::User`] и все [`Item::ToolResult`] истории
+    /// по порядку.
     pub new: Vec<Item>,
     /// Префикс истории не совпал с сохранённым: клиент её переписал.
     pub reset: bool,
@@ -155,6 +164,12 @@ fn user_or_other(text: String) -> Item {
     }
 }
 
+/// Текст пользователя Codex: без вставок Codex ([`strip_inserts`] снимка сессии); из одних
+/// вставок — прочее **[решение контроллера M9.1]**.
+fn codex_user(text: &str) -> Item {
+    user_or_other(strip_inserts(text))
+}
+
 /// Строковое поле `key` элемента.
 fn str_field(v: &Value, key: &str) -> String {
     v.get(key)
@@ -244,7 +259,7 @@ fn codex_items(input: Option<&Value>) -> Vec<(Item, Vec<u8>)> {
     let arr = match input {
         Some(Value::String(s)) => {
             let v = Value::String(s.clone());
-            return vec![(user_or_other(s.clone()), canon(&v))];
+            return vec![(codex_user(s), canon(&v))];
         }
         Some(Value::Array(a)) => a.as_slice(),
         _ => return Vec::new(),
@@ -255,7 +270,7 @@ fn codex_items(input: Option<&Value>) -> Vec<(Item, Vec<u8>)> {
             let role = it.get("role").and_then(Value::as_str);
             let item = match (kind, role) {
                 (Some("message") | None, Some("user")) => {
-                    user_or_other(parts_text(it.get("content")))
+                    codex_user(&parts_text(it.get("content")))
                 }
                 (Some("message") | None, Some("assistant")) => Item::Assistant,
                 (Some("function_call_output" | "custom_tool_call_output"), _) => Item::ToolResult {
@@ -302,8 +317,8 @@ fn prefix_hex(h: &blake3::Hasher) -> String {
 }
 
 /// Новое в истории `items` относительно сохранённого состояния ветки `prev` (модуль). Нет
-/// состояния — новое всё; префикс совпал — элементы после `prev.count`; иначе `reset` и только
-/// последнее [`Item::User`].
+/// состояния — новое всё; префикс совпал — элементы после `prev.count`; иначе `reset`, последнее
+/// [`Item::User`] и все [`Item::ToolResult`] **[решение контроллера M9.1]**.
 pub fn delta(prev: Option<&BranchState>, items: &[(Item, Vec<u8>)]) -> Delta {
     let mut h = blake3::Hasher::new();
     let mut at_prev = None;
@@ -334,17 +349,21 @@ pub fn delta(prev: Option<&BranchState>, items: &[(Item, Vec<u8>)]) -> Delta {
             reset: false,
             next,
         },
-        Some(_) => Delta {
-            new: items
-                .iter()
-                .rev()
-                .find(|(i, _)| matches!(i, Item::User(_)))
-                .map(|(i, _)| i.clone())
-                .into_iter()
-                .collect(),
-            reset: true,
-            next,
-        },
+        Some(_) => {
+            let last_user = items.iter().rposition(|(i, _)| matches!(i, Item::User(_)));
+            Delta {
+                new: items
+                    .iter()
+                    .enumerate()
+                    .filter(|(n, (i, _))| {
+                        Some(*n) == last_user || matches!(i, Item::ToolResult { .. })
+                    })
+                    .map(|(_, (i, _))| i.clone())
+                    .collect(),
+                reset: true,
+                next,
+            }
+        }
     }
 }
 
@@ -412,8 +431,9 @@ mod tests {
         assert_eq!(again.next, d2.next);
     }
 
-    /// §7.5: первый элемент изменён (сжатие клиентом, `/rewind`) — `reset`, новое — только
-    /// последний запрос пользователя; история короче сохранённой — тоже `reset`.
+    /// §7.5: первый элемент изменён (сжатие клиентом, `/rewind`) — `reset`, новое — последний
+    /// запрос пользователя и результаты вызовов (решение контроллера M9.1, раунд 1); история
+    /// короче сохранённой — тоже `reset`.
     #[test]
     fn delta_reset_on_prefix_change() {
         let before = history_items(Agent::Codex, &codex_body(&["a", "b", "c"]));
@@ -425,7 +445,17 @@ mod tests {
         let after = history_items(Agent::Codex, &changed);
         let d = delta(Some(&st), &after);
         assert!(d.reset);
-        assert_eq!(d.new, vec![Item::User("c".to_string())]);
+        assert_eq!(
+            d.new,
+            vec![
+                Item::User("c".to_string()),
+                Item::ToolResult {
+                    id: "call_fx_1".to_string(),
+                    text: "ok".to_string(),
+                    is_error: false,
+                },
+            ]
+        );
         assert_eq!(d.next.count, 4);
         let shorter = history_items(Agent::Codex, &codex_body(&["a", "b"]));
         let d = delta(Some(&st), &shorter);

@@ -7,18 +7,26 @@
 //! - `prompt` — последний [`Item::User`] новой части истории без блоков `<system-reminder>`.
 //! - Вызов из ответа ([`TapResult::calls`]) ждёт результата в [`SessionState::pending`] (не больше
 //!   [`PENDING_MAX`]); результат в следующем запросе с тем же id — полный [`Call`] в шаг этого
-//!   запроса: начало и конец результата, полная длина, первые 16 hex-символов sha256.
+//!   запроса: начало и конец результата, полная длина, первые 16 hex-символов sha256. При сбросе
+//!   истории результаты ищутся во всей истории запроса (дельта несёт все [`Item::ToolResult`])
+//!   **[решение контроллера M9.1]**: id уникальны, сопоставленный вызов уходит из ожидающих.
 //! - `answer` — текст ответа, только если в ответе нет вызовов: итог хода — реплика после
 //!   последнего вызова, реплика перед вызовом — вводная (§7.5).
 //! - **Маскировка и пределы** (§8.1, как снимок `hook::snapshot::mask_and_limit`): у каждого
 //!   текста — окно на [`MASK_MARGIN`] больше предела, `zam_secrets::mask_text`, у аргументов
 //!   команд оболочки ([`SHELL_TOOLS`]) ещё `zam_secrets::mask_flags`; затем предел — по границе
 //!   символа UTF-8 (`limits` ядра).
+//! - **Команда оболочки** (§8.1; раунд исправлений 1) маскируется так, как её видит оболочка, а
+//!   не как JSON аргументов: поле команды ([`COMMAND_FIELDS`]) — строка как есть, массив
+//!   аргументов — через пробел (`["mysql","-pX"]` → `mysql -pX`: перед `-p` в JSON — кавычка, и
+//!   правило флага его не видит); в аргументах шага команда остаётся строкой. Аргументы не JSON —
+//!   границы элементов массива `","` заменяются пробелом.
 //! - **Ход** ([`new_turn`]) **[решение контроллера M9.1]**: меняют только запросы главной ветки
 //!   (нет `sub_id`) — при новом `turn_key` или признаке начала хода (Kimi Code — и с прежним
 //!   ключом). Запрос без ключа хода ход не меняет **[решение исполнителя M9.1]**: иначе служебный
 //!   запрос без ключа сбрасывал бы счётчик сжатий. Новый ход сбрасывает
 //!   [`SessionState::compactions_in_turn`]; запрос сжатия (`info.compaction`) прибавляет единицу.
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use zam_core::proxy::limits::{ANSWER_MAX, ARGS_MAX, PROMPT_MAX, RESULT_EDGE};
 use zam_core::proxy::{Call, ProxyMode, RequestClass, Step};
@@ -30,7 +38,21 @@ use super::tap::TapResult;
 use crate::cmd::hook::snapshot::MASK_MARGIN;
 
 /// Инструменты оболочки: их аргументы маскируются ещё и правилами флагов командной строки.
-pub const SHELL_TOOLS: [&str; 5] = ["Bash", "shell", "local_shell_call", "exec_command", "Shell"];
+/// Claude Code — `Bash`, `PowerShell` (Windows); Codex — `shell`, `shell_command`,
+/// `exec_command`, `local_shell_call`, `container.exec` (как снимок сессии); Kimi Code — `Shell`.
+pub const SHELL_TOOLS: [&str; 8] = [
+    "Bash",
+    "PowerShell",
+    "shell",
+    "shell_command",
+    "exec_command",
+    "local_shell_call",
+    "container.exec",
+    "Shell",
+];
+/// Поля команды в аргументах инструментов оболочки: `command` (строка или массив аргументов;
+/// у `local_shell_call` — поле `action`, оно и есть аргументы) и `cmd` (Codex `exec_command`).
+pub const COMMAND_FIELDS: [&str; 2] = ["command", "cmd"];
 /// Наибольшее число вызовов без результата в состоянии сессии; сверх — забываются старые
 /// **[решение исполнителя M9.1]**: результат прерванного вызова не придёт никогда.
 pub const PENDING_MAX: usize = 256;
@@ -50,13 +72,51 @@ fn masked(s: &str, max: usize) -> String {
     head(&zam_secrets::mask_text(head(s, max + MASK_MARGIN)), max).to_string()
 }
 
-/// Аргументы вызова `name` до [`ARGS_MAX`] байт, замаскированные (модуль).
-fn masked_args(name: &str, args: &str) -> String {
-    let mut m = zam_secrets::mask_text(head(args, ARGS_MAX + MASK_MARGIN));
-    if SHELL_TOOLS.contains(&name) {
-        m = zam_secrets::mask_flags(&m);
+/// Команда, как её видит оболочка: строка — как есть, массив — аргументы через пробел.
+fn command_line(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => Some(s.clone()),
+        Value::Array(a) => Some(
+            a.iter()
+                .map(|x| x.as_str().map_or_else(|| x.to_string(), str::to_string))
+                .collect::<Vec<_>>()
+                .join(" "),
+        ),
+        _ => None,
     }
-    head(&m, ARGS_MAX).to_string()
+}
+
+/// Маска команды оболочки: секреты и флаги командной строки в окне предела.
+fn mask_command(text: &str) -> String {
+    zam_secrets::mask_flags(&zam_secrets::mask_text(head(text, ARGS_MAX + MASK_MARGIN)))
+}
+
+/// Аргументы вызова оболочки (JSON-объект) с полями команды ([`COMMAND_FIELDS`]) строкой,
+/// уже замаскированной ([`mask_command`]). Не объект или команды нет — `None`.
+fn shell_args(args: &str) -> Option<String> {
+    let mut v: Value = serde_json::from_str(args).ok()?;
+    let obj = v.as_object_mut()?;
+    let mut found = false;
+    for f in COMMAND_FIELDS {
+        if let Some(line) = obj.get(f).and_then(command_line) {
+            obj.insert(f.to_string(), Value::String(mask_command(&line)));
+            found = true;
+        }
+    }
+    found.then(|| v.to_string())
+}
+
+/// Аргументы вызова `name` до [`ARGS_MAX`] байт, замаскированные (модуль). У инструментов
+/// оболочки ([`SHELL_TOOLS`]) команда маскируется в виде для оболочки ([`shell_args`]); не
+/// разобрались — текст, где границы элементов массива JSON — пробелы; затем `mask_flags` и по всему
+/// тексту.
+fn masked_args(name: &str, args: &str) -> String {
+    if !SHELL_TOOLS.contains(&name) {
+        return masked(args, ARGS_MAX);
+    }
+    let text =
+        shell_args(args).unwrap_or_else(|| args.replace("\",\"", " ").replace("\", \"", " "));
+    head(&mask_command(&text), ARGS_MAX).to_string()
 }
 
 /// Первые 16 hex-символов sha256 `b`.
@@ -167,6 +227,8 @@ pub fn build_step(
         })
         .map(|t| masked(&t, PROMPT_MAX))
         .filter(|t| !t.is_empty());
+    // [решение контроллера M9.1] при сбросе `d.new` несёт все результаты истории: результаты
+    // ждущих вызовов не теряются, давние (их вызовов нет среди ждущих) пропускаются
     for item in &d.new {
         if let Item::ToolResult { id, text, is_error } = item
             && let Some(pos) = st.pending.iter().position(|p| &p.id == id)
@@ -285,6 +347,62 @@ mod tests {
         );
         let a = step.answer.expect("итог");
         assert!(!a.contains(&key), "{a}");
+    }
+
+    /// §8.1 (раунд исправлений 1): пароль (склейкой) в команде оболочки замаскирован в любой
+    /// форме — массив аргументов Codex `shell` (`"-pX"` за кавычкой JSON), `--password X` у
+    /// `PowerShell` Claude Code, строка `shell_command` Codex, `cmd` у `exec_command`,
+    /// `local_shell_call` (`bash -lc` массивом), аргументы не JSON (массив оборван); команда в
+    /// аргументах шага — строкой, прочие поля на месте.
+    #[test]
+    fn shell_command_forms_masked() {
+        use serde_json::json;
+        let pw = ["hunter", "2-prod-", "q7"].concat();
+        let cases = [
+            (
+                "shell",
+                json!({"command": ["mysql", "-uroot", format!("-p{pw}"), "-e", "select 1"]})
+                    .to_string(),
+            ),
+            (
+                "PowerShell",
+                json!({"command": format!("psql --password {pw} -h db"), "description": "база"})
+                    .to_string(),
+            ),
+            (
+                "shell_command",
+                json!({"command": format!("mysql -u root -p{pw} app"), "workdir": "/srv"})
+                    .to_string(),
+            ),
+            (
+                "exec_command",
+                json!({"cmd": format!("mysql -p{pw}")}).to_string(),
+            ),
+            (
+                "local_shell_call",
+                json!({"type": "exec", "command": ["bash", "-lc", format!("mysql -p{pw}")]})
+                    .to_string(),
+            ),
+            ("shell", format!(r#"{{"command":["mysql","-p{pw}""#)),
+        ];
+        for (name, args) in &cases {
+            let m = masked_args(name, args);
+            assert!(!m.contains(&pw), "{name}: {m}");
+            assert!(m.contains(zam_secrets::SECRET_MARK), "{name}: {m}");
+        }
+        let v: Value = serde_json::from_str(&masked_args("shell", &cases[0].1)).unwrap();
+        let cmd = v["command"].as_str().expect("команда строкой");
+        assert!(
+            cmd.starts_with("mysql -uroot ") && cmd.ends_with(" -e select 1"),
+            "{cmd}"
+        );
+        let v: Value = serde_json::from_str(&masked_args("PowerShell", &cases[1].1)).unwrap();
+        assert_eq!(v["description"], "база");
+        let v: Value = serde_json::from_str(&masked_args("shell_command", &cases[2].1)).unwrap();
+        assert_eq!(v["workdir"], "/srv");
+        // не оболочка — правила флагов не применяются, JSON как есть
+        let other = json!({"query": "select 1"}).to_string();
+        assert_eq!(masked_args("Read", &other), other);
     }
 
     /// §8.1: запрос из 40 КиБ кириллицы — `prompt` не длиннее 32 КиБ и валидный UTF-8 (обрезка по

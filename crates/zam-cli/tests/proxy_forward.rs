@@ -811,28 +811,42 @@ fn zframe(data: &[u8]) -> Vec<u8> {
     zstd::encode_all(data, 1).unwrap()
 }
 
-/// Запрос Codex к модели сессии `session` с телом `body` в zstd: момент конца отправки, время от
-/// него до заголовков ответа и ответ целиком.
-fn codex_zstd(p: &Proxy, session: &str, body: &[u8]) -> (Instant, Duration, Resp) {
-    let meta = json!({"session_id": session, "turn_id": "turn-fx-1"}).to_string();
-    let head = format!(
-        "POST /k/{}/codex/backend-api/codex/responses HTTP/1.1\r\nHost: 127.0.0.1\r\n\
-         Content-Type: application/json\r\nContent-Encoding: zstd\r\n\
-         x-codex-turn-metadata: {meta}\r\nContent-Length: {}\r\n\r\n",
-        p.key(),
-        body.len()
-    );
+/// Путь Codex к модели (после `/codex`): шаг и разбор.
+const CODEX_MODEL: &str = "/backend-api/codex/responses";
+/// Опорный путь Codex без шага (не запрос к модели, `is_model_call` посредника): передача та же,
+/// разбора нет.
+const CODEX_REF: &str = "/backend-api/codex/zam-test-ref";
+
+/// Соединение с посредником (keep-alive — несколько запросов подряд).
+fn connect(p: &Proxy) -> BufReader<TcpStream> {
     let s = TcpStream::connect(("127.0.0.1", p.port)).unwrap();
     s.set_read_timeout(Some(IO_WAIT)).unwrap();
-    (&s).write_all(head.as_bytes()).unwrap();
-    (&s).write_all(body).unwrap();
+    BufReader::new(s)
+}
+
+/// Запрос Codex сессии `session` на путь `path` (после `/codex`) с телом `body` в zstd по
+/// соединению `c`: время от конца отправки тела до заголовков ответа и ответ целиком.
+fn codex_zstd(
+    c: &mut BufReader<TcpStream>,
+    key: &str,
+    path: &str,
+    session: &str,
+    body: &[u8],
+) -> (Duration, Resp) {
+    let meta = json!({"session_id": session, "turn_id": "turn-fx-1"}).to_string();
+    let head = format!(
+        "POST /k/{key}/codex{path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+         Content-Type: application/json\r\nContent-Encoding: zstd\r\n\
+         x-codex-turn-metadata: {meta}\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    );
+    c.get_mut().write_all(head.as_bytes()).unwrap();
+    c.get_mut().write_all(body).unwrap();
     let t0 = Instant::now();
-    let mut r = BufReader::new(s);
-    let (status, headers) = read_head(&mut r).unwrap();
+    let (status, headers) = read_head(c).unwrap();
     let ttfb = t0.elapsed();
-    let body = read_body(&mut r, &headers).unwrap();
+    let body = read_body(c, &headers).unwrap();
     (
-        t0,
         ttfb,
         Resp {
             status,
@@ -843,11 +857,19 @@ fn codex_zstd(p: &Proxy, session: &str, body: &[u8]) -> (Instant, Duration, Resp
 }
 
 /// Review Focus 3 (задача 5, §7.5, §10.1): тело Codex больше 40 МиБ в zstd (кадры случайного
-/// base64, распакованно ~54 МиБ истории) — ответ заглушки (сразу) доходит до клиента раньше, чем
-/// готов шаг этого запроса: разбор идёт в своём потоке после передачи, и малый запрос следом не
-/// ждёт его. Шаг огромного запроса — с запросом пользователя, без `partial`; состояние сессии на
-/// диске. Бомба распаковки (300 МиБ нулей в 30 КиБ zstd) — передана побайтно и целиком, шаг
-/// `partial` без содержимого. В журнале нет текста запроса. Печать `ZAM_TIMING proxy_huge_zstd`.
+/// base64, распакованно ~54 МиБ истории; разбор в отладочной сборке — секунды) не задерживает
+/// передачу; раунд исправлений 1 — проверки, которые падают при разборе в потоке соединения:
+/// - первый байт ответа огромному запросу пришёл, а шага этого запроса в журнале ещё нет (разбор
+///   не до передачи);
+/// - малый запрос **по тому же keep-alive-соединению** сразу следом получил первый байт, а шага
+///   огромного всё ещё нет (поток соединения не занят разбором — иначе шаг был бы записан раньше,
+///   чем он прочёл следующий запрос);
+/// - первый байт огромного — не позже опорного запроса того же тела на путь без шага
+///   ([`CODEX_REF`], сделан первым, без фоновой работы) с запасом против шума: вдвое и 500 мс.
+///
+/// Шаг огромного запроса — с запросом пользователя, без `partial`; состояние сессии на диске.
+/// Бомба распаковки (300 МиБ нулей в 30 КиБ zstd) — передана побайтно и целиком, шаг `partial`
+/// без содержимого. В журнале нет текста запроса. Печать `ZAM_TIMING proxy_huge_zstd`.
 #[test]
 fn proxy_huge_zstd_body_partial_not_blocking() {
     let (p, _, seen) = setup("huge-zstd", vec![ok_json(br#"{"ok":true}"#)]);
@@ -879,38 +901,68 @@ fn proxy_huge_zstd_body_partial_not_blocking() {
     let bomb = zframe(&vec![0u8; 1 << 20]).repeat(300);
     assert!(bomb.len() < 256 * 1024, "{}", bomb.len());
 
-    let (t_huge, ttfb_huge, r) = codex_zstd(&p, "sess-huge-fx", &huge);
+    let key = p.key();
+    let huge_hex = session_hex("codex", "sess-huge-fx");
+    let huge_step = format!("шаг codex {huge_hex}: ");
+
+    // прогрев (первое соединение вверх, ленивые настройки) и опорный запрос — без шага
+    let (_, r) = codex_zstd(&mut connect(&p), &key, CODEX_REF, "sess-ref-fx", &small);
+    assert_eq!(r.status, 200, "{}", r.text());
+    let (ttfb_ref, r) = codex_zstd(&mut connect(&p), &key, CODEX_REF, "sess-ref-fx", &huge);
+    assert_eq!(r.status, 200, "{}", r.text());
+
+    // огромный запрос и малый следом — по одному keep-alive-соединению
+    let mut c = connect(&p);
+    let (ttfb_huge, r) = codex_zstd(&mut c, &key, CODEX_MODEL, "sess-huge-fx", &huge);
+    let done_huge = Instant::now();
+    let at_huge = p.log();
     assert_eq!(r.status, 200, "{}", r.text());
     assert_eq!(r.body, br#"{"ok":true}"#);
-    let (_, ttfb_small, r) = codex_zstd(&p, "sess-small-fx", &small);
+    assert!(
+        r.header("connection")
+            .is_none_or(|v| !v.eq_ignore_ascii_case("close")),
+        "соединение должно остаться открытым: {:?}",
+        r.headers
+    );
+    let (ttfb_small, r) = codex_zstd(&mut c, &key, CODEX_MODEL, "sess-small-fx", &small);
+    let at_small = p.log();
     assert_eq!(r.status, 200, "{}", r.text());
-    let (_, _, r) = codex_zstd(&p, "sess-bomb-fx", &bomb);
-    assert_eq!(r.status, 200, "{}", r.text());
-    assert_eq!(r.body, br#"{"ok":true}"#, "передача бомбы завершена");
-    {
-        let seen = seen.lock().unwrap();
-        assert_eq!(seen.len(), 3);
-        assert_eq!(seen[0].body_sha256, sha256_hex(&huge), "тело — побайтно");
-        assert_eq!(seen[2].body_sha256, sha256_hex(&bomb), "бомба — побайтно");
-    }
-
-    let huge_hex = session_hex("codex", "sess-huge-fx");
-    let huge_line = log_line(&p, &format!("шаг codex {huge_hex}: "));
-    let step_after = t_huge.elapsed();
+    assert!(
+        !at_huge.contains(&huge_step),
+        "шаг огромного запроса готов до первого байта ответа — разбор до передачи:\n{at_huge}"
+    );
+    assert!(
+        !at_small.contains(&huge_step),
+        "малый запрос того же соединения ждал разбора огромного (TTFB {ttfb_small:?}):\n{at_small}"
+    );
+    assert!(
+        ttfb_huge <= ttfb_ref * 2 + Duration::from_millis(500),
+        "первый байт огромного запроса {ttfb_huge:?} при опорном {ttfb_ref:?} — передача ждала \
+         разбора"
+    );
+    let huge_line = log_line(&p, &huge_step);
+    let step_after = done_huge.elapsed();
     assert!(
         huge_line.contains("№1, класс main, статус 200"),
         "{huge_line}"
     );
     assert!(huge_line.contains(", запрос"), "{huge_line}");
     assert!(!huge_line.contains("partial"), "{huge_line}");
-    assert!(
-        ttfb_huge < step_after,
-        "первый байт {ttfb_huge:?} — не раньше готового шага {step_after:?}"
-    );
-    assert!(
-        ttfb_small < Duration::from_secs(2),
-        "малый запрос ждал разбора: {ttfb_small:?}"
-    );
+
+    let (_, r) = codex_zstd(&mut connect(&p), &key, CODEX_MODEL, "sess-bomb-fx", &bomb);
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(r.body, br#"{"ok":true}"#, "передача бомбы завершена");
+    {
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 5);
+        assert_eq!(
+            seen[1].body_sha256,
+            sha256_hex(&huge),
+            "опорное тело — побайтно"
+        );
+        assert_eq!(seen[2].body_sha256, sha256_hex(&huge), "тело — побайтно");
+        assert_eq!(seen[4].body_sha256, sha256_hex(&bomb), "бомба — побайтно");
+    }
     let bomb_hex = session_hex("codex", "sess-bomb-fx");
     let bomb_line = log_line(&p, &format!("шаг codex {bomb_hex}: "));
     assert!(bomb_line.contains("partial"), "{bomb_line}");
@@ -930,8 +982,9 @@ fn proxy_huge_zstd_body_partial_not_blocking() {
     let log = p.log();
     assert!(!log.contains(question), "текст запроса в журнале:\n{log}");
     eprintln!(
-        "ZAM_TIMING proxy_huge_zstd: тело {:.1} МиБ в zstd; первый байт {ttfb_huge:?}, малый \
-         запрос следом {ttfb_small:?}; шаг огромного запроса готов через {step_after:?}",
+        "ZAM_TIMING proxy_huge_zstd: тело {:.1} МиБ в zstd; первый байт {ttfb_huge:?} (опорный \
+         без разбора {ttfb_ref:?}), малый запрос следом {ttfb_small:?}; шаг огромного готов \
+         через {step_after:?} после ответа",
         huge.len() as f64 / f64::from(1 << 20)
     );
 }

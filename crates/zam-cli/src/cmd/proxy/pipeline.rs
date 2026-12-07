@@ -79,6 +79,7 @@ pub struct PipelineOut {
 
 /// Запрос `method` на путь `rest` (после префикса агента, с запросом `?…`) агента `agent` —
 /// запрос к модели (модуль).
+/// Codex 0.171+ сжимает через `POST /responses` (`CompactionTrigger`); V1 `…/compact` — без шага.
 pub fn is_model_call(agent: Agent, method: &str, rest: &str) -> bool {
     let path = rest.split(['?', '#']).next().unwrap_or("");
     method == "POST"
@@ -405,13 +406,124 @@ mod tests {
         assert_eq!(s2.calls.len(), 1);
         let c = &s2.calls[0];
         assert_eq!(c.name, "shell");
-        assert_eq!(c.args, r#"{"command":["ls"]}"#);
+        assert_eq!(c.args, r#"{"command":"ls"}"#, "команда оболочки — строкой");
         assert_eq!(c.result_head, "a.rs\nb.rs");
         assert_eq!(c.result_len, 9);
         assert!(!c.is_error);
         assert_eq!(s2.answer.as_deref(), Some("Два файла."));
         assert!(st.pending.is_empty());
         assert_eq!(st.branches["main"].count, 3);
+    }
+
+    /// Решение контроллера M9.1 (раунд исправлений 1, §8.1 «без своих вставок агента»): вставки
+    /// Codex с ролью `user` — правила `AGENTS.md`, `<environment_context>`, `<user_instructions>`,
+    /// `<turn_aborted>`, `<subagent_notification>`, сводка сжатия — не запрос: сообщение из одних
+    /// вставок — [`Item::Other`], смешанное — текст без вставок; `prompt` шага — слова человека,
+    /// хотя вставки идут и после них.
+    #[test]
+    fn codex_inserts_not_prompt() {
+        use crate::cmd::proxy::history::{Item, history_items};
+        let user = |parts: &[&str]| {
+            let content: Vec<Value> = parts
+                .iter()
+                .map(|t| json!({"type": "input_text", "text": t}))
+                .collect();
+            json!({"type": "message", "role": "user", "content": content})
+        };
+        let agents = "# AGENTS.md instructions for /srv/app\n\n<INSTRUCTIONS>\nПиши тесты.\n\
+                      </INSTRUCTIONS>";
+        let env = "<environment_context>\n  <cwd>/srv/app</cwd>\n</environment_context>";
+        let summary = "Another language model started to solve this problem and produced a \
+                       summary of its thinking process.\nСводка: модуль A готов.";
+        let note = r#"<subagent_notification>{"agent_id":"a"}</subagent_notification>"#;
+        let body = json!({"model": "gpt-x", "input": [
+            user(&[agents, env]),
+            user(&["<user_instructions>\nправила\n</user_instructions>"]),
+            user(&[summary]),
+            user(&[env, "исправь тест в модуле B"]),
+            user(&["<turn_aborted>\nход прерван\n</turn_aborted>"]),
+            user(&[note]),
+        ]});
+        let items: Vec<Item> = history_items(Agent::Codex, &body)
+            .into_iter()
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(
+            items,
+            vec![
+                Item::Other,
+                Item::Other,
+                Item::Other,
+                Item::User("исправь тест в модуле B".to_string()),
+                Item::Other,
+                Item::Other,
+            ]
+        );
+        let mut st = SessionState::default();
+        let h = codex_meta("sess-fx-1", "turn-fx-1");
+        let s = advance(
+            &mut st,
+            &req(Agent::Codex, &h, &body),
+            Some(&body),
+            &reply(Some("Готово."), &[]),
+            "2026-12-07T10:00:00Z",
+            3,
+        );
+        assert_eq!(s.prompt.as_deref(), Some("исправь тест в модуле B"));
+    }
+
+    /// Решение контроллера M9.1 (раунд исправлений 1): клиент переписал начало истории (как
+    /// очистка старых результатов Claude Code) в том же запросе, где пришёл результат `call_1` —
+    /// сброс истории, но в шаге 2 один полный вызов `call_1`; давний результат `call_0` (его
+    /// вызова нет среди ожидающих) вызова не даёт; `prompt` — последний запрос пользователя.
+    #[test]
+    fn reset_keeps_pending_results() {
+        let mut st = SessionState::default();
+        let user = |t: &str| {
+            json!({"type": "message", "role": "user",
+                   "content": [{"type": "input_text", "text": t}]})
+        };
+        let call = |id: &str| {
+            json!({"type": "function_call", "call_id": id, "name": "shell",
+                   "arguments": "{\"command\":[\"ls\"]}"})
+        };
+        let out =
+            |id: &str, o: &str| json!({"type": "function_call_output", "call_id": id, "output": o});
+        let body1 = json!({"model": "gpt-x", "input": [
+            user("задача"), call("call_0"), out("call_0", "старый вывод"), user("покажи файлы")
+        ]});
+        let h = codex_meta("sess-fx-1", "turn-fx-1");
+        let tap1 = reply(None, &[("call_1", "shell", r#"{"command":["ls"]}"#)]);
+        let s1 = advance(
+            &mut st,
+            &req(Agent::Codex, &h, &body1),
+            Some(&body1),
+            &tap1,
+            "2026-12-07T10:00:00Z",
+            5,
+        );
+        assert!(s1.calls.is_empty(), "результата call_0 никто не ждал");
+        assert_eq!(st.pending.len(), 1);
+        let body2 = json!({"model": "gpt-x", "input": [
+            user("задача"), call("call_0"), out("call_0", "[очищено]"), user("покажи файлы"),
+            call("call_1"), out("call_1", "a.rs\nb.rs")
+        ]});
+        let s2 = advance(
+            &mut st,
+            &req(Agent::Codex, &h, &body2),
+            Some(&body2),
+            &reply(Some("Два файла."), &[]),
+            "2026-12-07T10:00:01Z",
+            7,
+        );
+        assert!(s2.history_reset);
+        assert_eq!(s2.calls.len(), 1, "{:?}", s2.calls);
+        assert_eq!(s2.calls[0].name, "shell");
+        assert_eq!(s2.calls[0].result_head, "a.rs\nb.rs");
+        assert_eq!(s2.prompt.as_deref(), Some("покажи файлы"));
+        assert_eq!(s2.answer.as_deref(), Some("Два файла."));
+        assert!(st.pending.is_empty());
+        assert_eq!(st.branches["main"].count, 6);
     }
 
     /// Решение контроллера M9.1 (i:01M98S1Z6REG3B1Z7P7HMCDVC2): два параллельных субагента Kimi
