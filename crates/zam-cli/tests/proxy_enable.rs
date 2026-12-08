@@ -5,7 +5,9 @@
 //! Безопасность: у каждого теста свой домашний каталог (`HOME`, `USERPROFILE`; каталоги агентов
 //! `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `KIMI_CODE_HOME` и `ZAM_CODEX_BIN` снимает
 //! `common::zam_cmd`), `codex` — заглушка через `ZAM_CODEX_BIN`: настоящие настройки агентов и
-//! настоящий `codex` не трогаются.
+//! настоящий `codex` не трогаются. Release-сборка `zam` тестовых подмен не читает, и включение
+//! запускает настоящего надзирателя: [`Home`] убирает его и `serve` в `Drop`
+//! ([`common::proxy::reap`]).
 mod common;
 
 use std::path::{Path, PathBuf};
@@ -156,6 +158,14 @@ impl Home {
             std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
             p
         }
+    }
+}
+
+impl Drop for Home {
+    /// Надзиратель и `serve`, поднятые включением в release-сборке, — завершить (и при панике
+    /// теста).
+    fn drop(&mut self) {
+        common::proxy::reap(&self.home());
     }
 }
 

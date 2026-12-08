@@ -7,16 +7,26 @@
 //!   остаётся.
 //! - [`write_agents`] — `agents.json` посредника в домашнем каталоге теста (до запуска или во
 //!   время работы: посредник перечитывает файл при изменении).
+//! - [`reap`] — уборка надзирателя и `serve` песочницы в `Drop` (release-сборка `zam` тестовых
+//!   подмен не читает); [`hold_run_lock`] — `run.lock` песочницы, как у живого надзирателя.
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
+use serde_json::Value;
+
 /// Срок строки `ready <порт>` от запуска.
 pub const READY_WAIT: Duration = Duration::from_secs(30);
 /// Срок ответа посредника и выхода процесса.
 pub const IO_WAIT: Duration = Duration::from_secs(10);
+/// Допуск сверки времени создания процесса, мс: на Linux время создания считается от `btime`
+/// с точностью до секунды.
+pub const CREATED_SLACK_MS: u64 = 1_500;
+/// Срок уборки [`reap`]: надзиратель, чей `serve` не поднялся (порт занят посредником другой
+/// песочницы), выходит сам после пяти неудачных запусков — около 20 с.
+const REAP_WAIT: Duration = Duration::from_secs(30);
 
 /// Каталог посредника `<home>/.zeroaimemory/proxy`.
 pub fn proxy_dir(home: &Path) -> PathBuf {
@@ -28,6 +38,208 @@ pub fn write_agents(home: &Path, v: &serde_json::Value) {
     let d = proxy_dir(home);
     std::fs::create_dir_all(&d).unwrap();
     std::fs::write(d.join("agents.json"), serde_json::to_vec_pretty(v).unwrap()).unwrap();
+}
+
+/// JSON файла `path` (нет файла или не разбирается — `None`).
+fn read_json(path: &Path) -> Option<Value> {
+    let text = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// Живой процесс `pid`: путь exe и время создания, мс от эпохи (не прочиталось — `None`);
+/// завершившийся — `None`.
+#[cfg(windows)]
+pub fn proc_of(pid: u32) -> Option<(PathBuf, Option<u64>)> {
+    use windows::Win32::Foundation::{CloseHandle, FILETIME, STILL_ACTIVE};
+    use windows::Win32::System::Threading::{
+        GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    };
+    use windows::core::PWSTR;
+    /// 1601-01-01 → 1970-01-01, в единицах 100 нс.
+    const EPOCH_DIFF: u64 = 116_444_736_000_000_000;
+    // SAFETY: аргументы — значения; дескриптор закрывается ниже ровно один раз.
+    let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let mut code = 0u32;
+    // SAFETY: дескриптор открыт; `code` — u32 на стеке.
+    let alive =
+        unsafe { GetExitCodeProcess(h, &mut code) }.is_ok() && code == STILL_ACTIVE.0 as u32;
+    let mut buf = vec![0u16; 32_768];
+    let mut len = buf.len() as u32;
+    // SAFETY: дескриптор открыт; буфер на `len` u16, Windows пишет не больше.
+    let named = alive
+        && unsafe {
+            QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len)
+        }
+        .is_ok();
+    let (mut c, mut e, mut k, mut u) = (
+        FILETIME::default(),
+        FILETIME::default(),
+        FILETIME::default(),
+        FILETIME::default(),
+    );
+    // SAFETY: дескриптор открыт; четыре FILETIME на стеке.
+    let created = unsafe { GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u) }
+        .is_ok()
+        .then(|| {
+            let ft = (u64::from(c.dwHighDateTime) << 32) | u64::from(c.dwLowDateTime);
+            ft.saturating_sub(EPOCH_DIFF) / 10_000
+        });
+    // SAFETY: дескриптор получен из `OpenProcess` и закрывается один раз.
+    let _ = unsafe { CloseHandle(h) };
+    let len = (len as usize).min(buf.len());
+    named.then(|| {
+        (
+            PathBuf::from(String::from_utf16_lossy(&buf[..len])),
+            created,
+        )
+    })
+}
+
+/// Живой процесс `pid`: путь exe и время создания, мс от эпохи (`btime` и поле 22
+/// `/proc/<pid>/stat`; не прочиталось — `None`); завершившийся и зомби — `None`: ссылки `exe` у
+/// них нет.
+#[cfg(not(windows))]
+pub fn proc_of(pid: u32) -> Option<(PathBuf, Option<u64>)> {
+    /// Тиков `/proc` в секунду (`USER_HZ`).
+    const USER_HZ: u64 = 100;
+    let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let rest: Vec<&str> = stat.rsplit_once(')')?.1.split_whitespace().collect();
+    if matches!(rest.first().copied(), Some("Z" | "X")) {
+        return None;
+    }
+    // после `comm` первым идёт поле 3: поле 22 — девятнадцатое за ним
+    let ticks: Option<u64> = rest.get(19).and_then(|t| t.parse().ok());
+    let btime: Option<u64> = std::fs::read_to_string("/proc/stat").ok().and_then(|s| {
+        s.lines()
+            .find_map(|l| l.strip_prefix("btime ")?.trim().parse().ok())
+    });
+    let created = ticks.zip(btime).map(|(t, b)| b * 1000 + t * 1000 / USER_HZ);
+    Some((exe, created))
+}
+
+/// Завершить процесс `pid` без сверки (`taskkill /F`, `kill -9`): сверяет вызывающий.
+pub fn kill_pid(pid: u32) {
+    #[cfg(windows)]
+    let _ = std::process::Command::new("taskkill")
+        .args(["/F", "/PID", &pid.to_string()])
+        .output();
+    #[cfg(not(windows))]
+    let _ = std::process::Command::new("kill")
+        .args(["-9", &pid.to_string()])
+        .output();
+}
+
+/// Процесс `pid` из `run.json` — свой (см. [`reap`]): живой, не этот процесс тестов, образ —
+/// `exe`, время создания совпадает с записью `created` (нет записи или не читается — не свой).
+fn run_owned(pid: u32, exe: &Path, created: Option<u64>) -> bool {
+    if pid == 0 || pid == std::process::id() {
+        return false;
+    }
+    let Some((path, at)) = proc_of(pid) else {
+        return false;
+    };
+    std::fs::canonicalize(&path).is_ok_and(|p| p == exe)
+        && matches!((at, created), (Some(a), Some(c)) if a.abs_diff(c) <= CREATED_SLACK_MS)
+}
+
+/// `run.lock` в каталоге посредника `dir`: `Ok(Some)` — взят, `Ok(None)` — занят, `Err` — нет
+/// файла (надзирателя не запускали) или не открыть.
+fn try_run_lock(dir: &Path) -> std::io::Result<Option<std::fs::File>> {
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(dir.join("run.lock"))?;
+    match f.try_lock() {
+        Ok(()) => Ok(Some(f)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => Err(e),
+    }
+}
+
+/// Взять `run.lock` песочницы `home` (каталог и файл создаются), как живой надзиратель (M9.1
+/// §9.3): хук идёт путём «надзиратель уже есть» и процесса не запускает. Блокировка — до
+/// `drop` файла.
+pub fn hold_run_lock(home: &Path) -> std::fs::File {
+    let d = proxy_dir(home);
+    std::fs::create_dir_all(&d).unwrap();
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(d.join("run.lock"))
+        .unwrap();
+    f.try_lock().expect("run.lock песочницы свободен");
+    f
+}
+
+/// Убрать надзирателя и `serve` посредника песочницы `home` — вызов в `Drop` песочниц, где хук или
+/// `zam proxy enable` идут с включённым агентом (`Drop` идёт и при панике теста).
+///
+/// Release-сборка `zam` тестовых подмен не читает (`ZAM_TEST_PROXY_RUN=0` — только отладочная
+/// сборка и фича `test-hooks`): хук запускает настоящего надзирателя, и, оставшись, он держит
+/// `target/release/zam.exe` — следующая сборка падает с «Access is denied» (ловушка
+/// i:01M9B4J4VCEEYA2K7ENREM9Q12).
+///
+/// - Завершается только свой процесс: pid — из `run.json` песочницы, процесс живой, его образ —
+///   `zam` сборки тестов (`target/<профиль>/zam`, оба пути канонические), время создания
+///   совпадает с записью `*_created` ([`CREATED_SLACK_MS`]). Иначе процесс не трогается.
+/// - Порядок: надзиратель, затем `serve` (иначе надзиратель поднял бы `serve` снова); выход
+///   каждого ждётся до [`IO_WAIT`].
+/// - До того `agents.json` песочницы — без агентов, как у стража `tests/proxy_supervise.rs`:
+///   надзиратель, запущенный последним хуком и ещё не взявший `run.lock`, без включённых агентов
+///   выходит сам.
+/// - `run.lock` занят — надзиратель песочницы жив, а `run.json` его ещё не назвал (`serve`
+///   поднимается или не может занять порт): `run.json` перечитывается до [`REAP_WAIT`].
+///
+/// Не `zam proxy stop` **[решение исполнителя M9.1]**: он сверяет процесс по имени и времени
+/// создания, а не по пути образа, и `serve` останавливает через `/_zam/drain`, не дожидаясь выхода.
+pub fn reap(home: &Path) {
+    let dir = proxy_dir(home);
+    if !dir.exists() {
+        return;
+    }
+    if dir.join("agents.json").exists() {
+        let _ = std::fs::write(
+            dir.join("agents.json"),
+            serde_json::json!({"v": 1, "agents": {}}).to_string(),
+        );
+    }
+    let Ok(exe) = std::fs::canonicalize(super::zam_std().get_program()) else {
+        return;
+    };
+    let t0 = Instant::now();
+    loop {
+        if let Some(run) = read_json(&dir.join("run.json")) {
+            for role in ["supervisor", "serve"] {
+                let pid = run[format!("{role}_pid")].as_u64();
+                let Some(pid) = pid.and_then(|p| u32::try_from(p).ok()) else {
+                    continue;
+                };
+                if run_owned(pid, &exe, run[format!("{role}_created")].as_u64()) {
+                    kill_pid(pid);
+                    let t = Instant::now();
+                    while proc_of(pid).is_some() && t.elapsed() < IO_WAIT {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                }
+            }
+        }
+        // свободен или нет файла — надзирателя песочницы нет
+        if !matches!(try_run_lock(&dir), Ok(None)) {
+            return;
+        }
+        if t0.elapsed() >= REAP_WAIT {
+            eprintln!(
+                "уборка посредника {}: run.lock занят дольше {REAP_WAIT:?}",
+                dir.display()
+            );
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// Запущенный `zam proxy serve`; процесс убивается в `Drop`.

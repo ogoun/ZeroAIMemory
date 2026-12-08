@@ -3,7 +3,10 @@
 //! - Хук: `zam hook session-start --agent codex` пишет `~/.zeroaimemory/proxy/reg/<hex16>.json`
 //!   (решение, режимы `hooks.proxy.modes` ответа, сервер, признак контрольной группы), только
 //!   если Codex включён в `agents.json`; `prompt` дописывает регистрацию, если её нет. Прирост
-//!   холодного старта — замер `registration_cold_start`.
+//!   холодного старта — замер `registration_cold_start` при живом надзирателе (тест держит
+//!   `run.lock`).
+//! - Release-сборка `zam` тестовых подмен не читает, и хук с включённым Codex запускает
+//!   настоящего надзирателя: песочница убирает его и `serve` в `Drop` ([`common::proxy::reap`]).
 //! - Посредник — процесс `zam proxy serve` ([`common::proxy`]), API модели — заглушка
 //!   ([`common::upstream`]), сервер zam — заглушка ([`common::stub_body`], с заголовками —
 //!   [`common::upstream`]) или сервер в процессе теста ([`common::docs_server`]). Сервер и токен
@@ -26,7 +29,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use common::proxy::{IO_WAIT, Proxy, proxy_dir, read_body, read_head, write_agents};
+use common::proxy::{IO_WAIT, Proxy, hold_run_lock, proxy_dir, read_body, read_head, write_agents};
 use common::upstream::{Scripted, SeenReqs, upstream};
 use serde_json::{Value, json};
 
@@ -203,6 +206,13 @@ impl Sandbox {
                 ))
             })
             .collect()
+    }
+}
+
+impl Drop for Sandbox {
+    /// Надзиратель и `serve`, поднятые хуком release-сборки, — завершить (и при панике теста).
+    fn drop(&mut self) {
+        common::proxy::reap(&self.home);
     }
 }
 
@@ -455,10 +465,17 @@ fn hook_skips_when_not_enabled() {
 /// §5.1, П-замер: прирост холодного старта `session-start` от регистрации (Codex включён) к
 /// старту без `agents.json` — не больше 2 мс по медиане из 10 (время внутри процесса, вызовы
 /// чередуются). Печать `ZAM_TIMING registration_cold_start`.
+///
+/// Тест держит `run.lock` песочницы, как живой надзиратель (§9.3; ловушка
+/// i:01M9B4J4VCEEYA2K7ENREM9Q12): release-хук идёт путём «надзиратель уже есть» — регистрация и
+/// проба блокировки, без запуска процесса, как установленная система между запусками.
+/// Отладочный хук до пробы не доходит — запуск запрещён `ZAM_TEST_PROXY_RUN=0`.
 #[test]
 fn registration_cold_start() {
     let _g = serial();
     let s = Sandbox::new("cold-start");
+    // после `s`: отпускается раньше уборки песочницы
+    let _run_lock = hold_run_lock(&s.home);
     let (url, _) = common::stub(200, START_BODY, Duration::ZERO);
     let agents = proxy_dir(&s.home).join("agents.json");
     let run = |sess: &str| {

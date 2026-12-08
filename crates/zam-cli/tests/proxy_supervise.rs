@@ -30,7 +30,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Output, Stdio};
 use std::time::{Duration, Instant};
 
-use common::proxy::{IO_WAIT, proxy_dir, write_agents};
+use common::proxy::{CREATED_SLACK_MS, IO_WAIT, kill_pid, proc_of, proxy_dir, write_agents};
 use common::upstream::{Scripted, sha256_hex, upstream};
 use serde_json::{Value, json};
 
@@ -68,89 +68,12 @@ fn wait_for<T>(what: &str, max: Duration, mut f: impl FnMut() -> Option<T>) -> T
     }
 }
 
-/// Допуск сверки времени создания процесса с временем создания песочницы, мс: на Linux время
-/// создания считается от `btime` с точностью до секунды.
-const CREATED_SLACK_MS: u64 = 1_500;
-
 /// Сейчас, мс от эпохи.
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_millis() as u64
-}
-
-/// Живой процесс `pid`: путь exe и время создания, мс от эпохи (не прочиталось — `None`);
-/// завершившийся — `None`.
-#[cfg(windows)]
-fn proc_of(pid: u32) -> Option<(PathBuf, Option<u64>)> {
-    use windows::Win32::Foundation::{CloseHandle, FILETIME, STILL_ACTIVE};
-    use windows::Win32::System::Threading::{
-        GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32,
-        PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
-    };
-    use windows::core::PWSTR;
-    /// 1601-01-01 → 1970-01-01, в единицах 100 нс.
-    const EPOCH_DIFF: u64 = 116_444_736_000_000_000;
-    // SAFETY: аргументы — значения; дескриптор закрывается ниже ровно один раз.
-    let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
-    let mut code = 0u32;
-    // SAFETY: дескриптор открыт; `code` — u32 на стеке.
-    let alive =
-        unsafe { GetExitCodeProcess(h, &mut code) }.is_ok() && code == STILL_ACTIVE.0 as u32;
-    let mut buf = vec![0u16; 32_768];
-    let mut len = buf.len() as u32;
-    // SAFETY: дескриптор открыт; буфер на `len` u16, Windows пишет не больше.
-    let named = alive
-        && unsafe {
-            QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len)
-        }
-        .is_ok();
-    let (mut c, mut e, mut k, mut u) = (
-        FILETIME::default(),
-        FILETIME::default(),
-        FILETIME::default(),
-        FILETIME::default(),
-    );
-    // SAFETY: дескриптор открыт; четыре FILETIME на стеке.
-    let created = unsafe { GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u) }
-        .is_ok()
-        .then(|| {
-            let ft = (u64::from(c.dwHighDateTime) << 32) | u64::from(c.dwLowDateTime);
-            ft.saturating_sub(EPOCH_DIFF) / 10_000
-        });
-    // SAFETY: дескриптор получен из `OpenProcess` и закрывается один раз.
-    let _ = unsafe { CloseHandle(h) };
-    let len = (len as usize).min(buf.len());
-    named.then(|| {
-        (
-            PathBuf::from(String::from_utf16_lossy(&buf[..len])),
-            created,
-        )
-    })
-}
-
-/// Живой процесс `pid`: путь exe и время создания, мс от эпохи (`btime` и поле 22
-/// `/proc/<pid>/stat`; не прочиталось — `None`); завершившийся и зомби — `None`: ссылки `exe` у
-/// них нет.
-#[cfg(not(windows))]
-fn proc_of(pid: u32) -> Option<(PathBuf, Option<u64>)> {
-    /// Тиков `/proc` в секунду (`USER_HZ`).
-    const USER_HZ: u64 = 100;
-    let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let rest: Vec<&str> = stat.rsplit_once(')')?.1.split_whitespace().collect();
-    if matches!(rest.first().copied(), Some("Z" | "X")) {
-        return None;
-    }
-    // после `comm` первым идёт поле 3: поле 22 — девятнадцатое за ним
-    let ticks: Option<u64> = rest.get(19).and_then(|t| t.parse().ok());
-    let btime: Option<u64> = std::fs::read_to_string("/proc/stat").ok().and_then(|s| {
-        s.lines()
-            .find_map(|l| l.strip_prefix("btime ")?.trim().parse().ok())
-    });
-    let created = ticks.zip(btime).map(|(t, b)| b * 1000 + t * 1000 / USER_HZ);
-    Some((exe, created))
 }
 
 /// Копия `zam` сборки тестов в каталоге песочницы `home` (жёсткая ссылка, не вышло — копия;
@@ -189,14 +112,7 @@ fn kill_owned(pid: u32, exe: &Path, since: u64) -> bool {
     if !sandbox_owned(pid, exe, since) {
         return false;
     }
-    #[cfg(windows)]
-    let _ = std::process::Command::new("taskkill")
-        .args(["/F", "/PID", &pid.to_string()])
-        .output();
-    #[cfg(not(windows))]
-    let _ = std::process::Command::new("kill")
-        .args(["-9", &pid.to_string()])
-        .output();
+    kill_pid(pid);
     true
 }
 
