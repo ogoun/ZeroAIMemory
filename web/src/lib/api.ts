@@ -314,6 +314,11 @@ export const deleteNode = (user: string, id: string) =>
   call<void>('DELETE', `nodes/${q(id)}`, undefined, user);
 export const restoreNode = (user: string, id: string) =>
   call<NodeInfo>('POST', `nodes/${q(id)}/restore`, undefined, user);
+/** Перенос правила (M9.1, правила проекта §9): заметка Rules → правило проекта своего решения
+ * `solution` или правило проекта → Rules; `path` — путь правила в цели (без него — прежний). Новая
+ * заметка — в ответе, источник — в корзине. Только человек; путь занят — 409 `code: path_taken`. */
+export const ruleMove = (user: string, id: string, body: { to: 'all' | 'project'; solution?: string; path?: string }) =>
+  call<{ node: NodeInfo; from: string }>('POST', `nodes/${q(id)}/rule-move`, body, user);
 export const listTrash = (user: string, space?: string) =>
   call<{ items: NodeInfo[] }>(
     'GET',
@@ -2236,7 +2241,8 @@ export interface TokenStat {
 }
 
 /** Сессия агента (`GET /sessions`, `GET /sessions/{id}`). `tokens` — по событию
- * (`session_start`, `recovery`, `rules` — резерв Rules этих событий, `prompt`, `post_tool`,
+ * (`session_start`, `recovery`, `rules` — резерв Rules этих событий, `project_rules` — резерв
+ * правил проекта, M9.1, `prompt`, `post_tool`,
  * `brief`, `pre_tool`, `post_tool_local`, `subagent_local`, `search`, `read`, `mcp`, `mcp_read` —
  * чтения из MCP с токенами 0: их токены — в `mcp`). */
 export interface SessionItem {
@@ -2472,20 +2478,37 @@ export interface RulesStatus {
   warn_count?: number;
   warn_tokens?: number;
   warning: 'rules_heavy' | null;
+  /** Правила проекта решения запроса (M9.1, правила проекта §7.3; признак `project_rules`): те же
+   * поля по каталогу `rules/` решения, порог — отдельно; `null` — решения нет в запросе или к нему
+   * нет доступа. Старый сервер поля не шлёт. */
+  project?: RulesStatus | null;
 }
 
 /** Пороги Rules по умолчанию (M6 §8): настройка без сохранённого значения. */
 export const RULES_WARN_DEFAULT = { count: 10, tokens: 1500 } as const;
 
-export const rulesStatus = (user?: string) =>
-  call<{ rules: RulesStatus | null }>('GET', 'index/status?only=rules', undefined, user);
+/** Rules пользователя; `solution` (GUID) — ещё правила проекта этого решения в `rules.project`
+ * (M9.1 §7.3: параметр запроса, заголовок решения WebUI не шлёт). */
+export const rulesStatus = (user?: string, solution?: string) =>
+  call<{ rules: RulesStatus | null }>(
+    'GET',
+    `index/status?only=rules${solution ? `&solution=${q(solution)}` : ''}`,
+    undefined,
+    user,
+  );
 
-/** Текст плашки `rules_heavy` (ссылка «Настройки» на пороги — рядом, в разметке). */
-export const rulesHeavyText = (r: RulesStatus): string =>
-  `Правил много: ${r.count}, L1 в сумме ≈ ${r.l1_tokens} токенов — дайджест каждой сессии ` +
+/** Плашка `rules_heavy`: `what` — чьи правила, `where` — чьи сессии. */
+const heavyText = (r: RulesStatus, what: string, where: string): string =>
+  `${what} много: ${r.count}, L1 в сумме ≈ ${r.l1_tokens} токенов — дайджест каждой сессии${where} ` +
   `выдаёт их сверх бюджета. Порог — ${r.warn_count ?? RULES_WARN_DEFAULT.count} правил или ` +
   `${r.warn_tokens ?? RULES_WARN_DEFAULT.tokens} токенов: объедините или сократите правила ` +
   'либо поднимите порог.';
+
+/** Текст плашки `rules_heavy` (ссылка «Настройки» на пороги — рядом, в разметке). */
+export const rulesHeavyText = (r: RulesStatus): string => heavyText(r, 'Правил', '');
+
+/** Текст плашки «много правил» у строки «Rules» решения (M9.1, правила проекта §10.1). */
+export const projectRulesHeavyText = (r: RulesStatus): string => heavyText(r, 'Правил проекта', ' проекта');
 
 /** Адрес порогов Rules на странице «Подключение агента»; `user` — чужой пользователь
  * (администратор открывает плашку другого пользователя, аудит 2, B14), без него — свой. */

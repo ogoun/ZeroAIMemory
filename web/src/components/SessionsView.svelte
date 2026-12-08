@@ -76,6 +76,7 @@
   const EVENT_TITLE: Record<string, string> = {
     session_start: 'дайджест при старте',
     rules: 'Rules (резерв дайджеста и восстановления)',
+    project_rules: 'правила проекта (резерв дайджеста и восстановления)',
     recovery: 'восстановление',
     prompt: 'подсказки к запросу',
     post_tool: 'подсказки после инструмента',
@@ -301,6 +302,7 @@
     session_end: 'конец сессии',
     catch_up: 'догоняющий (сессия оборвалась)',
     manual: 'вручную (zam session snapshot)',
+    proxy: 'из шагов посредника',
   };
 
   let snap = $state<SessionSnapshot | null>(null);

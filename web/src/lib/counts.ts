@@ -70,9 +70,10 @@ export const proposalsOpen = (c: ProposalOpen | null | undefined): number => (c 
  * вопрос, решения по идее), заметки и папки (создание, удаление, восстановление), Vault
  * (создание, удаление, перенос), очистка карты кода (`DELETE code?solution=`), перенос выжимки
  * кэша в память, решение по кандидату в Rules (M7.3 §6.7 пп. 4–5: «Принять» создаёт заметку
- * Rules, оба решения меняют «кандидаты: N»), импорт документов в заметки (commit, M8.6). Правка
- * текста заметки, вложения, захват задачи и оценка записи числа не меняют. Применяет `request`
- * (`api.ts`). */
+ * Rules, оба решения меняют «кандидаты: N»), импорт документов в заметки (commit, M8.6), перенос
+ * правила между Rules и решением (`rule-move`, M9.1: заметка в одном пространстве, источник — в
+ * корзине). Правка текста заметки, вложения, захват задачи и оценка записи числа не меняют.
+ * Применяет `request` (`api.ts`). */
 export function changesCounts(method: string, path: string): boolean {
   if (method === 'GET') return false;
   const p = path.split('?')[0];
@@ -83,7 +84,7 @@ export function changesCounts(method: string, path: string): boolean {
   if (/^entries\/[^/]+\/(restore|supersede|retract|answer|decide|adopt|review|propose)$/.test(p)) return true;
   if (p === 'nodes') return method === 'POST';
   if (/^nodes\/[^/]+$/.test(p)) return method === 'DELETE';
-  if (/^nodes\/[^/]+\/restore$/.test(p)) return true;
+  if (/^nodes\/[^/]+\/(restore|rule-move)$/.test(p)) return true;
   if (/^vault\/[^/]+$/.test(p)) return method === 'DELETE';
   return /^vault\/[^/]+\/move$/.test(p) || /^cache\/[^/]+\/promote$/.test(p);
 }

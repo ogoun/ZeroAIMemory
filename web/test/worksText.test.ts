@@ -177,11 +177,11 @@ test('works_proposal_texts', () => {
   assert.equal(proposalAuthorText('model', 'model:qwen3-30b'), 'модель qwen3-30b');
   assert.equal(proposalAuthorText('agent', 's-42', 's-42'), 'агент, сессия s-42');
   assert.equal(proposalAuthorText('agent', null, null), 'агент');
-  assert.equal(rulesTokensText({ now: 1840, after: 1990 }), 'Rules в каждой сессии: 1 840 → 1 990 токенов (+150)');
+  assert.equal(rulesTokensText({ now: 1840, after: 1990 }, 'all'), 'Rules в каждой сессии: 1 840 → 1 990 токенов (+150)');
   // форма слова — по второму числу
-  assert.equal(rulesTokensText({ now: 0, after: 43 }), 'Rules в каждой сессии: 0 → 43 токена (+43)');
-  assert.equal(rulesTokensText({ now: 20, after: 21 }), 'Rules в каждой сессии: 20 → 21 токен (+1)');
-  assert.equal(rulesTokensText(null), '');
+  assert.equal(rulesTokensText({ now: 0, after: 43 }, 'all'), 'Rules в каждой сессии: 0 → 43 токена (+43)');
+  assert.equal(rulesTokensText({ now: 20, after: 21 }, 'all'), 'Rules в каждой сессии: 20 → 21 токен (+1)');
+  assert.equal(rulesTokensText(null, 'all'), '');
 });
 
 test('works_admin_summary_texts', () => {

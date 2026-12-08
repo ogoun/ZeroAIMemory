@@ -6,6 +6,9 @@
   export type TreeChange = { kind: 'moved' | 'removed' | 'restored'; user: string; node: NodeInfo };
   /** Что раскрыть и выделить: узел `path` пространства `space` пользователя `user`. */
   export type Reveal = { user: string; space: string; path: string };
+  /** Что перечитать: пространства `spaces` (id) пользователя `user` и его корзину — после переноса
+   * правила со страницы заметки (M9.1, правила проекта §10.3). */
+  export type TreeRefresh = { user: string; spaces: string[] };
 </script>
 
 <script lang="ts">
@@ -27,6 +30,7 @@
     rulesHeavyText,
     rulesSettingsHref,
     onRulesSettingsChanged,
+    projectRulesHeavyText,
     rulesStatus,
     spaceMatches,
     spaceRef,
@@ -44,6 +48,7 @@
   import { viewport } from '../lib/viewport.svelte';
   import { canWrite, spaceRights } from '../lib/spaceAccess.svelte';
   import { hasFeature } from '../lib/features.svelte';
+  import { PROJECT_RULES_DIR, isProjectRulePath, rootWithoutRules } from '../lib/projectRules';
 
   interface Props {
     /** Пользователи; свой — первым. */
@@ -53,11 +58,13 @@
     heading?: string;
     route: Route;
     reveal: Reveal | null;
+    /** Изменение со страницы заметки: перечитать пространства и корзину. */
+    refresh?: TreeRefresh | null;
     onchange: (c: TreeChange) => void;
     onexpired: () => void;
   }
 
-  let { users, ownId, heading = 'Пользователи', route, reveal, onchange, onexpired }: Props = $props();
+  let { users, ownId, heading = 'Пользователи', route, reveal, refresh = null, onchange, onexpired }: Props = $props();
 
   // Ключи состояния: `u|<user>` — пространства пользователя, `sol|<user>` — группа решений,
   // `s|<user>|<ref>` — корень пространства, `n|<user>|<ref>|<path>` — папка, `t|<user>` — корзина.
@@ -77,6 +84,10 @@
   let errs = $state<Record<string, string>>({});
   /** Rules пользователя (`rules_heavy` — плашка у пространства Rules, M6 §8). */
   let rules = $state<Record<string, RulesStatus | null>>({});
+  /** Правила проекта решений (`rules.project`; плашка у строки «Rules» решения, M9.1 §10.1); ключ
+   * — `kProj`, нет ключа — не загружены. */
+  let projRules = $state<Record<string, RulesStatus | null>>({});
+  const kProj = (u: string, guid: string) => `${u}|${guid}`;
 
   /** Открытых кандидатов в Rules своего пользователя (кэш `proposals/counts`, общий с шапкой). */
   const candidatesOf = (uid: string): number => (uid === ownId ? (proposalCounts.get(uid, 'rules')?.rules ?? 0) : 0);
@@ -143,6 +154,18 @@
     }
   }
 
+  /** Правила проекта решения `guid` для плашки «много правил» строки «Rules»; сбой — без плашки. */
+  async function loadProjectRules(uid: string, guid: string) {
+    const k = kProj(uid, guid);
+    projRules[k] ??= null;
+    try {
+      projRules[k] = (await rulesStatus(uid, guid)).rules?.project ?? null;
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 401) onexpired();
+      projRules[k] = null;
+    }
+  }
+
   async function loadKids(uid: string, ref: string, path: string) {
     const k = path ? kNode(uid, ref, path) : kSpace(uid, ref);
     busy[k] = true;
@@ -150,7 +173,14 @@
     try {
       kids[k] = (await listChildren(uid, ref, path)).items;
     } catch (e) {
-      fail(k, e);
+      // папки `rules` решения нет (M9.1 §10.1): правил проекта нет — «Пусто», не ошибка
+      const none =
+        path === PROJECT_RULES_DIR &&
+        e instanceof ApiError &&
+        e.status === 404 &&
+        spaces[uid]?.some((s) => s.kind === 'solution' && spaceRef(s) === ref);
+      if (none) kids[k] = [];
+      else fail(k, e);
     } finally {
       busy[k] = false;
     }
@@ -179,14 +209,19 @@
   function toggleSpace(uid: string, ref: string) {
     const k = kSpace(uid, ref);
     void toggle(k, () => loadKids(uid, ref, ''), !!kids[k]);
-    if (open[k]) counts.invalidate(uid, ref);
+    if (open[k]) {
+      counts.invalidate(uid, ref);
+      // и плашку правил проекта решения (её загрузит эффект ниже)
+      delete projRules[kProj(uid, ref)];
+    }
   }
 
   /** Id описания числа в дереве (`aria-describedby`): пользователь, пространство, журнал. */
   const countId = (uid: string, ref: string, j = '') => `tree-count-${uid}-${ref}${j ? `-${j}` : ''}`;
 
-  /** Перечитывает раскрытые уровни пространства после изменения. */
-  async function refreshSpace(uid: string, ref: string) {
+  /** Перечитывает раскрытые уровни пространства после изменения; `paths` — изменённые узлы (нет —
+   * неизвестно какие). */
+  async function refreshSpace(uid: string, ref: string, paths?: string[]) {
     const root = kSpace(uid, ref);
     const prefix = `n|${uid}|${ref}|`;
     const loads: Promise<void>[] = [];
@@ -199,6 +234,8 @@
     }
     // создание, перемещение, удаление и восстановление в Rules меняют плашку `rules_heavy`
     if (spaces[uid]?.some((s) => s.kind === 'rules' && spaceRef(s) === ref)) loads.push(loadRules(uid));
+    // запись в `rules/…` решения — плашку его правил проекта (M9.1 §10.1)
+    if (kProj(uid, ref) in projRules && (!paths || paths.some(isProjectRulePath))) loads.push(loadProjectRules(uid, ref));
     await Promise.all(loads);
   }
 
@@ -207,12 +244,43 @@
     else delete trash[uid];
   }
 
-  // Пороги Rules сменили («Подключение агента») — плашки перечитываются.
+  // Пороги Rules сменили («Подключение агента») — плашки перечитываются (и правил проекта: порог
+  // общий, считается отдельно).
   $effect(() =>
     onRulesSettingsChanged(() => {
       for (const uid of Object.keys(rules)) void loadRules(uid);
+      for (const k of Object.keys(projRules)) {
+        const [uid, guid] = k.split('|');
+        void loadProjectRules(uid, guid);
+      }
     }),
   );
+
+  // Плашка правил проекта (M9.1 §10.1): статус раскрытого решения — у сервера с правилами проекта;
+  // без признака запросов нет.
+  $effect(() => {
+    if (!hasFeature('project_rules')) return;
+    for (const [uid, list] of Object.entries(spaces)) {
+      for (const s of list) {
+        const guid = s.kind === 'solution' ? s.agent_solution_id : null;
+        if (guid && open[kSpace(uid, guid)])
+          untrack(() => {
+            if (!(kProj(uid, guid) in projRules)) void loadProjectRules(uid, guid);
+          });
+      }
+    }
+  });
+
+  // Перенос правила со страницы заметки (M9.1 §10.3): оба пространства и корзина перечитываются.
+  $effect(() => {
+    const r = refresh;
+    if (r) untrack(() => void refreshFrom(r));
+  });
+
+  async function refreshFrom(r: TreeRefresh) {
+    const list = (spaces[r.user] ?? []).filter((s) => r.spaces.includes(s.id));
+    await Promise.all([...list.map((s) => refreshSpace(r.user, spaceRef(s))), refreshTrash(r.user)]);
+  }
 
   // Свой пользователь раскрыт сразу.
   $effect(() => {
@@ -255,13 +323,21 @@
 
   // ---- контекстное меню и действия ----
 
-  type Target = { uid: string; space: Space; node: NodeInfo | null };
+  /** Цель меню: узел пространства, корень (`node: null`) или строка «Rules» решения (`rules`). */
+  type Target = { uid: string; space: Space; node: NodeInfo | null; rules?: boolean };
 
   // признаки сервера (M8.6): пункты «Импорт…» и «Экспорт…» — только у сервера, который их умеет;
   // `/health` — при показе дерева, к первому меню ответ уже есть
   void hasFeature('doc_import');
 
   function itemsFor(t: Target): MenuItem[] {
+    // строка «Rules» решения (M9.1 §10.1): «Новое правило» — `rules/<имя>`, папку заводит сервер; у
+    // участника `ro` меню нет
+    if (t.rules) {
+      return canWrite(t.uid, spaceRef(t.space))
+        ? [{ label: 'Новое правило', action: () => askCreate(t, PROJECT_RULES_DIR, 'note', 'Новое правило') }]
+        : [];
+    }
     const base = t.node ? (t.node.kind === 'folder' ? t.node.path : parentPath(t.node.path)) : '';
     const node = t.node;
     // экспорт заметки (M8.6) — чтение: есть и у участника `ro`
@@ -353,7 +429,7 @@
       ondone: () => {
         open[kSpace(t.uid, ref)] = true;
         for (let p = folder; p; p = parentPath(p)) open[kNode(t.uid, ref, p)] = true;
-        void refreshSpace(t.uid, ref);
+        void refreshSpace(t.uid, ref, [folder]);
       },
     });
   }
@@ -399,11 +475,11 @@
     menu = { x: r.left, y: r.bottom + 2, items: itemsFor(t) };
   }
 
-  function askCreate(t: Target, base: string, kind: NodeKind) {
+  function askCreate(t: Target, base: string, kind: NodeKind, title = kind === 'note' ? 'Новая заметка' : 'Новая папка') {
     const ref = spaceRef(t.space);
     const where = base ? `${t.space.name} / ${base}` : t.space.name;
     ask = {
-      title: kind === 'note' ? 'Новая заметка' : 'Новая папка',
+      title,
       message: `В «${where}». Через «/» можно указать вложенный путь.`,
       label: 'Имя',
       placeholder: kind === 'note' ? 'Например, Установка' : 'Например, Инструменты',
@@ -420,7 +496,7 @@
           open[kSpace(t.uid, ref)] = true;
           for (let p = parentPath(n.path); p; p = parentPath(p)) open[kNode(t.uid, ref, p)] = true;
           if (kind === 'folder') open[kNode(t.uid, ref, n.path)] = true;
-          await refreshSpace(t.uid, ref);
+          await refreshSpace(t.uid, ref, [n.path]);
           if (kind === 'note') go({ name: 'node', user: t.uid, space: ref, node: n.id, anchor: null });
         }),
     };
@@ -439,7 +515,7 @@
           if (path === node.path) return;
           const moved = await moveNode(t.uid, node.id, path);
           for (let p = parentPath(moved.path); p; p = parentPath(p)) open[kNode(t.uid, ref, p)] = true;
-          await refreshSpace(t.uid, ref);
+          await refreshSpace(t.uid, ref, [node.path, moved.path]);
           onchange({ kind: 'moved', user: t.uid, node: moved });
         }),
     };
@@ -456,7 +532,7 @@
       run: () =>
         guarded(async () => {
           await deleteNode(t.uid, node.id);
-          await refreshSpace(t.uid, ref);
+          await refreshSpace(t.uid, ref, [node.path]);
           await refreshTrash(t.uid);
           onchange({ kind: 'removed', user: t.uid, node });
         }),
@@ -471,7 +547,7 @@
       await loadTrash(uid);
       await loadSpaces(uid);
       const s = spaces[uid]?.find((x) => x.id === n.space_id);
-      if (s) await refreshSpace(uid, spaceRef(s));
+      if (s) await refreshSpace(uid, spaceRef(s), [n.path]);
       onchange({ kind: 'restored', user: uid, node: n });
     } catch (e) {
       fail(k, e);
@@ -558,12 +634,14 @@
 {/snippet}
 
 {#snippet nodeList(uid: string, space: Space, key: string, depth: number)}
+  <!-- корень решения — без папки `rules`: она строкой «Rules» решения (M9.1 §10.1) -->
+  {@const list = kids[key] && space.kind === 'solution' && key.startsWith('s|') && hasFeature('project_rules') ? rootWithoutRules(kids[key]) : kids[key]}
   {@render status(key)}
-  {#if kids[key]?.length === 0}
+  {#if list?.length === 0}
     <div class="tree-note muted" style:--depth={depth}>Пусто</div>
   {/if}
   <ul>
-    {#each kids[key] ?? [] as n (n.id)}
+    {#each list ?? [] as n (n.id)}
       {@const ref = spaceRef(space)}
       {@const k = kNode(uid, ref, n.path)}
       {@const expandable = n.kind === 'folder' || n.has_children}
@@ -640,6 +718,51 @@
   >
 {/snippet}
 
+<!-- строка «Rules» решения (M9.1, правила проекта §10.1): правила проекта — узлы под `rules`,
+     первым пунктом под решением, своим и чужим; папки нет — «Пусто»; меню — «Новое правило» при праве
+     записи; плашка «много правил» — по `rules.project` статуса решения -->
+{#snippet projectRules(uid: string, s: Space, depth: number)}
+  {@const ref = spaceRef(s)}
+  {@const k = kNode(uid, ref, PROJECT_RULES_DIR)}
+  {@const pr = projRules[kProj(uid, ref)]}
+  {@const target = { uid, space: s, node: null, rules: true }}
+  <ul aria-label="Правила проекта: {s.name}">
+    <li>
+      <div class="tree-row" style:--depth={depth} oncontextmenu={(e) => menuAt(e, target)} role="presentation">
+        <button
+          type="button"
+          class="twisty"
+          aria-expanded={!!open[k]}
+          aria-label={open[k] ? 'Свернуть Rules' : 'Развернуть Rules'}
+          onclick={() => toggle(k, () => loadKids(uid, ref, PROJECT_RULES_DIR), !!kids[k])}
+        >
+          {@render chevron(!!open[k])}
+        </button>
+        <button
+          type="button"
+          class="label"
+          title="Правила проекта: в начале каждой сессии этого проекта"
+          onclick={() => toggle(k, () => loadKids(uid, ref, PROJECT_RULES_DIR), !!kids[k])}
+        >
+          {@render icon('rules')}<span class="name">Rules</span>
+          {#if pr?.warning === 'rules_heavy'}<span class="tag heavy" title={projectRulesHeavyText(pr)}>много правил</span>{/if}
+        </button>
+        {#if canWrite(uid, ref)}
+          <button type="button" class="more" aria-label="Действия: Rules {s.name}" onclick={(e) => menuBelow(e, target)}>⋯</button>
+        {/if}
+      </div>
+      {#if open[k]}
+        {#if pr?.warning === 'rules_heavy'}
+          <div class="tree-note heavy" role="note" style:--depth={depth + 1}>
+            {projectRulesHeavyText(pr)} <a href={rulesSettingsHref(uid === ownId ? null : uid)}>Настройки</a>
+          </div>
+        {/if}
+        {@render nodeList(uid, s, k, depth + 1)}
+      {/if}
+    </li>
+  </ul>
+{/snippet}
+
 {#snippet spaceRow(uid: string, s: Space, depth: number)}
   {@const ref = spaceRef(s)}
   {@const k = kSpace(uid, ref)}
@@ -701,6 +824,9 @@
         <div class="tree-note heavy" role="note" style:--depth={depth + 1}>
           {rulesHeavyText(rules[uid]!)} <a href={rulesSettingsHref(uid === ownId ? null : uid)}>Настройки</a>
         </div>
+      {/if}
+      {#if s.kind === 'solution' && hasFeature('project_rules')}
+        {@render projectRules(uid, s, depth + 1)}
       {/if}
       {#if js.length}
         <ul class="journals" aria-label="Журналы: {s.name}">

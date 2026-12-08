@@ -11,6 +11,7 @@
 // `node --test` (`web/test/tidyCard.test.ts`).
 import { plural } from './plural.ts';
 import { kindNoun, type FileFact } from './recordTools.ts';
+import type { RuleScope } from './projectRules';
 
 /** Тип кандидата сборщика (`zam_store::tidy::CandidateType`). */
 export type TidyCandidate = 'contradiction' | 'probe_fail' | 'stale' | 'near_duplicate' | 'noisy';
@@ -604,12 +605,16 @@ export function decidedLine(f: Pick<TidyFields, 'op' | 'records'>, how: 'apply' 
   }
 }
 
-/** Кандидат в Rules (решение 185): подписи и последствия кнопок; `tokens` — прирост Rules в
- * дайджесте каждой сессии (`rules_tokens.after − now`). */
-export function ruleButtons(tokens: number | null): { add: DecisionButton; decline: DecisionButton } {
+/** Кандидат в Rules (решение 185): подписи и последствия кнопок; `tokens` — прирост правил цели в
+ * дайджесте каждой сессии (`rules_tokens.after − now`). Цель `project` (M9.1, правила проекта
+ * §10.2) — правила проекта `name`: тексты — как у кнопок сервера по умолчанию (§8.9). */
+export function ruleButtons(tokens: number | null, scope: RuleScope, name: string): { add: DecisionButton; decline: DecisionButton } {
   const n = tokens !== null && tokens > 0 ? `: ~${tokens} ${plural(tokens, 'токен', 'токена', 'токенов')}` : '';
+  const project = scope === 'project';
   return {
-    add: { label: 'Добавить в Rules', consequence: `правило будет в каждой сессии всех ваших проектов${n}` },
-    decline: { label: 'Не добавлять', consequence: 'Rules не меняются; источник больше не предлагается' },
+    add: project
+      ? { label: 'Добавить в правила проекта', consequence: `правило будет в каждой сессии проекта «${name}»${n}` }
+      : { label: 'Добавить в Rules', consequence: `правило будет в каждой сессии всех ваших проектов${n}` },
+    decline: { label: 'Не добавлять', consequence: `${project ? 'правила проекта' : 'Rules'} не меняются; источник больше не предлагается` },
   };
 }

@@ -219,11 +219,12 @@ test('tidy_decided_line_and_rule_buttons', () => {
   assert.equal(decidedLine(f, 'decline', true), 'Запись верна: «Страж HTTP-клиента» — ссылки на файлы подтверждены.');
   assert.equal(decidedLine(f, 'apply'), 'Отозвано: «Страж HTTP-клиента».');
   assert.equal(decidedLine(stale({ op: 'confirm', target: 'i:A' }), 'apply'), 'Гипотеза подтверждена: «Страж HTTP-клиента».');
-  const r = ruleButtons(152);
+  const r = ruleButtons(152, 'all', '');
   assert.equal(r.add.label, 'Добавить в Rules');
   assert.equal(r.add.consequence, 'правило будет в каждой сессии всех ваших проектов: ~152 токена');
   assert.equal(r.decline.label, 'Не добавлять');
-  assert.equal(ruleButtons(null).add.consequence, 'правило будет в каждой сессии всех ваших проектов');
+  assert.equal(r.decline.consequence, 'Rules не меняются; источник больше не предлагается');
+  assert.equal(ruleButtons(null, 'all', '').add.consequence, 'правило будет в каждой сессии всех ваших проектов');
   // операция confirm — текстом, в «Применено»
   const c = stale({ op: 'confirm', target: 'i:A', evidence: 'i:B' }, { related: [rec('i:B', 'Аудит', 'L1', { certainty: 'theorem' })] });
   assert.match(opText(c), /^Подтвердить гипотезу «Страж HTTP-клиента» \(i:A\): надёжность станет theorem, доказательство — более поздняя запись «Аудит» \(i:B\)\.$/);

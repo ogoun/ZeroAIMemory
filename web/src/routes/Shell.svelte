@@ -28,7 +28,7 @@
   import LazyFail from '../components/LazyFail.svelte';
   import NavMore from '../components/NavMore.svelte';
   import Search from '../components/Search.svelte';
-  import Tree, { type Reveal, type TreeChange } from '../components/Tree.svelte';
+  import Tree, { type Reveal, type TreeChange, type TreeRefresh } from '../components/Tree.svelte';
   import TasksView from '../components/TasksView.svelte';
   import VaultView from '../components/VaultView.svelte';
   import RechunkBanner from '../components/RechunkBanner.svelte';
@@ -74,6 +74,8 @@
   let drawer = $state(false);
   let opened = $state<{ user: string; node: NodeInfo } | null>(null);
   let reveal = $state<Reveal | null>(null);
+  /** Что перечитать дереву после изменения со страницы заметки (перенос правила, M9.1 §10.3). */
+  let treeRefresh = $state<TreeRefresh | null>(null);
   let reloadKey = $state(0);
   /** Телефон и планшет: дерево — выдвижная панель (скрытая недоступна с клавиатуры). */
   let narrow = $derived(viewport.current !== 'desktop');
@@ -580,7 +582,7 @@
     {/if}
     {#if usersError}<p class="error" role="alert">{usersError}</p>{/if}
     {#if users.length}
-      <Tree {users} ownId={me.user_id} heading={admin ? 'Пользователи' : 'Моя память'} {route} {reveal} {onchange} {onexpired} />
+      <Tree {users} ownId={me.user_id} heading={admin ? 'Пользователи' : 'Моя память'} {route} {reveal} refresh={treeRefresh} {onchange} {onexpired} />
     {/if}
   </aside>
   <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
@@ -961,6 +963,7 @@
         {reloadKey}
         {nav}
         {onloaded}
+        onmoved={(r) => (treeRefresh = r)}
         {onexpired}
       />
     {:else}

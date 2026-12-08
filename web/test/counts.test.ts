@@ -93,6 +93,8 @@ test('changes_counts_rule', () => {
     ['POST', 'proposals/01ABC/decline'],
     // импорт документов в заметки (M8.6): commit создаёт заметки
     ['POST', 'spaces/knowledge/docs/import/commit'],
+    // перенос правила (M9.1, правила проекта §9): заметка в другом пространстве, источник — в корзине
+    ['POST', 'nodes/01ABC/rule-move'],
   ];
   for (const [m, p] of yes) assert.equal(changesCounts(m, p), true, `${m} ${p}`);
   const no: [string, string][] = [
