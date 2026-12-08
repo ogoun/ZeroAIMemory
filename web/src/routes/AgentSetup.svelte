@@ -842,8 +842,8 @@
       <li>
         Включить — <code>zam proxy enable</code> (агенты, найденные на машине; один —
         <code>zam proxy enable claude</code>, <code>codex</code> или <code>kimi</code>) или при подключении проекта —
-        <code>zam init --proxy on</code>.{#if setup?.proxy}
-          Без <code>--proxy</code> <code>zam init</code> следует умолчанию сервера: сейчас посредник
+        <code>zam init --proxy on</code>. {#if setup?.proxy}Без <code>--proxy</code> <code>zam init</code>
+          следует умолчанию сервера: сейчас посредник
           {setup.proxy.default_enabled ? 'включается' : 'не включается'}.{/if}
       </li>
       <li>Выключить — <code>zam proxy disable</code>: агент снова обращается к API модели напрямую.</li>

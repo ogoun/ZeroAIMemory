@@ -1059,6 +1059,8 @@
       <p class="muted small" data-testid="proposal-tokens">
         {rulesTokensText(card.rules_tokens, aScope)}{contentEdited ? ' — по исходному тексту; правка пересчитается при принятии' : ''}
       </p>
+    {:else}
+      <p class="muted small" data-testid="proposal-tokens">Сумма для выбранной цели посчитается при принятии</p>
     {/if}
     {#if card.shell}<p class="warn small" role="note">В тексте есть команды shell — проверьте их.</p>{/if}
   {/if}

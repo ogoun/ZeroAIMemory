@@ -3,10 +3,12 @@
   // и «В общие» открытой заметки, `DocView`): одна операция сервера (`POST /nodes/{id}/rule-move`) —
   // новая заметка в цели от имени человека, источник — в корзине.
   // - «В проект…» (заметка Rules): своё решение и путь правила в нём (по умолчанию — тот же).
-  // - «В общие» (правило проекта своего решения): подтверждение; путь занят (409 `path_taken`) —
-  //   текст сервера с адресом и поле пути для правки.
-  // Отказы сервера (403, 409, 422) — текстом в окне (`errorText`). Каркас — общий `FormDialog`.
-  import { untrack } from 'svelte';
+  // - «В общие» (правило проекта своего решения): подтверждение; путь занят (409) — поле пути для
+  //   правки.
+  // Путь занят (409 `path_taken`) — «Путь <адрес> уже занят — укажите другой путь» (адрес —
+  // `problem.path`); прочие отказы сервера (403, 409, 422) — текстом в окне (`errorText`). После
+  // отказа фокус — на поле пути. Каркас — общий `FormDialog`.
+  import { tick, untrack } from 'svelte';
   import FormDialog from './FormDialog.svelte';
   import { ApiError, errorText, listSpaces, ruleMove, type NodeInfo, type Space } from '../lib/api';
   import { projectRuleRel, ruleAddress, ruleTargetLabel, type RuleScope } from '../lib/projectRules';
@@ -37,6 +39,14 @@
   /** «В общие»: путь занят (409) — окно с полем пути вместо подтверждения. */
   let taken = $state(false);
   let withPath = $derived(to === 'project' || taken);
+  let pathEl = $state<HTMLInputElement | null>(null);
+
+  /** Адрес занятого пути из 409 `path_taken` (`problem.path`), иначе `null`. */
+  function takenAddress(e: unknown): string | null {
+    if (!(e instanceof ApiError) || e.status !== 409 || e.problem?.code !== 'path_taken') return null;
+    const a = e.problem?.path;
+    return typeof a === 'string' && a ? a : null;
+  }
 
   $effect(() => {
     if (to !== 'project') return;
@@ -63,9 +73,11 @@
       r = await ruleMove(user, node.id, body);
     } catch (e) {
       if (e instanceof ApiError && e.status === 401) return onexpired();
-      // путь занят: текст сервера называет адрес и заметку — путь правится в поле
+      // путь занят — путь правится в поле (у «В общие» оно появляется с `taken`); фокус — на нём
       if (e instanceof ApiError && e.status === 409) taken = true;
-      throw new Error(errorText(e));
+      void tick().then(() => pathEl?.focus());
+      const addr = takenAddress(e);
+      throw new Error(addr ? `Путь ${addr} уже занят — укажите другой путь` : errorText(e));
     }
     const newRel = to === 'project' ? (projectRuleRel(r.node.path) ?? p) : r.node.path;
     ondone(r.node, to === 'project' ? solution : 'rules', ruleAddress(to, newRel));
@@ -102,6 +114,7 @@
       Путь правила
       <!-- префикс адреса цели — видимый; в поле — путь правила -->
       <span class="row path-row"><span class="prefix" aria-hidden="true">{ruleAddress(to, '')}</span><input
+          bind:this={pathEl}
           bind:value={path}
           required
           spellcheck="false"

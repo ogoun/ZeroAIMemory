@@ -402,7 +402,10 @@
         oncancel={() => (moving = null)}
       />
     {/if}
-    <p class="moved" role="status" data-testid="rule-moved">{moved?.node === node ? moved.text : ''}</p>
+    {#if hasFeature('project_rules')}
+      <!-- живая область итога переноса правила — только у сервера с правилами проекта -->
+      <p class="moved" role="status" data-testid="rule-moved">{moved?.node === node ? moved.text : ''}</p>
+    {/if}
   </header>
 
   {#if error}

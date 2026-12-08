@@ -8,7 +8,7 @@
 // - участник `ro` видит «Rules» решения без меню.
 // Данные — REST: решение и кандидаты — токен администратора (агент), правила и пороги — сессия
 // человека (агенту запись в `rules/` закрыта).
-import { expect, test, type Browser, type Page } from '@playwright/test';
+import { expect, request as pwRequest, test, type Browser, type Page } from '@playwright/test';
 import { randomUUID } from 'node:crypto';
 import { loginChangingPassword } from './login';
 import { agent, human } from './seed-internal';
@@ -68,6 +68,23 @@ test.beforeAll(async () => {
   await agent('POST', 'solutions', { agent_solution_id: GUID, name: NAME });
 });
 
+/** Порог `rules.warn_count` администратора до `project_rules_heavy_plaque`: возвращается после
+ * теста своим контекстом сессии (`ADMIN_STATE`) — и когда страница теста уже закрыта (срок теста). */
+let warnBefore: number | undefined;
+test.afterEach(async () => {
+  if (warnBefore === undefined) return;
+  const rc = await pwRequest.newContext({ baseURL: base(), storageState: ADMIN_STATE });
+  try {
+    const { csrf } = (await (await rc.get('api/v1/auth/me')).json()) as { csrf: string };
+    const data = { rules: { warn_count: warnBefore } };
+    const r = await rc.fetch('api/v1/auth/settings', { method: 'PATCH', headers: { 'X-CSRF-Token': csrf }, data });
+    if (!r.ok()) throw new Error(`PATCH auth/settings: HTTP ${r.status()} ${await r.text()}`);
+    warnBefore = undefined;
+  } finally {
+    await rc.dispose();
+  }
+});
+
 test('project_rules_tree_row_first_empty', async ({ page }) => {
   const problems = watch(page);
   await openSolution(page);
@@ -112,23 +129,19 @@ test('project_rules_new_rule_root_without_rules', async ({ page }) => {
 test('project_rules_heavy_plaque', async ({ page }) => {
   const problems = watch(page);
   await page.goto(base());
-  const before = (await human<{ rules?: { warn_count: number } }>(page, 'GET', 'auth/settings')).rules?.warn_count ?? 10;
+  warnBefore ??= (await human<{ rules?: { warn_count: number } }>(page, 'GET', 'auth/settings')).rules?.warn_count ?? 10;
   // второе правило: при пороге 1 правил проекта «много»
   await humanRule(page, `второе-${stamp()}`, 'Второе правило проекта для плашки.');
   await human(page, 'PATCH', 'auth/settings', { rules: { warn_count: 1 } });
-  try {
-    await openSolution(page);
-    const list = rulesList(page);
-    const tag = list.getByRole('button', { name: /^Rules/ }).locator('.tag.heavy');
-    await expect(tag).toHaveText('много правил');
-    await expect(tag).toHaveAttribute('title', /^Правил проекта много: 2, L1 в сумме ≈ \d+ токен/);
-    await list.getByRole('button', { name: 'Развернуть Rules', exact: true }).click();
-    const note = list.getByRole('note').filter({ hasText: 'Правил проекта много' });
-    await expect(note).toContainText('дайджест каждой сессии проекта выдаёт их сверх бюджета');
-    await expect(note.getByRole('link', { name: 'Настройки' })).toHaveAttribute('href', '#/agent-setup#rules');
-  } finally {
-    await human(page, 'PATCH', 'auth/settings', { rules: { warn_count: before } });
-  }
+  await openSolution(page);
+  const list = rulesList(page);
+  const tag = list.getByRole('button', { name: /^Rules/ }).locator('.tag.heavy');
+  await expect(tag).toHaveText('много правил');
+  await expect(tag).toHaveAttribute('title', /^Правил проекта много: 2, L1 в сумме ≈ \d+ токен/);
+  await list.getByRole('button', { name: 'Развернуть Rules', exact: true }).click();
+  const note = list.getByRole('note').filter({ hasText: 'Правил проекта много' });
+  await expect(note).toContainText('дайджест каждой сессии проекта выдаёт их сверх бюджета');
+  await expect(note.getByRole('link', { name: 'Настройки' })).toHaveAttribute('href', '#/agent-setup#rules');
   expect(problems, problems.join('\n')).toEqual([]);
 });
 
@@ -182,7 +195,7 @@ test('project_rules_proposal_target', async ({ page }) => {
   await where.selectOption({ label: `Проект «${NAME}»` });
   // другая цель: подписи — проекта, сумма токенов — посчитается при принятии
   await expect(d.getByLabel('Путь в правилах проекта')).toHaveValue(aPath);
-  await expect(d.getByTestId('proposal-tokens')).toHaveCount(0);
+  await expect(d.getByTestId('proposal-tokens')).toHaveText('Сумма для выбранной цели посчитается при принятии');
   await d.getByRole('button', { name: 'Добавить в правила проекта', exact: true }).click();
   await expect(d).toBeHidden();
   await expect(page.getByTestId('proposals-status')).toHaveText(`Добавлено в правила проекта: solution:/rules/${aPath}.`);

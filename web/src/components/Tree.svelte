@@ -173,8 +173,10 @@
     try {
       kids[k] = (await listChildren(uid, ref, path)).items;
     } catch (e) {
-      // папки `rules` решения нет (M9.1 §10.1): правил проекта нет — «Пусто», не ошибка
+      // папки `rules` решения нет (M9.1 §10.1): правил проекта нет — «Пусто», не ошибка; у старого
+      // сервера (без признака `project_rules`) `rules` — обычная папка, её 404 — ошибка
       const none =
+        hasFeature('project_rules') &&
         path === PROJECT_RULES_DIR &&
         e instanceof ApiError &&
         e.status === 404 &&

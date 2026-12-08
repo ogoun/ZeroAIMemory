@@ -2,12 +2,13 @@
   // Расход моделей у посредника памяти на «Сессиях» (M9.1 §6.3, §8.3; признак `memory_proxy`;
   // ленивый чанк `SessionsView` — страница без признака его не грузит и запросов не шлёт):
   // - `session` задан — карточка сессии: таблица «Расход модели» по шагам посредника
-  //   (`GET /sessions/{id}/steps`, страницами по 500) и итог по загруженным шагам; шагов нет —
-  //   раздела нет **[решение исполнителя M9.1]**: у сессии без посредника он был бы пустым шумом;
+  //   (`GET /sessions/{id}/steps`, страницами по 200: полная страница — «загружены не все») и итог
+  //   по загруженным шагам; шагов нет — раздела нет **[решение исполнителя M9.1]**: у сессии без
+  //   посредника он был бы пустым шумом;
   // - `session` пуст — список: «Расход моделей за 7 дней» по агентам и, раскрытием, по проектам
   //   (`GET /usage/models?group=solution`: окно сервера — 7 суток UTC по сегодня, с «вне проекта»).
   // Токены — коротко (`fmtTokens`), точное число — в подсказке. Администратор — пользователя `user`
-  // (`X-Zam-User`). Истёкшая сессия — `onexpired`.
+  // (`X-Zam-User`). Сбой загрузки — строкой с кнопкой «Повторить». Истёкшая сессия — `onexpired`.
   import { untrack } from 'svelte';
   import { ApiError, errorText, getModelUsage, getSessionSteps, type ProxyStep, type Usage, type UsageAgg } from '../lib/api';
   import { href } from '../lib/router';
@@ -21,8 +22,8 @@
     onexpired,
   }: { session?: string | null; user?: string; solutions?: Map<string, string>; onexpired: () => void } = $props();
 
-  /** Шагов за запрос — предел `GET /sessions/{id}/steps`. */
-  const PAGE = 500;
+  /** Шагов за запрос (`limit` `GET /sessions/{id}/steps`): ответ из `PAGE` шагов — есть ещё. */
+  const PAGE = 200;
 
   const num = (n: number) => n.toLocaleString('ru-RU');
   /** Проект строки `group=solution`: имя из реестра, `""` — «вне проекта», неизвестный — GUID. */
@@ -61,6 +62,14 @@
   function more() {
     const s = steps;
     if (session && s?.items.length) void loadSteps(session, s.key, s.items[s.items.length - 1].seq);
+  }
+
+  /** Повтор после сбоя: шаги — с места сбоя (первая страница или следующая), 7 дней — заново. */
+  function retry() {
+    if (!session) return void loadWeek(user);
+    const key = `${user ?? ''}\n${session}`;
+    if (steps?.key === key && steps.items.length) more();
+    else void loadSteps(session, key);
   }
 
   // ---- 7 дней по агентам и проектам ----
@@ -112,12 +121,19 @@
   {@render tokens(u.reasoning)}
 {/snippet}
 
+{#snippet failed()}
+  {#if error}
+    <p class="error" role="alert">{error}</p>
+    <button type="button" disabled={busy} onclick={retry}>Повторить</button>
+  {/if}
+{/snippet}
+
 {#snippet usageHead()}
   <th class="n">Вход</th><th class="n">Из кэша</th><th class="n">В кэш</th><th class="n">Выход</th><th class="n">Рассуждения</th>
 {/snippet}
 
 {#if session}
-  {#if error}<p class="error" role="alert">{error}</p>{/if}
+  {@render failed()}
   {#if stepRows.length && steps}
     <section class="usage" aria-label="Расход модели">
       <h3>Расход модели</h3>
@@ -162,7 +178,7 @@
       Запросы агентов к моделям через посредник памяти за 7 суток UTC, с сессиями вне проектов. Как включить
       посредник — на странице <a href={href({ name: 'agentsetup' })}>подключения агента</a>.
     </p>
-    {#if error}<p class="error" role="alert">{error}</p>{/if}
+    {@render failed()}
     {#if weekItems === null && !error}
       <p class="muted">Загрузка…</p>
     {:else if weekItems && !weekItems.length}
@@ -176,7 +192,7 @@
               <tr data-agent={g.key}>
                 <td>{agentLabel(g.key)}</td>
                 <td class="n">{num(g.requests)}</td>
-                <td class="n">{g.errors ? num(g.errors) : ''}</td>
+                <td class="n">{num(g.errors)}</td>
                 {@render usageCells(g.usage)}
               </tr>
             {/each}
@@ -202,7 +218,7 @@
                   <td>{project(r.key)}</td>
                   <td>{agentLabel(r.agent)}</td>
                   <td class="n">{num(r.requests)}</td>
-                  <td class="n">{r.errors ? num(r.errors) : ''}</td>
+                  <td class="n">{num(r.errors)}</td>
                   {@render usageCells(r.usage)}
                 </tr>
               {/each}

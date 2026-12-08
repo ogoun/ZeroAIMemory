@@ -5,8 +5,8 @@
   // Режимы вне `available` видны, но недоступны, с пояснением «появится на этапе 2». Сохранение —
   // `PUT /solutions/{guid}/proxy` всем выбором: `putProxySettings` шлёт только `default`, `agents`,
   // `limit_tokens` (тело у сервера строгое); лимиты режима `limit` здесь не правятся и уходят
-  // прежними. Отказ (403, 404, 400 с пояснением сервера) — строкой у формы; истёкшая сессия —
-  // `onexpired`.
+  // прежними. Отказ (403, 404, 400 с пояснением сервера) — строкой у формы, у сбоя загрузки — с
+  // кнопкой «Повторить»; истёкшая сессия — `onexpired`.
   import {
     ApiError,
     errorText,
@@ -105,7 +105,7 @@
       {#each PROXY_MODES as m (m)}
         <label class="opt">
           <input type="radio" name="proxy-default-{guid}" value={m} bind:group={def} disabled={!avail(m)} />
-          {MODE_LABEL[m]}{#if !avail(m)}<span class="muted small"> — {SOON_TEXT}</span>{/if}
+          {MODE_LABEL[m]}{#if !avail(m)}<span class="muted small">{' '}— {SOON_TEXT}</span>{/if}
         </label>
       {/each}
     </fieldset>
@@ -133,7 +133,11 @@
     <div class="row">
       <button type="button" class="primary" disabled={busy || !dirty} onclick={save}>Сохранить</button>
     </div>
-  {:else if !error}
+  {:else if error}
+    <div class="row">
+      <button type="button" disabled={busy} onclick={load}>Повторить</button>
+    </div>
+  {:else}
     <p class="muted">Загрузка…</p>
   {/if}
   <p class="muted small" role="status">{status}</p>
