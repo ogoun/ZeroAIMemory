@@ -331,7 +331,7 @@ fn migrations_released_frozen() {
         assert_eq!(vs, &want, "{kind}: пропуски или порядок в SHA256SUMS");
     }
     assert_eq!(released["system"].len(), 7);
-    assert_eq!(released["user"].len(), 27);
+    assert_eq!(released["user"].len(), 28);
     for kind in ["user", "system"] {
         let top = released[kind].len() as u32;
         for e in std::fs::read_dir(root.join(kind)).unwrap().flatten() {
