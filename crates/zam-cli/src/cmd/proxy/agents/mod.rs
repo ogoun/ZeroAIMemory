@@ -313,6 +313,28 @@ pub fn enable(
         let was_on = prev.is_some_and(|e| e.enabled);
         let path = target_path(agent, &af, home, &ctx.env);
         let here = settings_path(agent, home, &ctx.env);
+        // каталога файла включённого агента нет (агент удалён, каталог перенесён): каталоги не
+        // создаются; названный — отказ, неназванный — пропуск, порт и отпечаток ключа прежние
+        // (решение контроллера M9.1, рецензия задачи 9, раунд 2, b)
+        if was_on && !path.parent().is_some_and(Path::is_dir) {
+            let dir = path.parent().unwrap_or(&path).display().to_string();
+            if is_named {
+                return Err(CliError::config(format!(
+                    "{}: каталог {dir} не найден (включён для {}) — выключите: zam proxy disable {}",
+                    title(agent),
+                    path.display(),
+                    arg(agent)
+                )));
+            }
+            lines.push(format!(
+                "{WARN}{}: каталог {dir} не найден — адреса посредника не обновлены; выключите: \
+                 zam proxy disable {}",
+                title(agent),
+                arg(agent)
+            ));
+            all_current = false;
+            continue;
+        }
         if is_named && path != here {
             lines.push(format!(
                 "{WARN}{}: включён для {}; сначала выключите (zam proxy disable {}), чтобы \
@@ -480,14 +502,20 @@ pub fn disable(
             continue;
         };
         match revert(agent, e) {
-            Ok(mut l) => {
+            Ok((mut l, keep_backup)) => {
                 lines.append(&mut l);
                 e.enabled = false;
                 e.auto_disabled = auto_reason.map(str::to_string);
                 e.saved.clear();
                 e.ours.clear();
                 e.sha_after.clear();
-                forget_backup(e);
+                // файла настроек нет — копия до включения остаётся на диске (единственная), её
+                // путь — в строке отчёта (решение контроллера M9.1, рецензия задачи 9, раунд 2, a)
+                if keep_backup {
+                    e.backup.clear();
+                } else {
+                    forget_backup(e);
+                }
                 e.created = false;
             }
             Err(why) => {
@@ -506,8 +534,10 @@ pub fn disable(
     Ok(lines)
 }
 
-/// Вернуть файл настроек включённого агента `agent` по его записи `e` (см. модуль).
-fn revert(agent: Agent, e: &AgentEntry) -> Result<Vec<String>, String> {
+/// Вернуть файл настроек включённого агента `agent` по его записи `e` (см. модуль): строки
+/// отчёта и признак «копию до включения не удалять» (файла настроек нет, копия — единственное,
+/// что от него осталось).
+fn revert(agent: Agent, e: &AgentEntry) -> Result<(Vec<String>, bool), String> {
     let path = PathBuf::from(&e.file);
     let shown = path.display();
     let io = |e: std::io::Error| format!("{shown}: {e}");
@@ -518,10 +548,13 @@ fn revert(agent: Agent, e: &AgentEntry) -> Result<Vec<String>, String> {
     {
         if e.created {
             std::fs::remove_file(&path).map_err(io)?;
-            return Ok(vec![format!(
-                "{}: {shown} удалён (его создал zam proxy enable) — {direct}",
-                title(agent)
-            )]);
+            return Ok((
+                vec![format!(
+                    "{}: {shown} удалён (его создал zam proxy enable) — {direct}",
+                    title(agent)
+                )],
+                false,
+            ));
         }
         let bak = PathBuf::from(&e.backup);
         if !e.backup.is_empty()
@@ -529,19 +562,30 @@ fn revert(agent: Agent, e: &AgentEntry) -> Result<Vec<String>, String> {
         {
             files::write_settings(&path, &old).map_err(io)?;
             let _ = std::fs::remove_file(&bak);
-            return Ok(vec![format!(
-                "{}: {shown} — прежний файл из копии, {direct}",
-                title(agent)
-            )]);
+            return Ok((
+                vec![format!(
+                    "{}: {shown} — прежний файл из копии, {direct}",
+                    title(agent)
+                )],
+                false,
+            ));
         }
     }
     let mut notes = Vec::new();
     let Some(bytes) = cur else {
-        notes.push(format!(
-            "{WARN}{}: {shown} нет — возвращать нечего",
-            title(agent)
-        ));
-        return Ok(notes);
+        let bak = Path::new(&e.backup);
+        let kept = !e.backup.is_empty() && bak.is_file();
+        notes.push(if kept {
+            format!(
+                "{WARN}{}: {shown} нет — возвращать нечего; копия файла до включения сохранена: \
+                 {}",
+                title(agent),
+                bak.display()
+            )
+        } else {
+            format!("{WARN}{}: {shown} нет — возвращать нечего", title(agent))
+        });
+        return Ok((notes, kept));
     };
     let text = String::from_utf8(bytes).map_err(|_| format!("{shown}: не UTF-8"))?;
     let new = match agent {
@@ -570,7 +614,7 @@ fn revert(agent: Agent, e: &AgentEntry) -> Result<Vec<String>, String> {
         "{}: {shown} — прежние значения ключей, {direct}",
         title(agent)
     ));
-    Ok(notes)
+    Ok((notes, false))
 }
 
 #[cfg(test)]

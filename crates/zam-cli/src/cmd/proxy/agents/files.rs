@@ -28,21 +28,30 @@ const LOCK_POLL: Duration = Duration::from_millis(50);
 
 /// Блокировка `agents.lock` (ожидание до [`LOCK_WAIT`]): держится, пока жив файл.
 pub fn lock(p: &ProxyPaths) -> Result<File, CliError> {
+    match lock_within(p, LOCK_WAIT) {
+        Ok(Some(f)) => Ok(f),
+        Ok(None) => Err(CliError::config(format!(
+            "{} занят другой командой zam proxy enable|disable — повторите позже",
+            p.agents_lock().display()
+        ))),
+        Err(e) => Err(CliError::config(format!(
+            "{}: {e}",
+            p.agents_lock().display()
+        ))),
+    }
+}
+
+/// Блокировка `agents.lock` с ожиданием до `wait`: занята дольше — `Ok(None)`; файл не
+/// открывается — ошибка. Короткое ожидание — у хука, который правит `config.toml` Kimi Code
+/// (решение контроллера M9.1, `hook::agent_timeout`).
+pub fn lock_within(p: &ProxyPaths, wait: Duration) -> std::io::Result<Option<File>> {
     let path = p.agents_lock();
-    let until = Instant::now() + LOCK_WAIT;
+    let until = Instant::now() + wait;
     loop {
-        match try_lock_file(&path) {
-            Ok(Some(f)) => return Ok(f),
-            Ok(None) if Instant::now() < until => std::thread::sleep(LOCK_POLL),
-            Ok(None) => {
-                return Err(CliError::config(format!(
-                    "{} занят другой командой zam proxy enable|disable — повторите позже",
-                    path.display()
-                )));
-            }
-            Err(e) => {
-                return Err(CliError::config(format!("{}: {e}", path.display())));
-            }
+        match try_lock_file(&path)? {
+            Some(f) => return Ok(Some(f)),
+            None if Instant::now() < until => std::thread::sleep(LOCK_POLL.min(wait)),
+            None => return Ok(None),
         }
     }
 }

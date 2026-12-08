@@ -1117,3 +1117,69 @@ fn init_proxy_stale_without_yes() {
     assert!(h.text(CODEX_FILE).contains("http://127.0.0.1:7811/k/"));
     assert_eq!(h.agents()["port"], 7811);
 }
+
+/// Рецензия задачи 9, раунд 2, a (решение контроллера M9.1): файла настроек включённого агента
+/// нет — `disable` выключает агента, а копию файла до включения не удаляет (она — всё, что от
+/// него осталось) и называет её путь; в `agents.json` ссылки на копию нет.
+#[test]
+fn proxy_disable_missing_file_keeps_backup() {
+    let h = Home::new("missing-file");
+    h.put(CLAUDE_FILE, lf(CLAUDE));
+    ok(&h.zam(&["proxy", "enable", "claude"]));
+    let bak = h.path(&format!("{CLAUDE_FILE}.zam-proxy.bak"));
+    assert_eq!(std::fs::read_to_string(&bak).unwrap(), lf(CLAUDE));
+    std::fs::remove_file(h.path(CLAUDE_FILE)).unwrap();
+    let o = h.zam(&["proxy", "disable", "claude"]);
+    ok(&o);
+    assert!(err(&o).contains("возвращать нечего"), "{}", err(&o));
+    assert!(
+        err(&o).contains("settings.json.zam-proxy.bak"),
+        "{}",
+        err(&o)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&bak).unwrap(),
+        lf(CLAUDE),
+        "копия цела"
+    );
+    let a = h.agents();
+    assert_eq!(a["agents"]["claude-code"]["enabled"], false, "{a}");
+    assert_eq!(a["agents"]["claude-code"]["backup"], "", "{a}");
+    assert!(!h.path(CLAUDE_FILE).exists(), "файл не создан");
+}
+
+/// Рецензия задачи 9, раунд 2, b (решение контроллера M9.1): каталога файла включённого агента
+/// нет — названный `enable` отказывает с кодом 1 и подсказкой выключить; при смене порта
+/// неназванный пропускается с предупреждением, порт в `agents.json` прежний; каталог не создаётся.
+#[test]
+fn proxy_enable_missing_agent_dir() {
+    let h = Home::new("missing-dir");
+    h.put(CLAUDE_FILE, lf(CLAUDE));
+    h.put(CODEX_FILE, lf(CODEX));
+    ok(&h.zam(&["proxy", "enable", "claude"]));
+    std::fs::remove_dir_all(h.path(".claude")).unwrap();
+    let o = h.zam(&["proxy", "enable", "claude"]);
+    assert_eq!(o.status.code(), Some(1), "{}", err(&o));
+    assert!(err(&o).contains("Claude Code: каталог"), "{}", err(&o));
+    assert!(err(&o).contains("zam proxy disable claude"), "{}", err(&o));
+    assert!(!h.path(".claude").exists(), "каталог не создан");
+
+    h.put(".zeroaimemory/config.toml", "[proxy]\nport = 7822\n");
+    let stub = h.codex_stub(true);
+    let o = h.zam_codex(&stub, &["proxy", "enable", "codex"]);
+    ok(&o);
+    assert!(
+        err(&o).contains("Claude Code: каталог")
+            && err(&o).contains("адреса посредника не обновлены"),
+        "{}",
+        err(&o)
+    );
+    assert!(h.text(CODEX_FILE).contains("http://127.0.0.1:7822/k/"));
+    assert!(!h.path(".claude").exists(), "каталог не создан");
+    let a = h.agents();
+    assert_eq!(a["agents"]["claude-code"]["enabled"], true, "{a}");
+    assert_eq!(
+        a["port"], 7811,
+        "порт — тот, что в адресах всех включённых: {a}"
+    );
+}

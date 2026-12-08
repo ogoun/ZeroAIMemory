@@ -250,6 +250,16 @@ fn source_path(agent: Agent, home: &Path, env: &[(String, String)]) -> PathBuf {
     source_in(agent, &agent_dir(agent, home, env))
 }
 
+/// Файл источника прокси агента для посредника: у включённого агента — в каталоге его файла
+/// настроек из `agents.json` (`file`; решение контроллера M9.1), иначе — [`source_path`].
+fn source_of(agent: Agent, af: &AgentsFile, home: &Path, env: &[(String, String)]) -> PathBuf {
+    af.agents
+        .get(agent.name())
+        .filter(|e| e.enabled && !e.file.is_empty())
+        .and_then(|e| Path::new(&e.file).parent().map(|d| source_in(agent, d)))
+        .unwrap_or_else(|| source_path(agent, home, env))
+}
+
 /// Файл источника прокси агента в его каталоге настроек `dir`: `settings.json` или `.env`.
 fn source_in(agent: Agent, dir: &Path) -> PathBuf {
     let name = match agent {
@@ -698,6 +708,8 @@ struct NetState {
 /// Источник прокси агента в [`NetCache`].
 #[derive(Default)]
 struct Source {
+    /// Файл источника ([`source_of`]); другой — состояние сбрасывается.
+    path: Option<PathBuf>,
     /// Отметка файла (взята до чтения) и время начала чтения — у последнего удачного чтения;
     /// `None` — следующий запрос читает файл снова.
     stamp: Option<(Stamp, SystemTime)>,
@@ -738,14 +750,16 @@ impl NetCache {
 
     /// Агент ureq для запроса агента `agent` по вышестоящему адресу `url`: через прокси агента
     /// (с учётом `NO_PROXY`; у Claude Code — без добавки `zam proxy enable` по `af`,
-    /// [`ClaudeUndo`]) или напрямую; прокси агента не годится — [`NetError`] (модуль).
+    /// [`ClaudeUndo`]) или напрямую; прокси агента не годится — [`NetError`] (модуль). Источник
+    /// прокси включённого агента — в каталоге его файла настроек из `agents.json` (`file`), а не
+    /// по окружению посредника (решение контроллера M9.1, рецензия задачи 9, раунд 2, c).
     pub fn agent_for(
         &self,
         agent: Agent,
         url: &str,
         af: &AgentsFile,
     ) -> Result<ureq::Agent, NetError> {
-        let source = source_path(agent, &self.home, &self.env);
+        let source = source_of(agent, af, &self.home, &self.env);
         let undo = if agent == Agent::Claude {
             ClaudeUndo::of(af)
         } else {
@@ -779,7 +793,17 @@ impl NetCache {
         stamp: Option<Stamp>,
         undo: ClaudeUndo,
     ) -> AgentNet {
+        // источник сменился (агента включили с другим каталогом) — прежнее о нём забыто
+        if st
+            .sources
+            .get(agent.name())
+            .is_some_and(|s| s.path.as_deref() != Some(source))
+        {
+            st.sources.remove(agent.name());
+            st.agents.retain(|(a, _), _| *a != agent.name());
+        }
         let src = st.sources.entry(agent.name()).or_default();
+        src.path = Some(source.to_path_buf());
         if let (Some(net), Some(cur), Some((was, read_at))) = (&src.net, &stamp, &src.stamp)
             && cur == was
             && settled(was, *read_at)
@@ -1444,6 +1468,49 @@ mod tests {
         let log = log_of(&home);
         assert_eq!(log.matches("SOCKS").count(), 1, "{log}");
         assert!(!log.contains(&socks) && !log.contains("ftp://"), "{log}");
+    }
+
+    /// Решение контроллера M9.1 (рецензия задачи 9, раунд 2, c): источник прокси включённого
+    /// агента — `.env` рядом с его файлом настроек из `agents.json`, а не каталог по окружению
+    /// посредника; другой файл в `agents.json` — источник сменился, прежний кэш забыт; не
+    /// включён — каталог по окружению.
+    #[test]
+    fn enabled_agent_source_from_recorded_file() {
+        let home = tmp("proxy-net-recorded-file");
+        put(
+            &home.join(".codex").join(".env"),
+            "HTTPS_PROXY=http://127.0.0.1:3333\n",
+            past(0),
+        );
+        put(
+            &home.join("codex-a").join(".env"),
+            "HTTPS_PROXY=http://127.0.0.1:2222\n",
+            past(0),
+        );
+        put(
+            &home.join("codex-b").join(".env"),
+            "HTTPS_PROXY=http://127.0.0.1:4444\n",
+            past(0),
+        );
+        let af_in = |dir: &str| {
+            let e = super::super::agents_file::AgentEntry {
+                enabled: true,
+                file: home.join(dir).join("config.toml").display().to_string(),
+                ..Default::default()
+            };
+            let mut af = AgentsFile::default();
+            af.agents.insert("codex".into(), e);
+            af
+        };
+        let c = cache(&home, Vec::new());
+        let url = "https://chatgpt.com/backend-api/codex/responses";
+        let port = |af: &AgentsFile| proxy_port(&c.agent_for(Agent::Codex, url, af).unwrap());
+        assert_eq!(port(&af_in("codex-a")), Some(2222));
+        assert_eq!(port(&af_in("codex-b")), Some(4444));
+        assert_eq!(port(&AgentsFile::default()), Some(3333));
+        let mut off = af_in("codex-a");
+        off.agents.get_mut("codex").unwrap().enabled = false;
+        assert_eq!(port(&off), Some(3333));
     }
 
     /// `agents.json` с записью Claude Code: наши `env.NO_PROXY` и `env.no_proxy` (`ours`) и

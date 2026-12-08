@@ -31,7 +31,9 @@
 //! хуков) или стоит в файле уровня пользователя либо в
 //! файле проекта по ссылке за его пределы — строка [`hooks_stale_line`] со списком событий и
 //! файлом каждой записи: человеку — `zam init` или правка вручную (такие файлы хук не правит, а
-//! `zam init` правит только файлы внутри проекта).
+//! `zam init` правит только файлы внутри проекта). `config.toml` Kimi Code правит и `zam proxy
+//! enable|disable` (M9.1 §4.1): подъём в нём — под `agents.lock` посредника с ожиданием до 100 мс,
+//! замок занят — подъём на следующем старте (решение контроллера M9.1).
 //!
 //! **Препроцессинг** (M8.4 §3): `zam init` пишет хуку `UserPromptSubmit` срок
 //! `zam_core::agent_hooks::PROMPT_HOOK_TIMEOUT_S` (330 с с M8.9; 130 с — у установок M8.4–M8.9
@@ -380,7 +382,25 @@ pub fn locate_stale(env: &Env, stale: &mut Vec<StaleHook>, raise: bool) -> Vec<R
                 },
                 None => Place::User,
             };
-            match super::raise::raise_file(env.agent, place, &path, &raw) {
+            // [решение контроллера M9.1] `config.toml` Kimi Code правит и `zam proxy
+            // enable|disable` — под тем же `agents.lock`; не взят за короткий срок — подъём
+            // пропускается до следующего старта
+            let held = match place {
+                Place::User => kimi_lock(env),
+                Place::Project { .. } => Ok(None),
+            };
+            let raised = match &held {
+                Err(why) => {
+                    env.log(&format!(
+                        "сроки хуков в {} не подняты: {why}",
+                        path.display()
+                    ));
+                    Ok(None)
+                }
+                Ok(_) => super::raise::raise_file(env.agent, place, &path, &raw),
+            };
+            drop(held);
+            match raised {
                 Ok(Some(done)) => {
                     let list: Vec<String> = done.raised.iter().map(raised_item).collect();
                     let backup = match place {
@@ -439,6 +459,28 @@ pub fn locate_stale(env: &Env, stale: &mut Vec<StaleHook>, raise: bool) -> Vec<R
     let mut keep = keep.into_iter();
     stale.retain(|_| keep.next().unwrap_or(false));
     raised_files
+}
+
+/// Срок ожидания `agents.lock` перед подъёмом сроков в `config.toml` Kimi Code.
+const KIMI_LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// `agents.lock` посредника памяти на время правки `config.toml` Kimi Code (решение контроллера
+/// M9.1): каталога посредника нет — замок не нужен (`Ok(None)`: `zam proxy enable` его ещё не
+/// создавал); занят дольше [`KIMI_LOCK_WAIT`] или не открывается — причина для журнала.
+fn kimi_lock(env: &Env) -> Result<Option<std::fs::File>, String> {
+    let p = crate::cmd::proxy::paths::ProxyPaths::new(&env.home);
+    let lock = p.agents_lock();
+    if !lock.parent().is_some_and(Path::is_dir) {
+        return Ok(None);
+    }
+    match crate::cmd::proxy::agents::files::lock_within(&p, KIMI_LOCK_WAIT) {
+        Ok(Some(f)) => Ok(Some(f)),
+        Ok(None) => Err(format!(
+            "{} занят (zam proxy enable|disable) — подъём на следующем старте",
+            lock.display()
+        )),
+        Err(e) => Err(format!("{}: {e}", lock.display())),
+    }
 }
 
 /// Поднятый срок для журнала: «событие 15 → 60 с», без поля — «событие без срока (30) → 330 с».
