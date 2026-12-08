@@ -255,8 +255,10 @@ fn project_repo(name: &str) -> (PathBuf, String) {
 /// M9.1, правила проекта §8.7: `zam rules candidate <путь> --project` — тело `POST /proposals` с
 /// `scope: "project"` и `solution` из `solution.toml` (путь — без `solution:/rules/`), строка
 /// успеха «кандидат в правила проекта solution:/rules/<путь>»; GUID пути `<GUID>:/rules/…` —
-/// решение тела; без `--project` тело прежнее (без `scope` и `solution`); `zam rules candidates` —
-/// адрес по цели карточки; без `solution.toml` — код 1 «решение не задано».
+/// решение тела, в строке успеха — `<GUID>:/rules/<путь>`, если это не решение `solution.toml`
+/// (раунд исправлений 1 задачи 18, M4); без `--project` тело прежнее (без `scope` и `solution`);
+/// `zam rules candidates` — адрес по цели карточки; без `solution.toml` — код 1 «решение не
+/// задано».
 #[test]
 fn rules_candidate_project() {
     let card = format!(
@@ -284,18 +286,48 @@ fn rules_candidate_project() {
     let (r, fs) = project_repo("project-repo");
     let other = "0192f1c4-7a1e-7c3b-9a55-2b1f6f0d9e99";
     let by_guid = format!("{other}:/rules/db/other");
-    let cases: [(&str, bool, Option<&str>, &str); 4] = [
+    // GUID пути — решение `solution.toml`: в строке успеха `solution:/rules/…`
+    let own_guid = format!("{G}:/rules/db/own");
+    let other_address = format!("{other}:/rules/db/other");
+    // (путь, --project, решение тела, путь тела, адрес в строке успеха)
+    let cases: [(&str, bool, Option<&str>, &str, &str); 5] = [
         (
             "solution:/rules/db/migrations",
             true,
             Some(G),
             "db/migrations",
+            "solution:/rules/db/migrations",
         ),
-        ("db/migrations", true, Some(G), "db/migrations"),
-        (by_guid.as_str(), true, Some(other), "db/other"),
-        ("rules:/process/summary", false, None, "process/summary"),
+        (
+            "db/migrations",
+            true,
+            Some(G),
+            "db/migrations",
+            "solution:/rules/db/migrations",
+        ),
+        (
+            by_guid.as_str(),
+            true,
+            Some(other),
+            "db/other",
+            other_address.as_str(),
+        ),
+        (
+            own_guid.as_str(),
+            true,
+            Some(G),
+            "db/own",
+            "solution:/rules/db/own",
+        ),
+        (
+            "rules:/process/summary",
+            false,
+            None,
+            "process/summary",
+            "rules:/process/summary",
+        ),
     ];
-    for (path, project, solution, want) in cases {
+    for (path, project, solution, want, address) in cases {
         let mut args = vec![
             "rules",
             "candidate",
@@ -326,9 +358,9 @@ fn rules_candidate_project() {
                 assert_eq!(body["solution"], g, "{path}: {body}");
                 assert!(
                     out.contains(&format!(
-                        "кандидат в правила проекта solution:/rules/{want}: решает человек"
+                        "кандидат в правила проекта {address}: решает человек"
                     )),
-                    "{out}"
+                    "{path}: {out}"
                 );
             }
             None => {

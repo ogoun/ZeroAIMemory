@@ -947,6 +947,22 @@ pub const RULE_MOVE_NOT_RULE: &str =
     "переносится живая заметка правила: Rules или rules/ своего решения";
 /// `detail` 422: источник или цель — в чужом решении.
 pub const RULE_MOVE_FOREIGN: &str = "перенос правила — только в своей базе: Rules и свои решения";
+/// `detail` 422: у источника есть вложения.
+pub const RULE_MOVE_FILES: &str = "у правила есть вложения — перенесите их вручную";
+
+/// Отказ хранилища в переносе правила после предварительных проверок (гонка) → ответ таблицы §9
+/// **[решение контроллера M9.1]**: появились вложения (`files`) — [`RULE_MOVE_FILES`]; источник
+/// удалён или уже не заметка (`NotFound`, прочий `BadInput`) — [`RULE_MOVE_NOT_RULE`], а не 404 и
+/// не служебный текст хранилища; иные ошибки — как есть.
+fn rule_move_race(e: StoreError, files: bool) -> ApiError {
+    match e {
+        StoreError::BadInput(_) if files => ApiError::Unprocessable(RULE_MOVE_FILES.into()),
+        StoreError::NotFound | StoreError::BadInput(_) => {
+            ApiError::Unprocessable(RULE_MOVE_NOT_RULE.into())
+        }
+        e => e.into(),
+    }
+}
 
 /// `POST /nodes/{id}/rule-move {to: "all" | "project", solution?, path?}` → 200 `{node, from}`
 /// (M9.1, правила проекта §9): живая заметка правила личной базы — в Rules или под `rules/` своего
@@ -1010,9 +1026,7 @@ pub async fn rule_move(
         return Err(ApiError::Unprocessable("правило уже в этой цели".into()));
     }
     if !list_attachments(&sc.db, src.id).await?.is_empty() {
-        return Err(ApiError::Unprocessable(
-            "у правила есть вложения — перенесите их вручную".into(),
-        ));
+        return Err(ApiError::Unprocessable(RULE_MOVE_FILES.into()));
     }
     let rel = from.rule_rel(&src.path);
     let raw = req.path.as_deref().unwrap_or(rel);
@@ -1048,8 +1062,11 @@ pub async fn rule_move(
                 _ => ApiError::conflict(m),
             });
         }
-        // вложение появилось между проверкой и записью; источник — уже не заметка
-        Err(StoreError::BadInput(m)) => return Err(ApiError::Unprocessable(m)),
+        // источник удалён, стал не заметкой или получил вложение между проверкой и записью
+        Err(e @ (StoreError::NotFound | StoreError::BadInput(_))) => {
+            let files = !list_attachments(&sc.db, src.id).await?.is_empty();
+            return Err(rule_move_race(e, files));
+        }
         Err(e) => return Err(e.into()),
     };
     st.render_gen.bump_space(sc.owner, from.space);
@@ -1125,5 +1142,27 @@ mod tests {
         }
         h.insert(header::IF_MATCH, HeaderValue::from_static("*"));
         assert!(matches!(if_match(&h), Err(ApiError::BadRequest(_))));
+    }
+
+    /// Раунд исправлений 1 задачи 18 M9.1, M5: гонка после предварительных проверок переноса —
+    /// тексты таблицы §9: вложения — свой текст, источник удалён или не заметка — 422 «переносится
+    /// живая заметка правила…» (не 404 и не текст хранилища); прочие ошибки — как есть.
+    #[test]
+    fn rule_move_race_texts() {
+        let detail = |e: ApiError| match e {
+            ApiError::Unprocessable(m) => m,
+            e => panic!("не 422: {e:?}"),
+        };
+        let store = || StoreError::BadInput("у заметки есть вложения — служебный текст".into());
+        assert_eq!(detail(rule_move_race(store(), true)), RULE_MOVE_FILES);
+        assert_eq!(detail(rule_move_race(store(), false)), RULE_MOVE_NOT_RULE);
+        assert_eq!(
+            detail(rule_move_race(StoreError::NotFound, false)),
+            RULE_MOVE_NOT_RULE
+        );
+        assert!(matches!(
+            rule_move_race(StoreError::Conflict("x".into()), false),
+            ApiError::Conflict { .. }
+        ));
     }
 }

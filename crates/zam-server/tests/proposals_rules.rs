@@ -1164,7 +1164,8 @@ async fn proposals_sources_hidden_for_token() {
 }
 
 /// Ревью r1, Minor 4: контекст пакета `rules` — до 50 заметок Rules целиком (без обрезки записи
-/// до 1500 символов); 51-я — не входит.
+/// до 1500 символов); 51-я — не входит, она в хвосте «ещё правил: 1» (M9.1, раунд исправлений 1
+/// задачи 18).
 #[tokio::test]
 async fn rules_context_lists_50_notes() {
     let _g = SERIAL.lock().await;
@@ -1200,6 +1201,7 @@ async fn rules_context_lists_50_notes() {
         assert!(ctx.contains(&format!("r{i:02}/rule")), "{i}: {ctx}");
     }
     assert!(!ctx.contains("r50/rule"), "{ctx}");
+    assert!(ctx.contains("- ещё правил: 1"), "{ctx}");
     assert!(!ctx.contains('…'), "контекст обрезан: {ctx}");
 }
 

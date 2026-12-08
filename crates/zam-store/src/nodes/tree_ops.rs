@@ -81,13 +81,14 @@ fn delete_tx(tx: &Connection, id: Id, author: AuthorKind) -> Result<u64, StoreEr
 
 /// Перенос заметки в другое пространство той же базы (M9.1, правила проекта §9): новая заметка
 /// `dst_path` пространства `dst_space` с текстом текущей ревизии источника `src` (ревизия 1;
-/// автор и сообщение ревизии — `a`; надёжность и frontmatter — в тексте, переносятся с ним; L0 —
-/// автоматический по тексту) и мягкое удаление источника, как [`delete_node`]: в корзину вместе
-/// с историей и связями — «Восстановить» возвращает его. Одна транзакция писателя: путь занят
-/// (или предок назначения — заметка) — `Conflict`, обе стороны без изменений. Нет источника или
-/// он удалён — `NotFound`; источник — папка, у него есть вложения или назначение — его же
-/// пространство — `BadInput` (вложения переносятся вручную; перенос внутри пространства —
-/// [`move_node`]).
+/// автор и сообщение ревизии — `a`; надёжность и frontmatter — в тексте, переносятся с ним; L0
+/// источника — с его происхождением `l0_source`, область `area` — источника, если задана; у
+/// источника нет L0 — L0 по тексту **[решение контроллера M9.1]**) и мягкое удаление источника,
+/// как [`delete_node`]: в корзину вместе с историей и связями — «Восстановить» возвращает его.
+/// Одна транзакция писателя: путь занят (или предок назначения — заметка) — `Conflict`, обе
+/// стороны без изменений. Нет источника или он удалён — `NotFound`; источник — папка, у него есть
+/// вложения или назначение — его же пространство — `BadInput` (вложения переносятся вручную;
+/// перенос внутри пространства — [`move_node`]).
 pub async fn relocate_note(
     db: &Db,
     src: Id,
@@ -122,18 +123,31 @@ pub async fn relocate_note(
         }
         let content = revision_text(tx, src, node.current_rev)?;
         let author = a.author_kind;
+        // L0 источника — как есть (агентский или ручной не заменяется автоматическим по тексту)
+        let l0 = node.l0.clone().filter(|l| !l.trim().is_empty());
+        let area: Option<String> =
+            tx.query_row("SELECT area FROM nodes WHERE id = ?1", [src], |r| r.get(0))?;
         let created = insert_note(
             tx,
             &NewNote {
                 space_id: dst_space,
                 path: dst_path,
                 content,
-                l0: None,
+                l0: l0.clone(),
                 attrib: a,
             },
         )?;
+        // `insert_note` помечает переданный L0 как агентский: происхождение — источника
+        let l0_source = l0.and(node.l0_source.clone());
+        if l0_source.is_some() || area.is_some() {
+            tx.execute(
+                "UPDATE nodes SET l0_source = coalesce(?2, l0_source), area = coalesce(?3, area)
+                 WHERE id = ?1",
+                params![created.id, l0_source, area],
+            )?;
+        }
         delete_tx(tx, src, author)?;
-        Ok(created)
+        load_node(tx, created.id)
     })
     .await
 }
@@ -626,5 +640,65 @@ mod tests {
             .unwrap_err();
         assert!(matches!(e, StoreError::BadInput(_)), "{e:?}");
         assert_eq!(note_paths(&db, rules).await, ["style"]);
+    }
+
+    /// Область узла `id` (столбец `area`).
+    async fn area_of(db: &Db, id: Id) -> Option<String> {
+        db.read(move |c| {
+            Ok(c.query_row("SELECT area FROM nodes WHERE id = ?1", [id], |r| r.get(0))?)
+        })
+        .await
+        .unwrap()
+    }
+
+    /// Раунд исправлений 1 задачи 18 M9.1, M2: перенос сохраняет L0 источника с его
+    /// происхождением (агентский L0 не заменяется автоматическим по тексту) и область `area`; у
+    /// источника без явного L0 — L0 по тексту (`auto`), как у новой заметки.
+    #[tokio::test]
+    async fn relocate_note_keeps_l0_and_area() {
+        let (db, rules, sol) = setup("relocate-l0").await;
+        let src = create_note(
+            &db,
+            NewNote {
+                space_id: rules,
+                path: p("process/commits"),
+                content: "# Коммиты\n\nКоммить только явными путями, без add -A.\n".into(),
+                l0: Some("Коммиты — только явные пути".into()),
+                attrib: Attribution::new(AuthorKind::Agent),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(src.l0_source.as_deref(), Some("agent"));
+        db.write(move |tx| {
+            tx.execute(
+                "UPDATE nodes SET area = 'git' WHERE id = ?1",
+                params![src.id],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let moved = relocate_note(&db, src.id, sol, p("rules/process/commits"), human("x"))
+            .await
+            .unwrap();
+        assert_eq!(moved.l0.as_deref(), Some("Коммиты — только явные пути"));
+        assert_eq!(moved.l0_source.as_deref(), Some("agent"));
+        assert_eq!(area_of(&db, moved.id).await.as_deref(), Some("git"));
+        // L0 по тексту у источника — тот же автоматический у новой заметки, без области
+        let plain = note(
+            &db,
+            rules,
+            "style",
+            "# Стиль\n\nКороткие функции и ранний выход.\n",
+        )
+        .await;
+        assert_eq!(plain.l0_source.as_deref(), Some("auto"));
+        let moved = relocate_note(&db, plain.id, sol, p("rules/style"), human("x"))
+            .await
+            .unwrap();
+        assert_eq!(moved.l0, plain.l0);
+        assert_eq!(moved.l0_source.as_deref(), Some("auto"));
+        assert_eq!(area_of(&db, moved.id).await, None);
     }
 }

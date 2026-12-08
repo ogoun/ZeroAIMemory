@@ -76,6 +76,7 @@ pub fn candidate(
     project: bool,
 ) -> Result<(), CliError> {
     let (path, path_guid) = rule_path(path, project)?;
+    let own = ctx.solution.as_ref().map(|s| s.id.as_str());
     let solution = match (project, path_guid) {
         (false, _) => None,
         (true, Some(g)) => Some(g),
@@ -112,15 +113,26 @@ pub fn candidate(
             "{o} — уже есть ({}): тот же путь и текст\n",
             v["status"].as_str().unwrap_or("?")
         )
-    } else if solution.is_some() {
+    } else if let Some(g) = &solution {
         format!(
-            "{o} — кандидат в правила проекта solution:/rules/{path}: решает человек (WebUI \
-             «Предложения»)\n"
+            "{o} — кандидат в правила проекта {}: решает человек (WebUI «Предложения»)\n",
+            project_address(&path, g, own)
         )
     } else {
         format!("{o} — кандидат в Rules rules:/{path}: решает человек (WebUI «Предложения»)\n")
     };
     emit(line.as_bytes())
+}
+
+/// Адрес правила проекта в строке успеха: решение цели `guid` — решение `solution.toml` (`own`) —
+/// `solution:/rules/<путь>`, иное (GUID пути другого решения) — `<GUID>:/rules/<путь>`
+/// **[решение контроллера M9.1]**.
+fn project_address(path: &str, guid: &str, own: Option<&str>) -> String {
+    if own.is_some_and(|o| o.eq_ignore_ascii_case(guid)) {
+        format!("solution:/rules/{path}")
+    } else {
+        format!("{guid}:/rules/{path}")
+    }
 }
 
 /// Адрес правила карточки по её цели (M9.1, правила проекта §8.7): `scope: "project"` с GUID —
@@ -227,6 +239,25 @@ mod tests {
                 Ok(v) => panic!("{bad}: {v:?}"),
             }
         }
+    }
+
+    /// Раунд исправлений 1 задачи 18 M9.1, M4: строка успеха — `solution:/rules/…` только у
+    /// решения `solution.toml`; GUID пути другого решения (или без `solution.toml`) — адрес
+    /// `<GUID>:/rules/…`.
+    #[test]
+    fn project_address_by_own() {
+        let other = "0192f1c4-7a1e-7c3b-9a55-2b1f6f0d9e99";
+        assert_eq!(project_address("a/b", G, Some(G)), "solution:/rules/a/b");
+        let upper = G.to_ascii_uppercase();
+        assert_eq!(
+            project_address("a/b", G, Some(&upper)),
+            "solution:/rules/a/b"
+        );
+        assert_eq!(
+            project_address("a/b", other, Some(G)),
+            format!("{other}:/rules/a/b")
+        );
+        assert_eq!(project_address("a", G, None), format!("{G}:/rules/a"));
     }
 
     /// Адрес карточки — по цели: правило проекта — `<GUID>:/rules/<путь>`, прочее — `rules:/`.

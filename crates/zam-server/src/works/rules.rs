@@ -1204,10 +1204,11 @@ pub async fn item_projects(
 
 /// Запись контекста пакета (`n="0"`): действующие заметки Rules, затем правила проектов `projects`
 /// (решения источников пакета, `(пространство, имя)`; M9.1 §8.8) строками `- проект «<имя>»:
-/// <путь правила>` — всего до [`RULES_TITLES_MAX`], в пределе `min(budget /
-/// CONTEXT_BUDGET_SHARE, CONTEXT_MAX_TOKENS)` токенов **всей записи** (ревью r2, Minor 1:
-/// запрошенный бюджет пакета контекст не съедает): сначала пути — пока помещаются, хвост —
-/// строкой «ещё правил: N»; затем L0 (до [`CONTEXT_L0_MAX_CHARS`]) — пока помещаются. Маска — до
+/// <путь правила>` — всего до [`RULES_TITLES_MAX`] (доля правил проектов —
+/// [`PROJECT_RULES_SHARE_MAX`]), в пределе `min(budget / CONTEXT_BUDGET_SHARE,
+/// CONTEXT_MAX_TOKENS)` токенов **всей записи** (ревью r2, Minor 1: запрошенный бюджет пакета
+/// контекст не съедает): сначала пути — пока помещаются, хвост — строкой «ещё правил: N» (и не
+/// вошедшие в список); затем L0 (до [`CONTEXT_L0_MAX_CHARS`]) — пока помещаются. Маска — до
 /// обрезки L0 и на весь текст (вид агента). Правил нет или не помещается даже заголовок — `None`.
 pub async fn context(
     db: &Db,
@@ -1217,19 +1218,27 @@ pub async fn context(
 ) -> Result<Option<Candidate>, StoreError> {
     use crate::api::agent_view::mask;
     // (префикс строки, заметка): Rules — без префикса, правило проекта — «проект «<имя>»: »
-    let mut notes: Vec<(String, Node)> = zam_store::list_children(db, rules, None, 16)
+    let general: Vec<Node> = zam_store::list_children(db, rules, None, 16)
         .await?
         .into_iter()
         .filter(|n| n.kind == NodeKind::Note)
-        .map(|n| (String::new(), n))
         .collect();
+    let mut project: Vec<(String, Node)> = Vec::new();
     for (space, name) in projects {
         for mut n in zam_store::project_rule_notes(db, *space).await? {
             n.path = project_rule_rel(&n.path).unwrap_or(&n.path).to_string();
-            notes.push((format!("проект «{name}»: "), n));
+            project.push((format!("проект «{name}»: "), n));
         }
     }
-    notes.truncate(RULES_TITLES_MAX);
+    let (take_general, take_project) = context_split(general.len(), project.len());
+    // не вошедшие в список — в хвосте «ещё правил: N» вместе с не поместившимися в предел
+    let hidden = general.len() - take_general + project.len() - take_project;
+    let notes: Vec<(String, Node)> = general
+        .into_iter()
+        .take(take_general)
+        .map(|n| (String::new(), n))
+        .chain(project.into_iter().take(take_project))
+        .collect();
     if notes.is_empty() {
         return Ok(None);
     }
@@ -1276,7 +1285,8 @@ pub async fn context(
                 }
             })
             .collect();
-        let tail = (shown < lines.len()).then(|| format!("- ещё правил: {}", lines.len() - shown));
+        let rest = lines.len() - shown + hidden;
+        let tail = (rest > 0).then(|| format!("- ещё правил: {rest}"));
         if let Some(t) = &tail {
             text.push(t);
         }
@@ -1301,6 +1311,31 @@ pub async fn context(
         }
     }
     Ok(Some(candidate(size(shown, &full).1)))
+}
+
+/// Доля правил проектов в списке контекста пакета (`n="0"`), строк: до неё правилам проектов
+/// место гарантировано, сколько бы ни было заметок Rules **[решение контроллера M9.1]**.
+pub const PROJECT_RULES_SHARE_MAX: usize = RULES_TITLES_MAX / 2;
+
+/// Сколько строк контекста отдать заметкам Rules и правилам проектов из `general` и `project`
+/// (M9.1, правила проекта §8.8): всего до [`RULES_TITLES_MAX`]; правилам проектов — до
+/// [`PROJECT_RULES_SHARE_MAX`] гарантированно, место, не занятое одной стороной, берёт другая
+/// **[решение контроллера M9.1]**.
+fn context_split(general: usize, project: usize) -> (usize, usize) {
+    let reserved = project.min(PROJECT_RULES_SHARE_MAX);
+    let take_general = general.min(RULES_TITLES_MAX - reserved);
+    (take_general, project.min(RULES_TITLES_MAX - take_general))
+}
+
+/// Цель источника элемента по [`RuleTarget::of_space`]: пространства нет (или оно не Rules и не
+/// решение) — `None`; прочий сбой хранилища — ошибка: у элемента — отказ «повторите позже» с WARN
+/// в журнале, а не причина про `scope` **[решение контроллера M9.1]**.
+fn source_target(r: Result<RuleTarget, StoreError>) -> Result<Option<RuleTarget>, StoreError> {
+    match r {
+        Ok(t) => Ok(Some(t)),
+        Err(StoreError::NotFound) => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// Строка поля `key` объекта `v` (нет или не строка — пусто).
@@ -1374,7 +1409,9 @@ pub async fn accept(
                 .get(&it.target)
                 .copied();
             let source = match space {
-                Some(s) => RuleTarget::of_space(ctx.db, s).await.ok(),
+                Some(s) => {
+                    source_target(RuleTarget::of_space(ctx.db, s).await).map_err(store_failed)?
+                }
                 None => None,
             };
             match source {
@@ -1620,6 +1657,47 @@ mod tests {
             serde_json::to_value(RuleScope::Project).unwrap(),
             json!("project")
         );
+    }
+
+    /// Раунд исправлений 1 задачи 18, Important: цель источника элемента — нет пространства —
+    /// `None` (отказ про `scope`), сбой хранилища — ошибка, у элемента — «повторите позже», а не
+    /// причина про `scope`. Сбой базы в интеграционном тесте не воспроизвести (нет точки отказа
+    /// хранилища), поэтому проверяется развилка.
+    #[test]
+    fn source_target_store_error() {
+        let t = RuleTarget {
+            scope: RuleScope::Project,
+            space: Id::new(),
+            solution: None,
+        };
+        let space = t.space;
+        assert_eq!(source_target(Ok(t)).unwrap().map(|t| t.space), Some(space));
+        assert!(source_target(Err(StoreError::NotFound)).unwrap().is_none());
+        let e = source_target(Err(StoreError::Conflict("база занята".into()))).unwrap_err();
+        assert_eq!(
+            RuleError::from(e).reason(),
+            "проверка кандидата не завершилась — повторите позже"
+        );
+    }
+
+    /// Раунд исправлений 1 задачи 18, M1: доля правил проектов в контексте пакета — до
+    /// [`PROJECT_RULES_SHARE_MAX`] гарантированно при любом числе заметок Rules; свободное место
+    /// берёт другая сторона; всего — до [`RULES_TITLES_MAX`].
+    #[test]
+    fn context_split_share() {
+        let max = RULES_TITLES_MAX;
+        let share = PROJECT_RULES_SHARE_MAX;
+        assert_eq!(context_split(10, 3), (10, 3));
+        assert_eq!(context_split(max + 1, 0), (max, 0));
+        assert_eq!(context_split(max + 1, 1), (max - 1, 1));
+        assert_eq!(context_split(max + 1, max + 1), (max - share, share));
+        assert_eq!(context_split(3, max + 1), (3, max - 3));
+        assert_eq!(context_split(0, max + 1), (0, max));
+        for (g, p) in [(0, 0), (7, 70), (70, 7), (100, 100), (49, 2)] {
+            let (a, b) = context_split(g, p);
+            assert!(a <= g && b <= p && a + b <= max, "{g} {p}: {a} {b}");
+            assert!(b >= p.min(share), "{g} {p}: доля проектов {b}");
+        }
     }
 
     /// Ответы новых отказов цели (M9.1, правила проекта §8.2): 400, 404, 422 с текстом.

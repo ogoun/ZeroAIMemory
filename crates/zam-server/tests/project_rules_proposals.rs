@@ -970,6 +970,62 @@ async fn rules_work_project_scope() {
     );
 }
 
+/// Раунд исправлений 1 задачи 18, M1: заметок Rules больше предела списка контекста — правила
+/// проекта всё равно в записи `n="0"` (своя доля), Rules — остаток, не вошедшие — в хвосте «ещё
+/// правил: N».
+#[tokio::test]
+async fn rules_context_project_share() {
+    let _g = SERIAL.lock().await;
+    let a = server("context-share").await;
+    set_mode(&a, "agent").await;
+    solution(&a, G1, SOLUTION_NAME).await;
+    let max = zam_server::works::rules::RULES_TITLES_MAX;
+    for i in 0..=max {
+        human_note(
+            &a,
+            "rules",
+            &format!("r{i:02}/rule"),
+            &format!("Правило номер {i}: поведение агента во всех проектах."),
+        )
+        .await;
+    }
+    human_note(
+        &a,
+        G1,
+        "rules/db/migrations",
+        "# Миграции\n\nСхему базы меняй только миграцией.",
+    )
+    .await;
+    axiom(&a, G1, "Решение проекта о резервных копиях").await;
+    night(&a).await;
+    let r = a
+        .tok_h(
+            &a.token,
+            Method::POST,
+            RECALL,
+            Some(json!({"event": "work", "kind": "rules"})),
+            &[("x-zam-session", S1)],
+        )
+        .await;
+    ok(&r, StatusCode::OK);
+    let text = r.json()["text"].as_str().unwrap().to_string();
+    let ctx = text
+        .split("<record n=\"0\"")
+        .nth(1)
+        .and_then(|s| s.split("</record>").next())
+        .unwrap_or_else(|| panic!("нет записи n=0: {text}"));
+    assert!(
+        ctx.contains(&format!("- проект «{SOLUTION_NAME}»: db/migrations")),
+        "{ctx}"
+    );
+    // Rules — без двух последних (одно место — правилу проекта), они — в хвосте
+    assert!(ctx.contains(&format!("r{:02}/rule", max - 2)), "{ctx}");
+    for i in [max - 1, max] {
+        assert!(!ctx.contains(&format!("r{i:02}/rule")), "{i}: {ctx}");
+    }
+    assert!(ctx.contains("- ещё правил: 2"), "{ctx}");
+}
+
 // ---------------- §8.9: «Объяснить» ----------------
 
 /// §8.9: объяснение кандидата проекта — заголовок и строка токенов правил проекта, кнопки по
