@@ -580,6 +580,41 @@ fn claude_project_base_url_logged() {
     std::fs::remove_file(s.repo.join(".claude/settings.json")).unwrap();
     start("sess-cbu-4", "startup");
     assert_eq!(count(), 1, "{}", s.hooks_log());
+
+    // решает первое найденное значение: `CLAUDE_PROJECT_DIR` раньше корня проекта
+    let cpd = s.repo.join("cpd");
+    std::fs::create_dir_all(cpd.join(".claude")).unwrap();
+    put(
+        "settings.json",
+        &json!({"env": {"ANTHROPIC_BASE_URL": gw}}).to_string(),
+    );
+    let start_in = |sess: &str, base: &str| {
+        std::fs::write(
+            cpd.join(".claude").join("settings.json"),
+            json!({"env": {"ANTHROPIC_BASE_URL": base}}).to_string(),
+        )
+        .unwrap();
+        let ev = s.ev("SessionStart", sess, json!({"source": "startup"}));
+        let mut c = s.hook_cmd_as("claude", &url, "session-start", &ev);
+        c.env("CLAUDE_PROJECT_DIR", &cpd);
+        let (o, _) = common::hook_timed(c, "session-start");
+        assert!(o.status.success(), "{}", s.hooks_log());
+        assert!(s.reg_of("claude-code", sess).is_some(), "{}", s.hooks_log());
+    };
+    start_in("sess-cbu-5", &ours);
+    assert_eq!(count(), 1, "{}", s.hooks_log());
+    start_in("sess-cbu-6", gw);
+    let log = s.hooks_log();
+    assert_eq!(count(), 2, "{log}");
+    let full = cpd
+        .join(".claude")
+        .join("settings.json")
+        .display()
+        .to_string();
+    assert!(
+        log.lines().any(|l| l.contains(line) && l.contains(&full)),
+        "{log}"
+    );
 }
 
 /// Пар «без `agents.json`, затем с регистрацией» в попытке замера `registration_cold_start`.

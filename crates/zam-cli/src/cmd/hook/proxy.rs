@@ -126,40 +126,37 @@ const PROJECT_SETTINGS: [&str; 2] = ["settings.local.json", "settings.json"];
 /// Свой `ANTHROPIC_BASE_URL` проекта Claude Code (M9.1 §4.1; решение контроллера M9.1
 /// i:01M9B5DQ71EPKADBGVHSW6BCAN): в каталогах проекта ([`agent_timeout::project_dirs`]) действующий
 /// `env.ANTHROPIC_BASE_URL` — из `.claude/settings.local.json`, нет там ключа — из
-/// `.claude/settings.json`. Он непустой и не ведёт на посредник по записи агента `e`
-/// ([`claude::leads_here`]) — строка в `hooks.log` проекта без адреса: сессии проекта идут мимо
-/// посредника. Нет файла, JSON не разбирается, ключа нет — ничего. У прочих агентов — ничего.
+/// `.claude/settings.json`; решает первое найденное значение (`CLAUDE_PROJECT_DIR` — каталог,
+/// чьи настройки берёт Claude Code, — раньше корня). Оно непустое и не ведёт на посредник по
+/// записи агента `e` ([`claude::leads_here`]) — строка в `hooks.log` проекта без адреса: сессии
+/// проекта идут мимо посредника. Нет файла, JSON не разбирается, ключа нет — ничего. У прочих
+/// агентов — ничего.
 fn own_base_url(env: &Env, agent: Agent, e: &AgentEntry) {
     if agent != Agent::Claude {
         return;
     }
-    let mut seen: Vec<std::path::PathBuf> = Vec::new();
-    for dir in agent_timeout::project_dirs(env) {
-        if seen.contains(&dir) {
-            continue;
-        }
-        let found = PROJECT_SETTINGS.iter().find_map(|name| {
+    let found = agent_timeout::project_dirs(env).find_map(|dir| {
+        PROJECT_SETTINGS.iter().find_map(|name| {
             let v = settings_base_url(&dir.join(".claude").join(name))?;
-            Some((*name, v))
-        });
-        if let Some((name, v)) = found
-            && !v.trim().is_empty()
-            && !claude::leads_here(e, &v)
-        {
-            let file = if dir == env.root {
-                format!(".claude/{name}")
-            } else {
-                dir.join(".claude").join(name).display().to_string()
-            };
-            env.log(&format!(
-                "посредник памяти: проект задаёт свой {} в {file} — сессии Claude Code идут мимо \
-                 посредника",
-                claude::BASE_URL
-            ));
-            return;
-        }
-        seen.push(dir);
+            Some((dir.clone(), *name, v))
+        })
+    });
+    let Some((dir, name, v)) = found else {
+        return;
+    };
+    if v.trim().is_empty() || claude::leads_here(e, &v) {
+        return;
     }
+    let file = if dir == env.root {
+        format!(".claude/{name}")
+    } else {
+        dir.join(".claude").join(name).display().to_string()
+    };
+    env.log(&format!(
+        "посредник памяти: проект задаёт свой {} в {file} — сессии Claude Code идут мимо \
+         посредника",
+        claude::BASE_URL
+    ));
 }
 
 /// Строковое `env.ANTHROPIC_BASE_URL` файла настроек Claude Code `path`; нет файла, не
