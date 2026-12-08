@@ -180,8 +180,9 @@ pub use nodes::{
 pub use nodes::{apply_ops, apply_ops_tracking, patch_note_prepared, patch_replayed};
 pub use paths::{NodePath, path_ancestors};
 pub use proxy_steps::{
-    StepsInsert, UsageAgg, UsageGroup, UsageInsert, UsageQuery, add_usage_rows, check_steps,
-    insert_steps, list_steps, quotas, usage_models,
+    SNAPSHOT_PROMPT_CHARS, StepsInsert, UsageAgg, UsageGroup, UsageInsert, UsageQuery,
+    add_usage_rows, check_steps, insert_steps, list_steps, quotas, steps_for_snapshot,
+    usage_models,
 };
 pub use purge::{
     PURGE_AUDIT_ACTION, PURGE_BATCH_ROWS, PurgeCond, PurgeCounts, PurgeKind, purge, purge_audit,
@@ -212,10 +213,10 @@ pub use sessions::{
     touch_session, tree_last_seen,
 };
 pub use snapshots::{
-    HandoffSession, SESSION_RECORD_KINDS, SessionRecord, SnapTask, SnapshotRow, SubagentSnapshot,
-    digest_snapshots, gc_snapshots, get_snapshot, handoff_sessions, put_snapshot,
-    session_claimed_task, session_records, snapshot_task, snapshot_tasks, snapshot_times,
-    subagent_handoff, subagent_snapshots, writes_after,
+    DigestCandidate, HandoffSession, SESSION_RECORD_KINDS, SessionRecord, SnapTask, SnapshotRow,
+    SubagentSnapshot, digest_candidates, digest_snapshots, gc_snapshots, get_snapshot,
+    handoff_sessions, put_snapshot, session_claimed_task, session_records, snapshot_task,
+    snapshot_tasks, snapshot_times, subagent_handoff, subagent_snapshots, writes_after,
 };
 pub use solution_registry::{RegistryReport, register_user_solutions};
 pub use system::{

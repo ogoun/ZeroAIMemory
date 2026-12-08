@@ -7,7 +7,8 @@
 //! - Удаление: вместе с сессией ([`crate::gc_sessions`], каскада нет) и по сроку
 //!   `snapshot.keep_days` ([`gc_snapshots`], воркер обслуживания).
 //! - Показ «последнего известного состояния» (§8а, задача 17c): кандидаты — последние снимки
-//!   других **оборванных** сессий решения, до трёх свежих (M8.10 §7 п. 5, [`digest_snapshots`]),
+//!   других **оборванных** сессий решения, до трёх свежих (M8.10 §7 п. 5, [`digest_snapshots`];
+//!   с шагами посредника памяти M9.1 §8.4 — и сессии только с шагами, [`digest_candidates`]),
 //!   запись в память другой сессией после снимка ([`writes_after`]), задачи сессии снимка
 //!   ([`snapshot_tasks`], по `task_id` снимка — [`snapshot_task`]); моменты снимков списка сессий
 //!   — [`snapshot_times`].
@@ -227,6 +228,86 @@ pub async fn digest_snapshots(
                 limit
             ],
             snapshot_row,
+        )?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    })
+    .await
+}
+
+/// Кандидат раздела «Последнее известное состояние» (M9.1 §8.4): сессия, её снимок хука и начало
+/// последнего шага посредника с содержимым.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DigestCandidate {
+    pub session_id: String,
+    /// Снимок хука сессии (не `session_end`); нет — `None`.
+    pub snapshot: Option<SnapshotRow>,
+    /// Начало последнего по номеру шага классов `main`/`subagent`; шагов нет — `None`.
+    pub last_step_at: Option<Timestamp>,
+}
+
+/// Кандидаты раздела дайджеста (M9.1 §8.4): как [`digest_snapshots`], но сессия входит и по шагам
+/// посредника памяти — без снимка хука. Отбор сессий тот же (решение `solution`, не `except`, не
+/// завершённая: без `ended_at` и без снимка `session_end`, не субагент); момент кандидата —
+/// поздний из `taken_at` снимка и начала последнего шага ([`DigestCandidate::last_step_at`]),
+/// один из них — не раньше `since`; свежие первыми, затем по id сессии, до `limit`. Без шагов
+/// выбор и порядок — как у [`digest_snapshots`]: число запросов показа не растёт.
+///
+/// Последний шаг — по номеру (первичный ключ `(session_id, seq)`, чтение с конца до первого шага
+/// с содержимым), а не по времени **[решение исполнителя M9.1]**: перенумерованный шаг почти
+/// всегда и самый поздний, а перебора всех шагов сессии нет.
+pub async fn digest_candidates(
+    db: &Db,
+    solution: &str,
+    except: Option<&str>,
+    since: Timestamp,
+    limit: usize,
+) -> Result<Vec<DigestCandidate>, StoreError> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let (solution, except, since, limit) = (
+        solution.to_string(),
+        except.unwrap_or_default().to_string(),
+        fmt_ts(since),
+        i64::try_from(limit).unwrap_or(i64::MAX),
+    );
+    db.read(move |c| {
+        let mut st = c.prepare(
+            "SELECT sid, p_sid, taken_at, trigger_kind, agent, status, skipped, bytes, data,
+                    last_step
+             FROM (SELECT s.id AS sid, p.session_id AS p_sid, p.taken_at AS taken_at,
+                          p.trigger_kind AS trigger_kind, p.agent AS agent, p.status AS status,
+                          p.skipped AS skipped, p.bytes AS bytes, p.data AS data,
+                          (SELECT t.started_at FROM session_steps t
+                           WHERE t.session_id = s.id AND t.class IN ('main', 'subagent')
+                           ORDER BY t.seq DESC LIMIT 1) AS last_step
+                   FROM sessions s LEFT JOIN session_snapshots p ON p.session_id = s.id
+                   WHERE s.solution_guid = ?1 AND s.id <> ?2 AND s.ended_at IS NULL
+                     AND s.parent_id IS NULL
+                     AND (p.trigger_kind IS NULL OR p.trigger_kind <> ?4))
+             WHERE taken_at >= ?3 OR last_step >= ?3
+             ORDER BY max(coalesce(taken_at, ''), coalesce(last_step, '')) DESC, sid DESC
+             LIMIT ?5",
+        )?;
+        let rows = st.query_map(
+            params![
+                solution,
+                except,
+                since,
+                SnapTrigger::SessionEnd.as_str(),
+                limit
+            ],
+            |r| {
+                let snapshot = match r.get::<_, Option<String>>(1)? {
+                    Some(_) => Some(snapshot_row_at(r, 1)?),
+                    None => None,
+                };
+                Ok(DigestCandidate {
+                    session_id: r.get(0)?,
+                    snapshot,
+                    last_step_at: ts_opt(r, 9)?,
+                })
+            },
         )?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     })

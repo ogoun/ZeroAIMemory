@@ -16,6 +16,9 @@
 //!   успех);
 //! - файл — `tool.call` `Write`/`Edit`: `display.path` (абсолютный) или `args.path` (относительно
 //!   корня решения);
+//! - имена инструментов команд и файлов — общая таблица `zam_core::snapshot::tools` (M9.1 §8.4:
+//!   по ней же сервер строит снимок из шагов посредника) **[решение контроллера M9.1]**; в ней у
+//!   Kimi Code команда — и `Shell` (имя у модели, как у посредника), в журнале его нет;
 //! - мысли модели (`content.part` с `part.type: "think"`) и ответы не берутся;
 //! - записи субагентов лежат в своих файлах (`agents/agent-N/`); строка с `agentId` не `main` —
 //!   пропуск. Файл — одна сессия: её id — из входа хука (в журнале его нет).
@@ -31,6 +34,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use serde_json::Value;
+use zam_core::snapshot::tools::{ToolKind, tool_kind};
 use zam_core::snapshot::{SnapCommand, SnapshotData};
 use zam_core::toolpath::glob_path;
 
@@ -60,6 +64,9 @@ const INSERT_TAGS: [&str; 3] = ["system-reminder", "system", "hook_result"];
 
 /// Агент журнала главной сессии.
 const MAIN_AGENT: &str = "main";
+
+/// Агент таблицы инструментов (`zam_core::snapshot::tools`).
+const AGENT: &str = "kimi";
 
 #[derive(Deserialize)]
 struct Rec {
@@ -138,13 +145,13 @@ impl KimiAdapter {
                 let name = e.name.as_deref().unwrap_or_default();
                 let id = e.call.as_deref();
                 c.call(id, name);
-                match name {
-                    "Bash" => {
+                match (tool_kind(AGENT, name), name) {
+                    (ToolKind::Command, _) => {
                         if let Some(cmd) = str_of(e.args.as_ref(), "command") {
                             c.command(id, cmd, &self.root);
                         }
                     }
-                    "Read" => {
+                    (_, "Read") => {
                         let shown = str_of(e.display.as_ref(), "path")
                             .filter(|p| Path::new(p).is_absolute());
                         if let Some(p) = shown.or_else(|| str_of(e.args.as_ref(), "path")) {
@@ -207,8 +214,12 @@ impl KimiAdapter {
                 .and_then(Value::as_str)
                 .map(str::to_string)
         };
-        match e.name.as_deref() {
-            Some("Bash") => {
+        let kind = e
+            .name
+            .as_deref()
+            .map_or(ToolKind::Other, |n| tool_kind(AGENT, n));
+        match kind {
+            ToolKind::Command => {
                 if let Some(cmd) = str_of(e.args.as_ref(), "command") {
                     if let Some(id) = e.call {
                         self.pending.insert(id, self.data.commands.len());
@@ -216,16 +227,16 @@ impl KimiAdapter {
                     self.data.commands.push(SnapCommand { cmd, failed: None });
                 }
             }
-            Some("Write" | "Edit") => {
-                // `display.path` — абсолютный путь Kimi; `args.path` — как его дала модель
+            ToolKind::File { path_key } => {
+                // `display.path` — абсолютный путь Kimi; `args.<path_key>` — как его дала модель
                 let shown =
                     str_of(e.display.as_ref(), "path").filter(|p| Path::new(p).is_absolute());
-                let path = shown.or_else(|| str_of(e.args.as_ref(), "path"));
+                let path = shown.or_else(|| str_of(e.args.as_ref(), path_key));
                 if let Some(rel) = path.and_then(|p| glob_path(&p, &self.root, &self.root)) {
                     self.data.files.push(rel);
                 }
             }
-            _ => {}
+            ToolKind::Patch | ToolKind::Other => {}
         }
     }
 

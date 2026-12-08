@@ -3,7 +3,8 @@
 //!
 //! - `session_steps` — шаг сессии [`Step`] в базе пользователя запроса, ключ `(session_id, seq)`.
 //!   Сессия должна быть (внешний ключ; нет — [`StoreError::NotFound`]). Запись — [`insert_steps`],
-//!   чтение — [`list_steps`]; шаги удаляет [`crate::gc_sessions`] вместе с сессией;
+//!   чтение — [`list_steps`], для снимка сессии (§8.4) — облегчённые последние шаги
+//!   [`steps_for_snapshot`]; шаги удаляет [`crate::gc_sessions`] вместе с сессией;
 //! - `model_usage_daily` — суммы запросов, ответов с кодом от 400 и расхода по дню UTC начала
 //!   шага, агенту, модели (нет — `''`), классу и решению (`''` — «вне проекта»): шаги пишут их в
 //!   той же транзакции ([`insert_steps`]), строки сессий вне проектов — [`add_usage_rows`];
@@ -53,7 +54,7 @@ use rusqlite::{OptionalExtension, Transaction, params};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use zam_core::proxy::{
-    ProxyMode, Quota, RequestClass, Step, StepsBatch, Usage, UsageBatch, limits,
+    Call, ProxyMode, Quota, RequestClass, Step, StepsBatch, Usage, UsageBatch, limits,
 };
 
 use crate::sessions::check_session_id;
@@ -645,6 +646,83 @@ pub async fn list_steps(
         ))?;
         let rows = st.query_map(params![id, big(since_seq), i64::from(limit)], step_row)?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    })
+    .await
+}
+
+/// Символов начала запроса шага, которые читает снимок сессии: снимок хранит до
+/// `zam_core::snapshot::limits::PROMPT_CHARS`, запас — повторной маскировке на выдаче (секрет на
+/// границе обрезки виден сканеру целиком), как у клиента.
+pub const SNAPSHOT_PROMPT_CHARS: usize = zam_core::snapshot::limits::PROMPT_CHARS + 4096;
+
+/// Вызов шага для снимка: без конца результата и его меры.
+#[derive(Deserialize)]
+struct SnapshotCall {
+    name: String,
+    #[serde(default)]
+    args: String,
+    #[serde(default)]
+    result_head: String,
+    #[serde(default)]
+    is_error: bool,
+}
+
+/// Шаги сессии для её снимка (M9.1 §8.4): последние `limit` шагов классов `main` и `subagent` по
+/// возрастанию номера (индекс — первичный ключ `(session_id, seq)`). Облегчённые
+/// **[решение исполнителя M9.1]**: заполнены `seq`, `agent`, `class`, `sub_id`, `started_at`,
+/// начало `prompt` ([`SNAPSHOT_PROMPT_CHARS`]), у вызовов — `name`, `args`, `result_head`,
+/// `is_error`; прочее — по умолчанию (`answer`, расход и квота не читаются). Сессии нет — пусто.
+pub async fn steps_for_snapshot(
+    db: &Db,
+    session_id: &str,
+    limit: u32,
+) -> Result<Vec<Step>, StoreError> {
+    let id = session_id.to_string();
+    let prompt_chars = i64::try_from(SNAPSHOT_PROMPT_CHARS).unwrap_or(i64::MAX);
+    db.read(move |c| {
+        let mut st = c.prepare_cached(
+            "SELECT seq, agent, class, sub_id, substr(prompt, 1, ?3), started_at, calls
+             FROM session_steps
+             WHERE session_id = ?1 AND class IN ('main', 'subagent')
+             ORDER BY seq DESC LIMIT ?2",
+        )?;
+        let rows = st.query_map(params![id, i64::from(limit), prompt_chars], |r| {
+            let class: String = r.get(2)?;
+            let calls: Vec<SnapshotCall> = json_col(r, 6)?;
+            Ok(Step {
+                seq: small(r.get(0)?),
+                agent: r.get(1)?,
+                class: RequestClass::from_wire(&class),
+                sub_id: r.get(3)?,
+                turn_key: None,
+                mode: ProxyMode::Normal,
+                model: None,
+                started_at: r.get(5)?,
+                ms: 0,
+                status: 0,
+                partial: false,
+                prompt: r.get(4)?,
+                calls: calls
+                    .into_iter()
+                    .map(|k| Call {
+                        name: k.name,
+                        args: k.args,
+                        result_head: k.result_head,
+                        result_tail: String::new(),
+                        result_len: 0,
+                        result_sha16: String::new(),
+                        is_error: k.is_error,
+                    })
+                    .collect(),
+                answer: None,
+                history_reset: false,
+                usage: Usage::default(),
+                quota: Quota::new(),
+            })
+        })?;
+        let mut steps = rows.collect::<Result<Vec<_>, _>>()?;
+        steps.reverse();
+        Ok(steps)
     })
     .await
 }

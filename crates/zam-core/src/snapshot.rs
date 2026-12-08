@@ -1,7 +1,15 @@
 //! Нейтральный снимок сессии (спецификация M6 §8а): единственное место его типов. Клиент `zam`
 //! собирает снимок из журнала агента адаптерами, хранилище пишет его в `session_snapshots`,
-//! сервер показывает. Форматы агентов сюда не попадают.
+//! сервер показывает. Форматы журналов агентов сюда не попадают; общие для клиента и сервера —
+//! таблица инструментов агентов ([`tools`]) и снимок из шагов посредника памяти ([`steps`],
+//! M9.1 §8.4).
 use serde::{Deserialize, Serialize};
+
+pub mod steps;
+pub mod tools;
+
+pub use steps::{merge, snapshot_from_steps};
+pub use tools::{ToolKind, tool_kind};
 
 /// Сессий в свидетельстве живости `local_sessions` (`live` и `gone` вместе; M8.10 §7 п. 6):
 /// клиент шлёт не больше, сервер принимает не больше.
@@ -30,7 +38,8 @@ impl SnapStatus {
     }
 }
 
-/// Повод снимка: событие хука агента, догоняющая отправка из очереди или явная команда.
+/// Повод снимка: событие хука агента, догоняющая отправка из очереди или явная команда;
+/// [`SnapTrigger::Proxy`] — только у снимка, собранного сервером при выдаче.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SnapTrigger {
@@ -41,10 +50,17 @@ pub enum SnapTrigger {
     SessionEnd,
     CatchUp,
     Manual,
+    /// Снимок сессии без снимка хука, собранный сервером из шагов посредника при выдаче (`GET
+    /// /sessions/{id}/snapshot`, показ «последнего известного состояния»; M9.1 §8.4)
+    /// **[решение контроллера M9.1]**: не хранится, не входит в [`SnapTrigger::ALL`] — [`parse`]
+    /// его не знает, `PUT` с ним — 422, а строка `session_snapshots` с ним не читается.
+    ///
+    /// [`parse`]: SnapTrigger::parse
+    Proxy,
 }
 
 impl SnapTrigger {
-    /// Все поводы.
+    /// Все поводы, которые клиент присылает и хранилище хранит (без [`SnapTrigger::Proxy`]).
     pub const ALL: [SnapTrigger; 7] = [
         SnapTrigger::PostCompact,
         SnapTrigger::PreCompact,
@@ -64,6 +80,7 @@ impl SnapTrigger {
             SnapTrigger::SessionEnd => "session_end",
             SnapTrigger::CatchUp => "catch_up",
             SnapTrigger::Manual => "manual",
+            SnapTrigger::Proxy => "proxy",
         }
     }
 
@@ -238,6 +255,14 @@ mod tests {
             assert_eq!(SnapTrigger::parse(t.as_str()), Some(t));
         }
         assert_eq!(SnapTrigger::parse("compact"), None);
+        // M9.1 §8.4: снимок из шагов — только в выдаче сервера, не повод записи
+        assert_eq!(SnapTrigger::Proxy.as_str(), "proxy");
+        assert_eq!(
+            serde_json::to_string(&SnapTrigger::Proxy).unwrap(),
+            "\"proxy\""
+        );
+        assert_eq!(SnapTrigger::parse("proxy"), None);
+        assert!(!SnapTrigger::ALL.contains(&SnapTrigger::Proxy));
         for s in [SnapStatus::Complete, SnapStatus::Partial] {
             let json = serde_json::to_string(&s).unwrap();
             assert_eq!(json, format!("\"{}\"", s.as_str()));

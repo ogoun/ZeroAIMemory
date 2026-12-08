@@ -14,6 +14,8 @@
 //!   блока `tool_result` с тем же `tool_use_id`;
 //! - файл — `tool_use` `Edit`/`Write`/`MultiEdit` (`input.file_path`), `NotebookEdit`
 //!   (`input.notebook_path`, по документации; `file_path` тоже принимается);
+//! - имена инструментов команд и файлов — общая таблица `zam_core::snapshot::tools` (M9.1 §8.4:
+//!   по ней же сервер строит снимок из шагов посредника) **[решение контроллера M9.1]**;
 //! - сессия — `sessionId` записи (совпадает с именем файла и `session_id` входа хука; поле
 //!   `session_id` записи — другой id, не используется). Чужая сессия пропускается; без
 //!   известной сессии берётся последняя сессия файла (смена `sessionId` сбрасывает собранное).
@@ -32,6 +34,7 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use serde::de::{self, Deserializer, IgnoredAny, SeqAccess, Visitor};
 use serde_json::Value;
+use zam_core::snapshot::tools::{ToolKind, alt_path_key, tool_kind};
 use zam_core::snapshot::{SnapCommand, SnapshotData};
 use zam_core::toolpath::glob_path;
 
@@ -163,6 +166,27 @@ struct ToolInput {
     /// Отчёт `SubagentHandback` (режим субагента).
     message: Option<Value>,
 }
+
+impl ToolInput {
+    /// Поле пути файла по имени из таблицы инструментов (`ToolKind::File`).
+    fn path_field(&self, key: &str) -> Option<&Value> {
+        match key {
+            "file_path" => self.file_path.as_ref(),
+            "notebook_path" => self.notebook_path.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// Путь файла: поле `path_key`, нет его — запасное (`alt_path_key`); не строка — `None`.
+    fn file(&self, path_key: &str) -> Option<&str> {
+        self.path_field(path_key)
+            .or_else(|| alt_path_key(path_key).and_then(|k| self.path_field(k)))
+            .and_then(Value::as_str)
+    }
+}
+
+/// Агент таблицы инструментов (`zam_core::snapshot::tools`).
+const AGENT: &str = "claude";
 
 /// Адаптер журнала Claude Code.
 pub struct ClaudeAdapter {
@@ -320,21 +344,22 @@ impl ClaudeAdapter {
             let (Some(name), Some(input)) = (b.name.as_deref(), b.input) else {
                 continue;
             };
+            let kind = tool_kind(AGENT, name);
             if let Some(c) = self.sub.as_mut() {
                 c.call(b.id.as_deref(), name);
                 let s = |v: &Option<Value>| v.as_ref().and_then(Value::as_str).map(str::to_string);
-                match name {
-                    "Bash" | "PowerShell" => {
+                match (kind, name) {
+                    (ToolKind::Command, _) => {
                         if let Some(cmd) = s(&input.command) {
                             c.command(b.id.as_deref(), &cmd, &cwd);
                         }
                     }
-                    "Read" => {
+                    (_, "Read") => {
                         if let Some(p) = s(&input.file_path) {
                             c.read(&p, &cwd);
                         }
                     }
-                    HANDBACK_TOOL => {
+                    (_, HANDBACK_TOOL) => {
                         if let Some(m) = s(&input.message) {
                             c.handback(&m);
                         }
@@ -342,8 +367,8 @@ impl ClaudeAdapter {
                     _ => {}
                 }
             }
-            match name {
-                "Bash" | "PowerShell" => {
+            match kind {
+                ToolKind::Command => {
                     if let Some(cmd) = input.command.as_ref().and_then(Value::as_str) {
                         if let Some(id) = b.id {
                             self.pending.insert(id, self.data.commands.len());
@@ -354,17 +379,13 @@ impl ClaudeAdapter {
                         });
                     }
                 }
-                "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => {
-                    let p = input
-                        .file_path
-                        .as_ref()
-                        .or(input.notebook_path.as_ref())
-                        .and_then(Value::as_str);
+                ToolKind::File { path_key } => {
+                    let p = input.file(path_key);
                     if let Some(rel) = p.and_then(|p| glob_path(p, &cwd, &self.root)) {
                         self.data.files.push(rel);
                     }
                 }
-                _ => {}
+                ToolKind::Patch | ToolKind::Other => {}
             }
         }
     }

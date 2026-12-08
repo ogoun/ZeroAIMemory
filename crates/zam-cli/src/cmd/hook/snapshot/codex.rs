@@ -27,6 +27,9 @@
 //!   заголовки патча `Add`/`Update`/`Delete File` и `Move to`;
 //! - запрос, пришедший обоими видами подряд (`user_message` и `UserMessage` с тем же текстом), —
 //!   один; повтор файла снимает [`super::mask_and_limit`];
+//! - имена инструментов команд и патча, текст команды, исход по выводу — общая таблица
+//!   `zam_core::snapshot::tools` (M9.1 §8.4: по ней же сервер строит снимок из шагов
+//!   посредника) **[решение контроллера M9.1]**;
 //! - сессия — `session_meta.payload.id`; файл Codex — одна сессия, фильтра по сессии нет.
 //!   `session_meta` — первая строка файла: вне окна хвоста её читает `read_head` (мод. снимка);
 //! - каталог путей патча — `cwd` последнего `turn_context` в окне, иначе `session_meta.payload.cwd`,
@@ -48,6 +51,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use serde_json::Value;
+use zam_core::snapshot::tools::{ToolKind, command_text, exit_failed, is_patch_command, tool_kind};
 use zam_core::snapshot::{SnapCommand, SnapshotData};
 use zam_core::toolpath::{glob_path, patch_files};
 
@@ -173,8 +177,8 @@ pub fn user_text<'a>(parts: impl IntoIterator<Item = &'a str>) -> String {
         .to_string()
 }
 
-/// Инструменты оболочки Codex.
-const SHELL_TOOLS: [&str; 4] = ["shell", "shell_command", "exec_command", "container.exec"];
+/// Агент таблицы инструментов (`zam_core::snapshot::tools`).
+const AGENT: &str = "codex";
 
 #[derive(Deserialize)]
 struct Line {
@@ -282,7 +286,7 @@ impl CodexAdapter {
     }
 
     fn command(&mut self, cmd: String, call_id: Option<String>) {
-        if cmd.trim_start().starts_with("apply_patch") {
+        if is_patch_command(&cmd) {
             self.files(&cmd);
             return;
         }
@@ -353,7 +357,7 @@ impl CodexAdapter {
                 if cmd.trim().is_empty() {
                     return;
                 }
-                if cmd.trim_start().starts_with("apply_patch") {
+                if is_patch_command(&cmd) {
                     self.files(&cmd);
                     return;
                 }
@@ -401,15 +405,15 @@ impl CodexAdapter {
                     Some(v) => v.clone(),
                     None => Value::Null,
                 };
-                let shell = SHELL_TOOLS
-                    .contains(&name)
+                let kind = tool_kind(AGENT, name);
+                let shell = (kind == ToolKind::Command)
                     .then(|| args.get("command").or_else(|| args.get("cmd")))
                     .flatten()
                     .and_then(command_text);
                 if self.sub.is_some() {
                     self.sub_call(p.call_id.as_deref(), name, &args, shell.as_deref());
                 }
-                if name == "apply_patch" {
+                if kind == ToolKind::Patch {
                     let patch = p
                         .input
                         .as_ref()
@@ -645,60 +649,6 @@ fn string_end(b: &[u8], start: usize) -> Option<usize> {
     None
 }
 
-/// Текст команды: строка или массив аргументов; `bash -lc "<скрипт>"` → скрипт.
-fn command_text(v: &Value) -> Option<String> {
-    if let Some(s) = v.as_str() {
-        return Some(s.to_string());
-    }
-    let argv: Vec<&str> = v.as_array()?.iter().filter_map(Value::as_str).collect();
-    let shell = |s: &str| {
-        let base = s.rsplit(['/', '\\']).next().unwrap_or(s);
-        matches!(
-            base.trim_end_matches(".exe"),
-            "bash" | "sh" | "zsh" | "pwsh" | "powershell" | "cmd"
-        )
-    };
-    match argv.as_slice() {
-        [sh, flag, script, ..] if shell(sh) && flag.starts_with(['-', '/']) => {
-            Some(script.to_string())
-        }
-        [] => None,
-        _ => Some(argv.join(" ")),
-    }
-}
-
-/// Исход по выводу инструмента: `metadata.exit_code` (JSON — строкой или объектом),
-/// `success`, либо строка «Exit code: N» / «Process exited with code N». `None` — неизвестно.
-fn exit_failed(out: &Value) -> Option<bool> {
-    let obj = match out {
-        Value::String(s) => match serde_json::from_str::<Value>(s) {
-            Ok(v) if v.is_object() => v,
-            _ => return exit_from_text(s),
-        },
-        v => v.clone(),
-    };
-    if let Some(code) = obj.pointer("/metadata/exit_code").and_then(Value::as_i64) {
-        return Some(code != 0);
-    }
-    if let Some(ok) = obj.get("success").and_then(Value::as_bool) {
-        return Some(!ok);
-    }
-    obj.get("output")
-        .or_else(|| obj.get("content"))
-        .and_then(Value::as_str)
-        .and_then(exit_from_text)
-}
-
-fn exit_from_text(s: &str) -> Option<bool> {
-    s.lines().take(4).find_map(|l| {
-        let l = l.trim();
-        let n = l
-            .strip_prefix("Exit code:")
-            .or_else(|| l.strip_prefix("Process exited with code"))?;
-        n.trim().parse::<i64>().ok().map(|c| c != 0)
-    })
-}
-
 /// Живая сверка адаптера с журналом Codex (M8.10 §17.7 п. 2): `live_journal` с `#[ignore]`,
 /// путь `rollout-*.jsonl` — в `ZAM_LIVE_CODEX_JOURNAL`, без переменной — пропуск с сообщением.
 /// Журнал только читается, сервер не нужен; печатаются числа, виды строк и имена
@@ -753,7 +703,7 @@ mod tests {
     impl Raw {
         fn call(&mut self, p: &Value, cmd: Option<String>) {
             match cmd {
-                Some(c) if c.trim_start().starts_with("apply_patch") => self.patches += 1,
+                Some(c) if is_patch_command(&c) => self.patches += 1,
                 Some(_) => {
                     self.commands += 1;
                     if let Some(id) = p.get("call_id").and_then(Value::as_str) {
@@ -838,9 +788,9 @@ mod tests {
                         Some(a) => a.clone(),
                         None => Value::Null,
                     };
-                    if name == "apply_patch" {
+                    if tool_kind(AGENT, &name) == ToolKind::Patch {
                         r.patches += 1;
-                    } else if SHELL_TOOLS.contains(&name.as_str()) {
+                    } else if tool_kind(AGENT, &name) == ToolKind::Command {
                         let cmd = args.get("command").or_else(|| args.get("cmd"));
                         r.call(&p, cmd.and_then(command_text));
                     }
