@@ -48,9 +48,6 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use zam_core::snapshot::{SnapCommand, SnapStatus, SnapTrigger, SnapshotData, limits};
 
-// вставки в запросе — общий фильтр ядра (M9.1 §8.4, как у снимка из шагов посредника)
-pub(crate) use zam_core::snapshot::prompt::strip_tags;
-
 pub use claude::ClaudeAdapter;
 pub use codex::CodexAdapter;
 pub use kimi::KimiAdapter;

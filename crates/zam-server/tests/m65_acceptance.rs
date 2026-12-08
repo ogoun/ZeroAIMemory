@@ -1571,7 +1571,8 @@ async fn acceptance_migration_0026() {
     );
     let is_entries = |o: &&Obj| o.0 == "table" && o.1 == "entries";
     // объекты 0027 (M7.3) — семь новых таблиц и их индексы — и 0028 (M9.1) — четыре новые таблицы
-    // и их индексы — в сравнение с базой 0025 не входят
+    // и их индексы, индекс `sessions_open_root` — в сравнение с базой 0025 не входят; столбец 0028
+    // `sessions.last_step_at` — в конце SQL `sessions` ([`common::with_0028_sessions`])
     let new_0027 = common::objects_0027(&db).await;
     assert_eq!(
         new_0027.iter().filter(|o| o.0 == "table").count(),
@@ -1595,13 +1596,15 @@ async fn acceptance_migration_0026() {
             .0
             .iter()
             .filter(|o| !is_entries(o) && !added(o))
+            .cloned()
             .collect::<Vec<_>>(),
         before
             .0
             .iter()
             .filter(|o| !is_entries(o))
+            .map(common::with_0028_sessions)
             .collect::<Vec<_>>(),
-        "объекты схемы, кроме entries (индексы и триггеры пересозданы дословно)"
+        "объекты схемы, кроме entries (индексы и триггеры пересозданы дословно) и 0028 у sessions"
     );
     let sql_of = |s: &Snapshot| s.0.iter().find(is_entries).unwrap().2.clone();
     assert!(!sql_of(&before).contains("'returned'"));

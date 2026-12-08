@@ -1679,8 +1679,9 @@ async fn acceptance_migration_from_m56_db() {
         .contains(&o.1.as_str())
     };
     // и следом 0027 (M7.3): семь новых таблиц и их индексы, и 0028 (M9.1): четыре новые таблицы и
-    // их индексы — в базе 0023 их не было, эталон — `migrate_rebuild::objects_0027` и
-    // `objects_0028`; прежние объекты от них не меняются
+    // их индексы, индекс `sessions_open_root` — в базе 0023 их не было, эталон —
+    // `migrate_rebuild::objects_0027` и `objects_0028`; прочие прежние объекты от них не меняются
+    // (столбец 0028 у `sessions` — вместе с прочими изменениями `sessions`, фильтр `m6`)
     let new_0027 = common::objects_0027(&db).await;
     assert_eq!(
         new_0027.iter().filter(|o| o.0 == "table").count(),

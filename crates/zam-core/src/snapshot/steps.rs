@@ -6,8 +6,9 @@
 //!
 //! **Что берётся** **[решение контроллера M9.1]**:
 //! - `prompts` — `prompt` шагов класса `main` без `sub_id` (запрос человека; у субагента запрос
-//!   даёт родитель), по порядку; у Claude Code — без вставок клиента и хуков, общим фильтром с
-//!   адаптером журнала ([`super::prompt::claude_prompt`]);
+//!   даёт родитель), по порядку; у Claude Code и Kimi Code — без вставок клиента и хуков, общим
+//!   фильтром с адаптером журнала ([`super::prompt::claude_prompt`],
+//!   [`super::prompt::kimi_prompt`]); только те, что могут попасть в снимок ([`last_prompts`]);
 //! - `files`, `commands` — из вызовов шагов `main` и `subagent` по таблице инструментов
 //!   ([`super::tools`], общей с адаптерами журналов хуков); классы `auxiliary`, `compaction` и
 //!   незнакомые не берутся. Чтение файла — не изменение: только правки и патчи.
@@ -33,7 +34,7 @@
 //! абсолютным. Корня решения у шагов нет: при слиянии он выводится из путей снимка хука той же
 //! сессии ([`merge`]) **[решение контроллера M9.1]**; формат провода не меняется — на этапе 2
 //! посредник будет присылать пути относительно корня решения.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
 
@@ -45,7 +46,8 @@ use crate::toolpath::patch_files;
 /// Снимок из шагов сессии агента `agent` (имя хуков или снимка; см. модуль). `files` — без
 /// повторов (остаётся последнее упоминание); `started_at`, `ended_at` — начало первого и
 /// последнего шага с содержимым. Пределы числа элементов не применяются (их применяет
-/// [`merge`] и сервер).
+/// [`merge`] и сервер), кроме окна запросов [`last_prompts`]: более ранние [`merge`] всё равно
+/// отбросил бы.
 pub fn snapshot_from_steps(agent: &str, steps: &[Step]) -> SnapshotData {
     let fam = tools::family(agent);
     let mut d = SnapshotData::default();
@@ -58,13 +60,6 @@ pub fn snapshot_from_steps(agent: &str, steps: &[Step]) -> SnapshotData {
         }
         first.get_or_insert(s.started_at.as_str());
         last = Some(s.started_at.as_str());
-        if s.class == RequestClass::Main
-            && s.sub_id.is_none()
-            && let Some(p) = s.prompt.as_deref().map(|p| prompt_text(fam, p))
-            && !p.is_empty()
-        {
-            d.prompts.push(p);
-        }
         for c in &s.calls {
             call_into(agent, fam, c, &mut files, &mut d.commands);
         }
@@ -75,18 +70,52 @@ pub fn snapshot_from_steps(agent: &str, steps: &[Step]) -> SnapshotData {
         seen.push(f);
     }
     d.files = seen;
+    d.prompts = last_prompts(fam, steps);
     d.started_at = first.map(str::to_string);
     d.ended_at = last.map(str::to_string);
     d
 }
 
-/// Запрос шага без пробелов по краям; у Claude Code — ещё без вставок клиента и хуков
-/// ([`super::prompt::claude_prompt`], как у адаптера журнала): посредник снимает только
-/// `<system-reminder>`, и без фильтра запрос из шагов и тот же запрос снимка хука расходились бы
-/// при слиянии **[решение контроллера M9.1]**.
+/// Запросы человека из шагов (см. модуль) — только те, что могут попасть в снимок
+/// **[решение контроллера M9.1]** (рецензия T13, раунд 2: фильтр вставок — по каждому запросу
+/// сессии, а в снимок идут последние): шаги — с конца, пока не наберётся
+/// [`limits::PROMPTS_MAX`] различных по ключу повтора ([`text_key`], как у [`dedup_prompts`])
+/// непустых запросов; порядок — исходный. Различных, а не просто последних
+/// **[решение исполнителя M9.1]**: повторы одного запроса («продолжай») иначе сократили бы
+/// снимок. Более ранний запрос [`merge`] отбросил бы и так: он либо повтор одного из взятых
+/// (остаётся последнее упоминание), либо за ним уже `PROMPTS_MAX` различных — и в объединении
+/// со снимком хука они тоже позже него.
+fn last_prompts(fam: Option<Family>, steps: &[Step]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut keys: HashSet<String> = HashSet::new();
+    for s in steps.iter().rev() {
+        if keys.len() >= limits::PROMPTS_MAX {
+            break;
+        }
+        if s.class != RequestClass::Main || s.sub_id.is_some() {
+            continue;
+        }
+        let Some(p) = s.prompt.as_deref().map(|p| prompt_text(fam, p)) else {
+            continue;
+        };
+        if p.is_empty() {
+            continue;
+        }
+        keys.insert(text_key(&p, limits::PROMPT_CHARS));
+        out.push(p);
+    }
+    out.reverse();
+    out
+}
+
+/// Запрос шага без пробелов по краям; у Claude Code и Kimi Code — ещё без вставок клиента и
+/// хуков ([`super::prompt::claude_prompt`], [`super::prompt::kimi_prompt`], как у адаптеров
+/// журналов): посредник снимает только `<system-reminder>`, и без фильтра запрос из шагов и тот
+/// же запрос снимка хука расходились бы при слиянии **[решение контроллера M9.1]**.
 fn prompt_text(fam: Option<Family>, p: &str) -> String {
     match fam {
         Some(Family::Claude) => super::prompt::claude_prompt(p),
+        Some(Family::Kimi) => super::prompt::kimi_prompt(p),
         _ => p.trim().to_string(),
     }
 }
@@ -1203,6 +1232,82 @@ mod tests {
             "{:?}",
             d.prompts
         );
+    }
+
+    /// Рецензия T13, раунд 2: запросы шагов Kimi Code — без `<system-reminder>`, `<system>` и
+    /// вывода хука `<hook_result …>` (фильтр адаптера журнала Kimi,
+    /// [`crate::snapshot::prompt::kimi_prompt`]); запрос из одних вставок не берётся; вставки
+    /// Claude Code у Kimi — слова.
+    #[test]
+    fn kimi_step_prompts_filtered() {
+        let mut steps = [
+            step(
+                1,
+                "main",
+                Some(
+                    "<hook_result hook_event=\"UserPromptSubmit\">память</hook_result>\n\
+                     почини парсер\n<system>s</system>",
+                ),
+                vec![],
+            ),
+            step(
+                2,
+                "main",
+                Some("<system-reminder>r</system-reminder>"),
+                vec![],
+            ),
+            step(
+                3,
+                "main",
+                Some("<command-name>/x</command-name> и тесты"),
+                vec![],
+            ),
+        ];
+        for s in &mut steps {
+            s.agent = "kimi-code".into();
+        }
+        let d = snapshot_from_steps("kimi-code", &steps);
+        assert_eq!(
+            d.prompts,
+            ["почини парсер", "<command-name>/x</command-name> и тесты"]
+        );
+    }
+
+    /// Рецензия T13, раунд 2: фильтруются только запросы, что могут попасть в снимок, — с конца,
+    /// пока не наберётся `PROMPTS_MAX` различных непустых (повторы не сокращают окно, запрос из
+    /// одних вставок не считается); снимок после [`merge`] — тот же, что из всех запросов.
+    #[test]
+    fn step_prompts_window() {
+        assert_eq!(limits::PROMPTS_MAX, 5);
+        let texts = [
+            "p1",
+            "p2",
+            "p3",
+            "повтор",
+            "p5",
+            "повтор",
+            "<system-reminder>x</system-reminder>",
+            "p8",
+            "повтор",
+        ];
+        let steps: Vec<Step> = texts
+            .iter()
+            .zip(1..)
+            .map(|(t, seq)| step(seq, "main", Some(*t), vec![]))
+            .collect();
+        let d = snapshot_from_steps("claude-code", &steps);
+        assert_eq!(
+            d.prompts,
+            ["p2", "p3", "повтор", "p5", "повтор", "p8", "повтор"]
+        );
+        let all: Vec<String> = texts
+            .iter()
+            .map(|t| crate::snapshot::prompt::claude_prompt(t))
+            .filter(|p| !p.is_empty())
+            .collect();
+        let want = dedup_prompts(all);
+        assert_eq!(want, ["p2", "p3", "p5", "p8", "повтор"]);
+        assert_eq!(merge(d, None, None).prompts, want);
     }
 
     /// Аргументы вызовов из тестов модуля (короткие варианты длинных): основа проверки

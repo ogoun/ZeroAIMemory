@@ -305,7 +305,8 @@ bool, нет строки — `false`:
 
 - `prompts` — `prompt` шагов `main` без `sub_id`; у Claude Code — без вставок клиента и хуков
   (`<bash-…>`, `<command-…>`, `<system-reminder>`, `<task-notification>`, строки
-  «[Request interrupted by user…]»), как у снимка хука; запрос из одних вставок не берётся.
+  «[Request interrupted by user…]»), у Kimi Code — без `<system-reminder>`, `<system>` и вывода
+  хука `<hook_result …>`, как у снимка хука; запрос из одних вставок не берётся.
   `files` и `commands` — из вызовов шагов `main` и `subagent` по той же таблице инструментов, что
   у снимка хука:
   - Claude Code: команда — `Bash`, `PowerShell`; файл — `Edit`, `Write`, `MultiEdit`,

@@ -10,7 +10,8 @@
 //!   text}`); `context.append_message` не берутся: там тот же запрос ещё раз и служебные вставки
 //!   `<system-reminder>` (`origin.kind: "injection"`); вставки `<system-reminder>`, `<system>` и
 //!   вывод хука `<hook_result hook_event="UserPromptSubmit">` (Kimi 2.8 — первой частью `input`)
-//!   в тексте запроса вырезаются;
+//!   в тексте запроса вырезаются — фильтром ядра `zam_core::snapshot::prompt::kimi_prompt`, общим
+//!   со снимком из шагов посредника (M9.1 §8.4, рецензия T13, раунд 2);
 //! - команда — `context.append_loop_event` с `event.type: "tool.call"` инструмента `Bash`
 //!   (`args.command`); исход — `tool.result` с тем же `toolCallId` (`result.isError`, нет поля —
 //!   успех);
@@ -34,12 +35,13 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use serde_json::Value;
+use zam_core::snapshot::prompt::kimi_prompt;
 use zam_core::snapshot::tools::{ToolKind, tool_kind};
 use zam_core::snapshot::{SnapCommand, SnapshotData};
 use zam_core::toolpath::glob_path;
 
+use super::TranscriptAdapter;
 use super::subagent::{Collector, SubOpts, value_text};
-use super::{TranscriptAdapter, strip_tags};
 
 /// Признаки строк, которые стоит разбирать.
 pub const PREFILTER: [&str; 4] = [
@@ -57,10 +59,6 @@ pub const PREFILTER_SUB: [&str; 5] = [
     "\"protocol_version\"",
     "\"content.part\"",
 ];
-
-/// Служебные вставки Kimi в тексте запроса — не слова человека (`hook_result` — вывод хука
-/// `UserPromptSubmit`, Kimi 2.8: первой частью `turn.prompt`, с атрибутом `hook_event`).
-const INSERT_TAGS: [&str; 3] = ["system-reminder", "system", "hook_result"];
 
 /// Агент журнала главной сессии.
 const MAIN_AGENT: &str = "main";
@@ -202,7 +200,7 @@ impl KimiAdapter {
             .filter(|p| p.get("type").and_then(Value::as_str) == Some("text"))
             .filter_map(|p| p.get("text").and_then(Value::as_str))
             .collect();
-        let text = strip_tags(&text.join("\n"), &INSERT_TAGS);
+        let text = kimi_prompt(&text.join("\n"));
         if !text.is_empty() {
             self.data.prompts.push(text);
         }

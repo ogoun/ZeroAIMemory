@@ -1155,8 +1155,9 @@ fn add_columns(sql: &str, cols: &[&str]) -> String {
 /// идеями, вопросом-предложением, задачей «начать», отметками `session_seen`, учётом и картой
 /// кода) открывается последней схемой: копия `bak-v24`; строки на месте (`session_seen` — в
 /// эпохе 0, `recv_count = 0`, новые столбцы — по умолчанию, новые таблицы пусты); объекты
-/// `sqlite_master` совпадают, кроме таблиц 0025 и `entries` (её следом пересобирает 0026, M6.5)
-/// и новых таблиц 0027 (M7.3) и 0028 (M9.1) с их индексами; пять триггеров отчёта срабатывают;
+/// `sqlite_master` совпадают, кроме таблиц 0025 и `entries` (её следом пересобирает 0026, M6.5),
+/// новых таблиц 0027 (M7.3) и 0028 (M9.1) с их индексами и изменений 0028 у `sessions` (столбец
+/// `last_step_at`, индекс `sessions_open_root`); пять триггеров отчёта срабатывают;
 /// `foreign_key_check` пуст, `integrity_check` ok; идея «показана» в своей сессии.
 #[tokio::test]
 async fn migrate_0025_from_m57_db() {
@@ -1226,8 +1227,8 @@ async fn migrate_0025_from_m57_db() {
     assert_eq!(rows_after[0], with(refs, "Integer(0)"), "recv_count = 0");
     assert_eq!(
         rows_after[1],
-        with(sessions, "Integer(0)|Integer(0)"),
-        "seen_epoch, holdout"
+        with(sessions, "Integer(0)|Integer(0)|Null"),
+        "seen_epoch, holdout (0025), last_step_at (0028)"
     );
     assert_eq!(rows_after[2], with(tokens, "Integer(0)"), "reread_calls");
     for (t, n) in counts_before.iter().filter(|(t, _)| t.as_str() != "meta") {
@@ -1244,9 +1245,11 @@ async fn migrate_0025_from_m57_db() {
     let mut want = BTreeSet::new();
     for o in &objects_before {
         let added: &[&str] = match (o.0.as_str(), o.1.as_str()) {
+            // `seen_epoch`, `holdout` — 0025, следом `last_step_at` — 0028 (M9.1)
             ("table", "sessions") => &[
                 "seen_epoch INTEGER NOT NULL DEFAULT 0",
                 "holdout INTEGER NOT NULL DEFAULT 0",
+                SESSIONS_COLUMN_0028,
             ],
             ("table", "session_tokens") => &["reread_calls INTEGER NOT NULL DEFAULT 0"],
             ("table", "code_refs") => &["recv_count INTEGER NOT NULL DEFAULT 0"],
@@ -1292,8 +1295,8 @@ async fn migrate_0025_from_m57_db() {
         s("session_snapshots"),
         String::new(),
     ));
-    // следом 0027 (M7.3): семь новых таблиц (SQL миграции) и их индексы, и 0028 (M9.1): три
-    // новые таблицы и их индексы; строки — пусты
+    // следом 0027 (M7.3): семь новых таблиц (SQL миграции) и их индексы, и 0028 (M9.1): четыре
+    // новые таблицы и их индексы и индекс `sessions_open_root`; строки — пусты
     want.extend(objects_0027(&dir));
     want.extend(objects_0028(&dir));
     for t in TABLES_0027.iter().chain(&TABLES_0028) {
@@ -1414,7 +1417,7 @@ async fn reopen_v25_repairs_late_0025_schema() {
     assert_eq!(user_version(&c), USER_MIGRATIONS.len() as u32);
     assert_eq!(master_objects(&c), fresh);
     // прежние таблицы — те же строки; 0027 (M7.3) добавила пустые таблицы и строку
-    // `meta.usage_opened_since`, 0028 (M9.1) — пустые таблицы
+    // `meta.usage_opened_since`, 0028 (M9.1) — пустые таблицы (и столбец, индекс `sessions`)
     let mut want = counts.clone();
     *want.get_mut("meta").unwrap() += 1;
     want.extend(TABLES_0027.map(|t| (t.to_string(), 0)));
@@ -1517,7 +1520,9 @@ fn objects_0027(dir: &Path) -> BTreeSet<MasterObject> {
     objs
 }
 
-/// Четыре таблицы миграции 0028 (M9.1, посредник памяти): только новые, прежние не меняются.
+/// Четыре таблицы миграции 0028 (M9.1, посредник памяти). Из прежних таблиц 0028 меняет только
+/// `sessions`: столбец [`SESSIONS_COLUMN_0028`] и индекс [`SESSIONS_INDEX_0028`] (M9.1 §8.4,
+/// рецензия T13); прочие прежние объекты не меняются.
 const TABLES_0028: [&str; 4] = [
     "agent_quota",
     "model_usage_daily",
@@ -1525,12 +1530,44 @@ const TABLES_0028: [&str; 4] = [
     "usage_batches",
 ];
 
-/// Объекты 0028 — четыре таблицы, их индексы и автоиндексы — у чистой базы последней схемой; SQL
-/// таблиц — SQL миграции ([`create_in`]).
+/// Столбец 0028 у `sessions` — как его вписывает `ALTER TABLE ADD COLUMN` ([`add_columns`]).
+const SESSIONS_COLUMN_0028: &str = "last_step_at TEXT";
+
+/// Индекс 0028 на прежней таблице `sessions`.
+const SESSIONS_INDEX_0028: &str = "sessions_open_root";
+
+/// SQL `CREATE INDEX <name>` из текста миграции `sql` как его хранит `sqlite_master` (без лишних
+/// пробелов).
+fn index_in(sql: &str, name: &str) -> String {
+    let head = format!("CREATE INDEX {name} ");
+    let start = sql.find(&head).unwrap();
+    let rest = &sql[start..];
+    let end = rest.find(';').unwrap();
+    rest[..end].split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Объект `sessions` базы до 0028 после неё: у таблицы — столбец [`SESSIONS_COLUMN_0028`];
+/// прочие объекты — как есть.
+fn with_0028_sessions(o: &MasterObject) -> MasterObject {
+    let mut o = o.clone();
+    if o.0 == "table" && o.1 == "sessions" {
+        assert!(!o.3.contains("last_step_at"), "{}", o.3);
+        o.3 = add_columns(&o.3, &[SESSIONS_COLUMN_0028]);
+    }
+    o
+}
+
+/// Объекты 0028 — четыре таблицы, их индексы и автоиндексы, индекс [`SESSIONS_INDEX_0028`] на
+/// `sessions` — у чистой базы последней схемой; SQL таблиц и индекса `sessions` — SQL миграции
+/// ([`create_in`], [`index_in`]).
 fn objects_0028(dir: &Path) -> BTreeSet<MasterObject> {
-    let objs: BTreeSet<MasterObject> = fresh_schema(dir, USER_MIGRATIONS)
-        .into_iter()
-        .filter(|o| TABLES_0028.contains(&o.2.as_str()))
+    let fresh = fresh_schema(dir, USER_MIGRATIONS);
+    let objs: BTreeSet<MasterObject> = fresh
+        .iter()
+        .cloned()
+        .filter(|o| {
+            TABLES_0028.contains(&o.2.as_str()) || (o.0 == "index" && o.1 == SESSIONS_INDEX_0028)
+        })
         .collect();
     assert_eq!(USER_MIGRATIONS[27].version, 28);
     for t in TABLES_0028 {
@@ -1540,6 +1577,22 @@ fn objects_0028(dir: &Path) -> BTreeSet<MasterObject> {
             .unwrap_or_else(|| panic!("нет таблицы {t}"));
         assert_eq!(o.3, create_in(USER_MIGRATIONS[27].sql, t), "{t}");
     }
+    let o = objs
+        .iter()
+        .find(|o| o.0 == "index" && o.1 == SESSIONS_INDEX_0028)
+        .unwrap_or_else(|| panic!("нет индекса {SESSIONS_INDEX_0028}"));
+    assert_eq!(o.2, "sessions");
+    assert_eq!(o.3, index_in(USER_MIGRATIONS[27].sql, SESSIONS_INDEX_0028));
+    // столбец 0028 у `sessions` чистой базы — последним
+    let sessions = fresh
+        .iter()
+        .find(|o| o.0 == "table" && o.1 == "sessions")
+        .unwrap();
+    assert!(
+        sessions.3.ends_with(&format!(", {SESSIONS_COLUMN_0028})")),
+        "{}",
+        sessions.3
+    );
     for index in ["session_steps_started", "usage_batches_at"] {
         assert!(
             objs.iter().any(|o| o.0 == "index" && o.1 == index),
@@ -1724,8 +1777,9 @@ const IMPORTED: &str = "SELECT 'node:' || id || '=' || imported_from FROM nodes
 /// у заметки и у записи открывается схемой 0026 (CHECK статусов идеи += `returned`, пересборка
 /// `entries` по рецепту 0024): копия `bak-v25`; строки, счётчики таблиц и `imported_from` на
 /// месте; объекты `sqlite_master` — как у чистой базы, а от прежних отличается только SQL
-/// `entries` (и следом — новые таблицы 0027 и 0028 с их индексами, M7.3 и M9.1); пять триггеров
-/// отчёта срабатывают; идея пишется в `returned`, неизвестный статус отсекает CHECK.
+/// `entries` (и следом — новые таблицы 0027 и 0028 с их индексами, M7.3 и M9.1, и изменения 0028
+/// у `sessions`: столбец `last_step_at`, индекс `sessions_open_root`); пять триггеров отчёта
+/// срабатывают; идея пишется в `returned`, неизвестный статус отсекает CHECK.
 #[tokio::test]
 async fn migrate_0026_from_m6_db() {
     let dir = tmp_dir("m6-db");
@@ -1799,18 +1853,23 @@ async fn migrate_0026_from_m6_db() {
         assert_eq!(counts_after.get(t), Some(n), "таблица {t}");
     }
     assert!(!counts_after.keys().any(|t| t.ends_with("_new")));
-    // схема — как у чистой базы; от прежней отличается только SQL таблицы `entries` и
-    // объектами 0027 (M7.3: семь новых таблиц и их индексы) и 0028 (M9.1: четыре новые таблицы и
-    // их индексы)
+    // схема — как у чистой базы; от прежней отличается только SQL таблицы `entries`, объектами
+    // 0027 (M7.3: семь новых таблиц и их индексы) и 0028 (M9.1: четыре новые таблицы и их
+    // индексы, индекс `sessions_open_root`) и столбцом 0028 `sessions.last_step_at`
     assert_eq!(objects_after, fresh_schema(&dir, USER_MIGRATIONS));
     let mut added = objects_0027(&dir);
     added.extend(objects_0028(&dir));
     assert!(added.is_subset(&objects_after));
     let is_entries = |o: &&MasterObject| o.0 == "table" && o.1 == "entries";
-    let before: Vec<&MasterObject> = objects_before.iter().filter(|o| !is_entries(o)).collect();
-    let after: Vec<&MasterObject> = objects_after
+    let before: Vec<MasterObject> = objects_before
+        .iter()
+        .filter(|o| !is_entries(o))
+        .map(with_0028_sessions)
+        .collect();
+    let after: Vec<MasterObject> = objects_after
         .iter()
         .filter(|o| !is_entries(o) && !added.contains(*o))
+        .cloned()
         .collect();
     assert_eq!(after, before);
     let sql_of = |s: &BTreeSet<MasterObject>| s.iter().find(is_entries).unwrap().3.clone();
