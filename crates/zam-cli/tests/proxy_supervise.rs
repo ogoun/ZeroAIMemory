@@ -4,7 +4,8 @@
 //! путь с заметкой человеку (команда без терминала — заметку показывает ближайший хук, один раз);
 //! хук поднимает надзирателя, четыре хука сразу — ровно один; включение поднимает надзирателя и
 //! ставит автозапуск, выключение последнего агента всё останавливает и снимает; остановка не
-//! трогает процесс с чужим временем создания (решение контроллера M9.1).
+//! трогает процесс с чужим временем создания и предупреждает человека; включение снимает
+//! `failed.json`; без включённых агентов заметки нет (решение контроллера M9.1).
 //!
 //! Безопасность:
 //! - домашний каталог — песочница (`HOME`, `USERPROFILE`); каталоги агентов и прочие переменные
@@ -960,6 +961,76 @@ fn proxy_disable_spares_foreign_pid() {
         );
     }
     assert!(!out(&o).contains("остановлен"), "{}", out(&o));
+    // человеку — предупреждение о каждом не опознанном процессе (повторная рецензия, N2)
+    for who in ["надзиратель посредника", "посредник памяти"] {
+        assert!(
+            err(&o).contains(&format!(
+                "{who} (pid {pid}) не остановлен: процесс не опознан — см. \
+                 ~/.zeroaimemory/logs/proxy.log"
+            )),
+            "{}",
+            err(&o)
+        );
+    }
+}
+
+/// Решение контроллера M9.1 (повторная рецензия задачи 10, N3): включение снимает `failed.json`
+/// само, под `agents.lock`, до записи `agents.json` — хук с аварийным возвратом после него не
+/// выключает только что включённого агента.
+#[test]
+fn enable_clears_failed_json() {
+    let s = Sandbox::new("enable-clears-failed");
+    let _g = s.guard(None);
+    put_failed(&s, "посредник завершился с кодом 1");
+    let before = enabled_claude(&s);
+    assert!(!s.path("failed.json").exists(), "отметка снята включением");
+    assert_eq!(
+        s.log_count("включение: аварийная отметка failed.json снята"),
+        1,
+        "{}",
+        s.log()
+    );
+    let settings = s.home.join(".claude").join("settings.json");
+    // хук после включения: возвращать нечего, агент остаётся включённым
+    let o = s.hook("prompt", "UserPromptSubmit", &[]).output().unwrap();
+    assert!(o.status.success(), "{}", err(&o));
+    assert!(!out(&o).contains("zam proxy enable"), "{}", out(&o));
+    assert_ne!(std::fs::read_to_string(&settings).unwrap(), before);
+    let a: Value =
+        serde_json::from_str(&std::fs::read_to_string(s.path("agents.json")).unwrap()).unwrap();
+    assert_eq!(a["agents"]["claude-code"]["enabled"], true, "{a}");
+}
+
+/// Решение контроллера M9.1 (повторная рецензия задачи 10): `failed.json` есть, а включённых
+/// агентов не было — возвращать некого: команда заметки «агенты переключены» не выводит, отметка
+/// обработана (`failed.handled.json`, показывать нечего), следующий хук тоже молчит.
+#[test]
+fn failed_json_without_enabled_agents_no_note() {
+    let s = Sandbox::new("failed-nobody");
+    let _g = s.guard(None);
+    write_agents(&s.home, &json!({"v": 1, "agents": {}}));
+    put_failed(&s, "посредник завершился с кодом 1");
+    let o = s
+        .cmd()
+        .env(common::PROXY_RUN_ON.0, common::PROXY_RUN_ON.1)
+        .args(["proxy", "mode", "claude"])
+        .output()
+        .unwrap();
+    assert!(
+        !err(&o).contains("Посредник памяти не запустился"),
+        "{}",
+        err(&o)
+    );
+    assert!(!s.path("failed.json").exists());
+    let t = std::fs::read_to_string(s.path("failed.handled.json")).unwrap();
+    let h: Value = serde_json::from_str(&t).unwrap();
+    assert_eq!(h["noted"], true, "{h}");
+    let o = s
+        .hook("prompt", "UserPromptSubmit", &[common::PROXY_RUN_ON])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", err(&o));
+    assert!(!out(&o).contains("Посредник памяти"), "{}", out(&o));
 }
 
 /// Песочница с включённым Claude Code (`zam proxy enable claude`): текст настроек до включения.
@@ -1047,7 +1118,8 @@ fn session_part(id: &str) -> String {
 
 /// Решение контроллера M9.1 (контрольная группа): сессия с маркером `holdout-…` после
 /// аварийного возврата — у Claude Code только `systemMessage` с заметкой, без контекста модели;
-/// у Codex — пустой вывод, заметка — только в журнал хуков проекта.
+/// у Codex — пустой вывод, заметка — только в журнал хуков проекта и снова отложенная
+/// (`noted: false`).
 #[test]
 fn hook_failed_note_in_holdout() {
     let s = Sandbox::new("failed-holdout");
@@ -1097,4 +1169,9 @@ fn hook_failed_note_in_holdout() {
     let log = std::fs::read_to_string(proj.join(".zeroaimemory").join("logs").join("hooks.log"))
         .unwrap_or_default();
     assert!(log.contains(note), "{log}");
+    // до человека заметка не дошла — снова отложенная: её покажет команда в терминале
+    // (повторная рецензия задачи 10)
+    let t = std::fs::read_to_string(s.path("failed.handled.json")).unwrap();
+    let h: Value = serde_json::from_str(&t).unwrap();
+    assert_eq!(h["noted"], false, "{h}");
 }

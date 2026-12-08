@@ -132,6 +132,48 @@ pub fn probe(pid: u32) -> Option<ProcInfo> {
     os::probe(pid)
 }
 
+/// Время создания процесса для сверки «тот же процесс» (M8.10 §7 п. 6; посредник памяти M9.1 —
+/// `run.json`): мс от эпохи и, на Linux, тики от загрузки ([`ProcInfo::start_ticks`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StartMark {
+    /// Мс от эпохи ([`ProcInfo::started_at`]).
+    pub ms: Option<u64>,
+    /// Тики от загрузки ([`ProcInfo::start_ticks`]).
+    pub ticks: Option<u64>,
+}
+
+impl StartMark {
+    /// Метка процесса `p`.
+    pub fn of(p: &ProcInfo) -> StartMark {
+        StartMark {
+            ms: p.started_at,
+            ticks: p.start_ticks,
+        }
+    }
+
+    /// Метка процесса `pid` ([`probe`]; нет процесса — пустая).
+    pub fn of_pid(pid: u32) -> StartMark {
+        probe(pid).map(|p| StartMark::of(&p)).unwrap_or_default()
+    }
+
+    /// Одно и то же время создания (рецензия T11а Important 3; решение контроллера M9.1 — общая
+    /// сверка привязок и `run.json`): тики есть у обеих сторон — их равенство (Linux: тики от
+    /// загрузки от часов не зависят, а перевод часов — шаг NTP, пробуждение WSL2 — сдвигает
+    /// `btime` и с ним мс); нет ни у одной — мс в пределах `slack_ms` (Windows: время создания
+    /// сохранено при создании); тики только у одной стороны или мс не прочитались — не решить,
+    /// `None`. Метку среды и загрузки ([`host_id`]) сверяет вызывающий: тики — от загрузки.
+    pub fn same(&self, other: &StartMark, slack_ms: u64) -> Option<bool> {
+        match (self.ticks, other.ticks) {
+            (Some(a), Some(b)) => Some(a == b),
+            (None, None) => self
+                .ms
+                .zip(other.ms)
+                .map(|(a, b)| a.abs_diff(b) <= slack_ms),
+            _ => None,
+        }
+    }
+}
+
 /// Процесс `pid` для привязки ([`probe`]; процесса нет или не прочитался — поля `None`).
 pub fn info(pid: u32) -> ProcInfo {
     probe(pid).unwrap_or_else(|| ProcInfo::unread(pid))

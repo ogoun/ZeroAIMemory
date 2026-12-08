@@ -282,7 +282,14 @@ fn proxy_run_json_written() {
     // время создания `serve` — по нему остановка узнаёт свой процесс (решение контроллера M9.1)
     if cfg!(any(windows, target_os = "linux")) {
         assert!(v["serve_created"].as_u64().is_some(), "{text}");
+        assert!(v["host"].as_str().is_some_and(|h| !h.is_empty()), "{text}");
     }
+    // Linux — и тики от загрузки: от перевода часов не зависят
+    assert_eq!(
+        v["serve_start_ticks"].as_u64().is_some(),
+        cfg!(target_os = "linux"),
+        "{text}"
+    );
 }
 
 /// §9.5: `POST /_zam/drain` — 202, строка `drained` в stdout, порт свободен; соединений нет —

@@ -242,8 +242,9 @@ fn disable(arg: Option<AgentArg>) -> Result<(), CliError> {
 /// Аварийный возврат перед командой человека (§9.4: без хуков — каталог вне проектов, агент без
 /// хуков; служебные запуски его не делают — решение контроллера M9.1): есть `failed.json` —
 /// агенты на прямой путь, строка-заметка; заметка показана (`noted: true`), только если stderr —
-/// терминал, иначе её покажет ближайший хук. `failed.json` нет, а stderr — терминал — заметка,
-/// отложенная прежней командой без терминала ([`supervise::take_note`]). Иначе — `None`.
+/// терминал, иначе её покажет ближайший хук; включённых агентов не было — заметки нет.
+/// `failed.json` нет, а stderr — терминал — заметка, отложенная прежней командой без терминала
+/// или хуком контрольной группы ([`supervise::take_note`]). Иначе — `None`.
 pub fn emergency_note(home: &Path) -> Option<String> {
     use std::io::IsTerminal;
     if !supervise::run_allowed() {
@@ -251,7 +252,8 @@ pub fn emergency_note(home: &Path) -> Option<String> {
     }
     let tty = std::io::stderr().is_terminal();
     if paths::ProxyPaths::new(home).failed().exists() {
-        return supervise::handle_failed(home, agents::files::LOCK_WAIT, tty).map(|f| f.note());
+        return supervise::handle_failed(home, agents::files::LOCK_WAIT, tty)
+            .and_then(|f| f.note());
     }
     if tty {
         supervise::take_note(home, agents::files::LOCK_WAIT)

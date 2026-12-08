@@ -25,9 +25,11 @@
 //! терминала: `failed.handled.json` с `noted: false`, показывается один раз); есть `failed.json`
 //! — аварийный возврат агентов на прямой путь (`agents.lock` — не дольше 200 мс, не взят — в
 //! следующий раз) и заметка человеку ([`with_note`]: у Claude Code — `systemMessage`, у Codex и
-//! Kimi — первой строкой вывода; в контрольной группе — только `systemMessage` Claude Code,
-//! решение контроллера M9.1); иначе `run.lock` без ожидания — свободен: надзиратель запускается
-//! отсоединённо, хук его не ждёт. Без сети и без подключения к порту.
+//! Kimi — первой строкой вывода; в контрольной группе — только `systemMessage` Claude Code, а у
+//! Codex и Kimi — журнал, и заметка снова отложенная, [`unnote`]; решение контроллера M9.1);
+//! включённых агентов до возврата не было — заметки нет; иначе `run.lock` без ожидания —
+//! свободен: надзиратель запускается отсоединённо, хук его не ждёт. Без сети и без подключения к
+//! порту.
 use std::path::Path;
 
 use zam_core::proxy::ProjectModes;
@@ -120,11 +122,21 @@ fn write(env: &Env, paths: &ProxyPaths, agent: Agent, session_id: &str, solution
     }
 }
 
+/// Заметка человеку о возврате агентов на прямой путь ([`ensure`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Note {
+    pub text: String,
+    /// Этот хук отметил её показанной (`noted: true` в `failed.handled.json`): не дошла до
+    /// человека (контрольная группа Codex и Kimi Code) — отметку снимает [`unnote`].
+    pub marked: bool,
+}
+
 /// Проверка надзирателя посредника хуком (см. модуль): заметка человеку после аварийного возврата
 /// или `None`. `can_note` — вывод этого хука дойдёт до человека: нет (`session-start` Kimi Code
-/// вне проектов памяти) — заметка остаётся отложенной (`noted: false`) для следующего хука. Сбой
-/// запуска — строка в журнал посредника.
-pub fn ensure(home: &Path, can_note: bool) -> Option<String> {
+/// вне проектов памяти) — отложенная заметка не берётся, а новый возврат оставляет её отложенной
+/// (`noted: false`); текст всё равно возвращается — для журнала. Сбой запуска — строка в журнал
+/// посредника.
+pub fn ensure(home: &Path, can_note: bool) -> Option<Note> {
     let paths = ProxyPaths::new(home);
     // `agents.json` читается и в тестах с запретом надзирателя: замеры П13 — с ним (решение
     // контроллера M9.1)
@@ -132,16 +144,19 @@ pub fn ensure(home: &Path, can_note: bool) -> Option<String> {
         // заметка, отложенная командой без терминала (решение контроллера M9.1)
         return (can_note && supervise::run_allowed())
             .then(|| supervise::take_note(home, supervise::HOOK_LOCK_WAIT))
-            .flatten();
+            .flatten()
+            .map(|text| Note { text, marked: true });
     }
     if !supervise::run_allowed() {
         return None;
     }
     if paths.failed().exists() {
         // `agents.lock` — не дольше 200 мс: хук быстрый (решение контроллера M9.1)
-        return supervise::handle_failed(home, supervise::HOOK_LOCK_WAIT, can_note)
-            .filter(|_| can_note)
-            .map(|f| f.note());
+        let fb = supervise::handle_failed(home, supervise::HOOK_LOCK_WAIT, can_note)?;
+        return fb.note().map(|text| Note {
+            text,
+            marked: fb.noted,
+        });
     }
     if let Err(e) = supervise::start_detached(home) {
         crate::cmd::proxy::log::log(
@@ -150,6 +165,14 @@ pub fn ensure(home: &Path, can_note: bool) -> Option<String> {
         );
     }
     None
+}
+
+/// Заметка о возврате, отмеченная этим хуком показанной, до человека не дошла (контрольная
+/// группа Codex и Kimi Code — только журнал, решение контроллера M9.1): снова отложенная — её
+/// покажет команда человека в терминале или хук вне контрольной группы (`agents.lock` — не
+/// дольше 200 мс).
+pub fn unnote(home: &Path) {
+    supervise::unnote(home, supervise::HOOK_LOCK_WAIT);
 }
 
 /// Заметка `note` человеку в выводе хука `out` (событие `event`): у Claude Code — `systemMessage`

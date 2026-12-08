@@ -50,6 +50,8 @@ use crate::cmd::hook::cache::private_options;
 
 /// Блок чтения конца файла при поиске последнего `\n`.
 const TAIL_BLOCK: usize = 8192;
+/// Сколько последних байт копии остатка сверяется с исходным под блокировкой ([`copy_matches`]).
+const COPY_CHECK: u64 = 4096;
 /// Повторов [`Spool::trim`], когда начало файла между чтением и срезом убрал другой `serve`.
 const TRIM_RACES: u32 = 3;
 /// Ожидание блокировки спула (модуль).
@@ -541,7 +543,8 @@ impl Spool {
 
     /// [`Spool::cut_head`] под уже взятой блокировкой спула: дописывать некому. `pre` — остаток,
     /// скопированный без блокировки (временный файл и докуда скопирован исходный): докопируется
-    /// хвост; нет его или исходный стал короче (хвост отрезан открытием) — копия с `from` заново.
+    /// хвост; нет его, исходный стал короче (хвост отрезан открытием) или конец копии не совпал с
+    /// исходным ([`copy_matches`]: файл переписан другим `serve`) — копия с `from` заново.
     /// Временный файл убирается при любом исходе, кроме переименования.
     fn cut_head_locked(
         &mut self,
@@ -588,7 +591,9 @@ impl Spool {
             };
         }
         let (tmp, upto) = match pre {
-            Some((tmp, upto)) if upto <= len => (tmp, upto),
+            Some((tmp, upto)) if upto <= len && copy_matches(&tmp, &mut src, from, upto) => {
+                (tmp, upto)
+            }
             other => {
                 drop_pre(&other);
                 (self.tmp_path(stem), from)
@@ -685,6 +690,29 @@ impl Spool {
         }
         dropped
     }
+}
+
+/// Копия остатка `tmp`, снятая без блокировки с `from` до `upto`, всё ещё — начало остатка
+/// исходного `src` (решение контроллера M9.1): длина `upto − from` и последние до [`COPY_CHECK`]
+/// байт совпадают с исходным в `[upto − k, upto)`. Исходный могли переписать между копией и
+/// блокировкой (срез другим `serve` с той же первой строкой, правка хвоста при открытии).
+/// Не читается — не совпадает.
+fn copy_matches(tmp: &Path, src: &mut File, from: u64, upto: u64) -> bool {
+    let mut check = || -> std::io::Result<bool> {
+        let mut t = File::open(tmp)?;
+        let n = upto - from;
+        if t.metadata()?.len() != n {
+            return Ok(false);
+        }
+        let k = n.min(COPY_CHECK);
+        let (mut a, mut b) = (vec![0u8; k as usize], vec![0u8; k as usize]);
+        t.seek(SeekFrom::Start(n - k))?;
+        t.read_exact(&mut a)?;
+        src.seek(SeekFrom::Start(upto - k))?;
+        src.read_exact(&mut b)?;
+        Ok(a == b)
+    };
+    check().unwrap_or(false)
 }
 
 /// Записей в файле `path` ([`line_records`] по строкам, хвост без `\n` — тоже строка); не
@@ -1133,6 +1161,69 @@ mod tests {
         let rest: Vec<&str> = text.lines().collect();
         assert_eq!(rest.len(), written.len(), "потеряно или удвоено");
         assert!(rest.iter().zip(&written).all(|(a, b)| a == b), "порядок");
+    }
+
+    /// Решение контроллера M9.1 (повторная рецензия задачи 10, N5): остаток скопирован без
+    /// блокировки, а до неё файл переписан с той же первой строкой и не короче — конец копии не
+    /// совпал с исходным, и остаток копируется с `from` заново: в файле — остаток нового
+    /// содержимого, не устаревшая копия.
+    #[test]
+    fn spool_cut_recopies_when_source_rewritten() {
+        let dir = tmp("proxy-spool-cut-rewritten").join("spool");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("aaaa.jsonl");
+        let body = |tag: usize| -> String {
+            (0..60)
+                .map(|i| format!("{}\n", line(1, if i == 0 { 0 } else { tag + i })))
+                .collect()
+        };
+        let old = body(1000);
+        std::fs::write(&path, &old).unwrap();
+        let mut s = Spool::open(dir.clone());
+        let first = format!("{}\n", line(1, 0));
+        // граница десятой строки: длины строк старого и нового содержимого совпадают
+        let from: u64 = old.lines().take(10).map(|l| l.len() as u64 + 1).sum();
+        let upto = old.len() as u64;
+        // копия без блокировки — со старого содержимого
+        let tmp_path = s.tmp_path("aaaa");
+        std::fs::write(&tmp_path, &old.as_bytes()[from as usize..]).unwrap();
+        // файл переписан: та же первая строка и длина, другие строки
+        let new = body(5000);
+        assert_eq!(new.len(), old.len());
+        std::fs::write(&path, &new).unwrap();
+        assert!(
+            s.cut_head_locked(
+                "aaaa",
+                from,
+                first.as_bytes(),
+                Some((tmp_path.clone(), upto))
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            new[from as usize..],
+            "остаток — нового содержимого"
+        );
+        assert!(!tmp_path.exists(), "устаревшая копия убрана");
+        // совпадает — докопируется только хвост
+        let tail = format!("{}\n", line(2, 9));
+        let now = std::fs::read_to_string(&path).unwrap();
+        let first = format!("{}\n", now.lines().next().unwrap());
+        let copied = now.as_bytes()[first.len()..].to_vec();
+        let tmp_path = s.tmp_path("aaaa");
+        std::fs::write(&tmp_path, &copied).unwrap();
+        std::fs::write(&path, format!("{now}{tail}")).unwrap();
+        let from = first.len() as u64;
+        let upto = now.len() as u64;
+        assert!(
+            s.cut_head_locked("aaaa", from, first.as_bytes(), Some((tmp_path, upto)))
+                .unwrap()
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("{}{tail}", &now[first.len()..])
+        );
     }
 
     /// M7 рецензии: файл, удалённый целиком, отброшен по числу записей (пачка расхода — её

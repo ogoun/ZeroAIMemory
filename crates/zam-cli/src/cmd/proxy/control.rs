@@ -5,8 +5,9 @@
 //!   `~/.zeroaimemory/proxy/key`; на Unix права `0600`, на Windows — ACL профиля по умолчанию.
 //!   Ключ сравнивается за постоянное время ([`key_matches`]).
 //! - `run.json` ([`RunInfo`]) пишет `serve` после захвата порта; читают надзиратель и
-//!   `zam proxy status` (задачи 10, 11). Время создания `serve` и надзирателя — в нём же: по нему
-//!   остановка узнаёт свой процесс, pid мог достаться другому (решение контроллера M9.1).
+//!   `zam proxy status` (задачи 10, 11). Время создания `serve` и надзирателя — в нём же (мс, а на
+//!   Linux и тики от загрузки с меткой загрузки): по нему остановка узнаёт свой процесс, pid мог
+//!   достаться другому (решение контроллера M9.1).
 //! - Управляющие пути ([`route`]) — только с заголовком `X-Zam-Proxy-Key`: без него или с чужим
 //!   ключом — 403 на любой путь `/_zam/…`. `GET /_zam/health` — `{"zam":"proxy","version","pid"}`,
 //!   `GET /_zam/status` — счётчики [`Stats`] и объект `record` потока записи
@@ -22,6 +23,7 @@ use super::http::{ReqHead, error_json};
 use super::paths::ProxyPaths;
 use super::record::RecordStats;
 use crate::cmd::hook::cache::{private_options, write_atomic};
+use crate::cmd::hook::procs::StartMark;
 
 /// Версия посредника в `/_zam/health` и `run.json`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -51,6 +53,41 @@ pub struct RunInfo {
     /// Время создания надзирателя, мс от эпохи; не прочиталось — нет.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supervisor_created: Option<u64>,
+    /// Linux — время создания `serve` в тиках от загрузки (`ProcInfo::start_ticks`): от часов не
+    /// зависит (решение контроллера M9.1); прочие ОС — нет.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serve_start_ticks: Option<u64>,
+    /// Linux — время создания надзирателя в тиках от загрузки; прочие ОС — нет.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supervisor_start_ticks: Option<u64>,
+    /// Метка среды и загрузки (`procs::host_id`: Linux — `boot_id` и пространство pid): тики
+    /// сверяются только в той же загрузке; не прочиталась — нет.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+}
+
+impl RunInfo {
+    /// Время создания `serve` из записи.
+    pub fn serve_mark(&self) -> StartMark {
+        StartMark {
+            ms: self.serve_created,
+            ticks: self.serve_start_ticks,
+        }
+    }
+
+    /// Время создания надзирателя из записи.
+    pub fn supervisor_mark(&self) -> StartMark {
+        StartMark {
+            ms: self.supervisor_created,
+            ticks: self.supervisor_start_ticks,
+        }
+    }
+
+    /// Записать время создания надзирателя `m`.
+    pub fn set_supervisor_mark(&mut self, m: StartMark) {
+        self.supervisor_created = m.ms;
+        self.supervisor_start_ticks = m.ticks;
+    }
 }
 
 /// Записать `run.json` атомарно (временный файл рядом и `rename`; каталог создаётся).
@@ -489,9 +526,20 @@ mod tests {
             started_at: "2026-12-07T00:00:00Z".to_string(),
             serve_created: Some(1_796_515_200_123),
             supervisor_created: None,
+            serve_start_ticks: Some(123_456),
+            supervisor_start_ticks: None,
+            host: Some("linux:boot:ns".to_string()),
         };
         write_run(&p, &r).unwrap();
-        assert_eq!(read_run(&p), Some(r));
+        assert_eq!(read_run(&p), Some(r.clone()));
+        assert_eq!(
+            r.serve_mark(),
+            StartMark {
+                ms: Some(1_796_515_200_123),
+                ticks: Some(123_456)
+            }
+        );
+        assert_eq!(r.supervisor_mark(), StartMark::default());
         // запись без времени создания (прежний формат) — читается, поля пусты
         std::fs::write(
             p.run_json(),
@@ -499,6 +547,10 @@ mod tests {
         )
         .unwrap();
         let old = read_run(&p).unwrap();
-        assert_eq!((old.serve_created, old.supervisor_created), (None, None));
+        assert_eq!(
+            (old.serve_mark(), old.supervisor_mark()),
+            Default::default()
+        );
+        assert_eq!(old.host, None);
     }
 }

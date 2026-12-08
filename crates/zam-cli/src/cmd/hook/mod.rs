@@ -1226,20 +1226,27 @@ fn handle(kind: Kind, agent: Agent, started: Instant, raw: &input::Raw) -> (Outp
     // `session-start` и `prompt`, до работы хука, без сети; и вне проектов памяти — посредник
     // общий для всех проектов (решение контроллера M9.1). Вне проектов вывод `session-start` Kimi
     // не доходит (очереди сессии нет) — заметку покажет следующий хук
+    let can_note = !(outside && kind == Kind::SessionStart);
     let proxy_note = if matches!(kind, Kind::SessionStart | Kind::Prompt) {
-        proxy::ensure(&home, !(outside && kind == Kind::SessionStart))
+        proxy::ensure(&home, can_note)
     } else {
         None
     };
     if outside {
         let out = match &proxy_note {
-            Some(note) => proxy::with_note(agent, &inp.event, Output::Empty, note),
-            None => Output::Empty,
+            Some(note) if can_note => {
+                proxy::with_note(agent, &inp.event, Output::Empty, &note.text)
+            }
+            _ => Output::Empty,
         };
         return (out, None);
     }
     let mut env = Env::new(kind, agent, started, cwd, home);
-    env.proxy_note = proxy_note;
+    // заметку этот хук отметил показанной — до человека она дойдёт, только если сессия не в
+    // контрольной группе Codex и Kimi Code; её узнаём после работы хука (маркер ставит и сам
+    // `session-start`)
+    let note_marked = proxy_note.as_ref().is_some_and(|n| n.marked);
+    env.proxy_note = proxy_note.map(|n| n.text);
     // действующий бюджет (M8.7 §2.2): таблица и срок хука у агента; `session-start` закрепляет
     // сроки за сессией
     let t = agent_timeout::resolve(&env, &inp);
@@ -1277,6 +1284,12 @@ fn handle(kind: Kind, agent: Agent, started: Instant, raw: &input::Raw) -> (Outp
         // — только журнал (решение контроллера M9.1)
         let out = match &env.proxy_note {
             Some(note) if agent == Agent::Claude => Output::Note { note: note.clone() },
+            // Codex и Kimi: заметка — только в журнал, отметка «показана» снимается: её покажет
+            // команда человека в терминале (решение контроллера M9.1)
+            Some(_) if note_marked => {
+                proxy::unnote(&env.home);
+                Output::Empty
+            }
             _ => Output::Empty,
         };
         return (out, Some(env));

@@ -515,16 +515,21 @@ pub fn serve(opts: ServeOpts) -> Result<(), CliError> {
     let h = start(opts)?;
     let sh = Arc::clone(&h.shared);
     let port = h.addr().port();
-    // время создания — по нему остановка узнаёт свой процесс (решение контроллера M9.1)
-    let created = |pid: u32| procs::probe(pid).and_then(|p| p.started_at);
+    // время создания (мс; Linux — и тики от загрузки с меткой загрузки) — по нему остановка
+    // узнаёт свой процесс (решение контроллера M9.1)
+    let mark = |pid: Option<u32>| pid.map(procs::StartMark::of_pid).unwrap_or_default();
+    let (me, sup) = (mark(Some(std::process::id())), mark(supervisor_pid));
     let run = RunInfo {
         serve_pid: std::process::id(),
         supervisor_pid,
         port,
         version: VERSION.to_string(),
         started_at: sh.started_at.clone(),
-        serve_created: created(std::process::id()),
-        supervisor_created: supervisor_pid.and_then(created),
+        serve_created: me.ms,
+        supervisor_created: sup.ms,
+        serve_start_ticks: me.ticks,
+        supervisor_start_ticks: sup.ticks,
+        host: procs::host_id(),
     };
     if let Err(e) = write_run(&sh.paths, &run) {
         log(&sh.paths, &format!("run.json не записан: {e}"));
