@@ -7,8 +7,9 @@
 //! `common::zam_cmd`), `codex` — заглушка через `ZAM_CODEX_BIN`: настоящие настройки агентов и
 //! настоящий `codex` не трогаются. Release-сборка `zam` тестовых подмен не читает (ловушка
 //! i:01M9B4J4VCEEYA2K7ENREM9Q12): включение записало бы настоящий автозапуск в HKCU владельца и
-//! запустило бы надзирателя на порту 7811 — в release тесты файла пропускаются (`ignore`);
-//! страховка — уборка надзирателя и `serve` в `Drop` [`Home`] ([`common::proxy::reap`]).
+//! запустило бы надзирателя на порту 7811 — в release тесты файла пропускаются (`ignore`, решение
+//! контроллера M9.1 i:01M9B9NHQNEW1TA1QJ4S1EHP6Z); страховка — уборка надзирателя и `serve` в
+//! `Drop` [`Home`] ([`common::proxy::reap`]).
 mod common;
 
 use std::path::{Path, PathBuf};
@@ -183,7 +184,7 @@ fn at(text: &str, needle: &str) -> usize {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "release: без тестовых подмен включение записало бы настоящий автозапуск посредника в HKCU владельца и запустило бы надзирателя на порту 7811"
+    ignore = "release: нет тестовых подмен — настоящий надзиратель, HKCU или ZAM_TEST_* (см. шапку файла)"
 )]
 fn proxy_enable_claude_writes_env() {
     let h = Home::new("claude");
@@ -256,7 +257,7 @@ fn proxy_enable_claude_writes_env() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "release: без тестовых подмен включение записало бы настоящий автозапуск посредника в HKCU владельца и запустило бы надзирателя на порту 7811"
+    ignore = "release: нет тестовых подмен — настоящий надзиратель, HKCU или ZAM_TEST_* (см. шапку файла)"
 )]
 fn proxy_enable_codex_chatgpt_suffix() {
     // рецензия задачи 9, M5: входа нет — `/v1` и предупреждение войти и повторить
@@ -332,7 +333,7 @@ fn proxy_enable_codex_chatgpt_suffix() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "release: без тестовых подмен включение записало бы настоящий автозапуск посредника в HKCU владельца и запустило бы надзирателя на порту 7811"
+    ignore = "release: нет тестовых подмен — настоящий надзиратель, HKCU или ZAM_TEST_* (см. шапку файла)"
 )]
 fn proxy_enable_codex_env_proxy_blocks() {
     let h = Home::new("codex-env");
@@ -480,7 +481,7 @@ fn enable_refuses_socks_agent_proxy() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "release: без тестовых подмен включение записало бы настоящий автозапуск посредника в HKCU владельца и запустило бы надзирателя на порту 7811"
+    ignore = "release: нет тестовых подмен — настоящий надзиратель, HKCU или ZAM_TEST_* (см. шапку файла)"
 )]
 fn proxy_enable_kimi_provider_aliases() {
     let h = Home::new("kimi");
@@ -544,7 +545,7 @@ fn proxy_enable_kimi_provider_aliases() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "release: без тестовых подмен включение записало бы настоящий автозапуск посредника в HKCU владельца и запустило бы надзирателя на порту 7811"
+    ignore = "release: нет тестовых подмен — настоящий надзиратель, HKCU или ZAM_TEST_* (см. шапку файла)"
 )]
 fn proxy_disable_roundtrip_bytes() {
     let variants: [Variant; 2] = [("roundtrip-lf", lf), ("roundtrip-bom-crlf", bom_crlf)];
@@ -596,7 +597,7 @@ fn proxy_disable_roundtrip_bytes() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "release: без тестовых подмен включение записало бы настоящий автозапуск посредника в HKCU владельца и запустило бы надзирателя на порту 7811"
+    ignore = "release: нет тестовых подмен — настоящий надзиратель, HKCU или ZAM_TEST_* (см. шапку файла)"
 )]
 fn proxy_disable_keeps_user_edit() {
     let h = Home::new("user-edit");
@@ -638,7 +639,7 @@ fn proxy_disable_keeps_user_edit() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "release: без тестовых подмен включение записало бы настоящий автозапуск посредника в HKCU владельца и запустило бы надзирателя на порту 7811"
+    ignore = "release: нет тестовых подмен — настоящий надзиратель, HKCU или ZAM_TEST_* (см. шапку файла)"
 )]
 fn proxy_enable_idempotent_port_change() {
     let h = Home::new("idempotent");
@@ -702,7 +703,7 @@ fn proxy_enable_idempotent_port_change() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "release: без тестовых подмен включение записало бы настоящий автозапуск посредника в HKCU владельца и запустило бы надзирателя на порту 7811"
+    ignore = "release: нет тестовых подмен — настоящий надзиратель, HKCU или ZAM_TEST_* (см. шапку файла)"
 )]
 fn proxy_enable_loop_url_not_saved() {
     let h = Home::new("loop-url");
@@ -729,7 +730,7 @@ fn proxy_enable_loop_url_not_saved() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "release: без тестовых подмен включение записало бы настоящий автозапуск посредника в HKCU владельца и запустило бы надзирателя на порту 7811"
+    ignore = "release: нет тестовых подмен — настоящий надзиратель, HKCU или ZAM_TEST_* (см. шапку файла)"
 )]
 fn init_proxy_default_from_server() {
     let default_on = Arc::new(AtomicBool::new(true));
@@ -861,7 +862,7 @@ fn zam_init(h: &Home, url: &str, agent: &str, extra: &[&str]) -> Output {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "release: без тестовых подмен включение записало бы настоящий автозапуск посредника в HKCU владельца и запустило бы надзирателя на порту 7811"
+    ignore = "release: нет тестовых подмен — настоящий надзиратель, HKCU или ZAM_TEST_* (см. шапку файла)"
 )]
 fn init_proxy_both_and_failure_code() {
     let url = setup_server(Arc::new(AtomicBool::new(true)));
@@ -908,7 +909,7 @@ fn init_proxy_both_and_failure_code() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "release: без тестовых подмен включение записало бы настоящий автозапуск посредника в HKCU владельца и запустило бы надзирателя на порту 7811"
+    ignore = "release: нет тестовых подмен — настоящий надзиратель, HKCU или ZAM_TEST_* (см. шапку файла)"
 )]
 fn proxy_codex_model_provider_and_revert_by_keys() {
     let h = Home::new("codex-keys");
@@ -941,7 +942,7 @@ fn proxy_codex_model_provider_and_revert_by_keys() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "release: без тестовых подмен включение записало бы настоящий автозапуск посредника в HKCU владельца и запустило бы надзирателя на порту 7811"
+    ignore = "release: нет тестовых подмен — настоящий надзиратель, HKCU или ZAM_TEST_* (см. шапку файла)"
 )]
 fn proxy_kimi_alias_edits_survive() {
     let h = Home::new("kimi-edits");
@@ -1005,7 +1006,7 @@ fn proxy_kimi_alias_edits_survive() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "release: без тестовых подмен включение записало бы настоящий автозапуск посредника в HKCU владельца и запустило бы надзирателя на порту 7811"
+    ignore = "release: нет тестовых подмен — настоящий надзиратель, HKCU или ZAM_TEST_* (см. шапку файла)"
 )]
 fn proxy_kimi_default_model_not_subscription() {
     let h = Home::new("kimi-other-model");
@@ -1034,7 +1035,7 @@ fn proxy_kimi_default_model_not_subscription() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "release: без тестовых подмен включение записало бы настоящий автозапуск посредника в HKCU владельца и запустило бы надзирателя на порту 7811"
+    ignore = "release: нет тестовых подмен — настоящий надзиратель, HKCU или ZAM_TEST_* (см. шапку файла)"
 )]
 fn proxy_enable_all_skips_kimi_without_subscription() {
     let h = Home::new("kimi-no-sub");
@@ -1063,7 +1064,7 @@ fn proxy_enable_all_skips_kimi_without_subscription() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "release: без тестовых подмен включение записало бы настоящий автозапуск посредника в HKCU владельца и запустило бы надзирателя на порту 7811"
+    ignore = "release: нет тестовых подмен — настоящий надзиратель, HKCU или ZAM_TEST_* (см. шапку файла)"
 )]
 fn proxy_enable_partial_rewrites_all_on_port_change() {
     let h = Home::new("partial-port");
@@ -1103,7 +1104,7 @@ fn proxy_enable_partial_rewrites_all_on_port_change() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "release: без тестовых подмен включение записало бы настоящий автозапуск посредника в HKCU владельца и запустило бы надзирателя на порту 7811"
+    ignore = "release: нет тестовых подмен — настоящий надзиратель, HKCU или ZAM_TEST_* (см. шапку файла)"
 )]
 fn proxy_kimi_left_alias_survives_reenable() {
     let h = Home::new("kimi-left-alias");
@@ -1151,7 +1152,7 @@ fn proxy_kimi_left_alias_survives_reenable() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "release: без тестовых подмен включение записало бы настоящий автозапуск посредника в HKCU владельца и запустило бы надзирателя на порту 7811"
+    ignore = "release: нет тестовых подмен — настоящий надзиратель, HKCU или ZAM_TEST_* (см. шапку файла)"
 )]
 fn proxy_enable_stale_uses_recorded_file() {
     let h = Home::new("recorded-file");
@@ -1248,7 +1249,7 @@ fn proxy_enable_stale_uses_recorded_file() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "release: без тестовых подмен включение записало бы настоящий автозапуск посредника в HKCU владельца и запустило бы надзирателя на порту 7811"
+    ignore = "release: нет тестовых подмен — настоящий надзиратель, HKCU или ZAM_TEST_* (см. шапку файла)"
 )]
 fn proxy_enable_all_kimi_skip_edges() {
     let unfit = "default_model = \"mine\"\n\n[providers.mine]\ntype = \"openai\"\n";
@@ -1286,7 +1287,7 @@ fn proxy_enable_all_kimi_skip_edges() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "release: без тестовых подмен включение записало бы настоящий автозапуск посредника в HKCU владельца и запустило бы надзирателя на порту 7811"
+    ignore = "release: нет тестовых подмен — настоящий надзиратель, HKCU или ZAM_TEST_* (см. шапку файла)"
 )]
 fn init_proxy_stale_without_yes() {
     let url = setup_server(Arc::new(AtomicBool::new(true)));
@@ -1317,7 +1318,7 @@ fn init_proxy_stale_without_yes() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "release: без тестовых подмен включение записало бы настоящий автозапуск посредника в HKCU владельца и запустило бы надзирателя на порту 7811"
+    ignore = "release: нет тестовых подмен — настоящий надзиратель, HKCU или ZAM_TEST_* (см. шапку файла)"
 )]
 fn proxy_disable_missing_file_keeps_backup() {
     let h = Home::new("missing-file");
@@ -1351,7 +1352,7 @@ fn proxy_disable_missing_file_keeps_backup() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "release: без тестовых подмен включение записало бы настоящий автозапуск посредника в HKCU владельца и запустило бы надзирателя на порту 7811"
+    ignore = "release: нет тестовых подмен — настоящий надзиратель, HKCU или ZAM_TEST_* (см. шапку файла)"
 )]
 fn proxy_enable_missing_agent_dir() {
     let h = Home::new("missing-dir");

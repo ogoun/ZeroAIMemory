@@ -4,6 +4,10 @@
 //! каталоге целей сборки; переменные агентов разработчика снимает [`common::zam_cmd`]
 //! (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `QWEN_*`, `GEMINI_CLI_HOME`, `XDG_DATA_HOME`). Настоящие
 //! `~/.claude`, `~/.codex`, `~/.qwen`, `~/.gemini` и файлы репозитория не читаются и не пишутся.
+//!
+//! Release: срок ожидания похожих `ZAM_TEST_SIMILAR_WAIT_MS` читает только отладочная сборка
+//! (ловушка i:01M9B4J4VCEEYA2K7ENREM9Q12) — тест на нём в release пропускается (`ignore`,
+//! решение контроллера M9.1 i:01M9B9NHQNEW1TA1QJ4S1EHP6Z).
 mod common;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -871,6 +875,10 @@ fn import_old_server_without_similar_check() {
 /// под нагрузкой параллельного прогона — проверка 2, F4), ответ заглушки — через 5 с. Тест идёт
 /// около 5 с: четыре срока по 1 с и два запуска `zam`.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: подмены ZAM_TEST_* и точки сбоя читает только отладочная сборка (см. шапку файла)"
+)]
 fn import_stops_after_similar_timeouts() {
     let p = Proj::new("stop", "http://127.0.0.1:9", "zam_test");
     p.solution();

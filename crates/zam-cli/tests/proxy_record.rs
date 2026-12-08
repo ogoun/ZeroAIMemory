@@ -6,10 +6,13 @@
 //!   холодного старта — замер `registration_cold_start` при живом надзирателе (тест держит
 //!   `run.lock`). Claude Code: свой `ANTHROPIC_BASE_URL` проекта — строка в `hooks.log` при
 //!   первой регистрации сессии (§4.1).
-//! - Release-сборка `zam` тестовых подмен не читает (ловушка i:01M9B4J4VCEEYA2K7ENREM9Q12): тесты
-//!   хука с включённым Codex без удержания `run.lock` в release пропускаются (`ignore`) — хук
-//!   запустил бы настоящего надзирателя на порту 7811; страховка — уборка надзирателя и `serve` в
-//!   `Drop` песочницы ([`common::proxy::reap`]).
+//! - Release-сборка `zam` тестовых подмен не читает (ловушка i:01M9B4J4VCEEYA2K7ENREM9Q12): в
+//!   release пропускаются (`ignore`, решение контроллера M9.1 i:01M9B9NHQNEW1TA1QJ4S1EHP6Z) тесты
+//!   хука с включённым агентом без удержания `run.lock` — хук запустил бы настоящего надзирателя
+//!   на порту 7811 — и `proxy_spool_cap`: предел спула `ZAM_TEST_PROXY_SPOOL_MAX` читает только
+//!   отладочная сборка. `registration_cold_start` держит `run.lock` и идёт в release (замер);
+//!   щедрый бюджет хука (`ROOMY`) — запас отладочной сборки, не опора. Страховка — уборка
+//!   надзирателя и `serve` в `Drop` песочницы ([`common::proxy::reap`]).
 //! - Посредник — процесс `zam proxy serve` ([`common::proxy`]), API модели — заглушка
 //!   ([`common::upstream`]), сервер zam — заглушка ([`common::stub_body`], с заголовками —
 //!   [`common::upstream`]) или сервер в процессе теста ([`common::docs_server`]). Сервер и токен
@@ -357,7 +360,7 @@ fn health(features: &[&str]) -> String {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "release: без тестовых подмен хук запустил бы настоящего надзирателя посредника на порту 7811"
+    ignore = "release: нет тестовых подмен — настоящий надзиратель, HKCU или ZAM_TEST_* (см. шапку файла)"
 )]
 fn hook_registers_when_enabled() {
     let _g = serial();
@@ -418,7 +421,7 @@ fn hook_registers_when_enabled() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "release: без тестовых подмен хук запустил бы настоящего надзирателя посредника на порту 7811"
+    ignore = "release: нет тестовых подмен — настоящий надзиратель, HKCU или ZAM_TEST_* (см. шапку файла)"
 )]
 fn hook_registers_holdout() {
     const HELD: &str = r#"{"text":"","items":[],"warnings":[],"holdout":true,
@@ -455,7 +458,7 @@ fn hook_registers_holdout() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "release: без тестовых подмен хук запустил бы настоящего надзирателя посредника на порту 7811"
+    ignore = "release: нет тестовых подмен — настоящий надзиратель, HKCU или ZAM_TEST_* (см. шапку файла)"
 )]
 fn hook_skips_when_not_enabled() {
     let _g = serial();
@@ -501,7 +504,7 @@ fn hook_skips_when_not_enabled() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "release: нет подмен ZAM_TEST_* — настоящий надзиратель или HKCU (см. шапку файла)"
+    ignore = "release: нет тестовых подмен — настоящий надзиратель, HKCU или ZAM_TEST_* (см. шапку файла)"
 )]
 fn claude_project_base_url_logged() {
     let _g = serial();
@@ -617,8 +620,10 @@ fn claude_project_base_url_logged() {
     );
 }
 
-/// Пар «без `agents.json`, затем с регистрацией» в попытке замера `registration_cold_start`.
+/// Пар «без `agents.json`» и «с регистрацией» в попытке замера `registration_cold_start` (чётное:
+/// порядок ABBA идёт четвёрками).
 const COLD_PAIRS: usize = 20;
+const _: () = assert!(COLD_PAIRS.is_multiple_of(2));
 /// Предел прироста холодного старта `session-start` от регистрации (§5.1).
 const COLD_MAX: Duration = Duration::from_millis(2);
 
@@ -626,9 +631,11 @@ const COLD_MAX: Duration = Duration::from_millis(2);
 /// старту без `agents.json` — не больше [`COLD_MAX`] (время внутри процесса). Печать
 /// `ZAM_TIMING registration_cold_start`.
 ///
-/// - Попытка — [`COLD_PAIRS`] пар «выкл., затем вкл.»; метрика — медиана парных разностей
-///   `on_i − off_i` (отрицательная разность — ноль). Разность внутри пары снимает дрейф машины
-///   между вызовами.
+/// - Попытка — [`COLD_PAIRS`] пар в порядке ABBA: четвёрками «выкл., вкл., вкл., выкл.», пара —
+///   два соседних вызова (решение контроллера M9.1, i:01M9B9NHQNEW1TA1QJ4S1EHP6Z); метрика —
+///   медиана парных разностей `on_i − off_i` (отрицательная разность — ноль). Разность внутри пары
+///   снимает дрейф машины между вызовами, смена порядка внутри пары — выигрыш второго вызова
+///   пары (прогретые кэши после первого).
 /// - Медиана больше предела — попытка повторяется один раз целиком, проверяется меньшая из двух
 ///   медиан (решение контроллера M9.1, i:01M9B9NHQNEW1TA1QJ4S1EHP6Z): всплеск нагрузки соседних
 ///   тестов nextest срывает одну попытку, а настоящий прирост больше предела — обе.
@@ -661,16 +668,35 @@ fn registration_cold_start() {
     // попытка `k`: медиана парных разностей и строка для журнала
     let attempt = |k: usize| {
         let (mut off, mut on, mut diff) = (Vec::new(), Vec::new(), Vec::new());
-        for i in 0..COLD_PAIRS {
-            let _ = std::fs::remove_file(&agents);
-            let a = run(&format!("sess-cold-off-{k}-{i}"));
-            s.agents(true, "http://127.0.0.1:9");
-            let sess = format!("sess-cold-on-{k}-{i}");
-            let b = run(&sess);
-            assert!(s.reg(&sess).is_some(), "{}", s.hooks_log());
-            off.push(a);
-            on.push(b);
-            diff.push(b.saturating_sub(a));
+        // один вызов: регистрация выключена (нет `agents.json`) или включена (Codex включён)
+        let call = |enabled: bool, i: usize| {
+            let sess = if enabled {
+                s.agents(true, "http://127.0.0.1:9");
+                format!("sess-cold-on-{k}-{i}")
+            } else {
+                let _ = std::fs::remove_file(&agents);
+                format!("sess-cold-off-{k}-{i}")
+            };
+            let t = run(&sess);
+            if enabled {
+                assert!(s.reg(&sess).is_some(), "{}", s.hooks_log());
+            }
+            t
+        };
+        // ABBA: пара `2q` — «выкл., вкл.», пара `2q + 1` — «вкл., выкл.»
+        for q in 0..COLD_PAIRS / 2 {
+            for (i, on_first) in [(2 * q, false), (2 * q + 1, true)] {
+                let (a, b) = if on_first {
+                    let b = call(true, i);
+                    (call(false, i), b)
+                } else {
+                    let a = call(false, i);
+                    (a, call(true, i))
+                };
+                off.push(a);
+                on.push(b);
+                diff.push(b.saturating_sub(a));
+            }
         }
         let m = common::quantile(&diff, 50);
         let line = format!(
@@ -892,6 +918,10 @@ fn proxy_spool_when_server_down() {
 /// предела, все его строки разбираются, в нём последние шаги; `record.dropped > 0` в
 /// `/_zam/status`.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: подмены ZAM_TEST_* и точки сбоя читает только отладочная сборка (см. шапку файла)"
+)]
 fn proxy_spool_cap() {
     let _g = serial();
     let s = Sandbox::new("spool-cap");

@@ -14,6 +14,10 @@
 //!
 //! Заглушки `@ROOT@`, `@OUTSIDE@`, `@TRANSCRIPT@` подставляет [`fixture`]. Приманки-секреты
 //! собираются конкатенацией — целого ключа в одной строке исходника нет (push protection).
+//!
+//! Release: точку сбоя потока снимка `<журнал>.stall-ms` модуль читает только в отладочной сборке
+//! и с фичей `test-hooks` (ловушка i:01M9B4J4VCEEYA2K7ENREM9Q12) — тест на ней в release
+//! пропускается (`ignore`, решение контроллера M9.1 i:01M9B9NHQNEW1TA1QJ4S1EHP6Z).
 mod common;
 
 #[allow(dead_code)]
@@ -1199,6 +1203,10 @@ fn summary_keeps_tail_sections() {
 /// Жёсткий срок: поток задержан точкой подмены (`<журнал>.stall-ms`) — `take` возвращает `None`
 /// по сроку, не дожидаясь потока.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: подмены ZAM_TEST_* и точки сбоя читает только отладочная сборка (см. шапку файла)"
+)]
 fn take_hard_deadline_abandons_thread() {
     let c = Case::new("stall");
     let p = c.journal(&[], &[claude_human(&c, "Запрос.")]);

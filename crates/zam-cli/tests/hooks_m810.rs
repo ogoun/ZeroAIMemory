@@ -22,6 +22,11 @@
 //! дочернему `zam` недоступна, F5) — агента среди предков `zam` нет, привязка ложится на родителя,
 //! живой процесс теста; агентом он считается по отладочной подмене `ZAM_TEST_BINDING_AGENT=parent`;
 //! процесса нет — заведомо свободный pid.
+//!
+//! Release: подмены `ZAM_TEST_KIMI_INJECT_MIN`, `ZAM_TEST_BINDING_AGENT` с
+//! `ZAM_TEST_LOCAL_COLLECT_MS` и `ZAM_TEST_PANIC_AFTER_EMIT` читает только отладочная сборка
+//! (ловушка i:01M9B4J4VCEEYA2K7ENREM9Q12) — тесты на них в release пропускаются (`ignore`,
+//! решение контроллера M9.1 i:01M9B9NHQNEW1TA1QJ4S1EHP6Z); щедрый бюджет `ROOMY` — не опора.
 mod common;
 use std::path::PathBuf;
 use std::process::Output;
@@ -1181,6 +1186,10 @@ fn inject_start_remembers_digest_ids() {
 /// §4.3: `ZAM_KIMI_INJECT=0` (и `off`) у Kimi ≥ порога — как у 2.8.1: дайджест и подсказки — в
 /// очередь, результат инструмента не трогается; в `hooks.log` — «со следующим запросом».
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: подмены ZAM_TEST_* и точки сбоя читает только отладочная сборка (см. шапку файла)"
+)]
 fn kimi_inject_env_off() {
     let _g = serial();
     let p = Proj::new("inject-env-off");
@@ -1236,6 +1245,10 @@ fn kimi_inject_env_off() {
 /// новую сессию — `s-live` ни в один список. Срок сбора — с запасом на занятую машину.
 #[cfg(any(windows, target_os = "linux"))]
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: подмены ZAM_TEST_* и точки сбоя читает только отладочная сборка (см. шапку файла)"
+)]
 fn session_start_sends_local_live_and_gone() {
     let _g = serial();
     let p = Proj::new("local-live");
@@ -1534,6 +1547,10 @@ fn kimi_update_note_via_queue() {
 /// вывод записан целиком (JSON с текстом старта без сервера), в `hooks.log` — строка паники, и
 /// следующее действие выполнено.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: подмены ZAM_TEST_* и точки сбоя читает только отладочная сборка (см. шапку файла)"
+)]
 fn after_emit_panic_keeps_exit_0() {
     let _g = serial();
     let p = Proj::new("emit-panic");

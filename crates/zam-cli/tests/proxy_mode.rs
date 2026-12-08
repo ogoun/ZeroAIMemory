@@ -14,6 +14,9 @@
 //! - Сервер без признака `memory_proxy` или с ответом 404 — режимов нет, молча «Обычный».
 //! - На этапе 1 доступен только «Обычный»: режим `limit` с сервера на новом ходу — шаги
 //!   `mode: normal` и одна строка журнала на сессию.
+//! - Release: срок кэша режимов `ZAM_TEST_PROXY_MODES_TTL_MS` читает только отладочная сборка
+//!   (ловушка i:01M9B4J4VCEEYA2K7ENREM9Q12) — тесты, которые на нём строят обновление режима, в
+//!   release пропускаются (`ignore`, решение контроллера M9.1 i:01M9B9NHQNEW1TA1QJ4S1EHP6Z).
 mod common;
 
 use std::io::{BufReader, Write};
@@ -302,6 +305,10 @@ fn zam_stub_with(
 ///   том же `user_input_id` — граница: строка журнала сразу.
 /// - Все шаги — `mode: normal`.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: подмены ZAM_TEST_* и точки сбоя читает только отладочная сборка (см. шапку файла)"
+)]
 fn mode_changes_only_at_turn_boundary() {
     let s = Sandbox::new("turn-boundary");
     let limit = Arc::new(AtomicBool::new(false));
@@ -426,6 +433,10 @@ fn mode_changes_only_at_turn_boundary() {
 /// - Сервер с признаком, `GET /proxy/settings` — 404: один запрос, повтор — не раньше срока
 ///   признака.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: подмены ZAM_TEST_* и точки сбоя читает только отладочная сборка (см. шапку файла)"
+)]
 fn mode_server_without_modes_quiet() {
     for (name, feature, want) in [("no-feature", false, 0), ("settings-404", true, 1)] {
         let s = Sandbox::new(name);
@@ -474,6 +485,10 @@ fn mode_server_without_modes_quiet() {
 /// разбора — 64 задания) разобраны все быстрее срока обновления, отброшенных заданий нет; на
 /// корень — один запрос режимов в полёте.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: подмены ZAM_TEST_* и точки сбоя читает только отладочная сборка (см. шапку файла)"
+)]
 fn mode_refresh_never_blocks_pipeline() {
     let s = Sandbox::new("no-wait");
     let (url, seen) = zam_stub(Arc::new(AtomicBool::new(false)), Duration::from_secs(30));

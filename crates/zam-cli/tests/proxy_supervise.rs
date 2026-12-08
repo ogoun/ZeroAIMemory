@@ -22,10 +22,13 @@
 //!   песочницы ([`sandbox_owned`]): живой, его exe — копия песочницы (не `zam` сборки тестов, не
 //!   установленный `zam` владельца, не процесс другого теста), создан не раньше песочницы;
 //!   сверить нельзя — не трогается.
-//! - release-сборка `zam` тестовых подмен не читает (ловушка i:01M9B4J4VCEEYA2K7ENREM9Q12):
-//!   тесты, где включение, выключение или аварийный возврат тронули бы настоящий автозапуск в
-//!   HKCU владельца, в release пропускаются (`ignore`); остальные — на своём порту песочницы под
-//!   стражем, как в отладочной сборке.
+//! - release-сборка `zam` тестовых подмен не читает (ловушка i:01M9B4J4VCEEYA2K7ENREM9Q12): в
+//!   release пропускаются (`ignore`, решение контроллера M9.1 i:01M9B9NHQNEW1TA1QJ4S1EHP6Z) все
+//!   тесты, где работает настоящий надзиратель — `spawn_run`, хук (`ensure`), включение — или
+//!   включение, выключение и аварийный возврат трогают автозапуск: надзиратель после пяти неудач
+//!   `serve` снимает настоящий автозапуск в HKCU владельца (`supervise.rs`), даже на своём порту
+//!   песочницы. Остальные (остановка и перезапуск без надзирателя, чужой pid, отложенная заметка
+//!   без включённых агентов) идут и в release.
 mod common;
 
 use std::io::{BufRead, BufReader, Read, Write};
@@ -430,6 +433,10 @@ fn drain(port: u16, key: &str) -> u16 {
 /// §9.1, П6: убитый `serve` — надзиратель сразу поднимает новый: новый pid в `run.json` и ответ
 /// `/_zam/health` не позже 2 с; в `run.json` — pid надзирателя.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: нет тестовых подмен — настоящий надзиратель, HKCU или ZAM_TEST_* (см. шапку файла)"
+)]
 fn proxy_supervisor_restarts_killed_serve() {
     let s = Sandbox::new("restart");
     let child = s.spawn_run(&[]);
@@ -457,6 +464,10 @@ fn proxy_supervisor_restarts_killed_serve() {
 /// посредник к медленной заглушке; drain посреди потока — поток дочитан полностью, надзиратель
 /// поднял новый `serve`, который отвечает; прежний дообслужил поток и вышел сам.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: нет тестовых подмен — настоящий надзиратель, HKCU или ZAM_TEST_* (см. шапку файла)"
+)]
 fn proxy_supervisor_drain_keeps_stream() {
     use common::proxy::{header, read_chunk, read_head};
     let chunks = (0..5)
@@ -522,7 +533,7 @@ fn proxy_supervisor_drain_keeps_stream() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "release: без тестовых подмен надзиратель после пяти неудач снял бы настоящий автозапуск посредника в HKCU владельца"
+    ignore = "release: нет тестовых подмен — настоящий надзиратель, HKCU или ZAM_TEST_* (см. шапку файла)"
 )]
 fn proxy_foreign_port_failed_json() {
     let busy = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -561,7 +572,7 @@ fn proxy_foreign_port_failed_json() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "release: без тестовых подмен включение записало бы, а аварийный возврат снял бы настоящий автозапуск посредника в HKCU владельца"
+    ignore = "release: нет тестовых подмен — настоящий надзиратель, HKCU или ZAM_TEST_* (см. шапку файла)"
 )]
 fn hook_failed_json_disables_agents() {
     let s = Sandbox::new("failed-hook");
@@ -620,7 +631,7 @@ fn hook_failed_json_disables_agents() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "release: без тестовых подмен включение записало бы, а аварийный возврат снял бы настоящий автозапуск посредника в HKCU владельца"
+    ignore = "release: нет тестовых подмен — настоящий надзиратель, HKCU или ZAM_TEST_* (см. шапку файла)"
 )]
 fn command_failed_json_disables_agents() {
     let s = Sandbox::new("failed-command");
@@ -694,6 +705,10 @@ fn command_failed_json_disables_agents() {
 /// §9.3: надзирателя нет — `zam hook session-start` поднимает его отсоединённо; посредник
 /// отвечает на `/_zam/health` не позже 2 с после хука.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: нет тестовых подмен — настоящий надзиратель, HKCU или ZAM_TEST_* (см. шапку файла)"
+)]
 fn proxy_ensure_starts_supervisor() {
     let s = Sandbox::new("ensure-start");
     write_agents(
@@ -723,6 +738,10 @@ fn proxy_ensure_starts_supervisor() {
 /// §9.3, Review Focus 5: четыре хука `prompt` сразу — надзиратель ровно один (строка запуска в
 /// журнале одна, `run.lock` занят им); каждый хук — не дольше 50 мс (`ZAM_TIMING`).
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: нет тестовых подмен — настоящий надзиратель, HKCU или ZAM_TEST_* (см. шапку файла)"
+)]
 fn proxy_ensure_race_single_supervisor() {
     let s = Sandbox::new("ensure-race");
     write_agents(
@@ -777,7 +796,7 @@ fn proxy_ensure_race_single_supervisor() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "release: без тестовых подмен включение записало бы, а выключение сняло бы настоящий автозапуск посредника в HKCU владельца"
+    ignore = "release: нет тестовых подмен — настоящий надзиратель, HKCU или ZAM_TEST_* (см. шапку файла)"
 )]
 fn proxy_enable_installs_autostart() {
     let s = Sandbox::new("autostart");
@@ -818,7 +837,7 @@ fn proxy_enable_installs_autostart() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "release: без тестовых подмен включение записало бы, а выключение сняло бы настоящий автозапуск посредника в HKCU владельца"
+    ignore = "release: нет тестовых подмен — настоящий надзиратель, HKCU или ZAM_TEST_* (см. шапку файла)"
 )]
 fn proxy_enable_starts_and_disable_stops() {
     let s = Sandbox::new("enable-disable");
@@ -871,7 +890,7 @@ fn proxy_enable_starts_and_disable_stops() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "release: без тестовых подмен включение записало бы, а выключение сняло бы настоящий автозапуск посредника в HKCU владельца"
+    ignore = "release: нет тестовых подмен — настоящий надзиратель, HKCU или ZAM_TEST_* (см. шапку файла)"
 )]
 fn proxy_disable_spares_unverified_pid() {
     let s = Sandbox::new("unverified-pid");
@@ -950,7 +969,7 @@ fn proxy_disable_spares_unverified_pid() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "release: без тестовых подмен включение записало бы настоящий автозапуск посредника в HKCU владельца"
+    ignore = "release: нет тестовых подмен — настоящий надзиратель, HKCU или ZAM_TEST_* (см. шапку файла)"
 )]
 fn proxy_status_unverified_no_network() {
     let s = Sandbox::new("status-unverified");
@@ -1032,7 +1051,7 @@ fn proxy_status_unverified_no_network() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "release: без тестовых подмен включение записало бы, а аварийный возврат снял бы настоящий автозапуск посредника в HKCU владельца"
+    ignore = "release: нет тестовых подмен — настоящий надзиратель, HKCU или ZAM_TEST_* (см. шапку файла)"
 )]
 fn enable_clears_failed_json() {
     let s = Sandbox::new("enable-clears-failed");
@@ -1067,7 +1086,7 @@ fn enable_clears_failed_json() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "release: без тестовых подмен аварийный возврат снял бы настоящий автозапуск посредника в HKCU владельца"
+    ignore = "release: нет тестовых подмен — настоящий надзиратель, HKCU или ZAM_TEST_* (см. шапку файла)"
 )]
 fn failed_json_without_enabled_agents_no_note() {
     let s = Sandbox::new("failed-nobody");
@@ -1126,7 +1145,7 @@ fn put_failed(s: &Sandbox, reason: &str) {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "release: без тестовых подмен включение записало бы, а аварийный возврат снял бы настоящий автозапуск посредника в HKCU владельца"
+    ignore = "release: нет тестовых подмен — настоящий надзиратель, HKCU или ZAM_TEST_* (см. шапку файла)"
 )]
 fn hook_failed_json_lock_busy_retries() {
     let s = Sandbox::new("failed-lock-busy");
@@ -1190,7 +1209,7 @@ fn session_part(id: &str) -> String {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "release: без тестовых подмен включение записало бы, а аварийный возврат снял бы настоящий автозапуск посредника в HKCU владельца"
+    ignore = "release: нет тестовых подмен — настоящий надзиратель, HKCU или ZAM_TEST_* (см. шапку файла)"
 )]
 fn hook_failed_note_in_holdout() {
     let s = Sandbox::new("failed-holdout");
@@ -1254,7 +1273,7 @@ fn hook_failed_note_in_holdout() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "release: без тестовых подмен включение записало бы настоящий автозапуск посредника в HKCU владельца"
+    ignore = "release: нет тестовых подмен — настоящий надзиратель, HKCU или ZAM_TEST_* (см. шапку файла)"
 )]
 fn proxy_stop_stops_both() {
     let s = Sandbox::new("stop-both");
@@ -1304,6 +1323,10 @@ fn proxy_stop_stops_both() {
 /// надзиратель): `zam proxy restart` — код 0, строка «перезапущен: pid A → B», новый `serve`
 /// отвечает, надзиратель тот же.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: нет тестовых подмен — настоящий надзиратель, HKCU или ZAM_TEST_* (см. шапку файла)"
+)]
 fn proxy_restart_new_serve() {
     let s = Sandbox::new("restart-cmd");
     let child = s.spawn_run(&[]);

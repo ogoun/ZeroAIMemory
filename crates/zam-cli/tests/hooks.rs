@@ -14,6 +14,17 @@
 //! повторить нельзя, — [`max_for`]; запуск и выход процесса —
 //! отдельно, нормировкой по пустому вызову `zam hook` в том же цикле ([`assert_launch`]). Тесты содержимого идут со щедрым бюджетом ([`Proj::hook`], [`hook_slow`]):
 //! успеет ли отладочная сборка на занятой машине в 70–270 мс — не свойство содержимого.
+//!
+//! **Release.** Тестовые подмены `ZAM_TEST_*` и точки сбоя (`<журнал>.stall-ms`,
+//! `.decide-stall-ms`, `.write-stall-ms`, `snapshot.put-stall-ms`, `snapshot.log-stall-until-ms`,
+//! `<журнал>.panic`) читает только отладочная сборка и фича `test-hooks` (ловушка
+//! i:01M9B4J4VCEEYA2K7ENREM9Q12). Тесты, которые на них опираются, в release пропускаются
+//! (`ignore`, решение контроллера M9.1 i:01M9B9NHQNEW1TA1QJ4S1EHP6Z): задержки и сбои
+//! (`ZAM_TEST_BINDING_STALL_MS`, `_GC_STALL_MS`, `_FLUSH_STALL_MS`, `_TOUCH_FAIL`, точки выше) и
+//! свой срок под проверку (бюджет хука 1–4 с, срок снимка 500 мс). Щедрые сроки (бюджет 10 с,
+//! `ZAM_TEST_SNAPSHOT_MS` 5 с, `ZAM_TEST_SNAPSHOT_PUT_MS` 8–10 с, метка контрольной группы и
+//! `/code/impact` 2–10 с) — запас отладочной сборки под нагрузкой, не опора: такие тесты не
+//! пропускаются; канал времени `ZAM_TEST_HOOK_TIMING` без подмены даёт время процесса целиком.
 mod common;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -1064,6 +1075,10 @@ fn cache_refresh_failure_reason_in_log() {
 /// Раньше уборка шла до запроса, и задержка ≥ 270 мс давала «бюджет исчерпан» и пакет без
 /// сервера (пилот ТС-2, `sh-01` r1: 1543 → 80 токенов).
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: подмены ZAM_TEST_* и точки сбоя читает только отладочная сборка (см. шапку файла)"
+)]
 fn session_start_compact_budget_kept_with_slow_binding() {
     let _g = serial();
     let (url, tok) = start("ss-compact-budget");
@@ -1131,6 +1146,10 @@ fn binding_session(p: &Proj) -> Option<String> {
 /// `ZAM_TEST_GC_STALL_MS`: уборка «идёт» 30 с, а привязка записана (значит, до уборки), и хук
 /// вышел на порядок раньше её конца (значит, не ждал).
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: подмены ZAM_TEST_* и точки сбоя читает только отладочная сборка (см. шапку файла)"
+)]
 fn session_start_big_cache_gc_does_not_delay_binding() {
     let _g = serial();
     let (url, tok) = start("ss-big-gc");
@@ -4467,6 +4486,10 @@ fn changed_queue_with_many_symbols_flushed_without_loss() {
 /// или тайм-аут посередине: первая пачка снята, остаток возвращён в очередь без потерь и
 /// повторов.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: подмены ZAM_TEST_* и точки сбоя читает только отладочная сборка (см. шапку файла)"
+)]
 fn changed_flush_partial_failure_returns_rest() {
     let _g = serial();
     // бюджет хука — щедрый (содержимое): у постоянной ошибки — 10 с, у медленной второй пачки
@@ -4544,6 +4567,10 @@ fn changed_flush_partial_failure_returns_rest() {
 /// строкой в `hooks.log` (раньше эта ветка молчала: «очередь не ушла» без единой строки);
 /// следующий хук очередь отправляет.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: подмены ZAM_TEST_* и точки сбоя читает только отладочная сборка (см. шапку файла)"
+)]
 fn changed_flush_budget_spent_after_take_is_logged() {
     let _g = serial();
     let (url, seen) = common::stub(200, r#"{"stale":0,"text":""}"#, Duration::ZERO);
@@ -4699,6 +4726,10 @@ fn session_start_takes_bounded_number_of_changed_queues() {
 /// сериализует строки заново). Строка, дописанная во время запроса в новую очередь, не теряется
 /// (ссылка поверх неё не ставится — обычный возврат слиянием).
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: подмены ZAM_TEST_* и точки сбоя читает только отладочная сборка (см. шапку файла)"
+)]
 fn unsent_changed_queue_returns_untouched() {
     let _g = serial();
     let (slow, _seen) = common::stub(200, r#"{"stale":0}"#, Duration::from_secs(3));
@@ -4803,6 +4834,10 @@ fn changed_posted(seen: &common::Seen) -> Vec<String> {
 /// ревью 17d, Minor 4). Все пути отправлены: содержимое прочитано до rename, а время файла
 /// освежено. До правки очередь читалась после паузы — уже удалённой, и строки терялись молча.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: подмены ZAM_TEST_* и точки сбоя читает только отладочная сборка (см. шапку файла)"
+)]
 fn old_changed_queue_survives_cache_gc_during_flush() {
     let _g = serial();
     let (url, seen) = common::stub(200, r#"{"stale":0,"text":""}"#, Duration::ZERO);
@@ -4837,6 +4872,10 @@ fn old_changed_queue_survives_cache_gc_during_flush() {
 /// Ревью 17d, Minor 3: время забранной очереди не удалось освежить (`ZAM_TEST_TOUCH_FAIL`) —
 /// одна строка в `hooks.log` на хук, а не тишина; очереди при этом отправлены.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: подмены ZAM_TEST_* и точки сбоя читает только отладочная сборка (см. шапку файла)"
+)]
 fn changed_queue_touch_failure_is_logged_once() {
     let _g = serial();
     let (url, seen) = common::stub(200, r#"{"stale":0,"text":""}"#, Duration::ZERO);
@@ -6173,6 +6212,10 @@ fn prompts_of(body: &Value) -> Vec<String> {
 /// бюджета, вышел бы как раз на 10 с — общий порог [`LATE_THREAD_MAX`] этого бы не отличил.
 /// Бюджет `checkpoint` — у `hooks_with_server_within_margin`.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: подмены ZAM_TEST_* и точки сбоя читает только отладочная сборка (см. шапку файла)"
+)]
 fn snapshot_deadline_never_delays_stop() {
     let _g = serial();
     let (url, seen) = snap_stub(204, "");
@@ -7024,6 +7067,10 @@ fn flush_end_marks_sends_at_and_retries_without() {
 /// `snapq-*`, `PUT` и `Ev::Snapshot`, догоняющего снимка тоже нет (точка подмены
 /// `<журнал>.stall-ms` задержала бы хук на 4 с при сроке 5 с); `SessionEnd` ставит `ended`.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: подмены ZAM_TEST_* и точки сбоя читает только отладочная сборка (см. шапку файла)"
+)]
 fn switch_off_never_opens_transcript() {
     let _g = serial();
     let (url, seen) = snap_stub(204, "");
@@ -7248,6 +7295,10 @@ fn ev_snapshot_metadata_only() {
 /// Ревью 17b, I1: `PUT` снимка до `/recall` — со своим сроком: медленный сервер (ответ на `PUT`
 /// через 1 с) не съедает бюджет `/recall`, дайджест приходит, снимок остаётся в очереди.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: подмены ZAM_TEST_* и точки сбоя читает только отладочная сборка (см. шапку файла)"
+)]
 fn slow_snapshot_put_keeps_digest() {
     let _g = serial();
     // моменты приёма запросов заглушкой: путь и время
@@ -7571,6 +7622,10 @@ fn no_server_single_log_line() {
 /// Ревью 17b, Minor 12: опоздавший догоняющий снимок (подмена `stall-ms` на журнале другой
 /// сессии) не задерживает старт.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: подмены ZAM_TEST_* и точки сбоя читает только отладочная сборка (см. шапку файла)"
+)]
 fn late_catch_up_does_not_delay_start() {
     let _g = serial();
     let (url, seen) = snap_stub(204, "");
@@ -7664,6 +7719,10 @@ fn catch_up_fast_restart_keeps_abandoned() {
 /// Повторное ревью 17b, N2: опоздавший `PostCompact` (подмена `stall-ms`) не считается
 /// пришедшим — `SessionStart source=compact` снимает журнал сам (`session_start_compact`).
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: подмены ZAM_TEST_* и точки сбоя читает только отладочная сборка (см. шапку файла)"
+)]
 fn late_post_compact_not_counted() {
     let _g = serial();
     let (url, seen) = snap_stub(204, "");
@@ -7765,6 +7824,10 @@ const LATE_THREAD_MAX: Duration = Duration::from_secs(10);
 /// Третье ревью 17b, Minor 1: срок `PUT` — фактический срок клиента (меньшее из своего срока и
 /// остатка бюджета хука); причина «срок PUT N мс» — с ним, а не с константой.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: подмены ZAM_TEST_* и точки сбоя читает только отладочная сборка (см. шапку файла)"
+)]
 fn put_timeout_reason_uses_actual_limit() {
     let _g = serial();
     let (log, _, queued) = put_limit_case("snap-put-limit", Duration::from_secs(3), false);
@@ -7818,6 +7881,10 @@ const SLOW_LOG_MAX: Duration = Duration::from_millis(1500 + 500 + 250);
 /// ровно одна и именно потока («…, в очереди: HTTP 500»), снимок в очереди, хук вышел не позже
 /// бюджета и предела ожидания записи.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: подмены ZAM_TEST_* и точки сбоя читает только отладочная сборка (см. шапку файла)"
+)]
 fn snapshot_outcome_survives_slow_log_write() {
     let _g = serial();
     let (_p, log, d, queued) = slow_log_case("snap-slow-log", "1600");
@@ -7837,6 +7904,10 @@ fn snapshot_outcome_survives_slow_log_write() {
 /// нет вовсе (своей хук не пишет — этап под замком, поток оборван выходом процесса), снимок в
 /// очереди, и след оставляет следующий хук сессии: исход «в очереди», её отправка пишет строку.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: подмены ZAM_TEST_* и точки сбоя читает только отладочная сборка (см. шапку файла)"
+)]
 fn snapshot_log_wait_is_bounded() {
     let _g = serial();
     let (p, log, d, queued) = slow_log_case("snap-stuck-log", "5000");
@@ -7899,6 +7970,10 @@ fn snapshot_unreadable_transcript_is_logged() {
 /// `put-stall-ms` держит поток 30 с после конца `PUT`: причина «срок PUT N мс» всё равно в
 /// `hooks.log` (её пишет сам хук), ровно одна, снимок в очереди, хук не ждёт поток.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: подмены ZAM_TEST_* и точки сбоя читает только отладочная сборка (см. шапку файла)"
+)]
 fn put_outcome_logged_when_snapshot_thread_is_late() {
     let _g = serial();
     let slow = Duration::from_secs(3);
@@ -7928,6 +8003,10 @@ fn put_outcome_logged_when_snapshot_thread_is_late() {
 /// `put-stall-ms` 30 с) — хук пишет «ответ получен (HTTP 204), очередь не обработана», а не
 /// «срок PUT»: медленная локальная доработка не выдаётся за медленный сервер.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: подмены ZAM_TEST_* и точки сбоя читает только отладочная сборка (см. шапку файла)"
+)]
 fn late_snapshot_thread_after_response_is_not_put_timeout() {
     let _g = serial();
     // прогрев: первый запуск процесса после сборки не меряется
@@ -7963,6 +8042,10 @@ fn late_snapshot_thread_after_response_is_not_put_timeout() {
 /// одна операция с файлом очереди стоит до 1,5 с (замер под нагрузкой, журнал M6), и очередь не
 /// уходила без всякого участия потока снимка. Бюджеты меряют тесты времени и `hook_budgets`.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: подмены ZAM_TEST_* и точки сбоя читает только отладочная сборка (см. шапку файла)"
+)]
 fn snapshot_decision_never_delays_changed_flush() {
     let _g = serial();
     let (url, seen) = snap_stub(204, "");
@@ -8017,6 +8100,10 @@ fn snapshot_decision_never_delays_changed_flush() {
 /// бюджет (1 с). Свой предел ожидания здесь — 20 с от запуска потока (срок `PUT`): хук, ждущий
 /// поток по своему пределу или от конца сетевой части, шёл бы 20 с и дольше при пороге 10 с.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: подмены ZAM_TEST_* и точки сбоя читает только отладочная сборка (см. шапку файла)"
+)]
 fn snapshot_wait_bounded_by_hook_budget() {
     let _g = serial();
     let (url, _seen) = common::stub(
@@ -8060,6 +8147,10 @@ fn snapshot_wait_bounded_by_hook_budget() {
 /// (подмена `write-stall-ms`, хук выходит по своему пределу) оставляет снимок в очереди без
 /// отметки «снят», а не отметку без снимка.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: подмены ZAM_TEST_* и точки сбоя читает только отладочная сборка (см. шапку файла)"
+)]
 fn snapshot_queue_written_before_state() {
     let _g = serial();
     let (url, _seen) = snap_stub(204, "");
@@ -8104,6 +8195,10 @@ fn snapshot_queue_written_before_state() {
 /// Ревью правки `checkpoint`, Minor 4: паника потока снимка (тестовая точка `<журнал>.panic`) —
 /// строка «snapshot: паника» в `hooks.log`, хук отвечает как обычно.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: подмены ZAM_TEST_* и точки сбоя читает только отладочная сборка (см. шапку файла)"
+)]
 fn snapshot_thread_panic_logged() {
     let _g = serial();
     let (url, _seen) = snap_stub(204, "");

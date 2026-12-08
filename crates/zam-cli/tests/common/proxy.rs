@@ -25,7 +25,12 @@ pub const IO_WAIT: Duration = Duration::from_secs(10);
 /// с точностью до секунды.
 pub const CREATED_SLACK_MS: u64 = 1_500;
 /// Срок уборки [`reap`]: надзиратель, чей `serve` не поднялся (порт занят посредником другой
-/// песочницы), выходит сам после пяти неудачных запусков — около 20 с.
+/// песочницы), выходит сам после пяти неудачных запусков — около 20 с. Это не норма, а вред: на
+/// выходе он пишет `failed.json` и снимает автозапуск (`autostart::uninstall`, `supervise.rs`), а
+/// в release, где подмены `ZAM_TEST_AUTOSTART_DIR` нет, — настоящий автозапуск в HKCU владельца.
+/// Поэтому тесты с настоящим надзирателем в release пропускаются (решение контроллера M9.1
+/// i:01M9B9NHQNEW1TA1QJ4S1EHP6Z), а срок — лишь предел страховки, не путь, на который тест
+/// рассчитывает.
 const REAP_WAIT: Duration = Duration::from_secs(30);
 
 /// Каталог посредника `<home>/.zeroaimemory/proxy`.
@@ -193,6 +198,9 @@ pub fn hold_run_lock(home: &Path) -> std::fs::File {
 ///   выходит сам.
 /// - `run.lock` занят — надзиратель песочницы жив, а `run.json` его ещё не назвал (`serve`
 ///   поднимается или не может занять порт): `run.json` перечитывается до [`REAP_WAIT`].
+/// - После завершения процессов `run.json` перечитывается, пока в нём живой свой процесс (тоже
+///   до [`REAP_WAIT`]): надзиратель мог успеть поднять новый `serve` и записать его между
+///   прочтением и своим завершением.
 ///
 /// Не `zam proxy stop` **[решение исполнителя M9.1]**: он сверяет процесс по имени и времени
 /// создания, а не по пути образа, и `serve` останавливает через `/_zam/drain`, не дожидаясь выхода.
@@ -212,6 +220,8 @@ pub fn reap(home: &Path) {
     };
     let t0 = Instant::now();
     loop {
+        // в этом прочтении `run.json` был живой свой процесс
+        let mut found = false;
         if let Some(run) = read_json(&dir.join("run.json")) {
             for role in ["supervisor", "serve"] {
                 let pid = run[format!("{role}_pid")].as_u64();
@@ -219,6 +229,7 @@ pub fn reap(home: &Path) {
                     continue;
                 };
                 if run_owned(pid, &exe, run[format!("{role}_created")].as_u64()) {
+                    found = true;
                     kill_pid(pid);
                     let t = Instant::now();
                     while proc_of(pid).is_some() && t.elapsed() < IO_WAIT {
@@ -227,13 +238,14 @@ pub fn reap(home: &Path) {
                 }
             }
         }
-        // свободен или нет файла — надзирателя песочницы нет
-        if !matches!(try_run_lock(&dir), Ok(None)) {
+        // `run.lock` свободен или нет файла — надзирателя песочницы нет; живого своего в
+        // `run.json` не было — и `serve` нет (иначе перечитать: надзиратель мог записать новый)
+        if !found && !matches!(try_run_lock(&dir), Ok(None)) {
             return;
         }
         if t0.elapsed() >= REAP_WAIT {
             eprintln!(
-                "уборка посредника {}: run.lock занят дольше {REAP_WAIT:?}",
+                "уборка посредника {}: надзиратель или serve песочницы живы дольше {REAP_WAIT:?}",
                 dir.display()
             );
             return;
