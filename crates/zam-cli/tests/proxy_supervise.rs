@@ -22,6 +22,10 @@
 //!   песочницы ([`sandbox_owned`]): живой, его exe — копия песочницы (не `zam` сборки тестов, не
 //!   установленный `zam` владельца, не процесс другого теста), создан не раньше песочницы;
 //!   сверить нельзя — не трогается.
+//! - release-сборка `zam` тестовых подмен не читает (ловушка i:01M9B4J4VCEEYA2K7ENREM9Q12):
+//!   тесты, где включение, выключение или аварийный возврат тронули бы настоящий автозапуск в
+//!   HKCU владельца, в release пропускаются (`ignore`); остальные — на своём порту песочницы под
+//!   стражем, как в отладочной сборке.
 mod common;
 
 use std::io::{BufRead, BufReader, Read, Write};
@@ -516,6 +520,10 @@ fn proxy_supervisor_drain_keeps_stream() {
 /// §9.4: порт занят чужой программой — `serve` не поднимается; с `ZAM_TEST_PROXY_FAST=1` пять
 /// неудач за окно — `failed.json` с понятной причиной (порт, без текста stderr и ключа) и код 1.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: без тестовых подмен надзиратель после пяти неудач снял бы настоящий автозапуск посредника в HKCU владельца"
+)]
 fn proxy_foreign_port_failed_json() {
     let busy = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = busy.local_addr().unwrap().port();
@@ -551,6 +559,10 @@ fn proxy_foreign_port_failed_json() {
 /// `systemMessage` с причиной и `zam proxy enable`; `failed.json` переименован. Второй хук заметки
 /// не даёт.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: без тестовых подмен включение записало бы, а аварийный возврат снял бы настоящий автозапуск посредника в HKCU владельца"
+)]
 fn hook_failed_json_disables_agents() {
     let s = Sandbox::new("failed-hook");
     let _g = s.guard(None);
@@ -606,6 +618,10 @@ fn hook_failed_json_disables_agents() {
 /// stderr. stderr команды не терминал — заметка отложена (`failed.handled.json` с `noted:
 /// false`): первый хук `prompt` её показывает, второй — нет.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: без тестовых подмен включение записало бы, а аварийный возврат снял бы настоящий автозапуск посредника в HKCU владельца"
+)]
 fn command_failed_json_disables_agents() {
     let s = Sandbox::new("failed-command");
     let _g = s.guard(None);
@@ -759,6 +775,10 @@ fn proxy_ensure_race_single_supervisor() {
 /// --headless` на Windows, служба systemd с `Restart=always` на Linux), строка в отчёте;
 /// `zam proxy disable` последнего агента его снимает.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: без тестовых подмен включение записало бы, а выключение сняло бы настоящий автозапуск посредника в HKCU владельца"
+)]
 fn proxy_enable_installs_autostart() {
     let s = Sandbox::new("autostart");
     let _g = s.guard(None);
@@ -796,6 +816,10 @@ fn proxy_enable_installs_autostart() {
 /// отвечает на `/_zam/health` на `[proxy] port`; `zam proxy disable` последнего агента
 /// останавливает оба — живых процессов песочницы не остаётся.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: без тестовых подмен включение записало бы, а выключение сняло бы настоящий автозапуск посредника в HKCU владельца"
+)]
 fn proxy_enable_starts_and_disable_stops() {
     let s = Sandbox::new("enable-disable");
     let g = s.guard(None);
@@ -845,6 +869,10 @@ fn proxy_enable_starts_and_disable_stops() {
 /// ни надзирателем, ни `serve`: процесс жив, в журнале — по строке «не тронут», человеку —
 /// предупреждение, `run.json` на месте.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: без тестовых подмен включение записало бы, а выключение сняло бы настоящий автозапуск посредника в HKCU владельца"
+)]
 fn proxy_disable_spares_unverified_pid() {
     let s = Sandbox::new("unverified-pid");
     enabled_claude(&s);
@@ -920,6 +948,10 @@ fn proxy_disable_spares_unverified_pid() {
 /// состояние «не опознан» с pid и причиной, `zam proxy status` — код 2; по сети не ходят: на
 /// порт из `run.json` (слушатель теста) не приходит ни одного соединения, ключ не уходит.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: без тестовых подмен включение записало бы настоящий автозапуск посредника в HKCU владельца"
+)]
 fn proxy_status_unverified_no_network() {
     let s = Sandbox::new("status-unverified");
     enabled_claude(&s);
@@ -998,6 +1030,10 @@ fn proxy_status_unverified_no_network() {
 /// само, под `agents.lock`, до записи `agents.json` — хук с аварийным возвратом после него не
 /// выключает только что включённого агента.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: без тестовых подмен включение записало бы, а аварийный возврат снял бы настоящий автозапуск посредника в HKCU владельца"
+)]
 fn enable_clears_failed_json() {
     let s = Sandbox::new("enable-clears-failed");
     let _g = s.guard(None);
@@ -1029,6 +1065,10 @@ fn enable_clears_failed_json() {
 /// агентов не было — возвращать некого: команда заметки «агенты переключены» не выводит, отметка
 /// обработана (`failed.handled.json`, показывать нечего), следующий хук тоже молчит.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: без тестовых подмен аварийный возврат снял бы настоящий автозапуск посредника в HKCU владельца"
+)]
 fn failed_json_without_enabled_agents_no_note() {
     let s = Sandbox::new("failed-nobody");
     let _g = s.guard(None);
@@ -1084,6 +1124,10 @@ fn put_failed(s: &Sandbox, reason: &str) {
 /// аварийный возврат пропускает (`failed.json` на месте, заметки нет, строка в журнал); замок
 /// свободен — следующий хук возвращает агентов и даёт заметку.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: без тестовых подмен включение записало бы, а аварийный возврат снял бы настоящий автозапуск посредника в HKCU владельца"
+)]
 fn hook_failed_json_lock_busy_retries() {
     let s = Sandbox::new("failed-lock-busy");
     let _g = s.guard(None);
@@ -1144,6 +1188,10 @@ fn session_part(id: &str) -> String {
 /// у Codex — пустой вывод, заметка — только в журнал хуков проекта и снова отложенная
 /// (`noted: false`).
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: без тестовых подмен включение записало бы, а аварийный возврат снял бы настоящий автозапуск посредника в HKCU владельца"
+)]
 fn hook_failed_note_in_holdout() {
     let s = Sandbox::new("failed-holdout");
     let _g = s.guard(None);
@@ -1204,6 +1252,10 @@ fn hook_failed_note_in_holdout() {
 /// `run.json` снят, код 0; агент включён — строка «агенты остаются включёнными — ближайший хук
 /// поднимет посредник снова» (рецензия задачи 11, M1); повторная остановка — «не запущен», код 0.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: без тестовых подмен включение записало бы настоящий автозапуск посредника в HKCU владельца"
+)]
 fn proxy_stop_stops_both() {
     let s = Sandbox::new("stop-both");
     enabled_claude(&s);

@@ -5,9 +5,10 @@
 //! Безопасность: у каждого теста свой домашний каталог (`HOME`, `USERPROFILE`; каталоги агентов
 //! `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `KIMI_CODE_HOME` и `ZAM_CODEX_BIN` снимает
 //! `common::zam_cmd`), `codex` — заглушка через `ZAM_CODEX_BIN`: настоящие настройки агентов и
-//! настоящий `codex` не трогаются. Release-сборка `zam` тестовых подмен не читает, и включение
-//! запускает настоящего надзирателя: [`Home`] убирает его и `serve` в `Drop`
-//! ([`common::proxy::reap`]).
+//! настоящий `codex` не трогаются. Release-сборка `zam` тестовых подмен не читает (ловушка
+//! i:01M9B4J4VCEEYA2K7ENREM9Q12): включение записало бы настоящий автозапуск в HKCU владельца и
+//! запустило бы надзирателя на порту 7811 — в release тесты файла пропускаются (`ignore`);
+//! страховка — уборка надзирателя и `serve` в `Drop` [`Home`] ([`common::proxy::reap`]).
 mod common;
 
 use std::path::{Path, PathBuf};
@@ -180,6 +181,10 @@ fn at(text: &str, needle: &str) -> usize {
 /// порядок и отступ — как в файле, новые — в конце `env`; копия до включения и прежние значения в
 /// `agents.json`. Без установленных агентов — код 1.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: без тестовых подмен включение записало бы настоящий автозапуск посредника в HKCU владельца и запустило бы надзирателя на порту 7811"
+)]
 fn proxy_enable_claude_writes_env() {
     let h = Home::new("claude");
     let o = h.zam(&["proxy", "enable"]);
@@ -249,6 +254,10 @@ fn proxy_enable_claude_writes_env() {
 /// файл — тот же, с одной новой строкой после верхних ключей. Свой `openai_base_url` пользователя
 /// — вышестоящий адрес и окончание без запуска `codex`.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: без тестовых подмен включение записало бы настоящий автозапуск посредника в HKCU владельца и запустило бы надзирателя на порту 7811"
+)]
 fn proxy_enable_codex_chatgpt_suffix() {
     // рецензия задачи 9, M5: входа нет — `/v1` и предупреждение войти и повторить
     let retry = "войдите в Codex и повторите zam proxy enable codex";
@@ -321,6 +330,10 @@ fn proxy_enable_codex_chatgpt_suffix() {
 /// §4.1: прокси в `CODEX_HOME/.env` без петли в `NO_PROXY` — код 1 с путём и строкой для `.env`,
 /// без значений прокси; `config.toml` не изменён, копии и записи агента нет. С петлёй — включение.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: без тестовых подмен включение записало бы настоящий автозапуск посредника в HKCU владельца и запустило бы надзирателя на порту 7811"
+)]
 fn proxy_enable_codex_env_proxy_blocks() {
     let h = Home::new("codex-env");
     h.put(CODEX_FILE, lf(CODEX));
@@ -361,6 +374,10 @@ fn proxy_enable_codex_env_proxy_blocks() {
 /// посредника; алиасы `zam/…` с `provider = "zam-kimi"` и « (zam)»; `default_model` переключён;
 /// `[[hooks]]`, провайдер и алиасы подписки целы; в `agents.json` — хост, без содержимого таблиц.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: без тестовых подмен включение записало бы настоящий автозапуск посредника в HKCU владельца и запустило бы надзирателя на порту 7811"
+)]
 fn proxy_enable_kimi_provider_aliases() {
     let h = Home::new("kimi");
     h.put(KIMI_FILE, lf(KIMI));
@@ -421,6 +438,10 @@ fn proxy_enable_kimi_provider_aliases() {
 /// BOM и CRLF — их сохраняет и включение), копии убраны; записи агентов выключены, хосты Kimi —
 /// для идущих сессий.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: без тестовых подмен включение записало бы настоящий автозапуск посредника в HKCU владельца и запустило бы надзирателя на порту 7811"
+)]
 fn proxy_disable_roundtrip_bytes() {
     let variants: [Variant; 2] = [("roundtrip-lf", lf), ("roundtrip-bom-crlf", bom_crlf)];
     for (name, conv) in variants {
@@ -469,6 +490,10 @@ fn proxy_disable_roundtrip_bytes() {
 /// трогает и предупреждает; прочие наши ключи возвращены (`CLAUDE_CODE_GATEWAY_HINT_HEADERS` и
 /// `no_proxy` — убраны, `NO_PROXY` — прежний).
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: без тестовых подмен включение записало бы настоящий автозапуск посредника в HKCU владельца и запустило бы надзирателя на порту 7811"
+)]
 fn proxy_disable_keeps_user_edit() {
     let h = Home::new("user-edit");
     h.put(CLAUDE_FILE, lf(CLAUDE));
@@ -507,6 +532,10 @@ fn proxy_disable_keeps_user_edit() {
 /// `[proxy] port` и ключа установки переписывает адреса всех агентов; прежние значения
 /// переживают повторы — `disable` возвращает файлы побайтно.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: без тестовых подмен включение записало бы настоящий автозапуск посредника в HKCU владельца и запустило бы надзирателя на порту 7811"
+)]
 fn proxy_enable_idempotent_port_change() {
     let h = Home::new("idempotent");
     let rels = [CLAUDE_FILE, CODEX_FILE, KIMI_FILE];
@@ -567,6 +596,10 @@ fn proxy_enable_idempotent_port_change() {
 /// адрес не становится ни прежним значением, ни вышестоящим адресом (петля), копии нет;
 /// `disable` убирает наши ключи.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: без тестовых подмен включение записало бы настоящий автозапуск посредника в HKCU владельца и запустило бы надзирателя на порту 7811"
+)]
 fn proxy_enable_loop_url_not_saved() {
     let h = Home::new("loop-url");
     let looped = format!("http://127.0.0.1:7811/k/{}/claude", "ab".repeat(16));
@@ -590,6 +623,10 @@ fn proxy_enable_loop_url_not_saved() {
 /// `GET /agent-setup` (заглушка): `true` — Codex включён, повтор — «уже включён»; `--proxy off`
 /// — не включён; `false` — «не включён (умолчание сервера)», `--proxy on` сильнее.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: без тестовых подмен включение записало бы настоящий автозапуск посредника в HKCU владельца и запустило бы надзирателя на порту 7811"
+)]
 fn init_proxy_default_from_server() {
     let default_on = Arc::new(AtomicBool::new(true));
     let url = setup_server(default_on.clone());
@@ -718,6 +755,10 @@ fn zam_init(h: &Home, url: &str, agent: &str, extra: &[&str]) -> Output {
 /// включения с `--proxy on` (прокси `.env` Codex без петли) — код 1 после итога, без флага
 /// (умолчание сервера) — предупреждение и код 0.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: без тестовых подмен включение записало бы настоящий автозапуск посредника в HKCU владельца и запустило бы надзирателя на порту 7811"
+)]
 fn init_proxy_both_and_failure_code() {
     let url = setup_server(Arc::new(AtomicBool::new(true)));
     let h = Home::new("init-both");
@@ -761,6 +802,10 @@ fn init_proxy_both_and_failure_code() {
 /// Рецензия задачи 9, M8: свой `model_provider` Codex — предупреждение; возврат по ключам
 /// (файл правили после включения): `openai_base_url` убран, правка пользователя на месте.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: без тестовых подмен включение записало бы настоящий автозапуск посредника в HKCU владельца и запустило бы надзирателя на порту 7811"
+)]
 fn proxy_codex_model_provider_and_revert_by_keys() {
     let h = Home::new("codex-keys");
     let own = format!("model_provider = \"azure\"\n{}", lf(CODEX));
@@ -790,6 +835,10 @@ fn proxy_codex_model_provider_and_revert_by_keys() {
 /// повтор `enable` со сменой порта сохраняет и то и другое; `disable` по ключам — порог в алиасе
 /// подписки, `default_model` — его алиас подписки, таблиц посредника и ссылок на них нет.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: без тестовых подмен включение записало бы настоящий автозапуск посредника в HKCU владельца и запустило бы надзирателя на порту 7811"
+)]
 fn proxy_kimi_alias_edits_survive() {
     let h = Home::new("kimi-edits");
     h.put(KIMI_FILE, lf(KIMI));
@@ -850,6 +899,10 @@ fn proxy_kimi_alias_edits_survive() {
 /// Рецензия задачи 9, M8: `default_model` не из подписки — не переключается (предупреждение);
 /// выключение возвращает файл побайтно.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: без тестовых подмен включение записало бы настоящий автозапуск посредника в HKCU владельца и запустило бы надзирателя на порту 7811"
+)]
 fn proxy_kimi_default_model_not_subscription() {
     let h = Home::new("kimi-other-model");
     let text = lf(KIMI).replacen(
@@ -875,6 +928,10 @@ fn proxy_kimi_default_model_not_subscription() {
 /// Рецензия задачи 9, M3: `zam proxy enable` без агента пропускает Kimi Code без провайдера
 /// подписки с предупреждением и включает остальных; названный `kimi` — код 1, файл не изменён.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: без тестовых подмен включение записало бы настоящий автозапуск посредника в HKCU владельца и запустило бы надзирателя на порту 7811"
+)]
 fn proxy_enable_all_skips_kimi_without_subscription() {
     let h = Home::new("kimi-no-sub");
     h.put(CLAUDE_FILE, lf(CLAUDE));
@@ -900,6 +957,10 @@ fn proxy_enable_all_skips_kimi_without_subscription() {
 /// Рецензия задачи 9, M4: смена порта при включении одного агента переписывает адреса всех
 /// включённых; вид входа Codex — из прежнего адреса, без запуска `codex` (заглушки нет).
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: без тестовых подмен включение записало бы настоящий автозапуск посредника в HKCU владельца и запустило бы надзирателя на порту 7811"
+)]
 fn proxy_enable_partial_rewrites_all_on_port_change() {
     let h = Home::new("partial-port");
     h.put(CLAUDE_FILE, lf(CLAUDE));
@@ -936,6 +997,10 @@ fn proxy_enable_partial_rewrites_all_on_port_change() {
 /// недостающие ключи добавлены, предупреждение, прежнего значения у алиаса нет. Возврат по ключам
 /// убирает копию.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: без тестовых подмен включение записало бы настоящий автозапуск посредника в HKCU владельца и запустило бы надзирателя на порту 7811"
+)]
 fn proxy_kimi_left_alias_survives_reenable() {
     let h = Home::new("kimi-left-alias");
     h.put(KIMI_FILE, lf(KIMI));
@@ -980,6 +1045,10 @@ fn proxy_kimi_left_alias_survives_reenable() {
 /// `agents.json` прежний; без прокси — переписано. Названный `codex` без `CODEX_HOME` —
 /// предупреждение «включён для X», файл X.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: без тестовых подмен включение записало бы настоящий автозапуск посредника в HKCU владельца и запустило бы надзирателя на порту 7811"
+)]
 fn proxy_enable_stale_uses_recorded_file() {
     let h = Home::new("recorded-file");
     h.put(CLAUDE_FILE, lf(CLAUDE));
@@ -1073,6 +1142,10 @@ fn proxy_enable_stale_uses_recorded_file() {
 /// когда включать нечего (только Kimi Code без провайдера подписки), — код 1 без записи; уже
 /// включённый Kimi Code, пропущенный при смене порта, оставляет порт в `agents.json` прежним.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: без тестовых подмен включение записало бы настоящий автозапуск посредника в HKCU владельца и запустило бы надзирателя на порту 7811"
+)]
 fn proxy_enable_all_kimi_skip_edges() {
     let unfit = "default_model = \"mine\"\n\n[providers.mine]\ntype = \"openai\"\n";
     let h = Home::new("kimi-only-unfit");
@@ -1107,6 +1180,10 @@ fn proxy_enable_all_kimi_skip_edges() {
 /// подтверждены (stdin пуст — ответ «нет»): строка итога «уже включён (адреса посредника не
 /// обновлены — повторите с --yes)», адреса и порт в `agents.json` прежние.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: без тестовых подмен включение записало бы настоящий автозапуск посредника в HKCU владельца и запустило бы надзирателя на порту 7811"
+)]
 fn init_proxy_stale_without_yes() {
     let url = setup_server(Arc::new(AtomicBool::new(true)));
     let h = Home::new("init-stale-no-yes");
@@ -1134,6 +1211,10 @@ fn init_proxy_stale_without_yes() {
 /// нет — `disable` выключает агента, а копию файла до включения не удаляет (она — всё, что от
 /// него осталось) и называет её путь; в `agents.json` ссылки на копию нет.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: без тестовых подмен включение записало бы настоящий автозапуск посредника в HKCU владельца и запустило бы надзирателя на порту 7811"
+)]
 fn proxy_disable_missing_file_keeps_backup() {
     let h = Home::new("missing-file");
     h.put(CLAUDE_FILE, lf(CLAUDE));
@@ -1164,6 +1245,10 @@ fn proxy_disable_missing_file_keeps_backup() {
 /// нет — названный `enable` отказывает с кодом 1 и подсказкой выключить; при смене порта
 /// неназванный пропускается с предупреждением, порт в `agents.json` прежний; каталог не создаётся.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: без тестовых подмен включение записало бы настоящий автозапуск посредника в HKCU владельца и запустило бы надзирателя на порту 7811"
+)]
 fn proxy_enable_missing_agent_dir() {
     let h = Home::new("missing-dir");
     h.put(CLAUDE_FILE, lf(CLAUDE));

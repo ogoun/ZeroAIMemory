@@ -5,8 +5,10 @@
 //!   если Codex включён в `agents.json`; `prompt` дописывает регистрацию, если её нет. Прирост
 //!   холодного старта — замер `registration_cold_start` при живом надзирателе (тест держит
 //!   `run.lock`).
-//! - Release-сборка `zam` тестовых подмен не читает, и хук с включённым Codex запускает
-//!   настоящего надзирателя: песочница убирает его и `serve` в `Drop` ([`common::proxy::reap`]).
+//! - Release-сборка `zam` тестовых подмен не читает (ловушка i:01M9B4J4VCEEYA2K7ENREM9Q12): тесты
+//!   хука с включённым Codex без удержания `run.lock` в release пропускаются (`ignore`) — хук
+//!   запустил бы настоящего надзирателя на порту 7811; страховка — уборка надзирателя и `serve` в
+//!   `Drop` песочницы ([`common::proxy::reap`]).
 //! - Посредник — процесс `zam proxy serve` ([`common::proxy`]), API модели — заглушка
 //!   ([`common::upstream`]), сервер zam — заглушка ([`common::stub_body`], с заголовками —
 //!   [`common::upstream`]) или сервер в процессе теста ([`common::docs_server`]). Сервер и токен
@@ -336,6 +338,10 @@ fn health(features: &[&str]) -> String {
 /// сервер ответа; токена в файле нет. Файла нет — `prompt` пишет его снова с режимами из кэша
 /// `hooks.json`; файл есть — `prompt` его не трогает.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: без тестовых подмен хук запустил бы настоящего надзирателя посредника на порту 7811"
+)]
 fn hook_registers_when_enabled() {
     let _g = serial();
     let s = Sandbox::new("hook-enabled");
@@ -393,6 +399,10 @@ fn hook_registers_when_enabled() {
 /// `/recall`) — регистрация с `holdout: true`; `prompt` дописывает регистрацию с признаком по
 /// маркеру сессии в кэше.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: без тестовых подмен хук запустил бы настоящего надзирателя посредника на порту 7811"
+)]
 fn hook_registers_holdout() {
     const HELD: &str = r#"{"text":"","items":[],"warnings":[],"holdout":true,
         "hooks":{"proxy":{"modes":{"default":"normal"},"available":["normal"]}}}"#;
@@ -426,6 +436,10 @@ fn hook_registers_holdout() {
 /// нет; испорченный `agents.json` — строка в `hooks.log`, хук отвечает как обычно. Каталог вне
 /// подключённого проекта (нет `solution.toml`) — без регистрации и при включённом Codex (§5.3).
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: без тестовых подмен хук запустил бы настоящего надзирателя посредника на порту 7811"
+)]
 fn hook_skips_when_not_enabled() {
     let _g = serial();
     let s = Sandbox::new("hook-disabled");
@@ -462,14 +476,25 @@ fn hook_skips_when_not_enabled() {
     assert!(s.reg("sess-off-4").is_none());
 }
 
+/// Пар «без `agents.json`, затем с регистрацией» в попытке замера `registration_cold_start`.
+const COLD_PAIRS: usize = 20;
+/// Предел прироста холодного старта `session-start` от регистрации (§5.1).
+const COLD_MAX: Duration = Duration::from_millis(2);
+
 /// §5.1, П-замер: прирост холодного старта `session-start` от регистрации (Codex включён) к
-/// старту без `agents.json` — не больше 2 мс по медиане из 10 (время внутри процесса, вызовы
-/// чередуются). Печать `ZAM_TIMING registration_cold_start`.
+/// старту без `agents.json` — не больше [`COLD_MAX`] (время внутри процесса). Печать
+/// `ZAM_TIMING registration_cold_start`.
 ///
-/// Тест держит `run.lock` песочницы, как живой надзиратель (§9.3; ловушка
-/// i:01M9B4J4VCEEYA2K7ENREM9Q12): release-хук идёт путём «надзиратель уже есть» — регистрация и
-/// проба блокировки, без запуска процесса, как установленная система между запусками.
-/// Отладочный хук до пробы не доходит — запуск запрещён `ZAM_TEST_PROXY_RUN=0`.
+/// - Попытка — [`COLD_PAIRS`] пар «выкл., затем вкл.»; метрика — медиана парных разностей
+///   `on_i − off_i` (отрицательная разность — ноль). Разность внутри пары снимает дрейф машины
+///   между вызовами.
+/// - Медиана больше предела — попытка повторяется один раз целиком, проверяется меньшая из двух
+///   медиан (решение контроллера M9.1, i:01M9B9NHQNEW1TA1QJ4S1EHP6Z): всплеск нагрузки соседних
+///   тестов nextest срывает одну попытку, а настоящий прирост больше предела — обе.
+/// - Тест держит `run.lock` песочницы, как живой надзиратель (§9.3; ловушка
+///   i:01M9B4J4VCEEYA2K7ENREM9Q12): release-хук идёт путём «надзиратель уже есть» — регистрация
+///   и проба блокировки, без запуска процесса, как установленная система между запусками.
+///   Отладочный хук до пробы не доходит — запуск запрещён `ZAM_TEST_PROXY_RUN=0`.
 #[test]
 fn registration_cold_start() {
     let _g = serial();
@@ -486,33 +511,52 @@ fn registration_cold_start() {
         );
         t.hook()
     };
+    let ms = |d: Duration| d.as_secs_f64() * 1000.0;
     // прогрев: кэши проекта, каталоги посредника
     s.agents(true, "http://127.0.0.1:9");
     run("sess-cold-warm-on");
     let _ = std::fs::remove_file(&agents);
     run("sess-cold-warm-off");
-    let (mut off, mut on) = (Vec::new(), Vec::new());
-    for i in 0..10 {
-        let _ = std::fs::remove_file(&agents);
-        off.push(run(&format!("sess-cold-off-{i}")));
-        s.agents(true, "http://127.0.0.1:9");
-        let sess = format!("sess-cold-on-{i}");
-        on.push(run(&sess));
-        assert!(s.reg(&sess).is_some(), "{}", s.hooks_log());
+    // попытка `k`: медиана парных разностей и строка для журнала
+    let attempt = |k: usize| {
+        let (mut off, mut on, mut diff) = (Vec::new(), Vec::new(), Vec::new());
+        for i in 0..COLD_PAIRS {
+            let _ = std::fs::remove_file(&agents);
+            let a = run(&format!("sess-cold-off-{k}-{i}"));
+            s.agents(true, "http://127.0.0.1:9");
+            let sess = format!("sess-cold-on-{k}-{i}");
+            let b = run(&sess);
+            assert!(s.reg(&sess).is_some(), "{}", s.hooks_log());
+            off.push(a);
+            on.push(b);
+            diff.push(b.saturating_sub(a));
+        }
+        let m = common::quantile(&diff, 50);
+        let line = format!(
+            "попытка {k}: без agents.json {}; с регистрацией {}; медианы {:.2} → {:.2} мс; \
+             медиана парных разностей {:.2} мс",
+            common::stats(&off),
+            common::stats(&on),
+            ms(common::quantile(&off, 50)),
+            ms(common::quantile(&on, 50)),
+            ms(m)
+        );
+        (m, line)
+    };
+    let (first, line) = attempt(1);
+    let mut lines = vec![line];
+    let mut best = first;
+    if first > COLD_MAX {
+        let (second, line) = attempt(2);
+        lines.push(line);
+        best = best.min(second);
     }
-    let (m_off, m_on) = (common::quantile(&off, 50), common::quantile(&on, 50));
-    let delta = m_on.saturating_sub(m_off);
+    let lines = lines.join(" | ");
     eprintln!(
-        "ZAM_TIMING registration_cold_start: без agents.json {}; с регистрацией {}; прирост \
-         медиан {:.2} мс",
-        common::stats(&off),
-        common::stats(&on),
-        delta.as_secs_f64() * 1000.0
+        "ZAM_TIMING registration_cold_start: {lines}; итог {:.2} мс",
+        ms(best)
     );
-    assert!(
-        delta <= Duration::from_millis(2),
-        "прирост {delta:?} (медианы {m_off:?} → {m_on:?})"
-    );
+    assert!(best <= COLD_MAX, "прирост {best:?}: {lines}");
 }
 
 // ---------------------------------------------------------------------------------------------
