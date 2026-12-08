@@ -139,7 +139,8 @@ pub const TICK: Duration = Duration::from_millis(100);
 pub const CONTROL_TIMEOUT: Duration = Duration::from_secs(2);
 /// Причина: ключ управления не читается (без пути к секрету — только имя файла).
 pub const KEY_UNREADABLE: &str = "ключ ~/.zeroaimemory/proxy/key не читается";
-/// Делитель сроков `ZAM_TEST_PROXY_FAST=1`.
+/// Делитель сроков `ZAM_TEST_PROXY_FAST=1`: только там, где подмена действует ([`fast`]).
+#[cfg(any(feature = "test-hooks", debug_assertions))]
 const FAST_DIV: u32 = 20;
 /// Строк stderr `serve` для причины неудачи.
 const STDERR_TAIL: usize = 20;
