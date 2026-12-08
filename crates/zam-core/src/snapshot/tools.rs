@@ -178,8 +178,9 @@ enum Flag {
     Plain,
     /// Ключ, следующее слово — его значение.
     WithValue,
-    /// Не ключ (путь скрипта, `--`) или скрипт файлом (`-File`): не обёртка команды.
-    NotFlag,
+    /// Конец разбора: не ключ (путь скрипта, `--`) или скрипт файлом (`-File`) — не обёртка
+    /// команды.
+    Stop,
 }
 
 /// Ключи PowerShell со значением (`-ExecutionPolicy Bypass`; имена и сокращения, нижний регистр).
@@ -207,7 +208,7 @@ fn flag_kind(kind: ShellKind, word: &str) -> Flag {
     match kind {
         ShellKind::Posix => {
             if word == "--" {
-                return Flag::NotFlag;
+                return Flag::Stop;
             }
             if let Some(long) = word.strip_prefix("--") {
                 return if matches!(long, "rcfile" | "init-file") {
@@ -227,12 +228,12 @@ fn flag_kind(kind: ShellKind, word: &str) -> Flag {
                         Flag::Plain
                     }
                 }
-                _ => Flag::NotFlag,
+                _ => Flag::Stop,
             }
         }
         ShellKind::PowerShell => {
             let Some(name) = word.strip_prefix('-').filter(|n| !n.is_empty()) else {
-                return Flag::NotFlag;
+                return Flag::Stop;
             };
             let name = name.to_ascii_lowercase();
             let command = name == "c"
@@ -241,7 +242,7 @@ fn flag_kind(kind: ShellKind, word: &str) -> Flag {
             if command {
                 Flag::Command
             } else if matches!(name.as_str(), "file" | "f") {
-                Flag::NotFlag
+                Flag::Stop
             } else if PS_WITH_VALUE.contains(&name.as_str()) {
                 Flag::WithValue
             } else {
@@ -251,7 +252,7 @@ fn flag_kind(kind: ShellKind, word: &str) -> Flag {
         ShellKind::Cmd => match word.strip_prefix('/') {
             Some(k) if k.eq_ignore_ascii_case("c") || k.eq_ignore_ascii_case("k") => Flag::Command,
             Some(_) => Flag::Plain,
-            None => Flag::NotFlag,
+            None => Flag::Stop,
         },
     }
 }
@@ -285,7 +286,7 @@ pub fn strip_shell_wrapper(cmd: &str) -> &str {
             Flag::Command => break after,
             Flag::Plain => rest = after,
             Flag::WithValue => rest = after[word_end(after)..].trim_start(),
-            Flag::NotFlag => return s,
+            Flag::Stop => return s,
         }
     };
     if script.is_empty() {

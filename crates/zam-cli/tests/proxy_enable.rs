@@ -35,6 +35,9 @@ fn bom_crlf(s: &str) -> String {
     format!("{BOM}{}", lf(s).replace('\n', "\r\n"))
 }
 
+/// Вариант текста фикстуры: имя домашнего каталога и преобразование ([`lf`], [`bom_crlf`]).
+type Variant = (&'static str, fn(&str) -> String);
+
 fn out(o: &Output) -> String {
     String::from_utf8_lossy(&o.stdout).into_owned()
 }
@@ -409,8 +412,7 @@ fn proxy_enable_kimi_provider_aliases() {
 /// для идущих сессий.
 #[test]
 fn proxy_disable_roundtrip_bytes() {
-    let variants: [(&str, fn(&str) -> String); 2] =
-        [("roundtrip-lf", lf), ("roundtrip-bom-crlf", bom_crlf)];
+    let variants: [Variant; 2] = [("roundtrip-lf", lf), ("roundtrip-bom-crlf", bom_crlf)];
     for (name, conv) in variants {
         let h = Home::new(name);
         let files = [

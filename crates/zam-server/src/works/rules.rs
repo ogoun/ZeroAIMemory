@@ -68,7 +68,8 @@ pub const RULE_MAX_TOKENS: usize = 200;
 pub const REASON_CHARS: RangeInclusive<usize> = 20..=2000;
 /// Ссылок основания (`basis`) у кандидата — не больше.
 pub const BASIS_MAX: usize = 20;
-/// Заметок Rules в контексте пакета (L0) — не больше (§6.7 п. 3).
+/// Строк правил в контексте пакета (L0) — не больше (§6.7 п. 3): заметки Rules вместе с правилами
+/// проектов (M9.1, правила проекта §8.8; доля проектов — [`PROJECT_RULES_SHARE_MAX`]).
 pub const RULES_TITLES_MAX: usize = 50;
 /// «Полезно» у ловушки или приёма — источник от стольких (§6.7 п. 3).
 pub const USEFUL_MIN: i64 = 2;

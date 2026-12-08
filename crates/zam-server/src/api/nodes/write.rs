@@ -59,9 +59,9 @@ use zam_core::space::project_rule_rel;
 use zam_markdown::PatchOp;
 use zam_store::{
     NewNote, Node, NodeKind, NodePath, StoreError, apply_ops_tracking, create_folder,
-    create_note_keyed, delete_node, list_attachments, list_trash, move_node, node_content,
-    patch_note_keyed, patch_note_prepared, patch_replayed, relocate_note, restore_node,
-    update_note_keyed,
+    create_note_keyed, delete_node, get_node, get_space, list_attachments, list_trash, move_node,
+    node_content, patch_note_keyed, patch_note_prepared, patch_replayed, relocate_note,
+    restore_node, update_note_keyed,
 };
 
 use super::{audit_node, write_error};
@@ -949,17 +949,27 @@ pub const RULE_MOVE_NOT_RULE: &str =
 pub const RULE_MOVE_FOREIGN: &str = "перенос правила — только в своей базе: Rules и свои решения";
 /// `detail` 422: у источника есть вложения.
 pub const RULE_MOVE_FILES: &str = "у правила есть вложения — перенесите их вручную";
+/// `detail` 422: пространство цели удалено между проверкой и записью.
+pub const RULE_MOVE_TARGET_GONE: &str = "цель переноса удалена — выберите другую цель";
 
 /// Отказ хранилища в переносе правила после предварительных проверок (гонка) → ответ таблицы §9
-/// **[решение контроллера M9.1]**: появились вложения (`files`) — [`RULE_MOVE_FILES`]; источник
-/// удалён или уже не заметка (`NotFound`, прочий `BadInput`) — [`RULE_MOVE_NOT_RULE`], а не 404 и
-/// не служебный текст хранилища; иные ошибки — как есть.
-fn rule_move_race(e: StoreError, files: bool) -> ApiError {
+/// **[решение контроллера M9.1]**; после отказа источник и цель перечитаны: `src_note` — источник
+/// остался живой заметкой, `files` — у него появились вложения, `target` — пространство цели есть.
+/// - Источник удалён или стал не заметкой (`NotFound`, `BadInput`) — [`RULE_MOVE_NOT_RULE`], а не
+///   404 и не служебный текст хранилища.
+/// - Появились вложения (`BadInput`) — [`RULE_MOVE_FILES`].
+/// - Цель удалена (`NotFound`) — 422 [`RULE_MOVE_TARGET_GONE`].
+/// - Прочий `BadInput` (например, неизвестная `certainty:` во frontmatter) — 422 с текстом
+///   хранилища.
+/// - Иные ошибки — как есть.
+fn rule_move_race(e: StoreError, src_note: bool, files: bool, target: bool) -> ApiError {
     match e {
-        StoreError::BadInput(_) if files => ApiError::Unprocessable(RULE_MOVE_FILES.into()),
-        StoreError::NotFound | StoreError::BadInput(_) => {
+        StoreError::NotFound | StoreError::BadInput(_) if !src_note => {
             ApiError::Unprocessable(RULE_MOVE_NOT_RULE.into())
         }
+        StoreError::BadInput(_) if files => ApiError::Unprocessable(RULE_MOVE_FILES.into()),
+        StoreError::NotFound if !target => ApiError::Unprocessable(RULE_MOVE_TARGET_GONE.into()),
+        StoreError::BadInput(m) => ApiError::Unprocessable(m),
         e => e.into(),
     }
 }
@@ -1062,10 +1072,17 @@ pub async fn rule_move(
                 _ => ApiError::conflict(m),
             });
         }
-        // источник удалён, стал не заметкой или получил вложение между проверкой и записью
+        // источник удалён, стал не заметкой или получил вложение, цель удалена или текст не
+        // принят хранилищем — между проверкой и записью: причину назовут перечитанные узел и цель
         Err(e @ (StoreError::NotFound | StoreError::BadInput(_))) => {
-            let files = !list_attachments(&sc.db, src.id).await?.is_empty();
-            return Err(rule_move_race(e, files));
+            let src_note = match get_node(&sc.db, src.id).await {
+                Ok(n) => n.deleted_at.is_none() && n.kind == NodeKind::Note,
+                Err(StoreError::NotFound) => false,
+                Err(e) => return Err(e.into()),
+            };
+            let files = src_note && !list_attachments(&sc.db, src.id).await?.is_empty();
+            let target = get_space(&sc.db, to.space).await?.is_some();
+            return Err(rule_move_race(e, src_note, files, target));
         }
         Err(e) => return Err(e.into()),
     };
@@ -1144,24 +1161,50 @@ mod tests {
         assert!(matches!(if_match(&h), Err(ApiError::BadRequest(_))));
     }
 
-    /// Раунд исправлений 1 задачи 18 M9.1, M5: гонка после предварительных проверок переноса —
-    /// тексты таблицы §9: вложения — свой текст, источник удалён или не заметка — 422 «переносится
-    /// живая заметка правила…» (не 404 и не текст хранилища); прочие ошибки — как есть.
+    /// Раунд исправлений 1 задачи 18 M9.1, M5, и подготовка задачи 14: гонка после
+    /// предварительных проверок переноса — по перечитанным источнику и цели. Источник удалён или
+    /// не заметка — 422 «переносится живая заметка правила…» (не 404 и не текст хранилища);
+    /// вложения — свой текст; цель удалена — 422 о цели; прочий `BadInput` живой заметки
+    /// (неизвестная `certainty:`) — 422 с текстом хранилища; прочие ошибки — как есть.
     #[test]
     fn rule_move_race_texts() {
         let detail = |e: ApiError| match e {
             ApiError::Unprocessable(m) => m,
             e => panic!("не 422: {e:?}"),
         };
-        let store = || StoreError::BadInput("у заметки есть вложения — служебный текст".into());
-        assert_eq!(detail(rule_move_race(store(), true)), RULE_MOVE_FILES);
-        assert_eq!(detail(rule_move_race(store(), false)), RULE_MOVE_NOT_RULE);
+        let files = || StoreError::BadInput("у заметки есть вложения — служебный текст".into());
+        let certainty = "certainty: неизвестное значение «maybe»";
+        let bad = || StoreError::BadInput(certainty.into());
+        // источник удалён или стал не заметкой — текст таблицы §9, что бы ни ответило хранилище
+        for e in [files(), bad(), StoreError::NotFound] {
+            assert_eq!(
+                detail(rule_move_race(e, false, false, true)),
+                RULE_MOVE_NOT_RULE
+            );
+        }
         assert_eq!(
-            detail(rule_move_race(StoreError::NotFound, false)),
+            detail(rule_move_race(StoreError::NotFound, false, false, false)),
             RULE_MOVE_NOT_RULE
         );
+        // источник жив: вложения — свой текст
+        assert_eq!(
+            detail(rule_move_race(files(), true, true, true)),
+            RULE_MOVE_FILES
+        );
+        // прочий BadInput — текст хранилища, а не «переносится живая заметка»
+        assert_eq!(detail(rule_move_race(bad(), true, false, true)), certainty);
+        // цель удалена — 422 о цели
+        assert_eq!(
+            detail(rule_move_race(StoreError::NotFound, true, false, false)),
+            RULE_MOVE_TARGET_GONE
+        );
+        // NotFound при живых источнике и цели — как есть (404)
         assert!(matches!(
-            rule_move_race(StoreError::Conflict("x".into()), false),
+            rule_move_race(StoreError::NotFound, true, false, true),
+            ApiError::NotFound
+        ));
+        assert!(matches!(
+            rule_move_race(StoreError::Conflict("x".into()), true, false, true),
             ApiError::Conflict { .. }
         ));
     }

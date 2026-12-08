@@ -643,9 +643,11 @@ pub mod class {
     /// Раздел снимка сессии «Последнее известное состояние» (M6 §8а).
     pub const SNAPSHOT: &str = "snapshot";
     /// Раздел `### Правила` дайджеста и пакета восстановления — резерв Rules (M6 §8, решение 10;
-    /// строка учёта `rules`, §17 п. 3). Вычитается только у `session_start` и `recovery`
-    /// ([`step_tokens`](super::step_tokens)): у пакета субагенту L0 Rules — в бюджете. Строки словаря, проверенных
-    /// команд и карты кода под ним — класс [`JOURNAL`].
+    /// строка учёта `rules`, §17 п. 3), и раздел `### Правила проекта` за ним — резерв правил
+    /// проекта (M9.1, правила проекта §6.3; строка учёта `project_rules`). Вычитается только у
+    /// `session_start` и `recovery` ([`step_tokens`](super::step_tokens)): у пакета субагенту L0
+    /// правил — в бюджете. Строки словаря, проверенных команд и карты кода под ним — класс
+    /// [`JOURNAL`].
     pub const RULES: &str = "rules";
 }
 
@@ -856,7 +858,10 @@ const JOURNAL_LINES: [&str; 3] = [
     "ZeroAIMemory: карта кода",
 ];
 const IDEAS_SECTION: &str = "### Идеи";
-const RULES_SECTION: &str = "### Правила";
+/// Заголовки разделов класса [`class::RULES`]: Rules и правила проекта (M9.1, правила проекта
+/// §6.1, сразу за Rules, тот же резерв). Сравнение — со всей строкой заголовка, как у сервера
+/// (`rule_section_of`): другой раздел, начинающийся с «### Правила», к правилам не относится.
+const RULES_SECTIONS: [&str; 2] = ["### Правила", "### Правила проекта"];
 const SNAPSHOT_SECTION: &str = "### Последнее известное состояние";
 
 /// Токены классов строк текста ([`class`]): строка — в класс своего раздела `### …` или по
@@ -876,7 +881,7 @@ pub fn classify(text: &str, count: &dyn Fn(&str) -> usize) -> BTreeMap<String, u
                 section = Some(class::IDEAS);
             } else if t.starts_with(SNAPSHOT_SECTION) {
                 section = Some(class::SNAPSHOT);
-            } else if t.starts_with(RULES_SECTION) {
+            } else if RULES_SECTIONS.contains(&t.trim_end()) {
                 section = Some(class::RULES);
             }
         }
@@ -4268,7 +4273,8 @@ queries = ["c"]
     }
 
     /// Задача 8c: раздел `### Правила` — класс `rules`; строки словаря и карты кода под ним —
-    /// `journal`; вычитается только у `session_start` и `recovery`.
+    /// `journal`; вычитается только у `session_start` и `recovery`. M9.1: раздел
+    /// `### Правила проекта` — тот же класс.
     #[test]
     fn rules_class_only_in_digest_and_recovery() {
         let text = "### Задачи\nZeroAIMemory: [in_progress] t — k:1\n\n### Правила\na/b n:1\n  текст \
@@ -4302,6 +4308,27 @@ queries = ["c"]
             words("### Правила\na/b n:1\n  ## подзаголовок правила\n  текст")
         );
         assert_eq!(c2.len(), 1, "{c2:?}");
+        // M9.1, правила проекта §6.3: раздел `### Правила проекта` (со строкой пояснения) — тот же
+        // класс и резерв; другой заголовок, начинающийся с «### Правила», — не правила
+        let t3 = "### Правила\na/b n:1\n  текст\n\n### Правила проекта\nУточняют общие правила; при \
+                  противоречии действует правило проекта.\nслои n:2\n  текст проекта\n\n### Правила \
+                  и прочее\nx y z\n";
+        let c3 = classify(t3, &words);
+        assert_eq!(
+            c3[class::RULES],
+            words(
+                "### Правила\na/b n:1\n  текст\n### Правила проекта\nУточняют общие правила; при \
+                 противоречии действует правило проекта.\nслои n:2\n  текст проекта"
+            )
+        );
+        assert_eq!(c3.len(), 1, "{c3:?}");
+        let s3 = StepRun {
+            label: label::SESSION_START.into(),
+            tokens: words(t3),
+            classes: c3,
+            ..StepRun::default()
+        };
+        assert_eq!(step_tokens(&s3, &ex), words("### Правила и прочее\nx y z"));
     }
 
     /// Ревью 8c, п. 12: каталоги сессий оставляются только при непустом значении, кроме «0».

@@ -774,7 +774,9 @@ mod tests {
         use std::io::{Error, ErrorKind};
         let ok = no_answer(Ok((200, br#"{"zam":"proxy","pid":1}"#.to_vec())), 7811);
         assert_eq!(ok.unwrap()["pid"], 1);
-        let cases: [(std::io::Result<(u16, Vec<u8>)>, &str); 7] = [
+        /// Ответ `/_zam/status`: код и тело или сбой соединения.
+        type Reply = std::io::Result<(u16, Vec<u8>)>;
+        let cases: [(Reply, &str); 7] = [
             (Ok((200, b"not json".to_vec())), "ответ не разобран"),
             (
                 Ok((200, br#"{"zam":"other"}"#.to_vec())),
