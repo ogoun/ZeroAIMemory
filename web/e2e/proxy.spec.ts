@@ -240,23 +240,30 @@ test('proxy_hidden_without_feature', async ({ page }) => {
   await withoutFeature(page);
   // признаки сервера пришли — иначе отсутствие кнопки ничего не доказывает. Запросов `/health` на
   // странице два: версия в шапке (`Shell`) и признаки (`features.svelte.ts`) — ждать оба ответа
-  // целиком, а не первый из них
-  const health: Promise<Error | null>[] = [];
+  // целиком, а не первый из них; сбой загрузки или ответ не 2xx — признаков нет, проверка пустая
+  const health: Promise<string | null>[] = [];
   page.on('response', (r) => {
-    if (new URL(r.url()).pathname.endsWith('/api/v1/health')) health.push(r.finished());
+    if (new URL(r.url()).pathname.endsWith('/api/v1/health'))
+      health.push(r.finished().then((e) => (e ? e.message : r.ok() ? null : `HTTP ${r.status()}`)));
   });
   await page.goto(`${base()}#/admin/solutions`);
   await expect.poll(() => health.length).toBeGreaterThanOrEqual(2);
-  await Promise.all(health);
+  expect((await Promise.all(health)).filter((e) => e !== null)).toEqual([]);
   await expect(page.getByRole('heading', { level: 2, name: 'Решения' })).toBeVisible();
   await expect(page.locator('tr[data-solution]').first()).toBeVisible();
   await expect(page.getByRole('button', { name: 'Контекст агентов' })).toHaveCount(0);
+  // «Настройки» и «Подключение агента» спрашивают признаки своим `/health`: опора — элемент того же
+  // ответа, что и блок посредника (на сервере e2e признак есть), а не от признаков не зависящий
   await page.goto(`${base()}#/admin/settings`);
   await expect(page.getByRole('checkbox', { name: /Агенты могут писать в Rules/ })).toBeVisible();
+  // `preprocess_server_default` — `preServerOk`, тем же ответом, что `proxyOk`
+  await expect(page.getByRole('checkbox', { name: /Справка локальной модели у пользователей по умолчанию/ })).toBeVisible();
   await expect(page.getByRole('checkbox', { name: /Посредник памяти/ })).toHaveCount(0);
   await page.goto(`${base()}#/agent-setup`);
   await expect(page.getByRole('heading', { level: 2, name: 'Подключение агента' })).toBeVisible();
   await expect(page.getByRole('heading', { level: 2, name: 'Справка локальной модели' })).toBeVisible();
+  // `agent_setup_migrate` — `migrateOk`, тем же ответом, что `proxyOk`
+  await expect(page.getByLabel('Подключить с переносом данных')).toBeEnabled();
   await expect(page.getByRole('region', { name: 'Посредник памяти', exact: true })).toHaveCount(0);
   await page.goto(`${base()}#/sessions`);
   await expect(page.getByRole('region', { name: 'Без сессии' })).toBeVisible();
