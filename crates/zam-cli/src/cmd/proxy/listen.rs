@@ -56,6 +56,7 @@ use super::settings;
 use super::tap::{self, ProtoTap};
 use super::upstream::{self, NullTap};
 use crate::client::{CliError, EXIT_CONFIG, EXIT_CONFLICT};
+use crate::cmd::hook::procs;
 
 /// Наибольшее число открытых соединений (§10.1).
 pub const MAX_CONN: usize = 256;
@@ -514,12 +515,16 @@ pub fn serve(opts: ServeOpts) -> Result<(), CliError> {
     let h = start(opts)?;
     let sh = Arc::clone(&h.shared);
     let port = h.addr().port();
+    // время создания — по нему остановка узнаёт свой процесс (решение контроллера M9.1)
+    let created = |pid: u32| procs::probe(pid).and_then(|p| p.started_at);
     let run = RunInfo {
         serve_pid: std::process::id(),
         supervisor_pid,
         port,
         version: VERSION.to_string(),
         started_at: sh.started_at.clone(),
+        serve_created: created(std::process::id()),
+        supervisor_created: supervisor_pid.and_then(created),
     };
     if let Err(e) = write_run(&sh.paths, &run) {
         log(&sh.paths, &format!("run.json не записан: {e}"));

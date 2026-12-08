@@ -5,7 +5,8 @@
 //!   `~/.zeroaimemory/proxy/key`; на Unix права `0600`, на Windows — ACL профиля по умолчанию.
 //!   Ключ сравнивается за постоянное время ([`key_matches`]).
 //! - `run.json` ([`RunInfo`]) пишет `serve` после захвата порта; читают надзиратель и
-//!   `zam proxy status` (задачи 10, 11).
+//!   `zam proxy status` (задачи 10, 11). Время создания `serve` и надзирателя — в нём же: по нему
+//!   остановка узнаёт свой процесс, pid мог достаться другому (решение контроллера M9.1).
 //! - Управляющие пути ([`route`]) — только с заголовком `X-Zam-Proxy-Key`: без него или с чужим
 //!   ключом — 403 на любой путь `/_zam/…`. `GET /_zam/health` — `{"zam":"proxy","version","pid"}`,
 //!   `GET /_zam/status` — счётчики [`Stats`] и объект `record` потока записи
@@ -35,7 +36,8 @@ const RUN_MAX: u64 = 64 * 1024;
 /// Срок ожидания ключа, который создаёт другой процесс по запасному пути [`ensure_key`].
 const KEY_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// `run.json`: процесс `serve`, его надзиратель, порт, версия, время запуска (RFC 3339 UTC).
+/// `run.json`: процесс `serve`, его надзиратель, порт, версия, время запуска (RFC 3339 UTC) и
+/// время создания процессов.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunInfo {
     pub serve_pid: u32,
@@ -43,6 +45,12 @@ pub struct RunInfo {
     pub port: u16,
     pub version: String,
     pub started_at: String,
+    /// Время создания процесса `serve`, мс от эпохи (`procs::probe`); не прочиталось — нет.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serve_created: Option<u64>,
+    /// Время создания надзирателя, мс от эпохи; не прочиталось — нет.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supervisor_created: Option<u64>,
 }
 
 /// Записать `run.json` атомарно (временный файл рядом и `rename`; каталог создаётся).
@@ -479,8 +487,18 @@ mod tests {
             port: 7811,
             version: VERSION.to_string(),
             started_at: "2026-12-07T00:00:00Z".to_string(),
+            serve_created: Some(1_796_515_200_123),
+            supervisor_created: None,
         };
         write_run(&p, &r).unwrap();
         assert_eq!(read_run(&p), Some(r));
+        // запись без времени создания (прежний формат) — читается, поля пусты
+        std::fs::write(
+            p.run_json(),
+            r#"{"serve_pid":1,"supervisor_pid":null,"port":7811,"version":"x","started_at":"y"}"#,
+        )
+        .unwrap();
+        let old = read_run(&p).unwrap();
+        assert_eq!((old.serve_created, old.supervisor_created), (None, None));
     }
 }

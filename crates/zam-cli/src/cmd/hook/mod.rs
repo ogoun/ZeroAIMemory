@@ -1221,10 +1221,25 @@ fn handle(kind: Kind, agent: Agent, started: Instant, raw: &input::Raw) -> (Outp
     let home = super::home_dir();
     // хуки, общие для всех проектов пользователя (Kimi Code): проект без памяти — тишина без
     // сети, кэша и журнала (M8)
-    if agent.global_hooks() && !has_memory(&cwd, &home) {
-        return (Output::Empty, None);
+    let outside = agent.global_hooks() && !has_memory(&cwd, &home);
+    // посредник памяти (M9.1 §9.3, §9.4): проверка надзирателя и аварийный возврат — у
+    // `session-start` и `prompt`, до работы хука, без сети; и вне проектов памяти — посредник
+    // общий для всех проектов (решение контроллера M9.1). Вне проектов вывод `session-start` Kimi
+    // не доходит (очереди сессии нет) — заметку покажет следующий хук
+    let proxy_note = if matches!(kind, Kind::SessionStart | Kind::Prompt) {
+        proxy::ensure(&home, !(outside && kind == Kind::SessionStart))
+    } else {
+        None
+    };
+    if outside {
+        let out = match &proxy_note {
+            Some(note) => proxy::with_note(agent, &inp.event, Output::Empty, note),
+            None => Output::Empty,
+        };
+        return (out, None);
     }
     let mut env = Env::new(kind, agent, started, cwd, home);
+    env.proxy_note = proxy_note;
     // действующий бюджет (M8.7 §2.2): таблица и срок хука у агента; `session-start` закрепляет
     // сроки за сессией
     let t = agent_timeout::resolve(&env, &inp);
@@ -1236,11 +1251,6 @@ fn handle(kind: Kind, agent: Agent, started: Instant, raw: &input::Raw) -> (Outp
     // Kimi Code ≥ порога (M8.10 §4.3): `session-start` сверяет версию Kimi (проба — только при
     // смене бинарника), `post-tool` читает кэш версии
     env.inject = kimi_version::decide(&env, inp.session_id.as_deref());
-    // посредник памяти (M9.1 §9.3, §9.4): проверка надзирателя и аварийный возврат — у
-    // `session-start` и `prompt`, до работы хука, без сети
-    if matches!(kind, Kind::SessionStart | Kind::Prompt) {
-        env.proxy_note = proxy::ensure(&env.home);
-    }
     let settings = env.settings();
     let out = match kind {
         Kind::SessionStart => session_start::run(&env, &inp, &settings),

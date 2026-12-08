@@ -611,3 +611,30 @@ fn memory_tool_aliases() {
     let help = big_stack(|| Cli::command().render_help().to_string());
     assert!(!help.contains("memory_log"), "{help}");
 }
+
+/// Решение контроллера M9.1 (§9.4): аварийный возврат посредника — только перед командой
+/// человека; хуки, `mcp`, `proxy serve`, `proxy run` и фоновые режимы его не делают.
+#[test]
+fn emergency_return_only_for_human_commands() {
+    let human = |args: &[&str]| human_command(&parse(args).unwrap().cmd);
+    for args in [
+        &["status"][..],
+        &["proxy", "enable", "claude"],
+        &["proxy", "disable"],
+        &["update", "--check"],
+        &["code", "sync"],
+    ] {
+        assert!(human(args), "{args:?}");
+    }
+    for args in [
+        &["hook", "prompt"][..],
+        &["mcp"],
+        &["proxy", "serve"],
+        &["proxy", "run"],
+        &["proxy", "run", "--background"],
+        &["update", "--background"],
+        &["code", "sync", "--background"],
+    ] {
+        assert!(!human(args), "{args:?}");
+    }
+}

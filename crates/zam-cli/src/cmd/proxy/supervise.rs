@@ -29,26 +29,44 @@
 //!   выход с кодом 1. `serve`, проработавший [`FAIL_WINDOW`], обнуляет счёт и паузы. Причина —
 //!   понятная человеку строка без секретов: код 1 `serve` различается по тексту stderr
 //!   ([`reason_of`]: порт занят, ключ, блокировка, настройки), сам текст в `failed.json` не
-//!   попадает.
-//! - **Аварийный возврат** ([`handle_failed`], §9.4): `failed.json` переименовывается в
-//!   `failed.handled.json` (кто переименовал — тот и возвращает: два хука сразу не сообщат
-//!   дважды **[решение исполнителя M9.1]**), агенты — на прямой путь (`agents::disable_locked`
-//!   под `agents.lock`, решение контроллера M9.1), автозапуск снимается. Хук ждёт `agents.lock`
-//!   не дольше [`HOOK_LOCK_WAIT`] (200 мс), команда — до 10 с; не взят — `failed.json` не
-//!   тронут, возврат повторит следующий хук или команда (решение контроллера M9.1).
-//! - **Включение** ([`bring_up`], решение контроллера M9.1): автозапуск ([`super::autostart`]) и
-//!   надзиратель — отсоединённо ([`start_detached`]; служба systemd уже запущена `enable --now` —
-//!   без второго **[решение исполнителя M9.1]**), до [`START_WAIT`] (2 с) ожидания
-//!   `/_zam/health`; не поднялся — предупреждение, агенты остаются включёнными (поднимут хуки).
-//!   Отсоединённый надзиратель на Windows выходит из job object агента
-//!   (`CREATE_BREAKAWAY_FROM_JOB`; job не разрешает — запуск без флага, решение контроллера M9.1).
+//!   попадает. С `failed.json` надзиратель не запускается (код 1): цикл «запуск → неудачи →
+//!   возврат» заново не идёт, пока человек не включит посредник снова ([`bring_up`] снимает
+//!   отметку).
+//! - **Аварийный возврат** ([`handle_failed`], §9.4) — под `agents.lock` (решение контроллера
+//!   M9.1): `failed.json` перечитывается (возврат уже сделал другой процесс — ничего), агенты —
+//!   на прямой путь (`agents::disable_locked`), итог — [`Fallback`]: кто возвращён и кого
+//!   вернуть не удалось. Возвращены все — `failed.json` переименовывается в
+//!   `failed.handled.json` с отметкой `noted` (заметка показана человеку); нет — `failed.json`
+//!   остаётся, возврат повторит следующий хук или команда, заметка называет тех и других
+//!   (решение контроллера M9.1). Автозапуск снимается. Хук ждёт `agents.lock` не дольше
+//!   [`HOOK_LOCK_WAIT`] (200 мс), команда — до 10 с; не взят — `failed.json` не тронут.
+//! - **Заметка о возврате** (решение контроллера M9.1): хук показывает её сразу (`noted: true`);
+//!   команда человека — строкой в stderr, и `noted: true`, только если stderr — терминал. Иначе
+//!   `noted: false`: заметку один раз покажет ближайший хук или команда в терминале
+//!   ([`take_note`]).
+//! - **Включение** ([`bring_up`], решение контроллера M9.1): аварийная отметка снимается
+//!   (`failed.json`, отложенная заметка), автозапуск ([`super::autostart`]) и надзиратель —
+//!   отсоединённо ([`start_detached`]; служба systemd уже запущена `enable --now` — без второго
+//!   **[решение исполнителя M9.1]**), до [`START_WAIT`] (2 с) ожидания `/_zam/health`; не
+//!   поднялся — предупреждение, агенты остаются включёнными (поднимут хуки). Отсоединённый
+//!   надзиратель на Windows выходит из job object агента (`CREATE_BREAKAWAY_FROM_JOB`; job не
+//!   разрешает — запуск без флага, решение контроллера M9.1).
 //! - **Остановка** ([`stop_running`], общая с `zam proxy stop`): надзиратель по pid из `run.json`
 //!   завершается (иначе после `drained` он поднял бы новый `serve`), затем `serve` закрывает
-//!   приём по `/_zam/drain` и выходит сам, дообслужив потоки. Завершается только процесс, чьё
-//!   имя — имя этого `zam` ([`procs::probe`]): pid мог достаться другому процессу.
-//! - **Тесты** (отладочная сборка и фича `test-hooks`): `ZAM_TEST_PROXY_FAST=1` делит паузы,
-//!   срок проверки и окно неудач на 20 ([`FAST_DIV`]; срок `ready` — нет); `ZAM_TEST_PROXY_RUN=0`
-//!   — хуки и включение надзирателя не запускают, а хуки и команды не делают аварийного возврата
+//!   приём по `/_zam/drain` и выходит сам, дообслужив потоки. Процесс уже вышел (служба systemd
+//!   остановлена `disable --now`) — остановлен, без предупреждения.
+//! - **Свой процесс** ([`own`], решение контроллера M9.1): pid в `run.json` устаревает (надзиратель
+//!   погиб с job агента, перезагрузка) и может достаться `zam mcp`, хуку или `zam update`. Процесс
+//!   из `run.json` трогается (завершение, `/_zam/drain`, приём под надзор) только при совпадении:
+//!   имя — имя этого `zam` или его отложенной копии `zam update` (`zam.old`, `zam.old-N`: на
+//!   Windows работающий `zam.exe` переименован), время создания — записанное в `run.json`
+//!   (`serve_created`, `supervisor_created`, допуск [`CREATED_SLACK_MS`]); без записи — по
+//!   `started_at`: надзиратель создан не позже, `serve` — не раньше чем за [`READY_WAIT`] до него.
+//!   Не совпало — процесс не трогается, одна строка в журнал.
+//! - **Тесты** (отладочная сборка и фича `test-hooks`): `ZAM_TEST_PROXY_FAST=1` делит паузы и
+//!   срок проверки на 20 ([`FAST_DIV`]); срок `ready` и окно неудач — нет (решение контроллера
+//!   M9.1: пять неудач под нагрузкой не всегда укладываются в 6 с). `ZAM_TEST_PROXY_RUN=0` — хуки
+//!   и включение надзирателя не запускают, а хуки и команды не делают аварийного возврата
 //!   (`tests/common` ставит его всем тестам, кроме тестов надзора: тест без подмены домашнего
 //!   каталога не тронет агентов владельца) **[решение исполнителя M9.1]**.
 use std::collections::VecDeque;
@@ -70,8 +88,9 @@ use super::control::{self, KEY_HEADER, RunInfo, read_run, write_run};
 use super::log::log;
 use super::paths::{ProxyPaths, try_lock_file};
 use crate::client::{CliError, EXIT_CONFIG, EXIT_CONFLICT};
+use crate::cmd::hook::Agent;
 use crate::cmd::hook::cache::{now_rfc3339, write_atomic};
-use crate::cmd::hook::procs;
+use crate::cmd::hook::procs::{self, ProcInfo};
 
 /// Срок строки `ready` нового `serve`.
 pub const READY_WAIT: Duration = Duration::from_secs(5);
@@ -114,6 +133,9 @@ const FAILED_MAX: u64 = 64 * 1024;
 const REASON_MAX: usize = 300;
 /// Предел читаемого ответа `/_zam/*`, байт.
 const REPLY_MAX: usize = 64 * 1024;
+/// Допуск сверки времени создания процесса с `run.json`, мс: на Linux оно считается от `btime`
+/// с точностью до секунды.
+pub const CREATED_SLACK_MS: u64 = 1_500;
 
 /// Текст заметки человеку после аварийного возврата (§9.4).
 pub fn failed_note(reason: &str) -> String {
@@ -123,11 +145,55 @@ pub fn failed_note(reason: &str) -> String {
     )
 }
 
-/// `failed.json`: причина и время (RFC 3339 UTC).
+/// `failed.json`: причина и время (RFC 3339 UTC); `failed.handled.json` — они же и отметка
+/// заметки.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Failed {
     pub reason: String,
     pub at: String,
+    /// Только `failed.handled.json` (решение контроллера M9.1): заметка о возврате показана
+    /// человеку; `false` — возврат сделала команда без терминала, заметку покажет ближайший хук.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub noted: Option<bool>,
+}
+
+/// Итог аварийного возврата ([`handle_failed`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fallback {
+    /// Причина из `failed.json` (без управляющих символов).
+    pub reason: String,
+    /// Агенты, возвращённые на прямой путь этим вызовом.
+    pub returned: Vec<Agent>,
+    /// Агенты, которых вернуть не удалось: `failed.json` остаётся, возврат повторят следующий хук
+    /// или команда.
+    pub left: Vec<Agent>,
+}
+
+impl Fallback {
+    /// Заметка человеку (§9.4): возвращены все — [`failed_note`]; иначе — кто возвращён и кого
+    /// вернуть не удалось (решение контроллера M9.1).
+    pub fn note(&self) -> String {
+        if self.left.is_empty() {
+            return failed_note(&self.reason);
+        }
+        let names = |v: &[Agent]| {
+            v.iter()
+                .map(|a| agents::title(*a))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let back = if self.returned.is_empty() {
+            String::new()
+        } else {
+            format!("на прямой путь переключены: {}; ", names(&self.returned))
+        };
+        format!(
+            "Посредник памяти не запустился ({}); {back}не переключены: {} — повтор при \
+             следующем запуске zam; журнал: ~/.zeroaimemory/logs/proxy.log",
+            self.reason,
+            names(&self.left)
+        )
+    }
 }
 
 /// Тестовая подмена: `ZAM_TEST_PROXY_FAST=1` (отладочная сборка и фича `test-hooks`).
@@ -159,18 +225,132 @@ pub fn any_enabled(paths: &ProxyPaths) -> bool {
     read_agents(paths).is_ok_and(|f| f.agents.values().any(|a| a.enabled))
 }
 
-/// Процесс `pid` жив и это `zam` с тем же именем файла, что у этого процесса (pid мог достаться
-/// другому процессу).
-pub fn is_own_zam(pid: u32) -> bool {
-    let Some(me) = procs::own_exe().ok().as_deref().and_then(procs::exe_name) else {
-        return false;
-    };
-    procs::probe(pid).is_some_and(|p| p.name.as_deref() == Some(me.as_str()))
+/// Процесс из `run.json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    /// Надзиратель (`supervisor_pid`, `supervisor_created`).
+    Supervisor,
+    /// `serve` (`serve_pid`, `serve_created`).
+    Serve,
 }
 
-/// `run.json`, у которого `serve` жив ([`is_own_zam`]).
+/// Итог сверки процесса из `run.json` ([`own`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Owned {
+    /// Свой живой процесс.
+    Own,
+    /// Живого процесса с этим pid нет.
+    Gone,
+    /// pid у другого процесса или сверить нельзя — не трогать; причина — для журнала.
+    Foreign(String),
+}
+
+/// Имя exe без суффикса отложенной копии `zam update` (`zam.old`, `zam.old-3` → `zam`): на
+/// Windows работающий `zam.exe` переименован в `zam.old.exe` (решение контроллера M9.1).
+fn base_name(n: &str) -> &str {
+    match n.rsplit_once(".old") {
+        Some((head, tail))
+            if !head.is_empty()
+                && (tail.is_empty()
+                    || tail.strip_prefix('-').is_some_and(|d| {
+                        !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit())
+                    })) =>
+        {
+            head
+        }
+        _ => n,
+    }
+}
+
+/// Сверка процесса `p` (`None` — его нет) с записью `run.json` (модуль, решение контроллера
+/// M9.1): имя — имя этого `zam` `me` с точностью до отложенной копии ([`base_name`]); время
+/// создания — записанное (`created`, допуск [`CREATED_SLACK_MS`]), без записи — по времени записи
+/// `started` (секунды Unix, доли отброшены): надзиратель создан не позже, `serve` — не раньше чем
+/// за [`READY_WAIT`] до неё. Ничего из этого не прочиталось — сверить нельзя.
+fn judge(
+    p: Option<&ProcInfo>,
+    me: &str,
+    created: Option<u64>,
+    started: Option<i64>,
+    role: Role,
+) -> Owned {
+    let Some(p) = p else {
+        return Owned::Gone;
+    };
+    let Some(name) = p.name.as_deref() else {
+        return Owned::Foreign("имя процесса не читается".to_string());
+    };
+    if base_name(name) != base_name(me) {
+        return Owned::Foreign(format!("это процесс {name}"));
+    }
+    let Some(at) = p.started_at else {
+        return Owned::Foreign("время создания процесса не читается".to_string());
+    };
+    let ok = match (created, started.and_then(|s| u64::try_from(s).ok())) {
+        (Some(c), _) => at.abs_diff(c) <= CREATED_SLACK_MS,
+        (None, Some(s)) => {
+            let at_ms = s.saturating_mul(1000);
+            let latest = at_ms + 1000 + CREATED_SLACK_MS;
+            let earliest = at_ms.saturating_sub(READY_WAIT.as_millis() as u64 + CREATED_SLACK_MS);
+            match role {
+                Role::Supervisor => at <= latest,
+                Role::Serve => (earliest..=latest).contains(&at),
+            }
+        }
+        (None, None) => {
+            return Owned::Foreign("в run.json нет времени создания и записи".to_string());
+        }
+    };
+    if ok {
+        Owned::Own
+    } else {
+        Owned::Foreign("время создания не совпадает с run.json".to_string())
+    }
+}
+
+/// Процесс `role` из `run.json` `run` — свой (модуль; [`judge`] с именем этого `zam`).
+pub fn own(run: &RunInfo, role: Role) -> Owned {
+    let (pid, created) = match role {
+        Role::Supervisor => match run.supervisor_pid {
+            Some(p) => (p, run.supervisor_created),
+            None => return Owned::Gone,
+        },
+        Role::Serve => (run.serve_pid, run.serve_created),
+    };
+    let Some(me) = procs::own_exe().ok().as_deref().and_then(procs::exe_name) else {
+        return Owned::Foreign("путь к этому zam неизвестен".to_string());
+    };
+    let started = zam_core::time::unix_secs(&run.started_at);
+    judge(procs::probe(pid).as_ref(), &me, created, started, role)
+}
+
+/// Строка журнала о процессе из `run.json`, который не тронут ([`Owned::Foreign`]).
+fn untouched(paths: &ProxyPaths, what: &str, pid: u32, why: &str) {
+    log(
+        paths,
+        &format!("{what} pid {pid} из run.json не тронут: {why}"),
+    );
+}
+
+/// `run.json`, у которого `serve` — свой живой процесс ([`own`]).
 pub fn live_run(paths: &ProxyPaths) -> Option<RunInfo> {
-    read_run(paths).filter(|r| is_own_zam(r.serve_pid))
+    read_run(paths).filter(|r| own(r, Role::Serve) == Owned::Own)
+}
+
+/// Время создания этого процесса, мс от эпохи ([`procs::probe`]).
+fn own_created() -> Option<u64> {
+    procs::probe(std::process::id()).and_then(|p| p.started_at)
+}
+
+/// Включённые агенты в `agents.json`; не читается — `None`.
+fn enabled_agents(paths: &ProxyPaths) -> Option<Vec<Agent>> {
+    let f = read_agents(paths).ok()?;
+    Some(
+        agents::ALL
+            .into_iter()
+            .filter(|a| f.agents.get(a.name()).is_some_and(|e| e.enabled))
+            .collect(),
+    )
 }
 
 /// Блокировка `path` с ожиданием до `wait` (`ZERO` — без ожидания).
@@ -234,6 +414,7 @@ pub fn run_supervisor(home: &Path, background: bool) -> Result<(), CliError> {
         home: home.to_path_buf(),
         exe,
         me,
+        created: own_created(),
         background,
         fails: VecDeque::new(),
         streak: 0,
@@ -281,6 +462,8 @@ struct Supervisor {
     home: PathBuf,
     exe: PathBuf,
     me: u32,
+    /// Время создания надзирателя (`run.json` после приёма `serve` под надзор).
+    created: Option<u64>,
     background: bool,
     /// Время неудач в окне [`FAIL_WINDOW`].
     fails: VecDeque<Instant>,
@@ -321,7 +504,8 @@ impl Supervisor {
     /// иначе — пауза по ряду [`PAUSES`].
     fn note_failure(&mut self, reason: &str) -> Option<CliError> {
         let now = Instant::now();
-        let window = scaled(FAIL_WINDOW);
+        // окно — без тестового делителя (решение контроллера M9.1, модуль)
+        let window = FAIL_WINDOW;
         while self
             .fails
             .front()
@@ -335,11 +519,9 @@ impl Supervisor {
             let f = Failed {
                 reason: clean_reason(reason),
                 at: now_rfc3339(),
+                noted: None,
             };
-            let written = serde_json::to_vec_pretty(&f)
-                .map_err(std::io::Error::other)
-                .and_then(|b| write_atomic(&self.paths.failed(), &b));
-            if let Err(e) = written {
+            if let Err(e) = write_state(&self.paths.failed(), &f) {
                 log(&self.paths, &format!("failed.json не записан: {e}"));
             }
             if let Err(e) = autostart::uninstall() {
@@ -488,9 +670,7 @@ impl Supervisor {
                 return exit_of(&mut s, st, &self.home);
             }
             // проработал окно — счёт неудач и паузы с начала
-            if s.started.elapsed() >= scaled(FAIL_WINDOW)
-                && (self.streak > 0 || !self.fails.is_empty())
-            {
+            if s.started.elapsed() >= FAIL_WINDOW && (self.streak > 0 || !self.fails.is_empty()) {
                 self.streak = 0;
                 self.fails.clear();
             }
@@ -524,13 +704,23 @@ impl Supervisor {
         self.key().is_some_and(|k| health(port, &k))
     }
 
-    /// Код 4: `serve.lock` занят. Живой `serve` из `run.json` принимается под надзор до выхода
-    /// или закрытия приёма (`serve.lock` свободен); нет живого — неудача (см. модуль).
+    /// Код 4: `serve.lock` занят. Живой свой `serve` из `run.json` ([`own`]) принимается под
+    /// надзор до выхода или закрытия приёма (`serve.lock` свободен); нет такого — неудача (см.
+    /// модуль).
     fn adopt(&mut self) -> Exit {
-        let Some(mut run) = live_run(&self.paths) else {
-            return Exit::Failed("serve.lock занят процессом, которого нет в run.json".to_string());
+        let foreign = || Exit::Failed("serve.lock занят процессом, которого нет в run.json".into());
+        let Some(mut run) = read_run(&self.paths) else {
+            return foreign();
         };
         let pid = run.serve_pid;
+        match own(&run, Role::Serve) {
+            Owned::Own => {}
+            Owned::Gone => return foreign(),
+            Owned::Foreign(why) => {
+                untouched(&self.paths, "serve", pid, &why);
+                return foreign();
+            }
+        }
         log(
             &self.paths,
             &format!(
@@ -539,6 +729,7 @@ impl Supervisor {
             ),
         );
         run.supervisor_pid = Some(self.me);
+        run.supervisor_created = self.created;
         if let Err(e) = write_run(&self.paths, &run) {
             log(&self.paths, &format!("run.json не записан: {e}"));
         }
@@ -562,7 +753,8 @@ impl Supervisor {
                     ));
                 }
             }
-            if !is_own_zam(pid) {
+            // процесс вышел (pid мог достаться другому) — новый `serve`
+            if own(&run, Role::Serve) != Owned::Own {
                 return Exit::Drained;
             }
             if Instant::now() >= next {
@@ -573,8 +765,15 @@ impl Supervisor {
                     misses + 1
                 };
                 if misses >= HEALTH_MISSES {
-                    if let Err(e) = procs::terminate(pid) {
-                        log(&self.paths, &format!("serve pid {pid} не завершён: {e}"));
+                    // сверка — прямо перед завершением (решение контроллера M9.1)
+                    match own(&run, Role::Serve) {
+                        Owned::Own => {
+                            if let Err(e) = procs::terminate(pid) {
+                                log(&self.paths, &format!("serve pid {pid} не завершён: {e}"));
+                            }
+                        }
+                        Owned::Gone => {}
+                        Owned::Foreign(why) => untouched(&self.paths, "serve", pid, &why),
                     }
                     return Exit::Failed(
                         "посредник перестал отвечать на проверку /_zam/health".to_string(),
@@ -670,31 +869,46 @@ fn clean_reason(r: &str) -> String {
     }
 }
 
-/// `failed.json`; нет файла — `None`; не разбирается — причина «не записана».
-pub fn read_failed(paths: &ProxyPaths) -> Option<Failed> {
-    let path = paths.failed();
+/// `failed.json` или `failed.handled.json` по пути `path`; нет файла — `None`; не разбирается —
+/// причина «не записана», отметки заметки нет.
+fn read_state(path: &Path) -> Option<Failed> {
     if !path.exists() {
         return None;
     }
-    let text = zam_core::fsx::read_small_text(&path, FAILED_MAX).unwrap_or_default();
+    let text = zam_core::fsx::read_small_text(path, FAILED_MAX).unwrap_or_default();
     Some(
         serde_json::from_str::<Failed>(&text).unwrap_or_else(|_| Failed {
             reason: String::new(),
             at: String::new(),
+            noted: None,
         }),
     )
 }
 
-/// Аварийный возврат (§9.4, решение контроллера M9.1): есть `failed.json` — под `agents.lock` он
-/// переименовывается в `failed.handled.json`, агенты возвращаются на прямой путь
-/// (`agents::disable_locked` с причиной), затем снимается автозапуск; итог — причина. Файла нет
-/// или его уже переименовал другой процесс — `None`. `agents.lock` не взят за `wait` (хук —
-/// [`HOOK_LOCK_WAIT`], команда — `agents::files::LOCK_WAIT`) — `None`, `failed.json` не тронут:
-/// возврат повторит следующий хук или команда (решение контроллера M9.1). Сбои — в журнал
-/// посредника.
-pub fn handle_failed(home: &Path, wait: Duration) -> Option<String> {
+/// Записать `failed.json` или `failed.handled.json` атомарно.
+fn write_state(path: &Path, f: &Failed) -> std::io::Result<()> {
+    let mut bytes = serde_json::to_vec_pretty(f).map_err(std::io::Error::other)?;
+    bytes.push(b'\n');
+    write_atomic(path, &bytes)
+}
+
+/// `failed.json`; нет файла — `None`; не разбирается — причина «не записана».
+pub fn read_failed(paths: &ProxyPaths) -> Option<Failed> {
+    read_state(&paths.failed())
+}
+
+/// Аварийный возврат (§9.4, модуль): есть `failed.json` — под `agents.lock` он перечитывается,
+/// агенты возвращаются на прямой путь (`agents::disable_locked` с причиной). Возвращены все —
+/// `failed.json` переименовывается в `failed.handled.json` с отметкой `noted` (заметка показана
+/// человеку; `false` — её покажет [`take_note`]); нет — `failed.json` остаётся (решение
+/// контроллера M9.1). Автозапуск снимается, когда кто-то возвращён или возврат довершён (не на
+/// каждой попытке хука). Итог — [`Fallback`]. Файла нет или возврат уже довершил другой процесс
+/// — `None`. `agents.lock` не взят за `wait` (хук — [`HOOK_LOCK_WAIT`], команда —
+/// `agents::files::LOCK_WAIT`) — `None`, `failed.json` не тронут: возврат повторит следующий хук
+/// или команда (решение контроллера M9.1). Сбои — в журнал посредника.
+pub fn handle_failed(home: &Path, wait: Duration, noted: bool) -> Option<Fallback> {
     let paths = ProxyPaths::new(home);
-    let f = read_failed(&paths)?;
+    read_failed(&paths)?;
     let lock = match agents::files::lock_within(&paths, wait) {
         Ok(Some(l)) => l,
         Ok(None) => {
@@ -719,33 +933,116 @@ pub fn handle_failed(home: &Path, wait: Duration) -> Option<String> {
             return None;
         }
     };
-    // кто переименовал — тот и возвращает (два хука сразу не сообщат дважды)
-    if let Err(e) = zam_core::fsx::rename_over(&paths.failed(), &paths.failed_handled()) {
-        if e.kind() != std::io::ErrorKind::NotFound {
-            log(&paths, &format!("failed.json не переименован: {e}"));
-        }
-        return None;
-    }
+    // под блокировкой — заново: возврат мог довершить другой процесс (два хука сразу не сообщат
+    // дважды)
+    let f = read_failed(&paths)?;
     let reason = clean_reason(&f.reason);
+    let before = enabled_agents(&paths);
     let done = agents::disable_locked(home, &agents::ALL, Some(&reason));
-    drop(lock);
-    match done {
-        Ok(_) => log(
-            &paths,
-            &format!("аварийный возврат: агенты на прямом пути ({reason})"),
-        ),
-        Err(e) => log(
+    // кто остался включённым — того вернуть не удалось; `agents.json` не читается — никто
+    let left = enabled_agents(&paths)
+        .or_else(|| before.clone())
+        .unwrap_or_else(|| agents::ALL.to_vec());
+    let returned: Vec<Agent> = before
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|a| !left.contains(a))
+        .collect();
+    let fb = Fallback {
+        reason,
+        returned,
+        left,
+    };
+    if let Err(e) = &done {
+        log(
             &paths,
             &format!(
-                "аварийный возврат ({reason}): не все агенты возвращены — {}",
+                "аварийный возврат ({}): не все агенты возвращены — {}",
+                fb.reason,
                 e.msg.replace('\n', "; ")
             ),
-        ),
+        );
     }
-    if let Err(e) = autostart::uninstall() {
+    if fb.left.is_empty() {
+        // возвращены все — отметка «возврат сделан» с отметкой заметки
+        match zam_core::fsx::rename_over(&paths.failed(), &paths.failed_handled()) {
+            Ok(()) => {
+                let handled = Failed {
+                    noted: Some(noted),
+                    ..f
+                };
+                if let Err(e) = write_state(&paths.failed_handled(), &handled) {
+                    log(&paths, &format!("failed.handled.json не записан: {e}"));
+                }
+                log(
+                    &paths,
+                    &format!("аварийный возврат: агенты на прямом пути ({})", fb.reason),
+                );
+            }
+            Err(e) => log(&paths, &format!("failed.json не переименован: {e}")),
+        }
+    } else {
+        log(
+            &paths,
+            &format!(
+                "аварийный возврат ({}): не переключены — {}; failed.json оставлен, возврат \
+                 повторит следующий хук или команда",
+                fb.reason,
+                fb.left
+                    .iter()
+                    .map(|a| agents::title(*a))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        );
+    }
+    drop(lock);
+    if (fb.left.is_empty() || !fb.returned.is_empty())
+        && let Err(e) = autostart::uninstall()
+    {
         log(&paths, &format!("автозапуск не снят: {}", e.msg));
     }
-    Some(reason)
+    Some(fb)
+}
+
+/// Отложенная заметка о возврате (модуль, решение контроллера M9.1): `failed.handled.json` с
+/// `noted: false` — возврат сделала команда без терминала. Под `agents.lock` (ожидание до `wait`)
+/// отметка ставится в `noted: true`, итог — текст заметки: её показывают один раз. Заметки нет
+/// или блокировка не взята — `None` (покажет следующий). Отметка не записалась — строка в журнал,
+/// заметка всё равно показывается.
+pub fn take_note(home: &Path, wait: Duration) -> Option<String> {
+    let paths = ProxyPaths::new(home);
+    let pending = || read_state(&paths.failed_handled()).filter(|f| f.noted == Some(false));
+    pending()?;
+    let lock = agents::files::lock_within(&paths, wait).ok().flatten()?;
+    let mut f = pending()?;
+    f.noted = Some(true);
+    if let Err(e) = write_state(&paths.failed_handled(), &f) {
+        log(&paths, &format!("failed.handled.json не записан: {e}"));
+    }
+    drop(lock);
+    Some(failed_note(&clean_reason(&f.reason)))
+}
+
+/// Включение снимает аварийную отметку (решение контроллера M9.1): `failed.json` — иначе
+/// надзиратель не поднимется, а следующий хук снова вернул бы агентов (возврат не довершён);
+/// отложенная заметка — показанной (человек уже включает снова). Итог — строка-предупреждение
+/// или `None`.
+fn clear_failed(home: &Path) -> Option<String> {
+    let paths = ProxyPaths::new(home);
+    let warn = match std::fs::remove_file(paths.failed()) {
+        Ok(()) => {
+            log(&paths, "включение: аварийная отметка failed.json снята");
+            None
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => Some(format!(
+            "{WARN}аварийная отметка {} не снята: {e} — надзиратель не запустится",
+            paths.failed().display()
+        )),
+    };
+    let _ = take_note(home, agents::files::LOCK_WAIT);
+    warn
 }
 
 /// Запустить надзирателя отсоединённо, если его нет (§9.3): `run.lock` свободен — держится, пока
@@ -798,10 +1095,11 @@ pub fn wait_health(home: &Path, wait: Duration) -> Option<u16> {
     }
 }
 
-/// После включения агентов (решение контроллера M9.1): автозапуск, надзиратель и ожидание
-/// `/_zam/health` до [`START_WAIT`]; строки отчёта (предупреждения — с [`WARN`]).
+/// После включения агентов (решение контроллера M9.1): аварийная отметка снимается
+/// ([`clear_failed`]), автозапуск, надзиратель и ожидание `/_zam/health` до [`START_WAIT`]; строки
+/// отчёта (предупреждения — с [`WARN`]).
 pub fn bring_up(home: &Path) -> Vec<String> {
-    let mut lines = Vec::new();
+    let mut lines: Vec<String> = clear_failed(home).into_iter().collect();
     let auto = match procs::own_exe() {
         Ok(exe) => match autostart::install(&exe) {
             Ok(a) => {
@@ -862,20 +1160,31 @@ pub fn stop_running(home: &Path) -> Vec<String> {
         return Vec::new();
     };
     let mut lines = Vec::new();
-    // надзиратель — первым: иначе после `drained` он поднял бы новый `serve`
-    if let Some(pid) = run
-        .supervisor_pid
-        .filter(|p| *p != std::process::id() && is_own_zam(*p))
-    {
-        match procs::terminate(pid) {
-            Ok(()) => log(&paths, &format!("надзиратель pid {pid} остановлен")),
-            Err(e) => lines.push(format!(
-                "{WARN}надзиратель посредника (pid {pid}) не остановлен: {e}"
-            )),
+    // надзиратель — первым: иначе после `drained` он поднял бы новый `serve`; завершается только
+    // свой процесс (решение контроллера M9.1)
+    if let Some(pid) = run.supervisor_pid.filter(|p| *p != std::process::id()) {
+        match own(&run, Role::Supervisor) {
+            Owned::Own => match procs::terminate(pid) {
+                Ok(()) => log(&paths, &format!("надзиратель pid {pid} остановлен")),
+                // уже вышел сам (служба systemd остановлена `disable --now`) — остановлен
+                Err(_) if procs::probe(pid).is_none() => {
+                    log(&paths, &format!("надзиратель pid {pid} уже остановлен"));
+                }
+                Err(e) => lines.push(format!(
+                    "{WARN}надзиратель посредника (pid {pid}) не остановлен: {e}"
+                )),
+            },
+            Owned::Gone => {}
+            Owned::Foreign(why) => untouched(&paths, "надзиратель", pid, &why),
         }
     }
-    if !is_own_zam(run.serve_pid) {
-        return lines;
+    match own(&run, Role::Serve) {
+        Owned::Own => {}
+        Owned::Gone => return lines,
+        Owned::Foreign(why) => {
+            untouched(&paths, "serve", run.serve_pid, &why);
+            return lines;
+        }
     }
     match control::read_key(&paths) {
         Ok(Some(key)) => match control_request(run.port, &key, "POST", "/_zam/drain") {
@@ -1026,5 +1335,113 @@ mod tests {
         assert_eq!(clean_reason("a\nb\tc"), "a b c");
         assert_eq!(clean_reason("  "), "причина не записана");
         assert_eq!(clean_reason(&"я".repeat(500)).chars().count(), REASON_MAX);
+    }
+
+    /// Решение контроллера M9.1: отложенная копия `zam update` — тот же `zam`.
+    #[test]
+    fn base_name_strips_old_copy() {
+        assert_eq!(base_name("zam"), "zam");
+        assert_eq!(base_name("zam.old"), "zam");
+        assert_eq!(base_name("zam.old-3"), "zam");
+        assert_eq!(base_name("zam-1a2b.old"), "zam-1a2b");
+        assert_eq!(base_name("zam.older"), "zam.older");
+        assert_eq!(base_name("zam.old-x"), "zam.old-x");
+        assert_eq!(base_name("zam.old-"), "zam.old-");
+        assert_eq!(base_name(".old"), ".old");
+    }
+
+    /// Решение контроллера M9.1: процесс из `run.json` — свой только при совпадении имени (с
+    /// точностью до `zam.old`) и времени создания; без записи — по времени записи `run.json`;
+    /// сверить нельзя — не свой.
+    #[test]
+    fn judge_by_name_and_creation_time() {
+        let t0: u64 = 1_796_515_200_000;
+        let p = |name: Option<&str>, at: Option<u64>| ProcInfo {
+            pid: 42,
+            name: name.map(str::to_string),
+            started_at: at,
+            start_ticks: None,
+        };
+        let own = |pi: &ProcInfo, created: Option<u64>, started: Option<i64>, role: Role| {
+            judge(Some(pi), "zam", created, started, role)
+        };
+        let sec = |ms: u64| Some((ms / 1000) as i64);
+        assert_eq!(judge(None, "zam", Some(t0), None, Role::Serve), Owned::Gone);
+        let zam = p(Some("zam"), Some(t0));
+        assert_eq!(own(&zam, Some(t0), None, Role::Serve), Owned::Own);
+        assert_eq!(own(&zam, Some(t0 + 1_000), None, Role::Serve), Owned::Own);
+        assert!(matches!(
+            own(&zam, Some(t0 - 60_000), sec(t0), Role::Serve),
+            Owned::Foreign(_)
+        ));
+        // после `zam update` на Windows — `zam.old.exe`
+        let old = p(Some("zam.old"), Some(t0));
+        assert_eq!(own(&old, Some(t0), None, Role::Supervisor), Owned::Own);
+        // чужое имя, нечитаемое имя или время — не трогать
+        for other in [
+            p(Some("node"), Some(t0)),
+            p(None, Some(t0)),
+            p(Some("zam"), None),
+        ] {
+            assert!(
+                matches!(
+                    own(&other, Some(t0), sec(t0), Role::Serve),
+                    Owned::Foreign(_)
+                ),
+                "{other:?}"
+            );
+        }
+        // без записи времени создания — по `started_at`
+        let started = sec(t0 + 3_000);
+        assert_eq!(own(&zam, None, started, Role::Supervisor), Owned::Own);
+        assert_eq!(own(&zam, None, started, Role::Serve), Owned::Own);
+        let young = p(Some("zam"), Some(t0 + 60_000));
+        assert!(matches!(
+            own(&young, None, started, Role::Supervisor),
+            Owned::Foreign(_)
+        ));
+        let ancient = p(Some("zam"), Some(t0 - 3_600_000));
+        assert_eq!(own(&ancient, None, started, Role::Supervisor), Owned::Own);
+        assert!(matches!(
+            own(&ancient, None, started, Role::Serve),
+            Owned::Foreign(_)
+        ));
+        assert!(matches!(
+            own(&zam, None, None, Role::Supervisor),
+            Owned::Foreign(_)
+        ));
+    }
+
+    /// Решение контроллера M9.1: частичный возврат — заметка называет возвращённых и тех, кого
+    /// вернуть не удалось; полный — прежняя заметка с `zam proxy enable`.
+    #[test]
+    fn fallback_note_names_agents() {
+        let full = Fallback {
+            reason: "порт занят".to_string(),
+            returned: vec![Agent::Claude, Agent::Codex],
+            left: Vec::new(),
+        };
+        assert_eq!(full.note(), failed_note("порт занят"));
+        let part = Fallback {
+            left: vec![Agent::Codex],
+            returned: vec![Agent::Claude],
+            ..full.clone()
+        };
+        let n = part.note();
+        assert!(n.contains("переключены: Claude Code;"), "{n}");
+        assert!(n.contains("не переключены: Codex"), "{n}");
+        assert!(
+            n.starts_with("Посредник памяти не запустился (порт занят)"),
+            "{n}"
+        );
+        let none = Fallback {
+            returned: Vec::new(),
+            ..part
+        };
+        assert!(
+            !none.note().contains("на прямой путь переключены"),
+            "{}",
+            none.note()
+        );
     }
 }

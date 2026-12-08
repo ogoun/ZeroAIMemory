@@ -50,7 +50,16 @@ pub fn zam_cmd() -> Command {
 /// `zam` долгоживущим процессом (`spawn` с трубами — посредник `zam proxy serve`, M9.1):
 /// std-команда с той же программой и тем же чистым окружением, что у [`zam_cmd`].
 pub fn zam_std() -> std::process::Command {
-    let c = zam_cmd();
+    std_of(zam_cmd())
+}
+
+/// [`zam_std`] по пути `exe` (копия `zam` в песочнице теста — тесты надзора посредника, M9.1).
+pub fn zam_std_at(exe: &std::path::Path) -> std::process::Command {
+    std_of(zam_cmd_at(exe))
+}
+
+/// std-команда с программой и окружением команды `c`.
+fn std_of(c: Command) -> std::process::Command {
     let mut s = std::process::Command::new(c.get_program());
     for (k, v) in c.get_envs() {
         match v {

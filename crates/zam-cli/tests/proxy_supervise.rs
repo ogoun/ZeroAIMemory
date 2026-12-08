@@ -1,18 +1,23 @@
 //! Надзор за посредником памяти (M9.1 §9, задача 10): надзиратель `zam proxy run` перезапускает
 //! убитый `serve`, после `/_zam/drain` поднимает новый, не обрывая идущий поток; занятый чужой
 //! программой порт — `failed.json` и код 1; хук после `failed.json` возвращает агентов на прямой
-//! путь с заметкой человеку; хук поднимает надзирателя, четыре хука сразу — ровно один;
-//! автозапуск ставится включением и снимается выключением.
+//! путь с заметкой человеку (команда без терминала — заметку показывает ближайший хук, один раз);
+//! хук поднимает надзирателя, четыре хука сразу — ровно один; включение поднимает надзирателя и
+//! ставит автозапуск, выключение последнего агента всё останавливает и снимает; остановка не
+//! трогает процесс с чужим временем создания (решение контроллера M9.1).
 //!
 //! Безопасность:
 //! - домашний каталог — песочница (`HOME`, `USERPROFILE`); каталоги агентов и прочие переменные
 //!   снимает `common::zam_cmd`; порт посредника — свободный, `[proxy] port` песочницы;
-//! - автозапуск — файл-заглушка (`ZAM_TEST_AUTOSTART_DIR` от `common::zam_cmd`): настоящий
+//! - автозапуск — файл-заглушка (`ZAM_TEST_AUTOSTART_DIR`, каталог песочницы): настоящий
 //!   реестр `HKCU\...\Run` и `systemctl --user` не трогаются;
-//! - процессы: [`Guard`] в `Drop` (и при панике) завершает надзирателя — дочерний процесс теста
-//!   или pid из журнала песочницы — и `serve` из `run.json` и журнала песочницы; завершается
-//!   только живой процесс, чей exe — `zam` этой сборки тестов (полный путь: pid мог достаться
-//!   другому процессу, в том числе установленному `zam` владельца).
+//! - процессы (решение контроллера M9.1): все процессы теста запускаются из копии `zam` в
+//!   каталоге песочницы ([`sandbox_zam`]: хуки и надзиратель берут свой путь exe для дочерних).
+//!   [`Guard`] в `Drop` (и при панике) завершает надзирателя — дочерний процесс теста или pid из
+//!   журнала песочницы — и `serve` из `run.json` и журнала песочницы, но только процесс этой
+//!   песочницы ([`sandbox_owned`]): живой, его exe — копия песочницы (не `zam` сборки тестов, не
+//!   установленный `zam` владельца, не процесс другого теста), создан не раньше песочницы;
+//!   сверить нельзя — не трогается.
 mod common;
 
 use std::io::{BufRead, BufReader, Read, Write};
@@ -59,15 +64,30 @@ fn wait_for<T>(what: &str, max: Duration, mut f: impl FnMut() -> Option<T>) -> T
     }
 }
 
-/// Путь exe живого процесса `pid` (завершившийся — `None`).
+/// Допуск сверки времени создания процесса с временем создания песочницы, мс: на Linux время
+/// создания считается от `btime` с точностью до секунды.
+const CREATED_SLACK_MS: u64 = 1_500;
+
+/// Сейчас, мс от эпохи.
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+/// Живой процесс `pid`: путь exe и время создания, мс от эпохи (не прочиталось — `None`);
+/// завершившийся — `None`.
 #[cfg(windows)]
-fn exe_of(pid: u32) -> Option<PathBuf> {
-    use windows::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+fn proc_of(pid: u32) -> Option<(PathBuf, Option<u64>)> {
+    use windows::Win32::Foundation::{CloseHandle, FILETIME, STILL_ACTIVE};
     use windows::Win32::System::Threading::{
-        GetExitCodeProcess, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-        QueryFullProcessImageNameW,
+        GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
     };
     use windows::core::PWSTR;
+    /// 1601-01-01 → 1970-01-01, в единицах 100 нс.
+    const EPOCH_DIFF: u64 = 116_444_736_000_000_000;
     // SAFETY: аргументы — значения; дескриптор закрывается ниже ровно один раз.
     let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
     let mut code = 0u32;
@@ -82,37 +102,87 @@ fn exe_of(pid: u32) -> Option<PathBuf> {
             QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len)
         }
         .is_ok();
+    let (mut c, mut e, mut k, mut u) = (
+        FILETIME::default(),
+        FILETIME::default(),
+        FILETIME::default(),
+        FILETIME::default(),
+    );
+    // SAFETY: дескриптор открыт; четыре FILETIME на стеке.
+    let created = unsafe { GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u) }
+        .is_ok()
+        .then(|| {
+            let ft = (u64::from(c.dwHighDateTime) << 32) | u64::from(c.dwLowDateTime);
+            ft.saturating_sub(EPOCH_DIFF) / 10_000
+        });
     // SAFETY: дескриптор получен из `OpenProcess` и закрывается один раз.
     let _ = unsafe { CloseHandle(h) };
     let len = (len as usize).min(buf.len());
-    named.then(|| PathBuf::from(String::from_utf16_lossy(&buf[..len])))
+    named.then(|| {
+        (
+            PathBuf::from(String::from_utf16_lossy(&buf[..len])),
+            created,
+        )
+    })
 }
 
-/// Путь exe живого процесса `pid` (завершившийся и зомби — `None`: ссылки `exe` у них нет).
+/// Живой процесс `pid`: путь exe и время создания, мс от эпохи (`btime` и поле 22
+/// `/proc/<pid>/stat`; не прочиталось — `None`); завершившийся и зомби — `None`: ссылки `exe` у
+/// них нет.
 #[cfg(not(windows))]
-fn exe_of(pid: u32) -> Option<PathBuf> {
-    std::fs::read_link(format!("/proc/{pid}/exe")).ok()
+fn proc_of(pid: u32) -> Option<(PathBuf, Option<u64>)> {
+    /// Тиков `/proc` в секунду (`USER_HZ`).
+    const USER_HZ: u64 = 100;
+    let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let rest: Vec<&str> = stat.rsplit_once(')')?.1.split_whitespace().collect();
+    if matches!(rest.first().copied(), Some("Z" | "X")) {
+        return None;
+    }
+    // после `comm` первым идёт поле 3: поле 22 — девятнадцатое за ним
+    let ticks: Option<u64> = rest.get(19).and_then(|t| t.parse().ok());
+    let btime: Option<u64> = std::fs::read_to_string("/proc/stat").ok().and_then(|s| {
+        s.lines()
+            .find_map(|l| l.strip_prefix("btime ")?.trim().parse().ok())
+    });
+    let created = ticks.zip(btime).map(|(t, b)| b * 1000 + t * 1000 / USER_HZ);
+    Some((exe, created))
 }
 
-/// `zam` сборки тестов (канонический путь).
-fn test_zam() -> PathBuf {
-    let p = PathBuf::from(common::zam_std().get_program());
-    std::fs::canonicalize(&p).unwrap_or(p)
+/// Копия `zam` сборки тестов в каталоге песочницы `home` (жёсткая ссылка, не вышло — копия;
+/// подкаталог — с pid процесса тестов: копию прошлого прогона, возможно, ещё держит процесс):
+/// канонический путь. Из неё запускаются все процессы теста — по ней страж узнаёт процессы
+/// песочницы.
+fn sandbox_zam(home: &Path) -> PathBuf {
+    let src = PathBuf::from(common::zam_std().get_program());
+    let dir = home
+        .parent()
+        .unwrap()
+        .join(format!("bin-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let dst = dir.join(src.file_name().unwrap());
+    if std::fs::hard_link(&src, &dst).is_err() {
+        std::fs::copy(&src, &dst).unwrap();
+    }
+    std::fs::canonicalize(&dst).unwrap()
 }
 
-/// Процесс `pid` жив и это `zam` сборки тестов (полный путь: установленный `zam` владельца с тем
-/// же именем — не он).
-fn is_zam(pid: u32) -> bool {
-    pid != 0
-        && pid != std::process::id()
-        && exe_of(pid)
-            .and_then(|p| std::fs::canonicalize(p).ok())
-            .is_some_and(|p| p == test_zam())
+/// Процесс `pid` — `zam` песочницы (см. модуль): живой, его exe — копия песочницы `exe`, создан
+/// не раньше песочницы (`since`, мс от эпохи); сверить нельзя — нет.
+fn sandbox_owned(pid: u32, exe: &Path, since: u64) -> bool {
+    if pid == 0 || pid == std::process::id() {
+        return false;
+    }
+    let Some((path, created)) = proc_of(pid) else {
+        return false;
+    };
+    std::fs::canonicalize(&path).is_ok_and(|p| p == exe)
+        && created.is_some_and(|t| t + CREATED_SLACK_MS >= since)
 }
 
-/// Завершить процесс `pid`, если это живой `zam` сборки тестов (см. модуль); `true` — был жив.
-fn kill_zam(pid: u32) -> bool {
-    if !is_zam(pid) {
+/// Завершить процесс `pid`, если это `zam` песочницы ([`sandbox_owned`]); `true` — был жив.
+fn kill_owned(pid: u32, exe: &Path, since: u64) -> bool {
+    if !sandbox_owned(pid, exe, since) {
         return false;
     }
     #[cfg(windows)]
@@ -126,10 +196,14 @@ fn kill_zam(pid: u32) -> bool {
     true
 }
 
-/// Песочница теста: домашний каталог и свободный порт посредника в `[proxy] port`.
+/// Песочница теста: домашний каталог, свободный порт посредника в `[proxy] port`, копия `zam`.
 struct Sandbox {
     home: PathBuf,
     port: u16,
+    /// Копия `zam` сборки тестов в песочнице ([`sandbox_zam`]).
+    exe: PathBuf,
+    /// Время создания песочницы, мс от эпохи.
+    created: u64,
 }
 
 impl Sandbox {
@@ -138,29 +212,45 @@ impl Sandbox {
     }
 
     fn with_port(name: &str, port: u16) -> Sandbox {
+        let created = now_ms();
         let home = common::sandbox("proxy-supervise", name);
         let cfg = home.join(".zeroaimemory");
         std::fs::create_dir_all(&cfg).unwrap();
         std::fs::write(cfg.join("config.toml"), format!("[proxy]\nport = {port}\n")).unwrap();
-        Sandbox { home, port }
+        let exe = sandbox_zam(&home);
+        Sandbox {
+            home,
+            port,
+            exe,
+            created,
+        }
     }
 
-    /// `zam` с домашним каталогом песочницы.
+    /// `zam` песочницы с её домашним каталогом; заглушка автозапуска — тоже в песочнице (не общая
+    /// с другими тестами: их надзиратели снимают автозапуск).
     fn cmd(&self) -> assert_cmd::Command {
-        let mut c = common::zam_cmd();
+        let mut c = common::zam_cmd_at(&self.exe);
         c.env("HOME", &self.home)
             .env("USERPROFILE", &self.home)
+            .env("ZAM_TEST_AUTOSTART_DIR", self.home.join("autostart-stub"))
+            .current_dir(&self.home);
+        c
+    }
+
+    /// `zam` песочницы долгоживущим процессом (std-команда, окружение — как у [`Sandbox::cmd`]).
+    fn std_cmd(&self) -> std::process::Command {
+        let mut c = common::zam_std_at(&self.exe);
+        c.env("HOME", &self.home)
+            .env("USERPROFILE", &self.home)
+            .env("ZAM_TEST_AUTOSTART_DIR", self.home.join("autostart-stub"))
             .current_dir(&self.home);
         c
     }
 
     /// Надзиратель `zam proxy run` дочерним процессом теста (окружение `envs` поверх чистого).
     fn spawn_run(&self, envs: &[(&str, &str)]) -> Child {
-        common::zam_std()
+        self.std_cmd()
             .envs(envs.iter().copied())
-            .env("HOME", &self.home)
-            .env("USERPROFILE", &self.home)
-            .current_dir(&self.home)
             .args(["proxy", "run"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -173,8 +263,20 @@ impl Sandbox {
     fn guard(&self, child: Option<Child>) -> Guard {
         Guard {
             home: self.home.clone(),
+            exe: self.exe.clone(),
+            since: self.created,
             child,
         }
+    }
+
+    /// Процесс `pid` — живой `zam` песочницы ([`sandbox_owned`]).
+    fn is_zam(&self, pid: u32) -> bool {
+        sandbox_owned(pid, &self.exe, self.created)
+    }
+
+    /// Завершить процесс `pid`, если это `zam` песочницы; `true` — был жив.
+    fn kill(&self, pid: u32) -> bool {
+        kill_owned(pid, &self.exe, self.created)
     }
 
     fn path(&self, name: &str) -> PathBuf {
@@ -269,6 +371,9 @@ fn logged_pids(home: &Path) -> Vec<u32> {
 /// Страж процессов песочницы (см. модуль).
 struct Guard {
     home: PathBuf,
+    /// Копия `zam` песочницы и время её создания ([`sandbox_owned`]).
+    exe: PathBuf,
+    since: u64,
     child: Option<Child>,
 }
 
@@ -313,12 +418,20 @@ impl Guard {
         let mut n = 0;
         for supervisors in [true, false] {
             for p in self.pids(supervisors) {
-                if kill_zam(p) {
+                if kill_owned(p, &self.exe, self.since) {
                     n += 1;
                 }
             }
         }
         n
+    }
+
+    /// Живые процессы песочницы по журналу и `run.json`.
+    fn alive(&self) -> Vec<u32> {
+        self.pids(false)
+            .into_iter()
+            .filter(|p| sandbox_owned(*p, &self.exe, self.since))
+            .collect()
     }
 }
 
@@ -399,14 +512,14 @@ fn proxy_supervisor_restarts_killed_serve() {
         "{:?}",
         s.run_json()
     );
-    assert!(kill_zam(pid1), "serve pid {pid1} жив");
+    assert!(s.kill(pid1), "serve pid {pid1} жив");
     let t0 = Instant::now();
     let (pid2, _) = s.wait_up(Some(pid1), UP_WAIT);
     let took = t0.elapsed();
     eprintln!("ZAM_TIMING перезапуск убитого serve: {took:?}");
     assert_ne!(pid2, pid1);
     assert!(took <= RESTART_MAX, "новый serve ответил через {took:?}");
-    assert!(is_zam(sup), "надзиратель работает");
+    assert!(s.is_zam(sup), "надзиратель работает");
 }
 
 /// §9.5 (решение контроллера M9.1: drain — напрямую `POST /_zam/drain` с ключом): поток SSE через
@@ -466,10 +579,10 @@ fn proxy_supervisor_drain_keeps_stream() {
     assert_eq!(sha256_hex(&got), want, "поток дочитан полностью");
     drop((w, r));
     wait_for("прежний serve вышел сам", UP_WAIT, || {
-        (!is_zam(pid1)).then_some(())
+        (!s.is_zam(pid1)).then_some(())
     });
     assert!(health(port, &key), "новый serve отвечает");
-    assert!(is_zam(sup), "надзиратель работает");
+    assert!(s.is_zam(sup), "надзиратель работает");
     assert_eq!(s.wait_up(Some(pid1), IO_WAIT).0, pid2);
 }
 
@@ -562,7 +675,9 @@ fn hook_failed_json_disables_agents() {
     assert!(!out(&o).contains("zam proxy enable"), "{}", out(&o));
 }
 
-/// §9.4: без хуков возврат делает любая команда `zam` (кроме хуков) — одна строка в stderr.
+/// §9.4 (решение контроллера M9.1): без хуков возврат делает команда человека — одна строка в
+/// stderr. stderr команды не терминал — заметка отложена (`failed.handled.json` с `noted:
+/// false`): первый хук `prompt` её показывает, второй — нет.
 #[test]
 fn command_failed_json_disables_agents() {
     let s = Sandbox::new("failed-command");
@@ -600,7 +715,37 @@ fn command_failed_json_disables_agents() {
     assert_eq!(lines.len(), 1, "{e}");
     assert!(lines[0].contains("zam proxy enable"), "{e}");
     assert_eq!(std::fs::read_to_string(&settings).unwrap(), before);
-    assert!(s.path("failed.handled.json").exists());
+    let noted = || -> Value {
+        let t = std::fs::read_to_string(s.path("failed.handled.json")).unwrap();
+        serde_json::from_str::<Value>(&t).unwrap()["noted"].clone()
+    };
+    assert_eq!(
+        noted(),
+        false,
+        "stderr команды не терминал — заметка отложена"
+    );
+    // первый хук показывает отложенную заметку
+    let o = s
+        .hook("prompt", "UserPromptSubmit", &[common::PROXY_RUN_ON])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", err(&o));
+    let v: Value = serde_json::from_str(out(&o).trim())
+        .unwrap_or_else(|e| panic!("вывод хука не JSON ({e}): {}", out(&o)));
+    let msg = v["systemMessage"].as_str().unwrap_or_default();
+    assert!(
+        msg.contains("Посредник памяти не запустился (посредник завершился с кодом 1)"),
+        "{v}"
+    );
+    assert!(msg.contains("zam proxy enable"), "{v}");
+    assert_eq!(noted(), true);
+    // второй — нет
+    let o = s
+        .hook("prompt", "UserPromptSubmit", &[common::PROXY_RUN_ON])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", err(&o));
+    assert!(!out(&o).contains("zam proxy enable"), "{}", out(&o));
 }
 
 /// §9.3: надзирателя нет — `zam hook session-start` поднимает его отсоединённо; посредник
@@ -624,9 +769,12 @@ fn proxy_ensure_starts_supervisor() {
     eprintln!("ZAM_TIMING подъём посредника хуком: {took:?}");
     assert!(took <= RESTART_MAX, "посредник ответил через {took:?}");
     assert_eq!(port, s.port);
-    assert!(is_zam(pid));
+    assert!(s.is_zam(pid));
     let sup = s.run_json().unwrap()["supervisor_pid"].as_u64().unwrap();
-    assert!(is_zam(u32::try_from(sup).unwrap()), "надзиратель работает");
+    assert!(
+        s.is_zam(u32::try_from(sup).unwrap()),
+        "надзиратель работает"
+    );
 }
 
 /// §9.3, Review Focus 5: четыре хука `prompt` сразу — надзиратель ровно один (строка запуска в
@@ -673,8 +821,11 @@ fn proxy_ensure_race_single_supervisor() {
         "run.lock держит надзиратель"
     );
     let sup = s.run_json().unwrap()["supervisor_pid"].as_u64().unwrap();
-    assert!(is_zam(u32::try_from(sup).unwrap()), "надзиратель работает");
-    assert!(is_zam(pid));
+    assert!(
+        s.is_zam(u32::try_from(sup).unwrap()),
+        "надзиратель работает"
+    );
+    assert!(s.is_zam(pid));
 }
 
 /// §9.2: `zam proxy enable` ставит автозапуск (заглушка: значение `Run` с `conhost.exe
@@ -712,6 +863,103 @@ fn proxy_enable_installs_autostart() {
         .unwrap();
     assert!(o.status.success(), "{}", err(&o));
     assert!(!stub.exists(), "автозапуск снят");
+}
+
+/// Рецензия задачи 10, M1: `zam proxy enable` поднимает надзирателя и `serve` — посредник
+/// отвечает на `/_zam/health` на `[proxy] port`; `zam proxy disable` последнего агента
+/// останавливает оба — живых процессов песочницы не остаётся.
+#[test]
+fn proxy_enable_starts_and_disable_stops() {
+    let s = Sandbox::new("enable-disable");
+    let g = s.guard(None);
+    let settings = s.home.join(".claude").join("settings.json");
+    std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    std::fs::write(&settings, CLAUDE.replace("\r\n", "\n")).unwrap();
+    let o = s
+        .cmd()
+        .env(common::PROXY_RUN_ON.0, common::PROXY_RUN_ON.1)
+        .args(["proxy", "enable", "claude"])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", err(&o));
+    eprintln!("enable: {}{}", out(&o), err(&o));
+    let (pid, port) = s.wait_up(None, UP_WAIT);
+    assert_eq!(port, s.port);
+    let sup = u32::try_from(s.run_json().unwrap()["supervisor_pid"].as_u64().unwrap()).unwrap();
+    assert!(s.is_zam(sup), "надзиратель работает");
+    assert!(s.is_zam(pid), "serve работает");
+    let o = s
+        .cmd()
+        .env(common::PROXY_RUN_ON.0, common::PROXY_RUN_ON.1)
+        .args(["proxy", "disable"])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", err(&o));
+    assert!(
+        out(&o).contains("Посредник памяти остановлен"),
+        "{}",
+        out(&o)
+    );
+    wait_for(
+        "надзиратель и serve завершились",
+        UP_WAIT,
+        || (!s.is_zam(sup) && !s.is_zam(pid)).then_some(()),
+    );
+    // надзиратель не успел поднять новый `serve`
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(g.alive(), Vec::<u32>::new(), "{}", s.log());
+    assert!(!health(port, &s.key()), "посредник не отвечает");
+}
+
+/// Решение контроллера M9.1 (рецензия задачи 10, п. 1): в `run.json` — pid живого процесса
+/// `zam` песочницы (заглушка: `zam hook prompt` ждёт stdin) с чужим временем создания;
+/// `zam proxy disable` последнего агента его не трогает — ни надзирателем, ни `serve`: процесс
+/// жив, в журнале — по строке «не тронут».
+#[test]
+fn proxy_disable_spares_foreign_pid() {
+    let s = Sandbox::new("foreign-pid");
+    enabled_claude(&s);
+    let stub = s
+        .std_cmd()
+        .args(["hook", "prompt", "--agent", "claude"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let pid = stub.id();
+    // заглушка — дочерний процесс теста: страж завершит её и при панике
+    let _g = s.guard(Some(stub));
+    wait_for("заглушка видна", IO_WAIT, || {
+        s.is_zam(pid).then_some(())
+    });
+    std::fs::write(
+        s.path("run.json"),
+        json!({
+            "serve_pid": pid,
+            "supervisor_pid": pid,
+            "port": s.port,
+            "version": "0.0.0",
+            "started_at": "2026-12-08T10:00:00Z",
+            "serve_created": 1,
+            "supervisor_created": 1,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let o = s.cmd().args(["proxy", "disable"]).output().unwrap();
+    assert!(o.status.success(), "{}", err(&o));
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(s.is_zam(pid), "заглушка жива");
+    for what in ["надзиратель", "serve"] {
+        assert_eq!(
+            s.log_count(&format!("{what} pid {pid} из run.json не тронут")),
+            1,
+            "{}",
+            s.log()
+        );
+    }
+    assert!(!out(&o).contains("остановлен"), "{}", out(&o));
 }
 
 /// Песочница с включённым Claude Code (`zam proxy enable claude`): текст настроек до включения.

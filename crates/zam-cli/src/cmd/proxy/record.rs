@@ -67,9 +67,12 @@
 //!   прежний `serve` дообслуживает соединения до 10 мин рядом с новым и только дописывает спул:
 //!   готовые пачки — в спул без отправки, без досылки, пересмотра каталога, предела и среза.
 //!   Досылку и срез ведёт новый `serve`; срез сверяет первую строку файла ([`Spool::cut_head`]).
-//!   Дописывание и срез — под блокировкой спула (решение контроллера M9.1): не взята за
-//!   `spool::LOCK_WAIT` — строки отбрасываются (`dropped`, строка в журнал), срез — в следующий
-//!   раз.
+//!   Дописывание и срез — под блокировкой спула; не взята за `spool::LOCK_WAIT` (решение
+//!   контроллера M9.1, пересмотр): строки ничем не отбрасываются — ждут в памяти и повторяются на
+//!   следующем шаге (новые строки того же файла — за ними, порядок сохраняется; пока они ждут,
+//!   пачки сессии идут в спул, а не на сервер); при закрытии блокировка ждётся до
+//!   [`PARK_LOCK_WAIT`] (5 с). `dropped` — только окончательный сбой: не дождались при закрытии,
+//!   ждущих строк больше предела спула; срез — в следующий раз.
 //! - **Счётчики** [`RecordStats`] — в `/_zam/status` объектом `record` (`recording`, `sent`,
 //!   `dropped`, `rejected`, `spool_bytes`, `last_error`) **[решение исполнителя M9.1]**: ключ
 //!   `rejected` верхнего уровня уже занят отказами 503 приёма. `sent`, `dropped`, `rejected` —
@@ -96,7 +99,7 @@ use super::log::log;
 use super::paths::{ProxyPaths, hex16};
 use super::pipeline::{PipelineOut, step_line};
 use super::project::{Projects, Registration};
-use super::spool::{Spool, trim_eol, unix_now};
+use super::spool::{self, Spool, line_records, trim_eol, unix_now};
 use crate::client::{CliError, Client, Retry, read_json};
 use crate::cmd::hook::cache::now_rfc3339;
 use crate::cmd::hook::encode_segment;
@@ -133,6 +136,8 @@ const RESERVED_SESSION_IDS: [&str; 1] = ["unattributed"];
 const TRIM_LOG_EVERY: Duration = Duration::from_secs(600);
 /// Пересмотр каталога спула по умолчанию (решение контроллера M9.1).
 pub const RESCAN_EVERY: Duration = Duration::from_secs(30);
+/// Ожидание блокировки спула при закрытии для строк, которые её ждут (решение контроллера M9.1).
+pub const PARK_LOCK_WAIT: Duration = Duration::from_secs(5);
 /// Пределы шага ожидания очереди.
 const TICK_MIN: Duration = Duration::from_millis(10);
 const TICK_MAX: Duration = Duration::from_millis(500);
@@ -703,6 +708,11 @@ struct Recorder {
     /// Пары (сессия или сервер расхода, статус) окончательного отказа со строкой в журнале.
     refused: HashSet<(String, u16)>,
     spool: Spool,
+    /// Строки, не записанные в спул из-за занятой блокировки (решение контроллера M9.1): по файлу,
+    /// в порядке поступления; повторяются на следующем шаге.
+    deferred: BTreeMap<String, Vec<String>>,
+    /// Объём [`Recorder::deferred`], байт.
+    deferred_bytes: u64,
     /// Досылка спула не раньше.
     next_resend: Option<Instant>,
     /// Следующий пересмотр каталога спула.
@@ -743,6 +753,8 @@ impl Recorder {
             next_resend: None,
             next_rescan: now + opts.rescan_every,
             spool,
+            deferred: BTreeMap::new(),
+            deferred_bytes: 0,
             trim_logged: None,
             trimmed: 0,
             recording: true,
@@ -839,6 +851,8 @@ impl Recorder {
         if !self.recording {
             return;
         }
+        // [решение контроллера M9.1] строки, ждущие блокировки спула, — первыми
+        self.retry_deferred(spool::LOCK_WAIT);
         // [решение контроллера M9.1] приём закрыт: спул — у нового `serve`, здесь только дописать
         let handover = self.handover();
         if !handover && now >= self.next_rescan {
@@ -872,7 +886,8 @@ impl Recorder {
     }
 
     /// Закрытие (решение контроллера M9.1): несобранные пачки шагов и расхода — в спул без
-    /// отправки; досылка — при следующем запуске.
+    /// отправки; досылка — при следующем запуске. Строки, ждущие блокировки спула, ждут её до
+    /// [`PARK_LOCK_WAIT`]; не дождались — отброшены (`dropped`, строка в журнал).
     fn park(&mut self) {
         let all: Vec<String> = self.pending.keys().cloned().collect();
         for hex in all {
@@ -885,6 +900,50 @@ impl Recorder {
         if let Some(batch) = self.take_usage() {
             self.spool_usage(batch);
         }
+        let until = Instant::now() + PARK_LOCK_WAIT;
+        while self.recording && !self.deferred.is_empty() {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            self.retry_deferred(left);
+        }
+        if !self.deferred.is_empty() {
+            let lost = self.drop_deferred();
+            log(
+                &self.paths,
+                &format!(
+                    "спул занят другим посредником дольше {} с: при закрытии отброшено записей — \
+                     {lost}",
+                    PARK_LOCK_WAIT.as_secs()
+                ),
+            );
+        }
+    }
+
+    /// Строки, ждущие блокировки спула, — в спул по файлам (ожидание блокировки — до `wait` на
+    /// файл); блокировка снова не взята — остальные ждут следующего раза.
+    fn retry_deferred(&mut self, wait: Duration) {
+        let stems: Vec<String> = self.deferred.keys().cloned().collect();
+        for stem in stems {
+            if !self.recording || !self.write_lines(&stem, Vec::new(), unix_now(), wait) {
+                break;
+            }
+        }
+    }
+
+    /// Отбросить строки, ждущие блокировки спула: число записей в них (в `dropped`).
+    fn drop_deferred(&mut self) -> u64 {
+        let lost: u64 = self
+            .deferred
+            .values()
+            .flatten()
+            .map(|l| line_records(l.as_bytes()))
+            .sum();
+        self.deferred.clear();
+        self.deferred_bytes = 0;
+        self.stats.dropped.fetch_add(lost, Ordering::Relaxed);
+        lost
     }
 
     /// Пересмотр каталога спула (решение контроллера M9.1): файлы, которых нет в оглавлении
@@ -1238,8 +1297,9 @@ impl Recorder {
         }
         let r = self.route(&p.reg);
         let d = dest(hex, &p, &r);
-        // [решение контроллера M9.1] приём закрыт — готовая пачка в спул без отправки
-        if self.spool.has(hex) || self.handover() {
+        // [решение контроллера M9.1] приём закрыт — готовая пачка в спул без отправки; строки
+        // сессии ждут блокировки спула — новая пачка за ними (порядок номеров)
+        if self.spool.has(hex) || self.deferred.contains_key(hex) || self.handover() {
             self.spool_steps(&d, &p.steps);
             return;
         }
@@ -1304,38 +1364,62 @@ impl Recorder {
         self.spool_lines(d.hex, &lines, t);
     }
 
-    /// Строки в файл спула `stem` в пределе `spool_max`: место освобождается до записи
-    /// (отброшенное — в `dropped`, и когда запись затем не удалась); сбой записи — запись
-    /// выключается. Приём закрыт — без предела (решение контроллера M9.1: срез — у нового
-    /// `serve`, его пересмотр каталога и соблюдёт предел).
+    /// Строки в файл спула `stem` ([`Recorder::write_lines`], ожидание блокировки — до
+    /// `spool::LOCK_WAIT`).
     fn spool_lines(&mut self, stem: &str, lines: &[String], t: u64) {
+        self.write_lines(stem, lines.to_vec(), t, spool::LOCK_WAIT);
+    }
+
+    /// Строки `lines` в файл спула `stem` в пределе `spool_max` — после строк этого файла, ждущих
+    /// блокировки: место освобождается до записи (отброшенное — в `dropped`, и когда запись затем
+    /// не удалась); сбой записи — запись выключается. Приём закрыт — без предела (решение
+    /// контроллера M9.1: срез — у нового `serve`, его пересмотр каталога и соблюдёт предел).
+    /// Блокировка не взята за `wait` — строки ждут в памяти (решение контроллера M9.1, модуль),
+    /// итог `false`; иначе `true`.
+    fn write_lines(&mut self, stem: &str, lines: Vec<String>, t: u64, wait: Duration) -> bool {
         let now = Instant::now();
+        let mut all = self.deferred.remove(stem).unwrap_or_default();
+        self.deferred_bytes = self.deferred_bytes.saturating_sub(bytes_of(&all));
+        all.extend(lines);
+        if all.is_empty() {
+            return true;
+        }
         let max = if self.handover() {
             u64::MAX
         } else {
             self.opts.spool_max
         };
-        let done = self.spool.append(stem, lines, t, max);
+        let done = self.spool.append_within(stem, &all, t, max, wait);
         self.note_trim(done.dropped, now);
-        // блокировка спула занята другим `serve` дольше срока — строки отброшены (решение
-        // контроллера M9.1)
-        if done.busy > 0 {
-            self.stats.dropped.fetch_add(done.busy, Ordering::Relaxed);
-            log(
-                &self.paths,
-                &format!(
-                    "спул занят другим посредником дольше {} мс: отброшено записей — {}",
-                    super::spool::LOCK_WAIT.as_millis(),
-                    done.busy
-                ),
-            );
+        if let Some(from) = done.busy {
+            self.defer(stem, all.split_off(from));
+            return false;
         }
         if let Some((e, lost)) = done.failed {
             self.disable(&e, lost);
-            return;
+            return true;
         }
         self.sync_spool();
         self.reschedule(now);
+        true
+    }
+
+    /// Строки `lines` файла `stem` ждут блокировки спула (решение контроллера M9.1). Ждущих больше
+    /// предела спула — окончательный сбой: все отброшены (`dropped`, строка в журнал).
+    fn defer(&mut self, stem: &str, lines: Vec<String>) {
+        self.deferred_bytes += bytes_of(&lines);
+        self.deferred.insert(stem.to_string(), lines);
+        if self.deferred_bytes > self.opts.spool_max {
+            let lost = self.drop_deferred();
+            log(
+                &self.paths,
+                &format!(
+                    "спул занят другим посредником, а ждущих строк больше {} байт: отброшено \
+                     записей — {lost}",
+                    self.opts.spool_max
+                ),
+            );
+        }
     }
 
     /// Отброшенные переполнением спула: счётчик и строка в журнал (не чаще [`TRIM_LOG_EVERY`]).
@@ -1365,6 +1449,7 @@ impl Recorder {
     fn disable(&mut self, e: &std::io::Error, records: u64) {
         let pending: usize = self.pending.values().map(|p| p.steps.len()).sum();
         let rows = self.usage.len();
+        self.drop_deferred();
         self.pending.clear();
         self.usage.clear();
         self.usage_since = None;
@@ -1605,6 +1690,11 @@ impl Recorder {
         }
         self.sync_spool();
     }
+}
+
+/// Объём строк спула `lines` на диске (с `\n`), байт.
+fn bytes_of(lines: &[String]) -> u64 {
+    lines.iter().map(|l| l.len() as u64 + 1).sum()
 }
 
 /// Пачка сессии `hex` (`p`) по пути `r`.
@@ -2705,6 +2795,60 @@ mod tests {
         assert_eq!(count(&old_stats.sent), 0, "прежний serve не отправляет");
         assert_eq!(count(&new_stats.sent), N);
         assert_eq!(count(&new_stats.dropped) + count(&old_stats.dropped), 0);
+    }
+
+    /// Решение контроллера M9.1 (пересмотр): блокировка спула занята — прежний `serve` ничего не
+    /// отбрасывает: строки ждут в памяти и повторяются, новые пачки сессии — за ними; при
+    /// закрытии блокировка ждётся (до 5 с) — в спуле все шаги по порядку, `dropped` — 0.
+    #[test]
+    fn handover_busy_lock_keeps_lines() {
+        let home = tmp("proxy-record-busy");
+        let (url, _seen) = stub(Arc::new(accept_all));
+        let opts = RecorderOpts {
+            flush_every: Duration::from_millis(20),
+            ..fast()
+        };
+        let (tx, h, stats, paths) = recorder_with(&home, &url, opts);
+        stats.closed.store(true, Ordering::SeqCst);
+        std::fs::create_dir_all(paths.spool_dir()).unwrap();
+        let lock = paths.spool_dir().with_file_name("spool.lock");
+        let held = crate::cmd::proxy::paths::try_lock_file(&lock)
+            .unwrap()
+            .expect("блокировка спула свободна");
+        const N: u64 = 20;
+        for seq in 1..=N {
+            tx.send(rec("sess-busy-fx", seq, "a")).unwrap();
+        }
+        // пачка созрела и не записана: ждёт блокировку, ничего не отброшено
+        std::thread::sleep(Duration::from_millis(400));
+        let file = paths
+            .spool_dir()
+            .join(format!("{}.jsonl", hex16("codex", "sess-busy-fx")));
+        assert!(!file.exists(), "записано под чужой блокировкой");
+        assert_eq!(count(&stats.dropped), 0);
+        for seq in N + 1..=2 * N {
+            tx.send(rec("sess-busy-fx", seq, "a")).unwrap();
+        }
+        // закрытие ждёт блокировку: её отпускают через 300 мс
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(held);
+        });
+        drop(tx);
+        h.join().unwrap();
+        release.join().unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        let got: Vec<u64> = text
+            .lines()
+            .map(|l| {
+                serde_json::from_str::<Value>(l).unwrap()["step"]["seq"]
+                    .as_u64()
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(got, (1..=2 * N).collect::<Vec<_>>());
+        assert_eq!(count(&stats.dropped), 0);
+        assert_eq!(count(&stats.sent), 0, "прежний serve не отправляет");
     }
 
     /// §5.3: расход суммируется по (день, агент, модель, класс); сервер для домашнего каталога не

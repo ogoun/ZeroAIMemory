@@ -3,19 +3,21 @@
 //!
 //! - [`Spool`] — оглавление: файлы, их объём и время первой строки. [`Spool::open`] читает
 //!   каталог: пустые файлы удаляются; недописанная последняя строка (сбой посреди записи)
-//!   отрезается до последнего `\n` — иначе следующая дописанная строка слилась бы с ней;
-//!   временные `.*.tmp` удаляются только старше [`TMP_TTL`] (час, как уборка регистраций):
-//!   моложе — его, возможно, ещё пишет другой процесс.
+//!   отрезается до последнего `\n` — иначе следующая дописанная строка слилась бы с ней. Правка —
+//!   под блокировкой спула, взятой только на неё (решение контроллера M9.1: обход каталога её не
+//!   держит), с повторной проверкой файла. Временные `.*.tmp` удаляются только старше [`TMP_TTL`]
+//!   (час, как уборка регистраций): моложе — его, возможно, ещё пишет другой процесс.
 //! - **Предел** (решение контроллера M9.1): [`Spool::append`] сначала освобождает место —
 //!   удаляет старейшие строки (файлы по времени первой строки), затем дописывает: на диске спул
 //!   не больше предела ни в какой момент, кроме временного файла [`Spool::cut_head`] (остаток
 //!   файла, переписанный рядом до переименования). Строки, которым не хватит места и в пустом
 //!   спуле, отбрасываются сразу — старейшие из них.
 //! - Отброшенное считается в записях ([`line_records`]): у пачки расхода — её строки, у шага и
-//!   строки, которая не разбирается, — одна. Запись не удалась после того, как место уже
-//!   освобождено, — отброшенное всё равно в итоге ([`Appended`]).
-//! - **Пересмотр** (решение контроллера M9.1): замка на каталог нет, а прежний `serve` при
-//!   закрытии (§9.5 — до 10 мин после запуска нового) кладёт несобранное в спул.
+//!   строки, которая не разбирается, — одна; у файла, удалённого целиком, — его строки. Запись не
+//!   удалась после того, как место уже освобождено, — отброшенное всё равно в итоге
+//!   ([`Appended`]).
+//! - **Пересмотр** (решение контроллера M9.1): оглавление у каждого `serve` своё, а прежний
+//!   `serve` при закрытии (§9.5 — до 10 мин после запуска нового) кладёт несобранное в спул.
 //!   [`Spool::rescan`] вносит в оглавление незнакомые файлы и берёт размер известных с диска,
 //!   забывает исчезнувшие; [`Spool::adopt`] — то же для одного файла. Хвост без `\n` здесь не
 //!   отрезается: его, возможно, ещё пишут.
@@ -24,11 +26,15 @@
 //!   только если первая строка файла — та, что прочитана перед досылкой.
 //! - **Блокировка спула** (решение контроллера M9.1): файл `spool.lock` рядом с каталогом
 //!   (`~/.zeroaimemory/proxy/spool.lock`, [`try_lock_file`]) берут оба `serve` — на дописывание
-//!   ([`Spool::append`]), на срез ([`Spool::cut_head`], [`Spool::trim`]: от чтения первой строки
-//!   до переименования) и на правку хвостов при открытии. Строка, дописанная между копией остатка
-//!   и переименованием, так не теряется. Ожидание — до [`LOCK_WAIT`]; не взята: дописывание —
-//!   строки в [`Appended::busy`] (запись их отбрасывает со строкой журнала), срез — в следующий
-//!   раз, открытие — без правки хвостов.
+//!   ([`Spool::append`]), на срез и на правку хвостов при открытии. Критическая секция среза
+//!   короткая (пересмотр решения): [`Spool::cut_head`] копирует остаток файла во временный файл
+//!   без блокировки, а под ней сверяет первую строку, докопирует дописанное за это время и
+//!   переименовывает; [`Spool::trim`] (переполнение, редко) режет под блокировкой целиком.
+//!   Дописывать без блокировки некому, и строка, дописанная во время среза, не теряется. Ожидание
+//!   — до [`LOCK_WAIT`] (у дописывания — и своё, [`Spool::append_within`]); не взята:
+//!   дописывание — строки не записаны ([`Appended::busy`]: их держит и повторяет вызывающий,
+//!   ничего не отбрасывается), срез — в следующий раз, открытие — без правки хвостов.
+//! - Файл закрывается до замены переименованием: FAT и exFAT не заменяют открытый файл.
 use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
@@ -137,9 +143,10 @@ pub struct Appended {
     /// Отброшено записей: старейшие строки спула (освобождено место) и строки, которым места нет
     /// и в пустом спуле.
     pub dropped: u64,
-    /// Блокировка спула не взята за [`LOCK_WAIT`] (другой `serve` режет файл): строки не
-    /// записаны, число записей в них (решение контроллера M9.1).
-    pub busy: u64,
+    /// Блокировка спула не взята за срок ожидания (другой `serve` режет файл): строки с этой не
+    /// записаны — их держит и повторяет вызывающий (решение контроллера M9.1); строки до неё — те,
+    /// которым места нет и в пустом спуле, они в `dropped`.
+    pub busy: Option<usize>,
     /// Запись не удалась: сбой и число записей в незаписанных строках.
     pub failed: Option<(std::io::Error, u64)>,
 }
@@ -170,8 +177,8 @@ fn busy() -> std::io::Error {
 
 impl Spool {
     /// Оглавление каталога `dir`: файлы `*.jsonl`; пустые удаляются, недописанный хвост
-    /// отрезается, временные `.*.tmp` старше [`TMP_TTL`] удаляются (модуль). Блокировка спула не
-    /// взята — файлы входят в оглавление как есть, без правки.
+    /// отрезается, временные `.*.tmp` старше [`TMP_TTL`] удаляются (модуль). Правка — под
+    /// блокировкой спула, взятой только на неё; не взята — файлы входят в оглавление как есть.
     pub fn open(dir: PathBuf) -> Spool {
         let mut name = dir.file_name().unwrap_or_default().to_os_string();
         name.push(".lock");
@@ -184,14 +191,15 @@ impl Spool {
         let Ok(rd) = std::fs::read_dir(&s.dir) else {
             return s;
         };
-        // хвост, который другой `serve` ещё дописывает, не режется (решение контроллера M9.1)
-        let guard = s.lock().ok().flatten();
-        let fix = guard.is_some();
+        // обход — без блокировки; файлы, которым нужна правка, — после него (решение
+        // контроллера M9.1)
+        let mut fix = Vec::new();
         for e in rd.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
             let path = e.path();
             if name.starts_with('.') && name.ends_with(".tmp") {
-                if fix && stale_tmp(&e) {
+                // старше часа его никто не пишет
+                if stale_tmp(&e) {
                     let _ = std::fs::remove_file(&path);
                 }
                 continue;
@@ -202,14 +210,34 @@ impl Spool {
             let Some(len) = e.metadata().ok().filter(|m| m.is_file()).map(|m| m.len()) else {
                 continue;
             };
-            // хвост без `\n` — сбой посреди записи; не читается — файл как есть
-            let mut keep = if fix {
+            // пустой или хвост без `\n` — правка; не читается — файл как есть
+            if len == 0 || whole_lines(&path, len).is_ok_and(|keep| keep < len) {
+                fix.push((stem.to_string(), path));
+                continue;
+            }
+            s.set(stem, len, first_line_t(&path));
+        }
+        if fix.is_empty() {
+            return s;
+        }
+        // хвост, который другой `serve` ещё дописывает (держит блокировку), не режется
+        let guard = s.lock().ok().flatten();
+        for (stem, path) in fix {
+            let Some(len) = std::fs::metadata(&path)
+                .ok()
+                .filter(|m| m.is_file())
+                .map(|m| m.len())
+            else {
+                continue;
+            };
+            // под блокировкой — заново: хвост мог дописать другой `serve`
+            let mut keep = if guard.is_some() {
                 whole_lines(&path, len).unwrap_or(len)
             } else {
                 len
             };
             if keep == 0 {
-                if fix {
+                if guard.is_some() {
                     let _ = std::fs::remove_file(&path);
                 }
                 continue;
@@ -223,7 +251,7 @@ impl Spool {
                     keep = len;
                 }
             }
-            s.set(stem, keep, first_line_t(&path));
+            s.set(&stem, keep, first_line_t(&path));
         }
         drop(guard);
         s
@@ -232,7 +260,12 @@ impl Spool {
     /// Блокировка спула с ожиданием до [`LOCK_WAIT`] (модуль): `Ok(None)` — занята. Держится, пока
     /// открыт файл.
     fn lock(&self) -> std::io::Result<Option<File>> {
-        let until = Instant::now() + LOCK_WAIT;
+        self.lock_for(LOCK_WAIT)
+    }
+
+    /// [`Spool::lock`] с ожиданием до `wait`.
+    fn lock_for(&self, wait: Duration) -> std::io::Result<Option<File>> {
+        let until = Instant::now() + wait;
         loop {
             if let Some(f) = try_lock_file(&self.lock_path)? {
                 return Ok(Some(f));
@@ -348,9 +381,28 @@ impl Spool {
 
     /// Дописать строки `lines` (время `t`) в файл `stem` в пределе `max` байт (модуль): сначала
     /// место — старейшие строки спула удаляются, затем запись (каталог создаётся); всё — под
-    /// блокировкой спула, не взята — строки в [`Appended::busy`]. Файл есть на диске, а в
-    /// оглавлении нет — сперва входит в оглавление ([`Spool::adopt`]).
+    /// блокировкой спула (ожидание до [`LOCK_WAIT`]), не взята — [`Appended::busy`]. Файл есть
+    /// на диске, а в оглавлении нет — сперва входит в оглавление ([`Spool::adopt`]).
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "поток записи передаёт срок сам (append_within); append — тестам спула"
+        )
+    )]
     pub fn append(&mut self, stem: &str, lines: &[String], t: u64, max: u64) -> Appended {
+        self.append_within(stem, lines, t, max, LOCK_WAIT)
+    }
+
+    /// [`Spool::append`] с ожиданием блокировки до `wait` (закрытие `serve` ждёт дольше).
+    pub fn append_within(
+        &mut self,
+        stem: &str,
+        lines: &[String],
+        t: u64,
+        max: u64,
+        wait: Duration,
+    ) -> Appended {
         if !self.has(stem) {
             self.adopt(stem);
         }
@@ -366,24 +418,24 @@ impl Spool {
         if lines.is_empty() {
             return Appended {
                 dropped,
-                busy: 0,
+                busy: None,
                 failed: None,
             };
         }
         let records = || lines.iter().map(|l| line_records(l.as_bytes())).sum();
-        let guard = match std::fs::create_dir_all(&self.dir).and_then(|()| self.lock()) {
+        let guard = match std::fs::create_dir_all(&self.dir).and_then(|()| self.lock_for(wait)) {
             Ok(Some(g)) => g,
             Ok(None) => {
                 return Appended {
                     dropped,
-                    busy: records(),
+                    busy: Some(skip),
                     failed: None,
                 };
             }
             Err(e) => {
                 return Appended {
                     dropped,
-                    busy: 0,
+                    busy: None,
                     failed: Some((e, records())),
                 };
             }
@@ -402,7 +454,7 @@ impl Spool {
         if let Err(e) = written {
             return Appended {
                 dropped,
-                busy: 0,
+                busy: None,
                 failed: Some((e, records())),
             };
         }
@@ -414,7 +466,7 @@ impl Spool {
         self.total += need;
         Appended {
             dropped,
-            busy: 0,
+            busy: None,
             failed: None,
         }
     }
@@ -425,22 +477,11 @@ impl Spool {
     /// начало уже убрал другой `serve`, повторный срез по устаревшему `from` удалил бы
     /// недосланное).
     ///
-    /// Срез — под блокировкой спула от сверки первой строки до переименования (решение
-    /// контроллера M9.1): дописывать в это время некому. Не взята за [`LOCK_WAIT`] — ошибка
-    /// `WouldBlock`, файл прежний (срез — в следующий раз).
+    /// Критическая секция короткая (модуль, решение контроллера M9.1): остаток файла копируется во
+    /// временный файл без блокировки спула — дописывание идёт рядом; под блокировкой — сверка
+    /// первой строки, докопирование дописанного за это время и переименование. Не взята за
+    /// [`LOCK_WAIT`] — ошибка `WouldBlock`, файл прежний (срез — в следующий раз).
     pub fn cut_head(&mut self, stem: &str, from: u64, first: &[u8]) -> std::io::Result<bool> {
-        let Some(guard) = self.lock()? else {
-            return Err(busy());
-        };
-        let done = self.cut_head_locked(stem, from, first);
-        drop(guard);
-        done
-    }
-
-    /// [`Spool::cut_head`] под уже взятой блокировкой спула. Докопирование до конца файла и
-    /// дописанное после переименования — защита от процесса, который пишет без блокировки
-    /// **[решение исполнителя M9.1]**.
-    fn cut_head_locked(&mut self, stem: &str, from: u64, first: &[u8]) -> std::io::Result<bool> {
         let path = self.path(stem);
         let mut src = match File::open(&path) {
             Ok(f) => f,
@@ -450,48 +491,128 @@ impl Spool {
             }
             Err(e) => return Err(e),
         };
+        // первая строка другая — под блокировкой не станет прежней
         if !starts_with_line(&mut src, first)? {
             return Ok(false);
         }
         let len = src.metadata()?.len();
+        // основной объём — без блокировки; срез всего файла — удаление, копировать нечего
+        let mut pre = None;
+        if from < len {
+            let tmp = self.tmp_path(stem);
+            let copied = (|| {
+                src.seek(SeekFrom::Start(from))?;
+                let mut dst = private_options().open(&tmp)?;
+                let n = std::io::copy(&mut src, &mut dst)?;
+                dst.flush()?;
+                Ok(n)
+            })();
+            match copied {
+                Ok(n) => pre = Some((tmp, from + n)),
+                Err(e) => {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(e);
+                }
+            }
+        }
+        drop(src);
+        let guard = match self.lock() {
+            Ok(Some(g)) => g,
+            other => {
+                if let Some((tmp, _)) = &pre {
+                    let _ = std::fs::remove_file(tmp);
+                }
+                return other.and(Err(busy()));
+            }
+        };
+        let done = self.cut_head_locked(stem, from, first, pre);
+        drop(guard);
+        done
+    }
+
+    /// Временный файл остатка `stem` (имя — с pid и наносекундами: два процесса не совпадут).
+    fn tmp_path(&self, stem: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.subsec_nanos());
+        self.dir
+            .join(format!(".{stem}.jsonl.{}.{nanos}.tmp", std::process::id()))
+    }
+
+    /// [`Spool::cut_head`] под уже взятой блокировкой спула: дописывать некому. `pre` — остаток,
+    /// скопированный без блокировки (временный файл и докуда скопирован исходный): докопируется
+    /// хвост; нет его или исходный стал короче (хвост отрезан открытием) — копия с `from` заново.
+    /// Временный файл убирается при любом исходе, кроме переименования.
+    fn cut_head_locked(
+        &mut self,
+        stem: &str,
+        from: u64,
+        first: &[u8],
+        pre: Option<(PathBuf, u64)>,
+    ) -> std::io::Result<bool> {
+        let path = self.path(stem);
+        let drop_pre = |pre: &Option<(PathBuf, u64)>| {
+            if let Some((tmp, _)) = pre {
+                let _ = std::fs::remove_file(tmp);
+            }
+        };
+        let mut src = match File::open(&path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                drop_pre(&pre);
+                self.forget(stem);
+                return Ok(true);
+            }
+            Err(e) => {
+                drop_pre(&pre);
+                return Err(e);
+            }
+        };
+        let len = match starts_with_line(&mut src, first).and_then(|same| {
+            let len = src.metadata()?.len();
+            Ok(same.then_some(len))
+        }) {
+            Ok(Some(len)) => len,
+            other => {
+                drop_pre(&pre);
+                return other.map(|_| false);
+            }
+        };
         if from >= len {
+            drop(src);
+            drop_pre(&pre);
             self.forget(stem);
             return match std::fs::remove_file(&path) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
                 _ => Ok(true),
             };
         }
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.subsec_nanos());
-        let tmp = self
-            .dir
-            .join(format!(".{stem}.jsonl.{}.{nanos}.tmp", std::process::id()));
+        let (tmp, upto) = match pre {
+            Some((tmp, upto)) if upto <= len => (tmp, upto),
+            other => {
+                drop_pre(&other);
+                (self.tmp_path(stem), from)
+            }
+        };
         let copied = (|| {
-            src.seek(SeekFrom::Start(from))?;
-            let mut dst = private_options().open(&tmp)?;
-            // дописанное за время копии — следом, пока файл растёт
-            while std::io::copy(&mut src, &mut dst)? > 0 {}
+            let mut dst = if upto == from {
+                private_options().open(&tmp)?
+            } else {
+                std::fs::OpenOptions::new().append(true).open(&tmp)?
+            };
+            src.seek(SeekFrom::Start(upto))?;
+            std::io::copy(&mut src, &mut dst)?;
             dst.flush()
         })();
-        let moved = copied.and_then(|()| zam_core::fsx::rename_over(&tmp, &path));
-        if moved.is_err() {
-            let _ = std::fs::remove_file(&tmp);
-            return moved.map(|()| false);
-        }
-        // дописанное в прежний файл между последней копией и переименованием
-        let late = (|| -> std::io::Result<()> {
-            let mut rest = Vec::new();
-            src.read_to_end(&mut rest)?;
-            if !rest.is_empty() {
-                append_options().open(&path)?.write_all(&rest)?;
-            }
-            Ok(())
-        })();
+        // исходный закрывается до замены: FAT и exFAT не заменяют открытый файл
         drop(src);
+        if let Err(e) = copied.and_then(|()| zam_core::fsx::rename_over(&tmp, &path)) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
         let now = std::fs::metadata(&path).map_or(0, |m| m.len());
         self.set(stem, now, first_line_t(&path));
-        late.map(|()| true)
+        Ok(true)
     }
 
     /// Сверх `max` байт — старейшие строки (файлы по времени первой строки); итог — число
@@ -537,7 +658,7 @@ impl Spool {
                 Ok((cut, records, first.unwrap_or_default()))
             })();
             let cut = head.and_then(|(cut, records, first)| {
-                self.cut_head_locked(&stem, cut, &first)
+                self.cut_head_locked(&stem, cut, &first, None)
                     .map(|done| (done, records))
             });
             match cut {
@@ -554,16 +675,35 @@ impl Spool {
                     }
                 }
                 // файл не читается или не переписывается — удаляется целиком (оглавление в любом
-                // случае его забывает: цикл не крутится на месте)
+                // случае его забывает: цикл не крутится на месте); отброшено — его записи
                 Err(_) => {
+                    dropped += file_records(&path);
                     let _ = std::fs::remove_file(&path);
                     self.forget(&stem);
-                    dropped += 1;
                 }
             }
         }
         dropped
     }
+}
+
+/// Записей в файле `path` ([`line_records`] по строкам, хвост без `\n` — тоже строка); не
+/// читается с начала — одна, прочитанное до сбоя — в счёт.
+fn file_records(path: &Path) -> u64 {
+    let Ok(f) = File::open(path) else {
+        return 1;
+    };
+    let mut r = BufReader::new(f);
+    let (mut line, mut n) = (Vec::new(), 0);
+    loop {
+        line.clear();
+        match r.read_until(b'\n', &mut line) {
+            Ok(0) => break,
+            Ok(_) => n += line_records(&line),
+            Err(_) => break,
+        }
+    }
+    n.max(1)
 }
 
 /// Файл `f` (с начала) начинается строкой `first` (с `\n`); `first` пуст — да.
@@ -606,7 +746,7 @@ mod tests {
             if let Some((e, _)) = self.failed {
                 panic!("запись спула не удалась: {e}");
             }
-            assert_eq!(self.busy, 0, "блокировка спула не взята");
+            assert!(self.busy.is_none(), "блокировка спула не взята");
             self.dropped
         }
     }
@@ -808,9 +948,9 @@ mod tests {
         assert!(new_serve.is_empty());
     }
 
-    /// Решение контроллера M9.1: блокировка спула занята — дописывание не пишет (строки в
-    /// `busy`), срез отвечает `WouldBlock` и файл не трогает, `trim` не режет; освобождена —
-    /// всё как обычно.
+    /// Решение контроллера M9.1: блокировка спула занята — дописывание не пишет (`busy` — с
+    /// какой строки не записано), срез отвечает `WouldBlock`, файл не трогает и копию остатка
+    /// убирает, `trim` не режет; освобождена — всё как обычно.
     #[test]
     fn spool_busy_lock_skips() {
         let home = tmp("proxy-spool-busy");
@@ -823,12 +963,19 @@ mod tests {
         let usage = r#"{"t":2,"batch":{"rows":[{},{},{}],"batch_id":"b1"}}"#.to_string();
         let done = s.append("aaaa", &[line(2, 2), usage], 2, u64::MAX);
         assert!(done.failed.is_none());
-        assert_eq!((done.dropped, done.busy), (0, 4));
+        assert_eq!((done.dropped, done.busy), (0, Some(0)));
         let first = format!("{}\n", line(1, 0));
         let e = s
             .cut_head("aaaa", first.len() as u64, first.as_bytes())
             .unwrap_err();
         assert_eq!(e.kind(), std::io::ErrorKind::WouldBlock);
+        // копия остатка, сделанная без блокировки, убрана
+        let tmps = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .count();
+        assert_eq!(tmps, 0);
         assert_eq!(s.trim(0), 0);
         assert_eq!(std::fs::read_to_string(s.path("aaaa")).unwrap(), before);
         drop(held);
@@ -860,7 +1007,7 @@ mod tests {
                 let l = line(1, i);
                 let done = s.append("aaaa", std::slice::from_ref(&l), 1, u64::MAX);
                 assert!(done.failed.is_none(), "{:?}", done.failed);
-                if done.busy == 0 {
+                if done.busy.is_none() {
                     written.push(l);
                 }
             }
@@ -897,5 +1044,107 @@ mod tests {
         assert!(cuts > 0, "срезов не было");
         assert_eq!(consumed.len(), written.len(), "потеряно или удвоено");
         assert_eq!(consumed, written);
+    }
+
+    /// Решение контроллера M9.1 (пересмотр): срез большого файла копирует остаток без блокировки,
+    /// а дописывание рядом ждёт её недолго (2 мс) и, не дождавшись, повторяет те же строки по
+    /// порядку, как поток записи. После среза в файле — ровно дописанные строки, по порядку: ни
+    /// одна не потеряна и не удвоена.
+    #[test]
+    fn spool_cut_big_file_while_appending() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        const WAIT: Duration = Duration::from_millis(2);
+        let home = tmp("proxy-spool-cut-big");
+        let dir = home.join("spool");
+        let mut s = Spool::open(dir.clone());
+        // досланное начало — около 16 МиБ
+        let head: Vec<String> = (0..150_000).map(|i| line(1, i)).collect();
+        s.append("aaaa", &head, 1, u64::MAX).unwrap();
+        let from = s.total;
+        let first = format!("{}\n", head[0]);
+        drop(head);
+        let (stop, cutting) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let (busy, during) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+        let (w_stop, w_cutting, w_busy, w_during) = (
+            Arc::clone(&stop),
+            Arc::clone(&cutting),
+            Arc::clone(&busy),
+            Arc::clone(&during),
+        );
+        let w_dir = dir.clone();
+        let writer = std::thread::spawn(move || {
+            let mut w = Spool::open(w_dir);
+            let (mut written, mut queue) = (Vec::new(), std::collections::VecDeque::new());
+            let mut i = 1_000_000;
+            loop {
+                let stopping = w_stop.load(Ordering::SeqCst);
+                if stopping && queue.is_empty() {
+                    break;
+                }
+                if !stopping {
+                    queue.push_back(line(2, i));
+                    i += 1;
+                }
+                let batch: Vec<String> = queue.iter().cloned().collect();
+                let done = w.append_within("aaaa", &batch, 2, u64::MAX, WAIT);
+                assert!(done.failed.is_none(), "{:?}", done.failed);
+                let n = done.busy.unwrap_or(batch.len());
+                if done.busy.is_some() {
+                    w_busy.fetch_add(1, Ordering::Relaxed);
+                }
+                for _ in 0..n {
+                    written.push(queue.pop_front().unwrap());
+                }
+                if n > 0 && w_cutting.load(Ordering::SeqCst) {
+                    w_during.fetch_add(n as u64, Ordering::Relaxed);
+                }
+            }
+            written
+        });
+        // дописывание уже идёт
+        while std::fs::metadata(s.path("aaaa")).map_or(0, |m| m.len()) == from {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        cutting.store(true, Ordering::SeqCst);
+        let t0 = Instant::now();
+        let cut = loop {
+            match s.cut_head("aaaa", from, first.as_bytes()) {
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                other => break other,
+            }
+        };
+        let took = t0.elapsed();
+        cutting.store(false, Ordering::SeqCst);
+        assert!(cut.unwrap(), "срез не сделан");
+        std::thread::sleep(Duration::from_millis(20));
+        stop.store(true, Ordering::SeqCst);
+        let written = writer.join().unwrap();
+        eprintln!(
+            "ZAM_TIMING срез 16 МиБ при дописывании: {took:?}, дописано за срез — {}, \
+             блокировка занята — {} раз",
+            during.load(Ordering::Relaxed),
+            busy.load(Ordering::Relaxed)
+        );
+        let text = std::fs::read_to_string(s.path("aaaa")).unwrap();
+        let rest: Vec<&str> = text.lines().collect();
+        assert_eq!(rest.len(), written.len(), "потеряно или удвоено");
+        assert!(rest.iter().zip(&written).all(|(a, b)| a == b), "порядок");
+    }
+
+    /// M7 рецензии: файл, удалённый целиком, отброшен по числу записей (пачка расхода — её
+    /// строки, хвост без `\n` — тоже строка).
+    #[test]
+    fn file_records_counts_batches() {
+        let home = tmp("proxy-spool-file-records");
+        let path = home.join("x.jsonl");
+        let usage = r#"{"t":2,"batch":{"rows":[{},{},{}],"batch_id":"b1"}}"#;
+        let text = format!("{}\n{usage}\n{}", line(1, 0), line(1, 1));
+        std::fs::write(&path, text).unwrap();
+        assert_eq!(file_records(&path), 5);
+        assert_eq!(file_records(&home.join("нет.jsonl")), 1);
     }
 }

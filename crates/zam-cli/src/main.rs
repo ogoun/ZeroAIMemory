@@ -2116,9 +2116,12 @@ fn main() -> ExitCode {
     if let Cmd::Hook { kind, agent } = &cli.cmd {
         return ExitCode::from(cmd::hook::run(*kind, *agent, started));
     }
-    // посредник памяти (M9.1 §9.4): аварийный возврат агентов на прямой путь — любой командой,
-    // кроме хуков (у хуков — своя проверка с заметкой человеку); одна строка в stderr
-    if let Some(note) = cmd::proxy::emergency_note(&cmd::home_dir()) {
+    // посредник памяти (M9.1 §9.4): аварийный возврат агентов на прямой путь — перед командой
+    // человека (у хуков — своя проверка с заметкой человеку; служебные запуски — без него,
+    // решение контроллера M9.1); одна строка в stderr
+    if human_command(&cli.cmd)
+        && let Some(note) = cmd::proxy::emergency_note(&cmd::home_dir())
+    {
         eprintln!("{note}");
     }
     if let Cmd::Status { common } = &cli.cmd {
@@ -2137,6 +2140,32 @@ fn main() -> ExitCode {
             ExitCode::from(e.code)
         }
     }
+}
+
+/// Команда человека (M9.1 §9.4, решение контроллера M9.1): перед ней — аварийный возврат
+/// посредника памяти. Служебные запуски — без него: хуки (своя проверка), `zam mcp`, `zam proxy
+/// serve` и `zam proxy run`, фоновые режимы (`--background`) — их stderr человек не видит.
+fn human_command(c: &Cmd) -> bool {
+    use cmd::code::CodeCmd;
+    use cmd::proxy::ProxyCmd;
+    !matches!(
+        c,
+        Cmd::Hook { .. }
+            | Cmd::Mcp { .. }
+            | Cmd::Update {
+                background: true,
+                ..
+            }
+            | Cmd::Code {
+                cmd: CodeCmd::Sync {
+                    background: true,
+                    ..
+                }
+            }
+            | Cmd::Proxy {
+                cmd: ProxyCmd::Serve { .. } | ProxyCmd::Run { .. }
+            }
+    )
 }
 
 /// Подсказка к несуществующим `zam task set` и `zam task update` (M8.10 §17.4): агенты пробуют

@@ -20,11 +20,13 @@
 //!   адрес регистрации лишь сверяет с найденным ([`crate::cmd::proxy::record`]).
 //!
 //! Проверка надзирателя (M9.1 §9.3, §9.4; [`ensure`]) — хуки `session-start` и `prompt` (вызов —
-//! в `handle`, до работы хука): нет включённых агентов — ничего; есть `failed.json` — аварийный
-//! возврат агентов на прямой путь (`agents.lock` — не дольше 200 мс, не взят — в следующий раз)
-//! и заметка человеку один раз ([`with_note`]: у Claude Code — `systemMessage`, у Codex и Kimi —
-//! первой строкой вывода; в контрольной группе — только `systemMessage` Claude Code, решение
-//! контроллера M9.1); иначе `run.lock` без ожидания — свободен: надзиратель запускается
+//! в `handle`, до работы хука; у Kimi Code — и вне проектов памяти, решение контроллера M9.1):
+//! нет включённых агентов — только отложенная заметка о прежнем возврате (её оставила команда без
+//! терминала: `failed.handled.json` с `noted: false`, показывается один раз); есть `failed.json`
+//! — аварийный возврат агентов на прямой путь (`agents.lock` — не дольше 200 мс, не взят — в
+//! следующий раз) и заметка человеку ([`with_note`]: у Claude Code — `systemMessage`, у Codex и
+//! Kimi — первой строкой вывода; в контрольной группе — только `systemMessage` Claude Code,
+//! решение контроллера M9.1); иначе `run.lock` без ожидания — свободен: надзиратель запускается
 //! отсоединённо, хук его не ждёт. Без сети и без подключения к порту.
 use std::path::Path;
 
@@ -119,19 +121,27 @@ fn write(env: &Env, paths: &ProxyPaths, agent: Agent, session_id: &str, solution
 }
 
 /// Проверка надзирателя посредника хуком (см. модуль): заметка человеку после аварийного возврата
-/// или `None`. Сбой запуска — строка в журнал посредника.
-pub fn ensure(home: &Path) -> Option<String> {
-    if !supervise::run_allowed() {
-        return None;
-    }
+/// или `None`. `can_note` — вывод этого хука дойдёт до человека: нет (`session-start` Kimi Code
+/// вне проектов памяти) — заметка остаётся отложенной (`noted: false`) для следующего хука. Сбой
+/// запуска — строка в журнал посредника.
+pub fn ensure(home: &Path, can_note: bool) -> Option<String> {
     let paths = ProxyPaths::new(home);
+    // `agents.json` читается и в тестах с запретом надзирателя: замеры П13 — с ним (решение
+    // контроллера M9.1)
     if !supervise::any_enabled(&paths) {
+        // заметка, отложенная командой без терминала (решение контроллера M9.1)
+        return (can_note && supervise::run_allowed())
+            .then(|| supervise::take_note(home, supervise::HOOK_LOCK_WAIT))
+            .flatten();
+    }
+    if !supervise::run_allowed() {
         return None;
     }
     if paths.failed().exists() {
         // `agents.lock` — не дольше 200 мс: хук быстрый (решение контроллера M9.1)
-        return supervise::handle_failed(home, supervise::HOOK_LOCK_WAIT)
-            .map(|r| supervise::failed_note(&r));
+        return supervise::handle_failed(home, supervise::HOOK_LOCK_WAIT, can_note)
+            .filter(|_| can_note)
+            .map(|f| f.note());
     }
     if let Err(e) = supervise::start_detached(home) {
         crate::cmd::proxy::log::log(
@@ -146,7 +156,7 @@ pub fn ensure(home: &Path) -> Option<String> {
 /// ([`Output::ContextNote`]), у Codex и Kimi Code — первой строкой контекста; вид вывода без
 /// контекста — как был.
 pub fn with_note(agent: Agent, event: &str, out: Output, note: &str) -> Output {
-    match super::session_start::add_update_note(agent, event, out, note) {
+    match super::session_start::add_note(agent, event, out, note) {
         Ok(out) | Err(out) => out,
     }
 }
