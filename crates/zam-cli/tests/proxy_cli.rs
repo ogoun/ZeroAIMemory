@@ -11,6 +11,13 @@
 //! переменные агентов и ставит заглушку автозапуска; `serve` — [`common::proxy::Proxy`]
 //! (`--port 0`, убивается в `Drop`); надзиратель не запускается (`ZAM_TEST_PROXY_RUN=0`, кроме
 //! проверки, что `zam status` не делает возврата, — там включённых агентов нет).
+//!
+//! Release: подмену автозапуска `ZAM_TEST_AUTOSTART_DIR` читает только отладочная сборка
+//! (ловушка i:01M9B4J4VCEEYA2K7ENREM9Q12) — `zam proxy status` в release смотрит настоящий
+//! автозапуск (`HKCU\…\Run` владельца), и ответ `autostart` зависит от машины. Тесты, которые его
+//! читают (`proxy_status_json_fields`, `proxy_status_not_responding`), в release пропускаются
+//! (`ignore`, решение контроллера M9.1 i:01M9B9NHQNEW1TA1QJ4S1EHP6Z); `zam status`, `zam usage`,
+//! `zam proxy stop|restart` автозапуск не читают.
 mod common;
 
 use std::io::{BufRead, BufReader, Write};
@@ -81,6 +88,10 @@ const STATUS_KEYS: [&str; 27] = [
 /// из `/_zam/status`; `conns` — без соединения самой команды; текст — строка «работает (агенты:
 /// …)» и адрес. Посредник остановлен — те же ключи, `state: not_running`, счётчики `null`, код 2.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: нет тестовых подмен — настоящий надзиратель, HKCU или ZAM_TEST_* (см. шапку файла)"
+)]
 fn proxy_status_json_fields() {
     let home = common::sandbox("proxy-cli", "status-json");
     write_agents(
@@ -190,6 +201,10 @@ fn busy_stub() -> (u16, Arc<AtomicUsize>) {
 /// запущен»: `state: not_responding`, причина «занят (ответ 503)», pid и порт из `run.json`, код
 /// 2; `zam status` в ту же минуту показывает то же состояние (общая функция состояния).
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: нет тестовых подмен — настоящий надзиратель, HKCU или ZAM_TEST_* (см. шапку файла)"
+)]
 fn proxy_status_not_responding() {
     let home = common::sandbox("proxy-cli", "status-busy");
     write_agents(

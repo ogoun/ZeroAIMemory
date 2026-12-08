@@ -86,6 +86,8 @@
 //! M9.1). Сменились порт или ключ установки — включение
 //! переписывает адреса всех включённых агентов (`agents::stale`, их файлы — в вопросе; M4); без
 //! согласия на файлы — «уже включён (адреса посредника не обновлены — повторите с --yes)».
+//! Агент подключения с прокси SOCKS или неразбираемым адресом прокси не включается (§4.3,
+//! предупреждение `agents::enable`), остальные включаются; с `--proxy on` — код 1 после итога.
 //! Включённый агент — в файле, записанном при включении (`agents::target_path`), и не «не
 //! найден» при другом каталоге по окружению (рецензия задачи 9, раунд 2, B).
 // порог сжатия контекста агента (`--compact`, M8.5 §3 п. 2)
@@ -325,19 +327,28 @@ impl ProxyInit {
         match port_and_key(home)
             .and_then(|(port, key)| agents::enable(home, &self.todo, port, &key, false))
         {
-            Ok(mut l) => {
-                lines.append(&mut l);
-                // автозапуск и надзиратель — как у `zam proxy enable` (решение контроллера M9.1)
-                lines.extend(super::proxy::supervise::bring_up(home));
-                // только переписаны адреса включённых (M4): агенты подключения — как были
-                let state = if !self.todo.is_empty() {
+            Ok(done) => {
+                lines.extend(done.lines);
+                // автозапуск и надзиратель — как у `zam proxy enable` (решение контроллера M9.1),
+                // если есть включённые агенты
+                let p = super::proxy::paths::ProxyPaths::new(home);
+                if super::proxy::supervise::any_enabled(&p) {
+                    lines.extend(super::proxy::supervise::bring_up(home));
+                }
+                // только переписаны адреса включённых (M4): агенты подключения — как были;
+                // агент с прокси SOCKS не включён (§4.3)
+                let state = if self.todo.iter().any(|a| !done.refused.contains(a)) {
                     "включён"
                 } else if self.already {
                     "уже включён"
                 } else {
                     "не включён"
                 };
-                (lines, state, None)
+                // агент подключения не включён (прокси SOCKS): с `--proxy on` — код 1 после
+                // итога, без флага — предупреждение уже в строках **[решение исполнителя M9.1]**
+                let err = (!done.refused.is_empty() && self.flag == Some(OnOff::On))
+                    .then(|| CliError::new(crate::client::EXIT_CONFIG, String::new()));
+                (lines, state, err)
             }
             Err(e) => fail(lines, e),
         }

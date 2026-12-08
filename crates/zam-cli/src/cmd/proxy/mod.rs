@@ -29,7 +29,9 @@
 //!   коды команд сервера; 2 — сервер не поддерживает режимы (нет признака `memory_proxy`, как у
 //!   `zam usage`); 3 — менять режим только в WebUI (с подсказкой). `zam proxy
 //!   enable|disable`: 1 — агент не найден, файл настроек не читается или не проходит проверку
-//!   (прокси Codex без петли в `NO_PROXY`), `disable` не вернул файл какого-то агента. `zam proxy
+//!   (прокси Codex без петли в `NO_PROXY`), названный агент не включён из-за прокси SOCKS (после
+//!   включения остальных; без агента — 1, только если включать нечего), `disable` не вернул файл
+//!   какого-то агента. `zam proxy
 //!   status`: 2 — посредник не работает: не запущен, выключен, не ответил или не опознан. `zam
 //!   proxy stop`: 0 — остановлен или не был запущен; 1 — какой-то процесс не остановлен
 //!   (предупреждение). `zam proxy restart`: 2 — надзирателя нет (подсказка `zam proxy run`),
@@ -241,9 +243,18 @@ fn enable(arg: Option<AgentArg>) -> Result<(), CliError> {
         )));
     }
     let (port, key) = port_and_key(&home)?;
-    print_lines(&agents::enable(&home, &list, port, &key, arg.is_none())?);
-    // автозапуск и надзиратель (решение контроллера M9.1): не поднялся — предупреждение
-    print_lines(&supervise::bring_up(&home));
+    let done = agents::enable(&home, &list, port, &key, arg.is_none())?;
+    print_lines(&done.lines);
+    // автозапуск и надзиратель (решение контроллера M9.1): не поднялся — предупреждение; ни
+    // одного включённого (названные не включены: прокси SOCKS) — не ставятся
+    if supervise::any_enabled(&paths::ProxyPaths::new(&home)) {
+        print_lines(&supervise::bring_up(&home));
+    }
+    // названный агент не включён (прокси SOCKS, §4.3) — код 1, как у названного агента, которого
+    // нет; без агента — пропуск, как у не найденного **[решение исполнителя M9.1]**
+    if arg.is_some() && !done.refused.is_empty() {
+        return Err(CliError::new(crate::client::EXIT_CONFIG, String::new()));
+    }
     Ok(())
 }
 

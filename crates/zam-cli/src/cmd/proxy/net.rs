@@ -52,7 +52,9 @@
 //!   нет; §10.1). SOCKS (ureq собран без него) и неразбираемый адрес — отказ [`NetError`], маршрут
 //!   отвечает 502 **[решение исполнителя M9.1, принято контроллером]**: запрос не уходит к API в
 //!   обход прокси агента — прямой путь из сети, где агент ходит через прокси, раскрыл бы API
-//!   настоящий адрес пользователя.
+//!   настоящий адрес пользователя. Та же проверка ([`http_proxy`]) — у включения
+//!   ([`unfit_proxy`]): агент с таким прокси не включается (решение контроллера M9.1
+//!   i:01M9B5DQ71EPKADBGVHSW6BCAN).
 //! - **[`NetCache`]** — для приёма: агент ureq ([`upstream::upstream_agent`]) на пару (агент,
 //!   прокси), прокси — по вышестоящему адресу запроса.
 //!   - Источник агента перечитывается, когда изменилась его отметка (время изменения, размер) и
@@ -140,6 +142,35 @@ impl std::fmt::Display for NetError {
 }
 
 impl std::error::Error for NetError {}
+
+/// Прокси агента не годится посреднику (модуль): ureq ходит только через HTTP(S)-прокси.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unfit {
+    /// SOCKS (ureq собран без него).
+    Socks,
+    /// Адрес не разбирается как адрес HTTP(S)-прокси.
+    Unparsed,
+}
+
+impl Unfit {
+    /// Что не так — для ответа 502 и журнала посредника, без значения прокси.
+    fn why(self) -> &'static str {
+        match self {
+            Unfit::Socks => "SOCKS, а посредник памяти ходит к API только через HTTP(S)-прокси",
+            Unfit::Unparsed => "не разбирается как адрес HTTP(S)-прокси",
+        }
+    }
+}
+
+/// Прокси `p` как HTTP(S)-прокси ureq; SOCKS или не разбирается — [`Unfit`] (модуль). Одна
+/// проверка у приёма ([`NetCache::agent_for`]) и у включения ([`unfit_proxy`]).
+fn http_proxy(p: &str) -> Result<ureq::Proxy, Unfit> {
+    match ureq::Proxy::new(p) {
+        Ok(px) if matches!(px.protocol(), ProxyProtocol::Http | ProxyProtocol::Https) => Ok(px),
+        Ok(_) => Err(Unfit::Socks),
+        Err(_) => Err(Unfit::Unparsed),
+    }
+}
 
 /// Окружение посредника для [`NetCache`]: ключи прокси (любой регистр) и каталоги агентов;
 /// переменные не в UTF-8 пропускаются.
@@ -412,11 +443,43 @@ pub fn agent_net(agent: Agent, home: &Path, env: &[(String, String)]) -> AgentNe
 /// приёма (`zam proxy enable`: прокси Codex на пути к посреднику — в каталоге правимого файла,
 /// у включённого — записанного в `agents.json`, рецензия задачи 9, раунд 2).
 pub fn agent_net_in(agent: Agent, dir: &Path, env: &[(String, String)]) -> AgentNet {
-    let file = read_source(agent, &source_in(agent, dir))
+    net_of(agent, &source_in(agent, dir), env, &ClaudeUndo::default())
+}
+
+/// Прокси агента `agent` разово: файл источника `source` (нет файла или сбой чтения — только
+/// окружение `env`), у Claude Code — с прежними значениями `NO_PROXY` вместо наших (`undo`).
+fn net_of(agent: Agent, source: &Path, env: &[(String, String)], undo: &ClaudeUndo) -> AgentNet {
+    let file = read_source(agent, source)
         .ok()
         .flatten()
         .unwrap_or_default();
-    resolve(agent, &file, env)
+    resolve(agent, &undo.apply(file), env)
+}
+
+/// Проверка прокси агента при включении (`zam proxy enable`, `zam init --proxy on`; §4.3,
+/// решение контроллера M9.1 i:01M9B5DQ71EPKADBGVHSW6BCAN) тем же разбором, что у приёма
+/// ([`NetCache::agent_for`]): файл источника — в каталоге настроек агента `dir`, затем окружение
+/// `env` (команды); у Claude Code — без добавки `NO_PROXY` записи `af` ([`ClaudeUndo`]). Прокси
+/// хоть одного вышестоящего адреса `urls` ([`proxy_for`], с `NO_PROXY`) не годится — вид отказа и
+/// файл источника (для текста); годится или напрямую — `None`.
+pub fn unfit_proxy(
+    agent: Agent,
+    dir: &Path,
+    env: &[(String, String)],
+    af: &AgentsFile,
+    urls: &[String],
+) -> Option<(Unfit, PathBuf)> {
+    let source = source_in(agent, dir);
+    let undo = if agent == Agent::Claude {
+        ClaudeUndo::of(af)
+    } else {
+        ClaudeUndo::default()
+    };
+    let net = net_of(agent, &source, env, &undo);
+    urls.iter()
+        .filter_map(|u| proxy_for(&net, u))
+        .find_map(|p| http_proxy(&p).err())
+        .map(|u| (u, source))
 }
 
 /// Прокси агента `net` задан (любой из `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`), а его
@@ -669,19 +732,17 @@ fn build(agent: Agent, proxy: Option<&str>, source: &Path) -> Result<ureq::Agent
     let Some(p) = proxy else {
         return Ok(upstream::upstream_agent(None));
     };
-    let what = match ureq::Proxy::new(p) {
-        Ok(px) if matches!(px.protocol(), ProxyProtocol::Http | ProxyProtocol::Https) => {
-            return Ok(upstream::upstream_agent(Some(px)));
-        }
-        Ok(_) => "SOCKS, а посредник памяти ходит к API только через HTTP(S)-прокси",
-        Err(_) => "не разбирается как адрес HTTP(S)-прокси",
+    let unfit = match http_proxy(p) {
+        Ok(px) => return Ok(upstream::upstream_agent(Some(px))),
+        Err(u) => u,
     };
     Err(NetError {
         why: format!(
-            "прокси агента {} ({} или окружение посредника) — {what}: запрос не отправлен, в \
+            "прокси агента {} ({} или окружение посредника) — {}: запрос не отправлен, в \
              обход прокси агента посредник к API не ходит",
             agent.name(),
-            source.display()
+            source.display(),
+            unfit.why()
         ),
     })
 }

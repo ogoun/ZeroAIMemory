@@ -370,6 +370,110 @@ fn proxy_enable_codex_env_proxy_blocks() {
     );
 }
 
+/// §4.3 (решение контроллера M9.1 i:01M9B5DQ71EPKADBGVHSW6BCAN): прокси SOCKS в `.env` Codex —
+/// `zam proxy enable` без агента включает Claude Code, а Codex нет (код 0, файл Codex побайтно
+/// прежний, копии и записи нет); `enable codex` — код 1 без записи; адрес прокси, который не
+/// разбирается, — тоже отказ (код 1), раньше проверки `NO_PROXY`. Уже включённый агент с прокси
+/// SOCKS остаётся включённым с предупреждением. Значения прокси в выводе нет.
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: нет тестовых подмен — настоящий надзиратель, HKCU или ZAM_TEST_* (см. шапку файла)"
+)]
+fn enable_refuses_socks_agent_proxy() {
+    let h = Home::new("socks");
+    h.put(CLAUDE_FILE, lf(CLAUDE));
+    h.put(CODEX_FILE, lf(CODEX));
+    let secret = ["s0", "cks", "-pw"].concat();
+    h.put(
+        ".codex/.env",
+        format!("ALL_PROXY=socks5://user:{secret}@socks.example:1080\n"),
+    );
+    let stub = h.codex_stub(true);
+    let clean = |o: &Output| {
+        for s in [err(o), out(o)] {
+            assert!(!s.contains(&secret) && !s.contains("socks.example"), "{s}");
+        }
+    };
+    let codex_untouched = || {
+        assert_eq!(h.text(CODEX_FILE), lf(CODEX));
+        assert!(!h.path(&format!("{CODEX_FILE}.zam-proxy.bak")).exists());
+        assert_eq!(h.agents()["agents"]["codex"]["enabled"], Value::Null);
+    };
+
+    // без агента: Claude Code включён, Codex — нет, код 0
+    let o = h.zam_codex(&stub, &["proxy", "enable"]);
+    ok(&o);
+    clean(&o);
+    let all = format!("{}{}", out(&o), err(&o));
+    assert!(all.contains("Codex: прокси агента SOCKS"), "{all}");
+    assert!(all.contains("агент остаётся на прямом пути"), "{all}");
+    assert!(
+        all.contains(&h.path(".codex").join(".env").display().to_string()),
+        "{all}"
+    );
+    codex_untouched();
+    assert!(h.text(CLAUDE_FILE).contains("ANTHROPIC_BASE_URL"));
+    assert_eq!(h.agents()["agents"]["claude-code"]["enabled"], true);
+
+    // названный — код 1, файлы прежние
+    let o = h.zam_codex(&stub, &["proxy", "enable", "codex"]);
+    assert_eq!(o.status.code(), Some(1), "{}", err(&o));
+    clean(&o);
+    codex_untouched();
+
+    // адрес прокси не разбирается — отказ, хотя петля в `NO_PROXY` есть
+    h.put(
+        ".codex/.env",
+        "HTTPS_PROXY=ftp://h:21\nNO_PROXY=127.0.0.1,localhost\n",
+    );
+    let o = h.zam_codex(&stub, &["proxy", "enable", "codex"]);
+    assert_eq!(o.status.code(), Some(1), "{}", err(&o));
+    let all = format!("{}{}", out(&o), err(&o));
+    assert!(all.contains("адрес прокси агента не разбирается"), "{all}");
+    codex_untouched();
+
+    // уже включённый Claude Code с прокси SOCKS — остаётся включённым, с предупреждением
+    let mut s: Value = serde_json::from_str(&h.text(CLAUDE_FILE)).unwrap();
+    s["env"]["HTTPS_PROXY"] = json!(format!("socks5://user:{secret}@socks.example:1080"));
+    h.put(CLAUDE_FILE, serde_json::to_string_pretty(&s).unwrap());
+    let o = h.zam(&["proxy", "enable", "claude"]);
+    ok(&o);
+    clean(&o);
+    let all = format!("{}{}", out(&o), err(&o));
+    assert!(all.contains("ответ 502"), "{all}");
+    assert_eq!(h.agents()["agents"]["claude-code"]["enabled"], true);
+
+    // `zam init --agent both`: Claude Code включён, Codex — нет; с `--proxy on` — код 1 после
+    // итога, без флага (умолчание сервера) — код 0
+    let url = setup_server(Arc::new(AtomicBool::new(true)));
+    for (name, extra, code) in [
+        ("socks-init-on", &["--proxy", "on"][..], 1),
+        ("socks-init-default", &[][..], 0),
+    ] {
+        let h = Home::new(name);
+        h.put(CLAUDE_FILE, lf(CLAUDE));
+        h.put(CODEX_FILE, lf(CODEX));
+        h.put(
+            ".codex/.env",
+            format!("ALL_PROXY=socks5://user:{secret}@socks.example:1080\n"),
+        );
+        let o = zam_init(&h, &url, "both", extra);
+        assert_eq!(o.status.code(), Some(code), "{name}: {}", err(&o));
+        clean(&o);
+        let all = format!("{}{}", out(&o), err(&o));
+        assert!(all.contains("Codex: прокси агента SOCKS"), "{name}: {all}");
+        assert!(
+            out(&o).contains("Посредник памяти: включён"),
+            "{name}: {all}"
+        );
+        assert_eq!(h.text(CODEX_FILE), lf(CODEX), "{name}");
+        let a = h.agents();
+        assert_eq!(a["agents"]["claude-code"]["enabled"], true, "{name}: {a}");
+        assert_eq!(a["agents"]["codex"]["enabled"], Value::Null, "{name}: {a}");
+    }
+}
+
 /// §4.1: Kimi Code — `[providers."zam-kimi"]` — копия провайдера подписки с `oauth` и адресом
 /// посредника; алиасы `zam/…` с `provider = "zam-kimi"` и « (zam)»; `default_model` переключён;
 /// `[[hooks]]`, провайдер и алиасы подписки целы; в `agents.json` — хост, без содержимого таблиц.

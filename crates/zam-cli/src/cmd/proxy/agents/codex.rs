@@ -33,6 +33,7 @@ use zam_core::CODEX_BIN_ENV;
 
 use super::super::agents_file::AgentEntry;
 use super::super::net;
+use super::super::route::UpstreamKind;
 use super::keys::{set_str, toml_doc};
 use super::{Change, Ctx, WARN, clean_url, prior};
 use crate::client::CliError;
@@ -89,6 +90,16 @@ pub fn login_for(prev: Option<&AgentEntry>, old: Option<&str>) -> Result<Option<
     match was_of(prev, old) {
         Ok(was) if upstream_of(was.as_deref()).is_none() => login().map(Some),
         _ => Ok(None),
+    }
+}
+
+/// Маршрут посредника по плану включения `ch`: адрес с окончанием `/codex/backend-api/codex` —
+/// вход ChatGPT, иначе `/codex/v1` (проверка прокси Codex при включении, §4.3).
+pub(super) fn route_kind(ch: &Change) -> UpstreamKind {
+    if ch.ours.get(KEY).is_some_and(|u| u.ends_with(BACKEND_TAIL)) {
+        UpstreamKind::CodexBackend
+    } else {
+        UpstreamKind::CodexV1
     }
 }
 

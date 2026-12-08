@@ -21,6 +21,16 @@
 //!   включении (`file` в `agents.json`), а не по текущему окружению: смена `CLAUDE_CONFIG_DIR`,
 //!   `CODEX_HOME`, `KIMI_CODE_HOME` не переносит включение; у названного агента с другим
 //!   каталогом — предупреждение «сначала выключите» (рецензия задачи 9, раунд 2, B).
+//! - **Прокси агента** (§4.3; решение контроллера M9.1 i:01M9B5DQ71EPKADBGVHSW6BCAN): сеть
+//!   агента — тем же разбором, что у посредника (`net::unfit_proxy`: файл агента, окружение
+//!   команды, `NO_PROXY` для вышестоящих адресов плана). SOCKS или неразбираемый адрес —
+//!   предупреждение без значения прокси, агент не включается (файлы не трогаются), остальные
+//!   включаются; уже включённый — только предупреждение **[решение исполнителя M9.1]**. Такие
+//!   агенты — в [`Enabled::refused`]; код выхода — у вызывающего: `zam proxy enable` без агента —
+//!   0, а включать нечего — 1 без записи файлов (как Kimi Code без подписки); с названным агентом
+//!   — 1 после включения остальных; `zam init --proxy on` — 1 после итога, без флага —
+//!   предупреждение. Проверка — раньше ошибок плана: прокси SOCKS в `.env` Codex без петли в
+//!   `NO_PROXY` — отказ SOCKS, а не подсказка строки `NO_PROXY`.
 //! - Вид входа Codex (`codex login status`, до 10 с) — до блокировки (рецензия задачи 9, M2).
 //! - `zam proxy enable` без агента пропускает Kimi Code без провайдера подписки с
 //!   предупреждением, остальные включаются; включать нечего — код 1; уже включённый пропущенный
@@ -55,6 +65,7 @@ use std::path::{Path, PathBuf};
 use super::agents_file::{AGENTS_V, AgentEntry, AgentsFile, read_agents, write_agents};
 use super::net;
 use super::paths::ProxyPaths;
+use super::route::{self, UpstreamKind};
 use crate::client::CliError;
 use crate::cmd::hook::Agent;
 use crate::cmd::hook::cache::now_rfc3339;
@@ -235,6 +246,78 @@ fn codex_login(ctx: &Ctx, paths: &ProxyPaths) -> Result<Option<codex::Login>, Cl
     }
 }
 
+/// Итог включения ([`enable`]).
+#[derive(Debug, Default)]
+pub struct Enabled {
+    /// Строки отчёта (предупреждения — с [`WARN`]).
+    pub lines: Vec<String>,
+    /// Названные агенты, которых включение не взяло: прокси агента SOCKS или его адрес не
+    /// разбирается (§4.3). Код выхода решает вызывающий (см. модуль).
+    pub refused: Vec<Agent>,
+}
+
+/// Вышестоящие адреса агента `agent` после включения — как их возьмёт посредник
+/// (`route::upstream_base`): по плану `ch` (свой адрес пользователя, вид входа Codex, хосты Kimi
+/// Code); без плана (план не удался) — умолчания маршрутов агента.
+fn upstream_urls(agent: Agent, ch: Option<&Change>) -> Vec<String> {
+    let entry = AgentEntry {
+        upstream: ch.and_then(|c| c.upstream.clone()),
+        kimi_hosts: ch.map(|c| c.kimi_hosts.clone()).unwrap_or_default(),
+        ..AgentEntry::default()
+    };
+    let kinds = match (agent, ch) {
+        (Agent::Claude, _) => vec![UpstreamKind::Claude],
+        (Agent::Codex, Some(c)) => vec![codex::route_kind(c)],
+        (Agent::Codex, None) => vec![UpstreamKind::CodexBackend, UpstreamKind::CodexV1],
+        (Agent::Kimi, _) => entry
+            .kimi_hosts
+            .keys()
+            .map(|h| UpstreamKind::Kimi { host: h.clone() })
+            .collect(),
+    };
+    let af = AgentsFile {
+        agents: BTreeMap::from([(agent.name().to_string(), entry)]),
+        ..AgentsFile::default()
+    };
+    kinds
+        .iter()
+        .filter_map(|k| route::upstream_base(&af, k).ok())
+        .collect()
+}
+
+/// Прокси агента `agent` (файл настроек `path`, `agents.json` до включения `af`, план `ch`) не
+/// годится посреднику ([`net::unfit_proxy`]): строка отчёта без значения прокси; годится — `None`.
+/// `was_on` — агент уже включён: его запросы через посредник уже получают ответ 502.
+fn unfit_line(
+    ctx: &Ctx,
+    agent: Agent,
+    path: &Path,
+    af: &AgentsFile,
+    ch: Option<&Change>,
+    was_on: bool,
+) -> Option<String> {
+    let dir = path.parent()?;
+    let (unfit, src) = net::unfit_proxy(agent, dir, &ctx.env, af, &upstream_urls(agent, ch))?;
+    let what = match unfit {
+        net::Unfit::Socks => "прокси агента SOCKS",
+        net::Unfit::Unparsed => "адрес прокси агента не разбирается",
+    };
+    let tail = if was_on {
+        format!(
+            "его запросы через посредник получают ответ 502; вернуть агента на прямой путь: zam \
+             proxy disable {}",
+            arg(agent)
+        )
+    } else {
+        "агент остаётся на прямом пути".to_string()
+    };
+    Some(format!(
+        "{}: {what} ({} или окружение) — посредник поддерживает только HTTP(S)-прокси; {tail}",
+        title(agent),
+        src.display()
+    ))
+}
+
 /// План одного агента.
 enum Planned {
     /// Прежний текст файла и план правки.
@@ -270,16 +353,17 @@ fn plan_one(
 }
 
 /// Направить агентов `agents` через посредник на порту `port` с ключом установки `key` (см.
-/// модуль): строки отчёта; файл названного агента, который не читается или не проходит проверку,
-/// — ошибка без записи файлов агентов. `soft_kimi` — `zam proxy enable` без агента: Kimi Code без
-/// провайдера подписки пропускается с предупреждением, а не включён ни один названный — код 1.
+/// модуль): строки отчёта и названные агенты с прокси SOCKS, которых включение не взяло; файл
+/// названного агента, который не читается или не проходит проверку, — ошибка без записи файлов
+/// агентов. `soft_kimi` — `zam proxy enable` без агента: Kimi Code без провайдера подписки
+/// пропускается с предупреждением, а не включён ни один названный — код 1.
 pub fn enable(
     home: &Path,
     agents: &[Agent],
     port: u16,
     key: &str,
     soft_kimi: bool,
-) -> Result<Vec<String>, CliError> {
+) -> Result<Enabled, CliError> {
     let paths = ProxyPaths::new(home);
     let ctx = Ctx {
         home,
@@ -310,6 +394,7 @@ pub fn enable(
     let mut all_current = true;
     let mut named_ready = 0;
     let mut skipped = Vec::new();
+    let mut refused = Vec::new();
     for (agent, is_named) in list {
         let prev = af.agents.get(agent.name());
         let was_on = prev.is_some_and(|e| e.enabled);
@@ -348,7 +433,24 @@ pub fn enable(
             ));
         }
         let login = if is_named { login } else { None };
-        match plan_one(&ctx, agent, prev, &path, login, soft_kimi && is_named) {
+        let planned = plan_one(&ctx, agent, prev, &path, login, soft_kimi && is_named);
+        // прокси агента SOCKS или не разбирается (§4.3; решение контроллера M9.1
+        // i:01M9B5DQ71EPKADBGVHSW6BCAN) — раньше ошибок плана (прокси Codex без петли в
+        // `NO_PROXY`): такой агент не включается, остальные включаются; уже включённый остаётся
+        // включённым с предупреждением **[решение исполнителя M9.1]**
+        let ch = match &planned {
+            Ok(Planned::Ready(_, ch)) => Some(ch),
+            _ => None,
+        };
+        if let Some(why) = unfit_line(&ctx, agent, &path, &af, ch, was_on) {
+            lines.push(format!("{WARN}{why}"));
+            if !was_on {
+                skipped.push(why);
+                refused.push(agent);
+                continue;
+            }
+        }
+        match planned {
             Ok(Planned::Ready(old, change)) => {
                 named_ready += usize::from(is_named);
                 plans.push((agent, path, old, change));
@@ -382,6 +484,11 @@ pub fn enable(
             "не включён ни один агент: {}",
             skipped.join("; ")
         )));
+    }
+    // названные не включены (прокси SOCKS), переписывать нечего — без записи и без снятия
+    // аварийной отметки: включать нечего
+    if plans.is_empty() && !refused.is_empty() {
+        return Ok(Enabled { lines, refused });
     }
     // аварийная отметка `failed.json` снимается под той же блокировкой, до записи: хук с
     // аварийным возвратом, ждущий `agents.lock`, после неё не выключит только что включённых
@@ -419,7 +526,7 @@ pub fn enable(
     }
     match failed {
         Some(e) => Err(e),
-        None => Ok(lines),
+        None => Ok(Enabled { lines, refused }),
     }
 }
 
