@@ -64,6 +64,8 @@ async fn index_status_rules_heavy_shape() {
         json!({"rules": {
             "solution": null, "count": 0, "l1_tokens": 0,
             "warn_count": 10, "warn_tokens": 1500, "warning": null,
+            // правила проекта (M9.1, §7.3): решения в запросе нет — `null`
+            "project": null,
         }})
     );
     // 10 коротких — ещё не много

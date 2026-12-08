@@ -39,6 +39,10 @@
 //! `/problems/secrets-detected` с `secrets_detected: [{kind, line}]` до записи: ревизия с секретом
 //! не появляется. Нет поля или `false` — как 0.0.17.
 //!
+//! **Правила проекта** (M9.1, правила проекта §5.3): запись в каталог `rules/` решения по токену
+//! без `rules.agent_write` — 403 ([`crate::api::scope::guard_project_rules`]): узел по id — в
+//! `node_scope`, путь создания и новый путь переноса — здесь.
+//!
 //! Пределы: текст заметки при создании и замене и итог PATCH — не больше
 //! `limits.note_max_bytes` (иначе 413, ничего не записано); тело запроса ограничено
 //! слоем `DefaultBodyLimit` (см. `api::router`).
@@ -58,7 +62,7 @@ use zam_store::{
 
 use super::{audit_node, write_error};
 use crate::api::entries::idempotency_key;
-use crate::api::scope::{Mode, live, node_scope, space_scope, user_db};
+use crate::api::scope::{Mode, guard_project_rules, live, node_scope, space_scope, user_db};
 use crate::api::spaces::readable_space_ids;
 use crate::api::{agent_view, secret_restore};
 use crate::api::{json_body, query};
@@ -198,6 +202,8 @@ pub async fn create(
     let path = NodePath::parse(&req.path)?;
     let key = idempotency_key(&headers)?;
     let sc = space_scope(&st, &p, &headers, &req.space, Mode::Write).await?;
+    // правила проекта (M9.1, правила проекта §5.3): путь запроса — заметка и папка
+    guard_project_rules(&st, &p, &sc.space, sc.role, path.as_str()).await?;
     let note = match req.kind {
         Kind::Folder => {
             if req.content.is_some() || req.l0.is_some() {
@@ -845,6 +851,8 @@ pub async fn move_to(
     live(&sc)?;
     let req: Move = json_body(body)?;
     let path = NodePath::parse(&req.path)?;
+    // правила проекта (M9.1, правила проекта §5.3): старый путь — в `node_scope`, новый — здесь
+    guard_project_rules(&st, &p, &sc.space, sc.role, path.as_str()).await?;
     let author = attribution(&p, &headers, None)?.author_kind;
     let node = move_node(&sc.db, sc.node.id, path, author).await?;
     st.render_gen.bump_space(sc.owner, sc.space.id);

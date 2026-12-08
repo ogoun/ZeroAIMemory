@@ -1509,7 +1509,7 @@ async fn patch_migrates_when_boot_missed() {
 }
 
 /// §17.6г п. 6, §12: признак `local_models` дописан в конец `/health.features` — после него только
-/// признаки следующих этапов (M9.1 §8.3: `memory_proxy`).
+/// признаки следующих этапов (M9.1 §8.3: `memory_proxy`; M9.1, правила проекта: `project_rules`).
 #[test]
 fn health_feature_last() {
     let f = zam_server::api::health::FEATURES;
@@ -1517,5 +1517,5 @@ fn health_feature_last() {
         .iter()
         .position(|x| *x == "local_models")
         .expect("local_models");
-    assert_eq!(&f[at + 1..], ["memory_proxy"]);
+    assert_eq!(&f[at + 1..], ["memory_proxy", "project_rules"]);
 }

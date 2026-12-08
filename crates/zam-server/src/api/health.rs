@@ -140,6 +140,10 @@ pub const FEATURES: &[&str] = &[
     // `PUT /solutions/{guid}/proxy`, `hooks.proxy` у `/recall(session_start)`, умолчание
     // `proxy.default_enabled` (`/admin/settings`, `/agent-setup`)
     "memory_proxy",
+    // M9.1, правила проекта §4–§5, §7.3: каталог `rules/` решения — правила проекта; запись в
+    // него токену без `rules.agent_write` — 403 (импорт архива — конфликты `rules:`);
+    // `POST /read` с `solution:/<путь>`; `rules.project` у `GET /index/status[?solution=]`
+    "project_rules",
 ];
 
 /// Версии компонентов, которые узнаются один раз при старте (`AppState::components`).

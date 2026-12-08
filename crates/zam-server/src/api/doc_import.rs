@@ -33,6 +33,10 @@
 //!
 //! Поля тела `commit` разбираются нестрого (лишние пропускаются): `folder` — пусто или
 //! отсутствует — корень пространства; `title` пункта отсутствует или пуст — заголовок анализа.
+//!
+//! **Правила проекта** (M9.1, правила проекта §5.4): по токену без `rules.agent_write` папка в
+//! каталоге `rules/` решения — 403 с текстом отказа до записи (анализ не расходуется); путь файла
+//! `rules` в корне — ошибка этого файла с тем же текстом.
 
 use std::collections::HashSet;
 use std::path::Path as FsPath;
@@ -54,7 +58,7 @@ use zam_store::{BlobStore, DocIntake, NodePath, attach};
 use super::blobs::{multipart_err, next_field, pick_mime, sniff_blob};
 use super::json_body;
 use super::nodes::write::{NoteReq, create_note_in};
-use super::scope::{MemScope, Mode, space_scope};
+use super::scope::{MemScope, Mode, guard_project_rules, space_scope};
 use crate::app::AppState;
 use crate::auth::Principal;
 use crate::docs::ParseFailure;
@@ -459,6 +463,11 @@ async fn import_one(
         format!("{folder}/{name}")
     };
     let path = NodePath::parse(&path).map_err(|e| e.to_string())?;
+    // правила проекта (M9.1, правила проекта §5.4): заметка `rules` в корне (папка пуста,
+    // заголовок «rules») — ошибка этого файла с текстом отказа
+    guard_project_rules(st, p, &sc.space, sc.role, path.as_str())
+        .await
+        .map_err(note_error)?;
     let md = tokio::fs::read_to_string(stage::md_path(dir, f.i))
         .await
         .map_err(|_| "анализ устарел — добавьте файлы снова".to_string())?;
@@ -521,6 +530,9 @@ pub async fn commit(
     let req: CommitReq = json_body(body)?;
     let sc = space_scope(&st, &p, &headers, &space, Mode::Write).await?;
     let folder = folder_of(req.folder.as_deref())?;
+    // правила проекта (M9.1, правила проекта §5.4): папка под `rules` — 403 до записи, анализ
+    // не расходуется
+    guard_project_rules(&st, &p, &sc.space, sc.role, &folder).await?;
     if req.items.is_empty() {
         return Err(ApiError::BadRequest(
             "items пуст: нечего импортировать".into(),

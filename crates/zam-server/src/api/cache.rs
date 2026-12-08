@@ -39,7 +39,9 @@
 //! - `promote` — заметка (`path`, по умолчанию `Выжимки/<запрос>`) или insight (`kind`, по
 //!   умолчанию `discovery`; заголовок — запрос) в пространстве кэша со связями `derived_from`
 //!   на источники, у выжимки — `promoted_to`; `POST /cache` с `promote` сохраняет и
-//!   превращает одной транзакцией (409 на занятом пути — выжимки нет);
+//!   превращает одной транзакцией (409 на занятом пути — выжимки нет); заметка в каталоге
+//!   `rules/` решения по токену без `rules.agent_write` — 403 до записи и в `POST /cache`
+//!   (M9.1, правила проекта §5.3);
 //! - `query_vec` хранится с `model_id` текущей модели: вектор другой модели не сравнивается.
 //! - **ответ `POST /cache`** (M6 §5): выжимка без `summary` (агент только что прислал этот
 //!   текст), остальные поля прежние; `echo: true` — прежняя форма v0.0.10 с `summary`.
@@ -60,7 +62,9 @@ use zam_store::{
     cache_put_with, count_tokens, get_entry, get_node, get_space, vault_get_any,
 };
 
-use super::scope::{MemScope, Mode, Role, foreign_solutions, owner_db, space_scope, user_db};
+use super::scope::{
+    MemScope, Mode, Role, foreign_solutions, guard_project_rules, owner_db, space_scope, user_db,
+};
 use super::search::targets::{ScopeReq, request_solution};
 use super::search::{Filters, cache_scope_hash};
 use super::{json_body, parse_id, query};
@@ -508,6 +512,22 @@ fn promote_as(pr: &Promote, query: &str) -> Result<PromoteAs, ApiError> {
     }
 }
 
+/// Заметка из выжимки в пространстве `sc` — запись узла по пути запроса: правило проекта по
+/// токену без `rules.agent_write` — 403 (M9.1, правила проекта §5.3); insight — не узел.
+async fn guard_promote(
+    st: &AppState,
+    p: &Principal,
+    sc: &MemScope,
+    to: &PromoteAs,
+) -> Result<(), ApiError> {
+    match to {
+        PromoteAs::Note { path } => {
+            guard_project_rules(st, p, &sc.space, sc.role, path.as_str()).await
+        }
+        PromoteAs::Insight { .. } => Ok(()),
+    }
+}
+
 async fn do_promote(
     st: &AppState,
     p: &Principal,
@@ -518,6 +538,7 @@ async fn do_promote(
     query: &str,
 ) -> Result<Value, ApiError> {
     let to = promote_as(pr, query)?;
+    guard_promote(st, p, sc, &to).await?;
     let a = attribution(p, headers, None)?;
     let (_, created) = cache_promote(&sc.db, id, to, &a).await?;
     let h = cache_get(&sc.db, id).await?.ok_or(ApiError::NotFound)?;
@@ -624,7 +645,13 @@ pub async fn put(
         });
     }
     let promote = match &req.promote {
-        Some(pr) => Some((promote_as(pr, &q)?, attribution(&p, &headers, None)?)),
+        Some(pr) => {
+            let to = promote_as(pr, &q)?;
+            // превращение при записи — та же запись узла, что `POST /cache/{id}/promote`
+            // (M9.1, правила проекта §5.3) **[решение исполнителя M9.1]**: точки нет в §5.3
+            guard_promote(&st, &p, &sc, &to).await?;
+            Some((to, attribution(&p, &headers, None)?))
+        }
         None => None,
     };
     let author_kind = attribution(&p, &headers, None)?.author_kind;

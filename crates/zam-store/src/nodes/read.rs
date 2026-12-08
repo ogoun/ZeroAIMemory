@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use rusqlite::{OptionalExtension, params};
 use zam_core::Id;
 
-use super::{NODE_COLS, Node, live_by_path, load_node, node_row, revision_text};
+use super::{NODE_COLS, Node, NodeKind, live_by_path, load_node, node_row, revision_text};
 use crate::paths::NodePath;
 use crate::{Db, StoreError};
 
@@ -68,6 +68,24 @@ pub async fn list_children(
     .await
 }
 
+/// Правила проекта пространства решения `space_id` (M9.1, правила проекта §4.1): живые заметки
+/// под живой корневой папкой [`zam_core::space::PROJECT_RULES_DIR`] на любой глубине (до 16
+/// уровней от корня пространства, как у Rules) в порядке обхода [`list_children`]. Папки нет или
+/// по пути `rules` лежит заметка — пустой список. Вид пространства проверяет вызывающий.
+pub async fn project_rule_notes(db: &Db, space_id: Id) -> Result<Vec<Node>, StoreError> {
+    let dir = NodePath::parse(zam_core::space::PROJECT_RULES_DIR)?;
+    let folder = match get_node_by_path(db, space_id, &dir).await {
+        Ok(n) if n.kind == NodeKind::Folder => n,
+        Ok(_) | Err(StoreError::NotFound) => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    Ok(list_children(db, space_id, Some(folder.id), 15)
+        .await?
+        .into_iter()
+        .filter(|n| n.kind == NodeKind::Note)
+        .collect())
+}
+
 /// Запрос поддерева для [`list_children`]: `?1` — пространство, `?2` — родитель,
 /// `?3` — глубина. Шаг рекурсии ограничен `space_id`, чтобы работал индекс
 /// `nodes_live_children`. `CROSS JOIN` фиксирует порядок (задача 19b M3): от строки очереди
@@ -116,4 +134,85 @@ pub async fn find_by_name(db: &Db, space_id: Id, name: &str) -> Result<Vec<Node>
         Ok(rows.collect::<Result<_, _>>()?)
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        Attribution, AuthorKind, NewNote, UserDbs, create_folder, create_note, create_solution,
+        delete_node,
+    };
+
+    async fn note(db: &Db, space: Id, path: &str) -> Node {
+        create_note(
+            db,
+            NewNote {
+                space_id: space,
+                path: NodePath::parse(path).unwrap(),
+                content: format!("# {path}\n\nтекст\n"),
+                l0: None,
+                attrib: Attribution::new(AuthorKind::Human),
+            },
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn paths(db: &Db, space: Id) -> Vec<String> {
+        project_rule_notes(db, space)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|n| n.path)
+            .collect()
+    }
+
+    /// §17.1 (M9.1, правила проекта): папки `rules` нет — пусто; по пути `rules` заметка — пусто;
+    /// вложенные заметки — в порядке обхода `list_children` (папки, затем заметки, по имени);
+    /// похожие папки и вложенная `rules` — не правила; удалённые не входят.
+    #[tokio::test]
+    async fn project_rule_notes_cases() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/unit-tmp/zam-store-project-rule-notes");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = UserDbs::new(dir).get(Id::new()).await.unwrap();
+        let (sol, _) = create_solution(&db, "0192f1c4-7a1e-7c3b-9a55-2b1f6f0d9e31", "Проект")
+            .await
+            .unwrap();
+        let space = sol.id;
+        // папки нет
+        assert!(paths(&db, space).await.is_empty());
+        // заметка (не папка) по пути `rules` — не каталог
+        let plain = note(&db, space, "rules").await;
+        assert!(paths(&db, space).await.is_empty());
+        delete_node(&db, plain.id, AuthorKind::Human).await.unwrap();
+        // пустой каталог
+        create_folder(&db, space, NodePath::parse("rules").unwrap())
+            .await
+            .unwrap();
+        assert!(paths(&db, space).await.is_empty());
+        for p in [
+            "rules/a",
+            "rules/sub/b",
+            "rules/sub/deep/c",
+            "Rules/x",
+            "rules-old/y",
+            "правила/z",
+            "docs/rules/w",
+        ] {
+            note(&db, space, p).await;
+        }
+        assert_eq!(
+            paths(&db, space).await,
+            ["rules/sub/deep/c", "rules/sub/b", "rules/a"]
+        );
+        // удалённая — не правило
+        let gone = get_node_by_path(&db, space, &NodePath::parse("rules/sub/b").unwrap())
+            .await
+            .unwrap();
+        delete_node(&db, gone.id, AuthorKind::Human).await.unwrap();
+        assert_eq!(paths(&db, space).await, ["rules/sub/deep/c", "rules/a"]);
+    }
 }

@@ -49,7 +49,9 @@ pub(crate) use chunks::{
 pub(crate) use chunks::{index_note, index_state, note_meta, space_kind};
 pub use history::{RevisionInfo, entry_snapshot_text, list_revisions, unified_diff};
 pub use l0::{set_auto_l0, set_folder_l0};
-pub use read::{find_by_name, get_node, get_node_by_path, list_children, node_content};
+pub use read::{
+    find_by_name, get_node, get_node_by_path, list_children, node_content, project_rule_notes,
+};
 pub use revise::{
     WriteError, apply_ops, apply_ops_tracking, patch_note, patch_note_keyed, patch_note_prepared,
     patch_note_within, patch_replayed, revert_note, update_note, update_note_keyed,

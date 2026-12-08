@@ -136,6 +136,7 @@
 | `preprocess_server_default` | 0.0.35-m8.10 (M8.10 §17.5) | Справка локальной модели по умолчанию. Умолчание сервера — строка `settings` `preprocess.default_enabled` (нет — `true`): `GET /admin/settings` — `preprocess: {default_enabled: bool}`, `PATCH /admin/settings {preprocess: {default_enabled: bool}}` (только администратор, `deny_unknown_fields`, аудит `settings.update {key, from, to}`; действует сразу). Пользователь — три положения `preprocess.enabled` в `GET/PATCH /auth/settings` и `/admin/users/{id}/settings`: `PATCH` `true` — «включена», `false` — «выключена», `null` — «как на сервере» (строка снимается; раньше — 400). Ответ: `enabled` — действующее значение (`bool`, как раньше: старый WebUI видит верное состояние), `enabled_source: "own" \| "server"`, `server_default: bool`. 422 «нужно подключение модели» — только когда своё значение после правки «включена»; «как на сервере» без подключения — не ошибка, справка не действует с `effective.reason = no_model`. `POST /recall` (`hooks.preprocess`, справка к `prompt`) — своё значение, иначе умолчание сервера. Переход: при первом старте строки `preprocess.enabled = false` снимаются один раз (отметка `settings` `preprocess.inherit_v1`; схема `system.db` не меняется). Старые клиенты с `true\|false` работают — это своё значение. Без признака WebUI показывает прежний флажок. |
 | `local_models` | 0.0.35-m8.10 (M8.10 §17.6г) | Локальные модели: у пользователя список подключений к моделям (до 8, `id` выдаёт сервер, имя 1–60 символов без управляющих, уникально без учёта регистра) и модель у каждой задачи — `preprocess`, `explain`, `probes`, `rules`, `tidy`. `GET/PATCH /auth/settings` и `/admin/users/{id}/settings` — поле `models: {list: [{id, name, …подключение, host, external, blocked, tasks}], for: {<задача>: id \| null}, tasks: [{key, title}]}`; правка — `PATCH {models: {add \| update \| remove, for?}}` (`for: {<задача>: id \| "new" \| null}`, `"new"` — подключение `add` этого запроса; удаление снимает назначения — виды в режиме `model` получают `off` с причиной `no_model`); прежние поля `works.model` и `preprocess.model` в ответе убраны, в `PATCH` — 400 «поле заменено на models»; предупреждение `models_external: <id> <хост>`, аудит `models.external {id, host}`, `works.model.key_use` — ещё `model_id`; паузы исполнителя — своя у каждого подключения (`works.pauses`, у каждой `model_id`; `works.pause` — первая), пауза останавливает только задачи своего подключения и снимается и удалением или переназначением его (`works.model.pause_cleared {by: remove \| reassign}`). Проверка — `POST /models/test[?user=] {id \| conn, task}` (полоса слота — по задаче; в ответе — `host`, `external`); прежние `POST /works/model/test` и `POST /preprocess/model/test` убраны (404). `GET /works/calls` — поля `model_id`, `model_name` у строки. Переход: при старте прежние `works.model` и `preprocess.model` переносятся в список один раз (строки не удаляются), прежняя пауза относится к «Модели работ» или снимается (раздел «Локальные модели» ниже). Без флага — прежние поля и маршруты. |
 | `memory_proxy` | 0.0.36-m9.1 (M9.1 §8.3) | Посредник памяти `zam proxy`: шаги сессии `POST /sessions/{id}/steps {agent, solution?, steps}` → `{accepted, duplicates, renumbered, warnings?}` (до 64 шагов, тело до 16 МиБ; сессии нет — регистрируется; тексты маскирует и обрезает сервер) и `GET /sessions/{id}/steps?since_seq=&limit=`; расход моделей агентов по дням — `POST /usage/models {rows, batch_id?}` → `{accepted, duplicate}` (сессии «вне проекта»; повтор пачки с тем же `batch_id` не прибавляется) и `GET /usage/models?from=&to=&agent=&solution=&group=day\|model\|solution\|session`; последняя квота агентов — `GET /usage/quota`; режимы контекста проекта — `GET /proxy/settings?solution=` и `PUT /solutions/{guid}/proxy` (только сессия WebUI), поле `hooks.proxy` у `/recall` (`session_start`); умолчание администратора `proxy.default_enabled` — в `GET/PATCH /admin/settings` и `GET /agent-setup` (раздел «Посредник памяти» ниже). Снимок сессии из шагов — `GET /sessions/{id}/snapshot` (сессия только с шагами — повод `proxy`) и раздел «Последнее известное состояние» (раздел «Снимок сессии из шагов» ниже). Сервер без флага отвечает на маршруты 404 — посредник без признака шаги не пишет. |
+| `project_rules` | 0.0.36-m9.1 (M9.1, правила проекта) | Правила проекта: корневая папка ровно `rules` пространства решения — каталог правил проекта (`Rules/`, `rules-old/`, `a/rules/` — обычные папки). Запись в него по токену при `rules.agent_write = false` — 403 с подсказкой кандидата (участнику — свой текст): создание, правка, замена, удаление, восстановление, откат, перенос в каталог и из него, вложения, связи от правила, выжимка в заметку, импорт документов; импорт архива — конфликт `rules: …` на узел, остальное пишется. Сессия WebUI пишет всегда. `POST /read` понимает `solution:/<путь>` (решение из `X-Zam-Solution`). `GET /index/status[?solution=<GUID>]` — поле `rules.project {solution, count, l1_tokens, warn_count, warn_tokens, warning}` (раздел «Правила проекта» ниже). Без флага каталог — обычная папка, запись агенту открыта. |
 
 Правило для разработки сервера: задача, которая вводит возможность или ключ конфигурации,
 добавляет строку в `FEATURES` (`crates/zam-server/src/api/health.rs`) и строку в эту таблицу;
@@ -365,6 +366,67 @@ bool, нет строки — `false`:
 - Старый клиент с новым сервером работает как прежде: маршруты и поля только добавлены. Значение
   `trigger: "proxy"` в `GET …/snapshot` — новое: `zam sessions show` и WebUI выводят повод
   строкой.
+
+
+## Правила проекта (`project_rules`)
+
+С 0.0.36-m9.1. Клиент полагается на поведение ниже, только увидев флаг `project_rules` в `features`.
+
+### Каталог
+
+- Правила проекта — живые заметки под корневой папкой ровно `rules` пространства решения, на любой
+  глубине: `solution:/rules/<путь>`, `<GUID>:/rules/<путь>` или `n:<id>`. Сравнение пути
+  побайтное: `Rules/`, `RULES/`, `rules-old/`, `правила/`, `rules /` и вложенная `a/rules/` —
+  обычные папки. Заметка (не папка) по пути `rules` правил не содержит.
+- Правила проекта видят все участники решения; поиск находит их как заметки решения.
+- Префикс `rules:` по-прежнему означает личный Rules.
+
+### Запись агенту
+
+Запись в каталог по токену (в том числе человеческому) при серверной настройке
+`rules.agent_write = false` (умолчание) — 403 `about:blank`, как у Rules, с `detail`:
+
+- в своём решении — `запись в правила проекта (rules/ решения) агенту закрыта (rules.agent_write
+  = false): предложите правило проекта: memory_write {path: "solution:/rules/<путь>", content,
+  candidate: {reason, scope: "project"}} (REST — POST /proposals {scope: "project"}, CLI — zam
+  rules candidate --project); решает человек`;
+- участнику чужого решения — `запись в правила проекта (rules/ решения) агенту закрыта
+  (rules.agent_write = false): правило проекта чужого решения пишет человек в WebUI`.
+
+Отказ касается всех путей записи узла: `POST /nodes` (заметка и папка), `PUT`, `PATCH`, `DELETE`,
+`restore`, `revert`, `move` (старый и новый путь), вложения заметки, `POST /edges` и
+`DELETE /edges/{id}` от узла-правила, `POST /cache` с `promote` и `POST /cache/{id}/promote`
+заметкой, `POST /spaces/{space}/docs/import/commit` (папка под `rules` — 403 до записи, анализ не
+расходуется; файл с путём `rules` — ошибка этого файла). Связь к правилу (правило — цель), журналы и
+Vault запретом не затронуты. Сессия WebUI (владелец, участник `rw`, администратор) пишет всегда;
+участник `ro` и токен `ro` получают прежний отказ. С `rules.agent_write = true` агент пишет, как в
+любую папку.
+
+Импорт архива `POST /spaces/{space}/import` по токену без флага не отказывает всему заданию: папки и
+заметки архива под `rules` не пишутся — конфликт на узел `{id?, path, reason: "rules: запись в
+правила проекта агенту закрыта (rules.agent_write = false)"}` в `conflicts` итога (после конфликтов
+`secrets`); заметка, которая стала бы ревизией или переносом существующего правила, — тоже; связи от
+правил пропускаются (`links_skipped`, предупреждение). Остальное пишется; `dry_run` показывает те же
+конфликты.
+
+### Чтение
+
+- `POST /read`: элемент `solution:/<путь>` — решение из `X-Zam-Solution`; без заголовка или с
+  неверным — `error: "not_found"`, как прежде.
+- `GET /index/status[?solution=<GUID>]` и `?only=rules`: решение — параметр (сильнее заголовка;
+  не GUID — 400) или `X-Zam-Solution`, оно же — в `rules.solution`. Новое поле
+  `rules.project: {solution, count, l1_tokens, warn_count, warn_tokens, warning}` — правила
+  проекта решения по правам запроса (участнику — база владельца), L1 — как в дайджесте, пороги
+  `rules_heavy` — пользователя запроса, отдельно от Rules. Каталога нет — нули. `null` — решения
+  нет в запросе, нет доступа, решение вне области токена, сбой чтения, администратор без
+  `X-Zam-User`. У `dbs[]` поля нет.
+
+### Совместимость
+
+- Старый клиент с новым сервером: поля только добавлены; агент, писавший в `solution:/rules/…`
+  без флага `rules.agent_write`, получает 403 с подсказкой.
+- Новый клиент со старым сервером (без флага): каталог `rules/` — обычная папка, `rules.project`
+  нет, `solution:/` в `/read` — `not_found`.
 
 
 ## Итог субагента (`subagent_handoff`)
