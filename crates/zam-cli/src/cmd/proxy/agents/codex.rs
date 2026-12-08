@@ -29,6 +29,8 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use zam_core::CODEX_BIN_ENV;
+
 use super::super::agents_file::AgentEntry;
 use super::super::net;
 use super::keys::{set_str, toml_doc};
@@ -39,8 +41,6 @@ use crate::cmd::init::merge::{toml_join, toml_split};
 
 /// Ключ адреса API модели.
 const KEY: &str = "openai_base_url";
-/// Переменная пути к исполняемому `codex`.
-pub const CODEX_BIN_ENV: &str = "ZAM_CODEX_BIN";
 /// Строка вывода `codex login status` при входе ChatGPT (`cli/src/login.rs`).
 const CHATGPT_LINE: &str = "Logged in using ChatGPT";
 /// Начало строки вывода `codex login status` при любом входе.

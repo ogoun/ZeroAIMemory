@@ -287,6 +287,13 @@ impl Sandbox {
         proxy_dir(&self.home).join(name)
     }
 
+    /// Записать файл `name` каталога посредника: каталог создаётся, если его ещё нет (до первого
+    /// `zam proxy enable` или запуска посредника его в песочнице нет).
+    fn put(&self, name: &str, text: &str) {
+        std::fs::create_dir_all(proxy_dir(&self.home)).unwrap();
+        std::fs::write(self.path(name), text).unwrap();
+    }
+
     /// `run.json` песочницы (нет или не разбирается — `None`).
     fn run_json(&self) -> Option<Value> {
         let t = std::fs::read_to_string(self.path("run.json")).ok()?;
@@ -954,7 +961,7 @@ fn proxy_disable_spares_unverified_pid() {
         run["serve_start_ticks"] = json!(1);
         run["supervisor_start_ticks"] = json!(1);
     }
-    std::fs::write(s.path("run.json"), run.to_string()).unwrap();
+    s.put("run.json", &run.to_string());
     let o = s.cmd().args(["proxy", "disable"]).output().unwrap();
     assert!(o.status.success(), "{}", err(&o));
     std::thread::sleep(Duration::from_millis(500));
@@ -1029,7 +1036,7 @@ fn proxy_status_unverified_no_network() {
         run["serve_start_ticks"] = json!(1);
         run["supervisor_start_ticks"] = json!(1);
     }
-    std::fs::write(s.path("run.json"), run.to_string()).unwrap();
+    s.put("run.json", &run.to_string());
     let why = "тики запуска есть только у одной стороны";
 
     let o = s
@@ -1151,11 +1158,10 @@ fn enabled_claude(s: &Sandbox) -> String {
 
 /// `failed.json` песочницы с причиной `reason`.
 fn put_failed(s: &Sandbox, reason: &str) {
-    std::fs::write(
-        s.path("failed.json"),
-        json!({"reason": reason, "at": "2026-12-08T10:00:00Z"}).to_string(),
-    )
-    .unwrap();
+    s.put(
+        "failed.json",
+        &json!({"reason": reason, "at": "2026-12-08T10:00:00Z"}).to_string(),
+    );
 }
 
 /// Решение контроллера M9.1 (хук быстрый): `agents.lock` занят — хук ждёт его не дольше 200 мс,
@@ -1414,9 +1420,9 @@ fn proxy_stop_forgets_foreign_pid() {
     wait_for("заглушка видна", IO_WAIT, || {
         proc_of(pid).map(|_| ())
     });
-    std::fs::write(
-        s.path("run.json"),
-        json!({
+    s.put(
+        "run.json",
+        &json!({
             "serve_pid": pid,
             "supervisor_pid": pid,
             "port": s.port,
@@ -1424,8 +1430,7 @@ fn proxy_stop_forgets_foreign_pid() {
             "started_at": "2026-12-08T10:00:00Z",
         })
         .to_string(),
-    )
-    .unwrap();
+    );
     let o = s.cmd().args(["proxy", "stop"]).output().unwrap();
     assert_eq!(o.status.code(), Some(0), "{}{}", out(&o), err(&o));
     assert!(!err(&o).contains("не остановлен"), "{}", err(&o));

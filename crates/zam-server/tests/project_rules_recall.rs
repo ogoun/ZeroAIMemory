@@ -860,7 +860,7 @@ async fn project_rules_prompt_hint() {
         json!({"event": "prompt", "solution": G, "prompt": "калибровка телескоп"}),
     )
     .await;
-    assert_eq!(ids(&j), [rule.clone()], "{j}");
+    assert_eq!(ids(&j), std::slice::from_ref(&rule), "{j}");
     assert!(!ids(&j).contains(&plain), "{j}");
     let text = j["text"].as_str().unwrap();
     assert!(

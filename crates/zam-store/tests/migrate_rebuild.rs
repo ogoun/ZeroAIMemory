@@ -1564,10 +1564,10 @@ fn objects_0028(dir: &Path) -> BTreeSet<MasterObject> {
     let fresh = fresh_schema(dir, USER_MIGRATIONS);
     let objs: BTreeSet<MasterObject> = fresh
         .iter()
-        .cloned()
-        .filter(|o| {
+        .filter(|&o| {
             TABLES_0028.contains(&o.2.as_str()) || (o.0 == "index" && o.1 == SESSIONS_INDEX_0028)
         })
+        .cloned()
         .collect();
     assert_eq!(USER_MIGRATIONS[27].version, 28);
     for t in TABLES_0028 {

@@ -6168,13 +6168,13 @@ mod tests {
         fit.apply(&mut packed, &mut picked);
         assert_eq!(packed[ri].blocks[0], short[&node_ref(&general)].bare);
         assert_eq!(packed[ri].blocks[1], RULES_SHORT_NOTE);
-        assert_eq!(packed[pi].blocks, [pc.block.clone()]);
+        assert_eq!(packed[pi].blocks, std::slice::from_ref(&pc.block));
         // снятие — тоже сначала общее правило: строка о непоказанных — в его разделе
         assert!(fit.drop_last());
         fit.apply(&mut packed, &mut picked);
         assert_eq!(packed[ri].blocks, [rules_hidden_line(1)]);
         assert!(picked[ri].is_empty());
-        assert_eq!(packed[pi].blocks, [pc.block.clone()]);
+        assert_eq!(packed[pi].blocks, std::slice::from_ref(&pc.block));
         assert_eq!(picked[pi].len(), 1);
         // затем — правило проекта, строкой своего раздела
         assert!(fit.drop_last());
