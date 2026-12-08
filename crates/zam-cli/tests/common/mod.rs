@@ -120,6 +120,10 @@ fn clean_env(mut c: Command) -> Command {
     // свой адрес API Claude Code из окружения разработчика: `zam proxy enable claude` взял бы его
     // вышестоящим адресом (рецензия задачи 9 M9.1, M1)
     c.env_remove("ANTHROPIC_BASE_URL");
+    // каталог проекта Claude Code: по нему хук ищет свой `ANTHROPIC_BASE_URL` проекта (M9.1 §4.1)
+    // — снимается явно, не только как `AGENT_DIR_ENV_VARS` выше (решение контроллера M9.1
+    // i:01M9BM7MK4EZHS44K8J039758T); тесты ставят его сами
+    c.env_remove("CLAUDE_PROJECT_DIR");
     // потолок поиска — после очистки `ZAM_*`: иначе из каталогов тестов `zam` находит
     // `CLAUDE.md` и `.zeroaimemory/` репозитория, подключённого к памяти (обкатка M6.5)
     c.env(zam_core::CEILING_ENV, ceilings());

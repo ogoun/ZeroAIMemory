@@ -3,14 +3,15 @@
 //! - Хук: `zam hook session-start --agent codex` пишет `~/.zeroaimemory/proxy/reg/<hex16>.json`
 //!   (решение, режимы `hooks.proxy.modes` ответа, сервер, признак контрольной группы), только
 //!   если Codex включён в `agents.json`; `prompt` дописывает регистрацию, если её нет. Прирост
-//!   холодного старта — замер `registration_cold_start` при живом надзирателе (тест держит
-//!   `run.lock`). Claude Code: свой `ANTHROPIC_BASE_URL` проекта — строка в `hooks.log` при
-//!   первой регистрации сессии (§4.1).
+//!   холодного старта — замеры `registration_cold_start` (Codex) и
+//!   `registration_cold_start_claude` (Claude Code с проверкой своего адреса проекта) при живом
+//!   надзирателе (тесты держат `run.lock`). Claude Code: свой (и пустой) `ANTHROPIC_BASE_URL`
+//!   проекта — строка в `hooks.log` при первой удачной регистрации сессии (§4.1).
 //! - Release-сборка `zam` тестовых подмен не читает (ловушка i:01M9B4J4VCEEYA2K7ENREM9Q12): в
 //!   release пропускаются (`ignore`, решение контроллера M9.1 i:01M9B9NHQNEW1TA1QJ4S1EHP6Z) тесты
 //!   хука с включённым агентом без удержания `run.lock` — хук запустил бы настоящего надзирателя
 //!   на порту 7811 — и `proxy_spool_cap`: предел спула `ZAM_TEST_PROXY_SPOOL_MAX` читает только
-//!   отладочная сборка. `registration_cold_start` держит `run.lock` и идёт в release (замер);
+//!   отладочная сборка. Замеры `registration_cold_start*` держат `run.lock` и идут в release;
 //!   щедрый бюджет хука (`ROOMY`) — запас отладочной сборки, не опора. Страховка — уборка
 //!   надзирателя и `serve` в `Drop` песочницы ([`common::proxy::reap`]).
 //! - Посредник — процесс `zam proxy serve` ([`common::proxy`]), API модели — заглушка
@@ -496,11 +497,13 @@ fn hook_skips_when_not_enabled() {
     assert!(s.reg("sess-off-4").is_none());
 }
 
-/// §4.1 (решение контроллера M9.1 i:01M9B5DQ71EPKADBGVHSW6BCAN): Claude Code включён, проект
-/// задаёт свой `ANTHROPIC_BASE_URL` в `.claude/settings.local.json` — первая регистрация сессии
-/// пишет в `hooks.log` одну строку без адреса; повторный старт той же сессии и запрос её не
-/// повторяют. Без ключа, с адресом посредника (`settings.local.json` сильнее `settings.json`) и с
-/// битым JSON — строки нет; сессия регистрируется всегда.
+/// §4.1 (решения контроллера M9.1 i:01M9B5DQ71EPKADBGVHSW6BCAN, i:01M9BM7MK4EZHS44K8J039758T):
+/// Claude Code включён, проект задаёт свой `ANTHROPIC_BASE_URL` в `.claude/settings.local.json` —
+/// первая регистрация сессии пишет в `hooks.log` одну строку без адреса; повторный старт той же
+/// сессии и запрос её не повторяют. Пустое значение — тоже строка (с пометкой «пустой»). Без
+/// ключа, с адресом посредника (`settings.local.json` сильнее `settings.json`) и с битым JSON —
+/// строки нет; сессия регистрируется всегда. Задан `CLAUDE_PROJECT_DIR` — смотрится только он,
+/// корень проекта — нет.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
@@ -517,13 +520,14 @@ fn claude_project_base_url_logged() {
     );
     let (url, _) = common::stub(200, START_BODY, Duration::ZERO);
     let gw = "https://gw.example.test";
-    let line = "проект задаёт свой ANTHROPIC_BASE_URL";
+    let line = "проект задаёт свой";
     let count = || s.hooks_log().matches(line).count();
     let put = |name: &str, text: &str| {
         let dir = s.repo.join(".claude");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join(name), text).unwrap();
     };
+    let base = |v: &str| json!({"env": {"ANTHROPIC_BASE_URL": v}}).to_string();
     let start = |sess: &str, source: &str| {
         let ev = s.ev("SessionStart", sess, json!({"source": source}));
         s.hook_as("claude", &url, "session-start", &ev);
@@ -535,14 +539,12 @@ fn claude_project_base_url_logged() {
     };
 
     // свой адрес — одна строка, без адреса; повтор старта той же сессии и запрос — без повтора
-    put(
-        "settings.local.json",
-        &json!({"env": {"ANTHROPIC_BASE_URL": gw}}).to_string(),
-    );
+    put("settings.local.json", &base(gw));
     start("sess-cbu-1", "startup");
     let log = s.hooks_log();
     assert_eq!(count(), 1, "{log}");
     let l = log.lines().find(|l| l.contains(line)).unwrap();
+    assert!(l.contains("свой ANTHROPIC_BASE_URL"), "{l}");
     assert!(l.contains(".claude/settings.local.json"), "{l}");
     assert!(l.contains("мимо посредника"), "{l}");
     assert!(
@@ -566,49 +568,55 @@ fn claude_project_base_url_logged() {
     start("sess-cbu-2", "startup");
     assert_eq!(count(), 1, "{}", s.hooks_log());
 
-    // ключ ведёт на посредник: `settings.local.json` сильнее чужого адреса в `settings.json`
-    put(
-        "settings.local.json",
-        &json!({"env": {"ANTHROPIC_BASE_URL": format!("{ours}/")}}).to_string(),
-    );
-    put(
-        "settings.json",
-        &json!({"env": {"ANTHROPIC_BASE_URL": gw}}).to_string(),
-    );
+    // пустое значение перекрывает адрес посредника — строка «пустой»; `settings.local.json`
+    // сильнее `settings.json`
+    put("settings.local.json", &base(""));
+    put("settings.json", &base(gw));
     start("sess-cbu-3", "startup");
-    assert_eq!(count(), 1, "{}", s.hooks_log());
+    let log = s.hooks_log();
+    assert_eq!(count(), 2, "{log}");
+    let l = log.lines().filter(|l| l.contains(line)).nth(1).unwrap();
+    assert!(l.contains("свой пустой ANTHROPIC_BASE_URL"), "{l}");
+    assert!(l.contains(".claude/settings.local.json"), "{l}");
+
+    // ключ ведёт на посредник: `settings.local.json` сильнее чужого адреса в `settings.json`
+    put("settings.local.json", &base(&format!("{ours}/")));
+    start("sess-cbu-4", "startup");
+    assert_eq!(count(), 2, "{}", s.hooks_log());
 
     // битый JSON и нет второго файла — молча
     put("settings.local.json", "{\"env\": {битый");
     std::fs::remove_file(s.repo.join(".claude/settings.json")).unwrap();
-    start("sess-cbu-4", "startup");
-    assert_eq!(count(), 1, "{}", s.hooks_log());
+    start("sess-cbu-5", "startup");
+    assert_eq!(count(), 2, "{}", s.hooks_log());
 
-    // решает первое найденное значение: `CLAUDE_PROJECT_DIR` раньше корня проекта
+    // задан `CLAUDE_PROJECT_DIR` — смотрится только он: чужой адрес в корне проекта не в счёт
+    std::fs::remove_file(s.repo.join(".claude/settings.local.json")).unwrap();
+    put("settings.json", &base(gw));
     let cpd = s.repo.join("cpd");
     std::fs::create_dir_all(cpd.join(".claude")).unwrap();
-    put(
-        "settings.json",
-        &json!({"env": {"ANTHROPIC_BASE_URL": gw}}).to_string(),
-    );
-    let start_in = |sess: &str, base: &str| {
-        std::fs::write(
-            cpd.join(".claude").join("settings.json"),
-            json!({"env": {"ANTHROPIC_BASE_URL": base}}).to_string(),
-        )
-        .unwrap();
+    let start_in = |sess: &str, dir: &std::path::Path, cpd_base: Option<&str>| {
+        let file = cpd.join(".claude").join("settings.json");
+        match cpd_base {
+            Some(v) => std::fs::write(&file, base(v)).unwrap(),
+            None => {
+                let _ = std::fs::remove_file(&file);
+            }
+        }
         let ev = s.ev("SessionStart", sess, json!({"source": "startup"}));
         let mut c = s.hook_cmd_as("claude", &url, "session-start", &ev);
-        c.env("CLAUDE_PROJECT_DIR", &cpd);
+        c.env("CLAUDE_PROJECT_DIR", dir);
         let (o, _) = common::hook_timed(c, "session-start");
         assert!(o.status.success(), "{}", s.hooks_log());
         assert!(s.reg_of("claude-code", sess).is_some(), "{}", s.hooks_log());
     };
-    start_in("sess-cbu-5", &ours);
-    assert_eq!(count(), 1, "{}", s.hooks_log());
-    start_in("sess-cbu-6", gw);
+    start_in("sess-cbu-6", &cpd, Some(&ours));
+    assert_eq!(count(), 2, "{}", s.hooks_log());
+    start_in("sess-cbu-7", &cpd, None);
+    assert_eq!(count(), 2, "{}", s.hooks_log());
+    start_in("sess-cbu-8", &cpd, Some(gw));
     let log = s.hooks_log();
-    assert_eq!(count(), 2, "{log}");
+    assert_eq!(count(), 3, "{log}");
     let full = cpd
         .join(".claude")
         .join("settings.json")
@@ -618,18 +626,76 @@ fn claude_project_base_url_logged() {
         log.lines().any(|l| l.contains(line) && l.contains(&full)),
         "{log}"
     );
+    // `CLAUDE_PROJECT_DIR` — сам корень проекта: одна строка
+    start_in("sess-cbu-9", &s.repo, None);
+    assert_eq!(count(), 4, "{}", s.hooks_log());
 }
 
-/// Пар «без `agents.json`» и «с регистрацией» в попытке замера `registration_cold_start` (чётное:
-/// порядок ABBA идёт четвёрками).
+/// Пар «без `agents.json`» и «с регистрацией» в попытке замера холодного старта ([`cold_start`];
+/// чётное: порядок ABBA идёт четвёрками).
 const COLD_PAIRS: usize = 20;
 const _: () = assert!(COLD_PAIRS.is_multiple_of(2));
 /// Предел прироста холодного старта `session-start` от регистрации (§5.1).
 const COLD_MAX: Duration = Duration::from_millis(2);
 
-/// §5.1, П-замер: прирост холодного старта `session-start` от регистрации (Codex включён) к
-/// старту без `agents.json` — не больше [`COLD_MAX`] (время внутри процесса). Печать
+/// §5.1, П-замер: прирост холодного старта `session-start` Codex от регистрации (Codex включён) к
+/// старту без `agents.json` — не больше [`COLD_MAX`] ([`cold_start`]). Печать
 /// `ZAM_TIMING registration_cold_start`.
+#[test]
+fn registration_cold_start() {
+    let _g = serial();
+    let s = Sandbox::new("cold-start");
+    // после `s`: отпускается раньше уборки песочницы
+    let _run_lock = hold_run_lock(&s.home);
+    cold_start(&s, "registration_cold_start", "codex", "codex", || {
+        s.agents(true, "http://127.0.0.1:9")
+    });
+}
+
+/// §4.1, §5.1, П-замер (решение контроллера M9.1 i:01M9BM7MK4EZHS44K8J039758T): то же у Claude
+/// Code — регистрация и проверка своего `ANTHROPIC_BASE_URL` проекта: в `.claude/` проекта
+/// `settings.local.json` и `settings.json` без ключа (худший случай — читаются оба). Не больше
+/// [`COLD_MAX`] ([`cold_start`]). Печать `ZAM_TIMING registration_cold_start_claude`.
+#[test]
+fn registration_cold_start_claude() {
+    let _g = serial();
+    let s = Sandbox::new("cold-start-claude");
+    // после `s`: отпускается раньше уборки песочницы
+    let _run_lock = hold_run_lock(&s.home);
+    let dir = s.repo.join(".claude");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("settings.json"),
+        json!({"permissions": {"allow": ["Bash(git status)", "Bash(cargo test:*)"]},
+               "env": {"DISABLE_TELEMETRY": "1"}})
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("settings.local.json"),
+        json!({"env": {"MAX_THINKING_TOKENS": "8000"}}).to_string(),
+    )
+    .unwrap();
+    let ours = format!("http://127.0.0.1:7811/k/{}/claude", "5a".repeat(16));
+    let agents = json!({"v": 1, "port": 7811, "agents": {"claude-code": {
+        "enabled": true, "ours": {"env.ANTHROPIC_BASE_URL": ours}}}});
+    cold_start(
+        &s,
+        "registration_cold_start_claude",
+        "claude",
+        "claude-code",
+        || write_agents(&s.home, &agents),
+    );
+    assert!(
+        !s.hooks_log().contains("проект задаёт свой"),
+        "{}",
+        s.hooks_log()
+    );
+}
+
+/// Замер `name`: прирост холодного старта `session-start` агента `agent` (`--agent`; в `reg/` —
+/// `reg_agent`) от регистрации (`enable` пишет `agents.json` с включённым агентом) к старту без
+/// `agents.json` — не больше [`COLD_MAX`] (время внутри процесса). Печать `ZAM_TIMING <name>`.
 ///
 /// - Попытка — [`COLD_PAIRS`] пар в порядке ABBA: четвёрками «выкл., вкл., вкл., выкл.», пара —
 ///   два соседних вызова (решение контроллера M9.1, i:01M9B9NHQNEW1TA1QJ4S1EHP6Z); метрика —
@@ -639,20 +705,16 @@ const COLD_MAX: Duration = Duration::from_millis(2);
 /// - Медиана больше предела — попытка повторяется один раз целиком, проверяется меньшая из двух
 ///   медиан (решение контроллера M9.1, i:01M9B9NHQNEW1TA1QJ4S1EHP6Z): всплеск нагрузки соседних
 ///   тестов nextest срывает одну попытку, а настоящий прирост больше предела — обе.
-/// - Тест держит `run.lock` песочницы, как живой надзиратель (§9.3; ловушка
+/// - Тест держит `run.lock` песочницы `s`, как живой надзиратель (§9.3; ловушка
 ///   i:01M9B4J4VCEEYA2K7ENREM9Q12): release-хук идёт путём «надзиратель уже есть» — регистрация
 ///   и проба блокировки, без запуска процесса, как установленная система между запусками.
 ///   Отладочный хук до пробы не доходит — запуск запрещён `ZAM_TEST_PROXY_RUN=0`.
-#[test]
-fn registration_cold_start() {
-    let _g = serial();
-    let s = Sandbox::new("cold-start");
-    // после `s`: отпускается раньше уборки песочницы
-    let _run_lock = hold_run_lock(&s.home);
+fn cold_start(s: &Sandbox, name: &str, agent: &str, reg_agent: &str, enable: impl Fn()) {
     let (url, _) = common::stub(200, START_BODY, Duration::ZERO);
     let agents = proxy_dir(&s.home).join("agents.json");
     let run = |sess: &str| {
-        let (_, t) = s.hook(
+        let (_, t) = s.hook_as(
+            agent,
             &url,
             "session-start",
             &s.ev("SessionStart", sess, json!({"source": "startup"})),
@@ -661,17 +723,17 @@ fn registration_cold_start() {
     };
     let ms = |d: Duration| d.as_secs_f64() * 1000.0;
     // прогрев: кэши проекта, каталоги посредника
-    s.agents(true, "http://127.0.0.1:9");
+    enable();
     run("sess-cold-warm-on");
     let _ = std::fs::remove_file(&agents);
     run("sess-cold-warm-off");
     // попытка `k`: медиана парных разностей и строка для журнала
     let attempt = |k: usize| {
         let (mut off, mut on, mut diff) = (Vec::new(), Vec::new(), Vec::new());
-        // один вызов: регистрация выключена (нет `agents.json`) или включена (Codex включён)
+        // один вызов: регистрация выключена (нет `agents.json`) или включена (агент включён)
         let call = |enabled: bool, i: usize| {
             let sess = if enabled {
-                s.agents(true, "http://127.0.0.1:9");
+                enable();
                 format!("sess-cold-on-{k}-{i}")
             } else {
                 let _ = std::fs::remove_file(&agents);
@@ -679,7 +741,7 @@ fn registration_cold_start() {
             };
             let t = run(&sess);
             if enabled {
-                assert!(s.reg(&sess).is_some(), "{}", s.hooks_log());
+                assert!(s.reg_of(reg_agent, &sess).is_some(), "{}", s.hooks_log());
             }
             t
         };
@@ -719,10 +781,7 @@ fn registration_cold_start() {
         best = best.min(second);
     }
     let lines = lines.join(" | ");
-    eprintln!(
-        "ZAM_TIMING registration_cold_start: {lines}; итог {:.2} мс",
-        ms(best)
-    );
+    eprintln!("ZAM_TIMING {name}: {lines}; итог {:.2} мс", ms(best));
     assert!(best <= COLD_MAX, "прирост {best:?}: {lines}");
 }
 

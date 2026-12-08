@@ -442,7 +442,10 @@ fn enable_refuses_socks_agent_proxy() {
     ok(&o);
     clean(&o);
     let all = format!("{}{}", out(&o), err(&o));
-    assert!(all.contains("ответ 502"), "{all}");
+    assert!(
+        all.contains("ответ 502, если посредник видит тот же прокси"),
+        "{all}"
+    );
     assert_eq!(h.agents()["agents"]["claude-code"]["enabled"], true);
 
     // `zam init --agent both`: Claude Code включён, Codex — нет; с `--proxy on` — код 1 после
