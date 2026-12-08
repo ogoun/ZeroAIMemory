@@ -13,12 +13,14 @@
 //! - `codex` — из `ZAM_CODEX_BIN` (тесты и нестандартная установка), иначе из `PATH` (на Windows
 //!   с `PATHEXT`: `codex.cmd` npm). Вывод (stdout и stderr, срок 10 с) не печатается и не
 //!   пишется: при входе по ключу там часть ключа; ищутся только строки «Logged in using ChatGPT»
-//!   и «Logged in». Вывод не дочитан в срок или канал чтения закрыт — ошибка без вывода `codex`
-//!   (рецензия задачи 9, I3). `auth.json` не читается.
-//! - Прокси Codex ([`check_proxy`]): `CODEX_HOME/.env` перекрывает окружение. Прокси из `.env`,
-//!   чей `NO_PROXY` не пропускает `127.0.0.1` мимо прокси, — ошибка с подсказкой строки для
-//!   `.env` (файл с секретами zam не правит); такой прокси только из окружения — предупреждение.
-//!   Значения прокси не выводятся и не пишутся.
+//!   и «Logged in». Вывод не дочитан в срок, канал чтения закрыт или чтение прервано сбоем
+//!   посреди вывода — ошибка без вывода `codex` (рецензия задачи 9, I3; раунд 2 — **[решение
+//!   контроллера M9.1]**). `auth.json` не читается.
+//! - Прокси Codex ([`check_proxy`]): `.env` каталога правимого `config.toml` (у включённого —
+//!   записанного в `agents.json`, а не по текущему `CODEX_HOME`) перекрывает окружение. Прокси из
+//!   `.env`, чей `NO_PROXY` не пропускает `127.0.0.1` мимо прокси, — ошибка с подсказкой строки
+//!   для `.env` (файл с секретами zam не правит); такой прокси только из окружения —
+//!   предупреждение. Значения прокси не выводятся и не пишутся.
 //! - Свой `model_provider` (не `openai`) — предупреждение: `openai_base_url` на него не действует.
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -114,7 +116,7 @@ pub fn plan(
     login: Option<Login>,
 ) -> Result<Change, CliError> {
     let mut notes = Vec::new();
-    check_proxy(ctx, &mut notes)?;
+    check_proxy(ctx, path.parent().unwrap_or(Path::new(".")), &mut notes)?;
     let (bom, body, crlf) = toml_split(old.unwrap_or(""));
     let mut doc = toml_doc(path, body)?;
     let cur = doc.get(KEY).and_then(|i| i.as_str()).map(str::to_string);
@@ -171,10 +173,11 @@ pub fn plan(
     })
 }
 
-/// Прокси Codex на пути к посреднику (см. модуль): прокси из `.env` без петли в `NO_PROXY` —
-/// ошибка; из окружения — предупреждение в `notes`. Ни значений, ни содержимого файла в тексте.
-fn check_proxy(ctx: &Ctx, notes: &mut Vec<String>) -> Result<(), CliError> {
-    let dotenv = net::agent_dir(Agent::Codex, ctx.home, &ctx.env).join(".env");
+/// Прокси Codex на пути к посреднику (см. модуль): `.env` каталога настроек `dir` (того, где
+/// правится `config.toml`), прокси из него без петли в `NO_PROXY` — ошибка; из окружения —
+/// предупреждение в `notes`. Ни значений, ни содержимого файла в тексте.
+fn check_proxy(ctx: &Ctx, dir: &Path, notes: &mut Vec<String>) -> Result<(), CliError> {
+    let dotenv = dir.join(".env");
     let file = match net::read_source(Agent::Codex, &dotenv) {
         Ok(pairs) => pairs.unwrap_or_default(),
         Err(why) => {
@@ -185,7 +188,7 @@ fn check_proxy(ctx: &Ctx, notes: &mut Vec<String>) -> Result<(), CliError> {
             Vec::new()
         }
     };
-    if !net::loopback_via_proxy(&net::agent_net(Agent::Codex, ctx.home, &ctx.env), ctx.port) {
+    if !net::loopback_via_proxy(&net::agent_net_in(Agent::Codex, dir, &ctx.env), ctx.port) {
         return Ok(());
     }
     let in_file = file
@@ -308,10 +311,14 @@ fn status_output(bin: &Path) -> Result<String, CliError> {
                     buf.extend_from_slice(&chunk[..room]);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(_) => break,
+                // сбой посреди вывода — не «входа нет», а вид входа не определить
+                Err(e) => {
+                    let _ = tx.send(Err(e.kind()));
+                    return;
+                }
             }
         }
-        let _ = tx.send(buf);
+        let _ = tx.send(Ok(buf));
     });
     let until = Instant::now() + STATUS_WAIT;
     loop {
@@ -333,23 +340,25 @@ fn status_output(bin: &Path) -> Result<String, CliError> {
     let left = until
         .saturating_duration_since(Instant::now())
         .max(Duration::from_millis(500));
-    let buf = rx.recv_timeout(left).map_err(|e| {
-        let why = match e {
-            mpsc::RecvTimeoutError::Timeout => format!(
-                "вывод {} login status не дочитан за {} с (канал держит дочерний процесс)",
-                bin.display(),
-                STATUS_WAIT.as_secs()
-            ),
-            mpsc::RecvTimeoutError::Disconnected => {
-                format!("чтение вывода {} login status прервано", bin.display())
-            }
-        };
-        CliError::config(format!(
-            "Codex: вид входа Codex не определить: {why} — проверьте codex login status и \
-             повторите; путь к codex — переменная {CODEX_BIN_ENV}"
-        ))
-    })?;
-    Ok(String::from_utf8_lossy(&buf).into_owned())
+    let why = match rx.recv_timeout(left) {
+        Ok(Ok(buf)) => return Ok(String::from_utf8_lossy(&buf).into_owned()),
+        Ok(Err(kind)) => format!(
+            "чтение вывода {} login status прервано ({kind:?})",
+            bin.display()
+        ),
+        Err(mpsc::RecvTimeoutError::Timeout) => format!(
+            "вывод {} login status не дочитан за {} с (канал держит дочерний процесс)",
+            bin.display(),
+            STATUS_WAIT.as_secs()
+        ),
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            format!("чтение вывода {} login status прервано", bin.display())
+        }
+    };
+    Err(CliError::config(format!(
+        "Codex: вид входа Codex не определить: {why} — проверьте codex login status и повторите; \
+         путь к codex — переменная {CODEX_BIN_ENV}"
+    )))
 }
 
 #[cfg(test)]

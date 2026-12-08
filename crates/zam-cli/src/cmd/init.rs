@@ -82,7 +82,10 @@
 //! с `--proxy on` — код 1 после итога, без флага — предупреждение **[решение исполнителя
 //! M9.1]**; `agents.json` или `[proxy] port` не читаются — тоже сбой включения, а не «не
 //! включён» (рецензия задачи 9, M7). Сменились порт или ключ установки — включение
-//! переписывает адреса всех включённых агентов (`agents::stale`, их файлы — в вопросе; M4).
+//! переписывает адреса всех включённых агентов (`agents::stale`, их файлы — в вопросе; M4); без
+//! согласия на файлы — «уже включён (адреса посредника не обновлены — повторите с --yes)».
+//! Включённый агент — в файле, записанном при включении (`agents::target_path`), и не «не
+//! найден» при другом каталоге по окружению (рецензия задачи 9, раунд 2, B).
 // порог сжатия контекста агента (`--compact`, M8.5 §3 п. 2)
 pub mod compact;
 // хуки Kimi Code — ещё и автоподъём их сроков хуком `session-start` (M8.9 T12, `hook::raise`)
@@ -192,8 +195,12 @@ struct ProxyInit {
     /// портом или ключом установки: включение их переписывает (`agents::stale`, рецензия задачи
     /// 9, M4).
     restale: Vec<hook::Agent>,
-    /// Агенты подключения, которых на машине нет (`proxy::agents::installed`).
+    /// Агенты подключения, которых на машине нет (`proxy::agents::installed`) и которые не
+    /// включены.
     missing: Vec<hook::Agent>,
+    /// `agents.json` (сбой чтения — пустой): файлы включённых агентов
+    /// (`proxy::agents::target_path`).
+    af: super::proxy::agents_file::AgentsFile,
     /// Все установленные агенты подключения уже направлены через посредник.
     already: bool,
     /// `agents.json`, `[proxy] port` или ключ установки не читаются (при включении): сбой
@@ -209,26 +216,31 @@ impl ProxyInit {
         let on = flag.map_or(default_on, |f| f == OnOff::On);
         let env = net::process_env();
         let p = paths::ProxyPaths::new(home);
+        let read = agents_file::read_agents(&p).map_err(|e| CliError::config(e.to_string()));
+        // включённый агент правится в записанном файле, даже если каталога по текущему
+        // окружению нет (рецензия задачи 9, раунд 2, B)
+        let on_now = |a: hook::Agent| {
+            read.as_ref()
+                .is_ok_and(|af| af.agents.get(a.name()).is_some_and(|e| e.enabled))
+        };
         let (found, missing): (Vec<_>, Vec<_>) = agent
             .proxy_agents()
             .into_iter()
-            .partition(|a| agents::installed(*a, home, &env));
-        let state = agents_file::read_agents(&p)
-            .map_err(|e| CliError::config(e.to_string()))
-            .and_then(|af| {
-                if !on {
-                    return Ok((af, Vec::new()));
-                }
-                let port = crate::locate::home_proxy_port(home).map_err(CliError::config)?;
-                let key = control::read_key(&p).map_err(|e| {
-                    CliError::config(format!("ключ посредника {}: {e}", p.key().display()))
-                })?;
-                let restale = agents::stale(&af, port, key.as_deref());
-                Ok((af, restale))
-            });
+            .partition(|a| agents::installed(*a, home, &env) || on_now(*a));
+        let state = read.and_then(|af| {
+            if !on {
+                return Ok((af, Vec::new()));
+            }
+            let port = crate::locate::home_proxy_port(home).map_err(CliError::config)?;
+            let key = control::read_key(&p).map_err(|e| {
+                CliError::config(format!("ключ посредника {}: {e}", p.key().display()))
+            })?;
+            let restale = agents::stale(&af, port, key.as_deref());
+            Ok((af, restale))
+        });
         let (af, restale, broken) = match state {
             Ok((af, restale)) => (af, restale, None),
-            Err(e) => (Default::default(), Vec::new(), Some(e)),
+            Err(e) => (agents_file::AgentsFile::default(), Vec::new(), Some(e)),
         };
         let todo: Vec<_> = found
             .iter()
@@ -242,6 +254,7 @@ impl ProxyInit {
             todo,
             restale,
             missing,
+            af,
             broken,
         }
     }
@@ -254,7 +267,7 @@ impl ProxyInit {
         let env = super::proxy::net::process_env();
         let mut out: Vec<PathBuf> = Vec::new();
         for a in self.todo.iter().chain(&self.restale) {
-            let f = super::proxy::agents::settings_path(*a, home, &env);
+            let f = super::proxy::agents::target_path(*a, &self.af, home, &env);
             if !out.contains(&f) {
                 out.push(f);
             }

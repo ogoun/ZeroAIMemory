@@ -247,11 +247,16 @@ pub(super) fn agent_dir(agent: Agent, home: &Path, env: &[(String, String)]) -> 
 
 /// Файл источника прокси агента (модуль): `settings.json` или `.env` в [`agent_dir`].
 fn source_path(agent: Agent, home: &Path, env: &[(String, String)]) -> PathBuf {
+    source_in(agent, &agent_dir(agent, home, env))
+}
+
+/// Файл источника прокси агента в его каталоге настроек `dir`: `settings.json` или `.env`.
+fn source_in(agent: Agent, dir: &Path) -> PathBuf {
     let name = match agent {
         Agent::Claude => "settings.json",
         Agent::Codex | Agent::Kimi => ".env",
     };
-    agent_dir(agent, home, env).join(name)
+    dir.join(name)
 }
 
 /// Пары ключей прокси из файла источника `path` агента: нет файла — `Ok(None)`; файл есть, но не
@@ -386,11 +391,18 @@ impl<'de> serde::Deserialize<'de> for EnvObject {
     }
 }
 
-/// Прокси агента `agent` разово, без кэша (модуль): файл агента под домашним каталогом `home` (или
-/// каталогом из `env`), затем окружение `env`. Нет файла или сбой чтения — только окружение.
-/// Проверки вне приёма (`zam proxy enable`: прокси Codex на пути к посреднику).
+/// [`agent_net_in`] с каталогом агента по окружению ([`agent_dir`]): для тестов разбора.
+#[cfg(test)]
 pub fn agent_net(agent: Agent, home: &Path, env: &[(String, String)]) -> AgentNet {
-    let file = read_source(agent, &source_path(agent, home, env))
+    agent_net_in(agent, &agent_dir(agent, home, env), env)
+}
+
+/// Прокси агента `agent` разово, без кэша (модуль): файл источника в каталоге настроек агента
+/// `dir`, затем окружение `env`. Нет файла или сбой чтения — только окружение. Проверки вне
+/// приёма (`zam proxy enable`: прокси Codex на пути к посреднику — в каталоге правимого файла,
+/// у включённого — записанного в `agents.json`, рецензия задачи 9, раунд 2).
+pub fn agent_net_in(agent: Agent, dir: &Path, env: &[(String, String)]) -> AgentNet {
+    let file = read_source(agent, &source_in(agent, dir))
         .ok()
         .flatten()
         .unwrap_or_default();

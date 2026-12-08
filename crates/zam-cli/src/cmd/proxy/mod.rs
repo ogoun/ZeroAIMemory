@@ -193,7 +193,11 @@ fn enable(arg: Option<AgentArg>) -> Result<(), CliError> {
             agents::settings_path(Agent::Kimi, &home, &env).display()
         )));
     }
-    if let Some(a) = list.iter().find(|a| !found(**a)) {
+    // названный включённый агент правится в записанном файле (`e.file`), даже если каталога по
+    // текущему окружению нет (рецензия задачи 9, раунд 2, B)
+    let on = agents_file::read_agents(&paths::ProxyPaths::new(&home)).unwrap_or_default();
+    let enabled = |a: Agent| on.agents.get(a.name()).is_some_and(|e| e.enabled);
+    if let Some(a) = list.iter().find(|a| !found(**a) && !enabled(**a)) {
         let path = match a {
             Agent::Kimi => agents::settings_path(*a, &home, &env),
             _ => net::agent_dir(*a, &home, &env),

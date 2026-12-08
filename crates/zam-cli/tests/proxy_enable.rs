@@ -466,6 +466,8 @@ fn proxy_disable_keeps_user_edit() {
         .text(CLAUDE_FILE)
         .replace(&ours, "https://gw.example/anthropic");
     h.put(CLAUDE_FILE, &edited);
+    let bak = h.path(&format!("{CLAUDE_FILE}.zam-proxy.bak"));
+    assert!(bak.exists(), "копия первого включения");
     let o = h.zam(&["proxy", "disable", "claude"]);
     ok(&o);
     assert!(
@@ -473,6 +475,8 @@ fn proxy_disable_keeps_user_edit() {
         "{}",
         err(&o)
     );
+    // рецензия задачи 9, раунд 2: возврат по ключам — копия не остаётся сиротой
+    assert!(!bak.exists(), "копия убрана");
     let j: Value = serde_json::from_str(&h.text(CLAUDE_FILE)).unwrap();
     let env = &j["env"];
     assert_eq!(
@@ -674,18 +678,25 @@ fn setup_server(default_on: Arc<AtomicBool>) -> String {
     url
 }
 
-/// `zam init --agent <agent> --yes` в проекте `<каталог теста>/repo` с заглушкой `codex` входа
-/// ChatGPT и флагами `extra`.
-fn zam_init(h: &Home, url: &str, agent: &str, extra: &[&str]) -> Output {
+/// `zam init --agent <agent>` без `--yes` в проекте `<каталог теста>/repo` с заглушкой `codex`
+/// входа ChatGPT (stdin пуст — на вопросы ответ «нет»).
+fn init_cmd(h: &Home, url: &str, agent: &str) -> Command {
     let repo = h.base.join("repo");
     std::fs::create_dir_all(repo.join(".git")).unwrap();
     let stub = h.codex_stub(true);
-    h.cmd()
-        .env("ZAM_CODEX_BIN", &stub)
+    let mut c = h.cmd();
+    c.env("ZAM_CODEX_BIN", &stub)
         .current_dir(&repo)
         .args(["init", "--url", url, "--token", "zam_test"])
         .args(["--agent", agent])
-        .args(["--yes", "--no-hooks", "--no-mcp", "--keep-agent-memory"])
+        .args(["--no-hooks", "--no-mcp", "--keep-agent-memory"]);
+    c
+}
+
+/// `zam init --agent <agent> --yes` ([`init_cmd`]) с флагами `extra`.
+fn zam_init(h: &Home, url: &str, agent: &str, extra: &[&str]) -> Output {
+    init_cmd(h, url, agent)
+        .arg("--yes")
         .args(extra)
         .output()
         .unwrap()
@@ -778,9 +789,15 @@ fn proxy_kimi_alias_edits_survive() {
     );
     let ov = "\n[models.\"zam/k3\".overrides]\nmax_input_size = 120000\n";
     h.put(KIMI_FILE, format!("{edited}{ov}"));
+    let bak = h.path(&format!("{KIMI_FILE}.zam-proxy.bak"));
+    assert!(bak.exists(), "копия первого включения");
     h.put(".zeroaimemory/config.toml", "[proxy]\nport = 7822\n");
     let o = h.zam(&["proxy", "enable", "kimi"]);
     ok(&o);
+    // рецензия задачи 9, раунд 2: файл менялся между включениями — копия (в ней бывает api_key)
+    // забыта и удалена
+    assert!(!bak.exists(), "копия убрана");
+    assert_eq!(h.agents()["agents"]["kimi-code"]["backup"], "");
     let doc: toml::Table = toml::from_str(&h.text(KIMI_FILE)).unwrap();
     assert!(
         doc["providers"]["zam-kimi"]["base_url"]
@@ -900,4 +917,203 @@ fn proxy_enable_partial_rewrites_all_on_port_change() {
     let before = h.bytes(CODEX_FILE);
     ok(&h.zam_codex(&h.base.join("no-codex"), &["proxy", "enable", "claude"]));
     assert_eq!(h.bytes(CODEX_FILE), before);
+}
+
+/// Рецензия задачи 9, раунд 2, A (решение контроллера M9.1): алиас `zam/k3`, изменённый не только
+/// в `overrides`, выключение оставляет; повторное включение его не затирает — правка на месте,
+/// недостающие ключи добавлены, предупреждение, прежнего значения у алиаса нет. Возврат по ключам
+/// убирает копию.
+#[test]
+fn proxy_kimi_left_alias_survives_reenable() {
+    let h = Home::new("kimi-left-alias");
+    h.put(KIMI_FILE, lf(KIMI));
+    ok(&h.zam(&["proxy", "enable", "kimi"]));
+    let text = h.text(KIMI_FILE);
+    let head = at(&text, "[models.\"zam/k3\"]");
+    let (before, after) = text.split_at(head);
+    let after = after.replacen("max_context_size = 131072", "max_context_size = 7", 1);
+    h.put(KIMI_FILE, format!("{before}{after}"));
+    let o = h.zam(&["proxy", "disable", "kimi"]);
+    ok(&o);
+    let doc: toml::Table = toml::from_str(&h.text(KIMI_FILE)).unwrap();
+    assert_eq!(
+        doc["models"]["zam/k3"]["max_context_size"].as_integer(),
+        Some(7),
+        "алиас оставлен: {doc}"
+    );
+    assert!(
+        !h.path(&format!("{KIMI_FILE}.zam-proxy.bak")).exists(),
+        "копия убрана"
+    );
+    let o = h.zam(&["proxy", "enable", "kimi"]);
+    ok(&o);
+    assert!(
+        err(&o).contains("алиас zam/k3 остался с правками от прошлого включения"),
+        "{}",
+        err(&o)
+    );
+    let doc: toml::Table = toml::from_str(&h.text(KIMI_FILE)).unwrap();
+    let k3 = &doc["models"]["zam/k3"];
+    assert_eq!(k3["max_context_size"].as_integer(), Some(7), "{doc}");
+    assert_eq!(k3["provider"].as_str(), Some("zam-kimi"), "{doc}");
+    assert_eq!(k3["model"].as_str(), Some("k3"), "{doc}");
+    let a = h.agents();
+    let saved = a["agents"]["kimi-code"]["saved"].as_object().unwrap();
+    assert_eq!(saved.get("models.\"zam/k3\""), Some(&Value::Null), "{a}");
+}
+
+/// Рецензия задачи 9, раунд 2, B (решение контроллера M9.1): Codex включён с `CODEX_HOME=X`;
+/// после смены порта включение Claude Code без `CODEX_HOME` переписывает `X/config.toml`, а не
+/// `~/.codex`. Прокси в `X/.env` без петли — предупреждение, Claude Code включается, порт в
+/// `agents.json` прежний; без прокси — переписано. Названный `codex` без `CODEX_HOME` —
+/// предупреждение «включён для X», файл X.
+#[test]
+fn proxy_enable_stale_uses_recorded_file() {
+    let h = Home::new("recorded-file");
+    h.put(CLAUDE_FILE, lf(CLAUDE));
+    let x = h.base.join("codex-x");
+    std::fs::create_dir_all(&x).unwrap();
+    let x_config = x.join("config.toml");
+    std::fs::write(&x_config, lf(CODEX)).unwrap();
+    let stub = h.codex_stub(true);
+    ok(&h.zam(&["proxy", "enable", "claude"]));
+    let o = h
+        .cmd()
+        .env("CODEX_HOME", &x)
+        .env("ZAM_CODEX_BIN", &stub)
+        .args(["proxy", "enable", "codex"])
+        .output()
+        .unwrap();
+    ok(&o);
+    let a = h.agents();
+    assert_eq!(
+        a["agents"]["codex"]["file"],
+        x_config.display().to_string(),
+        "{a}"
+    );
+    let x_text = || std::fs::read_to_string(&x_config).unwrap();
+    assert!(
+        x_text().contains("http://127.0.0.1:7811/k/"),
+        "{}",
+        x_text()
+    );
+    h.put(".zeroaimemory/config.toml", "[proxy]\nport = 7822\n");
+
+    // прокси в X/.env без петли — Codex пропущен с предупреждением, Claude Code переписан
+    let secret = ["s3", "cr3t", "-pw"].concat();
+    let x_env = x.join(".env");
+    std::fs::write(
+        &x_env,
+        format!("HTTPS_PROXY=http://user:{secret}@proxy.example:3128\n"),
+    )
+    .unwrap();
+    let o = h.zam_codex(&stub, &["proxy", "enable", "claude"]);
+    ok(&o);
+    assert!(
+        err(&o).contains("Codex: адреса посредника с прежним портом или ключом не обновлены"),
+        "{}",
+        err(&o)
+    );
+    assert!(
+        err(&o).contains(&x_env.display().to_string()),
+        "{}",
+        err(&o)
+    );
+    for s in [out(&o), err(&o)] {
+        assert!(!s.contains(&secret), "{s}");
+    }
+    assert!(h.text(CLAUDE_FILE).contains("http://127.0.0.1:7822/k/"));
+    assert!(
+        x_text().contains("http://127.0.0.1:7811/k/"),
+        "{}",
+        x_text()
+    );
+    assert_eq!(
+        h.agents()["port"],
+        7811,
+        "порт — тот, что в адресах всех включённых"
+    );
+
+    // без прокси — переписан X/config.toml, ~/.codex не появился
+    std::fs::remove_file(&x_env).unwrap();
+    ok(&h.zam_codex(&stub, &["proxy", "enable", "claude"]));
+    assert!(
+        x_text().contains("http://127.0.0.1:7822/k/"),
+        "{}",
+        x_text()
+    );
+    assert_eq!(h.agents()["port"], 7822);
+    assert!(!h.path(".codex").exists(), "~/.codex не создан");
+
+    // названный codex без CODEX_HOME — файл X и предупреждение
+    let o = h.zam_codex(&stub, &["proxy", "enable", "codex"]);
+    ok(&o);
+    assert!(
+        err(&o).contains(&format!("Codex: включён для {}", x_config.display())),
+        "{}",
+        err(&o)
+    );
+    assert!(out(&o).contains("уже через посредник"), "{}", out(&o));
+    assert!(!h.path(".codex").exists(), "~/.codex не создан");
+}
+
+/// Рецензия задачи 9, раунд 2, края M3 (решение контроллера M9.1): `zam proxy enable` без агента,
+/// когда включать нечего (только Kimi Code без провайдера подписки), — код 1 без записи; уже
+/// включённый Kimi Code, пропущенный при смене порта, оставляет порт в `agents.json` прежним.
+#[test]
+fn proxy_enable_all_kimi_skip_edges() {
+    let unfit = "default_model = \"mine\"\n\n[providers.mine]\ntype = \"openai\"\n";
+    let h = Home::new("kimi-only-unfit");
+    h.put(KIMI_FILE, unfit);
+    let o = h.zam(&["proxy", "enable"]);
+    assert_eq!(o.status.code(), Some(1), "{}", err(&o));
+    assert!(err(&o).contains("не включён ни один агент"), "{}", err(&o));
+    assert!(err(&o).contains("managed:kimi-code"), "{}", err(&o));
+    assert_eq!(h.text(KIMI_FILE), unfit);
+    assert_eq!(h.agents(), Value::Null);
+
+    let h = Home::new("kimi-skip-keeps-port");
+    h.put(CLAUDE_FILE, lf(CLAUDE));
+    h.put(KIMI_FILE, lf(KIMI));
+    ok(&h.zam(&["proxy", "enable"]));
+    assert_eq!(h.agents()["agents"]["kimi-code"]["enabled"], true);
+    h.put(KIMI_FILE, unfit);
+    h.put(".zeroaimemory/config.toml", "[proxy]\nport = 7822\n");
+    let o = h.zam(&["proxy", "enable"]);
+    ok(&o);
+    assert!(err(&o).contains("— пропущен"), "{}", err(&o));
+    assert!(h.text(CLAUDE_FILE).contains("http://127.0.0.1:7822/k/"));
+    assert_eq!(h.text(KIMI_FILE), unfit);
+    assert_eq!(
+        h.agents()["port"],
+        7811,
+        "адреса Kimi Code — с прежним портом"
+    );
+}
+
+/// Рецензия задачи 9, раунд 2: `zam init` без `--yes` при сменённом порте — файлы агентов не
+/// подтверждены (stdin пуст — ответ «нет»): строка итога «уже включён (адреса посредника не
+/// обновлены — повторите с --yes)», адреса и порт в `agents.json` прежние.
+#[test]
+fn init_proxy_stale_without_yes() {
+    let url = setup_server(Arc::new(AtomicBool::new(true)));
+    let h = Home::new("init-stale-no-yes");
+    h.put(CODEX_FILE, lf(CODEX));
+    ok(&zam_init(&h, &url, "codex", &["--proxy", "on"]));
+    assert!(h.text(CODEX_FILE).contains("http://127.0.0.1:7811/k/"));
+    h.put(".zeroaimemory/config.toml", "[proxy]\nport = 7822\n");
+    let o = init_cmd(&h, &url, "codex")
+        .args(["--proxy", "on"])
+        .output()
+        .unwrap();
+    ok(&o);
+    assert!(
+        out(&o).contains(
+            "Посредник памяти: уже включён (адреса посредника не обновлены — повторите с --yes)"
+        ),
+        "{}",
+        out(&o)
+    );
+    assert!(h.text(CODEX_FILE).contains("http://127.0.0.1:7811/k/"));
+    assert_eq!(h.agents()["port"], 7811);
 }

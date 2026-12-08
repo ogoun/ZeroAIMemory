@@ -33,9 +33,12 @@
 //!   - `default_model` = наш — прежнее значение; указывает на убранный алиас `zam/X` — его алиас
 //!     подписки (отдельная строка отчёта).
 //!   - Алиас без правок убирается. Изменённый — `overrides` переходят в
-//!     `[models."kimi-code/X".overrides]`, если прочие ключи не правили, а у алиаса подписки нет
-//!     своих `overrides` (свои — те, что появились после включения: прежние уже были в копии)
-//!     **[решение исполнителя M9.1]**; иначе алиас остаётся (предупреждение).
+//!     `[models."kimi-code/X".overrides]`, если прочие ключи не правили, а алиас подписки не
+//!     менялся после включения (его копия = `ours`: прежние `overrides` уже были в копии)
+//!     **[решение контроллера M9.1]**; иначе алиас остаётся (предупреждение).
+//!   - Оставленный алиас (`provider = "zam-kimi"`) следующее включение не затирает: правки на
+//!     месте, недостающие ключи копии добавляются, прежнее значение — `None` (предупреждение)
+//!     **[решение контроллера M9.1]**.
 //!   - `[providers."zam-kimi"]` не убирается, пока на него ссылается оставшийся алиас
 //!     (предупреждение).
 //! - `zam proxy enable` без агента пропускает Kimi Code без провайдера подписки ([`unfit`]) с
@@ -231,6 +234,11 @@ fn add_missing(cur: &Table, add: &Table) -> Table {
     out
 }
 
+/// Таблица алиаса `item` ссылается на провайдер посредника (`provider = "zam-kimi"`).
+fn alias_provider(item: Option<&Item>) -> bool {
+    item.and_then(|t| t.get("provider")).and_then(Item::as_str) == Some(ZAM_PROVIDER)
+}
+
 /// Путь ключа алиаса `z` в `saved`/`ours`.
 fn alias_key(z: &str) -> String {
     toml_key(&["models", z])
@@ -300,15 +308,14 @@ pub fn plan(
             std::iter::once(provider_key.clone()).chain(aliases.iter().map(|(_, z)| alias_key(z)))
         {
             let cur = k.get(&key);
-            let ours_like = looped
-                && (key == provider_key
-                    || alias_of(&key).is_some_and(|z| {
-                        k.0.get("models")
-                            .and_then(|m| m.get(&z))
-                            .and_then(|t| t.get("provider"))
-                            .and_then(Item::as_str)
-                            == Some(ZAM_PROVIDER)
-                    }));
+            // алиас с provider = zam-kimi — тоже наш: оставлен прошлым выключением с правками
+            // **[решение контроллера M9.1]**
+            let ours_like = if key == provider_key {
+                looped
+            } else {
+                alias_of(&key)
+                    .is_some_and(|z| alias_provider(k.0.get("models").and_then(|m| m.get(&z))))
+            };
             let was = match on {
                 Some(e) if e.ours.contains_key(&key) => e.saved.get(&key).cloned().flatten(),
                 _ if ours_like => None,
@@ -368,6 +375,18 @@ pub fn plan(
                         notes.push(format!(
                             "{WARN}Kimi Code: алиас {z} изменён после включения, а у {src} \
                              новые значения — правки оставлены, недостающие ключи добавлены"
+                        ));
+                        Some(add_missing(cur, &fresh))
+                    }
+                    None => None,
+                },
+                // оставлен выключением с правками (записи в ours нет) — правки на месте
+                // **[решение контроллера M9.1]**
+                Some(cur) if last.is_none() && alias_provider(Some(cur)) => match cur.as_table() {
+                    Some(cur) => {
+                        notes.push(format!(
+                            "{WARN}Kimi Code: алиас {z} остался с правками от прошлого включения \
+                             — правки оставлены, недостающие ключи добавлены"
                         ));
                         Some(add_missing(cur, &fresh))
                     }
@@ -567,11 +586,10 @@ fn move_overrides(
     if own.map(table_sha) == Some(table_sha(&ov)) {
         return Ok(false);
     }
-    // свои overrides алиаса подписки — появились после включения: прежние были в копии
-    let own_new = own.is_some_and(|o| o.as_table_like().is_none_or(|t| !t.is_empty()))
-        && sha_of(&fresh) != our;
-    if own_new {
-        return Err(format!("у {src} свои overrides"));
+    // алиас подписки менялся после включения (копия ≠ ours): его overrides — уже не те, что в
+    // копии, — в том числе убранные пользователем не возвращаются **[решение контроллера M9.1]**
+    if sha_of(&fresh) != our {
+        return Err(format!("алиас подписки {src} тоже менялся после включения"));
     }
     let copy = match ov {
         Item::Table(t) => {
@@ -830,6 +848,44 @@ mod tests {
                 "{extra}: {notes:?}"
             );
         }
+    }
+
+    /// Рецензия задачи 9, раунд 2 (решение контроллера M9.1): у алиаса подписки после включения
+    /// убраны его `overrides` — порог алиаса посредника не переносится (убранное пользователем не
+    /// возвращается): алиас остаётся, предупреждение.
+    #[test]
+    fn revert_keeps_alias_when_source_changed() {
+        let (doc, our) = with_alias(
+            "\n[models.\"zam/a\".overrides]\nmax_input_size = 1\n",
+            "overrides = { max_input_size = 5 }\n",
+        );
+        let edited = doc
+            .to_string()
+            .replacen("overrides = { max_input_size = 5 }\n", "", 1);
+        let mut doc: DocumentMut = edited.parse().unwrap();
+        let provider_key = toml_key(&["providers", ZAM_PROVIDER]);
+        let ours = BTreeMap::from([
+            (alias_key("zam/a"), our),
+            (
+                provider_key.clone(),
+                table_sha(&doc["providers"]["zam-kimi"]),
+            ),
+        ]);
+        let saved = BTreeMap::from([(alias_key("zam/a"), None), (provider_key, None)]);
+        let mut notes = Vec::new();
+        revert(&mut doc, &ours, &saved, &mut notes);
+        let text = doc.to_string();
+        assert!(text.contains("[models.\"zam/a\"]"), "{text}");
+        assert!(
+            doc["models"]["kimi-code/a"].get("overrides").is_none(),
+            "{text}"
+        );
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("алиас подписки kimi-code/a тоже менялся после включения")),
+            "{notes:?}"
+        );
     }
 
     /// Ключ `models."zam/…"` — алиас; прочие пути — нет.

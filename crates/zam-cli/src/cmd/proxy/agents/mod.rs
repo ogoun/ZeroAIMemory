@@ -14,10 +14,20 @@
 //! - **Смена порта или ключа [решение контроллера M9.1]** (рецензия задачи 9, M4): включение
 //!   любого агента (и `zam init --proxy on`) переписывает адреса всех включённых агентов
 //!   ([`stale`]): порт и отпечаток ключа в `agents.json` — те, что в адресах их настроек. Сбой
-//!   записи — порт и отпечаток прежние: следующее включение переписывает снова.
+//!   записи — порт и отпечаток прежние: следующее включение переписывает снова. Сбой плана
+//!   неназванного агента — предупреждение и пропуск, названные включаются, порт и отпечаток
+//!   прежние.
+//! - **Файл включённого агента [решение контроллера M9.1]** ([`target_path`]): записанный при
+//!   включении (`file` в `agents.json`), а не по текущему окружению: смена `CLAUDE_CONFIG_DIR`,
+//!   `CODEX_HOME`, `KIMI_CODE_HOME` не переносит включение; у названного агента с другим
+//!   каталогом — предупреждение «сначала выключите» (рецензия задачи 9, раунд 2, B).
 //! - Вид входа Codex (`codex login status`, до 10 с) — до блокировки (рецензия задачи 9, M2).
 //! - `zam proxy enable` без агента пропускает Kimi Code без провайдера подписки с
-//!   предупреждением, остальные включаются; названный `kimi` — отказ (рецензия задачи 9, M3).
+//!   предупреждением, остальные включаются; включать нечего — код 1; уже включённый пропущенный
+//!   Kimi Code оставляет порт и отпечаток прежними; названный `kimi` — отказ (рецензия задачи 9,
+//!   M3).
+//! - Забытая копия (`backup` очищается) удаляется с диска: в копии Kimi Code бывает `api_key`
+//!   **[решение контроллера M9.1]**.
 //! - **Выключение** ([`disable`]): файл не менялся после включения (sha256 = `sha_after`) —
 //!   побайтно из копии (файла до включения не было — удаляется, [`AgentEntry::created`]); иначе
 //!   по ключам ([`keys::revert_keys`], Kimi Code — [`kimi::revert`]): текущее = наше — прежнее,
@@ -183,22 +193,84 @@ fn unique(agents: &[Agent]) -> Vec<Agent> {
     out
 }
 
+/// Аргумент `zam proxy enable|disable` агента (для подсказок).
+fn arg(a: Agent) -> &'static str {
+    match a {
+        Agent::Claude => "claude",
+        Agent::Codex => "codex",
+        Agent::Kimi => "kimi",
+    }
+}
+
+/// Файл настроек агента для `enable`: у включённого — записанный в `agents.json` (`e.file`), а
+/// не по текущему окружению (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `KIMI_CODE_HOME` могли смениться),
+/// иначе — [`settings_path`] (рецензия задачи 9, раунд 2, B) **[решение контроллера M9.1]**.
+pub fn target_path(
+    agent: Agent,
+    af: &AgentsFile,
+    home: &Path,
+    env: &[(String, String)],
+) -> PathBuf {
+    match af
+        .agents
+        .get(agent.name())
+        .filter(|e| e.enabled && !e.file.is_empty())
+    {
+        Some(e) => PathBuf::from(&e.file),
+        None => settings_path(agent, home, env),
+    }
+}
+
 /// Вид входа Codex до блокировки (см. модуль): `agents.json` и `config.toml` Codex — без
 /// блокировки, только чтобы понять, нужен ли `codex login status`; сбой их чтения — `None` (его
 /// покажет план под блокировкой).
 fn codex_login(ctx: &Ctx, paths: &ProxyPaths) -> Result<Option<codex::Login>, CliError> {
     let af = read_agents(paths).unwrap_or_default();
-    let path = settings_path(Agent::Codex, ctx.home, &ctx.env);
+    let path = target_path(Agent::Codex, &af, ctx.home, &ctx.env);
     match files::read_text(&path) {
         Ok(old) => codex::login_for(af.agents.get(Agent::Codex.name()), old.as_deref()),
         Err(_) => Ok(None),
     }
 }
 
+/// План одного агента.
+enum Planned {
+    /// Прежний текст файла и план правки.
+    Ready(Option<String>, Change),
+    /// Пропущен (Kimi Code без провайдера подписки при `zam proxy enable` без агента): строка
+    /// отчёта.
+    Skip(String),
+}
+
+/// План агента `agent` с файлом `path` (запись агента `prev`, вид входа Codex `login`); `soft` —
+/// Kimi Code без провайдера подписки пропускается.
+fn plan_one(
+    ctx: &Ctx,
+    agent: Agent,
+    prev: Option<&AgentEntry>,
+    path: &Path,
+    login: Option<codex::Login>,
+    soft: bool,
+) -> Result<Planned, CliError> {
+    let old = files::read_text(path).map_err(CliError::config)?;
+    if soft
+        && agent == Agent::Kimi
+        && let Some(why) = kimi::unfit(path, old.as_deref())
+    {
+        return Ok(Planned::Skip(why));
+    }
+    let change = match agent {
+        Agent::Claude => claude::plan(ctx, prev, path, old.as_deref())?,
+        Agent::Codex => codex::plan(ctx, prev, path, old.as_deref(), login)?,
+        Agent::Kimi => kimi::plan(ctx, prev, path, old.as_deref())?,
+    };
+    Ok(Planned::Ready(old, change))
+}
+
 /// Направить агентов `agents` через посредник на порту `port` с ключом установки `key` (см.
-/// модуль): строки отчёта; файл, который не читается или не проходит проверку, — ошибка без
-/// записи файлов агентов. `soft_kimi` — `zam proxy enable` без агента: Kimi Code без провайдера
-/// подписки пропускается с предупреждением.
+/// модуль): строки отчёта; файл названного агента, который не читается или не проходит проверку,
+/// — ошибка без записи файлов агентов. `soft_kimi` — `zam proxy enable` без агента: Kimi Code без
+/// провайдера подписки пропускается с предупреждением, а не включён ни один названный — код 1.
 pub fn enable(
     home: &Path,
     agents: &[Agent],
@@ -232,27 +304,60 @@ pub fn enable(
     // 1. план: всё читается и проверяется до первой записи
     let mut lines = Vec::new();
     let mut plans = Vec::new();
+    // порт и отпечаток ключа можно записать: адреса всех включённых будут с ними
+    let mut all_current = true;
+    let mut named_ready = 0;
+    let mut skipped = Vec::new();
     for (agent, is_named) in list {
-        let path = settings_path(agent, home, &ctx.env);
-        let old = files::read_text(&path).map_err(CliError::config)?;
-        if agent == Agent::Kimi
-            && soft_kimi
-            && is_named
-            && let Some(why) = kimi::unfit(&path, old.as_deref())
-        {
-            lines.push(format!("{WARN}{why}"));
-            continue;
-        }
         let prev = af.agents.get(agent.name());
-        let change = match agent {
-            Agent::Claude => claude::plan(&ctx, prev, &path, old.as_deref())?,
-            Agent::Codex => {
-                let login = if is_named { login } else { None };
-                codex::plan(&ctx, prev, &path, old.as_deref(), login)?
+        let was_on = prev.is_some_and(|e| e.enabled);
+        let path = target_path(agent, &af, home, &ctx.env);
+        let here = settings_path(agent, home, &ctx.env);
+        if is_named && path != here {
+            lines.push(format!(
+                "{WARN}{}: включён для {}; сначала выключите (zam proxy disable {}), чтобы \
+                 перенести на {}",
+                title(agent),
+                path.display(),
+                arg(agent),
+                here.display()
+            ));
+        }
+        let login = if is_named { login } else { None };
+        match plan_one(&ctx, agent, prev, &path, login, soft_kimi && is_named) {
+            Ok(Planned::Ready(old, change)) => {
+                named_ready += usize::from(is_named);
+                plans.push((agent, path, old, change));
             }
-            Agent::Kimi => kimi::plan(&ctx, prev, &path, old.as_deref())?,
-        };
-        plans.push((agent, path, old, change));
+            Ok(Planned::Skip(why)) => {
+                lines.push(format!("{WARN}{why}"));
+                skipped.push(why);
+                // уже включённый: его адреса — с прежним портом и ключом
+                // **[решение контроллера M9.1]**
+                all_current &= !was_on;
+            }
+            // включённый с прежним портом или ключом, не названный: его сбой не роняет
+            // названных, порт и отпечаток ключа — прежние (следующее включение повторит)
+            // **[решение контроллера M9.1]**
+            Err(e) if !is_named => {
+                lines.push(format!(
+                    "{WARN}{}: адреса посредника с прежним портом или ключом не обновлены — {}; \
+                     исправьте и повторите zam proxy enable",
+                    title(agent),
+                    e.msg
+                ));
+                all_current = false;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    // `zam proxy enable` без агента, а включать нечего — код 1, файлы не трогаются
+    // **[решение контроллера M9.1]**
+    if soft_kimi && named_ready == 0 {
+        return Err(CliError::config(format!(
+            "не включён ни один агент: {}",
+            skipped.join("; ")
+        )));
     }
     // 2. запись; сбой — записанное до него остаётся в agents.json
     let mut failed = None;
@@ -269,8 +374,8 @@ pub fn enable(
             }
         }
     }
-    // порт и отпечаток ключа — те, что в адресах всех включённых: только без сбоя
-    if applied > 0 && failed.is_none() {
+    // порт и отпечаток ключа — те, что в адресах всех включённых: только без сбоя и пропуска
+    if applied > 0 && failed.is_none() && all_current {
         af.v = AGENTS_V;
         af.port = port;
         af.key_sha = sha256_hex(key.as_bytes());
@@ -283,6 +388,16 @@ pub fn enable(
         Some(e) => Err(e),
         None => Ok(lines),
     }
+}
+
+/// Забыть копию файла настроек до включения: файл копии удаляется (в копии Kimi Code бывает
+/// `api_key`), поле очищается (рецензия задачи 9, раунд 2) **[решение контроллера M9.1]**.
+/// Удаляется только файл с суффиксом [`files::BACKUP_SUFFIX`]: путь — из `agents.json`.
+fn forget_backup(e: &mut AgentEntry) {
+    if e.backup.ends_with(files::BACKUP_SUFFIX) {
+        let _ = std::fs::remove_file(&e.backup);
+    }
+    e.backup.clear();
 }
 
 /// Записать план `ch` агента `agent` (файл `path`, прежний текст `old`) и его запись в `af`.
@@ -299,7 +414,7 @@ fn apply(
     let was_on = prev.as_ref().is_some_and(|e| e.enabled);
     let mut e = prev.unwrap_or_default();
     if !was_on {
-        e.backup.clear();
+        forget_backup(&mut e);
         e.created = old.is_none();
         // в файле уже наши значения — копии нет, возврат по ключам **[решение исполнителя M9.1]**
         let faithful = ch.saved.iter().all(|(k, v)| ch.before.get(k) == Some(v));
@@ -312,7 +427,7 @@ fn apply(
         e.enabled_at = now_rfc3339();
     } else if old.map(|t| sha256_hex(t.as_bytes())).as_deref() != Some(e.sha_after.as_str()) {
         // файл менялся после прошлого включения: копия — уже не он без наших ключей
-        e.backup.clear();
+        forget_backup(&mut e);
         e.created = old.is_none();
     }
     let changed = old != Some(ch.text.as_str());
@@ -372,7 +487,7 @@ pub fn disable(
                 e.saved.clear();
                 e.ours.clear();
                 e.sha_after.clear();
-                e.backup.clear();
+                forget_backup(e);
                 e.created = false;
             }
             Err(why) => {
