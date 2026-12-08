@@ -14,7 +14,7 @@
 //!   последнего вызова, реплика перед вызовом — вводная (§7.5).
 //! - **Маскировка и пределы** (§8.1, как снимок `hook::snapshot::mask_and_limit`): у каждого
 //!   текста — окно на [`MASK_MARGIN`] больше предела, `zam_secrets::mask_text`, у аргументов
-//!   команд оболочки ([`SHELL_TOOLS`]) ещё `zam_secrets::mask_flags`; затем предел — по границе
+//!   команд оболочки ([`is_shell_tool`]) ещё `zam_secrets::mask_flags`; затем предел — по границе
 //!   символа UTF-8 (`limits` ядра).
 //! - **Команда оболочки** (§8.1; раунд исправлений 1) маскируется так, как её видит оболочка, а
 //!   не как JSON аргументов: поле команды ([`COMMAND_FIELDS`]) — строка как есть, массив
@@ -37,19 +37,14 @@ use super::state::{PendingCall, SessionState};
 use super::tap::TapResult;
 use crate::cmd::hook::snapshot::MASK_MARGIN;
 
-/// Инструменты оболочки: их аргументы маскируются ещё и правилами флагов командной строки.
-/// Claude Code — `Bash`, `PowerShell` (Windows); Codex — `shell`, `shell_command`,
-/// `exec_command`, `local_shell_call`, `container.exec` (как снимок сессии); Kimi Code — `Shell`.
-pub const SHELL_TOOLS: [&str; 8] = [
-    "Bash",
-    "PowerShell",
-    "shell",
-    "shell_command",
-    "exec_command",
-    "local_shell_call",
-    "container.exec",
-    "Shell",
-];
+/// Инструмент оболочки: его аргументы маскируются ещё и правилами флагов командной строки.
+/// Имена — из общей таблицы снимка сессии `zam_core::snapshot::tools` (команда у какого-либо
+/// агента: Claude Code — `Bash`, `PowerShell`; Codex — `shell`, `shell_command`, `exec_command`,
+/// `local_shell_call`, `container.exec`; Kimi Code — `Bash`, `Shell`), а не своим списком: снимок
+/// из шагов и маска посредника видят одни команды **[решение контроллера M9.1]**.
+fn is_shell_tool(name: &str) -> bool {
+    zam_core::snapshot::tools::is_command_tool(name)
+}
 /// Поля команды в аргументах инструментов оболочки: `command` (строка или массив аргументов;
 /// у `local_shell_call` — поле `action`, оно и есть аргументы) и `cmd` (Codex `exec_command`).
 pub const COMMAND_FIELDS: [&str; 2] = ["command", "cmd"];
@@ -112,12 +107,12 @@ fn shell_args(args: &str) -> Option<String> {
 }
 
 /// Аргументы вызова `name` до [`ARGS_MAX`] байт, замаскированные (модуль). У инструментов
-/// оболочки ([`SHELL_TOOLS`]) команда маскируется в виде для оболочки ([`shell_args`]), а JSON
+/// оболочки ([`is_shell_tool`]) команда маскируется в виде для оболочки ([`shell_args`]), а JSON
 /// целиком — только `mask_text`: правила флагов по JSON видят экранированную кавычку `\"` как
 /// значение и ломали бы JSON (раунд исправлений 2). Не разобрались — текст, где границы
 /// элементов массива JSON — пробелы, под [`mask_command`].
 fn masked_args(name: &str, args: &str) -> String {
-    if !SHELL_TOOLS.contains(&name) {
+    if !is_shell_tool(name) {
         return masked(args, ARGS_MAX);
     }
     match shell_args(args) {
@@ -441,6 +436,44 @@ mod tests {
         let plain = json!({"command": "Get-ChildItem -Path C:\\srv -Force"}).to_string();
         let v: Value = serde_json::from_str(&masked_args("PowerShell", &plain)).unwrap();
         assert_eq!(v["command"], "Get-ChildItem -Path C:\\srv -Force");
+    }
+
+    /// [решение контроллера M9.1] (рецензия T13, M6): инструменты оболочки посредника — все
+    /// команды таблицы снимка `zam_core::snapshot::tools` у каждого агента (и прежний список
+    /// посредника целиком); правки и чтение — не оболочка.
+    #[test]
+    fn shell_tools_from_snapshot_table() {
+        use zam_core::snapshot::tools::{Family, ToolKind, kind_in};
+        let names = [
+            "Bash",
+            "PowerShell",
+            "shell",
+            "shell_command",
+            "exec_command",
+            "local_shell_call",
+            "container.exec",
+            "Shell",
+            "Edit",
+            "Write",
+            "MultiEdit",
+            "NotebookEdit",
+            "apply_patch",
+            "Read",
+            "read_file",
+        ];
+        for f in Family::ALL {
+            for n in names {
+                if kind_in(f, n) == ToolKind::Command {
+                    assert!(is_shell_tool(n), "{f:?}: {n}");
+                }
+            }
+        }
+        for n in &names[..8] {
+            assert!(is_shell_tool(n), "{n}");
+        }
+        for n in &names[8..] {
+            assert!(!is_shell_tool(n), "{n}");
+        }
     }
 
     /// §8.1: запрос из 40 КиБ кириллицы — `prompt` не длиннее 32 КиБ и валидный UTF-8 (обрезка по

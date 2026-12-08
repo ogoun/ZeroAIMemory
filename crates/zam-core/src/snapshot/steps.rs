@@ -6,7 +6,8 @@
 //!
 //! **Что берётся** **[решение контроллера M9.1]**:
 //! - `prompts` — `prompt` шагов класса `main` без `sub_id` (запрос человека; у субагента запрос
-//!   даёт родитель), по порядку;
+//!   даёт родитель), по порядку; у Claude Code — без вставок клиента и хуков, общим фильтром с
+//!   адаптером журнала ([`super::prompt::claude_prompt`]);
 //! - `files`, `commands` — из вызовов шагов `main` и `subagent` по таблице инструментов
 //!   ([`super::tools`], общей с адаптерами журналов хуков); классы `auxiliary`, `compaction` и
 //!   незнакомые не берутся. Чтение файла — не изменение: только правки и патчи.
@@ -16,6 +17,9 @@
 //! как есть; оборванный — поля верхнего уровня до обрыва ([`Args`]): оборванный путь файла не
 //! берётся, оборванная команда — её начало (снимок всё равно хранит начало команды), у
 //! оборванного патча отбрасывается последняя строка (заголовок мог оборваться на середине пути).
+//! Аргументы присылает любой клиент с токеном, и модель пишет неверный JSON: каждый цикл разбора
+//! на каждом проходе сдвигает позицию вперёд ([`advanced`]), иначе разбор останавливается с тем,
+//! что прочитано, — неверный текст не зацикливает сервер (рецензия T13, раунд исправлений 1).
 //!
 //! **Команда.** Первая непустая строка, как у клиента. У Codex — без обёртки оболочки
 //! (`bash -lc …`, [`super::tools::strip_shell_wrapper`]) **[решение исполнителя M9.1]**; команда
@@ -56,9 +60,10 @@ pub fn snapshot_from_steps(agent: &str, steps: &[Step]) -> SnapshotData {
         last = Some(s.started_at.as_str());
         if s.class == RequestClass::Main
             && s.sub_id.is_none()
-            && let Some(p) = s.prompt.as_deref().map(str::trim).filter(|p| !p.is_empty())
+            && let Some(p) = s.prompt.as_deref().map(|p| prompt_text(fam, p))
+            && !p.is_empty()
         {
-            d.prompts.push(p.to_string());
+            d.prompts.push(p);
         }
         for c in &s.calls {
             call_into(agent, fam, c, &mut files, &mut d.commands);
@@ -73,6 +78,17 @@ pub fn snapshot_from_steps(agent: &str, steps: &[Step]) -> SnapshotData {
     d.started_at = first.map(str::to_string);
     d.ended_at = last.map(str::to_string);
     d
+}
+
+/// Запрос шага без пробелов по краям; у Claude Code — ещё без вставок клиента и хуков
+/// ([`super::prompt::claude_prompt`], как у адаптера журнала): посредник снимает только
+/// `<system-reminder>`, и без фильтра запрос из шагов и тот же запрос снимка хука расходились бы
+/// при слиянии **[решение контроллера M9.1]**.
+fn prompt_text(fam: Option<Family>, p: &str) -> String {
+    match fam {
+        Some(Family::Claude) => super::prompt::claude_prompt(p),
+        _ => p.trim().to_string(),
+    }
 }
 
 /// Файлы и команда вызова `c` (см. модуль).
@@ -255,6 +271,12 @@ impl Args {
     }
 }
 
+/// Позиция `to` после разбора с позиции `from`, если разбор сдвинулся вперёд; иначе `None` —
+/// разбор не продвинулся (неожиданный символ), цикл должен остановиться (см. модуль).
+fn advanced(from: usize, to: usize) -> Option<usize> {
+    (to > from).then_some(to)
+}
+
 /// Пробелы JSON с `i`.
 fn skip_ws(b: &[u8], mut i: usize) -> usize {
     while i < b.len() && matches!(b[i], b' ' | b'\t' | b'\n' | b'\r') {
@@ -302,10 +324,18 @@ fn cut_object(s: &str) -> Option<Vec<(String, ArgVal)>> {
                 let (items, next) = json_str_list(s, i);
                 (ArgVal::List(items, next.is_some()), next)
             }
-            Some(_) => (ArgVal::Other, skip_value(b, i)),
+            Some(_) => {
+                let next = skip_value(b, i);
+                // пустое значение (`"a":,` `"a":}`) — не JSON: что прочитано
+                if next == Some(i) {
+                    return Some(out);
+                }
+                (ArgVal::Other, next)
+            }
         };
         out.push((key, val));
-        match next {
+        // значение прочитано целиком — дальше; оборвано или не сдвинулось — что прочитано
+        match next.and_then(|n| advanced(i, n)) {
             Some(n) => i = n,
             None => return Some(out),
         }
@@ -339,7 +369,8 @@ fn json_str(s: &str, i: usize) -> (String, bool, usize) {
                     b'b' => out.push('\u{8}'),
                     b'f' => out.push('\u{c}'),
                     b'u' => {
-                        let Some((c, next)) = unicode_escape(s, j) else {
+                        // escape без цифр или без сдвига — как обрыв (см. модуль)
+                        let Some((c, next)) = unicode_escape(s, j).filter(|(_, n)| *n > j) else {
                             return (out, false, b.len());
                         };
                         out.push(c);
@@ -379,35 +410,43 @@ fn unicode_escape(s: &str, j: usize) -> Option<(char, usize)> {
     Some((char::from_u32(hi).unwrap_or('\u{FFFD}'), j + 4))
 }
 
-/// Строковые элементы JSON-массива с `[` в `i` и позиция после `]`; оборван — `None` (последний
-/// элемент — до обрыва).
+/// Строковые элементы JSON-массива с `[` в `i` и позиция после `]`; оборван или не JSON (`}` вместо
+/// `]`, неожиданный символ) — `None` (последний элемент — до обрыва). Каждый проход сдвигает
+/// позицию ([`advanced`]): `["a"}` не зацикливает (рецензия T13, раунд исправлений 1).
 fn json_str_list(s: &str, i: usize) -> (Vec<String>, Option<usize>) {
     let b = s.as_bytes();
     let mut items = Vec::new();
     let mut j = i + 1;
     loop {
         j = skip_ws(b, j);
-        match b.get(j) {
+        let next = match b.get(j) {
             None => return (items, None),
             Some(b']') => return (items, Some(j + 1)),
-            Some(b',') => j += 1,
+            Some(b',') => j + 1,
             Some(b'"') => {
                 let (v, done, next) = json_str(s, j);
                 items.push(v);
                 if !done {
                     return (items, None);
                 }
-                j = next;
+                next
             }
+            // число, литерал, объект: пропускается; `}` и прочее на месте значения — не JSON
             Some(_) => match skip_value(b, j) {
-                Some(n) => j = n,
+                Some(n) => n,
                 None => return (items, None),
             },
+        };
+        match advanced(j, next) {
+            Some(n) => j = n,
+            None => return (items, None),
         }
     }
 }
 
-/// Позиция после значения с `i` — у запятой или закрывающей скобки уровня `i`; обрыв — `None`.
+/// Позиция после значения с `i` — у запятой или закрывающей скобки уровня `i` (значения нет —
+/// `i`: вызывающий проверяет сдвиг, [`advanced`]); обрыв — `None`. Каждый проход — `j + 1` и
+/// больше: цикл конечен.
 fn skip_value(b: &[u8], i: usize) -> Option<usize> {
     let mut depth = 0usize;
     let mut j = i;
@@ -585,20 +624,59 @@ fn pick_time(a: Option<String>, b: Option<String>, later: bool) -> Option<String
     }
 }
 
-/// Слияние снимка из шагов со снимком хука той же сессии (см. модуль): нет снимка хука — снимок
-/// из шагов как есть. Иначе:
+/// Запросы без повторов в пределах снимка ([`dedup_last`]; ключ — [`text_key`]).
+fn dedup_prompts(v: Vec<String>) -> Vec<String> {
+    dedup_last(
+        v,
+        limits::PROMPTS_MAX,
+        |p| text_key(p, limits::PROMPT_CHARS),
+        |_, _| {},
+    )
+}
+
+/// Файлы без повторов в пределах снимка.
+fn dedup_files(v: Vec<String>) -> Vec<String> {
+    dedup_last(v, limits::FILES_MAX, String::clone, |_, _| {})
+}
+
+/// Команды без повторов в пределах снимка; исход команды без исхода — у её повтора.
+fn dedup_commands(v: Vec<SnapCommand>) -> Vec<SnapCommand> {
+    dedup_last(
+        v,
+        limits::COMMANDS_MAX,
+        |c| text_key(&c.cmd, limits::COMMAND_CHARS),
+        |kept, earlier| {
+            if kept.failed.is_none() {
+                kept.failed = earlier.failed;
+            }
+        },
+    )
+}
+
+/// Слияние снимка из шагов со снимком хука той же сессии (см. модуль); `hook_taken_at` — момент
+/// записи снимка хука (RFC 3339). Без снимка хука — снимок из шагов, списки — без повторов в
+/// пределах снимка, как при слиянии (рецензия T13, M4). Со снимком хука:
 /// - пути шагов — относительно корня, выведенного из путей хука ([`infer_root`]); корня нет —
 ///   абсолютные пути остаются;
 /// - `prompts`, `files`, `commands` — объединение без повторов в пределах
 ///   [`super::limits`]: сначала поля более раннего источника, затем позднего (по `ended_at`; у
-///   хука без `ended_at` новее шаги) **[решение исполнителя M9.1]**, из повторов остаётся
-///   последнее упоминание. Повтор запроса и команды — по началу текста без «…» обрезки
-///   ([`text_key`]); исход команды без исхода берётся у её повтора;
+///   хука без `ended_at` — его `hook_taken_at` **[решение контроллера M9.1]**, нет и его — новее
+///   шаги) **[решение исполнителя M9.1]**, из повторов остаётся последнее упоминание. Повтор
+///   запроса и команды — по началу текста без «…» обрезки ([`text_key`]); исход команды без
+///   исхода берётся у её повтора;
 /// - `compact_summary`, `task_id`, `subagent` — из снимка хука; `started_at` — раньший,
-///   `ended_at` — поздний.
-pub fn merge(from_steps: SnapshotData, from_hook: Option<SnapshotData>) -> SnapshotData {
+///   `ended_at` — поздний (`hook_taken_at` в них не входит).
+pub fn merge(
+    from_steps: SnapshotData,
+    from_hook: Option<SnapshotData>,
+    hook_taken_at: Option<&str>,
+) -> SnapshotData {
     let Some(hook) = from_hook else {
-        return from_steps;
+        let mut d = from_steps;
+        d.prompts = dedup_prompts(std::mem::take(&mut d.prompts));
+        d.files = dedup_files(std::mem::take(&mut d.files));
+        d.commands = dedup_commands(std::mem::take(&mut d.commands));
+        return d;
     };
     let mut steps = from_steps;
     if let Some(root) = infer_root(&steps.files, &hook.files) {
@@ -608,8 +686,9 @@ pub fn merge(from_steps: SnapshotData, from_hook: Option<SnapshotData>) -> Snaps
             .filter_map(|f| relativize(f, &root))
             .collect();
     }
-    let secs = |t: &Option<String>| t.as_deref().and_then(crate::time::unix_secs);
-    let steps_newer = match (secs(&steps.ended_at), secs(&hook.ended_at)) {
+    let secs = |t: Option<&str>| t.and_then(crate::time::unix_secs);
+    let hook_end = secs(hook.ended_at.as_deref()).or_else(|| secs(hook_taken_at));
+    let steps_newer = match (secs(steps.ended_at.as_deref()), hook_end) {
         (Some(s), Some(h)) => s >= h,
         (_, None) => true,
         (None, Some(_)) => false,
@@ -623,33 +702,11 @@ pub fn merge(from_steps: SnapshotData, from_hook: Option<SnapshotData>) -> Snaps
         a.extend(b);
         a
     }
-    let prompts = dedup_last(
-        join(hook.prompts, steps.prompts, steps_newer),
-        limits::PROMPTS_MAX,
-        |p| text_key(p, limits::PROMPT_CHARS),
-        |_, _| {},
-    );
-    let files = dedup_last(
-        join(hook.files, steps.files, steps_newer),
-        limits::FILES_MAX,
-        String::clone,
-        |_, _| {},
-    );
-    let commands = dedup_last(
-        join(hook.commands, steps.commands, steps_newer),
-        limits::COMMANDS_MAX,
-        |c| text_key(&c.cmd, limits::COMMAND_CHARS),
-        |kept, earlier| {
-            if kept.failed.is_none() {
-                kept.failed = earlier.failed;
-            }
-        },
-    );
     SnapshotData {
         compact_summary: hook.compact_summary,
-        prompts,
-        files,
-        commands,
+        prompts: dedup_prompts(join(hook.prompts, steps.prompts, steps_newer)),
+        files: dedup_files(join(hook.files, steps.files, steps_newer)),
+        commands: dedup_commands(join(hook.commands, steps.commands, steps_newer)),
         task_id: hook.task_id,
         started_at: pick_time(hook.started_at, steps.started_at, false),
         ended_at: pick_time(hook.ended_at, steps.ended_at, true),
@@ -1001,7 +1058,7 @@ mod tests {
         steps.started_at = Some("2026-12-08T09:10:00.000000Z".into());
         steps.ended_at = Some("2026-12-08T09:40:00.000000Z".into());
         steps.compact_summary = Some("из шагов не берётся".into());
-        let m = merge(steps.clone(), Some(hook.clone()));
+        let m = merge(steps.clone(), Some(hook.clone()), None);
         assert_eq!(m.compact_summary.as_deref(), Some("КОНСПЕКТ"));
         assert_eq!(m.task_id, Some(task));
         assert_eq!(m.subagent, hook.subagent);
@@ -1026,10 +1083,10 @@ mod tests {
         assert_eq!(m.ended_at.as_deref(), Some("2026-12-08T09:40:00.000000Z"));
         // хук новее — его списки последними; без снимка хука — шаги как есть
         hook.ended_at = Some("2026-12-08T10:00:00Z".into());
-        let m = merge(steps.clone(), Some(hook));
+        let m = merge(steps.clone(), Some(hook), None);
         assert_eq!(m.files.last().map(String::as_str), Some("src/lib.rs"));
         assert_eq!(m.commands.last(), Some(&cmd("ls", Some(false))));
-        assert_eq!(merge(steps.clone(), None), steps);
+        assert_eq!(merge(steps.clone(), None, None), steps);
     }
 
     /// Корень Windows — без учёта регистра; без совпадений с хуком абсолютные пути остаются;
@@ -1043,16 +1100,208 @@ mod tests {
             &["c:/Proj/src/a.rs", "C:/proj/b.rs", "D:/o.rs"],
             vec![],
         );
-        let m = merge(steps, Some(hook));
+        let m = merge(steps, Some(hook), None);
         assert_eq!(m.files, ["src/a.rs", "b.rs"]);
         let hook = data(&[], &["other.rs"], vec![]);
         let steps = data(&[], &["/abs/x.rs"], vec![]);
-        assert_eq!(merge(steps, Some(hook)).files, ["other.rs", "/abs/x.rs"]);
+        assert_eq!(
+            merge(steps, Some(hook), None).files,
+            ["other.rs", "/abs/x.rs"]
+        );
         let many: Vec<String> = (0..30).map(|i| format!("f{i}.rs")).collect();
         let many: Vec<&str> = many.iter().map(String::as_str).collect();
-        let m = merge(data(&many, &many, vec![]), Some(SnapshotData::default()));
+        let m = merge(
+            data(&many, &many, vec![]),
+            Some(SnapshotData::default()),
+            None,
+        );
         assert_eq!(m.files.len(), limits::FILES_MAX);
         assert_eq!(m.files.last().map(String::as_str), Some("f29.rs"));
         assert_eq!(m.prompts.len(), limits::PROMPTS_MAX);
+    }
+
+    /// Рецензия T13, M4: без снимка хука списки шагов — без повторов и в пределах снимка, как при
+    /// слиянии; исход команды без исхода — у её повтора.
+    #[test]
+    fn merge_without_hook_dedups() {
+        let steps = data(
+            &["почини", "тесты", "почини"],
+            &["a.rs", "b.rs"],
+            vec![
+                cmd("cargo test", Some(true)),
+                cmd("ls", None),
+                cmd("cargo test", None),
+            ],
+        );
+        let m = merge(steps, None, None);
+        assert_eq!(m.prompts, ["тесты", "почини"]);
+        assert_eq!(m.files, ["a.rs", "b.rs"]);
+        assert_eq!(m.commands, [cmd("ls", None), cmd("cargo test", Some(true))]);
+        let many: Vec<String> = (0..30).map(|i| format!("c{i}")).collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        let m = merge(data(&many, &many, vec![]), None, None);
+        assert_eq!(m.prompts.len(), limits::PROMPTS_MAX);
+        assert_eq!(m.files.len(), limits::FILES_MAX);
+        assert_eq!(m.files.last().map(String::as_str), Some("c29"));
+    }
+
+    /// [решение контроллера M9.1] (рецензия T13, M9a): у снимка хука без `ended_at` порядок
+    /// источников — по его `taken_at`: хук, снятый после последнего шага, — последним; без
+    /// `taken_at` новее шаги. В `ended_at` слитого снимка момент записи хука не входит.
+    #[test]
+    fn merge_hook_without_end_uses_taken_at() {
+        let hook = data(&[], &["hook.rs"], vec![cmd("make", None)]);
+        let mut steps = data(&[], &["step.rs"], vec![cmd("ls", None)]);
+        steps.ended_at = Some("2026-12-08T09:40:00.000000Z".into());
+        let m = merge(
+            steps.clone(),
+            Some(hook.clone()),
+            Some("2026-12-08T11:00:00Z"),
+        );
+        assert_eq!(m.files, ["step.rs", "hook.rs"]);
+        assert_eq!(m.commands, [cmd("ls", None), cmd("make", None)]);
+        assert_eq!(m.ended_at.as_deref(), Some("2026-12-08T09:40:00.000000Z"));
+        let m = merge(
+            steps.clone(),
+            Some(hook.clone()),
+            Some("2026-12-08T09:00:00Z"),
+        );
+        assert_eq!(m.files, ["hook.rs", "step.rs"]);
+        let m = merge(steps, Some(hook), None);
+        assert_eq!(m.files, ["hook.rs", "step.rs"]);
+    }
+
+    /// Рецензия T13: запросы шагов Claude Code — без вставок клиента и хуков (общий фильтр с
+    /// адаптером журнала); запрос из одних вставок не берётся; у Codex — только пробелы по краям.
+    #[test]
+    fn claude_step_prompts_filtered() {
+        let steps = [
+            step(
+                1,
+                "main",
+                Some(
+                    "<command-name>/review</command-name>\nпочини парсер\n<system-reminder>x</system-reminder>",
+                ),
+                vec![],
+            ),
+            step(2, "main", Some("[Request interrupted by user]"), vec![]),
+            step(
+                3,
+                "main",
+                Some("<task-notification>готово</task-notification>"),
+                vec![],
+            ),
+        ];
+        let d = snapshot_from_steps("claude-code", &steps);
+        assert_eq!(d.prompts, ["почини парсер"]);
+        let mut codex = steps[0].clone();
+        codex.agent = "codex".into();
+        let d = snapshot_from_steps("codex", &[codex]);
+        assert_eq!(d.prompts.len(), 1);
+        assert!(
+            d.prompts[0].starts_with("<command-name>"),
+            "{:?}",
+            d.prompts
+        );
+    }
+
+    /// Аргументы вызовов из тестов модуля (короткие варианты длинных): основа проверки
+    /// [`tolerant_parse_terminates`].
+    fn test_args() -> Vec<String> {
+        let long = "x".repeat(64);
+        let patch = "*** Begin Patch\n*** Update File: src/a.rs\n@@\n-x\n+y\n*** End Patch\n";
+        let shell_patch = format!("bash -lc apply_patch <<'EOF'\n{patch}EOF");
+        vec![
+            r#"{"file_path":"a.rs"}"#.into(),
+            r#"{"file_path":"a.rs","old_string":"x","new_string":"y"}"#.into(),
+            r#"{"command":"cargo test"}"#.into(),
+            r#"{"file_path":"b.rs","content":""}"#.into(),
+            r#"{"path":"k.rs","content":"x"}"#.into(),
+            r#"{"command":"bash -lc cargo test","workdir":"/w"}"#.into(),
+            r#"{"cmd":"git status"}"#.into(),
+            r#"{"command":"ls -la","type":"exec"}"#.into(),
+            r#"{"command":["bash","-lc","cargo test"]}"#.into(),
+            r#"{"file_path":"src/very/long/na"#.into(),
+            r#"{"file_path":"w.rs","content":"😀 \ud83d"#.into(),
+            r#"{"command":"x\u0041\ud83d\ude00\"q\\ \/","n":[1,{"a":[2]},true,null]}"#.into(),
+            "{\"a\":1,\"b\":[\"x\",{\"y\":\"]\"},\"z\"".into(),
+            serde_json::json!({ "file_path": "C:\\proj\\src\\c.rs" }).to_string(),
+            serde_json::json!({ "input": patch }).to_string(),
+            serde_json::json!({ "command": shell_patch }).to_string(),
+            patch.to_string(),
+            format!(r#"{{"file_path":"src/а.rs","old_string":"{long}"}}"#),
+            format!(r#"{{"old_string":"{long}","file_path":"late.rs"}}"#),
+            format!(
+                "{{\"input\":\"{}*** Update File: src/cut_of",
+                patch.replace('\n', "\\n")
+            ),
+        ]
+    }
+
+    /// Все разборы аргументов `a`: поля, команда, патч, снимок у каждого агента.
+    fn exercise(a: &str) {
+        let p = Args::parse(a);
+        let _ = (
+            p.file("file_path"),
+            p.file("path"),
+            p.command(),
+            p.string("input"),
+        );
+        for (agent, names) in [
+            ("claude-code", ["Edit", "Bash", "Read"]),
+            ("codex", ["shell", "apply_patch", "exec_command"]),
+            ("kimi-code", ["Write", "Shell", "ReadFile"]),
+        ] {
+            let calls = names.iter().map(|n| call(n, a)).collect();
+            let mut s = step(1, "main", Some(a), calls);
+            s.agent = agent.into();
+            let _ = snapshot_from_steps(agent, &[s]);
+        }
+    }
+
+    /// Рецензия T13, раунд исправлений 1 (Critical): терпимый разбор завершается без паники на
+    /// любом тексте — `}` внутри массива (бесконечный цикл `json_str_list`), все префиксы
+    /// аргументов тестов и вставка `}` `]` `,` `"` `\` в каждую позицию. Разбор — в отдельном
+    /// потоке со сроком: зацикливание — провал теста, а не зависший прогон.
+    #[test]
+    fn tolerant_parse_terminates() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut cases: Vec<String> = vec![
+                r#"{"command":["bash -lc ls"}"#.into(),
+                r#"{"file_path":"a.rs","edits":[{"x":1}}"#.into(),
+            ];
+            for a in test_args() {
+                let cuts: Vec<usize> = a.char_indices().map(|(i, _)| i).collect();
+                for &i in &cuts {
+                    cases.push(a[..i].to_string());
+                    for ins in ["}", "]", ",", "\"", "\\"] {
+                        cases.push(format!("{}{ins}{}", &a[..i], &a[i..]));
+                    }
+                }
+                cases.push(a);
+            }
+            for a in &cases {
+                exercise(a);
+            }
+            let _ = tx.send(cases.len());
+        });
+        let n = rx
+            .recv_timeout(std::time::Duration::from_secs(120))
+            .expect("разбор не завершился за срок (зацикливание) или упал");
+        assert!(n > 1000, "{n}");
+        // оба входа рецензии: что прочитано до неверного места
+        assert_eq!(
+            Args::parse(r#"{"command":["bash -lc ls"}"#),
+            Args::Cut(vec![(
+                "command".into(),
+                ArgVal::List(vec!["bash -lc ls".into()], false)
+            )])
+        );
+        assert_eq!(
+            Args::parse(r#"{"file_path":"a.rs","edits":[{"x":1}}"#).file("file_path"),
+            Some("a.rs".into())
+        );
+        assert_eq!(Args::parse(r#"{"a":,"b":"x"}"#), Args::Cut(vec![]));
     }
 }

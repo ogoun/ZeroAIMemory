@@ -83,8 +83,11 @@
 //!   `zam_core::snapshot::steps`); сессия только с шагами — снимок из них с поводом `proxy`
 //!   ([`SnapTrigger::Proxy`]). Слитый снимок не хранится; `PUT` повода `proxy` не принимает
 //!   (422). Пределы и маска — как у записи, команды шагов — ещё `zam_secrets::mask_flags`
-//!   **[решение контроллера M9.1]**. Шаги читаются только для сессии снимка в той же базе; в
-//!   дайджесте — только у кандидата, прошедшего проверки живости, работы после снимка и задач.
+//!   **[решение контроллера M9.1]**. Есть ли шаги и момент последнего — `sessions.last_step_at`
+//!   (`zam_store::insert_steps`); сами шаги читаются только для сессии снимка в той же базе:
+//!   у `GET` — после проверки области токена, в дайджесте и восстановлении — только у
+//!   кандидата, прошедшего проверки живости, работы после снимка, задач и чужого захвата
+//!   (рецензия T13, раунд исправлений 1).
 //!
 //! **Показ** ([`last_state`]) — раздел
 //! `### Последнее известное состояние (снимок <время>, извлечено автоматически)`:
@@ -156,7 +159,7 @@ use zam_core::snapshot::{
 use zam_search::recall::{HINT_PREFIX, one_line};
 use zam_search::truncate_marked;
 use zam_store::{
-    Db, SnapshotRow, StoreError, budget_cap, count_tokens, digest_candidates, get_session,
+    Db, Session, SnapshotRow, StoreError, budget_cap, count_tokens, digest_candidates, get_session,
     get_snapshot, put_snapshot, session_claimed_task, snapshot_task, snapshot_tasks,
     steps_for_snapshot, tree_last_seen, writes_after,
 };
@@ -725,19 +728,21 @@ pub async fn get(
     let db = requester_db(&st, &p, &headers).await?;
     let hook = get_snapshot(&db, &id).await?;
     let session = get_session(&db, &id).await?;
-    // шаги — только этой сессии в базе пользователя запроса (у сессии одно решение)
-    // **[решение контроллера M9.1]**
-    let steps = match &session {
-        Some(_) => steps_for_snapshot(&db, &id, SNAPSHOT_STEPS).await?,
-        None => Vec::new(),
-    };
-    if hook.is_none() && steps.is_empty() {
+    // шаги с содержимым есть — у сессии момент последнего (`sessions.last_step_at`)
+    let last_step = session.as_ref().and_then(|s| s.last_step_at);
+    if hook.is_none() && last_step.is_none() {
         return Err(ApiError::NotFound);
     }
     // снимок сессии проекта вне области токена (M8.2 §1.2) — 403 `token-scope`
     if let Some(s) = &session {
         super::sessions::session_in_scope(&st, &p, s).await?;
     }
+    // шаги — только этой сессии в базе пользователя запроса (у сессии одно решение)
+    // **[решение контроллера M9.1]** и только после проверки области токена (рецензия T13, M3)
+    let steps = match last_step {
+        Some(_) => steps_for_snapshot(&db, &id, SNAPSHOT_STEPS).await?,
+        None => Vec::new(),
+    };
     let mut row = with_steps(&id, hook, &steps).ok_or(ApiError::NotFound)?;
     // перемаскировка при выдаче (финальное ревью M7.1, M-2): снимок, загруженный прежними
     // правилами сканера, — по нынешним (исходника на сервере нет: маска и человеку)
@@ -762,7 +767,9 @@ fn steps_last_at(steps: &[Step]) -> Option<Timestamp> {
 ///   повод — хука, без него — `proxy` ([`SnapTrigger::Proxy`]);
 /// - агент — хука, без него — агент шагов именем снимка (`claude`, `codex`, `kimi`);
 /// - полнота — `partial`, если неполон снимок хука или прочитано [`SNAPSHOT_STEPS`] шагов (могли
-///   быть и раньше) **[решение исполнителя M9.1]**; `bytes` — размер выдаваемого тела.
+///   быть и раньше) **[решение исполнителя M9.1]**; `bytes` — размер выдаваемого тела;
+/// - порядок слияния у снимка хука без `ended_at` — по его `taken_at` **[решение контроллера
+///   M9.1]** (рецензия T13, M9a).
 pub(crate) fn with_steps(
     session_id: &str,
     hook: Option<SnapshotRow>,
@@ -777,6 +784,8 @@ pub(crate) fn with_steps(
     }
     let steps_at = steps_last_at(steps);
     let cut = steps.len() >= SNAPSHOT_STEPS as usize;
+    // момент записи снимка хука — порядок слияния у снимка без `ended_at` (рецензия T13, M9a)
+    let hook_at = hook.as_ref().map(|h| zam_store::time::fmt_ts(h.taken_at));
     let (taken_at, trigger, agent, status, skipped, hook_data) = match hook {
         Some(h) => (
             steps_at.map_or(h.taken_at, |t| t.max(h.taken_at)),
@@ -800,7 +809,7 @@ pub(crate) fn with_steps(
             None,
         ),
     };
-    let mut data = merge(from_steps, hook_data);
+    let mut data = merge(from_steps, hook_data, hook_at.as_deref());
     cap_counts(&mut data);
     remask_data(&mut data);
     cap_lengths(&mut data);
@@ -904,15 +913,17 @@ pub(crate) async fn last_state(q: ShowReq<'_>) -> Result<Option<Shown>, StoreErr
             return Ok(None);
         };
         let hook = get_snapshot(q.own, s).await?;
-        let steps = steps_for_snapshot(q.own, s, SNAPSHOT_STEPS).await?;
-        if hook.is_none() && steps.is_empty() {
+        // момент последнего шага — у сессии; сами шаги читаются после проверок кандидата
+        let session = get_session(q.own, s).await?;
+        let last_step = session.as_ref().and_then(|x| x.last_step_at);
+        if hook.is_none() && last_step.is_none() {
             return Ok(None);
         }
         let cand = Cand {
             session_id: s.to_string(),
             hook,
-            last_step: steps_last_at(&steps),
-            steps: Some(steps),
+            last_step,
+            session,
         };
         return candidate(&q, cand, None).await;
     }
@@ -932,7 +943,7 @@ pub(crate) async fn last_state(q: ShowReq<'_>) -> Result<Option<Shown>, StoreErr
             session_id: c.session_id,
             hook: c.snapshot,
             last_step: c.last_step_at,
-            steps: None,
+            session: None,
         };
         if let Some(shown) = candidate(&q, cand, seen).await? {
             return Ok(Some(shown));
@@ -941,16 +952,18 @@ pub(crate) async fn last_state(q: ShowReq<'_>) -> Result<Option<Shown>, StoreErr
     Ok(None)
 }
 
-/// Кандидат раздела (M9.1 §8.4): сессия, её снимок хука и шаги посредника.
+/// Кандидат раздела (M9.1 §8.4): сессия, её снимок хука и момент последнего шага посредника.
+/// Шаги читаются в [`candidate`] после проверок показа (живость, работа после снимка, задачи,
+/// чужой захват) и только если они есть (`last_step`) **[решение контроллера M9.1]**: снимок из
+/// шагов не строится для кандидата, который в раздел не попадёт, — и у восстановления (рецензия
+/// T13, M3).
 struct Cand {
     session_id: String,
     hook: Option<SnapshotRow>,
-    /// Начало последнего шага с содержимым; шагов нет — `None`.
+    /// `sessions.last_step_at`: начало последнего шага с содержимым; шагов нет — `None`.
     last_step: Option<Timestamp>,
-    /// Прочитанные шаги (восстановление); `None` — читаются после проверок показа и только если
-    /// они есть (`last_step`) **[решение контроллера M9.1]**: снимок из шагов не строится для
-    /// кандидата, который в раздел не попадёт.
-    steps: Option<Vec<Step>>,
+    /// Сессия, уже прочитанная вызывающим (восстановление); `None` — читается здесь, если нужна.
+    session: Option<Session>,
 }
 
 /// Раздел о кандидате `c` или `None` — не прошёл правила показа (см. модуль); `seen_tree` —
@@ -963,10 +976,12 @@ async fn candidate(
 ) -> Result<Option<Shown>, StoreError> {
     let trigger = c.hook.as_ref().map(|h| h.trigger);
     // сессия снимка: живость (дайджест) и момент обрыва (догоняющий снимок)
-    let session = if !q.recovery || trigger == Some(SnapTrigger::CatchUp) {
-        get_session(q.own, &c.session_id).await?
-    } else {
-        None
+    let session = match c.session {
+        Some(s) => Some(s),
+        None if !q.recovery || trigger == Some(SnapTrigger::CatchUp) => {
+            get_session(q.own, &c.session_id).await?
+        }
+        None => None,
     };
     if !q.recovery {
         let Some(s) = &session else {
@@ -1021,25 +1036,24 @@ async fn candidate(
     {
         return Ok(None);
     }
-    // снимок из шагов — только у кандидата, прошедшего проверки выше (M9.1 §8.4)
-    let steps = match c.steps {
-        Some(s) => s,
-        None if c.last_step.is_some() => {
-            steps_for_snapshot(q.own, &c.session_id, SNAPSHOT_STEPS).await?
-        }
-        None => Vec::new(),
-    };
-    let Some(mut snap) = with_steps(&c.session_id, c.hook, &steps) else {
-        return Ok(None);
-    };
     // задача раздела — недавно менявшаяся из незакрытых; порядок однозначен (ревизия, затем id)
     tasks.sort_by_key(|t| std::cmp::Reverse((t.last_rev_at, t.id)));
     let open = tasks
         .iter()
         .find(|t| matches!(t.status.as_str(), "in_progress" | "blocked"));
+    // (в) действующий чужой захват этой задачи — до чтения шагов
+    if open.is_some_and(|t| !q.recovery && t.claimed_by_other) {
+        return Ok(None);
+    }
+    // снимок из шагов — только у кандидата, прошедшего проверки выше (M9.1 §8.4)
+    let steps = match c.last_step {
+        Some(_) => steps_for_snapshot(q.own, &c.session_id, SNAPSHOT_STEPS).await?,
+        None => Vec::new(),
+    };
+    let Some(mut snap) = with_steps(&c.session_id, c.hook, &steps) else {
+        return Ok(None);
+    };
     let task_line = match open {
-        // (в) действующий чужой захват этой задачи
-        Some(t) if !q.recovery && t.claimed_by_other => return Ok(None),
         // о застое этой задачи уже говорит строка-действие раздела задач (M8.7 §3.3): раздел
         // остаётся, без повтора **[решение исполнителя M8.7]**
         Some(t) if q.skip_task_line.contains(&t.id) => None,

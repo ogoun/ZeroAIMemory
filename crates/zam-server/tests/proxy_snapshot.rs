@@ -112,6 +112,15 @@ fn section(text: &str) -> Option<&str> {
     Some(text[start..].split("\n\n").next().unwrap())
 }
 
+/// Сессия `id` (`GET /sessions/{id}`) — JSON.
+async fn session_json(a: &Api, tok: &str, id: &str) -> Value {
+    let r = a
+        .tok(tok, Method::GET, &format!("/api/v1/sessions/{id}"), None)
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    r.json()
+}
+
 /// Регистрирует сессию `id` решения `G`.
 async fn register(a: &Api, tok: &str, id: &str) {
     let r = a
@@ -125,33 +134,45 @@ async fn register(a: &Api, tok: &str, id: &str) {
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
 }
 
-/// Шаги сессии `P` в 08:00–08:02: запрос, правка `parser.rs` и чтение `lib.rs`, команда.
+/// Шаги сессии `P` двумя пачками: 08:00–08:01 — запрос, правка `parser.rs` и чтение `lib.rs`;
+/// 08:12 — команда.
 async fn steps_only(a: &Api, tok: &str) {
-    let _c = at("08:00");
-    let edit = json!({"file_path": "/home/u/proj/src/parser.rs", "old_string": "a",
-                      "new_string": "b"});
+    {
+        // первая пачка регистрирует сессию: `last_seen_at` — 08:00
+        let _c = at("08:00");
+        let edit = json!({"file_path": "/home/u/proj/src/parser.rs", "old_string": "a",
+                          "new_string": "b"});
+        post_steps(
+            a,
+            tok,
+            "P",
+            json!([
+                step(1, "08:00", Some("почини парсер"), json!([])),
+                step(
+                    2,
+                    "08:01",
+                    None,
+                    json!([
+                        call("Edit", edit),
+                        call("Read", json!({"file_path": "/home/u/proj/src/lib.rs"}))
+                    ])
+                ),
+            ]),
+        )
+        .await;
+    }
+    // вторая пачка поля касания сессии не меняет: живость держит только шаг 08:12
+    let _c = at("08:12");
     post_steps(
         a,
         tok,
         "P",
-        json!([
-            step(1, "08:00", Some("почини парсер"), json!([])),
-            step(
-                2,
-                "08:01",
-                None,
-                json!([
-                    call("Edit", edit),
-                    call("Read", json!({"file_path": "/home/u/proj/src/lib.rs"}))
-                ])
-            ),
-            step(
-                3,
-                "08:02",
-                None,
-                json!([call("Bash", json!({"command": "cargo test -p parser"}))])
-            ),
-        ]),
+        json!([step(
+            3,
+            "08:12",
+            None,
+            json!([call("Bash", json!({"command": "cargo test -p parser"}))])
+        )]),
     )
     .await;
 }
@@ -159,14 +180,23 @@ async fn steps_only(a: &Api, tok: &str) {
 /// Бриф T13 `digest_uses_steps_when_no_hook_snapshot`: сессия только с шагами посредника
 /// (снимка хука нет) — в разделе дайджеста другой сессии: момент — начало последнего шага,
 /// запрос, изменённый файл (чтение — не изменение; корня у шагов нет — путь как есть), команда.
-/// Пакет восстановления своей сессии — тот же раздел без проверок живости.
+/// Пакет восстановления своей сессии — тот же раздел без проверок живости. Рецензия T13 (M7):
+/// живой сессию держит именно шаг — обращение (`last_seen_at`, 08:00) к 08:15 старше 10 мин.
 #[tokio::test]
 async fn digest_uses_steps_when_no_hook_snapshot() {
     let (a, tok) = world("digest").await;
     steps_only(&a, &tok).await;
+    let p = session_json(&a, &tok, "P").await;
+    assert!(
+        p["last_seen_at"]
+            .as_str()
+            .unwrap()
+            .starts_with("2026-11-10T08:00"),
+        "{p}"
+    );
     {
-        // шаг 08:02 моложе 10 мин — сессия жива, раздела нет
-        let _c = at("08:05");
+        // шаг 08:12 моложе 10 мин — сессия жива, раздела нет
+        let _c = at("08:15");
         let text = digest(&a, &tok, "B").await;
         assert!(section(&text).is_none(), "{text}");
     }
@@ -176,7 +206,7 @@ async fn digest_uses_steps_when_no_hook_snapshot() {
         let sec = section(&text).unwrap_or_else(|| panic!("нет раздела: {text}"));
         assert!(
             sec.starts_with(
-                "### Последнее известное состояние (снимок 2026-11-10 08:02:00, извлечено автоматически)"
+                "### Последнее известное состояние (снимок 2026-11-10 08:12:00, извлечено автоматически)"
             ),
             "{sec}"
         );

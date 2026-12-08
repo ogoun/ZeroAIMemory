@@ -9,7 +9,9 @@
 //!   `isMeta`, `isSidechain`, `isCompactSummary`, `toolUseResult` и блоков `tool_result`; если
 //!   есть `origin.kind`, то только `human` (уведомления фоновых задач — `task-notification`,
 //!   сообщения субагентов — `peer`). Вставки (`<bash-…>`, `<command-…>`, `<system-reminder>`,
-//!   `<task-notification>`, вывод хуков, «[Request interrupted by user…]») вырезаются;
+//!   `<task-notification>`, вывод хуков, «[Request interrupted by user…]») вырезаются фильтром
+//!   ядра `zam_core::snapshot::prompt::claude_prompt` — общим со снимком из шагов посредника
+//!   (M9.1 §8.4) **[решение контроллера M9.1]**;
 //! - команда — `tool_use` `Bash` или `PowerShell` (Windows), `input.command`; исход — `is_error`
 //!   блока `tool_result` с тем же `tool_use_id`;
 //! - файл — `tool_use` `Edit`/`Write`/`MultiEdit` (`input.file_path`), `NotebookEdit`
@@ -34,12 +36,13 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use serde::de::{self, Deserializer, IgnoredAny, SeqAccess, Visitor};
 use serde_json::Value;
+use zam_core::snapshot::prompt::claude_prompt;
 use zam_core::snapshot::tools::{ToolKind, alt_path_key, tool_kind};
 use zam_core::snapshot::{SnapCommand, SnapshotData};
 use zam_core::toolpath::glob_path;
 
+use super::TranscriptAdapter;
 use super::subagent::{Collector, HANDBACK_TOOL, SubOpts, value_text};
-use super::{TranscriptAdapter, strip_tags};
 
 /// Признаки строк, которые стоит разбирать (§8а).
 pub const PREFILTER: [&str; 4] = [
@@ -56,23 +59,6 @@ pub const PREFILTER_SUB: [&str; 5] = [
     "\"type\":\"user\"",
     "\"tool_use\"",
     "\"type\":\"assistant\"",
-];
-
-/// Вставки клиента и хуков в тексте запроса — не слова человека.
-const INSERT_TAGS: [&str; 13] = [
-    "bash-input",
-    "bash-stdout",
-    "bash-stderr",
-    "local-command-stdout",
-    "local-command-stderr",
-    "local-command-caveat",
-    "command-name",
-    "command-message",
-    "command-args",
-    "system-reminder",
-    "user-prompt-submit-hook",
-    "task-notification",
-    "user_instructions",
 ];
 
 /// Обёртка конспекта сжатия Claude Code (живой журнал 2.1.314).
@@ -309,14 +295,8 @@ impl ClaudeAdapter {
             return;
         }
         let Some(content) = content else { return };
-        let mut text = strip_tags(&text_of(&content), &INSERT_TAGS);
-        text = text
-            .lines()
-            .filter(|l| !l.trim_start().starts_with("[Request interrupted by user"))
-            .collect::<Vec<_>>()
-            .join("\n")
-            .trim()
-            .to_string();
+        // вставки и пометка о прерывании — общий фильтр ядра (как у снимка из шагов посредника)
+        let text = claude_prompt(&text_of(&content));
         if !text.is_empty() {
             self.data.prompts.push(text);
         }

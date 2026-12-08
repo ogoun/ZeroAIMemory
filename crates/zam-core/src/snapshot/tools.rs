@@ -15,7 +15,8 @@
 //! (**[решение контроллера M9.1]** спецификация §8.4 — как в адаптерах).
 //!
 //! Имена агентов — и хуков (`claude-code`, `codex`, `kimi-code`), и снимка (`claude`, `codex`,
-//! `kimi`): [`snapshot_agent`] сводит первые ко вторым.
+//! `kimi`): [`snapshot_agent`] сводит первые ко вторым. Посредник памяти, не знающий агента
+//! вызова, берёт команды оболочки отсюда же ([`is_command_tool`]) **[решение контроллера M9.1]**.
 use serde_json::Value;
 
 /// Семейство агента: таблица имён инструментов.
@@ -24,6 +25,11 @@ pub enum Family {
     Claude,
     Codex,
     Kimi,
+}
+
+impl Family {
+    /// Все семейства таблицы.
+    pub const ALL: [Family; 3] = [Family::Claude, Family::Codex, Family::Kimi];
 }
 
 /// Семейство агента по имени хуков или снимка; незнакомый агент — `None`.
@@ -61,20 +67,34 @@ pub enum ToolKind {
 
 /// Вид вызова инструмента `name` агента `agent` (см. модуль); незнакомый агент — `Other`.
 pub fn tool_kind(agent: &str, name: &str) -> ToolKind {
-    match (family(agent), name) {
-        (Some(Family::Claude), "Bash" | "PowerShell") => ToolKind::Command,
-        (Some(Family::Claude), "Edit" | "Write" | "MultiEdit" | "NotebookEdit") => ToolKind::File {
+    family(agent).map_or(ToolKind::Other, |f| kind_in(f, name))
+}
+
+/// Вид вызова инструмента `name` в таблице семейства `fam` (см. модуль).
+pub fn kind_in(fam: Family, name: &str) -> ToolKind {
+    match (fam, name) {
+        (Family::Claude, "Bash" | "PowerShell") => ToolKind::Command,
+        (Family::Claude, "Edit" | "Write" | "MultiEdit" | "NotebookEdit") => ToolKind::File {
             path_key: "file_path",
         },
         (
-            Some(Family::Codex),
+            Family::Codex,
             "shell" | "shell_command" | "exec_command" | "container.exec" | "local_shell_call",
         ) => ToolKind::Command,
-        (Some(Family::Codex), "apply_patch") => ToolKind::Patch,
-        (Some(Family::Kimi), "Bash" | "Shell") => ToolKind::Command,
-        (Some(Family::Kimi), "Write" | "Edit") => ToolKind::File { path_key: "path" },
+        (Family::Codex, "apply_patch") => ToolKind::Patch,
+        (Family::Kimi, "Bash" | "Shell") => ToolKind::Command,
+        (Family::Kimi, "Write" | "Edit") => ToolKind::File { path_key: "path" },
         _ => ToolKind::Other,
     }
+}
+
+/// Инструмент `name` — команда оболочки у какого-либо семейства (агент вызова неизвестен):
+/// посредник памяти маскирует аргументы таких вызовов ещё и правилами флагов командной строки —
+/// по этой же таблице, а не своим списком (M9.1 §8.4) **[решение контроллера M9.1]**.
+pub fn is_command_tool(name: &str) -> bool {
+    Family::ALL
+        .iter()
+        .any(|f| kind_in(*f, name) == ToolKind::Command)
 }
 
 /// Запасное поле пути: у `file_path` — `notebook_path` (Claude Code `NotebookEdit` по
@@ -125,44 +145,162 @@ pub fn command_arg(args: &Value) -> Option<String> {
         .and_then(command_text)
 }
 
-/// Обёртка оболочки в команде-строке: `bash -lc cargo test` → `cargo test`, `pwsh -NoProfile
-/// -Command 'x'` → `x` (ключи после оболочки снимаются все; скрипт в одних кавычках целиком —
-/// без них). Не обёртка — как есть. Посредник пересобирает массив `command` Codex строкой через
-/// пробел, и снимок из шагов видит обёртку, которую адаптер Codex снимает с массива
-/// ([`command_text`]) **[решение исполнителя M9.1]**.
+/// Вид оболочки по программе (см. [`is_shell`]): ключи разбираются по-своему.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShellKind {
+    /// `bash`, `sh`, `zsh`: короткие ключи `-x` (связками `-lc`), длинные `--login`.
+    Posix,
+    /// `pwsh`, `powershell`: ключи `-Имя` без учёта регистра.
+    PowerShell,
+    /// `cmd`: ключи `/c`.
+    Cmd,
+}
+
+/// Вид оболочки программы `program`; не оболочка — `None`.
+fn shell_kind(program: &str) -> Option<ShellKind> {
+    if !is_shell(program) {
+        return None;
+    }
+    let base = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    Some(match base.trim_end_matches(".exe") {
+        "pwsh" | "powershell" => ShellKind::PowerShell,
+        "cmd" => ShellKind::Cmd,
+        _ => ShellKind::Posix,
+    })
+}
+
+/// Слово после оболочки: ключ команды, ключ, ключ со значением или не ключ.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Flag {
+    /// Ключ команды: за ним — текст команды.
+    Command,
+    /// Ключ без значения.
+    Plain,
+    /// Ключ, следующее слово — его значение.
+    WithValue,
+    /// Не ключ (путь скрипта, `--`) или скрипт файлом (`-File`): не обёртка команды.
+    NotFlag,
+}
+
+/// Ключи PowerShell со значением (`-ExecutionPolicy Bypass`; имена и сокращения, нижний регистр).
+const PS_WITH_VALUE: [&str; 16] = [
+    "executionpolicy",
+    "ep",
+    "ex",
+    "workingdirectory",
+    "wd",
+    "windowstyle",
+    "w",
+    "outputformat",
+    "of",
+    "o",
+    "inputformat",
+    "if",
+    "configurationname",
+    "configurationfile",
+    "settingsfile",
+    "custompipename",
+];
+
+/// Вид слова `word` после оболочки вида `kind` (см. [`strip_shell_wrapper`]).
+fn flag_kind(kind: ShellKind, word: &str) -> Flag {
+    match kind {
+        ShellKind::Posix => {
+            if word == "--" {
+                return Flag::NotFlag;
+            }
+            if let Some(long) = word.strip_prefix("--") {
+                return if matches!(long, "rcfile" | "init-file") {
+                    Flag::WithValue
+                } else {
+                    Flag::Plain
+                };
+            }
+            let short = word.strip_prefix('-').or_else(|| word.strip_prefix('+'));
+            match short {
+                Some(k) if !k.is_empty() && k.bytes().all(|b| b.is_ascii_alphabetic()) => {
+                    if word.starts_with('-') && k.contains('c') {
+                        Flag::Command
+                    } else if k.ends_with(['o', 'O']) {
+                        Flag::WithValue
+                    } else {
+                        Flag::Plain
+                    }
+                }
+                _ => Flag::NotFlag,
+            }
+        }
+        ShellKind::PowerShell => {
+            let Some(name) = word.strip_prefix('-').filter(|n| !n.is_empty()) else {
+                return Flag::NotFlag;
+            };
+            let name = name.to_ascii_lowercase();
+            let command = name == "c"
+                || (name.len() >= 3 && "command".starts_with(name.as_str()))
+                || matches!(name.as_str(), "commandwithargs" | "cwa");
+            if command {
+                Flag::Command
+            } else if matches!(name.as_str(), "file" | "f") {
+                Flag::NotFlag
+            } else if PS_WITH_VALUE.contains(&name.as_str()) {
+                Flag::WithValue
+            } else {
+                Flag::Plain
+            }
+        }
+        ShellKind::Cmd => match word.strip_prefix('/') {
+            Some(k) if k.eq_ignore_ascii_case("c") || k.eq_ignore_ascii_case("k") => Flag::Command,
+            Some(_) => Flag::Plain,
+            None => Flag::NotFlag,
+        },
+    }
+}
+
+/// Обёртка оболочки в команде-строке: `bash -lc cargo test` → `cargo test`,
+/// `bash -e -o pipefail -c 'make'` → `make`, `pwsh -NoProfile -Command 'x'` → `x`,
+/// `cmd /d /c dir` → `dir` (скрипт в одних кавычках целиком — без них). Обёртка — только с ключом
+/// команды: `-c` (и в связке `-lc`) у `sh`-оболочек, `-Command` (`-c`, сокращения от `-com`,
+/// `-CommandWithArgs`) у PowerShell, `/c` и `/k` у `cmd`; ключи до него пропускаются, у ключей со
+/// значением (`-o pipefail`, `--rcfile f`, `-ExecutionPolicy Bypass`) — и значение. Без ключа
+/// команды (`bash -x s.sh`, `pwsh -File s.ps1`, `bash -- x`) — как есть. Посредник пересобирает
+/// массив `command` Codex строкой через пробел, и снимок из шагов видит обёртку, которую адаптер
+/// Codex снимает с массива ([`command_text`]) **[решение исполнителя M9.1]**.
 pub fn strip_shell_wrapper(cmd: &str) -> &str {
     let s = cmd.trim();
     let word_end = |s: &str| s.find(char::is_whitespace).unwrap_or(s.len());
     let first = &s[..word_end(s)];
-    if !is_shell(first) {
+    let Some(kind) = shell_kind(first) else {
         return s;
-    }
-    // ключи `cmd` — и `/c`; у прочих оболочек `/` — начало пути скрипта
-    let cmd_exe = {
-        let base = first.rsplit(['/', '\\']).next().unwrap_or(first);
-        base.trim_end_matches(".exe") == "cmd"
     };
-    let is_flag = |r: &str| r.starts_with('-') || (cmd_exe && r.starts_with('/'));
     let mut rest = s[first.len()..].trim_start();
-    let mut flags = 0;
-    while is_flag(rest) {
+    // каждый проход снимает хотя бы одно непустое слово (`rest` без пробелов в начале): цикл
+    // конечен; слов не осталось — ключа команды нет
+    let script = loop {
         let w = word_end(rest);
-        rest = rest[w..].trim_start();
-        flags += 1;
-    }
-    if flags == 0 || rest.is_empty() {
+        if w == 0 {
+            return s;
+        }
+        let after = rest[w..].trim_start();
+        match flag_kind(kind, &rest[..w]) {
+            Flag::Command => break after,
+            Flag::Plain => rest = after,
+            Flag::WithValue => rest = after[word_end(after)..].trim_start(),
+            Flag::NotFlag => return s,
+        }
+    };
+    if script.is_empty() {
         return s;
     }
     for q in ['\'', '"'] {
-        if rest.len() >= 2
-            && rest.starts_with(q)
-            && rest.ends_with(q)
-            && !rest[1..rest.len() - 1].contains(q)
+        if script.len() >= 2
+            && script.starts_with(q)
+            && script.ends_with(q)
+            && !script[1..script.len() - 1].contains(q)
         {
-            return &rest[1..rest.len() - 1];
+            return &script[1..script.len() - 1];
         }
     }
-    rest
+    script
 }
 
 /// Команда — патч `apply_patch` (Codex вызывает его и командой оболочки).
@@ -304,6 +442,63 @@ mod tests {
         assert_eq!(strip_shell_wrapper("bash -lc"), "bash -lc");
         // кавычки внутри — скрипт как есть
         assert_eq!(strip_shell_wrapper("sh -c 'a' && 'b'"), "'a' && 'b'");
+    }
+
+    /// Ключи до ключа команды снимаются (и значения ключей со значением); без ключа команды —
+    /// как есть: скрипт файлом, `--`, `-File`.
+    #[test]
+    fn shell_wrapper_flags_before_command() {
+        assert_eq!(
+            strip_shell_wrapper("bash -e -o pipefail -c 'set -x; make'"),
+            "set -x; make"
+        );
+        assert_eq!(strip_shell_wrapper("bash -eo pipefail -c ls"), "ls");
+        assert_eq!(
+            strip_shell_wrapper("bash --noprofile --norc --rcfile r -c 'ls -la'"),
+            "ls -la"
+        );
+        assert_eq!(strip_shell_wrapper("sh +o history -c ls"), "ls");
+        assert_eq!(strip_shell_wrapper("bash -x s.sh"), "bash -x s.sh");
+        assert_eq!(
+            strip_shell_wrapper("bash -x -o pipefail s.sh"),
+            "bash -x -o pipefail s.sh"
+        );
+        assert_eq!(strip_shell_wrapper("bash -- -c ls"), "bash -- -c ls");
+        assert_eq!(strip_shell_wrapper("bash -o"), "bash -o");
+        assert_eq!(
+            strip_shell_wrapper("pwsh -ExecutionPolicy Bypass -NoLogo -Command \"Get-Date\""),
+            "Get-Date"
+        );
+        assert_eq!(strip_shell_wrapper("powershell -c dir"), "dir");
+        assert_eq!(strip_shell_wrapper("pwsh -File s.ps1"), "pwsh -File s.ps1");
+        assert_eq!(
+            strip_shell_wrapper("pwsh -NoProfile s.ps1"),
+            "pwsh -NoProfile s.ps1"
+        );
+        assert_eq!(strip_shell_wrapper("cmd /d /s /c \"dir\""), "dir");
+        assert_eq!(strip_shell_wrapper("cmd.exe /K echo"), "echo");
+        assert_eq!(strip_shell_wrapper("cmd dir"), "cmd dir");
+    }
+
+    /// Команды оболочки у какого-либо семейства — для маски посредника; правки и чтение — нет.
+    /// Команда `apply_patch …` — патч.
+    #[test]
+    fn command_tools_any_family() {
+        for n in [
+            "Bash",
+            "PowerShell",
+            "shell",
+            "shell_command",
+            "exec_command",
+            "local_shell_call",
+            "container.exec",
+            "Shell",
+        ] {
+            assert!(is_command_tool(n), "{n}");
+        }
+        for n in ["Edit", "Write", "Read", "apply_patch", "read_file", "bash"] {
+            assert!(!is_command_tool(n), "{n}");
+        }
         assert!(is_patch_command("  apply_patch <<'EOF'"));
         assert!(!is_patch_command("git apply x.patch"));
     }

@@ -102,6 +102,10 @@ pub struct Session {
     pub seen_epoch: u32,
     /// Сессия контрольной группы агентного A/B ([`set_holdout`], M6 §12).
     pub holdout: bool,
+    /// Начало самого позднего шага посредника памяти с содержимым (классы `main`, `subagent`;
+    /// M9.1 §8.4, [`crate::insert_steps`]); шагов нет — `None`. В JSON API не выдаётся.
+    #[serde(skip)]
+    pub last_step_at: Option<Timestamp>,
 }
 
 /// Предел имени события `session_tokens`, символов.
@@ -418,7 +422,7 @@ pub async fn sessions_in_solution(
 
 pub(crate) const SESSION_COLS: &str = "id, token_id, solution_guid, area, machine, agent, \
                                        started_at, last_seen_at, ended_at, memory_writes, \
-                                       parent_id, agent_type, seen_epoch, holdout";
+                                       parent_id, agent_type, seen_epoch, holdout, last_step_at";
 
 /// Строка [`Session`] из столбцов [`SESSION_COLS`] (с нулевого).
 pub(crate) fn session_row(r: &rusqlite::Row) -> rusqlite::Result<Session> {
@@ -437,6 +441,7 @@ pub(crate) fn session_row(r: &rusqlite::Row) -> rusqlite::Result<Session> {
         agent_type: r.get(11)?,
         seen_epoch: r.get(12)?,
         holdout: r.get(13)?,
+        last_step_at: ts_opt(r, 14)?,
     })
 }
 

@@ -6,7 +6,7 @@ use jiff::{SignedDuration, Timestamp};
 use zam_core::Id;
 use zam_core::snapshot::{SnapCommand, SnapStatus, SnapTrigger, SnapshotData};
 use zam_store::{
-    DataDir, Db, SessionTouch, SnapshotRow, StoreError, UserDbs, digest_snapshots, end_session,
+    DataDir, Db, SessionTouch, SnapshotRow, StoreError, UserDbs, digest_candidates, end_session,
     gc_sessions, gc_snapshots, get_session, get_snapshot, put_snapshot, touch_session,
 };
 
@@ -262,12 +262,12 @@ async fn digest_snapshot_skips_ended_sessions() {
     let pick = |except: Option<&'static str>| {
         let db = db.clone();
         async move {
-            digest_snapshots(&db, guid, except, since, 1)
+            digest_candidates(&db, guid, except, since, 1)
                 .await
                 .unwrap()
                 .into_iter()
                 .next()
-                .map(|r| r.session_id)
+                .map(|c| c.session_id)
         }
     };
     // B и E завершены (`ended_at`), D — снимок `session_end`: остаётся оборванная A
@@ -277,7 +277,7 @@ async fn digest_snapshot_skips_ended_sessions() {
     // окно: снимки раньше `since` не выбираются
     let late = ts("2026-11-05T09:30:00Z");
     assert!(
-        digest_snapshots(&db, guid, None, late, 1)
+        digest_candidates(&db, guid, None, late, 1)
             .await
             .unwrap()
             .is_empty()

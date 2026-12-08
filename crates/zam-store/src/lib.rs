@@ -214,9 +214,9 @@ pub use sessions::{
 };
 pub use snapshots::{
     DigestCandidate, HandoffSession, SESSION_RECORD_KINDS, SessionRecord, SnapTask, SnapshotRow,
-    SubagentSnapshot, digest_candidates, digest_snapshots, gc_snapshots, get_snapshot,
-    handoff_sessions, put_snapshot, session_claimed_task, session_records, snapshot_task,
-    snapshot_tasks, snapshot_times, subagent_handoff, subagent_snapshots, writes_after,
+    SubagentSnapshot, digest_candidates, gc_snapshots, get_snapshot, handoff_sessions,
+    put_snapshot, session_claimed_task, session_records, snapshot_task, snapshot_tasks,
+    snapshot_times, subagent_handoff, subagent_snapshots, writes_after,
 };
 pub use solution_registry::{RegistryReport, register_user_solutions};
 pub use system::{

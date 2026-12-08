@@ -856,6 +856,7 @@ mod tests {
                 memory_writes: 0,
                 seen_epoch: 0,
                 holdout: false,
+                last_step_at: None,
             },
             snapshot: SnapshotRow {
                 session_id: id,

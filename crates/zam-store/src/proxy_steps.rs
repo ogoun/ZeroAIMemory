@@ -311,10 +311,17 @@ const QUOTA_SQL: &str = "INSERT INTO agent_quota (agent, at, quota) VALUES (?1, 
      ON CONFLICT (agent) DO UPDATE SET at = excluded.at, quota = excluded.quota
      WHERE excluded.at >= agent_quota.at";
 
+/// Начало последнего шага сессии с содержимым: `max(last_step_at, начало шага)` — досланный
+/// спулом старый шаг момент не уменьшает (M9.1 §8.4; рецензия T13, раунд исправлений 1).
+const LAST_STEP_SQL: &str = "UPDATE sessions SET last_step_at = ?2
+     WHERE id = ?1 AND (last_step_at IS NULL OR last_step_at < ?2)";
+
 /// Пачка шагов сессии `session_id` (проверка, правило повтора и номера, решение сессии — в
 /// описании модуля); в той же транзакции — суммы дня (`model_usage_daily`; решение — `solution`
-/// пачки, нет — решение сессии, нет и его — `''`) и квота агента (последний по `started_at`
-/// записанный шаг с непустой квотой). Некорректная пачка — [`StoreError::BadInput`]; сессии нет
+/// пачки, нет — решение сессии, нет и его — `''`), квота агента (последний по `started_at`
+/// записанный шаг с непустой квотой) и `sessions.last_step_at` — начало самого позднего
+/// записанного шага классов `main` и `subagent` ([`LAST_STEP_SQL`]) **[решение контроллера
+/// M9.1]**. Некорректная пачка — [`StoreError::BadInput`]; сессии нет
 /// — [`StoreError::NotFound`]; у сессии другое решение — [`StoreError::Conflict`].
 pub async fn insert_steps(
     db: &Db,
@@ -406,6 +413,8 @@ fn insert_tx(
     let mut written: HashMap<i64, u64> = HashMap::new();
     // агент → (момент, квота) последнего записанного шага пачки с квотой
     let mut quota: BTreeMap<&str, (&str, &str)> = BTreeMap::new();
+    // начало самого позднего записанного шага с содержимым (`sessions.last_step_at`)
+    let mut last_step: Option<&str> = None;
     for (s, p) in steps.iter().zip(prepared) {
         let u = &s.usage;
         let mut seq = big(s.seq);
@@ -482,6 +491,11 @@ fn insert_tx(
         written.insert(seq, s.seq);
         max = max.max(seq);
         out.accepted += 1;
+        if matches!(s.class, RequestClass::Main | RequestClass::Subagent)
+            && last_step.is_none_or(|at| p.started_at.as_str() > at)
+        {
+            last_step = Some(p.started_at.as_str());
+        }
         daily.execute(params![
             p.day,
             s.agent,
@@ -508,6 +522,9 @@ fn insert_tx(
     let mut up = t.prepare_cached(QUOTA_SQL)?;
     for (agent, (at, q)) in quota {
         up.execute(params![agent, at, q])?;
+    }
+    if let Some(at) = last_step {
+        t.execute(LAST_STEP_SQL, params![session, at])?;
     }
     Ok(out)
 }

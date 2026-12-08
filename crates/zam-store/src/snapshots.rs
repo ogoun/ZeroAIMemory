@@ -6,9 +6,9 @@
 //!   и полноту `status` присылает клиент, предел размера проверяет сервер.
 //! - Удаление: вместе с сессией ([`crate::gc_sessions`], каскада нет) и по сроку
 //!   `snapshot.keep_days` ([`gc_snapshots`], воркер обслуживания).
-//! - Показ «последнего известного состояния» (§8а, задача 17c): кандидаты — последние снимки
-//!   других **оборванных** сессий решения, до трёх свежих (M8.10 §7 п. 5, [`digest_snapshots`];
-//!   с шагами посредника памяти M9.1 §8.4 — и сессии только с шагами, [`digest_candidates`]),
+//! - Показ «последнего известного состояния» (§8а, задача 17c): кандидаты — другие **оборванные**
+//!   сессии решения со снимком или шагом посредника памяти (M9.1 §8.4), до трёх свежих (M8.10 §7
+//!   п. 5, [`digest_candidates`]),
 //!   запись в память другой сессией после снимка ([`writes_after`]), задачи сессии снимка
 //!   ([`snapshot_tasks`], по `task_id` снимка — [`snapshot_task`]); моменты снимков списка сессий
 //!   — [`snapshot_times`].
@@ -181,80 +181,36 @@ pub async fn gc_snapshots(db: &Db, cutoff: Timestamp) -> Result<u64, StoreError>
     .await
 }
 
-/// Кандидаты раздела «Последнее известное состояние» (M8.10 §7 п. 5): снимки **незавершённых**
-/// сессий решения `solution` кроме `except`, снятые не раньше `since`, свежие первыми (по
-/// `taken_at`, затем по id сессии — порядок однозначен), до `limit`. Показ проверяет их по
-/// очереди: живая последняя сессия не скрывает раздел о более ранней оборванной. История снимков
-/// внутри сессии не хранится — у сессии один снимок.
-///
-/// Завершённая сессия (§8а, решение владельца 2026-11-10: в дайджесте — только оборванные) не
-/// выбирается вовсе, поэтому её снимок не заслоняет более ранний снимок оборванной. Завершена —
-/// значит есть `ended_at` **или** последний снимок снят на `SessionEnd` (`session_end`): агент
-/// сообщил о конце сессии, даже если отметка `ended_at` до сервера не дошла (сервер был
-/// недоступен, снимок пришёл позже из очереди клиента). Сессии субагентов (`parent_id`) не
-/// выбираются: их снимок — итог субагента (M8.8), отметки конца у них нет, и без отбора он
-/// выходил «последним известным состоянием» оборванной работы человека.
-pub async fn digest_snapshots(
-    db: &Db,
-    solution: &str,
-    except: Option<&str>,
-    since: Timestamp,
-    limit: usize,
-) -> Result<Vec<SnapshotRow>, StoreError> {
-    if limit == 0 {
-        return Ok(Vec::new());
-    }
-    let (solution, except, since, limit) = (
-        solution.to_string(),
-        except.unwrap_or_default().to_string(),
-        fmt_ts(since),
-        i64::try_from(limit).unwrap_or(i64::MAX),
-    );
-    db.read(move |c| {
-        let mut st = c.prepare(
-            "SELECT p.session_id, p.taken_at, p.trigger_kind, p.agent, p.status, p.skipped,
-                    p.bytes, p.data
-             FROM session_snapshots p JOIN sessions s ON s.id = p.session_id
-             WHERE s.solution_guid = ?1 AND p.session_id <> ?2 AND p.taken_at >= ?3
-               AND s.ended_at IS NULL AND p.trigger_kind <> ?4 AND s.parent_id IS NULL
-             ORDER BY p.taken_at DESC, p.session_id DESC LIMIT ?5",
-        )?;
-        let rows = st.query_map(
-            params![
-                solution,
-                except,
-                since,
-                SnapTrigger::SessionEnd.as_str(),
-                limit
-            ],
-            snapshot_row,
-        )?;
-        Ok(rows.collect::<Result<Vec<_>, _>>()?)
-    })
-    .await
-}
-
-/// Кандидат раздела «Последнее известное состояние» (M9.1 §8.4): сессия, её снимок хука и начало
-/// последнего шага посредника с содержимым.
+/// Кандидат раздела «Последнее известное состояние» (M8.10 §7 п. 5, M9.1 §8.4): сессия, её снимок
+/// хука и начало последнего шага посредника с содержимым.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DigestCandidate {
     pub session_id: String,
     /// Снимок хука сессии (не `session_end`); нет — `None`.
     pub snapshot: Option<SnapshotRow>,
-    /// Начало последнего по номеру шага классов `main`/`subagent`; шагов нет — `None`.
+    /// `sessions.last_step_at`: начало самого позднего шага классов `main`/`subagent`; шагов нет —
+    /// `None`.
     pub last_step_at: Option<Timestamp>,
 }
 
-/// Кандидаты раздела дайджеста (M9.1 §8.4): как [`digest_snapshots`], но сессия входит и по шагам
-/// посредника памяти — без снимка хука. Отбор сессий тот же (решение `solution`, не `except`, не
-/// завершённая: без `ended_at` и без снимка `session_end`, не субагент); момент кандидата —
-/// поздний из `taken_at` снимка и начала последнего шага ([`DigestCandidate::last_step_at`]),
-/// один из них — не раньше `since`; свежие первыми, затем по id сессии, до `limit`. Без шагов
-/// выбор и порядок — как у [`digest_snapshots`]: число запросов показа не растёт.
+/// Кандидаты раздела «Последнее известное состояние» (M8.10 §7 п. 5, M9.1 §8.4): **незавершённые**
+/// корневые сессии решения `solution` кроме `except` со снимком хука или шагом посредника
+/// (`sessions.last_step_at`, [`crate::insert_steps`]) не раньше `since`; свежие первыми — по
+/// позднему из `taken_at` снимка и последнего шага, затем по id сессии (порядок однозначен), до
+/// `limit`. Показ проверяет их по очереди: живая последняя сессия не скрывает раздел о более
+/// ранней оборванной. История снимков внутри сессии не хранится — у сессии один снимок.
 ///
-/// Последний шаг — по номеру (первичный ключ `(session_id, seq)`, чтение с конца до первого шага
-/// с содержимым), а не по времени **[решение исполнителя M9.1]**: перенумерованный шаг почти
-/// всегда и самый поздний, а перебора всех шагов сессии нет.
+/// Завершённая сессия (§8а, решение владельца 2026-11-10: в дайджесте — только оборванные) не
+/// выбирается вовсе, поэтому её снимок не заслоняет более ранний снимок оборванной. Завершена —
+/// значит есть `ended_at` **или** последний снимок снят на `SessionEnd` (`session_end`): агент
+/// сообщил о конце сессии, даже если отметка `ended_at` до сервера не дошла (сервер был
+/// недоступен, снимок пришёл позже из очереди клиента); шаги такую сессию не возвращают. Сессии
+/// субагентов (`parent_id`) не выбираются: их снимок — итог субагента (M8.8), отметки конца у них
+/// нет, и без отбора он выходил «последним известным состоянием» оборванной работы человека.
+///
+/// Один запрос по частичному индексу `sessions_open_root` (миграция 0028) без пробы
+/// `session_steps` у каждой сессии **[решение контроллера M9.1]** (рецензия T13, раунд
+/// исправлений 1): момент последнего шага хранит сама сессия.
 pub async fn digest_candidates(
     db: &Db,
     solution: &str,
@@ -273,20 +229,14 @@ pub async fn digest_candidates(
     );
     db.read(move |c| {
         let mut st = c.prepare(
-            "SELECT sid, p_sid, taken_at, trigger_kind, agent, status, skipped, bytes, data,
-                    last_step
-             FROM (SELECT s.id AS sid, p.session_id AS p_sid, p.taken_at AS taken_at,
-                          p.trigger_kind AS trigger_kind, p.agent AS agent, p.status AS status,
-                          p.skipped AS skipped, p.bytes AS bytes, p.data AS data,
-                          (SELECT t.started_at FROM session_steps t
-                           WHERE t.session_id = s.id AND t.class IN ('main', 'subagent')
-                           ORDER BY t.seq DESC LIMIT 1) AS last_step
-                   FROM sessions s LEFT JOIN session_snapshots p ON p.session_id = s.id
-                   WHERE s.solution_guid = ?1 AND s.id <> ?2 AND s.ended_at IS NULL
-                     AND s.parent_id IS NULL
-                     AND (p.trigger_kind IS NULL OR p.trigger_kind <> ?4))
-             WHERE taken_at >= ?3 OR last_step >= ?3
-             ORDER BY max(coalesce(taken_at, ''), coalesce(last_step, '')) DESC, sid DESC
+            "SELECT s.id, p.session_id, p.taken_at, p.trigger_kind, p.agent, p.status, p.skipped,
+                    p.bytes, p.data, s.last_step_at
+             FROM sessions s LEFT JOIN session_snapshots p ON p.session_id = s.id
+             WHERE s.solution_guid = ?1 AND s.id <> ?2 AND s.ended_at IS NULL
+               AND s.parent_id IS NULL
+               AND (p.trigger_kind IS NULL OR p.trigger_kind <> ?4)
+               AND (p.taken_at >= ?3 OR s.last_step_at >= ?3)
+             ORDER BY max(coalesce(p.taken_at, ''), coalesce(s.last_step_at, '')) DESC, s.id DESC
              LIMIT ?5",
         )?;
         let rows = st.query_map(
@@ -771,11 +721,11 @@ mod tests {
 
     /// M8.10 §7 п. 5: кандидаты раздела снимка — свежие первыми (`taken_at`, при равенстве — id
     /// сессии по убыванию), не больше `limit` (3); своя сессия (`except`), завершённая, сессия
-    /// субагента и снимок раньше `since` кандидатами не бывают.
+    /// субагента и снимок раньше `since` кандидатами не бывают; сессия без снимка и шагов — тоже.
     #[tokio::test]
-    async fn digest_snapshots_order_limit_3() {
+    async fn digest_candidates_order_limit_3() {
         let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/unit-tmp/zam-store-digest-snapshots");
+            .join("../../target/unit-tmp/zam-store-digest-candidates");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let db = UserDbs::new(dir).get(Id::new()).await.unwrap();
@@ -789,6 +739,7 @@ mod tests {
             ("F", None),
             ("own", None),
             ("A:sub", Some("A")),
+            ("empty", None),
         ] {
             let s = SessionTouch {
                 id: id.into(),
@@ -815,11 +766,14 @@ mod tests {
         let pick = |limit: usize| {
             let db = db.clone();
             async move {
-                digest_snapshots(&db, guid, Some("own"), since, limit)
+                digest_candidates(&db, guid, Some("own"), since, limit)
                     .await
                     .unwrap()
                     .into_iter()
-                    .map(|r| r.session_id)
+                    .map(|c| {
+                        assert!(c.snapshot.is_some() && c.last_step_at.is_none());
+                        c.session_id
+                    })
                     .collect::<Vec<_>>()
             }
         };

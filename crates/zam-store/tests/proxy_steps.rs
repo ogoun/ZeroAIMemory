@@ -1,6 +1,7 @@
 //! Шаги сессий посредника памяти, расход моделей по дням и квота агентов (M9.1 §8.3, задача 7):
 //! проверка пачки, повтор пачки и занятый номер, пределы текстов, решение сессии, суммы дня и
-//! ключ пачки расхода, группа «сессия», последняя квота, уборка шагов вместе с сессией.
+//! ключ пачки расхода, группа «сессия», последняя квота, уборка шагов вместе с сессией; момент
+//! последнего шага сессии и кандидаты раздела снимка по нему (M9.1 §8.4).
 use std::path::PathBuf;
 
 use jiff::{SignedDuration, Timestamp};
@@ -8,10 +9,11 @@ use zam_core::Id;
 use zam_core::proxy::{
     Call, ProxyMode, Quota, RequestClass, Step, StepsBatch, Usage, UsageBatch, UsageRow, limits,
 };
+use zam_core::snapshot::{SnapStatus, SnapTrigger, SnapshotData};
 use zam_store::{
-    DataDir, SessionTouch, StepsInsert, StoreError, UsageGroup, UsageInsert, UsageQuery,
-    add_usage_rows, check_steps, gc_sessions, get_session, insert_steps, list_steps, quotas,
-    touch_session, usage_models,
+    DataDir, SessionTouch, SnapshotRow, StepsInsert, StoreError, UsageGroup, UsageInsert,
+    UsageQuery, add_usage_rows, check_steps, digest_candidates, end_session, gc_sessions,
+    get_session, insert_steps, list_steps, put_snapshot, quotas, touch_session, usage_models,
 };
 
 fn datadir(name: &str) -> DataDir {
@@ -735,4 +737,148 @@ async fn insert_exact_duplicate_in_batch() {
         .await
         .unwrap();
     assert_eq!((day[0].requests, day[0].usage.output), (2, 12));
+}
+
+/// Снимок хука сессии `id`, снятый в `at`, повода `trigger`.
+fn snap(id: &str, at: &str, trigger: SnapTrigger) -> SnapshotRow {
+    SnapshotRow {
+        session_id: id.into(),
+        taken_at: at.parse().unwrap(),
+        trigger,
+        agent: Some("codex".into()),
+        status: SnapStatus::Complete,
+        skipped: 0,
+        bytes: 10,
+        data: SnapshotData::default(),
+    }
+}
+
+/// [решение контроллера M9.1] (рецензия T13, раунд исправлений 1, M1): `sessions.last_step_at` —
+/// начало самого позднего записанного шага `main`/`subagent`: досланный спулом старый шаг его не
+/// уменьшает, шаг `auxiliary` не ставит, повтор шага не меняет.
+#[tokio::test]
+async fn last_step_at_tracks_content_steps() {
+    let (_dd, db) = db("last-step").await;
+    session(&db, "s", None).await;
+    session(&db, "aux", None).await;
+    let at = |id: &'static str| {
+        let db = db.clone();
+        async move { get_session(&db, id).await.unwrap().unwrap().last_step_at }
+    };
+    assert_eq!(at("s").await, None);
+    let b = batch(vec![
+        step(1, "2026-12-07T10:00:00Z", 1),
+        step(2, "2026-12-07T10:05:00Z", 1),
+    ]);
+    insert_steps(&db, "s", None, &b).await.unwrap();
+    let t = |s: &str| s.parse::<Timestamp>().unwrap();
+    assert_eq!(at("s").await, Some(t("2026-12-07T10:05:00Z")));
+    // досланный старый шаг и повтор пачки — момент прежний
+    let old = batch(vec![step(3, "2026-12-07T09:00:00Z", 1)]);
+    insert_steps(&db, "s", None, &old).await.unwrap();
+    insert_steps(&db, "s", None, &b).await.unwrap();
+    assert_eq!(at("s").await, Some(t("2026-12-07T10:05:00Z")));
+    // субагент — тоже шаг с содержимым
+    let mut sub = step(4, "2026-12-07T10:20:00Z", 1);
+    sub.class = RequestClass::Subagent;
+    insert_steps(&db, "s", None, &batch(vec![sub]))
+        .await
+        .unwrap();
+    assert_eq!(at("s").await, Some(t("2026-12-07T10:20:00Z")));
+    let mut aux = step(1, "2026-12-07T11:00:00Z", 1);
+    aux.class = RequestClass::Auxiliary;
+    insert_steps(&db, "aux", None, &batch(vec![aux]))
+        .await
+        .unwrap();
+    assert_eq!(at("aux").await, None);
+}
+
+/// [решение контроллера M9.1] (рецензия T13, раунд исправлений 1, M5): кандидаты раздела
+/// «Последнее известное состояние» — и сессии только с шагами; сессия только с `auxiliary`,
+/// сессия с шагами и снимком `session_end`, субагент с шагами и сессия с концом — не кандидаты;
+/// порядок — по позднему из снимка и последнего шага; окно `since` — по любому из двух.
+#[tokio::test]
+async fn digest_candidates_with_steps() {
+    let (_dd, db) = db("digest-candidates").await;
+    let g = "0192f1c4-7a1e-7c3b-9a55-2b1f6f0d9e27";
+    for id in ["steps", "aux", "ended", "closed", "both", "snap"] {
+        session(&db, id, Some(g)).await;
+    }
+    let sub = SessionTouch {
+        id: "steps:sub".into(),
+        solution_guid: Some(g.parse().unwrap()),
+        parent_id: Some("steps".into()),
+        ..SessionTouch::default()
+    };
+    touch_session(&db, &sub).await.unwrap();
+    let one = |at: &str| batch(vec![step(1, at, 1)]);
+    insert_steps(&db, "steps", None, &one("2026-12-07T10:05:00Z"))
+        .await
+        .unwrap();
+    let mut aux = step(1, "2026-12-07T12:00:00Z", 1);
+    aux.class = RequestClass::Auxiliary;
+    insert_steps(&db, "aux", None, &batch(vec![aux]))
+        .await
+        .unwrap();
+    insert_steps(&db, "ended", None, &one("2026-12-07T11:30:00Z"))
+        .await
+        .unwrap();
+    put_snapshot(
+        &db,
+        &snap("ended", "2026-12-07T11:40:00Z", SnapTrigger::SessionEnd),
+    )
+    .await
+    .unwrap();
+    insert_steps(&db, "closed", None, &one("2026-12-07T11:50:00Z"))
+        .await
+        .unwrap();
+    assert!(end_session(&db, "closed", true, None).await.unwrap());
+    let mut sub_step = step(1, "2026-12-07T12:30:00Z", 1);
+    sub_step.class = RequestClass::Subagent;
+    insert_steps(&db, "steps:sub", None, &batch(vec![sub_step]))
+        .await
+        .unwrap();
+    put_snapshot(
+        &db,
+        &snap("both", "2026-12-07T09:30:00Z", SnapTrigger::Stop),
+    )
+    .await
+    .unwrap();
+    insert_steps(&db, "both", None, &one("2026-12-07T10:30:00Z"))
+        .await
+        .unwrap();
+    put_snapshot(
+        &db,
+        &snap("snap", "2026-12-07T10:10:00Z", SnapTrigger::Stop),
+    )
+    .await
+    .unwrap();
+    let t = |s: &str| s.parse::<Timestamp>().unwrap();
+    let pick = |since: &'static str| {
+        let db = db.clone();
+        async move {
+            digest_candidates(&db, g, None, since.parse().unwrap(), 10)
+                .await
+                .unwrap()
+        }
+    };
+    let c = pick("2026-12-07T00:00:00Z").await;
+    let ids: Vec<&str> = c.iter().map(|c| c.session_id.as_str()).collect();
+    assert_eq!(ids, ["both", "snap", "steps"]);
+    assert_eq!(c[0].last_step_at, Some(t("2026-12-07T10:30:00Z")));
+    assert_eq!(
+        c[0].snapshot.as_ref().map(|s| s.taken_at),
+        Some(t("2026-12-07T09:30:00Z"))
+    );
+    assert_eq!(c[1].last_step_at, None);
+    assert!(c[2].snapshot.is_none());
+    // окно: снимок `both` раньше окна, шаг — нет; `snap` и `steps` — раньше окна
+    let c = pick("2026-12-07T10:20:00Z").await;
+    let ids: Vec<&str> = c.iter().map(|c| c.session_id.as_str()).collect();
+    assert_eq!(ids, ["both"]);
+    // своя сессия не кандидат
+    let c = digest_candidates(&db, g, Some("both"), t("2026-12-07T00:00:00Z"), 1)
+        .await
+        .unwrap();
+    assert_eq!(c[0].session_id, "snap");
 }
