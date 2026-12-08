@@ -191,7 +191,9 @@ test('project_rules_proposal_target', async ({ page }) => {
   const d = page.getByRole('dialog', { name: 'Добавить правило', exact: true });
   const where = d.getByLabel('Куда');
   await expect(where).toHaveValue('all');
+  // своя цель — сумма по ней (у второго варианта строки тот же `data-testid`)
   await expect(d.getByTestId('proposal-tokens')).toBeVisible();
+  await expect(d.getByTestId('proposal-tokens')).not.toHaveText('Сумма для выбранной цели посчитается при принятии');
   await where.selectOption({ label: `Проект «${NAME}»` });
   // другая цель: подписи — проекта, сумма токенов — посчитается при принятии
   await expect(d.getByLabel('Путь в правилах проекта')).toHaveValue(aPath);

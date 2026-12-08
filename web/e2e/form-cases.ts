@@ -635,9 +635,11 @@ export const FORM_CASES: FormCase[] = [
     dialog: 'Снять пробу?',
     page: () => '#/check',
     // проба строки — ручная проба агента (`E2E_FORMS_PROBE`, `seedForms`); снимает только человек.
-    // Список набора свёрнут по умолчанию — сначала раскрыть
+    // Список набора свёрнут по умолчанию — сначала раскрыть. Только закрытый: повторное открытие
+    // окна на той же странице (`forms_phone_back_closes`) щелчком по `summary` свернуло бы список
     open: async (p) => {
-      await p.getByTestId('check-probe-list').locator('summary').click();
+      const list = p.getByTestId('check-probe-list');
+      if (!(await list.evaluate((d) => (d as HTMLDetailsElement).open))) await list.locator('summary').click();
       await p.locator(`[data-probe-set="${process.env.E2E_FORMS_PROBE}"]`).getByRole('button', { name: /^Снять пробу «/ }).click();
     },
     first: 'Причина снятия',

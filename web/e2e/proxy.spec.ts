@@ -4,7 +4,7 @@
 // тело `PUT` — только `default`, `agents`, `limit_tokens`); раздел «Посредник памяти» на
 // «Подключении агента»; расход модели по шагам в карточке сессии и за 7 дней по агентам на
 // «Сессиях»; без признака — ничего нового и ни одного запроса посредника.
-import { expect, test, type APIRequestContext, type Browser, type Page } from '@playwright/test';
+import { expect, test, type APIRequestContext, type BrowserContext, type Page } from '@playwright/test';
 import { randomUUID } from 'node:crypto';
 import { loginChangingPassword } from './login';
 import { ADMIN_STATE } from './session';
@@ -82,15 +82,14 @@ test('proxy_default_checkbox', async ({ page }) => {
   expect(problems, problems.join('\n')).toEqual([]);
 });
 
-/** Пользователь (не администратор) со своим решением: вход со сменой пароля; страница в его
- * контексте, токен и GUID решения. */
-async function owner(browser: Browser, page: Page) {
+/** Пользователь (не администратор) со своим решением: вход со сменой пароля в контексте `ctx`
+ * (его создаёт и закрывает тест — и при сбое входа); токен и GUID решения. */
+async function owner(ctx: BrowserContext, page: Page) {
   const call = await adminApi(page.request);
   const name = `e2e-proxy-${Date.now().toString(36)}`;
   const pass = ['e2e', 'proxy', 'pass', '1'].join('-');
   const pass2 = ['e2e', 'proxy', 'pass', '2'].join('-');
   const u = await call<{ user: { id: string }; token: { plaintext: string } }>('POST', 'admin/users', { name });
-  const ctx = await browser.newContext({ storageState: { cookies: [], origins: [] } });
   const guid = randomUUID();
   const sol = `Посредник E2E ${Date.now().toString(36)}`;
   const reg = await ctx.request.post(`${base()}api/v1/solutions`, {
@@ -105,8 +104,9 @@ async function owner(browser: Browser, page: Page) {
 }
 
 test('proxy_context_user', async ({ page, browser }) => {
-  const o = await owner(browser, page);
+  const uctx = await browser.newContext({ storageState: { cookies: [], origins: [] } });
   try {
+    const o = await owner(uctx, page);
     const up = await o.ctx.newPage();
     const problems = watch(up);
     await up.goto(`${base()}#/my/solutions`);
@@ -159,7 +159,7 @@ test('proxy_context_user', async ({ page, browser }) => {
     await expect(up.getByRole('combobox', { name: 'Режим Claude Code' })).toHaveValue('');
     expect(problems, problems.join('\n')).toEqual([]);
   } finally {
-    await o.ctx.close();
+    await uctx.close();
   }
 });
 
@@ -171,7 +171,8 @@ test('agent_setup_proxy_section', async ({ page }) => {
   await expect(sec).toBeVisible();
   const steps = sec.getByTestId('setup-proxy');
   await expect(steps).toContainText('zam proxy enable');
-  await expect(steps).toContainText('zam init --proxy on');
+  // пробел между командой и строкой об умолчании сервера (рецензия, B1)
+  await expect(steps).toContainText('zam init --proxy on. Без');
   await expect(steps).toContainText('zam proxy disable');
   // умолчание сервера для `zam init` без `--proxy` — из `/agent-setup` (по умолчанию «не включать»)
   await expect(steps).toContainText('сейчас посредник не включается');
@@ -237,10 +238,16 @@ test('proxy_hidden_without_feature', async ({ page }) => {
     if (/\/api\/v1\/(proxy\/settings|usage\/models|solutions\/[^/]+\/proxy|sessions\/[^/]+\/steps)$/.test(p)) proxyCalls.push(p);
   });
   await withoutFeature(page);
-  // признаки сервера пришли — иначе отсутствие кнопки ничего не доказывает
-  const health = page.waitForResponse('**/api/v1/health');
+  // признаки сервера пришли — иначе отсутствие кнопки ничего не доказывает. Запросов `/health` на
+  // странице два: версия в шапке (`Shell`) и признаки (`features.svelte.ts`) — ждать оба ответа
+  // целиком, а не первый из них
+  const health: Promise<Error | null>[] = [];
+  page.on('response', (r) => {
+    if (new URL(r.url()).pathname.endsWith('/api/v1/health')) health.push(r.finished());
+  });
   await page.goto(`${base()}#/admin/solutions`);
-  await health;
+  await expect.poll(() => health.length).toBeGreaterThanOrEqual(2);
+  await Promise.all(health);
   await expect(page.getByRole('heading', { level: 2, name: 'Решения' })).toBeVisible();
   await expect(page.locator('tr[data-solution]').first()).toBeVisible();
   await expect(page.getByRole('button', { name: 'Контекст агентов' })).toHaveCount(0);
