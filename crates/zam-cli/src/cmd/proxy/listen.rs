@@ -20,7 +20,9 @@
 //!   текущий запрос (поток SSE — до конца) и закрываются сразу после ответа; простаивающие
 //!   keep-alive закрываются за [`IDLE_POLL`]. `serve` после этого ждёт потоков соединений до
 //!   10 мин, затем закрывает очередь разбора и ждёт поток записи до 15 с (несобранные шаги — в
-//!   спул без отправки, досылка — при следующем запуске) и выходит с кодом 0.
+//!   спул без отправки, досылка — при следующем запуске) и выходит с кодом 0. С закрытием приёма
+//!   прежний `serve` только дописывает спул и не пишет состояние сессий (решение контроллера
+//!   M9.1, [`RecordStats::closed`]): рядом уже работает новый.
 //! - Сроки **[решение исполнителя M9.1]**: ожидание следующего запроса соединения — без срока
 //!   (keep-alive агентов), но с проверкой закрытия приёма каждые [`IDLE_POLL`]; заголовки и тело
 //!   запроса — [`READ_IDLE`] без новых байт; на время ответа общего срока нет (потоки SSE идут
@@ -140,6 +142,7 @@ impl AgentRoutes {
     fn new(key: &str, paths: &ProxyPaths, home: &Path, record: Arc<RecordStats>) -> AgentRoutes {
         // признак серверов zam — общий у записи и режимов проекта (решение контроллера M9.1)
         let features = record::Features::default();
+        let closed = Arc::clone(&record.closed);
         let tx = record::spawn_recorder(
             paths.clone(),
             home.to_path_buf(),
@@ -156,7 +159,12 @@ impl AgentRoutes {
             paths: paths.clone(),
             agents: AgentsCache::default(),
             net: NetCache::new(home, net::process_env(), paths),
-            pipeline: RwLock::new(Some(pipeline::spawn_pipeline(paths.clone(), modes, sink))),
+            pipeline: RwLock::new(Some(pipeline::spawn_pipeline(
+                paths.clone(),
+                modes,
+                sink,
+                closed,
+            ))),
         }
     }
 }
@@ -328,11 +336,15 @@ impl Shared {
     }
 
     /// Закрыть приём (`drain` — с отметкой `drained`): флаг и соединение потока приёма к себе,
-    /// чтобы он вышел из `accept`. Повтор — без действия.
+    /// чтобы он вышел из `accept`. Повтор — без действия. С закрытием запись и разбор переходят
+    /// в режим передачи ([`RecordStats::closed`], решение контроллера M9.1): новый `serve` может
+    /// уже работать с тем же спулом и состоянием сессий.
     fn close(&self, drain: bool) {
         if drain {
             self.drain.store(true, Ordering::SeqCst);
         }
+        // [решение контроллера M9.1] до закрытия порта: новый `serve` займёт его сразу
+        self.record.closed.store(true, Ordering::SeqCst);
         if self.closing.swap(true, Ordering::SeqCst) {
             return;
         }

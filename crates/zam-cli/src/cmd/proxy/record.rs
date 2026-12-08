@@ -63,6 +63,10 @@
 //! - **Закрытие** — очередь закрыта (поток разбора остановлен): несобранные пачки ложатся в спул
 //!   без отправки (решение контроллера M9.1) — закрытие `serve` не ждёт сеть; досылка — при
 //!   следующем запуске. Затем поток выходит ([`RecordStats::finished`]).
+//! - **Передача** (решение контроллера M9.1, §9.5): с закрытием приёма ([`RecordStats::closed`])
+//!   прежний `serve` дообслуживает соединения до 10 мин рядом с новым и только дописывает спул:
+//!   готовые пачки — в спул без отправки, без досылки, пересмотра каталога, предела и среза.
+//!   Досылку и срез ведёт новый `serve`; срез сверяет первую строку файла ([`Spool::cut_head`]).
 //! - **Счётчики** [`RecordStats`] — в `/_zam/status` объектом `record` (`recording`, `sent`,
 //!   `dropped`, `rejected`, `spool_bytes`, `last_error`) **[решение исполнителя M9.1]**: ключ
 //!   `rejected` верхнего уровня уже занят отказами 503 приёма. `sent`, `dropped`, `rejected` —
@@ -211,6 +215,10 @@ pub struct RecordStats {
     pub last_error: Mutex<Option<String>>,
     /// Поток записи вышел (несобранное в спуле).
     pub finished: AtomicBool,
+    /// Приём закрыт (ставит [`super::listen`]): прежний `serve` при передаче новому только
+    /// дописывает спул (решение контроллера M9.1) — без отправки, досылки, пересмотра каталога и
+    /// среза; поток разбора не пишет состояние сессий ([`super::pipeline`]).
+    pub closed: Arc<AtomicBool>,
 }
 
 impl Default for RecordStats {
@@ -223,6 +231,7 @@ impl Default for RecordStats {
             spool_bytes: AtomicU64::new(0),
             last_error: Mutex::new(None),
             finished: AtomicBool::new(false),
+            closed: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -827,10 +836,12 @@ impl Recorder {
         if !self.recording {
             return;
         }
-        if now >= self.next_rescan {
+        // [решение контроллера M9.1] приём закрыт: спул — у нового `serve`, здесь только дописать
+        let handover = self.handover();
+        if !handover && now >= self.next_rescan {
             self.rescan(now);
         }
-        if self.next_resend.is_some_and(|t| now >= t) {
+        if !handover && self.next_resend.is_some_and(|t| now >= t) {
             self.resend(now);
         }
         let every = self.opts.flush_every;
@@ -849,6 +860,12 @@ impl Recorder {
         {
             self.flush_usage();
         }
+    }
+
+    /// Приём закрыт ([`RecordStats::closed`]): прежний `serve` при передаче новому только
+    /// дописывает спул (решение контроллера M9.1).
+    fn handover(&self) -> bool {
+        self.stats.closed.load(Ordering::SeqCst)
     }
 
     /// Закрытие (решение контроллера M9.1): несобранные пачки шагов и расхода — в спул без
@@ -1218,7 +1235,8 @@ impl Recorder {
         }
         let r = self.route(&p.reg);
         let d = dest(hex, &p, &r);
-        if self.spool.has(hex) {
+        // [решение контроллера M9.1] приём закрыт — готовая пачка в спул без отправки
+        if self.spool.has(hex) || self.handover() {
             self.spool_steps(&d, &p.steps);
             return;
         }
@@ -1244,9 +1262,11 @@ impl Recorder {
 
     /// Суммы расхода — пачкой с новым `batch_id`; повтор — пачка в спул.
     fn flush_usage(&mut self) {
-        if let Some(batch) = self.take_usage()
-            && self.deliver_usage(&batch, None, false) == Flow::Stop
-        {
+        let Some(batch) = self.take_usage() else {
+            return;
+        };
+        // [решение контроллера M9.1] приём закрыт — пачка в спул без отправки
+        if self.handover() || self.deliver_usage(&batch, None, false) == Flow::Stop {
             self.spool_usage(batch);
         }
     }
@@ -1283,10 +1303,16 @@ impl Recorder {
 
     /// Строки в файл спула `stem` в пределе `spool_max`: место освобождается до записи
     /// (отброшенное — в `dropped`, и когда запись затем не удалась); сбой записи — запись
-    /// выключается.
+    /// выключается. Приём закрыт — без предела (решение контроллера M9.1: срез — у нового
+    /// `serve`, его пересмотр каталога и соблюдёт предел).
     fn spool_lines(&mut self, stem: &str, lines: &[String], t: u64) {
         let now = Instant::now();
-        let done = self.spool.append(stem, lines, t, self.opts.spool_max);
+        let max = if self.handover() {
+            u64::MAX
+        } else {
+            self.opts.spool_max
+        };
+        let done = self.spool.append(stem, lines, t, max);
         self.note_trim(done.dropped, now);
         if let Some((e, lost)) = done.failed {
             self.disable(&e, lost);
@@ -1402,7 +1428,7 @@ impl Recorder {
         let mut sizes: Vec<usize> = Vec::new();
         let mut bad: Vec<u64> = Vec::new();
         let mut stopped = false;
-        let mut line = Vec::new();
+        let (mut line, mut first) = (Vec::new(), None);
         loop {
             line.clear();
             let n = match r.read_until(b'\n', &mut line) {
@@ -1415,6 +1441,7 @@ impl Recorder {
                     break;
                 }
             };
+            first.get_or_insert_with(|| line.clone());
             pos += n as u64;
             let Ok(s) = serde_json::from_slice::<SpoolStepIn>(trim_eol(&line)) else {
                 bad.push(pos);
@@ -1457,7 +1484,7 @@ impl Recorder {
                 &format!("спул {stem}: строк не разобрано — {lost}, отброшены"),
             );
         }
-        self.finish_file(stem, done);
+        self.finish_file(stem, done, &first.unwrap_or_default());
     }
 
     /// Пачка строк спула одной сессии — на сервер строки.
@@ -1492,7 +1519,7 @@ impl Recorder {
         let mut r = BufReader::new(file);
         let now = unix_now();
         let (mut done, mut old, mut bad) = (0u64, 0usize, 0usize);
-        let mut line = Vec::new();
+        let (mut line, mut first) = (Vec::new(), None);
         loop {
             line.clear();
             let n = match r.read_until(b'\n', &mut line) {
@@ -1501,6 +1528,7 @@ impl Recorder {
                 Ok(_) if !line.ends_with(b"\n") => break,
                 Ok(n) => n as u64,
             };
+            first.get_or_insert_with(|| line.clone());
             match serde_json::from_slice::<SpoolUsage>(trim_eol(&line)) {
                 Err(_) => bad += 1,
                 Ok(u) if now.saturating_sub(u.t) > USAGE_KEEP.as_secs() => {
@@ -1532,20 +1560,32 @@ impl Recorder {
                 ),
             );
         }
-        self.finish_file(USAGE_STEM, done);
+        self.finish_file(USAGE_STEM, done, &first.unwrap_or_default());
     }
 
-    /// Убрать досланное начало файла спула `stem` (`done` байт); сбой — строка в журнал, файл
-    /// прежний (повтор досланного сервер узнаёт: шаги — повторы, расход — по `batch_id`).
-    fn finish_file(&mut self, stem: &str, done: u64) {
+    /// Убрать досланное начало файла спула `stem` (`done` байт, первая строка — `first`); сбой —
+    /// строка в журнал, файл прежний (повтор досланного сервер узнаёт: шаги — повторы, расход —
+    /// по `batch_id`). Первая строка файла уже другая (начало убрал другой `serve`) — файл не
+    /// режется, размер — с диска (решение контроллера M9.1).
+    fn finish_file(&mut self, stem: &str, done: u64, first: &[u8]) {
         if done == 0 {
             return;
         }
-        if let Err(e) = self.spool.cut_head(stem, done) {
-            log(
+        match self.spool.cut_head(stem, done, first) {
+            Ok(true) => {}
+            Ok(false) => {
+                log(
+                    &self.paths,
+                    &format!("спул {stem}: начало файла уже убрано другим посредником — не режем"),
+                );
+                if !self.spool.adopt(stem) {
+                    self.spool.forget(stem);
+                }
+            }
+            Err(e) => log(
                 &self.paths,
                 &format!("спул {stem}: досланное не убрано ({:?})", e.kind()),
-            );
+            ),
         }
         self.sync_spool();
     }
@@ -2613,6 +2653,42 @@ mod tests {
         drop(tx);
         h.join().unwrap();
         assert_eq!(count(&stats.sent), 3);
+    }
+
+    /// Решение контроллера M9.1 (передача, §9.5): два потока записи на одном спуле — прежний
+    /// `serve` с закрытым приёмом и новый. Прежний ничего не отправляет и только дописывает спул
+    /// (готовые пачки, затем остаток при закрытии), новый пересматривает каталог, досылает и
+    /// срезает начало файла, пока прежний дописывает: каждый шаг дослан ровно раз и по порядку.
+    #[test]
+    fn handover_old_appends_new_resends() {
+        let home = tmp("proxy-record-handover");
+        let (url, seen) = stub(Arc::new(accept_all));
+        let opts = RecorderOpts {
+            rescan_every: Duration::from_millis(20),
+            flush_every: Duration::from_millis(20),
+            ..fast()
+        };
+        let (new_tx, new_h, new_stats, paths) = recorder_with(&home, &url, opts);
+        let (old_tx, old_h, old_stats, _) = recorder_with(&home, &url, opts);
+        old_stats.closed.store(true, Ordering::SeqCst);
+        const N: u64 = 60;
+        for seq in 1..=N {
+            old_tx.send(rec("sess-hand-fx", seq, "a")).unwrap();
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        drop(old_tx);
+        old_h.join().unwrap();
+        let steps_path = "/api/v1/sessions/sess-hand-fx/steps";
+        wait("все шаги досланы", || {
+            seqs(&posts(&seen, steps_path)).len() as u64 >= N
+        });
+        wait("спул пуст", || spool_files(&paths).is_empty());
+        drop(new_tx);
+        new_h.join().unwrap();
+        assert_eq!(seqs(&posts(&seen, steps_path)), (1..=N).collect::<Vec<_>>());
+        assert_eq!(count(&old_stats.sent), 0, "прежний serve не отправляет");
+        assert_eq!(count(&new_stats.sent), N);
+        assert_eq!(count(&new_stats.dropped) + count(&old_stats.dropped), 0);
     }
 
     /// §5.3: расход суммируется по (день, агент, модель, класс); сервер для домашнего каталога не

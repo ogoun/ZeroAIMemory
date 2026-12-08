@@ -14,11 +14,15 @@
 //! - Отброшенное считается в записях ([`line_records`]): у пачки расхода — её строки, у шага и
 //!   строки, которая не разбирается, — одна. Запись не удалась после того, как место уже
 //!   освобождено, — отброшенное всё равно в итоге ([`Appended`]).
-//! - **Пересмотр** (решение контроллера M9.1): замка на каталог нет (задачи 10–11), а прежний
-//!   `serve` при закрытии (§9.5 — до 10 мин после запуска нового) кладёт несобранное в спул.
+//! - **Пересмотр** (решение контроллера M9.1): замка на каталог нет, а прежний `serve` при
+//!   закрытии (§9.5 — до 10 мин после запуска нового) кладёт несобранное в спул.
 //!   [`Spool::rescan`] вносит в оглавление незнакомые файлы и берёт размер известных с диска,
 //!   забывает исчезнувшие; [`Spool::adopt`] — то же для одного файла. Хвост без `\n` здесь не
 //!   отрезается: его, возможно, ещё пишут.
+//! - **Передача** (решение контроллера M9.1, §9.5): прежний `serve` после закрытия приёма только
+//!   дописывает ([`super::record`]), срезает начало файлов лишь новый. [`Spool::cut_head`] режет,
+//!   только если первая строка файла — та, что прочитана перед досылкой; дописанное во время
+//!   среза переносится в новый файл.
 use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
@@ -33,6 +37,8 @@ use crate::cmd::hook::cache::private_options;
 
 /// Блок чтения конца файла при поиске последнего `\n`.
 const TAIL_BLOCK: usize = 8192;
+/// Повторов [`Spool::trim`], когда начало файла между чтением и срезом убрал другой `serve`.
+const TRIM_RACES: u32 = 3;
 
 /// Время строки спула.
 #[derive(Deserialize)]
@@ -338,23 +344,34 @@ impl Spool {
         }
     }
 
-    /// Убрать из файла `stem` первые `from` байт (целые строки): остаток — новым файлом рядом и
-    /// переименованием; всё — файл удаляется.
-    pub fn cut_head(&mut self, stem: &str, from: u64) -> std::io::Result<()> {
+    /// Убрать из файла `stem` первые `from` байт (целые строки), если первая строка файла — всё
+    /// ещё `first` (с `\n`): остаток — новым файлом рядом и переименованием; всё — файл удаляется.
+    /// Первая строка другая — файл не трогается, итог `Ok(false)` (решение контроллера M9.1:
+    /// начало уже убрал другой `serve`, повторный срез по устаревшему `from` удалил бы
+    /// недосланное).
+    ///
+    /// Строки, которые прежний `serve` дописывает во время среза (передача, §9.5), не теряются
+    /// **[решение исполнителя M9.1]**: прежний файл открыт до конца, дописанное после копии —
+    /// докопируется до переименования и дописывается в новый файл после него.
+    pub fn cut_head(&mut self, stem: &str, from: u64, first: &[u8]) -> std::io::Result<bool> {
         let path = self.path(stem);
-        let len = match std::fs::metadata(&path) {
-            Ok(m) => m.len(),
+        let mut src = match File::open(&path) {
+            Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 self.forget(stem);
-                return Ok(());
+                return Ok(true);
             }
             Err(e) => return Err(e),
         };
+        if !starts_with_line(&mut src, first)? {
+            return Ok(false);
+        }
+        let len = src.metadata()?.len();
         if from >= len {
             self.forget(stem);
             return match std::fs::remove_file(&path) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-                _ => Ok(()),
+                _ => Ok(true),
             };
         }
         let nanos = SystemTime::now()
@@ -364,59 +381,103 @@ impl Spool {
             .dir
             .join(format!(".{stem}.jsonl.{}.{nanos}.tmp", std::process::id()));
         let copied = (|| {
-            let mut src = File::open(&path)?;
             src.seek(SeekFrom::Start(from))?;
             let mut dst = private_options().open(&tmp)?;
-            std::io::copy(&mut src, &mut dst)?;
+            // дописанное за время копии — следом, пока файл растёт
+            while std::io::copy(&mut src, &mut dst)? > 0 {}
             dst.flush()
         })();
         let moved = copied.and_then(|()| zam_core::fsx::rename_over(&tmp, &path));
         if moved.is_err() {
             let _ = std::fs::remove_file(&tmp);
-            return moved;
+            return moved.map(|()| false);
         }
-        self.set(stem, len - from, first_line_t(&path));
-        Ok(())
+        // дописанное в прежний файл между последней копией и переименованием
+        let late = (|| -> std::io::Result<()> {
+            let mut rest = Vec::new();
+            src.read_to_end(&mut rest)?;
+            if !rest.is_empty() {
+                append_options().open(&path)?.write_all(&rest)?;
+            }
+            Ok(())
+        })();
+        drop(src);
+        let now = std::fs::metadata(&path).map_or(0, |m| m.len());
+        self.set(stem, now, first_line_t(&path));
+        late.map(|()| true)
     }
 
     /// Сверх `max` байт — старейшие строки (файлы по времени первой строки); итог — число
     /// отброшенных записей ([`line_records`]).
     pub fn trim(&mut self, max: u64) -> u64 {
-        let mut dropped = 0;
+        let (mut dropped, mut raced) = (0, 0);
         while self.total > max {
             let Some(stem) = self.by_age().into_iter().next() else {
                 break;
             };
             let need = self.total - max;
             let path = self.path(&stem);
-            let head = (|| -> std::io::Result<(u64, u64)> {
+            let head = (|| -> std::io::Result<(u64, u64, Vec<u8>)> {
                 let mut r = BufReader::new(File::open(&path)?);
                 let (mut cut, mut records) = (0u64, 0u64);
-                let mut line = Vec::new();
+                let (mut line, mut first) = (Vec::new(), None);
                 while cut < need {
                     line.clear();
                     let n = r.read_until(b'\n', &mut line)?;
                     if n == 0 {
                         break;
                     }
+                    first.get_or_insert_with(|| line.clone());
                     cut += n as u64;
                     records += line_records(&line);
                 }
-                Ok((cut, records))
+                Ok((cut, records, first.unwrap_or_default()))
             })();
-            match head {
-                Ok((cut, records)) if self.cut_head(&stem, cut).is_ok() => dropped += records,
+            let cut = head.and_then(|(cut, records, first)| {
+                self.cut_head(&stem, cut, &first)
+                    .map(|done| (done, records))
+            });
+            match cut {
+                Ok((true, records)) => dropped += records,
+                // начало файла между чтением и срезом убрал другой `serve`: размер — с диска, и
+                // заново; повторяется — дальше не режем (цикл не крутится на месте)
+                Ok((false, _)) => {
+                    raced += 1;
+                    if raced > TRIM_RACES {
+                        break;
+                    }
+                    if !self.adopt(&stem) {
+                        self.forget(&stem);
+                    }
+                }
                 // файл не читается или не переписывается — удаляется целиком (оглавление в любом
                 // случае его забывает: цикл не крутится на месте)
-                other => {
+                Err(_) => {
                     let _ = std::fs::remove_file(&path);
                     self.forget(&stem);
-                    dropped += other.map_or(1, |(_, r)| r.max(1));
+                    dropped += 1;
                 }
             }
         }
         dropped
     }
+}
+
+/// Файл `f` (с начала) начинается строкой `first` (с `\n`); `first` пуст — да.
+fn starts_with_line(f: &mut File, first: &[u8]) -> std::io::Result<bool> {
+    if first.is_empty() {
+        return Ok(true);
+    }
+    f.seek(SeekFrom::Start(0))?;
+    let mut head = vec![0u8; first.len()];
+    let mut got = 0;
+    while got < head.len() {
+        match f.read(&mut head[got..])? {
+            0 => return Ok(false),
+            n => got += n,
+        }
+    }
+    Ok(head == first)
 }
 
 #[cfg(test)]
@@ -606,5 +667,40 @@ mod tests {
                 .all(|l| serde_json::from_str::<Value>(l).is_ok()),
             "{text}"
         );
+    }
+
+    /// Решение контроллера M9.1 (передача, два `serve` на одном спуле): оба прочитали начало
+    /// файла и дослали его; первый срез убирает его, второй по устаревшему `from` не режет —
+    /// строки, дописанные прежним `serve` после чтения, целы.
+    #[test]
+    fn spool_cut_head_checks_first_line() {
+        let home = tmp("proxy-spool-cut-race");
+        let dir = home.join("spool");
+        let mut new_serve = Spool::open(dir.clone());
+        new_serve
+            .append("aaaa", &[line(1, 0), line(1, 1), line(1, 2)], 1, u64::MAX)
+            .unwrap();
+        let mut other = Spool::open(dir.clone());
+        let first = format!("{}\n", line(1, 0));
+        let done = 2 * first.len() as u64;
+        // прежний `serve` дописывает (без предела и среза)
+        other.append("aaaa", &[line(2, 3)], 2, u64::MAX).unwrap();
+        assert!(new_serve.cut_head("aaaa", done, first.as_bytes()).unwrap());
+        let left = format!("{}\n{}\n", line(1, 2), line(2, 3));
+        let path = dir.join("aaaa.jsonl");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), left);
+        assert_eq!(new_serve.total, left.len() as u64);
+        // повторный срез с тем же устаревшим началом — без действия
+        assert!(!other.cut_head("aaaa", done, first.as_bytes()).unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), left);
+        // срез всего файла по его настоящей первой строке — файл удалён
+        let now_first = format!("{}\n", line(1, 2));
+        assert!(
+            new_serve
+                .cut_head("aaaa", left.len() as u64, now_first.as_bytes())
+                .unwrap()
+        );
+        assert!(!path.exists());
+        assert!(new_serve.is_empty());
     }
 }

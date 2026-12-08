@@ -27,12 +27,15 @@
 //!   обновление с сервера заказывается и идёт в своём потоке. Новый режим выбирает лишь запрос,
 //!   который открывает ход ([`mode_at_turn`]); посреди хода и у субагентов — режим сессии. Режим
 //!   вне [`zam_core::proxy::AVAILABLE`] — «Обычный» и одна строка в журнал на сессию.
+//! - **Передача** (решение контроллера M9.1, §9.5): приём закрыт (`closed`, его ставит
+//!   [`super::listen`]) — задания из очереди разбираются, но состояние сессий на диск не пишется:
+//!   его ведёт новый `serve`.
 //! - Сбой разбора одного задания (паника) не останавливает поток: строка в журнал, дальше.
 //! - Получатель итогов — [`super::record::sink`]: строка формы шага ([`step_line`]: номер,
 //!   класс, статус, признаки, без текстов) в `proxy.log` и запись шага или расхода на сервер.
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 
 use serde_json::Value;
@@ -144,12 +147,14 @@ impl PipelineTx {
 }
 
 /// Запустить поток разбора (модуль): режимы проекта — от `modes` (у каждого запроса, новый
-/// режим — на границе хода), итоги — получателю `sink`. Поток завершается, когда очередь закрыта
-/// (все [`PipelineTx`] удалены) и разобрана.
+/// режим — на границе хода), итоги — получателю `sink`; `closed` — приём закрыт (состояние
+/// сессий больше не пишется). Поток завершается, когда очередь закрыта (все [`PipelineTx`]
+/// удалены) и разобрана.
 pub fn spawn_pipeline(
     paths: ProxyPaths,
     mut modes: ModesFn,
     mut sink: Box<dyn FnMut(PipelineOut) + Send>,
+    closed: Arc<AtomicBool>,
 ) -> PipelineTx {
     let (tx, rx) = sync_channel(QUEUE_JOBS);
     let queued = Arc::new(AtomicUsize::new(0));
@@ -157,7 +162,7 @@ pub fn spawn_pipeline(
     let p = paths.clone();
     let spawned = std::thread::Builder::new()
         .name("zam-proxy-pipeline".into())
-        .spawn(move || run(&p, &rx, &q, &mut *modes, &mut *sink));
+        .spawn(move || run(&p, &rx, &q, &mut *modes, &mut *sink, &closed));
     if let Err(e) = spawned {
         // очередь без потока: задания отбрасываются в `send` со строкой в журнал
         log(&paths, &format!("поток разбора не запущен: {e}"));
@@ -178,11 +183,13 @@ fn run(
     queued: &AtomicUsize,
     modes: &mut dyn FnMut(&ReqInfo) -> ProjectModes,
     sink: &mut dyn FnMut(PipelineOut),
+    closed: &AtomicBool,
 ) {
     for job in rx {
         queued.fetch_sub(job.body.len(), Ordering::SeqCst);
+        let keep = !closed.load(Ordering::SeqCst);
         let done = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            process(paths, job, &mut *modes, &mut *sink)
+            process(paths, job, &mut *modes, &mut *sink, keep)
         }));
         if done.is_err() {
             log(paths, "разбор шага упал: шаг пропущен");
@@ -231,12 +238,13 @@ fn advance(
 
 /// Разбор задания (модуль): тело, сведения, состояние сессии, режим на границе хода (режимы
 /// проекта — от `modes` у каждого запроса, новый режим — только у запроса, который открывает
-/// ход), шаг — получателю.
+/// ход), шаг — получателю; `save` — записать состояние сессии на диск.
 fn process(
     paths: &ProxyPaths,
     job: Job,
     modes: &mut dyn FnMut(&ReqInfo) -> ProjectModes,
     sink: &mut dyn FnMut(PipelineOut),
+    save: bool,
 ) {
     let Job {
         agent,
@@ -275,7 +283,8 @@ fn process(
     let mut step = advance(&mut st, &info, body, &tap, &started_at, ms);
     step.partial |= json.is_none();
     drop(json);
-    if let Some(h) = &session_hex
+    // [решение контроллера M9.1] приём закрыт — состояние сессии ведёт новый `serve`
+    if let Some(h) = session_hex.as_ref().filter(|_| save)
         && let Err(e) = st.save(paths, h)
     {
         log(
@@ -653,6 +662,7 @@ mod tests {
             paths.clone(),
             Box::new(|_: &ReqInfo| ProjectModes::default()),
             Box::new(move |out: PipelineOut| g.lock().unwrap().push(out)),
+            Arc::new(AtomicBool::new(false)),
         );
         let body = json!({"model": "gpt-x", "input": [
             {"type": "message", "role": "user",
