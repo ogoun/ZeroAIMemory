@@ -11,15 +11,16 @@
 //!   `cache_creation_input_tokens` считается записью на 5 мин (срок кэша по умолчанию)
 //!   **[решение исполнителя M9.1]**; `output_tokens`; рассуждений отдельно нет — 0. Числа
 //!   `message_delta` накопительные: поле, которое есть, заменяет прежнее.
-//! - Текст — блоки `text` подряд, без разделителя (так их показывает клиент); `thinking`,
-//!   `server_tool_use` и прочие блоки не записываются.
+//! - Текст — блоки `text` подряд, без разделителя (так их показывает клиент), не длиннее
+//!   [`super::TEXT_MAX`] на все блоки вместе (поправка 2026-12-08): дальше дельты текста
+//!   пропускаются; `thinking`, `server_tool_use` и прочие блоки не записываются.
 use std::collections::BTreeMap;
 
 use serde_json::Value;
 use zam_core::proxy::Usage;
 
 use super::{
-    Malformed, Parsed, SseEvent, ToolCallOut, event_json, non_empty, num, num_opt, str_at,
+    Malformed, Parsed, SseEvent, TextCap, ToolCallOut, event_json, non_empty, num, num_opt, str_at,
 };
 
 /// Блок ответа.
@@ -37,11 +38,15 @@ enum Block {
     Other,
 }
 
-/// Блок по `content_block` (поток) или элементу `content` (JSON).
-fn block(b: &Value) -> Block {
+/// Блок по `content_block` (поток) или элементу `content` (JSON); текст блока — в счёт `cap`.
+fn block(b: &Value, cap: &mut TextCap) -> Block {
     let s = |k: &str| str_at(b, k).unwrap_or("").to_string();
     match str_at(b, "/type") {
-        Some("text") => Block::Text(s("/text")),
+        Some("text") => {
+            let mut t = String::new();
+            cap.push(&mut t, str_at(b, "/text").unwrap_or(""));
+            Block::Text(t)
+        }
         Some("tool_use") => Block::Tool {
             id: s("/id"),
             name: s("/name"),
@@ -57,6 +62,8 @@ fn block(b: &Value) -> Block {
 pub(super) struct Anthropic {
     /// Блоки по `index`.
     blocks: BTreeMap<u64, Block>,
+    /// Счёт текста всех блоков `text`: итог — их сумма.
+    cap: TextCap,
     usage: Usage,
     /// Запись в кэш уже пришла с разбивкой 5 мин / 1 ч.
     split_seen: bool,
@@ -76,7 +83,7 @@ impl Anthropic {
             }
             "content_block_start" => {
                 if let (Some(i), Some(b)) = (num_opt(&v, "/index"), v.get("content_block")) {
-                    self.blocks.insert(i, block(b));
+                    self.blocks.insert(i, block(b, &mut self.cap));
                 }
             }
             "content_block_delta" => {
@@ -85,7 +92,7 @@ impl Anthropic {
                 };
                 match (self.blocks.get_mut(&i), str_at(d, "/type")) {
                     (Some(Block::Text(t)), Some("text_delta")) => {
-                        t.push_str(str_at(d, "/text").unwrap_or(""));
+                        self.cap.push(t, str_at(d, "/text").unwrap_or(""));
                     }
                     (Some(Block::Tool { args, .. }), Some("input_json_delta")) => {
                         args.push_str(str_at(d, "/partial_json").unwrap_or(""));
@@ -114,7 +121,7 @@ impl Anthropic {
         }
         let content = v.get("content").and_then(Value::as_array);
         for (i, b) in (0u64..).zip(content.into_iter().flatten()) {
-            let mut b = block(b);
+            let mut b = block(b, &mut self.cap);
             if let Block::Tool { args, input, .. } = &mut b {
                 *args = std::mem::take(input);
             }
@@ -186,9 +193,12 @@ impl Anthropic {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{SSE, feed};
+    use super::super::{SSE, feed, long_text_pieces};
     use crate::cmd::hook::Agent;
+    use crate::cmd::hook::snapshot::MASK_MARGIN;
+    use serde_json::{Value, json};
     use zam_core::proxy::Usage;
+    use zam_core::proxy::limits::ANSWER_MAX;
 
     const FINAL: &str = include_str!("../../../../tests/fixtures/proxy/anthropic_sse_final.txt");
     const TOOL: &str = include_str!("../../../../tests/fixtures/proxy/anthropic_sse_tool.txt");
@@ -235,5 +245,78 @@ mod tests {
         let r = feed(Agent::Claude, SSE, &TOOL.as_bytes()[..cut], 64, true);
         assert!(r.partial);
         assert_eq!(r.calls[0].args, "{\"path\":\"a.rs\"}");
+    }
+
+    /// §7.4, поправка 2026-12-08 (i:01M9B3B7BMEQHB2TWPZSPPYNYS): текст копится только до головы
+    /// шага `ANSWER_MAX + MASK_MARGIN` на сумму двух блоков `text` (каждый меньше предела), обрезка
+    /// — посреди двухбайтового символа по его границе, дальше дельты текста пропускаются; итог —
+    /// начало полного текста, не `partial`; расход, причина и вызов после длинного текста с
+    /// аргументами целиком (длиннее предела) — на месте. То же у ответа JSON.
+    #[test]
+    fn anthropic_text_capped_at_answer_head() {
+        let cap = ANSWER_MAX + MASK_MARGIN;
+        let pieces = long_text_pieces(cap);
+        let full = pieces.concat();
+        assert!(full.len() > cap + 4096 && !full.is_char_boundary(cap));
+        let ev = |v: Value| format!("event: {}\ndata: {v}\n\n", v["type"].as_str().unwrap());
+        let mut body = ev(json!({"type": "message_start", "message": {"usage": {
+            "input_tokens": 12, "cache_read_input_tokens": 3400, "output_tokens": 1}}}));
+        let half = pieces.len() / 2;
+        for (i, part) in [(0, &pieces[..half]), (1, &pieces[half..])] {
+            let start = json!({"type": "text", "text": ""});
+            body += &ev(json!({"type": "content_block_start", "index": i, "content_block": start}));
+            for t in part {
+                let d = json!({"type": "text_delta", "text": t});
+                body += &ev(json!({"type": "content_block_delta", "index": i, "delta": d}));
+            }
+            body += &ev(json!({"type": "content_block_stop", "index": i}));
+        }
+        let args = json!({"path": "a.rs", "content": "y".repeat(cap)}).to_string();
+        let tool = json!({"type": "tool_use", "id": "toolu_fx_9", "name": "Write", "input": {}});
+        body += &ev(json!({"type": "content_block_start", "index": 2, "content_block": tool}));
+        for p in args.as_bytes().chunks(1000) {
+            let d = json!({"type": "input_json_delta",
+                "partial_json": std::str::from_utf8(p).unwrap()});
+            body += &ev(json!({"type": "content_block_delta", "index": 2, "delta": d}));
+        }
+        body += &ev(json!({"type": "content_block_stop", "index": 2}));
+        body += &ev(
+            json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"},
+            "usage": {"output_tokens": 9000}}),
+        );
+        body += &ev(json!({"type": "message_stop"}));
+        for piece in [body.len(), 4096, 7] {
+            let r = feed(Agent::Claude, SSE, body.as_bytes(), piece, true);
+            // `String` — всегда валидный UTF-8: срез посреди символа упал бы паникой
+            let text = r.text.as_deref().unwrap();
+            assert!(text.len() <= cap && full.starts_with(text), "{piece}");
+            assert_eq!(text.len(), cap - 1, "{piece}");
+            assert!(!r.partial, "{piece}");
+            assert_eq!(r.stop.as_deref(), Some("tool_use"));
+            let u = &r.usage;
+            assert_eq!((u.input_fresh, u.cache_read, u.output), (12, 3400, 9000));
+            assert_eq!(r.calls.len(), 1, "{piece}");
+            let c = &r.calls[0];
+            assert_eq!((c.id.as_str(), c.name.as_str()), ("toolu_fx_9", "Write"));
+            assert_eq!(c.args, args, "{piece}");
+        }
+        let input: Value = serde_json::from_str(&args).unwrap();
+        let j = json!({"content": [
+            {"type": "text", "text": pieces[..half].concat()},
+            {"type": "text", "text": pieces[half..].concat()},
+            {"type": "tool_use", "id": "toolu_fx_9", "name": "Write", "input": input}],
+            "stop_reason": "tool_use", "usage": {"input_tokens": 12, "output_tokens": 9000}});
+        let headers = [("content-type", "application/json")];
+        let r = feed(
+            Agent::Claude,
+            &headers,
+            j.to_string().as_bytes(),
+            4096,
+            true,
+        );
+        let text = r.text.as_deref().unwrap();
+        assert!(text.len() == cap - 1 && full.starts_with(text) && !r.partial);
+        let got: Value = serde_json::from_str(&r.calls[0].args).unwrap();
+        assert_eq!(got, input);
     }
 }

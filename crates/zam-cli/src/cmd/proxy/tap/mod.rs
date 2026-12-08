@@ -18,6 +18,9 @@
 //!   После ошибки разбора куски пропускаются; разобранное до неё остаётся в итоге.
 //! - **Квота** — [`quota`], по заголовкам ответа. Рассуждения модели (`thinking`, `reasoning`,
 //!   `reasoning_content`) не записываются.
+//! - **Текст ответа** Anthropic и Chat копится только до головы шага [`TEXT_MAX`] (поправка
+//!   2026-12-08): дальше куски текста пропускаются, это не `partial`. Аргументы вызовов — целиком.
+//!   Событие Responses держится целиком в пределах `max_copy`.
 mod anthropic;
 mod chat;
 pub mod quota;
@@ -25,6 +28,7 @@ mod responses;
 pub mod sse;
 
 use serde_json::Value;
+use zam_core::proxy::limits::ANSWER_MAX;
 use zam_core::proxy::{Quota, Usage};
 
 use self::quota::quota_from_headers;
@@ -32,9 +36,38 @@ use self::sse::{SseEvent, SseParser};
 use super::decode;
 use super::upstream::Tap;
 use crate::cmd::hook::Agent;
+use crate::cmd::hook::snapshot::MASK_MARGIN;
 
 /// Предел копии ответа для разбора (сжатой и распакованной), байт (§7.4).
 pub const COPY_MAX: usize = 32 * 1024 * 1024;
+
+/// Предел текста ответа в разборе Anthropic и Chat, байт: шаг берёт только голову
+/// `ANSWER_MAX + MASK_MARGIN` (`step::masked`), дальше текст не копится — память разбора не
+/// растёт с длиной ответа (§7.4, поправка 2026-12-08, i:01M9B3B7BMEQHB2TWPZSPPYNYS).
+const TEXT_MAX: usize = ANSWER_MAX + MASK_MARGIN;
+
+/// Счёт текста ответа до [`TEXT_MAX`] байт — один на все блоки текста ответа.
+#[derive(Debug, Default)]
+struct TextCap {
+    /// Байт текста принято; после обрезки — [`TEXT_MAX`].
+    used: usize,
+}
+
+impl TextCap {
+    /// Дописать `add` к `dst`, пока весь текст не больше [`TEXT_MAX`]: кусок сверх предела
+    /// режется по границе символа UTF-8, после обрезки не дописывается ничего — итог остаётся
+    /// началом полного текста (тем же, что `step::masked` взял бы из полного).
+    fn push(&mut self, dst: &mut String, add: &str) {
+        let room = TEXT_MAX - self.used;
+        if add.len() <= room {
+            dst.push_str(add);
+            self.used += add.len();
+        } else {
+            dst.push_str(&add[..add.floor_char_boundary(room)]);
+            self.used = TEXT_MAX;
+        }
+    }
+}
 
 /// Вызов инструмента из ответа модели: id вызова, имя, аргументы как пришли (JSON или текст).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -378,6 +411,20 @@ fn feed(
     }
     tap.end(complete);
     tap.finish()
+}
+
+/// Куски текста ответа суммарно больше `cap` на несколько КиБ: «x», затем кириллица (2 байта на
+/// символ) — граница `cap` приходится посреди символа. Сразу за куском с границей — «.» (1 байт):
+/// дописанная после обрезки, она сделала бы текст не началом полного.
+#[cfg(test)]
+fn long_text_pieces(cap: usize) -> Vec<String> {
+    let mut pieces = vec!["x".to_string()];
+    while pieces.iter().map(String::len).sum::<usize>() < cap {
+        pieces.push("ж".repeat(512));
+    }
+    pieces.push(".".to_string());
+    pieces.extend((0..4).map(|_| "щ".repeat(512)));
+    pieces
 }
 
 #[cfg(test)]
