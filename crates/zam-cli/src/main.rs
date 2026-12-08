@@ -515,6 +515,22 @@ enum Cmd {
         #[command(subcommand)]
         cmd: cmd::proxy::ProxyCmd,
     },
+    /// Расход моделей агентов через посредник памяти: запросы, ошибки, токены по дням, моделям,
+    /// решениям или сессиям (сервер с признаком memory_proxy)
+    Usage {
+        /// Только этот агент: claude-code (claude), codex, kimi-code (kimi)
+        #[arg(long)]
+        agent: Option<String>,
+        /// Окно в днях по сегодня (UTC) включительно, 1..=3660
+        #[arg(long, default_value_t = cmd::usage::DAYS_DEFAULT,
+              value_parser = clap::value_parser!(u32).range(1..=cmd::usage::DAYS_MAX))]
+        days: u32,
+        /// Группировка строк
+        #[arg(long, value_enum, default_value_t = cmd::usage::UsageBy::Day)]
+        by: cmd::usage::UsageBy,
+        #[command(flatten)]
+        common: Common,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2145,6 +2161,8 @@ fn main() -> ExitCode {
 /// Команда человека (M9.1 §9.4, решение контроллера M9.1): перед ней — аварийный возврат
 /// посредника памяти. Служебные запуски — без него: хуки (своя проверка), `zam mcp`, `zam proxy
 /// serve` и `zam proxy run`, фоновые режимы (`--background`) — их stderr человек не видит.
+/// `zam status` и `zam proxy status` состояние только показывают, возврат не делают (решение
+/// контроллера M9.1, задача 11).
 fn human_command(c: &Cmd) -> bool {
     use cmd::code::CodeCmd;
     use cmd::proxy::ProxyCmd;
@@ -2163,8 +2181,9 @@ fn human_command(c: &Cmd) -> bool {
                 }
             }
             | Cmd::Proxy {
-                cmd: ProxyCmd::Serve { .. } | ProxyCmd::Run { .. }
+                cmd: ProxyCmd::Serve { .. } | ProxyCmd::Run { .. } | ProxyCmd::Status { .. }
             }
+            | Cmd::Status { .. }
     )
 }
 
@@ -2593,6 +2612,12 @@ fn dispatch(c: Cmd) -> Result<(), CliError> {
         } => cmd::hook::cache::sync(&cmd::connect(&common)?),
         Cmd::Code { cmd } => cmd::code::run(cmd),
         Cmd::Proxy { cmd } => cmd::proxy::run(cmd),
+        Cmd::Usage {
+            agent,
+            days,
+            by,
+            common,
+        } => cmd::usage::run(&cmd::connect(&common)?, agent.as_deref(), days, by),
         Cmd::Refs {
             cmd:
                 RefsCmd::Check {

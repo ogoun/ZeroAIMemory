@@ -17,7 +17,8 @@
 //!   контекста проекта (смена на границе хода) и `zam proxy mode`.
 //! - [`supervise`] — надзиратель `zam proxy run` (перезапуск `serve`, проверка `/_zam/health`,
 //!   аварийный возврат по `failed.json`), запуск хуками и включением, остановка, передача после
-//!   `zam update`; [`autostart`] — автозапуск надзирателя при входе в систему (§9).
+//!   `zam update`; [`autostart`] — автозапуск надзирателя при входе в систему (§9); [`manage`] —
+//!   `zam proxy status|stop|restart` и строка посредника в `zam status`.
 //! - Посредник работает на потоках, без tokio: холодный старт остальных команд `zam` не меняется.
 //! - Порт — `[proxy] port` в `~/.zeroaimemory/config.toml` ([`crate::locate::home_proxy_port`],
 //!   7811), флаг `--port` сильнее.
@@ -27,13 +28,26 @@
 //!   аварийный возврат (`serve` не поднялся 5 раз за 2 мин, `failed.json`). `zam proxy mode` —
 //!   коды команд сервера; 3 — менять режим только в WebUI (с подсказкой). `zam proxy
 //!   enable|disable`: 1 — агент не найден, файл настроек не читается или не проходит проверку
-//!   (прокси Codex без петли в `NO_PROXY`), `disable` не вернул файл какого-то агента. Остальные
-//!   подкоманды появятся в следующих задачах M9.1, пока — код 6 «ещё не реализовано».
+//!   (прокси Codex без петли в `NO_PROXY`), `disable` не вернул файл какого-то агента. `zam proxy
+//!   status`: 2 — посредник не запущен, выключен или не ответил. `zam proxy stop`: 0 —
+//!   остановлен или не был запущен; 1 — какой-то процесс не остановлен (предупреждение).
+//!   `zam proxy restart`: 2 — надзирателя нет (подсказка `zam proxy run`), `serve` не работает,
+//!   не принял `/_zam/drain` или новый не ответил за 5 с; 1 — процесс не опознан, ключ не читается.
 //! - `zam proxy enable` после включения снимает аварийную отметку, ставит автозапуск и поднимает
 //!   надзирателя (ждёт ответа до 2 с); `zam proxy disable`, когда включённых агентов не осталось,
 //!   снимает автозапуск и останавливает надзирателя и `serve` (решение контроллера M9.1).
+//! - `zam proxy status` ([`manage::status`], задача 11, §9) — `run.json` и `GET /_zam/status`
+//!   своего `serve`, включённые агенты, автозапуск и аварийное состояние ([`manage::Local`]:
+//!   `failed.json` — причина, `auto_disabled` агентов — «переключён на прямой путь»; решение
+//!   контроллера M9.1). `--json` — устойчивый контракт для скриптов (`docs/cli-reference.md`).
+//!   `zam status` — строка [`manage::Local::line`] и те же аварийные строки, без сети к
+//!   посреднику.
+//! - `zam proxy stop` — [`supervise::stop_running`] (решение контроллера M9.1: без своей копии
+//!   логики); `zam proxy restart` — `POST /_zam/drain` с ключом управления, новый `serve` поднимает
+//!   надзиратель (решение контроллера M9.1).
 //! - Аварийный возврат (§9.4, [`emergency_note`]) — перед командой человека, не служебным
-//!   запуском (решение контроллера M9.1).
+//!   запуском (решение контроллера M9.1); `zam status` и `zam proxy status` его не делают — только
+//!   показывают состояние (решение контроллера M9.1).
 pub mod agents;
 pub mod agents_file;
 pub mod autostart;
@@ -44,6 +58,7 @@ pub mod history;
 pub mod http;
 pub mod listen;
 pub mod log;
+pub mod manage;
 pub mod net;
 pub mod paths;
 pub mod pipeline;
@@ -160,10 +175,9 @@ pub fn run(c: ProxyCmd) -> Result<(), CliError> {
         ProxyCmd::Enable { agent } => enable(agent),
         ProxyCmd::Disable { agent } => disable(agent),
         ProxyCmd::Run { background } => supervise::run_supervisor(&home_dir(), background),
-        // подкоманды следующей задачи M9.1 (11 — stop, restart, status)
-        ProxyCmd::Stop | ProxyCmd::Restart | ProxyCmd::Status { .. } => {
-            Err(CliError::input("ещё не реализовано"))
-        }
+        ProxyCmd::Status { json } => manage::status(&home_dir(), json),
+        ProxyCmd::Stop => manage::stop(&home_dir()),
+        ProxyCmd::Restart => manage::restart(&home_dir()),
     }
 }
 

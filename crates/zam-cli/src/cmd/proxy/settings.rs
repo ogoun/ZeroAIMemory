@@ -374,7 +374,7 @@ pub(crate) fn intercept(
 
 /// Имя агента посредника по аргументу `zam proxy mode`: полные имена ([`AGENTS`]) и короткие
 /// `claude`, `kimi` — как у `zam proxy enable` **[решение исполнителя M9.1]**.
-fn agent_arg(a: &str) -> Result<&'static str, CliError> {
+pub(crate) fn agent_arg(a: &str) -> Result<&'static str, CliError> {
     let a = a.trim().to_ascii_lowercase();
     let full = match a.as_str() {
         "claude" => "claude-code",

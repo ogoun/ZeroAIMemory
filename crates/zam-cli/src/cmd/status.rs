@@ -15,11 +15,16 @@
 //! `client {version, update_available}`), на платформе без выпусков — «— доступна Y: обновите
 //! вручную» (как итог `zam update` там); сервер не ответил на `/health` — только версия клиента
 //! (текстом, перед причиной в stderr). M8.10 §11, D48: имя машины для `X-Zam-Machine` — один раз за
-//! команду ([`Http`]).
+//! команду ([`Http`]). M9.1 (задача 11): строка «Посредник памяти: работает (агенты: …) | не
+//! запущен | выключен» и строки аварийного состояния посредника — по файлам
+//! `~/.zeroaimemory/proxy/`, без сети ([`crate::cmd::proxy::manage::Local`]); в JSON — объект
+//! `proxy`. Аварийный возврат `zam status` не делает — только показывает (решение контроллера
+//! M9.1); строки печатаются и когда сервер не ответил.
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
+use super::proxy::manage::Local;
 use super::{home_dir, missing_token, unbound_token_note, zam_env};
 use crate::client::{EXIT_CONFIG, EXIT_TOKEN, EXIT_UNREACHABLE, Timeouts, agent};
 use crate::locate::{self, Flags, Found};
@@ -347,8 +352,8 @@ fn client_line(client: &str, update: Option<&str>, platform: &str) -> String {
     }
 }
 
-/// Сервер не ответил на `/health`: текстом — только версия клиента (версия сервера неизвестна);
-/// у `--json` вывода нет, как раньше.
+/// Сервер не ответил на `/health`: текстом — только версия клиента (версия сервера неизвестна)
+/// и посредник памяти (он локальный); у `--json` вывода нет, как раньше.
 fn offline_client_line(as_json: bool) {
     if !as_json {
         println!(
@@ -359,6 +364,15 @@ fn offline_client_line(as_json: bool) {
                 zam_core::version::PLATFORM
             )
         );
+        print_proxy(&Local::read(&home_dir()));
+    }
+}
+
+/// Строка посредника памяти и строки его аварийного состояния (M9.1, задача 11).
+fn print_proxy(p: &Local) {
+    println!("{}", p.line());
+    for a in p.alarms() {
+        println!("{a}");
     }
 }
 
@@ -396,6 +410,8 @@ struct Report {
     hooks: Option<super::hook::stat::Summary>,
     /// Встроенная память используемых в проекте агентов (M8.7 §7.1): название и состояние.
     agent_memory: Vec<(&'static str, super::agent_memory::State)>,
+    /// Посредник памяти по файлам (M9.1, задача 11).
+    proxy: Local,
 }
 
 impl Report {
@@ -426,6 +442,7 @@ impl Report {
             block: None,
             hooks: None,
             agent_memory: Vec::new(),
+            proxy: Local::read(&home_dir()),
         }
     }
 
@@ -478,6 +495,7 @@ impl Report {
                     "state": s.code(),
                     "text": s.line(),
                 })).collect::<Vec<_>>(),
+                "proxy": self.proxy.json(),
                 "error": problem,
             });
             println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
@@ -543,6 +561,7 @@ impl Report {
         for (a, s) in &self.agent_memory {
             println!("Встроенная память {a}: {}", s.line());
         }
+        print_proxy(&self.proxy);
         if let Some(p) = problem {
             eprintln!("{p}");
         }

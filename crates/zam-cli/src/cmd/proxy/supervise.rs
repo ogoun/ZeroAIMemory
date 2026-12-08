@@ -58,8 +58,10 @@
 //! - **Остановка** ([`stop_running`], общая с `zam proxy stop`): надзиратель по pid из `run.json`
 //!   завершается (иначе после `drained` он поднял бы новый `serve`), затем `serve` закрывает
 //!   приём по `/_zam/drain` и выходит сам, дообслужив потоки. Процесс уже вышел (служба systemd
-//!   остановлена `disable --now`) — остановлен, без предупреждения. Процесс не опознан
-//!   ([`Owned::Foreign`]) — не трогается, человеку — предупреждение со ссылкой на журнал.
+//!   остановлена `disable --now`) или pid точно у другого процесса ([`Owned::Foreign`]) —
+//!   остановлен, без предупреждения (строка в журнал). Сверить нельзя ([`Owned::Unverified`]) —
+//!   не трогается, человеку — предупреждение со ссылкой на журнал (решение контроллера M9.1,
+//!   рецензия задачи 10). Без предупреждений — `run.json` снимается.
 //! - **Свой процесс** ([`own`], решение контроллера M9.1): pid в `run.json` устаревает (надзиратель
 //!   погиб с job агента, перезагрузка) и может достаться `zam mcp`, хуку или `zam update`. Процесс
 //!   из `run.json` трогается (завершение, `/_zam/drain`, приём под надзор) только при совпадении:
@@ -68,9 +70,12 @@
 //!   переименован), время создания — записанное в `run.json` ([`procs::StartMark::same`]): на
 //!   Linux — тики от загрузки (`*_start_ticks`, точное равенство в той же загрузке — метка `host`;
 //!   перевод часов сдвигает `btime` и мс, тики — нет), иначе мс (`*_created`, допуск
-//!   [`CREATED_SLACK_MS`]); тики только у одной стороны — не свой. Без записи вовсе (прежний
-//!   `run.json`, ОС без тиков) — по `started_at`: надзиратель создан не позже, `serve` — не раньше
-//!   чем за [`READY_WAIT`] до него. Не совпало — процесс не трогается, одна строка в журнал.
+//!   [`CREATED_SLACK_MS`]). Без записи вовсе (прежний `run.json`, ОС без тиков) — по
+//!   `started_at`: надзиратель создан не позже, `serve` — не раньше чем за [`READY_WAIT`] до него.
+//!   Не совпало (другое имя, время, загрузка — [`Owned::Foreign`]) или сверить нельзя (тики только
+//!   у одной стороны, имя или время не читаются — [`Owned::Unverified`]) — процесс не трогается,
+//!   одна строка в журнал. Приём под надзор пишет в `run.json` pid и время создания надзирателя с
+//!   нынешней меткой загрузки (`host`).
 //! - **Тесты** (отладочная сборка и фича `test-hooks`): `ZAM_TEST_PROXY_FAST=1` делит паузы и
 //!   срок проверки на 20 ([`FAST_DIV`]); срок `ready` и окно неудач — нет (решение контроллера
 //!   M9.1: пять неудач под нагрузкой не всегда укладываются в 6 с). `ZAM_TEST_PROXY_RUN=0` — хуки
@@ -258,8 +263,13 @@ pub enum Owned {
     Own,
     /// Живого процесса с этим pid нет.
     Gone,
-    /// pid у другого процесса или сверить нельзя — не трогать; причина — для журнала.
+    /// pid точно у другого процесса — другое имя, другое время создания, запись другой загрузки:
+    /// свой процесс вышел, как при [`Owned::Gone`]. Не трогать; причина — для журнала.
     Foreign(String),
+    /// Сверить нельзя — тики запуска только у одной стороны, имя или время создания не
+    /// читаются: процесс может быть своим. Не трогать; причина — для журнала, человеку —
+    /// предупреждение (решение контроллера M9.1, рецензия задачи 10).
+    Unverified(String),
 }
 
 /// Запись `run.json` о процессе для сверки ([`judge`]).
@@ -276,16 +286,17 @@ struct Recorded {
 /// Сверка процесса `p` (`None` — его нет) с записью `run.json` `rec` (модуль, решение контроллера
 /// M9.1): имя — имя этого `zam` `me` с точностью до отложенной копии ([`old_copy_base`]); время
 /// создания — записанное ([`StartMark::same`]: тики — точное равенство, только в той же загрузке;
-/// без тиков — мс с допуском [`CREATED_SLACK_MS`]; тики только у одной стороны — не свой). Записи
-/// времени нет вовсе (прежний `run.json`), а тиков у процесса нет — по времени записи `started`
-/// (доли секунды отброшены): надзиратель создан не позже, `serve` — не раньше чем за
-/// [`READY_WAIT`] до неё. Ничего из этого не прочиталось — сверить нельзя.
+/// без тиков — мс с допуском [`CREATED_SLACK_MS`]). Записи времени нет вовсе (прежний `run.json`),
+/// а тиков у процесса нет — по времени записи `started` (доли секунды отброшены): надзиратель
+/// создан не позже, `serve` — не раньше чем за [`READY_WAIT`] до неё. Другое имя, несовпавшее
+/// время, запись другой загрузки — точно чужой ([`Owned::Foreign`]); тики только у одной
+/// стороны, имя или время не прочитались — сверить нельзя ([`Owned::Unverified`]).
 fn judge(p: Option<&ProcInfo>, me: &str, rec: &Recorded, role: Role) -> Owned {
     let Some(p) = p else {
         return Owned::Gone;
     };
     let Some(name) = p.name.as_deref() else {
-        return Owned::Foreign("имя процесса не читается".to_string());
+        return Owned::Unverified("имя процесса не читается".to_string());
     };
     fn base(n: &str) -> &str {
         old_copy_base(n).unwrap_or(n)
@@ -299,10 +310,10 @@ fn judge(p: Option<&ProcInfo>, me: &str, rec: &Recorded, role: Role) -> Owned {
     }
     let ok = if rec.mark == StartMark::default() && probed.ticks.is_none() {
         let Some(at) = probed.ms else {
-            return Owned::Foreign("время создания процесса не читается".to_string());
+            return Owned::Unverified("время создания процесса не читается".to_string());
         };
         let Some(s) = rec.started.and_then(|s| u64::try_from(s).ok()) else {
-            return Owned::Foreign("в run.json нет времени создания и записи".to_string());
+            return Owned::Unverified("в run.json нет времени создания и записи".to_string());
         };
         let at_ms = s.saturating_mul(1000);
         let latest = at_ms + 1000 + CREATED_SLACK_MS;
@@ -315,11 +326,11 @@ fn judge(p: Option<&ProcInfo>, me: &str, rec: &Recorded, role: Role) -> Owned {
         match rec.mark.same(&probed, CREATED_SLACK_MS) {
             Some(same) => same,
             None if rec.mark.ticks.is_some() != probed.ticks.is_some() => {
-                return Owned::Foreign(
+                return Owned::Unverified(
                     "тики запуска есть только у одной стороны (run.json или процесс)".to_string(),
                 );
             }
-            None => return Owned::Foreign("время создания процесса не читается".to_string()),
+            None => return Owned::Unverified("время создания процесса не читается".to_string()),
         }
     };
     if ok {
@@ -340,7 +351,7 @@ pub fn own(run: &RunInfo, role: Role) -> Owned {
         Role::Serve => (run.serve_pid, run.serve_mark()),
     };
     let Some(me) = procs::own_exe().ok().as_deref().and_then(procs::exe_name) else {
-        return Owned::Foreign("путь к этому zam неизвестен".to_string());
+        return Owned::Unverified("путь к этому zam неизвестен".to_string());
     };
     let rec = Recorded {
         mark,
@@ -353,7 +364,8 @@ pub fn own(run: &RunInfo, role: Role) -> Owned {
 /// Причина в предупреждении человеку о процессе из `run.json`, который не тронут.
 const UNKNOWN_PROC: &str = "процесс не опознан — см. ~/.zeroaimemory/logs/proxy.log";
 
-/// Строка журнала о процессе из `run.json`, который не тронут ([`Owned::Foreign`]).
+/// Строка журнала о процессе из `run.json`, который не тронут ([`Owned::Foreign`],
+/// [`Owned::Unverified`]).
 fn untouched(paths: &ProxyPaths, what: &str, pid: u32, why: &str) {
     log(
         paths,
@@ -740,7 +752,7 @@ impl Supervisor {
         match own(&run, Role::Serve) {
             Owned::Own => {}
             Owned::Gone => return foreign(),
-            Owned::Foreign(why) => {
+            Owned::Foreign(why) | Owned::Unverified(why) => {
                 untouched(&self.paths, "serve", pid, &why);
                 return foreign();
             }
@@ -752,8 +764,7 @@ impl Supervisor {
                 run.port
             ),
         );
-        run.supervisor_pid = Some(self.me);
-        run.set_supervisor_mark(self.mark);
+        run = adopted(run, self.me, self.mark, procs::host_id());
         if let Err(e) = write_run(&self.paths, &run) {
             log(&self.paths, &format!("run.json не записан: {e}"));
         }
@@ -797,7 +808,9 @@ impl Supervisor {
                             }
                         }
                         Owned::Gone => {}
-                        Owned::Foreign(why) => untouched(&self.paths, "serve", pid, &why),
+                        Owned::Foreign(why) | Owned::Unverified(why) => {
+                            untouched(&self.paths, "serve", pid, &why);
+                        }
                     }
                     return Exit::Failed(
                         "посредник перестал отвечать на проверку /_zam/health".to_string(),
@@ -806,6 +819,17 @@ impl Supervisor {
             }
         }
     }
+}
+
+/// `run.json` `run` после приёма `serve` под надзор ([`Supervisor::adopt`]): pid надзирателя
+/// `me`, время его создания `mark` и метка среды и загрузки `host` ([`procs::host_id`]) — тики
+/// надзирателя от нынешней загрузки сверяются только при совпавшей метке (решение контроллера
+/// M9.1, рецензия задачи 10).
+fn adopted(mut run: RunInfo, me: u32, mark: StartMark, host: Option<String>) -> RunInfo {
+    run.supervisor_pid = Some(me);
+    run.set_supervisor_mark(mark);
+    run.host = host;
+    run
 }
 
 /// Строки stderr `serve`: в журнал (`serve: …`, обрезаны) и в хвост для причины неудачи.
@@ -1202,72 +1226,128 @@ pub fn wind_down(home: &Path) -> Vec<String> {
     lines
 }
 
-/// Остановить надзирателя и `serve` по `run.json` (см. модуль; общая с `zam proxy stop`): строки
-/// отчёта; ничего не работает — пусто.
+/// Строка отчёта: посредник остановлен (`serve` закрыл приём по `/_zam/drain`).
+pub const STOPPED_DRAIN: &str =
+    "Посредник памяти остановлен: идущие ответы агентам дообслуживаются";
+/// Строка отчёта: остановлен только надзиратель (`serve` уже не работал).
+pub const STOPPED: &str = "Посредник памяти остановлен";
+
+/// Остановить надзирателя и `serve` по `run.json` (см. модуль; общая с `zam proxy stop` —
+/// решение контроллера M9.1): строки отчёта; своего ничего не работает — пусто. Точно чужой
+/// процесс ([`Owned::Foreign`]: свой вышел, pid достался другому) — только строка в журнал, как
+/// у вышедшего; сверить нельзя ([`Owned::Unverified`]) — ещё и предупреждение человеку
+/// (решение контроллера M9.1, рецензия задачи 10). Остановка без предупреждений — `run.json`
+/// снимается ([`forget_run`]): иначе следующая остановка сверяла бы pid, доставшийся другому.
 pub fn stop_running(home: &Path) -> Vec<String> {
     let paths = ProxyPaths::new(home);
     let Some(run) = read_run(&paths) else {
         return Vec::new();
     };
     let mut lines = Vec::new();
+    // предупреждений нет — `run.json` снимается; свой процесс остановлен этим вызовом
+    let (mut clean, mut stopped) = (true, false);
     // надзиратель — первым: иначе после `drained` он поднял бы новый `serve`; завершается только
     // свой процесс (решение контроллера M9.1)
     if let Some(pid) = run.supervisor_pid.filter(|p| *p != std::process::id()) {
         match own(&run, Role::Supervisor) {
             Owned::Own => match procs::terminate(pid) {
-                Ok(()) => log(&paths, &format!("надзиратель pid {pid} остановлен")),
+                Ok(()) => {
+                    log(&paths, &format!("надзиратель pid {pid} остановлен"));
+                    stopped = true;
+                }
                 // уже вышел сам (служба systemd остановлена `disable --now`) — остановлен
                 Err(_) if procs::probe(pid).is_none() => {
                     log(&paths, &format!("надзиратель pid {pid} уже остановлен"));
                 }
-                Err(e) => lines.push(format!(
-                    "{WARN}надзиратель посредника (pid {pid}) не остановлен: {e}"
-                )),
+                Err(e) => {
+                    clean = false;
+                    lines.push(format!(
+                        "{WARN}надзиратель посредника (pid {pid}) не остановлен: {e}"
+                    ));
+                }
             },
             Owned::Gone => {}
-            // не опознан — не трогается, но человек узнаёт (решение контроллера M9.1)
-            Owned::Foreign(why) => {
+            // свой вышел, pid у другого процесса — как вышедший, только журнал
+            Owned::Foreign(why) => untouched(&paths, "надзиратель", pid, &why),
+            // сверить нельзя — не трогается, но человек узнаёт (решение контроллера M9.1)
+            Owned::Unverified(why) => {
                 untouched(&paths, "надзиратель", pid, &why);
+                clean = false;
                 lines.push(format!(
                     "{WARN}надзиратель посредника (pid {pid}) не остановлен: {UNKNOWN_PROC}"
                 ));
             }
         }
     }
+    let pid = run.serve_pid;
     match own(&run, Role::Serve) {
-        Owned::Own => {}
-        Owned::Gone => return lines,
+        Owned::Own => match drain_serve(&paths, &run) {
+            Ok(()) => {
+                log(&paths, &format!("serve pid {pid}: остановка (drain)"));
+                lines.push(STOPPED_DRAIN.to_string());
+            }
+            Err(line) => {
+                clean = false;
+                lines.push(line);
+            }
+        },
+        Owned::Gone => {
+            if stopped {
+                lines.push(STOPPED.to_string());
+            }
+        }
+        // свой вышел, pid у другого процесса — как вышедший, только журнал
         Owned::Foreign(why) => {
-            untouched(&paths, "serve", run.serve_pid, &why);
+            untouched(&paths, "serve", pid, &why);
+            if stopped {
+                lines.push(STOPPED.to_string());
+            }
+        }
+        Owned::Unverified(why) => {
+            untouched(&paths, "serve", pid, &why);
+            clean = false;
             lines.push(format!(
-                "{WARN}посредник памяти (pid {}) не остановлен: {UNKNOWN_PROC}",
-                run.serve_pid
+                "{WARN}посредник памяти (pid {pid}) не остановлен: {UNKNOWN_PROC}"
             ));
-            return lines;
         }
     }
-    match control::read_key(&paths) {
-        Ok(Some(key)) => match control_request(run.port, &key, "POST", "/_zam/drain") {
-            Ok((202, _)) => {
-                log(
-                    &paths,
-                    &format!("serve pid {}: остановка (drain)", run.serve_pid),
-                );
-                lines.push(
-                    "Посредник памяти остановлен: идущие ответы агентам дообслуживаются"
-                        .to_string(),
-                );
-            }
-            Ok((status, _)) => lines.push(format!(
-                "{WARN}посредник памяти не остановлен: /_zam/drain ответил {status}"
-            )),
-            Err(e) => lines.push(format!("{WARN}посредник памяти не остановлен: {e}")),
-        },
-        _ => lines.push(format!(
-            "{WARN}посредник памяти не остановлен: ключ ~/.zeroaimemory/proxy/key не читается"
-        )),
+    if clean {
+        forget_run(&paths, &run);
     }
     lines
+}
+
+/// `POST /_zam/drain` своему `serve` из `run.json` `run`: 202 — `Ok`; иначе — строка-предупреждение
+/// отчёта.
+fn drain_serve(paths: &ProxyPaths, run: &RunInfo) -> Result<(), String> {
+    let key = match control::read_key(paths) {
+        Ok(Some(key)) => key,
+        _ => {
+            return Err(format!(
+                "{WARN}посредник памяти не остановлен: ключ ~/.zeroaimemory/proxy/key не читается"
+            ));
+        }
+    };
+    match control_request(run.port, &key, "POST", "/_zam/drain") {
+        Ok((202, _)) => Ok(()),
+        Ok((status, _)) => Err(format!(
+            "{WARN}посредник памяти не остановлен: /_zam/drain ответил {status}"
+        )),
+        Err(e) => Err(format!("{WARN}посредник памяти не остановлен: {e}")),
+    }
+}
+
+/// Снять `run.json` после остановки ([`stop_running`]): только если в нём всё ещё `run` — новый
+/// `serve` (поднятый хуком сразу после остановки) свою запись не теряет. Сбой — строка в журнал.
+fn forget_run(paths: &ProxyPaths, run: &RunInfo) {
+    if read_run(paths).as_ref() != Some(run) {
+        return;
+    }
+    match std::fs::remove_file(paths.run_json()) {
+        Ok(()) => log(paths, "run.json снят: посредник остановлен"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => log(paths, &format!("run.json не снят: {e}")),
+    }
 }
 
 /// После замены файла `zam update` (§9.5): работающий `serve` закрывает приём (`/_zam/drain`),
@@ -1399,7 +1479,8 @@ mod tests {
 
     /// Решение контроллера M9.1: процесс из `run.json` — свой только при совпадении имени (с
     /// точностью до `zam.old`) и времени создания; без записи — по времени записи `run.json`;
-    /// сверить нельзя — не свой.
+    /// другое имя или время — точно чужой, сверить нельзя (имя или время не читаются) — не свой,
+    /// но и не «точно чужой» (рецензия задачи 10).
     #[test]
     fn judge_by_name_and_creation_time() {
         let t0: u64 = 1_796_515_200_000;
@@ -1434,20 +1515,19 @@ mod tests {
         assert_eq!(own(&old, Some(t0), None, Role::Supervisor), Owned::Own);
         let old_n = p(Some("zam.old-2"), Some(t0));
         assert_eq!(own(&old_n, Some(t0), None, Role::Supervisor), Owned::Own);
-        // чужое имя, нечитаемое имя или время — не трогать
-        for other in [
-            p(Some("node"), Some(t0)),
-            p(Some("zam.older"), Some(t0)),
-            p(None, Some(t0)),
-            p(Some("zam"), None),
+        // чужое имя — точно чужой; нечитаемое имя или время — сверить нельзя; не трогать оба
+        for (other, sure) in [
+            (p(Some("node"), Some(t0)), true),
+            (p(Some("zam.older"), Some(t0)), true),
+            (p(None, Some(t0)), false),
+            (p(Some("zam"), None), false),
         ] {
-            assert!(
-                matches!(
-                    own(&other, Some(t0), sec(t0), Role::Serve),
-                    Owned::Foreign(_)
-                ),
-                "{other:?}"
-            );
+            let got = own(&other, Some(t0), sec(t0), Role::Serve);
+            if sure {
+                assert!(matches!(got, Owned::Foreign(_)), "{other:?}: {got:?}");
+            } else {
+                assert!(matches!(got, Owned::Unverified(_)), "{other:?}: {got:?}");
+            }
         }
         // без записи времени создания — по `started_at`
         let started = sec(t0 + 3_000);
@@ -1464,9 +1544,10 @@ mod tests {
             own(&ancient, None, started, Role::Serve),
             Owned::Foreign(_)
         ));
+        // ни времени создания, ни времени записи — сверить нельзя
         assert!(matches!(
             own(&zam, None, None, Role::Supervisor),
-            Owned::Foreign(_)
+            Owned::Unverified(_)
         ));
     }
 
@@ -1495,6 +1576,7 @@ mod tests {
             [Role::Serve, Role::Supervisor].map(|role| judge(Some(pi), "zam", r, role))
         };
         let foreign = |v: [Owned; 2]| v.iter().all(|o| matches!(o, Owned::Foreign(_)));
+        let unverified = |v: [Owned; 2]| v.iter().all(|o| matches!(o, Owned::Unverified(_)));
         // часы переведены на 5 с и на час: мс другие, тики те же — свой
         for shift in [5_000, 3_600_000] {
             let shifted = p(t0 + shift, Some(500));
@@ -1510,10 +1592,11 @@ mod tests {
         }
         // те же мс, другие тики — pid у другого процесса
         assert!(foreign(judge_as(&p(t0, Some(501)), &rec(Some(500), true))));
-        // тики только у одной стороны — не решить
-        assert!(foreign(judge_as(&p(t0, None), &rec(Some(500), true))));
-        assert!(foreign(judge_as(&p(t0, Some(500)), &rec(None, true))));
-        // запись другой загрузки (или среды): тики от другой загрузки
+        // тики только у одной стороны — не решить (рецензия задачи 10: не «точно чужой»)
+        assert!(unverified(judge_as(&p(t0, None), &rec(Some(500), true))));
+        assert!(unverified(judge_as(&p(t0, Some(500)), &rec(None, true))));
+        // запись другой загрузки (или среды): тики от другой загрузки — свой процесс той
+        // загрузки уже не живёт
         assert!(foreign(judge_as(&p(t0, Some(500)), &rec(Some(500), false))));
         // прежний `run.json` без времени создания на Linux — тики только у процесса
         let legacy = Recorded {
@@ -1521,7 +1604,45 @@ mod tests {
             same_boot: true,
             started: Some((t0 / 1000) as i64),
         };
-        assert!(foreign(judge_as(&p(t0, Some(500)), &legacy)));
+        assert!(unverified(judge_as(&p(t0, Some(500)), &legacy)));
+    }
+
+    /// Решение контроллера M9.1 (рецензия задачи 10, c): приём `serve` под надзор пишет в
+    /// `run.json` pid и время создания надзирателя вместе с нынешней меткой загрузки — прежняя
+    /// (или пустая) метка `serve` заменяется; запись `serve` не меняется.
+    #[test]
+    fn adopt_writes_host_with_supervisor_mark() {
+        let run = RunInfo {
+            serve_pid: 42,
+            supervisor_pid: Some(7),
+            port: 7811,
+            version: "0.0.36".to_string(),
+            started_at: "2026-12-08T10:00:00Z".to_string(),
+            serve_created: Some(1_000),
+            supervisor_created: Some(900),
+            serve_start_ticks: Some(10),
+            supervisor_start_ticks: Some(9),
+            host: None,
+        };
+        let mark = StartMark {
+            ms: Some(2_000),
+            ticks: Some(20),
+        };
+        let host = Some("linux:boot:ns".to_string());
+        let got = adopted(run.clone(), 99, mark, host.clone());
+        assert_eq!(got.supervisor_pid, Some(99));
+        assert_eq!(got.supervisor_mark(), mark);
+        assert_eq!(got.host, host);
+        assert_eq!(got.serve_mark(), run.serve_mark());
+        assert_eq!(
+            (got.serve_pid, got.port, &got.started_at),
+            (42, 7811, &run.started_at)
+        );
+        let stale = RunInfo {
+            host: Some("linux:old-boot:ns".to_string()),
+            ..run
+        };
+        assert_eq!(adopted(stale, 99, mark, host.clone()).host, host);
     }
 
     /// Решение контроллера M9.1: частичный возврат — заметка называет возвращённых и тех, кого

@@ -87,6 +87,22 @@ pub fn line_records(line: &[u8]) -> u64 {
         .unwrap_or(1)
 }
 
+/// Объём файлов спула `*.jsonl` каталога `dir` на диске, байт, — без правки файлов и блокировки
+/// (`zam proxy status`, когда `serve` не работает; задача 11). Каталога нет — 0.
+pub fn disk_bytes(dir: &Path) -> u64 {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    rd.flatten()
+        .filter(|e| {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            !name.starts_with('.') && name.ends_with(".jsonl")
+        })
+        .filter_map(|e| e.metadata().ok().filter(|m| m.is_file()).map(|m| m.len()))
+        .fold(0u64, u64::saturating_add)
+}
+
 /// Время первой строки файла спула; нет или не разбирается — 0 (удаляется первой).
 fn first_line_t(path: &Path) -> u64 {
     let Ok(f) = File::open(path) else {

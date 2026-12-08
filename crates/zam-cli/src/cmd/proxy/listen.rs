@@ -43,12 +43,12 @@ use std::time::{Duration, Instant};
 
 use super::agents_file::AgentsCache;
 use super::classify;
-use super::control::{self, RunInfo, Stats, VERSION, bump, write_run};
+use super::control::{self, RunInfo, Stats, Traffic, VERSION, bump, write_run};
 use super::http::{self, BODY_MAX, HttpError, ReqHead, error_json};
 use super::log::log;
 use super::net::{self, NetCache};
 use super::paths::{ProxyPaths, try_lock_file};
-use super::pipeline::{self, Job, PipelineTx};
+use super::pipeline::{self, Job, PipelineOut, PipelineTx};
 use super::project::Projects;
 use super::record::{self, RecordStats, RecorderOpts};
 use super::route::{self, Route, RouteError};
@@ -126,8 +126,10 @@ pub(crate) trait Handler: Send + Sync {
 /// на этапе 1 тело уходит как пришло); после передачи — в том числе оборванной клиентом —
 /// запрос и итог разбора уходят заданием в поток разбора ([`pipeline`]) без ожидания. Итоги
 /// разбора получает [`record::sink`]: шаг или расход — в поток записи на сервер zam
-/// ([`record`]). Прочие запросы — с [`NullTap`], без шага. Строка журнала на запрос — агент,
-/// метод, маска пути, статус, время, признак прокси; без значений заголовков, тел и прокси.
+/// ([`record`]); класс запроса — в счётчик [`Traffic`] ([`counted`]). Прочие запросы — с
+/// [`NullTap`], без шага. Ошибка вверх (ответ посредника вместо API, оборванное тело) — в
+/// [`Traffic::upstream_errors`]. Строка журнала на запрос — агент, метод, маска пути, статус,
+/// время, признак прокси; без значений заголовков, тел и прокси.
 struct AgentRoutes {
     key: String,
     paths: ProxyPaths,
@@ -135,12 +137,32 @@ struct AgentRoutes {
     net: NetCache,
     /// Очередь потока разбора шагов; `None` — закрыта ([`Handler::close`]).
     pipeline: RwLock<Option<PipelineTx>>,
+    /// Запросы к модели для `/_zam/status`.
+    traffic: Arc<Traffic>,
+}
+
+/// Получатель итогов разбора `sink` со счётом класса запроса в `traffic` (задача 11).
+fn counted(
+    mut sink: Box<dyn FnMut(PipelineOut) + Send>,
+    traffic: Arc<Traffic>,
+) -> Box<dyn FnMut(PipelineOut) + Send> {
+    Box::new(move |out: PipelineOut| {
+        traffic.count_class(out.step.class.as_str());
+        sink(out);
+    })
 }
 
 impl AgentRoutes {
     /// Маршруты с ключом установки `key`; прокси агентов — от домашнего каталога `home` и
-    /// окружения посредника; поток разбора шагов и поток записи (счётчики — `record`).
-    fn new(key: &str, paths: &ProxyPaths, home: &Path, record: Arc<RecordStats>) -> AgentRoutes {
+    /// окружения посредника; поток разбора шагов и поток записи (счётчики — `record`), запросы к
+    /// модели — в `traffic`.
+    fn new(
+        key: &str,
+        paths: &ProxyPaths,
+        home: &Path,
+        record: Arc<RecordStats>,
+        traffic: Arc<Traffic>,
+    ) -> AgentRoutes {
         // признак серверов zam — общий у записи и режимов проекта (решение контроллера M9.1)
         let features = record::Features::default();
         let closed = Arc::clone(&record.closed);
@@ -153,7 +175,10 @@ impl AgentRoutes {
         );
         // регистрации сессий — общие у режимов проекта и получателя итогов
         let projects = Arc::new(Projects::new(paths.clone()));
-        let sink = record::sink(paths.clone(), Arc::clone(&projects), tx);
+        let sink = counted(
+            record::sink(paths.clone(), Arc::clone(&projects), tx),
+            Arc::clone(&traffic),
+        );
         let modes = settings::modes_fn(paths.clone(), projects, home.to_path_buf(), features);
         AgentRoutes {
             key: key.to_string(),
@@ -166,6 +191,7 @@ impl AgentRoutes {
                 sink,
                 closed,
             ))),
+            traffic,
         }
     }
 }
@@ -280,6 +306,9 @@ impl Handler for AgentRoutes {
         if !fw.complete {
             line.push_str(", тело сверху оборвалось");
         }
+        if fw.upstream_error.is_some() || !fw.complete {
+            bump(&self.traffic.upstream_errors);
+        }
         log(&self.paths, &line);
         Ok(keep && fw.complete)
     }
@@ -312,6 +341,8 @@ pub struct ServeOpts {
 /// Общее состояние приёма и потоков соединений.
 struct Shared {
     stats: Stats,
+    /// Запросы к модели (`classes`, `upstream_errors` в `/_zam/status`).
+    traffic: Arc<Traffic>,
     /// Счётчики потока записи (`record` в `/_zam/status`).
     record: Arc<RecordStats>,
     key: String,
@@ -467,14 +498,17 @@ pub fn start(opts: ServeOpts) -> Result<ServeHandle, CliError> {
         .local_addr()
         .map_err(|e| CliError::config(format!("адрес приёма посредника: {e}")))?;
     let record = Arc::new(RecordStats::default());
+    let traffic = Arc::new(Traffic::default());
     let handler = Box::new(AgentRoutes::new(
         &key,
         &paths,
         &opts.home,
         Arc::clone(&record),
+        Arc::clone(&traffic),
     ));
     let shared = Arc::new(Shared {
         stats: Stats::default(),
+        traffic,
         record,
         key,
         paths,
@@ -854,6 +888,7 @@ fn control_reply(
 ) -> std::io::Result<bool> {
     let info = control::Info {
         stats: &sh.stats,
+        traffic: Some(&sh.traffic),
         record: Some(&sh.record),
         port: sh.addr.port(),
         started_at: &sh.started_at,

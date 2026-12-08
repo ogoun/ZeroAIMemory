@@ -1334,8 +1334,13 @@ pub fn had_edits(env: &Env, session: &str) -> bool {
 }
 
 pub fn holdout_path(env: &Env, session: &str) -> PathBuf {
-    env.cache_dir()
-        .join(format!("holdout-{}", session_file_part(session)))
+    holdout_in(&env.cache_dir(), session)
+}
+
+/// Маркер контрольной группы сессии `session` в каталоге кэша `cache` — и до [`Env`] (проверка
+/// заметки посредника, M9.1, задача 11).
+pub fn holdout_in(cache: &Path, session: &str) -> PathBuf {
+    cache.join(format!("holdout-{}", session_file_part(session)))
 }
 
 /// Ставит (`on`) или снимает маркер контрольной группы A/B сессии (M6 §12). Ставится каждый раз

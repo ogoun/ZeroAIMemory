@@ -33,6 +33,7 @@ pub mod task;
 pub mod transfer;
 pub mod tree;
 pub mod update;
+pub mod usage;
 pub mod vault;
 pub mod work;
 pub mod write;

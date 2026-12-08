@@ -10,11 +10,14 @@
 //!   достаться другому (решение контроллера M9.1).
 //! - Управляющие пути ([`route`]) — только с заголовком `X-Zam-Proxy-Key`: без него или с чужим
 //!   ключом — 403 на любой путь `/_zam/…`. `GET /_zam/health` — `{"zam":"proxy","version","pid"}`,
-//!   `GET /_zam/status` — счётчики [`Stats`] и объект `record` потока записи
-//!   ([`RecordStats`]), `POST /_zam/drain` — 202 и закрытие приёма.
+//!   `GET /_zam/status` — счётчики [`Stats`], запросы к модели ([`Traffic`]: `classes`,
+//!   `upstream_errors`) и объект `record` потока записи ([`RecordStats`]), `POST /_zam/drain` —
+//!   202 и закрытие приёма. Их читает `zam proxy status` (задача 11).
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -269,9 +272,55 @@ pub(crate) fn bump(c: &AtomicU64) {
     c.fetch_add(1, Ordering::Relaxed);
 }
 
+/// Наибольшее число разных классов в [`Traffic`]: незнакомые классы агента приходят исходной
+/// строкой, их набор не ограничен — сверх предела счёт идёт под [`OTHER_CLASS`]
+/// **[решение исполнителя M9.1]**.
+pub const CLASSES_MAX: usize = 16;
+/// Имя класса сверх [`CLASSES_MAX`].
+pub const OTHER_CLASS: &str = "other";
+
+/// Запросы к модели для `/_zam/status` (задача 11): по классам после разбора тела
+/// (`super::pipeline`) и ошибки вверх — ответ посредника вместо ответа API модели (API
+/// недоступен — 502, запрос не собран — 400) или тело ответа сверху оборвалось.
+#[derive(Debug, Default)]
+pub struct Traffic {
+    /// Ошибки вверх.
+    pub upstream_errors: AtomicU64,
+    /// Разобранные запросы к модели по классу (`RequestClass::as_str`).
+    classes: Mutex<BTreeMap<String, u64>>,
+}
+
+impl Traffic {
+    /// Прибавить запрос класса `class` (сверх [`CLASSES_MAX`] разных — под [`OTHER_CLASS`]).
+    pub fn count_class(&self, class: &str) {
+        let mut m = self.classes.lock().unwrap_or_else(PoisonError::into_inner);
+        let key = if m.contains_key(class) || m.len() < CLASSES_MAX {
+            class
+        } else {
+            OTHER_CLASS
+        };
+        *m.entry(key.to_string()).or_default() += 1;
+    }
+
+    /// Поля `classes` и `upstream_errors` ответа `/_zam/status`.
+    fn json(&self) -> Value {
+        let classes = self
+            .classes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        json!({
+            "classes": classes,
+            "upstream_errors": self.upstream_errors.load(Ordering::Relaxed),
+        })
+    }
+}
+
 /// Сведения процесса для `/_zam/status`.
 pub(crate) struct Info<'a> {
     pub stats: &'a Stats,
+    /// Запросы к модели ([`Traffic`]); нет — без полей `classes` и `upstream_errors`.
+    pub traffic: Option<&'a Traffic>,
     /// Счётчики потока записи — объект `record` ([`super::record`]); нет — без него.
     pub record: Option<&'a RecordStats>,
     pub port: u16,
@@ -331,6 +380,11 @@ pub(crate) fn route(head: &ReqHead, key: &str, info: &Info) -> Reply {
             v["draining"] = json!(info.draining);
             if let (Some(o), Value::Object(s)) = (v.as_object_mut(), info.stats.json()) {
                 o.extend(s);
+            }
+            if let (Some(o), Some(Value::Object(t))) =
+                (v.as_object_mut(), info.traffic.map(Traffic::json))
+            {
+                o.extend(t);
             }
             if let Some(r) = info.record {
                 v["record"] = r.json();
@@ -471,8 +525,14 @@ mod tests {
         let key = "0123456789abcdef0123456789abcdef";
         let stats = Stats::default();
         let record = RecordStats::default();
+        let traffic = Traffic::default();
+        traffic.count_class("main");
+        traffic.count_class("main");
+        traffic.count_class("subagent");
+        bump(&traffic.upstream_errors);
         let info = Info {
             stats: &stats,
+            traffic: Some(&traffic),
             record: Some(&record),
             port: 7811,
             started_at: "2026-12-07T00:00:00Z",
@@ -503,6 +563,8 @@ mod tests {
         assert_eq!(r.body["connections"], 0);
         assert_eq!(r.body["requests"], 0);
         assert_eq!(r.body["errors"], 0);
+        assert_eq!(r.body["classes"], json!({"main": 2, "subagent": 1}));
+        assert_eq!(r.body["upstream_errors"], 1);
         assert_eq!(r.body["record"]["recording"], true);
         assert_eq!(r.body["record"]["dropped"], 0);
         assert_eq!(r.body["record"]["last_error"], Value::Null);
@@ -511,6 +573,23 @@ mod tests {
         let r = with("POST", "/_zam/drain");
         assert_eq!((r.status, r.drain), (202, true));
         assert_eq!(with("GET", "/_zam/nope").status, 404);
+    }
+
+    /// Задача 11: разных классов в счётчике не больше 16 — незнакомые сверх предела идут под
+    /// `other`, известные считаются дальше.
+    #[test]
+    fn traffic_classes_capped() {
+        let t = Traffic::default();
+        for i in 0..CLASSES_MAX + 5 {
+            t.count_class(&format!("k{i}"));
+        }
+        t.count_class("k0");
+        let v = t.json();
+        let classes = v["classes"].as_object().unwrap();
+        assert_eq!(classes.len(), CLASSES_MAX + 1, "{v}");
+        assert_eq!(classes["k0"], 2);
+        assert_eq!(classes[OTHER_CLASS], 5);
+        assert_eq!(v["upstream_errors"], 0);
     }
 
     /// `run.json`: запись и чтение того же; нет файла — `None`.

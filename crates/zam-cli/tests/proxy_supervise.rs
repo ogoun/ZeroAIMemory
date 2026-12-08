@@ -4,8 +4,11 @@
 //! путь с заметкой человеку (команда без терминала — заметку показывает ближайший хук, один раз);
 //! хук поднимает надзирателя, четыре хука сразу — ровно один; включение поднимает надзирателя и
 //! ставит автозапуск, выключение последнего агента всё останавливает и снимает; остановка не
-//! трогает процесс с чужим временем создания и предупреждает человека; включение снимает
-//! `failed.json`; без включённых агентов заметки нет (решение контроллера M9.1).
+//! трогает процесс, который нельзя сверить, и предупреждает человека, а точно чужой процесс
+//! (другое имя) — только строка в журнал и снятый `run.json`; включение снимает `failed.json`; без
+//! включённых агентов заметки нет; хук Codex в контрольной группе отложенную заметку не трогает
+//! (решение контроллера M9.1). Задача 11: `zam proxy stop` останавливает надзирателя и `serve`,
+//! `zam proxy restart` — новый `serve` через надзирателя, без надзирателя — код 2.
 //!
 //! Безопасность:
 //! - домашний каталог — песочница (`HOME`, `USERPROFILE`); каталоги агентов и прочие переменные
@@ -912,13 +915,15 @@ fn proxy_enable_starts_and_disable_stops() {
     assert!(!health(port, &s.key()), "посредник не отвечает");
 }
 
-/// Решение контроллера M9.1 (рецензия задачи 10, п. 1): в `run.json` — pid живого процесса
-/// `zam` песочницы (заглушка: `zam hook prompt` ждёт stdin) с чужим временем создания;
-/// `zam proxy disable` последнего агента его не трогает — ни надзирателем, ни `serve`: процесс
-/// жив, в журнале — по строке «не тронут».
+/// Решение контроллера M9.1 (рецензия задачи 10, п. 1 и перенос (a) в задачу 11): в `run.json` —
+/// pid живого процесса `zam` песочницы (заглушка: `zam hook prompt` ждёт stdin), а время его
+/// создания сверить нельзя — тики запуска только у одной стороны (Windows: тики только в
+/// `run.json`, Linux: только у процесса); `zam proxy disable` последнего агента его не трогает —
+/// ни надзирателем, ни `serve`: процесс жив, в журнале — по строке «не тронут», человеку —
+/// предупреждение, `run.json` на месте.
 #[test]
-fn proxy_disable_spares_foreign_pid() {
-    let s = Sandbox::new("foreign-pid");
+fn proxy_disable_spares_unverified_pid() {
+    let s = Sandbox::new("unverified-pid");
     enabled_claude(&s);
     let stub = s
         .std_cmd()
@@ -934,24 +939,36 @@ fn proxy_disable_spares_foreign_pid() {
     wait_for("заглушка видна", IO_WAIT, || {
         s.is_zam(pid).then_some(())
     });
-    std::fs::write(
-        s.path("run.json"),
-        json!({
-            "serve_pid": pid,
-            "supervisor_pid": pid,
-            "port": s.port,
-            "version": "0.0.0",
-            "started_at": "2026-12-08T10:00:00Z",
-            "serve_created": 1,
-            "supervisor_created": 1,
-        })
-        .to_string(),
-    )
-    .unwrap();
+    let mut run = json!({
+        "serve_pid": pid,
+        "supervisor_pid": pid,
+        "port": s.port,
+        "version": "0.0.0",
+        "started_at": "2026-12-08T10:00:00Z",
+        "serve_created": 1,
+        "supervisor_created": 1,
+    });
+    // тики — только у одной стороны: на Windows у процесса их нет — пишутся в `run.json`; на
+    // Linux они у процесса есть — в `run.json` их нет
+    if cfg!(windows) {
+        run["serve_start_ticks"] = json!(1);
+        run["supervisor_start_ticks"] = json!(1);
+    }
+    std::fs::write(s.path("run.json"), run.to_string()).unwrap();
     let o = s.cmd().args(["proxy", "disable"]).output().unwrap();
     assert!(o.status.success(), "{}", err(&o));
     std::thread::sleep(Duration::from_millis(500));
     assert!(s.is_zam(pid), "заглушка жива");
+    assert!(
+        s.path("run.json").exists(),
+        "run.json не снят: сверить нельзя"
+    );
+    assert_eq!(
+        s.log_count("тики запуска есть только у одной стороны"),
+        2,
+        "{}",
+        s.log()
+    );
     for what in ["надзиратель", "serve"] {
         assert_eq!(
             s.log_count(&format!("{what} pid {pid} из run.json не тронут")),
@@ -991,8 +1008,12 @@ fn enable_clears_failed_json() {
         s.log()
     );
     let settings = s.home.join(".claude").join("settings.json");
-    // хук после включения: возвращать нечего, агент остаётся включённым
-    let o = s.hook("prompt", "UserPromptSubmit", &[]).output().unwrap();
+    // хук после включения с разрешённым возвратом (перенос (b) рецензии задачи 10; надзирателя,
+    // которого он поднимет, завершит страж): возвращать нечего, агент остаётся включённым
+    let o = s
+        .hook("prompt", "UserPromptSubmit", &[common::PROXY_RUN_ON])
+        .output()
+        .unwrap();
     assert!(o.status.success(), "{}", err(&o));
     assert!(!out(&o).contains("zam proxy enable"), "{}", out(&o));
     assert_ne!(std::fs::read_to_string(&settings).unwrap(), before);
@@ -1174,4 +1195,222 @@ fn hook_failed_note_in_holdout() {
     let t = std::fs::read_to_string(s.path("failed.handled.json")).unwrap();
     let h: Value = serde_json::from_str(&t).unwrap();
     assert_eq!(h["noted"], false, "{h}");
+}
+
+/// Задача 11 (решение контроллера M9.1: остановка — `supervise::stop_running`): `zam proxy stop`
+/// останавливает надзирателя и `serve` — оба процесса завершаются, посредник не отвечает,
+/// `run.json` снят, код 0; повторная остановка — «не запущен», код 0.
+#[test]
+fn proxy_stop_stops_both() {
+    let s = Sandbox::new("stop-both");
+    let child = s.spawn_run(&[]);
+    let sup = child.id();
+    let g = s.guard(Some(child));
+    let (pid, port) = s.wait_up(None, UP_WAIT);
+    assert!(s.is_zam(sup) && s.is_zam(pid));
+    let o = s.cmd().args(["proxy", "stop"]).output().unwrap();
+    assert_eq!(o.status.code(), Some(0), "{}{}", out(&o), err(&o));
+    assert!(
+        out(&o).contains("Посредник памяти остановлен"),
+        "{}",
+        out(&o)
+    );
+    assert!(!err(&o).contains("не остановлен"), "{}", err(&o));
+    wait_for(
+        "надзиратель и serve завершились",
+        UP_WAIT,
+        || (!s.is_zam(sup) && !s.is_zam(pid)).then_some(()),
+    );
+    // надзиратель не успел поднять новый `serve`
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(g.alive(), Vec::<u32>::new(), "{}", s.log());
+    assert!(!health(port, &s.key()), "посредник не отвечает");
+    assert!(!s.path("run.json").exists(), "run.json снят");
+    assert_eq!(s.log_count("run.json снят"), 1, "{}", s.log());
+    let o = s.cmd().args(["proxy", "stop"]).output().unwrap();
+    assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+    assert!(
+        out(&o).contains("Посредник памяти не запущен"),
+        "{}",
+        out(&o)
+    );
+}
+
+/// Задача 11 (решение контроллера M9.1: перезапуск — `POST /_zam/drain`, новый `serve` поднимает
+/// надзиратель): `zam proxy restart` — код 0, строка «перезапущен: pid A → B», новый `serve`
+/// отвечает, надзиратель тот же.
+#[test]
+fn proxy_restart_new_serve() {
+    let s = Sandbox::new("restart-cmd");
+    let child = s.spawn_run(&[]);
+    let sup = child.id();
+    let _g = s.guard(Some(child));
+    let (old, _) = s.wait_up(None, UP_WAIT);
+    let o = s.cmd().args(["proxy", "restart"]).output().unwrap();
+    assert_eq!(o.status.code(), Some(0), "{}{}", out(&o), err(&o));
+    let (new, port) = s.wait_up(Some(old), UP_WAIT);
+    assert_ne!(new, old);
+    assert_eq!(port, s.port);
+    assert!(
+        out(&o).contains(&format!("Посредник памяти перезапущен: pid {old} → {new}")),
+        "{}",
+        out(&o)
+    );
+    assert!(s.is_zam(sup), "надзиратель тот же");
+    assert_eq!(
+        s.run_json().unwrap()["supervisor_pid"],
+        sup,
+        "{:?}",
+        s.run_json()
+    );
+}
+
+/// Решение контроллера M9.1: `serve` без надзирателя (`zam proxy serve` вручную) — `zam proxy
+/// restart` его не трогает (drain только остановил бы посредник): код 2, подсказка `zam proxy
+/// run`; `serve` жив и отвечает.
+#[test]
+fn proxy_restart_without_supervisor() {
+    let s = Sandbox::new("restart-alone");
+    let serve = s
+        .std_cmd()
+        .args(["proxy", "serve"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let _g = s.guard(Some(serve));
+    let (pid, port) = s.wait_up(None, UP_WAIT);
+    let o = s.cmd().args(["proxy", "restart"]).output().unwrap();
+    assert_eq!(o.status.code(), Some(2), "{}{}", out(&o), err(&o));
+    assert!(
+        err(&o).contains("надзиратель посредника не запущен"),
+        "{}",
+        err(&o)
+    );
+    assert!(err(&o).contains("zam proxy run"), "{}", err(&o));
+    assert!(s.is_zam(pid), "serve жив");
+    assert!(health(port, &s.key()), "serve отвечает");
+    assert_eq!(s.run_json().unwrap()["serve_pid"], pid);
+}
+
+/// Перенос (a) рецензии задачи 10 (решение контроллера M9.1): pid из `run.json` у процесса с
+/// другим именем (переименованная копия `zam`, ждёт stdin) — точно не наш: свой процесс вышел.
+/// `zam proxy stop` его не трогает, предупреждения нет, в журнале — по строке «не тронут»,
+/// `run.json` снят, код 0.
+#[test]
+fn proxy_stop_forgets_foreign_pid() {
+    let s = Sandbox::new("stop-foreign");
+    let other = s
+        .exe
+        .with_file_name(format!("zamfx{}", std::env::consts::EXE_SUFFIX));
+    if std::fs::hard_link(&s.exe, &other).is_err() {
+        std::fs::copy(&s.exe, &other).unwrap();
+    }
+    let stub = common::zam_std_at(&other)
+        .env("HOME", &s.home)
+        .env("USERPROFILE", &s.home)
+        .env("ZAM_TEST_AUTOSTART_DIR", s.home.join("autostart-stub"))
+        .current_dir(&s.home)
+        .args(["hook", "prompt", "--agent", "claude"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let pid = stub.id();
+    // заглушка — дочерний процесс теста: страж завершит её и при панике
+    let _g = s.guard(Some(stub));
+    wait_for("заглушка видна", IO_WAIT, || {
+        proc_of(pid).map(|_| ())
+    });
+    std::fs::write(
+        s.path("run.json"),
+        json!({
+            "serve_pid": pid,
+            "supervisor_pid": pid,
+            "port": s.port,
+            "version": "0.0.0",
+            "started_at": "2026-12-08T10:00:00Z",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let o = s.cmd().args(["proxy", "stop"]).output().unwrap();
+    assert_eq!(o.status.code(), Some(0), "{}{}", out(&o), err(&o));
+    assert!(!err(&o).contains("не остановлен"), "{}", err(&o));
+    assert!(
+        out(&o).contains("Посредник памяти не запущен"),
+        "{}",
+        out(&o)
+    );
+    assert!(proc_of(pid).is_some(), "заглушка жива");
+    for what in ["надзиратель", "serve"] {
+        assert_eq!(
+            s.log_count(&format!(
+                "{what} pid {pid} из run.json не тронут: это процесс zamfx"
+            )),
+            1,
+            "{}",
+            s.log()
+        );
+    }
+    assert!(!s.path("run.json").exists(), "run.json снят");
+}
+
+/// Перенос (d) рецензии задачи 10 (решение контроллера M9.1): хук Codex в сессии, заведомо в
+/// контрольной группе (маркер `holdout-…` в кэше проекта), отложенную заметку
+/// (`failed.handled.json` с `noted: false`) не берёт — файл не переписан (время изменения
+/// прежнее), заметка остаётся
+/// отложенной, вывод пустой.
+#[test]
+fn hook_holdout_codex_keeps_deferred_note() {
+    let s = Sandbox::new("holdout-deferred");
+    let _g = s.guard(None);
+    write_agents(&s.home, &json!({"v": 1, "agents": {}}));
+    let proj = s.home.join("proj");
+    let cache = proj.join(".zeroaimemory").join("cache");
+    std::fs::create_dir_all(&cache).unwrap();
+    let session = "sess-holdout-deferred";
+    std::fs::write(cache.join(format!("holdout-{}", session_part(session))), "").unwrap();
+    let handled = s.path("failed.handled.json");
+    let body = json!({
+        "reason": "посредник завершился с кодом 1",
+        "at": "2026-12-08T10:00:00Z",
+        "noted": false,
+    })
+    .to_string();
+    std::fs::write(&handled, &body).unwrap();
+    let old = std::time::SystemTime::now() - Duration::from_secs(3600);
+    std::fs::File::options()
+        .write(true)
+        .open(&handled)
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    let ev = json!({
+        "session_id": session,
+        "transcript_path": proj.join("t.jsonl"),
+        "cwd": proj,
+        "hook_event_name": "UserPromptSubmit",
+        "prompt": "проверка посредника",
+    })
+    .to_string();
+    let o = s
+        .cmd()
+        .env(common::PROXY_RUN_ON.0, common::PROXY_RUN_ON.1)
+        .current_dir(&proj)
+        .args(["hook", "prompt", "--agent", "codex"])
+        .write_stdin(ev.into_bytes())
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", err(&o));
+    assert!(out(&o).trim().is_empty(), "{}", out(&o));
+    assert_eq!(std::fs::read_to_string(&handled).unwrap(), body);
+    let mtime = std::fs::metadata(&handled).unwrap().modified().unwrap();
+    let drift = mtime.duration_since(old).unwrap_or_else(|e| e.duration());
+    assert!(
+        drift < Duration::from_secs(2),
+        "failed.handled.json переписан: {drift:?}"
+    );
 }

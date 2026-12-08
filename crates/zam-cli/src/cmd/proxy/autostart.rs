@@ -60,6 +60,31 @@ impl Autostart {
             Autostart::None => NO_AUTOSTART.to_string(),
         }
     }
+
+    /// Имя для `zam proxy status --json`: `windows_run`, `systemd_user`, `none`.
+    pub fn code(self) -> &'static str {
+        match self {
+            Autostart::WindowsRun => "windows_run",
+            Autostart::SystemdUser => "systemd_user",
+            Autostart::None => "none",
+        }
+    }
+}
+
+/// Поставленный автозапуск (`zam proxy status`, задача 11): Windows — значение [`RUN_NAME`] в
+/// [`RUN_KEY`] (`reg.exe query`), Linux — файл службы [`UNIT_NAME`]; подмена тестов — файл
+/// [`STUB_FILE`] (вид — по ОС, как у [`install`]). Прочие ОС — [`Autostart::None`].
+pub fn current() -> Autostart {
+    if let Some(dir) = test_dir() {
+        return if !dir.join(STUB_FILE).is_file() {
+            Autostart::None
+        } else if cfg!(windows) {
+            Autostart::WindowsRun
+        } else {
+            Autostart::SystemdUser
+        };
+    }
+    current_os()
 }
 
 /// Значение `zam-proxy` раздела [`RUN_KEY`]: `conhost.exe --headless` (без окна) с
@@ -219,6 +244,15 @@ fn install_os(exe: &Path) -> Result<Autostart, CliError> {
 }
 
 #[cfg(windows)]
+fn current_os() -> Autostart {
+    if tool("reg.exe", &["query", RUN_KEY, "/v", RUN_NAME]).is_ok() {
+        Autostart::WindowsRun
+    } else {
+        Autostart::None
+    }
+}
+
+#[cfg(windows)]
 fn uninstall_os() -> Result<(), CliError> {
     // значения нет — снимать нечего (`reg delete` ответил бы ошибкой)
     if tool("reg.exe", &["query", RUN_KEY, "/v", RUN_NAME]).is_err() {
@@ -283,6 +317,15 @@ fn install_os(exe: &Path) -> Result<Autostart, CliError> {
 }
 
 #[cfg(target_os = "linux")]
+fn current_os() -> Autostart {
+    if unit_dir().join(UNIT_NAME).is_file() {
+        Autostart::SystemdUser
+    } else {
+        Autostart::None
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn uninstall_os() -> Result<(), CliError> {
     let file = unit_dir().join(UNIT_NAME);
     if !file.exists() {
@@ -316,6 +359,11 @@ fn install_os(_exe: &Path) -> Result<Autostart, CliError> {
 #[cfg(not(any(windows, target_os = "linux")))]
 fn uninstall_os() -> Result<(), CliError> {
     Ok(())
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn current_os() -> Autostart {
+    Autostart::None
 }
 
 #[cfg(test)]
