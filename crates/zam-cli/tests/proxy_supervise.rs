@@ -991,6 +991,86 @@ fn proxy_disable_spares_unverified_pid() {
     }
 }
 
+/// Решение контроллера M9.1 (рецензия задачи 11, Important 2 и M6): `run.json` с pid живого `zam`
+/// песочницы, который сверить нельзя (тики запуска только у одной стороны, как в
+/// [`proxy_disable_spares_unverified_pid`]), — `zam proxy status` и `zam status` показывают одно
+/// состояние «не опознан» с pid и причиной, `zam proxy status` — код 2; по сети не ходят: на
+/// порт из `run.json` (слушатель теста) не приходит ни одного соединения, ключ не уходит.
+#[test]
+fn proxy_status_unverified_no_network() {
+    let s = Sandbox::new("status-unverified");
+    enabled_claude(&s);
+    let stub = s
+        .std_cmd()
+        .args(["hook", "prompt", "--agent", "claude"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let pid = stub.id();
+    let _g = s.guard(Some(stub));
+    wait_for("заглушка видна", IO_WAIT, || {
+        s.is_zam(pid).then_some(())
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut run = json!({
+        "serve_pid": pid,
+        "supervisor_pid": pid,
+        "port": port,
+        "version": "0.0.0",
+        "started_at": "2026-12-08T10:00:00Z",
+        "serve_created": 1,
+        "supervisor_created": 1,
+    });
+    if cfg!(windows) {
+        run["serve_start_ticks"] = json!(1);
+        run["supervisor_start_ticks"] = json!(1);
+    }
+    std::fs::write(s.path("run.json"), run.to_string()).unwrap();
+    let why = "тики запуска есть только у одной стороны";
+
+    let o = s
+        .cmd()
+        .args(["proxy", "status", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(2), "{}{}", out(&o), err(&o));
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(v["state"], "unverified", "{v}");
+    assert_eq!(v["running"], false);
+    assert_eq!(v["pid"], pid);
+    assert_eq!(v["port"], port);
+    assert!(
+        v["reason"].as_str().is_some_and(|r| r.starts_with(why)),
+        "{v}"
+    );
+    let line = format!("Посредник памяти: не опознан (pid {pid} из run.json: {why}");
+    let o = s.cmd().args(["proxy", "status"]).output().unwrap();
+    assert_eq!(o.status.code(), Some(2), "{}", err(&o));
+    assert!(out(&o).starts_with(&line), "{}", out(&o));
+    // `zam status` без сервера: строки посредника печатаются и тогда (он локальный)
+    let down = format!("http://127.0.0.1:{}", free_port());
+    let o = s
+        .cmd()
+        .args(["status", "--url", &down, "--token", "t"])
+        .output()
+        .unwrap();
+    assert!(out(&o).contains(&line), "{}{}", out(&o), err(&o));
+    let o = s.cmd().args(["proxy", "restart"]).output().unwrap();
+    assert_eq!(o.status.code(), Some(1), "{}", err(&o));
+    assert!(err(&o).contains("не опознан"), "{}", err(&o));
+    // ни одного соединения на порт из run.json — ни status, ни restart
+    match listener.accept() {
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+        other => panic!("соединение на порт из run.json: {other:?}"),
+    }
+    assert!(s.is_zam(pid), "заглушка жива");
+    assert!(s.path("run.json").exists());
+}
+
 /// Решение контроллера M9.1 (повторная рецензия задачи 10, N3): включение снимает `failed.json`
 /// само, под `agents.lock`, до записи `agents.json` — хук с аварийным возвратом после него не
 /// выключает только что включённого агента.
@@ -1199,10 +1279,12 @@ fn hook_failed_note_in_holdout() {
 
 /// Задача 11 (решение контроллера M9.1: остановка — `supervise::stop_running`): `zam proxy stop`
 /// останавливает надзирателя и `serve` — оба процесса завершаются, посредник не отвечает,
-/// `run.json` снят, код 0; повторная остановка — «не запущен», код 0.
+/// `run.json` снят, код 0; агент включён — строка «агенты остаются включёнными — ближайший хук
+/// поднимет посредник снова» (рецензия задачи 11, M1); повторная остановка — «не запущен», код 0.
 #[test]
 fn proxy_stop_stops_both() {
     let s = Sandbox::new("stop-both");
+    enabled_claude(&s);
     let child = s.spawn_run(&[]);
     let sup = child.id();
     let g = s.guard(Some(child));
@@ -1216,6 +1298,14 @@ fn proxy_stop_stops_both() {
         out(&o)
     );
     assert!(!err(&o).contains("не остановлен"), "{}", err(&o));
+    assert!(
+        out(&o).contains(
+            "Агенты остаются включёнными — ближайший хук поднимет посредник снова; выключить: \
+             zam proxy disable"
+        ),
+        "{}",
+        out(&o)
+    );
     wait_for(
         "надзиратель и serve завершились",
         UP_WAIT,

@@ -595,3 +595,43 @@ fn zam_proxy_mode_put_403_hint() {
     }
     assert_eq!(seen.lock().unwrap().len(), before, "без запросов к серверу");
 }
+
+/// Решение контроллера M9.1 (рецензия задачи 11, M4): сервер без маршрута режимов (404) и без
+/// признака `memory_proxy` в `/health` — «сервер не поддерживает режимы посредника памяти», код
+/// 2, как у `zam usage`; `/health` не ответил — не «не поддерживает», а ошибка запроса как есть.
+#[test]
+fn zam_proxy_mode_old_server_code_2() {
+    let s = Sandbox::new("mode-old");
+    let run = |health: &'static str| {
+        let (url, _) =
+            common::stub_body(Arc::new(move |_: &str, path: &str, _: usize, _: &Value| {
+                if path == "/api/v1/health" && !health.is_empty() {
+                    return (200, health.to_string(), Duration::ZERO);
+                }
+                (404, r#"{"status":404}"#.to_string(), Duration::ZERO)
+            }));
+        common::zam_cmd()
+            .env("ZAM_URL", &url)
+            .env("ZAM_TOKEN", TOKEN)
+            .env("HOME", &s.home)
+            .env("USERPROFILE", &s.home)
+            .current_dir(&s.repo)
+            .args(["proxy", "mode"])
+            .output()
+            .unwrap()
+    };
+    let o = run(r#"{"status":"ok","version":"0.0.35-m8.10","features":["m6"]}"#);
+    let err = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert_eq!(o.status.code(), Some(2), "{err}");
+    assert!(
+        err.contains(
+            "сервер не поддерживает режимы посредника памяти (нужна версия с memory_proxy)"
+        ),
+        "{err}"
+    );
+    // `/health` отвечает 404 — признак не узнать: ошибка запроса режимов, не «не поддерживает»
+    let o = run("");
+    let err = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert_ne!(o.status.code(), Some(0), "{err}");
+    assert!(!err.contains("не поддерживает"), "{err}");
+}

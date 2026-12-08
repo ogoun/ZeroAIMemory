@@ -321,7 +321,11 @@ async fn status_shows_client_and_update_hint() {
     ];
     let o = run(down, Some("0.0.1")).await.unwrap();
     assert_eq!(o.status.code(), Some(2), "{}", err(&o));
-    assert_eq!(out(&o), "Клиент:   zam 0.0.1\n", "{}", err(&o));
+    // первая строка — клиент; ниже — строка посредника памяти (он локальный, M9.1 задача 11)
+    let s = out(&o);
+    assert!(s.starts_with("Клиент:   zam 0.0.1\n"), "{s}{}", err(&o));
+    assert!(s.contains("\nПосредник памяти: "), "{s}{}", err(&o));
+    assert!(!s.contains("Сервер:"), "{s}");
     assert!(err(&o).contains("недоступен"), "{}", err(&o));
 }
 

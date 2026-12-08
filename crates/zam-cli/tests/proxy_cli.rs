@@ -1,10 +1,11 @@
 //! Команды состояния посредника памяти и расхода моделей (M9.1 §9, §8.3, задача 11): `zam proxy
 //! status [--json]` (устойчивый контракт ключей), строка «Посредник памяти» и аварийное состояние
-//! в `zam status` (без аварийного возврата), `zam usage` против сервера в процессе тестов и
-//! против старого сервера, `zam proxy stop|restart` без запущенного посредника.
+//! в `zam status` (без аварийного возврата), одно состояние у обеих команд («работает, но не
+//! ответил»), `zam usage` против сервера в процессе тестов и против старого сервера, `zam proxy
+//! stop|restart` без запущенного посредника.
 //!
 //! Тесты остановки и перезапуска работающего посредника (надзиратель и `serve` — процессы со
-//! стражем) — в `tests/proxy_supervise.rs`.
+//! стражем) и состояния «не опознан» — в `tests/proxy_supervise.rs`.
 //!
 //! Безопасность: домашний каталог — песочница (`HOME`, `USERPROFILE`); `common::zam_cmd` снимает
 //! переменные агентов и ставит заглушку автозапуска; `serve` — [`common::proxy::Proxy`]
@@ -12,10 +13,12 @@
 //! проверки, что `zam status` не делает возврата, — там включённых агентов нет).
 mod common;
 
+use std::io::{BufRead, BufReader, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use common::proxy::{Proxy, proxy_dir, write_agents};
@@ -43,8 +46,9 @@ fn zam(home: &Path) -> assert_cmd::Command {
 }
 
 /// Ключи `zam proxy status --json` (устойчивый контракт, `docs/cli-reference.md`).
-const STATUS_KEYS: [&str; 26] = [
+const STATUS_KEYS: [&str; 27] = [
     "state",
+    "reason",
     "running",
     "version",
     "pid",
@@ -95,6 +99,7 @@ fn proxy_status_json_fields() {
     }
     assert_eq!(v.as_object().unwrap().len(), STATUS_KEYS.len(), "{v}");
     assert_eq!(v["state"], "running", "{v}");
+    assert_eq!(v["reason"], Value::Null);
     assert_eq!(v["running"], true);
     assert_eq!(v["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(v["pid"], p.child.id());
@@ -147,6 +152,97 @@ fn proxy_status_json_fields() {
         "{}",
         out(&o)
     );
+}
+
+/// Заглушка на `127.0.0.1:0` вместо `serve`: на любой запрос — 503 и закрытие. Порт и число
+/// принятых соединений.
+fn busy_stub() -> (u16, Arc<AtomicUsize>) {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let n = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&n);
+    std::thread::spawn(move || {
+        for c in l.incoming() {
+            let Ok(mut c) = c else { continue };
+            seen.fetch_add(1, Ordering::SeqCst);
+            let _ = c.set_read_timeout(Some(Duration::from_secs(5)));
+            let Ok(read) = c.try_clone() else { continue };
+            let mut r = BufReader::new(read);
+            // заголовки запроса — до пустой строки
+            loop {
+                let mut line = String::new();
+                match r.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) if line == "\r\n" => break,
+                    Ok(_) => {}
+                }
+            }
+            let _ = c.write_all(
+                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+        }
+    });
+    (port, n)
+}
+
+/// Решение контроллера M9.1 (рецензия задачи 11, Important 2): свой `serve` жив, а на порту из
+/// `run.json` отвечает 503 (заглушка теста вместо него) — `zam proxy status` не пишет «не
+/// запущен»: `state: not_responding`, причина «занят (ответ 503)», pid и порт из `run.json`, код
+/// 2; `zam status` в ту же минуту показывает то же состояние (общая функция состояния).
+#[test]
+fn proxy_status_not_responding() {
+    let home = common::sandbox("proxy-cli", "status-busy");
+    write_agents(
+        &home,
+        &json!({"v": 1, "agents": {"codex": {"enabled": true}}}),
+    );
+    let p = Proxy::start(home.clone(), &[]);
+    let (port, asked) = busy_stub();
+    let run_path = proxy_dir(&home).join("run.json");
+    let mut run: Value =
+        serde_json::from_str(&std::fs::read_to_string(&run_path).unwrap()).unwrap();
+    assert_eq!(run["serve_pid"], p.child.id(), "{run}");
+    run["port"] = json!(port);
+    std::fs::write(&run_path, run.to_string()).unwrap();
+
+    let o = zam(&home)
+        .args(["proxy", "status", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(2), "{}{}", out(&o), err(&o));
+    let v: Value = serde_json::from_str(&out(&o)).unwrap();
+    assert_eq!(v.as_object().unwrap().len(), STATUS_KEYS.len(), "{v}");
+    assert_eq!(v["state"], "not_responding", "{v}");
+    assert_eq!(v["reason"], "занят (ответ 503)", "{v}");
+    assert_eq!(v["running"], false);
+    assert_eq!(v["pid"], p.child.id());
+    assert_eq!(v["port"], port);
+    for k in ["version", "conns", "requests", "dropped"] {
+        assert_eq!(v[k], Value::Null, "{k}: {v}");
+    }
+    assert!(asked.load(Ordering::SeqCst) >= 1, "serve спрошен");
+
+    let o = zam(&home).args(["proxy", "status"]).output().unwrap();
+    assert_eq!(o.status.code(), Some(2), "{}", err(&o));
+    let text = out(&o);
+    let line = "Посредник памяти: работает, но не ответил: занят (ответ 503)";
+    assert!(text.starts_with(&format!("{line}\n")), "{text}");
+    assert!(!text.contains("не запущен"), "{text}");
+    assert!(!text.contains("Запустить:"), "{text}");
+
+    let url = status_stub();
+    let o = status(&home, &url, false, &[]);
+    assert_eq!(o.status.code(), Some(0), "{}{}", out(&o), err(&o));
+    assert!(
+        out(&o).contains(&format!("{line} — подробнее: zam proxy status")),
+        "{}",
+        out(&o)
+    );
+    let o = status(&home, &url, true, &[]);
+    let v: Value = serde_json::from_str(&out(&o)).unwrap();
+    assert_eq!(v["proxy"]["state"], "not_responding", "{v}");
+    assert_eq!(v["proxy"]["reason"], "занят (ответ 503)", "{v}");
+    assert_eq!(v["proxy"]["pid"], p.child.id());
 }
 
 /// Заглушка сервера для `zam status`: `/health` и `/spaces` — 200, прочее — 404.
@@ -212,6 +308,7 @@ fn zam_status_proxy_line() {
     let o = status(&home, &url, true, &[]);
     let v: Value = serde_json::from_str(&out(&o)).unwrap();
     assert_eq!(v["proxy"]["state"], "not_running", "{v}");
+    assert_eq!(v["proxy"]["reason"], Value::Null, "{v}");
     assert_eq!(v["proxy"]["agents"], json!(["claude-code"]));
 
     // аварийное состояние: показывается, но возврата нет
@@ -472,6 +569,16 @@ fn zam_usage_old_server_code_2() {
             .any(|(m, p, _)| m == "GET" && p.starts_with("/api/v1/usage/models?")),
         "{s:?}"
     );
+    drop(s);
+
+    // рецензия задачи 11, M4 (решение контроллера M9.1): `/health` не ответил (404) — признак не
+    // узнать, это не «не поддерживает»: ошибка запроса расхода как есть (общий `old_server`)
+    let (url, _) = common::stub_with(Arc::new(move |_: &str, _: &str, _: usize| {
+        (404, not_found, Duration::ZERO)
+    }));
+    let o = usage(&cwd, &url, "t", &[]);
+    assert_ne!(o.status.code(), Some(0), "{}", err(&o));
+    assert!(!err(&o).contains("не поддерживает"), "{}", err(&o));
 }
 
 /// Задача 11: без запущенного посредника `zam proxy stop` — «не запущен», код 0; `zam proxy

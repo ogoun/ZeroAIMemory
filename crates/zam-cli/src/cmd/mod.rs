@@ -473,11 +473,24 @@ pub fn has_feature(health: &Value, f: &str) -> bool {
 /// `feature` (у сервера до M6 нет и самого поля) — код 1 с текстом `old`; флаг есть или `/health`
 /// не ответил — `e` как есть (например, 404 — нет такой записи, код 5).
 pub fn old_server(ctx: &Ctx, e: CliError, statuses: &[u16], feature: &str, old: &str) -> CliError {
+    old_server_code(ctx, e, statuses, feature, old, EXIT_CONFIG)
+}
+
+/// [`old_server`] с кодом выхода `code` у ответа «старый сервер»: у команд посредника памяти
+/// (`zam usage`, `zam proxy mode`) — 2, «сервер не поддерживает …» (решение контроллера M9.1).
+pub fn old_server_code(
+    ctx: &Ctx,
+    e: CliError,
+    statuses: &[u16],
+    feature: &str,
+    old: &str,
+    code: u8,
+) -> CliError {
     if !e.http_status().is_some_and(|s| statuses.contains(&s)) {
         return e;
     }
     match ctx.client.get("/health", &[]).and_then(read_json) {
-        Ok(h) if !has_feature(&h, feature) => CliError::config(old),
+        Ok(h) if !has_feature(&h, feature) => CliError::new(code, old),
         _ => e,
     }
 }

@@ -73,9 +73,11 @@
 //!   [`CREATED_SLACK_MS`]). Без записи вовсе (прежний `run.json`, ОС без тиков) — по
 //!   `started_at`: надзиратель создан не позже, `serve` — не раньше чем за [`READY_WAIT`] до него.
 //!   Не совпало (другое имя, время, загрузка — [`Owned::Foreign`]) или сверить нельзя (тики только
-//!   у одной стороны, имя или время не читаются — [`Owned::Unverified`]) — процесс не трогается,
-//!   одна строка в журнал. Приём под надзор пишет в `run.json` pid и время создания надзирателя с
-//!   нынешней меткой загрузки (`host`).
+//!   у одной стороны, имя или время не читаются, метка загрузки неизвестна —
+//!   [`Owned::Unverified`]) — процесс не трогается, одна строка в журнал; ключ управления на порт
+//!   из такого `run.json` не отправляется ([`wait_health`]; решение контроллера M9.1: порт мог
+//!   занять чужой процесс). Приём под надзор пишет в `run.json` pid и время создания надзирателя
+//!   с нынешней меткой загрузки (`host`).
 //! - **Тесты** (отладочная сборка и фича `test-hooks`): `ZAM_TEST_PROXY_FAST=1` делит паузы и
 //!   срок проверки на 20 ([`FAST_DIV`]); срок `ready` и окно неудач — нет (решение контроллера
 //!   M9.1: пять неудач под нагрузкой не всегда укладываются в 6 с). `ZAM_TEST_PROXY_RUN=0` — хуки
@@ -134,7 +136,9 @@ pub const HOOK_LOCK_WAIT: Duration = Duration::from_millis(200);
 /// Шаг надзора: строки stdout, выход процесса, `serve.lock` принятого `serve`.
 pub const TICK: Duration = Duration::from_millis(100);
 /// Срок одного запроса к `/_zam/*` (подключение, запись, чтение).
-const CONTROL_TIMEOUT: Duration = Duration::from_secs(2);
+pub const CONTROL_TIMEOUT: Duration = Duration::from_secs(2);
+/// Причина: ключ управления не читается (без пути к секрету — только имя файла).
+pub const KEY_UNREADABLE: &str = "ключ ~/.zeroaimemory/proxy/key не читается";
 /// Делитель сроков `ZAM_TEST_PROXY_FAST=1`.
 const FAST_DIV: u32 = 20;
 /// Строк stderr `serve` для причины неудачи.
@@ -277,8 +281,9 @@ pub enum Owned {
 struct Recorded {
     /// Время создания процесса.
     mark: StartMark,
-    /// Метка среды и загрузки записи совпала с нынешней ([`procs::host_id`]): тики — от загрузки.
-    same_boot: bool,
+    /// Метка среды и загрузки записи ([`procs::host_id`]) совпала с нынешней: тики — от той же
+    /// загрузки; `None` — сравнить нельзя (метки нет в `run.json` или её не дала система).
+    same_boot: Option<bool>,
     /// Время записи `run.json` (`started_at`), секунды Unix.
     started: Option<i64>,
 }
@@ -290,7 +295,9 @@ struct Recorded {
 /// а тиков у процесса нет — по времени записи `started` (доли секунды отброшены): надзиратель
 /// создан не позже, `serve` — не раньше чем за [`READY_WAIT`] до неё. Другое имя, несовпавшее
 /// время, запись другой загрузки — точно чужой ([`Owned::Foreign`]); тики только у одной
-/// стороны, имя или время не прочитались — сверить нельзя ([`Owned::Unverified`]).
+/// стороны, имя или время не прочитались, метка загрузки неизвестна (нет в `run.json` или её не
+/// дала система) — сверить нельзя ([`Owned::Unverified`]; решение контроллера M9.1, рецензия
+/// задачи 11).
 fn judge(p: Option<&ProcInfo>, me: &str, rec: &Recorded, role: Role) -> Owned {
     let Some(p) = p else {
         return Owned::Gone;
@@ -305,8 +312,18 @@ fn judge(p: Option<&ProcInfo>, me: &str, rec: &Recorded, role: Role) -> Owned {
         return Owned::Foreign(format!("это процесс {name}"));
     }
     let probed = StartMark::of(p);
-    if rec.mark.ticks.is_some() && probed.ticks.is_some() && !rec.same_boot {
-        return Owned::Foreign("run.json другой загрузки системы".to_string());
+    if rec.mark.ticks.is_some() && probed.ticks.is_some() {
+        // тики сравнимы только в одной загрузке; метка неизвестна — не «другая загрузка»
+        // **[решение контроллера M9.1]**
+        match rec.same_boot {
+            Some(true) => {}
+            Some(false) => return Owned::Foreign("run.json другой загрузки системы".to_string()),
+            None => {
+                return Owned::Unverified(
+                    "метка загрузки системы неизвестна (run.json или система)".to_string(),
+                );
+            }
+        }
     }
     let ok = if rec.mark == StartMark::default() && probed.ticks.is_none() {
         let Some(at) = probed.ms else {
@@ -355,7 +372,11 @@ pub fn own(run: &RunInfo, role: Role) -> Owned {
     };
     let rec = Recorded {
         mark,
-        same_boot: run.host.is_some() && run.host == procs::host_id(),
+        same_boot: run
+            .host
+            .as_ref()
+            .zip(procs::host_id())
+            .map(|(rec, now)| *rec == now),
         started: zam_core::time::unix_secs(&run.started_at),
     };
     judge(procs::probe(pid).as_ref(), &me, &rec, role)
@@ -1150,12 +1171,14 @@ fn spawn_supervisor(exe: &Path, home: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Ждать ответа `/_zam/health` живого `serve` из `run.json` до `wait`: порт или `None`.
+/// Ждать ответа `/_zam/health` своего живого `serve` из `run.json` до `wait`: порт или `None`.
+/// Ключ управления уходит только своему `serve` ([`live_run`]): `run.json` с чужим или не
+/// опознанным pid — порт мог занять чужой процесс (решение контроллера M9.1, рецензия задачи 11).
 pub fn wait_health(home: &Path, wait: Duration) -> Option<u16> {
     let paths = ProxyPaths::new(home);
     let until = Instant::now() + wait;
     loop {
-        if let (Some(run), Ok(Some(key))) = (read_run(&paths), control::read_key(&paths))
+        if let (Some(run), Ok(Some(key))) = (live_run(&paths), control::read_key(&paths))
             && health(run.port, &key)
         {
             return Some(run.port);
@@ -1286,9 +1309,12 @@ pub fn stop_running(home: &Path) -> Vec<String> {
                 log(&paths, &format!("serve pid {pid}: остановка (drain)"));
                 lines.push(STOPPED_DRAIN.to_string());
             }
-            Err(line) => {
+            Err(e) => {
                 clean = false;
-                lines.push(line);
+                lines.push(format!(
+                    "{WARN}посредник памяти не остановлен: {}",
+                    e.reason()
+                ));
             }
         },
         Owned::Gone => {
@@ -1317,28 +1343,49 @@ pub fn stop_running(home: &Path) -> Vec<String> {
     lines
 }
 
-/// `POST /_zam/drain` своему `serve` из `run.json` `run`: 202 — `Ok`; иначе — строка-предупреждение
-/// отчёта.
-fn drain_serve(paths: &ProxyPaths, run: &RunInfo) -> Result<(), String> {
+/// Почему `/_zam/drain` не прошёл ([`drain_serve`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DrainError {
+    /// Ключ управления не читается.
+    Key,
+    /// `serve` не принял запрос (статус не 202) или не ответил: причина.
+    Request(String),
+}
+
+impl DrainError {
+    /// Причина для человека, без секретов.
+    pub fn reason(&self) -> String {
+        match self {
+            DrainError::Key => KEY_UNREADABLE.to_string(),
+            DrainError::Request(why) => why.clone(),
+        }
+    }
+}
+
+/// `POST /_zam/drain` своему `serve` из `run.json` `run` (общий у `zam proxy stop` и `zam proxy
+/// restart` — решение контроллера M9.1): 202 — `Ok`. Вызывающий сам проверяет, что `serve` свой.
+pub fn drain_serve(paths: &ProxyPaths, run: &RunInfo) -> Result<(), DrainError> {
     let key = match control::read_key(paths) {
         Ok(Some(key)) => key,
-        _ => {
-            return Err(format!(
-                "{WARN}посредник памяти не остановлен: ключ ~/.zeroaimemory/proxy/key не читается"
-            ));
-        }
+        _ => return Err(DrainError::Key),
     };
     match control_request(run.port, &key, "POST", "/_zam/drain") {
         Ok((202, _)) => Ok(()),
-        Ok((status, _)) => Err(format!(
-            "{WARN}посредник памяти не остановлен: /_zam/drain ответил {status}"
-        )),
-        Err(e) => Err(format!("{WARN}посредник памяти не остановлен: {e}")),
+        Ok((status, _)) => Err(DrainError::Request(format!("/_zam/drain ответил {status}"))),
+        Err(e) => Err(DrainError::Request(e.to_string())),
     }
 }
 
 /// Снять `run.json` после остановки ([`stop_running`]): только если в нём всё ещё `run` — новый
 /// `serve` (поднятый хуком сразу после остановки) свою запись не теряет. Сбой — строка в журнал.
+///
+/// Окно гонки (рецензия задачи 11, решение контроллера M9.1 — описать, не закрывать): между
+/// сверкой и `remove_file` новый `serve`, поднятый хуком, может успеть записать свой `run.json`
+/// — тогда снимется уже его запись. Окно — микросекунды, а новый `serve` появляется не раньше
+/// старта нового надзирателя (сотни мс после остановки). Последствие не опасно: посредник
+/// работает, но до следующей записи `run.json` (перезапуск `serve` надзирателем) `zam proxy
+/// status` и `zam status` покажут «не запущен», а `zam proxy stop` его не найдёт; ключ чужому
+/// процессу не уходит — без `run.json` команды по сети не ходят.
 fn forget_run(paths: &ProxyPaths, run: &RunInfo) {
     if read_run(paths).as_ref() != Some(run) {
         return;
@@ -1492,7 +1539,7 @@ mod tests {
         };
         let rec = |ms: Option<u64>, started: Option<i64>| Recorded {
             mark: StartMark { ms, ticks: None },
-            same_boot: false,
+            same_boot: Some(false),
             started,
         };
         let own = |pi: &ProcInfo, created: Option<u64>, started: Option<i64>, role: Role| {
@@ -1564,7 +1611,7 @@ mod tests {
             started_at: Some(at),
             start_ticks: ticks,
         };
-        let rec = |ticks: Option<u64>, same_boot: bool| Recorded {
+        let rec = |ticks: Option<u64>, same_boot: Option<bool>| Recorded {
             mark: StartMark {
                 ms: Some(t0),
                 ticks,
@@ -1581,27 +1628,45 @@ mod tests {
         for shift in [5_000, 3_600_000] {
             let shifted = p(t0 + shift, Some(500));
             assert_eq!(
-                judge_as(&shifted, &rec(Some(500), true)),
+                judge_as(&shifted, &rec(Some(500), Some(true))),
                 [Owned::Own, Owned::Own]
             );
             let back = p(t0 - shift, Some(500));
             assert_eq!(
-                judge_as(&back, &rec(Some(500), true)),
+                judge_as(&back, &rec(Some(500), Some(true))),
                 [Owned::Own, Owned::Own]
             );
         }
         // те же мс, другие тики — pid у другого процесса
-        assert!(foreign(judge_as(&p(t0, Some(501)), &rec(Some(500), true))));
+        assert!(foreign(judge_as(
+            &p(t0, Some(501)),
+            &rec(Some(500), Some(true))
+        )));
         // тики только у одной стороны — не решить (рецензия задачи 10: не «точно чужой»)
-        assert!(unverified(judge_as(&p(t0, None), &rec(Some(500), true))));
-        assert!(unverified(judge_as(&p(t0, Some(500)), &rec(None, true))));
+        assert!(unverified(judge_as(
+            &p(t0, None),
+            &rec(Some(500), Some(true))
+        )));
+        assert!(unverified(judge_as(
+            &p(t0, Some(500)),
+            &rec(None, Some(true))
+        )));
         // запись другой загрузки (или среды): тики от другой загрузки — свой процесс той
         // загрузки уже не живёт
-        assert!(foreign(judge_as(&p(t0, Some(500)), &rec(Some(500), false))));
+        assert!(foreign(judge_as(
+            &p(t0, Some(500)),
+            &rec(Some(500), Some(false))
+        )));
+        // метка загрузки неизвестна (нет в run.json или у системы) — не «другая загрузка», а
+        // сверить нельзя (решение контроллера M9.1, рецензия задачи 11, M5)
+        assert!(unverified(judge_as(
+            &p(t0, Some(500)),
+            &rec(Some(500), None)
+        )));
         // прежний `run.json` без времени создания на Linux — тики только у процесса
         let legacy = Recorded {
             mark: StartMark::default(),
-            same_boot: true,
+            same_boot: Some(true),
             started: Some((t0 / 1000) as i64),
         };
         assert!(unverified(judge_as(&p(t0, Some(500)), &legacy)));

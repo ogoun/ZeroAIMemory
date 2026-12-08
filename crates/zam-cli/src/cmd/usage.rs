@@ -9,10 +9,12 @@
 //!   строка заголовка, строка «итого» ([`table`]); под ней — окно. Ключ группы «решение» без GUID
 //!   — «вне проекта». `--json` — ответ сервера как есть.
 //! - Сервер без маршрута (404) и без признака `memory_proxy` — «сервер не поддерживает расход
-//!   моделей (нужна версия с memory_proxy)», код 2 (решение контроллера M9.1).
+//!   моделей (нужна версия с memory_proxy)», код 2; проверка признака — общий помощник
+//!   [`super::old_server_code`], `/health` не ответил — ошибка запроса как есть, не «не
+//!   поддерживает» (решение контроллера M9.1).
 use serde_json::Value;
 
-use super::{Ctx, emit, emit_json, has_feature};
+use super::{Ctx, emit, emit_json, old_server_code};
 use crate::client::{CliError, EXIT_UNREACHABLE, read_json};
 use crate::cmd::proxy::settings::agent_arg;
 
@@ -147,23 +149,11 @@ pub fn run(ctx: &Ctx, agent: Option<&str>, days: u32, by: UsageBy) -> Result<(),
         .client
         .get("/usage/models", &q)
         .and_then(read_json)
-        .map_err(|e| old_server(ctx, e))?;
+        .map_err(|e| old_server_code(ctx, e, &[404], FEATURE, OLD_SERVER, EXIT_UNREACHABLE))?;
     if ctx.json {
         return emit_json(&v);
     }
     emit(table(&v, by).as_bytes())
-}
-
-/// Ошибка `e` запроса расхода: 404, а в `GET /health` нет признака `memory_proxy` (или он не
-/// ответил) — [`OLD_SERVER`], код 2; иначе — `e`.
-fn old_server(ctx: &Ctx, e: CliError) -> CliError {
-    if e.http_status() != Some(404) {
-        return e;
-    }
-    match ctx.client.get("/health", &[]).and_then(read_json) {
-        Ok(h) if has_feature(&h, FEATURE) => e,
-        _ => CliError::new(EXIT_UNREACHABLE, OLD_SERVER),
-    }
 }
 
 #[cfg(test)]

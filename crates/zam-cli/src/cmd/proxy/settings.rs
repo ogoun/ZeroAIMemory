@@ -56,8 +56,8 @@ use super::project::{Projects, Registration};
 use super::record;
 use super::state::SessionState;
 use super::step::new_turn;
-use crate::client::{CliError, EXIT_TOKEN, Retry, Timeouts, read_json};
-use crate::cmd::{Common, Ctx, connect, emit_json, old_server, solution_guid};
+use crate::client::{CliError, EXIT_TOKEN, EXIT_UNREACHABLE, Retry, Timeouts, read_json};
+use crate::cmd::{Common, Ctx, connect, emit_json, old_server_code, solution_guid};
 
 /// Срок свежести режимов проекта с сервера (§6.2).
 pub const MODES_TTL: Duration = Duration::from_secs(60);
@@ -393,12 +393,12 @@ fn get_settings(ctx: &Ctx, guid: &str) -> Result<Value, CliError> {
     ctx.client
         .get("/proxy/settings", &[("solution", guid)])
         .and_then(read_json)
-        .map_err(|e| old_server(ctx, e, &[404], FEATURE, OLD_SERVER))
+        .map_err(|e| old_server_code(ctx, e, &[404], FEATURE, OLD_SERVER, EXIT_UNREACHABLE))
 }
 
-/// Сервер без режимов посредника.
+/// Сервер без режимов посредника: код 2, как у `zam usage` (решение контроллера M9.1).
 const OLD_SERVER: &str =
-    "сервер без режимов посредника памяти (признак memory_proxy): обновите сервер zam";
+    "сервер не поддерживает режимы посредника памяти (нужна версия с memory_proxy)";
 
 /// `PUT /solutions/{guid}/proxy` с выбором `body`; 403 без особого вида (токен — не человек) —
 /// совет про WebUI, код 3.
@@ -418,7 +418,7 @@ fn put_settings(ctx: &Ctx, guid: &str, body: &Value) -> Result<Value, CliError> 
             if e.http_status() == Some(403) && kind == "about:blank" {
                 return CliError::new(EXIT_TOKEN, PUT_HINT);
             }
-            old_server(ctx, e, &[404, 405], FEATURE, OLD_SERVER)
+            old_server_code(ctx, e, &[404, 405], FEATURE, OLD_SERVER, EXIT_UNREACHABLE)
         })
 }
 
