@@ -9,7 +9,13 @@
 //!   (200 `existing: true`, статус — каким он стал); открытых кандидатов
 //!   [`zam_store::proposals::PROPOSALS_OPEN_MAX`] — 409 `/problems/proposals-full`. Ответ 201
 //!   `{proposal: "o:<id>", status: "proposed", existing: false}`. Автор — сессия запроса
-//!   (`X-Zam-Session`, `session_id`), если есть.
+//!   (`X-Zam-Session`, `session_id`), если есть. **Цель** (M9.1, правила проекта §8.2):
+//!   `scope: "all"` (по умолчанию, Rules) | `"project"` — каталог `rules/` своего решения
+//!   (`solution` или `X-Zam-Solution`; нет обоих — 400, нет решения — 404, чужое — 422, вне
+//!   области токена — 403); путь, дубли и пересечения — в пределах цели; `dedup_key` у
+//!   `project` — с адресом `<GUID>:/rules/<путь>`. Карточка — `scope`, `solution` по пространству
+//!   предложения; `accept {scope?, solution?}` — принятие в другую цель (`space_id` предложения
+//!   меняется на пространство цели).
 //! - `GET /proposals?type=&status=&author=&limit=` → `{proposals: […]}`: `type` — `rule` (по
 //!   умолчанию; иное — 400), `status` — один из статусов (без него — все, кроме `skipped`: отказ
 //!   исполнителя человеку не показывается), `author` — `me` (агенты пользователя запроса, то же,
@@ -72,6 +78,7 @@
 //! служебные данные (ссылка `o:`): `memory_read` их не читает, в экспорт и архив пространства не
 //! входят; маршруты — вне `memory_routes` (предложение само ничего не меняет в памяти).
 
+use std::collections::HashMap;
 use std::sync::LazyLock;
 
 use axum::Extension;
@@ -82,7 +89,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use zam_core::Id;
+use zam_core::{Id, SolutionGuid};
 use zam_store::proposals::{
     self as pr, Decided, Decision, DecisionKind, InsertOutcome, ListFilter, NewProposal, Proposal,
     ProposalAuthor, ProposalStatus, ProposalType,
@@ -99,7 +106,7 @@ use crate::config::WorksMode;
 use crate::error::ApiError;
 use crate::works::explain;
 use crate::works::package::{MASK_LITERAL_REASON, check_mask_literal};
-use crate::works::rules::{self, RuleError};
+use crate::works::rules::{self, RuleError, RuleScope, RuleTarget};
 
 /// Предложений в ответе `GET /proposals` по умолчанию.
 pub const LIST_LIMIT_DEFAULT: usize = 50;
@@ -133,10 +140,30 @@ fn parse_type(raw: Option<&str>) -> Result<ProposalType, ApiError> {
     }
 }
 
-/// Предложение как JSON (карточка списка); токену — с маской. У `tidy` — ещё поля кандидата
-/// уборки из `payload` (`candidate`, `signals`, `records`, `ops`, `op`); `stale` ставит
-/// вызывающий ([`mark_live`]).
-pub fn proposal_json(p: &Principal, x: &Proposal) -> Value {
+/// Справочник пространств базы для карточек (id → пространство): цель кандидата в Rules
+/// (M9.1, правила проекта §8.4) — один раз на ответ.
+pub type Spaces = HashMap<Id, zam_store::Space>;
+
+/// [`Spaces`] базы `db`.
+pub async fn spaces_of(db: &zam_store::Db) -> Result<Spaces, ApiError> {
+    Ok(zam_store::list_spaces(db)
+        .await?
+        .into_iter()
+        .map(|s| (s.id, s))
+        .collect())
+}
+
+/// Цель кандидата в Rules `x` по его пространству (справочник `spaces`): Rules — `all`, решение —
+/// `project`; пространства нет — `None` (карточка — `scope: "all"`, как у прошлых версий).
+fn target_of(spaces: &Spaces, x: &Proposal) -> Option<RuleTarget> {
+    spaces.get(&x.space_id).and_then(RuleTarget::of)
+}
+
+/// Предложение как JSON (карточка списка); токену — с маской. У `rule` — цель `scope` (`all` |
+/// `project`) и `solution` (GUID решения цели или `null`) по справочнику пространств `spaces`
+/// (M9.1, правила проекта §8.4). У `tidy` — ещё поля кандидата уборки из `payload`
+/// (`candidate`, `signals`, `records`, `ops`, `op`); `stale` ставит вызывающий ([`mark_live`]).
+pub fn proposal_json(p: &Principal, x: &Proposal, spaces: &Spaces) -> Value {
     let ts = |t: Option<jiff::Timestamp>| t.map(zam_store::time::fmt_ts);
     let mut v = json!({
         "id": format!("o:{}", x.id),
@@ -159,6 +186,16 @@ pub fn proposal_json(p: &Principal, x: &Proposal) -> Value {
         "decision_note": x.decision_note,
         "result_ref": x.result_ref,
     });
+    if x.ptype == ProposalType::Rule {
+        let target = target_of(spaces, x);
+        v["scope"] = json!(target.as_ref().map_or(RuleScope::All, |t| t.scope).as_str());
+        v["solution"] = json!(
+            target
+                .as_ref()
+                .and_then(RuleTarget::guid)
+                .map(SolutionGuid::as_str)
+        );
+    }
     if x.ptype == ProposalType::Tidy {
         for k in ["candidate", "signals", "records", "related", "ops", "op"] {
             v[k] = x.payload.get(k).cloned().unwrap_or(Value::Null);
@@ -169,6 +206,11 @@ pub fn proposal_json(p: &Principal, x: &Proposal) -> Value {
         agent_view::mask_value(&mut v);
     }
     v
+}
+
+/// Карточка [`proposal_json`] одного предложения `x` базы `db` (справочник пространств — здесь).
+async fn card(p: &Principal, db: &zam_store::Db, x: &Proposal) -> Result<Value, ApiError> {
+    Ok(proposal_json(p, x, &spaces_of(db).await?))
 }
 
 /// Пометка `stale` карточек уборки `cards` (по порядку `items`): предложение `stale` или
@@ -290,6 +332,71 @@ pub struct CreateBody {
     #[serde(default)]
     basis: Vec<String>,
     session_id: Option<String>,
+    /// Цель (M9.1, правила проекта §8.2): `all` (по умолчанию) | `project`.
+    #[serde(default)]
+    scope: Option<RuleScope>,
+    /// Решение цели `project` (GUID); нет — `X-Zam-Solution`.
+    #[serde(default)]
+    solution: Option<String>,
+}
+
+/// GUID решения цели `project` запроса: поле `solution` (не GUID — 400) или заголовок
+/// `X-Zam-Solution` (не GUID — как нет); обоих нет — [`RuleError::SolutionRequired`] (400).
+fn project_guid(solution: Option<&str>, headers: &HeaderMap) -> Result<SolutionGuid, ApiError> {
+    match solution.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(g) => g
+            .parse()
+            .map_err(|_| ApiError::BadRequest("solution: GUID решения".into())),
+        None => headers
+            .get(super::search::SOLUTION_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().parse().ok())
+            .ok_or_else(|| RuleError::SolutionRequired.into()),
+    }
+}
+
+/// Цель кандидата запроса (M9.1, правила проекта §8.2): `all` — Rules; `project` — решение
+/// ([`project_guid`]) в области токена (иначе 403 `/problems/token-scope`) и в личной базе
+/// (чужое — 422, нет — 404); GUID префикса пути `<GUID>:/rules/…` — тот же, что у цели (иначе
+/// 400).
+async fn request_target(
+    st: &AppState,
+    p: &Principal,
+    headers: &HeaderMap,
+    db: &zam_store::Db,
+    scope: RuleScope,
+    solution: Option<&str>,
+    path: &str,
+) -> Result<RuleTarget, ApiError> {
+    if scope == RuleScope::All {
+        return Ok(RuleTarget::all(db).await?);
+    }
+    let guid = project_guid(solution, headers)?;
+    // область ограниченного токена — раньше базы: ответ называет, какой токен нужен
+    super::scope::require_solution_in_scope(st, p, guid.as_str()).await?;
+    if let Some(g) = rules::path_guid(path)
+        && g != guid.as_str()
+    {
+        return Err(ApiError::BadRequest(format!(
+            "path: решение пути {g} — не решение цели {guid}: правило проекта — \
+             solution:/rules/<путь> или путь под rules/"
+        )));
+    }
+    Ok(RuleTarget::project(st, db, &guid).await?)
+}
+
+/// Ключ отсева повторов спонтанного кандидата (M9.1, правила проекта §8.2): у `all` — прежний
+/// `key_text(rule, путь, текст)`, у `project` — с адресом `<GUID>:/rules/<путь>` (тот же текст в
+/// разных целях — разные предложения).
+fn dedup_key(target: &RuleTarget, path: &str, content: &str) -> String {
+    match target.guid() {
+        Some(g) => pr::key_text(
+            ProposalType::Rule,
+            &format!("{g}:/{}/{path}", zam_core::space::PROJECT_RULES_DIR),
+            content,
+        ),
+        None => pr::key_text(ProposalType::Rule, path, content),
+    }
 }
 
 /// Ссылки основания: до [`rules::BASIS_MAX`], каждая — `<буква>:<id>` (или `file:`/`commit:`),
@@ -335,7 +442,7 @@ pub async fn create(
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     if p.is_human() {
         return Err(ApiError::Denied(
-            "кандидата в Rules предлагает агент; человек пишет заметку Rules сам".into(),
+            "кандидата предлагает агент; человек пишет правило сам".into(),
         ));
     }
     require_rw(&p).map_err(|_| ApiError::Denied(RW_REQUIRED_DETAIL.into()))?;
@@ -356,21 +463,26 @@ pub async fn create(
     .await?
     .map(|s| s.touch.id);
     let (user, db) = user_db(&st, &p, &headers).await?;
-    let c = rules::check_candidate(&st, &db, user, &b.path, &b.content, &b.reason).await?;
-    let space = rules::rules_space(&db).await?;
+    let target = request_target(
+        &st,
+        &p,
+        &headers,
+        &db,
+        b.scope.unwrap_or_default(),
+        b.solution.as_deref(),
+        &b.path,
+    )
+    .await?;
+    let c = rules::check_candidate(&st, &db, user, &target, &b.path, &b.content, &b.reason).await?;
     let new = NewProposal {
-        space,
+        space: target.space,
         ptype: ProposalType::Rule,
         status: ProposalStatus::Proposed,
         targets: Vec::new(),
         payload: json!({"path": c.path.as_str(), "content": c.content}),
         reason: Some(c.reason),
         basis,
-        dedup_key: Some(pr::key_text(
-            ProposalType::Rule,
-            c.path.as_str(),
-            &c.content,
-        )),
+        dedup_key: Some(dedup_key(&target, c.path.as_str(), &c.content)),
         author_kind: ProposalAuthor::Agent,
         author: session.clone(),
         work_id: None,
@@ -451,7 +563,11 @@ pub async fn list(
         spaces,
     )
     .await?;
-    let mut cards: Vec<Value> = items.iter().map(|x| proposal_json(&p, x)).collect();
+    let spaces = spaces_of(&db).await?;
+    let mut cards: Vec<Value> = items
+        .iter()
+        .map(|x| proposal_json(&p, x, &spaces))
+        .collect();
     mark_live(&db, &items, &mut cards).await?;
     mark_sources(&db, &items, &mut cards).await?;
     Ok(Json(json!({ "proposals": cards })))
@@ -653,17 +769,23 @@ pub async fn get(
     let (user, db) = user_db(&st, &p, &headers).await?;
     let x = load(&db, &raw).await?;
     in_token_scope(&p, &db, &x).await?;
-    let mut v = proposal_json(&p, &x);
+    let spaces = spaces_of(&db).await?;
+    let mut v = proposal_json(&p, &x, &spaces);
     if x.ptype == ProposalType::Rule {
-        let space = rules::rules_space(&db).await?;
+        // оценка и пересечения — в цели предложения (M9.1, правила проекта §8.4); пространства
+        // цели нет (решение удалено) — Rules, как у прошлых версий
+        let target = match target_of(&spaces, &x) {
+            Some(t) => t,
+            None => RuleTarget::all(&db).await?,
+        };
         // прирост — только у открытого: принятый уже в сумме своей заметкой
         let add = (x.status == ProposalStatus::Proposed).then(|| (x.path(), x.content()));
-        let (now, after) = rules::rules_tokens(&db, space, add).await?;
+        let (now, after) = rules::rules_tokens(&db, &target, add).await?;
         v["rules_tokens"] = json!({"now": now, "after": after});
         mark_sources(&db, std::slice::from_ref(&x), std::slice::from_mut(&mut v)).await?;
         // правила, с которыми кандидат пересекается (M7.7 §13.3), — у открытого
         let overlap = if x.status == ProposalStatus::Proposed {
-            rules::overlapping_rules(&st, &db, user, space, x.path(), x.content()).await?
+            rules::overlapping_rules(&st, &db, user, &target, x.path(), x.content()).await?
         } else {
             Vec::new()
         };
@@ -716,6 +838,47 @@ pub struct AcceptBody {
     verify_refs: Option<bool>,
     /// Кандидат в Rules: дописать текст к заметке Rules `n:<id>`, а не создавать новую.
     append_to: Option<String>,
+    /// Кандидат в Rules: цель принятия (M9.1, правила проекта §8.5) — `all` | `project`; нет —
+    /// цель предложения.
+    scope: Option<RuleScope>,
+    /// Кандидат в Rules: решение цели `project` (GUID своего решения); нет — решение предложения.
+    solution: Option<String>,
+}
+
+/// Цель принятия кандидата `x` (M9.1, правила проекта §8.5): полей нет — цель предложения;
+/// `scope: all` — Rules; `scope: project` (или одно `solution`) — решение `solution` (своё; чужое —
+/// 422, нет — 404) или, без него, решение предложения (у предложения `all` — 400).
+async fn accept_target(
+    st: &AppState,
+    db: &zam_store::Db,
+    x: &Proposal,
+    scope: Option<RuleScope>,
+    solution: Option<&str>,
+) -> Result<RuleTarget, ApiError> {
+    let own = match RuleTarget::of_space(db, x.space_id).await {
+        Ok(t) => Some(t),
+        Err(zam_store::StoreError::NotFound) => None,
+        Err(e) => return Err(e.into()),
+    };
+    let need_guid = || ApiError::BadRequest("solution: укажите GUID своего решения".into());
+    match (scope, solution.map(str::trim).filter(|s| !s.is_empty())) {
+        (None, None) => match own {
+            Some(t) => Ok(t),
+            None => Ok(RuleTarget::all(db).await?),
+        },
+        (Some(RuleScope::All), None) => Ok(RuleTarget::all(db).await?),
+        (Some(RuleScope::All), Some(_)) => Err(ApiError::BadRequest(
+            "solution — только у scope: project".into(),
+        )),
+        (Some(RuleScope::Project) | None, Some(g)) => {
+            let guid: SolutionGuid = g.parse().map_err(|_| need_guid())?;
+            Ok(RuleTarget::project(st, db, &guid).await?)
+        }
+        (Some(RuleScope::Project), None) => match own {
+            Some(t) if t.scope == RuleScope::Project => Ok(t),
+            _ => Err(need_guid()),
+        },
+    }
 }
 
 /// Тело или пусто (`{}` по умолчанию).
@@ -728,17 +891,21 @@ fn body_or_default<T: Default + serde::de::DeserializeOwned>(
     }
 }
 
-/// Путь занят к моменту принятия — 409 с подсказкой передать другой `path`.
+/// Путь занят к моменту принятия — 409 с подсказкой передать другой `path` (адрес — цели).
 fn path_taken(e: RuleError) -> ApiError {
     match e {
-        RuleError::PathTaken { path, node } => {
+        RuleError::PathTaken {
+            path,
+            address,
+            node,
+        } => {
             let mut extra = serde_json::Map::new();
             extra.insert("code".into(), json!("path_taken"));
             extra.insert("path".into(), json!(path));
             extra.insert("node".into(), json!(format!("n:{node}")));
             ApiError::Conflict {
                 detail: format!(
-                    "путь rules:/{path} уже занят заметкой n:{node} — передайте другой path \
+                    "путь {address} уже занят заметкой n:{node} — передайте другой path \
                      (POST /proposals/{{id}}/accept {{path, content}}) или дополните ту заметку"
                 ),
                 extra,
@@ -768,10 +935,15 @@ pub async fn accept(
         return Err(not_open(&x));
     }
     if x.ptype == ProposalType::Tidy {
-        if b.path.is_some() || b.content.is_some() || b.append_to.is_some() {
+        if b.path.is_some()
+            || b.content.is_some()
+            || b.append_to.is_some()
+            || b.scope.is_some()
+            || b.solution.is_some()
+        {
             return Err(ApiError::BadRequest(
-                "path, content и append_to — у кандидата в Rules; у уборки — text (merge, \
-                 append) и verify_refs"
+                "path, content, append_to, scope и solution — у кандидата в Rules; у уборки — \
+                 text (merge, append) и verify_refs"
                     .into(),
             ));
         }
@@ -785,15 +957,28 @@ pub async fn accept(
                 .into(),
         ));
     }
+    // цель принятия (M9.1, правила проекта §8.5): по умолчанию — цель предложения
+    let target = accept_target(&st, &db, &x, b.scope, b.solution.as_deref()).await?;
     if let Some(to) = b.append_to.as_deref() {
         if b.path.is_some() {
             return Err(ApiError::BadRequest(
                 "append_to — дописать к заметке Rules: path не нужен".into(),
             ));
         }
-        return accept_rule_append(&st, client, &p, &headers, user, &db, x, to, b.content).await;
+        return accept_rule_append(
+            &st, client, &p, &headers, user, &db, x, &target, to, b.content,
+        )
+        .await;
     }
-    let path = rules::rule_path(b.path.as_deref().unwrap_or(x.path()))?;
+    let raw = b.path.as_deref().unwrap_or(x.path());
+    let path = rules::rule_path(raw, target.scope)?;
+    if let (Some(g), Some(want)) = (rules::path_guid(raw), target.guid())
+        && g != want.as_str()
+    {
+        return Err(ApiError::BadRequest(format!(
+            "path: решение пути {g} — не решение цели {want}"
+        )));
+    }
     let content = b
         .content
         .unwrap_or_else(|| x.content().to_string())
@@ -808,13 +993,17 @@ pub async fn accept(
     if check_mask_literal(&content).is_err() {
         return Err(ApiError::Unprocessable(MASK_LITERAL_REASON.into()));
     }
-    let space = rules::rules_space(&db).await?;
-    rules::check_free(&db, space, &path)
+    rules::check_free(&db, &target, &path)
         .await
         .map_err(path_taken)?;
-    let sc = space_scope(&st, &p, &headers, "rules", Mode::Write).await?;
+    // заметка — тем же кодом, что заметка WebUI, в пространстве цели: Rules или своё решение
+    let space_raw = match target.guid() {
+        Some(g) => g.to_string(),
+        None => "rules".to_string(),
+    };
+    let sc = space_scope(&st, &p, &headers, &space_raw, Mode::Write).await?;
     let note = NoteReq {
-        path: path.clone(),
+        path: target.node_path(&path),
         content,
         l0: None,
         message: Some(rules::origin_message(&x)),
@@ -824,7 +1013,7 @@ pub async fn accept(
         Ok(r) => r,
         // путь заняли между проверкой и записью
         Err(e @ ApiError::Conflict { .. }) => {
-            return Err(match rules::check_free(&db, space, &path).await {
+            return Err(match rules::check_free(&db, &target, &path).await {
                 Err(taken @ RuleError::PathTaken { .. }) => path_taken(taken),
                 _ => e,
             });
@@ -838,6 +1027,8 @@ pub async fn accept(
         note: None,
         result_ref: Some(result.clone()),
         verified: false,
+        // смена цели при принятии — пространство предложения становится пространством цели
+        space: (target.space != x.space_id).then_some(target.space),
     };
     let x = match pr::decide(&db, x.id, d).await? {
         Decided::Done(x) => x,
@@ -854,15 +1045,16 @@ pub async fn accept(
         )
         .await?;
     Ok(Json(
-        json!({"proposal": proposal_json(&p, &x), "note": note_json}),
+        json!({"proposal": card(&p, &db, &x).await?, "note": note_json}),
     ))
 }
 
 /// «Дописать в «<правило>»» кандидата в Rules `x` (M7.7 §13.3, доработка 14): текст кандидата
-/// (или поправленный `content`) дописывается к действующей заметке Rules `to` (`n:<id>`) тем же
-/// кодом, что правка заметки в WebUI (`PUT /nodes/{id}` с текущей ревизией), от имени человека с
-/// сообщением ревизии «из предложения o:<id> (…)»; предложение `accepted`, `result_ref` — заметка,
-/// заметка решения — «дописано в rules:/<путь>». Не та заметка — 422; маска секрета — 422.
+/// (или поправленный `content`) дописывается к действующему правилу `to` (`n:<id>`) цели
+/// `target` (Rules или `rules/` своего решения, M9.1 §8.5) тем же кодом, что правка заметки в
+/// WebUI (`PUT /nodes/{id}` с текущей ревизией), от имени человека с сообщением ревизии «из
+/// предложения o:<id> (…)»; предложение `accepted` (в пространстве цели), `result_ref` —
+/// заметка, заметка решения — «дописано в <адрес>». Не правило цели — 422; маска секрета — 422.
 #[allow(clippy::too_many_arguments)]
 async fn accept_rule_append(
     st: &AppState,
@@ -872,6 +1064,7 @@ async fn accept_rule_append(
     user: Id,
     db: &zam_store::Db,
     x: Proposal,
+    target: &RuleTarget,
     to: &str,
     content: Option<String>,
 ) -> Result<Json<Value>, ApiError> {
@@ -881,18 +1074,20 @@ async fn accept_rule_append(
         .unwrap_or(raw)
         .parse()
         .map_err(|_| ApiError::BadRequest("append_to: n:<id> заметки Rules".into()))?;
-    let space = rules::rules_space(db).await?;
+    // правило цели: живая заметка её пространства, у правил проекта — под `rules/`
+    let in_target = |n: &zam_store::Node| {
+        n.deleted_at.is_none()
+            && n.space_id == target.space
+            && n.kind == zam_store::NodeKind::Note
+            && (target.scope == RuleScope::All
+                || zam_core::space::project_rule_rel(&n.path).is_some())
+    };
     let node = match zam_store::get_node(db, id).await {
-        Ok(n)
-            if n.deleted_at.is_none()
-                && n.space_id == space
-                && n.kind == zam_store::NodeKind::Note =>
-        {
-            n
-        }
+        Ok(n) if in_target(&n) => n,
         Ok(_) | Err(zam_store::StoreError::NotFound) => {
             return Err(ApiError::Unprocessable(
-                "append_to: такой заметки Rules нет — выберите действующую заметку Rules".into(),
+                "append_to: такого правила нет в выбранной цели — выберите действующее правило"
+                    .into(),
             ));
         }
         Err(e) => return Err(e.into()),
@@ -926,9 +1121,13 @@ async fn accept_rule_append(
     let d = Decision {
         to: DecisionKind::Accepted,
         by: p.actor(),
-        note: Some(format!("дописано в rules:/{}", node.path)),
+        note: Some(format!(
+            "дописано в {}",
+            target.address(target.rule_rel(&node.path))
+        )),
         result_ref: Some(result.clone()),
         verified: false,
+        space: (target.space != x.space_id).then_some(target.space),
     };
     let x = match pr::decide(db, x.id, d).await? {
         Decided::Done(x) => x,
@@ -946,7 +1145,7 @@ async fn accept_rule_append(
         )
         .await?;
     Ok(Json(
-        json!({"proposal": proposal_json(p, &x), "note": note_json}),
+        json!({"proposal": card(p, db, &x).await?, "note": note_json}),
     ))
 }
 
@@ -1135,6 +1334,7 @@ async fn accept_tidy(
             note: Some("цель изменилась после предложения".into()),
             result_ref: None,
             verified: false,
+            space: None,
         };
         Ok(match pr::decide(db, x.id, d).await? {
             Decided::Done(x) | Decided::NotOpen(x) => stale_conflict(&x),
@@ -1361,6 +1561,7 @@ async fn accept_tidy(
         note: None,
         result_ref: Some(result.clone()),
         verified: false,
+        space: None,
     };
     let x = match pr::decide(db, x.id, d).await? {
         Decided::Done(x) => x,
@@ -1386,7 +1587,7 @@ async fn accept_tidy(
             audit,
         )
         .await?;
-    let mut out = json!({"proposal": proposal_json(p, &x), "result": result});
+    let mut out = json!({"proposal": card(p, db, &x).await?, "result": result});
     if !warnings.is_empty() {
         out["warnings"] = json!(warnings);
     }
@@ -1458,6 +1659,7 @@ pub async fn decline(
         note,
         result_ref: None,
         verified: verify,
+        space: None,
     };
     let x = match pr::decide(&db, x.id, d).await? {
         Decided::Done(x) => x,
@@ -1482,7 +1684,7 @@ pub async fn decline(
             audit,
         )
         .await?;
-    let mut v = proposal_json(&p, &x);
+    let mut v = card(&p, &db, &x).await?;
     if let Some(n) = verified {
         v["verified"] = json!(n);
     }
@@ -1755,9 +1957,10 @@ pub async fn withdraw(
         note: None,
         result_ref: None,
         verified: false,
+        space: None,
     };
     match pr::decide(&db, x.id, d).await? {
-        Decided::Done(x) => Ok(Json(proposal_json(&p, &x))),
+        Decided::Done(x) => Ok(Json(card(&p, &db, &x).await?)),
         Decided::NotOpen(x) => Err(not_open(&x)),
     }
 }

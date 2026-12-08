@@ -419,13 +419,15 @@ pub async fn prepare(db: &Db, mut w: Work, budget: usize) -> Result<Option<Prepa
     if w.items.is_empty() {
         return Ok(None);
     }
-    // контекст вида (у `rules` — действующие заметки Rules) — запись `n="0"` перед элементами:
+    // контекст вида (у `rules` — действующие заметки Rules и правила проектов источников) —
+    // запись `n="0"` перед элементами:
     // данные, итога для неё нет (элемента `n = 0` в работе нет)
-    let mut cands: Vec<(usize, Candidate)> = kinds::context(w.kind, db, w.space_id, budget)
-        .await?
-        .map(|c| (0, c))
-        .into_iter()
-        .collect();
+    let mut cands: Vec<(usize, Candidate)> =
+        kinds::context(w.kind, db, w.space_id, &w.items, budget)
+            .await?
+            .map(|c| (0, c))
+            .into_iter()
+            .collect();
     cands.extend(w.items.iter().map(|i| (i.n, Candidate::from_item(i))));
     let (text, payload, rest) = package::render_numbered(&w, &cands, w.kind, Lang::Ru, budget);
     if !rest.is_empty() {

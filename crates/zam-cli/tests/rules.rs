@@ -233,3 +233,244 @@ fn rules_candidate_old_server_code_1() {
         );
     }
 }
+
+/// GUID решения проекта в `solution.toml` тестов `--project`.
+const G: &str = "0192f1c4-7a1e-7c3b-9a55-2b1f6f0d9e31";
+
+/// Проект с `solution.toml` (`agent_solution_id = G`) и файлом правила.
+fn project_repo(name: &str) -> (PathBuf, String) {
+    let r = tmp(name);
+    std::fs::create_dir_all(r.join(".zeroaimemory")).unwrap();
+    std::fs::write(
+        r.join(".zeroaimemory/solution.toml"),
+        format!("agent_solution_id = \"{G}\"\nname = \"Проект\"\n"),
+    )
+    .unwrap();
+    let f = r.join("rule.md");
+    std::fs::write(&f, "Схему базы меняй только миграцией.\n").unwrap();
+    let fs = f.to_str().unwrap().to_string();
+    (r, fs)
+}
+
+/// M9.1, правила проекта §8.7: `zam rules candidate <путь> --project` — тело `POST /proposals` с
+/// `scope: "project"` и `solution` из `solution.toml` (путь — без `solution:/rules/`), строка
+/// успеха «кандидат в правила проекта solution:/rules/<путь>»; GUID пути `<GUID>:/rules/…` —
+/// решение тела; без `--project` тело прежнее (без `scope` и `solution`); `zam rules candidates` —
+/// адрес по цели карточки; без `solution.toml` — код 1 «решение не задано».
+#[test]
+fn rules_candidate_project() {
+    let card = format!(
+        r#"{{"proposals":[{{"id":"o:01M9PROJECT0000000000000001","status":"proposed","path":"db/migrations","content":"Схему базы меняй только миграцией.","scope":"project","solution":"{G}","created_at":"2026-12-08T10:00:00.000000Z"}},{{"id":"o:01M9PROJECT0000000000000002","status":"proposed","path":"process/summary","content":"Итог — в память.","scope":"all","solution":null,"created_at":"2026-12-08T10:00:00.000000Z"}}]}}"#
+    );
+    let (url, seen) = common::stub_body(Arc::new(move |m: &str, p: &str, _: usize, _: &Value| {
+        if m == "POST" && p == "/api/v1/proposals" {
+            (
+                201,
+                r#"{"proposal":"o:01M9PROJECT0000000000000001","status":"proposed","existing":false}"#
+                    .to_string(),
+                Duration::ZERO,
+            )
+        } else if m == "GET" && p.starts_with("/api/v1/proposals") {
+            // путь заглушки — с запросом (`?author=me`)
+            (200, card.clone(), Duration::ZERO)
+        } else {
+            (
+                200,
+                r#"{"status":"ok","features":["proposals","project_rules"]}"#.to_string(),
+                Duration::ZERO,
+            )
+        }
+    }));
+    let (r, fs) = project_repo("project-repo");
+    let other = "0192f1c4-7a1e-7c3b-9a55-2b1f6f0d9e99";
+    let by_guid = format!("{other}:/rules/db/other");
+    let cases: [(&str, bool, Option<&str>, &str); 4] = [
+        (
+            "solution:/rules/db/migrations",
+            true,
+            Some(G),
+            "db/migrations",
+        ),
+        ("db/migrations", true, Some(G), "db/migrations"),
+        (by_guid.as_str(), true, Some(other), "db/other"),
+        ("rules:/process/summary", false, None, "process/summary"),
+    ];
+    for (path, project, solution, want) in cases {
+        let mut args = vec![
+            "rules",
+            "candidate",
+            path,
+            "--file",
+            &fs,
+            "--reason",
+            REASON,
+        ];
+        if project {
+            args.push("--project");
+        }
+        let out = ok(&zam(&url, "t", &r, &args));
+        let (_, _, body) = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|(m, p, _)| m == "POST" && p == "/api/v1/proposals")
+            .cloned()
+            .unwrap();
+        assert_eq!(body["type"], "rule", "{body}");
+        assert_eq!(body["path"], want, "{path}: {body}");
+        assert_eq!(body["reason"], REASON);
+        match solution {
+            Some(g) => {
+                assert_eq!(body["scope"], "project", "{path}: {body}");
+                assert_eq!(body["solution"], g, "{path}: {body}");
+                assert!(
+                    out.contains(&format!(
+                        "кандидат в правила проекта solution:/rules/{want}: решает человек"
+                    )),
+                    "{out}"
+                );
+            }
+            None => {
+                assert!(body.get("scope").is_none(), "{body}");
+                assert!(body.get("solution").is_none(), "{body}");
+                assert!(
+                    out.contains("кандидат в Rules rules:/process/summary"),
+                    "{out}"
+                );
+            }
+        }
+    }
+    // свои кандидаты — адрес по цели
+    let list = ok(&zam(&url, "t", &r, &["rules", "candidates"]));
+    assert!(
+        list.contains(&format!(
+            "o:01M9PROJECT0000000000000001 [proposed] {G}:/rules/db/migrations · Схему"
+        )),
+        "{list}"
+    );
+    assert!(
+        list.contains("o:01M9PROJECT0000000000000002 [proposed] rules:/process/summary · "),
+        "{list}"
+    );
+    // путь правила проекта без `--project` и путь Rules с ним — ошибка ввода до запроса
+    let before = seen.lock().unwrap().len();
+    for args in [
+        &[
+            "rules",
+            "candidate",
+            "solution:/rules/a",
+            "--file",
+            &fs,
+            "--reason",
+            REASON,
+        ][..],
+        &[
+            "rules",
+            "candidate",
+            "rules:/a",
+            "--file",
+            &fs,
+            "--reason",
+            REASON,
+            "--project",
+        ][..],
+    ] {
+        let o = zam(&url, "t", &r, args);
+        assert_ne!(o.status.code(), Some(0), "{args:?}: {o:?}");
+    }
+    assert_eq!(seen.lock().unwrap().len(), before, "запроса не было");
+    // без `solution.toml` — код 1 с прежним текстом
+    let bare = tmp("project-bare");
+    let f = bare.join("rule.md");
+    std::fs::write(&f, "Правило.\n").unwrap();
+    let o = zam(
+        &url,
+        "t",
+        &bare,
+        &[
+            "rules",
+            "candidate",
+            "a",
+            "--file",
+            f.to_str().unwrap(),
+            "--reason",
+            REASON,
+            "--project",
+        ],
+    );
+    assert_eq!(o.status.code(), Some(1), "{o:?}");
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("решение не задано"),
+        "{o:?}"
+    );
+}
+
+/// M9.1, правила проекта §8.7: сервер без признака `project_rules` отвечает на незнакомое поле
+/// `scope` ошибкой разбора тела (400) — `--project` даёт код 1 «сервер не поддерживает правила
+/// проекта: обновите zam-server до 0.0.36-m9.1 или новее»; без `--project` тот же сервер
+/// принимает кандидата, как прежде.
+#[test]
+fn rules_candidate_project_old_server() {
+    let (url, _) = common::stub_body(Arc::new(move |m: &str, p: &str, _: usize, body: &Value| {
+        match (m, p) {
+            ("GET", "/api/v1/health") => (
+                200,
+                r#"{"status":"ok","version":"0.0.35-m8.10","features":["m6","proposals"]}"#
+                    .to_string(),
+                Duration::ZERO,
+            ),
+            ("POST", "/api/v1/proposals") if body.get("scope").is_some() => (
+                400,
+                r#"{"type":"about:blank","title":"Bad Request","status":400,"detail":"unknown field `scope`"}"#
+                    .to_string(),
+                Duration::ZERO,
+            ),
+            _ => (
+                201,
+                r#"{"proposal":"o:01M9PROJECT0000000000000003","status":"proposed","existing":false}"#
+                    .to_string(),
+                Duration::ZERO,
+            ),
+        }
+    }));
+    let (r, fs) = project_repo("project-old");
+    let o = zam(
+        &url,
+        "t",
+        &r,
+        &[
+            "rules",
+            "candidate",
+            "solution:/rules/db/migrations",
+            "--file",
+            &fs,
+            "--reason",
+            REASON,
+            "--project",
+        ],
+    );
+    assert_eq!(o.status.code(), Some(1), "{o:?}");
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        err.contains(
+            "сервер не поддерживает правила проекта: обновите zam-server до 0.0.36-m9.1 или новее"
+        ),
+        "{err}"
+    );
+    let out = ok(&zam(
+        &url,
+        "t",
+        &r,
+        &[
+            "rules",
+            "candidate",
+            "db/migrations",
+            "--file",
+            &fs,
+            "--reason",
+            REASON,
+        ],
+    ));
+    assert!(out.starts_with("o:01M9PROJECT0000000000000003"), "{out}");
+}

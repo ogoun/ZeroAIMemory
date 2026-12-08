@@ -57,7 +57,7 @@ pub use revise::{
     patch_note_within, patch_replayed, revert_note, update_note, update_note_keyed,
 };
 pub(crate) use tree_ops::move_tx;
-pub use tree_ops::{delete_node, list_trash, move_node, restore_node};
+pub use tree_ops::{delete_node, list_trash, move_node, relocate_note, restore_node};
 pub use write::{create_folder, create_note, create_note_keyed};
 pub(crate) use write::{ensure_ancestors, insert_note, store_revision};
 

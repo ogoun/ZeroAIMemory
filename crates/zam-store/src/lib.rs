@@ -173,9 +173,9 @@ pub use nodes::{
     count_tokens, count_tokens_chunker, create_folder, create_note, create_note_keyed, delete_node,
     entry_snapshot_text, find_by_name, fits_budget, get_node, get_node_by_path, list_children,
     list_revisions, list_trash, move_node, node_content, patch_note, patch_note_keyed,
-    patch_note_within, prefix_l0, project_rule_notes, restore_node, revert_note, set_auto_l0,
-    set_bundled_counter, set_chunk_params, set_folder_l0, set_prefix_l0, set_token_counter,
-    token_counter_exact, unified_diff, update_note, update_note_keyed,
+    patch_note_within, prefix_l0, project_rule_notes, relocate_note, restore_node, revert_note,
+    set_auto_l0, set_bundled_counter, set_chunk_params, set_folder_l0, set_prefix_l0,
+    set_token_counter, token_counter_exact, unified_diff, update_note, update_note_keyed,
 };
 pub use nodes::{apply_ops, apply_ops_tracking, patch_note_prepared, patch_replayed};
 pub use paths::{NodePath, path_ancestors};

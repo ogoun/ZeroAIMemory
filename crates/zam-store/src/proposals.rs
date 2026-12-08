@@ -447,7 +447,9 @@ impl DecisionKind {
 /// Решение: что, кто (`decided_by` — актор: `admin`, `user`, id токена), заметка решения и итог.
 /// `verified` — «Запись верна» у уборки «возможно устарело» (M7.7 §13.4): отказ относится к
 /// состоянию файлов на момент решения — `payload.verified_refs = true`, и новое изменение файла
-/// записи после решения снимает отсев ([`reopen_verified_tidy`]).
+/// записи после решения снимает отсев ([`reopen_verified_tidy`]). `space` — новое пространство
+/// цели (M9.1, правила проекта §8.5: принятие кандидата в другую цель — Rules или решение);
+/// `None` — без изменения.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Decision {
     pub to: DecisionKind,
@@ -455,6 +457,7 @@ pub struct Decision {
     pub note: Option<String>,
     pub result_ref: Option<String>,
     pub verified: bool,
+    pub space: Option<Id>,
 }
 
 /// Исход [`decide`].
@@ -478,7 +481,8 @@ pub async fn decide(db: &Db, id: Id, d: Decision) -> Result<Decided, StoreError>
             "UPDATE proposals SET status = ?2, decided_at = ?3, decided_by = ?4,
                     decision_note = ?5, result_ref = ?6,
                     payload = CASE WHEN ?7 THEN json_set(payload, '$.verified_refs', json('true'))
-                                   ELSE payload END
+                                   ELSE payload END,
+                    space_id = coalesce(?8, space_id)
              WHERE id = ?1 AND status = 'proposed'",
             params![
                 id,
@@ -487,7 +491,8 @@ pub async fn decide(db: &Db, id: Id, d: Decision) -> Result<Decided, StoreError>
                 d.by,
                 d.note,
                 d.result_ref,
-                d.verified
+                d.verified,
+                d.space
             ],
         )?;
         Ok(Decided::Done(get_tx(t, id)?.ok_or(StoreError::NotFound)?))

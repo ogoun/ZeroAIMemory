@@ -329,18 +329,27 @@ pub async fn accept_item(
 /// Принятый элемент в итоге работы (`result.accepted[].item`) — по записям, которые он даёт
 /// ([`accept_item`]): только проверенные поля вида, в том виде, в каком они будут записаны
 /// (финальное ревью M7.3, Minor 3): у `probes` — `{question}`, у `rules` — `{rule: {path,
-/// content}, reason}` (путь нормализован, заголовок `title` — уже в `content`), у `echo` —
+/// content, scope}, reason}` (путь нормализован, заголовок `title` — уже в `content`; `scope` —
+/// цель, M9.1 §8.8: `project` — запись в пространство решения), у `echo` —
 /// `{text}`. Лишние поля элемента (ответ модели — до 4 МиБ, тело агента — до предела REST) в базу
 /// и в `GET /works` не идут; цель и ревизия — поля самой строки итога (`target`, `rev`).
 pub fn kept_item(rows: &[ItemWrite]) -> Value {
     match rows.first() {
         Some(ItemWrite::Probe { probe, .. }) => serde_json::json!({"question": probe.question}),
         Some(ItemWrite::Rule {
+            space,
             path,
             content,
             reason,
             ..
-        }) => serde_json::json!({"rule": {"path": path, "content": content}, "reason": reason}),
+        }) => {
+            let scope = match space {
+                Some(_) => super::rules::RuleScope::Project,
+                None => super::rules::RuleScope::All,
+            };
+            serde_json::json!({"rule": {"path": path, "content": content,
+                                        "scope": scope.as_str()}, "reason": reason})
+        }
         Some(ItemWrite::Tidy {
             payload, reason, ..
         }) => serde_json::json!({"op": payload["op"], "reason": reason}),
@@ -373,16 +382,21 @@ pub fn skip_writes(
 }
 
 /// Контекст пакета вида — запись `n="0"` перед элементами (данные, итога для неё нет): у `rules`
-/// — действующие заметки Rules (§6.7 п. 3), чтобы исполнитель их не повторял; у прочих видов —
-/// нет. `space` — пространство работы, `budget` — бюджет пакета (контекст — его часть).
+/// — действующие заметки Rules (§6.7 п. 3) и правила проектов решений, чьи источники есть среди
+/// элементов `items` (M9.1, правила проекта §8.8), чтобы исполнитель их не повторял; у прочих
+/// видов — нет. `space` — пространство работы, `budget` — бюджет пакета (контекст — его часть).
 pub async fn context(
     kind: WorkKind,
     db: &Db,
     space: Id,
+    items: &[zam_store::works::WorkItem],
     budget: usize,
 ) -> Result<Option<Candidate>, StoreError> {
     match kind {
-        WorkKind::Rules => super::rules::context(db, space, budget).await,
+        WorkKind::Rules => {
+            let projects = super::rules::item_projects(db, items).await?;
+            super::rules::context(db, space, &projects, budget).await
+        }
         WorkKind::Probes | WorkKind::Tidy | WorkKind::Explain => Ok(None),
         #[cfg(feature = "test-hooks")]
         WorkKind::Echo => Ok(None),

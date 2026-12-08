@@ -33,16 +33,26 @@
 //! Итог не меняет знания (решение координатора 33): принятый элемент — строка `proposals`
 //! ([`ItemWrite::Rule`]), заметку Rules создаёт человек, принимая кандидата
 //! (`api::proposals::accept`).
+//!
+//! **Цель** (M9.1, правила проекта §8): кандидат — в Rules (`scope: all`, правило для всех
+//! проектов) или в каталог `rules/` своего решения (`scope: project`, правило одного проекта) —
+//! [`RuleScope`], [`RuleTarget`]; пространство цели — `proposals.space_id`. Путь, почти-дубли,
+//! пересечения и оценка токенов — в пределах цели; общее правило и правило проекта друг другу не
+//! дубли. Ночная работа: у источника из решения — сигнал `project: <имя>`, элемент `rule.scope`
+//! (`project` — только у записи решения, цель — её решение), контекст `n="0"` — ещё правила
+//! проектов источников пакета.
 
 use std::collections::{HashMap, HashSet};
 use std::ops::RangeInclusive;
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use zam_core::{Id, TargetKind};
+use zam_core::space::{PROJECT_RULES_DIR, project_rule_rel};
+use zam_core::{Id, SolutionGuid, TargetKind};
 use zam_index::{VectorFilter, VectorScope};
 use zam_store::proposals::{self as pr, ProposalAuthor, ProposalType};
 use zam_store::works::{self as store, ItemWrite};
-use zam_store::{Db, NodeKind, NodePath, SpaceKind, StoreError};
+use zam_store::{Db, Node, NodeKind, NodePath, Space, SpaceKind, StoreError};
 
 use super::kinds::{Author, Candidate, ItemCtx, Reject};
 use super::night::NightCtx;
@@ -66,12 +76,17 @@ pub const USEFUL_MIN: i64 = 2;
 pub const OPENED_MIN: i64 = 3;
 /// Ссылка записи контекста пакета (`<record n="0" ref="rules" …>`).
 pub const CONTEXT_REF: &str = "rules";
+/// Сигнал записи пакета у источника из решения — имя решения (`project: <имя>`, M9.1 §8.8).
+pub const PROJECT_SIGNAL: &str = "project";
 
-/// Почти-дубль кандидата: заметка Rules и причина (`title` | `vector`).
+/// Почти-дубль кандидата: правило цели (путь правила и адрес) и причина (`title` | `vector`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Similar {
     pub node: Id,
+    /// Путь правила (у правила проекта — без `rules/`).
     pub path: String,
+    /// Адрес правила для текстов ([`RuleTarget::address`]).
+    pub address: String,
     pub reason: &'static str,
     pub score: Option<f32>,
 }
@@ -79,18 +94,36 @@ pub struct Similar {
 /// Отказ проверки кандидата.
 #[derive(Debug, Clone, PartialEq)]
 pub enum RuleError {
-    /// Путь — не путь Rules (400).
+    /// Путь — не путь правила цели (400).
     BadPath(String),
     /// Текст или довод не проходят проверку (422).
     Invalid(String),
-    /// Путь занят заметкой (409 `code: path_taken`).
-    PathTaken { path: String, node: Id },
-    /// Почти-дубль заметки Rules (409 `code: rule_duplicate`).
-    Duplicate(Vec<Similar>),
+    /// Путь занят заметкой (409 `code: path_taken`): путь правила, адрес и заметка.
+    PathTaken {
+        path: String,
+        address: String,
+        node: Id,
+    },
+    /// Почти-дубль правила цели `scope` (409 `code: rule_duplicate`).
+    Duplicate {
+        similar: Vec<Similar>,
+        scope: RuleScope,
+    },
+    /// Цель `project` без решения: ни `solution`, ни `X-Zam-Solution` (400; M9.1, правила
+    /// проекта §8.2).
+    SolutionRequired,
+    /// Решения с этим GUID нет в реестре (404).
+    NoSolution(String),
+    /// Решение чужое — не в личной базе пользователя (422): правило проекта чужого решения пишет
+    /// человек в WebUI.
+    ForeignSolution,
     /// Сбой хранилища при проверке (REST — 500; элемент работы — отказ «повторите позже»);
     /// подробности — в журнал.
     Store(String),
 }
+
+/// Текст отказа кандидата в правила чужого решения (M9.1, правила проекта §8.2).
+pub const FOREIGN_SOLUTION_DETAIL: &str = "правило проекта чужого решения пишет человек в WebUI";
 
 impl RuleError {
     /// Текст отказа: `detail` ответа и причина отказа элемента работы.
@@ -98,21 +131,37 @@ impl RuleError {
         match self {
             RuleError::BadPath(m) | RuleError::Invalid(m) => m.clone(),
             RuleError::Store(_) => "проверка кандидата не завершилась — повторите позже".into(),
-            RuleError::PathTaken { path, node } => format!(
-                "путь rules:/{path} занят заметкой n:{node} — предложите другой путь (например, \
+            RuleError::PathTaken {
+                path,
+                address,
+                node,
+            } => format!(
+                "путь {address} занят заметкой n:{node} — предложите другой путь (например, \
                  {path}-2) или дополните ту заметку"
             ),
-            RuleError::Duplicate(s) => {
-                let list: Vec<String> = s
+            RuleError::Duplicate { similar, scope } => {
+                let list: Vec<String> = similar
                     .iter()
-                    .map(|x| format!("n:{} rules:/{}", x.node, x.path))
+                    .map(|x| format!("n:{} {}", x.node, x.address))
                     .collect();
+                let what = match scope {
+                    RuleScope::All => "заметку Rules",
+                    RuleScope::Project => "правило проекта",
+                };
                 format!(
-                    "похоже на заметку Rules ({}): проверьте, нет ли там этого правила, или \
+                    "похоже на {what} ({}): проверьте, нет ли там этого правила, или \
                      предложите другое (путь и текст)",
                     list.join(", ")
                 )
             }
+            RuleError::SolutionRequired => {
+                "scope: project — укажите solution (GUID решения) или заголовок X-Zam-Solution"
+                    .into()
+            }
+            RuleError::NoSolution(g) => {
+                format!("решения {g} нет — проверьте GUID (solution или X-Zam-Solution)")
+            }
+            RuleError::ForeignSolution => FOREIGN_SOLUTION_DETAIL.into(),
         }
     }
 }
@@ -123,16 +172,19 @@ impl From<RuleError> for ApiError {
         match e {
             RuleError::BadPath(m) => ApiError::BadRequest(m),
             RuleError::Invalid(m) => ApiError::Unprocessable(m),
+            RuleError::SolutionRequired => ApiError::BadRequest(detail),
+            RuleError::NoSolution(_) => ApiError::NotFound,
+            RuleError::ForeignSolution => ApiError::Unprocessable(detail),
             // сбой сервера, а не клиента: не 422 «не повторяй»
             RuleError::Store(m) => ApiError::Internal(format!("проверка кандидата в Rules: {m}")),
-            RuleError::PathTaken { path, node } => {
+            RuleError::PathTaken { path, node, .. } => {
                 let mut extra = serde_json::Map::new();
                 extra.insert("code".into(), json!("path_taken"));
                 extra.insert("path".into(), json!(path));
                 extra.insert("node".into(), json!(format!("n:{node}")));
                 ApiError::Conflict { detail, extra }
             }
-            RuleError::Duplicate(s) => {
+            RuleError::Duplicate { similar: s, .. } => {
                 let mut extra = serde_json::Map::new();
                 extra.insert("code".into(), json!("rule_duplicate"));
                 extra.insert(
@@ -158,27 +210,213 @@ impl From<StoreError> for RuleError {
     }
 }
 
-/// Путь заметки Rules из `raw`: без `rules:` и `/` по краям; префикс другого пространства
-/// (`knowledge:/…`, `<GUID>:…`) и недопустимый путь — [`RuleError::BadPath`].
-pub fn rule_path(raw: &str) -> Result<NodePath, RuleError> {
+/// Цель правила (M9.1, правила проекта §8.1): поле API `scope`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum RuleScope {
+    /// Rules — правило для всех проектов.
+    #[default]
+    All,
+    /// Каталог `rules/` своего решения — правило одного проекта.
+    Project,
+}
+
+impl RuleScope {
+    /// Значение поля API: `all` | `project`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RuleScope::All => "all",
+            RuleScope::Project => "project",
+        }
+    }
+
+    /// Цель по значению поля API; иное — `None`.
+    pub fn parse(s: &str) -> Option<RuleScope> {
+        match s {
+            "all" => Some(RuleScope::All),
+            "project" => Some(RuleScope::Project),
+            _ => None,
+        }
+    }
+}
+
+/// Где лежат правила цели (M9.1, правила проекта §8.1): Rules или каталог `rules/` своего
+/// решения. Пространство цели — `proposals.space_id` предложения.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuleTarget {
+    pub scope: RuleScope,
+    /// Пространство Rules или пространство решения (в личной базе пользователя).
+    pub space: Id,
+    /// GUID и имя решения (`Project`).
+    pub solution: Option<(SolutionGuid, String)>,
+}
+
+impl RuleTarget {
+    /// Rules базы `db`.
+    pub async fn all(db: &Db) -> Result<RuleTarget, StoreError> {
+        Ok(RuleTarget {
+            scope: RuleScope::All,
+            space: rules_space(db).await?,
+            solution: None,
+        })
+    }
+
+    /// Решение `guid` в **личной** базе `db`; в реестре, но в чужой базе —
+    /// [`RuleError::ForeignSolution`] (422), нет нигде — [`RuleError::NoSolution`] (404).
+    pub async fn project(
+        st: &AppState,
+        db: &Db,
+        guid: &SolutionGuid,
+    ) -> Result<RuleTarget, RuleError> {
+        if let Some(s) = zam_store::get_solution(db, guid.as_str()).await? {
+            return Ok(RuleTarget {
+                scope: RuleScope::Project,
+                space: s.id,
+                solution: Some((guid.clone(), s.name)),
+            });
+        }
+        match st.system.get_solution(guid).await? {
+            Some(_) => Err(RuleError::ForeignSolution),
+            None => Err(RuleError::NoSolution(guid.to_string())),
+        }
+    }
+
+    /// Цель по пространству базы: Rules — `All`, решение с GUID — `Project`; иное — `None`.
+    pub fn of(space: &Space) -> Option<RuleTarget> {
+        match space.kind {
+            SpaceKind::Rules => Some(RuleTarget {
+                scope: RuleScope::All,
+                space: space.id,
+                solution: None,
+            }),
+            SpaceKind::Solution => {
+                let guid = space.solution_guid.as_deref()?.parse().ok()?;
+                Some(RuleTarget {
+                    scope: RuleScope::Project,
+                    space: space.id,
+                    solution: Some((guid, space.name.clone())),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// Цель предложения по его `space_id`; пространства нет или оно не Rules и не решение —
+    /// `NotFound`.
+    pub async fn of_space(db: &Db, space: Id) -> Result<RuleTarget, StoreError> {
+        zam_store::get_space(db, space)
+            .await?
+            .as_ref()
+            .and_then(RuleTarget::of)
+            .ok_or(StoreError::NotFound)
+    }
+
+    /// Путь узла по пути правила: `All` — тот же, `Project` — `rules/<путь>` (путь из
+    /// [`rule_path`] — он проверяет и полный путь узла).
+    pub fn node_path(&self, rule: &NodePath) -> NodePath {
+        match self.scope {
+            RuleScope::All => rule.clone(),
+            RuleScope::Project => NodePath::parse(&format!("{PROJECT_RULES_DIR}/{rule}"))
+                .expect("rule_path проверяет путь узла под rules/"),
+        }
+    }
+
+    /// Путь правила по пути узла цели: `All` — тот же, `Project` — без `rules/`.
+    pub fn rule_rel<'a>(&self, node_path: &'a str) -> &'a str {
+        match self.scope {
+            RuleScope::All => node_path,
+            RuleScope::Project => project_rule_rel(node_path).unwrap_or(node_path),
+        }
+    }
+
+    /// Адрес для текстов: `rules:/<путь>` | `solution:/rules/<путь>`.
+    pub fn address(&self, rule: &str) -> String {
+        match self.scope {
+            RuleScope::All => format!("rules:/{rule}"),
+            RuleScope::Project => format!("solution:/{PROJECT_RULES_DIR}/{rule}"),
+        }
+    }
+
+    /// GUID решения цели (`Project`).
+    pub fn guid(&self) -> Option<&SolutionGuid> {
+        self.solution.as_ref().map(|(g, _)| g)
+    }
+
+    /// Имя решения цели (`Project`).
+    pub fn project_name(&self) -> Option<&str> {
+        self.solution.as_ref().map(|(_, n)| n.as_str())
+    }
+
+    /// Живые заметки цели с текстом текущей ревизии, по пути узла: Rules — все заметки
+    /// пространства, `Project` — каталог `rules/` решения ([`zam_store::project_rule_notes`]).
+    pub async fn notes(&self, db: &Db) -> Result<Vec<(Node, String)>, StoreError> {
+        let nodes: Vec<Node> = match self.scope {
+            RuleScope::All => zam_store::list_children(db, self.space, None, 16)
+                .await?
+                .into_iter()
+                .filter(|n| n.kind == NodeKind::Note)
+                .collect(),
+            RuleScope::Project => zam_store::project_rule_notes(db, self.space).await?,
+        };
+        let mut out = Vec::with_capacity(nodes.len());
+        for n in nodes {
+            match zam_store::node_content(db, n.id, None).await {
+                Ok((_, text)) => out.push((n, text)),
+                Err(StoreError::NotFound) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        out.sort_by(|a, b| a.0.path.cmp(&b.0.path));
+        Ok(out)
+    }
+}
+
+/// Путь правила из `raw` для цели `scope` (M9.1, правила проекта §8.2): у `all` — `rules:/<путь>`
+/// или путь, у `project` — `solution:/rules/<путь>`, `<GUID>:/rules/<путь>` (GUID сверяет
+/// вызывающий — [`path_guid`]) или путь (под `rules/`); `/` по краям снимаются. Хранится путь
+/// правила без `rules/`. Иная форма и недопустимый путь — [`RuleError::BadPath`].
+pub fn rule_path(raw: &str, scope: RuleScope) -> Result<NodePath, RuleError> {
     use zam_core::space::{SpaceSel, split_space};
     let bad = || {
-        RuleError::BadPath(format!(
-            "path: путь заметки Rules (rules:/<путь>), а не «{raw}» — кандидат бывает только в \
-             Rules"
-        ))
+        RuleError::BadPath(match scope {
+            RuleScope::All => format!(
+                "path: путь заметки Rules (rules:/<путь>), а не «{raw}»; правило одного проекта \
+                 — scope: \"project\" и путь solution:/rules/<путь>"
+            ),
+            RuleScope::Project => {
+                "path: путь правила проекта — solution:/rules/<путь> или путь под rules/".into()
+            }
+        })
     };
     // префикс пространства — по правилу CLI и MCP (`zam_core::space::split_space`)
-    let s = match split_space(raw.trim()) {
-        (SpaceSel::Fixed("rules"), p) => p,
-        (SpaceSel::Default, p) => p.trim_matches('/'),
+    let s = match (scope, split_space(raw.trim())) {
+        (RuleScope::All, (SpaceSel::Fixed("rules"), p)) => p,
+        (_, (SpaceSel::Default, p)) => p.trim_matches('/'),
+        (RuleScope::Project, (SpaceSel::Solution | SpaceSel::Guid(_), p)) => {
+            project_rule_rel(p).ok_or_else(bad)?
+        }
         _ => return Err(bad()),
     };
     // `<слово>:/…` с неизвестным словом — не путь, а чужое пространство (как у MCP)
     if s.contains(":/") {
         return Err(bad());
     }
-    NodePath::parse(s).map_err(|e| RuleError::BadPath(format!("path: {e}")))
+    let path = NodePath::parse(s).map_err(|e| RuleError::BadPath(format!("path: {e}")))?;
+    if scope == RuleScope::Project {
+        // путь узла `rules/<путь>` — в пределах длины пути
+        NodePath::parse(&format!("{PROJECT_RULES_DIR}/{path}"))
+            .map_err(|e| RuleError::BadPath(format!("path: {e}")))?;
+    }
+    Ok(path)
+}
+
+/// GUID префикса пути `raw` (`<GUID>:/…`, нижний регистр); без него — `None`.
+pub fn path_guid(raw: &str) -> Option<String> {
+    use zam_core::space::{SpaceSel, split_space};
+    match split_space(raw.trim()) {
+        (SpaceSel::Guid(g), _) => Some(g),
+        _ => None,
+    }
 }
 
 /// В тексте есть URL: `<схема>://`, `www.<…>`, `mailto:`.
@@ -368,11 +606,13 @@ pub async fn rules_space(db: &Db) -> Result<Id, StoreError> {
     Ok(zam_store::space_of_kind(db, SpaceKind::Rules).await?.id)
 }
 
-/// Путь `path` в Rules свободен: живого узла по нему нет.
-pub async fn check_free(db: &Db, rules: Id, path: &NodePath) -> Result<(), RuleError> {
-    match zam_store::get_node_by_path(db, rules, path).await {
+/// Путь правила `path` свободен в цели `target`: живого узла [`RuleTarget::node_path`] в её
+/// пространстве нет (M9.1, правила проекта §8.3); занят — [`RuleError::PathTaken`] с адресом.
+pub async fn check_free(db: &Db, target: &RuleTarget, path: &NodePath) -> Result<(), RuleError> {
+    match zam_store::get_node_by_path(db, target.space, &target.node_path(path)).await {
         Ok(n) => Err(RuleError::PathTaken {
             path: path.as_str().to_string(),
+            address: target.address(path.as_str()),
             node: n.id,
         }),
         Err(StoreError::NotFound) => Ok(()),
@@ -391,30 +631,13 @@ pub fn rule_title(content: &str) -> Option<String> {
         .filter(|t| !zam_store::normalize_title(t).is_empty())
 }
 
-/// Живые заметки Rules с текстом текущей ревизии (по пути).
-async fn rule_notes(db: &Db, rules: Id) -> Result<Vec<(zam_store::Node, String)>, StoreError> {
-    let mut out = Vec::new();
-    for n in zam_store::list_children(db, rules, None, 16).await? {
-        if n.kind != NodeKind::Note {
-            continue;
-        }
-        match zam_store::node_content(db, n.id, None).await {
-            Ok((_, text)) => out.push((n, text)),
-            Err(StoreError::NotFound) => {}
-            Err(e) => return Err(e),
-        }
-    }
-    out.sort_by(|a, b| a.0.path.cmp(&b.0.path));
-    Ok(out)
-}
-
-/// Наибольший dense-косинус каждой живой заметки Rules `notes` к тексту `content` (с заголовком
-/// `title`) — векторы Rules владельца `owner`; векторного канала нет или он сбоит — `None` (WARN).
+/// Наибольший dense-косинус каждой живой заметки цели `notes` к тексту `content` (с заголовком
+/// `title`) — векторы цели владельца `owner`; векторного канала нет или он сбоит — `None` (WARN).
 async fn rule_vector_scores(
     st: &AppState,
     owner: Id,
-    rules: Id,
-    notes: &[(zam_store::Node, String)],
+    target: &RuleTarget,
+    notes: &[(Node, String)],
     title: Option<&str>,
     content: &str,
 ) -> Option<HashMap<Id, f32>> {
@@ -424,23 +647,25 @@ async fn rule_vector_scores(
         None => content.to_string(),
     };
     let dense = dense_of(st, text).await?;
-    rule_scores(st, owner, rules, notes, &dense).await
+    rule_scores(st, owner, target, notes, &dense).await
 }
 
-/// Наибольший dense-косинус каждой живой заметки Rules `notes` к вектору `dense` (векторы Rules
-/// владельца `owner`); поиск не удался — `None` (WARN).
+/// Наибольший dense-косинус каждой живой заметки цели `notes` к вектору `dense` (векторы
+/// пространства цели владельца `owner`, у правил проекта — под `rules/`, M9.1 §8.3); поиск не
+/// удался — `None` (WARN).
 async fn rule_scores(
     st: &AppState,
     owner: Id,
-    rules: Id,
-    notes: &[(zam_store::Node, String)],
+    target: &RuleTarget,
+    notes: &[(Node, String)],
     dense: &[f32],
 ) -> Option<HashMap<Id, f32>> {
     let filter = VectorFilter {
         scopes: vec![VectorScope {
             user_id: owner,
-            space_ids: vec![rules],
+            space_ids: vec![target.space],
         }],
+        path_prefix: (target.scope == RuleScope::Project).then(|| PROJECT_RULES_DIR.to_string()),
         kinds: vec!["note".into()],
         ..VectorFilter::default()
     };
@@ -479,9 +704,15 @@ pub async fn rules_all(
     dense: Option<&[f32]>,
 ) -> Result<(Vec<RuleNear>, bool), StoreError> {
     let norm = zam_store::normalize_title(title);
-    let notes = rule_notes(db, rules).await?;
+    // Rules (правила проекта входят в `api::similar` заметками решения, M9.1 §16 п. 9)
+    let target = RuleTarget {
+        scope: RuleScope::All,
+        space: rules,
+        solution: None,
+    };
+    let notes = target.notes(db).await?;
     let scores = match dense {
-        Some(d) => rule_scores(st, owner, rules, &notes, d).await,
+        Some(d) => rule_scores(st, owner, &target, &notes, d).await,
         None => None,
     };
     let vector = scores.is_some();
@@ -509,57 +740,58 @@ pub async fn rules_all(
     Ok((out, vector))
 }
 
-/// Почти-дубли кандидата `path`/`content` среди заметок Rules владельца `owner`: тот же
-/// нормализованный заголовок; при доступном векторном канале — ещё dense-косинус не ниже
-/// `insights.dedup_threshold` (сбой канала — WARN, только заголовок).
+/// Почти-дубли кандидата `path`/`content` (путь правила) среди правил цели `target` владельца
+/// `owner`: тот же нормализованный заголовок; при доступном векторном канале — ещё
+/// dense-косинус не ниже `insights.dedup_threshold` (сбой канала — WARN, только заголовок).
+/// Общее правило и правило проекта друг другу не дубли (M9.1, правила проекта §8.3).
 pub async fn similar_rules(
     st: &AppState,
     db: &Db,
     owner: Id,
-    rules: Id,
+    target: &RuleTarget,
     path: &str,
     content: &str,
 ) -> Result<Vec<Similar>, StoreError> {
     let title = rule_title(content);
     let norm = title.as_deref().map(zam_store::normalize_title);
-    let notes = rule_notes(db, rules).await?;
+    let notes = target.notes(db).await?;
+    let similar = |n: &Node, reason: &'static str, score: Option<f32>| {
+        let rel = target.rule_rel(&n.path);
+        Similar {
+            node: n.id,
+            path: rel.to_string(),
+            address: target.address(rel),
+            reason,
+            score,
+        }
+    };
     let mut out: Vec<Similar> = notes
         .iter()
         .filter(|(n, text)| {
-            n.path != path
+            target.rule_rel(&n.path) != path
                 && norm.is_some()
                 && rule_title(text).map(|t| zam_store::normalize_title(&t)) == norm
         })
-        .map(|(n, _)| Similar {
-            node: n.id,
-            path: n.path.clone(),
-            reason: "title",
-            score: None,
-        })
+        .map(|(n, _)| similar(n, "title", None))
         .collect();
-    let Some(best) = rule_vector_scores(st, owner, rules, &notes, title.as_deref(), content).await
+    let Some(best) = rule_vector_scores(st, owner, target, &notes, title.as_deref(), content).await
     else {
         return Ok(out);
     };
     let threshold = st.cfg.insights.dedup_threshold;
-    let paths: HashMap<Id, &str> = notes.iter().map(|(n, _)| (n.id, n.path.as_str())).collect();
+    let by_id: HashMap<Id, &Node> = notes.iter().map(|(n, _)| (n.id, n)).collect();
     let mut ranked: Vec<(Id, f32)> = best.into_iter().filter(|(_, s)| *s >= threshold).collect();
     ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
     for (id, score) in ranked {
-        let Some(&p) = paths.get(&id) else {
+        let Some(&n) = by_id.get(&id) else {
             continue;
         };
-        if p == path {
+        if target.rule_rel(&n.path) == path {
             continue;
         }
         match out.iter_mut().find(|x| x.node == id) {
             Some(x) => x.score = Some(score),
-            None => out.push(Similar {
-                node: id,
-                path: p.to_string(),
-                reason: "vector",
-                score: Some(score),
-            }),
+            None => out.push(similar(n, "vector", Some(score))),
         }
     }
     Ok(out)
@@ -594,7 +826,7 @@ pub fn words_overlap(a: &str, b: &str) -> f32 {
     2.0 * common / (x.len() + y.len()) as f32
 }
 
-/// Правило Rules, с которым пересекается кандидат: заметка, путь, ревизия, первые строки,
+/// Правило цели, с которым пересекается кандидат: заметка, путь правила, ревизия, первые строки,
 /// причина (`title` | `vector` | `words`) и оценка.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Overlap {
@@ -609,26 +841,28 @@ pub struct Overlap {
 /// Символов первых строк пересекающегося правила в карточке — не больше.
 const OVERLAP_HEAD_CHARS: usize = 240;
 
-/// Правила Rules владельца, с которыми пересекается кандидат `path`/`content` (карточка
-/// кандидата, M7.7 §13.3): тот же заголовок, dense-косинус от [`OVERLAP_VECTOR_MIN`] (канал
-/// есть) или общие слова от [`OVERLAP_WORDS_MIN`]; тот же заголовок, затем сильнейшие, до
-/// [`OVERLAP_MAX`]. Ничего не пишет; сбой векторного канала — только заголовок и слова.
+/// Правила цели `target` владельца, с которыми пересекается кандидат `path`/`content` (путь
+/// правила; карточка кандидата, M7.7 §13.3, M9.1 §8.4): тот же заголовок, dense-косинус от
+/// [`OVERLAP_VECTOR_MIN`] (канал есть) или общие слова от [`OVERLAP_WORDS_MIN`]; тот же
+/// заголовок, затем сильнейшие, до [`OVERLAP_MAX`]. Ничего не пишет; сбой векторного канала —
+/// только заголовок и слова.
 pub async fn overlapping_rules(
     st: &AppState,
     db: &Db,
     owner: Id,
-    rules: Id,
+    target: &RuleTarget,
     path: &str,
     content: &str,
 ) -> Result<Vec<Overlap>, StoreError> {
     let title = rule_title(content);
     let norm = title.as_deref().map(zam_store::normalize_title);
-    let notes: Vec<(zam_store::Node, String)> = rule_notes(db, rules)
+    let notes: Vec<(Node, String)> = target
+        .notes(db)
         .await?
         .into_iter()
-        .filter(|(n, _)| n.path != path)
+        .filter(|(n, _)| target.rule_rel(&n.path) != path)
         .collect();
-    let vectors = rule_vector_scores(st, owner, rules, &notes, title.as_deref(), content)
+    let vectors = rule_vector_scores(st, owner, target, &notes, title.as_deref(), content)
         .await
         .unwrap_or_default();
     let mut out: Vec<Overlap> = Vec::new();
@@ -658,7 +892,7 @@ pub async fn overlapping_rules(
             .join(" ");
         out.push(Overlap {
             node: n.id,
-            path: n.path.clone(),
+            path: target.rule_rel(&n.path).to_string(),
             rev: n.current_rev,
             head: head.chars().take(OVERLAP_HEAD_CHARS).collect(),
             reason,
@@ -677,7 +911,7 @@ pub async fn overlapping_rules(
     Ok(out)
 }
 
-// Проверенный кандидат: путь Rules, текст и довод.
+// Проверенный кандидат: путь правила (у правила проекта — без `rules/`), текст и довод.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Checked {
     pub path: NodePath,
@@ -685,25 +919,29 @@ pub struct Checked {
     pub reason: String,
 }
 
-/// Проверка кандидата (§6.7 пп. 2–3) — общая для спонтанного кандидата и элемента работы: путь,
-/// текст, довод, свободный путь, почти-дубль. Ничего не пишет.
+/// Проверка кандидата (§6.7 пп. 2–3) — общая для спонтанного кандидата и элемента работы: путь
+/// цели ([`rule_path`]), текст, довод, свободный путь и почти-дубль — в пределах цели `target`
+/// (M9.1, правила проекта §8.3). Ничего не пишет.
 pub async fn check_candidate(
     st: &AppState,
     db: &Db,
     owner: Id,
+    target: &RuleTarget,
     path: &str,
     content: &str,
     reason: &str,
 ) -> Result<Checked, RuleError> {
-    let path = rule_path(path)?;
+    let path = rule_path(path, target.scope)?;
     let content = content.trim().to_string();
     check_text(&content)?;
     let reason = check_reason(reason)?;
-    let rules = rules_space(db).await?;
-    check_free(db, rules, &path).await?;
-    let similar = similar_rules(st, db, owner, rules, path.as_str(), &content).await?;
+    check_free(db, target, &path).await?;
+    let similar = similar_rules(st, db, owner, target, path.as_str(), &content).await?;
     if !similar.is_empty() {
-        return Err(RuleError::Duplicate(similar));
+        return Err(RuleError::Duplicate {
+            similar,
+            scope: target.scope,
+        });
     }
     Ok(Checked {
         path,
@@ -712,12 +950,13 @@ pub async fn check_candidate(
     })
 }
 
-/// Оценка Rules в дайджесте, токенов: сумма строк правил (`<путь> n:<id>` и L1 до
-/// `RULE_L1_TOKENS`, как в дайджесте) и та же сумма с кандидатом `add` (путь, текст) —
-/// «Rules в каждой сессии: now → after» окна «Принять» (§6.7 п. 4).
+/// Оценка правил цели в дайджесте, токенов: сумма строк правил (`<путь правила> n:<id>` и L1 до
+/// `RULE_L1_TOKENS`, как в дайджесте) и та же сумма с кандидатом `add` (путь правила, текст) —
+/// «Rules в каждой сессии: now → after» окна «Принять» (§6.7 п. 4; у правил проекта — раздел
+/// `### Правила проекта`, M9.1 §8.4).
 pub async fn rules_tokens(
     db: &Db,
-    rules: Id,
+    target: &RuleTarget,
     add: Option<(&str, &str)>,
 ) -> Result<(usize, usize), StoreError> {
     let line = |path: &str, id: &str, text: &str| {
@@ -725,8 +964,8 @@ pub async fn rules_tokens(
         zam_store::count_tokens(&format!("{path} n:{id}\n  {l1}"))
     };
     let mut now = 0;
-    for (n, text) in rule_notes(db, rules).await? {
-        now += line(&n.path, &n.id.to_string(), &text);
+    for (n, text) in target.notes(db).await? {
+        now += line(target.rule_rel(&n.path), &n.id.to_string(), &text);
     }
     let after = now
         + add
@@ -751,32 +990,37 @@ pub fn origin_message(p: &pr::Proposal) -> String {
 // ---------- вид работы `rules` ----------
 
 /// Инструкция вида (ru), ≤ 300 токенов. M7.7 §13.3 (доработки владельца 13 и 17): решение о
-/// поведении разрабатываемого продукта и специфичное одному проекту — не кандидаты; правило,
-/// уже покрытое заметкой Rules, — отказ с её путём, пересечение — в доводе.
-pub const INSTRUCTION_RU: &str = "Для каждой записи реши, есть ли в ней правило работы агента, \
-     верное в любом проекте, — поведение агента, а не факт одного проекта. Решение о поведении \
-     разрабатываемого продукта и специфичное одному проекту — не кандидаты: {n, skip}. Пример: \
-     «программа берёт ключи из Vault и при его недоступности ждёт» — решение продукта; «секреты \
-     не ищи в обход хранилища» — правило агента. Да — {n, rule: {path, title, content}, reason}: \
-     path — свободный путь заметки Rules (сегменты через «/»), title — короткое имя правила, \
-     content — повелительно, до 200 токенов, без путей проекта, URL и блоков кода; reason — почему \
-     это правило для всех проектов (20–2000 символов). Запись n=\"0\" — действующие заметки Rules \
-     (путь и L0), итога для неё нет: правило уже покрыто — skip с путём заметки, пересекается — \
-     назови её в reason. Итог не меняет память: кандидата принимает человек.";
-/// Инструкция вида (en), ≤ 300 токенов.
+/// поведении разрабатываемого продукта — не кандидат; правило, уже покрытое действующим, — отказ
+/// с его путём, пересечение — в доводе. M9.1 (правила проекта §8.8): правило одного проекта —
+/// цель `scope: "project"` (у записи решения — строка `project: <имя>`). Текст — §8.8 с
+/// сокращённым примером **[решение исполнителя M9.1]**: полный пример даёт ~304 токена оценки
+/// счётчика выдачи (предел 300); сокращение — запасной вариант самой §8.8.
+pub const INSTRUCTION_RU: &str = "Для каждой записи реши, есть ли в ней правило работы агента — \
+     поведение агента, а не факт продукта. Решение о поведении разрабатываемого продукта — не \
+     кандидат: {n, skip}. Пример: ключи из Vault — решение продукта; не ищи секреты в обход \
+     хранилища — правило агента. Да — {n, rule: {path, title, content, scope}, reason}: scope \
+     \"all\" — правило верно в любом проекте, \"project\" — только в проекте записи (у неё есть \
+     строка «project: <имя>»); path — свободный путь среди правил цели (сегменты через «/»), \
+     title — короткое имя правила, content — повелительно, до 200 токенов, без URL и блоков кода, \
+     у \"all\" — и без путей проекта; reason — почему правило для всех проектов или для этого \
+     проекта (20–2000 символов). Запись n=\"0\" — действующие правила (Rules и правила проектов: \
+     путь и L0), итога для неё нет: правило уже покрыто — skip с путём, пересекается — назови его \
+     в reason. Итог не меняет память: кандидата принимает человек.";
+/// Инструкция вида (en), ≤ 300 токенов; пример сокращён так же, как у [`INSTRUCTION_RU`].
 pub const INSTRUCTION_EN: &str = "For each record decide whether it holds an agent working rule \
-     true in any project — the agent's behaviour, not a fact of one project. A decision about the \
-     behaviour of the product being built and anything specific to one project are not \
-     candidates: {n, skip}. Example: “the program reads keys from Vault and waits when it is \
-     down” is a product decision; “do not look for secrets around the vault” is an agent rule. \
-     Yes — {n, rule: {path, title, content}, reason}: path — a free Rules note path (segments \
-     joined by “/”), title — a short rule name, content — imperative, up to 200 tokens, without \
-     project paths, URLs and code blocks; reason — why it is a rule for all projects (20–2000 \
-     characters). Record n=\"0\" lists the current Rules notes (path and L0) and takes no result: \
-     already covered — skip naming that note, overlapping — name it in reason. The result does \
-     not change memory: a human accepts the candidate.";
+     — the agent's behaviour, not a product fact. A decision about the behaviour of the product \
+     being built is not a candidate: {n, skip}. Example: keys from Vault — a product decision; do \
+     not look for secrets around the vault — an agent rule. Yes — {n, rule: {path, title, \
+     content, scope}, reason}: scope \"all\" — the rule holds in any project, \"project\" — only \
+     in the record's project (it has the line “project: <name>”); path — a free path among the \
+     target's rules (segments joined by “/”), title — a short rule name, content — imperative, \
+     up to 200 tokens, without URLs and code blocks, for \"all\" also without project paths; \
+     reason — why it is a rule for all projects or for this project (20–2000 characters). Record \
+     n=\"0\" lists the current rules (Rules and project rules: path and L0) and takes no result: \
+     already covered — skip naming it, overlapping — name it in reason. The result does not \
+     change memory: a human accepts the candidate.";
 // Схема итога вида.
-pub const SCHEMA: &str = r#"{"items": [{"n": 1, "rule": {"path": "…", "title": "…", "content": "…"}, "reason": "…"}], "skip": "<причина>"?}"#;
+pub const SCHEMA: &str = r#"{"items": [{"n": 1, "rule": {"path": "…", "title": "…", "content": "…", "scope": "all|project"}, "reason": "…"}], "skip": "<причина>"?}"#;
 
 /// Инструкция вида на языке `lang`.
 pub fn instruction(lang: Lang) -> &'static str {
@@ -787,19 +1031,23 @@ pub fn instruction(lang: Lang) -> &'static str {
 }
 
 /// Пространства-источники вида в базе пользователя: Knowledge, затем решения (по id) — Human и
-/// Rules источниками не бывают; с видом пространства (ловушки и приёмы — только из Knowledge).
-async fn source_spaces(db: &Db) -> Result<Vec<(Id, SpaceKind)>, StoreError> {
-    let mut spaces: Vec<(u8, Id, SpaceKind)> = zam_store::list_spaces(db)
+/// Rules источниками не бывают; с видом пространства (ловушки и приёмы — только из Knowledge) и
+/// именем (сигнал `project` записи решения, M9.1 §8.8).
+async fn source_spaces(db: &Db) -> Result<Vec<(Id, SpaceKind, String)>, StoreError> {
+    let mut spaces: Vec<(u8, Space)> = zam_store::list_spaces(db)
         .await?
         .into_iter()
         .filter_map(|s| match s.kind {
-            SpaceKind::Knowledge => Some((0, s.id, s.kind)),
-            SpaceKind::Solution => Some((1, s.id, s.kind)),
+            SpaceKind::Knowledge => Some((0, s)),
+            SpaceKind::Solution => Some((1, s)),
             _ => None,
         })
         .collect();
-    spaces.sort_by_key(|(o, id, _)| (*o, *id));
-    Ok(spaces.into_iter().map(|(_, id, k)| (id, k)).collect())
+    spaces.sort_by_key(|(o, s)| (*o, s.id));
+    Ok(spaces
+        .into_iter()
+        .map(|(_, s)| (s.id, s.kind, s.name))
+        .collect())
 }
 
 /// Вид insight `ik` — источник кандидата в пространстве вида `space` (§6.7 п. 3): решение с
@@ -841,7 +1089,7 @@ pub async fn collect(
     // запуска `exclude`, один раз на запуск вида (`kinds::sifted`, M7.5 §8.7 п. 4)
     let skip = exclude;
     let mut out = Vec::new();
-    for (src, src_kind) in source_spaces(&db).await? {
+    for (src, src_kind, src_name) in source_spaces(&db).await? {
         if out.len() >= limit || ctx.stopping() {
             break;
         }
@@ -904,6 +1152,10 @@ pub async fn collect(
                 signals.push(("useful".into(), u.to_string()));
                 signals.push(("opened".into(), o.to_string()));
             }
+            // запись решения — строка `project: <имя>`: цель `project` у её правила (M9.1 §8.8)
+            if src_kind == SpaceKind::Solution {
+                signals.push((PROJECT_SIGNAL.into(), src_name.clone()));
+            }
             out.push(Candidate {
                 target: e.target,
                 rev: e.rev,
@@ -926,20 +1178,58 @@ pub const CONTEXT_BUDGET_SHARE: usize = 4;
 /// Контекст пакета — не больше, токенов счётчика выдачи (при бюджете по умолчанию 6000 — четверть).
 pub const CONTEXT_MAX_TOKENS: usize = 1500;
 
-/// Запись контекста пакета (`n="0"`): действующие заметки Rules (до [`RULES_TITLES_MAX`]) в пределе
-/// `min(budget / CONTEXT_BUDGET_SHARE, CONTEXT_MAX_TOKENS)` токенов **всей записи** (ревью r2,
-/// Minor 1: запрошенный бюджет пакета контекст не съедает): сначала пути — пока помещаются, хвост —
-/// строкой «ещё заметок Rules: N»; затем L0 (до [`CONTEXT_L0_MAX_CHARS`]) — пока помещаются.
-/// Маска — до обрезки L0 и на весь текст (вид агента). Заметок нет или не помещается даже
-/// заголовок — `None`.
-pub async fn context(db: &Db, rules: Id, budget: usize) -> Result<Option<Candidate>, StoreError> {
+/// Решения базы `db`, чьи записи — источники элементов `items` пакета (по ссылке, M9.1 §8.8):
+/// `(пространство, имя)` по id, без повторов.
+pub async fn item_projects(
+    db: &Db,
+    items: &[store::WorkItem],
+) -> Result<Vec<(Id, String)>, StoreError> {
+    let targets: Vec<String> = items.iter().map(|i| i.target.clone()).collect();
+    if targets.is_empty() {
+        return Ok(Vec::new());
+    }
+    let used: HashSet<Id> = store::ref_spaces(db, &targets)
+        .await?
+        .into_values()
+        .collect();
+    let mut out: Vec<(Id, String)> = zam_store::list_spaces(db)
+        .await?
+        .into_iter()
+        .filter(|s| s.kind == SpaceKind::Solution && used.contains(&s.id))
+        .map(|s| (s.id, s.name))
+        .collect();
+    out.sort_by_key(|(id, _)| *id);
+    Ok(out)
+}
+
+/// Запись контекста пакета (`n="0"`): действующие заметки Rules, затем правила проектов `projects`
+/// (решения источников пакета, `(пространство, имя)`; M9.1 §8.8) строками `- проект «<имя>»:
+/// <путь правила>` — всего до [`RULES_TITLES_MAX`], в пределе `min(budget /
+/// CONTEXT_BUDGET_SHARE, CONTEXT_MAX_TOKENS)` токенов **всей записи** (ревью r2, Minor 1:
+/// запрошенный бюджет пакета контекст не съедает): сначала пути — пока помещаются, хвост —
+/// строкой «ещё правил: N»; затем L0 (до [`CONTEXT_L0_MAX_CHARS`]) — пока помещаются. Маска — до
+/// обрезки L0 и на весь текст (вид агента). Правил нет или не помещается даже заголовок — `None`.
+pub async fn context(
+    db: &Db,
+    rules: Id,
+    projects: &[(Id, String)],
+    budget: usize,
+) -> Result<Option<Candidate>, StoreError> {
     use crate::api::agent_view::mask;
-    let notes: Vec<zam_store::Node> = zam_store::list_children(db, rules, None, 16)
+    // (префикс строки, заметка): Rules — без префикса, правило проекта — «проект «<имя>»: »
+    let mut notes: Vec<(String, Node)> = zam_store::list_children(db, rules, None, 16)
         .await?
         .into_iter()
         .filter(|n| n.kind == NodeKind::Note)
-        .take(RULES_TITLES_MAX)
+        .map(|n| (String::new(), n))
         .collect();
+    for (space, name) in projects {
+        for mut n in zam_store::project_rule_notes(db, *space).await? {
+            n.path = project_rule_rel(&n.path).unwrap_or(&n.path).to_string();
+            notes.push((format!("проект «{name}»: "), n));
+        }
+    }
+    notes.truncate(RULES_TITLES_MAX);
     if notes.is_empty() {
         return Ok(None);
     }
@@ -947,8 +1237,8 @@ pub async fn context(db: &Db, rules: Id, budget: usize) -> Result<Option<Candida
     // (строка пути, строка с L0)
     let lines: Vec<(String, Option<String>)> = notes
         .iter()
-        .map(|n| {
-            let path = format!("- {}", mask(&n.path));
+        .map(|(prefix, n)| {
+            let path = format!("- {}{}", mask(prefix), mask(&n.path));
             // маска — до обрезки (маска куска ≠ кусок маски)
             let l0 =
                 n.l0.as_deref()
@@ -966,7 +1256,9 @@ pub async fn context(db: &Db, rules: Id, budget: usize) -> Result<Option<Candida
         target: CONTEXT_REF.into(),
         rev: 0,
         kind: "rules".into(),
-        title: "Действующие заметки Rules — не повторяй их (итога для этой записи нет)".into(),
+        title: "Действующие правила (Rules и правила проектов) — не повторяй их (итога для этой \
+                записи нет)"
+            .into(),
         text,
         signals: Vec::new(),
         refs: Vec::new(),
@@ -984,8 +1276,7 @@ pub async fn context(db: &Db, rules: Id, budget: usize) -> Result<Option<Candida
                 }
             })
             .collect();
-        let tail =
-            (shown < lines.len()).then(|| format!("- ещё заметок Rules: {}", lines.len() - shown));
+        let tail = (shown < lines.len()).then(|| format!("- ещё правил: {}", lines.len() - shown));
         if let Some(t) = &tail {
             text.push(t);
         }
@@ -1034,10 +1325,11 @@ fn author_of(a: &Author) -> (ProposalAuthor, String, Option<String>) {
     }
 }
 
-/// Проверка элемента итога `{n, rule: {path, title?, content}, reason, target?}` — та же, что у
-/// спонтанного кандидата ([`check_candidate`]); `prior` — записи принятых раньше элементов этого
-/// итога (тот же путь — отказ, место до предела — вместе с ними); принятый — [`ItemWrite::Rule`]
-/// (запись — в транзакции закрытия работы).
+/// Проверка элемента итога `{n, rule: {path, title?, content, scope?}, reason, target?}` — та же,
+/// что у спонтанного кандидата ([`check_candidate`]), в цели `scope` (нет — `all`; `project` —
+/// решение источника, у источника не из решения — отказ; M9.1 §8.8); `prior` — записи принятых
+/// раньше элементов этого итога (та же цель и путь — отказ, место до предела — вместе с ними);
+/// принятый — [`ItemWrite::Rule`] (запись — в транзакции закрытия работы).
 pub async fn accept(
     ctx: &ItemCtx<'_>,
     n: usize,
@@ -1064,10 +1356,42 @@ pub async fn accept(
         "" => str_of(rule, "reason"),
         r => r,
     };
+    // цель (M9.1, правила проекта §8.8): нет — `all`; `project` — решение источника
+    let scope = match rule.get("scope") {
+        None | Some(Value::Null) => RuleScope::All,
+        Some(v) => v
+            .as_str()
+            .and_then(RuleScope::parse)
+            .ok_or_else(|| Reject::new("scope: all или project"))?,
+    };
+    let store_failed = |e: StoreError| Reject::new(RuleError::from(e).reason());
+    let target = match scope {
+        RuleScope::All => RuleTarget::all(ctx.db).await.map_err(store_failed)?,
+        RuleScope::Project => {
+            let space = store::ref_spaces(ctx.db, std::slice::from_ref(&it.target))
+                .await
+                .map_err(store_failed)?
+                .get(&it.target)
+                .copied();
+            let source = match space {
+                Some(s) => RuleTarget::of_space(ctx.db, s).await.ok(),
+                None => None,
+            };
+            match source {
+                Some(t) if t.scope == RuleScope::Project => t,
+                _ => {
+                    return Err(Reject::new(
+                        "scope project — только у записи решения (строка project:)",
+                    ));
+                }
+            }
+        }
+    };
     let c = check_candidate(
         ctx.st,
         ctx.db,
         ctx.user,
+        &target,
         str_of(rule, "path"),
         &content,
         reason,
@@ -1076,20 +1400,20 @@ pub async fn accept(
     .map_err(|e| Reject::new(e.reason()))?;
     // запись, которой не будет, — отказ с причиной уже здесь (ревью r1, Minor 6); гонка между
     // проверкой и закрытием работы — предупреждение итога (`zam_store::works::finish_claimed`)
-    let store_failed = |e: StoreError| Reject::new(RuleError::from(e).reason());
-    // принятые раньше кандидаты этого итога (`prior`): тот же путь — повтор внутри итога, место —
-    // вместе с ними
-    let earlier: Vec<&str> = prior
+    // принятые раньше кандидаты этого итога (`prior`): та же пара (цель, путь) — повтор внутри
+    // итога, место — вместе с ними
+    let own = (target.scope == RuleScope::Project).then_some(target.space);
+    let earlier: Vec<(Option<Id>, &str)> = prior
         .iter()
         .filter_map(|x| match x {
-            ItemWrite::Rule { path, .. } => Some(path.as_str()),
+            ItemWrite::Rule { space, path, .. } => Some((*space, path.as_str())),
             _ => None,
         })
         .collect();
-    if earlier.contains(&c.path.as_str()) {
+    if earlier.contains(&(own, c.path.as_str())) {
         return Err(Reject::new(format!(
-            "путь rules:/{} уже у другого элемента этого итога — предложите другой путь",
-            c.path
+            "путь {} уже у другого элемента этого итога — предложите другой путь",
+            target.address(c.path.as_str())
         )));
     }
     let open = pr::counts(ctx.db).await.map_err(store_failed)?.rules as usize;
@@ -1115,6 +1439,7 @@ pub async fn accept(
     Ok(vec![ItemWrite::Rule {
         target: it.target.clone(),
         rev: it.rev,
+        space: own,
         path: c.path.as_str().to_string(),
         content: c.content,
         reason: c.reason,
@@ -1170,14 +1495,157 @@ mod tests {
     /// Путь Rules: префикс `rules:` снимается, чужое пространство и недопустимый путь — отказ.
     #[test]
     fn rule_path_cases() {
-        assert_eq!(rule_path("rules:/a/b").unwrap().as_str(), "a/b");
-        assert_eq!(rule_path("/a/b/").unwrap().as_str(), "a/b");
-        assert_eq!(rule_path("a").unwrap().as_str(), "a");
+        let all = |raw: &str| rule_path(raw, RuleScope::All);
+        assert_eq!(all("rules:/a/b").unwrap().as_str(), "a/b");
+        assert_eq!(all("/a/b/").unwrap().as_str(), "a/b");
+        assert_eq!(all("a").unwrap().as_str(), "a");
         for bad in ["knowledge:/x", "knowledge:x", "", "a//b", "a/../b", "x:/y"] {
-            assert!(
-                matches!(rule_path(bad), Err(RuleError::BadPath(_))),
-                "{bad}"
-            );
+            assert!(matches!(all(bad), Err(RuleError::BadPath(_))), "{bad}");
+        }
+    }
+
+    const GUID: &str = "0192f1c4-7a1e-7c3b-9a55-2b1f6f0d9e31";
+
+    /// M9.1, правила проекта §8.2 — таблица форм пути: `all` — `rules:/<путь>` и путь; `project` —
+    /// `solution:/rules/<путь>`, `<GUID>:/rules/<путь>` (GUID — [`path_guid`]) и путь; иначе 400 с
+    /// текстом своей цели; хранится путь правила без `rules/`.
+    #[test]
+    fn rule_path_scope_table() {
+        let up = GUID.to_ascii_uppercase();
+        let by_guid = format!("{GUID}:/rules/a");
+        let by_upper = format!("{up}:/rules/x/y");
+        let ok = [
+            ("rules:/a", RuleScope::All, "a"),
+            ("a/b", RuleScope::All, "a/b"),
+            ("solution:/rules/a", RuleScope::Project, "a"),
+            ("solution:rules/a/b/", RuleScope::Project, "a/b"),
+            (by_guid.as_str(), RuleScope::Project, "a"),
+            (by_upper.as_str(), RuleScope::Project, "x/y"),
+            ("a", RuleScope::Project, "a"),
+            ("/a/b/", RuleScope::Project, "a/b"),
+        ];
+        for (raw, scope, want) in ok {
+            let got = rule_path(raw, scope).unwrap_or_else(|e| panic!("{raw}: {e:?}"));
+            assert_eq!(got.as_str(), want, "{raw}");
+        }
+        for raw in ["solution:/rules/a", by_guid.as_str(), "knowledge:/a"] {
+            match rule_path(raw, RuleScope::All) {
+                Err(RuleError::BadPath(m)) => assert!(m.contains("rules:/<путь>"), "{raw}: {m}"),
+                other => panic!("{raw}: {other:?}"),
+            }
+        }
+        for raw in [
+            "rules:/a",
+            "knowledge:/rules/a",
+            "solution:/a",
+            "solution:/rules",
+            "solution:/Rules/a",
+            "solution:/rules-old/a",
+            "x:/y",
+            "",
+        ] {
+            match rule_path(raw, RuleScope::Project) {
+                Err(RuleError::BadPath(m)) => assert!(
+                    raw.is_empty() || m.contains("путь правила проекта"),
+                    "{raw}: {m}"
+                ),
+                other => panic!("{raw}: {other:?}"),
+            }
+        }
+        // отказ формы у `project` — текст §8.2
+        assert_eq!(
+            rule_path("rules:/a", RuleScope::Project),
+            Err(RuleError::BadPath(
+                "path: путь правила проекта — solution:/rules/<путь> или путь под rules/".into()
+            ))
+        );
+        // путь узла `rules/<путь>` длиннее предела — отказ уже у пути правила
+        // 4 сегмента по 254 байта — 1019 байт (предел 1024), с `rules/` — 1025
+        let long = "a".repeat(254);
+        let deep = [long.as_str(); 4].join("/");
+        assert!(rule_path(&deep, RuleScope::All).is_ok());
+        assert!(rule_path(&deep, RuleScope::Project).is_err());
+        assert_eq!(path_guid(&format!("{up}:/rules/a")).as_deref(), Some(GUID));
+        assert_eq!(path_guid("solution:/rules/a"), None);
+        assert_eq!(path_guid("a"), None);
+    }
+
+    /// M9.1, правила проекта §8.1: путь узла, путь правила и адрес цели — Rules и решение; цель по
+    /// пространству — Rules и решение, иное — нет.
+    #[test]
+    fn rule_target_node_path_address() {
+        let guid: SolutionGuid = GUID.parse().unwrap();
+        let all = RuleTarget {
+            scope: RuleScope::All,
+            space: Id::new(),
+            solution: None,
+        };
+        let project = RuleTarget {
+            scope: RuleScope::Project,
+            space: Id::new(),
+            solution: Some((guid.clone(), "Проект".into())),
+        };
+        let p = NodePath::parse("process/os").unwrap();
+        assert_eq!(all.node_path(&p).as_str(), "process/os");
+        assert_eq!(project.node_path(&p).as_str(), "rules/process/os");
+        assert_eq!(all.address("process/os"), "rules:/process/os");
+        assert_eq!(project.address("process/os"), "solution:/rules/process/os");
+        assert_eq!(all.rule_rel("rules/a"), "rules/a");
+        assert_eq!(project.rule_rel("rules/a/b"), "a/b");
+        assert_eq!(project.guid(), Some(&guid));
+        assert_eq!(project.project_name(), Some("Проект"));
+        assert_eq!(all.guid(), None);
+        let space = |kind: SpaceKind, guid: Option<&str>| Space {
+            id: Id::new(),
+            kind,
+            solution_guid: guid.map(str::to_string),
+            name: "Имя".into(),
+        };
+        let r = space(SpaceKind::Rules, None);
+        assert_eq!(RuleTarget::of(&r).unwrap().scope, RuleScope::All);
+        let s = space(SpaceKind::Solution, Some(GUID));
+        let t = RuleTarget::of(&s).unwrap();
+        assert_eq!(
+            (t.scope, t.space, t.project_name()),
+            (RuleScope::Project, s.id, Some("Имя"))
+        );
+        assert!(RuleTarget::of(&space(SpaceKind::Knowledge, None)).is_none());
+        assert!(RuleTarget::of(&space(SpaceKind::Solution, None)).is_none());
+        // поле API
+        assert_eq!(RuleScope::parse("project"), Some(RuleScope::Project));
+        assert_eq!(RuleScope::parse("all"), Some(RuleScope::All));
+        assert_eq!(RuleScope::parse("Project"), None);
+        assert_eq!(RuleScope::default(), RuleScope::All);
+        assert_eq!(
+            serde_json::to_value(RuleScope::Project).unwrap(),
+            json!("project")
+        );
+    }
+
+    /// Ответы новых отказов цели (M9.1, правила проекта §8.2): 400, 404, 422 с текстом.
+    #[test]
+    fn target_errors_map() {
+        assert!(matches!(
+            ApiError::from(RuleError::SolutionRequired),
+            ApiError::BadRequest(m) if m.contains("X-Zam-Solution")
+        ));
+        assert!(matches!(
+            ApiError::from(RuleError::NoSolution(GUID.into())),
+            ApiError::NotFound
+        ));
+        assert!(matches!(
+            ApiError::from(RuleError::ForeignSolution),
+            ApiError::Unprocessable(m) if m == FOREIGN_SOLUTION_DETAIL
+        ));
+    }
+
+    /// Схема итога вида — с целью `scope` (M9.1, правила проекта §8.8).
+    #[test]
+    fn schema_has_scope() {
+        assert!(SCHEMA.contains("\"scope\""), "{SCHEMA}");
+        assert!(SCHEMA.contains("all|project"), "{SCHEMA}");
+        for t in [INSTRUCTION_RU, INSTRUCTION_EN] {
+            assert!(t.contains("scope") && t.contains("project:"), "{t}");
         }
     }
 

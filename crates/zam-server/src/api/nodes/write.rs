@@ -41,7 +41,8 @@
 //!
 //! **Правила проекта** (M9.1, правила проекта §5.3): запись в каталог `rules/` решения по токену
 //! без `rules.agent_write` — 403 ([`crate::api::scope::guard_project_rules`]): узел по id — в
-//! `node_scope`, путь создания и новый путь переноса — здесь.
+//! `node_scope`, путь создания и новый путь переноса — здесь. Перенос правила между Rules и
+//! `rules/` своих решений — [`rule_move`] (§9, только человек).
 //!
 //! Пределы: текст заметки при создании и замене и итог PATCH — не больше
 //! `limits.note_max_bytes` (иначе 413, ничего не записано); тело запроса ограничено
@@ -53,11 +54,14 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use zam_core::SolutionGuid;
+use zam_core::space::project_rule_rel;
 use zam_markdown::PatchOp;
 use zam_store::{
-    NewNote, Node, NodePath, apply_ops_tracking, create_folder, create_note_keyed, delete_node,
-    list_trash, move_node, node_content, patch_note_keyed, patch_note_prepared, patch_replayed,
-    restore_node, update_note_keyed,
+    NewNote, Node, NodeKind, NodePath, StoreError, apply_ops_tracking, create_folder,
+    create_note_keyed, delete_node, list_attachments, list_trash, move_node, node_content,
+    patch_note_keyed, patch_note_prepared, patch_replayed, relocate_note, restore_node,
+    update_note_keyed,
 };
 
 use super::{audit_node, write_error};
@@ -70,6 +74,7 @@ use crate::app::AppState;
 use crate::attrib::attribution;
 use crate::auth::{Client, Principal};
 use crate::error::ApiError;
+use crate::works::rules::{RuleError, RuleScope, RuleTarget, check_free, path_guid, rule_path};
 
 #[derive(Deserialize, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -923,6 +928,151 @@ pub async fn restore(
     )
     .await?;
     Ok(Json(agent_view::node_json(&p, &node)?))
+}
+
+/// Тело `POST /nodes/{id}/rule-move` (M9.1, правила проекта §9): цель `to`, решение цели
+/// `project` и путь правила в цели (по умолчанию — путь правила источника).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuleMove {
+    to: RuleScope,
+    solution: Option<String>,
+    path: Option<String>,
+}
+
+/// `detail` 403 токену на перенос правила.
+pub const RULE_MOVE_HUMAN_ONLY: &str = "перенос правила — только человек в WebUI";
+/// `detail` 422: источник — не живая заметка правила.
+pub const RULE_MOVE_NOT_RULE: &str =
+    "переносится живая заметка правила: Rules или rules/ своего решения";
+/// `detail` 422: источник или цель — в чужом решении.
+pub const RULE_MOVE_FOREIGN: &str = "перенос правила — только в своей базе: Rules и свои решения";
+
+/// `POST /nodes/{id}/rule-move {to: "all" | "project", solution?, path?}` → 200 `{node, from}`
+/// (M9.1, правила проекта §9): живая заметка правила личной базы — в Rules или под `rules/` своего
+/// решения — становится правилом другой цели: новая заметка с текстом текущей ревизии (ревизия 1,
+/// автор — человек, сообщение «перенесено из <адрес> (n:<id>)») и источник в корзине — одной
+/// транзакцией ([`zam_store::relocate_note`]). Только человек (токену — 403; запрет правил
+/// проекта агенту здесь не нужен). Отказы — таблица §9: не правило, чужое решение, та же цель,
+/// вложения — 422; путь занят — 409 `code: path_taken` (`path` — адрес); `to: project` без
+/// `solution` — 400. Аудит `rule.move {from, to, from_space, to_space}` — без текста.
+pub async fn rule_move(
+    State(st): State<AppState>,
+    p: Principal,
+    headers: HeaderMap,
+    client: Client,
+    Path(id): Path<String>,
+    body: Result<Bytes, BytesRejection>,
+) -> Result<Json<Value>, ApiError> {
+    if !p.is_human() {
+        return Err(ApiError::Denied(RULE_MOVE_HUMAN_ONLY.into()));
+    }
+    let req: RuleMove = json_body(body)?;
+    let sc = node_scope(&st, &p, &headers, &id, Mode::Read).await?;
+    // участник чужого решения видит его узлы, но перенос — только в своей базе
+    if sc.owner != sc.user.id {
+        return Err(ApiError::Unprocessable(RULE_MOVE_FOREIGN.into()));
+    }
+    let src = &sc.node;
+    let from = RuleTarget::of(&sc.space)
+        .filter(|t| {
+            src.deleted_at.is_none()
+                && src.kind == NodeKind::Note
+                && (t.scope == RuleScope::All || project_rule_rel(&src.path).is_some())
+        })
+        .ok_or_else(|| ApiError::Unprocessable(RULE_MOVE_NOT_RULE.into()))?;
+    let solution = req
+        .solution
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let to = match req.to {
+        RuleScope::All if solution.is_some() => {
+            return Err(ApiError::BadRequest(
+                "solution — только у to: project".into(),
+            ));
+        }
+        RuleScope::All => RuleTarget::all(&sc.db).await?,
+        RuleScope::Project => {
+            let guid: SolutionGuid = solution
+                .and_then(|g| g.parse().ok())
+                .ok_or_else(|| ApiError::BadRequest("solution: GUID своего решения".into()))?;
+            match RuleTarget::project(&st, &sc.db, &guid).await {
+                Ok(t) => t,
+                Err(RuleError::ForeignSolution) => {
+                    return Err(ApiError::Unprocessable(RULE_MOVE_FOREIGN.into()));
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+    };
+    if to.space == from.space {
+        return Err(ApiError::Unprocessable("правило уже в этой цели".into()));
+    }
+    if !list_attachments(&sc.db, src.id).await?.is_empty() {
+        return Err(ApiError::Unprocessable(
+            "у правила есть вложения — перенесите их вручную".into(),
+        ));
+    }
+    let rel = from.rule_rel(&src.path);
+    let raw = req.path.as_deref().unwrap_or(rel);
+    let path = rule_path(raw, to.scope)?;
+    if let (Some(g), Some(want)) = (path_guid(raw), to.guid())
+        && g != want.as_str()
+    {
+        return Err(ApiError::BadRequest(format!(
+            "path: решение пути {g} — не решение цели {want}"
+        )));
+    }
+    // путь занят — 409 с адресом цели (§9)
+    let taken = |e: RuleError| match e {
+        RuleError::PathTaken { address, node, .. } => ApiError::conflict_code(
+            "path_taken",
+            format!("путь {address} уже занят заметкой n:{node} — передайте другой path"),
+            &[
+                ("path", json!(address)),
+                ("node", json!(format!("n:{node}"))),
+            ],
+        ),
+        e => e.into(),
+    };
+    check_free(&sc.db, &to, &path).await.map_err(taken)?;
+    let message = format!("перенесено из {} (n:{})", from.address(rel), src.id);
+    let a = attribution(&p, &headers, Some(message))?;
+    let node = match relocate_note(&sc.db, src.id, to.space, to.node_path(&path), a).await {
+        Ok(n) => n,
+        // путь заняли между проверкой и записью
+        Err(StoreError::Conflict(m)) => {
+            return Err(match check_free(&sc.db, &to, &path).await {
+                Err(e @ RuleError::PathTaken { .. }) => taken(e),
+                _ => ApiError::conflict(m),
+            });
+        }
+        // вложение появилось между проверкой и записью; источник — уже не заметка
+        Err(StoreError::BadInput(m)) => return Err(ApiError::Unprocessable(m)),
+        Err(e) => return Err(e.into()),
+    };
+    st.render_gen.bump_space(sc.owner, from.space);
+    st.render_gen.bump_space(sc.owner, to.space);
+    st.index.notify();
+    st.docs.notify();
+    let details = json!({"from": format!("n:{}", src.id), "to": format!("n:{}", node.id),
+                         "from_space": from.space, "to_space": to.space});
+    audit_node(
+        &st,
+        &p,
+        &client,
+        sc.user.id,
+        sc.owner,
+        "rule.move",
+        node.id,
+        details,
+    )
+    .await?;
+    Ok(Json(json!({
+        "node": agent_view::node_json(&p, &node)?,
+        "from": format!("n:{}", src.id),
+    })))
 }
 
 #[derive(Deserialize)]

@@ -1,5 +1,6 @@
 //! Операции над поддеревом: мягкое удаление в корзину, восстановление, список
-//! корзины и перенос (переименование) узла (§6.3, §11 ТЗ).
+//! корзины, перенос (переименование) узла (§6.3, §11 ТЗ) и перенос заметки в другое
+//! пространство базы ([`relocate_note`], M9.1, правила проекта §9).
 //!
 //! Удаление помечает узел и всех его живых потомков одной меткой `deleted_at`:
 //! метка задаёт «пакет удаления». Восстановление возвращает ровно этот пакет;
@@ -17,9 +18,10 @@ use zam_core::{Id, TargetKind, TargetRef};
 use super::chunks::{
     frontmatter_tags, index_note, index_state, note_meta, note_prefix, space_kind,
 };
-use super::write::{ensure_ancestors, ensure_free};
+use super::write::{ensure_ancestors, ensure_free, insert_note};
 use super::{
-    AuthorKind, NODE_COLS, Node, NodeKind, live_by_path, load_node, node_row, revision_text,
+    Attribution, AuthorKind, NODE_COLS, NewNote, Node, NodeKind, live_by_path, load_node, node_row,
+    revision_text,
 };
 use crate::cache::{StaleKind, invalidate_target};
 use crate::certainty::{CertaintyChange, check_certainty};
@@ -36,40 +38,102 @@ use crate::{Db, StoreError};
 /// Нет узла или он уже удалён → `NotFound`; права `certainty` поддерева — по матрице (§7.5;
 /// с M4 заметки `axiom` удаляет любой автор).
 pub async fn delete_node(db: &Db, id: Id, author: AuthorKind) -> Result<u64, StoreError> {
+    db.write(move |tx| delete_tx(tx, id, author)).await
+}
+
+/// [`delete_node`] внутри транзакции писателя ([`relocate_note`]: источник уходит в корзину в
+/// той же транзакции, что пишется новая заметка).
+fn delete_tx(tx: &Connection, id: Id, author: AuthorKind) -> Result<u64, StoreError> {
+    let node = load_node(tx, id)?;
+    if node.deleted_at.is_some() {
+        return Err(StoreError::NotFound);
+    }
+    let now = fmt_ts(crate::time::now());
+    let ids = subtree(tx, &node, None)?;
+    ensure_may_modify_all(tx, &ids, author)?;
+    let mut mark = tx.prepare_cached("UPDATE nodes SET deleted_at = ?2 WHERE id = ?1")?;
+    // только чанки заметки: чанки вложений остаются, скрытые меткой документа (M5)
+    let mut drop_chunks =
+        tx.prepare_cached("DELETE FROM chunks WHERE node_id = ?1 AND attachment_id IS NULL")?;
+    let mut state = tx.prepare_cached(
+        "SELECT current_rev, index_state FROM nodes WHERE id = ?1 AND kind = 'note'",
+    )?;
+    for &nid in &ids {
+        mark.execute(params![nid, now])?;
+        drop_chunks.execute([nid])?;
+        crate::attachments::hide_node_docs(tx, nid, &now, &now)?;
+        // выжимки кэша с этим источником — недействительны (§9.4)
+        invalidate_target(tx, node_ref(nid), StaleKind::Deleted)?;
+        let note: Option<(i64, String)> = state
+            .query_row([nid], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        if let Some((rev, st)) = note
+            && st != "excluded"
+        {
+            enqueue(tx, nid, rev, JobOp::Delete, PRIORITY_WRITE, &now)?;
+        }
+    }
+    // ссылки на удалённые заметки разрешаются заново (другая с тем же именем или битая);
+    // рёбра самих удалённых остаются, но не видны, пока источник в корзине
+    crate::graph::tree_changed(tx, node.space_id, &ids, &[])?;
+    Ok(ids.len() as u64)
+}
+
+/// Перенос заметки в другое пространство той же базы (M9.1, правила проекта §9): новая заметка
+/// `dst_path` пространства `dst_space` с текстом текущей ревизии источника `src` (ревизия 1;
+/// автор и сообщение ревизии — `a`; надёжность и frontmatter — в тексте, переносятся с ним; L0 —
+/// автоматический по тексту) и мягкое удаление источника, как [`delete_node`]: в корзину вместе
+/// с историей и связями — «Восстановить» возвращает его. Одна транзакция писателя: путь занят
+/// (или предок назначения — заметка) — `Conflict`, обе стороны без изменений. Нет источника или
+/// он удалён — `NotFound`; источник — папка, у него есть вложения или назначение — его же
+/// пространство — `BadInput` (вложения переносятся вручную; перенос внутри пространства —
+/// [`move_node`]).
+pub async fn relocate_note(
+    db: &Db,
+    src: Id,
+    dst_space: Id,
+    dst_path: NodePath,
+    a: Attribution,
+) -> Result<Node, StoreError> {
     db.write(move |tx| {
-        let node = load_node(tx, id)?;
+        let node = load_node(tx, src)?;
         if node.deleted_at.is_some() {
             return Err(StoreError::NotFound);
         }
-        let now = fmt_ts(crate::time::now());
-        let ids = subtree(tx, &node, None)?;
-        ensure_may_modify_all(tx, &ids, author)?;
-        let mut mark = tx.prepare_cached("UPDATE nodes SET deleted_at = ?2 WHERE id = ?1")?;
-        // только чанки заметки: чанки вложений остаются, скрытые меткой документа (M5)
-        let mut drop_chunks =
-            tx.prepare_cached("DELETE FROM chunks WHERE node_id = ?1 AND attachment_id IS NULL")?;
-        let mut state = tx.prepare_cached(
-            "SELECT current_rev, index_state FROM nodes WHERE id = ?1 AND kind = 'note'",
-        )?;
-        for &nid in &ids {
-            mark.execute(params![nid, now])?;
-            drop_chunks.execute([nid])?;
-            crate::attachments::hide_node_docs(tx, nid, &now, &now)?;
-            // выжимки кэша с этим источником — недействительны (§9.4)
-            invalidate_target(tx, node_ref(nid), StaleKind::Deleted)?;
-            let note: Option<(i64, String)> = state
-                .query_row([nid], |r| Ok((r.get(0)?, r.get(1)?)))
-                .optional()?;
-            if let Some((rev, st)) = note
-                && st != "excluded"
-            {
-                enqueue(tx, nid, rev, JobOp::Delete, PRIORITY_WRITE, &now)?;
-            }
+        if node.kind != NodeKind::Note {
+            return Err(StoreError::BadInput(
+                "переносится живая заметка, а не папка".into(),
+            ));
         }
-        // ссылки на удалённые заметки разрешаются заново (другая с тем же именем или битая);
-        // рёбра самих удалённых остаются, но не видны, пока источник в корзине
-        crate::graph::tree_changed(tx, node.space_id, &ids, &[])?;
-        Ok(ids.len() as u64)
+        if node.space_id == dst_space {
+            return Err(StoreError::BadInput(
+                "заметка уже в этом пространстве — перенос внутри пространства: move".into(),
+            ));
+        }
+        let files: i64 = tx.query_row(
+            "SELECT count(*) FROM attachments WHERE node_id = ?1",
+            [src],
+            |r| r.get(0),
+        )?;
+        if files > 0 {
+            return Err(StoreError::BadInput(
+                "у заметки есть вложения — перенесите их вручную".into(),
+            ));
+        }
+        let content = revision_text(tx, src, node.current_rev)?;
+        let author = a.author_kind;
+        let created = insert_note(
+            tx,
+            &NewNote {
+                space_id: dst_space,
+                path: dst_path,
+                content,
+                l0: None,
+                attrib: a,
+            },
+        )?;
+        delete_tx(tx, src, author)?;
+        Ok(created)
     })
     .await
 }
@@ -405,4 +469,162 @@ fn requeue_moved(c: &Connection, node_id: Id, now: &str) -> Result<(), StoreErro
         enqueue(c, node_id, rev, JobOp::Upsert, PRIORITY_WRITE, now)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        SpaceKind, UserDbs, create_folder, create_note, create_solution, get_node, list_children,
+        list_revisions, node_content, space_of_kind, update_note,
+    };
+
+    const GUID: &str = "0192f1c4-7a1e-7c3b-9a55-2b1f6f0d9e32";
+
+    /// База пользователя в каталоге модульных тестов; пространства Rules и решения.
+    async fn setup(name: &str) -> (Db, Id, Id) {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("../../target/unit-tmp/zam-store-{name}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = UserDbs::new(dir).get(Id::new()).await.unwrap();
+        let rules = space_of_kind(&db, SpaceKind::Rules).await.unwrap().id;
+        let (sol, _) = create_solution(&db, GUID, "Проект").await.unwrap();
+        (db, rules, sol.id)
+    }
+
+    fn p(s: &str) -> NodePath {
+        NodePath::parse(s).unwrap()
+    }
+
+    fn human(message: &str) -> Attribution {
+        let mut a = Attribution::new(AuthorKind::Human);
+        a.message = Some(message.into());
+        a
+    }
+
+    async fn note(db: &Db, space: Id, path: &str, content: &str) -> Node {
+        create_note(
+            db,
+            NewNote {
+                space_id: space,
+                path: p(path),
+                content: content.into(),
+                l0: None,
+                attrib: Attribution::new(AuthorKind::Human),
+            },
+        )
+        .await
+        .unwrap()
+    }
+
+    /// Заметки поддерева пространства (пути).
+    async fn note_paths(db: &Db, space: Id) -> Vec<String> {
+        list_children(db, space, None, 16)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|n| n.kind == NodeKind::Note)
+            .map(|n| n.path)
+            .collect()
+    }
+
+    /// M9.1, правила проекта §17.1: путь назначения занят — `Conflict`, обе стороны без
+    /// изменений (источник жив с прежней ревизией и текстом, занявшая заметка — прежняя, корзина
+    /// пуста, новых заметок нет); предок назначения — заметка — тоже `Conflict` без изменений.
+    #[tokio::test]
+    async fn relocate_note_path_taken_unchanged() {
+        let (db, rules, sol) = setup("relocate-taken").await;
+        let src = note(
+            &db,
+            rules,
+            "process/os",
+            "# Процессы\n\nНе завершай чужие процессы.\n",
+        )
+        .await;
+        let busy = note(&db, sol, "rules/process/os", "# Занято\n").await;
+        let e = relocate_note(&db, src.id, sol, p("rules/process/os"), human("перенос"))
+            .await
+            .unwrap_err();
+        assert!(matches!(e, StoreError::Conflict(_)), "{e:?}");
+        // предок назначения — заметка
+        note(&db, sol, "rules/leaf", "лист\n").await;
+        let e = relocate_note(&db, src.id, sol, p("rules/leaf/x"), human("перенос"))
+            .await
+            .unwrap_err();
+        assert!(matches!(e, StoreError::Conflict(_)), "{e:?}");
+        let s = get_node(&db, src.id).await.unwrap();
+        assert!(s.deleted_at.is_none(), "{s:?}");
+        assert_eq!(s.current_rev, 1);
+        let (_, text) = node_content(&db, src.id, None).await.unwrap();
+        assert_eq!(text, "# Процессы\n\nНе завершай чужие процессы.\n");
+        let b = get_node(&db, busy.id).await.unwrap();
+        assert!(b.deleted_at.is_none());
+        assert_eq!(b.current_rev, 1);
+        assert!(list_trash(&db, None).await.unwrap().is_empty());
+        assert_eq!(note_paths(&db, rules).await, ["process/os"]);
+        assert_eq!(
+            note_paths(&db, sol).await,
+            ["rules/process/os", "rules/leaf"]
+        );
+    }
+
+    /// M9.1, правила проекта §17.1: успех — новая заметка ревизии 1 с текстом текущей ревизии
+    /// источника и сообщением переноса (автор — человек), источник — в корзине со своей историей
+    /// и восстанавливается; папка, то же пространство — `BadInput`; удалённый источник —
+    /// `NotFound`.
+    #[tokio::test]
+    async fn relocate_note_moves_to_trash() {
+        let (db, rules, sol) = setup("relocate-trash").await;
+        let src = note(&db, sol, "rules/style", "# Стиль\n\nПервая версия.\n").await;
+        let text = "---\ncertainty: axiom\n---\n# Стиль\n\nКороткие функции.\n";
+        update_note(&db, src.id, 1, text.into(), None, human("правка"))
+            .await
+            .unwrap();
+        let msg = format!("перенесено из solution:/rules/style (n:{})", src.id);
+        let moved = relocate_note(&db, src.id, rules, p("style"), human(&msg))
+            .await
+            .unwrap();
+        assert_eq!(moved.space_id, rules);
+        assert_eq!(moved.path, "style");
+        assert_eq!(moved.current_rev, 1);
+        assert_ne!(moved.id, src.id);
+        let (rev, got) = node_content(&db, moved.id, None).await.unwrap();
+        assert_eq!((rev, got.as_str()), (1, text));
+        let revs = list_revisions(&db, moved.id).await.unwrap();
+        assert_eq!(revs.len(), 1, "{revs:?}");
+        assert_eq!(revs[0].message.as_deref(), Some(msg.as_str()));
+        assert_eq!(revs[0].author_kind, "human");
+        // источник — в корзине с историей
+        let gone = get_node(&db, src.id).await.unwrap();
+        assert!(gone.deleted_at.is_some(), "{gone:?}");
+        assert_eq!(list_revisions(&db, src.id).await.unwrap().len(), 2);
+        let trash: Vec<Id> = list_trash(&db, Some(sol))
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|n| n.id)
+            .collect();
+        assert_eq!(trash, [src.id]);
+        assert!(note_paths(&db, sol).await.is_empty());
+        // удалённый источник второй раз не переносится
+        let e = relocate_note(&db, src.id, rules, p("style-2"), human("x"))
+            .await
+            .unwrap_err();
+        assert!(matches!(e, StoreError::NotFound), "{e:?}");
+        // «Восстановить» возвращает источник на место
+        restore_node(&db, src.id, AuthorKind::Human).await.unwrap();
+        assert_eq!(note_paths(&db, sol).await, ["rules/style"]);
+        // папка и то же пространство — отказ без изменений
+        let folder = create_folder(&db, sol, p("rules/dir")).await.unwrap();
+        let e = relocate_note(&db, folder.id, rules, p("dir"), human("x"))
+            .await
+            .unwrap_err();
+        assert!(matches!(e, StoreError::BadInput(_)), "{e:?}");
+        let e = relocate_note(&db, src.id, sol, p("rules/style-2"), human("x"))
+            .await
+            .unwrap_err();
+        assert!(matches!(e, StoreError::BadInput(_)), "{e:?}");
+        assert_eq!(note_paths(&db, rules).await, ["style"]);
+    }
 }

@@ -155,6 +155,10 @@ fn memory_routes(cfg: &ServerConfig) -> Router<AppState> {
                 .layer(note_limit),
         )
         .route("/api/v1/nodes/{id}/move", post(nodes::write::move_to))
+        .route(
+            "/api/v1/nodes/{id}/rule-move",
+            post(nodes::write::rule_move),
+        )
         .route("/api/v1/nodes/{id}/restore", post(nodes::write::restore))
         .route("/api/v1/nodes/{id}/revert", post(nodes::history::revert))
         .route(

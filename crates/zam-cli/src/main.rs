@@ -1276,20 +1276,24 @@ fn work(c: WorkCmd) -> Result<(), CliError> {
 /// `zam rules` (M7.3 §6.7 п. 2).
 #[derive(Subcommand)]
 enum RulesCmd {
-    /// Предложить правило для Rules: текст из файла (до 200 токенов, без URL и блоков кода);
-    /// принимает или отклоняет человек
+    /// Предложить правило для Rules (или с --project — для правил проекта): текст из файла (до
+    /// 200 токенов, без URL и блоков кода); принимает или отклоняет человек
     Candidate {
-        /// Путь заметки Rules (rules:/<путь> или путь)
+        /// Путь заметки Rules (rules:/<путь> или путь); с --project — solution:/rules/<путь>,
+        /// <GUID>:/rules/<путь> или путь под rules/
         path: String,
         /// Файл с текстом правила
         #[arg(long)]
         file: PathBuf,
-        /// Почему это правило для всех проектов (20–2000 символов)
+        /// Почему это правило для всех проектов или для этого проекта (20–2000 символов)
         #[arg(long)]
         reason: String,
         /// Ссылка основания (i:<id>, n:<id>, …); можно несколько раз
         #[arg(long)]
         basis: Vec<String>,
+        /// Правило одного проекта: каталог rules/ решения (GUID пути или solution.toml)
+        #[arg(long)]
+        project: bool,
         #[command(flatten)]
         common: Common,
     },
@@ -1311,8 +1315,16 @@ fn rules(c: RulesCmd) -> Result<(), CliError> {
             file,
             reason,
             basis,
+            project,
             common,
-        } => r::candidate(&cmd::connect(&common)?, &path, &file, &reason, &basis),
+        } => r::candidate(
+            &cmd::connect(&common)?,
+            &path,
+            &file,
+            &reason,
+            &basis,
+            project,
+        ),
         RulesCmd::Candidates { status, common } => {
             r::candidates(&cmd::connect(&common)?, status.as_deref())
         }

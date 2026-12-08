@@ -1,12 +1,17 @@
 //! `zam rules` — кандидаты в Rules (M7.3 §6.7 п. 2): агент предлагает правило, человек решает
 //! в WebUI «Предложения» (вкладка «Правила»).
 //!
-//! - `zam rules candidate <путь> --file F --reason R [--basis ID]…` — спонтанный кандидат
-//!   `POST /proposals {type: "rule", path, content, reason, basis}`: путь — `rules:/<путь>` или
-//!   путь заметки Rules, текст — из файла (до 200 токенов, без URL и блоков кода), довод — почему
-//!   это правило для всех проектов (20–2000 символов). Тот же путь и текст — прежнее предложение.
+//! - `zam rules candidate <путь> --file F --reason R [--basis ID]… [--project]` — спонтанный
+//!   кандидат `POST /proposals {type: "rule", path, content, reason, basis}`: путь —
+//!   `rules:/<путь>` или путь заметки Rules, текст — из файла (до 200 токенов, без URL и блоков
+//!   кода), довод — почему это правило для всех проектов (20–2000 символов). Тот же путь и текст —
+//!   прежнее предложение.
+//!   `--project` (M9.1, правила проекта §8.7) — правило одного проекта: тело ещё `scope: "project"`
+//!   и `solution` (GUID пути `<GUID>:/rules/…`, иначе `solution.toml`), путь —
+//!   `solution:/rules/<путь>`, `<GUID>:/rules/<путь>` или путь под `rules/`; сервер без признака
+//!   `project_rules` — код 1 ([`PROJECT_OLD_SERVER`]).
 //! - `zam rules candidates [--status S]` — свои кандидаты (`GET /proposals?author=me`), по
-//!   умолчанию — все, кроме отказов исполнителя.
+//!   умолчанию — все, кроме отказов исполнителя; адрес — по цели карточки (`scope`).
 //!
 //! Сервер без признака `proposals` в `GET /health` `features` — код 1 с подсказкой обновить
 //! `zam-server` ([`OLD_SERVER`]).
@@ -23,47 +28,81 @@ const FEATURE: &str = "proposals";
 pub const OLD_SERVER: &str = "сервер не поддерживает кандидаты в Rules (/proposals): обновите \
      zam-server до 0.0.16-m7.3 или новее";
 
+/// Признак правил проекта в `GET /health` `features` (M9.1).
+const PROJECT_FEATURE: &str = "project_rules";
+/// Сообщение для сервера без правил проекта (M9.1, правила проекта §8.7).
+pub const PROJECT_OLD_SERVER: &str =
+    "сервер не поддерживает правила проекта: обновите zam-server до 0.0.36-m9.1 или новее";
+
 /// Ошибка запроса кандидатов: так отвечает старый сервер (404 — нет маршрута, 405 — нет метода).
 fn old(ctx: &Ctx, e: CliError) -> CliError {
     old_server(ctx, e, &[404, 405], FEATURE, OLD_SERVER)
 }
 
-/// Путь заметки Rules из `rules:/<путь>` или пути; другое пространство — ошибка ввода.
-fn rule_path(raw: &str) -> Result<String, CliError> {
-    use zam_core::space::{SpaceSel, split_space};
+/// Путь правила кандидата (M9.1, правила проекта §8.7): без `--project` (`project = false`) —
+/// `rules:/<путь>` или путь заметки Rules; с ним — `solution:/rules/<путь>`, `<GUID>:/rules/<путь>`
+/// или путь под `rules/`. Путь правила (без `rules/`) и GUID префикса пути, если есть; иная форма
+/// — ошибка ввода.
+fn rule_path(raw: &str, project: bool) -> Result<(String, Option<String>), CliError> {
+    use zam_core::space::{SpaceSel, project_rule_rel, split_space};
     // префикс пространства — по общему правилу CLI (`zam tree|read|write`)
-    let s = match split_space(raw.trim()) {
-        (SpaceSel::Fixed("rules") | SpaceSel::Default, p) => p,
-        _ => "",
+    let (s, guid) = match (project, split_space(raw.trim())) {
+        (false, (SpaceSel::Fixed("rules") | SpaceSel::Default, p)) => (p, None),
+        (true, (SpaceSel::Default, p)) => (p, None),
+        (true, (SpaceSel::Solution, p)) => (project_rule_rel(p).unwrap_or(""), None),
+        (true, (SpaceSel::Guid(g), p)) => (project_rule_rel(p).unwrap_or(""), Some(g)),
+        _ => ("", None),
     };
     if s.is_empty() || s.contains(":/") {
-        return Err(CliError::input(
-            "путь кандидата — rules:/<путь> или путь заметки Rules (кандидат бывает только в Rules)",
-        ));
+        return Err(CliError::input(if project {
+            "путь правила проекта — solution:/rules/<путь>, <GUID>:/rules/<путь> или путь под rules/"
+        } else {
+            "путь кандидата — rules:/<путь> или путь заметки Rules; правило одного проекта — \
+             --project и путь solution:/rules/<путь>"
+        }));
     }
-    Ok(s.to_string())
+    Ok((s.to_string(), guid))
 }
 
-/// `zam rules candidate <путь> --file F --reason R [--basis ID]…`.
+/// `zam rules candidate <путь> --file F --reason R [--basis ID]… [--project]`: с `--project` —
+/// кандидат в правила проекта (`scope: "project"`, `solution` — GUID пути или `solution.toml`
+/// **[решение исполнителя M9.1]**: явный GUID пути сильнее файла решения).
 pub fn candidate(
     ctx: &Ctx,
     path: &str,
     file: &Path,
     reason: &str,
     basis: &[String],
+    project: bool,
 ) -> Result<(), CliError> {
-    let path = rule_path(path)?;
+    let (path, path_guid) = rule_path(path, project)?;
+    let solution = match (project, path_guid) {
+        (false, _) => None,
+        (true, Some(g)) => Some(g),
+        (true, None) => Some(super::solution_guid(ctx, None)?),
+    };
     let content = std::fs::read_to_string(file)
         .map_err(|e| CliError::input(format!("{}: {e}", file.display())))?;
     let mut body = json!({"type": "rule", "path": path, "content": content, "reason": reason});
     if !basis.is_empty() {
         body["basis"] = json!(basis);
     }
+    if let Some(g) = &solution {
+        body["scope"] = json!("project");
+        body["solution"] = json!(g);
+    }
     let v = ctx
         .client
         .post_json("/proposals", &body)
         .and_then(read_json)
-        .map_err(|e| old(ctx, e))?;
+        .map_err(|e| {
+            // старый сервер не знает поля `scope` — ошибка разбора тела (400 или 422)
+            let e = match solution {
+                Some(_) => old_server(ctx, e, &[400, 422], PROJECT_FEATURE, PROJECT_OLD_SERVER),
+                None => e,
+            };
+            old(ctx, e)
+        })?;
     if ctx.json {
         return emit_json(&v);
     }
@@ -73,13 +112,29 @@ pub fn candidate(
             "{o} — уже есть ({}): тот же путь и текст\n",
             v["status"].as_str().unwrap_or("?")
         )
+    } else if solution.is_some() {
+        format!(
+            "{o} — кандидат в правила проекта solution:/rules/{path}: решает человек (WebUI \
+             «Предложения»)\n"
+        )
     } else {
         format!("{o} — кандидат в Rules rules:/{path}: решает человек (WebUI «Предложения»)\n")
     };
     emit(line.as_bytes())
 }
 
-/// Строка кандидата: `o:<id> [статус] rules:/<путь> · <первая строка текста> · <время UTC>`.
+/// Адрес правила карточки по её цели (M9.1, правила проекта §8.7): `scope: "project"` с GUID —
+/// `<GUID>:/rules/<путь>`, иначе (и у карточек прошлых версий) — `rules:/<путь>`.
+fn address(p: &Value) -> String {
+    let path = p["path"].as_str().unwrap_or("?");
+    match (p["scope"].as_str(), p["solution"].as_str()) {
+        (Some("project"), Some(g)) => format!("{g}:/rules/{path}"),
+        _ => format!("rules:/{path}"),
+    }
+}
+
+/// Строка кандидата: `o:<id> [статус] <адрес> · <первая строка текста> · <время UTC>` (адрес —
+/// [`address`]).
 fn line(p: &Value) -> String {
     let first = p["content"]
         .as_str()
@@ -93,10 +148,10 @@ fn line(p: &Value) -> String {
         None => first.to_string(),
     };
     format!(
-        "{} [{}] rules:/{} · {first} · {}\n",
+        "{} [{}] {} · {first} · {}\n",
         p["id"].as_str().unwrap_or("?"),
         p["status"].as_str().unwrap_or("?"),
-        p["path"].as_str().unwrap_or("?"),
+        address(p),
         p["created_at"]
             .as_str()
             .map(super::agent_time)
@@ -130,14 +185,60 @@ pub fn candidates(ctx: &Ctx, status: Option<&str>) -> Result<(), CliError> {
 mod tests {
     use super::*;
 
-    /// Путь: префикс `rules:` снимается, чужое пространство и пусто — отказ.
+    const G: &str = "0192f1c4-7a1e-7c3b-9a55-2b1f6f0d9e31";
+
+    /// Путь (M9.1, правила проекта §8.7): без `--project` — `rules:/<путь>` и путь; с ним —
+    /// `solution:/rules/<путь>`, `<GUID>:/rules/<путь>` (GUID — второе значение) и путь; чужое
+    /// пространство, путь не под `rules/` и пусто — отказ.
     #[test]
     fn rule_path_cases() {
-        assert_eq!(rule_path("rules:/a/b").unwrap(), "a/b");
-        assert_eq!(rule_path("a/b").unwrap(), "a/b");
-        for bad in ["", "rules:", "knowledge:/a", "knowledge:a", "x:/y"] {
-            assert!(rule_path(bad).is_err(), "{bad}");
+        let plain = |raw: &str| rule_path(raw, false);
+        assert_eq!(plain("rules:/a/b").unwrap(), ("a/b".into(), None));
+        assert_eq!(plain("a/b").unwrap(), ("a/b".into(), None));
+        for bad in [
+            "",
+            "rules:",
+            "knowledge:/a",
+            "knowledge:a",
+            "x:/y",
+            "solution:/rules/a",
+        ] {
+            assert!(plain(bad).is_err(), "{bad}");
         }
+        let by_guid = format!("{}:/rules/a/b", G.to_ascii_uppercase());
+        let project = |raw: &str| rule_path(raw, true);
+        assert_eq!(project("solution:/rules/a").unwrap(), ("a".into(), None));
+        assert_eq!(project("a/b").unwrap(), ("a/b".into(), None));
+        assert_eq!(
+            project(&by_guid).unwrap(),
+            ("a/b".into(), Some(G.to_string()))
+        );
+        for bad in [
+            "",
+            "rules:/a",
+            "solution:/a",
+            "solution:/rules",
+            "solution:/Rules/a",
+            "knowledge:/rules/a",
+            "x:/y",
+        ] {
+            match project(bad) {
+                Err(e) => assert!(e.to_string().contains("путь правила проекта"), "{bad}: {e}"),
+                Ok(v) => panic!("{bad}: {v:?}"),
+            }
+        }
+    }
+
+    /// Адрес карточки — по цели: правило проекта — `<GUID>:/rules/<путь>`, прочее — `rules:/`.
+    #[test]
+    fn address_by_scope() {
+        let all = json!({"path": "a", "scope": "all", "solution": null});
+        let old = json!({"path": "a"});
+        let project = json!({"path": "a/b", "scope": "project", "solution": G});
+        assert_eq!(address(&all), "rules:/a");
+        assert_eq!(address(&old), "rules:/a");
+        assert_eq!(address(&project), format!("{G}:/rules/a/b"));
+        assert!(line(&project).contains(&format!("{G}:/rules/a/b · ")));
     }
 
     /// Строка кандидата — ссылка, статус, путь, первая строка текста.
