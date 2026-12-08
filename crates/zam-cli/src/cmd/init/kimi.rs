@@ -14,7 +14,8 @@
 //!   записи и прочие настройки остаются на своих местах и байт в байт; наши записи уже совпадают
 //!   с фрагментом — файл не меняется;
 //! - запись — копия прежнего файла `config.toml.bak-zam` ([`BACKUP_SUFFIX`]), затем временный
-//!   файл и rename ([`write`]); копия и временный файл — только новые и с правами прежнего файла
+//!   файл и rename ([`write`]: [`write_copy`] и [`replace`], их же берёт `zam proxy enable`);
+//!   копия и временный файл — только новые и с правами прежнего файла
 //!   с самого создания (`zam_core::fsx::create_new_like`, `create_copy_like`; 0600 с `api_key`
 //!   не становится 0644);
 //!   символическая ссылка на `config.toml` — пишется её цель ([`write_target`]); BOM и CRLF файла
@@ -429,33 +430,55 @@ fn tmp_name(base: &str) -> String {
     format!("{base}.{}.{nanos}.tmp", std::process::id())
 }
 
-/// Запись `config.toml` (`zam init`): был файл — сначала его копия ([`backup_path`]; своим
-/// временным файлом и rename — копия не пишется по ссылке, лежащей на её месте); затем
-/// временный файл рядом с целью ([`write_target`]: ссылка на файл — в её цель) и rename
-/// (`zam_core::fsx::rename_over`: файл «только для чтения» заменяется и на Windows, атрибут
-/// остаётся; 3 попытки через 50 мс), не вышло — запись поверх. Временные файлы — только новые и
-/// с правами прежнего `config.toml` с самого создания, до записи содержимого
-/// (`zam_core::fsx::write_new_like`, у копии — `write_copy_like`; M8.9, волна правок стыков,
-/// W3): копия файла 0600 с `api_key` — тоже 0600, а не 0644 по umask; на Windows атрибут
-/// «только чтение» на копию не переносится — следующая копия её заменит (доправка, m8).
-/// Каталог создаётся.
+/// Имя файла `path` для временных имён (не UTF-8 — `file`).
+fn file_name(path: &Path) -> &str {
+    path.file_name().and_then(|n| n.to_str()).unwrap_or("file")
+}
+
+/// Запись `config.toml` (`zam init`): был файл — сначала его копия ([`backup_path`],
+/// [`write_copy`]); затем замена файла ([`replace`]). Каталог создаётся.
 pub fn write(path: &Path, text: &str) -> std::io::Result<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir)?;
     let target = write_target(path)?;
-    let meta = std::fs::metadata(&target).ok().filter(|m| m.is_file());
-    if let Some(m) = &meta {
+    if let Some(m) = std::fs::metadata(&target).ok().filter(|m| m.is_file()) {
         let old = std::fs::read(&target)?;
-        let tmp = dir.join(tmp_name(".config.toml.bak-zam.zam-init"));
-        zam_core::fsx::write_copy_like(&tmp, &old, Some(m))
-            .and_then(|()| std::fs::rename(&tmp, backup_path(path)))
-            .inspect_err(|_| {
-                let _ = std::fs::remove_file(&tmp);
-            })?;
+        write_copy(&backup_path(path), &old, Some(&m))?;
     }
+    replace(path, text.as_bytes())
+}
+
+/// Копия `bak` прежнего содержимого `old` файла с метаданными `meta` (общая с `zam proxy
+/// enable`, своя копия `.zam-proxy.bak` **[решение контроллера M9.1]**): своим временным файлом
+/// `.<имя копии>.zam-init.<pid>.<нс>.tmp` рядом и rename — копия не пишется по ссылке, лежащей на
+/// её месте. Временный файл — только новый и с правами прежнего файла с самого создания, до
+/// записи содержимого (`zam_core::fsx::write_copy_like`; M8.9, волна правок стыков, W3): копия
+/// файла 0600 с `api_key` — тоже 0600, а не 0644 по umask; на Windows атрибут «только чтение» на
+/// копию не переносится — следующая копия её заменит (доправка, m8).
+pub fn write_copy(bak: &Path, old: &[u8], meta: Option<&std::fs::Metadata>) -> std::io::Result<()> {
+    let dir = bak.parent().unwrap_or(Path::new("."));
+    let tmp = dir.join(tmp_name(&format!(".{}.zam-init", file_name(bak))));
+    zam_core::fsx::write_copy_like(&tmp, old, meta)
+        .and_then(|()| std::fs::rename(&tmp, bak))
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })
+}
+
+/// Замена файла `path` байтами `bytes` без копии (общая часть [`write`] и `zam proxy
+/// enable|disable` **[решение контроллера M9.1]**): временный файл `.<имя>.zam-init.<pid>.<нс>.tmp`
+/// рядом с целью ([`write_target`]: ссылка на файл — в её цель) — только новый и с правами
+/// прежнего файла с самого создания (`zam_core::fsx::write_new_like`) — и rename
+/// (`zam_core::fsx::rename_over`: файл «только для чтения» заменяется и на Windows, атрибут
+/// остаётся; 3 попытки через 50 мс: файл бывает занят агентом, антивирусом или редактором), не
+/// вышло — запись поверх. Каталог цели создаётся.
+pub fn replace(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let target = write_target(path)?;
     let dir = target.parent().unwrap_or(Path::new("."));
-    let tmp = dir.join(tmp_name(".config.toml.zam-init"));
-    zam_core::fsx::write_new_like(&tmp, text.as_bytes(), meta.as_ref())?;
+    std::fs::create_dir_all(dir)?;
+    let meta = std::fs::metadata(&target).ok().filter(|m| m.is_file());
+    let tmp = dir.join(tmp_name(&format!(".{}.zam-init", file_name(path))));
+    zam_core::fsx::write_new_like(&tmp, bytes, meta.as_ref())?;
     for attempt in 0..3 {
         if zam_core::fsx::rename_over(&tmp, &target).is_ok() {
             return Ok(());
@@ -465,7 +488,7 @@ pub fn write(path: &Path, text: &str) -> std::io::Result<()> {
         }
     }
     let _ = std::fs::remove_file(&tmp);
-    std::fs::write(&target, text.as_bytes())
+    std::fs::write(&target, bytes)
 }
 
 #[cfg(test)]

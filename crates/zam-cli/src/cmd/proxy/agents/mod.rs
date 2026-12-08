@@ -1,60 +1,57 @@
 //! `zam proxy enable|disable` (M9.1 §4.1, §4.2): адрес посредника в настройках Claude Code
-//! ([`claude`]), Codex ([`codex`]) и Kimi Code ([`kimi`]) и возврат прежних значений.
+//! ([`claude`]), Codex ([`codex`]) и Kimi Code ([`kimi`]) и возврат прежних значений. Здесь —
+//! порядок включения и выключения; ключи файлов и их отпечатки — [`keys`]; ввод-вывод и
+//! блокировка — [`files`] (рецензия задачи 9, M9).
 //!
 //! - **Включение** ([`enable`]): файлы всех агентов сначала читаются, разбираются и проверяются
 //!   (всё или ничего), потом пишутся. Первое включение — копия `<файл>.zam-proxy.bak`; прежние
 //!   значения ключей — в `saved` записи агента `agents.json`, наши — в `ours`, sha256 файла после
 //!   правки — в `sha_after`. Повтор идемпотентен ([`prior`]): ключ с нашим значением (или с
 //!   адресом посредника на другом порту или с другим ключом) хранит прежний `saved`, изменённый
-//!   пользователем — становится новым прежним значением; смена порта или ключа переписывает
-//!   адреса. Файл, изменённый между включениями, побайтно уже не вернуть: копия забывается
-//!   (`backup` пуст), возврат — по ключам **[решение исполнителя M9.1]**.
+//!   пользователем — становится новым прежним значением. Файл, изменённый между включениями,
+//!   побайтно уже не вернуть: копия забывается (`backup` пуст), возврат — по ключам **[решение
+//!   исполнителя M9.1]**.
+//! - **Смена порта или ключа [решение контроллера M9.1]** (рецензия задачи 9, M4): включение
+//!   любого агента (и `zam init --proxy on`) переписывает адреса всех включённых агентов
+//!   ([`stale`]): порт и отпечаток ключа в `agents.json` — те, что в адресах их настроек. Сбой
+//!   записи — порт и отпечаток прежние: следующее включение переписывает снова.
+//! - Вид входа Codex (`codex login status`, до 10 с) — до блокировки (рецензия задачи 9, M2).
+//! - `zam proxy enable` без агента пропускает Kimi Code без провайдера подписки с
+//!   предупреждением, остальные включаются; названный `kimi` — отказ (рецензия задачи 9, M3).
 //! - **Выключение** ([`disable`]): файл не менялся после включения (sha256 = `sha_after`) —
 //!   побайтно из копии (файла до включения не было — удаляется, [`AgentEntry::created`]); иначе
-//!   по ключам ([`revert_keys`]): текущее = наше — прежнее, иначе строка «ключ … изменён после
-//!   включения — не трогаю». В записи агента остаются `upstream` и `kimi_hosts`: их ждут идущие
-//!   сессии (`route` не смотрит `enabled`). Сбой одного агента не останавливает остальных.
+//!   по ключам ([`keys::revert_keys`], Kimi Code — [`kimi::revert`]): текущее = наше — прежнее,
+//!   иначе строка «ключ … изменён после включения — не трогаю». В записи агента остаются
+//!   `upstream` и `kimi_hosts`: их ждут идущие сессии (`route` не смотрит `enabled`). Сбой одного
+//!   агента не останавливает остальных.
 //! - Правки — под блокировкой `agents.lock` (ожидание до 10 с): `zam proxy enable|disable`, `zam
 //!   init --proxy` и аварийный возврат хуком (задача 10) не перетирают записи друг друга
 //!   **[решение исполнителя M9.1]**.
-//! - Файл настроек пишется временным рядом и заменой (права прежнего; ссылка на файл — в её цель,
-//!   как `zam init`). Копия — `.zam-proxy.bak`, а не `.bak-zam` `zam init`: та переписывается
-//!   каждой правкой хуков Kimi и не хранит состояние до включения **[решение исполнителя M9.1]**.
 //! - Адрес посредника `http://127.0.0.1:<порт>/k/<32 hex>…` ([`is_loop_url`]) не бывает прежним
 //!   значением и вышестоящим адресом: сбой между записью файла и `agents.json` не замыкает
 //!   посредник сам на себя **[решение исполнителя M9.1]**.
 //! - Строки отчёта с [`WARN`] вызывающий выводит в stderr, прочие — в stdout.
 pub mod claude;
 pub mod codex;
+pub mod files;
+pub mod keys;
 pub mod kimi;
 
 use std::collections::BTreeMap;
-use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
-
-use sha2::{Digest, Sha256};
-use toml_edit::{DocumentMut, Item, TableLike, Value};
 
 use super::agents_file::{AGENTS_V, AgentEntry, AgentsFile, read_agents, write_agents};
 use super::net;
-use super::paths::{ProxyPaths, try_lock_file};
+use super::paths::ProxyPaths;
 use crate::client::CliError;
 use crate::cmd::hook::Agent;
 use crate::cmd::hook::cache::now_rfc3339;
+use keys::{TomlKeys, revert_keys, sha256_hex, toml_doc};
 
 /// Агенты посредника.
 pub const ALL: [Agent; 3] = [Agent::Claude, Agent::Codex, Agent::Kimi];
-/// Окончание имени копии файла настроек до первого включения.
-pub const BACKUP_SUFFIX: &str = ".zam-proxy.bak";
 /// Начало строки-предупреждения отчёта (вызывающий выводит её в stderr).
 pub const WARN: &str = "предупреждение: ";
-/// Предел читаемого файла настроек агента, байт.
-const SETTINGS_MAX: u64 = 4 * 1024 * 1024;
-/// Срок ожидания блокировки `agents.lock`.
-const LOCK_WAIT: Duration = Duration::from_secs(10);
-/// Шаг ожидания блокировки.
-const LOCK_POLL: Duration = Duration::from_millis(50);
 
 /// Имя агента для строк отчёта.
 pub fn title(a: Agent) -> &'static str {
@@ -114,7 +111,7 @@ pub struct Change {
     /// в файле уже наши значения (сбой между записью файла и `agents.json`), и копия файла не
     /// годится для побайтного возврата.
     pub before: BTreeMap<String, Option<String>>,
-    /// Наши значения ключей (у таблиц — отпечаток [`table_sha`]).
+    /// Наши значения ключей (у таблиц — отпечаток [`keys::table_sha`]).
     pub ours: BTreeMap<String, String>,
     /// Вышестоящий адрес пользователя (Claude Code, Codex; `None` — умолчание маршрута).
     pub upstream: Option<String>,
@@ -162,219 +159,17 @@ pub fn prior(
     cleaned
 }
 
-/// Ключи файла настроек для возврата прежних значений.
-pub trait Keys {
-    /// Текущее значение ключа `key`: строка или отпечаток таблицы ([`table_sha`]); нет — `None`.
-    fn get(&self, key: &str) -> Option<String>;
-    /// Вернуть ключу прежнее значение `saved` (`None` — убрать ключ); `false` — вернуть нельзя
-    /// (таблица была в файле до включения, её содержимое не хранится).
-    fn restore(&mut self, key: &str, saved: Option<&str>) -> bool;
-}
-
-/// Вернуть ключи `ours` агента `agent`: текущее = наше — прежнее из `saved`; иначе строка в
-/// `notes` «ключ … изменён после включения — не трогаю». `true` — что-то изменено.
-pub fn revert_keys(
-    agent: Agent,
-    k: &mut dyn Keys,
-    ours: &BTreeMap<String, String>,
-    saved: &BTreeMap<String, Option<String>>,
-    notes: &mut Vec<String>,
-) -> bool {
-    let mut changed = false;
-    for (key, our) in ours {
-        let was = saved.get(key).cloned().flatten();
-        match k.get(key) {
-            Some(cur) if cur == *our => {
-                if k.restore(key, was.as_deref()) {
-                    changed = true;
-                } else {
-                    notes.push(format!(
-                        "{WARN}{}: ключ {key} был в файле до включения, его прежнее значение не \
-                         сохранялось — не трогаю",
-                        title(agent)
-                    ));
-                }
-            }
-            None if was.is_none() => {}
-            _ => notes.push(format!(
-                "{WARN}{}: ключ {key} изменён после включения — не трогаю",
-                title(agent)
-            )),
-        }
+/// Включённые агенты, чьи адреса посредника в настройках — с другим портом или ключом установки,
+/// чем `port` и `key` (`None` — ключа ещё нет, будет новый): `agents.json` хранит порт и
+/// отпечаток ключа этих адресов (см. модуль) **[решение контроллера M9.1]**.
+pub fn stale(af: &AgentsFile, port: u16, key: Option<&str>) -> Vec<Agent> {
+    let same = af.port == port && key.is_some_and(|k| af.key_sha == sha256_hex(k.as_bytes()));
+    if same {
+        return Vec::new();
     }
-    changed
-}
-
-/// Ключи документа TOML (Codex, Kimi Code): путь ключа в синтаксисе TOML (`openai_base_url`,
-/// `providers."zam-kimi"`); строка — значение, таблица — отпечаток [`table_sha`].
-pub struct TomlKeys<'a>(pub &'a mut DocumentMut);
-
-/// Части пути ключа TOML `key`.
-fn key_path(key: &str) -> Option<Vec<String>> {
-    let parts = toml_edit::Key::parse(key).ok()?;
-    Some(parts.iter().map(|k| k.get().to_string()).collect())
-}
-
-/// Путь ключа TOML из частей: каждая — строкой в кавычках, кроме простых имён.
-pub fn toml_key(parts: &[&str]) -> String {
-    parts
-        .iter()
-        .map(|p| {
-            let bare = !p.is_empty()
-                && p.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
-            if bare {
-                (*p).to_string()
-            } else {
-                format!("\"{}\"", p.replace('\\', "\\\\").replace('"', "\\\""))
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(".")
-}
-
-impl Keys for TomlKeys<'_> {
-    fn get(&self, key: &str) -> Option<String> {
-        let path = key_path(key)?;
-        let (last, parents) = path.split_last()?;
-        let mut t: &dyn TableLike = self.0.as_table();
-        for p in parents {
-            t = t.get(p)?.as_table_like()?;
-        }
-        let item = t.get(last)?;
-        match item.as_str() {
-            Some(s) => Some(s.to_string()),
-            None => Some(table_sha(item)),
-        }
-    }
-
-    fn restore(&mut self, key: &str, saved: Option<&str>) -> bool {
-        let Some(path) = key_path(key) else {
-            return false;
-        };
-        let Some((last, parents)) = path.split_last() else {
-            return false;
-        };
-        let mut t: &mut dyn TableLike = self.0.as_table_mut();
-        for p in parents {
-            t = match t.get_mut(p).and_then(Item::as_table_like_mut) {
-                Some(n) => n,
-                None => return false,
-            };
-        }
-        match (saved, t.get_mut(last)) {
-            (None, _) => {
-                t.remove(last);
-                true
-            }
-            (Some(v), Some(item)) if item.is_str() => {
-                set_str(item, v);
-                true
-            }
-            (Some(_), Some(_)) => false,
-            (Some(v), None) => {
-                t.insert(last, toml_edit::value(v));
-                true
-            }
-        }
-    }
-}
-
-/// Строковое значение `item` = `v`; оформление прежнего значения (пробелы, комментарий в конце
-/// строки) сохраняется.
-pub fn set_str(item: &mut Item, v: &str) {
-    match item.as_value_mut() {
-        Some(old) => {
-            let decor = old.decor().clone();
-            *old = Value::from(v);
-            *old.decor_mut() = decor;
-        }
-        None => *item = toml_edit::value(v),
-    }
-}
-
-/// Отпечаток значения TOML: `sha256:<hex>` канонического JSON (ключи таблиц по порядку, без
-/// оформления) — в `agents.json` не попадает содержимое таблиц (в копии провайдера Kimi бывает
-/// `api_key`), а правка пользователя видна.
-pub fn table_sha(item: &Item) -> String {
-    let mut s = String::new();
-    canon_item(item, &mut s);
-    format!("sha256:{}", sha256_hex(s.as_bytes()))
-}
-
-/// Канонический JSON элемента TOML в `out`.
-fn canon_item(item: &Item, out: &mut String) {
-    match item {
-        Item::None => out.push_str("null"),
-        Item::Value(v) => canon_value(v, out),
-        Item::Table(t) => canon_table(t, out),
-        Item::ArrayOfTables(a) => {
-            out.push('[');
-            for (i, t) in a.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                canon_table(t, out);
-            }
-            out.push(']');
-        }
-    }
-}
-
-/// Канонический JSON значения TOML в `out`.
-fn canon_value(v: &Value, out: &mut String) {
-    let json = |s: &str| serde_json::to_string(s).unwrap_or_default();
-    match v {
-        Value::String(s) => out.push_str(&json(s.value())),
-        Value::Integer(i) => out.push_str(&i.value().to_string()),
-        Value::Float(f) => out.push_str(&format!("{:?}", f.value())),
-        Value::Boolean(b) => out.push_str(if *b.value() { "true" } else { "false" }),
-        Value::Datetime(d) => out.push_str(&json(&d.value().to_string())),
-        Value::Array(a) => {
-            out.push('[');
-            for (i, x) in a.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                canon_value(x, out);
-            }
-            out.push(']');
-        }
-        Value::InlineTable(t) => canon_table(t, out),
-    }
-}
-
-/// Канонический JSON таблицы TOML в `out`: ключи по порядку.
-fn canon_table(t: &dyn TableLike, out: &mut String) {
-    let sorted: BTreeMap<&str, &Item> = t.iter().collect();
-    out.push('{');
-    for (i, (k, v)) in sorted.into_iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        out.push_str(&serde_json::to_string(k).unwrap_or_default());
-        out.push(':');
-        canon_item(v, out);
-    }
-    out.push('}');
-}
-
-/// sha256 байтов `b`, hex.
-pub fn sha256_hex(b: &[u8]) -> String {
-    Sha256::digest(b)
-        .iter()
-        .map(|x| format!("{x:02x}"))
+    ALL.into_iter()
+        .filter(|a| af.agents.get(a.name()).is_some_and(|e| e.enabled))
         .collect()
-}
-
-/// Разбор TOML файла настроек `path` (тело без BOM): ошибка — с путём, без записи.
-pub fn toml_doc(path: &Path, body: &str) -> Result<DocumentMut, CliError> {
-    body.parse().map_err(|e| {
-        CliError::config(format!(
-            "{}: некорректный TOML ({e}) — исправьте файл, zam его не перезаписывает",
-            path.display()
-        ))
-    })
 }
 
 /// Агенты `agents` без повторов, в порядке списка.
@@ -388,148 +183,78 @@ fn unique(agents: &[Agent]) -> Vec<Agent> {
     out
 }
 
-/// Блокировка `agents.lock` (ожидание до [`LOCK_WAIT`]): держится, пока жив файл.
-fn lock(p: &ProxyPaths) -> Result<File, CliError> {
-    let path = p.agents_lock();
-    let until = Instant::now() + LOCK_WAIT;
-    loop {
-        match try_lock_file(&path) {
-            Ok(Some(f)) => return Ok(f),
-            Ok(None) if Instant::now() < until => std::thread::sleep(LOCK_POLL),
-            Ok(None) => {
-                return Err(CliError::config(format!(
-                    "{} занят другой командой zam proxy enable|disable — повторите позже",
-                    path.display()
-                )));
-            }
-            Err(e) => {
-                return Err(CliError::config(format!("{}: {e}", path.display())));
-            }
-        }
+/// Вид входа Codex до блокировки (см. модуль): `agents.json` и `config.toml` Codex — без
+/// блокировки, только чтобы понять, нужен ли `codex login status`; сбой их чтения — `None` (его
+/// покажет план под блокировкой).
+fn codex_login(ctx: &Ctx, paths: &ProxyPaths) -> Result<Option<codex::Login>, CliError> {
+    let af = read_agents(paths).unwrap_or_default();
+    let path = settings_path(Agent::Codex, ctx.home, &ctx.env);
+    match files::read_text(&path) {
+        Ok(old) => codex::login_for(af.agents.get(Agent::Codex.name()), old.as_deref()),
+        Err(_) => Ok(None),
     }
-}
-
-/// Файл настроек `path`: нет — `None`; больше [`SETTINGS_MAX`] или не читается — ошибка.
-fn read_bytes(path: &Path) -> Result<Option<Vec<u8>>, String> {
-    use std::io::Read;
-    let f = match File::open(path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("{}: {e}", path.display())),
-    };
-    let mut bytes = Vec::new();
-    f.take(SETTINGS_MAX + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    if bytes.len() as u64 > SETTINGS_MAX {
-        return Err(format!(
-            "{}: больше {} МиБ",
-            path.display(),
-            SETTINGS_MAX / 1024 / 1024
-        ));
-    }
-    Ok(Some(bytes))
-}
-
-/// Текст файла настроек `path` (UTF-8; BOM и переводы строк — как в файле): нет — `None`.
-fn read_text(path: &Path) -> Result<Option<String>, String> {
-    read_bytes(path)?
-        .map(|b| String::from_utf8(b).map_err(|_| format!("{}: не UTF-8", path.display())))
-        .transpose()
-}
-
-/// Путь копии файла настроек до первого включения: `<файл>.zam-proxy.bak`.
-pub fn backup_path(path: &Path) -> PathBuf {
-    let mut s = path.as_os_str().to_os_string();
-    s.push(BACKUP_SUFFIX);
-    PathBuf::from(s)
-}
-
-/// Имя временного файла рядом с `path`: `.<имя>.<pid>.<нс>.zam-proxy.tmp`.
-fn tmp_near(path: &Path) -> PathBuf {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.subsec_nanos());
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("settings");
-    path.with_file_name(format!(
-        ".{name}.{}.{nanos}.zam-proxy.tmp",
-        std::process::id()
-    ))
-}
-
-/// Записать файл настроек `path` (как `zam init`, `init::kimi::write`, без его копии `.bak-zam`):
-/// ссылка на файл — в её цель; временный файл с правами прежнего и замена (3 попытки через 50 мс:
-/// агент мог держать файл открытым), не вышло — запись поверх.
-fn write_settings(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let target = crate::cmd::init::kimi::write_target(path)?;
-    if let Some(dir) = target.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let meta = std::fs::metadata(&target).ok().filter(|m| m.is_file());
-    let tmp = tmp_near(&target);
-    zam_core::fsx::write_new_like(&tmp, bytes, meta.as_ref())?;
-    for attempt in 0..3 {
-        if zam_core::fsx::rename_over(&tmp, &target).is_ok() {
-            return Ok(());
-        }
-        if attempt < 2 {
-            std::thread::sleep(Duration::from_millis(50));
-        }
-    }
-    let _ = std::fs::remove_file(&tmp);
-    std::fs::write(&target, bytes)
-}
-
-/// Копия прежнего файла `path` (байты `old`) в `<файл>.zam-proxy.bak` с правами файла: своим
-/// временным файлом и заменой (как копия `zam init`).
-fn write_backup(path: &Path, old: &[u8]) -> std::io::Result<PathBuf> {
-    let bak = backup_path(path);
-    let meta = std::fs::metadata(path).ok().filter(|m| m.is_file());
-    let tmp = tmp_near(&bak);
-    zam_core::fsx::write_copy_like(&tmp, old, meta.as_ref())?;
-    zam_core::fsx::rename_over(&tmp, &bak).inspect_err(|_| {
-        let _ = std::fs::remove_file(&tmp);
-    })?;
-    Ok(bak)
 }
 
 /// Направить агентов `agents` через посредник на порту `port` с ключом установки `key` (см.
 /// модуль): строки отчёта; файл, который не читается или не проходит проверку, — ошибка без
-/// записи файлов агентов.
+/// записи файлов агентов. `soft_kimi` — `zam proxy enable` без агента: Kimi Code без провайдера
+/// подписки пропускается с предупреждением.
 pub fn enable(
     home: &Path,
     agents: &[Agent],
     port: u16,
     key: &str,
+    soft_kimi: bool,
 ) -> Result<Vec<String>, CliError> {
     let paths = ProxyPaths::new(home);
-    let _lock = lock(&paths)?;
-    let mut af = read_agents(&paths).map_err(|e| CliError::config(e.to_string()))?;
-    let before = af.clone();
     let ctx = Ctx {
         home,
         env: net::process_env(),
         port,
         key,
     };
+    let named = unique(agents);
+    let login = if named.contains(&Agent::Codex) {
+        codex_login(&ctx, &paths)?
+    } else {
+        None
+    };
+    let _lock = files::lock(&paths)?;
+    let mut af = read_agents(&paths).map_err(|e| CliError::config(e.to_string()))?;
+    let before = af.clone();
+    // названные и включённые с прежним портом или ключом
+    let mut list: Vec<(Agent, bool)> = named.iter().map(|a| (*a, true)).collect();
+    for a in stale(&af, port, Some(key)) {
+        if !named.contains(&a) {
+            list.push((a, false));
+        }
+    }
     // 1. план: всё читается и проверяется до первой записи
+    let mut lines = Vec::new();
     let mut plans = Vec::new();
-    for agent in unique(agents) {
+    for (agent, is_named) in list {
         let path = settings_path(agent, home, &ctx.env);
-        let old = read_text(&path).map_err(CliError::config)?;
+        let old = files::read_text(&path).map_err(CliError::config)?;
+        if agent == Agent::Kimi
+            && soft_kimi
+            && is_named
+            && let Some(why) = kimi::unfit(&path, old.as_deref())
+        {
+            lines.push(format!("{WARN}{why}"));
+            continue;
+        }
         let prev = af.agents.get(agent.name());
         let change = match agent {
             Agent::Claude => claude::plan(&ctx, prev, &path, old.as_deref())?,
-            Agent::Codex => codex::plan(&ctx, prev, &path, old.as_deref())?,
+            Agent::Codex => {
+                let login = if is_named { login } else { None };
+                codex::plan(&ctx, prev, &path, old.as_deref(), login)?
+            }
             Agent::Kimi => kimi::plan(&ctx, prev, &path, old.as_deref())?,
         };
         plans.push((agent, path, old, change));
     }
     // 2. запись; сбой — записанное до него остаётся в agents.json
-    let mut lines = Vec::new();
     let mut failed = None;
     let mut applied = 0;
     for (agent, path, old, change) in plans {
@@ -544,10 +269,11 @@ pub fn enable(
             }
         }
     }
-    // порт — тот, что в адресах файлов агентов: ни один не записан — прежний
-    if applied > 0 {
+    // порт и отпечаток ключа — те, что в адресах всех включённых: только без сбоя
+    if applied > 0 && failed.is_none() {
         af.v = AGENTS_V;
         af.port = port;
+        af.key_sha = sha256_hex(key.as_bytes());
     }
     if af != before {
         write_agents(&paths, &af)
@@ -578,7 +304,7 @@ fn apply(
         // в файле уже наши значения — копии нет, возврат по ключам **[решение исполнителя M9.1]**
         let faithful = ch.saved.iter().all(|(k, v)| ch.before.get(k) == Some(v));
         if let Some(t) = old.filter(|_| faithful) {
-            e.backup = write_backup(path, t.as_bytes())
+            e.backup = files::write_backup(path, t.as_bytes())
                 .map_err(io)?
                 .display()
                 .to_string();
@@ -591,7 +317,7 @@ fn apply(
     }
     let changed = old != Some(ch.text.as_str());
     if changed {
-        write_settings(path, ch.text.as_bytes()).map_err(io)?;
+        files::write_settings(path, ch.text.as_bytes()).map_err(io)?;
     }
     e.enabled = true;
     e.auto_disabled = None;
@@ -628,7 +354,7 @@ pub fn disable(
     auto_reason: Option<&str>,
 ) -> Result<Vec<String>, CliError> {
     let paths = ProxyPaths::new(home);
-    let _lock = lock(&paths)?;
+    let _lock = files::lock(&paths)?;
     let mut af = read_agents(&paths).map_err(|e| CliError::config(e.to_string()))?;
     let before = af.clone();
     let mut lines = Vec::new();
@@ -671,7 +397,7 @@ fn revert(agent: Agent, e: &AgentEntry) -> Result<Vec<String>, String> {
     let shown = path.display();
     let io = |e: std::io::Error| format!("{shown}: {e}");
     let direct = "запросы к API модели напрямую (новые сессии агента)";
-    let cur = read_bytes(&path)?;
+    let cur = files::read_bytes(&path)?;
     if let Some(bytes) = &cur
         && sha256_hex(bytes) == e.sha_after
     {
@@ -684,9 +410,9 @@ fn revert(agent: Agent, e: &AgentEntry) -> Result<Vec<String>, String> {
         }
         let bak = PathBuf::from(&e.backup);
         if !e.backup.is_empty()
-            && let Some(old) = read_bytes(&bak)?
+            && let Some(old) = files::read_bytes(&bak)?
         {
-            write_settings(&path, &old).map_err(io)?;
+            files::write_settings(&path, &old).map_err(io)?;
             let _ = std::fs::remove_file(&bak);
             return Ok(vec![format!(
                 "{}: {shown} — прежний файл из копии, {direct}",
@@ -709,18 +435,21 @@ fn revert(agent: Agent, e: &AgentEntry) -> Result<Vec<String>, String> {
         Agent::Codex | Agent::Kimi => {
             let (bom, body, crlf) = crate::cmd::init::merge::toml_split(&text);
             let mut doc = toml_doc(&path, body).map_err(|e| e.msg)?;
-            revert_keys(
-                agent,
-                &mut TomlKeys(&mut doc),
-                &e.ours,
-                &e.saved,
-                &mut notes,
-            )
-            .then(|| crate::cmd::init::merge::toml_join(bom, &doc, crlf))
+            let changed = match agent {
+                Agent::Kimi => kimi::revert(&mut doc, &e.ours, &e.saved, &mut notes),
+                _ => revert_keys(
+                    agent,
+                    &mut TomlKeys(&mut doc),
+                    &e.ours,
+                    &e.saved,
+                    &mut notes,
+                ),
+            };
+            changed.then(|| crate::cmd::init::merge::toml_join(bom, &doc, crlf))
         }
     };
     if let Some(new) = new.filter(|n| *n != text) {
-        write_settings(&path, new.as_bytes()).map_err(io)?;
+        files::write_settings(&path, new.as_bytes()).map_err(io)?;
     }
     notes.push(format!(
         "{}: {shown} — прежние значения ключей, {direct}",
@@ -777,41 +506,27 @@ mod tests {
         assert_eq!(p(&e, Some("")).as_deref(), Some(""));
     }
 
-    /// Отпечаток таблицы не зависит от порядка ключей и оформления, а от значений — зависит.
+    /// Рецензия задачи 9, M4: порт и отпечаток ключа те же — переписывать нечего; другой порт,
+    /// другой ключ или ключа ещё нет — все включённые агенты (выключенные — нет).
     #[test]
-    fn table_sha_canonical() {
-        let a: DocumentMut = "[t]\nb = 1\na = \"x\" # c\n[t.o]\nk = [1, 2]\n"
-            .parse()
-            .unwrap();
-        let b: DocumentMut = "[t]\na   = \"x\"\nb = 1\no = { k = [1,2] }\n"
-            .parse()
-            .unwrap();
-        let c: DocumentMut = "[t]\na = \"y\"\nb = 1\no = { k = [1,2] }\n"
-            .parse()
-            .unwrap();
-        assert_eq!(table_sha(&a["t"]), table_sha(&b["t"]));
-        assert_ne!(table_sha(&b["t"]), table_sha(&c["t"]));
-        assert!(table_sha(&a["t"]).starts_with("sha256:"));
-    }
-
-    /// Ключи TOML: строка — значение, таблица — отпечаток; возврат строки сохраняет комментарий,
-    /// `None` убирает ключ, прежнюю таблицу вернуть нельзя.
-    #[test]
-    fn toml_keys_get_restore() {
-        let mut doc: DocumentMut = "a = \"1\" # мой\n[p.\"z-k\"]\nx = 1\n".parse().unwrap();
-        let mut k = TomlKeys(&mut doc);
-        let tk = toml_key(&["p", "z-k"]);
-        assert_eq!(tk, "p.z-k");
-        assert_eq!(toml_key(&["models", "zam/x"]), "models.\"zam/x\"");
-        assert_eq!(k.get("a").as_deref(), Some("1"));
-        assert!(k.get(&tk).unwrap().starts_with("sha256:"));
-        assert!(k.restore("a", Some("2")));
-        assert!(!k.restore(&tk, Some("sha256:00")));
-        assert!(k.restore(&tk, None));
-        assert!(k.restore("b", Some("3")));
-        assert_eq!(k.get(&tk), None);
-        let text = doc.to_string();
-        assert!(text.starts_with("a = \"2\" # мой\nb = \"3\"\n"), "{text}");
-        assert!(!text.contains("z-k") && !text.contains("x = 1"), "{text}");
+    fn stale_by_port_and_key() {
+        let k = "0123456789abcdef0123456789abcdef";
+        let mut af = AgentsFile {
+            port: 7811,
+            key_sha: sha256_hex(k.as_bytes()),
+            ..AgentsFile::default()
+        };
+        let on = AgentEntry {
+            enabled: true,
+            ..Default::default()
+        };
+        af.agents.insert("claude-code".into(), on.clone());
+        af.agents.insert("kimi-code".into(), on);
+        af.agents.insert("codex".into(), AgentEntry::default());
+        assert!(stale(&af, 7811, Some(k)).is_empty());
+        let all = vec![Agent::Claude, Agent::Kimi];
+        assert_eq!(stale(&af, 7822, Some(k)), all);
+        assert_eq!(stale(&af, 7811, Some(&k.replace('0', "f"))), all);
+        assert_eq!(stale(&af, 7811, None), all);
     }
 }

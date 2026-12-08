@@ -143,7 +143,7 @@ fn read_existing(p: &ProxyPaths) -> std::io::Result<String> {
 
 /// Ключ установки из файла: нет файла — `None`; не UTF-8 или не 32 hex-символа — `InvalidData`
 /// «повреждён»; прочие ошибки ввода-вывода — как есть.
-fn read_key(p: &ProxyPaths) -> std::io::Result<Option<String>> {
+pub(crate) fn read_key(p: &ProxyPaths) -> std::io::Result<Option<String>> {
     let mut text = String::new();
     match std::fs::File::open(p.key()) {
         Ok(f) => {

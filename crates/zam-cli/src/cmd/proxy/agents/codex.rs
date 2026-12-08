@@ -4,11 +4,17 @@
 //! - Адрес: `http://127.0.0.1:<порт>/k/<ключ>/codex/backend-api/codex` при входе ChatGPT (штатные
 //!   маршруты подписки Codex включает только с таким окончанием), иначе `…/codex/v1`. Свой
 //!   `openai_base_url` пользователя — вышестоящий `upstream`, окончание — по нему; без него вид
-//!   входа — по выводу `codex login status` ([`chatgpt_login`]) **[решение исполнителя M9.1]**.
+//!   входа — по выводу `codex login status` ([`login`], [`Login`]) **[решение исполнителя M9.1]**.
+//! - Вид входа определяется до блокировки `agents.lock` ([`login_for`]): `codex` отвечает до 10 с
+//!   (рецензия задачи 9, M2). Повтор включения другого агента (смена порта или ключа) берёт вид
+//!   входа из прежнего адреса посредника, `codex` не запускает **[решение исполнителя M9.1]**.
+//! - Вход не найден («Not logged in» и прочий вывод без «Logged in») — окончание `/v1` и
+//!   предупреждение: войти в Codex и повторить `zam proxy enable codex` (рецензия задачи 9, M5).
 //! - `codex` — из `ZAM_CODEX_BIN` (тесты и нестандартная установка), иначе из `PATH` (на Windows
 //!   с `PATHEXT`: `codex.cmd` npm). Вывод (stdout и stderr, срок 10 с) не печатается и не
-//!   пишется: при входе по ключу там часть ключа; ищется только строка «Logged in using ChatGPT».
-//!   `auth.json` не читается.
+//!   пишется: при входе по ключу там часть ключа; ищутся только строки «Logged in using ChatGPT»
+//!   и «Logged in». Вывод не дочитан в срок или канал чтения закрыт — ошибка без вывода `codex`
+//!   (рецензия задачи 9, I3). `auth.json` не читается.
 //! - Прокси Codex ([`check_proxy`]): `CODEX_HOME/.env` перекрывает окружение. Прокси из `.env`,
 //!   чей `NO_PROXY` не пропускает `127.0.0.1` мимо прокси, — ошибка с подсказкой строки для
 //!   `.env` (файл с секретами zam не правит); такой прокси только из окружения — предупреждение.
@@ -23,7 +29,8 @@ use std::time::{Duration, Instant};
 
 use super::super::agents_file::AgentEntry;
 use super::super::net;
-use super::{Change, Ctx, WARN, clean_url, prior, set_str, toml_doc};
+use super::keys::{set_str, toml_doc};
+use super::{Change, Ctx, WARN, clean_url, prior};
 use crate::client::CliError;
 use crate::cmd::hook::Agent;
 use crate::cmd::init::merge::{toml_join, toml_split};
@@ -34,6 +41,12 @@ const KEY: &str = "openai_base_url";
 pub const CODEX_BIN_ENV: &str = "ZAM_CODEX_BIN";
 /// Строка вывода `codex login status` при входе ChatGPT (`cli/src/login.rs`).
 const CHATGPT_LINE: &str = "Logged in using ChatGPT";
+/// Начало строки вывода `codex login status` при любом входе.
+const LOGGED_IN: &str = "Logged in";
+/// Окончание адреса посредника при входе ChatGPT.
+const BACKEND_TAIL: &str = "/codex/backend-api/codex";
+/// Окончание адреса посредника при входе по ключу API.
+const V1_TAIL: &str = "/codex/v1";
 /// Срок `codex login status`.
 const STATUS_WAIT: Duration = Duration::from_secs(10);
 /// Сколько вывода `codex login status` держать для поиска строки, байт.
@@ -41,13 +54,64 @@ const OUT_MAX: usize = 64 * 1024;
 /// Ключи прокси в `.env`.
 const PROXY_KEYS: [&str; 3] = ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY"];
 
+/// Вид входа Codex (`codex login status`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Login {
+    /// Подписка ChatGPT: окончание `/backend-api/codex`.
+    ChatGpt,
+    /// Ключ API (и прочие виды входа): окончание `/v1`.
+    ApiKey,
+    /// Входа нет: окончание `/v1` и предупреждение.
+    NotLoggedIn,
+}
+
+/// Вышестоящий адрес пользователя из прежнего значения `was` (пустое — как нет).
+fn upstream_of(was: Option<&str>) -> Option<String> {
+    was.map(str::trim)
+        .filter(|u| !u.is_empty())
+        .map(str::to_string)
+}
+
+/// Прежнее значение `openai_base_url` файла с текстом `old` при записи агента `prev`; TOML не
+/// разбирается — `Err` (ошибку покажет план).
+fn was_of(prev: Option<&AgentEntry>, old: Option<&str>) -> Result<Option<String>, ()> {
+    let doc: toml_edit::DocumentMut = toml_split(old.unwrap_or("")).1.parse().map_err(|_| ())?;
+    let cur = doc.get(KEY).and_then(|i| i.as_str());
+    Ok(prior(prev, KEY, cur, clean_url))
+}
+
+/// Вид входа для включения Codex до блокировки `agents.lock` (см. модуль; `prev` и `old` —
+/// прочитаны без блокировки): нужен, только если у пользователя нет своего `openai_base_url`;
+/// TOML не разбирается — `None` (ошибку покажет план).
+pub fn login_for(prev: Option<&AgentEntry>, old: Option<&str>) -> Result<Option<Login>, CliError> {
+    match was_of(prev, old) {
+        Ok(was) if upstream_of(was.as_deref()).is_none() => login().map(Some),
+        _ => Ok(None),
+    }
+}
+
+/// Вид входа по прежнему адресу посредника включённого агента `prev` (повтор включения при смене
+/// порта или ключа: `codex` не запускается).
+fn login_of(prev: Option<&AgentEntry>) -> Option<Login> {
+    let url = prev.filter(|e| e.enabled)?.ours.get(KEY)?;
+    if url.ends_with(BACKEND_TAIL) {
+        Some(Login::ChatGpt)
+    } else if url.ends_with(V1_TAIL) {
+        Some(Login::ApiKey)
+    } else {
+        None
+    }
+}
+
 /// План включения Codex (см. модуль): файл `path` с текстом `old` (`None` — нет файла), запись
-/// агента `prev`.
+/// агента `prev`, вид входа `login` (определён до блокировки; `None` — по прежнему адресу
+/// посредника, а нет его — `codex login status` сейчас).
 pub fn plan(
     ctx: &Ctx,
     prev: Option<&AgentEntry>,
     path: &Path,
     old: Option<&str>,
+    login: Option<Login>,
 ) -> Result<Change, CliError> {
     let mut notes = Vec::new();
     check_proxy(ctx, &mut notes)?;
@@ -55,19 +119,30 @@ pub fn plan(
     let mut doc = toml_doc(path, body)?;
     let cur = doc.get(KEY).and_then(|i| i.as_str()).map(str::to_string);
     let was = prior(prev, KEY, cur.as_deref(), clean_url);
-    let upstream = was
-        .as_deref()
-        .map(str::trim)
-        .filter(|u| !u.is_empty())
-        .map(str::to_string);
+    let upstream = upstream_of(was.as_deref());
     let backend = match &upstream {
         Some(u) => u.trim_end_matches('/').ends_with("/backend-api/codex"),
-        None => chatgpt_login()?,
+        None => {
+            // вид входа до блокировки; повтор при смене порта или ключа — по прежнему адресу;
+            // нет обоих (файл изменился между проверкой до блокировки и планом — редкий случай)
+            // — `codex` под блокировкой
+            let login = match login.or_else(|| login_of(prev)) {
+                Some(l) => l,
+                None => self::login()?,
+            };
+            if login == Login::NotLoggedIn {
+                notes.push(format!(
+                    "{WARN}Codex: вход не найден (codex login status) — адрес посредника с \
+                     окончанием /v1; войдите в Codex и повторите zam proxy enable codex"
+                ));
+            }
+            login == Login::ChatGpt
+        }
     };
     let url = format!(
-        "{}/codex/{}",
+        "{}{}",
         ctx.base(),
-        if backend { "backend-api/codex" } else { "v1" }
+        if backend { BACKEND_TAIL } else { V1_TAIL }
     );
     if let Some(p) = doc
         .get("model_provider")
@@ -171,18 +246,27 @@ fn runnable(p: &Path) -> bool {
     }
 }
 
-/// Вход Codex по подписке ChatGPT: в выводе `codex login status` есть строка
-/// «Logged in using ChatGPT» (иначе — вход по ключу API или его нет: окончание `/v1`). `codex`
-/// не найден, не запускается или не ответил за 10 с — ошибка.
-pub fn chatgpt_login() -> Result<bool, CliError> {
+/// Вид входа по выводу `codex login status` `out` (см. модуль).
+fn login_kind(out: &str) -> Login {
+    if out.lines().any(|l| l.contains(CHATGPT_LINE)) {
+        Login::ChatGpt
+    } else if out.lines().any(|l| l.trim_start().starts_with(LOGGED_IN)) {
+        Login::ApiKey
+    } else {
+        Login::NotLoggedIn
+    }
+}
+
+/// Вид входа Codex по выводу `codex login status` (см. модуль). `codex` не найден, не
+/// запускается, не ответил за 10 с или вывод не дочитан — ошибка.
+pub fn login() -> Result<Login, CliError> {
     let bin = codex_bin().ok_or_else(|| {
         CliError::config(format!(
             "Codex: команда codex не найдена в PATH — вид входа (ChatGPT или ключ API) не \
              определить; путь к ней — переменная {CODEX_BIN_ENV}"
         ))
     })?;
-    let out = status_output(&bin)?;
-    Ok(out.lines().any(|l| l.contains(CHATGPT_LINE)))
+    Ok(login_kind(&status_output(&bin)?))
 }
 
 /// Вывод `<bin> login status` (stdout и stderr одним каналом, первые [`OUT_MAX`] байт) без окна
@@ -249,6 +333,59 @@ fn status_output(bin: &Path) -> Result<String, CliError> {
     let left = until
         .saturating_duration_since(Instant::now())
         .max(Duration::from_millis(500));
-    let buf = rx.recv_timeout(left).unwrap_or_default();
+    let buf = rx.recv_timeout(left).map_err(|e| {
+        let why = match e {
+            mpsc::RecvTimeoutError::Timeout => format!(
+                "вывод {} login status не дочитан за {} с (канал держит дочерний процесс)",
+                bin.display(),
+                STATUS_WAIT.as_secs()
+            ),
+            mpsc::RecvTimeoutError::Disconnected => {
+                format!("чтение вывода {} login status прервано", bin.display())
+            }
+        };
+        CliError::config(format!(
+            "Codex: вид входа Codex не определить: {why} — проверьте codex login status и \
+             повторите; путь к codex — переменная {CODEX_BIN_ENV}"
+        ))
+    })?;
     Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Вид входа: строка ChatGPT, иной вход («Logged in using an API key»), нет входа.
+    #[test]
+    fn login_kind_lines() {
+        assert_eq!(login_kind("Logged in using ChatGPT\n"), Login::ChatGpt);
+        assert_eq!(
+            login_kind("Logged in using an API key - sk-***\n"),
+            Login::ApiKey
+        );
+        assert_eq!(login_kind("Not logged in\n"), Login::NotLoggedIn);
+        assert_eq!(login_kind(""), Login::NotLoggedIn);
+    }
+
+    /// Вид входа по прежнему адресу посредника: только у включённого агента.
+    #[test]
+    fn login_from_previous_url() {
+        let k = "0123456789abcdef0123456789abcdef";
+        let mut e = AgentEntry {
+            enabled: true,
+            ..Default::default()
+        };
+        e.ours.insert(
+            KEY.into(),
+            format!("http://127.0.0.1:7811/k/{k}{BACKEND_TAIL}"),
+        );
+        assert_eq!(login_of(Some(&e)), Some(Login::ChatGpt));
+        e.ours
+            .insert(KEY.into(), format!("http://127.0.0.1:7811/k/{k}{V1_TAIL}"));
+        assert_eq!(login_of(Some(&e)), Some(Login::ApiKey));
+        e.enabled = false;
+        assert_eq!(login_of(Some(&e)), None);
+        assert_eq!(login_of(None), None);
+    }
 }

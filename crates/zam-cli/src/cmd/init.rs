@@ -80,7 +80,9 @@
 //! включённое не выключается (настройка агента общая для всех проектов). Строка итога
 //! «Посредник памяти: включён | не включён (умолчание сервера) | уже включён». Сбой включения
 //! с `--proxy on` — код 1 после итога, без флага — предупреждение **[решение исполнителя
-//! M9.1]**.
+//! M9.1]**; `agents.json` или `[proxy] port` не читаются — тоже сбой включения, а не «не
+//! включён» (рецензия задачи 9, M7). Сменились порт или ключ установки — включение
+//! переписывает адреса всех включённых агентов (`agents::stale`, их файлы — в вопросе; M4).
 // порог сжатия контекста агента (`--compact`, M8.5 §3 п. 2)
 pub mod compact;
 // хуки Kimi Code — ещё и автоподъём их сроков хуком `session-start` (M8.9 T12, `hook::raise`)
@@ -186,23 +188,48 @@ struct ProxyInit {
     on: bool,
     /// Агенты подключения, установленные на машине и ещё не направленные через посредник.
     todo: Vec<hook::Agent>,
+    /// Включённые агенты (любые, не только подключения), чьи адреса посредника — с прежним
+    /// портом или ключом установки: включение их переписывает (`agents::stale`, рецензия задачи
+    /// 9, M4).
+    restale: Vec<hook::Agent>,
     /// Агенты подключения, которых на машине нет (`proxy::agents::installed`).
     missing: Vec<hook::Agent>,
     /// Все установленные агенты подключения уже направлены через посредник.
     already: bool,
+    /// `agents.json`, `[proxy] port` или ключ установки не читаются (при включении): сбой
+    /// включения, а не «не включён» (рецензия задачи 9, M7).
+    broken: Option<CliError>,
 }
 
 impl ProxyInit {
     /// Состояние по `agents.json` и каталогам агентов под `home`; `default_on` —
     /// `proxy.default_enabled` сервера.
     fn new(home: &Path, agent: InitAgent, flag: Option<OnOff>, default_on: bool) -> ProxyInit {
-        use super::proxy::{agents, agents_file, net, paths};
+        use super::proxy::{agents, agents_file, control, net, paths};
+        let on = flag.map_or(default_on, |f| f == OnOff::On);
         let env = net::process_env();
-        let af = agents_file::read_agents(&paths::ProxyPaths::new(home)).unwrap_or_default();
+        let p = paths::ProxyPaths::new(home);
         let (found, missing): (Vec<_>, Vec<_>) = agent
             .proxy_agents()
             .into_iter()
             .partition(|a| agents::installed(*a, home, &env));
+        let state = agents_file::read_agents(&p)
+            .map_err(|e| CliError::config(e.to_string()))
+            .and_then(|af| {
+                if !on {
+                    return Ok((af, Vec::new()));
+                }
+                let port = crate::locate::home_proxy_port(home).map_err(CliError::config)?;
+                let key = control::read_key(&p).map_err(|e| {
+                    CliError::config(format!("ключ посредника {}: {e}", p.key().display()))
+                })?;
+                let restale = agents::stale(&af, port, key.as_deref());
+                Ok((af, restale))
+            });
+        let (af, restale, broken) = match state {
+            Ok((af, restale)) => (af, restale, None),
+            Err(e) => (Default::default(), Vec::new(), Some(e)),
+        };
         let todo: Vec<_> = found
             .iter()
             .copied()
@@ -210,66 +237,92 @@ impl ProxyInit {
             .collect();
         ProxyInit {
             flag,
-            on: flag.map_or(default_on, |f| f == OnOff::On),
-            already: !found.is_empty() && todo.is_empty(),
+            on,
+            already: broken.is_none() && !found.is_empty() && todo.is_empty(),
             todo,
+            restale,
             missing,
+            broken,
         }
     }
 
     /// Файлы настроек агентов, которые изменит включение (для вопроса).
     fn files(&self, home: &Path) -> Vec<PathBuf> {
-        if !self.on || self.already {
+        if !self.on || self.broken.is_some() {
             return Vec::new();
         }
         let env = super::proxy::net::process_env();
-        self.todo
-            .iter()
-            .map(|a| super::proxy::agents::settings_path(*a, home, &env))
-            .collect()
+        let mut out: Vec<PathBuf> = Vec::new();
+        for a in self.todo.iter().chain(&self.restale) {
+            let f = super::proxy::agents::settings_path(*a, home, &env);
+            if !out.contains(&f) {
+                out.push(f);
+            }
+        }
+        out
     }
 
     /// Включить (с согласием `agent_ok` на файлы агента): строки отчёта, состояние для строки
     /// итога и ошибка включения с `--proxy on` (без флага сбой — предупреждение).
     fn apply(&self, home: &Path, agent_ok: bool) -> (Vec<String>, &'static str, Option<CliError>) {
         use super::proxy::{agents, port_and_key};
-        if self.already {
-            return (Vec::new(), "уже включён", None);
-        }
         if !self.on {
             let why = match self.flag {
+                _ if self.already => "уже включён",
                 Some(OnOff::Off) => "не включён",
                 _ => "не включён (умолчание сервера)",
             };
             return (Vec::new(), why, None);
+        }
+        let fail = |mut lines: Vec<String>, e: CliError| {
+            if self.flag == Some(OnOff::On) {
+                return (lines, "не включён", Some(e));
+            }
+            lines.push(format!(
+                "{}посредник памяти не включён: {}",
+                agents::WARN,
+                e.msg
+            ));
+            (lines, "не включён", None)
+        };
+        if let Some(e) = &self.broken {
+            return fail(Vec::new(), CliError::config(e.msg.clone()));
+        }
+        if self.already && self.restale.is_empty() {
+            return (Vec::new(), "уже включён", None);
         }
         let mut lines: Vec<String> = self
             .missing
             .iter()
             .map(|a| format!("{}: не найден на машине — не включён", agents::title(*a)))
             .collect();
-        if self.todo.is_empty() {
+        if self.todo.is_empty() && self.restale.is_empty() {
             return (lines, "не включён", None);
         }
         if !agent_ok {
-            return (lines, "не включён — повторите с --yes", None);
+            let why = if self.already {
+                "уже включён (адреса посредника не обновлены — повторите с --yes)"
+            } else {
+                "не включён — повторите с --yes"
+            };
+            return (lines, why, None);
         }
         match port_and_key(home)
-            .and_then(|(port, key)| agents::enable(home, &self.todo, port, &key))
+            .and_then(|(port, key)| agents::enable(home, &self.todo, port, &key, false))
         {
             Ok(mut l) => {
                 lines.append(&mut l);
-                (lines, "включён", None)
+                // только переписаны адреса включённых (M4): агенты подключения — как были
+                let state = if !self.todo.is_empty() {
+                    "включён"
+                } else if self.already {
+                    "уже включён"
+                } else {
+                    "не включён"
+                };
+                (lines, state, None)
             }
-            Err(e) if self.flag == Some(OnOff::On) => (lines, "не включён", Some(e)),
-            Err(e) => {
-                lines.push(format!(
-                    "{}посредник памяти не включён: {}",
-                    agents::WARN,
-                    e.msg
-                ));
-                (lines, "не включён", None)
-            }
+            Err(e) => fail(lines, e),
         }
     }
 }

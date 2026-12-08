@@ -207,15 +207,14 @@ impl Handler for AgentRoutes {
             // пользователя ушёл бы не на его шлюз
             Err(e) => return deny(out, 502, "agents_file", &e.to_string()),
         };
-        let base = match route::upstream_base(&agents, &kind) {
-            Ok(b) => b,
+        let url = match route::upstream_url(&agents, &kind, &rest) {
+            Ok(u) => u,
             Err(e) => {
                 let msg = "хост Kimi не из ~/.zeroaimemory/proxy/agents.json — посредник не \
                            пересылает запросы на другие хосты";
                 return deny(out, e.status(), "forbidden", msg);
             }
         };
-        let url = format!("{base}{rest}");
         let ua = match self.net.agent_for(agent, &url, &agents) {
             Ok(a) => a,
             // прокси агента не годится — не в обход него (net.rs)

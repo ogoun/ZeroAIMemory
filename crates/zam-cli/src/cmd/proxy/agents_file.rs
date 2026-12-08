@@ -55,6 +55,10 @@ pub struct AgentsFile {
     pub v: u32,
     /// Порт посредника в адресах настроек агентов.
     pub port: u16,
+    /// sha256 (hex) ключа установки в адресах настроек агентов: смена ключа видна без самого ключа
+    /// (`super::agents::stale`, рецензия задачи 9, M4); пусто — неизвестен (файл первой версии
+    /// задачи 9).
+    pub key_sha: String,
     /// Агент (`cmd::hook::Agent::name`: `claude-code`, `codex`, `kimi-code`) → запись.
     pub agents: BTreeMap<String, AgentEntry>,
 }
@@ -437,7 +441,7 @@ mod tests {
         let with_port = |port: u16| AgentsFile {
             v: AGENTS_V,
             port,
-            agents: BTreeMap::new(),
+            ..AgentsFile::default()
         };
         write_agents(&p, &with_port(7811)).unwrap();
         assert_eq!(cache.get(&p).unwrap().port, 7811);

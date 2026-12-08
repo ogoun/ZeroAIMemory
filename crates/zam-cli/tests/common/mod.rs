@@ -99,6 +99,9 @@ fn clean_env(mut c: Command) -> Command {
     // исполняемый `codex` для `zam proxy enable` (M9.1, решение контроллера): снимается явно, не
     // только как `ZAM_*` выше; тесты ставят заглушку сами
     c.env_remove("ZAM_CODEX_BIN");
+    // свой адрес API Claude Code из окружения разработчика: `zam proxy enable claude` взял бы его
+    // вышестоящим адресом (рецензия задачи 9 M9.1, M1)
+    c.env_remove("ANTHROPIC_BASE_URL");
     // потолок поиска — после очистки `ZAM_*`: иначе из каталогов тестов `zam` находит
     // `CLAUDE.md` и `.zeroaimemory/` репозитория, подключённого к памяти (обкатка M6.5)
     c.env(zam_core::CEILING_ENV, ceilings());

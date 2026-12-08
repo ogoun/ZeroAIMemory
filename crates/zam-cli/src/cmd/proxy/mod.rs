@@ -174,8 +174,9 @@ pub fn port_and_key(home: &Path) -> Result<(u16, String), CliError> {
     Ok((port, key))
 }
 
-/// `zam proxy enable [агент]`: без агента — установленные на машине (`agents::installed`);
-/// названный агент должен быть установлен.
+/// `zam proxy enable [агент]`: без агента — установленные на машине (`agents::installed`), Kimi
+/// Code без провайдера подписки пропускается с предупреждением (рецензия задачи 9, M3);
+/// названный агент должен быть установлен и годиться.
 fn enable(arg: Option<AgentArg>) -> Result<(), CliError> {
     let home = home_dir();
     let env = net::process_env();
@@ -204,7 +205,7 @@ fn enable(arg: Option<AgentArg>) -> Result<(), CliError> {
         )));
     }
     let (port, key) = port_and_key(&home)?;
-    print_lines(&agents::enable(&home, &list, port, &key)?);
+    print_lines(&agents::enable(&home, &list, port, &key, arg.is_none())?);
     Ok(())
 }
 

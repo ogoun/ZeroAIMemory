@@ -15,6 +15,9 @@
 //!   запросы на произвольные хосты.
 //! - Остаток пути `rest` (с запросом `?…`) передаётся как пришёл, без раскодирования: неизвестный
 //!   путь внутри маршрута агента тоже идёт вверх (у Claude — `count_tokens`, `HEAD /api/hello`).
+//! - [`upstream_url`] — вышестоящий адрес и остаток: префикс маршрута Codex
+//!   (`codex/backend-api/codex`, `codex/v1`) отрезан целиком, поэтому сегмент не удваивается и
+//!   при своём адресе пользователя с тем же окончанием (рецензия задачи 9).
 use super::agents_file::AgentsFile;
 use super::control;
 use crate::cmd::hook::Agent;
@@ -153,6 +156,12 @@ pub fn upstream_base(af: &AgentsFile, k: &UpstreamKind) -> Result<String, RouteE
             })
         }
     }
+}
+
+/// Вышестоящий адрес запроса: [`upstream_base`] маршрута вида `k` и остаток пути `rest` (см.
+/// модуль).
+pub fn upstream_url(af: &AgentsFile, k: &UpstreamKind, rest: &str) -> Result<String, RouteError> {
+    Ok(format!("{}{rest}", upstream_base(af, k)?))
 }
 
 #[cfg(test)]
@@ -330,6 +339,47 @@ mod tests {
             ),
             Err(RouteError::Forbidden)
         );
+    }
+
+    /// Рецензия задачи 9: адрес Codex `…/codex/backend-api/codex` и `…/codex/v1` — запрос
+    /// `…/responses` уходит на `<вышестоящий>/responses` без удвоения сегмента: по умолчанию и со
+    /// своим адресом пользователя того же окончания (`…/backend-api/codex`, `…/v1`).
+    #[test]
+    fn codex_upstream_url_no_doubled_segment() {
+        let url = |af: &AgentsFile, path: &str| {
+            let (_, kind, rest) = agent(path);
+            upstream_url(af, &kind, &rest).unwrap()
+        };
+        let backend = format!("/k/{KEY}/codex/backend-api/codex/responses");
+        let v1 = format!("/k/{KEY}/codex/v1/responses?x=1");
+        let empty = AgentsFile::default();
+        assert_eq!(
+            url(&empty, &backend),
+            "https://chatgpt.com/backend-api/codex/responses"
+        );
+        assert_eq!(url(&empty, &v1), "https://api.openai.com/v1/responses?x=1");
+        for (own, path, want) in [
+            (
+                "https://gw.example/backend-api/codex/",
+                &backend,
+                "https://gw.example/backend-api/codex/responses",
+            ),
+            (
+                "https://gw.example/v1",
+                &v1,
+                "https://gw.example/v1/responses?x=1",
+            ),
+        ] {
+            let mut af = AgentsFile::default();
+            af.agents.insert(
+                "codex".into(),
+                AgentEntry {
+                    upstream: Some(own.into()),
+                    ..AgentEntry::default()
+                },
+            );
+            assert_eq!(url(&af, path), want, "{own}");
+        }
     }
 
     /// Список агентов посредника задан в двух местах — `zam_core::proxy::AGENTS` (сервер, проверка

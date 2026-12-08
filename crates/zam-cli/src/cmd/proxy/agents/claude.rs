@@ -29,7 +29,8 @@ use std::path::Path;
 
 use super::super::agents_file::AgentEntry;
 use super::super::net::env_var;
-use super::{Change, Ctx, Keys, WARN, clean_url, is_loop_url, prior, revert_keys};
+use super::keys::{Keys, revert_keys};
+use super::{Change, Ctx, WARN, clean_url, is_loop_url, prior};
 use crate::client::CliError;
 use crate::cmd::hook::Agent;
 use crate::cmd::init::merge::{MergeError, json_text};
