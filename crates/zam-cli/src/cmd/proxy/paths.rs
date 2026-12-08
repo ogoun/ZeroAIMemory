@@ -46,7 +46,6 @@ impl ProxyPaths {
     }
 
     /// Блокировка единственного надзирателя `zam proxy run`.
-    #[cfg_attr(not(test), expect(dead_code, reason = "потребитель — задача 10"))]
     pub fn run_lock(&self) -> PathBuf {
         self.root.join("run.lock")
     }
@@ -57,13 +56,11 @@ impl ProxyPaths {
     }
 
     /// Причина аварийного возврата агентов на прямой путь.
-    #[cfg_attr(not(test), expect(dead_code, reason = "потребитель — задача 10"))]
     pub fn failed(&self) -> PathBuf {
         self.root.join("failed.json")
     }
 
     /// `failed.json` после обработки хуком.
-    #[cfg_attr(not(test), expect(dead_code, reason = "потребитель — задача 10"))]
     pub fn failed_handled(&self) -> PathBuf {
         self.root.join("failed.handled.json")
     }

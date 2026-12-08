@@ -26,7 +26,9 @@
 //!   имя машины. Юнит-тесты (и фича `test-hooks`) — подмена списка (`set_fake_processes`, на
 //!   поток; метка среды тогда — [`FAKE_HOST`]).
 //!
-//! Здесь же — запуск фоновых процессов, которых хук не ждёт: [`detach`] и [`spawn_detached`].
+//! Здесь же — запуск фоновых процессов, которых хук не ждёт: [`detach`] и [`spawn_detached`]; свой
+//! путь exe ([`own_exe`]) и завершение процесса ([`terminate`]) — надзиратель посредника памяти
+//! (M9.1 §9.1).
 
 /// Процесс цепочки: pid и имя (без расширения, нижний регистр).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -283,6 +285,44 @@ pub fn spawn_detached(
     c.spawn().map(drop)
 }
 
+/// Путь своего исполняемого файла (`current_exe`) без суффикса ` (deleted)` Linux (M9.1 §9.5):
+/// надзиратель посредника запускает `serve` по прежнему пути и после замены файла `zam update`.
+pub fn own_exe() -> std::io::Result<std::path::PathBuf> {
+    std::env::current_exe().map(strip_deleted)
+}
+
+/// Завершить процесс `pid` сразу (M9.1 §9.1: зависший `serve`, остановка надзирателя): Windows
+/// — `TerminateProcess`, Unix — `SIGKILL`; pid 0 и вне `i32` — отказ. Что pid — свой процесс
+/// `zam`, сверяет вызывающий ([`probe`]).
+pub fn terminate(pid: u32) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        os::terminate(pid)
+    }
+    #[cfg(unix)]
+    {
+        unsafe extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        const SIGKILL: i32 = 9;
+        let pid = i32::try_from(pid)
+            .ok()
+            .filter(|p| *p > 0)
+            .ok_or_else(|| std::io::Error::other(format!("pid {pid} вне допустимого")))?;
+        // SAFETY: `kill(2)` с положительным pid — один процесс (не группа), аргументы — значения.
+        if unsafe { kill(pid, SIGKILL) } == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = pid;
+        Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+    }
+}
+
 /// Стандартные дескрипторы хука — ненаследуемые: `CreateProcess` с `bInheritHandles` передал
 /// бы отсоединённому процессу канал вывода хука, и агент ждал бы его конца.
 #[cfg(windows)]
@@ -470,6 +510,20 @@ mod os {
             // SAFETY: дескриптор получен из `OpenProcess` и закрывается один раз.
             let _ = unsafe { CloseHandle(self.0) };
         }
+    }
+
+    /// Завершить процесс `pid` (`OpenProcess(PROCESS_TERMINATE)` и `TerminateProcess`, код 1).
+    pub fn terminate(pid: u32) -> std::io::Result<()> {
+        use windows::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
+        if pid == 0 {
+            return Err(std::io::Error::other("pid 0"));
+        }
+        // SAFETY: аргументы — значения; дескриптор закрывает `Drop` ровно один раз.
+        let h = unsafe { OpenProcess(PROCESS_TERMINATE, false, pid) }
+            .map(Handle)
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        // SAFETY: дескриптор открыт с правом `PROCESS_TERMINATE`.
+        unsafe { TerminateProcess(h.0, 1) }.map_err(|e| std::io::Error::other(e.to_string()))
     }
 
     /// Путь exe процесса `pid` (`QueryFullProcessImageNameW`, путь Win32: суффикса

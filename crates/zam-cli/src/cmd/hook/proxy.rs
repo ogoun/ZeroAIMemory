@@ -18,12 +18,22 @@
 //!   запрос); хук не падает.
 //! - Токена в файле нет: сервер и токен посредник находит по `root` поиском настроек проекта, а
 //!   адрес регистрации лишь сверяет с найденным ([`crate::cmd::proxy::record`]).
+//!
+//! Проверка надзирателя (M9.1 §9.3, §9.4; [`ensure`]) — хуки `session-start` и `prompt`: нет
+//! включённых агентов — ничего; есть `failed.json` — аварийный возврат агентов на прямой путь и
+//! заметка человеку один раз ([`with_note`]: у Claude Code — `systemMessage`, у Codex и Kimi —
+//! первой строкой вывода); иначе `run.lock` без ожидания — свободен: надзиратель запускается
+//! отсоединённо, хук его не ждёт. Без сети и без подключения к порту.
+use std::path::Path;
+
 use zam_core::proxy::ProjectModes;
 
+use super::output::Output;
 use super::{Agent, Env, cache};
 use crate::cmd::proxy::agents_file::read_agents;
 use crate::cmd::proxy::paths::ProxyPaths;
 use crate::cmd::proxy::project::{Registration, reg_path, write_registration};
+use crate::cmd::proxy::supervise;
 
 /// Сведения регистрации сверх сведений проекта.
 #[derive(Debug, Clone, Default)]
@@ -103,5 +113,36 @@ fn write(env: &Env, paths: &ProxyPaths, agent: Agent, session_id: &str, solution
             "посредник памяти: регистрация сессии не записана ({:?})",
             e.kind()
         ));
+    }
+}
+
+/// Проверка надзирателя посредника хуком (см. модуль): заметка человеку после аварийного возврата
+/// или `None`. Сбой запуска — строка в журнал посредника.
+pub fn ensure(home: &Path) -> Option<String> {
+    if !supervise::run_allowed() {
+        return None;
+    }
+    let paths = ProxyPaths::new(home);
+    if !supervise::any_enabled(&paths) {
+        return None;
+    }
+    if paths.failed().exists() {
+        return supervise::handle_failed(home).map(|r| supervise::failed_note(&r));
+    }
+    if let Err(e) = supervise::start_detached(home) {
+        crate::cmd::proxy::log::log(
+            &paths,
+            &format!("хук: надзиратель посредника не запущен ({e})"),
+        );
+    }
+    None
+}
+
+/// Заметка `note` человеку в выводе хука `out` (событие `event`): у Claude Code — `systemMessage`
+/// ([`Output::ContextNote`]), у Codex и Kimi Code — первой строкой контекста; вид вывода без
+/// контекста — как был.
+pub fn with_note(agent: Agent, event: &str, out: Output, note: &str) -> Output {
+    match super::session_start::add_update_note(agent, event, out, note) {
+        Ok(out) | Err(out) => out,
     }
 }

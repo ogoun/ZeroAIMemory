@@ -15,17 +15,26 @@
 //! - [`project`] — регистрации сессий (пишет хук `session-start`, читает посредник); [`record`] —
 //!   запись шагов и расхода на сервер zam со спулом на диске ([`spool`]); [`settings`] — режим
 //!   контекста проекта (смена на границе хода) и `zam proxy mode`.
+//! - [`supervise`] — надзиратель `zam proxy run` (перезапуск `serve`, проверка `/_zam/health`,
+//!   аварийный возврат по `failed.json`), запуск хуками и включением, остановка, передача после
+//!   `zam update`; [`autostart`] — автозапуск надзирателя при входе в систему (§9).
 //! - Посредник работает на потоках, без tokio: холодный старт остальных команд `zam` не меняется.
 //! - Порт — `[proxy] port` в `~/.zeroaimemory/config.toml` ([`crate::locate::home_proxy_port`],
 //!   7811), флаг `--port` сильнее.
 //! - Коды выхода `zam proxy serve`: 0 — приём закрыт (`/_zam/drain`) и соединения дообслужены;
 //!   1 — порт занят или не читаются настройки; 4 — посредник уже запущен (`serve.lock`).
+//!   `zam proxy run`: 0 — посредник остановлен (код 0 у `serve`) или надзиратель уже работает; 1 —
+//!   аварийный возврат (`serve` не поднялся 5 раз за 2 мин, `failed.json`).
+//! - `zam proxy enable` после включения ставит автозапуск и поднимает надзирателя (ждёт ответа
+//!   до 2 с); `zam proxy disable`, когда включённых агентов не осталось, снимает автозапуск и
+//!   останавливает надзирателя и `serve` (решение контроллера M9.1).
 //!   `zam proxy mode` — коды команд сервера; 3 — менять режим только в WebUI (с подсказкой).
 //!   `zam proxy enable|disable`: 1 — агент не найден, файл настроек не читается или не проходит
 //!   проверку (прокси Codex без петли в `NO_PROXY`), `disable` не вернул файл какого-то агента.
 //!   Остальные подкоманды появятся в следующих задачах M9.1, пока — код 6 «ещё не реализовано».
 pub mod agents;
 pub mod agents_file;
+pub mod autostart;
 pub mod classify;
 pub mod control;
 pub mod decode;
@@ -43,6 +52,7 @@ pub mod settings;
 pub mod spool;
 pub mod state;
 pub mod step;
+pub mod supervise;
 pub mod tap;
 pub mod upstream;
 
@@ -61,7 +71,8 @@ pub enum ProxyCmd {
     /// Надзиратель: держит `zam proxy serve` запущенным (перезапуск при сбое, проверка
     /// /_zam/health)
     Run {
-        /// Служебный режим автозапуска: без окна и вывода
+        /// Служебный режим автозапуска и хуков: без вывода, блокировку надзирателя ждёт до 2 с,
+        /// без включённых агентов не запускается
         #[arg(long)]
         background: bool,
     },
@@ -146,8 +157,9 @@ pub fn run(c: ProxyCmd) -> Result<(), CliError> {
         } => settings::run_mode(agent, mode, &common),
         ProxyCmd::Enable { agent } => enable(agent),
         ProxyCmd::Disable { agent } => disable(agent),
-        // подкоманды следующих задач M9.1 (10 — run; 11 — stop, restart, status)
-        ProxyCmd::Run { .. } | ProxyCmd::Stop | ProxyCmd::Restart | ProxyCmd::Status { .. } => {
+        ProxyCmd::Run { background } => supervise::run_supervisor(&home_dir(), background),
+        // подкоманды следующей задачи M9.1 (11 — stop, restart, status)
+        ProxyCmd::Stop | ProxyCmd::Restart | ProxyCmd::Status { .. } => {
             Err(CliError::input("ещё не реализовано"))
         }
     }
@@ -210,14 +222,34 @@ fn enable(arg: Option<AgentArg>) -> Result<(), CliError> {
     }
     let (port, key) = port_and_key(&home)?;
     print_lines(&agents::enable(&home, &list, port, &key, arg.is_none())?);
+    // автозапуск и надзиратель (решение контроллера M9.1): не поднялся — предупреждение
+    print_lines(&supervise::bring_up(&home));
     Ok(())
 }
 
-/// `zam proxy disable [агент]`: без агента — все.
+/// `zam proxy disable [агент]`: без агента — все; включённых не осталось — автозапуск снят,
+/// надзиратель и `serve` остановлены (решение контроллера M9.1).
 fn disable(arg: Option<AgentArg>) -> Result<(), CliError> {
+    let home = home_dir();
     let list = arg.map_or_else(|| agents::ALL.to_vec(), AgentArg::agents);
-    print_lines(&agents::disable(&home_dir(), &list, None)?);
+    print_lines(&agents::disable(&home, &list, None)?);
+    print_lines(&supervise::wind_down(&home));
     Ok(())
+}
+
+/// Аварийный возврат перед любой командой, кроме хуков (§9.4: без хуков — каталог вне проектов,
+/// агент без хуков): есть `failed.json` — агенты на прямой путь, строка-заметка; иначе `None`.
+pub fn emergency_note(home: &Path) -> Option<String> {
+    if !supervise::run_allowed() || !paths::ProxyPaths::new(home).failed().exists() {
+        return None;
+    }
+    supervise::handle_failed(home).map(|r| supervise::failed_note(&r))
+}
+
+/// После замены файла `zam update` (§9.5): работающий посредник закрывает приём, надзиратель
+/// запускает новый `serve` из нового файла; сбои — в журнал посредника.
+pub fn after_update(home: &Path) {
+    supervise::after_update(home);
 }
 
 /// `zam proxy serve`: порт — флаг или `[proxy] port`, приём только на `127.0.0.1`.

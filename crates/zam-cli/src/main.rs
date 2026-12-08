@@ -2116,6 +2116,11 @@ fn main() -> ExitCode {
     if let Cmd::Hook { kind, agent } = &cli.cmd {
         return ExitCode::from(cmd::hook::run(*kind, *agent, started));
     }
+    // посредник памяти (M9.1 §9.4): аварийный возврат агентов на прямой путь — любой командой,
+    // кроме хуков (у хуков — своя проверка с заметкой человеку); одна строка в stderr
+    if let Some(note) = cmd::proxy::emergency_note(&cmd::home_dir()) {
+        eprintln!("{note}");
+    }
     if let Cmd::Status { common } = &cli.cmd {
         let flags = Flags {
             url: common.url.clone(),

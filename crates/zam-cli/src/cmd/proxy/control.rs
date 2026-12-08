@@ -53,7 +53,6 @@ pub fn write_run(p: &ProxyPaths, r: &RunInfo) -> std::io::Result<()> {
 }
 
 /// `run.json`; нет файла, он больше 64 КиБ или не разбирается — `None`.
-#[cfg_attr(not(test), expect(dead_code, reason = "потребитель — задачи 10 и 11"))]
 pub fn read_run(p: &ProxyPaths) -> Option<RunInfo> {
     let text = zam_core::fsx::read_small_text(&p.run_json(), RUN_MAX)?;
     serde_json::from_str(&text).ok()

@@ -62,6 +62,9 @@
 //! ([`super::proxy::register`]: режимы проекта `hooks.proxy.modes`, сервер ответа, признак
 //! контрольной группы — как у маркера сессии; агент не включён в `agents.json` — ничего), до
 //! проверки контрольной группы.
+//! M9.1 §9.3, §9.4: первым делом — проверка надзирателя посредника ([`super::proxy::ensure`]:
+//! без сети, надзиратель запускается отсоединённо); заметка после аварийного возврата — человеку
+//! ([`super::proxy::with_note`]).
 //! M8.4 §3: `hooks.preprocess {on, budget_ms}` ответа — в `hooks.json` рядом с `hooks`; при
 //! включённом препроцессинге (и подсказках запроса) хук сверяет срок своего `UserPromptSubmit`
 //! у агента, закреплённый за сессией, и, если срок не вмещает ожидание справки, ставит первой
@@ -135,11 +138,21 @@ const MD_MAX: u64 = 1024 * 1024;
 const BEGIN: &str = "<!-- zeroaimemory:begin";
 
 pub fn run(env: &Env, inp: &Input, s: &Settings) -> Output {
+    // посредник памяти (M9.1 §9.3, §9.4): надзиратель — до запросов, хук его не ждёт; после
+    // аварийного возврата — заметка человеку
+    let proxy_note = super::proxy::ensure(&env.home);
     // итог фонового обновления `zam` (M8.9 §6.3) — человеку один раз; читается до тела
     // `/recall`: его место вычитается из `output_limit` (M8.10 §11, D55)
     let update = crate::cmd::update::auto::pending_note(&env.home);
     let out = digest(env, inp, s, update.as_ref().map(|(note, _)| note.as_str()));
     let out = with_update_note(env, inp, s, out, update);
+    let out = match proxy_note {
+        Some(note) => {
+            env.log(&note);
+            super::proxy::with_note(env.agent, &inp.event, out, &note)
+        }
+        None => out,
+    };
     // Kimi Code (M8.10 §4.1): вывод старта — запись `digest` очереди (новая заменяет прежнюю);
     // Kimi ≥ порога (§4.3) — сразу полем `additionalContext`, без очереди
     if env.defers(env.kind)
@@ -226,7 +239,12 @@ fn with_update_note(
 /// Kimi Code — первой строкой дайджеста (их `systemMessage` не подтверждён, [`with_note`]);
 /// дайджеста нет (`Output::Empty`) — только она (`event` — событие из stdin). `Err` — вывод как
 /// был: вид вывода, которого у старта нет.
-fn add_update_note(agent: Agent, event: &str, out: Output, note: &str) -> Result<Output, Output> {
+pub(super) fn add_update_note(
+    agent: Agent,
+    event: &str,
+    out: Output,
+    note: &str,
+) -> Result<Output, Output> {
     let join = |a: &str, b: &str| {
         if b.trim().is_empty() {
             a.to_string()
