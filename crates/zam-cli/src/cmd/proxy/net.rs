@@ -40,12 +40,13 @@
 //!   reqwest и curl ≥ 7.86); `хост:порт` — только этот порт (без порта в адресе — 80 или 443);
 //!   IP — точно; подсеть `10.0.0.0/8` — адреса IP из неё **[решение исполнителя M9.1]**; элементы
 //!   — через запятую или пробел. Регистр не важен.
-//! - **`NO_PROXY` Claude Code** содержит и добавку `zam proxy enable` (`127.0.0.1,localhost`,
-//!   §4.1); §4.3 велит брать его «без нашего `NO_PROXY`». Пока добавка остаётся: по одному файлу
-//!   её не отличить от своих значений пользователя, а касается она только вышестоящего адреса на
-//!   петле, куда прямой путь верен — удалённый прокси до петли пользователя не дотянется.
-//!   TODO(M9.1 T9): вычитать добавку по прежнему значению `NO_PROXY` из `saved` в `agents.json`
-//!   (формат ключей `saved` задаёт `zam proxy enable`, решение контроллера M9.1).
+//! - **`NO_PROXY` Claude Code — без добавки `zam proxy enable`** (§4.3, решение контроллера M9.1,
+//!   перенос из задачи 3): `enable` пишет `127.0.0.1,localhost` в `env.no_proxy` и `env.NO_PROXY`
+//!   настроек ([`ClaudeUndo`]; схема — `agents::claude`), прежние значения файла — в `saved`
+//!   `agents.json`. Ключ `env` с нашим значением (`ours`) читается как прежнее значение
+//!   пользователя (не было — ключа нет, берётся окружение посредника): иначе вышестоящий адрес на
+//!   петле (свой шлюз пользователя на `127.0.0.1`) ложно шёл бы мимо прокси агента. Ключ,
+//!   изменённый пользователем после включения, — как есть.
 //! - **Только HTTP(S)-прокси** (`http://`, `https://`, без схемы — `http`). ureq ходит через
 //!   HTTP-прокси туннелем `CONNECT` и к `https://`, и к `http://` (абсолютной формы запроса у ureq
 //!   нет; §10.1). SOCKS (ureq собран без него) и неразбираемый адрес — отказ [`NetError`], маршрут
@@ -81,7 +82,7 @@ use std::time::{Duration, SystemTime};
 use ureq::ProxyProtocol;
 use ureq::http::Uri;
 
-use super::agents_file::{Stamp, file_stamp, json_why};
+use super::agents_file::{AgentsFile, Stamp, file_stamp, json_why};
 use super::log::log;
 use super::paths::ProxyPaths;
 use super::upstream;
@@ -155,7 +156,7 @@ pub fn process_env() -> Vec<(String, String)> {
 
 /// Переменная `name` среди пар `vars` (окружение или `env` настроек Claude Code — модуль): имя —
 /// как у `std::env::var` (на Windows без учёта регистра); из нескольких совпадений — последнее.
-fn env_var<'a>(vars: &'a [(String, String)], name: &str) -> Option<&'a str> {
+pub(super) fn env_var<'a>(vars: &'a [(String, String)], name: &str) -> Option<&'a str> {
     vars.iter()
         .rev()
         .find(|(k, _)| {
@@ -227,9 +228,10 @@ fn resolve_claude(file: &[(String, String)], env: &[(String, String)]) -> AgentN
     }
 }
 
-/// Файл источника прокси агента (модуль); каталог — из переменной окружения `env` (пустая — как
-/// нет), иначе под домашним каталогом `home`.
-fn source_path(agent: Agent, home: &Path, env: &[(String, String)]) -> PathBuf {
+/// Каталог настроек агента (модуль): из переменной окружения `env` (`CLAUDE_CONFIG_DIR`,
+/// `CODEX_HOME`, `KIMI_CODE_HOME`; пустая — как нет), иначе под домашним каталогом `home`
+/// (`.claude`, `.codex`, `.kimi-code`). Тот же каталог правит `zam proxy enable`.
+pub(super) fn agent_dir(agent: Agent, home: &Path, env: &[(String, String)]) -> PathBuf {
     let dir = |var: &str, default: &str| {
         env_var(env, var)
             .filter(|v| !v.is_empty())
@@ -237,16 +239,28 @@ fn source_path(agent: Agent, home: &Path, env: &[(String, String)]) -> PathBuf {
             .unwrap_or_else(|| home.join(default))
     };
     match agent {
-        Agent::Claude => dir("CLAUDE_CONFIG_DIR", ".claude").join("settings.json"),
-        Agent::Codex => dir("CODEX_HOME", ".codex").join(".env"),
-        Agent::Kimi => dir(zam_core::KIMI_HOME_ENV, ".kimi-code").join(".env"),
+        Agent::Claude => dir("CLAUDE_CONFIG_DIR", ".claude"),
+        Agent::Codex => dir("CODEX_HOME", ".codex"),
+        Agent::Kimi => dir(zam_core::KIMI_HOME_ENV, ".kimi-code"),
     }
+}
+
+/// Файл источника прокси агента (модуль): `settings.json` или `.env` в [`agent_dir`].
+fn source_path(agent: Agent, home: &Path, env: &[(String, String)]) -> PathBuf {
+    let name = match agent {
+        Agent::Claude => "settings.json",
+        Agent::Codex | Agent::Kimi => ".env",
+    };
+    agent_dir(agent, home, env).join(name)
 }
 
 /// Пары ключей прокси из файла источника `path` агента: нет файла — `Ok(None)`; файл есть, но не
 /// читается, больше [`SOURCE_MAX`], не UTF-8 или (`settings.json`) не JSON — вид сбоя без
 /// содержимого файла.
-fn read_source(agent: Agent, path: &Path) -> Result<Option<Vec<(String, String)>>, String> {
+pub(super) fn read_source(
+    agent: Agent,
+    path: &Path,
+) -> Result<Option<Vec<(String, String)>>, String> {
     let f = match std::fs::File::open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -374,20 +388,67 @@ impl<'de> serde::Deserialize<'de> for EnvObject {
 
 /// Прокси агента `agent` разово, без кэша (модуль): файл агента под домашним каталогом `home` (или
 /// каталогом из `env`), затем окружение `env`. Нет файла или сбой чтения — только окружение.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "приём читает источник через NetCache (сбой чтения — отдельно); разовое чтение — \
-                  для проверок вне приёма (zam proxy enable, задача 9)"
-    )
-)]
+/// Проверки вне приёма (`zam proxy enable`: прокси Codex на пути к посреднику).
 pub fn agent_net(agent: Agent, home: &Path, env: &[(String, String)]) -> AgentNet {
     let file = read_source(agent, &source_path(agent, home, env))
         .ok()
         .flatten()
         .unwrap_or_default();
     resolve(agent, &file, env)
+}
+
+/// Прокси агента `net` задан (любой из `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`), а его
+/// `NO_PROXY` не пускает мимо прокси адрес посредника `127.0.0.1:<port>` (`zam proxy enable`:
+/// Codex идёт к посреднику через прокси своего `.env` или окружения, §4.1).
+pub fn loopback_via_proxy(net: &AgentNet, port: u16) -> bool {
+    let any = net.https.is_some() || net.http.is_some() || net.all.is_some();
+    any && !net
+        .no_proxy
+        .as_deref()
+        .is_some_and(|list| no_proxy_matches(list, "127.0.0.1", port))
+}
+
+/// Ключи `env` Claude Code с нашим значением `NO_PROXY` (`agents.json`, `zam proxy enable`) и
+/// прежние значения файла (модуль): имя ключа `env`, наше значение, прежнее (`None` — ключа не
+/// было). Пусто — агент не включён или ключей `NO_PROXY` в `ours` нет.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClaudeUndo(Vec<(String, String, Option<String>)>);
+
+impl ClaudeUndo {
+    /// Наши ключи `env.no_proxy`, `env.NO_PROXY` (имя — любой регистр) записи Claude Code в `af`.
+    pub fn of(af: &AgentsFile) -> ClaudeUndo {
+        let Some(e) = af.agents.get(Agent::Claude.name()) else {
+            return ClaudeUndo::default();
+        };
+        ClaudeUndo(
+            e.ours
+                .iter()
+                .filter_map(|(k, ours)| {
+                    let name = k.strip_prefix("env.")?;
+                    name.eq_ignore_ascii_case("NO_PROXY").then(|| {
+                        let saved = e.saved.get(k).cloned().flatten();
+                        (name.to_string(), ours.clone(), saved)
+                    })
+                })
+                .collect(),
+        )
+    }
+
+    /// Пары `env` файла `file` с прежними значениями вместо наших: имя совпало точно и значение
+    /// — наше; прежнего не было — пары нет. Изменённое пользователем — как есть.
+    fn apply(&self, file: Vec<(String, String)>) -> Vec<(String, String)> {
+        if self.0.is_empty() {
+            return file;
+        }
+        file.into_iter()
+            .filter_map(
+                |(k, v)| match self.0.iter().find(|(n, ours, _)| *n == k && *ours == v) {
+                    Some((_, _, saved)) => saved.clone().map(|old| (k, old)),
+                    None => Some((k, v)),
+                },
+            )
+            .collect()
+    }
 }
 
 /// Пары `ключ=значение` файла `.env` по порядку (как dotenv у Codex):
@@ -513,7 +574,7 @@ pub fn proxy_for(net: &AgentNet, url: &str) -> Option<String> {
 }
 
 /// Хост `host` с портом `port` подходит под список `NO_PROXY` `list` (модуль).
-fn no_proxy_matches(list: &str, host: &str, port: u16) -> bool {
+pub(super) fn no_proxy_matches(list: &str, host: &str, port: u16) -> bool {
     let host = host
         .strip_prefix('[')
         .and_then(|h| h.strip_suffix(']'))
@@ -633,6 +694,8 @@ struct Source {
     good: Option<Vec<(String, String)>>,
     /// Текущие значения (файл и окружение); `None` — ещё не определялись.
     net: Option<AgentNet>,
+    /// Прежние значения `NO_PROXY` Claude Code, с которыми получены `net` ([`ClaudeUndo`]).
+    undo: ClaudeUndo,
     /// Вид сбоя чтения, уже записанный в журнал (повтор — без новой строки).
     failed: Option<String>,
 }
@@ -662,14 +725,25 @@ impl NetCache {
     }
 
     /// Агент ureq для запроса агента `agent` по вышестоящему адресу `url`: через прокси агента
-    /// (с учётом `NO_PROXY`) или напрямую; прокси агента не годится — [`NetError`] (модуль).
-    pub fn agent_for(&self, agent: Agent, url: &str) -> Result<ureq::Agent, NetError> {
+    /// (с учётом `NO_PROXY`; у Claude Code — без добавки `zam proxy enable` по `af`,
+    /// [`ClaudeUndo`]) или напрямую; прокси агента не годится — [`NetError`] (модуль).
+    pub fn agent_for(
+        &self,
+        agent: Agent,
+        url: &str,
+        af: &AgentsFile,
+    ) -> Result<ureq::Agent, NetError> {
         let source = source_path(agent, &self.home, &self.env);
+        let undo = if agent == Agent::Claude {
+            ClaudeUndo::of(af)
+        } else {
+            ClaudeUndo::default()
+        };
         // время и отметка — до чтения: файл, изменённый во время чтения, перечитается
         let now = SystemTime::now();
         let stamp = file_stamp(&source);
         let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let net = self.refresh(&mut st, agent, &source, now, stamp);
+        let net = self.refresh(&mut st, agent, &source, now, stamp, undo);
         let key = (agent.name(), proxy_for(&net, url));
         if let Some(made) = st.agents.get(&key) {
             return made.clone();
@@ -682,8 +756,8 @@ impl NetCache {
         made
     }
 
-    /// Текущие значения прокси агента `agent` (источник `source`, отметка `stamp`, взятая в `now`):
-    /// из кэша или чтением файла (модуль).
+    /// Текущие значения прокси агента `agent` (источник `source`, отметка `stamp`, взятая в `now`;
+    /// прежние значения `NO_PROXY` Claude Code — `undo`): из кэша или чтением файла (модуль).
     fn refresh(
         &self,
         st: &mut NetState,
@@ -691,11 +765,13 @@ impl NetCache {
         source: &Path,
         now: SystemTime,
         stamp: Option<Stamp>,
+        undo: ClaudeUndo,
     ) -> AgentNet {
         let src = st.sources.entry(agent.name()).or_default();
         if let (Some(net), Some(cur), Some((was, read_at))) = (&src.net, &stamp, &src.stamp)
             && cur == was
             && settled(was, *read_at)
+            && src.undo == undo
         {
             return net.clone();
         }
@@ -732,7 +808,8 @@ impl NetCache {
                 src.good.clone().unwrap_or_default()
             }
         };
-        let net = resolve(agent, &file, &self.env);
+        let net = resolve(agent, &undo.apply(file), &self.env);
+        src.undo = undo;
         if src.net.as_ref() != Some(&net) {
             if src.net.is_some() {
                 st.agents.retain(|(a, _), _| *a != agent.name());
@@ -799,7 +876,10 @@ mod tests {
 
     /// Порт прокси агента ureq кэша `c` для Codex и адреса `url`.
     fn codex_port(c: &NetCache, url: &str) -> Option<u16> {
-        proxy_port(&c.agent_for(Agent::Codex, url).unwrap())
+        proxy_port(
+            &c.agent_for(Agent::Codex, url, &AgentsFile::default())
+                .unwrap(),
+        )
     }
 
     fn log_of(home: &Path) -> String {
@@ -957,7 +1037,9 @@ mod tests {
         // 1: через кэш приёма — агент ureq без прокси, а не отказ
         let socks = ["socks5://", "h", ":1"].concat();
         let c = cache(&home, kv(&[("ALL_PROXY", socks.as_str())]));
-        let a = c.agent_for(Agent::Claude, api).unwrap();
+        let a = c
+            .agent_for(Agent::Claude, api, &AgentsFile::default())
+            .unwrap();
         assert_eq!(proxy_port(&a), None);
         let net = agent_net(Agent::Claude, &home, &kv(&[("ALL_PROXY", socks.as_str())]));
         assert_eq!(net, AgentNet::default());
@@ -1195,7 +1277,11 @@ mod tests {
         );
         assert_eq!(codex_port(&c, "https://gw.direct.test/v1"), None);
         let claude = c
-            .agent_for(Agent::Claude, "https://api.anthropic.com/v1")
+            .agent_for(
+                Agent::Claude,
+                "https://api.anthropic.com/v1",
+                &AgentsFile::default(),
+            )
             .unwrap();
         assert_eq!(proxy_port(&claude), None);
         assert_eq!(c.state.lock().unwrap().agents.len(), 3);
@@ -1290,7 +1376,9 @@ mod tests {
         let c = cache(&home, kv(&[("HTTPS_PROXY", "http://127.0.0.1:3333")]));
         let url = "https://api.anthropic.com/v1/messages";
         for _ in 0..2 {
-            let a = c.agent_for(Agent::Claude, url).unwrap();
+            let a = c
+                .agent_for(Agent::Claude, url, &AgentsFile::default())
+                .unwrap();
             assert_eq!(proxy_port(&a), Some(3333));
         }
         let log = log_of(&home);
@@ -1306,7 +1394,9 @@ mod tests {
         );
         assert!(!log.contains(&secret), "{log}");
         std::fs::remove_file(&settings).unwrap();
-        let a = c.agent_for(Agent::Claude, url).unwrap();
+        let a = c
+            .agent_for(Agent::Claude, url, &AgentsFile::default())
+            .unwrap();
         assert_eq!(proxy_port(&a), Some(3333));
         assert_eq!(log_of(&home).matches("не читается").count(), 1);
     }
@@ -1322,17 +1412,102 @@ mod tests {
         let c = cache(&home, Vec::new());
         for _ in 0..2 {
             let e = c
-                .agent_for(Agent::Codex, "https://chatgpt.com/x")
+                .agent_for(
+                    Agent::Codex,
+                    "https://chatgpt.com/x",
+                    &AgentsFile::default(),
+                )
                 .unwrap_err();
             assert!(e.why.contains("SOCKS") && !e.why.contains(&socks), "{e}");
         }
         put(&dotenv, "ALL_PROXY=ftp://h:21\n", past(1));
         let e = c
-            .agent_for(Agent::Codex, "https://chatgpt.com/x")
+            .agent_for(
+                Agent::Codex,
+                "https://chatgpt.com/x",
+                &AgentsFile::default(),
+            )
             .unwrap_err();
         assert!(e.why.contains("не разбирается"), "{e}");
         let log = log_of(&home);
         assert_eq!(log.matches("SOCKS").count(), 1, "{log}");
         assert!(!log.contains(&socks) && !log.contains("ftp://"), "{log}");
+    }
+
+    /// `agents.json` с записью Claude Code: наши `env.NO_PROXY` и `env.no_proxy` (`ours`) и
+    /// прежние значения файла (`saved`).
+    fn claude_agents(ours: &str, saved_upper: Option<&str>) -> AgentsFile {
+        let mut e = super::super::agents_file::AgentEntry {
+            enabled: true,
+            ..Default::default()
+        };
+        for k in ["env.NO_PROXY", "env.no_proxy"] {
+            e.ours.insert(k.into(), ours.into());
+        }
+        e.saved
+            .insert("env.NO_PROXY".into(), saved_upper.map(str::to_string));
+        e.saved.insert("env.no_proxy".into(), None);
+        let mut af = AgentsFile::default();
+        af.agents.insert("claude-code".into(), e);
+        af
+    }
+
+    /// Решение контроллера M9.1 (перенос из задачи 3, §4.3): `NO_PROXY` Claude — без добавки
+    /// `zam proxy enable`. Шлюз пользователя на петле при прокси агента:
+    /// 1. в настройках наши `NO_PROXY` и `no_proxy` с `127.0.0.1` — по `agents.json` прежний
+    ///    `NO_PROXY` (`corp.test`) без петли: к шлюзу — через прокси, `corp.test` — напрямую;
+    /// 2. без записи в `agents.json` — значение файла как есть: петля напрямую;
+    /// 3. пользователь сменил ключ после включения — его значение как есть;
+    /// 4. прежнего ключа не было — окружение посредника.
+    #[test]
+    fn claude_no_proxy_without_our_addition() {
+        let home = tmp("proxy-net-claude-undo");
+        let path = home.join(".claude").join("settings.json");
+        let ours = "corp.test,127.0.0.1,localhost";
+        let gw = "http://127.0.0.1:4000/v1/messages";
+        let text = format!(
+            r#"{{"env":{{"HTTPS_PROXY":"http://127.0.0.1:1111","NO_PROXY":"{ours}",
+                "no_proxy":"{ours}"}}}}"#
+        );
+        put(&path, &text, past(0));
+        let c = cache(&home, Vec::new());
+        let port = |c: &NetCache, url: &str, af: &AgentsFile| {
+            proxy_port(&c.agent_for(Agent::Claude, url, af).unwrap())
+        };
+        // 1
+        let af = claude_agents(ours, Some("corp.test"));
+        assert_eq!(port(&c, gw, &af), Some(1111), "петля — через прокси агента");
+        assert_eq!(port(&c, "https://api.corp.test/v1", &af), None);
+        // 2: тот же файл без agents.json — кэш пересчитан
+        assert_eq!(port(&c, gw, &AgentsFile::default()), None);
+        // 3: пользователь сменил NO_PROXY и no_proxy после включения
+        let edited = text.replace(ours, "127.0.0.1");
+        put(&path, &edited, past(1));
+        assert_eq!(port(&c, gw, &af), None, "своё значение пользователя");
+        // 4: прежнего NO_PROXY не было — окружение посредника
+        put(&path, &text, past(2));
+        let c = cache(&home, kv(&[("NO_PROXY", "x.test")]));
+        let af = claude_agents(ours, None);
+        assert_eq!(port(&c, gw, &af), Some(1111));
+        assert_eq!(port(&c, "https://x.test/v1", &af), None);
+    }
+
+    /// `zam proxy enable` (Codex): прокси без петли в `NO_PROXY` — к посреднику через прокси;
+    /// `*`, IP и подсеть петли — мимо; без прокси — мимо.
+    #[test]
+    fn loopback_via_proxy_cases() {
+        let net = |no: Option<&str>| AgentNet {
+            https: Some("http://p:1".into()),
+            http: None,
+            all: None,
+            no_proxy: no.map(str::to_string),
+        };
+        assert!(loopback_via_proxy(&net(None), 7811));
+        assert!(loopback_via_proxy(&net(Some("localhost")), 7811));
+        for no in ["127.0.0.1", "*", "127.0.0.0/8", "localhost,127.0.0.1:7811"] {
+            assert!(!loopback_via_proxy(&net(Some(no)), 7811), "{no}");
+        }
+        assert!(loopback_via_proxy(&net(Some("127.0.0.1:9")), 7811));
+        assert!(!loopback_via_proxy(&AgentNet::default(), 7811));
     }
 }

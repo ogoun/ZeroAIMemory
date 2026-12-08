@@ -216,7 +216,7 @@ impl Handler for AgentRoutes {
             }
         };
         let url = format!("{base}{rest}");
-        let ua = match self.net.agent_for(agent, &url) {
+        let ua = match self.net.agent_for(agent, &url, &agents) {
             Ok(a) => a,
             // прокси агента не годится — не в обход него (net.rs)
             Err(e) => return deny(out, 502, "agent_proxy", &e.to_string()),

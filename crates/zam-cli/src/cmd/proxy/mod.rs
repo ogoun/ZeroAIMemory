@@ -6,6 +6,8 @@
 //!   маршруты агентов; [`control`] — ключ установки, `run.json`, `/_zam/*`; [`route`] — путь →
 //!   агент и вышестоящий адрес; [`agents_file`] — `agents.json`; [`upstream`] — передача к API
 //!   модели потоком; [`net`] — прокси агентов и `NO_PROXY`; [`log`] — журнал.
+//! - [`agents`] — `zam proxy enable|disable`: адрес посредника в настройках агентов и возврат
+//!   прежних значений (§4.1, §4.2; `zam init --proxy` — тоже через него).
 //! - [`classify`] — сессия, ход и класс запроса; [`tap`] — разбор копии ответа трёх протоколов
 //!   (текст, вызовы, usage, квота); [`decode`] — распаковка копии тела для разбора.
 //! - [`pipeline`] — поток разбора шагов после передачи: [`history`] — дельта истории, [`step`] —
@@ -19,7 +21,10 @@
 //! - Коды выхода `zam proxy serve`: 0 — приём закрыт (`/_zam/drain`) и соединения дообслужены;
 //!   1 — порт занят или не читаются настройки; 4 — посредник уже запущен (`serve.lock`).
 //!   `zam proxy mode` — коды команд сервера; 3 — менять режим только в WebUI (с подсказкой).
+//!   `zam proxy enable|disable`: 1 — агент не найден, файл настроек не читается или не проходит
+//!   проверку (прокси Codex без петли в `NO_PROXY`), `disable` не вернул файл какого-то агента.
 //!   Остальные подкоманды появятся в следующих задачах M9.1, пока — код 6 «ещё не реализовано».
+pub mod agents;
 pub mod agents_file;
 pub mod classify;
 pub mod control;
@@ -42,11 +47,13 @@ pub mod tap;
 pub mod upstream;
 
 use std::net::{Ipv4Addr, SocketAddr};
+use std::path::Path;
 
 use clap::Subcommand;
 
 use super::{Common, home_dir};
 use crate::client::CliError;
+use crate::cmd::hook::Agent;
 
 /// Подкоманды `zam proxy`.
 #[derive(Subcommand, Debug)]
@@ -113,6 +120,18 @@ pub enum AgentArg {
     All,
 }
 
+impl AgentArg {
+    /// Агенты значения.
+    fn agents(self) -> Vec<Agent> {
+        match self {
+            AgentArg::Claude => vec![Agent::Claude],
+            AgentArg::Codex => vec![Agent::Codex],
+            AgentArg::Kimi => vec![Agent::Kimi],
+            AgentArg::All => agents::ALL.to_vec(),
+        }
+    }
+}
+
 /// Выполнить подкоманду `zam proxy`.
 pub fn run(c: ProxyCmd) -> Result<(), CliError> {
     match c {
@@ -125,15 +144,75 @@ pub fn run(c: ProxyCmd) -> Result<(), CliError> {
             mode,
             common,
         } => settings::run_mode(agent, mode, &common),
-        // подкоманды следующих задач M9.1 (9 — enable, disable; 10 — run; 11 — stop, restart,
-        // status)
-        ProxyCmd::Run { .. }
-        | ProxyCmd::Stop
-        | ProxyCmd::Restart
-        | ProxyCmd::Status { .. }
-        | ProxyCmd::Enable { .. }
-        | ProxyCmd::Disable { .. } => Err(CliError::input("ещё не реализовано")),
+        ProxyCmd::Enable { agent } => enable(agent),
+        ProxyCmd::Disable { agent } => disable(agent),
+        // подкоманды следующих задач M9.1 (10 — run; 11 — stop, restart, status)
+        ProxyCmd::Run { .. } | ProxyCmd::Stop | ProxyCmd::Restart | ProxyCmd::Status { .. } => {
+            Err(CliError::input("ещё не реализовано"))
+        }
     }
+}
+
+/// Строки отчёта `agents::enable|disable`: предупреждения — в stderr, прочие — в stdout.
+pub fn print_lines(lines: &[String]) {
+    for l in lines {
+        if l.starts_with(agents::WARN) {
+            eprintln!("{l}");
+        } else {
+            println!("{l}");
+        }
+    }
+}
+
+/// Порт и ключ установки для адресов посредника в настройках агентов: `[proxy] port`
+/// домашнего конфига и `~/.zeroaimemory/proxy/key` (создаётся при первом включении).
+pub fn port_and_key(home: &Path) -> Result<(u16, String), CliError> {
+    let port = crate::locate::home_proxy_port(home).map_err(CliError::config)?;
+    let p = paths::ProxyPaths::new(home);
+    let key = control::ensure_key(&p)
+        .map_err(|e| CliError::config(format!("ключ посредника {}: {e}", p.key().display())))?;
+    Ok((port, key))
+}
+
+/// `zam proxy enable [агент]`: без агента — установленные на машине (`agents::installed`);
+/// названный агент должен быть установлен.
+fn enable(arg: Option<AgentArg>) -> Result<(), CliError> {
+    let home = home_dir();
+    let env = net::process_env();
+    let found = |a: Agent| agents::installed(a, &home, &env);
+    let list: Vec<Agent> = match arg {
+        None => agents::ALL.into_iter().filter(|a| found(*a)).collect(),
+        Some(a) => a.agents(),
+    };
+    if list.is_empty() {
+        return Err(CliError::config(format!(
+            "не найден ни один агент: нет {}, {} и {}",
+            net::agent_dir(Agent::Claude, &home, &env).display(),
+            net::agent_dir(Agent::Codex, &home, &env).display(),
+            agents::settings_path(Agent::Kimi, &home, &env).display()
+        )));
+    }
+    if let Some(a) = list.iter().find(|a| !found(**a)) {
+        let path = match a {
+            Agent::Kimi => agents::settings_path(*a, &home, &env),
+            _ => net::agent_dir(*a, &home, &env),
+        };
+        return Err(CliError::config(format!(
+            "{} не найден: нет {}",
+            agents::title(*a),
+            path.display()
+        )));
+    }
+    let (port, key) = port_and_key(&home)?;
+    print_lines(&agents::enable(&home, &list, port, &key)?);
+    Ok(())
+}
+
+/// `zam proxy disable [агент]`: без агента — все.
+fn disable(arg: Option<AgentArg>) -> Result<(), CliError> {
+    let list = arg.map_or_else(|| agents::ALL.to_vec(), AgentArg::agents);
+    print_lines(&agents::disable(&home_dir(), &list, None)?);
+    Ok(())
 }
 
 /// `zam proxy serve`: порт — флаг или `[proxy] port`, приём только на `127.0.0.1`.

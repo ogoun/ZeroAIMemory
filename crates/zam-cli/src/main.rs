@@ -447,6 +447,10 @@ enum Cmd {
         /// CLI, OpenCode) и не выключать её в проекте
         #[arg(long)]
         keep_agent_memory: bool,
+        /// Посредник памяти: on — направить подключаемых агентов через него (zam proxy enable),
+        /// off — не включать; без флага — умолчание администратора сервера
+        #[arg(long, value_enum)]
+        proxy: Option<cmd::init::OnOff>,
     },
     /// Встроенная память агентов проекта: перенос записей в ZeroAIMemory, состояние
     AgentMemory {
@@ -2590,6 +2594,7 @@ fn dispatch(c: Cmd) -> Result<(), CliError> {
             exclude_local,
             compact,
             keep_agent_memory,
+            proxy,
         } => cmd::init::run(cmd::init::Opts {
             name,
             id,
@@ -2605,6 +2610,7 @@ fn dispatch(c: Cmd) -> Result<(), CliError> {
             exclude_local,
             compact,
             keep_agent_memory,
+            proxy,
         }),
         Cmd::AgentMemory { cmd } => match cmd {
             AgentMemoryCmd::Import {

@@ -6,7 +6,8 @@
 //! - [`hex16`] — имя файла сессии в `reg/`, `sessions/`, `spool/`: первые 16 hex-символов
 //!   `blake3("<агент>:<id сессии>")`.
 //! - [`try_lock_file`] — исключительная блокировка файла без ожидания (`File::try_lock`, как
-//!   `update.lock`): `serve.lock` здесь, `run.lock` — у надзирателя (задача 10).
+//!   `update.lock`): `serve.lock` здесь, `run.lock` — у надзирателя (задача 10), `agents.lock`
+//!   — у `zam proxy enable|disable` (`super::agents`).
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
@@ -32,6 +33,11 @@ impl ProxyPaths {
     /// Включённые агенты и прежние значения их настроек.
     pub fn agents(&self) -> PathBuf {
         self.root.join("agents.json")
+    }
+
+    /// Блокировка правки `agents.json` и настроек агентов (`zam proxy enable|disable`).
+    pub fn agents_lock(&self) -> PathBuf {
+        self.root.join("agents.lock")
     }
 
     /// pid надзирателя и `serve`, порт, версия, время запуска.
@@ -149,6 +155,7 @@ mod tests {
         for (got, name) in [
             (p.key(), "key"),
             (p.agents(), "agents.json"),
+            (p.agents_lock(), "agents.lock"),
             (p.run_json(), "run.json"),
             (p.run_lock(), "run.lock"),
             (p.serve_lock(), "serve.lock"),

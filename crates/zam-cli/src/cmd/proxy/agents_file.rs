@@ -1,7 +1,11 @@
 //! `~/.zeroaimemory/proxy/agents.json` (M9.1 §4.1, §7.1, §10.3): включённые агенты, прежние
-//! значения изменённых ключей их настроек, вышестоящие адреса. Здесь — чтение; запись — `zam proxy
-//! enable|disable` (задача 9).
+//! значения изменённых ключей их настроек, вышестоящие адреса. Читают хук, посредник и `zam proxy
+//! enable|disable`; пишут `enable|disable` ([`write_agents`], `super::agents`).
 //!
+//! - [`write_agents`] **[решение контроллера M9.1]**: файл целиком во временный рядом и
+//!   `zam_core::fsx::rename_over`, как у прочих файлов посредника; отметка файла (время, размер)
+//!   после записи обязана смениться — читатели ([`AgentsCache`], хук) перечитывают файл только
+//!   по ней (рецензия задачи 2, M3): та же длина при грубом времени ФС — время сдвигается вперёд.
 //! - [`read_agents`] **[решение исполнителя M9.1]** различает «нет файла» и «сбой»: нет файла —
 //!   `Ok` с пустым [`AgentsFile`] (агенты не включены, маршруты — по умолчанию); файл есть, но
 //!   больше [`AGENTS_MAX`], не читается или не разбирается — [`AgentsError`] с видом сбоя без
@@ -23,18 +27,25 @@
 //!   - Сбой пишется в журнал посредника один раз, пока не сменится его вид; восстановление —
 //!     строкой «agents.json снова читается».
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use serde_json::error::Category;
 
 use super::log::log;
 use super::paths::ProxyPaths;
+use crate::cmd::hook::cache::private_options;
 
 /// Предел читаемого `agents.json`, байт.
 pub const AGENTS_MAX: u64 = 1024 * 1024;
+/// Версия формата, которую пишет [`write_agents`].
+pub const AGENTS_V: u32 = 1;
+/// Сдвиг времени изменения `agents.json` вперёд, когда отметка после записи не сменилась (грубое
+/// время ФС: FAT — 2 с).
+const STAMP_SHIFT: Duration = Duration::from_secs(2);
 
 /// Содержимое `agents.json`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,14 +76,20 @@ pub struct AgentEntry {
     pub upstream: Option<String>,
     /// Kimi Code: хост → базовый адрес (пустой — `https://<хост>`).
     pub kimi_hosts: BTreeMap<String, String>,
-    /// Прежние значения изменённых ключей (`None` — ключа не было).
+    /// Прежние значения изменённых ключей (`None` — ключа не было). Ключи — путь в файле
+    /// настроек: `env.ANTHROPIC_BASE_URL`, `openai_base_url`, `providers."zam-kimi"`.
     pub saved: BTreeMap<String, Option<String>>,
-    /// Значения, которые записал `enable`.
+    /// Значения, которые записал `enable`; у таблиц (Kimi Code) — `sha256:<hex>` их канонического
+    /// вида, а не содержимое: в копии провайдера бывает `api_key`.
     pub ours: BTreeMap<String, String>,
-    /// Хеш файла настроек после правки.
+    /// Хеш файла настроек после правки (sha256, hex).
     pub sha_after: String,
-    /// Резервная копия файла настроек до первого включения.
+    /// Резервная копия файла настроек до первого включения; пусто — побайтного возврата нет
+    /// (файл менялся между включениями, или его не было — [`AgentEntry::created`]).
     pub backup: String,
+    /// Файла настроек до включения не было — его создал `enable` (`disable` без правок
+    /// пользователя удаляет файл).
+    pub created: bool,
 }
 
 impl std::fmt::Debug for AgentEntry {
@@ -90,6 +107,7 @@ impl std::fmt::Debug for AgentEntry {
             .field("ours", &self.ours.keys().collect::<Vec<_>>())
             .field("sha_after", &self.sha_after)
             .field("backup", &self.backup)
+            .field("created", &self.created)
             .finish()
     }
 }
@@ -118,6 +136,42 @@ impl std::error::Error for AgentsError {}
 /// Читают регистрация сессии хуком ([`crate::cmd::hook::proxy`]) и `zam proxy enable|disable`.
 pub fn read_agents(p: &ProxyPaths) -> Result<AgentsFile, AgentsError> {
     load(p).map(Option::unwrap_or_default)
+}
+
+/// Записать `agents.json` (модуль): JSON с отступами во временный файл рядом (на Unix 0600: в
+/// файле адреса пользователя), `zam_core::fsx::rename_over`; каталог создаётся. Отметка файла
+/// после записи совпала с прежней — время изменения сдвигается на [`STAMP_SHIFT`] вперёд от
+/// прежнего **[решение контроллера M9.1]**.
+pub fn write_agents(p: &ProxyPaths, af: &AgentsFile) -> std::io::Result<()> {
+    std::fs::create_dir_all(&p.root)?;
+    let path = p.agents();
+    let before = file_stamp(&path);
+    let mut bytes = serde_json::to_vec_pretty(af).map_err(std::io::Error::other)?;
+    bytes.push(b'\n');
+    let nanos = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    let tmp = p
+        .root
+        .join(format!(".agents.json.{}.{nanos}.tmp", std::process::id()));
+    let written = private_options()
+        .open(&tmp)
+        .and_then(|mut f| f.write_all(&bytes).and_then(|()| f.sync_all()));
+    let replaced = written.and_then(|()| zam_core::fsx::rename_over(&tmp, &path));
+    if replaced.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return replaced;
+    }
+    if let Some(Some((Some(was), len))) = before
+        && file_stamp(&path) == Some(Some((Some(was), len)))
+        && let Some(later) = was.checked_add(STAMP_SHIFT)
+    {
+        std::fs::File::options()
+            .write(true)
+            .open(&path)?
+            .set_modified(later)?;
+    }
+    Ok(())
 }
 
 /// Чтение и разбор `agents.json`: нет файла — `None`.
@@ -371,6 +425,39 @@ mod tests {
         put_at(&p, "[", 1);
         assert!(cache.get(&p).is_err());
         assert!(AgentsCache::default().get(&p).is_err(), "с запуска — сбой");
+    }
+
+    /// Решение контроллера M9.1 (рецензия задачи 2, M3): запись той же длины сразу после прежней
+    /// меняет отметку файла — кэш читает новое содержимое; файл читается обратно тем же; временных
+    /// файлов не остаётся.
+    #[test]
+    fn write_agents_changes_stamp() {
+        let p = ProxyPaths::new(&tmp("proxy-agents-write"));
+        let cache = AgentsCache::default();
+        let with_port = |port: u16| AgentsFile {
+            v: AGENTS_V,
+            port,
+            agents: BTreeMap::new(),
+        };
+        write_agents(&p, &with_port(7811)).unwrap();
+        assert_eq!(cache.get(&p).unwrap().port, 7811);
+        let len = std::fs::metadata(p.agents()).unwrap().len();
+        let stamp = file_stamp(&p.agents());
+        write_agents(&p, &with_port(7812)).unwrap();
+        assert_eq!(
+            std::fs::metadata(p.agents()).unwrap().len(),
+            len,
+            "та же длина"
+        );
+        assert_ne!(file_stamp(&p.agents()), stamp, "отметка сменилась");
+        assert_eq!(cache.get(&p).unwrap().port, 7812);
+        assert_eq!(read_agents(&p).unwrap(), with_port(7812));
+        let left: Vec<_> = std::fs::read_dir(&p.root)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
     }
 
     /// Рецензия задачи 2: нет файла — пустое значение, не сбой (маршруты по умолчанию, журнал

@@ -71,6 +71,16 @@
 //! `.qwen/settings.json`, `.gemini/settings.json`, `opencode.json`) — только у агентов, чей
 //! перенос прошёл без ошибок, и под общим подтверждением файлов агента. Глобальные файлы
 //! пользователя не меняются.
+//!
+//! **Посредник памяти** (M9.1 §4.2, [`OnOff`], [`ProxyInit`]): `--proxy on`, а без флага —
+//! умолчание администратора `proxy.default_enabled` из ответа `GET /agent-setup` — после записи
+//! файлов `zam proxy enable` (`super::proxy::agents::enable`) для подключаемых агентов,
+//! установленных на машине (`--agent both` — Claude Code и Codex), под общим подтверждением
+//! файлов агента (файлы настроек агента — в списке вопроса); `--proxy off` — не включать, уже
+//! включённое не выключается (настройка агента общая для всех проектов). Строка итога
+//! «Посредник памяти: включён | не включён (умолчание сервера) | уже включён». Сбой включения
+//! с `--proxy on` — код 1 после итога, без флага — предупреждение **[решение исполнителя
+//! M9.1]**.
 // порог сжатия контекста агента (`--compact`, M8.5 §3 п. 2)
 pub mod compact;
 // хуки Kimi Code — ещё и автоподъём их сроков хуком `session-start` (M8.9 T12, `hook::raise`)
@@ -100,6 +110,15 @@ use crate::client::{CliError, Client, read_json};
 use crate::locate::{self, Flags, Source};
 use crate::target::{self, Solution};
 use ojson::J;
+
+/// `--proxy on|off` (M9.1 §4.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum OnOff {
+    /// Направить агентов через посредник памяти
+    On,
+    /// Не включать (уже включённое не выключается)
+    Off,
+}
 
 /// Куда записать блок инструкции Claude Code (M7.6 §9.5 п. 1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -147,6 +166,112 @@ impl InitAgent {
             InitAgent::Kimi => Some("Kimi Code"),
         }
     }
+
+    /// Агенты посредника памяти (M9.1 §4.2): `both` — Claude Code и Codex.
+    fn proxy_agents(self) -> Vec<hook::Agent> {
+        match self {
+            InitAgent::Claude => vec![hook::Agent::Claude],
+            InitAgent::Codex => vec![hook::Agent::Codex],
+            InitAgent::Both => vec![hook::Agent::Claude, hook::Agent::Codex],
+            InitAgent::Kimi => vec![hook::Agent::Kimi],
+        }
+    }
+}
+
+/// Посредник памяти при подключении проекта (M9.1 §4.2): что включать и строка итога.
+struct ProxyInit {
+    /// `--proxy`.
+    flag: Option<OnOff>,
+    /// Включать: флаг или умолчание администратора.
+    on: bool,
+    /// Агенты подключения, установленные на машине и ещё не направленные через посредник.
+    todo: Vec<hook::Agent>,
+    /// Агенты подключения, которых на машине нет (`proxy::agents::installed`).
+    missing: Vec<hook::Agent>,
+    /// Все установленные агенты подключения уже направлены через посредник.
+    already: bool,
+}
+
+impl ProxyInit {
+    /// Состояние по `agents.json` и каталогам агентов под `home`; `default_on` —
+    /// `proxy.default_enabled` сервера.
+    fn new(home: &Path, agent: InitAgent, flag: Option<OnOff>, default_on: bool) -> ProxyInit {
+        use super::proxy::{agents, agents_file, net, paths};
+        let env = net::process_env();
+        let af = agents_file::read_agents(&paths::ProxyPaths::new(home)).unwrap_or_default();
+        let (found, missing): (Vec<_>, Vec<_>) = agent
+            .proxy_agents()
+            .into_iter()
+            .partition(|a| agents::installed(*a, home, &env));
+        let todo: Vec<_> = found
+            .iter()
+            .copied()
+            .filter(|a| !af.agents.get(a.name()).is_some_and(|e| e.enabled))
+            .collect();
+        ProxyInit {
+            flag,
+            on: flag.map_or(default_on, |f| f == OnOff::On),
+            already: !found.is_empty() && todo.is_empty(),
+            todo,
+            missing,
+        }
+    }
+
+    /// Файлы настроек агентов, которые изменит включение (для вопроса).
+    fn files(&self, home: &Path) -> Vec<PathBuf> {
+        if !self.on || self.already {
+            return Vec::new();
+        }
+        let env = super::proxy::net::process_env();
+        self.todo
+            .iter()
+            .map(|a| super::proxy::agents::settings_path(*a, home, &env))
+            .collect()
+    }
+
+    /// Включить (с согласием `agent_ok` на файлы агента): строки отчёта, состояние для строки
+    /// итога и ошибка включения с `--proxy on` (без флага сбой — предупреждение).
+    fn apply(&self, home: &Path, agent_ok: bool) -> (Vec<String>, &'static str, Option<CliError>) {
+        use super::proxy::{agents, port_and_key};
+        if self.already {
+            return (Vec::new(), "уже включён", None);
+        }
+        if !self.on {
+            let why = match self.flag {
+                Some(OnOff::Off) => "не включён",
+                _ => "не включён (умолчание сервера)",
+            };
+            return (Vec::new(), why, None);
+        }
+        let mut lines: Vec<String> = self
+            .missing
+            .iter()
+            .map(|a| format!("{}: не найден на машине — не включён", agents::title(*a)))
+            .collect();
+        if self.todo.is_empty() {
+            return (lines, "не включён", None);
+        }
+        if !agent_ok {
+            return (lines, "не включён — повторите с --yes", None);
+        }
+        match port_and_key(home)
+            .and_then(|(port, key)| agents::enable(home, &self.todo, port, &key))
+        {
+            Ok(mut l) => {
+                lines.append(&mut l);
+                (lines, "включён", None)
+            }
+            Err(e) if self.flag == Some(OnOff::On) => (lines, "не включён", Some(e)),
+            Err(e) => {
+                lines.push(format!(
+                    "{}посредник памяти не включён: {}",
+                    agents::WARN,
+                    e.msg
+                ));
+                (lines, "не включён", None)
+            }
+        }
+    }
 }
 
 pub struct Opts {
@@ -169,6 +294,8 @@ pub struct Opts {
     pub compact: Option<compact::Compact>,
     /// Не переносить и не выключать встроенную память агентов (M8.7 §7.2).
     pub keep_agent_memory: bool,
+    /// Посредник памяти (M9.1 §4.2); `None` — умолчание администратора из `/agent-setup`.
+    pub proxy: Option<OnOff>,
 }
 
 impl InitAgent {
@@ -1104,6 +1231,12 @@ pub fn run(o: Opts) -> Result<(), CliError> {
     // подтверждением файлов агента; сами перенос и выключение — после записи хуков
     let memory = (!o.keep_agent_memory).then(|| memory::Plan::new(&root, &home, o.agent));
     let memory_files: Vec<&str> = memory.as_ref().map_or(Vec::new(), |m| m.files());
+    // посредник памяти (M9.1 §4.2): флаг или умолчание администратора из `/agent-setup`
+    let proxy_default = setups
+        .iter()
+        .any(|(_, _, v)| v["proxy"]["default_enabled"].as_bool() == Some(true));
+    let proxy_init = ProxyInit::new(&home, o.agent, o.proxy, proxy_default);
+    let proxy_files = proxy_init.files(&home);
     // файлы подключения в info/exclude (M7.6 §9.5 п. 2): только чтение git, до любой записи
     let local_ex = o.exclude_local.then(|| {
         let skip = (block_local || url_to == UrlTo::Local).then_some(LOCAL_MD);
@@ -1191,8 +1324,12 @@ pub fn run(o: Opts) -> Result<(), CliError> {
     let pending = reg.status().as_u16() == 202;
 
     // 4. подтверждение для файлов агента
-    let agent_ok =
-        (agent_plan.is_empty() && kimi_write.is_none() && memory_files.is_empty()) || o.yes || {
+    let agent_ok = (agent_plan.is_empty()
+        && kimi_write.is_none()
+        && memory_files.is_empty()
+        && proxy_files.is_empty())
+        || o.yes
+        || {
             println!("Будут изменены файлы агента (чужие хуки и серверы сохраняются):");
             for p in &agent_plan {
                 println!("  {}", rel(&root, &p.path));
@@ -1207,6 +1344,13 @@ pub fn run(o: Opts) -> Result<(), CliError> {
                 for l in m.ask_lines() {
                     println!("  {l}");
                 }
+            }
+            for f in &proxy_files {
+                println!(
+                    "  {} (адрес API модели — посредник памяти zam; файл общий для всех проектов \
+                     пользователя)",
+                    f.display()
+                );
             }
             ask("Записать?")
         };
@@ -1313,6 +1457,9 @@ pub fn run(o: Opts) -> Result<(), CliError> {
     if let Some(m) = &memory_out {
         report.extend(m.files.iter().cloned());
     }
+    // посредник памяти (M9.1 §4.2): после файлов проекта и хуков Kimi (их `config.toml` он правит
+    // следом)
+    let (proxy_lines, proxy_state, proxy_err) = proxy_init.apply(&home, agent_ok);
 
     // итог
     println!("Решение: {} ({})", sol.name, sol.id);
@@ -1455,6 +1602,11 @@ pub fn run(o: Opts) -> Result<(), CliError> {
         for w in &m.warnings {
             eprintln!("предупреждение: {w}");
         }
+    }
+    super::proxy::print_lines(&proxy_lines);
+    println!("Посредник памяти: {proxy_state}");
+    if let Some(e) = proxy_err {
+        return Err(e);
     }
     Ok(())
 }

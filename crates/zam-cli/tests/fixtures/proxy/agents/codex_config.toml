@@ -1,0 +1,13 @@
+# Codex — настройки пользователя (форма для тестов zam proxy enable, значения вымышленные)
+model = "gpt-codex-example"
+model_reasoning_effort = "high" # своё усилие
+
+[projects."/home/user/work/app"]
+trust_level = "trusted"
+
+[mcp_servers.docs]
+command = "docs-mcp"
+args = ["--stdio"]
+
+[tui]
+notifications = true

@@ -96,6 +96,9 @@ fn clean_env(mut c: Command) -> Command {
     for k in zam_core::AGENT_MEMORY_ENV_VARS {
         c.env_remove(k);
     }
+    // исполняемый `codex` для `zam proxy enable` (M9.1, решение контроллера): снимается явно, не
+    // только как `ZAM_*` выше; тесты ставят заглушку сами
+    c.env_remove("ZAM_CODEX_BIN");
     // потолок поиска — после очистки `ZAM_*`: иначе из каталогов тестов `zam` находит
     // `CLAUDE.md` и `.zeroaimemory/` репозитория, подключённого к памяти (обкатка M6.5)
     c.env(zam_core::CEILING_ENV, ceilings());
