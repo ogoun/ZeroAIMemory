@@ -8,7 +8,12 @@
   // новым запросом) — окно-подтверждение `danger`, фокус на «Отмена». M7.7 (задача 6б, решения
   // 205–207): режим — простыми словами («запись» / «только чтение»); у одобренного — смена режима
   // («Сделать «только чтение»» / «Разрешить запись» со строкой последствий) окном-подтверждением
-  // `cautious` (обратимо, но права другого человека — фокус на «Отмена»).
+  // `cautious` (обратимо, но права другого человека — фокус на «Отмена»). M9.1 (§6.3, признак
+  // `memory_proxy`): у решения — «Контекст агентов», свой выбор режима контекста посредника памяти
+  // (`ProxyModes`, ленивый чанк) в своей открытой строке; без признака кнопки нет и запросов нет.
+  // Подпись кнопки не меняется при раскрытии (состояние — `aria-expanded`)
+  // **[решение исполнителя M9.1]**: две раскрытые строки не дают двух кнопок «Скрыть».
+  import LazyFail from '../components/LazyFail.svelte';
   import Prompt, { type Ask } from '../components/Prompt.svelte';
   import {
     ApiError,
@@ -23,6 +28,7 @@
     type AccessEntry,
     type SolutionItem,
   } from '../lib/api';
+  import { hasFeature } from '../lib/features.svelte';
   import { focusSoon } from '../lib/focus';
   import { fmtTime } from '../lib/journals';
 
@@ -48,6 +54,8 @@
   /** Ошибка загрузки или действия — у строки решения. */
   let rowErrors = $state<Record<string, string>>({});
   let open = $state<string | null>(null);
+  /** Решение с раскрытым «Контекстом агентов» (M9.1). */
+  let ctxOpen = $state<string | null>(null);
   let error = $state('');
   let loading = $state(false);
   let ask = $state<Ask | null>(null);
@@ -249,9 +257,16 @@
               {#if pendingOf(guid)}<span class="badge">{pendingOf(guid)}</span>{:else}<span class="muted">—</span>{/if}
             </td>
             <td>
-              <button type="button" onclick={() => (open = open === guid ? null : guid)} aria-expanded={open === guid}>
-                {open === guid ? 'Скрыть' : 'Доступ'}
-              </button>
+              <div class="row">
+                <button type="button" onclick={() => (open = open === guid ? null : guid)} aria-expanded={open === guid}>
+                  {open === guid ? 'Скрыть' : 'Доступ'}
+                </button>
+                {#if hasFeature('memory_proxy')}
+                  <button type="button" onclick={() => (ctxOpen = ctxOpen === guid ? null : guid)} aria-expanded={ctxOpen === guid}>
+                    Контекст агентов
+                  </button>
+                {/if}
+              </div>
             </td>
           </tr>
           {#if open === guid}
@@ -293,6 +308,22 @@
               </td>
             </tr>
           {/if}
+          {#if ctxOpen === guid}
+            <tr data-proxy-of={guid}>
+              <td colspan="5">
+                <section aria-label="Контекст агентов {s.name}">
+                  <h3 class="ctx-h">Контекст агентов</h3>
+                  {#await import('../components/ProxyModes.svelte')}
+                    <p class="muted">Загрузка…</p>
+                  {:then { default: ProxyModes }}
+                    <ProxyModes {guid} {onexpired} />
+                  {:catch e}
+                    <LazyFail error={e} label="Контекст агентов не загрузился" />
+                  {/await}
+                </section>
+              </td>
+            </tr>
+          {/if}
         {/each}
       </tbody>
     </table>
@@ -320,6 +351,10 @@
   }
   .acts {
     gap: 4px;
+  }
+  .ctx-h {
+    margin: 0 0 4px;
+    font-size: 14px;
   }
   /* подпись кнопки — одной строкой («Сделать «только чтение»», «Одобрить только чтение»): узкая
      ширина — прокрутка таблицы в обёртке, а не кнопка в две строки */

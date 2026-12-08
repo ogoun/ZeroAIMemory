@@ -5,6 +5,10 @@
   // Изменения записываются в аудит (settings.update). M8.10 §17.5 (признак
   // `preprocess_server_default`): флажок «Справка локальной модели у пользователей по умолчанию»
   // (`preprocess.default_enabled`) — действует у тех, кто не выбрал сам; без признака его нет.
+  // M9.1 §6.1, §6.3 (признак `memory_proxy`): флажок «Посредник памяти: включать при подключении
+  // проекта» (`proxy.default_enabled`) — умолчание `zam init` без `--proxy`; без признака его нет.
+  // Признак — тем же запросом `/health`, что и у справки (без второго запроса)
+  // **[решение исполнителя M9.1]**.
   //
   // M7.3 (спецификация §6.14, правила А и Д): шаблон — поле на виду, правится на месте; набранное
   // (в поле и в черновиках других агентов и языков) — в стеке проверок ухода: уход по адресу
@@ -22,6 +26,7 @@
     saveTemplate,
     setAgentWrite,
     setPreprocessDefault,
+    setProxyDefault,
     serverFeatures,
     type TemplateAgent,
     type Lang,
@@ -39,6 +44,9 @@
   /** Сервер с умолчанием справки локальной модели (`preprocess_server_default`, M8.10 §17.5). */
   let preServerOk = $state(false);
   let preSaved = $state('');
+  /** Сервер с посредником памяти (`memory_proxy`, M9.1 §6.1). */
+  let proxyOk = $state(false);
+  let proxySaved = $state('');
 
   function fail(e: unknown) {
     if (e instanceof ApiError && e.status === 401) return onexpired();
@@ -80,6 +88,24 @@
       preSaved = on
         ? 'Справка локальной модели по умолчанию включена.'
         : 'Справка локальной модели по умолчанию выключена.';
+    } catch (err) {
+      fail(err);
+      await load();
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function toggleProxyDefault(e: Event) {
+    const on = (e.currentTarget as HTMLInputElement).checked;
+    busy = true;
+    error = '';
+    proxySaved = '';
+    try {
+      settings = await setProxyDefault(on);
+      proxySaved = on
+        ? 'Посредник памяти включается при подключении проекта.'
+        : 'Посредник памяти не включается при подключении проекта.';
     } catch (err) {
       fail(err);
       await load();
@@ -213,8 +239,14 @@
 
   load();
   serverFeatures().then(
-    (f) => (preServerOk = f.includes('preprocess_server_default')),
-    () => (preServerOk = false),
+    (f) => {
+      preServerOk = f.includes('preprocess_server_default');
+      proxyOk = f.includes('memory_proxy');
+    },
+    () => {
+      preServerOk = false;
+      proxyOk = false;
+    },
   );
 </script>
 
@@ -252,6 +284,27 @@
         </span>
       </label>
       {#if preSaved}<p class="muted" role="status">{preSaved}</p>{/if}
+    {/if}
+    {#if proxyOk && settings.proxy}
+      <label class="opt pre-default">
+        <input
+          type="checkbox"
+          checked={settings.proxy.default_enabled}
+          disabled={busy}
+          aria-describedby="proxy-default-note"
+          onchange={toggleProxyDefault}
+        />
+        <span>
+          <strong>Посредник памяти: включать при подключении проекта</strong>
+          <code>proxy.default_enabled</code>
+          <span class="muted small" id="proxy-default-note" data-testid="proxy-default-note">
+            Действует у <code>zam init</code> без <code>--proxy</code>: подключение проекта включает посредник памяти
+            для подключаемых агентов на машине пользователя. Явный выбор — <code>zam init --proxy on</code> или
+            <code>off</code>; выключить — <code>zam proxy disable</code>.
+          </span>
+        </span>
+      </label>
+      {#if proxySaved}<p class="muted" role="status">{proxySaved}</p>{/if}
     {/if}
   {:else if !error}
     <p class="muted">Загрузка…</p>
