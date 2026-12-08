@@ -139,6 +139,12 @@ show` — с M7.3 (сервер `0.0.16-m7.3` и новее), `zam check probes 
 `systemMessage` без контекста модели, у Codex и Kimi Code — только строка в `hooks.log`, и
 заметка остаётся отложенной (её покажет команда человека в терминале); сессия Codex и Kimi Code,
 уже отмеченная контрольной группой, отложенную заметку не берёт вовсе.
+Включённый Claude Code при первой регистрации сессии у посредника (`session-start`, а если он не
+дошёл до сервера — первый `prompt`) смотрит `env.ANTHROPIC_BASE_URL` в `.claude/settings.local.json`
+(сильнее) и `.claude/settings.json` проекта (корень и `CLAUDE_PROJECT_DIR`): адрес непустой и не
+адрес посредника — строка `посредник памяти: проект задаёт свой ANTHROPIC_BASE_URL в <файл> —
+сессии Claude Code идут мимо посредника` в `hooks.log`, без адреса, один раз на сессию; нет файла,
+ключа или JSON не разбирается — ничего.
 Сроки хуков (M8.9): `session-start` сам поднимает сроки своих записей `zam hook …` ниже нужного
 клиенту в файлах, которые правит `zam init` (`.claude/settings.json` проекта и
 `CLAUDE_PROJECT_DIR`, `.codex/hooks.json` проекта, `~/.kimi-code/config.toml`) — на каждом старте,

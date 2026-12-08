@@ -842,8 +842,10 @@ fn pin_path(env: &Env, session: &str) -> PathBuf {
         .join(format!("{PIN_PREFIX}{}.json", session_file_part(session)))
 }
 
-/// Каталоги проекта Claude Code: `CLAUDE_PROJECT_DIR` (задан агентом) и корень проекта.
-fn project_dirs(env: &Env) -> impl Iterator<Item = PathBuf> {
+/// Каталоги проекта Claude Code: `CLAUDE_PROJECT_DIR` (задан агентом) и корень проекта. Их же
+/// смотрит хук `session-start` в поисках своего `ANTHROPIC_BASE_URL` проекта
+/// ([`super::proxy`], M9.1 §4.1).
+pub(super) fn project_dirs(env: &Env) -> impl Iterator<Item = PathBuf> {
     std::env::var_os("CLAUDE_PROJECT_DIR")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
@@ -886,7 +888,7 @@ fn files(env: &Env) -> Vec<PathBuf> {
 
 /// Текст файла не больше [`FILE_MAX`] как есть (с BOM — его сохранит автоподъём); нет файла или
 /// не читается — `None`.
-fn read_raw(path: &Path) -> Option<String> {
+pub(super) fn read_raw(path: &Path) -> Option<String> {
     let m = std::fs::metadata(path).ok()?;
     if !m.is_file() || m.len() > FILE_MAX {
         return None;
@@ -895,7 +897,7 @@ fn read_raw(path: &Path) -> Option<String> {
 }
 
 /// Текст без BOM.
-fn strip_bom(text: &str) -> &str {
+pub(super) fn strip_bom(text: &str) -> &str {
     text.strip_prefix('\u{feff}').unwrap_or(text)
 }
 

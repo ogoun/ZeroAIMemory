@@ -616,7 +616,9 @@ printf '%s' "$PASS" | zam vault set db-prod --type password --secret-stdin
 в этих настройках (`ANTHROPIC_BASE_URL`, `openai_base_url`) посредник сохраняет и ходит дальше по
 нему; к API модели он идёт через прокси того же агента. Перед первой правкой рядом с файлом
 ложится копия `<файл>.zam-proxy.bak`, прежние значения ключей — в
-`~/.zeroaimemory/proxy/agents.json`.
+`~/.zeroaimemory/proxy/agents.json`. Если проект задаёт свой `ANTHROPIC_BASE_URL` в
+`.claude/settings.json` или `.claude/settings.local.json`, сессии Claude Code в нём идут мимо
+посредника — хук пишет об этом строку в `.zeroaimemory/logs/hooks.log` проекта.
 
 `zam proxy disable` возвращает настройки: файл, который вы не меняли после включения, — побайтно из
 копии; изменённый — по ключам, а ключ, который вы поменяли сами, не трогает и предупреждает.

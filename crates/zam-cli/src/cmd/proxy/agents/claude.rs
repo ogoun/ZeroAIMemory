@@ -37,7 +37,7 @@ use crate::cmd::init::merge::{MergeError, json_text};
 use crate::cmd::init::ojson::J;
 
 /// Адрес API модели.
-const BASE_URL: &str = "ANTHROPIC_BASE_URL";
+pub const BASE_URL: &str = "ANTHROPIC_BASE_URL";
 /// Заголовки-подсказки шлюза.
 const HINT: &str = "CLAUDE_CODE_GATEWAY_HINT_HEADERS";
 /// Ключи исключений прокси (порядок записи новых).
@@ -46,6 +46,17 @@ const NO_PROXY_KEYS: [&str; 2] = ["no_proxy", "NO_PROXY"];
 /// Ключ `saved`/`ours` переменной `name` объекта `env`.
 fn env_key(name: &str) -> String {
     format!("env.{name}")
+}
+
+/// Адрес `v` ведёт на посредник по записи Claude Code `e` в `agents.json`: это наш
+/// `ANTHROPIC_BASE_URL` (`ours`), а без него — любой адрес посредника ([`is_loop_url`]); пробелы
+/// по краям и `/` в конце не в счёт (хук `session-start`: свой адрес проекта, M9.1 §4.1).
+pub fn leads_here(e: &AgentEntry, v: &str) -> bool {
+    let norm = |s: &str| s.trim().trim_end_matches('/').to_string();
+    match e.ours.get(&env_key(BASE_URL)) {
+        Some(ours) => norm(v) == norm(ours),
+        None => is_loop_url(v),
+    }
 }
 
 /// Строковое значение `name` объекта `env` (не строка — как нет).

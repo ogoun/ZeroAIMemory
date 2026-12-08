@@ -4,7 +4,8 @@
 //!   (решение, режимы `hooks.proxy.modes` ответа, сервер, признак контрольной группы), только
 //!   если Codex включён в `agents.json`; `prompt` дописывает регистрацию, если её нет. Прирост
 //!   холодного старта — замер `registration_cold_start` при живом надзирателе (тест держит
-//!   `run.lock`).
+//!   `run.lock`). Claude Code: свой `ANTHROPIC_BASE_URL` проекта — строка в `hooks.log` при
+//!   первой регистрации сессии (§4.1).
 //! - Release-сборка `zam` тестовых подмен не читает (ловушка i:01M9B4J4VCEEYA2K7ENREM9Q12): тесты
 //!   хука с включённым Codex без удержания `run.lock` в release пропускаются (`ignore`) — хук
 //!   запустил бы настоящего надзирателя на порту 7811; страховка — уборка надзирателя и `serve` в
@@ -145,17 +146,22 @@ impl Sandbox {
         std::fs::write(d.join(".env"), text).unwrap();
     }
 
-    /// Регистрация сессии `session` в `reg/` (нет — `None`).
+    /// Регистрация сессии `session` Codex в `reg/` (нет — `None`).
     fn reg(&self, session: &str) -> Option<Value> {
+        self.reg_of("codex", session)
+    }
+
+    /// Регистрация сессии `session` агента `agent` (`claude-code`, `codex`) в `reg/`.
+    fn reg_of(&self, agent: &str, session: &str) -> Option<Value> {
         let path = proxy_dir(&self.home)
             .join("reg")
-            .join(format!("{}.json", hex16("codex", session)));
+            .join(format!("{}.json", hex16(agent, session)));
         let text = std::fs::read_to_string(path).ok()?;
         Some(serde_json::from_str(&text).unwrap())
     }
 
-    /// Команда `zam hook <kind> --agent codex` с событием `ev` к серверу `url`.
-    fn hook_cmd(&self, url: &str, kind: &str, ev: &Value) -> assert_cmd::Command {
+    /// Команда `zam hook <kind> --agent <agent>` (`claude`, `codex`) с событием `ev` к `url`.
+    fn hook_cmd_as(&self, agent: &str, url: &str, kind: &str, ev: &Value) -> assert_cmd::Command {
         let mut c = common::zam_cmd();
         c.env("ZAM_URL", url)
             .env("ZAM_TOKEN", TOKEN)
@@ -164,14 +170,25 @@ impl Sandbox {
             .env(zam_core::KIMI_HOME_ENV, self.home.join("kimi-home"))
             .env(ROOMY.0, ROOMY.1)
             .current_dir(&self.repo)
-            .args(["hook", kind, "--agent", "codex"])
+            .args(["hook", kind, "--agent", agent])
             .write_stdin(ev.to_string().into_bytes());
         c
     }
 
-    /// `zam hook <kind>` с замером; код 0.
+    /// `zam hook <kind>` Codex с замером; код 0.
     fn hook(&self, url: &str, kind: &str, ev: &Value) -> (Output, common::HookTimes) {
-        let (o, t) = common::hook_timed(self.hook_cmd(url, kind, ev), kind);
+        self.hook_as("codex", url, kind, ev)
+    }
+
+    /// `zam hook <kind> --agent <agent>` с замером; код 0.
+    fn hook_as(
+        &self,
+        agent: &str,
+        url: &str,
+        kind: &str,
+        ev: &Value,
+    ) -> (Output, common::HookTimes) {
+        let (o, t) = common::hook_timed(self.hook_cmd_as(agent, url, kind, ev), kind);
         assert_eq!(
             o.status.code(),
             Some(0),
@@ -474,6 +491,95 @@ fn hook_skips_when_not_enabled() {
     std::fs::remove_file(s.repo.join(".zeroaimemory/solution.toml")).unwrap();
     start("sess-off-4");
     assert!(s.reg("sess-off-4").is_none());
+}
+
+/// §4.1 (решение контроллера M9.1 i:01M9B5DQ71EPKADBGVHSW6BCAN): Claude Code включён, проект
+/// задаёт свой `ANTHROPIC_BASE_URL` в `.claude/settings.local.json` — первая регистрация сессии
+/// пишет в `hooks.log` одну строку без адреса; повторный старт той же сессии и запрос её не
+/// повторяют. Без ключа, с адресом посредника (`settings.local.json` сильнее `settings.json`) и с
+/// битым JSON — строки нет; сессия регистрируется всегда.
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: нет подмен ZAM_TEST_* — настоящий надзиратель или HKCU (см. шапку файла)"
+)]
+fn claude_project_base_url_logged() {
+    let _g = serial();
+    let s = Sandbox::new("claude-base-url");
+    let ours = format!("http://127.0.0.1:7811/k/{}/claude", "5a".repeat(16));
+    write_agents(
+        &s.home,
+        &json!({"v": 1, "port": 7811, "agents": {"claude-code": {
+            "enabled": true, "ours": {"env.ANTHROPIC_BASE_URL": ours}}}}),
+    );
+    let (url, _) = common::stub(200, START_BODY, Duration::ZERO);
+    let gw = "https://gw.example.test";
+    let line = "проект задаёт свой ANTHROPIC_BASE_URL";
+    let count = || s.hooks_log().matches(line).count();
+    let put = |name: &str, text: &str| {
+        let dir = s.repo.join(".claude");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(name), text).unwrap();
+    };
+    let start = |sess: &str, source: &str| {
+        let ev = s.ev("SessionStart", sess, json!({"source": source}));
+        s.hook_as("claude", &url, "session-start", &ev);
+        assert!(
+            s.reg_of("claude-code", sess).is_some(),
+            "нет регистрации {sess}:\n{}",
+            s.hooks_log()
+        );
+    };
+
+    // свой адрес — одна строка, без адреса; повтор старта той же сессии и запрос — без повтора
+    put(
+        "settings.local.json",
+        &json!({"env": {"ANTHROPIC_BASE_URL": gw}}).to_string(),
+    );
+    start("sess-cbu-1", "startup");
+    let log = s.hooks_log();
+    assert_eq!(count(), 1, "{log}");
+    let l = log.lines().find(|l| l.contains(line)).unwrap();
+    assert!(l.contains(".claude/settings.local.json"), "{l}");
+    assert!(l.contains("мимо посредника"), "{l}");
+    assert!(
+        !log.contains("gw.example.test"),
+        "адреса в журнале нет: {log}"
+    );
+    start("sess-cbu-1", "compact");
+    let prompt = s.ev(
+        "UserPromptSubmit",
+        "sess-cbu-1",
+        json!({"prompt": "вопрос"}),
+    );
+    s.hook_as("claude", &url, "prompt", &prompt);
+    assert_eq!(count(), 1, "{}", s.hooks_log());
+
+    // без ключа — строки нет
+    put(
+        "settings.local.json",
+        &json!({"env": {"DISABLE_TELEMETRY": "1"}}).to_string(),
+    );
+    start("sess-cbu-2", "startup");
+    assert_eq!(count(), 1, "{}", s.hooks_log());
+
+    // ключ ведёт на посредник: `settings.local.json` сильнее чужого адреса в `settings.json`
+    put(
+        "settings.local.json",
+        &json!({"env": {"ANTHROPIC_BASE_URL": format!("{ours}/")}}).to_string(),
+    );
+    put(
+        "settings.json",
+        &json!({"env": {"ANTHROPIC_BASE_URL": gw}}).to_string(),
+    );
+    start("sess-cbu-3", "startup");
+    assert_eq!(count(), 1, "{}", s.hooks_log());
+
+    // битый JSON и нет второго файла — молча
+    put("settings.local.json", "{\"env\": {битый");
+    std::fs::remove_file(s.repo.join(".claude/settings.json")).unwrap();
+    start("sess-cbu-4", "startup");
+    assert_eq!(count(), 1, "{}", s.hooks_log());
 }
 
 /// Пар «без `agents.json`, затем с регистрацией» в попытке замера `registration_cold_start`.
