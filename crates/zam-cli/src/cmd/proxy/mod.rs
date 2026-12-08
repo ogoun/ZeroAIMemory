@@ -243,7 +243,7 @@ pub fn emergency_note(home: &Path) -> Option<String> {
     if !supervise::run_allowed() || !paths::ProxyPaths::new(home).failed().exists() {
         return None;
     }
-    supervise::handle_failed(home).map(|r| supervise::failed_note(&r))
+    supervise::handle_failed(home, agents::files::LOCK_WAIT).map(|r| supervise::failed_note(&r))
 }
 
 /// После замены файла `zam update` (§9.5): работающий посредник закрывает приём, надзиратель

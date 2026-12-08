@@ -32,12 +32,16 @@
 //!   попадает.
 //! - **Аварийный возврат** ([`handle_failed`], §9.4): `failed.json` переименовывается в
 //!   `failed.handled.json` (кто переименовал — тот и возвращает: два хука сразу не сообщат
-//!   дважды **[решение исполнителя M9.1]**), агенты — на прямой путь (`agents::disable` под
-//!   `agents.lock`, решение контроллера M9.1), автозапуск снимается.
+//!   дважды **[решение исполнителя M9.1]**), агенты — на прямой путь (`agents::disable_locked`
+//!   под `agents.lock`, решение контроллера M9.1), автозапуск снимается. Хук ждёт `agents.lock`
+//!   не дольше [`HOOK_LOCK_WAIT`] (200 мс), команда — до 10 с; не взят — `failed.json` не
+//!   тронут, возврат повторит следующий хук или команда (решение контроллера M9.1).
 //! - **Включение** ([`bring_up`], решение контроллера M9.1): автозапуск ([`super::autostart`]) и
 //!   надзиратель — отсоединённо ([`start_detached`]; служба systemd уже запущена `enable --now` —
 //!   без второго **[решение исполнителя M9.1]**), до [`START_WAIT`] (2 с) ожидания
 //!   `/_zam/health`; не поднялся — предупреждение, агенты остаются включёнными (поднимут хуки).
+//!   Отсоединённый надзиратель на Windows выходит из job object агента
+//!   (`CREATE_BREAKAWAY_FROM_JOB`; job не разрешает — запуск без флага, решение контроллера M9.1).
 //! - **Остановка** ([`stop_running`], общая с `zam proxy stop`): надзиратель по pid из `run.json`
 //!   завершается (иначе после `drained` он поднял бы новый `serve`), затем `serve` закрывает
 //!   приём по `/_zam/drain` и выходит сам, дообслужив потоки. Завершается только процесс, чьё
@@ -92,6 +96,8 @@ pub const FAIL_WINDOW: Duration = Duration::from_secs(120);
 pub const START_WAIT: Duration = Duration::from_secs(2);
 /// Ожидание `run.lock` надзирателем, запущенным хуком или автозапуском.
 pub const RUN_LOCK_WAIT: Duration = Duration::from_secs(2);
+/// Ожидание `agents.lock` аварийным возвратом в хуке (решение контроллера M9.1: хук быстрый).
+pub const HOOK_LOCK_WAIT: Duration = Duration::from_millis(200);
 /// Шаг надзора: строки stdout, выход процесса, `serve.lock` принятого `serve`.
 pub const TICK: Duration = Duration::from_millis(100);
 /// Срок одного запроса к `/_zam/*` (подключение, запись, чтение).
@@ -679,13 +685,40 @@ pub fn read_failed(paths: &ProxyPaths) -> Option<Failed> {
     )
 }
 
-/// Аварийный возврат (§9.4, решение контроллера M9.1): есть `failed.json` — он переименовывается
-/// в `failed.handled.json`, агенты возвращаются на прямой путь (`agents::disable` с причиной под
-/// `agents.lock`), автозапуск снимается; итог — причина. Файла нет или его уже переименовал
-/// другой процесс — `None`. Сбои — в журнал посредника.
-pub fn handle_failed(home: &Path) -> Option<String> {
+/// Аварийный возврат (§9.4, решение контроллера M9.1): есть `failed.json` — под `agents.lock` он
+/// переименовывается в `failed.handled.json`, агенты возвращаются на прямой путь
+/// (`agents::disable_locked` с причиной), затем снимается автозапуск; итог — причина. Файла нет
+/// или его уже переименовал другой процесс — `None`. `agents.lock` не взят за `wait` (хук —
+/// [`HOOK_LOCK_WAIT`], команда — `agents::files::LOCK_WAIT`) — `None`, `failed.json` не тронут:
+/// возврат повторит следующий хук или команда (решение контроллера M9.1). Сбои — в журнал
+/// посредника.
+pub fn handle_failed(home: &Path, wait: Duration) -> Option<String> {
     let paths = ProxyPaths::new(home);
     let f = read_failed(&paths)?;
+    let lock = match agents::files::lock_within(&paths, wait) {
+        Ok(Some(l)) => l,
+        Ok(None) => {
+            log(
+                &paths,
+                &format!(
+                    "аварийный возврат отложен: {} занят дольше {} мс",
+                    paths.agents_lock().display(),
+                    wait.as_millis()
+                ),
+            );
+            return None;
+        }
+        Err(e) => {
+            log(
+                &paths,
+                &format!(
+                    "аварийный возврат отложен: {}: {e}",
+                    paths.agents_lock().display()
+                ),
+            );
+            return None;
+        }
+    };
     // кто переименовал — тот и возвращает (два хука сразу не сообщат дважды)
     if let Err(e) = zam_core::fsx::rename_over(&paths.failed(), &paths.failed_handled()) {
         if e.kind() != std::io::ErrorKind::NotFound {
@@ -694,7 +727,9 @@ pub fn handle_failed(home: &Path) -> Option<String> {
         return None;
     }
     let reason = clean_reason(&f.reason);
-    match agents::disable(home, &agents::ALL, Some(&reason)) {
+    let done = agents::disable_locked(home, &agents::ALL, Some(&reason));
+    drop(lock);
+    match done {
         Ok(_) => log(
             &paths,
             &format!("аварийный возврат: агенты на прямом пути ({reason})"),
@@ -725,10 +760,25 @@ pub fn start_detached(home: &Path) -> std::io::Result<bool> {
         return Ok(false);
     };
     let exe = procs::own_exe()?;
-    let args = ["proxy", "run", "--background"].map(std::ffi::OsStr::new);
-    procs::spawn_detached(&exe, &args, home, &[])?;
+    spawn_supervisor(&exe, home)?;
     drop(lock);
     Ok(true)
+}
+
+/// `<exe> proxy run --background` отсоединённо ([`procs::spawn_detached_with`]). Windows: сначала
+/// с выходом из job object агента ([`procs::CREATE_BREAKAWAY_FROM_JOB`]) — иначе надзиратель,
+/// поднятый хуком, погиб бы вместе с агентом, если тот закрывает свой job; job, не разрешающий
+/// выход, отвечает отказом «доступ запрещён» — повтор без флага (решение контроллера M9.1). Unix
+/// — флаг не используется.
+fn spawn_supervisor(exe: &Path, home: &Path) -> std::io::Result<()> {
+    let args = ["proxy", "run", "--background"].map(std::ffi::OsStr::new);
+    match procs::spawn_detached_with(exe, &args, home, &[], procs::CREATE_BREAKAWAY_FROM_JOB) {
+        // ERROR_ACCESS_DENIED: job без JOB_OBJECT_LIMIT_BREAKAWAY_OK
+        Err(e) if cfg!(windows) && e.raw_os_error() == Some(5) => {
+            procs::spawn_detached(exe, &args, home, &[])
+        }
+        other => other,
+    }
 }
 
 /// Ждать ответа `/_zam/health` живого `serve` из `run.json` до `wait`: порт или `None`.

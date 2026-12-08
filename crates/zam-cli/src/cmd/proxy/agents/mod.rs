@@ -490,8 +490,18 @@ pub fn disable(
     agents: &[Agent],
     auto_reason: Option<&str>,
 ) -> Result<Vec<String>, CliError> {
+    let _lock = files::lock(&ProxyPaths::new(home))?;
+    disable_locked(home, agents, auto_reason)
+}
+
+/// [`disable`] под уже взятой блокировкой `agents.lock` (аварийный возврат хуком берёт её с
+/// коротким ожиданием сам, решение контроллера M9.1).
+pub fn disable_locked(
+    home: &Path,
+    agents: &[Agent],
+    auto_reason: Option<&str>,
+) -> Result<Vec<String>, CliError> {
     let paths = ProxyPaths::new(home);
-    let _lock = files::lock(&paths)?;
     let mut af = read_agents(&paths).map_err(|e| CliError::config(e.to_string()))?;
     let before = af.clone();
     let mut lines = Vec::new();

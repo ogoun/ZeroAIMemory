@@ -713,3 +713,140 @@ fn proxy_enable_installs_autostart() {
     assert!(o.status.success(), "{}", err(&o));
     assert!(!stub.exists(), "автозапуск снят");
 }
+
+/// Песочница с включённым Claude Code (`zam proxy enable claude`): текст настроек до включения.
+fn enabled_claude(s: &Sandbox) -> String {
+    let settings = s.home.join(".claude").join("settings.json");
+    std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    let before = CLAUDE.replace("\r\n", "\n");
+    std::fs::write(&settings, &before).unwrap();
+    let o = s
+        .cmd()
+        .args(["proxy", "enable", "claude"])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", err(&o));
+    before
+}
+
+/// `failed.json` песочницы с причиной `reason`.
+fn put_failed(s: &Sandbox, reason: &str) {
+    std::fs::write(
+        s.path("failed.json"),
+        json!({"reason": reason, "at": "2026-12-08T10:00:00Z"}).to_string(),
+    )
+    .unwrap();
+}
+
+/// Решение контроллера M9.1 (хук быстрый): `agents.lock` занят — хук ждёт его не дольше 200 мс,
+/// аварийный возврат пропускает (`failed.json` на месте, заметки нет, строка в журнал); замок
+/// свободен — следующий хук возвращает агентов и даёт заметку.
+#[test]
+fn hook_failed_json_lock_busy_retries() {
+    let s = Sandbox::new("failed-lock-busy");
+    let _g = s.guard(None);
+    let before = enabled_claude(&s);
+    let settings = s.home.join(".claude").join("settings.json");
+    put_failed(&s, "посредник завершился с кодом 1");
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(s.path("agents.lock"))
+        .unwrap();
+    lock.try_lock().unwrap();
+    let c = s.hook("prompt", "UserPromptSubmit", &[common::PROXY_RUN_ON]);
+    let (o, t) = common::hook_timed(c, "prompt");
+    eprintln!("ZAM_TIMING prompt при занятом agents.lock: {:?}", t.hook());
+    assert!(o.status.success(), "{}", err(&o));
+    assert!(!out(&o).contains("zam proxy enable"), "{}", out(&o));
+    assert!(
+        t.hook() < Duration::from_millis(1000),
+        "хук ждал {:?}",
+        t.hook()
+    );
+    assert!(s.path("failed.json").exists(), "failed.json не тронут");
+    assert!(!s.path("failed.handled.json").exists());
+    assert_ne!(std::fs::read_to_string(&settings).unwrap(), before);
+    assert_eq!(s.log_count("аварийный возврат отложен"), 1, "{}", s.log());
+    drop(lock);
+    let o = s
+        .hook("prompt", "UserPromptSubmit", &[common::PROXY_RUN_ON])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", err(&o));
+    assert!(out(&o).contains("zam proxy enable"), "{}", out(&o));
+    assert!(s.path("failed.handled.json").exists());
+    assert_eq!(std::fs::read_to_string(&settings).unwrap(), before);
+}
+
+/// Имя сессии в файлах кэша хуков (как `cmd::hook::cache::session_file_part`).
+fn session_part(id: &str) -> String {
+    let clean: String = id
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!("{clean}-{}", &blake3::hash(id.as_bytes()).to_hex()[..8])
+}
+
+/// Решение контроллера M9.1 (контрольная группа): сессия с маркером `holdout-…` после
+/// аварийного возврата — у Claude Code только `systemMessage` с заметкой, без контекста модели;
+/// у Codex — пустой вывод, заметка — только в журнал хуков проекта.
+#[test]
+fn hook_failed_note_in_holdout() {
+    let s = Sandbox::new("failed-holdout");
+    let _g = s.guard(None);
+    let proj = s.home.join("proj");
+    let cache = proj.join(".zeroaimemory").join("cache");
+    std::fs::create_dir_all(&cache).unwrap();
+    let session = "sess-holdout-fx";
+    std::fs::write(cache.join(format!("holdout-{}", session_part(session))), "").unwrap();
+    let ev = json!({
+        "session_id": session,
+        "transcript_path": proj.join("t.jsonl"),
+        "cwd": proj,
+        "hook_event_name": "UserPromptSubmit",
+        "prompt": "проверка посредника",
+    })
+    .to_string();
+    let hook = |agent: &str| {
+        s.cmd()
+            .env(common::PROXY_RUN_ON.0, common::PROXY_RUN_ON.1)
+            .current_dir(&proj)
+            .args(["hook", "prompt", "--agent", agent])
+            .write_stdin(ev.clone().into_bytes())
+            .output()
+            .unwrap()
+    };
+    let note = "Посредник памяти не запустился (посредник завершился с кодом 1)";
+
+    enabled_claude(&s);
+    put_failed(&s, "посредник завершился с кодом 1");
+    let o = hook("claude");
+    assert!(o.status.success(), "{}", err(&o));
+    let v: Value = serde_json::from_str(out(&o).trim())
+        .unwrap_or_else(|e| panic!("вывод хука не JSON ({e}): {}", out(&o)));
+    let keys: Vec<&String> = v.as_object().unwrap().keys().collect();
+    assert_eq!(keys, ["systemMessage"], "только заметка: {v}");
+    assert!(v["systemMessage"].as_str().unwrap().contains(note), "{v}");
+    assert!(s.path("failed.handled.json").exists());
+
+    // Codex: канал один — контекст модели; в контрольной группе — только журнал
+    enabled_claude(&s);
+    put_failed(&s, "посредник завершился с кодом 1");
+    let o = hook("codex");
+    assert!(o.status.success(), "{}", err(&o));
+    assert!(out(&o).trim().is_empty(), "{}", out(&o));
+    assert!(!s.path("failed.json").exists(), "возврат сделан");
+    let log = std::fs::read_to_string(proj.join(".zeroaimemory").join("logs").join("hooks.log"))
+        .unwrap_or_default();
+    assert!(log.contains(note), "{log}");
+}

@@ -153,6 +153,13 @@ pub enum Output {
         event: String,
         text: String,
     },
+    /// Только строка человеку, без контекста модели (M9.1 §9.4: заметка об аварийном возврате
+    /// посредника в контрольной группе, решение контроллера M9.1): у Claude Code —
+    /// `{"systemMessage": "<note>"}`; у прочих агентов канала только для человека нет — пустой
+    /// вывод.
+    Note {
+        note: String,
+    },
 }
 
 impl Output {
@@ -202,6 +209,8 @@ impl Output {
     pub fn render(&self, agent: Agent) -> String {
         let v = match self {
             Output::Empty => return String::new(),
+            Output::Note { note } if agent == Agent::Claude => json!({ "systemMessage": note }),
+            Output::Note { .. } => return String::new(),
             Output::Plain { text } => {
                 let mut s = limit(text, agent);
                 s.push('\n');
@@ -541,6 +550,24 @@ mod tests {
         assert!(v.get("systemMessage").is_none(), "{v}");
         assert_eq!(n.render(Agent::Kimi), "подсказка\nZeroAIMemory: контекст\n");
         assert_eq!(n.context_text(), Some("подсказка\nZeroAIMemory: контекст"));
+    }
+
+    /// Решение контроллера M9.1 (заметка контрольной группе): у Claude Code — только
+    /// `systemMessage`, без `hookSpecificOutput`; у Codex и Kimi Code — пустой вывод.
+    #[test]
+    fn render_note_only() {
+        let out = Output::Note {
+            note: "Посредник памяти не запустился".into(),
+        };
+        let s = out.render(Agent::Claude);
+        let v: serde_json::Value = serde_json::from_str(&s).unwrap();
+        assert_eq!(
+            v,
+            json!({"systemMessage": "Посредник памяти не запустился"})
+        );
+        assert_eq!(out.render(Agent::Codex), "");
+        assert_eq!(out.render(Agent::Kimi), "");
+        assert_eq!(out.context_text(), None);
     }
 
     /// M8.10 §4.3: Kimi ≥ порога — замена результата инструмента `updatedToolOutput` (без

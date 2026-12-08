@@ -248,17 +248,27 @@ pub fn set_fake_processes(v: Vec<ProcInfo>) {
 /// становятся ненаследуемыми (иначе процесс держал бы канал вывода хука, и агент ждал бы его
 /// конца). Unix — своя группа процессов (`process_group(0)`).
 pub fn detach(c: &mut std::process::Command) {
+    detach_with(c, 0);
+}
+
+/// Флаг `CreateProcess`: процесс выходит из job object родителя (Windows).
+pub const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+
+/// [`detach`] с дополнительными флагами `CreateProcess` `extra` (Windows; на Unix не
+/// используются): надзиратель посредника — [`CREATE_BREAKAWAY_FROM_JOB`] (M9.1 §9.3).
+pub fn detach_with(c: &mut std::process::Command, extra: u32) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        c.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+        c.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | extra);
         std_handles_not_inherited();
     }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
+        let _ = extra;
         c.process_group(0);
     }
 }
@@ -272,6 +282,17 @@ pub fn spawn_detached(
     cwd: &std::path::Path,
     vars: &[(&str, &std::ffi::OsStr)],
 ) -> std::io::Result<()> {
+    spawn_detached_with(exe, args, cwd, vars, 0)
+}
+
+/// [`spawn_detached`] с дополнительными флагами `CreateProcess` `extra` ([`detach_with`]).
+pub fn spawn_detached_with(
+    exe: &std::path::Path,
+    args: &[&std::ffi::OsStr],
+    cwd: &std::path::Path,
+    vars: &[(&str, &std::ffi::OsStr)],
+    extra: u32,
+) -> std::io::Result<()> {
     use std::process::Stdio;
     let mut c = std::process::Command::new(exe);
     c.args(args)
@@ -280,7 +301,7 @@ pub fn spawn_detached(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    detach(&mut c);
+    detach_with(&mut c, extra);
     // процесс не ждётся: `Child` без `wait` (unix — после выхода хука его подберёт init)
     c.spawn().map(drop)
 }

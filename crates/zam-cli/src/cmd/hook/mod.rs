@@ -701,6 +701,10 @@ pub struct Env {
     /// вставляет подсказки в результат инструмента, дайджест старта — полем `additionalContext`
     /// сразу; у прочих агентов и хуков, до решения — `false`.
     pub inject: bool,
+    /// Заметка человеку после аварийного возврата посредника памяти (M9.1 §9.4,
+    /// [`proxy::ensure`]): её добавляют `session-start` и `prompt`, в контрольной группе — только
+    /// каналом человека ([`Output::Note`], решение контроллера M9.1); у прочих хуков — `None`.
+    pub proxy_note: Option<String>,
 }
 
 impl Env {
@@ -721,6 +725,7 @@ impl Env {
             raised: Vec::new(),
             start_hooks: None,
             inject: false,
+            proxy_note: None,
         };
         if let Some(p) = sol_file {
             match target::load_solution(&p) {
@@ -1231,6 +1236,11 @@ fn handle(kind: Kind, agent: Agent, started: Instant, raw: &input::Raw) -> (Outp
     // Kimi Code ≥ порога (M8.10 §4.3): `session-start` сверяет версию Kimi (проба — только при
     // смене бинарника), `post-tool` читает кэш версии
     env.inject = kimi_version::decide(&env, inp.session_id.as_deref());
+    // посредник памяти (M9.1 §9.3, §9.4): проверка надзирателя и аварийный возврат — у
+    // `session-start` и `prompt`, до работы хука, без сети
+    if matches!(kind, Kind::SessionStart | Kind::Prompt) {
+        env.proxy_note = proxy::ensure(&env.home);
+    }
     let settings = env.settings();
     let out = match kind {
         Kind::SessionStart => session_start::run(&env, &inp, &settings),
@@ -1252,7 +1262,14 @@ fn handle(kind: Kind, agent: Agent, started: Instant, raw: &input::Raw) -> (Outp
         .as_deref()
         .is_some_and(|id| cache::is_holdout(&env, id))
     {
-        return (Output::Empty, Some(env));
+        // заметка об аварийном возврате посредника — и здесь, но только каналом человека: у
+        // Claude Code — `systemMessage` без контекста; у Codex и Kimi канал один (контекст модели)
+        // — только журнал (решение контроллера M9.1)
+        let out = match &env.proxy_note {
+            Some(note) if agent == Agent::Claude => Output::Note { note: note.clone() },
+            _ => Output::Empty,
+        };
+        return (out, Some(env));
     }
     // Kimi Code: вывод, который агент не берёт, — в очередь сессии до следующего `prompt` (M8);
     // вставка в результат инструмента (M8.10 §4.3) уже выдана — её агент берёт

@@ -67,6 +67,9 @@
 //!   прежний `serve` дообслуживает соединения до 10 мин рядом с новым и только дописывает спул:
 //!   готовые пачки — в спул без отправки, без досылки, пересмотра каталога, предела и среза.
 //!   Досылку и срез ведёт новый `serve`; срез сверяет первую строку файла ([`Spool::cut_head`]).
+//!   Дописывание и срез — под блокировкой спула (решение контроллера M9.1): не взята за
+//!   `spool::LOCK_WAIT` — строки отбрасываются (`dropped`, строка в журнал), срез — в следующий
+//!   раз.
 //! - **Счётчики** [`RecordStats`] — в `/_zam/status` объектом `record` (`recording`, `sent`,
 //!   `dropped`, `rejected`, `spool_bytes`, `last_error`) **[решение исполнителя M9.1]**: ключ
 //!   `rejected` верхнего уровня уже занят отказами 503 приёма. `sent`, `dropped`, `rejected` —
@@ -1314,6 +1317,19 @@ impl Recorder {
         };
         let done = self.spool.append(stem, lines, t, max);
         self.note_trim(done.dropped, now);
+        // блокировка спула занята другим `serve` дольше срока — строки отброшены (решение
+        // контроллера M9.1)
+        if done.busy > 0 {
+            self.stats.dropped.fetch_add(done.busy, Ordering::Relaxed);
+            log(
+                &self.paths,
+                &format!(
+                    "спул занят другим посредником дольше {} мс: отброшено записей — {}",
+                    super::spool::LOCK_WAIT.as_millis(),
+                    done.busy
+                ),
+            );
+        }
         if let Some((e, lost)) = done.failed {
             self.disable(&e, lost);
             return;

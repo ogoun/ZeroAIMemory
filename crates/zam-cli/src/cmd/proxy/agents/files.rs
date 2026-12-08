@@ -22,7 +22,7 @@ pub const BACKUP_SUFFIX: &str = ".zam-proxy.bak";
 /// Предел читаемого файла настроек агента, байт.
 const SETTINGS_MAX: u64 = 4 * 1024 * 1024;
 /// Срок ожидания блокировки `agents.lock`.
-const LOCK_WAIT: Duration = Duration::from_secs(10);
+pub const LOCK_WAIT: Duration = Duration::from_secs(10);
 /// Шаг ожидания блокировки.
 const LOCK_POLL: Duration = Duration::from_millis(50);
 

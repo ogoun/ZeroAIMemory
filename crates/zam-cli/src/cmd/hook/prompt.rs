@@ -71,8 +71,9 @@
 //!
 //! M9.1 §5.1: нет файла регистрации сессии у посредника памяти — регистрация с режимами из кэша
 //! `hooks.json` ([`super::proxy::ensure_registered`]; агент не включён — ничего), без сети.
-//! M9.1 §9.3, §9.4: проверка надзирателя посредника ([`super::proxy::ensure`]) — до запросов, без
-//! сети; заметка после аварийного возврата — человеку ([`super::proxy::with_note`]).
+//! M9.1 §9.3, §9.4: до работы хука `handle` проверяет надзирателя посредника
+//! ([`super::proxy::ensure`], без сети); заметка после аварийного возврата (`Env::proxy_note`) —
+//! человеку ([`super::proxy::with_note`]).
 use std::time::Duration;
 
 use serde_json::json;
@@ -94,9 +95,6 @@ pub const PROMPT_SEND_MAX: usize = 2048;
 pub const PROMPT_DEEP_MAX: usize = 16 * 1024;
 
 pub fn run(env: &Env, inp: &Input, s: &Settings) -> Output {
-    // посредник памяти (M9.1 §9.3, §9.4): надзиратель — без ожидания; после аварийного возврата —
-    // заметка человеку
-    let proxy_note = super::proxy::ensure(&env.home);
     let session = inp.session_id.as_deref();
     let raw = inp.str("prompt").unwrap_or_default();
     // отчёт субагента и уведомление фоновой задачи — не промпт человека (M6.6 §3.3)
@@ -169,10 +167,12 @@ pub fn run(env: &Env, inp: &Input, s: &Settings) -> Output {
         None => pending,
     };
     let out = with_hint(&inp.event, deferred::join(&inp.event, &first, out), hint);
-    let out = match proxy_note {
+    // посредник памяти (M9.1 §9.4): заметка после аварийного возврата — человеку (проверка
+    // надзирателя — в `handle`, до работы хука)
+    let out = match &env.proxy_note {
         Some(note) => {
-            env.log(&note);
-            super::proxy::with_note(env.agent, &inp.event, out, &note)
+            env.log(note);
+            super::proxy::with_note(env.agent, &inp.event, out, note)
         }
         None => out,
     };

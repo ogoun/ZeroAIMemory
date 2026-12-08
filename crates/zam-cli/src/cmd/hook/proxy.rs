@@ -19,10 +19,12 @@
 //! - Токена в файле нет: сервер и токен посредник находит по `root` поиском настроек проекта, а
 //!   адрес регистрации лишь сверяет с найденным ([`crate::cmd::proxy::record`]).
 //!
-//! Проверка надзирателя (M9.1 §9.3, §9.4; [`ensure`]) — хуки `session-start` и `prompt`: нет
-//! включённых агентов — ничего; есть `failed.json` — аварийный возврат агентов на прямой путь и
-//! заметка человеку один раз ([`with_note`]: у Claude Code — `systemMessage`, у Codex и Kimi —
-//! первой строкой вывода); иначе `run.lock` без ожидания — свободен: надзиратель запускается
+//! Проверка надзирателя (M9.1 §9.3, §9.4; [`ensure`]) — хуки `session-start` и `prompt` (вызов —
+//! в `handle`, до работы хука): нет включённых агентов — ничего; есть `failed.json` — аварийный
+//! возврат агентов на прямой путь (`agents.lock` — не дольше 200 мс, не взят — в следующий раз)
+//! и заметка человеку один раз ([`with_note`]: у Claude Code — `systemMessage`, у Codex и Kimi —
+//! первой строкой вывода; в контрольной группе — только `systemMessage` Claude Code, решение
+//! контроллера M9.1); иначе `run.lock` без ожидания — свободен: надзиратель запускается
 //! отсоединённо, хук его не ждёт. Без сети и без подключения к порту.
 use std::path::Path;
 
@@ -127,7 +129,9 @@ pub fn ensure(home: &Path) -> Option<String> {
         return None;
     }
     if paths.failed().exists() {
-        return supervise::handle_failed(home).map(|r| supervise::failed_note(&r));
+        // `agents.lock` — не дольше 200 мс: хук быстрый (решение контроллера M9.1)
+        return supervise::handle_failed(home, supervise::HOOK_LOCK_WAIT)
+            .map(|r| supervise::failed_note(&r));
     }
     if let Err(e) = supervise::start_detached(home) {
         crate::cmd::proxy::log::log(
