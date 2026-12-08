@@ -842,10 +842,8 @@ fn pin_path(env: &Env, session: &str) -> PathBuf {
         .join(format!("{PIN_PREFIX}{}.json", session_file_part(session)))
 }
 
-/// Каталоги проекта Claude Code: `CLAUDE_PROJECT_DIR` (задан агентом) и корень проекта. Их же
-/// смотрит хук `session-start` в поисках своего `ANTHROPIC_BASE_URL` проекта
-/// ([`super::proxy`], M9.1 §4.1).
-pub(super) fn project_dirs(env: &Env) -> impl Iterator<Item = PathBuf> {
+/// Каталоги проекта Claude Code: `CLAUDE_PROJECT_DIR` (задан агентом) и корень проекта.
+fn project_dirs(env: &Env) -> impl Iterator<Item = PathBuf> {
     std::env::var_os("CLAUDE_PROJECT_DIR")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)

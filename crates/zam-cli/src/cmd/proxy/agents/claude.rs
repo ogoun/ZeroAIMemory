@@ -49,14 +49,38 @@ fn env_key(name: &str) -> String {
 }
 
 /// Адрес `v` ведёт на посредник по записи Claude Code `e` в `agents.json`: это наш
-/// `ANTHROPIC_BASE_URL` (`ours`), а без него — любой адрес посредника ([`is_loop_url`]); пробелы
-/// по краям и `/` в конце не в счёт (хук `session-start`: свой адрес проекта, M9.1 §4.1).
+/// `ANTHROPIC_BASE_URL` (`ours`), а без него — любой адрес посредника ([`is_loop_url`]). Написание
+/// не в счёт ([`url_form`]): схема и хост — без учёта регистра, `localhost` — то же, что
+/// `127.0.0.1`, порт по умолчанию, пробелы по краям и `/` в конце (хук `session-start`: свой адрес
+/// проекта, M9.1 §4.1; решение контроллера M9.1 i:01M9BM7MK4EZHS44K8J039758T).
 pub fn leads_here(e: &AgentEntry, v: &str) -> bool {
-    let norm = |s: &str| s.trim().trim_end_matches('/').to_string();
+    let form = |s: &str| url_form(s).unwrap_or_else(|| s.trim().trim_end_matches('/').to_string());
     match e.ours.get(&env_key(BASE_URL)) {
-        Some(ours) => norm(v) == norm(ours),
-        None => is_loop_url(v),
+        Some(ours) => form(v) == form(ours),
+        None => is_loop_url(&form(v)),
     }
+}
+
+/// Адрес `v` одним написанием `схема://хост:порт/путь`: схема и хост — строчными, `localhost` —
+/// `127.0.0.1`, порт — явный (у `http` по умолчанию 80, у `https` — 443), путь — как есть, без
+/// `/` в конце, запрос — как есть. Не разбирается как абсолютный адрес — `None`.
+fn url_form(v: &str) -> Option<String> {
+    let uri = v.trim().parse::<ureq::http::Uri>().ok()?;
+    let scheme = uri.scheme_str()?.to_ascii_lowercase();
+    let mut host = uri.host()?.to_ascii_lowercase();
+    if host == "localhost" {
+        host = "127.0.0.1".to_string();
+    }
+    let port = uri.port_u16().or(match scheme.as_str() {
+        "http" => Some(80),
+        "https" => Some(443),
+        _ => None,
+    })?;
+    let path = uri.path_and_query().map_or("", |p| p.as_str());
+    Some(format!(
+        "{scheme}://{host}:{port}{}",
+        path.trim_end_matches('/')
+    ))
 }
 
 /// Строковое значение `name` объекта `env` (не строка — как нет).
@@ -254,6 +278,44 @@ pub fn revert(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Решение контроллера M9.1 i:01M9BM7MK4EZHS44K8J039758T: адрес посредника в другом написании
+    /// (регистр схемы и хоста, `localhost`, `/` в конце, пробелы) — наш; другой порт, путь или
+    /// ключ — нет. Без `ours` — любой адрес посредника в любом написании.
+    #[test]
+    fn leads_here_ignores_spelling() {
+        let key = "5a".repeat(16);
+        let ours = format!("http://127.0.0.1:7811/k/{key}/claude");
+        let mut e = AgentEntry::default();
+        e.ours.insert(env_key(BASE_URL), ours.clone());
+        for v in [
+            ours.clone(),
+            format!("{ours}/"),
+            format!("  {ours} "),
+            format!("http://localhost:7811/k/{key}/claude"),
+            format!("HTTP://LocalHost:7811/k/{key}/claude/"),
+            format!("HTTP://127.0.0.1:7811/k/{key}/claude"),
+            format!("http://LOCALHOST:7811/k/{key}/claude//"),
+        ] {
+            assert!(leads_here(&e, &v), "{v}");
+        }
+        for v in [
+            format!("http://127.0.0.1:7812/k/{key}/claude"),
+            format!("http://127.0.0.1:7811/k/{}/claude", "6b".repeat(16)),
+            format!("http://127.0.0.1:7811/k/{key}/codex"),
+            format!("https://127.0.0.1:7811/k/{key}/claude"),
+            "https://gw.example.test".to_string(),
+            String::new(),
+        ] {
+            assert!(!leads_here(&e, &v), "{v}");
+        }
+        let bare = AgentEntry::default();
+        assert!(leads_here(
+            &bare,
+            &format!("http://LOCALHOST:7811/k/{key}/claude/")
+        ));
+        assert!(!leads_here(&bare, "https://gw.example.test"));
+    }
 
     /// Добавка петли: недостающие `127.0.0.1` и `localhost` в конце, своё оформление списка и
     /// регистр — как были.

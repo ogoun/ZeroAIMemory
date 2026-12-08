@@ -18,11 +18,12 @@
 //!   запрос); хук не падает.
 //! - Токена в файле нет: сервер и токен посредник находит по `root` поиском настроек проекта, а
 //!   адрес регистрации лишь сверяет с найденным ([`crate::cmd::proxy::record`]).
-//! - Claude Code, первая регистрация сессии (§4.1; решение контроллера M9.1
-//!   i:01M9B5DQ71EPKADBGVHSW6BCAN): проект со своим `ANTHROPIC_BASE_URL` в
-//!   `.claude/settings*.json` — строка в `hooks.log` без адреса ([`own_base_url`]); его сессии
-//!   идут мимо посредника. Один раз на сессию: повторный `session-start` той же сессии и `prompt`
-//!   с готовой регистрацией файлы проекта не читают.
+//! - Claude Code, первая удачная регистрация сессии (§4.1; решения контроллера M9.1
+//!   i:01M9B5DQ71EPKADBGVHSW6BCAN, i:01M9BM7MK4EZHS44K8J039758T): проект со своим (и пустым)
+//!   `ANTHROPIC_BASE_URL` в `.claude/settings*.json` — строка в `hooks.log` без адреса
+//!   ([`own_base_url`]); его сессии идут мимо посредника. Один раз на сессию: повторный
+//!   `session-start` той же сессии и `prompt` с готовой регистрацией файлы проекта не читают, а
+//!   регистрация не записалась — строки нет (её даст следующая удачная).
 //!
 //! Проверка надзирателя (M9.1 §9.3, §9.4; [`ensure`]) — хуки `session-start` и `prompt` (вызов —
 //! в `handle`, до работы хука; у Kimi Code — и вне проектов памяти, решение контроллера M9.1):
@@ -38,7 +39,7 @@
 //! включённых агентов до возврата не было — заметки нет; иначе `run.lock` без ожидания —
 //! свободен: надзиратель запускается отсоединённо, хук его не ждёт. Без сети и без подключения к
 //! порту.
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use zam_core::proxy::ProjectModes;
 
@@ -62,8 +63,9 @@ pub struct Extra {
 }
 
 /// Записать регистрацию сессии `session_id` агента `agent` со сведениями `extra`, если проект
-/// подключён и агент включён в `agents.json` (модуль). Первая регистрация сессии (файла ещё нет)
-/// Claude Code — и проверка своего `ANTHROPIC_BASE_URL` проекта ([`own_base_url`]).
+/// подключён и агент включён в `agents.json` (модуль). Первая удачная регистрация сессии (файла
+/// не было, записан) Claude Code — и проверка своего `ANTHROPIC_BASE_URL` проекта
+/// ([`own_base_url`]).
 pub fn register(env: &Env, agent: Agent, session_id: &str, extra: Extra) {
     let Some(solution) = env.solution.as_ref() else {
         return;
@@ -74,16 +76,15 @@ pub fn register(env: &Env, agent: Agent, session_id: &str, extra: Extra) {
     };
     // повторный старт той же сессии (`resume`, `compact`) строку проекта не повторяет
     let first = !reg_path(&paths, agent.name(), session_id).exists();
-    write(env, &paths, agent, session_id, &solution.id, extra);
-    if first {
+    if write(env, &paths, agent, session_id, &solution.id, extra) && first {
         own_base_url(env, agent, &entry);
     }
 }
 
 /// Регистрация сессии `session_id` агента хука, если проект подключён, файла регистрации нет и
 /// агент включён (хук `prompt`): режимы — из кэша `hooks.json`, адрес — из настроек проекта,
-/// признак контрольной группы — маркер сессии в кэше. Это первая регистрация сессии — и проверка
-/// своего `ANTHROPIC_BASE_URL` проекта ([`own_base_url`]).
+/// признак контрольной группы — маркер сессии в кэше. Это первая регистрация сессии: записана —
+/// и проверка своего `ANTHROPIC_BASE_URL` проекта ([`own_base_url`]).
 pub fn ensure_registered(env: &Env, session_id: &str) {
     let Some(solution) = env.solution.as_ref() else {
         return;
@@ -100,8 +101,9 @@ pub fn ensure_registered(env: &Env, session_id: &str) {
         server: env.server_url(),
         holdout: cache::is_holdout(env, session_id),
     };
-    write(env, &paths, env.agent, session_id, &solution.id, extra);
-    own_base_url(env, env.agent, &entry);
+    if write(env, &paths, env.agent, session_id, &solution.id, extra) {
+        own_base_url(env, env.agent, &entry);
+    }
 }
 
 /// Запись агента `agent` в `agents.json`, если он включён; сбой чтения — `None` и строка в
@@ -123,28 +125,29 @@ fn enabled(env: &Env, paths: &ProxyPaths, agent: Agent, loud: bool) -> Option<Ag
 /// Файлы настроек проекта Claude Code с `env`: сильнее первый (как у Claude Code).
 const PROJECT_SETTINGS: [&str; 2] = ["settings.local.json", "settings.json"];
 
-/// Свой `ANTHROPIC_BASE_URL` проекта Claude Code (M9.1 §4.1; решение контроллера M9.1
-/// i:01M9B5DQ71EPKADBGVHSW6BCAN): в каталогах проекта ([`agent_timeout::project_dirs`]) действующий
-/// `env.ANTHROPIC_BASE_URL` — из `.claude/settings.local.json`, нет там ключа — из
-/// `.claude/settings.json`; решает первое найденное значение (`CLAUDE_PROJECT_DIR` — каталог,
-/// чьи настройки берёт Claude Code, — раньше корня). Оно непустое и не ведёт на посредник по
-/// записи агента `e` ([`claude::leads_here`]) — строка в `hooks.log` проекта без адреса: сессии
-/// проекта идут мимо посредника. Нет файла, JSON не разбирается, ключа нет — ничего. У прочих
-/// агентов — ничего.
+/// Свой `ANTHROPIC_BASE_URL` проекта Claude Code (M9.1 §4.1; решения контроллера M9.1
+/// i:01M9B5DQ71EPKADBGVHSW6BCAN, i:01M9BM7MK4EZHS44K8J039758T): в каталоге настроек проекта
+/// ([`claude_project_dir`]) действующий `env.ANTHROPIC_BASE_URL` — из
+/// `.claude/settings.local.json`, нет там ключа — из `.claude/settings.json`. Оно не ведёт на
+/// посредник по записи агента `e` ([`claude::leads_here`]) — строка в `hooks.log` проекта без
+/// адреса: сессии проекта идут мимо посредника. Пустое значение — тоже строка (с пометкой
+/// «пустой»): ключ проекта перекрывает адрес посредника в настройках пользователя, а пустой адрес
+/// у Claude Code — адрес API по умолчанию. Нет файла, JSON не разбирается, ключа нет — ничего. У
+/// прочих агентов — ничего.
 fn own_base_url(env: &Env, agent: Agent, e: &AgentEntry) {
     if agent != Agent::Claude {
         return;
     }
-    let found = agent_timeout::project_dirs(env).find_map(|dir| {
-        PROJECT_SETTINGS.iter().find_map(|name| {
-            let v = settings_base_url(&dir.join(".claude").join(name))?;
-            Some((dir.clone(), *name, v))
-        })
+    let dir = claude_project_dir(env);
+    let found = PROJECT_SETTINGS.iter().find_map(|name| {
+        let v = settings_base_url(&dir.join(".claude").join(name))?;
+        Some((*name, v))
     });
-    let Some((dir, name, v)) = found else {
+    let Some((name, v)) = found else {
         return;
     };
-    if v.trim().is_empty() || claude::leads_here(e, &v) {
+    let empty = v.trim().is_empty();
+    if !empty && claude::leads_here(e, &v) {
         return;
     }
     let file = if dir == env.root {
@@ -153,10 +156,22 @@ fn own_base_url(env: &Env, agent: Agent, e: &AgentEntry) {
         dir.join(".claude").join(name).display().to_string()
     };
     env.log(&format!(
-        "посредник памяти: проект задаёт свой {} в {file} — сессии Claude Code идут мимо \
+        "посредник памяти: проект задаёт свой{} {} в {file} — сессии Claude Code идут мимо \
          посредника",
+        if empty { " пустой" } else { "" },
         claude::BASE_URL
     ));
+}
+
+/// Каталог настроек проекта Claude Code: `CLAUDE_PROJECT_DIR` (задан агентом — основной рабочий
+/// каталог сессии: его `.claude/settings*.json` и берёт Claude Code), не задан — корень проекта.
+/// Корень решения при заданном каталоге не смотрится: его настроек Claude Code не читает (решение
+/// контроллера M9.1 i:01M9BM7MK4EZHS44K8J039758T; `settings.local.json` из корня git на Linux и
+/// macOS, Claude Code ≥ 2.1.211, — задача 0.0.37).
+fn claude_project_dir(env: &Env) -> PathBuf {
+    std::env::var_os("CLAUDE_PROJECT_DIR")
+        .filter(|v| !v.is_empty())
+        .map_or_else(|| env.root.clone(), PathBuf::from)
 }
 
 /// Строковое `env.ANTHROPIC_BASE_URL` файла настроек Claude Code `path`; нет файла, не
@@ -170,8 +185,15 @@ fn settings_base_url(path: &Path) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Файл регистрации; сбой — строка в `hooks.log`.
-fn write(env: &Env, paths: &ProxyPaths, agent: Agent, session_id: &str, solution: &str, x: Extra) {
+/// Файл регистрации: записан — `true`; сбой — строка в `hooks.log` и `false`.
+fn write(
+    env: &Env,
+    paths: &ProxyPaths,
+    agent: Agent,
+    session_id: &str,
+    solution: &str,
+    x: Extra,
+) -> bool {
     let r = Registration {
         agent: agent.name().to_string(),
         session_id: session_id.to_string(),
@@ -183,11 +205,15 @@ fn write(env: &Env, paths: &ProxyPaths, agent: Agent, session_id: &str, solution
         holdout: x.holdout,
         at: cache::now_rfc3339(),
     };
-    if let Err(e) = write_registration(paths, &r) {
-        env.log(&format!(
-            "посредник памяти: регистрация сессии не записана ({:?})",
-            e.kind()
-        ));
+    match write_registration(paths, &r) {
+        Ok(()) => true,
+        Err(e) => {
+            env.log(&format!(
+                "посредник памяти: регистрация сессии не записана ({:?})",
+                e.kind()
+            ));
+            false
+        }
     }
 }
 
