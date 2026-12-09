@@ -5465,6 +5465,11 @@ pub(crate) async fn recall_with(
     } else {
         (text, rules_tokens, project_rules_tokens, shown_now)
     };
+    // резервы — доли итогового текста (§6.4): точный токенизатор не аддитивен, счёт склейки
+    // разделов бывает меньше суммы счётов частей; поле ответа и событие учёта — одно число
+    let all_tokens = count_tokens(&text);
+    let rules_tokens = rules_tokens.min(all_tokens);
+    let project_rules_tokens = project_rules_tokens.min(all_tokens - rules_tokens);
     let collect_ms = ms(t0);
 
     // показ по факту доставки (M8.10 §4.2): отметки — токеном `defer_seen`, а не при выдаче; без
@@ -5491,9 +5496,9 @@ pub(crate) async fn recall_with(
                 reread_calls: 0,
             });
         } else if !text.is_empty() && origin.is_none() {
-            let all = count_tokens(&text) as u64;
-            let rules = (rules_tokens as u64).min(all);
-            let project_rules = (project_rules_tokens as u64).min(all - rules);
+            let all = all_tokens as u64;
+            let rules = rules_tokens as u64;
+            let project_rules = project_rules_tokens as u64;
             tokens.push(TokenCount {
                 event: token_event(req.event, recovery).into(),
                 calls: 1,
@@ -5606,7 +5611,7 @@ pub(crate) async fn recall_with(
     let mut out = json!({
         "text": text,
         "items": items,
-        "tokens": count_tokens(&text),
+        "tokens": all_tokens,
         "rules_tokens": rules_tokens,
         "project_rules_tokens": project_rules_tokens,
         "timings": {
