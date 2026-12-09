@@ -15,7 +15,8 @@
 //!   [`Projects::gc`] отличает живую сессию от брошенной и после перезапуска посредника; частая
 //!   запись гонялась бы с хуком, который пишет тот же файл.
 //! - **Субагент Codex** без своей регистрации получает регистрацию родителя (`parent_thread_id`,
-//!   [`Projects::lookup_for`]); шаги он пишет под своим id сессии.
+//!   [`Projects::lookup_for`]); шаги он пишет под своим id сессии с id родителя в пачке
+//!   ([`borrowed_parent`]): сервер заводит его сессию дочерней (итоговая рецензия M9.1, I1).
 //! - [`Projects::gc`] — не чаще [`GC_EVERY`] (раз в час): регистрации без запросов дольше
 //!   [`REG_TTL`] (14 дней, по времени изменения файла) удаляются. Так же убираются состояния
 //!   сессий `sessions/` старше 14 дней и временные файлы старше часа, оставленные сбоем
@@ -91,6 +92,16 @@ pub fn write_registration(p: &ProxyPaths, r: &Registration) -> std::io::Result<(
     let mut bytes = serde_json::to_vec_pretty(r).map_err(std::io::Error::other)?;
     bytes.push(b'\n');
     write_atomic(&reg_path(p, &r.agent, &r.session_id), &bytes)
+}
+
+/// Родитель, у которого [`Projects::lookup_for`] взял регистрацию `reg` сессии запроса `info`:
+/// у субагента Codex без своей регистрации (`parent_thread_id` не равен его id, `reg` — регистрация
+/// родителя) — id родителя; своя регистрация — `None`.
+pub fn borrowed_parent<'a>(info: &ReqInfo, reg: &'a Registration) -> Option<&'a str> {
+    let id = info.session_id.as_deref()?;
+    let parent = info.parent_session.as_deref()?;
+    let borrowed = info.agent == Agent::Codex && parent != id && reg.session_id == parent;
+    borrowed.then_some(reg.session_id.as_str())
 }
 
 /// Регистрация из файла `path`: нет файла — `Ok(None)`; больше [`REG_MAX`], не UTF-8 или не
@@ -343,12 +354,13 @@ mod tests {
     }
 
     /// §5.2: субагент Codex со своим id без регистрации — регистрация родителя
-    /// (`parent_thread_id`); у Claude Code родитель не ищется.
+    /// (`parent_thread_id`), [`borrowed_parent`] — id родителя; у Claude Code родитель не ищется;
+    /// своя регистрация субагента и `parent_thread_id`, равный своему id, — без родителя.
     #[test]
     fn codex_subagent_uses_parent_registration() {
         let p = ProxyPaths::new(&tmp("proxy-project-parent"));
         write_registration(&p, &reg("codex", "parent-fx")).unwrap();
-        let pr = Projects::new(p);
+        let pr = Projects::new(p.clone());
         let meta = serde_json::json!({"session_id": "child-fx", "turn_id": "t1",
                                       "parent_thread_id": "parent-fx"});
         let h = vec![(
@@ -358,10 +370,23 @@ mod tests {
         let info = classify_headers(Agent::Codex, &h);
         let got = pr.lookup_for(&info).unwrap();
         assert_eq!(got.session_id, "parent-fx");
+        // итоговая рецензия M9.1, I1: регистрация взята у родителя — его id
+        assert_eq!(borrowed_parent(&info, &got), Some("parent-fx"));
         let mut claude = classify_headers(Agent::Claude, &[]);
         claude.session_id = Some("child-fx".to_string());
         claude.parent_session = Some("parent-fx".to_string());
         assert!(pr.lookup_for(&claude).is_none());
+        assert_eq!(borrowed_parent(&claude, &got), None, "не Codex");
+        // своя регистрация субагента — без родителя
+        write_registration(&p, &reg("codex", "child-fx")).unwrap();
+        let pr = Projects::new(p);
+        let own = pr.lookup_for(&info).unwrap();
+        assert_eq!(own.session_id, "child-fx");
+        assert_eq!(borrowed_parent(&info, &own), None);
+        // `parent_thread_id` равен своему id — без родителя
+        let mut same = info.clone();
+        same.parent_session = Some("child-fx".to_string());
+        assert_eq!(borrowed_parent(&same, &own), None);
     }
 
     /// §5.3: уборка — регистрации и состояния сессий старше 14 дней и временные файлы старше

@@ -83,6 +83,7 @@ fn batch(steps: Vec<Step>) -> StepsBatch {
     StepsBatch {
         agent: "codex".into(),
         solution: None,
+        parent: None,
         steps,
     }
 }

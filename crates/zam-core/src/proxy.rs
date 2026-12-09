@@ -259,6 +259,11 @@ pub struct StepsBatch {
     pub agent: String,
     /// Guid решения сессии, если известно.
     pub solution: Option<String>,
+    /// Id сессии родителя (§5.2): у субагента Codex со своим id сессии, чья регистрация взята у
+    /// родителя (`parent_thread_id`). Сервер создаёт сессию дочерней (`parent_id`); у
+    /// существующей сессии родитель не меняется.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
     /// Шаги.
     pub steps: Vec<Step>,
 }
@@ -478,6 +483,24 @@ mod tests {
                 ..Usage::default()
             }
         );
+    }
+
+    /// Итоговая рецензия M9.1 (I1): `parent` пачки — необязательный; без него поля в JSON нет, и
+    /// пачка без поля (посредник прежней версии) читается с `None`.
+    #[test]
+    fn steps_batch_parent_optional() {
+        let b: StepsBatch =
+            serde_json::from_str(r#"{"agent": "codex", "solution": null, "steps": []}"#).unwrap();
+        assert_eq!(b.parent, None);
+        let v = serde_json::to_value(&b).unwrap();
+        assert!(v.get("parent").is_none(), "{v}");
+        let with = StepsBatch {
+            parent: Some("p1".to_string()),
+            ..b
+        };
+        let v = serde_json::to_value(&with).unwrap();
+        assert_eq!(v["parent"], "p1");
+        assert_eq!(serde_json::from_value::<StepsBatch>(v).unwrap(), with);
     }
 
     #[test]

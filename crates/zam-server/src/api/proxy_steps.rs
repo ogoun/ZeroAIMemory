@@ -1,14 +1,16 @@
 //! Посредник памяти на сервере (M9.1 §8.3, признак `memory_proxy`): шаги сессий от локального
 //! посредника `zam proxy`, расход моделей агентов по дням и последняя квота агентов.
 //!
-//! - `POST /sessions/{id}/steps {agent, solution?, steps: [Step]}` → 200 `{accepted,
+//! - `POST /sessions/{id}/steps {agent, solution?, parent?, steps: [Step]}` → 200 `{accepted,
 //!   duplicates, renumbered, warnings?}` — пачка шагов ([`zam_core::proxy::StepsBatch`]); тело до
 //!   [`STEPS_BODY_MAX`], иначе 413; незнакомые поля пропускаются (посредник бывает новее
 //!   сервера). Пачка проверяется ([`zam_store::check_steps`]: до 64 шагов, `seq` от 1, имена,
 //!   моменты; иначе 400) **до** регистрации сессии — неверная пачка сессию не создаёт
 //!   **[решение контроллера M9.1]**. Сессии нет в базе пользователя запроса — она
-//!   регистрируется, как `POST /sessions` (агент пачки, решение, машина `X-Zam-Machine`, токен);
-//!   есть — её поля касания не меняются: хвост шагов после `SessionEnd` её не «оживляет»
+//!   регистрируется, как `POST /sessions` (агент пачки, решение, машина `X-Zam-Machine`, токен,
+//!   родитель `parent` — `parent_of`: сессия субагента Codex со своим id дочерняя и в
+//!   «Последнее известное состояние» дайджеста не попадает; итоговая рецензия M9.1, I1); есть —
+//!   её поля касания и родитель не меняются: хвост шагов после `SessionEnd` её не «оживляет»
 //!   **[решение исполнителя M9.1]**. Сессия без решения получает решение пачки, у сессии другое
 //!   решение — 409 ([`zam_store::insert_steps`]). Повтор шага, занятый номер, пределы текстов —
 //!   правило хранилища; в той же транзакции — суммы дня и квота агента. Токен `ro` — 403, решение
@@ -136,6 +138,14 @@ async fn remask_owned(mut steps: Vec<Step>) -> Result<(Vec<Step>, usize, bool), 
     .await
 }
 
+/// Родитель новой сессии `id` — поле `parent` пачки (итоговая рецензия M9.1, I1): без пробелов по
+/// краям, годный как id сессии ([`zam_store::check_session_id`]) и не равный `id`; иначе `None` без
+/// отказа — пачка пишется и без родителя.
+fn parent_of(parent: Option<&str>, id: &str) -> Option<String> {
+    let p = parent?.trim();
+    (zam_store::check_session_id(p).is_ok() && p != id).then(|| p.to_string())
+}
+
 /// `POST /sessions/{id}/steps`.
 pub async fn add(
     State(st): State<AppState>,
@@ -164,10 +174,16 @@ pub async fn add(
         require_solution_in_scope(&st, &p, g.as_str()).await?;
     }
     // [решение контроллера M9.1] маска — до записи и до пределов хранилища
-    let StepsBatch { agent, steps, .. } = b;
+    let StepsBatch {
+        agent,
+        steps,
+        parent,
+        ..
+    } = b;
     let (steps, masked, depth_capped) = remask_owned(steps).await?;
     let db = requester_db(&st, &p, &headers).await?;
     match get_session(&db, &id).await? {
+        // родитель существующей сессии не меняется
         Some(s) => session_in_scope(&st, &p, &s).await?,
         None => {
             let agent = agent.trim();
@@ -178,7 +194,7 @@ pub async fn add(
                 area: None,
                 machine: header_value(&headers, MACHINE_HEADER)?,
                 agent: (!agent.is_empty()).then(|| agent.to_string()),
-                parent_id: None,
+                parent_id: parent_of(parent.as_deref(), &id),
                 agent_type: None,
                 epoch: 0,
             };
@@ -189,6 +205,7 @@ pub async fn add(
     let b = StepsBatch {
         agent,
         solution: solution.clone(),
+        parent: None,
         steps,
     };
     let r = insert_steps(&db, &id, solution.as_deref(), &b).await?;

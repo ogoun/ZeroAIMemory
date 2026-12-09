@@ -641,3 +641,70 @@ async fn steps_bind_session_solution() {
     ok(&r, StatusCode::OK);
     assert_eq!(r.json()["items"].as_array().unwrap().len(), 1);
 }
+
+/// `parent_id` сессии `id` (`GET /sessions/{id}`).
+async fn parent_of(a: &Api, id: &str) -> Value {
+    let r = a
+        .t(Method::GET, &format!("/api/v1/sessions/{id}"), None)
+        .await;
+    ok(&r, StatusCode::OK);
+    r.json()["parent_id"].clone()
+}
+
+/// Итоговая рецензия M9.1, I1: `parent` пачки — родитель новой сессии (`parent_id`), даже если
+/// сессии родителя на сервере ещё нет; пачка без `parent` — сессия корневая, как прежде.
+/// Родитель, который не годится как id сессии (пустой, длиннее 128 символов, с управляющим
+/// символом, зарезервированный, сама сессия), пропускается без отказа. У существующей сессии
+/// родитель не меняется.
+#[tokio::test]
+async fn steps_parent_registers_child_session() {
+    let a = api("proxy-steps-parent", |_| {}).await;
+    let batch = |parent: Value, seq: u64| {
+        json!({"agent": "codex", "parent": parent,
+               "steps": [step(seq, "2026-12-07T10:00:00Z")]})
+    };
+    // родителя на сервере нет — сессия всё равно дочерняя
+    let r = post_steps(&a, &a.token, "s-child", batch(json!("s-parent"), 1)).await;
+    ok(&r, StatusCode::OK);
+    assert_eq!(parent_of(&a, "s-child").await, "s-parent");
+    let r = post_steps(
+        &a,
+        &a.token,
+        "s-root",
+        json!({"agent": "codex", "steps": [step(1, "2026-12-07T10:00:00Z")]}),
+    )
+    .await;
+    ok(&r, StatusCode::OK);
+    assert!(parent_of(&a, "s-root").await.is_null());
+    // неверный родитель — сессия без родителя, шаги записаны
+    let long = "p".repeat(129);
+    for (i, bad) in [
+        json!(""),
+        json!("   "),
+        json!(long),
+        json!("p\u{7}"),
+        json!("unattributed"),
+        // сама сессия
+        json!("s-bad-5"),
+        Value::Null,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = format!("s-bad-{i}");
+        let r = post_steps(&a, &a.token, &id, batch(bad.clone(), 1)).await;
+        ok(&r, StatusCode::OK);
+        assert!(parent_of(&a, &id).await.is_null(), "{bad}");
+    }
+    // родитель с пробелами по краям — без них
+    let r = post_steps(&a, &a.token, "s-trim", batch(json!(" s-parent "), 1)).await;
+    ok(&r, StatusCode::OK);
+    assert_eq!(parent_of(&a, "s-trim").await, "s-parent");
+    // существующая сессия: родитель не появляется и не меняется
+    let r = post_steps(&a, &a.token, "s-root", batch(json!("s-other"), 2)).await;
+    ok(&r, StatusCode::OK);
+    assert!(parent_of(&a, "s-root").await.is_null());
+    let r = post_steps(&a, &a.token, "s-child", batch(json!("s-other"), 2)).await;
+    ok(&r, StatusCode::OK);
+    assert_eq!(parent_of(&a, "s-child").await, "s-parent");
+}

@@ -7,8 +7,13 @@
 //!   [`NAME_MAX`] символов, с управляющими символами, зарезервированный), — [`Record::Usage`]:
 //!   только числа расхода (агент, модель, класс, usage, `errors` при статусе от 400, день UTC по
 //!   началу шага), `POST /usage/models` на сервер по умолчанию — настройками домашнего каталога,
-//!   «вне проекта». Имя модели до отправки — без управляющих символов, не длиннее [`NAME_MAX`]
-//!   символов (решение контроллера M9.1): иначе сервер отказывает всей пачке.
+//!   «вне проекта». Имя модели и класс запроса до отправки — без управляющих символов, не длиннее
+//!   [`NAME_MAX`] символов (решение контроллера M9.1; класс — итоговая рецензия M9.1, M1): иначе
+//!   сервер отказывает всей пачке.
+//! - **Субагент Codex** с регистрацией родителя ([`borrowed_parent`]; итоговая рецензия M9.1, I1)
+//!   пишет шаги под своим id сессии с полем `parent` пачки — id родителя: сервер заводит его сессию
+//!   дочерней, и она не попадает в «Последнее известное состояние» дайджеста. Родитель хранится и
+//!   в строке спула; шаги с разными родителями в одну пачку не попадают.
 //! - **Сервер записи** (решение контроллера M9.1). Адрес — поиском настроек проекта от `root`
 //!   регистрации (файлы `CLAUDE.md`/`AGENTS.md` вверх от корня, `~/.zeroaimemory/config.toml`)
 //!   **без** `ZAM_URL` окружения `serve`: посредник запущен из окружения одного агента, а пишет
@@ -46,9 +51,10 @@
 //!   - ответ шагов с `renumbered > 0` — строка в журнал; `warnings: ["secrets_masked"]` — строка
 //!     предупреждения; обе без текстов.
 //! - **Спул** `spool/` ([`super::spool`]): шаги — `<hex16>.jsonl`, строка на шаг (время, сессия,
-//!   агент, корень, решение, сервер, шаг); расход — `usage.jsonl`, строка на пачку с её
-//!   `batch_id` и сервером. Досылка — только на сервер строки. Пока у сессии есть файл спула, её
-//!   новые шаги дописываются туда же: порядок номеров сохраняется; файл сессии проверяется и на
+//!   агент, корень, решение, сервер, родитель — если есть, шаг); расход — `usage.jsonl`, строка
+//!   на пачку с её `batch_id` и сервером. Досылка — только на сервер строки (строка без
+//!   родителя — пачка без `parent`). Пока у сессии есть файл спула, её новые шаги дописываются
+//!   туда же: порядок номеров сохраняется; файл сессии проверяется и на
 //!   диске — его мог оставить прежний `serve`. Досылка — при запуске и по окончании паузы
 //!   сервера. Каталог спула пересматривается раз в `rescan_every` (30 с), в том числе при пустом
 //!   оглавлении (решение контроллера M9.1): прежний `serve` при закрытии (§9.5 — до 10 мин после
@@ -94,12 +100,12 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use zam_core::proxy::{FEATURE, Step, UsageBatch, UsageRow, limits};
+use zam_core::proxy::{FEATURE, RequestClass, Step, UsageBatch, UsageRow, limits};
 
 use super::log::log;
 use super::paths::{ProxyPaths, hex16};
 use super::pipeline::{PipelineOut, step_line};
-use super::project::{Projects, Registration};
+use super::project::{Projects, Registration, borrowed_parent};
 use super::spool::{self, Spool, line_records, trim_eol, unix_now};
 use crate::client::{CliError, Client, Retry, read_json};
 use crate::cmd::hook::cache::now_rfc3339;
@@ -150,7 +156,10 @@ pub enum Record {
     Step {
         reg: Arc<Registration>,
         session_id: String,
-        step: Step,
+        /// Id родителя, у которого взята регистрация ([`borrowed_parent`]); своя — `None`.
+        parent: Option<String>,
+        /// Шаг (`Box` — clippy `large_enum_variant`: шаг втрое больше строки расхода).
+        step: Box<Step>,
     },
     /// Расход запроса без регистрации или без id сессии.
     Usage { row: UsageRow },
@@ -289,13 +298,23 @@ fn day_of(at: &str) -> String {
     }
 }
 
-/// Имя модели для сервера (решение контроллера M9.1): без управляющих символов, первые
-/// [`NAME_MAX`] символов — сервер иначе отказывает всей пачке (400).
+/// Имя модели или класса запроса для сервера (решение контроллера M9.1): без управляющих
+/// символов, первые [`NAME_MAX`] символов — сервер иначе отказывает всей пачке (400).
 fn clean_name(s: &str) -> String {
     s.chars()
         .filter(|c| !c.is_control())
         .take(NAME_MAX)
         .collect()
+}
+
+/// Класс запроса для сервера (итоговая рецензия M9.1, M1): незнакомый ([`RequestClass::Other`],
+/// до 256 байт из заголовка агента) — через [`clean_name`]; известные короче предела. Пустым он
+/// не станет: классификатор пустой класс и управляющие символы не пропускает.
+fn clean_class(c: &RequestClass) -> RequestClass {
+    match c {
+        RequestClass::Other(s) => RequestClass::Other(clean_name(s)),
+        known => known.clone(),
+    }
 }
 
 /// Id сессии, который сервер примет: непустой, до [`NAME_MAX`] символов, без управляющих, не
@@ -307,14 +326,14 @@ fn session_ok(id: &str) -> bool {
         && !RESERVED_SESSION_IDS.contains(&id.trim())
 }
 
-/// Строка расхода шага (§5.3): агент, модель ([`clean_name`]), класс, usage, один запрос,
-/// ошибка при статусе от 400; день UTC по началу шага.
+/// Строка расхода шага (§5.3): агент, модель ([`clean_name`]), класс ([`clean_class`]), usage,
+/// один запрос, ошибка при статусе от 400; день UTC по началу шага.
 pub fn usage_row(step: &Step) -> UsageRow {
     UsageRow {
         day: day_of(&step.started_at),
         agent: step.agent.clone(),
         model: clean_name(step.model.as_deref().unwrap_or("")),
-        class: step.class.clone(),
+        class: clean_class(&step.class),
         requests: 1,
         errors: u64::from(step.status >= 400),
         usage: step.usage,
@@ -322,7 +341,9 @@ pub fn usage_row(step: &Step) -> UsageRow {
 }
 
 /// Запись по итогу разбора: шаг сессии с регистрацией и id, который сервер примет
-/// ([`session_ok`]), — [`Record::Step`] с моделью [`clean_name`]; иначе — [`Record::Usage`].
+/// ([`session_ok`]), — [`Record::Step`] с моделью [`clean_name`] и классом [`clean_class`]; у
+/// регистрации родителя — его id ([`borrowed_parent`], если сервер его примет); иначе —
+/// [`Record::Usage`].
 pub fn to_record(projects: &Projects, out: PipelineOut) -> Record {
     let id = out
         .info
@@ -332,16 +353,21 @@ pub fn to_record(projects: &Projects, out: PipelineOut) -> Record {
     let reg = id.and_then(|_| projects.lookup_for(&out.info));
     match (reg, id) {
         (Some(reg), Some(id)) => {
+            let parent = borrowed_parent(&out.info, &reg)
+                .filter(|p| session_ok(p))
+                .map(String::from);
             let mut step = out.step;
             step.model = step
                 .model
                 .as_deref()
                 .map(clean_name)
                 .filter(|m| !m.is_empty());
+            step.class = clean_class(&step.class);
             Record::Step {
                 reg,
                 session_id: id.to_string(),
-                step,
+                parent,
+                step: Box::new(step),
             }
         }
         _ => Record::Usage {
@@ -615,6 +641,8 @@ enum Flow {
 struct Pending {
     reg: Arc<Registration>,
     session_id: String,
+    /// Id родителя ([`Record::Step`]): у всех шагов пачки один.
+    parent: Option<String>,
     agent: String,
     steps: Vec<Step>,
     /// Размер каждого шага в JSON, байт.
@@ -632,6 +660,8 @@ struct Dest<'a> {
     solution: Option<&'a str>,
     /// Сервер сессии; `None` — без сверки с сервером настроек корня.
     server: Option<&'a str>,
+    /// Id родителя сессии (поле `parent` пачки); `None` — поля нет.
+    parent: Option<&'a str>,
 }
 
 /// Корень, решение и сервер пачки сессии.
@@ -650,10 +680,13 @@ struct SpoolStepOut<'a> {
     root: &'a str,
     solution: Option<&'a str>,
     server: Option<&'a str>,
+    /// Id родителя; нет — поля нет (строка как у прежней версии).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parent: Option<&'a str>,
     step: &'a Step,
 }
 
-/// Строка спула шага (чтение).
+/// Строка спула шага (чтение); строка прежней версии без `parent` — без родителя.
 #[derive(Deserialize)]
 struct SpoolStepIn {
     session_id: String,
@@ -663,6 +696,8 @@ struct SpoolStepIn {
     solution: Option<String>,
     #[serde(default)]
     server: Option<String>,
+    #[serde(default)]
+    parent: Option<String>,
     step: Step,
 }
 
@@ -796,6 +831,7 @@ impl Recorder {
             Record::Step {
                 reg,
                 session_id,
+                parent,
                 step,
             } => {
                 let hex = hex16(&step.agent, &session_id);
@@ -803,10 +839,15 @@ impl Recorder {
                     add(&self.stats.rejected, 1);
                     return;
                 }
+                // итоговая рецензия M9.1, I1: шаги с другим родителем — в другую пачку
+                if self.pending.get(&hex).is_some_and(|p| p.parent != parent) {
+                    self.flush_session(&hex);
+                }
                 let size = serde_json::to_vec(&step).map_or(0, |v| v.len());
                 let p = self.pending.entry(hex.clone()).or_insert_with(|| Pending {
                     reg: Arc::clone(&reg),
                     session_id,
+                    parent,
                     agent: step.agent.clone(),
                     steps: Vec::new(),
                     sizes: Vec::new(),
@@ -814,7 +855,7 @@ impl Recorder {
                     since: now,
                 });
                 p.reg = reg;
-                p.steps.push(step);
+                p.steps.push(*step);
                 p.sizes.push(size);
                 p.bytes += size;
                 if p.steps.len() >= self.opts.batch_max || p.bytes >= BATCH_BYTES {
@@ -1177,7 +1218,10 @@ impl Recorder {
             add(&self.stats.rejected, n);
             return Flow::Next;
         }
-        let body = json!({"agent": d.agent, "solution": d.solution, "steps": steps});
+        let mut body = json!({"agent": d.agent, "solution": d.solution, "steps": steps});
+        if let Some(parent) = d.parent {
+            body["parent"] = json!(parent);
+        }
         let path = format!("/sessions/{}/steps", encode_segment(d.session_id));
         match self.post(Path::new(d.root), d.server, true, &path, &body) {
             Sent::Ok(v) => {
@@ -1356,6 +1400,7 @@ impl Recorder {
                     root: d.root,
                     solution: d.solution,
                     server: d.server,
+                    parent: d.parent,
                     step,
                 })
                 .ok()
@@ -1517,8 +1562,8 @@ impl Recorder {
         self.reschedule(now);
     }
 
-    /// Досылка файла спула шагов `stem` пачками (подряд идущие строки одной сессии, корня и
-    /// сервера); повтор — остаток остаётся.
+    /// Досылка файла спула шагов `stem` пачками (подряд идущие строки одной сессии, корня,
+    /// решения, сервера и родителя); повтор — остаток остаётся.
     fn resend_steps(&mut self, stem: &str) {
         let path = self.spool.path(stem);
         let file = match File::open(&path) {
@@ -1564,6 +1609,7 @@ impl Recorder {
                     && b.root == s.root
                     && b.solution == s.solution
                     && b.server == s.server
+                    && b.parent == s.parent
             });
             let fits = same
                 && batch.len() < self.opts.batch_max
@@ -1607,6 +1653,7 @@ impl Recorder {
             session_id: &first.session_id,
             solution: first.solution.as_deref(),
             server: first.server.as_deref(),
+            parent: first.parent.as_deref(),
         };
         self.deliver_steps(&d, &steps, true)
     }
@@ -1713,6 +1760,7 @@ fn dest<'a>(hex: &'a str, p: &'a Pending, r: &'a Route) -> Dest<'a> {
         session_id: &p.session_id,
         solution: r.solution.as_deref(),
         server: r.server.as_deref(),
+        parent: p.parent.as_deref(),
     }
 }
 
@@ -1790,9 +1838,9 @@ pub(super) fn clean(s: &str) -> String {
 mod tests {
     use super::*;
     use crate::cmd::hook::Agent;
-    use crate::cmd::proxy::classify::classify_headers;
+    use crate::cmd::proxy::classify::{ReqInfo, classify_headers};
     use std::io::{Read, Write};
-    use zam_core::proxy::{ProxyMode, Quota, RequestClass, Usage};
+    use zam_core::proxy::{ProxyMode, Quota, Usage};
 
     fn tmp(name: &str) -> PathBuf {
         let d = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1997,7 +2045,8 @@ mod tests {
         Record::Step {
             reg: reg(session),
             session_id: session.to_string(),
-            step: step(seq, prompt),
+            parent: None,
+            step: Box::new(step(seq, prompt)),
         }
     }
 
@@ -2006,7 +2055,19 @@ mod tests {
         Record::Step {
             session_id: reg.session_id.clone(),
             reg,
-            step: step(seq, "a"),
+            parent: None,
+            step: Box::new(step(seq, "a")),
+        }
+    }
+
+    /// Шаг `seq` сессии субагента `session` с регистрацией родителя `parent` (итоговая рецензия
+    /// M9.1, I1); `with_parent` — `None`: шаг без родителя.
+    fn rec_child(session: &str, parent: &str, with_parent: Option<&str>, seq: u64) -> Record {
+        Record::Step {
+            reg: reg(parent),
+            session_id: session.to_string(),
+            parent: with_parent.map(String::from),
+            step: Box::new(step(seq, "a")),
         }
     }
 
@@ -2110,14 +2171,218 @@ mod tests {
         let projects = Projects::new(paths);
         match to_record(&projects, out()) {
             Record::Step {
-                reg, session_id, ..
+                reg,
+                session_id,
+                parent,
+                ..
             } => {
                 assert_eq!(session_id, "sess-rec-fx");
                 assert_eq!(reg.root, "/srv/app");
+                assert_eq!(parent, None, "своя регистрация — без родителя");
             }
             Record::Usage { .. } => panic!("ожидался шаг"),
         }
         assert_eq!(day_of("вчера"), &now_rfc3339()[..10]);
+    }
+
+    /// Итоговая рецензия M9.1, I1: субагент Codex со своим id и регистрацией родителя
+    /// (`parent_thread_id`) — шаг под своим id с id родителя; обычная сессия и Claude Code с тем
+    /// же родителем в сведениях — без родителя.
+    #[test]
+    fn codex_subagent_record_has_parent() {
+        let home = tmp("proxy-record-parent");
+        let paths = ProxyPaths::new(&home);
+        crate::cmd::proxy::project::write_registration(&paths, &reg("par-fx")).unwrap();
+        let projects = Projects::new(paths);
+        let meta = json!({"session_id": "child-fx", "turn_id": "t1",
+                          "parent_thread_id": "par-fx"});
+        let h = vec![(
+            "x-codex-turn-metadata".to_string(),
+            meta.to_string().into_bytes(),
+        )];
+        let out = |info: ReqInfo| PipelineOut {
+            session_hex: hex16(info.agent.name(), info.session_id.as_deref().unwrap()),
+            info,
+            step: step(1, "a"),
+        };
+        let child = classify_headers(Agent::Codex, &h);
+        match to_record(&projects, out(child.clone())) {
+            Record::Step {
+                reg,
+                session_id,
+                parent,
+                ..
+            } => {
+                assert_eq!(session_id, "child-fx");
+                assert_eq!(reg.session_id, "par-fx");
+                assert_eq!(parent.as_deref(), Some("par-fx"));
+            }
+            Record::Usage { .. } => panic!("ожидался шаг"),
+        }
+        // сама сессия родителя — без родителя
+        let mut own = child.clone();
+        own.session_id = Some("par-fx".to_string());
+        own.parent_session = None;
+        match to_record(&projects, out(own)) {
+            Record::Step { parent, .. } => assert_eq!(parent, None),
+            Record::Usage { .. } => panic!("ожидался шаг"),
+        }
+        // у Claude Code регистрация родителя не берётся: без регистрации — строка расхода
+        let mut claude = classify_headers(Agent::Claude, &[]);
+        claude.session_id = Some("child-fx".to_string());
+        claude.parent_session = Some("par-fx".to_string());
+        assert!(matches!(
+            to_record(&projects, out(claude)),
+            Record::Usage { .. }
+        ));
+    }
+
+    /// Итоговая рецензия M9.1, I1: пачка шагов субагента несёт `parent`, пачка обычной сессии —
+    /// без поля; шаги одной сессии с разными родителями уходят разными пачками.
+    #[test]
+    fn steps_batch_carries_parent() {
+        let home = tmp("proxy-record-batch-parent");
+        let (url, seen) = stub(Arc::new(accept_all));
+        let (tx, h, stats, _paths) = recorder(&home, &url);
+        tx.send(rec_child("child-b-fx", "par-b-fx", Some("par-b-fx"), 1))
+            .unwrap();
+        tx.send(rec_child("child-b-fx", "par-b-fx", None, 2))
+            .unwrap();
+        tx.send(rec("plain-b-fx", 1, "a")).unwrap();
+        wait("три шага приняты", || count(&stats.sent) == 3);
+        drop(tx);
+        h.join().unwrap();
+        let child = posts(&seen, "/api/v1/sessions/child-b-fx/steps");
+        assert_eq!(child.len(), 2, "{child:?}");
+        assert_eq!(seqs(&child[..1]), vec![1]);
+        assert_eq!(child[0]["parent"], "par-b-fx");
+        assert_eq!(seqs(&child[1..]), vec![2]);
+        assert!(child[1].get("parent").is_none(), "{}", child[1]);
+        let plain = posts(&seen, "/api/v1/sessions/plain-b-fx/steps");
+        assert_eq!(plain.len(), 1, "{plain:?}");
+        assert!(plain[0].get("parent").is_none(), "{}", plain[0]);
+    }
+
+    /// Итоговая рецензия M9.1, I1: родитель переживает спул. Пачка субагента после 503 — в спул
+    /// и при досылке снова с `parent`; спул, оставленный до запуска, — строка с родителем и строка
+    /// прежней версии без него (одна сессия) — разными пачками: с `parent` и без.
+    #[test]
+    fn spool_keeps_parent() {
+        let home = tmp("proxy-record-spool-parent");
+        let (url, seen) = stub(Arc::new(|_: &str, p: &str, n: usize| {
+            if p.starts_with("/api/v1/health") {
+                return health();
+            }
+            if p == "/api/v1/sessions/child-s-fx/steps" && n == 0 {
+                return Some((503, r#"{"status":503,"detail":"занят"}"#.to_string()));
+            }
+            accept_all("POST", p, n)
+        }));
+        // спул прежнего запуска: строка с родителем, затем строка прежней версии без поля
+        let paths = ProxyPaths::new(&home);
+        let st1 = step(1, "a");
+        let with = serde_json::to_string(&SpoolStepOut {
+            t: unix_now(),
+            session_id: "child-old-fx",
+            agent: "codex",
+            root: "/srv/app",
+            solution: None,
+            server: Some(url.as_str()),
+            parent: Some("par-old-fx"),
+            step: &st1,
+        })
+        .unwrap();
+        let st2 = step(2, "b");
+        let legacy = json!({"t": unix_now(), "session_id": "child-old-fx", "agent": "codex",
+                            "root": "/srv/app", "solution": null, "server": url, "step": st2})
+        .to_string();
+        // строка без родителя пишется, как у прежней версии, — без поля
+        let no_parent = serde_json::to_string(&SpoolStepOut {
+            t: 0,
+            session_id: "child-old-fx",
+            agent: "codex",
+            root: "/srv/app",
+            solution: None,
+            server: None,
+            parent: None,
+            step: &st2,
+        })
+        .unwrap();
+        assert!(!no_parent.contains("\"parent\""), "{no_parent}");
+        std::fs::create_dir_all(paths.spool_dir()).unwrap();
+        let hex = hex16("codex", "child-old-fx");
+        std::fs::write(
+            paths.spool_dir().join(format!("{hex}.jsonl")),
+            format!("{with}\n{legacy}\n"),
+        )
+        .unwrap();
+        let (tx, h, stats, paths) = recorder(&home, &url);
+        tx.send(rec_child("child-s-fx", "par-s-fx", Some("par-s-fx"), 1))
+            .unwrap();
+        wait("все шаги приняты", || count(&stats.sent) == 3);
+        wait("спул пуст", || spool_files(&paths).is_empty());
+        drop(tx);
+        h.join().unwrap();
+        let live = posts(&seen, "/api/v1/sessions/child-s-fx/steps");
+        assert_eq!(live.len(), 2, "отказ 503 и досылка: {live:?}");
+        assert!(live.iter().all(|b| b["parent"] == "par-s-fx"), "{live:?}");
+        let old = posts(&seen, "/api/v1/sessions/child-old-fx/steps");
+        assert_eq!(old.len(), 2, "{old:?}");
+        assert_eq!(seqs(&old[..1]), vec![1]);
+        assert_eq!(old[0]["parent"], "par-old-fx");
+        assert_eq!(seqs(&old[1..]), vec![2]);
+        assert!(old[1].get("parent").is_none(), "{}", old[1]);
+    }
+
+    /// Итоговая рецензия M9.1, M1: класс запроса длиннее предела сервера (200 байт, часть —
+    /// кириллица; классификатор пропускает до 256 байт) в шаге и строке расхода — первые 128
+    /// символов по границе символа, пачку сервер принимает. Пределы клиента — пределы сервера
+    /// (символы, не байты).
+    #[test]
+    fn long_class_cut_to_server_limit() {
+        assert_eq!(NAME_MAX, zam_store::proxy_steps::NAME_MAX_CHARS);
+        assert_eq!(NAME_MAX, zam_store::SESSION_ID_MAX_CHARS);
+        let kind = format!("{}{}", "x".repeat(60), "я".repeat(70));
+        assert_eq!(kind.len(), 200);
+        let meta = json!({"session_id": "sess-class-fx", "request_kind": kind});
+        let h = vec![(
+            "x-codex-turn-metadata".to_string(),
+            meta.to_string().into_bytes(),
+        )];
+        let info = classify_headers(Agent::Codex, &h);
+        assert_eq!(info.class, RequestClass::Other(kind.clone()));
+        let mut s = step(1, "a");
+        s.class = info.class.clone();
+        let raw = zam_core::proxy::StepsBatch {
+            agent: "codex".to_string(),
+            solution: None,
+            parent: None,
+            steps: vec![s.clone()],
+        };
+        assert!(zam_store::check_steps(&raw).is_err(), "без обрезки — 400");
+        let cut = format!("{}{}", "x".repeat(60), "я".repeat(68));
+        assert_eq!(usage_row(&s).class, RequestClass::Other(cut.clone()));
+        let home = tmp("proxy-record-class");
+        let paths = ProxyPaths::new(&home);
+        crate::cmd::proxy::project::write_registration(&paths, &reg("sess-class-fx")).unwrap();
+        let projects = Projects::new(paths);
+        let out = PipelineOut {
+            session_hex: hex16("codex", "sess-class-fx"),
+            info,
+            step: s,
+        };
+        let Record::Step { step, .. } = to_record(&projects, out) else {
+            panic!("ожидался шаг");
+        };
+        assert_eq!(step.class, RequestClass::Other(cut));
+        assert!(kind.starts_with(step.class.as_str()));
+        let b = zam_core::proxy::StepsBatch {
+            steps: vec![*step],
+            ..raw
+        };
+        assert!(zam_store::check_steps(&b).is_ok());
+        // известные классы не меняются
+        assert_eq!(clean_class(&RequestClass::Subagent), RequestClass::Subagent);
     }
 
     /// Решение контроллера M9.1: имя модели — без управляющих символов и не длиннее 128
@@ -2674,6 +2939,7 @@ mod tests {
                 root: "/srv/app",
                 solution: Some("0b3c2a8e-6f1d-4c5e-9a7b-1d2e3f405162"),
                 server: Some(url.as_str()),
+                parent: None,
                 step: &st,
             })
             .unwrap()
@@ -2746,6 +3012,7 @@ mod tests {
             root: "/srv/app",
             solution: Some("0b3c2a8e-6f1d-4c5e-9a7b-1d2e3f405162"),
             server: Some(url.as_str()),
+            parent: None,
             step: &st,
         })
         .unwrap();

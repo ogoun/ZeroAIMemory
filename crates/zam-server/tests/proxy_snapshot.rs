@@ -221,6 +221,62 @@ async fn digest_uses_steps_when_no_hook_snapshot() {
     assert!(sec.contains("Файлы: /home/u/proj/src/parser.rs"), "{sec}");
 }
 
+/// Итоговая рецензия M9.1, I1: шаги субагента со своим id сессии (пачка с `parent`, как у
+/// субагента Codex с регистрацией родителя) заводят сессию дочерней — `parent_id` родителя; её нет
+/// в «Последнем известном состоянии» дайджеста, хотя её шаги свежее и отметки конца нет. Корневая
+/// сессия с шагами без `parent` — в разделе, как прежде (раздел — при изменённых файлах).
+#[tokio::test]
+async fn subagent_steps_session_not_in_digest() {
+    let (a, tok) = world("subagent").await;
+    let edit = |path: &str| {
+        call(
+            "Edit",
+            json!({"file_path": path, "old_string": "a", "new_string": "b"}),
+        )
+    };
+    {
+        let _c = at("08:00");
+        register(&a, &tok, "C").await;
+        post_steps(
+            &a,
+            &tok,
+            "R",
+            json!([step(
+                1,
+                "08:00",
+                Some("корневой запрос"),
+                json!([edit("/home/u/proj/src/root.rs")])
+            )]),
+        )
+        .await;
+    }
+    {
+        let _c = at("08:12");
+        let mut s = step(1, "08:12", None, json!([edit("/home/u/proj/src/child.rs")]));
+        s["class"] = json!("subagent");
+        s["sub_id"] = json!("explorer");
+        let r = a
+            .tok(
+                &tok,
+                Method::POST,
+                "/api/v1/sessions/C-sub/steps",
+                Some(json!({"agent": "claude-code", "solution": G, "parent": "C",
+                            "steps": [s]})),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    }
+    let sub = session_json(&a, &tok, "C-sub").await;
+    assert_eq!(sub["parent_id"], "C", "{sub}");
+    assert!(sub["ended_at"].is_null(), "{sub}");
+    assert!(session_json(&a, &tok, "R").await["parent_id"].is_null());
+    let _c = at("08:40");
+    let text = digest(&a, &tok, "B").await;
+    let sec = section(&text).unwrap_or_else(|| panic!("нет раздела: {text}"));
+    assert!(sec.contains("Файлы: /home/u/proj/src/root.rs"), "{sec}");
+    assert!(!sec.contains("child.rs"), "сессия субагента: {sec}");
+}
+
 /// [решение контроллера M9.1] Сессия только с шагами: `GET …/snapshot` — 200, снимок из шагов с
 /// поводом `proxy` (не хранится); `PUT` с поводом `proxy` — 422, снимок не меняется. Сессия
 /// без шагов и снимка — 404, как прежде.
