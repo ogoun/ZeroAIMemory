@@ -8541,22 +8541,17 @@ fn post_tool_long_command_within_budget() {
         "Exit code 1\nNameError: name 'alpha' is not defined",
     );
     let stdin = ev.to_string();
-    // нормировка по тому же хуку на короткой команде в том же цикле: раннер CI Windows давал
-    // 404–421 мс при пределе 375 мс без изменений кода хуков (i:01M941RB12EZSR70YSW2M9B53N);
-    // занятая машина замедляет оба вызова, а разбор всех 50 000 слов (`is_dir` на каждое) стоит
-    // секунды — его предел по-прежнему ловит
-    let short = bash_fail(
-        &p,
-        "short",
-        "ls src web/e2e/ && python3 - <<'EOF'\nalpha\nEOF",
-        "Exit code 1\nNameError: name 'alpha' is not defined",
-    );
-    let (_, base) = p.hook_best(&url, "post-tool", "claude", short.to_string().as_bytes());
-    let limit = max_inner("post-tool").max(base * 2 + Duration::from_millis(50));
     let (_, inner) = p.hook_best(&url, "post-tool", "claude", stdin.as_bytes());
+    // 0.0.37-m9.1.1: тест-раннер, тривиальная ошибка и ожидаемый код выхода разбирали всю
+    // команду — 307 мс в отладочной сборке, 404–421 мс на раннере CI Windows
+    // (i:01M941RB12EZSR70YSW2M9B53N); теперь только начало, как `path_words`
+    eprintln!(
+        "ZAM_TIMING post-tool на команде {} байт: {inner:?}",
+        cmd.len()
+    );
     assert!(
-        inner <= limit,
-        "post-tool на команде {} байт: {inner:?} (короткая команда {base:?}, предел {limit:?})",
+        inner <= max_inner("post-tool"),
+        "post-tool на команде {} байт: {inner:?}",
         cmd.len()
     );
     seen.lock().unwrap().clear();
