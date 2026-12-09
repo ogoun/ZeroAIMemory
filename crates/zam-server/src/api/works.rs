@@ -991,6 +991,7 @@ pub(crate) async fn package(
         "items": [],
         "tokens": tokens,
         "rules_tokens": 0,
+        "project_rules_tokens": 0,
         "timings": {
             "collect_ms": collect_ms,
             "record_ms": record_ms,

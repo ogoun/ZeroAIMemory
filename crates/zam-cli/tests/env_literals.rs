@@ -23,6 +23,11 @@ const EXPLICIT: &[(&str, &str)] = &[
          `#[ignore]`-тест `snapshot::codex::tests::live_journal` (`cargo nextest … \
          --run-ignored only`); задаётся на одну команду, в окружении службы и пользователя её нет",
     ),
+    (
+        "ZAM_TIMING",
+        "не переменная, а метка строки замера в печати теста (`eprintln!` модульного теста \
+         `cmd/proxy/spool.rs`, M9.1): из окружения `zam` её не читает",
+    ),
 ];
 
 /// Файлы `.rs` каталога `dir` рекурсивно.

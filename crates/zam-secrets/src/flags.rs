@@ -2,8 +2,9 @@
 //! паролей и токенов в аргументах команд, которых остальные правила сканера не знают.
 //!
 //! Перенесены из клиента `zam` (`snapshot::mask_flags`, задача 17a M6). Применяются двумя путями:
-//! - [`mask_flags`] — текст команды целиком (первая строка команды снимка сессии, клиент): в
-//!   [`crate::mask_text`] эта функция не входит;
+//! - [`mask_flags`] — текст команды целиком (первая строка команды снимка сессии, клиент; команды
+//!   оболочки посредника памяти M9.1): в [`crate::mask_text`] эта функция не входит. Только здесь
+//!   — правила PowerShell ([`PS_PARAM`], [`PS_SECURE`]; M9.1 T5, раунд исправлений 2);
 //! - [`code_flag_ranges`] — **только внутри кода** Markdown (участки маски секретов
 //!   [`crate::code::mask_code_regions`] — объединение наборов по CommonMark, правил круга 2 и
 //!   широкого, каждый набор по отдельности, [`crate::code::mask_code_region_sets`]: строки блоков в
@@ -56,6 +57,32 @@ const LONG: usize = 0;
 const USER_PASS: usize = 1;
 const HEADER: usize = 2;
 const GLUED_P: usize = 3;
+/// Параметр PowerShell с одним дефисом и секретным именем ([`PS_NAMES`], без учёта регистра):
+/// `-Password X`, `-Token 'a b'`, `-ApiKey:X`, `-Password: X` (M9.1 T5, раунд исправлений 2,
+/// **[решение контроллера M9.1]**). Значение — слово или строка в кавычках; выражение
+/// PowerShell (`$…`, `(…)`, `@…`) и следующий параметр (`-Force`) — не значение. Только в
+/// [`mask_flags`]: в сканер (код Markdown) правило не входит — это сменило бы маску сохранённых
+/// объектов без повышения [`crate::RULES_VERSION`] **[решение исполнителя M9.1]**.
+const PS_PARAM: usize = 4;
+/// `ConvertTo-SecureString <значение> -AsPlainText` (и `-String <значение>`): значение — пароль
+/// открытым текстом, если после командлета есть `-AsPlainText` ([`secure_string_values`]; M9.1
+/// T5, раунд исправлений 2, **[решение контроллера M9.1]**). Только в [`mask_flags`], как
+/// [`PS_PARAM`].
+const PS_SECURE: usize = 5;
+/// Число правил.
+const RULES: usize = 6;
+
+/// Имена параметров PowerShell с паролем или токеном (строчными; сравнение без учёта регистра).
+const PS_NAMES: &[&str] = &[
+    "password",
+    "passwd",
+    "pwd",
+    "token",
+    "accesstoken",
+    "apikey",
+    "secret",
+    "clientsecret",
+];
 
 /// Имена длинных флагов с паролем или токеном (строчными; сравнение без учёта регистра).
 const LONG_NAMES: &[&str] = &[
@@ -84,6 +111,11 @@ static HEADER_RE: LazyLock<Regex> = LazyLock::new(|| {
     )
     .expect("regex")
 });
+
+/// Командлет `ConvertTo-SecureString` ([`PS_SECURE`]); ASCII-граница слова — как у
+/// [`CODE_GATES`]: в команде бывает кириллица.
+static SECURE_STRING_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i-u)\bConvertTo-SecureString\b").expect("regex"));
 
 /// Команды, у которых флаги `-p` и `-u` значат пароль: mysql-подобные и `sshpass`; HTTP-клиенты.
 static GATES: LazyLock<[Regex; 2]> = LazyLock::new(|| {
@@ -186,10 +218,10 @@ fn value_end(text: &str, p: usize) -> Option<usize> {
 /// начатые внутри него (они — внутри маскируемого значения), а отвергнутое — нет (круг правок 3
 /// задачи 5 M7.1: иначе отвергнутое совпадение прятало соседнее, а маска другого правила его
 /// убирала — и повторная маскировка находила новое).
-fn dash_flags(text: &str, enabled: [bool; 4], f: &mut dyn FnMut(DashFlag) -> bool) {
+fn dash_flags(text: &str, enabled: [bool; RULES], f: &mut dyn FnMut(DashFlag) -> bool) {
     let b = text.as_bytes();
-    let mut last_end = [0usize; 4];
-    let mut emit = |d: DashFlag, last_end: &mut [usize; 4]| {
+    let mut last_end = [0usize; RULES];
+    let mut emit = |d: DashFlag, last_end: &mut [usize; RULES]| {
         // знак перед флагом (пробел, кавычка) может быть концом прежнего значения: закрывает
         // только сам флаг, начатый внутри взятого совпадения
         let (rule, flag, end) = (d.rule, d.flag, d.whole.end);
@@ -201,6 +233,13 @@ fn dash_flags(text: &str, enabled: [bool; 4], f: &mut dyn FnMut(DashFlag) -> boo
     while let Some(j) = b[i..].iter().position(|&c| c == b'-') {
         let at = i + j;
         i = at + 1;
+        // параметр PowerShell — в дополнение к правилам ниже (`-password` — и кандидат `-p`)
+        if enabled[PS_PARAM]
+            && b.get(at + 1).is_some_and(u8::is_ascii_alphabetic)
+            && let Some(d) = ps_param(text, at)
+        {
+            emit(d, &mut last_end);
+        }
         match b.get(at + 1) {
             Some(b'p') if enabled[GLUED_P] => {
                 if let Some(start) = lead_at(text, at, false)
@@ -297,6 +336,120 @@ fn dash_flags(text: &str, enabled: [bool; 4], f: &mut dyn FnMut(DashFlag) -> boo
     }
 }
 
+/// Начало литерала PowerShell с `p`: не выражение (`$…`, `(…)`, `@…`) и не параметр (`-…`).
+fn ps_literal(text: &str, p: usize) -> bool {
+    !matches!(
+        text.as_bytes().get(p),
+        None | Some(b'-' | b'$' | b'(' | b'@')
+    )
+}
+
+/// Параметр PowerShell с секретным именем ([`PS_PARAM`]) на дефисе `at`: `-Имя значение`,
+/// `-Имя:значение`, `-Имя: значение`; перед дефисом — начало текста или пробел.
+fn ps_param(text: &str, at: usize) -> Option<DashFlag> {
+    let start = lead_at(text, at, false)?;
+    let name = at + 1;
+    let nn = text[name..]
+        .bytes()
+        .take_while(u8::is_ascii_alphanumeric)
+        .count();
+    let n = &text[name..name + nn];
+    if !PS_NAMES.iter().any(|x| x.eq_ignore_ascii_case(n)) {
+        return None;
+    }
+    let p = name + nn;
+    let p = if text.as_bytes().get(p) == Some(&b':') {
+        skip_ws(text, p + 1)
+    } else {
+        let w = skip_ws(text, p);
+        if w == p {
+            return None;
+        }
+        w
+    };
+    if !ps_literal(text, p) {
+        return None;
+    }
+    let end = value_end(text, p)?;
+    Some(DashFlag {
+        rule: PS_PARAM,
+        flag: at,
+        whole: start..end,
+        value: p..end,
+        user: None,
+    })
+}
+
+/// Позиция последнего `-AsPlainText` (без учёта регистра; `-AsPlainTextX` — тоже) в `text`.
+fn last_as_plain_text(text: &str) -> Option<usize> {
+    const FLAG: &[u8] = b"-asplaintext";
+    let b = text.as_bytes();
+    (0..b.len().saturating_sub(FLAG.len() - 1))
+        .rev()
+        .find(|&i| b[i] == b'-' && b[i..i + FLAG.len()].eq_ignore_ascii_case(FLAG))
+}
+
+/// Значения `ConvertTo-SecureString` ([`PS_SECURE`]): совпадение и значение (в кавычках — с
+/// ними). Значение — первый позиционный аргумент после командлета или значение `-String`
+/// (`-String:X`); прочие параметры (`-AsPlainText`, `-Force`, `-Key:X`) пропускаются. Пароль —
+/// только если после командлета в тексте есть `-AsPlainText`.
+///
+/// Граница инструкции (`;`, `|`, перевод строки) не учитывается **[решение исполнителя M9.1]**:
+/// она бывает внутри значения другого правила (`--token a;b`), маска её убирает, и повторная
+/// маскировка нашла бы новое значение — идемпотентность важнее, а лишняя маска безопаснее
+/// утечки. Признак и выбор значения монотонны: маска только убирает `-AsPlainText` и превращает
+/// аргументы в метки.
+fn secure_string_values(text: &str) -> Vec<(Range<usize>, Range<usize>)> {
+    let mut found = SECURE_STRING_RE.find_iter(text).peekable();
+    if found.peek().is_none() {
+        return Vec::new();
+    }
+    let Some(flag) = last_as_plain_text(text) else {
+        return Vec::new();
+    };
+    let b = text.as_bytes();
+    let mut out = Vec::new();
+    for m in found {
+        if flag < m.end() {
+            continue;
+        }
+        let mut p = skip_ws(text, m.end());
+        while p < text.len() {
+            if b[p] != b'-' {
+                if ps_literal(text, p)
+                    && let Some(e) = value_end(text, p)
+                {
+                    out.push((m.start()..e, p..e));
+                }
+                break;
+            }
+            let nn = text[p + 1..]
+                .bytes()
+                .take_while(u8::is_ascii_alphanumeric)
+                .count();
+            let q = p + 1 + nn;
+            let colon = b.get(q) == Some(&b':');
+            if text[p + 1..q].eq_ignore_ascii_case("string") {
+                let v = skip_ws(text, q + usize::from(colon));
+                if ps_literal(text, v)
+                    && let Some(e) = value_end(text, v)
+                {
+                    out.push((m.start()..e, v..e));
+                }
+                break;
+            }
+            // параметр со значением через `:` (`-Key:X`, `-Force:$true`) — вместе со значением
+            let after = if colon {
+                value_end(text, q + 1).unwrap_or(q + 1)
+            } else {
+                q
+            };
+            p = skip_ws(text, after);
+        }
+    }
+    out
+}
+
 /// Значение — заглушка из заглавных латинских букв и `_` (`TOKEN`, `PASSWORD`, `PASS_WORD`), от
 /// трёх до [`CAPS_PLACEHOLDER_MAX`] знаков, хотя бы одна буква: так пишут место для значения, а не
 /// само значение; длинная строка заглавных (`XKQZJWPRMVNBTLHGFDSAYUEIOC`) — уже похожа на ключ.
@@ -316,7 +469,7 @@ const CAPS_PLACEHOLDER_MAX: usize = 24;
 /// значения, числовые `uid:gid` и уже замаскированное — не значения.
 fn flag_values(
     text: &str,
-    enabled: [bool; 4],
+    enabled: [bool; RULES],
     gate: &dyn Fn(usize, Range<usize>) -> bool,
 ) -> Vec<Range<usize>> {
     let mut out = Vec::new();
@@ -368,6 +521,11 @@ fn flag_values(
         let user = d.user.map(|u| &text[u]);
         take(d.rule, d.whole, d.value, user)
     });
+    if enabled[PS_SECURE] {
+        for (whole, value) in secure_string_values(text) {
+            take(PS_SECURE, whole, value, None);
+        }
+    }
     if enabled[HEADER] {
         // отвергнутое совпадение заголовка следующих не прячет (см. [`dash_flags`]): поиск — с
         // позиции за его началом, а если в значении метка — сразу за последней меткой (все
@@ -399,7 +557,10 @@ fn flag_values(
 ///   `--api-key`, `--secret`, …);
 /// - `-u user:pass`/`--user user:pass` у curl, wget и подобных (числовые `uid:gid` — нет);
 /// - значение заголовка `Authorization:` (`Bearer X`, `Basic X`, `Token X`) и `X-Api-Key:`;
-///   ссылка на переменную (`Bearer $TOKEN`) и сама схема не маскируются.
+///   ссылка на переменную (`Bearer $TOKEN`) и сама схема не маскируются;
+/// - PowerShell: `-Password X`, `-Token:X`, `-ApiKey 'a b'` (и `-Passwd`, `-Pwd`, `-AccessToken`,
+///   `-Secret`, `-ClientSecret`; без учёта регистра) и `ConvertTo-SecureString X -AsPlainText`
+///   (M9.1 T5); обычные параметры (`-Path X`) не трогаются.
 ///
 /// Значение заменяется меткой [`SECRET_MARK`]; ссылки на переменные (`$X`, `%X%`), заглушки
 /// (`<…>`, `TOKEN`) и уже замаскированные значения остаются — повторный вызов ничего не меняет
@@ -408,7 +569,14 @@ fn flag_values(
 /// по всему `text` (это одна команда).
 pub fn mask_flags(text: &str) -> String {
     let [mysql, curl] = &*GATES;
-    let enabled = [true, curl.is_match(text), true, mysql.is_match(text)];
+    let enabled = [
+        true,
+        curl.is_match(text),
+        true,
+        mysql.is_match(text),
+        true,
+        true,
+    ];
     let mut ranges = flag_values(text, enabled, &|_, _| true);
     if ranges.is_empty() {
         return text.to_string();
@@ -508,7 +676,8 @@ fn flags_in_regions(text: &str, regions: &[CodeRegion]) -> Vec<Range<usize>> {
         cache[k].set((unit.start, open));
         open
     };
-    flag_values(&buf, [true; 4], &gate)
+    // правила PowerShell — только в `mask_flags` (см. [`PS_PARAM`])
+    flag_values(&buf, [true, true, true, true, false, false], &gate)
         .into_iter()
         .filter_map(|r| {
             let (bs, ts, len) = map[region_of(r.start)];
@@ -578,7 +747,7 @@ mod tests {
     /// одного правила не пересекаются.
     fn dash(text: &str) -> Vec<(usize, String, String, Option<String>)> {
         let mut out = Vec::new();
-        dash_flags(text, [true; 4], &mut |d| {
+        dash_flags(text, [true; RULES], &mut |d| {
             out.push((
                 d.rule,
                 text[d.whole].to_string(),
@@ -632,6 +801,79 @@ mod tests {
             assert!(dash(t).is_empty(), "{t:?}: {:?}", dash(t));
         }
         assert_eq!(dash(" -pa -pb -u x:y").len(), 3);
+    }
+
+    /// M9.1 T5, раунд исправлений 2: параметр PowerShell с секретным именем — значение словом, в
+    /// кавычках, через `:` (и `: `), имя без учёта регистра; выражение, следующий параметр,
+    /// обычные параметры, флаг, склеенный с текстом, и параметр без значения — нет.
+    #[test]
+    fn ps_param_cases() {
+        let ps = |t: &str| -> Vec<String> {
+            dash(t)
+                .into_iter()
+                .filter(|d| d.0 == PS_PARAM)
+                .map(|d| d.2)
+                .collect()
+        };
+        assert_eq!(ps(" -Password abc"), ["abc"]);
+        assert_eq!(ps("-token 'a b'"), ["'a b'"]);
+        assert_eq!(ps(" -ApiKey:k1"), ["k1"]);
+        assert_eq!(ps(" -ClientSecret: k2"), ["k2"]);
+        assert_eq!(
+            ps(" -PWD x -AccessToken y -Secret z -Passwd w"),
+            ["x", "y", "z", "w"]
+        );
+        for t in [
+            " -Path C:\\x",
+            " -Force",
+            " -Password $env:PW",
+            " -Token (Get-Secret)",
+            " -Password -Force",
+            "x-Password abc",
+            " -PasswordFile f",
+            " -Password",
+        ] {
+            assert!(ps(t).is_empty(), "{t:?}: {:?}", ps(t));
+        }
+    }
+
+    /// M9.1 T5, раунд исправлений 2: `ConvertTo-SecureString` — первый позиционный аргумент или
+    /// `-String` (и `-String:`) при `-AsPlainText` после командлета; параметры перед значением
+    /// (`-Force`, `-Key:X`) пропускаются; переменная, выражение, `-AsPlainText` только перед
+    /// командлетом или его нет — значения нет.
+    #[test]
+    fn secure_string_cases() {
+        let v = |t: &str| -> Vec<String> {
+            secure_string_values(t)
+                .into_iter()
+                .map(|(_, r)| t[r].to_string())
+                .collect()
+        };
+        assert_eq!(
+            v("ConvertTo-SecureString 'P@ss w' -AsPlainText -Force"),
+            ["'P@ss w'"]
+        );
+        assert_eq!(
+            v("$s = convertto-securestring -String abc -asplaintext -force"),
+            ["abc"]
+        );
+        assert_eq!(
+            v("ConvertTo-SecureString -AsPlainText -Force -Key:k1 -String:abc"),
+            ["abc"]
+        );
+        assert_eq!(
+            v("ConvertTo-SecureString -Force:$true \"a;b\" -AsPlainText"),
+            ["\"a;b\""]
+        );
+        for t in [
+            "ConvertTo-SecureString abc",
+            "ConvertTo-SecureString $plain -AsPlainText",
+            "ConvertTo-SecureString (Get-Content f) -AsPlainText",
+            "-AsPlainText; ConvertTo-SecureString abc",
+            "ConvertTo-SecureString -AsPlainText",
+        ] {
+            assert!(v(t).is_empty(), "{t:?}: {:?}", v(t));
+        }
     }
 
     /// Значение заголовка — после `:`, кавычки и схемы; JSON и YAML.

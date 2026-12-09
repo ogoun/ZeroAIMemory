@@ -1,4 +1,8 @@
 //! `zam status` против настоящего zam-server в том же процессе тестов.
+//!
+//! Release: подмену версии клиента `ZAM_TEST_VERSION` читает только отладочная сборка (ловушка
+//! i:01M9B4J4VCEEYA2K7ENREM9Q12) — тест на ней в release пропускается (`ignore`, решение
+//! контроллера M9.1 i:01M9B9NHQNEW1TA1QJ4S1EHP6Z).
 mod common;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -265,6 +269,10 @@ async fn missing_token_exit_3_prints_server() {
 /// (как `zam update --check`), в JSON — `client {version, update_available}`; сервер
 /// недоступен — только версия клиента.
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: подмены ZAM_TEST_* и точки сбоя читает только отладочная сборка (см. шапку файла)"
+)]
 async fn status_shows_client_and_update_hint() {
     let (url, token) = start("client-ver").await;
     let v = env!("CARGO_PKG_VERSION");
@@ -321,7 +329,11 @@ async fn status_shows_client_and_update_hint() {
     ];
     let o = run(down, Some("0.0.1")).await.unwrap();
     assert_eq!(o.status.code(), Some(2), "{}", err(&o));
-    assert_eq!(out(&o), "Клиент:   zam 0.0.1\n", "{}", err(&o));
+    // первая строка — клиент; ниже — строка посредника памяти (он локальный, M9.1 задача 11)
+    let s = out(&o);
+    assert!(s.starts_with("Клиент:   zam 0.0.1\n"), "{s}{}", err(&o));
+    assert!(s.contains("\nПосредник памяти: "), "{s}{}", err(&o));
+    assert!(!s.contains("Сервер:"), "{s}");
     assert!(err(&o).contains("недоступен"), "{}", err(&o));
 }
 

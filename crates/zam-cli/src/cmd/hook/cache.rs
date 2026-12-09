@@ -3,9 +3,10 @@
 //! - `triggers.json` — `{etag, fetched_at, server, solution, triggers}` из `GET /triggers`
 //!   (`If-None-Match` → 304 — кэш остаётся, обновляется `fetched_at`); кэш другого сервера или
 //!   решения не используется; битый — игнорируется и переписывается при следующем обновлении;
-//! - `hooks.json` — `{fetched_at, server, hooks, preprocess?}`: настройки типов подсказок с
-//!   сервера из ответа `/recall(session_start)` (R5) и его `hooks.preprocess` (M8.4 §3,
-//!   [`PreprocessHook`]);
+//! - `hooks.json` — `{fetched_at, server, hooks, preprocess?, proxy?}`: настройки типов подсказок
+//!   с сервера из ответа `/recall(session_start)` (R5), его `hooks.preprocess` (M8.4 §3,
+//!   [`PreprocessHook`]) и режимы проекта посредника памяти `hooks.proxy.modes` (M9.1 §6.2,
+//!   [`proxy_modes`]);
 //! - `shown-<сессия>.json` — `{shown, reminded, pre_calls?, pre_at?, remind?}`: записи, уже
 //!   показанные `pre-tool` в этой сессии, признак напоминания `checkpoint`, счётчик вызовов
 //!   `pre-tool` и номер вызова показа записи (повтор через 30 вызовов, M8.7 §4.3) и время
@@ -70,6 +71,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use zam_core::proxy::ProjectModes;
 
 use super::{Env, HookFlags};
 use crate::client::{CliError, Client, EXIT_UNREACHABLE, read_json};
@@ -147,6 +149,10 @@ struct HooksCache {
     /// `hooks.preprocess` ответа (M8.4 §3); нет (старый сервер или кэш) — препроцессинга нет.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     preprocess: Option<PreprocessHook>,
+    /// Режимы проекта посредника памяти `hooks.proxy.modes` (M9.1 §6.2); нет (старый сервер или
+    /// кэш) — `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    proxy: Option<ProjectModes>,
 }
 
 /// Локальный препроцессинг запроса пользователя для хука `prompt` (M8.4 §3, §11): `hooks.preprocess
@@ -1247,19 +1253,40 @@ pub fn read_server_hooks(env: &Env) -> Option<(HookFlags, Option<PreprocessHook>
         .map(|c| (c.hooks, c.preprocess))
 }
 
-/// Запоминает настройки сервера из ответа `/recall(session_start)`: `hooks` и
-/// `hooks.preprocess` (M8.4; нет — `None`).
+/// Режимы проекта посредника памяти `hooks.proxy.modes` из `hooks.json` (M9.1 §6.2): регистрация
+/// сессии хуком `prompt`, если `session-start` её не записал; битый, нет — `None`.
+pub fn read_proxy_modes(env: &Env) -> Option<ProjectModes> {
+    read_json_file::<HooksCache>(&hooks_path(env))
+        .ok()
+        .flatten()
+        .and_then(|c| c.proxy)
+}
+
+/// Режимы проекта посредника памяти из ответа `/recall(session_start)` — `hooks.proxy.modes`
+/// (M9.1 §6.2); нет поля (старый сервер) или не разбирается — `None`.
+pub fn proxy_modes(v: &Value) -> Option<ProjectModes> {
+    let m = &v["hooks"]["proxy"]["modes"];
+    if !m.is_object() {
+        return None;
+    }
+    serde_json::from_value(m.clone()).ok()
+}
+
+/// Запоминает настройки сервера из ответа `/recall(session_start)`: `hooks`, `hooks.preprocess`
+/// (M8.4) и `hooks.proxy.modes` (M9.1); нет — `None`.
 pub fn write_server_hooks(
     env: &Env,
     server: &str,
     hooks: HookFlags,
     preprocess: Option<PreprocessHook>,
+    proxy: Option<ProjectModes>,
 ) {
     let c = HooksCache {
         fetched_at: now_rfc3339(),
         server: server.to_string(),
         hooks,
         preprocess,
+        proxy,
     };
     if let Err(e) = write_json_file(&hooks_path(env), &c) {
         env.log(&format!("запись hooks.json: {e}"));
@@ -1307,8 +1334,13 @@ pub fn had_edits(env: &Env, session: &str) -> bool {
 }
 
 pub fn holdout_path(env: &Env, session: &str) -> PathBuf {
-    env.cache_dir()
-        .join(format!("holdout-{}", session_file_part(session)))
+    holdout_in(&env.cache_dir(), session)
+}
+
+/// Маркер контрольной группы сессии `session` в каталоге кэша `cache` — и до [`Env`] (проверка
+/// заметки посредника, M9.1, задача 11).
+pub fn holdout_in(cache: &Path, session: &str) -> PathBuf {
+    cache.join(format!("holdout-{}", session_file_part(session)))
 }
 
 /// Ставит (`on`) или снимает маркер контрольной группы A/B сессии (M6 §12). Ставится каждый раз
@@ -1912,13 +1944,19 @@ mod tests {
         assert_eq!(std::fs::read(&q).unwrap(), body, "очередь на месте");
         let got = log();
         assert_eq!(got.lines().count(), 1, "{got}");
-        assert!(
-            got.contains(
-                "checkpoint files/changed: очередь не отправлена — остаток бюджета меньше 15 мс \
-                 (прошло 5"
-            ),
-            "{got}"
-        );
+        // прошло не меньше 5 с; под нагрузкой и 6128 мс (i:01M8VEAZRYEJDB6RFC4ZNG6NVM)
+        let head = "checkpoint files/changed: очередь не отправлена — остаток бюджета меньше 15 мс \
+                    (прошло ";
+        let tail = got
+            .split_once(head)
+            .map(|(_, t)| t)
+            .unwrap_or_else(|| panic!("{got}"));
+        let ms: u64 = tail
+            .split(" мс")
+            .next()
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_else(|| panic!("{got}"));
+        assert!(ms >= 5_000, "{got}");
     }
 
     fn line(path: &str, symbols: usize) -> Changed {

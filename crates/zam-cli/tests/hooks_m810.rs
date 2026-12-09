@@ -22,6 +22,12 @@
 //! дочернему `zam` недоступна, F5) — агента среди предков `zam` нет, привязка ложится на родителя,
 //! живой процесс теста; агентом он считается по отладочной подмене `ZAM_TEST_BINDING_AGENT=parent`;
 //! процесса нет — заведомо свободный pid.
+//!
+//! Release: подмены `ZAM_TEST_KIMI_INJECT_MIN`, `ZAM_TEST_BINDING_AGENT` с
+//! `ZAM_TEST_LOCAL_COLLECT_MS` и `ZAM_TEST_PANIC_AFTER_EMIT` читает только отладочная сборка
+//! (ловушка i:01M9B4J4VCEEYA2K7ENREM9Q12) — тесты на них, в том числе через константы `MIN_290`,
+//! `INJECT` и `INJECT_OFF`, в release пропускаются (`ignore`, решения контроллера M9.1
+//! i:01M9B9NHQNEW1TA1QJ4S1EHP6Z, i:01M9BM7MK4EZHS44K8J039758T); щедрый бюджет `ROOMY` — не опора.
 mod common;
 use std::path::PathBuf;
 use std::process::Output;
@@ -701,6 +707,10 @@ fn start_inject(p: &Proj, session: &str) {
 /// в очередь. Выданное снято с очереди, токен ошибки — в подтверждениях, учёт `pre-tool` — по
 /// выдаче; следующий запрос его не повторяет; вставлять нечего — результат не трогается.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: подмены ZAM_TEST_* и точки сбоя читает только отладочная сборка (см. шапку файла)"
+)]
 fn kimi_inject_short_output() {
     let _g = serial();
     let p = Proj::new("inject-short");
@@ -767,6 +777,10 @@ fn kimi_inject_short_output() {
 /// трогается, очередь ждёт; 1999 единиц — вставка. Единицы UTF-16, а не символы и не байты:
 /// эмодзи — пара суррогатов, кириллица — одна единица и два байта.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: подмены ZAM_TEST_* и точки сбоя читает только отладочная сборка (см. шапку файла)"
+)]
 fn utf16_exactly_2000_untouched() {
     let _g = serial();
     let p = Proj::new("inject-2000");
@@ -833,6 +847,10 @@ fn read_ok(p: &Proj, session: &str, path: &str, output: &str) -> Value {
 /// трогается; следующий короткий результат несёт свой вывод первым, затем очередь по ценности
 /// (ошибка, затем знание о файле), без обрезки и без повторов.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: подмены ZAM_TEST_* и точки сбоя читает только отладочная сборка (см. шапку файла)"
+)]
 fn long_output_queued_next_short_delivers() {
     let _g = serial();
     let p = Proj::new("inject-long");
@@ -898,6 +916,10 @@ fn long_output_queued_next_short_delivers() {
 /// кодом (`grep` с кодом 1 — исход, а не сбой): результат не переписывается; подсказка уходит со
 /// следующим коротким результатом.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: подмены ZAM_TEST_* и точки сбоя читает только отладочная сборка (см. шапку файла)"
+)]
 fn post_tool_failure_queued() {
     let _g = serial();
     let p = Proj::new("inject-failure");
@@ -992,6 +1014,10 @@ fn scenario(p: &Proj, envs: &[(&str, &str)]) -> (Vec<String>, Vec<Value>) {
 /// запроса — `output_limit` ровно 7500 − 1500: журнала изменений в проекте нет, места строки
 /// буфера тоже (M8.10 §17.6в п. 3).
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: подмены ZAM_TEST_* и точки сбоя читает только отладочная сборка (см. шапку файла)"
+)]
 fn kimi_281_unchanged() {
     let _g = serial();
     let base = Proj::new("inject-281-off");
@@ -1042,6 +1068,10 @@ fn kimi_281_unchanged() {
 /// весь канал своему ответу; строка решения в `hooks.log` — раз за сессию (и при `resume`); кэш
 /// версии не переписан (ключ совпал — без пробы).
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: подмены ZAM_TEST_* и точки сбоя читает только отладочная сборка (см. шапку файла)"
+)]
 fn session_start_additional_context() {
     let _g = serial();
     let p = Proj::new("inject-start");
@@ -1117,6 +1147,10 @@ fn session_start_additional_context() {
 /// `ZAM_KIMI_INJECT=0`) снят, его ссылки — в выданных: знание о файле с той же ссылкой вставка не
 /// повторяет (подсказка к ошибке — выдаётся), `prompt` старый дайджест не выдаёт.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: подмены ZAM_TEST_* и точки сбоя читает только отладочная сборка (см. шапку файла)"
+)]
 fn inject_start_remembers_digest_ids() {
     let _g = serial();
     let p = Proj::new("inject-start-ids");
@@ -1181,6 +1215,10 @@ fn inject_start_remembers_digest_ids() {
 /// §4.3: `ZAM_KIMI_INJECT=0` (и `off`) у Kimi ≥ порога — как у 2.8.1: дайджест и подсказки — в
 /// очередь, результат инструмента не трогается; в `hooks.log` — «со следующим запросом».
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: подмены ZAM_TEST_* и точки сбоя читает только отладочная сборка (см. шапку файла)"
+)]
 fn kimi_inject_env_off() {
     let _g = serial();
     let p = Proj::new("inject-env-off");
@@ -1236,6 +1274,10 @@ fn kimi_inject_env_off() {
 /// новую сессию — `s-live` ни в один список. Срок сбора — с запасом на занятую машину.
 #[cfg(any(windows, target_os = "linux"))]
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: подмены ZAM_TEST_* и точки сбоя читает только отладочная сборка (см. шапку файла)"
+)]
 fn session_start_sends_local_live_and_gone() {
     let _g = serial();
     let p = Proj::new("local-live");
@@ -1393,6 +1435,10 @@ fn start_context(o: &Output) -> String {
 /// проекте нет — места строки буфера нет (M8.10 §17.6в п. 3): предел — ровно канал минус известные
 /// строки, невычтенная строка видна (точность D55, рецензия T13а, Minor 1).
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: подмены ZAM_TEST_* и точки сбоя читает только отладочная сборка (см. шапку файла)"
+)]
 fn session_start_pending_note_within_output_limit() {
     let _g = serial();
     let note = "ZeroAIMemory: zam обновлён до 0.0.35";
@@ -1534,6 +1580,10 @@ fn kimi_update_note_via_queue() {
 /// вывод записан целиком (JSON с текстом старта без сервера), в `hooks.log` — строка паники, и
 /// следующее действие выполнено.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: подмены ZAM_TEST_* и точки сбоя читает только отладочная сборка (см. шапку файла)"
+)]
 fn after_emit_panic_keeps_exit_0() {
     let _g = serial();
     let p = Proj::new("emit-panic");
@@ -1712,6 +1762,10 @@ fn codex_start_lines_within_7500() {
 /// файла хуков Kimi нет) и строка буфера изменений перед дайджестом, уложенным ровно в предел, —
 /// вывод в пределе 7500 байт, хвост цел, страховка не сработала.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: подмены ZAM_TEST_* и точки сбоя читает только отладочная сборка (см. шапку файла)"
+)]
 fn kimi_start_lines_within_limit() {
     let _g = serial();
     let note = "ZeroAIMemory: zam обновлён до 0.0.35";

@@ -14,7 +14,9 @@
 //! предложения человеку — кандидаты в Rules (`proposals`; M7.3), контрольные суммы миграций
 //! (`zam_migrations`), открытие без изменений и сверка схемы с эталоном ([`inspect`]; M7.4),
 //! сборщик мусора блобов и замок блобов пользователя ([`blob_gc`]; M7.4), очистка истории
-//! администратором ([`purge`]; M8.2).
+//! администратором ([`purge`]; M8.2), шаги сессий посредника памяти, расход моделей по дням и
+//! квота агентов (`session_steps`, `model_usage_daily`, `usage_batches`, `agent_quota`,
+//! [`proxy_steps`]; M9.1).
 
 pub mod access;
 pub mod archive;
@@ -45,6 +47,7 @@ pub mod nodes;
 pub mod paths;
 pub mod probes;
 pub mod proposals;
+pub mod proxy_steps;
 pub mod purge;
 pub mod questions;
 mod schema_repair;
@@ -170,12 +173,17 @@ pub use nodes::{
     count_tokens, count_tokens_chunker, create_folder, create_note, create_note_keyed, delete_node,
     entry_snapshot_text, find_by_name, fits_budget, get_node, get_node_by_path, list_children,
     list_revisions, list_trash, move_node, node_content, patch_note, patch_note_keyed,
-    patch_note_within, prefix_l0, restore_node, revert_note, set_auto_l0, set_bundled_counter,
-    set_chunk_params, set_folder_l0, set_prefix_l0, set_token_counter, token_counter_exact,
-    unified_diff, update_note, update_note_keyed,
+    patch_note_within, prefix_l0, project_rule_notes, relocate_note, restore_node, revert_note,
+    set_auto_l0, set_bundled_counter, set_chunk_params, set_folder_l0, set_prefix_l0,
+    set_token_counter, token_counter_exact, unified_diff, update_note, update_note_keyed,
 };
 pub use nodes::{apply_ops, apply_ops_tracking, patch_note_prepared, patch_replayed};
 pub use paths::{NodePath, path_ancestors};
+pub use proxy_steps::{
+    SNAPSHOT_PROMPT_CHARS, StepsInsert, UsageAgg, UsageGroup, UsageInsert, UsageQuery,
+    add_usage_rows, check_steps, insert_steps, list_steps, quotas, steps_for_snapshot,
+    usage_models,
+};
 pub use purge::{
     PURGE_AUDIT_ACTION, PURGE_BATCH_ROWS, PurgeCond, PurgeCounts, PurgeKind, purge, purge_audit,
     purge_audit_preview, purge_preview,
@@ -205,10 +213,10 @@ pub use sessions::{
     touch_session, tree_last_seen,
 };
 pub use snapshots::{
-    HandoffSession, SESSION_RECORD_KINDS, SessionRecord, SnapTask, SnapshotRow, SubagentSnapshot,
-    digest_snapshots, gc_snapshots, get_snapshot, handoff_sessions, put_snapshot,
-    session_claimed_task, session_records, snapshot_task, snapshot_tasks, snapshot_times,
-    subagent_handoff, subagent_snapshots, writes_after,
+    DigestCandidate, HandoffSession, SESSION_RECORD_KINDS, SessionRecord, SnapTask, SnapshotRow,
+    SubagentSnapshot, digest_candidates, gc_snapshots, get_snapshot, handoff_sessions,
+    put_snapshot, session_claimed_task, session_records, snapshot_task, snapshot_tasks,
+    snapshot_times, subagent_handoff, subagent_snapshots, writes_after,
 };
 pub use solution_registry::{RegistryReport, register_user_solutions};
 pub use system::{

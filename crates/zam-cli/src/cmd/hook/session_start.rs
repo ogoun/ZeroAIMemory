@@ -58,6 +58,13 @@
 //! конца сессий (`endq-*`: `PATCH {ended: true}` у `SessionEnd` не удался) — до трёх за старт в
 //! сроке `SNAPSHOT_PUT_START_MS`, и при выключенном снимке; своя метка (сессия снова идёт)
 //! снимается.
+//! M9.1 §5.1: после ответа `/recall` — регистрация сессии у посредника памяти
+//! ([`super::proxy::register`]: режимы проекта `hooks.proxy.modes`, сервер ответа, признак
+//! контрольной группы — как у маркера сессии; агент не включён в `agents.json` — ничего), до
+//! проверки контрольной группы.
+//! M9.1 §9.3, §9.4: до работы хука `handle` проверяет надзирателя посредника
+//! ([`super::proxy::ensure`]: без сети, надзиратель запускается отсоединённо); заметка после
+//! аварийного возврата (`Env::proxy_note`) — человеку ([`super::proxy::with_note`]).
 //! M8.4 §3: `hooks.preprocess {on, budget_ms}` ответа — в `hooks.json` рядом с `hooks`; при
 //! включённом препроцессинге (и подсказках запроса) хук сверяет срок своего `UserPromptSubmit`
 //! у агента, закреплённый за сессией, и, если срок не вмещает ожидание справки, ставит первой
@@ -136,6 +143,15 @@ pub fn run(env: &Env, inp: &Input, s: &Settings) -> Output {
     let update = crate::cmd::update::auto::pending_note(&env.home);
     let out = digest(env, inp, s, update.as_ref().map(|(note, _)| note.as_str()));
     let out = with_update_note(env, inp, s, out, update);
+    // посредник памяти (M9.1 §9.4): заметка после аварийного возврата — человеку (проверка
+    // надзирателя — в `handle`, до работы хука)
+    let out = match &env.proxy_note {
+        Some(note) => {
+            env.log(note);
+            super::proxy::with_note(env.agent, &inp.event, out, note)
+        }
+        None => out,
+    };
     // Kimi Code (M8.10 §4.1): вывод старта — запись `digest` очереди (новая заменяет прежнюю);
     // Kimi ≥ порога (§4.3) — сразу полем `additionalContext`, без очереди
     if env.defers(env.kind)
@@ -170,7 +186,7 @@ pub fn run(env: &Env, inp: &Input, s: &Settings) -> Output {
 }
 
 /// Итог фонового обновления `zam` (`update`: M8.9 §6.3, прочитан до запросов —
-/// [`crate::cmd::update::auto::pending_note`]) — в вывод старта ([`add_update_note`]; пустой
+/// [`crate::cmd::update::auto::pending_note`]) — в вывод старта ([`add_note`]; пустой
 /// дайджест — строка одна, как у [`human_note`]) и отметка «показан» — после записи вывода
 /// (M8.10 §11, D50: `output::on_emitted`; у Kimi Code — после записи в очередь): вывод не
 /// записан — отметки нет, строка повторится (не больше трёх раз, D54). Старт выключен (клиент или
@@ -197,7 +213,7 @@ fn with_update_note(
     {
         return out;
     }
-    let out = match add_update_note(env.agent, &inp.event, out, &note) {
+    let out = match add_note(env.agent, &inp.event, out, &note) {
         Ok(out) => out,
         Err(other) => return other,
     };
@@ -217,12 +233,18 @@ fn with_update_note(
     out
 }
 
-/// Строка итога обновления `note` в выводе старта `out`: у Claude Code — первой частью
-/// `systemMessage` (прежнее сообщение человеку, [`human_note`], — следующей строкой), у Codex и
-/// Kimi Code — первой строкой дайджеста (их `systemMessage` не подтверждён, [`with_note`]);
-/// дайджеста нет (`Output::Empty`) — только она (`event` — событие из stdin). `Err` — вывод как
-/// был: вид вывода, которого у старта нет.
-fn add_update_note(agent: Agent, event: &str, out: Output, note: &str) -> Result<Output, Output> {
+/// Строка человеку `note` в выводе хука `out` (итог обновления у старта, заметка посредника
+/// памяти — [`super::proxy::with_note`]): у Claude Code — первой частью `systemMessage` (прежнее
+/// сообщение человеку, [`human_note`], — следующей строкой), у Codex и Kimi Code — первой строкой
+/// дайджеста (их `systemMessage` не подтверждён, [`with_note`]); дайджеста нет (`Output::Empty`)
+/// — только она (`event` — событие из stdin). `Err` — вывод как был: вид вывода, которого у
+/// старта нет.
+pub(super) fn add_note(
+    agent: Agent,
+    event: &str,
+    out: Output,
+    note: &str,
+) -> Result<Output, Output> {
     let join = |a: &str, b: &str| {
         if b.trim().is_empty() {
             a.to_string()
@@ -624,13 +646,14 @@ fn digest_net(
         Ok(Err(e)) => env.log(&format!("кэш триггеров не обновлён ({})", e.reason())),
         Err(_) => env.log("кэш триггеров: паника"),
     }
-    let v: Value = match recall {
+    let (v, holdout): (Value, bool) = match recall {
         Ok((Ok(v), held)) => {
             // маркер контрольной группы (M6 §12): по метке и по ответу сервера
+            let holdout = held || v["holdout"].as_bool() == Some(true);
             if let Some(id) = session {
-                cache::mark_holdout(env, id, held || v["holdout"].as_bool() == Some(true));
+                cache::mark_holdout(env, id, holdout);
             }
-            v
+            (v, holdout)
         }
         Ok((Err(e), held)) => {
             if let (Some(id), true) = (session, held) {
@@ -663,6 +686,20 @@ fn digest_net(
     if let Some((h, pre)) = remember_server_hooks(env, client.base(), &v) {
         server = h;
         preprocess = pre;
+    }
+    // регистрация сессии у посредника памяти (M9.1 §5.1): агент не включён — ничего; признак
+    // контрольной группы — тот же, что у маркера сессии [решение контроллера M9.1]
+    if let Some(id) = session {
+        super::proxy::register(
+            env,
+            env.agent,
+            id,
+            super::proxy::Extra {
+                modes: cache::proxy_modes(&v),
+                server: Some(client.base().to_string()),
+                holdout,
+            },
+        );
     }
     let now = Settings {
         client: s.client,
@@ -782,8 +819,9 @@ fn lines_size<'a>(agent: Agent, lines: impl IntoIterator<Item = &'a str>) -> usi
 }
 
 /// Запоминает настройки сервера из ответа `/recall(session_start)` (R5; M8.4 §3 —
-/// `hooks.preprocess`, старый сервер поля не шлёт — препроцессинга нет): кэш `hooks.json`. Нет
-/// объекта `hooks` — `None`. Пишут `session-start` и процесс доставки с опозданием (M8.7 §2.4).
+/// `hooks.preprocess`, старый сервер поля не шлёт — препроцессинга нет; M9.1 §6.2 —
+/// `hooks.proxy.modes`, [`cache::proxy_modes`]): кэш `hooks.json`. Нет объекта `hooks` — `None`.
+/// Пишут `session-start` и процесс доставки с опозданием (M8.7 §2.4).
 pub(super) fn remember_server_hooks(
     env: &Env,
     base: &str,
@@ -795,7 +833,7 @@ pub(super) fn remember_server_hooks(
     let h = serde_json::from_value::<HookFlags>(v["hooks"].clone()).ok()?;
     let pre =
         serde_json::from_value::<cache::PreprocessHook>(v["hooks"]["preprocess"].clone()).ok();
-    cache::write_server_hooks(env, base, h, pre);
+    cache::write_server_hooks(env, base, h, pre, cache::proxy_modes(v));
     Some((h, pre))
 }
 
@@ -1164,7 +1202,7 @@ mod tests {
         const E: &str = "SessionStart";
         let ctx = || Output::context(E, "Дайджест.");
         assert_eq!(
-            add_update_note(Agent::Claude, E, ctx(), N),
+            add_note(Agent::Claude, E, ctx(), N),
             Ok(Output::ContextNote {
                 event: "SessionStart".into(),
                 text: "Дайджест.".into(),
@@ -1178,7 +1216,7 @@ mod tests {
             human_note(None, true, false),
         );
         let v: Value = serde_json::from_str(
-            &add_update_note(Agent::Claude, E, old, N)
+            &add_note(Agent::Claude, E, old, N)
                 .unwrap()
                 .render(Agent::Claude),
         )
@@ -1190,16 +1228,16 @@ mod tests {
         assert_eq!(v["hookSpecificOutput"]["additionalContext"], "");
         for agent in [Agent::Codex, Agent::Kimi] {
             assert_eq!(
-                add_update_note(agent, E, ctx(), N),
+                add_note(agent, E, ctx(), N),
                 Ok(Output::context(E, &format!("{N}\nДайджест.")))
             );
             assert_eq!(
-                add_update_note(agent, E, Output::Empty, N),
+                add_note(agent, E, Output::Empty, N),
                 Ok(Output::context(E, N))
             );
         }
         assert_eq!(
-            add_update_note(Agent::Claude, E, Output::Empty, N),
+            add_note(Agent::Claude, E, Output::Empty, N),
             Ok(Output::ContextNote {
                 event: E.into(),
                 text: String::new(),
@@ -1207,10 +1245,7 @@ mod tests {
             })
         );
         let plain = Output::plain("x");
-        assert_eq!(
-            add_update_note(Agent::Claude, E, plain.clone(), N),
-            Err(plain)
-        );
+        assert_eq!(add_note(Agent::Claude, E, plain.clone(), N), Err(plain));
     }
 
     /// M8.10 §11, D50: итог обновления отмечается показанным только после записи вывода: запись
@@ -1327,6 +1362,7 @@ mod tests {
             raised: Vec::new(),
             start_hooks: None,
             inject: false,
+            proxy_note: None,
         }
     }
 

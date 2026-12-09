@@ -82,21 +82,24 @@ fn old_paths(exe: &Path) -> impl Iterator<Item = PathBuf> + '_ {
         .map(move |n| exe.with_file_name(n))
 }
 
+/// Имя отложенной копии клиента без расширения (`<основа>.old` или `<основа>.old-<цифры>`) —
+/// `<основа>`; иное — `None`. Одно распознавание для уборки копий ([`cleanup_old`]) и для сверки
+/// процессов посредника памяти: работающий `zam` после замены — уже `zam.old` (решение
+/// контроллера M9.1).
+pub fn old_copy_base(stem: &str) -> Option<&str> {
+    let (base, tail) = stem.rsplit_once(".old")?;
+    let numbered = |t: &str| {
+        t.strip_prefix('-')
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    };
+    (!base.is_empty() && (tail.is_empty() || numbered(tail))).then_some(base)
+}
+
 /// Windows: имя файла — отложенная копия клиента `stem`: `<stem>.old.exe` или
-/// `<stem>.old-<цифры>.exe`.
+/// `<stem>.old-<цифры>.exe` ([`old_copy_base`]).
 #[cfg(windows)]
 fn is_old_name(name: &str, stem: &str) -> bool {
-    let Some(rest) = name
-        .strip_prefix(stem)
-        .and_then(|r| r.strip_prefix(".old"))
-        .and_then(|r| r.strip_suffix(".exe"))
-    else {
-        return false;
-    };
-    rest.is_empty()
-        || rest
-            .strip_prefix('-')
-            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    name.strip_suffix(".exe").and_then(old_copy_base) == Some(stem)
 }
 
 /// Сбой замены ([`install_new`]).
@@ -602,6 +605,26 @@ mod tests {
         cleanup_old(&exe);
         for n in names {
             assert!(d.join(n).exists(), "{n}");
+        }
+    }
+
+    /// Решение контроллера M9.1: одно распознавание имени отложенной копии — для уборки и для
+    /// сверки процессов посредника (`zam.old`, `zam.old-3` → `zam`; прочее — не копия).
+    #[test]
+    fn old_copy_base_names() {
+        assert_eq!(old_copy_base("zam.old"), Some("zam"));
+        assert_eq!(old_copy_base("zam.old-3"), Some("zam"));
+        assert_eq!(old_copy_base("zam-1a2b.old"), Some("zam-1a2b"));
+        assert_eq!(old_copy_base("zam.old.old"), Some("zam.old"));
+        for n in [
+            "zam",
+            "zam.older",
+            "zam.old-x",
+            "zam.old-",
+            ".old",
+            "zam.new.1",
+        ] {
+            assert_eq!(old_copy_base(n), None, "{n}");
         }
     }
 }

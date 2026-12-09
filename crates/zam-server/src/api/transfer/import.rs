@@ -40,6 +40,12 @@
 //! пишутся ([`reject_secret_items`]). Без параметра — как 0.0.17 (предупреждение
 //! `secrets_detected`, значения — в исходнике).
 //!
+//! **Правила проекта** (M9.1, правила проекта §5.4, признак `project_rules`): в решение по токену
+//! при `rules.agent_write = false` папки и заметки каталога `rules/` не пишутся — конфликт на узел
+//! [`PROJECT_RULES_CONFLICT`] после конфликтов `secrets` ([`reject_project_rules_items`]); заметка,
+//! чей id назначения — живое правило базы (ревизия или перенос правила), — тоже, связи от правил
+//! базы пропускаются (`links_skipped`, [`reject_project_rules_existing`]). Остальное пишется.
+//!
 //! **Аудит** — без текста: `space.import {space, user, owner, own, on_conflict, axioms,
 //! dry_run}` до тела и `space.import.done {space, user, owner, job?, complete, reason?,
 //! created, revised, skipped, conflicts, bytes}` по окончании (`reason`: `client`, `too_large`,
@@ -62,16 +68,18 @@ use futures_util::{FutureExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
+use zam_core::space::is_project_rules_path;
 use zam_core::{Id, TargetKind, TargetRef};
 use zam_store::import::{
-    AxiomPolicy, ImportError, ImportLimits, ImportOptions, ImportReport, MAX_RATIO_DEFAULT,
-    OnConflict, Plan, Progress, apply_plan, extract_blobs, plan_ids, remap_refs, validate_archive,
+    AxiomPolicy, Conflict, ImportError, ImportLimits, ImportOptions, ImportReport,
+    MAX_RATIO_DEFAULT, OnConflict, Plan, Progress, apply_plan, extract_blobs, plan_ids, remap_refs,
+    validate_archive,
 };
 use zam_store::{BlobStore, Db, DocIntake};
 
 use crate::api::blobs::{admin_user, pick_mime, sniff_blob};
 use crate::api::query;
-use crate::api::scope::{Mode, Role, space_scope};
+use crate::api::scope::{Mode, Role, project_rules_closed, space_scope};
 use crate::app::AppState;
 use crate::auth::{Client, Principal};
 use crate::error::ApiError;
@@ -670,6 +678,130 @@ struct Target {
     space: Id,
     /// `reject_secrets=true` запроса (M7.5 §8.9 п. 5).
     reject_secrets: bool,
+    /// Запись в правила проекта закрыта (M9.1, правила проекта §5.4): решение, токен,
+    /// `rules.agent_write = false` ([`crate::api::scope::project_rules_closed`]).
+    reject_project_rules: bool,
+}
+
+/// Причина конфликта импорта узла правил проекта (M9.1, правила проекта §5.4).
+pub const PROJECT_RULES_CONFLICT: &str =
+    "rules: запись в правила проекта агенту закрыта (rules.agent_write = false)";
+
+/// Правила проекта в импорте по токену без `rules.agent_write` (M9.1, правила проекта §5.4):
+/// папки и заметки плана с путём в каталоге `rules/` ([`is_project_rules_path`]) убираются —
+/// конфликт на узел с причиной [`PROJECT_RULES_CONFLICT`]; вложения, на которые больше никто не
+/// ссылается, — тоже. Остальное пишется. Зовётся до id назначения, рядом с
+/// [`reject_secret_items`]; узлы базы под `rules` — [`reject_project_rules_existing`].
+fn reject_project_rules_items(plan: &mut Plan) -> Vec<Conflict> {
+    let conflict = |src: Option<Id>, path: &str| Conflict {
+        id: src.map(|s| s.to_string()),
+        path: Some(path.to_string()),
+        reason: PROJECT_RULES_CONFLICT.into(),
+    };
+    let mut out = Vec::new();
+    plan.folders.retain(|f| {
+        let hit = is_project_rules_path(&f.path);
+        if hit {
+            out.push(conflict(f.src, &f.path));
+        }
+        !hit
+    });
+    plan.notes.retain(|n| {
+        let hit = is_project_rules_path(&n.path);
+        if hit {
+            out.push(conflict(n.src, &n.path));
+        }
+        !hit
+    });
+    if !out.is_empty() {
+        prune_blobs(plan);
+    }
+    out
+}
+
+/// Второй проход правил проекта (§5.4: «ревизии `on_conflict=revision` поверх `rules/…` тоже не
+/// пишутся») — после id назначения ([`plan_ids`], [`remap_refs`]) **[решение исполнителя
+/// M9.1]**: заметка плана, чей id назначения — живая заметка каталога `rules/` в базе (свой архив,
+/// где у правила другой путь), не пишется — иначе ревизия и перенос `zam_store::import` изменили
+/// бы или вынесли правило; конфликт [`PROJECT_RULES_CONFLICT`] с путём правила. Связи от узлов
+/// `rules/…` базы убираются (связь от правила — правка правила, §5.3); их число возвращается для
+/// `links_skipped`. Один пакетный запрос по id плана.
+async fn reject_project_rules_existing(
+    db: &Db,
+    space: Id,
+    plan: &mut Plan,
+) -> Result<(Vec<Conflict>, u64), ApiError> {
+    let ids: Vec<String> = plan
+        .notes
+        .iter()
+        .map(|n| n.id)
+        .chain(
+            plan.links
+                .iter()
+                .filter(|l| l.src.kind == TargetKind::Node)
+                .map(|l| l.src.id),
+        )
+        .map(|id| id.to_string())
+        .collect();
+    if ids.is_empty() {
+        return Ok((Vec::new(), 0));
+    }
+    let list = json!(ids).to_string();
+    let found: Vec<(Id, String, bool)> = db
+        .read(move |c| {
+            let mut s = c.prepare(
+                "SELECT id, path, deleted_at IS NULL FROM nodes
+                 WHERE space_id = ?1 AND id IN (SELECT value FROM json_each(?2))",
+            )?;
+            let rows = s.query_map(rusqlite::params![space, list], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        })
+        .await?;
+    // узлы правил проекта в базе: id → (путь, живой)
+    let rules: HashMap<Id, (String, bool)> = found
+        .into_iter()
+        .filter(|(_, path, _)| is_project_rules_path(path))
+        .map(|(id, path, live)| (id, (path, live)))
+        .collect();
+    if rules.is_empty() {
+        return Ok((Vec::new(), 0));
+    }
+    let mut out = Vec::new();
+    plan.notes.retain(|n| match rules.get(&n.id) {
+        // ревизию и перенос делает только живая заметка (`note_existing`)
+        Some((path, true)) => {
+            out.push(Conflict {
+                id: n.src.map(|s| s.to_string()),
+                path: Some(path.clone()),
+                reason: PROJECT_RULES_CONFLICT.into(),
+            });
+            false
+        }
+        _ => true,
+    });
+    let before = plan.links.len();
+    plan.links
+        .retain(|l| !(l.src.kind == TargetKind::Node && rules.contains_key(&l.src.id)));
+    let links = (before - plan.links.len()) as u64;
+    if !out.is_empty() {
+        prune_blobs(plan);
+    }
+    Ok((out, links))
+}
+
+/// Файлы вложений плана, на которые больше не ссылается ни одна заметка или запись (после
+/// отказа элементам), из плана убираются: не распаковываются в блобы.
+fn prune_blobs(plan: &mut Plan) {
+    let used: HashSet<String> = plan
+        .notes
+        .iter()
+        .flat_map(|n| n.attachments.iter())
+        .chain(plan.entries.iter().flat_map(|e| e.files.iter()))
+        .filter_map(|f| f.file.clone())
+        .collect();
+    plan.blobs.retain(|name, _| used.contains(name));
 }
 
 /// Отказ при секрете в импорте (M7.5 §8.9 п. 5): заметки и записи плана, в тексте которых
@@ -677,7 +809,7 @@ struct Target {
 /// нашёл значения, похожие на секреты, убираются из плана — конфликт на файл с причиной
 /// `secrets: <вид> (строка N)[, …]` (у ревизии истории — `ревизия K, строка N`), без значений;
 /// вложения, на которые больше никто не ссылается, — тоже. Остальное пишется как обычно.
-fn reject_secret_items(plan: &mut Plan) -> Vec<zam_store::import::Conflict> {
+fn reject_secret_items(plan: &mut Plan) -> Vec<Conflict> {
     let mut out = Vec::new();
     plan.notes.retain(|n| {
         let texts = std::iter::once((None, Cow::Borrowed(n.content.as_str()))).chain(
@@ -688,7 +820,7 @@ fn reject_secret_items(plan: &mut Plan) -> Vec<zam_store::import::Conflict> {
         );
         match secrets_reason(texts) {
             Some(reason) => {
-                out.push(zam_store::import::Conflict {
+                out.push(Conflict {
                     id: n.src.map(|s| s.to_string()),
                     path: Some(n.path.clone()),
                     reason,
@@ -707,7 +839,7 @@ fn reject_secret_items(plan: &mut Plan) -> Vec<zam_store::import::Conflict> {
         );
         match secrets_reason(texts) {
             Some(reason) => {
-                out.push(zam_store::import::Conflict {
+                out.push(Conflict {
                     id: Some(e.src.to_string()),
                     path: Some(e.file.clone()),
                     reason,
@@ -719,14 +851,7 @@ fn reject_secret_items(plan: &mut Plan) -> Vec<zam_store::import::Conflict> {
     });
     if !out.is_empty() {
         // вложения убранных — только если на файл архива больше никто не ссылается
-        let used: HashSet<String> = plan
-            .notes
-            .iter()
-            .flat_map(|n| n.attachments.iter())
-            .chain(plan.entries.iter().flat_map(|e| e.files.iter()))
-            .filter_map(|f| f.file.clone())
-            .collect();
-        plan.blobs.retain(|name, _| used.contains(name));
+        prune_blobs(plan);
     }
     out
 }
@@ -862,6 +987,11 @@ pub async fn import(
             "импорт в решение — только владелец решения или администратор".into(),
         ));
     }
+    // правила проекта (M9.1, §5.4): настройка — при приёме, до тела. Принятый риск: флаг
+    // вычисляется при постановке задания и не перечитывается при его выполнении — если
+    // администратор сменит `rules.agent_write` между приёмом и записью, задание применит прежнее
+    // значение.
+    let reject_project_rules = project_rules_closed(&st, &p, &sc.space).await?;
     let limit = st.cfg.import.max_bytes;
     let expect = headers
         .get(header::EXPECT)
@@ -983,6 +1113,7 @@ pub async fn import(
         owner: sc.owner,
         space: sc.space.id,
         reject_secrets: q.reject_secrets == Some(true),
+        reject_project_rules,
     };
     let st2 = st.clone();
     let running = st.import_tasks.clone().enter();
@@ -1158,11 +1289,15 @@ async fn run(
     }
     // отказ при секрете (M7.5 §8.9 п. 5) — до id назначения и распаковки: файл с секретом не
     // пишется ни заметкой, ни ревизией
-    let secret_conflicts = if t.reject_secrets {
+    let mut early_conflicts = if t.reject_secrets {
         reject_secret_items(&mut plan)
     } else {
         Vec::new()
     };
+    // правила проекта (M9.1, §5.4) — тоже до id назначения: узел `rules/…` не пишется
+    if t.reject_project_rules {
+        early_conflicts.extend(reject_project_rules_items(&mut plan));
+    }
     let own = plan.is_own(t.owner, opts.own);
     opts.own = own;
     let mut warnings = Vec::new();
@@ -1176,6 +1311,18 @@ async fn run(
     let map = plan_ids(&t.db, t.owner, t.space, &plan, own, &taken).await?;
     let remap = remap_refs(&mut plan, &map);
     plan.warnings.extend(warnings);
+    // правила проекта, второй проход: id назначения — заметка `rules/…` базы, связи от правил
+    let mut rules_links = 0;
+    if t.reject_project_rules {
+        let (c, links) = reject_project_rules_existing(&t.db, t.space, &mut plan).await?;
+        early_conflicts.extend(c);
+        if links > 0 {
+            plan.warnings.push(format!(
+                "связи от правил проекта пропущены ({links}): {PROJECT_RULES_CONFLICT}"
+            ));
+        }
+        rules_links = links;
+    }
     // размер — фактический из архива, MIME — по имени, как при загрузке
     let sizes = plan.blobs.clone();
     let fix = |f: &mut zam_store::import::PlanFile| {
@@ -1228,8 +1375,9 @@ async fn run(
         .await
         .map_err(|e| import_err(e, out))?;
     drop(share);
-    // конфликты `secrets` — первыми: список итога урезается с конца
-    report.conflicts.splice(0..0, secret_conflicts);
+    // конфликты `secrets`, затем `rules` — первыми: список итога урезается с конца
+    report.conflicts.splice(0..0, early_conflicts);
+    report.links_skipped += rules_links;
     for u in remap.unresolved {
         if !report.unresolved.contains(&u) {
             report.unresolved.push(u);
@@ -1342,6 +1490,85 @@ impl Audit {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn plan_note(path: &str, file: Option<&str>) -> zam_store::import::PlanNote {
+        zam_store::import::PlanNote {
+            file: format!("{path}.md"),
+            src: Some(Id::new()),
+            id: Id::new(),
+            path: path.into(),
+            content: format!("# {path}\n"),
+            rev: 1,
+            l0: None,
+            l0_source: None,
+            created_at: None,
+            updated_at: None,
+            attachments: file
+                .map(|f| zam_store::import::PlanFile {
+                    sha256: "0".repeat(64),
+                    name: "a.txt".into(),
+                    mime: None,
+                    size: 1,
+                    created_at: None,
+                    doc: None,
+                    doc_to: None,
+                    file: Some(f.into()),
+                })
+                .into_iter()
+                .collect(),
+            history: Vec::new(),
+            content_hash: String::new(),
+        }
+    }
+
+    /// Первый проход правил проекта (M9.1, §5.4): папки и заметки `rules` и `rules/…` убраны с
+    /// конфликтом [`PROJECT_RULES_CONFLICT`] (id — исходный, путь — архива); похожие папки и
+    /// вложенная `rules` остаются; вложение убранной заметки уходит, общее — остаётся.
+    #[test]
+    fn project_rules_items_removed() {
+        let mut plan = Plan::default();
+        for path in ["rules", "rules/sub", "Rules", "docs/rules"] {
+            plan.folders.push(zam_store::import::PlanFolder {
+                src: Some(Id::new()),
+                id: Id::new(),
+                path: path.into(),
+                l0: None,
+                l0_source: None,
+            });
+        }
+        plan.notes
+            .push(plan_note("rules/a", Some("_attachments/x/a.txt")));
+        plan.notes
+            .push(plan_note("rules/sub/b", Some("_attachments/y/b.txt")));
+        plan.notes
+            .push(plan_note("rules-old/c", Some("_attachments/y/b.txt")));
+        plan.notes.push(plan_note("правила/d", None));
+        plan.notes.push(plan_note("a/rules/e", None));
+        for f in ["_attachments/x/a.txt", "_attachments/y/b.txt"] {
+            plan.blobs.insert(f.into(), ("0".repeat(64), 1));
+        }
+        let src = plan.notes[0].src.unwrap().to_string();
+        let out = reject_project_rules_items(&mut plan);
+        let paths: Vec<&str> = out.iter().filter_map(|c| c.path.as_deref()).collect();
+        assert_eq!(paths, ["rules", "rules/sub", "rules/a", "rules/sub/b"]);
+        assert!(out.iter().all(|c| c.reason == PROJECT_RULES_CONFLICT));
+        assert_eq!(out[2].id.as_deref(), Some(src.as_str()));
+        let left: Vec<&str> = plan.notes.iter().map(|n| n.path.as_str()).collect();
+        assert_eq!(left, ["rules-old/c", "правила/d", "a/rules/e"]);
+        let folders: Vec<&str> = plan.folders.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(folders, ["Rules", "docs/rules"]);
+        assert_eq!(
+            plan.blobs.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["_attachments/y/b.txt"]
+        );
+        // нечего убирать — пусто, план прежний
+        assert!(reject_project_rules_items(&mut plan).is_empty());
+        assert_eq!(plan.notes.len(), 3);
+        assert_eq!(
+            PROJECT_RULES_CONFLICT,
+            "rules: запись в правила проекта агенту закрыта (rules.agent_write = false)"
+        );
+    }
 
     fn q(c: Option<&str>, a: Option<&str>) -> ImportQuery {
         ImportQuery {

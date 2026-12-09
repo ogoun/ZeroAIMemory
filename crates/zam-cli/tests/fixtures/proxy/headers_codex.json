@@ -1,0 +1,42 @@
+[
+  {
+    "case": "ход",
+    "headers": {
+      "X-Codex-Turn-Metadata": "{\"session_id\":\"sess-codex-fx-1\",\"turn_id\":\"turn-fx-1\",\"request_kind\":\"turn\"}",
+      "content-type": "application/json"
+    },
+    "body": {"model": "gpt-fixture", "prompt_cache_key": "sess-codex-fx-1", "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "посчитай строки"}]}]},
+    "expect": {"session_id": "sess-codex-fx-1", "turn_key": "turn-fx-1", "class": "main", "sub_id": null, "parent_session": null, "model": "gpt-fixture", "compaction": false}
+  },
+  {
+    "case": "сжатие по request_kind",
+    "headers": {
+      "x-codex-turn-metadata": "{\"session_id\":\"sess-codex-fx-1\",\"turn_id\":\"turn-fx-2\",\"request_kind\":\"compaction\"}"
+    },
+    "body": {"model": "gpt-fixture", "input": [{"type": "message", "role": "user", "content": []}, {"type": "compaction_trigger"}]},
+    "expect": {"session_id": "sess-codex-fx-1", "turn_key": "turn-fx-2", "class": "compaction", "sub_id": null, "parent_session": null, "model": "gpt-fixture", "compaction": true}
+  },
+  {
+    "case": "сжатие по compaction_trigger без метаданных хода",
+    "headers": {},
+    "body": {"model": "gpt-fixture", "prompt_cache_key": "sess-codex-fx-2", "input": [{"type": "message", "role": "user", "content": []}, {"type": "compaction_trigger"}]},
+    "expect": {"session_id": "sess-codex-fx-2", "turn_key": null, "class": "compaction", "sub_id": null, "parent_session": null, "model": "gpt-fixture", "compaction": true}
+  },
+  {
+    "case": "субагент",
+    "headers": {
+      "x-codex-turn-metadata": "{\"session_id\":\"sess-codex-fx-3\",\"turn_id\":\"turn-fx-3\",\"request_kind\":\"turn\",\"parent_thread_id\":\"sess-codex-fx-1\"}",
+      "x-openai-subagent": "collab_spawn"
+    },
+    "body": {"model": "gpt-fixture-mini", "input": []},
+    "expect": {"session_id": "sess-codex-fx-3", "turn_key": "turn-fx-3", "class": "subagent", "sub_id": "collab_spawn", "parent_session": "sess-codex-fx-1", "model": "gpt-fixture-mini", "compaction": false}
+  },
+  {
+    "case": "прогрев",
+    "headers": {
+      "x-codex-turn-metadata": "{\"session_id\":\"sess-codex-fx-1\",\"turn_id\":\"turn-fx-4\",\"request_kind\":\"prewarm\"}"
+    },
+    "body": {"model": "gpt-fixture", "input": []},
+    "expect": {"session_id": "sess-codex-fx-1", "turn_key": "turn-fx-4", "class": "prewarm", "sub_id": null, "parent_session": null, "model": "gpt-fixture", "compaction": false}
+  }
+]

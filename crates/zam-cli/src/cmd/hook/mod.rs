@@ -97,6 +97,8 @@ pub mod post_tool;
 pub mod pre_tool;
 pub mod procs;
 pub mod prompt;
+// регистрация сессии у посредника памяти: `reg/<hex16>.json` (M9.1 §5.1)
+pub mod proxy;
 // автоподъём сроков своих хуков в файлах агента на `session-start` (M8.9 T12)
 pub mod raise;
 // метка недоступности сервера: одна попытка, пока хост молчит (M8.9 T10)
@@ -699,6 +701,10 @@ pub struct Env {
     /// вставляет подсказки в результат инструмента, дайджест старта — полем `additionalContext`
     /// сразу; у прочих агентов и хуков, до решения — `false`.
     pub inject: bool,
+    /// Заметка человеку после аварийного возврата посредника памяти (M9.1 §9.4,
+    /// [`proxy::ensure`]): её добавляют `session-start` и `prompt`, в контрольной группе — только
+    /// каналом человека ([`Output::Note`], решение контроллера M9.1); у прочих хуков — `None`.
+    pub proxy_note: Option<String>,
 }
 
 impl Env {
@@ -719,6 +725,7 @@ impl Env {
             raised: Vec::new(),
             start_hooks: None,
             inject: false,
+            proxy_note: None,
         };
         if let Some(p) = sol_file {
             match target::load_solution(&p) {
@@ -1214,10 +1221,52 @@ fn handle(kind: Kind, agent: Agent, started: Instant, raw: &input::Raw) -> (Outp
     let home = super::home_dir();
     // хуки, общие для всех проектов пользователя (Kimi Code): проект без памяти — тишина без
     // сети, кэша и журнала (M8)
-    if agent.global_hooks() && !has_memory(&cwd, &home) {
-        return (Output::Empty, None);
+    let outside = agent.global_hooks() && !has_memory(&cwd, &home);
+    // посредник памяти (M9.1 §9.3, §9.4): проверка надзирателя и аварийный возврат — у
+    // `session-start` и `prompt`, до работы хука, без сети; и вне проектов памяти — посредник
+    // общий для всех проектов (решение контроллера M9.1). Вне проектов вывод `session-start` Kimi
+    // не доходит (очереди сессии нет) — заметку покажет следующий хук
+    // сессия Codex или Kimi Code уже в контрольной группе (маркер есть): канал у них один —
+    // контекст модели, заметка до человека не дойдёт — её не брать, а не брать и снимать отметку
+    // (решение контроллера M9.1, рецензия задачи 10)
+    let proxy_hook = matches!(kind, Kind::SessionStart | Kind::Prompt);
+    let quiet = proxy_hook
+        && !outside
+        && agent != Agent::Claude
+        && inp.session_id.as_deref().is_some_and(|id| {
+            let cache = project_root(&cwd, &home)
+                .join(".zeroaimemory")
+                .join("cache");
+            cache::holdout_in(&cache, id).is_file()
+        });
+    let can_note = !(outside && kind == Kind::SessionStart) && !quiet;
+    let proxy_note = if proxy_hook {
+        proxy::ensure(&home, can_note)
+    } else {
+        None
+    };
+    if outside {
+        let out = match &proxy_note {
+            Some(note) if can_note => {
+                proxy::with_note(agent, &inp.event, Output::Empty, &note.text)
+            }
+            _ => Output::Empty,
+        };
+        return (out, None);
     }
     let mut env = Env::new(kind, agent, started, cwd, home);
+    // заметку этот хук отметил показанной — до человека она дойдёт, только если сессия не в
+    // контрольной группе Codex и Kimi Code; её узнаём после работы хука (маркер ставит и сам
+    // `session-start`)
+    let note_marked = proxy_note.as_ref().is_some_and(|n| n.marked);
+    match proxy_note {
+        // заведомо контрольная группа: заметка — только в журнал хуков, отложенной она остаётся
+        Some(n) if quiet => env.log(&format!(
+            "посредник памяти: заметка не показана (контрольная группа): {}",
+            n.text
+        )),
+        n => env.proxy_note = n.map(|n| n.text),
+    }
     // действующий бюджет (M8.7 §2.2): таблица и срок хука у агента; `session-start` закрепляет
     // сроки за сессией
     let t = agent_timeout::resolve(&env, &inp);
@@ -1250,7 +1299,20 @@ fn handle(kind: Kind, agent: Agent, started: Instant, raw: &input::Raw) -> (Outp
         .as_deref()
         .is_some_and(|id| cache::is_holdout(&env, id))
     {
-        return (Output::Empty, Some(env));
+        // заметка об аварийном возврате посредника — и здесь, но только каналом человека: у
+        // Claude Code — `systemMessage` без контекста; у Codex и Kimi канал один (контекст модели)
+        // — только журнал (решение контроллера M9.1)
+        let out = match &env.proxy_note {
+            Some(note) if agent == Agent::Claude => Output::Note { note: note.clone() },
+            // Codex и Kimi: заметка — только в журнал, отметка «показана» снимается: её покажет
+            // команда человека в терминале (решение контроллера M9.1)
+            Some(_) if note_marked => {
+                proxy::unnote(&env.home);
+                Output::Empty
+            }
+            _ => Output::Empty,
+        };
+        return (out, Some(env));
     }
     // Kimi Code: вывод, который агент не берёт, — в очередь сессии до следующего `prompt` (M8);
     // вставка в результат инструмента (M8.10 §4.3) уже выдана — её агент берёт

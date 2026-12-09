@@ -23,6 +23,11 @@
 //!   настройка записи агентов) **[решение исполнителя, задача 12 M4]**;
 //! - запись по токену `ro` → 403;
 //! - запись в `Rules` по токену при `rules.agent_write = false` → 403;
+//! - **правила проекта** (M9.1, правила проекта §5): запись в каталог `rules/` пространства
+//!   решения по токену при `rules.agent_write = false` → 403 [`PROJECT_RULES_WRITE_DENIED`]
+//!   (участнику — [`PROJECT_RULES_WRITE_DENIED_MEMBER`]); помощник [`guard_project_rules`]. Узел
+//!   по id проверяется в [`node_scope`] при [`Mode::Write`] (путь найденного узла), ребро — в
+//!   [`edge_scope`] (путь узла-источника), пути из запроса — в обработчиках;
 //! - участник: доступ только при одобренном запросе (`pending`/`rejected`/`revoked` → 403
 //!   `/problems/solution-access`), запись — при режиме участника `rw` и токене `rw`;
 //! - администратор может всё;
@@ -47,7 +52,8 @@
 use std::collections::HashSet;
 
 use axum::http::HeaderMap;
-use zam_core::{Id, SolutionGuid};
+use zam_core::space::is_project_rules_path;
+use zam_core::{Id, SolutionGuid, TargetKind};
 use zam_store::{
     Access, Db, EdgeView, Entry, EntryKind, Node, SolutionInfo, SolutionRole, Space, SpaceKind,
     StoreError, TokenScope, User, get_edge, get_entry, get_node, get_solution, get_space,
@@ -143,6 +149,16 @@ pub async fn find_space(db: &Db, r: &SpaceRef) -> Result<Space, ApiError> {
 pub const RULES_WRITE_DENIED: &str = "запись в Rules агенту закрыта (rules.agent_write = \
      false): предложите правило: memory_write {path: \"rules:/<путь>\", content, candidate: \
      {reason}} (REST — POST /proposals, CLI — zam rules candidate); решает человек";
+
+/// `detail` 403 записи агента в правила проекта своего решения (M9.1, правила проекта §5).
+pub const PROJECT_RULES_WRITE_DENIED: &str = "запись в правила проекта (rules/ решения) агенту \
+     закрыта (rules.agent_write = false): предложите правило проекта: memory_write {path: \
+     \"solution:/rules/<путь>\", content, candidate: {reason, scope: \"project\"}} (REST — POST \
+     /proposals {scope: \"project\"}, CLI — zam rules candidate --project); решает человек";
+/// То же в чужом решении (участник): кандидата туда нет (§8.2).
+pub const PROJECT_RULES_WRITE_DENIED_MEMBER: &str = "запись в правила проекта (rules/ решения) \
+     агенту закрыта (rules.agent_write = false): правило проекта чужого решения пишет \
+     человек в WebUI";
 
 /// `detail` 403 `/problems/token-scope` у Knowledge вне области токена (M8.2 §1.2).
 pub const TOKEN_SCOPE_KNOWLEDGE: &str = "токен без глобальной области: нужен токен с глобальной \
@@ -339,13 +355,81 @@ pub async fn authorize(
 ) -> Result<(), ApiError> {
     let needs_setting =
         matches!(p, Principal::Token(_)) && mode == Mode::Write && space.kind == SpaceKind::Rules;
-    let allowed = needs_setting
-        && st
-            .system
-            .get_setting::<bool>(RULES_AGENT_WRITE)
-            .await?
-            .unwrap_or(false);
+    let allowed = needs_setting && rules_agent_write(st).await?;
     check_access(p, space, mode, allowed)
+}
+
+/// Серверная настройка [`RULES_AGENT_WRITE`] (нет — `false`): читается на каждом запросе,
+/// который она решает (Rules и правила проекта).
+async fn rules_agent_write(st: &AppState) -> Result<bool, ApiError> {
+    Ok(st
+        .system
+        .get_setting::<bool>(RULES_AGENT_WRITE)
+        .await?
+        .unwrap_or(false))
+}
+
+/// Запись принципала `p` в пространство `space` подпадает под запрет правил проекта (M9.1,
+/// правила проекта §5.1): пространство — решение, принципал — токен (человеческий токен — тоже
+/// токен, как у Rules). Сессии WebUI (владелец, участник, администратор) пишут всегда.
+fn project_rules_applies(p: &Principal, space: &Space) -> bool {
+    space.kind == SpaceKind::Solution && matches!(p, Principal::Token(_))
+}
+
+/// Запись в узел `path` решается настройкой `rules.agent_write` (§5.2 п. 1): запрет применим
+/// ([`project_rules_applies`]) и путь — правило проекта ([`is_project_rules_path`]).
+fn project_rules_guarded(p: &Principal, space: &Space, path: &str) -> bool {
+    is_project_rules_path(path) && project_rules_applies(p, space)
+}
+
+/// Чистая политика записи в правила проекта (§5.1; `agent_write` — настройка
+/// `rules.agent_write`): токен без флага в каталоге `rules/` решения — 403
+/// [`PROJECT_RULES_WRITE_DENIED`], участнику чужого решения (`role` — `Member`) —
+/// [`PROJECT_RULES_WRITE_DENIED_MEMBER`]; иначе `Ok`. Отказы `ro`, участника `ro` и области
+/// токена — раньше, своими проверками ([`authorize_role`]): здесь они не повторяются.
+pub fn check_project_rules(
+    p: &Principal,
+    space: &Space,
+    role: Role,
+    path: &str,
+    agent_write: bool,
+) -> Result<(), ApiError> {
+    if !project_rules_guarded(p, space, path) || agent_write {
+        return Ok(());
+    }
+    let detail = match role {
+        Role::Member(_) => PROJECT_RULES_WRITE_DENIED_MEMBER,
+        Role::Personal | Role::Owner | Role::Admin => PROJECT_RULES_WRITE_DENIED,
+    };
+    Err(ApiError::Denied(detail.into()))
+}
+
+/// Запись в узел `path` пространства `space` (M9.1, правила проекта §5.2): правило проекта
+/// (§4.1) по токену без `rules.agent_write` — 403 (`role` — свой текст участнику); иначе `Ok`.
+/// Порядок — от дешёвого к дорогому: вид пространства, путь и принципал, затем настройка (она
+/// читается, только если что-то решает). Зовут все точки записи узлов (§5.3).
+pub async fn guard_project_rules(
+    st: &AppState,
+    p: &Principal,
+    space: &Space,
+    role: Role,
+    path: &str,
+) -> Result<(), ApiError> {
+    if !project_rules_guarded(p, space, path) {
+        return Ok(());
+    }
+    check_project_rules(p, space, role, path, rules_agent_write(st).await?)
+}
+
+/// Запись в правила проекта пространства `space` принципалу `p` закрыта (§5.4: импорт архива
+/// проверяет пути плана сам): решение, токен и `rules.agent_write = false`. Настройка читается,
+/// только если запрет применим.
+pub async fn project_rules_closed(
+    st: &AppState,
+    p: &Principal,
+    space: &Space,
+) -> Result<bool, ApiError> {
+    Ok(project_rules_applies(p, space) && !rules_agent_write(st).await?)
 }
 
 /// Политика пространства и роли для режима `mode`.
@@ -706,7 +790,10 @@ async fn locate<T>(
     Err(ApiError::NotFound)
 }
 
-/// Узел по id с проверкой доступа к его пространству.
+/// Узел по id с проверкой доступа к его пространству. При [`Mode::Write`] — и запрет записи
+/// агента в правила проекта по пути найденного узла, живого или удалённого (M9.1, правила
+/// проекта §5.3): одна точка для правки, замены, удаления, восстановления, отката, переноса
+/// (старый путь), вложений и ребра от узла.
 pub async fn node_scope(
     st: &AppState,
     p: &Principal,
@@ -726,6 +813,13 @@ pub async fn node_scope(
         |_: &Node| false,
     )
     .await?;
+    // Принятый риск: проверка идёт по пути узла здесь, запись — позже, в обработчике. Между
+    // ними человек может параллельно перенести заметку в `rules/`, и запись агента пройдёт по
+    // старому пути. Агент сам такого окна открыть не может: его собственный перенос в `rules/`
+    // закрыт той же проверкой.
+    if mode == Mode::Write {
+        guard_project_rules(st, p, &l.space, l.role, &l.item.path).await?;
+    }
     Ok(NodeScope {
         user: l.user,
         owner: l.owner,
@@ -777,7 +871,11 @@ pub async fn entry_scope(
 }
 
 /// Ребро графа по id с проверкой доступа к пространству источника (правило [`node_scope`]).
-/// Видимость цели ребра проверяет обработчик ([`graph_spaces`]).
+/// Видимость цели ребра проверяет обработчик ([`graph_spaces`]). При [`Mode::Write`] источник —
+/// узел — проверяется запретом правил проекта по его пути (M9.1, правила проекта §5.3: снять
+/// связь от правила — изменить правило, как в Rules) **[решение исполнителя M9.1]**: проверка
+/// здесь, а не в `DELETE /edges/{id}`, — как у узла в [`node_scope`], одна точка и для будущих
+/// маршрутов записи ребра по id.
 pub async fn edge_scope(
     st: &AppState,
     p: &Principal,
@@ -797,6 +895,17 @@ pub async fn edge_scope(
         |_: &EdgeView| false,
     )
     .await?;
+    if mode == Mode::Write
+        && l.item.src.kind == TargetKind::Node
+        && project_rules_applies(p, &l.space)
+    {
+        // узла-источника нет (стёрт из корзины) — правила нет, проверять нечего
+        match get_node(&l.db, l.item.src.id).await {
+            Ok(src) => guard_project_rules(st, p, &l.space, l.role, &src.path).await?,
+            Err(StoreError::NotFound) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
     Ok(EdgeScope {
         user: l.user,
         owner: l.owner,
@@ -1222,6 +1331,122 @@ mod tests {
             effective_write(&rw, Role::Member(Access::Ro)),
             Err(ApiError::Denied(_))
         ));
+    }
+
+    /// Таблица §5.1 (M9.1, правила проекта) без сервера: сессии WebUI и администратор пишут
+    /// всегда (участник `ro` — 403 раньше, `effective_write`); токен `rw` с флагом пишет, без
+    /// флага — 403 [`PROJECT_RULES_WRITE_DENIED`] в своём решении и `_MEMBER` участнику; токен
+    /// `ro` — 403 раньше (`check_access`); похожие папки, вложенная `rules` и другие пространства
+    /// — не правила проекта; настройка нужна только токену, решению и пути правила.
+    #[test]
+    fn guard_project_rules_table() {
+        let g = SolutionGuid::new_v7();
+        let sol = solution(&g, "Проект");
+        let admin = Principal::Admin {
+            session_id: "s".into(),
+        };
+        let user = Principal::User {
+            session_id: "s".into(),
+            user_id: Id::new(),
+        };
+        let (rw, ro) = (token(Access::Rw), token(Access::Ro));
+        let denied = |res: Result<(), ApiError>, text: &str| match res {
+            Err(ApiError::Denied(d)) => d == text,
+            _ => false,
+        };
+        let roles = [
+            Role::Owner,
+            Role::Member(Access::Rw),
+            Role::Member(Access::Ro),
+            Role::Admin,
+        ];
+        for path in ["rules", "rules/a", "rules/a/b"] {
+            for flag in [false, true] {
+                for role in roles {
+                    assert!(
+                        check_project_rules(&user, &sol, role, path, flag).is_ok(),
+                        "{path} {role:?}"
+                    );
+                    assert!(
+                        check_project_rules(&admin, &sol, role, path, flag).is_ok(),
+                        "{path} {role:?}"
+                    );
+                }
+            }
+            // токен `rw`: флаг — пишет в своём решении и участником `rw`
+            assert!(check_project_rules(&rw, &sol, Role::Owner, path, true).is_ok());
+            assert!(check_project_rules(&rw, &sol, Role::Member(Access::Rw), path, true).is_ok());
+            // без флага — 403 с подсказкой кандидата; участнику — свой текст
+            assert!(
+                denied(
+                    check_project_rules(&rw, &sol, Role::Owner, path, false),
+                    PROJECT_RULES_WRITE_DENIED
+                ),
+                "{path}"
+            );
+            assert!(
+                denied(
+                    check_project_rules(&rw, &sol, Role::Member(Access::Rw), path, false),
+                    PROJECT_RULES_WRITE_DENIED_MEMBER
+                ),
+                "{path}"
+            );
+            assert!(project_rules_guarded(&rw, &sol, path));
+        }
+        // участник `ro` в WebUI и токен `ro` — 403 раньше, как прежде
+        assert!(matches!(
+            effective_write(&user, Role::Member(Access::Ro)),
+            Err(ApiError::Denied(d)) if d != PROJECT_RULES_WRITE_DENIED_MEMBER
+        ));
+        assert!(matches!(
+            check_access(&ro, &sol, Mode::Write, false),
+            Err(ApiError::Forbidden)
+        ));
+        assert!(matches!(
+            check_access(&ro, &sol, Mode::Write, true),
+            Err(ApiError::Forbidden)
+        ));
+        // не правила проекта: похожие имена, вложенная `rules` — пишет без флага
+        for path in [
+            "Rules/a",
+            "rules-old/a",
+            "правила/a",
+            "a/rules/b",
+            "rules /a",
+        ] {
+            assert!(
+                check_project_rules(&rw, &sol, Role::Owner, path, false).is_ok(),
+                "{path}"
+            );
+            assert!(!project_rules_guarded(&rw, &sol, path), "{path}");
+        }
+        // `rules/…` другого пространства — не правила проекта
+        for kind in [SpaceKind::Knowledge, SpaceKind::Rules, SpaceKind::Human] {
+            let s = space(kind);
+            assert!(check_project_rules(&rw, &s, Role::Personal, "rules/a", false).is_ok());
+            assert!(!project_rules_guarded(&rw, &s, "rules/a"));
+        }
+        // настройка не нужна сессиям WebUI
+        assert!(!project_rules_guarded(&user, &sol, "rules/a"));
+        assert!(!project_rules_guarded(&admin, &sol, "rules/a"));
+        assert!(project_rules_applies(&rw, &sol) && !project_rules_applies(&user, &sol));
+    }
+
+    /// Тексты отказа — дословно из спецификации (§5.2).
+    #[test]
+    fn project_rules_denied_texts() {
+        assert_eq!(
+            PROJECT_RULES_WRITE_DENIED,
+            "запись в правила проекта (rules/ решения) агенту закрыта (rules.agent_write = \
+             false): предложите правило проекта: memory_write {path: \"solution:/rules/<путь>\", \
+             content, candidate: {reason, scope: \"project\"}} (REST — POST /proposals {scope: \
+             \"project\"}, CLI — zam rules candidate --project); решает человек"
+        );
+        assert_eq!(
+            PROJECT_RULES_WRITE_DENIED_MEMBER,
+            "запись в правила проекта (rules/ решения) агенту закрыта (rules.agent_write = \
+             false): правило проекта чужого решения пишет человек в WebUI"
+        );
     }
 
     #[test]

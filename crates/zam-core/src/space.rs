@@ -13,6 +13,32 @@
 //!   правило не знает ([`SpaceSel::Default`]), MCP не считает путём — 26-символьный id
 //!   пространства ([`crate::Id`]) адресует это пространство (так `memory_write` принимал его и
 //!   раньше), прочее слово — ошибка аргумента. Форма `слово:x` без косой и в MCP — путь, как в CLI.
+//!
+//! **Каталог правил проекта** (M9.1, правила проекта §4.1): корневая папка ровно
+//! [`PROJECT_RULES_DIR`] пространства решения; правила проекта — живые заметки под ней.
+//! Признак пути — одна функция [`is_project_rules_path`]: её зовут и чтение (дайджест, статус,
+//! подсказки), и проверка записи агента — инвариант безопасности (§14).
+
+/// Корневая папка правил проекта в пространстве решения (M9.1, правила проекта §4.1).
+pub const PROJECT_RULES_DIR: &str = "rules";
+
+/// Путь узла — каталог правил проекта или узел под ним: ровно `rules` или `rules/…` (§4.1).
+/// Сравнение побайтное, как у путей узлов: `Rules/`, `правила/`, `rules-old/`, `rules /` и
+/// `a/rules/…` — обычные папки. Вид пространства (решение) проверяет вызывающий.
+pub fn is_project_rules_path(path: &str) -> bool {
+    path == PROJECT_RULES_DIR
+        || path
+            .strip_prefix(PROJECT_RULES_DIR)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Путь правила внутри каталога правил проекта: `"rules/a/b"` → `Some("a/b")`; `"rules"` и пути
+/// вне каталога — `None` (§4.1).
+pub fn project_rule_rel(path: &str) -> Option<&str> {
+    path.strip_prefix(PROJECT_RULES_DIR)?
+        .strip_prefix('/')
+        .filter(|rest| !rest.is_empty())
+}
 
 /// Пространство адреса до разрешения решения.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -91,6 +117,35 @@ mod tests {
         for (raw, space, path) in cases {
             assert_eq!(split_space(raw), (space, path), "{raw}");
         }
+    }
+
+    /// Таблица §17.1 (M9.1, правила проекта): `rules` и `rules/…` — каталог правил проекта;
+    /// похожие имена, другой регистр и вложенная `rules` — нет; путь правила — без `rules/`.
+    #[test]
+    fn project_rules_path_predicate() {
+        for yes in ["rules", "rules/a", "rules/a/b", "rules/архитектура/слои"] {
+            assert!(is_project_rules_path(yes), "{yes}");
+        }
+        for no in [
+            "Rules/a",
+            "RULES",
+            "rules-old/a",
+            "rulesx",
+            "a/rules/b",
+            "a/rules",
+            "правила/a",
+            "rules /a",
+            " rules/a",
+            "",
+        ] {
+            assert!(!is_project_rules_path(no), "{no}");
+        }
+        assert_eq!(project_rule_rel("rules/a/b"), Some("a/b"));
+        assert_eq!(project_rule_rel("rules/a"), Some("a"));
+        for none in ["rules", "rules/", "Rules/a", "rules-old/a", "a/rules/b", ""] {
+            assert_eq!(project_rule_rel(none), None, "{none}");
+        }
+        assert_eq!(PROJECT_RULES_DIR, "rules");
     }
 
     #[test]

@@ -26,7 +26,9 @@
 //!   имя машины. Юнит-тесты (и фича `test-hooks`) — подмена списка (`set_fake_processes`, на
 //!   поток; метка среды тогда — [`FAKE_HOST`]).
 //!
-//! Здесь же — запуск фоновых процессов, которых хук не ждёт: [`detach`] и [`spawn_detached`].
+//! Здесь же — запуск фоновых процессов, которых хук не ждёт: [`detach`] и [`spawn_detached`]; свой
+//! путь exe ([`own_exe`]) и завершение процесса ([`terminate`]) — надзиратель посредника памяти
+//! (M9.1 §9.1).
 
 /// Процесс цепочки: pid и имя (без расширения, нижний регистр).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -128,6 +130,48 @@ pub fn probe(pid: u32) -> Option<ProcInfo> {
         return v.into_iter().find(|p| p.pid == pid);
     }
     os::probe(pid)
+}
+
+/// Время создания процесса для сверки «тот же процесс» (M8.10 §7 п. 6; посредник памяти M9.1 —
+/// `run.json`): мс от эпохи и, на Linux, тики от загрузки ([`ProcInfo::start_ticks`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StartMark {
+    /// Мс от эпохи ([`ProcInfo::started_at`]).
+    pub ms: Option<u64>,
+    /// Тики от загрузки ([`ProcInfo::start_ticks`]).
+    pub ticks: Option<u64>,
+}
+
+impl StartMark {
+    /// Метка процесса `p`.
+    pub fn of(p: &ProcInfo) -> StartMark {
+        StartMark {
+            ms: p.started_at,
+            ticks: p.start_ticks,
+        }
+    }
+
+    /// Метка процесса `pid` ([`probe`]; нет процесса — пустая).
+    pub fn of_pid(pid: u32) -> StartMark {
+        probe(pid).map(|p| StartMark::of(&p)).unwrap_or_default()
+    }
+
+    /// Одно и то же время создания (рецензия T11а Important 3; решение контроллера M9.1 — общая
+    /// сверка привязок и `run.json`): тики есть у обеих сторон — их равенство (Linux: тики от
+    /// загрузки от часов не зависят, а перевод часов — шаг NTP, пробуждение WSL2 — сдвигает
+    /// `btime` и с ним мс); нет ни у одной — мс в пределах `slack_ms` (Windows: время создания
+    /// сохранено при создании); тики только у одной стороны или мс не прочитались — не решить,
+    /// `None`. Метку среды и загрузки ([`host_id`]) сверяет вызывающий: тики — от загрузки.
+    pub fn same(&self, other: &StartMark, slack_ms: u64) -> Option<bool> {
+        match (self.ticks, other.ticks) {
+            (Some(a), Some(b)) => Some(a == b),
+            (None, None) => self
+                .ms
+                .zip(other.ms)
+                .map(|(a, b)| a.abs_diff(b) <= slack_ms),
+            _ => None,
+        }
+    }
 }
 
 /// Процесс `pid` для привязки ([`probe`]; процесса нет или не прочитался — поля `None`).
@@ -246,17 +290,27 @@ pub fn set_fake_processes(v: Vec<ProcInfo>) {
 /// становятся ненаследуемыми (иначе процесс держал бы канал вывода хука, и агент ждал бы его
 /// конца). Unix — своя группа процессов (`process_group(0)`).
 pub fn detach(c: &mut std::process::Command) {
+    detach_with(c, 0);
+}
+
+/// Флаг `CreateProcess`: процесс выходит из job object родителя (Windows).
+pub const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+
+/// [`detach`] с дополнительными флагами `CreateProcess` `extra` (Windows; на Unix не
+/// используются): надзиратель посредника — [`CREATE_BREAKAWAY_FROM_JOB`] (M9.1 §9.3).
+pub fn detach_with(c: &mut std::process::Command, extra: u32) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        c.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+        c.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | extra);
         std_handles_not_inherited();
     }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
+        let _ = extra;
         c.process_group(0);
     }
 }
@@ -270,6 +324,17 @@ pub fn spawn_detached(
     cwd: &std::path::Path,
     vars: &[(&str, &std::ffi::OsStr)],
 ) -> std::io::Result<()> {
+    spawn_detached_with(exe, args, cwd, vars, 0)
+}
+
+/// [`spawn_detached`] с дополнительными флагами `CreateProcess` `extra` ([`detach_with`]).
+pub fn spawn_detached_with(
+    exe: &std::path::Path,
+    args: &[&std::ffi::OsStr],
+    cwd: &std::path::Path,
+    vars: &[(&str, &std::ffi::OsStr)],
+    extra: u32,
+) -> std::io::Result<()> {
     use std::process::Stdio;
     let mut c = std::process::Command::new(exe);
     c.args(args)
@@ -278,9 +343,47 @@ pub fn spawn_detached(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    detach(&mut c);
+    detach_with(&mut c, extra);
     // процесс не ждётся: `Child` без `wait` (unix — после выхода хука его подберёт init)
     c.spawn().map(drop)
+}
+
+/// Путь своего исполняемого файла (`current_exe`) без суффикса ` (deleted)` Linux (M9.1 §9.5):
+/// надзиратель посредника запускает `serve` по прежнему пути и после замены файла `zam update`.
+pub fn own_exe() -> std::io::Result<std::path::PathBuf> {
+    std::env::current_exe().map(strip_deleted)
+}
+
+/// Завершить процесс `pid` сразу (M9.1 §9.1: зависший `serve`, остановка надзирателя): Windows
+/// — `TerminateProcess`, Unix — `SIGKILL`; pid 0 и вне `i32` — отказ. Что pid — свой процесс
+/// `zam`, сверяет вызывающий ([`probe`]).
+pub fn terminate(pid: u32) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        os::terminate(pid)
+    }
+    #[cfg(unix)]
+    {
+        unsafe extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        const SIGKILL: i32 = 9;
+        let pid = i32::try_from(pid)
+            .ok()
+            .filter(|p| *p > 0)
+            .ok_or_else(|| std::io::Error::other(format!("pid {pid} вне допустимого")))?;
+        // SAFETY: `kill(2)` с положительным pid — один процесс (не группа), аргументы — значения.
+        if unsafe { kill(pid, SIGKILL) } == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = pid;
+        Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+    }
 }
 
 /// Стандартные дескрипторы хука — ненаследуемые: `CreateProcess` с `bInheritHandles` передал
@@ -470,6 +573,20 @@ mod os {
             // SAFETY: дескриптор получен из `OpenProcess` и закрывается один раз.
             let _ = unsafe { CloseHandle(self.0) };
         }
+    }
+
+    /// Завершить процесс `pid` (`OpenProcess(PROCESS_TERMINATE)` и `TerminateProcess`, код 1).
+    pub fn terminate(pid: u32) -> std::io::Result<()> {
+        use windows::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
+        if pid == 0 {
+            return Err(std::io::Error::other("pid 0"));
+        }
+        // SAFETY: аргументы — значения; дескриптор закрывает `Drop` ровно один раз.
+        let h = unsafe { OpenProcess(PROCESS_TERMINATE, false, pid) }
+            .map(Handle)
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        // SAFETY: дескриптор открыт с правом `PROCESS_TERMINATE`.
+        unsafe { TerminateProcess(h.0, 1) }.map_err(|e| std::io::Error::other(e.to_string()))
     }
 
     /// Путь exe процесса `pid` (`QueryFullProcessImageNameW`, путь Win32: суффикса

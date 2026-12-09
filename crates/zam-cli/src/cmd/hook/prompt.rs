@@ -68,6 +68,12 @@
 //! месте отложенного вывода (канал минус место ответа запроса: при `deep` справке остаётся
 //! `DEEP_ROOM`), очередь отложенного ждёт следующего запроса. Ключ `recovery` выключен — пакета
 //! нет. Сервер не ответил — метка остаётся до следующего запроса.
+//!
+//! M9.1 §5.1: нет файла регистрации сессии у посредника памяти — регистрация с режимами из кэша
+//! `hooks.json` ([`super::proxy::ensure_registered`]; агент не включён — ничего), без сети.
+//! M9.1 §9.3, §9.4: до работы хука `handle` проверяет надзирателя посредника
+//! ([`super::proxy::ensure`], без сети); заметка после аварийного возврата (`Env::proxy_note`) —
+//! человеку ([`super::proxy::with_note`]).
 use std::time::Duration;
 
 use serde_json::json;
@@ -95,6 +101,8 @@ pub fn run(env: &Env, inp: &Input, s: &Settings) -> Output {
     let relayed = zam_core::text::is_relayed_message(raw);
     if let Some(id) = session {
         cache::write_current_session(env, id);
+        // регистрация у посредника памяти, если `session-start` её не записал (M9.1 §5.1)
+        super::proxy::ensure_registered(env, id);
         if s.flag_on(Flag::SessionJournal) && !relayed {
             let len = raw.chars().count();
             journal::note(env, id, &Ev::Prompt { len });
@@ -159,6 +167,15 @@ pub fn run(env: &Env, inp: &Input, s: &Settings) -> Output {
         None => pending,
     };
     let out = with_hint(&inp.event, deferred::join(&inp.event, &first, out), hint);
+    // посредник памяти (M9.1 §9.4): заметка после аварийного возврата — человеку (проверка
+    // надзирателя — в `handle`, до работы хука)
+    let out = match &env.proxy_note {
+        Some(note) => {
+            env.log(note);
+            super::proxy::with_note(env.agent, &inp.event, out, note)
+        }
+        None => out,
+    };
     // Kimi Code (M8.10 §4.1): ссылки всего вывода — в выданные сессии, очередь их не повторит
     if let (Some(id), Some(text)) = (session, out.context_text()) {
         deferred::remember_ids(env, id, text);

@@ -156,6 +156,13 @@ pub static USER_MIGRATIONS: &[Migration] = &[
         sql: include_str!("../migrations/user/0027_internal_works.sql"),
         rebuild: false,
     },
+    // M9.1: посредник памяти — только новые таблицы (шаги сессий, расход моделей по дням,
+    // последняя квота агентов)
+    Migration {
+        version: 28,
+        sql: include_str!("../migrations/user/0028_proxy_steps.sql"),
+        rebuild: false,
+    },
 ];
 
 /// Вид пространства.

@@ -1285,6 +1285,73 @@ fn mask_flags_moved() {
     }
 }
 
+/// M9.1 T5, раунд исправлений 2 (решение контроллера M9.1): параметры PowerShell с одним
+/// дефисом и секретным именем (`-Password`, `-Passwd`, `-Pwd`, `-Token`, `-AccessToken`,
+/// `-ApiKey`, `-Secret`, `-ClientSecret`; без учёта регистра; значение словом, в кавычках, через
+/// `:`) и `ConvertTo-SecureString <значение> -AsPlainText` маскируются, повторный вызов ничего не
+/// меняет; обычные параметры (`-Path`, `-Force`), переменные, выражения, заглушки и правило `-p`
+/// mysql — как прежде.
+#[test]
+fn mask_flags_powershell() {
+    let pw = ["Sx9", "kQ2", "vLm", "7Rt"].concat();
+    let m = SECRET_MARK;
+    let cases = [
+        (
+            format!("New-LocalUser -Name u -Password {pw}"),
+            format!("New-LocalUser -Name u -Password {m}"),
+        ),
+        (
+            format!("Connect-X -password:{pw} -Force"),
+            format!("Connect-X -password:{m} -Force"),
+        ),
+        (
+            format!("Invoke-Api -ApiKey '{pw} {pw}' -Uri https://h"),
+            format!("Invoke-Api -ApiKey '{m}' -Uri https://h"),
+        ),
+        (
+            format!("Set-Secret -Token \"{pw}\" -Vault v"),
+            format!("Set-Secret -Token \"{m}\" -Vault v"),
+        ),
+        (
+            format!("Connect-G -AccessToken {pw} -ClientSecret: {pw} -Secret {pw} -PWD {pw}"),
+            format!("Connect-G -AccessToken {m} -ClientSecret: {m} -Secret {m} -PWD {m}"),
+        ),
+        (
+            format!("Login -Passwd {pw} -Path C:\\x"),
+            format!("Login -Passwd {m} -Path C:\\x"),
+        ),
+        (
+            format!("$s = ConvertTo-SecureString '{pw}' -AsPlainText -Force"),
+            format!("$s = ConvertTo-SecureString '{m}' -AsPlainText -Force"),
+        ),
+        (
+            format!("ConvertTo-SecureString -String {pw} -AsPlainText -Force"),
+            format!("ConvertTo-SecureString -String {m} -AsPlainText -Force"),
+        ),
+    ];
+    for (t, want) in &cases {
+        assert_eq!(&mask_flags(t), want, "{t}");
+        assert_eq!(mask_flags(want), *want, "повторно: {t}");
+    }
+    for t in [
+        "Get-ChildItem -Path C:\\Users -Force",
+        "Remove-Item -Path x -Recurse",
+        "Set-Secret -Token $env:API_TOKEN",
+        "Get-Credential -Password (Read-Host -AsSecureString)",
+        "ConvertTo-SecureString $plain -AsPlainText -Force",
+        "ConvertTo-SecureString abc",
+        "Invoke-Api -ApiKey TOKEN",
+        "cargo test -pzam-cli",
+    ] {
+        assert_eq!(mask_flags(t), t, "{t}");
+    }
+    assert_eq!(
+        mask_flags(&format!("mysql -u root -p{pw} db")),
+        format!("mysql -u root -p{m} db"),
+        "правило -p mysql"
+    );
+}
+
 /// Круг правок 1 задачи 5 M7.1 (решение координатора): правила флагов командной строки — часть
 /// сканера, но **только внутри кода** Markdown: строки fenced-блоков (```` ``` ````/`~~~`, с
 /// языком и без) и inline-спаны `` `…` ``. Маскируются `mysql -uroot -pS3cret` в блоке `sh`,
@@ -1576,6 +1643,14 @@ proptest! {
                 Just("X-Api-Key: ".to_string()),
                 Just("x-api-key:".to_string()),
                 Just("$TOKEN".to_string()),
+                Just("-Password ".to_string()),
+                Just("-token:".to_string()),
+                Just("-ApiKey 'x y'".to_string()),
+                Just("ConvertTo-SecureString ".to_string()),
+                Just("-String ".to_string()),
+                Just(" -AsPlainText".to_string()),
+                Just(";".to_string()),
+                Just("|".to_string()),
                 Just("$(".to_string()),
                 Just("(".to_string()),
                 Just(")".to_string()),

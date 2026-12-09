@@ -395,6 +395,11 @@ fn outcome(a: &UpdateArgs) -> Result<Outcome, CliError> {
             state::record_path(&home).display()
         );
     }
+    // посредник памяти (M9.1 §9.5): файл заменён — работающий `serve` закрывает приём,
+    // надзиратель запускает новый из нового файла; сбои — только в журнал посредника
+    if res.is_ok() {
+        crate::cmd::proxy::after_update(&home);
+    }
     Ok(match res {
         Ok(to) => Outcome::Updated {
             client: client_s,

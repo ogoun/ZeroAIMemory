@@ -132,14 +132,25 @@ pub fn check_buttons(buttons: Vec<Button>) -> Result<Vec<Button>, String> {
     Ok(out)
 }
 
-/// Кнопки по умолчанию (клиент их не прислал): подписи решения 185 без вида записи.
-fn default_buttons(x: &Proposal) -> Vec<Button> {
+/// Кнопки по умолчанию (клиент их не прислал): подписи решения 185 без вида записи; у кандидата
+/// в правила проекта `project` (имя решения цели) — свои (M9.1, правила проекта §8.9).
+fn default_buttons(x: &Proposal, project: Option<&str>) -> Vec<Button> {
     let b = |label: &str, consequence: &str| Button {
         label: label.into(),
         consequence: consequence.into(),
     };
-    match x.ptype {
-        ProposalType::Rule => vec![
+    match (x.ptype, project) {
+        (ProposalType::Rule, Some(name)) => vec![
+            b(
+                "Добавить в правила проекта",
+                &format!("правило будет в каждой сессии проекта «{name}»"),
+            ),
+            b(
+                "Не добавлять",
+                "правила проекта не меняются; источник больше не предлагается",
+            ),
+        ],
+        (ProposalType::Rule, None) => vec![
             b(
                 "Добавить в Rules",
                 "правило будет в каждой сессии всех ваших проектов",
@@ -149,7 +160,7 @@ fn default_buttons(x: &Proposal) -> Vec<Button> {
                 "Rules не меняются; источник больше не предлагается",
             ),
         ],
-        ProposalType::Tidy => vec![
+        (ProposalType::Tidy, _) => vec![
             b(
                 "Применить",
                 "операция выполнится от вашего имени на текущей ревизии записи",
@@ -509,8 +520,26 @@ pub async fn item(
         .into_iter()
         .map(|s| (s.id, s))
         .collect();
+    // цель кандидата в Rules (M9.1, правила проекта §8.9): пространство предложения; нет его —
+    // Rules, как у прошлых версий
+    let target = match x.ptype {
+        ProposalType::Rule => Some(
+            match spaces
+                .get(&x.space_id)
+                .and_then(super::rules::RuleTarget::of)
+            {
+                Some(t) => t,
+                None => super::rules::RuleTarget::all(db).await?,
+            },
+        ),
+        ProposalType::Tidy => None,
+    };
+    let project: Option<String> = target
+        .as_ref()
+        .and_then(super::rules::RuleTarget::project_name)
+        .map(str::to_string);
     let buttons = if buttons.is_empty() {
-        default_buttons(x)
+        default_buttons(x, project.as_deref())
     } else {
         buttons.to_vec()
     };
@@ -531,31 +560,53 @@ pub async fn item(
             ));
         }
         ProposalType::Rule => {
-            title = format!("Объяснение кандидата в Rules: rules:/{}", x.path());
-            parts.push(format!(
-                "Предложение o:{} — кандидат в Rules rules:/{} (правило для всех проектов \
-                 агента)",
-                x.id,
-                x.path()
-            ));
+            let target = match target {
+                Some(t) => t,
+                None => super::rules::RuleTarget::all(db).await?,
+            };
+            let address = target.address(x.path());
+            match project.as_deref() {
+                Some(name) => {
+                    title = format!("Объяснение кандидата в правила проекта «{name}»: {address}");
+                    parts.push(format!(
+                        "Предложение o:{} — кандидат в правила проекта «{name}» {address} \
+                         (правило только этого проекта)",
+                        x.id
+                    ));
+                }
+                None => {
+                    title = format!("Объяснение кандидата в Rules: {address}");
+                    parts.push(format!(
+                        "Предложение o:{} — кандидат в Rules {address} (правило для всех \
+                         проектов агента)",
+                        x.id
+                    ));
+                }
+            }
             parts.push(format!("Текст правила: {}", x.content().trim()));
-            let rules = super::rules::rules_space(db).await?;
             let (now, after) = super::rules::rules_tokens(
                 db,
-                rules,
+                &target,
                 (x.status == zam_store::proposals::ProposalStatus::Proposed)
                     .then_some((x.path(), x.content())),
             )
             .await?;
-            parts.push(format!(
-                "Rules в каждой сессии: сейчас ~{now} токенов, с правилом ~{after}"
-            ));
+            parts.push(match project.as_deref() {
+                Some(_) => format!(
+                    "Правила проекта в каждой сессии проекта: сейчас ~{now} токенов, с правилом \
+                     ~{after}"
+                ),
+                None => {
+                    format!("Rules в каждой сессии: сейчас ~{now} токенов, с правилом ~{after}")
+                }
+            });
             let overlap =
-                super::rules::overlapping_rules(st, db, user, rules, x.path(), x.content()).await?;
+                super::rules::overlapping_rules(st, db, user, &target, x.path(), x.content())
+                    .await?;
             if !overlap.is_empty() {
                 let o: Vec<String> = overlap
                     .iter()
-                    .map(|o| format!("rules:/{} ({}): {}", o.path, o.reason, o.head))
+                    .map(|o| format!("{} ({}): {}", target.address(&o.path), o.reason, o.head))
                     .collect();
                 parts.push(format!("Пересекается с правилами: {}", o.join("; ")));
             }

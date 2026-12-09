@@ -1,7 +1,9 @@
 //! `zam docs import` через бинарник (M8.9, волна правок стыков, W4): ожидание ответа `preview` —
 //! по числу файлов (`файлов × [docs] timeout_ms сервера + запас`), а не 60 с профиля команд.
 //! Сервер — заглушка, отвечающая на `preview` с задержкой; сроки укорочены тестовой точкой
-//! отладочной сборки `ZAM_TEST_DOCS_WAIT_UNIT_MS` (минута ожидания → столько мс).
+//! отладочной сборки `ZAM_TEST_DOCS_WAIT_UNIT_MS` (минута ожидания → столько мс). Release её не
+//! читает (ловушка i:01M9B4J4VCEEYA2K7ENREM9Q12): тест на ней в release пропускается (`ignore`,
+//! решение контроллера M9.1 i:01M9B9NHQNEW1TA1QJ4S1EHP6Z).
 mod common;
 
 use std::sync::Arc;
@@ -67,6 +69,10 @@ fn stub() -> (String, common::Seen) {
 /// ожидании двух файлов (6,3 с) — импорт проходит. Один файл с той же задержкой — ожидание 3,3 с
 /// вышло, код ошибки сети и без `commit`.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: подмены ZAM_TEST_* и точки сбоя читает только отладочная сборка (см. шапку файла)"
+)]
 fn preview_wait_scales_with_files() {
     let (url, seen) = stub();
     let o = import("two", &url, &["a.txt", "b.txt"]);

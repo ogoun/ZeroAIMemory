@@ -1,4 +1,4 @@
-//! Токены доступа: генерация, хэш, маска.
+//! Токены доступа: генерация, хэш, маска; случайная hex-строка (ключ посредника памяти, M9.1).
 
 use rand::Rng;
 use rand::TryRngCore;
@@ -45,10 +45,23 @@ pub fn generate_token() -> NewToken {
 
 /// sha256 всей строки токена, hex в нижнем регистре.
 pub fn hash_token(plaintext: &str) -> String {
+    to_hex(&Sha256::digest(plaintext.as_bytes()))
+}
+
+/// `bytes` случайных байт из ОС-источника случайности, hex в нижнем регистре (`2 * bytes`
+/// символов). Ключ установки посредника памяти — `random_hex(16)`, 128 бит (M9.1 §7.1).
+pub fn random_hex(bytes: usize) -> String {
+    let mut buf = vec![0u8; bytes];
+    OsRng.unwrap_err().fill(buf.as_mut_slice());
+    to_hex(&buf)
+}
+
+/// Байты — hex в нижнем регистре.
+fn to_hex(bytes: &[u8]) -> String {
     use std::fmt::Write;
-    Sha256::digest(plaintext.as_bytes())
+    bytes
         .iter()
-        .fold(String::with_capacity(64), |mut s, b| {
+        .fold(String::with_capacity(bytes.len() * 2), |mut s, b| {
             write!(s, "{b:02x}").expect("запись в String");
             s
         })
@@ -114,6 +127,18 @@ mod tests {
         assert!(!d.contains(&t.plaintext), "{d}");
         assert!(d.contains(&mask_token(&t.plaintext)), "{d}");
         assert!(d.contains(&t.prefix), "{d}");
+    }
+    #[test]
+    fn random_hex_len_and_charset() {
+        let a = random_hex(16);
+        assert_eq!(a.len(), 32);
+        assert!(
+            a.chars()
+                .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)),
+            "{a}"
+        );
+        assert_ne!(random_hex(16), a);
+        assert_eq!(random_hex(0), "");
     }
     #[test]
     fn looks_like_token_checks_format() {

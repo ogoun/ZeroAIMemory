@@ -21,6 +21,7 @@ import type { TidyFields } from './tidyCard';
 import type { JsonFault } from './worksOutcome';
 import type { ModelsPatch, ModelTestBody } from './localModels';
 import type { PreprocessPatch, PreprocessSummary } from './preprocess';
+import type { RuleScope } from './projectRules';
 import type { WorkKind, WorksMode } from './worksText';
 
 // ---- ссылка на запись или заметку (`i:<id>`, `n:<id>`) → адрес карточки ----
@@ -46,6 +47,11 @@ function userSpaces(user: string): Promise<Space[]> {
 /** Справочник «id пространства → имя для человека» пользователя (M7.7, решение 184): имя
  * решения, «Knowledge», «Rules» — общий для «Внутренних работ», «Предложений», «Проверки памяти». */
 export const spaceLabels = async (user: string): Promise<Map<string, string>> => spaceLabelMap(await userSpaces(user));
+
+/** Свои решения пользователя (не участника) — цели правил проекта в окне принятия кандидата (M9.1,
+ * правила проекта §10.2: поле «Куда»); тот же запрос `GET /spaces`, что у `spaceLabels`. */
+export const ownSolutions = async (user: string): Promise<Space[]> =>
+  (await userSpaces(user)).filter((s) => s.kind === 'solution' && s.role !== 'member');
 
 /**
  * Адрес записи журнала или заметки по ссылке `<буква>:<id>` (цель пробы, основание кандидата):
@@ -450,7 +456,12 @@ export interface Proposal {
   /** `rule` — кандидат в Rules (M7.3); `tidy` — кандидат уборки (M7.5 §8.7, признак `tidy`). */
   type: 'rule' | 'tidy';
   status: 'proposed' | 'accepted' | 'declined' | 'withdrawn' | 'stale' | 'skipped';
+  /** Пространство цели (у `rule` — Rules или решение правил проекта). */
   space: string;
+  /** Цель кандидата в правила (M9.1, правила проекта §8.4; признак `project_rules`): `all` — Rules,
+   * `project` — каталог `rules/` решения `solution` (GUID). Старый сервер полей не шлёт — `all`. */
+  scope?: RuleScope;
+  solution?: string | null;
   path: string;
   content: string;
   reason: string | null;
@@ -467,7 +478,7 @@ export interface Proposal {
   decided_at: string | null;
   decided_by: string | null;
   decision_note: string | null;
-  /** Созданная заметка Rules (`n:<id>`). */
+  /** Созданная заметка правила (`n:<id>`) — в пространстве цели. */
   result_ref: string | null;
 }
 
@@ -549,9 +560,13 @@ export const applyTidy = (id: string, body: { text?: string; verify_refs?: boole
     body,
   );
 /** «Принять»: путь и текст можно поправить; заметку Rules создаёт тот же код, что у WebUI.
- * `append_to` (M7.7) — дописать текст к заметке Rules `n:<id>` вместо новой заметки. */
-export const acceptProposal = (id: string, edit: { path?: string; content?: string; append_to?: string }) =>
-  call<{ proposal: Proposal; note: { id: string; path: string } }>('POST', `proposals/${encodeURIComponent(id)}/accept`, edit);
+ * `append_to` (M7.7) — дописать текст к заметке Rules `n:<id>` вместо новой заметки. Смена цели
+ * (M9.1, правила проекта §8.5) — `scope` и у `project` — `solution` (GUID своего решения); без них —
+ * цель предложения. `note.path` правила проекта — путь узла `rules/<путь>`. */
+export const acceptProposal = (
+  id: string,
+  edit: { path?: string; content?: string; append_to?: string; scope?: RuleScope; solution?: string },
+) => call<{ proposal: Proposal; note: { id: string; path: string } }>('POST', `proposals/${encodeURIComponent(id)}/accept`, edit);
 /** «Объяснить» (M7.7 §13.4): `buttons` — подписи и последствия кнопок карточки, `again` —
  * «Объяснить заново». Модель — ответ после обращения (срок — `timeout_s`), агент — 202 с работой
  * в очереди; сохранённое — без обращения (`cached`). */

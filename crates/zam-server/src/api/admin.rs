@@ -661,8 +661,8 @@ pub async fn list_audit(
 
 // ---- настройки ----
 
-/// `{rules: {agent_write}, preprocess: {default_enabled}, agent_setup: {version, templates:
-/// {"<agent>.<lang>": {text, custom}}}}`.
+/// `{rules: {agent_write}, preprocess: {default_enabled}, proxy: {default_enabled}, agent_setup:
+/// {version, templates: {"<agent>.<lang>": {text, custom}}}}`.
 async fn settings_json(st: &AppState) -> Result<Value, ApiError> {
     let agent_write = st
         .system
@@ -684,6 +684,8 @@ async fn settings_json(st: &AppState) -> Result<Value, ApiError> {
         "rules": { "agent_write": agent_write },
         // умолчание справки локальной модели у пользователей без своего выбора (M8.10 §17.5)
         "preprocess": { "default_enabled": st.preprocess_default() },
+        // умолчание посредника памяти «включать при подключении проекта» (M9.1 §6.1)
+        "proxy": { "default_enabled": st.proxy_default() },
         "agent_setup": {
             "version": agent_setup::current_version(&st.system).await?,
             "templates": templates,
@@ -712,6 +714,13 @@ struct PreprocessPatch {
     default_enabled: Option<bool>,
 }
 
+/// `proxy` правки настроек сервера (M9.1 §6.1).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProxyPatch {
+    default_enabled: Option<bool>,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AgentSetupPatch {
@@ -725,6 +734,7 @@ struct AgentSetupPatch {
 struct SettingsPatch {
     rules: Option<RulesPatch>,
     preprocess: Option<PreprocessPatch>,
+    proxy: Option<ProxyPatch>,
     agent_setup: Option<AgentSetupPatch>,
 }
 
@@ -758,11 +768,12 @@ fn template_edits(p: &AgentSetupPatch) -> Result<Vec<(AgentKind, Lang, Option<St
     Ok(out)
 }
 
-/// `PATCH /admin/settings {rules?: {agent_write}, preprocess?: {default_enabled}, agent_setup?:
-/// {templates}}`; аудит `settings.update` на каждое изменение. Сохранение шаблона, которое меняет
-/// его текст (в том числе сброс своего), увеличивает версию блока на 1 — одну на запрос (§15.5).
-/// Умолчание справки локальной модели (M8.10 §17.5) действует сразу: `AppState` меняется после
-/// записи; кэш настроек пользователей не сбрасывается — в нём своё значение без умолчания.
+/// `PATCH /admin/settings {rules?: {agent_write}, preprocess?: {default_enabled}, proxy?:
+/// {default_enabled}, agent_setup?: {templates}}`; аудит `settings.update` на каждое изменение.
+/// Сохранение шаблона, которое меняет его текст (в том числе сброс своего), увеличивает версию
+/// блока на 1 — одну на запрос (§15.5). Умолчание справки локальной модели (M8.10 §17.5) и
+/// умолчание посредника памяти (M9.1 §6.1) действуют сразу: `AppState` меняется после записи; кэш
+/// настроек пользователей не сбрасывается — в нём своё значение без умолчания.
 pub async fn patch_settings(
     _: AdminOnly,
     State(st): State<AppState>,
@@ -772,13 +783,15 @@ pub async fn patch_settings(
     let req: SettingsPatch = parse_body(&body)?;
     let rules_to = req.rules.as_ref().and_then(|r| r.agent_write);
     let pre_to = req.preprocess.as_ref().and_then(|p| p.default_enabled);
+    let proxy_to = req.proxy.as_ref().and_then(|p| p.default_enabled);
     let edits = match &req.agent_setup {
         Some(p) => template_edits(p)?,
         None => Vec::new(),
     };
-    if rules_to.is_none() && pre_to.is_none() && edits.is_empty() {
+    if rules_to.is_none() && pre_to.is_none() && proxy_to.is_none() && edits.is_empty() {
         return Err(ApiError::BadRequest(
-            "нужно поле rules.agent_write, preprocess.default_enabled или agent_setup.templates"
+            "нужно поле rules.agent_write, preprocess.default_enabled, proxy.default_enabled или \
+             agent_setup.templates"
                 .into(),
         ));
     }
@@ -816,6 +829,23 @@ pub async fn patch_settings(
                     Some(PRE_DEFAULT_KEY),
                     Some(&ip),
                     json!({ "key": PRE_DEFAULT_KEY, "from": from, "to": to }),
+                )
+                .await?;
+        }
+    }
+    if let Some(to) = proxy_to {
+        use zam_core::proxy::DEFAULT_ENABLED_KEY;
+        // строка и значение в памяти — под одним замком (`AppState::set_proxy_default`)
+        let from = st.set_proxy_default(to).await?;
+        if from != to {
+            st.system
+                .audit(
+                    ACTOR,
+                    None,
+                    "settings.update",
+                    Some(DEFAULT_ENABLED_KEY),
+                    Some(&ip),
+                    json!({ "key": DEFAULT_ENABLED_KEY, "from": from, "to": to }),
                 )
                 .await?;
         }

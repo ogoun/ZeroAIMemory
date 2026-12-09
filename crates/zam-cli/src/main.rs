@@ -447,6 +447,10 @@ enum Cmd {
         /// CLI, OpenCode) и не выключать её в проекте
         #[arg(long)]
         keep_agent_memory: bool,
+        /// Посредник памяти: on — направить подключаемых агентов через него (zam proxy enable),
+        /// off — не включать; без флага — умолчание администратора сервера
+        #[arg(long, value_enum)]
+        proxy: Option<cmd::init::OnOff>,
     },
     /// Встроенная память агентов проекта: перенос записей в ZeroAIMemory, состояние
     AgentMemory {
@@ -505,6 +509,27 @@ enum Cmd {
     Code {
         #[command(subcommand)]
         cmd: cmd::code::CodeCmd,
+    },
+    /// Посредник памяти между агентами и API модели (127.0.0.1, порт [proxy] port — 7811)
+    Proxy {
+        #[command(subcommand)]
+        cmd: cmd::proxy::ProxyCmd,
+    },
+    /// Расход моделей агентов через посредник памяти: запросы, ошибки, токены по дням, моделям,
+    /// решениям или сессиям (сервер с признаком memory_proxy)
+    Usage {
+        /// Только этот агент: claude-code (claude), codex, kimi-code (kimi)
+        #[arg(long)]
+        agent: Option<String>,
+        /// Окно в днях по сегодня (UTC) включительно, 1..=3660
+        #[arg(long, default_value_t = cmd::usage::DAYS_DEFAULT,
+              value_parser = clap::value_parser!(u32).range(1..=cmd::usage::DAYS_MAX))]
+        days: u32,
+        /// Группировка строк
+        #[arg(long, value_enum, default_value_t = cmd::usage::UsageBy::Day)]
+        by: cmd::usage::UsageBy,
+        #[command(flatten)]
+        common: Common,
     },
 }
 
@@ -1251,20 +1276,24 @@ fn work(c: WorkCmd) -> Result<(), CliError> {
 /// `zam rules` (M7.3 §6.7 п. 2).
 #[derive(Subcommand)]
 enum RulesCmd {
-    /// Предложить правило для Rules: текст из файла (до 200 токенов, без URL и блоков кода);
-    /// принимает или отклоняет человек
+    /// Предложить правило для Rules (или с --project — для правил проекта): текст из файла (до
+    /// 200 токенов, без URL и блоков кода); принимает или отклоняет человек
     Candidate {
-        /// Путь заметки Rules (rules:/<путь> или путь)
+        /// Путь заметки Rules (rules:/<путь> или путь); с --project — solution:/rules/<путь>,
+        /// <GUID>:/rules/<путь> или путь под rules/
         path: String,
         /// Файл с текстом правила
         #[arg(long)]
         file: PathBuf,
-        /// Почему это правило для всех проектов (20–2000 символов)
+        /// Почему это правило для всех проектов или для этого проекта (20–2000 символов)
         #[arg(long)]
         reason: String,
         /// Ссылка основания (i:<id>, n:<id>, …); можно несколько раз
         #[arg(long)]
         basis: Vec<String>,
+        /// Правило одного проекта: каталог rules/ решения (GUID пути или solution.toml)
+        #[arg(long)]
+        project: bool,
         #[command(flatten)]
         common: Common,
     },
@@ -1286,8 +1315,16 @@ fn rules(c: RulesCmd) -> Result<(), CliError> {
             file,
             reason,
             basis,
+            project,
             common,
-        } => r::candidate(&cmd::connect(&common)?, &path, &file, &reason, &basis),
+        } => r::candidate(
+            &cmd::connect(&common)?,
+            &path,
+            &file,
+            &reason,
+            &basis,
+            project,
+        ),
         RulesCmd::Candidates { status, common } => {
             r::candidates(&cmd::connect(&common)?, status.as_deref())
         }
@@ -2107,6 +2144,14 @@ fn main() -> ExitCode {
     if let Cmd::Hook { kind, agent } = &cli.cmd {
         return ExitCode::from(cmd::hook::run(*kind, *agent, started));
     }
+    // посредник памяти (M9.1 §9.4): аварийный возврат агентов на прямой путь — перед командой
+    // человека (у хуков — своя проверка с заметкой человеку; служебные запуски — без него,
+    // решение контроллера M9.1); одна строка в stderr
+    if human_command(&cli.cmd)
+        && let Some(note) = cmd::proxy::emergency_note(&cmd::home_dir())
+    {
+        eprintln!("{note}");
+    }
     if let Cmd::Status { common } = &cli.cmd {
         let flags = Flags {
             url: common.url.clone(),
@@ -2123,6 +2168,35 @@ fn main() -> ExitCode {
             ExitCode::from(e.code)
         }
     }
+}
+
+/// Команда человека (M9.1 §9.4, решение контроллера M9.1): перед ней — аварийный возврат
+/// посредника памяти. Служебные запуски — без него: хуки (своя проверка), `zam mcp`, `zam proxy
+/// serve` и `zam proxy run`, фоновые режимы (`--background`) — их stderr человек не видит.
+/// `zam status` и `zam proxy status` состояние только показывают, возврат не делают (решение
+/// контроллера M9.1, задача 11).
+fn human_command(c: &Cmd) -> bool {
+    use cmd::code::CodeCmd;
+    use cmd::proxy::ProxyCmd;
+    !matches!(
+        c,
+        Cmd::Hook { .. }
+            | Cmd::Mcp { .. }
+            | Cmd::Update {
+                background: true,
+                ..
+            }
+            | Cmd::Code {
+                cmd: CodeCmd::Sync {
+                    background: true,
+                    ..
+                }
+            }
+            | Cmd::Proxy {
+                cmd: ProxyCmd::Serve { .. } | ProxyCmd::Run { .. } | ProxyCmd::Status { .. }
+            }
+            | Cmd::Status { .. }
+    )
 }
 
 /// Подсказка к несуществующим `zam task set` и `zam task update` (M8.10 §17.4): агенты пробуют
@@ -2549,6 +2623,13 @@ fn dispatch(c: Cmd) -> Result<(), CliError> {
             cmd: TriggersCmd::Sync { common },
         } => cmd::hook::cache::sync(&cmd::connect(&common)?),
         Cmd::Code { cmd } => cmd::code::run(cmd),
+        Cmd::Proxy { cmd } => cmd::proxy::run(cmd),
+        Cmd::Usage {
+            agent,
+            days,
+            by,
+            common,
+        } => cmd::usage::run(&cmd::connect(&common)?, agent.as_deref(), days, by),
         Cmd::Refs {
             cmd:
                 RefsCmd::Check {
@@ -2584,6 +2665,7 @@ fn dispatch(c: Cmd) -> Result<(), CliError> {
             exclude_local,
             compact,
             keep_agent_memory,
+            proxy,
         } => cmd::init::run(cmd::init::Opts {
             name,
             id,
@@ -2599,6 +2681,7 @@ fn dispatch(c: Cmd) -> Result<(), CliError> {
             exclude_local,
             compact,
             keep_agent_memory,
+            proxy,
         }),
         Cmd::AgentMemory { cmd } => match cmd {
             AgentMemoryCmd::Import {

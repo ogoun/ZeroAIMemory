@@ -594,7 +594,8 @@ async fn rules_work_sources_and_skip() {
     assert_eq!(
         res["accepted"][0]["item"],
         json!({"rule": {"path": "process/owner",
-                        "content": "# Правило process/owner\n\nСледуй решениям владельца без оговорок."},
+                        "content": "# Правило process/owner\n\nСледуй решениям владельца без оговорок.",
+                        "scope": "all"},
                "reason": REASON}),
         "{res}"
     );
@@ -1163,7 +1164,8 @@ async fn proposals_sources_hidden_for_token() {
 }
 
 /// Ревью r1, Minor 4: контекст пакета `rules` — до 50 заметок Rules целиком (без обрезки записи
-/// до 1500 символов); 51-я — не входит.
+/// до 1500 символов); 51-я — не входит, она в хвосте «ещё правил: 1» (M9.1, раунд исправлений 1
+/// задачи 18).
 #[tokio::test]
 async fn rules_context_lists_50_notes() {
     let _g = SERIAL.lock().await;
@@ -1199,12 +1201,13 @@ async fn rules_context_lists_50_notes() {
         assert!(ctx.contains(&format!("r{i:02}/rule")), "{i}: {ctx}");
     }
     assert!(!ctx.contains("r50/rule"), "{ctx}");
+    assert!(ctx.contains("- ещё правил: 1"), "{ctx}");
     assert!(!ctx.contains('…'), "контекст обрезан: {ctx}");
 }
 
 /// Ревью r2, Minor 1: контекст `n="0"` — в пределах части бюджета пакета (`budget_tokens / 4`, не
-/// больше 1500 токенов): при малом бюджете пути — пока помещаются, хвост — строкой «ещё N заметок
-/// Rules»; запрошенный бюджет контекст не съедает.
+/// больше 1500 токенов): при малом бюджете пути — пока помещаются, хвост — строкой «ещё правил: N»
+/// (M9.1, правила проекта §8.8); запрошенный бюджет контекст не съедает.
 #[tokio::test]
 async fn rules_context_fits_small_budget() {
     let _g = SERIAL.lock().await;
@@ -1243,10 +1246,7 @@ async fn rules_context_fits_small_budget() {
         "контекст {t} токенов при бюджете {budget}: {ctx}"
     );
     assert!(ctx.contains("r00/rule"), "{ctx}");
-    assert!(
-        ctx.contains("ещё") && ctx.contains("заметок Rules"),
-        "{ctx}"
-    );
+    assert!(ctx.contains("ещё правил:"), "{ctx}");
     // элемент работы в пакете остался
     assert!(text.contains("<record n=\"1\""), "{text}");
 }
@@ -1319,6 +1319,7 @@ async fn rules_item_existing_source_reported() {
     let write = store::ItemWrite::Rule {
         target: axiom.clone(),
         rev: 1,
+        space: None,
         path: "e/race".into(),
         content: "Правило гонки.".into(),
         reason: REASON.into(),
@@ -1419,6 +1420,7 @@ async fn rules_item_full_or_existing_reported() {
     let write = store::ItemWrite::Rule {
         target: axiom.clone(),
         rev: 1,
+        space: None,
         path: "f/race".into(),
         content: "Правило гонки.".into(),
         reason: REASON.into(),

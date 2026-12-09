@@ -17,6 +17,7 @@ pub mod link;
 pub mod log;
 pub mod mcp;
 pub mod note_export;
+pub mod proxy;
 pub mod question;
 pub mod read;
 pub mod refs;
@@ -32,6 +33,7 @@ pub mod task;
 pub mod transfer;
 pub mod tree;
 pub mod update;
+pub mod usage;
 pub mod vault;
 pub mod work;
 pub mod write;
@@ -47,7 +49,7 @@ use crate::locate::{self, Flags};
 use crate::target::{self, Loc, Solution};
 
 /// Общие флаги команд.
-#[derive(Args, Debug, Clone)]
+#[derive(Args, Debug, Clone, Default)]
 pub struct Common {
     /// Адрес сервера (иначе ZAM_URL, CLAUDE.md/AGENTS.md, ~/.zeroaimemory/config.toml)
     #[arg(long)]
@@ -229,21 +231,42 @@ pub struct Ctx {
 /// Адрес сервера не найден ни в одном источнике настроек.
 pub const NO_URL: &str = "не задан адрес сервера: флаг --url, ZAM_URL, блок ZeroAIMemory в CLAUDE.md/AGENTS.md или ~/.zeroaimemory/config.toml";
 
-/// URL и токен (`locate` M0), `solution.toml` — и клиент API.
+/// URL и токен (`locate` M0), `solution.toml` — и клиент API; поиск — от текущего каталога
+/// ([`connect_at`]), сессия агента — [`agent_session`].
 pub fn connect(c: &Common) -> Result<Ctx, CliError> {
     let cwd = std::env::current_dir().unwrap_or_default();
+    let mut ctx = connect_at(c, &cwd)?;
+    ctx.session = agent_session(&cwd);
+    ctx.client.set_session(ctx.session.clone());
+    Ok(ctx)
+}
+
+/// [`connect`] с поиском настроек и `solution.toml` от каталога `cwd`, без сессии агента.
+pub fn connect_at(c: &Common, cwd: &std::path::Path) -> Result<Ctx, CliError> {
+    connect_env(c, &zam_env(), cwd, &home_dir())
+}
+
+/// [`connect_at`] с переменными `ZAM_URL`, `ZAM_TOKEN` из `env` вместо окружения процесса и
+/// домашним каталогом `home`: посредник памяти ищет сервер корня проекта без адреса из окружения
+/// `serve` (M9.1 §5.3, [`proxy::record`]).
+pub fn connect_env(
+    c: &Common,
+    env: &[(String, String)],
+    cwd: &std::path::Path,
+    home: &std::path::Path,
+) -> Result<Ctx, CliError> {
     let flags = Flags {
         url: c.url.clone(),
         token: c.token.clone(),
     };
-    let r = locate::resolve(&flags, &zam_env(), &cwd, &home_dir()).map_err(CliError::config)?;
+    let r = locate::resolve(&flags, env, cwd, home).map_err(CliError::config)?;
     let url = r.url.ok_or_else(|| CliError::config(NO_URL))?;
     locate::check_url(&url.value).map_err(CliError::config)?;
     let elsewhere = r.other_server_keys;
     let token = r
         .token
         .ok_or_else(|| missing_token(&url.value, elsewhere))?;
-    let solution = match locate::find_solution(&cwd) {
+    let solution = match locate::find_solution(cwd) {
         Some(p) => Some(target::load_solution(&p)?),
         None => None,
     };
@@ -252,7 +275,12 @@ pub fn connect(c: &Common) -> Result<Ctx, CliError> {
         &token.value,
         solution.as_ref().map(|s| s.id.clone()),
     );
-    Ok(ctx_for(client, solution, c.json))
+    Ok(Ctx {
+        client,
+        solution,
+        json: c.json,
+        session: None,
+    })
 }
 
 /// Подключение для клиента `client` и решения `solution` с сессией агента текущего каталога
@@ -445,11 +473,24 @@ pub fn has_feature(health: &Value, f: &str) -> bool {
 /// `feature` (у сервера до M6 нет и самого поля) — код 1 с текстом `old`; флаг есть или `/health`
 /// не ответил — `e` как есть (например, 404 — нет такой записи, код 5).
 pub fn old_server(ctx: &Ctx, e: CliError, statuses: &[u16], feature: &str, old: &str) -> CliError {
+    old_server_code(ctx, e, statuses, feature, old, EXIT_CONFIG)
+}
+
+/// [`old_server`] с кодом выхода `code` у ответа «старый сервер»: у команд посредника памяти
+/// (`zam usage`, `zam proxy mode`) — 2, «сервер не поддерживает …» (решение контроллера M9.1).
+pub fn old_server_code(
+    ctx: &Ctx,
+    e: CliError,
+    statuses: &[u16],
+    feature: &str,
+    old: &str,
+    code: u8,
+) -> CliError {
     if !e.http_status().is_some_and(|s| statuses.contains(&s)) {
         return e;
     }
     match ctx.client.get("/health", &[]).and_then(read_json) {
-        Ok(h) if !has_feature(&h, feature) => CliError::config(old),
+        Ok(h) if !has_feature(&h, feature) => CliError::new(code, old),
         _ => e,
     }
 }

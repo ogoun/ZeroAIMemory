@@ -1013,16 +1013,19 @@ pub fn snapshot_limit(env: &Env, s: &Settings, trigger: SnapTrigger) -> Duration
     }
 }
 
-/// Срок `PUT` по поводу без тестовой подмены ([`put_ms`]).
+/// Срок `PUT` по поводу без тестовой подмены ([`put_ms`]). `Proxy` клиент не шлёт (снимок из шагов
+/// посредника собирает сервер при выдаче, M9.1 §8.4) — самый короткий срок
+/// **[решение контроллера M9.1]**.
 fn put_ms_of(trigger: SnapTrigger) -> u64 {
     match trigger {
         SnapTrigger::Stop => SNAPSHOT_PUT_STOP_MS,
         SnapTrigger::PreCompact | SnapTrigger::PostCompact | SnapTrigger::SessionEnd => {
             SNAPSHOT_PUT_END_MS
         }
-        SnapTrigger::SessionStartCompact | SnapTrigger::CatchUp | SnapTrigger::Manual => {
-            SNAPSHOT_PUT_START_MS
-        }
+        SnapTrigger::SessionStartCompact
+        | SnapTrigger::CatchUp
+        | SnapTrigger::Manual
+        | SnapTrigger::Proxy => SNAPSHOT_PUT_START_MS,
     }
 }
 

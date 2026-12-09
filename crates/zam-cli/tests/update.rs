@@ -8,6 +8,11 @@
 //! проверяется по содержимому файла (равно раздаваемому) и по `update.json`, а не по
 //! `--version`. Копия отличается от раздаваемого хвостом-меткой после образа (exe с ним
 //! запускается так же).
+//!
+//! Release: спутник версии, `ZAM_TEST_VERSION`, `ZAM_TEST_PROBE_VERSION` и
+//! `ZAM_TEST_UPDATE_LOCK_WAIT_MS` читает только отладочная сборка (ловушка
+//! i:01M9B4J4VCEEYA2K7ENREM9Q12) — все тесты файла на них опираются и в release пропускаются
+//! (`ignore`, решение контроллера M9.1 i:01M9B9NHQNEW1TA1QJ4S1EHP6Z).
 mod common;
 
 use std::net::SocketAddr;
@@ -223,6 +228,10 @@ fn leftovers_handled(dir: &Path) {
 /// загружается; клиент новее сервера не понижается. §6.2 п. 6: и такой запуск убирает
 /// отложенные копии прошлого обновления (Windows).
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: подмены ZAM_TEST_* и точки сбоя читает только отладочная сборка (см. шапку файла)"
+)]
 async fn update_up_to_date_and_client_newer() {
     let root = tmp("current");
     let url = start("current", &root).await;
@@ -257,6 +266,10 @@ async fn update_up_to_date_and_client_newer() {
 /// `zam.old.exe`), итог в `update.json`; `--background` — без вывода, `reported: false`;
 /// `zam.old*.exe` прошлых обновлений удаляются следующим.
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: подмены ZAM_TEST_* и точки сбоя читает только отладочная сборка (см. шапку файла)"
+)]
 async fn update_replaces_exe_and_records() {
     let root = tmp("replace");
     let url = start("replace", &root).await;
@@ -311,6 +324,10 @@ async fn update_replaces_exe_and_records() {
 /// `common::DOWNLOAD_MAX`) — старый `zam` не тронут, загрузка удалена, `update.json` `ok: false`
 /// с причиной, код 1.
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: подмены ZAM_TEST_* и точки сбоя читает только отладочная сборка (см. шапку файла)"
+)]
 async fn update_keeps_old_on_bad_sum_or_version() {
     let root = tmp("bad");
     let url = start("bad", &root).await;
@@ -384,6 +401,10 @@ async fn update_keeps_old_on_bad_sum_or_version() {
 /// §6.2 п. 3: `zam` из `target/{debug,release}/` — сборка разработчика: отказ, код 1, ничего не
 /// загружается; `--force` — обновить всё равно.
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: подмены ZAM_TEST_* и точки сбоя читает только отладочная сборка (см. шапку файла)"
+)]
 async fn update_refuses_dev_build_without_force() {
     let root = tmp("dev");
     let url = start("dev", &root).await;
@@ -405,6 +426,10 @@ async fn update_refuses_dev_build_without_force() {
 /// `--check` — только проверка (код 0): есть новая — «доступна Y: zam update»; `--json` —
 /// итог JSON; ничего не загружается.
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: подмены ZAM_TEST_* и точки сбоя читает только отладочная сборка (см. шапку файла)"
+)]
 async fn update_check_only_json() {
     let root = tmp("check");
     let url = start("check", &root).await;
@@ -442,6 +467,10 @@ async fn update_check_only_json() {
 /// §6.2 п. 4: замок `~/.zeroaimemory/update.lock` занят — «обновление уже идёт», код 0, клиент
 /// не тронут.
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: подмены ZAM_TEST_* и точки сбоя читает только отладочная сборка (см. шапку файла)"
+)]
 async fn update_busy_when_locked() {
     let root = tmp("busy");
     let url = start("busy", &root).await;
@@ -487,6 +516,10 @@ fn hold_lock(home: &Path) -> std::fs::File {
 /// памяти — строка в `~/.zeroaimemory/logs/hooks.log`, `.zeroaimemory/` в нём не появляется
 /// (рецензия A, T12 Minor 8); замок освободился за срок — обновление идёт.
 #[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: подмены ZAM_TEST_* и точки сбоя читает только отладочная сборка (см. шапку файла)"
+)]
 async fn background_waits_lock_10s() {
     let root = tmp("bg-lock");
     let url = start("bg-lock", &root).await;

@@ -1,0 +1,33 @@
+event: response.created
+data: {"type":"response.created","sequence_number":0,"response":{"id":"resp_fx_1","object":"response","created_at":1765000000,"status":"in_progress","model":"gpt-fixture","output":[],"usage":null}}
+
+event: response.output_item.added
+data: {"type":"response.output_item.added","sequence_number":1,"output_index":0,"item":{"id":"rs_fx_1","type":"reasoning","summary":[]}}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","sequence_number":2,"output_index":0,"item":{"id":"rs_fx_1","type":"reasoning","summary":[]}}
+
+event: response.output_item.added
+data: {"type":"response.output_item.added","sequence_number":3,"output_index":1,"item":{"id":"fc_fx_1","type":"function_call","status":"in_progress","arguments":"","call_id":"call_fx_1","name":"shell"}}
+
+event: response.function_call_arguments.delta
+data: {"type":"response.function_call_arguments.delta","sequence_number":4,"item_id":"fc_fx_1","output_index":1,"delta":"{\"command\":[\"wc\","}
+
+event: response.function_call_arguments.delta
+data: {"type":"response.function_call_arguments.delta","sequence_number":5,"item_id":"fc_fx_1","output_index":1,"delta":"\"-l\",\"a.rs\"]}"}
+
+event: response.function_call_arguments.done
+data: {"type":"response.function_call_arguments.done","sequence_number":6,"item_id":"fc_fx_1","output_index":1,"arguments":"{\"command\":[\"wc\",\"-l\",\"a.rs\"]}"}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","sequence_number":7,"output_index":1,"item":{"id":"fc_fx_1","type":"function_call","status":"completed","arguments":"{\"command\":[\"wc\",\"-l\",\"a.rs\"]}","call_id":"call_fx_1","name":"shell"}}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","sequence_number":8,"output_index":2,"item":{"id":"ctc_fx_1","type":"custom_tool_call","status":"completed","call_id":"call_fx_2","name":"apply_patch","input":"*** Begin Patch\n*** End Patch\n"}}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","sequence_number":9,"output_index":3,"item":{"id":"lsh_fx_1","type":"local_shell_call","status":"completed","call_id":"call_fx_3","action":{"type":"exec","command":["ls"]}}}
+
+event: response.completed
+data: {"type":"response.completed","sequence_number":10,"response":{"id":"resp_fx_1","object":"response","created_at":1765000000,"status":"completed","model":"gpt-fixture","output":[],"usage":{"input_tokens":1200,"input_tokens_details":{"cached_tokens":1024},"output_tokens":60,"output_tokens_details":{"reasoning_tokens":20},"total_tokens":1260}}}
+

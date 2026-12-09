@@ -260,14 +260,15 @@ pub struct AgentKey {
 }
 
 impl AgentKey {
-    /// Время создания совпало: есть тики у обоих — по ним (Linux, от часов не зависят); нет ни у
-    /// кого — мс в пределах [`SAME_START_MS`] (Windows); у одного есть, у другого нет — не решить.
+    /// Время создания совпало ([`procs::StartMark::same`], допуск мс — [`SAME_START_MS`]): есть
+    /// тики у обоих — по ним (Linux, от часов не зависят); нет ни у кого — мс (Windows); у одного
+    /// есть, у другого нет — не решить.
     fn same_start(&self, at: Option<u64>, ticks: Option<u64>) -> Option<bool> {
-        match (self.ticks, ticks) {
-            (Some(a), Some(b)) => Some(a == b),
-            (None, None) => at.map(|t| t.abs_diff(self.at) <= SAME_START_MS),
-            _ => None,
-        }
+        let mine = procs::StartMark {
+            ms: Some(self.at),
+            ticks: self.ticks,
+        };
+        mine.same(&procs::StartMark { ms: at, ticks }, SAME_START_MS)
     }
 
     /// Тот же процесс, что `other` (обе стороны — привязки или ключ своего процесса).

@@ -428,11 +428,31 @@ fn query_of(q: &str) -> String {
     q.chars().take(zam_store::search::QUERY_MAX_CHARS).collect()
 }
 
-/// Цель может прийти подсказкой: insight или заметка Rules (ТЗ §10.3).
-fn hintable(p: &Probe, rules: Option<Id>) -> bool {
-    p.targets
-        .iter()
-        .any(|t| t.letter() == "i" || (t.letter() == "n" && p.space.is_some() && p.space == rules))
+/// Цель может прийти подсказкой: insight, заметка Rules (ТЗ §10.3) или правило проекта — заметка
+/// каталога `rules/` решения (M9.1, правила проекта §7.2; `project_rules` — id таких заметок
+/// всех решений базы).
+fn hintable(p: &Probe, rules: Option<Id>, project_rules: &HashSet<Id>) -> bool {
+    p.targets.iter().any(|t| {
+        t.letter() == "i"
+            || (t.letter() == "n"
+                && ((p.space.is_some() && p.space == rules)
+                    || t.id().is_some_and(|id| project_rules.contains(&id))))
+    })
+}
+
+/// Id правил проекта базы (M9.1, правила проекта §7.2): заметки каталога `rules/` каждого
+/// пространства решения ([`zam_store::project_rule_notes`]) — один раз на прогон.
+async fn project_rule_ids(db: &Db, spaces: &HashMap<Id, Space>) -> Result<HashSet<Id>, StoreError> {
+    let mut out = HashSet::new();
+    for s in spaces.values().filter(|s| s.kind == SpaceKind::Solution) {
+        out.extend(
+            zam_store::project_rule_notes(db, s.id)
+                .await?
+                .into_iter()
+                .map(|n| n.id),
+        );
+    }
+    Ok(out)
 }
 
 /// Пауза между пробами; `false` — сервер останавливается.
@@ -473,6 +493,7 @@ async fn body(
         .values()
         .find(|s| s.kind == SpaceKind::Rules)
         .map(|s| s.id);
+    let project_rules = project_rule_ids(db, &spaces).await?;
     let prompt_on = match crate::api::user_settings::cached_user_flags(st, user).await {
         Ok(f) => f.hooks.enabled("prompt"),
         Err(e) => {
@@ -536,7 +557,7 @@ async fn body(
             deep_rank = rank_of(&deep, &targets);
             near = deep_rank.and_then(|r| neighbor(&deep, r));
         }
-        let hint = hintable(pr, rules);
+        let hint = hintable(pr, rules, &project_rules);
         let (prompt_rank, prompt_ms) = if prompt_on {
             let t = Instant::now();
             let refs = prompt(st, &p, guid, &q).await;
@@ -937,5 +958,60 @@ mod tests {
             (Some("none"), Some("none"), Some("jina-reranker-v2"))
         );
         assert_eq!(none["check_version"], CHECK_VERSION);
+    }
+
+    /// M9.1, правила проекта §7.2: цель `n:` подсказываемая, если проба в Rules или узел —
+    /// правило проекта (множество `project_rules`); insight — всегда; прочая заметка решения — нет.
+    #[test]
+    fn hintable_project_rule() {
+        let (rules, sol) = (Id::new(), Id::new());
+        let (rule_note, plain) = (Id::new(), Id::new());
+        let probe = |space: Id, target: String| Probe {
+            id: Id::new(),
+            space: Some(space),
+            question: "как в проекте пишут сообщения коммитов".into(),
+            kind: ProbeKind::Probe,
+            targets: vec![ProbeTarget { target, rev: 1 }],
+            split: Split::Dev,
+            overlap: None,
+            author_kind: zam_store::probes::ProbeAuthor::Agent,
+            author: None,
+            work_id: None,
+            active: true,
+            retired_reason: None,
+            created_at: jiff::Timestamp::now(),
+            retired_at: None,
+        };
+        let project: HashSet<Id> = [rule_note].into_iter().collect();
+        let none = HashSet::new();
+        // правило проекта в пространстве решения — подсказываемое
+        assert!(hintable(
+            &probe(sol, format!("n:{rule_note}")),
+            Some(rules),
+            &project
+        ));
+        // без множества правил проекта — как прежде: заметка решения не подсказка
+        assert!(!hintable(
+            &probe(sol, format!("n:{rule_note}")),
+            Some(rules),
+            &none
+        ));
+        // прочая заметка решения — нет
+        assert!(!hintable(
+            &probe(sol, format!("n:{plain}")),
+            Some(rules),
+            &project
+        ));
+        // заметка Rules и insight — как прежде
+        assert!(hintable(
+            &probe(rules, format!("n:{plain}")),
+            Some(rules),
+            &none
+        ));
+        assert!(hintable(
+            &probe(sol, format!("i:{plain}")),
+            Some(rules),
+            &none
+        ));
     }
 }

@@ -20,10 +20,16 @@
   // проектов пользователя — об этом предупреждение рядом с выбором агента и у фрагмента хуков.
   // Пороги Rules (признак `rules_thresholds`, после аудита 0.0.21-m8): блок «Правила (Rules)»
   // (`#/agent-setup#rules` — сюда ведёт ссылка «Настройки» плашки «Правил много»): число правил и
-  // сумма их L1, при которых дерево предупреждает; дайджест выдаёт до `max(20, порог числа)`.
+  // сумма их L1, при которых дерево предупреждает; дайджест выдаёт до `max(20, порог числа)`. С
+  // правилами проекта (M9.1, признак `project_rules`) — строка: пороги те же, счёт у каждого проекта
+  // свой.
   // Справка локальной модели к запросу агента (локальный препроцессинг, M8.4 §2) с M8.10 (§17.6г
   // п. 7) — на вкладке «Локальные модели»: здесь на её месте одна строка со ссылкой (у
   // администратора, смотрящего чужого пользователя, — с `?user=`).
+  // Посредник памяти (M9.1 §4.2, §6.3; признак `memory_proxy`, тем же запросом `/health`): раздел
+  // «Посредник памяти» — как включить (`zam proxy enable`, `zam init --proxy on`), выключить
+  // (`zam proxy disable`), где режим контекста проекта, и умолчание сервера для `zam init` без
+  // `--proxy` (поле `proxy` ответа `/agent-setup`); без признака раздела нет.
   import { onMount, tick } from 'svelte';
   import Prompt, { type Ask } from '../components/Prompt.svelte';
   import TokenNameField from '../components/TokenNameField.svelte';
@@ -149,6 +155,10 @@
   let kimiOk = $state<boolean | null>(null);
   /** Сервер с «Чистым контекстом» (`fresh_context`, M8.5): команда с порогом сжатия. */
   let freshOk = $state(false);
+  /** Сервер с посредником памяти (`memory_proxy`, M9.1). */
+  let proxyOk = $state(false);
+  /** Сервер с правилами проекта (`project_rules`, M9.1): строка о порогах правил проекта. */
+  let projectRulesOk = $state(false);
 
   let setup = $state<AgentSetup | null>(null);
   let error = $state('');
@@ -532,6 +542,8 @@
         localOk = f.includes('agent_setup_local');
         kimiOk = f.includes('agent_kimi');
         freshOk = f.includes('fresh_context');
+        proxyOk = f.includes('memory_proxy');
+        projectRulesOk = f.includes('project_rules');
       })
       .catch(() => {
         migrateOk = false;
@@ -816,6 +828,33 @@
   </section>
 </section>
 
+<!-- посредник памяти (M9.1 §4.2, §6.3; признак `memory_proxy`) -->
+{#if proxyOk}
+  <section class="panel" style="margin-top: 16px;" id="setup-proxy" aria-labelledby="setup-proxy-h">
+    <h2 id="setup-proxy-h">Посредник памяти</h2>
+    <p class="muted small">
+      Посредник памяти <code>zam proxy</code> работает на машине пользователя между агентом и API модели: передаёт
+      запросы агента и записывает в память шаги сессии — запрос, вызовы инструментов, ответ и расход токенов
+      (страница «Сессии»). Включение меняет настройки агента для всех его проектов на этой машине и действует с
+      новых сессий агента.
+    </p>
+    <ul class="small" data-testid="setup-proxy">
+      <li>
+        Включить — <code>zam proxy enable</code> (агенты, найденные на машине; один —
+        <code>zam proxy enable claude</code>, <code>codex</code> или <code>kimi</code>) или при подключении проекта —
+        <code>zam init --proxy on</code>. {#if setup?.proxy}Без <code>--proxy</code> <code>zam init</code>
+          следует умолчанию сервера: сейчас посредник
+          {setup.proxy.default_enabled ? 'включается' : 'не включается'}.{/if}
+      </li>
+      <li>Выключить — <code>zam proxy disable</code>: агент снова обращается к API модели напрямую.</li>
+      <li>
+        Режим контекста проекта — в WebUI:
+        <a href={href({ name: admin ? 'solutions' : 'mysolutions' })}>Решения → Контекст агентов</a>.
+      </li>
+    </ul>
+  </section>
+{/if}
+
 <!-- справка локальной модели к запросу агента — на вкладке «Локальные модели» (M8.10 §17.6г п. 7) -->
 <section class="panel" style="margin-top: 16px;" id="setup-preprocess" aria-labelledby="setup-pre-h">
   <h2 id="setup-pre-h">Справка локальной модели</h2>
@@ -837,6 +876,10 @@
       токенов (не меньше 4000 и не меньше порога токенов), текст каждого — до 200 токенов; лишние правила
       с конца приоритета агент видит строкой «не показано — правил: N».
     </p>
+    {#if projectRulesOk}
+      <!-- правила проекта (M9.1 §10.4): пороги — те же, счёт — отдельно -->
+      <p class="muted small" data-testid="setup-rules-project">Пороги действуют на Rules и отдельно на правила каждого проекта.</p>
+    {/if}
     {#if rulesError}<p class="error" role="alert">{rulesError}</p>{/if}
     <form class="rules-form" onsubmit={saveRules}>
       <label>

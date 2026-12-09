@@ -319,6 +319,10 @@ async fn work_package_claims_and_lease_expires() {
         text.starts_with(&format!("## Внутренняя работа {work} · echo")),
         "{text}"
     );
+    // ответ — общий ответ `/recall`: резервов правил у пакета нет, оба поля — 0 (M9.1, правила
+    // проекта §6.4)
+    assert_eq!(r.json()["rules_tokens"], 0, "{}", r.text());
+    assert_eq!(r.json()["project_rules_tokens"], 0, "{}", r.text());
     // та же сессия — тот же пакет без продления
     let r = package(&a, &a.token, Some(S1), json!({})).await;
     assert_eq!(r.json()["work"], work.as_str());

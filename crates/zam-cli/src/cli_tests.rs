@@ -611,3 +611,74 @@ fn memory_tool_aliases() {
     let help = big_stack(|| Cli::command().render_help().to_string());
     assert!(!help.contains("memory_log"), "{help}");
 }
+
+/// Решение контроллера M9.1 (§9.4): аварийный возврат посредника — только перед командой
+/// человека; хуки, `mcp`, `proxy serve`, `proxy run` и фоновые режимы его не делают. `status` и
+/// `proxy status` состояние только показывают (решение контроллера M9.1, задача 11).
+#[test]
+fn emergency_return_only_for_human_commands() {
+    let human = |args: &[&str]| human_command(&parse(args).unwrap().cmd);
+    for args in [
+        &["proxy", "enable", "claude"][..],
+        &["proxy", "disable"],
+        &["proxy", "stop"],
+        &["proxy", "restart"],
+        &["usage"],
+        &["update", "--check"],
+        &["code", "sync"],
+    ] {
+        assert!(human(args), "{args:?}");
+    }
+    for args in [
+        &["hook", "prompt"][..],
+        &["mcp"],
+        &["status"],
+        &["status", "--json"],
+        &["proxy", "status"],
+        &["proxy", "status", "--json"],
+        &["proxy", "serve"],
+        &["proxy", "run"],
+        &["proxy", "run", "--background"],
+        &["update", "--background"],
+        &["code", "sync", "--background"],
+    ] {
+        assert!(!human(args), "{args:?}");
+    }
+}
+
+/// Задача 11 (M9.1): `zam usage` — окно 7 дней и группировка по дням по умолчанию; `--days` —
+/// 1..=3660, `--by` — day, model, solution, session.
+#[test]
+fn usage_args() {
+    use cmd::usage::UsageBy;
+    match parse(&["usage"]).unwrap().cmd {
+        Cmd::Usage {
+            agent, days, by, ..
+        } => assert_eq!((agent, days, by), (None, 7, UsageBy::Day)),
+        _ => panic!("не usage"),
+    }
+    let args = [
+        "usage", "--agent", "kimi", "--days", "30", "--by", "model", "--json",
+    ];
+    match parse(&args).unwrap().cmd {
+        Cmd::Usage {
+            agent,
+            days,
+            by,
+            common,
+        } => {
+            assert_eq!(
+                (agent.as_deref(), days, by, common.json),
+                (Some("kimi"), 30, UsageBy::Model, true)
+            );
+        }
+        _ => panic!("не usage"),
+    }
+    for bad in [
+        &["usage", "--days", "0"][..],
+        &["usage", "--days", "3661"],
+        &["usage", "--by", "week"],
+    ] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
+}

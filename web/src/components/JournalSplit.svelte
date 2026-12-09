@@ -2,7 +2,9 @@
   // Журнал «список — карточка» (M7.2, спецификация §5.1 п. 5). Раскладка — по ширине своей
   // области (container query и `ResizeObserver`), а не окна:
   // - `split` (область ≥ SPLIT_MIN): список слева, карточка справа (44 %, не уже 380 px),
-  //   карточка `position: sticky` со своей прокруткой; без открытой карточки список — во всю ширину;
+  //   карточка `position: sticky` со своей прокруткой, видимая высота — от её верха до низа окна
+  //   (`--jsplit-fit`: низ карточки не уходит за край, пока она не прилипла); без открытой
+  //   карточки список — во всю ширину;
   // - `stack` (уже): открытая карточка или форма — вместо списка, над ней «← <журнал>» (ссылка
   //   журнала без записи, `onclose` — тоже; несохранённое (`dirty()`) — сначала тот же вопрос
   //   «Закрыть без сохранения?», что у панели). Список скрыт, но не размонтирован: фильтры, вкладки
@@ -109,6 +111,43 @@
   let beforeAsk: HTMLElement | null = null;
   /** Последний нажатый элемент списка: Safari не даёт кнопке фокус по нажатию. */
   let activated: HTMLElement | null = null;
+
+  /** Наименьшая видимая высота карточки `split`, px: окно ниже — страница прокручивается. */
+  const FIT_MIN = 240;
+
+  // `split`: видимая высота карточки — от её верха до низа окна (замечание владельца 2026-12-07:
+  // длинная идея рядом с коротким списком уходила низом за край окна). Пока карточка стоит под
+  // шапкой журнала и ещё не прилипла, CSS-предел «окно минус шапка» больше видимого места, а своя
+  // прокрутка карточки (`overscroll-behavior: contain`) страницу не двигает — конец текста был
+  // не виден. `--jsplit-fit` — окно от `max(верх карточки, её top липкости)` минус поле 16 px;
+  // пересчёт — на прокрутке (любой предок), размере окна и изменении страницы, раз в кадр.
+  $effect(() => {
+    if (!open || layout !== 'split' || !detailEl) return;
+    const el = detailEl;
+    let raf = 0;
+    const fit = () => {
+      raf = 0;
+      const top = Math.max(el.getBoundingClientRect().top, parseFloat(getComputedStyle(el).top) || 0);
+      el.style.setProperty('--jsplit-fit', `${Math.max(FIT_MIN, Math.floor(window.innerHeight - top - 16))}px`);
+    };
+    const schedule = (e?: Event) => {
+      // своя прокрутка карточки её верх не двигает
+      if (e?.target === el || raf) return;
+      raf = requestAnimationFrame(fit);
+    };
+    fit();
+    window.addEventListener('scroll', schedule, { passive: true, capture: true });
+    window.addEventListener('resize', schedule, { passive: true });
+    const ro = new ResizeObserver(() => schedule());
+    ro.observe(document.body);
+    return () => {
+      cancelAnimationFrame(raf);
+      window.removeEventListener('scroll', schedule, { capture: true });
+      window.removeEventListener('resize', schedule);
+      ro.disconnect();
+      el.style.removeProperty('--jsplit-fit');
+    };
+  });
 
   /** Прокручиваемый предок области (обычно — документ). */
   function scroller(): HTMLElement {
@@ -700,7 +739,8 @@
     .jsplit-grid.open:not(.sheet-mode) > .jsplit-detail {
       position: sticky;
       top: calc(var(--header-h) + 16px);
-      max-height: calc(var(--app-h) - var(--header-h) - 32px);
+      /* `--jsplit-fit` — от верха карточки до низа окна (скрипт); без него — после прилипания */
+      max-height: var(--jsplit-fit, calc(var(--app-h) - var(--header-h) - 32px));
       overflow: auto;
       overscroll-behavior: contain;
     }

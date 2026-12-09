@@ -314,6 +314,11 @@ export const deleteNode = (user: string, id: string) =>
   call<void>('DELETE', `nodes/${q(id)}`, undefined, user);
 export const restoreNode = (user: string, id: string) =>
   call<NodeInfo>('POST', `nodes/${q(id)}/restore`, undefined, user);
+/** Перенос правила (M9.1, правила проекта §9): заметка Rules → правило проекта своего решения
+ * `solution` или правило проекта → Rules; `path` — путь правила в цели (без него — прежний). Новая
+ * заметка — в ответе, источник — в корзине. Только человек; путь занят — 409 `code: path_taken`. */
+export const ruleMove = (user: string, id: string, body: { to: 'all' | 'project'; solution?: string; path?: string }) =>
+  call<{ node: NodeInfo; from: string }>('POST', `nodes/${q(id)}/rule-move`, body, user);
 export const listTrash = (user: string, space?: string) =>
   call<{ items: NodeInfo[] }>(
     'GET',
@@ -1934,6 +1939,9 @@ export interface Settings {
   /** Умолчание справки локальной модели у пользователей без своего выбора (M8.10 §17.5, признак
    * `preprocess_server_default`); сервер старше поля не шлёт. */
   preprocess?: { default_enabled: boolean };
+  /** Умолчание администратора «включать посредник памяти при подключении проекта» — `zam init` без
+   * `--proxy` (M9.1 §6.1, признак `memory_proxy`); сервер без признака поля не шлёт. */
+  proxy?: { default_enabled: boolean };
   /** Шаблоны блока инструкции: ключ `<agent>.<lang>`, `custom` — свой (не по умолчанию). */
   agent_setup: { version: number; templates: Record<string, { text: string; custom: boolean }> };
 }
@@ -1944,6 +1952,9 @@ export const setAgentWrite = (on: boolean) =>
 /** Умолчание справки локальной модели у пользователей (M8.10 §17.5). */
 export const setPreprocessDefault = (on: boolean) =>
   call<Settings>('PATCH', 'admin/settings', { preprocess: { default_enabled: on } });
+/** Умолчание посредника памяти при подключении проекта (M9.1 §6.1). */
+export const setProxyDefault = (on: boolean) =>
+  call<Settings>('PATCH', 'admin/settings', { proxy: { default_enabled: on } });
 /** Сохранить шаблон (`text`) или сбросить к умолчанию (`null`); версия растёт, если текст
  * изменился. */
 export const saveTemplate = (key: string, text: string | null) =>
@@ -2007,6 +2018,8 @@ export interface AgentSetup {
   init_cmd: { linux: string; windows: string };
   /** С `migrate=true` (M7.6 §9.1): задание агенту на перенос проекта; токена в нём нет. */
   migration_prompt?: string;
+  /** Умолчание администратора для `zam init` без `--proxy` (M9.1 §6.1, признак `memory_proxy`). */
+  proxy?: { default_enabled: boolean };
 }
 
 /** `GET /agent-setup`; администратор — для пользователя `user` (`X-Zam-User`). */
@@ -2228,7 +2241,8 @@ export interface TokenStat {
 }
 
 /** Сессия агента (`GET /sessions`, `GET /sessions/{id}`). `tokens` — по событию
- * (`session_start`, `recovery`, `rules` — резерв Rules этих событий, `prompt`, `post_tool`,
+ * (`session_start`, `recovery`, `rules` — резерв Rules этих событий, `project_rules` — резерв
+ * правил проекта, M9.1, `prompt`, `post_tool`,
  * `brief`, `pre_tool`, `post_tool_local`, `subagent_local`, `search`, `read`, `mcp`, `mcp_read` —
  * чтения из MCP с токенами 0: их токены — в `mcp`). */
 export interface SessionItem {
@@ -2333,6 +2347,127 @@ export interface UnattributedRow {
 export const unattributed = (days: number, user?: string) =>
   call<{ items: UnattributedRow[] }>('GET', `sessions/unattributed?days=${days}`, undefined, user);
 
+// ---- посредник памяти (M9.1 §6, §8.3; признак `memory_proxy`) ----
+// Подписи, разбор и суммы — `proxy.ts`; страницы — «Решения → Контекст агентов» (`ProxyModes`) и
+// расход моделей на «Сессиях» (`ModelUsage`), обе ленивыми чанками.
+
+/** Режим контекста проекта у посредника: «Обычный», «Сжатие по лимиту токенов», «Чистая память». */
+export type ProxyMode = 'normal' | 'limit' | 'memory';
+/** Агент посредника (имя хука). */
+export type ProxyAgent = 'claude-code' | 'codex' | 'kimi-code';
+
+/** Выбор пользователя для проекта — тело `PUT /solutions/{guid}/proxy`: режим для всех агентов,
+ * замены по агентам и лимит режима `limit` по агентам (с этапа 2). */
+export interface ProjectModes {
+  default: ProxyMode;
+  agents: Partial<Record<ProxyAgent, ProxyMode>>;
+  limit_tokens: Partial<Record<ProxyAgent, number>>;
+}
+
+/** Ответ `GET /proxy/settings` и `PUT /solutions/{guid}/proxy`: сохранённый выбор, действующий
+ * режим каждого агента (`modes`), режимы этой версии сервера (`available`) и число изменений
+ * выбора (`rev`). */
+export interface ProxySettings extends ProjectModes {
+  solution: string;
+  modes: Record<ProxyAgent, ProxyMode>;
+  available: ProxyMode[];
+  rev: number;
+}
+
+/** Расход токенов запроса или суммы запросов; поля, которых нет у провайдера, — 0. */
+export interface Usage {
+  input_fresh: number;
+  cache_read: number;
+  cache_write_5m: number;
+  cache_write_1h: number;
+  output: number;
+  reasoning: number;
+}
+
+/** Строка `GET /usage/models`: сумма группы (`key` — день, модель, GUID решения или `""` — «вне
+ * проекта», id сессии) по агенту. */
+export interface UsageAgg {
+  key: string;
+  agent: string;
+  requests: number;
+  errors: number;
+  usage: Usage;
+}
+
+/** Вызов инструмента в шаге: `args` — текст для чтения (не JSON), результат — начало и конец. */
+export interface ProxyCall {
+  name: string;
+  args: string;
+  result_head: string;
+  result_tail: string;
+  result_len: number;
+  result_sha16: string;
+  is_error: boolean;
+}
+
+/** Шаг сессии посредника (`GET /sessions/{id}/steps`): один запрос агента к модели. Тексты — от
+ * агента, замаскированы: выводятся только как текст. */
+export interface ProxyStep {
+  seq: number;
+  agent: string;
+  /** `main`, `subagent`, `auxiliary`, `compaction` или незнакомый — как есть. */
+  class: string;
+  sub_id: string | null;
+  turn_key: string | null;
+  mode: ProxyMode;
+  model: string | null;
+  started_at: string;
+  ms: number;
+  status: number;
+  partial: boolean;
+  prompt: string | null;
+  calls: ProxyCall[];
+  answer: string | null;
+  history_reset: boolean;
+  usage: Usage;
+  quota: Record<string, string>;
+}
+
+/** Режимы контекста проекта `guid` у пользователя (разбор — `parseProxySettings`). */
+export const getProxySettings = (guid: string) =>
+  call<unknown>('GET', `proxy/settings?solution=${q(guid)}`);
+
+/** Сохранить выбор пользователя для проекта `guid` — только сессией WebUI (токен — 403). Тело
+ * строгое (сервер отвергает незнакомые поля): из `m` уходят только `default`, `agents`,
+ * `limit_tokens`, даже если передан весь ответ `GET`. Ответ — как у `getProxySettings`. */
+export const putProxySettings = (guid: string, m: ProjectModes) =>
+  call<unknown>('PUT', `solutions/${q(guid)}/proxy`, {
+    default: m.default,
+    agents: m.agents,
+    limit_tokens: m.limit_tokens,
+  });
+
+/** Условие `GET /usage/models`: дни UTC `yyyy-MM-dd` включительно (без `to` — сегодня, без `from` —
+ * 7 дней по `to`), агент, решение (`""` — «вне проекта»), группа (по умолчанию `day`). */
+export interface UsageQuery {
+  from?: string;
+  to?: string;
+  agent?: string;
+  solution?: string;
+  group?: 'day' | 'model' | 'solution' | 'session';
+}
+
+/** Расход моделей агентов по группам; администратор — пользователя `user`. */
+export function getModelUsage(f: UsageQuery, user?: string) {
+  const p = new URLSearchParams();
+  for (const [k, v] of Object.entries(f)) if (v !== undefined) p.set(k, v);
+  return call<{ from: string; to: string; group: string; items: UsageAgg[] }>('GET', `usage/models?${p}`, undefined, user);
+}
+
+/** Шаги сессии `id` с номером больше `since` по возрастанию, до `limit` (1–500, по умолчанию 200);
+ * администратор — пользователя `user`. */
+export function getSessionSteps(id: string, since?: number, limit?: number, user?: string) {
+  const p = new URLSearchParams();
+  if (since !== undefined) p.set('since_seq', String(since));
+  if (limit !== undefined) p.set('limit', String(limit));
+  return call<{ items: ProxyStep[] }>('GET', `sessions/${q(id)}/steps?${p}`, undefined, user);
+}
+
 /** Rules пользователя (`GET /index/status?only=rules`, M6 §8): `warning` — `rules_heavy` при
  * числе правил больше `warn_count` или L1 в сумме больше `warn_tokens` (пороги пользователя,
  * признак `rules_thresholds`; старый сервер полей не шлёт — пороги 10 и 1500). */
@@ -2343,20 +2478,37 @@ export interface RulesStatus {
   warn_count?: number;
   warn_tokens?: number;
   warning: 'rules_heavy' | null;
+  /** Правила проекта решения запроса (M9.1, правила проекта §7.3; признак `project_rules`): те же
+   * поля по каталогу `rules/` решения, порог — отдельно; `null` — решения нет в запросе или к нему
+   * нет доступа. Старый сервер поля не шлёт. */
+  project?: RulesStatus | null;
 }
 
 /** Пороги Rules по умолчанию (M6 §8): настройка без сохранённого значения. */
 export const RULES_WARN_DEFAULT = { count: 10, tokens: 1500 } as const;
 
-export const rulesStatus = (user?: string) =>
-  call<{ rules: RulesStatus | null }>('GET', 'index/status?only=rules', undefined, user);
+/** Rules пользователя; `solution` (GUID) — ещё правила проекта этого решения в `rules.project`
+ * (M9.1 §7.3: параметр запроса, заголовок решения WebUI не шлёт). */
+export const rulesStatus = (user?: string, solution?: string) =>
+  call<{ rules: RulesStatus | null }>(
+    'GET',
+    `index/status?only=rules${solution ? `&solution=${q(solution)}` : ''}`,
+    undefined,
+    user,
+  );
 
-/** Текст плашки `rules_heavy` (ссылка «Настройки» на пороги — рядом, в разметке). */
-export const rulesHeavyText = (r: RulesStatus): string =>
-  `Правил много: ${r.count}, L1 в сумме ≈ ${r.l1_tokens} токенов — дайджест каждой сессии ` +
+/** Плашка `rules_heavy`: `what` — чьи правила, `where` — чьи сессии. */
+const heavyText = (r: RulesStatus, what: string, where: string): string =>
+  `${what} много: ${r.count}, L1 в сумме ≈ ${r.l1_tokens} токенов — дайджест каждой сессии${where} ` +
   `выдаёт их сверх бюджета. Порог — ${r.warn_count ?? RULES_WARN_DEFAULT.count} правил или ` +
   `${r.warn_tokens ?? RULES_WARN_DEFAULT.tokens} токенов: объедините или сократите правила ` +
   'либо поднимите порог.';
+
+/** Текст плашки `rules_heavy` (ссылка «Настройки» на пороги — рядом, в разметке). */
+export const rulesHeavyText = (r: RulesStatus): string => heavyText(r, 'Правил', '');
+
+/** Текст плашки «много правил» у строки «Rules» решения (M9.1, правила проекта §10.1). */
+export const projectRulesHeavyText = (r: RulesStatus): string => heavyText(r, 'Правил проекта', ' проекта');
 
 /** Адрес порогов Rules на странице «Подключение агента»; `user` — чужой пользователь
  * (администратор открывает плашку другого пользователя, аудит 2, B14), без него — свой. */

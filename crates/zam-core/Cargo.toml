@@ -14,8 +14,7 @@ uuid.workspace = true
 rand.workspace = true
 sha2.workspace = true
 serde.workspace = true
-rusqlite = { workspace = true, optional = true }
-
-[dev-dependencies]
+# снимок из шагов посредника и таблица инструментов агентов (M9.1 §8.4): аргументы вызовов — JSON
 serde_json.workspace = true
+rusqlite = { workspace = true, optional = true }
 

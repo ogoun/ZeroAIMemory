@@ -2,19 +2,21 @@
 //!
 //! - `zam sessions tokens [<id> | --last N] [--by-holdout]` — таблица «событие · вызовов ·
 //!   токенов · уже выдавалось» (`session_tokens` сервера: события `/recall` — `session_start`,
-//!   `recovery`, резерв Rules этих событий `rules`, `prompt`, `post_tool`, `brief`; хуки с
-//!   локальным выводом — `pre_tool`, `post_tool_local`, `subagent_local`; `search` и `read` —
-//!   REST и CLI с сессией; `mcp` — инструменты MCP; `mcp_read` — из них чтения `/read`, токенов 0)
-//!   и строка доли «уже выдавалось»: у `read` — вызовов `/read` с пометкой из вызовов `/read`, у
-//!   MCP — чтений MCP с пометкой из чтений MCP (`mcp_read`). `<id>` — одна сессия; `--last N` — сумма по N последним (свежие первыми, 1..=500); без
-//!   обоих — сессия агента (`ZAM_SESSION`, сессия хуков проекта), иначе последняя.
+//!   `recovery`, резерв Rules этих событий `rules`, резерв правил проекта `project_rules`,
+//!   `prompt`, `post_tool`, `brief`; хуки с локальным выводом — `pre_tool`, `post_tool_local`,
+//!   `subagent_local`; `search` и `read` — REST и CLI с сессией; `mcp` — инструменты MCP;
+//!   `mcp_read` — из них чтения `/read`, токенов 0) и строка доли «уже выдавалось»: у `read` —
+//!   вызовов `/read` с пометкой из вызовов `/read`, у MCP — чтений MCP с пометкой из чтений MCP
+//!   (`mcp_read`). `<id>` — одна сессия; `--last N` — сумма по N последним (свежие первыми,
+//!   1..=500); без обоих — сессия агента (`ZAM_SESSION`, сессия хуков проекта), иначе последняя.
 //!   `--by-holdout` — суммы отдельно по контрольной группе A/B (`holdout`, M6 §12) и остальным.
 //!   `--subagents` (M7 §5.8 п. 2) — к сессии прибавляются её субагенты (`GET /sessions?parent=`,
 //!   строка «с субагентами: N»). Под таблицей группы — «открыто подсказок: N/M (p %)» (M7.5 §8.8
 //!   п. 2: `hints_opened` и `hints_shown` сессий группы; подсказок не было — строки нет; сервер
-//!   без признака `sessions_opened` — «—», [`opened_line`]). Время — UTC `yyyy-MM-dd HH:mm:ss` ([`agent_time`]); `--json` —
-//!   сессии с `tokens` и суммы (у группы — `hints {shown, opened}` или `null`). Последняя строка
-//!   текста — «без сессии за 30 сут.: …», если была выдача без сессии ([`unattributed_line`]);
+//!   без признака `sessions_opened` — «—», [`opened_line`]). Время — UTC `yyyy-MM-dd HH:mm:ss`
+//!   ([`agent_time`]); `--json` — сессии с `tokens` и суммы (у группы — `hints {shown, opened}` или
+//!   `null`). Последняя строка текста — «без сессии за 30 сут.: …», если была выдача без сессии
+//!   ([`unattributed_line`]);
 //! - `zam sessions tokens --unattributed [--days N]` (M7 §5.8 п. 2) — выдача без сессии (MCP по
 //!   HTTP без привязки к сессии агента, `GET /sessions/unattributed`): «сутки · событие ·
 //!   вызовов · токенов» и итог; `--json` — строки сервера и сумма.
@@ -33,9 +35,12 @@ pub const UNATTRIBUTED_DAYS: u32 = 30;
 const SUBAGENTS_MAX: usize = 500;
 
 /// Порядок строк таблицы: события сервера, затем хуков с локальным выводом; прочие — по имени.
-const ORDER: [&str; 13] = [
+/// `project_rules` — резерв правил проекта дайджеста и восстановления, сразу за резервом Rules
+/// (M9.1, правила проекта §6.4).
+const ORDER: [&str; 14] = [
     "session_start",
     "rules",
+    "project_rules",
     "recovery",
     "prompt",
     "post_tool",
@@ -528,6 +533,27 @@ mod tests {
         assert_eq!(hints([&a, &old]), None);
         assert_eq!(opened_line(None), "открыто подсказок: —\n");
         assert_eq!(opened_line(Some((0, 0))), "");
+    }
+
+    /// M9.1, правила проекта §6.4: событие `project_rules` — в порядке таблицы сразу за `rules`.
+    #[test]
+    fn order_has_project_rules_after_rules() {
+        let pos = |e: &str| ORDER.iter().position(|x| *x == e);
+        let rules = pos("rules").expect("rules в ORDER");
+        assert_eq!(pos("project_rules"), Some(rules + 1));
+        let s = json!({"tokens": {
+            "project_rules": {"calls": 1, "tokens": 120},
+            "session_start": {"calls": 1, "tokens": 900},
+            "rules": {"calls": 1, "tokens": 300},
+        }});
+        let t = table(&sum([&s]));
+        let events: Vec<&str> = t
+            .lines()
+            .skip(1)
+            .filter_map(|l| l.split('\t').next())
+            .take(3)
+            .collect();
+        assert_eq!(events, ["session_start", "rules", "project_rules"]);
     }
 
     #[test]

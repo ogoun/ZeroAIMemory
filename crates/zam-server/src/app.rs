@@ -99,7 +99,12 @@ pub struct AppState {
     /// [`crate::preprocess::settings::PRE_DEFAULT_KEY`]): читается при старте, `PATCH
     /// /admin/settings` меняет его сразу ([`AppState::preprocess_default`],
     /// [`AppState::set_preprocess_default`]).
-    preprocess_default: Arc<PreprocessDefault>,
+    preprocess_default: Arc<DefaultFlag>,
+    /// Умолчание посредника памяти «включать при подключении проекта» (M9.1 §6.1,
+    /// [`zam_core::proxy::DEFAULT_ENABLED_KEY`]): читается при старте (нет строки — `false`),
+    /// `PATCH /admin/settings` меняет его сразу ([`AppState::proxy_default`],
+    /// [`AppState::set_proxy_default`]); клиенту — полем `proxy` ответа `GET /agent-setup`.
+    proxy_default: Arc<DefaultFlag>,
     /// Замки правки списка подключений (M8.10 §17.6г, строка `models`) — по пользователю:
     /// `PATCH {models}` читает список, проверяет подключение (Vault, DNS) и пишет весь список —
     /// две правки одного пользователя одновременно (он и администратор) не теряют одна другую, а
@@ -181,27 +186,32 @@ impl AppState {
 
     /// Умолчание справки локальной модели у пользователей без своего выбора (M8.10 §17.5).
     pub fn preprocess_default(&self) -> bool {
-        self.preprocess_default
-            .on
-            .load(std::sync::atomic::Ordering::Relaxed)
+        self.preprocess_default.get()
     }
 
-    /// Новое умолчание справки (`PATCH /admin/settings`): строка `settings` и значение в памяти —
-    /// под одним замком, «записать → выставить» (правка рецензии T13а, Minor B3: два одновременных
-    /// `PATCH` не разводят их до перезапуска). Возвращает прежнее значение; не изменилось — без
-    /// записи. Ошибка записи — значение в памяти прежнее.
+    /// Новое умолчание справки (`PATCH /admin/settings`, [`DefaultFlag::set`]). Возвращает
+    /// прежнее значение.
     pub async fn set_preprocess_default(&self, to: bool) -> Result<bool, zam_store::StoreError> {
-        let _write = self.preprocess_default.write.lock().await;
-        let from = self.preprocess_default();
-        if from != to {
-            self.system
-                .set_setting(crate::preprocess::settings::PRE_DEFAULT_KEY, &to)
-                .await?;
-            self.preprocess_default
-                .on
-                .store(to, std::sync::atomic::Ordering::Relaxed);
-        }
-        Ok(from)
+        self.preprocess_default
+            .set(
+                &self.system,
+                crate::preprocess::settings::PRE_DEFAULT_KEY,
+                to,
+            )
+            .await
+    }
+
+    /// Умолчание посредника памяти «включать при подключении проекта» (M9.1 §6.1).
+    pub fn proxy_default(&self) -> bool {
+        self.proxy_default.get()
+    }
+
+    /// Новое умолчание посредника памяти (`PATCH /admin/settings`, [`DefaultFlag::set`]).
+    /// Возвращает прежнее значение.
+    pub async fn set_proxy_default(&self, to: bool) -> Result<bool, zam_store::StoreError> {
+        self.proxy_default
+            .set(&self.system, zam_core::proxy::DEFAULT_ENABLED_KEY, to)
+            .await
     }
 
     /// Штатная остановка фоновых частей. Фоновые задачи, держащие `Db` (соединения SQLite), и как
@@ -358,20 +368,45 @@ pub async fn os_stop_signals() {
     tokio::select! { _ = ctrl_c => {}, _ = term => {} }
 }
 
-/// Умолчание справки локальной модели (M8.10 §17.5): значение — для чтения без замка (`/recall`),
-/// замок — для записи строки `settings` вместе со значением ([`AppState::set_preprocess_default`]).
+/// Умолчание администратора — строка `settings` с bool и её значение в памяти: справка локальной
+/// модели (M8.10 §17.5), посредник памяти (M9.1 §6.1). Значение — для чтения без замка
+/// (`/recall`, `/agent-setup`), замок — для записи строки вместе со значением ([`Self::set`]).
+/// Общий тип вместо копии для посредника **[решение исполнителя M9.1]**.
 #[derive(Debug, Default)]
-pub struct PreprocessDefault {
+pub struct DefaultFlag {
     on: std::sync::atomic::AtomicBool,
     write: tokio::sync::Mutex<()>,
 }
 
-impl PreprocessDefault {
-    fn new(on: bool) -> PreprocessDefault {
-        PreprocessDefault {
+impl DefaultFlag {
+    fn new(on: bool) -> DefaultFlag {
+        DefaultFlag {
             on: std::sync::atomic::AtomicBool::new(on),
             write: tokio::sync::Mutex::new(()),
         }
+    }
+
+    fn get(&self) -> bool {
+        self.on.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Новое значение `to` строки `key` (`PATCH /admin/settings`): строка `settings` и значение в
+    /// памяти — под одним замком, «записать → выставить» (правка рецензии T13а M8.10, Minor B3:
+    /// два одновременных `PATCH` не разводят их до перезапуска). Возвращает прежнее значение; не
+    /// изменилось — без записи. Ошибка записи — значение в памяти прежнее.
+    async fn set(
+        &self,
+        system: &SystemStore,
+        key: &str,
+        to: bool,
+    ) -> Result<bool, zam_store::StoreError> {
+        let _write = self.write.lock().await;
+        let from = self.get();
+        if from != to {
+            system.set_setting(key, &to).await?;
+            self.on.store(to, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(from)
     }
 }
 
@@ -507,6 +542,20 @@ async fn preprocess_boot(system: &SystemStore) -> bool {
         .unwrap_or(pre::PRE_DEFAULT)
 }
 
+/// Умолчание посредника памяти при старте (M9.1 §6.1): строка `settings`
+/// [`zam_core::proxy::DEFAULT_ENABLED_KEY`]; нет строки или не прочитана — `false` (сбой — WARN,
+/// старт продолжается).
+async fn proxy_boot(system: &SystemStore) -> bool {
+    system
+        .get_setting::<bool>(zam_core::proxy::DEFAULT_ENABLED_KEY)
+        .await
+        .unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "умолчание посредника памяти не прочитано: выключен");
+            None
+        })
+        .unwrap_or(false)
+}
+
 /// Фаза 2: система, администратор, роутер.
 pub(crate) async fn finish(p: Prepared) -> anyhow::Result<(Router, AppState, BootReport)> {
     let Prepared {
@@ -599,6 +648,8 @@ pub(crate) async fn finish(p: Prepared) -> anyhow::Result<(Router, AppState, Boo
     };
     // справка локальной модели (M8.10 §17.5): умолчание сервера и одноразовый шаг перехода
     let preprocess_default = preprocess_boot(&system).await;
+    // посредник памяти (M9.1 §6.1): умолчание администратора «включать при подключении проекта»
+    let proxy_default = proxy_boot(&system).await;
     // локальные модели (M8.10 §17.6г п. 5): прежние `works.model`, `preprocess.model` — в список
     // подключений у пользователей без строки `models`
     crate::works::models::boot(&system).await;
@@ -651,7 +702,8 @@ pub(crate) async fn finish(p: Prepared) -> anyhow::Result<(Router, AppState, Boo
         purge: Arc::default(),
         glossary: Arc::default(),
         user_flags: Arc::default(),
-        preprocess_default: Arc::new(PreprocessDefault::new(preprocess_default)),
+        preprocess_default: Arc::new(DefaultFlag::new(preprocess_default)),
+        proxy_default: Arc::new(DefaultFlag::new(proxy_default)),
         models_write: Arc::default(),
         similar_units: Arc::default(),
         code: Arc::default(),

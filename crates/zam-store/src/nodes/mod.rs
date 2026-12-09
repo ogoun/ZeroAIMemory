@@ -49,13 +49,15 @@ pub(crate) use chunks::{
 pub(crate) use chunks::{index_note, index_state, note_meta, space_kind};
 pub use history::{RevisionInfo, entry_snapshot_text, list_revisions, unified_diff};
 pub use l0::{set_auto_l0, set_folder_l0};
-pub use read::{find_by_name, get_node, get_node_by_path, list_children, node_content};
+pub use read::{
+    find_by_name, get_node, get_node_by_path, list_children, node_content, project_rule_notes,
+};
 pub use revise::{
     WriteError, apply_ops, apply_ops_tracking, patch_note, patch_note_keyed, patch_note_prepared,
     patch_note_within, patch_replayed, revert_note, update_note, update_note_keyed,
 };
 pub(crate) use tree_ops::move_tx;
-pub use tree_ops::{delete_node, list_trash, move_node, restore_node};
+pub use tree_ops::{delete_node, list_trash, move_node, relocate_note, restore_node};
 pub use write::{create_folder, create_note, create_note_keyed};
 pub(crate) use write::{ensure_ancestors, insert_note, store_revision};
 

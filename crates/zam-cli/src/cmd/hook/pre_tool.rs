@@ -382,6 +382,7 @@ mod tests {
             raised: Vec::new(),
             start_hooks: None,
             inject: false,
+            proxy_note: None,
         };
         let patterns = [
             "**/*.sh",

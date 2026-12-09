@@ -181,7 +181,9 @@ async fn doctor_clean_ok() {
         "{}",
         r.text()
     );
-    assert!(has(&r, Level::Ok, &f.code("db"), "v27"), "{}", r.text());
+    // версия схемы базы пользователя — последняя миграция (`v28, quick_check ok, …` после 0028)
+    let latest = format!("v{}, quick_check ok", zam_store::USER_MIGRATIONS.len());
+    assert!(has(&r, Level::Ok, &f.code("db"), &latest), "{}", r.text());
     assert!(has(&r, Level::Ok, "vault_key", "подходит"), "{}", r.text());
     assert!(has(&r, Level::Ok, &f.code("blobs"), "1"), "{}", r.text());
     assert!(

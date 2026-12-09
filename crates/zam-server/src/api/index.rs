@@ -20,6 +20,13 @@
 //!   [`RULES_HEAVY_L1_TOKENS`] токенов; администратору без `X-Zam-User` — `null`. То же поле
 //!   (без `solution`) — у каждой базы `dbs[]`. `?only=rules` — лёгкий ответ `{rules}` (плашка у
 //!   Rules в дереве WebUI). Сбой чтения Rules ответ не валит: `rules` — `null` (WARN).
+//!   **Правила проекта** (M9.1, правила проекта §7.3, признак `project_rules`): решение —
+//!   `?solution=<GUID>` (сильнее заголовка; не GUID — 400) или `X-Zam-Solution`, оно же в
+//!   `rules.solution`; `rules.project` — `{solution, count, l1_tokens, warn_count, warn_tokens,
+//!   warning}` каталога `rules/` решения по правам запроса (участнику — база владельца), пороги —
+//!   пользователя запроса, отдельно от Rules. `null` — решения нет, нет доступа, решение вне
+//!   области токена, сбой чтения (WARN), администратор без `X-Zam-User`; каталога нет — нули.
+//!   У `dbs[]` поля нет.
 //!   **Копии** (M6 §12б.4): `backup: {last_at, schedule, warning}` — любому аутентифицированному,
 //!   без путей; `?only=backup` — лёгкий ответ `{backup}` (плашка `no_recent_backup` над
 //!   страницами администратора WebUI, M7 §5.6 п. 3): без Qdrant, очередей и баз пользователей.
@@ -38,14 +45,15 @@ use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use zam_core::Id;
+use zam_core::space::project_rule_rel;
+use zam_core::{Id, SolutionGuid};
 use zam_index::supervisor::QdrantState;
 use zam_index::{ReindexOutcome, ReindexRequest, VectorFilter, VectorScope};
 use zam_ml::Device;
 use zam_store::time::fmt_ts;
 use zam_store::{
     Db, FailedJob, JobStats, NodeKind, RechunkProgress, SpaceKind, failed_jobs, indexable_count,
-    job_stats, list_children, list_spaces, node_content,
+    job_stats, list_children, list_spaces, node_content, project_rule_notes,
 };
 
 use crate::app::AppState;
@@ -53,7 +61,7 @@ use crate::auth::{AdminOnly, Client, Principal, USER_HEADER, target_user};
 use crate::error::ApiError;
 
 use super::json_body;
-use super::scope::{SpaceRef, find_space};
+use super::scope::{Mode, SpaceRef, find_space, space_scope};
 use super::user_settings::cached_user_flags;
 
 /// Неудавшихся заданий в ответе статуса.
@@ -160,91 +168,141 @@ pub const RULES_HEAVY_COUNT: usize = 10;
 /// умолчание настройки пользователя `rules.warn_tokens`.
 pub const RULES_HEAVY_L1_TOKENS: usize = 1500;
 
-/// L1 правил пространства Rules по снимку `(заметка, ревизия)`: полный `/index/status` WebUI
+/// L1 правил пространства Rules и правил проекта пространства решения (каталог `rules/`, M9.1,
+/// правила проекта §7.3) по снимку `(заметка, ревизия)`: полный `/index/status` WebUI
 /// запрашивает раз в 5 с, а L1 зависит только от текста ревизии — пока набор `(id, rev)` заметок
-/// пространства тот же, сумма берётся из кэша (точность прежняя: любая правка, перенос в Rules,
-/// удаление или восстановление меняют набор; путь — в снимке: заголовок, повторяющий путь, L1 не
-/// входит, задача 8c). Ключ — id пространства (ULID, уникален между базами);
-/// в снимке — и `tokenizer_id` счётчика выдачи (повторное ревью 8b): после смены счётчика
-/// (оценка → токенизатор модели) сумма пересчитывается.
+/// пространства тот же, сумма берётся из кэша (точность прежняя: любая правка, перенос в Rules
+/// или `rules/`, удаление или восстановление меняют набор; путь — в снимке: заголовок,
+/// повторяющий путь, L1 не входит, задача 8c). Ключ — id пространства (ULID, уникален между
+/// базами): Rules пользователя и пространство решения не пересекаются; в снимке — и
+/// `tokenizer_id` счётчика выдачи (повторное ревью 8b): после смены счётчика (оценка →
+/// токенизатор модели) сумма пересчитывается.
 type RulesSnapshot = (String, Vec<(Id, i64, String)>);
 static RULES_L1_CACHE: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<Id, (RulesSnapshot, usize)>>,
 > = std::sync::LazyLock::new(Default::default);
 
-/// Rules базы `db` (M6 §8): число заметок пространства Rules и сумма их L1 так, как их выдаёт
-/// дайджест (текст правила до `RULE_L1_TOKENS`, [`super::recall::rule_l1`]), и предупреждение
-/// `rules_heavy` при числе правил больше `warn.0` или L1 в сумме больше `warn.1` (пороги
-/// пользователя `rules.warn_count` и `rules.warn_tokens`, умолчания — [`RULES_HEAVY_COUNT`] и
-/// [`RULES_HEAVY_L1_TOKENS`]); пороги — в ответе (`warn_count`, `warn_tokens`). Нет
-/// пространства Rules — нули. Сумма L1 — из [`RULES_L1_CACHE`], пока снимок ревизий тот же.
-async fn rules_of(
+/// Число правил `notes` пространства `space` и сумма их L1 так, как их выдаёт дайджест (текст
+/// правила до `RULE_L1_TOKENS`, [`super::recall::rule_l1`] от текста и пути правила `rel(путь)`).
+/// Сумма — из [`RULES_L1_CACHE`] (ключ — id пространства), пока снимок ревизий тот же; узел,
+/// удалённый между чтениями, не считается (и снимок не кэшируется). Общее для Rules и правил
+/// проекта (M9.1, правила проекта §7.3).
+async fn rules_l1(
     db: &Db,
-    solution: Option<&str>,
-    warn: (usize, usize),
-) -> Result<Value, zam_store::StoreError> {
-    let mut count = 0usize;
-    let mut l1_tokens = 0usize;
-    if let Some(space) = list_spaces(db)
-        .await?
-        .into_iter()
-        .find(|s| s.kind == SpaceKind::Rules)
-    {
-        let notes: Vec<zam_store::Node> = list_children(db, space.id, None, 16)
-            .await?
-            .into_iter()
-            .filter(|n| n.kind == NodeKind::Note)
-            .collect();
-        let snapshot: RulesSnapshot = (
-            zam_store::budget_tokenizer_id(),
-            notes
-                .iter()
-                .map(|n| (n.id, n.current_rev, n.path.clone()))
-                .collect(),
-        );
-        count = notes.len();
-        let cached = RULES_L1_CACHE.lock().ok().and_then(|c| {
-            c.get(&space.id)
-                .filter(|(s, _)| *s == snapshot)
-                .map(|(_, t)| *t)
-        });
-        l1_tokens = match cached {
-            Some(t) => t,
-            None => {
-                let mut sum = 0usize;
-                let mut seen: Vec<(Id, i64, String)> = Vec::with_capacity(notes.len());
-                for n in &notes {
-                    let (rev, text) = match node_content(db, n.id, None).await {
-                        Ok(v) => v,
-                        // узел удалён между чтениями — без него (и снимок не кэшируется)
-                        Err(zam_store::StoreError::NotFound) => {
-                            count -= 1;
-                            continue;
-                        }
-                        Err(e) => return Err(e),
-                    };
-                    seen.push((n.id, rev, n.path.clone()));
-                    sum += zam_store::count_tokens(&super::recall::rule_l1(&text, &n.path).0);
-                }
-                // кэш — только если прочитано ровно то, что в снимке (без гонки с записью)
-                if seen == snapshot.1
-                    && let Ok(mut c) = RULES_L1_CACHE.lock()
-                {
-                    c.insert(space.id, (snapshot, sum));
-                }
-                sum
-            }
-        };
+    space: Id,
+    notes: Vec<zam_store::Node>,
+    rel: fn(&str) -> &str,
+) -> Result<(usize, usize), zam_store::StoreError> {
+    let snapshot: RulesSnapshot = (
+        zam_store::budget_tokenizer_id(),
+        notes
+            .iter()
+            .map(|n| (n.id, n.current_rev, n.path.clone()))
+            .collect(),
+    );
+    let mut count = notes.len();
+    let cached = RULES_L1_CACHE.lock().ok().and_then(|c| {
+        c.get(&space)
+            .filter(|(s, _)| *s == snapshot)
+            .map(|(_, t)| *t)
+    });
+    if let Some(t) = cached {
+        return Ok((count, t));
     }
+    let mut sum = 0usize;
+    let mut seen: Vec<(Id, i64, String)> = Vec::with_capacity(notes.len());
+    for n in &notes {
+        let (rev, text) = match node_content(db, n.id, None).await {
+            Ok(v) => v,
+            // узел удалён между чтениями — без него (и снимок не кэшируется)
+            Err(zam_store::StoreError::NotFound) => {
+                count -= 1;
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        seen.push((n.id, rev, n.path.clone()));
+        sum += zam_store::count_tokens(&super::recall::rule_l1(&text, rel(&n.path)).0);
+    }
+    // кэш — только если прочитано ровно то, что в снимке (без гонки с записью)
+    if seen == snapshot.1
+        && let Ok(mut c) = RULES_L1_CACHE.lock()
+    {
+        c.insert(space, (snapshot, sum));
+    }
+    Ok((count, sum))
+}
+
+/// Путь правила Rules — путь узла.
+fn rules_rel(path: &str) -> &str {
+    path
+}
+
+/// Путь правила проекта — без `rules/` ([`project_rule_rel`]).
+fn project_rel(path: &str) -> &str {
+    project_rule_rel(path).unwrap_or(path)
+}
+
+/// Объект статуса правил: `solution`, число, сумма L1, пороги и `rules_heavy` при числе правил
+/// больше `warn.0` или L1 в сумме больше `warn.1`.
+fn heavy_json(
+    solution: Option<&str>,
+    count: usize,
+    l1_tokens: usize,
+    warn: (usize, usize),
+) -> Value {
     let heavy = count > warn.0 || l1_tokens > warn.1;
-    Ok(json!({
+    json!({
         "solution": solution,
         "count": count,
         "l1_tokens": l1_tokens,
         "warn_count": warn.0,
         "warn_tokens": warn.1,
         "warning": heavy.then_some("rules_heavy"),
-    }))
+    })
+}
+
+/// Rules базы `db` (M6 §8): число заметок пространства Rules и сумма их L1 так, как их выдаёт
+/// дайджест ([`rules_l1`]), и предупреждение `rules_heavy` при числе правил больше `warn.0` или
+/// L1 в сумме больше `warn.1` (пороги пользователя `rules.warn_count` и `rules.warn_tokens`,
+/// умолчания — [`RULES_HEAVY_COUNT`] и [`RULES_HEAVY_L1_TOKENS`]); пороги — в ответе
+/// (`warn_count`, `warn_tokens`). Нет пространства Rules — нули.
+async fn rules_of(
+    db: &Db,
+    solution: Option<&str>,
+    warn: (usize, usize),
+) -> Result<Value, zam_store::StoreError> {
+    let (count, l1_tokens) = match list_spaces(db)
+        .await?
+        .into_iter()
+        .find(|s| s.kind == SpaceKind::Rules)
+    {
+        Some(space) => {
+            let notes: Vec<zam_store::Node> = list_children(db, space.id, None, 16)
+                .await?
+                .into_iter()
+                .filter(|n| n.kind == NodeKind::Note)
+                .collect();
+            rules_l1(db, space.id, notes, rules_rel).await?
+        }
+        None => (0, 0),
+    };
+    Ok(heavy_json(solution, count, l1_tokens, warn))
+}
+
+/// Правила проекта пространства решения `space` базы `db` (M9.1, правила проекта §7.3): заметки
+/// [`zam_store::project_rule_notes`], L1 — `rule_l1(текст, путь без rules/)`, пороги и
+/// `rules_heavy` — те же, что у Rules пользователя запроса, но отдельно; `solution` — `guid`.
+/// Каталога `rules/` нет — нули.
+async fn project_rules_of(
+    db: &Db,
+    space: Id,
+    guid: &str,
+    warn: (usize, usize),
+) -> Result<Value, zam_store::StoreError> {
+    let notes = project_rule_notes(db, space).await?;
+    let (count, l1_tokens) = rules_l1(db, space, notes, project_rel).await?;
+    Ok(heavy_json(Some(guid), count, l1_tokens, warn))
 }
 
 /// Сбрасывает кэш [`RULES_L1_CACHE`] процесса (`zam-server restore`: пара `(id, ревизия)`
@@ -278,16 +336,22 @@ pub fn rules_l1_cache_poison(space: Id, tokenizer: &str, sum: usize) {
     }
 }
 
-/// Rules базы пользователя `user` для ответа (его пороги — [`cached_user_flags`], сбой чтения
-/// настроек — умолчания): сбой чтения — `null` (WARN без текста).
-async fn rules_json(st: &AppState, user: Id, db: &Db, solution: Option<&str>) -> Value {
-    let warn = match cached_user_flags(st, user).await {
+/// Пороги `rules_heavy` пользователя `user` (`rules.warn_count`, `rules.warn_tokens` —
+/// [`cached_user_flags`]); сбой чтения настроек — умолчания (WARN).
+async fn rules_warn(st: &AppState, user: Id) -> (usize, usize) {
+    match cached_user_flags(st, user).await {
         Ok(f) => (f.rules_warn_count, f.rules_warn_tokens),
         Err(e) => {
             tracing::warn!(error = %e, "статус: пороги Rules пользователя не прочитаны");
             (RULES_HEAVY_COUNT, RULES_HEAVY_L1_TOKENS)
         }
-    };
+    }
+}
+
+/// Rules базы пользователя `user` для ответа (его пороги — [`rules_warn`]): сбой чтения —
+/// `null` (WARN без текста).
+async fn rules_json(st: &AppState, user: Id, db: &Db, solution: Option<&str>) -> Value {
+    let warn = rules_warn(st, user).await;
     match rules_of(db, solution, warn).await {
         Ok(v) => v,
         Err(e) => {
@@ -297,13 +361,61 @@ async fn rules_json(st: &AppState, user: Id, db: &Db, solution: Option<&str>) ->
     }
 }
 
-/// GUID решения из `X-Zam-Solution` для поля `rules.solution` (некорректный — `null`).
-fn header_solution(headers: &HeaderMap) -> Option<String> {
-    crate::attrib::header_value(headers, crate::api::search::SOLUTION_HEADER)
-        .ok()
-        .flatten()
-        .and_then(|g| g.trim().parse::<zam_core::SolutionGuid>().ok())
-        .map(|g| g.as_str().to_string())
+/// Поле `rules.project` (M9.1, правила проекта §7.3): правила проекта решения `guid` по правам
+/// запроса (`space_scope(guid, чтение)`; участнику — база владельца), пороги пользователя
+/// `user`. Решения нет, оно не найдено, нет доступа или решение вне области токена — `null` без
+/// различения; сбой чтения — `null` (WARN без текста).
+async fn project_json(
+    st: &AppState,
+    p: &Principal,
+    headers: &HeaderMap,
+    user: Id,
+    guid: Option<&SolutionGuid>,
+) -> Value {
+    let Some(g) = guid else {
+        return Value::Null;
+    };
+    let sc = match space_scope(st, p, headers, g.as_str(), Mode::Read).await {
+        Ok(sc) => sc,
+        Err(
+            ApiError::NotFound
+            | ApiError::Forbidden
+            | ApiError::Denied(_)
+            | ApiError::SolutionAccess { .. }
+            | ApiError::TokenScope { .. },
+        ) => return Value::Null,
+        Err(e) => {
+            tracing::warn!(error = %e, "статус: решение правил проекта не открыто");
+            return Value::Null;
+        }
+    };
+    let warn = rules_warn(st, user).await;
+    match project_rules_of(&sc.db, sc.space.id, g.as_str(), warn).await {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!(error = %e, "статус: правила проекта не прочитаны");
+            Value::Null
+        }
+    }
+}
+
+/// `rules` пользователя запроса `user` с полем `project` (M9.1, §7.3); `rules` — `null` (сбой
+/// чтения Rules) — без `project`.
+async fn with_project(
+    st: &AppState,
+    p: &Principal,
+    headers: &HeaderMap,
+    user: Id,
+    guid: Option<&SolutionGuid>,
+    mut rules: Value,
+) -> Value {
+    if rules.is_object() {
+        let project = project_json(st, p, headers, user, guid).await;
+        if let Some(o) = rules.as_object_mut() {
+            o.insert("project".into(), project);
+        }
+    }
+    rules
 }
 
 /// Лишние параметры запроса игнорируются (как до `only`): строгий разбор сломал бы клиентов.
@@ -312,6 +424,10 @@ pub struct StatusQuery {
     /// `rechunk` — только ход перенарезки баз (`dbs`); `rules` — только Rules (`rules`);
     /// `backup` — только копии (`backup`).
     only: Option<String>,
+    /// GUID решения для `rules.solution` и `rules.project` (M9.1, правила проекта §7.3): сильнее
+    /// `X-Zam-Solution`; не GUID — 400 **[решение исполнителя M9.1]** (как `?solution=` у
+    /// `/files/index`).
+    solution: Option<String>,
 }
 
 /// `GET /index/status`.
@@ -326,6 +442,8 @@ pub async fn status(
     if q.only.as_deref() == Some("backup") {
         return Ok(Json(json!({ "backup": backup_status(&st).await })));
     }
+    // решение `rules.solution` и `rules.project`: параметр сильнее заголовка
+    let solution = super::files::query_solution(q.solution.as_deref(), &headers)?;
     let (users, all) = status_users(&st, &p, &headers).await?;
     match q.only.as_deref() {
         None | Some("") => {}
@@ -343,7 +461,9 @@ pub async fn status(
             let rules = match (all, users.first()) {
                 (false, Some(u)) => {
                     let db = st.users.get(*u).await?;
-                    rules_json(&st, *u, &db, header_solution(&headers).as_deref()).await
+                    let guid = solution.as_ref();
+                    let rules = rules_json(&st, *u, &db, guid.map(SolutionGuid::as_str)).await;
+                    with_project(&st, &p, &headers, *u, guid, rules).await
                 }
                 _ => Value::Null,
             };
@@ -390,10 +510,15 @@ pub async fn status(
         });
         let rules = rules_json(&st, *u, &db, None).await;
         if !all {
-            own_rules = rules.clone();
-            if let Some(o) = own_rules.as_object_mut() {
-                o.insert("solution".into(), json!(header_solution(&headers)));
+            let mut own = rules.clone();
+            if let Some(o) = own.as_object_mut() {
+                o.insert(
+                    "solution".into(),
+                    json!(solution.as_ref().map(|g| g.as_str())),
+                );
             }
+            // правила проекта — только у `rules` запроса, у `dbs[]` поля нет (§7.3)
+            own_rules = with_project(&st, &p, &headers, *u, solution.as_ref(), own).await;
         }
         dbs.push(json!({
             "user_id": u,

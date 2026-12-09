@@ -6,8 +6,8 @@
 //!               agent_block_version?, task?, parent_id?, timeout_ms?, limit?, rules_in_budget?,
 //!               defer?, ack?, local_sessions?}
 //!   → 200 {text, items: [{id, kind, title, certainty, reason, age_days?}], tokens,
-//!          rules_tokens, timings, warnings, hooks?, ideas?, holdout?, agent_block?,
-//!          defer_seen?}
+//!          rules_tokens, project_rules_tokens, timings, warnings, hooks?, ideas?, holdout?,
+//!          agent_block?, defer_seen?}
 //! ```
 //!
 //! - **показ по факту доставки** (M8.10 §4.2, признак `recall_defer_ack`, подмодуль
@@ -41,13 +41,14 @@
 //!   `ZeroAIMemory: <заголовок> [<вид>·<cert>] i:<id>` (M6 §4.3; у заметки — `n:<id>`, у
 //!   changelog — `c:<id>`), под ней с отступом может идти пояснение (L1 правила, фрагмент).
 //!   `items` — показанные подсказки по порядку: `id` — та же ссылка, `kind` — `insight`,
-//!   `changelog`, `note` или `folder`, `reason` — откуда подсказка (`rules`, `solution`,
-//!   `gotcha`, `failure`, `revisit`, `changelog`, `search`, `error_regex`, `error_fts`; у идей —
-//!   `idea` и `idea_review`),
+//!   `changelog`, `note` или `folder`, `reason` — откуда подсказка (`rules`, `project_rules`,
+//!   `solution`, `gotcha`, `failure`, `revisit`, `changelog`, `search`, `error_regex`,
+//!   `error_fts`; у идей — `idea` и `idea_review`),
 //!   `age_days` — возраст записи в сутках (M4.5 §7; нет у строк окружения, файлов, терминов и
 //!   триггеров `error_regex`: время там неизвестно); `tokens` — размер `text` (счётчик
 //!   выдачи), `rules_tokens` — размер раздела-резерва Rules (M6 §8, §17 п. 3; 0 — резерва нет),
-//!   `timings {collect_ms, record_ms, total_ms}`;
+//!   `project_rules_tokens` — размер раздела-резерва `### Правила проекта` (M9.1, правила
+//!   проекта §6.4; 0 — резерва нет), `timings {collect_ms, record_ms, total_ms}`;
 //! - **контрольная группа A/B** (M6 §12): сессия с `holdout` (своим, родителя `parent_id`
 //!   строки сессии или `parent_id` тела — [`zam_store::session_holdout`]) получает у хуков
 //!   пустой `text`, `items: []`, `tokens: 0` и поле `holdout: true`; сбор идёт как обычно (время
@@ -57,7 +58,9 @@
 //!   событие `session_start`, `recovery` (и `session_start` после `compact | resume`),
 //!   `prompt`, `post_tool` или `brief`, `calls + 1`, `tokens + tokens` ответа — в той же
 //!   транзакции, что `session_seen` (без лишней синхронизации диска); резерв Rules — отдельной
-//!   строкой `rules` (M6 §8, §17 п. 3: `calls + 1`, `tokens + rules_tokens`), событие — без него;
+//!   строкой `rules` (M6 §8, §17 п. 3: `calls + 1`, `tokens + rules_tokens`), резерв правил
+//!   проекта — строкой `project_rules` ([`PROJECT_RULES_TOKEN_EVENT`], M9.1, правила проекта
+//!   §6.4: `tokens + project_rules_tokens`), событие — без обоих;
 //!   вызов из MCP считает инструмент (`mcp`); `record: false`, нет сессии или вышел срок учёта —
 //!   без прибавки;
 //! - **Rules в бюджете** (M7.6 §9.3 п. 2, CR-22, признак `recall_m76`): `rules_in_budget: true`
@@ -65,7 +68,17 @@
 //!   разделы бюджета `budget_tokens` и предела `output_limit` на своём месте в порядке разделов
 //!   (задачи, ответы, идеи — раньше); не влезают — у правил с конца приоритета L1 → L0, затем
 //!   правила снимаются с конца со строкой «не показано — правил: N» ([`pack_rules_in_budget`]);
-//!   `rules_tokens: 0`. Без поля — резерв, как ниже;
+//!   `rules_tokens: 0`. Без поля — резерв, как ниже. Раздел `### Правила проекта` — так же, вместе
+//!   с Rules, `project_rules_tokens: 0`;
+//! - **правила проекта** (M9.1, правила проекта §6, признак `project_rules`): раздел
+//!   [`SECTION_PROJECT_RULES`] со строкой [`PROJECT_RULES_NOTE`] под заголовком — сразу за
+//!   `### Правила` в дайджесте, пакете восстановления (резерв сверх бюджета, как Rules) и `brief`
+//!   (строки L0 в бюджете). Правила — живые заметки каталога `rules/` решения запроса
+//!   ([`zam_store::project_rule_notes`]; участнику — из базы владельца); строка правила — путь без
+//!   `rules/`, `reason: project_rules`; пределы — те же `rules_max` и предел токенов раздела
+//!   пользователя, отдельно от Rules, сверх них — [`project_rules_hidden_line`]. Под пределом
+//!   канала правила обоих разделов сокращаются по общему приоритету ([`joint_ranks`]). Без правил
+//!   проекта раздела нет. Каталог `rules/` в `### Решение` не входит;
 //! - **родитель в `brief`** (M7.6 §9.3 п. 3, CR-23): `parent_id` с явной сессией запроса, не
 //!   равной ему, — родитель строки сессии, если его ещё нет (пишет касание учёта,
 //!   [`brief_parent`]); записанный другой не меняется (DEBUG), ответ прежний;
@@ -121,8 +134,9 @@
 //!   `text` без сбора и без учёта показа (`session_seen`, `usage`; сессия касается), у
 //!   `session_start` — с `hooks` (N4); у `recovery` и `brief` гейта нет;
 //! - **`prompt`** — поиск `mode=brief` (без реранка, без кэша выжимок, `skip_seen: false`) по
-//!   первым 512 символам `prompt` в Knowledge, Rules и решении; из выдачи — только insight и
-//!   заметки Rules с баллом ≥ `recall.prompt_min_score` (0,6; поиск только FTS —
+//!   первым 512 символам `prompt` в Knowledge, Rules и решении; из выдачи — только insight,
+//!   заметки Rules и правила проекта (заметки решения под `rules/`, строка «правило проекта …»,
+//!   `reason: project_rules`) с баллом ≥ `recall.prompt_min_score` (0,6; поиск только FTS —
 //!   `recall.prompt_min_score_fts`, M6 §9), не больше [`PROMPT_MAX`];
 //!   перед ними — до [`TERM_HINTS_MAX`] строк словаря (M4.5): имя или псевдоним действующего
 //!   термина решения и Knowledge в первых 512 символах `prompt` —
@@ -350,6 +364,7 @@ use serde_json::{Value, json};
 use tokio::time::Instant;
 use zam_core::shell::PATH_WORDS_MAX;
 use zam_core::snapshot::LOCAL_SESSIONS_MAX;
+use zam_core::space::{PROJECT_RULES_DIR, project_rule_rel};
 use zam_core::{AGENT_BLOCK_VERSION, Id, SolutionGuid, TargetKind, TargetRef};
 use zam_search::recall::{
     CoverageQuery, CoverageRule, HINT_PREFIX, Section, diagnostic_lines, error_regex_matches,
@@ -577,6 +592,17 @@ const BRIEF_SEARCH_TOP_K: usize = 30;
 const BRIEF_PATHS_MAX: usize = 32;
 /// Заголовки разделов (общие для дайджеста и пакетов).
 const SECTION_RULES: &str = "### Правила";
+/// Раздел правил проекта (M9.1, правила проекта §6.1): сразу за [`SECTION_RULES`].
+const SECTION_PROJECT_RULES: &str = "### Правила проекта";
+/// Строка под заголовком [`SECTION_PROJECT_RULES`] — часть заголовка, выводится вместе с ним
+/// (как [`IDEA_REVIEW_STEPS`]; §6.1).
+const PROJECT_RULES_NOTE: &str =
+    "Уточняют общие правила; при противоречии действует правило проекта.";
+/// Разделы правил (§6.3): резерв сверх бюджета дайджеста и пакета восстановления, общий
+/// приоритет под пределом канала; строки после правил — за последним из них.
+const RULE_SECTIONS: [&str; 2] = [SECTION_RULES, SECTION_PROJECT_RULES];
+/// `reason` правила проекта: раздел [`SECTION_PROJECT_RULES`] и подсказка к запросу (§6.2, §7.1).
+const REASON_PROJECT_RULES: &str = "project_rules";
 const SECTION_TASKS: &str = "### Задачи";
 const SECTION_TERMS: &str = "### Термины";
 const SECTION_TRAPS: &str = "### Ловушки";
@@ -729,7 +755,9 @@ fn output_limit(req: &RecallReq, mcp: bool) -> Option<OutputLimit> {
 /// Правило раздела-резерва при укладке в предел вывода (ревью 8a, C1).
 #[derive(Clone)]
 struct FitRule<'c> {
-    /// Место в приоритете ([`rule_order`]).
+    /// Раздел правила — индекс в [`RulesFit::parts`] (M9.1, правила проекта §6.3).
+    part: usize,
+    /// Место в приоритете ([`rule_order`]; при двух разделах — общий, [`joint_ranks`]).
     rank: usize,
     cand: &'c Cand,
     /// Блок: текст правила (до [`RULE_L1_TOKENS`]) или строка L0.
@@ -738,62 +766,93 @@ struct FitRule<'c> {
     cut: bool,
 }
 
-/// Правила раздела-резерва при укладке в предел вывода (ревью 8a, C1) — в порядке вывода;
-/// `hidden` — правил, что не показаны (строка [`rules_hidden_line`]).
+/// Раздел правил при укладке в предел вывода (M9.1, правила проекта §6.3): индекс в упаковке,
+/// правил, что не показаны, и строка о них ([`rules_hidden_line`] или
+/// [`project_rules_hidden_line`]).
+#[derive(Clone)]
+struct FitPart {
+    ri: usize,
+    hidden: usize,
+    hidden_line: fn(usize) -> String,
+}
+
+/// Правила разделов правил при укладке в предел вывода (ревью 8a, C1; M9.1, правила проекта
+/// §6.3: `### Правила` и `### Правила проекта`) — в порядке вывода; «правило с конца приоритета»
+/// выбирается по обоим разделам сразу, снятое считает строка своего раздела.
 #[derive(Clone)]
 struct RulesFit<'c> {
-    ri: usize,
+    parts: Vec<FitPart>,
     items: Vec<FitRule<'c>>,
-    hidden: usize,
 }
 
 impl<'c> RulesFit<'c> {
-    /// Раздел-резерв Rules упаковки ([`rules_reserved_at`]); нет — `None`.
+    /// Разделы-резервы правил упаковки ([`rules_reserved_all`]); нет — `None`. `hidden` —
+    /// непоказанные по разделам [`RULE_SECTIONS`].
     fn of(
         packed: &[Section],
         picked: &[Vec<&'c Cand>],
         short: &HashMap<TargetRef, RuleShort>,
-        hidden: usize,
+        hidden: [usize; 2],
     ) -> Option<Self> {
-        let ri = rules_reserved_at(packed)?;
-        Some(Self::at(ri, packed, picked, short, hidden))
+        let ris = rules_reserved_all(packed);
+        (!ris.is_empty()).then(|| Self::at(&ris, packed, picked, short, hidden))
     }
 
-    /// Правила раздела `ri` упаковки.
+    /// Правила разделов `ris` упаковки (каждый — раздел правил, [`rule_section_of`]).
     fn at(
-        ri: usize,
+        ris: &[usize],
         packed: &[Section],
         picked: &[Vec<&'c Cand>],
         short: &HashMap<TargetRef, RuleShort>,
-        hidden: usize,
+        hidden: [usize; 2],
     ) -> Self {
-        let items = picked[ri]
-            .iter()
-            .zip(packed[ri].blocks.iter())
-            .map(|(c, b)| {
-                let s = short.get(&c.tref);
-                FitRule {
-                    rank: s.map_or(usize::MAX, |s| s.rank),
-                    cand: c,
-                    block: b.clone(),
-                    cut: s.is_some_and(|s| s.cut),
-                }
-            })
-            .collect();
-        Self { ri, items, hidden }
+        let mut parts = Vec::with_capacity(ris.len());
+        let mut items = Vec::new();
+        for &ri in ris {
+            let kind = rule_section_of(packed[ri].title.as_deref()).unwrap_or(0);
+            let part = parts.len();
+            parts.push(FitPart {
+                ri,
+                hidden: hidden[kind],
+                hidden_line: if kind == 0 {
+                    rules_hidden_line
+                } else {
+                    project_rules_hidden_line
+                },
+            });
+            items.extend(
+                picked[ri]
+                    .iter()
+                    .zip(packed[ri].blocks.iter())
+                    .map(|(c, b)| {
+                        let s = short.get(&c.tref);
+                        FitRule {
+                            part,
+                            rank: s.map_or(usize::MAX, |s| s.rank),
+                            cand: c,
+                            block: b.clone(),
+                            cut: s.is_some_and(|s| s.cut),
+                        }
+                    }),
+            );
+        }
+        Self { parts, items }
     }
 
-    /// Блоки и подсказки раздела — в упаковку.
+    /// Блоки и подсказки каждого раздела — в упаковку.
     fn apply(&self, packed: &mut [Section], picked: &mut [Vec<&'c Cand>]) {
-        let sec = &mut packed[self.ri];
-        sec.blocks = self.items.iter().map(|r| r.block.clone()).collect();
-        if self.items.iter().any(|r| r.cut) {
-            sec.blocks.push(RULES_SHORT_NOTE.to_string());
+        for (pi, part) in self.parts.iter().enumerate() {
+            let items: Vec<&FitRule<'c>> = self.items.iter().filter(|r| r.part == pi).collect();
+            let sec = &mut packed[part.ri];
+            sec.blocks = items.iter().map(|r| r.block.clone()).collect();
+            if items.iter().any(|r| r.cut) {
+                sec.blocks.push(RULES_SHORT_NOTE.to_string());
+            }
+            if part.hidden > 0 {
+                sec.blocks.push((part.hidden_line)(part.hidden));
+            }
+            picked[part.ri] = items.iter().map(|r| r.cand).collect();
         }
-        if self.hidden > 0 {
-            sec.blocks.push(rules_hidden_line(self.hidden));
-        }
-        picked[self.ri] = self.items.iter().map(|r| r.cand).collect();
     }
 
     /// У правила с конца приоритета, ещё с L1, — строка L0, если L1 длиннее L0 больше чем в
@@ -847,24 +906,48 @@ impl<'c> RulesFit<'c> {
         true
     }
 
-    /// Правило с конца приоритета — прочь (его учитывает строка о непоказанных).
+    /// Правило с конца приоритета (по обоим разделам) — прочь (его учитывает строка о
+    /// непоказанных своего раздела).
     fn drop_last(&mut self) -> bool {
         let Some(k) = (0..self.items.len()).max_by_key(|&k| self.items[k].rank) else {
             return false;
         };
-        self.items.remove(k);
-        self.hidden += 1;
+        let item = self.items.remove(k);
+        self.parts[item.part].hidden += 1;
         true
     }
 }
 
-/// Раздел-резерв Rules упаковки: резерв с заголовком [`SECTION_RULES`]. Резерв не один: строка
-/// карты кода и с M8.7 — раздел действующего протокола ([`SECTION_PROTOCOL`], §5.2) тоже вне
-/// бюджета, поэтому «первый резерв» Rules уже не означает.
-fn rules_reserved_at(packed: &[Section]) -> Option<usize> {
+/// Раздел правил по заголовку раздела упаковки: индекс в [`RULE_SECTIONS`] (у правил проекта
+/// заголовок — со строкой [`PROJECT_RULES_NOTE`], [`project_rules_head`]); прочие — `None`.
+fn rule_section_of(title: Option<&str>) -> Option<usize> {
+    let t = title?;
+    RULE_SECTIONS
+        .iter()
+        .position(|s| t == *s || t.strip_prefix(s).is_some_and(|r| r.starts_with('\n')))
+}
+
+/// Разделы-резервы правил упаковки (M9.1, правила проекта §6.3): резервы с заголовком из
+/// [`RULE_SECTIONS`], по порядку. Резерв не один: строка карты кода и с M8.7 — раздел
+/// действующего протокола ([`SECTION_PROTOCOL`], §5.2) тоже вне бюджета, поэтому «первый
+/// резерв» правил не означает.
+fn rules_reserved_all(packed: &[Section]) -> Vec<usize> {
     packed
         .iter()
-        .position(|s| s.reserved && s.title.as_deref() == Some(SECTION_RULES))
+        .enumerate()
+        .filter(|(_, s)| s.reserved && rule_section_of(s.title.as_deref()).is_some())
+        .map(|(k, _)| k)
+        .collect()
+}
+
+/// Токены разделов-резервов правил вида `kind` ([`RULE_SECTIONS`]) — с заголовком, как их
+/// выводит упаковка (поля `rules_tokens` и `project_rules_tokens`, M6 §17 п. 3, §6.4).
+fn rules_reserved_tokens(packed: &[Section], kind: usize) -> usize {
+    rules_reserved_all(packed)
+        .into_iter()
+        .filter(|&ri| rule_section_of(packed[ri].title.as_deref()) == Some(kind))
+        .map(|ri| count_tokens(&reserved_text(std::slice::from_ref(&packed[ri]))))
+        .sum()
 }
 
 /// Текст L1 блока правила — строки под строкой правила.
@@ -885,27 +968,34 @@ fn l0_text(line: &str) -> &str {
 /// правила с конца приоритета ([`rule_order`]) L1 → строка L0 (сначала с заметным выигрышем
 /// [`RULE_L0_GAIN_X10`], затем любым), затем правила снимаются с конца — строка
 /// [`rules_hidden_line`] называет их число (вместе со снятыми раньше, `hidden`); строки о снятом
-/// пределом у раздела Rules нет: раздел каждый раз собирается заново.
+/// пределом у раздела Rules нет: раздел каждый раз собирается заново. С разделом правил проекта
+/// (M9.1, правила проекта §6.3) — так же по обоим разделам: «весь раздел вошёл» — все блоки
+/// обоих, правило с конца — по общему приоритету, снятое считает строка своего раздела.
 fn pack_rules_in_budget(
     packed: &mut [Section],
     picked: &mut [Vec<&Cand>],
     short: &HashMap<TargetRef, RuleShort>,
-    hidden: usize,
+    hidden: [usize; 2],
     cap: usize,
     limit: Option<OutputLimit>,
 ) -> (String, Vec<(usize, usize)>) {
     let fits = |t: &str| limit.is_none_or(|l| l.fits(t));
     let pack = |p: &[Section]| pack_sections(p, cap, &count_tokens, &fits);
-    let Some(ri) = packed
+    let ris: Vec<usize> = packed
         .iter()
-        .position(|s| s.title.as_deref() == Some(SECTION_RULES))
-    else {
+        .enumerate()
+        .filter(|(_, s)| rule_section_of(s.title.as_deref()).is_some())
+        .map(|(k, _)| k)
+        .collect();
+    if ris.is_empty() {
         return pack(packed);
-    };
-    let mut f = RulesFit::at(ri, packed, picked, short, hidden);
+    }
+    let mut f = RulesFit::at(&ris, packed, picked, short, hidden);
     loop {
         let r = pack(packed);
-        let whole = (0..packed[ri].blocks.len()).all(|bi| r.1.contains(&(ri, bi)));
+        let whole = ris
+            .iter()
+            .all(|&ri| (0..packed[ri].blocks.len()).all(|bi| r.1.contains(&(ri, bi))));
         if whole || !(f.degrade(short, RULE_L0_GAIN_X10) || f.degrade(short, 10) || f.drop_last()) {
             return r;
         }
@@ -922,12 +1012,14 @@ fn pack_rules_in_budget(
 /// прежде чем снять блок со стойкостью ≥ 2 (обязательные строки), строки L0 правил с конца
 /// приоритета сокращаются до пути `<путь> … n:<id>` ([`rule_bare_block`]);
 /// (3) правила (уже L0) снимаются с конца, а строка [`rules_hidden_line`] называет их число —
-/// ни одно правило не пропадает молча.
+/// ни одно правило не пропадает молча. Два раздела правил (M9.1, правила проекта §6.3) — шаги те
+/// же, «с конца приоритета» — по обоим сразу ([`joint_ranks`]), снятое — строкой своего раздела
+/// ([`project_rules_hidden_line`] у правил проекта).
 fn pack_limited(
     packed: &mut [Section],
     picked: &mut [Vec<&Cand>],
     short: &HashMap<TargetRef, RuleShort>,
-    hidden: usize,
+    hidden: [usize; 2],
     cap: usize,
     limit: Option<OutputLimit>,
 ) -> (String, Vec<(usize, usize)>) {
@@ -1926,116 +2018,70 @@ async fn digest(
     // Rules — текст каждой заметки (до `RULE_L1_TOKENS`); больше `rules_max` (`RULES_MAX` или
     // порог числа правил пользователя, [`UserFlags::rules_max`]) — первые по
     // приоритету ([`rule_order`]), остальные — строкой «не показано — правил: N»; вывод — по пути
-    let mut rules: Vec<Cand> = Vec::new();
-    let mut rules_short: HashMap<TargetRef, RuleShort> = HashMap::new();
-    let mut rules_hidden = 0usize;
-    let mut rules_cut = false;
+    // ([`rule_section`])
+    let mut rules = RulesPart::default();
     if let Some((i, space)) = personal_space(targets, SpaceKind::Rules) {
         let db = targets[i].db.clone();
         if let Some(r) = deadline.step(list_children(&db, space, None, 16)).await {
-            let mut notes: Vec<zam_store::Node> = r?
+            let notes: Vec<zam_store::Node> = r?
                 .into_iter()
                 .filter(|n| n.kind == NodeKind::Note)
                 .collect();
-            notes.sort_by(rule_order);
-            rules_hidden = notes.len().saturating_sub(rules_max);
-            notes.truncate(rules_max);
-            // место в приоритете — для урезания под предел вывода (сначала — последние)
-            let rank: HashMap<Id, usize> =
-                notes.iter().enumerate().map(|(k, n)| (n.id, k)).collect();
-            notes.sort_by(|a, b| a.path.cmp(&b.path));
-            for n in notes {
-                let Some(r) = deadline.step(node_content(&db, n.id, None)).await else {
-                    break;
-                };
-                let (rev, text) = match r {
-                    Ok(v) => v,
-                    // узел удалён между чтениями — без него
-                    Err(StoreError::NotFound) => continue,
-                    Err(e) => return Err(e.into()),
-                };
-                // тестовая задержка (частичный ответ по тайм-ауту): только с фичей test-hooks
-                #[cfg(feature = "test-hooks")]
-                if text.contains(TEST_SLOW_RULE_MARK)
-                    && deadline
-                        .step(tokio::time::sleep(Duration::from_millis(TEST_SLOW_RULE_MS)))
-                        .await
-                        .is_none()
-                {
-                    break;
-                }
-                let certainty = certainty_str(n.certainty);
-                let reference = format!("n:{}", n.id);
-                // строка правила — `<путь> [надёжность] n:<id>`: под заголовком `### Правила`
-                // метка подсказки и слово «правило» лишние, как у строки L0 (задача 8c)
-                let mut block = rule_head(&n.path, certainty.as_deref(), &reference);
-                // текст правила целиком до `RULE_L1_TOKENS` (решение контролёра по ревью 8a:
-                // оглавление с первыми фразами секций теряло вторую фразу правила); длиннее —
-                // с «…» и строкой [`RULES_SHORT_NOTE`]; секреты маскируются, как в чанках и L0;
-                // абзац — одной строкой, заголовок `# `, повторяющий путь, опущен (задача 8c)
-                let (summary, cut) = rule_l1(&text, &n.path);
-                let l1_tokens = zam_store::count_tokens(&summary).min(RULE_L1_TOKENS);
-                for line in summary.lines().filter(|l| !l.trim().is_empty()) {
-                    block.push_str("\n  ");
-                    block.push_str(line.trim_end());
-                }
-                rules_cut |= cut;
-                rules_short.insert(
-                    TargetRef {
-                        kind: TargetKind::Node,
-                        id: n.id,
-                    },
-                    RuleShort {
-                        rank: rank[&n.id],
-                        l0: rule_l0_block(&n),
-                        bare: rule_bare_block(&n),
-                        cut,
-                        l1_tokens,
-                    },
-                );
-                rules.push(Cand {
-                    target: i,
-                    tref: TargetRef {
-                        kind: TargetKind::Node,
-                        id: n.id,
-                    },
-                    rev,
-                    reference,
-                    kind: "note",
-                    title: n.path.clone(),
-                    certainty,
-                    reason: "rules",
-                    block,
-                    age_days: age_of(n.updated_at, n.verified_at.as_deref()),
-                });
-            }
-            // предел токенов раздела (аудит 2, B10): сумма L1 правил (мера статуса и порога
-            // `rules.warn_tokens`, каждое — не больше `RULE_L1_TOKENS`) — не больше `rules_tokens`
-            // = `max(RULES_MAX × RULE_L1_TOKENS, rules.warn_tokens)`
-            // ([`UserFlags::rules_tokens_max`]): 20 правил по умолчанию помещаются всегда, сверх
-            // предела снимаются правила с конца приоритета и считаются в «не показано — правил:
-            // N» — порог числа не раздувает контекст агента без порога токенов
-            let mut total: usize = rules
-                .iter()
-                .map(|c| rules_short.get(&c.tref).map_or(0, |s| s.l1_tokens))
-                .sum();
-            while total > rules_tokens {
-                let Some(k) = rules
-                    .iter()
-                    .enumerate()
-                    .max_by_key(|(_, c)| rules_short.get(&c.tref).map_or(0, |s| s.rank))
-                    .map(|(k, _)| k)
-                else {
-                    break;
-                };
-                let c = rules.remove(k);
-                let l1 = rules_short.remove(&c.tref).map_or(0, |s| s.l1_tokens);
-                total = total.saturating_sub(l1);
-                rules_hidden += 1;
-            }
+            rules = rule_section(
+                i,
+                &db,
+                notes,
+                rules_path,
+                "rules",
+                rules_max,
+                rules_tokens,
+                deadline,
+            )
+            .await?;
         }
     }
-    sections.push((Some(SECTION_RULES), rules));
+    // правила проекта (M9.1, правила проекта §6.2) — каталог `rules/` решения запроса (участнику
+    // — из базы владельца, §6.8), те же пределы пользователя отдельно от Rules; строка правила —
+    // путь без `rules/`. Без правил проекта раздела нет; сбой базы чужого решения — без него
+    let mut project: Option<RulesPart> = None;
+    if let Some((i, space)) = sol
+        && health.alive[i]
+    {
+        let db = targets[i].db.clone();
+        if let Some(r) = deadline
+            .step(zam_store::project_rule_notes(&db, space))
+            .await
+            && let Some(notes) = health.soft(i, r)?
+            && !notes.is_empty()
+        {
+            let part = rule_section(
+                i,
+                &db,
+                notes,
+                project_rule_path,
+                REASON_PROJECT_RULES,
+                rules_max,
+                rules_tokens,
+                deadline,
+            )
+            .await;
+            project = health.soft(i, part)?;
+        }
+    }
+    // урезание под предел канала — общее на оба раздела (ключ — узел), приоритет — общий
+    // ([`joint_ranks`], §6.3); без правил проекта — прежний
+    let (rules_hidden, rules_cut) = (rules.hidden, rules.cut);
+    let mut rules_short = rules.short;
+    sections.push((Some(SECTION_RULES), rules.cands));
+    let (project_rules_hidden, project_rules_cut) = match project {
+        Some(p) => {
+            rules_short.extend(p.short);
+            joint_ranks(&mut rules_short, rules.nodes.iter().chain(&p.nodes));
+            sections.push((Some(SECTION_PROJECT_RULES), p.cands));
+            (p.hidden, p.cut)
+        }
+        None => (0, false),
+    };
 
     // L1 решения — корневые узлы пространства решения с L0
     let mut overview: Vec<Cand> = Vec::new();
@@ -2048,9 +2094,13 @@ async fn digest(
             && let Some(nodes) = health.soft(i, r)?
         {
             // корневые заметки (точка входа: обзор, статус) — раньше папок, внутри — прежний
-            // порядок; срезанное пределом — строкой «ещё N корней» (M7.5 §8.9 п. 1)
-            let (notes, folders): (Vec<_>, Vec<_>) =
-                nodes.into_iter().partition(|n| n.kind != NodeKind::Folder);
+            // порядок; срезанное пределом — строкой «ещё N корней» (M7.5 §8.9 п. 1). Каталог
+            // правил проекта — свой раздел (M9.1, правила проекта §6.5): папки `rules` здесь нет,
+            // заметка с путём `rules` (не каталог) остаётся
+            let (notes, folders): (Vec<_>, Vec<_>) = nodes
+                .into_iter()
+                .filter(|n| !(n.kind == NodeKind::Folder && n.path == PROJECT_RULES_DIR))
+                .partition(|n| n.kind != NodeKind::Folder);
             roots_more = (notes.len() + folders.len()).saturating_sub(SOLUTION_ROOT_MAX);
             for n in notes.into_iter().chain(folders).take(SOLUTION_ROOT_MAX) {
                 let folder = n.kind == NodeKind::Folder;
@@ -2154,6 +2204,8 @@ async fn digest(
         rules_short,
         rules_hidden,
         rules_cut,
+        project_rules_hidden,
+        project_rules_cut,
         snapshot,
         handoff,
         roots_more,
@@ -2403,33 +2455,223 @@ async fn trap_cands(
         .collect())
 }
 
-/// L0 заметок Rules (пакет под задачу): `<путь> — <L0> [надёжность] n:<id>` — под заголовком
-/// `### Правила` без метки подсказки и слова «правило», как в дайджесте (ревью 8c, п. 13).
+/// Правила одного раздела (Rules или правила проекта; M9.1, правила проекта §6.2): подсказки по
+/// пути, урезание под предел канала, непоказанные (строка раздела) и признак обрезанного текста.
+#[derive(Default)]
+struct RulesPart {
+    cands: Vec<Cand>,
+    short: HashMap<TargetRef, RuleShort>,
+    hidden: usize,
+    cut: bool,
+    /// Узлы показанных правил — для общего приоритета двух разделов ([`joint_ranks`])
+    /// **[решение исполнителя M9.1]**: `rule_order` сравнивает узлы, а не подсказки.
+    nodes: Vec<zam_store::Node>,
+}
+
+/// Путь правила Rules в строке раздела — путь узла.
+fn rules_path(path: &str) -> &str {
+    path
+}
+
+/// Путь правила проекта в строке раздела — без `rules/` (§6.2, решение автора §16 п. 8).
+fn project_rule_path(path: &str) -> &str {
+    project_rule_rel(path).unwrap_or(path)
+}
+
+/// Раздел правил дайджеста и пакета восстановления (§6.2; прежний сбор Rules, M6 §8): заметки
+/// `notes` базы `db` цели `target` — по приоритету ([`rule_order`]) до `rules_max`, остальные —
+/// в `hidden`; вывод — по пути. Строка правила — `<путь> [надёжность] n:<id>` с путём `shown`
+/// (у правил проекта — без `rules/`) и текстом правила под ней ([`rule_l1`], маска секретов, до
+/// [`RULE_L1_TOKENS`], длиннее — с «…» и `cut`); сумма L1 — не больше `rules_tokens` (правила с
+/// конца приоритета снимаются в `hidden`). Сбой чтения — ошибка: личная база — ошибка запроса,
+/// база чужого решения — [`Health::soft`] у вызывающего **[решение исполнителя M9.1]**.
+#[allow(clippy::too_many_arguments)]
+async fn rule_section(
+    target: usize,
+    db: &zam_store::Db,
+    mut notes: Vec<zam_store::Node>,
+    shown: fn(&str) -> &str,
+    reason: &'static str,
+    rules_max: usize,
+    rules_tokens: usize,
+    deadline: &mut Deadline,
+) -> Result<RulesPart, StoreError> {
+    let mut part = RulesPart::default();
+    notes.sort_by(rule_order);
+    part.hidden = notes.len().saturating_sub(rules_max);
+    notes.truncate(rules_max);
+    // место в приоритете — для урезания под предел вывода (сначала — последние)
+    let rank: HashMap<Id, usize> = notes.iter().enumerate().map(|(k, n)| (n.id, k)).collect();
+    notes.sort_by(|a, b| a.path.cmp(&b.path));
+    for n in notes {
+        let Some(r) = deadline.step(node_content(db, n.id, None)).await else {
+            break;
+        };
+        let (rev, text) = match r {
+            Ok(v) => v,
+            // узел удалён между чтениями — без него
+            Err(StoreError::NotFound) => continue,
+            Err(e) => return Err(e),
+        };
+        // тестовая задержка (частичный ответ по тайм-ауту): только с фичей test-hooks
+        #[cfg(feature = "test-hooks")]
+        if text.contains(TEST_SLOW_RULE_MARK)
+            && deadline
+                .step(tokio::time::sleep(Duration::from_millis(TEST_SLOW_RULE_MS)))
+                .await
+                .is_none()
+        {
+            break;
+        }
+        let path = shown(&n.path);
+        let certainty = certainty_str(n.certainty);
+        let reference = format!("n:{}", n.id);
+        // строка правила — `<путь> [надёжность] n:<id>`: под заголовком раздела правил метка
+        // подсказки и слово «правило» лишние, как у строки L0 (задача 8c)
+        let mut block = rule_head(path, certainty.as_deref(), &reference);
+        // текст правила целиком до `RULE_L1_TOKENS` (решение контролёра по ревью 8a: оглавление
+        // с первыми фразами секций теряло вторую фразу правила); длиннее — с «…» и строкой
+        // [`RULES_SHORT_NOTE`]; секреты маскируются, как в чанках и L0; абзац — одной строкой,
+        // заголовок `# `, повторяющий путь, опущен (задача 8c)
+        let (summary, cut) = rule_l1(&text, path);
+        let l1_tokens = zam_store::count_tokens(&summary).min(RULE_L1_TOKENS);
+        for line in summary.lines().filter(|l| !l.trim().is_empty()) {
+            block.push_str("\n  ");
+            block.push_str(line.trim_end());
+        }
+        part.cut |= cut;
+        let tref = TargetRef {
+            kind: TargetKind::Node,
+            id: n.id,
+        };
+        part.short.insert(
+            tref,
+            RuleShort {
+                rank: rank[&n.id],
+                l0: rule_l0_block(&n, path),
+                bare: rule_bare_block(&n, path),
+                cut,
+                l1_tokens,
+            },
+        );
+        part.cands.push(Cand {
+            target,
+            tref,
+            rev,
+            reference,
+            kind: "note",
+            title: n.path.clone(),
+            certainty,
+            reason,
+            block,
+            age_days: age_of(n.updated_at, n.verified_at.as_deref()),
+        });
+        part.nodes.push(n);
+    }
+    // предел токенов раздела (аудит 2, B10): сумма L1 правил (мера статуса и порога
+    // `rules.warn_tokens`, каждое — не больше `RULE_L1_TOKENS`) — не больше `rules_tokens`
+    // = `max(RULES_MAX × RULE_L1_TOKENS, rules.warn_tokens)` ([`UserFlags::rules_tokens_max`]):
+    // 20 правил по умолчанию помещаются всегда, сверх предела снимаются правила с конца
+    // приоритета и считаются в «не показано — правил: N» — порог числа не раздувает контекст
+    // агента без порога токенов
+    let mut total: usize = part
+        .cands
+        .iter()
+        .map(|c| part.short.get(&c.tref).map_or(0, |s| s.l1_tokens))
+        .sum();
+    while total > rules_tokens {
+        let Some(k) = part
+            .cands
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, c)| part.short.get(&c.tref).map_or(0, |s| s.rank))
+            .map(|(k, _)| k)
+        else {
+            break;
+        };
+        let c = part.cands.remove(k);
+        let l1 = part.short.remove(&c.tref).map_or(0, |s| s.l1_tokens);
+        part.nodes.retain(|n| n.id != c.tref.id);
+        total = total.saturating_sub(l1);
+        part.hidden += 1;
+    }
+    Ok(part)
+}
+
+/// Общий приоритет двух разделов правил (M9.1, правила проекта §6.3, решение автора §16 п. 3):
+/// `RuleShort.rank` — место правила в [`rule_order`] по объединению показанных правил обоих
+/// разделов (`axiom` проекта важнее `hypothesis` общего). Отбор до `rules_max` и предел токенов
+/// раздела уже сделаны — каждый по своему порядку; ранг нужен урезанию под предел канала.
+fn joint_ranks<'n>(
+    short: &mut HashMap<TargetRef, RuleShort>,
+    nodes: impl IntoIterator<Item = &'n zam_store::Node>,
+) {
+    let mut all: Vec<&zam_store::Node> = nodes.into_iter().collect();
+    all.sort_by(|a, b| rule_order(a, b));
+    for (k, n) in all.into_iter().enumerate() {
+        let tref = TargetRef {
+            kind: TargetKind::Node,
+            id: n.id,
+        };
+        if let Some(s) = short.get_mut(&tref) {
+            s.rank = k;
+        }
+    }
+}
+
+/// L0 правил (пакет под задачу): `<путь> — <L0> [надёжность] n:<id>` — под заголовком раздела
+/// правил без метки подсказки и слова «правило», как в дайджесте (ревью 8c, п. 13). `project` —
+/// правила проекта решения запроса (M9.1, правила проекта §6.6: каталог `rules/`, у участника —
+/// база владельца, путь без `rules/`, `reason: project_rules`), иначе — Rules.
 async fn rules_l0(
     health: &mut Health<'_>,
     deadline: &mut Deadline,
     rules_max: usize,
+    project: bool,
 ) -> Result<Vec<Cand>, ApiError> {
     let targets = health.targets();
-    let Some((i, space)) = personal_space(targets, SpaceKind::Rules) else {
-        return Ok(Vec::new());
+    let (shown, reason): (fn(&str) -> &str, &'static str) = if project {
+        (project_rule_path, REASON_PROJECT_RULES)
+    } else {
+        (rules_path, "rules")
     };
-    let db = targets[i].db.clone();
-    let Some(r) = deadline.step(list_children(&db, space, None, 16)).await else {
-        return Ok(Vec::new());
+    let (i, mut notes): (usize, Vec<zam_store::Node>) = if project {
+        let Some((i, space)) = solution_space(targets).filter(|&(i, _)| health.alive[i]) else {
+            return Ok(Vec::new());
+        };
+        let db = targets[i].db.clone();
+        let Some(r) = deadline
+            .step(zam_store::project_rule_notes(&db, space))
+            .await
+        else {
+            return Ok(Vec::new());
+        };
+        match health.soft(i, r)? {
+            Some(notes) => (i, notes),
+            None => return Ok(Vec::new()),
+        }
+    } else {
+        let Some((i, space)) = personal_space(targets, SpaceKind::Rules) else {
+            return Ok(Vec::new());
+        };
+        let db = targets[i].db.clone();
+        let Some(r) = deadline.step(list_children(&db, space, None, 16)).await else {
+            return Ok(Vec::new());
+        };
+        let notes = r?
+            .into_iter()
+            .filter(|n| n.kind == NodeKind::Note)
+            .collect();
+        (i, notes)
     };
     // отбор — по тому же приоритету, что в дайджесте ([`rule_order`], аудит 2, B11): при
     // переполнении бриф не теряет правило, которое дайджест показывает
-    let mut notes: Vec<zam_store::Node> = r?
-        .into_iter()
-        .filter(|n| n.kind == NodeKind::Note)
-        .collect();
     notes.sort_by(rule_order);
     notes.truncate(rules_max);
     Ok(notes
         .into_iter()
         .map(|n| {
-            let mut title = n.path.clone();
+            let mut title = shown(&n.path).to_string();
             if let Some(l0) = n.l0.as_deref().map(one_line).filter(|s| !s.is_empty()) {
                 title.push_str(" — ");
                 title.push_str(&zam_markdown::mask_text(&l0));
@@ -2448,7 +2690,7 @@ async fn rules_l0(
                 kind: "note",
                 title: n.path.clone(),
                 certainty,
-                reason: "rules",
+                reason,
                 block,
                 age_days: age_of(n.updated_at, n.verified_at.as_deref()),
             }
@@ -2480,7 +2722,12 @@ async fn brief(
     let mut sections: Vec<(Option<&'static str>, Vec<Cand>)> = Vec::new();
     sections.push((
         Some(SECTION_RULES),
-        rules_l0(health, deadline, rules_max).await?,
+        rules_l0(health, deadline, rules_max, false).await?,
+    ));
+    // правила проекта — сразу за Rules, строками L0 в бюджете пакета (M9.1, правила проекта §6.6)
+    sections.push((
+        Some(SECTION_PROJECT_RULES),
+        rules_l0(health, deadline, rules_max, true).await?,
     ));
     let Some(task) = task else {
         // ловушки мини-дайджеста — то же правило под его [`BRIEF_ENTRIES_MAX`] мест
@@ -2943,13 +3190,19 @@ struct Lines {
     /// пределом канала не снимается (повторное ревью 8a, 2а).
     code_line: Option<String>,
     code_map: Vec<String>,
-    /// Правила раздела: место в приоритете ([`rule_order`]) и строка L0 — для урезания под
-    /// предел вывода канала ([`fit_rules`]).
+    /// Правила разделов правил (Rules и правила проекта — общее, ключ — узел): место в приоритете
+    /// ([`rule_order`], при двух разделах — общее, [`joint_ranks`]) и строка L0 — для урезания
+    /// под предел вывода канала ([`RulesFit`]).
     rules_short: HashMap<TargetRef, RuleShort>,
     /// Правил сверх `RULES_MAX` (строка [`rules_hidden_line`]).
     rules_hidden: usize,
     /// Текст хоть одного правила обрезан до [`RULE_L1_TOKENS`] (строка [`RULES_SHORT_NOTE`]).
     rules_cut: bool,
+    /// Правил проекта сверх `rules_max` и предела токенов раздела (строка
+    /// [`project_rules_hidden_line`]; M9.1, правила проекта §6.2).
+    project_rules_hidden: usize,
+    /// Текст хоть одного правила проекта обрезан (строка [`RULES_SHORT_NOTE`] в его разделе).
+    project_rules_cut: bool,
     /// «Последнее известное состояние» — снимок сессии (M6 §8а, [`super::snapshot`]).
     snapshot: Option<super::snapshot::Shown>,
     /// «Прошлая работа» — передача дел (M8.5 §3 п. 1, [`handoff`]): сразу за задачами.
@@ -3124,9 +3377,10 @@ fn rule_order(a: &zam_store::Node, b: &zam_store::Node) -> std::cmp::Ordering {
 
 /// Строка L0 правила под пределом канала: `<путь> — <первая фраза L0> [<cert>] n:<id>` (под
 /// заголовком `### Правила` метка `ZeroAIMemory:` и слово «правило» лишние — экономия канала);
-/// фраза — до [`RULE_L0_TOKENS`], длиннее — с «…».
-fn rule_l0_block(n: &zam_store::Node) -> String {
-    let mut title = n.path.clone();
+/// фраза — до [`RULE_L0_TOKENS`], длиннее — с «…». `path` — путь правила в строке (у правила
+/// проекта — без `rules/`, M9.1, правила проекта §6.2).
+fn rule_l0_block(n: &zam_store::Node, path: &str) -> String {
+    let mut title = path.to_string();
     if let Some(l0) = n.l0.as_deref().map(one_line).filter(|s| !s.is_empty()) {
         let l0 = zam_markdown::mask_text(&l0);
         let l0 = rule_l0_phrase(&l0, zam_store::budget_cap(RULE_L0_TOKENS));
@@ -3149,12 +3403,13 @@ fn rule_l0_block(n: &zam_store::Node) -> String {
 }
 
 /// Строка правила без фразы — `<путь> … [<cert>] n:<id>` (шаг (1″) [`pack_limited`]: место под
-/// обязательные строки; «…» — текст правила опущен, полностью — `memory_read n:<id>`).
-fn rule_bare_block(n: &zam_store::Node) -> String {
+/// обязательные строки; «…» — текст правила опущен, полностью — `memory_read n:<id>`). `path` —
+/// путь правила в строке, как у [`rule_l0_block`].
+fn rule_bare_block(n: &zam_store::Node, path: &str) -> String {
     let certainty = certainty_str(n.certainty);
     hint_line(
         "",
-        &format!("{} …", n.path),
+        &format!("{path} …"),
         &[certainty.as_deref().unwrap_or_default()],
         &format!("n:{}", n.id),
     )
@@ -3207,9 +3462,26 @@ const RULES_SHORT_NOTE: &str =
 /// Событие `session_tokens` резерва Rules дайджеста и пакета восстановления (M6 §8).
 pub const RULES_TOKEN_EVENT: &str = "rules";
 
+/// Событие `session_tokens` резерва `### Правила проекта` дайджеста и пакета восстановления
+/// (M9.1, правила проекта §6.4, решение автора §16 п. 4): подпись события — одна на сервер,
+/// страницу «Сессии» и `zam sessions tokens`.
+pub const PROJECT_RULES_TOKEN_EVENT: &str = "project_rules";
+
 /// Строка о правилах, что не показаны (сверх `RULES_MAX` или не вошли в предел вывода).
 fn rules_hidden_line(n: usize) -> String {
     format!("ZeroAIMemory: не показано — правил: {n} (memory_tree Rules)")
+}
+
+/// Строка о правилах проекта, что не показаны (сверх `rules_max`, предела токенов раздела или
+/// предела вывода; M9.1, правила проекта §6.2).
+fn project_rules_hidden_line(n: usize) -> String {
+    format!("ZeroAIMemory: не показано — правил проекта: {n} (memory_tree solution:/rules)")
+}
+
+/// Заголовок раздела правил проекта со строкой [`PROJECT_RULES_NOTE`] — выводится вместе с ним
+/// (§6.1).
+fn project_rules_head() -> String {
+    format!("{SECTION_PROJECT_RULES}\n{PROJECT_RULES_NOTE}")
 }
 
 /// Заголовок раздела корней решения дайджеста и пакета восстановления.
@@ -4056,9 +4328,10 @@ fn section_limit(
     entries: usize,
     rules_max: usize,
 ) -> usize {
+    // правила проекта — свой предел `rules_max`, как у Rules (M9.1, правила проекта §6.6)
     if event == Event::Brief {
         return match title {
-            Some(SECTION_RULES) => rules_max,
+            Some(SECTION_RULES | SECTION_PROJECT_RULES) => rules_max,
             Some(SECTION_TERMS) => BRIEF_TERMS_MAX,
             _ => BRIEF_ENTRIES_MAX,
         };
@@ -4068,7 +4341,7 @@ fn section_limit(
         return usize::MAX;
     }
     match title {
-        Some(SECTION_RULES) => rules_max,
+        Some(SECTION_RULES | SECTION_PROJECT_RULES) => rules_max,
         Some(SECTION_ENVIRONMENT) => ENVIRONMENT_MAX,
         Some(SECTION_SOLUTION) => SOLUTION_ROOT_MAX,
         Some(_) => entries,
@@ -4096,8 +4369,10 @@ fn section_limit(
 /// заголовком [`SECTION_TASKS`]: упаковка его не повторяет, а если строки задач не вошли или их
 /// нет, заголовок выводится у неё (M6.6 §4.2); за ней — строка плана из идей. Раздел пакета
 /// `idea_review` — со строкой шагов разбора [`IDEA_REVIEW_STEPS`] в заголовке.
-/// `rules_reserved` — раздел Rules — резерв сверх бюджета (дайджест и пакет восстановления,
-/// M6 §8; у `brief` — L0 Rules в бюджете).
+/// `rules_reserved` — разделы правил ([`RULE_SECTIONS`]) — резерв сверх бюджета (дайджест и пакет
+/// восстановления, M6 §8; у `brief` — L0 правил в бюджете). Раздел правил проекта — со строкой
+/// [`PROJECT_RULES_NOTE`] в заголовке, строки после правил — за последним из разделов правил
+/// (M9.1, правила проекта §6.1); без раздела правил проекта — за `### Правила`, как прежде.
 fn arrange<'c>(
     recovery: bool,
     rules_reserved: bool,
@@ -4118,6 +4393,8 @@ fn arrange<'c>(
         code_map,
         rules_hidden,
         rules_cut,
+        project_rules_hidden,
+        project_rules_cut,
         snapshot,
         handoff,
         roots_more,
@@ -4137,7 +4414,11 @@ fn arrange<'c>(
         out.line(None, notices.take().unwrap_or_default(), KEEP_MANDATORY);
         out.protocol(&mut protocol);
     }
-    for (title, cands) in chosen {
+    // строки после правил — за последним из разделов правил (M9.1, правила проекта §6.1)
+    let last_rules = chosen
+        .iter()
+        .rposition(|(t, _)| t.is_some_and(|t| RULE_SECTIONS.contains(&t)));
+    for (k, (title, cands)) in chosen.into_iter().enumerate() {
         if recovery
             && notices.is_some()
             && !matches!(
@@ -4155,15 +4436,16 @@ fn arrange<'c>(
             out.line(Some(SECTION_TASKS), l, KEEP_MANDATORY);
             out.omit_last(OMIT_STALE_TASKS);
         }
-        // пакет разбора идей: строка шагов — под заголовком, выводится вместе с ним
+        // пакет разбора идей и правила проекта: строка — под заголовком, выводится вместе с ним
         let head = match title {
             Some(SECTION_IDEAS_REVIEW) => {
                 Some(format!("{SECTION_IDEAS_REVIEW}\n{IDEA_REVIEW_STEPS}"))
             }
+            Some(SECTION_PROJECT_RULES) => Some(project_rules_head()),
             t => t.map(str::to_string),
         };
         let mut sec = Section::new(head, cands.iter().map(|c| c.block.clone()).collect());
-        sec.reserved = rules_reserved && title == Some(SECTION_RULES);
+        sec.reserved = rules_reserved && title.is_some_and(|t| RULE_SECTIONS.contains(&t));
         sec.keep = keep_of(title);
         sec.omit = omit_of(title);
         if title == Some(SECTION_TRAPS_DIGEST) {
@@ -4176,6 +4458,13 @@ fn arrange<'c>(
         }
         if title == Some(SECTION_RULES) && rules_hidden > 0 {
             sec.blocks.push(rules_hidden_line(rules_hidden));
+        }
+        if title == Some(SECTION_PROJECT_RULES) && project_rules_cut && !cands.is_empty() {
+            sec.blocks.push(RULES_SHORT_NOTE.to_string());
+        }
+        if title == Some(SECTION_PROJECT_RULES) && project_rules_hidden > 0 {
+            sec.blocks
+                .push(project_rules_hidden_line(project_rules_hidden));
         }
         // корни сверх предела — строкой в конце раздела, в его бюджете (M7.5 §8.9 п. 1)
         if title == Some(SECTION_SOLUTION) && roots_more > 0 && !cands.is_empty() {
@@ -4259,7 +4548,7 @@ fn arrange<'c>(
                 out.omit_last(OMIT_SNAPSHOT);
             }
         }
-        if title == Some(SECTION_RULES) {
+        if Some(k) == last_rules {
             // строки словаря и проверенных команд — по разделу на строку: свой адрес снятого
             for (l, omit) in &after_rules {
                 out.line(None, vec![l.clone()], KEEP_POINTERS);
@@ -5051,13 +5340,14 @@ pub(crate) async fn recall_with(
         .filter(|c| health.alive[c.target])
         .filter(|c| dup.insert(c.tref))
         .collect();
-    // Rules дайджеста и пакета восстановления — резерв сверх бюджета (M6 §8); с
-    // `rules_in_budget` — в бюджете (M7.6 §9.3 п. 2)
+    // Rules и правила проекта дайджеста и пакета восстановления — резерв сверх бюджета (M6 §8;
+    // M9.1, правила проекта §6.3); с `rules_in_budget` — в бюджете (M7.6 §9.3 п. 2)
     let rules_in_budget = req.rules_in_budget == Some(true);
     let rules_reserved =
         matches!(req.event, Event::SessionStart | Event::Recovery) && !rules_in_budget;
     let rules_short = std::mem::take(&mut lines.rules_short);
-    let rules_hidden = lines.rules_hidden;
+    // непоказанные — по разделам [`RULE_SECTIONS`]
+    let rules_hidden = [lines.rules_hidden, lines.project_rules_hidden];
     // пакет разбора идей: длина очереди и собранные идеи — для строки «показано k из N»
     let review_total = lines.ideas_queue;
     let review_picked = if req.event == Event::IdeaReview {
@@ -5123,9 +5413,9 @@ pub(crate) async fn recall_with(
         }
         None => text,
     };
-    let rules_tokens = rules_reserved_at(&packed).map_or(0, |ri| {
-        count_tokens(&reserved_text(std::slice::from_ref(&packed[ri])))
-    });
+    // размеры резервов: `### Правила` и `### Правила проекта` — каждый своим полем (§6.4)
+    let rules_tokens = rules_reserved_tokens(&packed, 0);
+    let project_rules_tokens = rules_reserved_tokens(&packed, 1);
     let shown_now: Vec<&Cand> = taken
         .iter()
         .filter_map(|&(si, bi)| picked.get(si).and_then(|p| p.get(bi)).copied())
@@ -5154,10 +5444,12 @@ pub(crate) async fn recall_with(
     // нет, модель не ответила — подсказки и строка «недоступен»
     let mut shown_now = shown_now;
     let mut rules_tokens = rules_tokens;
+    let mut project_rules_tokens = project_rules_tokens;
     if let Some(brief) = deep_out.as_ref().and_then(|d| d.text.as_ref()) {
         text = brief.clone();
         shown_now = deep_out.iter().flat_map(|d| d.cands.iter()).collect();
         rules_tokens = 0;
+        project_rules_tokens = 0;
         // срок обычного сбора к справке не относится
         deadline.expired = false;
     } else if let Some(line) = &down_line {
@@ -5168,11 +5460,16 @@ pub(crate) async fn recall_with(
         };
     }
     // контрольная группа (M6 §12): ничего не выдано — ни текста, ни отметок показа
-    let (text, rules_tokens, shown_now) = if holdout {
-        (String::new(), 0, Vec::new())
+    let (text, rules_tokens, project_rules_tokens, shown_now) = if holdout {
+        (String::new(), 0, 0, Vec::new())
     } else {
-        (text, rules_tokens, shown_now)
+        (text, rules_tokens, project_rules_tokens, shown_now)
     };
+    // резервы — доли итогового текста (§6.4): точный токенизатор не аддитивен, счёт склейки
+    // разделов бывает меньше суммы счётов частей; поле ответа и событие учёта — одно число
+    let all_tokens = count_tokens(&text);
+    let rules_tokens = rules_tokens.min(all_tokens);
+    let project_rules_tokens = project_rules_tokens.min(all_tokens - rules_tokens);
     let collect_ms = ms(t0);
 
     // показ по факту доставки (M8.10 §4.2): отметки — токеном `defer_seen`, а не при выдаче; без
@@ -5186,8 +5483,9 @@ pub(crate) async fn recall_with(
     } else if rt < total_deadline {
         // выданное сессии по событию (§9.5): пустой ответ — не выдача; вызов из MCP учитывает
         // сам инструмент событием `mcp` (M6 §7.1) — без двойного счёта
-        // Rules — отдельной строкой учёта `rules` (M6 §8, §17 п. 3), событие — без резерва Rules:
-        // строки складываются без двойного счёта
+        // Rules — отдельной строкой учёта `rules` (M6 §8, §17 п. 3), правила проекта — строкой
+        // `project_rules` (M9.1, правила проекта §6.4), событие — без обоих резервов: строки
+        // складываются без двойного счёта
         let mut tokens: Vec<TokenCount> = Vec::new();
         if holdout {
             // учёт контрольной группы: вызов события, выдано 0
@@ -5198,12 +5496,13 @@ pub(crate) async fn recall_with(
                 reread_calls: 0,
             });
         } else if !text.is_empty() && origin.is_none() {
-            let all = count_tokens(&text) as u64;
-            let rules = (rules_tokens as u64).min(all);
+            let all = all_tokens as u64;
+            let rules = rules_tokens as u64;
+            let project_rules = project_rules_tokens as u64;
             tokens.push(TokenCount {
                 event: token_event(req.event, recovery).into(),
                 calls: 1,
-                tokens: all - rules,
+                tokens: all - rules - project_rules,
                 reread_calls: 0,
             });
             if rules > 0 {
@@ -5211,6 +5510,14 @@ pub(crate) async fn recall_with(
                     event: RULES_TOKEN_EVENT.into(),
                     calls: 1,
                     tokens: rules,
+                    reread_calls: 0,
+                });
+            }
+            if project_rules > 0 {
+                tokens.push(TokenCount {
+                    event: PROJECT_RULES_TOKEN_EVENT.into(),
+                    calls: 1,
+                    tokens: project_rules,
                     reread_calls: 0,
                 });
             }
@@ -5304,8 +5611,9 @@ pub(crate) async fn recall_with(
     let mut out = json!({
         "text": text,
         "items": items,
-        "tokens": count_tokens(&text),
+        "tokens": all_tokens,
         "rules_tokens": rules_tokens,
+        "project_rules_tokens": project_rules_tokens,
         "timings": {
             "collect_ms": collect_ms,
             "record_ms": record_ms,
@@ -5325,6 +5633,16 @@ pub(crate) async fn recall_with(
         out["hooks"] = hooks.to_json();
         // M8.4 §3: препроцессинг пользователя для хука `prompt` (кэш `hooks.json`)
         out["hooks"]["preprocess"] = deep::hooks_json(&st, user, &flags).await;
+        // M9.1 §5.1, §6.1: режимы проекта посредника памяти — в регистрацию сессии (решение тела
+        // проверено выше); сбой чтения — поля нет
+        if let Some(g) = req
+            .solution
+            .as_deref()
+            .and_then(|g| g.trim().parse::<zam_core::SolutionGuid>().ok())
+            && let Some(v) = super::proxy_settings::hooks_json(&st, user, &g).await
+        {
+            out["hooks"]["proxy"] = v;
+        }
         // режим идей владельца базы решения (M7.6 §9.3 п. 6): уже прочитан — тот же, иначе
         // одним чтением (своё решение — без чтения)
         let mode = if ideas_on || plan_on {
@@ -5660,6 +5978,248 @@ mod tests {
         let (t, _) = rule_l1(&format!("Ключ {key}\nне хранить.\n"), "security/keys");
         assert!(!t.contains(&key) && !t.contains('\n'), "{t}");
         assert!(t.ends_with("не хранить."), "{t}");
+    }
+
+    /// Заметка-правило для тестов урезания: путь, надёжность, время создания (секунды).
+    fn rule_node(path: &str, certainty: Option<Certainty>, created: i64) -> zam_store::Node {
+        let ts = jiff::Timestamp::from_second(created).unwrap();
+        zam_store::Node {
+            id: Id::new(),
+            space_id: Id::new(),
+            parent_id: None,
+            kind: NodeKind::Note,
+            name: path.rsplit('/').next().unwrap_or(path).to_string(),
+            path: path.to_string(),
+            current_rev: 1,
+            content_hash: None,
+            frontmatter: None,
+            l0: Some("Первая фраза правила. Вторая фраза.".into()),
+            l0_source: None,
+            index_state: "indexed".into(),
+            created_at: ts,
+            updated_at: ts,
+            deleted_at: None,
+            has_children: false,
+            certainty,
+            verified_at: None,
+        }
+    }
+
+    fn node_ref(n: &zam_store::Node) -> TargetRef {
+        TargetRef {
+            kind: TargetKind::Node,
+            id: n.id,
+        }
+    }
+
+    /// Подсказка раздела правил: строка `<путь> [надёжность] n:<id>` и длинный текст под ней.
+    fn rule_cand(n: &zam_store::Node, path: &str, reason: &'static str) -> Cand {
+        let certainty = certainty_str(n.certainty);
+        let reference = format!("n:{}", n.id);
+        let mut block = rule_head(path, certainty.as_deref(), &reference);
+        block.push_str("\n  ");
+        block.push_str(&"Текст правила с подробностями и примерами. ".repeat(6));
+        Cand {
+            target: 0,
+            tref: node_ref(n),
+            rev: 1,
+            reference,
+            kind: "note",
+            title: n.path.clone(),
+            certainty,
+            reason,
+            block,
+            age_days: None,
+        }
+    }
+
+    /// M9.1, правила проекта §6.1: строки после правил (словарь, строка и мини-карта кода) — за
+    /// последним из разделов правил: с разделом правил проекта — за ним, без него — за
+    /// `### Правила`, как прежде; пустой раздел правил проекта текста не меняет. Раздел правил
+    /// проекта — резерв со строкой пояснения в заголовке и своей строкой о непоказанных.
+    #[test]
+    fn arrange_after_rules_lines_follow_last_rules_section() {
+        let r = cand("правило");
+        let pr = cand("правило проекта");
+        let lines = |hidden: usize| Lines {
+            after_rules: vec![("Словарь: 3 термина".to_string(), OMIT_GLOSSARY)],
+            code_line: Some("Карта кода: 3 символа".into()),
+            code_map: vec!["sym::a".into()],
+            project_rules_hidden: hidden,
+            ..Lines::default()
+        };
+        let head = project_rules_head();
+        let titles =
+            |p: &[Section]| -> Vec<Option<String>> { p.iter().map(|s| s.title.clone()).collect() };
+        let text = |p: &[Section]| pack_sections(p, 10_000, &count_tokens, &|_| true).0;
+        // с разделом правил проекта: строки после правил — за ним
+        let chosen = vec![
+            (Some(SECTION_RULES), vec![&r]),
+            (Some(SECTION_PROJECT_RULES), vec![&pr]),
+            (Some(SECTION_SOLUTION), Vec::new()),
+        ];
+        let (packed, picked) = arrange(false, true, lines(2), Vec::new(), chosen);
+        assert_eq!(packed.len(), picked.len());
+        assert_eq!(
+            titles(&packed),
+            [
+                None,
+                Some(SECTION_RULES.to_string()),
+                Some(head.clone()),
+                None,
+                None,
+                Some(SECTION_CODE_MAP.to_string()),
+                Some(SECTION_SOLUTION.to_string()),
+            ]
+        );
+        let reserved: Vec<bool> = packed.iter().map(|s| s.reserved).collect();
+        assert_eq!(reserved, [false, true, true, false, true, false, false]);
+        assert_eq!(
+            packed[2].blocks,
+            [pr.block.clone(), project_rules_hidden_line(2)]
+        );
+        let t = text(&packed);
+        let at = |s: &str| t.find(s).unwrap_or_else(|| panic!("{s}: {t}"));
+        assert!(
+            at(&format!("{SECTION_PROJECT_RULES}\n{PROJECT_RULES_NOTE}\n"))
+                > at("ZeroAIMemory: правило\n")
+        );
+        assert!(at("Словарь: 3 термина") > at("ZeroAIMemory: не показано — правил проекта: 2"));
+        assert!(at("Карта кода: 3 символа") > at("Словарь: 3 термина"));
+        assert!(at("sym::a") > at("Карта кода: 3 символа"));
+        // без раздела правил проекта — как прежде: строки после правил — за `### Правила`
+        let chosen = vec![
+            (Some(SECTION_RULES), vec![&r]),
+            (Some(SECTION_SOLUTION), Vec::new()),
+        ];
+        let (old, _) = arrange(false, true, lines(0), Vec::new(), chosen);
+        assert_eq!(
+            titles(&old),
+            [
+                None,
+                Some(SECTION_RULES.to_string()),
+                None,
+                None,
+                Some(SECTION_CODE_MAP.to_string()),
+                Some(SECTION_SOLUTION.to_string()),
+            ]
+        );
+        let old_text = text(&old);
+        assert!(!old_text.contains(SECTION_PROJECT_RULES), "{old_text}");
+        assert!(
+            old_text.find("Словарь").unwrap() > old_text.find("ZeroAIMemory: правило").unwrap()
+        );
+        // пустой раздел правил проекта (пакет `brief` без правил проекта) текста не меняет
+        let chosen = vec![
+            (Some(SECTION_RULES), vec![&r]),
+            (Some(SECTION_PROJECT_RULES), Vec::new()),
+            (Some(SECTION_SOLUTION), Vec::new()),
+        ];
+        let (empty, _) = arrange(false, true, lines(0), Vec::new(), chosen);
+        assert_eq!(text(&empty), old_text);
+    }
+
+    /// M9.1, правила проекта §6.3 (решение автора §16 п. 3): приоритет двух разделов — общий
+    /// ([`joint_ranks`]): `axiom` правила проекта, созданного позже, урезается и снимается после
+    /// `hypothesis` общего правила, хотя каждое — первое в своём разделе; снятое считает строка
+    /// своего раздела.
+    #[test]
+    fn rules_fit_joint_order() {
+        let general = rule_node("стиль", Some(Certainty::Hypothesis), 1_000);
+        let project = rule_node("rules/слои", Some(Certainty::Axiom), 2_000);
+        let rc = rule_cand(&general, "стиль", "rules");
+        let pc = rule_cand(&project, "слои", REASON_PROJECT_RULES);
+        let mut short: HashMap<TargetRef, RuleShort> = HashMap::new();
+        for (n, path) in [(&general, "стиль"), (&project, "слои")] {
+            // ранг внутри своего раздела — первый у каждого
+            short.insert(
+                node_ref(n),
+                RuleShort {
+                    rank: 0,
+                    l0: rule_l0_block(n, path),
+                    bare: rule_bare_block(n, path),
+                    cut: false,
+                    l1_tokens: 60,
+                },
+            );
+        }
+        joint_ranks(&mut short, [&general, &project]);
+        assert_eq!(short[&node_ref(&project)].rank, 0);
+        assert_eq!(short[&node_ref(&general)].rank, 1);
+        // строка правила проекта — путь без `rules/`
+        assert!(
+            short[&node_ref(&project)]
+                .bare
+                .starts_with("слои … [ax] n:")
+        );
+        let chosen = vec![
+            (Some(SECTION_RULES), vec![&rc]),
+            (Some(SECTION_PROJECT_RULES), vec![&pc]),
+        ];
+        let (mut packed, mut picked) = arrange(false, true, Lines::default(), Vec::new(), chosen);
+        let ri = packed
+            .iter()
+            .position(|s| s.title.as_deref() == Some(SECTION_RULES))
+            .unwrap();
+        let pi = packed
+            .iter()
+            .position(|s| rule_section_of(s.title.as_deref()) == Some(1))
+            .unwrap();
+        assert_eq!(rules_reserved_all(&packed), [ri, pi]);
+        let mut fit = RulesFit::of(&packed, &picked, &short, [0, 0]).expect("разделы правил");
+        assert_eq!(fit.parts.len(), 2);
+        // сокращение до пути — сначала у общего правила (конец общего приоритета)
+        assert!(fit.strip(&short));
+        fit.apply(&mut packed, &mut picked);
+        assert_eq!(packed[ri].blocks[0], short[&node_ref(&general)].bare);
+        assert_eq!(packed[ri].blocks[1], RULES_SHORT_NOTE);
+        assert_eq!(packed[pi].blocks, std::slice::from_ref(&pc.block));
+        // снятие — тоже сначала общее правило: строка о непоказанных — в его разделе
+        assert!(fit.drop_last());
+        fit.apply(&mut packed, &mut picked);
+        assert_eq!(packed[ri].blocks, [rules_hidden_line(1)]);
+        assert!(picked[ri].is_empty());
+        assert_eq!(packed[pi].blocks, std::slice::from_ref(&pc.block));
+        assert_eq!(picked[pi].len(), 1);
+        // затем — правило проекта, строкой своего раздела
+        assert!(fit.drop_last());
+        fit.apply(&mut packed, &mut picked);
+        assert_eq!(packed[pi].blocks, [project_rules_hidden_line(1)]);
+        assert!(picked[pi].is_empty());
+        assert!(!fit.drop_last());
+    }
+
+    /// M9.1, правила проекта §6.1, §6.2, §6.4: строки и подписи раздела правил проекта.
+    #[test]
+    fn project_rules_hidden_line_text() {
+        assert_eq!(
+            project_rules_hidden_line(2),
+            "ZeroAIMemory: не показано — правил проекта: 2 (memory_tree solution:/rules)"
+        );
+        assert_eq!(
+            rules_hidden_line(2),
+            "ZeroAIMemory: не показано — правил: 2 (memory_tree Rules)"
+        );
+        assert_eq!(SECTION_PROJECT_RULES, "### Правила проекта");
+        assert_eq!(
+            PROJECT_RULES_NOTE,
+            "Уточняют общие правила; при противоречии действует правило проекта."
+        );
+        assert_eq!(
+            project_rules_head(),
+            "### Правила проекта\nУточняют общие правила; при противоречии действует правило \
+             проекта."
+        );
+        assert_eq!(PROJECT_RULES_TOKEN_EVENT, "project_rules");
+        assert_eq!(REASON_PROJECT_RULES, "project_rules");
+        // раздел правил упаковки — по заголовку: Rules, правила проекта (со строкой пояснения)
+        assert_eq!(rule_section_of(Some(SECTION_RULES)), Some(0));
+        assert_eq!(rule_section_of(Some(&project_rules_head())), Some(1));
+        assert_eq!(rule_section_of(Some("### Правила проекта и прочее")), None);
+        assert_eq!(rule_section_of(Some(SECTION_SOLUTION)), None);
+        assert_eq!(rule_section_of(None), None);
+        assert_eq!(project_rule_path("rules/a/b"), "a/b");
+        assert_eq!(rules_path("rules/a/b"), "rules/a/b");
     }
 
     /// Ревью 8c, п. 10: строка правила с надёжностью — `<путь> [th] n:<id>`.

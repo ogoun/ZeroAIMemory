@@ -1,0 +1,272 @@
+// Посредник памяти в WebUI (M9.1 §6.3, признак `memory_proxy`): умолчание администратора
+// «Посредник памяти: включать при подключении проекта» в «Настройках»; «Контекст агентов» проекта
+// в «Моих решениях» пользователя (три агента, режимы этапа 2 недоступны, сохранение со статусом,
+// тело `PUT` — только `default`, `agents`, `limit_tokens`); раздел «Посредник памяти» на
+// «Подключении агента»; расход модели по шагам в карточке сессии и за 7 дней по агентам на
+// «Сессиях»; без признака — ничего нового и ни одного запроса посредника.
+import { expect, test, type APIRequestContext, type BrowserContext, type Page } from '@playwright/test';
+import { randomUUID } from 'node:crypto';
+import { loginChangingPassword } from './login';
+import { ADMIN_STATE } from './session';
+
+const env = (k: string) => {
+  const v = process.env[k];
+  if (!v) throw new Error(`${k} не задан (global-setup)`);
+  return v;
+};
+const base = () => env('E2E_BASE_URL');
+
+test.use({ storageState: ADMIN_STATE });
+
+/** Ошибки JS и неожиданные HTTP-ответы страницы. */
+function watch(page: Page): string[] {
+  const problems: string[] = [];
+  page.on('console', (m) => {
+    if (m.type() === 'error' && !m.text().startsWith('Failed to load resource')) problems.push(m.text());
+  });
+  page.on('pageerror', (e) => problems.push(e.message));
+  page.on('response', (r) => {
+    const path = new URL(r.url()).pathname;
+    const expected =
+      (r.status() === 401 && path.endsWith('/api/v1/auth/me')) ||
+      (r.status() === 404 && path.endsWith('/favicon.ico'));
+    if (r.status() >= 400 && !expected) problems.push(`HTTP ${r.status()} ${r.request().method()} ${path}`);
+  });
+  return problems;
+}
+
+/** Запросы администратора сессией WebUI (CSRF из `auth/me`). */
+async function adminApi(rc: APIRequestContext) {
+  const me = await rc.get(`${base()}api/v1/auth/me`);
+  expect(me.ok(), `auth/me: HTTP ${me.status()}`).toBe(true);
+  const { csrf } = (await me.json()) as { csrf: string };
+  return async <T = Record<string, unknown>>(method: string, path: string, data?: unknown): Promise<T> => {
+    const r = await rc.fetch(`${base()}api/v1/${path}`, { method, headers: { 'X-CSRF-Token': csrf }, data });
+    if (!r.ok()) throw new Error(`${method} ${path}: HTTP ${r.status()} ${await r.text()}`);
+    return (r.status() === 204 ? undefined : await r.json()) as T;
+  };
+}
+
+/** Сервер без признака `memory_proxy` (старый сервер): `/health` без него. */
+async function withoutFeature(page: Page) {
+  await page.route('**/api/v1/health', async (route) => {
+    const r = await route.fetch();
+    const j = await r.json();
+    j.features = (j.features ?? []).filter((f: string) => f !== 'memory_proxy');
+    await route.fulfill({ response: r, json: j });
+  });
+}
+
+test('proxy_default_checkbox', async ({ page }) => {
+  const problems = watch(page);
+  await page.goto(`${base()}#/admin/settings`);
+  await expect(page.getByRole('heading', { level: 2, name: 'Настройки' })).toBeVisible();
+  const box = page.getByRole('checkbox', { name: /Посредник памяти: включать при подключении проекта/ });
+  // нет строки — `false` (§6.1)
+  await expect(box).not.toBeChecked();
+  await expect(page.getByTestId('proxy-default-note')).toContainText('zam init');
+  try {
+    await box.check();
+    await expect(page.getByText('Посредник памяти включается при подключении проекта.')).toBeVisible();
+    await page.reload();
+    await expect(box).toBeChecked();
+    // то же умолчание приходит клиенту в `/agent-setup` (`zam init` без `--proxy`)
+    const setup = await page.request.get(`${base()}api/v1/agent-setup?agent=claude&solution=new&mcp=true&hooks=true&lang=ru`);
+    expect(setup.ok()).toBe(true);
+    expect(((await setup.json()) as { proxy?: { default_enabled: boolean } }).proxy).toEqual({ default_enabled: true });
+  } finally {
+    // сервер e2e общий: умолчание — снова «не включать» и при падении посередине
+    const call = await adminApi(page.request);
+    await call('PATCH', 'admin/settings', { proxy: { default_enabled: false } });
+  }
+  expect(problems, problems.join('\n')).toEqual([]);
+});
+
+/** Пользователь (не администратор) со своим решением: вход со сменой пароля в контексте `ctx`
+ * (его создаёт и закрывает тест — и при сбое входа); токен и GUID решения. */
+async function owner(ctx: BrowserContext, page: Page) {
+  const call = await adminApi(page.request);
+  const name = `e2e-proxy-${Date.now().toString(36)}`;
+  const pass = ['e2e', 'proxy', 'pass', '1'].join('-');
+  const pass2 = ['e2e', 'proxy', 'pass', '2'].join('-');
+  const u = await call<{ user: { id: string }; token: { plaintext: string } }>('POST', 'admin/users', { name });
+  const guid = randomUUID();
+  const sol = `Посредник E2E ${Date.now().toString(36)}`;
+  const reg = await ctx.request.post(`${base()}api/v1/solutions`, {
+    headers: { Authorization: `Bearer ${u.token.plaintext}` },
+    data: { agent_solution_id: guid, name: sol },
+  });
+  expect(reg.status(), await reg.text()).toBe(201);
+  await call('POST', `admin/users/${u.user.id}/password`, { password: pass });
+  // лимит входа общий у спек прогона — вход с повтором при 429 (`login.ts`)
+  await loginChangingPassword(ctx.request, base(), name, pass, pass2);
+  return { ctx, guid, sol, token: u.token.plaintext };
+}
+
+test('proxy_context_user', async ({ page, browser }) => {
+  const uctx = await browser.newContext({ storageState: { cookies: [], origins: [] } });
+  try {
+    const o = await owner(uctx, page);
+    const up = await o.ctx.newPage();
+    const problems = watch(up);
+    await up.goto(`${base()}#/my/solutions`);
+    await expect(up.getByRole('heading', { level: 2, name: 'Мои решения' })).toBeVisible();
+    const row = up.locator(`tr[data-solution="${o.guid}"]`);
+    await expect(row).toContainText(o.sol);
+    const open = row.getByRole('button', { name: 'Контекст агентов' });
+    await open.click();
+    await expect(open).toHaveAttribute('aria-expanded', 'true');
+    const ctx = up.getByRole('region', { name: `Контекст агентов ${o.sol}` });
+    // три агента; выбора ещё нет — у всех «Обычный»
+    const agents = ctx.getByRole('table', { name: 'Режим по агентам' });
+    await expect(agents.locator('tbody tr')).toHaveCount(3);
+    for (const a of ['Claude Code', 'Codex', 'Kimi Code']) await expect(agents).toContainText(a);
+    await expect(agents.getByTestId('proxy-effective')).toHaveText(['Обычный', 'Обычный', 'Обычный']);
+    // режимы этапа 2 видны, но недоступны, с пояснением
+    await expect(ctx.getByRole('radio', { name: /Обычный/ })).toBeChecked();
+    await expect(ctx.getByRole('radio', { name: /Чистая память/ })).toBeDisabled();
+    await expect(ctx.getByRole('radio', { name: /Сжатие по лимиту токенов/ })).toBeDisabled();
+    // подпись радиокнопки, а не пункт списка замены (у <option> тот же текст)
+    await expect(ctx.locator('label', { hasText: 'Чистая память' })).toContainText('Чистая память — появится на этапе 2');
+    const codex = ctx.getByRole('combobox', { name: 'Режим Codex' });
+    // свойство пункта, а не `toBeDisabled`: у <option> Playwright 1.64 смотрит не туда
+    // (i:01M96C8JRWEERRR979P3ANPNE7)
+    await expect(codex.locator('option[value="memory"]')).toHaveJSProperty('disabled', true);
+    // без правки сохранять нечего
+    const save = ctx.getByRole('button', { name: 'Сохранить' });
+    await expect(save).toBeDisabled();
+    // замена Codex — «Обычный»: статус; тело — только выбор (строгий разбор сервера)
+    await codex.selectOption('normal');
+    const put = up.waitForRequest((r) => r.method() === 'PUT' && new URL(r.url()).pathname.endsWith(`/solutions/${o.guid}/proxy`));
+    await save.click();
+    const body = JSON.parse((await put).postData() ?? '{}') as Record<string, unknown>;
+    expect(Object.keys(body).sort()).toEqual(['agents', 'default', 'limit_tokens']);
+    expect(body).toEqual({ default: 'normal', agents: { codex: 'normal' }, limit_tokens: {} });
+    await expect(ctx.getByRole('status')).toHaveText('Сохранено. Новый режим действует с ближайшего нового сообщения агенту.');
+    await expect(save).toBeDisabled();
+    // выбор сохранён у пользователя — его токен видит то же
+    const r = await o.ctx.request.get(`${base()}api/v1/proxy/settings?solution=${o.guid}`, {
+      headers: { Authorization: `Bearer ${o.token}` },
+    });
+    expect(r.ok()).toBe(true);
+    const s = (await r.json()) as { agents: Record<string, string>; rev: number };
+    expect(s.agents).toEqual({ codex: 'normal' });
+    expect(s.rev).toBe(1);
+    // после перезагрузки — замена на месте
+    await up.reload();
+    await up.locator(`tr[data-solution="${o.guid}"]`).getByRole('button', { name: 'Контекст агентов' }).click();
+    await expect(up.getByRole('combobox', { name: 'Режим Codex' })).toHaveValue('normal');
+    await expect(up.getByRole('combobox', { name: 'Режим Claude Code' })).toHaveValue('');
+    expect(problems, problems.join('\n')).toEqual([]);
+  } finally {
+    await uctx.close();
+  }
+});
+
+test('agent_setup_proxy_section', async ({ page }) => {
+  const problems = watch(page);
+  await page.goto(`${base()}#/agent-setup`);
+  await expect(page.getByRole('heading', { level: 2, name: 'Подключение агента' })).toBeVisible();
+  const sec = page.getByRole('region', { name: 'Посредник памяти', exact: true });
+  await expect(sec).toBeVisible();
+  const steps = sec.getByTestId('setup-proxy');
+  await expect(steps).toContainText('zam proxy enable');
+  // пробел между командой и строкой об умолчании сервера (рецензия, B1)
+  await expect(steps).toContainText('zam init --proxy on. Без');
+  await expect(steps).toContainText('zam proxy disable');
+  // умолчание сервера для `zam init` без `--proxy` — из `/agent-setup` (по умолчанию «не включать»)
+  await expect(steps).toContainText('сейчас посредник не включается');
+  await expect(sec.getByRole('link', { name: 'Решения → Контекст агентов' })).toHaveAttribute('href', '#/admin/solutions');
+  expect(problems, problems.join('\n')).toEqual([]);
+});
+
+test('sessions_model_usage', async ({ page, playwright }) => {
+  const problems = watch(page);
+  const rc = await playwright.request.newContext({ baseURL: base() });
+  const id = `e2e-proxy-steps-${Date.now().toString(36)}`;
+  const step = {
+    seq: 1,
+    agent: 'claude-code',
+    class: 'main',
+    sub_id: null,
+    turn_key: null,
+    mode: 'normal',
+    model: 'e2e-model',
+    started_at: new Date().toISOString(),
+    ms: 1200,
+    status: 200,
+    partial: false,
+    prompt: 'Запрос E2E',
+    calls: [],
+    answer: 'Ответ E2E',
+    history_reset: false,
+    usage: { input_fresh: 1234, cache_read: 3_400_000, cache_write_5m: 100, cache_write_1h: 0, output: 300, reasoning: 0 },
+    quota: {},
+  };
+  // шаги пишет посредник токеном агента: сессии нет — она регистрируется
+  const r = await rc.post(`api/v1/sessions/${id}/steps`, {
+    headers: { Authorization: `Bearer ${env('E2E_ADMIN_TOKEN')}` },
+    data: { agent: 'claude-code', steps: [step] },
+  });
+  expect(r.status(), await r.text()).toBe(200);
+  await rc.dispose();
+
+  // список: за 7 дней по агентам (шаг вне проекта — тоже)
+  await page.goto(`${base()}#/sessions`);
+  const week = page.getByRole('region', { name: 'Расход моделей за 7 дней' });
+  await expect(week.getByRole('table', { name: 'Расход моделей по агентам' }).locator('tr[data-agent="claude-code"]')).toContainText(
+    'Claude Code',
+  );
+  // карточка сессии: шаг и итог
+  await page.goto(`${base()}#/sessions/${id}`);
+  const card = page.getByRole('region', { name: `Сессия ${id}` });
+  const usage = card.getByRole('region', { name: 'Расход модели', exact: true });
+  const row = usage.getByRole('table', { name: 'Расход модели по шагам' }).locator('tr[data-step="1"]');
+  await expect(row).toContainText('основной');
+  await expect(row).toContainText('e2e-model');
+  await expect(row).toContainText('1,2 тыс.');
+  await expect(row).toContainText('3,4 млн');
+  await expect(usage.locator('tfoot')).toContainText('Итого: шагов 1');
+  expect(problems, problems.join('\n')).toEqual([]);
+});
+
+test('proxy_hidden_without_feature', async ({ page }) => {
+  // старый сервер: ни кнопки, ни флажка, ни раздела, ни расхода — и ни одного запроса посредника
+  const proxyCalls: string[] = [];
+  page.on('request', (r) => {
+    const p = new URL(r.url()).pathname;
+    if (/\/api\/v1\/(proxy\/settings|usage\/models|solutions\/[^/]+\/proxy|sessions\/[^/]+\/steps)$/.test(p)) proxyCalls.push(p);
+  });
+  await withoutFeature(page);
+  // признаки сервера пришли — иначе отсутствие кнопки ничего не доказывает. Запросов `/health` на
+  // странице два: версия в шапке (`Shell`) и признаки (`features.svelte.ts`) — ждать оба ответа
+  // целиком, а не первый из них; сбой загрузки или ответ не 2xx — признаков нет, проверка пустая
+  const health: Promise<string | null>[] = [];
+  page.on('response', (r) => {
+    if (new URL(r.url()).pathname.endsWith('/api/v1/health'))
+      health.push(r.finished().then((e) => (e ? e.message : r.ok() ? null : `HTTP ${r.status()}`)));
+  });
+  await page.goto(`${base()}#/admin/solutions`);
+  await expect.poll(() => health.length).toBeGreaterThanOrEqual(2);
+  expect((await Promise.all(health)).filter((e) => e !== null)).toEqual([]);
+  await expect(page.getByRole('heading', { level: 2, name: 'Решения' })).toBeVisible();
+  await expect(page.locator('tr[data-solution]').first()).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Контекст агентов' })).toHaveCount(0);
+  // «Настройки» и «Подключение агента» спрашивают признаки своим `/health`: опора — элемент того же
+  // ответа, что и блок посредника (на сервере e2e признак есть), а не от признаков не зависящий
+  await page.goto(`${base()}#/admin/settings`);
+  await expect(page.getByRole('checkbox', { name: /Агенты могут писать в Rules/ })).toBeVisible();
+  // `preprocess_server_default` — `preServerOk`, тем же ответом, что `proxyOk`
+  await expect(page.getByRole('checkbox', { name: /Справка локальной модели у пользователей по умолчанию/ })).toBeVisible();
+  await expect(page.getByRole('checkbox', { name: /Посредник памяти/ })).toHaveCount(0);
+  await page.goto(`${base()}#/agent-setup`);
+  await expect(page.getByRole('heading', { level: 2, name: 'Подключение агента' })).toBeVisible();
+  await expect(page.getByRole('heading', { level: 2, name: 'Справка локальной модели' })).toBeVisible();
+  // `agent_setup_migrate` — `migrateOk`, тем же ответом, что `proxyOk`
+  await expect(page.getByLabel('Подключить с переносом данных')).toBeEnabled();
+  await expect(page.getByRole('region', { name: 'Посредник памяти', exact: true })).toHaveCount(0);
+  await page.goto(`${base()}#/sessions`);
+  await expect(page.getByRole('region', { name: 'Без сессии' })).toBeVisible();
+  await expect(page.getByRole('region', { name: 'Расход моделей за 7 дней' })).toHaveCount(0);
+  expect(proxyCalls).toEqual([]);
+});

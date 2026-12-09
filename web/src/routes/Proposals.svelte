@@ -22,6 +22,10 @@
   //   («Дописать в «<правило>»» / «Не добавлять: уже покрыто»), «~N токенов в каждой сессии».
   // - «Объяснить» (§13.4, решение 187) — отдельный блок под рядом решения (`ExplainBlock`):
   //   объяснение карточки моделью или агентом, сохранённое — без обращения, «Объяснить заново».
+  // M9.1 (правила проекта §10.2; признак `project_rules`): цель кандидата — «Общие (Rules)» или
+  // «Проект «<имя>»» в строке списка и карточке, адрес правила и тексты — по цели (`rules:/…` или
+  // `solution:/rules/…`), поле «Куда» в окне принятия — сменить цель (свои решения), ссылки на
+  // заметки — в пространство цели.
   // Числа «Предложения N» шапки и «кандидаты: N» дерева перечитываются сами (`changesCounts`).
   import { tick } from 'svelte';
   import CertaintyBadge from '../components/CertaintyBadge.svelte';
@@ -31,8 +35,10 @@
   import JournalSplit from '../components/JournalSplit.svelte';
   import RecordTools from '../components/RecordTools.svelte';
   import StatusTabs from '../components/StatusTabs.svelte';
-  import { ApiError, createEdge, errorText, getEntry, getNode, type Certainty, type Me } from '../lib/api';
+  import { ApiError, createEdge, errorText, getEntry, getNode, type Certainty, type Me, type Space } from '../lib/api';
   import { proposalCounts } from '../lib/counts.svelte';
+  import { hasFeature } from '../lib/features.svelte';
+  import { projectRuleRel, ruleAddress, ruleTargetLabel, type RuleScope } from '../lib/projectRules';
   import { focusNow } from '../lib/focus';
   import { isDirty } from '../lib/formDraft';
   import { STATUS_TEXT } from '../lib/journals';
@@ -77,6 +83,7 @@
     declineProposal,
     getProposal,
     listProposals,
+    ownSolutions,
     refRoute,
     spaceLabels,
     type Proposal,
@@ -106,6 +113,8 @@
 
   // ---- пространства по-человечески (решение 184) ----
   let labels = $state<Map<string, string>>(new Map());
+  /** Свои решения — цели поля «Куда» окна принятия (M9.1 §10.2). */
+  let mine = $state<Space[]>([]);
   $effect(() => {
     const u = me.user_id;
     spaceLabels(u)
@@ -115,6 +124,12 @@
       .catch(() => {
         // имя проекта — подсказка: без реестра строка показывает ссылку
       });
+    // тот же запрос `GET /spaces` (кэш `worksApi`); сбой — в «Куда» только общие и цель предложения
+    ownSolutions(u)
+      .then((l) => {
+        if (u === me.user_id) mine = l;
+      })
+      .catch(() => {});
   });
   /** Проект предложения: пространство основной записи уборки или источника кандидата в Rules. */
   const projectOf = (x: Item): string => (x.type === 'tidy' ? (x.records?.[0]?.space ?? '') : (x.source_space ?? '')) || '';
@@ -122,6 +137,21 @@
   /** Право записи сессии в пространстве записи (реестр прав, M7.7 §13.6; его наполняет и чтение
    * пространств этой страницы — `spaceLabels`): без него кнопок решения и действий записи нет. */
   const writableIn = (space: string | null | undefined): boolean => !!space && canWrite(me.user_id, space);
+
+  // ---- цель кандидата в правила (M9.1, правила проекта §10.2) ----
+  /** Сервер с правилами проекта: цель видна и меняется. */
+  let projectsOn = $derived(hasFeature('project_rules'));
+  /** Цель предложения: `project` — каталог `rules/` решения `solution`; прежние предложения и
+   * старый сервер — `all`. */
+  const scopeOf = (x: Proposal): RuleScope => (x.scope === 'project' && x.solution ? 'project' : 'all');
+  /** Цель предложения значением поля «Куда»: `all` или GUID решения (строчными — как варианты). */
+  const ownTarget = (x: Proposal): string => (scopeOf(x) === 'project' ? x.solution!.toLowerCase() : 'all');
+  /** Пространство цели в адресе страницы: `rules` или GUID решения. */
+  const targetSpace = (x: Proposal): string => (scopeOf(x) === 'project' ? x.solution! : 'rules');
+  /** Цель словами; имя проекта — по пространству цели (нет в реестре — GUID). */
+  const targetLabel = (x: Proposal): string => ruleTargetLabel(scopeOf(x), projectName(x.space) || x.solution || '');
+  /** Адрес правила кандидата (`path` — путь правила цели): `rules:/…` или `solution:/rules/…`. */
+  const addrOf = (x: Proposal, path = x.path): string => ruleAddress(scopeOf(x), path);
 
   // ---- вкладки «Правила» и «Уборка» ----
   /** Открытые предложения по типам (кэш шапки и дерева). */
@@ -151,9 +181,9 @@
   let projects = $state<Record<Tab, string>>({ rule: '', tidy: '' });
   let card = $state<Card | null>(null);
   let cardError = $state('');
-  /** Итог решения в карточке (в фильтрах, кроме «ждут решения»); у принятия кандидата в Rules —
-   * ссылка на заметку, у уборки — ссылка на результат операции. */
-  let decided = $state<{ text: string; note?: { id: string; path: string }; ref?: string } | null>(null);
+  /** Итог решения в карточке (в фильтрах, кроме «ждут решения»); у принятия кандидата в правила —
+   * ссылка на заметку (адрес и пространство цели), у уборки — ссылка на результат операции. */
+  let decided = $state<{ text: string; note?: { id: string; addr: string; space: string }; ref?: string } | null>(null);
   let actionError = $state('');
   /** Строка статуса над списком после решения (решение 186). */
   let listStatus = $state('');
@@ -428,25 +458,43 @@
   const reloadCard = () => {
     if (card) void loadCard(card.id, true);
   };
-  /** Кнопки кандидата в Rules для объяснения: решение и «Дописать в» / «уже покрыто». */
+  /** Кнопки кандидата в правила для объяснения: решение и «Дописать в» / «уже покрыто» (тексты — по
+   * цели). */
   const ruleExplainButtons = (c: Card) => [
     rule?.add,
     rule?.decline,
     ...(c.overlap ?? []).flatMap((o) => [
-      { label: `Дописать в «${o.path}»`, consequence: `текст кандидата допишется в конец правила rules:/${o.path}` },
-      { label: 'Не добавлять: уже покрыто', consequence: 'Rules не меняются; источник больше не предлагается' },
+      { label: `Дописать в «${o.path}»`, consequence: `текст кандидата допишется в конец правила ${addrOf(c, o.path)}` },
+      { label: 'Не добавлять: уже покрыто', consequence: rule?.decline.consequence ?? '' },
     ]),
   ];
 
-  // ---- кандидат в Rules: «Добавить в Rules» и «Дописать в «<правило>»» (окно формы) ----
+  // ---- кандидат в правила: «Добавить в Rules» / «Добавить в правила проекта» и «Дописать в
+  // «<правило>»» (окно формы) ----
   let acceptOpen = $state(false);
   /** `null` — новая заметка; иначе — дописать к правилу. */
   let appendTo = $state<RuleOverlap | null>(null);
   let aPath = $state('');
   let aContent = $state('');
+  /** Поле «Куда» (M9.1 §10.2): `all` или GUID своего решения; по умолчанию — цель предложения. */
+  let aTarget = $state('all');
+  let aScope = $derived<RuleScope>(aTarget === 'all' ? 'all' : 'project');
   let aBase: Record<string, unknown> = {};
-  const aDirty = () => acceptOpen && isDirty({ path: aPath, content: aContent }, aBase);
-  let rule = $derived(card && card.type === 'rule' ? ruleButtons(card.rules_tokens ? card.rules_tokens.after - card.rules_tokens.now : null) : null);
+  const aDirty = () => acceptOpen && isDirty({ path: aPath, content: aContent, target: aTarget }, aBase);
+  let rule = $derived(
+    card && card.type === 'rule'
+      ? ruleButtons(card.rules_tokens ? card.rules_tokens.after - card.rules_tokens.now : null, scopeOf(card), projectName(card.space) || card.solution || '')
+      : null,
+  );
+  /** Варианты «Куда»: общие и свои решения; цель предложения — среди них всегда (реестр не
+   * загрузился — без неё поле молча сменило бы цель). */
+  let targets = $derived.by(() => {
+    const out = [{ v: 'all', t: 'Общие (Rules) — для всех проектов' }];
+    for (const s of mine) if (s.agent_solution_id) out.push({ v: s.agent_solution_id.toLowerCase(), t: ruleTargetLabel('project', s.name) });
+    const c = card;
+    if (c && scopeOf(c) === 'project' && !out.some((o) => o.v === ownTarget(c))) out.push({ v: ownTarget(c), t: targetLabel(c) });
+    return out;
+  });
 
   function openAccept(to: RuleOverlap | null = null) {
     const c = card;
@@ -454,7 +502,8 @@
     appendTo = to;
     aPath = c.path;
     aContent = c.content;
-    aBase = { path: aPath, content: aContent };
+    aTarget = ownTarget(c);
+    aBase = { path: aPath, content: aContent, target: aTarget };
     acceptOpen = true;
   }
 
@@ -462,14 +511,21 @@
     const c = card;
     if (!c) return;
     const to = appendTo;
-    const path = aPath.trim().replace(/^rules:\/*/, '');
+    const scope = aScope;
+    // префикс адреса цели в поле — не часть пути правила
+    const path = aPath.trim().replace(scope === 'all' ? /^rules:\/*/ : /^solution:\/*rules\//, '');
     const content = aContent.trim();
-    if (!to && !path) throw new Error('Укажите путь заметки в Rules.');
+    if (!to && !path) throw new Error(`Укажите путь ${scope === 'all' ? 'заметки в Rules' : 'правила проекта'}.`);
     if (!content) throw new Error('Текст правила пуст.');
-    const edit: { path?: string; content?: string; append_to?: string } = {};
+    const edit: Parameters<typeof acceptProposal>[1] = {};
     if (to) edit.append_to = to.node;
     else if (path !== c.path) edit.path = path;
     if (content !== c.content.trim()) edit.content = content;
+    // смена цели (§8.5): `scope` и у проекта — его GUID; «Дописать» — только в цели предложения
+    if (!to && aTarget !== ownTarget(c)) {
+      edit.scope = scope;
+      if (scope === 'project') edit.solution = aTarget;
+    }
     let r;
     try {
       r = await acceptProposal(c.id, edit);
@@ -478,12 +534,14 @@
       throw new Error(errorText(e));
     }
     acceptOpen = false;
-    const notePath = r.note.path ?? (to ? to.path : path);
-    await afterDecision(
-      c.id,
-      to ? `Дописано в правило rules:/${notePath}.` : `Добавлено в Rules: rules:/${notePath}.`,
-      { text: to ? 'Дописано в правило — ' : 'Добавлено в Rules: заметка создана — ', note: { id: r.note.id, path: notePath } },
-    );
+    // путь узла правила проекта — `rules/<путь>`: адрес — по пути правила
+    const rel = (scope === 'project' ? projectRuleRel(r.note.path ?? '') : r.note.path) || (to ? to.path : path);
+    const addr = ruleAddress(scope, rel);
+    const where = scope === 'all' ? 'Rules' : 'правила проекта';
+    await afterDecision(c.id, to ? `Дописано в правило ${addr}.` : `Добавлено в ${where}: ${addr}.`, {
+      text: to ? 'Дописано в правило — ' : `Добавлено в ${where}: заметка создана — `,
+      note: { id: r.note.id, addr, space: scope === 'all' ? 'rules' : aTarget },
+    });
   }
 
   // ---- «Применить» предложение уборки ----
@@ -561,7 +619,7 @@
       throw new Error(errorText(e));
     }
     declineOpen = false;
-    const line = c.type === 'tidy' && tidy ? decidedLine(tidy, 'decline', verify) : `Не добавлено: rules:/${c.path}.`;
+    const line = c.type === 'tidy' && tidy ? decidedLine(tidy, 'decline', verify) : `Не добавлено: ${addrOf(c)}.`;
     await afterDecision(c.id, line, {
       text:
         c.type === 'tidy'
@@ -573,7 +631,8 @@
   }
 
   let contentEdited = $derived(!!card && aContent.trim() !== card.content.trim());
-  const noteHref = (id: string) => href({ name: 'node', user: me.user_id, space: 'rules', node: id, anchor: null });
+  /** Заметка правила в пространстве цели (M9.1 §10.2): `rules` или GUID решения. */
+  const noteHref = (id: string, space: string) => href({ name: 'node', user: me.user_id, space, node: id, anchor: null });
   const refId = (r: string | null) => (r ?? '').replace(/^n:/, '');
   const statusText = (s: string) => PROPOSAL_STATUS_TEXT[s] ?? s;
   /** Первая непустая строка текста — превью кандидата в списке. */
@@ -660,9 +719,10 @@
                   {#if (t.records ?? []).some((r) => r.human_decision)}<span class="chip human">решение человека</span>{/if}
                 </div>
               {:else}
-                <button type="button" class="title" onclick={() => select(p.id)}>rules:/{p.path}</button>
+                <button type="button" class="title" onclick={() => select(p.id)}>{addrOf(p)}</button>
                 <div class="muted small preview" title={firstLine(p.content)}>{firstLine(p.content)}</div>
                 <div class="muted small">
+                  {#if projectsOn}<span class="project" data-testid="row-target">{targetLabel(p)}</span> ·{/if}
                   {#if project}<span class="project" data-testid="row-project">из {project}</span> ·{/if}
                   {statusText(p.status)} · {proposalAuthorText(p.author_kind, p.author, p.session)} · {localTime(p.created_at)}
                   {#if p.shell}<span class="chip shell">команды shell</span>{/if}
@@ -845,16 +905,17 @@
           {@const srcProject = projectName(c.source_space)}
           <article class="card panel" aria-label="Карточка кандидата">
             <header>
-              <h2>rules:/{c.path}</h2>
+              <h2>{addrOf(c)}</h2>
               <div class="row meta">
                 <span class="chip status" data-testid="proposal-status">{statusText(c.status)}</span>
+                {#if projectsOn}<span class="chip project" data-testid="card-target">{targetLabel(c)}</span>{/if}
                 {#if srcProject}<span class="chip project" data-testid="card-project">из {srcProject}</span>{/if}
                 <span class="muted small" title={c.work ? `внутренняя работа ${c.work}` : undefined}
                   >{proposalAuthorText(c.author_kind, c.author, c.session)} · {localTime(c.created_at)}{c.work ? ' · из внутренней работы' : ''}</span
                 >
               </div>
             </header>
-            {#if c.status === 'proposed' && writableIn('rules')}
+            {#if c.status === 'proposed' && writableIn(targetSpace(c))}
               <!-- решение — сразу под шапкой, до текста и основания (правило Г); под рядом —
                    «Объяснить» отдельным блоком (§13.4) -->
               <div class="row actions" role="group" aria-label="Решение по кандидату">
@@ -872,14 +933,14 @@
               proposal={c.id}
               explain={c.explain}
               open={c.status === 'proposed'}
-              writable={writableIn('rules')}
+              writable={writableIn(targetSpace(c))}
               buttons={() => ruleExplainButtons(c)}
               onchange={(s) => explainChanged(c.id, s)}
               onreload={reloadCard}
               {onexpired}
             />
             <p class="muted small decided" role="status" tabindex="-1" data-testid="proposal-decided">
-              {#if decided}{decided.text}{#if decided.note}<a href={noteHref(decided.note.id)}>rules:/{decided.note.path}</a>.{/if}{/if}
+              {#if decided}{decided.text}{#if decided.note}<a href={noteHref(decided.note.id, decided.note.space)}>{decided.note.addr}</a>.{/if}{/if}
             </p>
             {#if actionError}<p class="error" role="alert">{actionError}</p>{/if}
             {#if c.shell}
@@ -890,13 +951,13 @@
               <ul class="overlap" data-testid="rule-overlap">
                 {#each c.overlap as o (o.node)}
                   <li data-overlap={o.node}>
-                    <a href={noteHref(refId(o.node))}>rules:/{o.path}</a>
+                    <a href={noteHref(refId(o.node), targetSpace(c))}>{addrOf(c, o.path)}</a>
                     <span class="muted small">— {overlapText(o)}</span>
                     {#if o.head}<p class="muted small o-head">{o.head}</p>{/if}
-                    {#if c.status === 'proposed' && writableIn('rules')}
+                    {#if c.status === 'proposed' && writableIn(targetSpace(c))}
                       <span class="row quick">
                         <button type="button" onclick={() => openAccept(o)}>Дописать в «{o.path}»</button>
-                        <button type="button" onclick={() => openDecline(`уже покрыто: rules:/${o.path}`)}>Не добавлять: уже покрыто</button>
+                        <button type="button" onclick={() => openDecline(`уже покрыто: ${addrOf(c, o.path)}`)}>Не добавлять: уже покрыто</button>
                       </span>
                     {/if}
                   </li>
@@ -905,7 +966,7 @@
             {/if}
             <h3>Текст правила</h3>
             <pre class="rule" data-testid="proposal-content">{c.content}</pre>
-            {#if c.status === 'proposed'}<p class="muted small">{rulesTokensText(c.rules_tokens)}</p>{/if}
+            {#if c.status === 'proposed'}<p class="muted small">{rulesTokensText(c.rules_tokens, scopeOf(c))}</p>{/if}
             {#if c.reason}
               <h3>Довод</h3>
               <p class="reason">{c.reason}</p>
@@ -941,7 +1002,7 @@
             {#if c.decided_at}
               <p class="small">
                 {statusText(c.status)} {localTime(c.decided_at)}{c.decided_by ? ` (${c.decided_by})` : ''}{c.decision_note ? `: ${c.decision_note}` : ''}
-                {#if c.result_ref}· заметка <a href={noteHref(refId(c.result_ref))}>{c.result_ref}</a>{/if}
+                {#if c.result_ref}· заметка <a href={noteHref(refId(c.result_ref), targetSpace(c))}>{c.result_ref}</a>{/if}
               </p>
             {/if}
           </article>
@@ -954,11 +1015,11 @@
 <FormDialog
   open={acceptOpen}
   title={appendTo ? `Дописать в «${appendTo.path}»` : 'Добавить правило'}
-  subject={card ? `rules:/${card.path}` : undefined}
+  subject={card ? addrOf(card) : undefined}
   description={appendTo
-    ? `Текст кандидата допишется в конец правила rules:/${appendTo.path} от вашего имени, в истории правила — «из предложения». Текст можно поправить.`
-    : 'Заметка Rules создаётся от вашего имени, в её истории — «из предложения». Путь и текст можно поправить.'}
-  submit={appendTo ? 'Дописать в правило' : 'Добавить в Rules'}
+    ? `Текст кандидата допишется в конец правила ${card ? addrOf(card, appendTo.path) : ''} от вашего имени, в истории правила — «из предложения». Текст можно поправить.`
+    : `Заметка ${aScope === 'all' ? 'Rules' : 'правил проекта'} создаётся от вашего имени, в её истории — «из предложения». Путь${projectsOn ? ', текст и цель' : ' и текст'} можно поправить.`}
+  submit={appendTo ? 'Дописать в правило' : aScope === 'all' ? 'Добавить в Rules' : 'Добавить в правила проекта'}
   wide
   refocus={refocusDecided}
   dirty={aDirty}
@@ -966,10 +1027,19 @@
   onclose={() => (acceptOpen = false)}
 >
   {#if !appendTo}
+    {#if projectsOn}
+      <!-- цель правила (M9.1 §10.2): общие или своё решение; по умолчанию — цель предложения -->
+      <label>
+        Куда
+        <select bind:value={aTarget}>
+          {#each targets as o (o.v)}<option value={o.v}>{o.t}</option>{/each}
+        </select>
+      </label>
+    {/if}
     <label>
-      Путь в Rules
-      <!-- префикс пространства — видимый, как в заголовке карточки («rules:/…»); в поле — путь -->
-      <span class="row path-row"><span class="prefix" aria-hidden="true">rules:/</span><input
+      Путь в {aScope === 'all' ? 'Rules' : 'правилах проекта'}
+      <!-- префикс адреса цели — видимый, как в заголовке карточки («rules:/…»); в поле — путь -->
+      <span class="row path-row"><span class="prefix" aria-hidden="true">{ruleAddress(aScope, '')}</span><input
           bind:value={aPath}
           required
           data-autofocus
@@ -984,9 +1054,14 @@
     <textarea rows="8" bind:value={aContent} required data-autofocus={appendTo ? '' : undefined}></textarea>
   </label>
   {#if card}
-    <p class="muted small" data-testid="proposal-tokens">
-      {rulesTokensText(card.rules_tokens)}{contentEdited ? ' — по исходному тексту; правка пересчитается при принятии' : ''}
-    </p>
+    <!-- сумма — по цели предложения: другая цель посчитается при принятии -->
+    {#if aTarget === ownTarget(card)}
+      <p class="muted small" data-testid="proposal-tokens">
+        {rulesTokensText(card.rules_tokens, aScope)}{contentEdited ? ' — по исходному тексту; правка пересчитается при принятии' : ''}
+      </p>
+    {:else}
+      <p class="muted small" data-testid="proposal-tokens">Сумма для выбранной цели посчитается при принятии</p>
+    {/if}
     {#if card.shell}<p class="warn small" role="note">В тексте есть команды shell — проверьте их.</p>{/if}
   {/if}
 </FormDialog>
@@ -1026,11 +1101,11 @@
 
 <FormDialog
   open={declineOpen}
-  title={card?.type === 'tidy' ? (buttons?.decline.label ?? 'Отклонить') : 'Не добавлять в Rules'}
-  subject={card ? (tidy ? tidyTitle(tidy) : `rules:/${card.path}`) : undefined}
+  title={card?.type === 'tidy' ? (buttons?.decline.label ?? 'Отклонить') : card && scopeOf(card) === 'project' ? 'Не добавлять в правила проекта' : 'Не добавлять в Rules'}
+  subject={card ? (tidy ? tidyTitle(tidy) : addrOf(card)) : undefined}
   description={card?.type === 'tidy'
     ? `${buttons?.decline.consequence ?? ''}. Кандидат по этим записям больше не предлагается ни в какой ревизии.`
-    : 'Rules не меняются; кандидат остаётся в списке «отклонённые», источник больше не предлагается ни в какой ревизии.'}
+    : `${card && scopeOf(card) === 'project' ? 'Правила проекта' : 'Rules'} не меняются; кандидат остаётся в списке «отклонённые», источник больше не предлагается ни в какой ревизии.`}
   submit={card?.type === 'tidy' ? (buttons?.decline.label ?? 'Отклонить') : 'Не добавлять'}
   danger={!(card?.type === 'tidy' && buttons?.decline.verify)}
   refocus={refocusDecided}

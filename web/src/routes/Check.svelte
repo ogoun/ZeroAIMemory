@@ -11,7 +11,8 @@
   // M7.4 (§7.7 п. 1): тренд — свой SVG по `trend` статуса (`trend.ts`): доли `hit_search` и
   // `hit_prompt` (test) и задержка p95 — двумя графиками со своими осями, прогоны с ухудшением —
   // цветом и знаком ▼, пропуски — разрыв линии; подпись для чтения с экрана и скрытая таблица тех же
-  // чисел. Набор проб — список `GET /check/probes` с фильтрами сервера (вид, состояние, часть);
+  // чисел. Набор проб — список `GET /check/probes` с фильтрами сервера (вид, состояние, часть),
+  // свёрнутый по умолчанию (`<details>`, число — в заголовке; после добавления раскрывается);
   // «Добавить пробу» — окно формы (вопрос, цели-ссылки с проверкой формы `<буква>:<id>`, ошибка —
   // под полем); «Снять» — опасное подтверждение с причиной (снимает только человек, аудит
   // `check.probe.retire`; посторонние вопросы набора сервера не снимаются).
@@ -228,6 +229,8 @@
   let probesError = $state('');
   let pFilter = $state<Required<ProbeFilter>>({ kind: '', status: 'active', split: '' });
   let probeNotice = $state('');
+  /** Список набора раскрыт: по умолчанию свёрнут, после добавления пробы раскрывается. */
+  let listOpen = $state(false);
   /** Итог добавления и снятия: окно закрывается — фокус сюда. */
   let probeBox = $state<HTMLElement | null>(null);
   let pseq = 0;
@@ -293,6 +296,7 @@
           : errorText(e),
       );
     }
+    listOpen = true;
     await probesChanged(`Проба ${r.id} добавлена: ночная проверка задаст её со следующего прогона.`, () => (addOpen = false));
   }
 
@@ -559,91 +563,98 @@
       Ошибочную — снять с причиной: снятие записывается в аудит, агент пробы не снимает.
     </p>
     <div class="row probe-bar">
-      <label>
-        Вид
-        <select bind:value={pFilter.kind} onchange={loadProbes}>
-          <option value="">все</option>
-          {#each Object.entries(PROBE_KIND_TEXT) as [k, t] (k)}<option value={k}>{t}</option>{/each}
-        </select>
-      </label>
-      <label>
-        Состояние
-        <select bind:value={pFilter.status} onchange={loadProbes}>
-          <option value="active">активные</option>
-          <option value="retired">снятые</option>
-          <option value="">все</option>
-        </select>
-      </label>
-      <label>
-        Часть
-        <select bind:value={pFilter.split} onchange={loadProbes}>
-          <option value="">все</option>
-          <option value="dev">dev</option>
-          <option value="test">test</option>
-        </select>
-      </label>
       <button type="button" class="primary" onclick={openAdd}>Добавить пробу</button>
     </div>
     <div bind:this={probeBox}><Notice text={probeNotice} /></div>
     {#if probesError}<p class="error" role="alert">Не удалось получить пробы: {probesError}</p>{/if}
-    {#if !probes && !probesError}
-      <p class="muted">Загрузка…</p>
-    {:else if probes && !probes.length}
-      <p class="muted">Проб по этим фильтрам нет.</p>
-    {:else if probes && phone}
-      <ul class="cards" aria-label="Набор проб">
-        {#each probes as p (p.id)}
-          <li class="card" data-probe-set={p.id}>
-            <div class="question">{p.question}</div>
-            <div class="small muted">{PROBE_KIND_TEXT[p.kind] ?? p.kind} · {p.split} · {authorText(p)} · {localTime(p.created_at)}</div>
-            {#if p.targets.length}
-              <div class="small">Цели: {#each p.targets as t, i (t.ref)}{i ? ', ' : ''}{@render refLink(t.ref, p.space)}{/each}</div>
-            {/if}
-            {#if p.status === 'retired'}
-              <div class="small">Снята {p.retired_at ? localTime(p.retired_at) : ''}{p.retired_reason ? `: ${p.retired_reason}` : ''}</div>
-            {/if}
-            {#if retirable(p)}
-              <div class="row"><button type="button" class="danger" aria-label="Снять пробу «{shortQ(p.question)}»" onclick={() => openRetire(p)}>Снять</button></div>
-            {/if}
-          </li>
-        {/each}
-      </ul>
-    {:else if probes}
-      <div class="table-wrap">
-        <table aria-label="Набор проб">
-          <thead><tr><th>Вопрос</th><th>Цели</th><th>Автор</th><th>Состояние</th><th><span class="sr-only">Действие</span></th></tr></thead>
-          <tbody>
-            {#each probes as p (p.id)}
-              <tr data-probe-set={p.id}>
-                <td class="question">{p.question}<div class="muted small">{PROBE_KIND_TEXT[p.kind] ?? p.kind} · {p.split} · <code>{p.id}</code></div></td>
-                <td>
-                  {#each p.targets as t (t.ref)}<div>{@render refLink(t.ref, p.space)}</div>{:else}—{/each}
-                </td>
-                <td>{authorText(p)}<div class="muted small nowrap">{localTime(p.created_at)}</div></td>
-                <td>
-                  {#if p.status === 'retired'}
-                    снята{#if p.retired_at}<div class="muted small nowrap">{localTime(p.retired_at)}</div>{/if}
-                    {#if p.retired_reason}<div class="small">{p.retired_reason}</div>{/if}
-                  {:else}
-                    активна
-                  {/if}
-                </td>
-                <td>
-                  {#if retirable(p)}
-                    <button type="button" class="danger small-btn" aria-label="Снять пробу «{shortQ(p.question)}»" onclick={() => openRetire(p)}>Снять</button>
-                  {/if}
-                </td>
-              </tr>
-            {/each}
-          </tbody>
-        </table>
+    <!-- список длинный (до PROBES_PAGE) — свёрнут по умолчанию, число — в заголовке; после
+         добавления пробы раскрывается, чтобы новая проба была видна (решение владельца 2026-12-07) -->
+    <details class="probe-list" data-testid="check-probe-list" bind:open={listOpen}>
+      <summary>Список проб{probes ? ` (${probes.length})` : ''}</summary>
+      <div class="row probe-bar">
+        <label>
+          Вид
+          <select bind:value={pFilter.kind} onchange={loadProbes}>
+            <option value="">все</option>
+            {#each Object.entries(PROBE_KIND_TEXT) as [k, t] (k)}<option value={k}>{t}</option>{/each}
+          </select>
+        </label>
+        <label>
+          Состояние
+          <select bind:value={pFilter.status} onchange={loadProbes}>
+            <option value="active">активные</option>
+            <option value="retired">снятые</option>
+            <option value="">все</option>
+          </select>
+        </label>
+        <label>
+          Часть
+          <select bind:value={pFilter.split} onchange={loadProbes}>
+            <option value="">все</option>
+            <option value="dev">dev</option>
+            <option value="test">test</option>
+          </select>
+        </label>
       </div>
-    {/if}
-    <!-- список — последние PROBES_PAGE по фильтру: короче числа «Активных проб» — сказать, сколько
-         показано из скольких (правило счётчиков, ТЗ §15.1) -->
-    {#if probes && probesShown(probes.length, pFilter, st.probes, PROBES_PAGE)}
-      <p class="muted small" data-testid="check-probes-shown">{probesShown(probes.length, pFilter, st.probes, PROBES_PAGE)}</p>
-    {/if}
+      {#if !probes && !probesError}
+        <p class="muted">Загрузка…</p>
+      {:else if probes && !probes.length}
+        <p class="muted">Проб по этим фильтрам нет.</p>
+      {:else if probes && phone}
+        <ul class="cards" aria-label="Набор проб">
+          {#each probes as p (p.id)}
+            <li class="card" data-probe-set={p.id}>
+              <div class="question">{p.question}</div>
+              <div class="small muted">{PROBE_KIND_TEXT[p.kind] ?? p.kind} · {p.split} · {authorText(p)} · {localTime(p.created_at)}</div>
+              {#if p.targets.length}
+                <div class="small">Цели: {#each p.targets as t, i (t.ref)}{i ? ', ' : ''}{@render refLink(t.ref, p.space)}{/each}</div>
+              {/if}
+              {#if p.status === 'retired'}
+                <div class="small">Снята {p.retired_at ? localTime(p.retired_at) : ''}{p.retired_reason ? `: ${p.retired_reason}` : ''}</div>
+              {/if}
+              {#if retirable(p)}
+                <div class="row"><button type="button" class="danger" aria-label="Снять пробу «{shortQ(p.question)}»" onclick={() => openRetire(p)}>Снять</button></div>
+              {/if}
+            </li>
+          {/each}
+        </ul>
+      {:else if probes}
+        <div class="table-wrap">
+          <table aria-label="Набор проб">
+            <thead><tr><th>Вопрос</th><th>Цели</th><th>Автор</th><th>Состояние</th><th><span class="sr-only">Действие</span></th></tr></thead>
+            <tbody>
+              {#each probes as p (p.id)}
+                <tr data-probe-set={p.id}>
+                  <td class="question">{p.question}<div class="muted small">{PROBE_KIND_TEXT[p.kind] ?? p.kind} · {p.split} · <code>{p.id}</code></div></td>
+                  <td>
+                    {#each p.targets as t (t.ref)}<div>{@render refLink(t.ref, p.space)}</div>{:else}—{/each}
+                  </td>
+                  <td>{authorText(p)}<div class="muted small nowrap">{localTime(p.created_at)}</div></td>
+                  <td>
+                    {#if p.status === 'retired'}
+                      снята{#if p.retired_at}<div class="muted small nowrap">{localTime(p.retired_at)}</div>{/if}
+                      {#if p.retired_reason}<div class="small">{p.retired_reason}</div>{/if}
+                    {:else}
+                      активна
+                    {/if}
+                  </td>
+                  <td>
+                    {#if retirable(p)}
+                      <button type="button" class="danger small-btn" aria-label="Снять пробу «{shortQ(p.question)}»" onclick={() => openRetire(p)}>Снять</button>
+                    {/if}
+                  </td>
+                </tr>
+              {/each}
+            </tbody>
+          </table>
+        </div>
+      {/if}
+      <!-- список — последние PROBES_PAGE по фильтру: короче числа «Активных проб» — сказать, сколько
+           показано из скольких (правило счётчиков, ТЗ §15.1) -->
+      {#if probes && probesShown(probes.length, pFilter, st.probes, PROBES_PAGE)}
+        <p class="muted small" data-testid="check-probes-shown">{probesShown(probes.length, pFilter, st.probes, PROBES_PAGE)}</p>
+      {/if}
+    </details>
   </section>
 {/if}
 
@@ -930,6 +941,10 @@
   .sw-worse {
     color: var(--danger);
     font-size: 11px;
+  }
+  .probe-list > summary {
+    margin: 8px 0;
+    cursor: pointer;
   }
   .probe-bar {
     gap: 8px 12px;

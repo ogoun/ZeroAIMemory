@@ -1,7 +1,8 @@
 //! Общее для тестов `zam-cli` (fix round 1 задачи 8 M4.5, инцидент полного прогона): запуск
 //! дочернего `zam` с чистым окружением и временные каталоги с маркером проекта.
 //!
-//! - [`zam_cmd`] — `zam` без системного прокси, без переменных агента
+//! - [`zam_cmd`] (долгоживущий процесс с трубами — [`zam_std`]) — `zam` без системного прокси,
+//!   без переменных агента
 //!   ([`zam_core::AGENT_ENV_VARS`]: `CLAUDECODE`, `CLAUDE_CODE_SESSION_ID`, переменные Codex),
 //!   без клиентских (все [`zam_core::CLIENT_ENV_VARS`]) и
 //!   без любых других `ZAM_*` процесса тестов; нужные значения тест задаёт сам после вызова.
@@ -16,7 +17,21 @@
 //!   `.zeroaimemory/` внутри `w` по-прежнему ближе. git в таком каталоге без своего репозитория
 //!   отвечает ошибкой, как вне репозитория.
 //! - [`repo_root`] и [`REPO_LITTER`] — для теста-сторожа чистоты корня репозитория.
+//! - [`proxy`] — посредник памяти `zam proxy serve` процессом; [`upstream`] — заглушка
+//!   вышестоящего API модели (M9.1). Надзиратель посредника хуками и `zam proxy enable` в тестах
+//!   не запускается, аварийного возврата по `failed.json` нет ([`PROXY_RUN_ON`] — включить);
+//!   автозапуск — в файл-заглушку ([`autostart_stub_dir`]). Эти подмены читает только
+//!   отладочная сборка `zam` (и фича `test-hooks`; ловушка i:01M9B4J4VCEEYA2K7ENREM9Q12): в
+//!   release пропускаются (`ignore`, решение контроллера M9.1 i:01M9B9NHQNEW1TA1QJ4S1EHP6Z)
+//!   тесты, где работает настоящий надзиратель (хук или включение с включённым агентом,
+//!   `ensure`, `zam proxy run`) или читается и пишется автозапуск, и тесты, которые опираются на
+//!   свои отладочные подмены и точки сбоя (см. шапки файлов); страховка — уборка в `Drop`
+//!   песочниц ([`proxy::reap`]). Базовые `ZAM_TEST_LATE=0` и `ZAM_TEST_NET_RETRY=0` в release
+//!   тоже не действуют: доставка с опозданием и повторы сети там включены.
 #![allow(dead_code)]
+
+pub mod proxy;
+pub mod upstream;
 
 use std::path::{Path, PathBuf};
 
@@ -37,6 +52,29 @@ pub const PROXY_VARS: [&str; 8] = [
 /// `zam` с чистым окружением (см. модуль).
 pub fn zam_cmd() -> Command {
     clean_env(Command::cargo_bin("zam").unwrap())
+}
+
+/// `zam` долгоживущим процессом (`spawn` с трубами — посредник `zam proxy serve`, M9.1):
+/// std-команда с той же программой и тем же чистым окружением, что у [`zam_cmd`].
+pub fn zam_std() -> std::process::Command {
+    std_of(zam_cmd())
+}
+
+/// [`zam_std`] по пути `exe` (копия `zam` в песочнице теста — тесты надзора посредника, M9.1).
+pub fn zam_std_at(exe: &std::path::Path) -> std::process::Command {
+    std_of(zam_cmd_at(exe))
+}
+
+/// std-команда с программой и окружением команды `c`.
+fn std_of(c: Command) -> std::process::Command {
+    let mut s = std::process::Command::new(c.get_program());
+    for (k, v) in c.get_envs() {
+        match v {
+            Some(v) => s.env(k, v),
+            None => s.env_remove(k),
+        };
+    }
+    s
 }
 
 /// `zam` по пути `exe` (копия «установленного» клиента — тесты `zam update`, M8.9 §6.2) с тем же
@@ -76,6 +114,16 @@ fn clean_env(mut c: Command) -> Command {
     for k in zam_core::AGENT_MEMORY_ENV_VARS {
         c.env_remove(k);
     }
+    // исполняемый `codex` для `zam proxy enable` (M9.1, решение контроллера): снимается явно, не
+    // только как `ZAM_*` выше; тесты ставят заглушку сами
+    c.env_remove("ZAM_CODEX_BIN");
+    // свой адрес API Claude Code из окружения разработчика: `zam proxy enable claude` взял бы его
+    // вышестоящим адресом (рецензия задачи 9 M9.1, M1)
+    c.env_remove("ANTHROPIC_BASE_URL");
+    // каталог проекта Claude Code: по нему хук ищет свой `ANTHROPIC_BASE_URL` проекта (M9.1 §4.1)
+    // — снимается явно, не только как `AGENT_DIR_ENV_VARS` выше (решение контроллера M9.1
+    // i:01M9BM7MK4EZHS44K8J039758T); тесты ставят его сами
+    c.env_remove("CLAUDE_PROJECT_DIR");
     // потолок поиска — после очистки `ZAM_*`: иначе из каталогов тестов `zam` находит
     // `CLAUDE.md` и `.zeroaimemory/` репозитория, подключённого к памяти (обкатка M6.5)
     c.env(zam_core::CEILING_ENV, ceilings());
@@ -87,8 +135,26 @@ fn clean_env(mut c: Command) -> Command {
     // выключенной заглушкой ждали бы весь круг повторов; их тесты включают их сами
     // ([`NET_RETRY_ON`])
     c.env("ZAM_TEST_NET_RETRY", "0");
+    // посредник памяти (M9.1, задача 10): хуки и `zam proxy enable` не запускают надзирателя —
+    // иначе тест с включённым агентом оставлял бы процессы `zam proxy run`, — а хуки и команды не
+    // делают аварийного возврата по `failed.json` (тест без подмены домашнего каталога не тронет
+    // агентов владельца); тесты надзора включают их сами ([`PROXY_RUN_ON`])
+    c.env("ZAM_TEST_PROXY_RUN", "0");
+    // автозапуск надзирателя — в файл-заглушку: настоящий реестр (`HKCU\...\Run`) и
+    // `systemctl --user` владельца не трогает ни один тест; свой каталог тест ставит сам
+    c.env("ZAM_TEST_AUTOSTART_DIR", autostart_stub_dir());
     c
 }
+
+/// Общий каталог заглушки автозапуска тестов ([`clean_env`]).
+pub fn autostart_stub_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("autostart-stub")
+}
+
+/// Переменная, с которой тест разрешает хукам и `zam proxy enable` запускать надзирателя
+/// посредника, а хукам и командам — аварийный возврат (снимает `ZAM_TEST_PROXY_RUN=0` из
+/// [`zam_cmd`]).
+pub const PROXY_RUN_ON: (&str, &str) = ("ZAM_TEST_PROXY_RUN", "1");
 
 /// Переменная, с которой тест включает доставку с опозданием (снимает `ZAM_TEST_LATE=0` из
 /// [`zam_cmd`]).

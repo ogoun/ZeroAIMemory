@@ -14,6 +14,10 @@
 //!
 //! Заглушки `@ROOT@`, `@OUTSIDE@`, `@TRANSCRIPT@` подставляет [`fixture`]. Приманки-секреты
 //! собираются конкатенацией — целого ключа в одной строке исходника нет (push protection).
+//!
+//! Release: точку сбоя потока снимка `<журнал>.stall-ms` модуль читает только в отладочной сборке
+//! и с фичей `test-hooks` (ловушка i:01M9B4J4VCEEYA2K7ENREM9Q12) — тест на ней в release
+//! пропускается (`ignore`, решение контроллера M9.1 i:01M9B9NHQNEW1TA1QJ4S1EHP6Z).
 mod common;
 
 #[allow(dead_code)]
@@ -434,6 +438,44 @@ fn codex_both_formats_counted_once() {
             failed: Some(true)
         }]
     );
+}
+
+/// M9.1 T5, раунд исправлений 2 (решение контроллера M9.1): вставкой Codex считается часть
+/// запроса целиком, по правилу самого Codex (0.174.0, `is_known_contextual_user_text`), — текст
+/// человека, где метка вставки лишь упомянута (незакрытый `<skill>`, `<skill …>` с атрибутами,
+/// «# AGENTS.md instructions» и начало сводки сжатия посреди текста), сохраняется полностью;
+/// часть-вставка `UserMessage` и запрос из одной вставки сняты.
+#[test]
+fn codex_user_text_mentioning_tags_kept() {
+    let c = Case::new("codex-tags-kept");
+    let event = |m: &str| {
+        codex_rec(
+            "event_msg",
+            serde_json::json!({"type": "user_message", "message": m}),
+        )
+    };
+    let kept = [
+        "Вопрос про <skill>: как его закрыть?",
+        "пример: <skill level=\"3\">Rust</skill> — что не так?",
+        "Смотри раздел\n# AGENTS.md instructions for /srv\nв документации",
+        "Начни так: Another language model started to solve this problem — фраза Codex",
+    ];
+    let env = "<environment_context>\n  <cwd>/srv</cwd>\n</environment_context>";
+    let lines = [
+        event(kept[0]),
+        event(kept[1]),
+        codex_rec(
+            "event_msg",
+            serde_json::json!({"type": "item_completed", "item": {"type": "UserMessage",
+                "id": "u1", "content": [{"type": "text", "text": env},
+                                         {"type": "text", "text": kept[2]}]}}),
+        ),
+        event("<turn_aborted>\nход прерван\n</turn_aborted>"),
+        event(kept[3]),
+    ];
+    let p = c.journal(&[], &lines);
+    let s = c.take(AgentKind::Codex, "", &p);
+    assert_eq!(s.data.prompts, kept);
 }
 
 /// `session_meta` (первая строка) вне окна хвоста читается отдельно: id сессии есть, пути патча —
@@ -1161,6 +1203,10 @@ fn summary_keeps_tail_sections() {
 /// Жёсткий срок: поток задержан точкой подмены (`<журнал>.stall-ms`) — `take` возвращает `None`
 /// по сроку, не дожидаясь потока.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release: подмены ZAM_TEST_* и точки сбоя читает только отладочная сборка (см. шапку файла)"
+)]
 fn take_hard_deadline_abandons_thread() {
     let c = Case::new("stall");
     let p = c.journal(&[], &[claude_human(&c, "Запрос.")]);

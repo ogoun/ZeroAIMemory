@@ -577,10 +577,13 @@ pub enum ItemWrite {
     /// Кандидат в Rules — принятый элемент работы вида `rules` (§6.7 п. 3, задача 7 плана):
     /// строка `proposals` типа `rule` (`proposed`, `payload {path, content}`, `targets` —
     /// источник, ключ отсева — по ссылке источника, [`crate::proposals::key_source`]). Повтор по
-    /// ключу или предел открытых кандидатов к моменту записи — строки нет (WARN).
+    /// ключу или предел открытых кандидатов к моменту записи — строки нет (WARN). `space` —
+    /// пространство цели (M9.1, правила проекта §8.8): `None` — пространство работы (Rules),
+    /// `Some` — решение (правило проекта).
     Rule {
         target: String,
         rev: i64,
+        space: Option<Id>,
         path: String,
         content: String,
         reason: String,
@@ -704,6 +707,7 @@ fn apply_write(
         ItemWrite::Rule {
             ref target,
             rev,
+            space,
             ref path,
             ref content,
             ref reason,
@@ -713,7 +717,7 @@ fn apply_write(
         } => {
             use crate::proposals::{self as pr, InsertOutcome, NewProposal, ProposalStatus};
             let p = NewProposal {
-                space: w.space_id,
+                space: space.unwrap_or(w.space_id),
                 ptype: ProposalType::Rule,
                 status: ProposalStatus::Proposed,
                 targets: vec![pr::SourceRef {

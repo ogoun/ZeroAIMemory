@@ -30,6 +30,7 @@ use serde_json::{Map, Value, json};
 use zam_store::count_tokens;
 
 use super::{Reply, Rest};
+use crate::works::rules::RuleScope;
 
 /// Предел диффа конфликта ревизии в тексте ошибки, символов.
 const DIFF_MAX_CHARS: usize = 4000;
@@ -291,12 +292,13 @@ impl ToolName {
                     // отказ при секрете (M7.5 §8.9 п. 5): REST то же поле
                     "reject_secrets": {"type": "boolean", "description":
                         "true — текст с секретом не записывается (422 со списком «вид, строка»): перенос чужих текстов"},
-                    // кандидат в Rules (M7.3 §6.7 п. 2, решение координатора 52)
-                    "candidate": {"type": "object", "description":
-                        "кандидат в Rules вместо записи (path rules:/<путь>, content до 200 токенов, без URL и блоков кода): reason — почему правило для всех проектов (20–2000 символов), basis — ссылки; принимает человек",
+                    // кандидат в Rules (M7.3 §6.7 п. 2, решение координатора 52) и в правила
+                    // проекта (M9.1, правила проекта §8.6): цель `scope`
+                    "candidate": {"type": "object", "description": CANDIDATE_DESCRIPTION,
                         "properties": {
                             "reason": {"type": "string"},
                             "basis": {"type": "array", "items": {"type": "string"}},
+                            "scope": {"type": "string", "enum": ["all", "project"]},
                         },
                         "required": ["reason"]},
                     "format": fmt,
@@ -1594,17 +1596,64 @@ async fn write(rest: &Rest, args: &JsonObject) -> Res {
     })
 }
 
-/// Кандидат в Rules `memory_write {path: "rules:/<путь>", content, candidate: {reason, basis?}}`
-/// → `POST /proposals {type: "rule", path, content, reason, basis}` (M7.3 §6.7 п. 2): путь —
-/// только Rules, без `base_rev`, `ops` и `l0`; решает человек в WebUI.
+/// Описание поля `candidate` схемы `memory_write` (M9.1, правила проекта §8.6; до 300 символов).
+pub const CANDIDATE_DESCRIPTION: &str = "кандидат в правила вместо записи: scope all — Rules (path \
+     rules:/<путь>), project — правила проекта (path solution:/rules/<путь>); content до 200 \
+     токенов, без URL и блоков кода; reason 20–2000 символов; решает человек";
+
+/// Расхождение `candidate.scope` и формы пути (M9.1, правила проекта §8.6).
+const CANDIDATE_SCOPE_MISMATCH: &str =
+    "candidate.scope: project — путь solution:/rules/<путь>; all — rules:/<путь>";
+
+/// Цель кандидата по форме пути `raw` (M9.1, правила проекта §8.6): `rules:/<путь>` — `all`;
+/// `solution:/rules/<путь>` и `<GUID>:/rules/<путь>` — `project` с GUID (префикса или
+/// `X-Zam-Solution`); путь правила — без `rules/`. Иная форма — `None` (ошибка аргумента у
+/// вызывающего); `solution:` без заголовка — ошибка.
+fn candidate_form(
+    rest: &Rest,
+    raw: &str,
+) -> Result<Option<(RuleScope, Option<String>, String)>, Fail> {
+    use zam_core::space::{SpaceSel, project_rule_rel, split_space};
+    let (sel, path) = split_space(raw.trim());
+    Ok(match sel {
+        SpaceSel::Fixed("rules") if !path.is_empty() => {
+            Some((RuleScope::All, None, path.to_string()))
+        }
+        SpaceSel::Solution | SpaceSel::Guid(_) => {
+            let Some(rel) = project_rule_rel(path) else {
+                return Ok(None);
+            };
+            let guid = match sel {
+                SpaceSel::Guid(g) => g,
+                _ => header_solution(rest, "path solution:…")?,
+            };
+            Some((RuleScope::Project, Some(guid), rel.to_string()))
+        }
+        _ => None,
+    })
+}
+
+/// Кандидат в правила `memory_write {path, content, candidate: {reason, basis?, scope?}}` →
+/// `POST /proposals {type: "rule", path, content, reason, basis, scope?, solution?}` (M7.3 §6.7
+/// п. 2; M9.1, правила проекта §8.6): цель — по форме пути (`rules:/<путь>` — Rules,
+/// `solution:/rules/<путь>` и `<GUID>:/rules/<путь>` — правила проекта), `scope` — та же цель
+/// (иначе ошибка аргумента); без `base_rev`, `ops` и `l0`; решает человек в WebUI.
 async fn candidate(rest: &Rest, args: &JsonObject, c: &Value) -> Res {
     let f = fmt(args)?;
-    let (space, path) = split_path(rest, req_str(args, "path")?)?;
-    if space != "rules" {
+    let Some((form, guid, path)) = candidate_form(rest, req_str(args, "path")?)? else {
         return Err(Fail::Invalid(
-            "candidate — только для пути rules:/<путь>: кандидат бывает только в Rules".into(),
+            "candidate — для пути rules:/<путь> (Rules) или solution:/rules/<путь> (правила \
+             проекта)"
+                .into(),
         ));
-    }
+    };
+    let scope = match c.get("scope").filter(|v| !v.is_null()) {
+        None => form,
+        Some(v) => match v.as_str().and_then(RuleScope::parse) {
+            Some(s) if s == form => s,
+            _ => return Err(Fail::Invalid(CANDIDATE_SCOPE_MISMATCH.into())),
+        },
+    };
     for k in ["ops", "base_rev", "l0"] {
         if args.get(k).is_some_and(|v| !v.is_null()) {
             return Err(Fail::Invalid(format!(
@@ -1616,26 +1665,40 @@ async fn candidate(rest: &Rest, args: &JsonObject, c: &Value) -> Res {
         .ok_or_else(|| Fail::Invalid("candidate: нужен content — текст правила".into()))?;
     let c = c
         .as_object()
-        .ok_or_else(|| Fail::Invalid("candidate: {reason, basis?}".into()))?;
+        .ok_or_else(|| Fail::Invalid("candidate: {reason, basis?, scope?}".into()))?;
     let reason = c.get("reason").and_then(Value::as_str).ok_or_else(|| {
-        Fail::Invalid("candidate.reason: почему это правило для всех проектов".into())
+        Fail::Invalid(
+            "candidate.reason: почему это правило для всех проектов или для этого проекта".into(),
+        )
     })?;
     let mut body = json!({"type": "rule", "path": path, "content": content, "reason": reason});
     if let Some(b) = c.get("basis").filter(|v| !v.is_null()) {
         body["basis"] = b.clone();
     }
+    // правило проекта — цель и решение; у Rules тело прежнее (старый сервер его понимает)
+    let (address, what) = match (scope, guid) {
+        (RuleScope::Project, Some(g)) => {
+            body["scope"] = json!(scope.as_str());
+            body["solution"] = json!(g);
+            (
+                format!("solution:/rules/{path}"),
+                "Кандидат в правила проекта",
+            )
+        }
+        _ => (format!("rules:/{path}"), "Кандидат в Rules"),
+    };
     let r = call_rest(rest, Method::POST, "/api/v1/proposals", Some(&body), &[]).await?;
     done(f, &r, |v| {
         let o = v["proposal"].as_str().unwrap_or("?");
         if v["existing"] == true {
             format!(
-                "Кандидат уже есть: {o} rules:/{path} ({}) — тот же путь и текст",
+                "Кандидат уже есть: {o} {address} ({}) — тот же путь и текст",
                 v["status"].as_str().unwrap_or("?")
             )
         } else {
             format!(
-                "Кандидат в Rules {o} rules:/{path} — решает человек (WebUI «Предложения»); \
-                 свои — GET /proposals?author=me"
+                "{what} {o} {address} — решает человек (WebUI «Предложения»); свои — GET \
+                 /proposals?author=me"
             )
         }
     })

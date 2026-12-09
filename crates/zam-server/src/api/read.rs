@@ -7,7 +7,9 @@
 //! ```
 //!
 //! - `id`: `n:<id>` (узел), `i:|c:|r:|t:|k:|q:|w:<id>` (запись журнала; `e:` тоже), голый id (узел,
-//!   иначе запись) или путь `<пространство>:/<путь>` (`knowledge:/Инструменты/Bash`). Не больше
+//!   иначе запись) или путь `<пространство>:/<путь>` (`knowledge:/Инструменты/Bash`;
+//!   `solution:/<путь>` — решение из `X-Zam-Solution`, без заголовка — `not_found`: M9.1,
+//!   правила проекта §4.2, адрес `solution:/rules/<путь>`). Не больше
 //!   `read.max_items` (20) элементов, пусто или больше — 422. Некорректный `tier`, нулевые
 //!   `max_tokens` и `budget_tokens` — 400. Всё это проверяется до чтения;
 //! - **сессия** (M8.8 §3, признак `subagent_handoff`): `s:<id>` — снимок сессии и итог
@@ -127,7 +129,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use zam_core::{Id, TargetKind, TargetRef};
+use zam_core::{Id, SolutionGuid, TargetKind, TargetRef};
 use zam_docs::Locator;
 use zam_markdown::mask_text;
 use zam_search::truncate_to_tokens;
@@ -152,7 +154,7 @@ use super::scope::{
     AttachmentScope, EntryScope, Mode, NodeScope, attachment_scope, entry_scope, live, live_entry,
     node_scope, space_scope,
 };
-use super::search::md_inline;
+use super::search::{SOLUTION_HEADER, md_inline};
 use super::sessions::{McpOrigin, RequestSession, explicit_only, seen_session};
 use super::subagents::{SESSION_KIND, SESSION_REF_LETTER};
 use crate::app::AppState;
@@ -492,6 +494,19 @@ async fn resolve(
         && !space.is_empty()
     {
         let path = NodePath::parse(path).map_err(ApiError::from)?;
+        // `solution:/<путь>` (M9.1, правила проекта §4.2) — решение из `X-Zam-Solution`; без
+        // заголовка или с неверным — `not_found`, как прежде
+        let guid;
+        let space = if space == "solution" {
+            guid = headers
+                .get(SOLUTION_HEADER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.trim().parse::<SolutionGuid>().ok())
+                .ok_or_else(miss)?;
+            guid.as_str()
+        } else {
+            space
+        };
         let sc = space_scope(st, p, headers, space, Mode::Read).await?;
         let node = get_node_by_path(&sc.db, sc.space.id, &path).await?;
         return Ok(Located::Node(NodeScope {

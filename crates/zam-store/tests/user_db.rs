@@ -219,6 +219,27 @@ const TABLES_0027: [&str; 7] = [
     "works",
 ];
 
+/// Четыре таблицы миграции 0028 (M9.1): следующая миграция, в сравнении объектов 0027 не участвуют.
+/// Из прежних таблиц 0028 меняет только `sessions`: столбец [`SESSIONS_COLUMN_0028`] и индекс
+/// [`SESSIONS_INDEX_0028`] (M9.1 §8.4, рецензия T13).
+const TABLES_0028: [&str; 4] = [
+    "agent_quota",
+    "model_usage_daily",
+    "session_steps",
+    "usage_batches",
+];
+
+/// Столбец 0028 у `sessions` — как его вписывает `ALTER TABLE ADD COLUMN`: после последнего
+/// определения столбца, перед закрывающей скобкой (у `sessions` ограничений таблицы нет).
+const SESSIONS_COLUMN_0028: &str = "last_step_at TEXT";
+
+/// Индекс 0028 на прежней таблице `sessions` и его SQL (без лишних пробелов).
+const SESSIONS_INDEX_0028: &str = "sessions_open_root";
+const SESSIONS_INDEX_0028_SQL: &str = concat!(
+    "CREATE INDEX sessions_open_root ON sessions(solution_guid) ",
+    "WHERE ended_at IS NULL AND parent_id IS NULL"
+);
+
 /// Объекты `sqlite_master` (тип, имя, таблица, SQL без лишних пробелов) по порядку.
 fn master(c: &rusqlite::Connection) -> Vec<(String, String, String, String)> {
     let mut st = c
@@ -258,9 +279,11 @@ fn v26_db(name: &str) -> (DataDir, Id, PathBuf) {
     (dd, user, path)
 }
 
-/// M7.3 §6 «Общее»: база версии 26 открывается схемой 0027 — копия `bak-v26`, версия 27, семь
-/// новых таблиц есть, а таблицы, индексы и триггеры прежних таблиц (`sqlite_master`, кроме
-/// новых) не изменились; строки прежних таблиц на месте.
+/// M7.3 §6 «Общее»: база версии 26 открывается схемой 0027 (и следом 0028, M9.1) — копия
+/// `bak-v26`, версия 28, семь новых таблиц есть, а таблицы, индексы и триггеры прежних таблиц
+/// (`sqlite_master`, кроме новых таблиц 0027 и 0028) не изменились, кроме изменений 0028 у
+/// `sessions` (столбец `last_step_at` в конце, индекс `sessions_open_root`); строки прежних таблиц
+/// на месте.
 #[tokio::test]
 async fn migrate_v26_to_v27_new_tables_only() {
     let (dd, user, path) = v26_db("mig-v27");
@@ -278,7 +301,7 @@ async fn migrate_v26_to_v27_new_tables_only() {
         })
         .await
         .unwrap();
-    assert_eq!(ver, 27);
+    assert_eq!(ver, 28);
     assert_eq!(ver, zam_store::USER_MIGRATIONS.len() as u32);
     assert!(
         !zam_store::USER_MIGRATIONS[26].rebuild,
@@ -293,10 +316,33 @@ async fn migrate_v26_to_v27_new_tables_only() {
     assert_eq!(tables, TABLES_0027);
     let old: Vec<_> = after
         .iter()
-        .filter(|o| !TABLES_0027.contains(&o.2.as_str()))
+        .filter(|o| !TABLES_0027.contains(&o.2.as_str()) && !TABLES_0028.contains(&o.2.as_str()))
+        .filter(|o| !(o.0 == "index" && o.1 == SESSIONS_INDEX_0028))
         .cloned()
         .collect();
-    assert_eq!(old, before, "объекты прежних таблиц не изменились");
+    // 0028 у `sessions`: столбец дописан последним, прочие объекты прежних таблиц — те же
+    let want: Vec<_> = before
+        .iter()
+        .cloned()
+        .map(|mut o| {
+            if o.0 == "table" && o.1 == "sessions" {
+                assert!(!o.3.contains("last_step_at"), "{}", o.3);
+                let head = o.3.strip_suffix(')').expect("SQL sessions — до скобки");
+                o.3 = format!("{head}, {SESSIONS_COLUMN_0028})");
+            }
+            o
+        })
+        .collect();
+    assert_eq!(
+        old, want,
+        "объекты прежних таблиц не изменились (кроме 0028 у sessions)"
+    );
+    let index: Vec<_> = after
+        .iter()
+        .filter(|o| o.1 == SESSIONS_INDEX_0028)
+        .map(|o| (o.0.as_str(), o.2.as_str(), o.3.as_str()))
+        .collect();
+    assert_eq!(index, [("index", "sessions", SESSIONS_INDEX_0028_SQL)]);
     // индексы своих запросов (план M7.3, задача 1)
     for (index, table) in [
         ("works_open", "works"),

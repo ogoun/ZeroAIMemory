@@ -41,6 +41,8 @@
   import { READ_ONLY_LINE, readOnlyHint } from '../lib/spaceAccess';
   import { canWrite, rightIn, spaceIn, spaceRights } from '../lib/spaceAccess.svelte';
   import { hasFeature } from '../lib/features.svelte';
+  import { projectRuleRel, type RuleScope } from '../lib/projectRules';
+  import type { TreeRefresh } from './Tree.svelte';
 
   interface Props {
     user: string;
@@ -52,10 +54,12 @@
     /** Счётчик событий маршрута: каждое (и с тем же якорем) — прокрутка к якорю. */
     nav: number;
     onloaded: (n: NodeInfo) => void;
+    /** Правило перенесено (M9.1 §10.3): дереву — перечитать оба пространства и корзину. */
+    onmoved?: (r: TreeRefresh) => void;
     onexpired: () => void;
   }
 
-  let { user, space, node, anchor, reloadKey, nav, onloaded, onexpired }: Props = $props();
+  let { user, space, node, anchor, reloadKey, nav, onloaded, onmoved, onexpired }: Props = $props();
 
   type Tab = 'doc' | 'history' | 'links' | 'attachments';
   let tab = $state<Tab>('doc');
@@ -77,12 +81,33 @@
   let editing = $state(false);
   /** Открыто окно «Экспорт заметки» (M8.6; ленивый чанк `NoteExportDialog`). */
   let exporting = $state(false);
+  /** Открыто окно переноса правила (M9.1 §10.3; ленивый чанк `RuleMoveDialog`): цель. */
+  let moving = $state<RuleScope | null>(null);
+  /** Итог переноса — строкой над новой заметкой, пока она открыта. */
+  let moved = $state<{ node: string; text: string } | null>(null);
   /** Вложения заметки (M5); `null` — не загружены. */
   let attachments = $state<Attachment[] | null>(null);
   /** Право записи в пространство (реестр прав, M7.7 §13.6): у участника решения в режиме `ro` —
    * нет: «Править», «Откатить к этой» и «Открепить» скрыты, вместо них — строка «Только чтение». */
   let writable = $derived(canWrite(user, space));
   let readOnly = $derived(rightIn(user, space) === 'ro');
+  /** Перенос правила (M9.1, правила проекта §10.3) — заметка своей базы при праве записи: из Rules —
+   * «В проект…», из `rules/` своего решения — «В общие»; без признака сервера — нет. */
+  let moveTarget = $derived.by((): RuleScope | null => {
+    if (info?.kind !== 'note' || !writable || !hasFeature('project_rules')) return null;
+    const s = spaceIn(user, space);
+    if (s?.kind === 'rules') return 'project';
+    return s?.kind === 'solution' && s.role !== 'member' && projectRuleRel(info.path) ? 'all' : null;
+  });
+
+  /** Правило перенесено: дереву — оба пространства, статус — над новой заметкой, переход к ней. */
+  function ruleMoved(n: NodeInfo, to: string, address: string) {
+    const from = info;
+    moving = null;
+    moved = { node: n.id, text: `Правило перенесено: ${address}` };
+    if (from) onmoved?.({ user, spaces: [from.space_id, n.space_id] });
+    go({ name: 'node', user, space: to, node: n.id, anchor: null });
+  }
 
   let seq = 0;
   /** Загруженный документ и ключ перезагрузки: смена одного якоря не перечитывает документ. */
@@ -345,6 +370,9 @@
         {#if hasFeature('note_export')}
           <button type="button" class="edit" onclick={() => (exporting = true)}>Экспорт…</button>
         {/if}
+        {#if moveTarget}
+          <button type="button" class="edit" onclick={() => (moving = moveTarget)}>{moveTarget === 'project' ? 'В проект…' : 'В общие'}</button>
+        {/if}
         {#if writable}
           <button
             type="button"
@@ -365,6 +393,18 @@
         props={{ user, node: info.id, path: info.path, onclose: () => (exporting = false), onexpired }}
         oncancel={() => (exporting = false)}
       />
+    {/if}
+    {#if moving && info}
+      <Lazy
+        what="Форма переноса"
+        load={() => import('./RuleMoveDialog.svelte')}
+        props={{ user, node: info, to: moving, ondone: ruleMoved, onclose: () => (moving = null), onexpired }}
+        oncancel={() => (moving = null)}
+      />
+    {/if}
+    {#if hasFeature('project_rules')}
+      <!-- живая область итога переноса правила — только у сервера с правилами проекта -->
+      <p class="moved" role="status" data-testid="rule-moved">{moved?.node === node ? moved.text : ''}</p>
     {/if}
   </header>
 
@@ -497,6 +537,14 @@
     margin: 2px 0 0;
     font-size: 12px;
     cursor: help;
+  }
+  .moved {
+    margin: 8px 0 0;
+    font-size: 13px;
+  }
+  /* пустая строка статуса — без отступа, но в дереве доступности (живая область) */
+  .moved:empty {
+    margin: 0;
   }
   .istate {
     white-space: nowrap;

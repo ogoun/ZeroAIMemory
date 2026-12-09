@@ -41,6 +41,12 @@ zam-secrets = { path = "../zam-secrets" }
 # сопоставление `file_glob` хука `pre-tool` — тот же модуль, что у пакета `brief` сервера
 # (`zam_search::triggers`, M7.5 §8.9 п. 2); чистые функции без tokio и SQLite
 zam-search = { path = "../zam-search" }
+# посредник памяти `zam proxy` (M9.1 §10.1): разбор заголовков приёма — httparse (MIT OR
+# Apache-2.0, уже в дереве через ureq-proto); распаковка копии тела запроса и ответа для разбора —
+# flate2 (gzip) и zstd (тела Codex), оба из workspace и уже в дереве у сервера
+httparse.workspace = true
+flate2.workspace = true
+zstd.workspace = true
 
 # цепочка предков процесса (привязка `zam mcp` к сессии, M6 §7.1): ToolHelp32 (MIT OR
 # Apache-2.0, крейт workspace, уже у xtask); путь exe процесса (`QueryFullProcessImageNameW`,

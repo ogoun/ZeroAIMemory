@@ -634,8 +634,14 @@ export const FORM_CASES: FormCase[] = [
     name: 'Снять пробу',
     dialog: 'Снять пробу?',
     page: () => '#/check',
-    // проба строки — ручная проба агента (`E2E_FORMS_PROBE`, `seedForms`); снимает только человек
-    open: (p) => p.locator(`[data-probe-set="${process.env.E2E_FORMS_PROBE}"]`).getByRole('button', { name: /^Снять пробу «/ }).click(),
+    // проба строки — ручная проба агента (`E2E_FORMS_PROBE`, `seedForms`); снимает только человек.
+    // Список набора свёрнут по умолчанию — сначала раскрыть. Только закрытый: повторное открытие
+    // окна на той же странице (`forms_phone_back_closes`) щелчком по `summary` свернуло бы список
+    open: async (p) => {
+      const list = p.getByTestId('check-probe-list');
+      if (!(await list.evaluate((d) => (d as HTMLDetailsElement).open))) await list.locator('summary').click();
+      await p.locator(`[data-probe-set="${process.env.E2E_FORMS_PROBE}"]`).getByRole('button', { name: /^Снять пробу «/ }).click();
+    },
     first: 'Причина снятия',
     fill: (p) => type(p, 'Снять пробу?', 'Причина снятия', 'вопрос не о записи-цели'),
     route: { method: 'DELETE', url: /\/api\/v1\/check\/probes\/[^/?]+$/ },

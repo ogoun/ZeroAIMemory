@@ -93,16 +93,63 @@ pub const TABLES_0027: [&str; 7] = [
     "works",
 ];
 
+/// Четыре таблицы миграции 0028 базы пользователя (M9.1, посредник памяти). Из прежних таблиц 0028
+/// меняет только `sessions`: столбец [`SESSIONS_COLUMN_0028`] и индекс [`SESSIONS_INDEX_0028`].
+pub const TABLES_0028: [&str; 4] = [
+    "agent_quota",
+    "model_usage_daily",
+    "session_steps",
+    "usage_batches",
+];
+
+/// Столбец 0028 у прежней таблицы `sessions`: `ALTER TABLE ADD COLUMN` дописывает его последним,
+/// перед закрывающей скобкой (ограничений таблицы у `sessions` нет).
+pub const SESSIONS_COLUMN_0028: &str = "last_step_at TEXT";
+
+/// Индекс 0028 на прежней таблице `sessions`.
+pub const SESSIONS_INDEX_0028: &str = "sessions_open_root";
+
+/// Объект схемы базы до 0028 — `(тип, имя, SQL без лишних пробелов)` — каким его оставляет 0028:
+/// у таблицы `sessions` — столбец [`SESSIONS_COLUMN_0028`] в конце, прочие объекты — как есть.
+pub fn with_0028_sessions(o: &(String, String, String)) -> (String, String, String) {
+    let mut o = o.clone();
+    if o.0 == "table" && o.1 == "sessions" {
+        assert!(!o.2.contains("last_step_at"), "{}", o.2);
+        let head = o.2.strip_suffix(')').expect("SQL sessions — до скобки");
+        o.2 = format!("{head}, {SESSIONS_COLUMN_0028})");
+    }
+    o
+}
+
 /// Объекты 0027 базы `db` — `(тип, имя)` таблиц миграции и их индексов (тесты миграций старых
 /// баз сверяют прежние объекты схемы без них; эталон 0027 —
 /// `zam-store/tests/migrate_rebuild.rs::objects_0027`).
 pub async fn objects_0027(db: &zam_store::Db) -> Vec<(String, String)> {
-    db.read(|c| {
+    objects_of(db, &TABLES_0027).await
+}
+
+/// Объекты 0028 базы `db` — как [`objects_0027`], и индекс [`SESSIONS_INDEX_0028`] на прежней
+/// таблице `sessions` (эталон — `zam-store/tests/migrate_rebuild.rs::objects_0028`).
+pub async fn objects_0028(db: &zam_store::Db) -> Vec<(String, String)> {
+    let mut objs = objects_of(db, &TABLES_0028).await;
+    let index = ("index".to_string(), SESSIONS_INDEX_0028.to_string());
+    assert!(
+        objects_of(db, &["sessions"]).await.contains(&index),
+        "нет индекса {SESSIONS_INDEX_0028}"
+    );
+    objs.push(index);
+    objs.sort();
+    objs
+}
+
+/// `(тип, имя)` объектов `sqlite_master` таблиц `tables` базы `db` по порядку.
+async fn objects_of(db: &zam_store::Db, tables: &[&str]) -> Vec<(String, String)> {
+    let list = serde_json::to_string(tables).unwrap();
+    db.read(move |c| {
         let mut st = c.prepare(
             "SELECT type, name FROM sqlite_master WHERE tbl_name IN
                (SELECT value FROM json_each(?1)) ORDER BY type, name",
         )?;
-        let list = serde_json::to_string(&TABLES_0027).unwrap();
         let rows = st
             .query_map([list], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))

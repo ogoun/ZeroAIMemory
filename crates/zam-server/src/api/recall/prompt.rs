@@ -53,6 +53,7 @@ use std::collections::HashSet;
 use axum::http::HeaderMap;
 use serde_json::json;
 use zam_core::TargetKind;
+use zam_core::space::{is_project_rules_path, project_rule_rel};
 use zam_search::recall::{
     CoverageQuery, CoverageRule, PromptGate, StemWord, error_terms, hint_line, is_error_code,
     one_line, prompt_gate, prompt_subject_words, stem_words,
@@ -64,8 +65,9 @@ use zam_store::{
 
 use super::ideas::{QueueLine, prompt_ideas, review_queue_line};
 use super::{
-    Cand, Deadline, REASON_TASK, RecallReq, TASK_TITLE_CHARS, age_of, common_terms, entry_spaces,
-    hint_title, inner_search, item_age, masked_clip, prompt_min_score, search_degraded, term_cands,
+    Cand, Deadline, REASON_PROJECT_RULES, REASON_TASK, RecallReq, TASK_TITLE_CHARS, age_of,
+    common_terms, entry_spaces, hint_title, inner_search, item_age, masked_clip, prompt_min_score,
+    search_degraded, term_cands,
 };
 use crate::api::search::Health;
 use crate::api::search::targets::SearchTarget;
@@ -183,8 +185,10 @@ fn card_cover_text(it: &serde_json::Value) -> String {
     )
 }
 
-/// Внутренний `POST /search` (см. модуль [`super`]) по запросу `query` и отбор insight и заметок
-/// Rules: карточка — с баллом не ниже порога и принятая правилом тишины `gate`
+/// Внутренний `POST /search` (см. модуль [`super`]) по запросу `query` и отбор insight, заметок
+/// Rules и правил проекта (заметок решения в каталоге `rules/`, строка «правило проекта <путь
+/// без rules/>», `reason: project_rules`; M9.1, правила проекта §7.1): карточка — с баллом не
+/// ниже порога и принятая правилом тишины `gate`
 /// ([`PromptGate::admits_card`]: у короткого запроса — только лексические); без модели — и
 /// покрытая правилом `recall.prompt_fts_coverage` ([`prompt_cover_rule`]).
 #[allow(clippy::too_many_arguments)]
@@ -239,9 +243,14 @@ async fn prompt_hints(
         }
         let space_kind = it["space"]["kind"].as_str().unwrap_or_default();
         let kind = it["kind"].as_str().unwrap_or_default();
+        let path = it["path"].as_str().unwrap_or_default();
+        // правило проекта (M9.1, правила проекта §7.1): заметка решения в каталоге `rules/` —
+        // признак пути один на чтение и запись ([`is_project_rules_path`]); прочие заметки
+        // решения в подсказки не идут
+        let project = space_kind == "solution" && is_project_rules_path(path);
         let (tref, raw_id) = match (kind, it["entry_id"].as_str(), it["node_id"].as_str()) {
             ("insight", Some(id), _) => (TargetKind::Entry, id),
-            ("note", _, Some(id)) if space_kind == "rules" => (TargetKind::Node, id),
+            ("note", _, Some(id)) if space_kind == "rules" || project => (TargetKind::Node, id),
             _ => continue,
         };
         let Ok(id) = raw_id.parse::<zam_core::Id>() else {
@@ -280,7 +289,16 @@ async fn prompt_hints(
                 "search",
             ),
             TargetKind::Node => {
-                let path = it["path"].as_str().unwrap_or_default();
+                // у правила проекта — путь правила без `rules/` и подпись «правило проекта»
+                let (path, lead, reason) = if project {
+                    (
+                        project_rule_rel(path).unwrap_or(path),
+                        "правило проекта ",
+                        REASON_PROJECT_RULES,
+                    )
+                } else {
+                    (path, "правило ", "rules")
+                };
                 let hp = it["heading_path"].as_str().unwrap_or_default();
                 let title = if hp.is_empty() {
                     path.to_string()
@@ -290,10 +308,10 @@ async fn prompt_hints(
                 (
                     format!("n:{id}"),
                     title,
-                    "правило ",
+                    lead,
                     String::new(),
                     "note",
-                    "rules",
+                    reason,
                 )
             }
             // вложения в подсказки не входят: виды внутреннего поиска заданы явно (`note`, `insight`)

@@ -9,6 +9,7 @@
 // (`web/test/worksText.test.ts`).
 import { plural } from './plural.ts';
 import { localTime } from './time.ts';
+import type { RuleScope } from './projectRules';
 
 /** Режим исполнителя: выкл, агент в своей сессии, подключённая модель. */
 export type WorksMode = 'off' | 'agent' | 'model';
@@ -703,11 +704,13 @@ export function adminCheckText(c: { status: string | null; verdict: string | nul
   return RUN_SHORT[c.status] ?? c.status;
 }
 
-/** Сумма Rules в дайджесте и прирост (§6.7 п. 4): «Rules в каждой сессии: 1 840 → 1 990 токенов
- * (+150)», «0 → 43 токена (+43)» — форма по второму числу. */
-export function rulesTokensText(t: { now: number; after: number } | null | undefined): string {
+/** Сумма правил цели в дайджесте и прирост (§6.7 п. 4): «Rules в каждой сессии: 1 840 → 1 990
+ * токенов (+150)», «0 → 43 токена (+43)» — форма по второму числу; цель `project` (M9.1, правила
+ * проекта §10.2) — «Правила проекта в каждой сессии проекта: …». */
+export function rulesTokensText(t: { now: number; after: number } | null | undefined, scope: RuleScope): string {
   if (!t) return '';
   const d = t.after - t.now;
   const word = plural(t.after, 'токен', 'токена', 'токенов');
-  return `Rules в каждой сессии: ${num(t.now)} → ${num(t.after)} ${word} (${d >= 0 ? '+' : '−'}${num(Math.abs(d))})`;
+  const what = scope === 'project' ? 'Правила проекта в каждой сессии проекта' : 'Rules в каждой сессии';
+  return `${what}: ${num(t.now)} → ${num(t.after)} ${word} (${d >= 0 ? '+' : '−'}${num(Math.abs(d))})`;
 }

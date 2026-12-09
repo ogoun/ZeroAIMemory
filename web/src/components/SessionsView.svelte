@@ -24,6 +24,12 @@
   // кнопками-ссылками на запись (`refRoute`); у субагента без итога (старый клиент, ещё идёт) —
   // «итога нет». Итоги — `GET /sessions/{id}/subagents`; у самой сессии субагента итог — в блоке
   // «Снимок сессии». Текст итога — из журнала агента: только как текст.
+  //
+  // M9.1 §6.3 (признак `memory_proxy`): расход моделей у посредника памяти — в карточке сессии
+  // таблица «Расход модели» по шагам, в списке после «Без сессии» — «Расход моделей за 7 дней» по
+  // агентам и проектам. Оба — ленивым чанком `ModelUsage` **[решение исполнителя M9.1]**: бюджет
+  // страницы почти выбран (i:01M8Z7W5CHEGJ82TMQ1ZKTC9T5); без признака чанк не грузится и
+  // запросов нет.
   import {
     ApiError,
     errorText,
@@ -49,7 +55,9 @@
   import { spaceLabel } from '../lib/spaceNames';
   import { localTime } from '../lib/time';
   import { refRoute } from '../lib/worksApi';
+  import { hasFeature } from '../lib/features.svelte';
   import JournalSplit from './JournalSplit.svelte';
+  import LazyFail from './LazyFail.svelte';
 
   let {
     me,
@@ -68,6 +76,7 @@
   const EVENT_TITLE: Record<string, string> = {
     session_start: 'дайджест при старте',
     rules: 'Rules (резерв дайджеста и восстановления)',
+    project_rules: 'правила проекта (резерв дайджеста и восстановления)',
     recovery: 'восстановление',
     prompt: 'подсказки к запросу',
     post_tool: 'подсказки после инструмента',
@@ -293,6 +302,7 @@
     session_end: 'конец сессии',
     catch_up: 'догоняющий (сессия оборвалась)',
     manual: 'вручную (zam session snapshot)',
+    proxy: 'из шагов посредника',
   };
 
   let snap = $state<SessionSnapshot | null>(null);
@@ -539,6 +549,15 @@
       </details>
     {/if}
   </section>
+  {#if hasFeature('memory_proxy')}{@render usage(null)}{/if}
+{/snippet}
+
+{#snippet usage(id: string | null)}
+  {#await import('./ModelUsage.svelte') then { default: ModelUsage }}
+    <ModelUsage session={id} user={admin ? who : undefined} {solutions} {onexpired} />
+  {:catch e}
+    <LazyFail error={e} label="Расход моделей не загрузился" />
+  {/await}
 {/snippet}
 
 {#snippet subResult(d: SubagentData, data: SessionSnapshot['data'] | null)}
@@ -641,6 +660,7 @@
         </p>
       {/if}
       {@render table(openRows, 'Выданное сессии')}
+      {#if hasFeature('memory_proxy')}{@render usage(opened.id)}{/if}
       {#if snapError}<p class="error" role="alert">{snapError}</p>{/if}
       {#if snap}
         <section class="snapshot" aria-label="Снимок сессии">

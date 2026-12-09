@@ -1,0 +1,49 @@
+[
+  {
+    "case": "начало хода",
+    "headers": {
+      "X-Msh-Client-Metadata": "{\"agent_role\":\"main\",\"turn_trigger\":\"user\",\"step_reason\":\"turn_start\",\"user_input_id\":\"input-fx-1\"}",
+      "content-type": "application/json"
+    },
+    "body": {"model": "kimi-fixture", "prompt_cache_key": "sess-kimi-fx-1", "stream": true, "messages": [{"role": "user", "content": "посчитай строки"}]},
+    "expect": {"session_id": "sess-kimi-fx-1", "turn_key": "input-fx-1", "turn_start": true, "class": "main", "sub_id": null, "parent_session": null, "model": "kimi-fixture", "compaction": false}
+  },
+  {
+    "case": "результаты инструментов",
+    "headers": {
+      "x-msh-client-metadata": "{\"agent_role\":\"main\",\"step_reason\":\"tool_results\",\"user_input_id\":\"input-fx-1\"}"
+    },
+    "body": {"model": "kimi-fixture", "prompt_cache_key": "sess-kimi-fx-1", "messages": []},
+    "expect": {"session_id": "sess-kimi-fx-1", "turn_key": "input-fx-1", "turn_start": false, "class": "main", "sub_id": null, "parent_session": null, "model": "kimi-fixture", "compaction": false}
+  },
+  {
+    "case": "сжатие",
+    "headers": {
+      "x-msh-client-metadata": "{\"agent_role\":\"main\",\"step_reason\":\"compact\",\"user_input_id\":\"input-fx-2\"}"
+    },
+    "body": {"model": "kimi-fixture", "prompt_cache_key": "sess-kimi-fx-1", "messages": []},
+    "expect": {"session_id": "sess-kimi-fx-1", "turn_key": "input-fx-2", "class": "compaction", "sub_id": null, "parent_session": null, "model": "kimi-fixture", "turn_start": false, "compaction": true}
+  },
+  {
+    "case": "служебная операция без step_reason",
+    "headers": {
+      "x-msh-client-metadata": "{\"agent_role\":\"main\",\"session_mode\":\"default\",\"user_input_id\":\"input-fx-2\"}"
+    },
+    "body": {"model": "kimi-fixture", "prompt_cache_key": "sess-kimi-fx-1", "messages": []},
+    "expect": {"session_id": "sess-kimi-fx-1", "turn_key": "input-fx-2", "turn_start": false, "class": "auxiliary", "sub_id": null, "parent_session": null, "model": "kimi-fixture", "compaction": false}
+  },
+  {
+    "case": "субагент",
+    "headers": {
+      "x-msh-client-metadata": "{\"agent_role\":\"subagent\",\"step_reason\":\"turn_start\",\"user_input_id\":\"input-fx-3\"}"
+    },
+    "body": {"model": "kimi-fixture", "prompt_cache_key": "sess-kimi-fx-2", "messages": []},
+    "expect": {"session_id": "sess-kimi-fx-2", "turn_key": "input-fx-3", "turn_start": true, "class": "subagent", "sub_id": "subagent", "parent_session": null, "model": "kimi-fixture", "compaction": false}
+  },
+  {
+    "case": "без метаданных",
+    "headers": {},
+    "body": {"model": "kimi-fixture", "prompt_cache_key": "sess-kimi-fx-3", "messages": []},
+    "expect": {"session_id": "sess-kimi-fx-3", "turn_key": null, "class": "main", "sub_id": null, "parent_session": null, "model": "kimi-fixture", "compaction": false}
+  }
+]

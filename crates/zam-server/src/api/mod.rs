@@ -25,6 +25,8 @@ pub mod nodes;
 pub mod opened;
 pub mod previews;
 pub mod proposals;
+pub mod proxy_settings;
+pub mod proxy_steps;
 pub mod purge;
 pub mod questions;
 pub mod read;
@@ -60,7 +62,7 @@ use axum::extract::Query;
 use axum::extract::rejection::{BytesRejection, QueryRejection};
 use axum::http::StatusCode;
 use axum::middleware::from_fn_with_state;
-use axum::routing::{delete, get, patch, post};
+use axum::routing::{delete, get, patch, post, put};
 use serde::de::DeserializeOwned;
 use zam_core::Id;
 
@@ -153,6 +155,10 @@ fn memory_routes(cfg: &ServerConfig) -> Router<AppState> {
                 .layer(note_limit),
         )
         .route("/api/v1/nodes/{id}/move", post(nodes::write::move_to))
+        .route(
+            "/api/v1/nodes/{id}/rule-move",
+            post(nodes::write::rule_move),
+        )
         .route("/api/v1/nodes/{id}/restore", post(nodes::write::restore))
         .route("/api/v1/nodes/{id}/revert", post(nodes::history::revert))
         .route(
@@ -361,6 +367,9 @@ fn service_routes(cfg: &ServerConfig) -> Router<AppState> {
             "/api/v1/solutions/{guid}/access/{user}/revoke",
             post(solutions::revoke),
         )
+        // режим контекста проекта посредника памяти (M9.1 §6.1): выбор пользователя — правит
+        // человек в WebUI, читает любой токен с доступом к решению
+        .route("/api/v1/solutions/{guid}/proxy", put(proxy_settings::put))
         .route("/api/v1/nodes/by-path", get(nodes::read::by_path))
         // экспорт заметки в .md и .pdf (M8.6 §4): чтение, не запись памяти; `/notes/{id}/export` —
         // синоним пути из контракта спецификации
@@ -445,6 +454,20 @@ fn service_routes(cfg: &ServerConfig) -> Router<AppState> {
         )
         // итоги субагентов сессии (M8.8 §6): снимки потомков с `data.subagent`, только чтение
         .route("/api/v1/sessions/{id}/subagents", get(subagents::list))
+        // посредник памяти (M9.1 §8.3): шаги сессии, расход моделей, квота агентов — служебный
+        // учёт, не запись в память: вне `memory_routes`
+        .route(
+            "/api/v1/sessions/{id}/steps",
+            get(proxy_steps::list)
+                .post(proxy_steps::add)
+                .layer(DefaultBodyLimit::max(proxy_steps::STEPS_BODY_MAX)),
+        )
+        .route(
+            "/api/v1/usage/models",
+            get(proxy_steps::usage).post(proxy_steps::add_usage),
+        )
+        .route("/api/v1/usage/quota", get(proxy_steps::quota))
+        .route("/api/v1/proxy/settings", get(proxy_settings::get))
         .route("/api/v1/agent-setup", get(agent_setup::setup))
         .route("/api/v1/agent-guide", get(agent_setup::guide))
         .route(
